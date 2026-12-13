@@ -1684,6 +1684,7 @@ bool dbreg_cache_manager_paused(void);                             /* false outs
 void dbreg_cache_test_pause(bool on);                              /* TEST ONLY: the manager's thread makes no rounds of its own while paused; dbreg_cache_round() called by the test still runs */
 void dbreg_test_pin(const char *view, const char *name, bool pin);       /* TEST ONLY: pins (or not) a zone of the store the way the settings do, with the bytes it adds to the pinned total */
 void dbreg_test_reg_waiter(int d);                                 /* TEST ONLY: as if d more threads waited for the registry lock to register attaches (a round of sampled detaches lets the lock go) */
+bool dbreg_test_in_heap_index(const char *view, const char *name);          /* TEST ONLY: the published index of the heap directory has the name */
 uint16_t dbreg_test_flags(const char *view, const char *name);               /* TEST ONLY: the flags of the registry's element (under the registry lock) */
 void dbreg_cache_test_set_victim_freq(uint32_t f);                 /* TEST ONLY: the frequency a zone that is loaded now is compared with */
 void dbreg_cache_test_room_pause(bool on);                         /* TEST ONLY: dbreg_cache_make_room() takes nothing out while paused */

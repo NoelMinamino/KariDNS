@@ -4791,7 +4791,13 @@ static void test_bad_cells_many(void) {
                  "UPDATE records SET ttl = 301 WHERE id IN (50, 60)");
     raw_exec(db, "UPDATE karidns_zone_state SET generation = 'abc' WHERE domain_id = 5");
     const uint64_t s0 = vs->seq;
+    char cap[620];
+    snprintf(cap, sizeof(cap), "%s/bcm.err", g_dir);
+    ecap_begin(cap);
     st = bc_load(&b, KDB_BATCH_AUTO, false);
+    char *said = ecap_end(cap);
+    CHECK_MSG(said && cap_count(said, "(domains.id 3)") == 1 && cap_count(said, "(domains.id 4)") == 1, "the drain says in the log: '%s' (want one line each of the zones 3 and 4)", said ? said : "");
+    free(said);
     printf("    the drain: status %d,%s\n", st, b.c.log);
     CHECK_MSG(st == EXIT_OK && b.c.mb == 0 && !b.c.last && vs->seq > s0, "the drain: status %d, %d pass(es), last (want 0: n.test is met again by a loader that starts again), the cursor %llu, was %llu: the changes of a view stop for one cell", st, b.c.mb, (unsigned long long)vs->seq, (unsigned long long)s0);
     CHECK_MSG(bc_said(&b, "+m.test. +v.test. +t.test. +s.test. +g.test. +y.test."), "the drain says%s (want every zone but n.test, whose name is no value: nothing is said of it, and nothing is deleted)", b.c.log);
@@ -4807,7 +4813,11 @@ static void test_bad_cells_many(void) {
     CHECK_MSG(st == EXIT_OK && b.c.bb == 0, "nothing changed: status %d, %d batch(es): %s", st, b.c.bb, b.c.log);
     /* a pass: it is made, deletes nothing (not complete), and is not made again for that */
     vs->need_full = true;
+    ecap_begin(cap);
     st = bc_load(&b, KDB_BATCH_AUTO, false);
+    said = ecap_end(cap);
+    CHECK_MSG(said && cap_count(said, "(domains.id ") == 0, "the pass says again what the log has: '%s' (want no line of a zone)", said ? said : "");
+    free(said);
     printf("    a pass: status %d, complete %d,%s\n", st, b.c.complete, b.c.log);
     CHECK_MSG(st == EXIT_OK && b.c.mb == 1 && b.c.me == 1 && !b.c.complete, "a pass: status %d, %d, complete %d (want 0: a zone whose name is no value is there, and the pass cannot say so)", st, b.c.mb, b.c.complete);
     CHECK_MSG(strstr(b.c.log, "=m.test.") && strstr(b.c.log, "=v.test.") && strstr(b.c.log, "=t.test.") && strstr(b.c.log, "=s.test.") && strstr(b.c.log, "=g.test.") && strstr(b.c.log, "=y.test.") && b.c.secs == 1 && !strstr(b.c.log, " -") && !strstr(b.c.log, "o.test"),

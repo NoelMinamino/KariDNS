@@ -10096,6 +10096,7 @@ static void kw_cases(void) {
             bool q1 = false, q2 = false;
             wk_init(&wk);
             const int a1 = kw_ask_worker(&wk, "sn1.test.", s1, 1, &q1);
+            CHECK(dbreg_test_in_heap_index("default", "sn1.test."));          /* (served from memory alone: a zone of the heap directory) */
             CHECK_MSG(q1 && a1 == 81, "the zone that left memory, the writes fail: asked for by its next query %d (want 1), the answer %s (want 192.0.2.81), %s", q1, kc_str(a1), kc_recstr("sn1.test."));
             w1 = kw_leave_mem("sn1.test.");
             CHECK_MSG(w1 == NULL, "the second time it cannot leave memory: %s", w1);
@@ -10106,6 +10107,12 @@ static void kw_cases(void) {
                 const bool st = kc_rec("sn1.test.", &z) && z.state == STORE_STATE_STORED && z.serial == 1;       /* (stored by the commit that made it the answer: not a second later or more, from a memory it may have left) */
                 CHECK_MSG(q2 && a2 == 81, "the zone that left memory, the writes work: asked for by its next query %d (want 1), the answer %s (want 192.0.2.81)", q2, kc_str(a2));
                 CHECK_MSG(st, "the body came when the writes work, and the store does not have it when it answers: %s", kc_recstr("sn1.test."));
+                bool in = true;                                          /* (its element is one of the store now, which is freed when the zone leaves memory: the index must not have it) */
+                for (int i = 0; i < 500 && (in = dbreg_test_in_heap_index("default", "sn1.test.")); i++) {
+                    snapshot_apply_db_delta();
+                    usleep(10000);
+                }
+                CHECK_MSG(!in, "the zone is one of the store, and the index of the heap directory still has it");
             }
             wk_free(&wk);
         }
@@ -11044,11 +11051,11 @@ static void ku_cases(void) {
                 kc_pri(zn[i], s[i], 1);
             }
             for (int i = 0; i < N; i++) CHECK_MSG(kc_want(zn[i], 10000) != NULL, "%s was not asked for", zn[i]);
-            g_ing_fetch_timeout_ms = slow ? 3000 : 1000;
+            g_ing_fetch_timeout_ms = slow ? 2000 : 1000;
             const int64_t t0 = mono_ms();
             int answers = 0, lines = 0;
             int64_t silence = 0, last = t0;
-            while (mono_ms() - t0 < (slow ? 16000 : 10000)) {            /* (slow: a window, longer than a request may wait for a loader that answers others) */
+            while (mono_ms() - t0 < (slow ? 46000 : 10000)) {            /* (slow: a window, longer than the 20 times of a request after which a view is away for a silence of its own: the N requests are out all the time) */
                 if (slow) {
                     kc_pri(other, so, (uint64_t)(2 + answers));
                     kc_req_t *r = kc_want(other, 1500);
@@ -11064,7 +11071,7 @@ static void ku_cases(void) {
             }
             printf("    %s: %d line(s) that the database cannot be read after %lld ms, %d other request(s) answered, the longest time without one %lld ms\n", slow ? "a slow loader" : "no answer at all", lines,
                    (long long)(mono_ms() - t0), answers, (long long)silence);
-            if (slow) CHECK_MSG(lines == 0 && answers > 5, "a slow loader that answers (%d times, the longest time without %lld ms, 3000 ms are silence): %d line(s) that the database cannot be read (want 0)", answers, (long long)silence, lines);
+            if (slow) CHECK_MSG(lines == 0 && answers > 5, "a slow loader that answers (%d times, the longest time without %lld ms, 8000 ms are silence): %d line(s) that the database cannot be read (want 0)", answers, (long long)silence, lines);
             else CHECK_MSG(lines == 1, "%d requests had no answer, and no other either: %d line(s) that the database cannot be read in 10 s (want 1)", N, lines);
             g_ing_fetch_timeout_ms = was;
             log_count("the database of view 'default' can be read again");

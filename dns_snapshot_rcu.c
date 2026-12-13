@@ -6773,6 +6773,14 @@ uint16_t dbreg_test_flags(const char *view, const char *name) {
     return f;
 }
 
+/* TEST ONLY: the published index of the heap directory has the name (an element of the store must never be there: it is freed when the zone leaves memory) */
+bool dbreg_test_in_heap_index(const char *view, const char *name) {
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    const bool in = zdir_lookup(dbreg_active_dir_locked(view), name) != NULL;
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    return in;
+}
+
 /* TEST ONLY (round 3, H3-1): the element of the zone is put in the queue of the heap directory's index as a bug would put it (every way that queues refuses an element of the store) */
 bool dbreg_test_queue_elem(const char *view, const char *name) {
     bool ok = false;
