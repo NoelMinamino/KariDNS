@@ -26,6 +26,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -9469,8 +9470,13 @@ static void kc_done_hook(zone_db_entry_t *ne) {
     test_exit(g_failed ? 1 : 0);
 }
 
+static const char *g_kfrom, *g_kuntil;                                   /* a phase with a part of the cases of a function: from this one (what is before it is passed over), until this one */
 static bool kc_case(const char *name, const char *what) {
+    static bool until;
     if (g_konly && strcmp(g_konly, name) != 0) return false;
+    if (g_kfrom && strcmp(g_kfrom, name) == 0) g_kfrom = NULL;
+    if (g_kuntil && strcmp(g_kuntil, name) == 0) until = true;
+    if (g_kfrom || until) return false;
     printf("  -- %s: %s\n", name, what);
     return true;
 }
@@ -13411,17 +13417,27 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     store_test_fs_free = room_fs_free;
     atomic_store(&g_room_free, -1);
     g_ktwo = phase == 12 || phase == 13 || phase == 16 || phase == 17 || phase == 19 || phase == 20;
-    g_kbulk = phase >= 13;
+    g_kbulk = phase >= 13 && phase <= 20;
     kc_start(dir, mode);
     if (phase < 2 || phase == 3 || phase == 5 || phase == 7 || phase == 9 || phase == 12 || phase >= 13) kc_hello();
     if (phase == 0) {
         kc_cases();
-        ku_cases();
+        if (only) ku_cases();                                            /* (all of the cases: phases 21 and 22, and 23) */
         kc_late_cases();
-        kw_cases();
+        if (only) kw_cases();
         kt_cases();
         kw_review_cases();
     }
+    else if (phase == 21) {
+        g_kuntil = "slow-body";
+        ku_cases();
+    }
+    else if (phase == 22) {
+        g_kfrom = "slow-body";
+        ku_cases();
+        CHECK_MSG(!g_kfrom, "no case has the name %s: phase 22 ran nothing", g_kfrom);
+    }
+    else if (phase == 23) kw_cases();
     else if (phase == 7) kw_leave();
     else if (phase == 8) kw_restarted();
     else if (phase == 9) kt_leave();
@@ -13661,29 +13677,90 @@ static int run_hide(const char *dir, const char *mode) {
     test_exit(g_failed ? 1 : 0);
 }
 
-/* the parts in processes of their own, each on a new store (what: NULL both, "kind" or "hide"; only: one case of the first) */
-static int kind_main(const char *self, const char *what, const char *mode, const char *only) {
+/* One part, on a new store of its own.  0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a
+ * restart (phases 5 and 6), 5: the write of a new primary fails and a restart (7 and 8), 6: what a third review found and a restart (9 and 10), 7: a loader without the store protocol (11), 8: two
+ * views with a database each (12), 9 to 16: the unlogged first fill (13 to 20), 17 to 19: the cases of part 0 that wait for long (21 to 23). */
+#define KIND_PARTS 20
+static int kind_part(const char *self, int part, const char *mode, const char *only) {
+    static const struct { int first, last; } ph_of[KIND_PARTS] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 }, { 11, 11 }, { 12, 12 }, { 13, 13 }, { 14, 14 }, { 15, 15 }, { 16, 16 }, { 17, 17 }, { 18, 18 }, { 19, 19 }, { 20, 20 }, { 21, 21 }, { 22, 22 }, { 23, 23 } };
     const char *tmp = getenv("TMPDIR");
     int bad = 0;
-    static const struct { int first, last; } ph_of[17] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 }, { 11, 11 }, { 12, 12 }, { 13, 13 }, { 14, 14 }, { 15, 15 }, { 16, 16 }, { 17, 17 }, { 18, 18 }, { 19, 19 }, { 20, 20 } };
-    for (int part = 0; part < 17; part++) {                               /* 0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a restart (phases 5 and 6), 5: the write of a new primary fails and a restart (7 and 8), 6: what a third review found and a restart (9 and 10), 7: a loader without the store protocol (11), 8: two views with a database each (12) */
-        if (what && strcmp(what, part == 2 ? "hide" : "kind") != 0) continue;
-        const int one = !only ? -1 : strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : strcmp(only, "batch") == 0 ? 7 : strcmp(only, "two-views") == 0 ? 8 : strcmp(only, "fill-away") == 0 ? 9 : strcmp(only, "fill-short") == 0 ? 10 : strcmp(only, "fill-refused") == 0 ? 11 : strcmp(only, "fill-one-view") == 0 ? 12 : strcmp(only, "fill-gap") == 0 ? 13 : strcmp(only, "fill-passes") == 0 ? 14 : strcmp(only, "fill-silent") == 0 ? 15 : strcmp(only, "fill-silent-all") == 0 ? 16 : 0;      /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
-        if (only && part != 2 && part != one) continue;
-        char dir[600], cmd[1000];
-        snprintf(dir, sizeof(dir), "%s/test_db_store_kind.XXXXXX", tmp && *tmp ? tmp : "/tmp");
-        if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
-        for (int ph = ph_of[part].first; ph <= ph_of[part].last; ph++) {
-            snprintf(cmd, sizeof(cmd), "%s kindph %s %s %d%s%s", self, dir, mode, ph, only ? " " : "", only ? only : "");
-            if (run_part(cmd) != 0) bad++;
-        }
-        if (part == 2) {
-            snprintf(cmd, sizeof(cmd), "%s hideph %s %s", self, dir, mode);
-            if (run_part(cmd) != 0) bad++;
-        }
-        snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
-        (void)!system(cmd);
+    char dir[600], cmd[1000];
+    if (part < 0 || part >= KIND_PARTS) return 1;
+    snprintf(dir, sizeof(dir), "%s/test_db_store_kind.XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
+    for (int ph = ph_of[part].first; ph <= ph_of[part].last; ph++) {
+        snprintf(cmd, sizeof(cmd), "%s kindph %s %s %d%s%s", self, dir, mode, ph, only ? " " : "", only ? only : "");
+        if (run_part(cmd) != 0) bad++;
     }
+    if (part == 2) {
+        snprintf(cmd, sizeof(cmd), "%s hideph %s %s", self, dir, mode);
+        if (run_part(cmd) != 0) bad++;
+    }
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+    (void)!system(cmd);
+    return bad ? 1 : 0;
+}
+
+/* The parts in processes of their own (what: NULL both, "kind" or "hide"; mode: NULL both; only: one case of the first).  They wait for most of their time (a loader that is silent, a retry), and one
+ * after the other they took 24 minutes: so TEST_DB_STORE_JOBS of them (default 6) run at a time, the long ones first.  What each writes is printed when it has ended, in the order of the start. */
+static int kind_main(const char *self, const char *what, const char *mode, const char *only) {
+    static const int order[KIND_PARTS] = { 0, 18, 17, 19, 9, 8, 15, 13, 14, 16, 10, 11, 12, 5, 6, 1, 3, 4, 7, 2 };
+    if (only) {                                                           /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
+        const int one = strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : strcmp(only, "batch") == 0 ? 7 : strcmp(only, "two-views") == 0 ? 8 : strcmp(only, "fill-away") == 0 ? 9 : strcmp(only, "fill-short") == 0 ? 10 : strcmp(only, "fill-refused") == 0 ? 11 : strcmp(only, "fill-one-view") == 0 ? 12 : strcmp(only, "fill-gap") == 0 ? 13 : strcmp(only, "fill-passes") == 0 ? 14 : strcmp(only, "fill-silent") == 0 ? 15 : strcmp(only, "fill-silent-all") == 0 ? 16 : 0;
+        return kind_part(self, one, mode ? mode : "map", only);
+    }
+    extern char **environ;
+    struct { pid_t pid; int rc; int part; const char *mode; char out[600]; } job[2 * KIND_PARTS];
+    int njob = 0, started = 0, running = 0, printed = 0, bad = 0;
+    for (int i = 0; i < KIND_PARTS; i++) {
+        if (what && strcmp(what, order[i] == 2 ? "hide" : "kind") != 0) continue;
+        for (int m = 0; m < 2; m++) {
+            const char *md = m ? "copy" : "map";
+            if (mode && strcmp(mode, md) != 0) continue;
+            job[njob].part = order[i];
+            job[njob++].mode = md;
+        }
+    }
+    const char *e = getenv("TEST_DB_STORE_JOBS"), *tmp = getenv("TMPDIR");
+    const int max = e && atoi(e) > 0 ? atoi(e) : 6;
+    char dir[500];
+    snprintf(dir, sizeof(dir), "%s/test_db_store_out.XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
+    fflush(stdout);
+    while (printed < njob) {
+        while (started < njob && running < max) {
+            char part[12];
+            snprintf(part, sizeof(part), "%d", job[started].part);
+            snprintf(job[started].out, sizeof(job[started].out), "%s/%d", dir, started);
+            char *av[] = { (char *)(uintptr_t)self, (char *)(uintptr_t)"kindpart", (char *)(uintptr_t)job[started].mode, part, NULL };
+            posix_spawn_file_actions_t fa;
+            posix_spawn_file_actions_init(&fa);
+            posix_spawn_file_actions_addopen(&fa, 1, job[started].out, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            posix_spawn_file_actions_adddup2(&fa, 1, 2);
+            const int err = posix_spawnp(&job[started].pid, self, &fa, NULL, av, environ);
+            posix_spawn_file_actions_destroy(&fa);
+            job[started].rc = -1;
+            if (err != 0) { printf("  [FAIL] part %d, %s mode: not started: %s\n", job[started].part, job[started].mode, strerror(err)); job[started].pid = 0; job[started].rc = 1; }
+            else running++;
+            started++;
+        }
+        for (; printed < started && job[printed].pid == 0; printed++) {
+            FILE *f = fopen(job[printed].out, "r");
+            char line[4096];
+            while (f && fgets(line, sizeof(line), f)) fputs(line, stdout);
+            if (f) fclose(f);
+            unlink(job[printed].out);
+            if (job[printed].rc != 0) { printf("  [FAIL] part %d, %s mode: wait status 0x%x\n", job[printed].part, job[printed].mode, (unsigned)job[printed].rc); bad++; }
+            fflush(stdout);
+        }
+        if (running == 0) continue;
+        int rc = 0;
+        const pid_t pid = waitpid(-1, &rc, 0);
+        if (pid < 0 && errno != EINTR) { perror("waitpid"); return 1; }
+        for (int i = 0; pid > 0 && i < started; i++) if (job[i].pid == pid) { job[i].pid = 0; job[i].rc = rc; running--; }
+    }
+    rmdir(dir);
     return bad ? 1 : 0;
 }
 
@@ -13700,6 +13777,7 @@ int main(int argc, char **argv) {
     if (argc > 2 && strcmp(argv[1], "room") == 0) return run_room(argv[2]);
     if (argc > 4 && strcmp(argv[1], "kindph") == 0) return run_kind(atoi(argv[4]), argv[2], argv[3], argc > 5 ? argv[5] : NULL);
     if (argc > 3 && strcmp(argv[1], "hideph") == 0) return run_hide(argv[2], argv[3]);
+    if (argc > 3 && strcmp(argv[1], "kindpart") == 0) return kind_part(argv[0], atoi(argv[3]), argv[2], NULL);
     if (argc > 1 && (strcmp(argv[1], "kind") == 0 || strcmp(argv[1], "hide") == 0)) return kind_main(argv[0], argv[1], argc > 2 ? argv[2] : "map", argc > 3 ? argv[3] : NULL);
     if (argc > 2 && strcmp(argv[1], "proto12") == 0) return run_signer_hold(argv[2]);
     if (argc > 2 && strcmp(argv[1], "proto13") == 0) return run_signer_presign(argv[2]);
@@ -13750,7 +13828,6 @@ int main(int argc, char **argv) {
     int rc4 = run_part(cmd);
     snprintf(cmd, sizeof(cmd), "%s s5 copy", argv[0]);
     int rc5 = run_part(cmd);
-    int rc7 = kind_main(argv[0], NULL, "map", NULL);        /* (a primary that becomes a secondary; a zone that karidns.conf hides and shows) */
-    int rc8 = kind_main(argv[0], NULL, "copy", NULL);
-    return (rc != 0 || rc2 != 0 || rc3 != 0 || rc4 != 0 || rc5 != 0 || rc6 != 0 || rc7 != 0 || rc8 != 0) ? 1 : 0;
+    int rc7 = kind_main(argv[0], NULL, NULL, NULL);         /* (a primary that becomes a secondary; a zone that karidns.conf hides and shows; both modes) */
+    return (rc != 0 || rc2 != 0 || rc3 != 0 || rc4 != 0 || rc5 != 0 || rc6 != 0 || rc7 != 0) ? 1 : 0;
 }
