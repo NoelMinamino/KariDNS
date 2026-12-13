@@ -2915,6 +2915,43 @@ static void test_stay_in_memory(void) {
     CHECK(zone_bytes_underflows() == 0);
 }
 
+/* a registry that held many zones and has one left: a walk does not go through all of its empty buckets in one hold of the lock */
+static void test_walk_empty(void) {
+    printf("[TEST] a walk of a registry that has lost nearly all of its zones...\n");
+    enum { NZ = 270000 };                                                          /* (a table of 2^19 buckets) */
+    const char *pn[1] = { "we.test." };
+    char zn[32];
+    uint8_t dg[32] = { 1 };
+    room_setup(1, pn, 5);
+    int bad = 0;
+    for (int i = 0; i < NZ; i++) {
+        snprintf(zn, sizeof(zn), "we%d.test.", i);
+        bad += dbreg_commit_cold("default", zn, 1000000 + i, 1, dg, NULL) != 0;
+    }
+    CHECK(bad == 0);
+    snapshot_apply_db_delta();
+    for (int i = 0; i < NZ; i++) {
+        snprintf(zn, sizeof(zn), "we%d.test.", i);
+        bad += dbreg_delete("default", zn, 1000000 + i) != 1;
+    }
+    CHECK(bad == 0);
+    snapshot_apply_db_delta();
+    gc_snapshot_wait_idle();
+    dbreg_hot_t *h = dbreg_hot_begin(8);
+    CHECK(h != NULL);
+    int steps = 1;
+    while (h && steps < 100 && !dbreg_hot_step(h)) steps++;
+    printf("  one zone in 524288 buckets: %d slices\n", steps);
+    CHECK(steps >= 4 && steps < 100);                                             /* (eight buckets count as a zone, a slice has 20000) */
+    dbreg_hot_free(h);
+    dbreg_cache_set_limit(room_resident_bytes() / 2);                              /* (the room on demand finds the one zone, wherever it is) */
+    uint32_t got = 0;
+    room_age("we.test.", 5000);
+    for (int i = 0; i < 2 && got == 0; i++) got = dbreg_cache_make_room(1, NULL);
+    CHECK(got == 1 && !room_resident("we.test."));
+    room_teardown();
+}
+
 /* ---- karictl rollback for DB zones: prev from a database install, the memory limit drops it first, a rollback pins the zone ---- */
 static void test_prev_db(void) {
     printf("[TEST] rollback of DB zones: prev from an install, the cache manager drops it before it evicts a zone, a rollback pins the zone...\n");
@@ -3583,6 +3620,7 @@ int main(void) {
     test_tick_kind_not_flag();
     test_signer_marks();
     test_room_on_demand();
+    test_walk_empty();                                                             /* (before the next one, which leaves a pinned total that only a round over the limit would correct) */
     test_stay_in_memory();
     test_prev_concurrent();
     test_evict_drops_ixfr_history();

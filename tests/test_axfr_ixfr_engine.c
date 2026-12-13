@@ -8083,6 +8083,12 @@ static uint64_t ixfr_ring_charge(const ixfr_history_t *h) {
     return n;
 }
 
+/* the count that ixfr_history_bytes() reads without the lock: what the ring holds, each difference rounded down */
+static bool ixfr_count_right(const zone_db_entry_t *e) {
+    const uint64_t c = ixfr_ring_charge(&e->ixfr_history), n = ixfr_history_bytes(e);
+    return n <= c && c - n < (uint64_t)e->ixfr_history.count * IXFR_HISTORY_UNIT + (e->ixfr_history.count == 0);
+}
+
 static void test_ixfr_diff_charge(void) {
     printf("[TEST] AXFR/IXFR: the zone memory charge of an IXFR difference (K-6: used bytes, not the capacity of the first pool; add == release)...\n");
     static const char dom[] = "charge.example.";
@@ -8154,14 +8160,17 @@ static void test_ixfr_diff_charge(void) {
         assert(entry.ixfr_history.count == (k + 1 < 3 ? k + 1 : 3));
         zone_bytes_get(cls, &b1);
         assert(b1.resident - b0.resident == ixfr_ring_charge(&entry.ixfr_history));
+        assert(ixfr_count_right(&entry) && ixfr_history_bytes(&entry) > 0);
     }
     /* a smaller ring drops the oldest now, with its charge; a reset (what eviction does) leaves nothing */
     ixfr_history_set_depth(&entry, 1);
     zone_bytes_get(cls, &b1);
     assert(entry.ixfr_history.count == 1 && b1.resident - b0.resident == ixfr_ring_charge(&entry.ixfr_history));
+    assert(ixfr_count_right(&entry) && ixfr_history_bytes(&entry) > 0);
     ixfr_history_reset(&entry);
     zone_bytes_get(cls, &b1);
     assert(entry.ixfr_history.count == 0 && b1.resident == b0.resident);
+    assert(ixfr_history_bytes(&entry) == 0);
     ixfr_history_set_depth(&entry, 2);
     init_axfr_zone_n(&o, dom, 500, 20, 1);
     init_axfr_zone_n(&n, dom, 501, 20, 2);
@@ -8174,6 +8183,12 @@ static void test_ixfr_diff_charge(void) {
     ixfr_history_clear(&entry.ixfr_history);
     zone_bytes_get(cls, &b1);
     assert(b1.resident == b0.resident && zone_bytes_underflows() == 0);
+    assert(ixfr_history_bytes(&entry) == 0);
+    /* the count of an empty history: libthr does not make the lock (a pointer to a block of its own) for it */
+    static zone_db_entry_t fresh;
+    const pthread_mutex_t init = PTHREAD_MUTEX_INITIALIZER;
+    fresh.ixfr_history.lock = init;
+    assert(ixfr_history_bytes(&fresh) == 0 && memcmp(&fresh.ixfr_history.lock, &init, sizeof(init)) == 0);
 
     pthread_mutex_destroy(&entry.writer_lock);
     pthread_mutex_destroy(&entry.ixfr_history.lock);
