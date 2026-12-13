@@ -10515,7 +10515,15 @@ static void ks_sec_cases(void) {
         CHECK_MSG(kw_stored("nf2.test.", 2, 15000), "the version is not written again: %s", kc_recstr("nf2.test."));
         dbreg_notify_stats(&nq1, &nd);
         CHECK_MSG(nq1 - nq0 == 1, "the version was written: %llu NOTIFYs (want 1)", (unsigned long long)(nq1 - nq0));
+        (void)attach_mem("nf2.test.", 5000);
+        snapshot_apply_db_delta();
+        usleep(300000);
+        w = dbreg_test_evict_why("default", "nf2.test.");
+        CHECK_MSG(w && in_memory("nf2.test."), "the zone left memory before its NOTIFY was sent: %s", w ? w : "yes");
+        printf("    with its NOTIFY queued: %s\n", w ? w : "it left memory");
         while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+        w = kw_leave_mem("nf2.test.");
+        CHECK_MSG(w == NULL, "the NOTIFY is taken, the zone cannot leave memory: %s", w);
         kc_change("nf1.test.", s, KDB_CH_DELETE, 0, 0, false);
         kc_change("nf2.test.", s2, KDB_CH_DELETE, 0, 0, false);
         snapshot_apply_db_delta();
@@ -10665,6 +10673,8 @@ static void kw_cases(void) {
             /* a zone of the store as any other: it can leave memory, and comes back with the new version */
             bool out = false;
             for (int k = 0; st && k < 300 && !out; k++) {
+                char nv[KARIDNS_VIEW_NAME_MAX], nz[256];
+                while (dbreg_notify_pop(nv, sizeof(nv), nz, sizeof(nz))) {}      /* (the control thread's part: a zone whose NOTIFY is queued does not leave memory, and one that changed out of memory has one) */
                 snapshot_apply_db_delta();
                 if (in_memory(zn)) (void)evict_zone(zn);
                 out = stored_only(zn);
