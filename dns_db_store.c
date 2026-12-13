@@ -597,16 +597,18 @@ static bool store_name(const char *zone, char *out, size_t cap, size_t *len) {
 
 static void store_log_cb(void *ctx, int level, const char *msg) {
   (void)ctx;
-  syslog(level == 3 ? LOG_ERR : level == 4 ? LOG_WARNING : LOG_INFO, "[Store] %s", msg);
+  syslog(level == 3 ? LOG_ERR : level == 4 ? LOG_WARNING : level == 5 ? LOG_NOTICE : LOG_INFO, "[Store] %s", msg);
 }
 
 /* what the record of a zone says (dns_db_store.c, "the order of the writes").  rec_np(): the database wants a secondary or catalog zone; rec_memory(): the zone is one, and the record is only the memory of it */
 static inline bool rec_np(uint16_t flags) { return !(flags & STORE_F_NONSTORE) != !(flags & STORE_F_KIND_CHG); }
 static inline bool rec_memory(uint16_t flags) { return (flags & (STORE_F_NONSTORE | STORE_F_KIND_CHG)) == STORE_F_NONSTORE; }
 
+/* is the line of an entry that could not be recorded due (*last: when it was said)?  While the store is full the loader sends its batch again and again: once in ten minutes then */
+bool db_store_entry_line(_Atomic int64_t *last) { return dns_said_once_per(last, dns_mono_ms(), db_store_full() ? 600000 : 0); }
 static void note_error(int errc, const char *what, const char *name, int rc) {
   atomic_fetch_add(&G.wt_errors, 1);
-  if (dns_said_once_per(&G.last_err_log_ns[errc], dns_mono_ns(), 60000000000ll))         /* (at most one line a minute of each class: a full disk fails every zone, and the writes are made again) */
+  if (dns_said_once_per(&G.last_err_log_ns[errc], dns_mono_ns(), rc == -ENOSPC || rc == -EDQUOT ? 600000000000ll : 60000000000ll))      /* (at most one line a minute of each class, for a full disk one in ten: it fails every zone, and the writes are made again) */
     syslog(LOG_ERR, "[Store] %s '%s' could not be written to the store: %s", what, name, strerror(rc < 0 ? -rc : rc));
 }
 
@@ -3930,6 +3932,12 @@ static void hold_clear_changed(uint32_t zid) {
   bits_clear(&RC.wr_hold, zid);
   rc_unlock();
 }
+/* an entry of the loader could not be recorded, as the disk has no room for a record either: the loader is told, and sends it again (BATCH_RESULT tag 7) */
+static _Atomic bool g_rec_noroom;
+static void rec_noroom_note(int r) {
+  if (r == -ENOSPC || r == -EDQUOT) atomic_store_explicit(&g_rec_noroom, true, memory_order_release);
+}
+bool db_recon_noroom_take(void) { return atomic_exchange_explicit(&g_rec_noroom, false, memory_order_acq_rel); }
 static void np_clear(uint32_t zid) {
   rc_lock();
   bits_clear(&RC.np_done, zid);
@@ -4251,6 +4259,7 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
   if (mark_unsigned) sig_unsigned_note(view, dname);
   if (r < 0) {
     note_error(ERRC_RECORD, "the record of zone", e->name, r);
+    rec_noroom_note(r);
     if (zid_out && zid != STORE_NONE) *zid_out = zid;       /* (a record that exists but could not be changed was listed by the database: the pass must not sweep it) */
     return DBR_ERROR;
   }
@@ -4317,6 +4326,7 @@ static void rg_flush(store_t *st, const char *view, rc_group_t *g, int *res, uin
     const size_t k = g->at[i];
     if (sr[i] < 0) {
       note_error(ERRC_RECORD, "the record of zone", g->name[i], sr[i]);
+      rec_noroom_note(sr[i]);
       res[k] = DBR_ERROR;                                   /* (zid[k] stays STORE_NONE: a record that was new and was not made) */
       continue;
     }
@@ -4656,7 +4666,8 @@ void db_recon_end(bool complete, uint64_t n_skipped, bool cursor_valid, uint64_t
     goto done;
   }
   if (pass_failed) {
-    syslog(LOG_ERR, "[Store] view '%s': an entry of the pass could not be recorded in the store (disk full, an I/O error, or no memory): NOTHING IS SWEPT and no cursor is kept; the zones keep being served and the next pass (at the next start, or `karictl reload`) starts again", view);
+    static _Atomic int64_t said;
+    if (db_store_entry_line(&said)) syslog(LOG_ERR, "[Store] view '%s': an entry of the pass could not be recorded in the store (disk full, an I/O error, or no memory): NOTHING IS SWEPT and no cursor is kept; the zones keep being served and the next pass (at the next start, or `karictl reload`) starts again", view);
     out->failed = true;
     goto done;
   }
@@ -4826,12 +4837,14 @@ static int recon_delete_locked(const char *view, int64_t source_id, const char *
   rc_lock();
   if (r > 0) RC.s.change_deletes++;
   rc_unlock();
+  if (r < 0 && db_store_full()) rec_noroom_note(-ENOSPC);   /* (the registry does not say why the store refused) */
   return r > 0 ? 1 : r < 0 ? -1 : 0;
 }
 
 /* the views whose database cannot be read now: the scan passes their records and leaves them as they are (the ingest thread's, as the scan is: dns_db_ingest.c dbv_away(), dbv_back()) */
 static uint32_t g_scan_off;                                /* a bit for each view of the store */
 _Static_assert(STORE_MAX_VIEWS <= 32, "g_scan_off has a bit for each view");
+static bool ho_look(store_t *st, const char *view, const char *zone, store_zone_t *z);
 static bool scan_off(int vid) { return vid >= 0 && vid < STORE_MAX_VIEWS && (g_scan_off >> vid & 1); }
 void db_recon_scan_pause(const char *view, bool on) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
@@ -4844,7 +4857,15 @@ void db_recon_scan_pause(const char *view, bool on) {
   }
 }
 
-int db_recon_scan(uint32_t *cursor, unsigned budget, db_scan_item_t *out) {
+/* Is the zone asked for while the store has no room for images (db_store_full())?  A secondary or catalog zone is (its settings: it lives in memory alone), also a primary that is to become one, and the root zone.  A primary
+ * is not: it answers with the version it has until there is room */
+bool db_store_full_takes(const char *view, const char *zone) {
+  store_zone_t z;
+  if (ho_look(atomic_load_explicit(&G.st, memory_order_acquire), view, zone, &z)) return rec_np(z.flags);
+  return !db_store_name_ok(zone);                            /* (the root zone is a zone of the heap directory) */
+}
+
+int db_recon_scan(uint32_t *cursor, unsigned budget, bool full, db_scan_item_t *out) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   if (!st) return 0;
   store_zone_t z;
@@ -4897,6 +4918,7 @@ int db_recon_scan(uint32_t *cursor, unsigned budget, db_scan_item_t *out) {
     else if (z.flags & STORE_F_REJECTED_NEW) want = (z.flags & STORE_F_REJ_LIMIT) != 0;      /* (over a limit: it is held, below, until the configuration changes) */
     else if ((z.flags & STORE_F_SIGNER_HELD) && sig_held_now(z.zid)) want = false;      /* (held for this loader, or for the one before until this one has said which zones wait: the image or the version in memory keeps serving, KNOWN or not; a query for a zone that has neither reads it, and says so: db_store_signer_commit()) */
     else want = z.state == STORE_STATE_KNOWN || (z.flags & (STORE_F_STALE | STORE_F_SIGNER_HELD)) != 0;      /* (a held record of an earlier loader is read as it is) */
+    if (full && !np && !rec_np(z.flags)) want = false;      /* (the body of a primary waits for the room) */
     if (want && !np) {
       rc_lock();
       want = !bits_get(&RC.sec_hold, z.zid) && !bits_get(&RC.wr_hold, z.zid);

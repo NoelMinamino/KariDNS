@@ -4419,7 +4419,7 @@ static int run_proto(int phase, const char *dir) {
             uint32_t cur = 0;
             db_scan_item_t it;
             int items = 0, rc;
-            while ((rc = db_recon_scan(&cur, 64, &it)) != 0)
+            while ((rc = db_recon_scan(&cur, 64, false, &it)) != 0)
                 if (rc == 1) items++;
             CHECK_MSG(items == 0, "db_recon_scan() gave %d item(s) of a store that holds only secondaries' copies", items);
             zref_t zr;
@@ -6295,7 +6295,7 @@ static bool scan_wants(int64_t sid) {
     uint32_t cur = 0;
     db_scan_item_t it;
     for (int guard = 0; guard < 1000; guard++) {
-        const int rc = db_recon_scan(&cur, 4096, &it);
+        const int rc = db_recon_scan(&cur, 4096, false, &it);
         if (rc == 0) return false;
         if (rc == 1 && it.source_id == sid) return true;
     }
@@ -9260,6 +9260,7 @@ static kc_req_t *kc_want(const char *zone, int ms) {
 }
 
 /* the database says this of the zone now (one entry of a CHANGES message), and the Backend has recorded it */
+static int g_kserr;                                                     /* ... and what it said of the store (BATCH_RESULT tag 7) */
 static void kc_change(const char *zone, int64_t sid, int op, int kind, uint64_t gen, bool hold) {
     pc_t c;
     kdb_msg_t m;
@@ -9293,7 +9294,11 @@ static void kc_change(const char *zone, int64_t sid, int op, int kind, uint64_t 
     p_batch_begin(g_ka[0], &g_ke, g_kbid, g_kreq ? KDB_BATCH_ZONE : KDB_BATCH_AUTO, g_kreq);
     p_changes(g_ka[0], &g_ke, g_kbid, g_kreq ? 0 : ++g_kcur, !g_kreq, &c, 1);
     p_batch_end(g_ka[0], &g_ke, g_kbid++, op == KDB_CH_UPSERT ? 1 : 0, op == KDB_CH_DELETE ? 1 : 0);
-    if (!g_kreq) CHECK(p_result(&g_kmain, &m, STORE_IO_WAIT_MS));
+    if (!g_kreq) {
+        const bool ok = p_result(&g_kmain, &m, STORE_IO_WAIT_MS);
+        CHECK(ok);
+        g_kserr = ok ? (int)m.u.batch_result.store_error : -1;
+    }
 }
 #define kc_sec(zone, sid, gen) kc_change(zone, sid, KDB_CH_UPSERT, KDB_ZK_SECONDARY, gen, false)
 #define kc_pri(zone, sid, gen) kc_change(zone, sid, KDB_CH_UPSERT, KDB_ZK_PRIMARY, gen, false)
@@ -9522,7 +9527,7 @@ static bool g_kold;                                                      /* the 
 static void kc_hello(void) {
     kdb_msg_t m;
     kdb_enc_begin(&g_ke, KDB_T_HELLO);
-    kdb_enc_u16(&g_ke, 1, 1); kdb_enc_str(&g_ke, 2, "test-loader"); kdb_enc_str(&g_ke, 3, "sqlite3"); kdb_enc_u32(&g_ke, 4, 4242); kdb_enc_u32(&g_ke, 5, (g_kold ? 0 : KDB_FEAT_STORE) | KDB_FEAT_IMAGE | KDB_FEAT_NOT_READ);
+    kdb_enc_u16(&g_ke, 1, 1); kdb_enc_str(&g_ke, 2, "test-loader"); kdb_enc_str(&g_ke, 3, "sqlite3"); kdb_enc_u32(&g_ke, 4, 4242); kdb_enc_u32(&g_ke, 5, (g_kold ? 0 : KDB_FEAT_STORE) | KDB_FEAT_IMAGE | KDB_FEAT_NOT_READ | KDB_FEAT_BATCH_STATUS);
     kdb_enc_u32(&g_ke, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&g_ke);
     ch_send(g_ka[0], &g_ke);
@@ -9812,6 +9817,7 @@ static void kw_leftover(const char *zone, int64_t s) {
     CHECK_MSG(kc_copy_serial(zone) == 3, "%s: the copy of before is not there (serial %u): the case shows nothing", zone, (unsigned)kc_copy_serial(zone));
 }
 
+static void kt_forget(const char *zone);
 static void kw_review_cases(void) {
     store_zone_t z;
     if (kc_case("same-image", "the database says a zone changed and the body is the one that the store has: the write that says so in the record fails.  It is made again, the record does not stay one whose body is old")) {
@@ -9879,6 +9885,174 @@ static void kw_review_cases(void) {
             }
             CHECK_MSG(out, "%s cannot be taken out of memory afterwards (flags %#x)", zn, (unsigned)dbreg_test_flags("default", zn));
         }
+        atomic_store(&g_room_free, -1);
+        atomic_store(&store_test_jr_floor, -1);
+    }
+    if (kc_case("full-memory", "the store is full: secondaries, catalog consumers and the root zone are asked for all the same, once each; primaries answer with what they have until there is room")) {
+        static const char *const sec[3] = { "fs1.test.", "fs2.test.", "fs3.test." };
+        int64_t ss[3];
+        kc_req_t *r;
+        int a;
+        const int64_t chg = kc_new("fc3.test.", 1), still = kc_new("fc4.test.", 1), cold = kc_new("fc1.test.", 1), mem = kc_new("fc2.test.", 1), back = kc_new("fz1.test.", 1), busy = ++g_ksid, fill = ++g_ksid;
+        CHECK(attach_mem("fc2.test.", 5000) && attach_mem("fc3.test.", 5000));
+        CHECK(kc_become("fz1.test.", back));
+        kc_transfer("fz1.test.", 3);
+        kc_pri("fp2.test.", busy, 1);                                    /* (its request is answered "busy" while the store is full) */
+        kc_req_t *const rb = kc_want("fp2.test.", 10000);
+        kc_pri("fp1.test.", fill, 1);
+        r = kc_want("fp1.test.", 10000);
+        CHECK(r && rb && kc_scan_over(10000));
+        const int nb = kc_count("fz1.test."), n3 = kc_count("fc3.test."), n4 = kc_count("fc4.test.");
+        kw_full(true);
+        kc_send_pri(r, fill, 1);                                         /* (the body that finds the store full) */
+        const int64_t e0 = mono_ms() + 10000;
+        while (!db_store_full() && mono_ms() < e0) kc_poll(20);
+        CHECK(db_store_full());
+        kc_send_busy(rb, busy);
+        /* new zones */
+        const int64_t fp3 = ++g_ksid;
+        kc_pri("fp3.test.", fp3, 1);
+        for (int i = 0; i < 3; i++) kc_change(sec[i], ss[i] = ++g_ksid, KDB_CH_UPSERT, i == 1 ? KDB_ZK_CATALOG : KDB_ZK_SECONDARY, 1, false);
+        for (int i = 0; i < 3; i++) {
+            r = kc_want(sec[i], 5000);
+            CHECK_MSG(r != NULL, "%s is not asked for in 5 s while the store is full: %s", sec[i], kc_recstr(sec[i]));
+            if (i == 2) {                                                /* (a request that fails is made again at its time) */
+                kc_send_busy(r, ss[i]);
+                r = kc_want(sec[i], 5000);
+                CHECK_MSG(r != NULL, "%s is not asked for again in 5 s after the loader was busy", sec[i]);
+            }
+            kc_send_kind(r, ss[i], KC_MASTERS, i == 1 ? KDB_ZK_CATALOG : KDB_ZK_SECONDARY);
+            for (int k = 0; k < 2000 && kc_secondary(sec[i]) != 1; k++) usleep(5000);
+            CHECK_MSG(kc_secondary(sec[i]) == 1, "%s: entry %d (want 1), %s", sec[i], kc_secondary(sec[i]), kc_recstr(sec[i]));
+        }
+        const int64_t root = ++g_ksid;                                   /* (a zone that the store cannot hold) */
+        kc_pri(".", root, 1);
+        r = kc_want(".", 5000);
+        CHECK_MSG(r != NULL, "the root zone is not asked for while the store is full");
+        kc_send_busy(r, root);
+        CHECK_MSG((r = kc_want(".", 5000)) != NULL, "the root zone is not asked for again in 5 s after the loader was busy");
+        kc_send_busy(r, root);
+        CHECK(db_recon_delete("default", root, ".") > 0);
+        kt_forget(".");
+        /* primaries that become secondaries: they go on answering, with the data they had */
+        kc_sec("fc1.test.", cold, 4);
+        kc_sec("fc2.test.", mem, 4);
+        const bool f1 = kc_finish("fc1.test.", cold, 10000), f2 = kc_finish("fc2.test.", mem, 10000);
+        const int a1 = kc_ask_after("fc1.test.", 5000), a2 = kc_ask_after("fc2.test.", 5000);
+        CHECK_MSG(f1 && f2 && a1 == 81 && a2 == 81, "primaries that become secondaries: fc1 done %d, %s; fc2 done %d, %s (want 192.0.2.81)", f1, kc_str(a1), f2, kc_str(a2));
+        /* a secondary that is to be a primary, a changed primary in memory and one that is not: nothing is read before there is room */
+        kc_pri("fz1.test.", back, 5);
+        kc_pri("fc3.test.", chg, 5);
+        kc_pri("fc4.test.", still, 5);
+        kc_poll(300);
+        CHECK_MSG(kc_scan_over(5000), "the scan goes on while the store is full");
+        bool on;
+        const uint64_t i0 = db_ingest_fill_scan(&on);
+        const int q0 = g_nkr;
+        kc_poll(3000);
+        const uint64_t i1 = db_ingest_fill_scan(&on);
+        CHECK_MSG(db_store_full() && g_nkr == q0 && !on && i1 == i0, "full %d: %d request(s) in 3 s, the scan %d, %llu time(s) through the store (want none)", db_store_full(), g_nkr - q0, on, (unsigned long long)(i1 - i0));
+        a = kc_ask("fz1.test.");
+        const int a3 = kc_ask("fc3.test."), a4 = kc_ask_cold("fc4.test.");
+        CHECK_MSG(a == 83 && kc_secondary("fz1.test.") == 1 && a3 == 81 && a4 == 81, "while full: fz1 %s (want 192.0.2.83), fc3 %s, fc4 %s (want 192.0.2.81)", kc_str(a), kc_str(a3), kc_str(a4));
+        CHECK_MSG(kc_count("fp2.test.") == 1 && kc_count("fp3.test.") == 0 && kc_count("fz1.test.") == nb && kc_count("fc3.test.") == n3 && kc_count("fc4.test.") == n4,
+                  "asked for while full: fp2 %d, fp3 %d, fz1 %d, fc3 %d, fc4 %d time(s) (want 0)", kc_count("fp2.test.") - 1, kc_count("fp3.test."), kc_count("fz1.test.") - nb, kc_count("fc3.test.") - n3, kc_count("fc4.test.") - n4);
+        for (int i = 0; i < 3; i++) CHECK_MSG(kc_count(sec[i]) == (i == 2 ? 2 : 1), "%s: asked for %d time(s)", sec[i], kc_count(sec[i]));
+        /* room: the primaries are read, with no entry of the database */
+        kw_full(false);
+        static const struct { const char *zone; uint32_t serial; } p[6] = { { "fp1.test.", 1 }, { "fp2.test.", 1 }, { "fp3.test.", 1 }, { "fz1.test.", 4 }, { "fc3.test.", 2 }, { "fc4.test.", 2 } };
+        const int64_t ps[6] = { fill, busy, fp3, back, chg, still };
+        const int64_t t1 = mono_ms();
+        bool all = false;
+        while (!all && mono_ms() - t1 < 20000) {
+            kc_poll(20);
+            all = true;
+            for (int i = 0; i < 6; i++) {
+                if ((r = kc_open(p[i].zone)) != NULL) kc_send_pri(r, ps[i], p[i].serial);
+                all = kw_stored(p[i].zone, p[i].serial, 0) && all;
+            }
+        }
+        for (int i = 0; i < 6; i++) CHECK_MSG(all || kw_stored(p[i].zone, p[i].serial, 0), "with room: %s %s", p[i].zone, kc_recstr(p[i].zone));
+        CHECK_MSG(kc_until("fz1.test.", 80, 10000, &a), "fz1 with room: %s (want 192.0.2.80)", kc_str(a));
+        CHECK_MSG(kc_until("fc3.test.", 82, 10000, &a), "fc3 with room: %s (want 192.0.2.82)", kc_str(a));
+        CHECK_MSG(kc_until("fc4.test.", 82, 10000, &a), "fc4 with room: %s (want 192.0.2.82)", kc_str(a));
+        atomic_store(&g_room_free, -1);
+        atomic_store(&store_test_jr_floor, -1);
+    }
+    if (kc_case("full-norecord", "there is no room for a record either: changed, new and deleted zones stay as they are, the loader is told, and what it sends again is taken when there is room")) {
+        const int64_t s2 = kc_new("nr2.test.", 1), s3 = kc_new("nr3.test.", 1), s4 = kc_new("nr4.test.", 1), s5 = kc_new("nr5.test.", 1), s1 = ++g_ksid, s6 = ++g_ksid, s7 = ++g_ksid;
+        kc_req_t *r;
+        int a;
+        CHECK(attach_mem("nr2.test.", 5000) && attach_mem("nr4.test.", 5000));
+        kc_pri("nr1.test.", s1, 1);
+        kc_sec("nr6.test.", s6, 1);
+        kc_req_t *const r1 = kc_want("nr1.test.", 10000), *const r6 = kc_want("nr6.test.", 10000);
+        CHECK(r1 && r6 && kc_scan_over(10000));
+        kw_full(true);
+        kc_send_pri(r1, s1, 1);
+        for (int i = 0; i < 2000 && !db_store_full(); i++) usleep(5000);
+        CHECK(db_store_full() && kc_scan_over(10000));
+        store_stats_t ss;
+        store_stats(db_store_handle(), &ss);
+        atomic_store(&g_room_free, (int64_t)ss.reserve_bytes / 2);       /* (below the journal's band) */
+        const int64_t e0 = mono_ms() + 10000;
+        do {
+            kc_poll(50);
+            store_stats(db_store_handle(), &ss);
+        } while (ss.fs_free_bytes > ss.reserve_bytes && mono_ms() < e0);
+        usleep(200000);
+        kc_send_sec(r6, s6, KC_MASTERS);                                 /* (the settings of a secondary that has its record need no write) */
+        for (int i = 0; i < 2000 && kc_secondary("nr6.test.") != 1; i++) usleep(5000);
+        CHECK_MSG(kc_secondary("nr6.test.") == 1, "nr6, a secondary: entry %d (want 1)", kc_secondary("nr6.test."));
+        kc_transfer_x("nr6.test.", 3, false);
+        snapshot_apply_db_delta();
+        a = kc_ask("nr6.test.");
+        CHECK_MSG(a == 83, "nr6 after its transfer: %s (want 192.0.2.83)", kc_str(a));
+        const int q0 = g_nkr;
+        int told = 0, errs = 0;
+        bool rec = false;
+        int64_t e1 = 0;
+        for (int turn = 0; turn < 2 || (!rec && mono_ms() < e1); turn++) {      /* (the loader sends the entries again: twice while it is full, then until they are recorded) */
+            if (turn == 2) kc_poll(200);
+            errs = 0;
+            kc_pri("nr2.test.", s2, 2); errs += g_kserr == ENOSPC;
+            kc_pri("nr3.test.", s3, 2); errs += g_kserr == ENOSPC;
+            kc_sec("nr4.test.", s4, 2); errs += g_kserr == ENOSPC;
+            kc_change("nr5.test.", s5, KDB_CH_DELETE, 0, 0, false); errs += g_kserr == ENOSPC;
+            kc_pri("nr7.test.", s7, 1); errs += g_kserr == ENOSPC;
+            rec = errs == 0;
+            if (turn < 2) told += errs;
+            if (turn != 1) {
+                kc_poll(200);
+                continue;
+            }
+            kc_poll(1000);
+            const int a2 = kc_ask("nr2.test."), a3 = kc_ask_cold("nr3.test."), a4 = kc_ask("nr4.test."), a5 = kc_ask_cold("nr5.test."), a7 = kc_ask("nr7.test.");
+            printf("    no record: changed %s, not in memory %s, to be a secondary %s, deleted %s; %d of 10 entries answered with ENOSPC, %d request(s)\n", kc_str(a2), kc_str(a3), kc_str(a4), kc_str(a5), told, g_nkr - q0);
+            CHECK_MSG(told == 10, "%d of 10 batches with an entry that was not recorded were answered with ENOSPC: the loader goes past the others", told);
+            CHECK_MSG(a2 == 81 && a3 == 81 && a4 == 81 && kc_secondary("nr4.test.") == 0 && a5 == 81, "nr2 %s, nr3 %s, nr4 %s (entry %d), nr5 %s: they do not answer as before (want 192.0.2.81)", kc_str(a2), kc_str(a3), kc_str(a4),
+                      kc_secondary("nr4.test."), kc_str(a5));
+            CHECK_MSG(!kc_rec("nr7.test.", &z) && a7 != 81 && g_nkr == q0 && kc_scan_over(5000), "nr7 %s, %s, %d request(s) while full (want none)", kc_recstr("nr7.test."), kc_str(a7), g_nkr - q0);
+            kw_full(false);
+            e1 = mono_ms() + 20000;
+        }
+        CHECK_MSG(rec, "with room %d of 5 entries cannot be recorded after 20 s", errs);
+        bool all = false;
+        while (!all && mono_ms() < e1 + 20000) {
+            kc_poll(20);
+            if ((r = kc_open("nr1.test.")) != NULL) kc_send_pri(r, s1, 1);
+            if ((r = kc_open("nr2.test.")) != NULL) kc_send_pri(r, s2, 2);
+            if ((r = kc_open("nr3.test.")) != NULL) kc_send_pri(r, s3, 2);
+            if ((r = kc_open("nr7.test.")) != NULL) kc_send_pri(r, s7, 1);
+            if ((r = kc_open("nr4.test.")) != NULL) kc_send_sec(r, s4, KC_MASTERS);
+            all = kw_stored("nr1.test.", 1, 0) && kw_stored("nr2.test.", 2, 0) && kw_stored("nr3.test.", 2, 0) && kw_stored("nr7.test.", 1, 0) && kc_secondary("nr4.test.") == 1;
+        }
+        CHECK_MSG(all, "with room: nr1 %s, nr2 %s, nr3 %s", kc_recstr("nr1.test."), kc_recstr("nr2.test."), kc_recstr("nr3.test."));
+        CHECK_MSG(all, "with room: nr7 %s, nr4 %s, entry %d (want 1)", kc_recstr("nr7.test."), kc_recstr("nr4.test."), kc_secondary("nr4.test."));
+        CHECK_MSG(kc_until("nr2.test.", 82, 10000, &a), "nr2 with room: %s (want 192.0.2.82)", kc_str(a));
+        CHECK_MSG(kc_until("nr3.test.", 82, 10000, &a), "nr3 with room: %s (want 192.0.2.82)", kc_str(a));
+        CHECK_MSG(kc_until("nr7.test.", 81, 10000, &a), "nr7, new, with room: %s (want 192.0.2.81)", kc_str(a));
+        CHECK_MSG(!kc_rec("nr5.test.", &z) && (a = kc_ask("nr5.test.")) != 81, "nr5, deleted, with room: %s, %s", kc_recstr("nr5.test."), kc_str(a));
         atomic_store(&g_room_free, -1);
         atomic_store(&store_test_jr_floor, -1);
     }

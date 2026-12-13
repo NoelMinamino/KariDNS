@@ -4630,12 +4630,12 @@ static void test_space(int mode) {
   CHECK(first_known != 0);
   CHECK(st.degraded_puts >= 20);
   CHECK(st.enospc_events >= st.degraded_puts);
-  CHECK_EQ(log_count(3, "no room for zone images"), 1);                    /* once a minute: the degraded state began (degraded_begin() says it) */
+  CHECK_EQ(log_count(3, "no room for zone images"), 1);                    /* once: the degraded state began (degraded_begin() says it) */
   /* the state now: still degraded, or it ended since the last degraded put (room can come back between the puts and this read, see below: CI flake row 106, 26 degraded
    * puts and the state over at this store_stats()); then the end was said and every mark of the state went with it */
   for (int k = 0; k < 20; k++) {                                         /* (an end that runs on another thread now: its marks and its line are not one step; up to 2 s for them) */
     const bool deg = (st.state & STORE_ST_DEGRADED_NOSPC) && st.space_level == 2 && st.degraded_since_unix != 0;
-    const bool ended = !(st.state & STORE_ST_DEGRADED_NOSPC) && st.space_level != 2 && st.degraded_since_unix == 0 && log_count(6, "there is room again") >= 1;
+    const bool ended = !(st.state & STORE_ST_DEGRADED_NOSPC) && st.space_level != 2 && st.degraded_since_unix == 0 && log_count(5, "there is room again") >= 1;
     if (deg || ended) break;
     usleep(100000);
     store_stats(s, &st);
@@ -4645,7 +4645,7 @@ static void test_space(int mode) {
     CHECK(st.degraded_since_unix != 0);
   } else {
     printf("  (the room came back before the check: free %" PRIu64 ")\n", st.fs_free_bytes);
-    CHECK(log_count(6, "there is room again") >= 1);
+    CHECK(log_count(5, "there is room again") >= 1);
     CHECK(st.space_level != 2);
     CHECK_EQ(st.degraded_since_unix, 0);
   }
@@ -4711,6 +4711,22 @@ static void test_space(int mode) {
   store_stats(s, &st);
   CHECK_EQ(st.degraded_puts, 1);
   CHECK(st.state & STORE_ST_DEGRADED_NOSPC);
+  /* while it lasts the line comes again from the tick, with nothing refused: every 10 minutes (here every ms, by the hook) */
+  log_clear();
+  atomic_store(&store_test_full_say_ms, 0);
+  CHECK_EQ(store_checkpoint(s), 0);
+  CHECK_EQ(log_count(3, "no room for zone images"), 0);
+  atomic_store(&store_test_full_say_ms, 1);
+  for (int k = 0; k < 100 && log_count(3, "no room for zone images") < 2; k++) {
+    store_tick(s);
+    usleep(100000);
+  }
+  atomic_store(&store_test_full_say_ms, 0);
+  store_stats(s, &st);
+  printf("  the line of the full store: %d time(s) more with nothing refused\n", log_count(3, "no room for zone images"));
+  CHECK(log_count(3, "no room for zone images") >= 2);
+  CHECK(log_count(3, "Changes of the database are not taken until there is room; zones go on answering with what they have") >= 2);
+  CHECK_EQ(st.degraded_puts, 1);
   /* 3. the way back: zones are deleted (the room comes from the cleaner), then a zone is stored again and the state ends */
   log_clear();
   unsigned ndel = 0;
@@ -4728,7 +4744,7 @@ static void test_space(int mode) {
   CHECK(verify_i(s, 0, first_known, 2));
   CHECK(!(st.state & STORE_ST_DEGRADED_NOSPC));
   CHECK_EQ(st.space_level, 0);
-  CHECK(log_count(6, "there is room again") >= 1);
+  CHECK(log_count(5, "there is room again") >= 1);
   CHECK_EQ(st.degraded_since_unix, 0);
   check_consistent(s, "space 3");
   store_test_fs_free = NULL;

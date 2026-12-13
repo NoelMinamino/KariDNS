@@ -178,9 +178,15 @@ bool db_recon_cursor_get(const char *view, uint64_t *cursor, uint8_t *ident, siz
 /* make the cursor durable (the entries it covers are recorded); a view whose guard holds a sweep back keeps no cursor (db_recon_end() made it invalid), so that a restart makes a pass again */
 void db_recon_cursor_put(const char *view, uint64_t cursor, const uint8_t *ident, size_t ident_len);
 /* a zone whose body is wanted (the background fetch): the records KNOWN or STALE that were not refused, the secondary and catalog records once per run.  *cursor: the zone id to continue at;
- * budget: how many zones to look at.  1: an item; 0: the end of the store (cursor at the end); 2: the budget is used up without an item */
+ * budget: how many zones to look at.  full: the store has no room for images, only the zones that db_store_full_takes().  1: an item; 0: the end of the store (cursor at the end); 2: the budget is used up without an item */
 typedef struct { char view[STORE_VIEW_NAME_MAX + 1]; char zone[STORE_NAME_MAX + 2]; int64_t source_id; uint32_t zid; bool nonstore; uint64_t stamp_gen, stamp_time; } db_scan_item_t;
-int db_recon_scan(uint32_t *cursor, unsigned budget, db_scan_item_t *out);
+int db_recon_scan(uint32_t *cursor, unsigned budget, bool full, db_scan_item_t *out);
+/* is the zone asked for while the store is full?  A secondary or catalog zone is (its settings), also a primary that is to become one, and the root zone; any other primary waits for the room */
+bool db_store_full_takes(const char *view, const char *zone);
+/* an entry of the loader could not be recorded since the last call, as the disk has no room for a record: the loader is told to send the batch again (BATCH_RESULT tag 7) */
+bool db_recon_noroom_take(void);
+/* is the line about an entry that could not be recorded due?  *last: when it was said; while the store is full once in ten minutes */
+bool db_store_entry_line(_Atomic int64_t *last);
 /* the scan passes the records of this view (on) until it is let go: its database cannot be read now.  The thread of the scan calls it */
 void db_recon_scan_pause(const char *view, bool on);
 /* the fetch of a secondary or catalog zone failed: it is wanted again at the next pass of the scan */

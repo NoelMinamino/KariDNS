@@ -594,6 +594,12 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A full zone store threw away the stored version of a zone that changed** (#TBD): when there was no room for the new version, the old one was released, and after a restart without the
   database the zone had no data. The stored version is kept now until the new one is stored. Until there is room, a zone that is in memory answers with the new version and stays in
   memory, also above `memory-limit`; a zone that is not in memory answers with the stored version (before, it was read from the database).
+- **With a full zone store the secondary zones of the database were never served, and changes could be lost** (#TBD): the rule is now: while the zone store has no room, changes of the
+  database are not taken, every zone goes on answering with what it has, and when there is room again the server catches up by itself. `SLAVE` and `CONSUMER` zones, which live in memory
+  and need no room, are served meanwhile, also after a restart (before, every query for them was REFUSED). A zone whose record could not be changed (its kind, a new or a deleted zone)
+  stays as it is until there is room, and the loader sends the change again; before, it went past it, and the change was not seen before the next reload or restart.
+- **A full zone store is seen in syslog all the time** (#TBD): an ERROR when it begins and every ten minutes while it lasts, also when nothing is refused, and a NOTICE when there is room
+  again. The lines about single entries and batches that could not be recorded come at most every ten minutes meanwhile.
 - **A record of the zone store could go on saying that its data is old** (#TBD): when the new version of a zone was the one that is stored already and the write that says so failed,
   it was taken for done and not made again before a restart. A first fill also looked for an old copy of every new zone in a store that has no copies.
 - **An old stored copy of a database zone could come back** (#TBD): when a zone had been a secondary, then a primary, and became a secondary again, and the stored copy of its first time as

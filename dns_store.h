@@ -854,6 +854,7 @@ uint64_t store_test_mem_limit(store_t *s);
 void store_test_bulk_dump(store_t *s, char *buf, size_t n);
 /* the first back-off of the checkpoint that ends a bulk fill after a failure (0: 1 s; it doubles up to 5 min) */
 extern _Atomic uint32_t store_test_bulk_end_ms;
+extern _Atomic uint32_t store_test_full_say_ms;   /* tests: the ERROR of a full store is repeated after this time (0: 10 minutes) */
 /* 0.7, the index delta and the file builder (THE INDEX DELTA in dns_store.c): the memtable bytes (0: the default), the runs merged at once (0: 8), the builder's window in slots (0: 64 MiB / 8),
  * the index size up to which a growth inside the mutex is made at one half in anonymous memory (0: 64 MiB); the steps of a spill, a merge and a build (a test kills the process there); a write
  * of a run (1), a bucket (2) or a generation (3) fails with the -errno that the fault returns (0: none), and a non-zero answer for 4 makes the buffer of a run fail to be allocated (-ENOMEM);

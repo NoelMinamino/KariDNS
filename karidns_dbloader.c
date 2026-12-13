@@ -843,6 +843,10 @@ struct lio {
     uint64_t batch_seq;
     uint64_t batches_ended, batch_results;   /* BATCH_ENDs sent / BATCH_RESULTs received: a load waits for the difference */
     uint32_t batch_store_err;            /* 0.7: BATCH_RESULT tag 7 of the batch being waited for (the errno; 0 = recorded) */
+    unsigned store_tries;                /* ... such batches in a row */
+    _Atomic int64_t store_said_ms;       /* ... and when that was logged last: once when it begins, then every 10 minutes */
+    bool store_quiet;                    /* ... the last one was not */
+    int64_t store_retry_at;              /* ... the next load that only repeats one is not made before (store_retry_ms()) */
     uint64_t n_results, n_rejected, n_shadowed;   /* ZONE_RESULTs of the current batch */
     char first_reject[130];
     /* the inventory and the per-view state, by view name */
@@ -6902,6 +6906,15 @@ static void view_source(const db_driver_t *drv, const lview_t *v, db_source_t *s
     src->bad_rows = false;                               /* (store_view(), run_view_once() and run_check() say what their reads are) */
 }
 
+/* The wait before a load that repeats a batch the Backend's store could not record: 1 s doubled up to 60 s, and at least four
+ * times what the load took (up to 5 min): a source without a change log is listed whole, and the settings of every secondary
+ * zone are read, each time, so a full disk must not make that go on without a pause. */
+static int64_t store_retry_ms(unsigned tries, int64_t took_ms) {
+    int64_t ms = tries < 6 ? (int64_t)1000 << tries : 60000;
+    int64_t load = took_ms < 75000 ? took_ms * 4 : 300000;
+    return ms > load ? ms : load;
+}
+
 /* One batch: the difference between the databases and the Backend's inventory, for every view (only_view >= 0: for that
  * view; only_zone: for that zone, read whatever its serial; req_id: the RELOAD_REQ the batch answers; force: send even
  * a version the Backend has; reconcile: read every zone and let the digest decide).  The batch is sent when something
@@ -6909,6 +6922,8 @@ static void view_source(const db_driver_t *drv, const lview_t *v, db_source_t *s
  * could not be read (logged; the caller retries), -1 = fatal (stream, memory, stop). */
 static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const char *only_zone, uint64_t req_id,
                    bool force, bool reconcile) {
+    const int64_t load_t0 = dns_mono_ms();
+    io->store_quiet = false;
     const lcfg_t *c = &io->cfg;
     const db_driver_t *drv = driver_find(c->driver);
     if (!drv) return -1;
@@ -7032,10 +7047,17 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
                 io->vst[i].ident_len = vsave[i].ident_len;
             }
             for (size_t i = nsave; i < io->nvn; i++) vs_cursor(&io->vst[i], io->vst[i].seq, false);   /* (a view first read by this batch: listed again) */
-            lg(LOG_ERR, "the Backend's store could not record batch %llu (%s): the changes of the batch are read again by the next load", (unsigned long long)x->batch_id,
+            io->store_quiet = !dns_said_once_per(&io->store_said_ms, dns_mono_ms(), 600000);
+            if (!io->store_quiet) lg(LOG_ERR, "the Backend's store could not record batch %llu (%s): the changes of the batch are read again by the next load", (unsigned long long)x->batch_id,
                strerror((int)io->batch_store_err));
             io->batch_store_err = 0;
+            io->store_retry_at = dns_mono_ms() + store_retry_ms(io->store_tries++, dns_mono_ms() - load_t0);
             errs++;
+        } else {
+            io->store_tries = 0;
+            io->store_quiet = false;
+            atomic_store_explicit(&io->store_said_ms, 0, memory_order_relaxed);
+            io->store_retry_at = 0;
         }
         lgd(2, "batch %llu: the Backend answered %llu zone(s), %llu rejected, %llu hidden by karidns.conf", (unsigned long long)x->batch_id,
             (unsigned long long)io->n_results, (unsigned long long)io->n_rejected, (unsigned long long)io->n_shadowed);
@@ -7902,6 +7924,7 @@ static int auto_view(ctx_t *x, struct lio *io, const lview_t *v, uint16_t slot, 
             vs->lerr[0] = '\0';
         } else {                                                       /* the database could not be read: try again at the next poll time */
             vs->flush_at = dns_mono_ms() + (int64_t)poll_ms;
+            if (vs->flush_at < io->store_retry_at) vs->flush_at = io->store_retry_at;
             auto_set_err(io, slot, true, "cannot read the database", x->errtext[0] ? x->errtext : "the database could not be read");
         }
     }
@@ -8657,7 +8680,8 @@ static int run_stream(int fd) {
                 io->fz.on = false;                           /* a database error: retry with backoff, do not crash (design 1.2) */
                 retry_pending = true;
                 retry_at = dns_mono_ms() + (int64_t)backoff * 1000;
-                lg(LOG_WARNING, "retrying in %u s", backoff);
+                if (retry_at < io->store_retry_at) retry_at = io->store_retry_at;
+                if (!io->store_quiet) lg(LOG_WARNING, "retrying in %lld s", (long long)((retry_at - dns_mono_ms() + 999) / 1000));
                 if (backoff < 30) backoff *= 2;
             }
         }

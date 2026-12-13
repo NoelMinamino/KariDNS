@@ -333,7 +333,8 @@ typedef struct {
   uint32_t ndbv;
   int32_t bg_probe;            /* ... the request bulk_take() has in hand is the probe of this one, + 1 (0: no probe) */
   bool bg_idle_logged;
-  bool bg_full_logged;         /* ... the scan ended for a full store (bulk_take()): said once until there is room */
+  bool bg_full;                /* ... the store is full (bulk_take()): said once until there is room */
+  bool lt_full;                /* a zone of the list (lt) waits for room in the store: its time is past */
   bool batch_force;              /* the batch answers a `karictl reload -force`: its pass is not held back by the mass-delete guard */
   uint64_t all_force_id;       /* the request id of the last `reload -force` of everything */
   bool ch_failed;                /* an entry of this pass / drain could not be recorded: its cursor is not kept */
@@ -3202,6 +3203,7 @@ static void on_batch_end(ing_t *g, const kdb_msg_t *m) {
   const kdb_batch_end_t *b = &m->u.batch_end;
   sync_all(g);
   const int sr = db_store_batch_end();                   /* 0.7 store S2: what the batch wrote to the store is made durable (after sync_all(): the reconcile thread's records are in it) */
+  if (db_recon_noroom_take()) g->b_store_err = ENOSPC;   /* (an entry could not be recorded: without this the loader went past it, and a new zone or a change was not seen before a restart) */
   if (sr < 0) g->b_store_err = -sr;                     /* (else what a zone of the batch set: job_finish(), round 3) */
   if (sr < 0 && !(g->loader_feat & KDB_FEAT_BATCH_STATUS))
     syslog(LOG_ERR, "[DB] batch %llu: the store could not record it (%s) and the loader cannot be told (it does not read BATCH_RESULT tag 7): it is read again only after a restart",
@@ -3436,11 +3438,12 @@ static void later_put(ing_t *g, const ing_freq_t *r, uint32_t zid) {
   db_recon_scan_retry(zid);
   if (g->lt_over_ms == 0) g->lt_over_ms = dns_mono_ms() + ING_LATER_MAX_MS;
 }
-/* milliseconds to the next one, 0: now; -1: none, or none is asked for now (no loader, a full store: bulk_take(); the room that comes back wakes this thread) */
+/* milliseconds to the next one, 0: now; -1: none, or none is asked for now (no loader; a full store and only zones whose body needs room: the room that comes back wakes this thread, bulk_take()) */
 static int64_t later_wait(const ing_t *g) {
-  if ((g->lt_n == 0 && g->lt_over_ms == 0) || g->fetch_fd < 0 || !g->store_proto || db_store_full()) return -1;
+  if ((g->lt_n == 0 && g->lt_over_ms == 0) || g->fetch_fd < 0 || !g->store_proto) return -1;
   int64_t at = g->lt_n > 0 ? g->lt_due : g->lt_over_ms;
   if (g->lt_over_ms && g->lt_over_ms < at) at = g->lt_over_ms;
+  if (at == INT64_MAX) return -1;
   const int64_t d = at - dns_mono_ms();
   return d > 0 ? d : 0;
 }
@@ -3452,6 +3455,7 @@ static bool later_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, int64_t *si
     bulk_kick(g);
   }
   if (g->lt_n == 0 || g->lt_due > now) return false;
+  const bool full = db_store_full();
   int64_t next = INT64_MAX;                              /* (of those that stay) */
   uint32_t pick = UINT32_MAX;
   for (uint32_t k = 0; k < g->lt_n;) {
@@ -3460,6 +3464,11 @@ static bool later_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, int64_t *si
       const int vi = view_db_index(g, g->lt[k].view);
       if (vi < 0 || !db_recon_held(g->lt[k].zid)) {      /* (the zone changed: the scan asks for it; or the view left) */
         g->lt[k] = g->lt[--g->lt_n];
+        continue;
+      }
+      if (full && !db_store_full_takes(g->lt[k].view, g->lt[k].zone)) {      /* (its body needs room: not looked at again before there is some) */
+        g->lt_full = true;
+        k++;
         continue;
       }
       const struct ing_dbv *const v = dbv_get(g, g->lt[k].view, false);
@@ -4078,8 +4087,10 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
   }
   changes_flush(g, c, vname, ents, re, is_req, nq, &wanted, &unst);
   if (c->last) {                                           /* the drain is complete up to this cursor, and every entry is in the store: it may be made durable */
-    if (g->ch_failed) syslog(LOG_ERR, "[DB] view '%s': an entry of the changes could not be recorded; the cursor is not kept, the next start reads the changes again", vname);
-    else db_recon_cursor_put(vname, c->cursor, c->ident_len ? c->ident : NULL, c->ident_len);
+    static _Atomic int64_t said;
+    if (g->ch_failed) {
+      if (db_store_entry_line(&said)) syslog(LOG_ERR, "[DB] view '%s': an entry of the changes could not be recorded; the cursor is not kept, the changes are read again (by the next start, or now and then while the disk has no room)", vname);
+    } else db_recon_cursor_put(vname, c->cursor, c->ident_len ? c->ident : NULL, c->ident_len);
     g->ch_failed = false;
   }
   if (wanted) bulk_kick(g);
@@ -4937,7 +4948,12 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
   g->lt_has = false;
   dbv_probe_back(g);
   dbv_tick(g);
-  if ((g->lt_n > 0 || g->lt_over_ms) && fill_room(g, atomic_load_explicit(&g_fill_max, memory_order_relaxed)) && !db_store_full() && later_take(g, q, zid, sid)) {
+  const bool full = db_store_full();
+  if (g->lt_full && !full) {                             /* (the zones that waited for it are due) */
+    g->lt_full = false;
+    g->lt_due = dns_mono_ms();
+  }
+  if ((g->lt_n > 0 || g->lt_over_ms) && fill_room(g, atomic_load_explicit(&g_fill_max, memory_order_relaxed)) && later_take(g, q, zid, sid)) {
     *back = g->bg_zid;
     *np = false;
     return true;
@@ -4946,21 +4962,17 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
     fill_thr_end(g);                                     /* (the fill does not ask for its limit now: not a hold) */
     return false;
   }
-  if (db_store_full()) {                                 /* 0.7: no room for images: a body would be kept without one, and asked for again in the next round.  The scan ends (and an unlogged first fill with
-                                                          * it); the room that comes back starts it again (db_recon_want(), db_store's room_again hook) */
-    scan_set(g, false);
-    atomic_fetch_add_explicit(&g_scan_idle, 1, memory_order_release);
-    if (!g->bg_full_logged) logev_post(LOGC_DATABASE, 1, NULL, 0, "[DB] the store has no room for zone images: the bodies the reconcile wants are asked for when there is room again");
-    g->bg_full_logged = true;
-    return false;
-  }
-  g->bg_full_logged = false;
+  /* 0.7: no room for images: a body would be kept without one, and asked for again in the next round.  The scan passes the zones whose body waits for the room (db_store_full_takes()) and asks for the others, which live
+   * in memory alone; it ends as ever (and an unlogged first fill with it), and the room that comes back starts it again from the first zone (db_recon_want(), db_store's room_again hook) */
+  if (full && !g->bg_full)
+    logev_post(LOGC_DATABASE, 1, NULL, 0, "[DB] the store has no room for zone images: the bodies of primary zones that the reconcile wants are asked for when there is room again; the settings of secondary and catalog zones are asked for now");
+  g->bg_full = full;
   if (!fill_room(g, fill_limit(g))) return false;      /* (0.7 first-fill latency: its own limit, not places of fetch-concurrency) */
   for (int round = 0; round < 4; round++) {
     db_scan_item_t it;
     *back = g->bg_zid;
     if (g->bg_zid < g->quiet_zid) g->quiet_zid = g->bg_zid;      /* (it began anew) */
-    int rc = db_recon_scan(&g->bg_zid, ING_BULK_LOOK, &it);
+    int rc = db_recon_scan(&g->bg_zid, ING_BULK_LOOK, full, &it);
     if (rc == 2) continue;
     if (rc == 0) {                                       /* the end of the store */
       int64_t at;
@@ -4984,7 +4996,7 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
       } else {
         scan_set(g, false);
         atomic_fetch_add_explicit(&g_scan_idle, 1, memory_order_release);     /* (the end of an unlogged first fill waits for this, db_ingest_fill_scan()) */
-        if (!g->bg_idle_logged) {
+        if (!g->bg_idle_logged && !full) {
           g->bg_idle_logged = true;
           logev_post(LOGC_DATABASE, 1, NULL, 0, "[DB] the bodies the reconcile wanted are all asked for");
         }
