@@ -1,4 +1,4 @@
-.TH KARIDNS\-WEBADMIN 8 "2026-12-11" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-WEBADMIN 8 "2026-12-14" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-webadmin.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-webadmin \- the service that gives people and programs an HTTP API for
@@ -429,7 +429,10 @@ socket): the rate limits and the log use the address the proxy reports in
 and only from a trusted proxy is the header believed (an entry with a port,
 \fB203.0.113.5:54321\fR or \fB[2001:db8::1]:54321\fR, counts as its
 address). Without it every client has the proxy's address and shares one login
-limit.
+limit; \fB\-\-check\fR and the start warn of that (the service listens on
+loopback or a socket, \fBpublic\-origin\fR is not this machine,
+\fBtrusted\-proxy\fR is empty). The sample file sets it for a proxy on the same
+machine.
 .SS nginx
 .RS 2
 .nf
@@ -553,8 +556,9 @@ has location / ECS tags or tinydns attributes (\fBtagged\fR), is a DNSSEC type,
 a record has no text form or is switched off, the type is not in the person's
 policy, or the name is outside a subdomain master's suffix or at the apex. The
 SOA is shown and is only edited by a global master, in a form of its own that
-says the service writes the next serial whatever is typed, and that there is no
-precondition on it.
+says the service writes the next serial whatever is typed; if somebody changed
+the SOA meanwhile (more than its serial), the change is refused like that of any
+other record set.
 .IP \(bu 2
 \fBEditing is a draft.\fR Edit, Add and Delete put an entry into a change set
 that lives in the memory of the page (nothing is stored in the browser: closing
