@@ -16,6 +16,8 @@ ones the pull request bodies report; the host, load and method are in the pull r
 - **Zone transfers out of an expired secondary follow the query rule** (review of 2026-12-11, R2-1): a downstream secondary that
   transferred from an expired KariDNS secondary with `serve-stale no` (or past `secondary-stale-max`) now gets SERVFAIL + EDE 24 instead
   of the expired zone, as its queries did; with `serve-stale yes` (the default) and no `secondary-stale-max` nothing changes.
+- **WebAdmin API: what a script may notice** (#TBD):
+  - `POST /principals/{id}/credentials` with `reset-totp`, and `PUT` / `DELETE /principals/{id}/oidc` when they change or remove a link, revoke the API tokens of that user.
 - **WebAdmin API tokens and the credential actions** (review of 2026-12-11, R4-2, R4-3, R4-4, R4-10). What API clients must change:
   - **A token can no longer** make principals (`POST /principals`), set a password (`PUT /principals/{id}/password`), reset TOTP or unlock
     (`POST /principals/{id}/credentials`), link or unlink an identity (`PUT` / `DELETE /principals/{id}/oidc`), make a `global_master` grant (`POST /grants`) or
@@ -269,6 +271,9 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 
 Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
 
+- **WebAdmin: an administrator's repair of an account left its API tokens** (#TBD, review of 2026-12-11, R4-11): a changed or removed identity link and a TOTP reset ended the sessions of
+  the user, but not the tokens made in them, which went on working until they expired (up to 365 days). They are revoked now, as they are when the user is disabled or an
+  administrator sets its password. The user's own TOTP confirmation keeps them.
 - **WebAdmin credential lifecycle** (review of 2026-12-11, R4-2, R4-3, R4-4, R4-6, R4-10):
   - R4-2: a global API token could make a user with a password and grant it `global_master`, set any user's password, reset another user's TOTP and link an
     identity to another global master: a stolen token became a login of its own. These routes are for a login session only now (403 `session-only`): making

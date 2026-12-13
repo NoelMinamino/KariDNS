@@ -213,7 +213,7 @@ test('S11: one user: details, the state of its sign-in, unlock and the TOTP rese
   await ui.click(ui.button(/^Reset two-step verification$/));
   await ui.click(ui.button(/^Yes$/));
   assert.deepEqual(sent[1], { action: 'reset-totp' });
-  assert.match(ui.text(), /Two-step verification was reset and the sessions of the user ended\./);
+  assert.match(ui.text(), /Two-step verification was reset, the sessions of the user ended and its tokens were revoked\./);
   assert.equal(ui.button(/^Reset two-step verification$/), null);
   // a refusal of the action
   st.creds = CREDS;

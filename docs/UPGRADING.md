@@ -244,6 +244,8 @@ For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `co
 - Until the SQL is applied `karidns-webadmin --check` and the service refuse to start with `missing tables:
   auth.preferences` or the names of the missing privileges.
 - `karidns-webadmin --check` also warns about API tokens that belong to groups (the API no longer makes them).
+- **Scripts that use the WebAdmin API** may notice (details in [CHANGES.md](../CHANGES.md), "WebAdmin API: what a script may notice"):
+  - an administrator's TOTP reset and a changed or removed identity link revoke the API tokens of that user: make new ones.
 - The server, `karidns-dbloader` and `karicheck db` use none of the WebAdmin objects, so a server-only installation
   has nothing to apply. (A PowerDNS database that has none of the `karidns_*` files yet is read as it is, without a change log; the
   steps from there to everything are in [karidns-dbloader.md](karidns-dbloader.md), "Migrating from PowerDNS".)
