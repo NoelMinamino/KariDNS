@@ -88,6 +88,9 @@ export async function login(ctx) {
   let wrapped;
   if (creds.totp_enabled) {
     if (!body.totp) throw new ApiError(401, 'totp-required', 'a TOTP code is needed');
+    // M9: the codes of an account have one limit for all addresses, the one of /auth/totp: whoever is here knows the password, so a stranger cannot use it up
+    const full = app.buckets.loginUser.take(`reauth:${p.id}`);
+    if (full) throw new ApiError(429, 'rate-limited', 'too many code checks', { headers: { 'Retry-After': String(full) } });
     const sec = JSON.parse(unwrapSecret(app.key, p.id, creds.totp_secret) ?? 'null');
     const step = sec && totpVerify(Buffer.from(sec.s, 'hex'), body.totp, now / 1000, { lastStep: sec.u });
     if (step === null || step === undefined) {

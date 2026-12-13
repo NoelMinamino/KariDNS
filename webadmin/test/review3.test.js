@@ -357,3 +357,31 @@ test('R4-17: an expect on the SOA is compared without its serial: the same timer
     await d.close();
   }
 });
+
+// ---------------------------------------------------------------------------------------------------------------------------------- M9
+test('M9: the code at the sign-in has a limit per account, from whatever address it is tried; a password has none', async () => {
+  let at = Date.now();
+  const d = await deploy({ now: () => at, settings: { 'trusted-proxy': '127.0.0.1, ::1', 'rate-login': 5 } });
+  try {
+    await cast(d);
+    const e = await enrol(d, await d.login('dom', DOM_PW), DOM_PW);
+    at += 120000;
+    let n = 0;
+    // (a network is used once, so neither its bucket nor its lock counts)
+    const from = (body) => d.request('POST', '/auth/login', { body: { user: 'dom', password: DOM_PW, ...body }, headers: { 'X-Forwarded-For': `198.18.${++n}.1` } });
+    const good = () => hotp(e.secret, totpStep(at / 1000));
+    const wrong = () => String((Number(good()) + 500000) % 1000000).padStart(6, '0');
+    for (let i = 0; i < 20; i++) assert.equal(type(await from({ password: `wrong ${i}` })), 'invalid-credentials', 'passwords: a stranger cannot use up the sign-in of the account');
+    for (let i = 0; i < 8; i++) assert.equal(type(await from({})), 'totp-required', 'a sign-in without a code is no guess');
+    const got = [];
+    for (let i = 0; i < 7; i++) got.push((await from({ totp: wrong() })).status);
+    assert.deepEqual(got, [401, 401, 401, 401, 401, 429, 429]);
+    const held = await from({ totp: good() });
+    assert.deepEqual([held.status, type(held)], [429, 'rate-limited']);
+    assert.ok(Number(held.headers.get('retry-after')) > 0);
+    at += 60000;
+    assert.equal((await from({ totp: good() })).status, 200, 'a minute later the owner signs in');
+  } finally {
+    await d.close();
+  }
+});
