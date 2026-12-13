@@ -1485,6 +1485,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   else meanwhile: not its other TCP connections, not its UDP queries. The threads of the forward and program zones waited the same way. No thread waits for a client now: the
   part of an answer that the client does not take at once stays with its connection, which is not read meanwhile, and goes out when the client reads again. The limit is as before,
   `tcp-idle-timeout` for each answer, then the connection is reset. An answer that is taken at once (nearly all of them) is sent as before. Zone transfers have a thread each and are not changed.
+- **A query with thousands of questions was read to its end before it was refused** (#TBD): more than one question is a FORMERR (RFC 9619), but all of them were read and compared first.
+  With more than 64 questions KariDNS now answers FORMERR at once, without the questions. Up to 64 it answers as BIND does, as before.
 - Test-timing flakes fixed on the way (#189, #190, #207, #231, #232, #235 and the `tests:` pull requests) change no
   behaviour.
 

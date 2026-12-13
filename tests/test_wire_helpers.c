@@ -867,6 +867,35 @@ static void test_error_qd_echo(void) {
 #undef Q
 }
 
+/* A QUERY never has many questions (RFC 9619): above DNS_MAX_QUERY_QUESTIONS none is read and none is echoed */
+static void test_many_questions(void) {
+    printf("[TEST] dns_question_section_check: a QUERY with more than 64 questions is not read...\n");
+    static uint8_t m[DNS_HEADER_SIZE + 64 + 65536 * 6], b[64 + 65536 * 6];
+    size_t n = sizeof(WWW_EXAMPLE_COM), at64 = 0;
+    memcpy(b, WWW_EXAMPLE_COM, n);
+    b[n] = 0; b[n + 1] = 1; b[n + 2] = 0; b[n + 3] = 1;
+    n += 4;
+    for (unsigned i = 1; i < 10000; i++) {                  /* the same name (a pointer to the first), a type of its own */
+        if (i == 64) at64 = n;
+        const uint8_t q[6] = { 0xC0, 12, (uint8_t)((i + 1) >> 8), (uint8_t)(i + 1), 0, 1 };
+        memcpy(b + n, q, sizeof(q));
+        n += sizeof(q);
+    }
+    dns_qsection_t qs;
+    dns_question_section_check(m, qe_msg(m, 0, 64, b, at64), &qs);
+    CHECK(qs.ok && qs.echo == 64 && qs.n_read == 64 && qs.read_end == DNS_HEADER_SIZE + at64);
+    dns_question_section_check(m, qe_msg(m, 0, 65, b, at64 + 6), &qs);
+    CHECK(!qs.ok && qs.echo == 0 && qs.n_read == 0 && qs.read_end == DNS_HEADER_SIZE);
+    dns_question_section_check(m, qe_msg(m, 0, 10000, b, n), &qs);
+    CHECK(!qs.ok && qs.echo == 0 && qs.n_read == 0);
+    uint8_t res[512];
+    const size_t len = qe_msg(m, 0, 65, b, at64 + 6);
+    CHECK(dns_build_error_response_qs(NULL, m, len, res, sizeof(res), 1, 0, dns_error_qd_echo(m, len), NULL, false, NULL) == DNS_HEADER_SIZE);
+    CHECK((res[3] & 15) == 1 && res[4] == 0 && res[5] == 0);      /* FORMERR, QDCOUNT 0 */
+    dns_question_section_check(m, qe_msg(m, 4, 65, b, at64 + 6), &qs);
+    CHECK(qs.ok && qs.echo == 65);                          /* (another opcode: as before) */
+}
+
 static void test_error_response_no_opt(void) {
     printf("[TEST] dns_build_error_response: no OPT on a FORMERR for a bad question section (BIND: the parse stops before the OPT)...\n");
     uint8_t m[128], b[64], res[128];
@@ -3665,6 +3694,7 @@ int main(void) {
     test_packet_has_tsig();
     test_skip_wire_name();
     test_error_qd_echo();
+    test_many_questions();
     test_error_response_no_opt();
     test_name_compression();
     test_cookie_and_edns_wire_parsing();

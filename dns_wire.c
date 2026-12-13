@@ -6091,6 +6091,7 @@ static bool question_section_walk(const uint8_t *req, size_t req_len, uint16_t *
     *n_read = 0;
     if (end) *end = DNS_HEADER_SIZE;
     if (qd == 0) return true;
+    if (opcode == 0 && qd > DNS_MAX_QUERY_QUESTIONS) return false;   /* KariDNS: refused anyway (RFC 9619), so they are not read */
     if (wire_question_name_compressed(req, req_len)) return false;   /* KariDNS: X-15, RFC 1035 §4.1.4 */
     char first[DNS_NAME_TEXT_SIZE], name[DNS_NAME_TEXT_SIZE];
     uint64_t seen[65536 / 64];                          /* the types asked for the one name (QDCOUNT > 1) */
