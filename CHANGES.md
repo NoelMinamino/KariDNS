@@ -631,9 +631,15 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   The same for a small database with a zone that is refused: its first fill did not end before something else changed.
 - **A database zone that takes longer than 30 seconds to read was never served** (#TBD): the server gave the request up, threw the zone away when it came and asked for it again, for
   ever, and a first fill did not end. A body is waited for now as long as the loader works on it, for 20 minutes at the most; the queries keep their own time (`park-timeout`).
-- **A new zone that the store could not take stayed in memory whatever `memory-limit` said** (#TBD): with a disk that fails, a first fill kept every zone in memory. Only a zone of which the
-  store has an older version, or no record, stays until its version is written; any other can leave, and is read from the database again: by its next query, or after about a minute without
-  one. That version is written to the store when it comes, and is not kept in memory for a later write.
+- **A new zone that the store could not take stayed in memory whatever `memory-limit` said** (#TBD): with a disk that fails, or one so full that not even the record of a zone can be written, every
+  zone that was read stayed in memory, and once they filled `memory-limit` a query for any other zone waited until its time was over. Only a zone of which the store has an older version stays
+  until its version is written; any other can leave as a stored one does, and is read from the database again: by its next query, or after about a minute without one. That version is written to
+  the store when it comes, and is not kept in memory for a later write.
+- **Queries for zones out of memory could wait in vain when pinned zones had changed** (#TBD): the zones that have to stay in memory (`cache pin`, a dynamic update, a new version that the store
+  could not take) move the line up above which no zone is read for a query, but their differences for IXFR, which stay with them and can be larger than a small zone, were not counted, nor were
+  the zones that a failing store had never had in memory before. With enough of them no other zone was read any more.
+- **A NOTIFY was sent for a zone that had not changed** (#TBD): with the zone store, a zone whose first read was made for a query, before the first fill had brought it, was taken for one that
+  had changed when the listing of the database did not tell its serial.
 - **A database zone could stay without an answer after a reconfiguration that stopped hiding it** (#TBD): a `zone { }` of `karidns.conf` hides the database zone of the same
   name. Whether it does was looked up before the lock of the zone directory was taken, so a zone whose new version, or whose read from the zone store, came in while
   `karictl reconfig` removed the block was registered as hidden by a block that was gone: it was in memory, and no query found it until the zone changed again or the zone

@@ -5937,11 +5937,13 @@ image (the cost of a fetch, under \fBfetch\-concurrency\fR). A zone that
 version also when the database cannot be reached. In the running server a
 changed zone that is in memory answers with the new version and is kept there
 until it is stored (it counts against \fBmemory\-limit\fR and is not taken out,
-so many changes on a full disk can hold more memory than the limit); one that is
-not in memory goes on answering with the stored version until there is
-room. Images that are stored are served as before. \fBERROR\fR in syslog, once a
-minute, names the free bytes, the reserve and the dead bytes the cleaner could
-win; \fBkarictl store\fR says \fBstore.state=degraded\fR and counts
+so many changes on a full disk can hold more memory than the limit; the line
+that holds reads for queries back goes up with what is pinned, so the zones that
+are out of memory are answered all the same); one that is not in memory goes on
+answering with the stored version until there is room. Images that are stored
+are served as before. \fBERROR\fR in syslog, once a minute, names the free
+bytes, the reserve and the dead bytes the cleaner could win; \fBkarictl store\fR
+says \fBstore.state=degraded\fR and counts
 \fBstore.space.degraded_puts\fR. While the store is degraded the background
 fetch of the zones without an image (the first fill, the zones the database
 changed) does not ask for bodies, so a full disk does not make it read the
