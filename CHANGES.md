@@ -633,8 +633,9 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   ever, and a first fill did not end. A body is waited for now as long as the loader works on it, for 20 minutes at the most; the queries keep their own time (`park-timeout`).
 - **A new zone that the store could not take stayed in memory whatever `memory-limit` said** (#TBD): with a disk that fails, or one so full that not even the record of a zone can be written, every
   zone that was read stayed in memory, and once they filled `memory-limit` a query for any other zone waited until its time was over. Only a zone of which the store has an older version stays
-  until its version is written; any other can leave as a stored one does, and is read from the database again: by its next query, or after about a minute without one. That version is written to
-  the store when it comes, and is not kept in memory for a later write.
+  until its version is written; any other can leave as a stored one does, and is read from the database again: by its next query, when the database changes it, or once the store can write. That
+  version is written to the store when it comes, and is not kept in memory for a later write. While no write works only one of these zones is tried, after 1, 2, 4 and then every 5 minutes: a
+  database larger than `memory-limit` is not read in full again and again for a bad disk.
 - **Queries for zones out of memory could wait in vain when pinned zones had changed** (#TBD): the zones that have to stay in memory (`cache pin`, a dynamic update, a new version that the store
   could not take) move the line up above which no zone is read for a query, but their differences for IXFR, which stay with them and can be larger than a small zone, were not counted, nor were
   the zones that a failing store had never had in memory before. With enough of them no other zone was read any more.
@@ -643,7 +644,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   configuration has no more and the IXFR differences of zones that a dynamic update changed. All of them are counted now, at every transfer. The warning about zones that alone exceed `memory-limit` says
   how much is secondary zones, and the `cache:` line of `karictl dbstatus` has `secondary=` (a part of `pinned=`).
 - **NOTIFY for a zone while the zone store cannot write** (#TBD): when the disk took not even the record of a changed zone, each time the zone was read from the database again its secondaries were sent a
-  NOTIFY for the same version; they are told once for each version now. A changed zone that was out of memory and whose new version could not be stored sent none at all; it does now.
+  NOTIFY for the same version; they are told once for each version now (with more than 32,768 such zones at a time a version can be announced again). A changed zone that was out of memory and whose new version could not be stored sent none at all; it does now.
 - **A NOTIFY was sent for a zone that had not changed** (#TBD): with the zone store, a zone whose first read was made for a query, before the first fill had brought it, was taken for one that
   had changed when the listing of the database did not tell its serial.
 - **A database zone could stay without an answer after a reconfiguration that stopped hiding it** (#TBD): a `zone { }` of `karidns.conf` hides the database zone of the same
