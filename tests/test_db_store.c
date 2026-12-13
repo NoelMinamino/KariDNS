@@ -175,7 +175,8 @@ static void ch_send(int fd, kdb_enc_t *e) {
 /* the zone images of the zones of this test: SOA, NS (g_zone_ns, else ns1.<zone>; g_zone_ns2: a second one), www A (the address changes with the serial, so that two versions of a zone differ) */
 static const char *g_zone_ns;                                          /* the NS target of the zones that zone_img() makes (NULL: ns1.<zone>) */
 static const char *g_zone_ns2;                                         /* a second NS target (NULL: none): the zone has five records */
-static zone_image_t *zone_img(const char *zone, uint32_t serial) { return zi_zone(zone, serial, g_zone_ns, g_zone_ns2, 0); }
+static int g_zone_nA;                                                   /* so many more address records in it */
+static zone_image_t *zone_img(const char *zone, uint32_t serial) { return zi_zone(zone, serial, g_zone_ns, g_zone_ns2, g_zone_nA); }
 
 static uint16_t g_pview;                                                /* the view that send_zone(), p_changes() and kc_send_failed() speak of, and zrec() looks at (kv_view()) */
 static const char *g_pvname = "default";
@@ -2417,7 +2418,10 @@ static int run_mode(const char *mode) {
         CHECK(one != NULL);
         snprintf(one->unique_id, sizeof(one->unique_id), "u1");
         snprintf(one->domain, sizeof(one->domain), "cm1.test.");
+        dbreg_cache_stats_t cp[3];
+        dbreg_cache_stats(&cp[0]);
         CHECK(cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, one, 1) != NULL);       /* (the member comes: the zone of the store is hidden) */
+        dbreg_cache_stats(&cp[1]);
         s = acquire_retained_zone_snapshot();
         zone_db_entry_t *mem = find_zone_exact_in_view(snapshot_find_view(s, "default"), "cm1.test.");
         release_zone_snapshot(s);
@@ -2427,6 +2431,9 @@ static int run_mode(const char *mode) {
          * of every view, for as long as the table could not grow) and the zone is attached by store_unhide_locked() or, with no room there either, leaves memory */
         db_store_test_attach_reserve_fail = 1;
         CHECK(none && cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, none, 0) != NULL);   /* (the member leaves) */
+        dbreg_cache_stats(&cp[2]);
+        CHECK_MSG(cp[1].pinned_bytes > cp[0].pinned_bytes && cp[2].pinned_bytes == cp[0].pinned_bytes, "the pinned total: %llu bytes, %llu with the zone hidden by a catalog member, %llu after (want more, then as before)",
+                  (unsigned long long)cp[0].pinned_bytes, (unsigned long long)cp[1].pinned_bytes, (unsigned long long)cp[2].pinned_bytes);
         CHECK(db_store_test_attach_reserve_fail == 0);                       /* (the plan asked for the room, and was refused) */
         db_store_test_attach_reserve_fail = 0;
         s = acquire_retained_zone_snapshot();
@@ -10343,8 +10350,180 @@ static void kr_cases(void) {
         }
     }
 }
+/* the resident bytes that came since r0 are the secondaries', and all of them are in the pinned total */
+static void ks_same(const char *what, uint64_t r0, uint64_t s0) {
+    dbreg_cache_stats_t cs;
+    for (int i = 0; i < 200; i++) {                                      /* (what was replaced leaves the total when nobody can read it any more) */
+        (void)zone_retire_process(true);
+        dbreg_cache_stats(&cs);
+        if (cs.resident - r0 == cs.sec_bytes - s0) break;
+        usleep(5000);
+    }
+    printf("    %s: %llu bytes of secondaries in memory, %llu counted, %llu pinned\n", what, (unsigned long long)(cs.resident - r0), (unsigned long long)(cs.sec_bytes - s0), (unsigned long long)cs.pinned_bytes);
+    CHECK_MSG(cs.resident - r0 == cs.sec_bytes - s0 && cs.pinned_bytes >= cs.sec_bytes, "%s: %llu bytes of secondaries in memory, %llu counted, %llu pinned", what, (unsigned long long)(cs.resident - r0),
+              (unsigned long long)(cs.sec_bytes - s0), (unsigned long long)cs.pinned_bytes);
+}
+/* a new primary, which no store has yet, is asked for */
+static int ks_ask_new(const char *zone) {
+    static wk_t wk;
+    char pre[16];
+    snprintf(pre, sizeof(pre), "%.2s", zone);
+    g_kr_pre = pre;
+    g_kr_serial = 1;
+    kc_pri(zone, ++g_ksid, 1);
+    wk_init(&wk);
+    const int a = kr_ask(&wk, zone);
+    wk_free(&wk);
+    g_kr_pre = "none";
+    return a;
+}
+static void ks_sec_cases(void) {
+    if (kc_case("store-secs", "secondaries of the database hold more than memory-limit, from the start or after their transfers grew: they stay, are counted, and a query for a primary out of memory is answered")) {
+        enum { M = 40 };
+        const uint64_t size = kr_zone_size("ssize.test.");
+        char zn[32];
+        int64_t sid[M];
+        dbreg_cache_stats_t cs;
+        (void)zone_retire_process(true);
+        dbreg_cache_stats(&cs);
+        const uint64_t r0 = cs.resident, s0 = cs.sec_bytes;
+        g_kr_pre = "none";
+        for (int i = 0; i < M; i++) {
+            snprintf(zn, sizeof(zn), "xs%02d.test.", i);
+            sid[i] = kc_new(zn, 1);
+            CHECK(kc_become(zn, sid[i]));
+        }
+        ks_same("the primaries became secondaries (a copy of their data)", r0, s0);
+        for (int i = 0; i < M; i++) {
+            snprintf(zn, sizeof(zn), "xs%02d.test.", i);
+            kc_transfer(zn, 3);
+        }
+        ks_same("the first transfers", r0, s0);
+        dbreg_cache_stats(&cs);
+        dbreg_cache_set_limit(r0 + 12 * size);
+        int a = ks_ask_new("xq1.test.");
+        CHECK_MSG(a == 81, "%d secondaries hold %llu bytes, memory-limit is %llu: a new primary: %s (want 192.0.2.81)", M, (unsigned long long)(cs.sec_bytes - s0), (unsigned long long)(r0 + 12 * size), kc_str(a));
+        /* the limit has room for them, then each grows: no registration follows a transfer */
+        const uint64_t limit = cs.resident + 12 * size;
+        dbreg_cache_set_limit(limit);
+        g_zone_nA = 200;
+        for (int i = 0; i < M; i++) {
+            snprintf(zn, sizeof(zn), "xs%02d.test.", i);
+            kc_transfer(zn, 4);
+        }
+        g_zone_nA = 0;
+        dbreg_cache_stats(&cs);
+        CHECK_MSG(cs.sec_bytes > 2 * limit, "the case shows nothing: %llu bytes of secondaries, memory-limit is %llu", (unsigned long long)cs.sec_bytes, (unsigned long long)limit);
+        a = ks_ask_new("xt1.test.");
+        CHECK_MSG(a == 81, "the secondaries grew to %llu bytes, memory-limit is %llu: a new primary: %s (want 192.0.2.81)", (unsigned long long)cs.sec_bytes, (unsigned long long)limit, kc_str(a));
+        int have = 0;
+        for (int i = 0; i < M; i++) {
+            snprintf(zn, sizeof(zn), "xs%02d.test.", i);
+            have += kc_secondary(zn) == 1;
+        }
+        CHECK_MSG(have == M, "%d of %d secondaries are in memory", have, M);
+        dbreg_cache_set_limit(0);
+        kc_change("xq1.test.", g_ksid - 1, KDB_CH_DELETE, 0, 0, false);
+        kc_change("xt1.test.", g_ksid, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+        ks_same("the transfers of bigger versions, with their differences", r0, s0);
+        for (int i = 0; i < M; i++) {                                    /* (half of them shrink again: the difference holds what went) */
+            snprintf(zn, sizeof(zn), "xs%02d.test.", i);
+            if (i & 1) kc_transfer_x(zn, 5, false);
+        }
+        ks_same("transfers of smaller versions", r0, s0);
+        kc_pri("xs00.test.", sid[0], 9);
+        kc_send_pri(kc_want("xs00.test.", 10000), sid[0], 6);
+        CHECK_MSG(kc_until("xs00.test.", 82, 10000, &a), "a primary again: %s (want 192.0.2.82)", kc_str(a));
+        for (int i = 0; i < 200 && in_memory("xs00.test.") && !evict_zone("xs00.test."); i++) (void)kr_pump(5);
+        ks_same("one is a primary again, out of memory", r0, s0);
+        for (int i = 0; i < M; i++) {
+            snprintf(zn, sizeof(zn), "xs%02d.test.", i);
+            kc_change(zn, sid[i], KDB_CH_DELETE, 0, 0, false);
+        }
+        snapshot_apply_db_delta();
+        ks_same("deleted", r0, s0);
+        for (int i = 0; i < 400; i++) {
+            (void)zone_retire_process(true);
+            dbreg_cache_stats(&cs);
+            if (cs.sec_bytes == s0) break;
+            usleep(5000);
+        }
+        CHECK_MSG(cs.sec_bytes == s0, "deleted: %llu bytes of secondaries are still counted", (unsigned long long)(cs.sec_bytes - s0));
+    }
+    if (kc_case("store-notify", "a zone changes and the disk takes not even its record, or not its new image: the secondaries are told once for each version, however often it is read again")) {
+        static wk_t wk;
+        char v[KARIDNS_VIEW_NAME_MAX], z[256];
+        uint64_t nq0, nq1, nd;
+        while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+        g_kr_pre = "none";
+        const int64_t s = ++g_ksid;
+        atomic_store(&g_kw_err, -EIO);
+        kc_pri("nf1.test.", s, 1);
+        kc_send_pri(kc_want("nf1.test.", 10000), s, 1);
+        int a;
+        CHECK_MSG(kc_until("nf1.test.", 81, 10000, &a), "the first version: %s", kc_str(a));
+        const char *w = kw_leave_mem("nf1.test.");
+        CHECK_MSG(w == NULL, "the first version cannot leave memory: %s", w);
+        dbreg_notify_stats(&nq0, &nd);
+        for (uint32_t sr = 2; sr <= 3; sr++) {
+            kc_pri("nf1.test.", s, sr);
+            atomic_store(&g_kw_known, 1000000);                          /* (the new stamp was recorded; from here on no record can be written) */
+            g_kr_pre = "nf1";
+            g_kr_serial = sr;
+            for (int i = 0; i < 4; i++) {
+                wk_init(&wk);
+                a = kr_ask(&wk, "nf1.test.");
+                wk_free(&wk);
+                CHECK_MSG(a == 80 + (int)sr, "version %u, query %d: %s, %s", (unsigned)sr, i + 1, kc_str(a), kc_recstr("nf1.test."));
+                while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+                if ((w = kw_leave_mem("nf1.test.")) != NULL) CHECK_MSG(false, "version %u cannot leave memory: %s", (unsigned)sr, w);
+            }
+            dbreg_notify_stats(&nq1, &nd);
+            store_zone_t rz;
+            CHECK_MSG(kc_rec("nf1.test.", &rz) && rz.serial == 1, "the case shows nothing: %s (want serial 1)", kc_recstr("nf1.test."));
+            printf("    version %u read four times with the record of version 1: %llu NOTIFY(s)\n", (unsigned)sr, (unsigned long long)(nq1 - nq0));
+            CHECK_MSG(nq1 - nq0 == sr - 1, "version %u was read four times: %llu NOTIFYs since the first change (want %u)", (unsigned)sr, (unsigned long long)(nq1 - nq0), (unsigned)sr - 1);
+            atomic_store(&g_kw_known, 0);
+        }
+        /* the disk works again: the version is stored, and is no change */
+        atomic_store(&g_kw_err, 0);
+        wk_init(&wk);
+        a = kr_ask(&wk, "nf1.test.");
+        wk_free(&wk);
+        CHECK_MSG(a == 83 && kw_stored("nf1.test.", 3, 10000), "the disk works again: %s, %s", kc_str(a), kc_recstr("nf1.test."));
+        dbreg_notify_stats(&nq1, &nd);
+        CHECK_MSG(nq1 - nq0 == 2, "the version that was announced is stored: %llu NOTIFYs (want 2)", (unsigned long long)(nq1 - nq0));
+        g_kr_pre = "none";
+        /* a zone that the store has, out of memory, changes and the image of the new version cannot be written: it is served from memory, the secondaries are told at once, and not again when it is written */
+        const int64_t s2 = kc_new("nf2.test.", 1);
+        while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+        dbreg_notify_stats(&nq0, &nd);
+        atomic_store(&g_kw_err, -EIO);
+        kc_pri("nf2.test.", s2, 2);
+        kc_req_t *const r2 = kc_want("nf2.test.", 10000);
+        for (int i = 0; i < 400 && in_memory("nf2.test.") && !evict_zone("nf2.test."); i++) usleep(5000);      /* (the change may have brought it in: in memory, the install of the version asks for the NOTIFY) */
+        CHECK_MSG(!in_memory("nf2.test."), "nf2.test. does not leave memory");
+        kc_send_pri(r2, s2, 2);
+        for (int i = 0; i < 1000 && !in_memory("nf2.test."); i++) usleep(10000);      /* (no query: it would attach the old version, and the new one would be an update of a zone in memory) */
+        snapshot_apply_db_delta();
+        a = kc_ask("nf2.test.");
+        CHECK_MSG(a == 82, "the new version: %s (want 192.0.2.82)", kc_str(a));
+        dbreg_notify_stats(&nq1, &nd);
+        CHECK_MSG(nq1 - nq0 == 1, "a stored zone changed, the store did not take it: %llu NOTIFYs (want 1)", (unsigned long long)(nq1 - nq0));
+        atomic_store(&g_kw_err, 0);
+        CHECK_MSG(kw_stored("nf2.test.", 2, 15000), "the version is not written again: %s", kc_recstr("nf2.test."));
+        dbreg_notify_stats(&nq1, &nd);
+        CHECK_MSG(nq1 - nq0 == 1, "the version was written: %llu NOTIFYs (want 1)", (unsigned long long)(nq1 - nq0));
+        while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+        kc_change("nf1.test.", s, KDB_CH_DELETE, 0, 0, false);
+        kc_change("nf2.test.", s2, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+    }
+}
 static void kw_cases(void) {
     kr_cases();
+    ks_sec_cases();
     if (kc_case("store-new", "the store does not take the first version of a new zone: it is served from memory and can leave it (its next query reads it from the database); a zone that has an older version in the store stays")) {
         static wk_t wk;
         const int64_t s1 = ++g_ksid, s2 = kc_new("sn2.test.", 1), s3 = ++g_ksid;
@@ -13961,9 +14140,22 @@ static int run_hide(const char *dir, const char *mode) {
     CHECK(hd_commit("hs2.test.", 812, 6, hd_to_hide) == 0);
     s = hd_state("hs2.test.");
     CHECK_MSG(g_hooks == 1 && s.known && s.shadowed && !s.attached && s.is_static, "a new version, hidden meanwhile: the look %d, " HD_FMT, g_hooks, HD_ARG(s));
+    /* (a hidden zone that is in memory stays there: its bytes are in the pinned total as long as it is hidden) */
+    dbreg_cache_stats_t hp[4];
+    dbreg_cache_stats(&hp[0]);
     hd_reconf(&g_hcfg_plain);
     a = kc_ask("hs2.test.");
     CHECK_MSG(a == 82, "shown again by the next reconfiguration: %s (want 192.0.2.82)", kc_str(a));
+    dbreg_cache_stats(&hp[1]);
+    hd_reconf(&g_hcfg_hide);
+    dbreg_cache_stats(&hp[2]);
+    hd_reconf(&g_hcfg_plain);
+    dbreg_cache_stats(&hp[3]);
+    printf("  pinned: %llu bytes with a zone hidden by its commit, %llu shown, %llu hidden by the configuration, %llu shown\n", (unsigned long long)hp[0].pinned_bytes, (unsigned long long)hp[1].pinned_bytes,
+           (unsigned long long)hp[2].pinned_bytes, (unsigned long long)hp[3].pinned_bytes);
+    CHECK_MSG(hp[0].pinned_bytes > 0 && hp[1].pinned_bytes == 0 && hp[2].pinned_bytes >= hp[0].pinned_bytes && hp[3].pinned_bytes == 0,
+              "the pinned total: %llu bytes with a zone hidden by its commit, %llu shown, %llu hidden by the configuration, %llu shown (want > 0, 0, > 0, 0)", (unsigned long long)hp[0].pinned_bytes,
+              (unsigned long long)hp[1].pinned_bytes, (unsigned long long)hp[2].pinned_bytes, (unsigned long long)hp[3].pinned_bytes);
     CHECK(hd_commit("hs3.test.", 813, 5, NULL) == 0);
     g_hcfg_re = g_hcfg_hide;
     hd_reconf(&g_hcfg_re);

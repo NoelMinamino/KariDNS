@@ -2785,6 +2785,136 @@ static void test_room_on_demand(void) {
     CHECK(zone_bytes_underflows() == 0);
 }
 
+/* ---- memory-limit without the store: the zones that cannot leave memory hold more than the limit, and the zone a query waits for is read all the same (dbreg_cache_over_limit() holds its
+ * request back, dns_db_ingest.c wq_head_ready()) ---- */
+static int install_rr(zone_db_entry_t *e, const char *zone, uint32_t serial, int nrr) {
+    static msg_t m;
+    char why[128] = "";
+    zone_msg(&m, zone, serial, nrr);
+    const int rc = install_msgs(e, zone, (uint64_t)nrr + 3, &m, 1, why, sizeof(why), NULL);
+    if (rc != 0) printf("  install of %s failed: %s\n", zone, why);
+    return rc;
+}
+/* what the ingest thread and the manager do while a request waits; is the request still held back? */
+static bool stay_held_back(const char *what) {
+    dbreg_cache_stats_t cs;
+    uint32_t rel;
+    for (int i = 0; i < 6; i++) {
+        (void)dbreg_cache_make_room(1, &rel);
+        (void)dbreg_cache_round();
+        zone_retire_process(true);
+    }
+    const bool over = dbreg_cache_over_limit();
+    dbreg_cache_stats(&cs);
+    printf("  %s: limit %llu, resident %llu, pinned %llu (%llu of secondaries): a request for a zone out of memory is %s\n", what, (unsigned long long)cs.limit, (unsigned long long)cs.resident,
+           (unsigned long long)cs.pinned_bytes, (unsigned long long)cs.sec_bytes, over ? "held back" : "made");
+    return over;
+}
+static void test_stay_in_memory(void) {
+    printf("[TEST] memory-limit without the store: secondaries, hidden zones, zones of a view that is gone and changed zones with their IXFR differences hold more than the limit...\n");
+    const char *pn[3] = { "sp0.test.", "sp1.test.", "sp2.test." };
+    dbreg_cache_stats_t cs;
+    char zn[32];
+    uint8_t dg[32] = { 1 };
+    {   /* secondaries: registered, then grown by transfers (no registration follows them) */
+        enum { NS = 20 };
+        zone_db_entry_t *e[NS];
+        room_setup(3, pn, 5);
+        const uint64_t R = room_resident_bytes();
+        for (int i = 0; i < NS; i++) {
+            bool sh = false;
+            snprintf(zn, sizeof(zn), "ss%d.test.", i);
+            e[i] = new_secondary_entry("default", zn, NULL, 1);
+            CHECK(install_rr(e[i], zn, 1, 5) == 0);
+            CHECK(dbreg_commit("default", zn, e[i], true, 9800 + i, 1, dg, &sh) == 0);
+        }
+        CHECK(snapshot_apply_db_delta() == NS);
+        dbreg_cache_set_limit(R + R / 3 * 2);
+        CHECK(!stay_held_back("20 secondaries, room for 2"));
+        dbreg_cache_stats(&cs);
+        CHECK(cs.sec_bytes == cs.resident && !room_resident("sp0.test.") && !room_resident("sp1.test.") && !room_resident("sp2.test."));      /* (every primary left, only the secondaries are there) */
+        dbreg_cache_set_limit(room_resident_bytes() + R / 3 * 4);                  /* (room for all of them now) */
+        CHECK(!stay_held_back("the limit has room for them"));
+        for (int i = 0; i < NS; i++) {
+            snprintf(zn, sizeof(zn), "ss%d.test.", i);
+            CHECK(install_rr(e[i], zn, 2, 100) == 0);
+        }
+        dbreg_cache_stats(&cs);
+        CHECK(cs.sec_bytes == cs.resident && cs.resident > 2 * cs.limit && !dbreg_cache_over_limit());      /* (at once: no walk of the manager) */
+        CHECK(!stay_held_back("each grew by a transfer"));
+        for (int i = 0; i < NS; i++) {
+            snprintf(zn, sizeof(zn), "ss%d.test.", i);
+            CHECK(room_resident(zn) && e[i]->ixfr_history.count == 1 && install_rr(e[i], zn, 3, 5) == 0);      /* (small again: the differences hold more than the zone) */
+        }
+        dbreg_cache_stats(&cs);
+        CHECK(cs.sec_bytes == cs.resident);
+        CHECK(!stay_held_back("small again, two differences each"));
+        for (int i = 0; i < NS; i++) {
+            snprintf(zn, sizeof(zn), "ss%d.test.", i);
+            CHECK(dbreg_delete("default", zn, 9800 + i) == 1);
+        }
+        CHECK(snapshot_apply_db_delta() == NS);
+        gc_snapshot_wait_idle();
+        zone_retire_process(true);
+        dbreg_cache_stats(&cs);
+        CHECK(cs.sec_bytes == 0 && cs.resident == 0);
+        room_teardown();
+    }
+    {   /* primaries that zones of karidns.conf hide, then show again */
+        static char nmb[12][16], conf[1200];
+        const char *nm[12];
+        int n = snprintf(conf, sizeof(conf), "view \"default\" { match-clients { any; };");
+        for (int i = 0; i < 12; i++) {
+            snprintf(nmb[i], sizeof(nmb[i]), "hh%d.test.", i);
+            nm[i] = nmb[i];
+            n += snprintf(conf + n, sizeof(conf) - (size_t)n, " zone \"hh%d.test\" { type master; };", i);
+        }
+        snprintf(conf + n, sizeof(conf) - (size_t)n, " };\n");
+        room_setup(12, nm, 5);
+        rebuild(load_conf(conf));
+        dbreg_cache_set_limit(room_resident_bytes() / 4);
+        CHECK(!stay_held_back("12 hidden zones, room for 3"));
+        dbreg_cache_stats(&cs);
+        CHECK(cs.pinned_bytes == cs.resident && cs.sec_bytes == 0 && room_resident("hh0.test.") && room_resident("hh11.test."));
+        rebuild(load_conf("view \"default\" { match-clients { any; }; };\n"));
+        gc_snapshot_wait_idle();
+        CHECK(!stay_held_back("shown again"));
+        CHECK(room_resident_bytes() < cs.resident / 2);                            /* (they leave memory as any zone) */
+        room_teardown();
+    }
+    {   /* zones of a view that the configuration has no more */
+        room_setup(1, pn, 5);
+        rebuild(load_conf("view \"default\" { match-clients { 192.0.2.0/24; }; }; view \"v2\" { match-clients { any; }; };\n"));
+        for (int i = 0; i < 12; i++) {
+            snprintf(zn, sizeof(zn), "gv%d.test.", i);
+            CHECK(add_zone("v2", zn, 1, 5, 9840 + i) != NULL);
+        }
+        CHECK(snapshot_apply_db_delta() == 12);
+        rebuild(load_conf("view \"default\" { match-clients { any; }; };\n"));
+        gc_snapshot_wait_idle();
+        usleep(200 * 1000);
+        dbreg_cache_set_limit(room_resident_bytes() / 4);
+        CHECK(!stay_held_back("12 zones of a view that is gone, room for 3"));
+        room_teardown();
+    }
+    {   /* zones that an UPDATE changed: their differences stay with them */
+        enum { NU = 8 };
+        room_setup(1, pn, 5);
+        for (int i = 0; i < NU; i++) {
+            snprintf(zn, sizeof(zn), "uu%d.test.", i);
+            zone_db_entry_t *e = add_zone("default", zn, 1, 5, 9860 + i);
+            CHECK(e != NULL);
+            for (uint32_t s = 2; e && s < 8; s++) CHECK(install_rr(e, zn, s, s & 1 ? 5 : 100) == 0);
+            if (e) atomic_store(&e->updated, true);
+        }
+        CHECK(snapshot_apply_db_delta() == NU);
+        dbreg_cache_set_limit(room_resident_bytes() / 10);
+        CHECK(!stay_held_back("8 changed zones with six differences each, the limit a tenth of what they hold"));
+        room_teardown();
+    }
+    CHECK(zone_bytes_underflows() == 0);
+}
+
 /* ---- karictl rollback for DB zones: prev from a database install, the memory limit drops it first, a rollback pins the zone ---- */
 static void test_prev_db(void) {
     printf("[TEST] rollback of DB zones: prev from an install, the cache manager drops it before it evicts a zone, a rollback pins the zone...\n");
@@ -3453,6 +3583,7 @@ int main(void) {
     test_tick_kind_not_flag();
     test_signer_marks();
     test_room_on_demand();
+    test_stay_in_memory();
     test_prev_concurrent();
     test_evict_drops_ixfr_history();
     test_zone_fixed_charge();
