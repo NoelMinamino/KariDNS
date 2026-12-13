@@ -1493,6 +1493,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 Numbers are from the pull request bodies. They are measurements on the project's lab hosts (FreeBSD 15.1; the
 server on the 8-CPU Xeon test server with 8 CPUs and a one-queue em0, or on a VM; the client on another host), not guarantees.
 
+- **A name that does not exist costs the same however many labels it has** (#TBD): the search for a wildcard, a DNAME and the closest encloser went up the name one label at a time
+  and searched the zone at each, once more for each type of an MQTYPE query. Now the search that shows that the name does not exist also gives the closest ancestor that can exist, and
+  the walks begin there. The answers are the same (9 million questions to 30,000 random zones, octet by octet). 200,000 names with a wildcard, one CPU: a name of 120 labels 109 -> 1.6 us, one
+  of 5 labels 2.7 -> 0.8 us, one of 1 label 0.68 -> 0.73 us; a name that exists 0.21 us as before.
 - **Routers and workers** (#226, #227, #230; the 8-CPU Xeon test server, 8 CPUs, 20,000 zone-file domains, loss at most 0.1 %):
   - routers = half the CPUs: 550k qps (2:6, netmap) to a client-limited 650k offered with 4:4; sockets 475-480k to
     600k (`-T 3`) and 625k (`-T 4`) (#226);

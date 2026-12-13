@@ -620,7 +620,38 @@ STATIC_TEST uint32_t find_covering_nsec(const zone_image_t *img, const char *nam
   return nsec_covers_name(img, rr, name) ? rr : ZONE_IMAGE_NONE;
 }
 
-STATIC_TEST bool name_exists_in_zone(const zone_image_t *img, const char *name, const char client_loc[2], const char *client_ecs_tag, const char *client_loc_tag) {
+/* The parent of a name (text form, absolute: ends in '.'): the name after its first unescaped '.'.  The parent of a top-level name
+ * ("test.") is the root: with to_root the name's own final "." is returned, otherwise NULL (only a walk in the root zone goes up to the
+ * root; in any other zone the apex stops the walk first).  NULL for the root itself.  The result points into name (no copy). */
+static const char *name_parent_text(const char *name, bool to_root) {
+  const char *dot = strchr_unescaped(name, '.');
+  if (!dot || dot == name) return NULL;
+  if (dot[1] != '\0') return dot + 1;
+  return to_root ? dot : NULL;
+}
+
+/* The closest common ancestor of two names (canonical text, case ignored): the part of `name` from that label on (no copy), `name` itself when `other` is at or
+ * below it, its end (the final "." or the NUL) when they have only the root in common */
+static const char *common_ancestor(const char *name, const char *other) {
+  size_t i = dns_name_len_no_root(name, strlen(name)), j = dns_name_len_no_root(other, strlen(other));
+  const char *best = name + i;
+  while (i > 0 && j > 0 && dns_ascii_ncase_eq(name + i - 1, other + j - 1, 1)) {
+    i--;
+    j--;
+    if (name[i] == '.' && !dns_char_is_escaped(name, i) && !dns_char_is_escaped(other, j)) best = name + i + 1;
+  }
+  const bool name_ends = i == 0 || (name[i - 1] == '.' && !dns_char_is_escaped(name, i - 1));
+  const bool other_ends = j == 0 || (other[j - 1] == '.' && !dns_char_is_escaped(other, j - 1));
+  return (i == 0 || j == 0) && name_ends && other_ends ? name + i : best;
+}
+
+/* Does `name` exist for this client?  With up: *up is where a walk towards the apex goes on, the closest ancestor that can exist (it, or a name below it, has an RR;
+ * NULL: none, the root only with to_root).  The owners at or below an ancestor are one run in the canonical order and `name` sorts into it, so the owner
+ * before `name` or the one after it is in the run of every ancestor that exists: the one search that looks for an empty non-terminal also tells
+ * how far up nothing is, and a walk costs the same however many labels the QNAME has. */
+STATIC_TEST bool name_exists_up(const zone_image_t *img, const char *name, const char client_loc[2], const char *client_ecs_tag, const char *client_loc_tag,
+                                bool to_root, const char **up) {
+  if (up) *up = name ? name_parent_text(name, to_root) : NULL;
   if (!img || !name || img->n_names == 0) return false;
   time_t tinydns_now = (img->flags & ZONE_IMAGE_F_TINYDNS) ? time(NULL) : 0;
 
@@ -637,23 +668,23 @@ STATIC_TEST bool name_exists_in_zone(const zone_image_t *img, const char *name, 
   }
 
   // (b) Empty Non-Terminal (ENT) check: the owner that follows name in canonical order
-  uint32_t floor_pos = zone_image_canon_floor(img, name, NULL);
-  uint32_t pos = floor_pos == ZONE_IMAGE_NONE ? 0 : floor_pos + 1;
-  if (pos >= zone_image_canon_count(img)) return false;
+  const uint32_t floor_pos = zone_image_canon_floor(img, name, NULL);
+  const uint32_t pos = floor_pos == ZONE_IMAGE_NONE ? 0 : floor_pos + 1;
+  const char *before = floor_pos == ZONE_IMAGE_NONE ? NULL : zone_image_name_text(img, zone_image_canon_name(img, floor_pos));
+  const char *after = pos >= zone_image_canon_count(img) ? NULL : zone_image_name_text(img, zone_image_canon_name(img, pos));
 
   // 正規順序で name の次に来る名前が name の下にあれば、name は空の非終端 (ENT)
-  const char *rn = zone_image_name_text(img, zone_image_canon_name(img, pos));
-  return domain_name_is_at_or_below(rn, name) && !domain_names_match_ci(rn, name);
+  if (after && domain_name_is_at_or_below(after, name) && !domain_names_match_ci(after, name)) return true;
+  if (up && id == ZONE_IMAGE_NONE) {
+    const char *a = before ? common_ancestor(name, before) : NULL, *b = after ? common_ancestor(name, after) : NULL;
+    if (!a || (b && b < a)) a = b;                        /* (both point into name: the one further left has more labels) */
+    *up = a && a[0] != '\0' && (a[0] != '.' || to_root) ? a : NULL;
+  }
+  return false;
 }
 
-/* The parent of a name (text form, absolute: ends in '.'): the name after its first unescaped '.'.  The parent of a top-level name
- * ("test.") is the root: with to_root the name's own final "." is returned, otherwise NULL (only a walk in the root zone goes up to the
- * root; in any other zone the apex stops the walk first).  NULL for the root itself.  The result points into name (no copy). */
-static const char *name_parent_text(const char *name, bool to_root) {
-  const char *dot = strchr_unescaped(name, '.');
-  if (!dot || dot == name) return NULL;
-  if (dot[1] != '\0') return dot + 1;
-  return to_root ? dot : NULL;
+STATIC_TEST bool name_exists_in_zone(const zone_image_t *img, const char *name, const char client_loc[2], const char *client_ecs_tag, const char *client_loc_tag) {
+  return name_exists_up(img, name, client_loc, client_ecs_tag, client_loc_tag, false, NULL);
 }
 
 /* the zone apex is the root (its text is "." or "") */
@@ -676,19 +707,13 @@ static bool wildcard_at(const char *encloser, size_t enc_len, char *out, size_t 
 STATIC_TEST const char *find_closest_encloser(const zone_image_t *img, const char *qname, const char *zone_apex, const char client_loc[2], const char *client_ecs_tag, const char *client_loc_tag) {
   if (!img || !qname || !zone_apex || img->n_names == 0)
     return zone_apex;
-  const char *parent = qname;
-  while ((parent = strchr_unescaped(parent, '.')) != NULL) {
-    parent++;
-    if (*parent == '\0') break;
-
+  for (const char *parent = name_parent_text(qname, false), *up = NULL; parent != NULL; parent = up) {
     if (domain_names_match_ci(parent, zone_apex))
       return zone_apex;
     if (!domain_name_is_at_or_below(parent, zone_apex))
       break; // Outside zone apex
 
-    if (name_exists_in_zone(img, parent, client_loc, client_ecs_tag, client_loc_tag)) {
-      return parent;
-    }
+    if (name_exists_up(img, parent, client_loc, client_ecs_tag, client_loc_tag, false, &up)) return parent;
   }
   return zone_apex;
 }
@@ -1615,13 +1640,16 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
       if (w > 0) type_matched = true;
     }
 
+    /* (in the root zone the walks end at the root: a DNAME at the apex "." redirects every name below it: RFC 6672 §2.2 has no rule of its own for the root) */
+    const bool root_zone = apex_is_root(db_entry->domain);
+    const char *above = NULL;                  /* the closest ancestor of the QNAME that can exist: the walks of phases 3 and 4 begin there */
+    const bool qname_exists = found || name_exists_up(img, current_qname, client_loc, client_ecs_tag, client_loc_tag, root_zone,
+                                                      (img->flags & (ZONE_IMAGE_F_DNAME | ZONE_IMAGE_F_WILDCARD)) ? &above : NULL);
+
     // ==== フェーズ3: DNAME合成 ====
     if (!found) {
       bool dname_found = false;
-      const char *dname_parent = current_qname;
-      /* (in the root zone the walk ends at the root: a DNAME at the apex "." redirects every name below it: RFC 6672 §2.2 has no rule of its own for the root) */
-      const bool root_zone = apex_is_root(db_entry->domain);
-      while ((img->flags & ZONE_IMAGE_F_DNAME) && (dname_parent = name_parent_text(dname_parent, root_zone)) != NULL) {
+      for (const char *dname_parent = above; (img->flags & ZONE_IMAGE_F_DNAME) && dname_parent != NULL; dname_parent = name_parent_text(dname_parent, root_zone)) {
         uint32_t pid = zone_image_find_name(img, dname_parent);
         if (pid != ZONE_IMAGE_NONE) {
           uint32_t k = img_names[pid].first_rr;
@@ -1701,12 +1729,10 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
       // RFC 4592 2.2.1 / RFC 4035 3.1.3.3 / RFC 5155 B.2.1: a name that exists only as an Empty Non-Terminal
       // (it has descendants) still EXISTS, so a wildcard must not synthesize an answer for it (NODATA instead).
       // A zone with no wildcard owner has nothing to find: skip the walk up the name (ZONE_IMAGE_F_WILDCARD).
-      if (!dname_found && (img->flags & ZONE_IMAGE_F_WILDCARD) &&
-          !name_exists_in_zone(img, current_qname, client_loc, client_ecs_tag, client_loc_tag)) {
-        const char *parent = current_qname;
+      if (!dname_found && (img->flags & ZONE_IMAGE_F_WILDCARD) && !qname_exists) {
         char wc_name[DNS_NAME_TEXT_SIZE];
         /* (the root zone's wildcard "*." is tried too, RFC 4592 §2.1.1: in any other zone the apex exists and stops the walk) */
-        while ((parent = name_parent_text(parent, root_zone)) != NULL) {
+        for (const char *parent = above, *up = NULL; parent != NULL; parent = up) {
           size_t parent_len = current_qname_len - (size_t)(parent - current_qname);
           if (!wildcard_at(parent, parent_len, wc_name, sizeof(wc_name))) break;
           wc_found = false;
@@ -1825,7 +1851,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
             break;
 
           // ★重要: RFC 4592 準拠 (親存在チェック)
-          if (name_exists_in_zone(img, parent, client_loc, client_ecs_tag, client_loc_tag))
+          if (name_exists_up(img, parent, client_loc, client_ecs_tag, client_loc_tag, root_zone, &up))
             break;
         }
       }
@@ -1922,11 +1948,9 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
          * at an existing name a type it lacks is NODATA for that type.  The flag is local: the wc_found of the
          * first QTYPE decides the proofs of phase 8 (review query_engine [2]). */
         if (!qtx_matched && !this_qtx_failed && (img->flags & ZONE_IMAGE_F_WILDCARD) &&
-            !name_exists_in_zone(img, current_qname, client_loc, client_ecs_tag, client_loc_tag)) {
-          const char *parent = current_qname;
+            !name_exists_up(img, current_qname, client_loc, client_ecs_tag, client_loc_tag, root_zone, &above)) {
           char wc_name[DNS_NAME_TEXT_SIZE];
-          const bool root_zone = apex_is_root(db_entry->domain);   /* (the root zone's "*." too, as in phase 4) */
-          while ((parent = name_parent_text(parent, root_zone)) != NULL) {
+          for (const char *parent = above, *up = NULL; parent != NULL; parent = up) {
             size_t parent_len = current_qname_len - (size_t)(parent - current_qname);
             if (!wildcard_at(parent, parent_len, wc_name, sizeof(wc_name))) break;
             bool wcx_found = false;
@@ -1941,7 +1965,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
             if (wcx_found || this_qtx_failed) break;
 
             // ★重要: RFC 4592 準拠 (親存在チェック)
-            if (name_exists_in_zone(img, parent, client_loc, client_ecs_tag, client_loc_tag))
+            if (name_exists_up(img, parent, client_loc, client_ecs_tag, client_loc_tag, root_zone, &up))
               break;
           }
         }
@@ -1961,8 +1985,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     // RFC 8020 / RFC 4592 2.2.1: an Empty Non-Terminal (no records of its own, but descendants exist) EXISTS.
     // Asking for it is NODATA (NOERROR), never NXDOMAIN: NXDOMAIN would claim that nothing exists below it.
     bool ent_nodata = false;
-    if (!found &&
-        name_exists_in_zone(img, current_qname, client_loc, client_ecs_tag, client_loc_tag)) {
+    if (!found && qname_exists) {
       found = true;
       ent_nodata = true;
       all_matched = false;   // no RRset of the requested type(s): a NODATA proof is required

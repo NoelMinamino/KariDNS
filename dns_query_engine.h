@@ -201,6 +201,7 @@ void collect_additional_rr_glue(const zone_image_t *img, uint32_t rr, glue_list_
 bool name_exists_in_zone(const zone_image_t *img, const char *name,
                          const char client_loc[2], const char *client_ecs_tag,
                          const char *client_loc_tag);
+bool name_exists_up(const zone_image_t *img, const char *name, const char client_loc[2], const char *client_ecs_tag, const char *client_loc_tag, bool to_root, const char **up);
 const char *find_closest_encloser(const zone_image_t *img, const char *qname,
                                   const char *zone_apex, const char client_loc[2],
                                   const char *client_ecs_tag,
