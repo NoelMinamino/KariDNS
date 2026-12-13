@@ -55,7 +55,7 @@ _sip._tcp 300 SRV 10 60 5060 sip.example.test.
 
 **ldns.jp.** Beside the zone name and in each row of record sets is a link *ldns.jp*. It opens ldns.jp in a new tab, which looks the name up (the SOA of the zone, the type of the row) through a public resolver: the zone as the world sees it, through that resolver's cache. Nothing is sent until you click; then the name goes to ldns.jp and to the resolver the administrator chose. The administrator can turn the links off (`ldns-link = no`).
 
-A record set you may not edit says why, in its State column: the zone is not a primary zone; the zone is signed elsewhere; the signer makes the DNSSEC records; it has location or ECS tags (change those with `karidns-zone`); a record has no text form or is switched off; the type is not in your policy; the name is outside your part of the zone or at the apex; your policy does not allow the change. The **SOA** is shown and is edited only by a global master, in a form of its own (the service writes the next serial whatever you type).
+A record set you may not edit says why, in its State column: the zone is not a primary zone; the zone is signed elsewhere; the signer makes the DNSSEC records; it has too many records to edit here (more than 10,000: the first ones are shown, with the number of all); it has location or ECS tags (change those with `karidns-zone`); a record has no text form or is switched off; the type is not in your policy; the name is outside your part of the zone or at the apex; your policy does not allow the change. The **SOA** is shown and is edited only by a global master, in a form of its own (the service writes the next serial whatever you type).
 
 ## CHANGING RECORDS
 

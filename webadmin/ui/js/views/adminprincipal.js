@@ -182,7 +182,8 @@ export function principalView(ctx, { params }) {
       groups.length === 0 ? h('p', null, t('admin.in-no-group')) : h('ul', null, groups.map((g) => h('li', null, link(router.href('admin-principal', { id: String(g.id) }), null, render(g.name))))));
   }
 
-  function members(g, list) {
+  function members(g, all) {
+    const list = all.items;
     const err = message('error');
     const who = field({ label: t('admin.f-member'), name: 'member', maxlength: 255, spellcheck: false, autocapitalize: 'none', hint: t('admin.f-member-hint') });
     const add = h('button', { type: 'submit' }, t('admin.add-member'));
@@ -218,7 +219,7 @@ export function principalView(ctx, { params }) {
     return h('section', { class: 'card', 'aria-labelledby': 'mem-title' }, h('h2', { id: 'mem-title' }, t('admin.members')), h('p', { class: 'hint' }, t('admin.members-hint')),
       list.length === 0 ? h('p', null, t('admin.no-members')) : h('table', null, h('caption', { class: 'sr-only' }, t('admin.members')),
         h('thead', null, h('tr', null, ...['name', 'kind', 'actions'].map((k) => h('th', { scope: 'col' }, t(`admin.m-${k}`))))), h('tbody', null, rows)),
-      form, err.node);
+      capNotice(t, all), form, err.node);
   }
 
   // ---------------------------------------------------------------------------------------------------------------------------- grants
@@ -257,14 +258,14 @@ export function principalView(ctx, { params }) {
         listAll(api, '/grants', 'grants', { principal: id }, { alive: () => alive }),
         listAll(api, '/rr-policies', 'policies', {}, { alive: () => alive }),
         api.get('/datasets'),
-        p.kind === 'group' ? api.get(`/principals/${id}/members`) : Promise.resolve(null),
+        p.kind === 'group' ? listAll(api, `/principals/${id}/members`, 'members', {}, { alive: () => alive }) : Promise.resolve(null),
       ]);
       if (!alive) return;
       fill(body,
         said ? h('p', { class: 'msg ok', role: 'status' }, said) : null,
         h('h2', null, t(p.kind === 'user' ? 'admin.kind-user' : 'admin.kind-group'), ': ', render(p.name)),
         attributes(p, r.principal),
-        p.kind === 'user' ? [signIn(p, r.credentials ?? null), identity(p, r.credentials ?? null)] : members(p, mem.members),
+        p.kind === 'user' ? [signIn(p, r.credentials ?? null), identity(p, r.credentials ?? null)] : members(p, mem),
         p.kind === 'user' ? groupsOf(r.groups ?? []) : null,
         grants(p, list, policies, datasets.datasets),
         self ? null : danger(p));

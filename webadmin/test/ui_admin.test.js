@@ -307,7 +307,8 @@ test('S11: one group: its members (add by name, remove after a question), the gr
   const sent = [];
   const ui = await bootApp({ routes: base({
     'GET /principals/5': () => reply(200, { principal: G(5, 'ops'), groups: [] }),
-    'GET /principals/5/members': () => reply(200, { group: G(5, 'ops'), members }),
+    // (in two pages: the screen follows next_cursor, R4-21)
+    'GET /principals/5/members': (b, url) => reply(200, /cursor=p2/.test(url) ? { group: G(5, 'ops'), members: members.slice(1), next_cursor: null } : { group: G(5, 'ops'), members: members.slice(0, 1), next_cursor: members.length > 1 ? 'p2' : null }),
     'GET /grants': () => reply(200, { grants: [] }),
     'GET /principals': (b, url) => reply(200, { principals: /prefix=carol/.test(url) ? [U(3, 'Carol')] : [] }),
     'POST /principals/5/members': (b) => { sent.push(b); members.push(U(3, 'Carol')); return reply(201, { member: b.member }); },

@@ -131,32 +131,33 @@ export async function rrsetsList(ctx) {
   const found = await ctx.db(async (tx) => {
     const id = await S.zoneId(tx, ds.schema, zone);
     if (id === undefined) return null;
-    const rows = await S.listRRsets(tx, ds.schema, id, { zone, name, type: q.type?.toUpperCase(), visibility, after, limit, from, contains });
+    const { rows, more, cut } = await S.listRRsets(tx, ds.schema, id, { zone, name, type: q.type?.toUpperCase(), visibility, after, limit, from, contains });
     // G4: the RRsets with a location / ECS tag or a tinydns attribute are read-only (A-18); the page says which
     const pairs = [...new Map(rows.map((r) => [`${r.name} ${r.type}`, { name: r.name, type: r.type }])).values()];
     const tagged = pairs.length ? new Set((await S.taggedRRsets(tx, ds.schema, id, pairs)).map((t) => `${t.name} ${t.type}`)) : new Set();
-    return { rows, tagged };
+    return { rows, more, cut, tagged };
   });
   if (found === null) throw notFound('no such zone');
-  // the rows are in (name, type) order; `limit` RRsets are given, a further one only shows that there is more
+  // the rows are in (name, type) order
   const sets = [];
   for (const r of found.rows) {
     const last = sets[sets.length - 1];
     if (last && last.name === r.name && last.type === r.type) last.rows.push(r);
     else sets.push({ name: r.name, type: r.type, rows: [r] });
   }
-  const more = sets.length > limit;
-  const shown = sets.slice(0, limit);
-  const visible = shown.filter((s) => rrVisible(gs, { schema: ds.schema, zone, name: s.name, type: s.type }));
+  const visible = sets.filter((s) => rrVisible(gs, { schema: ds.schema, zone, name: s.name, type: s.type }));
   const uni = await unicodeNames(ctx, visible.map((s) => absolute(s.name)));
   const rrsets = visible.map((s) => {
-    const ttls = s.rows.map((r) => r.ttl).filter((t) => t !== null);
+    let ttl = found.cut?.ttl ?? null;
+    for (const r of s.rows) if (r.ttl !== null && (ttl === null || r.ttl < ttl)) ttl = r.ttl;             // (a loop: the records are too many for the arguments of Math.min)
     s.records = s.rows.map((r) => ({ content: recordText(s.type, r.content, r.prio), disabled: r.disabled, ttl: r.ttl }));
-    return { name: absolute(s.name), unicode: uni.get(absolute(s.name)), type: s.type, ttl: ttls.length ? Math.min(...ttls) : null, tagged: found.tagged.has(`${s.name} ${s.type}`), records: s.records };
+    return { name: absolute(s.name), unicode: uni.get(absolute(s.name)), type: s.type, ttl, tagged: found.tagged.has(`${s.name} ${s.type}`), records: s.records,
+      // an RRset of more records than a page holds (it is alone on its page): how many there are
+      ...(found.cut ? { cut: true, record_count: found.cut.count } : {}) };
   });
   if (q.rdata === true) await addRdata(ctx, zone, visible);
-  const lastShown = shown[shown.length - 1];
-  return { rrsets, next_cursor: more ? encodeCursor({ n: lastShown.name, t: lastShown.type }) : null };
+  const lastShown = sets[sets.length - 1];
+  return { rrsets, next_cursor: found.more ? encodeCursor({ n: lastShown.name, t: lastShown.type }) : null };
 }
 
 // The zone as a zone file (karidns-zone export: canonical order, what the server serves).  It reads the whole zone, so it is for the masters of the whole zone.

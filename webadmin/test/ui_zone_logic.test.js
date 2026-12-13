@@ -83,6 +83,7 @@ test('why an RRset is shown but not edited (planning 3 S4)', () => {
   assert.equal(editReason(rr(), zone({ presigned: true, signer: true }), types), null, 'a zone the signer keeps is edited');
   assert.equal(editReason(rr({ type: 'rrsig' }), zone(), types), 'dnssec');
   assert.equal(editReason(rr({ tagged: true }), zone(), types), 'tagged');
+  assert.equal(editReason(rr({ cut: true, record_count: 20000 }), zone(), types), 'cut');
   assert.equal(editReason(rr({ type: 'SOA' }), zone(), types), 'soa');
   assert.equal(editReason(rr({ records: [{ content: 'x', rdata: null }] }), zone(), types), 'no-text');
   assert.equal(editReason(rr({ records: [{ content: 'x', rdata: 'x', disabled: true }] }), zone(), types), 'disabled');

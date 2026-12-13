@@ -687,3 +687,13 @@ test('S14: the servers: generation applied, state and the zones that did not loa
   await ui.click(ui.button(/^Try again$/));
   assert.match(ui.text(), /There is no server status to show\./);
 });
+
+// ---------------------------------------------------------------------------------------------------------------------------------- R4-21
+test('R4-21: an RRset that the service cut is shown with the number of its records, read only', async () => {
+  const st = { rrsets: [{ name: 'big.example.test.', type: 'A', ttl: 300, tagged: false, cut: true, record_count: 12345, records: [rec('192.0.2.1'), rec('192.0.2.2')] }] };
+  const ui = await bootApp({ routes: zoneRoutes(st), hash: ZONE });
+  const row = rowOf(ui, 'big', 'A');
+  assert.match(row.textContent, /The first 2 of 12345 records are shown\./);
+  assert.match(row.textContent, /Read only: it has too many records/);
+  assert.equal(buttonIn(row, /Edit|Delete/), null);
+});

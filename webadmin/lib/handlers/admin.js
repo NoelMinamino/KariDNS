@@ -9,7 +9,7 @@
 // The filter is part of the SQL (store.js), so that a page is never short or empty because rows were dropped after the paging.
 
 import { ApiError, badRequest, forbidden, notFound, conflict } from '../errors.js';
-import { shape, query, LIMIT, CURSOR } from '../validate.js';
+import { shape, query, LIMIT, CURSOR, decodeCursor } from '../validate.js';
 import * as S from '../store.js';
 import { hashPassword } from '../crypto.js';
 import { reply } from '../http.js';
@@ -295,14 +295,20 @@ async function groupOf(ctx, tx) {
   return g;
 }
 
+const MEMBER_CURSOR = (o) => typeof o?.n === 'string' && o.n.length <= 255;
+
 export async function membersList(ctx) {
+  const q = query(ctx.query, { limit: LIMIT, cursor: CURSOR });
+  const limit = q.limit ?? 100;
+  const after = q.cursor === undefined ? undefined : decodeCursor(q.cursor, MEMBER_CURSOR).n;
   const r = await ctx.db(async (tx) => {
     const reached = await reach(ctx, tx);
     if (!(await canSeePrincipal(tx, reached, idParam(ctx)))) throw notFound('no such principal');       // (a group it does not see: it is not told whether it exists)
     const g = await groupOf(ctx, tx);
-    return { reached, group: g, members: await S.membersOf(tx, g.id) };
+    return { reached, group: g, members: await S.membersOf(tx, g.id, { after, limit }) };
   });
-  return { group: viewIn(r.reached, r.group), members: r.members.map((m) => viewIn(r.reached, m)) };
+  const p = page(r.members, limit, (m) => ({ n: m.name }));
+  return { group: viewIn(r.reached, r.group), members: p.items.map((m) => viewIn(r.reached, m)), next_cursor: p.next_cursor };
 }
 
 // R4-2, R4-10: a member of a group that holds a global_master grant (itself or through the groups it is in, enabled or not) is or may become a global master, as with a

@@ -11,6 +11,7 @@ import { absolute, canonicalOwner } from './names.js';
 import { canonType, isDnssecType } from './perm.js';
 
 export const MAX_FOLD_ROWS = 50000;                    // RRset rows a fold reads at most (50 versions of 1000 RRsets); more is refused before it is read
+export const MAX_FOLD_TEXT = 64 << 20;                 // ... and the characters of their records (R4-21): what the output of one tool run may hold (pipeline.js)
 export const OUTSIDE_SHOWN = 10;                       // RRsets named in a "changed outside the versions" marker
 
 const side = (text) => (text === null || text === undefined ? null : text.split('\n').map(parseLine));

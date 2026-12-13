@@ -5,8 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { deploy, cast, ORIGIN } from './helpers.js';
 import { newSession } from '../lib/session.js';
-import { hotp, totpStep, base32Decode } from '../lib/crypto.js';
-import { tokenHash, tokenText, randomToken } from '../lib/crypto.js';
+import { hotp, totpStep, base32Decode, tokenHash, tokenText, randomToken } from '../lib/crypto.js';
 import * as S from '../lib/store.js';
 
 const type = (r) => r.body?.type?.replace('urn:karidns:api:', '');
@@ -85,6 +84,143 @@ test('R4-13: switching TOTP off takes the second-factor mark from the session th
     assert.deepEqual([r.status, type(r)], [403, 'totp-required']);
     const me = await d.as(t.s)('GET', '/auth/me');
     assert.equal(me.body.session.totp_step, 'enrol');
+  } finally {
+    await d.close();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------- R4-21
+// n A records of one owner of example.test (10.x.y.z from the number), straight into the database
+const PAGE_RECORDS = S.PAGE_RECORDS ?? 10000;
+const PAGE_TEXT = S.PAGE_TEXT ?? 8 << 20;
+const manyRecords = (d, name, n, { type: t = 'A', ttl = 300, content = null } = {}) => d.backend.tx({ write: true }, (tx) => tx.run(
+  `WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < $1)
+   INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled)
+   SELECT 1, $2, $3, coalesce($4, '10.' || (i / 65536) || '.' || ((i / 256) % 256) || '.' || (i % 256)), $5 + (i = $1), 0, 0 FROM c`, [n, name, t, content, ttl]));
+const RR = '/datasets/main/zones/example.test/rrsets';
+const keysOf = (b) => b.rrsets.map((r) => `${r.name} ${r.type} ${r.records.length}`);
+// every page of a list, with a bound on the pages
+async function pages(as, path, key) {
+  const out = [];
+  let cursor = '';
+  for (let i = 0; i < 50; i++) {
+    const r = await as('GET', `${path}${path.includes('?') ? '&' : '?'}${cursor && `cursor=${cursor}`}`.replace(/[?&]$/, ''));
+    assert.equal(r.status, 200, r.text);
+    out.push(r.body);
+    if (!r.body.next_cursor) return out;
+    cursor = r.body.next_cursor;
+  }
+  throw new Error(`${path}: the pages of ${key} do not end`);
+}
+
+test('R4-21: a page of RRsets holds a bounded number of records: it ends before an RRset that does not fit, and a larger RRset is cut, with its count', async () => {
+  const d = await deploy();
+  try {
+    await cast(d);
+    const N = PAGE_RECORDS;
+    await manyRecords(d, 'big.example.test', N + 5, { ttl: 60 });
+    await manyRecords(d, 'big.example.test', 2, { type: 'TXT', content: '"t"' });
+    await manyRecords(d, 'half1.example.test', N / 2);
+    await manyRecords(d, 'half2.example.test', N / 2);
+    await manyRecords(d, 'half3.example.test', N / 2);
+    const root = d.as(await d.login('root', ROOT_PW));
+    const all = await pages(root, RR, 'rrsets');
+    for (const p of all) assert.ok(p.rrsets.reduce((n, r) => n + r.records.length, 0) <= N, 'no page is larger');
+    const got = all.flatMap(keysOf);
+    assert.deepEqual(got.filter((k) => /big|half/.test(k)), [`big.example.test. A ${N}`, 'big.example.test. TXT 2', `half1.example.test. A ${N / 2}`, `half2.example.test. A ${N / 2}`, `half3.example.test. A ${N / 2}`]);
+    assert.equal(new Set(got).size, got.length, 'nothing twice');
+    assert.equal(got.filter((k) => !/big|half/.test(k)).length, 9, 'and nothing left out');
+    const rrsets = all.flatMap((p) => p.rrsets);
+    const big = rrsets.find((r) => r.name === 'big.example.test.' && r.type === 'A');
+    assert.deepEqual([big.cut, big.record_count, big.ttl], [true, N + 5, 60]);
+    assert.ok(rrsets.every((r) => r === big || (!('cut' in r) && !('record_count' in r))), 'only the cut one says so');
+    // one RRset asked for: the other types of the name take nothing of its page
+    const txt = await root('GET', `${RR}?name=big.example.test&type=TXT`);
+    assert.deepEqual(keysOf(txt.body), ['big.example.test. TXT 2']);
+    assert.equal(txt.body.next_cursor, null);
+    const only = await root('GET', `${RR}?name=big.example.test&type=A`);
+    assert.deepEqual([keysOf(only.body), only.body.rrsets[0].cut, only.body.next_cursor], [[`big.example.test. A ${N}`], true, null]);
+    // limit and the records' bound together
+    const one = await pages(root, `${RR}?limit=1&from=big`, 'rrsets');
+    assert.deepEqual(one.map((p) => p.rrsets.length), one.map(() => 1));
+  } finally {
+    await d.close();
+  }
+});
+
+test('R4-21: an RRset of 200,000 records is answered (the lowest TTL is not made from an argument list)', async () => {
+  const d = await deploy();
+  try {
+    await cast(d);
+    await manyRecords(d, 'big.example.test', 200000);
+    const root = d.as(await d.login('root', ROOT_PW));
+    const r = await root('GET', `${RR}?name=big.example.test`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.deepEqual([r.body.rrsets[0].records.length, r.body.rrsets[0].record_count], [PAGE_RECORDS, 200000]);
+  } finally {
+    await d.close();
+  }
+});
+
+// a version with the RRsets given as [owner, type, before, after]; -> its number
+const addVersion = (d, version, rrsets) => d.backend.tx({ write: true }, async (tx) => {
+  const id = (await tx.get(`INSERT INTO karidns_zone_versions (domain_id, version, kind, at, generation_before, generation_after, delta_complete)
+    VALUES (1, $1, 'edit', $2, 7, 7, 1) RETURNING id`, [version, tx.ts(Date.now())])).id;
+  for (const r of rrsets) await tx.run('INSERT INTO karidns_zone_version_rrsets (version_id, owner, type, before, after) VALUES ($1, $2, $3, $4, $5)', [id, ...r]);
+});
+const linesOf = (n) => Array.from({ length: n }, (_, i) => `300 TXT "${String(i).padStart(8, '0')} ${'x'.repeat(980)}"`).join('\n');
+
+test('R4-21: the delta of a version is given in bounded pages; an RRset larger than a page is cut and marked; a difference over too much text is refused', async () => {
+  const d = await deploy();
+  try {
+    await cast(d);
+    const M = PAGE_TEXT;
+    const root = d.as(await d.login('root', ROOT_PW));
+    const big = linesOf(Math.ceil(M / 1000) + 50);
+    const mid = linesOf(Math.floor(M / 2000));
+    await addVersion(d, 1, [['a.example.test', 'TXT', null, '300 TXT "a"']]);
+    await addVersion(d, 2, [['b.example.test', 'TXT', null, big], ['c.example.test', 'TXT', mid, null], ['d.example.test', 'TXT', null, mid], ['e.example.test', 'TXT', mid, mid], ['f.example.test', 'TXT', null, '300 TXT "f"']]);
+    const V = '/datasets/main/zones/example.test/versions';
+    const all = await pages(root, `${V}/2`, 'rrsets');
+    const rr = all.flatMap((p) => p.rrsets);
+    assert.deepEqual(rr.map((r) => [r.name[0], r.change, r.cut ?? false]), [['b', 'add', true], ['c', 'delete', false], ['d', 'add', false], ['e', 'replace', false], ['f', 'add', false]]);
+    for (const p of all) assert.ok(JSON.stringify(p.rrsets).length < 1.5 * M, 'a page stays near the bound');
+    assert.ok(rr[0].after.length > 100 && rr[0].after.every((x) => x.ttl === 300 && x.content.endsWith('"')), 'the cut RRset has whole lines');
+    assert.equal(rr[1].before.length, mid.split('\n').length);
+    // the fold of a difference or a rollback cannot leave anything out: it is refused
+    await addVersion(d, 3, Array.from({ length: 9 }, (_, i) => [`g${i}.example.test`, 'TXT', null, big]));
+    const r = await root('GET', `${V}/1/diff?to=3`);
+    assert.deepEqual([r.status, type(r)], [409, 'too-large']);
+  } finally {
+    await d.close();
+  }
+});
+
+test('R4-21: a large before / after of an audit row is left out, with its size; the members of a group come in pages', async () => {
+  const d = await deploy();
+  try {
+    const c = await cast(d);
+    const root = d.as(await d.login('root', ROOT_PW));
+    const n = (S.AUDIT_ROW_TEXT ?? 16384) + 1000;
+    await manyRecords(d, 'fat.example.test', 1, { type: 'TXT', content: `"${'y'.repeat(n)}"` });
+    await manyRecords(d, 'thin.example.test', 1, { type: 'TXT', content: '"z"' });
+    const rows = (await root('GET', '/audit?table=records&limit=2')).body.audit;
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].after.name, 'thin.example.test');
+    assert.deepEqual(Object.keys(rows[1].after), ['cut']);
+    assert.ok(rows[1].after.cut > n);
+    assert.equal(rows[1].before, null);
+
+    const g = (await root('POST', '/principals', { body: { kind: 'group', name: 'team' } })).body.principal.id;
+    await d.backend.tx({ write: true }, async (tx) => {
+      for (let i = 0; i < 120; i++) await S.addMember(tx, g, await S.createPrincipal(tx, { kind: 'user', name: `m${String(i).padStart(3, '0')}` }));
+      await S.addMember(tx, g, c.dom);
+    });
+    const m = await pages(root, `/principals/${g}/members`, 'members');
+    assert.deepEqual(m.map((p) => p.members.length), [100, 21]);
+    assert.deepEqual(m.flatMap((p) => p.members.map((x) => x.name)), ['dom', ...Array.from({ length: 120 }, (_, i) => `m${String(i).padStart(3, '0')}`)]);
+    assert.equal((await root('GET', `/principals/${g}/members?limit=3`)).body.members.length, 3);
+    assert.equal(m[1].group.name, 'team');
   } finally {
     await d.close();
   }

@@ -18,6 +18,10 @@ ones the pull request bodies report; the host, load and method are in the pull r
   of the expired zone, as its queries did; with `serve-stale yes` (the default) and no `secondary-stale-max` nothing changes.
 - **WebAdmin API: what a script may notice** (#TBD):
   - `POST /principals/{id}/credentials` with `reset-totp`, and `PUT` / `DELETE /principals/{id}/oidc` when they change or remove a link, revoke the API tokens of that user.
+  - `GET .../rrsets`: a page holds at most 10,000 records, so it can have fewer RRsets than `limit`: follow `next_cursor` until it is `null`. An RRset of more records has its
+    first 10,000, `cut: true` and `record_count`. `GET .../versions/{n}` likewise holds at most 8 MiB of records a page (`cut: true` on a larger RRset).
+  - `GET /principals/{id}/members` comes in pages (`limit`, default 100, `cursor`, `next_cursor`) as the other lists. A `before` / `after` of `GET /audit` of more than 16384
+    characters is `{"cut": <length>}`. A difference or a rollback over more than 64 MiB of records is refused (409 `too-large`).
 - **WebAdmin API tokens and the credential actions** (review of 2026-12-11, R4-2, R4-3, R4-4, R4-10). What API clients must change:
   - **A token can no longer** make principals (`POST /principals`), set a password (`PUT /principals/{id}/password`), reset TOTP or unlock
     (`POST /principals/{id}/credentials`), link or unlink an identity (`PUT` / `DELETE /principals/{id}/oidc`), make a `global_master` grant (`POST /grants`) or
@@ -274,6 +278,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **WebAdmin: an administrator's repair of an account left its API tokens** (#TBD, review of 2026-12-11, R4-11): a changed or removed identity link and a TOTP reset ended the sessions of
   the user, but not the tokens made in them, which went on working until they expired (up to 365 days). They are revoked now, as they are when the user is disabled or an
   administrator sets its password. The user's own TOTP confirmation keeps them.
+- **WebAdmin: one page could hold any number of records** (#TBD, review of 2026-12-11, R4-21): a page of RRsets was limited in its RRsets, not in the records they hold. One zone with very
+  many records under few names made an answer as large as the zone, which could use up the memory of the service for everybody; an RRset of more than about 120,000 records was a
+  500. A page holds at most 10,000 records now; a larger RRset is cut and marked, with the number of its records, and the GUI shows it read only. The delta of a version, the rows
+  of the audit log and the members of a group have bounds too (see the upgrade notes).
 - **WebAdmin: a session kept its second-factor mark after TOTP was switched off** (#TBD, review of 2026-12-11, R4-13): when the user was made a global master afterwards, or
   `require-totp` was made stricter, that session went on (12 hours at most) although no second factor was set up. Switching TOTP off takes the mark away now: such a session can do
   nothing but enrol, as `require-totp` promises.
