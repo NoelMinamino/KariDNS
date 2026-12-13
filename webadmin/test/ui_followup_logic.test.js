@@ -53,6 +53,7 @@ test('F-79: the policy form sends both bounds in the PATCH of the edit screen', 
   assert.equal(sent.length, 1);
   assert.equal(sent[0].ttl_min, 0);
   assert.equal(sent[0].ttl_max, 2147483647);
+  assert.deepEqual(Object.keys(sent[0]), ['ttl_min', 'ttl_max'], 'and nothing that was not changed (R4-16)');
   await flush();
 });
 

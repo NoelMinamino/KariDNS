@@ -493,8 +493,13 @@ test('F-89: a double click on "save" of the metadata is one request', async () =
     'PUT /datasets/main/zones/example.test./metadata/X-NOTE': () => put.p,
   }), hash: `${ZONE}/settings` });
   const form = findAll(ui.root, (e) => e.tagName === 'FORM').find((f) => f.querySelector('textarea[name=content]'));
+  const reads = ui.count('GET', '/metadata');
   await ui.submit(form);
-  await ui.submit(form);
+  assert.deepEqual([ui.count('PUT', '/metadata/X-NOTE'), ui.count('GET', '/metadata')], [0, reads + 1], 'nothing was changed: nothing is written, the list is read again (R4-16)');
+  typed(ui.input('content'), 'b');
+  const changed = findAll(ui.root, (e) => e.tagName === 'FORM').find((f) => f.querySelector('textarea[name=content]'));
+  await ui.submit(changed);
+  await ui.submit(changed);
   assert.equal(ui.count('PUT', '/metadata/X-NOTE'), 1);
   put.resolve(reply(200, { metadata: [] }));
   await flush();
@@ -506,6 +511,7 @@ test('F-89: an answer that comes after the settings page was left announces noth
     'GET /datasets/main/zones/example.test./metadata': () => reply(200, { metadata: [{ kind: 'X-NOTE', content: ['a'] }], writable: ['X-NOTE'] }),
     'PUT /datasets/main/zones/example.test./metadata/X-NOTE': () => put.p,
   }), hash: `${ZONE}/settings` });
+  typed(ui.input('content'), 'b');
   await ui.submit(findAll(ui.root, (e) => e.tagName === 'FORM').find((f) => f.querySelector('textarea[name=content]')));
   await ui.go('#/servers');
   const said = ui.polite();

@@ -71,6 +71,10 @@ jobs:
           key: ccache-${{ inputs.release }}-build-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ccache-${{ inputs.release }}-build-
 
+      # the action below runs apt-get update once and ends the job when it fails (flake row 144): the packages it wants are put in before, with retries
+      - name: Packages of the FreeBSD VM (QEMU)
+        run: sh .github/scripts/apt-install.sh --no-install-recommends qemu-utils qemu-system-x86 ovmf
+
       - name: Build and checks inside FreeBSD VM
         uses: vmactions/freebsd-vm@v1.4.8
         with:
@@ -230,6 +234,10 @@ jobs:
           key: freebsd-pkg-${{ inputs.release }}-${{ github.run_id }}
           restore-keys: freebsd-pkg-${{ inputs.release }}-
 
+      # the action below runs apt-get update once and ends the job when it fails (flake row 144): the packages it wants are put in before, with retries
+      - name: Packages of the FreeBSD VM (QEMU)
+        run: sh .github/scripts/apt-install.sh --no-install-recommends qemu-utils qemu-system-x86 ovmf
+
       - name: Unit tests and smoke tests inside FreeBSD VM
         uses: vmactions/freebsd-vm@v1.4.8
         with:
@@ -349,6 +357,10 @@ jobs:
           key: freebsd-pkg-${{ inputs.release }}-${{ github.run_id }}
           restore-keys: freebsd-pkg-${{ inputs.release }}-
 
+      # the action below runs apt-get update once and ends the job when it fails (flake row 144): the packages it wants are put in before, with retries
+      - name: Packages of the FreeBSD VM (QEMU)
+        run: sh .github/scripts/apt-install.sh --no-install-recommends qemu-utils qemu-system-x86 ovmf
+
       - name: TSan tests inside FreeBSD VM
         uses: vmactions/freebsd-vm@v1.4.8
         with:
@@ -409,6 +421,10 @@ jobs:
           path: .ci-cache/pkg
           key: freebsd-pkg-${{ inputs.release }}-${{ github.run_id }}
           restore-keys: freebsd-pkg-${{ inputs.release }}-
+
+      # the action below runs apt-get update once and ends the job when it fails (flake row 144): the packages it wants are put in before, with retries
+      - name: Packages of the FreeBSD VM (QEMU)
+        run: sh .github/scripts/apt-install.sh --no-install-recommends qemu-utils qemu-system-x86 ovmf
 
       - name: Functional tests inside FreeBSD VM
         uses: vmactions/freebsd-vm@v1.4.8
@@ -543,6 +559,11 @@ jobs:
           path: .ci-cache/pkg
           key: freebsd-pkg-${{ inputs.release }}-${{ github.run_id }}
           restore-keys: freebsd-pkg-${{ inputs.release }}-
+
+      # the action below runs apt-get update once and ends the job when it fails (flake row 144): the packages it wants are put in before, with retries
+      - name: Packages of the FreeBSD VM (QEMU)
+        if: steps.paths.outputs.run == 'true'
+        run: sh .github/scripts/apt-install.sh --no-install-recommends qemu-utils qemu-system-x86 ovmf
 
       - name: Browser tests inside FreeBSD VM
         if: steps.paths.outputs.run == 'true'

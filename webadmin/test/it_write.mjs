@@ -276,10 +276,15 @@ if (dryRt.status !== 200) console.log(`         ${dryRt.text.slice(0, 1500)}`);
 const realRt = await admin('PATCH', `${RT}/rrsets`, { body: body({ comment: 'round trip' }) });
 eq('round trip, for real: nothing changed, nothing written', [realRt.status, realRt.body.committed, realRt.body.changed, realRt.body.diff], [200, false, false, []]);
 eq('...the serial and the generation are as they were', [(await admin('GET', RT)).body.zone.serial], [1]);
-// the SOA is the exception: a change set that names it writes it with the next serial, so sending it back is a change and an `expect` on it never matches
+// the SOA is the exception: a change set that names it writes it with the next serial, so sending it back is a change; an `expect` on it is compared without the serial (R4-17)
 const soaRt = rt.find((s) => s.type === 'SOA');
 const soaBack = await admin('PATCH', `${RT}/rrsets`, { body: { dry_run: true, rrsets: [{ name: soaRt.name, type: 'SOA', changetype: 'REPLACE', ttl: soaRt.ttl, records: [{ content: soaRt.records[0].rdata }] }] } });
 eq('the SOA sent back is a change (the serial grows), as documented', [soaBack.status, soaBack.body.diff.map((d) => d.type), soaBack.body.serial.after], [200, ['SOA'], soaBack.body.serial.before + 1]);
+const soaWith = (expected) => admin('PATCH', `${RT}/rrsets`, { body: { dry_run: true, rrsets: [{ name: soaRt.name, type: 'SOA', changetype: 'REPLACE', ttl: soaRt.ttl, records: [{ content: soaRt.records[0].rdata }], expect: [{ ttl: soaRt.ttl, content: expected }] }] } });
+const [sm, sr, ss, sf, ...srest] = soaRt.records[0].rdata.split(' ');
+eq('an expect on the SOA holds with its own text, and with another serial', [(await soaWith(soaRt.records[0].rdata)).status, (await soaWith([sm, sr, Number(ss) + 5, sf, ...srest].join(' '))).status], [200, 200]);
+const soaStale = await soaWith([sm, sr, ss, Number(sf) + 60, ...srest].join(' '));
+eq('...and not with another refresh time: refused, with the SOA of now', [type(soaStale), soaStale.body.errors?.[0]?.current?.[0]?.content], ['precondition-failed', soaRt.records[0].rdata]);
 // a change made from what was read: the MX priority
 const mxNew = await admin('PATCH', `${RT}/rrsets`, { body: { rrsets: [{ name: 'rt.test.', type: 'MX', changetype: 'REPLACE', ttl: 300, records: [{ content: '15 mail.rt.test.' }, { content: rdOf('rt.test.', 'MX')[1] }], expect: rt.find((s) => s.name === 'rt.test.' && s.type === 'MX').records.map((r) => ({ ttl: r.ttl, content: r.rdata })) }] } });
 eq('an edit made from rdata: the diff shows the one record that changed', [mxNew.status, mxNew.body.diff.map((d) => [d.before.map((x) => x.content), d.after.map((x) => x.content)])], [200, [[['10 mail.rt.test.', '20 mail2.rt.test.'], ['15 mail.rt.test.', '20 mail2.rt.test.']]]]);

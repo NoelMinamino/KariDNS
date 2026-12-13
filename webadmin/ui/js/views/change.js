@@ -28,7 +28,7 @@ export function diffView(ctx, diff, zone) {
       h('th', { scope: 'row', title: plain(e.name) }, render(zone ? relName(e.name, zone) : e.name)),
       h('td', null, render(e.type)),
       h('td', null, h('span', { class: 'sign' }, SIGN[e.change] ?? '?'), ' ', t(`diff.${e.change in SIGN ? e.change : 'replace'}`)),
-      h('td', null, lines(e.before, '-', 'old'), lines(e.after, '+', 'new'))));
+      h('td', null, lines(e.before, '-', 'old'), lines(e.after, '+', 'new'), e.cut === true ? h('p', { class: 'notice' }, t('diff.cut')) : null)));
     const pager = p.pages > 1 ? h('div', { class: 'actions pager' },
       h('button', { type: 'button', disabled: p.page === 0, on: { click: () => { page = p.page - 1; draw(); } } }, t('diff.prev')),
       h('span', { role: 'status' }, t('diff.showing', { from: p.from, to: p.to, total: p.total })),

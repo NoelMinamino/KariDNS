@@ -5326,8 +5326,10 @@ static void test_router_backend_mode(void) {
         sa.sin_port = 0;
         socklen_t sal = sizeof(sa);
         assert(sink >= 0 && bind(sink, (struct sockaddr *)&sa, sizeof(sa)) == 0 && getsockname(sink, (struct sockaddr *)&sa, &sal) == 0);
-        int rb = 4 << 20;
-        (void)setsockopt(sink, SOL_SOCKET, SO_RCVBUF, &rb, sizeof(rb));   /* (fewer frames dropped at the sink; one dropped only hides itself) */
+        /* 1 MB, below what kern.ipc.maxsockbuf allows by default (2 MB): 4 MB was refused on such a host (CI), the 42080 octets of the default stayed, and the
+         * NOTIFY frames that came before the reader ran filled them: the reply was dropped there */
+        int rb = 1 << 20;
+        assert(setsockopt(sink, SOL_SOCKET, SO_RCVBUF, &rb, sizeof(rb)) == 0);
         static alignas(udp_ipc_t) uint8_t fm[R29_FEEDERS + 2][sizeof(udp_ipc_t) + 16];
         memset(fm[0], 0, sizeof(fm[0]));
         udp_ipc_t *fh = (udp_ipc_t *)(void *)fm[0];

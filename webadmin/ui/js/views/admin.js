@@ -6,7 +6,7 @@ import { h, link, fill } from '../dom.js';
 import { render } from '../format.js';
 import { field, checkbox, message, problemNodes, confirmButton, busy, isGlobal, capNotice } from '../widgets.js';
 import { placeOnFields } from '../pointer.js';
-import { policyBody, lookupPrincipal, listAll } from '../adminlib.js';
+import { policyBody, changedFields, lookupPrincipal, listAll } from '../adminlib.js';
 import { grantsTable, grantForm } from './grants.js';
 
 const PASSWORD_MIN = 12;
@@ -142,7 +142,8 @@ export function policiesView(ctx) {
         const r = policyBody({ name: name.input.value, types: types.input.value, wildcard: wildcard.input.checked, delegation: delegation.input.checked, dname: dname.input.checked, apex: apex.input.checked, ttl_min: ttlMin.input.value, ttl_max: ttlMax.input.value, max_rr: maxRr.input.value });
         if (r.error) { fields[r.error].setError(t(`pol.bad-${r.error}`)); fields[r.error].focus(); return; }
         try {
-          if (p) await api.patch(`/rr-policies/${p.id}`, r.body); else await api.post('/rr-policies', r.body);
+          const patch = p ? changedFields(r.body, p) : null;
+          if (!p) await api.post('/rr-policies', r.body); else if (Object.keys(patch).length) await api.patch(`/rr-policies/${p.id}`, patch);
           said = t(p ? 'pol.saved' : 'pol.created', { name: r.body.name });
           ctx.announce(said);
           editing = null;

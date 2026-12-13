@@ -12,9 +12,10 @@
 import crypto from 'node:crypto';
 import { ApiError, conflict, notFound } from './errors.js';
 import { checkArgv, commitArgv, reloadArgv } from './tools.js';
-import { chooseGrant, isGlobal } from './perm.js';
+import { chooseGrant, isGlobal, rrVisible, zoneGrant } from './perm.js';
 import { showDiff, diffItems, mapMessages, entryPointer, entryIndexer, parseLine } from './changes.js';
 import { absolute, inZone } from './names.js';
+import { sameState } from './versions.js';
 import { clip } from '../../node/lib/run.js';
 import * as S from './store.js';
 
@@ -34,9 +35,30 @@ async function runApply(ctx, argv, input, timeoutMs) {
   return { code: r.code, doc, stderr: r.stderr };
 }
 
+// Has the principal only parts of the zone (a subdomain master)?  The totals of the zone and the names of the rest are not for it (L16).
+const partOnly = (ctx, { ds, zone }) => zoneGrant(ctx.auth.grants, ds.schema, zone) === 'subdomain_master';
+
+// a text of the zone checks without the names of the zone that are outside the part of the principal (the checks read the whole zone)
+function hideNames(ctx, { ds, zone }, text) {
+  return text.replace(/[^\s'"]+/g, (word) => {
+    const at = word.toLowerCase().lastIndexOf(`.${zone}`);
+    if (at < 0) return word;
+    const end = at + 1 + zone.length;
+    const name = word.slice(0, end).toLowerCase();
+    return rrVisible(ctx.auth.grants, { schema: ds.schema, zone, name, type: 'NS' }) ? word : `(a name outside your part of the zone)${word.slice(end).replace(/^\./, '')}`;
+  });
+}
+
+// the messages of a run for the principal of the request
+function messagesTo(ctx, target, messages, maps) {
+  const out = mapMessages(messages, maps);
+  return partOnly(ctx, target) ? out.map((m) => ({ ...m, text: hideNames(ctx, target, m.text) })) : out;
+}
+
 // A run that did not give a document of the success: -> the ApiError to throw.  Exit status 1 is a refusal of the change (422, or what the message says), 4 is a busy
 // zone (503), anything else a bug or a broken installation (500, logged; row level security that refuses what the API allowed is named as the bug it is).
-function failure(ctx, run, maps) {
+// `target`: the { ds, zone } of the change.
+function failure(ctx, target, run, maps) {
   const { app } = ctx;
   const msgs = run.doc?.messages ?? [];
   const errs = msgs.filter((m) => m.severity === 'error');
@@ -48,10 +70,10 @@ function failure(ctx, run, maps) {
       if (/exists already/.test(t)) return new ApiError(409, 'exists', 'the zone exists already');
       if (/is not in the database/.test(t)) return notFound('no such zone');
       if (/domains\.type/.test(t)) return conflict('the zone is not a primary zone; its records are not edited here', 'zone-not-editable');
-      return new ApiError(422, 'refused', clip(t, 300), { errors: mapMessages(msgs, maps) });
+      return new ApiError(422, 'refused', clip(hideNames(ctx, target, t), 300), { errors: messagesTo(ctx, target, msgs, maps) });
     }
     if (errs.some((m) => NOT_A_BUG.test(m.code))) {
-      const errors = mapMessages(msgs, maps);
+      const errors = messagesTo(ctx, target, msgs, maps);
       return new ApiError(422, 'zone-checks-failed', 'the zone checks refuse this change', { errors });
     }
   }
@@ -214,14 +236,15 @@ async function once(ctx, spec, c) {
   if (spec.expectations) {
     const er = await runApply(ctx, checkArgv(s, spec.ds, { zone: spec.zone, text: false }), spec.expectations.text, spec.timeoutMs);
     if (er.code === 3) return { retry: true };
-    if (er.code !== 0 || !er.doc?.apply) throw failure(ctx, er, { ops: [], rr: [] });
+    if (er.code !== 0 || !er.doc?.apply) throw failure(ctx, spec, er, { ops: [], rr: [] });
     expectGeneration = er.doc.apply.generation;
     const indexOf = entryIndexer(spec.rrsets);
     const expected = new Set(spec.expectations.index);
     const failed = er.doc.apply.diff.map((e) => {
       const i = indexOf(e);
       return { e, i: expected.has(i) ? i : undefined };
-    }).filter((x) => x.i !== undefined);
+    // (the SOA of a dry run has the next serial, so it is always in the diff: as expected when nothing but the serial differs, R4-17)
+    }).filter((x) => x.i !== undefined && !(x.e.type === 'SOA' && sameState('SOA', x.e.before?.join('\n') ?? null, x.e.after?.join('\n') ?? null)));
     if (failed.length) {
       const cf = spec.conflict;
       const errors = failed.map(({ e, i }) => (cf ? cf.error(e, spec.rrsets[i]) : {
@@ -235,11 +258,11 @@ async function once(ctx, spec, c) {
   // 2. the check run
   const chk = await runApply(ctx, checkArgv(s, spec.ds, c.argSpec), c.input, spec.timeoutMs);
   if (chk.code === 3) return { retry: true };
-  if (chk.code !== 0 || !chk.doc?.apply) throw failure(ctx, chk, c.maps);
+  if (chk.code !== 0 || !chk.doc?.apply) throw failure(ctx, spec, chk, c.maps);
   const ap = chk.doc.apply;
   if (expectGeneration !== null && expectGeneration !== ap.generation) return { retry: true };
   if (c.gen !== undefined && c.gen !== ap.generation) return { retry: true };   // (the zone moved after the head was read: the head is not the one this diff is made on)
-  const messages = mapMessages(chk.doc.messages, c.maps);
+  const messages = messagesTo(ctx, spec, chk.doc.messages, c.maps);
   // 3. the permission check on the diff
   const entries = diffItems(ap.diff);
   let verdict = null;
@@ -253,11 +276,11 @@ async function once(ctx, spec, c) {
   if (spec.dryRun) {
     const extra = conflicts ? { conflicts } : {};
     if (verdict) return { value: { dry_run: true, allowed: false, denied: verdict.errors[0], ...extra, messages } };
-    return { value: { dry_run: true, allowed: true, ...summary(ap), ...(c.head === undefined ? {} : { head_version: c.head }), diff: showDiff(ap.diff), ...extra, messages } };
+    return { value: { dry_run: true, allowed: true, ...summary(ctx, spec, ap), ...(c.head === undefined ? {} : { head_version: c.head }), diff: showDiff(ap.diff), ...extra, messages } };
   }
   if (verdict) throw verdict;
   if (!spec.create && ap.diff.length === 0) {
-    return { value: { committed: false, changed: false, change_set: c.changeSet, ...summary(ap), diff: [], messages, reload: 'not requested' } };
+    return { value: { committed: false, changed: false, change_set: c.changeSet, ...summary(ctx, spec, ap), diff: [], messages, reload: 'not requested' } };
   }
   // 4. the commit run
   const reload = spec.want && !(spec.facts?.signer);
@@ -266,19 +289,22 @@ async function once(ctx, spec, c) {
     changeSet: c.changeSet, kind: spec.kind, rollbackOf: spec.rollbackOf, comment: spec.comment, reload,
   }), c.input, spec.timeoutMs);
   if (cm.code === 3) return { retry: true };
-  if (cm.code !== 0 || !cm.doc?.apply) throw failure(ctx, cm, c.maps);
+  if (cm.code !== 0 || !cm.doc?.apply) throw failure(ctx, spec, cm, c.maps);
   const done = cm.doc.apply;
   const views = !spec.create && app.backend.dialect === 'sqlite' && spec.want ? await ctx.db((tx) => S.zoneViews(tx, spec.ds.schema, spec.facts.id)) : [];
   const state = await reloadState(ctx, { ds: spec.ds, zone: spec.zone, facts: spec.facts, want: spec.want, views });
-  return { value: { committed: true, changed: true, change_set: c.changeSet, ...summary(done), diff: showDiff(done.diff), messages: mapMessages(cm.doc.messages, c.maps), reload: state } };
+  return { value: { committed: true, changed: true, change_set: c.changeSet, ...summary(ctx, spec, done), diff: showDiff(done.diff), messages: messagesTo(ctx, spec, cm.doc.messages, c.maps), reload: state } };
 }
 
-const summary = (ap) => ({ version: ap.version, generation: { before: ap.generation, after: ap.generation_after }, serial: ap.serial, records: { before: ap.records_before, after: ap.records_after } });
+const summary = (ctx, spec, ap) => ({
+  version: ap.version, generation: { before: ap.generation, after: ap.generation_after }, serial: ap.serial,
+  ...(partOnly(ctx, spec) ? {} : { records: { before: ap.records_before, after: ap.records_after } }),
+});
 
 // The diff a change file would make to the zone as it is now: a check run (the check role, a dry run) and nothing else - no grants are looked at, nothing is written.
 // For the views of the history (`GET .../versions/{n}/diff?to=current`).  A change file whose result the zone checks refuse is a 422 like any other.
 export async function checkDiff(ctx, { ds, zone, maps, timeoutMs }) {
   const r = await runApply(ctx, checkArgv(ctx.app.settings, ds, { zone, text: false }), maps.text, timeoutMs);
-  if (r.code !== 0 || !r.doc?.apply) throw failure(ctx, r, maps);
+  if (r.code !== 0 || !r.doc?.apply) throw failure(ctx, { ds, zone }, r, maps);
   return r.doc.apply.diff;
 }

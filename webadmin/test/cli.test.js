@@ -523,6 +523,18 @@ test('the server: SIGHUP keeps what is used once at the start (the tools, the da
   assert.deepEqual(keepRestartKeys(pg('public'), pg('public')).changed, []);
 });
 
+test('M8: the server: the start warns of a missing trusted-proxy, and starts', async () => {
+  const start = async (extra) => {
+    const f = fakes({ loadConfig: () => parseConfig(confText('/var/db/x', { 'public-origin': 'https://dns.example.test', ...extra })) });
+    const p = main([], { stdout: sink(), stderr: sink(), proc: f.proc, deps: f.deps });
+    await sleep(50);
+    f.proc.emit('SIGTERM');
+    assert.equal(await p, 0);
+    return f.log.lines.filter((l) => /^warn .*trusted-proxy is not set/.test(l)).length;
+  };
+  assert.deepEqual([await start({}), await start({ 'trusted-proxy': '127.0.0.1' })], [1, 0]);
+});
+
 test('the server: audit-retention prunes the audit log in batches at the sweep, and says how many rows went', async () => {
   const f = fakes({ loadConfig: () => parseConfig(`${confText('/var/db/x')}\naudit-retention = 30\n`) });
   const answers = [10000, 10000, 5];
@@ -538,6 +550,20 @@ test('the server: audit-retention prunes the audit log in batches at the sweep, 
   assert.equal(await p, 0);
   assert.deepEqual(calls.filter(([s]) => s.includes('prune_audit')).map(([, a]) => a), [[30], [30], [30]]);
   assert.ok(f.log.lines.includes('info audit: deleted 20005 log rows older than 30 days'), f.log.lines.join('|'));
+});
+
+test('R4-22: the server: a long prune of the audit log gives way between its batches: a timer runs meanwhile, and a stop ends it after the batch that runs', async () => {
+  const f = fakes({ loadConfig: () => parseConfig(`${confText('/var/db/x')}\naudit-retention = 30\n`) });
+  let batches = 0;
+  f.deps.openBackend = async () => ({
+    dialect: 'pg',
+    tx: async (o, fn) => fn({ dialect: 'pg', get: async (sql) => ({ n: sql.includes('prune_audit') ? (batches++, 10000) : 0 }) }),        // (never a short batch: 1000 of them)
+    close: async () => {},
+  });
+  const listen = f.deps.listen;
+  f.deps.listen = async (...a) => { setTimeout(() => f.proc.emit('SIGTERM'), 0); return listen(...a); };
+  assert.equal(await main([], { stdout: sink(), stderr: sink(), proc: f.proc, deps: f.deps }), 0);
+  assert.ok(batches >= 1 && batches < 1000, `${batches} batches before the stop was seen`);
 });
 
 test('the server: the providers of the [oidc] sections are set up at the start (their documents asked for at once) and again at SIGHUP, which a bad secret file does not change', async () => {

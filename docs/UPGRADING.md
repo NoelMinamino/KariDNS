@@ -244,6 +244,17 @@ For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `co
 - Until the SQL is applied `karidns-webadmin --check` and the service refuse to start with `missing tables:
   auth.preferences` or the names of the missing privileges.
 - `karidns-webadmin --check` also warns about API tokens that belong to groups (the API no longer makes them).
+- **Scripts that use the WebAdmin API** may notice (details in [CHANGES.md](../CHANGES.md), "WebAdmin API: what a script may notice"):
+  - an administrator's TOTP reset and a changed or removed identity link revoke the API tokens of that user: make new ones;
+  - `GET .../rrsets` and `GET .../versions/{n}` can give fewer RRsets than `limit`, and `GET /principals/{id}/members` comes in pages: follow
+    `next_cursor` until it is `null`; an RRset of more than 10,000 records is cut and says so;
+  - `GET .../export` is made one at a time: a script that exports zones in parallel gets 503 `busy` with `Retry-After` and has to
+    ask again (or export one after the other, or with `karidns-zone export --all`);
+  - the answer to a change of a subdomain master has no `records` (the totals of the zone);
+  - an `expect` on the SOA of a zone never matched before; it is compared without the serial now.
+- **karidns-webadmin behind a proxy**: `--check` and the start warn when `trusted-proxy` is empty although the service listens on
+  loopback or a UNIX socket and `public-origin` is another host. Set it to the address of the proxy (`local` for the socket); the
+  sample file has it for a proxy on the same machine now.
 - The server, `karidns-dbloader` and `karicheck db` use none of the WebAdmin objects, so a server-only installation
   has nothing to apply. (A PowerDNS database that has none of the `karidns_*` files yet is read as it is, without a change log; the
   steps from there to everything are in [karidns-dbloader.md](karidns-dbloader.md), "Migrating from PowerDNS".)

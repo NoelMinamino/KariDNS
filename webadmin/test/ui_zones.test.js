@@ -363,7 +363,7 @@ test('0.7 IDN: both forms of a name in the table and the header, the ldns.jp lin
   assert.ok(ui.dialogs().length === 1 && /no A-label form|request/i.test(dlg.textContent), dlg.textContent);
 });
 
-test('S5: add a record set (name relative or absolute, a type from the list), delete one, undo, discard; the SOA has its own form with a warning and no precondition', async () => {
+test('S5: add a record set (name relative or absolute, a type from the list), delete one, undo, discard; the SOA has its own form with a warning', async () => {
   const sent = [];
   const ui = await bootApp({ routes: zoneRoutes({}, { 'PATCH /datasets/main/zones/example.test./rrsets': (b) => { sent.push(b); return reply(200, { dry_run: true, allowed: true, diff: [], messages: [] }); } }), hash: ZONE });
   await ui.click(ui.button(/^Add a record set$/));
@@ -412,7 +412,7 @@ test('S5: add a record set (name relative or absolute, a type from the list), de
   await ui.submit(dlg.querySelector('form'));
   await ui.click(buttonIn(ui.q('section.draft'), /^Preview$/));
   assert.deepEqual(sent[0].rrsets.map((r) => [r.name, r.type, r.changetype, r.expect]), [
-    ['new.example.test.', 'A', 'REPLACE', []], ['mail.example.test.', 'MX', 'REPLACE', []], ['example.test.', 'SOA', 'REPLACE', undefined]]);
+    ['new.example.test.', 'A', 'REPLACE', []], ['mail.example.test.', 'MX', 'REPLACE', []], ['example.test.', 'SOA', 'REPLACE', [{ ttl: 3600, content: 'ns1.example.test. hostmaster.example.test. 10 7200 3600 1209600 300' }]]]);
   assert.equal(sent[0].rrsets[2].ttl, 7200);
   // discard everything
   await ui.click(ui.button(/^Discard all changes$/));
@@ -686,4 +686,14 @@ test('S14: the servers: generation applied, state and the zones that did not loa
   ui.routes['GET /servers'] = () => reply(200, { servers: [] });
   await ui.click(ui.button(/^Try again$/));
   assert.match(ui.text(), /There is no server status to show\./);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------- R4-21
+test('R4-21: an RRset that the service cut is shown with the number of its records, read only', async () => {
+  const st = { rrsets: [{ name: 'big.example.test.', type: 'A', ttl: 300, tagged: false, cut: true, record_count: 12345, records: [rec('192.0.2.1'), rec('192.0.2.2')] }] };
+  const ui = await bootApp({ routes: zoneRoutes(st), hash: ZONE });
+  const row = rowOf(ui, 'big', 'A');
+  assert.match(row.textContent, /The first 2 of 12345 records are shown\./);
+  assert.match(row.textContent, /Read only: it has too many records/);
+  assert.equal(buttonIn(row, /Edit|Delete/), null);
 });

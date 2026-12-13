@@ -6,6 +6,7 @@ import { render } from '../format.js';
 import { field, select, checkbox, message, problemNodes, confirmButton, busy, isGlobal } from '../widgets.js';
 import { zonePath, datasetPath, recordLines, PRIMARY_KINDS, kindLabel } from '../zonelib.js';
 import { placeOnFields } from '../pointer.js';
+import { changedFields } from '../adminlib.js';
 import { zoneFrame } from './zoneframe.js';
 import { reloadText, reloadChoice } from './change.js';
 
@@ -44,16 +45,19 @@ export function zoneSettingsView(ctx, { params }) {
         const save = h('button', { type: 'submit', class: 'primary' }, t('settings.save'));
         const form = h('form', { class: 'stack', novalidate: true }, catalog.node,
           boxes.length ? h('fieldset', null, h('legend', null, t('settings.views')), boxes.map((b) => b.cb.node)) : null, err.node, ok.node, h('div', { class: 'actions' }, save));
+        const shown = () => ({ catalog: catalog.input.value.trim() === '' ? null : catalog.input.value.trim(), views: boxes.filter((b) => b.cb.input.checked).map((b) => b.name) });
+        let loaded = shown();                        // (not `info`: that is read again after a save, the fields of the form are not)
         form.addEventListener('submit', async (ev) => {
           ev.preventDefault();
           err.set(null);
           ok.set(null);
           catalog.setError(null);
-          const body = { catalog: catalog.input.value.trim() === '' ? null : catalog.input.value.trim() };
-          if (boxes.length) body.views = boxes.filter((b) => b.cb.input.checked).map((b) => b.name);
+          const body = shown();
+          const send = changedFields(body, loaded);
           save.disabled = true;
           try {
-            const r = await api.patch(path, body);
+            const r = Object.keys(send).length ? await api.patch(path, send) : info;
+            loaded = body;
             if (!alive) return;
             info.catalog = r.catalog;
             info.views = r.views;
@@ -118,6 +122,8 @@ export function zoneSettingsView(ctx, { params }) {
           ev.preventDefault();
           const kindName = sel.input.value;
           const content = recordLines(values.input.value);
+          const loaded = m.metadata.find((x) => x.kind === kindName)?.content ?? [];
+          if (Object.keys(changedFields({ content }, { content: loaded })).length === 0) { busy(save, () => send(() => {})); return; }      // (the list is only read again)
           busy(save, () => send(() => api.put(`${path}/metadata/${encodeURIComponent(kindName)}`, { content })));   // (a double click is one request)
         });
         parts.push(form);

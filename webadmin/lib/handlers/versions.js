@@ -3,12 +3,12 @@
 // through the same pipeline as every other change set (pipeline.js), so it is validated, checked against the grants, versioned and, on request, reloaded.
 
 import { badRequest, conflict, notFound } from '../errors.js';
-import { shape, query, LIMIT, CURSOR, decodeCursor } from '../validate.js';
+import { shape, query, LIMIT, CURSOR, decodeCursor, encodeCursor } from '../validate.js';
 import * as S from '../store.js';
 import { rrVisible } from '../perm.js';
 import { renderChangeFile, renderExpectations, parseLine } from '../changes.js';
 import { runChange, checkDiff } from '../pipeline.js';
-import { fold, diffEntries, showEntry, rollbackRRsets, outsideChanges, MAX_FOLD_ROWS } from '../versions.js';
+import { fold, diffEntries, showEntry, rollbackRRsets, outsideChanges, MAX_FOLD_ROWS, MAX_FOLD_TEXT } from '../versions.js';
 import { dataset, zoneParam, zoneGrants, versionParam, page } from './common.js';
 import { loadFacts, editable, wantReload, EXPECT_VERSION } from './write.js';
 
@@ -71,7 +71,7 @@ export async function list(ctx) {
   return { versions, ...(visibility === null && before === undefined ? { changed_outside_since: r.tail } : {}), next_cursor: p.next_cursor };
 }
 
-// GET .../versions/{n}: the version and its delta, `limit` RRsets a page, in (name, type) order
+// GET .../versions/{n}: the version and its delta, `limit` RRsets a page (fewer when their records are long: store.js versionRRsets), in (name, type) order
 export async function get(ctx) {
   const ds = dataset(ctx);
   const zone = zoneParam(ctx);
@@ -86,13 +86,14 @@ export async function get(ctx) {
     if (id === undefined) return null;
     const v = await S.getVersion(tx, ds.schema, id, n, { zone, visibility });
     if (!v) return { none: true };
-    return { v, rows: await S.versionRRsets(tx, ds.schema, v.id, { zone, visibility, after: cur && { name: cur.n, type: cur.t }, limit }) };
+    return { v, ...await S.versionRRsets(tx, ds.schema, v.id, { zone, visibility, after: cur && { name: cur.n, type: cur.t }, limit }) };
   });
   if (r === null) throw notFound('no such zone');
   if (r.none) throw notFound('no such version (it may have been pruned: a zone keeps its newest 100)');
-  const p = page(r.rows, limit, (x) => ({ n: x.owner, t: x.type }));
-  const rrsets = p.items.filter((x) => rrVisible(gs, { schema: ds.schema, zone, name: x.owner, type: x.type })).map((x) => showEntry(x.owner, x.type, x.before, x.after));
-  return { version: view(r.v), rrsets, next_cursor: p.next_cursor };
+  const rrsets = r.rows.filter((x) => rrVisible(gs, { schema: ds.schema, zone, name: x.owner, type: x.type }))
+    .map((x) => ({ ...showEntry(x.owner, x.type, x.before, x.after), ...(x.cut ? { cut: true } : {}) }));
+  const last = r.rows[r.rows.length - 1];
+  return { version: view(r.v), rrsets, next_cursor: r.more ? encodeCursor({ n: last.owner, t: last.type }) : null };
 }
 
 // The versions after `from` (up to `to`, when given) folded to the RRsets they touched, as far as the principal sees them.  Refused when a version in the range was too
@@ -103,9 +104,9 @@ async function foldRange(ctx, ds, zone, gs, facts, from, to) {
     const base = await S.getVersion(tx, ds.schema, facts.id, from, { zone, visibility });
     if (!base) throw notFound('no such version (it may have been pruned: a zone keeps its newest 100)');
     if (to !== undefined && !(await S.getVersion(tx, ds.schema, facts.id, to, { zone, visibility }))) throw notFound('no such version');
-    if ((await S.versionRowCount(tx, ds.schema, facts.id, from, to, { zone, visibility })) > MAX_FOLD_ROWS) {
-      throw conflict(`the versions after ${from} touched more than ${MAX_FOLD_ROWS} RRsets: ask for a shorter range`, 'too-large');
-    }
+    const size = await S.versionRowCount(tx, ds.schema, facts.id, from, to, { zone, visibility });
+    if (size.rows > MAX_FOLD_ROWS) throw conflict(`the versions after ${from} touched more than ${MAX_FOLD_ROWS} RRsets: ask for a shorter range`, 'too-large');
+    if (size.text > MAX_FOLD_TEXT) throw conflict(`the versions after ${from} changed more than ${MAX_FOLD_TEXT >> 20} MiB of records: ask for a shorter range`, 'too-large');
     return S.versionsBetween(tx, ds.schema, facts.id, from, to, { zone, visibility });
   });
   const incomplete = r.headers.find((h) => !h.delta_complete);
