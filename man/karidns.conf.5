@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-12" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-13" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -5732,7 +5732,19 @@ well again (\fB[DB] the database is read again\fR); the failure of a single
 fetch is a WARNING once a minute as well, the others go to the \fBdatabase\fR
 log category at level 2. Zone transfers (AXFR, IXFR) and UPDATE are not ordinary
 queries: the secondary or the updater gets SERVFAIL with Extended DNS Error 14,
-Not Ready (RFC 8914 4.15), an answer it can act on, as before.
+Not Ready (RFC 8914 4.15), an answer it can act on, as before. The zones whose
+bodies are wanted (a first fill, changed zones) are not marked as refused
+because of it, and need no reload: the server logs one WARNING for a view whose
+database is away (\fBthe database of view '...' cannot be read\fR: the reads of
+eight zones in a row failed, or nothing came from the loader for two minutes
+while zones were asked for, or nothing from this database for ten minutes while
+those of other views answered) and one NOTICE when it can be read again, and
+asks for the bodies then: the database is tried with one zone after 1 to 60
+seconds (a zone that gets no answer takes up to 30 seconds more, the next one is
+tried after it). The NOTICE comes with the first read that works, so a view of
+which nothing is wanted says it at the next one. An unlogged first fill does not
+wait for such a view: when only its zones are left to read for a minute, the
+store keeps its journal again.
 .PP
 \fBThe manifest pass: the reconcile thread and group commit (0.7).\fR The list
 of the zones that the loader sends (a pass: pages of up to 16,384 entries) is
@@ -5915,32 +5927,38 @@ counts). Half a segment of it (256 KiB to 128 MiB) is kept for the cleaner,
 which needs room to copy before it can free a segment: a new image is refused
 below that. A refused write, or one that fails (\fBENOSPC\fR, \fBEDQUOT\fR,
 \fBEFBIG\fR), runs the cleaner at once and tries again. If that does not make
-room, the store is \fBdegraded\fR: a zone that is new or changed gets its record
+room, the store is \fBdegraded\fR. A zone that is \fBnew\fR gets its record
 (name, serial, version stamp, digest) \fBwithout an image\fR, like a zone the
-loader has not sent yet, and its old image is released. The server serves such a
-zone from memory as long as it is there; after it was taken out of memory
-(\fBmemory\-limit\fR) or after a restart the first query reads it from the
-database as for any zone without an image (the cost of a fetch, under
-\fBfetch\-concurrency\fR), so answers stay current. Images that are stored are
-served as before. \fBERROR\fR in syslog, once a minute, names the free bytes,
-the reserve and the dead bytes the cleaner could win; \fBkarictl store\fR says
-\fBstore.state=degraded\fR and counts \fBstore.space.degraded_puts\fR. While the
-store is degraded the background fetch of the zones without an image (the first
-fill, the zones the database changed) does not ask for bodies, so a full disk
-does not make it read the database again and again for images that cannot be
-stored; queries are answered as above. While the space is low or the store
-degraded the free space is also read about once a second when nothing is
-written. The state ends when an image of half a reserve would be taken again
-(the reserve, the journal's band below and half a reserve free; since 0.7 the
-band is counted, so the state no longer flips back to ok while every image is
-still refused) and the free space has grown by half a reserve since the last
-image was refused (or a minute has passed since then: a write can fail while
-\fBfstatfs\fR shows room, under a quota it does not see or on ZFS), or with the
-next image that is stored (room is back: files were deleted, the cleaner won
-some, the quota was raised). Then the zones without an image are fetched from
-the database again, with no reload: \fBINFO\fR in syslog says \fBstore: there is
-room again (N bytes free): zone images are stored again; M zone(s) are without
-an image now: they are fetched from the database again\fR,
+loader has not sent yet. The server serves such a zone from memory as long as it
+is there; after it was taken out of memory (\fBmemory\-limit\fR) or after a
+restart the first query reads it from the database as for any zone without an
+image (the cost of a fetch, under \fBfetch\-concurrency\fR). A zone that
+\fBchanged keeps the image it has\fR, so that a restart answers with that
+version also when the database cannot be reached. In the running server a
+changed zone that is in memory answers with the new version and is kept there
+until it is stored (it counts against \fBmemory\-limit\fR and is not taken out,
+so many changes on a full disk can hold more memory than the limit); one that is
+not in memory goes on answering with the stored version until there is
+room. Images that are stored are served as before. \fBERROR\fR in syslog, once a
+minute, names the free bytes, the reserve and the dead bytes the cleaner could
+win; \fBkarictl store\fR says \fBstore.state=degraded\fR and counts
+\fBstore.space.degraded_puts\fR. While the store is degraded the background
+fetch of the zones without an image (the first fill, the zones the database
+changed) does not ask for bodies, so a full disk does not make it read the
+database again and again for images that cannot be stored; queries are answered
+as above. While the space is low or the store degraded the free space is also
+read about once a second when nothing is written. The state ends when an image
+of half a reserve would be taken again (the reserve, the journal's band below
+and half a reserve free; since 0.7 the band is counted, so the state no longer
+flips back to ok while every image is still refused) and the free space has
+grown by half a reserve since the last image was refused (or a minute has passed
+since then: a write can fail while \fBfstatfs\fR shows room, under a quota it
+does not see or on ZFS), or with the next image that is stored (room is back:
+files were deleted, the cleaner won some, the quota was raised). Then the zones
+without an image, and those that changed meanwhile, are fetched from the
+database again or written from memory, with no reload: \fBINFO\fR in syslog says
+\fBstore: there is room again (N bytes free): zone images are stored again; M
+zone(s) are without an image now: they are fetched from the database again\fR,
 \fBstore.space.level\fR goes back to \fBok\fR and \fBstore.space.room_again\fR
 counts the ends of the degraded state. A zone that needs a new table record
 where the tables cannot grow is refused: its result says so, the cursor of its
@@ -6049,35 +6067,40 @@ memory of the tables grew by \fBstore.tables.private_max\fR (see "The tables in
 memory": without this the pass of a fill of 100 million zones kept 13.5 GB of
 table pages in memory and the kernel killed the server). The fill ends by itself
 when every view has had its pass end complete (a pass that failed or was cut off
-keeps it for the next pass), no body of the fill is on its way and the fill has
-nothing more to fetch (the zones left without a body are the ones it does not
-fetch: refused, or not kept in the store): from then on every change is logged
-again, and one checkpoint, on the store's checkpoint thread, writes every table,
-the indexes included; until it is on disk (\fBstore.bulk.end_pending\fR) it is
-tried again after a failure, with a back-off of 1 s that doubles up to 5
-minutes, and it is not tried at all while the free space is below what it would
-write; a crash meanwhile is a crash of the fill. What it saves: a logged fill of
-10 million zones on ZFS wrote about 25 GB to the device for 3.5 GB of images
-(lz4), most of it the journal, the checkpoints of the pass and the fsyncs of the
-commits, which ZFS writes twice (through the ZIL); the unlogged fill writes the
-images, its bulk checkpoints (2 or 3 by the segments at 10 million zones, and
-the ones for the bound of the private memory, each writing about
-\fBstore.tables.private_max\fR of table pages) and the last one. The cost: \fBa
-crash during the first fill goes back to the last bulk checkpoint\fR (or to the
-empty store, before the first one): nothing is replayed, the tables are rebuilt
-from the zone table (seconds at 10 million zones), a zone whose image is past
-that checkpoint is kept as a known zone and fetched again, the cursors of the
-views are dropped and the loader lists every zone again (also at a later start
-if the next one has no database block: \fBstore.bulk.cut\fR), and a WARNING says
-to what point the store went back; the zones after it are read from the database
-again, and the server answers meanwhile as for any zone that is not in the
-store. Changes made after the end of the fill and before its checkpoint is on
-disk go back with it. A clean stop in the middle of the fill keeps it and the
-rest of the fill is unlogged as well; the next start needs no rebuild, unless
-the stop came during a listing pass or the build after it (the index delta is
-not written: the start rebuilds the indexes from the zone table with the file
-builder, about a minute at 100 million zones, and answers after it). A pass over
-a store that holds zones already is logged as before, with the larger journal of
+keeps it for the next pass; after one that was not complete, because the name of
+a zone could not be read or the database failed while it was listed, or when the
+database of another view cannot be opened, it ends without a complete pass of
+every view: a minute after the last listing that brought a view further, or when
+the bodies of the zones that were listed are in, if that is later), no body of
+the fill is on its way and the fill has nothing more to fetch (the zones left
+without a body are the ones it does not fetch: refused, or not kept in the
+store): from then on every change is logged again, and one checkpoint, on the
+store's checkpoint thread, writes every table, the indexes included; until it is
+on disk (\fBstore.bulk.end_pending\fR) it is tried again after a failure, with a
+back-off of 1 s that doubles up to 5 minutes, and it is not tried at all while
+the free space is below what it would write; a crash meanwhile is a crash of the
+fill. What it saves: a logged fill of 10 million zones on ZFS wrote about 25 GB
+to the device for 3.5 GB of images (lz4), most of it the journal, the
+checkpoints of the pass and the fsyncs of the commits, which ZFS writes twice
+(through the ZIL); the unlogged fill writes the images, its bulk checkpoints (2
+or 3 by the segments at 10 million zones, and the ones for the bound of the
+private memory, each writing about \fBstore.tables.private_max\fR of table
+pages) and the last one. The cost: \fBa crash during the first fill goes back to
+the last bulk checkpoint\fR (or to the empty store, before the first one):
+nothing is replayed, the tables are rebuilt from the zone table (seconds at 10
+million zones), a zone whose image is past that checkpoint is kept as a known
+zone and fetched again, the cursors of the views are dropped and the loader
+lists every zone again (also at a later start if the next one has no database
+block: \fBstore.bulk.cut\fR), and a WARNING says to what point the store went
+back; the zones after it are read from the database again, and the server
+answers meanwhile as for any zone that is not in the store. Changes made after
+the end of the fill and before its checkpoint is on disk go back with it. A
+clean stop in the middle of the fill keeps it and the rest of the fill is
+unlogged as well; the next start needs no rebuild, unless the stop came during a
+listing pass or the build after it (the index delta is not written: the start
+rebuilds the indexes from the zone table with the file builder, about a minute
+at 100 million zones, and answers after it). A pass over a store that holds
+zones already is logged as before, with the larger journal of
 \fBstore.journal.boost\fR. \fBkarictl store\fR shows it as \fBstore.bulk.*\fR
 and \fBstore.journal.bytes_written\fR. \fBThe ARC and a restart with many zones
 (COPY mode).\fR A restart is fast when the records of the zones the queries want
@@ -7183,7 +7206,15 @@ reload\fR, \fBkarictl reload <zone>\fR, the change log): the settings of the
 zone are replaced, the zone keeps its data, and a refresh from the new masters
 is started at once (an IXFR from the serial it holds; use \fBkarictl retransfer
 <zone>\fR for a full transfer when the new master has an older serial, which a
-secondary refuses to follow). A zone whose type changes between \fBNATIVE\fR and
+secondary refuses to follow). A deleted row removes the zone with the next
+reload, and a deleted \fBCONSUMER\fR takes the member zones it created with
+it. \fBkarictl retransfer <zone>\fR works for \fBSLAVE\fR and \fBCONSUMER\fR
+zones; \fBkarictl reload <zone>\fR re-reads the settings (it does not start a
+transfer), \fBkarictl notify <zone>\fR sends NOTIFY to the zone's
+\fBalso\-notify\fR addresses; \fBkarictl dbstatus <zone>\fR shows the masters,
+the key, the last successful transfer and its serial.
+.PP
+\fBA change of the type.\fR A zone whose type changes between \fBNATIVE\fR and
 \fBSLAVE\fR, or between \fBSLAVE\fR and \fBCONSUMER\fR, gets a new entry (the
 data of the old one goes), except that a \fBNATIVE\fR or \fBMASTER\fR zone that
 becomes a \fBSLAVE\fR keeps answering with the data it had as a primary until
@@ -7191,16 +7222,49 @@ its first transfer: the secondary starts with a copy of it (the SOA's serial and
 timers, EXPIRE counted from the change), its first refresh is started at once
 and asks for the whole zone (AXFR), and that transfer is taken whatever its
 serial, also one smaller than the primary's (the masters' serials are another
-history; afterwards the serial rules of RFC 1982 apply). With the zone store the
-copy is kept as the secondary's copy, so a restart before the first transfer
-answers from it too. A transfer that does not come: retry, then EXPIRE
-(serve-stale and \fBsecondary\-stale\-max\fR apply) as for any secondary. A
-deleted row removes the zone with the next reload, and a deleted \fBCONSUMER\fR
-takes the member zones it created with it. \fBkarictl retransfer <zone>\fR works
-for \fBSLAVE\fR and \fBCONSUMER\fR zones; \fBkarictl reload <zone>\fR re-reads
-the settings (it does not start a transfer), \fBkarictl notify <zone>\fR sends
-NOTIFY to the zone's \fBalso\-notify\fR addresses; \fBkarictl dbstatus <zone>\fR
-shows the masters, the key, the last successful transfer and its serial.
+history; afterwards the serial rules of RFC 1982 apply). A transfer that does
+not come: retry, then EXPIRE (serve-stale and \fBsecondary\-stale\-max\fR apply)
+as for any secondary. With the zone store the copy of the primary's data is
+stored as the secondary's copy, so a restart before the first transfer answers
+from it too. It also holds for a zone whose data is not in memory at that
+moment: the zone goes on answering as a primary until the loader has sent the
+new settings and the secondary has its copy, then the log says
+\fBzone '<zone>' ... becomes a secondary: it answers with the data it had as a
+primary (serial N)\fR. A zone that dynamic updates change again and again faster
+than its copy can be made and stored is tried again, at most 60 seconds apart;
+it may stay a primary until the updates pause.
+.PP
+While the change waits, or when it cannot be made, the zone stays the primary it
+was, with its last data: settings the loader cannot make (\fBdomains.master\fR
+NULL or not an address) are reported in the log (\fB[DB] fetch of
+zone ... failed: <reason>\fR; when many fetches fail, one line at the default
+log level) and tried again when the zone changes in the database or on
+\fBkarictl reload <zone>\fR; settings the server refuses (a \fBtsig\-key\fR that
+\fBkaridns.conf\fR does not define) are asked for again when the configuration
+is read again (\fBkarictl reconfig\fR after the key was added), when the zone
+changes in the database, when the loader lists the zones again or connects
+again, and on \fBkarictl reload <zone>\fR. The same holds for refused settings
+of any other zone, and for a version of a primary that is over a limit
+(\fBmax\-records\fR, \fBmax\-zone\-records\fR, ...). What the server cannot do
+at that moment (no memory, a store that cannot be written), and a read for which
+the loader was too busy or did not answer in time, is tried again by itself,
+after one second and then at longer intervals up to a minute. With a database
+without the change log (no version stamp of a zone) a type that is changed back
+while the settings are on their way is seen at the loader's next pass only, and
+the zone is a secondary until then. Each zone that changes is brought into
+memory for the copy and counts against \fBmemory\-limit\fR: when many change at
+once and the limit is reached, the zones with the fewest queries leave memory as
+for any other zone that is read, and the changes that find no room are made
+later. A \fBNATIVE\fR or \fBMASTER\fR zone whose data the limits of a secondary
+do not allow (\fBmax\-records\fR and so on) is the exception: a warning says
+that its data could not be kept, and it answers when the first transfer is
+done. A zone that becomes a \fBCONSUMER\fR does not keep its data.
+.PP
+\fBA secondary that becomes a primary.\fR A \fBSLAVE\fR or \fBCONSUMER\fR that
+becomes \fBNATIVE\fR or \fBMASTER\fR goes on answering as the secondary it was,
+also after a restart (from its stored copy), until the records of the primary
+have been read and stored; records that cannot be read (no SOA) or settings the
+server refuses leave it so.
 .PP
 \fBPrecedence (D17-1).\fR A catalog member of the same name hides a database
 zone of that name on every path, a \fBSLAVE\fR or \fBCONSUMER\fR included, and
@@ -8079,10 +8143,13 @@ any more (the row was deleted or renamed while the server was stopped, or the
 view now reads another database file) or whose view takes no database zones any
 more is deleted; a copy whose settings are not in \fBsettings.dat\fR waits for
 the loader. At run time a row that is deleted, renamed or changes its type
-(SLAVE <-> CONSUMER, SLAVE -> NATIVE) takes its copy with it; a NATIVE or MASTER
-row that becomes a SLAVE stores the data it had as a primary as its copy until
-the first transfer (above). Not stored: the root zone and the names the store
-cannot name in a database view (they live outside the store's index, as before).
+(SLAVE <-> CONSUMER, SLAVE -> NATIVE) takes its copy with it (SLAVE -> NATIVE:
+once the primary is in the store; a version that the store could not write is
+written again after 1 to 60 seconds, 4096 zones at most wait so, any more are
+read from the database again once a write works); a NATIVE or MASTER row that
+becomes a SLAVE stores the data it had as a primary as its copy until the first
+transfer (above). Not stored: the root zone and the names the store cannot name
+in a database view (they live outside the store's index, as before).
 .IP \(bu 2
 \fBNot stored\fR (memory only, counted as \fBxfr.unstorable\fR): a zone name
 longer than 245 octets; zones of a store whose 32 views are all used by the

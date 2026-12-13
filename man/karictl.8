@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-12" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-13" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -214,14 +214,15 @@ of one zone without \fBforce\fR is decided by the version stamp of the database
 (\fBkaridns_zone_state\fR; the serial for a source without stamps; a zone
 without a stamp is always read): a zone that did not change is \fBunchanged,
 serial <n> (not in memory)\fR and is not read, one that changed has its body
-read, and the answer waits for it; \fBforce\fR reads the body whatever the stamp
-says, also for a zone that is not in memory (nearly every zone of a big server
-is stored and not in memory). \fBkarictl\fR waits for the loader's answer, but
-the server does not: the connection is parked and answered when the result
-arrives, or after \fBdb\-reload\-timeout\fR seconds (\fBERROR timeout: ...\fR;
-the reload may still be applied). At most 32 clients wait at once; the next ones
-get \fBERROR too many reloads are waiting for the database loader; try again
-later\fR. Replies (all \fBOK\fR unless marked):
+read, and the answer waits for it, and so has one whose version was refused
+before (the answer says why, or \fBapplied\fR when it is good now); \fBforce\fR
+reads the body whatever the stamp says, also for a zone that is not in memory
+(nearly every zone of a big server is stored and not in memory). \fBkarictl\fR
+waits for the loader's answer, but the server does not: the connection is parked
+and answered when the result arrives, or after \fBdb\-reload\-timeout\fR seconds
+(\fBERROR timeout: ...\fR; the reload may still be applied). At most 32 clients
+wait at once; the next ones get \fBERROR too many reloads are waiting for the
+database loader; try again later\fR. Replies (all \fBOK\fR unless marked):
 .RS 8
 .IP \(bu 2
 \fBOK zone <z> (view <v>): applied, serial <n>\fR: the new version is served.
@@ -998,8 +999,9 @@ Server's monotonic clock in milliseconds, wall clock in seconds, at the moment
 of the reply
 .TP 8
 \fBstore.state\fR
-\fBnone\fR (no store), \fBok\fR, or \fBdegraded\fR (the disk is full: new and
-changed zones are kept without an image until room is back; \fBstore.space.*\fR)
+\fBnone\fR (no store), \fBok\fR, or \fBdegraded\fR (the disk is full: no image
+is stored until room is back, a changed zone keeps the one it has;
+\fBstore.space.*\fR)
 .TP 8
 \fBstore.state_bits\fR
 The state as bits: 1 disk full (degraded, or the last write failed for lack of
@@ -1693,8 +1695,10 @@ share, and that share while \fBbehind\fR is 1 or a checkpoint runs while
 .TP 8
 \fBstore.ingest.fetch_timeouts\fR
 0.7: fetches the loader did not answer within the time the ingest thread waits
-(30 s); counted apart from reads that failed, in the window's line of the
-queries not answered too ("the loader did not answer N requests in time")
+(30 s; 120 s while it answers others; a body is waited for longer, and counted
+again if it is given up after 20 minutes); counted apart from reads that failed,
+in the window's line of the queries not answered too ("the loader did not answer
+N requests in time")
 .TP 8
 \fBstore.checkpoint.slow_bytes\fR, \fBstore.checkpoint.slow_paced_us\fR
 0.7: table bytes bulk checkpoints wrote at 32 MiB/s because attaches of queries
@@ -1747,7 +1751,8 @@ Passes that gave back the space of long zone names that were deleted
 .TP 8
 \fBstore.space.level\fR
 \fBok\fR, \fBlow\fR (a WARNING was said: the file system is getting full),
-\fBdegraded\fR (no room: new and changed zones are kept without an image)
+\fBdegraded\fR (no room: images of new and changed zones are not stored; a
+changed zone keeps the one it has)
 .TP 8
 \fBstore.space.fs_total_bytes\fR, \fB.fs_free_bytes\fR, \fB.checked_unix\fR
 The file system of the store, as of the last check (at every checkpoint, about
@@ -1770,12 +1775,14 @@ the store shrinks) and the hours until the file system is full at that growth (0
 = not known)
 .TP 8
 \fBstore.space.degraded_puts\fR, \fB.enospc_events\fR, \fB.degraded_since_unix\fR
-Zones that were kept without an image because no room was left (since the open),
-writes that found no room, when the degraded state began (0 = not degraded)
+Images that were refused because no room was left (since the open; the zone is
+kept without an image, or with the older one it has), writes that found no room,
+when the degraded state began (0 = not degraded)
 .TP 8
 \fBstore.space.room_again\fR
-Times the degraded state ended since the open: room was back and the zones kept
-without an image were fetched from the database again (no reload needed)
+Times the degraded state ended since the open: room was back and the zones
+without an image, or with an older one, were fetched from the database again (no
+reload needed)
 .TP 8
 \fBstore.fs.blksize\fR, \fB.recordsize_warning\fR
 \fBst_blksize\fR of a table file (on ZFS the record size of the dataset) and 1
