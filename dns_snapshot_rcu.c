@@ -7081,6 +7081,24 @@ void dbreg_test_pin(const char *view, const char *name, bool pin) {
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
 }
 
+/* what holds the entry of a zone in memory: its references (the registry's is one), and how many of them are versions or other objects on the retire stack, which wait for zone_retire_process() */
+void dbreg_test_holds(const char *view, const char *name, int *refs, int *retired) {
+    *refs = *retired = 0;
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    dbreg_view_t *rv = dbreg_view_get(view, false);
+    dbreg_zone_t *z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
+    const zone_db_entry_t *e = z ? zdir_entry(z) : NULL;
+    if (e) {
+        *refs = (int)atomic_load_explicit(&e->snapshot_refs, memory_order_acquire);
+        for (zone_retire_t *r = atomic_exchange_explicit(&g_zone_retire_head, NULL, memory_order_acquire), *nx; r; r = nx) {      /* (taken off, counted and put back: another thread may free the nodes of a stack that is only read) */
+            nx = r->next;
+            *retired += r->entry == e;
+            zone_retire_push(r);
+        }
+    }
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+}
+
 /* NULL: the zone was taken out of memory.  Otherwise the reason, for karictl evict: "no such zone in memory" is a zone that is unknown or has no data in memory
  * already; the others say what holds it (dbreg_evict_locked() and store_detach_x_locked() return 0 for all of them and for the ones that are not listed: "busy"). */
 const char *dbreg_test_evict_why(const char *view, const char *name) {

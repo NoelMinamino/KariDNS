@@ -487,6 +487,7 @@ static uint64_t versions_at_most(uint64_t want) {
 }
 
 static bool evict_zone(const char *zone) {
+    zone_retire_process(true);                                           /* (the control thread does it at every turn: a version that was replaced holds the entry until then) */
     if (!dbreg_test_evict("default", zone)) return false;
     wait_retired();
     return true;
@@ -9928,7 +9929,7 @@ static void kw_review_cases(void) {
         }
         const char *why;
         const int64_t e2 = mono_ms() + 3000;                             /* (a refusal for a moment, a reader of the old snapshot or a NOTIFY that waits, says nothing) */
-        while ((why = dbreg_test_evict_why("default", "ne.test.")) != NULL && !strstr(why, "pinned") && mono_ms() < e2) {
+        while ((zone_retire_process(true), why = dbreg_test_evict_why("default", "ne.test.")) != NULL && !strstr(why, "pinned") && mono_ms() < e2) {
             snapshot_apply_db_delta();
             usleep(10000);
         }
@@ -10047,9 +10048,16 @@ static void kw_review_cases(void) {
 /* the new zone leaves memory while the store does not take it (a reader or a queued NOTIFY may hold it for a moment); NULL, or why it cannot */
 static const char *kw_leave_mem(const char *zone) {
     const char *w = "";
-    for (int i = 0; i < 300 && (w = dbreg_test_evict_why("default", zone)) != NULL; i++) {
+    for (int i = 0; i < 300 && (zone_retire_process(true), w = dbreg_test_evict_why("default", zone)) != NULL; i++) {      /* (as in evict_zone()) */
         snapshot_apply_db_delta();
         usleep(10000);
+    }
+    if (w && strstr(w, "still holds")) {
+        static char b[200];
+        int refs, retired;
+        dbreg_test_holds("default", zone, &refs, &retired);
+        snprintf(b, sizeof(b), "%s (%d references, %d of them on the retire stack)", w, refs, retired);
+        w = b;
     }
     return w;
 }
@@ -13051,7 +13059,7 @@ static void kt_cases(void) {
                   "no memory %d time(s), the record was not put back %d, %s, entry %d (want 0): the case shows nothing", atomic_load(&g_kch_calls), undo, kc_recstr("uf.test."), kc_secondary("uf.test."));
         const char *why;
         const int64_t end = mono_ms() + 2000;                            /* (a refusal for a moment says nothing) */
-        while ((why = dbreg_test_evict_why("default", "uf.test.")) != NULL && !strstr(why, "pinned") && mono_ms() < end) usleep(10000);
+        while ((zone_retire_process(true), why = dbreg_test_evict_why("default", "uf.test.")) != NULL && !strstr(why, "pinned") && mono_ms() < end) usleep(10000);
         if (!why) wait_retired();
         const int a = kc_ask_cold("uf.test.");
         printf("    taken out of memory: %s; %s, %s\n", why ? why : "yes", kc_str(a), kc_recstr("uf.test."));
@@ -14185,6 +14193,7 @@ static void ks_passes(void) {
     const int64_t d = mono_ms() - t0;
     printf("    %d passes, none complete, at most %lld ms between two: the unlogged fill %s after %lld ms\n", n, (long long)gap, store_bulk(st) == 0 ? "ended" : "goes on", (long long)d);
     CHECK_MSG(store_bulk(st) == 0, "the store has no journal %lld ms after its zone was stored, while a pass follows the other", (long long)d);
+    CHECK_MSG(n <= 6, "the unlogged fill ended after %d passes, one every 2 s (want 6 at the most: it is looked at between them, whatever the step of the two is)", n);
 }
 
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
