@@ -111,12 +111,13 @@ void db_store_defer_thread(bool on);
  *   - a zone it does not know: a record in the state KNOWN (the name index is complete after the pass; the body is fetched in the background, or when a query asks for it);
  *   - a zone whose version stamp (generation, changed_at of karidns_zone_state; the serial for a source without stamps; a zone without a state row is always asked for) is not the
  *     record's: the stamp is recorded and the record is marked STORE_F_STALE (its image keeps serving until the new body is installed); a zone the record has no image for stays KNOWN;
- *   - the same stamp: nothing.  A version that was refused (STORE_F_REJECTED_NEW) with this stamp is not asked for again;
+ *   - the same stamp: nothing.  A version that was refused (STORE_F_REJECTED_NEW) with this stamp is not asked for again; one over a limit of the configuration (STORE_F_REJ_LIMIT) is, when the configuration changes
+ *     and at every pass of its view;
  *   - a zone whose id has another name (a rename) loses the old name; a name that another id holds is taken over;
  *   - a zone whose name the store cannot hold (the root zone) has no record: the Backend remembers it in a small list of its own (db_recon_apply()), fetches it like a
  *     secondary zone and serves it from the heap directory; it is logged once (NOTICE), counted (nonstore), and while a view has one its cursor is not kept (the next start lists the zones again);
  *   - a secondary or catalog zone is a KNOWN record with STORE_F_NONSTORE: it is a zone of the heap directory (never stored, never found by a query), and the record only makes the next
- *     start load it again.
+ *     start load it again; a primary with its image that becomes a secondary, and a secondary that becomes a primary, keep what they are until the change is made (STORE_F_KIND_CHG).
  * A pass marks one bit per zone id; at its end (complete) the zones of the view that the pass did not list are deleted (the sweep), unless that would delete more than 20 percent of the
  * view's zones and more than 1,000 (decision D7, the mass-delete guard): then nothing is deleted, ERROR is logged and `karictl reload -force` (a pass that the operator asked for) deletes them.
  * The cursor and the identity of the database are kept in the superblock per view: the first 8 bytes of the identity are the hash of the view's configuration (the store was not filled from
@@ -133,7 +134,7 @@ typedef struct {
   bool hold;                     /* signer-wait (KDB_EF_HOLD): a zone the store has a body of keeps it; the new stamp is recorded with STORE_F_SIGNER_HELD and the body is not asked for (DBR_HELD) */
 } db_recon_entry_t;
 /* the result of an entry */
-enum { DBR_UNSTORABLE = -2 /* a name the store cannot hold and the heap directory cannot key either (over 255 bytes of text, which only escapes make): the zone is not loaded */, DBR_ERROR = -1, DBR_SAME = 0, DBR_NEW, DBR_CHANGED, DBR_RENAMED, DBR_PENDING /* already asked for, not here yet */, DBR_KEPT /* refused with this stamp: not asked for again */, DBR_HELD /* signer-wait: the image keeps serving, the version waits for the signer */ };
+enum { DBR_UNSTORABLE = -2 /* a name the store cannot hold and the heap directory cannot key either (over 255 bytes of text, which only escapes make): the zone is not loaded */, DBR_ERROR = -1, DBR_SAME = 0, DBR_NEW, DBR_CHANGED, DBR_RENAMED, DBR_PENDING /* already asked for, not here yet */, DBR_KEPT /* refused with this stamp: not asked for again, but for a reload of the zone by name */, DBR_HELD /* signer-wait: the image keeps serving, the version waits for the signer */ };
 /* apply one entry (a pass entry also sets the zone's bit); *zid receives the record's zone id (STORE_NONE: none); the view's name as the registry knows it */
 int db_recon_apply(const char *view, const db_recon_entry_t *e, uint32_t *zid);
 /* a CHANGES upsert: db_recon_apply() and the count */
@@ -177,11 +178,33 @@ bool db_recon_cursor_get(const char *view, uint64_t *cursor, uint8_t *ident, siz
 /* make the cursor durable (the entries it covers are recorded); a view whose guard holds a sweep back keeps no cursor (db_recon_end() made it invalid), so that a restart makes a pass again */
 void db_recon_cursor_put(const char *view, uint64_t cursor, const uint8_t *ident, size_t ident_len);
 /* a zone whose body is wanted (the background fetch): the records KNOWN or STALE that were not refused, the secondary and catalog records once per run.  *cursor: the zone id to continue at;
- * budget: how many zones to look at.  1: an item; 0: the end of the store (cursor at the end); 2: the budget is used up without an item */
+ * budget: how many zones to look at.  full: the store has no room for images, only the zones that db_store_full_takes().  1: an item; 0: the end of the store (cursor at the end); 2: the budget is used up without an item */
 typedef struct { char view[STORE_VIEW_NAME_MAX + 1]; char zone[STORE_NAME_MAX + 2]; int64_t source_id; uint32_t zid; bool nonstore; uint64_t stamp_gen, stamp_time; } db_scan_item_t;
-int db_recon_scan(uint32_t *cursor, unsigned budget, db_scan_item_t *out);
+int db_recon_scan(uint32_t *cursor, unsigned budget, bool full, db_scan_item_t *out);
+/* is the zone asked for while the store is full?  A secondary or catalog zone is (its settings), also a primary that is to become one, and the root zone; any other primary waits for the room */
+bool db_store_full_takes(const char *view, const char *zone);
+/* an entry of the loader could not be recorded since the last call, as the disk has no room for a record: the loader is told to send the batch again (BATCH_RESULT tag 7) */
+bool db_recon_noroom_take(void);
+/* is the line about an entry that could not be recorded due?  *last: when it was said; while the store is full once in ten minutes */
+bool db_store_entry_line(_Atomic int64_t *last);
+/* the scan passes the records of this view (on) until it is let go: its database cannot be read now.  The thread of the scan calls it */
+void db_recon_scan_pause(const char *view, bool on);
 /* the fetch of a secondary or catalog zone failed: it is wanted again at the next pass of the scan */
 void db_recon_scan_retry(uint32_t zid);
+/* what the Backend's entry for a zone asks the loader for: the version stamp, and np: the settings of a secondary or catalog zone, not the body of a primary.  An answer is used only while the entry is the one it was asked for (db_store_stamp_same()) */
+typedef struct { uint64_t gen, time; bool np; } db_stamp_t;
+static inline bool db_store_stamp_same(const db_stamp_t *a, const db_stamp_t *b) { return a->gen == b->gen && a->time == b->time && a->np == b->np; }
+/* a zone whose settings were refused, or whose request failed and is made again at a time of its own: passed over by the scan until its record changes or it is let go */
+int db_recon_hold(const char *view, const char *zone, const db_stamp_t *want, uint32_t *zid);      /* DBC_OK: held, as *zid (STORE_NONE: no memory for it); else the zone is gone or wants something else now */
+bool db_recon_held(uint32_t zid);
+void db_recon_unhold(uint32_t zid);
+void db_recon_unhold_zone(const char *view, const char *zone);
+bool db_recon_write_hold(const char *view, const char *zone);      /* the store did not take its version: the scan passes it over (false: not held) */
+bool db_recon_write_held(const char *view, const char *zone);
+void db_recon_write_release(void);                /* ... all of them are asked for again */
+int db_recon_write_probe(uint32_t *cursor);       /* ... one of them is; 0: there is none, 2: call again */
+uint64_t db_store_images_put(void);
+bool db_recon_unhold_all(const char *view);       /* of the view (NULL: of all); true: there were some */
 /* the figures of the reconcile (karictl store / dbstatus) */
 typedef store_recon_t db_recon_status_t;        /* (dns_store_status.h: the report asks for it through a function) */
 void db_recon_status(db_recon_status_t *out);
@@ -196,16 +219,15 @@ enum { DBR_FETCHED = 0, DBR_FETCH_FAILED, DBR_IN_FLIGHT };
  * stamp the record had when the request was made; a record that has another stamp now (the database changed the zone again: the zone is wanted again) or none (the zone was deleted) must take nothing
  * from it, and the check and the install may not have a writer of the stamp between them (the version that is put gets the record's stamp: an old body would be installed under the newer stamp, and a
  * deleted zone would come back).  Every writer of a record's stamp or existence holds one mutex for its step; the commit of a fetched body holds it from the check to the end of the install. */
-typedef struct { uint64_t gen, time; } db_stamp_t;
 /* 0.7 signer-wait: a body of the fetch stream that the loader marks KDB_ZF_SIGNER_WAIT while the record of the zone has the stamp *expect: the record is held for the signer, as a CHANGES entry with
  * KDB_EF_HOLD holds it, when a signed version is here (the image, or the version in memory); true: held, the body is not installed.  false: nothing signed is here (or no such record): the body is
  * read as it is. */
 bool db_store_fetch_hold(const char *view, const char *zone, const db_stamp_t *expect);
 /* ... unless a forced entry asked for that body (`karictl reload <zone> force`, `reload -force`: the operator wants the version as it is): true once for such a record (the mark is taken) */
 bool db_store_fetch_forced_take(const char *view, const char *zone);
-/* the stamp of the Backend's entry for the zone (the store's record, or the entry of a zone the store cannot name); *sid (may be NULL): its domain id.  false: there is no such entry (an unknown or deleted zone) */
+/* what the Backend's entry for the zone asks for (the store's record, or the entry of a zone the store cannot name); *sid (may be NULL): its domain id.  false: there is no such entry (an unknown or deleted zone) */
 bool db_store_zone_stamp(const char *view, const char *zone, db_stamp_t *out, int64_t *sid);
-enum { DBC_OK = 0, DBC_STALE /* the entry has another stamp than the body was asked for */, DBC_GONE /* the entry is gone */ };
+enum { DBC_OK = 0, DBC_STALE /* the entry has another stamp than the body was asked for, or is of the other kind */, DBC_GONE /* the entry is gone */ };
 /* Start the commit of a body (after the install into the zone's entry, before dbreg_commit()); expect: the stamp it was asked for, NULL for a body that has no condition.  Always followed by db_store_commit_end()
  * on the same thread.  After DBC_STALE or DBC_GONE the store takes no version from this thread (dbreg_commit() of a zone that is in memory, whose entry was updated, still registers it; the caller does not
  * commit a new entry, and does not commit anything for DBC_GONE). */
@@ -223,11 +245,26 @@ bool db_store_rec_held(void);   /* tests: this thread is inside the records lock
  * keep: a query asked for a zone that had no image and no version in memory): the record is marked STORE_F_SIGNER_UNSIGNED and a WARNING says so (rate-limited, once for a hold). */
 bool db_store_signer_keeps(const char *view, const char *zone);
 void db_store_signer_commit(const char *view, const char *zone);
-/* after a body was dropped (installed = NULL), or installed for the stamp `installed`: the zone is wanted (its record is KNOWN or STALE and not refused; for an installed body only when the record has another stamp
- * than the body was asked for), and the scan of the wanted bodies has to ask for it again */
-bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t *installed);
+/* asked: what the answer was asked for (NULL: there was no entry); got: the entry that the use of the answer left (NULL: it was dropped).  Is the zone wanted, so that the scan of the wanted bodies has to ask for it again?  A record
+ * that is KNOWN or STALE and not refused is, unless it is still the one of `got`; a secondary or catalog zone is when its record is another one now */
+bool db_store_zone_wanted(const char *view, const char *zone);      /* a body or settings are wanted now, whatever the scan has passed */
+bool db_store_wanted_again(const char *view, const char *zone, const db_stamp_t *asked, const db_stamp_t *got);
+/* a stored primary becomes a secondary (dns_db_store.c, "the order of the writes"): the zone is brought into memory for the copy of its data (1: it is, 0: there is no data that can be used, -1: not now); the record
+ * is marked before the commit and keeps the image (open), is a primary's again (undo), or loses the image once the secondary's copy is stored (done) */
+enum { HOS_NONE = 0 /* no record, or the memory of a secondary */, HOS_NOIMAGE /* the record of a primary without an image */, HOS_PRIMARY /* ... with its image */, HOS_KEPT /* the record of a secondary that still has the image of the primary it was */ };
+int db_store_handover_state(const char *view, const char *zone);
+int db_store_bring(const char *view, const char *zone, bool last);
+bool db_store_handover_open(const char *view, const char *zone, bool *made);
+void db_store_mark_refused(const char *view, const char *zone, uint16_t set, uint16_t clear);      /* the loader refused what the record asks for; set, clear: STORE_F_REJECTED_NEW, STORE_F_REJ_LIMIT */
+bool db_store_handover_undo(const char *view, const char *zone, int np);      /* np: what the record asks for then, 1 the settings of a secondary, 0 a body, -1 what it asks for now */
+bool db_store_handover_done(const char *view, const char *zone);
 #ifdef KARIDNS_UNIT_TEST
 /* called by db_store_commit_begin(): where 0 before the step (no mutex held: another writer may come in), 1 inside it (every other writer of a record waits) */
+/* the writes of the record of a primary that becomes a secondary: so many of the next ones of a step fail (-EIO).  OPEN: the record is marked before the commit; DONE: it becomes the memory of a secondary; UNDO: it is a primary's again */
+enum { DBHO_OPEN = 0, DBHO_DONE, DBHO_UNDO, DBHO_N };
+extern _Atomic int db_store_test_ho_fail[DBHO_N];
+/* every attach by a store thread or the ingest thread fails with this cause (STORE_ATT_ERR_*; 0: off), and is counted */
+extern _Atomic int db_store_test_attach_cause, db_store_test_attach_calls;
 extern void (*db_store_test_commit_hook)(int where, const char *zone);
 /* a thread of the test takes the records lock and keeps it until the test releases it (CI flake row 53: a staged commit that finds the lock taken for more than REC_STAGE_WAIT_MS gives its stage up); _start returns when it holds it, _release_join lets it go and joins it */
 void db_store_test_rec_hold_start(void);
@@ -251,8 +288,10 @@ void db_store_rx_stats(uint64_t *texts, uint64_t *bytes, uint64_t *capped);
 #if defined(KARIDNS_UNIT_TEST) || defined(KARIDNS_TEST_EVICT)
 extern int64_t db_store_test_rx_cap_ids;     /* the cap on the ids of received texts (-1: 1/8 of the ids); the test build (karidns-evict) takes it from KARIDNS_TEST_XFR_RX_CAP */
 #endif
-/* the domains.id of the reconcile's record of a secondary or catalog consumer (STORE_F_NONSTORE) of the database view; false: no such record */
-bool db_store_nonstore_sid(const char *view, const char *zone, int64_t *sid);
+/* does the zone need the secondary's copy: has its record in the database view no image to answer from after a restart?  1: that of a secondary or catalog consumer (STORE_F_NONSTORE), or one without a body (KNOWN:
+ * a secondary that is to become a primary, or a primary whose version the store could not take); *sid is its domains.id, *image: it still has the image of the primary it was, and is not to be a primary again.  0: it has, or there is no such record.
+ * -1: the record cannot be read now: nothing is deleted for it */
+int db_store_copy_need(const char *view, const char *zone, int64_t *sid, bool *image);
 /* can the store name the zone in a database view (not the root, not longer than STORE_NAME_MAX)?  A name it cannot is a zone of the heap directory only (un_apply()): its copy is not kept (W12) */
 bool db_store_name_ok(const char *zone);
 

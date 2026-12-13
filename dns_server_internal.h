@@ -400,7 +400,7 @@ typedef struct {
   int added_count;
   _Atomic int ref_count;
   size_t bytes;       /* D1a (8.1): what the difference holds; counted in the zone memory totals while it is in a history (acct) */
-  int8_t acct;        /* 0 = not counted, else 1 + the ZBYTES_* class it was counted in */
+  int8_t acct;        /* 0 = not counted, else 1 + the ZBYTES_* class it was counted in (zone_resident_class()) */
   zone_arena_t arena;
 } ixfr_txn_t;
 
@@ -414,7 +414,9 @@ typedef struct {
   uint8_t head;
   uint8_t count;
   uint8_t depth_p1;
+  _Atomic uint32_t units; /* what the diffs of the ring hold, in IXFR_HISTORY_UNIT bytes (each rounded down); changed with the lock held, read without (ixfr_history_bytes()) */
 } ixfr_history_t;
+#define IXFR_HISTORY_UNIT 16u
 
 static inline int ixfr_history_depth(const ixfr_history_t *h) {
   return h->depth_p1 ? (int)h->depth_p1 - 1 : IXFR_HISTORY_DEFAULT;
@@ -876,6 +878,7 @@ struct zdir_elem {
   uint32_t zid;                /* ZDIR_K_STORED: the zone id in the store (dns_store.h) */
   uint16_t sview;              /* ... and the id of its view in the store */
   uint8_t sig_hold;            /* 0.7 signer-wait, ZDIR_SIG_* (under g_zone_db_rebuild_lock; in the padding after sview): MEM, a newer version waits for karidns-signer and this one keeps serving (dbreg_signer_hold()): not taken out of memory, as a pinned zone; all cleared when a version is registered */
+  bool loose;                  /* with the store: a primary of the heap directory with data in memory that may leave it (counted in g_heap_loose; set with pin_charge; under g_zone_db_rebuild_lock; in the last octet of the padding) */
   _Atomic uint32_t freq;     /* D1a step 5: how often the zone is asked for (GDSF, cache admission).  Non-resident zone: +1 per query that parks; the cache manager folds the queries of a resident zone in (observatory counter) and halves it at each round */
   uint32_t qseen;              /* D1a step 5: the zone entry's query counter (low 32 bits) when the cache manager last folded it into freq */
   uint32_t t_load;             /* D1a step 5: when the data came into memory (ms of a monotonic clock, 32 bits): a zone is not taken out again before its queries are answered */
@@ -1040,7 +1043,7 @@ typedef struct dbdir_ops {
   bool (*find)(int sid, const char *fname, size_t len, zref_t *out);         /* one probe of the name index (the folded name, no trailing dot); out->busy: a cell was being written */
   zone_ext_shared_t *(*settings)(uint32_t id);                               /* the interned settings of a store settings id (not referenced) */
   uint32_t (*settings_id)(zone_ext_shared_t *sh);                            /* the id of settings (assigned and made durable when it has none); 0 = none */
-  bool (*rec_get)(const char *view, const char *zone, dbdir_rec_t *out);     /* the store's record of a zone (the name with its trailing dot) */
+  bool (*rec_get)(const char *view, const char *zone, dbdir_rec_t *out);     /* the store's record of a zone (the name with its trailing dot); not one that is only the memory of a secondary or catalog zone.  With STORE_F_NONSTORE: a secondary that is to become a primary, whose image no query gets */
   int (*rec_get_nb)(const char *view, const char *zone, dbdir_rec_t *out);   /* the same without ever sleeping (for a caller that holds the registry lock): 1 found, 0 none, -1 a cell was being written (not known now) */
   bool (*rec_unchanged)(const dbdir_rec_t *rec);                               /* 0.7 M4: is the record still the one that was read (rec->seq_set, rec->zid, rec->seq)?  One word, no lock, no sleep; NULL: not available */
   int (*put)(const char *view, const char *zone, zone_db_entry_t *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings, uint32_t *zid);
@@ -1097,6 +1100,10 @@ typedef struct zone_db_snapshot {
   bool gc_queued;
   bool gc_drained;                    /* its views are released: freed with its garbage once every older one is drained (g_gc_lock) */
   int64_t gc_retired_ms;              /* when it was retired (CLOCK_MONOTONIC, ms): the age of the oldest in karictl status */
+  /* the configuration its views were built from (a delta or a catalog change keeps it), NULL: none.  Only compared, never read through: the buffer is used again two reconfigurations later, with another
+   * generation, so the two together name one configuration (dbreg_config_hides_locked()) */
+  const void *built_cfg;
+  uint64_t built_gen;
 } zone_db_snapshot_t;
 
 /* A long walk over every zone (a rebuild at a million zones, the glue refresh, the registry walks of the ingest thread)
@@ -1374,6 +1381,9 @@ uint64_t zone_entry_next_id(void);
  * not the zone entry, its observatory counters, the response cache or the settings blocks.  A delta that left the history is still counted
  * (resident) until the last transfer that reads it releases it (free_ixfr_txn()). */
 enum { ZBYTES_DB = 0, ZBYTES_OTHER = 1, ZBYTES_CLASSES = 2 };
+/* For zone_bytes_resident_add() only: bytes of ZBYTES_DB that belong to a secondary or catalog consumer of the database, which never leaves memory.  They are added to both totals at once, so
+ * zone_bytes_db_sec() follows a transfer, the IXFR history, a restored copy, an expiry, a change of kind and a delete by itself (no lock, no walk, and a difference is given back where it was counted). */
+#define ZBYTES_DB_SEC ZBYTES_CLASSES
 typedef struct {
   uint64_t resident;   /* what the zones serve now, IXFR differences included */
   uint64_t retired;    /* replaced versions that are not freed yet */
@@ -1393,6 +1403,8 @@ void cache_reader_sample_reset_for_test(void);     /* (back to "never sampled") 
 void zone_retire_held_ms_set_for_test(int64_t ms);
 #endif
 int zone_bytes_class(const zone_db_entry_t *e);
+int zone_resident_class(const zone_db_entry_t *e);   /* what zone_bytes_resident_add() takes for a zone: its class, or ZBYTES_DB_SEC */
+uint64_t zone_bytes_db_sec(void);                    /* of the resident bytes of ZBYTES_DB: those of the database's secondaries and catalog consumers */
 /* for the IXFR history (dns_axfr_ixfr.c): a difference was stored in / left the history of a zone of class cls */
 void zone_bytes_resident_add(int cls, int64_t delta);
 
@@ -1426,6 +1438,8 @@ bool zone_rollback_keeps_file(const zone_db_entry_t *entry, const char *file);
 bool zone_file_is_loaded(const zone_db_entry_t *entry, const struct stat *st);
 /* drops all the diffs of the IXFR history of the zone (a local rollback: the serial goes back, the chain would not lead to it) */
 void ixfr_history_reset(zone_db_entry_t *entry);
+/* what the diffs in the IXFR history of the zone count in the zone memory totals (takes the history's lock, as the reset) */
+uint64_t ixfr_history_bytes(const zone_db_entry_t *entry);
 
 /* ---- DB zone registry and view delta (beta design 4.2, 4.4; implemented in dns_snapshot_rcu.c) ----
  * The registry is the source of truth for which DB zones exist: per view (by name) the zone directory's elements of the
@@ -1486,12 +1500,18 @@ void view_clear_dir(view_snapshot_t *view);
  * reference and the entry is queued to enter the view snapshot, unless a configured zone shadows it) or the entry
  * already registered under name.  *shadowed tells whether a zone of karidns.conf hides it.  0, -1 (out of
  * memory: the caller keeps ownership of a new entry), or DBREG_COMMIT_KEPT (round 3: the store could not take the new version of a zone that is in memory from the store, which keeps
- * serving the version of its record; no verdict on the version, the caller keeps ownership of a new entry), or DBREG_COMMIT_BUSY (round 3 EXTRA-1: the entry the new one replaces
+ * serving the version of its record, or a full store kept the older image of a zone that is not in memory; no verdict on the version, the caller keeps ownership of a new entry), or DBREG_COMMIT_BUSY (round 3 EXTRA-1: the entry the new one replaces
  * could not be closed to UPDATEs now, its writer lock is held, or it changed after the copy of dbreg_commit_handover(); nothing changed, the caller keeps a new entry and tries again). */
 #define DBREG_COMMIT_KEPT (-3)
 #define DBREG_COMMIT_BUSY (-4)
 int dbreg_commit(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id,
                  uint32_t serial, const uint8_t digest[32], bool *shadowed);
+/* after a dbreg_commit() of a primary on this thread that returned 0: 0, or why the store does not have the version (a negative errno): it is served from memory, and a restart would answer with what is stored */
+int dbreg_commit_put_err(void);
+/* that version is written again, while it is the zone's (this serial and digest).  DONE: it is stored, and the zone is one of the store (it may be out of memory: the next query attaches it); LATER: not now (*err);
+ * NONE: nothing to write any more, or nothing the store can hold */
+enum { DBREG_AGAIN_DONE = 0, DBREG_AGAIN_LATER, DBREG_AGAIN_NONE };
+int dbreg_store_again(const char *view, const char *name, uint32_t serial, const uint8_t digest[32], int *err);
 /* round 3 EXTRA-1: the commit of a new entry (a database secondary) that has a copy of the data of `old`, the zone's entry until now (a primary of the database): `copied` is the publication order (publish_order, never 0 for a
  * version that was published) of the version of old that was copied.  old is closed to UPDATEs (as an eviction closes it) only if it still has that version; DBREG_COMMIT_BUSY otherwise.  As dbreg_commit() with created = true. */
 int dbreg_commit_handover(const char *view, const char *name, zone_db_entry_t *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32], bool *shadowed,
@@ -1579,6 +1599,8 @@ void dbreg_err_stats(size_t *n, uint64_t *noted, uint64_t *dropped);
 void dbreg_err_reset_for_test(void);
 #endif
 bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record);
+/* how the store's record of a version that was refused for this reason is marked: STORE_F_REJECTED_NEW, and STORE_F_REJ_LIMIT when another configuration may take it */
+uint16_t dbreg_reject_flags(const char *reason);
 /* the install that dbreg_lookup_entry_busy() marked ended without dbreg_commit() or dbreg_reject(): the busy mark goes */
 void dbreg_busy_clear(const char *view, const char *name);
 /* ZONE_DELETE: forget the zone; its entry leaves the view snapshot with the next snapshot_apply_db_delta().  1:
@@ -1644,7 +1666,8 @@ typedef struct {
   uint64_t evictions, rounds, cold, marked, misses;
   uint64_t xfr_marked;                           /* zones a transfer brought into memory that were marked evict-next (dbreg_xfr_loaded()) */
   uint64_t xfr[4];                               /* transfers of zones that were out of memory, by DBREG_XFR_* */
-  uint64_t pinned_bytes, peak;
+  uint64_t pinned_bytes, peak;                   /* pinned: every byte that the manager cannot take out of memory, the secondaries included */
+  uint64_t sec_bytes;                            /* of pinned_bytes: the secondaries and catalog consumers of the database (zone_bytes_db_sec()) */
   uint32_t victim_freq;
   uint64_t room_evictions, room_relaxed;         /* zones taken out on demand for a query that waited for room (also in evictions), and of those the ones younger than the minimum residency */
   uint64_t sampled;                          /* zones of the store taken out because a sample of the attach table chose them (also in evictions): 0.7 store S5, design 4.4 */
@@ -1672,9 +1695,17 @@ bool dbreg_cache_manager_paused(void);                             /* false outs
 void dbreg_cache_test_pause(bool on);                              /* TEST ONLY: the manager's thread makes no rounds of its own while paused; dbreg_cache_round() called by the test still runs */
 void dbreg_test_pin(const char *view, const char *name, bool pin);       /* TEST ONLY: pins (or not) a zone of the store the way the settings do, with the bytes it adds to the pinned total */
 void dbreg_test_reg_waiter(int d);                                 /* TEST ONLY: as if d more threads waited for the registry lock to register attaches (a round of sampled detaches lets the lock go) */
+bool dbreg_test_in_heap_index(const char *view, const char *name);          /* TEST ONLY: the published index of the heap directory has the name */
 uint16_t dbreg_test_flags(const char *view, const char *name);               /* TEST ONLY: the flags of the registry's element (under the registry lock) */
 void dbreg_cache_test_set_victim_freq(uint32_t f);                 /* TEST ONLY: the frequency a zone that is loaded now is compared with */
 void dbreg_cache_test_room_pause(bool on);                         /* TEST ONLY: dbreg_cache_make_room() takes nothing out while paused */
+extern _Atomic uint32_t dbreg_test_rec_told_max;                   /* TEST ONLY: the zones the table of the announced serials has places for (0: as in production) */
+void dbreg_test_rec_told(uint32_t *rows, uint32_t *lost);          /* TEST ONLY: its rows, and the zones that found no place */
+extern _Atomic int dbreg_test_rec_told_nomem;                      /* TEST ONLY: so many of its next allocations fail */
+int dbreg_test_told(int op, uint32_t zid, uint32_t hash, uint32_t rec, uint32_t *serial);      /* TEST ONLY: 0: what is kept of the zone (0: nothing, 1: *serial, 2: something was announced), 1: *serial was, 2: the row goes */
+extern _Atomic int dbreg_test_store_nomem;                         /* TEST ONLY: so many of the next commits of a zone that is new in memory have no memory after the store took the version */
+extern _Atomic int dbreg_test_commit_nomem;                        /* TEST ONLY: so many of the next commits into the heap directory have no memory */
+extern _Thread_local void (*dbreg_test_look_hook)(void);           /* TEST ONLY: the next look of this thread at the configuration (dbreg_config_shadows()) calls it once, after the look and before the registry lock is taken */
 extern void (*dbreg_test_store_fallback_hook)(const char *view, const char *name);   /* TEST ONLY: dbreg_commit() calls it, without the registry lock, after the store path said -2 (round 3 rcu-log#2) */
 bool dbreg_test_queue_elem(const char *view, const char *name);   /* TEST ONLY (round 3 H3-1): the zone's element is queued for the heap index as a bug would queue it */
 uint64_t dbreg_test_queued_defers(void);                           /* TEST ONLY (round 3 H3-1): the drops of the store that found an element queued and left it to the queue */
@@ -1712,6 +1743,7 @@ uint64_t dbreg_evictions(void);                                  /* zones evicte
 uint64_t dbreg_evict_inflight(void);                              /* bytes of evicted zones whose entries are not freed yet (in the retired total) */
 #if defined(KARIDNS_TEST_EVICT) || defined(KARIDNS_UNIT_TEST)
 bool dbreg_test_evict(const char *view, const char *name);        /* TEST ONLY, see dns_snapshot_rcu.c */
+void dbreg_test_holds(const char *view, const char *name, int *refs, int *retired);      /* TEST ONLY: the references of the entry, and those of them that are on the retire stack */
 const char *dbreg_test_evict_why(const char *view, const char *name);   /* NULL: evicted; else the reason (karictl evict) */
 #endif
 /* D1a milestone 2: the fetch of a zone whose element is in the directory without its data.  dbreg_fetch_begin(): ABSENT -> LOADING under the
@@ -1762,6 +1794,7 @@ void dbreg_staged_free(zdir_elem_t *z);
 /* 0.7 fix 8: the zones of the attach table with their scores (score << 32 | zone id), for hot.list; the registry lock is taken for the walk */
 size_t dbreg_hot_collect(uint64_t *out, size_t cap);
 zone_db_entry_t *dbreg_pin_entry(const char *view, const char *zone);
+void dbreg_keep_in_memory(const char *view, const char *zone);      /* the entry the zone has is the only data that can be served: it is not taken out of memory while it is the zone's */
 enum { DBREG_EVICT_OTHER = 0, DBREG_EVICT_LIMIT, DBREG_EVICT_ROOM };
 void dbreg_set_evict_hook(void (*cb)(int reason));
 bool dbreg_apply_summary(const char *view, const char *zone, int64_t source_id, uint32_t serial, bool has_timers, uint32_t refresh,

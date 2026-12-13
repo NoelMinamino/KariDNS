@@ -1660,16 +1660,31 @@ static const dz_t g_dz1[] = {
   { 0, "del.test.", 502, KDB_ZK_SECONDARY }, { 0, "sid.test.", 503, KDB_ZK_SECONDARY }, { 0, "noset.test.", 504, KDB_ZK_SECONDARY },
   { 0, "kind.test.", 505, KDB_ZK_SECONDARY }, { 2, "v9z.test.", 506, KDB_ZK_SECONDARY }, { 0, "bad.test.", 507, KDB_ZK_SECONDARY },
   { 0, "c5.test.", 508, KDB_ZK_CATALOG },     { 0, "gone.test.", 509, KDB_ZK_SECONDARY }, { 0, "flip.test.", 510, KDB_ZK_SECONDARY },
-  { 0, "orph.test.", 511, KDB_ZK_SECONDARY },
+  { 0, "orph.test.", 511, KDB_ZK_SECONDARY }, { 0, "left.test.", 520, KDB_ZK_SECONDARY },
 };
 #define NDZ1 ((int)(sizeof(g_dz1) / sizeof(g_dz1[0])))
 static const char *dvn(uint16_t v) { return v == 0 ? "v1" : v == 1 ? "v2" : "v9"; }
+
+/* a zone of the database leaves the registry while its copy is written: after the look at the entry (copy_writer()), before the store writes.  The pass that the delete asks for ends here too, so that its GC, which
+ * finds no copy yet, cannot be what deletes it (only the thread that names a zone; set before the store has threads) */
+static _Thread_local const char *t_del_in_put;
+static _Thread_local int t_del_rc;
+static int del_in_put(const char *op, uint32_t zid) {
+  (void)zid;
+  if (!t_del_in_put || strcmp(op, "put") != 0) return 0;
+  const char *zn = t_del_in_put;
+  t_del_in_put = NULL;
+  t_del_rc = dbreg_delete("v1", zn, 0);
+  xfr_store_wait_start(5000);
+  return 0;
+}
 
 /* life D1: the copies of the database secondaries are written */
 static int lifed1(void) {
   printf("[life D1: the copies of the database secondaries]\n");
   rcu_aux_thread_pin();
   const time_t now = time(NULL);
+  store_test_write_fault = del_in_put;
   if (db_life_start(true) != 0) return 1;
   xfr_store_wait_start(5000);
   CHECK(xfr_store_active());
@@ -1682,16 +1697,41 @@ static int lifed1(void) {
     if (!e[i]) return 1;
     CHECK_EQ(atomic_load(&zone_x(e[i])->xfr_db_sid), g_dz1[i].sid);
   }
-  /* orph.test leaves the registry between its install and the end of its refresh: the copy written is deleted again (M6, through the registry) */
-  install(e[11], 30, XFR_ORIGIN_XFR, now - 10, 0);
-  CHECK_EQ(dbreg_delete("v1", "orph.test.", 511), 1);
-  xfr_store_counters_t c0 = ctr();
-  refresh_end(e[11], XFR_OUT_TRANSFERRED, now - 11);
-  CHECK_EQ(ctr().orphans_deleted, c0.orphans_deleted + 1);
   store_zone_t z;
   xfr_state_t s;
+  zone_db_entry_t *const orph = dbreg_pin_entry("v1", "orph.test."), *const left = dbreg_pin_entry("v1", "left.test.");      /* (they are used after the registry let them go) */
+  CHECK(orph == e[11] && left == e[12]);
+  if (!orph || !left) return 1;
+  /* orph.test leaves the registry while its copy is written: the copy is deleted again (M6, through the registry) */
+  install(orph, 30, XFR_ORIGIN_XFR, now - 10, 0);
+  xfr_store_counters_t c0 = ctr();
+  t_del_in_put = "orph.test.";
+  t_del_rc = -1;
+  refresh_end(orph, XFR_OUT_TRANSFERRED, now - 11);
+  xfr_store_counters_t c1 = ctr();
+  CHECK(t_del_in_put == NULL);
+  CHECK_EQ(t_del_rc, 1);
+  CHECK_EQ(c1.puts, c0.puts + 1);
+  CHECK_EQ(c1.orphans_deleted, c0.orphans_deleted + 1);
+  CHECK_EQ(c1.gc_deleted, c0.gc_deleted);
   CHECK(!drec("v1", XFR_K_DB_SLAVE, "orph.test.", &z, NULL));
-  for (int i = 0; i < NDZ1 - 1; i++) {
+  /* left.test left it before: nothing is written, so nothing is there to be deleted (whatever the refresh ended with), and it is no error */
+  install(left, 31, XFR_ORIGIN_XFR, now - 10, 0);
+  CHECK_EQ(dbreg_delete("v1", "left.test.", 520), 1);
+  c0 = ctr();
+  const int outs[3] = { XFR_OUT_TRANSFERRED, XFR_OUT_UPTODATE, XFR_OUT_FAILED };
+  for (int i = 0; i < 3; i++) {
+    refresh_end(left, outs[i], now - 11 + i);
+    CHECK(!drec("v1", XFR_K_DB_SLAVE, "left.test.", &z, NULL));
+  }
+  c1 = ctr();
+  CHECK_EQ(c1.puts, c0.puts);
+  CHECK_EQ(c1.state_writes, c0.state_writes);
+  CHECK_EQ(c1.put_errors, c0.put_errors);
+  CHECK_EQ(c1.orphans_deleted, c0.orphans_deleted);
+  xfr_entry_release(orph);
+  xfr_entry_release(left);
+  for (int i = 0; i < NDZ1 - 2; i++) {
     install(e[i], (uint32_t)(10 + i), XFR_ORIGIN_XFR, now - 10, 0);
     refresh_end(e[i], XFR_OUT_TRANSFERRED, now - 11);
     const char *v = dvn(g_dz1[i].view);

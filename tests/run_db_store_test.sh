@@ -19,6 +19,7 @@
 #     of 100 MB (segments of 64 MB, so the reserve is 32 MB: ZFS makes every writer wait for a transaction group when a quota has less than about a fifth left, because it counts the
 #     mapped tables worst case; the store stops writing images before that): updates are made room for by the cleaner; more zones than fit make the store degraded (ERROR in the log, `store.state=degraded`, every zone is still answered
 #     right: from the database); when the zones are gone and the cleaner has won the room back the state is ok again.  The record size warning of a dataset with the default 128K.
+#   - 0.7, a full store from the first fill on and secondary zones (root, tmpfs): they are transferred and answered while it is full; also after a restart; changes of the database are taken when there is room
 #   - 0.7, disk full on a small tmpfs (root; SKIP when tmpfs cannot be mounted): the first fill stops with zones kept without an image, the store says degraded (never ok) while
 #     full and every zone is answered right; when the filler is deleted the zones get their images without a reload (store.space.room_again).
 # The whole test runs once in TMPDIR (UFS: map mode, ZFS: copy mode: the mode is printed; STORE_MODE=copy|map forces one).  Needs root (the loader runs as nobody).  SKIP without the binaries, sqlite3 or perl.
@@ -600,7 +601,10 @@ STORE_NZ_KB=$(du -sk "$T/storeC" 2>/dev/null | awk '{print $1}')
 # (KNOWN): the store is degraded, not ok, every zone is answered right (from the database), and the fill does not go through the store again while it is full (the bodies fetched stay
 # below NZ).  The filler is deleted: without a reload the tick sees the room (store.space.room_again), the scan of the wanted bodies starts again and every zone gets its image.
 # Before the fix the zones stayed KNOWN until a reload or a query for each.  Root (the mount); SKIP when tmpfs cannot be mounted (not in tests/ci_skip_allow.txt: CI runs it).
-echo "== disk full on a small tmpfs: the zones kept without an image are fetched again when room is back, without a reload"
+# Two runs: "some", as above (how many zones are stored depends on the host: none, or some hundred), and "none", with nothing left for an image and not even for the journal once the unlogged first fill is over: no
+# zone is stored, the record of none can be written again, and the queries need more zones than memory-limit holds (zones that such a store does not take have to leave memory as any other).
+for SM_RUN in some none; do
+echo "== disk full on a small tmpfs ($SM_RUN): the zones kept without an image are fetched again when room is back, without a reload"
 mkdir -p "$T/small"
 if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount.err"; then
     TMPFS_MP="$T/small"
@@ -608,6 +612,7 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     AV_KB=$(df -k "$TMPFS_MP" | awk 'NR == 2 { print $4 }')
     # (left free: the reserve of 1 MiB segments (512 KiB), the journal's band (8 MiB, at most an eighth of the file system) and a third of the store of NZ zones)
     LEAVE_KB=$(( 512 + 8192 + ${STORE_NZ_KB:-12000} / 3 ))
+    [ "$SM_RUN" = none ] && LEAVE_KB=$(( 512 + 8192 ))
     FILL_MB=$(( (AV_KB - LEAVE_KB) / 1024 ))
     dd if=/dev/zero of="$TMPFS_MP/filler" bs=1m count="$FILL_MB" 2> /dev/null
     echo "  tmpfs of ${STORE_TMPFS_SIZE:-64m}: ${AV_KB} KiB free, a filler of ${FILL_MB} MiB leaves $(df -k "$TMPFS_MP" | awk 'NR == 2 { print $4 }') KiB (the store of $NZ zones took ${STORE_NZ_KB:-?} KiB)"
@@ -620,6 +625,11 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     K1=$(sf store.zones.known); S1=$(sf store.zones.stored); FB1=$(sf store.recon.bodies.fetched)
     echo "  the fill stopped: known=$K1 stored=$S1 fetched=$FB1 degraded_puts=$(sf store.space.degraded_puts) enospc_events=$(sf store.space.enospc_events) free=$(sf store.space.fs_free_bytes) reserve=$(sf store.space.reserve_bytes) state=$(sf store.state) level=$(sf store.space.level)"
     [ "${K1:-0}" -gt 0 ] 2>/dev/null && pass "the store is full: $K1 of $NZ zones are kept without an image ($S1 stored)" || fail "no zone is kept without an image (known=$K1 stored=$S1): the filler did not make the store full"
+    if [ "$SM_RUN" = none ]; then
+        [ "$S1" = 0 ] && pass "no zone is stored" || fail "$S1 zones are stored: this run is to have none"
+        bulk_over() { [ "$(sf store.bulk.active)" = 0 ]; }
+        waitfor 90 bulk_over && pass "the unlogged first fill is over: what is written from here on needs room in the journal" || fail "the unlogged first fill goes on: store.bulk.active=$(sf store.bulk.active)"
+    fi
     st_bad=0; i=0
     while [ $i -lt 5 ]; do [ "$(sf store.state)" = degraded ] && [ "$(sf store.space.level)" = degraded ] || st_bad=$((st_bad + 1)); sleep 1; i=$((i + 1)); done
     [ "$st_bad" = 0 ] && pass "while it is full the store says so for 5 s in a row (store.state=degraded, store.space.level=degraded): it does not go back to ok while images are refused" || fail "the store said ok $st_bad times in 5 s while full: state=$(sf store.state) level=$(sf store.space.level)"
@@ -627,6 +637,14 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     pass_all 1 "$NZ" 7
     [ "$PASS_BAD" = 0 ] && pass "all $PASS_N sampled queries are answered right while the store is full" || fail "$PASS_BAD of $PASS_N queries were wrong while the store is full"
     [ "$(sf store.zones.known)" -gt 0 ] 2>/dev/null || fail "the queries made every zone stored while full: known=$(sf store.zones.known)"
+    if [ "$SM_RUN" = none ]; then
+        pass_all 1 "$NZ" 7
+        [ "$PASS_BAD" = 0 ] && pass "and the $PASS_N queries once more" || fail "$PASS_BAD of $PASS_N queries were wrong the second time"
+        SM_DIR=$($KA dbstatus 2>/dev/null | sed -n 's/^residency: directory=\([0-9]*\) resident=\([0-9]*\).* evictions=\([0-9]*\).*/\1 \2 \3/p')
+        set -- $SM_DIR 0 0 0
+        [ "$1" = "$NZ" ] && pass "the directory has every zone once ($1)" || fail "the directory has $1 zones, the database $NZ"
+        [ "$2" -lt "$PASS_N" ] && [ "$3" -gt 0 ] && pass "zones that the store did not take left memory ($3), $2 of the $PASS_N that were asked for are in memory" || fail "$2 zones in memory after queries for $PASS_N, $3 left it: memory-limit is 1m"
+    fi
     RA0=$(sf store.space.room_again)
     rm -f "$TMPFS_MP/filler"
     room_all() { [ "$(sf store.zones.known)" = 0 ] && [ "$(sf store.zones.stored)" = "$NZ" ]; }
@@ -639,6 +657,76 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     umount -f "$TMPFS_MP" && TMPFS_MP=""
 else
     echo "SKIP: disk full on a small tmpfs: tmpfs cannot be mounted ($(head -1 "$T/mount.err"))"
+fi
+done
+
+# ---------------------------------------------------------------- 0.7: the store is full from the first fill on, and most zones are secondaries
+# While the store is full the secondary zones that have a record get their settings and their first transfer all the same (before: never, every query for them was REFUSED), also after a restart.  Changes of the
+# database are not taken: with so little room that no record can be changed they stay as they are, and they are there when there is room, with no reload.
+echo "== a full store from the start, with secondary zones"
+F_P=$((NZ * 3 / 20)); F_S=$((NZ / 5)); F_N=$((F_P + F_S + 1))      # (primaries 1..F_P, secondaries up to F_P + F_S, one more that comes later)
+mkdir -p "$T/small" "$T/db6"
+if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount.err"; then
+    TMPFS_MP="$T/small"
+    chown nobody "$TMPFS_MP"; chmod 700 "$TMPFS_MP"
+    AV_KB=$(df -k "$TMPFS_MP" | awk 'NR == 2 { print $4 }')
+    dd if=/dev/zero of="$TMPFS_MP/filler" bs=1m count="$(( (AV_KB - 512 - 8192) / 1024 ))" 2> /dev/null
+    sqlite3 "$T/db6/m.db" < tests/db/pdns_schema.sqlite3.sql > /dev/null
+    sqlite3 "$T/db6/m.db" "ATTACH '$T/db/z.db' AS o;
+        INSERT INTO domains (id, name, type) SELECT id, name, 'NATIVE' FROM o.domains WHERE name <= '$(zname $F_N)';
+        INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT domain_id, name, type, content, ttl, prio, disabled FROM o.records WHERE domain_id IN (SELECT id FROM domains);
+        INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALLOW-AXFR-FROM', '127.0.0.1' FROM domains;"
+    cp "$T/db6/m.db" "$T/db6/z.db"
+    sec_row() { echo "DELETE FROM records WHERE domain_id IN (SELECT id FROM domains WHERE $1); UPDATE domains SET type = 'SLAVE', master = '127.0.0.1:$PB' WHERE $1;"; }
+    sqlite3 "$T/db6/z.db" "DELETE FROM records WHERE domain_id = (SELECT id FROM domains WHERE name = '$(zname $F_N)'); DELETE FROM domains WHERE name = '$(zname $F_N)'; $(sec_row "name > '$(zname $F_P)'")"
+    chown -R nobody "$T/db6"
+    OLD_DBFILE=${DBFILE:-}
+    DBFILE="$T/db6/m.db"; conf b "store none;"; start_one b
+    DBFILE="$T/db6/z.db"; conf a "memory-limit 64m; store \"$TMPFS_MP/store\"; store-threads 2; store-segment-size 1m; store-scrub-interval off;"; start_one a
+    f_deg() { [ "$(sf store.state)" = degraded ]; }
+    waitfor 60 f_deg && pass "the store is full (stored=$(sf store.zones.stored) known=$(sf store.zones.known))" || fail "the store is not full: state=$(sf store.state) stored=$(sf store.zones.stored) known=$(sf store.zones.known)"
+    OLD_NZ=$NZ
+    f_pass() { NZ=$2; pass_all "$1" "$2" "$3"; NZ=$OLD_NZ; }        # (pass_all goes on to NZ)
+    f_secs() { f_pass $((F_P + 1)) $((F_P + F_S)) 1; [ "$PASS_BAD" = 0 ]; }
+    f_wait() { i=1; while ! f_secs && [ $i -lt 8 ]; do sleep 5; i=$((i + 1)); done; }      # (until every transfer was made)
+    f_wait
+    [ "$PASS_BAD" = 0 ] && pass "all $PASS_N secondary zones are answered while the store is full" || fail "$PASS_BAD of $PASS_N secondary zones are not answered while the store is full: $(head -2 "$T/pass.bad" | tr '\n' ' ')"
+    f_pass 1 "$F_P" 7
+    [ "$PASS_BAD" = 0 ] && pass "and the $PASS_N primaries that were asked for" || fail "$PASS_BAD of $PASS_N primaries were wrong while the store is full"
+    stop_one "$SRV"; start_one a
+    f_wait
+    f_deg && [ "$PASS_BAD" = 0 ] && pass "after a restart with the full store all $PASS_N secondary zones are answered again" || fail "after a restart with the full store (state=$(sf store.state)) $PASS_BAD of $PASS_N secondary zones are not answered: $(head -2 "$T/pass.bad" | tr '\n' ' ')"
+    f_a() { ./dag @127.0.0.1 -p "$PA" "www.$(zname "$1")" A +short +nohexdump +time=2 +tries=1 2>/dev/null | head -1; }
+    f_a 2 > /dev/null; f_a 3 > /dev/null; f_a 4 > /dev/null      # (in memory)
+    # a primary becomes a secondary, one changes, one is deleted, a secondary is new
+    sqlite3 "$T/db6/z.db" "INSERT INTO domains (name, type, master) VALUES ('$(zname $F_N)', 'SLAVE', '127.0.0.1:$PB'); $(sec_row "name = '$(zname 2)'")
+        UPDATE records SET content = '192.0.2.81' WHERE name = 'www.$(zname 3)'; UPDATE records SET content = replace(content, ' 1 3600 ', ' 2 3600 ') WHERE type = 'SOA' AND name = '$(zname 3)';
+        DELETE FROM records WHERE domain_id IN (SELECT id FROM domains WHERE name = '$(zname 4)'); DELETE FROM domains WHERE name = '$(zname 4)';"
+    $KA reload > /dev/null 2>&1
+    sleep 3
+    A2=$(f_a 2); A3=$(f_a 3); A4=$(f_a 4)
+    f_deg && [ "$A2 $A3 $A4" = "192.0.2.80 192.0.2.80 192.0.2.80" ] && pass "zones that change or are deleted in the database while the store is full answer as before" || fail "while the store is full (state=$(sf store.state)) the changed zones answer $A2, $A3, $A4 (want 192.0.2.80)"
+    waitfor 90 bulk_over && pass "the unlogged first fill is over" || fail "the unlogged first fill goes on while the store is full: store.bulk.active=$(sf store.bulk.active)"
+    # (the batch that could not be recorded comes again after 1, 2, 4 .. 60 s, and this source has no change log, so each time every secondary zone is read: between two of them nothing is)
+    f_quiet() { FB1=$(sf store.recon.bodies.fetched); sleep 5; FB2=$(sf store.recon.bodies.fetched); f_deg && [ -n "$FB1" ] && [ "$FB1" = "$FB2" ]; }
+    i=1; while ! f_quiet && [ $i -lt 12 ]; do i=$((i + 1)); done
+    f_deg && [ -n "$FB1" ] && [ "$FB1" = "$FB2" ] && pass "then nothing more is asked for while it is full, but when the loader sends its batch again ($FB1 bodies fetched)" || fail "state=$(sf store.state), the bodies fetched went from $FB1 to $FB2 in 5 s"
+    rm -f "$TMPFS_MP/filler"
+    # (known: the new one, and the primary that became a secondary, unless its image was stored before the change was taken: the record keeps that)
+    f_room() { FK=$(sf store.zones.known); FI=$(sf store.zones.stored); [ "$(sf store.state)" = ok ] && [ "${FK:-0}" -gt "$F_S" ] && [ "${FI:-0}" -ge $((F_P - 2)) ] && [ $((FK + FI)) = $((F_P + F_S)) ]; }
+    waitfor 150 f_room && pass "with room every primary has its image, and the database's changes are there without a reload (known=$FK stored=$FI)" || fail "with room: state=$(sf store.state) known=$FK (want $((F_S + 1)) or $((F_S + 2))) stored=$FI (want the rest of $((F_P + F_S)))"
+    f_now() { [ "$(f_a 2)" = 192.0.2.80 ] && [ "$(f_a 3)" = 192.0.2.81 ] && [ -z "$(f_a 4)" ] && [ "$(f_a "$F_N")" = 192.0.2.80 ] && $KA dbstatus "$(zname 2)" 2>/dev/null | grep -q SLAVE; }
+    waitfor 60 f_now && pass "the new version, the new zone and the new kind answer, the deleted zone does not" || fail "with room: kind $(f_a 2), changed $(f_a 3) (want 192.0.2.81), deleted $(f_a 4) (want nothing), new $(f_a "$F_N")"
+    grep -q "\[Store\] store: no room for zone images.*Changes of the database are not taken" "$T/a.log" && grep -q "\[Store\] store: there is room again" "$T/a.log" && pass "the log has the ERROR and the end of the state" || fail "the log does not say that the store is full, or that there is room again"
+    [ "$(grep -c "could not record batch" "$T/a.log")" -le 1 ] && pass "the batches that were sent again add no lines" || fail "$(grep -c "could not record batch" "$T/a.log") lines about batches that could not be recorded (want 1)"
+    f_pass 1 "$F_N" 7
+    [ "$PASS_BAD" = 0 ] && pass "all $PASS_N sampled queries are answered right with room" || fail "$PASS_BAD of $PASS_N queries were wrong with room"
+    stop_one "$SRV"; SRV=""
+    stop_one "$REF"; REF=""
+    DBFILE=$OLD_DBFILE
+    umount -f "$TMPFS_MP" && TMPFS_MP=""
+else
+    echo "SKIP: a full store with secondary zones: tmpfs cannot be mounted ($(head -1 "$T/mount.err"))"
 fi
 
 # ---------------------------------------------------------------- 0.7 S6: disk full, on a small ZFS dataset
@@ -709,7 +797,7 @@ SQL
         waitfor 120 is_degraded && pass "$EXTRA more zones than the quota holds: the store is degraded (store.space.degraded_puts=$(sf store.space.degraded_puts), free $(sf store.space.fs_free_bytes), reserve $(sf store.space.reserve_bytes))" || fail "the store did not become degraded: state=$(sf store.state) free=$(sf store.space.fs_free_bytes) stored=$(sf store.zones.stored) known=$(sf store.zones.known)"
         waitfor 120 sh -c "[ \$($KA store -k 2>/dev/null | sed -n 's/^store.recon.bodies.known=//p' | head -1) = 0 ] || [ \$($KA store -k 2>/dev/null | sed -n 's/^store.state=//p' | head -1) = degraded ]"
         grep -q "\[Store\] store: no room for zone images" "$T/a.log" && pass "the log has the ERROR: $(grep 'no room for zone images' "$T/a.log" | head -1 | cut -c1-200)" || fail "no 'no room for zone images' line in the log"
-        [ "$(grep -c 'no room for zone images' "$T/a.log")" -le 3 ] && pass "the ERROR is said once a minute, not for every zone ($(grep -c 'no room for zone images' "$T/a.log") time(s))" || fail "the ERROR was logged $(grep -c 'no room for zone images' "$T/a.log") times"
+        [ "$(grep -c 'no room for zone images' "$T/a.log")" -le 3 ] && pass "the ERROR is said when it begins and every ten minutes, not for every zone ($(grep -c 'no room for zone images' "$T/a.log") time(s))" || fail "the ERROR was logged $(grep -c 'no room for zone images' "$T/a.log") times"
         [ "$(sf store.space.level)" = degraded ] && [ "$(sf store.state_bits)" -ge 1 ] && pass "karictl store: state degraded, store.space.level=degraded" || fail "space.level=$(sf store.space.level) state_bits=$(sf store.state_bits)"
         # every zone is answered right: the old ones from the store or the database, the new ones (no image) from the database
         pass_all 1 $((NZ + EXTRA)) 37

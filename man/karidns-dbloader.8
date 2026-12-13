@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-12" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-13" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -339,12 +339,20 @@ itself. Every priority and mode is covered: the age counts, not the class) and
 reads the zone through the same code as a one-zone reload: its own connection
 and snapshot, no batch, no inventory, no results. A request beyond the queue is
 answered \fBZONE_FAILED\fR "busy" (the first eight; more are dropped and the
-Backend's own time-out ends them). A request of the fill that waited 30 s in the
-queue (the time the Backend waits for an answer: it has given the request up and
-asks for the zone again) is dropped unread, so that a long flood of queries does
-not leave the queue full of them and the requests of queries answered busy; a
-line at LOG_INFO counts them (\fBdropped N requests of the fill that waited 30 s
-in the queue ...\fR, 0.7).
+Backend's own time-out ends them). The time of a request: after 30 s with
+nothing at all on the fetch stream (120 s while the loader answers other
+requests) it is \fBlate\fR. A lookup or a summary is given up then. A body is
+not: the loader says nothing while it reads a zone (its first message is made
+when it has the whole zone), so a zone that takes longer than that to read is
+waited for, for 20 minutes, and installed when it comes (before, it was thrown
+away and asked for again, for ever); meanwhile its place of
+\fBfetch\-concurrency\fR goes to the queries, the zone is not asked for a second
+time, and \fBkarictl reload <zone>\fR says that the loader did not answer in
+time. A zone that was begun and gets no more data for 120 s ends the stream, and
+the loader is started again. A request of the fill that waited 20 minutes in the
+queue (the Backend has given it up and asks for the zone again) is dropped
+unread; a line at LOG_INFO counts them (\fBdropped N requests of the fill that
+waited 1200 s in the queue ...\fR, 0.7).
 .IP \(bu 2
 \fBBatches (0.7).\fR A worker that finds more requests of the same kind queued
 reads them together: the same view, the same priority (a query that waits is
@@ -447,9 +455,33 @@ questions for a zone that is out of memory"). After a reload that makes a zone
 keep an apex, the Backend asks for the summary of the zones out of memory that
 have none (mode 1, priority warm-up). Or \fBZONE_FAILED\fR with the request id
 and the reason (the zone is not in the database, its type is not supported, no
-SOA, the database could not be read, busy). Never silence. The Backend's state
-machine for this stream (\fBkdb_sm_init_fetch()\fR) accepts nothing else, and
-discards a zone it did not ask for.
+SOA, the database could not be read, busy). Never silence. \fB"Could not be
+read" is no verdict (0.7, \fBKDB_FEAT_NOT_READ\fB, HELLO bit 0x80):\fR when the
+Backend says in \fBCONFIG\fR (tag 12) that it takes it, a \fBZONE_FAILED\fR for
+an error of the database carries tag 6. The errors are the same for SQLite3 and
+PostgreSQL (the two drivers there are): the file or the server cannot be opened,
+the file is locked (\fBSQLITE_BUSY\fR after 5 seconds), the connection was lost,
+the server is starting or stopping, any statement that failed (a table that is
+missing, a right that is not granted, a damaged page), no memory, a row of a
+zone that was not asked for, and a view that the loader's configuration does not
+have yet. Without tag 6 the answer is what the database has: no such zone,
+another domain id, an unsupported type, no SOA, records that are no zone, and a
+\fBcell that is no value\fR: a text or a fraction in an integer column, a NUL
+byte in a text (SQLite3 lets any column hold one, PostgreSQL with a column of
+another type than the schema's), and an error of class 22 (data exception) that
+PostgreSQL gives for a row. Such a cell refuses the zone whose row it is, and no
+other: of a batch the zones are then read one by one; a row of
+\fBkaridns_profiles\fR refuses the zones that name the profile; the address of a
+name server in another zone is left out. A lookup (modes 2 and 3) that meets one
+among the zones that may have the name is answered \fBZONE_FAILED\fR without tag
+6, which marks no zone. When a statement failed for a batch of zones and the
+database is there (not locked, not away), the zones are read again one by one,
+so that one that cannot be read does not keep the others back. A loader or a
+Backend without the feature works as before: every \fBZONE_FAILED\fR but "busy"
+marks the zone. The loader writes one line in ten seconds about such errors of
+its fetch workers, with the number of the others. The Backend's state machine
+for this stream (\fBkdb_sm_init_fetch()\fR) accepts nothing else, and discards a
+zone it did not ask for.
 .IP \(bu 2
 \fBThe end of the stream.\fR The fetch stream is as vital as the first one: when
 the Backend closes it (it does after a protocol error of the loader, a full send
@@ -593,6 +625,52 @@ listed and are counted in \fBn_skipped\fR. The loader does not decide what is
 deleted: the Backend sweeps the zones of the source that the pass did not list,
 and applies its mass-delete guard (20 percent and more than 1,000 zones) to the
 counts.
+.IP \(bu 2
+\fBA cell that is no value\fR (SQLite3: a text or a real number in an integer
+column, a NUL byte in a text, a \fBdomains.name\fR that is a blob, which no
+search by name finds, in PowerDNS neither; both: a \fBdomains.name\fR that is
+NULL or longer than 1,023 octets; PostgreSQL: a column of another type with a
+text that is no integer) costs its own zone only, also in the tables that are
+read for all zones at once. A drain and a pass list such a zone as one that is
+there, and the read of its body refuses it with the table, the row id and the
+column (\fBstore.zones.rejected\fR); its data of before go on being served. That
+is so for \fBdomains.type\fR, a row of \fBkaridns_domain_views\fR (the zone is
+then listed in every view of the source) and, without being looked at before the
+body is read, \fBrecords\fR, \fBdomainmetadata\fR and the \fBkaridns_*\fR tables
+of the zone. A zone whose row of \fBkaridns_zone_state\fR is no value is listed
+without a stamp: its body is read whenever it is listed, until the row has
+integers again (the next change of the zone makes one of a text, not of a
+fraction or a blob: repair those). A row of \fBkaridns_changes\fR whose
+\fBdomain_id\fR is no integer names no zone: it is passed over and every zone is
+listed once in its place. A zone whose \fBdomains.name\fR cannot be read cannot
+be listed at all, as an entry needs a name: a drain says nothing of it, and a
+pass that meets one ends with \fBcomplete = 0\fR, so that nothing is deleted (an
+unlogged first fill of the store ends all the same; the Backend cannot tell this
+from a listing that the database cut off, so, as after one, a query for a name
+in no known zone is looked up in the database first until a listing is
+complete); no cursor is given to the Backend to keep while there is one,
+\fBkarictl reload <zone>\fR of a name that is not found deletes nothing and says
+which domain it is (the names are looked through at that moment, whatever the
+loader has met before, and not again until the database changes, when the
+triggers of \fBdb/karidns_ext.sqlite3.sql\fR on \fBdomains\fR are there to tell;
+with \fBstore none\fR only when that domain is the one of the zone), and when
+the names are repaired every zone is listed once more. It is not counted in
+\fBstore.zones.rejected\fR. The loader logs each such zone once (\fBERROR\fR,
+with the table, the row and the column), not at every poll (it remembers 64
+zones of a view that are listed with such a cell; when there are more, each load
+says so in one line). A zone whose body is refused, for such a cell or for
+anything else (no SOA, a limit, a row of \fBkaridns_profiles\fR that cannot be
+used), is named once for each view and reason as well (again when it was read
+well in between), at most 20 in ten seconds, with one line for the number of the
+refusals that were not named (reads, not zones: a zone that is read again counts
+again); \fBkaricheck db\fR lists every zone that is refused, and \fBkarictl
+dbstatus <zone>\fR has the reason for one. A row that belongs to no zone (its
+\fBdomain_id\fR is no integer, or a profile without a name that can be read) is
+left out without a line; a repair is a change and is read without a restart (a
+repair of \fBkaridns_zone_state\fR alone is not in the change log: the stamp is
+read at the next listing). With \fBstore none\fR, \fB\-\-dump\fR and
+\fB\-\-check\fR the zones are refused the same way, one by one, and a listed
+zone is never deleted because its name cannot be read.
 .IP \(bu 2
 \fBThe lookup of a name (first start).\fR While the Backend has not had the
 first pass of a view, a query for a name that no known zone covers is parked and
@@ -765,9 +843,11 @@ deleted = deletes). \fBtests/run_db_manifest_test.sh\fR and
 stand-in for the Backend.
 .SS What the Backend does with it (0.7, WP7b)
 The Backend sets \fBstore_proto\fR in \fBCONFIG\fR only when the loader's
-\fBHELLO\fR offers the feature and the zone store is open (a loader without the
-bit, or a server with \fBstore none;\fR, works as before, with the
-inventory). Per view \fBCONFIG\fR carries the cursor, \fBcursor_valid\fR and
+\fBHELLO\fR offers the feature and the zone store is open (a server with
+\fBstore none;\fR works as before, with the inventory; a loader without the bit
+does too, but together with a zone store that is not supported, and the Backend
+logs a WARNING: the \fBkaridns\-dbloader\fR of the same version always has
+it). Per view \fBCONFIG\fR carries the cursor, \fBcursor_valid\fR and
 \fBdb_ident\fR the store holds. The loader's identity of its database is kept in
 the store's superblock after 8 bytes that are a hash of the view's configuration
 (the store was not filled from another database or schema: a view whose source
@@ -780,9 +860,13 @@ does not know gets a record in the state \fIknown\fR (a name, a domain id, a
 stamp, no image): the name index is complete when the pass ends, long before the
 bodies are in. A zone it knows is compared by its stamp \fB(generation,
 changed_at)\fR: the same stamp changes nothing (a version that was refused with
-that stamp is not asked for again); another stamp is recorded and the record is
-marked \fIstale\fR: its image keeps serving until the new body is installed (a
-bad version never takes the last good one away); a zone that has no stamp (no
+that stamp is not asked for again, except one that was over a limit of the
+configuration: that is asked for once more after a new configuration, again when
+the loader has read it (with its first batch; it takes a new configuration only
+when the load in hand is over), after a start of the server, a new pass, or when
+the loader connects again); another stamp is recorded and the record is marked
+\fIstale\fR: its image keeps serving until the new body is installed (a bad
+version never takes the last good one away); a zone that has no stamp (no
 \fBkaridns_zone_state\fR row) is always asked for, a plain schema is compared by
 the SOA serial. An entry with the \fBforce\fR flag (a \fBkarictl reload
 <zone>\fR) asks for the body whatever the stamp says. A domain id that arrives
@@ -795,19 +879,52 @@ are in the \fBstore pass:\fR line of \fBkarictl dbstatus\fR and in the
 \fBThe bodies\fR are fetched by the Backend, in the background and without
 waiting for them: every \fIknown\fR record and every \fIstale\fR one that was
 not refused is asked for with \fBFETCH_REQ\fR on the fetch stream (priority 2,
-with the domain id, tag 8), a few at a time (at most half of
-\fBfetch\-concurrency\fR, 32 at the most; also \fBfetch\-rate\fR, and not while
-queries wait for a place), so that they never take the places the queries
-need. A query for a zone that is known and has no body goes to the fetch queue
-like any query for a zone that is out of memory (priority 0): it is answered
-when the zone is in; the answer to the loader (\fBBATCH_RESULT\fR) does not wait
-for the bodies, or the loader would be blocked for the whole fill. The body is
-installed only while the record still has the stamp it was asked for with (the
-database may have changed again, or the zone may be gone: a deleted zone is not
-brought back by a body that was on its way). A body the loader cannot read
-(\fBZONE_FAILED\fR, not "busy") marks the record refused: it is asked for again
-when its stamp changes, or with \fBreload <zone>\fR; a body the Backend rejects
-does the same. \fBkarictl store\fR shows how many records have no body now
+with the domain id, tag 8), as many at a time as the loader reads at once (128
+for each worker that reads the fill, 256 to 1024; fewer while queries wait; also
+\fBfetch\-rate\fR): they have a limit of their own and never take the places of
+\fBfetch\-concurrency\fR, which are the queries'. A query for a zone that is
+known and has no body goes to the fetch queue like any query for a zone that is
+out of memory (priority 0): it is answered when the zone is in; the answer to
+the loader (\fBBATCH_RESULT\fR) does not wait for the bodies, or the loader
+would be blocked for the whole fill. The body is installed only while the record
+still has the stamp it was asked for with (the database may have changed again,
+or the zone may be gone: a deleted zone is not brought back by a body that was
+on its way). A zone that the loader refuses (\fBZONE_FAILED\fR without tag 6,
+not "busy": the database has it without an SOA, for example) marks the record
+refused: it is asked for again when its stamp changes, or with \fBreload
+<zone>\fR; a body the Backend rejects does the same. A database that could not
+be read (tag 6) marks nothing: the zone is asked for again after 1, 2, 4 ... 60
+seconds. After such answers for eight different zones in a row, or when nothing
+at all has come from the loader for two minutes while zones of the view were
+asked for (a PostgreSQL host that lost its power), or nothing for this view for
+ten minutes while the loader answered for others, the Backend takes the view's
+database for away: it logs one WARNING (\fBthe database of view '...' cannot be
+read\fR), stops asking for the bodies of that view, and tries one zone after 1,
+2, 4 ... 60 seconds; the first answer that shows that the database was read ends
+that, with one NOTICE, and all wanted bodies are asked for. Other views go on
+meanwhile. (The ten minutes: the stream does not tell a request that waits
+behind those of another view from one that the database does not answer. So a
+database that is silent while another one answers is found ten minutes after its
+last answer at the latest, give or take the time of a request, and a view whose
+zones wait for longer than that behind very large zones of another view is taken
+for away although it is not: its zones go on answering, and are asked for again
+by the tries. More \fBloader\-threads\fR make that less likely. After two
+minutes of such a silence no more zones of the view are asked for until
+something comes for it, or none of its requests is out any more; they are asked
+for at once then, while those of a view that was away wait until the fill has
+been through the store.) Requests that only wait are no sign of that: the loader
+says nothing until it has read all of a zone, and with \fBloader\-threads 1\fR
+the zones behind a very large one all wait for it (a zone of eight million
+records took 48 seconds); from the first data of its body on it counts as
+read. A request that has had no answer for 30 seconds is late: its body is taken
+when it comes, for up to 20 minutes, but it holds no place, no share of the
+lookups and no place of the warm-up any more, and when the zone changes
+meanwhile the newer version is asked for (at most two versions of a zone are
+asked for at a time, and a third time by a query that waits for it; when one is
+over, the newest is). (A 0.7 development version before this marked the zones it
+could not read: such a mark in a store goes as above, with a new stamp or
+\fBreload <zone>\fR, not with \fBreload \-force\fR; for many zones, start with
+an empty store.) \fBkarictl store\fR shows how many records have no body now
 (\fBstore.recon.bodies.known\fR) and how many bodies the background fetch
 brought, failed, and has in flight.
 .IP \(bu 2
@@ -865,7 +982,13 @@ id). A \fBZONE_DELETE\fR with source id 0 is a delete by name.
 entry with \fBforce\fR: the Backend asks for the body at once and holds
 \fBBATCH_RESULT\fR until it is installed (or failed), so the answer of the
 command says \fBapplied, serial N\fR or \fBrejected\fR as before; a loader that
-is stopped gives the control channel's timeout.
+is stopped gives the control channel's timeout. A zone whose version stamp did
+not change is \fBunchanged\fR and is not read, except when that version was
+refused (by the loader, by the Backend or for a limit): it is read again, and
+the answer gives the reason, or \fBapplied\fR when it is good now. A zone that
+the loader is still reading after the time for a body (30 seconds) is answered
+\fBfailed: the loader is still reading the zone; its data is taken when it
+comes\fR.
 .IP \(bu 2
 \fBZones the store cannot name\fR (the root zone, whose store name would be
 empty) have no record and are not kept in the store. The Backend remembers them

@@ -12,6 +12,7 @@
  * the order of the profiles (C collation) and of the tag definitions, the change log cursor with interleaved transactions
  * (a transaction that took a lower seq commits later: nothing is skipped; an idle transaction in front does not hide later
  * commits), the gap rule, notifications (LISTEN, wait_fd, poll_version), a terminated backend maps to DB_ERR_RETRY.
+ * Manifest rows whose name or type cannot be used (test_manifest_bad): reported with id and reason, the others of the page come.
  * B11: karidns_reload_requests (reading order, NULL / named zone, force, generations pruned or rolled back are a gap, more rows than
  * one query, a callback that stops, the INSERT lock that makes generations visible in order, LISTEN karidns_reload) and
  * karidns_server_status (the upsert in its own READ WRITE transaction on a read only session, not inside a snapshot, a role
@@ -148,13 +149,33 @@ static void write_ci(const char *dbname) {
 }
 
 static db_conn_t *open_drv(const char *schema) {
-    db_source_t src = { "postgresql", NULL, g_ci, schema, 0 };
+    db_source_t src = { "postgresql", NULL, g_ci, schema, 0, false };
     char err[DB_ERRLEN];
     db_conn_t *c = NULL;
     int rc = D->open(&c, &src, err, sizeof(err));
     CHECK_MSG(rc == 0 && c, "open: %s", err);
     return rc == 0 ? c : NULL;
 }
+
+/* a connection that takes bad rows (db_source_t.bad_rows), and what comes over it: the rows, the bad ones and the last reason */
+static db_conn_t *open_drv_bad(const char *schema) {
+    db_source_t src = { "postgresql", NULL, g_ci, schema, 0, true };
+    char err[DB_ERRLEN];
+    db_conn_t *c = NULL;
+    int rc = D->open(&c, &src, err, sizeof(err));
+    CHECK_MSG(rc == 0 && c, "open: %s", err);
+    return rc == 0 ? c : NULL;
+}
+typedef struct { unsigned rows, bad, badw; int64_t bad_id; char why[DB_ERRLEN]; } brow_t;
+static void brow_add(brow_t *b, int64_t id, const char *bad) {
+    b->rows++;
+    if (!bad) return;
+    b->bad++;
+    b->bad_id = id;
+    snprintf(b->why, sizeof(b->why), "%s", bad);
+}
+static int brow_rec(void *ud, int64_t did, const db_record_row_t *r) { (void)did; brow_add(ud, r->id, r->bad); return 0; }
+static int brow_man(void *ud, const db_manifest_row_t *r) { brow_add(ud, r->id, r->bad); ((brow_t *)ud)->badw |= r->badw; return 0; }
 
 /* ---- callbacks that collect ---- */
 typedef struct { int n; int64_t id[4000]; char name[8][64]; char type[8][16]; char master[8][32]; char soa[8][80]; bool soa_null[8]; bool master_null[8]; int stop_after; } zacc_t;
@@ -287,7 +308,7 @@ static void test_conninfo(void) {
     printf("conninfo-file\n");
     char err[DB_ERRLEN], path[460];
     db_conn_t *c = NULL;
-    db_source_t src = { "postgresql", NULL, NULL, NULL, 0 };
+    db_source_t src = { "postgresql", NULL, NULL, NULL, 0, false };
     CHECK(D->open(&c, &src, err, sizeof(err)) == -1);
     CHECK_HAS(err, "no conninfo-file");
     snprintf(path, sizeof(path), "%s/ci_bad", g_dir);
@@ -352,7 +373,7 @@ static void test_conninfo(void) {
         memset(longname, 's', sizeof(longname) - 1);
         longname[sizeof(longname) - 1] = '\0';
         write_ci(g_db);
-        db_source_t ls = { "postgresql", NULL, g_ci, longname, 0 };
+        db_source_t ls = { "postgresql", NULL, g_ci, longname, 0, false };
         CHECK(D->open(&c, &ls, err, sizeof(err)) == -1);
         CHECK_HAS(err, "schema name is too long");
     }
@@ -1189,9 +1210,23 @@ static void test_int_cells(void) {
         racc_t *a = calloc(1, sizeof(*a));
         CHECK(D->begin_snapshot(c) == 0);
         const int rc = D->scan_records(c, NULL, cb_rec, a);
-        CHECK_MSG(rc == -1 && a->n == 0 && strstr(D->errmsg(c), "column ttl of the result: the value is not an integer"), "ttl '%s': rc %d, %d rows, %s", bad_vals[k], rc, a->n, D->errmsg(c));
+        CHECK_MSG(rc == DB_ERR_DATA && a->n == 0 && strstr(D->errmsg(c), "column ttl of the result: the value is not an integer"), "ttl '%s': rc %d, %d rows, %s", bad_vals[k], rc, a->n, D->errmsg(c));
         D->end_snapshot(c);
         free(a);
+    }
+    {   /* a reader of many zones: the row comes with the reason, and the scan goes on */
+        Q("INSERT INTO karidns_test_s3.records (id, domain_id, name, type, content, ttl) VALUES (52, 5, 'a.int.test', 'A', '192.0.2.1', '300')");
+        db_conn_t *b = open_drv_bad("karidns_test_s3");
+        if (b) {
+            brow_t br;
+            memset(&br, 0, sizeof(br));
+            CHECK(D->check_schema(b, &si) == 0 && D->begin_snapshot(b) == 0);
+            const int rc = D->scan_records(b, NULL, brow_rec, &br);
+            CHECK_MSG(rc == 0 && br.rows == 2 && br.bad == 1 && br.bad_id == 51 && strstr(br.why, "table records id 51: column ttl of the result"), "bad rows: rc %d, %u rows, %u bad, '%s'", rc, br.rows, br.bad, br.why);
+            D->end_snapshot(b);
+            D->close(b);
+        }
+        Q("DELETE FROM karidns_test_s3.records WHERE id = 52");
     }
     static const struct { const char *v; int64_t want; } good[] = { { "300", 300 }, { "-1", -1 }, { "9223372036854775807", INT64_MAX }, { "0", 0 } };
     for (size_t k = 0; k < sizeof(good) / sizeof(good[0]); k++) {
@@ -1916,9 +1951,8 @@ static void test_batch_calls_07(void) {
         const int64_t eight = 8;
         int64_t last = 0;
         unsigned nr = 0;
-        CHECK(D->manifest_page(c, 7, 1, sb_man, &mn, &last, &nr) == -1);
-        CHECK(D->manifest_in(c, &eight, 1, sb_man, &mn) == -1);                /* (more view rows than a row carries: the same error as a page) */
-        CHECK_HAS(D->errmsg(c), "domain 8: more karidns_domain_views rows");
+        CHECK(D->manifest_page(c, 7, 1, sb_man, &mn, &last, &nr) == 0 && nr == 1);      /* (more view rows than a row carries: no error, views_cut says so) */
+        CHECK(D->manifest_in(c, &eight, 1, sb_man, &mn) == 0);
         CHECK(D->manifest_in(c, mids, 0, sb_man, &mn) == -1);
         c->has_zone_state = false;
         CHECK(D->manifest_in(c, mids, 1, sb_man, &mn) == DB_ERR_NEED_SCHEMA3);
@@ -1981,7 +2015,7 @@ static void test_batch_calls_07(void) {
     }
     /* a write transaction sees its own rows: no skip there (the table was empty when it began) */
     Q("DELETE FROM karidns_test_b7e.domainmetadata");
-    db_source_t src = { "postgresql", NULL, g_ci, "karidns_test_b7e", 300 };
+    db_source_t src = { "postgresql", NULL, g_ci, "karidns_test_b7e", 300, false };
     char err[DB_ERRLEN];
     db_conn_t *w = NULL;
     CHECK(D->open_write(&w, &src, err, sizeof(err)) == 0);
@@ -2295,7 +2329,7 @@ static void test_writes(void) {
     printf("write functions (open_write, w_*)\n");
     Q("TRUNCATE domains, records, domainmetadata, karidns_changes, karidns_domain_views, karidns_record_tags, karidns_record_tinydns, karidns_zone_tagdefs, "
       "karidns_reload_requests RESTART IDENTITY CASCADE");
-    db_source_t src = { "postgresql", NULL, g_ci, NULL, 300 };
+    db_source_t src = { "postgresql", NULL, g_ci, NULL, 300, false };
     char err[DB_ERRLEN];
     db_conn_t *ro = open_drv(NULL), *c = NULL, *c2 = NULL;
     CHECK(D->open_write(&c, &src, err, sizeof(err)) == 0 && D->open_write(&c2, &src, err, sizeof(err)) == 0);
@@ -2305,8 +2339,8 @@ static void test_writes(void) {
     CHECK(pg_count("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'karidns-zone' AND datname = current_database()") == 2);
     int64_t id = 0, did = 0, rid = 0, rid2 = 0;
     bool has = true;
-    db_record_row_t row = { 0, 300, 10, false, false, false, "a.w.test", "MX", "mx.w.test", NULL };
-    db_record_row_t ent = { 0, 0, 0, true, true, false, "e.w.test", NULL, NULL, "ord1" };
+    db_record_row_t row = { 0, 300, 10, false, false, false, "a.w.test", "MX", "mx.w.test", NULL, NULL };
+    db_record_row_t ent = { 0, 0, 0, true, true, false, "e.w.test", NULL, NULL, "ord1", NULL };
     /* a read only connection refuses everything; a writable one outside a transaction too */
     CHECK(D->w_begin(ro, "w.test") == -1);
     CHECK_HAS(D->errmsg(ro), "read only");
@@ -2357,7 +2391,7 @@ static void test_writes(void) {
     /* more ids than one statement takes */
     CHECK(D->w_begin(c, "y.test") == 0);
     int64_t *ids = malloc(2300 * sizeof(*ids));
-    db_record_row_t big = { 0, 60, 0, false, true, false, "b.y.test", "A", "192.0.2.1", NULL };
+    db_record_row_t big = { 0, 60, 0, false, true, false, "b.y.test", "A", "192.0.2.1", NULL, NULL };
     for (int i = 0; ids && i < 2300; i++) CHECK(D->w_insert_record(c, y, &big, true, &ids[i]) == 0);
     CHECK(ids && D->w_delete_records(c, y, ids, 2300) == 0 && D->w_commit(c) == 0);
     free(ids);
@@ -2422,7 +2456,7 @@ static void test_w_repeatable_lock(void) {
     printf("[TEST] PostgreSQL driver: a REPEATABLE READ write transaction takes the zone lock before its snapshot...\n");
     Q("TRUNCATE domains, records, domainmetadata, karidns_changes, karidns_domain_views, karidns_record_tags, karidns_record_tinydns, karidns_zone_tagdefs, "
       "karidns_reload_requests RESTART IDENTITY CASCADE");
-    db_source_t src = { "postgresql", NULL, g_ci, NULL, 10000 };
+    db_source_t src = { "postgresql", NULL, g_ci, NULL, 10000, false };
     char err[DB_ERRLEN];
     db_conn_t *c = NULL, *c2 = NULL;
     CHECK(D->open_write(&c, &src, err, sizeof(err)) == 0 && D->open_write(&c2, &src, err, sizeof(err)) == 0);
@@ -2430,7 +2464,7 @@ static void test_w_repeatable_lock(void) {
     db_schema_info_t si;
     CHECK(D->check_schema(c, &si) == 0 && D->check_schema(c2, &si) == 0);
     int64_t did = 0, rid = 0;
-    db_record_row_t row = { 0, 300, 0, false, true, false, "a.rr.test", "A", "192.0.2.1", NULL };
+    db_record_row_t row = { 0, 300, 0, false, true, false, "a.rr.test", "A", "192.0.2.1", NULL, NULL };
     CHECK(D->w_begin(c, "rr.test") == 0 && D->w_create_zone(c, "rr.test", NULL, &did) == 0 && D->w_insert_record(c, did, &row, true, &rid) == 0 && D->w_commit(c) == 0);
     int sync[2];
     CHECK(pipe(sync) == 0);
@@ -2487,7 +2521,7 @@ static void test_audit(void) {
       "karidns_reload_requests RESTART IDENTITY CASCADE");
     CHECK(pg_count("SELECT karidns_auth.enable_audit('public')") == 10);
     Q("DELETE FROM karidns_auth.audit_log");
-    db_source_t src = { "postgresql", NULL, g_ci, NULL, 300 };
+    db_source_t src = { "postgresql", NULL, g_ci, NULL, 300, false };
     char err[DB_ERRLEN], v[64];
     db_conn_t *ro = open_drv(NULL), *c = NULL;
     CHECK(D->open_write(&c, &src, err, sizeof(err)) == 0);
@@ -2495,7 +2529,7 @@ static void test_audit(void) {
     db_schema_info_t si;
     CHECK(D->check_schema(c, &si) == 0 && si.has_ext);
     int64_t did = 0, rid = 0;
-    db_record_row_t row = { 0, 300, 10, false, false, false, "a.au.test", "MX", "mx.au.test", NULL };
+    db_record_row_t row = { 0, 300, 10, false, false, false, "a.au.test", "MX", "mx.au.test", NULL, NULL };
     CHECK(D->w_set_audit(ro, true, NULL) == -1);
     CHECK_HAS(D->errmsg(ro), "writable connection");
     /* rows (the default): one audit row per changed row */
@@ -2542,7 +2576,7 @@ static void test_audit(void) {
 #define AN_MANY 100000000u                              /* a count of changed rows that makes any table of the test stale */
 static void test_analyze(void) {
     printf("w_analyze\n");
-    db_source_t src = { "postgresql", NULL, g_ci, NULL, 300 };
+    db_source_t src = { "postgresql", NULL, g_ci, NULL, 300, false };
     char err[DB_ERRLEN], sql[400];
     db_conn_t *ro = open_drv(NULL), *c = NULL;
     CHECK(D->open_write(&c, &src, err, sizeof(err)) == 0);
@@ -3156,7 +3190,7 @@ static void test_paged(void) {
     }
 
     /* review D-3: the view rows of a domain are bounded in the statement (the result is held in memory whole): a domain with 40 rows brings 33 of them (one more than a row carries,
-     * so that the error still names it), a domain with 32 brings 32.  D-5: a negative generation (the CHECK dropped, as an edited table could have it) is stamp 0, as with SQLite3 */
+     * so that the row says that there are more), a domain with 32 brings 32.  D-5: a negative generation (the CHECK dropped, as an edited table could have it) is stamp 0, as with SQLite3 */
     {
         Q("INSERT INTO domains (id, name, type) VALUES (200001, 'manyv.pg.test', 'NATIVE'), (200003, 'neg.pg.test', 'NATIVE'), (200005, 'v32.pg.test', 'NATIVE')");
         Q("INSERT INTO karidns_domain_views (domain_id, view_name) SELECT 200001, 'v' || i FROM generate_series(1, 40) i");
@@ -3167,11 +3201,20 @@ static void test_paged(void) {
         int64_t last;
         unsigned n;
         pg_test_manifest_rows = 0;
-        CHECK(D->manifest_page(c, 200000, 10, mp_cb, &a, &last, &n) == -1);
-        CHECK_HAS(D->errmsg(c), "domain 200001");
-        CHECK_HAS(D->errmsg(c), "(32)");
+        CHECK(D->manifest_page(c, 200000, 10, mp_cb, &a, &last, &n) == 0 && n == 3);
+        CHECK(a.n == 3 && a.id[0] == 200001 && a.nviews[0] == 32);
         CHECK_MSG(pg_test_manifest_rows == 33 + 1 + 32, "the page brought %u rows (33 + 1 + 32 expected)", pg_test_manifest_rows);
         mp_free(&a);
+        db_conn_t *b = open_drv_bad("karidns_test_wp3");           /* a reader of many zones: many views are nothing that is wrong there either */
+        if (b) {
+            brow_t br;
+            memset(&br, 0, sizeof(br));
+            db_schema_info_t sib;
+            CHECK(D->check_schema(b, &sib) == 0);
+            const int rc = D->manifest_page(b, 200000, 10, brow_man, &br, &last, &n);
+            CHECK_MSG(rc == 0 && n == 3 && br.rows == 3 && br.bad == 0, "bad rows: rc %d, %u rows, %u bad (%u), '%s'", rc, n, br.bad, br.badw, br.why);
+            D->close(b);
+        }
         CHECK(D->manifest_page(c, 200002, 10, mp_cb, &a, &last, &n) == 0 && n == 2 && a.n == 2);
         CHECK_MSG(a.n == 2 && a.id[0] == 200003 && a.has_state[0] && a.gen[0] == 0, "generation -5: stamp %llu", a.n ? (unsigned long long)a.gen[0] : 0ull);
         CHECK(a.n == 2 && a.id[1] == 200005 && a.nviews[1] == 32);
@@ -3182,12 +3225,73 @@ static void test_paged(void) {
     Q("DROP SCHEMA karidns_test_wp3 CASCADE");
 }
 
+/* the rows of a manifest page whose name or type is no value that can be used (as test_bad_rows() of test_db_sqlite3): a reader of many zones gets each with its id and the reason, and the others; any other reader an error */
+typedef struct { char log[1500]; size_t n; unsigned rows, bad; } mbad_t;
+static int mbad_cb(void *ud, const db_manifest_row_t *r) {
+    mbad_t *const b = ud;
+    b->rows++;
+    b->bad += r->bad != NULL;
+    const int l = snprintf(b->log + b->n, sizeof(b->log) - b->n, "[%lld,%u,%.12s,%.8s,%d,%u]%s;", (long long)r->id, r->badw, r->name, r->type ? r->type : "-", r->has_state, r->nviews, r->bad ? r->bad : "");
+    if (l > 0 && (size_t)l < sizeof(b->log) - b->n) b->n += (size_t)l;
+    return 0;
+}
+static void test_manifest_bad(void) {
+    printf("manifest pages: a name or a type that cannot be used\n");
+    if (!wp3_schema("karidns_test_mb", false)) return;
+    Q("ALTER TABLE domains ALTER COLUMN name DROP NOT NULL, ALTER COLUMN name TYPE text");      /* (before the extension, whose views read the column) */
+    char path[500];
+    snprintf(path, sizeof(path), "%s/../../db/karidns_ext.pgsql.sql", g_root);
+    char *const x = slurp(path);
+    CHECK(x != NULL);
+    if (x) Q(x);
+    free(x);
+    Q("INSERT INTO domains (id, name, type) VALUES (1, 'a.test', 'NATIVE'), (2, NULL, 'MASTER'), (3, repeat('x', 1024), 'NATIVE'), (4, 'd.test', repeat('T', 32)), (5, 'e.test', 'SLAVE'),"
+      " (6, repeat('y', 1023), repeat('U', 31))");
+    Q("INSERT INTO karidns_domain_views (domain_id, view_name) VALUES (2, 'v'), (4, 'v'), (4, 'w')");
+    db_schema_info_t si;
+    int64_t last = 0;
+    unsigned n = 0;
+    db_conn_t *c = open_drv_bad("karidns_test_mb");
+    if (c) {
+        mbad_t b = { 0 };
+        CHECK(D->check_schema(c, &si) == 0);
+        const int rc = D->manifest_page(c, 0, 10, mbad_cb, &b, &last, &n);
+        CHECK_MSG(rc == 0 && n == 6 && last == 6 && b.rows == 6 && b.bad == 3, "rc %d, %u rows (%u), the last %lld, %u bad: %s", rc, n, b.rows, (long long)last, b.bad, b.log);
+        char w[4][200];
+        snprintf(w[0], sizeof(w[0]), "[2,%u,,MASTER,", (unsigned)DB_MB_NAME);
+        snprintf(w[1], sizeof(w[1]), "[3,%u,,NATIVE,", (unsigned)DB_MB_NAME);
+        snprintf(w[2], sizeof(w[2]), "[4,%u,d.test,TTTTTTTT,", (unsigned)DB_MB_TYPE);
+        snprintf(w[3], sizeof(w[3]), "[6,0,yyyyyyyyyyyy,UUUUUUUU,");        /* (as long as they may be) */
+        for (int i = 0; i < 4; i++) CHECK_HAS(b.log, w[i]);
+        CHECK_HAS(b.log, "table domains id 2: column name is NULL");
+        CHECK_HAS(b.log, "table domains id 3: column name is too long");
+        CHECK_HAS(b.log, "table domains id 4: column type is too long");
+        CHECK_HAS(b.log, "[1,0,a.test,NATIVE,");
+        CHECK_HAS(b.log, "[5,0,e.test,SLAVE,");
+        memset(&b, 0, sizeof(b));
+        CHECK_MSG(D->manifest_page(c, 2, 2, mbad_cb, &b, &last, &n) == 0 && n == 2 && last == 4 && b.bad == 2, "a page of the two: %u rows, the last %lld: %s", n, (long long)last, b.log);      /* (they count: the next page begins behind them) */
+        D->close(c);
+    }
+    if ((c = open_drv("karidns_test_mb")) != NULL) {
+        static const struct { int64_t after; const char *why; unsigned rows; } t[3] = { { 1, "table domains id 2: column name is NULL", 0 }, { 2, "table domains id 3: column name is too long", 0 }, { 3, "table domains id 4: column type is too long", 0 } };
+        CHECK(D->check_schema(c, &si) == 0);
+        for (int i = 0; i < 3; i++) {
+            mbad_t b = { 0 };
+            const int rc = D->manifest_page(c, t[i].after, 10, mbad_cb, &b, &last, &n);
+            CHECK_MSG(rc == DB_ERR_DATA && b.rows == t[i].rows && strstr(D->errmsg(c), t[i].why), "behind %lld: rc %d, %u rows, '%s' (want '%s')", (long long)t[i].after, rc, b.rows, D->errmsg(c), t[i].why);
+        }
+        D->close(c);
+    }
+    Q("RESET search_path");
+    Q("DROP SCHEMA karidns_test_mb CASCADE");
+}
+
 /* KARIDNS_TEST_PG_STANDBY=FILE (tests/run_db_pg_manifest_test.sh, its optional hot standby): only this, on the standby that the conninfo file names.
  * In recovery pg_current_snapshot() shows no running xids, so a position of the change log must keep no snapshot there (review of #424): neither
  * changes_since() (the legacy protocol, `store none`) nor changes_page() leaves one, and each read lists every row from its cursor. */
 static int test_standby(const char *file) {
     printf("hot standby: no position is kept from a snapshot taken in recovery\n");
-    db_source_t src = { "postgresql", NULL, file, "public", 0 };
+    db_source_t src = { "postgresql", NULL, file, "public", 0, false };
     char err[DB_ERRLEN];
     db_conn_t *c = NULL;
     int rc = D->open(&c, &src, err, sizeof(err));
@@ -3240,7 +3344,7 @@ static int test_crash(const char *file) {
     }
     fclose(f);
     ci[strcspn(ci, "\r\n")] = '\0';
-    db_source_t src = { "postgresql", NULL, file, "public", 0 };
+    db_source_t src = { "postgresql", NULL, file, "public", 0, false };
     char err[DB_ERRLEN], v[64];
     db_conn_t *c = NULL;
     CHECK_MSG(D->open(&c, &src, err, sizeof(err)) == 0 && c, "open: %s", err);
@@ -3408,6 +3512,7 @@ int main(int argc, char **argv) {
     test_w_repeatable_lock();
     test_audit();
     test_paged();
+    test_manifest_bad();
     test_analyze();
     printf("\n%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

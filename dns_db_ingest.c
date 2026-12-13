@@ -45,6 +45,7 @@
 #include "dns_db_stream.h"
 #include "dns_epoch_rcu.h"
 #include "dns_mem_advice.h"
+#include "dns_said_once.h"
 #include "dns_park.h"
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
@@ -86,9 +87,14 @@ _Static_assert(ZDIR_APEX_GLUE_PER_NS == KDB_NOTIFY_ADDR_PER_NS && ZDIR_APEX_NADD
 #define ING_SUMMARY_NFREQ 8       /* summary fetches (the apex of a zone out of memory, after a reload) in flight: they bring no zone data, so memory-limit does not hold them back, this does */
 /* ING_FETCH_LIMITED (16 in flight, fixed) held the reads of the whole server to what one fetch thread of the loader did (about 500 a second) and shed the rest, whatever
  * fetch-rate said.  The limit is database { fetch-concurrency } now (default loader-threads x 16): the loader reads that many zones in parallel; a request over it waits. */
-/* a fetch the loader has not answered by then is given up (the queries have timed out long before); a variable for the unit test */
+/* a request that the loader has not answered by then is late, when nothing at all came on the fetch stream since (a loader that answers others has this one in its queue: ING_LATE_BUSY times as long); fetch_expire(): a
+ * body goes on being waited for, for g_ing_fetch_gone_ms (the loader says nothing while it reads the zone, its first message is made when it has all of it), anything else is given up.  The queries have timed out long
+ * before.  Variables for the unit test */
+#define ING_LATE_BUSY 4
+#define ING_LATE_ROOM 64          /* requests there is room for in the table, at least: no late one is kept beyond that */
 #define STATIC_TEST
-STATIC_TEST int64_t g_ing_fetch_timeout_ms = 30000;
+STATIC_TEST _Atomic int64_t g_ing_fetch_timeout_ms = 30000;    /* (atomic: the test changes it while the thread runs) */
+STATIC_TEST _Atomic int64_t g_ing_fetch_gone_ms = 20 * 60 * 1000;      /* (more than the 900 seconds a statement may take on PostgreSQL, dns_db_pgsql.c: the loader says then that it failed) */
 /* review 2026-11-23 D-L4: a zone begun on a stream (ZONE_BEGIN) that gets no more data for this long is given up and the stream closed (zone_stalled()); a variable for the unit test */
 STATIC_TEST _Atomic int64_t g_ing_zone_stall_ms = 120000;      /* (atomic: the test changes it while the thread runs) */
 #define ING_FETCH_OUT_MAX (1u << 20)
@@ -153,9 +159,12 @@ typedef struct ing_job {
   bool iv_valid;                         /* a fetch of the whole zone: the version the directory had when the request was made (the zone is not installed if it has another by now) */
   int64_t iv_sid;
   uint32_t iv_serial;
+  bool sec;                              /* the settings of a secondary whose record is a primary's still, or has the image of one (db_store_handover_state()) */
+  bool sec_again;                        /* ... it could not be used now (no memory, the primary is being changed, the record could not be written): asked for again at a time of its own (later_put()) */
+  uint8_t sec_tries;                     /* ... how often that was so before */
   bool sig_held;                         /* 0.7 signer-wait: the body was dropped and the record held for the signer (db_store_fetch_hold()): a reload request says so */
-  bool iv_st_valid;                      /* 0.7 WP7b: the stamp of the store's record when the request was made: a body for another stamp (the database changed again, or the zone is gone) is dropped */
-  uint64_t iv_st_gen, iv_st_time;
+  bool iv_st_valid;                      /* 0.7 WP7b: what the store's record asked for when the request was made: an answer is dropped when the record asks for something else now (the database changed the zone again), or is gone */
+  db_stamp_t iv_st;
 } ing_job_t;
 
 /* a fetch in flight: sent to the loader on the fetch stream, not answered yet */
@@ -179,11 +188,19 @@ typedef struct {
   uint32_t hrank;                        /* of the hot list: how many zones of the list were asked for before this one (the list is read in its order) */
   int64_t sid;                           /* 0.7 WP7b: the domain id the request names (FETCH_REQ tag 8; 0 = none) */
   bool st_valid;                         /* ... the stamp of the store's record when the request was made (see ing_job_t.iv_st_valid) */
-  uint64_t st_gen, st_time;
+  db_stamp_t st;
+  bool got_np;                           /* the answer was the settings of a secondary or catalog zone */
   bool bulk;                             /* asked for by the background fetch of the wanted bodies (the scan of the store), not by a query */
   bool nonstore;                         /* ... a secondary or catalog zone (it has a record that only remembers it) */
+  uint8_t sec_res;                       /* what became of the settings, when they could not be used: SECR_* */
+  bool later;                            /* ... asked for at its time (later_take()), after sec_tries tries */
+  uint8_t sec_tries;
+  bool unread;                           /* the loader could not read the database (ZONE_FAILED tag 6): no verdict on the zone */
+  bool answered;                         /* the loader read the database for this request: a body, a lookup's answer, or a verdict on the zone */
+  bool probe;                            /* the one request for a view whose database could not be read, of the scan or the list (dbv_note()) */
   bool loader_failed;                    /* the loader answered ZONE_FAILED (not "busy"): the zone is marked refused until its stamp changes */
   bool busy;                             /* the loader answered "busy" (KDB_FETCH_BUSY_REASON): overload, not a failure of the zone: the queries that wait are dropped, not answered SERVFAIL (0.7) */
+  bool late;                             /* a body that the loader has not sent in time and that is waited for still (fetch_late()): it holds no place, and is no probe any more */
   bool timedout;                         /* (review #279, 2) the loader did not answer in time (fetch_expire()): not a read that failed, counted apart (dd_tmo) */
   bool reqfetch;                         /* the fetch of the zone a `karictl reload <zone>` asks for: the answer of the request waits for it */
   /* 0.7, a lookup of a name (FETCH_REQ mode KDB_FETCH_LOOKUP, or LOOKUP_FULL: the body of the zone that is found follows the answer, with the same request id).  `zone` is the name asked for until the answer; a request whose answer has a zone
@@ -248,6 +265,8 @@ typedef struct {
    * that started before it had read the newest one carries the numbers of an older one.  BATCH_BEGIN says which (tag 5);
    * the batch reads its view numbers in a copy of that CONFIG's table: the current one or one of the last ING_VIEW_HIST. */
   uint64_t view_gen;           /* the CONFIG generation view_names was built for */
+  uint64_t rel_gen;            /* ... and the last one that the loader is known to read with (loader_config_taken()) */
+  int64_t rel_ms;              /* ... since then */
   struct { uint64_t gen; uint32_t n; char (*names)[KARIDNS_VIEW_NAME_MAX]; } vhist[ING_VIEW_HIST];
   char (*b_names)[KARIDNS_VIEW_NAME_MAX];   /* the table of the batch in progress (a copy) */
   uint32_t b_n;
@@ -302,14 +321,26 @@ typedef struct {
   kdb_frame_t held_fr;
   bool bg_on, bg_again;        /* the background fetch of the wanted bodies is going / must go through the store once more when it ends */
   uint32_t bg_zid;             /* ... the zone id it has reached */
+  uint32_t quiet_zid;          /* ... the lowest it had since the first of the views that are quiet now became so (dbv_quiet()): the zones of these views were passed from there on */
   uint32_t bg_fail;            /* ... the bodies of this round that could not be brought */
+  struct ing_later *lt;        /* the zones whose request failed, or that could not become secondaries yet, each with the time it is asked for again: apart from the scan, which they neither keep going nor hold up */
+  uint32_t lt_n, lt_cap;
+  bool lt_has;                 /* ... the one fetch_issue() has in hand (g_lt_cur) */
+  int64_t lt_due;              /* ... the first of them is due then, or earlier (lt_n > 0) */
+  int64_t lt_over_ms;          /* ... the list is full: the scan looks for the others at this time (0: none) */
   int64_t bg_retry_ms;         /* ... no new round before this time (a round with failures is made again) */
+  struct ing_dbv *dbv;         /* the views whose database could not be read of late (dbv_note()) */
+  uint32_t ndbv;
+  int32_t bg_probe;            /* ... the request bulk_take() has in hand is the probe of this one, + 1 (0: no probe) */
   bool bg_idle_logged;
-  bool bg_full_logged;         /* ... the scan ended for a full store (bulk_take()): said once until there is room */
+  bool bg_full;                /* ... the store is full (bulk_take()): said once until there is room */
+  bool lt_full;                /* a zone of the list (lt) waits for room in the store: its time is past */
   bool batch_force;              /* the batch answers a `karictl reload -force`: its pass is not held back by the mass-delete guard */
   uint64_t all_force_id;       /* the request id of the last `reload -force` of everything */
   bool ch_failed;                /* an entry of this pass / drain could not be recorded: its cursor is not kept */
   uint32_t nbulk;                /* fetches of the wanted bodies in flight */
+  uint32_t nblate;               /* ... of which late (fetch_late()): they do not count in the limits of the fill (fill_room()) */
+  uint32_t nqlate;               /* the late ones that are not the fill's: they are no pressure and hold no limit (fetch_fg()) */
   bool qonly;                    /* 0.7 first-fill latency: fetch_issue() makes the requests of queries only (no fill, no warm-up): the ingest thread waits for the store's journal (ing_journal_wait()) */
   /* 0.7 first-fill latency (W3): the window of dd_tick(): the queries that were dropped because their data could not be read are counted, and said in one line a window, not one a query */
   int64_t dd_start;              /* when the window began (CLOCK_MONOTONIC ms; 0: not begun) */
@@ -353,6 +384,8 @@ typedef struct {
   uint8_t *fout;               /* FETCH_REQ messages not written yet */
   size_t fout_len, fout_off, fout_cap;
   ing_job_t *fcur;             /* the zone being received on the fetch stream */
+  int64_t late_look_ms;        /* the late requests were last looked at for a database that is silent (fetch_expire()) */
+  int64_t dbv_any_ms;          /* when the loader last read the database of any view for a request, or sent data of a body (dbv_seen()) */
   int64_t s_rx_ms, f_rx_ms;    /* review 2026-11-23 D-L4: when the batch / fetch stream last had data (zone_stalled()) */
   ing_profile_t *fprofiles;
   size_t fnprof, fcprof, fprof_bytes;
@@ -796,6 +829,7 @@ static bool build_config(ing_t *g, ing_cfg_t *snap) {
     kdb_enc_u8(&g->enc, 9, db->signer_wait ? 1 : 0);        /* 0.6.0 item C: a changed zone of the signer waits for the signer */
     if (store_proto) kdb_enc_u8(&g->enc, 10, 1);            /* 0.7 WP7b: the store protocol (no INVENTORY: the loader lists the zones or the changes, the Backend asks for the bodies) */
     if (store_proto && (g->loader_feat & KDB_FEAT_SIGW_MARK)) kdb_enc_u8(&g->enc, 11, 1);      /* 0.7: the signer-wait mark of a fetched body is taken (only a loader that knows the tag gets it) */
+    if (g->loader_feat & KDB_FEAT_NOT_READ) kdb_enc_u8(&g->enc, 12, 1);      /* 0.7: "could not be read" is told apart from "refused" (the same) */
     ok = kdb_enc_end(&g->enc) == 0 && !too_many && idx <= 0xFFFF &&(snap->nviews == 0 || (g->view_names && g->view_db));
   }
   rcu_aux_read_unlock();
@@ -1201,7 +1235,7 @@ static bool entry_has_settings(const zone_db_entry_t *e, const zone_ext_shared_t
  * a zone that did not change is not sent again, so nothing is transferred again.  What the entry holds (the zone it transferred
  * from the masters) is not touched here.  0.7 P3: with the zone store its copy is kept there (dns_xfr_store.h): a new entry gets the stored
  * copy before it is registered, so that it answers and refreshes from it (IXFR) instead of starting empty. */
-static void consumer_members(zone_db_entry_t *e, const char *view);
+static void consumer_members(const char *view, const char *zone);
 
 /* (round 3, EXTRA-1) A primary of the database that becomes a secondary (domains.type MASTER -> SLAVE) keeps answering, as a secondary that has a copy does: the new entry `ne` starts with a copy of
  * the version the primary `old` serves (before: an empty secondary, no answer until the first transfer, and with the store not even a refresh: the element of the store was never ticked).  Its
@@ -1212,7 +1246,22 @@ static void consumer_members(zone_db_entry_t *e, const char *view);
  * With the store the copy is stored as the secondary's (xfr_store_db_handover() after the commit, XFR_SF_ANY_SERIAL), so that a restart before the first transfer answers from it
  * too.  The copy is made under old's writer lock; dbreg_commit_handover() refuses the commit when an UPDATE published another version of old after it.  Returns the publication order of the version of old that was copied (review L4: not its address, which a freed
  * version's successor can take again; 0: none: no data, no SOA, no memory, old taken out of memory). */
-static uint64_t handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old) {
+/* what became of the data: said after the commit, once (handover_say()) */
+typedef struct {
+  bool kept, lost;
+  uint32_t serial;
+  char why[96];
+} ho_note_t;
+static void handover_say(const char *view, const char *zone, const ho_note_t *n) {
+  if (n->kept)
+    syslog(LOG_NOTICE, "[DB] zone '%s' (view '%s') becomes a secondary: it answers with the data it had as a primary (serial %u) until the first transfer from its masters (asked at once, AXFR, "
+           "taken whatever its serial)",
+           zone, view, n->serial);
+  else if (n->lost)
+    syslog(LOG_WARNING, "[DB] zone '%s' (view '%s') becomes a secondary: its data as a primary could not be kept (%s); it answers when the first transfer is done", zone, view, n->why);
+}
+static uint64_t handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old, bool *nomem, ho_note_t *note) {
+  memset(note, 0, sizeof(*note));
   pthread_mutex_lock(&old->writer_lock);
   const zone_version_t *cv = old->evicted ? NULL : atomic_load_explicit(&old->rcu.active, memory_order_acquire);
   const zone_image_t *img = cv ? cv->image : NULL;
@@ -1221,9 +1270,11 @@ static uint64_t handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old) {
   memset(&nums, 0, sizeof(nums));
   const uint32_t soa = img && img->n_rrs > 0 ? zone_image_apex_soa(img) : ZONE_IMAGE_NONE;
   void *copy = NULL;
-  if (soa != ZONE_IMAGE_NONE && zone_image_soa(img, soa, NULL, 0, NULL, 0, &nums) == 0 && (copy = malloc(img->total_size)) != NULL) memcpy(copy, img, img->total_size);
+  const bool nums_ok = soa != ZONE_IMAGE_NONE && zone_image_soa(img, soa, NULL, 0, NULL, 0, &nums) == 0;
+  if (nums_ok && (copy = malloc(img->total_size)) != NULL) memcpy(copy, img, img->total_size);
   const size_t len = copy ? img->total_size : 0;
   const bool had_data = img && img->n_rrs > 0;
+  bool oom = had_data && !copy && nums_ok;
   pthread_mutex_unlock(&old->writer_lock);
   /* (review L7) the copy is held to what a restart holds a stored copy of the secondary to (dns_xfr_store.c restore_do()): the rules of the zone and of every source, then the limits of the
    * secondary as the configuration has them now (a primary may be bigger than max-records of a secondary).  One that fails is not kept: the zone answers when the first transfer is done, and
@@ -1235,6 +1286,7 @@ static uint64_t handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old) {
     int gr = zone_image_check_policy(copy, len, &pol, refused, sizeof(refused));
     if (gr == 0) gr = zone_limits_gate_image(ne, ci, "the data of the primary the zone was");       /* (logged by it) */
     if (gr != 0) {
+      oom = gr == -2;
       if (!refused[0]) snprintf(refused, sizeof(refused), "%s", gr == -2 ? "out of memory checking the limits" : "over a limit of the configuration");
       free(copy);
       copy = NULL;
@@ -1242,10 +1294,14 @@ static uint64_t handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old) {
   }
   zone_version_t *ver = copy ? zone_version_new_ext((zone_image_t *)copy, dns_alloc_size(copy, len), NULL, NULL) : NULL;      /* (the version frees the copy with free()) */
   if (!ver) {
+    if (nomem && (oom || copy)) {                        /* (the caller makes the change later: nothing is said about data that is not kept) */
+      free(copy);
+      *nomem = true;
+      return 0;
+    }
     free(copy);
-    if (had_data)
-      syslog(LOG_WARNING, "[DB] zone '%s' (view '%s') becomes a secondary: its data as a primary could not be kept (%s); it answers when the first transfer is done", ne->domain,
-             zone_vname(ne), refused[0] ? refused : soa == ZONE_IMAGE_NONE ? "no SOA at the apex" : "out of memory");
+    note->lost = had_data;
+    snprintf(note->why, sizeof(note->why), "%s", refused[0] ? refused : soa == ZONE_IMAGE_NONE ? "no SOA at the apex" : "out of memory");
     return 0;
   }
   xfr_eff_t eff;
@@ -1271,19 +1327,69 @@ static uint64_t handover_copy(zone_db_entry_t *ne, zone_db_entry_t *old) {
     atomic_store_explicit(&x->xfr_take_any_serial, true, memory_order_relaxed);
     atomic_store_explicit(&x->xfr_axfr_once, true, memory_order_relaxed);
   }
-  syslog(LOG_NOTICE, "[DB] zone '%s' (view '%s') becomes a secondary: it answers with the data it had as a primary (serial %u) until the first transfer from its masters (asked at once, AXFR, "
-         "taken whatever its serial)",
-         ne->domain, zone_vname(ne), nums.serial);
+  note->kept = true;
+  note->serial = nums.serial;
   return order;
 }
 
+#define HANDOVER_MS 1000                                  /* ... and no new copy after this time: a big zone takes long to copy and to check, and this is the thread of every other zone */
 #define HANDOVER_TRIES 50                                 /* (round 3 EXTRA-1: an UPDATE of the old entry between the copy and the commit: copied again, 2 ms apart, then the loader sends it again) */
 #ifdef KARIDNS_UNIT_TEST
 void (*_Atomic db_ingest_test_handover_hook)(zone_db_entry_t *old);
+void (*_Atomic db_ingest_test_handover_done_hook)(zone_db_entry_t *ne);
+void (*_Atomic db_ingest_test_sec_look_hook)(zone_db_entry_t *e);
 _Atomic uint64_t db_ingest_test_handover_busy;
 #endif
-static void job_execute_secondary(ing_job_t *j) {
+/* A primary that the store has becomes a secondary (j->sec): the zone goes on answering as the primary until the secondary is registered with a copy of its data (dns_db_store.c recon_decide_locked()).  Here, in
+ * this order: a zone that is not in memory is brought in (db_store_bring()); the copy; the mark of the record and the commit, in one step with the writers of the stamp, so that settings that are not the ones the
+ * database has now (the type was changed back, the zone was deleted) make no secondary; the secondary's copy in the store, after which the record loses the primary's image (dns_db_store.c, "the order of the
+ * writes").  is_transferring is held from before the commit to the end: the copy is written by one writer, before a first transfer.  What cannot be done now leaves the zone the primary it is, and the settings are
+ * asked for again (sec_again). */
+/* what the record has to ask for still when the answer is used (db_store_commit_begin()); NULL: no condition (a zone of a batch, or there was no record) */
+static const db_stamp_t *job_stamp(const ing_job_t *j) { return j->fetch_id && j->iv_st_valid && dbdir() ? &j->iv_st : NULL; }
+static bool job_stamp_holds(const ing_job_t *j) {
+  const db_stamp_t *const want = job_stamp(j);
+  db_stamp_t now;
+  return !want || (db_store_zone_stamp(j->view_name, j->zone, &now, NULL) && db_store_stamp_same(&now, want));
+}
+static void sec_not_now(ing_job_t *j, const char *why) {
+  j->sec_again = true;
+  job_reject(j, why);
+}
+static void job_execute_secondary_held(ing_job_t *j) {
+  const db_stamp_t *const want = job_stamp(j);           /* the settings are for the record they were asked for: nothing is taken from them when the database changed or deleted the zone since */
+  if (want) {
+    if (!job_stamp_holds(j)) {
+      j->status = KDB_ST_UNCHANGED;                      /* (dropped; a record that still wants a body is asked for again: fetch_complete()) */
+      return;
+    }
+    j->sec = j->zkind == KDB_ZK_SECONDARY && db_store_handover_state(j->view_name, j->zone) != HOS_NONE;
+  } else if (!dbdir() && j->fetch_id && j->iv_valid) {   /* (without the store: the zone was deleted, or is another row's, since it was asked for) */
+    int64_t sid;
+    uint32_t sr;
+    if (!dbreg_zone_version(j->view_name, j->zone, &sid, &sr) || sid != j->iv_sid) {
+      j->status = KDB_ST_UNCHANGED;
+      return;
+    }
+  }
+  if (j->sec && !dbreg_lookup_entry(j->view_name, j->zone) && db_store_handover_state(j->view_name, j->zone) == HOS_KEPT) {
+    /* the server was started again in the middle of the change, and the restore job has not run yet (xr_one()): the copy of a transfer is restored below, as for any secondary; without one the zone is the primary
+     * it was, and the change is made from the start */
+    if (xfr_store_db_copy_state(j->view_name, j->zone) == XFR_COPY_TRANSFER) j->sec = false;
+    else if (!db_store_handover_undo(j->view_name, j->zone, -1)) {
+      sec_not_now(j, "the record of the zone cannot be written now; the change is made later");
+      return;
+    }
+  }
+  if (j->sec && !xfr_store_db_copy_clear(j->view_name, j->zone)) {
+    sec_not_now(j, "the copy of an earlier life of the zone as a secondary cannot be deleted from the store now; the zone, a primary until now, keeps serving as it was, and the change is made later");
+    return;
+  }
   zone_db_entry_t *entry = dbreg_lookup_entry(j->view_name, j->zone);
+#ifdef KARIDNS_UNIT_TEST
+  void (*lh)(zone_db_entry_t *) = atomic_load_explicit(&db_ingest_test_sec_look_hook, memory_order_acquire);
+  if (lh && entry) lh(entry);                             /* (a test deletes the zone here, as the reconcile thread may) */
+#endif
   zone_db_entry_t *prim = NULL;                           /* (round 3, EXTRA-1) the primary of the database that this secondary replaces, held while its data is copied */
   bool created = false, restored = false;
   uint64_t copied = 0;                                    /* (the publication order of the version of prim that was copied, handover_copy(); 0: none) */
@@ -1292,12 +1398,24 @@ static void job_execute_secondary(ing_job_t *j) {
     /* the zone was a primary, or a SLAVE became a CONSUMER (or back): a new entry replaces it */
     if (entry->source != ZONE_SRC_DB || !entry->is_secondary || !oc || oc->is_catalog != (j->zkind == KDB_ZK_CATALOG)) entry = NULL;
   }
-  if (!entry && j->zkind == KDB_ZK_SECONDARY && (prim = dbreg_pin_entry(j->view_name, j->zone)) != NULL &&
+  if (!entry && j->zkind == KDB_ZK_SECONDARY) {
+    for (int t = 0; !(prim = dbreg_pin_entry(j->view_name, j->zone)) && j->sec; t++) {      /* (taken out of memory again before it was held: once more) */
+      const int b = t < 3 ? db_store_bring(j->view_name, j->zone, j->sec_tries >= 3) : -1;
+      if (b == 0) break;
+      if (b < 0) {
+        sec_not_now(j, "the zone, a primary until now, cannot be brought into memory now; it keeps serving as it was, and the change is made later");
+        return;
+      }
+    }
+  }
+  if (prim &&
       (prim->source != ZONE_SRC_DB || prim->is_secondary || prim->is_catalog_member || prim->kind != ZONE_KIND_PRIMARY)) {
     xfr_entry_release(prim);                              /* (a catalog consumer gets no copy: its members would come from the primary's data, round 3 decision) */
     prim = NULL;
   }
   int tries = 0;
+  const int64_t ho_t0 = dns_mono_ms();
+  ho_note_t note = { 0 };
 again:
   if (!entry) {
     entry = new_db_entry(j->view_name, j->zone, j->shared, j->zkind);
@@ -1321,7 +1439,14 @@ again:
      * then and does nothing: M4 c) */
     zone_x_t *sx = zone_x_need(entry);
     if (sx) atomic_store_explicit(&sx->xfr_db_sid, j->source_id, memory_order_release);
-    if (created && prim) copied = handover_copy(entry, prim);     /* (round 3 EXTRA-1: the data of the primary, before a stored copy of an earlier life as a secondary) */
+    bool nomem = j->sec && created && !sx;                /* (no id of the zone: its copy could not be stored) */
+    if (created && prim && !nomem) copied = handover_copy(entry, prim, j->sec ? &nomem : NULL, &note);     /* (round 3 EXTRA-1: the data of the primary, before a stored copy of an earlier life as a secondary) */
+    if (nomem) {
+      free_zone_db_entry(entry);
+      if (prim) xfr_entry_release(prim);
+      sec_not_now(j, "out of memory for the data of the primary the zone was; it keeps serving as it was, and the change is made later");
+      return;
+    }
 #ifdef KARIDNS_UNIT_TEST
     if (copied) {
       void (*h)(zone_db_entry_t *) = atomic_load_explicit(&db_ingest_test_handover_hook, memory_order_acquire);
@@ -1331,8 +1456,29 @@ again:
     if (created && !copied && sx && xfr_store_active()) restored = xfr_store_db_restore(entry);
   }
   bool shadowed = false;
+  const bool claim = j->sec && created;
+  if (claim) {                                           /* (held for what follows the commit; nobody else has the entry yet) */
+    xfr_entry_hold(entry);
+    atomic_store_explicit(&entry->is_transferring, true, memory_order_release);
+  }
+  bool marked = false;                                   /* (this try marked the record: taken back when the commit does not work) */
+  const int gd = want ? db_store_commit_begin(j->view_name, j->zone, want) : DBC_OK;
+  const bool opened = gd == DBC_OK && (!want || db_store_handover_open(j->view_name, j->zone, &marked));
+  if (!opened) {
+    db_store_commit_end();
+    if (claim) xfr_entry_release(entry);
+    if (created) free_zone_db_entry(entry);              /* never registered */
+    if (prim) xfr_entry_release(prim);
+    if (gd == DBC_OK) sec_not_now(j, "the store cannot be written now; the zone, a primary until now, keeps serving as it was, and the change is made later");
+    else j->status = KDB_ST_UNCHANGED;
+    return;
+  }
   const int cr = copied ? dbreg_commit_handover(j->view_name, j->zone, entry, j->source_id, j->serial, j->digest, &shadowed, prim, copied)
                         : dbreg_commit(j->view_name, j->zone, entry, created, j->source_id, j->serial, j->digest, &shadowed);
+  if (cr != 0 && marked && !db_store_handover_undo(j->view_name, j->zone, want->np)) dbreg_keep_in_memory(j->view_name, j->zone);      /* (no query finds the record of the primary: its entry answers until the change is made) */
+  if (cr == 0 && want && j->zkind == KDB_ZK_CATALOG) (void)db_store_handover_done(j->view_name, j->zone);      /* (a consumer has no use for the data of the primary; a write that fails: the next refresh, or the entry of the change) */
+  if (want) db_store_commit_end();
+  if (claim && cr != 0) xfr_entry_release(entry);        /* (it is freed below) */
   if (cr == DBREG_COMMIT_BUSY && created) {
 #ifdef KARIDNS_UNIT_TEST
     atomic_fetch_add_explicit(&db_ingest_test_handover_busy, 1, memory_order_relaxed);
@@ -1342,13 +1488,14 @@ again:
     entry = NULL;
     copied = 0;
     restored = false;
-    if (++tries < HANDOVER_TRIES) {
+    if (++tries < HANDOVER_TRIES && dns_mono_ms() - ho_t0 < HANDOVER_MS) {
       usleep(2000);
       goto again;
     }
     /* (no verdict on the zone, as KEPT in job_execute(): the registry and the record are not told, the zone it replaces keeps serving; the loader sends it again: tag 7) */
     if (prim) xfr_entry_release(prim);
     j->again_err = EAGAIN;
+    j->sec_again = want != NULL;
     job_reject(j, "the zone it replaces is being changed (an UPDATE); the zone keeps serving as it was, and the loader sends it again");
     return;
   }
@@ -1358,17 +1505,32 @@ again:
     goto rejected;
   }
   if (prim) xfr_entry_release(prim);
-  if (copied) {                                          /* (P1-B: registered now, the copy is the secondary's: kept in the store when there is one; held while it is written) */
+  if (created) handover_say(j->view_name, j->zone, &note);
+  if (claim) {
+    if (copied) xfr_store_db_handover_claimed(entry);    /* (a write that fails is made again by the next refresh) */
+    atomic_store_explicit(&entry->is_transferring, false, memory_order_release);
+    xfr_entry_release(entry);
+  }
+  if ((j->sec && !claim) || (!j->sec && copied)) {       /* (newer settings of a zone whose copy is not stored yet; P1-B: registered now, the copy is the secondary's: kept in the store when there is one.  Held while it is written) */
     zone_db_entry_t *he = dbreg_pin_entry(j->view_name, j->zone);
     if (he == entry) xfr_store_db_handover(he);
     if (he) xfr_entry_release(he);
   }
+  if (restored) (void)db_store_handover_done(j->view_name, j->zone);      /* (the copy is in the store; with no copies at all, xfr_store_active(), the record keeps the image: it is the only stored data) */
   j->status = shadowed ? KDB_ST_SHADOWED : KDB_ST_APPLIED;
-  if (restored && j->zkind == KDB_ZK_CATALOG) consumer_members(entry, j->view_name);
+  if (restored && j->zkind == KDB_ZK_CATALOG) consumer_members(j->view_name, j->zone);
   return;
 rejected:
   if (prim) xfr_entry_release(prim);
+  if (j->oom) j->sec_again = want != NULL;
   (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, !j->oom);      /* (out of memory is no verdict: not marked) */
+}
+
+/* (the entry the zone has is held: the reconcile thread may delete the zone meanwhile, and its settings are changed here) */
+static void job_execute_secondary(ing_job_t *j) {
+  zone_db_entry_t *const held = dbreg_pin_entry(j->view_name, j->zone);
+  job_execute_secondary_held(j);
+  if (held) xfr_entry_release(held);
 }
 
 /* 0.7 M3: the zone images that came (store.fill.*, karictl store): validated, their octets and the time of the validation, the ones that were refused, and what became of the others: put in the
@@ -1377,6 +1539,8 @@ static _Atomic uint64_t g_fill_images, g_fill_image_bytes, g_fill_validate_ns, g
 
 /* ZONE_END work, on the stream thread (ingest-threads 1) or a builder: check the image, put it in the store alone or publish it
  * into the entry, enter the zone in the registry.  Sets j->status / j->reason; the reply is the caller's. */
+static void again_note(const ing_job_t *j, uint32_t serial, int cr);
+static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held);
 static void job_execute(ing_job_t *j) {
   if (j->skip) {                                         /* status and reason were set at ZONE_BEGIN */
     /* (a zone nobody asked for, or a fetch that was refused, is not a rejection of the zone: its last good version, if any, keeps serving) */
@@ -1426,6 +1590,13 @@ static void job_execute(ing_job_t *j) {
     job_execute_secondary(j);
     return;
   }
+  zone_db_entry_t *held = NULL;                          /* (the reconcile thread may delete the zone while its new version is made and installed) */
+  job_execute_primary(j, &held);
+  if (held) xfr_entry_release(held);
+}
+
+/* the body of a primary.  *held: the entry the zone has, with a reference that the caller gives back */
+static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held) {
   if (j->failed) {                                       /* j->reason says why */
     j->status = KDB_ST_REJECTED;
     goto rejected;
@@ -1447,11 +1618,10 @@ static void job_execute(ing_job_t *j) {
    * out of memory, and this is the data of it).  A directory that did not change since the request takes what the fetch brings: it may be newer than the directory
    * (the loader has not announced it yet), and dropping it would repeat the request until the loader does.  The jobs of one zone do not run at the same time
    * (name_in_flight()), so the check and the install see the same registry. */
-  if (j->fetch_id && j->iv_st_valid && dbdir()) {
+  if (job_stamp(j)) {
     /* 0.7 WP7b: the body is the version the record asked for when the request was made.  A record that has another stamp now (the database changed again: that body is asked for
      * on its own) or none (the zone was deleted meanwhile: it must not come back) takes nothing from this one. */
-    db_stamp_t now;
-    if (!db_store_zone_stamp(j->view_name, j->zone, &now, NULL) || now.gen != j->iv_st_gen || now.time != j->iv_st_time) {
+    if (!job_stamp_holds(j)) {
       j->status = KDB_ST_UNCHANGED;
       job_drop_image(j);
       return;
@@ -1460,7 +1630,7 @@ static void job_execute(ing_job_t *j) {
      * signed.  It does not replace a signed version that is here (the image, or the version in memory): the record is held as a CHANGES entry with KDB_EF_HOLD holds it, and the body is
      * dropped.  Without a signed version here it is installed, as a held version is read then (availability first).  A loader that sets the flag wrongly only keeps an older version. */
     const bool forced = db_store_fetch_forced_take(j->view_name, j->zone);      /* (a forced reload: the operator's version, as it is; the mark goes with this body either way) */
-    if ((j->zflags & KDB_ZF_SIGNER_WAIT) && !forced && db_store_fetch_hold(j->view_name, j->zone, &now)) {
+    if ((j->zflags & KDB_ZF_SIGNER_WAIT) && !forced && db_store_fetch_hold(j->view_name, j->zone, &j->iv_st)) {
       j->status = KDB_ST_UNCHANGED;
       j->sig_held = true;
       job_drop_image(j);
@@ -1510,9 +1680,8 @@ static void job_execute(ing_job_t *j) {
       job_reject(j, lg == -2 ? "out of memory checking the limits of the zone" : "the zone is over a limit of the configuration (see the log)");
       goto rejected;
     }
-    db_stamp_t swant = { j->iv_st_gen, j->iv_st_time };
     db_store_commit_stage_img(j->view_name, j->zone, (const zone_image_t *)(const void *)j->img, j->source_id, j->serial, j->digest, j->shared);      /* (the image is written before the records lock, not inside it) */
-    const int sgd = db_store_commit_begin(j->view_name, j->zone, j->iv_st_valid ? &swant : NULL);
+    const int sgd = db_store_commit_begin(j->view_name, j->zone, job_stamp(j));
     int so = DBREG_STORE_ENTRY;
     if (sgd == DBC_OK) db_store_signer_commit(j->view_name, j->zone);      /* (signer-wait: a held version that nothing signed here kept is served as it is, and said so) */
     if (sgd == DBC_OK) so = dbreg_commit_store_only(j->view_name, j->zone, (const zone_image_t *)(const void *)j->img, j->source_id, j->serial, j->digest, j->shared);
@@ -1529,7 +1698,11 @@ static void job_execute(ing_job_t *j) {
       return;
     }
   }
-  zone_db_entry_t *entry = dbreg_lookup_entry_busy(j->view_name, j->zone);
+  zone_db_entry_t *entry = *held = dbreg_lookup_entry_busy(j->view_name, j->zone);
+#ifdef KARIDNS_UNIT_TEST
+  void (*lh)(zone_db_entry_t *) = atomic_load_explicit(&db_ingest_test_sec_look_hook, memory_order_acquire);
+  if (lh && entry) lh(entry);                             /* (a test deletes the zone here, as the reconcile thread may) */
+#endif
   bool created = false;
   if (entry && entry->is_secondary) entry = NULL;          /* B7b: the zone was a SLAVE / CONSUMER; a new primary entry replaces it */
   if (entry && j->fetch_id && dbdir() && db_store_signer_keeps(j->view_name, j->zone)) {
@@ -1587,9 +1760,8 @@ static void job_execute(ing_job_t *j) {
    * this builder) or deleted it since.  The version that dbreg_commit() puts in the store gets the record's stamp, so the check is made again at the commit, as one step with the writers of the stamp
    * (db_store_commit_begin()): a body for another stamp is not put under the newer one (the record is wanted and the scan asks for it again, fetch_complete()), and a zone that is gone does not come
    * back.  A zone that is in memory was updated in place already: it is registered (it serves what it has until the body for the new stamp comes) but the store takes no version from it. */
-  db_stamp_t want = { j->iv_st_gen, j->iv_st_time };
   if (dbdir()) db_store_commit_stage_entry(j->view_name, j->zone, entry, j->source_id, serial_now, j->digest);      /* (the image is written before the records lock, not inside it) */
-  const int gd = db_store_commit_begin(j->view_name, j->zone, j->fetch_id && j->iv_st_valid && dbdir() ? &want : NULL);
+  const int gd = db_store_commit_begin(j->view_name, j->zone, job_stamp(j));
   if (gd == DBC_GONE || (gd == DBC_STALE && created)) {
     db_store_commit_end();
     if (created) free_zone_db_entry(entry);                    /* never registered or published into a snapshot */
@@ -1601,6 +1773,8 @@ static void job_execute(ing_job_t *j) {
   if (gd == DBC_OK && j->fetch_id && dbdir()) db_store_signer_commit(j->view_name, j->zone);      /* (signer-wait: a held version that nothing signed here kept is served as it is, and said so) */
   if (j->fetch_id && !dbdir() && dbreg_signer_unsigned_take(j->view_name, j->zone)) db_signer_unsigned_note(j->view_name, j->zone);      /* (0.7, the same without the store: ZONE_HOLD) */
   const int cr = dbreg_commit(j->view_name, j->zone, entry, created, j->source_id, serial_now, j->digest, &shadowed);
+  if (gd == DBC_OK && (cr == 0 || cr == -1)) again_note(j, serial_now, cr);      /* (a version the store did not take is written again) */
+  if (cr == 0 && created && j->fill && j->fetch_id && dbdir() && dbreg_commit_put_err() != 0) dbreg_bg_loaded(j->view_name, j->zone);      /* (a body of the fill that is in memory only because the store did not take it: nobody waits for it, it goes before the zones that queries use) */
   db_store_commit_end();
   if (cr == DBREG_COMMIT_KEPT) {
     /* (round 3 review L2, rcu-log#2) no verdict on the version and no lack of memory: the zone serves the version of its record, and the version is asked for again (a transient failure of the
@@ -1610,6 +1784,7 @@ static void job_execute(ing_job_t *j) {
     if (created) free_zone_db_entry(entry);
     if (j->fetch_id) {
       j->status = KDB_ST_UNCHANGED;
+      if (dbreg_commit_put_err() == -ENOSPC && !db_store_full()) j->sec_again = true;      /* (no room now, and nothing tells when there is: asked for again after a pause) */
       snprintf(j->reason, sizeof(j->reason), "%s", "the zone store could not take the version; the zone keeps serving the version it has, and the version is asked for again");
     } else {
       job_reject(j, "the zone store could not take the version; the zone keeps serving the version it has, and the loader sends it again");
@@ -1635,8 +1810,7 @@ rejected:
   {
     /* A fetched body that was refused marks the store's record (STORE_F_REJECTED_NEW: this version is not asked for again) only when the record still has the stamp the body was asked for: the database may have
      * changed the zone since, and then the newer version is not the one that was refused.  The check and the mark are one step with the writers of the stamp, as at a commit. */
-    db_stamp_t want = { j->iv_st_gen, j->iv_st_time };
-    const int gd = db_store_commit_begin(j->view_name, j->zone, j->fetch_id && j->iv_st_valid && dbdir() ? &want : NULL);
+    const int gd = db_store_commit_begin(j->view_name, j->zone, job_stamp(j));
     (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, gd == DBC_OK && !j->oom);      /* (out of memory is no verdict: not marked, asked for again) */
     db_store_commit_end();
   }
@@ -1714,6 +1888,7 @@ static void fetch_job_finish(ing_t *g, ing_job_t *j);
 static void warm_add(ing_t *g, const char *view, const char *zone);
 static void warm_add_ex(ing_t *g, const char *view, const char *zone, bool hot, bool fresh);
 static void fetch_issue(ing_t *g);
+static void later_release(ing_t *g, const char *view);
 
 /* the answer of a finished job; the job is freed */
 static void job_finish(ing_t *g, ing_job_t *j) {
@@ -1885,7 +2060,7 @@ static uint32_t fill_limit_of(uint64_t p, bool sat, uint32_t conc, uint32_t fmax
  * the times the limit went below its maximum. */
 typedef struct {
   uint32_t wait;    /* requests of queries the ingest thread holds and cannot hand on yet: the wait queue and the lookups (nwq + nlq) */
-  uint32_t fly;     /* fetches in flight at the loader that are not the fill's (nfreq - nbulk) */
+  uint32_t fly;     /* fetches in flight at the loader that are not the fill's, nor late (fetch_fg()) */
   uint32_t att;     /* attach requests that wait for a store thread (park_fg_attach()) */
   bool behind;      /* the store threads are behind on some attach ring (att_ring_behind() of dns_park.c) */
   bool ck;          /* a checkpoint of the store runs (db_store_ck_running()) */
@@ -1893,9 +2068,14 @@ typedef struct {
 #define FGP_ATT_CACHE_NS 1000000ll   /* the attach part is read at most once a millisecond: fill_limit() runs at every bulk_take(), up to thousands of times a second */
 static _Atomic uint64_t g_fgp_pub;    /* the last pressure, for the status and the tests only (no control reads it): wait, fly, att (16 bits each, saturating), behind << 48, ck << 49, the hold << 50 */
 static uint16_t fgp_u16(uint32_t v) { return v > 0xFFFFu ? 0xFFFFu : (uint16_t)v; }
+/* the fetches at the loader that are neither the fill's nor late: what the queries, the warm-up and the transfers wait for */
+static uint32_t fetch_fg(const ing_t *g) {
+  const uint32_t not_fg = g->nbulk + g->nqlate;
+  return g->nfreq > not_fg ? g->nfreq - not_fg : 0;
+}
 static void fgp_read(ing_t *g, fgp_t *o) {
   o->wait = g->nwq + g->nlq;
-  o->fly = g->nfreq > g->nbulk ? g->nfreq - g->nbulk : 0;
+  o->fly = fetch_fg(g);
   const int64_t now = dns_mono_ns();
   if (g->fgp_at_ns == 0 || now - g->fgp_at_ns >= FGP_ATT_CACHE_NS) {
     park_fg_attach(&g->fgp_att, &g->fgp_behind);
@@ -2016,6 +2196,8 @@ static void dd_counts(uint64_t c[3]) {
   c[1] = park_cnt_get(PARK_CNT_LK_FAILED);
   c[2] = park_cnt_get(PARK_CNT_ZONE_TIMEOUT) + park_cnt_get(PARK_CNT_LK_TIMEOUT);
 }
+static bool dbv_any_away(const ing_t *g, int64_t *at);
+static bool dbv_any_quiet(const ing_t *g);
 static void dd_tick(ing_t *g, int64_t now) {
   if (g->fetch_fd < 0) g->dd_nolink = true;
   if (g->dd_start == 0) {
@@ -2047,21 +2229,22 @@ static void dd_tick(ing_t *g, int64_t now) {
   }
   /* 0.7 first-fill latency: the fill waits while queries take the loader (queries first, fq_pick()); a window in which the fill has work and no body of it came is a stall: counted, and said
    * once a window; the fill goes on by itself when the queries leave the loader a worker, which a NOTICE says */
+  const bool waits = g->bg_retry_ms > now && dbv_any_quiet(g);      /* (the scan found only zones of a view that is silent and not away: neither the queries nor a read that failed hold the fill) */
   if (g->bg_on && g->fetch_fd >= 0 && g->fs_done == 0) {
     /* (review #279, 4, A) not the queries' doing when reads of the database failed in the window (the fill's own, or any): counted and said apart.  Only real read errors count: bodies
-     * that expired (the loader did not answer in time) or were answered busy are the loader being behind, which is what a flood of queries does (with the 30 s time-out of a fetch a window
+     * that expired (the loader did not answer in time) or were answered busy are the loader being behind, which is what a flood of queries does (with the time-out of a fetch a window
      * without progress nearly always has some), so they leave the window a stall of the queries */
-    const bool failing = g->fs_fail > 0 || g->dd_fail > 0;
+    const bool failing = g->fs_fail > 0 || g->dd_fail > 0 || dbv_any_away(g, NULL);      /* (... or a view waits for its database, and is asked for once in a while only) */
     if (failing) {
       atomic_fetch_add_explicit(&g_fill_failed_windows, 1, memory_order_relaxed);
       syslog(LOG_WARNING, "[DB] the fill of the store made no progress in the last %lld s: reads of the database failed (%u bodies of the fill, %u reads in all; %u requests were not answered in time); a failed round is made again (store.ingest.fill_failed_windows)",
              secs, g->fs_fail, g->dd_fail, g->dd_tmo);
-    } else {
+    } else if (!waits) {
       atomic_fetch_add_explicit(&g_fill_stalls, 1, memory_order_relaxed);
       syslog(LOG_WARNING, "[DB] the fill of the store made no progress in the last %lld s: the queries take the loader first (%u fetches of queries and %u lookups waiting, %u in flight); it goes on when they leave it room (store.ingest.fill_stalled_windows)",
              secs, g->nwq, g->nlq, g->nfreq);
     }
-    g->fs_reported = true;
+    if (failing || !waits) g->fs_reported = true;
   } else if (g->fs_reported && g->fs_done > 0) {
     syslog(LOG_NOTICE, "[DB] the fill of the store goes on (%u bodies in the last %lld s)", g->fs_done, secs);
     g->fs_reported = false;
@@ -2084,8 +2267,25 @@ static uint32_t queue_cap(const _Atomic uint32_t *hook, uint32_t max) {
 /* 0.7: the scan of the wanted bodies (bg_on of the ingest thread, published) and the times it ended idle */
 static _Atomic bool g_scan_on;
 static _Atomic uint64_t g_scan_idle;
+/* when the scan first found nothing but zones of views whose database cannot be read (the probes between do not end that); 0: it does not */
+static _Atomic int64_t g_fill_away_ms;
+#ifdef KARIDNS_UNIT_TEST
+_Atomic int64_t db_ingest_test_fill_away_ms;
+#define FILL_AWAY_MS() (atomic_load_explicit(&db_ingest_test_fill_away_ms, memory_order_relaxed) > 0 ? atomic_load_explicit(&db_ingest_test_fill_away_ms, memory_order_relaxed) : 60000)
+#else
+#define FILL_AWAY_MS() 60000
+#endif
+static void fill_away_set(bool away) {
+  if (!away) atomic_store_explicit(&g_fill_away_ms, 0, memory_order_relaxed);
+  else if (atomic_load_explicit(&g_fill_away_ms, memory_order_relaxed) == 0) atomic_store_explicit(&g_fill_away_ms, dns_mono_ms(), memory_order_relaxed);
+}
+bool db_ingest_fill_away(void) {
+  const int64_t t = atomic_load_explicit(&g_fill_away_ms, memory_order_relaxed);
+  return t != 0 && dns_mono_ms() - t >= FILL_AWAY_MS();
+}
 static void scan_set(ing_t *g, bool on) {
   g->bg_on = on;
+  if (!on) fill_away_set(false);
   if (!on) fill_thr_end(g);                                  /* (no fill, no hold of it) */
   atomic_store_explicit(&g_scan_on, on, memory_order_release);
 }
@@ -2462,9 +2662,14 @@ static void on_hello(ing_t *g, const kdb_msg_t *m) {
   as_reset();
   g->hello_done = true;
   g->loader_feat = h->features;
+  if (dbdir() && !(h->features & KDB_FEAT_STORE))      /* (karidns-dbloader of every version that this Backend takes has both: KDB_FEAT_IMAGE came after it) */
+    syslog(LOG_WARNING, "[DB] the loader does not speak the store protocol and the zone store is on: this is not supported (zones that change between primary and secondary may answer with old data after a restart); "
+                        "use the karidns-dbloader of this version");
   if (!(h->features & KDB_FEAT_STORE)) db_store_bulk_early_cancel();      /* (0.7 first-fill latency: a loader without the store protocol makes no pass: the unlogged fill begun at the start is ended, on disk) */
   scan_set(g, false);
   send_config(g, "handshake");
+  g->rel_gen = g->view_gen;                              /* (a new loader has no other) */
+  g->rel_ms = 0;
   atomic_store_explicit(&g_lookup_on, g->stream_fd >= 0 && g->store_proto && (h->features & KDB_FEAT_LOOKUP) != 0, memory_order_release);      /* (send_config() may have dropped the stream) */
   atomic_store_explicit(&g_lookup_hold, g->store_proto && (h->features & KDB_FEAT_LOOKUP) != 0, memory_order_release);       /* (a loader that does not look up ends the hold: the queries are refused as before) */
   g->debug_sent = -1;                                  /* 0.7 M2: a new loader learns the level in force after its CONFIG */
@@ -2475,6 +2680,7 @@ static void on_hello(ing_t *g, const kdb_msg_t *m) {
   if (g->store_proto) db_recon_held_carry();
   else (void)dbreg_signer_carry(false);
   if (g->store_proto) {                                /* 0.7 WP7b: the records the store holds that have no body (an interrupted fill, a changed zone, a secondary zone: they are heap zones) are fetched once now (not one held for the signer, above) */
+    later_release(g, NULL);
     scan_set(g, true);
     g->bg_zid = 0;
     g->bg_again = false;
@@ -2631,11 +2837,20 @@ static const char *kind_name(int k) {
   return k >= 0 && k < 5 ? n[k] : "?";
 }
 
+/* A batch made with the newest CONFIG: the loader takes a new one when the load in hand is over, and its fetch workers with it; until then they refuse a zone for a limit that was raised.  Such a zone is held (the scan that
+ * the new configuration started has passed it), and is asked for once more now.  (After a change that matters to a load the loader compares its sources and sends a batch, an empty one too.) */
+static void loader_config_taken(ing_t *g, uint64_t gen) {
+  if (gen == 0 || gen != g->view_gen || gen == g->rel_gen) return;
+  g->rel_gen = gen;
+  g->rel_ms = dns_mono_ms();
+  if (g->store_proto) later_release(g, NULL);
+}
 static void on_batch_begin(ing_t *g, const kdb_msg_t *m) {
   drain_all(g);
   g->in_batch = true;
   g->batch_id = m->u.batch_begin.batch_id;
   batch_table_begin(g, m->u.batch_begin.cfg_generation);
+  loader_config_taken(g, m->u.batch_begin.cfg_generation);
   g->batch_kind = m->u.batch_begin.kind;
   g->b_applied = g->b_rejected = g->b_shadowed = g->b_deleted = g->b_failed = g->b_unchanged = 0;
   g->b_store_err = 0;
@@ -2899,7 +3114,7 @@ static void on_zone_failed(ing_t *g, const kdb_msg_t *m) {
   if (vname[0]) {
     /* a zone of the same name in flight must be finished first (it would race on the record) */
     drain_name(g, vname, zf->name);
-    (void)dbreg_reject(vname, zf->name, zf->source_id, reason);
+    (void)dbreg_reject_ex(vname, zf->name, zf->source_id, reason, !zf->not_read || !dbdir());      /* (the database could not be read: no verdict, the record of the store is not marked) */
   }
   if (g->cur_req >= 0 && vname[0] && strcasecmp(g->reqs[g->cur_req].view_name, vname) == 0 && domain_names_match_ci(g->reqs[g->cur_req].zone, zf->name)) {
     g->req_outcome = ROUT_FAILED;
@@ -2988,6 +3203,7 @@ static void on_batch_end(ing_t *g, const kdb_msg_t *m) {
   const kdb_batch_end_t *b = &m->u.batch_end;
   sync_all(g);
   const int sr = db_store_batch_end();                   /* 0.7 store S2: what the batch wrote to the store is made durable (after sync_all(): the reconcile thread's records are in it) */
+  if (db_recon_noroom_take()) g->b_store_err = ENOSPC;   /* (an entry could not be recorded: without this the loader went past it, and a new zone or a change was not seen before a restart) */
   if (sr < 0) g->b_store_err = -sr;                     /* (else what a zone of the batch set: job_finish(), round 3) */
   if (sr < 0 && !(g->loader_feat & KDB_FEAT_BATCH_STATUS))
     syslog(LOG_ERR, "[DB] batch %llu: the store could not record it (%s) and the loader cannot be told (it does not read BATCH_RESULT tag 7): it is read again only after a restart",
@@ -3115,6 +3331,625 @@ static void bulk_kick(ing_t *g) {
     g->bg_idle_logged = false;
   } else {
     g->bg_again = true;
+    g->bg_retry_ms = 0;                                  /* (a change ends the pause of a round with failures: it is not asked for seconds later) */
+  }
+}
+#ifdef KARIDNS_UNIT_TEST
+/* tests: a change comes in the pause of a round with failures (an ing_t of its own); the milliseconds of the pause that are left */
+int64_t db_ingest_test_kick_pause(void) {
+  static ing_t t;
+  memset(&t, 0, sizeof(t));
+  t.store_proto = true;
+  t.bg_on = true;
+  t.bg_retry_ms = dns_mono_ms() + 5000;
+  bulk_kick(&t);
+  return t.bg_retry_ms ? t.bg_retry_ms - dns_mono_ms() : 0;
+}
+#endif
+
+/* ---- a database that cannot be read ----
+ * A read that failed for the database (it is away, locked, restarted: ZONE_FAILED tag 6) says nothing of the zone: nothing is marked, and the zone is asked for again at its time, like one the loader was too busy
+ * for (the list below).  After such answers for ING_DBV_BAD different zones in a row the view is away (a few zones that can never be read are not the database, however often they are asked for; the lookups of names count as one zone, as many names may be of one): one WARNING; the scan passes its records (db_recon_scan_pause(): a mass change or a first fill does
+ * not fail through every zone, again and again) and does not end, and the zones of the list are not due at times of their own.  One zone of the view is asked for after 1, 2, 4 ... 60 seconds, the probe: one that
+ * the scan finds (a zone that failed is on the list and the scan passes it, so each probe is another zone), else, when the scan is off or finds none, the one of the list that has waited longest.  An answer that
+ * the loader read (a body, a lookup's answer, a verdict) ends it (one that gets no answer in time is no such answer: a view is away for that only after a longer silence, dbv_late()): one NOTICE, the scan goes on at once and the zones of the list are due.  The other views are not touched.  The requests of queries are made as
+ * ever, and their answers count too. */
+#define ING_DBV_BAD 8
+#define ING_DBV_SCAN_MS 5000         /* a view to be tried: the list gives the zone when the scan has found none for so long (it is held, or the store is large) */
+enum { DBV_OK = 0, DBV_AWAY /* until next_ms */, DBV_TRY /* the next zone that the scan or the list gives is the probe */, DBV_PROBE /* it is out */ };
+struct ing_dbv {
+  char view[KARIDNS_VIEW_NAME_MAX];
+  uint8_t st, tries;
+  bool said;                                             /* the WARNING was written, and not the NOTICE */
+  bool quiet;                                            /* DBV_OK: nothing came for the view for ING_DBV_SILENT while its requests were out, and the loader answers for others: the scan and the list ask for no more of its zones (dbv_quiet()) */
+  bool none;                                             /* DBV_TRY: the scan went through the store and found no zone of the view */
+  uint32_t bad;                                          /* zones whose reads failed in a row, up to ING_DBV_BAD: bz[] has the hashes of their names (the lookups: 0) */
+  uint32_t bz[ING_DBV_BAD];
+  int64_t next_ms, since_ms;
+  int64_t ans_ms;                                        /* when the loader last read the database of the view for a request, or sent data of a body (or everything was tried again, later_release()) */
+  int64_t sil_ms, sil_last;                              /* the silence (dbv_late()): since when, and when a request was last found late in it; 0: none */
+};
+static struct ing_dbv *dbv_get(ing_t *g, const char *view, bool make) {
+  for (uint32_t i = 0; i < g->ndbv; i++)
+    if (strcasecmp(g->dbv[i].view, view) == 0) return &g->dbv[i];
+  if (!make) return NULL;
+  struct ing_dbv *n = realloc(g->dbv, (g->ndbv + 1) * sizeof(*n));      /* (one for a view of the configuration: a few) */
+  if (!n) return NULL;
+  g->dbv = n;
+  struct ing_dbv *const v = &n[g->ndbv++];
+  memset(v, 0, sizeof(*v));
+  snprintf(v->view, sizeof(v->view), "%s", view);
+  return v;
+}
+static void dbv_probe_take(ing_t *g, const char *view);
+
+/* ---- a primary that is to become a secondary and could not now (sec_not_now()), and a request that failed with no verdict on the zone (busy, no answer in time) when no scan is on that would make its round again: asked for again after 1, 2, 4 ... 60 seconds.  The scan passes the zone over meanwhile (db_recon_hold()) ---- */
+enum { SECR_NONE = 0, SECR_LATER, SECR_REFUSED /* not before the zone, the configuration or the loader changes */ };
+#define ING_LATER_MAX 4096
+#define ING_LATER_MS 1000
+#define ING_LATER_MAX_MS 60000
+struct ing_later {
+  char view[sizeof(((park_fetch_req_t *)0)->view)], zone[sizeof(((park_fetch_req_t *)0)->zone)];
+  int64_t sid, at_ms;
+  uint32_t zid;
+  uint8_t tries;
+};
+static int view_db_index(const ing_t *g, const char *name);
+static ing_freq_t *fetch_find_zone(ing_t *g, uint16_t view, const char *zone, uint8_t mode);
+static struct ing_later g_lt_cur;                        /* (the ingest thread's) */
+/* the pause before try number tries + 1 of what failed: 1, 2, 4 ... 60 seconds (this list, and the writes that are made again: again_run()) */
+static int64_t ing_backoff(unsigned tries) { return tries >= 6 ? ING_LATER_MAX_MS : (int64_t)ING_LATER_MS << tries; }
+#ifdef KARIDNS_UNIT_TEST
+_Atomic uint32_t db_ingest_test_later_max;               /* tests: the zones the list has places for (0: ING_LATER_MAX) */
+#endif
+static bool later_push(ing_t *g, const struct ing_later *it) {
+  for (uint32_t k = 0; k < g->lt_n; k++)
+    if (g->lt[k].zid == it->zid) {
+      g->lt[k] = *it;
+      if (it->at_ms < g->lt_due) g->lt_due = it->at_ms;
+      return true;
+    }
+#ifdef KARIDNS_UNIT_TEST
+  const uint32_t tm = atomic_load_explicit(&db_ingest_test_later_max, memory_order_relaxed);
+  if (tm != 0 && g->lt_n >= tm) return false;
+#endif
+  if (g->lt_n == g->lt_cap) {
+    const uint32_t nc = g->lt_cap ? g->lt_cap * 2 : 16;
+    struct ing_later *n = g->lt_cap >= ING_LATER_MAX ? NULL : realloc(g->lt, nc * sizeof(*n));
+    if (!n) return false;
+    g->lt = n;
+    g->lt_cap = nc;
+  }
+  if (g->lt_n == 0 || it->at_ms < g->lt_due) g->lt_due = it->at_ms;
+  g->lt[g->lt_n++] = *it;
+  return true;
+}
+static void later_put(ing_t *g, const ing_freq_t *r, uint32_t zid) {
+  struct ing_later it;
+  memset(&it, 0, sizeof(it));
+  snprintf(it.view, sizeof(it.view), "%s", r->view_name);
+  snprintf(it.zone, sizeof(it.zone), "%s", r->zone);
+  it.sid = r->sid;
+  it.zid = zid;
+  it.tries = r->sec_tries < 255 ? (uint8_t)(r->sec_tries + 1) : 255;
+  it.at_ms = dns_mono_ms() + ing_backoff(r->sec_tries);
+  if (zid != STORE_NONE && later_push(g, &it)) return;
+  db_recon_unhold(zid);                                  /* (no place: the scan finds it, at the longest pause) */
+  db_recon_scan_retry(zid);
+  if (g->lt_over_ms == 0) g->lt_over_ms = dns_mono_ms() + ING_LATER_MAX_MS;
+}
+/* milliseconds to the next one, 0: now; -1: none, or none is asked for now (no loader; a full store and only zones whose body needs room: the room that comes back wakes this thread, bulk_take()) */
+static int64_t later_wait(const ing_t *g) {
+  if ((g->lt_n == 0 && g->lt_over_ms == 0) || g->fetch_fd < 0 || !g->store_proto) return -1;
+  int64_t at = g->lt_n > 0 ? g->lt_due : g->lt_over_ms;
+  if (g->lt_over_ms && g->lt_over_ms < at) at = g->lt_over_ms;
+  if (at == INT64_MAX) return -1;
+  const int64_t d = at - dns_mono_ms();
+  return d > 0 ? d : 0;
+}
+static bool later_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, int64_t *sid) {
+  const int64_t now = dns_mono_ms();
+  if (g->fetch_fd < 0 || !g->store_proto || !dbdir()) return false;
+  if (g->lt_over_ms && now >= g->lt_over_ms) {
+    g->lt_over_ms = 0;
+    bulk_kick(g);
+  }
+  if (g->lt_n == 0 || g->lt_due > now) return false;
+  const bool full = db_store_full();
+  int64_t next = INT64_MAX;                              /* (of those that stay) */
+  uint32_t pick = UINT32_MAX;
+  for (uint32_t k = 0; k < g->lt_n;) {
+    int64_t at = g->lt[k].at_ms;
+    if (at <= now) {
+      const int vi = view_db_index(g, g->lt[k].view);
+      if (vi < 0 || !db_recon_held(g->lt[k].zid)) {      /* (the zone changed: the scan asks for it; or the view left) */
+        g->lt[k] = g->lt[--g->lt_n];
+        continue;
+      }
+      if (full && !db_store_full_takes(g->lt[k].view, g->lt[k].zone)) {      /* (its body needs room: not looked at again before there is some) */
+        g->lt_full = true;
+        k++;
+        continue;
+      }
+      const struct ing_dbv *const v = dbv_get(g, g->lt[k].view, false);
+      const int vst = v ? v->st : DBV_OK;
+      if (vst == DBV_AWAY) at = v->next_ms;              /* (the database of its view cannot be read: one zone is tried at that time, none at its own) */
+      else if (vst == DBV_PROBE) at = now + ING_LATER_MAX_MS;      /* (the end of the probe sets the time) */
+      else if (v && v->quiet) at = now + ING_LATER_MS;   /* (looked at again: its end may be that nothing is out) */
+      else if (vst == DBV_TRY && g->bg_on && !v->none && now < v->next_ms + ING_DBV_SCAN_MS) at = v->next_ms + ING_DBV_SCAN_MS;      /* (the scan's zones first: dbv_scan_none()) */
+      else if (fetch_find_zone(g, (uint16_t)vi, g->lt[k].zone, KDB_FETCH_FULL)) at = g->lt[k].at_ms = now + ING_LATER_MS;      /* (a query asked for it: that answer may be the end of it) */
+      else if (vst == DBV_OK) {
+        pick = k;
+        break;
+      } else {                                           /* (the probe: the one that waits longest, so that a zone that cannot be read by itself does not keep the view away) */
+        if (pick == UINT32_MAX || at < g->lt[pick].at_ms) pick = k;
+        k++;
+        continue;
+      }
+    }
+    if (at < next) next = at;
+    k++;
+  }
+  if (pick == UINT32_MAX) {
+    g->lt_due = next;
+    return false;
+  }
+  g_lt_cur = g->lt[pick];
+  g->lt[pick] = g->lt[--g->lt_n];
+  g->lt_has = true;
+  memset(q, 0, sizeof(*q));
+  q->worker = -1;
+  memcpy(q->view, g_lt_cur.view, sizeof(q->view));
+  memcpy(q->zone, g_lt_cur.zone, sizeof(q->zone));
+  q->prio = KDB_FETCH_PRIO_BACKGROUND;
+  q->mode = KDB_FETCH_FULL;
+  *zid = g_lt_cur.zid;
+  *sid = g_lt_cur.sid;
+  dbv_probe_take(g, q->view);
+  return true;                                           /* (lt_due stays: others may be due) */
+}
+/* is a zone of the view on its way? */
+static bool dbv_out(const ing_t *g, const char *view) {
+  if (g->nfreq == 0) return false;
+  for (uint32_t i = 0; i < ING_FETCH_MAX; i++)
+    if (g->freq[i].active && g->freq[i].mode == KDB_FETCH_FULL && strcasecmp(g->freq[i].view_name, view) == 0) return true;
+  return false;
+}
+/* does the scan wait for the database of a view?  *at: the first time there is something to do.  Also for a view that is to be tried and of which the scan found no zone, as they are out all of them, late (a small view):
+ * a request that ends without an answer puts its zone on the list, which gives the probe, and an answer ends it all; with nothing out there is nothing to wait for */
+static bool dbv_any_away(const ing_t *g, int64_t *at) {
+  bool any = false;
+  int64_t t = INT64_MAX;
+  for (uint32_t i = 0; i < g->ndbv; i++) {
+    if (g->dbv[i].st != DBV_AWAY && g->dbv[i].st != DBV_PROBE && !(g->dbv[i].st == DBV_TRY && g->dbv[i].none && dbv_out(g, g->dbv[i].view))) continue;
+    any = true;
+    if (g->dbv[i].st == DBV_AWAY && g->dbv[i].next_ms < t) t = g->dbv[i].next_ms;
+  }
+  if (at) *at = t != INT64_MAX ? t : dns_mono_ms() + ING_LATER_MAX_MS;      /* (a probe alone: its end, dbv_note(), sets the time) */
+  return any;
+}
+/* a view that is silent while the loader answers for others (dbv_late()): more requests for it would fill the table with late ones, up to ING_LATE_ROOM of its end, for as long as ING_DBV_ALONE lasts.  It is not away: the
+ * requests that are out are waited for, no line is written.  It ends with whatever comes for the view, and when none of its requests is out any more (dbv_tick()): the scan goes back to
+ * where it was when it began to pass the zones of the view, and it does not end before */
+static void dbv_quiet(ing_t *g, struct ing_dbv *v, bool on) {
+  if (v->quiet == on) return;
+  if (on && !dbv_any_quiet(g)) g->quiet_zid = g->bg_zid;
+  v->quiet = on;
+  db_recon_scan_pause(v->view, on);
+  if (on) return;
+  g->lt_due = dns_mono_ms();
+  if (!g->bg_on) return;
+  if (g->quiet_zid < g->bg_zid) g->bg_zid = g->quiet_zid;      /* (back to the first zone that was passed; what is stored or on its way since is passed quickly) */
+  g->bg_retry_ms = 0;
+}
+static bool dbv_any_quiet(const ing_t *g) {
+  for (uint32_t i = 0; i < g->ndbv; i++)
+    if (g->dbv[i].quiet) return true;
+  return false;
+}
+static void dbv_away(ing_t *g, struct ing_dbv *v, bool silent, const char *why) {
+  v->st = DBV_AWAY;
+  v->quiet = false;                                      /* (the scan passes its zones still) */
+  v->next_ms = dns_mono_ms() + ing_backoff(v->tries);
+  if (v->tries < 255) v->tries++;
+  if (g->bg_retry_ms > v->next_ms) g->bg_retry_ms = v->next_ms;
+  if (g->lt_due > v->next_ms) g->lt_due = v->next_ms;
+  db_recon_scan_pause(v->view, true);
+  if (silent && !g->bg_on && dbv_out(g, v->view)) bulk_kick(g);      /* (every zone was asked for and the scan had ended: an unlogged first fill learns from it that it waits for this view) */
+  if (v->said) return;
+  v->said = true;
+  v->since_ms = dns_mono_ms();
+  char what[64];
+  if (silent) snprintf(what, sizeof(what), "nothing has come from it for %lld s", (long long)((v->since_ms - v->sil_ms) / 1000));
+  else snprintf(what, sizeof(what), "the reads of %u zones failed in a row", v->bad);
+  syslog(LOG_WARNING, "[DB] the database of view '%s' cannot be read (%s, the last: %s): the zones that are here go on answering and none is marked as refused; the bodies that are wanted are "
+                      "asked for again when it can be read (it is tried after 1 to 60 seconds)", v->view, what, why && why[0] ? why : "no reason given");
+}
+static void dbv_back(ing_t *g, struct ing_dbv *v) {
+  const bool was = v->st != DBV_OK;
+  v->st = DBV_OK;
+  v->bad = 0;
+  v->tries = 0;
+  v->sil_ms = 0;
+  if (v->said) syslog(LOG_NOTICE, "[DB] the database of view '%s' can be read again (after %lld s): the bodies that are wanted are asked for", v->view, (long long)((dns_mono_ms() - v->since_ms + 500) / 1000));
+  v->said = false;
+  if (!was) return;
+  db_recon_scan_pause(v->view, false);
+  const int64_t now = dns_mono_ms();
+  for (uint32_t k = 0; k < g->lt_n; k++)
+    if (strcasecmp(g->lt[k].view, v->view) == 0) {
+      if (g->lt[k].at_ms > now) g->lt[k].at_ms = now;
+      g->lt_due = now;
+    }
+  bulk_kick(g);
+}
+/* a request brought no answer of the database; bad: that says something of the database */
+static void dbv_fail(ing_t *g, struct ing_dbv *v, const ing_freq_t *r, bool bad, const char *why);
+/* ... the loader did not answer in time.  That alone is no evidence, of however many requests: the loader says nothing while it reads a zone, and with one thread (loader-threads 1) the requests behind a zone of some
+ * million records are all late together.  A database is silent (a host that lost its power, a firewall) when nothing has come from it for ING_DBV_SILENT times the time of a request, while requests for its zones
+ * were out: then the view is away as with one that refuses.  (The body of a zone begins to come when all of it was read: for a zone of max-zone-records at its default, ten million, about half of that.)  The end of a probe without an answer is the end of the probe.  Without a loader nothing is said of
+ * the database, but a probe is over.  Called when a request becomes late, and for a late one at every look at the deadlines (again). */
+#define ING_DBV_SILENT 4
+/* ... from any view: a loader with one thread that reads a long queue of another view says nothing of this one, and that is no silence of its database.  The protocol does not tell a request that waits in the
+ * loader from one that the database does not answer, so a database that is silent while those of the other views answer is found by a longer silence of its own, this many times the time of a request: so long
+ * may the loader read other views before a view that waits behind them is taken for away */
+#define ING_DBV_ALONE 20
+static void dbv_late(ing_t *g, const ing_freq_t *r, bool again, const char *why) {
+  if (!g->store_proto || !dbdir()) return;
+  struct ing_dbv *const v = dbv_get(g, r->view_name, true);
+  if (!v || (again && v->st != DBV_OK)) return;
+  const int64_t now = dns_mono_ms(), tmo = atomic_load_explicit(&g_ing_fetch_timeout_ms, memory_order_relaxed), from = r->sent_ms > v->ans_ms ? r->sent_ms : v->ans_ms;
+  bool silent = false;
+  if (g->fetch_fd >= 0 && now - from >= tmo) {
+    if (v->sil_ms == 0 || r->sent_ms > v->sil_last + tmo) v->sil_ms = from;      /* (no request was out between the last silence and this one) */
+    v->sil_last = now;
+    silent = now - v->sil_ms >= ING_DBV_ALONE * tmo || (now - v->sil_ms >= ING_DBV_SILENT * tmo && now - g->dbv_any_ms >= ING_DBV_SILENT * tmo);
+    if (!silent && v->st == DBV_OK && now - v->sil_ms >= ING_DBV_SILENT * tmo) dbv_quiet(g, v, true);
+  }
+  if (v->st == DBV_PROBE ? r->probe : silent && (v->st == DBV_TRY || v->st == DBV_OK)) dbv_away(g, v, silent, why);
+}
+/* a body of the view is coming: its database is read */
+static void dbv_seen(ing_t *g, const char *view) {
+  if (!g->store_proto || !dbdir()) return;
+  g->dbv_any_ms = dns_mono_ms();
+  struct ing_dbv *const v = dbv_get(g, view, true);
+  if (!v) return;
+  v->ans_ms = g->dbv_any_ms;
+  v->sil_ms = 0;
+  dbv_quiet(g, v, false);
+}
+/* a request is over: what it says of the database of its view */
+static void dbv_note(ing_t *g, const ing_freq_t *r, bool ok, const char *why) {
+  if (r->timedout) {
+    dbv_late(g, r, false, why);
+    return;
+  }
+  if (!g->store_proto || !dbdir()) return;
+  struct ing_dbv *const v = dbv_get(g, r->view_name, true);
+  if (!v) return;
+  if (ok || r->answered) {
+    v->ans_ms = g->dbv_any_ms = dns_mono_ms();
+    v->sil_ms = 0;
+    dbv_quiet(g, v, false);
+    if (v->st != DBV_OK || v->bad > 0 || v->said) dbv_back(g, v);
+    return;
+  }
+  dbv_fail(g, v, r, r->unread, why);
+}
+static void dbv_fail(ing_t *g, struct ing_dbv *v, const ing_freq_t *r, bool bad, const char *why) {
+  if (bad && v->bad < ING_DBV_BAD) {
+    const uint32_t zh = r->mode == KDB_FETCH_LOOKUP || r->mode == KDB_FETCH_LOOKUP_FULL ? 0 : r->zh;
+    uint32_t i = 0;
+    while (i < v->bad && v->bz[i] != zh) i++;
+    if (i == v->bad) v->bz[v->bad++] = zh;
+  }
+  if (v->st == DBV_PROBE ? r->probe : bad && (v->st == DBV_TRY || (v->st == DBV_OK && v->bad >= ING_DBV_BAD))) dbv_away(g, v, false, why);      /* (a probe that had no answer at all, too) */
+}
+/* the views whose time has come: the scan may take one zone of each */
+static void dbv_tick(ing_t *g) {
+  int64_t now = 0;
+  for (uint32_t i = 0; i < g->ndbv; i++) {
+    if (g->dbv[i].quiet && dns_mono_ms() - g->dbv[i].sil_last > atomic_load_explicit(&g_ing_fetch_timeout_ms, memory_order_relaxed)) {
+      dbv_quiet(g, &g->dbv[i], false);
+      g->dbv[i].sil_last = dns_mono_ms();                /* (nothing was out because nothing was asked for: the silence goes on with the requests that are made now, dbv_late()) */
+    }      /* (no late request of it was seen: fetch_expire() looks at them four times a second) */
+    if (g->dbv[i].st != DBV_AWAY) continue;
+    if (now == 0) now = dns_mono_ms();
+    if (now < g->dbv[i].next_ms) continue;
+    g->dbv[i].st = DBV_TRY;
+    g->dbv[i].none = false;
+    g->lt_due = now;
+    db_recon_scan_pause(g->dbv[i].view, false);
+    if (!g->bg_on) continue;
+    if (g->bg_zid != 0) g->bg_again = true;              /* (the scan is in the middle of the store: the zones before it have been passed) */
+    g->bg_retry_ms = 0;
+  }
+}
+/* the scan has been through the store: a view that is to be tried and of which it found no zone takes one of the list */
+static void dbv_scan_none(ing_t *g) {
+  for (uint32_t i = 0; i < g->ndbv; i++)
+    if (g->dbv[i].st == DBV_TRY && !g->dbv[i].none) {
+      g->dbv[i].none = true;
+      g->lt_due = dns_mono_ms();
+    }
+}
+/* the scan found a zone, or the list has one: is its request the probe of its view? */
+static void dbv_probe_take(ing_t *g, const char *view) {
+  struct ing_dbv *const v = dbv_get(g, view, false);
+  if (!v || v->st != DBV_TRY) return;
+  v->st = DBV_PROBE;
+  db_recon_scan_pause(view, true);
+  g->bg_probe = (int32_t)(v - g->dbv) + 1;
+}
+/* ... the request was not made */
+static void dbv_probe_back(ing_t *g) {
+  if (g->bg_probe == 0) return;
+  struct ing_dbv *const v = &g->dbv[g->bg_probe - 1];
+  g->bg_probe = 0;
+  if (v->st != DBV_PROBE) return;
+  v->st = DBV_TRY;
+  db_recon_scan_pause(v->view, false);
+  if (g->lt_due > v->next_ms) g->lt_due = v->next_ms;
+}
+
+/* the request in hand of bulk_take() is not made now */
+static void bulk_put_back(ing_t *g, uint32_t zid, uint32_t back, bool np) {
+  dbv_probe_back(g);
+  if (g->lt_has) {
+    g->lt_has = false;
+    g_lt_cur.at_ms = dns_mono_ms() + 100;
+    if (!later_push(g, &g_lt_cur)) {
+      db_recon_unhold(zid);
+      db_recon_scan_retry(zid);
+    }
+    return;
+  }
+  g->bg_zid = back;
+  if (np) db_recon_scan_retry(zid);
+}
+/* every zone (of the view; NULL: of all) that waits or was refused is asked for once more (the scan): the configuration changed, the loader is another one, or it lists the zones of the view again */
+static void later_release(ing_t *g, const char *view) {
+  bool any = db_recon_unhold_all(view) || g->lt_over_ms;
+  if (!view) {
+    g->lt_n = 0;
+    g->lt_over_ms = 0;
+  }
+  for (uint32_t k = 0; k < g->lt_n;) {
+    if (strcasecmp(g->lt[k].view, view) == 0) g->lt[k] = g->lt[--g->lt_n];
+    else k++;
+  }
+  for (uint32_t i = 0; i < g->ndbv; i++) {               /* (a view that is away is tried like any other; `said` stays: the WARNING is not written again) */
+    if (view && strcasecmp(g->dbv[i].view, view) != 0) continue;
+    any = any || g->dbv[i].st != DBV_OK || g->dbv[i].quiet;
+    g->dbv[i].st = DBV_OK;
+    g->dbv[i].quiet = false;
+    g->dbv[i].bad = 0;
+    g->dbv[i].tries = 0;
+    g->dbv[i].sil_ms = 0;                                /* (... and a silence counts from now) */
+    g->dbv[i].ans_ms = dns_mono_ms();
+    db_recon_scan_pause(g->dbv[i].view, false);
+  }
+  if (any) bulk_kick(g);
+}
+
+/* ---- the version of a primary that is in memory and that the store did not take (a write error, a full store): written again after 1, 2, 4 ... 60 seconds, from memory, without the loader.  Until then the zone
+ * answers from memory, where it is pinned, and a restart answers with what was stored before (the older version, or the copy of the secondary it was).  After a write that failed none is made for a second, whatever
+ * number of zones waits, and none while the store is full (db_store_full(): the room that comes back wakes this thread).  A zone that finds no place in the list is asked for again by the scan once a write works: the
+ * loader sends the body, and its commit is the write.  An entry is for the stamp the record had: when the database changes the zone the entry goes, and the version that is asked for makes its own.
+ * With the store there are no builders: the list is the ingest thread's. ---- */
+#define ING_AGAIN_MAX 4096
+#ifdef KARIDNS_UNIT_TEST
+_Atomic uint32_t db_ingest_test_again_max;               /* tests: the zones the list has places for (0: ING_AGAIN_MAX) */
+#endif
+struct ing_again {
+  char *view;                                            /* one block with the name of the zone after it */
+  const char *zone;
+  uint32_t h;                                            /* dns_name_hash_ci(zone) */
+  uint32_t serial;
+  uint8_t digest[KDB_DIGEST_LEN];
+  db_stamp_t st;                                         /* the stamp of the record the version is for */
+  bool norec;                                            /* ... the zone has no record (a loader that sends its zones in batches) */
+  int64_t at_ms;
+  uint8_t tries;
+};
+static struct {
+  struct ing_again *a;
+  uint32_t n, cap;
+  bool over;                                             /* a zone found no place */
+  bool said;                                             /* a failure was logged: its end is too */
+  int64_t due;                                           /* the first of them is due then, or earlier (n > 0) */
+  int64_t pause_ms;                                      /* no write before */
+  uint64_t done;                                         /* the zones written since the list was empty */
+  _Atomic int64_t said_ms;
+} g_again;
+static void again_say(const char *view, const char *zone, int err) {
+  if (!dns_said_once_per(&g_again.said_ms, dns_mono_ms(), 60000)) return;
+  g_again.said = true;
+  syslog(LOG_WARNING, "[Store] %u zone(s) are served from memory in a version that the store could not take (zone '%s', view '%s': %s): it is written again, after 1 to 60 seconds each and not while the store is full; a "
+         "restart before that answers with what was stored before", g_again.n, zone, view, strerror(-err));
+}
+
+/* The zones whose version the store did not take and that the scan passes over (db_recon_write_hold()).  One of them is asked for after one minute, then two, four and five: its write tells whether the disk takes data
+ * again.  Any write that works, of whatever zone, lets all of them go, and the scan asks for them; with a disk that takes some of the images that is done once a minute at most. */
+#define ING_WR_MS 60000
+#ifdef KARIDNS_UNIT_TEST
+_Atomic uint32_t db_ingest_test_wr_ms, db_ingest_test_wr_gap_ms;
+#define WR_MS(v) (atomic_load_explicit(&(v), memory_order_relaxed) ? (int64_t)atomic_load_explicit(&(v), memory_order_relaxed) : (int64_t)ING_WR_MS)
+#define WR_PAUSE_MS WR_MS(db_ingest_test_wr_ms)
+#define WR_GAP_MS WR_MS(db_ingest_test_wr_gap_ms)
+#else
+#define WR_PAUSE_MS ((int64_t)ING_WR_MS)
+#define WR_GAP_MS ((int64_t)ING_WR_MS)
+#endif
+static struct {                                          /* (the ingest thread's) */
+  bool any;                                              /* a zone is held */
+  uint8_t tries;                                         /* the probes since a write worked */
+  uint32_t cursor;                                       /* where the next one is looked for */
+  int64_t at_ms;                                         /* its time */
+  int64_t rel_ms;                                        /* when all were let go last (0: never) */
+  uint64_t seen;                                         /* db_store_images_put() when the first of them failed */
+} g_wr;
+static int64_t wr_pause(void) { return g_wr.tries == 0 ? WR_PAUSE_MS : g_wr.tries == 1 ? 2 * WR_PAUSE_MS : g_wr.tries == 2 ? 4 * WR_PAUSE_MS : 5 * WR_PAUSE_MS; }
+static void wr_failed(void) {
+  if (g_wr.any) return;
+  g_wr.any = true;
+  g_wr.tries = 0;
+  g_wr.seen = db_store_images_put();
+  g_wr.at_ms = dns_mono_ms() + wr_pause();
+}
+/* milliseconds to the next thing to do for them, 0: now; -1: nothing (as later_wait(): no loader, a full store) */
+static int64_t wr_wait(const ing_t *g) {
+  if (!g_wr.any || g->fetch_fd < 0 || !g->store_proto || !dbdir() || db_store_full()) return -1;
+  const int64_t at = db_store_images_put() == g_wr.seen ? g_wr.at_ms : g_wr.rel_ms ? g_wr.rel_ms + WR_GAP_MS : 0;
+  const int64_t d = at - dns_mono_ms();
+  return d > 0 ? d : 0;
+}
+static void wr_run(ing_t *g) {
+  if (wr_wait(g) != 0) return;
+  if (db_store_images_put() != g_wr.seen) {
+    db_recon_write_release();
+    g_wr.any = false;
+    g_wr.rel_ms = dns_mono_ms();
+    logev_post(LOGC_DATABASE, 1, NULL, 0, "[Store] the store takes zone images again: the zones whose version it did not take are asked for");
+    bulk_kick(g);
+    return;
+  }
+  const int p = db_recon_write_probe(&g_wr.cursor);
+  if (p == 2) return;                                    /* (more to look at: the next turn of the loop) */
+  if (p == 0) {
+    g_wr.any = false;
+    return;
+  }
+  if (g_wr.tries < 255) g_wr.tries++;
+  g_wr.at_ms = dns_mono_ms() + wr_pause();
+  bulk_kick(g);
+}
+static void again_note(const ing_job_t *j, uint32_t serial, int cr) {
+  if (!dbdir() || g_ing.nbuilders || !db_store_name_ok(j->zone)) return;      /* (the root zone is a zone of the heap directory, not one that waits for the store) */
+  int pe = cr == 0 ? dbreg_commit_put_err() : -ENOMEM;   /* (no memory after the store may have taken the version: the registry is looked at again) */
+  if (pe == 0 && db_store_full()) {                      /* (a full store takes a zone that had no image as a record without one, and calls it no error) */
+    dbdir_rec_t r;
+    if (dbdir()->rec_get(j->view_name, j->zone, &r) && r.state != STORE_STATE_STORED) pe = -ENOSPC;
+  }
+  const uint32_t h = dns_name_hash_ci(j->zone);
+  uint32_t k = 0;
+  while (k < g_again.n && (g_again.a[k].h != h || strcasecmp(g_again.a[k].zone, j->zone) != 0 || strcasecmp(g_again.a[k].view, j->view_name) != 0)) k++;
+  if (pe == 0 && k == g_again.n) return;
+  if (pe == -ECANCELED || pe == -ENOTSUP) return;
+  db_stamp_t st;
+  const bool norec = !db_store_zone_stamp(j->view_name, j->zone, &st, NULL);      /* (inside the commit: the stamp this version is for, also that of a batch's body) */
+  if (norec) memset(&st, 0, sizeof(st));
+  if (norec && !j->fetch_id && pe != 0 && cr == 0) dbreg_keep_in_memory(j->view_name, j->zone);      /* (a zone of a batch, from a loader without the store protocol: no scan would ask for it when it has left memory, so it stays until it is written) */
+  const int64_t now = dns_mono_ms();
+  const bool held = pe != 0 && cr == 0 && pe != -EAGAIN && !norec && !db_store_full() && db_recon_write_hold(j->view_name, j->zone);      /* (-EAGAIN: no write was made; a full store: the room that comes back starts the scan) */
+  if (held) wr_failed();
+  if (k == g_again.n) {
+    const size_t vl = strlen(j->view_name) + 1, zl = strlen(j->zone) + 1;
+    char *nm = malloc(vl + zl);
+#ifdef KARIDNS_UNIT_TEST
+    const uint32_t tm = atomic_load_explicit(&db_ingest_test_again_max, memory_order_relaxed);
+    if (nm && tm != 0 && g_again.n >= tm) {
+      free(nm);
+      nm = NULL;
+    }
+#endif
+    if (nm && g_again.n == g_again.cap) {
+      const uint32_t nc = g_again.cap ? g_again.cap * 2 : 16;
+      struct ing_again *na = g_again.cap >= ING_AGAIN_MAX ? NULL : realloc(g_again.a, nc * sizeof(*na));
+      if (na) {
+        g_again.a = na;
+        g_again.cap = nc;
+      }
+    }
+    if (!nm || g_again.n == g_again.cap) {
+      free(nm);
+      g_again.over = true;
+      if (g_again.n == 0 && !held && g_ing.lt_over_ms == 0) g_ing.lt_over_ms = now + ING_LATER_MAX_MS;      /* (no write is waited for) */
+      return;
+    }
+    memcpy(nm, j->view_name, vl);
+    memcpy(nm + vl, j->zone, zl);
+    struct ing_again *const ne = &g_again.a[g_again.n];
+    memset(ne, 0, sizeof(*ne));
+    ne->view = nm;
+    ne->zone = nm + vl;
+    ne->h = h;
+    ne->at_ms = now + ing_backoff(0);
+    if (g_again.n == 0) g_again.due = ne->at_ms;
+    g_again.n++;
+  }
+  struct ing_again *const it = &g_again.a[k];
+  if (pe == 0) it->at_ms = now;                          /* (a newer version of a zone that waited was taken: its end is looked after) */
+  if (it->at_ms < g_again.due) g_again.due = it->at_ms;
+  it->serial = serial;
+  memcpy(it->digest, j->digest, sizeof(it->digest));
+  it->st = st;
+  it->norec = norec;
+  if (pe != 0 && cr == 0) again_say(it->view, it->zone, pe);
+}
+/* milliseconds to the next write, 0: now; -1: none */
+static int64_t again_wait(void) {
+  if (g_again.n == 0 || db_store_full()) return -1;
+  const int64_t d = (g_again.due > g_again.pause_ms ? g_again.due : g_again.pause_ms) - dns_mono_ms();
+  return d > 0 ? d : 0;
+}
+/* at most one write */
+static void again_run(ing_t *g) {
+  if (!dbdir() || again_wait() != 0) return;
+  uint32_t b = 0;
+  int64_t next = INT64_MAX;                              /* the first of the others */
+  for (uint32_t k = 1; k < g_again.n; k++) {
+    if (g_again.a[k].at_ms < g_again.a[b].at_ms) {
+      next = g_again.a[b].at_ms;
+      b = k;
+    } else if (g_again.a[k].at_ms < next) {
+      next = g_again.a[k].at_ms;
+    }
+  }
+  struct ing_again *const it = &g_again.a[b];
+  if (it->at_ms > dns_mono_ms()) {
+    g_again.due = it->at_ms;
+    return;
+  }
+  int err = 0, rc = DBREG_AGAIN_NONE;
+  db_stamp_t st;
+  zone_db_entry_t *const e = dbreg_pin_entry(it->view, it->zone);
+  const bool rec = db_store_zone_stamp(it->view, it->zone, &st, NULL);
+  if (e && rec != it->norec && (it->norec || db_store_stamp_same(&st, &it->st))) {      /* (looked at before the image is written ahead, and again inside the commit) */
+    int64_t sid = 0;
+    uint32_t sr = 0;
+    if (!e->is_secondary && dbreg_zone_version(it->view, it->zone, &sid, &sr)) db_store_commit_stage_entry(it->view, it->zone, e, sid, it->serial, it->digest);      /* (as by job_execute()) */
+    if (db_store_commit_begin(it->view, it->zone, it->norec ? NULL : &it->st) == DBC_OK) rc = dbreg_store_again(it->view, it->zone, it->serial, it->digest, &err);
+    db_store_commit_end();
+  }
+  if (e) xfr_entry_release(e);
+  else if (rec && !it->norec && g->lt_over_ms == 0 && db_store_zone_wanted(it->view, it->zone) && !db_recon_write_held(it->view, it->zone)) g->lt_over_ms = dns_mono_ms() + ING_LATER_MAX_MS;      /* (it left memory, which only a zone without an older version in the store does: the scan asks for it, in a while; one that is held: wr_run()) */
+  if (rc == DBREG_AGAIN_LATER) {
+    if (it->tries < 255) it->tries++;
+    it->at_ms = dns_mono_ms() + ing_backoff(it->tries);
+    g_again.pause_ms = dns_mono_ms() + ING_LATER_MS;
+    g_again.due = it->at_ms < next ? it->at_ms : next;
+    again_say(it->view, it->zone, err);
+    return;
+  }
+  if (rc == DBREG_AGAIN_DONE) {
+    g_again.done++;
+    logev_post(LOGC_DATABASE, 1, NULL, 0, "[Store] zone '%s' (view '%s'), serial %u: the store has the version now, %u write(s) after the first", it->zone, it->view, it->serial, it->tries + 1u);
+    if (!dbreg_lookup_entry(it->view, it->zone)) (void)db_store_bring(it->view, it->zone, false);      /* (it was in memory, and is again; not now: the next query attaches it) */
+  }
+  free(it->view);
+  const uint32_t last = --g_again.n;
+  if (b != last) g_again.a[b] = g_again.a[last];
+  g_again.due = next;
+  if (g_again.over && (rc == DBREG_AGAIN_DONE || last == 0)) {      /* (a write worked, or none is waited for) */
+    g_again.over = false;
+    if (g_wr.any && g_wr.at_ms > dns_mono_ms()) g_wr.at_ms = dns_mono_ms();      /* (no write is waited for: one of the zones that are held is the next) */
+    bulk_kick(g);
+  }
+  if (last == 0) {
+    if (g_again.said) syslog(LOG_NOTICE, "[Store] no zone waits for the store any more: %llu version(s) that it could not take before were written", (unsigned long long)g_again.done);
+    g_again.said = false;
+    g_again.done = 0;
   }
 }
 
@@ -3141,6 +3976,7 @@ static void on_manifest_begin(ing_t *g, const kdb_msg_t *m) {
   }
   const char *vname = view_name_at(g, mb->view, true);
   if (!vname[0]) syslog(LOG_WARNING, "[DB] a manifest pass for view %u, which the configuration does not have; it is ignored", (unsigned)mb->view);
+  else later_release(g, vname);                          /* (this view's alone: a source without a change log makes a pass at every change, which says nothing of the database of another view) */
   db_recon_post_begin(mb->batch_id, mb->view, g->sm.lim.view_count, vname, mb->count, g->batch_force);
 }
 
@@ -3173,7 +4009,13 @@ static void changes_flush(ing_t *g, const kdb_changes_t *c, const char *vname, c
   for (unsigned i = 0; i < nq; i++) {
     const bool w = entry_note(g, res[i], ents[i].name, unst);
     *wanted |= w;
-    if (w && is_req[i]) req_fetch_start(g, vname, ents[i].name, ents[i].source_id, ents[i].kind != KDB_ZK_PRIMARY);
+    if (is_req[i] && (w || res[i] == DBR_KEPT)) {         /* (a version that was refused is read for the operator who asks, who is told why: the reason may be gone with the stamp as it was, a limit or a key.  The mark goes when it is taken) */
+      req_fetch_start(g, vname, ents[i].name, ents[i].source_id, ents[i].kind != KDB_ZK_PRIMARY);
+      if (!w && !g->req_wait && g->req_outcome == ROUT_NONE) {
+        g->req_outcome = ROUT_FAILED;
+        snprintf(g->req_reason, sizeof(g->req_reason), "%s", "this version was refused before, and it cannot be read again now");
+      }
+    }
     if (re[i].hold && res[i] != DBR_HELD) send_hold_result(g, c->view, ents[i].name, ents[i].source_id, w ? KDB_ST_APPLIED : KDB_ST_UNCHANGED);
   }
 }
@@ -3233,9 +4075,9 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
     r->has_serial = e->has_serial;
     r->serial = e->serial;
     /* the loader marks the entry of a one-zone reload FORCE; the body is read whatever the stamp says only when the operator said `force` (karictl reload <zone> force): without it the stamp decides, and
-     * a zone that did not change is "unchanged" and is not read, whether or not its data is in memory */
+     * a zone that did not change is "unchanged" and is not read, whether or not its data is in memory.  One whose version was refused is read (changes_flush()); the root zone has no record that says so: always */
     is_req[nq] = g->cur_req >= 0 && strcasecmp(g->reqs[g->cur_req].view_name, vname) == 0 && domain_names_match_ci(g->reqs[g->cur_req].zone, e->name);
-    r->force = e->force && (!is_req[nq] || g->reqs[g->cur_req].force);
+    r->force = e->force && (!is_req[nq] || g->reqs[g->cur_req].force || (!e->hold && !db_store_name_ok(e->name)));
     r->hold = e->hold && !r->force;                      /* (signer-wait: a zone the Backend has keeps its version, db_recon_change_n()) */
     if (++nq == ING_CHG_GROUP) {
       changes_flush(g, c, vname, ents, re, is_req, nq, &wanted, &unst);
@@ -3245,8 +4087,10 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
   }
   changes_flush(g, c, vname, ents, re, is_req, nq, &wanted, &unst);
   if (c->last) {                                           /* the drain is complete up to this cursor, and every entry is in the store: it may be made durable */
-    if (g->ch_failed) syslog(LOG_ERR, "[DB] view '%s': an entry of the changes could not be recorded; the cursor is not kept, the next start reads the changes again", vname);
-    else db_recon_cursor_put(vname, c->cursor, c->ident_len ? c->ident : NULL, c->ident_len);
+    static _Atomic int64_t said;
+    if (g->ch_failed) {
+      if (db_store_entry_line(&said)) syslog(LOG_ERR, "[DB] view '%s': an entry of the changes could not be recorded; the cursor is not kept, the changes are read again (by the next start, or now and then while the disk has no room)", vname);
+    } else db_recon_cursor_put(vname, c->cursor, c->ident_len ? c->ident : NULL, c->ident_len);
     g->ch_failed = false;
   }
   if (wanted) bulk_kick(g);
@@ -3677,6 +4521,7 @@ static void reeval_settings(ing_t *g) {
 static void on_config_event(ing_t *g) {
   if (!atomic_exchange_explicit(&g_cfg_dirty, false, memory_order_acq_rel)) return;
   reeval_settings(g);
+  later_release(g, NULL);                              /* (settings that were refused for a TSIG key that is defined now, a version that was over a limit) */
   g->apex_walk = true;                                 /* the zones out of memory that keep an apex now are asked for it */
   atomic_store_explicit(&g_apex_walking, true, memory_order_relaxed);
   atomic_fetch_add_explicit(&g_apex_walks, 1, memory_order_relaxed);
@@ -4018,7 +4863,7 @@ void (*db_ingest_test_fetch_req_hook)(const char *zone);
 /* FETCH_REQ tag 9 (0.7 plan A): the requests of queries the ingest thread holds (wait + lookups) and has in flight at the loader (fly: this request included, nfreq is counted before it
  * is sent), clamped to KDB_FGP_MAX; a loader with a single worker sizes the batches of the fill from it */
 static uint16_t fgp_wire(const ing_t *g) {
-  const uint64_t v = (uint64_t)g->nwq + g->nlq + (g->nfreq > g->nbulk ? g->nfreq - g->nbulk : 0);
+  const uint64_t v = (uint64_t)g->nwq + g->nlq + fetch_fg(g);
   return (uint16_t)(v < KDB_FGP_MAX ? v : KDB_FGP_MAX);
 }
 static bool fetch_send_req(ing_t *g, const ing_freq_t *r) {
@@ -4042,31 +4887,42 @@ static ing_freq_t *fetch_find(ing_t *g, uint64_t id) {
   return NULL;
 }
 
-/* the request in flight for the zone in this mode (the whole zone, or its summary: the two do not stand in for each other, see fetch_issue()) */
+/* a late request for a version that the database has changed since: what comes is not taken (the record has another stamp), so the zone is not on its way */
+static bool freq_outdated(const ing_freq_t *r) {
+  db_stamp_t now;
+  int64_t sid;
+  return r->late && r->st_valid && dbdir() && db_store_zone_stamp(r->view_name, r->zone, &now, &sid) && (now.gen != r->st.gen || now.time != r->st.time || now.np != r->st.np);
+}
+/* the request in flight for the zone in this mode (the whole zone, or its summary: the two do not stand in for each other, see fetch_issue()).  One outdated request does not count, so that the newer version is asked
+ * for beside it; two do: a zone that changes faster than it can be read had a request out for each change, each read by a worker, and the newest was the last.  (A query's own request, which does not join a body of the fill, can be a third.)  The end of either starts the scan (fetch_complete()) */
 static ing_freq_t *fetch_find_zone(ing_t *g, uint16_t view, const char *zone, uint8_t mode) {
   if (g->nfreq == 0) return NULL;
   const uint32_t zh = dns_name_hash_ci(zone);
-  for (uint32_t i = 0; i < ING_FETCH_MAX; i++)
-    if (g->freq[i].active && g->freq[i].zh == zh && g->freq[i].view == view && g->freq[i].mode == mode && domain_names_match_ci(g->freq[i].zone, zone)) return &g->freq[i];
-  return NULL;
+  ing_freq_t *old = NULL, *last = NULL;
+  for (uint32_t i = 0; i < ING_FETCH_MAX; i++) {
+    ing_freq_t *const r = &g->freq[i];
+    if (!r->active || r->zh != zh || r->view != view || r->mode != mode || !domain_names_match_ci(r->zone, zone)) continue;
+    if (!freq_outdated(r)) return r;
+    if (old) last = r;
+    else old = r;
+  }
+  return last;
 }
-/* 0.7 first-fill latency (review #279, 1): a request of the whole zone that is not a body of the fill, on its way for the zone of r (a query's own request, which does not join the fill's body) */
+/* 0.7 first-fill latency (review #279, 1): a request of the whole zone that is not a body of the fill, on its way for the zone of r (a query's own request, which does not join the fill's body); for a late r also one of the
+ * fill that is for the version of now */
 static bool fetch_other_full(ing_t *g, const ing_freq_t *r) {
   for (uint32_t i = 0; i < ING_FETCH_MAX; i++) {
     const ing_freq_t *e = &g->freq[i];
-    if (e != r && e->active && !e->bulk && e->zh == r->zh && e->view == r->view && e->mode == KDB_FETCH_FULL && domain_names_match_ci(e->zone, r->zone)) return true;
+    if (e != r && e->active && (!e->bulk || r->late) && e->zh == r->zh && e->view == r->view && e->mode == KDB_FETCH_FULL && domain_names_match_ci(e->zone, r->zone) && (!e->bulk || !freq_outdated(e))) return true;
   }
   return false;
 }
 
 /* 0.7 WP7b: the stamp of the store's record of the zone (and its domain id, when the request has none) at the time of the request: the body that comes is installed only while the record has it */
 static void freq_stamp(ing_freq_t *r, const char *view, const char *zone) {
-  db_stamp_t s;
   int64_t sid = 0;
-  if (dbdir() && db_store_zone_stamp(view, zone, &s, &sid)) {
+  if (dbdir() && db_store_zone_stamp(view, zone, &r->st, &sid)) {
     r->st_valid = true;
-    r->st_gen = s.gen;
-    r->st_time = s.time;
     if (r->sid == 0) r->sid = sid;
   }
 }
@@ -4075,31 +4931,63 @@ static void freq_stamp(ing_freq_t *r, const char *view, const char *zone) {
  * zones once a run), as a fetch request of the lowest priority.  Only while its bodies in flight are under its limit (fill_limit(): no place of fetch-concurrency, which is the queries'), and in
  * slices, so that a store of ten million records is not looked at in one go.  A round with failures is made again after a pause; a round that finds nothing ends the work (bg_on).
  * *back: where the scan stood before the zone, for a request that cannot be made now. */
+/* may the fill have one body more in flight?  The late ones are not counted: those of a database that is silent would keep the zones of the other views waiting.  They have a bound of their own: the table (the fill leaves
+ * ING_LATE_ROOM of it, and fetch_expire() gives late ones up then) */
+#ifdef KARIDNS_UNIT_TEST
+_Atomic uint32_t db_ingest_test_fill_max;
+#endif
+static bool fill_room(const ing_t *g, uint32_t limit) {
+#ifdef KARIDNS_UNIT_TEST
+  const uint32_t t = atomic_load_explicit(&db_ingest_test_fill_max, memory_order_relaxed);
+  if (t && t < limit) limit = t;
+#endif
+  return g->nbulk - g->nblate < limit && g->nfreq < (g->nblate ? ING_FETCH_MAX - ING_LATE_ROOM : ING_FETCH_MAX);
+}
 #define ING_BULK_LOOK 4096        /* records the scan looks at in one call */
 static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *back, bool *np, int64_t *sid) {
+  g->lt_has = false;
+  dbv_probe_back(g);
+  dbv_tick(g);
+  const bool full = db_store_full();
+  if (g->lt_full && !full) {                             /* (the zones that waited for it are due) */
+    g->lt_full = false;
+    g->lt_due = dns_mono_ms();
+  }
+  if ((g->lt_n > 0 || g->lt_over_ms) && fill_room(g, atomic_load_explicit(&g_fill_max, memory_order_relaxed)) && later_take(g, q, zid, sid)) {
+    *back = g->bg_zid;
+    *np = false;
+    return true;
+  }
   if (!fill_asks(g)) {
     fill_thr_end(g);                                     /* (the fill does not ask for its limit now: not a hold) */
     return false;
   }
-  if (db_store_full()) {                                 /* 0.7: no room for images: a body would be kept without one, and asked for again in the next round.  The scan ends (and an unlogged first fill with
-                                                          * it); the room that comes back starts it again (db_recon_want(), db_store's room_again hook) */
-    scan_set(g, false);
-    atomic_fetch_add_explicit(&g_scan_idle, 1, memory_order_release);
-    if (!g->bg_full_logged) logev_post(LOGC_DATABASE, 1, NULL, 0, "[DB] the store has no room for zone images: the bodies the reconcile wants are asked for when there is room again");
-    g->bg_full_logged = true;
-    return false;
-  }
-  g->bg_full_logged = false;
-  if (g->nbulk >= fill_limit(g) || g->nfreq >= ING_FETCH_MAX) return false;      /* (0.7 first-fill latency: its own limit, not places of fetch-concurrency) */
+  /* 0.7: no room for images: a body would be kept without one, and asked for again in the next round.  The scan passes the zones whose body waits for the room (db_store_full_takes()) and asks for the others, which live
+   * in memory alone; it ends as ever (and an unlogged first fill with it), and the room that comes back starts it again from the first zone (db_recon_want(), db_store's room_again hook) */
+  if (full && !g->bg_full)
+    logev_post(LOGC_DATABASE, 1, NULL, 0, "[DB] the store has no room for zone images: the bodies of primary zones that the reconcile wants are asked for when there is room again; the settings of secondary and catalog zones are asked for now");
+  g->bg_full = full;
+  if (!fill_room(g, fill_limit(g))) return false;      /* (0.7 first-fill latency: its own limit, not places of fetch-concurrency) */
   for (int round = 0; round < 4; round++) {
     db_scan_item_t it;
     *back = g->bg_zid;
-    int rc = db_recon_scan(&g->bg_zid, ING_BULK_LOOK, &it);
+    if (g->bg_zid < g->quiet_zid) g->quiet_zid = g->bg_zid;      /* (it began anew) */
+    int rc = db_recon_scan(&g->bg_zid, ING_BULK_LOOK, full, &it);
     if (rc == 2) continue;
     if (rc == 0) {                                       /* the end of the store */
+      int64_t at;
+      if (!g->bg_again) dbv_scan_none(g);
+      const bool away = dbv_any_away(g, &at), quiet = dbv_any_quiet(g);
       if (g->bg_again) {
         g->bg_again = false;
         g->bg_zid = 0;
+      } else if (away || quiet) {                 /* (the zones of a view whose database cannot be read were passed: the scan has not ended, and an unlogged first fill neither) */
+        const int64_t soon = dns_mono_ms() + 5000;
+        if (g->bg_fail == 0 && !quiet) fill_away_set(true);      /* (the zones of a view that is quiet are not given up: the time begins when it is away) */
+        g->bg_retry_ms = g->bg_fail > 0 && soon < at ? soon : at;
+        fill_thr_end(g);
+        g->bg_zid = 0;
+        g->bg_fail = 0;
       } else if (g->bg_fail > 0) {
         g->bg_retry_ms = dns_mono_ms() + 5000;
         fill_thr_end(g);                                 /* (a retry wait is no hold) */
@@ -4108,7 +4996,7 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
       } else {
         scan_set(g, false);
         atomic_fetch_add_explicit(&g_scan_idle, 1, memory_order_release);     /* (the end of an unlogged first fill waits for this, db_ingest_fill_scan()) */
-        if (!g->bg_idle_logged) {
+        if (!g->bg_idle_logged && !full) {
           g->bg_idle_logged = true;
           logev_post(LOGC_DATABASE, 1, NULL, 0, "[DB] the bodies the reconcile wanted are all asked for");
         }
@@ -4131,6 +5019,8 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
     *zid = it.zid;
     *np = it.nonstore;
     *sid = it.source_id;
+    dbv_probe_take(g, it.view);
+    if (g->bg_probe == 0) fill_away_set(false);          /* (a zone of a view that can be read) */
     return true;
   }
   g->fmore = true;                                       /* (the scan has not finished: look again after the streams were served) */
@@ -4200,7 +5090,7 @@ static bool lookup_covered(const char *view, const char *name) {
   dbdir_rec_t rec;
   if (!ops) return false;
   for (const char *p = name; *p && !(p[0] == '.' && p[1] == '\0');) {
-    if (ops->rec_get(view, p, &rec)) return true;
+    if (ops->rec_get(view, p, &rec) && !(rec.flags & STORE_F_NONSTORE)) return true;
     const char *dot = strchr_unescaped(p, '.');
     if (!dot) break;
     p = dot + 1;
@@ -4394,16 +5284,41 @@ static void lookup_offer(ing_t *g, const park_fetch_req_t *q, int vi) {
   lookup_note(g);
 }
 
+/* one more, or one less, of the late ones */
+static void late_count(ing_t *g, const ing_freq_t *r, bool more) {
+  uint32_t *const n = r->bulk ? &g->nblate : &g->nqlate;
+  if (more) ++*n;
+  else if (*n) --*n;
+}
+/* the request is late: what it holds of the limits is given back (the share of the lookups, the place among the zones of the hot list); on false: it is asked again, of another loader, and counts again */
+static void late_set(ing_t *g, ing_freq_t *r, bool on) {
+  if (r->late == on) return;
+  r->late = on;
+  late_count(g, r, on);
+  if (r->lk) {
+    if (on) g->nlook--;
+    else g->nlook++;
+    lookup_note(g);
+  }
+  if (r->hot) {
+    if (on) g->nhot_flight--;
+    else g->nhot_flight++;
+    atomic_store_explicit(&g_wl_flight, g->nhot_flight, memory_order_relaxed);
+  }
+}
+
 /* the request is over.  ok: the zone (or its summary) was received and installed; else the queries that wait for it are answered at once. */
 static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
   ing_freq_t done = *r;
   r->active = false;
   if (done.timedout) g->dd_tmo++;                         /* (review #279, 2: the loader is behind; the request may still be in its queue, which drops it at its age, fq_drop_stale()) */
   else if (!done.busy && !done.quiet) dd_note(g, ok, why);    /* (0.7 first-fill latency: the reads that failed, for the line of dd_tick(); "busy" is overload, not a database that cannot be read) */
+  dbv_note(g, &done, ok, why);
   if (done.placed) park_place_give();                    /* (B2 W5: the one place of the fetch goes back, whichever way it ended: installed, failed, dropped, the loader gone) */
   g->nfreq--;
   atomic_store_explicit(&g_fq_inflight, g->nfreq, memory_order_relaxed);
-  if (done.lk) {                                         /* 0.7: a lookup (and the fetch that came of it) is over: the share of the places it took is free; its claim mark goes after the workers that asked are told (below) */
+  if (done.late) late_count(g, &done, false);            /* (what it held was given back when it became late) */
+  else if (done.lk) {                                    /* 0.7: a lookup (and the fetch that came of it) is over: the share of the places it took is free; its claim mark goes after the workers that asked are told (below) */
     g->nlook--;
     lookup_note(g);
   }
@@ -4418,7 +5333,7 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
    * state (LOADING, or the element of a zone of the store) is the query's request's, and so are the queries that wait; the end of that request ends it and wakes them (a body of the fill that
    * failed must not drop queries that their own read answers).  A body that came is installed: it ends the state and wakes them as it always did (they are answered from it, not after their
    * own read; the second body is dropped as unchanged) */
-  const bool shadowed = !ok && done.bulk && done.mode == KDB_FETCH_FULL &&
+  const bool shadowed = !ok && (done.bulk || done.late) && done.mode == KDB_FETCH_FULL &&      /* (late: freq_outdated(), the newer version has a request of its own) */
                         (fetch_other_full(g, r) || park_claim_held(park_claim_key(done.view_name, done.zone)));
   if (done.mode != KDB_FETCH_SUMMARY) {
     if (!shadowed) dbreg_fetch_end(done.view_name, done.zone);
@@ -4427,7 +5342,7 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
     atomic_fetch_add_explicit(&g_apex_answered, 1, memory_order_relaxed);
   }
   if (done.hot) {
-    g->nhot_flight--;
+    if (!done.late) g->nhot_flight--;
     atomic_store_explicit(&g_wl_flight, g->nhot_flight, memory_order_relaxed);
     atomic_fetch_add_explicit(ok ? &g_wl_loaded : &g_wl_failed, 1, memory_order_relaxed);
   }
@@ -4447,25 +5362,36 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
       g->fs_done++;                                      /* (0.7 first-fill latency: the fill moved in this window, dd_tick()) */
     } else {
       db_recon_note_fetch(DBR_FETCH_FAILED, 1);
-      if (done.loader_failed) g->fs_fail++;              /* (review #279, 4, A: a read of the database that failed; a body the loader did not answer in time or answered busy is not one, it is the loader being behind) */
-      if (!done.loader_failed) g->bg_fail++;             /* (a busy or lost loader: the round is made again; a zone the loader cannot read is marked refused below) */
-      if (done.nonstore && !done.loader_failed) db_recon_scan_retry(done.bzid);
+      if (done.loader_failed || done.unread) g->fs_fail++;              /* (review #279, 4, A: a read of the database that failed; a body the loader did not answer in time or answered busy is not one, it is the loader being behind) */
+      if (!done.loader_failed && !done.later && done.sec_res == SECR_NONE) g->bg_fail++;             /* (a busy or lost loader: the round is made again; a zone the loader cannot read is marked refused below) */
     }
   }
-  if ((done.dropped || (ok && done.st_valid)) && done.mode == KDB_FETCH_FULL && g->store_proto && dbdir()) {
+  bool waits = false;                                    /* (asked for at its time, or not before something changes: no scan for it) */
+  if (done.mode == KDB_FETCH_FULL && done.st_valid && g->store_proto && dbdir()) {
+    /* refused settings are not asked for again before something changes.  What could not be done now is, at its time; and a request that failed with no verdict on the zone, unless the scan is on and makes its
+     * round again (bg_fail).  The probe of a view that is away is, whatever it failed with (no answer in time, busy): the scan would give the same zone as every later probe, and one zone that the loader cannot read
+     * in time kept the view away after its database was back.  Anything else lets the zone go. */
+    const bool later = done.sec_res == SECR_LATER || (!ok && !done.loader_failed && done.sec_res == SECR_NONE && (done.later || done.probe || done.timedout || !done.bulk || !g->bg_on) && db_store_zone_wanted(done.view_name, done.zone));
+    if (later || done.sec_res == SECR_REFUSED) {
+      uint32_t hz;
+      waits = db_recon_hold(done.view_name, done.zone, &done.st, &hz) == DBC_OK;
+      if (waits && later) later_put(g, &done, hz);
+      if (!waits && !done.dropped && db_store_wanted_again(done.view_name, done.zone, &done.st, NULL)) bulk_kick(g);      /* (the zone changed while this was on its way, and the scan passed it over) */
+    } else if (ok || done.loader_failed) {
+      db_recon_unhold_zone(done.view_name, done.zone);
+    }
+  }
+  if (!ok && !waits && done.bulk && done.nonstore && !done.loader_failed && done.sec_res == SECR_NONE) db_recon_scan_retry(done.bzid);      /* (the scan asks for it once more; not for one that is on the list, whose answer is the end of it) */
+  if (!waits && (done.dropped || ((ok || done.loader_failed) && done.st_valid)) && done.mode == KDB_FETCH_FULL && g->store_proto && dbdir()) {
     /* 0.7 M6: the body was dropped (job_execute(): it was for another stamp than the record has now, or the zone was changed since).  The scan of the wanted bodies skipped the zone while this fetch was in
      * flight, and nothing else would ask for it again: the record would stay STALE (or KNOWN) and the old image would be served for ever.  A record that is still wanted starts the scan again.  The same for a body that was installed while the database changed the zone again (the ingest thread recorded the new stamp after the install, db_store_commit_begin()):
      * the record has another stamp than the body was asked for, and the scan skipped the zone for the same reason. */
-    const db_stamp_t inst = { done.st_gen, done.st_time };
-    if (db_store_wanted_again(done.view_name, done.zone, done.dropped ? NULL : &inst)) bulk_kick(g);
+    const db_stamp_t got = { done.st.gen, done.st.time, ok ? done.got_np : done.st.np };      /* (refused by the loader: the version that was asked for is not asked for again, one that came since is) */
+    if (db_store_wanted_again(done.view_name, done.zone, done.st_valid ? &done.st : NULL, done.dropped ? NULL : &got)) bulk_kick(g);
   }
   if (!ok && done.loader_failed && dbdir()) {            /* the loader cannot read the zone: mark refused only if the record still holds the stamp this fetch asked for (R2 ingest-stream#1) */
-    const db_stamp_t want = { done.st_gen, done.st_time };
-    const int gd = db_store_commit_begin(done.view_name, done.zone, done.st_valid ? &want : NULL);
-    if (gd == DBC_OK) {
-      dbdir_rec_t rec;
-      if (dbdir()->rec_get(done.view_name, done.zone, &rec)) dbdir()->note_flags(rec.zid, STORE_F_REJECTED_NEW, 0);
-    }
+    const int gd = db_store_commit_begin(done.view_name, done.zone, done.st_valid ? &done.st : NULL);
+    if (gd == DBC_OK) db_store_mark_refused(done.view_name, done.zone, dbreg_reject_flags(why), STORE_F_REJ_LIMIT & ~dbreg_reject_flags(why));
     db_store_commit_end();
   }
   req_fetch_done(g, &done, ok, why);
@@ -4507,6 +5433,11 @@ static void req_fetch_start(ing_t *g, const char *view_name, const char *zone, i
   if (vi < 0) return;
   const uint16_t view = (uint16_t)vi;
   ing_freq_t *e = fetch_find_zone(g, view, zone, KDB_FETCH_FULL);
+  if (e && e->late) {                                    /* (nothing waits for it any more, fetch_late(), and the loader reads nothing else of the first stream until this request is answered) */
+    g->req_outcome = ROUT_FAILED;
+    snprintf(g->req_reason, sizeof(g->req_reason), "%s", freq_outdated(e) ? "the loader is still reading older versions of the zone; the newest is asked for when one of them is over" : "the loader is still reading the zone; its data is taken when it comes");
+    return;
+  }
   if (e) {                                               /* already on its way (the scan or a query asked): the answer waits for that one */
     e->reqfetch = true;
     g->req_wait = true;
@@ -4531,10 +5462,8 @@ static void req_fetch_start(ing_t *g, const char *view_name, const char *zone, i
   snprintf(r->view_name, sizeof(r->view_name), "%s", view_name);
   snprintf(r->zone, sizeof(r->zone), "%s", zone);
   r->zh = dns_name_hash_ci(r->zone);
-  if (!nonstore) {
-    r->v_valid = dbreg_zone_version(view_name, zone, &r->v_sid, &r->v_serial);
-    freq_stamp(r, view_name, zone);
-  }
+  if (!nonstore) r->v_valid = dbreg_zone_version(view_name, zone, &r->v_sid, &r->v_serial);
+  freq_stamp(r, view_name, zone);                        /* (a secondary too: its settings are for this stamp, whether the zone was a primary or not) */
   g->nfreq++;
   atomic_store_explicit(&g_fq_inflight, g->nfreq, memory_order_relaxed);
   atomic_fetch_add_explicit(&g_fetch_issued, 1, memory_order_relaxed);
@@ -4581,7 +5510,10 @@ static void fetch_job_finish(ing_t *g, ing_job_t *j) {
     bool ok = j->status != KDB_ST_REJECTED;
     if (ok && !j->summary) g->since_retire++;
     if (r) {
+      r->answered = true;
+      r->got_np = j->zkind != KDB_ZK_PRIMARY;
       r->dropped = ok && !j->summary && j->status == KDB_ST_UNCHANGED;
+      if (j->sec_again || (!ok && (j->sec || (j->iv_st_valid && j->iv_st.np) || (j->skip && j->iv_st_valid) || (!j->oom && (dbreg_reject_flags(j->reason) & STORE_F_REJ_LIMIT))))) r->sec_res = j->sec_again || j->oom ? SECR_LATER : SECR_REFUSED;      /* (refused: the zone stays what it is; skip: a primary too.  A body that is refused marks the record) */
       if (r->reqfetch) {                                 /* 0.7 WP7b: what became of the zone a reload asked for */
         g->rf_has = true;
         g->rf_id = r->id;
@@ -4602,18 +5534,47 @@ static void fetch_fail_all(ing_t *g, const char *why) {
     if (g->freq[i].active) fetch_complete(g, &g->freq[i], false, why);
 }
 
+/* A body did not come in time.  The loader says nothing while it reads a zone, so this may be a zone that takes long: it was thrown away when it came, and asked for again, for ever.  The request stays (nobody asks for the zone a
+ * second time: fetch_find_zone(); the body is taken when it comes, if the record still wants it), but nothing waits for it: its place goes to the queries, `karictl reload` is answered, and a view is tried with another zone.
+ * The queries that wait have their own time (park-timeout). */
+static void fetch_late(ing_t *g, ing_freq_t *r, const char *why) {
+  late_set(g, r, true);
+  atomic_fetch_add_explicit(&g_fetch_timeouts, 1, memory_order_relaxed);
+  g->dd_tmo++;
+  dbv_late(g, r, false, why);
+  r->probe = false;
+  if (r->placed) park_place_give();
+  r->placed = false;
+  if (r->reqfetch) req_fetch_done(g, r, false, why);
+  r->reqfetch = false;
+}
 static void fetch_expire(ing_t *g) {
   if (g->nfreq == 0) return;
-  int64_t now = dns_mono_ms();
-  for (uint32_t i = 0; i < ING_FETCH_MAX; i++)
-    if (g->freq[i].active && now - g->freq[i].sent_ms >= g_ing_fetch_timeout_ms) {
-      g->freq[i].timedout = true;
-      atomic_fetch_add_explicit(&g_fetch_timeouts, 1, memory_order_relaxed);
-      fetch_complete(g, &g->freq[i], false, "the loader did not answer in time");
+  static const char why[] = "the loader did not answer in time";
+  const int64_t now = dns_mono_ms();
+  const int64_t tmo = atomic_load_explicit(&g_ing_fetch_timeout_ms, memory_order_relaxed), gone = atomic_load_explicit(&g_ing_fetch_gone_ms, memory_order_relaxed);
+  const bool look = g->nblate + g->nqlate > 0 && now - g->late_look_ms >= 250;      /* (this runs at every turn of the thread) */
+  if (look) g->late_look_ms = now;
+  for (uint32_t i = 0; i < ING_FETCH_MAX; i++) {
+    ing_freq_t *const r = &g->freq[i];
+    const int64_t age = now - r->sent_ms;
+    if (!r->active || age < tmo) continue;
+    if (g->fetch_fd >= 0) {
+      if (g->fcur && g->fcur->fetch_id == r->id) continue;                /* (its body is coming: zone_stall_check() looks after one that stops) */
+      if (!r->late && now - g->f_rx_ms < tmo && age < ING_LATE_BUSY * tmo) continue;
+      if (r->mode == KDB_FETCH_FULL && age < gone && g->nfreq < ING_FETCH_MAX - ING_LATE_ROOM) {
+        if (!r->late) fetch_late(g, r, why);
+        else if (look) dbv_late(g, r, true, why);
+        continue;
+      }
     }
+    r->timedout = true;
+    atomic_fetch_add_explicit(&g_fetch_timeouts, 1, memory_order_relaxed);
+    fetch_complete(g, r, false, why);
+  }
 }
 
-/* the requests the workers have pushed since the last time */
+
 /* D1a milestone 4: the zones to read although no query asked for them yet (a pinned zone that came as a summary; the warm-up of step 7 will use the
  * same list).  They go after the requests of the queries, at most ING_WARM_NFREQ in flight, and a zone that cannot be asked for now (the rate, the
  * limit) waits at the end of the list. */
@@ -4723,7 +5684,7 @@ static void warm_drop_hot(ing_t *g) {
   atomic_store_explicit(&g_warm_n, (uint32_t)g->nwarm, memory_order_relaxed);
 }
 static int warm_hot_gate(ing_t *g) {
-  if (g->nfreq - g->nbulk >= fetch_sub_limit(ING_WARM_NFREQ)) return 0;      /* (the fill's bodies do not count: they have their own limit, fill_limit()) */
+  if (fetch_fg(g) >= fetch_sub_limit(ING_WARM_NFREQ)) return 0;      /* (the fill's bodies do not count: they have their own limit, fill_limit()) */
   if (dbreg_cache_limit()) {
     /* the zones in flight are not in the resident bytes yet: estimate them from what the zones of the list added so far (a zone of the list is about that big);
      * until one is in, one at a time.  The mark is the cache manager's high water mark: no zone is taken out of memory to make room for the warm-up. */
@@ -4739,7 +5700,7 @@ static int warm_hot_gate(ing_t *g) {
       warm_drop_hot(g);
       return -1;
     }
-    if (g->nfreq - g->nbulk >= atomic_load_explicit(&g_fetch_conc, memory_order_relaxed) || dbreg_cache_over_limit()) return 0;
+    if (fetch_fg(g) >= atomic_load_explicit(&g_fetch_conc, memory_order_relaxed) || dbreg_cache_over_limit()) return 0;
   }
   return park_rate_check(dns_mono_ms(), true) ? 1 : 0;        /* the bucket is at least half full (and has a token): the queries come first */
 }
@@ -4949,7 +5910,7 @@ static void fetch_issue(ing_t *g) {
       g->fmore = true;
       break;
     }
-    if (handled == 1 && !g->qonly && g->nbulk < bulk_reserve() && bulk_take(g, &q, &bulk_zid, &bulk_back, &bulk_np, &bulk_sid)) {      /* 0.7 fix 8: the fill's own share, once in a pass, whatever waits */
+    if (handled == 1 && !g->qonly && fill_room(g, bulk_reserve()) && bulk_take(g, &q, &bulk_zid, &bulk_back, &bulk_np, &bulk_sid)) {      /* 0.7 fix 8: the fill's own share, once in a pass, whatever waits */
       warm = hot = false;
       bulk = true;
     } else if (g->nlq > 0 && g->lq_turn && lq_pump_one(g)) {      /* 0.7: a lookup, in its turn (the lookups and the fetches that wait take places by turns) */
@@ -5010,7 +5971,7 @@ static void fetch_issue(ing_t *g) {
       } else if (!dbreg_warm_take(q.view, q.zone, &whole)) continue;
       /* it came into memory meanwhile, was deleted, or has nothing to read for (not pinned, has an apex) */
       q.mode = whole ? KDB_FETCH_FULL : KDB_FETCH_SUMMARY;         /* a pinned zone whole; any other zone in the list is there for its apex */
-      if ((whole && g->nfreq - g->nbulk >= fetch_sub_limit(ING_WARM_NFREQ)) || (!whole && g->nsum >= fetch_sub_limit(ING_SUMMARY_NFREQ))) {      /* the zones nobody asked for yet wait for a free place */
+      if ((whole && fetch_fg(g) >= fetch_sub_limit(ING_WARM_NFREQ)) || (!whole && g->nsum >= fetch_sub_limit(ING_SUMMARY_NFREQ))) {      /* the zones nobody asked for yet wait for a free place */
         warm_add_ex(g, q.view, q.zone, hot, false);
         break;
       }
@@ -5040,7 +6001,7 @@ static void fetch_issue(ing_t *g) {
     ing_freq_t *r = fetch_find_zone(g, (uint16_t)vi, q.zone, q.mode);
     /* 0.7 first-fill latency: a request of a query (or a transfer) does not join a body of the fill on its way: the loader reads the fill after every query (fq_pick(), karidns_dbloader.c),
      * so the query would wait behind the fill.  It makes its own request, of its priority; the body that comes second is dropped as unchanged (the version is the one the first installed) */
-    if (r && !(r->bulk && q.mode == KDB_FETCH_FULL && q.prio == KDB_FETCH_PRIO_QUERY && !bulk && !warm)) continue;
+    if (r && (freq_outdated(r) || !(r->bulk && q.mode == KDB_FETCH_FULL && q.prio == KDB_FETCH_PRIO_QUERY && !bulk && !warm))) continue;      /* (outdated: two are out, fetch_find_zone()) */
     r = NULL;
     /* a worker that found the zone claimed asked without a claim (B2 M1): the claimed request is queued, and it takes the place and the token, starts the fetch and wakes every
      * worker (the completion), or fails them all (fetch_refuse()).  This request would be a second one for the same zone, so it is dropped. */
@@ -5093,8 +6054,7 @@ static void fetch_issue(ing_t *g) {
             continue;
           }
           if (bulk) {                                       /* (0.7 WP7b: the scan stands before the zone again; it is asked for at the next pass) */
-            g->bg_zid = bulk_back;
-            if (bulk_np) db_recon_scan_retry(bulk_zid);
+            bulk_put_back(g, bulk_zid, bulk_back, bulk_np);
             break;
           }
           if (warm) {
@@ -5123,8 +6083,7 @@ static void fetch_issue(ing_t *g) {
           continue;
         }
         if (bulk) {                                       /* (0.7 WP7b: the scan stands before the zone again; it is asked for at the next pass) */
-          g->bg_zid = bulk_back;
-            if (bulk_np) db_recon_scan_retry(bulk_zid);
+          bulk_put_back(g, bulk_zid, bulk_back, bulk_np);
           break;
         }
         if (warm) {
@@ -5148,8 +6107,7 @@ static void fetch_issue(ing_t *g) {
         continue;
       }
       if (bulk) {                                       /* (0.7 WP7b: the scan stands before the zone again; it is asked for at the next pass) */
-        g->bg_zid = bulk_back;
-            if (bulk_np) db_recon_scan_retry(bulk_zid);
+        bulk_put_back(g, bulk_zid, bulk_back, bulk_np);
         break;
       }
       if (warm) {
@@ -5194,6 +6152,11 @@ static void fetch_issue(ing_t *g) {
       r->bulk = true;
       r->nonstore = bulk_np;
       r->bzid = bulk_zid;
+      r->later = g->lt_has;
+      r->sec_tries = g->lt_has ? g_lt_cur.tries : 0;
+      g->lt_has = false;
+      r->probe = g->bg_probe != 0;
+      g->bg_probe = 0;
       r->sid = bulk_sid;
       g->nbulk++;
       db_recon_note_fetch(DBR_IN_FLIGHT, g->nbulk);
@@ -5294,10 +6257,10 @@ static void on_fetch_begin(ing_t *g, const kdb_zone_begin_t *zb) {
     j->iv_sid = r->v_sid;
     j->iv_serial = r->v_serial;
   }
-  if (r && r->st_valid) {                                /* 0.7 WP7b */
+  if (r && r->st_valid) {                                /* 0.7 WP7b (the zone may be of the other kind than the record: the loader read a change that is not recorded here yet.  It is used, while the record is still the one that asked) */
     j->iv_st_valid = true;
-    j->iv_st_gen = r->st_gen;
-    j->iv_st_time = r->st_time;
+    j->iv_st = r->st;
+    j->sec_tries = r->sec_tries;
   }
   job_free(g->fcur);
   g->fcur = j;
@@ -5331,8 +6294,12 @@ static void on_fetch_failed(ing_t *g, const kdb_zone_failed_t *zf) {
   if (strcmp(reason, KDB_FETCH_BUSY_REASON) == 0) {
     atomic_fetch_add_explicit(&g_fq_loader_busy, 1, memory_order_relaxed);
     r->busy = true;
+  } else if (zf->not_read) {                             /* (the database is away, locked, or a statement failed: nothing is marked, and the zone is asked for again at its time, as after "busy") */
+    r->unread = r->later = true;
+    r->answered = false;                                 /* (a lookup's answer came before, not its body) */
   } else {
-    r->loader_failed = true;
+    r->answered = r->loader_failed = true;
+    if (dbreg_reject_flags(reason) & STORE_F_REJ_LIMIT) r->sec_res = r->sent_ms <= g->rel_ms ? SECR_LATER : SECR_REFUSED;      /* (later: the read may have begun with the configuration of before, loader_config_taken()) */
   }
   fetch_complete(g, r, false, reason);
 }
@@ -5347,6 +6314,7 @@ static void on_lookup_result(ing_t *g, const kdb_lookup_result_t *l) {
     return;
   }
   lookup_hist(dns_mono_ns() - r->lk_t0);
+  r->answered = true;
   if (!l->found) {
     atomic_fetch_add_explicit(&g_lk_none, 1, memory_order_relaxed);
     fetch_complete(g, r, true, NULL);                    /* (the place is free at once) */
@@ -5463,6 +6431,7 @@ static void on_fetch_readable(ing_t *g) {
         return;
       }
       g->f_rx_ms = dns_mono_ms();
+      if (g->fcur && !g->fcur->unsolicited) dbv_seen(g, g->fcur->view_name);
       if (kdb_framer_feed(&g->ffr, g->frbuf, (size_t)n) != KDB_OK) {
         fetch_protocol_error(g, g->ffr.reason);
         return;
@@ -5487,6 +6456,7 @@ static void on_fetch_readable(ing_t *g) {
       handle_fetch_msg(g, &msg);
       if (fillmsg) g->fill_ns += dns_mono_ns() - tm0;
       if (g->fetch_fd < 0) return;
+      if (msg.type == KDB_T_ZONE_BEGIN && g->fcur && !g->fcur->unsolicited) dbv_seen(g, g->fcur->view_name);
       if (ing_yield(t0, ++handled)) {
         g->fresume = true;
         return;
@@ -5531,7 +6501,13 @@ static void hold_check(ing_t *g) {
   g->hold = false;
   atomic_store_explicit(&g_warm_done_ms, now - g->hold_start_ms, memory_order_relaxed);
   atomic_store_explicit(&g_warm_done, true, memory_order_release);
-  if (done)
+  uint32_t nlate = 0;                                    /* (they are waited for no longer, late_set()) */
+  for (uint32_t i = 0; i < ING_FETCH_MAX && g->nqlate > 0; i++) nlate += g->freq[i].active && g->freq[i].hot && g->freq[i].late;
+  if (done && nlate)
+    syslog(LOG_INFO, "[DB] warm-before-serve: the hot list is read but for %u zone(s) that the loader takes long for (%llu zone(s) loaded, %llu failed); accepting queries after %lld ms", nlate,
+           (unsigned long long)atomic_load_explicit(&g_wl_loaded, memory_order_relaxed), (unsigned long long)atomic_load_explicit(&g_wl_failed, memory_order_relaxed),
+           (long long)(now - g->hold_start_ms));
+  else if (done)
     syslog(LOG_INFO, "[DB] warm-before-serve: the hot list is read (%llu zone(s) loaded, %llu failed); accepting queries after %lld ms",
            (unsigned long long)atomic_load_explicit(&g_wl_loaded, memory_order_relaxed), (unsigned long long)atomic_load_explicit(&g_wl_failed, memory_order_relaxed),
            (long long)(now - g->hold_start_ms));
@@ -5583,6 +6559,7 @@ static void fetch_adopt(ing_t *g, int fd) {
         if (r->lkst == LKS_ASK && r->mode == KDB_FETCH_LOOKUP_FULL && !(g->loader_feat & KDB_FEAT_LOOKUP_BODY)) r->mode = KDB_FETCH_LOOKUP;      /* (the new loader has not said it has the body: it is asked what every loader that looks up answers) */
       }
       r->sent_ms = dns_mono_ms();
+      late_set(g, r, false);
       (void)fetch_send_req(g, r);
     }
   if (g->fetch_fd >= 0 && g->fout_off < g->fout_len) fetch_flush(g);
@@ -5819,63 +6796,108 @@ bool db_ingest_xfr_restore_post(const char *view, const char *zone) {
 
 /* the members of a catalog consumer whose copy was restored (RFC 9432 §5): its catalog is read from the restored version as a transfer of it would, so that the members (with their own copies)
  * are there before the primary answers.  After the registration: the delta is published first, so that the consumer is in the snapshot the membership is made against. */
-static void consumer_members(zone_db_entry_t *e, const char *view) {
+static void consumer_members(const char *view, const char *zone) {
   if (g_ing.nbuilders) return;                           /* (a builder thread: the snapshot is the stream thread's to publish; the members come with the next transfer of the consumer) */
   apply_delta(&g_ing);
+  zone_db_entry_t *const e = dbreg_pin_entry(view, zone);      /* (registered: the zone may be deleted meanwhile) */
+  if (!e) return;
   rcu_aux_read_lock();
   server_config_t *cfg = acquire_config_snapshot();
   const zone_config_t *zc = zone_entry_config(cfg, e);
-  if (zc && zc->is_catalog) catalog_process_membership(e, zc, view);
+  if (e->is_secondary && zc && zc->is_catalog) catalog_process_membership(e, zc, view);
   release_config_snapshot(cfg);
   rcu_aux_read_unlock();
+  xfr_entry_release(e);
 }
 
 /* one job: the zone gets its entry from the copy when it has none (the loader's job may have made it already, with the copy restored), the reconcile's record of the zone (STORE_F_NONSTORE)
  * still names a row of the same identity (its domains.id; the row may have been deleted, renamed or purged while the server was stopped: then the copy goes), and the settings the copy names
  * are in settings.dat (else the zone waits for the loader, as before). */
 static uint64_t g_xr_restored, g_xr_dropped, g_xr_waiting;
-static void xr_one(ing_t *g, const xr_job_t *q) {
-  drain_name(g, q->view, q->zone);
-  if (!xfr_store_active() || dbreg_lookup_entry(q->view, q->zone)) return;
+static bool xr_restore(const xr_job_t *q) {             /* true: the zone has its entry, with the data of the copy */
   int kind = 0;
   uint32_t settings = 0;
   uint64_t identity = 0;
-  if (!xfr_store_db_copy(q->view, q->zone, &kind, &settings, &identity)) return;    /* (gone or made KNOWN meanwhile) */
+  if (!xfr_store_db_copy(q->view, q->zone, &kind, &settings, &identity)) return false;    /* (gone or made KNOWN meanwhile) */
   int64_t sid = 0;
-  if (!db_store_nonstore_sid(q->view, q->zone, &sid) || xfr_identity(kind, q->zone, q->view, NULL, sid) != identity) {
+  bool image = false;
+  const int need = db_store_copy_need(q->view, q->zone, &sid, &image);
+  if (need < 0) return false;                            /* (the record cannot be read: the copy stays) */
+  if (need == 0 ||      /* (a record without an image: a secondary's, or of a secondary that is to become a primary and whose body is not stored yet) */
+      xfr_identity(kind, q->zone, q->view, NULL, sid) != identity) {
     xfr_store_db_copy_drop(q->view, q->zone, identity);
     g_xr_dropped++;
-    return;
+    return false;
   }
   zone_ext_shared_t *sh = db_store_settings_by_id(settings);
   if (!sh) {
     g_xr_waiting++;
     syslog(LOG_INFO, "[DB] zone '%s' (view '%s'): the settings its stored copy names are not in settings.dat; it waits for the loader", q->zone, q->view);
-    return;
+    return false;
   }
   zone_db_entry_t *e = new_db_entry(q->view, q->zone, sh, kind == XFR_K_DB_CONSUMER ? KDB_ZK_CATALOG : KDB_ZK_SECONDARY);
   zone_x_t *x = e ? zone_x_need(e) : NULL;
   if (!x) {
     if (e) free_zone_db_entry(e);
-    return;
+    return false;
   }
   atomic_store_explicit(&x->xfr_db_sid, sid, memory_order_release);
   if (!xfr_store_db_restore(e)) {                        /* (a damaged image, another serial, a copy of another zone: logged and handled there; the loader's job makes the entry) */
     free_zone_db_entry(e);
-    return;
+    return false;
   }
   /* the registry learns the zone as from the loader's job (serial 0, no digest: the loader's own job compares nothing of it and finds the entry) */
   static const uint8_t zero[32];
   bool shadowed = false;
   if (dbreg_commit(q->view, q->zone, e, true, sid, 0, zero, &shadowed) != 0) {
     free_zone_db_entry(e);
-    return;
+    return false;
   }
   g_xr_restored++;
-  if (kind == XFR_K_DB_CONSUMER) consumer_members(e, q->view);
+  if (kind == XFR_K_DB_CONSUMER) consumer_members(q->view, q->zone);
+  return true;
 }
 
+/* ... and the record of a zone that was in the middle of its change from a primary to a secondary when the process ended, which still has the image of the primary (dns_db_store.c, "the order of the writes"): it goes
+ * when the copy is restored; without a copy of the zone, or with one that cannot be used and has the same data, the zone is a primary again.  A copy with the data of a transfer that cannot be used now waits for
+ * the loader or the next transfer: the older data does not come back.  false: the record could not be written, again later. */
+static bool xr_one(ing_t *g, const xr_job_t *q) {
+  drain_name(g, q->view, q->zone);
+  if (!xfr_store_active() || dbreg_lookup_entry(q->view, q->zone)) return true;
+  const bool restored = xr_restore(q);
+  if (db_store_handover_state(q->view, q->zone) != HOS_KEPT) return true;
+  if (restored) {
+    (void)db_store_handover_done(q->view, q->zone);
+    return true;
+  }
+  if (xfr_store_db_copy_state(q->view, q->zone) == XFR_COPY_TRANSFER) {
+    db_stamp_t st;                                       /* (a zone that is to be a primary again: its older image goes, and a query that asks for it waits for the body) */
+    if (db_store_zone_stamp(q->view, q->zone, &st, NULL) && !st.np) (void)db_store_handover_done(q->view, q->zone);
+    return true;
+  }
+  if (!db_store_handover_undo(q->view, q->zone, -1)) return false;
+  syslog(LOG_NOTICE, "[DB] zone '%s' (view '%s'): the server stopped while the zone became a secondary; it answers as the primary it was, and the change is made when the loader sends its settings", q->zone, q->view);
+  return true;
+}
+
+static xr_job_t *g_xr_later;                             /* (this thread's) the jobs whose record could not be written, and when they are looked at again */
+static int64_t g_xr_later_ms;
+#define XR_LATER_MS 1000
 static void xr_run(ing_t *g) {
+  if (g_xr_later && dns_mono_ms() >= g_xr_later_ms) {
+    xr_job_t *q = g_xr_later, *keep = NULL;
+    g_xr_later_ms = dns_mono_ms() + XR_LATER_MS;
+    while (q) {
+      xr_job_t *n = q->next;
+      if (xr_one(g, q)) free(q);
+      else {
+        q->next = keep;
+        keep = q;
+      }
+      q = n;
+    }
+    g_xr_later = keep;
+  }
   if (atomic_load_explicit(&g_xr_n, memory_order_acquire) == 0) return;
   for (;;) {
     pthread_mutex_lock(&g_xr_mu);
@@ -5891,8 +6913,12 @@ static void xr_run(ing_t *g) {
     void (*h)(const char *) = atomic_load_explicit(&db_ingest_test_xfr_job_hook, memory_order_acquire);
     if (h) h(q->zone);
 #endif
-    xr_one(g, q);
-    free(q);
+    if (xr_one(g, q)) free(q);
+    else {
+      if (!g_xr_later) g_xr_later_ms = dns_mono_ms() + XR_LATER_MS;
+      q->next = g_xr_later;
+      g_xr_later = q;
+    }
     xfr_store_db_job_done();
   }
   static uint64_t said;
@@ -5912,10 +6938,8 @@ static void xr_run(ing_t *g) {
  * thread itself does not read the stream (paused: a frame held for the reconcile thread, the read event off, frames left in the framer).  An open
  * batch between two zones has no such limit: the loader reads the database then. */
 static bool zone_stalled(const ing_job_t *j, int64_t *rx, bool paused, int64_t now) {
-  if (!j || paused) {
-    *rx = now;
-    return false;
-  }
+  if (paused) *rx = now;
+  if (!j || paused) return false;                        /* (with no zone open the time stays what it is: fetch_expire() asks it how long the loader has said nothing.  A zone that begins later begins with a read, which sets it) */
   return now - *rx >= atomic_load_explicit(&g_ing_zone_stall_ms, memory_order_relaxed);
 }
 
@@ -6033,13 +7057,13 @@ static void *ingest_thread(void *arg) {
   for (;;) {
     xr_run(g);                                           /* 0.7 P3: the restore jobs of the database secondaries' copies (also those posted before this thread ran) */
     struct timespec ts, *tp = NULL;
-    int64_t wait_ms = -1;
+    int64_t wait_ms = g_xr_later ? XR_LATER_MS : -1;
     if (dbreg_pending_count() > 0) {                     /* new zones are waiting to become visible */
       wait_ms = (dbreg_garbage_due() && !g->delta_failed) ? 0 : g->last_delta_ms + delta_interval_ms() - dns_mono_ms();
       if (wait_ms < 0) wait_ms = 0;
     }
     if (g->nfreq > 0) {                                  /* fetches in flight: look at their deadlines */
-      int64_t tick = g_ing_fetch_timeout_ms / 10;
+      int64_t tick = atomic_load_explicit(&g_ing_fetch_timeout_ms, memory_order_relaxed) / 10;
       if (tick > 1000) tick = 1000;
       if (tick < 10) tick = 10;
       if (wait_ms < 0 || wait_ms > tick) wait_ms = tick;
@@ -6049,6 +7073,12 @@ static void *ingest_thread(void *arg) {
     if ((g->nwq > 0 || g->nlq > 0) && (wait_ms < 0 || wait_ms > ING_WQ_TICK_MS)) wait_ms = ING_WQ_TICK_MS;     /* 0.7 P-B: requests wait (for the bucket, room, a place): look again, and at their deadlines */
     if (s_shed_since && dns_mono_ms() < s_shed_last_ms + (int64_t)atomic_load_explicit(&g_park_timeout_ms, memory_order_relaxed) && (wait_ms < 0 || wait_ms > ING_WQ_TICK_MS))
       wait_ms = ING_WQ_TICK_MS;                          /* 0.7: names are remembered as shed: look again soon, to forget them when this thread has caught up (shed_release_check()) */
+    const int64_t lw = later_wait(g);                    /* (a place or the bucket may be what it waits for: not more often than the other requests that wait) */
+    if (lw >= 0 && (wait_ms < 0 || wait_ms > lw)) wait_ms = lw > 50 ? lw : 50;
+    const int64_t aw = again_wait();                     /* (a version that the store did not take is written again) */
+    if (aw >= 0 && (wait_ms < 0 || wait_ms > aw)) wait_ms = aw;
+    const int64_t ww = wr_wait(g);                       /* (a zone that a failing disk did not take is asked for, or all of them after a write that worked) */
+    if (ww >= 0 && (wait_ms < 0 || wait_ms > ww)) wait_ms = ww;
     if (g->hold && (wait_ms < 0 || wait_ms > 50)) wait_ms = 50;           /* warm-before-serve: look at the warm-up and the time often */
     if (g->cur || g->fcur) {                                               /* D-L4: a zone is open on a stream: look at its stall clock (zone_stall_check()) */
       int64_t tick = atomic_load_explicit(&g_ing_zone_stall_ms, memory_order_relaxed) / 10;
@@ -6132,8 +7162,10 @@ static void *ingest_thread(void *arg) {
     if (g->inv_active) pump_inventory(g);
     zone_stall_check(g);
     if (g->need_cleanup) cleanup_stream_state(g);
+    again_run(g);
+    wr_run(g);
     maybe_apply_delta(g);
-    if (g->nwarm > 0 || g->fmore || g->nwq > 0 || g->nlq > 0 || g->bg_on || park_fetch_pending()) fetch_issue(g);
+    if (g->nwarm > 0 || g->fmore || g->nwq > 0 || g->nlq > 0 || g->bg_on || later_wait(g) == 0 || park_fetch_pending()) fetch_issue(g);
     shed_release_check(g);
     apex_walk_step(g);
     fetch_expire(g);
@@ -6169,7 +7201,7 @@ bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd) {
     if (v >= 1 && v <= 3600) g_dd_window_ms = (int64_t)v * 1000;
     const char *ft = getenv("KARIDNS_TEST_FETCH_TIMEOUT_MS"); /* (review #279, B: the time the ingest thread waits for a fetch, so that a test sees bodies of the fill expire) */
     const unsigned long fv = ft && *ft ? strtoul(ft, NULL, 10) : 0;
-    if (fv >= 100 && fv <= 600000) g_ing_fetch_timeout_ms = (int64_t)fv;
+    if (fv >= 100 && fv <= 600000) atomic_store_explicit(&g_ing_fetch_timeout_ms, (int64_t)fv, memory_order_relaxed);
   }
 #endif
   static struct ing_wq *s_wq;
@@ -6684,7 +7716,7 @@ size_t db_ingest_status(const char *zone, const char *view, char *out, size_t ca
         const bool has_rr = dbdir()->rec_get(info[i].view, canon, &rr);
         if (has_rr && rr.state == STORE_STATE_KNOWN)         /* 0.7 WP7b: the reconcile has the zone, its body is not here yet */
           st_append(&c, "zone %s view %s: source id %lld, in the zone store without a body yet (not in memory; %s): the body is fetched in the background, or when a query asks for it\n", canon, info[i].view,
-                    (long long)info[i].source_id, (rr.flags & STORE_F_REJECTED_NEW) ? "refused: the loader cannot read it or the Backend rejected it; asked for again when the database says another version" : "asked for");
+                    (long long)info[i].source_id, (rr.flags & STORE_F_REJECTED_NEW) ? "refused: the loader cannot read it or the Backend rejected it; asked for again when the database says another version, and one over a limit when the configuration changes" : "asked for");
         else
           st_append(&c, "zone %s view %s: source id %lld, serial %u, status %s (in the zone store, not in memory: it is attached when a query needs it)%s%s%s\n", canon, info[i].view,
                     (long long)info[i].source_id, (unsigned)info[i].serial, info[i].last_result == DBREG_REJECTED ? "rejected" : "applied", has_rr && (rr.flags & STORE_F_STALE) ? "; the database has another version, its body is fetched in the background" : has_rr && (rr.flags & STORE_F_SIGNER_HELD) ? "; the database has another version, which waits for the signer (signer-wait)" : "",
@@ -6795,14 +7827,14 @@ size_t db_ingest_status(const char *zone, const char *view, char *out, size_t ca
               (unsigned long long)cs.xfr[DBREG_XFR_SUMMARY], (unsigned long long)cs.xfr_marked, (unsigned)atomic_load_explicit(&g_xfr_timeout_ms, memory_order_relaxed));
     if (cs.limit)
       st_append(&c, "cache: limit=%llu resident=%llu retired=%llu previous=%llu inflight=%llu held=%llu long_reader=%d evictions=%llu rounds=%llu cold=%llu marked=%llu misses=%llu "
-                    "shed=%llu pinned=%llu peak=%llu victim_freq=%u room_evictions=%llu room_relaxed=%llu room_waits=%llu room_timeouts=%llu room_waiting=%u limit_default=%d\n",
+                    "shed=%llu pinned=%llu peak=%llu victim_freq=%u room_evictions=%llu room_relaxed=%llu room_waits=%llu room_timeouts=%llu room_waiting=%u limit_default=%d secondary=%llu\n",
                 (unsigned long long)cs.limit, (unsigned long long)cs.resident, (unsigned long long)cs.retired, (unsigned long long)cs.previous, (unsigned long long)cs.inflight, (unsigned long long)cs.held, cs.long_reader ? 1 : 0,
                 (unsigned long long)cs.evictions, (unsigned long long)cs.rounds, (unsigned long long)cs.cold, (unsigned long long)cs.marked,
                 (unsigned long long)cs.misses, (unsigned long long)atomic_load_explicit(&g_fetch_shed, memory_order_relaxed),
                 (unsigned long long)cs.pinned_bytes, (unsigned long long)cs.peak, (unsigned)cs.victim_freq,
                 (unsigned long long)cs.room_evictions, (unsigned long long)cs.room_relaxed, (unsigned long long)atomic_load_explicit(&g_room_waits, memory_order_relaxed),
                 (unsigned long long)atomic_load_explicit(&g_room_timeouts, memory_order_relaxed), (unsigned)atomic_load_explicit(&g_room_waiting, memory_order_relaxed),
-                atomic_load_explicit(&g_limit_default, memory_order_relaxed) ? 1 : 0);
+                atomic_load_explicit(&g_limit_default, memory_order_relaxed) ? 1 : 0, (unsigned long long)cs.sec_bytes);
     else
       st_append(&c, "cache: no memory-limit (every database zone stays in memory)\n");
     st_append(&c, "apex: asked=%llu answered=%llu walking=%d walks=%llu queued=%u (summaries asked for after a reload, for the apex of zones out of memory; queued: zones in the list that wait for a free place or a token)\n",

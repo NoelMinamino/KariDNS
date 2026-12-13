@@ -4630,12 +4630,12 @@ static void test_space(int mode) {
   CHECK(first_known != 0);
   CHECK(st.degraded_puts >= 20);
   CHECK(st.enospc_events >= st.degraded_puts);
-  CHECK_EQ(log_count(3, "no room for zone images"), 1);                    /* once a minute: the degraded state began (degraded_begin() says it) */
+  CHECK_EQ(log_count(3, "no room for zone images"), 1);                    /* once: the degraded state began (degraded_begin() says it) */
   /* the state now: still degraded, or it ended since the last degraded put (room can come back between the puts and this read, see below: CI flake row 106, 26 degraded
    * puts and the state over at this store_stats()); then the end was said and every mark of the state went with it */
   for (int k = 0; k < 20; k++) {                                         /* (an end that runs on another thread now: its marks and its line are not one step; up to 2 s for them) */
     const bool deg = (st.state & STORE_ST_DEGRADED_NOSPC) && st.space_level == 2 && st.degraded_since_unix != 0;
-    const bool ended = !(st.state & STORE_ST_DEGRADED_NOSPC) && st.space_level != 2 && st.degraded_since_unix == 0 && log_count(6, "there is room again") >= 1;
+    const bool ended = !(st.state & STORE_ST_DEGRADED_NOSPC) && st.space_level != 2 && st.degraded_since_unix == 0 && log_count(5, "there is room again") >= 1;
     if (deg || ended) break;
     usleep(100000);
     store_stats(s, &st);
@@ -4645,7 +4645,7 @@ static void test_space(int mode) {
     CHECK(st.degraded_since_unix != 0);
   } else {
     printf("  (the room came back before the check: free %" PRIu64 ")\n", st.fs_free_bytes);
-    CHECK(log_count(6, "there is room again") >= 1);
+    CHECK(log_count(5, "there is room again") >= 1);
     CHECK(st.space_level != 2);
     CHECK_EQ(st.degraded_since_unix, 0);
   }
@@ -4662,28 +4662,31 @@ static void test_space(int mode) {
     after_known += rec && zi.state == STORE_STATE_KNOWN;
   }
   CHECK(after_known >= 20);                                               /* (most of them: the disk stays full) */
-  /* a changed zone that is stored loses its image (its old record is released) and gets the new version as a record */
+  /* a changed zone that is stored keeps its record and its image: the put is refused, and the store is (still) degraded */
   /* (the "disk" is made full again first: room may have come back meanwhile, as said above, and the put would store the image: CI flake row 20, free 304872 of a
    * reserve of 262144 when the put was made.  Half of the reserve free, and the estimate read now) */
   g_fake_cap = dir_usage(d.path) + (int64_t)(256u << 10) / 2;
   store_test_probe(s);
   store_stats_t before;
   store_stats(s, &before);
-  CHECK_EQ(put_i(s, 0, 1005, 7, NULL), 0);
+  CHECK_EQ(put_i(s, 0, 1005, 7, NULL), -ENOSPC);
   {
     store_zone_t zi;
     memset(&zi, 0, sizeof(zi));
     uint32_t z = find_i(s, 0, 1005);
     const bool got = z != STORE_NONE && store_zone_get(s, z, &zi) == 0;
-    CHECK(got && zi.state == STORE_STATE_KNOWN && zi.stamp_gen == 7 && zi.serial == 7);
-    if (!got || zi.state != STORE_STATE_KNOWN) {
+    const bool kept = got && zi.state == STORE_STATE_STORED && zi.stamp_gen == 1 && zi.serial == 1 && verify_i(s, 0, 1005, 1);
+    CHECK(kept);
+    if (!kept) {
       store_stats(s, &st);
       printf("  zone 1005 after the put of version 7: %s, state %u, img_len %u, stamp_gen %" PRIu64 ", serial %u; free %" PRIu64 " of reserve %" PRIu64 ", degraded puts %" PRIu64 "\n",
              got ? "found" : "not found", (unsigned)zi.state, (unsigned)zi.img_len, (uint64_t)zi.stamp_gen, (unsigned)zi.serial, st.fs_free_bytes, st.reserve_bytes, st.degraded_puts);
     }
   }
   store_stats(s, &st);
-  CHECK(st.seg_live_bytes < before.seg_live_bytes);
+  CHECK_EQ(st.seg_live_bytes, before.seg_live_bytes);
+  CHECK_EQ(st.degraded_puts, before.degraded_puts + 1);
+  CHECK(st.state & STORE_ST_DEGRADED_NOSPC);
   check_consistent(s, "space 2");
   /* the recorded versions survive a restart */
   CHECK_EQ(store_close(s), 0);
@@ -4700,6 +4703,7 @@ static void test_space(int mode) {
     store_zone_t zi;
     uint32_t z = find_i(s, 0, first_known);
     CHECK(z != STORE_NONE && store_zone_get(s, z, &zi) == 0 && zi.state == STORE_STATE_KNOWN);
+    CHECK(verify_i(s, 0, 1005, 1));                                     /* (the image that the refused put left) */
   }
   /* the disk is still full: the first put of the new session is kept without an image (the checkpoint reads the free space; the new store would otherwise believe what it read at its open) */
   CHECK_EQ(store_checkpoint(s), 0);
@@ -4707,6 +4711,22 @@ static void test_space(int mode) {
   store_stats(s, &st);
   CHECK_EQ(st.degraded_puts, 1);
   CHECK(st.state & STORE_ST_DEGRADED_NOSPC);
+  /* while it lasts the line comes again from the tick, with nothing refused: every 10 minutes (here every ms, by the hook) */
+  log_clear();
+  atomic_store(&store_test_full_say_ms, 0);
+  CHECK_EQ(store_checkpoint(s), 0);
+  CHECK_EQ(log_count(3, "no room for zone images"), 0);
+  atomic_store(&store_test_full_say_ms, 1);
+  for (int k = 0; k < 100 && log_count(3, "no room for zone images") < 2; k++) {
+    store_tick(s);
+    usleep(100000);
+  }
+  atomic_store(&store_test_full_say_ms, 0);
+  store_stats(s, &st);
+  printf("  the line of the full store: %d time(s) more with nothing refused\n", log_count(3, "no room for zone images"));
+  CHECK(log_count(3, "no room for zone images") >= 2);
+  CHECK(log_count(3, "Changes of the database are not taken until there is room; zones go on answering with what they have") >= 2);
+  CHECK_EQ(st.degraded_puts, 1);
   /* 3. the way back: zones are deleted (the room comes from the cleaner), then a zone is stored again and the state ends */
   log_clear();
   unsigned ndel = 0;
@@ -4724,7 +4744,7 @@ static void test_space(int mode) {
   CHECK(verify_i(s, 0, first_known, 2));
   CHECK(!(st.state & STORE_ST_DEGRADED_NOSPC));
   CHECK_EQ(st.space_level, 0);
-  CHECK(log_count(6, "there is room again") >= 1);
+  CHECK(log_count(5, "there is room again") >= 1);
   CHECK_EQ(st.degraded_since_unix, 0);
   check_consistent(s, "space 3");
   store_test_fs_free = NULL;
@@ -4752,10 +4772,10 @@ static void test_append_fault(void) {
   if (!s) { tdir_free(&d); return; }
   store_view_add(s, "default");
   for (uint32_t i = 0; i < 20; i++) CHECK_EQ(put_i(s, 0, i, 1, NULL), 0);
-  /* the write fails twice (the put and its retry after the cleaner): the zone is kept without an image */
+  /* the write fails twice (the put and its retry after the cleaner): the zone keeps the image it has; a zone that has none is kept without one */
   atomic_store(&g_fault_left, 2);
   store_test_append_fault = fault_append;
-  CHECK_EQ(put_i(s, 0, 5, 2, NULL), 0);
+  CHECK_EQ(put_i(s, 0, 5, 2, NULL), -ENOSPC);
   store_test_append_fault = NULL;
   store_stats_t st;
   store_stats(s, &st);
@@ -4763,8 +4783,20 @@ static void test_append_fault(void) {
   CHECK(st.state & STORE_ST_DEGRADED_NOSPC);
   store_zone_t zi;
   uint32_t z = find_i(s, 0, 5);
-  CHECK(z != STORE_NONE && store_zone_get(s, z, &zi) == 0 && zi.state == STORE_STATE_KNOWN && zi.stamp_gen == 2);
+  CHECK(z != STORE_NONE && store_zone_get(s, z, &zi) == 0 && zi.state == STORE_STATE_STORED && zi.stamp_gen == 1);
+  CHECK(verify_i(s, 0, 5, 1));
   CHECK(verify_i(s, 0, 6, 1));
+  usleep(1100000);                                                       /* (the cleaner is tried again after a second) */
+  atomic_store(&g_fault_left, 2);
+  store_test_append_fault = fault_append;
+  CHECK_EQ(put_i(s, 0, 30, 1, NULL), 0);
+  store_test_append_fault = NULL;
+  {
+    const uint32_t zn = find_i(s, 0, 30);
+    CHECK(zn != STORE_NONE && store_zone_get(s, zn, &zi) == 0 && zi.state == STORE_STATE_KNOWN && zi.stamp_gen == 1);
+  }
+  store_stats(s, &st);
+  CHECK_EQ(st.degraded_puts, 2);
   /* a delete or a flag does not end it; an image that is stored does */
   CHECK_EQ(store_set_flags(s, z, STORE_F_NOTIFY_DUE, 0), 0);
   store_stats(s, &st);
@@ -4781,7 +4813,7 @@ static void test_append_fault(void) {
   store_test_append_fault = NULL;
   CHECK(verify_i(s, 0, 7, 2));
   store_stats(s, &st);
-  CHECK_EQ(st.degraded_puts, 1);
+  CHECK_EQ(st.degraded_puts, 2);
   check_consistent(s, "append fault");
   CHECK_EQ(store_close(s), 0);
   tdir_free(&d);
@@ -4840,14 +4872,16 @@ static void test_xfr_writers(void) {
   store_test_append_fault = NULL;
   CHECK(find_i(s, 0, 50) == STORE_NONE);
   check_consistent(s, "put_ex nospc");
-  /* the same fault without the flag: the old behaviour (KNOWN, degraded) */
+  /* the same fault without the flag: the image stays too, and the store is degraded */
   usleep(1100000);
   atomic_store(&g_fault_left, 2);
   store_test_append_fault = fault_append;
-  CHECK_EQ(put_ex_i(s, 0, 6, 2, 0, NULL), 0);
+  CHECK_EQ(put_ex_i(s, 0, 6, 2, 0, NULL), -ENOSPC);
   store_test_append_fault = NULL;
   store_stats(s, &st);
   CHECK_EQ(st.degraded_puts, st0.degraded_puts + 1);
+  CHECK(st.state & STORE_ST_DEGRADED_NOSPC);
+  CHECK(verify_i(s, 0, 6, 1));
   CHECK_EQ(put_ex_i(s, 0, 6, 3, STORE_PUT_NO_DEGRADE, NULL), 0);         /* (room again: stored, the state ends) */
   CHECK(verify_i(s, 0, 6, 3));
   /* 2. store_set_digest(): digest, settings and flags change; the image, the stamp, the state stay */

@@ -54,6 +54,10 @@ has() { grep -Eq -- "$3" "$T/$2" && pass "$1" || { fail "$1"; head -12 "$T/$2" |
 hasnt() { grep -Eq -- "$3" "$T/$2" && { fail "$1"; grep -E -- "$3" "$T/$2" | head -5 | sed 's/^/         /'; } || pass "$1"; }
 cnt() { grep -Ec -- "$2" "$T/$1" 2>/dev/null; }
 is() { [ "$2" = "$3" ] && pass "$1" || fail "$1 (got '$2', want '$3')"; }
+feat() {   # feat WHAT FILE BITS: the HELLO of the loader has these feature bits (KDB_FEAT_* of dns_db_stream.h), whatever others it has
+    f_n=$(sed -n 's/^HELLO features=\([0-9][0-9]*\)$/\1/p' "$T/$2" | head -1)
+    [ -n "$f_n" ] && [ $((f_n & $3)) -eq $(($3)) ] && pass "$1 (features $f_n)" || fail "$1: features '$f_n', want the bits $3"
+}
 field() {   # field FILE REGEX KEY: the value of KEY= on the first line that matches REGEX
     grep -E -- "$2" "$T/$1" | head -1 | sed -n "s/.* $3=\([^ ]*\).*/\1/p"
 }
@@ -63,7 +67,7 @@ echo "== first fill: a pass over every zone"
 NLIST=$(sqlite3 "$DB" "SELECT count(*) FROM domains WHERE type IN ('NATIVE','MASTER','SLAVE','CONSUMER')")
 run first -- sleep:300
 [ $RC -eq 0 ] && pass "the harness ran to the end (every message went through the Backend's state machine)" || { fail "the harness failed (status $RC)"; cat "$T/first.out" "$T/first.err" | head -20; }
-has "the loader says it has the store protocol (HELLO features 127: the store protocol, the lookup of names, the body of the zone with the answer of a lookup, zone images (0.7 M3), the store error of a batch (0.7) and FETCH_REQ tag 9, the foreground pressure (0.7 plan A), the signer-wait mark of a fetched body (0.7))" first.out '^HELLO features=127$'
+feat "the loader says it has the store protocol, the lookup of names, the body of the zone with the answer of a lookup, zone images (0.7 M3), the store error of a batch (0.7) and FETCH_REQ tag 9, the foreground pressure (0.7 plan A), the signer-wait mark of a fetched body (0.7)" first.out 0x7F
 is "one pass" "$(cnt first.out '^MB ')" 1
 has "the pass starts with a count, a valid cursor, an identity" first.out "^MB view=0 count=$((NZ + 2)) cursor=[0-9]+ valid=1 ident=sqlite3:[0-9a-f]+:[0-9a-f]+ flags=0$"
 has "the pass ends complete, with every entry counted and the ids in ascending order (ok=1), one zone not offered (PRODUCER)" first.out "^ME view=0 n=$NLIST seen=$NLIST skipped=1 cursor=[0-9]+ valid=1 complete=1 ident=sqlite3:[0-9a-f]+:[0-9a-f]+ ok=1$"

@@ -45,12 +45,16 @@ has() { grep -Eq -- "$3" "$T/$2" && pass "$1" || { fail "$1"; head -16 "$T/$2" |
 hasnt() { grep -Eq -- "$3" "$T/$2" && { fail "$1"; grep -E -- "$3" "$T/$2" | head -5 | sed 's/^/         /'; } || pass "$1"; }
 cnt() { grep -Ec -- "$2" "$T/$1" 2>/dev/null; }
 is() { [ "$2" = "$3" ] && pass "$1" || fail "$1 (got '$2', want '$3')"; }
+feat() {   # feat WHAT FILE BITS: the HELLO of the loader has these feature bits (KDB_FEAT_* of dns_db_stream.h), whatever others it has
+    f_n=$(sed -n 's/^HELLO features=\([0-9][0-9]*\)$/\1/p' "$T/$2" | head -1)
+    [ -n "$f_n" ] && [ $((f_n & $3)) -eq $(($3)) ] && pass "$1 (features $f_n)" || fail "$1: features '$f_n', want the bits $3"
+}
 ok_run() { [ $RC -eq 0 ] && pass "$1: the harness ran to the end" || { fail "$1: the harness failed (status $RC)"; cat "$T/$1.out" "$T/$1.err" | head -20; }; }
 
 echo "== first fill (recorded)"
 run first -- sleep:300
 ok_run first
-has "the loader offers KDB_FEAT_BATCH_STATUS (HELLO features 127, with KDB_FEAT_FGP of plan A and KDB_FEAT_SIGW_MARK)" first.out '^HELLO features=127$'
+feat "the loader offers KDB_FEAT_BATCH_STATUS" first.out 0x10
 has "the startup batch is answered as recorded" first.out '^BR batch=[0-9]+ store_error=0$'
 grep '^STATE ' "$T/first.out" > "$T/st1"
 has "the Backend keeps a cursor" st1 '^STATE view=0 cursor=[0-9]+ valid=1 '

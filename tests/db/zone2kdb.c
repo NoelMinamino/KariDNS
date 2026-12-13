@@ -139,8 +139,8 @@ static int cmd_ref(const char *out_path, const char *list_path, uint32_t default
         /* the metadata zone2sql writes for a presigned zone (PRESIGNED, NSEC3PARAM), so the reader rebuilds the chain */
         db_meta_row_t meta[2];
         size_t nmeta = 0;
-        if (rows.presigned) meta[nmeta++] = (db_meta_row_t){ 1, "PRESIGNED", "1" };
-        if (rows.nsec3param) meta[nmeta++] = (db_meta_row_t){ 1, "NSEC3PARAM", rows.nsec3param };
+        if (rows.presigned) meta[nmeta++] = (db_meta_row_t){ 1, "PRESIGNED", "1", NULL };
+        if (rows.nsec3param) meta[nmeta++] = (db_meta_row_t){ 1, "NSEC3PARAM", rows.nsec3param, NULL };
         int rc = z ? 0 : -1;
         for (size_t k = 0; rc == 0 && k < rows.n; k++)
             if (pdns_zone_add_record(z, &rows.rows[k]) != 0) rc = -1;

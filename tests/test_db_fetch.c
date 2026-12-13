@@ -236,7 +236,8 @@ static void send_failed(int fd, kdb_enc_t *e, uint16_t view, const char *zone, u
 }
 
 /* ---------------------------------------------------------------- the worker's side */
-extern int64_t g_ing_fetch_timeout_ms;                                 /* dns_db_ingest.c: 30 s, shortened here */
+extern _Atomic int64_t g_ing_fetch_timeout_ms;                                 /* dns_db_ingest.c: 30 s, shortened here */
+extern _Atomic int64_t g_ing_fetch_gone_ms __attribute__((weak));               /* ... a body that the loader does not send at all: 20 minutes (NULL address: a build without it) */
 extern _Atomic int64_t g_ing_zone_stall_ms;                                    /* dns_db_ingest.c: 120 s, shortened here (review 2026-11-23 D-L4) */
 
 static bool wake_next(park_key_t *k, int ms) {
@@ -679,6 +680,7 @@ int main(void) {
      *    change it (SERVFAIL); a zone changed by an UPDATE is not taken out; the byte totals never went below zero */
     {
         zone_db_entry_t *be = dbreg_lookup_entry_busy("default", "r.test.");
+        if (be) xfr_entry_release(be);                      /* (the install's reference: here the mark alone keeps the zone in memory) */
         CHECK(be != NULL && (elem_of("default", "r.test.")->flags & ZDIR_F_BUSY));
         CHECK(!dbreg_test_evict("default", "r.test."));
         bool shd = false;
@@ -689,6 +691,7 @@ int main(void) {
         CHECK(!(elem_of("default", "r.test.")->flags & ZDIR_F_BUSY) && zdir_entry(elem_of("default", "r.test.")) == be);
         /* an install that fails (dbreg_reject) clears the mark as well; the zone keeps serving its last good version */
         zone_db_entry_t *se = dbreg_lookup_entry_busy("default", "s.test.");
+        if (se) xfr_entry_release(se);
         CHECK(se != NULL && (elem_of("default", "s.test.")->flags & ZDIR_F_BUSY));
         CHECK(dbreg_reject("default", "s.test.", 12, "install failed"));
         CHECK(!(elem_of("default", "s.test.")->flags & ZDIR_F_BUSY) && dbreg_lookup_entry("default", "s.test.") == se);
@@ -1449,6 +1452,65 @@ int main(void) {
             while (wake_next(&k, 100)) {}
         }
 
+        /* bodies that queries asked for, or the hot list, and that the loader does not send in time: they are waited for still, and do not keep the rest of the hot list waiting */
+        {
+            static server_config_t cfgL;
+            CHECK(parse_named_conf("options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; memory-limit 1024g; }; };\n"
+                                   "view \"default\" { match-clients { any; }; zone \"static.test\" { type master; }; };\n", &cfgL) == 0);
+            atomic_store_explicit(&g_config_db.active, &cfgL, memory_order_release);
+            for (int i = 0; i < 100 && dbreg_cache_limit() == 0; i++) usleep(50000);
+            CHECK(dbreg_cache_limit() != 0);
+            enum { LQ = 8, LH = 3 };                                                    /* (ING_WARM_NFREQ queries, hot zones) */
+            char ln[LQ + LH][32];
+            uint64_t lid[LQ + LH] = { 0 };
+            kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
+            kdb_enc_u64(&e, 1, 912); kdb_enc_u8(&e, 2, KDB_BATCH_DIFF); kdb_enc_u64(&e, 3, 0);
+            kdb_enc_end(&e);
+            ch_send(a[0], &e);
+            for (int i = 0; i < LQ + LH; i++) {
+                snprintf(ln[i], sizeof(ln[i]), "wlt%02d.test.", i);
+                send_dir_zone(a[0], &e, 0, ln[i], 3, 76000 + i, NULL);
+            }
+            kdb_enc_begin(&e, KDB_T_BATCH_END);
+            kdb_enc_u64(&e, 1, 912); kdb_enc_u32(&e, 2, LQ + LH); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0);
+            kdb_enc_end(&e);
+            ch_send(a[0], &e);
+            while (ch_next(&mainc, &m, 10000) && m.type != KDB_T_BATCH_RESULT) {}
+            for (int i = 0; i < 100 && !elem_of("default", ln[LQ + LH - 1]); i++) usleep(50000);
+            for (int i = 0; i < LQ; i++) {
+                CHECK(park_fetch_request(0, "default", ln[i], KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
+                if (ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, ln[i]) == 0) lid[i] = m.u.fetch_req.request_id;
+                CHECK_MSG(lid[i] != 0, "%s was not asked for", ln[i]);
+            }
+            kdb_hotl_t hl;
+            kdb_hotl_init(&hl);
+            for (int i = LQ; i < LQ + LH; i++) CHECK(kdb_hotl_add(&hl, "default", ln[i]));
+            hot_sink_t hs = { a[0], &e };
+            CHECK(kdb_hot_encode(&hl, &e, KDB_T_WARM_LIST, 912, 0, KDB_HF_LOADED, 5, hot_sink_emit, &hs) == 0);
+            kdb_hotl_free(&hl);
+            CHECK(!ch_next(&fetchc, &m, 500));                                          /* (eight bodies for queries are on their way: the hot list waits) */
+            g_ing_fetch_timeout_ms = 1000;
+            for (int i = LQ; i < LQ + LH; i++) {                                        /* (none is answered: the first waits for the late ones of the queries, each other one for the one before it) */
+                const int64_t t0 = mono_ms();
+                if (ch_next(&fetchc, &m, 10000) && m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, ln[i]) == 0) lid[i] = m.u.fetch_req.request_id;
+                printf("  %s, of the hot list: asked for %d, after %lld ms\n", ln[i], lid[i] != 0, (long long)(mono_ms() - t0));
+                CHECK_MSG(lid[i] != 0, "%s: the hot list waits for bodies that are late: not asked for in 10 s", ln[i]);
+                if (!lid[i]) break;
+            }
+            g_ing_fetch_timeout_ms = 30000;
+            for (int i = 0; i < LQ + LH; i++) {
+                if (lid[i]) send_zone(f[0], &e, 0, ln[i], 3, lid[i], 76000 + i);
+                for (int w = 0; w < 100 && lid[i] && !dbreg_lookup_entry("default", ln[i]); w++) usleep(50000);
+                CHECK_MSG(!lid[i] || dbreg_lookup_entry("default", ln[i]) != NULL, "%s: the late body came and was not taken", ln[i]);
+            }
+            atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
+            for (int i = 0; i < 100 && dbreg_cache_limit() != 0; i++) usleep(50000);
+            while (wake_next(&k, 100)) {}
+            while (ch_next(&fetchc, &m, 300))                                           /* (in a build without this, what still waited) */
+                if (m.type == KDB_T_FETCH_REQ) send_zone(f[0], &e, 0, m.u.fetch_req.name, 3, m.u.fetch_req.request_id, 76000 + atoi(m.u.fetch_req.name + 3));
+            while (wake_next(&k, 100)) {}
+        }
+
         /* without memory-limit the Backend does not take a summary in a batch (the loader sends one only after CONFIG dir_only; a loader that does it
          * anyway is told the zone was rejected, and nothing is installed) */
         kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
@@ -2095,11 +2157,14 @@ int main(void) {
     /* -- a fetch the loader never answers is given up (the test shortens the 30 s): the workers are told it failed, the zone can be asked for
      *    again, and the answer that comes too late is thrown away */
     g_ing_fetch_timeout_ms = 150;
+    const int64_t was_gone = &g_ing_fetch_gone_ms != NULL ? atomic_load(&g_ing_fetch_gone_ms) : 0;
+    if (&g_ing_fetch_gone_ms != NULL) g_ing_fetch_gone_ms = 150;
     CHECK(park_fetch_request(0, "default", "r.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
     CHECK(ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ);
     uint64_t id_late = m.u.fetch_req.request_id;
     CHECK(wake_next(&k, 5000) && park_key_is(&k, "default", "r.test.") && k.failed);
     g_ing_fetch_timeout_ms = 30000;
+    if (&g_ing_fetch_gone_ms != NULL) g_ing_fetch_gone_ms = was_gone;
     CHECK(atomic_load(&elem_of("default", "r.test.")->state) == ZDIR_ST_ABSENT);
     send_zone(f[0], &e, 0, "r.test.", 13, id_late, 11);
     CHECK(!wake_next(&k, 300));
@@ -2108,6 +2173,40 @@ int main(void) {
     CHECK(ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ && m.u.fetch_req.request_id != id_late);
     send_failed(f[0], &e, 0, "r.test.", m.u.fetch_req.request_id);
     CHECK(wake_next(&k, 5000) && k.failed);
+
+    /* -- without the zone store: a zone out of memory was asked for and the loader finds that it is a secondary now.  0: the settings come (the zone is a secondary); 1: it was deleted meanwhile, and the
+     *    late settings do not bring it back */
+    for (int del = 0; del < 2; del++) {
+        const char *zn = del ? "lsec2.test." : "lsec1.test.", *masters = "masters { 192.0.2.1; };";
+        const int64_t sid = 9701 + del;
+        uint8_t dg[KDB_DIGEST_LEN];
+        memset(dg, 7, sizeof(dg));
+        CHECK(dbreg_commit_cold("default", zn, sid, 5, dg, NULL) == 0);
+        snapshot_apply_db_delta();
+        CHECK(park_fetch_request(0, "default", zn, KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
+        CHECK(ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, zn) == 0);
+        const uint64_t id = m.u.fetch_req.request_id;
+        if (del) {
+            CHECK(dbreg_delete("default", zn, sid) == 1);
+            snapshot_apply_db_delta();
+        }
+        kdb_enc_begin(&e, KDB_T_ZONE_BEGIN);
+        kdb_enc_u16(&e, 1, 0); kdb_enc_name(&e, 2, zn); kdb_enc_i64(&e, 3, sid); kdb_enc_u8(&e, 4, KDB_ZK_SECONDARY);
+        kdb_enc_u32(&e, 5, 0); kdb_enc_u32(&e, 6, 0); kdb_enc_u64(&e, 7, 0); kdb_enc_bytes(&e, 8, dg, sizeof(dg));
+        kdb_enc_str(&e, 9, masters); kdb_enc_u64(&e, 11, id);
+        kdb_enc_end(&e);
+        kdb_enc_begin(&e, KDB_T_ZONE_END);
+        kdb_enc_u64(&e, 1, 0);
+        kdb_enc_end(&e);
+        ch_send(f[0], &e);
+        const bool woken = wake_next(&k, 5000);                              /* (the request is over) */
+        const zone_db_entry_t *se = dbreg_lookup_entry("default", zn);
+        CHECK(woken);
+        if (del ? se != NULL : !se || !se->is_secondary) printf("  %s: %s\n", zn, del ? "the late settings brought the deleted zone back" : "the settings did not make it a secondary");
+        CHECK(del ? se == NULL : se && se->is_secondary);
+        (void)dbreg_delete("default", zn, sid);
+        snapshot_apply_db_delta();
+    }
 
     /* -- a restarted loader: the supervisor hands over a new pair of streams; what was not answered is asked again */
     CHECK(park_fetch_request(0, "default", "r.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));

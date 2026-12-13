@@ -2679,6 +2679,16 @@ static void test_store_proto(void) {
     CHECK(!m.u.config.store_proto);
     kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_CONFIG); kdb_enc_u64(&e, 1, 8); kdb_enc_str(&e, 2, "sqlite3"); kdb_enc_u8(&e, 10, 2); kdb_enc_end(&e);
     CHECK_RC("store_proto 2", dec_backend(&e, &m, why), KDB_E_RANGE);
+    /* "could not be read": CONFIG tag 12 says that the Backend takes it, ZONE_FAILED tag 6 says it of a zone */
+    for (int v = -1; v <= 2; v++) {
+        kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_CONFIG); kdb_enc_u64(&e, 1, 8); kdb_enc_str(&e, 2, "sqlite3"); if (v >= 0) kdb_enc_u8(&e, 12, (uint8_t)v); kdb_enc_end(&e);
+        CHECK_RC("CONFIG not_read", dec_backend(&e, &m, why), v > 1 ? KDB_E_RANGE : KDB_OK);
+        if (v <= 1) CHECK(m.u.config.not_read == (v == 1));
+        kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_ZONE_FAILED);
+        kdb_enc_u16(&e, 1, 0); kdb_enc_name(&e, 2, "f.test."); kdb_enc_i64(&e, 3, 0); kdb_enc_str(&e, 4, "x"); kdb_enc_u64(&e, 5, 7); if (v >= 0) kdb_enc_u8(&e, 6, (uint8_t)v); kdb_enc_end(&e);
+        CHECK_RC("ZONE_FAILED not_read", dec_loader(&e, &m, why), v > 1 ? KDB_E_RANGE : KDB_OK);
+        if (v <= 1) CHECK(m.u.zone_failed.not_read == (v == 1) && m.u.zone_failed.request_id == 7);
+    }
     kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_CONFIG); kdb_enc_u64(&e, 1, 8); kdb_enc_str(&e, 2, "sqlite3");
     kdb_enc_nest_begin(&e, 4);
     kdb_enc_u16(&e, 1, 0); kdb_enc_str(&e, 2, "a"); kdb_enc_u8(&e, 5, 0); kdb_enc_u32(&e, 6, 2); kdb_enc_u32(&e, 7, 1000); kdb_enc_u64(&e, 8, 10); kdb_enc_u64(&e, 9, 20);

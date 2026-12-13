@@ -294,6 +294,9 @@ static size_t ixfr_txn_bytes(const ixfr_txn_t *t) {
   return sizeof(*t) + ((size_t)t->deleted_count + (size_t)t->added_count) * sizeof(dns_record_t) + table + ixfr_arena_used(&t->arena) + blocks * IXFR_BLOCK_OVERHEAD;
 }
 
+/* what a difference adds to ixfr_history_t.units */
+static uint32_t ixfr_txn_units(const ixfr_txn_t *t) { return (uint32_t)(t->bytes / IXFR_HISTORY_UNIT); }
+
 static void ixfr_txn_release(ixfr_txn_t *txn) {
   if (txn && atomic_fetch_sub_explicit(&txn->ref_count, 1, memory_order_acq_rel) == 1) free_ixfr_txn(txn);
 }
@@ -309,7 +312,10 @@ static int ixfr_ring_resize(ixfr_history_t *h, int newcap) {
   for (int i = 0; i < h->count; i++) {
     ixfr_txn_t *t = h->entries[(h->head + h->cap - h->count + i) % h->cap];
     if (i >= h->count - keep) ring[i - (h->count - keep)] = t;
-    else ixfr_txn_release(t); /* the oldest ones go */
+    else if (t) { /* the oldest ones go */
+      atomic_fetch_sub_explicit(&h->units, ixfr_txn_units(t), memory_order_relaxed);
+      ixfr_txn_release(t);
+    }
   }
   free(h->entries);
   h->entries = ring;
@@ -343,12 +349,18 @@ void ixfr_history_reset(zone_db_entry_t *entry) {
   pthread_mutex_unlock(&h->lock);
 }
 
+/* (no lock: the registry asks with its own held, and an empty history has not made one) */
+uint64_t ixfr_history_bytes(const zone_db_entry_t *entry) {
+  return (uint64_t)atomic_load_explicit(&entry->ixfr_history.units, memory_order_relaxed) * IXFR_HISTORY_UNIT;
+}
+
 void ixfr_history_clear(ixfr_history_t *h) {
   for (int i = 0; i < h->cap && h->entries; i++)
     if (h->entries[i]) free_ixfr_txn(h->entries[i]);
   free(h->entries);
   h->entries = NULL;
   h->cap = h->head = h->count = 0;
+  atomic_store_explicit(&h->units, 0, memory_order_relaxed);
 }
 
 /* Compare the published image of old_ver with the new one and keep the difference in the IXFR history of `entry`
@@ -415,6 +427,7 @@ void compute_ixfr_diff(zone_db_entry_t *entry, const zone_version_t *old_ver, co
     goto out;
   }
   if (h->count == h->cap) {
+    atomic_fetch_sub_explicit(&h->units, ixfr_txn_units(h->entries[h->head]), memory_order_relaxed);
     ixfr_txn_release(h->entries[h->head]);
   } else {
     h->count++;
@@ -423,7 +436,8 @@ void compute_ixfr_diff(zone_db_entry_t *entry, const zone_version_t *old_ver, co
   h->head = (uint8_t)((h->head + 1) % h->cap);
   /* D1a (8.1): what the history holds counts as resident while the difference is in it (free_ixfr_txn() gives it back) */
   txn->bytes = ixfr_txn_bytes(txn);
-  txn->acct = (int8_t)(1 + zone_bytes_class(entry));
+  atomic_fetch_add_explicit(&h->units, ixfr_txn_units(txn), memory_order_relaxed);
+  txn->acct = (int8_t)(1 + zone_resident_class(entry));
   zone_bytes_resident_add(txn->acct - 1, (int64_t)txn->bytes);
   pthread_mutex_unlock(&h->lock);
 out:

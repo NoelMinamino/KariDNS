@@ -26,6 +26,9 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,6 +82,49 @@ void *__wrap_calloc(size_t n, size_t sz) {
     return __real_calloc(n, sz);
 }
 
+/* The monotonic clock of a machine that has just started, for the thread that says so (nanoseconds since the start; 0: the clock as it is).
+ * The runtime of ThreadSanitizer calls it too, through the same --wrap, while it starts and before the state of the thread is there: the function must not be instrumented
+ * (no_sanitize_thread is not enough, clang keeps the function entry and exit with it). */
+#ifndef __has_attribute
+#define __has_attribute(x) 0
+#endif
+#if __has_attribute(disable_sanitizer_instrumentation)
+#define NOT_INSTRUMENTED __attribute__((disable_sanitizer_instrumentation))
+#elif __has_attribute(no_sanitize_thread)
+#define NOT_INSTRUMENTED __attribute__((no_sanitize_thread))
+#else
+#define NOT_INSTRUMENTED
+#endif
+int __real_clock_gettime(clockid_t id, struct timespec *ts);
+int __wrap_clock_gettime(clockid_t id, struct timespec *ts);
+static _Thread_local int64_t t_uptime_ns;
+NOT_INSTRUMENTED int __wrap_clock_gettime(clockid_t id, struct timespec *ts) {
+    if (t_uptime_ns == 0 || id != CLOCK_MONOTONIC) return __real_clock_gettime(id, ts);
+    ts->tv_sec = (time_t)(t_uptime_ns / 1000000000LL);
+    ts->tv_nsec = (long)(t_uptime_ns % 1000000000LL);
+    return 0;
+}
+
+/* The log of this binary (it wins over the weak one of test_syslog_quiet.c, and writes the lines to standard error when KARIDNS_TEST_SYSLOG=1, as that does): the lines that have a text in them are counted. */
+static const char *_Atomic g_log_text;
+static _Atomic int g_log_lines;
+void syslog(int priority, const char *format, ...) {
+    char line[2048];
+    va_list ap;
+    va_start(ap, format);
+    vsnprintf(line, sizeof(line), format, ap);
+    va_end(ap);
+    const char *t = atomic_load(&g_log_text);
+    if (t && strstr(line, t)) atomic_fetch_add(&g_log_lines, 1);
+    const char *e = getenv("KARIDNS_TEST_SYSLOG");
+    if (e && strcmp(e, "1") == 0) fprintf(stderr, "syslog<%d>: %s\n", priority, line);
+}
+static void log_count(const char *text) {
+    atomic_store(&g_log_text, NULL);
+    atomic_store(&g_log_lines, 0);
+    atomic_store(&g_log_text, text);
+}
+
 /* ---------------------------------------------------------------- the loader's end of a stream */
 typedef struct {
     int fd;
@@ -129,11 +175,14 @@ static void ch_send(int fd, kdb_enc_t *e) {
 /* the zone images of the zones of this test: SOA, NS (g_zone_ns, else ns1.<zone>; g_zone_ns2: a second one), www A (the address changes with the serial, so that two versions of a zone differ) */
 static const char *g_zone_ns;                                          /* the NS target of the zones that zone_img() makes (NULL: ns1.<zone>) */
 static const char *g_zone_ns2;                                         /* a second NS target (NULL: none): the zone has five records */
-static zone_image_t *zone_img(const char *zone, uint32_t serial) { return zi_zone(zone, serial, g_zone_ns, g_zone_ns2, 0); }
+static int g_zone_nA;                                                   /* so many more address records in it */
+static zone_image_t *zone_img(const char *zone, uint32_t serial) { return zi_zone(zone, serial, g_zone_ns, g_zone_ns2, g_zone_nA); }
 
+static uint16_t g_pview;                                                /* the view that send_zone(), p_changes() and kc_send_failed() speak of, and zrec() looks at (kv_view()) */
+static const char *g_pvname = "default";
 static void send_zone(int fd, kdb_enc_t *e, const char *zone, uint32_t serial, uint64_t req, int64_t sid) {
     zone_image_t *img = zone_img(zone, serial);
-    zi_zone_msgs(e, 0, zone, sid, serial, img, req, NULL, NULL, 0, (int)serial);
+    zi_zone_msgs(e, g_pview, zone, sid, serial, img, req, NULL, NULL, 0, (int)serial);
     zone_image_free(img);
     ch_send(fd, e);
 }
@@ -389,6 +438,12 @@ __attribute__((noreturn)) static void test_exit(int rc) {
     _exit(rc);
 }
 
+/* the end of a phase whose changes of the registry are published by any thread: what waits is published here, and the reclaim thread that this starts, or an earlier one, is joined and not left to the exit */
+static void gc_end(void) {
+    snapshot_apply_db_delta();
+    gc_snapshot_wait_idle();
+}
+
 /* the image of a version that a test made from a record of the store: given back with the version */
 static void timg_free(void *p) {
     struct { store_t *st; store_img_t img; } *t = p;
@@ -432,6 +487,7 @@ static uint64_t versions_at_most(uint64_t want) {
 }
 
 static bool evict_zone(const char *zone) {
+    zone_retire_process(true);                                           /* (the control thread does it at every turn: a version that was replaced holds the entry until then) */
     if (!dbreg_test_evict("default", zone)) return false;
     wait_retired();
     return true;
@@ -891,7 +947,7 @@ static void m2_hook(const char *view, const char *name) {
 static int m2_put(const char *view, const char *zone, zone_db_entry_t *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings, uint32_t *zid) {
     (void)view; (void)entry; (void)source_id; (void)serial; (void)digest; (void)settings; (void)zid;
     if (++g_m2_puts == 2 && dbreg_test_evict("default", zone)) g_m2_detached++;
-    return -ENOSPC;
+    return -EIO;                                                         /* (not a full store: that refuses the version at the first put, the case `full-store`) */
 }
 
 static const char *g_self = "";
@@ -2363,7 +2419,10 @@ static int run_mode(const char *mode) {
         CHECK(one != NULL);
         snprintf(one->unique_id, sizeof(one->unique_id), "u1");
         snprintf(one->domain, sizeof(one->domain), "cm1.test.");
+        dbreg_cache_stats_t cp[3];
+        dbreg_cache_stats(&cp[0]);
         CHECK(cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, one, 1) != NULL);       /* (the member comes: the zone of the store is hidden) */
+        dbreg_cache_stats(&cp[1]);
         s = acquire_retained_zone_snapshot();
         zone_db_entry_t *mem = find_zone_exact_in_view(snapshot_find_view(s, "default"), "cm1.test.");
         release_zone_snapshot(s);
@@ -2373,6 +2432,9 @@ static int run_mode(const char *mode) {
          * of every view, for as long as the table could not grow) and the zone is attached by store_unhide_locked() or, with no room there either, leaves memory */
         db_store_test_attach_reserve_fail = 1;
         CHECK(none && cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, none, 0) != NULL);   /* (the member leaves) */
+        dbreg_cache_stats(&cp[2]);
+        CHECK_MSG(cp[1].pinned_bytes > cp[0].pinned_bytes && cp[2].pinned_bytes == cp[0].pinned_bytes, "the pinned total: %llu bytes, %llu with the zone hidden by a catalog member, %llu after (want more, then as before)",
+                  (unsigned long long)cp[0].pinned_bytes, (unsigned long long)cp[1].pinned_bytes, (unsigned long long)cp[2].pinned_bytes);
         CHECK(db_store_test_attach_reserve_fail == 0);                       /* (the plan asked for the room, and was refused) */
         db_store_test_attach_reserve_fail = 0;
         s = acquire_retained_zone_snapshot();
@@ -4057,7 +4119,7 @@ static void p_batch_begin(int fd, kdb_enc_t *e, uint64_t id, int kind, uint64_t 
 }
 static void p_manifest_begin(int fd, kdb_enc_t *e, uint64_t batch, uint64_t count, uint64_t cursor, bool valid) {
     kdb_enc_begin(e, KDB_T_MANIFEST_BEGIN);
-    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, 0); kdb_enc_u64(e, 3, count); kdb_enc_u64(e, 4, cursor); kdb_enc_u8(e, 5, valid ? 1 : 0);
+    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, g_pview); kdb_enc_u64(e, 3, count); kdb_enc_u64(e, 4, cursor); kdb_enc_u8(e, 5, valid ? 1 : 0);
     kdb_enc_bytes(e, 6, g_pident, strlen(g_pident)); kdb_enc_u32(e, 7, 0);
     kdb_enc_end(e);
     ch_send(fd, e);
@@ -4065,7 +4127,7 @@ static void p_manifest_begin(int fd, kdb_enc_t *e, uint64_t batch, uint64_t coun
 typedef struct { int64_t sid; char name[64]; uint8_t kind; bool stamped; uint64_t gen, time; bool hold, has_serial; uint32_t serial; } pz_t;
 static void p_manifest_page(int fd, kdb_enc_t *e, uint64_t batch, uint32_t page, const pz_t *z, int n) {
     kdb_enc_begin(e, KDB_T_MANIFEST);
-    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, 0); kdb_enc_u32(e, 3, page);
+    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, g_pview); kdb_enc_u32(e, 3, page);
     for (int i = 0; i < n; i++) {
         kdb_enc_nest_begin(e, 4);
         kdb_enc_i64(e, 1, z[i].sid); kdb_enc_name(e, 2, z[i].name); kdb_enc_u8(e, 3, z[i].kind); kdb_enc_u64(e, 4, z[i].gen); kdb_enc_u64(e, 5, z[i].time);
@@ -4079,7 +4141,7 @@ static void p_manifest_page(int fd, kdb_enc_t *e, uint64_t batch, uint32_t page,
 }
 static void p_manifest_end(int fd, kdb_enc_t *e, uint64_t batch, uint64_t n, uint64_t skipped, uint64_t cursor, bool complete) {
     kdb_enc_begin(e, KDB_T_MANIFEST_END);
-    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, 0); kdb_enc_u64(e, 3, n); kdb_enc_u64(e, 4, skipped); kdb_enc_u64(e, 5, cursor); kdb_enc_u8(e, 6, 1);
+    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, g_pview); kdb_enc_u64(e, 3, n); kdb_enc_u64(e, 4, skipped); kdb_enc_u64(e, 5, cursor); kdb_enc_u8(e, 6, 1);
     kdb_enc_bytes(e, 7, g_pident, strlen(g_pident)); kdb_enc_u8(e, 8, complete ? 1 : 0);
     kdb_enc_end(e);
     ch_send(fd, e);
@@ -4099,7 +4161,7 @@ static void p_plain_pass(int fd, kdb_enc_t *e, uint64_t batch, const pz_t *z, in
 typedef struct { int64_t sid; uint8_t op; char name[400]; bool has_name; uint8_t kind; bool stamped; uint64_t gen, time; bool force, hold, has_serial; uint32_t serial; } pc_t;
 static void p_changes(int fd, kdb_enc_t *e, uint64_t batch, uint64_t cursor, bool last, const pc_t *c, int n) {
     kdb_enc_begin(e, KDB_T_CHANGES);
-    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, 0); kdb_enc_u64(e, 3, cursor); kdb_enc_u8(e, 4, last ? 1 : 0); kdb_enc_bytes(e, 5, g_pident, strlen(g_pident));
+    kdb_enc_u64(e, 1, batch); kdb_enc_u16(e, 2, g_pview); kdb_enc_u64(e, 3, cursor); kdb_enc_u8(e, 4, last ? 1 : 0); kdb_enc_bytes(e, 5, g_pident, strlen(g_pident));
     for (int i = 0; i < n; i++) {
         kdb_enc_nest_begin(e, 6);
         kdb_enc_i64(e, 1, c[i].sid); kdb_enc_u8(e, 2, c[i].op);
@@ -4191,7 +4253,7 @@ static bool wait_stored(store_t *st, uint64_t want, int ms) {
 
 static bool zrec(store_t *st, const char *name, store_zone_t *z) {
     store_read_lock();
-    int vid = store_view_id(st, "default");
+    int vid = store_view_id(st, g_pvname);
     uint32_t zid = vid >= 0 ? store_find(st, (uint16_t)vid, name, strlen(name)) : STORE_NONE;
     bool ok = zid != STORE_NONE && store_zone_get(st, zid, z) == 0;
     store_read_unlock();
@@ -4273,7 +4335,12 @@ static void preq_hook(const char *zone) {
     if (strcmp(zone, "m0000.test.") == 0 && atomic_load(&g_pent_at_req) < 0) atomic_store(&g_pent_at_req, atomic_load(&g_pent));
 }
 
-extern int64_t g_ing_fetch_timeout_ms;                                 /* dns_db_ingest.c: 30 s, shortened where a test waits for it */
+extern _Atomic int64_t g_ing_fetch_gone_ms __attribute__((weak));               /* ... a body that the loader does not send: 20 minutes (NULL address: a build without it) */
+extern _Atomic uint32_t db_ingest_test_fill_max __attribute__((weak));          /* ... fewer bodies of the fill in flight than its limit (0: the limit) */
+extern _Atomic int64_t db_ingest_test_fill_away_ms __attribute__((weak));       /* ... the time after which an unlogged first fill does not wait for a database that is away */
+extern _Atomic int64_t g_ing_fetch_timeout_ms;                                 /* dns_db_ingest.c: 30 s, shortened where a test waits for it */
+extern _Atomic int64_t db_store_test_tick_ms;                                  /* dns_db_store.c: when the ticker last looked for the end of an unlogged fill */
+extern _Atomic int64_t db_store_test_bulk_short_max_ms __attribute__((weak));   /* dns_db_store.c: the time after which an unlogged first fill does not wait for a pass that ends complete (NULL address: a build without it) */
 static int run_proto(int phase, const char *dir) {
     printf("[the store protocol: phase %d]\n", phase);
     char sdir[600];
@@ -4352,7 +4419,7 @@ static int run_proto(int phase, const char *dir) {
             uint32_t cur = 0;
             db_scan_item_t it;
             int items = 0, rc;
-            while ((rc = db_recon_scan(&cur, 64, &it)) != 0)
+            while ((rc = db_recon_scan(&cur, 64, false, &it)) != 0)
                 if (rc == 1) items++;
             CHECK_MSG(items == 0, "db_recon_scan() gave %d item(s) of a store that holds only secondaries' copies", items);
             zref_t zr;
@@ -6228,7 +6295,7 @@ static bool scan_wants(int64_t sid) {
     uint32_t cur = 0;
     db_scan_item_t it;
     for (int guard = 0; guard < 1000; guard++) {
-        const int rc = db_recon_scan(&cur, 4096, &it);
+        const int rc = db_recon_scan(&cur, 4096, false, &it);
         if (rc == 0) return false;
         if (rc == 1 && it.source_id == sid) return true;
     }
@@ -7197,6 +7264,7 @@ static int run_s5(const char *mode) {
         db_store_attach_zone("default", nm[20]);
         CHECK(zref_of(nm[20], &zr) && zr.el && zr.entry);
         zone_db_entry_t *be = dbreg_lookup_entry_busy("default", nm[20]);
+        if (be) xfr_entry_release(be);                                                              /* (the install's reference: here the mark alone keeps the zone in memory) */
         CHECK(be != NULL && (zr.el->flags & ZDIR_F_BUSY));
         CHECK(!dbreg_test_evict("default", nm[20]));                                                 /* (busy: not taken out) */
         dbreg_busy_clear("default", nm[20]);
@@ -7228,10 +7296,10 @@ static int run_s5(const char *mode) {
         batch_begin(a[0], &e, 2, KDB_BATCH_DIFF);
         send_zone(a[0], &e, nm[20], 2, 0, 5020);
         batch_end(a[0], &e, &mainc, 2, 1, 0);
-        g_fx_op = NULL;
         CHECK(zref_of(nm[20], &z2) && z2.entry && z2.el == zr.el && zdir_serial(z2.el) == 2);
         CHECK((zr.el->flags & ZDIR_F_PIN) != 0);                                                     /* (before: the sync of the same commit cleared it) */
         CHECK(!dbreg_test_evict("default", nm[20]));                                                 /* (pinned: it is the only copy of the new version) */
+        g_fx_op = NULL;                                                                              /* (not before: the write is made again by itself, and the pin goes with it) */
         batch_begin(a[0], &e, 3, KDB_BATCH_DIFF);                                                   /* the store takes the next version: no pin is needed any more */
         send_zone(a[0], &e, nm[20], 3, 0, 5020);
         batch_end(a[0], &e, &mainc, 3, 1, 0);
@@ -7383,7 +7451,7 @@ static int run_lookup_body(const char *dir) {
     CHECK(!wake_for("www.early.test.", &k, 300) && lk_stats().refused == 0 && lk_stats().pending == 1);
 
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_STORE | KDB_FEAT_LOOKUP | KDB_FEAT_LOOKUP_BODY | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_STORE | KDB_FEAT_LOOKUP | KDB_FEAT_LOOKUP_BODY | KDB_FEAT_IMAGE | KDB_FEAT_FGP); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&e);
     ch_send(a[0], &e);
     CHECK(ch_next(&mainc, &m, 5000) && m.type == KDB_T_CONFIG && m.u.config.store_proto);
@@ -7678,6 +7746,55 @@ static int run_lookup_body(const char *dir) {
         }
     }
 
+    /* -- 8b. the bodies of lookups that do not come in time: they are waited for still, and hold nothing that another request could use: not the share of the lookups, and they are no pressure of queries */
+    uint64_t late_found = 0, late_inline = 0;
+    {
+        enum { LN = 6 };                                                                           /* (the share of the lookups at fetch-concurrency 8) */
+        char qn[32], zn[32];
+        uint64_t ids[LN];
+        const uint64_t f0 = lk_stats().found, i0 = lk_stats().body_inline;
+        drain_wakes();
+        for (int i = 0; i < LN; i++) {
+            snprintf(qn, sizeof(qn), "w.lt%d.test.", i);
+            CHECK(lk_asked(qn));
+            ids[i] = lk_next(&fetchc, qn);
+            lk_found(f[0], &e, ids[i], 992000 + i, qn + 2, 1, 1);
+        }
+        CHECK_MSG(places_are(LN, 2000) && lk_stats().in_flight == LN, "%d lookups: %u places, %u out: the case shows nothing", LN, (unsigned)park_places_used(), (unsigned)lk_stats().in_flight);
+        const int64_t was = g_ing_fetch_timeout_ms, t0 = mono_ms();
+        g_ing_fetch_timeout_ms = 1000;
+        while (mono_ms() - t0 < 10000 && (park_places_used() != 0 || lk_stats().in_flight != 0)) usleep(20000);
+        g_ing_fetch_timeout_ms = was;
+        printf("  %d lookups whose bodies are late: %u places and %u of the share after %lld ms\n", LN, (unsigned)park_places_used(), (unsigned)lk_stats().in_flight, (long long)(mono_ms() - t0));
+        CHECK_MSG(park_places_used() == 0 && lk_stats().in_flight == 0, "%d late bodies of lookups hold %u places and %u of the lookups' share after %lld ms (want none)", LN, (unsigned)park_places_used(),
+                  (unsigned)lk_stats().in_flight, (long long)(mono_ms() - t0));
+        drain_wakes();
+        CHECK(lk_asked("w.ltx.test."));
+        const bool asked = ch_next(&fetchc, &m, 5000) && m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, "w.ltx.test.") == 0;
+        CHECK_MSG(asked, "%d late bodies of lookups: another name is not looked up", LN);
+        if (asked) {
+            CHECK_MSG(m.u.fetch_req.has_fgp && m.u.fetch_req.fg_pressure <= 2, "the request says a pressure of %u with one query that waits and %d late bodies (want 1 or 2)", (unsigned)m.u.fetch_req.fg_pressure, LN);
+            lk_none(f[0], &e, m.u.fetch_req.request_id);
+            CHECK(wake_for("w.ltx.test.", &k, 5000));
+        }
+        for (int i = 0; i < LN; i++) {
+            snprintf(zn, sizeof(zn), "lt%d.test.", i);
+            send_zone(f[0], &e, zn, 3, ids[i], 992000 + i);
+            for (int w = 0; w < 1000 && !in_memory(zn); w++) usleep(5000);
+            CHECK_MSG(in_memory(zn), "%s: the late body came and was not taken", zn);
+        }
+        /* ... given back once: the counts are those of no request */
+        drain_wakes();
+        CHECK(places_are(0, 2000) && lk_stats().in_flight == 0);
+        CHECK(lk_asked("w.lty.test."));
+        rid = lk_next(&fetchc, "w.lty.test.");
+        CHECK(rid != 0 && places_are(1, 2000) && lk_stats().in_flight == 1);
+        lk_none(f[0], &e, rid);
+        CHECK(wake_for("w.lty.test.", &k, 5000) && places_are(0, 2000) && lk_stats().in_flight == 0);
+        late_found = lk_stats().found - f0;
+        late_inline = lk_stats().body_inline - i0;
+    }
+
     /* -- 9. the loader is replaced while lookups wait for an answer (fetch_adopt()): a lookup that waits for the answer is asked again, in mode 2 until the new loader's HELLO says it has the body; one whose body is on its
      *       way is asked again as the fetch of its zone; one whose body was not wanted (LKS_SKIP) has nothing to wait for and is over */
     {
@@ -7735,7 +7852,7 @@ static int run_lookup_body(const char *dir) {
         const store_lookup_t ls = lk_stats();
         printf("  (lookups: asked %llu, found %llu, none %llu, failed %llu, body_inline %llu, bad_body %llu, covered %llu, expired %llu)\n", (unsigned long long)ls.asked, (unsigned long long)ls.found,
                (unsigned long long)ls.none, (unsigned long long)ls.failed, (unsigned long long)ls.body_inline, (unsigned long long)ls.bad_body, (unsigned long long)ls.covered, (unsigned long long)ls.expired);
-        CHECK(ls.body_inline == 10 && ls.found == 14 && ls.in_flight == 0 && ls.pending == 0 && ls.shed == 4);
+        CHECK(ls.body_inline == 10 + late_inline && ls.found == 14 + late_found && ls.in_flight == 0 && ls.pending == 0 && ls.shed == 4);
     }
     printf("%d checks, %d failed\n", g_checks, g_failed);
     fflush(stdout);
@@ -8787,6 +8904,8 @@ static void fill_thr_tests(void) {
     /* the real ingest paths (an ing_t of the hook's, the clock of the thread): a checkpoint hold of 1 s ends when the fill enters its retry wait (bulk_take() then asks for no limit: a
      * window tick after it adds nothing), and becomes a hold for the queries when one waits (fetch_issue() takes no body of the fill then, so it does not ask either) */
     extern int db_ingest_test_fill_thr_ev(int ev, int64_t held_ns);
+    extern int64_t db_ingest_test_kick_pause(void);
+    CHECK_MSG(db_ingest_test_kick_pause() == 0, "a change does not end the pause of a round with failures: %lld ms are left", (long long)db_ingest_test_kick_pause());
     store_lookup_t k0 = lk_stats();
     CHECK(db_ingest_test_fill_thr_ev(0, S) == 0);                        /* (the hold is closed: reason 0) */
     k = lk_stats();
@@ -9027,6 +9146,5870 @@ static int run_heap(int nz, const char *mode) {
     test_exit(g_failed ? 1 : 0);
 }
 
+/* ---------------------------------------------------------------- a primary of the database that is not in memory becomes a secondary, and a zone that karidns.conf hides and shows again */
+/* `test_db_store kind [map|copy] [CASE]`: the store protocol (changes, a pass, fetches) and domains.type MASTER / NATIVE -> SLAVE.  Before, the reconcile made the record a memory of a secondary at once
+ * (its image released): a zone out of memory was REFUSED, or got the NXDOMAIN of a zone above it, and then was not answered before its first transfer.  Phase 0: the cases (CASE: one of them alone).
+ * Phase 1: zones are left in the middle of the change and the process ends with no clean stop.  Phase 2: a new process on the same store, first with no loader, then with one. */
+#define KC_DROP (-100)                                                  /* kc_ask(): not answered (a worker parks or drops the query) */
+#define KC_NODATA 0
+typedef struct { char name[64]; uint64_t id; int64_t sid; bool done; } kc_req_t;
+static kc_req_t g_kr[4096];
+static int g_nkr;
+static pz_t g_kz[64];                                                   /* the zones of the test's database, for a pass */
+static int g_nkz;
+static int g_ka[2], g_kf[2], g_kcs[2];
+static ch_t g_kmain, g_kfetch;
+static kdb_enc_t g_ke;
+static uint64_t g_kbid = 1, g_kcur = 100;
+static int64_t g_ksid = 3000;
+static server_config_t g_kcfg;
+static const char *g_konly;
+static bool g_kunst;                                                    /* kc_change(): the source has no version stamps (no change log): an entry says only the kind */
+static bool g_kforce;                                                   /* kc_change(): the entry is one of `karictl reload <zone>` (KDB_EF_FORCE) */
+static uint64_t g_kreq;                                                 /* ... and the batch is the answer to this reload request: BATCH_RESULT comes when the body is here (it is not waited for) */
+
+/* what the Backend answers for www.<zone> A: the last octet of the address (80 + serial % 4), KC_NODATA, -rcode, or KC_DROP */
+static int kc_ask_with(worker_ctx_t *wc, compress_ctx_t *cc, const char *zone) {
+    char q[96];
+    uint8_t o[1232];
+    snprintf(q, sizeof(q), "www.%s", zone);
+    const int rl = ask_engine(wc, cc, q, 1, o);
+    if (rl <= 12) return KC_DROP;
+    if ((o[3] & 0x0F) != 0) return -(o[3] & 0x0F);
+    if (((o[6] << 8) | o[7]) == 0) return KC_NODATA;
+    for (int i = 12; i + 4 <= rl; i++)
+        if (o[i] == 192 && o[i + 1] == 0 && o[i + 2] == 2 && o[i + 3] >= 80 && o[i + 3] <= 83) return o[i + 3];
+    return KC_NODATA;
+}
+static int kc_ask(const char *zone) { return kc_ask_with(&g_wctx, &g_cc, zone); }
+static const char *kc_str(int a) {
+    static char b[4][48];
+    static int n;
+    char *s = b[n++ & 3];
+    if (a == KC_DROP) snprintf(s, sizeof(b[0]), "no answer");
+    else if (a == -5) snprintf(s, sizeof(b[0]), "REFUSED");
+    else if (a == -3) snprintf(s, sizeof(b[0]), "NXDOMAIN");
+    else if (a < 0) snprintf(s, sizeof(b[0]), "rcode %d", -a);
+    else if (a == KC_NODATA) snprintf(s, sizeof(b[0]), "NOERROR, no address");
+    else snprintf(s, sizeof(b[0]), "192.0.2.%d", a);
+    return s;
+}
+/* the same for a zone that may be out of memory: a query that is not answered asks for the zone and looks again, as a worker does */
+static int kc_ask_cold(const char *zone) {
+    int r = kc_ask(zone);
+    if (r == KC_DROP && attach_mem(zone, 5000)) r = kc_ask(zone);
+    return r;
+}
+
+static bool kc_rec(const char *zone, store_zone_t *z) {
+    char n[64];
+    snprintf(n, sizeof(n), "%s", zone);
+    const size_t l = strlen(n);
+    if (l > 0 && n[l - 1] == '.') n[l - 1] = '\0';
+    memset(z, 0, sizeof(*z));
+    return zrec(db_store_handle(), n, z);
+}
+static const char *kc_recstr(const char *zone) {
+    static char b[4][160];
+    static int n;
+    char *s = b[n++ & 3];
+    store_zone_t z;
+    if (!kc_rec(zone, &z)) snprintf(s, sizeof(b[0]), "no record");
+    else
+        snprintf(s, sizeof(b[0]), "record %s, serial %u, stamp %llu, flags %#x%s%s%s%s", z.state == STORE_STATE_STORED ? "STORED" : "KNOWN", (unsigned)z.serial, (unsigned long long)z.stamp_gen,
+                 (unsigned)z.flags, (z.flags & STORE_F_NONSTORE) ? (z.flags & STORE_F_KIND_CHG) ? " NONSTORE CHANGES" : " NONSTORE" : (z.flags & STORE_F_KIND_CHG) ? " CHANGES" : "", (z.flags & STORE_F_STALE) ? " STALE" : "", (z.flags & STORE_F_REJECTED_NEW) ? " REJECTED" : "",
+                 (z.flags & STORE_F_SIGNER_HELD) ? " HELD" : "");
+    return s;
+}
+/* 1: the registry's entry of the zone is a secondary, 0: a primary, -1: there is none */
+static int kc_secondary(const char *zone) {
+    zone_db_entry_t *e = dbreg_pin_entry("default", zone);
+    if (!e) return -1;
+    const int r = e->is_secondary ? 1 : 0;
+    xfr_entry_release(e);
+    return r;
+}
+
+/* the FETCH_REQs that come until the stream has been quiet for `ms` */
+static void kc_poll(int ms) {
+    kdb_msg_t m;
+    while (ch_next(&g_kfetch, &m, ms)) {
+        if (m.type != KDB_T_FETCH_REQ || g_nkr == (int)(sizeof(g_kr) / sizeof(g_kr[0]))) continue;
+        kc_req_t *r = &g_kr[g_nkr++];
+        snprintf(r->name, sizeof(r->name), "%s", m.u.fetch_req.name);
+        r->id = m.u.fetch_req.request_id;
+        r->sid = m.u.fetch_req.source_id;
+        r->done = false;
+    }
+}
+static kc_req_t *kc_open(const char *zone) {
+    for (int i = g_nkr - 1; i >= 0; i--)
+        if (!g_kr[i].done && strcmp(g_kr[i].name, zone) == 0) return &g_kr[i];
+    return NULL;
+}
+static int kc_count(const char *zone) {
+    int n = 0;
+    for (int i = 0; i < g_nkr; i++) n += strcmp(g_kr[i].name, zone) == 0;
+    return n;
+}
+static kc_req_t *kc_want(const char *zone, int ms) {
+    const int64_t end = mono_ms() + ms;
+    kc_req_t *r;
+    while (!(r = kc_open(zone)) && mono_ms() < end) kc_poll(20);
+    return r;
+}
+
+/* the database says this of the zone now (one entry of a CHANGES message), and the Backend has recorded it */
+static int g_kserr;                                                     /* ... and what it said of the store (BATCH_RESULT tag 7) */
+static void kc_change(const char *zone, int64_t sid, int op, int kind, uint64_t gen, bool hold) {
+    pc_t c;
+    kdb_msg_t m;
+    memset(&c, 0, sizeof(c));
+    c.sid = sid;
+    c.op = (uint8_t)op;
+    c.has_name = true;
+    snprintf(c.name, sizeof(c.name), "%s", zone);
+    if (op == KDB_CH_UPSERT) {
+        c.kind = (uint8_t)kind;
+        c.stamped = !g_kunst;
+        c.gen = g_kunst ? 0 : gen;
+        c.time = 10 * c.gen;
+        c.hold = hold;
+        c.force = g_kforce;
+    }
+    int i = 0;
+    while (i < g_nkz && strcmp(g_kz[i].name, zone) != 0) i++;
+    if (op == KDB_CH_UPSERT && i < (int)(sizeof(g_kz) / sizeof(g_kz[0]))) {
+        if (i == g_nkz) g_nkz++;
+        memset(&g_kz[i], 0, sizeof(g_kz[i]));
+        g_kz[i].sid = sid;
+        snprintf(g_kz[i].name, sizeof(g_kz[i].name), "%s", zone);
+        g_kz[i].kind = (uint8_t)kind;
+        g_kz[i].stamped = c.stamped;
+        g_kz[i].gen = c.gen;
+        g_kz[i].time = c.time;
+    } else if (op == KDB_CH_DELETE && i < g_nkz) {
+        g_kz[i] = g_kz[--g_nkz];
+    }
+    p_batch_begin(g_ka[0], &g_ke, g_kbid, g_kreq ? KDB_BATCH_ZONE : KDB_BATCH_AUTO, g_kreq);
+    p_changes(g_ka[0], &g_ke, g_kbid, g_kreq ? 0 : ++g_kcur, !g_kreq, &c, 1);
+    p_batch_end(g_ka[0], &g_ke, g_kbid++, op == KDB_CH_UPSERT ? 1 : 0, op == KDB_CH_DELETE ? 1 : 0);
+    if (!g_kreq) {
+        const bool ok = p_result(&g_kmain, &m, STORE_IO_WAIT_MS);
+        CHECK(ok);
+        g_kserr = ok ? (int)m.u.batch_result.store_error : -1;
+    }
+}
+#define kc_sec(zone, sid, gen) kc_change(zone, sid, KDB_CH_UPSERT, KDB_ZK_SECONDARY, gen, false)
+#define kc_pri(zone, sid, gen) kc_change(zone, sid, KDB_CH_UPSERT, KDB_ZK_PRIMARY, gen, false)
+
+/* a complete pass: every zone of the database is listed (one that is not would be deleted by the sweep at its end) */
+static void kc_pass(void) {
+    kdb_msg_t m;
+    p_batch_begin(g_ka[0], &g_ke, g_kbid, KDB_BATCH_FULL, 0);
+    p_manifest_begin(g_ka[0], &g_ke, g_kbid, (uint64_t)g_nkz, ++g_kcur, true);
+    p_manifest_page(g_ka[0], &g_ke, g_kbid, 0, g_kz, g_nkz);
+    p_manifest_end(g_ka[0], &g_ke, g_kbid, (uint64_t)g_nkz, 0, g_kcur, true);
+    p_batch_end(g_ka[0], &g_ke, g_kbid++, (uint32_t)g_nkz, 0);
+    const bool ok = p_result(&g_kmain, &m, STORE_IO_WAIT_MS);
+    CHECK_MSG(ok && m.u.batch_result.n_deleted == 0 && m.u.batch_result.n_rejected == 0, "the pass: answered %d, deleted %u, rejected %u", ok, ok ? (unsigned)m.u.batch_result.n_deleted : 0u,
+              ok ? (unsigned)m.u.batch_result.n_rejected : 0u);
+}
+
+/* the answer to a request: the zone is a secondary now (no data; settings NULL: none, which the Backend refuses: a secondary needs masters) */
+static void kc_send_kind(kc_req_t *r, int64_t sid, const char *settings, uint8_t kind) {
+    uint8_t dg[KDB_DIGEST_LEN];
+    memset(dg, 0xCD, sizeof(dg));
+    if (!r) return;
+    r->done = true;
+    kdb_enc_begin(&g_ke, KDB_T_ZONE_BEGIN);
+    kdb_enc_u16(&g_ke, 1, 0); kdb_enc_name(&g_ke, 2, r->name); kdb_enc_i64(&g_ke, 3, sid); kdb_enc_u8(&g_ke, 4, kind);
+    kdb_enc_u32(&g_ke, 5, 0); kdb_enc_u32(&g_ke, 6, 0); kdb_enc_u64(&g_ke, 7, 0); kdb_enc_bytes(&g_ke, 8, dg, sizeof(dg));
+    if (settings) kdb_enc_str(&g_ke, 9, settings);
+    kdb_enc_u64(&g_ke, 11, r->id);
+    kdb_enc_end(&g_ke);
+    kdb_enc_begin(&g_ke, KDB_T_ZONE_END);
+    kdb_enc_u64(&g_ke, 1, 0);
+    kdb_enc_end(&g_ke);
+    ch_send(g_kf[0], &g_ke);
+}
+static void kc_send_sec(kc_req_t *r, int64_t sid, const char *settings) { kc_send_kind(r, sid, settings, KDB_ZK_SECONDARY); }
+#define KC_MASTERS "masters { 192.0.2.1; };"
+static void kc_send_pri(kc_req_t *r, int64_t sid, uint32_t serial) {
+    if (!r) return;
+    r->done = true;
+    send_zone(g_kf[0], &g_ke, r->name, serial, r->id, sid);
+}
+
+/* the change is over: every request for the zone is answered (it may be asked for again) until the registry's entry is a secondary and the record is the memory of one */
+static bool kc_finish(const char *zone, int64_t sid, int ms) {
+    const int64_t end = mono_ms() + ms;
+    store_zone_t z;
+    for (;;) {
+        snapshot_apply_db_delta();
+        dbreg_sold_reap();
+        if (kc_secondary(zone) == 1 && kc_rec(zone, &z) && (z.flags & STORE_F_NONSTORE)) return true;
+        if (mono_ms() >= end) break;
+        kc_poll(20);
+        kc_req_t *r = kc_open(zone);
+        if (r) kc_send_sec(r, sid, KC_MASTERS);
+    }
+    printf("    %s did not become a secondary in %d ms: entry %d (1: a secondary, 0: a primary, -1: none), %s, asked for %d time(s)\n", zone, ms, kc_secondary(zone), kc_recstr(zone), kc_count(zone));
+    return false;
+}
+/* the answer once the delta that shows the new entry is published (bounded; a zone that answers is read once) */
+static int kc_ask_after(const char *zone, int ms) {
+    const int64_t end = mono_ms() + ms;
+    int r;
+    while ((r = kc_ask(zone)) == KC_DROP && mono_ms() < end) {
+        snapshot_apply_db_delta();
+        usleep(2000);
+    }
+    return r;
+}
+
+/* a zone of the database, a primary, stored with the stamp 1 and not in memory */
+static int64_t kc_new(const char *zone, uint32_t serial) {
+    const int64_t sid = ++g_ksid;
+    char n[64];
+    kc_pri(zone, sid, 1);
+    kc_req_t *r = kc_want(zone, 10000);
+    CHECK_MSG(r != NULL, "%s: the body was not asked for", zone);
+    kc_send_pri(r, sid, serial);
+    snprintf(n, sizeof(n), "%s", zone);
+    n[strlen(n) - 1] = '\0';
+    CHECK_MSG(wait_rec(db_store_handle(), n, STORE_STATE_STORED, serial, 1, false, 10000), "%s: %s", zone, kc_recstr(zone));
+    if (in_memory(zone)) CHECK(evict_zone(zone));
+    CHECK_MSG(stored_only(zone), "%s is in memory before the case", zone);
+    return sid;
+}
+
+/* queries for two zones that go on all the time: one that gets REFUSED, another rcode or a wrong address is a gap whatever is in memory (not answered: a zone out of memory, a worker would park) */
+typedef struct { const char *zone[2]; _Atomic bool stop; _Atomic uint64_t ok, bad, dropped; _Atomic int first_bad; pthread_t th; bool on; } kc_rd_t;
+static void *kc_reader(void *arg) {
+    kc_rd_t *r = arg;
+    static _Thread_local worker_ctx_t wc;
+    static _Thread_local compress_ctx_t cc;
+    memset(&wc, 0, sizeof(wc));
+    while (!atomic_load(&r->stop))
+        for (int i = 0; i < 2; i++) {
+            const int a = kc_ask_with(&wc, &cc, r->zone[i]);
+            if (a >= 80) atomic_fetch_add(&r->ok, 1);
+            else if (a == KC_DROP) atomic_fetch_add(&r->dropped, 1);
+            else if (atomic_fetch_add(&r->bad, 1) == 0) atomic_store(&r->first_bad, a);
+        }
+    return NULL;
+}
+static void kc_rd_start(kc_rd_t *r, const char *a, const char *b) {
+    memset(r, 0, sizeof(*r));
+    r->zone[0] = a;
+    r->zone[1] = b;
+    r->on = pthread_create(&r->th, NULL, kc_reader, r) == 0;
+    CHECK(r->on);
+}
+static void kc_rd_stop(kc_rd_t *r) {
+    atomic_store(&r->stop, true);
+    if (r->on) pthread_join(r->th, NULL);
+}
+
+/* the hook between the copy of the primary's data and the commit of the secondary (the ingest thread) */
+enum { KCH_NONE = 0, KCH_MOVE, KCH_BUSY, KCH_NOMEM };
+static _Atomic int g_kch_mode, g_kch_left, g_kch_calls, g_kch_ms;      /* (g_kch_ms: the time a copy takes, KCH_BUSY) */
+static const char *g_kch_zone;
+static int64_t g_kch_sid;
+static int kc_move(const char *zone, int64_t sid, int kind, uint64_t gen) {      /* another entry of the database is recorded in the window (the reconcile thread) */
+    db_recon_entry_t re;
+    uint32_t zid = STORE_NONE;
+    memset(&re, 0, sizeof(re));
+    re.source_id = sid;
+    re.name = zone;
+    re.kind = (uint8_t)kind;
+    re.stamped = true;
+    re.gen = gen;
+    re.time = 10 * gen;
+    return db_recon_change("default", &re, &zid);
+}
+static void kc_hook(zone_db_entry_t *old) {
+    const int mode = atomic_load(&g_kch_mode);
+    if (mode == KCH_NONE || atomic_fetch_sub(&g_kch_left, 1) <= 0) return;
+    atomic_fetch_add(&g_kch_calls, 1);
+    if (mode == KCH_MOVE) {
+        (void)kc_move(g_kch_zone, g_kch_sid, KDB_ZK_PRIMARY, 3);
+        return;
+    }
+    if (mode == KCH_NOMEM) {                                             /* (the commit that follows has no memory) */
+        atomic_store(&dbreg_test_commit_nomem, 1);
+        return;
+    }
+    if (atomic_load(&g_kch_ms) > 0) usleep((useconds_t)atomic_load(&g_kch_ms) * 1000);
+    zone_image_t *img = zone_img(old->domain, 1);                        /* (an UPDATE that published a version after the copy, the same data: the commit is refused and made again) */
+    zone_version_t *nv = img ? zone_version_new_ext(img, dns_alloc_size(img, img->total_size), NULL, NULL) : NULL;
+    if (!nv) {
+        free(img);
+        return;
+    }
+    pthread_mutex_lock(&old->writer_lock);
+    zone_install_version(old, nv, atomic_load(&old->rcu.active), false);
+    pthread_mutex_unlock(&old->writer_lock);
+}
+/* the hook after the commit of the secondary and the write of its copy, before the record is changed (the ingest thread); NULL address: a build that has no such step */
+extern void (*_Atomic db_ingest_test_handover_done_hook)(zone_db_entry_t *ne) __attribute__((weak));
+enum { KCD_NONE = 0, KCD_MOVE, KCD_EXIT, KCD_SETTINGS, KCD_REFUSED };
+static _Atomic int g_kcd_mode, g_kcd_calls, g_kcd_claimed, g_kcd_stored;
+static void kc_done_hook(zone_db_entry_t *ne) {
+    const int mode = atomic_exchange(&g_kcd_mode, KCD_NONE);
+    if (mode == KCD_NONE) return;
+    store_zone_t z;
+    atomic_fetch_add(&g_kcd_calls, 1);
+    atomic_store(&g_kcd_claimed, atomic_load(&ne->is_transferring) ? 1 : 0);
+    atomic_store(&g_kcd_stored, kc_rec(g_kch_zone, &z) && z.state == STORE_STATE_STORED ? 1 : 0);
+    if (mode == KCD_SETTINGS) {                                          /* (the database has newer settings of the secondary) */
+        (void)kc_move(g_kch_zone, g_kch_sid, KDB_ZK_SECONDARY, 3);
+        return;
+    }
+    if (mode == KCD_REFUSED) {                                           /* (the loader refuses the settings that were asked for since: what the end of such a request does) */
+        if (db_store_commit_begin("default", g_kch_zone, NULL) == DBC_OK) db_store_mark_refused("default", g_kch_zone, STORE_F_REJECTED_NEW | STORE_F_REJ_LIMIT, 0);
+        db_store_commit_end();
+        return;
+    }
+    if (mode == KCD_MOVE) {
+        (void)kc_move(g_kch_zone, g_kch_sid, KDB_ZK_PRIMARY, 3);
+        return;
+    }
+    printf("  the process ends after the handover of %s, before its record changes: %s, the transfers held %d\n", g_kch_zone, kc_recstr(g_kch_zone), atomic_load(&g_kcd_claimed));
+    CHECK_MSG(atomic_load(&g_kcd_claimed) == 1 && atomic_load(&g_kcd_stored) == 1, "between the handover and the record: transfers held %d, the old image there %d", atomic_load(&g_kcd_claimed),
+              atomic_load(&g_kcd_stored));
+    gc_end();
+    printf("%d checks, %d failed\n", g_checks, g_failed);
+    test_exit(g_failed ? 1 : 0);
+}
+
+static const char *g_kfrom, *g_kuntil;                                   /* a phase with a part of the cases of a function: from this one (what is before it is passed over), until this one */
+static bool kc_case(const char *name, const char *what) {
+    static bool until;
+    if (g_konly && strcmp(g_konly, name) != 0) return false;
+    if (g_kfrom && strcmp(g_kfrom, name) == 0) g_kfrom = NULL;
+    if (g_kuntil && strcmp(g_kuntil, name) == 0) until = true;
+    if (g_kfrom || until) return false;
+    printf("  -- %s: %s\n", name, what);
+    return true;
+}
+
+static bool g_ktwo;                                                      /* a second view, "other", with a database of its own (kv_cases()) */
+static bool g_kbulk;                                                     /* ... the first fill is unlogged, as it is in a server */
+static void kc_start(const char *dir, const char *mode) {
+    char sdir[600], conf[2048], msg[400];
+    snprintf(sdir, sizeof(sdir), "%s/s", dir);
+    snprintf(conf, sizeof(conf),
+             "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; store-mode %s; "
+             "store-threads 2; store-hot-list no; %s}; };\n"
+             "view \"default\" { match-clients { any; }; zone \"static.test\" { type master; }; };\n%s", sdir, mode, g_ktwo ? "loader-threads 2; fetch-concurrency 16; " : "",
+             g_ktwo ? "view \"other\" { match-clients { any; }; database-file \"/nonexistent/o.db\"; };\n" : "");
+    atomic_store(&db_store_test_no_early_bulk, !g_kbulk);               /* (a store that writes its journal from the start: the process ends with no clean stop) */
+    CHECK(parse_named_conf(conf, &g_kcfg) == 0);
+    atomic_store_explicit(&g_config_db.active, &g_kcfg, memory_order_release);
+    rebuild_zone_db_from_config(&g_kcfg, false);
+    CHECK(db_store_frontend_open(&g_kcfg.database, false, (uid_t)-1, (gid_t)-1, msg, sizeof(msg)) && db_store_dir_fd() >= 0);
+    CHECK(db_store_start(&g_kcfg) && db_store_enabled());
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, g_ka) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, g_kf) == 0 && socketpair(AF_UNIX, SOCK_SEQPACKET, 0, g_kcs) == 0);
+    const int ends[3] = { g_ka[1], g_kf[1], g_kcs[1] };
+    for (int i = 0; i < 3; i++) fcntl(ends[i], F_SETFL, fcntl(ends[i], F_GETFL, 0) | O_NONBLOCK);
+    park_register_worker(0, -1);
+    memset(&g_wctx, 0, sizeof(g_wctx));
+    g_query_bg_fetch = no_bg_fetch;
+    g_query_bg_attach = no_bg_fetch;
+    CHECK(db_ingest_start(g_ka[1], g_kcs[1], g_kf[1]));
+    ch_init(&g_kmain, g_ka[0], KDB_FROM_BACKEND);
+    ch_init(&g_kfetch, g_kf[0], KDB_FROM_BACKEND);
+    kdb_enc_init(&g_ke);
+}
+static bool g_kold;                                                      /* the loader does not speak the store protocol: it sends its zones in batches, as before 0.7 */
+static void kc_hello(void) {
+    kdb_msg_t m;
+    kdb_enc_begin(&g_ke, KDB_T_HELLO);
+    kdb_enc_u16(&g_ke, 1, 1); kdb_enc_str(&g_ke, 2, "test-loader"); kdb_enc_str(&g_ke, 3, "sqlite3"); kdb_enc_u32(&g_ke, 4, 4242); kdb_enc_u32(&g_ke, 5, (g_kold ? 0 : KDB_FEAT_STORE) | KDB_FEAT_IMAGE | KDB_FEAT_NOT_READ | KDB_FEAT_BATCH_STATUS);
+    kdb_enc_u32(&g_ke, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_end(&g_ke);
+    ch_send(g_ka[0], &g_ke);
+    CHECK(ch_next(&g_kmain, &m, 5000) && m.type == KDB_T_CONFIG && m.u.config.store_proto == !g_kold && m.u.config.not_read);
+    CHECK(ch_next(&g_kmain, &m, 5000) && m.type == KDB_T_DEBUG);
+}
+
+/* the serial of the secondary's stored copy (the reserved view); 0: there is none */
+static uint32_t kc_copy_serial(const char *zone) {
+    store_t *st = db_store_handle();
+    char k[XFR_KEY_MAX + 1];
+    const int vid = xfr_store_vid(), kl = xfr_key_make("default", XFR_K_DB_SLAVE, zone, k, sizeof(k));
+    if (!st || vid < 0 || kl <= 0) return 0;
+    store_zone_t z;
+    store_read_lock();
+    const uint32_t zid = store_find(st, (uint16_t)vid, k, (size_t)kl);
+    const bool ok = zid != STORE_NONE && store_zone_get(st, zid, &z) == 0 && z.state == STORE_STATE_STORED;
+    store_read_unlock();
+    return ok ? z.serial : 0;
+}
+/* the process is about to end with no clean stop: what it has written is on disk */
+static void kc_settle(void) {
+    store_stats_t ss;
+    for (int i = 0; i < 2000; i++) {
+        store_stats(db_store_handle(), &ss);
+        if (ss.committed_lsn >= ss.lsn) return;
+        usleep(5000);
+    }
+    CHECK_MSG(false, "the journal is not on disk after 10 s: lsn %" PRIu64 ", on disk %" PRIu64, ss.lsn, ss.committed_lsn);
+}
+/* does the state of the zone's copy say that the last refresh failed?  -1: no copy, or no state */
+static int kc_copy_failed(const char *zone) {
+    store_t *st = db_store_handle();
+    char k[XFR_KEY_MAX + 1];
+    const int vid = xfr_store_vid(), kl = xfr_key_make("default", XFR_K_DB_SLAVE, zone, k, sizeof(k));
+    if (!st || vid < 0 || kl <= 0) return -1;
+    store_zone_t z;
+    xfr_state_t s;
+    store_read_lock();
+    const uint32_t zid = store_find(st, (uint16_t)vid, k, (size_t)kl);
+    const bool ok = zid != STORE_NONE && store_zone_get(st, zid, &z) == 0 && z.state == STORE_STATE_STORED;
+    store_read_unlock();
+    return ok && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 ? (s.flags & XFR_SF_FAILED) != 0 : -1;
+}
+/* the first transfer of the zone ends with this serial (what the transfer thread does: the install, then the store's copy, as the holder of is_transferring) */
+static void kc_transfer_x(const char *zone, uint32_t serial, bool stored) {       /* stored: its copy is in the store afterwards; false: it is not looked at */
+    zone_db_entry_t *e = dbreg_pin_entry("default", zone);
+    const xfr_store_ops_t *xo = atomic_load(&g_xfr_ops);
+    CHECK_MSG(e && e->is_secondary && xo && xo->after_refresh, "%s: no secondary to transfer", zone);
+    if (e && e->is_secondary && xo && xo->after_refresh) {
+        bool idle = false;
+        for (int i = 0; i < 5000 && !atomic_compare_exchange_strong(&e->is_transferring, &idle, true); i++) {
+            idle = false;
+            usleep(1000);
+        }
+        zone_image_t *img = zone_img(zone, serial);
+        zone_version_t *nv = img ? zone_version_new_ext(img, dns_alloc_size(img, img->total_size), NULL, NULL) : NULL;
+        CHECK(nv != NULL);
+        if (nv) {
+            zone_x_t *x = zone_x_need(e);
+            pthread_mutex_lock(&e->writer_lock);
+            atomic_store(&e->serial, serial);
+            atomic_store(&e->refresh, 3600);
+            atomic_store(&e->retry, 600);
+            atomic_store(&e->expire, 86400);
+            atomic_store(&e->last_successful_transfer, time(NULL));
+            if (x) {
+                atomic_store(&x->xfr_take_any_serial, false);
+                atomic_store(&x->xfr_axfr_once, false);
+            }
+            zone_install_version(e, nv, atomic_load(&e->rcu.active), false);
+            pthread_mutex_unlock(&e->writer_lock);
+            xo->after_refresh(e, XFR_OUT_TRANSFERRED, time(NULL));
+        }
+        atomic_store(&e->is_transferring, false);
+    }
+    if (e) xfr_entry_release(e);
+    if (!stored) return;
+    for (int i = 0; i < 1000 && kc_copy_serial(zone) != serial; i++) usleep(5000);
+    CHECK_MSG(kc_copy_serial(zone) == serial, "%s: the copy of the transfer has the serial %u, want %u", zone, (unsigned)kc_copy_serial(zone), (unsigned)serial);
+}
+static void kc_transfer(const char *zone, uint32_t serial) { kc_transfer_x(zone, serial, true); }
+
+/* the loader's answer makes the zone a secondary, and that work is over (the entry is there and no transfer is held back): whatever its record says */
+static bool kc_become(const char *zone, int64_t sid) {
+    kc_sec(zone, sid, 2);
+    kc_send_sec(kc_want(zone, 10000), sid, KC_MASTERS);
+    for (int i = 0; i < 2000; i++) {
+        zone_db_entry_t *e = dbreg_pin_entry("default", zone);
+        const bool ok = e && e->is_secondary && !atomic_load(&e->is_transferring);
+        if (e) xfr_entry_release(e);
+        if (ok) {
+            snapshot_apply_db_delta();
+            return true;
+        }
+        usleep(5000);
+    }
+    return false;
+}
+/* a change of another zone comes: its body is asked for at once, whatever waits (before the fix: after the pause of five seconds of the zone that waits) */
+static void kc_other(const char *zone, const char *what) {
+    const int64_t sid = ++g_ksid, t0 = mono_ms();
+    kc_pri(zone, sid, 1);
+    kc_req_t *r = kc_want(zone, 2500);
+    CHECK_MSG(r != NULL, "%s: the body of another zone that changed was not asked for in %lld ms", what, (long long)(mono_ms() - t0));
+    if (!r) r = kc_want(zone, 10000);
+    kc_send_pri(r, sid, 1);
+}
+
+/* `karictl reload <zone>` of a zone that the database has as a secondary now (stamp gen), up to the request for its settings: the fetch is the reload's own (req_fetch_start()), and its answer waits */
+static kc_req_t *kc_reload_kind(const char *zone, int64_t sid, uint64_t gen, int kind) {
+    kdb_msg_t m;
+    const uint64_t id = db_ingest_reload(false, "default", zone, false);
+    bool got = false;
+    while (id && !got && ch_next(&g_kmain, &m, 5000)) got = m.type == KDB_T_RELOAD_REQ && m.u.reload_req.request_id == id;
+    CHECK_MSG(got, "the loader was not asked to reload %s (request %llu)", zone, (unsigned long long)id);
+    if (!got) return NULL;
+    g_kreq = id;
+    g_kforce = true;                                                     /* (as the loader marks it; the operator did not say `force`) */
+    kc_change(zone, sid, KDB_CH_UPSERT, kind, gen, false);
+    g_kforce = false;
+    g_kreq = 0;
+    return kc_want(zone, 10000);
+}
+static kc_req_t *kc_reload(const char *zone, int64_t sid, uint64_t gen) { return kc_reload_kind(zone, sid, gen, KDB_ZK_SECONDARY); }
+/* what karictl is told */
+static bool kc_reload_result(db_reload_result_t *rr) {
+    kdb_msg_t m;
+    bool have = false;
+    memset(rr, 0, sizeof(*rr));
+    const bool end = p_result(&g_kmain, &m, STORE_IO_WAIT_MS);
+    for (int i = 0; i < 500 && !have; i++)
+        if (!(have = db_ingest_reload_result(rr))) usleep(10000);
+    return end && have;
+}
+
+/* the scan of the wanted bodies is over: nothing but a new reason makes it look at the store again.  false: it still runs after ms */
+static bool kc_scan_over(int ms) {
+    const int64_t end = mono_ms() + ms;
+    bool on = true;
+    while ((db_ingest_fill_scan(&on), on) && mono_ms() < end) kc_poll(20);
+    return !on;
+}
+/* the answer to a request: the loader is busy (overload, no verdict on the zone) */
+static void kc_send_busy(kc_req_t *r, int64_t sid) {
+    if (!r) return;
+    r->done = true;
+    kdb_enc_begin(&g_ke, KDB_T_ZONE_FAILED);
+    kdb_enc_u16(&g_ke, 1, g_pview); kdb_enc_name(&g_ke, 2, r->name); kdb_enc_i64(&g_ke, 3, sid); kdb_enc_str(&g_ke, 4, KDB_FETCH_BUSY_REASON); kdb_enc_u64(&g_ke, 5, r->id);
+    kdb_enc_end(&g_ke);
+    ch_send(g_kf[0], &g_ke);
+}
+/* ... the database could not be read (no verdict on the zone), or it could, and the zone is refused */
+/* ... the zone is over a limit that the loader has */
+static void kc_send_limit(kc_req_t *r) {
+    if (!r) return;
+    r->done = true;
+    kdb_enc_begin(&g_ke, KDB_T_ZONE_FAILED);
+    kdb_enc_u16(&g_ke, 1, g_pview); kdb_enc_name(&g_ke, 2, r->name); kdb_enc_i64(&g_ke, 3, 0); kdb_enc_str(&g_ke, 4, "test: more records than max-zone-records"); kdb_enc_u64(&g_ke, 5, r->id);
+    kdb_enc_end(&g_ke);
+    ch_send(g_kf[0], &g_ke);
+}
+static void kc_send_failed(kc_req_t *r, bool not_read) {
+    if (!r) return;
+    r->done = true;
+    kdb_enc_begin(&g_ke, KDB_T_ZONE_FAILED);
+    kdb_enc_u16(&g_ke, 1, g_pview); kdb_enc_name(&g_ke, 2, r->name); kdb_enc_i64(&g_ke, 3, 0); kdb_enc_str(&g_ke, 4, not_read ? "test: the database is away" : "test: the zone has no SOA"); kdb_enc_u64(&g_ke, 5, r->id);
+    if (not_read) kdb_enc_u8(&g_ke, 6, 1);
+    kdb_enc_end(&g_ke);
+    ch_send(g_kf[0], &g_ke);
+}
+/* ... a primary whose settings name masters, which the Backend refuses */
+static void kc_send_pri_bad(kc_req_t *r, int64_t sid, uint32_t serial) {
+    if (!r) return;
+    r->done = true;
+    zone_image_t *img = zone_img(r->name, serial);
+    zi_zone_msgs(&g_ke, 0, r->name, sid, serial, img, r->id, KC_MASTERS, NULL, 0, (int)serial);
+    zone_image_free(img);
+    ch_send(g_kf[0], &g_ke);
+}
+/* one question; a zone that the store has is brought in, one that has no body yet is not (that would ask the loader for it a second time, a request that this loader does not answer: the zone would be LOADING) */
+static int kc_ask_stored(const char *zone) {
+    store_zone_t z;
+    const int a = kc_ask(zone);
+    return a == KC_DROP && kc_rec(zone, &z) && z.state == STORE_STATE_STORED && !(z.flags & STORE_F_NONSTORE) ? kc_ask_cold(zone) : a;
+}
+/* the zone answers with want (80 + serial % 4) within ms; *last: the last answer */
+static bool kc_until(const char *zone, int want, int ms, int *last) {
+    const int64_t end = mono_ms() + ms;
+    while ((*last = kc_ask_stored(zone)) != want && mono_ms() < end) {
+        snapshot_apply_db_delta();
+        usleep(10000);
+    }
+    return *last == want;
+}
+
+/* ---- the store does not take the version of a primary ----
+ * the writes of images fail with this error (0: they work), except those of a thread that says so; a write that failed is counted */
+static _Atomic int g_kw_err, g_kw_tries;
+static const char *_Atomic g_kw_zone;                                    /* the failed writes of this zone are counted apart (kw_send_failing()) */
+static _Atomic int g_kw_zone_tries;
+static _Thread_local bool t_kw_zone;                                     /* this thread is in the commit of that zone (kt_commit_hook()) */
+static _Thread_local bool t_kw_works;
+static _Thread_local const char *t_kw_move;                              /* the database changes this zone back to a primary while the next image of this thread is written */
+static int64_t g_kw_move_sid;
+static int g_kw_move_known;                                              /* ... and from then on so many records without an image cannot be written (of any thread: g_kw_known) */
+static _Atomic int g_kw_known;
+static _Atomic int g_kw_flags;                                           /* so many writes of a record's flags fail (of any thread) */
+static _Thread_local bool t_kw_del;                                      /* the deletes of this thread fail */
+static int kw_fault(const char *op, uint32_t zid) {
+    (void)zid;
+    if (t_kw_del && strcmp(op, "delete") == 0) return -EIO;
+    if (t_kw_move && strcmp(op, "put") == 0) {
+        const char *zn = t_kw_move;
+        t_kw_move = NULL;
+        (void)kc_move(zn, g_kw_move_sid, KDB_ZK_PRIMARY, 5);
+        atomic_store(&g_kw_known, g_kw_move_known);
+        g_kw_move_known = 0;
+    }
+    if (strcmp(op, "set_known") == 0 && atomic_load(&g_kw_known) > 0 && atomic_fetch_sub(&g_kw_known, 1) > 0) return -EIO;
+    if (strcmp(op, "set_flags") == 0 && atomic_load(&g_kw_flags) > 0 && atomic_fetch_sub(&g_kw_flags, 1) > 0) return -EIO;
+    const int e = atomic_load(&g_kw_err);
+    if (e == 0 || t_kw_works || strcmp(op, "put") != 0) return 0;
+    atomic_fetch_add(&g_kw_tries, 1);
+    if (t_kw_zone) atomic_fetch_add(&g_kw_zone_tries, 1);
+    return e;
+}
+/* the store is full from here on (as run_room()) */
+static void kw_full(bool on) {
+    store_stats_t ss;
+    store_stats(db_store_handle(), &ss);
+    const int64_t R = (int64_t)ss.reserve_bytes;
+    if (on) {
+        atomic_store(&store_test_jr_floor, R);
+        atomic_store(&g_room_free, R + R * 3 / 4);
+        CHECK(store_checkpoint(db_store_handle()) == 0);                 /* (the free space is read at the checkpoint) */
+    } else {
+        atomic_store(&g_room_free, R * 8);
+    }
+}
+static bool kw_stored(const char *zone, uint32_t serial, int ms) {
+    const int64_t end = mono_ms() + ms;
+    store_zone_t z;
+    for (;;) {
+        if (kc_rec(zone, &z) && z.state == STORE_STATE_STORED && z.serial == serial && !(z.flags & (STORE_F_NONSTORE | STORE_F_STALE))) return true;
+        if (mono_ms() >= end) return false;
+        snapshot_apply_db_delta();
+        kc_poll(10);
+    }
+}
+static bool kw_copy_gone(const char *zone, int ms) {
+    const int64_t end = mono_ms() + ms;
+    while (kc_copy_serial(zone) != 0 && mono_ms() < end) usleep(10000);
+    return kc_copy_serial(zone) == 0;
+}
+/* the end of a transfer of an entry that the registry may not have any more: the install and the store's copy, as the transfer thread makes them (the caller holds the entry) */
+static void kw_transfer_end(zone_db_entry_t *e, const char *zone, uint32_t serial) {
+    const xfr_store_ops_t *xo = atomic_load(&g_xfr_ops);
+    zone_image_t *img = zone_img(zone, serial);
+    zone_version_t *nv = img ? zone_version_new_ext(img, dns_alloc_size(img, img->total_size), NULL, NULL) : NULL;
+    CHECK(nv != NULL && xo != NULL && xo->after_refresh != NULL);
+    if (!nv || !xo || !xo->after_refresh) return;
+    atomic_store(&e->is_transferring, true);
+    pthread_mutex_lock(&e->writer_lock);
+    atomic_store(&e->serial, serial);
+    atomic_store(&e->last_successful_transfer, time(NULL));
+    zone_install_version(e, nv, atomic_load(&e->rcu.active), false);
+    pthread_mutex_unlock(&e->writer_lock);
+    t_kw_works = true;                                                   /* (the copy is written: the fault is the primary's) */
+    xo->after_refresh(e, XFR_OUT_TRANSFERRED, time(NULL));
+    t_kw_works = false;
+    atomic_store(&e->is_transferring, false);
+}
+
+/* a primary (serial 4, 192.0.2.80) whose record is in the store, and the copy of the secondary it was before (serial 3, 192.0.2.83) that could not be deleted.  The deletes go on failing (xfr_store_test_del_fail) */
+static void kw_leftover(const char *zone, int64_t s) {
+    CHECK(kc_become(zone, s));
+    kc_transfer(zone, 3);
+    atomic_store(&xfr_store_test_del_fail, 1000000);
+    kc_pri(zone, s, 3);
+    kc_send_pri(kc_want(zone, 10000), s, 4);
+    CHECK_MSG(kw_stored(zone, 4, 10000), "%s: the primary is not stored: %s", zone, kc_recstr(zone));
+    for (int i = 0; i < 2000 && (kc_secondary(zone) == 1 || atomic_load(&xfr_store_test_del_fail) == 1000000); i++) {       /* (until the pass over the copies has failed to delete it) */
+        snapshot_apply_db_delta();
+        usleep(5000);
+    }
+    CHECK_MSG(kc_copy_serial(zone) == 3, "%s: the copy of before is not there (serial %u): the case shows nothing", zone, (unsigned)kc_copy_serial(zone));
+}
+
+static void kt_forget(const char *zone);
+static void kw_review_cases(void) {
+    store_zone_t z;
+    if (kc_case("same-image", "the database says a zone changed and the body is the one that the store has: the write that says so in the record fails.  It is made again, the record does not stay one whose body is old")) {
+        const int64_t s = kc_new("si.test.", 1);
+        CHECK(attach_mem("si.test.", 5000));
+        kc_pri("si.test.", s, 2);
+        kc_req_t *r = kc_want("si.test.", 10000);
+        CHECK_MSG(r != NULL, "the new version was not asked for");
+        CHECK_MSG(kc_rec("si.test.", &z) && (z.flags & STORE_F_STALE), "%s (want STALE): the case shows nothing", kc_recstr("si.test."));
+        atomic_store(&g_kw_flags, 1);
+        kc_send_pri(r, s, 1);
+        for (int i = 0; i < 2000 && atomic_load(&g_kw_flags) != 0; i++) usleep(5000);
+        CHECK_MSG(atomic_load(&g_kw_flags) == 0, "no write of the flags of a record was made: the case shows nothing");
+        atomic_store(&g_kw_flags, 0);
+        const bool st = kw_stored("si.test.", 1, 20000) && kc_rec("si.test.", &z);
+        const int a = kc_ask_cold("si.test.");
+        printf("    after the write that failed: %s, %s\n", kc_recstr("si.test."), kc_str(a));
+        CHECK_MSG(st && z.stamp_gen == 2, "the record still says that its image is old 20 s after the write that failed: %s", kc_recstr("si.test."));
+        CHECK_MSG(a == 81, "si.test.: %s (want 192.0.2.81)", kc_str(a));
+    }
+    if (kc_case("full-store", "a primary changes while the store is full: its record keeps the image it has, a zone in memory answers with the new version, one that is not with the stored one until there is room")) {
+        const int64_t s1 = kc_new("f1.test.", 1), s2 = kc_new("f2.test.", 1);
+        CHECK(attach_mem("f1.test.", 5000));
+        kc_pri("f1.test.", s1, 3);
+        kc_pri("f2.test.", s2, 3);
+        kc_req_t *r1 = kc_want("f1.test.", 10000), *r2 = kc_want("f2.test.", 10000);
+        CHECK(r1 && r2 && kc_scan_over(10000));
+        kw_full(true);
+        kc_send_pri(r1, s1, 2);
+        kc_send_pri(r2, s2, 2);
+        int a;
+        CHECK_MSG(kc_until("f1.test.", 82, 10000, &a), "f1: %s (want 192.0.2.82)", kc_str(a));
+        kc_poll(1000);                                                   /* (f2's body comes after it on the same stream) */
+        const int n1 = kc_count("f1.test."), n2 = kc_count("f2.test.");
+        int w1 = 0, w2 = 0, b = 0;
+        const int64_t end = mono_ms() + 4000;
+        while (mono_ms() < end) {
+            w1 += (a = kc_ask("f1.test.")) != 82;
+            w2 += (b = kc_ask_cold("f2.test.")) != 81;
+            snapshot_apply_db_delta();
+            kc_poll(20);
+        }
+        printf("    full: f1 (in memory) %s, %s; f2 (not) %s, %s; the loader was asked %d time(s)\n", kc_str(a), kc_recstr("f1.test."), kc_str(b), kc_recstr("f2.test."),
+               kc_count("f1.test.") - n1 + kc_count("f2.test.") - n2);
+        CHECK_MSG(w1 == 0 && w2 == 0, "wrong answers while the store is full: f1 %d (the last %s, want 192.0.2.82), f2 %d (the last %s, want 192.0.2.81)", w1, kc_str(a), w2, kc_str(b));
+        CHECK_MSG(kc_rec("f1.test.", &z) && z.state == STORE_STATE_STORED && z.serial == 1 && (z.flags & STORE_F_STALE), "f1: the image a restart has is gone: %s (want STORED, serial 1, STALE)", kc_recstr("f1.test."));
+        CHECK_MSG(kc_rec("f2.test.", &z) && z.state == STORE_STATE_STORED && z.serial == 1 && (z.flags & STORE_F_STALE), "f2: the image a restart has is gone: %s (want STORED, serial 1, STALE)", kc_recstr("f2.test."));
+        CHECK_MSG(!evict_zone("f1.test."), "f1: the only copy of the new version was taken out of memory");
+        CHECK_MSG(kc_count("f1.test.") == n1 && kc_count("f2.test.") == n2, "the loader was asked %d time(s) while the store was full", kc_count("f1.test.") - n1 + kc_count("f2.test.") - n2);
+        kw_full(false);
+        kc_send_pri(kc_want("f2.test.", 20000), s2, 2);
+        CHECK_MSG(kw_stored("f1.test.", 2, 20000) && kw_stored("f2.test.", 2, 20000), "with room: f1 %s, f2 %s (want STORED, serial 2)", kc_recstr("f1.test."), kc_recstr("f2.test."));
+        CHECK_MSG(kc_until("f2.test.", 82, 10000, &a), "f2 with room: %s (want 192.0.2.82)", kc_str(a));
+        kc_poll(300);
+        kc_req_t *r = kc_open("f1.test.");                               /* (the scan may have asked before the write) */
+        if (r) kc_send_pri(r, s1, 2);
+        for (int i = 0; i < 2; i++) {
+            const char *zn = i ? "f2.test." : "f1.test.";
+            bool out = false;
+            for (int k = 0; k < 300 && !out; k++) {
+                snapshot_apply_db_delta();
+                if (in_memory(zn)) (void)evict_zone(zn);
+                out = stored_only(zn);
+                if (!out) usleep(10000);
+            }
+            CHECK_MSG(out, "%s cannot be taken out of memory afterwards (flags %#x)", zn, (unsigned)dbreg_test_flags("default", zn));
+        }
+        atomic_store(&g_room_free, -1);
+        atomic_store(&store_test_jr_floor, -1);
+    }
+    if (kc_case("full-memory", "the store is full: secondaries, catalog consumers and the root zone are asked for all the same, once each; primaries answer with what they have until there is room")) {
+        static const char *const sec[3] = { "fs1.test.", "fs2.test.", "fs3.test." };
+        int64_t ss[3];
+        kc_req_t *r;
+        int a;
+        const int64_t chg = kc_new("fc3.test.", 1), still = kc_new("fc4.test.", 1), cold = kc_new("fc1.test.", 1), mem = kc_new("fc2.test.", 1), back = kc_new("fz1.test.", 1), busy = ++g_ksid, fill = ++g_ksid;
+        CHECK(attach_mem("fc2.test.", 5000) && attach_mem("fc3.test.", 5000));
+        CHECK(kc_become("fz1.test.", back));
+        kc_transfer("fz1.test.", 3);
+        kc_pri("fp2.test.", busy, 1);                                    /* (its request is answered "busy" while the store is full) */
+        kc_req_t *const rb = kc_want("fp2.test.", 10000);
+        kc_pri("fp1.test.", fill, 1);
+        r = kc_want("fp1.test.", 10000);
+        CHECK(r && rb && kc_scan_over(10000));
+        const int nb = kc_count("fz1.test."), n3 = kc_count("fc3.test."), n4 = kc_count("fc4.test.");
+        kw_full(true);
+        kc_send_pri(r, fill, 1);                                         /* (the body that finds the store full) */
+        const int64_t e0 = mono_ms() + 10000;
+        while (!db_store_full() && mono_ms() < e0) kc_poll(20);
+        CHECK(db_store_full());
+        kc_send_busy(rb, busy);
+        /* new zones */
+        const int64_t fp3 = ++g_ksid;
+        kc_pri("fp3.test.", fp3, 1);
+        for (int i = 0; i < 3; i++) kc_change(sec[i], ss[i] = ++g_ksid, KDB_CH_UPSERT, i == 1 ? KDB_ZK_CATALOG : KDB_ZK_SECONDARY, 1, false);
+        for (int i = 0; i < 3; i++) {
+            r = kc_want(sec[i], 5000);
+            CHECK_MSG(r != NULL, "%s is not asked for in 5 s while the store is full: %s", sec[i], kc_recstr(sec[i]));
+            if (i == 2) {                                                /* (a request that fails is made again at its time) */
+                kc_send_busy(r, ss[i]);
+                r = kc_want(sec[i], 5000);
+                CHECK_MSG(r != NULL, "%s is not asked for again in 5 s after the loader was busy", sec[i]);
+            }
+            kc_send_kind(r, ss[i], KC_MASTERS, i == 1 ? KDB_ZK_CATALOG : KDB_ZK_SECONDARY);
+            for (int k = 0; k < 2000 && kc_secondary(sec[i]) != 1; k++) usleep(5000);
+            CHECK_MSG(kc_secondary(sec[i]) == 1, "%s: entry %d (want 1), %s", sec[i], kc_secondary(sec[i]), kc_recstr(sec[i]));
+        }
+        const int64_t root = ++g_ksid;                                   /* (a zone that the store cannot hold) */
+        kc_pri(".", root, 1);
+        r = kc_want(".", 5000);
+        CHECK_MSG(r != NULL, "the root zone is not asked for while the store is full");
+        kc_send_busy(r, root);
+        CHECK_MSG((r = kc_want(".", 5000)) != NULL, "the root zone is not asked for again in 5 s after the loader was busy");
+        kc_send_busy(r, root);
+        CHECK(db_recon_delete("default", root, ".") > 0);
+        kt_forget(".");
+        /* primaries that become secondaries: they go on answering, with the data they had */
+        kc_sec("fc1.test.", cold, 4);
+        kc_sec("fc2.test.", mem, 4);
+        const bool f1 = kc_finish("fc1.test.", cold, 10000), f2 = kc_finish("fc2.test.", mem, 10000);
+        const int a1 = kc_ask_after("fc1.test.", 5000), a2 = kc_ask_after("fc2.test.", 5000);
+        CHECK_MSG(f1 && f2 && a1 == 81 && a2 == 81, "primaries that become secondaries: fc1 done %d, %s; fc2 done %d, %s (want 192.0.2.81)", f1, kc_str(a1), f2, kc_str(a2));
+        /* a secondary that is to be a primary, a changed primary in memory and one that is not: nothing is read before there is room */
+        kc_pri("fz1.test.", back, 5);
+        kc_pri("fc3.test.", chg, 5);
+        kc_pri("fc4.test.", still, 5);
+        kc_poll(300);
+        CHECK_MSG(kc_scan_over(5000), "the scan goes on while the store is full");
+        bool on;
+        const uint64_t i0 = db_ingest_fill_scan(&on);
+        const int q0 = g_nkr;
+        kc_poll(3000);
+        const uint64_t i1 = db_ingest_fill_scan(&on);
+        CHECK_MSG(db_store_full() && g_nkr == q0 && !on && i1 == i0, "full %d: %d request(s) in 3 s, the scan %d, %llu time(s) through the store (want none)", db_store_full(), g_nkr - q0, on, (unsigned long long)(i1 - i0));
+        a = kc_ask("fz1.test.");
+        const int a3 = kc_ask("fc3.test."), a4 = kc_ask_cold("fc4.test.");
+        CHECK_MSG(a == 83 && kc_secondary("fz1.test.") == 1 && a3 == 81 && a4 == 81, "while full: fz1 %s (want 192.0.2.83), fc3 %s, fc4 %s (want 192.0.2.81)", kc_str(a), kc_str(a3), kc_str(a4));
+        CHECK_MSG(kc_count("fp2.test.") == 1 && kc_count("fp3.test.") == 0 && kc_count("fz1.test.") == nb && kc_count("fc3.test.") == n3 && kc_count("fc4.test.") == n4,
+                  "asked for while full: fp2 %d, fp3 %d, fz1 %d, fc3 %d, fc4 %d time(s) (want 0)", kc_count("fp2.test.") - 1, kc_count("fp3.test."), kc_count("fz1.test.") - nb, kc_count("fc3.test.") - n3, kc_count("fc4.test.") - n4);
+        for (int i = 0; i < 3; i++) CHECK_MSG(kc_count(sec[i]) == (i == 2 ? 2 : 1), "%s: asked for %d time(s)", sec[i], kc_count(sec[i]));
+        /* room: the primaries are read, with no entry of the database */
+        kw_full(false);
+        static const struct { const char *zone; uint32_t serial; } p[6] = { { "fp1.test.", 1 }, { "fp2.test.", 1 }, { "fp3.test.", 1 }, { "fz1.test.", 4 }, { "fc3.test.", 2 }, { "fc4.test.", 2 } };
+        const int64_t ps[6] = { fill, busy, fp3, back, chg, still };
+        const int64_t t1 = mono_ms();
+        bool all = false;
+        while (!all && mono_ms() - t1 < 20000) {
+            kc_poll(20);
+            all = true;
+            for (int i = 0; i < 6; i++) {
+                if ((r = kc_open(p[i].zone)) != NULL) kc_send_pri(r, ps[i], p[i].serial);
+                all = kw_stored(p[i].zone, p[i].serial, 0) && all;
+            }
+        }
+        for (int i = 0; i < 6; i++) CHECK_MSG(all || kw_stored(p[i].zone, p[i].serial, 0), "with room: %s %s", p[i].zone, kc_recstr(p[i].zone));
+        CHECK_MSG(kc_until("fz1.test.", 80, 10000, &a), "fz1 with room: %s (want 192.0.2.80)", kc_str(a));
+        CHECK_MSG(kc_until("fc3.test.", 82, 10000, &a), "fc3 with room: %s (want 192.0.2.82)", kc_str(a));
+        CHECK_MSG(kc_until("fc4.test.", 82, 10000, &a), "fc4 with room: %s (want 192.0.2.82)", kc_str(a));
+        atomic_store(&g_room_free, -1);
+        atomic_store(&store_test_jr_floor, -1);
+    }
+    if (kc_case("full-norecord", "there is no room for a record either: changed, new and deleted zones stay as they are, the loader is told, and what it sends again is taken when there is room")) {
+        const int64_t s2 = kc_new("nr2.test.", 1), s3 = kc_new("nr3.test.", 1), s4 = kc_new("nr4.test.", 1), s5 = kc_new("nr5.test.", 1), s1 = ++g_ksid, s6 = ++g_ksid, s7 = ++g_ksid;
+        kc_req_t *r;
+        int a;
+        CHECK(attach_mem("nr2.test.", 5000) && attach_mem("nr4.test.", 5000));
+        kc_pri("nr1.test.", s1, 1);
+        kc_sec("nr6.test.", s6, 1);
+        kc_req_t *const r1 = kc_want("nr1.test.", 10000), *const r6 = kc_want("nr6.test.", 10000);
+        CHECK(r1 && r6 && kc_scan_over(10000));
+        kw_full(true);
+        kc_send_pri(r1, s1, 1);
+        for (int i = 0; i < 2000 && !db_store_full(); i++) usleep(5000);
+        CHECK(db_store_full() && kc_scan_over(10000));
+        store_stats_t ss;
+        store_stats(db_store_handle(), &ss);
+        atomic_store(&g_room_free, (int64_t)ss.reserve_bytes / 2);       /* (below the journal's band) */
+        const int64_t e0 = mono_ms() + 10000;
+        do {
+            kc_poll(50);
+            store_stats(db_store_handle(), &ss);
+        } while (ss.fs_free_bytes > ss.reserve_bytes && mono_ms() < e0);
+        usleep(200000);
+        kc_send_sec(r6, s6, KC_MASTERS);                                 /* (the settings of a secondary that has its record need no write) */
+        for (int i = 0; i < 2000 && kc_secondary("nr6.test.") != 1; i++) usleep(5000);
+        CHECK_MSG(kc_secondary("nr6.test.") == 1, "nr6, a secondary: entry %d (want 1)", kc_secondary("nr6.test."));
+        kc_transfer_x("nr6.test.", 3, false);
+        snapshot_apply_db_delta();
+        a = kc_ask("nr6.test.");
+        CHECK_MSG(a == 83, "nr6 after its transfer: %s (want 192.0.2.83)", kc_str(a));
+        const int q0 = g_nkr;
+        int told = 0, errs = 0;
+        bool rec = false;
+        int64_t e1 = 0;
+        for (int turn = 0; turn < 2 || (!rec && mono_ms() < e1); turn++) {      /* (the loader sends the entries again: twice while it is full, then until they are recorded) */
+            if (turn == 2) kc_poll(200);
+            errs = 0;
+            kc_pri("nr2.test.", s2, 2); errs += g_kserr == ENOSPC;
+            kc_pri("nr3.test.", s3, 2); errs += g_kserr == ENOSPC;
+            kc_sec("nr4.test.", s4, 2); errs += g_kserr == ENOSPC;
+            kc_change("nr5.test.", s5, KDB_CH_DELETE, 0, 0, false); errs += g_kserr == ENOSPC;
+            kc_pri("nr7.test.", s7, 1); errs += g_kserr == ENOSPC;
+            rec = errs == 0;
+            if (turn < 2) told += errs;
+            if (turn != 1) {
+                kc_poll(200);
+                continue;
+            }
+            kc_poll(1000);
+            const int a2 = kc_ask("nr2.test."), a3 = kc_ask_cold("nr3.test."), a4 = kc_ask("nr4.test."), a5 = kc_ask_cold("nr5.test."), a7 = kc_ask("nr7.test.");
+            printf("    no record: changed %s, not in memory %s, to be a secondary %s, deleted %s; %d of 10 entries answered with ENOSPC, %d request(s)\n", kc_str(a2), kc_str(a3), kc_str(a4), kc_str(a5), told, g_nkr - q0);
+            CHECK_MSG(told == 10, "%d of 10 batches with an entry that was not recorded were answered with ENOSPC: the loader goes past the others", told);
+            CHECK_MSG(a2 == 81 && a3 == 81 && a4 == 81 && kc_secondary("nr4.test.") == 0 && a5 == 81, "nr2 %s, nr3 %s, nr4 %s (entry %d), nr5 %s: they do not answer as before (want 192.0.2.81)", kc_str(a2), kc_str(a3), kc_str(a4),
+                      kc_secondary("nr4.test."), kc_str(a5));
+            CHECK_MSG(!kc_rec("nr7.test.", &z) && a7 != 81 && g_nkr == q0 && kc_scan_over(5000), "nr7 %s, %s, %d request(s) while full (want none)", kc_recstr("nr7.test."), kc_str(a7), g_nkr - q0);
+            kw_full(false);
+            e1 = mono_ms() + 20000;
+        }
+        CHECK_MSG(rec, "with room %d of 5 entries cannot be recorded after 20 s", errs);
+        bool all = false;
+        while (!all && mono_ms() < e1 + 20000) {
+            kc_poll(20);
+            if ((r = kc_open("nr1.test.")) != NULL) kc_send_pri(r, s1, 1);
+            if ((r = kc_open("nr2.test.")) != NULL) kc_send_pri(r, s2, 2);
+            if ((r = kc_open("nr3.test.")) != NULL) kc_send_pri(r, s3, 2);
+            if ((r = kc_open("nr7.test.")) != NULL) kc_send_pri(r, s7, 1);
+            if ((r = kc_open("nr4.test.")) != NULL) kc_send_sec(r, s4, KC_MASTERS);
+            all = kw_stored("nr1.test.", 1, 0) && kw_stored("nr2.test.", 2, 0) && kw_stored("nr3.test.", 2, 0) && kw_stored("nr7.test.", 1, 0) && kc_secondary("nr4.test.") == 1;
+        }
+        CHECK_MSG(all, "with room: nr1 %s, nr2 %s, nr3 %s", kc_recstr("nr1.test."), kc_recstr("nr2.test."), kc_recstr("nr3.test."));
+        CHECK_MSG(all, "with room: nr7 %s, nr4 %s, entry %d (want 1)", kc_recstr("nr7.test."), kc_recstr("nr4.test."), kc_secondary("nr4.test."));
+        CHECK_MSG(kc_until("nr2.test.", 82, 10000, &a), "nr2 with room: %s (want 192.0.2.82)", kc_str(a));
+        CHECK_MSG(kc_until("nr3.test.", 82, 10000, &a), "nr3 with room: %s (want 192.0.2.82)", kc_str(a));
+        CHECK_MSG(kc_until("nr7.test.", 81, 10000, &a), "nr7, new, with room: %s (want 192.0.2.81)", kc_str(a));
+        CHECK_MSG(!kc_rec("nr5.test.", &z) && (a = kc_ask("nr5.test.")) != 81, "nr5, deleted, with room: %s, %s", kc_recstr("nr5.test."), kc_str(a));
+        atomic_store(&g_room_free, -1);
+        atomic_store(&store_test_jr_floor, -1);
+    }
+    if (kc_case("error-full", "a write fails, then the store fills up: the write that is made again does not take the stored image away")) {
+        const int64_t s = kc_new("ef.test.", 1);
+        CHECK(attach_mem("ef.test.", 5000));
+        kc_pri("ef.test.", s, 3);
+        kc_req_t *r = kc_want("ef.test.", 10000);
+        CHECK(r && kc_scan_over(10000));
+        atomic_store(&g_kw_err, -EIO);
+        kc_send_pri(r, s, 2);
+        int a;
+        CHECK_MSG(kc_until("ef.test.", 82, 10000, &a), "%s (want 192.0.2.82)", kc_str(a));
+        kw_full(true);
+        atomic_store(&g_kw_err, 0);
+        const int64_t end = mono_ms() + 10000;                           /* (until the store has refused it: the write is made again after 1, 3 seconds) */
+        store_stats_t ss;
+        do {
+            kc_poll(50);
+            store_stats(db_store_handle(), &ss);
+        } while (ss.space_level != 2 && mono_ms() < end);
+        a = kc_ask("ef.test.");
+        printf("    EIO, then full (level %u): %s, %s\n", ss.space_level, kc_str(a), kc_recstr("ef.test."));
+        CHECK_MSG(ss.space_level == 2, "the store did not refuse the write in 10 s: the case shows nothing");
+        CHECK_MSG(kc_rec("ef.test.", &z) && z.state == STORE_STATE_STORED && z.serial == 1 && a == 82, "%s (want 192.0.2.82), the stored image: %s (want STORED, serial 1)", kc_str(a), kc_recstr("ef.test."));
+        kw_full(false);
+        CHECK_MSG(kw_stored("ef.test.", 2, 20000), "with room: %s (want STORED, serial 2)", kc_recstr("ef.test."));
+        kc_poll(300);
+        if ((r = kc_open("ef.test.")) != NULL) kc_send_pri(r, s, 2);
+        atomic_store(&g_room_free, -1);
+        atomic_store(&store_test_jr_floor, -1);
+    }
+    if (kc_case("not-evicted", "a primary that was not in memory changes and cannot be written: its new version, which only the memory has, is not taken out of memory")) {
+        const int64_t s = kc_new("ne.test.", 1);
+        kc_pri("ne.test.", s, 3);
+        kc_req_t *r = kc_want("ne.test.", 10000);
+        atomic_store(&g_kw_err, -EIO);
+        kc_send_pri(r, s, 2);
+        /* (no question before the version is here: one would bring the stored version in, and the zone would be one of the store that is in memory, whose new version was pinned before too) */
+        int a = KC_DROP;
+        int64_t vs = 0;
+        uint32_t sr = 0;
+        const int64_t end = mono_ms() + 10000;
+        while (!(kc_secondary("ne.test.") == 0 && dbreg_zone_version("default", "ne.test.", &vs, &sr) && sr == 2) && mono_ms() < end) usleep(5000);
+        const bool pin = (dbreg_test_flags("default", "ne.test.") & ZDIR_F_PIN) != 0;
+        while ((a = kc_ask("ne.test.")) != 82 && mono_ms() < end) {
+            snapshot_apply_db_delta();
+            usleep(5000);
+        }
+        const char *why;
+        const int64_t e2 = mono_ms() + 3000;                             /* (a refusal for a moment, a reader of the old snapshot or a NOTIFY that waits, says nothing) */
+        while ((zone_retire_process(true), why = dbreg_test_evict_why("default", "ne.test.")) != NULL && !strstr(why, "pinned") && mono_ms() < e2) {
+            snapshot_apply_db_delta();
+            usleep(10000);
+        }
+        const bool ev = why == NULL;
+        printf("    in memory with the serial %u, pinned %d; taken out: %s\n", (unsigned)sr, pin, ev ? "yes" : why);
+        CHECK_MSG(a == 82, "%s (want 192.0.2.82)", kc_str(a));
+        CHECK_MSG(!ev, "taken out of memory, %s, then %s", kc_recstr("ne.test."), kc_str(kc_ask("ne.test.")));
+        if (ev) wait_retired();
+        atomic_store(&g_kw_err, 0);
+        CHECK_MSG(ev || kw_stored("ne.test.", 2, 20000), "not stored in 20 s: %s", kc_recstr("ne.test."));
+    }
+    if (kc_case("leftover-copy", "the copy of an earlier life as a secondary could not be deleted: it never comes back over the newer data of the primary")) {
+        /* the delete is made again by itself */
+        const int64_t s1 = kc_new("lo1.test.", 1);
+        kw_leftover("lo1.test.", s1);
+        atomic_store(&xfr_store_test_del_fail, 0);
+        CHECK_MSG(kw_copy_gone("lo1.test.", 10000), "lo1: 10 s after deletes work again the copy of before is still there, serial %u", (unsigned)kc_copy_serial("lo1.test."));
+        /* the zone becomes a secondary again while the copy is there, and the write of the new copy fails */
+        const int64_t s2 = kc_new("lo2.test.", 1);
+        kw_leftover("lo2.test.", s2);
+        kc_sec("lo2.test.", s2, 4);
+        kc_req_t *r = kc_want("lo2.test.", 10000);
+        CHECK(r != NULL);
+        atomic_store(&xfr_store_test_put_fail, 1);
+        kc_send_sec(r, s2, KC_MASTERS);
+        const int64_t end = mono_ms() + 3000;                            /* (a window) */
+        int wrong = 0, a = 0;
+        bool old = false;
+        while (mono_ms() < end) {
+            a = kc_ask_stored("lo2.test.");
+            wrong += a != 80 && a != KC_DROP;
+            old |= kc_rec("lo2.test.", &z) && (z.flags & STORE_F_NONSTORE) && kc_copy_serial("lo2.test.") == 3;
+            snapshot_apply_db_delta();
+            kc_poll(20);
+        }
+        printf("    lo2, a secondary again: %s, entry %d, %s, the copy serial %u\n", kc_str(a), kc_secondary("lo2.test."), kc_recstr("lo2.test."), (unsigned)kc_copy_serial("lo2.test."));
+        CHECK_MSG(wrong == 0, "lo2: %d wrong answers, the last %s (want 192.0.2.80)", wrong, kc_str(a));
+        CHECK_MSG(!old, "lo2: a restart would answer with the copy of the earlier secondary (serial 3), %s", kc_recstr("lo2.test."));
+        atomic_store(&xfr_store_test_del_fail, 0);
+        const bool f = kc_finish("lo2.test.", s2, 20000);
+        a = kc_ask_after("lo2.test.", 10000);
+        CHECK_MSG(f && a == 80 && kc_copy_serial("lo2.test.") != 3, "lo2 when deletes work again: done %d, %s (want 192.0.2.80), the copy serial %u", f, kc_str(a), (unsigned)kc_copy_serial("lo2.test."));
+        atomic_store(&xfr_store_test_put_fail, 0);
+        /* ... and its data is over a limit of a secondary */
+        const int64_t s3 = kc_new("lo3.test.", 1);
+        kw_leftover("lo3.test.", s3);
+        atomic_store(&xfr_store_test_del_fail, 0);
+        kc_sec("lo3.test.", s3, 4);
+        r = kc_want("lo3.test.", 10000);
+        CHECK(r != NULL);
+        static server_config_t lcfg;                                     /* (as in the case `limit`) */
+        lcfg = g_kcfg;
+        lcfg.generation++;
+        lcfg.zv.max_records = 1;
+        lcfg.zv.set |= ZV_MAX_RECORDS;
+        atomic_store_explicit(&g_config_db.active, &lcfg, memory_order_release);
+        const bool f3 = kc_finish("lo3.test.", s3, 20000);
+        atomic_store_explicit(&g_config_db.active, &g_kcfg, memory_order_release);
+        snapshot_apply_db_delta();
+        a = kc_ask("lo3.test.");
+        CHECK_MSG(f3 && a != 83, "lo3: done %d, the data of the earlier secondary is served instead of the primary's: %s", f3, kc_str(a));
+    }
+    if (kc_case("transfer-back", "the type is changed back while the copy of the first transfer is written: a restart does not go back to the data of before the transfer")) {
+        const int64_t s = kc_new("tb.test.", 1);
+        atomic_store(&xfr_store_test_put_fail, 1);                       /* (the copy of the primary's data is not written: the record keeps the image) */
+        CHECK(kc_become("tb.test.", s));
+        atomic_store(&xfr_store_test_put_fail, 0);
+        CHECK_MSG(kc_rec("tb.test.", &z) && z.state == STORE_STATE_STORED && (z.flags & STORE_F_NONSTORE), "before the transfer: %s (want STORED, NONSTORE)", kc_recstr("tb.test."));
+        g_kw_move_sid = s;
+        t_kw_move = "tb.test.";
+        kc_transfer_x("tb.test.", 3, false);
+        CHECK_MSG(t_kw_move == NULL, "the type was not changed back during the write: the case shows nothing");
+        t_kw_move = NULL;
+        const bool rec = kc_rec("tb.test.", &z);
+        printf("    the transfer is stored (the copy serial %u), the zone answers %s, %s\n", (unsigned)kc_copy_serial("tb.test."), kc_str(kc_ask("tb.test.")), kc_recstr("tb.test."));
+        CHECK_MSG(rec && z.state == STORE_STATE_KNOWN && !(z.flags & STORE_F_NONSTORE) && kc_copy_serial("tb.test.") == 3, "a restart would answer with the data of before the transfer: %s (want KNOWN), the copy serial %u (want 3)",
+                  kc_recstr("tb.test."), (unsigned)kc_copy_serial("tb.test."));
+        kc_pri("tb.test.", s, 6);
+        kc_send_pri(kc_want("tb.test.", 10000), s, 4);
+        int a;
+        CHECK_MSG(kc_until("tb.test.", 80, 10000, &a) && kw_copy_gone("tb.test.", 10000), "the primary: %s (want 192.0.2.80), the copy serial %u", kc_str(a), (unsigned)kc_copy_serial("tb.test."));
+    }
+    if (kc_case("root-refused", "the root zone, which the store cannot name: refused settings are asked for again when the configuration changes")) {
+        const int64_t s = ++g_ksid;
+        kc_change(".", s, KDB_CH_UPSERT, KDB_ZK_SECONDARY, 1, false);
+        kc_send_sec(kc_want(".", 10000), s, NULL);
+        const int64_t end = mono_ms() + 7000;                            /* (a window: longer than the pause of a failed round) */
+        const int n = kc_count(".");
+        while (mono_ms() < end) kc_poll(50);
+        CHECK_MSG(kc_count(".") == n && kc_secondary(".") == -1, "refused: asked for again %d time(s) in 7 s, entry %d (want -1)", kc_count(".") - n, kc_secondary("."));
+        kc_req_t *r = kc_open(".");
+        if (r) r->done = true;
+        db_ingest_config_changed();
+        r = kc_want(".", 10000);
+        CHECK_MSG(r != NULL, "not asked for again in 10 s after a new configuration");
+        kc_send_sec(r, s, KC_MASTERS);
+        for (int i = 0; r && i < 2000 && kc_secondary(".") != 1; i++) usleep(5000);
+        CHECK_MSG(!r || kc_secondary(".") == 1, "settings that can be used: entry %d (want 1)", kc_secondary("."));
+        kc_change(".", s, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+        CHECK(kc_secondary(".") == -1);
+    }
+    if (kc_case("no-copies", "no copy of a secondary can be kept (the last case: it is so to the end of the process): the record keeps the only stored data of the zone")) {
+        const int64_t s = kc_new("nc.test.", 1);
+        xfr_store_core_off();
+        atomic_store(&xfr_store_test_put_fail, 1000000);
+        CHECK(kc_become("nc.test.", s));
+        usleep(300000);
+        CHECK_MSG(kc_rec("nc.test.", &z) && z.state == STORE_STATE_STORED && (z.flags & STORE_F_NONSTORE) && z.serial == 1, "the only stored data is gone: %s (want STORED, NONSTORE, serial 1)", kc_recstr("nc.test."));
+        xfr_store_undo_kept(db_store_handle());                          /* (what the next start of such a server does, db_store_start()) */
+        CHECK_MSG(kc_rec("nc.test.", &z) && z.state == STORE_STATE_STORED && !(z.flags & STORE_F_NONSTORE) && (z.flags & STORE_F_STALE) && z.serial == 1,
+                  "the start of a server that keeps no copies: %s (want STORED, STALE, serial 1)", kc_recstr("nc.test."));
+    }
+}
+
+/* the new zone leaves memory while the store does not take it (a reader or a queued NOTIFY may hold it for a moment); NULL, or why it cannot */
+static const char *kw_leave_mem(const char *zone) {
+    const char *w = "";
+    for (int i = 0; i < 300 && (zone_retire_process(true), w = dbreg_test_evict_why("default", zone)) != NULL; i++) {      /* (as in evict_zone()) */
+        snapshot_apply_db_delta();
+        usleep(10000);
+    }
+    if (w && strstr(w, "still holds")) {
+        static char b[200];
+        int refs, retired;
+        dbreg_test_holds("default", zone, &refs, &retired);
+        snprintf(b, sizeof(b), "%s (%d references, %d of them on the retire stack)", w, refs, retired);
+        w = b;
+    }
+    return w;
+}
+/* a query for www.<zone> as a worker takes it: it waits, the zone is asked for, and the query is answered from the body; the last octet of the address, or KC_DROP.  *req: the zone was asked for */
+static int kw_ask_worker(wk_t *k, const char *zone, int64_t sid, uint32_t serial, bool *req) {
+    char q[96];
+    uint8_t o[1232];
+    int len = 0;
+    snprintf(q, sizeof(q), "www.%s", zone);
+    wk_send(k, q, 1);
+    CHECK_MSG(k->w.n_tx == 0 && k->table.nwait == 1, "%s is out of memory and has no body in the store: %d answer(s) at once, %d queries wait (want 0, 1)", zone, (int)k->w.n_tx, (int)k->table.nwait);
+    kc_req_t *const r = kc_want(zone, 4000);                             /* (before the time of the query is up) */
+    *req = r != NULL;
+    kc_send_pri(r, sid, serial);
+    if (!wk_wait_answer(k, o, &len, 10000) || len <= 12 || (o[3] & 0x0F) != 0) return KC_DROP;
+    for (int i = 12; i + 4 <= len; i++)
+        if (o[i] == 192 && o[i + 1] == 0 && o[i + 2] == 2 && o[i + 3] >= 80 && o[i + 3] <= 83) return o[i + 3];
+    return KC_NODATA;
+}
+/* ---- zones that the store does not take, and memory-limit: the cache manager and the room on demand make the room (no dbreg_test_evict()) ---- */
+static const char *g_kr_pre;                                             /* every request for a zone whose name begins so is answered at once, with this serial */
+static uint32_t g_kr_serial;
+static int kr_pump(int ms) {
+    int n = 0;
+    (void)zone_retire_process(true);                                     /* (the control thread's tick in the server: what was replaced or taken out is given back) */
+    kc_poll(ms);
+    for (int i = 0; i < g_nkr; i++)
+        if (!g_kr[i].done && strncmp(g_kr[i].name, g_kr_pre, strlen(g_kr_pre)) == 0) {
+            kc_send_pri(&g_kr[i], g_kr[i].sid, g_kr_serial);
+            n++;
+        }
+    int k = 0;                                                           /* (the answered ones leave the list: it has a fixed size) */
+    for (int i = 0; i < g_nkr; i++)
+        if (!g_kr[i].done || strncmp(g_kr[i].name, g_kr_pre, strlen(g_kr_pre)) != 0) g_kr[k++] = g_kr[i];
+    g_nkr = k;
+    return n;
+}
+/* a query for www.<zone> as a worker takes it, answered from memory or after a read: the last octet of the address, or KC_DROP (its time, 5 s, was up) */
+static int kr_ask(wk_t *k, const char *zone) {
+    char q[96];
+    uint8_t o[1232];
+    int len = 0;
+    const int64_t end = mono_ms() + 8000;
+    snprintf(q, sizeof(q), "www.%s", zone);
+    wk_send(k, q, 1);
+    len = wk_get(k, o);
+    while (len <= 0 && mono_ms() < end) {
+        (void)kr_pump(1);
+        if (wk_wait_answer(k, o, &len, 2)) break;
+    }
+    if (len <= 12 || (o[3] & 0x0F) != 0) return KC_DROP;
+    for (int i = 12; i + 4 <= len; i++)
+        if (o[i] == 192 && o[i + 1] == 0 && o[i + 2] == 2 && o[i + 3] >= 80 && o[i + 3] <= 83) return o[i + 3];
+    return KC_NODATA;
+}
+static uint64_t kr_zone_size(const char *zone) {                         /* what memory-limit counts for a zone of this test */
+    (void)kc_new(zone, 1);
+    const uint64_t r0 = resident_bytes();
+    CHECK(attach_mem(zone, 5000));
+    const uint64_t r1 = resident_bytes();
+    CHECK(evict_zone(zone));
+    CHECK_MSG(r1 > r0, "a zone in memory counts nothing: %llu -> %llu", (unsigned long long)r0, (unsigned long long)r1);
+    return r1 > r0 ? r1 - r0 : 4096;
+}
+/* every zone is asked for, "rounds" times; how many queries were not answered with 192.0.2.81 (it stops after three) */
+static int kr_ask_all(wk_t *wk, const char *fmt, int n, int rounds, char *first, size_t flen) {
+    int bad = 0;
+    for (int j = 0; j < rounds * n && bad < 3; j++) {
+        char zn[32];
+        snprintf(zn, sizeof(zn), fmt, j % n);
+        const int a = kr_ask(wk, zn);
+        if (a != 81 && bad++ == 0) snprintf(first, flen, "query %d, %s: %s, %s", j + 1, zn, kc_str(a), kc_recstr(zn));
+    }
+    return bad;
+}
+static void kr_cases(void) {
+    static wk_t wk;
+    if (kc_case("store-room", "more new zones than memory-limit holds, and the store takes none of them (no room, a disk that fails): every query is answered, the zones leave memory by themselves and are counted once")) {
+        const uint64_t size = kr_zone_size("rsize.test.");
+        for (int v = 0; v < 2; v++) {
+            const char *const what = v ? "EIO" : "ENOSPC", *const fmt = v ? "rmb%03d.test." : "rma%03d.test.";
+            dbreg_residency_t d0, d1;
+            dbreg_cache_stats_t c0, c1;
+            char zn[32], first[300] = "none";
+            const uint64_t r0 = resident_bytes(), limit = r0 + 12 * size;
+            int n = (int)(r0 / size) + 48;
+            if (n > 400) n = 400;
+            uint64_t nq0, nq1, nd;
+            /* (no limit yet) what the fill brought for nobody, and the store did not take, is in memory and marked to go before what queries use */
+            atomic_store(&g_kw_err, v ? -EIO : -ENOSPC);
+            g_kr_pre = "rg";
+            g_kr_serial = 1;
+            snprintf(zn, sizeof(zn), "rg%d.test.", v);
+            kc_pri(zn, ++g_ksid, 1);
+            for (int i = 0; i < 500 && !in_memory(zn); i++) (void)kr_pump(10);
+            for (int i = 0; i < 100 && !(dbreg_test_flags("default", zn) & ZDIR_F_BGLOAD); i++) usleep(5000);
+            CHECK_MSG(in_memory(zn) && (dbreg_test_flags("default", zn) & ZDIR_F_BGLOAD), "%s: a zone of the fill: in memory %d, flags %#x", what, in_memory(zn), (unsigned)dbreg_test_flags("default", zn));
+            dbreg_residency(&d0);
+            dbreg_cache_stats(&c0);
+            dbreg_notify_stats(&nq0, &nd);
+            dbreg_cache_set_limit(limit);
+            atomic_store(&g_kw_err, v ? -EIO : -ENOSPC);
+            g_kr_pre = v ? "rmb" : "rma";
+            g_kr_serial = 1;
+            int sent = 0;
+            for (int i = 0; i < n; i++) {
+                snprintf(zn, sizeof(zn), fmt, i);
+                kc_pri(zn, ++g_ksid, 1);
+                sent += kr_pump(1);
+            }
+            const int64_t t0 = mono_ms();
+            while (sent < n && mono_ms() - t0 < 20000) sent += kr_pump(20);
+            CHECK_MSG(sent >= n, "%s: %d of %d bodies were asked for", what, sent, n);
+            int got = 0;                                                 /* (each has been installed: the record has its serial, and no image) */
+            while (got < n && mono_ms() - t0 < 20000) {
+                store_zone_t z;
+                (void)kr_pump(10);
+                for (got = 0; got < n; got++) {
+                    snprintf(zn, sizeof(zn), fmt, got);
+                    if (!kc_rec(zn, &z) || z.state != STORE_STATE_KNOWN || z.serial != 1) break;
+                }
+            }
+            CHECK_MSG(got == n, "%s: the record of zone %d of %d is not that of its version without an image: %s", what, got, n, kc_recstr(zn));
+            /* (the manager's rounds: the first fill is over the limit, and nobody asks.  A change of a zone starts the scan, which asks for the zones that have left memory since once more: until it has nothing more) */
+            for (int q = 0; q < 25 && mono_ms() - t0 < 30000;) q = kr_pump(20) == 0 && resident_bytes() <= limit + limit / 10 ? q + 1 : 0;
+            const uint64_t r1 = resident_bytes();
+            CHECK_MSG(r1 <= limit + limit / 10, "%s: after the first fill of %d zones %llu bytes are in memory, memory-limit is %llu (a zone has %llu)", what, n, (unsigned long long)r1, (unsigned long long)limit,
+                      (unsigned long long)size);
+            wk_init(&wk);
+            const int bad = kr_ask_all(&wk, fmt, n, 2, first, sizeof(first));
+            wk_free(&wk);
+            dbreg_residency(&d1);
+            dbreg_cache_stats(&c1);
+            printf("    %s: %d zones of %llu bytes, limit %llu (%llu in memory before): %d wrong answers; %zu zones in memory, %llu left it; the directory has %zu zones, before %zu\n", what, n,
+                   (unsigned long long)size, (unsigned long long)limit, (unsigned long long)r0, bad, (size_t)d1.resident, (unsigned long long)(c1.evictions - c0.evictions), (size_t)d1.total, (size_t)d0.total);
+            CHECK_MSG(bad == 0, "%s: %d queries were not answered right, the first: %s", what, bad, first);
+            CHECK_MSG(c1.evictions - c0.evictions >= (uint64_t)n, "%s: %llu zones left memory in two rounds of queries for %d zones", what, (unsigned long long)(c1.evictions - c0.evictions), n);
+            CHECK_MSG(d1.total == d0.total + (size_t)n, "%s: %d zones came, the directory went from %zu to %zu", what, n, (size_t)d0.total, (size_t)d1.total);
+            CHECK_MSG(c1.resident <= limit + limit / 5, "%s: %llu bytes in memory, memory-limit is %llu", what, (unsigned long long)c1.resident, (unsigned long long)limit);
+            /* a zone that is in memory changes, and the store does not take that either: it has no older version of it, the zone stays one that may go */
+            dbreg_notify_stats(&nq1, &nd);
+            CHECK_MSG(nq1 == nq0, "%s: %llu NOTIFYs for zones that came for the first time, or again in the same version", what, (unsigned long long)(nq1 - nq0));
+            dbreg_cache_set_limit(0);
+            snprintf(zn, sizeof(zn), fmt, 0);
+            wk_init(&wk);
+            CHECK(kr_ask(&wk, zn) == 81);
+            wk_free(&wk);
+            g_kr_serial = 2;
+            kc_pri(zn, g_ksid - n + 1, 2);
+            int a = 0;
+            for (int i = 0; i < 500 && (a = kc_ask(zn)) != 82; i++) (void)kr_pump(10);
+            const uint16_t fl = dbreg_test_flags("default", zn);
+            dbreg_cache_stats(&c1);
+            CHECK_MSG(a == 82 && !(fl & ZDIR_F_PIN) && c1.pinned_bytes == c0.pinned_bytes, "%s: a zone in memory, which the store has no image of, changes: %s (want 192.0.2.82), flags %#x, pinned %llu bytes (want %llu), %s", what,
+                      kc_str(a), (unsigned)fl, (unsigned long long)c1.pinned_bytes, (unsigned long long)c0.pinned_bytes, kc_recstr(zn));
+            atomic_store(&g_kw_err, 0);
+            for (int i = 0; i < n; i++) {
+                snprintf(zn, sizeof(zn), fmt, i);
+                kc_change(zn, g_ksid - n + 1 + i, KDB_CH_DELETE, 0, 0, false);
+            }
+            snapshot_apply_db_delta();
+            dbreg_residency(&d1);
+            CHECK_MSG(d1.total == d0.total, "%s: the zones are deleted, the directory has %zu zones, before %zu", what, (size_t)d1.total, (size_t)d0.total);
+        }
+    }
+    if (kc_case("store-norec", "the store takes not even the record of new zones: they are zones of the heap directory, and leave memory by themselves too")) {
+        const uint64_t size = kr_zone_size("nsize.test.");
+        const uint64_t r0 = resident_bytes(), limit = r0 + 12 * size;
+        int n = (int)(r0 / size) + 48, made = 0;
+        char zn[32], first[300] = "none";
+        uint8_t dg[32];
+        store_zone_t z;
+        dbreg_cache_stats_t c0, c1;
+        if (n > 400) n = 400;
+        memset(dg, 0x5A, sizeof(dg));
+        atomic_store(&g_kw_err, -EIO);
+        const int64_t s0 = g_ksid + 1;
+        g_ksid += n;
+        for (int i = 0; i < n; i++) {                                    /* (what the answer to the lookup of a name does before the first pass has listed the zone) */
+            snprintf(zn, sizeof(zn), "nr%03d.test.", i);
+            zone_image_t *img = zone_img(zn, 1);
+            zone_db_entry_t *ne = db_ingest_new_entry("default", zn, NULL);
+            zone_version_t *nv = ne && img ? zone_version_new_ext(img, dns_alloc_size(img, img->total_size), NULL, NULL) : NULL;
+            CHECK(nv != NULL);
+            if (!nv) return;
+            atomic_store_explicit(&ne->serial, 1, memory_order_relaxed);
+            zone_install_version(ne, nv, NULL, false);
+            bool sh = false;
+            made += dbreg_commit("default", zn, ne, true, s0 + i, 1, dg, &sh) == 0 && !kc_rec(zn, &z) && dbreg_commit_put_err() == -EIO;
+        }
+        snapshot_apply_db_delta();
+        CHECK_MSG(made == n, "%d of %d zones are in memory without a record", made, n);
+        dbreg_cache_stats(&c0);
+        dbreg_cache_set_limit(limit);
+        g_kr_pre = "nr";
+        g_kr_serial = 1;
+        for (int i = 0; i < 500 && resident_bytes() > limit + limit / 10; i++) (void)kr_pump(10);
+        CHECK_MSG(resident_bytes() <= limit + limit / 10, "%llu bytes are in memory, memory-limit is %llu", (unsigned long long)resident_bytes(), (unsigned long long)limit);
+        wk_init(&wk);
+        const int bad = kr_ask_all(&wk, "nr%03d.test.", n, 2, first, sizeof(first));
+        wk_free(&wk);
+        dbreg_cache_stats(&c1);
+        printf("    %d zones without a record, limit %llu: %d wrong answers, %llu zones left memory, %llu of them for a query that waited, %llu bytes in memory\n", n, (unsigned long long)limit, bad,
+               (unsigned long long)(c1.evictions - c0.evictions), (unsigned long long)(c1.room_evictions - c0.room_evictions), (unsigned long long)c1.resident);
+        CHECK_MSG(c1.room_evictions > c0.room_evictions, "no zone left memory for a query that waited for room");
+        CHECK_MSG(bad == 0, "%d queries were not answered right, the first: %s", bad, first);
+        CHECK_MSG(c1.evictions - c0.evictions >= (uint64_t)n, "%llu zones left memory in two rounds of queries for %d zones", (unsigned long long)(c1.evictions - c0.evictions), n);
+        atomic_store(&g_kw_err, 0);
+        dbreg_cache_set_limit(0);
+        for (int i = 0; i < n; i++) {
+            snprintf(zn, sizeof(zn), "nr%03d.test.", i);
+            kc_change(zn, s0 + i, KDB_CH_DELETE, 0, 0, false);
+        }
+        snapshot_apply_db_delta();
+    }
+    if (kc_case("store-pins", "many zones change and the store keeps their older versions: the new ones stay in memory, more than memory-limit, and a query for a zone out of memory is answered all the same")) {
+        enum { M = 30 };
+        const uint64_t size = kr_zone_size("psize.test.");
+        for (int v = 0; v < 2; v++) {
+            const char *const what = v ? "not in memory before, EIO" : "in memory before, ENOSPC";
+            char zn[32], pn[32], on[32];
+            int64_t s[M];
+            dbreg_cache_stats_t cs;
+            g_kr_pre = "pz";
+            g_kr_serial = 1;
+            for (int i = 0; i < M; i++) {
+                snprintf(zn, sizeof(zn), "pz%d%02d.test.", v, i);
+                s[i] = kc_new(zn, 1);
+            }
+            snprintf(on, sizeof(on), "po%d.test.", v);
+            const int64_t so = kc_new(on, 1);
+            const uint64_t r0 = resident_bytes(), limit = r0 + 12 * size;
+            for (int i = 0; i < M && v == 0; i++) {
+                snprintf(zn, sizeof(zn), "pz%d%02d.test.", v, i);
+                CHECK(attach_mem(zn, 5000));
+            }
+            atomic_store(&g_kw_err, v ? -EIO : -ENOSPC);
+            g_kr_serial = 2;
+            for (int i = 0; i < M; i++) {
+                snprintf(zn, sizeof(zn), "pz%d%02d.test.", v, i);
+                kc_pri(zn, s[i], 2);
+                (void)kr_pump(1);
+            }
+            int have = 0;
+            const int64_t t0 = mono_ms();
+            while (have < M && mono_ms() - t0 < 20000) {
+                (void)kr_pump(20);
+                snapshot_apply_db_delta();
+                have = 0;
+                for (int i = 0; i < M; i++) {
+                    snprintf(zn, sizeof(zn), "pz%d%02d.test.", v, i);
+                    have += kc_ask(zn) == 82;
+                }
+            }
+            CHECK_MSG(have == M, "%s: %d of %d changed zones answer with the new version", what, have, M);
+            dbreg_cache_set_limit(limit);
+            for (int i = 0; i < 20; i++) (void)kr_pump(10);              /* (a few rounds of the manager) */
+            dbreg_cache_stats(&cs);
+            snprintf(pn, sizeof(pn), "pq%d.test.", v);
+            const int64_t sp = ++g_ksid;
+            g_kr_pre = "pq";
+            g_kr_serial = 1;
+            uint64_t nq0, nq1, nd;
+            dbreg_notify_stats(&nq0, &nd);
+            kc_pri(pn, sp, 1);
+            wk_init(&wk);
+            int bad = 0, a = 0;
+            for (int i = 0; i < 2 && bad == 0; i++) {
+                a = kr_ask(&wk, pn);
+                bad += a != 81;
+            }
+            wk_free(&wk);
+            dbreg_notify_stats(&nq1, &nd);
+            CHECK_MSG(nq1 == nq0, "%s: %llu NOTIFYs for a new zone that a query brought in", what, (unsigned long long)(nq1 - nq0));
+            const int b = kc_ask_cold(on);
+            have = 0;
+            for (int i = 0; i < M; i++) {
+                snprintf(zn, sizeof(zn), "pz%d%02d.test.", v, i);
+                have += kc_ask(zn) == 82;
+            }
+            printf("    %s: %d zones, limit %llu, pinned %llu bytes, %llu in memory: the new zone %s, the stored one %s, %d of them still answer with the new version\n", what, M, (unsigned long long)limit,
+                   (unsigned long long)cs.pinned_bytes, (unsigned long long)cs.resident, kc_str(a), kc_str(b), have);
+            CHECK_MSG(bad == 0, "%s: a query for a new zone while the pinned zones are over memory-limit: %s (want 192.0.2.81)", what, kc_str(a));
+            CHECK_MSG(b == 81, "%s: a query for a stored zone while the pinned zones are over memory-limit: %s (want 192.0.2.81)", what, kc_str(b));
+            CHECK_MSG(have == M, "%s: %d of %d changed zones stayed in memory", what, have, M);
+            CHECK_MSG(cs.pinned_bytes >= M * size * 9 / 10, "%s: the pinned total is %llu bytes, %d zones of %llu are pinned", what, (unsigned long long)cs.pinned_bytes, M, (unsigned long long)size);
+            atomic_store(&g_kw_err, 0);
+            dbreg_cache_set_limit(0);
+            for (int i = 0; i < M; i++) {
+                snprintf(zn, sizeof(zn), "pz%d%02d.test.", v, i);
+                kc_change(zn, s[i], KDB_CH_DELETE, 0, 0, false);
+            }
+            kc_change(pn, sp, KDB_CH_DELETE, 0, 0, false);
+            kc_change(on, so, KDB_CH_DELETE, 0, 0, false);
+            snapshot_apply_db_delta();
+            dbreg_cache_stats(&cs);
+            CHECK_MSG(cs.pinned_bytes == 0, "%s: the zones are deleted, the pinned total is %llu", what, (unsigned long long)cs.pinned_bytes);
+        }
+    }
+}
+/* the resident bytes that came since r0 are the secondaries', and all of them are in the pinned total */
+static void ks_same(const char *what, uint64_t r0, uint64_t s0) {
+    dbreg_cache_stats_t cs;
+    for (int i = 0; i < 200; i++) {                                      /* (what was replaced leaves the total when nobody can read it any more) */
+        (void)zone_retire_process(true);
+        dbreg_cache_stats(&cs);
+        if (cs.resident - r0 == cs.sec_bytes - s0) break;
+        usleep(5000);
+    }
+    printf("    %s: %llu bytes of secondaries in memory, %llu counted, %llu pinned\n", what, (unsigned long long)(cs.resident - r0), (unsigned long long)(cs.sec_bytes - s0), (unsigned long long)cs.pinned_bytes);
+    CHECK_MSG(cs.resident - r0 == cs.sec_bytes - s0 && cs.pinned_bytes >= cs.sec_bytes, "%s: %llu bytes of secondaries in memory, %llu counted, %llu pinned", what, (unsigned long long)(cs.resident - r0),
+              (unsigned long long)(cs.sec_bytes - s0), (unsigned long long)cs.pinned_bytes);
+}
+/* a new primary, which no store has yet, is asked for */
+static int ks_ask_new(const char *zone) {
+    static wk_t wk;
+    char pre[16];
+    snprintf(pre, sizeof(pre), "%.2s", zone);
+    g_kr_pre = pre;
+    g_kr_serial = 1;
+    kc_pri(zone, ++g_ksid, 1);
+    wk_init(&wk);
+    const int a = kr_ask(&wk, zone);
+    wk_free(&wk);
+    g_kr_pre = "none";
+    return a;
+}
+static void kt_barrier(void);
+static void ks_sec_cases(void) {
+    if (kc_case("store-secs", "secondaries of the database hold more than memory-limit, from the start or after their transfers grew: they stay, are counted, and a query for a primary out of memory is answered")) {
+        enum { M = 40 };
+        const uint64_t size = kr_zone_size("ssize.test.");
+        char zn[32];
+        int64_t sid[M];
+        dbreg_cache_stats_t cs;
+        (void)zone_retire_process(true);
+        dbreg_cache_stats(&cs);
+        const uint64_t r0 = cs.resident, s0 = cs.sec_bytes;
+        g_kr_pre = "none";
+        for (int i = 0; i < M; i++) {
+            snprintf(zn, sizeof(zn), "xs%02d.test.", i);
+            sid[i] = kc_new(zn, 1);
+            CHECK(kc_become(zn, sid[i]));
+        }
+        ks_same("the primaries became secondaries (a copy of their data)", r0, s0);
+        for (int i = 0; i < M; i++) {
+            snprintf(zn, sizeof(zn), "xs%02d.test.", i);
+            kc_transfer(zn, 3);
+        }
+        ks_same("the first transfers", r0, s0);
+        dbreg_cache_stats(&cs);
+        dbreg_cache_set_limit(r0 + 12 * size);
+        int a = ks_ask_new("xq1.test.");
+        CHECK_MSG(a == 81, "%d secondaries hold %llu bytes, memory-limit is %llu: a new primary: %s (want 192.0.2.81)", M, (unsigned long long)(cs.sec_bytes - s0), (unsigned long long)(r0 + 12 * size), kc_str(a));
+        /* the limit has room for them, then each grows: no registration follows a transfer */
+        const uint64_t limit = cs.resident + 12 * size;
+        dbreg_cache_set_limit(limit);
+        g_zone_nA = 200;
+        for (int i = 0; i < M; i++) {
+            snprintf(zn, sizeof(zn), "xs%02d.test.", i);
+            kc_transfer(zn, 4);
+        }
+        g_zone_nA = 0;
+        dbreg_cache_stats(&cs);
+        CHECK_MSG(cs.sec_bytes > 2 * limit, "the case shows nothing: %llu bytes of secondaries, memory-limit is %llu", (unsigned long long)cs.sec_bytes, (unsigned long long)limit);
+        a = ks_ask_new("xt1.test.");
+        CHECK_MSG(a == 81, "the secondaries grew to %llu bytes, memory-limit is %llu: a new primary: %s (want 192.0.2.81)", (unsigned long long)cs.sec_bytes, (unsigned long long)limit, kc_str(a));
+        int have = 0;
+        for (int i = 0; i < M; i++) {
+            snprintf(zn, sizeof(zn), "xs%02d.test.", i);
+            have += kc_secondary(zn) == 1;
+        }
+        CHECK_MSG(have == M, "%d of %d secondaries are in memory", have, M);
+        dbreg_cache_set_limit(0);
+        kc_change("xq1.test.", g_ksid - 1, KDB_CH_DELETE, 0, 0, false);
+        kc_change("xt1.test.", g_ksid, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+        ks_same("the transfers of bigger versions, with their differences", r0, s0);
+        for (int i = 0; i < M; i++) {                                    /* (half of them shrink again: the difference holds what went) */
+            snprintf(zn, sizeof(zn), "xs%02d.test.", i);
+            if (i & 1) kc_transfer_x(zn, 5, false);
+        }
+        ks_same("transfers of smaller versions", r0, s0);
+        kc_pri("xs00.test.", sid[0], 9);
+        kc_send_pri(kc_want("xs00.test.", 10000), sid[0], 6);
+        CHECK_MSG(kc_until("xs00.test.", 82, 10000, &a), "a primary again: %s (want 192.0.2.82)", kc_str(a));
+        for (int i = 0; i < 200 && in_memory("xs00.test.") && !evict_zone("xs00.test."); i++) (void)kr_pump(5);
+        ks_same("one is a primary again, out of memory", r0, s0);
+        for (int i = 0; i < M; i++) {
+            snprintf(zn, sizeof(zn), "xs%02d.test.", i);
+            kc_change(zn, sid[i], KDB_CH_DELETE, 0, 0, false);
+        }
+        snapshot_apply_db_delta();
+        ks_same("deleted", r0, s0);
+        for (int i = 0; i < 400; i++) {
+            (void)zone_retire_process(true);
+            dbreg_cache_stats(&cs);
+            if (cs.sec_bytes == s0) break;
+            usleep(5000);
+        }
+        CHECK_MSG(cs.sec_bytes == s0, "deleted: %llu bytes of secondaries are still counted", (unsigned long long)(cs.sec_bytes - s0));
+    }
+    if (kc_case("store-notify", "a zone changes and the disk takes not even its record, or not its new image: the secondaries are told once for each version, however often it is read again")) {
+        static wk_t wk;
+        char v[KARIDNS_VIEW_NAME_MAX], z[256];
+        uint64_t nq0, nq1, nd;
+        while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+        g_kr_pre = "none";
+        const int64_t s = ++g_ksid;
+        atomic_store(&g_kw_err, -EIO);
+        kc_pri("nf1.test.", s, 1);
+        kc_send_pri(kc_want("nf1.test.", 10000), s, 1);
+        int a;
+        CHECK_MSG(kc_until("nf1.test.", 81, 10000, &a), "the first version: %s", kc_str(a));
+        const char *w = kw_leave_mem("nf1.test.");
+        CHECK_MSG(w == NULL, "the first version cannot leave memory: %s", w);
+        dbreg_notify_stats(&nq0, &nd);
+        for (uint32_t sr = 2; sr <= 3; sr++) {
+            kc_pri("nf1.test.", s, sr);
+            atomic_store(&g_kw_known, 1000000);                          /* (the new stamp was recorded; from here on no record can be written) */
+            g_kr_pre = "nf1";
+            g_kr_serial = sr;
+            for (int i = 0; i < 4; i++) {
+                wk_init(&wk);
+                a = kr_ask(&wk, "nf1.test.");
+                wk_free(&wk);
+                CHECK_MSG(a == 80 + (int)sr, "version %u, query %d: %s, %s", (unsigned)sr, i + 1, kc_str(a), kc_recstr("nf1.test."));
+                while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+                if ((w = kw_leave_mem("nf1.test.")) != NULL) CHECK_MSG(false, "version %u cannot leave memory: %s", (unsigned)sr, w);
+            }
+            dbreg_notify_stats(&nq1, &nd);
+            store_zone_t rz;
+            CHECK_MSG(kc_rec("nf1.test.", &rz) && rz.serial == 1, "the case shows nothing: %s (want serial 1)", kc_recstr("nf1.test."));
+            printf("    version %u read four times with the record of version 1: %llu NOTIFY(s)\n", (unsigned)sr, (unsigned long long)(nq1 - nq0));
+            CHECK_MSG(nq1 - nq0 == sr - 1, "version %u was read four times: %llu NOTIFYs since the first change (want %u)", (unsigned)sr, (unsigned long long)(nq1 - nq0), (unsigned)sr - 1);
+            atomic_store(&g_kw_known, 0);
+        }
+        /* the disk works again: the version is stored, and is no change */
+        atomic_store(&g_kw_err, 0);
+        wk_init(&wk);
+        a = kr_ask(&wk, "nf1.test.");
+        wk_free(&wk);
+        CHECK_MSG(a == 83 && kw_stored("nf1.test.", 3, 10000), "the disk works again: %s, %s", kc_str(a), kc_recstr("nf1.test."));
+        dbreg_notify_stats(&nq1, &nd);
+        CHECK_MSG(nq1 - nq0 == 2, "the version that was announced is stored: %llu NOTIFYs (want 2)", (unsigned long long)(nq1 - nq0));
+        g_kr_pre = "none";
+        /* a zone that the store has, out of memory, changes and the image of the new version cannot be written: it is served from memory, the secondaries are told at once, and not again when it is written */
+        const int64_t s2 = kc_new("nf2.test.", 1);
+        while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+        dbreg_notify_stats(&nq0, &nd);
+        atomic_store(&g_kw_err, -EIO);
+        kc_pri("nf2.test.", s2, 2);
+        kc_req_t *const r2 = kc_want("nf2.test.", 10000);
+        for (int i = 0; i < 400 && in_memory("nf2.test.") && !evict_zone("nf2.test."); i++) usleep(5000);      /* (the change may have brought it in: in memory, the install of the version asks for the NOTIFY) */
+        CHECK_MSG(!in_memory("nf2.test."), "nf2.test. does not leave memory");
+        kc_send_pri(r2, s2, 2);
+        for (int i = 0; i < 1000 && !in_memory("nf2.test."); i++) usleep(10000);      /* (no query: it would attach the old version, and the new one would be an update of a zone in memory) */
+        snapshot_apply_db_delta();
+        a = kc_ask("nf2.test.");
+        CHECK_MSG(a == 82, "the new version: %s (want 192.0.2.82)", kc_str(a));
+        dbreg_notify_stats(&nq1, &nd);
+        CHECK_MSG(nq1 - nq0 == 1, "a stored zone changed, the store did not take it: %llu NOTIFYs (want 1)", (unsigned long long)(nq1 - nq0));
+        atomic_store(&g_kw_err, 0);
+        CHECK_MSG(kw_stored("nf2.test.", 2, 15000), "the version is not written again: %s", kc_recstr("nf2.test."));
+        dbreg_notify_stats(&nq1, &nd);
+        CHECK_MSG(nq1 - nq0 == 1, "the version was written: %llu NOTIFYs (want 1)", (unsigned long long)(nq1 - nq0));
+        (void)attach_mem("nf2.test.", 5000);
+        snapshot_apply_db_delta();
+        usleep(300000);
+        w = dbreg_test_evict_why("default", "nf2.test.");
+        CHECK_MSG(w && in_memory("nf2.test."), "the zone left memory before its NOTIFY was sent: %s", w ? w : "yes");
+        printf("    with its NOTIFY queued: %s\n", w ? w : "it left memory");
+        while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+        w = kw_leave_mem("nf2.test.");
+        CHECK_MSG(w == NULL, "the NOTIFY is taken, the zone cannot leave memory: %s", w);
+        kc_change("nf1.test.", s, KDB_CH_DELETE, 0, 0, false);
+        kc_change("nf2.test.", s2, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+    }
+    if (kc_case("store-notify0", "the disk takes neither the image of a first version nor its record, which says serial 0: the next version is a change, also when it goes to the store without an entry; what is kept of the zones goes")) {
+        char v[KARIDNS_VIEW_NAME_MAX], z[256], zn[32];
+        uint64_t nq0, nq1, nd;
+        uint32_t rows, lost;
+        store_zone_t rz;
+        int64_t sid[7];
+        int a;
+        g_kr_pre = "none";
+        /* 0: no record can be written, 1: the record is, 2, 3: as 0 with a place for one of the two, 4: as 0 and the version is written while the zone is in memory, 5: as 0 and the zone is deleted,
+         * 6: as 0 and the same version goes to the store without an entry */
+        for (int i = 0; i < 7; i++) {
+            snprintf(zn, sizeof(zn), "nz%d.test.", i);
+            if (i == 2) atomic_store(&dbreg_test_rec_told_max, 1);
+            if (i == 5) atomic_store(&db_ingest_test_wr_ms, 300);        /* (the zone of 6 is tried soon: the time is that of the first write that failed since one worked) */
+            sid[i] = ++g_ksid;
+            atomic_store(&g_kw_known, 0);
+            kc_pri(zn, sid[i], 1);
+            kc_req_t *const r = kc_want(zn, 10000);
+            CHECK_MSG(kc_rec(zn, &rz) && rz.serial == 0 && rz.state == STORE_STATE_KNOWN, "the case shows nothing: %s (want KNOWN, serial 0)", kc_recstr(zn));
+            atomic_store(&g_kw_known, i == 1 ? 0 : 1000000);
+            atomic_store(&g_kw_err, -EIO);
+            kc_send_pri(r, sid[i], 1);
+            CHECK_MSG(kc_until(zn, 81, 10000, &a), "%s, the first version: %s", zn, kc_str(a));
+            while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+            CHECK_MSG(kc_rec(zn, &rz) && rz.serial == (i == 1 ? 1u : 0u), "%s: the case shows nothing: %s", zn, kc_recstr(zn));
+            const char *const w = i < 4 || i == 6 ? kw_leave_mem(zn) : NULL;
+            CHECK_MSG(w == NULL, "%s cannot leave memory: %s", zn, w);
+            if (i == 2) continue;
+            dbreg_test_rec_told(&rows, &lost);
+            CHECK_MSG(rows == (i != 1) && lost == (i == 3), "%s: %u row(s), %u zone(s) without a place", zn, (unsigned)rows, (unsigned)lost);
+            dbreg_notify_stats(&nq0, &nd);
+            if (i < 4) {
+                atomic_store(&g_kw_known, 0);
+                atomic_store(&g_kw_err, 0);
+                for (int k = i == 3 ? 2 : i; k <= i; k++) {
+                    snprintf(zn, sizeof(zn), "nz%d.test.", k);
+                    kc_pri(zn, sid[k], 2);
+                    bool st = false;                                     /* (a write that worked lets the other zone go: it may have been asked for with the stamp before, and is then asked for again) */
+                    for (const int64_t end = mono_ms() + 15000; !st && mono_ms() < end; st = kw_stored(zn, 2, 10))
+                        for (kc_req_t *r2; (r2 = kc_open(zn)) != NULL;) kc_send_pri(r2, sid[k], 2);
+                    CHECK_MSG(st, "%s, the second version: %s", zn, kc_recstr(zn));
+                    const uint64_t want = i == 3 ? (uint64_t)k - 1 : 1;
+                    for (int w2 = 0; w2 < 1000 && (dbreg_notify_stats(&nq1, &nd), nq1 - nq0 < want); w2++) usleep(5000);      /* (the registry is told a moment after the store) */
+                    usleep(100000);                                      /* (... and no second one comes) */
+                    dbreg_notify_stats(&nq1, &nd);
+                    printf("    %s: served with serial 1, then 2, the record said %d: %llu NOTIFY(s)\n", zn, i == 1, (unsigned long long)(nq1 - nq0));
+                    CHECK_MSG(nq1 - nq0 == want, "%s: %llu NOTIFYs for the second version (want %llu, 1 a zone)", zn, (unsigned long long)(nq1 - nq0), (unsigned long long)want);
+                }
+            } else if (i == 4) {
+                atomic_store(&g_kw_known, 0);
+                atomic_store(&g_kw_err, 0);
+                CHECK_MSG(kw_stored(zn, 1, 15000), "%s is not written from memory: %s", zn, kc_recstr(zn));
+            } else if (i == 6) {
+                atomic_store(&g_kw_known, 0);
+                atomic_store(&g_kw_err, 0);
+                bool st = false;
+                for (const int64_t end = mono_ms() + 15000; !st && mono_ms() < end; st = kw_stored(zn, 1, 10))
+                    for (kc_req_t *r2; (r2 = kc_open(zn)) != NULL;) kc_send_pri(r2, sid[i], 1);
+                usleep(100000);
+                dbreg_notify_stats(&nq1, &nd);
+                CHECK_MSG(st && !in_memory(zn) && nq1 == nq0, "%s, the same version again: %s, in memory %d, %llu NOTIFYs (want stored, 0, 0)", zn, kc_recstr(zn), in_memory(zn), (unsigned long long)(nq1 - nq0));
+                atomic_store(&db_ingest_test_wr_ms, 0);
+            } else {
+                kc_change(zn, sid[i], KDB_CH_DELETE, 0, 0, false);
+                atomic_store(&g_kw_known, 0);
+                atomic_store(&g_kw_err, 0);
+            }
+            dbreg_test_rec_told(&rows, &lost);
+            for (int k = 0; k < 400 && rows + lost; k++) {               /* (the registry is told a moment after the store) */
+                usleep(5000);
+                dbreg_test_rec_told(&rows, &lost);
+            }
+            CHECK_MSG(rows == 0 && lost == 0, "%s: %s, and %u row(s) and %u mark(s) are left", zn, i == 5 ? "deleted" : "its version is stored", (unsigned)rows, (unsigned)lost);
+            atomic_store(&dbreg_test_rec_told_max, 0);
+            while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+        }
+        for (int i = 0; i < 7; i++) {
+            if (i == 5) continue;
+            snprintf(zn, sizeof(zn), "nz%d.test.", i);
+            kc_change(zn, sid[i], KDB_CH_DELETE, 0, 0, false);
+        }
+        snapshot_apply_db_delta();
+    }
+    if (kc_case("store-scan", "a disk that fails, and zones that have left memory: a change of one zone reads that zone alone, one of the others is tried now and then, and all come once a write works")) {
+        enum { N = 12 };
+        static wk_t wk;
+        char zn[32];
+        int64_t sid[N], sc;
+        int n_ask[N] = { 0 }, n_chg = 0, np = 0, a;
+        int64_t at[32];
+        const int64_t t0 = mono_ms();
+        g_kr_pre = "none";
+        sc = kc_new("wt.test.", 1);
+        CHECK(attach_mem("wt.test.", 5000));                             /* (in memory: what it has is an older version, so it stays there) */
+        atomic_store(&g_kw_err, -EIO);
+        for (int i = 0; i < N; i++) {
+            snprintf(zn, sizeof(zn), "ws%02d.test.", i);
+            sid[i] = ++g_ksid;
+            kc_pri(zn, sid[i], 1);
+            kc_send_pri(kc_want(zn, 10000), sid[i], 1);
+            CHECK_MSG(kc_until(zn, 81, 10000, &a), "%s: %s", zn, kc_str(a));
+            const char *const w = kw_leave_mem(zn);
+            CHECK_MSG(w == NULL, "%s cannot leave memory: %s", zn, w);
+        }
+        /* 0: the disk stays bad and one zone changes again and again; 1: nothing changes, the pauses are short; 2: a write works */
+        for (int ph = 0; ph < 3; ph++) {
+            if (ph == 1) {                                               /* (the pause that is on is the long one: a write that works lets all go, and they fail again) */
+                atomic_store(&db_ingest_test_wr_ms, 300);
+            }
+            if (ph >= 1) {
+                atomic_store(&g_kw_err, 0);
+                const int64_t end = mono_ms() + 20000;
+                int left = N;
+                while (left > 0 && mono_ms() < end) {
+                    kc_poll(10);
+                    for (int i = 0; i < N; i++) {
+                        snprintf(zn, sizeof(zn), "ws%02d.test.", i);
+                        kc_req_t *const r = kc_open(zn);
+                        if (!r) continue;
+                        if (ph == 1) atomic_store(&g_kw_err, -EIO);      /* (it is asked for: from here on the disk is bad again) */
+                        kc_send_pri(r, sid[i], 1);
+                        if (ph == 1) {
+                            CHECK_MSG(kc_until(zn, 81, 10000, &a), "%s: %s", zn, kc_str(a));
+                            const char *const w = kw_leave_mem(zn);
+                            CHECK_MSG(w == NULL, "%s cannot leave memory: %s", zn, w);
+                            left--;
+                        }
+                    }
+                    for (int i = left = ph == 1 ? left : 0; ph == 2 && i < N; i++) {
+                        store_zone_t rz;
+                        snprintf(zn, sizeof(zn), "ws%02d.test.", i);
+                        left += !(kc_rec(zn, &rz) && rz.state == STORE_STATE_STORED);
+                    }
+                }
+                CHECK_MSG(left == 0, "phase %d: a write worked, %d of %d zones were not asked for in 20 s", ph, left, N);
+                if (ph == 2) break;
+                memset(n_ask, 0, sizeof(n_ask));
+            }
+            const int64_t p0 = mono_ms();
+            for (int k = 0; ph == 0 ? k < 5 : mono_ms() - p0 < 6000; k++) {
+                if (ph == 0) kc_pri("wt.test.", sc, (uint64_t)k + 2);
+                for (int q = 0; q < 15; q++) {
+                    kc_poll(20);
+                    kc_req_t *r = kc_open("wt.test.");
+                    if (r) {
+                        kc_send_pri(r, sc, (uint32_t)k + 2);
+                        n_chg++;
+                        q = 0;
+                    }
+                    for (int i = 0; i < N; i++) {
+                        snprintf(zn, sizeof(zn), "ws%02d.test.", i);
+                        if (!(r = kc_open(zn))) continue;
+                        n_ask[i]++;
+                        if (np < 32) at[np] = mono_ms();
+                        np++;
+                        q = 0;
+                        kc_send_pri(r, sid[i], 1);
+                        (void)kc_until(zn, 81, 10000, &a);
+                        (void)kw_leave_mem(zn);
+                    }
+                }
+            }
+            if (ph == 0) {
+                printf("    5 changes of one zone in %lld ms, %d zones out of memory: %d bodies of that zone, %d of the others\n", (long long)(mono_ms() - t0), N, n_chg, np);
+                CHECK_MSG(n_chg == 5, "%d bodies of the zone that changed five times", n_chg);
+                CHECK_MSG(np <= (mono_ms() - t0) / 60000, "the disk fails, one zone changed five times, and %d bodies of %d others were read in %lld ms", np, N, (long long)(mono_ms() - t0));
+                wk_init(&wk);                                            /* (a query reads its zone at once) */
+                g_kr_pre = "ws";
+                g_kr_serial = 1;
+                a = kr_ask(&wk, "ws03.test.");
+                g_kr_pre = "none";
+                wk_free(&wk);
+                CHECK_MSG(a == 81, "a query while the disk fails: %s (want 192.0.2.81)", kc_str(a));
+                (void)kw_leave_mem("ws03.test.");
+                np = 0;
+            } else {
+                int kinds = 0;
+                for (int i = 0; i < N; i++) kinds += n_ask[i] > 0;
+                printf("    nothing changes for 6 s, the first pause is 300 ms: %d bodies, of %d zones; the pauses:", np, kinds);
+                for (int i = 1; i < np && i < 32; i++) printf(" %lld", (long long)(at[i] - at[i - 1]));
+                printf(" ms\n");
+                CHECK_MSG(np >= 3 && np <= 7, "the disk fails: %d bodies in 6 s (want 3 to 7: after 300, 600, 1200, 1500, 1500 ms)", np);
+                CHECK_MSG(kinds == np, "%d tries, of %d zones: one that cannot be written would keep the others away", np, kinds);
+                CHECK_MSG(np < 3 || at[np < 32 ? np - 1 : 31] - at[np < 32 ? np - 2 : 30] > 1000, "the pauses do not grow");
+            }
+        }
+        /* a write that works lets the zones go at once, the next one not before the gap is over */
+        atomic_store(&db_ingest_test_wr_ms, 0);
+        CHECK(kw_stored("wt.test.", 6, 15000));
+        atomic_store(&db_ingest_test_wr_gap_ms, 2000);
+        int64_t t_ask[3] = { 0 };
+        const int64_t sg = ++g_ksid;
+        atomic_store(&g_kw_err, -EIO);
+        kc_pri("wg.test.", sg, 1);
+        for (int k = 0; k < 3; k++) {
+            kc_req_t *const r = kc_want("wg.test.", 10000);
+            t_ask[k] = mono_ms();
+            CHECK_MSG(r != NULL, "try %d: wg.test. is not asked for", k);
+            atomic_store(&g_kw_err, -EIO);
+            kc_send_pri(r, sg, 1);
+            CHECK(kc_until("wg.test.", 81, 10000, &a));
+            (void)kw_leave_mem("wg.test.");
+            atomic_store(&g_kw_err, 0);
+            kc_pri("wt.test.", sc, (uint64_t)k + 7);
+            kc_send_pri(kc_want("wt.test.", 10000), sc, (uint32_t)k + 7);
+            if (k == 2) CHECK_MSG(kw_stored("wt.test.", (uint32_t)k + 7, 10000), "wt.test.: %s", kc_recstr("wt.test."));
+        }
+        printf("    a zone that fails beside one that is written: asked for after %lld and %lld ms (gap 2000)\n", (long long)(t_ask[1] - t_ask[0]), (long long)(t_ask[2] - t_ask[1]));
+        CHECK_MSG(t_ask[2] - t_ask[1] >= 1800, "a zone that cannot be written is read again %lld ms after the last time, while others are written (want 2000)", (long long)(t_ask[2] - t_ask[1]));
+        atomic_store(&db_ingest_test_wr_gap_ms, 1);
+        kc_send_pri(kc_want("wg.test.", 10000), sg, 1);
+        CHECK_MSG(kw_stored("wg.test.", 1, 10000), "wg.test.: %s", kc_recstr("wg.test."));
+        for (int i = 0; i < N; i++) {
+            snprintf(zn, sizeof(zn), "ws%02d.test.", i);
+            kc_change(zn, sid[i], KDB_CH_DELETE, 0, 0, false);
+        }
+        kc_change("wt.test.", sc, KDB_CH_DELETE, 0, 0, false);
+        kc_change("wg.test.", sg, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+    }
+    if (kc_case("store-notify1", "the serial that was announced found no place in the table, and the next version has the serial of the record again: it is a change")) {
+        char v[KARIDNS_VIEW_NAME_MAX], z[256];
+        uint64_t nq0, nq1, nd;
+        uint32_t rows, lost, one = 1;
+        int a;
+        while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+        g_kr_pre = "none";
+        atomic_store(&dbreg_test_rec_told_max, 1);
+        (void)dbreg_test_told(1, 4000000, 1, 0, &one);                   /* (the one place is taken) */
+        const int64_t s = ++g_ksid;
+        atomic_store(&g_kw_err, -EIO);
+        for (uint32_t sr = 1; sr <= 3; sr++) {                           /* 1: the record takes the serial, 2: it does not, 3: serial 1 once more, and the disk works */
+            kc_pri("ns.test.", s, sr);
+            kc_req_t *const r = kc_want("ns.test.", 10000);
+            atomic_store(&g_kw_known, sr == 2 ? 1000000 : 0);
+            if (sr == 3) atomic_store(&g_kw_err, 0);
+            dbreg_notify_stats(&nq0, &nd);
+            kc_send_pri(r, s, sr == 3 ? 1 : sr);
+            CHECK_MSG(kc_until("ns.test.", sr == 2 ? 82 : 81, 10000, &a), "version %u: %s", (unsigned)sr, kc_str(a));
+            for (int i = 0; i < 1000 && (dbreg_notify_stats(&nq1, &nd), nq1 == nq0 && sr > 1); i++) usleep(5000);
+            dbreg_test_rec_told(&rows, &lost);
+            printf("    version %u: %llu NOTIFY(s), %u mark(s), %s\n", (unsigned)sr, (unsigned long long)(nq1 - nq0), (unsigned)lost, kc_recstr("ns.test."));
+            CHECK_MSG(nq1 - nq0 == (sr > 1) && lost == (sr == 2), "version %u: %llu NOTIFYs, %u marks", (unsigned)sr, (unsigned long long)(nq1 - nq0), (unsigned)lost);
+            while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+            const char *const w = kw_leave_mem("ns.test.");
+            CHECK_MSG(w == NULL, "version %u cannot leave memory: %s", (unsigned)sr, w);
+        }
+        (void)dbreg_test_told(2, 4000000, 0, 0, &one);
+        atomic_store(&dbreg_test_rec_told_max, 0);
+        kc_change("ns.test.", s, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+    }
+    if (kc_case("write-holds", "the zones that the scan passes over after a failed write: each is let go once, those that are wanted no more are passed, so many in a call")) {
+        enum { NW = 1100 };
+        store_t *const st = db_store_handle();
+        static uint32_t zid[NW + 3];
+        char zn[40];
+        store_meta_t m;
+        uint32_t cur = 0xFFFFFFF0u;                                      /* (behind the last of them: it begins anew) */
+        CHECK(kc_scan_over(10000));
+        db_recon_write_release();
+        memset(&m, 0, sizeof(m));
+        m.source = (uint16_t)store_view_id(st, "default");
+        int made = 0, held = 0;
+        for (int i = 0; i < NW + 3; i++) {                               /* NW refused ones, then two that are wanted, and the memory of a secondary */
+            m.source_id = 900000 + i;
+            m.flags = i < NW ? STORE_F_REJECTED_NEW : i == NW + 2 ? STORE_F_NONSTORE : 0;
+            const int l = snprintf(zn, sizeof(zn), "wh%04d.test", i);
+            made += store_set_known(st, m.source, zn, (size_t)l, &m, &zid[i]) == 0;
+            snprintf(zn, sizeof(zn), "wh%04d.test.", i);
+            held += db_recon_write_hold("default", zn) && db_recon_write_held("default", zn);
+        }
+        CHECK_MSG(made == NW + 3 && held == NW + 2 && !db_recon_write_held("default", zn), "%d records, %d held (want %d: not the secondary)", made, held, NW + 2);
+        CHECK(!db_recon_write_hold("default", "wh-none.test.") && !db_recon_write_held("default", "wh-none.test."));
+        int rc[8], n = 0, got = 0;
+        while (n < 8 && (rc[n++] = db_recon_write_probe(&cur)) != 0) got += rc[n - 1] == 1;
+        const bool h1 = db_recon_write_held("default", "wh1100.test."), h2 = db_recon_write_held("default", "wh1101.test.");
+        printf("    %d zones are held, 2 of them are wanted: %d calls, %d let go; the first call: %d\n", held, n, got, rc[0]);
+        CHECK_MSG(rc[0] == 2 && got == 2 && n == 4 && !h1 && !h2, "%d calls, %d let go, the first %d (want 4, 2, 2)", n, got, rc[0]);
+        CHECK(db_recon_write_hold("default", "wh1100.test.") && db_recon_write_hold("default", "wh1101.test."));
+        db_recon_write_release();
+        CHECK(!db_recon_write_held("default", "wh1100.test.") && !db_recon_write_held("default", "wh1101.test.") && db_recon_write_probe(&cur) == 0);
+        int gone = 0;
+        for (int i = 0; i < NW + 3; i++) gone += store_delete(st, zid[i]) == 0;
+        CHECK(gone == NW + 3);
+        const int64_t s = kc_new("whs.test.", 1);                        /* (one that was stored meanwhile is wanted no more) */
+        CHECK(db_recon_write_hold("default", "whs.test.") && db_recon_write_probe(&cur) == 0 && !db_recon_write_held("default", "whs.test."));
+        kc_change("whs.test.", s, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+    }
+    if (kc_case("store-scan2", "the tries of a failing disk: the pause begins anew once no zone is left to try, and many zones that are wanted no more do not cost the one that is its turn")) {
+        enum { NW = 1100 };
+        store_t *const st = db_store_handle();
+        static uint32_t zid[NW];
+        char zn[40];
+        int64_t t = 0, d[5] = { 0 };
+        int a;
+        CHECK(kc_scan_over(10000));
+        atomic_store(&db_ingest_test_wr_ms, 600);
+        g_kr_pre = "none";
+        int64_t s = ++g_ksid;
+        for (int k = 0; k < 2; k++) {                                    /* 0: one zone, three tries, deleted; 1: another one behind 1100 refused ones */
+            snprintf(zn, sizeof(zn), "wy%d.test.", k);
+            if (k == 1) {
+                store_meta_t m;
+                int held = 0;
+                memset(&m, 0, sizeof(m));
+                m.source = (uint16_t)store_view_id(st, "default");
+                m.flags = STORE_F_REJECTED_NEW;
+                for (int i = 0; i < NW; i++) {
+                    char rn[40];
+                    m.source_id = 910000 + i;
+                    const int l = snprintf(rn, sizeof(rn), "wx%04d.test", i);
+                    if (store_set_known(st, m.source, rn, (size_t)l, &m, &zid[i]) != 0) continue;
+                    snprintf(rn, sizeof(rn), "wx%04d.test.", i);
+                    held += db_recon_write_hold("default", rn);
+                }
+                CHECK_MSG(held == NW, "%d of %d records are held", held, NW);
+                s = ++g_ksid;
+            }
+            kc_pri(zn, s, 1);
+            kc_req_t *r = kc_want(zn, 10000);
+            atomic_store(&g_kw_err, -EIO);
+            for (int i = 0; i < (k ? 2 : 4); i++) {
+                if (i > 0) {
+                    r = kc_want(zn, 10000);
+                    d[k ? 4 : i - 1] = mono_ms() - t;
+                    CHECK_MSG(r != NULL, "%s, try %d: not asked for", zn, i);
+                }
+                kc_send_pri(r, s, 1);
+                t = mono_ms();
+                CHECK_MSG(kc_until(zn, 81, 10000, &a), "%s: %s", zn, kc_str(a));
+                (void)kw_leave_mem(zn);
+            }
+            if (k == 0) {
+                kc_change(zn, s, KDB_CH_DELETE, 0, 0, false);
+                kc_poll(3600);                                           /* (the next try, after 3000 ms, finds none) */
+                CHECK(kc_open(zn) == NULL);
+            }
+        }
+        printf("    tried after %lld, %lld and %lld ms; another zone after that one was deleted, behind %d others: after %lld ms\n", (long long)d[0], (long long)d[1], (long long)d[2], NW, (long long)d[4]);
+        CHECK_MSG(d[2] > 1800 && d[4] < 1500, "the third try came after %lld ms (want 2400), the first one of the next zone after %lld ms (want 600)", (long long)d[2], (long long)d[4]);
+        atomic_store(&g_kw_err, 0);
+        atomic_store(&db_ingest_test_wr_ms, 0);
+        kc_change("wy1.test.", s, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+        for (int i = 0; i < NW; i++) (void)store_delete(st, zid[i]);
+        db_recon_write_release();
+    }
+    if (kc_case("store-legacy", "a zone that came into memory without a record changes: its version waits for the store, but no write has failed: the scan does not pass it over")) {
+        const int64_t s = ++g_ksid;
+        uint8_t dg[32];
+        bool sh = false;
+        int a;
+        memset(dg, 0x5A, sizeof(dg));
+        atomic_store(&g_kw_err, -EIO);
+        zone_image_t *img = zone_img("wl.test.", 1);
+        zone_db_entry_t *ne = db_ingest_new_entry("default", "wl.test.", NULL);
+        zone_version_t *nv = ne && img ? zone_version_new_ext(img, dns_alloc_size(img, img->total_size), NULL, NULL) : NULL;
+        CHECK(nv != NULL);
+        if (!nv) return;
+        atomic_store_explicit(&ne->serial, 1, memory_order_relaxed);
+        zone_install_version(ne, nv, NULL, false);
+        CHECK(dbreg_commit("default", "wl.test.", ne, true, s, 1, dg, &sh) == 0 && dbreg_commit_put_err() == -EIO);
+        atomic_store(&g_kw_err, 0);
+        snapshot_apply_db_delta();
+        atomic_store(&g_kw_err, -EIO);                                   /* (its write from memory fails for now, so that what is looked at stays) */
+        kc_pri("wl.test.", s, 2);
+        kc_send_pri(kc_want("wl.test.", 10000), s, 2);
+        const bool f = kc_until("wl.test.", 82, 10000, &a), h = db_recon_write_held("default", "wl.test.");
+        CHECK_MSG(f && !h, "%s (want 192.0.2.82), passed over by the scan: %d (want 0), %s", kc_str(a), h, kc_recstr("wl.test."));
+        atomic_store(&g_kw_err, 0);
+        CHECK_MSG(kw_stored("wl.test.", 2, 15000), "wl.test.: %s", kc_recstr("wl.test."));
+        kc_change("wl.test.", s, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+    }
+    if (kc_case("later-full", "more zones than the list of the failed requests has places: the one without a place is asked for by the next scan")) {
+        const int64_t s1 = ++g_ksid, s2 = ++g_ksid, s3 = ++g_ksid;
+        CHECK(kc_scan_over(10000));
+        atomic_store(&db_ingest_test_later_max, 1);
+        kc_pri("lu1.test.", s1, 1);
+        kc_pri("lu2.test.", s2, 1);
+        kc_req_t *const r1 = kc_want("lu1.test.", 10000), *const r2 = kc_want("lu2.test.", 10000);
+        CHECK(r1 && r2 && kc_scan_over(10000));
+        const int64_t t0 = mono_ms();
+        kc_send_busy(r1, s1);
+        kc_send_busy(r2, s2);
+        kt_barrier();
+        const int n1 = kc_count("lu1.test.");
+        kc_pri("lu3.test.", s3, 1);                                      /* (a change starts the scan) */
+        kc_req_t *const r3 = kc_want("lu2.test.", 10000);
+        const int64_t d = mono_ms() - t0;
+        printf("    two zones failed, one place: the other one is asked for after %lld ms, the first %d time(s) meanwhile\n", (long long)d, kc_count("lu1.test.") - n1);
+        CHECK_MSG(r3 != NULL, "lu2.test. is not asked for in 10 s: %s", kc_recstr("lu2.test."));
+        CHECK_MSG(d >= 900 || kc_count("lu1.test.") == n1, "the zone with the place was asked for after %lld ms (want its time, 1 s)", (long long)d);
+        kc_send_pri(r3, s2, 1);
+        kc_send_pri(kc_want("lu1.test.", 10000), s1, 1);
+        kc_send_pri(kc_want("lu3.test.", 10000), s3, 1);
+        CHECK_MSG(kw_stored("lu1.test.", 1, 10000) && kw_stored("lu2.test.", 1, 10000) && kw_stored("lu3.test.", 1, 10000), "%s, %s, %s", kc_recstr("lu1.test."), kc_recstr("lu2.test."), kc_recstr("lu3.test."));
+        atomic_store(&db_ingest_test_later_max, 0);
+        kc_change("lu1.test.", s1, KDB_CH_DELETE, 0, 0, false);
+        kc_change("lu2.test.", s2, KDB_CH_DELETE, 0, 0, false);
+        kc_change("lu3.test.", s3, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+    }
+}
+static void kw_cases(void) {
+    kr_cases();
+    ks_sec_cases();
+    if (kc_case("store-new", "the store does not take the first version of a new zone: it is served from memory and can leave it (its next query reads it from the database); a zone that has an older version in the store stays")) {
+        static wk_t wk;
+        const int64_t s1 = ++g_ksid, s2 = kc_new("sn2.test.", 1), s3 = ++g_ksid;
+        CHECK(attach_mem("sn2.test.", 5000));
+        kc_pri("sn1.test.", s1, 1);
+        kc_pri("sn2.test.", s2, 2);
+        kc_pri("sn3.test.", s3, 1);
+        kc_req_t *r1 = kc_want("sn1.test.", 10000), *r2 = kc_want("sn2.test.", 10000), *r3 = kc_want("sn3.test.", 10000);
+        CHECK(r1 && r2 && r3);
+        atomic_store(&g_kw_tries, 0);
+        atomic_store(&g_kw_err, -EIO);
+        kc_send_pri(r1, s1, 1);
+        kc_send_pri(r2, s2, 2);
+        kc_send_pri(r3, s3, 1);
+        int a = KC_DROP, b = KC_DROP, c = KC_DROP;
+        for (int i = 0; i < 1000 && (a != 81 || b != 82 || c != 81); i++) {
+            snapshot_apply_db_delta();
+            a = kc_ask("sn1.test.");
+            b = kc_ask("sn2.test.");
+            c = kc_ask("sn3.test.");
+            if (a != 81 || b != 82 || c != 81) usleep(10000);
+        }
+        CHECK_MSG(a == 81 && b == 82 && c == 81 && atomic_load(&g_kw_tries) >= 3, "the writes fail (%d): the new zones %s, %s (want 192.0.2.81), the changed one %s (want 192.0.2.82)", atomic_load(&g_kw_tries), kc_str(a),
+                  kc_str(c), kc_str(b));
+        const char *w2 = dbreg_test_evict_why("default", "sn2.test."), *w1 = kw_leave_mem("sn1.test."), *w3 = kw_leave_mem("sn3.test.");
+        printf("    taken out of memory: the new zones: %s, %s, the one with an older version in the store: %s\n", w1 ? w1 : "yes", w3 ? w3 : "yes", w2 ? w2 : "yes");
+        CHECK_MSG(w1 == NULL && w3 == NULL, "a new zone that the store does not take cannot leave memory: %s, %s: a first fill on a disk that fails has every zone in memory", w1 ? w1 : "yes", w3 ? w3 : "yes");
+        CHECK_MSG(w2 != NULL, "the only place of the new version was given up, the store has the older one");
+        if (!w1) {
+            /* its next query, as a worker takes it: the zone is read from the database, while the writes fail and when they work */
+            bool q1 = false, q2 = false;
+            wk_init(&wk);
+            const int a1 = kw_ask_worker(&wk, "sn1.test.", s1, 1, &q1);
+            CHECK_MSG(!dbreg_test_in_heap_index("default", "sn1.test."), "sn1 is a zone of the heap directory: the cache manager and the room on demand take out the zones of the attach table");
+            CHECK_MSG(q1 && a1 == 81, "the zone that left memory, the writes fail: asked for by its next query %d (want 1), the answer %s (want 192.0.2.81), %s", q1, kc_str(a1), kc_recstr("sn1.test."));
+            w1 = kw_leave_mem("sn1.test.");
+            CHECK_MSG(w1 == NULL, "the second time it cannot leave memory: %s", w1);
+            atomic_store(&g_kw_err, 0);
+            if (!w1) {
+                const int a2 = kw_ask_worker(&wk, "sn1.test.", s1, 1, &q2);
+                store_zone_t z;
+                const bool st = kc_rec("sn1.test.", &z) && z.state == STORE_STATE_STORED && z.serial == 1;       /* (stored by the commit that made it the answer: not a second later or more, from a memory it may have left) */
+                CHECK_MSG(q2 && a2 == 81, "the zone that left memory, the writes work: asked for by its next query %d (want 1), the answer %s (want 192.0.2.81)", q2, kc_str(a2));
+                CHECK_MSG(st, "the body came when the writes work, and the store does not have it when it answers: %s", kc_recstr("sn1.test."));
+                bool in = true;                                          /* (its element is one of the store now, which is freed when the zone leaves memory: the index must not have it) */
+                for (int i = 0; i < 500 && (in = dbreg_test_in_heap_index("default", "sn1.test.")); i++) {
+                    snapshot_apply_db_delta();
+                    usleep(10000);
+                }
+                CHECK_MSG(!in, "the zone is one of the store, and the index of the heap directory still has it");
+            }
+            wk_free(&wk);
+        }
+        atomic_store(&g_kw_err, 0);
+        CHECK_MSG(kw_stored("sn1.test.", 1, 70000) && kw_stored("sn2.test.", 2, 70000), "the writes work again: %s, %s", kc_recstr("sn1.test."), kc_recstr("sn2.test."));
+        /* sn3: no query asks for it, the scan does (a minute after the write that found it gone) */
+        const int64_t t0 = mono_ms();
+        while (!kw_stored("sn3.test.", 1, 100) && mono_ms() - t0 < 150000) kc_send_pri(kc_open("sn3.test."), s3, 1);
+        printf("    the new zone that no query asked for: stored after %lld ms\n", (long long)(mono_ms() - t0));
+        CHECK_MSG(kw_stored("sn3.test.", 1, 0), "the new zone that left memory and that no query asks for is not stored %lld ms after the writes work: %s", (long long)(mono_ms() - t0), kc_recstr("sn3.test."));
+        for (int i = 0; i < 2; i++) {                                    /* (they are zones of the store as any other: out of memory, and back from there) */
+            const char *const zn = i ? "sn3.test." : "sn1.test.";
+            const int n = kc_count(zn);
+            const char *const w = in_memory(zn) ? kw_leave_mem(zn) : NULL;
+            const int d = w ? KC_DROP : kc_ask_cold(zn);
+            kc_poll(50);
+            CHECK_MSG(w == NULL && d == 81 && kc_count(zn) == n, "%s is stored: it leaves memory: %s, then %s from the store (want 192.0.2.81), asked for %d time(s) (want 0)", zn, w ? w : "yes", kc_str(d), kc_count(zn) - n);
+        }
+        CHECK(kc_scan_over(10000));
+    }
+    if (kc_case("store-write", "the store does not take the new version of a primary: it is served, the write is made again without the loader, and the zone is a zone of the store afterwards")) {
+        static const struct { const char *zone, *what; bool sec, mem, full; uint32_t serial; int before; } c[4] = {
+            { "sw1.test.", "a secondary that becomes a primary, EIO", true, true, false, 4, 83 }, { "sw2.test.", "a changed primary in memory, EIO", false, true, false, 2, 81 },
+            { "sw3.test.", "a changed primary out of memory, EIO", false, false, false, 2, 81 }, { "sw4.test.", "a secondary that becomes a primary, the store is full", true, true, true, 4, 83 } };
+        for (int i = 0; i < 4; i++) {
+            const char *zn = c[i].zone;
+            const int want = 80 + (int)(c[i].serial % 4);
+            const int64_t s = kc_new(zn, 1);
+            if (c[i].sec) {
+                CHECK(kc_become(zn, s));
+                kc_transfer(zn, 3);
+            } else if (c[i].mem) {
+                CHECK(attach_mem(zn, 5000));
+            }
+            kc_pri(zn, s, 3);
+            kc_req_t *r = kc_want(zn, 10000);
+            CHECK_MSG(r != NULL, "%s (%s): the new version was not asked for", zn, c[i].what);
+            CHECK(kc_scan_over(10000));
+            kc_rd_t rd;
+            kc_rd_start(&rd, zn, zn);
+            atomic_store(&g_kw_tries, 0);
+            if (c[i].full) kw_full(true);
+            else atomic_store(&g_kw_err, -EIO);
+            kc_send_pri(r, s, c[i].serial);
+            int a;
+            CHECK_MSG(kc_until(zn, want, 10000, &a), "%s (%s): %s (want 192.0.2.%d), %s", zn, c[i].what, kc_str(a), want, kc_recstr(zn));
+            const int n = kc_count(zn), t0 = atomic_load(&g_kw_tries);
+            uint64_t dg0, dg1;
+            store_stats_t ss;
+            store_stats(db_store_handle(), &ss);
+            dg0 = ss.degraded_puts;
+            const int64_t end = mono_ms() + 5000;                        /* (a window: the writes after 1 and 3 seconds) */
+            int wrong = 0;
+            while (mono_ms() < end) {
+                a = kc_ask(zn);
+                wrong += a != want;
+                snapshot_apply_db_delta();
+                kc_poll(20);
+            }
+            store_stats(db_store_handle(), &ss);
+            dg1 = ss.degraded_puts;
+            const int tries = atomic_load(&g_kw_tries) - t0;
+            printf("    %s (%s): while it fails %d answers were not 192.0.2.%d, written again %d time(s) in 5 s, the full store asked %llu time(s), the loader %d time(s); %s, the copy serial %u\n", zn, c[i].what,
+                   wrong, want, tries, (unsigned long long)(dg1 - dg0), kc_count(zn) - n, kc_recstr(zn), (unsigned)kc_copy_serial(zn));
+            CHECK_MSG(wrong == 0, "%s (%s): %d answers were not those of the new version while it could not be stored", zn, c[i].what, wrong);
+            if (c[i].full) CHECK_MSG(dg1 - dg0 <= 2 && kc_count(zn) == n, "%s: the full store was asked %llu time(s) in 5 s, the loader %d time(s)", zn, (unsigned long long)(dg1 - dg0), kc_count(zn) - n);
+            else CHECK_MSG(tries >= 1 && tries <= 4, "%s (%s): the write was made again %d time(s) in 5 s (want 1 to 4)", zn, c[i].what, tries);
+            if (c[i].sec) CHECK_MSG(kc_copy_serial(zn) == 3, "%s (%s): the secondary's copy, which a restart would serve, has the serial %u (want 3)", zn, c[i].what, (unsigned)kc_copy_serial(zn));
+            /* the store takes images again */
+            const uint64_t ga = atomic_load(&xfr_store_test_gone_asks);
+            if (c[i].full) kw_full(false);
+            else atomic_store(&g_kw_err, 0);
+            const bool st = kw_stored(zn, c[i].serial, 20000);
+            CHECK_MSG(st, "%s (%s): not in the store 20 s after the writes work again: %s (want STORED, serial %u)", zn, c[i].what, kc_recstr(zn), (unsigned)c[i].serial);
+            if (!c[i].sec) {
+                kc_poll(300);                                            /* (a window) */
+                CHECK_MSG(atomic_load(&xfr_store_test_gone_asks) == ga, "%s (%s): it has no copy of a secondary, and all copies of the store were looked through %llu time(s) after its version was written", zn, c[i].what,
+                          (unsigned long long)(atomic_load(&xfr_store_test_gone_asks) - ga));
+            }
+            if (!c[i].full) CHECK_MSG(kc_count(zn) == n, "%s (%s): the loader was asked for it %d time(s)", zn, c[i].what, kc_count(zn) - n);
+            else {                                                       /* (the room that is back starts the scan too, and it may have asked first: answered only now) */
+                kc_poll(300);
+                if ((r = kc_open(zn)) != NULL) kc_send_pri(r, s, c[i].serial);
+            }
+            CHECK_MSG(kc_until(zn, want, 10000, &a), "%s (%s) in the store: %s (want 192.0.2.%d)", zn, c[i].what, kc_str(a), want);
+            if (c[i].sec) CHECK_MSG(kw_copy_gone(zn, 10000), "%s (%s): the secondary's copy is still there, serial %u", zn, c[i].what, (unsigned)kc_copy_serial(zn));
+            kc_rd_stop(&rd);
+            CHECK_MSG(atomic_load(&rd.bad) == 0, "%s (%s): %llu wrong answers, the first: %s", zn, c[i].what, (unsigned long long)atomic_load(&rd.bad), kc_str(atomic_load(&rd.first_bad)));
+            /* a zone of the store as any other: it can leave memory, and comes back with the new version */
+            bool out = false;
+            for (int k = 0; st && k < 300 && !out; k++) {
+                char nv[KARIDNS_VIEW_NAME_MAX], nz[256];
+                while (dbreg_notify_pop(nv, sizeof(nv), nz, sizeof(nz))) {}      /* (the control thread's part: a zone whose NOTIFY is queued does not leave memory, and one that changed out of memory has one) */
+                snapshot_apply_db_delta();
+                if (in_memory(zn)) (void)evict_zone(zn);
+                out = stored_only(zn);
+                if (!out) usleep(10000);
+            }
+            CHECK_MSG(out, "%s (%s): the zone cannot be taken out of memory (flags %#x)", zn, c[i].what, (unsigned)dbreg_test_flags("default", zn));
+            a = kc_ask_cold(zn);
+            CHECK_MSG(a == want, "%s (%s) from the store: %s (want 192.0.2.%d)", zn, c[i].what, kc_str(a), want);
+        }
+        atomic_store(&g_room_free, -1);
+        atomic_store(&store_test_jr_floor, -1);
+    }
+    if (kc_case("late-transfer", "a transfer ends after the primary has replaced the secondary: the copy stays while the primary is not in the store, and goes with it")) {
+        const int64_t s = kc_new("lt1.test.", 1);
+        CHECK(kc_become("lt1.test.", s));
+        kc_transfer("lt1.test.", 3);
+        zone_db_entry_t *old = dbreg_pin_entry("default", "lt1.test.");
+        CHECK(old && old->is_secondary);
+        kc_pri("lt1.test.", s, 3);
+        kc_req_t *r = kc_want("lt1.test.", 10000);
+        CHECK(r != NULL);
+        atomic_store(&g_kw_err, -EIO);
+        kc_send_pri(r, s, 4);
+        int a;
+        CHECK_MSG(kc_until("lt1.test.", 80, 10000, &a) && kc_secondary("lt1.test.") == 0, "the primary: %s (want 192.0.2.80), entry %d (want 0)", kc_str(a), kc_secondary("lt1.test."));
+        if (old) {
+            kw_transfer_end(old, "lt1.test.", 5);
+            xfr_entry_release(old);
+        }
+        usleep(300000);                                                  /* (a pass over the copies, when one was asked for) */
+        const uint32_t cs = kc_copy_serial("lt1.test.");
+        printf("    the primary is not stored (%s), the transfer ended: the copy serial %u\n", kc_recstr("lt1.test."), (unsigned)cs);
+        CHECK_MSG(cs == 5, "the only data of the zone on disk is gone: the copy serial %u (want 5), %s", (unsigned)cs, kc_recstr("lt1.test."));
+        atomic_store(&g_kw_err, 0);
+        CHECK_MSG(kw_stored("lt1.test.", 4, 20000), "not in the store 20 s after the writes work again: %s", kc_recstr("lt1.test."));
+        CHECK_MSG(kw_copy_gone("lt1.test.", 10000), "the copy is still there, serial %u", (unsigned)kc_copy_serial("lt1.test."));
+        /* the same with a primary that is stored: no copy is left */
+        const int64_t s2 = kc_new("lt2.test.", 1);
+        CHECK(kc_become("lt2.test.", s2));
+        kc_transfer("lt2.test.", 3);
+        old = dbreg_pin_entry("default", "lt2.test.");
+        kc_pri("lt2.test.", s2, 3);
+        kc_send_pri(kc_want("lt2.test.", 10000), s2, 4);
+        CHECK(kw_stored("lt2.test.", 4, 10000));
+        for (int i = 0; i < 1000 && kc_secondary("lt2.test.") != 0; i++) usleep(5000);       /* (the record is written before the registry has the primary) */
+        if (old) {
+            kw_transfer_end(old, "lt2.test.", 5);
+            xfr_entry_release(old);
+        }
+        CHECK_MSG(kw_copy_gone("lt2.test.", 10000), "a primary that is stored, and the end of a transfer: the copy serial %u (want none)", (unsigned)kc_copy_serial("lt2.test."));
+        /* a secondary, a primary, a secondary again: a refresh of the first entry that ends (it failed) after that does not write into the copy of the new one */
+        const int64_t s3 = kc_new("lt3.test.", 1);
+        CHECK(kc_become("lt3.test.", s3));
+        kc_transfer("lt3.test.", 3);
+        old = dbreg_pin_entry("default", "lt3.test.");
+        kc_pri("lt3.test.", s3, 3);
+        kc_send_pri(kc_want("lt3.test.", 10000), s3, 4);
+        CHECK(kw_stored("lt3.test.", 4, 10000) && kw_copy_gone("lt3.test.", 10000));
+        kc_sec("lt3.test.", s3, 4);
+        CHECK(kc_finish("lt3.test.", s3, 20000));
+        for (int i = 0; i < 1000 && kc_copy_serial("lt3.test.") != 4; i++) usleep(5000);
+        const int f0 = kc_copy_failed("lt3.test.");
+        zone_db_entry_t *cur = dbreg_pin_entry("default", "lt3.test.");
+        CHECK_MSG(old && cur && cur != old && f0 == 0, "lt3: the entry was not replaced, or the copy has no state (failed %d, want 0), serial %u: the case shows nothing", f0, (unsigned)kc_copy_serial("lt3.test."));
+        if (cur) xfr_entry_release(cur);
+        if (old) {
+            const xfr_store_ops_t *xo = atomic_load(&g_xfr_ops);
+            if (xo && xo->after_refresh) xo->after_refresh(old, XFR_OUT_FAILED, time(NULL));
+            xfr_entry_release(old);
+        }
+        const int f1 = kc_copy_failed("lt3.test.");
+        CHECK_MSG(f1 == 0, "lt3: the refresh of the entry that was replaced is in the state of the new copy: failed %d (want 0)", f1);
+    }
+    if (kc_case("store-nomem", "a secondary becomes a primary, the store takes its version and there is no memory to register it: the primary is served soon after, not at the next change")) {
+        const int64_t s = kc_new("sm.test.", 1);
+        CHECK(kc_become("sm.test.", s));
+        kc_transfer("sm.test.", 3);
+        kc_pri("sm.test.", s, 3);
+        kc_req_t *r = kc_want("sm.test.", 10000);
+        CHECK(r != NULL && kc_scan_over(10000));
+        kc_rd_t rd;
+        kc_rd_start(&rd, "sm.test.", "sm.test.");
+        atomic_store(&dbreg_test_store_nomem, 1);
+        kc_send_pri(r, s, 4);
+        for (int i = 0; i < 2000 && atomic_load(&dbreg_test_store_nomem) > 0; i++) usleep(5000);
+        CHECK_MSG(atomic_exchange(&dbreg_test_store_nomem, 0) <= 0, "the commit did not come to the step without memory: the case shows nothing");
+        int a;
+        const bool ok = kc_until("sm.test.", 80, 10000, &a);
+        kc_rd_stop(&rd);
+        CHECK_MSG(ok, "10 s after the commit without memory: %s (want 192.0.2.80), entry %d, %s", kc_str(a), kc_secondary("sm.test."), kc_recstr("sm.test."));
+        CHECK_MSG(atomic_load(&rd.bad) == 0, "%llu wrong answers, the first: %s", (unsigned long long)atomic_load(&rd.bad), kc_str(atomic_load(&rd.first_bad)));
+        CHECK_MSG(kw_stored("sm.test.", 4, 10000) && kw_copy_gone("sm.test.", 10000), "afterwards: %s, the copy serial %u", kc_recstr("sm.test."), (unsigned)kc_copy_serial("sm.test."));
+    }
+    if (kc_case("late-catalog", "a catalog zone is deleted, or changes again, while its new settings are on their way")) {
+        for (int i = 0; i < 2; i++) {
+            const char *zn = i ? "cz2.test." : "cz1.test.";
+            const int64_t s = ++g_ksid;
+            store_zone_t z;
+            kc_change(zn, s, KDB_CH_UPSERT, KDB_ZK_CATALOG, 1, false);
+            kc_send_kind(kc_want(zn, 10000), s, KC_MASTERS, KDB_ZK_CATALOG);
+            for (int k = 0; k < 2000 && kc_secondary(zn) != 1; k++) usleep(5000);
+            CHECK_MSG(kc_secondary(zn) == 1, "%s: no catalog zone, entry %d, %s", zn, kc_secondary(zn), kc_recstr(zn));
+            kc_change(zn, s, KDB_CH_UPSERT, KDB_ZK_CATALOG, 2, false);
+            kc_req_t *r = kc_want(zn, 10000);
+            CHECK_MSG(r != NULL, "%s: the new settings were not asked for", zn);
+            if (i == 0) {
+                kc_change(zn, s, KDB_CH_DELETE, 0, 0, false);
+                kc_send_kind(r, s, KC_MASTERS, KDB_ZK_CATALOG);
+                (void)kc_new("czo.test.", 1);                            /* (a body after it on the same stream) */
+                CHECK_MSG(kc_secondary(zn) == -1 && !kc_rec(zn, &z), "the late settings brought the deleted catalog zone back: entry %d (want -1), %s", kc_secondary(zn), kc_recstr(zn));
+            } else {
+                kc_change(zn, s, KDB_CH_UPSERT, KDB_ZK_CATALOG, 3, false);
+                CHECK(kc_scan_over(10000));
+                kc_send_kind(r, s, KC_MASTERS, KDB_ZK_CATALOG);          /* (read before the second change) */
+                kc_req_t *r2 = kc_want(zn, 20000);
+                CHECK_MSG(r2 != NULL, "%s: newer settings were not asked for in 20 s, %s", zn, kc_recstr(zn));
+                kc_send_kind(r2, s, KC_MASTERS, KDB_ZK_CATALOG);
+                const int n = kc_count(zn);
+                kc_poll(3000);                                           /* (a window) */
+                CHECK_MSG(kc_secondary(zn) == 1 && kc_count(zn) == n, "%s: entry %d (want 1), asked for %d more time(s)", zn, kc_secondary(zn), kc_count(zn) - n);
+            }
+        }
+    }
+}
+
+/* what is asked of the loader, and what becomes of an answer that comes late, once a zone is a secondary or a request has failed */
+/* the case `deleted-look`: the zone goes as by the reconcile thread, and what the registry and the retired snapshots held of it is given back, on the ingest thread, between the look at the entry and its use */
+static const char *g_klk_zone;                                           /* (set before the hook is, read by the hook) */
+static int64_t g_klk_sid;
+static _Atomic int g_klk_held, g_klk_deleted;
+static void kc_look_hook(zone_db_entry_t *e) {
+    if (strcmp(e->domain, g_klk_zone) != 0 || atomic_exchange(&g_klk_deleted, 0) != -1) return;
+    atomic_store(&g_klk_held, (int)atomic_load(&e->active_axfr));
+    const int r = dbreg_delete("default", g_klk_zone, g_klk_sid);
+    for (int i = 0; i < 3; i++) {
+        snapshot_apply_db_delta();
+        gc_snapshot_wait_idle();
+        wait_retired();
+    }
+    atomic_store(&g_klk_deleted, r);
+}
+
+static void kc_late_cases(void) {
+    store_zone_t z;
+    if (kc_case("native", "a secondary becomes a primary (SLAVE -> NATIVE): it answers with the data it has until the new body is here, and that is stored")) {
+        for (int i = 0; i < 2; i++) {                                    /* 0: no transfer has come yet, 1: one has */
+            const char *zn = i ? "na2.test." : "na1.test.";
+            const int have = i ? 83 : 81;
+            const int64_t s = kc_new(zn, 1);
+            CHECK(kc_become(zn, s));
+            if (i) kc_transfer(zn, 3);
+            kc_rd_t rd;
+            kc_rd_start(&rd, zn, zn);
+            kc_pri(zn, s, 3);
+            kc_req_t *r = kc_want(zn, 10000);
+            CHECK_MSG(r != NULL, "%s: the body of the primary was not asked for, %s", zn, kc_recstr(zn));
+            const int64_t end = mono_ms() + 500;
+            int a = have;
+            while (a == have && mono_ms() < end) {                       /* (a window between the change and the body) */
+                snapshot_apply_db_delta();
+                a = kc_ask(zn);
+                usleep(5000);
+            }
+            CHECK_MSG(a == have, "%s between the change and the body: %s (want 192.0.2.%d), %s", zn, kc_str(a), have, kc_recstr(zn));
+            kc_send_pri(r, s, 4);
+            int b;
+            const bool ok = kc_until(zn, 80, 10000, &b);
+            kc_rd_stop(&rd);
+            CHECK_MSG(ok && kc_secondary(zn) == 0, "%s with the new body: %s (want 192.0.2.80), entry %d (want 0)", zn, kc_str(b), kc_secondary(zn));
+            CHECK_MSG(atomic_load(&rd.bad) == 0 && atomic_load(&rd.dropped) == 0, "%s: %llu wrong answers (the first: %s), %llu without an answer", zn, (unsigned long long)atomic_load(&rd.bad),
+                      kc_str(atomic_load(&rd.first_bad)), (unsigned long long)atomic_load(&rd.dropped));
+            /* the new version is in the store: a restart with the database down has it, and nothing asks for it again.  The commit that made it the answer stored it: it is not waited for (a version that is
+             * only written again, a second later or more, would be lost by a crash until then) */
+            const bool st = kc_rec(zn, &z) && z.state == STORE_STATE_STORED && z.serial == 4 && !(z.flags & (STORE_F_NONSTORE | STORE_F_STALE));
+            CHECK_MSG(st, "%s: the new primary answers and is not stored: %s (want STORED, serial 4)", zn, kc_recstr(zn));
+            const int n = kc_count(zn);
+            kc_other(i ? "nao2.test." : "nao1.test.", "after the change to a primary");
+            CHECK(kc_scan_over(10000));
+            kc_poll(300);
+            CHECK_MSG(kc_count(zn) == n, "%s: the body that is here was asked for again (%d time(s)) when another zone changed", zn, kc_count(zn) - n);
+        }
+    }
+    if (kc_case("failed", "a body that the loader was too busy for, or did not send in time, is asked for again when the scan is over too")) {
+        static const struct { const char *zone, *what; bool sec, tmo; } c[4] = {
+            { "fb1.test.", "a changed primary, busy", false, false }, { "fb2.test.", "a primary that becomes a secondary, busy", true, false },
+            { "fb3.test.", "a changed primary, no answer in time", false, true }, { "fb4.test.", "a primary that becomes a secondary, no answer in time", true, true } };
+        for (int i = 0; i < 4; i++) {
+            const int64_t s = kc_new(c[i].zone, 1), was = g_ing_fetch_timeout_ms;
+            CHECK(kc_scan_over(10000));
+            if (c[i].tmo) g_ing_fetch_timeout_ms = 8000;
+            const bool has_gone = &g_ing_fetch_gone_ms != NULL;
+            const int64_t was_gone = has_gone ? atomic_load(&g_ing_fetch_gone_ms) : 0;
+            if (has_gone && c[i].tmo) g_ing_fetch_gone_ms = 8000;
+            kc_change(c[i].zone, s, KDB_CH_UPSERT, c[i].sec ? KDB_ZK_SECONDARY : KDB_ZK_PRIMARY, 2, false);
+            kc_req_t *r = kc_want(c[i].zone, 10000);
+            CHECK_MSG(r != NULL, "%s: the new version was not asked for", c[i].zone);
+            const bool over = kc_scan_over(6000);                        /* (before the time of the request is up) */
+            const int n = kc_count(c[i].zone);
+            if (c[i].tmo) {
+                if (r) r->done = true;                                   /* (never answered) */
+            } else {
+                kc_send_busy(r, s);
+            }
+            kc_req_t *r2 = kc_want(c[i].zone, 20000);
+            g_ing_fetch_timeout_ms = was;
+            if (has_gone) g_ing_fetch_gone_ms = was_gone;
+            printf("    %s (%s): the scan was over before the failure %d, asked for again %d time(s)\n", c[i].zone, c[i].what, over, kc_count(c[i].zone) - n);
+            CHECK_MSG(over, "%s: the scan did not end while the request was on its way: the case shows nothing", c[i].zone);
+            CHECK_MSG(r2 != NULL, "%s (%s): not asked for again in 20 s, %s", c[i].zone, c[i].what, kc_recstr(c[i].zone));
+            if (!r2) continue;
+            int b;
+            if (c[i].sec) {
+                CHECK(kc_finish(c[i].zone, s, 20000));
+                b = kc_ask_after(c[i].zone, 10000);
+                CHECK_MSG(b == 81, "%s: %s (want 192.0.2.81)", c[i].zone, kc_str(b));
+            } else {
+                kc_send_pri(r2, s, 2);
+                CHECK_MSG(kc_until(c[i].zone, 82, 10000, &b), "%s: %s (want 192.0.2.82), %s", c[i].zone, kc_str(b), kc_recstr(c[i].zone));
+            }
+        }
+    }
+    if (kc_case("late-deleted", "a zone that is a secondary is deleted while its new settings are on their way: they do not bring it back")) {
+        const int64_t s = kc_new("ldl.test.", 1);
+        CHECK(kc_become("ldl.test.", s));
+        kc_transfer("ldl.test.", 3);
+        kc_sec("ldl.test.", s, 3);
+        kc_req_t *r = kc_want("ldl.test.", 10000);
+        CHECK_MSG(r != NULL, "the new settings were not asked for");
+        kc_change("ldl.test.", s, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+        const int k0 = kc_secondary("ldl.test."), a0 = kc_ask("ldl.test.");
+        CHECK_MSG(k0 == -1 && a0 == -5, "deleted: entry %d (want -1), %s (want REFUSED)", k0, kc_str(a0));
+        kc_send_sec(r, s, KC_MASTERS);
+        (void)kc_new("ldo.test.", 1);                                    /* (a body after it on the same stream: the settings have been worked on) */
+        snapshot_apply_db_delta();
+        const int k = kc_secondary("ldl.test."), a = kc_ask("ldl.test.");
+        CHECK_MSG(k == -1 && a == -5 && !kc_rec("ldl.test.", &z), "the late settings brought the deleted zone back: entry %d (want -1), %s (want REFUSED), %s", k, kc_str(a), kc_recstr("ldl.test."));
+    }
+    if (kc_case("deleted-look", "a zone that is a secondary is deleted between the look at its entry and the use of it: the entry is held, its memory is not given back (AddressSanitizer says it if it is)")) {
+        const int64_t s = kc_new("dlk.test.", 1);
+        CHECK(kc_become("dlk.test.", s));
+        kc_transfer("dlk.test.", 3);
+        kc_sec("dlk.test.", s, 3);
+        kc_req_t *r = kc_want("dlk.test.", 10000);
+        CHECK_MSG(r != NULL, "the new settings were not asked for");
+        g_klk_zone = "dlk.test.";
+        g_klk_sid = s;
+        atomic_store(&g_klk_held, -1);
+        atomic_store(&g_klk_deleted, -1);
+        atomic_store(&db_ingest_test_sec_look_hook, kc_look_hook);
+        kc_send_sec(r, s, KC_MASTERS);
+        (void)kc_new("dlo.test.", 1);                                    /* (a body after it on the same stream: the settings have been worked on) */
+        atomic_store(&db_ingest_test_sec_look_hook, NULL);
+        snapshot_apply_db_delta();
+        const int held = atomic_load(&g_klk_held), del = atomic_load(&g_klk_deleted), k = kc_secondary("dlk.test."), a = kc_ask("dlk.test.");
+        CHECK_MSG(del == 1, "the zone was not deleted in the window (%d): the case shows nothing", del);
+        CHECK_MSG(held > 0, "nothing holds the entry while its settings are applied (holds %d, want 1)", held);
+        CHECK_MSG(k == -1 && a == -5 && !kc_rec("dlk.test.", &z), "the deleted zone is there: entry %d (want -1), %s (want REFUSED), %s", k, kc_str(a), kc_recstr("dlk.test."));
+        for (int i = 0; i < g_nkz; i++)
+            if (strcmp(g_kz[i].name, "dlk.test.") == 0) { g_kz[i] = g_kz[--g_nkz]; break; }      /* (the database of the test does not have it either) */
+    }
+    if (kc_case("late-changed", "a zone that is a secondary changes again (to a primary, or its settings) while its settings are on their way: the version of the database is asked for")) {
+        for (int i = 0; i < 2; i++) {
+            const char *zn = i ? "lc2.test." : "lc1.test.", *what = i ? "newer settings" : "a primary now";
+            const int64_t s = kc_new(zn, 1);
+            CHECK(kc_become(zn, s));
+            kc_transfer(zn, 3);
+            kc_sec(zn, s, 3);
+            kc_req_t *r = kc_want(zn, 10000);
+            CHECK_MSG(r != NULL, "%s: the new settings were not asked for", zn);
+            if (i) kc_sec(zn, s, 4);
+            else kc_pri(zn, s, 4);
+            CHECK(kc_scan_over(10000));
+            kc_send_sec(r, s, KC_MASTERS);                               /* (read before the second change) */
+            kc_req_t *r2 = kc_want(zn, 20000);
+            CHECK_MSG(r2 != NULL, "%s (%s): not asked for again in 20 s, entry %d, %s", zn, what, kc_secondary(zn), kc_recstr(zn));
+            const int a = kc_ask(zn);
+            CHECK_MSG(a == 83, "%s (%s) meanwhile: %s (want 192.0.2.83)", zn, what, kc_str(a));
+            if (!r2) continue;
+            if (i) {
+                kc_send_sec(r2, s, KC_MASTERS);
+            } else {
+                int b;
+                kc_send_pri(r2, s, 4);
+                CHECK_MSG(kc_until(zn, 80, 10000, &b) && kc_secondary(zn) == 0, "%s: %s (want 192.0.2.80), entry %d (want 0)", zn, kc_str(b), kc_secondary(zn));
+            }
+        }
+    }
+    if (kc_case("refused-pri", "the settings, or the body, of a changed primary are refused by the Backend: it goes on as it was, is not polled, and is asked for again when the configuration changes")) {
+        for (int i = 0; i < 2; i++) {                                    /* 0: the settings, 1: the image */
+            const char *zn = i ? "rp2.test." : "rp1.test.", *what = i ? "the body" : "the settings";
+            const int64_t s = kc_new(zn, 1);
+            kc_pri(zn, s, 2);
+            kc_req_t *r = kc_want(zn, 10000);
+            CHECK_MSG(r != NULL, "%s: the new version was not asked for", zn);
+            const int n = kc_count(zn);
+            const int64_t end = mono_ms() + 13000;                       /* (a window: more than two pauses of a failed round, 5 s) */
+            bool on = true;
+            while (mono_ms() < end) {                                    /* (every request is answered the same: refused) */
+                if ((r = kc_open(zn)) != NULL) {
+                    if (i) {
+                        r->done = true;
+                        send_bad_zone(g_kf[0], &g_ke, zn, 2, r->id, s);
+                    } else {
+                        kc_send_pri_bad(r, s, 2);
+                    }
+                }
+                kc_poll(50);
+            }
+            (void)db_ingest_fill_scan(&on);
+            const int m = kc_count(zn) - n, a = kc_ask_cold(zn);
+            printf("    %s, %s refused: asked for again %d time(s) in 13 s, the scan of the store on %d, %s, %s\n", zn, what, m, on, kc_str(a), kc_recstr(zn));
+            CHECK_MSG(a == 81, "%s: %s (want 192.0.2.81)", zn, kc_str(a));
+            CHECK_MSG(m == 0 && !on, "%s: %s refused is polled: asked for again %d time(s) in 13 s, the scan of the store on %d", zn, what, m, on);
+            if (i) continue;                                             /* (this image is refused whatever the configuration says; one over a limit: the case `limit-raised`) */
+            db_ingest_config_changed();
+            kc_req_t *r2 = kc_want(zn, 10000);
+            CHECK_MSG(r2 != NULL, "%s: not asked for again after a new configuration", zn);
+            kc_send_pri(r2, s, 2);
+            int b;
+            CHECK_MSG(kc_until(zn, 82, 10000, &b), "%s with settings that can be used: %s (want 192.0.2.82)", zn, kc_str(b));
+        }
+    }
+}
+
+/* `karictl reload <zone>` while the database cannot be read: the answer comes on the loader's first stream */
+static bool ku_reload(const char *zone, bool not_read, db_reload_result_t *rr) {
+    kdb_msg_t m;
+    const uint64_t id = db_ingest_reload(false, "default", zone, false);
+    bool got = false;
+    while (id && !got && ch_next(&g_kmain, &m, 5000)) got = m.type == KDB_T_RELOAD_REQ && m.u.reload_req.request_id == id;
+    CHECK_MSG(got, "the loader was not asked to reload %s", zone);
+    if (!got) return false;
+    p_batch_begin(g_ka[0], &g_ke, g_kbid, KDB_BATCH_ZONE, id);
+    kdb_enc_begin(&g_ke, KDB_T_ZONE_FAILED);
+    kdb_enc_u16(&g_ke, 1, 0); kdb_enc_name(&g_ke, 2, zone); kdb_enc_i64(&g_ke, 3, 0); kdb_enc_str(&g_ke, 4, "test: the database is away");
+    if (not_read) kdb_enc_u8(&g_ke, 6, 1);
+    kdb_enc_end(&g_ke);
+    ch_send(g_ka[0], &g_ke);
+    kdb_enc_begin(&g_ke, KDB_T_BATCH_END);
+    kdb_enc_u64(&g_ke, 1, g_kbid++); kdb_enc_u32(&g_ke, 2, 0); kdb_enc_u32(&g_ke, 3, 1); kdb_enc_u32(&g_ke, 4, 0);
+    kdb_enc_end(&g_ke);
+    ch_send(g_ka[0], &g_ke);
+    return kc_reload_result(rr);
+}
+static bool ku_marked(const char *zone) {
+    store_zone_t z;
+    return kc_rec(zone, &z) && (z.flags & STORE_F_REJECTED_NEW);
+}
+
+/* the database cannot be read for a while: no verdict on a zone */
+/* the zones that may be asked for in ms milliseconds after the view was found away: one after 1, 3, 7, 15 ... seconds (pauses of 1, 2, 4, 8 ...), and one more for what the look itself is late */
+static int ku_probes(int64_t ms) {
+    int n = 1;
+    for (int64_t at = 1000, step = 2000; at <= ms; at += step, step *= 2) n++;
+    return n;
+}
+/* the database is away: every request that is open fails, of any zone (one that another case left, too) */
+static void ku_fail_open(void) {
+    for (int i = 0; i < g_nkr; i++)
+        if (!g_kr[i].done) kc_send_failed(&g_kr[i], true);
+}
+/* the next of the n zones that is asked for (more often than n0[] says, which is set anew); -1: none in ms */
+static int ku_next(char (*zn)[32], int n, int *n0, int ms) {
+    const int64_t end = mono_ms() + ms;
+    for (;;) {
+        for (int i = 0; i < n; i++)
+            if (kc_count(zn[i]) > n0[i]) {
+                n0[i] = kc_count(zn[i]);
+                return i;
+            }
+        if (mono_ms() >= end) return -1;
+        kc_poll(20);
+    }
+}
+static void ku_cases(void) {
+    store_zone_t z;
+    if (kc_case("unread", "the loader could not read the database for a body, or for the settings of a secondary: the zone is not marked as refused and is asked for again; one that the database has without an SOA is marked")) {
+        for (int i = 0; i < 2; i++) {
+            const char *zn = i ? "ur2s.test." : "ur1p.test.";
+            const int64_t s = kc_new(zn, 1);
+            CHECK(kc_scan_over(10000));
+            kc_change(zn, s, KDB_CH_UPSERT, i ? KDB_ZK_SECONDARY : KDB_ZK_PRIMARY, 2, false);
+            kc_req_t *r = NULL;
+            for (int t = 0; t < 3; t++) {                                /* (asked for again after 1 and 2 seconds) */
+                r = kc_want(zn, 20000);
+                CHECK_MSG(r != NULL, "%s: not asked for (try %d), %s", zn, t, kc_recstr(zn));
+                if (t < 2) kc_send_failed(r, true);
+            }
+            const int a = kc_ask_cold(zn);
+            CHECK_MSG(a == 81 && !ku_marked(zn), "%s after two reads that failed: %s (want 192.0.2.81), %s", zn, kc_str(a), kc_recstr(zn));
+            if (i) {
+                kc_send_sec(r, s, KC_MASTERS);
+                CHECK(kc_finish(zn, s, 20000));
+                const int n = kc_count(zn);
+                const int64_t so = g_ksid + 1;
+                kc_other("ur2o.test.", "after a secondary whose settings could not be read at first");      /* (the scan goes through the store once more) */
+                CHECK(kc_scan_over(10000));
+                kc_poll(300);
+                CHECK_MSG(kc_count(zn) == n, "%s: its settings have been read and were asked for %d more time(s)", zn, kc_count(zn) - n);
+                kc_change("ur2o.test.", so, KDB_CH_DELETE, 0, 0, false);      /* (the table of the test's database has few places) */
+                /* newer settings of the secondary it is now: no handover says that they have been read */
+                kc_sec(zn, s, 3);
+                r = kc_want(zn, 10000);
+                CHECK(r != NULL);
+                kc_send_failed(r, true);
+                r = kc_want(zn, 20000);
+                CHECK_MSG(r != NULL, "%s: newer settings that could not be read are not asked for again", zn);
+                kc_send_sec(r, s, KC_MASTERS);
+                kc_poll(500);
+                const int n3 = kc_count(zn);
+                const int64_t so3 = g_ksid + 1;
+                kc_other("ur2q.test.", "after newer settings that could not be read at first");
+                CHECK(kc_scan_over(10000));
+                kc_poll(300);
+                CHECK_MSG(kc_count(zn) == n3, "%s: its newer settings have been read and were asked for %d more time(s)", zn, kc_count(zn) - n3);
+                kc_change("ur2q.test.", so3, KDB_CH_DELETE, 0, 0, false);
+            } else {
+                int b;
+                kc_send_pri(r, s, 2);
+                CHECK_MSG(kc_until(zn, 82, 10000, &b), "%s: %s (want 192.0.2.82), %s", zn, kc_str(b), kc_recstr(zn));
+            }
+        }
+        const int64_t s = kc_new("ur3v.test.", 1);
+        kc_pri("ur3v.test.", s, 2);
+        kc_send_failed(kc_want("ur3v.test.", 10000), false);
+        for (int i = 0; i < 2000 && !ku_marked("ur3v.test."); i++) usleep(5000);
+        CHECK_MSG(ku_marked("ur3v.test."), "a zone without an SOA is not marked: %s", kc_recstr("ur3v.test."));
+        CHECK(kc_scan_over(10000));
+        /* the same on the loader's first stream, the answer to a reload of one zone */
+        db_reload_result_t rr;
+        (void)kc_new("ur4r.test.", 1);
+        bool have = ku_reload("ur4r.test.", true, &rr);
+        CHECK_MSG(have && !rr.ok && strstr(rr.text, "away") != NULL && !ku_marked("ur4r.test."), "a reload while the database is away: answered %d, ok %d, '%s', %s", have, rr.ok, rr.text, kc_recstr("ur4r.test."));
+        have = ku_reload("ur4r.test.", false, &rr);
+        CHECK_MSG(have && !rr.ok && ku_marked("ur4r.test."), "a reload of a zone that is refused: answered %d, ok %d, %s (want REJECTED)", have, rr.ok, kc_recstr("ur4r.test."));
+    }
+    if (kc_case("db-away", "the database is away while many zones change: after a few reads that fail the scan waits and tries one zone at a time, with one line of the log; when the database is back all are asked for at once")) {
+        enum { N1 = 10, N2 = 20 };
+        char zn[N1 + N2][32];
+        int64_t s[N1 + N2];
+        log_count("the database of view 'default' cannot be read");
+        for (int i = 0; i < N1 + N2; i++) {
+            snprintf(zn[i], sizeof(zn[i]), "da%02d.test.", i);
+            s[i] = ++g_ksid;
+        }
+        for (int i = 0; i < N1; i++) kc_pri(zn[i], s[i], 1);
+        for (int i = 0; i < N1; i++) kc_send_failed(kc_want(zn[i], 10000), true);
+        for (int i = 0; i < 2000 && atomic_load(&g_log_lines) == 0; i++) usleep(5000);
+        CHECK_MSG(atomic_load(&g_log_lines) == 1, "%d reads in a row failed: %d line(s) that the database cannot be read (want 1)", N1, atomic_load(&g_log_lines));
+        int before = 0, all = 0;
+        for (int i = 0; i < N1; i++) before += kc_count(zn[i]);
+        const int64_t t1 = mono_ms();
+        for (int i = N1; i < N1 + N2; i++) kc_pri(zn[i], s[i], 1);      /* (changes that were read just before it went away) */
+        const int64_t end = mono_ms() + 10000;                           /* (a window) */
+        while (mono_ms() < end) {
+            kc_poll(50);
+            ku_fail_open();
+        }
+        const int may = ku_probes(mono_ms() - t1);
+        int asked = 0, marked = 0;
+        bool on = false;
+        for (int i = N1; i < N1 + N2; i++) asked += kc_count(zn[i]);
+        for (int i = 0; i < N1 + N2; i++) all += kc_count(zn[i]);
+        all -= before;
+        for (int i = 0; i < N1 + N2; i++) marked += ku_marked(zn[i]);
+        (void)db_ingest_fill_scan(&on);
+        printf("    10 s without the database: %d request(s) for the %d zones that changed then, %d line(s) of the log, %d marked, the scan on %d\n", asked, N2, atomic_load(&g_log_lines), marked, on);
+        CHECK_MSG(asked >= 1 && all <= may, "%d request(s) while the database is away, %d of them for the %d zones that changed then (want 1 to %d in all, and one of those: one zone is tried after 1, 2, 4 ... seconds, and the zones that failed before are not asked for at times of their own)",
+                  all, asked, N2, may);
+        CHECK_MSG(atomic_load(&g_log_lines) == 1 && marked == 0 && on, "%d line(s) of the log (want 1), %d zones marked (want 0), the scan on %d (want 1: an unlogged first fill ends with it)", atomic_load(&g_log_lines), marked, on);
+        log_count("the database of view 'default' can be read again");
+        int left = N1 + N2;
+        const int64_t t0 = mono_ms();
+        while (left > 0 && mono_ms() - t0 < 60000) {
+            kc_poll(20);
+            left = 0;
+            for (int i = 0; i < N1 + N2; i++) {
+                kc_req_t *r = kc_open(zn[i]);
+                if (r) kc_send_pri(r, s[i], 1);
+                left += !(kc_rec(zn[i], &z) && z.state == STORE_STATE_STORED);
+            }
+        }
+        printf("    the database is back: every zone stored after %lld ms, %d line(s) of the log\n", (long long)(mono_ms() - t0), atomic_load(&g_log_lines));
+        CHECK_MSG(left == 0 && atomic_load(&g_log_lines) == 1, "%d zones are not stored 60 s after the database is back, %d line(s) that it is (want 1)", left, atomic_load(&g_log_lines));
+        log_count(NULL);
+        CHECK_MSG(kc_scan_over(10000), "the scan did not end");
+        for (int i = 0; i < N1 + N2; i++) kc_change(zn[i], s[i], KDB_CH_DELETE, 0, 0, false);      /* (the table of the test's database has few places) */
+    }
+    if (kc_case("db-one-zone", "a few zones can never be read, and nothing else is asked for: however often that was so, it is not the database; a change of another zone is asked for at once")) {
+        enum { N = 3 };
+        char zn[N][32];
+        int64_t s[N];
+        int fails = 0;
+        log_count("the database of view 'default' cannot be read");
+        for (int i = 0; i < N; i++) {
+            snprintf(zn[i], sizeof(zn[i]), "oz%d.test.", i);
+            s[i] = ++g_ksid;
+            kc_pri(zn[i], s[i], 1);
+        }
+        const int64_t t0 = mono_ms();
+        while (mono_ms() - t0 < 60000 && (fails < 11 || mono_ms() - t0 < 8000)) {      /* (each after 1, 2, 4 ... seconds: 12 in 7 s) */
+            kc_poll(50);
+            for (int i = 0; i < N; i++) {
+                kc_req_t *r = kc_open(zn[i]);
+                if (!r) continue;
+                kc_send_failed(r, true);
+                fails++;
+            }
+        }
+        kc_poll(300);
+        printf("    %d reads of %d zones failed in a row in %lld ms: %d line(s) that the database cannot be read\n", fails, N, (long long)(mono_ms() - t0), atomic_load(&g_log_lines));
+        CHECK_MSG(fails >= 11, "%d reads failed in 60 s (want 11 or more): the case shows nothing", fails);
+        CHECK_MSG(atomic_load(&g_log_lines) == 0, "%d reads of %d zones failed, no other was asked for: %d line(s) that the database cannot be read (want 0)", fails, N, atomic_load(&g_log_lines));
+        const int64_t so = g_ksid + 1;
+        kc_other("ozo.test.", "three zones that cannot be read");
+        for (int i = 0; i < N; i++) {
+            kc_req_t *r = kc_want(zn[i], 20000);
+            CHECK_MSG(r != NULL, "%s is not asked for any more", zn[i]);
+            kc_send_pri(r, s[i], 1);
+        }
+        for (int i = 0; i < N; i++) CHECK_MSG(kw_stored(zn[i], 1, 20000), "%s can be read again and is not stored: %s", zn[i], kc_recstr(zn[i]));
+        log_count(NULL);
+        CHECK(kc_scan_over(10000));
+        for (int i = 0; i < N; i++) kc_change(zn[i], s[i], KDB_CH_DELETE, 0, 0, false);
+        kc_change("ozo.test.", so, KDB_CH_DELETE, 0, 0, false);
+    }
+    if (kc_case("db-away-probe", "the database is away, and the zone that is tried gets no answer, is deleted or changes while it is tried, or the loader is busy: another zone is tried after it, and the view comes back when one is read")) {
+        enum { N = 10, M = 4 };
+        char zn[N + M][32];
+        int64_t s[N + M];
+        int n0[N + M], t[5] = { -1, -1, -1, -1, -1 };
+        bool gone[N + M] = { false };
+        const int64_t was = g_ing_fetch_timeout_ms;
+        log_count("the database of view 'default' cannot be read");
+        for (int i = 0; i < N + M; i++) {
+            snprintf(zn[i], sizeof(zn[i]), "dp%02d.test.", i);
+            s[i] = ++g_ksid;
+        }
+        for (int i = 0; i < N; i++) kc_pri(zn[i], s[i], 1);
+        for (int i = 0; i < N; i++) kc_send_failed(kc_want(zn[i], 10000), true);
+        for (int i = 0; i < 2000 && atomic_load(&g_log_lines) == 0; i++) usleep(5000);
+        CHECK_MSG(atomic_load(&g_log_lines) == 1, "%d reads in a row failed: %d line(s) that the database cannot be read (want 1)", N, atomic_load(&g_log_lines));
+        kc_change(zn[0], s[0], KDB_CH_DELETE, 0, 0, false);              /* (one that waits in the list) */
+        gone[0] = true;
+        g_ing_fetch_timeout_ms = 3000;
+        for (int i = 0; i < N + M; i++) n0[i] = kc_count(zn[i]);
+        const int d0 = n0[0];
+        for (int i = N; i < N + M; i++) kc_pri(zn[i], s[i], 1);          /* (zones for the scan) */
+        const int64_t t0 = mono_ms();
+        t[0] = ku_next(zn, N + M, n0, 20000);                            /* no answer */
+        CHECK_MSG(t[0] >= 0, "no zone was tried in 20 s");
+        t[1] = ku_next(zn, N + M, n0, 30000);                            /* deleted, and no answer */
+        const int64_t t1 = mono_ms();
+        printf("    %s was tried and got no answer; the next one that was tried, after %lld ms: %s\n", t[0] < 0 ? "none" : zn[t[0]], (long long)(t1 - t0), t[1] < 0 ? "none" : zn[t[1]]);
+        CHECK_MSG(t[1] >= 0 && t[1] != t[0], "the zone that got no answer (%s) is tried again and no other is (then %s): the view stays away for as long as that zone cannot be read", t[0] < 0 ? "none" : zn[t[0]], t[1] < 0 ? "none" : zn[t[1]]);
+        if (t[1] >= 0) {
+            kc_change(zn[t[1]], s[t[1]], KDB_CH_DELETE, 0, 0, false);
+            gone[t[1]] = true;
+            t[2] = ku_next(zn, N + M, n0, 40000);                        /* changed, and its read fails */
+            CHECK_MSG(t[2] >= 0 && t[2] != t[1], "%s was deleted while it was tried: no other zone was tried in 40 s (%s)", zn[t[1]], t[2] < 0 ? "none" : zn[t[2]]);
+        }
+        if (t[2] >= 0) {
+            kc_pri(zn[t[2]], s[t[2]], 2);
+            kc_send_failed(kc_open(zn[t[2]]), true);
+            t[3] = ku_next(zn, N + M, n0, 40000);
+            CHECK_MSG(t[3] >= 0, "%s changed while it was tried: no zone was tried in 40 s", zn[t[2]]);
+        }
+        if (t[3] >= 0) {
+            kc_send_busy(kc_open(zn[t[3]]), s[t[3]]);                    /* busy */
+            t[4] = ku_next(zn, N + M, n0, 40000);
+            CHECK_MSG(t[4] >= 0 && t[4] != t[3], "the loader was busy for %s: the next zone that was tried in 40 s is %s (want another one)", zn[t[3]], t[4] < 0 ? "none" : zn[t[4]]);
+        }
+        printf("    tried: %s, %s (deleted), %s (changed), %s (busy), %s in %lld ms\n", t[0] < 0 ? "none" : zn[t[0]], t[1] < 0 ? "none" : zn[t[1]], t[2] < 0 ? "none" : zn[t[2]], t[3] < 0 ? "none" : zn[t[3]],
+               t[4] < 0 ? "none" : zn[t[4]], (long long)(mono_ms() - t0));
+        CHECK_MSG(atomic_load(&g_log_lines) == 1, "%d line(s) that the database cannot be read (want 1)", atomic_load(&g_log_lines));
+        g_ing_fetch_timeout_ms = was;
+        log_count("the database of view 'default' can be read again");
+        int left = N + M;
+        for (const int64_t t2 = mono_ms(); left > 0 && mono_ms() - t2 < 60000;) {      /* the database is back */
+            kc_poll(20);
+            left = 0;
+            for (int i = 0; i < N + M; i++) {
+                if (gone[i]) continue;
+                kc_req_t *r = kc_open(zn[i]);
+                if (r) kc_send_pri(r, s[i], 1);
+                left += !(kc_rec(zn[i], &z) && z.state == STORE_STATE_STORED);
+            }
+        }
+        CHECK_MSG(left == 0 && atomic_load(&g_log_lines) == 1, "%d zones are not stored 60 s after the database is back, %d line(s) that it is (want 1)", left, atomic_load(&g_log_lines));
+        CHECK_MSG(kc_count(zn[0]) == d0, "%s was deleted and was asked for %d more time(s)", zn[0], kc_count(zn[0]) - d0);
+        log_count(NULL);
+        CHECK_MSG(kc_scan_over(10000), "the scan did not end");
+        for (int i = 0; i < N + M; i++)
+            if (!gone[i]) kc_change(zn[i], s[i], KDB_CH_DELETE, 0, 0, false);
+    }
+    if (kc_case("slow-body", "a body takes longer than the time a loader may be silent: it is taken when it comes, and is not asked for a second time, when it begins late and when it comes slowly")) {
+        const int64_t was = g_ing_fetch_timeout_ms;
+        for (int i = 0; i < 2; i++) {
+            const char *zn = i ? "sb2.test." : "sb1.test.";
+            const int64_t s = kc_new(zn, 1);
+            CHECK(kc_scan_over(10000));
+            g_ing_fetch_timeout_ms = 1000;                               /* (4 seconds while the loader says something) */
+            kc_pri(zn, s, 2);
+            kc_req_t *r = kc_want(zn, 10000);
+            CHECK_MSG(r != NULL, "%s: not asked for", zn);
+            if (!r) break;
+            const int n = kc_count(zn);
+            const int64_t t0 = mono_ms();
+            if (i == 0) {
+                while (mono_ms() - t0 < 6000) kc_poll(50);               /* (a window: the loader reads) */
+                db_reload_result_t rr;                                   /* (an operator who asks for the zone is told now, not when the body is here: the loader does nothing else for a reload until it has its answer) */
+                (void)kc_reload_kind(zn, s, 2, KDB_ZK_PRIMARY);
+                const bool have = kc_reload_result(&rr);
+                CHECK_MSG(have && !rr.ok && strstr(rr.text, "still") != NULL, "a reload of %s while its body is late: answered %d, ok %d, '%s'", zn, have, rr.ok, rr.text);
+                r = kc_open(zn);                                         /* (the first request: no other came) */
+                kc_send_pri(r, s, 2);
+            } else {
+                r->done = true;
+                zone_image_t *img = zone_img(zn, 2);
+                zi_zone_msgs(&g_ke, 0, zn, s, 2, img, r->id, NULL, NULL, 0, 2);
+                zone_image_free(img);
+                CHECK(!g_ke.err);
+                const size_t len = g_ke.len, part = len / 14 + 1;
+                for (size_t off = 0; off < len; off += part) {
+                    CHECK(write(g_kf[0], g_ke.buf + off, len - off < part ? len - off : part) > 0);
+                    const int64_t tp = mono_ms();
+                    while (mono_ms() - tp < 500) kc_poll(50);
+                }
+                kdb_enc_reset(&g_ke);
+            }
+            const int64_t t1 = mono_ms() - t0;
+            const bool st = kw_stored(zn, 2, 5000);
+            printf("    %s: the body came %s %lld ms: stored %d, asked for again %d time(s)\n", zn, i ? "slowly, in" : "after", (long long)t1, st, kc_count(zn) - n);
+            CHECK_MSG(st && kc_count(zn) == n, "%s: the body came %s %lld ms: stored %d (want 1), asked for again %d time(s) (want 0): a zone that takes so long is never installed, %s", zn, i ? "slowly, in" : "after",
+                      (long long)t1, st, kc_count(zn) - n, kc_recstr(zn));
+            g_ing_fetch_timeout_ms = was;
+            if (!st) {                                                   /* (for the cases that follow) */
+                kc_send_pri(kc_want(zn, 20000), s, 2);
+                (void)kw_stored(zn, 2, 10000);
+            }
+        }
+        g_ing_fetch_timeout_ms = was;
+    }
+    if (kc_case("late-changed", "the zone changes while its body is late: the newer version is asked for, not waited for, and the old body that comes after it is not taken")) {
+        const int64_t s = kc_new("lc.test.", 1), was = g_ing_fetch_timeout_ms;
+        CHECK(kc_scan_over(10000));
+        db_reload_result_t rr;
+        g_ing_fetch_timeout_ms = 1000;
+        kc_pri("lc.test.", s, 2);
+        kc_req_t *const r1 = kc_want("lc.test.", 10000);
+        CHECK(r1 != NULL);
+        const int64_t t0 = mono_ms();
+        while (mono_ms() - t0 < 2500) kc_poll(50);                       /* (late after one second; nothing that can be read says so) */
+        (void)kc_reload_kind("lc.test.", s, 2, KDB_ZK_PRIMARY);
+        const bool late = kc_reload_result(&rr) && strstr(rr.text, "still") != NULL;
+        CHECK_MSG(late, "the body of lc.test. is not late ('%s'): the case shows nothing", rr.text);
+        g_ing_fetch_timeout_ms = was;
+        const int n = kc_count("lc.test.");
+        (void)kc_reload_kind("lc.test.", s, 3, KDB_ZK_PRIMARY);
+        for (const int64_t t = mono_ms(); mono_ms() - t < 10000 && kc_count("lc.test.") == n;) kc_poll(20);
+        CHECK_MSG(kc_count("lc.test.") == n + 1, "the zone changed while its body was late, and a reload: the newer version was asked for %d time(s) in 10 s (want 1)", kc_count("lc.test.") - n);
+        kc_req_t *const r2 = kc_open("lc.test.");
+        if (r1 && r2 && r2 != r1) {
+            kc_send_pri(r2, s, 3);
+            const bool have = kc_reload_result(&rr);
+            CHECK_MSG(have && rr.ok, "the reload: answered %d, ok %d, '%s'", have, rr.ok, rr.text);
+            CHECK_MSG(kw_stored("lc.test.", 3, 10000), "%s", kc_recstr("lc.test."));
+        } else {
+            (void)kc_reload_result(&rr);
+            CHECK_MSG(false, "the reload was answered '%s'", rr.text);
+        }
+        kc_send_pri(r1, s, 2);                                           /* (the old body, at last) */
+        for (const int64_t t = mono_ms(); mono_ms() - t < 1500;) kc_poll(50);      /* (a window) */
+        CHECK_MSG(kw_stored("lc.test.", 3, 5000) && kc_count("lc.test.") == n + 1, "the old body came last: %s, asked for %d more time(s) (want 0)", kc_recstr("lc.test."), kc_count("lc.test.") - n - 1);
+        CHECK(kc_scan_over(10000));
+        kc_change("lc.test.", s, KDB_CH_DELETE, 0, 0, false);
+    }
+    if (kc_case("late-changes", "the zone changes again and again, faster than its bodies come: never more than two are asked for at a time, and the newest version is the one that is stored")) {
+        const int64_t s = kc_new("lm.test.", 1), was = g_ing_fetch_timeout_ms;
+        CHECK(kc_scan_over(10000));
+        const int n0 = kc_count("lm.test.");
+        g_ing_fetch_timeout_ms = 1500;
+        int out = 0;
+        for (int i = 0; i < 5; i++) {
+            kc_pri("lm.test.", s, (uint64_t)(2 + i));
+            for (const int64_t t = mono_ms(); mono_ms() - t < 1900;) kc_poll(50);
+            out = kc_count("lm.test.") - n0;
+            if (i == 1) CHECK_MSG(out == 2, "the second change, the body of the first is late: %d request(s) (want 2)", out);
+        }
+        CHECK_MSG(out == 2, "5 changes while the bodies are late: %d requests are out (want 2)", out);
+        g_ing_fetch_timeout_ms = was;
+        int most = 0, answered = 0;
+        bool st = false;
+        for (const int64_t t = mono_ms(); !st && mono_ms() - t < 60000;) {
+            kc_poll(50);
+            out = 0;
+            int first = -1;
+            for (int i = 0; i < g_nkr; i++)
+                if (!g_kr[i].done && strcmp(g_kr[i].name, "lm.test.") == 0) {
+                    out++;
+                    if (first < 0) first = i;
+                }
+            if (out > most) most = out;
+            if (first >= 0) {                                            /* (the oldest first: the first two are versions 2 and 3, what is asked for after that is the newest) */
+                kc_send_pri(&g_kr[first], s, answered < 2 ? (uint32_t)(2 + answered) : 6);
+                answered++;
+            }
+            st = kw_stored("lm.test.", 6, 200);
+        }
+        CHECK_MSG(st && most <= 2, "the bodies came: the newest version stored %d, at most %d request(s) out (want 2), %d answered, %s", st, most, answered, kc_recstr("lm.test."));
+        CHECK(kc_scan_over(10000));
+        kc_change("lm.test.", s, KDB_CH_DELETE, 0, 0, false);
+    }
+    if (kc_case("late-failed", "a query's request and the fill's are late, the zone changes, and both fail: the newer version is asked for, and the query waits for that one and is not told that it failed")) {
+        const int64_t s = ++g_ksid, was = g_ing_fetch_timeout_ms;
+        CHECK(kc_scan_over(10000));
+        kc_pri("lf.test.", s, 1);
+        kc_req_t *const r1 = kc_want("lf.test.", 10000);                 /* (the fill's) */
+        CHECK(r1 != NULL && park_fetch_request(0, "default", "lf.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
+        for (const int64_t t = mono_ms(); mono_ms() - t < 10000 && kc_count("lf.test.") < 2;) kc_poll(20);
+        kc_req_t *const r2 = kc_open("lf.test.");
+        CHECK_MSG(r2 != NULL && r2 != r1, "the query's own request was not made: the case shows nothing");
+        g_ing_fetch_timeout_ms = 1000;
+        for (const int64_t t = mono_ms(); mono_ms() - t < 2500;) kc_poll(50);      /* (late) */
+        g_ing_fetch_timeout_ms = was;
+        kc_pri("lf.test.", s, 2);
+        for (const int64_t t = mono_ms(); mono_ms() - t < 1000;) kc_poll(50);      /* (a window) */
+        CHECK_MSG(kc_count("lf.test.") == 2, "two requests are out, and %d more were made", kc_count("lf.test.") - 2);
+        drain_wakes();
+        kc_send_failed(r1, false);                                       /* (refused, as the version of then) */
+        for (const int64_t t = mono_ms(); mono_ms() - t < 10000 && kc_count("lf.test.") < 3;) kc_poll(20);
+        kc_req_t *const r3 = kc_open("lf.test.");
+        CHECK_MSG(kc_count("lf.test.") == 3, "one of two requests for an older version was refused: the newer one is not asked for in 10 s, %s", kc_recstr("lf.test."));
+        park_key_t k;
+        memset(&k, 0, sizeof(k));
+        kc_send_failed(r2, false);
+        const bool told = wake_for("lf.test.", &k, 1500);                /* (a window) */
+        CHECK_MSG(!told, "the late request of the query failed while the newer version is on its way: the query is woken, failed %d", k.failed);
+        if (r3 && r3 != r1 && r3 != r2) {
+            kc_send_pri(r3, s, 2);
+            CHECK_MSG(wake_for("lf.test.", &k, 10000) && !k.failed && kw_stored("lf.test.", 2, 10000), "the newer version came: %s", kc_recstr("lf.test."));
+        }
+        CHECK(kc_scan_over(10000));
+        kc_change("lf.test.", s, KDB_CH_DELETE, 0, 0, false);
+    }
+    if (kc_case("slow-stream", "a body comes slowly, for longer than a database may be silent, and others wait behind it: its database is not away")) {
+        enum { N = 10 };
+        char zn[N][32];
+        int64_t s[N];
+        const int64_t was = g_ing_fetch_timeout_ms;
+        CHECK(kc_scan_over(10000));
+        for (int i = 0; i < N; i++) {
+            snprintf(zn[i], sizeof(zn[i]), "sw%02d.test.", i);
+            s[i] = ++g_ksid;
+            kc_pri(zn[i], s[i], 1);
+        }
+        for (int i = 0; i < N; i++) CHECK_MSG(kc_want(zn[i], 10000) != NULL, "%s was not asked for", zn[i]);
+        log_count("the database of view 'default' cannot be read");
+        kc_req_t *const r = kc_open(zn[0]);
+        int lines = -1;
+        if (r) {
+            r->done = true;
+            zone_image_t *img = zone_img(zn[0], 1);
+            zi_zone_msgs(&g_ke, 0, zn[0], s[0], 1, img, r->id, NULL, NULL, 0, 1);
+            zone_image_free(img);
+            CHECK(!g_ke.err);
+            const size_t len = g_ke.len, part = (len - len / 2) / 18 + 1;
+            g_ing_fetch_timeout_ms = 2000;
+            for (size_t off = 0; off < len;) {                           /* (the first half at once: its ZONE_BEGIN is in it) */
+                const size_t n = off == 0 ? len / 2 : len - off < part ? len - off : part;
+                CHECK(write(g_kf[0], g_ke.buf + off, n) > 0);
+                off += n;
+                for (const int64_t tp = mono_ms(); off < len && mono_ms() - tp < 700;) kc_poll(50);
+            }
+            kdb_enc_reset(&g_ke);
+            lines = atomic_load(&g_log_lines);
+        }
+        CHECK_MSG(lines == 0, "a body came in 12 s (8 s are a silence), %d others wait: %d line(s) that the database cannot be read (want 0)", N - 1, lines);
+        int left = N;
+        for (const int64_t t1 = mono_ms(); left > 0 && mono_ms() - t1 < 60000;) {
+            kc_poll(20);
+            left = 0;
+            for (int i = 0; i < N; i++) {
+                kc_req_t *q = kc_open(zn[i]);
+                if (q) kc_send_pri(q, s[i], 1);
+                left += !(kc_rec(zn[i], &z) && z.state == STORE_STATE_STORED);
+            }
+        }
+        g_ing_fetch_timeout_ms = was;
+        CHECK_MSG(left == 0, "the answers came: %d zones are not stored", left);
+        log_count(NULL);
+        CHECK_MSG(kc_scan_over(10000), "the scan did not end");
+        for (int i = 0; i < N; i++) kc_change(zn[i], s[i], KDB_CH_DELETE, 0, 0, false);
+    }
+    if (kc_case("slow-one", "one zone takes twice as long as a request may wait, and the loader reads nothing else meanwhile: its database is not away")) {
+        enum { N = 12 };
+        char zn[N][32];
+        int64_t s[N];
+        const int64_t was = g_ing_fetch_timeout_ms;
+        CHECK(kc_scan_over(10000));
+        g_ing_fetch_timeout_ms = 3000;                                   /* (a silence is four times that: the window ends well before it, whatever the machine does) */
+        log_count("the database of view 'default' cannot be read");
+        const int64_t t0 = mono_ms();
+        for (int i = 0; i < N; i++) {
+            snprintf(zn[i], sizeof(zn[i]), "so%02d.test.", i);
+            s[i] = ++g_ksid;
+            kc_pri(zn[i], s[i], 1);
+        }
+        for (int i = 0; i < N; i++) CHECK_MSG(kc_want(zn[i], 10000) != NULL, "%s was not asked for", zn[i]);
+        while (mono_ms() - t0 < 6500) kc_poll(50);      /* (a window: the loader reads the first one) */
+        const int lines = atomic_load(&g_log_lines);
+        int again = -N;
+        for (int i = 0; i < N; i++) again += kc_count(zn[i]);
+        CHECK_MSG(lines == 0 && again == 0, "%d requests wait behind one that takes 6 s (3 s are late): %d line(s) that the database cannot be read (want 0), %d request(s) made again (want 0)", N - 1, lines, again);
+        int left = N;
+        for (const int64_t t1 = mono_ms(); left > 0 && mono_ms() - t1 < 60000;) {
+            kc_poll(20);
+            left = 0;
+            for (int i = 0; i < N; i++) {
+                kc_req_t *r = kc_open(zn[i]);
+                if (r) kc_send_pri(r, s[i], 1);
+                left += !(kc_rec(zn[i], &z) && z.state == STORE_STATE_STORED);
+            }
+        }
+        g_ing_fetch_timeout_ms = was;
+        CHECK_MSG(left == 0, "the answers came: %d zones are not stored", left);
+        log_count(NULL);
+        CHECK_MSG(kc_scan_over(10000), "the scan did not end");
+        for (int i = 0; i < N; i++) kc_change(zn[i], s[i], KDB_CH_DELETE, 0, 0, false);
+    }
+    if (kc_case("db-silent", "a database that gives no answer at all is away like one that says so; a loader that is slow and answers is not")) {
+        enum { N = 10 };
+        const int64_t was = g_ing_fetch_timeout_ms;
+        for (int slow = 1; slow >= 0; slow--) {
+            char zn[N][32];
+            int64_t s[N];
+            const int64_t so = kc_new(slow ? "sla.test." : "slb.test.", 1);
+            const char *const other = slow ? "sla.test." : "slb.test.";
+            CHECK(kc_scan_over(10000));
+            log_count("the database of view 'default' cannot be read");
+            for (int i = 0; i < N; i++) {
+                snprintf(zn[i], sizeof(zn[i]), "sl%d%02d.test.", slow, i);
+                s[i] = ++g_ksid;
+                kc_pri(zn[i], s[i], 1);
+            }
+            for (int i = 0; i < N; i++) CHECK_MSG(kc_want(zn[i], 10000) != NULL, "%s was not asked for", zn[i]);
+            g_ing_fetch_timeout_ms = slow ? 2000 : 1000;
+            const int64_t t0 = mono_ms();
+            int answers = 0, lines = 0;
+            int64_t silence = 0, last = t0;
+            while (mono_ms() - t0 < (slow ? 46000 : 10000)) {            /* (slow: a window, longer than the 20 times of a request after which a view is away for a silence of its own: the N requests are out all the time) */
+                if (slow) {
+                    kc_pri(other, so, (uint64_t)(2 + answers));
+                    kc_req_t *r = kc_want(other, 1500);
+                    kc_send_pri(r, so, (uint32_t)(2 + answers));
+                    const int64_t now = mono_ms();
+                    if (now - last > silence) silence = now - last;
+                    last = now;
+                    answers += r != NULL;
+                }
+                kc_poll(300);
+                lines = atomic_load(&g_log_lines);
+                if (!slow && lines > 0) break;
+            }
+            printf("    %s: %d line(s) that the database cannot be read after %lld ms, %d other request(s) answered, the longest time without one %lld ms\n", slow ? "a slow loader" : "no answer at all", lines,
+                   (long long)(mono_ms() - t0), answers, (long long)silence);
+            if (slow) CHECK_MSG(lines == 0 && answers > 5, "a slow loader that answers (%d times, the longest time without %lld ms, 8000 ms are silence): %d line(s) that the database cannot be read (want 0)", answers, (long long)silence, lines);
+            else CHECK_MSG(lines == 1, "%d requests had no answer, and no other either: %d line(s) that the database cannot be read in 10 s (want 1)", N, lines);
+            g_ing_fetch_timeout_ms = was;
+            log_count("the database of view 'default' can be read again");
+            int left = N;
+            for (const int64_t t1 = mono_ms(); left > 0 && mono_ms() - t1 < 60000;) {
+                kc_poll(20);
+                left = 0;
+                for (int i = 0; i < N; i++) {
+                    kc_req_t *r = kc_open(zn[i]);
+                    if (r) kc_send_pri(r, s[i], 1);
+                    left += !(kc_rec(zn[i], &z) && z.state == STORE_STATE_STORED);
+                }
+            }
+            CHECK_MSG(left == 0 && atomic_load(&g_log_lines) == (slow ? 0 : 1), "the answers came: %d zones are not stored, %d line(s) that the database can be read again (want %d)", left, atomic_load(&g_log_lines), slow ? 0 : 1);
+            log_count(NULL);
+            CHECK_MSG(kc_scan_over(10000), "the scan did not end");
+            for (int i = 0; i < N; i++) kc_change(zn[i], s[i], KDB_CH_DELETE, 0, 0, false);
+        }
+    }
+    if (kc_case("limit-late", "a limit was raised, and the loader still has the old one when the zone is asked for again: it is asked for once more when the loader has the new configuration")) {
+        static server_config_t lcfg;
+        const int64_t s = kc_new("ll.test.", 1);
+        lcfg = g_kcfg;
+        lcfg.generation += 100;
+        kc_pri("ll.test.", s, 2);
+        kc_req_t *r = kc_want("ll.test.", 10000);
+        for (int i = 0; i < 2; i++) {                                    /* the old configuration; the new one, which the loader has not read yet */
+            if (i) {
+                atomic_store_explicit(&g_config_db.active, &lcfg, memory_order_release);
+                db_ingest_config_changed();
+                r = kc_want("ll.test.", 10000);
+                CHECK_MSG(r != NULL, "not asked for after a new configuration");
+            }
+            if (!r) break;
+            kc_send_limit(r);
+            for (int k = 0; k < 2000 && !ku_marked("ll.test."); k++) usleep(5000);
+            CHECK(ku_marked("ll.test.") && kc_scan_over(10000));
+        }
+        const int n = kc_count("ll.test.");
+        kc_poll(3000);                                                   /* (a window: it is not asked for at times of its own) */
+        CHECK_MSG(kc_count("ll.test.") == n, "a version over the limit was asked for %d more time(s) with nothing new", kc_count("ll.test.") - n);
+        kdb_msg_t m;
+        kdb_enc_begin(&g_ke, KDB_T_BATCH_BEGIN);                         /* (a loader that takes a new configuration compares its sources and sends a batch, an empty one too) */
+        kdb_enc_u64(&g_ke, 1, g_kbid); kdb_enc_u8(&g_ke, 2, KDB_BATCH_DIFF); kdb_enc_u64(&g_ke, 3, 0); kdb_enc_u64(&g_ke, 5, lcfg.generation);
+        kdb_enc_end(&g_ke);
+        ch_send(g_ka[0], &g_ke);
+        p_batch_end(g_ka[0], &g_ke, g_kbid++, 0, 0);
+        CHECK(p_result(&g_kmain, &m, STORE_IO_WAIT_MS));
+        r = kc_want("ll.test.", 10000);
+        CHECK_MSG(r != NULL, "the loader has the new configuration, and the zone that it refused for the old limit is not asked for in 10 s: %s", kc_recstr("ll.test."));
+        kc_send_pri(r, s, 2);
+        CHECK_MSG(!r || kw_stored("ll.test.", 2, 10000), "%s", kc_recstr("ll.test."));
+        /* a read that began with the old configuration ends when the loader has the new one */
+        static server_config_t lcfg2;
+        lcfg2 = lcfg;
+        lcfg2.generation++;
+        atomic_store_explicit(&g_config_db.active, &lcfg2, memory_order_release);
+        db_ingest_config_changed();
+        kc_pri("ll.test.", s, 3);
+        r = kc_want("ll.test.", 10000);
+        CHECK(r != NULL);
+        kdb_enc_begin(&g_ke, KDB_T_BATCH_BEGIN);
+        kdb_enc_u64(&g_ke, 1, g_kbid); kdb_enc_u8(&g_ke, 2, KDB_BATCH_DIFF); kdb_enc_u64(&g_ke, 3, 0); kdb_enc_u64(&g_ke, 5, lcfg2.generation);
+        kdb_enc_end(&g_ke);
+        ch_send(g_ka[0], &g_ke);
+        p_batch_end(g_ka[0], &g_ke, g_kbid++, 0, 0);
+        CHECK(p_result(&g_kmain, &m, STORE_IO_WAIT_MS));
+        kc_send_limit(r);
+        r = kc_want("ll.test.", 10000);
+        CHECK_MSG(r != NULL, "refused for the old limit by a read that began before the loader had the new configuration: not asked for again in 10 s: %s", kc_recstr("ll.test."));
+        kc_send_pri(r, s, 3);
+        CHECK_MSG(!r || kw_stored("ll.test.", 3, 10000), "%s", kc_recstr("ll.test."));
+        atomic_store_explicit(&g_config_db.active, &g_kcfg, memory_order_release);
+        db_ingest_config_changed();
+        CHECK(kc_scan_over(10000));
+    }
+    if (kc_case("db-away-list", "the database goes away when every wanted zone is on its way and the scan has ended: one zone at a time is tried, no zone is forgotten, not at a change of the configuration either")) {
+        enum { N = 10 };
+        char zn[N + 1][32];
+        int64_t s[N + 1];
+        for (int i = 0; i <= N; i++) {
+            snprintf(zn[i], sizeof(zn[i]), "dl%02d.test.", i);
+            s[i] = ++g_ksid;
+        }
+        for (int i = 0; i < N; i++) kc_pri(zn[i], s[i], 1);
+        for (int i = 0; i < N; i++) CHECK_MSG(kc_want(zn[i], 10000) != NULL, "%s was not asked for", zn[i]);
+        CHECK_MSG(kc_scan_over(10000), "the scan did not end with %d zones on their way: the case shows nothing", N);
+        log_count("the database of view 'default' cannot be read");
+        for (int i = 0; i < N; i++) kc_send_failed(kc_open(zn[i]), true);
+        for (int i = 0; i < 2000 && atomic_load(&g_log_lines) == 0; i++) usleep(5000);
+        CHECK_MSG(atomic_load(&g_log_lines) == 1, "%d reads in a row failed: %d line(s) that the database cannot be read (want 1)", N, atomic_load(&g_log_lines));
+        int before = 0, all = 0;
+        for (int i = 0; i < N; i++) before += kc_count(zn[i]);
+        int64_t t0 = mono_ms();
+        while (mono_ms() - t0 < 8000) {                                  /* (a window) */
+            kc_poll(50);
+            ku_fail_open();
+        }
+        int may = ku_probes(mono_ms() - t0);
+        for (int i = 0; i < N; i++) all += kc_count(zn[i]);
+        all -= before;
+        printf("    8 s without the database, the scan is off: %d request(s) for the %d zones (at most %d)\n", all, N, may);
+        CHECK_MSG(all >= 1 && all <= may, "the scan is off: %d request(s) for %d zones while the database is away (want 1 to %d: one is tried after 1, 2, 4 ... seconds)", all, N, may);
+        /* the scan is on and finds one zone more: the probes are not only its own */
+        kc_pri(zn[N], s[N], 1);
+        before = 0;
+        for (int i = 0; i < N; i++) before += kc_count(zn[i]);
+        all = 0;
+        for (t0 = mono_ms(); mono_ms() - t0 < 60000 && (all < 1 || kc_count(zn[N]) < 1);) {
+            kc_poll(50);
+            ku_fail_open();
+            all = -before;
+            for (int i = 0; i < N; i++) all += kc_count(zn[i]);
+        }
+        printf("    one zone more: after %lld ms it was asked for %d time(s), the others %d time(s)\n", (long long)(mono_ms() - t0), kc_count(zn[N]), all);
+        CHECK_MSG(all >= 1 && kc_count(zn[N]) >= 1, "60 s with a zone that the scan finds: it was asked for %d time(s), the %d that failed before %d time(s) (want both tried)", kc_count(zn[N]), N, all);
+        /* the configuration changes: every zone is asked for once more */
+        db_ingest_config_changed();
+        int open = 0;
+        for (t0 = mono_ms(); mono_ms() - t0 < 20000 && open <= N;) {
+            kc_poll(20);
+            open = 0;
+            for (int i = 0; i <= N; i++) open += kc_open(zn[i]) != NULL;
+        }
+        CHECK_MSG(open == N + 1, "20 s after a change of the configuration %d of %d zones are asked for", open, N + 1);
+        for (int i = 0; i <= N; i++) kc_send_failed(kc_open(zn[i]), true);
+        /* the database is back: the next zone that is tried is read, and the others are asked for at once */
+        int left = N + 1;
+        int64_t first = 0;
+        for (t0 = mono_ms(); left > 0 && mono_ms() - t0 < 60000 && (first == 0 || mono_ms() - first < 20000);) {
+            kc_poll(20);
+            left = 0;
+            for (int i = 0; i <= N; i++) {
+                kc_req_t *r = kc_open(zn[i]);
+                if (r) {
+                    if (first == 0) {
+                        kc_poll(1000);                                   /* (its answer takes a while: the others wait for it meanwhile) */
+                        first = mono_ms();
+                        r = kc_open(zn[i]);
+                    }
+                    kc_send_pri(r, s[i], 1);
+                }
+                left += !(kc_rec(zn[i], &z) && z.state == STORE_STATE_STORED);
+            }
+        }
+        printf("    the database is back: every zone stored %lld ms after the first was read\n", (long long)(mono_ms() - first));
+        CHECK_MSG(left == 0, "%d zones are not stored %lld ms after the first one was read", left, (long long)(first ? mono_ms() - first : -1));
+        log_count(NULL);
+        CHECK_MSG(kc_scan_over(10000), "the scan did not end");
+        for (int i = 0; i <= N; i++) kc_change(zn[i], s[i], KDB_CH_DELETE, 0, 0, false);
+    }
+}
+
+static void kc_cases(void) {
+    store_zone_t z;
+    if (kc_case("copy-looks", "the first version of a primary is stored: a copy of an earlier life as a secondary is looked for only when the store has a copy of a zone at all (the first case: it has none)")) {
+        uint64_t n0 = 0, n1 = 1;
+        char zn[64];
+        for (int i = 0; i < 30 && n0 != n1; i++) {                       /* (until the restore thread has gone through the store once) */
+            if (i > 0) usleep(100000);
+            snprintf(zn, sizeof(zn), "cl%d.test.", i);
+            n0 = atomic_load(&xfr_store_test_stored_looks);
+            (void)kc_new(zn, 1);
+            n1 = atomic_load(&xfr_store_test_stored_looks);
+        }
+        CHECK_MSG(n0 == n1, "a store without any copy is looked at for one at every new primary: %" PRIu64 " looks", n1);
+        const int64_t s = kc_new("clsec.test.", 1);
+        CHECK_MSG(atomic_load(&xfr_store_test_stored_looks) == n1, "looked for a copy again in a store without any");
+        CHECK(kc_become("clsec.test.", s));
+        kc_transfer("clsec.test.", 3);                                   /* (its copy is in the store) */
+        (void)kc_new("cllast.test.", 1);
+        CHECK_MSG(atomic_load(&xfr_store_test_stored_looks) == n1 + 1, "the store has a copy: %" PRIu64 " look(s) for the next primary (want 1)", atomic_load(&xfr_store_test_stored_looks) - n1);
+        for (int i = 0; i < g_nkz;) {                                    /* (the table of the test's database has few places) */
+            if (strncmp(g_kz[i].name, "cl", 2) != 0) { i++; continue; }
+            snprintf(zn, sizeof(zn), "%s", g_kz[i].name);
+            kc_change(zn, g_kz[i].sid, KDB_CH_DELETE, 0, 0, false);
+        }
+    }
+    if (kc_case("cold", "a zone out of memory, and one below another zone of the server, become secondaries; a pass goes by before the new settings come")) {
+        (void)kc_new("kp.test.", 1);
+        CHECK(attach_mem("kp.test.", 5000));                             /* (in memory: a name below it that is no zone gets its NXDOMAIN) */
+        const int64_t s1 = kc_new("cold1.test.", 1), s2 = kc_new("kid.kp.test.", 1);
+        kc_rd_t rd;
+        kc_rd_start(&rd, "cold1.test.", "kid.kp.test.");
+        kc_sec("cold1.test.", s1, 2);
+        kc_sec("kid.kp.test.", s2, 2);
+        CHECK(kc_want("cold1.test.", 10000) && kc_want("kid.kp.test.", 10000));
+        const bool r1 = kc_rec("cold1.test.", &z);
+        CHECK_MSG(r1 && z.state == STORE_STATE_STORED && !(z.flags & STORE_F_NONSTORE) && (z.flags & STORE_F_STALE) && z.stamp_gen == 2, "the change is recorded, the settings are not here: %s",
+                  kc_recstr("cold1.test."));
+        kc_pass();
+        const int a1 = kc_ask_cold("cold1.test."), a2 = kc_ask_cold("kid.kp.test.");
+        printf("    before the settings: cold1 %s, kid.kp %s\n", kc_str(a1), kc_str(a2));
+        CHECK_MSG(a1 == 81, "a zone out of memory, after the change and a pass: %s (want 192.0.2.81), %s", kc_str(a1), kc_recstr("cold1.test."));
+        CHECK_MSG(a2 == 81, "the same below a zone of the server: %s (want 192.0.2.81), %s", kc_str(a2), kc_recstr("kid.kp.test."));
+        if (in_memory("cold1.test.")) CHECK(evict_zone("cold1.test."));    /* (out of memory when the settings come) */
+        if (in_memory("kid.kp.test.")) CHECK(evict_zone("kid.kp.test."));
+        const bool f1 = kc_finish("cold1.test.", s1, 20000), f2 = kc_finish("kid.kp.test.", s2, 20000);
+        const int b1 = kc_ask_after("cold1.test.", 10000), b2 = kc_ask_after("kid.kp.test.", 10000);
+        printf("    secondaries, no transfer yet: cold1 %s, kid.kp %s\n", kc_str(b1), kc_str(b2));
+        CHECK_MSG(f1 && b1 == 81, "a secondary with no transfer yet: done %d, %s (want 192.0.2.81), %s", f1, kc_str(b1), kc_recstr("cold1.test."));
+        CHECK_MSG(f2 && b2 == 81, "the same below a zone of the server: done %d, %s (want 192.0.2.81), %s", f2, kc_str(b2), kc_recstr("kid.kp.test."));
+        kc_rd_stop(&rd);
+        printf("    the queries all the time: %llu answered, %llu not answered (out of memory), %llu wrong\n", (unsigned long long)atomic_load(&rd.ok), (unsigned long long)atomic_load(&rd.dropped),
+               (unsigned long long)atomic_load(&rd.bad));
+        CHECK_MSG(atomic_load(&rd.bad) == 0, "%llu answers that are no data during the change, the first: %s", (unsigned long long)atomic_load(&rd.bad), kc_str(atomic_load(&rd.first_bad)));
+        zone_db_entry_t *e = dbreg_pin_entry("default", "cold1.test.");
+        const zone_x_t *x = e ? zone_x(e) : NULL;
+        CHECK_MSG(e && e->is_secondary && atomic_load(&e->serial) == 1 && atomic_load(&e->refresh_now) && !atomic_load(&e->is_transferring) && x && atomic_load(&x->xfr_take_any_serial) &&
+                  atomic_load(&x->xfr_axfr_once),
+                  "the secondary: serial %u, refresh now %d, a transfer held %d, any serial %d, AXFR once %d", e ? (unsigned)atomic_load(&e->serial) : 0u, e && atomic_load(&e->refresh_now),
+                  e && atomic_load(&e->is_transferring), x && atomic_load(&x->xfr_take_any_serial), x && atomic_load(&x->xfr_axfr_once));
+        if (e) xfr_entry_release(e);
+        CHECK_MSG(kc_rec("cold1.test.", &z) && z.state == STORE_STATE_KNOWN && z.stamp_gen == 2 && kc_copy_serial("cold1.test.") == 1, "the record after the change: %s, the stored copy's serial %u",
+                  kc_recstr("cold1.test."), (unsigned)kc_copy_serial("cold1.test."));
+        const int n1 = kc_count("cold1.test.");
+        kc_poll(700);                                                    /* (a window: the change is over, the zone is not asked for again) */
+        CHECK_MSG(kc_count("cold1.test.") == n1, "asked for %d more time(s) after the change was over", kc_count("cold1.test.") - n1);
+    }
+    if (kc_case("evicted", "in memory when the change comes, taken out of memory before the settings")) {
+        const int64_t s = kc_new("ev.test.", 1);
+        CHECK(attach_mem("ev.test.", 5000) && kc_ask("ev.test.") == 81);
+        kc_sec("ev.test.", s, 2);
+        CHECK(kc_want("ev.test.", 10000) != NULL);
+        const int a0 = kc_ask("ev.test.");
+        const bool ev = evict_zone("ev.test.");
+        const int a1 = kc_ask_cold("ev.test.");
+        printf("    before the settings: in memory %s; taken out %d, then %s\n", kc_str(a0), ev, kc_str(a1));
+        CHECK_MSG(a0 == 81 && ev && a1 == 81, "in memory %s, taken out %d, then %s (want 192.0.2.81), %s", kc_str(a0), ev, kc_str(a1), kc_recstr("ev.test."));
+        if (in_memory("ev.test.")) CHECK(evict_zone("ev.test."));
+        const bool f = kc_finish("ev.test.", s, 20000);
+        const int b = kc_ask_after("ev.test.", 10000);
+        CHECK_MSG(f && b == 81, "after the change: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("ev.test."));
+    }
+    if (kc_case("refused", "the settings of the secondary are refused (no masters): the zone goes on as the primary it was, and a later version with masters is taken")) {
+        const int64_t s = kc_new("rej.test.", 1);
+        kc_sec("rej.test.", s, 2);
+        kc_send_sec(kc_want("rej.test.", 10000), s, NULL);
+        const int n = kc_count("rej.test.");
+        kc_other("rejo.test.", "while a zone with refused settings waits");
+        /* nothing polls: the scan of the store ends, and the zone is not asked for again by itself */
+        bool on = true;
+        const int64_t t0 = mono_ms();
+        while (mono_ms() - t0 < 3000 && (db_ingest_fill_scan(&on), on)) kc_poll(20);
+        const int64_t te = mono_ms() + 6000;
+        while (mono_ms() < te) kc_poll(50);                              /* (a window: longer than the pause of a failed round) */
+        const int a = kc_ask_cold("rej.test."), k = kc_secondary("rej.test.");
+        printf("    refused: %s, entry %d, %s, asked for again %d time(s), the scan of the store on %d\n", kc_str(a), k, kc_recstr("rej.test."), kc_count("rej.test.") - n, on);
+        CHECK_MSG(a == 81 && k == 0 && kc_rec("rej.test.", &z) && z.state == STORE_STATE_STORED, "refused settings: %s (want 192.0.2.81), entry %d (want 0), %s", kc_str(a), k, kc_recstr("rej.test."));
+        CHECK_MSG(!on && kc_count("rej.test.") == n, "refused settings are polled: asked for again %d time(s) in 6 s, the scan of the store on %d", kc_count("rej.test.") - n, on);
+        /* asked for again when the configuration changed (a key may be defined now), and by a reload of the zone, which says why it is refused */
+        db_ingest_config_changed();
+        kc_req_t *r2 = kc_want("rej.test.", 10000);
+        CHECK_MSG(r2 != NULL, "a new configuration: the settings were not asked for again");
+        kc_send_sec(r2, s, NULL);
+        kc_poll(200);
+        db_reload_result_t rr;
+        kc_send_sec(kc_reload("rej.test.", s, 2), s, NULL);
+        const bool have = kc_reload_result(&rr);
+        CHECK_MSG(have && !rr.ok && kc_ask_cold("rej.test.") == 81, "a reload of the refused zone: answered %d, ok %d, '%s'", have, rr.ok, rr.text);
+        kc_sec("rej.test.", s, 3);
+        const bool f = kc_finish("rej.test.", s, 20000);
+        const int b = kc_ask_after("rej.test.", 10000);
+        CHECK_MSG(f && b == 81, "the next version: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("rej.test."));
+    }
+    if (kc_case("reload-refused", "a version that was refused, with the stamp that it has: `karictl reload <zone>` reads it again and says why, whoever refused it")) {
+        static const struct { const char *zone, *what, *why; int how; bool sec, was_sec; } c[6] = {
+            { "rr1.test.", "a primary that the loader refuses for what it is", "no SOA", 0, false, false }, { "rr2.test.", "a primary over a limit of the loader", "max-zone-records", 1, false, false },
+            { "rr3.test.", "a primary that the Backend refuses", "", 2, false, false }, { "rr4.test.", "a primary that becomes a secondary, without masters", "", 3, true, false },
+            { "rr5.test.", "a secondary, without masters", "", 3, true, true }, { "rr7.test.", "a secondary that the loader refuses", "no SOA", 0, true, true } };
+        for (int i = 0; i < 6; i++) {
+            const char *const zn = c[i].zone;
+            const int kind = c[i].sec ? KDB_ZK_SECONDARY : KDB_ZK_PRIMARY;
+            const int64_t s = kc_new(zn, 1);
+            if (c[i].was_sec) CHECK(kc_become(zn, s));
+            kc_change(zn, s, KDB_CH_UPSERT, kind, 3, false);
+            db_reload_result_t rr;
+            for (int k = 0; k < 2; k++) {                                /* 0: it is refused; 1: the reload, and it is refused again */
+                kc_req_t *const r = k ? kc_reload_kind(zn, s, 3, kind) : kc_want(zn, 10000);
+                CHECK_MSG(r != NULL, "%s (%s): %s", zn, c[i].what, k ? "the reload does not read it" : "not asked for");
+                if (c[i].how == 0) kc_send_failed(r, false);
+                else if (c[i].how == 1) kc_send_limit(r);
+                else if (c[i].how == 2) kc_send_pri_bad(r, s, 2);
+                else kc_send_sec(r, s, NULL);
+                if (k == 0) {
+                    /* (what the loader refuses is marked in the record; what the Backend refuses is held without a mark, for that the loop is a window) */
+                    for (int w = 0; w < 400 && !(kc_rec(zn, &z) && (z.flags & STORE_F_REJECTED_NEW)); w++) kc_poll(5);
+                    if (c[i].how < 2) CHECK_MSG(z.flags & STORE_F_REJECTED_NEW, "%s (%s): not marked as refused: the case shows nothing, %s", zn, c[i].what, kc_recstr(zn));
+                }
+            }
+            bool have = kc_reload_result(&rr);
+            printf("    %s: '%s'\n", c[i].what, rr.text);
+            CHECK_MSG(have && !rr.ok && strstr(rr.text, "unchanged") == NULL && strstr(rr.text, c[i].why) != NULL, "%s (%s), refused, a reload: answered %d, ok %d, '%s' (want the reason)", zn, c[i].what, have, rr.ok, rr.text);
+            /* ... and when what was wrong is no more (a limit, a key: the stamp is the same) */
+            kc_req_t *const r = kc_reload_kind(zn, s, 3, kind);
+            if (c[i].sec) kc_send_sec(r, s, KC_MASTERS);
+            else kc_send_pri(r, s, 2);
+            have = kc_reload_result(&rr);
+            CHECK_MSG(r != NULL && have && rr.ok && strstr(rr.text, "unchanged") == NULL, "%s (%s), a reload that reads a good one: answered %d, ok %d, '%s'", zn, c[i].what, have, rr.ok, rr.text);
+            if (!c[i].sec) CHECK_MSG(kw_stored(zn, 2, 10000), "%s: %s", zn, kc_recstr(zn));
+            CHECK_MSG(kc_rec(zn, &z) && !(z.flags & STORE_F_REJECTED_NEW), "%s (%s) was read and is good: still marked as refused, %s", zn, c[i].what, kc_recstr(zn));
+        }
+        CHECK(kc_scan_over(10000));
+        /* a version that is not refused and has the stamp of the record is not read again */
+        db_reload_result_t rr;
+        const int64_t s = kc_new("rr6.test.", 1);
+        const int n6 = kc_count("rr6.test.");
+        const uint64_t id = db_ingest_reload(false, "default", "rr6.test.", false);
+        kdb_msg_t m;
+        bool got = false;
+        while (id && !got && ch_next(&g_kmain, &m, 5000)) got = m.type == KDB_T_RELOAD_REQ && m.u.reload_req.request_id == id;
+        g_kreq = id;
+        g_kforce = true;
+        kc_pri("rr6.test.", s, 1);
+        g_kforce = false;
+        g_kreq = 0;
+        const bool have = kc_reload_result(&rr);
+        kc_poll(300);
+        CHECK_MSG(got && have && rr.ok && strstr(rr.text, "unchanged") != NULL && kc_count("rr6.test.") == n6, "a reload of a zone that did not change: answered %d, ok %d, '%s', asked for %d time(s) (want 0)", have, rr.ok, rr.text,
+                  kc_count("rr6.test.") - n6);
+        /* the root zone has no record in the store that says that it was refused */
+        const int64_t sr = ++g_ksid;
+        kc_change(".", sr, KDB_CH_UPSERT, KDB_ZK_PRIMARY, 1, false);
+        kc_send_failed(kc_want(".", 10000), false);
+        CHECK(kc_scan_over(10000));
+        kc_poll(500);                                                    /* (a window: the answer is taken; nothing that can be read says so) */
+        kc_req_t *const r0 = kc_reload_kind(".", sr, 1, KDB_ZK_PRIMARY);
+        CHECK_MSG(r0 != NULL, "the root zone, refused: the reload does not read it");
+        kc_send_failed(r0, false);
+        const bool have0 = kc_reload_result(&rr);
+        CHECK_MSG(have0 && !rr.ok && strstr(rr.text, "no SOA") != NULL, "the root zone, refused, a reload: answered %d, ok %d, '%s' (want the reason)", have0, rr.ok, rr.text);
+        kc_change(".", sr, KDB_CH_DELETE, 0, 0, false);
+        for (int i = 0; i < g_nkz;) {                                    /* (the table of the test's database has few places) */
+            char zn[64];
+            if (strncmp(g_kz[i].name, "rr", 2) != 0) { i++; continue; }
+            snprintf(zn, sizeof(zn), "%s", g_kz[i].name);
+            kc_change(zn, g_kz[i].sid, KDB_CH_DELETE, 0, 0, false);
+        }
+    }
+    if (kc_case("refused-old", "settings that are refused for a version the database has changed again: the newer one is not marked refused")) {
+        const int64_t s = kc_new("ro.test.", 1);
+        kc_sec("ro.test.", s, 2);
+        kc_req_t *r = kc_want("ro.test.", 10000);
+        kc_sec("ro.test.", s, 3);
+        kc_send_sec(r, s, NULL);
+        const bool f = kc_finish("ro.test.", s, 20000);
+        const int b = kc_ask_after("ro.test.", 10000);
+        CHECK_MSG(f && b == 81, "the newer version: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("ro.test."));
+    }
+    if (kc_case("forced", "a reload of the zone while it waits for the settings, with the stamp it has: it goes on answering, and the change is made")) {
+        const int64_t s = kc_new("fo.test.", 1);
+        kc_sec("fo.test.", s, 2);
+        CHECK(kc_want("fo.test.", 10000) != NULL);
+        g_kforce = true;
+        kc_sec("fo.test.", s, 2);
+        g_kforce = false;
+        const int a = kc_ask_cold("fo.test.");
+        const bool f = kc_finish("fo.test.", s, 20000);
+        const int b = kc_ask_after("fo.test.", 10000);
+        CHECK_MSG(a == 81 && f && b == 81, "before the settings %s, done %d, after %s (want 192.0.2.81), %s", kc_str(a), f, kc_str(b), kc_recstr("fo.test."));
+    }
+    if (kc_case("reload", "the change comes with `karictl reload <zone>`: its answer waits for the settings; late settings (changed back, deleted meanwhile) make no secondary")) {
+        db_reload_result_t rr;
+        kdb_msg_t m;
+        const int64_t s = kc_new("rl.test.", 1);
+        kc_req_t *r = kc_reload("rl.test.", s, 2);
+        const int a = kc_ask_cold("rl.test.");
+        CHECK_MSG(r && a == 81 && !p_result(&g_kmain, &m, 300), "while the reload waits: asked for %d, %s (want 192.0.2.81)", r != NULL, kc_str(a));
+        kc_send_sec(r, s, KC_MASTERS);
+        bool have = kc_reload_result(&rr);
+        CHECK_MSG(have && rr.ok && strstr(rr.text, "applied") != NULL, "the reload: answered %d, ok %d, '%s'", have, rr.ok, rr.text);
+        const bool f = kc_finish("rl.test.", s, 20000);
+        const int b = kc_ask_after("rl.test.", 10000);
+        CHECK_MSG(f && b == 81, "after the reload: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("rl.test."));
+        /* refused: karictl says why, and the zone is the primary it was */
+        const int64_t sr = kc_new("rlr.test.", 1);
+        kc_send_sec(kc_reload("rlr.test.", sr, 2), sr, NULL);
+        have = kc_reload_result(&rr);
+        const int ar = kc_ask_cold("rlr.test.");
+        CHECK_MSG(have && !rr.ok && ar == 81 && kc_secondary("rlr.test.") == 0, "a reload with refused settings: answered %d, ok %d, '%s', %s (want 192.0.2.81), entry %d (want 0)", have, rr.ok, rr.text, kc_str(ar),
+                  kc_secondary("rlr.test."));
+        /* (refused settings are not polled: the operator reloads the zone once they are right) */
+        kc_send_sec(kc_reload("rlr.test.", sr, 2), sr, KC_MASTERS);
+        have = kc_reload_result(&rr);
+        CHECK_MSG(have && rr.ok, "the reload after the settings were put right: answered %d, ok %d, '%s'", have, rr.ok, rr.text);
+        CHECK(kc_finish("rlr.test.", sr, 20000));
+        /* changed back: recorded by another thread (the reconcile thread, a lookup's answer) while the reload waits */
+        const int64_t sb = kc_new("rlb.test.", 1);
+        r = kc_reload("rlb.test.", sb, 2);
+        CHECK(kc_move("rlb.test.", sb, KDB_ZK_PRIMARY, 3) > 0);
+        for (int i = 0; i < g_nkz; i++)
+            if (strcmp(g_kz[i].name, "rlb.test.") == 0) { g_kz[i].kind = KDB_ZK_PRIMARY; g_kz[i].gen = 3; g_kz[i].time = 30; }
+        kc_send_sec(r, sb, KC_MASTERS);
+        have = kc_reload_result(&rr);
+        const int ab = kc_ask_cold("rlb.test."), kb = kc_secondary("rlb.test.");
+        CHECK_MSG(have && ab == 81 && kb != 1, "changed back during the reload: answered %d '%s', %s (want 192.0.2.81), entry %d (1: the late settings made it a secondary), %s", have, rr.text, kc_str(ab), kb,
+                  kc_recstr("rlb.test."));
+        kc_send_pri(kc_want("rlb.test.", 20000), sb, 2);
+        CHECK_MSG(wait_rec(db_store_handle(), "rlb.test", STORE_STATE_STORED, 2, 3, false, 10000), "the primary's next version: %s", kc_recstr("rlb.test."));
+        /* deleted */
+        const int64_t sd = kc_new("rld.test.", 1);
+        r = kc_reload("rld.test.", sd, 2);
+        CHECK(db_recon_delete("default", sd, "rld.test.") > 0);
+        for (int i = 0; i < g_nkz; i++)
+            if (strcmp(g_kz[i].name, "rld.test.") == 0) { g_kz[i] = g_kz[--g_nkz]; break; }
+        kc_send_sec(r, sd, KC_MASTERS);
+        have = kc_reload_result(&rr);                                    /* (the settings have been looked at when it comes) */
+        CHECK_MSG(have && kc_secondary("rld.test.") == -1 && !kc_rec("rld.test.", &z), "deleted during the reload: answered %d '%s', entry %d (want -1), %s", have, rr.text, kc_secondary("rld.test."), kc_recstr("rld.test."));
+    }
+    if (kc_case("back", "the type is changed back before the settings come: the late settings do nothing, the zone stays a primary")) {
+        const int64_t s = kc_new("back.test.", 1);
+        kc_sec("back.test.", s, 2);
+        kc_req_t *r = kc_want("back.test.", 10000);
+        kc_pri("back.test.", s, 3);
+        kc_send_sec(r, s, KC_MASTERS);
+        kc_req_t *r2 = kc_want("back.test.", 20000);                     /* (asked for again: what came was not for this version) */
+        const int a = kc_ask_cold("back.test."), k = kc_secondary("back.test.");
+        printf("    the late settings came: %s, entry %d, asked for again %d\n", kc_str(a), k, r2 != NULL);
+        CHECK_MSG(r2 && k != 1 && a == 81, "the late settings: %s (want 192.0.2.81), entry %d (1: they made it a secondary), asked for again %d, %s", kc_str(a), k, r2 != NULL, kc_recstr("back.test."));
+        kc_send_pri(r2, s, 2);
+        CHECK_MSG(wait_rec(db_store_handle(), "back.test", STORE_STATE_STORED, 2, 3, false, 10000), "the primary's next version: %s", kc_recstr("back.test."));
+        const int b = kc_ask_cold("back.test.");
+        CHECK_MSG(b == 82 && kc_secondary("back.test.") == 0, "a primary again: %s (want 192.0.2.82), entry %d", kc_str(b), kc_secondary("back.test."));
+    }
+    if (kc_case("deleted", "the zone is deleted before the settings come: it does not come back")) {
+        const int64_t s = kc_new("del.test.", 1);
+        kc_sec("del.test.", s, 2);
+        kc_req_t *r = kc_want("del.test.", 10000);
+        kc_change("del.test.", s, KDB_CH_DELETE, 0, 0, false);
+        kc_send_sec(r, s, KC_MASTERS);
+        int k = -1;
+        bool rec = false;
+        for (int i = 0; i < 60 && k == -1 && !rec; i++) {                /* (a window: it must not come) */
+            usleep(10000);
+            k = kc_secondary("del.test.");
+            rec = kc_rec("del.test.", &z);
+        }
+        CHECK_MSG(k == -1 && !rec, "a deleted zone came back: entry %d, %s", k, kc_recstr("del.test."));
+    }
+    if (kc_case("held", "the signed version of the zone is held for the signer when the zone becomes a secondary")) {
+        const int64_t s = kc_new("held.test.", 1);
+        kc_change("held.test.", s, KDB_CH_UPSERT, KDB_ZK_PRIMARY, 2, true);
+        CHECK_MSG(kc_rec("held.test.", &z) && (z.flags & STORE_F_SIGNER_HELD), "%s", kc_recstr("held.test."));
+        kc_sec("held.test.", s, 3);
+        CHECK(kc_want("held.test.", 10000) != NULL);
+        const int a = kc_ask_cold("held.test.");
+        CHECK_MSG(a == 81 && kc_rec("held.test.", &z) && !(z.flags & STORE_F_SIGNER_HELD), "before the settings: %s (want 192.0.2.81), %s", kc_str(a), kc_recstr("held.test."));
+        const bool f = kc_finish("held.test.", s, 20000);
+        const int b = kc_ask_after("held.test.", 10000);
+        CHECK_MSG(f && b == 81, "after the change: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("held.test."));
+    }
+    if (kc_case("memory", "no memory to bring the zone in for the change: it stays a primary and the change is made later")) {
+        extern _Atomic bool db_store_test_validate_oom;
+        const int64_t s = kc_new("oom.test.", 1);
+        kc_sec("oom.test.", s, 2);
+        kc_req_t *r = kc_want("oom.test.", 10000);
+        const int n = kc_count("oom.test.");
+        atomic_store(&db_store_test_validate_oom, true);
+        kc_send_sec(r, s, KC_MASTERS);
+        int k = -1;
+        for (int i = 0; i < 100 && k != 1; i++) {                        /* (a window of a second: the zone must not become a secondary without its data) */
+            usleep(10000);
+            k = kc_secondary("oom.test.");
+        }
+        atomic_store(&db_store_test_validate_oom, false);
+        kc_other("oomo.test.", "while a zone without memory waits");
+        const int a = kc_ask_cold("oom.test.");
+        printf("    without memory: entry %d, then %s, %s\n", k, kc_str(a), kc_recstr("oom.test."));
+        CHECK_MSG(k != 1 && a == 81 && kc_rec("oom.test.", &z) && z.state == STORE_STATE_STORED && !(z.flags & STORE_F_REJECTED_NEW), "no memory for the attach: entry %d (1: a secondary without data), %s (want 192.0.2.81), %s",
+                  k, kc_str(a), kc_recstr("oom.test."));
+        const bool f = kc_finish("oom.test.", s, 30000);
+        const int b = kc_ask_after("oom.test.", 10000);
+        CHECK_MSG(f && b == 81 && kc_count("oom.test.") > n, "the change made later: done %d, %s (want 192.0.2.81), asked for again %d time(s), %s", f, kc_str(b), kc_count("oom.test.") - n,
+                  kc_recstr("oom.test."));
+    }
+    if (kc_case("unreadable", "the image of the primary cannot be brought in: for good (its settings text is missing, a read error that lasts), or for lack of memory")) {
+        static const struct { const char *zone; int cause; } c[3] = { { "ur1.test.", STORE_ATT_ERR_OTHER }, { "ur2.test.", STORE_ATT_ERR_IO }, { "ur3.test.", STORE_ATT_ERR_MEMORY } };
+        for (int i = 0; i < 3; i++) {
+            const int64_t s = kc_new(c[i].zone, 1);
+            kc_sec(c[i].zone, s, 2);
+            kc_req_t *r = kc_want(c[i].zone, 10000);
+            atomic_store(&db_store_test_attach_calls, 0);
+            atomic_store(&db_store_test_attach_cause, c[i].cause);
+            kc_send_sec(r, s, KC_MASTERS);
+            if (i < 2) {
+                const bool f = kc_finish(c[i].zone, s, 20000);
+                const int calls = atomic_load(&db_store_test_attach_calls);
+                atomic_store(&db_store_test_attach_cause, 0);
+                CHECK_MSG(f, "%s: an image that cannot be used keeps the zone a primary without data (%d attaches), %s", c[i].zone, calls, kc_recstr(c[i].zone));
+                if (kc_secondary(c[i].zone) == 1) kc_transfer(c[i].zone, 3);
+                const int b = kc_ask_after(c[i].zone, 10000);
+                CHECK_MSG(b == 83, "%s after the first transfer: %s (want 192.0.2.83)", c[i].zone, kc_str(b));
+            } else {
+                for (int t = 0; t < 1000 && atomic_load(&db_store_test_attach_calls) == 0; t++) usleep(5000);
+                usleep(200000);                                          /* (a window: ten tries two milliseconds apart are over) */
+                const int calls = atomic_load(&db_store_test_attach_calls);
+                atomic_store(&db_store_test_attach_cause, 0);
+                const int a = kc_ask_cold(c[i].zone);
+                CHECK_MSG(calls == 1 && a == 81 && kc_secondary(c[i].zone) == 0, "%s: no memory: tried %d times for one answer of the loader (want 1), %s (want 192.0.2.81)", c[i].zone, calls, kc_str(a));
+                CHECK(kc_finish(c[i].zone, s, 30000));
+            }
+        }
+    }
+    if (kc_case("nomem", "the commit of the secondary has no memory: it stays a primary and the change is made later")) {
+        const int64_t s = kc_new("nm.test.", 1);
+        kc_sec("nm.test.", s, 2);
+        kc_req_t *r = kc_want("nm.test.", 10000);
+        atomic_store(&g_kch_calls, 0);
+        atomic_store(&g_kch_left, 1);
+        atomic_store(&g_kch_mode, KCH_NOMEM);
+        atomic_store(&db_ingest_test_handover_hook, kc_hook);
+        kc_send_sec(r, s, KC_MASTERS);
+        for (int i = 0; i < 2000 && (atomic_load(&g_kch_calls) < 1 || atomic_load(&dbreg_test_commit_nomem) > 0); i++) usleep(5000);
+        const int a = kc_ask_cold("nm.test."), k = kc_secondary("nm.test.");
+        CHECK_MSG(atomic_load(&g_kch_calls) == 1 && atomic_load(&dbreg_test_commit_nomem) == 0 && a == 81 && k == 0, "no memory for the commit: reached %d, %s (want 192.0.2.81), entry %d (want 0), %s",
+                  atomic_load(&g_kch_calls), kc_str(a), k, kc_recstr("nm.test."));
+        const bool f = kc_finish("nm.test.", s, 30000);
+        const int b = kc_ask_after("nm.test.", 10000);
+        atomic_store(&g_kch_mode, KCH_NONE);
+        atomic_store(&db_ingest_test_handover_hook, NULL);
+        CHECK_MSG(f && b == 81, "the change made later: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("nm.test."));
+    }
+    if (kc_case("busy", "the primary is changed after every copy (UPDATEs) for longer than the tries of one settings message: it stays a primary and the change is made later")) {
+        const int64_t s = kc_new("busy.test.", 1);
+        CHECK(attach_mem("busy.test.", 5000));
+        kc_sec("busy.test.", s, 2);
+        kc_req_t *r = kc_want("busy.test.", 10000);
+        atomic_store(&g_kch_calls, 0);
+        atomic_store(&g_kch_left, 55);                                   /* (a settings message is tried 50 times: HANDOVER_TRIES) */
+        atomic_store(&g_kch_mode, KCH_BUSY);
+        atomic_store(&db_ingest_test_handover_hook, kc_hook);
+        kc_send_sec(r, s, KC_MASTERS);
+        for (int i = 0; i < 2000 && atomic_load(&g_kch_calls) < 50; i++) usleep(5000);
+        usleep(100000);
+        const int calls = atomic_load(&g_kch_calls), k = kc_secondary("busy.test."), a = kc_ask("busy.test.");
+        printf("    copied %d times, entry %d, %s\n", calls, k, kc_str(a));
+        CHECK_MSG(calls == 50 && k == 0 && a == 81, "a busy primary: copied %d times (want 50), entry %d (want 0), %s (want 192.0.2.81), %s", calls, k, kc_str(a), kc_recstr("busy.test."));
+        const bool f = kc_finish("busy.test.", s, 30000);
+        const int b = kc_ask_after("busy.test.", 10000);
+        atomic_store(&g_kch_mode, KCH_NONE);
+        atomic_store(&db_ingest_test_handover_hook, NULL);
+        CHECK_MSG(f && b == 81, "the change made later: done %d, %s (want 192.0.2.81), copied %d times, %s", f, kc_str(b), atomic_load(&g_kch_calls), kc_recstr("busy.test."));
+    }
+    if (kc_case("busy-big", "the same with a zone whose copy takes a while: the ingest thread does not copy it for longer than a second or two at once")) {
+        const int64_t s = kc_new("bbig.test.", 1);
+        CHECK(attach_mem("bbig.test.", 5000));
+        kc_sec("bbig.test.", s, 2);
+        kc_req_t *r = kc_want("bbig.test.", 10000);
+        const int n = kc_count("bbig.test.");
+        atomic_store(&g_kch_calls, 0);
+        atomic_store(&g_kch_left, 49);
+        atomic_store(&g_kch_ms, 200);
+        atomic_store(&g_kch_mode, KCH_BUSY);
+        atomic_store(&db_ingest_test_handover_hook, kc_hook);
+        kc_send_sec(r, s, KC_MASTERS);
+        kc_req_t *r2 = kc_want("bbig.test.", 30000);
+        const int calls = atomic_load(&g_kch_calls);
+        atomic_store(&g_kch_ms, 0);
+        printf("    copied %d times of 200 ms, then asked for again %d\n", calls, r2 != NULL);
+        CHECK_MSG(r2 && calls >= 1 && calls <= 7, "copied %d times of 200 ms in one go (want 1 to 7: a second, and the last), asked for again %d time(s)", calls, kc_count("bbig.test.") - n);
+        atomic_store(&g_kch_mode, KCH_NONE);
+        atomic_store(&db_ingest_test_handover_hook, NULL);
+        CHECK_MSG(kc_finish("bbig.test.", s, 30000), "the change was not made later: %s", kc_recstr("bbig.test."));
+    }
+    if (kc_case("moved", "the type is changed back between the copy of the data and the commit: no secondary is made")) {
+        const int64_t s = kc_new("mv.test.", 1);
+        CHECK(attach_mem("mv.test.", 5000));
+        kc_sec("mv.test.", s, 2);
+        kc_req_t *r = kc_want("mv.test.", 10000);
+        g_kch_zone = "mv.test.";
+        g_kch_sid = s;
+        atomic_store(&g_kch_calls, 0);
+        atomic_store(&g_kch_left, 1);
+        atomic_store(&g_kch_mode, KCH_MOVE);
+        atomic_store(&db_ingest_test_handover_hook, kc_hook);
+        kc_send_sec(r, s, KC_MASTERS);
+        kc_req_t *r2 = kc_want("mv.test.", 20000);
+        atomic_store(&g_kch_mode, KCH_NONE);
+        atomic_store(&db_ingest_test_handover_hook, NULL);
+        const int k = kc_secondary("mv.test."), a = kc_ask_cold("mv.test.");
+        CHECK_MSG(atomic_load(&g_kch_calls) == 1 && r2 && k == 0 && a == 81, "changed back in the window: the window %d, asked for again %d, entry %d (want 0), %s (want 192.0.2.81), %s",
+                  atomic_load(&g_kch_calls), r2 != NULL, k, kc_str(a), kc_recstr("mv.test."));
+        kc_send_pri(r2, s, 2);
+        CHECK_MSG(wait_rec(db_store_handle(), "mv.test", STORE_STATE_STORED, 2, 3, false, 10000) && kc_ask_cold("mv.test.") == 82, "a primary again: %s, %s", kc_str(kc_ask("mv.test.")), kc_recstr("mv.test."));
+    }
+    if (kc_case("moved-late", "the type is changed back after the commit, before the record is the memory of a secondary: the database's version is asked for")) {
+        const bool have = &db_ingest_test_handover_done_hook != NULL;
+        CHECK_MSG(have, "this build has no step between the handover and the change of the record");
+        if (have) {
+            const int64_t s = kc_new("ml.test.", 1);
+            kc_sec("ml.test.", s, 2);
+            kc_req_t *r = kc_want("ml.test.", 10000);
+            g_kch_zone = "ml.test.";
+            g_kch_sid = s;
+            atomic_store(&g_kcd_calls, 0);
+            atomic_store(&g_kcd_mode, KCD_MOVE);
+            atomic_store(&db_ingest_test_handover_done_hook, kc_done_hook);
+            kc_send_sec(r, s, KC_MASTERS);
+            kc_req_t *r2 = kc_want("ml.test.", 20000);
+            atomic_store(&db_ingest_test_handover_done_hook, NULL);
+            CHECK_MSG(atomic_load(&g_kcd_calls) == 1 && atomic_load(&g_kcd_claimed) == 1 && atomic_load(&g_kcd_stored) == 1, "the window: %d, transfers held %d, the old image there %d", atomic_load(&g_kcd_calls),
+                      atomic_load(&g_kcd_claimed), atomic_load(&g_kcd_stored));
+            CHECK_MSG(r2 && kc_rec("ml.test.", &z) && z.stamp_gen == 3 && (z.state == STORE_STATE_STORED || (!(z.flags & STORE_F_NONSTORE) && kc_copy_serial("ml.test.") == 1)),
+                      "the version of the database is asked for %d, %s (want stamp 3, and data for a restart before it comes: the old image, or the copy of the secondary)",
+                      r2 != NULL, kc_recstr("ml.test."));
+            kc_send_pri(r2, s, 2);
+            int b = KC_DROP;                                             /* (the answers are looked at, not the record: the secondary is a zone of the heap directory, and the primary that replaces it may stay one) */
+            for (int i = 0; i < 500 && b != 82; i++) {
+                snapshot_apply_db_delta();
+                b = kc_ask_cold("ml.test.");
+                if (b != 82) usleep(10000);
+            }
+            CHECK_MSG(b == 82 && kc_secondary("ml.test.") == 0, "a primary again: %s (want 192.0.2.82), entry %d", kc_str(b), kc_secondary("ml.test."));
+        }
+    }
+    if (kc_case("update", "a dynamic UPDATE while the zone waits for the settings: the secondary starts with the data as changed")) {
+        const int64_t s = kc_new("upd.test.", 1);
+        CHECK(attach_mem("upd.test.", 5000));
+        kc_sec("upd.test.", s, 2);
+        CHECK(kc_want("upd.test.", 10000) != NULL);
+        zone_db_entry_t *e = dbreg_pin_entry("default", "upd.test.");
+        zone_image_t *img = zone_img("upd.test.", 2);
+        zone_version_t *nv = img ? zone_version_new_ext(img, dns_alloc_size(img, img->total_size), NULL, NULL) : NULL;
+        CHECK(e && nv);
+        if (e && nv) {
+            pthread_mutex_lock(&e->writer_lock);
+            atomic_store(&e->serial, 2);
+            atomic_store(&e->updated, true);
+            zone_install_version(e, nv, atomic_load(&e->rcu.active), false);
+            pthread_mutex_unlock(&e->writer_lock);
+        }
+        if (e) xfr_entry_release(e);
+        const int a = kc_ask("upd.test.");
+        const bool f = kc_finish("upd.test.", s, 20000);
+        const int b = kc_ask_after("upd.test.", 10000);
+        CHECK_MSG(a == 82 && f && b == 82, "before %s, done %d, after %s (want 192.0.2.82), %s", kc_str(a), f, kc_str(b), kc_recstr("upd.test."));
+    }
+    if (kc_case("limit", "the data is over a limit of the configuration: it is not kept (as before), the secondary waits for its first transfer")) {
+        const int64_t s = kc_new("lim.test.", 1);
+        kc_sec("lim.test.", s, 2);
+        CHECK(kc_want("lim.test.", 10000) != NULL);
+        static server_config_t lcfg;                                     /* (the same configuration with the limit; the one in force is read by the other threads and is not written) */
+        lcfg = g_kcfg;
+        lcfg.generation++;
+        lcfg.zv.max_records = 1;
+        lcfg.zv.set |= ZV_MAX_RECORDS;
+        atomic_store_explicit(&g_config_db.active, &lcfg, memory_order_release);
+        const bool f = kc_finish("lim.test.", s, 20000);
+        atomic_store_explicit(&g_config_db.active, &g_kcfg, memory_order_release);
+        zone_db_entry_t *e = dbreg_pin_entry("default", "lim.test.");
+        rcu_aux_read_lock();
+        const zone_version_t *v = e ? atomic_load(&e->rcu.active) : NULL;
+        const unsigned rrs = v && v->image ? (unsigned)v->image->n_rrs : 0u;
+        rcu_aux_read_unlock();
+        CHECK_MSG(f && e && e->is_secondary && rrs == 0, "over max-records: done %d, secondary %d, %u records kept (want 0), %s", f, e && e->is_secondary, rrs, kc_recstr("lim.test."));
+        if (e) xfr_entry_release(e);
+    }
+    if (kc_case("consumer", "a primary that becomes a catalog consumer: its image goes at once, as before")) {
+        const int64_t s = kc_new("con.test.", 1);
+        kc_change("con.test.", s, KDB_CH_UPSERT, KDB_ZK_CATALOG, 2, false);
+        CHECK_MSG(kc_rec("con.test.", &z) && z.state == STORE_STATE_KNOWN && (z.flags & STORE_F_NONSTORE), "%s (want KNOWN, NONSTORE)", kc_recstr("con.test."));
+        kc_req_t *r = kc_want("con.test.", 10000);
+        CHECK(r != NULL);
+        kc_send_failed(r, false);                                        /* (a request that is never answered is made again for ever, and would be one of the cases that follow) */
+        kc_change("con.test.", s, KDB_CH_DELETE, 0, 0, false);
+    }
+}
+
+/* the zones that phase 1 leaves and phase 2 finds (the source ids are those of phase 1, made in this order on an empty store) */
+static const char *const g_kr_zone[4] = { "r1.test.", "r3.test.", "r4.test.", "r2.test." };
+#define KR_SID(i) (3001 + (i))
+static void kc_leave(void) {
+    for (int i = 0; i < 4; i++) CHECK(kc_new(g_kr_zone[i], 1) == KR_SID(i));
+    /* r3: a secondary whose first transfer has come (serial 3) */
+    kc_sec("r3.test.", KR_SID(1), 2);
+    CHECK(kc_finish("r3.test.", KR_SID(1), 20000));
+    kc_transfer("r3.test.", 3);
+    /* r4: refused settings */
+    kc_sec("r4.test.", KR_SID(2), 2);
+    kc_send_sec(kc_want("r4.test.", 10000), KR_SID(2), NULL);
+    /* r1: the change is recorded, the settings have not come */
+    kc_sec("r1.test.", KR_SID(0), 2);
+    CHECK(kc_want("r1.test.", 10000) != NULL);
+    /* r2: the process ends between the handover and the change of the record */
+    kc_sec("r2.test.", KR_SID(3), 2);
+    kc_req_t *r = kc_want("r2.test.", 10000);
+    const bool have = &db_ingest_test_handover_done_hook != NULL;
+    CHECK_MSG(have, "this build has no step between the handover and the change of the record: r2 goes through the whole change");
+    g_kch_zone = "r2.test.";
+    if (have) {
+        atomic_store(&g_kcd_mode, KCD_EXIT);
+        atomic_store(&db_ingest_test_handover_done_hook, kc_done_hook);
+    }
+    kc_send_sec(r, KR_SID(3), KC_MASTERS);
+    if (have) {
+        /* kc_done_hook() ends the process from the ingest thread.  Nothing is judged here meanwhile: the record says "secondary" before the hook runs, and the hook counts the failures itself */
+        for (int t = 0; t < 600 && atomic_load(&g_kcd_calls) == 0; t++) usleep(100000);
+        const bool reached = atomic_load(&g_kcd_calls) != 0;
+        for (int t = 0; reached && t < 1200; t++) usleep(100000);
+        CHECK_MSG(false, "r2: the process goes on: the handover %s", reached ? "was reached 120 s ago" : "was not reached in 60 s");
+        return;
+    }
+    CHECK(kc_finish("r2.test.", KR_SID(3), 20000));
+}
+
+static void kc_restarted(void) {
+    for (int i = 0; i < 4; i++) printf("    after the restart, no loader: %-9s %s, the secondary's copy serial %u\n", g_kr_zone[i], kc_recstr(g_kr_zone[i]), (unsigned)kc_copy_serial(g_kr_zone[i]));
+    const int a1 = kc_ask_cold("r1.test."), a4 = kc_ask_cold("r4.test.");
+    CHECK_MSG(a1 == 81, "r1, stopped before the settings came: %s (want 192.0.2.81), %s", kc_str(a1), kc_recstr("r1.test."));
+    CHECK_MSG(a4 == 81, "r4, its settings were refused: %s (want 192.0.2.81), %s", kc_str(a4), kc_recstr("r4.test."));
+    int a2 = KC_DROP, a3 = KC_DROP;
+    bool old3 = false;
+    for (int i = 0; i < 1000 && (a2 != 81 || a3 != 83); i++) {           /* (the copies of the secondaries are restored by the ingest thread) */
+        snapshot_apply_db_delta();
+        a2 = kc_ask_cold("r2.test.");
+        a3 = kc_ask("r3.test.");
+        old3 |= a3 == 81;
+        if (a2 != 81 || a3 != 83) usleep(10000);
+    }
+    CHECK_MSG(a2 == 81, "r2, stopped between the handover and the record: %s (want 192.0.2.81), %s", kc_str(a2), kc_recstr("r2.test."));
+    CHECK_MSG(a3 == 83 && !old3, "r3, stopped after its first transfer: %s (want the transferred 192.0.2.83), the old data was served %d, %s", kc_str(a3), old3, kc_recstr("r3.test."));
+    kc_hello();
+    static const int want[4] = { 81, 83, 81, 81 };
+    for (int i = 0; i < 4; i++) {
+        const bool rej = i == 2;
+        const bool f = rej || kc_finish(g_kr_zone[i], KR_SID(i), 20000);
+        const int b = rej ? kc_ask_cold(g_kr_zone[i]) : kc_ask_after(g_kr_zone[i], 10000);
+        CHECK_MSG(f && b == want[i] && kc_secondary(g_kr_zone[i]) == (rej ? 0 : 1), "%s with the loader: done %d, %s (want 192.0.2.%d), entry %d, %s", g_kr_zone[i], f, kc_str(b), want[i],
+                  kc_secondary(g_kr_zone[i]), kc_recstr(g_kr_zone[i]));
+    }
+}
+
+/* phases 3 and 4: every write of the store on the way fails once, with and without a transfer after it, and the process ends.  After the restart, with no loader: (a) the zone answers with some data of it;
+ * (b) when the data of a transfer was stored, the data it had as a primary never comes back. */
+enum { KL_COPY = 0, KL_COPY_XFR, KL_COPY_XFR_FAIL, KL_REC, KL_REC_XFR, KL_REC_XFR_FAIL, KL_MOVED, KL_MOVED_XFR, KL_OPEN, KL_N };
+static const struct { const char *zone, *what; int want; bool never_old; } g_kl[KL_N] = {
+    { "w1.test.", "the copy was not stored", 81, false },
+    { "w2.test.", "the copy was not stored, the first transfer was", 83, true },
+    { "w3.test.", "neither the copy nor the first transfer was stored", 81, false },
+    { "w4.test.", "the record was not changed", 81, false },
+    { "w5.test.", "the record was not changed, the first transfer was stored", 83, true },
+    { "w6.test.", "the record was not changed, not at the end of the first transfer either", 83, true },
+    { "w7.test.", "the type was changed back before the record was", 81, false },
+    { "w8.test.", "the type was changed back before the record was, then a transfer came", 83, true },
+    { "w9.test.", "the record could not be marked before the change", 81, false },
+};
+static void kl_leave(void) {
+    for (int i = 0; i < KL_N; i++) {
+        const char *zn = g_kl[i].zone;
+        const int64_t s = kc_new(zn, 1);
+        const bool moved = i == KL_MOVED || i == KL_MOVED_XFR;
+        if (i == KL_COPY || i == KL_COPY_XFR) atomic_store(&xfr_store_test_put_fail, 1);
+        if (i == KL_COPY_XFR_FAIL) atomic_store(&xfr_store_test_put_fail, 2);
+        if (i == KL_REC || i == KL_REC_XFR) atomic_store(&db_store_test_ho_fail[DBHO_DONE], 1);
+        if (i == KL_REC_XFR_FAIL) atomic_store(&db_store_test_ho_fail[DBHO_DONE], 2);
+        if (i == KL_OPEN) atomic_store(&db_store_test_ho_fail[DBHO_OPEN], 1);
+        if (moved) {
+            g_kch_zone = zn;
+            g_kch_sid = s;
+            atomic_store(&g_kcd_calls, 0);
+            atomic_store(&g_kcd_mode, KCD_MOVE);
+            atomic_store(&db_ingest_test_handover_done_hook, kc_done_hook);
+        }
+        if (i == KL_OPEN) {                                              /* (no secondary is made) */
+            kc_sec(zn, s, 2);
+            kc_send_sec(kc_want(zn, 10000), s, KC_MASTERS);
+            for (int t = 0; t < 1000 && atomic_load(&db_store_test_ho_fail[DBHO_OPEN]) > 0; t++) usleep(5000);
+            CHECK_MSG(atomic_load(&db_store_test_ho_fail[DBHO_OPEN]) == 0 && kc_secondary(zn) == 0, "%s (%s): the write was made %d, entry %d (want 0)", zn, g_kl[i].what,
+                      atomic_load(&db_store_test_ho_fail[DBHO_OPEN]) == 0, kc_secondary(zn));
+            atomic_store(&db_store_test_ho_fail[DBHO_OPEN], 0);
+        } else {
+            CHECK_MSG(kc_become(zn, s), "%s (%s): entry %d, %s", zn, g_kl[i].what, kc_secondary(zn), kc_recstr(zn));
+        }
+        if (moved) {
+            atomic_store(&db_ingest_test_handover_done_hook, NULL);
+            CHECK(atomic_load(&g_kcd_calls) == 1);
+        }
+        const int a = kc_ask_after(zn, 10000);
+        CHECK_MSG(a == 81 || i == KL_OPEN, "%s (%s): %s (want 192.0.2.81)", zn, g_kl[i].what, kc_str(a));
+        if (i == KL_COPY_XFR || i == KL_REC_XFR || i == KL_REC_XFR_FAIL) kc_transfer(zn, 3);
+        if (i == KL_COPY_XFR_FAIL || i == KL_MOVED_XFR) kc_transfer_x(zn, 3, false);
+        CHECK_MSG(atomic_load(&xfr_store_test_put_fail) == 0, "%s (%s): %d write(s) of the copy were not made", zn, g_kl[i].what, atomic_load(&xfr_store_test_put_fail));
+        atomic_store(&xfr_store_test_put_fail, 0);
+        atomic_store(&db_store_test_ho_fail[DBHO_DONE], 0);
+        printf("    %s, %s: %s, the copy serial %u\n", zn, g_kl[i].what, kc_recstr(zn), (unsigned)kc_copy_serial(zn));
+    }
+}
+static void kl_restarted(void) {
+    int a[KL_N];
+    bool old[KL_N] = { false };
+    for (int i = 0; i < KL_N; i++) a[i] = KC_DROP;
+    const int64_t t0 = mono_ms();
+    for (int left = KL_N; left > 0 && mono_ms() - t0 < 15000;) {
+        left = 0;
+        snapshot_apply_db_delta();
+        for (int i = 0; i < KL_N; i++) {
+            zref_t zr;
+            rcu_aux_read_lock();                                         /* (a zone of the store that is not in memory is brought in, as for a query) */
+            const bool cold = zref_find_exact(snapshot_find_view(acquire_zone_snapshot(), "default"), g_kl[i].zone, &zr) && !zr.entry;
+            rcu_aux_read_unlock();
+            a[i] = cold ? kc_ask_cold(g_kl[i].zone) : kc_ask(g_kl[i].zone);
+            old[i] |= a[i] == 81;
+            left += a[i] != g_kl[i].want;
+        }
+        if (left) usleep(10000);
+    }
+    for (int i = 0; i < KL_N; i++)
+        CHECK_MSG(a[i] == g_kl[i].want && !(g_kl[i].never_old && old[i]), "%s, %s; after the restart: %s (want 192.0.2.%d), the old data was served %d, %s, the copy serial %u", g_kl[i].zone, g_kl[i].what,
+                  kc_str(a[i]), g_kl[i].want, old[i], kc_recstr(g_kl[i].zone), (unsigned)kc_copy_serial(g_kl[i].zone));
+}
+
+/* phases 5 and 6: a secondary becomes a primary and the process ends, before the new body or after it.  After the restart, with no loader, the zone answers with the newest data of it that was stored */
+enum { KN_COPY = 0, KN_XFR, KN_REC, KN_BODY, KN_N };
+static const struct { const char *zone, *what; int want; } g_kn[KN_N] = {
+    { "n1.test.", "no transfer had come, the new body has not come", 81 },
+    { "n2.test.", "a transfer had come, the new body has not come", 83 },
+    { "n3.test.", "the same, and the record still had the image of the first primary", 83 },
+    { "n4.test.", "a transfer had come, the new body is here", 80 },
+};
+#define KN_SID(i) (3001 + (i))
+static void kn_leave(void) {
+    for (int i = 0; i < KN_N; i++) {
+        const char *zn = g_kn[i].zone;
+        CHECK(kc_new(zn, 1) == KN_SID(i));
+        if (i == KN_REC) atomic_store(&db_store_test_ho_fail[DBHO_DONE], 2);
+        CHECK_MSG(kc_become(zn, KN_SID(i)), "%s (%s): entry %d, %s", zn, g_kn[i].what, kc_secondary(zn), kc_recstr(zn));
+        if (i != KN_COPY) kc_transfer(zn, 3);
+        atomic_store(&db_store_test_ho_fail[DBHO_DONE], 0);
+        kc_pri(zn, KN_SID(i), 3);
+        kc_req_t *r = kc_want(zn, 10000);
+        CHECK_MSG(r != NULL, "%s (%s): the body of the primary was not asked for", zn, g_kn[i].what);
+        int a;
+        if (i == KN_BODY) kc_send_pri(r, KN_SID(i), 4);
+        CHECK_MSG(kc_until(zn, g_kn[i].want, 10000, &a), "%s (%s): %s (want 192.0.2.%d)", zn, g_kn[i].what, kc_str(a), g_kn[i].want);
+    }
+    usleep(1000000);                                                     /* (a window: the passes over the copies.  What is left is what a server has that stops a second later) */
+    kc_settle();
+    for (int i = 0; i < KN_N; i++) printf("    %s, %s: %s, the copy serial %u\n", g_kn[i].zone, g_kn[i].what, kc_recstr(g_kn[i].zone), (unsigned)kc_copy_serial(g_kn[i].zone));
+}
+static void kn_restarted(void) {
+    int a[KN_N] = { 0 };
+    bool other[KN_N] = { false };
+    const int64_t t0 = mono_ms();
+    for (int left = KN_N; left > 0 && mono_ms() - t0 < 10000;) {
+        left = 0;
+        snapshot_apply_db_delta();
+        for (int i = 0; i < KN_N; i++) {
+            a[i] = kc_ask_stored(g_kn[i].zone);
+            other[i] |= a[i] >= 80 && a[i] != g_kn[i].want;
+            left += a[i] != g_kn[i].want;
+        }
+        if (left) usleep(10000);
+    }
+    for (int i = 0; i < KN_N; i++)
+        CHECK_MSG(a[i] == g_kn[i].want && !other[i], "%s, %s; after the restart: %s (want 192.0.2.%d), older data was served %d, %s, the copy serial %u", g_kn[i].zone, g_kn[i].what, kc_str(a[i]),
+                  g_kn[i].want, other[i], kc_recstr(g_kn[i].zone), (unsigned)kc_copy_serial(g_kn[i].zone));
+    /* the loader is back: the change is made */
+    kc_hello();
+    for (int i = 0; i < KN_BODY; i++) {
+        int b;
+        kc_send_pri(kc_want(g_kn[i].zone, 10000), KN_SID(i), 4);
+        CHECK_MSG(kc_until(g_kn[i].zone, 80, 10000, &b) && kc_secondary(g_kn[i].zone) == 0, "%s with the loader: %s (want 192.0.2.80), entry %d (want 0), %s", g_kn[i].zone, kc_str(b),
+                  kc_secondary(g_kn[i].zone), kc_recstr(g_kn[i].zone));
+    }
+}
+
+/* phases 7 and 8: the store did not take the new version of a primary, and the process ends before it did.  After the restart, with no loader, the zone answers with what is on disk; with the loader the change is made */
+enum { KW_SEC = 0, KW_PRI, KW_XFR, KW_FULL, KW_LEFT, KW_N };
+static const struct { const char *zone, *what; int now, after; uint32_t serial; } g_kwz[KW_N] = {
+    { "w1.test.", "a secondary that became a primary", 80, 83, 4 },
+    { "w2.test.", "a changed primary", 82, 81, 2 },
+    { "w3.test.", "a secondary that became a primary, and a transfer ended after that", 80, 81 /* (serial 5) */, 4 },
+    { "w4.test.", "a changed primary, the store is full", 82, 81, 2 },
+    { "w5.test.", "a primary that became a secondary with the copy of an earlier life still there, and the write of its copy failed", 80, 80, 4 },
+};
+#define KW_SID(i) (3001 + (i))
+static void kw_leave(void) {
+    zone_db_entry_t *old = NULL;
+    for (int i = 0; i < KW_N; i++) {
+        const char *zn = g_kwz[i].zone;
+        CHECK(kc_new(zn, 1) == KW_SID(i));
+        if (i == KW_PRI || i == KW_FULL) {
+            CHECK(attach_mem(zn, 5000));
+            continue;
+        }
+        if (i == KW_LEFT) {
+            kw_leftover(zn, KW_SID(i));
+            atomic_store(&xfr_store_test_del_fail, 0);
+            atomic_store(&xfr_store_test_put_fail, 1);
+            kc_sec(zn, KW_SID(i), 4);
+            kc_send_sec(kc_want(zn, 10000), KW_SID(i), KC_MASTERS);
+            CHECK_MSG(kc_finish(zn, KW_SID(i), 20000), "%s (%s): %s", zn, g_kwz[i].what, kc_recstr(zn));
+            continue;
+        }
+        CHECK(kc_become(zn, KW_SID(i)));
+        kc_transfer(zn, 3);
+        if (i == KW_XFR) old = dbreg_pin_entry("default", zn);
+    }
+    kc_pri(g_kwz[KW_FULL].zone, KW_SID(KW_FULL), 3);
+    kc_req_t *rf = kc_want(g_kwz[KW_FULL].zone, 10000);                  /* (asked for now, answered when the store is full) */
+    CHECK(rf != NULL);
+    atomic_store(&g_kw_err, -EIO);
+    for (int i = 0; i < KW_FULL; i++) {
+        const char *zn = g_kwz[i].zone;
+        int a;
+        kc_pri(zn, KW_SID(i), 3);
+        kc_send_pri(kc_want(zn, 10000), KW_SID(i), g_kwz[i].serial);
+        CHECK_MSG(kc_until(zn, g_kwz[i].now, 10000, &a), "%s (%s): %s (want 192.0.2.%d)", zn, g_kwz[i].what, kc_str(a), g_kwz[i].now);
+    }
+    if (old) {
+        kw_transfer_end(old, g_kwz[KW_XFR].zone, 5);
+        xfr_entry_release(old);
+    }
+    {                                                                    /* (from here to the end of the process: full, the writes that failed before are made again too) */
+        int a;
+        kw_full(true);
+        atomic_store(&g_kw_err, 0);
+        kc_send_pri(rf, KW_SID(KW_FULL), g_kwz[KW_FULL].serial);
+        CHECK_MSG(kc_until(g_kwz[KW_FULL].zone, g_kwz[KW_FULL].now, 10000, &a), "%s (%s): %s (want 192.0.2.%d)", g_kwz[KW_FULL].zone, g_kwz[KW_FULL].what, kc_str(a), g_kwz[KW_FULL].now);
+        usleep(3000000);
+    }
+    usleep(1000000);                                                     /* (the journal and the passes over the copies, as in kn_leave(); the store is full: the journal is not waited for) */
+    for (int i = 0; i < KW_N; i++) {
+        const int a = kc_ask(g_kwz[i].zone);
+        printf("    %s, %s: %s, %s, the copy serial %u\n", g_kwz[i].zone, g_kwz[i].what, kc_str(a), kc_recstr(g_kwz[i].zone), (unsigned)kc_copy_serial(g_kwz[i].zone));
+        CHECK_MSG(a == g_kwz[i].now, "%s (%s) before the restart: %s (want 192.0.2.%d)", g_kwz[i].zone, g_kwz[i].what, kc_str(a), g_kwz[i].now);
+    }
+}
+static void kw_restarted(void) {
+    int a[KW_N] = { 0 };
+    const int64_t t0 = mono_ms();
+    for (int left = KW_N; left > 0 && mono_ms() - t0 < 10000;) {
+        left = 0;
+        snapshot_apply_db_delta();
+        for (int i = 0; i < KW_N; i++) {
+            a[i] = kc_ask_stored(g_kwz[i].zone);
+            left += a[i] != g_kwz[i].after;
+        }
+        if (left) usleep(10000);
+    }
+    for (int i = 0; i < KW_N; i++)
+        CHECK_MSG(a[i] == g_kwz[i].after, "%s, %s; after the restart: %s (want 192.0.2.%d), %s, the copy serial %u", g_kwz[i].zone, g_kwz[i].what, kc_str(a[i]), g_kwz[i].after, kc_recstr(g_kwz[i].zone),
+                  (unsigned)kc_copy_serial(g_kwz[i].zone));
+    kc_hello();
+    for (int i = 0; i < KW_N; i++) {
+        const char *zn = g_kwz[i].zone;
+        int b;
+        if (i == KW_LEFT) {
+            const bool f = kc_finish(zn, KW_SID(i), 20000);
+            b = kc_ask_after(zn, 10000);
+            CHECK_MSG(f && b == 80, "%s with the loader: a secondary %d, %s (want 192.0.2.80), %s", zn, f, kc_str(b), kc_recstr(zn));
+            continue;
+        }
+        kc_req_t *r = kc_want(zn, 10000);
+        CHECK_MSG(r != NULL, "%s with the loader: the version of the database was not asked for, %s", zn, kc_recstr(zn));
+        kc_send_pri(r, KW_SID(i), g_kwz[i].serial);
+        CHECK_MSG(kc_until(zn, g_kwz[i].now, 10000, &b) && kw_stored(zn, g_kwz[i].serial, 10000), "%s with the loader: %s (want 192.0.2.%d), %s", zn, kc_str(b), g_kwz[i].now, kc_recstr(zn));
+        if (i == KW_SEC || i == KW_XFR) CHECK_MSG(kw_copy_gone(zn, 10000), "%s: the copy is still there, serial %u", zn, (unsigned)kc_copy_serial(zn));
+    }
+}
+
+/* ---- what a third review found ---- */
+static void kt_forget(const char *zone) {                                /* (the database of the test does not have the zone any more) */
+    for (int i = 0; i < g_nkz; i++)
+        if (strcmp(g_kz[i].name, zone) == 0) { g_kz[i] = g_kz[--g_nkz]; break; }
+}
+/* every answer that was sent before has been worked on: a body sent after them on the same stream is in the store */
+static void kt_barrier(void) {
+    static int64_t sid;
+    static uint32_t v;
+    if (!sid) {
+        sid = kc_new("ktb.test.", ++v);
+        return;
+    }
+    v++;
+    kc_pri("ktb.test.", sid, v);
+    kc_send_pri(kc_want("ktb.test.", 10000), sid, v);
+    CHECK_MSG(kw_stored("ktb.test.", v, 10000), "the body after the others: %s", kc_recstr("ktb.test."));
+}
+
+/* a primary becomes a secondary whose first copy is not written, and the type is changed back while the copy of its transfer (serial 3) is: the record is to lose the image of before the transfer, and nfail writes of
+ * such a record fail */
+static int64_t kt_overtaken(const char *zone, int nfail) {
+    const int64_t s = kc_new(zone, 1);
+    atomic_store(&xfr_store_test_put_fail, 1);
+    CHECK(kc_become(zone, s));
+    atomic_store(&xfr_store_test_put_fail, 0);
+    g_kw_move_sid = s;
+    g_kw_move_known = nfail;
+    t_kw_move = zone;
+    kc_transfer_x(zone, 3, false);
+    store_zone_t z;
+    CHECK_MSG(t_kw_move == NULL && atomic_load(&g_kw_known) == nfail - 1 && kc_rec(zone, &z) && z.state == STORE_STATE_STORED && kc_copy_serial(zone) == 3,
+              "%s: the write that fails was not reached (%d left of %d), %s, the copy serial %u: the case shows nothing", zone, atomic_load(&g_kw_known), nfail, kc_recstr(zone), (unsigned)kc_copy_serial(zone));
+    t_kw_move = NULL;
+    return s;
+}
+
+/* the zone is deleted as by the end of a pass (the reconcile thread) right before the records lock is taken for it */
+static const char *_Atomic g_ktc_zone;
+static int64_t g_ktc_sid;
+static void kt_commit_hook(int where, const char *zone) {
+    const char *zn = atomic_load(&g_kw_zone);
+    t_kw_zone = where == 1 && zn && strcmp(zone, zn) == 0;
+    zn = atomic_load(&g_ktc_zone);
+    if (where != 0 || !zn || strcmp(zone, zn) != 0 || !atomic_compare_exchange_strong(&g_ktc_zone, &zn, NULL)) return;
+    (void)db_recon_delete("default", g_ktc_sid, zone);
+}
+
+/* the case `deleted-install`: as kc_look_hook(), for a primary that is in memory.  The hook holds the entry itself, so that the install that goes on has it, and looks at what else does */
+static int64_t g_kti_sid;
+static _Atomic int g_kti_refs, g_kti_deleted;
+static zone_db_entry_t *_Atomic g_kti_entry;
+static void kt_look_hook(zone_db_entry_t *e) {
+    if (strcmp(e->domain, "di.test.") != 0 || atomic_exchange(&g_kti_deleted, 0) != -1) return;
+    xfr_entry_hold(e);
+    atomic_store(&g_kti_entry, e);
+    const int r = dbreg_delete("default", "di.test.", g_kti_sid);
+    for (int i = 0; i < 3; i++) {
+        snapshot_apply_db_delta();
+        gc_snapshot_wait_idle();
+        wait_retired();
+    }
+    atomic_store(&g_kti_refs, (int)atomic_load(&e->snapshot_refs) - 1);
+    atomic_store(&g_kti_deleted, r);
+}
+
+/* the loader answers while the writes fail; true: the version came to its write, and that failed */
+static bool kw_send_failing(kc_req_t *r, const char *zone, int64_t sid, uint32_t serial) {
+    atomic_store(&g_kw_zone, zone);
+    const int n = atomic_load(&g_kw_zone_tries);
+    kc_send_pri(r, sid, serial);
+    for (int i = 0; i < 2000 && atomic_load(&g_kw_zone_tries) == n; i++) usleep(5000);
+    const bool ok = atomic_load(&g_kw_zone_tries) != n;
+    atomic_store(&g_kw_zone, NULL);
+    return ok;
+}
+
+static void kt_cases(void) {
+    store_zone_t z;
+    if (kc_case("np-primary", "the settings of a secondary are asked for and the body of a primary is the answer: it is not installed when the zone has changed again, or is gone")) {
+        const int64_t s = kc_new("np1.test.", 1);
+        CHECK(kc_become("np1.test.", s));
+        kc_transfer("np1.test.", 3);
+        kc_sec("np1.test.", s, 9);
+        kc_req_t *r = kc_want("np1.test.", 10000);
+        CHECK(r != NULL);
+        kc_pri("np1.test.", s, 11);                                      /* (it became a primary at 10, which is what the loader read, and its records changed at 11) */
+        kc_send_pri(r, s, 2);
+        kt_barrier();
+        const int a = kc_ask_stored("np1.test.");
+        const bool rec = kc_rec("np1.test.", &z);
+        printf("    the version of 10 came after the change of 11: %s, %s\n", kc_str(a), kc_recstr("np1.test."));
+        CHECK_MSG(rec && !(z.state == STORE_STATE_STORED && z.serial == 2 && !(z.flags & STORE_F_STALE)), "the version of 10 is in the store as that of 11: %s", kc_recstr("np1.test."));
+        r = kc_want("np1.test.", 10000);
+        CHECK_MSG(r != NULL, "the version of 11 is not asked for, %s is served (%s)", kc_str(a), kc_recstr("np1.test."));
+        kc_send_pri(r, s, 4);
+        int b = KC_DROP;
+        CHECK_MSG(!r || kc_until("np1.test.", 80, 10000, &b), "the version of 11: %s (want 192.0.2.80)", kc_str(b));
+        /* deleted: the settings were asked for by a reload */
+        const int64_t s2 = kc_new("np2.test.", 1);
+        CHECK(kc_become("np2.test.", s2));
+        r = kc_reload("np2.test.", s2, 3);
+        CHECK(db_recon_delete("default", s2, "np2.test.") > 0);
+        kt_forget("np2.test.");
+        kc_send_pri(r, s2, 2);
+        db_reload_result_t rr;
+        const bool have = kc_reload_result(&rr);
+        snapshot_apply_db_delta();
+        CHECK_MSG(have && kc_secondary("np2.test.") == -1 && !kc_rec("np2.test.", &z), "deleted while the body was on its way: answered %d '%s', entry %d (want -1), %s", have, rr.text,
+                  kc_secondary("np2.test."), kc_recstr("np2.test."));
+        (void)db_recon_delete("default", s2, "np2.test.");
+    }
+    if (kc_case("no-stamps", "a source without version stamps: a primary becomes a secondary while a newer body of it is wanted already: the change is not lost")) {
+        /* the body is on its way */
+        const int64_t s1 = kc_new("ns1.test.", 1);
+        g_kunst = true;
+        kc_pri("ns1.test.", s1, 0);
+        kc_req_t *r = kc_want("ns1.test.", 10000);
+        CHECK(r && kc_scan_over(10000));
+        kc_sec("ns1.test.", s1, 0);                                      /* (the loader read the body before this) */
+        CHECK(kc_scan_over(10000));
+        g_kunst = false;
+        kc_send_pri(r, s1, 2);
+        kt_barrier();
+        printf("    ns1, the body came after the change: %s\n", kc_recstr("ns1.test."));
+        r = kc_want("ns1.test.", 10000);
+        CHECK_MSG(r != NULL, "ns1: the settings are not asked for, the zone is a primary until the next pass: %s", kc_recstr("ns1.test."));
+        kc_send_sec(r, s1, KC_MASTERS);
+        CHECK_MSG(!r || kc_finish("ns1.test.", s1, 20000), "ns1: %s", kc_recstr("ns1.test."));
+        /* the version in memory, which the store could not take, is written again; the request for the settings fails */
+        const int64_t s2 = kc_new("ns2.test.", 1);
+        CHECK(attach_mem("ns2.test.", 5000));
+        g_kunst = true;
+        kc_pri("ns2.test.", s2, 0);
+        r = kc_want("ns2.test.", 10000);
+        CHECK(r && kc_scan_over(10000));
+        atomic_store(&g_kw_err, -EIO);
+        kc_send_pri(r, s2, 2);
+        int a = KC_DROP;
+        CHECK_MSG(kc_until("ns2.test.", 82, 10000, &a), "ns2: %s (want 192.0.2.82)", kc_str(a));
+        kc_sec("ns2.test.", s2, 0);
+        g_kunst = false;
+        r = kc_want("ns2.test.", 10000);
+        CHECK_MSG(r != NULL, "ns2: the settings were not asked for at all, %s", kc_recstr("ns2.test."));
+        atomic_store(&g_kw_err, 0);
+        const bool w = kw_stored("ns2.test.", 2, 8000);                  /* (a window: the write is made again after 1 and 3 seconds) */
+        kc_send_busy(r, s2);
+        printf("    ns2, the version in memory was written again %d: %s\n", w, kc_recstr("ns2.test."));
+        r = kc_want("ns2.test.", 20000);
+        CHECK_MSG(r != NULL, "ns2: the settings are not asked for again, the zone is a primary until the next pass: %s", kc_recstr("ns2.test."));
+        kc_send_sec(r, s2, KC_MASTERS);
+        CHECK_MSG(!r || kc_finish("ns2.test.", s2, 20000), "ns2: %s", kc_recstr("ns2.test."));
+    }
+    if (kc_case("to-consumer", "a primary becomes a secondary whose copy cannot be stored, then a catalog consumer, which keeps no data of the primary: the image goes")) {
+        const int64_t s1 = kc_new("tc1.test.", 1);
+        atomic_store(&xfr_store_test_put_fail, 1);
+        CHECK(kc_become("tc1.test.", s1));
+        atomic_store(&xfr_store_test_put_fail, 0);
+        CHECK_MSG(kc_rec("tc1.test.", &z) && z.state == STORE_STATE_STORED && (z.flags & STORE_F_NONSTORE), "tc1 before the change: %s (want STORED, NONSTORE)", kc_recstr("tc1.test."));
+        kc_change("tc1.test.", s1, KDB_CH_UPSERT, KDB_ZK_CATALOG, 3, false);
+        printf("    tc1, a consumer in the database: %s\n", kc_recstr("tc1.test."));
+        kc_req_t *r = kc_want("tc1.test.", 10000);
+        CHECK(r != NULL);
+        kc_send_kind(r, s1, KC_MASTERS, KDB_ZK_CATALOG);
+        kt_barrier();
+        CHECK_MSG(kc_rec("tc1.test.", &z) && z.state == STORE_STATE_KNOWN && (z.flags & STORE_F_NONSTORE), "tc1: a restart makes the consumer the old primary: %s (want KNOWN, NONSTORE)", kc_recstr("tc1.test."));
+        /* the settings of the consumer are the answer to the request for a body, and come before the change itself */
+        const int64_t s2 = kc_new("tc2.test.", 1);
+        kc_pri("tc2.test.", s2, 3);
+        r = kc_want("tc2.test.", 10000);
+        CHECK(r != NULL);
+        kc_send_kind(r, s2, KC_MASTERS, KDB_ZK_CATALOG);
+        kt_barrier();
+        const int e0 = kc_secondary("tc2.test.");
+        const bool k0 = kc_rec("tc2.test.", &z) && z.state == STORE_STATE_KNOWN && (z.flags & STORE_F_NONSTORE);
+        printf("    tc2, before the change is recorded: entry %d, %s\n", e0, kc_recstr("tc2.test."));
+        CHECK_MSG(e0 != 1 || k0, "tc2: a consumer is served and the record is the old primary's: %s", kc_recstr("tc2.test."));
+        kc_change("tc2.test.", s2, KDB_CH_UPSERT, KDB_ZK_CATALOG, 4, false);
+        kc_send_kind(kc_want("tc2.test.", 10000), s2, KC_MASTERS, KDB_ZK_CATALOG);
+        kt_barrier();
+        CHECK_MSG(kc_secondary("tc2.test.") == 1 && kc_rec("tc2.test.", &z) && z.state == STORE_STATE_KNOWN && (z.flags & STORE_F_NONSTORE), "tc2 after the change: entry %d (want 1), %s (want KNOWN, NONSTORE)",
+                  kc_secondary("tc2.test."), kc_recstr("tc2.test."));
+    }
+    if (kc_case("overtaken-lost", "the type is changed back while the copy of the first transfer is written, and the record cannot be written then: the write is made again, and a new change does not delete the newer data")) {
+        const int64_t s1 = kt_overtaken("ol1.test.", 1);
+        const int64_t end = mono_ms() + 15000;
+        bool known = false;
+        while (!(known = kc_rec("ol1.test.", &z) && (z.state == STORE_STATE_KNOWN || (z.flags & STORE_F_NONSTORE))) && mono_ms() < end) kc_poll(50);
+        CHECK_MSG(known && kc_copy_serial("ol1.test.") == 3, "ol1: 15 s later a restart would still answer with the data of before the transfer: %s (want KNOWN, or NONSTORE: the copy is served first), the copy serial %u (want 3)", kc_recstr("ol1.test."),
+                  (unsigned)kc_copy_serial("ol1.test."));
+        kc_pri("ol1.test.", s1, 6);
+        kc_send_pri(kc_want("ol1.test.", 10000), s1, 4);
+        int a = KC_DROP;
+        CHECK_MSG(kc_until("ol1.test.", 80, 10000, &a), "ol1, the primary: %s (want 192.0.2.80)", kc_str(a));
+        /* a secondary again, and its copy cannot be written */
+        const int64_t s2 = kt_overtaken("ol2.test.", 1);
+        kc_sec("ol2.test.", s2, 6);
+        kc_req_t *r = kc_want("ol2.test.", 10000);
+        CHECK(r != NULL);
+        atomic_store(&xfr_store_test_put_fail, 1000000);
+        kc_send_sec(r, s2, KC_MASTERS);
+        kt_barrier();
+        const uint32_t cs = kc_copy_serial("ol2.test.");
+        atomic_store(&xfr_store_test_put_fail, 0);
+        a = kc_ask("ol2.test.");
+        CHECK_MSG(cs == 3 && a == 83, "ol2: the data of the transfer is not in the store any more: the copy serial %u (want 3), %s, answered %s (want 192.0.2.83)", (unsigned)cs, kc_recstr("ol2.test."), kc_str(a));
+    }
+    if (kc_case("back-full", "a secondary without a copy is to be a primary again and the store is full when the body comes: the secondary goes on answering, the only stored data stays, and the body is taken when there is room")) {
+        const int64_t s = kc_new("bf.test.", 1);
+        atomic_store(&xfr_store_test_put_fail, 1000000);
+        CHECK(kc_become("bf.test.", s));
+        kc_pri("bf.test.", s, 3);
+        CHECK_MSG(kc_rec("bf.test.", &z) && z.state == STORE_STATE_STORED && (z.flags & STORE_F_NONSTORE) && (z.flags & STORE_F_KIND_CHG), "changed back: %s (want STORED, NONSTORE, CHANGES)", kc_recstr("bf.test."));
+        kc_req_t *r = kc_want("bf.test.", 10000);
+        CHECK(r && kc_scan_over(10000));
+        kw_full(true);
+        kc_send_pri(r, s, 4);
+        store_stats_t ss;
+        const int64_t end = mono_ms() + 10000;
+        do {
+            kc_poll(50);
+            store_stats(db_store_handle(), &ss);
+        } while (ss.space_level != 2 && mono_ms() < end);
+        CHECK_MSG(ss.space_level == 2, "the store did not refuse the body in 10 s: the case shows nothing");
+        usleep(300000);                                                  /* (the end of that commit) */
+        snapshot_apply_db_delta();
+        int a = kc_ask("bf.test.");
+        CHECK_MSG(a == 81 && kc_secondary("bf.test.") == 1 && kc_rec("bf.test.", &z) && z.state == STORE_STATE_STORED && z.serial == 1, "full: %s (want 192.0.2.81), entry %d (want 1), %s (want STORED, serial 1)",
+                  kc_str(a), kc_secondary("bf.test."), kc_recstr("bf.test."));
+        kw_full(false);
+        atomic_store(&xfr_store_test_put_fail, 0);
+        r = kc_want("bf.test.", 20000);
+        CHECK_MSG(r != NULL, "with room the body is not asked for in 20 s, %s", kc_recstr("bf.test."));
+        kc_send_pri(r, s, 4);
+        CHECK_MSG(kw_stored("bf.test.", 4, 10000) && kc_until("bf.test.", 80, 10000, &a), "with room: %s, %s (want 192.0.2.80)", kc_recstr("bf.test."), kc_str(a));
+        atomic_store(&g_room_free, -1);
+        atomic_store(&store_test_jr_floor, -1);
+    }
+    if (kc_case("root-deleted", "the root zone, a secondary, is deleted while its settings are on their way: it does not come back")) {
+        const int64_t s = ++g_ksid;
+        kc_change(".", s, KDB_CH_UPSERT, KDB_ZK_SECONDARY, 1, false);
+        kc_req_t *r = kc_want(".", 10000);
+        CHECK(r != NULL);
+        CHECK(db_recon_delete("default", s, ".") > 0);                   /* (as the end of a pass, which does not wait for what is on its way) */
+        kt_forget(".");
+        kc_send_sec(r, s, KC_MASTERS);
+        kt_barrier();
+        snapshot_apply_db_delta();
+        const int k = kc_secondary(".");
+        CHECK_MSG(k == -1, "the deleted root zone is there: entry %d (want -1)", k);
+        if (k != -1) CHECK(dbreg_delete("default", ".", s) == 1);        /* (the cases after this one ask for names that no zone has) */
+        snapshot_apply_db_delta();
+    }
+    if (kc_case("retry-scan", "a zone whose new version finds no room is asked for again by itself: a retry is no reason to look through all the records of the store")) {
+        const int64_t s = kc_new("rs.test.", 1);
+        kc_pri("rs.test.", s, 3);
+        kc_req_t *r = kc_want("rs.test.", 10000);
+        CHECK(r && kc_scan_over(10000));
+        bool on = false;
+        const uint64_t n0 = db_ingest_fill_scan(&on);
+        atomic_store(&g_kw_err, -ENOSPC);
+        for (int i = 0; i < 3 && r; i++) {                               /* (asked for again after 1 and 2 seconds) */
+            atomic_store(&g_kw_tries, 0);
+            kc_send_pri(r, s, 2);
+            for (int k = 0; k < 2000 && atomic_load(&g_kw_tries) == 0; k++) usleep(5000);
+            CHECK_MSG(atomic_load(&g_kw_tries) > 0, "try %d: the store was not asked to write the version", i);
+            if (i < 2) CHECK_MSG((r = kc_want("rs.test.", 15000)) != NULL, "not asked for again after try %d, %s", i, kc_recstr("rs.test."));
+        }
+        usleep(300000);                                                  /* (the answer to the last one has been looked at) */
+        CHECK(kc_scan_over(5000));
+        const uint64_t n = db_ingest_fill_scan(&on) - n0;
+        atomic_store(&g_kw_err, 0);
+        printf("    3 versions that found no room: %" PRIu64 " time(s) through the store\n", n);
+        CHECK_MSG(n == 0, "every one of 3 tries started the scan of all the records: %" PRIu64 " (want 0)", n);
+        kc_send_pri(kc_want("rs.test.", 20000), s, 2);
+        CHECK_MSG(kw_stored("rs.test.", 2, 10000), "with room: %s", kc_recstr("rs.test."));
+    }
+    if (kc_case("busy-deleted", "a zone is deleted just when its failed request is to be put off: nothing is left to ask for")) {
+        kdb_msg_t m;
+        const int64_t s = kc_new("bd.test.", 1);
+        int n_scan[2] = { 0, 0 };
+        kc_req_t *r = NULL;
+        for (int i = 0; i < 2; i++) {                                    /* a new configuration lets everything go that waits, and starts the scan only for that: 0: what the cases before left, 1: what this one does */
+            if (i == 1) {
+                kc_pri("bd.test.", s, 3);
+                r = kc_want("bd.test.", 10000);
+                CHECK(r && kc_scan_over(10000));
+                g_ktc_sid = s;
+                atomic_store(&g_ktc_zone, "bd.test.");
+                kc_send_busy(r, s);
+                kt_barrier();
+                CHECK_MSG(atomic_load(&g_ktc_zone) == NULL && !kc_rec("bd.test.", &z), "the zone was not deleted: the case shows nothing, %s", kc_recstr("bd.test."));
+                kt_forget("bd.test.");
+            }
+            CHECK(kc_scan_over(10000));
+            while (ch_next(&g_kmain, &m, 200)) {}
+            bool on = false;
+            const uint64_t n0 = db_ingest_fill_scan(&on);
+            db_ingest_config_changed();
+            bool cfg = false;
+            while (!cfg && ch_next(&g_kmain, &m, 10000)) cfg = m.type == KDB_T_CONFIG;
+            CHECK_MSG(cfg, "the new configuration was not looked at");
+            CHECK(kc_scan_over(10000));
+            n_scan[i] = (int)(db_ingest_fill_scan(&on) - n0);
+        }
+        printf("    a new configuration: %d scan(s) for what was left before, %d after the case\n", n_scan[0], n_scan[1]);
+        CHECK_MSG(n_scan[1] == 0, "a scan of the store waits to be made for a zone that is gone (%d)", n_scan[1]);
+    }
+    if (kc_case("undo-fails", "the commit of the secondary has no memory and the record cannot be put back: only the memory has the primary, and it is not taken out of it until the change is made")) {
+        const int64_t s = kc_new("uf.test.", 1);
+        kc_sec("uf.test.", s, 2);
+        kc_req_t *r = kc_want("uf.test.", 10000);
+        atomic_store(&g_kch_calls, 0);
+        atomic_store(&g_kch_left, 1);
+        atomic_store(&g_kch_mode, KCH_NOMEM);
+        atomic_store(&db_ingest_test_handover_hook, kc_hook);
+        atomic_store(&db_store_test_ho_fail[DBHO_UNDO], 1);
+        kc_send_sec(r, s, KC_MASTERS);
+        for (int i = 0; i < 2000 && atomic_load(&db_store_test_ho_fail[DBHO_UNDO]) > 0; i++) usleep(5000);
+        const bool undo = atomic_load(&db_store_test_ho_fail[DBHO_UNDO]) == 0;
+        r = kc_want("uf.test.", 15000);                                  /* (the settings are asked for again: not answered yet) */
+        atomic_store(&g_kch_mode, KCH_NONE);
+        atomic_store(&db_ingest_test_handover_hook, NULL);
+        CHECK_MSG(undo && atomic_load(&g_kch_calls) == 1 && kc_rec("uf.test.", &z) && (z.flags & STORE_F_NONSTORE) && kc_secondary("uf.test.") == 0,
+                  "no memory %d time(s), the record was not put back %d, %s, entry %d (want 0): the case shows nothing", atomic_load(&g_kch_calls), undo, kc_recstr("uf.test."), kc_secondary("uf.test."));
+        const char *why;
+        const int64_t end = mono_ms() + 2000;                            /* (a refusal for a moment says nothing) */
+        while ((zone_retire_process(true), why = dbreg_test_evict_why("default", "uf.test.")) != NULL && !strstr(why, "pinned") && mono_ms() < end) usleep(10000);
+        if (!why) wait_retired();
+        const int a = kc_ask_cold("uf.test.");
+        printf("    taken out of memory: %s; %s, %s\n", why ? why : "yes", kc_str(a), kc_recstr("uf.test."));
+        CHECK_MSG(why != NULL && a == 81, "the only data of the zone that can be served was taken out of memory: %s (want 192.0.2.81), %s", kc_str(a), kc_recstr("uf.test."));
+        kc_send_sec(r, s, KC_MASTERS);
+        const bool f = kc_finish("uf.test.", s, 20000);
+        const int b = kc_ask_after("uf.test.", 10000);
+        CHECK_MSG(r && f && b == 81, "the change made later: done %d, %s (want 192.0.2.81), %s", f, kc_str(b), kc_recstr("uf.test."));
+    }
+    if (kc_case("list-full", "more zones have a version that the store did not take than the list of them has places: every one is stored once the writes work, also when the zones of the list are gone by then")) {
+        atomic_store(&db_ingest_test_again_max, 1);
+        for (int i = 0; i < 2; i++) {                                    /* 0: the zone that has the place is written, 1: it is deleted */
+            const char *zn[2] = { i ? "lf3.test." : "lf1.test.", i ? "lf4.test." : "lf2.test." };
+            int64_t s[2];
+            int a = KC_DROP;
+            for (int k = 0; k < 2; k++) {
+                s[k] = kc_new(zn[k], 1);
+                CHECK(attach_mem(zn[k], 5000));
+            }
+            atomic_store(&g_kw_err, -EIO);
+            for (int k = 0; k < 2; k++) {
+                kc_pri(zn[k], s[k], 3);
+                kc_send_pri(kc_want(zn[k], 10000), s[k], 2);
+                CHECK_MSG(kc_until(zn[k], 82, 10000, &a), "%s: %s (want 192.0.2.82)", zn[k], kc_str(a));
+            }
+            /* what the scan asked for meanwhile is answered too, with the same version: a request without an answer stays in flight, and the zone is not asked for again */
+            CHECK(kc_scan_over(10000));
+            kc_poll(200);
+            kc_req_t *r;
+            for (int k = 0; k < 2; k++)
+                while ((r = kc_open(zn[k])) != NULL) CHECK_MSG(kw_send_failing(r, zn[k], s[k], 2), "%s: the version of a second answer was not written in 10 s", zn[k]);
+            const int n = kc_count(zn[1]);
+            if (i == 0) {
+                atomic_store(&g_kw_err, 0);
+                CHECK_MSG(kw_stored(zn[0], 2, 15000), "%s, which has the place: %s", zn[0], kc_recstr(zn[0]));
+            } else {
+                kc_change(zn[0], s[0], KDB_CH_DELETE, 0, 0, false);      /* (its place is given back at the time of its next write; a delete starts no scan) */
+            }
+            r = kc_want(zn[1], 30000);                                   /* (the next write of the deleted zone is as far away as the writes have failed until now) */
+            CHECK_MSG(r != NULL && kc_count(zn[1]) > n, "%s, which found no place: nothing asks for it in 30 s after %s, %s", zn[1], i ? "the list was emptied" : "the writes work again", kc_recstr(zn[1]));
+            if (i == 1 && r) {                                           /* (the writes fail still: it gets the place, and is written from there) */
+                CHECK_MSG(kw_send_failing(r, zn[1], s[1], 2), "%s: the version was not written in 10 s", zn[1]);
+                CHECK_MSG(kc_rec(zn[1], &z) && z.serial == 1 && (z.flags & STORE_F_STALE), "%s: %s (want serial 1, STALE)", zn[1], kc_recstr(zn[1]));
+            } else {
+                kc_send_pri(r, s[1], 2);
+            }
+            atomic_store(&g_kw_err, 0);
+            CHECK_MSG(kw_stored(zn[1], 2, 15000), "%s: %s (want STORED, serial 2)", zn[1], kc_recstr(zn[1]));
+        }
+        atomic_store(&db_ingest_test_again_max, 0);
+    }
+    if (kc_case("limit-raised", "a new version of a primary is over a limit of the configuration: it is asked for again when the configuration changes, a version that is refused for what it is, is not")) {
+        const int64_t s1 = kc_new("lr1.test.", 1), s2 = kc_new("lr2.test.", 1);
+        static server_config_t lcfg;                                     /* (as in the case `limit`) */
+        lcfg = g_kcfg;
+        lcfg.generation++;
+        lcfg.zv.max_records = 1;
+        lcfg.zv.set |= ZV_MAX_RECORDS;
+        kc_pri("lr1.test.", s1, 3);
+        kc_pri("lr2.test.", s2, 3);
+        kc_req_t *r1 = kc_want("lr1.test.", 10000), *r2 = kc_want("lr2.test.", 10000);
+        CHECK(r1 && r2);
+        if (!r1 || !r2) return;
+        r2->done = true;
+        send_bad_zone(g_kf[0], &g_ke, "lr2.test.", 2, r2->id, s2);      /* (no image of a zone: no configuration makes it right) */
+        atomic_store_explicit(&g_config_db.active, &lcfg, memory_order_release);
+        kc_send_pri(r1, s1, 2);
+        for (int i = 0; i < 2000 && !(kc_rec("lr1.test.", &z) && (z.flags & STORE_F_REJECTED_NEW)); i++) usleep(5000);
+        atomic_store_explicit(&g_config_db.active, &g_kcfg, memory_order_release);
+        const bool rej1 = kc_rec("lr1.test.", &z) && (z.flags & STORE_F_REJECTED_NEW), rej2 = kc_rec("lr2.test.", &z) && (z.flags & STORE_F_REJECTED_NEW);
+        const int a = kc_ask_cold("lr1.test.");
+        CHECK_MSG(rej1 && rej2 && a == 81, "refused: lr1 %s, %s (want 192.0.2.81), lr2 %s", kc_recstr("lr1.test."), kc_str(a), kc_recstr("lr2.test."));
+        CHECK(kc_scan_over(10000));
+        db_ingest_config_changed();                                      /* (the limit is gone) */
+        r1 = kc_want("lr1.test.", 10000);
+        CHECK_MSG(r1 != NULL, "the version that was over the limit is not asked for in 10 s after the new configuration: %s", kc_recstr("lr1.test."));
+        kc_poll(1000);
+        CHECK_MSG(kc_open("lr2.test.") == NULL, "a version that no configuration makes right was asked for again");
+        kc_send_pri(r1, s1, 2);
+        CHECK_MSG(!r1 || kw_stored("lr1.test.", 2, 10000), "with the limit gone: %s", kc_recstr("lr1.test."));
+    }
+    if (kc_case("deleted-install", "a primary in memory is deleted between the look at its entry and the install of its new version: the entry is held, its memory is not given back")) {
+        const int64_t s = kc_new("di.test.", 1);
+        CHECK(attach_mem("di.test.", 5000));
+        kc_pri("di.test.", s, 3);
+        kc_req_t *r = kc_want("di.test.", 10000);
+        CHECK(r != NULL);
+        g_kti_sid = s;
+        atomic_store(&g_kti_refs, -1);
+        atomic_store(&g_kti_deleted, -1);
+        atomic_store(&db_ingest_test_sec_look_hook, kt_look_hook);
+        kc_send_pri(r, s, 2);
+        kt_barrier();
+        atomic_store(&db_ingest_test_sec_look_hook, NULL);
+        snapshot_apply_db_delta();
+        const int refs = atomic_load(&g_kti_refs), del = atomic_load(&g_kti_deleted), k = kc_secondary("di.test.");
+        CHECK_MSG(del == 1, "the zone was not deleted in the window (%d): the case shows nothing", del);
+        CHECK_MSG(refs > 0, "nothing holds the entry after the delete while the new version is installed into it (references %d, want 1): its memory would have been given back", refs);
+        CHECK_MSG(k == -1 && !kc_rec("di.test.", &z), "the deleted zone is there: entry %d (want -1), %s", k, kc_recstr("di.test."));
+        zone_db_entry_t *const e = atomic_exchange(&g_kti_entry, NULL);
+        if (e) xfr_entry_release(e);
+        kt_forget("di.test.");
+    }
+    if (kc_case("newer-settings", "newer settings are recorded between the commit of the secondary and the write that takes the image of the primary away: both happen")) {
+        const int64_t s = kc_new("nw.test.", 1);
+        g_kch_zone = "nw.test.";
+        g_kch_sid = s;
+        atomic_store(&g_kcd_calls, 0);
+        atomic_store(&g_kcd_mode, KCD_SETTINGS);
+        atomic_store(&db_ingest_test_handover_done_hook, kc_done_hook);
+        CHECK(kc_become("nw.test.", s));
+        atomic_store(&db_ingest_test_handover_done_hook, NULL);
+        CHECK_MSG(atomic_load(&g_kcd_calls) == 1 && kc_rec("nw.test.", &z) && z.state == STORE_STATE_KNOWN && (z.flags & STORE_F_NONSTORE) && z.stamp_gen == 3, "the window %d, %s (want KNOWN, NONSTORE, stamp 3)",
+                  atomic_load(&g_kcd_calls), kc_recstr("nw.test."));
+        kc_req_t *r = kc_want("nw.test.", 15000);
+        CHECK_MSG(r != NULL, "the newer settings are not asked for in 15 s, %s", kc_recstr("nw.test."));
+        kc_send_sec(r, s, KC_MASTERS);
+        kt_barrier();
+        const int a = kc_ask("nw.test.");
+        CHECK_MSG(a == 81 && kc_secondary("nw.test.") == 1 && kc_copy_serial("nw.test.") == 1, "%s (want 192.0.2.81), entry %d (want 1), the copy serial %u (want 1)", kc_str(a), kc_secondary("nw.test."),
+                  (unsigned)kc_copy_serial("nw.test."));
+    }
+    if (kc_case("refused-done", "the loader refuses the settings of the new secondary before the write that takes the image of the primary away: the zone stays marked as refused")) {
+        const int64_t s = kc_new("rd.test.", 1);
+        const uint16_t both = STORE_F_REJECTED_NEW | STORE_F_REJ_LIMIT;
+        g_kch_zone = "rd.test.";
+        g_kch_sid = s;
+        atomic_store(&g_kcd_calls, 0);
+        atomic_store(&g_kcd_mode, KCD_REFUSED);
+        atomic_store(&db_ingest_test_handover_done_hook, kc_done_hook);
+        CHECK(kc_become("rd.test.", s));
+        atomic_store(&db_ingest_test_handover_done_hook, NULL);
+        const bool have = kc_rec("rd.test.", &z);
+        CHECK_MSG(atomic_load(&g_kcd_calls) == 1 && have && z.state == STORE_STATE_KNOWN && (z.flags & STORE_F_NONSTORE) && (z.flags & both) == both,
+                  "the window %d, %s, flags %#x (want KNOWN, NONSTORE and the two marks %#x)", atomic_load(&g_kcd_calls), kc_recstr("rd.test."), have ? (unsigned)z.flags : 0u, (unsigned)both);
+        kc_change("rd.test.", s, KDB_CH_DELETE, 0, 0, false);
+    }
+    if (kc_case("settings-missing", "the record of the primary names settings whose text the store does not have: its data cannot be used, the secondary is made without it and answers after its first transfer")) {
+        const int64_t s = kc_new("sg.test.", 1);
+        store_t *st = db_store_handle();
+        CHECK(kc_rec("sg.test.", &z));
+        CHECK(store_set_digest(st, (uint16_t)store_view_id(st, "default"), "sg.test", 7, z.serial, 0x7FFFFF, z.digest, 0, 0) == 0);
+        kc_sec("sg.test.", s, 2);
+        CHECK_MSG(kc_finish("sg.test.", s, 40000), "no secondary in 40 s");
+        if (kc_secondary("sg.test.") == 1) {
+            kc_transfer("sg.test.", 3);
+            const int a = kc_ask_after("sg.test.", 10000);
+            CHECK_MSG(a == 83 && kc_rec("sg.test.", &z) && z.state == STORE_STATE_KNOWN, "after the transfer: %s (want 192.0.2.83), %s (want KNOWN)", kc_str(a), kc_recstr("sg.test."));
+        }
+    }
+}
+
+/* phases 9 and 10: the process ends and starts again, with no loader */
+enum { KT_OVER = 0, KT_CONS, KT_BACK, KT_N };
+static const struct { const char *zone, *what; int want; } g_ktz[KT_N] = {
+    { "t1.test.", "changed back during its first transfer, and the record could not be written", 83 },
+    { "t2.test.", "a secondary without a copy, then a catalog consumer (0: anything but the old data)", 0 },
+    { "t3.test.", "a secondary without a copy that is to be a primary again, whose body has not come: the only stored data", 81 },
+};
+/* (in a process in which no write has failed yet) the first minute after the start of the machine: a write that fails is logged, at once, and every kind of failure by itself */
+static void kt_first_minute(void) {
+    int n[4];
+    bool made = false;
+    const int64_t s = kc_new("fm1.test.", 1), s2 = kc_new("fm2.test.", 1);
+    /* a record that cannot be written */
+    log_count("could not be written to the store");
+    t_uptime_ns = 10 * 1000000000LL;
+    atomic_store(&db_store_test_ho_fail[DBHO_OPEN], 1);
+    CHECK(!db_store_handover_open("default", "fm1.test.", &made) && atomic_load(&db_store_test_ho_fail[DBHO_OPEN]) == 0);
+    n[0] = atomic_load(&g_log_lines);
+    /* the old name of a renamed zone that cannot be deleted */
+    t_uptime_ns = 3 * 1000000000LL;
+    t_kw_del = true;
+    log_count("the old name");
+    (void)kc_move("fm3.test.", s, KDB_ZK_PRIMARY, 2);
+    n[1] = atomic_load(&g_log_lines);
+    t_uptime_ns = 100 * 1000000000LL;                                    /* (after the first minute) */
+    log_count("the old name");
+    (void)kc_move("fm3.test.", s, KDB_ZK_PRIMARY, 2);
+    n[2] = atomic_load(&g_log_lines);
+    /* ... and no word of the store about it; 20 seconds later the store cannot delete another zone, more than a minute after its last line */
+    t_uptime_ns = 300 * 1000000000LL;
+    atomic_store(&db_store_test_ren_delete_fail, 1);
+    (void)kc_move("fm3.test.", s, KDB_ZK_PRIMARY, 2);
+    CHECK(atomic_load(&db_store_test_ren_delete_fail) == 0);
+    t_uptime_ns = 320 * 1000000000LL;
+    log_count("the delete of zone");
+    CHECK(dbreg_delete("default", "fm2.test.", s2) < 0);
+    n[3] = atomic_load(&g_log_lines);
+    t_kw_del = false;
+    t_uptime_ns = 0;
+    log_count(NULL);
+    store_zone_t z;
+    CHECK_MSG(kc_rec("fm1.test.", &z) && kc_rec("fm2.test.", &z), "a delete that was to fail worked: fm1 %s, fm2 %s", kc_recstr("fm1.test."), kc_recstr("fm2.test."));
+    printf("    lines of the log: a record 10 s after the start %d, an old name after 3 s %d, after 100 s %d, a zone 20 s later %d\n", n[0], n[1], n[2], n[3]);
+    CHECK_MSG(n[0] == 1 && n[1] == 1, "a write that failed in the first minute after the start was not logged: the record %d, the old name %d (want 1 each)", n[0], n[1]);
+    CHECK_MSG(n[2] == 1, "the line about the old name is missing, for the store's own line about the same delete: %d (want 1)", n[2]);
+    CHECK_MSG(n[3] == 1, "a delete that failed was not logged, for a line about a renamed zone 20 s before: %d (want 1)", n[3]);
+}
+
+/* (before any zone waits for the store in this process: the line is written at most once a minute) the root zone, a primary: the store cannot hold it, so it does not wait for the store, and nothing is said of it */
+static void kt_root(void) {
+    const int64_t s = ++g_ksid;
+    log_count("served from memory in a version that the store could not take");
+    kc_change(".", s, KDB_CH_UPSERT, KDB_ZK_PRIMARY, 1, false);
+    kc_req_t *r = kc_want(".", 10000);
+    zone_image_t *img = zi_from_text(".", "$ORIGIN .\n$TTL 300\n. SOA ns1.test. host.test. 1 3600 600 86400 300\n. NS ns1.test.\nns1.test. A 192.0.2.1\n");
+    CHECK(r && img);
+    if (r && img) {
+        r->done = true;
+        zi_zone_msgs(&g_ke, 0, ".", s, 1, img, r->id, NULL, NULL, 0, 1);
+        ch_send(g_kf[0], &g_ke);
+    }
+    zone_image_free(img);
+    for (int i = 0; i < 2000 && kc_secondary(".") != 0; i++) usleep(5000);
+    kt_barrier();
+    const int n = atomic_load(&g_log_lines);
+    log_count(NULL);
+    CHECK_MSG(kc_secondary(".") == 0, "the root zone was not installed: entry %d (want 0)", kc_secondary("."));
+    CHECK_MSG(n == 0, "the root zone is said to wait for the store, %d line(s)", n);
+    kc_change(".", s, KDB_CH_DELETE, 0, 0, false);
+    snapshot_apply_db_delta();
+}
+
+static void kt_leave(void) {
+    kt_first_minute();
+    kt_root();
+    const int64_t s2 = kc_new(g_ktz[KT_CONS].zone, 1);
+    atomic_store(&xfr_store_test_put_fail, 1);
+    CHECK(kc_become(g_ktz[KT_CONS].zone, s2));
+    atomic_store(&xfr_store_test_put_fail, 0);
+    kc_change(g_ktz[KT_CONS].zone, s2, KDB_CH_UPSERT, KDB_ZK_CATALOG, 3, false);
+    const int64_t s3 = kc_new(g_ktz[KT_BACK].zone, 1);
+    atomic_store(&xfr_store_test_put_fail, 1);
+    CHECK(kc_become(g_ktz[KT_BACK].zone, s3));
+    atomic_store(&xfr_store_test_put_fail, 0);
+    kc_pri(g_ktz[KT_BACK].zone, s3, 3);
+    CHECK_MSG(kc_secondary(g_ktz[KT_BACK].zone) == 1 && kc_ask_after(g_ktz[KT_BACK].zone, 10000) == 81, "%s: entry %d (want 1), %s", g_ktz[KT_BACK].zone, kc_secondary(g_ktz[KT_BACK].zone), kc_recstr(g_ktz[KT_BACK].zone));
+    (void)kt_overtaken(g_ktz[KT_OVER].zone, 1000000);                    /* (the last: none is written any more) */
+    usleep(1000000);                                                     /* (a window, as in kn_leave()) */
+    kc_settle();
+    for (int i = 0; i < KT_N; i++) printf("    %s, %s: %s, the copy serial %u\n", g_ktz[i].zone, g_ktz[i].what, kc_recstr(g_ktz[i].zone), (unsigned)kc_copy_serial(g_ktz[i].zone));
+}
+static void kt_restarted(void) {
+    int a[KT_N] = { 0 };
+    int old[KT_N] = { 0 };
+    const int64_t t0 = mono_ms();
+    while (mono_ms() - t0 < 4000) {                                      /* (a window: the restores are over long before) */
+        snapshot_apply_db_delta();
+        for (int i = 0; i < KT_N; i++) old[i] += (a[i] = kc_ask_stored(g_ktz[i].zone)) == 81;
+        usleep(10000);
+    }
+    for (int i = 0; i < KT_N; i++)
+        CHECK_MSG((old[i] == 0 || g_ktz[i].want == 81) && (g_ktz[i].want == 0 || a[i] == g_ktz[i].want), "%s, %s; after the restart: %s (want 192.0.2.%d), the old data %d time(s), %s, the copy serial %u", g_ktz[i].zone, g_ktz[i].what,
+                  kc_str(a[i]), g_ktz[i].want, old[i], kc_recstr(g_ktz[i].zone), (unsigned)kc_copy_serial(g_ktz[i].zone));
+}
+
+/* phase 11: a loader that sends its zones in batches, and a zone the store has no record of: the write fails */
+static void kt_batch(void) {
+    kdb_msg_t m;
+    store_zone_t z;
+    g_kold = true;
+    kc_hello();
+    atomic_store(&g_kw_err, -EIO);
+    p_batch_begin(g_ka[0], &g_ke, 1, KDB_BATCH_DIFF, 0);
+    send_zone(g_ka[0], &g_ke, "bn.test.", 1, 0, 4001);
+    p_batch_end(g_ka[0], &g_ke, 1, 1, 0);
+    const bool got = p_result(&g_kmain, &m, STORE_IO_WAIT_MS);
+    snapshot_apply_db_delta();
+    const int a = kc_ask_after("bn.test.", 10000);
+    CHECK_MSG(got && atomic_load(&g_kw_tries) > 0 && !kc_rec("bn.test.", &z) && a == 81, "the batch: answered %d, %d write(s) failed, %s, %s (want 192.0.2.81): the case shows nothing", got,
+              atomic_load(&g_kw_tries), kc_recstr("bn.test."), kc_str(a));
+    const char *why = dbreg_test_evict_why("default", "bn.test.");
+    printf("    the write failed, no record: %s, taken out of memory: %s\n", kc_str(a), why ? why : "yes");
+    CHECK_MSG(why != NULL, "the only data of the zone was taken out of memory");
+    atomic_store(&g_kw_err, 0);
+    CHECK_MSG(kw_stored("bn.test.", 1, 20000), "20 s after the writes work again the zone is not in the store: %s", kc_recstr("bn.test."));
+}
+
+/* phase 12: two views with a database each, and one of them, or both, cannot be read.  The times are judged against the next try of view A ("default"): it comes no earlier than its pause after the read that
+ * failed, so what view B ("other") does before it did not wait for A.  Then a scan that is held (the store threads are behind, and the fill has its share on its way): a zone of the list is tried */
+enum { KV_NA = 10, KV_NB = 10, KV_NF = 6 };
+typedef struct { char zn[KV_NA][32]; int64_t sid[KV_NA], failed_ms; int probes, early, many; } kv_a_t;
+static void kv_view(int v) {
+    g_pview = (uint16_t)v;
+    g_pvname = v ? "other" : "default";
+}
+static kc_req_t *kv_open(const kv_a_t *a, int *n) {
+    kc_req_t *r = NULL;
+    int k = 0;
+    for (int i = 0; i < KV_NA; i++) {
+        kc_req_t *const q = kc_open(a->zn[i]);
+        if (!q) continue;
+        r = q;
+        k++;
+    }
+    if (n) *n = k;
+    return r;
+}
+static int64_t kv_pause(const kv_a_t *a) { return a->probes >= 6 ? 60000 : (int64_t)1000 << a->probes; }
+/* the next try of view A: waited for */
+static kc_req_t *kv_probe(kv_a_t *a) {
+    kc_req_t *r = NULL;
+    int n = 0;
+    for (const int64_t end = mono_ms() + kv_pause(a) + 60000; !(r = kv_open(a, &n)) && mono_ms() < end;) kc_poll(20);
+    if (!r) return NULL;
+    a->early += mono_ms() - a->failed_ms < kv_pause(a) - 50;
+    a->many += n > 1;
+    return r;
+}
+/* all zones of A are on their way: every read fails */
+static void kv_a_away(kv_a_t *a) {
+    kv_view(0);
+    a->probes = 0;
+    a->failed_ms = mono_ms();
+    for (int i = 0; i < KV_NA; i++) kc_send_failed(kc_open(a->zn[i]), true);
+}
+/* every request for the zones is answered until all are stored with this serial, or stop (a zone of view A is asked for), or the time is over */
+static int kv_store(char (*zn)[32], const int64_t *sid, int n, uint32_t serial, const kv_a_t *stop, int ms) {
+    const int64_t end = mono_ms() + ms;
+    for (;;) {
+        int left = 0;
+        store_zone_t z;
+        kc_poll(10);
+        for (int i = 0; i < n; i++) {
+            kc_req_t *r = kc_open(zn[i]);
+            if (r) kc_send_pri(r, sid[i], serial);
+            left += !(kc_rec(zn[i], &z) && z.state == STORE_STATE_STORED && z.serial == serial && !(z.flags & STORE_F_STALE));
+        }
+        if (left == 0 || (stop && kv_open(stop, NULL)) || mono_ms() >= end) return left;
+    }
+}
+/* a pass of the view in hand: the zones of the test's database that are its own (by their names: va, vh: "default") */
+static void kv_pass(void) {
+    static pz_t z[64];
+    kdb_msg_t m;
+    int n = 0;
+    for (int i = 0; i < g_nkz; i++)
+        if ((g_kz[i].name[1] == 'a' || g_kz[i].name[1] == 'h') == (g_pview == 0)) z[n++] = g_kz[i];
+    p_batch_begin(g_ka[0], &g_ke, g_kbid, KDB_BATCH_FULL, 0);
+    p_manifest_begin(g_ka[0], &g_ke, g_kbid, (uint64_t)n, ++g_kcur, true);
+    p_manifest_page(g_ka[0], &g_ke, g_kbid, 0, z, n);
+    p_manifest_end(g_ka[0], &g_ke, g_kbid, (uint64_t)n, 0, g_kcur, true);
+    p_batch_end(g_ka[0], &g_ke, g_kbid++, (uint32_t)n, 0);
+    const bool ok = p_result(&g_kmain, &m, STORE_IO_WAIT_MS);
+    CHECK_MSG(ok && n > 0 && m.u.batch_result.n_deleted == 0 && m.u.batch_result.n_rejected == 0, "the pass of view %u (%d zones): answered %d, deleted %u, rejected %u", (unsigned)g_pview, n, ok,
+              ok ? (unsigned)m.u.batch_result.n_deleted : 0u, ok ? (unsigned)m.u.batch_result.n_rejected : 0u);
+}
+static _Atomic bool g_kv_hold;
+static _Atomic int g_kv_in, g_kv_out;
+static void kv_batch_hook(dbdir_rec_t *r) {                              /* (a store thread, before it registers what it attached: no lock is held) */
+    (void)r;
+    if (!atomic_load(&g_kv_hold)) return;
+    atomic_fetch_add(&g_kv_in, 1);
+    for (int i = 0; i < 120000 && atomic_load(&g_kv_hold); i++) usleep(1000);
+    atomic_fetch_add(&g_kv_out, 1);
+}
+static void kv_cases(void) {
+    static kv_a_t a;
+    static const char *const hz[3] = { "vh0.test.", "vh1.test.", "vh2.test." };
+    char bn[KV_NB][32], nn[3][32];
+    int64_t bs[KV_NB], ns[3];
+    g_ing_fetch_timeout_ms = 120000;                                     /* (what is on its way here stays so until it is answered) */
+    for (int i = 0; i < 3; i++) (void)kc_new(hz[i], 1);                  /* (for the store threads, below) */
+    for (int i = 0; i < KV_NA; i++) {
+        snprintf(a.zn[i], sizeof(a.zn[i]), "va%d.test.", i);
+        a.sid[i] = ++g_ksid;
+        kc_pri(a.zn[i], a.sid[i], 1);
+    }
+    kv_view(1);
+    for (int i = 0; i < 3; i++) {
+        snprintf(nn[i], sizeof(nn[i]), "vn%d.test.", i);
+        ns[i] = ++g_ksid;
+    }
+    for (int i = 0; i < KV_NB; i++) {
+        snprintf(bn[i], sizeof(bn[i]), "vb%d.test.", i);
+        bs[i] = ++g_ksid;
+        kc_pri(bn[i], bs[i], 1);
+    }
+    for (int i = 0; i < KV_NA; i++) CHECK_MSG(kc_want(a.zn[i], 10000) != NULL, "%s was not asked for", a.zn[i]);
+    for (int i = 0; i < KV_NB; i++) CHECK_MSG(kc_want(bn[i], 10000) != NULL, "%s was not asked for", bn[i]);
+    CHECK_MSG(kc_scan_over(10000), "the scan did not end with every zone on its way: the case shows nothing");
+
+    /* -- A alone is away: one WARNING, and its tries at their times */
+    log_count("' cannot be read (");
+    kv_a_away(&a);
+    while (a.probes < 5) {                                               /* (after the fifth the pause is 32 seconds: the time that B has below) */
+        kc_req_t *r = kv_probe(&a);
+        CHECK_MSG(r != NULL, "view A is away: no try after its pause of %lld ms", (long long)kv_pause(&a));
+        if (!r) return;
+        a.failed_ms = mono_ms();
+        a.probes++;
+        kc_send_failed(r, true);
+    }
+    CHECK_MSG(atomic_load(&g_log_lines) == 1 && a.early == 0 && a.many == 0, "view A alone is away: %d line(s) that a database cannot be read (want 1), %d tries too early, %d of more than one zone", atomic_load(&g_log_lines), a.early, a.many);
+
+    /* -- B is away too.  Some of its reads fail a while before the view is found away: these are due on the list first, and the next time the list looks at is the one of B's own try */
+    kv_view(1);
+    int bt[3] = { 0, 0, 0 };
+    int64_t t0 = mono_ms(), at[3] = { 0, 0, 0 };
+    for (int i = 0; i < 7; i++) kc_send_failed(kc_open(bn[i]), true);
+    kc_poll(300);
+    for (int i = 7; i < KV_NB; i++) kc_send_failed(kc_open(bn[i]), true);
+    for (int k = 0; k < 3; k++) {                                        /* (three tries of B: after 1, 3 and 7 seconds.  Before the third the zone that was tried last is due: the list looks, and the next time is B's again) */
+        kc_req_t *r = NULL;
+        while (!r && !kv_open(&a, NULL) && mono_ms() - t0 < 60000) {
+            kc_poll(20);
+            for (int i = 0; i < KV_NB && !r; i++) r = kc_open(bn[i]);
+        }
+        at[k] = mono_ms() - t0;
+        bt[k] = r != NULL;
+        if (k == 1) {
+            const int lines = atomic_load(&g_log_lines);
+            CHECK_MSG(lines == 2, "both views are away: %d line(s) that a database cannot be read (want 2, one for each)", lines);
+            log_count("' can be read again");
+        }
+        if (k < 2) kc_send_failed(r, true);
+        else kc_send_pri(r, r ? bs[r->name[2] - '0'] : 0, 1);            /* (B is back) */
+    }
+    printf("    both views are away: B was tried %d, %d, %d after %lld, %lld, %lld ms, view A's next try is due %lld ms after its last\n", bt[0], bt[1], bt[2], (long long)at[0], (long long)at[1], (long long)at[2], (long long)kv_pause(&a));
+    CHECK_MSG(bt[0] && bt[1] && bt[2], "both views are away: view A was tried before view B's tries (%d, %d, %d) came: B waits for A's time", bt[0], bt[1], bt[2]);
+
+    /* -- B is back, A is not: B's zones are asked for at once, a change of B too, and a zone of B that fails once comes at its own time; A is not tried for it */
+    int left = kv_store(bn, bs, KV_NB, 1, &a, 60000);
+    CHECK_MSG(left == 0 && !kv_open(&a, NULL) && atomic_load(&g_log_lines) == 1, "view B is back: %d of its zones not stored, view A was asked for %d (want 0), %d line(s) that a database can be read again (want 1)",
+              left, kv_open(&a, NULL) != NULL, atomic_load(&g_log_lines));
+    t0 = mono_ms();
+    kc_pri(nn[0], ns[0], 1);
+    left = kv_store(&nn[0], &ns[0], 1, 1, &a, 60000);
+    const int64_t t1 = mono_ms() - t0;
+    CHECK_MSG(left == 0 && !kv_open(&a, NULL), "a change of view B while A is away: stored %d after %lld ms, view A was asked for %d (want stored before A's next try)", left == 0, (long long)t1, kv_open(&a, NULL) != NULL);
+    kv_pass();                                                           /* (a pass of B: a plain schema makes one for every change.  It says nothing of A: kv_probe() below counts a try before its time) */
+    kc_poll(500);
+    CHECK_MSG(!kv_open(&a, NULL), "a pass of view B while view A is away: A's zones are asked for before its time");
+    kc_pri(nn[1], ns[1], 1);
+    kc_req_t *r = kc_want(nn[1], 10000);
+    t0 = mono_ms();
+    kc_send_failed(r, true);
+    const bool first = r != NULL;
+    for (r = NULL; !(r = kc_open(nn[1])) && !kv_open(&a, NULL) && mono_ms() - t0 < 60000;) kc_poll(20);
+    const int64_t t2 = mono_ms() - t0;
+    printf("    view A is away: a change of B was stored after %lld ms, a zone of B that failed once was asked for again after %lld ms\n", (long long)t1, (long long)t2);
+    CHECK_MSG(first && r != NULL && t2 >= 950, "a zone of view B that failed once: asked for %d, again %d after %lld ms (want after its second, and before A's next try)", first, r != NULL, (long long)t2);
+    left = kv_store(&nn[1], &ns[1], 1, 1, NULL, 20000);
+    CHECK_MSG(left == 0, "%s is not stored", nn[1]);
+
+    /* -- A is back */
+    r = kv_probe(&a);
+    CHECK_MSG(r != NULL && a.early == 0 && a.many == 0, "view A: tried %d, %d tries too early, %d of more than one zone", r != NULL, a.early, a.many);
+    log_count("' can be read again");
+    kv_view(0);
+    left = kv_store(a.zn, a.sid, KV_NA, 1, NULL, 20000);
+    CHECK_MSG(left == 0 && atomic_load(&g_log_lines) == 1, "view A is back: %d zones not stored in 20 s, %d line(s) that its database can be read again (want 1)", left, atomic_load(&g_log_lines));
+    CHECK_MSG(kc_scan_over(10000), "the scan did not end");
+
+    /* -- a zone of A whose settings are refused waits for something new: a pass of B is nothing new */
+    const int64_t hs = ++g_ksid;
+    kc_sec("vh9.test.", hs, 1);
+    r = kc_want("vh9.test.", 10000);
+    CHECK(r != NULL);
+    kc_send_sec(r, hs, NULL);
+    kc_poll(300);
+    CHECK_MSG(kc_scan_over(10000), "the scan did not end");
+    const int hn = kc_count("vh9.test.");
+    kv_view(1);
+    kv_pass();
+    for (t0 = mono_ms(); mono_ms() - t0 < 1500;) kc_poll(50);            /* (a window) */
+    CHECK_MSG(kc_count("vh9.test.") == hn, "refused settings of view A were asked for %d more time(s) after a pass of view B", kc_count("vh9.test.") - hn);
+    kv_view(0);
+    kc_change("vh9.test.", hs, KDB_CH_DELETE, 0, 0, false);
+
+    /* -- A is away once more, and the loader lists A again (its database can be read): every zone of A is asked for, whatever its pause */
+    for (int i = 0; i < KV_NA; i++) kc_pri(a.zn[i], a.sid[i], 5);
+    for (int i = 0; i < KV_NA; i++) CHECK_MSG(kc_want(a.zn[i], 10000) != NULL, "%s was not asked for", a.zn[i]);
+    CHECK_MSG(kc_scan_over(10000), "the scan did not end");
+    kv_a_away(&a);
+    while (a.probes < 3 && (r = kv_probe(&a)) != NULL) {
+        a.failed_ms = mono_ms();
+        a.probes++;
+        kc_send_failed(r, true);
+    }
+    kc_poll(300);
+    kv_view(0);
+    kv_pass();
+    int open = 0;
+    for (t0 = mono_ms(); mono_ms() - t0 < 6000 && open < KV_NA;) {       /* (before the pause of 8 seconds is over) */
+        kc_poll(20);
+        (void)kv_open(&a, &open);
+    }
+    CHECK_MSG(a.probes == 3 && open == KV_NA, "view A is away and listed again: %d of its %d zones are asked for %lld ms after the pass", open, KV_NA, (long long)(mono_ms() - t0));
+    left = kv_store(a.zn, a.sid, KV_NA, 5, NULL, 20000);
+    CHECK_MSG(left == 0 && kc_scan_over(10000), "view A: %d zones are not stored", left);
+
+    /* -- the scan is held: the store threads are behind with attaches, so that the fill makes no request above its share, which B's bodies have.  Zones are wanted, so the scan is on; a try of A cannot come from
+     *    it, and is made from the list */
+    for (int i = 0; i < KV_NA; i++) kc_pri(a.zn[i], a.sid[i], 6);
+    kv_view(1);
+    for (int i = 0; i < KV_NF; i++) kc_pri(bn[i], bs[i], 2);             /* (the share is a quarter of fetch-concurrency: 4) */
+    bool all = true;
+    for (int i = 0; i < KV_NA; i++) all &= kc_want(a.zn[i], 10000) != NULL;
+    for (int i = 0; i < KV_NF; i++) all &= kc_want(bn[i], 10000) != NULL;
+    CHECK_MSG(all && kc_scan_over(10000), "the second versions were not all asked for, or the scan did not end");
+    db_store_test_batch_hook = kv_batch_hook;
+    atomic_store(&g_kv_hold, true);
+    int held = 0;
+    for (int i = 0; i < 3; i++) {                                        /* (the two store threads take one each, the third request waits) */
+        held += attach_request(hz[i]);
+        for (int k = 0; i < 2 && k < 5000 && atomic_load(&g_kv_in) <= i; k++) usleep(1000);
+    }
+    bool behind = false, on = false;
+    for (int k = 0; k < 10000 && !behind; k++) {
+        uint32_t att;
+        park_fg_attach(&att, &behind);
+        if (!behind) usleep(1000);
+    }
+    CHECK_MSG(held == 3 && atomic_load(&g_kv_in) == 2 && behind, "the store threads are not held: %d requests, %d threads, behind %d: the case shows nothing", held, atomic_load(&g_kv_in), behind);
+    usleep(20000);                                                       /* (the ingest thread reads it at most once a millisecond) */
+    kc_pri(nn[2], ns[2], 1);                                             /* (a zone for the scan) */
+    for (int k = 0; k < 10000 && (db_ingest_fill_scan(&on), !on); k++) usleep(1000);
+    kc_poll(200);
+    CHECK_MSG(on && kc_count(nn[2]) == 0, "the scan is not held: on %d, the zone that it would find was asked for %d time(s): the case shows nothing", on, kc_count(nn[2]));
+    kv_a_away(&a);
+    t0 = mono_ms();
+    while (!(r = kv_open(&a, NULL)) && mono_ms() - t0 < 30000) kc_poll(20);
+    on = false;
+    (void)db_ingest_fill_scan(&on);
+    printf("    the scan is held: view A was tried %d after %lld ms, the scan on %d, its zone asked for %d time(s)\n", r != NULL, (long long)(mono_ms() - t0), on, kc_count(nn[2]));
+    CHECK_MSG(r != NULL && on && kc_count(nn[2]) == 0, "the scan is held: view A tried %d in %lld ms (want 1: a zone of the list), the scan on %d (want 1), its zone asked for %d time(s) (want 0)", r != NULL,
+              (long long)(mono_ms() - t0), on, kc_count(nn[2]));
+    atomic_store(&g_kv_hold, false);
+    for (int k = 0; k < 10000 && atomic_load(&g_kv_out) < atomic_load(&g_kv_in); k++) usleep(1000);
+    db_store_test_batch_hook = NULL;
+    left = kv_store(a.zn, a.sid, KV_NA, 6, NULL, 60000);
+    kv_view(1);
+    left += kv_store(bn, bs, KV_NF, 2, NULL, 20000);
+    left += kv_store(&nn[2], &ns[2], 1, 1, NULL, 20000);
+    CHECK_MSG(left == 0, "the store threads go on and the databases can be read: %d zones are not stored", left);
+    log_count(NULL);
+    kv_view(0);
+    g_ing_fetch_timeout_ms = 30000;
+}
+
+/* phase 13: an unlogged first fill, and the database of one of the two views goes away: the zones that came are not left without a journal until it is back */
+static void kv_fill(void) {
+    static kv_a_t a;
+    char bn[KV_NB][32], xn[KV_NA][32];
+    int64_t bs[KV_NB], xs[KV_NA];
+    store_t *st = db_store_handle();
+    g_ing_fetch_timeout_ms = 120000;
+    if (&db_ingest_test_fill_away_ms != NULL) db_ingest_test_fill_away_ms = 2000;
+    for (int i = 0; i < KV_NA; i++) {
+        snprintf(a.zn[i], sizeof(a.zn[i]), "va%d.test.", i);
+        a.sid[i] = ++g_ksid;
+        kc_pri(a.zn[i], a.sid[i], 1);
+    }
+    kv_view(1);
+    for (int i = 0; i < KV_NB; i++) {
+        snprintf(bn[i], sizeof(bn[i]), "vb%d.test.", i);
+        bs[i] = ++g_ksid;
+        kc_pri(bn[i], bs[i], 1);
+    }
+    kv_pass();
+    kv_view(0);
+    kv_pass();
+    for (int i = 0; i < KV_NA; i++) CHECK_MSG(kc_want(a.zn[i], 10000) != NULL, "%s was not asked for", a.zn[i]);
+    CHECK_MSG(store_bulk(st) == 2, "the passes are over: store_bulk %d (want 2, an unlogged fill that goes on): the case shows nothing", store_bulk(st));
+    kv_a_away(&a);
+    for (int i = 0; i < KV_NA; i++) {                                    /* (zones for the scan, more than it tries in the time of this case) */
+        snprintf(xn[i], sizeof(xn[i]), "wa%d.test.", i);
+        xs[i] = ++g_ksid;
+        kc_pri(xn[i], xs[i], 1);
+    }
+    kv_view(1);
+    int left = kv_store(bn, bs, KV_NB, 1, NULL, 20000);
+    CHECK_MSG(left == 0, "view B: %d zones are not stored", left);
+    const int64_t t0 = mono_ms();
+    int tried = 0;
+    while (store_bulk(st) != 0 && mono_ms() - t0 < 40000) {
+        kc_poll(50);
+        kv_view(0);
+        for (int i = 0; i < g_nkr; i++) tried += !g_kr[i].done;
+        ku_fail_open();
+    }
+    printf("    view A is away, view B is stored: the unlogged fill %s after %lld ms, %d tries of A\n", store_bulk(st) == 0 ? "ended" : "goes on", (long long)(mono_ms() - t0), tried);
+    CHECK_MSG(store_bulk(st) == 0, "the zones of view B are unlogged %lld ms after they were stored, while the database of view A is away", (long long)(mono_ms() - t0));
+
+    /* the databases are back */
+    kv_view(0);
+    g_ing_fetch_timeout_ms = 3000;                                       /* (a zone that is deleted here may be the one that is tried: nobody answers for it) */
+    for (int i = 0; i < KV_NA; i++) kc_change(xn[i], xs[i], KDB_CH_DELETE, 0, 0, false);
+    left = kv_store(a.zn, a.sid, KV_NA, 1, NULL, 90000);
+    CHECK_MSG(left == 0, "the databases can be read: %d zones are not stored", left);
+    g_ing_fetch_timeout_ms = 30000;
+}
+
+/* ... and the database of view A gives no answer while all the bodies that the fill may have in flight are A's: they do not keep the zones of view B waiting for as long as they are waited for */
+static void kv_late(void) {
+    enum { N = 8 };
+    char zn[N][32], bn[1][32] = { "xb0.test." };
+    int64_t s[N], bs[1];
+    if (&db_ingest_test_fill_max == NULL) {
+        CHECK_MSG(false, "this build has no db_ingest_test_fill_max: not shown");
+        return;
+    }
+    kv_view(0);
+    kc_poll(100);
+    ku_fail_open();                                                      /* (a request for a zone that kv_fill() deleted) */
+    CHECK(kc_scan_over(10000));
+    db_ingest_test_fill_max = N;
+    for (int i = 0; i < N; i++) {
+        snprintf(zn[i], sizeof(zn[i]), "xa%d.test.", i);
+        s[i] = ++g_ksid;
+        kc_pri(zn[i], s[i], 1);
+    }
+    for (int i = 0; i < N; i++) CHECK_MSG(kc_want(zn[i], 10000) != NULL, "%s was not asked for", zn[i]);
+    kv_view(1);
+    bs[0] = ++g_ksid;
+    kc_pri(bn[0], bs[0], 1);
+    for (const int64_t t = mono_ms(); mono_ms() - t < 1000;) kc_poll(50);      /* (a window) */
+    CHECK_MSG(kc_count(bn[0]) == 0, "%s was asked for while %d bodies are in flight (the limit of the test): the case shows nothing", bn[0], N);
+    g_ing_fetch_timeout_ms = 1000;
+    const int64_t t0 = mono_ms();
+    const bool asked = kc_want(bn[0], 15000) != NULL;
+    printf("    %d bodies of view A without an answer: the zone of view B was asked for %d, after %lld ms\n", N, asked, (long long)(mono_ms() - t0));
+    CHECK_MSG(asked, "%d bodies of view A that do not come keep the zone of view B waiting: not asked for in 15 s", N);
+    g_ing_fetch_timeout_ms = 30000;
+    db_ingest_test_fill_max = 0;
+    kv_view(0);
+    int left = kv_store(zn, s, N, 1, NULL, 60000);
+    kv_view(1);
+    left += kv_store(bn, bs, 1, 1, NULL, 60000);
+    CHECK_MSG(left == 0, "the databases answer: %d zones are not stored", left);
+}
+
+/* ... and one thread of the loader reads a long queue of view A, which is asked for before the zones of view B: what comes for A is no silence of B's database.  A loader with more threads looks the same when B's
+ * database is silent and A's is not, so that this holds for a longer time only */
+static void kv_busy(void) {
+    enum { N = 6 };
+    char zn[N][32];
+    int64_t s[N];
+    kv_view(0);
+    const int64_t so = kc_new("xaq.test.", 1);
+    kv_view(1);
+    CHECK(kc_scan_over(10000));
+    for (int i = 0; i < N; i++) {
+        snprintf(zn[i], sizeof(zn[i]), "xbs%d.test.", i);
+        s[i] = ++g_ksid;
+        kc_pri(zn[i], s[i], 1);
+    }
+    for (int i = 0; i < N; i++) CHECK_MSG(kc_want(zn[i], 10000) != NULL, "%s was not asked for", zn[i]);
+    log_count("the database of view 'other' cannot be read");
+    g_ing_fetch_timeout_ms = 1000;
+    const int64_t t0 = mono_ms();
+    int64_t silence = 0, last = t0, at = -1;
+    int answers = 0, early = 0;
+    while (at < 0 && mono_ms() - t0 < 60000) {
+        kv_view(0);
+        kc_pri("xaq.test.", so, (uint64_t)(2 + answers));
+        kc_req_t *r = kc_want("xaq.test.", 1500);
+        kc_send_pri(r, so, (uint32_t)(2 + answers));
+        const int64_t now = mono_ms();
+        if (now - last > silence) silence = now - last;
+        last = now;
+        answers += r != NULL;
+        kc_poll(300);
+        if (atomic_load(&g_log_lines) > 0) at = mono_ms() - t0;
+        if (at >= 0 && at < 10000) early = 1;
+    }
+    printf("    view A answered %d times, the longest time without %lld ms; view B, whose requests have no answer, was taken for away after %lld ms\n", answers, (long long)silence, (long long)at);
+    CHECK_MSG((!early || silence >= 4000) && answers > 5, "the database of view B was taken for away after %lld ms, while the loader answered for view A (%d times, the longest time without %lld ms; 4 s are silence)", (long long)at,
+              answers, (long long)silence);
+    CHECK_MSG(at >= 0, "the database of view B gave nothing for 60 s (twenty times the time of a request are 20 s), and was not taken for away while view A was answered");
+    g_ing_fetch_timeout_ms = 30000;
+    log_count(NULL);
+    kv_view(1);
+    const int left = kv_store(zn, s, N, 1, NULL, 90000);
+    CHECK_MSG(left == 0, "the database of view B answers: %d zones are not stored", left);
+    kv_view(0);
+}
+
+/* ... and B has more zones than may be asked for at a time: once it has been silent for the usual time no more of them are asked for, while the fill of A goes on.  gone: the requests that are out are then given up
+ * without an answer, and others are asked for.  In the end the database answers, and every zone is stored */
+static void kv_quiet(bool gone) {
+    enum { N = 40, F = 4 };
+    static char zn[N][32], an[N][32];
+    int64_t s[N], as[N];
+    if (&db_ingest_test_fill_max == NULL || &g_ing_fetch_gone_ms == NULL) {
+        CHECK_MSG(false, "this build has no db_ingest_test_fill_max: not shown");
+        return;
+    }
+    const char *const xar = gone ? "xah.test." : "xar.test.";
+    kv_view(0);
+    const int64_t so = kc_new(xar, 1);
+    CHECK(kc_scan_over(10000));
+    db_ingest_test_fill_max = F;
+    for (int i = 0; i < N; i++) {                                        /* (by turns: the scan finds them in this order) */
+        snprintf(zn[i], sizeof(zn[i]), "xb%c%02d.test.", gone ? 'g' : 'q', i);
+        snprintf(an[i], sizeof(an[i]), "xa%c%02d.test.", gone ? 'g' : 'q', i);
+        kv_view(1);
+        s[i] = ++g_ksid;
+        kc_pri(zn[i], s[i], 1);
+        kv_view(0);
+        as[i] = ++g_ksid;
+        kc_pri(an[i], as[i], 1);
+    }
+    log_count("the database of view 'other' cannot be read");
+    const int64_t was_gone = g_ing_fetch_gone_ms;
+    g_ing_fetch_timeout_ms = 1000;
+    const int64_t t0 = mono_ms();
+    int answers = 0, out = 0, sat = 0, astored = 0;
+    int64_t since = t0;                                                  /* the last time one more zone of B was asked for; sat: the answers of A by then */
+    bool still = false;
+    store_zone_t z;
+    kv_view(0);
+    /* (a silence of B's own is 4 s, it is away after 20 s.  Without a bound four more are asked for at least every 4 s, when those before are late, until all are: 6 s without one, whenever they begin) */
+    while (!still && mono_ms() - t0 < 40000) {
+        for (int i = 0; i < N; i++) {
+            kc_req_t *r = kc_open(an[i]);
+            if (r) kc_send_pri(r, as[i], 1);
+        }
+        kc_req_t *r = kc_open(xar);
+        if (r || answers == 0) {
+            if (r) kc_send_pri(r, so, (uint32_t)(1 + answers));
+            answers++;
+            kc_pri(xar, so, (uint64_t)(1 + answers));
+        }
+        kc_poll(100);
+        int now = 0;
+        for (int i = 0; i < N; i++) now += kc_count(zn[i]);
+        if (now != out) {
+            out = now;
+            since = mono_ms();
+            sat = answers;
+        }
+        astored = 0;
+        for (int i = 0; i < N; i++) astored += kc_rec(an[i], &z) && z.state == STORE_STATE_STORED;
+        still = out > 0 && mono_ms() - since >= 6000 && astored == N && answers - sat > 3;
+    }
+    const int lines = atomic_load(&g_log_lines);
+    printf("    view B is silent: %d requests for its %d zones (%d at a time), the last after %lld ms, looked at until %lld ms; view A: %d of %d zones are stored, one more was asked for %d times, %d of them since; %d line(s)\n", out, N, F,
+           (long long)(since - t0), (long long)(mono_ms() - t0), astored, N, answers, answers - sat, lines);
+    CHECK_MSG(still && out < N && lines == 0, "a view that is silent: %d of %d zones asked for, the last after %lld ms (want some left, and none asked for in 6 s), %d of %d zones of view A stored, %d line(s) that the database of B cannot be read (want 0)",
+              out, N, (long long)(since - t0), astored, N, lines);
+    if (gone) {
+        g_ing_fetch_gone_ms = 1000;                                      /* (nothing of B is on its way then) */
+        int more = out;
+        for (const int64_t t = mono_ms(); more == out && mono_ms() - t < 15000;) {
+            kc_poll(50);
+            more = 0;
+            for (int i = 0; i < N; i++) more += kc_count(zn[i]);
+        }
+        CHECK_MSG(more > out, "the requests of view B ended without an answer, and no zone of it was asked for in 15 s");
+        g_ing_fetch_gone_ms = was_gone;
+    }
+    g_ing_fetch_timeout_ms = 30000;
+    log_count(NULL);
+    kv_view(1);
+    const int left = kv_store(zn, s, N, 1, NULL, 30000);
+    CHECK_MSG(left == 0, "the database of view B answers: %d of %d zones are not stored after 30 s", left, N);
+    db_ingest_test_fill_max = 0;
+    kv_view(0);
+    char one[1][32];
+    snprintf(one[0], sizeof(one[0]), "%s", xar);
+    CHECK_MSG(kv_store(one, &so, 1, (uint32_t)(1 + answers), NULL, 10000) == 0, "%s: its last version is not stored: %s", xar, kc_recstr(xar));
+}
+
+/* ... and it answers again while the scan is far from the end of view A's zones: the zones of B that the scan passed meanwhile do not wait for all of A's */
+static void kv_back(void) {
+    enum { B0 = 4, A1 = 40, B1 = 6, A2 = 160, NB = B0 + B1, NA = A1 + A2, F = 4 };
+    static char bn[NB][32], an[NA][32];
+    static int64_t bs[NB], as[NA];
+    int na = 0, nb = 0, asked = 0, got = 0, early = 0, left = 0;
+    if (&db_ingest_test_fill_max == NULL) {
+        CHECK_MSG(false, "this build has no db_ingest_test_fill_max: not shown");
+        return;
+    }
+    kv_view(0);
+    CHECK(kc_scan_over(10000));
+    db_ingest_test_fill_max = F;
+    for (int i = 0; i < NB + NA; i++) {                                  /* in the order of the scan: B0 zones of B, A1 of A, B1 of B, A2 of A */
+        const bool b = i < B0 || (i >= B0 + A1 && i < B0 + A1 + B1);
+        char *const n = b ? bn[nb] : an[na];
+        snprintf(n, sizeof(bn[0]), b ? "xbr%03d.test." : "xar%03d.test.", i);
+        kv_view(b);
+        kc_pri(n, ++g_ksid, 1);
+        if (b) bs[nb++] = g_ksid;
+        else as[na++] = g_ksid;
+    }
+    db_ingest_test_fill_max = F + 1;                                     /* (the loader answers for view A now, however long it took to get here: else nothing came for any view, and B is away at once) */
+    kc_req_t *const first = kc_want(an[0], 10000);
+    CHECK_MSG(first != NULL, "%s was not asked for", an[0]);
+    kv_view(0);
+    kc_send_pri(first, as[0], 1);
+    db_ingest_test_fill_max = F;
+    g_ing_fetch_timeout_ms = 1000;
+    const int64_t t0 = mono_ms();
+    int64_t tb = 0;
+    while (mono_ms() - t0 < 60000) {                                     /* (view A: an answer in 200 ms, so that its first zones last for longer than the 4 s of a silence) */
+        kc_req_t *r = NULL;
+        asked = got = 0;
+        for (int i = 0; i < NA; i++) {
+            asked += kc_count(an[i]) > 0;
+            if (!r && (r = kc_open(an[i])) != NULL) {
+                kv_view(0);
+                kc_send_pri(r, as[i], 1);
+            }
+        }
+        for (int i = B0; i < NB; i++) got += kc_count(bn[i]) > 0;
+        if (tb == 0 && asked >= A1 + 10) {                               /* (the scan is past the zones of B) */
+            early = got;
+            tb = mono_ms();
+        }
+        if (tb) {
+            kv_view(1);
+            for (int i = 0; i < NB; i++)
+                if ((r = kc_open(bn[i])) != NULL) kc_send_pri(r, bs[i], 1);
+            if (got == B1 || asked == NA) break;
+        }
+        for (const int64_t t = mono_ms(); mono_ms() - t < 200;) kc_poll(20);
+    }
+    printf("    view B answers while %d zones of view A are left to ask for: its %d other zones were asked for (%d of them) after %lld ms, %d of %d of A's by then\n", A2 - 10, B1, got, (long long)(tb ? mono_ms() - tb : -1), asked, NA);
+    CHECK_MSG(tb && early == 0, "the scan did not pass the zones of view B (%d of %d were asked for, %d zones of view A): the case shows nothing", early, B1, asked);
+    CHECK_MSG(got == B1 && asked < NA - 20, "the zones of view B that were passed: %d of %d asked for when %d of the %d zones of view A were", got, B1, asked, NA);
+    g_ing_fetch_timeout_ms = 30000;
+    db_ingest_test_fill_max = 0;
+    kv_view(0);
+    left = kv_store(an, as, NA, 1, NULL, 60000);
+    kv_view(1);
+    left += kv_store(bn, bs, NB, 1, NULL, 30000);
+    CHECK_MSG(left == 0, "%d zones are not stored", left);
+    kv_view(0);
+}
+
+/* ... and the scan has begun anew meanwhile (a zone behind it changed) and has passed zones of the view that are further up than the place where it was when the view became quiet: they are asked for too */
+static void kv_anew(void) {
+    enum { E = 2, O = 2, NB = E + O, NA = 60, AGAIN = 20, F = 4 };       /* in the order of the scan: E zones of B that change when B is quiet, O whose requests have no answer, the zones of A */
+    static char zn[NB + NA][32];
+    static int64_t s[NB + NA];
+    static uint32_t ser[NB + NA];
+    int left, first = 0, n2 = 0, e0[E], e1 = 0;
+    if (&db_ingest_test_fill_max == NULL) {
+        CHECK_MSG(false, "this build has no db_ingest_test_fill_max: not shown");
+        return;
+    }
+    kv_view(0);
+    CHECK(kc_scan_over(10000));
+    for (int i = 0; i < NB + NA; i++) {
+        snprintf(zn[i], sizeof(zn[i]), i < NB ? "xbw%03d.test." : "xaw%03d.test.", i);
+        kv_view(i < NB);
+        kc_pri(zn[i], s[i] = ++g_ksid, 1);
+        ser[i] = 1;
+    }
+    left = kv_store(zn + NB, s + NB, NA, 1, NULL, 60000);
+    kv_view(1);
+    left += kv_store(zn, s, NB, 1, NULL, 30000);
+    kv_view(0);
+    CHECK_MSG(left == 0 && kc_scan_over(10000), "%d zones are not stored, or the scan did not end", left);
+    db_ingest_test_fill_max = F;
+    g_ing_fetch_timeout_ms = 1500;                                       /* (B is quiet after 6 s, away after 30 s) */
+    for (int i = E; i < NB + NA; i++) {
+        kv_view(i < NB);
+        kc_pri(zn[i], s[i], ser[i] = 2);
+    }
+    for (int i = 0; i < E; i++) e0[i] = kc_count(zn[i]);
+    const int64_t t0 = mono_ms();
+    int64_t t1 = 0, tb = 0, te = 0;
+    int c0[AGAIN] = { 0 };
+    while (mono_ms() - t0 < 60000) {
+        kc_req_t *r = NULL;
+        kv_view(0);
+        for (int i = NB; i < NB + NA && !r; i++)
+            if ((r = kc_open(zn[i])) != NULL) kc_send_pri(r, s[i], ser[i]);           /* (A: an answer in 200 ms, 12 s for all of its zones) */
+        if (!t1 && mono_ms() - t0 >= 8000) {                             /* (B is quiet: zones that are behind the scan change, of both views) */
+            t1 = mono_ms();
+            for (int i = NB; i < NB + NA; i++) first += kc_count(zn[i]) >= 2;
+            for (int i = 0; i < AGAIN; i++) {
+                c0[i] = kc_count(zn[NB + i]);
+                kc_pri(zn[NB + i], s[NB + i], ser[NB + i] = 3);
+            }
+            kv_view(1);
+            for (int i = 0; i < E; i++) kc_pri(zn[i], s[i], ser[i] = 2);
+        }
+        if (!tb) n2 = 0;
+        for (int i = 0; t1 && !tb && i < AGAIN; i++) n2 += kc_count(zn[NB + i]) > c0[i];
+        if (t1 && !tb && n2 >= 3) {                                      /* (the scan began anew, and is past the zones of B again: B answers) */
+            for (int i = 0; i < E; i++) e1 += kc_count(zn[i]) > e0[i];
+            tb = mono_ms();
+        }
+        if (tb) {
+            kv_view(1);
+            for (int i = 0; i < NB; i++)
+                if ((r = kc_open(zn[i])) != NULL) kc_send_pri(r, s[i], ser[i]);
+            int got = 0;
+            for (int i = 0; i < E; i++) got += kc_count(zn[i]) > e0[i];
+            if (got == E) { te = mono_ms(); break; }
+            if (mono_ms() - tb > 20000) break;
+        }
+        for (const int64_t t = mono_ms(); mono_ms() - t < 200;) kc_poll(20);
+    }
+    printf("    the scan began anew when %d of %d zones of view A had been asked for; view B answers when %d of the changed ones were asked for again: its %d zones further up are asked for after %lld ms\n", first, NA, n2, E,
+           (long long)(te ? te - tb : -1));
+    CHECK_MSG(tb && e1 == 0 && first < NA && n2 < AGAIN, "the scan did not begin anew and pass the zones of view B (%d asked for, %d of %d, %d of %d): the case shows nothing", e1, first, NA, n2, AGAIN);
+    CHECK_MSG(te != 0, "the zones of view B that the second round passed are not asked for in 20 s after the view answered");
+    g_ing_fetch_timeout_ms = 30000;
+    db_ingest_test_fill_max = 0;
+    kv_view(0);
+    left = 0;
+    for (int i = NB; i < NB + NA; i++) left += kv_store(zn + i, s + i, 1, ser[i], NULL, 30000);
+    kv_view(1);
+    left += kv_store(zn, s, NB, 2, NULL, 30000);
+    CHECK_MSG(left == 0, "%d zones are not stored", left);
+    kv_view(0);
+}
+
+/* ... and its requests do not stay out until it is taken for away (the table is full: they are ended when they are late), while others are made all the time: the silence goes on over the times with nothing out */
+static void kv_lost(void) {
+    enum { N = 120 };
+    static char zn[N][32];
+    static int64_t s[N];
+    if (&g_ing_fetch_gone_ms == NULL) {
+        CHECK_MSG(false, "this build has no g_ing_fetch_gone_ms: not shown");
+        return;
+    }
+    kv_view(0);
+    const int64_t so = kc_new("xal.test.", 1);
+    CHECK(kc_scan_over(10000));
+    log_count("the database of view 'other' cannot be read");
+    const int64_t was_gone = g_ing_fetch_gone_ms;
+    g_ing_fetch_gone_ms = 1000;
+    g_ing_fetch_timeout_ms = 1000;
+    const int64_t t0 = mono_ms();
+    int64_t at = -1, next = 0;
+    int n = 0, answers = 0;
+    while (at < 0 && mono_ms() - t0 < 55000) {
+        if (n < N && mono_ms() >= next) {
+            kv_view(1);
+            snprintf(zn[n], sizeof(zn[n]), "xbl%03d.test.", n);
+            s[n] = ++g_ksid;
+            kc_pri(zn[n], s[n], 1);
+            n++;
+            next = mono_ms() + 500;
+        }
+        kv_view(0);
+        kc_pri("xal.test.", so, (uint64_t)(2 + answers));
+        kc_req_t *r = kc_want("xal.test.", 1500);
+        kc_send_pri(r, so, (uint32_t)(2 + answers));
+        answers += r != NULL;
+        kc_poll(200);
+        if (atomic_load(&g_log_lines) > 0) at = mono_ms() - t0;
+    }
+    printf("    the requests of view B (%d zones) are ended when they are late, view A was answered %d times: view B was taken for away after %lld ms\n", n, answers, (long long)at);
+    CHECK_MSG(at >= 0 && answers > 5, "nothing came for view B in 55 s (twenty times the time of a request are 20 s), and it was not taken for away; view A was answered %d times", answers);
+    g_ing_fetch_gone_ms = was_gone;
+    g_ing_fetch_timeout_ms = 30000;
+    log_count(NULL);
+    kv_view(1);
+    const int left = kv_store(zn, s, n, 1, NULL, 90000);
+    CHECK_MSG(left == 0, "the database of view B answers: %d of %d zones are not stored", left, n);
+    kv_view(0);
+}
+
+/* phase 19: an unlogged first fill of two views, and the database of B says nothing while the loader answers for A: the fill ends when B has been taken for away, also when nothing comes for A any more by then.
+ * Phase 20: nothing comes for A either after its first body, and every zone of B was asked for before: the scan of the store has ended when B is taken for away */
+static void ks_silent(bool busy) {
+    enum { N = 6 };
+    char an[1][32] = { "qa0.test." }, bn[N][32];
+    int64_t as[1], bs[N];
+    store_t *st = db_store_handle();
+    if (&db_ingest_test_fill_away_ms != NULL) db_ingest_test_fill_away_ms = 2000;
+    kv_view(0);
+    as[0] = ++g_ksid;
+    kc_pri(an[0], as[0], 1);
+    kv_view(1);
+    for (int i = 0; i < N; i++) {
+        snprintf(bn[i], sizeof(bn[i]), "qb%d.test.", i);
+        bs[i] = ++g_ksid;
+        kc_pri(bn[i], bs[i], 1);
+    }
+    kv_pass();
+    kv_view(0);
+    kv_pass();
+    for (int i = 0; i < N; i++) CHECK_MSG(kc_want(bn[i], 10000) != NULL, "%s was not asked for", bn[i]);
+    CHECK_MSG(store_bulk(st) == 2, "the passes are over: store_bulk %d (want 2): the case shows nothing", store_bulk(st));
+    log_count("the database of view 'other' cannot be read");
+    g_ing_fetch_timeout_ms = 1000;
+    const int64_t t0 = mono_ms();
+    int64_t away = -1;
+    uint32_t serial = 1;
+    if (!busy) CHECK_MSG(kv_store(an, as, 1, 1, NULL, 20000) == 0, "view A: its zone is not stored");
+    while (away < 0 && mono_ms() - t0 < 60000) {
+        if (!busy) {
+            kc_poll(100);
+            if (atomic_load(&g_log_lines) > 0) away = mono_ms() - t0;
+            continue;
+        }
+        kc_req_t *r = kc_want(an[0], 1500);
+        kc_send_pri(r, as[0], serial);
+        if (r) serial++;
+        kc_pri(an[0], as[0], serial);
+        kc_poll(300);
+        if (atomic_load(&g_log_lines) > 0) away = mono_ms() - t0;
+    }
+    log_count(NULL);
+    CHECK_MSG(away >= (busy ? 10000 : 0), "the database of view B gave nothing: away after %lld ms (want about %d s)", (long long)away, busy ? 20 : 4);
+    const int64_t t1 = mono_ms();
+    const int left = kv_store(an, as, 1, serial, NULL, 20000);           /* (the last change of A) */
+    CHECK_MSG(left == 0, "view A: its zone is not stored");
+    while (store_bulk(st) != 0 && mono_ms() - t1 < 60000) kc_poll(50);
+    printf("    view B was away after %lld ms, the unlogged fill %s %lld ms later\n", (long long)away, store_bulk(st) == 0 ? "ended" : "goes on", (long long)(mono_ms() - t1));
+    CHECK_MSG(store_bulk(st) == 0, "the zones that came are unlogged %lld ms after the silent database was taken for away", (long long)(mono_ms() - t1));
+}
+
+/* phase 14: an unlogged first fill, and the pass of the database ends as one that is not complete, as it does while the name of a zone cannot be read: every pass ends so until somebody repairs the name.  The bodies
+ * of the zones that it listed come unlogged; then the fill is over, although no pass ended complete.  One zone is refused and has no body: that is no reason to wait
+ * either, and phase 15 is the same with a pass that is complete.  Phase 16: the pass of the view is complete, and the second view is never listed (its database cannot be opened) */
+static void ks_fill(bool complete, bool other) {
+    const int want = complete && !other ? 2 : 1;
+    enum { N = 5 };
+    char zn[N][32];
+    int64_t s[N];
+    pz_t z[N];
+    kdb_msg_t m;
+    store_t *st = db_store_handle();
+    if (&db_store_test_bulk_short_max_ms != NULL) db_store_test_bulk_short_max_ms = 1000;
+    for (int i = 0; i < N; i++) {
+        snprintf(zn[i], sizeof(zn[i]), "ks%d.test.", i);
+        s[i] = ++g_ksid;
+        memset(&z[i], 0, sizeof(z[i]));
+        z[i].sid = s[i];
+        snprintf(z[i].name, sizeof(z[i].name), "%s", zn[i]);
+        z[i].kind = KDB_ZK_PRIMARY;
+        z[i].stamped = true;
+        z[i].gen = 1;
+        z[i].time = 10;
+    }
+    p_batch_begin(g_ka[0], &g_ke, g_kbid, KDB_BATCH_FULL, 0);
+    p_manifest_begin(g_ka[0], &g_ke, g_kbid, N, ++g_kcur, true);
+    p_manifest_page(g_ka[0], &g_ke, g_kbid, 0, z, N);
+    p_manifest_end(g_ka[0], &g_ke, g_kbid, N, complete ? 0 : 1, g_kcur, complete);
+    p_batch_end(g_ka[0], &g_ke, g_kbid++, N, 0);
+    const bool ok = p_result(&g_kmain, &m, STORE_IO_WAIT_MS);
+    CHECK_MSG(ok && m.u.batch_result.n_deleted == 0, "the pass (complete %d): answered %d, deleted %u", complete, ok, ok ? (unsigned)m.u.batch_result.n_deleted : 0u);
+    for (int i = 0; i < N; i++) CHECK_MSG(kc_want(zn[i], 10000) != NULL, "%s was not asked for", zn[i]);
+    for (const int64_t t = mono_ms(); mono_ms() - t < 5000;) kc_poll(50);      /* (a window, longer than the bound of the test and two ticks: the bodies are on their way) */
+    CHECK_MSG(store_bulk(st) == want, "the bodies of the pass are on their way: store_bulk %d (want %d, the fill goes on without a journal)", store_bulk(st), want);
+    kc_send_limit(kc_open(zn[N - 1]));                                   /* (refused) */
+    const int left = kv_store(zn, s, N - 1, 1, NULL, 20000);
+    CHECK_MSG(left == 0, "%d zones are not stored", left);
+    const int64_t t0 = mono_ms();
+    while (store_bulk(st) != 0 && mono_ms() - t0 < 20000) kc_poll(50);
+    printf("    every zone that the pass listed is stored, one is refused: the unlogged fill %s after %lld ms\n", store_bulk(st) == 0 ? "ended" : "goes on", (long long)(mono_ms() - t0));
+    CHECK_MSG(store_bulk(st) == 0, "the store has no journal %lld ms after the zones were stored and one was refused (the pass was complete: %d, another view was never listed: %d)", (long long)(mono_ms() - t0), complete, other);
+}
+
+/* phase 17: the passes of two views end one after the other, neither complete: the fill waits for the next one from the end of the last, not of the first */
+static void ks_gap(void) {
+    static const char *const zn[2] = { "kg0.test.", "kg1.test." };
+    int64_t t0 = 0, t1 = 0;
+    kdb_msg_t m;
+    store_t *st = db_store_handle();
+    if (&db_store_test_bulk_short_max_ms != NULL) db_store_test_bulk_short_max_ms = 8000;
+    for (int v = 0; v < 2; v++) {
+        pz_t z;
+        memset(&z, 0, sizeof(z));
+        z.sid = ++g_ksid;
+        snprintf(z.name, sizeof(z.name), "%s", zn[v]);
+        z.kind = KDB_ZK_PRIMARY;
+        z.stamped = true;
+        z.gen = 1;
+        z.time = 10;
+        kv_view(v);
+        p_batch_begin(g_ka[0], &g_ke, g_kbid, KDB_BATCH_FULL, 0);
+        p_manifest_begin(g_ka[0], &g_ke, g_kbid, 1, ++g_kcur, true);
+        p_manifest_page(g_ka[0], &g_ke, g_kbid, 0, &z, 1);
+        p_manifest_end(g_ka[0], &g_ke, g_kbid, 1, 1, g_kcur, false);
+        p_batch_end(g_ka[0], &g_ke, g_kbid++, 1, 0);
+        CHECK(p_result(&g_kmain, &m, STORE_IO_WAIT_MS));
+        if (v) t1 = mono_ms();
+        else t0 = mono_ms();
+        char one[1][32];
+        snprintf(one[0], sizeof(one[0]), "%s", zn[v]);
+        const int left = kv_store(one, &z.sid, 1, 1, NULL, 20000);
+        CHECK_MSG(left == 0, "%s is not stored", zn[v]);
+        if (v == 0)
+            while (mono_ms() - t0 < 5000) kc_poll(50);
+    }
+    CHECK_MSG(store_bulk(st) == 1, "the fill is over %lld ms after the first pass: the case shows nothing", (long long)(mono_ms() - t0));
+    while (store_bulk(st) != 0 && mono_ms() - t1 < 40000) kc_poll(50);
+    const int64_t d = mono_ms() - t1;
+    printf("    two passes that were not complete, the second %lld ms after the first: the unlogged fill %s %lld ms after the second\n", (long long)(t1 - t0), store_bulk(st) == 0 ? "ended" : "goes on", (long long)d);
+    CHECK_MSG(store_bulk(st) == 0 && d >= 7500, "the unlogged fill %s %lld ms after the second pass (want an end after 8 s: the next view may be listed only then)", store_bulk(st) == 0 ? "ended" : "goes on", (long long)d);
+}
+
+/* phase 18: the name of a zone cannot be read and the database is written all the time: a pass follows the other, none is complete, and the time between two is shorter than that between two looks of the store.
+ * Every pass runs over a tick, so the look of once a second never finds the time between two.  The fill is over all the same */
+static void ks_passes(void) {
+    pz_t z;
+    kdb_msg_t m;
+    store_t *st = db_store_handle();
+    char one[1][32] = { "kp0.test." };
+    if (&db_store_test_bulk_short_max_ms != NULL) db_store_test_bulk_short_max_ms = 1000;
+    memset(&z, 0, sizeof(z));
+    z.sid = ++g_ksid;
+    snprintf(z.name, sizeof(z.name), "%s", one[0]);
+    z.kind = KDB_ZK_PRIMARY;
+    z.stamped = true;
+    z.gen = 1;
+    z.time = 10;
+    int64_t t0 = 0, gap = 0, ended = mono_ms();
+    int n = 0;
+    while (n == 0 || (store_bulk(st) != 0 && mono_ms() - t0 < 20000)) {
+        p_batch_begin(g_ka[0], &g_ke, g_kbid, KDB_BATCH_FULL, 0);
+        p_manifest_begin(g_ka[0], &g_ke, g_kbid, 1, ++g_kcur, true);
+        if (n && mono_ms() - ended > gap) gap = mono_ms() - ended;
+        const int64_t tick = atomic_load(&db_store_test_tick_ms);
+        if (n) for (const int64_t t = mono_ms(); atomic_load(&db_store_test_tick_ms) == tick && mono_ms() - t < 5000;) kc_poll(10);      /* (the pass reads the list until after the next tick) */
+        p_manifest_page(g_ka[0], &g_ke, g_kbid, 0, &z, 1);
+        p_manifest_end(g_ka[0], &g_ke, g_kbid, 1, 1, g_kcur, false);
+        p_batch_end(g_ka[0], &g_ke, g_kbid++, 1, 0);
+        const bool ok = p_result(&g_kmain, &m, STORE_IO_WAIT_MS);
+        ended = mono_ms();
+        CHECK_MSG(ok, "pass %d has no answer", n + 1);
+        if (!ok) return;
+        if (n++ == 0) {
+            const int left = kv_store(one, &z.sid, 1, 1, NULL, 20000);
+            CHECK_MSG(left == 0, "%s is not stored", one[0]);
+            CHECK_MSG(store_bulk(st) == 1, "store_bulk %d after the first pass (want 1): the case shows nothing", store_bulk(st));
+            t0 = mono_ms();
+        }
+        for (const int64_t t = mono_ms(); mono_ms() - t < 1500 && mono_ms() - atomic_load(&db_store_test_tick_ms) < 800;) kc_poll(10);      /* (the next one begins before the next tick) */
+    }
+    const int64_t d = mono_ms() - t0;
+    printf("    %d passes, none complete, at most %lld ms between two: the unlogged fill %s after %lld ms\n", n, (long long)gap, store_bulk(st) == 0 ? "ended" : "goes on", (long long)d);
+    CHECK_MSG(store_bulk(st) == 0, "the store has no journal %lld ms after its zone was stored, while a pass follows the other", (long long)d);
+    CHECK_MSG(n <= 10, "the unlogged fill ended after %d passes, one a second (want 10 at the most: it is looked at between them, whatever the step of the two is)", n);
+}
+
+static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
+    printf("[a database primary becomes a secondary: phase %d, %s mode]\n", phase, mode);
+    g_konly = only;
+    if (phase == 4) atomic_store(&db_store_test_ho_fail[DBHO_UNDO], 1);   /* (the first write of the recovery fails: it is made again) */
+    store_test_write_fault = kw_fault;                                   /* (set before the store has threads, and left: they say themselves whether something fails) */
+    db_store_test_commit_hook = kt_commit_hook;                          /* (as that one) */
+    atomic_store(&db_ingest_test_wr_gap_ms, 1);                          /* (the cases follow each other faster than a disk fails and works again) */
+    store_test_fs_free = room_fs_free;
+    atomic_store(&g_room_free, -1);
+    g_ktwo = phase == 12 || phase == 13 || phase == 16 || phase == 17 || phase == 19 || phase == 20;
+    g_kbulk = phase >= 13 && phase <= 20;
+    kc_start(dir, mode);
+    if (phase < 2 || phase == 3 || phase == 5 || phase == 7 || phase == 9 || phase == 12 || phase >= 13) kc_hello();
+    if (phase == 0) {
+        kc_cases();
+        if (only) ku_cases();                                            /* (all of the cases: phases 21 and 22, and 23) */
+        kc_late_cases();
+        if (only) kw_cases();
+        kt_cases();
+        kw_review_cases();
+    }
+    else if (phase == 21) {
+        g_kuntil = "slow-body";
+        ku_cases();
+    }
+    else if (phase == 22) {
+        g_kfrom = "slow-body";
+        ku_cases();
+        CHECK_MSG(!g_kfrom, "no case has the name %s: phase 22 ran nothing", g_kfrom);
+    }
+    else if (phase == 23) kw_cases();
+    else if (phase == 7) kw_leave();
+    else if (phase == 8) kw_restarted();
+    else if (phase == 9) kt_leave();
+    else if (phase == 10) kt_restarted();
+    else if (phase == 11) kt_batch();
+    else if (phase == 12) kv_cases();
+    else if (phase == 13) {
+        kv_fill();
+        kv_late();
+        kv_busy();
+        kv_quiet(false);
+        kv_quiet(true);
+        kv_back();
+        kv_anew();
+        kv_lost();
+    }
+    else if (phase >= 14 && phase <= 16) ks_fill(phase != 14, phase == 16);
+    else if (phase == 17) ks_gap();
+    else if (phase == 18) ks_passes();
+    else if (phase == 19 || phase == 20) ks_silent(phase == 19);
+    else if (phase == 1) kc_leave();
+    else if (phase == 3) kl_leave();
+    else if (phase == 4) kl_restarted();
+    else if (phase == 5) kn_leave();
+    else if (phase == 6) kn_restarted();
+    else kc_restarted();
+    gc_end();
+    printf("%d checks, %d failed\n", g_checks, g_failed);
+    test_exit(g_failed ? 1 : 0);
+}
+
+/* ---- `test_db_store hide [map|copy]`: a zone of the database that karidns.conf hides, or shows again, while a commit of it is on its way.  The commits and the attaches looked at the configuration
+ * before they took the registry's lock: a reconfiguration that was complete in between left a shown zone marked as hidden and out of the attach table (in memory, found by no query), and a hidden
+ * one marked as shown.  dbreg_test_look_hook is called between the look and the lock: the reconfiguration comes in there. */
+static server_config_t g_hcfg_plain, g_hcfg_hide, g_hcfg_re, g_hcfg_gone;
+static _Atomic int g_hd_err;                                             /* the images that are written fail with it */
+static int hd_fault(const char *op, uint32_t zid) {
+    (void)zid;
+    return strcmp(op, "put") == 0 ? atomic_load(&g_hd_err) : 0;
+}
+static uint64_t g_hgen;
+static void hd_publish(server_config_t *c) {
+    if (atomic_load(&g_config_db.active) == c) return;                   /* (in force already: it is read by other threads and is not written) */
+    c->generation = ++g_hgen;
+    atomic_store_explicit(&g_config_db.active, c, memory_order_release);
+}
+static void *hd_reconf_thread(void *p) {
+    hd_publish(p);
+    rebuild_zone_db_from_config(p, false);
+    return NULL;
+}
+static void hd_reconf(server_config_t *c) {                              /* a complete reconfiguration, on a thread of its own, as the server's main thread makes it */
+    pthread_t t;
+    if (pthread_create(&t, NULL, hd_reconf_thread, c) == 0) pthread_join(t, NULL);
+    else CHECK(!"pthread_create");
+}
+static int g_hooks;
+static void hd_to_plain(void) { g_hooks++; hd_reconf(&g_hcfg_plain); }
+static void hd_to_hide(void) { g_hooks++; hd_reconf(&g_hcfg_hide); }
+static void hd_reuse(void) {                                             /* two reconfigurations: the second is made in the buffer of the one that was looked at (the server has two), and says something else */
+    g_hooks++;
+    hd_reconf(&g_hcfg_plain);
+    CHECK(rcu_writer_wait_until_safe(rcu_writer_advance_epoch(), 60000));
+    g_hcfg_re = g_hcfg_plain;
+    hd_reconf(&g_hcfg_re);
+}
+
+static zone_db_entry_t *hd_entry(const char *zone, uint32_t serial) {
+    zone_image_t *img = zone_img(zone, serial);
+    zone_db_entry_t *e = db_ingest_new_entry("default", zone, NULL);
+    zone_version_t *v = img ? zone_version_new_ext(img, dns_alloc_size(img, img->total_size), NULL, NULL) : NULL;
+    CHECK(e && v);
+    if (!e || !v) return NULL;
+    atomic_store(&e->serial, serial);
+    zone_install_version(e, v, NULL, false);
+    return e;
+}
+static int hd_commit(const char *zone, int64_t sid, uint32_t serial, void (*hook)(void)) {
+    uint8_t dg[32];
+    bool shd = false;
+    memset(dg, (int)serial, sizeof(dg));
+    zone_db_entry_t *e = hd_entry(zone, serial);
+    if (!e) return -1;
+    dbreg_test_look_hook = hook;
+    const int r = dbreg_commit("default", zone, e, true, sid, serial, dg, &shd);
+    dbreg_test_look_hook = NULL;
+    return r;
+}
+typedef struct { bool known, shadowed, attached, indexed, is_static; } hd_state_t;
+static hd_state_t hd_state(const char *zone) {
+    hd_state_t s = { 0 };
+    dbreg_info_t in[2];
+    dbdir_rec_t rec;
+    s.known = dbreg_find_info("default", zone, in, 2) == 1;
+    s.shadowed = s.known && in[0].shadowed;
+    rcu_aux_read_lock();
+    if (dbdir() && dbdir()->rec_get("default", zone, &rec)) s.attached = dbdir()->attach_get(rec.zid) != NULL;
+    const zdir_elem_t *el = zdir_find_exact(snapshot_find_view(acquire_zone_snapshot(), "default"), zone);
+    s.indexed = el != NULL;
+    s.is_static = el && (el->kind & ZDIR_K_STATIC);
+    rcu_aux_read_unlock();
+    return s;
+}
+#define HD_FMT "known %d, marked hidden %d, in the attach table %d, in the index %d (karidns.conf's %d)"
+#define HD_ARG(s) (s).known, (s).shadowed, (s).attached, (s).indexed, (s).is_static
+
+static int run_hide(const char *dir, const char *mode) {
+    printf("[a zone that karidns.conf hides or shows while a commit is on its way: %s mode]\n", mode);
+    static const char *const names[] = { "hc1", "hc2", "hs1", "hs2", "hs3", "hx1", "hx2", "ha1", "ha2", "hn1", "hn2", "hw1", "hw2" };
+    char sdir[600], conf[4096], msg[400];
+    snprintf(sdir, sizeof(sdir), "%s/s", dir);
+    store_test_write_fault = hd_fault;                                   /* (before the store has threads) */
+    for (int k = 0; k < 3; k++) {
+        int n = snprintf(conf, sizeof(conf),
+                         "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; store-mode %s; "
+                         "store-threads 2; store-hot-list no; }; };\n"
+                         "view \"%s\" { match-clients { any; }; zone \"static.test\" { type master; };", sdir, mode, k == 2 ? "another" : "default");
+        for (size_t i = 0; k == 1 && i < sizeof(names) / sizeof(names[0]); i++) n += snprintf(conf + n, sizeof(conf) - (size_t)n, " zone \"%s.test\" { type master; };", names[i]);
+        (void)snprintf(conf + n, sizeof(conf) - (size_t)n, " };\n");
+        CHECK(parse_named_conf(conf, k == 2 ? &g_hcfg_gone : k ? &g_hcfg_hide : &g_hcfg_plain) == 0);
+    }
+    park_register_worker(0, -1);
+    memset(&g_wctx, 0, sizeof(g_wctx));
+    g_query_bg_fetch = no_bg_fetch;
+    g_query_bg_attach = no_bg_fetch;
+    uint8_t dg[32];
+    memset(dg, 5, sizeof(dg));
+    hd_state_t s;
+    /* -- without the store: the directory's element of a zone whose data stays out of memory (dbreg_commit_cold()) */
+    hd_reconf(&g_hcfg_hide);
+    dbreg_test_look_hook = hd_to_plain;
+    CHECK(dbreg_commit_cold("default", "hc1.test.", 801, 5, dg, NULL) == 0);
+    dbreg_test_look_hook = NULL;
+    snapshot_apply_db_delta();
+    s = hd_state("hc1.test.");
+    CHECK_MSG(g_hooks == 1 && s.known && !s.shadowed && s.indexed && !s.is_static, "cold, shown again meanwhile: the look %d, " HD_FMT, g_hooks, HD_ARG(s));
+    dbreg_test_look_hook = hd_to_hide;
+    CHECK(dbreg_commit_cold("default", "hc2.test.", 802, 5, dg, NULL) == 0);
+    dbreg_test_look_hook = NULL;
+    snapshot_apply_db_delta();
+    s = hd_state("hc2.test.");
+    CHECK_MSG(g_hooks == 2 && s.known && s.shadowed && s.is_static, "cold, hidden meanwhile: the look %d, " HD_FMT, g_hooks, HD_ARG(s));
+    hd_reconf(&g_hcfg_plain);
+    /* (a registry that held many zones: its table of 2^19 buckets stays, see the end) */
+    enum { HNZ = 270000 };
+    int nbad = 0;
+    char hzn[40];
+    for (int i = 0; i < HNZ; i++) {
+        snprintf(hzn, sizeof(hzn), "hb%d.test.", i);
+        nbad += dbreg_commit_cold("default", hzn, 1000000 + i, 5, dg, NULL) != 0;
+    }
+    snapshot_apply_db_delta();
+    for (int i = 0; i < HNZ; i++) {
+        snprintf(hzn, sizeof(hzn), "hb%d.test.", i);
+        nbad += dbreg_delete("default", hzn, 1000000 + i) != 1;
+    }
+    snapshot_apply_db_delta();
+    CHECK(nbad == 0);
+
+    CHECK(db_store_frontend_open(&g_hcfg_plain.database, false, (uid_t)-1, (gid_t)-1, msg, sizeof(msg)) && db_store_dir_fd() >= 0);
+    CHECK(db_store_start(&g_hcfg_plain) && db_store_enabled() && dbdir() != NULL);
+    /* -- a new version of a zone of the store (dbreg_commit_store()) */
+    CHECK(hd_commit("hs1.test.", 811, 5, NULL) == 0 && evict_zone("hs1.test."));
+    hd_reconf(&g_hcfg_hide);
+    g_hooks = 0;
+    CHECK(hd_commit("hs1.test.", 811, 6, hd_to_plain) == 0);
+    s = hd_state("hs1.test.");
+    int a = kc_ask("hs1.test.");
+    CHECK_MSG(g_hooks == 1 && !s.shadowed && s.attached && a == 82, "a new version, shown again meanwhile: the look %d, %s (want 192.0.2.82), " HD_FMT, g_hooks, kc_str(a), HD_ARG(s));
+    CHECK(hd_commit("hs2.test.", 812, 5, NULL) == 0);
+    g_hooks = 0;
+    CHECK(hd_commit("hs2.test.", 812, 6, hd_to_hide) == 0);
+    s = hd_state("hs2.test.");
+    CHECK_MSG(g_hooks == 1 && s.known && s.shadowed && !s.attached && s.is_static, "a new version, hidden meanwhile: the look %d, " HD_FMT, g_hooks, HD_ARG(s));
+    /* (a hidden zone that is in memory stays there: its bytes are in the pinned total as long as it is hidden) */
+    dbreg_cache_stats_t hp[4];
+    dbreg_cache_stats(&hp[0]);
+    hd_reconf(&g_hcfg_plain);
+    a = kc_ask("hs2.test.");
+    CHECK_MSG(a == 82, "shown again by the next reconfiguration: %s (want 192.0.2.82)", kc_str(a));
+    dbreg_cache_stats(&hp[1]);
+    hd_reconf(&g_hcfg_hide);
+    dbreg_cache_stats(&hp[2]);
+    hd_reconf(&g_hcfg_plain);
+    dbreg_cache_stats(&hp[3]);
+    printf("  pinned: %llu bytes with a zone hidden by its commit, %llu shown, %llu hidden by the configuration, %llu shown\n", (unsigned long long)hp[0].pinned_bytes, (unsigned long long)hp[1].pinned_bytes,
+           (unsigned long long)hp[2].pinned_bytes, (unsigned long long)hp[3].pinned_bytes);
+    CHECK_MSG(hp[0].pinned_bytes > 0 && hp[1].pinned_bytes == 0 && hp[2].pinned_bytes >= hp[0].pinned_bytes && hp[3].pinned_bytes == 0,
+              "the pinned total: %llu bytes with a zone hidden by its commit, %llu shown, %llu hidden by the configuration, %llu shown (want > 0, 0, > 0, 0)", (unsigned long long)hp[0].pinned_bytes,
+              (unsigned long long)hp[1].pinned_bytes, (unsigned long long)hp[2].pinned_bytes, (unsigned long long)hp[3].pinned_bytes);
+    /* (one that the store does not have, of a view that the configuration has no more: it cannot leave memory) */
+    atomic_store(&g_hd_err, -EIO);
+    CHECK(hd_commit("hv1.test.", 814, 5, NULL) == 0);
+    atomic_store(&g_hd_err, 0);
+    snapshot_apply_db_delta();
+    for (int k = 0; k < 4; k++) {
+        if (k) hd_reconf(k & 1 ? &g_hcfg_gone : &g_hcfg_plain);
+        dbreg_cache_stats(&hp[k]);
+    }
+    const char *hv = dbreg_test_evict_why("default", "hv1.test.");
+    printf("  pinned: %llu bytes with a zone the store does not have, %llu without its view, %llu with it, %llu without; it can leave memory: %s\n", (unsigned long long)hp[0].pinned_bytes, (unsigned long long)hp[1].pinned_bytes,
+           (unsigned long long)hp[2].pinned_bytes, (unsigned long long)hp[3].pinned_bytes, hv ? hv : "yes");
+    CHECK_MSG(hv != NULL && hp[0].pinned_bytes == 0 && hp[1].pinned_bytes > 0 && hp[2].pinned_bytes == 0 && hp[3].pinned_bytes == hp[1].pinned_bytes,
+              "the view of a zone is gone: the pinned total is %llu, %llu, %llu, %llu bytes (want 0, > 0, 0, > 0)", (unsigned long long)hp[0].pinned_bytes, (unsigned long long)hp[1].pinned_bytes,
+              (unsigned long long)hp[2].pinned_bytes, (unsigned long long)hp[3].pinned_bytes);
+    hd_reconf(&g_hcfg_plain);
+    CHECK(dbreg_delete("default", "hv1.test.", 814) == 1);
+    snapshot_apply_db_delta();
+    dbreg_cache_stats(&hp[0]);
+    CHECK_MSG(hp[0].pinned_bytes == 0, "the zone is deleted: %llu bytes are pinned", (unsigned long long)hp[0].pinned_bytes);
+    hd_reconf(&g_hcfg_gone);                                             /* (and with none of them: nothing is charged, then and when one comes after the view is back) */
+    hd_reconf(&g_hcfg_plain);
+    atomic_store(&g_hd_err, -EIO);
+    CHECK(hd_commit("hv2.test.", 815, 5, NULL) == 0);
+    atomic_store(&g_hd_err, 0);
+    snapshot_apply_db_delta();
+    dbreg_cache_stats(&hp[0]);
+    CHECK_MSG(hp[0].pinned_bytes == 0 && dbreg_delete("default", "hv2.test.", 815) == 1, "a zone that came after its view was back: %llu bytes are pinned", (unsigned long long)hp[0].pinned_bytes);
+    snapshot_apply_db_delta();
+    CHECK(hd_commit("hs3.test.", 813, 5, NULL) == 0);
+    g_hcfg_re = g_hcfg_hide;
+    hd_reconf(&g_hcfg_re);
+    g_hooks = 0;
+    CHECK(hd_commit("hs3.test.", 813, 6, hd_reuse) == 0);
+    s = hd_state("hs3.test.");
+    a = kc_ask("hs3.test.");
+    CHECK_MSG(g_hooks == 1 && !s.shadowed && s.attached && a == 82, "a new version, shown again by a configuration at the same address: the look %d, %s (want 192.0.2.82), " HD_FMT, g_hooks, kc_str(a), HD_ARG(s));
+    hd_reconf(&g_hcfg_plain);
+    /* -- a zone of the heap directory beside the store: a secondary (dbreg_commit_x()) */
+    for (int k = 0; k < 2; k++) {
+        const char *zn = k ? "hx2.test." : "hx1.test.";
+        hd_reconf(k ? &g_hcfg_plain : &g_hcfg_hide);
+        zone_db_entry_t *e = hd_entry(zn, 5);
+        bool shd = false;
+        if (!e) continue;
+        e->kind = ZONE_KIND_SECONDARY;
+        e->is_secondary = true;
+        g_hooks = 0;
+        dbreg_test_look_hook = k ? hd_to_hide : hd_to_plain;
+        CHECK(dbreg_commit("default", zn, e, true, 821 + k, 5, dg, &shd) == 0);
+        dbreg_test_look_hook = NULL;
+        snapshot_apply_db_delta();
+        s = hd_state(zn);
+        if (k == 0) CHECK_MSG(g_hooks == 1 && s.known && !s.shadowed && s.indexed && !s.is_static, "a secondary, shown again meanwhile: the look %d, " HD_FMT, g_hooks, HD_ARG(s));
+        else CHECK_MSG(g_hooks == 1 && s.known && s.shadowed && s.is_static, "a secondary, hidden meanwhile: the look %d, " HD_FMT, g_hooks, HD_ARG(s));
+    }
+    /* -- the attach of a stored zone, alone (dbreg_attach_store()) and in a batch (dbreg_attach_store_n()) */
+    for (int k = 0; k < 4; k++) {
+        static const char *const zone[4] = { "ha1.test.", "ha2.test.", "hn1.test.", "hn2.test." };
+        const char *zn = zone[k];
+        const bool to_hide = k & 1, batch = k >= 2;
+        hd_reconf(&g_hcfg_plain);
+        CHECK(hd_commit(zn, 831 + k, 5, NULL) == 0 && evict_zone(zn));
+        if (!to_hide) hd_reconf(&g_hcfg_hide);
+        dbdir_rec_t rec;
+        CHECK(dbdir()->rec_get("default", zn, &rec));
+        zone_db_entry_t *e = entry_from_store(db_store_handle(), zn, 5);
+        CHECK(e != NULL);
+        if (!e) continue;
+        dbreg_att_item_t it = { .view = "default", .name = zn, .rec = &rec, .entry = e, .bg = false, .result = DBREG_ATT_NOT };
+        g_hooks = 0;
+        dbreg_test_look_hook = to_hide ? hd_to_hide : hd_to_plain;
+        if (batch) dbreg_attach_store_n(&it, 1);
+        else it.result = dbreg_attach_store("default", zn, &rec, e, false, NULL, NULL);
+        dbreg_test_look_hook = NULL;
+        CHECK_MSG(it.result == DBREG_ATT_STARTED, "the attach of %s: %d", zn, it.result);
+        if (it.result != DBREG_ATT_STARTED) free_zone_db_entry(e);
+        s = hd_state(zn);
+        a = kc_ask(zn);
+        if (!to_hide) CHECK_MSG(g_hooks == 1 && !s.shadowed && s.attached && a == 81, "an attach%s, shown again meanwhile: the look %d, %s (want 192.0.2.81), " HD_FMT, batch ? " of a batch" : "", g_hooks, kc_str(a), HD_ARG(s));
+        else CHECK_MSG(g_hooks == 1 && s.known && s.shadowed && !s.attached && s.is_static, "an attach%s, hidden meanwhile: the look %d, " HD_FMT, batch ? " of a batch" : "", g_hooks, HD_ARG(s));
+    }
+    /* -- the configuration that hides the zones is published, the zones are still being rebuilt (zone files are read in that time): the zones of the database are the ones that are served */
+    hd_reconf(&g_hcfg_plain);
+    CHECK(hd_commit("hw1.test.", 841, 5, NULL) == 0 && hd_commit("hw2.test.", 842, 5, NULL) == 0 && evict_zone("hw2.test."));
+    {                                                                    /* (a delta is published in between: its snapshot is a copy, of the same configuration) */
+        zone_db_entry_t *e = hd_entry("hx3.test.", 5);
+        bool shd = false;
+        if (e) {
+            e->kind = ZONE_KIND_SECONDARY;
+            e->is_secondary = true;
+            CHECK(dbreg_commit("default", "hx3.test.", e, true, 823, 5, dg, &shd) == 0 && snapshot_apply_db_delta() > 0);
+        }
+    }
+    hd_publish(&g_hcfg_hide);
+    CHECK(hd_commit("hw1.test.", 841, 6, NULL) == 0);
+    a = kc_ask("hw1.test.");
+    const int a2 = kc_ask_cold("hw2.test.");
+    s = hd_state("hw1.test.");
+    CHECK_MSG(a == 82, "a new version before the zones are rebuilt: %s (want 192.0.2.82), " HD_FMT, kc_str(a), HD_ARG(s));
+    s = hd_state("hw2.test.");
+    CHECK_MSG(a2 == 81, "an attach before the zones are rebuilt: %s (want 192.0.2.81), " HD_FMT, kc_str(a2), HD_ARG(s));
+    rebuild_zone_db_from_config(&g_hcfg_hide, false);
+    s = hd_state("hw1.test.");
+    CHECK_MSG(s.shadowed && s.is_static, "the zones rebuilt: " HD_FMT, HD_ARG(s));
+    hd_reconf(&g_hcfg_plain);
+    a = kc_ask("hw1.test.");
+    CHECK_MSG(a == 82 && kc_ask_cold("hw2.test.") == 81, "shown again: %s (want 192.0.2.82), %s (want 192.0.2.81)", kc_str(a), kc_str(kc_ask("hw2.test.")));
+    /* -- a name that the store has for another domain, and an image that cannot be written: that domain's record and image stay */
+    store_zone_t oz;
+    CHECK(hd_commit("ho1.test.", 851, 5, NULL) == 0 && evict_zone("ho1.test.") && kc_rec("ho1.test.", &oz) && oz.state == STORE_STATE_STORED);
+    atomic_store(&g_hd_err, -EIO);
+    (void)hd_commit("ho1.test.", 852, 6, NULL);
+    CHECK_MSG(kc_rec("ho1.test.", &oz) && oz.state == STORE_STATE_STORED && oz.source_id == 851 && oz.serial == 5, "another domain's version could not be written, and the record of the first is %s, domain %lld (want STORED, serial 5, domain 851)",
+              kc_recstr("ho1.test."), (long long)oz.source_id);
+    /* -- zones that the store does not have, in a directory that is nearly empty: a round does not go through all of its buckets under the lock */
+    enum { HL = 12 };
+    for (int i = 0; i < HL; i++) {
+        snprintf(hzn, sizeof(hzn), "hl%d.test.", i);
+        CHECK(hd_commit(hzn, 861 + i, 5, NULL) == 0);
+    }
+    atomic_store(&g_hd_err, 0);
+    snapshot_apply_db_delta();
+    usleep(300000);                                                      /* (the least time in memory) */
+    dbreg_cache_set_limit(1000);
+    int rounds = 0, in = HL;
+    while (in > 0 && rounds < 200) {
+        (void)dbreg_cache_round();
+        zone_retire_process(true);
+        rounds++;
+        in = 0;
+        for (int i = 0; i < HL; i++) {
+            snprintf(hzn, sizeof(hzn), "hl%d.test.", i);
+            in += in_memory(hzn);
+        }
+    }
+    dbreg_cache_set_limit(0);
+    printf("  %d zones of the heap directory in 524288 buckets: out of memory after %d rounds\n", HL, rounds);
+    CHECK_MSG(in == 0 && rounds >= 3, "%d of %d zones are in memory after %d rounds (want 0, after 3 or more: a round looks at 160000 buckets)", in, HL, rounds);
+    gc_end();
+    printf("%d checks, %d failed\n", g_checks, g_failed);
+    test_exit(g_failed ? 1 : 0);
+}
+
+/* One part, on a new store of its own.  0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a
+ * restart (phases 5 and 6), 5: the write of a new primary fails and a restart (7 and 8), 6: what a third review found and a restart (9 and 10), 7: a loader without the store protocol (11), 8: two
+ * views with a database each (12), 9 to 16: the unlogged first fill (13 to 20), 17 to 19: the cases of part 0 that wait for long (21 to 23). */
+#define KIND_PARTS 20
+static int kind_part(const char *self, int part, const char *mode, const char *only) {
+    static const struct { int first, last; } ph_of[KIND_PARTS] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 }, { 11, 11 }, { 12, 12 }, { 13, 13 }, { 14, 14 }, { 15, 15 }, { 16, 16 }, { 17, 17 }, { 18, 18 }, { 19, 19 }, { 20, 20 }, { 21, 21 }, { 22, 22 }, { 23, 23 } };
+    const char *tmp = getenv("TMPDIR");
+    int bad = 0;
+    char dir[600], cmd[1000];
+    if (part < 0 || part >= KIND_PARTS) return 1;
+    snprintf(dir, sizeof(dir), "%s/test_db_store_kind.XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
+    for (int ph = ph_of[part].first; ph <= ph_of[part].last; ph++) {
+        snprintf(cmd, sizeof(cmd), "%s kindph %s %s %d%s%s", self, dir, mode, ph, only ? " " : "", only ? only : "");
+        if (run_part(cmd) != 0) bad++;
+    }
+    if (part == 2) {
+        snprintf(cmd, sizeof(cmd), "%s hideph %s %s", self, dir, mode);
+        if (run_part(cmd) != 0) bad++;
+    }
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+    (void)!system(cmd);
+    return bad ? 1 : 0;
+}
+
+/* The parts in processes of their own (what: NULL both, "kind" or "hide"; mode: NULL both; only: one case of the first).  They wait for most of their time (a loader that is silent, a retry), and one
+ * after the other they took 24 minutes: so TEST_DB_STORE_JOBS of them (default 6) run at a time, the long ones first.  What each writes is printed when it has ended, in the order of the start. */
+static int kind_main(const char *self, const char *what, const char *mode, const char *only) {
+    static const int order[KIND_PARTS] = { 0, 18, 17, 19, 9, 8, 15, 13, 14, 16, 10, 11, 12, 5, 6, 1, 3, 4, 7, 2 };
+    if (only) {                                                           /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
+        const int one = strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : strcmp(only, "batch") == 0 ? 7 : strcmp(only, "two-views") == 0 ? 8 : strcmp(only, "fill-away") == 0 ? 9 : strcmp(only, "fill-short") == 0 ? 10 : strcmp(only, "fill-refused") == 0 ? 11 : strcmp(only, "fill-one-view") == 0 ? 12 : strcmp(only, "fill-gap") == 0 ? 13 : strcmp(only, "fill-passes") == 0 ? 14 : strcmp(only, "fill-silent") == 0 ? 15 : strcmp(only, "fill-silent-all") == 0 ? 16 : 0;
+        return kind_part(self, one, mode ? mode : "map", only);
+    }
+    extern char **environ;
+    struct { pid_t pid; int rc; int part; const char *mode; char out[600]; } job[2 * KIND_PARTS];
+    int njob = 0, started = 0, running = 0, printed = 0, bad = 0;
+    for (int i = 0; i < KIND_PARTS; i++) {
+        if (what && strcmp(what, order[i] == 2 ? "hide" : "kind") != 0) continue;
+        for (int m = 0; m < 2; m++) {
+            const char *md = m ? "copy" : "map";
+            if (mode && strcmp(mode, md) != 0) continue;
+            job[njob].part = order[i];
+            job[njob++].mode = md;
+        }
+    }
+    const char *e = getenv("TEST_DB_STORE_JOBS"), *tmp = getenv("TMPDIR");
+    const int max = e && atoi(e) > 0 ? atoi(e) : 6;
+    char dir[500];
+    snprintf(dir, sizeof(dir), "%s/test_db_store_out.XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
+    fflush(stdout);
+    while (printed < njob) {
+        while (started < njob && running < max) {
+            char part[12];
+            snprintf(part, sizeof(part), "%d", job[started].part);
+            snprintf(job[started].out, sizeof(job[started].out), "%s/%d", dir, started);
+            char *av[] = { (char *)(uintptr_t)self, (char *)(uintptr_t)"kindpart", (char *)(uintptr_t)job[started].mode, part, NULL };
+            posix_spawn_file_actions_t fa;
+            posix_spawn_file_actions_init(&fa);
+            posix_spawn_file_actions_addopen(&fa, 1, job[started].out, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            posix_spawn_file_actions_adddup2(&fa, 1, 2);
+            const int err = posix_spawnp(&job[started].pid, self, &fa, NULL, av, environ);
+            posix_spawn_file_actions_destroy(&fa);
+            job[started].rc = -1;
+            if (err != 0) { printf("  [FAIL] part %d, %s mode: not started: %s\n", job[started].part, job[started].mode, strerror(err)); job[started].pid = 0; job[started].rc = 1; }
+            else running++;
+            started++;
+        }
+        for (; printed < started && job[printed].pid == 0; printed++) {
+            FILE *f = fopen(job[printed].out, "r");
+            char line[4096];
+            while (f && fgets(line, sizeof(line), f)) fputs(line, stdout);
+            if (f) fclose(f);
+            unlink(job[printed].out);
+            if (job[printed].rc != 0) { printf("  [FAIL] part %d, %s mode: wait status 0x%x\n", job[printed].part, job[printed].mode, (unsigned)job[printed].rc); bad++; }
+            fflush(stdout);
+        }
+        if (running == 0) continue;
+        int rc = 0;
+        const pid_t pid = waitpid(-1, &rc, 0);
+        if (pid < 0 && errno != EINTR) { perror("waitpid"); return 1; }
+        for (int i = 0; pid > 0 && i < started; i++) if (job[i].pid == pid) { job[i].pid = 0; job[i].rc = rc; running--; }
+    }
+    rmdir(dir);
+    return bad ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);                               /* (as the server does, dns_server_core.c: a write to a stream whose other end the test closed is EPIPE, not the end of the process; the parts inherit it) */
     zi_www_varies = 1;                                      /* (the www address of a zone follows its serial) */
@@ -9038,6 +15021,10 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "heap") == 0) return run_heap(argc > 2 ? atoi(argv[2]) : 100000, argc > 3 ? argv[3] : "map");
     if (argc > 3 && strcmp(argv[1], "bulkearly") == 0) return run_bulkearly(atoi(argv[2]), argv[3]);
     if (argc > 2 && strcmp(argv[1], "room") == 0) return run_room(argv[2]);
+    if (argc > 4 && strcmp(argv[1], "kindph") == 0) return run_kind(atoi(argv[4]), argv[2], argv[3], argc > 5 ? argv[5] : NULL);
+    if (argc > 3 && strcmp(argv[1], "hideph") == 0) return run_hide(argv[2], argv[3]);
+    if (argc > 3 && strcmp(argv[1], "kindpart") == 0) return kind_part(argv[0], atoi(argv[3]), argv[2], NULL);
+    if (argc > 1 && (strcmp(argv[1], "kind") == 0 || strcmp(argv[1], "hide") == 0)) return kind_main(argv[0], argv[1], argc > 2 ? argv[2] : "map", argc > 3 ? argv[3] : NULL);
     if (argc > 2 && strcmp(argv[1], "proto12") == 0) return run_signer_hold(argv[2]);
     if (argc > 2 && strcmp(argv[1], "proto13") == 0) return run_signer_presign(argv[2]);
     if (argc > 2 && strncmp(argv[1], "proto", 5) == 0 && argv[1][5] == '3') return run_fixes(argv[2]);
@@ -9087,5 +15074,6 @@ int main(int argc, char **argv) {
     int rc4 = run_part(cmd);
     snprintf(cmd, sizeof(cmd), "%s s5 copy", argv[0]);
     int rc5 = run_part(cmd);
-    return (rc != 0 || rc2 != 0 || rc3 != 0 || rc4 != 0 || rc5 != 0 || rc6 != 0) ? 1 : 0;
+    int rc7 = kind_main(argv[0], NULL, NULL, NULL);         /* (a primary that becomes a secondary; a zone that karidns.conf hides and shows; both modes) */
+    return (rc != 0 || rc2 != 0 || rc3 != 0 || rc4 != 0 || rc5 != 0 || rc6 != 0 || rc7 != 0) ? 1 : 0;
 }

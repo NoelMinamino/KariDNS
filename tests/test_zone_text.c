@@ -882,8 +882,8 @@ static pdns_zone_t *through_reader(const zone_arena_t *fa, const char *apex, cha
     pdns_zone_t *z = pdns_zone_new(rows.zone, NULL);
     db_meta_row_t meta[2];
     size_t nmeta = 0;
-    if (rows.presigned) meta[nmeta++] = (db_meta_row_t){ 1, "PRESIGNED", "1" };
-    if (rows.nsec3param) meta[nmeta++] = (db_meta_row_t){ 1, "NSEC3PARAM", rows.nsec3param };
+    if (rows.presigned) meta[nmeta++] = (db_meta_row_t){ 1, "PRESIGNED", "1", NULL };
+    if (rows.nsec3param) meta[nmeta++] = (db_meta_row_t){ 1, "NSEC3PARAM", rows.nsec3param, NULL };
     int rc = z ? 0 : -1;
     for (size_t k = 0; rc == 0 && k < rows.n; k++) rc = pdns_zone_add_record(z, &rows.rows[k]);
     for (size_t k = 0; rc == 0 && k < nmeta; k++) rc = pdns_zone_add_meta(z, &meta[k]);

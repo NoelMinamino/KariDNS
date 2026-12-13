@@ -566,6 +566,100 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   instead, and a secondary read as `BGLOAD` was offered to the eviction first. The list is now made from the kind of the zone (a secondary or a catalog member), the
   tick flag is gone, and a build-time check makes sure no two flags of an element share a bit. A primary that was out of memory and comes back as a secondary (its
   type changed in the database meanwhile) now enters the list at the next delta; before, it waited for some later full rebuild.
+- **A database primary that was not in memory stopped answering when it became a secondary** (#462): with the zone store, a zone whose `domains.type` changed from
+  NATIVE / MASTER to SLAVE while it was only in the store was REFUSED (or got the NXDOMAIN of a zone above it) until the loader had sent its new settings, and was not
+  answered after that until its first transfer; with the masters down that had no end, also after a restart. The zone now goes on answering with its data as a primary until the
+  secondary has a copy of it, and the secondary answers with that copy until its first transfer, also after a restart, and also when a write of the zone store failed on the way.
+  Settings that cannot be used (no masters, an unknown key) leave the zone the primary it was; they are asked for again when the configuration or the zone changes, not all the
+  time. With the change log, settings that arrive after the type was changed back, or after the zone was deleted, no longer make a secondary (without it the loader's next pass
+  puts that right).
+- **A database secondary that became a primary had no data after a restart without the database** (#462): with the zone store, a zone whose `domains.type` changed from SLAVE
+  to NATIVE / MASTER lost its stored copy at a restart that came before the new records were read, and the new records were kept in memory only, so a restart with the database
+  down had no data either. The copy now answers until the primary's records are in the store, and they are stored like those of any other primary.
+- **A new version of a database zone that the zone store could not write was never written again** (#462): after a write error or on a full store the version was served from
+  memory, but it got into the store only when the zone changed again or after a restart, and a restart before that answered with the older data. It is written again now from memory,
+  without the loader, after 1 to 60 seconds and as soon as a full store has room. At most 4096 zones wait so; any more are read from the database again once a write works. A zone that
+  waits and has an older version in the store is not taken out of memory, whatever `memory-limit` says. Until then one WARNING a minute at most says how many zones wait and why, and a NOTICE says when none
+  does any more. The stored copy of a secondary that became a primary is kept until the primary is in the store, also when a transfer of the old secondary ends after the change (it
+  was deleted then). When there was no memory to register the new primary after the store had taken it, the old secondary went on answering until a restart; it is replaced a second later.
+- **A changed database zone could keep its old data until it changed again** (#462): a zone was not asked for again when the loader was too busy or did not answer in time after
+  the Backend had gone through all changed zones, when the zone changed once more while its settings as a secondary were on their way, or when its settings were refused and the
+  configuration was put right afterwards. Failed reads are now made again after one second and then at longer intervals up to a minute; refused settings are asked for again when the
+  configuration or the zone changes, and so is, with the zone store, a version that was over a limit of the configuration (`max-records`, `max-zone-records`, ...); before, a higher limit had no
+  effect on it until the zone changed. It is asked for once more when the loader has read the new configuration, which it does after the load in hand. A secondary that was deleted from the database while its settings were on their way no longer comes back, the root zone included.
+- **An answer of the loader could be used for a zone that is of the other kind by now** (#462): with the zone store, the records of a primary that were on their way when the zone became a
+  secondary (or the other way round) were taken when the version stamp was the same, as it always is in a database without version stamps. An answer is now used only while the zone is still of the
+  kind, and of the version, that it was asked for.
+- **A new version of a database zone could be installed into a zone that was deleted at that moment** (#462): the memory of the zone could be freed while it was still written to. It is held now.
+- **A full zone store threw away the stored version of a zone that changed** (#462): when there was no room for the new version, the old one was released, and after a restart without the
+  database the zone had no data. The stored version is kept now until the new one is stored. Until there is room, a zone that is in memory answers with the new version and stays in
+  memory, also above `memory-limit`; a zone that is not in memory answers with the stored version (before, it was read from the database).
+- **With a full zone store the secondary zones of the database were never served, and changes could be lost** (#462): the rule is now: while the zone store has no room, changes of the
+  database are not taken, every zone goes on answering with what it has, and when there is room again the server catches up by itself. `SLAVE` and `CONSUMER` zones, which live in memory
+  and need no room, are served meanwhile, also after a restart (before, every query for them was REFUSED). A zone whose record could not be changed (its kind, a new or a deleted zone)
+  stays as it is until there is room, and the loader sends the change again; before, it went past it, and the change was not seen before the next reload or restart.
+- **A full zone store is seen in syslog all the time** (#462): an ERROR when it begins and every ten minutes while it lasts, also when nothing is refused, and a NOTICE when there is room
+  again. The lines about single entries and batches that could not be recorded come at most every ten minutes meanwhile.
+- **A record of the zone store could go on saying that its data is old** (#462): when the new version of a zone was the one that is stored already and the write that says so failed,
+  it was taken for done and not made again before a restart. A first fill also looked for an old copy of every new zone in a store that has no copies.
+- **An old stored copy of a database zone could come back** (#462): when a zone had been a secondary, then a primary, and became a secondary again, and the stored copy of its first time as
+  a secondary had not been deleted (the delete had failed, or had not been made yet), a restart, or a primary over the limits of a secondary, could bring that older data back. The
+  copy is now deleted before the change is made, and a delete that failed is made again. When no copies of secondaries can be stored at all, the record of the zone keeps the data it had
+  as a primary, and a restart answers with it.
+- **The store's errors hid each other in the log** (#462): one line a minute was said for all kinds of failed writes together, and it ended with "the zone is served from memory" also for
+  deletes and cursors. Images, records, and deletes with cursors now have a line a minute each.
+- **A database that could not be read for a moment left zones refused for good** (#462): with the zone store, a restart of PostgreSQL or a locked SQLite3 file during a first
+  fill or a mass change marked every zone that was being read as refused by the database, on disk: it was not asked for again when the database was back, nor after a
+  restart, until the zone changed or was reloaded by name. An error of the database is now told apart from what the database says of a zone (`KDB1`: HELLO feature 0x80,
+  `CONFIG` tag 12, `ZONE_FAILED` tag 6). Such zones are asked for again by themselves; while the database of a view is away its wanted zones are not tried one after the
+  other, and the log has one WARNING and one NOTICE when it is back. The loader logs one line in ten seconds for the errors of its fetch workers.
+  A database that gives no answer at all (a PostgreSQL host that lost its power) counts as away too, after two minutes in which nothing came from the loader,
+  or ten in which the loader answered for other views only.
+  A row with a cell that is no value (SQLite3: a text in `ttl`, a NUL byte) refuses its own zone only: before, it could keep the zones that were read together with it from being read.
+- **One bad cell in the database stopped every change of a view** (#462): the tables that the loader reads for many zones at once (`domains`, `domainmetadata`, `karidns_zone_state`,
+  `karidns_domain_views`, `karidns_changes`, and with `store none` and `--dump` all of them) were given up at the first cell that is no value (a NUL byte, a text in an integer column). No
+  zone of the view got its changes until that cell was repaired, and no command said so. Such a cell now costs its own zone: it is refused with the table, the row and the column and goes on
+  with the data it had, and the others are changed, added and deleted as ever. No zone is taken for deleted because its row cannot be read: while a zone has a name that cannot be read, a
+  listing of every zone deletes nothing. The same holds for `karictl reload <zone>`: a zone whose name cannot be read was deleted by a reload of it by name when the loader had not met that name
+  before. The log names the view, the table, the row and the column of each refused zone once (at most 20 in ten seconds, and the number of the others); before, one line in ten seconds was written for all.
+  The same holds for a zone that is refused for anything else (no SOA, a limit, a profile that cannot be used): it had a line at every read.
+- **A database zone with more than 32 rows in `karidns_domain_views` was refused** (#462): the loader asks for the whole mapping now.
+- **A reload request for a zone that is refused kept the requests after it waiting** (#462): with PostgreSQL, a row of `karidns_reload_requests` for a zone that the loader refuses counted as a
+  database that cannot be read, and was made again at every poll. The refusal is the answer now.
+- **`karictl reload <zone>` said `unchanged` for a database zone that was refused** (#462): with the zone store, a zone whose version the server had refused (a bad row, no SOA, a limit, the
+  settings of a secondary) was not read when it was reloaded by name without `force` and had not changed in the database, and the answer was `OK ... unchanged` or `not in the database`. It
+  is read again now: the answer gives the reason, and a version that is good by now is taken. A zone that the loader has been reading for longer than 30 seconds is answered at once.
+  A secondary whose settings the loader refuses is counted in `store.zones.rejected` like any other refused zone now.
+- **The zone store could stay without its journal after a first fill** (#462): the first fill of an empty store keeps no journal until every view has been listed completely. When a listing
+  was not complete (the database failed in the middle and stayed away, or the name of a zone cannot be read) the store went on without one for as long as that lasted, and a crash lost what
+  had come since the last bulk checkpoint (it was read from the database again). Now the fill ends a minute after such a listing, or when the zones that it listed are stored.
+  The same with two views when the database of one cannot be opened at all.
+  The same for a small database with a zone that is refused: its first fill did not end before something else changed.
+- **A database zone that takes longer than 30 seconds to read was never served** (#462): the server gave the request up, threw the zone away when it came and asked for it again, for
+  ever, and a first fill did not end. A body is waited for now as long as the loader works on it, for 20 minutes at the most; the queries keep their own time (`park-timeout`).
+- **A new zone that the store could not take stayed in memory whatever `memory-limit` said** (#462): with a disk that fails, or one so full that not even the record of a zone can be written, every
+  zone that was read stayed in memory, and once they filled `memory-limit` a query for any other zone waited until its time was over. Only a zone of which the store has an older version stays
+  until its version is written; any other can leave as a stored one does, and is read from the database again: by its next query, when the database changes it, or once the store can write. That
+  version is written to the store when it comes, and is not kept in memory for a later write. While no write works only one of these zones is tried, after 1, 2, 4 and then every 5 minutes: a
+  database larger than `memory-limit` is not read in full again and again for a bad disk.
+- **Queries for zones out of memory could wait in vain when pinned zones had changed** (#462): the zones that have to stay in memory (`cache pin`, a dynamic update, a new version that the store
+  could not take) move the line up above which no zone is read for a query, but their differences for IXFR, which stay with them and can be larger than a small zone, were not counted, nor were
+  the zones that a failing store had never had in memory before. With enough of them no other zone was read any more.
+- **Queries for zones out of memory waited in vain when the secondary zones of the database filled `memory-limit`** (#462), with and without the zone store: secondary and catalog zones of the database
+  never leave memory, but were not among the zones that move that line up; nor were zones that a zone of `karidns.conf` or a catalog member hides, and, without the store, zones of a view that the
+  configuration has no more and the IXFR differences of zones that a dynamic update changed. All of them are counted now, at every transfer. The warning about zones that alone exceed `memory-limit` says
+  how much is secondary zones, and the `cache:` line of `karictl dbstatus` has `secondary=` (a part of `pinned=`).
+- **NOTIFY for a zone while the zone store cannot write** (#462): when the disk took not even the record of a changed zone, each time the zone was read from the database again its secondaries were sent a
+  NOTIFY for the same version; they are told once for each version now (with more than 32,768 such zones at a time a version can be announced again). A changed zone that was out of memory and whose new version could not be stored sent none at all; it does now.
+- **The zone store could stay without its journal long after a first fill whose listing is never complete** (#462; a zone whose name cannot be read, in a database that is written all the time): the store
+  looked once a second whether the fill was over, and when the listings followed each other in step with that, each look found one running. It looks ten times a second in that state now.
+- **A NOTIFY was sent for a zone that had not changed** (#462): with the zone store, a zone whose first read was made for a query, before the first fill had brought it, was taken for one that
+  had changed when the listing of the database did not tell its serial.
+- **A database zone could stay without an answer after a reconfiguration that stopped hiding it** (#462): a `zone { }` of `karidns.conf` hides the database zone of the same
+  name. Whether it does was looked up before the lock of the zone directory was taken, so a zone whose new version, or whose read from the zone store, came in while
+  `karictl reconfig` removed the block was registered as hidden by a block that was gone: it was in memory, and no query found it until the zone changed again or the zone
+  directory was built anew. The other way round, a zone of the store was counted as served although the block hid it. From the moment a new configuration is in force to the end of
+  the reading of its zone files a database zone that it hides is now served as before, also when that work fails; before, a version that came in then took it out of service.
 - **A query could find no zone at the moment a database primary became a secondary** (#461): with the zone store, a primary that is in memory and whose type changes in
   the database (`MASTER` to `SLAVE`, or to a catalog consumer) is replaced by a new element. A lookup asks the index of the heap zones first and the zones of the store after it,
   and the old element left the second place right after the new one was published in the first. A query between the two steps found the zone in neither, and got no answer or

@@ -119,8 +119,8 @@ static bool fx_load(fx_t *f, const char *z, bool plain) {
         g_failed++;
         return false;
     }
-    if (f->z.presigned) f->meta[f->nmeta++] = (db_meta_row_t){ 1, "PRESIGNED", "1" };
-    if (f->z.nsec3param) f->meta[f->nmeta++] = (db_meta_row_t){ 1, "NSEC3PARAM", f->z.nsec3param };
+    if (f->z.presigned) f->meta[f->nmeta++] = (db_meta_row_t){ 1, "PRESIGNED", "1", NULL };
+    if (f->z.nsec3param) f->meta[f->nmeta++] = (db_meta_row_t){ 1, "NSEC3PARAM", f->z.nsec3param, NULL };
     return true;
 }
 
@@ -415,7 +415,7 @@ static void test_nsec3(const char *z, const char *label, bool optout) {
     /* 6. another salt in the metadata: every hash is different */
     {
         rs_t m = rs_copy(&f);
-        db_meta_row_t meta2[2] = { f.meta[0], { 1, "NSEC3PARAM", optout ? "1 1 0 ab" : "1 0 3 aabbccde" } };
+        db_meta_row_t meta2[2] = { f.meta[0], { 1, "NSEC3PARAM", optout ? "1 1 0 ab" : "1 0 3 aabbccde", NULL } };
         expect_fail("other salt", rs_build(&f, &m, meta2, 2), "is not its NSEC3 hash");
         free(m.r);
     }
@@ -434,7 +434,7 @@ static void test_nsec3(const char *z, const char *label, bool optout) {
         };
         for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
             rs_t m = rs_copy(&f);
-            db_meta_row_t meta2[2] = { f.meta[0], { 1, "NSEC3PARAM", bad[i].meta } };
+            db_meta_row_t meta2[2] = { f.meta[0], { 1, "NSEC3PARAM", bad[i].meta, NULL } };
             expect_fail(bad[i].meta, rs_build(&f, &m, meta2, 2), bad[i].needle);
             free(m.r);
         }
@@ -579,7 +579,7 @@ static void test_nsec3(const char *z, const char *label, bool optout) {
     /* 14. Opt-Out */
     if (optout) {
         rs_t m = rs_copy(&f);
-        db_meta_row_t meta2[2] = { f.meta[0], { 1, "NSEC3PARAM", "1 0 0 -" } };      /* Opt-Out bit cleared */
+        db_meta_row_t meta2[2] = { f.meta[0], { 1, "NSEC3PARAM", "1 0 0 -", NULL } };      /* Opt-Out bit cleared */
         expect_fail("insecure delegation without Opt-Out", rs_build(&f, &m, meta2, 2), "no RRSIG(NSEC3) owner for 'ins.");
         free(m.r);
         m = rs_copy(&f);
@@ -618,7 +618,7 @@ static void test_nsec3(const char *z, const char *label, bool optout) {
         if (fx_load(&g, z, true)) {
             rs_t m = rs_copy(&g);
             CHECK(count_type(&m, "NSEC3") > 5 && count_type(&m, "NSEC3PARAM") == 1);
-            db_meta_row_t pm[1] = { { 1, "PRESIGNED", "1" } };
+            db_meta_row_t pm[1] = { { 1, "PRESIGNED", "1", NULL } };
             pdns_zone_t *x = rs_build(&g, &m, pm, 1);
             expect_same_as_file("NSEC3 rows as stored", &g, x, PS_NONE);
             CHECK(x->n_synth == 0);
@@ -730,7 +730,7 @@ static void test_nsec(const char *z) {
     /* NSEC3PARAM metadata with RRSIG(NSEC) rows: a mixture */
     {
         rs_t m = rs_copy(&f);
-        db_meta_row_t meta2[2] = { f.meta[0], { 1, "NSEC3PARAM", "1 0 0 -" } };
+        db_meta_row_t meta2[2] = { f.meta[0], { 1, "NSEC3PARAM", "1 0 0 -", NULL } };
         expect_fail("NSEC3PARAM with RRSIG(NSEC)", rs_build(&f, &m, meta2, 2), "stored RRSIG(NSEC) rows");
         free(m.r);
     }
@@ -754,7 +754,7 @@ static void test_nsec(const char *z) {
         if (fx_load(&g, z, true)) {
             rs_t m = rs_copy(&g);
             CHECK(count_type(&m, "NSEC") > 5);
-            db_meta_row_t pm[1] = { { 1, "PRESIGNED", "1" } };
+            db_meta_row_t pm[1] = { { 1, "PRESIGNED", "1", NULL } };
             pdns_zone_t *x = rs_build(&g, &m, pm, 1);
             expect_same_as_file("NSEC rows as stored", &g, x, PS_NONE);
             pdns_zone_free(x);
