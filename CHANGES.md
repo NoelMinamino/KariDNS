@@ -638,6 +638,12 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **Queries for zones out of memory could wait in vain when pinned zones had changed** (#TBD): the zones that have to stay in memory (`cache pin`, a dynamic update, a new version that the store
   could not take) move the line up above which no zone is read for a query, but their differences for IXFR, which stay with them and can be larger than a small zone, were not counted, nor were
   the zones that a failing store had never had in memory before. With enough of them no other zone was read any more.
+- **Queries for zones out of memory waited in vain when the secondary zones of the database filled `memory-limit`** (#TBD), with and without the zone store: secondary and catalog zones of the database
+  never leave memory, but were not among the zones that move that line up; nor were zones that a zone of `karidns.conf` or a catalog member hides, and, without the store, zones of a view that the
+  configuration has no more and the IXFR differences of zones that a dynamic update changed. All of them are counted now, at every transfer. The warning about zones that alone exceed `memory-limit` says
+  how much is secondary zones, and the `cache:` line of `karictl dbstatus` has `secondary=` (a part of `pinned=`).
+- **NOTIFY for a zone while the zone store cannot write** (#TBD): when the disk took not even the record of a changed zone, each time the zone was read from the database again its secondaries were sent a
+  NOTIFY for the same version; they are told once for each version now. A changed zone that was out of memory and whose new version could not be stored sent none at all; it does now.
 - **A NOTIFY was sent for a zone that had not changed** (#TBD): with the zone store, a zone whose first read was made for a query, before the first fill had brought it, was taken for one that
   had changed when the listing of the database did not tell its serial.
 - **A database zone could stay without an answer after a reconfiguration that stopped hiding it** (#TBD): a `zone { }` of `karidns.conf` hides the database zone of the same

@@ -6572,7 +6572,18 @@ the next publication of the zones and the drain of the older snapshot, typically
 100 ms to a second), and are discounted from what the next round has to take
 out. Pinned zones are never taken out (with \fBcache pin;\fR the pinned zones
 alone may exceed the limit: a warning is logged and every other zone is taken
-out).
+out). \fBWhat else always stays in memory:\fR the secondary zones and catalog
+zones of the database (\fBSLAVE\fR, \fBCONSUMER\fR: a transfer brings their
+data, no query does), a zone that a dynamic UPDATE or \fBkarictl rollback\fR
+changed, and a zone that a zone of \fBkaridns.conf\fR or a catalog member hides
+while it is in memory. They count against the limit with their IXFR differences,
+at once when a transfer makes them bigger. When they hold more than 90% of the
+limit, the line above which no zone is read for a query (the 110% below) moves
+up with them, so that the other zones go on being read, one after the other, and
+leave memory soon after; the server then uses more memory than
+\fBmemory\-limit\fR, and the warning (once a minute) says how much the secondary
+and catalog zones hold and how much the pinned, hidden and changed ones: raise
+\fBmemory\-limit\fR above their sum.
 .IP \(bu 2
 \fBAdmission.\fR A zone that is read because a query waits for it is kept only
 if it is asked for at least as often as the zones the last round took out;
@@ -6717,18 +6728,20 @@ database can read.
 .RE
 .IP \(bu 2
 \fB\fBkarictl dbstatus\fB\fR has a line \fBcache:
-limit=... resident=... retired=... previous=... inflight=... held=... long_reader=... evictions=... rounds=... cold=... marked=... misses=... shed=... pinned=... peak=... victim_freq=... room_evictions=... room_relaxed=... room_waits=... room_timeouts=... room_waiting=... limit_default=...\fR:
-\fBlimit_default\fR (0.7) is 1 when the limit is the default from the RAM (no
-\fBmemory\-limit\fR written, see "The default"), \fBretired\fR is what was
-replaced or taken out and is not freed yet, \fBinflight\fR the part of it that
-was taken out, \fBheld\fR (0.7) the part of it that a reader or a transfer holds
-(versions kept after a short wait for their grace period did not end, or retired
-more than a second ago, and while \fBlong_reader\fR is 1 every retired version
-except those taken out (\fBinflight\fR) and the previous versions dropped under
-memory pressure, which are not shown on their own: so \fBheld\fR +
-\fBinflight\fR can be below \fBretired\fR; not weighed against the limit),
-\fBlong_reader\fR (0.7) 1 while a thread of the server has been in a read
-section for a second or more, \fBcold\fR the zones that came without data,
+limit=... resident=... retired=... previous=... inflight=... held=... long_reader=... evictions=... rounds=... cold=... marked=... misses=... shed=... pinned=... peak=... victim_freq=... room_evictions=... room_relaxed=... room_waits=... room_timeouts=... room_waiting=... limit_default=... secondary=...\fR:
+\fBpinned\fR is what always stays in memory (see "Taking zones out") and
+\fBsecondary\fR (0.7) the part of it that the secondary and catalog zones of the
+database hold, \fBlimit_default\fR (0.7) is 1 when the limit is the default from
+the RAM (no \fBmemory\-limit\fR written, see "The default"), \fBretired\fR is
+what was replaced or taken out and is not freed yet, \fBinflight\fR the part of
+it that was taken out, \fBheld\fR (0.7) the part of it that a reader or a
+transfer holds (versions kept after a short wait for their grace period did not
+end, or retired more than a second ago, and while \fBlong_reader\fR is 1 every
+retired version except those taken out (\fBinflight\fR) and the previous
+versions dropped under memory pressure, which are not shown on their own: so
+\fBheld\fR + \fBinflight\fR can be below \fBretired\fR; not weighed against the
+limit), \fBlong_reader\fR (0.7) 1 while a thread of the server has been in a
+read section for a second or more, \fBcold\fR the zones that came without data,
 \fBmarked\fR the zones that were read but are not kept (admission), \fBmisses\fR
 the queries that had to wait for a zone, \fBshed\fR the requests that were
 refused (0.7: only the true refusals are left: a request that found the wait
@@ -6831,29 +6844,31 @@ the loader found in the database by name\fR (tag 22 of ZONE_BEGIN,
 source, whether that zone is in memory or not). They are kept with the apex
 block (only for a zone that sends NOTIFY to its NS hosts; at most 8 for a host,
 1152 bytes; a zone with \fBnotify no\fR, \fBnotify explicit\fR, or none of them
-pays nothing) and freed with the garbage of the retired snapshot. A server
-start, a restart of the loader and a reload that changes nothing send nothing: a
-zone that is new to the directory, or whose serial did not change, is not
-"changed" (the first load of a zone in memory sends none either). A zone \fBin
-memory\fR whose NS host is in another zone of the view that is out of memory (a
-provider's zone) finds the address, besides in the image of a sibling that is in
-memory, in the glue of the apex of that zone when the host is one of its own NS
-hosts inside it (\fBns1.provider.test\fR of \fBprovider.test\fR); for a host
-that is not an NS host of its own zone (\fBns2.provider.test\fR) that zone is
-read, as a query reads a sibling whose glue it needs, and the NOTIFY goes at
-once to the addresses it has and a little later to that host (a wait of at most
-about 8 seconds; each host gets one NOTIFY; before 0.7 that host got none). The
-same holds for a zone out of memory whose apex was made from its own image when
-memory-limit took it out (an image has no address of a host outside the zone,
-and the loader's addresses come with a summary, not with a body), and a zone out
-of memory with no apex of its version (more than 8 NS names, or an apex the
-loader could not give) is read itself, since its NS hosts are not known without
-it (a zone read for a NOTIFY stays in memory afterwards and leaves it as any
-other under \fBmemory\-limit\fR, as with the zone store); \fBkarictl notify\fR
-of a zone out of memory works the same way (0.7; before, it answered that the
-zone was hidden and sent nothing). \fBnotify\-delay\fR does not apply to a zone
-that is out of memory (there is no per-zone state to keep it in), and the
-observatory counts of \fBnotify_sent\fR are not kept for it (the log line
+pays nothing) and freed with the garbage of the retired snapshot. Each version
+is announced once, also when the disk of the zone store takes neither the new
+version nor its record and the zone is read from the database again and again. A
+server start, a restart of the loader and a reload that changes nothing send
+nothing: a zone that is new to the directory, or whose serial did not change, is
+not "changed" (the first load of a zone in memory sends none either). A zone
+\fBin memory\fR whose NS host is in another zone of the view that is out of
+memory (a provider's zone) finds the address, besides in the image of a sibling
+that is in memory, in the glue of the apex of that zone when the host is one of
+its own NS hosts inside it (\fBns1.provider.test\fR of \fBprovider.test\fR); for
+a host that is not an NS host of its own zone (\fBns2.provider.test\fR) that
+zone is read, as a query reads a sibling whose glue it needs, and the NOTIFY
+goes at once to the addresses it has and a little later to that host (a wait of
+at most about 8 seconds; each host gets one NOTIFY; before 0.7 that host got
+none). The same holds for a zone out of memory whose apex was made from its own
+image when memory-limit took it out (an image has no address of a host outside
+the zone, and the loader's addresses come with a summary, not with a body), and
+a zone out of memory with no apex of its version (more than 8 NS names, or an
+apex the loader could not give) is read itself, since its NS hosts are not known
+without it (a zone read for a NOTIFY stays in memory afterwards and leaves it as
+any other under \fBmemory\-limit\fR, as with the zone store); \fBkarictl
+notify\fR of a zone out of memory works the same way (0.7; before, it answered
+that the zone was hidden and sent nothing). \fBnotify\-delay\fR does not apply
+to a zone that is out of memory (there is no per-zone state to keep it in), and
+the observatory counts of \fBnotify_sent\fR are not kept for it (the log line
 \fB[Notify] zone '...' (data out of memory): NOTIFY to N address(es)\fR is).
 .IP \(bu 2
 \fBA CNAME or the glue of a name server that leads into a zone that is out of
