@@ -484,7 +484,11 @@ export async function listRRsets(tx, schema, domainId, { zone, name, type, visib
   // that only the types after the last key are read in vain (they are left out in JavaScript).  The reads of a PostgreSQL transaction share one snapshot (db.js), so the
   // statements see the same zone.
   const params = [...q.params];
-  const keys = await tx.all(`SELECT k.name, upper(k.type) AS type FROM ${Z}records k WHERE ${w.join(' AND ')} GROUP BY k.name, upper(k.type) ORDER BY k.name, upper(k.type) LIMIT ${q.add(limit + 1)}`, q.params);
+  const n = q.add(limit + 1);
+  // SQLite: the names of the page first, in the order of the index, so that the scan stops after them; upper(type) is in no index, and grouping by it sorted the whole
+  // zone for each page, with the service standing still meanwhile (R4-9: 0.27 s for 1,000,000 records)
+  const names = tx.dialect === 'sqlite' ? ` AND k.name IN (SELECT DISTINCT k.name FROM records k WHERE ${w.join(' AND ')} ORDER BY k.name LIMIT ${n})` : '';
+  const keys = await tx.all(`SELECT k.name, upper(k.type) AS type FROM ${Z}records k WHERE ${w.join(' AND ')}${names} GROUP BY k.name, upper(k.type) ORDER BY k.name, upper(k.type) LIMIT ${n}`, q.params);
   if (keys.length === 0) return { rows: [], more: false, cut: null };
   const keyOf = (r) => `${r.name}\n${r.type}`;
   const wanted = new Set(keys.slice(0, limit).map(keyOf));

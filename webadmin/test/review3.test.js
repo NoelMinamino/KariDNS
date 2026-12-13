@@ -286,3 +286,40 @@ test('L18: one export runs at a time, its sending included; the next one is refu
     await d.close();
   }
 });
+
+// ---------------------------------------------------------------------------------------------------------------------------------- R4-9
+test('R4-9: SQLite: the page of RRsets does not sort the zone (the plan of its statements), and it is right for types stored in small letters too', async () => {
+  const d = await deploy();
+  try {
+    await d.backend.tx({ write: true }, async (tx) => {
+      for (let i = 0; i < 40; i++) {
+        for (const type of i % 2 ? ['A', 'AAAA', 'TXT'] : ['a', 'TXT', 'Mx', 'mx']) {
+          await tx.run("INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (1, $1, $2, 'x', 300, 0, 0)", [`p${String(i).padStart(2, '0')}.example.test`, type]);
+        }
+      }
+    });
+    const seen = [];
+    const plans = [];
+    let after;
+    await d.backend.tx({}, async (tx) => {
+      const spy = Object.assign(Object.create(tx), { all: async (sql, params) => { plans.push((await tx.all(`EXPLAIN QUERY PLAN ${sql}`, params)).map((r) => r.detail)); return tx.all(sql, params); } });
+      for (let i = 0; i < 200; i++) {
+        const r = await S.listRRsets(spy, '', 1, { zone: 'example.test', visibility: null, after, limit: 3 });
+        const sets = [...new Set((r.rows ?? r).map((x) => `${x.name} ${x.type}`))];
+        seen.push(...sets.slice(0, 3));
+        if (!(r.more ?? sets.length > 3)) break;
+        const [name, type] = seen[seen.length - 1].split(' ');
+        after = { name, type };
+      }
+    });
+    const want = (await d.backend.tx({}, (tx) => tx.all("SELECT DISTINCT name || ' ' || upper(type) AS k FROM records WHERE domain_id = 1 ORDER BY name, upper(type)"))).map((r) => r.k);
+    assert.deepEqual(seen, want, 'every RRset once, in order');
+    // the scan over the zone (the statement that finds the names) runs in the order of the index: no sort of its own
+    const at = plans[0].findIndex((x) => /LIST SUBQUERY/.test(x));
+    assert.ok(at >= 0, plans[0].join('\n'));
+    assert.match(plans[0][at + 1], /USING (COVERING )?INDEX/);
+    assert.ok(!plans[0].slice(at + 1).some((x) => /TEMP B-TREE FOR (DISTINCT|ORDER BY)/.test(x)), plans[0].join('\n'));
+  } finally {
+    await d.close();
+  }
+});
