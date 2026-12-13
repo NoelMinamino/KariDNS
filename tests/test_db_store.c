@@ -10062,7 +10062,289 @@ static int kw_ask_worker(wk_t *k, const char *zone, int64_t sid, uint32_t serial
         if (o[i] == 192 && o[i + 1] == 0 && o[i + 2] == 2 && o[i + 3] >= 80 && o[i + 3] <= 83) return o[i + 3];
     return KC_NODATA;
 }
+/* ---- zones that the store does not take, and memory-limit: the cache manager and the room on demand make the room (no dbreg_test_evict()) ---- */
+static const char *g_kr_pre;                                             /* every request for a zone whose name begins so is answered at once, with this serial */
+static uint32_t g_kr_serial;
+static int kr_pump(int ms) {
+    int n = 0;
+    (void)zone_retire_process(true);                                     /* (the control thread's tick in the server: what was replaced or taken out is given back) */
+    kc_poll(ms);
+    for (int i = 0; i < g_nkr; i++)
+        if (!g_kr[i].done && strncmp(g_kr[i].name, g_kr_pre, strlen(g_kr_pre)) == 0) {
+            kc_send_pri(&g_kr[i], g_kr[i].sid, g_kr_serial);
+            n++;
+        }
+    int k = 0;                                                           /* (the answered ones leave the list: it has a fixed size) */
+    for (int i = 0; i < g_nkr; i++)
+        if (!g_kr[i].done || strncmp(g_kr[i].name, g_kr_pre, strlen(g_kr_pre)) != 0) g_kr[k++] = g_kr[i];
+    g_nkr = k;
+    return n;
+}
+/* a query for www.<zone> as a worker takes it, answered from memory or after a read: the last octet of the address, or KC_DROP (its time, 5 s, was up) */
+static int kr_ask(wk_t *k, const char *zone) {
+    char q[96];
+    uint8_t o[1232];
+    int len = 0;
+    const int64_t end = mono_ms() + 8000;
+    snprintf(q, sizeof(q), "www.%s", zone);
+    wk_send(k, q, 1);
+    len = wk_get(k, o);
+    while (len <= 0 && mono_ms() < end) {
+        (void)kr_pump(1);
+        if (wk_wait_answer(k, o, &len, 2)) break;
+    }
+    if (len <= 12 || (o[3] & 0x0F) != 0) return KC_DROP;
+    for (int i = 12; i + 4 <= len; i++)
+        if (o[i] == 192 && o[i + 1] == 0 && o[i + 2] == 2 && o[i + 3] >= 80 && o[i + 3] <= 83) return o[i + 3];
+    return KC_NODATA;
+}
+static uint64_t kr_zone_size(const char *zone) {                         /* what memory-limit counts for a zone of this test */
+    (void)kc_new(zone, 1);
+    const uint64_t r0 = resident_bytes();
+    CHECK(attach_mem(zone, 5000));
+    const uint64_t r1 = resident_bytes();
+    CHECK(evict_zone(zone));
+    CHECK_MSG(r1 > r0, "a zone in memory counts nothing: %llu -> %llu", (unsigned long long)r0, (unsigned long long)r1);
+    return r1 > r0 ? r1 - r0 : 4096;
+}
+/* every zone is asked for, "rounds" times; how many queries were not answered with 192.0.2.81 (it stops after three) */
+static int kr_ask_all(wk_t *wk, const char *fmt, int n, int rounds, char *first, size_t flen) {
+    int bad = 0;
+    for (int j = 0; j < rounds * n && bad < 3; j++) {
+        char zn[32];
+        snprintf(zn, sizeof(zn), fmt, j % n);
+        const int a = kr_ask(wk, zn);
+        if (a != 81 && bad++ == 0) snprintf(first, flen, "query %d, %s: %s, %s", j + 1, zn, kc_str(a), kc_recstr(zn));
+    }
+    return bad;
+}
+static void kr_cases(void) {
+    static wk_t wk;
+    if (kc_case("store-room", "more new zones than memory-limit holds, and the store takes none of them (no room, a disk that fails): every query is answered, the zones leave memory by themselves and are counted once")) {
+        const uint64_t size = kr_zone_size("rsize.test.");
+        for (int v = 0; v < 2; v++) {
+            const char *const what = v ? "EIO" : "ENOSPC", *const fmt = v ? "rmb%03d.test." : "rma%03d.test.";
+            dbreg_residency_t d0, d1;
+            dbreg_cache_stats_t c0, c1;
+            char zn[32], first[300] = "none";
+            const uint64_t r0 = resident_bytes(), limit = r0 + 12 * size;
+            int n = (int)(r0 / size) + 48;
+            if (n > 400) n = 400;
+            uint64_t nq0, nq1, nd;
+            /* (no limit yet) what the fill brought for nobody, and the store did not take, is in memory and marked to go before what queries use */
+            atomic_store(&g_kw_err, v ? -EIO : -ENOSPC);
+            g_kr_pre = "rg";
+            g_kr_serial = 1;
+            snprintf(zn, sizeof(zn), "rg%d.test.", v);
+            kc_pri(zn, ++g_ksid, 1);
+            for (int i = 0; i < 500 && !in_memory(zn); i++) (void)kr_pump(10);
+            for (int i = 0; i < 100 && !(dbreg_test_flags("default", zn) & ZDIR_F_BGLOAD); i++) usleep(5000);
+            CHECK_MSG(in_memory(zn) && (dbreg_test_flags("default", zn) & ZDIR_F_BGLOAD), "%s: a zone of the fill: in memory %d, flags %#x", what, in_memory(zn), (unsigned)dbreg_test_flags("default", zn));
+            dbreg_residency(&d0);
+            dbreg_cache_stats(&c0);
+            dbreg_notify_stats(&nq0, &nd);
+            dbreg_cache_set_limit(limit);
+            atomic_store(&g_kw_err, v ? -EIO : -ENOSPC);
+            g_kr_pre = v ? "rmb" : "rma";
+            g_kr_serial = 1;
+            int sent = 0;
+            for (int i = 0; i < n; i++) {
+                snprintf(zn, sizeof(zn), fmt, i);
+                kc_pri(zn, ++g_ksid, 1);
+                sent += kr_pump(1);
+            }
+            const int64_t t0 = mono_ms();
+            while (sent < n && mono_ms() - t0 < 20000) sent += kr_pump(20);
+            CHECK_MSG(sent >= n, "%s: %d of %d bodies were asked for", what, sent, n);
+            int got = 0;                                                 /* (each has been installed: the record has its serial, and no image) */
+            while (got < n && mono_ms() - t0 < 20000) {
+                store_zone_t z;
+                (void)kr_pump(10);
+                for (got = 0; got < n; got++) {
+                    snprintf(zn, sizeof(zn), fmt, got);
+                    if (!kc_rec(zn, &z) || z.state != STORE_STATE_KNOWN || z.serial != 1) break;
+                }
+            }
+            CHECK_MSG(got == n, "%s: the record of zone %d of %d is not that of its version without an image: %s", what, got, n, kc_recstr(zn));
+            /* (the manager's rounds: the first fill is over the limit, and nobody asks.  A change of a zone starts the scan, which asks for the zones that have left memory since once more: until it has nothing more) */
+            for (int q = 0; q < 25 && mono_ms() - t0 < 30000;) q = kr_pump(20) == 0 && resident_bytes() <= limit + limit / 10 ? q + 1 : 0;
+            const uint64_t r1 = resident_bytes();
+            CHECK_MSG(r1 <= limit + limit / 10, "%s: after the first fill of %d zones %llu bytes are in memory, memory-limit is %llu (a zone has %llu)", what, n, (unsigned long long)r1, (unsigned long long)limit,
+                      (unsigned long long)size);
+            wk_init(&wk);
+            const int bad = kr_ask_all(&wk, fmt, n, 2, first, sizeof(first));
+            wk_free(&wk);
+            dbreg_residency(&d1);
+            dbreg_cache_stats(&c1);
+            printf("    %s: %d zones of %llu bytes, limit %llu (%llu in memory before): %d wrong answers; %zu zones in memory, %llu left it; the directory has %zu zones, before %zu\n", what, n,
+                   (unsigned long long)size, (unsigned long long)limit, (unsigned long long)r0, bad, (size_t)d1.resident, (unsigned long long)(c1.evictions - c0.evictions), (size_t)d1.total, (size_t)d0.total);
+            CHECK_MSG(bad == 0, "%s: %d queries were not answered right, the first: %s", what, bad, first);
+            CHECK_MSG(c1.evictions - c0.evictions >= (uint64_t)n, "%s: %llu zones left memory in two rounds of queries for %d zones", what, (unsigned long long)(c1.evictions - c0.evictions), n);
+            CHECK_MSG(d1.total == d0.total + (size_t)n, "%s: %d zones came, the directory went from %zu to %zu", what, n, (size_t)d0.total, (size_t)d1.total);
+            CHECK_MSG(c1.resident <= limit + limit / 5, "%s: %llu bytes in memory, memory-limit is %llu", what, (unsigned long long)c1.resident, (unsigned long long)limit);
+            /* a zone that is in memory changes, and the store does not take that either: it has no older version of it, the zone stays one that may go */
+            dbreg_notify_stats(&nq1, &nd);
+            CHECK_MSG(nq1 == nq0, "%s: %llu NOTIFYs for zones that came for the first time, or again in the same version", what, (unsigned long long)(nq1 - nq0));
+            dbreg_cache_set_limit(0);
+            snprintf(zn, sizeof(zn), fmt, 0);
+            wk_init(&wk);
+            CHECK(kr_ask(&wk, zn) == 81);
+            wk_free(&wk);
+            g_kr_serial = 2;
+            kc_pri(zn, g_ksid - n + 1, 2);
+            int a = 0;
+            for (int i = 0; i < 500 && (a = kc_ask(zn)) != 82; i++) (void)kr_pump(10);
+            const uint16_t fl = dbreg_test_flags("default", zn);
+            dbreg_cache_stats(&c1);
+            CHECK_MSG(a == 82 && !(fl & ZDIR_F_PIN) && c1.pinned_bytes == c0.pinned_bytes, "%s: a zone in memory, which the store has no image of, changes: %s (want 192.0.2.82), flags %#x, pinned %llu bytes (want %llu), %s", what,
+                      kc_str(a), (unsigned)fl, (unsigned long long)c1.pinned_bytes, (unsigned long long)c0.pinned_bytes, kc_recstr(zn));
+            atomic_store(&g_kw_err, 0);
+            for (int i = 0; i < n; i++) {
+                snprintf(zn, sizeof(zn), fmt, i);
+                kc_change(zn, g_ksid - n + 1 + i, KDB_CH_DELETE, 0, 0, false);
+            }
+            snapshot_apply_db_delta();
+            dbreg_residency(&d1);
+            CHECK_MSG(d1.total == d0.total, "%s: the zones are deleted, the directory has %zu zones, before %zu", what, (size_t)d1.total, (size_t)d0.total);
+        }
+    }
+    if (kc_case("store-norec", "the store takes not even the record of new zones: they are zones of the heap directory, and leave memory by themselves too")) {
+        const uint64_t size = kr_zone_size("nsize.test.");
+        const uint64_t r0 = resident_bytes(), limit = r0 + 12 * size;
+        int n = (int)(r0 / size) + 48, made = 0;
+        char zn[32], first[300] = "none";
+        uint8_t dg[32];
+        store_zone_t z;
+        dbreg_cache_stats_t c0, c1;
+        if (n > 400) n = 400;
+        memset(dg, 0x5A, sizeof(dg));
+        atomic_store(&g_kw_err, -EIO);
+        const int64_t s0 = g_ksid + 1;
+        g_ksid += n;
+        for (int i = 0; i < n; i++) {                                    /* (what the answer to the lookup of a name does before the first pass has listed the zone) */
+            snprintf(zn, sizeof(zn), "nr%03d.test.", i);
+            zone_image_t *img = zone_img(zn, 1);
+            zone_db_entry_t *ne = db_ingest_new_entry("default", zn, NULL);
+            zone_version_t *nv = ne && img ? zone_version_new_ext(img, dns_alloc_size(img, img->total_size), NULL, NULL) : NULL;
+            CHECK(nv != NULL);
+            if (!nv) return;
+            atomic_store_explicit(&ne->serial, 1, memory_order_relaxed);
+            zone_install_version(ne, nv, NULL, false);
+            bool sh = false;
+            made += dbreg_commit("default", zn, ne, true, s0 + i, 1, dg, &sh) == 0 && !kc_rec(zn, &z) && dbreg_commit_put_err() == -EIO;
+        }
+        snapshot_apply_db_delta();
+        CHECK_MSG(made == n, "%d of %d zones are in memory without a record", made, n);
+        dbreg_cache_stats(&c0);
+        dbreg_cache_set_limit(limit);
+        g_kr_pre = "nr";
+        g_kr_serial = 1;
+        for (int i = 0; i < 500 && resident_bytes() > limit + limit / 10; i++) (void)kr_pump(10);
+        CHECK_MSG(resident_bytes() <= limit + limit / 10, "%llu bytes are in memory, memory-limit is %llu", (unsigned long long)resident_bytes(), (unsigned long long)limit);
+        wk_init(&wk);
+        const int bad = kr_ask_all(&wk, "nr%03d.test.", n, 2, first, sizeof(first));
+        wk_free(&wk);
+        dbreg_cache_stats(&c1);
+        printf("    %d zones without a record, limit %llu: %d wrong answers, %llu zones left memory, %llu of them for a query that waited, %llu bytes in memory\n", n, (unsigned long long)limit, bad,
+               (unsigned long long)(c1.evictions - c0.evictions), (unsigned long long)(c1.room_evictions - c0.room_evictions), (unsigned long long)c1.resident);
+        CHECK_MSG(c1.room_evictions > c0.room_evictions, "no zone left memory for a query that waited for room");
+        CHECK_MSG(bad == 0, "%d queries were not answered right, the first: %s", bad, first);
+        CHECK_MSG(c1.evictions - c0.evictions >= (uint64_t)n, "%llu zones left memory in two rounds of queries for %d zones", (unsigned long long)(c1.evictions - c0.evictions), n);
+        atomic_store(&g_kw_err, 0);
+        dbreg_cache_set_limit(0);
+        for (int i = 0; i < n; i++) {
+            snprintf(zn, sizeof(zn), "nr%03d.test.", i);
+            kc_change(zn, s0 + i, KDB_CH_DELETE, 0, 0, false);
+        }
+        snapshot_apply_db_delta();
+    }
+    if (kc_case("store-pins", "many zones change and the store keeps their older versions: the new ones stay in memory, more than memory-limit, and a query for a zone out of memory is answered all the same")) {
+        enum { M = 30 };
+        const uint64_t size = kr_zone_size("psize.test.");
+        for (int v = 0; v < 2; v++) {
+            const char *const what = v ? "not in memory before, EIO" : "in memory before, ENOSPC";
+            char zn[32], pn[32], on[32];
+            int64_t s[M];
+            dbreg_cache_stats_t cs;
+            g_kr_pre = "pz";
+            g_kr_serial = 1;
+            for (int i = 0; i < M; i++) {
+                snprintf(zn, sizeof(zn), "pz%d%02d.test.", v, i);
+                s[i] = kc_new(zn, 1);
+            }
+            snprintf(on, sizeof(on), "po%d.test.", v);
+            const int64_t so = kc_new(on, 1);
+            const uint64_t r0 = resident_bytes(), limit = r0 + 12 * size;
+            for (int i = 0; i < M && v == 0; i++) {
+                snprintf(zn, sizeof(zn), "pz%d%02d.test.", v, i);
+                CHECK(attach_mem(zn, 5000));
+            }
+            atomic_store(&g_kw_err, v ? -EIO : -ENOSPC);
+            g_kr_serial = 2;
+            for (int i = 0; i < M; i++) {
+                snprintf(zn, sizeof(zn), "pz%d%02d.test.", v, i);
+                kc_pri(zn, s[i], 2);
+                (void)kr_pump(1);
+            }
+            int have = 0;
+            const int64_t t0 = mono_ms();
+            while (have < M && mono_ms() - t0 < 20000) {
+                (void)kr_pump(20);
+                snapshot_apply_db_delta();
+                have = 0;
+                for (int i = 0; i < M; i++) {
+                    snprintf(zn, sizeof(zn), "pz%d%02d.test.", v, i);
+                    have += kc_ask(zn) == 82;
+                }
+            }
+            CHECK_MSG(have == M, "%s: %d of %d changed zones answer with the new version", what, have, M);
+            dbreg_cache_set_limit(limit);
+            for (int i = 0; i < 20; i++) (void)kr_pump(10);              /* (a few rounds of the manager) */
+            dbreg_cache_stats(&cs);
+            snprintf(pn, sizeof(pn), "pq%d.test.", v);
+            const int64_t sp = ++g_ksid;
+            g_kr_pre = "pq";
+            g_kr_serial = 1;
+            uint64_t nq0, nq1, nd;
+            dbreg_notify_stats(&nq0, &nd);
+            kc_pri(pn, sp, 1);
+            wk_init(&wk);
+            int bad = 0, a = 0;
+            for (int i = 0; i < 2 && bad == 0; i++) {
+                a = kr_ask(&wk, pn);
+                bad += a != 81;
+            }
+            wk_free(&wk);
+            dbreg_notify_stats(&nq1, &nd);
+            CHECK_MSG(nq1 == nq0, "%s: %llu NOTIFYs for a new zone that a query brought in", what, (unsigned long long)(nq1 - nq0));
+            const int b = kc_ask_cold(on);
+            have = 0;
+            for (int i = 0; i < M; i++) {
+                snprintf(zn, sizeof(zn), "pz%d%02d.test.", v, i);
+                have += kc_ask(zn) == 82;
+            }
+            printf("    %s: %d zones, limit %llu, pinned %llu bytes, %llu in memory: the new zone %s, the stored one %s, %d of them still answer with the new version\n", what, M, (unsigned long long)limit,
+                   (unsigned long long)cs.pinned_bytes, (unsigned long long)cs.resident, kc_str(a), kc_str(b), have);
+            CHECK_MSG(bad == 0, "%s: a query for a new zone while the pinned zones are over memory-limit: %s (want 192.0.2.81)", what, kc_str(a));
+            CHECK_MSG(b == 81, "%s: a query for a stored zone while the pinned zones are over memory-limit: %s (want 192.0.2.81)", what, kc_str(b));
+            CHECK_MSG(have == M, "%s: %d of %d changed zones stayed in memory", what, have, M);
+            CHECK_MSG(cs.pinned_bytes >= M * size * 9 / 10, "%s: the pinned total is %llu bytes, %d zones of %llu are pinned", what, (unsigned long long)cs.pinned_bytes, M, (unsigned long long)size);
+            atomic_store(&g_kw_err, 0);
+            dbreg_cache_set_limit(0);
+            for (int i = 0; i < M; i++) {
+                snprintf(zn, sizeof(zn), "pz%d%02d.test.", v, i);
+                kc_change(zn, s[i], KDB_CH_DELETE, 0, 0, false);
+            }
+            kc_change(pn, sp, KDB_CH_DELETE, 0, 0, false);
+            kc_change(on, so, KDB_CH_DELETE, 0, 0, false);
+            snapshot_apply_db_delta();
+            dbreg_cache_stats(&cs);
+            CHECK_MSG(cs.pinned_bytes == 0, "%s: the zones are deleted, the pinned total is %llu", what, (unsigned long long)cs.pinned_bytes);
+        }
+    }
+}
 static void kw_cases(void) {
+    kr_cases();
     if (kc_case("store-new", "the store does not take the first version of a new zone: it is served from memory and can leave it (its next query reads it from the database); a zone that has an older version in the store stays")) {
         static wk_t wk;
         const int64_t s1 = ++g_ksid, s2 = kc_new("sn2.test.", 1), s3 = ++g_ksid;
@@ -10096,7 +10378,7 @@ static void kw_cases(void) {
             bool q1 = false, q2 = false;
             wk_init(&wk);
             const int a1 = kw_ask_worker(&wk, "sn1.test.", s1, 1, &q1);
-            CHECK(dbreg_test_in_heap_index("default", "sn1.test."));          /* (served from memory alone: a zone of the heap directory) */
+            CHECK_MSG(!dbreg_test_in_heap_index("default", "sn1.test."), "sn1 is a zone of the heap directory: the cache manager and the room on demand take out the zones of the attach table");
             CHECK_MSG(q1 && a1 == 81, "the zone that left memory, the writes fail: asked for by its next query %d (want 1), the answer %s (want 192.0.2.81), %s", q1, kc_str(a1), kc_recstr("sn1.test."));
             w1 = kw_leave_mem("sn1.test.");
             CHECK_MSG(w1 == NULL, "the second time it cannot leave memory: %s", w1);

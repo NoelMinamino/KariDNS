@@ -600,7 +600,10 @@ STORE_NZ_KB=$(du -sk "$T/storeC" 2>/dev/null | awk '{print $1}')
 # (KNOWN): the store is degraded, not ok, every zone is answered right (from the database), and the fill does not go through the store again while it is full (the bodies fetched stay
 # below NZ).  The filler is deleted: without a reload the tick sees the room (store.space.room_again), the scan of the wanted bodies starts again and every zone gets its image.
 # Before the fix the zones stayed KNOWN until a reload or a query for each.  Root (the mount); SKIP when tmpfs cannot be mounted (not in tests/ci_skip_allow.txt: CI runs it).
-echo "== disk full on a small tmpfs: the zones kept without an image are fetched again when room is back, without a reload"
+# Two runs: "some", as above (how many zones are stored depends on the host: none, or some hundred), and "none", with nothing left for an image and not even for the journal once the unlogged first fill is over: no
+# zone is stored, the record of none can be written again, and the queries need more zones than memory-limit holds (zones that such a store does not take have to leave memory as any other).
+for SM_RUN in some none; do
+echo "== disk full on a small tmpfs ($SM_RUN): the zones kept without an image are fetched again when room is back, without a reload"
 mkdir -p "$T/small"
 if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount.err"; then
     TMPFS_MP="$T/small"
@@ -608,6 +611,7 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     AV_KB=$(df -k "$TMPFS_MP" | awk 'NR == 2 { print $4 }')
     # (left free: the reserve of 1 MiB segments (512 KiB), the journal's band (8 MiB, at most an eighth of the file system) and a third of the store of NZ zones)
     LEAVE_KB=$(( 512 + 8192 + ${STORE_NZ_KB:-12000} / 3 ))
+    [ "$SM_RUN" = none ] && LEAVE_KB=$(( 512 + 8192 ))
     FILL_MB=$(( (AV_KB - LEAVE_KB) / 1024 ))
     dd if=/dev/zero of="$TMPFS_MP/filler" bs=1m count="$FILL_MB" 2> /dev/null
     echo "  tmpfs of ${STORE_TMPFS_SIZE:-64m}: ${AV_KB} KiB free, a filler of ${FILL_MB} MiB leaves $(df -k "$TMPFS_MP" | awk 'NR == 2 { print $4 }') KiB (the store of $NZ zones took ${STORE_NZ_KB:-?} KiB)"
@@ -620,6 +624,11 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     K1=$(sf store.zones.known); S1=$(sf store.zones.stored); FB1=$(sf store.recon.bodies.fetched)
     echo "  the fill stopped: known=$K1 stored=$S1 fetched=$FB1 degraded_puts=$(sf store.space.degraded_puts) enospc_events=$(sf store.space.enospc_events) free=$(sf store.space.fs_free_bytes) reserve=$(sf store.space.reserve_bytes) state=$(sf store.state) level=$(sf store.space.level)"
     [ "${K1:-0}" -gt 0 ] 2>/dev/null && pass "the store is full: $K1 of $NZ zones are kept without an image ($S1 stored)" || fail "no zone is kept without an image (known=$K1 stored=$S1): the filler did not make the store full"
+    if [ "$SM_RUN" = none ]; then
+        [ "$S1" = 0 ] && pass "no zone is stored" || fail "$S1 zones are stored: this run is to have none"
+        bulk_over() { [ "$(sf store.bulk.active)" = 0 ]; }
+        waitfor 90 bulk_over && pass "the unlogged first fill is over: what is written from here on needs room in the journal" || fail "the unlogged first fill goes on: store.bulk.active=$(sf store.bulk.active)"
+    fi
     st_bad=0; i=0
     while [ $i -lt 5 ]; do [ "$(sf store.state)" = degraded ] && [ "$(sf store.space.level)" = degraded ] || st_bad=$((st_bad + 1)); sleep 1; i=$((i + 1)); done
     [ "$st_bad" = 0 ] && pass "while it is full the store says so for 5 s in a row (store.state=degraded, store.space.level=degraded): it does not go back to ok while images are refused" || fail "the store said ok $st_bad times in 5 s while full: state=$(sf store.state) level=$(sf store.space.level)"
@@ -627,6 +636,14 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     pass_all 1 "$NZ" 7
     [ "$PASS_BAD" = 0 ] && pass "all $PASS_N sampled queries are answered right while the store is full" || fail "$PASS_BAD of $PASS_N queries were wrong while the store is full"
     [ "$(sf store.zones.known)" -gt 0 ] 2>/dev/null || fail "the queries made every zone stored while full: known=$(sf store.zones.known)"
+    if [ "$SM_RUN" = none ]; then
+        pass_all 1 "$NZ" 7
+        [ "$PASS_BAD" = 0 ] && pass "and the $PASS_N queries once more" || fail "$PASS_BAD of $PASS_N queries were wrong the second time"
+        SM_DIR=$($KA dbstatus 2>/dev/null | sed -n 's/^residency: directory=\([0-9]*\) resident=\([0-9]*\).* evictions=\([0-9]*\).*/\1 \2 \3/p')
+        set -- $SM_DIR 0 0 0
+        [ "$1" = "$NZ" ] && pass "the directory has every zone once ($1)" || fail "the directory has $1 zones, the database $NZ"
+        [ "$2" -lt "$PASS_N" ] && [ "$3" -gt 0 ] && pass "zones that the store did not take left memory ($3), $2 of the $PASS_N that were asked for are in memory" || fail "$2 zones in memory after queries for $PASS_N, $3 left it: memory-limit is 1m"
+    fi
     RA0=$(sf store.space.room_again)
     rm -f "$TMPFS_MP/filler"
     room_all() { [ "$(sf store.zones.known)" = 0 ] && [ "$(sf store.zones.stored)" = "$NZ" ]; }
@@ -640,6 +657,7 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
 else
     echo "SKIP: disk full on a small tmpfs: tmpfs cannot be mounted ($(head -1 "$T/mount.err"))"
 fi
+done
 
 # ---------------------------------------------------------------- 0.7 S6: disk full, on a small ZFS dataset
 if [ -n "${STORE_ZFS_PARENT:-}" ] && command -v zfs > /dev/null 2>&1 && zfs list -H -o name "$STORE_ZFS_PARENT" > /dev/null 2>&1; then
