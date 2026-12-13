@@ -435,7 +435,7 @@ void compute_ixfr_diff(zone_db_entry_t *entry, const zone_version_t *old_ver, co
   h->head = (uint8_t)((h->head + 1) % h->cap);
   /* D1a (8.1): what the history holds counts as resident while the difference is in it (free_ixfr_txn() gives it back) */
   txn->bytes = ixfr_txn_bytes(txn);
-  txn->acct = (int8_t)(1 + zone_bytes_class(entry));
+  txn->acct = (int8_t)(1 + zone_resident_class(entry));
   zone_bytes_resident_add(txn->acct - 1, (int64_t)txn->bytes);
   pthread_mutex_unlock(&h->lock);
 out:

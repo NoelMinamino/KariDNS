@@ -1357,10 +1357,10 @@ void free_zone_db_entry(zone_db_entry_t *entry) {
   pthread_mutex_destroy(&entry->ixfr_history.lock);
   ixfr_history_clear(&entry->ixfr_history);
   zone_version_t *active = atomic_load_explicit(&entry->rcu.active, memory_order_relaxed);
-  if (active && active->counted) zone_bytes_resident_add(zone_bytes_class(entry), -(int64_t)active->bytes);   /* (8.1) */
+  if (active && active->counted) zone_bytes_resident_add(zone_resident_class(entry), -(int64_t)active->bytes);   /* (8.1) */
   /* 0.7 (B1): what the entry itself was counted at; an evicted entry's share left the resident total with its version (it is in evicted_bytes) */
   if (atomic_load_explicit(&entry->fixed_charged, memory_order_relaxed) && !entry->evicted_bytes)
-    zone_bytes_resident_add(zone_bytes_class(entry), -(int64_t)atomic_load_explicit(&entry->fixed_charged, memory_order_relaxed));
+    zone_bytes_resident_add(zone_resident_class(entry), -(int64_t)atomic_load_explicit(&entry->fixed_charged, memory_order_relaxed));
   if (entry->evicted_bytes) {                       /* evicted: the active version was moved to the retired total when it left memory */
     zone_bytes_retired_add(zone_bytes_class(entry), -(int64_t)entry->evicted_bytes);
     atomic_fetch_sub_explicit(&g_evict_inflight, (int64_t)entry->evicted_bytes, memory_order_relaxed);
@@ -1885,6 +1885,16 @@ int zone_bytes_class(const zone_db_entry_t *e) {
   return e->source == ZONE_SRC_DB ? ZBYTES_DB : ZBYTES_OTHER;
 }
 
+/* (source and is_secondary are set before an entry has its first version and never change: a change of kind makes a new entry, so what is added under a class is given back under it) */
+int zone_resident_class(const zone_db_entry_t *e) {
+  return e->source == ZONE_SRC_DB && e->is_secondary ? ZBYTES_DB_SEC : zone_bytes_class(e);
+}
+static _Atomic int64_t g_zbytes_db_sec;      /* of g_zbytes_resident[ZBYTES_DB]: the secondaries and catalog consumers */
+uint64_t zone_bytes_db_sec(void) {
+  const int64_t v = atomic_load_explicit(&g_zbytes_db_sec, memory_order_relaxed);
+  return v > 0 ? (uint64_t)v : 0;
+}
+
 static _Atomic uint64_t g_zbytes_underflow;
 uint64_t zone_bytes_underflows(void) { return atomic_load_explicit(&g_zbytes_underflow, memory_order_relaxed); }
 
@@ -1897,6 +1907,10 @@ static void zone_bytes_note_underflow(int64_t now_value) {
 }
 
 void zone_bytes_resident_add(int cls, int64_t delta) {
+  if (cls == ZBYTES_DB_SEC) {
+    zone_bytes_note_underflow(atomic_fetch_add_explicit(&g_zbytes_db_sec, delta, memory_order_relaxed) + delta);
+    cls = ZBYTES_DB;
+  }
   zone_bytes_note_underflow(atomic_fetch_add_explicit(&g_zbytes_resident[cls], delta, memory_order_relaxed) + delta);
 }
 
@@ -2299,7 +2313,7 @@ void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_
                         atomic_fetch_add_explicit(&g_publish_counter, 1, memory_order_seq_cst) + 1,
                         memory_order_seq_cst);
   atomic_store_explicit(&entry->rolled_back, false, memory_order_release);   /* what is served is not the result of a rollback any more */
-  int zb = zone_bytes_class(entry);
+  const int zb = zone_resident_class(entry);
   if (next && next->heap && !next->counted) {            /* D1a (8.1): the new version is resident ... */
     next->counted = true;
     zone_bytes_resident_add(zb, (int64_t)next->bytes);
@@ -3964,14 +3978,16 @@ static uint64_t version_held_bytes(const zone_db_entry_t *e) {
 }
 
 /* The bytes of the zone count in the pinned total (g_stored_pinned, which the hard line and the warning of pinned zones that fill the limit read) when the cache manager never takes it out of memory: a zone
- * with the `cache pin` setting, and a zone that a dynamic UPDATE or a rollback changed (only the memory has the change: it stays until the database's version replaces it).  The charge is the bytes it holds
- * now; it is made again at every transition that changes them (the registration of a version, an UPDATE or a rollback: dbreg_pin_changed(), a change of the pin) and given back when the element leaves.
+ * with the `cache pin` setting, a zone that one of karidns.conf or a catalog member hides while it is in memory, and a zone that a dynamic UPDATE or a rollback changed (only the memory has the change: it stays until the database's version replaces it).  The charge is the bytes it holds
+ * now; it is made again at every transition that changes them (the registration of a version, an UPDATE or a rollback: dbreg_pin_changed(), a change of the pin, a hide or a show) and given back when the element leaves.
+ * The secondaries and catalog consumers of the database are not among them: they are never taken out either, and what they hold is zone_bytes_db_sec() (a transfer changes it without this lock);
+ * cache_pinned_total() is the sum.
  * With the store, a primary that is in the heap directory (one that the store does not have, dbreg_commit_x()) is counted as one of the store is: the hard line has to leave room for the others beside it; one that is not
  * pinned is counted in g_heap_loose (cache_heap_evict_locked()).  Without the store the walk of the cache manager counts (g_cycle_pinned).  The lock is held. */
 static void pin_charge_set_locked(dbreg_zone_t *z, const zone_db_entry_t *e) {
     if (!dbdir()) return;
     const bool heap = !(z->kind & ZDIR_K_STORED);
-    if (heap && e && (e->source != ZONE_SRC_DB || e->is_secondary)) e = NULL;       /* (a secondary or catalog zone of the database is in memory for good) */
+    if (heap && e && (e->source != ZONE_SRC_DB || e->is_secondary)) e = NULL;       /* (a secondary or catalog zone of the database is in memory for good: zone_bytes_db_sec()) */
     uint64_t cb = 0;
     if (e) {
         rcu_aux_read_lock();                                  /* (the version: see version_held_bytes(); nested in the callers that hold a section already) */
@@ -3979,7 +3995,7 @@ static void pin_charge_set_locked(dbreg_zone_t *z, const zone_db_entry_t *e) {
         cb = (cv && cv->counted ? cv->bytes : 0) + atomic_load_explicit(&e->fixed_charged, memory_order_relaxed);
         rcu_aux_read_unlock();
     }
-    const bool pinned = e && ((z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed));
+    const bool pinned = e && (z->shadowed || (z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed));
     if (pinned) cb += ixfr_history_bytes((zone_db_entry_t *)(uintptr_t)e);      /* (its differences stay with it and are in the resident total: a small zone that changed has more of them than data) */
     const uint32_t np = pinned ? (cb > UINT32_MAX ? UINT32_MAX : (uint32_t)cb) : 0;
     g_stored_pinned = g_stored_pinned - z->pin_charge + np;
@@ -4285,6 +4301,54 @@ _Atomic int dbreg_test_store_nomem;
 #else
 #define COMMIT_STORE_NOMEM() false
 #endif
+/* A disk that takes not even the record of a changed zone: the record keeps the serial of the version before, and each time the zone has left memory and is read again the same version looks like a change.  The serial
+ * that was announced (or first served) for such a record is kept here, so that the secondaries are told once for each version.  One row a zone whose record could not be written; the row goes when a write of the zone
+ * works, and is of no use once the record has another serial.  A row that finds no memory costs a NOTIFY too many.  The registry lock is held. */
+typedef struct { uint32_t zid1, hash, rec, serial; } rec_told_t;      /* zid1: the id of the record + 1, 0: free */
+static struct { rec_told_t *t; uint32_t n, cap; } g_rec_told;         /* open addressing, cap a power of 2, at most half full */
+static uint32_t rec_told_slot(uint32_t zid) {
+    uint32_t i = (zid * 2654435761u) & (g_rec_told.cap - 1);
+    while (g_rec_told.t[i].zid1 && g_rec_told.t[i].zid1 != zid + 1) i = (i + 1) & (g_rec_told.cap - 1);
+    return i;
+}
+static bool rec_told_get_locked(uint32_t zid, uint32_t hash, uint32_t rec, uint32_t *serial) {
+    if (g_rec_told.n == 0) return false;
+    const rec_told_t *r = &g_rec_told.t[rec_told_slot(zid)];
+    if (!r->zid1 || r->hash != hash || r->rec != rec) return false;
+    *serial = r->serial;
+    return true;
+}
+static void rec_told_set_locked(uint32_t zid, uint32_t hash, uint32_t rec, uint32_t serial) {
+    if ((g_rec_told.n + 1) * 2 > g_rec_told.cap) {
+        const uint32_t oc = g_rec_told.cap, nc = oc ? oc * 2 : 64;
+        rec_told_t *const ot = g_rec_told.t, *const nt = calloc(nc, sizeof(*nt));
+        if (!nt) return;
+        g_rec_told.t = nt;
+        g_rec_told.cap = nc;
+        for (uint32_t i = 0; i < oc; i++)
+            if (ot[i].zid1) nt[rec_told_slot(ot[i].zid1 - 1)] = ot[i];
+        free(ot);
+    }
+    rec_told_t *r = &g_rec_told.t[rec_told_slot(zid)];
+    if (!r->zid1) g_rec_told.n++;
+    *r = (rec_told_t){ zid + 1, hash, rec, serial };
+}
+static void rec_told_drop_locked(uint32_t zid) {
+    if (g_rec_told.n == 0) return;
+    uint32_t i = rec_told_slot(zid);
+    if (!g_rec_told.t[i].zid1) return;
+    g_rec_told.n--;
+    for (uint32_t k = i;;) {                                   /* (the rows after it that could not stand where they are with the place free move up) */
+        k = (k + 1) & (g_rec_told.cap - 1);
+        if (!g_rec_told.t[k].zid1) break;
+        const uint32_t home = ((g_rec_told.t[k].zid1 - 1) * 2654435761u) & (g_rec_told.cap - 1);
+        if (((k - home) & (g_rec_told.cap - 1)) < ((k - i) & (g_rec_told.cap - 1))) continue;
+        g_rec_told.t[i] = g_rec_told.t[k];
+        i = k;
+    }
+    g_rec_told.t[i].zid1 = 0;
+}
+
 static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id, uint32_t serial, const uint8_t digest[32],
                               bool *shadowed, const dbreg_attach_info_t *offered, bool locked, const cfg_look_t *look_in, commit_post_t *post) {
     const dbdir_ops_t *ops = dbdir();
@@ -4294,6 +4358,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     bool had_rec = false, has_prev = false;
     bool pin_keep = false;        /* the store could not take the new version of a zone that is in memory: the zone is pinned (it must not be taken out of memory while its record is the old version) */
     bool have_lock = false;
+    bool rec_stuck = false;       /* the record could not be written either: it has the serial of the version before */
     int pin_fail_err = 0;
     if (!offered) {
         has_prev = ops->rec_get(view, name, &prev);
@@ -4303,6 +4368,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
         if (pr != 0) {
             dbdir_rec_t kr;
             const bool record_only = store_record_only(ops, view, name, source_id, &kr);
+            rec_stuck = record_only && has_prev && kr.serial == prev.serial && kr.serial != serial;
             pthread_mutex_lock(&g_zone_db_rebuild_lock);
             dbreg_view_t *prv = dbreg_view_get(view, false);
             dbreg_zone_t *pz = prv ? dbreg_find(prv, name, zdir_name_hash(name)) : NULL;
@@ -4378,11 +4444,13 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     }
     if (new_digest) z->digest = new_digest;
     /* what the zone was before: a record of the store with another serial (it was out of memory and changed: the NOTIFY is due) */
-    const bool had_version = cur != NULL || had_rec || (heap_out && heap->last_result == DBREG_APPLIED) || (!fresh && z->digest && z->last_result == DBREG_APPLIED && (z->kind & ZDIR_K_STORED) && zdir_serial(z) != 0);      /* (an element made for a fetch has what the record says: a record that no version came for has the serial 0) */
-    const uint32_t old_serial = cur ? zdir_serial(z) : had_rec ? prev.serial : zdir_serial(heap_out ? heap : z);
+    uint32_t told = 0;
+    const bool was_told = !offered && has_prev && rec_told_get_locked(prev.zid, h, prev.serial, &told);      /* (the record is that of an older version than the one that was served last) */
+    const bool had_version = cur != NULL || had_rec || was_told || (heap_out && heap->last_result == DBREG_APPLIED) || (!fresh && z->digest && z->last_result == DBREG_APPLIED && (z->kind & ZDIR_K_STORED) && zdir_serial(z) != 0);      /* (an element made for a fetch has what the record says: a record that no version came for has the serial 0) */
+    const uint32_t old_serial = cur ? zdir_serial(z) : was_told ? told : had_rec ? prev.serial : zdir_serial(heap_out ? heap : z);
     /* the first fill over the limit: the zone is in the store and is not attached (its data would only be taken out again) */
     const uint8_t cm = store_entry_settings(entry) ? store_entry_settings(entry)->ext.cache_mode : 0;
-    const bool cold = !offered && created && t_commit_put_err == 0 && !cur && !heap && !had_rec && !sh && cm != 1 && dbreg_cache_limit() && dbreg_cache_over_high(0);      /* (a version that the store did not take is in memory alone: a query may wait for it) */
+    const bool cold = !offered && created && t_commit_put_err == 0 && !cur && !heap && !had_rec && !was_told && !sh && cm != 1 && dbreg_cache_limit() && dbreg_cache_over_high(0);      /* (a version that the store did not take is in memory alone: a query may wait for it) */
     if (cold) {
         if (fresh) store_elem_drop_locked(rv, z);
         else if (z->kind & ZDIR_K_STORED) store_elem_drop_locked(rv, z);      /* (a leftover element of an earlier fetch or attach) */
@@ -4445,6 +4513,10 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     if (created) zone_glue_note_arrival(view, name);
     if (alias_touch) alias_notify();
     if ((z->flags & ZDIR_F_NOTIFY_DUE) || (created && !cur && had_version && old_serial != serial && !sh)) (void)nrn_queue_locked(z, rv->name);
+    if (!offered && has_prev) {
+        if (!rec_stuck) rec_told_drop_locked(prev.zid);
+        else if (!sh) rec_told_set_locked(prev.zid, h, prev.serial, serial);
+    }
     if (z->flags & ZDIR_F_EVICT_NEXT) cache_note_next(z);
     if (offered && offered->bg) mark_loaded_locked(z, true);          /* (nobody waits for this zone: it goes first when memory-limit needs room) */
     err_sink = dbreg_err_forget(rv->name, z->name);
@@ -4547,7 +4619,9 @@ retry_store:
     /* The store did not take the version and has no older one: only the zone's record (an update in place of a zone that is in the heap directory since before it had one; else dbreg_commit_store() took it), or not
      * even that (a disk that took no record either, a name that another domain has there).  The zone can leave memory, as the root zone can, which the store cannot hold: the next query reads it from the database. */
     dbdir_rec_t kr;
-    const bool no_older = t_commit_put_err != 0 && !sec_before && dbdir() && (dbdir()->rec_get(view, name, &kr) ? kr.state == 1 /* STORE_STATE_KNOWN */ && !(kr.flags & STORE_F_NONSTORE) : created);
+    const bool kr_ok = t_commit_put_err != 0 && !sec_before && dbdir() && dbdir()->rec_get(view, name, &kr);
+    const bool no_older = t_commit_put_err != 0 && !sec_before && dbdir() && (kr_ok ? kr.state == 1 /* STORE_STATE_KNOWN */ && !(kr.flags & STORE_F_NONSTORE) : created);
+    const bool rec_older = kr_ok && kr.state == 2 /* STORE_STATE_STORED */ && !(kr.flags & STORE_F_NONSTORE) && kr.serial != serial;      /* (the zone answered from that record until now) */
     int rc = -1;
     zdir_gent_t *gent = NULL;
     bool gone_sec = false;                                          /* (0.7 P3: a database secondary is replaced: the GC of its copy, after the lock) */
@@ -4719,7 +4793,8 @@ retry_store:
     /* D1a step 7: data for a zone that was out of memory brings another serial than the directory had (the body of a changed zone that the loader sent because
      * it thought the zone was here, or a fetch that is newer than the summary): the install of an entry is a first load for dns_db_install.c, which sends no
      * NOTIFY then, so the control thread is asked, as for a summary; it finds the zone in memory and sends from it.  A summary that waited for its apex (DUE) too. */
-    if ((z->flags & ZDIR_F_NOTIFY_DUE) || (created && !cur && had_version && old_serial != serial && !sh)) (void)nrn_queue_locked(z, rv->name);
+    /* (fresh && rec_older: the version the registry knew nothing of is the one of the record, whose zone was out of memory; the new one stays in memory until it is written, so this is said once) */
+    if ((z->flags & ZDIR_F_NOTIFY_DUE) || (created && !cur && had_version && old_serial != serial && !sh) || (created && fresh && put_failed && rec_older && !sh)) (void)nrn_queue_locked(z, rv->name);
     {
         /* the apex of the summary is not used while the data is here (and the engine compares the serial, should this fail).  One with the addresses of NS hosts
          * outside the zone, of the version that is installed, stays: they cannot be made from the image, and the NOTIFY of a zone that is taken out of memory
@@ -4962,6 +5037,7 @@ static void dbreg_hide_by_catalog_locked(const char *view, const char *name) {
     if (z && dbreg_zone_known(z) && !z->shadowed) {
         z->shadowed = true;
         z->shadow_by = DBREG_SH_CATALOG;
+        pin_charge_set_locked(z, zdir_entry(z));
         syslog(LOG_WARNING, "[DB] zone %s from the DB is hidden by a catalog member of the same name (view '%s')", z->name, view);
     }
 }
@@ -6032,9 +6108,11 @@ bool dbreg_cache_over_high(uint64_t extra) {
 /* The zones in memory are above the hard limit: no zone is fetched for a query meanwhile.  The retired bytes are not counted: they belong to versions that were
  * replaced or taken out and are freed within a second (the control tick, the end of a batch), and a fetch that was shed for them answered its query with "not
  * ready" although the memory in use was within the limit (two UPDATEs of big zones, one after the other). */
+/* what the manager cannot take out of memory: the pinned, hidden and changed primaries (g_cache_pinned_bytes) and the secondaries and catalog consumers */
+static uint64_t cache_pinned_total(void) { return atomic_load_explicit(&g_cache_pinned_bytes, memory_order_relaxed) + zone_bytes_db_sec(); }
 /* the hard line (110% of the limit; with pinned zones that fill 90% of it or more, the pinned bytes plus 10%, and then 1/10 of that on top) */
 static uint64_t cache_hard_line(uint64_t lim) {
-    uint64_t pinned_now = atomic_load_explicit(&g_cache_pinned_bytes, memory_order_relaxed);
+    uint64_t pinned_now = cache_pinned_total();
     if (pinned_now > lim / 10 * 9) lim = pinned_now + lim / 10;     /* the pinned zones alone fill it: leave room for the others */
     return lim + lim / CACHE_HARD_DIV;
 }
@@ -6075,7 +6153,8 @@ void dbreg_cache_stats(dbreg_cache_stats_t *o) {
     for (int i = 0; i < 4; i++) o->xfr[i] = atomic_load_explicit(&g_xfr_count[i], memory_order_relaxed);
     o->misses = atomic_load_explicit(&g_cache_misses, memory_order_relaxed);
     o->victim_freq = atomic_load_explicit(&g_victim_freq, memory_order_relaxed);
-    o->pinned_bytes = atomic_load_explicit(&g_cache_pinned_bytes, memory_order_relaxed);
+    o->pinned_bytes = cache_pinned_total();
+    o->sec_bytes = zone_bytes_db_sec();
     o->peak = atomic_load_explicit(&g_cache_peak, memory_order_relaxed);
     o->room_evictions = atomic_load_explicit(&g_room_evicted, memory_order_relaxed);
     o->room_relaxed = atomic_load_explicit(&g_room_relaxed, memory_order_relaxed);
@@ -6215,7 +6294,7 @@ static bool sample_eval_locked(dbreg_zone_t *z, uint32_t now32, cache_cand_t *c)
     z->qseen = q32;
     f = f > UINT32_MAX - dq ? UINT32_MAX : f + dq;
     atomic_store_explicit(&z->freq, f, memory_order_relaxed);
-    if ((z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed)) return false;
+    if (z->shadowed || (z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed)) return false;
     if ((z->flags & (ZDIR_F_XFRLOAD | ZDIR_F_BGLOAD)) && dq > 0) z->flags &= (uint16_t)~(ZDIR_F_EVICT_NEXT | ZDIR_F_XFRLOAD | ZDIR_F_BGLOAD);
     dbreg_view_t *rv = dbreg_view_get(zone_vname(e), false);
     if (!rv) return false;
@@ -6401,7 +6480,6 @@ uint32_t dbreg_cache_round(void) {
     uint32_t now32 = (uint32_t)now;
     size_t nc = 0, visited = 0;
     uint32_t evicted = 0;
-    uint64_t pinned_now = 0;
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
     if (g_dbreg_nviews == 0) {
         pthread_mutex_unlock(&g_zone_db_rebuild_lock);
@@ -6429,6 +6507,7 @@ uint32_t dbreg_cache_round(void) {
             b = 0;
             continue;
         }
+        const bool no_dir = dbreg_active_dir_locked(rv->name) == NULL;      /* (dbreg_evict_locked() takes nothing out of a view that no snapshot has) */
         for (dbreg_zone_t *z = rv->tab[b]; z; z = z->next) {
             visited++;
             if (g_age_active) cache_freq_halve(z);       /* (a zone out of memory ages as well: its misses are the frequency) */
@@ -6442,9 +6521,9 @@ uint32_t dbreg_cache_round(void) {
             z->qseen = q32;
             f = f > UINT32_MAX - dq ? UINT32_MAX : f + dq;
             atomic_store_explicit(&z->freq, f, memory_order_relaxed);
-            if ((z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed)) {        /* (signer-wait holds it, or a zone that a dynamic UPDATE changed is never taken out until the database replaces it: it is as good as pinned) */
-                g_cycle_pinned += bytes;
-                pinned_now += bytes;
+            if (e->is_secondary) continue;                /* (in memory for good, and counted: zone_bytes_db_sec()) */
+            if (z->shadowed || no_dir || (z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed)) {        /* (signer-wait holds it, or a zone that a dynamic UPDATE changed is never taken out until the database replaces it: it is as good as pinned; so is one that a zone of karidns.conf or a catalog member hides, and one of a view that the configuration has no more) */
+                g_cycle_pinned += bytes + ixfr_history_bytes(e);
                 if (z->sig_hold & ZDIR_SIG_MEM) {
                     g_cycle_sig_n++;
                     g_cycle_sig_bytes += bytes;
@@ -6510,13 +6589,13 @@ uint32_t dbreg_cache_round(void) {
         }
     }
     if (took_unflagged) atomic_store_explicit(&g_victim_freq, boundary, memory_order_relaxed);
-    uint64_t pinned_all = atomic_load_explicit(&g_cache_pinned_bytes, memory_order_relaxed);
+    const uint64_t sec_all = zone_bytes_db_sec(), pinned_all = atomic_load_explicit(&g_cache_pinned_bytes, memory_order_relaxed) + sec_all;
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
-    (void)pinned_now;
     bool over_pinned = pinned_all >= limit && pressure;
     if (over_pinned && dns_said_once_per(&g_cache_last_warn_ms, now, 60000)) {
-        syslog(LOG_WARNING, "[DB] the pinned database zones (%llu bytes) alone exceed memory-limit (%llu); every zone that is not pinned is taken out of memory",
-               (unsigned long long)pinned_all, (unsigned long long)limit);
+        syslog(LOG_WARNING, "[DB] the database zones that always stay in memory (%llu bytes: %llu of secondary and catalog zones, %llu of primary zones that are pinned, hidden or changed by an UPDATE) alone "
+                            "exceed memory-limit (%llu); every other zone is taken out of memory again soon after a query has brought it in",
+               (unsigned long long)pinned_all, (unsigned long long)sec_all, (unsigned long long)(pinned_all - sec_all), (unsigned long long)limit);
     }
     /* 0.7 signer-wait: the versions held for karidns-signer stay in memory whatever the limit (availability first: a zone is never served unsigned to make room) and are counted against it */
     const uint64_t sig_n = atomic_load_explicit(&g_cache_sig_n, memory_order_relaxed), sig_b = atomic_load_explicit(&g_cache_sig_bytes, memory_order_relaxed);
@@ -6641,7 +6720,7 @@ uint32_t dbreg_cache_make_room(uint32_t nwant, uint32_t *relaxed_out) {
                 zone_db_entry_t *e = zdir_entry(z);
                 if (!e || e->source != ZONE_SRC_DB || e->evicted_bytes) continue;
                 uint64_t bytes = version_held_bytes(e);
-                if (bytes == 0 || (z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed)) continue;
+                if (bytes == 0 || e->is_secondary || z->shadowed || (z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed)) continue;
                 sumb += bytes;
                 nres++;
                 if (nc == s_room_cap) {
@@ -6676,7 +6755,8 @@ uint32_t dbreg_cache_make_room(uint32_t nwant, uint32_t *relaxed_out) {
         zone_bytes_get(ZBYTES_DB, &zb);
         if (sampled) {                                      /* (what the walk would have counted: the zones in memory and their mean size) */
             nres = dbdir()->attach_count() + g_heap_loose;
-            sumb = zb.resident;
+            const uint64_t secb = zone_bytes_db_sec();       /* (the secondaries are not in either number of zones) */
+            sumb = zb.resident > secb ? zb.resident - secb : 0;
         }
         const uint64_t hard = cache_hard_line(limit), low = limit / 100 * CACHE_LOW_PCT;
         const uint64_t room_for = (nres ? sumb / nres : 0) * nwant;                       /* the zones that wait: their number times the average size of a zone in memory */
@@ -7031,6 +7111,7 @@ static void store_unhide_locked(dbreg_view_t *rv, dbreg_zone_t *z) {
         return;
     }
     z->shadowed = true;
+    pin_charge_set_locked(z, zdir_entry(z));
     syslog(LOG_ERR, "[Store] zone '%s' (view '%s') is shown again, but the table of attached zones has no room and the zone cannot leave memory now: it stays hidden until its next version or "
            "the next reconfiguration", z->name, rv->name);
 }
@@ -7070,8 +7151,9 @@ static size_t dbreg_collect_view_locked(const view_config_t *vc, view_snapshot_t
             else if (!sh && z->shadowed)
                 syslog(LOG_NOTICE, "[DB] zone %s (view '%s') is served from the DB again: the %s is gone", z->name, vc->name,
                        z->shadow_by == DBREG_SH_CATALOG ? "catalog member" : "zone in karidns.conf");
-            const bool unhide = !sh && z->shadowed;
+            const bool unhide = !sh && z->shadowed, turned = sh != z->shadowed;
             z->shadowed = sh;
+            if (turned) pin_charge_set_locked(z, zdir_entry(z));
             z->shadow_by = by_cfg ? DBREG_SH_CONFIG : by_cat ? DBREG_SH_CATALOG : DBREG_SH_NONE;
             if (unhide && (z->kind & ZDIR_K_STORED) && zdir_entry(z)) {
                 store_unhide_locked(rv, z);                              /* (B1: z may be freed now; a zone of the store never enters the list) */
@@ -7194,12 +7276,14 @@ static void dplan_apply(dplan_t *p) {
         bool cat = p->hide[i].by == DBREG_SH_CATALOG;
         p->hide[i].z->shadowed = true;                    /* (a zone of karidns.conf that is there wins too: D-PRIO) */
         p->hide[i].z->shadow_by = p->hide[i].by;
+        pin_charge_set_locked(p->hide[i].z, zdir_entry(p->hide[i].z));
         syslog(LOG_WARNING, "[DB] zone %s from the DB is hidden by a %s of the same name (view '%s')", p->hide[i].z->name,
                cat ? "catalog member" : "zone in karidns.conf", p->vname ? p->vname : "");
     }
     for (size_t i = 0; i < p->nunhide; i++) {
         p->unhide[i]->shadowed = false;
         p->unhide[i]->shadow_by = DBREG_SH_NONE;
+        pin_charge_set_locked(p->unhide[i], zdir_entry(p->unhide[i]));
         if ((p->unhide[i]->kind & ZDIR_K_STORED) && zdir_entry(p->unhide[i]) && p->vname) {
             dbreg_view_t *rv = dbreg_view_get(p->vname, false);
             if (rv) store_unhide_locked(rv, p->unhide[i]);       /* (round 3: dplan_finish() tried to make the room; with none the zone leaves memory) */
@@ -7761,6 +7845,8 @@ void dbreg_reset(void) {
     g_stored_pinned = 0;
     g_heap_loose = 0;                                      /* 0.7 store S5: what was kept about the zones of the registry goes with it */
     g_enext_n = 0;
+    free(g_rec_told.t);
+    memset(&g_rec_told, 0, sizeof(g_rec_told));
     g_fold.n = 0;
     g_fold.min_q = 0;
     dbreg_err_clear_all();

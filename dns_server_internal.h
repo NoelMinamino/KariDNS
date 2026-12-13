@@ -400,7 +400,7 @@ typedef struct {
   int added_count;
   _Atomic int ref_count;
   size_t bytes;       /* D1a (8.1): what the difference holds; counted in the zone memory totals while it is in a history (acct) */
-  int8_t acct;        /* 0 = not counted, else 1 + the ZBYTES_* class it was counted in */
+  int8_t acct;        /* 0 = not counted, else 1 + the ZBYTES_* class it was counted in (zone_resident_class()) */
   zone_arena_t arena;
 } ixfr_txn_t;
 
@@ -1379,6 +1379,9 @@ uint64_t zone_entry_next_id(void);
  * not the zone entry, its observatory counters, the response cache or the settings blocks.  A delta that left the history is still counted
  * (resident) until the last transfer that reads it releases it (free_ixfr_txn()). */
 enum { ZBYTES_DB = 0, ZBYTES_OTHER = 1, ZBYTES_CLASSES = 2 };
+/* For zone_bytes_resident_add() only: bytes of ZBYTES_DB that belong to a secondary or catalog consumer of the database, which never leaves memory.  They are added to both totals at once, so
+ * zone_bytes_db_sec() follows a transfer, the IXFR history, a restored copy, an expiry, a change of kind and a delete by itself (no lock, no walk, and a difference is given back where it was counted). */
+#define ZBYTES_DB_SEC ZBYTES_CLASSES
 typedef struct {
   uint64_t resident;   /* what the zones serve now, IXFR differences included */
   uint64_t retired;    /* replaced versions that are not freed yet */
@@ -1398,6 +1401,8 @@ void cache_reader_sample_reset_for_test(void);     /* (back to "never sampled") 
 void zone_retire_held_ms_set_for_test(int64_t ms);
 #endif
 int zone_bytes_class(const zone_db_entry_t *e);
+int zone_resident_class(const zone_db_entry_t *e);   /* what zone_bytes_resident_add() takes for a zone: its class, or ZBYTES_DB_SEC */
+uint64_t zone_bytes_db_sec(void);                    /* of the resident bytes of ZBYTES_DB: those of the database's secondaries and catalog consumers */
 /* for the IXFR history (dns_axfr_ixfr.c): a difference was stored in / left the history of a zone of class cls */
 void zone_bytes_resident_add(int cls, int64_t delta);
 
@@ -1659,7 +1664,8 @@ typedef struct {
   uint64_t evictions, rounds, cold, marked, misses;
   uint64_t xfr_marked;                           /* zones a transfer brought into memory that were marked evict-next (dbreg_xfr_loaded()) */
   uint64_t xfr[4];                               /* transfers of zones that were out of memory, by DBREG_XFR_* */
-  uint64_t pinned_bytes, peak;
+  uint64_t pinned_bytes, peak;                   /* pinned: every byte that the manager cannot take out of memory, the secondaries included */
+  uint64_t sec_bytes;                            /* of pinned_bytes: the secondaries and catalog consumers of the database (zone_bytes_db_sec()) */
   uint32_t victim_freq;
   uint64_t room_evictions, room_relaxed;         /* zones taken out on demand for a query that waited for room (also in evictions), and of those the ones younger than the minimum residency */
   uint64_t sampled;                          /* zones of the store taken out because a sample of the attach table chose them (also in evictions): 0.7 store S5, design 4.4 */
