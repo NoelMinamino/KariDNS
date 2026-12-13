@@ -16,7 +16,7 @@ ones the pull request bodies report; the host, load and method are in the pull r
 - **Zone transfers out of an expired secondary follow the query rule** (review of 2026-12-11, R2-1): a downstream secondary that
   transferred from an expired KariDNS secondary with `serve-stale no` (or past `secondary-stale-max`) now gets SERVFAIL + EDE 24 instead
   of the expired zone, as its queries did; with `serve-stale yes` (the default) and no `secondary-stale-max` nothing changes.
-- **WebAdmin API: what a script may notice** (#TBD):
+- **WebAdmin API: what a script may notice** (#463):
   - `POST /principals/{id}/credentials` with `reset-totp`, and `PUT` / `DELETE /principals/{id}/oidc` when they change or remove a link, revoke the API tokens of that user.
   - `GET .../rrsets`: a page holds at most 10,000 records, so it can have fewer RRsets than `limit`: follow `next_cursor` until it is `null`. An RRset of more records has its
     first 10,000, `cut: true` and `record_count`. `GET .../versions/{n}` likewise holds at most 8 MiB of records a page (`cut: true` on a larger RRset).
@@ -278,29 +278,29 @@ What changes, what it breaks, and what to do. The step-by-step version is [docs/
 
 Fixes from the external reviews and audits of the 0.7 cycle. Each has a test that fails before the fix.
 
-- **WebAdmin: an administrator's repair of an account left its API tokens** (#TBD, review of 2026-12-11, R4-11): a changed or removed identity link and a TOTP reset ended the sessions of
+- **WebAdmin: an administrator's repair of an account left its API tokens** (#463, review of 2026-12-11, R4-11): a changed or removed identity link and a TOTP reset ended the sessions of
   the user, but not the tokens made in them, which went on working until they expired (up to 365 days). They are revoked now, as they are when the user is disabled or an
   administrator sets its password. The user's own TOTP confirmation keeps them.
-- **WebAdmin: a form wrote back what it held when the page was opened** (#TBD, review of 2026-12-11, R4-16, R4-17): the forms of a user or group, a policy, the catalog and views of a zone and its metadata sent
+- **WebAdmin: a form wrote back what it held when the page was opened** (#463, review of 2026-12-11, R4-16, R4-17): the forms of a user or group, a policy, the catalog and views of a zone and its metadata sent
   every field, so saving an old page undid the change another administrator had made meanwhile (a user disabled since was enabled again). They send only what was changed now, and
   nothing when nothing was. A change of the SOA carries the SOA it was based on and is refused when somebody changed more than its serial since.
-- **WebAdmin and signer: long work on SQLite3 did not give way** (#TBD, review of 2026-12-11, R4-22): a first pruning of a long audit log (WebAdmin) and a long change log (signer) were done batch after
+- **WebAdmin and signer: long work on SQLite3 did not give way** (#463, review of 2026-12-11, R4-22): a first pruning of a long audit log (WebAdmin) and a long change log (signer) were done batch after
   batch without a pause, so requests, timers and SIGTERM waited until the end. They come between the batches now, and a stop of the WebAdmin ends the pruning after the batch that runs.
-- **WebAdmin on SQLite3: every page of a big zone's records held up the whole service** (#TBD, review of 2026-12-11, R4-9): the names of a page were found by sorting the whole zone, 0.27 seconds
+- **WebAdmin on SQLite3: every page of a big zone's records held up the whole service** (#463, review of 2026-12-11, R4-9): the names of a page were found by sorting the whole zone, 0.27 seconds
   a page for 1,000,000 records in memory, and nothing else was answered meanwhile. The scan stops at the end of the page now (about 1 ms).
-- **WebAdmin: a subdomain master was told of the rest of the zone** (#TBD, review of 2026-12-13, L16): the answer to a change held the number of all records of the zone, and a message of the zone checks could name
+- **WebAdmin: a subdomain master was told of the rest of the zone** (#463, review of 2026-12-13, L16): the answer to a change held the number of all records of the zone, and a message of the zone checks could name
   records outside his part. The totals are left out and the names are hidden for a principal who has only subdomain grants on the zone.
-- **WebAdmin: nothing said that `trusted-proxy` is missing** (#TBD, review of 2026-12-13, M8): behind a proxy without it every client has the address of the proxy, so all share one login limit and anybody can use it
+- **WebAdmin: nothing said that `trusted-proxy` is missing** (#463, review of 2026-12-13, M8): behind a proxy without it every client has the address of the proxy, so all share one login limit and anybody can use it
   up. The line is active in the sample file now, and `--check` and the start warn. Nothing is refused.
-- **WebAdmin: the second-factor code at the sign-in had no limit per account** (#TBD, review of 2026-12-13, M9): its tries were counted per address only. They have the limit per account now that the code check
+- **WebAdmin: the second-factor code at the sign-in had no limit per account** (#463, review of 2026-12-13, M9): its tries were counted per address only. They have the limit per account now that the code check
   of a signed-in user has (`rate-login` a minute). Only somebody who knows the password can use it up.
-- **WebAdmin: several exports of big zones at once could use up the memory** (#TBD, review of 2026-12-13, L18, and of 2026-12-11, R4-20): the text of an export, up to 256 MiB, is in memory
+- **WebAdmin: several exports of big zones at once could use up the memory** (#463, review of 2026-12-13, L18, and of 2026-12-11, R4-20): the text of an export, up to 256 MiB, is in memory
   until the client has it, and up to four exports ran together. The service makes one at a time now; the next request is told to try again.
-- **WebAdmin: one page could hold any number of records** (#TBD, review of 2026-12-11, R4-21): a page of RRsets was limited in its RRsets, not in the records they hold. One zone with very
+- **WebAdmin: one page could hold any number of records** (#463, review of 2026-12-11, R4-21): a page of RRsets was limited in its RRsets, not in the records they hold. One zone with very
   many records under few names made an answer as large as the zone, which could use up the memory of the service for everybody; an RRset of more than about 120,000 records was a
   500. A page holds at most 10,000 records now; a larger RRset is cut and marked, with the number of its records, and the GUI shows it read only. The delta of a version, the rows
   of the audit log and the members of a group have bounds too (see the upgrade notes).
-- **WebAdmin: a session kept its second-factor mark after TOTP was switched off** (#TBD, review of 2026-12-11, R4-13): when the user was made a global master afterwards, or
+- **WebAdmin: a session kept its second-factor mark after TOTP was switched off** (#463, review of 2026-12-11, R4-13): when the user was made a global master afterwards, or
   `require-totp` was made stricter, that session went on (12 hours at most) although no second factor was set up. Switching TOTP off takes the mark away now: such a session can do
   nothing but enrol, as `require-totp` promises.
 - **WebAdmin credential lifecycle** (review of 2026-12-11, R4-2, R4-3, R4-4, R4-6, R4-10):
