@@ -4339,6 +4339,7 @@ extern _Atomic int64_t g_ing_fetch_gone_ms __attribute__((weak));               
 extern _Atomic uint32_t db_ingest_test_fill_max __attribute__((weak));          /* ... fewer bodies of the fill in flight than its limit (0: the limit) */
 extern _Atomic int64_t db_ingest_test_fill_away_ms __attribute__((weak));       /* ... the time after which an unlogged first fill does not wait for a database that is away */
 extern _Atomic int64_t g_ing_fetch_timeout_ms;                                 /* dns_db_ingest.c: 30 s, shortened where a test waits for it */
+extern _Atomic int64_t db_store_test_tick_ms;                                  /* dns_db_store.c: when the ticker last looked for the end of an unlogged fill */
 extern _Atomic int64_t db_store_test_bulk_short_max_ms __attribute__((weak));   /* dns_db_store.c: the time after which an unlogged first fill does not wait for a pass that ends complete (NULL address: a build without it) */
 static int run_proto(int phase, const char *dir) {
     printf("[the store protocol: phase %d]\n", phase);
@@ -10385,6 +10386,7 @@ static int ks_ask_new(const char *zone) {
     g_kr_pre = "none";
     return a;
 }
+static void kt_barrier(void);
 static void ks_sec_cases(void) {
     if (kc_case("store-secs", "secondaries of the database hold more than memory-limit, from the start or after their transfers grew: they stay, are counted, and a query for a primary out of memory is answered")) {
         enum { M = 40 };
@@ -10754,6 +10756,191 @@ static void ks_sec_cases(void) {
         }
         kc_change("wt.test.", sc, KDB_CH_DELETE, 0, 0, false);
         kc_change("wg.test.", sg, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+    }
+    if (kc_case("store-notify1", "the serial that was announced found no place in the table, and the next version has the serial of the record again: it is a change")) {
+        char v[KARIDNS_VIEW_NAME_MAX], z[256];
+        uint64_t nq0, nq1, nd;
+        uint32_t rows, lost, one = 1;
+        int a;
+        while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+        g_kr_pre = "none";
+        atomic_store(&dbreg_test_rec_told_max, 1);
+        (void)dbreg_test_told(1, 4000000, 1, 0, &one);                   /* (the one place is taken) */
+        const int64_t s = ++g_ksid;
+        atomic_store(&g_kw_err, -EIO);
+        for (uint32_t sr = 1; sr <= 3; sr++) {                           /* 1: the record takes the serial, 2: it does not, 3: serial 1 once more, and the disk works */
+            kc_pri("ns.test.", s, sr);
+            kc_req_t *const r = kc_want("ns.test.", 10000);
+            atomic_store(&g_kw_known, sr == 2 ? 1000000 : 0);
+            if (sr == 3) atomic_store(&g_kw_err, 0);
+            dbreg_notify_stats(&nq0, &nd);
+            kc_send_pri(r, s, sr == 3 ? 1 : sr);
+            CHECK_MSG(kc_until("ns.test.", sr == 2 ? 82 : 81, 10000, &a), "version %u: %s", (unsigned)sr, kc_str(a));
+            for (int i = 0; i < 1000 && (dbreg_notify_stats(&nq1, &nd), nq1 == nq0 && sr > 1); i++) usleep(5000);
+            dbreg_test_rec_told(&rows, &lost);
+            printf("    version %u: %llu NOTIFY(s), %u mark(s), %s\n", (unsigned)sr, (unsigned long long)(nq1 - nq0), (unsigned)lost, kc_recstr("ns.test."));
+            CHECK_MSG(nq1 - nq0 == (sr > 1) && lost == (sr == 2), "version %u: %llu NOTIFYs, %u marks", (unsigned)sr, (unsigned long long)(nq1 - nq0), (unsigned)lost);
+            while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+            const char *const w = kw_leave_mem("ns.test.");
+            CHECK_MSG(w == NULL, "version %u cannot leave memory: %s", (unsigned)sr, w);
+        }
+        (void)dbreg_test_told(2, 4000000, 0, 0, &one);
+        atomic_store(&dbreg_test_rec_told_max, 0);
+        kc_change("ns.test.", s, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+    }
+    if (kc_case("write-holds", "the zones that the scan passes over after a failed write: each is let go once, those that are wanted no more are passed, so many in a call")) {
+        enum { NW = 1100 };
+        store_t *const st = db_store_handle();
+        static uint32_t zid[NW + 3];
+        char zn[40];
+        store_meta_t m;
+        uint32_t cur = 0xFFFFFFF0u;                                      /* (behind the last of them: it begins anew) */
+        CHECK(kc_scan_over(10000));
+        db_recon_write_release();
+        memset(&m, 0, sizeof(m));
+        m.source = (uint16_t)store_view_id(st, "default");
+        int made = 0, held = 0;
+        for (int i = 0; i < NW + 3; i++) {                               /* NW refused ones, then two that are wanted, and the memory of a secondary */
+            m.source_id = 900000 + i;
+            m.flags = i < NW ? STORE_F_REJECTED_NEW : i == NW + 2 ? STORE_F_NONSTORE : 0;
+            const int l = snprintf(zn, sizeof(zn), "wh%04d.test", i);
+            made += store_set_known(st, m.source, zn, (size_t)l, &m, &zid[i]) == 0;
+            snprintf(zn, sizeof(zn), "wh%04d.test.", i);
+            held += db_recon_write_hold("default", zn) && db_recon_write_held("default", zn);
+        }
+        CHECK_MSG(made == NW + 3 && held == NW + 2 && !db_recon_write_held("default", zn), "%d records, %d held (want %d: not the secondary)", made, held, NW + 2);
+        CHECK(!db_recon_write_hold("default", "wh-none.test.") && !db_recon_write_held("default", "wh-none.test."));
+        int rc[8], n = 0, got = 0;
+        while (n < 8 && (rc[n++] = db_recon_write_probe(&cur)) != 0) got += rc[n - 1] == 1;
+        const bool h1 = db_recon_write_held("default", "wh1100.test."), h2 = db_recon_write_held("default", "wh1101.test.");
+        printf("    %d zones are held, 2 of them are wanted: %d calls, %d let go; the first call: %d\n", held, n, got, rc[0]);
+        CHECK_MSG(rc[0] == 2 && got == 2 && n == 4 && !h1 && !h2, "%d calls, %d let go, the first %d (want 4, 2, 2)", n, got, rc[0]);
+        CHECK(db_recon_write_hold("default", "wh1100.test.") && db_recon_write_hold("default", "wh1101.test."));
+        db_recon_write_release();
+        CHECK(!db_recon_write_held("default", "wh1100.test.") && !db_recon_write_held("default", "wh1101.test.") && db_recon_write_probe(&cur) == 0);
+        int gone = 0;
+        for (int i = 0; i < NW + 3; i++) gone += store_delete(st, zid[i]) == 0;
+        CHECK(gone == NW + 3);
+        const int64_t s = kc_new("whs.test.", 1);                        /* (one that was stored meanwhile is wanted no more) */
+        CHECK(db_recon_write_hold("default", "whs.test.") && db_recon_write_probe(&cur) == 0 && !db_recon_write_held("default", "whs.test."));
+        kc_change("whs.test.", s, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+    }
+    if (kc_case("store-scan2", "the tries of a failing disk: the pause begins anew once no zone is left to try, and many zones that are wanted no more do not cost the one that is its turn")) {
+        enum { NW = 1100 };
+        store_t *const st = db_store_handle();
+        static uint32_t zid[NW];
+        char zn[40];
+        int64_t t = 0, d[5] = { 0 };
+        int a;
+        CHECK(kc_scan_over(10000));
+        atomic_store(&db_ingest_test_wr_ms, 600);
+        g_kr_pre = "none";
+        int64_t s = ++g_ksid;
+        for (int k = 0; k < 2; k++) {                                    /* 0: one zone, three tries, deleted; 1: another one behind 1100 refused ones */
+            snprintf(zn, sizeof(zn), "wy%d.test.", k);
+            if (k == 1) {
+                store_meta_t m;
+                int held = 0;
+                memset(&m, 0, sizeof(m));
+                m.source = (uint16_t)store_view_id(st, "default");
+                m.flags = STORE_F_REJECTED_NEW;
+                for (int i = 0; i < NW; i++) {
+                    char rn[40];
+                    m.source_id = 910000 + i;
+                    const int l = snprintf(rn, sizeof(rn), "wx%04d.test", i);
+                    if (store_set_known(st, m.source, rn, (size_t)l, &m, &zid[i]) != 0) continue;
+                    snprintf(rn, sizeof(rn), "wx%04d.test.", i);
+                    held += db_recon_write_hold("default", rn);
+                }
+                CHECK_MSG(held == NW, "%d of %d records are held", held, NW);
+                s = ++g_ksid;
+            }
+            kc_pri(zn, s, 1);
+            kc_req_t *r = kc_want(zn, 10000);
+            atomic_store(&g_kw_err, -EIO);
+            for (int i = 0; i < (k ? 2 : 4); i++) {
+                if (i > 0) {
+                    r = kc_want(zn, 10000);
+                    d[k ? 4 : i - 1] = mono_ms() - t;
+                    CHECK_MSG(r != NULL, "%s, try %d: not asked for", zn, i);
+                }
+                kc_send_pri(r, s, 1);
+                t = mono_ms();
+                CHECK_MSG(kc_until(zn, 81, 10000, &a), "%s: %s", zn, kc_str(a));
+                (void)kw_leave_mem(zn);
+            }
+            if (k == 0) {
+                kc_change(zn, s, KDB_CH_DELETE, 0, 0, false);
+                kc_poll(3600);                                           /* (the next try, after 3000 ms, finds none) */
+                CHECK(kc_open(zn) == NULL);
+            }
+        }
+        printf("    tried after %lld, %lld and %lld ms; another zone after that one was deleted, behind %d others: after %lld ms\n", (long long)d[0], (long long)d[1], (long long)d[2], NW, (long long)d[4]);
+        CHECK_MSG(d[2] > 1800 && d[4] < 1500, "the third try came after %lld ms (want 2400), the first one of the next zone after %lld ms (want 600)", (long long)d[2], (long long)d[4]);
+        atomic_store(&g_kw_err, 0);
+        atomic_store(&db_ingest_test_wr_ms, 0);
+        kc_change("wy1.test.", s, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+        for (int i = 0; i < NW; i++) (void)store_delete(st, zid[i]);
+        db_recon_write_release();
+    }
+    if (kc_case("store-legacy", "a zone that came into memory without a record changes: its version waits for the store, but no write has failed: the scan does not pass it over")) {
+        const int64_t s = ++g_ksid;
+        uint8_t dg[32];
+        bool sh = false;
+        int a;
+        memset(dg, 0x5A, sizeof(dg));
+        atomic_store(&g_kw_err, -EIO);
+        zone_image_t *img = zone_img("wl.test.", 1);
+        zone_db_entry_t *ne = db_ingest_new_entry("default", "wl.test.", NULL);
+        zone_version_t *nv = ne && img ? zone_version_new_ext(img, dns_alloc_size(img, img->total_size), NULL, NULL) : NULL;
+        CHECK(nv != NULL);
+        if (!nv) return;
+        atomic_store_explicit(&ne->serial, 1, memory_order_relaxed);
+        zone_install_version(ne, nv, NULL, false);
+        CHECK(dbreg_commit("default", "wl.test.", ne, true, s, 1, dg, &sh) == 0 && dbreg_commit_put_err() == -EIO);
+        atomic_store(&g_kw_err, 0);
+        snapshot_apply_db_delta();
+        atomic_store(&g_kw_err, -EIO);                                   /* (its write from memory fails for now, so that what is looked at stays) */
+        kc_pri("wl.test.", s, 2);
+        kc_send_pri(kc_want("wl.test.", 10000), s, 2);
+        const bool f = kc_until("wl.test.", 82, 10000, &a), h = db_recon_write_held("default", "wl.test.");
+        CHECK_MSG(f && !h, "%s (want 192.0.2.82), passed over by the scan: %d (want 0), %s", kc_str(a), h, kc_recstr("wl.test."));
+        atomic_store(&g_kw_err, 0);
+        CHECK_MSG(kw_stored("wl.test.", 2, 15000), "wl.test.: %s", kc_recstr("wl.test."));
+        kc_change("wl.test.", s, KDB_CH_DELETE, 0, 0, false);
+        snapshot_apply_db_delta();
+    }
+    if (kc_case("later-full", "more zones than the list of the failed requests has places: the one without a place is asked for by the next scan")) {
+        const int64_t s1 = ++g_ksid, s2 = ++g_ksid, s3 = ++g_ksid;
+        CHECK(kc_scan_over(10000));
+        atomic_store(&db_ingest_test_later_max, 1);
+        kc_pri("lu1.test.", s1, 1);
+        kc_pri("lu2.test.", s2, 1);
+        kc_req_t *const r1 = kc_want("lu1.test.", 10000), *const r2 = kc_want("lu2.test.", 10000);
+        CHECK(r1 && r2 && kc_scan_over(10000));
+        const int64_t t0 = mono_ms();
+        kc_send_busy(r1, s1);
+        kc_send_busy(r2, s2);
+        kt_barrier();
+        const int n1 = kc_count("lu1.test.");
+        kc_pri("lu3.test.", s3, 1);                                      /* (a change starts the scan) */
+        kc_req_t *const r3 = kc_want("lu2.test.", 10000);
+        const int64_t d = mono_ms() - t0;
+        printf("    two zones failed, one place: the other one is asked for after %lld ms, the first %d time(s) meanwhile\n", (long long)d, kc_count("lu1.test.") - n1);
+        CHECK_MSG(r3 != NULL, "lu2.test. is not asked for in 10 s: %s", kc_recstr("lu2.test."));
+        CHECK_MSG(d >= 900 || kc_count("lu1.test.") == n1, "the zone with the place was asked for after %lld ms (want its time, 1 s)", (long long)d);
+        kc_send_pri(r3, s2, 1);
+        kc_send_pri(kc_want("lu1.test.", 10000), s1, 1);
+        kc_send_pri(kc_want("lu3.test.", 10000), s3, 1);
+        CHECK_MSG(kw_stored("lu1.test.", 1, 10000) && kw_stored("lu2.test.", 1, 10000) && kw_stored("lu3.test.", 1, 10000), "%s, %s, %s", kc_recstr("lu1.test."), kc_recstr("lu2.test."), kc_recstr("lu3.test."));
+        atomic_store(&db_ingest_test_later_max, 0);
+        kc_change("lu1.test.", s1, KDB_CH_DELETE, 0, 0, false);
+        kc_change("lu2.test.", s2, KDB_CH_DELETE, 0, 0, false);
+        kc_change("lu3.test.", s3, KDB_CH_DELETE, 0, 0, false);
         snapshot_apply_db_delta();
     }
 }
@@ -14153,8 +14340,8 @@ static void ks_gap(void) {
     CHECK_MSG(store_bulk(st) == 0 && d >= 7500, "the unlogged fill %s %lld ms after the second pass (want an end after 8 s: the next view may be listed only then)", store_bulk(st) == 0 ? "ended" : "goes on", (long long)d);
 }
 
-/* phase 18: the name of a zone cannot be read and the database is written all the time: a pass follows the other, none is complete, and the time between two is shorter than that between two looks of the store.  The
- * fill is over all the same */
+/* phase 18: the name of a zone cannot be read and the database is written all the time: a pass follows the other, none is complete, and the time between two is shorter than that between two looks of the store.
+ * Every pass runs over a tick, so the look of once a second never finds the time between two.  The fill is over all the same */
 static void ks_passes(void) {
     pz_t z;
     kdb_msg_t m;
@@ -14170,11 +14357,12 @@ static void ks_passes(void) {
     z.time = 10;
     int64_t t0 = 0, gap = 0, ended = mono_ms();
     int n = 0;
-    while (n == 0 || (store_bulk(st) != 0 && mono_ms() - t0 < 60000)) {
+    while (n == 0 || (store_bulk(st) != 0 && mono_ms() - t0 < 20000)) {
         p_batch_begin(g_ka[0], &g_ke, g_kbid, KDB_BATCH_FULL, 0);
         p_manifest_begin(g_ka[0], &g_ke, g_kbid, 1, ++g_kcur, true);
         if (n && mono_ms() - ended > gap) gap = mono_ms() - ended;
-        if (n) for (const int64_t t = mono_ms(); mono_ms() - t < 1300;) kc_poll(50);      /* (the pass reads the list) */
+        const int64_t tick = atomic_load(&db_store_test_tick_ms);
+        if (n) for (const int64_t t = mono_ms(); atomic_load(&db_store_test_tick_ms) == tick && mono_ms() - t < 5000;) kc_poll(10);      /* (the pass reads the list until after the next tick) */
         p_manifest_page(g_ka[0], &g_ke, g_kbid, 0, &z, 1);
         p_manifest_end(g_ka[0], &g_ke, g_kbid, 1, 1, g_kcur, false);
         p_batch_end(g_ka[0], &g_ke, g_kbid++, 1, 0);
@@ -14188,12 +14376,12 @@ static void ks_passes(void) {
             CHECK_MSG(store_bulk(st) == 1, "store_bulk %d after the first pass (want 1): the case shows nothing", store_bulk(st));
             t0 = mono_ms();
         }
-        for (const int64_t t = mono_ms(); mono_ms() - t < 700;) kc_poll(50);
+        for (const int64_t t = mono_ms(); mono_ms() - t < 1500 && mono_ms() - atomic_load(&db_store_test_tick_ms) < 800;) kc_poll(10);      /* (the next one begins before the next tick) */
     }
     const int64_t d = mono_ms() - t0;
     printf("    %d passes, none complete, at most %lld ms between two: the unlogged fill %s after %lld ms\n", n, (long long)gap, store_bulk(st) == 0 ? "ended" : "goes on", (long long)d);
     CHECK_MSG(store_bulk(st) == 0, "the store has no journal %lld ms after its zone was stored, while a pass follows the other", (long long)d);
-    CHECK_MSG(n <= 6, "the unlogged fill ended after %d passes, one every 2 s (want 6 at the most: it is looked at between them, whatever the step of the two is)", n);
+    CHECK_MSG(n <= 10, "the unlogged fill ended after %d passes, one a second (want 10 at the most: it is looked at between them, whatever the step of the two is)", n);
 }
 
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
@@ -14370,6 +14558,21 @@ static int run_hide(const char *dir, const char *mode) {
     s = hd_state("hc2.test.");
     CHECK_MSG(g_hooks == 2 && s.known && s.shadowed && s.is_static, "cold, hidden meanwhile: the look %d, " HD_FMT, g_hooks, HD_ARG(s));
     hd_reconf(&g_hcfg_plain);
+    /* (a registry that held many zones: its table of 2^19 buckets stays, see the end) */
+    enum { HNZ = 270000 };
+    int nbad = 0;
+    char hzn[40];
+    for (int i = 0; i < HNZ; i++) {
+        snprintf(hzn, sizeof(hzn), "hb%d.test.", i);
+        nbad += dbreg_commit_cold("default", hzn, 1000000 + i, 5, dg, NULL) != 0;
+    }
+    snapshot_apply_db_delta();
+    for (int i = 0; i < HNZ; i++) {
+        snprintf(hzn, sizeof(hzn), "hb%d.test.", i);
+        nbad += dbreg_delete("default", hzn, 1000000 + i) != 1;
+    }
+    snapshot_apply_db_delta();
+    CHECK(nbad == 0);
 
     CHECK(db_store_frontend_open(&g_hcfg_plain.database, false, (uid_t)-1, (gid_t)-1, msg, sizeof(msg)) && db_store_dir_fd() >= 0);
     CHECK(db_store_start(&g_hcfg_plain) && db_store_enabled() && dbdir() != NULL);
@@ -14422,6 +14625,15 @@ static int run_hide(const char *dir, const char *mode) {
     snapshot_apply_db_delta();
     dbreg_cache_stats(&hp[0]);
     CHECK_MSG(hp[0].pinned_bytes == 0, "the zone is deleted: %llu bytes are pinned", (unsigned long long)hp[0].pinned_bytes);
+    hd_reconf(&g_hcfg_gone);                                             /* (and with none of them: nothing is charged, then and when one comes after the view is back) */
+    hd_reconf(&g_hcfg_plain);
+    atomic_store(&g_hd_err, -EIO);
+    CHECK(hd_commit("hv2.test.", 815, 5, NULL) == 0);
+    atomic_store(&g_hd_err, 0);
+    snapshot_apply_db_delta();
+    dbreg_cache_stats(&hp[0]);
+    CHECK_MSG(hp[0].pinned_bytes == 0 && dbreg_delete("default", "hv2.test.", 815) == 1, "a zone that came after its view was back: %llu bytes are pinned", (unsigned long long)hp[0].pinned_bytes);
+    snapshot_apply_db_delta();
     CHECK(hd_commit("hs3.test.", 813, 5, NULL) == 0);
     g_hcfg_re = g_hcfg_hide;
     hd_reconf(&g_hcfg_re);
@@ -14501,6 +14713,37 @@ static int run_hide(const char *dir, const char *mode) {
     hd_reconf(&g_hcfg_plain);
     a = kc_ask("hw1.test.");
     CHECK_MSG(a == 82 && kc_ask_cold("hw2.test.") == 81, "shown again: %s (want 192.0.2.82), %s (want 192.0.2.81)", kc_str(a), kc_str(kc_ask("hw2.test.")));
+    /* -- a name that the store has for another domain, and an image that cannot be written: that domain's record and image stay */
+    store_zone_t oz;
+    CHECK(hd_commit("ho1.test.", 851, 5, NULL) == 0 && evict_zone("ho1.test.") && kc_rec("ho1.test.", &oz) && oz.state == STORE_STATE_STORED);
+    atomic_store(&g_hd_err, -EIO);
+    (void)hd_commit("ho1.test.", 852, 6, NULL);
+    CHECK_MSG(kc_rec("ho1.test.", &oz) && oz.state == STORE_STATE_STORED && oz.source_id == 851 && oz.serial == 5, "another domain's version could not be written, and the record of the first is %s, domain %lld (want STORED, serial 5, domain 851)",
+              kc_recstr("ho1.test."), (long long)oz.source_id);
+    /* -- zones that the store does not have, in a directory that is nearly empty: a round does not go through all of its buckets under the lock */
+    enum { HL = 12 };
+    for (int i = 0; i < HL; i++) {
+        snprintf(hzn, sizeof(hzn), "hl%d.test.", i);
+        CHECK(hd_commit(hzn, 861 + i, 5, NULL) == 0);
+    }
+    atomic_store(&g_hd_err, 0);
+    snapshot_apply_db_delta();
+    usleep(300000);                                                      /* (the least time in memory) */
+    dbreg_cache_set_limit(1000);
+    int rounds = 0, in = HL;
+    while (in > 0 && rounds < 200) {
+        (void)dbreg_cache_round();
+        zone_retire_process(true);
+        rounds++;
+        in = 0;
+        for (int i = 0; i < HL; i++) {
+            snprintf(hzn, sizeof(hzn), "hl%d.test.", i);
+            in += in_memory(hzn);
+        }
+    }
+    dbreg_cache_set_limit(0);
+    printf("  %d zones of the heap directory in 524288 buckets: out of memory after %d rounds\n", HL, rounds);
+    CHECK_MSG(in == 0 && rounds >= 3, "%d of %d zones are in memory after %d rounds (want 0, after 3 or more: a round looks at 160000 buckets)", in, HL, rounds);
     gc_end();
     printf("%d checks, %d failed\n", g_checks, g_failed);
     test_exit(g_failed ? 1 : 0);

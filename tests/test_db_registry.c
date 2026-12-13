@@ -2915,14 +2915,96 @@ static void test_stay_in_memory(void) {
     CHECK(zone_bytes_underflows() == 0);
 }
 
+/* what is kept of the zones whose record could not be written (the serial that was announced): against a plain table, with the bound, the marks above it, and without memory */
+static void test_rec_told(void) {
+    printf("[TEST] the announced serials of zones whose record could not be written...\n");
+    enum { NI = 3000, CAP = 1500 };
+    static struct { bool on, lost; uint32_t rec, serial; } m[NI];
+    static uint32_t zid[NI];
+    uint32_t rows = 0, lost = 0, s, x = 12345, wr = 0, wl = 0;
+    dbreg_reset();
+    for (int i = 0; i < NI; i++) zid[i] = i < NI / 2 ? (uint32_t)i : 10000000u + (uint32_t)i * 4096;      /* (runs of neighbours, and ids that are far apart) */
+    atomic_store(&dbreg_test_rec_told_max, CAP);
+    int bad = 0;
+    for (int k = 0; k < 60000; k++) {
+        x = x * 1103515245u + 12345u;
+        const int i = (int)(x >> 8) % NI, op = (int)(x >> 24) % 5;
+        s = (uint32_t)k;
+        if (op < 3) {
+            (void)dbreg_test_told(1, zid[i], (uint32_t)i, (uint32_t)(k & 3), &s);
+            if (m[i].on || wr < CAP) {
+                wr += !m[i].on;
+                wl -= m[i].lost;
+                m[i].on = true;
+                m[i].lost = false;
+                m[i].rec = (uint32_t)(k & 3);
+                m[i].serial = s;
+            } else {
+                wl += !m[i].lost;
+                m[i].lost = true;
+            }
+        } else {
+            (void)dbreg_test_told(2, zid[i], 0, 0, &s);
+            wr -= m[i].on;
+            wl -= m[i].lost;
+            m[i].on = m[i].lost = false;
+        }
+        if (k % 1000 == 999)
+            for (int j = 0; j < NI; j++) {
+                const int r = dbreg_test_told(0, zid[j], (uint32_t)j, m[j].on ? m[j].rec : 0, &s);
+                bad += r != (m[j].on ? 1 : m[j].lost ? 2 : 0) || (r == 1 && s != m[j].serial);
+            }
+    }
+    dbreg_test_rec_told(&rows, &lost);
+    printf("  60000 changes of %d zones, room for %d: %u rows, %u zones without one, %d wrong answers\n", NI, CAP, (unsigned)rows, (unsigned)lost, bad);
+    CHECK(bad == 0 && rows == wr && lost == wl && rows <= CAP && lost > 0);
+    for (int j = 0; j < NI; j++)
+        if (m[j].on) {                                                             /* (a row of another zone with the id, or for another serial of the record, says nothing) */
+            CHECK(dbreg_test_told(0, zid[j], (uint32_t)j + 1, m[j].rec, &s) == 0 && dbreg_test_told(0, zid[j], (uint32_t)j, m[j].rec + 1, &s) == 0);
+            break;
+        }
+    dbreg_reset();
+    dbreg_test_rec_told(&rows, &lost);
+    CHECK(rows == 0 && lost == 0);
+    atomic_store(&dbreg_test_rec_told_max, 0);
+    /* no memory for the table: a mark; nor for the mark: every zone counts as announced */
+    s = 7;
+    atomic_store(&dbreg_test_rec_told_nomem, 1);
+    (void)dbreg_test_told(1, 70000, 1, 0, &s);
+    CHECK(dbreg_test_told(0, 70000, 1, 0, &s) == 2 && dbreg_test_told(0, 70001, 1, 0, &s) == 0);
+    (void)dbreg_test_told(1, 70000, 1, 0, &s);                                     /* (there is memory again: the row takes the place of the mark) */
+    CHECK(dbreg_test_told(0, 70000, 1, 0, &s) == 1 && s == 7);
+    dbreg_test_rec_told(&rows, &lost);
+    CHECK(rows == 1 && lost == 0);
+    /* marks of ids far apart: the map grows around those it has, and an id behind its end has none */
+    atomic_store(&dbreg_test_rec_told_max, 1);
+    (void)dbreg_test_told(1, 3, 1, 0, &s);
+    (void)dbreg_test_told(1, 9000000, 1, 0, &s);
+    (void)dbreg_test_told(2, 50000000, 0, 0, &s);
+    (void)dbreg_test_told(2, 8999999, 0, 0, &s);
+    CHECK(dbreg_test_told(0, 3, 1, 0, &s) == 2 && dbreg_test_told(0, 9000000, 1, 0, &s) == 2 && dbreg_test_told(0, 4, 1, 0, &s) == 0 && dbreg_test_told(0, 50000000, 1, 0, &s) == 0);
+    dbreg_test_rec_told(&rows, &lost);
+    CHECK(rows == 1 && lost == 2);
+    atomic_store(&dbreg_test_rec_told_max, 0);
+    dbreg_reset();
+    atomic_store(&dbreg_test_rec_told_nomem, 2);
+    (void)dbreg_test_told(1, 5, 1, 0, &s);
+    CHECK(dbreg_test_told(0, 5, 1, 0, &s) == 2 && dbreg_test_told(0, 6, 1, 0, &s) == 2 && atomic_load(&dbreg_test_rec_told_nomem) <= 0);
+    dbreg_reset();
+    CHECK(dbreg_test_told(0, 5, 1, 0, &s) == 0);
+    atomic_store(&dbreg_test_rec_told_nomem, 0);
+    rebuild(load_conf("view \"default\" { match-clients { any; }; };\n"));
+    gc_snapshot_wait_idle();
+}
+
 /* a registry that held many zones and has one left: a walk does not go through all of its empty buckets in one hold of the lock */
 static void test_walk_empty(void) {
     printf("[TEST] a walk of a registry that has lost nearly all of its zones...\n");
     enum { NZ = 270000 };                                                          /* (a table of 2^19 buckets) */
-    const char *pn[1] = { "we.test." };
+    const char *pn[8] = { "wq0.test.", "wq1.test.", "wq2.test.", "wq3.test.", "wq4.test.", "wq5.test.", "wq6.test.", "wq7.test." };
     char zn[32];
     uint8_t dg[32] = { 1 };
-    room_setup(1, pn, 5);
+    room_setup(8, pn, 5);
     int bad = 0;
     for (int i = 0; i < NZ; i++) {
         snprintf(zn, sizeof(zn), "we%d.test.", i);
@@ -2930,6 +3012,19 @@ static void test_walk_empty(void) {
     }
     CHECK(bad == 0);
     snapshot_apply_db_delta();
+    /* the room on demand looks at 80000 zones in a call, and goes on there in the next */
+    for (int i = 0; i < 8; i++) room_age(pn[i], 5000);
+    dbreg_cache_set_limit(1000);
+    int calls = 0, in = 8;
+    while (in > 0 && calls < 50) {
+        (void)dbreg_cache_make_room(8, NULL);
+        calls++;
+        in = 0;
+        for (int i = 0; i < 8; i++) in += room_resident(pn[i]);
+    }
+    dbreg_cache_set_limit(0);
+    printf("  8 zones in memory among 270000: out of it after %d calls\n", calls);
+    CHECK(in == 0 && calls >= 3 && calls <= 5);
     for (int i = 0; i < NZ; i++) {
         snprintf(zn, sizeof(zn), "we%d.test.", i);
         bad += dbreg_delete("default", zn, 1000000 + i) != 1;
@@ -2937,6 +3032,18 @@ static void test_walk_empty(void) {
     CHECK(bad == 0);
     snapshot_apply_db_delta();
     gc_snapshot_wait_idle();
+    for (int i = 0; i < 8; i++) CHECK(dbreg_delete("default", pn[i], 9600 + i) == 1);
+    zone_db_entry_t *const e = add_zone("default", "we.test.", 1, 5, 9700);
+    CHECK(e != NULL && snapshot_apply_db_delta() > 0);
+    int refs = -1, retired = -1;                                                   /* (what was replaced holds the entry until the retire stack is worked off) */
+    if (e) CHECK(zone_retire_object(e, malloc(8), free, rcu_writer_advance_epoch()));
+    dbreg_test_holds("default", "we.test.", &refs, &retired);
+    CHECK(refs == 2 && retired == 1);
+    zone_retire_process(true);
+    dbreg_test_holds("default", "we.test.", &refs, &retired);
+    CHECK(refs == 1 && retired == 0);
+    dbreg_test_holds("default", "we-none.test.", &refs, &retired);
+    CHECK(refs == 0 && retired == 0);
     dbreg_hot_t *h = dbreg_hot_begin(8);
     CHECK(h != NULL);
     int steps = 1;
@@ -3620,6 +3727,7 @@ int main(void) {
     test_tick_kind_not_flag();
     test_signer_marks();
     test_room_on_demand();
+    test_rec_told();
     test_walk_empty();                                                             /* (before the next one, which leaves a pinned total that only a round over the limit would correct) */
     test_stay_in_memory();
     test_prev_concurrent();

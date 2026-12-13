@@ -4334,12 +4334,16 @@ static struct { rec_told_t *t; uint32_t n, cap; } g_rec_told;         /* open ad
 static struct { uint64_t *w; size_t nw; uint32_t n; bool all; } g_rec_lost;      /* the zones without a place (all: no memory for the bit of one: every zone, until the server starts again) */
 #ifdef KARIDNS_UNIT_TEST
 _Atomic uint32_t dbreg_test_rec_told_max;
+_Atomic int dbreg_test_rec_told_nomem;
+#define REC_TOLD_NOMEM() (atomic_load_explicit(&dbreg_test_rec_told_nomem, memory_order_relaxed) > 0 && atomic_fetch_sub_explicit(&dbreg_test_rec_told_nomem, 1, memory_order_relaxed) > 0)
 void dbreg_test_rec_told(uint32_t *rows, uint32_t *lost) {
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
     *rows = g_rec_told.n;
     *lost = g_rec_lost.n;
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
 }
+#else
+#define REC_TOLD_NOMEM() false
 #endif
 static uint32_t rec_told_max(void) {
 #ifdef KARIDNS_UNIT_TEST
@@ -4357,7 +4361,7 @@ static void rec_lost_set_locked(uint32_t zid) {
     if (i >= g_rec_lost.nw) {
         size_t nw = g_rec_lost.nw ? g_rec_lost.nw : 128;
         while (nw <= i) nw *= 2;
-        uint64_t *const w = realloc(g_rec_lost.w, nw * sizeof(*w));
+        uint64_t *const w = REC_TOLD_NOMEM() ? NULL : realloc(g_rec_lost.w, nw * sizeof(*w));
         if (!w) {
             g_rec_lost.all = true;
             return;
@@ -4399,7 +4403,7 @@ static void rec_told_set_locked(uint32_t zid, uint32_t hash, uint32_t rec, uint3
         bool room = g_rec_told.n < rec_told_max();
         if (room && (g_rec_told.n + 1) * 2 > g_rec_told.cap) {
             const uint32_t oc = g_rec_told.cap, nc = oc ? oc * 2 : 64;
-            rec_told_t *const ot = g_rec_told.t, *const nt = calloc(nc, sizeof(*nt));
+            rec_told_t *const ot = g_rec_told.t, *const nt = REC_TOLD_NOMEM() ? NULL : calloc(nc, sizeof(*nt));
             room = nt != NULL;
             if (nt) {
                 g_rec_told.t = nt;
@@ -4435,6 +4439,18 @@ static void rec_told_drop_locked(uint32_t zid) {
     }
     g_rec_told.t[i].zid1 = 0;
 }
+
+#ifdef KARIDNS_UNIT_TEST
+int dbreg_test_told(int op, uint32_t zid, uint32_t hash, uint32_t rec, uint32_t *serial) {
+    bool known = false, r = false;
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    if (op == 0) r = rec_told_get_locked(zid, hash, rec, serial, &known);
+    else if (op == 1) rec_told_set_locked(zid, hash, rec, *serial);
+    else rec_told_drop_locked(zid);
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    return known ? 1 : r ? 2 : 0;
+}
+#endif
 
 static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id, uint32_t serial, const uint8_t digest[32],
                               bool *shadowed, const dbreg_attach_info_t *offered, bool locked, const cfg_look_t *look_in, commit_post_t *post) {

@@ -3397,6 +3397,9 @@ static ing_freq_t *fetch_find_zone(ing_t *g, uint16_t view, const char *zone, ui
 static struct ing_later g_lt_cur;                        /* (the ingest thread's) */
 /* the pause before try number tries + 1 of what failed: 1, 2, 4 ... 60 seconds (this list, and the writes that are made again: again_run()) */
 static int64_t ing_backoff(unsigned tries) { return tries >= 6 ? ING_LATER_MAX_MS : (int64_t)ING_LATER_MS << tries; }
+#ifdef KARIDNS_UNIT_TEST
+_Atomic uint32_t db_ingest_test_later_max;               /* tests: the zones the list has places for (0: ING_LATER_MAX) */
+#endif
 static bool later_push(ing_t *g, const struct ing_later *it) {
   for (uint32_t k = 0; k < g->lt_n; k++)
     if (g->lt[k].zid == it->zid) {
@@ -3404,6 +3407,10 @@ static bool later_push(ing_t *g, const struct ing_later *it) {
       if (it->at_ms < g->lt_due) g->lt_due = it->at_ms;
       return true;
     }
+#ifdef KARIDNS_UNIT_TEST
+  const uint32_t tm = atomic_load_explicit(&db_ingest_test_later_max, memory_order_relaxed);
+  if (tm != 0 && g->lt_n >= tm) return false;
+#endif
   if (g->lt_n == g->lt_cap) {
     const uint32_t nc = g->lt_cap ? g->lt_cap * 2 : 16;
     struct ing_later *n = g->lt_cap >= ING_LATER_MAX ? NULL : realloc(g->lt, nc * sizeof(*n));

@@ -2147,6 +2147,7 @@ static void tables_charge(uint64_t priv, int64_t now_ms, _Atomic int64_t *warned
 _Atomic int64_t db_store_test_bulk_early_max_ms;           /* (tests: a shorter bound than BULK_EARLY_MAX_MS; 0 = the constant) */
 #define BULK_EARLY_BOUND() (atomic_load_explicit(&db_store_test_bulk_early_max_ms, memory_order_relaxed) > 0 ? atomic_load_explicit(&db_store_test_bulk_early_max_ms, memory_order_relaxed) : BULK_EARLY_MAX_MS)
 _Atomic int64_t db_store_test_bulk_short_max_ms;           /* (... and than BULK_SHORT_MAX_MS) */
+_Atomic int64_t db_store_test_tick_ms;                     /* (... when the last tick looked for the end of the fill) */
 #define BULK_SHORT_BOUND() (atomic_load_explicit(&db_store_test_bulk_short_max_ms, memory_order_relaxed) > 0 ? atomic_load_explicit(&db_store_test_bulk_short_max_ms, memory_order_relaxed) : BULK_SHORT_MAX_MS)
 #else
 #define BULK_EARLY_BOUND() BULK_EARLY_MAX_MS
@@ -2237,6 +2238,9 @@ static void *ticker_thread(void *arg) {
       (void)store_tick(st);
       db_store_mem_limit_sync();
       bulk_end_check(st, true);
+#ifdef KARIDNS_UNIT_TEST
+      atomic_store(&db_store_test_tick_ms, dns_mono_ns() / 1000000);
+#endif
       store_stats_t ss;
       store_stats(st, &ss);
       if (TABLES_CHARGE_ON()) tables_charge(ss.table_private_bytes + ss.ring_bytes + ss.index_delta_bytes + ss.index_build_bytes, dns_mono_ns() / 1000000, &warned_ms);      /* (0.7: the journal ring is the store's memory too, D4; and the index delta of a pass and the builder's window) */

@@ -116,6 +116,7 @@ struct zone_db_entry_s;
 extern void (*_Atomic db_ingest_test_handover_hook)(struct zone_db_entry_s *old);   /* round 3 EXTRA-1: called between the copy of a primary's data and the commit of the secondary */
 extern void (*_Atomic db_ingest_test_handover_done_hook)(struct zone_db_entry_s *ne);   /* called after the commit of the secondary and the write of its copy, before the record of the stored primary is changed (no lock held) */
 extern _Atomic uint32_t db_ingest_test_again_max;       /* the places of the list of the zones whose version the store did not take (0: as in production, 4096) */
+extern _Atomic uint32_t db_ingest_test_later_max;       /* the places of the list of the zones that are asked for again at a time of their own (0: as in production, 4096) */
 extern _Atomic uint32_t db_ingest_test_wr_ms, db_ingest_test_wr_gap_ms;      /* the first pause before one of the zones that a failing disk did not take is asked for, and the least time between two releases of all of them (0: as in production, 60 s each) */
 extern void (*_Atomic db_ingest_test_sec_look_hook)(struct zone_db_entry_s *e);   /* called when the settings of a secondary or catalog zone are applied, or the body of a primary is installed, after its entry was looked up and before it is used (no lock held) */
 extern _Atomic uint64_t db_ingest_test_handover_busy;    /* round 3 EXTRA-1: the commits of a secondary that the old entry refused for now (DBREG_COMMIT_BUSY) */

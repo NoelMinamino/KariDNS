@@ -12,6 +12,7 @@
  * the order of the profiles (C collation) and of the tag definitions, the change log cursor with interleaved transactions
  * (a transaction that took a lower seq commits later: nothing is skipped; an idle transaction in front does not hide later
  * commits), the gap rule, notifications (LISTEN, wait_fd, poll_version), a terminated backend maps to DB_ERR_RETRY.
+ * Manifest rows whose name or type cannot be used (test_manifest_bad): reported with id and reason, the others of the page come.
  * B11: karidns_reload_requests (reading order, NULL / named zone, force, generations pruned or rolled back are a gap, more rows than
  * one query, a callback that stops, the INSERT lock that makes generations visible in order, LISTEN karidns_reload) and
  * karidns_server_status (the upsert in its own READ WRITE transaction on a read only session, not inside a snapshot, a role
@@ -3224,6 +3225,67 @@ static void test_paged(void) {
     Q("DROP SCHEMA karidns_test_wp3 CASCADE");
 }
 
+/* the rows of a manifest page whose name or type is no value that can be used (as test_bad_rows() of test_db_sqlite3): a reader of many zones gets each with its id and the reason, and the others; any other reader an error */
+typedef struct { char log[1500]; size_t n; unsigned rows, bad; } mbad_t;
+static int mbad_cb(void *ud, const db_manifest_row_t *r) {
+    mbad_t *const b = ud;
+    b->rows++;
+    b->bad += r->bad != NULL;
+    const int l = snprintf(b->log + b->n, sizeof(b->log) - b->n, "[%lld,%u,%.12s,%.8s,%d,%u]%s;", (long long)r->id, r->badw, r->name, r->type ? r->type : "-", r->has_state, r->nviews, r->bad ? r->bad : "");
+    if (l > 0 && (size_t)l < sizeof(b->log) - b->n) b->n += (size_t)l;
+    return 0;
+}
+static void test_manifest_bad(void) {
+    printf("manifest pages: a name or a type that cannot be used\n");
+    if (!wp3_schema("karidns_test_mb", false)) return;
+    Q("ALTER TABLE domains ALTER COLUMN name DROP NOT NULL, ALTER COLUMN name TYPE text");      /* (before the extension, whose views read the column) */
+    char path[500];
+    snprintf(path, sizeof(path), "%s/../../db/karidns_ext.pgsql.sql", g_root);
+    char *const x = slurp(path);
+    CHECK(x != NULL);
+    if (x) Q(x);
+    free(x);
+    Q("INSERT INTO domains (id, name, type) VALUES (1, 'a.test', 'NATIVE'), (2, NULL, 'MASTER'), (3, repeat('x', 1024), 'NATIVE'), (4, 'd.test', repeat('T', 32)), (5, 'e.test', 'SLAVE'),"
+      " (6, repeat('y', 1023), repeat('U', 31))");
+    Q("INSERT INTO karidns_domain_views (domain_id, view_name) VALUES (2, 'v'), (4, 'v'), (4, 'w')");
+    db_schema_info_t si;
+    int64_t last = 0;
+    unsigned n = 0;
+    db_conn_t *c = open_drv_bad("karidns_test_mb");
+    if (c) {
+        mbad_t b = { 0 };
+        CHECK(D->check_schema(c, &si) == 0);
+        const int rc = D->manifest_page(c, 0, 10, mbad_cb, &b, &last, &n);
+        CHECK_MSG(rc == 0 && n == 6 && last == 6 && b.rows == 6 && b.bad == 3, "rc %d, %u rows (%u), the last %lld, %u bad: %s", rc, n, b.rows, (long long)last, b.bad, b.log);
+        char w[4][200];
+        snprintf(w[0], sizeof(w[0]), "[2,%u,,MASTER,", (unsigned)DB_MB_NAME);
+        snprintf(w[1], sizeof(w[1]), "[3,%u,,NATIVE,", (unsigned)DB_MB_NAME);
+        snprintf(w[2], sizeof(w[2]), "[4,%u,d.test,TTTTTTTT,", (unsigned)DB_MB_TYPE);
+        snprintf(w[3], sizeof(w[3]), "[6,0,yyyyyyyyyyyy,UUUUUUUU,");        /* (as long as they may be) */
+        for (int i = 0; i < 4; i++) CHECK_HAS(b.log, w[i]);
+        CHECK_HAS(b.log, "table domains id 2: column name is NULL");
+        CHECK_HAS(b.log, "table domains id 3: column name is too long");
+        CHECK_HAS(b.log, "table domains id 4: column type is too long");
+        CHECK_HAS(b.log, "[1,0,a.test,NATIVE,");
+        CHECK_HAS(b.log, "[5,0,e.test,SLAVE,");
+        memset(&b, 0, sizeof(b));
+        CHECK_MSG(D->manifest_page(c, 2, 2, mbad_cb, &b, &last, &n) == 0 && n == 2 && last == 4 && b.bad == 2, "a page of the two: %u rows, the last %lld: %s", n, (long long)last, b.log);      /* (they count: the next page begins behind them) */
+        D->close(c);
+    }
+    if ((c = open_drv("karidns_test_mb")) != NULL) {
+        static const struct { int64_t after; const char *why; unsigned rows; } t[3] = { { 1, "table domains id 2: column name is NULL", 0 }, { 2, "table domains id 3: column name is too long", 0 }, { 3, "table domains id 4: column type is too long", 0 } };
+        CHECK(D->check_schema(c, &si) == 0);
+        for (int i = 0; i < 3; i++) {
+            mbad_t b = { 0 };
+            const int rc = D->manifest_page(c, t[i].after, 10, mbad_cb, &b, &last, &n);
+            CHECK_MSG(rc == DB_ERR_DATA && b.rows == t[i].rows && strstr(D->errmsg(c), t[i].why), "behind %lld: rc %d, %u rows, '%s' (want '%s')", (long long)t[i].after, rc, b.rows, D->errmsg(c), t[i].why);
+        }
+        D->close(c);
+    }
+    Q("RESET search_path");
+    Q("DROP SCHEMA karidns_test_mb CASCADE");
+}
+
 /* KARIDNS_TEST_PG_STANDBY=FILE (tests/run_db_pg_manifest_test.sh, its optional hot standby): only this, on the standby that the conninfo file names.
  * In recovery pg_current_snapshot() shows no running xids, so a position of the change log must keep no snapshot there (review of #424): neither
  * changes_since() (the legacy protocol, `store none`) nor changes_page() leaves one, and each read lists every row from its cursor. */
@@ -3450,6 +3512,7 @@ int main(int argc, char **argv) {
     test_w_repeatable_lock();
     test_audit();
     test_paged();
+    test_manifest_bad();
     test_analyze();
     printf("\n%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

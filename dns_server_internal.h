@@ -1701,6 +1701,8 @@ void dbreg_cache_test_set_victim_freq(uint32_t f);                 /* TEST ONLY:
 void dbreg_cache_test_room_pause(bool on);                         /* TEST ONLY: dbreg_cache_make_room() takes nothing out while paused */
 extern _Atomic uint32_t dbreg_test_rec_told_max;                   /* TEST ONLY: the zones the table of the announced serials has places for (0: as in production) */
 void dbreg_test_rec_told(uint32_t *rows, uint32_t *lost);          /* TEST ONLY: its rows, and the zones that found no place */
+extern _Atomic int dbreg_test_rec_told_nomem;                      /* TEST ONLY: so many of its next allocations fail */
+int dbreg_test_told(int op, uint32_t zid, uint32_t hash, uint32_t rec, uint32_t *serial);      /* TEST ONLY: 0: what is kept of the zone (0: nothing, 1: *serial, 2: something was announced), 1: *serial was, 2: the row goes */
 extern _Atomic int dbreg_test_store_nomem;                         /* TEST ONLY: so many of the next commits of a zone that is new in memory have no memory after the store took the version */
 extern _Atomic int dbreg_test_commit_nomem;                        /* TEST ONLY: so many of the next commits into the heap directory have no memory */
 extern _Thread_local void (*dbreg_test_look_hook)(void);           /* TEST ONLY: the next look of this thread at the configuration (dbreg_config_shadows()) calls it once, after the look and before the registry lock is taken */
