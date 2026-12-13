@@ -37,7 +37,7 @@ int broker_connect(int family, int type, struct sockaddr *addr, size_t addr_len)
     (void)family; (void)type; (void)addr; (void)addr_len; return -1;
 }
 
-ssize_t send_tcp_robust(int fd, const uint8_t *buf, size_t len) {
+static ssize_t mock_tcp_send(int fd, const uint8_t *buf, size_t len) {
     (void)fd; (void)buf; return len;
 }
 
@@ -117,10 +117,10 @@ int broker_connect_opts(int family, int type, struct sockaddr *addr, size_t addr
     return broker_connect(family, type, addr, addr_len);
 }
 
-/* send_tcp_dns_message(): goes through the send_tcp_robust() mock above (length prefix, then message) */
+/* send_tcp_dns_message(): goes through mock_tcp_send() above (length prefix, then message) */
 ssize_t send_tcp_dns_message(int fd, const uint8_t *msg, size_t len) {
     uint8_t prefix[2] = {(uint8_t)(len >> 8), (uint8_t)(len & 0xFF)};
-    if (send_tcp_robust(fd, prefix, 2) < 0) return -1;
-    if (send_tcp_robust(fd, msg, len) < 0) return -1;
+    if (mock_tcp_send(fd, prefix, 2) < 0) return -1;
+    if (mock_tcp_send(fd, msg, len) < 0) return -1;
     return (ssize_t)len;
 }

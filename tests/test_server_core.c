@@ -221,10 +221,10 @@ static void test_tcp_client_tracking(void) {
 }
 
 // ----------------------------------------------------------------------------
-// 5. read_dns_tcp_message & send_tcp_robust Test
+// 5. read_dns_tcp_message Test
 // ----------------------------------------------------------------------------
 static void test_read_dns_tcp_message_and_send(void) {
-    printf("[TEST] Server Core: read_dns_tcp_message & send_tcp_robust...\n");
+    printf("[TEST] Server Core: read_dns_tcp_message...\n");
 
     int sv[2];
     int res = socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
@@ -247,7 +247,7 @@ static void test_read_dns_tcp_message_and_send(void) {
 
     // 2. Send 0-length message (2 zero bytes)
     uint8_t zero_len_hdr[2] = {0x00, 0x00};
-    ssize_t sn = send_tcp_robust(sv[1], zero_len_hdr, 2);
+    ssize_t sn = send(sv[1], zero_len_hdr, 2, 0);
     assert(sn == 2);
 
     ret = read_dns_tcp_message(sv[0], &ctx, &msg_out, &len_out);
@@ -260,7 +260,7 @@ static void test_read_dns_tcp_message_and_send(void) {
     payload[1] = 12;   // length lsb
     for (int i = 0; i < 12; i++) payload[2 + i] = (uint8_t)(i + 1);
 
-    sn = send_tcp_robust(sv[1], payload, 14);
+    sn = send(sv[1], payload, 14, 0);
     assert(sn == 14);
 
     ret = read_dns_tcp_message(sv[0], &ctx, &msg_out, &len_out);
@@ -274,7 +274,7 @@ static void test_read_dns_tcp_message_and_send(void) {
     // 4. Send fragmented DNS message (chunked)
     // Send 1 byte of length header first
     uint8_t frag_len1 = 0x00;
-    sn = send_tcp_robust(sv[1], &frag_len1, 1);
+    sn = send(sv[1], &frag_len1, 1, 0);
     assert(sn == 1);
 
     ret = read_dns_tcp_message(sv[0], &ctx, &msg_out, &len_out);
@@ -282,12 +282,12 @@ static void test_read_dns_tcp_message_and_send(void) {
 
     // Send 2nd byte of length header (len = 6)
     uint8_t frag_len2 = 0x06;
-    sn = send_tcp_robust(sv[1], &frag_len2, 1);
+    sn = send(sv[1], &frag_len2, 1, 0);
     assert(sn == 1);
 
     // Send partial body (3 bytes)
     uint8_t body_p1[3] = {0xAA, 0xBB, 0xCC};
-    sn = send_tcp_robust(sv[1], body_p1, 3);
+    sn = send(sv[1], body_p1, 3, 0);
     assert(sn == 3);
 
     ret = read_dns_tcp_message(sv[0], &ctx, &msg_out, &len_out);
@@ -295,7 +295,7 @@ static void test_read_dns_tcp_message_and_send(void) {
 
     // Send remaining 3 bytes
     uint8_t body_p2[3] = {0xDD, 0xEE, 0xFF};
-    sn = send_tcp_robust(sv[1], body_p2, 3);
+    sn = send(sv[1], body_p2, 3, 0);
     assert(sn == 3);
 
     ret = read_dns_tcp_message(sv[0], &ctx, &msg_out, &len_out);
@@ -309,7 +309,7 @@ static void test_read_dns_tcp_message_and_send(void) {
     assert(ret == -1);
 
     close(sv[0]);
-    printf("  -> read_dns_tcp_message & send_tcp_robust passed.\n");
+    printf("  -> read_dns_tcp_message passed.\n");
 }
 
 /* L2: max-transfer-time-in of an inbound transfer (ctx->read_deadline) holds inside one message.  SO_RCVTIMEO restarts on every recv(), so

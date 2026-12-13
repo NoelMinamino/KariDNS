@@ -42,7 +42,6 @@ int broker_connect_opts(int family, int type, struct sockaddr *addr, size_t addr
     (void)tcp_opts;
     return broker_connect(family, type, addr, addr_len);
 }
-ssize_t send_tcp_robust(int fd, const uint8_t *buf, size_t len) { (void)fd; (void)buf; return (ssize_t)len; }
 ssize_t send_tcp_dns_message(int fd, const uint8_t *msg, size_t len) { (void)fd; (void)msg; return (ssize_t)len; }
 int read_dns_tcp_message(int fd, tcp_stream_ctx_t *ctx, uint8_t **msg_out, uint16_t *msg_len_out) {
     (void)fd; (void)ctx; (void)msg_out; (void)msg_len_out; return -1;

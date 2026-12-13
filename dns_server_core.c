@@ -1861,26 +1861,6 @@ stalled:;
   return false;
 }
 
-ssize_t send_tcp_robust(int fd, const uint8_t *buf, size_t len) {
-  int64_t until = 0;
-  bool armed = false;
-  size_t sent = 0;
-  while (sent < len) {
-    ssize_t n = send(fd, buf + sent, len - sent, 0);
-    if (n < 0) {
-      if (errno == EINTR)
-        continue;
-      if ((errno == EAGAIN || errno == EWOULDBLOCK) && tcp_send_wait(fd, &until, &armed, 30000))
-        continue;
-      return -1;
-    }
-    if (n == 0)
-      return -1;
-    sent += n;
-  }
-  return sent;
-}
-
 ssize_t send_tcp_dns_message(int fd, const uint8_t *msg, size_t len) {
   if (len > 65535)
     return -1;
@@ -3315,7 +3295,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
                                       &thread_compress_ctx, true, NULL, task.snap);
       free(task.req_buf);
       // submit_response_log() は設定を読むので読み取り区間の中で呼ぶ。
-      // send_tcp_robust() はブロックしうるので区間の外で行う。
+      // 送信は区間の外で行う。
       if (res_len > 0) {
         submit_response_log(LOG_ACT_SENT, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype,
                             tcp_res[3] & 0x0F, task.has_edns, task.dnssec_ok);

@@ -1860,7 +1860,6 @@ void dbreg_reset(void);
 void dbreg_reset_drain(void);
 
 int read_dns_tcp_message(int fd, tcp_stream_ctx_t *ctx, uint8_t **msg_out, uint16_t *msg_len_out);
-ssize_t send_tcp_robust(int fd, const uint8_t *buf, size_t len);
 const char *strchr_unescaped(const char *s, char c);
 void dec_tcp_clients(void);
 void inc_tcp_clients(void);
