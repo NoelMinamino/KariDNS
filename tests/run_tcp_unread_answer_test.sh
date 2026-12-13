@@ -45,7 +45,7 @@ trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 for z in example.test fwd.test; do
     {
         printf '$TTL 300\n$ORIGIN %s.\n@ IN SOA ns1 hostmaster 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n' "$z"
-        perl -e 'for my $i (1 .. 200) { printf("big IN TXT \"%03d%s\"\n", $i, "x" x 240) }'
+        perl -e 'for my $i (1 .. 200) { printf("big IN TXT \"%03d%s\"\n", $i, "x" x 240); printf("mid IN TXT \"%03d%s\"\n", $i, "x" x 240) if $i <= 16 }'
     } > "$W/$z.zone"
 done
 conf() { # conf PORT REUSE : the configuration of a server
@@ -57,7 +57,7 @@ options {
 EOF
 }
 { conf "$P1" yes; echo "control-channel { socket \"$W/p1.sock\"; algorithm hmac-sha256; secret \"dW5yZWFkLWFuc3dlci10ZXN0LXNlY3JldC0wMDAwMDE=\"; };"
-  echo "zone \"example.test\" { type primary; file \"$W/example.test.zone\"; };"
+  echo "zone \"example.test\" { type primary; file \"$W/example.test.zone\"; allow-transfer { none; }; };"
   echo "zone \"fwd.test\" { type forward; forwarders { 127.0.0.1 port $PU; }; };"; } > "$W/p1.conf"
 { conf "$P2" no; echo "zone \"example.test\" { type primary; file \"$W/example.test.zone\"; };"; } > "$W/p2.conf"
 { conf "$PU" yes; echo "zone \"fwd.test\" { type primary; file \"$W/fwd.test.zone\"; };"; } > "$W/pu.conf"
@@ -74,7 +74,7 @@ use Time::HiRes qw(time sleep);
 use Errno qw(EAGAIN EINTR ECONNRESET);
 $| = 1;
 $SIG{PIPE} = 'IGNORE';
-my ($p1, $p2) = @ARGV;
+my ($p1, $p2, $ctl) = @ARGV;
 my $fails = 0;
 sub check { my ($ok, $what, $why) = @_; print $ok ? "  PASS: $what\n" : "  FAIL: $what" . (defined $why ? " ($why)" : '') . "\n"; $fails++ unless $ok; return $ok; }
 sub query { my ($id, $name, $type) = @_; return pack('nnnnnn', $id, 0, 1, 0, 0, 0) . join('', map { chr(length $_) . $_ } split /\./, $name) . "\0" . pack('nn', $type, 1); }
@@ -204,10 +204,74 @@ sleep 5;
 ($m, $end) = read_all($f[0], 2);
 check($end eq 'reset', 'one that does not read in time is reset', $end);
 close $_ for @f;
+# several questions in one write (name, type)
+sub mixed_client {
+    my @q = @_;
+    socket(my $s, PF_INET, SOCK_STREAM, 0) or die "socket: $!";
+    setsockopt($s, SOL_SOCKET, SO_RCVBUF, pack('i', 2048)) or die "rcvbuf: $!";
+    connect($s, pack_sockaddr_in($p1, inet_aton('127.0.0.1'))) or die "connect: $!";
+    my ($id, $o) = (0, 0);
+    my $q = join '', map { ref $_ ? framed(++$id, @$_) : do { my $m = pack('n', ++$id) . $_; pack('n', length $m) . $m } } @q;
+    while ($o < length $q) { my $n = syswrite($s, $q, length($q) - $o, $o); die "write: $!" unless $n; $o += $n; }
+    return $s;
+}
+# the answers are all there, in order, each with its RCODE and ANCOUNT ([rcode, ancount] for each): '' or what is wrong
+sub in_order {
+    my ($m, @want) = @_;
+    return scalar(@$m) . ' answers of ' . scalar(@want) unless @$m == @want;
+    for my $i (1 .. @want) {
+        my ($id, $fl, $qd, $an) = unpack 'n4', $m->[$i - 1];
+        return "answer $i: id $id, RCODE " . ($fl & 15) . ", $an records" unless $id == $i && ($fl & 15) == $want[$i - 1][0] && $an == $want[$i - 1][1];
+    }
+    return '';
+}
+# 7. a worker takes 16 messages of a connection in one turn.  K small questions before the big ones: for one K the answer that the client does not take is the 16th
+my ($bad, @k) = ('');
+my ($small, $big) = (['ns1.example.test', 1], ['big.example.test', 16]);
+push @k, mixed_client(($small) x $_, ($big) x 20, ($small) x 5) for 0 .. 15;
+readable($_, 5) or die "no answer begins" for @k;
+for my $k (0 .. 15) {
+    ($m, $end) = read_all($k[$k], $k + 25);
+    $why = in_order($m, ([0, 1]) x $k, ([0, 200]) x 20, ([0, 1]) x 5);
+    $bad ||= "$k small questions before: $why, $end" if $why ne '' || $end ne 'full';
+}
+check($bad eq '', 'more than 16 questions in one write, the wait at the 16th answer or another: all are answered in order', $bad);
+close $_ for @k;
+sub clients { my ($n) = `$ctl status 2>&1` =~ /^tcp clients: (-?\d+) /m; return $n // die "no status"; }
+sub until_closed { my $t = time; my $c; while (($c = clients()) != 0 && time - $t < $_[0]) { sleep 0.02; } return $c == 0; }
+until_closed(8) or die "a connection is left over";
+@k = map { mixed_client(($small) x $_, ($big) x 20) } 0 .. 15;
+readable($_, 5) or die "no answer begins" for @k;
+check(until_closed(9), 'the same clients that never read: each is given up after tcp-idle-timeout (4 s)', clients() . ' connections are left after 9 s');
+close $_ for @k;
+# 8. a refused transfer whose answer the client does not take at once.  The connection is closed when that answer is out, so `tcp clients` of `karictl status` tells whether the server waits with it.  The answers before it
+#    (4 KB each, then 21 octets each, less than the one of the transfer, which has an OPT record with an EDE text) fill the buffers to the point where it just does not fit; the point is searched
+my ($mid, $tiny) = (['mid.example.test', 16], ['x', 1]);
+my $xfr = substr(query(0, 'example.test', 252), 2) . "\0" . pack('nnNn', 41, 1232, 0, 0);
+substr($xfr, 9, 1) = "\1";                             # ARCOUNT 1
+sub held {          # (the connection, does the server still have it after 0.5 s?)
+    until_closed(8) or die "a connection is left over";
+    my $s = mixed_client(($mid) x $_[0], ($tiny) x $_[1], $xfr);
+    return ($s, !until_closed(0.5));
+}
+my ($nm, $lo, $hi) = (0, 0, 250);                      # (250 tiny ones are more than one of 4 KB)
+$nm++ while $nm < 500 && !(held($nm + 1, 0))[1];
+while ($hi - $lo > 1) { my $try = int(($lo + $hi) / 2); if ((held($nm, $try))[1]) { $hi = $try; } else { $lo = $try; } }
+my $late = 0;
+$bad = '';
+for my $n ($lo, $hi, $hi + 1) {
+    my ($s, $h) = held($nm, $n);
+    $late++ if $h;
+    ($m, $end) = read_all($s, $nm + $n + 2);
+    $why = in_order($m, ([0, 16]) x $nm, ([5, 0]) x $n, [5, 0]);
+    $bad ||= "$nm and $n answers before it: $why, $end" if $why ne '' || $end ne 'eof';
+    close $s;
+}
+check($bad eq '' && $late, "a refused transfer whose answer is not taken at once (after $nm answers of 4 KB and $hi tiny ones): the late reader has it, then the stream ends", $bad || 'the server never had to wait');
 exit($fails ? 1 : 0);
 EOF
 echo "=== TCP clients that do not read their answers ==="
-perl "$W/t.pl" "$P1" "$P2"
+perl "$W/t.pl" "$P1" "$P2" "$KARICTL -s $W/p1.sock -f $W/ctl.cf"
 RC=$?
 "$DAG" @127.0.0.1 -p "$P1" ns1.example.test A +short +nohexdump +tcp +time=2 +tries=3 | grep -q 192.0.2.1 && echo "  PASS: the server serves TCP" || { echo "  FAIL: no TCP answer at the end"; RC=1; }
 i=0; n=""
