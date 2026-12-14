@@ -199,7 +199,8 @@ For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `co
   added by a small file of its own: the next item but one). The SQL files changed,
   so apply them again as the owner of the PowerDNS tables (they only create what is missing and replace functions;
   #187):
-  - PostgreSQL: `db/karidns_ext.pgsql.sql`, then `db/karidns_api_role.pgsql.sql`, and the role scripts you use
+  - PostgreSQL: `db/karidns_ext.pgsql.sql`, then `db/karidns_loader_role.pgsql.sql` for the role of the server's loader (it has no rights on a `karidns_*` table
+    that the first file has just made; `karicheck db` says what is missing), `db/karidns_api_role.pgsql.sql`, and the role scripts you use
     (`db/karidns_writer_role.pgsql.sql`, `db/karidns_signer_role.pgsql.sql`, `db/karidns_check_role.pgsql.sql`):
     they add the table `karidns_auth.preferences`, the function `karidns_auth.group_tokens()`, an ordered
     `karidns_changes` write, and on PostgreSQL 17+ the `MAINTAIN` privilege on `records` for the writer, signer and
