@@ -16,6 +16,11 @@ ones the pull request bodies report; the host, load and method are in the pull r
 - **Zone transfers out of an expired secondary follow the query rule** (review of 2026-12-11, R2-1): a downstream secondary that
   transferred from an expired KariDNS secondary with `serve-stale no` (or past `secondary-stale-max`) now gets SERVFAIL + EDE 24 instead
   of the expired zone, as its queries did; with `serve-stale yes` (the default) and no `secondary-stale-max` nothing changes.
+- **A database zone wins over a catalog member of its name** (#TBD): a member of a catalog zone took the name of a zone of the server's own database
+  (the producer of the catalog could replace any of them). The member is not made now, with a WARNING that names the zone and the catalog, as for a
+  zone of `karidns.conf`; a database zone that arrives later takes the name from the member without a gap, and when it is deleted the member is made
+  without a command. Database zones that a catalog member hid until now are served after the upgrade: look for `hidden by catalog members` in
+  `karictl dbstatus` before it (docs/UPGRADING.md section 3).
 - **WebAdmin API: what a script may notice** (#463):
   - `POST /principals/{id}/credentials` with `reset-totp`, and `PUT` / `DELETE /principals/{id}/oidc` when they change or remove a link, revoke the API tokens of that user.
   - `GET .../rrsets`: a page holds at most 10,000 records, so it can have fewer RRsets than `limit`: follow `next_cursor` until it is `null`. An RRset of more records has its

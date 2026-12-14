@@ -8751,6 +8751,7 @@ void *control_thread_func(void *arg) {
          * 専用のスレッド zone_glue_thread_start() が行う: karictl に答える制御スレッドは待たされない) */
         zone_retire_process(false);
         dbreg_sold_reap();
+        catalog_recheck_tick();         /* a database zone left: the catalog member of its name is made */
         zone_prev_expire(now);          /* karictl rollback: the previous versions whose rollback-window is over */
         config_standby_reap(false);
         plug_backend_timer();           /* 0.6.2: freed plugin objects (and their STOPs), STARTs to ask again, owed KILLs */

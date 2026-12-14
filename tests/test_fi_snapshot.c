@@ -437,9 +437,8 @@ static void test_fi_directory_delta(void) {
 }
 
 /* ---------------------------------------------------------------------------
- * A queued DB zone whose name an element of the index has when the delta is planned: the zone was committed and waits for the delta, and a change of a catalog
- * makes a member of the same name meanwhile (the change of the catalog hides only the DB zones that are in the index).  The member wins (D17-1), and the registry's
- * zone is hidden by it.  Under out-of-memory the plan that hides it changes nothing until it is carried out.
+ * A DB zone and a catalog that lists its name (D17-1: the DB zone wins).  Order 0: the zone was committed and waits for the delta when the catalog comes: no member is made.  Order 1: the member is
+ * there when the zone is committed: the delta gives the name to the zone.  Under out-of-memory the plan changes nothing until it is carried out, and the zone is served in the end.
  * ------------------------------------------------------------------------- */
 static zone_db_entry_t *gc_mk(const char *name);
 
@@ -459,8 +458,9 @@ static void test_fi_delta_hide(void) {
     if (parse_named_conf(conf, cfg) != 0) { fprintf(stderr, "config rejected:\n%s", conf); abort(); }
     atomic_store_explicit(&g_config_db.active, cfg, memory_order_release);
 
-    unsigned runs = 0, hidden = 0;
+    unsigned runs = 0, shown = 0;
     uint8_t dg[32] = { 1 };
+    for (int order = 0; order < 2; order++)
     FI_SWEEP({
         fi_pause();
         dbreg_reset();
@@ -470,15 +470,16 @@ static void test_fi_delta_hide(void) {
         cat_run(cfg, true, true);
         (void)snapshot_apply_db_delta();
         zone_db_entry_t *e = gc_mk("d1.test.");
+        snprintf(b, sizeof(b), cat[1], g_serial++);
+        cwrite("cat1.zone", b);
+        if (order == 1) cat_run(cfg, true, true);
         fi_resume();
         bool committed = dbreg_commit("default", "d1.test.", e, true, 300, 1, dg, NULL) == 0;
         fi_pause();
         if (!committed) free_zone_db_entry(e);
-        snprintf(b, sizeof(b), cat[1], g_serial++);
-        cwrite("cat1.zone", b);
-        cat_run(cfg, true, true);                            /* (the member is in the index now, the DB zone still waits) */
+        if (order == 0) cat_run(cfg, true, true);            /* (the DB zone still waits for the delta) */
         dbreg_info_t inf;
-        if (committed) assert(dbreg_pending_count() > 0 && dbreg_find_info("default", "d1.test.", &inf, 1) == 1 && !inf.shadowed);
+        if (committed) assert(dbreg_pending_count() > 0 && dbreg_find_info("default", "d1.test.", &inf, 1) == 1 && inf.shadowed == (order == 1));
         fi_resume();
         (void)fi_delta_checked();
         (void)fi_delta_checked();
@@ -486,12 +487,11 @@ static void test_fi_delta_hide(void) {
         fi_dir_check();
         if (committed && dbreg_pending_count() == 0) {
             assert(dbreg_find_info("default", "d1.test.", &inf, 1) == 1);
-            assert(inf.shadowed && inf.shadow_by == DBREG_SH_CATALOG);
+            assert(!inf.shadowed);
             zone_db_snapshot_t *cur = acquire_retained_zone_snapshot();
-            zone_db_entry_t *m = cur ? find_zone_in_view(&cur->views[0], "d1.test.") : NULL;
-            assert(m && m != e && m->is_catalog_member);     /* the member is served, not the DB zone */
+            assert(cur && find_zone_in_view(&cur->views[0], "d1.test.") == e);     /* the DB zone is served, not the member */
             release_zone_snapshot(cur);
-            hidden++;
+            shown++;
         }
         gc_snapshot_wait_idle();
         zone_retire_process(true);
@@ -502,8 +502,8 @@ static void test_fi_delta_hide(void) {
     dbreg_reset();
     atomic_store_explicit(&g_config_db.active, NULL, memory_order_release);
     tmpdir_remove(g_cdir);
-    printf("  -> DB zone hidden by a catalog member found at the delta, under OOM: %u runs, hidden in %u\n", runs, hidden);
-    assert(hidden > 0);
+    printf("  -> DB zone and a catalog that lists its name, under OOM: %u runs, the zone served in %u\n", runs, shown);
+    assert(shown > 1);
 }
 
 /* ---------------------------------------------------------------------------

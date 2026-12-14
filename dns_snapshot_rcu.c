@@ -155,8 +155,9 @@ static zdir_elem_t zdir_tomb_obj;
 #define ZDIR_F_APPLY_(m, ...) m(__VA_ARGS__)
 _Static_assert(ZDIR_F_APPLY_(ZDIR_F_SUM_, ZDIR_F_LIST_) == ZDIR_F_APPLY_(ZDIR_F_OR_, ZDIR_F_LIST_) && ZDIR_F_APPLY_(ZDIR_F_OR_, ZDIR_F_LIST_) <= 0xFFFFu,
                "two ZDIR_F_* flags share a bit, or one does not fit in zdir_elem_t.flags");
-/* an element that leaves the index goes to the garbage when only the index and the old snapshots know it: a directory-owned one, or a registry one that left the registry */
-static inline bool zdir_goes_to_garbage(const zdir_elem_t *e) { return (e->kind & ZDIR_K_OWNED) || (e->flags & ZDIR_F_DELETED); }
+/* an element that leaves the index goes to the garbage when only the index and the old snapshots know it: a directory-owned one.  (A registry one that left the registry is in rv->removes, which puts it there
+ * with the next delta: a catalog change that gives its name to a member before that must not, the queue would hold freed memory) */
+static inline bool zdir_goes_to_garbage(const zdir_elem_t *e) { return (e->kind & ZDIR_K_OWNED) != 0; }
 #define ZDIR_MIN_CAP 64u
 
 static zdir_tab_t *zdir_tab_new(size_t cap) {
@@ -3815,10 +3816,19 @@ static zdir_t *dbreg_active_dir_locked(const char *view) {
     return vs ? vs->dir : NULL;
 }
 
-/* D17-1: a catalog member with the name of a DB zone wins over it on every path */
+/* D17-1: a catalog member has the name of a DB zone.  The DB zone wins: the commit marks it hidden, and the next delta takes the member out and shows the zone (dbreg_member_yields_locked()) */
 static bool dbreg_catalog_member_locked(const char *view, const char *name) {
     zone_db_entry_t *e = zdir_entry(zdir_lookup(dbreg_active_dir_locked(view), name));
     return e && e->is_catalog_member;
+}
+
+/* D17-1 (the lock is held): a DB zone was registered behind a catalog member of its name: the next delta looks for such members (tick_full) and gives the name to the zone.  The member list of the
+ * catalog keeps the member; the catalog is processed again when a DB zone leaves (g_catalog_skipped) */
+static void dbreg_member_yields_locked(dbreg_view_t *rv) {
+    atomic_fetch_add(&g_catalog_skipped, 1);
+    if (rv->tick_full) return;
+    rv->tick_full = true;
+    atomic_fetch_add_explicit(&g_dbreg_pending, 1, memory_order_relaxed);
 }
 
 /* does the version that the entry serves have ALIAS records?  (0.7 B2: the scan of the alias thread is asked for when such an entry comes or goes) */
@@ -4564,7 +4574,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
         if (has_prev) rec_told_drop_locked(prev.zid);
         pthread_mutex_unlock(&g_zone_db_rebuild_lock);
         free_zone_db_entry(entry);                                /* never reachable: its version leaves the resident total */
-        if (shadowed) *shadowed = sh;
+        if (shadowed) *shadowed = sh_cfg;
         return 0;
     }
     /* The attach table's room is made before anything is changed.  After the entry is stored in the element and the old one retired, a failure here would send the caller to free the entry that the element
@@ -4626,6 +4636,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
         else if (!sh) rec_told_set_locked(prev.zid, h, prev.serial, serial);
     }
     if (z->flags & ZDIR_F_EVICT_NEXT) cache_note_next(z);
+    if (sh_cat) dbreg_member_yields_locked(rv);
     if (offered && offered->bg) mark_loaded_locked(z, true);          /* (nobody waits for this zone: it goes first when memory-limit needs room) */
     err_sink = dbreg_err_forget(rv->name, z->name);
     err_zid = (z->kind & ZDIR_K_STORED) ? z->zid : ZREF_NOZID;
@@ -4636,7 +4647,7 @@ out:
         if (dz && (dz->kind & ZDIR_K_STORED) && !zdir_entry(dz) && atomic_load_explicit(&dz->state, memory_order_relaxed) == ZDIR_ST_LOADING) store_elem_drop_locked(rv, dz);
     }
     if (locked) {                                                    /* (the caller releases the lock, after the hook of the staged element: att_unlock()) */
-        if (shadowed) *shadowed = sh;
+        if (shadowed) *shadowed = sh_cfg;
         post->err_sink = err_sink;
         post->err_zid = err_zid;
         post->peak = created && atomic_load_explicit(&g_cache_limit, memory_order_relaxed);
@@ -4647,7 +4658,7 @@ out:
         syslog(LOG_ERR, "[Store] zone '%s' (view '%s'): the store could not take the new version (%s); it is served from memory and kept there",
                name, view, strerror(pin_fail_err < 0 ? -pin_fail_err : pin_fail_err));
     if (err_sink) dbreg_err_sink_clear(err_zid);
-    if (shadowed) *shadowed = sh;
+    if (shadowed) *shadowed = sh_cfg;                                 /* (behind a catalog member it is hidden until the next delta only) */
     if (created && atomic_load_explicit(&g_cache_limit, memory_order_relaxed)) cache_peak_note();
     return rc;
 }
@@ -4919,6 +4930,7 @@ retry_store:
         cache_note_next(z);
         atomic_fetch_add_explicit(&g_cache_marked, 1, memory_order_relaxed);
     }
+    if (sh_cat) dbreg_member_yields_locked(rv);
     err_sink = dbreg_err_forget(rv->name, z->name);                 /* (the file ring of the sink is written after the lock, as in dbreg_commit_store()) */
     err_zid = (z->kind & ZDIR_K_STORED) ? z->zid : 0xFFFFFFFFu;
     rc = 0;
@@ -4927,7 +4939,7 @@ out:
     if (err_sink) dbreg_err_sink_clear(err_zid);
     free(gent);
     if (gone_sec) dbreg_db_secondary_gone();
-    if (shadowed) *shadowed = sh;
+    if (shadowed) *shadowed = sh_cfg;
     if (created && atomic_load_explicit(&g_cache_limit, memory_order_relaxed)) cache_peak_note();
     return rc;
 }
@@ -5043,10 +5055,10 @@ int dbreg_commit_store_only(const char *view, const char *name, const zone_image
         pthread_mutex_lock(&g_zone_db_rebuild_lock);
         dbreg_view_t *rv = dbreg_view_get(view, false);
         dbreg_zone_t *z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
-        const bool resident = z && zdir_entry(z) != NULL;
+        const bool resident = z && zdir_entry(z) != NULL, member = !resident && dbreg_catalog_member_locked(view, name);
         if (zid != ZREF_NOZID) rec_told_drop_locked(zid);
         pthread_mutex_unlock(&g_zone_db_rebuild_lock);
-        if (resident) return DBREG_STORE_ENTRY;       /* (an attach or a fetch made the zone resident from the older record while the image was written) */
+        if (resident || member) return DBREG_STORE_ENTRY;       /* (an attach or a fetch made the zone resident from the older record while the image was written; or a member came that has to go) */
     }
     if (dbreg_err_forget(view, name)) dbreg_err_sink_clear(zid);
     return DBREG_STORE_ONLY;
@@ -5135,6 +5147,7 @@ int dbreg_commit_cold(const char *view, const char *name, int64_t source_id, uin
         atomic_store_explicit(&z->state, ZDIR_ST_ABSENT, memory_order_release);
         atomic_fetch_add_explicit(&g_cache_cold, 1, memory_order_relaxed);
     }
+    if (sh_cat) dbreg_member_yields_locked(rv);
     err_sink = dbreg_err_forget(rv->name, z->name);
     err_zid = (z->kind & ZDIR_K_STORED) ? z->zid : ZREF_NOZID;
     rc = 0;
@@ -5144,19 +5157,7 @@ out:
     return rc;
 }
 
-/* D17-1 helpers for the catalog delta (the lock is held): the DB zone of this name is now hidden by a catalog member / is
- * hidden by one and is a candidate to come back */
-static void dbreg_hide_by_catalog_locked(const char *view, const char *name) {
-    dbreg_view_t *rv = dbreg_view_get(view, false);
-    dbreg_zone_t *z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
-    if (z && dbreg_zone_known(z) && !z->shadowed) {
-        z->shadowed = true;
-        z->shadow_by = DBREG_SH_CATALOG;
-        pin_charge_set_locked(z, zdir_entry(z));
-        syslog(LOG_WARNING, "[DB] zone %s from the DB is hidden by a catalog member of the same name (view '%s')", z->name, view);
-    }
-}
-
+/* D17-1 (the lock is held): the DB zone of this name is hidden by a catalog member, until the next delta shows it */
 static dbreg_zone_t *dbreg_catalog_hidden_zone_locked(const char *view, const char *name) {
     dbreg_view_t *rv = dbreg_view_get(view, false);
     dbreg_zone_t *z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
@@ -5287,6 +5288,24 @@ static int rec_get_locked(const dbdir_ops_t *ops, const char *view, const char *
 static void rec_busy_pause(void) {
     struct timespec ts = { 0, 100000 };
     nanosleep(&ts, NULL);
+}
+
+/* D17-1: does the database have a zone of this name in this view?  DBREG_OWN_READY: with a version to answer with (in memory, or stored, or read at the next query: cold), or a secondary, which makes its
+ * first transfer only when it is shown; DBREG_OWN_KNOWN: without one (its body is not read yet, or was refused).  locked: the caller holds the registry lock, and nothing here sleeps (a cell of
+ * the store that is being written: KNOWN, and the catalogs are looked at again). */
+int dbreg_own_zone(const char *view, const char *name, bool locked) {
+    if (!locked) pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    const dbreg_view_t *rv = dbreg_view_get(view, false);
+    const dbreg_zone_t *z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
+    int own = !z ? DBREG_OWN_NONE : zdir_entry(z) || (!(z->kind & ZDIR_K_STORED) && dbreg_zone_known(z)) ? DBREG_OWN_READY : DBREG_OWN_KNOWN;
+    if (!locked) pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    const dbdir_ops_t *ops = dbdir();
+    if (own == DBREG_OWN_READY || !ops) return own;
+    dbdir_rec_t r;                                                  /* (a zone of the store that is not in memory has no element) */
+    const int gr = locked ? rec_get_locked(ops, view, name, &r) : ops->rec_get(view, name, &r) ? 1 : 0;
+    if (gr < 0) atomic_store_explicit(&g_catalog_recheck, true, memory_order_release);
+    if (gr > 0 && r.state == 2 /* STORE_STATE_STORED */ && !(r.flags & STORE_F_NONSTORE)) return DBREG_OWN_READY;
+    return gr != 0 ? DBREG_OWN_KNOWN : own;
 }
 
 /* 0.7 store S2 (L3), one section of the registry lock for the whole attach: the zone's element is made (LOADING, from the store's record that the caller read before the lock) and the
@@ -7177,6 +7196,7 @@ int dbreg_delete(const char *view, const char *name, int64_t source_id) {
     if (rv && rc == 1) sold_drop_name_locked(rv, name);              /* (round 3 review, Low 1: the old element of the store that waited for the delta, or for the queries from before it, goes with its zone) */
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     if (rc == 1 && gone_sec) dbreg_db_secondary_gone();
+    if (rc == 1 && atomic_load(&g_catalog_skipped) != 0) atomic_store_explicit(&g_catalog_recheck, true, memory_order_release);      /* D17-1: a catalog may list the name: its member is made now (catalog_recheck_tick()) */
     return rc;
 }
 
@@ -7242,7 +7262,7 @@ static void dbreg_pending_drop_gone_locked(const server_config_t *cfg) {
  * next version or the next reconfiguration, said in the log.  The lock is held. */
 static void store_unhide_locked(dbreg_view_t *rv, dbreg_zone_t *z) {
     const dbdir_ops_t *ops = dbdir();
-    if (!ops || ops->attach_get(z->zid) == z) return;           /* (a catalog member that hid it did not take it out: dbreg_hide_by_catalog_locked()) */
+    if (!ops || ops->attach_get(z->zid) == z) return;
     if (ops->attach_reserve(1) && ops->attach_put(z)) return;
     char nm[DNS_NAME_TEXT_SIZE];                                 /* (round 3 review, B1: the detach can free z at once when no retire node can be made, so the log reads a copy) */
     snprintf(nm, sizeof nm, "%s", z->name);
@@ -7258,12 +7278,9 @@ static void store_unhide_locked(dbreg_view_t *rv, dbreg_zone_t *z) {
 }
 
 /* The registry's elements of one view that the new configuration does not hide (beta design 4.5); the lock is held.
- * vc: the view of the new configuration, old_view: the same view of the snapshot being replaced (a catalog member of
- * the same name hides a DB zone too).  *out: a malloc'ed array of the elements.  Updates the
+ * vc: the view of the new configuration.  *out: a malloc'ed array of the elements.  Updates the
  * shadowed flags and logs the changes.  (size_t)-1: out of memory. */
-static size_t dbreg_collect_view_locked(const view_config_t *vc, view_snapshot_t *old_view, const catalog_member_id_t *vm,
-                                        int vm_count, const int *vm_ht, const int *vm_chain, size_t vm_hsize,
-                                        zdir_elem_t ***out) {
+static size_t dbreg_collect_view_locked(const view_config_t *vc, zdir_elem_t ***out) {
     *out = NULL;
     dbreg_view_t *rv = vc->name ? dbreg_view_get(vc->name, false) : NULL;
     if (!rv || rv->count == 0) return 0;
@@ -7276,26 +7293,16 @@ static size_t dbreg_collect_view_locked(const view_config_t *vc, view_snapshot_t
             next = z->next;                                              /* (round 3 review, L2: store_unhide_locked() below can retire z, and free it at once when no retire node can be made) */
             if (!dbreg_zone_known(z)) continue;
             burst_yield(&by);
-            bool by_cfg = view_cfg_has(vc, z->name);
-            bool by_cat = false;
-            if (!by_cfg && old_view) {
-                zdir_elem_t *oel = zdir_find_exact(old_view, z->name);
-                zone_db_entry_t *o = oel != z ? zdir_entry(oel) : NULL;
-                /* a catalog member hides it only if the rebuild keeps that member (it is still valid) */
-                by_cat = o && o->is_catalog_member &&
-                         catalog_member_index(vm, vm_count, vm_ht, vm_chain, vm_hsize, o->domain, zone_entry_catalog_uid(o)) >= 0;
-            }
-            bool sh = by_cfg || by_cat;
+            const bool sh = view_cfg_has(vc, z->name);                  /* (D17-1: a catalog member does not hide it: the rebuild does not keep that member) */
             if (sh && !z->shadowed)
-                syslog(LOG_WARNING, "[DB] zone %s from the DB is shadowed by the %s (view '%s')", z->name,
-                       by_cfg ? "zone in karidns.conf" : "catalog member of the same name", vc->name);
+                syslog(LOG_WARNING, "[DB] zone %s from the DB is shadowed by the zone in karidns.conf (view '%s')", z->name, vc->name);
             else if (!sh && z->shadowed)
                 syslog(LOG_NOTICE, "[DB] zone %s (view '%s') is served from the DB again: the %s is gone", z->name, vc->name,
                        z->shadow_by == DBREG_SH_CATALOG ? "catalog member" : "zone in karidns.conf");
             const bool unhide = !sh && z->shadowed, turned = sh != z->shadowed;
             z->shadowed = sh;
             if (turned) pin_charge_set_locked(z, zdir_entry(z));
-            z->shadow_by = by_cfg ? DBREG_SH_CONFIG : by_cat ? DBREG_SH_CATALOG : DBREG_SH_NONE;
+            z->shadow_by = sh ? DBREG_SH_CONFIG : DBREG_SH_NONE;
             if (unhide && (z->kind & ZDIR_K_STORED) && zdir_entry(z)) {
                 store_unhide_locked(rv, z);                              /* (B1: z may be freed now; a zone of the store never enters the list) */
                 continue;
@@ -7386,6 +7393,7 @@ typedef struct {
     struct dplan_hide { zdir_elem_t *z; uint8_t by; } *hide;   /* registry elements that an element already in the index hides (D17-1, D-PRIO) */
     size_t nhide, caphide;
     const char *vname;                  /* the view (for the log) */
+    bool member_left;                   /* a catalog member leaves the index: the GC of its stored copy is asked for */
     bool alias_touch;                   /* set by dplan_apply(): an element that carries ALIAS records goes in or out of the index (0.7 B2) */
 } dplan_t;
 
@@ -7494,7 +7502,7 @@ static bool dplan_push(zdir_elem_t ***a, size_t *n, size_t *cap, zdir_elem_t *e)
 }
 
 /* The consumers of the catalog zones that leave (their entries have members): the members they created leave with them, and the DB
- * zone that a member hid comes back (unless the name is taken meanwhile).  false: out of memory. */
+ * zone that a member hid comes back (unless the name is taken meanwhile).  A member that hides a DB zone leaves in any case (D17-1).  false: out of memory. */
 static bool dplan_drop_members(dplan_t *p, const char *vname, zone_db_entry_t *const *gone, size_t ngone) {
     zdir_iter_t it = { atomic_load_explicit(&p->dir->tab, memory_order_relaxed), 0 };
     burst_yield_t by = BURST_YIELD_INIT;
@@ -7505,11 +7513,13 @@ static bool dplan_drop_members(dplan_t *p, const char *vname, zone_db_entry_t *c
         bool owned = false;
         for (size_t j = 0; j < ngone && !owned; j++)
             owned = strcasecmp(zone_entry_catalog_owner(en), gone[j]->domain) == 0;
-        if (!owned) continue;
-        syslog(LOG_INFO, "[Catalog] Removed member '%s': its catalog zone '%s' left the database", en->domain, zone_entry_catalog_owner(en));
-        if (!dplan_push(&p->rem, &p->nrem, &p->caprem, e)) return false;
         /* D17-1: a DB zone of this name that the member hid comes back (unless the name is taken meanwhile) */
         dbreg_zone_t *hz = dbreg_catalog_hidden_zone_locked(vname, en->domain);
+        if (!owned && !hz) continue;
+        if (owned) syslog(LOG_INFO, "[Catalog] Removed member '%s': its catalog zone '%s' left the database", en->domain, zone_entry_catalog_owner(en));
+        else syslog(LOG_WARNING, "[Catalog] member '%s' of catalog zone '%s' (view '%s') is removed: the database of this server has a zone of this name", en->domain, zone_entry_catalog_owner(en), vname);
+        if (!dplan_push(&p->rem, &p->nrem, &p->caprem, e)) return false;
+        p->member_left = true;
         if (hz && hz != e) {
             /* (round 3: a zone of the store is never put in the index of the heap directory: it was reachable there after its delete retired it; it goes back into the attach table) */
             if ((hz->kind & ZDIR_K_STORED) ? (p->nst_unhide++, !dplan_push(&p->unhide, &p->nunhide, &p->capunhide, hz))
@@ -7547,7 +7557,7 @@ static bool dplan_db(dplan_t *p, dbreg_view_t *rv, const char *vname) {
     }
     /* B7b: a catalog consumer that leaves (its row was deleted or it became another kind of zone) takes the member zones it
      * created with it, as a configured catalog zone's members go at the next reconfiguration */
-    if (ok && p->ngone > 0) ok = dplan_drop_members(p, vname, gone, p->ngone);
+    if (ok && (p->ngone > 0 || rv->tick_full)) ok = dplan_drop_members(p, vname, gone, p->ngone);
     if (ok && p->nrem > 1) qsort(p->rem, p->nrem, sizeof(*p->rem), cmp_ptr);
     /* additions that are still wanted and not in the index yet */
     for (size_t i = 0; ok && i < rv->n_adds; i++) {
@@ -7557,7 +7567,7 @@ static bool dplan_db(dplan_t *p, dbreg_view_t *rv, const char *vname) {
         if (ex == a) continue;
         if (ex && !(p->nrem && ptr_in_sorted(p->rem, p->nrem, ex))) {
             zone_db_entry_t *xe = zdir_entry(ex);
-            bool cat = xe && xe->is_catalog_member;          /* D17-1: the catalog member that is there wins.  (A zone of karidns.conf would too, D-PRIO; no way to one is known: the rebuild that puts it into the index marks the registry's zones and drops the queue, and a commit after it looks at that index) */
+            bool cat = xe && xe->is_catalog_member;          /* (No way to either is known: no member is made over a registered DB zone (D17-1), and the rebuild that puts a zone of karidns.conf into the index marks the registry's zones and drops the queue, and a commit after it looks at that index) */
             ok = dplan_hide_push(p, a, cat ? DBREG_SH_CATALOG : DBREG_SH_CONFIG);
             continue;
         }
@@ -7603,7 +7613,7 @@ int snapshot_apply_db_delta(void) {
     }
     /* nothing can fail from here on */
     int changes = 0;
-    bool alias_touch = false;
+    bool alias_touch = false, member_left = false;
     for (size_t v = 0; v < old_snap->view_count; v++) {
         dplan_t *p = &plans[v];
         if (!p->dir) continue;
@@ -7616,6 +7626,7 @@ int snapshot_apply_db_delta(void) {
         changes += (int)(p->nrem + p->nadd + p->repl_changes);
         dplan_apply(p);
         alias_touch = alias_touch || p->alias_touch;
+        member_left = member_left || p->member_left;
         dplan_free(p);
     }
     free(plans);
@@ -7628,6 +7639,7 @@ int snapshot_apply_db_delta(void) {
     /* 0.7 B2: a zone with ALIAS records came into the index or left it, and the snapshot that says so is published: the alias thread looks again.  A delta of
      * zones without ALIAS (a warm-up of a million database zones) asks for no scan. */
     if (alias_touch) alias_notify();
+    if (member_left) dbreg_db_secondary_gone();
 
     gc_start_pending();
     return changes;
@@ -8430,11 +8442,11 @@ static bool zdir_tick_init(zdir_t *d) {
 
 /* ---- the changes a catalog delta makes besides the directory: recorded while the delta is planned, put in force when nothing can fail any
  * more (an out-of-memory in the plan leaves the DB registry, the members' owners and groups and the CoO intentions as they were) ---- */
-enum { CAT_OP_HIDE, CAT_OP_GROUPS, CAT_OP_BOOKKEEP, CAT_OP_OWNER };
+enum { CAT_OP_GROUPS, CAT_OP_BOOKKEEP, CAT_OP_OWNER };
 typedef struct {
     int kind;
-    zone_db_entry_t *entry;     /* HIDE: unused; GROUPS, OWNER: the member's entry; BOOKKEEP: the entry of the catalog the member leaves */
-    catalog_member_id_t m;      /* HIDE: m.domain; GROUPS: the member with its new groups (the strings stay with the member list); BOOKKEEP: m.unique_id, m.domain */
+    zone_db_entry_t *entry;     /* GROUPS, OWNER: the member's entry; BOOKKEEP: the entry of the catalog the member leaves */
+    catalog_member_id_t m;      /* GROUPS: the member with its new groups (the strings stay with the member list); BOOKKEEP: m.unique_id, m.domain */
     char *owner;                /* OWNER: the new owning catalog (malloc, taken over when applied) */
     bool log;                   /* GROUPS: say so in the log (a change of the groups alone) */
 } cat_op_t;
@@ -8468,13 +8480,10 @@ static void cat_ops_free(cat_ops_t *o) {
     memset(o, 0, sizeof(*o));
 }
 
-static void cat_ops_apply(cat_ops_t *o, const char *view_name) {
+static void cat_ops_apply(cat_ops_t *o) {
     for (size_t i = 0; i < o->n; i++) {
         cat_op_t *op = &o->v[i];
         switch (op->kind) {
-        case CAT_OP_HIDE:
-            dbreg_hide_by_catalog_locked(view_name, op->m.domain);
-            break;
         case CAT_OP_GROUPS:
             catalog_entry_set_groups(op->entry, &op->m);
             if (op->log)
@@ -8697,7 +8706,7 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
                 if (entry && view_owns_elem(oel) && entry->is_catalog_member &&
                     catalog_member_index(valid_members, valid_member_count, vm_ht, vm_chain, vm_hsize,
                                          entry->domain, zone_entry_catalog_uid(entry)) >= 0 &&
-                    !view_cfg_has(v, entry->domain)) {
+                    !view_cfg_has(v, entry->domain) && !dbreg_catalog_hidden_zone_locked(v->name ? v->name : "", entry->domain)) {      /* (D17-1: the DB zone of the name takes its place, below) */
                     if (!dplan_push(&member_els, &dynamic_count, &member_cap, oel)) {
                         member_oom = true;
                         break;
@@ -8707,7 +8716,7 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
 
             /* DB zones (beta design 4.5): the registry's elements of this view that no configured zone hides */
             zdir_elem_t **db_list = NULL;
-            size_t db_n = member_oom ? (size_t)-1 : dbreg_collect_view_locked(v, old_view, valid_members, valid_member_count, vm_ht, vm_chain, vm_hsize, &db_list);
+            size_t db_n = member_oom ? (size_t)-1 : dbreg_collect_view_locked(v, &db_list);
             if (db_n == (size_t)-1 || !zdir_reserve(vs->dir, static_count + dynamic_count + db_n)) {
                 free(db_list);
                 free(member_els);
@@ -8863,11 +8872,13 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
             int cur_idx = catalog_member_index(zone_xr(catalog_entry_to_update)->catalog_members, cur_count,
                                                cur_hash_table, cur_chain_next, cur_hash_size,
                                                new_desired_members[i].domain, new_desired_members[i].unique_id);
-            bool found = cur_idx >= 0;
+            zdir_elem_t *tel = target_view && target_view->dir ? zdir_lookup(target_view->dir, new_desired_members[i].domain) : NULL;
+            zone_db_entry_t *existing = zdir_entry(tel);
+            /* (D17-1: a member that gave its name to a DB zone is still in the list of the catalog, but is not there) */
+            bool found = cur_idx >= 0 && (!target_view || (tel && (!existing || existing->source != ZONE_SRC_DB)));
             if (found && target_view &&
                 !catalog_groups_equal(&new_desired_members[i], &zone_xr(catalog_entry_to_update)->catalog_members[cur_idx])) {
                 /* R-28: group だけの変更はメンバーの削除と追加にしない (RFC 9432 §4.3.2, §5.4) */
-                zone_db_entry_t *existing = find_catalog_parent_in_snapshot(target_view, new_desired_members[i].domain);
                 if (existing && existing->is_catalog_member &&
                     strcasecmp(zone_entry_catalog_owner(existing), catalog_entry_to_update->domain) == 0) {
                     cat_op_t *op = cat_op_add(&cops, CAT_OP_GROUPS, existing);
@@ -8883,16 +8894,7 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
 
             if (!found) {
                 if (target_view) {
-                    zone_db_entry_t *existing = find_catalog_parent_in_snapshot(target_view, new_desired_members[i].domain);
-                    if (existing && existing->source == ZONE_SRC_DB) {
-                        /* D17-1: the catalog member wins on every path (a full reconfiguration does too, beta design 4.5).
-                         * The DB zone stays in the registry, hidden, and comes back when the member goes away. */
-                        syslog(LOG_WARNING, "[Catalog] Zone '%s' generated member '%s' which has the name of a zone from the database; "
-                               "the catalog member wins and the database zone is hidden",
-                               catalog_entry_to_update->domain, new_desired_members[i].domain);
-                        cat_op_t *op = cat_op_add(&cops, CAT_OP_HIDE, existing);
-                        if (op) snprintf(op->m.domain, sizeof(op->m.domain), "%s", new_desired_members[i].domain);
-                    } else if (existing && existing->is_catalog_member) {
+                    if (existing && existing->is_catalog_member) {
                         if (strcasecmp(zone_entry_catalog_owner(existing), catalog_entry_to_update->domain) != 0) {
                             bool valid_coo = false;
                             for (int p = 0; p < g_pending_coo_count; p++) {
@@ -8934,6 +8936,8 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
                                 member_accepted = false;
                             }
                         }
+                    } else if (catalog_member_blocked(catalog_entry_to_update->domain, catalog_view_name, new_desired_members[i].domain, true)) {
+                        member_accepted = false;      /* D17-1: the DB zone came after catalog_process_membership() looked */
                     }
                 }
             } else {
@@ -9144,7 +9148,7 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
         }
         /* nothing can fail from here on: the CoO intentions, the hidden DB zones, the owners and groups of the members */
         cat_coo_apply(catalog_entry_to_update->domain, coo_new, coo_new_n);
-        cat_ops_apply(&cops, catalog_view_name ? catalog_view_name : "");
+        cat_ops_apply(&cops);
         free(coo_new);
         cat_ops_free(&cops);
         if (cdir) {
