@@ -3515,11 +3515,12 @@ static void xfr_primary_copy_key(const server_config_t *active, const char *view
   p->tsig_secret_decoded_len = copy_len;
 }
 
-/* What the `server` statement that covers primary p (NULL: none) says about the requests to it (batch 5): its request-ixfr, request-expire,
+/* What the `server` statement that covers primary p (NULL: none) says about the requests to it (batch 5): its request-ixfr, ixfr-missing-record, request-expire,
  * transfers, edns, edns-udp-size, edns-version and request-nsid (BIND lib/dns/zone.c soa_query(), xfrin.c, zmgr_start_xfrin_ifquota()). */
 static void xfr_primary_apply_server(const server_stmt_t *srv, xfr_primary_t *p) {
   if (!srv) return;
   if (srv->xo.set & XO_B_REQUEST_IXFR) p->srv_request_ixfr = (srv->xo.bools & XO_B_REQUEST_IXFR) ? 1 : 2;
+  if (srv->xo.set & XO_B_IXFR_MISSING_AXFR) p->srv_ixfr_missing_axfr = (srv->xo.bools & XO_B_IXFR_MISSING_AXFR) ? 1 : 2;
   if (srv->xo.set & XO_B_REQUEST_EXPIRE) p->srv_request_expire = (srv->xo.bools & XO_B_REQUEST_EXPIRE) ? 1 : 2;
   if (srv->set & SV_TRANSFERS) {
     p->per_ns_set = true;

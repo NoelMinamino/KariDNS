@@ -230,6 +230,10 @@ typedef struct {
    * sequence, then the serial of the SOA that ended the previous (addition) sequence */
   uint32_t ixfr_expected_serial;
   bool ixfr_bad_sequence;   /* the IXFR did not start from our serial or the sequences did not chain: ask for an AXFR */
+  bool ixfr_missing_axfr;   /* ixfr-missing-record axfr: so does a deletion of a record that the zone does not have; false (ignore): it is counted and the rest is applied */
+  uint32_t ixfr_missing;    /* those deletions, and the first of them */
+  uint16_t ixfr_missing_type;
+  char ixfr_missing_name[DNS_NAME_TEXT_SIZE];
   /* I2: the limits of one inbound transfer (0 = none; xfr_attempt() sets them from the zone / options): the RRs of the
    * zone being built and the octets of the messages read (the unsigned messages kept for TSIG are among them) */
   uint64_t max_records;

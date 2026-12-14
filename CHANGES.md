@@ -1535,6 +1535,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **Dynamic Update: a CNAME, DNAME, SOA or WKS could replace the record of one group of clients** (#TBD): in a zone with tagged records (`$LOCATION`, `$ECS-SUBNET`, tinydns locations) the first record of
   the type was replaced, whoever it was for. A record of an update has no tag, so it replaces the one without a tag now and leaves the others; when there is none without a tag, a CNAME,
   DNAME or WKS is added, and a SOA replaces the first one as before.
+- **A large IXFR kept a secondary busy for a very long time** (#TBD): each deleted record was compared with every record of the zone. The record is looked up by its name now: 40,000 deletions in a
+  zone of 80,000 records take 0.1 s of CPU time instead of 22 s. The result is the same, also the order of the records.
+- **An IXFR that deletes a record the secondary does not have was applied without a word** (#TBD): the new option `ixfr-missing-record ignore|axfr;` (`options`, `view`, `zone`, `server`) says what happens.
+  `ignore`, the default, does what BIND 9.20 does: a WARNING, one for the transfer, and the rest is applied. `axfr`: a WARNING, and the whole zone is asked for at once.
 - Test-timing flakes fixed on the way (#189, #190, #207, #231, #232, #235 and the `tests:` pull requests) change no
   behaviour.
 

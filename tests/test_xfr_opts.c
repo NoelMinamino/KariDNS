@@ -89,6 +89,32 @@ static bool src_is(const xfr_eff_t *e, int slot, const char *ip) {
     return e->src[slot].set && memcmp(e->src[slot].addr, want, fam == AF_INET ? 4 : 16) == 0;
 }
 
+/* ixfr-missing-record ignore|axfr (KariDNS): written wherever request-ixfr is, the same inheritance (the server statement: test_server_stmt) */
+static void test_ixfr_missing_record(void) {
+    printf("[TEST] ixfr-missing-record...\n");
+    server_config_t c;
+    char err[2048];
+    CHECK(parse_cap("options { ixfr-missing-record axfr; };\n"
+                    "view \"v1\" { match-clients { 127.0.0.1; }; ixfr-missing-record Ignore;\n"
+                    "  zone \"z1.test\" { type slave; primaries { 192.0.2.99; }; };\n"
+                    "  zone \"z2.test\" { type slave; primaries { 192.0.2.99; }; ixfr-missing-record AXFR; }; };\n"
+                    "view \"v2\" { match-clients { any; }; zone \"z3.test\" { type slave; primaries { 192.0.2.99; }; };\n"
+                    "  zone \"z4.test\" { type slave; primaries { 192.0.2.99; }; ixfr-missing-record axfr; ixfr-missing-record ignore; }; };\n", &c, err, sizeof(err)));
+    xfr_eff_t e;
+    xfr_opts_effective(&c, find_zone(&c, "z1.test."), "v1", &e);
+    CHECK(!e.ixfr_missing_axfr);                                        /* the view's */
+    xfr_opts_effective(&c, find_zone(&c, "z2.test."), "v1", &e);
+    CHECK(e.ixfr_missing_axfr && e.request_ixfr);                       /* the zone's */
+    xfr_opts_effective(&c, find_zone(&c, "z3.test."), "v2", &e);
+    CHECK(e.ixfr_missing_axfr);                                         /* options' */
+    xfr_opts_effective(&c, find_zone(&c, "z4.test."), "v2", &e);
+    CHECK(!e.ixfr_missing_axfr);                                        /* the later statement of a zone */
+    free_server_config_fields(&c);
+    CHECK(fails_with("options { ixfr-missing-record yes; };", "invalid ixfr-missing-record value 'yes' (expected ignore or axfr)"));
+    CHECK(fails_with("zone \"a.test\" { ixfr-missing-record; };", "expected a value after"));
+    CHECK(fails_with("view \"v\" { ixfr-missing-record axfr };", "expected ';'"));
+}
+
 static void test_defaults(void) {
     printf("[TEST] defaults (bin/named/config.c)...\n");
     xfr_eff_t e;
@@ -96,7 +122,7 @@ static void test_defaults(void) {
     CHECK(e.min_refresh == 300 && e.max_refresh == 2419200 && e.min_retry == 500 && e.max_retry == 1209600);
     CHECK(e.xfer_time_in == 120 * 60 && e.xfer_idle_in == 60 * 60 && e.xfer_time_out == 120 * 60 && e.xfer_idle_out == 60 * 60);
     CHECK(e.notify_delay == 5);
-    CHECK(!e.notify_to_soa && e.try_tcp_refresh && e.request_ixfr && e.provide_ixfr && e.request_expire && !e.multi_master);
+    CHECK(!e.notify_to_soa && e.try_tcp_refresh && e.request_ixfr && e.provide_ixfr && e.request_expire && !e.multi_master && !e.ixfr_missing_axfr);
     for (int s = 0; s < XSRC_N; s++) CHECK(!e.src[s].set);
     CHECK(xfr_cfg_limit(NULL, XL_TRANSFERS_IN) == 10 && xfr_cfg_limit(NULL, XL_TRANSFERS_OUT) == 10 && xfr_cfg_limit(NULL, XL_TRANSFERS_PER_NS) == 2);
     CHECK(xfr_cfg_limit(NULL, XL_SERIAL_QUERY_RATE) == 20 && xfr_cfg_limit(NULL, XL_NOTIFY_RATE) == 20 && xfr_cfg_limit(NULL, XL_STARTUP_NOTIFY_RATE) == 20);
@@ -434,6 +460,7 @@ static void test_clone_keeps_options(void) {
 
 int main(void) {
     test_defaults();
+    test_ixfr_missing_record();
     test_inheritance();
     test_sources_legacy_zone_notify_source();
     test_list_sources();

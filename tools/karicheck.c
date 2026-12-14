@@ -1159,10 +1159,10 @@ static void kc_xfr_notes(const server_config_t *cfg) {
         xfr_opts_effective(cfg, z, zv->name, &e);
         if (zx->xo && pri) {
             const uint32_t sec_only = XO_MIN_REFRESH | XO_MAX_REFRESH | XO_MIN_RETRY | XO_MAX_RETRY | XO_XFER_TIME_IN | XO_XFER_IDLE_IN |
-                                      XO_B_MULTI_MASTER | XO_B_TRY_TCP_REFRESH | XO_B_REQUEST_IXFR | XO_B_REQUEST_EXPIRE;
+                                      XO_B_MULTI_MASTER | XO_B_TRY_TCP_REFRESH | XO_B_REQUEST_IXFR | XO_B_REQUEST_EXPIRE | XO_B_IXFR_MISSING_AXFR;
             if ((zx->xo->set & sec_only) || zx->xo->src[XSRC_XFER4].state || zx->xo->src[XSRC_XFER6].state)
                 dns_diag(DIAG_NOTE, DC_CONF_ZONE_SECONDARY_OPTIONS_ON_PRIMARY, NULL, 0, "Zone '%s': the refresh and inbound-transfer options (min/max-refresh-time, min/max-retry-time, max-transfer-*-in, "
-                                "multi-master, request-ixfr, request-expire, try-tcp-refresh, transfer-source) have no effect in a primary zone\n",
+                                "multi-master, request-ixfr, ixfr-missing-record, request-expire, try-tcp-refresh, transfer-source) have no effect in a primary zone\n",
                         z->domain);
         }
         if (sec) {

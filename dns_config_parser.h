@@ -214,6 +214,7 @@ typedef struct {
 #define XO_B_REQUEST_EXPIRE  (1u << 13)
 #define XO_B_MULTI_MASTER    (1u << 14)
 #define XO_LEGACY_NOTIFY6    (1u << 15)   /* the IPv6 notify source came from the KariDNS zone statement `notify-source <ipv6>`; notify-source-v6 replaces it */
+#define XO_B_IXFR_MISSING_AXFR (1u << 16) /* ixfr-missing-record axfr (KariDNS); the value ignore clears it in `bools` */
 
 /* bin/named/server.c MIN_/MAX_INITIAL_TIMEOUT, MIN_/MAX_IDLE_TIMEOUT, MAX_ADVERTISED_TIMEOUT, in units of 100 ms */
 #define TCP_INITIAL_MIN_UNITS    25u
@@ -253,6 +254,7 @@ typedef struct {
   uint32_t xfer_time_in, xfer_idle_in, xfer_time_out, xfer_idle_out;   /* seconds (minutes * 60) */
   uint32_t notify_delay;
   bool notify_to_soa, try_tcp_refresh, request_ixfr, provide_ixfr, request_expire, multi_master;
+  bool ixfr_missing_axfr;                       /* ixfr-missing-record axfr */
   struct { bool set; uint8_t addr[16]; } src[XSRC_N];  /* set == false: `*` or not written, the system chooses the source address */
   /* batch 5: the source addresses of the `server` statement of the peer (xfr_opts_effective_peer()), above the primaries / also-notify
    * list's `source` and above src[]: 0 = not written, 1 = an address, 2 = `*` (the system chooses) */

@@ -583,6 +583,53 @@ static int xfr_ext_reject(const char *domain, const char *what) {
   return -1;
 }
 
+/* IXFR: the records of the zone that is being changed, by name (the hash table and the chains that build_zone_index() makes again at the install), so that a
+ * deletion does not compare every record of the zone.  Made at the first deletion; an added record is entered as it comes.  The SOA RRs are not in it:
+ * parse_xfr_packet() replaces them itself, and a deletion sequence deletes none. */
+static int *ixfr_index_head(const zone_arena_t *a, const char *name) { return &a->hash_table[calc_fnv1a_str(name) & (a->hash_size - 1)]; }
+
+static void ixfr_index_add(zone_arena_t *a, size_t i) {
+  dns_record_t *r = &a->records[i];
+  if (!a->hash_table || r->type_code == 6) return;
+  int *head = ixfr_index_head(a, r->name);
+  r->next_record = *head;
+  *head = (int)i;
+}
+
+static bool ixfr_index_make(zone_arena_t *a) {
+  size_t size = 8;
+  while (size < a->count * 2) size *= 2;
+  int *tab = malloc(sizeof(int) * size);
+  if (!tab) return false;
+  free(a->hash_table);
+  a->hash_table = tab;
+  a->hash_size = size;
+  for (size_t i = 0; i < size; i++) tab[i] = -1;
+  for (size_t i = 0; i < a->count; i++) ixfr_index_add(a, i);
+  return true;
+}
+
+/* Takes the record that equals rec (but for its TTL) out of the zone: the first one, and the last record of the zone takes its place.
+ * 1 = done, 0 = the zone has no such record, -1 = out of memory. */
+static int ixfr_delete_record(zone_arena_t *a, const dns_record_t *rec) {
+  if ((!a->hash_table || a->count > a->hash_size) && !ixfr_index_make(a)) return -1;
+  int *at = NULL;                                        /* the link that leads to the record */
+  for (int *l = ixfr_index_head(a, rec->name); *l != -1; l = &a->records[*l].next_record)
+    if ((!at || *l < *at) && compare_records(&a->records[*l], rec, true)) at = l;
+  if (!at) return 0;
+  const int k = *at, last = (int)--a->count;
+  *at = a->records[k].next_record;
+  if (k != last) {
+    if (a->records[last].type_code != 6) {
+      int *l = ixfr_index_head(a, a->records[last].name);
+      while (*l != -1 && *l != last) l = &a->records[*l].next_record;
+      if (*l == last) *l = k;
+    }
+    a->records[k] = a->records[last];
+  }
+  return 1;
+}
+
 int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
                      zone_arena_t *standby, const zone_version_t *active,
                      axfr_session_t *session, const char *domain) {
@@ -985,13 +1032,25 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
       if (session->soa_count == 1 && session->is_ixfr)
         session->is_ixfr = false;
       if (session->is_ixfr && session->is_deleting) {
-        standby->count--;
-        for (size_t k = 0; k < standby->count; k++) {
-          if (compare_records(&standby->records[k], rec, true)) {
-            standby->records[k] = standby->records[--standby->count];
-            break;
-          }
+        standby->count--;                                /* (rec stays in its slot, behind the zone) */
+        const int dr = ixfr_delete_record(standby, rec);
+        if (dr < 0) {
+          syslog(LOG_ERR, "[AXFR] zone '%s': out of memory applying the IXFR (%zu records)", domain, standby->count);
+          return -1;
         }
+        if (dr == 0 && session->ixfr_missing++ == 0) {
+          session->ixfr_missing_type = type;
+          snprintf(session->ixfr_missing_name, sizeof(session->ixfr_missing_name), "%s", rec->name);
+        }
+        if (dr == 0 && session->ixfr_missing_axfr) {
+          char tn[32];
+          syslog(LOG_WARNING, "[AXFR] zone '%s': the IXFR deletes a record that the zone does not have (%s %s); asking for a full transfer (ixfr-missing-record axfr)",
+                 domain, rec->name, format_type_name(type, tn, sizeof(tn)));
+          session->ixfr_bad_sequence = true;
+          return -1;
+        }
+      } else if (session->is_ixfr) {
+        ixfr_index_add(standby, standby->count - 1);
       }
     }
   }
@@ -999,6 +1058,12 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
   if (trailing) {
     session->trailing_rrs = true;
     return xfr_ext_reject(domain, "records after the final SOA");
+  }
+  if (session->is_finished && session->ixfr_missing) {
+    char tn[32];
+    syslog(LOG_WARNING, "[AXFR] zone '%s': the IXFR from serial %u to %u deletes %u record(s) that the zone does not have, the first is %s %s; they are passed over and the rest is applied",
+           domain, session->client_serial, session->initial_soa_serial, session->ixfr_missing, session->ixfr_missing_name,
+           format_type_name(session->ixfr_missing_type, tn, sizeof(tn)));
   }
   return 0;
 }
@@ -1720,6 +1785,7 @@ static int xfr_attempt(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, struct sockad
   session->take_any_serial = ixfr_serial == 0 && ctx->entry && atomic_load_explicit(&zone_xr(ctx->entry)->xfr_take_any_serial, memory_order_relaxed);
   session->max_records = ctx->max_records;         /* I2: the limits of the zone (max-zone-records / max-zone-bytes) */
   session->max_bytes = ctx->max_bytes;
+  session->ixfr_missing_axfr = ctx_ixfr_missing_axfr(ctx, p);
   session->eff = ctx->has_eff ? &ctx->eff : NULL;                        /* batch 4: the timers are held to min/max-refresh/retry-time */
   session->idle_secs = ctx->has_eff ? ctx->eff.xfer_idle_in : 0;      /* max-transfer-idle-in (0 = no limit) */
   session->deadline = ctx->has_eff && ctx->eff.xfer_time_in ? time(NULL) + (time_t)ctx->eff.xfer_time_in : 0; /* max-transfer-time-in */
@@ -1867,10 +1933,12 @@ static int xfr_try_primary_with(void *arg, int idx, tsig_key_t *kst) {
     axfr_res = xfr_attempt(ctx, p, &master_addr, domain_family, ext_ver, false, tsig_key_ptr, ixfr_serial, &session);
   }
   /* R-19, RFC 1995 §2: IXFR を扱えないプライマリ (FORMERR / NOTIMP) からは AXFR で1回だけ取り直す。
-   * I1: 差分列が手元の版から始まらない (または連続しない) IXFR も同じ (RFC 1995 §4、parse_xfr_packet()) */
+   * I1: 差分列が手元の版から始まらない (または連続しない) IXFR も同じ (RFC 1995 §4、parse_xfr_packet())。
+   * ixfr-missing-record axfr: 手元に無いレコードを消す IXFR も同じ */
   if (axfr_res < 0 && ixfr_serial != 0 && (session.rcode == 1 || session.rcode == 4 || session.ixfr_bad_sequence)) {
     syslog(LOG_NOTICE, "[AXFR] zone %s: %s %s, retrying with AXFR", ctx->domain, p->ip,
-           session.ixfr_bad_sequence ? "sent an IXFR whose difference sequences do not start from our serial" : "does not support IXFR");
+           !session.ixfr_bad_sequence ? "does not support IXFR" : session.ixfr_missing ? "sent an IXFR that deletes a record we do not have"
+           : "sent an IXFR whose difference sequences do not start from our serial");
     axfr_res = xfr_attempt(ctx, p, &master_addr, domain_family, ext_ver, false, tsig_key_ptr, 0, &session);
   }
   xfr_ns_release(&master_addr);

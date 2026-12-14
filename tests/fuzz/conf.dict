@@ -183,6 +183,7 @@
 "notify-to-soa"
 "try-tcp-refresh"
 "request-ixfr"
+"ixfr-missing-record"
 "provide-ixfr"
 "request-expire"
 "multi-master"

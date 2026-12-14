@@ -311,13 +311,13 @@ static void test_effective_and_sources(void) {
     char err[4096];
     const char *conf =
         "options { transfer-source 192.0.2.1; notify-source 192.0.2.2; request-ixfr yes; provide-ixfr yes; request-expire yes; };\n"
-        "server 203.0.113.1 { transfer-source 192.0.2.11; notify-source 192.0.2.12; request-ixfr no; provide-ixfr no; request-expire no; };\n"
-        "server 203.0.113.2 { transfer-source *; notify-source *; };\n"
+        "server 203.0.113.1 { transfer-source 192.0.2.11; notify-source 192.0.2.12; request-ixfr no; provide-ixfr no; request-expire no; ixfr-missing-record axfr; };\n"
+        "server 203.0.113.2 { ixfr-missing-record ignore; transfer-source *; notify-source *; };\n"
         "server 203.0.113.3 { bogus no; };\n"
         "zone \"z.test\" { type slave; primaries source 192.0.2.21 { 203.0.113.1; 203.0.113.2; 203.0.113.3; };\n"
         "  also-notify source 192.0.2.22 { 203.0.113.1; 203.0.113.2; 203.0.113.3; };\n"
         "  request-ixfr no; provide-ixfr no; };\n"
-        "zone \"y.test\" { type slave; primaries { 203.0.113.1; 203.0.113.2; 203.0.113.3; }; request-ixfr yes; provide-ixfr yes; };\n";
+        "zone \"y.test\" { type slave; primaries { 203.0.113.1; 203.0.113.2; 203.0.113.3; }; request-ixfr yes; provide-ixfr yes; ixfr-missing-record axfr; };\n";
     CHECK(parse_cap(conf, &c, err, sizeof(err)));
     const zone_config_t *z = config_find_zone_any_view(&c, "z.test.");
     const zone_config_t *y = config_find_zone_any_view(&c, "y.test.");
@@ -340,6 +340,14 @@ static void test_effective_and_sources(void) {
     CHECK(!xfr_source_for(&e, &zx->masters[1], AF_INET, true, out));
     CHECK(!xfr_source_for(&e, &zx->also_notify[1], AF_INET, false, out));
     CHECK(!e.request_ixfr && !e.provide_ixfr && e.request_expire);       /* the zone's request-ixfr / provide-ixfr; options' request-expire */
+    xfr_opts_effective_peer(&c, y, NULL, s1, &e);
+    CHECK(e.ixfr_missing_axfr);                                          /* ixfr-missing-record: the server's, */
+    xfr_opts_effective_peer(&c, y, NULL, s2, &e);
+    CHECK(!e.ixfr_missing_axfr);                                         /* also when the zone says the other */
+    xfr_opts_effective_peer(&c, y, NULL, find4(&c, NULL, "203.0.113.3"), &e);
+    CHECK(e.ixfr_missing_axfr);                                          /* the zone's */
+    xfr_opts_effective_peer(&c, z, NULL, find4(&c, NULL, "203.0.113.3"), &e);
+    CHECK(!e.ixfr_missing_axfr);                                         /* the default */
     /* 203.0.113.3: a statement that writes nothing of that: the list's source, then the zone's / view's / options' as before */
     const server_stmt_t *s3 = find4(&c, NULL, "203.0.113.3");
     xfr_opts_effective_peer(&c, z, NULL, s3, &e);

@@ -3887,7 +3887,7 @@ static const struct { const char *name; uint32_t bit; int src; } k_xo_options[] 
   {"max-transfer-time-out", XO_XFER_TIME_OUT, -1}, {"max-transfer-idle-out", XO_XFER_IDLE_OUT, -1},
   {"notify-delay", XO_NOTIFY_DELAY, -1}, {"notify-to-soa", XO_B_NOTIFY_TO_SOA, -1}, {"try-tcp-refresh", XO_B_TRY_TCP_REFRESH, -1},
   {"request-ixfr", XO_B_REQUEST_IXFR, -1}, {"provide-ixfr", XO_B_PROVIDE_IXFR, -1}, {"request-expire", XO_B_REQUEST_EXPIRE, -1},
-  {"multi-master", XO_B_MULTI_MASTER, -1},
+  {"multi-master", XO_B_MULTI_MASTER, -1}, {"ixfr-missing-record", XO_B_IXFR_MISSING_AXFR, -1},   /* (the last one is KariDNS's own) */
 };
 
 /* ---- Batch 7: max-records, max-records-per-type, max-types-per-name, max-zone-ttl, serial-update-method, masterfile-format and the check-* family
@@ -4497,6 +4497,14 @@ static int parse_xfr_option(token_ctx_t *ctx, const char *what, const char *key,
     else xo->bools &= ~bit;
     if (bit == XO_B_TRY_TCP_REFRESH && !b && !ctx->restricted)
       conf_warn_loc(loc, what, "KariDNS checks a secondary zone over TCP only (its IXFR / SOA check); 'try-tcp-refresh no' (UDP first) has no effect");
+  } else if (bit == XO_B_IXFR_MISSING_AXFR) {
+    if (strcasecmp(tok.value, "axfr") == 0) xo->bools |= bit;
+    else if (strcasecmp(tok.value, "ignore") == 0) xo->bools &= ~bit;
+    else {
+      conf_error(ctx, what, "invalid %s value '%.64s' (expected ignore or axfr)", key, tok.value);
+      free_token(&tok);
+      return -1;
+    }
   } else {
     uint32_t lo = 0, hi = UINT32_MAX;
     const char *range = "0..4294967295";
@@ -4685,6 +4693,7 @@ void xfr_opts_effective_peer(const server_config_t *cfg, const zone_config_t *zo
     if (w & XO_B_PROVIDE_IXFR) out->provide_ixfr = (l->bools & XO_B_PROVIDE_IXFR) != 0;
     if (w & XO_B_REQUEST_EXPIRE) out->request_expire = (l->bools & XO_B_REQUEST_EXPIRE) != 0;
     if (w & XO_B_MULTI_MASTER) out->multi_master = (l->bools & XO_B_MULTI_MASTER) != 0;
+    if (w & XO_B_IXFR_MISSING_AXFR) out->ixfr_missing_axfr = (l->bools & XO_B_IXFR_MISSING_AXFR) != 0;
     done |= l->set;
   }
   /* sources: per statement (notify-source, notify-source-v6, transfer-source, transfer-source-v6), the first level that wrote it */
@@ -4737,7 +4746,7 @@ static const struct { const char *name; uint32_t bit; int kind; } k_sv_options[]
   {"edns-udp-size", SV_EDNS_UDP_SIZE, SVK_UINT}, {"edns-version", SV_EDNS_VERSION, SVK_UINT}, {"max-udp-size", SV_MAX_UDP_SIZE, SVK_UINT},
   {"padding", SV_PADDING, SVK_UINT}, {"transfers", SV_TRANSFERS, SVK_UINT},
   {"keys", SV_KEYS, SVK_KEYS}, {"transfer-format", SV_TRANSFER_FORMAT, SVK_FORMAT},
-  {"request-ixfr", 0, SVK_XO}, {"provide-ixfr", 0, SVK_XO}, {"request-expire", 0, SVK_XO}, {"notify-source", 0, SVK_XO},
+  {"request-ixfr", 0, SVK_XO}, {"ixfr-missing-record", 0, SVK_XO}, {"provide-ixfr", 0, SVK_XO}, {"request-expire", 0, SVK_XO}, {"notify-source", 0, SVK_XO},
   {"notify-source-v6", 0, SVK_XO}, {"transfer-source", 0, SVK_XO}, {"transfer-source-v6", 0, SVK_XO},
   {"query-source", 0, SVK_IGNORED_SOURCE}, {"query-source-v6", 0, SVK_IGNORED_SOURCE},
   {"request-sit", 0, SVK_ANCIENT}, {"support-ixfr", 0, SVK_ANCIENT},
@@ -5769,7 +5778,7 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
       }
     } else if (xo_option_name(key)) {
       /* batch 4: notify-source(-v6), transfer-source(-v6), min/max-refresh/retry-time, max-transfer-*, notify-delay, notify-to-soa,
-       * try-tcp-refresh, request-ixfr, provide-ixfr, request-expire, multi-master (BIND 9.20) */
+       * try-tcp-refresh, request-ixfr, provide-ixfr, request-expire, multi-master (BIND 9.20), ixfr-missing-record */
       char xwhat[DNS_NAME_TEXT_SIZE + 48];
       snprintf(xwhat, sizeof(xwhat), "zone '%.255s' %s", zone->domain ? zone->domain : "", key);
       xfr_opts_t *xo = zone_xo_mut(x);

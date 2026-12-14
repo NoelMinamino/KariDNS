@@ -29,6 +29,7 @@ typedef struct {
   /* batch 5: what the `server` statement that covers this primary says about the requests to it.  Only what the statement wrote is set; a
    * zeroed primary (a unit test, a primary with no statement) asks as the zone says: IXFR, EXPIRE and EDNS. */
   uint8_t srv_request_ixfr, srv_request_expire;   /* request-ixfr / request-expire of the server statement: 0 = not written (the zone's eff applies), 1 = yes, 2 = no */
+  uint8_t srv_ixfr_missing_axfr;                  /* ixfr-missing-record of the server statement: 0 = not written, 1 = axfr, 2 = ignore */
   bool per_ns_set;           /* `transfers` of the server statement (BIND dns_peer_gettransfers()) replaces transfers-per-ns for this primary */
   uint32_t per_ns;
   bool no_edns;              /* `edns no`: the requests carry no OPT (so neither EXPIRE nor the Extended AXFR option) */
@@ -56,6 +57,9 @@ typedef struct {
 
 static inline bool ctx_request_ixfr(const axfr_bg_ctx_t *c, const xfr_primary_t *p) {
   return !c->has_eff || (p->srv_request_ixfr ? p->srv_request_ixfr == 1 : c->eff.request_ixfr);
+}
+static inline bool ctx_ixfr_missing_axfr(const axfr_bg_ctx_t *c, const xfr_primary_t *p) {
+  return c->has_eff && (p->srv_ixfr_missing_axfr ? p->srv_ixfr_missing_axfr == 1 : c->eff.ixfr_missing_axfr);
 }
 static inline bool ctx_request_expire(const axfr_bg_ctx_t *c, const xfr_primary_t *p) {
   return !p->no_edns && (!c->has_eff || (p->srv_request_expire ? p->srv_request_expire == 1 : c->eff.request_expire));

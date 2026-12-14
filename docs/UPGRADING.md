@@ -159,6 +159,7 @@ change the options that need a restart (`OK reloaded (restart needed for: ...)`)
 | `alias-max-refresh-time` | a forged TTL of 86400 stayed about 16 h | 3600 s cap (#234) | `alias-max-refresh-time 1d;` |
 | DNS Cookies to forwarders and ALIAS resolvers | none | sent and checked (#234, #238) | none; a resolver that never sends a server cookie is accepted |
 | `secondary-stale-max` | n/a | `0` (unlimited), new (#203) | already the default |
+| An IXFR that deletes a record the secondary does not have | passed over without a word | passed over with one WARNING for the transfer, as BIND 9.20 (`ixfr-missing-record ignore`, #TBD) | none; `ixfr-missing-record axfr;` asks for the whole zone instead |
 | Forwarder warnings (`[Forward] ...`) | one line per event, written at once | event lines: rate-limited per category and second, a summary says how many were left out (#260) | none |
 | Loader log lines | the loader chose the priority and the prefix | always `[DB] ...`, at most `LOG_ERR` (#260) | none |
 | `KARIDNS_TEST_IPC_REPLY_BUDGET_US` / `_QUEUE` | read from the environment by every build | test build only (#260) | none (test switches) |
@@ -341,7 +342,7 @@ WARNING after it means the default keeps only part of the zones in memory; set `
 - **Server and tools**: `pkg add` the 0.6.x packages (with `-f` to replace). `karictl` and `karidns` must be of the
   same release.
 - **Configuration**: a 0.7 configuration that uses `store-*` (`store-align` and `store-table-memory` included),
-  `zone-store`, `router-threads`, `worker-threads`, `udp-receive`, `secondary-stale-max`, `alias-max-refresh-time`,
+  `zone-store`, `router-threads`, `worker-threads`, `udp-receive`, `secondary-stale-max`, `ixfr-missing-record`, `alias-max-refresh-time`,
   `answer-rrsig-queries`, `minimal-any hinfo` / `minimal-any rrset` (0.6 takes only `yes` / `no`) or
   `memory-limit unlimited` is not understood by 0.6: remove those lines first (0.6 refuses to start on them). 0.6
   answers ANY and RRSIG queries as before 0.7 (`minimal-any` defaults to `no` there).

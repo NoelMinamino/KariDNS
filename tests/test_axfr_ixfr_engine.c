@@ -69,9 +69,19 @@ void push_mock_tcp_msg(const uint8_t *msg, uint16_t len) {
     }
 }
 
+static int g_missing_lines;        /* the lines about IXFR deletions of records that the zone does not have, and the last of them */
+static char g_missing_line[1024];
 void syslog(int priority, const char *format, ...) {
     (void)priority;
-    (void)format;
+    char line[1024];                                                       /* (kdns_syslog() hands over the finished line) */
+    va_list ap;
+    va_start(ap, format);
+    vsnprintf(line, sizeof(line), format, ap);
+    va_end(ap);
+    if (strstr(line, "that the zone does not have")) {
+        memcpy(g_missing_line, line, sizeof(line));
+        g_missing_lines++;
+    }
 }
 
 server_config_t *acquire_config_snapshot(void) {
@@ -8912,6 +8922,234 @@ static void test_sr_i1_ixfr_sequence_chain(void) {
     printf("  -> I1 passed.\n");
 }
 
+/* ---- M7: the deletions of an IXFR go through an index ---- */
+typedef struct { uint8_t p[60000]; size_t off; int an; } m7_msg_t;
+
+static void m7_begin(m7_msg_t *m) { m->off = sr_hdr(m->p, 0x4d37, 0, 0); m->an = 0; }
+static void m7_count(m7_msg_t *m) { m->an++; m->p[6] = (uint8_t)(m->an >> 8); m->p[7] = (uint8_t)m->an; }
+static void m7_soa(m7_msg_t *m, uint32_t serial) { m->off = sr_soa(m->p, sizeof(m->p), m->off, "example.com.", serial); m7_count(m); }
+/* a TXT record with one string, with a TTL of its own */
+static size_t m7_txt_wire(uint8_t *p, size_t cap, size_t off, const char *owner, uint32_t val, uint32_t ttl) {
+    uint8_t rd[16];
+    rd[0] = (uint8_t)snprintf((char *)rd + 1, sizeof(rd) - 1, "%u", (unsigned)val);
+    const size_t end = sr_put(p, cap, off, owner, 16, 1, rd, 1u + rd[0]);
+    const size_t t = end - (1u + rd[0]) - 6;
+    p[t] = (uint8_t)(ttl >> 24); p[t + 1] = (uint8_t)(ttl >> 16); p[t + 2] = (uint8_t)(ttl >> 8); p[t + 3] = (uint8_t)ttl;
+    return end;
+}
+
+/* the zone example.com. with the serial 100 and `n` TXT records at `names` names (h0, h1 ...) */
+static void m7_zone(zone_arena_t *a, int n, int names) {
+    memset(a, 0, sizeof(*a));
+    zone_arena_init(a);
+    parse_error_t err = {0};
+    parse_context_t ctx = { .base_dir = ".", .default_origin = "example.com.", .is_standalone_mode = true, .err_out = &err };
+    const size_t cap = 512 + (size_t)n * 40;
+    char *text = malloc(cap);
+    assert(text != NULL);
+    size_t l = (size_t)snprintf(text, cap, "$ORIGIN example.com.\n$TTL 60\n@ IN SOA ns1 admin 100 7200 3600 1209600 300\n");
+    for (int i = 0; i < n; i++) l += (size_t)snprintf(text + l, cap - l, "h%d IN TXT \"%d\"\n", i % names, i);
+    char *buf = arena_strdup(a, text);
+    free(text);
+    assert(parse_zone_fast(buf, strlen(buf), a, &ctx) >= 0);
+    assert(build_zone_index(a, true) == 0);
+    a->image = zone_image_freeze(a, "example.com.");
+    assert(a->image != NULL);
+}
+
+/* what the deletion did before the index: the first record that is equal, the last one takes its place */
+static bool m7_old_delete(zone_arena_t *a, const dns_record_t *rec) {
+    for (size_t k = 0; k < a->count; k++) {
+        if (compare_records(&a->records[k], rec, true)) {
+            a->records[k] = a->records[--a->count];
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_m7_ixfr_delete_same_result(void) {
+    printf("[TEST] AXFR/IXFR: M7 the deletions of an IXFR by index give the records and the order of the comparison with every record...\n");
+    static const char apex[] = "example.com.";
+    int dels = 0, miss = 0;
+    srandom(20261214);
+    for (int round = 0; round < 300; round++) {
+        const int n = 1 + (int)(random() % 60), names = 1 + (int)(random() % 12), nseq = 1 + (int)(random() % 5);
+        zone_arena_t active, standby, ref;
+        m7_zone(&active, n, names);
+        zone_arena_init(&standby);
+        zone_arena_init(&ref);
+        assert(thaw_zone_arena(&active.ver, &ref) == 0);
+        ref.records = realloc(ref.records, 4096 * sizeof(dns_record_t));
+        assert(ref.records != NULL);
+        ref.records_cap = 4096;
+        axfr_session_t s;
+        memset(&s, 0, sizeof(s));
+        s.is_ixfr = true;
+        s.client_serial = 100;
+        static m7_msg_t m;
+        uint32_t missed = 0;
+        char first[300] = "";
+        m7_begin(&m);
+        m7_soa(&m, 100 + (uint32_t)nseq);
+        m7_soa(&m, 100);
+        for (int q = 0; q < nseq; q++) {
+            for (int part = 0; part < 2; part++) {                        /* the deletions, then the additions */
+                const int ops = (int)(random() % 40);
+                for (int o = 0; o < ops; o++) {
+                    char owner[64], want[64];
+                    const int hn = (int)(random() % (names + 1));
+                    /* (few values, so that a deletion meets records of the zone, records an earlier sequence added, also twice with another TTL, and none) */
+                    const uint32_t val = random() % 2 ? (uint32_t)(hn + names * (int)(random() % 6)) : (uint32_t)(random() % 80);
+                    const uint32_t ttl = 60 + (uint32_t)(random() % 3);
+                    snprintf(owner, sizeof(owner), "%s%d.%s", random() % 4 ? "h" : "H", hn, apex);
+                    if (m.an && (m.off > sizeof(m.p) - 400 || random() % 10 == 0)) {
+                        assert(parse_xfr_packet(m.p, m.off, &standby, &active.ver, &s, apex) == 0);
+                        m7_begin(&m);
+                    }
+                    m.off = m7_txt_wire(m.p, sizeof(m.p), m.off, owner, val, ttl);
+                    m7_count(&m);
+                    uint8_t w[512];
+                    const size_t wl = m7_txt_wire(w, sizeof(w), 0, owner, val, ttl);
+                    size_t wo = 0;
+                    uint16_t wt;
+                    dns_record_t r;
+                    memset(&r, 0, sizeof(r));
+                    assert(parse_resource_record(w, wl, &wo, &ref, &r, &wt) == 0);
+                    snprintf(want, sizeof(want), "%s", r.name);
+                    if (part == 1) {
+                        assert(ref.count < ref.records_cap);
+                        ref.records[ref.count++] = r;
+                    } else if (m7_old_delete(&ref, &r)) {
+                        dels++;
+                    } else {
+                        if (missed++ == 0) snprintf(first, sizeof(first), "%s", want);
+                        miss++;
+                    }
+                }
+                m7_soa(&m, 101 + (uint32_t)q);                              /* ends the deletions; after the last additions the final SOA */
+                if (part == 0) {                                            /* (the new SOA takes the place of the old one) */
+                    char sn[16];
+                    snprintf(sn, sizeof(sn), "%d", 101 + q);
+                    for (size_t k = 0; k < ref.count; k++)
+                        if (ref.records[k].type_code == 6) ref.records[k].rdata[2] = arena_strdup(&ref, sn);
+                }
+            }
+        }
+        g_missing_lines = 0;
+        assert(parse_xfr_packet(m.p, m.off, &standby, &active.ver, &s, apex) == 0);
+        assert(s.is_finished);
+        assert(standby.count == ref.count);
+        for (size_t k = 0; k < ref.count; k++) {
+            const dns_record_t *x = &standby.records[k], *y = &ref.records[k];
+            assert(x->type_code == y->type_code && strcasecmp(x->name, y->name) == 0 && x->ttl_value == y->ttl_value);
+            if (x->type_code == 6) assert(strcmp(x->rdata[2], y->rdata[2]) == 0);
+            else assert(compare_records(x, y, true));
+        }
+        assert(s.ixfr_missing == missed && g_missing_lines == (missed ? 1 : 0));
+        if (missed) assert(strcasecmp(s.ixfr_missing_name, first) == 0 && s.ixfr_missing_type == 16);
+        zone_arena_destroy(&standby);
+        zone_arena_destroy(&ref);
+        zone_arena_destroy(&active);
+    }
+    assert(dels > 1000 && miss > 1000);
+    printf("  -> M7 same result passed (%d deletions, %d of records that are not there).\n", dels, miss);
+}
+
+static void test_m7_ixfr_missing_record(void) {
+    printf("[TEST] AXFR/IXFR: M7 ixfr-missing-record: a deletion of a record that the zone does not have...\n");
+    for (int axfr = 0; axfr < 2; axfr++) {
+        zone_arena_t active, standby;
+        m7_zone(&active, 4, 4);
+        zone_arena_init(&standby);
+        axfr_session_t s;
+        memset(&s, 0, sizeof(s));
+        s.is_ixfr = true;
+        s.client_serial = 100;
+        s.ixfr_missing_axfr = axfr;
+        static m7_msg_t m;
+        m7_begin(&m);
+        m7_soa(&m, 101);
+        m7_soa(&m, 100);
+        const struct { const char *n; uint32_t v; } del[4] = { { "h0.example.com.", 0 }, { "gone.example.com.", 7 }, { "h1.example.com.", 9 }, { "h2.example.com.", 2 } };
+        for (int i = 0; i < 4; i++) { m.off = m7_txt_wire(m.p, sizeof(m.p), m.off, del[i].n, del[i].v, 60); m7_count(&m); }
+        m7_soa(&m, 101);
+        m.off = m7_txt_wire(m.p, sizeof(m.p), m.off, "new.example.com.", 1, 60);
+        m7_count(&m);
+        m7_soa(&m, 101);
+        g_missing_lines = 0;
+        g_missing_line[0] = '\0';
+        const int rc = parse_xfr_packet(m.p, m.off, &standby, &active.ver, &s, "example.com.");
+        printf("  %s: %s\n", axfr ? "axfr" : "ignore", g_missing_line);
+        assert(g_missing_lines == 1);                                       /* one line for the transfer, not one for each record */
+        if (axfr) {
+            assert(rc == -1 && s.ixfr_bad_sequence && !s.is_finished);      /* (the caller asks for an AXFR) */
+            assert(strstr(g_missing_line, "gone.example.com. TXT"));
+        } else {
+            assert(rc == 0 && s.is_finished && !s.ixfr_bad_sequence);
+            assert(strstr(g_missing_line, "deletes 2 record(s)") && strstr(g_missing_line, "gone.example.com. TXT"));
+            assert(standby.count == 4);                                     /* SOA, h1, h3, new */
+        }
+        zone_arena_destroy(&standby);
+        zone_arena_destroy(&active);
+    }
+    printf("  -> M7 missing record passed.\n");
+}
+
+static double m7_cpu(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+/* 40,000 deletions in a zone of 80,000 records: compared with the time that the same zone needs to be thawed, which every IXFR pays (before: each deletion
+ * was compared with every record, some hundred times as much) */
+static void test_m7_ixfr_delete_cost(void) {
+    printf("[TEST] AXFR/IXFR: M7 the cost of many deletions...\n");
+    enum { N = 80000, D = 40000 };
+    zone_arena_t active, standby, t;
+    m7_zone(&active, N, N);
+    zone_arena_init(&t);
+    const double t0 = m7_cpu();
+    assert(thaw_zone_arena(&active.ver, &t) == 0);
+    const double thaw = m7_cpu() - t0;
+    zone_arena_destroy(&t);
+    zone_arena_init(&standby);
+    axfr_session_t s;
+    memset(&s, 0, sizeof(s));
+    s.is_ixfr = true;
+    s.client_serial = 100;
+    static m7_msg_t m;
+    m7_begin(&m);
+    m7_soa(&m, 101);
+    m7_soa(&m, 100);
+    double used = 0;
+    for (int i = 0; i <= D; i++) {
+        if (i == D) {
+            m7_soa(&m, 101);
+            m7_soa(&m, 101);
+        } else {
+            char owner[64];
+            const int v = (int)(((long long)i * 7919) % N);
+            snprintf(owner, sizeof(owner), "h%d.example.com.", v);
+            m.off = m7_txt_wire(m.p, sizeof(m.p), m.off, owner, (uint32_t)v, 60);
+            m7_count(&m);
+        }
+        if (i == D || m.off > sizeof(m.p) - 400) {
+            const double a = m7_cpu();
+            assert(parse_xfr_packet(m.p, m.off, &standby, &active.ver, &s, "example.com.") == 0);
+            used += m7_cpu() - a;
+            m7_begin(&m);
+        }
+    }
+    assert(s.is_finished && s.ixfr_missing == 0 && standby.count == 1 + N - D);
+    printf("  %d deletions in %d records: %.3f s of CPU time, the thaw of the zone %.3f s\n", D, N, used, thaw);
+    assert(used < 30 * thaw);
+    zone_arena_destroy(&standby);
+    zone_arena_destroy(&active);
+    printf("  -> M7 cost passed.\n");
+}
+
 static void test_sr_i2_size_limits(void) {
     printf("[TEST] AXFR/IXFR: I2 max-zone-records / max-zone-bytes of an inbound transfer...\n");
     uint8_t p1[2048];
@@ -9954,6 +10192,9 @@ int main(void) {
     test_b8t2_settings();
     test_b8t2_same_visibility_ttl();
     test_sr_i1_ixfr_sequence_chain();
+    test_m7_ixfr_delete_same_result();
+    test_m7_ixfr_missing_record();
+    test_m7_ixfr_delete_cost();
     test_sr_i2_size_limits();
     test_sr_i2_tsig_unsigned_run();
     test_sr_i3_tagdef_limits();

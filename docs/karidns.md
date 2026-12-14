@@ -906,6 +906,7 @@ The statements below are those of the BIND 9.20 ARM ("Zone Transfers", "Boolean 
 | `notify-delay` | `5` | Seconds between two sets of NOTIFY messages for one zone; a request inside the delay (also `karictl notify`) waits for its end. |
 | `notify-to-soa yes\|no;` | `no` | `yes`: the NS host that is the SOA MNAME also gets a NOTIFY (otherwise not, RFC 1996 §3.2). |
 | `request-ixfr yes\|no;` | `yes` | `no`: the secondary asks for the SOA first (over TCP) and transfers the whole zone by AXFR only when the primary's serial is newer. |
+| `ixfr-missing-record ignore\|axfr;` | `ignore` | KariDNS (BIND has no such option). What a secondary does with an IXFR that deletes a record its zone does not have: the version it has is not the one the primary made the difference from. `ignore`, as BIND 9.20: the deletion is passed over and the rest of the IXFR is applied; one WARNING for the transfer, with the number of such records and the first of them. `axfr`, as NSD: a WARNING, the IXFR is given up and the whole zone is asked for by AXFR at once, so the zone is the primary's again. Written in `options`, `view`, `zone` and, above them, in a `server` statement for the primary. |
 | `provide-ixfr yes\|no;` | `yes` | `no`: an IXFR request from a client that is behind is answered with the whole zone (an AXFR-style IXFR, RFC 1995 section 4); a client that already has the current serial (or a newer one, RFC 1982) still gets the single SOA, over TCP and UDP, because BIND 9.20 `lib/ns/xfrout.c` `ns_xfr_start()` answers that poll before it looks at `provide-ixfr`. BIND allows it in `options`, `view` and `server`; KariDNS also in `zone`. A `server` statement for the requester wins over the others. |
 | `request-expire yes\|no;` | `yes` | `no`: the transfer request has no EDNS EXPIRE option (RFC 7314). |
 | `try-tcp-refresh yes\|no;` | `yes` | Accepted; `no` has no effect (KariDNS checks over TCP only) and is reported with a warning. |
@@ -938,7 +939,7 @@ server <ipv4-address>[/<length>] | <ipv6-address>[/<length>] {
     transfer-format one-answer | many-answers;
     transfer-source ( <ipv4> | * );   transfer-source-v6 ( <ipv6> | * );
     notify-source ( <ipv4> | * );     notify-source-v6 ( <ipv6> | * );
-    request-ixfr yes|no;  provide-ixfr yes|no;  request-expire yes|no;
+    request-ixfr yes|no;  provide-ixfr yes|no;  request-expire yes|no;  ixfr-missing-record ignore|axfr;
     edns yes|no;  edns-udp-size <n>;  edns-version <n>;  request-nsid yes|no;  max-udp-size <n>;
     bogus yes|no;  tcp-only yes|no;  tcp-keepalive yes|no;  padding <n>;
     send-cookie yes|no;  require-cookie yes|no;  query-source [ address ] ( <ipv4> | * ) [ port ... ];  query-source-v6 ...;
@@ -953,7 +954,7 @@ What the options do on an authoritative server (the BIND source places are `lib/
 |---|---|
 | `keys` | The TSIG key that signs the refresh check, the IXFR/AXFR request and the NOTIFY to that server, and verifies its answers. **Precedence, highest first:** the `key` written on the `primaries` / `also-notify` element, the `keys` of the `server` statement, the zone's `tsig-key` (KariDNS). The `keys` of a server statement never makes an *incoming* NOTIFY from that server require a signature (BIND uses it for requests only); a `key` written on a `primaries` element still does, as before. |
 | `transfer-source`, `transfer-source-v6`, `notify-source`, `notify-source-v6` | Local address of the TCP connection to the server / of the NOTIFY to it (the UDP datagram, or the TCP connection of a NOTIFY over TCP). **Precedence, highest first:** the server statement, the `source` of the `primaries` / `also-notify` list the address is written in, the zone, the view, `options` (`*` at a level ends the search: the system chooses). The addresses are bound once at start-up like every source address (see above): an address new in a reload needs a restart, and one that cannot be bound makes the server refuse to start, naming the `file:line` of the option. |
-| `request-ixfr`, `request-expire` | Replace the zone's / view's / `options`' value for requests to that server (`request-ixfr no`: the SOA check comes first, signed if the server has a key). |
+| `request-ixfr`, `request-expire`, `ixfr-missing-record` | Replace the zone's / view's / `options`' value for requests to that server (`request-ixfr no`: the SOA check comes first, signed if the server has a key). |
 | `provide-ixfr` | Replaces the zone's / view's / `options`' value for IXFR requests *from* that server (UDP and TCP): one that is behind gets the whole zone (over UDP it is sent to TCP with TC), one that is up to date still gets the SOA. |
 | `transfers` | Replaces `transfers-per-ns` for that server: at most this many inbound transfers from the address at a time (`0`: none). |
 | `transfer-format` | `one-answer`: an AXFR or IXFR to that client has one resource record in each message (RFC 5936 section 2.2 allows it). `many-answers` is the default. |

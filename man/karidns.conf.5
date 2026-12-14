@@ -3473,6 +3473,18 @@ request inside the delay (also \fBkarictl notify\fR) waits for its end.
 \fIMeaning:\fR \fBno\fR: the secondary asks for the SOA first (over TCP) and
 transfers the whole zone by AXFR only when the primary's serial is newer.
 .TP 8
+\fBixfr\-missing\-record ignore|axfr;\fR
+\fIDefault:\fR \fBignore\fR
+.br
+\fIMeaning:\fR KariDNS (BIND has no such option). What a secondary does with an
+IXFR that deletes a record its zone does not have: the version it has is not the
+one the primary made the difference from. \fBignore\fR, as BIND 9.20: the
+deletion is passed over and the rest of the IXFR is applied; one WARNING for the
+transfer, with the number of such records and the first of them. \fBaxfr\fR, as
+NSD: a WARNING, the IXFR is given up and the whole zone is asked for by AXFR at
+once, so the zone is the primary's again. Written in \fBoptions\fR, \fBview\fR,
+\fBzone\fR and, above them, in a \fBserver\fR statement for the primary.
+.TP 8
 \fBprovide\-ixfr yes|no;\fR
 \fIDefault:\fR \fByes\fR
 .br
@@ -3585,7 +3597,7 @@ server <ipv4\-address>[/<length>] | <ipv6\-address>[/<length>] {
     transfer\-format one\-answer | many\-answers;
     transfer\-source ( <ipv4> | * );   transfer\-source\-v6 ( <ipv6> | * );
     notify\-source ( <ipv4> | * );     notify\-source\-v6 ( <ipv6> | * );
-    request\-ixfr yes|no;  provide\-ixfr yes|no;  request\-expire yes|no;
+    request\-ixfr yes|no;  provide\-ixfr yes|no;  request\-expire yes|no;  ixfr\-missing\-record ignore|axfr;
     edns yes|no;  edns\-udp\-size <n>;  edns\-version <n>;  request\-nsid yes|no;  max\-udp\-size <n>;
     bogus yes|no;  tcp\-only yes|no;  tcp\-keepalive yes|no;  padding <n>;
     send\-cookie yes|no;  require\-cookie yes|no;  query\-source [ address ] ( <ipv4> | * ) [ port ... ];  query\-source\-v6 ...;
@@ -3638,7 +3650,7 @@ addresses are bound once at start-up like every source address (see above): an
 address new in a reload needs a restart, and one that cannot be bound makes the
 server refuse to start, naming the \fBfile:line\fR of the option.
 .TP 8
-\fBrequest\-ixfr\fR, \fBrequest\-expire\fR
+\fBrequest\-ixfr\fR, \fBrequest\-expire\fR, \fBixfr\-missing\-record\fR
 Replace the zone's / view's / \fBoptions\fR' value for requests to that server
 (\fBrequest\-ixfr no\fR: the SOA check comes first, signed if the server has a
 key).
