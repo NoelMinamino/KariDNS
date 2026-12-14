@@ -98,26 +98,26 @@ static int wire_name_len(const uint8_t *p, size_t avail) {
  * ------------------------------------------------------------------------------------------------------------ */
 typedef struct {
     const char *text;
-    uint32_t hash;
+    uint32_t hash;      /* dns_name_hash_ci(), for the image */
     uint32_t count;
     uint32_t first_rec;
     uint32_t cursor;
 } tmp_name_t;
 
 typedef struct {
-    uint32_t *tab;      /* name id + 1, 0 = empty */
+    uint64_t *tab;      /* the upper half of zone_build_hash() (keyed, M6; the slot is of the lower half) << 32 | name id + 1; 0 = empty */
     size_t mask;
     tmp_name_t *names;
     uint32_t n_names;
 } tmp_index_t;
 
-static uint32_t tmp_find(const tmp_index_t *ix, const char *name, uint32_t hash) {
-    size_t s = hash & ix->mask;
+static uint32_t tmp_find(const tmp_index_t *ix, const char *name, uint64_t h) {
+    size_t s = h & ix->mask;
     for (;;) {
-        uint32_t v = ix->tab[s];
+        uint64_t v = ix->tab[s];
         if (v == 0) return ZONE_IMAGE_NONE;
-        const tmp_name_t *tn = &ix->names[v - 1];
-        if (tn->hash == hash && domain_names_match_ci(tn->text, name)) return v - 1;
+        const uint32_t id = (uint32_t)v - 1;
+        if (v >> 32 == h >> 32 && domain_names_match_ci(ix->names[id].text, name)) return id;
         s = (s + 1) & ix->mask;
     }
 }
@@ -304,7 +304,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
 
     size_t tab_size = 8;
     while (tab_size < n * 2 + 2) tab_size <<= 1;
-    ix.tab = calloc(tab_size, sizeof(uint32_t));
+    ix.tab = calloc(tab_size, sizeof(*ix.tab));
     ix.mask = tab_size - 1;
     ix.names = malloc((n ? n : 1) * sizeof(tmp_name_t));
     uint32_t *rec_name = malloc((n ? n : 1) * sizeof(uint32_t));
@@ -318,14 +318,14 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         rec_name[i] = ZONE_IMAGE_NONE;
         rec_rr[i] = ZONE_IMAGE_NONE;
         if (!r->name) continue;
-        uint32_t h = dns_name_hash_ci(r->name);
+        uint64_t h = zone_build_hash(r->name, 0);
         uint32_t id = tmp_find(&ix, r->name, h);
         if (id == ZONE_IMAGE_NONE) {
             id = ix.n_names++;
-            ix.names[id] = (tmp_name_t){ r->name, h, 0, (uint32_t)i, 0 };
+            ix.names[id] = (tmp_name_t){ r->name, dns_name_hash_ci(r->name), 0, (uint32_t)i, 0 };
             size_t s = h & ix.mask;
             while (ix.tab[s]) s = (s + 1) & ix.mask;
-            ix.tab[s] = id + 1;
+            ix.tab[s] = (h >> 32) << 32 | (id + 1);
         }
         ix.names[id].count++;
         rec_name[i] = id;
@@ -396,7 +396,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
     }
 
     /* the apex, for the name flags */
-    uint32_t apex_id = apex ? tmp_find(&ix, apex, dns_name_hash_ci(apex)) : ZONE_IMAGE_NONE;
+    uint32_t apex_id = apex ? tmp_find(&ix, apex, zone_build_hash(apex, 0)) : ZONE_IMAGE_NONE;
 
     /* 4. RRs */
     for (uint32_t k = 0; k < n_rrs; k++) {
@@ -502,7 +502,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         if (!canon) IMG_FAIL();
         for (size_t i = 0; i < a->sorted_unique_count; i++) {
             const char *t = a->sorted_unique_names[i];
-            uint32_t id = t ? tmp_find(&ix, t, dns_name_hash_ci(t)) : ZONE_IMAGE_NONE;
+            uint32_t id = t ? tmp_find(&ix, t, zone_build_hash(t, 0)) : ZONE_IMAGE_NONE;
             if (id == ZONE_IMAGE_NONE) {
                 syslog(LOG_ERR, "[Image] freeze: canonical name '%s' has no RR", t ? t : "?");
                 IMG_FAIL();
@@ -602,7 +602,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
                 in_prelink = true;
             }
         }
-        uint32_t id = tmp_find(&ix, tgt, dns_name_hash_ci(tgt));
+        uint32_t id = tmp_find(&ix, tgt, zone_build_hash(tgt, 0));
         if (id == ZONE_IMAGE_NONE) continue;
         bool has_addr = false;
         for (uint32_t k = names[id].first_rr, e = k + (names[id].rr_count_flags & ZONE_IMAGE_NAME_COUNT_MASK); k < e; k++)

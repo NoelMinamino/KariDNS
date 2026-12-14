@@ -2,7 +2,12 @@
 #include "dns_zone_image.h"
 #include "dns_utils.h"
 #include "dns_diag.h"   /* the codes only (dns_diag_code_t): parse_error_t.diag_code */
+#include "dns_siphash.h"
 #include <ctype.h>
+#include <stdatomic.h>
+#ifdef __linux__
+#include <sys/random.h>
+#endif
 
 /* Unescape a master-file string in place.  NULL = done, else why it cannot be kept: RFC 1035 5.1 \DDD is a decimal number 000-255, so
  * \300 is no octet (it used to lose its backslash and keep "300"; BIND reports a bad escape), and \000 would end a NUL-terminated string at
@@ -3095,6 +3100,53 @@ uint32_t calc_fnv1a_strn(const char *str, size_t len) {
   }
   return hash;
 }
+/* M6: the hash of the tables that a build of a zone makes and throws away (ttl_group_probe() here, tmp_find() in dns_zone_image.c): SipHash-2-4 with a
+ * key that the process draws once, so nobody can choose names that share a slot; with FNV-1a 100,000 such names took minutes.  ASCII letters without case;
+ * one unescaped '.' at the end does not count (domain_names_match_ci()).  h: what goes before the text (the hash of another text; 0 = nothing).
+ * Two threads that draw the key at once agree on the words of the first to store them; 0 = not drawn yet. */
+static _Atomic uint64_t g_build_key[2];
+
+static uint64_t build_key_word(int i) {
+  uint64_t w = atomic_load_explicit(&g_build_key[i], memory_order_relaxed);
+  if (w == 0) {
+    uint64_t n = 0;
+#if defined(__linux__)
+    if (getrandom(&n, sizeof(n), 0) != (ssize_t)sizeof(n)) n = 0;   /* (dag is also built where the libc has no arc4random) */
+#elif !defined(_WIN32)                                              /* (Windows has only dag, which builds no zone) */
+    arc4random_buf(&n, sizeof(n));
+#endif
+    if (n == 0) n = 1;
+    w = atomic_compare_exchange_strong_explicit(&g_build_key[i], &w, n, memory_order_relaxed, memory_order_relaxed) ? n : w;
+  }
+  return w;
+}
+
+uint64_t zone_build_hash(const char *s, uint64_t h) {
+  const uint64_t key[2] = { build_key_word(0), build_key_word(1) };
+  size_t len = dns_name_len_no_root(s, strlen(s)), o = 0;
+  uint8_t buf[sizeof(h) + 256];
+  do {                                                              /* (a text longer than the buffer: the hash of each part goes before the next) */
+    if (h) {
+      memcpy(buf, &h, sizeof(h));
+      o = sizeof(h);
+    }
+    const size_t n = len < 256 ? len : 256;
+    size_t i = 0;
+    for (; n - i >= 8; i += 8) {                                    /* (eight octets at a time: 'A'..'Z' get the bit 0x20) */
+      uint64_t w;
+      memcpy(&w, s + i, 8);
+      const uint64_t low = w & 0x7f7f7f7f7f7f7f7fULL;
+      w |= ((low + 0x3f3f3f3f3f3f3f3fULL) & ~(low + 0x2525252525252525ULL) & ~w & 0x8080808080808080ULL) >> 2;
+      memcpy(buf + o + i, &w, 8);
+    }
+    for (; i < n; i++) buf[o + i] = (uint8_t)(s[i] >= 'A' && s[i] <= 'Z' ? s[i] | 0x20 : s[i]);
+    h = dns_siphash24(buf, o + n, key);
+    s += n;
+    len -= n;
+  } while (len);
+  return h;
+}
+
 static size_t next_pow2(size_t n) {
   size_t p = 8; /* S4: 小さいゾーンに 1 KiB の表を持たせない (以前は最小 256) */
   while (p < n)
@@ -3433,14 +3485,14 @@ static void select_nsec3_params(zone_arena_t *arena) {
  * cost N^2 string compares.  Open addressing; the slot holds the index of the first (lowest) record of the group, as records are added in
  * order.  `tab` has a power-of-two size above twice the record count, so a probe always ends.  find (add < 0) or find-or-add (add = index). */
 static int ttl_group_probe(int *tab, size_t mask, const zone_arena_t *arena, const char *name, uint16_t type, const dns_record_t *vis, int add) {
-  uint32_t h = (calc_fnv1a_str(name) ^ type) * 16777619u;
-  if (vis) {
-    h = (h ^ (uint8_t)vis->tinydns_loc[0]) * 16777619u;
-    h = (h ^ (uint8_t)vis->tinydns_loc[1]) * 16777619u;
-    h = (h ^ (uint32_t)vis->tinydns_ttd ^ (uint32_t)((uint64_t)vis->tinydns_ttd >> 32) ^ (vis->tinydns_ttl_countdown ? 0x9e3779b9u : 0)) * 16777619u;
-    h = (h ^ (vis->bind_location_tag ? calc_fnv1a_str(vis->bind_location_tag) : 0x51u)) * 16777619u;
-    h = (h ^ (vis->ecs_subnet_tag ? calc_fnv1a_str(vis->ecs_subnet_tag) : 0xa7u)) * 16777619u;
+  uint64_t h = 0;
+  if (vis) {                                                        /* (each part goes through the keyed hash: all of them can come from a transfer) */
+    h = (uint64_t)(uint8_t)vis->tinydns_loc[0] | (uint64_t)(uint8_t)vis->tinydns_loc[1] << 8 | (uint64_t)(vis->tinydns_ttl_countdown ? 1 : 0) << 16;
+    if (vis->tinydns_ttd) h = zone_build_hash("", h) ^ (uint64_t)vis->tinydns_ttd;
+    if (vis->bind_location_tag) h = zone_build_hash(vis->bind_location_tag, h) ^ 1u;
+    if (vis->ecs_subnet_tag) h = zone_build_hash(vis->ecs_subnet_tag, h) ^ 2u;
   }
+  h = zone_build_hash(name, h) ^ type;                              /* (the types of one name are slots next to each other) */
   for (size_t s = h & mask;; s = (s + 1) & mask) {
     int e = tab[s];
     if (e < 0) {

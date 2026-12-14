@@ -294,6 +294,8 @@ bool compare_records(const dns_record_t *a, const dns_record_t *b, bool ignore_t
 bool record_exists_in_arena(zone_arena_t *arena, const dns_record_t *target);
 uint32_t calc_fnv1a_str(const char *str);
 uint32_t calc_fnv1a_strn(const char *str, size_t len);
+/* the keyed hash of the tables of a build (M6): the text without ASCII case and without a final root dot, h before it */
+uint64_t zone_build_hash(const char *s, uint64_t h);
 
 #define FNV1A_WILDCARD_PREFIX_HASH 0x23de6ae9u
 

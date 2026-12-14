@@ -2835,6 +2835,147 @@ static void run_r3_singleton_cost(void) {
     zone_image_free(img);
 }
 
+/* ---- M6: names that share the 32-bit hash of the image (dns_name_hash_ci(), FNV-1a) ----
+ * FNV-1a is a chain: M6_BLOCKS blocks one after the other, each with two 6-character texts that lead from one state to the same next state, give
+ * 2^M6_BLOCKS names with one hash. */
+enum { M6_BLOCKS = 15, M6_NAMES = 1 << M6_BLOCKS, M6_TRY = 1 << 18 };
+typedef struct { uint32_t h, v; } m6_try_t;
+static int m6_cmp(const void *a, const void *b) {
+    const m6_try_t *x = a, *y = b;
+    return x->h < y->h ? -1 : x->h > y->h;
+}
+static void m6_text(uint32_t v, char *o) {
+    for (int i = 0; i < 6; i++) { o[i] = "abcdefghijklmnopqrstuvwxyz0123456789"[v % 36]; v /= 36; }
+    o[6] = '\0';
+}
+static uint32_t m6_fnv(uint32_t h, const char *s) {
+    for (; *s; s++) { h ^= (uint8_t)*s; h *= 16777619u; }
+    return h;
+}
+static bool m6_blocks(char blk[M6_BLOCKS][2][8]) {
+    m6_try_t *e = malloc(M6_TRY * sizeof(*e));
+    if (!e) return false;
+    uint32_t h = 2166136261u;
+    bool ok = true;
+    for (int b = 0; b < M6_BLOCKS && ok; b++) {
+        uint32_t i = 1;
+        for (uint32_t k = 0; k < M6_TRY; k++) {
+            char t[8];
+            e[k].v = (uint32_t)(((uint64_t)k * 2654435761u + (uint64_t)b) % 2176782336u);
+            m6_text(e[k].v, t);
+            e[k].h = m6_fnv(h, t);
+        }
+        qsort(e, M6_TRY, sizeof(*e), m6_cmp);
+        while (i < M6_TRY && (e[i].h != e[i - 1].h || e[i].v == e[i - 1].v)) i++;
+        ok = i < M6_TRY;
+        if (!ok) break;
+        m6_text(e[i - 1].v, blk[b][0]);
+        m6_text(e[i].v, blk[b][1]);
+        h = e[i].h;
+        if (b == M6_BLOCKS / 2) h = m6_fnv(h, ".");
+    }
+    free(e);
+    return ok;
+}
+static double m6_cpu(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+/* A zone of M6_NAMES names.  kind 0: names that do not collide, 1: names with one hash, 2: one name whose records have M6_NAMES time stamps that the
+ * hash of before folded to one value.  The CPU time of the index (with the table of the RRset TTLs) and of the freeze. */
+static void m6_zone(int kind, char blk[M6_BLOCKS][2][8], double *index_s, double *freeze_s) {
+    const size_t cap = 256 + (size_t)M6_NAMES * 130;
+    char *txt = malloc(cap);
+    CHECK(txt != NULL);
+    if (!txt) return;
+    size_t o = (size_t)snprintf(txt, cap, "$TTL 300\n$ORIGIN ex.test.\n@ IN SOA ns1 h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n");
+    uint32_t first = 0;
+    for (int i = 0; i < M6_NAMES; i++) {
+        char name[128] = "r";
+        if (kind != 2) {
+            size_t l = 0;
+            for (int b = 0; b < M6_BLOCKS; b++) {
+                l += (size_t)snprintf(name + l, sizeof(name) - l, "%s%s", blk[b][(i >> b) & 1], b == M6_BLOCKS / 2 ? "." : "");
+            }
+            if (kind == 0) { char d[8]; snprintf(d, sizeof(d), "%06d", i); memcpy(name, d, 6); }
+            if (kind == 1) {
+                const uint32_t h = dns_name_hash_ci(name);
+                if (i == 0) first = h;
+                if (h != first) { CHECK(h == first); break; }
+            }
+        }
+        o += (size_t)snprintf(txt + o, cap - o, "%s IN TXT \"%d\"\n", name, i);
+    }
+    zone_arena_t a;
+    memset(&a, 0, sizeof(a));
+    zone_arena_init(&a);
+    parse_error_t err = {0};
+    parse_context_t ctx = { .base_dir = ".", .default_origin = "ex.test.", .is_standalone_mode = true, .err_out = &err };
+    char *buf = arena_strdup(&a, txt);
+    free(txt);
+    CHECK(buf && parse_zone_fast(buf, o, &a, &ctx) >= 0 && a.count == (size_t)M6_NAMES + 3);
+    if (kind == 2)
+        for (size_t i = 3; i < a.count; i++) {
+            a.records[i].tinydns_ttd = (int64_t)((uint64_t)i << 32 | i);
+            a.records[i].ttl_value = 300 + (uint32_t)i;                  /* (each is an RRset of its own: no TTL changes) */
+        }
+    const double t0 = m6_cpu();
+    CHECK(build_zone_index(&a, true) == 0);
+    *index_s = m6_cpu() - t0;
+    if (kind == 2) {
+        bool kept = true;
+        for (size_t i = 3; i < a.count; i++) kept = kept && a.records[i].ttl_value == 300 + (uint32_t)i;
+        CHECK(kept);
+    } else {
+        const double t1 = m6_cpu();
+        zone_image_t *img = zone_image_freeze(&a, "ex.test.");
+        *freeze_s = m6_cpu() - t1;
+        CHECK(img != NULL);
+        if (img) {
+            CHECK(img->n_names == (uint32_t)M6_NAMES + 2);
+            for (size_t i = 3; i < a.count; i += 997) {                  /* (the image has its own hash as before: each name is found) */
+                const uint32_t id = zone_image_find_name(img, a.records[i].name);
+                CHECK(id != ZONE_IMAGE_NONE && zone_image_names(img)[id].hash == dns_name_hash_ci(a.records[i].name));
+            }
+            zone_image_free(img);
+        }
+    }
+    zone_arena_destroy(&a);
+}
+
+static void run_m6_colliding_names(void) {
+    /* zone_build_hash(): what domain_names_match_ci() calls one name has one value */
+    char lng[700], lng2[700];
+    for (size_t i = 0; i < sizeof(lng) - 1; i++) { lng[i] = (char)('a' + i % 26); lng2[i] = (char)('A' + i % 26); }
+    lng[sizeof(lng) - 1] = lng2[sizeof(lng2) - 1] = '\0';
+    CHECK(zone_build_hash(lng, 0) == zone_build_hash(lng2, 0) && zone_build_hash(lng, 5) == zone_build_hash(lng2, 5));
+    lng2[600] = '-';
+    CHECK(zone_build_hash(lng, 0) != zone_build_hash(lng2, 0));          /* (the last part of a long text counts) */
+    lng2[600] = lng[600];
+    lng2[3] = '-';
+    CHECK(zone_build_hash(lng, 0) != zone_build_hash(lng2, 0));          /* (and the first) */
+    CHECK(zone_build_hash("Www.Ex-AZaz[@`{.Test.", 0) == zone_build_hash("wWW.eX-azAZ[@`{.tEST", 0));
+    CHECK(zone_build_hash("a[", 0) != zone_build_hash("a{", 0) && zone_build_hash("abcdefg@", 0) != zone_build_hash("abcdefg`", 0) &&
+          zone_build_hash("abcdefg[", 0) != zone_build_hash("abcdefg{", 0));  /* (only letters lose their case) */
+    CHECK(zone_build_hash("a\\.", 0) != zone_build_hash("a\\", 0));      /* (an escaped dot is part of the name) */
+    CHECK(zone_build_hash(".", 0) == zone_build_hash("", 0) && zone_build_hash("a", 1) != zone_build_hash("a", 2));
+
+    static char blk[M6_BLOCKS][2][8];
+    const bool ok = m6_blocks(blk);
+    CHECK(ok);
+    if (!ok) return;
+    double i0 = 0, f0 = 0, i1 = 0, f1 = 0, i2 = 0, none = 0;
+    m6_zone(0, blk, &i0, &f0);
+    m6_zone(1, blk, &i1, &f1);
+    m6_zone(2, blk, &i2, &none);
+    printf("  %d names: index %.3f s, freeze %.3f s; with one hash %.3f s, %.3f s; one name with as many time stamps: index %.3f s\n", M6_NAMES, i0, f0, i1, f1, i2);
+    CHECK(i1 < 20 * i0 + 0.1);                                           /* (before: some hundred times) */
+    CHECK(f1 < 40 * f0 + 0.1);                                           /* (what is left is the insertion into the table of the image) */
+    CHECK(i2 < 20 * i0 + 0.1);
+}
+
 int main(void) {
     printf("=== test_zone_image ===\n");
     run_m3_step1();
@@ -2844,6 +2985,8 @@ int main(void) {
     run_singleton_refused();
     printf("[TEST] R3 PR3: the singleton check compares each RR once\n");
     run_r3_singleton_cost();
+    printf("[TEST] M6: names chosen to have one hash do not make the build of a zone quadratic\n");
+    run_m6_colliding_names();
     printf("[TEST] synthetic zones: one line per RR type\n");
     run_type_lines();
     printf("[TEST] tinydns time stamps, countdown TTLs, locations\n");
