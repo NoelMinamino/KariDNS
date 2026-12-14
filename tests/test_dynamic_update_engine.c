@@ -1827,6 +1827,71 @@ static void test_update_soa_several(void) {
     printf("  -> several SOA records passed.\n");
 }
 
+/* the record of the type at the name that has this $LOCATION tag (NULL: none); more than one is an error */
+static const dns_record_t *upd_get_loc(const zone_arena_t *a, const char *name, uint16_t type, const char *loc) {
+    const dns_record_t *f = NULL;
+    for (size_t i = 0; i < a->count; i++) {
+        const dns_record_t *r = &a->records[i];
+        if (!r->name || r->type_code != type || strcasecmp(r->name, name) != 0) continue;
+        if (loc ? (!r->bind_location_tag || strcasecmp(r->bind_location_tag, loc) != 0) : r->bind_location_tag != NULL) continue;
+        assert(!f);
+        f = r;
+    }
+    return f;
+}
+
+/* R5-6: a CNAME, DNAME, SOA or WKS of the UPDATE replaces the record without a tag; the ones that only some clients see stay */
+static void test_update_replace_tagged(void) {
+    printf("[TEST] Dynamic Update: the record without a tag is the one that is replaced (R5-6)...\n");
+#define TAG_HEAD "$ORIGIN upd.example.\n$TTL 300\n$LOCATION-TAG in 192.0.2.0/24\n$LOCATION-TAG out 198.51.100.0/24\n$LOCATION none\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"
+#define TAG_IN "$LOCATION in\n@ IN SOA ns1.in h 100 3600 600 86400 61\nalias IN CNAME in\nsub IN DNAME in.example.\nwks IN WKS 192.0.2.5 TCP 25\n"
+#define TAG_OUT "$LOCATION out\n@ IN SOA ns1.out h 100 3600 600 86400 62\nalias IN CNAME out\nsub IN DNAME out.example.\nwks IN WKS 192.0.2.5 TCP 26\n"
+#define TAG_NONE "$LOCATION none\n@ IN SOA ns1.all h 100 3600 600 86400 60\nalias IN CNAME all\nsub IN DNAME all.example.\nwks IN WKS 192.0.2.5 TCP 27\n"
+    static const char *const order[] = { TAG_HEAD TAG_NONE TAG_IN TAG_OUT, TAG_HEAD TAG_IN TAG_NONE TAG_OUT, TAG_HEAD TAG_IN TAG_OUT TAG_NONE, TAG_HEAD TAG_IN TAG_OUT };
+    for (size_t o = 0; o < sizeof(order) / sizeof(order[0]); o++) {
+        zone_arena_t z;
+        upd_msg_t m;
+        update_result_t ur;
+        const bool none = o != 3;                          // is there a record without a tag?
+        upd_load_text(&z, order[o]);
+        upd_begin(&m);
+        upd_named(&m, "alias." UZ, 5, 1, "new." UZ);
+        upd_named(&m, "sub." UZ, 39, 1, "new.example.");
+        const uint8_t wks[8] = { 192, 0, 2, 5, 6, 0, 0, 0x80 };     // 192.0.2.5 TCP 16
+        upd_rr(&m, false, "wks." UZ, 11, 1, 300, wks, sizeof(wks));
+        upd_soa(&m, UZ, 1, 500);
+        assert(upd_run(&z, &m, &ur) == 0 && ur.changed && ur.soa_replaced);
+        printf("  order %zu: %d CNAME, %d DNAME, %d WKS, %d SOA\n", o, upd_count(&z, "alias." UZ, 5), upd_count(&z, "sub." UZ, 39), upd_count(&z, "wks." UZ, 11), upd_count(&z, UZ, 6));
+        assert(upd_count(&z, "alias." UZ, 5) == 3 && upd_count(&z, "sub." UZ, 39) == 3 && upd_count(&z, "wks." UZ, 11) == 3);   // replaced, or added
+        static const char *const loc[2] = { "in", "out" };
+        for (int l = 0; l < 2; l++) {
+            char t[64];
+            const dns_record_t *r = upd_get_loc(&z, "alias." UZ, 5, loc[l]);
+            snprintf(t, sizeof(t), "%s." UZ, loc[l]);
+            assert(r && strcasecmp(r->rdata[0], t) == 0);
+            r = upd_get_loc(&z, "sub." UZ, 39, loc[l]);
+            snprintf(t, sizeof(t), "%s.example.", loc[l]);
+            assert(r && strcasecmp(r->rdata[0], t) == 0);
+            r = upd_get_loc(&z, "wks." UZ, 11, loc[l]);
+            assert(r && !r->generic_data && strcmp(r->rdata[2], l ? "26" : "25") == 0);
+            r = upd_get_loc(&z, UZ, 6, loc[l]);
+            snprintf(t, sizeof(t), "ns1.%s." UZ, loc[l]);
+            if (none) assert(r && strcasecmp(r->rdata[0], t) == 0);
+        }
+        const dns_record_t *r = upd_get_loc(&z, "alias." UZ, 5, NULL);
+        assert(r && strcasecmp(r->rdata[0], "new." UZ) == 0);
+        r = upd_get_loc(&z, "sub." UZ, 39, NULL);
+        assert(r && strcasecmp(r->rdata[0], "new.example.") == 0);
+        r = upd_get_loc(&z, "wks." UZ, 11, NULL);
+        assert(r && r->generic_data);
+        r = upd_get_loc(&z, UZ, 6, NULL);
+        assert(r && strcasecmp(r->rdata[0], "ns1." UZ) == 0 && strcmp(r->rdata[2], "500") == 0);
+        assert(upd_count(&z, UZ, 6) == (none ? 3 : 2));    // no SOA is added (§3.4.2.2): one is replaced, as before
+        zone_arena_destroy(&z);
+    }
+    printf("  -> records with a tag passed.\n");
+}
+
 /* process_dns_query_impl(): zone section before permission (RFC 2136 §3.1.2), secondary -> REFUSED */
 static int upd_query(const upd_msg_t *m, const char *zname, uint16_t ztype, const char *client,
                      zone_db_snapshot_t *snap, server_config_t *cfg, uint8_t *res, size_t res_cap) {
@@ -3028,6 +3093,7 @@ int main(void) {
     test_update_prerequisite_rules();
     test_handle_dynamic_update_serial_rules();
     test_update_soa_several();
+    test_update_replace_tagged();
     test_update_dispatch_zone_section();
     test_update_tsig_matrix();
     test_send_notify_to_all_comprehensive();

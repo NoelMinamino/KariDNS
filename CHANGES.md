@@ -1532,6 +1532,9 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   writes no copy any more, for zones of `karidns.conf`, catalog zones and their members as for zones of a database.
 - **Dynamic Update: a SOA in the message changed one of several SOA records** (#TBD): in a zone with a SOA for each group of clients (locations, tags) the other SOA records kept the old serial, so
   some secondaries did not see the change. Every SOA record of the zone gets the new serial now, as with an UPDATE without a SOA.
+- **Dynamic Update: a CNAME, DNAME, SOA or WKS could replace the record of one group of clients** (#TBD): in a zone with tagged records (`$LOCATION`, `$ECS-SUBNET`, tinydns locations) the first record of
+  the type was replaced, whoever it was for. A record of an update has no tag, so it replaces the one without a tag now and leaves the others; when there is none without a tag, a CNAME,
+  DNAME or WKS is added, and a SOA replaces the first one as before.
 - Test-timing flakes fixed on the way (#189, #190, #207, #231, #232, #235 and the `tests:` pull requests) change no
   behaviour.
 
