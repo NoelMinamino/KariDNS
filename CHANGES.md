@@ -1527,6 +1527,9 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A secondary that came back during a pass over the stored copies lost its copy** (#TBD): a secondary zone of `karidns.conf` that was removed and configured again (or added, with a copy
   in the store) while the server looked for copies of zones that are gone had its copy deleted; it had no data until the next refresh, and none after a restart without
   a primary. Any rebuild of the configuration now puts the deletion off to the next pass; it did so only when the configuration had a catalog zone.
+- **The end of an old transfer deleted the stored copy of its zone** (#TBD): when a secondary zone was removed and came back (a reconfiguration, a change of its catalog) while a transfer
+  of it ran, the end of that transfer wrote the older version over the copy of the new zone and then deleted it: no copy until the next refresh. A transfer whose zone has been replaced
+  writes no copy any more, for zones of `karidns.conf`, catalog zones and their members as for zones of a database.
 - Test-timing flakes fixed on the way (#189, #190, #207, #231, #232, #235 and the `tests:` pull requests) change no
   behaviour.
 

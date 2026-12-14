@@ -505,10 +505,12 @@ static void state_of(const xinfo_t *xi, const pin_t *p, uint32_t rx_id, time_t a
   s->last_attempt = attempt_at <= 0 ? 0 : attempt_at > (time_t)UINT32_MAX ? UINT32_MAX : (uint32_t)attempt_at;
 }
 
-/* may e, a database secondary, write the zone's copy now (its image: with copy_mu held; its state, which is written for a serial only: without)?  Not when another entry has taken its place in the registry (its transfer ended after that), unless the copy is what a restart has: the
- * primary that took the place is not stored yet (db_copy_wanted()).  Else the copy of a zone that is a primary again, or a secondary again with another copy, would be the older data */
+/* may e write the zone's copy now (the image of a database secondary: with copy_mu held; its state, which is written for a serial only: without)?  Not when e is gone or another entry has taken its place (its
+ * transfer ended after that): the record may be the copy of the new entry.  One case for a database secondary: the copy is what a restart has: the primary that took the place is not stored yet
+ * (db_copy_wanted()).  Else the copy of a zone that is a primary again, or a secondary again with another copy, would be the older data */
 static bool copy_writer(zone_db_entry_t *e) {
   if (entry_current(e)) return true;
+  if (e->source != ZONE_SRC_DB) return false;
   bool cat = false, image = false;
   int64_t sid = 0;
   return !dbreg_db_secondary_of(zone_vname(e), e->domain, &cat, &sid) && db_store_copy_need(zone_vname(e), e->domain, &sid, &image) == 1 && !image;
@@ -552,7 +554,7 @@ static int put_image(store_t *st, uint16_t vid, zone_db_entry_t *e, const xinfo_
 #endif
     {
       if (xi->db) pthread_mutex_lock(&X.copy_mu);       /* (gc_run(): not between the look of the GC and its delete) */
-      replaced = xi->db && !copy_writer(e);
+      replaced = !copy_writer(e);
       atomic_fetch_add(&X.putting, 1);
       r = replaced ? -ESTALE : store_put_ex(st, vid, xi->key, (size_t)xi->klen, &m, p.v->image, p.v->image->total_size, STORE_PUT_NO_DEGRADE, &zid);
       if (r == 0) zs_add(zid);
@@ -650,7 +652,7 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
     /* (a record of this key that is of another zone or kind, or whose state cannot be read, is not written over with this zone's state: it is put whole, 2.3 identity) */
     xfr_state_t old;
     const bool mine = have && xfr_state_decode(z.digest, sizeof(z.digest), &old) == 0 && old.kind == xi.kind && old.identity == xi.identity;
-    if (mine && (!xi.db || copy_writer(e)) && xfr_uptodate_action(have, z.state, z.flags, z.serial, serial) == XFR_UP_STATE) {
+    if (mine && copy_writer(e) && xfr_uptodate_action(have, z.state, z.flags, z.serial, serial) == XFR_UP_STATE) {
       pin_t p;
       memset(&p, 0, sizeof(p));
       pthread_mutex_lock(&e->writer_lock);
@@ -666,7 +668,7 @@ static void after_refresh_pinned(store_t *st, uint16_t vid16, zone_db_entry_t *e
       wrote = put_image(st, (uint16_t)vid, e, &xi, attempt_at) == 0;
       if (wrote) atomic_fetch_add_explicit(&X.puts_uptodate, 1, memory_order_relaxed);
     }
-  } else if (outcome == XFR_OUT_FAILED && have && (z.flags & STORE_F_XFR) && (!xi.db || copy_writer(e))) {
+  } else if (outcome == XFR_OUT_FAILED && have && (z.flags & STORE_F_XFR) && copy_writer(e)) {
     /* the attempt time and the failure bit; the stored last-ok and deadline stay as they were (2.3: a failure never moves the expire clock on disk) */
     xfr_state_t old, upd;
     if (xfr_state_decode(z.digest, sizeof(z.digest), &old) == 0 && old.kind == xi.kind && old.identity == xi.identity) {
