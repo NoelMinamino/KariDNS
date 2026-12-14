@@ -217,9 +217,8 @@ static bool ixfr_rdata_equal(const zone_image_t *ia, uint32_t a, const zone_imag
   return same;
 }
 
-/* Is RR `rr` of image `img` also in `other`? */
-static bool ixfr_rr_in(const zone_image_t *img, uint32_t rr, const zone_image_t *other) {
-  uint32_t id = zone_image_find_name(other, zone_image_name_text(img, zone_image_rr_name(img, rr)));
+/* Is RR `rr` of image `img` also in `other`, where its owner is name `id` (ZONE_IMAGE_NONE: the owner is not there)? */
+static bool ixfr_rr_in(const zone_image_t *img, uint32_t rr, const zone_image_t *other, uint32_t id) {
   if (id == ZONE_IMAGE_NONE) return false;
   uint16_t type = zone_image_rr_type(img, rr);
   const zone_image_ext_t *ext = zone_image_rr_ext(img, rr);
@@ -244,17 +243,54 @@ static bool ixfr_apex_serial(const zone_image_t *img, uint32_t *serial) {
 
 #define IXFR_MAX_DELTA 10000
 
-/* The RRs of `img` (in file order) that are not in `other`, up to IXFR_MAX_DELTA + 1 - *budget_used... returns the
- * count, or (size_t)-1 when it does not fit in `cap`. */
-static size_t ixfr_collect(const zone_image_t *img, const zone_image_t *other, uint32_t *out, size_t cap) {
+/* Marks the RRs of name `id` of `img` that are not in `other` (its name `oid`) in the bitmap `set`; returns how many. */
+static size_t ixfr_mark(const zone_image_t *img, uint32_t id, const zone_image_t *other, uint32_t oid, uint8_t *set) {
   size_t n = 0;
-  for (uint32_t seq = 0; seq < img->n_rrs; seq++) {
-    uint32_t rr = zone_image_seq_rr(img, seq);
-    if (ixfr_rr_in(img, rr, other)) continue;
-    if (n >= cap) return (size_t)-1;
-    out[n++] = rr;
+  const uint32_t first = zone_image_name_first_rr(img, id), end = first + zone_image_name_rr_count(img, id);
+  for (uint32_t rr = first; rr < end; rr++) {
+    if (ixfr_rr_in(img, rr, other, oid)) continue;
+    set[rr >> 3] |= (uint8_t)(1u << (rr & 7));
+    n++;
   }
   return n;
+}
+
+/* The names of both images along their canonical order (RFC 4034 §6.1), side by side: the RRs that only one of them has are marked in del / add.  No search in
+ * the hash table of an image, which names chosen to collide make slow.  A name that the canonical order leaves out (zone_image_name_t.canon_rank) or that
+ * has another text there is looked up.  false: more than IXFR_MAX_DELTA RRs differ. */
+static bool ixfr_compare(const zone_image_t *oi, const zone_image_t *ni, uint8_t *del, uint8_t *add, size_t *n_del, size_t *n_add) {
+  const bool ranked = oi->n_canon == oi->n_names && ni->n_canon == ni->n_names;
+  const uint32_t oc = oi->n_names, nc = ni->n_names;
+  *n_del = *n_add = 0;
+  for (uint32_t i = 0, j = 0; i < oc || j < nc;) {
+    const uint32_t o = i < oc ? (ranked ? zone_image_canon_name(oi, i) : i) : ZONE_IMAGE_NONE;
+    const uint32_t n = j < nc ? (ranked ? zone_image_canon_name(ni, j) : j) : ZONE_IMAGE_NONE;
+    const char *ot = o != ZONE_IMAGE_NONE ? zone_image_name_text(oi, o) : NULL, *nt = n != ZONE_IMAGE_NONE ? zone_image_name_text(ni, n) : NULL;
+    const bool same = ranked && ot && nt && domain_names_match_ci(ot, nt);
+    const int c = same || !ranked ? 0 : !ot ? 1 : !nt ? -1 : compare_canonical_name(ot, nt);
+    const bool look = c == 0 && !same;
+    if (ot && c <= 0) {
+      *n_del += ixfr_mark(oi, o, ni, same ? n : look ? zone_image_find_name(ni, ot) : ZONE_IMAGE_NONE, del);
+      i++;
+    }
+    if (nt && c >= 0) {
+      *n_add += ixfr_mark(ni, n, oi, same ? o : look ? zone_image_find_name(oi, nt) : ZONE_IMAGE_NONE, add);
+      j++;
+    }
+    if (*n_del + *n_add > IXFR_MAX_DELTA) return false;
+  }
+  return true;
+}
+
+/* The `n` RRs marked in `set`, in file order. */
+static uint32_t *ixfr_collect(const zone_image_t *img, const uint8_t *set, size_t n) {
+  uint32_t *out = malloc((n ? n : 1) * sizeof(uint32_t));
+  size_t k = 0;
+  for (uint32_t seq = 0; out && k < n; seq++) {
+    const uint32_t rr = zone_image_seq_rr(img, seq);
+    if (set[rr >> 3] & (1u << (rr & 7))) out[k++] = rr;
+  }
+  return out;
 }
 
 static int ixfr_fill(const zone_image_t *img, const uint32_t *rrs, size_t n, dns_record_t *out, zone_arena_t *arena) {
@@ -381,14 +417,14 @@ void compute_ixfr_diff(zone_db_entry_t *entry, const zone_version_t *old_ver, co
   if (!ixfr_apex_serial(oi, &old_serial) || !ixfr_apex_serial(ni, &new_serial)) return;
   if ((int32_t)(new_serial - old_serial) <= 0) return;
 
-  uint32_t *del_rr = malloc((IXFR_MAX_DELTA + 1) * sizeof(uint32_t));
-  uint32_t *add_rr = malloc((IXFR_MAX_DELTA + 1) * sizeof(uint32_t));
+  uint32_t *del_rr = NULL, *add_rr = NULL;
+  size_t del_count = 0, add_count = 0;
   ixfr_txn_t *txn = NULL;
+  uint8_t *del_set = calloc((size_t)oi->n_rrs / 8 + 1, 1), *add_set = calloc((size_t)ni->n_rrs / 8 + 1, 1);   /* one bit for each RR */
+  if (!del_set || !add_set || !ixfr_compare(oi, ni, del_set, add_set, &del_count, &add_count)) goto out;
+  del_rr = ixfr_collect(oi, del_set, del_count);
+  add_rr = ixfr_collect(ni, add_set, add_count);
   if (!del_rr || !add_rr) goto out;
-  size_t del_count = ixfr_collect(oi, ni, del_rr, IXFR_MAX_DELTA);
-  if (del_count == (size_t)-1) goto out;
-  size_t add_count = ixfr_collect(ni, oi, add_rr, IXFR_MAX_DELTA - del_count);
-  if (add_count == (size_t)-1) goto out;
 
   txn = calloc(1, sizeof(ixfr_txn_t));
   if (!txn) goto out;
@@ -441,6 +477,8 @@ void compute_ixfr_diff(zone_db_entry_t *entry, const zone_version_t *old_ver, co
   zone_bytes_resident_add(txn->acct - 1, (int64_t)txn->bytes);
   pthread_mutex_unlock(&h->lock);
 out:
+  free(del_set);
+  free(add_set);
   free(del_rr);
   free(add_rr);
 }

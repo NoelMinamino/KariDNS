@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <time.h>
+#include "colliding_names.h"
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -9150,6 +9151,142 @@ static void test_m7_ixfr_delete_cost(void) {
     printf("  -> M7 cost passed.\n");
 }
 
+/* ---- M6: compute_ixfr_diff() goes along the canonical order of both images, not through their hash tables ---- */
+#undef compute_ixfr_diff
+static void diff_zone(zone_arena_t *a, const char *text, bool attrs) {
+    memset(a, 0, sizeof(*a));
+    zone_arena_init(a);
+    parse_error_t err = {0};
+    parse_context_t ctx = { .base_dir = ".", .default_origin = "example.com.", .is_standalone_mode = true, .err_out = &err };
+    char *buf = arena_strdup(a, text);
+    assert(buf && parse_zone_fast(buf, strlen(buf), a, &ctx) >= 0);
+    for (size_t i = 0; attrs && i < a->count; i++)                      /* (an A record with the TTL 61 or 62 is seen from one location / until a time) */
+        if (a->records[i].type_code == 1) {
+            if (a->records[i].ttl_value == 61) memcpy(a->records[i].tinydns_loc, "ab", 2);
+            if (a->records[i].ttl_value == 62) a->records[i].tinydns_ttd = 1234567;
+        }
+    assert(build_zone_index(a, false) == 0);
+    a->image = zone_image_freeze(a, "example.com.");
+    assert(a->image != NULL);
+}
+
+/* The RRs of img that are not in other, in file order, by the lookup of each owner in the hash table of the other image: the way of before.  Compared with got[]. */
+static int diff_reference(const zone_image_t *img, const zone_image_t *other, const dns_record_t *got, int n_got) {
+    int n = 0;
+    for (uint32_t seq = 0; seq < img->n_rrs; seq++) {
+        const uint32_t rr = zone_image_seq_rr(img, seq);
+        zone_arena_t s;
+        zone_arena_init(&s);
+        dns_record_t x, y;
+        assert(zone_image_rr_to_record(img, rr, &s, &x) == 0);
+        bool in = false;
+        const uint32_t id = zone_image_find_name(other, zone_image_name_text(img, zone_image_rr_name(img, rr)));
+        for (uint32_t k = id == ZONE_IMAGE_NONE ? 0 : zone_image_name_first_rr(other, id), e = id == ZONE_IMAGE_NONE ? 0 : k + zone_image_name_rr_count(other, id); k < e && !in; k++) {
+            assert(zone_image_rr_to_record(other, k, &s, &y) == 0);
+            in = x.type_code == y.type_code && x.class_val == y.class_val && x.ttl_value == y.ttl_value && dns_record_same_visibility(&x, &y) && compare_records(&x, &y, true);
+        }
+        if (!in) {
+            assert(n < n_got);
+            const dns_record_t *g = &got[n++];
+            assert(strcmp(g->name, x.name) == 0 && g->type_code == x.type_code && g->ttl_value == x.ttl_value && g->rdata_count == x.rdata_count && dns_record_same_visibility(g, &x));
+            for (int i = 0; i < x.rdata_count; i++) assert(strcmp(g->rdata[i], x.rdata[i]) == 0);
+        }
+        zone_arena_destroy(&s);
+    }
+    return n;
+}
+
+static void test_ixfr_diff_same_result(void) {
+    printf("[TEST] AXFR/IXFR: M6 the difference of two versions along the canonical order is the one of the lookup of each name...\n");
+    static const char *const owner[] = { "@", "a", "A", "b.a", "B.a", "*.a", "c.b.a", "x\\.y", "x.y", "\\001z", "\\200", "ab", "a-b", "z", "Zz.z", "aa", "\\065\\097" };
+    static const char *const data[] = { "60 A 192.0.2.1", "61 A 192.0.2.1", "62 A 192.0.2.1", "60 A 192.0.2.2", "60 TXT \"a\"", "60 TXT \"A\"", "60 MX 1 m.a", "60 MX 1 M.A",
+                                        "60 NS ns.b", "70 NS ns.b", "60 TYPE65300 \\# 2 4142", "60 TYPE65300 \\# 2 6162" };
+    enum { NO = sizeof(owner) / sizeof(owner[0]), ND = sizeof(data) / sizeof(data[0]), NL = NO * ND };
+    static char text[2][NL * 64 + 256];
+    long deleted = 0, added = 0;
+    int perm = 0;
+    srandom(20261215);
+    for (int round = 0; round < 1500; round++) {
+        bool in[NL];
+        int order[NL];
+        const int dense = 1 + (int)(random() % 9), change = (int)(random() % 6);
+        for (int i = 0; i < NL; i++) { order[i] = i; in[i] = random() % 10 < dense; }
+        for (int v = 0; v < 2; v++) {
+            size_t o = (size_t)snprintf(text[v], sizeof(text[v]), "$ORIGIN example.com.\n$TTL 60\n@ IN SOA ns1 admin %d 7200 3600 1209600 300\n", 100 + v);
+            if (v == 1) for (int i = 0; i < NL; i++) if (random() % 20 < change) in[i] = !in[i];
+            if (random() % 2) for (int i = NL - 1; i > 0; i--) { const int k = (int)(random() % (i + 1)), t = order[i]; order[i] = order[k]; order[k] = t; }
+            for (int i = 0; i < NL; i++)
+                if (in[order[i]]) o += (size_t)snprintf(text[v] + o, sizeof(text[v]) - o, "%s %s\n", owner[order[i] / ND], data[order[i] % ND]);
+        }
+        zone_arena_t a, b;
+        diff_zone(&a, text[0], true);
+        diff_zone(&b, text[1], true);
+        if (round % 10 == 9) (round % 20 == 9 ? a.image : b.image)->n_canon = 0;      /* an image without the canonical order: every name is looked up */
+        perm += a.image->off_perm != 0;
+        zone_db_entry_t e;
+        memset(&e, 0, sizeof(e));
+        e.domain = "example.com.";
+        pthread_mutex_init(&e.ixfr_history.lock, NULL);
+        compute_ixfr_diff(&e, &a.ver, &b.ver);
+        assert(e.ixfr_history.count == 1);
+        const ixfr_txn_t *t = e.ixfr_history.entries[0];
+        assert(diff_reference(a.image, b.image, t->deleted, t->deleted_count) == t->deleted_count);
+        assert(diff_reference(b.image, a.image, t->added, t->added_count) == t->added_count);
+        deleted += t->deleted_count;
+        added += t->added_count;
+        ixfr_history_clear(&e.ixfr_history);
+        pthread_mutex_destroy(&e.ixfr_history.lock);
+        zone_arena_destroy(&a);
+        zone_arena_destroy(&b);
+    }
+    assert(deleted > 10000 && added > 10000 && perm > 300);
+    printf("  -> M6 same difference passed (%ld deleted, %ld added).\n", deleted, added);
+}
+
+/* M6_NAMES names with one hash (kind 1), or names of the same length (kind 0); the second version has one record more: the CPU time of the difference */
+static double diff_cost(char blk[M6_BLOCKS][2][8], int kind) {
+    const size_t cap = 256 + (size_t)M6_NAMES * 130;
+    char *text = malloc(cap);
+    assert(text != NULL);
+    zone_arena_t z[2];
+    for (int v = 0; v < 2; v++) {
+        size_t o = (size_t)snprintf(text, cap, "$ORIGIN example.com.\n$TTL 60\n@ IN SOA ns1 admin %d 7200 3600 1209600 300\n", 100 + v);
+        if (v) o += (size_t)snprintf(text + o, cap - o, "new IN A 192.0.2.9\n");
+        for (int i = 0; i < M6_NAMES; i++) {
+            char name[128], d[8];
+            m6_name(blk, i, name, sizeof(name));
+            if (kind == 0) { snprintf(d, sizeof(d), "%06d", i); memcpy(name, d, 6); }
+            o += (size_t)snprintf(text + o, cap - o, "%s IN A 192.0.2.1\n", name);
+        }
+        diff_zone(&z[v], text, false);
+    }
+    free(text);
+    zone_db_entry_t e;
+    memset(&e, 0, sizeof(e));
+    e.domain = "example.com.";
+    pthread_mutex_init(&e.ixfr_history.lock, NULL);
+    const double t0 = m7_cpu();
+    compute_ixfr_diff(&e, &z[0].ver, &z[1].ver);
+    const double used = m7_cpu() - t0;
+    assert(e.ixfr_history.count == 1 && e.ixfr_history.entries[0]->deleted_count == 1 && e.ixfr_history.entries[0]->added_count == 2);
+    ixfr_history_clear(&e.ixfr_history);
+    pthread_mutex_destroy(&e.ixfr_history.lock);
+    zone_arena_destroy(&z[0]);
+    zone_arena_destroy(&z[1]);
+    return used;
+}
+
+static void test_ixfr_diff_colliding_names(void) {
+    printf("[TEST] AXFR/IXFR: M6 the difference of two versions with names chosen to have one hash...\n");
+    static char blk[M6_BLOCKS][2][8];
+    const bool ok = m6_blocks(blk);
+    assert(ok);
+    const double normal = diff_cost(blk, 0), one = diff_cost(blk, 1);
+    printf("  %d names: %.4f s of CPU time, with one hash %.4f s\n", M6_NAMES, normal, one);
+    assert(one < 20 * normal + 0.1);                                    /* (before: some hundred times) */
+    printf("  -> M6 difference of colliding names passed.\n");
+}
+
 static void test_sr_i2_size_limits(void) {
     printf("[TEST] AXFR/IXFR: I2 max-zone-records / max-zone-bytes of an inbound transfer...\n");
     uint8_t p1[2048];
@@ -10195,6 +10332,8 @@ int main(void) {
     test_m7_ixfr_delete_same_result();
     test_m7_ixfr_missing_record();
     test_m7_ixfr_delete_cost();
+    test_ixfr_diff_same_result();
+    test_ixfr_diff_colliding_names();
     test_sr_i2_size_limits();
     test_sr_i2_tsig_unsigned_run();
     test_sr_i3_tagdef_limits();
