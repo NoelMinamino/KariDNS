@@ -1511,17 +1511,17 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **tinydns data / PowerDNS rows**, external audit of 2026-12 (#415): a tinydns record is never made with a NULL string when the arena is full (the parse fails); numbers
   are read over their length; an escaped dot (`a\.b`) is no label border in the occlusion, empty-non-terminal and NSEC `ordername` code of a presigned zone, and a NUL octet in a
   LUA string is `\000` in its row, not the end of the code.
-- **A NOTIFY that came during a transfer of the zone was lost** (#TBD): the secondary answered it, and forgot it when it saw that a transfer was running. When the primary had changed
+- **A NOTIFY that came during a transfer of the zone was lost** (#464): the secondary answered it, and forgot it when it saw that a transfer was running. When the primary had changed
   again after that transfer began, the secondary served the older version until the next refresh time (hours, or a day). The request is now kept and served right after the
   transfer, as BIND does. The same holds for `karictl retransfer` and for `karictl reload <zone>` of a secondary: the command was lost when the running transfer installed
   its version, or it kept that version out of the stored copy. It now starts from the beginning when the transfer is over.
-- **TCP clients that do not read their answers held the server up** (#TBD): the thread that had made an answer waited up to `tcp-idle-timeout` for the client to take it, and served nobody
+- **TCP clients that do not read their answers held the server up** (#464): the thread that had made an answer waited up to `tcp-idle-timeout` for the client to take it, and served nobody
   else meanwhile: not its other TCP connections, not its UDP queries. The threads of the forward and program zones waited the same way. No thread waits for a client now: the
   part of an answer that the client does not take at once stays with its connection, which is not read meanwhile, and goes out when the client reads again. The limit is as before,
   `tcp-idle-timeout` for each answer, then the connection is reset. An answer that is taken at once (nearly all of them) is sent as before. Zone transfers have a thread each and are not changed.
-- **A query with thousands of questions was read to its end before it was refused** (#TBD): more than one question is a FORMERR (RFC 9619), but all of them were read and compared first.
+- **A query with thousands of questions was read to its end before it was refused** (#464): more than one question is a FORMERR (RFC 9619), but all of them were read and compared first.
   With more than 64 questions KariDNS now answers FORMERR at once, without the questions. Up to 64 it answers as BIND does, as before.
-- **An answer could hold a name that points to itself** (#TBD): when the RRset of an extra type (MQTYPE) or a referral did not fit and was taken out of the answer, the table of the name
+- **An answer could hold a name that points to itself** (#464): when the RRset of an extra type (MQTYPE) or a referral did not fit and was taken out of the answer, the table of the name
   compression kept the names of that part, and what was written there next could point to one of them, for example the SOA of a NODATA answer. Only names that are part of the
   answer are pointed to now.
 - Test-timing flakes fixed on the way (#189, #190, #207, #231, #232, #235 and the `tests:` pull requests) change no
@@ -1532,7 +1532,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 Numbers are from the pull request bodies. They are measurements on the project's lab hosts (FreeBSD 15.1; the
 server on the 8-CPU Xeon test server with 8 CPUs and a one-queue em0, or on a VM; the client on another host), not guarantees.
 
-- **A name that does not exist costs the same however many labels it has** (#TBD): the search for a wildcard, a DNAME and the closest encloser went up the name one label at a time
+- **A name that does not exist costs the same however many labels it has** (#464): the search for a wildcard, a DNAME and the closest encloser went up the name one label at a time
   and searched the zone at each, once more for each type of an MQTYPE query. Now the search that shows that the name does not exist also gives the closest ancestor that can exist, and
   the walks begin there. The answers are the same (9 million questions to 30,000 random zones, octet by octet). 200,000 names with a wildcard, one CPU: a name of 120 labels 109 -> 1.6 us, one
   of 5 labels 2.7 -> 0.8 us, one of 1 label 0.68 -> 0.73 us; a name that exists 0.21 us as before.
