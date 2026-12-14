@@ -1613,6 +1613,8 @@ void dbreg_busy_clear(const char *view, const char *name);
 /* ZONE_DELETE: forget the zone; its entry leaves the view snapshot with the next snapshot_apply_db_delta().  1:
  * removed, 0: not registered or registered with another source id (nothing done), -1: the store could not delete the zone's record (the zone stays). */
 int dbreg_delete(const char *view, const char *name, int64_t source_id);
+enum { DBREG_OWN_NONE = 0, DBREG_OWN_KNOWN, DBREG_OWN_READY };
+int dbreg_own_zone(const char *view, const char *name, bool locked);     /* D17-1: does the database have a zone of this name, and can it answer (dns_snapshot_rcu.c) */
 /* Publish the queued additions and removals (beta design 4.4, D1a): the directory of each view is changed in place, element by
  * element (no copy of the index unless it has to grow), and a new snapshot that shares the directories is published; what left
  * the index is freed once the readers that can still see it are gone.  Returns the number of elements added plus removed,

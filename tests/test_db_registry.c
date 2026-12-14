@@ -10,9 +10,8 @@
  *  3. D-PRIO: a configured zone hides a DB zone, the DB zone comes back when the configured zone is removed.
  *  4. dbcfg: zone_entry_config() returns it for DB zones, a replaced block is retired and freed.
  *  5. concurrent readers while zones are added and removed: a reader never sees a DB zone without its image.
- *  6. (B6a) D17-1: a catalog member with the name of a DB zone hides it (catalog delta), the DB zone returns when the
- *     member leaves, a DB zone committed behind an existing member is hidden; dbreg_find_info(), dbreg_counts2(),
- *     dbreg_snapshot_entry().
+ *  6. D17-1: a DB zone wins over a catalog member of its name, whichever came first (the delta and the full rebuild give it the name); when it
+ *     leaves the tick makes the member; a DB zone without a version, two views; dbreg_find_info(), dbreg_counts2(), dbreg_snapshot_entry().
  *  7. the reload fast path: an unchanged zone set takes the old view over (the same zone directory, the pending queue
  *     survives, match-clients and options { ixfr-history } still apply); a zone { } added, removed or retyped, or a view
  *     added, rebuilds from the registry; the queue of a view that left is dropped.
@@ -45,6 +44,7 @@
 #include "../dns_zone_image.h"
 #include "../dns_db_stream.h"
 #include "../dns_alias.h"
+#include "../dns_catalog_zone.h"
 #include "../dns_utils.h"
 #include "db/xfr_mocks.h"
 
@@ -715,30 +715,39 @@ static void test_shadowing(void) {
 }
 
 /* ---------------------------------------------------------------- 6. D17-1 */
-static void test_catalog_member_wins(void) {
-    printf("[TEST] DB registry: a catalog member hides a DB zone of the same name and gives it back...\n");
+static int tick_list(const char *view, const zone_db_entry_t *e, bool *in_list);
+/* what serves the name in the view: the entry (NULL: nothing) */
+static zone_db_entry_t *served(const char *view, const char *name) {
+    zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+    zone_db_entry_t *e = find_zone_exact_in_view(snapshot_find_view(s, view), name);
+    release_zone_snapshot(s);
+    return e;
+}
+static bool member_served(const char *view, const char *name) {
+    const zone_db_entry_t *e = served(view, name);
+    return e && e->is_catalog_member && e->source == ZONE_SRC_CATALOG;
+}
+
+static void test_own_zone_wins(void) {
+    printf("[TEST] DB registry: a DB zone takes the name from a catalog member and gives it back when it leaves...\n");
     char path[300];
     snprintf(path, sizeof(path), "%s/cat.zone", g_dir);
     FILE *f = fopen(path, "w");
     fputs("$ORIGIN cat.test.\n$TTL 300\n@ IN SOA ns h 1 2 3 4 5\n@ IN NS ns\nns IN A 192.0.2.9\nversion IN TXT \"2\"\n"
-          "uid1.zones IN PTR m1.test.\n", f);
+          "uid1.zones IN PTR m1.test.\nuid2.zones IN PTR m2.test.\n", f);
     fclose(f);
-    server_config_t *cfg = load_conf("view \"default\" { match-clients { any; };\n"
-                                     "  zone \"cat.test\" { type master; file \"%s\"; catalog-zone yes; }; };\n", path);
-    rebuild(cfg);                                                   /* the catalog zone lists m1.test as a member */
-    zone_db_entry_t *cat = NULL, *member = NULL;
-    {
-        zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
-        view_snapshot_t *v = snapshot_find_view(s, "default");
-        cat = find_zone_exact_in_view(v, "cat.test.");
-        member = find_zone_exact_in_view(v, "m1.test.");
-        release_zone_snapshot(s);
-    }
-    if (member) remember_name(member, "m1.test.");    /* its address may be one a freed entry of an earlier test had */
+    server_config_t *cfg = load_conf("view \"v1\" { match-clients { 192.0.2.1; };\n"
+                                     "  zone \"cat.test\" { type master; file \"%s\"; catalog-zone yes; }; };\n"
+                                     "view \"default\" { match-clients { any; };\n"
+                                     "  zone \"cat.test\" { type master; file \"%s\"; catalog-zone yes; }; };\n", path, path);
+    rebuild(cfg);                                                   /* the catalog zone lists m1.test and m2.test as members, in both views */
+    zone_db_entry_t *cat = served("default", "cat.test."), *member = served("default", "m1.test.");
     CHECK(cat != NULL);
-    CHECK(member && member->is_catalog_member && member->source == ZONE_SRC_CATALOG);
+    CHECK(member_served("default", "m1.test.") && member_served("default", "m2.test.") && member_served("v1", "m1.test."));
+    catalog_recheck_tick();
+    CHECK(served("default", "m1.test.") == member);
 
-    /* a DB zone that arrives behind the member: committed, hidden, never queued; another one is served */
+    /* -- the member first, then a DB zone of its name: the next delta gives it the name, in one snapshot.  Another DB zone comes with it, and the other view keeps its member */
     dbreg_info_t info[2];
     zone_db_entry_t *d = new_entry("default", "m1.test.");
     {
@@ -747,75 +756,121 @@ static void test_catalog_member_wins(void) {
         zone_msg(&m, "m1.test.", 3, 2);
         CHECK(install_msgs(d, "m1.test.", 5, &m, 1, why, sizeof(why), NULL) == 0);
         uint8_t dg[32] = { 1 };
-        bool sh = false;
-        CHECK(dbreg_commit("default", "m1.test.", d, true, 41, 3, dg, &sh) == 0 && sh);
-        CHECK(dbreg_pending_count() == 0);
+        bool sh = true;
+        CHECK(dbreg_commit("default", "m1.test.", d, true, 41, 3, dg, &sh) == 0 && !sh);      /* (not said to be hidden: it is until the delta only) */
+        CHECK(dbreg_pending_count() == 1);
+        CHECK(served("default", "m1.test.") == member);             /* (the member answers until then) */
+        CHECK(dbreg_find_info("default", "m1.test.", info, 1) == 1 && info[0].shadowed && info[0].shadow_by == DBREG_SH_CATALOG);
     }
     zone_db_entry_t *other = add_zone("default", "other.test.", 3, 2, 42);
-    CHECK(snapshot_apply_db_delta() == 1);
-    CHECK(!in_snapshot("default", d) && in_snapshot("default", other) && in_snapshot("default", member));
+    CHECK(snapshot_apply_db_delta() == 3);                          /* the member goes, two zones come */
+    CHECK(served("default", "m1.test.") == d && in_snapshot("default", other));
+    CHECK(member_served("default", "m2.test.") && member_served("v1", "m1.test."));
+    CHECK(dbreg_pending_count() == 0);
     CHECK(dbreg_find_info(NULL, "M1.test", info, 2) == 1);          /* any case, no trailing dot, every view */
     CHECK(strcmp(info[0].view, "default") == 0 && info[0].source_id == 41 && info[0].serial == 3 && info[0].has_entry);
-    CHECK(info[0].shadowed && info[0].shadow_by == DBREG_SH_CATALOG && info[0].last_result == DBREG_APPLIED);
+    CHECK(!info[0].shadowed && info[0].shadow_by == DBREG_SH_NONE && info[0].last_result == DBREG_APPLIED);
     CHECK(dbreg_find_info("nosuchview", "m1.test.", info, 2) == 0 && dbreg_find_info(NULL, "nothere.test.", info, 2) == 0);
     size_t total, rej, shc, shk;
     dbreg_counts2(&total, &rej, &shc, &shk);
-    CHECK(total == 2 && rej == 0 && shc == 0 && shk == 1);
-    {
-        zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
-        CHECK(dbreg_snapshot_entry(s, "default", "m1.test.") == NULL);      /* hidden: not served */
-        CHECK(dbreg_snapshot_entry(s, "default", "other.test.") == other);
-        release_zone_snapshot(s);
-    }
-
-    /* the member leaves (a catalog update, delta mode): the DB zone is served in the same snapshot */
-    catalog_member_id_t *none = calloc(1, sizeof(*none));
-    CHECK(none != NULL);
-    CHECK(rebuild_zone_db_snapshot(NULL, "default", cat, NULL, none, 0) != NULL);
-    CHECK(in_snapshot("default", d) && in_snapshot("default", other));
-    CHECK(dbreg_find_info(NULL, "m1.test.", info, 2) == 1 && !info[0].shadowed && info[0].shadow_by == DBREG_SH_NONE);
-    dbreg_counts2(&total, &rej, &shc, &shk);
-    CHECK(total == 2 && shc == 0 && shk == 0);
+    CHECK(total == 2 && rej == 0 && shc == 0 && shk == 0);
     {
         zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
         CHECK(dbreg_snapshot_entry(s, "default", "m1.test.") == d);
+        CHECK(dbreg_snapshot_entry(s, "default", "other.test.") == other);
         release_zone_snapshot(s);
     }
-
-    /* the member comes back (a catalog update that adds it): the served DB zone leaves the view */
-    catalog_member_id_t *one = calloc(1, sizeof(*one));
-    CHECK(one != NULL);
-    snprintf(one[0].unique_id, sizeof(one[0].unique_id), "uid1");
-    snprintf(one[0].domain, sizeof(one[0].domain), "m1.test.");
-    CHECK(rebuild_zone_db_snapshot(NULL, "default", cat, NULL, one, 1) != NULL);
-    CHECK(!in_snapshot("default", d) && in_snapshot("default", other));
     {
-        zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
-        zone_db_entry_t *m = find_zone_exact_in_view(snapshot_find_view(s, "default"), "m1.test.");
-        CHECK(m && m != d && m->source == ZONE_SRC_CATALOG && m->is_catalog_member);
-        release_zone_snapshot(s);
+        bool in_tick = true;
+        (void)tick_list("default", d, &in_tick);
+        CHECK(!in_tick);
     }
-    CHECK(dbreg_find_info(NULL, "m1.test.", info, 1) == 1 && info[0].shadowed && info[0].shadow_by == DBREG_SH_CATALOG);
-    CHECK(dbreg_lookup_entry("default", "m1.test.") == d);          /* still registered */
 
-    /* a new version of the hidden zone stays hidden */
+    /* -- the DB zone first, then the member: an update of the catalog that lists the name, also one that was told before the zone came (delta mode, by hand) */
+    const zone_config_t *zcfg = find_zone_config_in_view(cfg, "default", "cat.test.");
+    for (int round = 0; round < 2; round++) {
+        if (round == 0) {
+            catalog_process_membership(cat, zcfg, "default");
+        } else {
+            catalog_member_id_t *one = calloc(1, sizeof(*one));
+            CHECK(one != NULL);
+            snprintf(one[0].unique_id, sizeof(one[0].unique_id), "uid9");
+            snprintf(one[0].domain, sizeof(one[0].domain), "m1.test.");
+            CHECK(rebuild_zone_db_snapshot(NULL, "default", cat, zcfg, one, 1) != NULL);
+            CHECK(zone_xr(cat)->catalog_member_count == 0);
+            catalog_process_membership(cat, zcfg, "default");       /* (m2.test is back) */
+        }
+        CHECK(served("default", "m1.test.") == d && dbreg_lookup_entry("default", "m1.test.") == d);
+        CHECK(member_served("default", "m2.test."));
+        CHECK(dbreg_find_info("default", "m1.test.", info, 1) == 1 && !info[0].shadowed);
+    }
+    /* a new version of the zone, and the full rebuild (the catalog file still lists the member) */
+    (void)add_zone("default", "m1.test.", 4, 1, 41);
+    (void)snapshot_apply_db_delta();
+    rebuild(cfg);
+    CHECK(served("default", "m1.test.") == d && in_snapshot("default", other) && member_served("default", "m2.test."));
+
+    /* -- nothing left: a tick does nothing (no catalog is processed, no snapshot is published) */
+    uint64_t gen0 = atomic_load(&g_zone_db_rebuild_gen);
+    CHECK(!atomic_load(&g_catalog_recheck));
+    catalog_recheck_tick();
+    CHECK(atomic_load(&g_zone_db_rebuild_gen) == gen0);
+
+    /* -- the DB zone leaves: the tick makes the member, before the delta of the delete and after it (the element of the zone is freed once) */
+    for (int round = 0; round < 2; round++) {
+        CHECK(dbreg_delete("default", "m1.test.", 41) == 1);
+        CHECK(atomic_load(&g_catalog_recheck));
+        if (round == 1) CHECK(snapshot_apply_db_delta() == 1 && !name_in_snapshot("default", "m1.test."));
+        catalog_recheck_tick();
+        CHECK(member_served("default", "m1.test.") && in_snapshot("default", other));
+        CHECK(atomic_load(&g_zone_db_rebuild_gen) > gen0);
+        gc_snapshot_wait_idle();                                    /* (what the snapshot before left is freed: the element of the zone is not among it, the queue of the delta has it) */
+        (void)snapshot_apply_db_delta();
+        CHECK(member_served("default", "m1.test."));
+        zone_retire_process(true);
+        gen0 = atomic_load(&g_zone_db_rebuild_gen);
+        catalog_recheck_tick();
+        CHECK(atomic_load(&g_zone_db_rebuild_gen) == gen0);
+        /* no member is passed over now: the delete of another zone asks for nothing */
+        CHECK(atomic_load(&g_catalog_skipped) == 0);
+        (void)add_zone("default", "third.test.", 1, 1, 44);
+        (void)snapshot_apply_db_delta();
+        CHECK(dbreg_delete("default", "third.test.", 44) == 1 && !atomic_load(&g_catalog_recheck));
+        (void)snapshot_apply_db_delta();
+        /* a full rebuild between the commit and the delta: the rebuild gives the name to the zone */
+        d = add_zone("default", "m1.test.", 5, 1, 41);
+        if (round == 0) rebuild(cfg);
+        (void)snapshot_apply_db_delta();
+        CHECK(served("default", "m1.test.") == d && member_served("default", "m2.test."));
+    }
+
+    /* -- a DB zone without a version (every one was refused): no member is made over it; a member that has data stays until the zone has a version, one that has none goes */
+    CHECK(dbreg_delete("default", "m1.test.", 41) == 1);
+    (void)snapshot_apply_db_delta();
+    CHECK(dbreg_reject("default", "m1.test.", 45, "test"));
+    catalog_recheck_tick();
+    CHECK(!name_in_snapshot("default", "m1.test."));
+    zone_db_entry_t *m2 = served("default", "m2.test.");
     {
         msg_t m;
         char why[128];
-        zone_msg(&m, "m1.test.", 4, 1);
-        CHECK(install_msgs(d, "m1.test.", 4, &m, 1, why, sizeof(why), NULL) == 0);
-        uint8_t dg[32] = { 2 };
-        bool sh = false;
-        CHECK(dbreg_commit("default", "m1.test.", d, false, 41, 4, dg, &sh) == 0 && sh);
-        CHECK(dbreg_find_info("default", "m1.test.", info, 1) == 1 && info[0].shadowed && info[0].serial == 4);
-        CHECK(!in_snapshot("default", d));
+        zone_msg(&m, "m2.test.", 1, 1);
+        CHECK(m2 && install_msgs(m2, "m2.test.", 4, &m, 1, why, sizeof(why), NULL) == 0);
     }
-
-    /* the full rebuild (the catalog file still lists the member) lets the member win too */
-    rebuild(cfg);
-    CHECK(!in_snapshot("default", d));
-    CHECK(name_in_snapshot("default", "m1.test."));
-    CHECK(in_snapshot("default", other));
+    CHECK(dbreg_reject("default", "m2.test.", 46, "test"));
+    catalog_process_membership(cat, zcfg, "default");
+    CHECK(served("default", "m2.test.") == m2);
+    d = add_zone("default", "m2.test.", 2, 1, 46);
+    (void)snapshot_apply_db_delta();
+    CHECK(served("default", "m2.test.") == d);
+    CHECK(dbreg_delete("default", "m2.test.", 46) == 1);
+    catalog_recheck_tick();
+    CHECK(member_served("default", "m2.test."));
+    CHECK(dbreg_reject("default", "m2.test.", 46, "test"));
+    catalog_process_membership(cat, zcfg, "default");               /* (the member made just now has no data) */
+    CHECK(!name_in_snapshot("default", "m2.test."));
+    CHECK(member_served("v1", "m1.test.") && member_served("v1", "m2.test."));
+    (void)snapshot_apply_db_delta();
     zone_retire_process(true);
     dbreg_reset();
 }
@@ -1228,7 +1283,7 @@ static void test_secondary_entries(void) {
     const zone_config_t *cc = zone_entry_config(NULL, cat);
     CHECK(cc && cc->is_catalog && cc->type && strcmp(cc->type, "slave") == 0);
     CHECK(dbreg_commit("default", "cat.test.", cat, true, 12, 0, dg, &shd) == 0);
-    /* a primary DB zone that the member of the catalog will hide */
+    /* a primary DB zone whose name the catalog lists too: no member is made of it (D17-1) */
     zone_db_entry_t *hid = add_zone("default", "m1.test.", 3, 1, 13);
     CHECK(snapshot_apply_db_delta() >= 2 && in_snapshot("default", cat) && in_snapshot("default", hid));
     catalog_member_id_t *desired = calloc(2, sizeof(*desired));
@@ -1247,11 +1302,10 @@ static void test_secondary_entries(void) {
         release_zone_snapshot(s);
     }
     CHECK(mem2 && mem2->is_catalog_member && mem2->is_secondary && zone_xr(mem2)->catalog_master != NULL);
-    CHECK(tick_list("default", mem2, &in_tick) == 3 && in_tick);                  /* the consumer and its two members */
+    CHECK(tick_list("default", mem2, &in_tick) == 2 && in_tick);                  /* the consumer and its member */
     CHECK(mem2 && strcmp(zone_xr(mem2)->catalog_master->ip, "192.0.2.1") == 0 && zone_xr(mem2)->catalog_master->port == 5300 &&
           strcmp(zone_xr(mem2)->catalog_master->zone_key, "k1") == 0 && zone_xr(mem2)->catalog_master->key[0] == '\0');   /* the masters and the tsig-key of the consumer (a database zone's primaries have no key of their own) */
-    CHECK(mem1 && mem1 != hid && mem1->is_catalog_member);                                  /* D17-1: the member wins */
-    CHECK(!in_snapshot("default", hid) && dbreg_find_info("default", "m1.test.", info, 1) == 1 && info[0].shadowed);
+    CHECK(mem1 == hid && in_snapshot("default", hid) && dbreg_find_info("default", "m1.test.", info, 1) == 1 && !info[0].shadowed);     /* D17-1: the DB zone wins */
 
     /* 0.7 B2: a member with ALIAS records goes with its consumer: the delta that takes it out of the index asks the alias thread to scan */
     {
@@ -1261,7 +1315,7 @@ static void test_secondary_entries(void) {
         CHECK(mem2 && install_msgs(mem2, "m2.test.", 5, &am, 1, why2, sizeof(why2), NULL) == 0);
     }
     uint64_t an0 = alias_test_notices();
-    /* the consumer's row is deleted: it leaves with its members, and the DB zone they hid is served again */
+    /* the consumer's row is deleted: it leaves with its members, and the DB zone is served as before */
     CHECK(dbreg_delete("default", "cat.test.", 12) == 1);
     CHECK(alias_test_notices() == an0);
     CHECK(snapshot_apply_db_delta() >= 1);
@@ -3699,7 +3753,7 @@ int main(void) {
     test_registry_delta();
     test_incremental_delta();
     test_shadowing();
-    test_catalog_member_wins();
+    test_own_zone_wins();
     test_dbcfg();
     test_zcfg_cache();
     test_zcfg_cache_reload();

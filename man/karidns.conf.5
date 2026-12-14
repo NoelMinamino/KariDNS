@@ -3781,32 +3781,30 @@ database whose name is also defined by a \fBzone { }\fR of \fBkaridns.conf\fR (a
 configured zone answers, a warning is logged, \fBkarictl dbstatus\fR says
 \fBshadowed (hidden by a zone in karidns.conf)\fR, and the DB zone is served
 again at the next reload after the configured zone is removed. A catalog member
-of the same name hides the database zone too, on every path (a catalog update, a
-full reconfiguration, and a database zone that arrives after the member): the
-member answers, \fBkarictl dbstatus\fR says \fBshadowed (hidden by a catalog
-member)\fR, and the database zone comes back as soon as the catalog drops the
-member. The settings of a DB zone (who may transfer it or update it,
-\fBalso\-notify\fR, \fBixfr\-history\fR, ...) come from its \fBdomainmetadata\fR
-and its profile and are applied as described under "Settings of database zones"
-below; a zone without any runs with the defaults, so transfers and dynamic
-updates are refused. \fBReload.\fR The loader keeps a list of what the server
-has (view, zone, \fBdomains.id\fR, serial and the digest of the stream it sent)
-and, on \fBkarictl reload\fR, compares it with the database in one snapshot: new
-zones, zones whose serial differs, zones the change log lists (an edit that
-keeps the serial; the change log needs \fBdb/karidns_ext.sqlite3.sql\fR or
-\fBdb/karidns_ext.pgsql.sql\fR, which also ship the other \fBkaridns_*\fR
-tables; without it only serials are compared and the loader logs that once) and
-zones whose last version was refused are read and converted, and a converted
-zone whose digest is the one the server has is not sent. A zone that is no
-longer in the database gets a \fBZONE_DELETE\fR and leaves the server with the
-next batch. \fBbulk\-threshold\fR decides how a diff reads: above that
-percentage of the source's zones one scan of all records (skipping the
-unchanged), below it one query per zone. A restarted loader (or a changed
-source) compares every zone by digest and sends only what differs from the
-server's list, so a loader restart does not resend the zones. \fBkarictl reload
-<zone> [force]\fR reads one zone, also one that was just added to the database;
-see \fBkarictl(8)\fR. A zone whose last version was refused is offered again by
-every reload and every loader restart until it is accepted.
+of the same name does not hide the database zone: the server's own zone wins
+over what a catalog lists, as a zone of \fBkaridns.conf\fR does (see
+"Precedence" under "Database zone types" below). The settings of a DB zone (who
+may transfer it or update it, \fBalso\-notify\fR, \fBixfr\-history\fR, ...) come
+from its \fBdomainmetadata\fR and its profile and are applied as described under
+"Settings of database zones" below; a zone without any runs with the defaults,
+so transfers and dynamic updates are refused. \fBReload.\fR The loader keeps a
+list of what the server has (view, zone, \fBdomains.id\fR, serial and the digest
+of the stream it sent) and, on \fBkarictl reload\fR, compares it with the
+database in one snapshot: new zones, zones whose serial differs, zones the
+change log lists (an edit that keeps the serial; the change log needs
+\fBdb/karidns_ext.sqlite3.sql\fR or \fBdb/karidns_ext.pgsql.sql\fR, which also
+ship the other \fBkaridns_*\fR tables; without it only serials are compared and
+the loader logs that once) and zones whose last version was refused are read and
+converted, and a converted zone whose digest is the one the server has is not
+sent. A zone that is no longer in the database gets a \fBZONE_DELETE\fR and
+leaves the server with the next batch. \fBbulk\-threshold\fR decides how a diff
+reads: above that percentage of the source's zones one scan of all records
+(skipping the unchanged), below it one query per zone. A restarted loader (or a
+changed source) compares every zone by digest and sends only what differs from
+the server's list, so a loader restart does not resend the zones. \fBkarictl
+reload <zone> [force]\fR reads one zone, also one that was just added to the
+database; see \fBkarictl(8)\fR. A zone whose last version was refused is offered
+again by every reload and every loader restart until it is accepted.
 .PP
 .RS 2
 .nf
@@ -5343,52 +5341,52 @@ compact image of every database zone (a primary: not a secondary, not a catalog
 consumer) with its serial, source id and the digest the loader sent, and a name
 index (\fBix\fR, a hash table in a file) that the query path looks into at every
 suffix of the query name, after the zones of \fBkaridns.conf\fR, the catalog
-members and the secondaries (they hide a database zone of the same name, and a
-longer database apex still wins over a shorter static one). A zone that is
-stored and \fBnot in memory costs the Backend no heap at all\fR: no directory
-element, no counters, no apex summary; only a zone in memory has an element
-(found by a lock-free table from the zone's id), and attaching or taking out a
-zone publishes no zone-database snapshot. The install of a zone (a batch of the
-loader, a fetch) writes it to the store before it is registered; a zone the
-database deletes is deleted from the store. What was written survives \fBkill
-\-9\fR (a journal is replayed at the next start) and is durable against power
-loss after the next commit (the end of a batch, at the latest after 100 ms; a
-checkpoint every 30 s). Commits and checkpoints are made by the store's flusher
-threads without the store's writer mutex, and a growth of the name index is
-built beside it: the flush of the tables at a checkpoint (seconds at millions of
-zones, more on ZFS) and the build of a bigger index do not hold up the threads
-that record zones (\fBstore.lock.*\fR, docs/karictl.md). The flush writes each
-dirty page once and then waits for the disk (on ZFS a flush that wrote and
-committed page by page did not end while the writers went on: up to 12 minutes
-at a 10M-zone first fill, with a journal of 3 GB). A commit switches the journal
-to the next file (made ahead) and syncs the one before, so the threads that
-record zones never append to a file that a sync holds, and the image of a
-changed zone is written to its segment before the store's writer mutex is taken
-(0.7). The journal is bounded: when it reaches twice its limit (100 MiB) before
-a checkpoint could cut it, the pass of the loader waits for that checkpoint
-between two groups of entries (no lock is held: queries, lookups and bodies go
-on), and the thread that answers the lookups waits only at four times the limit
-(\fBstore.journal.limit_waits\fR, a WARNING at most once a minute: the disk does
-not keep up with the writes), so a restart after \fBkill \-9\fR replays at most
-that. A stop does not wait for a checkpoint in progress: it is left and the
-clean checkpoint of the stop flushes everything. A normal stop ends with a clean
-checkpoint: the next start reports a clean store and reads no journal; after
-\fBkill \-9\fR the journal is replayed (and after a power loss or crash of the
-host the derived tables are rebuilt, \fBkarictl store\fR says so). With the
-store on and a loader that offers it (0.7, the store protocol;
-docs/karidns-dbloader.md), the loader keeps no table of the zones: it lists them
-to the Backend (a pass) or says which changed (the change log from a cursor that
-the store keeps), the Backend makes a record for each zone at once (the name
-index is complete when the pass ends) and fetches the bodies in the background,
-a few at a time and after the queries; a query for a zone that has no body yet
-is read from the database and answered; a restart with the store transfers no
-zone, only the changes after the cursor arrive. A pass that lists fewer zones
-than the store holds deletes the zones it does not list (the sweep),
-\fBexcept\fR when that would be more than 20 percent of the view's zones and
-more than 1,000: the \fBmass-delete guard\fR deletes nothing then, keeps
-serving, logs \fBERROR\fR and shows it in \fBkarictl dbstatus\fR and \fBkarictl
-store\fR (\fBstore.recon.guard.*\fR); \fBkarictl reload \-force\fR is the
-operator's release (the pass it asks for deletes them). The hold survives a
+members and the secondaries (a zone of \fBkaridns.conf\fR hides a database zone
+of the same name, and a longer database apex still wins over a shorter static
+one). A zone that is stored and \fBnot in memory costs the Backend no heap at
+all\fR: no directory element, no counters, no apex summary; only a zone in
+memory has an element (found by a lock-free table from the zone's id), and
+attaching or taking out a zone publishes no zone-database snapshot. The install
+of a zone (a batch of the loader, a fetch) writes it to the store before it is
+registered; a zone the database deletes is deleted from the store. What was
+written survives \fBkill \-9\fR (a journal is replayed at the next start) and is
+durable against power loss after the next commit (the end of a batch, at the
+latest after 100 ms; a checkpoint every 30 s). Commits and checkpoints are made
+by the store's flusher threads without the store's writer mutex, and a growth of
+the name index is built beside it: the flush of the tables at a checkpoint
+(seconds at millions of zones, more on ZFS) and the build of a bigger index do
+not hold up the threads that record zones (\fBstore.lock.*\fR,
+docs/karictl.md). The flush writes each dirty page once and then waits for the
+disk (on ZFS a flush that wrote and committed page by page did not end while the
+writers went on: up to 12 minutes at a 10M-zone first fill, with a journal of 3
+GB). A commit switches the journal to the next file (made ahead) and syncs the
+one before, so the threads that record zones never append to a file that a sync
+holds, and the image of a changed zone is written to its segment before the
+store's writer mutex is taken (0.7). The journal is bounded: when it reaches
+twice its limit (100 MiB) before a checkpoint could cut it, the pass of the
+loader waits for that checkpoint between two groups of entries (no lock is held:
+queries, lookups and bodies go on), and the thread that answers the lookups
+waits only at four times the limit (\fBstore.journal.limit_waits\fR, a WARNING
+at most once a minute: the disk does not keep up with the writes), so a restart
+after \fBkill \-9\fR replays at most that. A stop does not wait for a checkpoint
+in progress: it is left and the clean checkpoint of the stop flushes
+everything. A normal stop ends with a clean checkpoint: the next start reports a
+clean store and reads no journal; after \fBkill \-9\fR the journal is replayed
+(and after a power loss or crash of the host the derived tables are rebuilt,
+\fBkarictl store\fR says so). With the store on and a loader that offers it
+(0.7, the store protocol; docs/karidns-dbloader.md), the loader keeps no table
+of the zones: it lists them to the Backend (a pass) or says which changed (the
+change log from a cursor that the store keeps), the Backend makes a record for
+each zone at once (the name index is complete when the pass ends) and fetches
+the bodies in the background, a few at a time and after the queries; a query for
+a zone that has no body yet is read from the database and answered; a restart
+with the store transfers no zone, only the changes after the cursor arrive. A
+pass that lists fewer zones than the store holds deletes the zones it does not
+list (the sweep), \fBexcept\fR when that would be more than 20 percent of the
+view's zones and more than 1,000: the \fBmass-delete guard\fR deletes nothing
+then, keeps serving, logs \fBERROR\fR and shows it in \fBkarictl dbstatus\fR and
+\fBkarictl store\fR (\fBstore.recon.guard.*\fR); \fBkarictl reload \-force\fR is
+the operator's release (the pass it asks for deletes them). The hold survives a
 restart: the store then has no cursor for the view (it is made invalid when the
 guard holds), so the next start makes a pass again, finds the same, and holds
 again until the release. A pass in which an entry could not be recorded in the
@@ -6589,15 +6587,15 @@ alone may exceed the limit: a warning is logged and every other zone is taken
 out). \fBWhat else always stays in memory:\fR the secondary zones and catalog
 zones of the database (\fBSLAVE\fR, \fBCONSUMER\fR: a transfer brings their
 data, no query does), a zone that a dynamic UPDATE or \fBkarictl rollback\fR
-changed, and a zone that a zone of \fBkaridns.conf\fR or a catalog member hides
-while it is in memory. They count against the limit with their IXFR differences,
-at once when a transfer makes them bigger. When they hold more than 90% of the
-limit, the line above which no zone is read for a query (the 110% below) moves
-up with them, so that the other zones go on being read, one after the other, and
-leave memory soon after; the server then uses more memory than
-\fBmemory\-limit\fR, and the warning (once a minute) says how much the secondary
-and catalog zones hold and how much the pinned, hidden and changed ones: raise
-\fBmemory\-limit\fR above their sum.
+changed, and a zone that a zone of \fBkaridns.conf\fR hides while it is in
+memory. They count against the limit with their IXFR differences, at once when a
+transfer makes them bigger. When they hold more than 90% of the limit, the line
+above which no zone is read for a query (the 110% below) moves up with them, so
+that the other zones go on being read, one after the other, and leave memory
+soon after; the server then uses more memory than \fBmemory\-limit\fR, and the
+warning (once a minute) says how much the secondary and catalog zones hold and
+how much the pinned, hidden and changed ones: raise \fBmemory\-limit\fR above
+their sum.
 .IP \(bu 2
 \fBAdmission.\fR A zone that is read because a query waits for it is kept only
 if it is asked for at least as often as the zones the last round took out;
@@ -7300,11 +7298,34 @@ also after a restart (from its stored copy), until the records of the primary
 have been read and stored; records that cannot be read (no SOA) or settings the
 server refuses leave it so.
 .PP
-\fBPrecedence (D17-1).\fR A catalog member of the same name hides a database
-zone of that name on every path, a \fBSLAVE\fR or \fBCONSUMER\fR included, and
-the database zone is served again when the member goes away (also when the whole
-catalog consumer is deleted). A \fBzone { }\fR of \fBkaridns.conf\fR of the same
-name hides the database zone as before; a hidden \fBSLAVE\fR makes no transfers.
+\fBPrecedence (D17-1).\fR The server's own zones win over the members of a
+catalog zone (of \fBkaridns.conf\fR or a \fBCONSUMER\fR), in each view on its
+own: a member whose name is a \fBzone { }\fR of \fBkaridns.conf\fR or a database
+zone of the view, a \fBSLAVE\fR or \fBCONSUMER\fR included, is not made. For a
+database zone a WARNING names both: \fB[Catalog] Zone '<catalog>' lists
+member '<zone>', which is a zone of the database of this server (view '<view>'):
+the database zone is served, the member is not made\fR.
+.IP \(bu 2
+\fIA database zone that arrives after the member\fR takes the name: the member
+answers until the zone is loaded, then the zone does, with nothing in between
+(\fB[Catalog] member '<zone>' ... is removed: the database of this server has a
+zone of this name\fR; \fBkarictl dbstatus\fR can say \fBhidden by a catalog
+member\fR for up to a second). A \fBSLAVE\fR or \fBCONSUMER\fR takes it at once
+and answers SERVFAIL until its first transfer.
+.IP \(bu 2
+\fIThe database zone is deleted\fR: the member is made within about a second,
+without a command, and its first transfer starts at once. Until then the name is
+not served (REFUSED, or the answer of a zone above it), and then SERVFAIL until
+the transfer is done. Who moves a zone from the database into the catalog has
+this gap.
+.IP \(bu 2
+\fIA database zone that has no version yet\fR (its records are not read, or were
+refused): no member is made over it, as for a \fBzone { }\fR whose file is
+broken. A member that is there and has data goes on answering until the zone has
+a version.
+.PP
+A \fBzone { }\fR of \fBkaridns.conf\fR of the same name hides the database zone
+as before; a hidden \fBSLAVE\fR makes no transfers.
 .SS Location / ECS tags and tinydns zones in the database (milestone B8)
 A zone file with \fB$LOCATION\fR / \fB$ECS\-SUBNET\fR tags or a tinydns data
 file is not a thing a PowerDNS database can hold, so KariDNS keeps the

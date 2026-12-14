@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-13" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-14" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -233,7 +233,7 @@ follows for a zone whose data is out of memory; it is not read, also with
 \fBforce\fR.
 .IP \(bu 2
 \fBOK zone <z> (view <v>): loaded, serial <n>, but hidden by the zone in
-karidns.conf\fR (or \fB... by a catalog member of the same name\fR).
+karidns.conf\fR.
 .IP \(bu 2
 \fBOK zone <z> (view <v>): deleted (it is no longer in the database)\fR.
 .IP \(bu 2
@@ -315,20 +315,20 @@ Stop the \fBkaridns\fR daemon.
 Send DNS NOTIFY messages for \fB<zone>\fR now: to the \fBalso\-notify\fR servers
 and to the addresses of the zone's apex NS hosts, except the host named in the
 SOA MNAME field (RFC 1996 \[u00A7]3.2). Zones served from a database are found
-too; one that is hidden by a configured zone or a catalog member of the same
-name answers \fBERROR zone is not served from the database ...\fR, and one with
-no version loaded (rejected before any was applied) \fBERROR the zone has no
-version loaded from the database ...\fR. A database zone whose data
-\fBmemory\-limit\fR took out of memory is sent from the apex the server keeps
-for it (the answer is \fBOK (the zone is not in memory: sent from its apex)\fR);
-a name server whose address the apex does not give is sent to once the zone that
-holds the address has been read, and a zone with no apex (more than 8 NS names)
-is read first (see "NOTIFY for a zone that is out of memory" in
-\fBkaridns(8)\fR). A database zone of the zone store (0.7) that is not in memory
-is attached first (the answer is \fBOK (the zone is not in memory: it is
-attached first)\fR), and its NOTIFY is sent when it is there; if a name server
-of the zone is in another stored zone that is not in memory, that zone is asked
-for too and the NOTIFY waits for it for a second at the most.
+too; one that is hidden by a configured zone of the same name answers \fBERROR
+zone is not served from the database ...\fR, and one with no version loaded
+(rejected before any was applied) \fBERROR the zone has no version loaded from
+the database ...\fR. A database zone whose data \fBmemory\-limit\fR took out of
+memory is sent from the apex the server keeps for it (the answer is \fBOK (the
+zone is not in memory: sent from its apex)\fR); a name server whose address the
+apex does not give is sent to once the zone that holds the address has been
+read, and a zone with no apex (more than 8 NS names) is read first (see "NOTIFY
+for a zone that is out of memory" in \fBkaridns(8)\fR). A database zone of the
+zone store (0.7) that is not in memory is attached first (the answer is \fBOK
+(the zone is not in memory: it is attached first)\fR), and its NOTIFY is sent
+when it is there; if a name server of the zone is in another stored zone that is
+not in memory, that zone is asked for too and the NOTIFY waits for it for a
+second at the most.
 .TP 8
 \fBretransfer <zone> [view]\fR
 For a secondary zone (including a catalog member zone), discard the current
@@ -755,28 +755,29 @@ Show the state of the zones served from a database (\fBoptions { database
 arguments: whether the loader is connected (with its process ID, version and
 drivers, and since when), how many DB zones the server holds (served, hidden by
 a zone of the same name in \fBkaridns.conf\fR, hidden by a catalog member of the
-same name, and zones with a rejected version), the last batch the loader
-delivered (id, kind \fBstartup\fR / \fBfull\fR / \fBdiff\fR / \fBzone\fR /
-\fBauto\fR; a \fBreload\fR is a \fBdiff\fR batch, a \fBreload <zone>\fR a
-\fBzone\fR batch, time, and its applied / rejected / shadowed / deleted counts),
-the state of auto reload (\fBauto reload: off\fR, or \fBon\fR with
-poll-interval, coalesce, the number of auto batches since the start and, per
-view, the last poll, the applied change log position, the pending changes and
-the last error; B9; under a view a line \fBwaiting for the signer: N zone(s): a,
-b, ...\fR when zones with the metadata \fBX\-KARIDNS\-SIGNER\fR = \fB1\fR
-changed and wait for \fBkaridns\-signer\fR to sign them and ask for a reload,
-see \fBsigner\-wait\fR in \fBkaridns(8)\fR; 0.7, the zone store: a line
-\fBsigner\-wait: since the start N version(s) waited for the signer ... (K kept
-by the version in memory alone; C held across a start of the loader or the
-server), M version(s) served that the signer has not signed yet ...; held in
-memory now: Z zone(s), B bytes (counted against memory\-limit)\fR once a version
-was held or served unsigned (also without the store since 0.7), and with a zone
-named, the lines \fBsigner\-wait: the database has another version, which waits
-for the signer; ... keeps serving ...\fR and \fBsigner\-wait: serving a version
-the signer has not signed yet ...\fR), for a PostgreSQL view whose schema has
-the multi-server tables (B11) one line \fBreload requests (view <name>):
-server\-id <id>, last applied generation <n>, ok yes|no, status written
-<time>|never, last error: <text>|none\fR (the id this server reports under in
+same name (for up to a second, until the database zone takes the name), and
+zones with a rejected version), the last batch the loader delivered (id, kind
+\fBstartup\fR / \fBfull\fR / \fBdiff\fR / \fBzone\fR / \fBauto\fR; a
+\fBreload\fR is a \fBdiff\fR batch, a \fBreload <zone>\fR a \fBzone\fR batch,
+time, and its applied / rejected / shadowed / deleted counts), the state of auto
+reload (\fBauto reload: off\fR, or \fBon\fR with poll-interval, coalesce, the
+number of auto batches since the start and, per view, the last poll, the applied
+change log position, the pending changes and the last error; B9; under a view a
+line \fBwaiting for the signer: N zone(s): a, b, ...\fR when zones with the
+metadata \fBX\-KARIDNS\-SIGNER\fR = \fB1\fR changed and wait for
+\fBkaridns\-signer\fR to sign them and ask for a reload, see \fBsigner\-wait\fR
+in \fBkaridns(8)\fR; 0.7, the zone store: a line \fBsigner\-wait: since the
+start N version(s) waited for the signer ... (K kept by the version in memory
+alone; C held across a start of the loader or the server), M version(s) served
+that the signer has not signed yet ...; held in memory now: Z zone(s), B bytes
+(counted against memory\-limit)\fR once a version was held or served unsigned
+(also without the store since 0.7), and with a zone named, the lines
+\fBsigner\-wait: the database has another version, which waits for the
+signer; ... keeps serving ...\fR and \fBsigner\-wait: serving a version the
+signer has not signed yet ...\fR), for a PostgreSQL view whose schema has the
+multi-server tables (B11) one line \fBreload requests (view <name>): server\-id
+<id>, last applied generation <n>, ok yes|no, status written <time>|never, last
+error: <text>|none\fR (the id this server reports under in
 \fBkaridns_server_status\fR, the highest \fBkaridns_reload_requests\fR
 generation it has applied, whether every zone of that reload loaded, when its
 status row was last written, and why a read of the requests or a write of the

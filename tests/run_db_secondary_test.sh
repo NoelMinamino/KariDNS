@@ -16,8 +16,8 @@
 #     taken although its serial is smaller (100 < 2026010110);
 #   - a restarted loader (kill -9) causes no transfer: the zones keep their data and counters, the new batch sends nothing;
 #   - a row deleted from the database removes the zone;
-#   - CONSUMER: the members of the catalog appear (and win over a database zone of the same name, D17-1), a member the catalog
-#     drops disappears, and when the consumer's row is deleted its members go and the hidden database zone is served again;
+#   - CONSUMER: the members of the catalog appear (a database zone of the same name wins over one, D17-1; deleted, it leaves its name
+#     to the member), a member the catalog drops disappears, and when the consumer's row is deleted its members go;
 #   - the data of a SLAVE lives in memory only: a restarted server transfers it again.
 #
 # Needs root (the loader must be root-owned and runs as nobody).  SKIP otherwise, and when karidns, dag, karictl, karidns-dbloader
@@ -93,7 +93,7 @@ catalog() {   # catalog SERIAL MEMBER...   (uid1 -> first member, ...)
 catalog 1 m1.test m2.test m3.test > "$T/z/cat.zone"
 # P2: the same name as recon.test with another address and a newer serial
 mkzone recon.test 20 192.0.2.32 > "$T/z/recon2.zone"
-# the primary zone of S's database that the catalog member m3.test will hide (D17-1), and flip.test as a primary
+# the primary zone of S's database that the catalog lists too (D17-1), and flip.test as a primary
 mkzone m3.test 7 192.0.2.99 > "$T/z/m3db.zone"
 mkzone flip.test 5 192.0.2.50 > "$T/z/flipdb.zone"
 mkzone flop.test 2026010110 192.0.2.52 > "$T/z/flopdb.zone"
@@ -317,8 +317,8 @@ grep -q "zone 'flop.test.*becomes a secondary: it answers with the data it had a
 echo "== catalog consumer"
 wait_ans 192.0.2.41 www.m1.test A 20 && pass "member m1.test of the catalog appeared and was transferred" || { fail "m1.test did not appear"; grep -E "Catalog|cat.test" "$T/s.log" | tail -6 | sed 's/^/         /'; }
 wait_ans 192.0.2.42 www.m2.test A 20 && pass "member m2.test appeared" || fail "m2.test did not appear"
-wait_ans 192.0.2.43 www.m3.test A 20 && pass "member m3.test answers with the catalog member's data (192.0.2.43), not the database zone's (192.0.2.99)" || fail "m3.test: the member does not win"
-dbst m3.test | grep -q "hidden by a catalog member" && pass "dbstatus: the database zone m3.test is hidden by the catalog member (D17-1)" || { fail "dbstatus m3.test"; dbst m3.test | sed 's/^/         /'; }
+wait_ans 192.0.2.99 www.m3.test A 20 && pass "m3.test, which the catalog lists too, answers with the database zone's data (192.0.2.99)" || fail "m3.test: the database zone does not win"
+dbst m3.test | grep -q "serial 7, status applied" && pass "dbstatus: the database zone m3.test is applied (D17-1)" || { fail "dbstatus m3.test"; dbst m3.test | sed 's/^/         /'; }
 dbst cat.test | grep -q "type: catalog consumer (CONSUMER)" && pass "dbstatus: cat.test is a catalog consumer" || fail "dbstatus cat.test"
 # the catalog drops m2.test and lists m4.test
 catalog 2 m1.test m3.test m4.test > "$T/z/cat.zone"
@@ -326,12 +326,20 @@ $KCTL1 reload cat.test > /dev/null 2>&1
 wait_ans 192.0.2.44 www.m4.test A 20 && pass "the catalog update added m4.test (NOTIFY -> transfer of the catalog)" || { fail "m4.test did not appear"; grep -E "Catalog|cat.test" "$T/s.log" | tail -6 | sed 's/^/         /'; }
 wait_rcode REFUSED m2.test 15 && pass "the member m2.test the catalog dropped is gone" || fail "m2.test is still served"
 [ "$(ans www.m1.test A)" = "192.0.2.41" ] && pass "m1.test, still a member, was not disturbed" || fail "m1.test lost"
-# the consumer's row is deleted: its members go with it and the database zone comes back
+[ "$(ans www.m3.test A)" = "192.0.2.99" ] && pass "m3.test is the database's after the catalog update" || fail "m3.test after the catalog update"
+# the database zone is deleted: the member of the consumer takes the name; a new row takes it back
+sq "DELETE FROM records WHERE domain_id = (SELECT id FROM domains WHERE name = 'm3.test'); DELETE FROM domains WHERE name = 'm3.test'"
+$KCTL reload > /dev/null 2>&1
+wait_ans 192.0.2.43 www.m3.test A 20 && pass "m3.test was deleted from the database: the member answers (192.0.2.43)" || { fail "no member m3.test after the delete"; grep -E "Catalog" "$T/s.log" | tail -4 | sed 's/^/         /'; }
+./tests/db/zone2sql --dialect sqlite3 "$T/z/m3db.zone" 2>/dev/null | sq
+$KCTL reload > /dev/null 2>&1
+wait_ans 192.0.2.99 www.m3.test A 20 && pass "m3.test is in the database again and takes the name back" || fail "the new database zone m3.test does not answer"
+# the consumer's row is deleted: its members go with it and the database zone stays
 sq "DELETE FROM domains WHERE name = 'cat.test'"
 OUT=$($KCTL reload 2>&1)
 printf '%s\n' "$OUT" | grep -q "^OK" && pass "karictl reload: $(printf '%s' "$OUT" | cut -c1-60)" || fail "karictl reload: $OUT"
 wait_rcode REFUSED m1.test 15 && wait_rcode REFUSED m4.test 5 && pass "the members m1.test and m4.test left with the consumer" || fail "members are still served"
-wait_ans 192.0.2.99 www.m3.test A 15 && pass "m3.test is served from the database again (www 192.0.2.99)" || { fail "m3.test did not come back"; dbst m3.test | sed 's/^/         /'; }
+wait_ans 192.0.2.99 www.m3.test A 15 && pass "m3.test is served from the database as before (www 192.0.2.99)" || { fail "m3.test is lost"; dbst m3.test | sed 's/^/         /'; }
 [ "$(rcode cat.test)" = REFUSED ] && pass "cat.test itself is gone" || fail "cat.test still answers"
 
 # ================================================================ a row is deleted
