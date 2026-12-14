@@ -8949,7 +8949,11 @@ static void m7_zone(zone_arena_t *a, int n, int names) {
     char *text = malloc(cap);
     assert(text != NULL);
     size_t l = (size_t)snprintf(text, cap, "$ORIGIN example.com.\n$TTL 60\n@ IN SOA ns1 admin 100 7200 3600 1209600 300\n");
-    for (int i = 0; i < n; i++) l += (size_t)snprintf(text + l, cap - l, "h%d IN TXT \"%d\"\n", i % names, i);
+    for (int i = 0; i < n; i++) {
+        char owner[32];
+        snprintf(owner, sizeof(owner), "h%d", i % names);
+        l += (size_t)snprintf(text + l, cap - l, "%s IN TXT \"%d\"\n", i % names == 1 ? "@" : owner, i);   /* (h1 is the apex: its records share the chain of the SOA) */
+    }
     char *buf = arena_strdup(a, text);
     free(text);
     assert(parse_zone_fast(buf, strlen(buf), a, &ctx) >= 0);
@@ -9003,7 +9007,8 @@ static void test_m7_ixfr_delete_same_result(void) {
                     /* (few values, so that a deletion meets records of the zone, records an earlier sequence added, also twice with another TTL, and none) */
                     const uint32_t val = random() % 2 ? (uint32_t)(hn + names * (int)(random() % 6)) : (uint32_t)(random() % 80);
                     const uint32_t ttl = 60 + (uint32_t)(random() % 3);
-                    snprintf(owner, sizeof(owner), "%s%d.%s", random() % 4 ? "h" : "H", hn, apex);
+                    if (hn == 1) snprintf(owner, sizeof(owner), "%s", random() % 4 ? apex : "Example.COM.");
+                    else snprintf(owner, sizeof(owner), "%s%d.%s", random() % 4 ? "h" : "H", hn, apex);
                     if (m.an && (m.off > sizeof(m.p) - 400 || random() % 10 == 0)) {
                         assert(parse_xfr_packet(m.p, m.off, &standby, &active.ver, &s, apex) == 0);
                         m7_begin(&m);
@@ -9132,7 +9137,7 @@ static void test_m7_ixfr_delete_cost(void) {
         } else {
             char owner[64];
             const int v = (int)(((long long)i * 7919) % N);
-            snprintf(owner, sizeof(owner), "h%d.example.com.", v);
+            snprintf(owner, sizeof(owner), v == 1 ? "example.com." : "h%d.example.com.", v);
             m.off = m7_txt_wire(m.p, sizeof(m.p), m.off, owner, (uint32_t)v, 60);
             m7_count(&m);
         }

@@ -621,12 +621,12 @@ static int xfr_ext_reject(const char *domain, const char *what) {
   return -1;
 }
 
-/* IXFR: the records of the zone that is being changed, by name (the hash table and the chains that build_zone_index() makes again at the install), so that a
- * deletion does not compare every record of the zone.  Made at the first deletion; an added record is entered as it comes.  The SOA RRs are not in it:
- * parse_xfr_packet() replaces them itself, and a deletion sequence deletes none. */
+/* IXFR: the records of the zone that is being changed, by name, so that a deletion does not compare every record of the zone: the hash table and the chains
+ * that the thaw of the zone made (build_zone_index(); it makes them again at the install).  An added record is entered as it comes, and a new SOA takes the
+ * place of the old one in its chain (parse_xfr_packet()). */
 static void ixfr_index_add(zone_arena_t *a, size_t i) {
   dns_record_t *r = &a->records[i];
-  if (!a->hash_table || r->type_code == 6) return;
+  if (!a->hash_table) return;
   int *head = zone_arena_slot(a, r->name);
   r->next_record = *head;
   *head = (int)i;
@@ -656,11 +656,9 @@ static int ixfr_delete_record(zone_arena_t *a, const dns_record_t *rec) {
   const int k = *at, last = (int)--a->count;
   *at = a->records[k].next_record;
   if (k != last) {
-    if (a->records[last].type_code != 6) {
-      int *l = zone_arena_slot(a, a->records[last].name);
-      while (*l != -1 && *l != last) l = &a->records[*l].next_record;
-      if (*l == last) *l = k;
-    }
+    int *l = zone_arena_slot(a, a->records[last].name);
+    while (*l != -1 && *l != last) l = &a->records[*l].next_record;
+    if (*l == last) *l = k;
     a->records[k] = a->records[last];
   }
   return 1;
@@ -1031,7 +1029,9 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
         for (size_t k = 0; k < standby->count - 1; k++) {
           if (standby->records[k].type_code == 6 &&
               domain_names_match_ci(standby->records[k].name, domain)) {
+            const int next = standby->records[k].next_record;      /* (the same name: the record keeps its place in the chain, ixfr_delete_record()) */
             standby->records[k] = standby->records[standby->count - 1];
+            standby->records[k].next_record = next;
             standby->count--;
             break;
           }
