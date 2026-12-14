@@ -330,8 +330,10 @@ kari_wait_log "$T/srv.log" "zone db3.test. (view '[_a-z]*') is served from the D
 # ================================================================ loader restart
 echo "== loader restart: nothing is sent again; a change made while the loader was down is"
 LP=$(loader_pid)
-kill -9 "$LP"
+# stopped, then killed: the Manager starts a new loader as soon as this one is gone, and on a loaded host that one had read the database before the change was in it
+kill -STOP "$LP"
 sq "UPDATE records SET content = '192.0.2.12' WHERE name = 'www.db1.test'"
+kill -9 "$LP"
 i=0; P2=""
 while [ $i -lt 100 ]; do P2=$(loader_pid); [ -n "$P2" ] && [ "$P2" != "$LP" ] && break; P2=""; sleep 0.1; i=$((i + 1)); done
 [ -n "$P2" ] && pass "the loader was restarted (pid $P2)" || fail "no restarted loader"

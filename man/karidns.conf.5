@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-13" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-14" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -458,8 +458,9 @@ minimum 1 = 100 ms). It is not extended while only part of a message has arrived
 is disconnected. Also the value advertised in edns-tcp-keepalive (RFC 7828)
 unless \fBtcp\-advertised\-timeout\fR is written. It also bounds the send of an
 answer: once the client stops taking it at once, the whole answer must leave
-within this time, or the connection is reset (0.7; before, a client that read a
-few bytes at a time kept the worker, and the UDP it serves, waiting).
+within this time, or the connection is reset. Meanwhile nothing more is read
+from that connection, and nobody else waits for it (0.7; before, such a client
+kept the worker, and the UDP it serves, waiting).
 .TP 8
 \fBtcp\-advertised\-timeout <n>;\fR
 \fIDefault:\fR the idle timeout
@@ -2739,17 +2740,19 @@ another name (names compare without case) or another class, the same question
 twice, a question cut short (QDCOUNT larger than the questions present), the
 class NONE or ANY in a NOTIFY or UPDATE. Several types of one name and class are
 a good section: a QUERY with the questions \fBwww.example.test A\fR and
-\fBwww.example.test AAAA\fR is a FORMERR (RFC 9619) that echoes both. A message
-whose opcode is not QUERY, NOTIFY or UPDATE echoes no question; an UPDATE echoes
-the zone names it read before the bad one (BIND clears the message from the
-prerequisite section). A first question whose name is compressed is never echoed
-(RFC 1035 \[u00A7]4.1.4). A FORMERR for an option carries the OPT record (RFC
-6891 \[u00A7]7); one for an unusable OPT does not. A QUERY with no question
-(QDCOUNT 0) is answered NOERROR only when it carries a COOKIE option (a
-cookie-only query, RFC 7873 \[u00A7]5.4: the client cookie and a new server
-cookie come back); without one it is a FORMERR with no question, with the OPT
-when the request had one, and EDE 0 (BIND 9.20 \fBns__client_request()\fR; RFC
-9619 allows QDCOUNT 0 but gives it no meaning outside the cookie exchange).
+\fBwww.example.test AAAA\fR is a FORMERR (RFC 9619) that echoes both. A QUERY
+with more than 64 questions is a FORMERR that echoes none: the questions are not
+read (BIND reads them all). A message whose opcode is not QUERY, NOTIFY or
+UPDATE echoes no question; an UPDATE echoes the zone names it read before the
+bad one (BIND clears the message from the prerequisite section). A first
+question whose name is compressed is never echoed (RFC 1035 \[u00A7]4.1.4). A
+FORMERR for an option carries the OPT record (RFC 6891 \[u00A7]7); one for an
+unusable OPT does not. A QUERY with no question (QDCOUNT 0) is answered NOERROR
+only when it carries a COOKIE option (a cookie-only query, RFC 7873 \[u00A7]5.4:
+the client cookie and a new server cookie come back); without one it is a
+FORMERR with no question, with the OPT when the request had one, and EDE 0 (BIND
+9.20 \fBns__client_request()\fR; RFC 9619 allows QDCOUNT 0 but gives it no
+meaning outside the cookie exchange).
 .PP
 \fBA question section that is not good\fR (the cases above, for any opcode) is
 answered FORMERR before anything else is looked at, as BIND's parse of the

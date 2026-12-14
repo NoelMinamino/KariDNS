@@ -1826,25 +1826,20 @@ void fill_observatory_snapshot(const zone_db_entry_t *e, server_config_t *cfg, z
 // 11. TCP & Worker Threads (サンドボックス内)
 // ============================================================================
 
-/* S-1: the longest one TCP message of this thread may take to leave once the client stops taking it at once (0 = none).  A worker sets it to
- * tcp-idle-timeout (RFC 7766 §6.2.3): the worker that waits for a client to read serves nothing else (its other connections, its UDP), so a client
- * that reads a few bytes now and then (each wait of poll() ends with some progress) cannot keep it there; the connection is closed after the
- * failed send.  Nothing of this runs for a send that does not block: the clock is read on the first EAGAIN only. */
-static _Thread_local uint32_t g_tcp_send_limit_ms = 0;
+/* The client does not take the rest of what was sent to it: the close that follows resets the connection (SO_LINGER 0) instead of leaving the rest in the
+ * socket buffer for the kernel to trickle out to the same client (it would keep the connection, and the memory, for as long as the client goes on
+ * reading slowly) */
+static void tcp_reset_on_close(int fd) {
+  struct linger lg = {.l_onoff = 1, .l_linger = 0};
+  (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+}
 
-/* The wait of a TCP send for the client to read (only after EAGAIN).  *until: the absolute deadline (monotonic ms, 0 = none), set at the first
- * wait of the message (*armed) from the per-message limit (a worker) and the deadline of the whole transfer (an AXFR/IXFR thread), whichever
- * comes first.  wait_ms: the longest one wait may be (no progress for that long is a failure).  true: try the send again. */
-static bool tcp_send_wait(int fd, int64_t *until, bool *armed, int64_t wait_ms) {
-  int64_t now = dns_mono_ms();
-  if (!*armed) {
-    *armed = true;
-    *until = g_tcp_send_limit_ms ? now + g_tcp_send_limit_ms : 0;
-    if (g_tcp_send_deadline_ms && (!*until || g_tcp_send_deadline_ms < *until)) *until = g_tcp_send_deadline_ms;
-  }
+/* The wait of an outbound transfer (a thread of its own) for the client to read (only after EAGAIN), until the deadline of the whole transfer at the latest.
+ * wait_ms: the longest one wait may be (no progress for that long is a failure).  true: try the send again. */
+static bool tcp_send_wait(int fd, int64_t wait_ms) {
   int64_t ms = wait_ms;
-  if (*until) {
-    int64_t left = *until - now;
+  if (g_tcp_send_deadline_ms) {
+    int64_t left = g_tcp_send_deadline_ms - dns_mono_ms();
     if (left <= 0) goto stalled;
     if (left < ms) ms = left;
   }
@@ -1852,33 +1847,9 @@ static bool tcp_send_wait(int fd, int64_t *until, bool *armed, int64_t wait_ms) 
   int pr = poll(&pfd, 1, ms > INT_MAX ? INT_MAX : (int)ms);
   if (pr > 0 || (pr < 0 && errno == EINTR)) return true;
   if (pr < 0) return false;
-stalled:;
-  /* the client did not take the answer in time: the caller closes the connection, and the close resets it (SO_LINGER 0) instead of leaving
-   * the rest of the answer in the socket buffer for the kernel to trickle out to the same client (it would keep the connection, and the
-   * memory, for as long as the client goes on reading slowly) */
-  struct linger lg = {.l_onoff = 1, .l_linger = 0};
-  (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+stalled:
+  tcp_reset_on_close(fd);
   return false;
-}
-
-ssize_t send_tcp_robust(int fd, const uint8_t *buf, size_t len) {
-  int64_t until = 0;
-  bool armed = false;
-  size_t sent = 0;
-  while (sent < len) {
-    ssize_t n = send(fd, buf + sent, len - sent, 0);
-    if (n < 0) {
-      if (errno == EINTR)
-        continue;
-      if ((errno == EAGAIN || errno == EWOULDBLOCK) && tcp_send_wait(fd, &until, &armed, 30000))
-        continue;
-      return -1;
-    }
-    if (n == 0)
-      return -1;
-    sent += n;
-  }
-  return sent;
 }
 
 ssize_t send_tcp_dns_message(int fd, const uint8_t *msg, size_t len) {
@@ -1890,13 +1861,10 @@ ssize_t send_tcp_dns_message(int fd, const uint8_t *msg, size_t len) {
   struct iovec *cur = iov;
   int cnt = 2;
   /* sendmsg(): クライアント fd の権限は CAP_SEND で、writev() の CAP_WRITE は無い */
-  /* S-1: the socket is non-blocking; every wait for the client is bounded by one deadline for the whole message (tcp_send_wait()), so a client that
-   * reads a little at a time cannot stretch it.  max-transfer-idle-out (an outbound AXFR/IXFR thread): a wait with no progress for the idle time
-   * ends the transfer; otherwise one wait is at most 30 s.  max-transfer-time-out is also checked before each message (that thread only). */
+  /* S-1: the socket is non-blocking.  max-transfer-idle-out: a wait with no progress for the idle time ends the transfer; without it one wait is at most 30 s.
+   * max-transfer-time-out ends every wait, so a client that reads a little at a time cannot stretch it, and is also checked before each message. */
   if (g_tcp_send_deadline_ms && dns_mono_ms() >= g_tcp_send_deadline_ms)
     return -1;
-  int64_t until = 0;
-  bool armed = false;
   while (cnt > 0) {
     struct msghdr mh = {.msg_iov = cur, .msg_iovlen = cnt};
     ssize_t n = sendmsg(fd, &mh, 0);
@@ -1904,7 +1872,7 @@ ssize_t send_tcp_dns_message(int fd, const uint8_t *msg, size_t len) {
       if (errno == EINTR)
         continue;
       if ((errno == EAGAIN || errno == EWOULDBLOCK) &&
-          tcp_send_wait(fd, &until, &armed, g_tcp_send_idle_secs ? (int64_t)g_tcp_send_idle_secs * 1000 : 30000))
+          tcp_send_wait(fd, g_tcp_send_idle_secs ? (int64_t)g_tcp_send_idle_secs * 1000 : 30000))
         continue;
       return -1;
     }
@@ -2003,7 +1971,7 @@ static void tcp_client_forget(int client_fd, tcp_stream_ctx_t *ctx_tcp,
   tcp_own_note(ctx_tcp, false);
   for (int j = from + 1; j < n_events; j++) {
     if (ev_list[j].ident == (uintptr_t)client_fd && ev_list[j].udata == ctx_tcp &&
-        (ev_list[j].filter == EVFILT_READ || ev_list[j].filter == EVFILT_TIMER)) {
+        (ev_list[j].filter == EVFILT_READ || ev_list[j].filter == EVFILT_TIMER || ev_list[j].filter == EVFILT_WRITE)) {
       ev_list[j].udata = NULL;
       ev_list[j].filter = 0;
     }
@@ -2028,9 +1996,65 @@ static void tcp_client_close(int kq, int client_fd, tcp_stream_ctx_t *ctx_tcp,
   EV_SET(&ev_del[0], client_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
   EV_SET(&ev_del[1], client_fd, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
   kevent(kq, ev_del, 2, NULL, 0, NULL);
+  if (ctx_tcp->state == TCP_STATE_WRITE) tcp_reset_on_close(client_fd);   /* (a part of an answer is of no use; its EVFILT_WRITE goes with the descriptor) */
   close(client_fd);
   dec_tcp_clients();
   tcp_client_forget(client_fd, ctx_tcp, ev_list, from, n_events);
+}
+
+/* ---- a TCP answer that the client does not take at once ----
+ * A worker and an async I/O thread serve many clients and never wait for one: one sendmsg(), and what the kernel does not take stays in the connection's own
+ * buffer, which is free then (the request in it is answered, and read_dns_tcp_message() never reads ahead).  The worker's kqueue says when the client reads
+ * again (TCP_STATE_WRITE).  Meanwhile nothing is read from the connection, so a client that goes on asking is held back by TCP itself. */
+
+/* One try: the octets that were taken, of the 2 octets of length and the message (0: none now), -1: failed */
+static ssize_t tcp_send_try(int fd, const uint8_t *msg, size_t len) {
+  if (len > 65535) return -1;
+  uint8_t prefix[2] = {(uint8_t)(len >> 8), (uint8_t)(len & 0xFF)};
+  struct iovec iov[2] = {{.iov_base = prefix, .iov_len = 2}, {.iov_base = (void *)(uintptr_t)msg, .iov_len = len}};
+  const struct msghdr mh = {.msg_iov = iov, .msg_iovlen = 2};
+  ssize_t n;
+  do {
+    n = sendmsg(fd, &mh, 0);
+  } while (n < 0 && errno == EINTR);
+  return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : n;
+}
+
+/* Keeps what tcp_send_try() did not get out (`sent` octets did).  limit_ms: the time the client has for all of it (tcp-idle-timeout, RFC 7766 §6.2.3);
+ * progress does not extend it */
+STATIC_TEST void tcp_rest_keep(tcp_stream_ctx_t *c, const uint8_t *msg, size_t len, size_t sent, bool close_after, uint32_t limit_ms) {
+  const size_t at = sent > 2 ? sent - 2 : 0;
+  c->buf[0] = (uint8_t)(len >> 8);
+  c->buf[1] = (uint8_t)(len & 0xFF);
+  memcpy(c->buf + 2 + at, msg + at, len - at);
+  c->state = TCP_STATE_WRITE;
+  c->close_after = close_after;
+  c->out_off = (uint32_t)sent;
+  c->out_len = (uint32_t)(len + 2);
+  c->idle_deadline_ms = dns_mono_ms() + limit_ms;
+}
+
+/* A worker's answer.  1: it is out, 0: the rest is kept (TCP_STATE_WRITE: the caller watches EVFILT_WRITE), -1: failed */
+static int tcp_answer_send(tcp_stream_ctx_t *c, const uint8_t *msg, size_t len, bool close_after, uint32_t limit_ms) {
+  const ssize_t n = tcp_send_try(c->fd, msg, len);
+  if (n < 0) return -1;
+  if ((size_t)n == len + 2) return 1;
+  tcp_rest_keep(c, msg, len, (size_t)n, close_after, limit_ms);
+  return 0;
+}
+
+/* TCP_STATE_WRITE: the client has room.  1: the answer is out (the next message is read from the start), 0: not yet, -1: failed */
+STATIC_TEST int tcp_rest_send(tcp_stream_ctx_t *c) {
+  while (c->out_off < c->out_len) {
+    const ssize_t n = send(c->fd, c->buf + c->out_off, c->out_len - c->out_off, 0);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+    c->out_off += (uint32_t)n;
+  }
+  c->state = TCP_STATE_READ_LEN;
+  c->accumulated = 0;
+  c->msg_len = 0;
+  return 1;
 }
 
 /* 0.7: a TCP query that is dropped (overload: no room, the time was up, the ingest thread shed what it waits for) is discarded and counted; the connection is NOT closed (the client may have pipelined queries
@@ -2069,6 +2093,68 @@ static void tcp_resume_start(int kq, int fd, tcp_stream_ctx_t *c) {
 /* 次のメッセージの期限までの時間 (ms、最小 1)。RFC 7766 §6.2.3 */
 static uint32_t tcp_ms_until(int64_t deadline_ms, int64_t now_ms) {
   return deadline_ms > now_ms ? (uint32_t)(deadline_ms - now_ms) : 1;
+}
+
+/* A connection on a kqueue that does not know it: its read event and its timer, which every open one has (tcp_client_close() deletes both), and in TCP_STATE_WRITE the write
+ * event.  One that cannot be watched is closed */
+static void tcp_client_watch(int kq, tcp_stream_ctx_t *c, int64_t now) {
+  struct kevent evs[3];
+  EV_SET(&evs[0], c->fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, c);
+  EV_SET(&evs[1], c->fd, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, (c->quota_yield || c->resume_pending) ? 1 : tcp_ms_until(c->idle_deadline_ms, now), c);
+  EV_SET(&evs[2], c->fd, EVFILT_WRITE, EV_ADD, 0, 0, c);
+  if (kevent(kq, evs, c->state == TCP_STATE_WRITE ? 3 : 2, NULL, 0, NULL) != 0) tcp_client_close(kq, c->fd, c, NULL, 0, 0);
+}
+
+/* What an async I/O thread (program and forward zones) could not send goes to the worker that had read the query: a list for each worker, linked through
+ * g_tcp_pool_next (free while a context is in use).  top: 0 no worker takes any, 1 empty, else the context's index + 2 */
+typedef struct {
+  alignas(64) _Atomic uint32_t top;
+  _Atomic int kq;
+} tcp_rest_list_t;
+static tcp_rest_list_t g_tcp_rest[KARIDNS_WORKER_THREADS_MAX];
+
+/* the worker's kqueue, at its start and for each new one; a context that was given meanwhile to the old one is found by the trigger here */
+STATIC_TEST void tcp_rest_register(int w, int kq) {
+  struct kevent ev[2];
+  EV_SET(&ev[0], TCP_REST_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[1], TCP_REST_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+  uint32_t none = 0;
+  atomic_store_explicit(&g_tcp_rest[w].kq, kq, memory_order_seq_cst);
+  (void)atomic_compare_exchange_strong_explicit(&g_tcp_rest[w].top, &none, 1, memory_order_seq_cst, memory_order_seq_cst);
+  (void)kevent(kq, ev, 2, NULL, 0, NULL);
+}
+
+/* The connection fd goes to worker w with the rest of its answer.  false: not possible, the caller closes it */
+STATIC_TEST bool tcp_rest_give(int w, int fd, const uint8_t *msg, size_t len, size_t sent, uint32_t limit_ms) {
+  if (w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return false;
+  tcp_stream_ctx_t *const c = tcp_ctx_alloc();
+  if (!c) return false;
+  c->fd = fd;
+  tcp_rest_keep(c, msg, len, sent, true, limit_ms);
+  const uint32_t i = (uint32_t)(c - g_tcp_pool);
+  uint32_t top = atomic_load_explicit(&g_tcp_rest[w].top, memory_order_relaxed);
+  do {
+    if (top == 0) {
+      tcp_ctx_free(c);
+      return false;
+    }
+    atomic_store_explicit(&g_tcp_pool_next[i], top, memory_order_relaxed);
+  } while (!atomic_compare_exchange_weak_explicit(&g_tcp_rest[w].top, &top, i + 2, memory_order_seq_cst, memory_order_relaxed));
+  struct kevent ev;
+  EV_SET(&ev, TCP_REST_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+  (void)kevent(atomic_load_explicit(&g_tcp_rest[w].kq, memory_order_seq_cst), &ev, 1, NULL, 0, NULL);
+  return true;
+}
+
+/* The worker takes over the connections it was given, and watches them.  last: it leaves; nothing more is given to it */
+STATIC_TEST void tcp_rest_take(int w, int kq, bool last) {
+  uint32_t top = atomic_exchange_explicit(&g_tcp_rest[w].top, last ? 0 : 1, memory_order_seq_cst);
+  while (top > 1) {
+    tcp_stream_ctx_t *const c = &g_tcp_pool[top - 2];
+    top = atomic_load_explicit(&g_tcp_pool_next[top - 2], memory_order_relaxed);
+    tcp_own_note(c, true);
+    tcp_client_watch(kq, c, dns_mono_ms());
+  }
 }
 
 /* A log line about what can come at the rate of the packets (a full queue, a datagram of a hostile Backend): at most one a second per thread (the
@@ -3315,7 +3401,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
                                       &thread_compress_ctx, true, NULL, task.snap);
       free(task.req_buf);
       // submit_response_log() は設定を読むので読み取り区間の中で呼ぶ。
-      // send_tcp_robust() はブロックしうるので区間の外で行う。
+      // 送信は区間の外で行う。
       if (res_len > 0) {
         submit_response_log(LOG_ACT_SENT, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype,
                             tcp_res[3] & 0x0F, task.has_edns, task.dnssec_ok);
@@ -3324,15 +3410,21 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       }
       rcu_slot_reader_exit(&g_async_io_rcu_ctxs[thread_idx]);
       release_zone_snapshot(task.snap);
+      bool given = false;                                   /* the connection is the worker's again */
       if (res_len > 0) {
         write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, tcp_res, res_len,
                            &task.client_addr, task.client_len,
                            task.has_server_addr ? &task.server_addr : NULL, task.has_server_addr, IPPROTO_TCP);
-        g_tcp_send_limit_ms = task.tcp_send_limit_ms;   /* S-1: as the worker's own answers (a client that reads slowly does not keep this thread) */
-        (void)send_tcp_dns_message(task.client_fd, tcp_res, (size_t)res_len); /* RFC 7766 §8 */
+        const ssize_t sent = tcp_send_try(task.client_fd, tcp_res, (size_t)res_len);   /* RFC 7766 §8 */
+        if (sent >= 0 && sent < (ssize_t)res_len + 2) {       /* the client does not read: the worker sends the rest, this thread goes on */
+          given = tcp_rest_give(task.tcp_w, task.client_fd, tcp_res, (size_t)res_len, (size_t)sent, task.tcp_send_limit_ms);
+          if (!given) tcp_reset_on_close(task.client_fd);
+        }
       }
-      close(task.client_fd);
-      dec_tcp_clients();
+      if (!given) {
+        close(task.client_fd);
+        dec_tcp_clients();
+      }
       t_async_deadline_ms = 0;
       if (t_async_late) async_drop_note(ASYNC_ADMIT_LATE, task.rw);
       t_async_late = false;
@@ -4917,10 +5009,7 @@ static int worker_kq_rebuild(const worker_watch_t *ww) {
   for (size_t k = 0; g_tcp_pool && k < sizeof(t_tcp_own) / sizeof(t_tcp_own[0]); k++) {
     for (uint64_t b = t_tcp_own[k]; b; b &= b - 1) {   /* (a copy: tcp_client_close() clears the bit) */
       tcp_stream_ctx_t *c = &g_tcp_pool[k * 64 + (size_t)__builtin_ctzll(b)];
-      struct kevent evs[2];
-      EV_SET(&evs[0], c->fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, c);
-      EV_SET(&evs[1], c->fd, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, (c->quota_yield || c->resume_pending) ? 1 : tcp_ms_until(c->idle_deadline_ms, now), c);
-      if (kevent(kq, evs, 2, NULL, 0, NULL) != 0) tcp_client_close(kq, c->fd, c, NULL, 0, 0);
+      tcp_client_watch(kq, c, now);
     }
   }
   return kq;
@@ -4950,6 +5039,7 @@ static bool worker_kq_recover(const worker_watch_t *ww, int *kq, int *fails) {
     kq_rebuild_failed(&rl, who);
     return true;
   }
+  tcp_rest_register(ww->w, nkq);
   if (ww->park_on) park_register_worker(ww->w, nkq);   /* (the wake-ups go to the new one before the old one is closed) */
   if (ww->steal_active) steal_register(ww->w, nkq);
   /* a wake-up that went to the old kqueue between the failed wait and the lines above (park_wake_flush(), steal_wake_one()) is made again on the new
@@ -4999,6 +5089,7 @@ void *worker_thread_func(void *arg) {
   if (kq < 0)
     goto worker_startup_failed;
   int opt = 1;
+  tcp_rest_register(ctx->thread_id, kq);
   worker_watch_t watch;                                 /* (what a new kqueue has to watch: worker_kq_recover()) */
   memset(&watch, 0, sizeof(watch));
   rcu_reader_enter(ctx);
@@ -5219,7 +5310,6 @@ worker_startup_success:;
     /* D-06 / RFC 7766 §6.2.3: 最初のメッセージまでの待ち時間と、メッセージ間の待ち時間 */
     uint32_t tcp_initial_ms = (active && active->tcp_initial_timeout > 0) ? active->tcp_initial_timeout : 10000;
     uint32_t tcp_idle_ms = (active && active->tcp_idle_timeout > 0) ? active->tcp_idle_timeout : 10000;
-    g_tcp_send_limit_ms = tcp_idle_ms;   /* S-1: an answer has tcp-idle-timeout to leave (send_tcp_dns_message()) */
     release_config_snapshot(active);
     rcu_reader_exit(ctx);
 
@@ -5252,7 +5342,7 @@ worker_startup_success:;
             continue;
           }
         }
-        // RFC 7766 §6.2.3: 次のメッセージの期限が過ぎた。接続を閉じる
+        // RFC 7766 §6.2.3: 次のメッセージの期限が過ぎた (TCP_STATE_WRITE: the client did not take the answer in time)。接続を閉じる
         tcp_client_close(kq, client_fd, ctx_tcp, ev_list, i, n_events);
       } else if (ev_list[i].udata == (void *)1) {
         // UDP (IPC経由: recvmmsg / sendmmsg によるバッチ送受信)
@@ -5263,6 +5353,8 @@ worker_startup_success:;
         own_udp += worker_udp_rx(&pass, (int)ev_list[i].ident, (int)((uintptr_t)ev_list[i].udata - WORKER_UDP_UDATA), be_reply_fd);
       } else if (ev_list[i].filter == EVFILT_USER && ev_list[i].ident == STEAL_WAKE_IDENT) {
         /* 0.7 work stealing: woken because another worker fell behind; the steal round after this loop reads its socket */
+      } else if (ev_list[i].filter == EVFILT_USER && ev_list[i].ident == TCP_REST_IDENT) {
+        tcp_rest_take(w, kq, false);
       } else if (ev_list[i].udata == (void *)2) {
         // TCP
         int active_tcp_fd = ev_list[i].ident;
@@ -5371,6 +5463,23 @@ process_tcp_client: ;
         if (ev_list[i].flags & EV_ERROR) {
           tcp_client_close(kq, client_fd, ctx_tcp, ev_list, i, n_events);
           continue;
+        }
+
+        if (ctx_tcp->state == TCP_STATE_WRITE) {
+          /* nothing is read before the answer is out (the end of a client's sending side neither: RFC 7766 §6.2.1.1, as above); a reset makes the send fail.
+           * The life limit below does not cut an answer, which has its own deadline */
+          if (ev_list[i].filter != EVFILT_WRITE) continue;
+          const int r = tcp_rest_send(ctx_tcp);
+          if (r == 0) continue;
+          if (r < 0 || ctx_tcp->close_after) {
+            tcp_client_close(kq, client_fd, ctx_tcp, ev_list, i, n_events);
+            continue;
+          }
+          struct kevent ev_wr;
+          EV_SET(&ev_wr, client_fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+          kevent(kq, &ev_wr, 1, NULL, 0, NULL);
+          ctx_tcp->idle_deadline_ms = dns_mono_ms() + tcp_idle_ms;
+          /* (and what the client sent meanwhile is read now: its READ event has passed) */
         }
 
         // [Slowloris対策] TCP接続全体の最大生存時間チェック (60秒)
@@ -5803,13 +5912,11 @@ process_tcp_client: ;
                                  ctx_tcp->has_server_addr, IPPROTO_TCP);
               submit_response_log(LOG_ACT_SENT, ctx_tcp->client_ip, client_port, qname,
                                   qclass, qtype, res_buf[3] & 0x0F, has_edns, dnssec_ok);
-              /* H2: the answer is in res_buf; a client that does not read may keep the send waiting, outside the read section (the grace
-               * period of the writers does not wait for it) */
               rcu_reader_exit(ctx);
-              (void)send_tcp_dns_message(client_fd, res_buf, copy_len); /* 失敗しても下で閉じる */
-
-              tcp_client_close(kq, client_fd, ctx_tcp, ev_list, i, n_events);
-              client_closed = true;
+              if (tcp_answer_send(ctx_tcp, res_buf, copy_len, true, tcp_idle_ms) != 0) {   /* 失敗しても閉じる */
+                tcp_client_close(kq, client_fd, ctx_tcp, ev_list, i, n_events);
+                client_closed = true;
+              }
               break;
             }
           } else {
@@ -6008,6 +6115,7 @@ process_tcp_client: ;
               async_io_task_t task = {0};
               task.is_tcp = true;
               task.tcp_send_limit_ms = tcp_idle_ms;
+              task.tcp_w = (int16_t)w;
               task.client_fd = client_fd;
               task.req_buf = heap_req;
               task.req_buf_cap = msg_len;
@@ -6077,15 +6185,11 @@ process_tcp_client: ;
             server_config_t *cfg = acquire_config_snapshot();
             bool reuse = (cfg && cfg->tcp_connection_reuse);
             release_config_snapshot(cfg);
-            /* H2: the answer is in this worker's tcp_res_buf and nothing below reads the zone data or the configuration: the send, which a client
-             * that does not read keeps waiting (up to tcp-idle-timeout, S-1), is outside the read section, so the grace period of the writers does not wait for it */
+            /* H2: the answer is in this worker's tcp_res_buf and nothing below reads the zone data or the configuration: outside the read section */
             rcu_reader_exit(ctx);
-            if (res_len > 0 && send_tcp_dns_message(client_fd, tcp_res_buf, (size_t)res_len) < 0) {
-              tcp_client_close(kq, client_fd, ctx_tcp, ev_list, i, n_events);
-              client_closed = true;
-              break;
-            }
-            if (!reuse) {
+            const int out = res_len > 0 ? tcp_answer_send(ctx_tcp, tcp_res_buf, (size_t)res_len, !reuse, tcp_idle_ms) : 1;
+            if (out == 0) break;                  /* TCP_STATE_WRITE: watched below */
+            if (out < 0 || !reuse) {
               tcp_client_close(kq, client_fd, ctx_tcp, ev_list, i, n_events);
               client_closed = true;
               break;
@@ -6105,17 +6209,21 @@ process_tcp_client: ;
           int64_t now_ms = (int64_t)ts_now.tv_sec * 1000 + ts_now.tv_nsec / 1000000;
 
           struct kevent evs[2];
-          uint32_t to_ms = (processed_queries >= 16) ? 1 : tcp_ms_until(ctx_tcp->idle_deadline_ms, now_ms);
-          ctx_tcp->quota_yield = (processed_queries >= 16);
+          const bool writing = ctx_tcp->state == TCP_STATE_WRITE;
+          ctx_tcp->quota_yield = processed_queries >= 16 && !writing;
+          uint32_t to_ms = ctx_tcp->quota_yield ? 1 : tcp_ms_until(ctx_tcp->idle_deadline_ms, now_ms);
           ctx_tcp->resume_pending = false;       /* D1a: the timer below replaces the 1 ms resume timer (a pipelined READ may have run the parked request first); its expiry is the idle timeout */
           EV_SET(&evs[0], client_fd, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0,
                  to_ms, ctx_tcp);
           int nev = 1;
-          if (processed_queries >= 16) {
+          if (writing) {
+            EV_SET(&evs[1], client_fd, EVFILT_WRITE, EV_ADD, 0, 0, ctx_tcp);
+            nev = 2;
+          } else if (ctx_tcp->quota_yield) {
             EV_SET(&evs[1], client_fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, ctx_tcp);
             nev = 2;
           }
-          kevent(kq, evs, nev, NULL, 0, NULL);
+          if (kevent(kq, evs, nev, NULL, 0, NULL) != 0 && writing) tcp_client_close(kq, client_fd, ctx_tcp, ev_list, i, n_events);   /* (nobody would send the rest) */
         }
       }
     }
@@ -6144,6 +6252,7 @@ process_tcp_client: ;
    * (the kernel gives new connections to the other workers' listeners). */
   const int orphaned = steal_active ? steal_owner_orphan(w) : 0;
   if (steal_active) steal_register(w, -1);       /* (no wake-up goes to the kqueue once it is closed) */
+  tcp_rest_take(w, kq, true);
   worker_tcp_close_all(kq);
   for (int i = 0; i < watch.ntcp; i++) close(watch.tcp_lfd[i]);
   if (park_on) {
@@ -6921,6 +7030,14 @@ STATIC_TEST void ctrl_rollback_zone(int cfd, zone_db_entry_t *e, const zone_conf
   (void)ctl_send_all(cfd, reply, snprintf_len(rl, sizeof(reply)));
 }
 
+/* karictl retransfer, reload of a secondary: the next refresh takes the whole zone whatever its serial.  The tick sets the serial to 0 when it starts that refresh, not here: a
+ * transfer that runs now installs its version with its own serial, which would undo it, and its stored copy is made by that serial (dns_xfr_store.c pin_active()) */
+static void zone_retransfer_ask(zone_db_entry_t *e) {
+  zone_x_t *x = zone_x_need(e);
+  if (x) atomic_store_explicit(&x->xfr_retransfer, true, memory_order_release);
+  atomic_store_explicit(&e->refresh_now, true, memory_order_release);
+}
+
 /* D17-2 / B6a: a command about a zone that is not in karidns.conf, which may be a zone of the database.  Returns true
  * when it was answered (or the client was parked), false when there is no such DB zone ("zone not found").  The registry
  * is looked at without any wait for the loader; `reload` hands the request to the ingest thread and parks the client. */
@@ -7101,8 +7218,7 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
   zone_db_entry_t *re = rsnap ? dbreg_snapshot_entry(rsnap, zi->view, zone) : NULL;
   if (re && re->is_secondary) {
     syslog(LOG_NOTICE, "[Control] Received retransfer command for zone: %s (database zone, view %s)", zone, zi->view);
-    atomic_store_explicit(&re->serial, 0, memory_order_release);
-    atomic_store_explicit(&re->refresh_now, true, memory_order_release);
+    zone_retransfer_ask(re);
     (void)ctl_send_all(cfd, "OK\n", 3);
   } else {
     static const char msg[] = "ERROR zone is a primary zone from the database; read it again with 'karictl reload <zone>'\n";
@@ -8033,8 +8149,7 @@ void *control_thread_func(void *arg) {
                     }
                   } else if (lr.zcfg->type && (strcasecmp(lr.zcfg->type, "slave") == 0 || strcasecmp(lr.zcfg->type, "secondary") == 0)) {
                     syslog(LOG_NOTICE, "[Control] Triggering retransfer for slave zone %s on reload", lr.zcfg->domain);
-                    atomic_store_explicit(&lr.entry->serial, 0, memory_order_release);
-                    atomic_store_explicit(&lr.entry->refresh_now, true, memory_order_release);
+                    zone_retransfer_ask(lr.entry);
                     (void)ctl_send_all(cfd, "OK reloaded (slave)\n", 20);
                   } else if (lr.zcfg->type && strcasecmp(lr.zcfg->type, "program") == 0 && lr.view_name) {
                     /* 0.6.2: a reload of this one zone (plug_backend_reconfigure_zone()): a new plugin when its program settings in the active
@@ -8485,8 +8600,7 @@ void *control_thread_func(void *arg) {
                 (void)ctl_send_all(cfd, "ERROR zone is not a secondary\n", 30);
               } else if (lr.entry) {
                 syslog(LOG_NOTICE, "[Control] Received retransfer command for zone: %s", canon_arg);
-                atomic_store_explicit(&lr.entry->serial, 0, memory_order_release);
-                atomic_store_explicit(&lr.entry->refresh_now, true, memory_order_release);
+                zone_retransfer_ask(lr.entry);
                 (void)ctl_send_all(cfd, "OK\n", 3);
               } else {
                 (void)ctl_send_all(cfd, "ERROR zone not found\n", 21);
@@ -8746,7 +8860,8 @@ void *control_thread_func(void *arg) {
                         /* 0.7 (D9): `[Zone] secondary-expired:` lines with stable event tokens (expired, still-expired, stale-limit, refreshed, summary) instead of the free-form line */
                         xfr_expiry_entry(entry, active, now);
 
-                        bool force = atomic_exchange_explicit(&entry->refresh_now, false, memory_order_acquire);
+                        /* a request (a NOTIFY, karictl retransfer) that comes while a transfer runs stays set until the refresh after it takes it (BIND: DNS_ZONEFLG_NEEDREFRESH) */
+                        const bool force = atomic_load_explicit(&entry->refresh_now, memory_order_acquire);
                         time_t entry_next_check = atomic_load_explicit(&entry->next_check, memory_order_acquire);
                         if (force || entry_next_check == 0 || (entry_next_check > 0 && now >= entry_next_check)) {
                             bool expected = false;
@@ -8762,9 +8877,11 @@ void *control_thread_func(void *arg) {
                                 }
                                 if (!admitted) {
                                     atomic_store_explicit(&entry->is_transferring, false, memory_order_release);
-                                    if (force) atomic_store_explicit(&entry->refresh_now, true, memory_order_release);
                                     continue;
                                 }
+                                (void)atomic_exchange_explicit(&entry->refresh_now, false, memory_order_acquire);   /* taken: what is asked from here on is another refresh */
+                                zone_x_t *const rtx = zone_x(entry);
+                                if (rtx && atomic_exchange_explicit(&rtx->xfr_retransfer, false, memory_order_acquire)) atomic_store_explicit(&entry->serial, 0, memory_order_release);
                                 uint32_t retry = atomic_load_explicit(&entry->retry, memory_order_acquire);
                                 atomic_store_explicit(&entry->next_check, now + (retry ? retry : 60), memory_order_release);
 

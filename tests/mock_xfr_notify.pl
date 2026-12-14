@@ -19,7 +19,11 @@
 #         drip         the first message and then one more A record a second, never the closing SOA (max-transfer-time-in)
 #         nid          the zone with "h NID 10 0014:4fff:ff20:ee64" (10 octets, RFC 6742 2.1.1) besides www A
 #         badnid       the same NID with RDATA of 9 octets: the secondary refuses the transfer
+#         hold         the serial is read from the file DIR/serial (--state DIR) at each request; an IXFR request whose serial is not below it gets the one
+#                      SOA; while DIR/hold exists a transfer stops after its first message ("HELD serial=<n>" in the log) and goes on when the file is gone
 #       Logs "REQ qtype=<n>" per request.
+#   notify  --port P --name N
+#       Sends one NOTIFY (RFC 1996) to 127.0.0.1:P, again every second until it is answered (--timeout tries), and prints "NOTIFY rcode=<n>" or "NOTIFY none"
 #   probe  --port P --name N --qtype T [--serial S] [--edns] [--udp] [--nosoa]
 #       Sends one query (TCP unless --udp) and prints one line per message:
 #       "MSG id=.. qr=.. opcode=.. aa=.. tc=.. rcode=.. qd=.. an=.. ns=.. ar=.. opt=0|1 soa=<serials>"
@@ -30,9 +34,9 @@ use Getopt::Long;
 
 my $cmd = shift @ARGV // '';
 my %o = (port => 0, log => '', 'answer-after' => -1, zone => 'xfr.test', mode => 'ok',
-         serial => 0, name => '', qtype => 'SOA', edns => 0, udp => 0, nosoa => 0, timeout => 5);
+         serial => 0, name => '', qtype => 'SOA', edns => 0, udp => 0, nosoa => 0, timeout => 5, state => '');
 GetOptions(\%o, 'port=i', 'log=s', 'answer-after=i', 'zone=s', 'mode=s', 'serial=i',
-           'name=s', 'qtype=s', 'edns', 'udp', 'nosoa', 'timeout=i') or die "bad options\n";
+           'name=s', 'qtype=s', 'edns', 'udp', 'nosoa', 'timeout=i', 'state=s') or die "bad options\n";
 $| = 1;
 
 my %TYPES = (A => 1, NS => 2, SOA => 6, AXFR => 252, IXFR => 251, OPT => 41, TSIG => 250);
@@ -161,6 +165,27 @@ if ($cmd eq 'notify-sink') {
                 }
                 last;
             }
+            if ($m eq 'hold') {
+                open my $sf, '<', "$o{state}/serial" or die "$o{state}/serial: $!";
+                chomp($serial = <$sf>);
+                close $sf;
+                my $head = pack('n6', $id, 0x8400, 1, 1, 0, 0) . $question . soa_rr($o{zone}, $serial);
+                if ($qtype == 251) {
+                    my ($sn, $se) = dec_name($q, $qe + 4);                  # the SOA in the authority section: the client's serial
+                    (undef, $se) = dec_name($q, $se + 10);
+                    (undef, $se) = dec_name($q, $se);
+                    my $theirs = unpack 'N', substr($q, $se, 4);
+                    if ($theirs >= $serial) { send_tcp_msg($c, $head); logline("SAME serial=$serial client=$theirs"); next; }
+                }
+                send_tcp_msg_ok($c, $head);
+                if (-e "$o{state}/hold") {
+                    logline("HELD serial=$serial");
+                    select(undef, undef, undef, 0.05) while -e "$o{state}/hold";
+                }
+                send_tcp_msg_ok($c, pack('n6', $id, 0x8400, 1, 2, 0, 0) . $question . a_rr("www.$o{zone}", '192.0.2.80') . soa_rr($o{zone}, $serial));
+                logline("SENT serial=$serial qtype=$qtype");
+                next;
+            }
             my $rid = $m eq 'badid' ? ($id ^ 0x5a5a) : $id;
             my $flags = $m eq 'badqr' ? 0x0400 : 0x8400;
             my $qsec = $m eq 'badq' ? enc_name("other.$o{zone}") . pack('nn', $qtype, 1) : $question;
@@ -177,6 +202,20 @@ if ($cmd eq 'notify-sink') {
         }
         close $c;
     }
+} elsif ($cmd eq 'notify') {
+    my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $o{port}, Proto => 'udp') or die "udp: $!";
+    my $id = int(rand(65535));
+    my $got = 'none';
+    for (1 .. $o{timeout}) {
+        $s->send(pack('n6', $id, 0x2400, 1, 0, 0, 0) . enc_name($o{name}) . pack('nn', 6, 1));
+        my $rin = ''; vec($rin, fileno($s), 1) = 1;
+        next unless select($rin, undef, undef, 1);
+        $s->recv(my $p, 65535);
+        next unless defined $p && length $p >= 12 && unpack('n', $p) == $id;
+        $got = 'rcode=' . (ord(substr($p, 3, 1)) & 15);
+        last;
+    }
+    print "NOTIFY $got\n";
 } elsif ($cmd eq 'probe') {
     my $qtype = $TYPES{uc $o{qtype}} // $o{qtype};
     my $id = int(rand(65535));

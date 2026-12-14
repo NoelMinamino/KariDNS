@@ -332,13 +332,14 @@ for too and the NOTIFY waits for it for a second at the most.
 .TP 8
 \fBretransfer <zone> [view]\fR
 For a secondary zone (including a catalog member zone), discard the current
-serial and start a new transfer (AXFR) from the primary immediately. For any
-other zone the server answers \fBERROR zone is not a secondary\fR and karictl
-exits with status 3; the zone is not changed. A \fBSLAVE\fR or \fBCONSUMER\fR
-zone from the database (milestone B7b) is a secondary and is transferred again
-like any other; a \fBNATIVE\fR / \fBMASTER\fR zone from the database is a
-primary zone: the answer is \fBERROR zone is a primary zone from the database;
-read it again with 'karictl reload <zone>'\fR.
+serial and start a new transfer (AXFR) from the primary immediately, or right
+after the transfer of the zone that runs at that moment. For any other zone the
+server answers \fBERROR zone is not a secondary\fR and karictl exits with status
+3; the zone is not changed. A \fBSLAVE\fR or \fBCONSUMER\fR zone from the
+database (milestone B7b) is a secondary and is transferred again like any other;
+a \fBNATIVE\fR / \fBMASTER\fR zone from the database is a primary zone: the
+answer is \fBERROR zone is a primary zone from the database; read it again
+with 'karictl reload <zone>'\fR.
 .TP 8
 \fBrollback <zone> [view] [local]\fR
 Put the zone back to the version it had before its last reload. The server keeps

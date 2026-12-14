@@ -963,6 +963,8 @@ uint16_t dns_error_qd_echo(const uint8_t *req, size_t req_len);
  * is a good, empty section; a first name with a compression pointer is not).  BIND answers a message whose section is bad with FORMERR from ns_client_error()
  * before it has looked at the OPT record (dns_message_parse() stops there): no OPT, so no EDE, whatever the opcode, the EDNS version or the TSIG.  false for
  * a message shorter than a header. */
+/* A QUERY with more questions than this is a FORMERR and none of them is read (RFC 9619: there is one) */
+#define DNS_MAX_QUERY_QUESTIONS 64
 bool dns_question_section_ok(const uint8_t *req, size_t req_len);
 
 /* The shape of an AXFR / IXFR request (RFC 5936 §2.1, RFC 1995 §3).  xfr_request_shape() answers XFR_SHAPE_OK for a request a transfer may be started for, else

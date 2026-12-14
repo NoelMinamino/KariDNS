@@ -63,7 +63,7 @@ int broker_connect(int family, int type, struct sockaddr *addr, size_t addr_len)
     (void)family; (void)type; (void)addr; (void)addr_len; return -1;
 }
 
-ssize_t send_tcp_robust(int fd, const uint8_t *buf, size_t len) {
+static ssize_t mock_tcp_send(int fd, const uint8_t *buf, size_t len) {
     (void)fd; (void)buf; return len;
 }
 
@@ -7552,6 +7552,221 @@ static void test_query_engine_feature_case_185(void) {
     zone_arena_destroy(&arena);
 }
 
+/* The walks up from a name that does not exist begin at the closest ancestor that can exist (name_exists_up()), found by one search in the canonical order.
+ * Random zones and names; what must come out is worked out here from the owners one by one: an ancestor can exist when an owner is at or below it,
+ * exists for the client when one of its RRs is for it or an owner is below it, and find_closest_encloser() is the first ancestor that exists. */
+static uint32_t up_rnd_state;
+static uint32_t up_rnd(uint32_t n) {
+    up_rnd_state = up_rnd_state * 1664525u + 1013904223u;
+    return (up_rnd_state >> 8) % n;
+}
+static void test_name_exists_up_random(void) {
+    printf("[TEST] Query Engine: walks begin at the closest ancestor that can exist (random zones)...\n");
+    static const char *const labels[] = { "a", "b", "A", "*", "ab", "\\.", "\\\\", "\\000", "\\200", "x\\.y", "\\\\\\.", "a\\\\" };
+    enum { NL = sizeof(labels) / sizeof(labels[0]) };
+    static const char *const origins[] = { "z.test.", ".", "x\\.y.Z.test." };
+    unsigned skipped = 0, ents = 0, hidden = 0, nonzone = 0;
+    for (uint32_t z = 0; z < 600; z++) {
+        up_rnd_state = z * 2654435761u + 1;
+        const char *const org = origins[z % 3];
+        const bool root = org[0] == '.';
+        static char text[8192];
+        char own[16][256];
+        int tagged[16];                                        /* 0: for all clients, 1: ECS tag eu, 2: location home */
+        int n = 2;                                             /* the owners besides: the apex and ns1 */
+        snprintf(own[0], sizeof(own[0]), "%s", org);
+        snprintf(own[1], sizeof(own[1]), "ns1.%s", root ? "" : org);
+        tagged[0] = tagged[1] = 0;
+        size_t tl = (size_t)snprintf(text, sizeof(text), "$TTL 300\n@ IN SOA ns1 h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n$ECS-SUBNET-TAG eu 198.51.100.0/24\n$LOCATION-TAG home 203.0.113.0/24\n");
+        for (int want = n + 1 + (int)up_rnd(12); n < want; n++) {
+            char pre[128] = "";
+            for (uint32_t d = 1 + up_rnd(4); d > 0; d--) { strcat(pre, labels[up_rnd(NL)]); strcat(pre, "."); }
+            const char *base = n > 2 && up_rnd(2) ? own[2 + up_rnd((uint32_t)n - 2)] : org;
+            if (strlen(pre) + strlen(base) >= 200) base = org;
+            snprintf(own[n], sizeof(own[n]), "%s%s", pre, base[0] == '.' ? "" : base);
+            tagged[n] = up_rnd(3) == 0 ? 1 + (int)up_rnd(2) : 0;
+            tl += (size_t)snprintf(text + tl, sizeof(text) - tl, "$ECS-SUBNET \"%s\"\n$LOCATION \"%s\"\n%s IN A 192.0.2.%d\n", tagged[n] == 1 ? "eu" : "", tagged[n] == 2 ? "home" : "",
+                                   own[n], n);
+        }
+        gr_setup(org, text);
+        const zone_image_t *img = g_gr.arena.image;
+        char loc[2] = { 0 };
+        for (int q = 0; q < 200; q++) {
+            char name[DNS_NAME_TEXT_SIZE] = "";
+            for (uint32_t d = q % 40 == 39 ? 40 : up_rnd(4); d > 0; d--) { strcat(name, labels[up_rnd(NL)]); strcat(name, "."); }
+            const char *base = own[up_rnd((uint32_t)n)];
+            while (up_rnd(3) == 0) {                           /* (an ancestor of an owner: an empty non-terminal, or above the zone) */
+                const char *p = strchr_unescaped(base, '.');
+                if (!p || p[1] == '\0') break;
+                base = p + 1;
+            }
+            if (base[0] != '.' || name[0] == '\0') strcat(name, base);
+            if (q % 50 == 7) strcpy(name, "a.b.elsewhere.example.");
+            uint8_t w[256];
+            if (write_uncompressed_name_ext(w, 0, sizeof(w), name, false) < 0) continue;      /* (longer than 255 octets) */
+            const char *const tag = q & 1 ? "eu" : NULL, *const lt = q & 2 ? "home" : NULL;
+            /* from the owners: for each ancestor and the name itself, can it exist, does it for this client */
+            const char *can = NULL, *exists_up = NULL;
+            bool self = false, self_can = false;
+            for (const char *p = name; p && *p;) {
+                bool c = false, e = false;
+                for (int i = 0; i < n; i++) {
+                    if (!domain_name_is_at_or_below(own[i], p)) continue;
+                    c = true;
+                    if (!domain_names_match_ci(own[i], p) || !tagged[i] || (tagged[i] == 1 ? tag : lt)) e = true;
+                }
+                if (p == name) { self = e; self_can = c; }
+                else {
+                    if (c && !can) can = p;
+                    if (e && !exists_up) exists_up = p;
+                }
+                if (p[0] == '.') break;
+                const char *d = strchr_unescaped(p, '.');
+                p = d[1] ? d + 1 : d;                          /* (the root: the last ".") */
+            }
+            const char *up = "unset";
+            const bool got = name_exists_up(img, name, loc, tag, lt, true, &up);
+            assert(got == self && got == name_exists_in_zone(img, name, loc, tag, lt));
+            const char *const parent = name[0] == '.' ? NULL : strchr_unescaped(name, '.')[1] ? strchr_unescaped(name, '.') + 1 : strchr_unescaped(name, '.');
+            if (self_can) assert(up == parent);                /* the name is there: one label up */
+            else { assert(up == can); if (up != parent) skipped++; }
+            ents += got && zone_image_find_name(img, name) == ZONE_IMAGE_NONE;
+            hidden += !got && self_can;
+            assert(name_exists_up(img, name, loc, tag, lt, false, &up) == self);
+            assert(up == (self_can ? (parent && parent[0] != '.' ? parent : NULL) : can && can[0] != '.' ? can : NULL));   /* (not to the root) */
+
+            const char *const ce = find_closest_encloser(img, name, org, loc, tag, lt);
+            const bool inside = domain_name_is_at_or_below(name, org) && !domain_names_match_ci(name, org);
+            if (!inside) { assert(ce == org); nonzone++; }
+            else assert(ce && domain_names_match_ci(ce, exists_up));
+        }
+        zone_arena_destroy(&g_gr.arena);
+    }
+    assert(skipped > 20000 && ents > 1000 && hidden > 100 && nonzone > 1000);
+    printf("  -> the same as from the owners one by one (%u walks shortened, %u empty non-terminals, %u names hidden from the client, %u out of the zone).\n", skipped, ents, hidden, nonzone);
+}
+
+/* RFC 10029: an extra type that does not fit is taken back, and the SOA of the NODATA answer is written over it: its names point to names of the answer only */
+static void test_mqtype_rollback_names(void) {
+    printf("[TEST] Query Engine: the names after an extra type that was taken back...\n");
+    char text[4096];
+    size_t tl = (size_t)snprintf(text, sizeof(text), "$TTL 300\n@ IN SOA b.a.a h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\nn IN MX 10 a\n");
+    for (int i = 0; i < 40; i++) tl += (size_t)snprintf(text + tl, sizeof(text) - tl, "n IN MX 10 long-label-number-%d.example.\n", i);
+    snprintf(text + tl, sizeof(text) - tl, "n IN MX 10 a\n");      /* (whichever end of the RRset is written first) */
+    gr_setup("z.test.", text);
+    static compress_ctx_t comp;
+    compress_ctx_init(&comp);
+    compress_ctx_init_packet(&comp);
+    const uint16_t types[2] = { 1, 15 };
+    zone_db_entry_t *ep = &g_gr.entry;
+    zone_version_t *cz = &g_gr.arena.ver;
+    uint8_t res[512] = { 0 }, scope = 0;
+    uint16_t off = DNS_HEADER_SIZE, an = 0, ns = 0, ar = 0;
+    assert(compress_name(res, &off, (const uint8_t *)"\1n\1z\4test", &comp, sizeof(res)) == 0);      /* the question */
+    off += 4;
+    size_t p = off, next;
+    resolve_name("n.z.test.", 1, types, 2, &ep, &cz, res, sizeof(res), &off, &comp, &an, &ns, &ar, true, false, 0, false, NULL, NULL,
+                 "127.0.0.1", NULL, false, NULL, 0, 0, &scope);
+    assert(an == 0 && ns == 1);                                /* no A, the MX RRset did not fit: the SOA */
+    char name[DNS_NAME_TEXT_SIZE];
+    assert(expand_wire_name_to_buffer(res, off, p, &next, name, sizeof(name)) > 0 && strcmp(name, "z.test.") == 0);
+    assert(res[next] == 0 && res[next + 1] == 6);
+    const int n = expand_wire_name_to_buffer(res, off, next + 10, &next, name, sizeof(name));
+    printf("  MNAME of the SOA: %s\n", n > 0 ? name : "(not a name)");
+    assert(n > 0 && strcmp(name, "b.a.a.z.test.") == 0);
+    zone_arena_destroy(&g_gr.arena);
+}
+
+/* RFC 4592 §3.3.1: the closest encloser is the closest ancestor that exists, for this client.  a.w and b.w are there for some clients only (ECS tag, location): for the others the walk goes up past
+ * them to *.w, for the first type and for an extra one (RFC 10029) */
+static void test_wildcard_past_hidden_ancestor(void) {
+    printf("[TEST] Query Engine: a wildcard above a name that the client does not see, first and extra types...\n");
+    gr_setup("z.test.",
+             "$TTL 300\n@ IN SOA ns1 h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"
+             "$ECS-SUBNET-TAG eu 198.51.100.0/24\n$LOCATION-TAG home 203.0.113.0/24\n"
+             "*.w IN A 192.0.2.2\n*.w IN TXT \"wild\"\n"
+             "$ECS-SUBNET eu\na.w IN A 192.0.2.3\nc.d.w IN A 192.0.2.5\n$ECS-SUBNET \"\"\n"
+             "$LOCATION home\nb.w IN A 192.0.2.4\n$LOCATION \"\"\n");
+    static const struct { const char *name; const char *client, *ecs; int nt; uint16_t types[3]; int rcode, an; } c[] = {
+        { "x.a.w.z.test.", "192.0.2.9", "192.0.2.9", 1, { 1 }, 0, 1 },                 /* a.w is hidden: *.w */
+        { "x.a.w.z.test.", "192.0.2.9", "192.0.2.9", 2, { 1, 16 }, 0, 2 },             /* (the extra type the same way) */
+        { "x.a.w.z.test.", "192.0.2.9", "192.0.2.9", 3, { 1, 15, 16 }, 0, 2 },         /* (no MX at *.w: w exists, the walk ends) */
+        { "y.x.a.w.z.test.", "192.0.2.9", "192.0.2.9", 2, { 16, 1 }, 0, 2 },
+        { "x.a.w.z.test.", "192.0.2.9", "198.51.100.7", 2, { 1, 16 }, 3, 0 },          /* a.w exists for this one: NXDOMAIN */
+        { "x.b.w.z.test.", "192.0.2.9", "192.0.2.9", 2, { 1, 16 }, 0, 2 },             /* the same with the location */
+        { "x.b.w.z.test.", "203.0.113.7", "192.0.2.9", 2, { 1, 16 }, 3, 0 },
+        { "x.b.w.z.test.", "203.0.113.7", "192.0.2.9", 1, { 1 }, 3, 0 },
+        { "x.c.d.w.z.test.", "192.0.2.9", "192.0.2.9", 2, { 1, 16 }, 3, 0 },           /* c.d.w is hidden, but d.w is an empty non-terminal for everybody */
+    };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        static compress_ctx_t comp;
+        compress_ctx_init(&comp);
+        compress_ctx_init_packet(&comp);
+        zone_db_entry_t *ep = &g_gr.entry;
+        zone_version_t *cz = &g_gr.arena.ver;
+        uint8_t res[1024] = { 0 }, scope = 0, ecs[16] = { 0 };
+        uint16_t off = DNS_HEADER_SIZE, an = 0, ns = 0, ar = 0;
+        uint32_t included = 0;
+        assert(inet_pton(AF_INET, c[i].ecs, ecs) == 1);
+        resolve_name(c[i].name, 1, c[i].types, c[i].nt, &ep, &cz, res, sizeof(res), &off, &comp, &an, &ns, &ar, true, false, 0, false, NULL, &included,
+                     c[i].client, NULL, true, ecs, 1, 32, &scope);
+        if ((res[3] & 15) != c[i].rcode || an != c[i].an) printf("  case %zu (%s): RCODE %d, %u answers\n", i, c[i].name, res[3] & 15, an);
+        assert((res[3] & 15) == c[i].rcode && an == c[i].an);
+        size_t p = DNS_HEADER_SIZE, next;
+        for (int k = 0; k < an; k++) {                          /* the records of *.w with the name of the question */
+            char name[DNS_NAME_TEXT_SIZE];
+            assert(expand_wire_name_to_buffer(res, off, p, &next, name, sizeof(name)) > 0 && strcmp(name, c[i].name) == 0);
+            const uint16_t type = (uint16_t)(res[next] << 8 | res[next + 1]), rdlen = (uint16_t)(res[next + 8] << 8 | res[next + 9]);
+            assert(type == 1 ? memcmp(res + next + 10, "\xc0\0\2\2", 4) == 0 : type == 16 && memcmp(res + next + 10, "\4wild", 5) == 0);
+            p = next + 10 + rdlen;
+        }
+        if (c[i].nt > 1 && c[i].rcode == 0) assert(included == (c[i].nt == 3 ? 6u : 2u));
+    }
+    zone_arena_destroy(&g_gr.arena);
+}
+
+/* The time of one answer to qname MX + AAAA + TXT (RFC 10029 extra types), the best of several runs, ns */
+static uint64_t deep_name_ns(const char *qname, int *rcode) {
+    static compress_ctx_t comp;
+    compress_ctx_init(&comp);
+    const uint16_t types[3] = { 15, 28, 16 };
+    uint64_t best = UINT64_MAX;
+    for (int run = 0; run < 40; run++) {
+        const uint64_t t0 = (uint64_t)dns_mono_ns();
+        for (int i = 0; i < 20; i++) {
+            zone_db_entry_t *ep = &g_gr.entry;
+            zone_version_t *cz = &g_gr.arena.ver;
+            memset(g_gr.res, 0, DNS_HEADER_SIZE);
+            uint16_t off = DNS_HEADER_SIZE, an = 0, ns = 0, ar = 0;
+            uint8_t scope = 0;
+            compress_ctx_init_packet(&comp);
+            resolve_name(qname, 1, types, 3, &ep, &cz, g_gr.res, sizeof(g_gr.res), &off, &comp, &an, &ns, &ar, true, false, 0, false, NULL, NULL,
+                         "127.0.0.1", NULL, false, NULL, 0, 0, &scope);
+        }
+        const uint64_t t = ((uint64_t)dns_mono_ns() - t0) / 20;
+        if (t < best) best = t;
+    }
+    *rcode = g_gr.res[3] & 15;
+    return best;
+}
+
+/* A question for a name that does not exist costs about the same however many labels it has: each label took a search of the zone for each type before */
+static void test_deep_name_cost(void) {
+    printf("[TEST] Query Engine: a name with many labels costs no search for each label...\n");
+    static char text[200000], deep[DNS_NAME_TEXT_SIZE];
+    size_t tl = (size_t)snprintf(text, sizeof(text), "$TTL 300\n@ IN SOA ns1 h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n*.w IN A 192.0.2.2\n@ IN NSEC h0 NS SOA NSEC\n");
+    for (int i = 0; i < 2000; i++) tl += (size_t)snprintf(text + tl, sizeof(text) - tl, "h%d IN A 192.0.2.3\n", i);
+    gr_setup("z.test.", text);
+    for (int i = 0; i < 120; i++) strcat(deep, i & 1 ? "a." : "b.");
+    strcat(deep, "z.test.");
+    int rc1 = -1, rc2 = -1;
+    const uint64_t one = deep_name_ns("nope.z.test.", &rc1), many = deep_name_ns(deep, &rc2);
+    printf("  1 label %llu ns, 120 labels %llu ns\n", (unsigned long long)one, (unsigned long long)many);
+    assert(rc1 == 3 && rc2 == 3);
+    assert(many < one * 40);                                   /* (measured: 3 times; before 120 times) */
+    zone_arena_destroy(&g_gr.arena);
+}
+
 static void test_query_engine_feature_case_186(void) {
     printf("[TEST] Query Engine: nsec_covers_name & find_covering_nsec...\n");
     zone_arena_t arena;
@@ -12702,6 +12917,10 @@ int main(void) {
     test_query_engine_feature_case_183();
     test_query_engine_feature_case_184();
     test_query_engine_feature_case_185();
+    test_name_exists_up_random();
+    test_deep_name_cost();
+    test_wildcard_past_hidden_ancestor();
+    test_mqtype_rollback_names();
     test_query_engine_feature_case_186();
     test_query_engine_feature_case_187();
     test_query_engine_feature_case_188();
@@ -12779,10 +12998,10 @@ int broker_connect_opts(int family, int type, struct sockaddr *addr, size_t addr
     return broker_connect(family, type, addr, addr_len);
 }
 
-/* send_tcp_dns_message(): goes through the send_tcp_robust() mock above (length prefix, then message) */
+/* send_tcp_dns_message(): goes through mock_tcp_send() above (length prefix, then message) */
 ssize_t send_tcp_dns_message(int fd, const uint8_t *msg, size_t len) {
     uint8_t prefix[2] = {(uint8_t)(len >> 8), (uint8_t)(len & 0xFF)};
-    if (send_tcp_robust(fd, prefix, 2) < 0) return -1;
-    if (send_tcp_robust(fd, msg, len) < 0) return -1;
+    if (mock_tcp_send(fd, prefix, 2) < 0) return -1;
+    if (mock_tcp_send(fd, msg, len) < 0) return -1;
     return (ssize_t)len;
 }
