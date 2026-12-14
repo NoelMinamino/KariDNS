@@ -839,7 +839,10 @@ static void test_own_zone_wins(void) {
         (void)snapshot_apply_db_delta();
         /* a full rebuild between the commit and the delta: the rebuild gives the name to the zone */
         d = add_zone("default", "m1.test.", 5, 1, 41);
-        if (round == 0) rebuild(cfg);
+        if (round == 0) {
+            rebuild(cfg);
+            CHECK(served("default", "m1.test.") == d);              /* (by the rebuild itself, not by the delta after it) */
+        }
         (void)snapshot_apply_db_delta();
         CHECK(served("default", "m1.test.") == d && member_served("default", "m2.test."));
     }
