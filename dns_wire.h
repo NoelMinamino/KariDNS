@@ -759,6 +759,7 @@ typedef struct {
     int upcount;
     bool changed;       // ゾーンのデータが変わった
     bool soa_replaced;  // SOA が新しいシリアルの SOA で置き換わった (§3.4.2.2, §3.6)
+    uint32_t soa_serial; // そのシリアル (soa_replaced のとき)
     /* batch 14 (for the log): why a REFUSED (5) was returned.  UPD_WHY_POLICY: update-policy did not grant the change of deny_name / deny_type
      * (deny_name is the owner name in the zone's canonical text, cut at 255 octets); UPD_WHY_TOO_MANY: more than 1000 RRs in the prerequisite and update sections. */
     uint8_t why;

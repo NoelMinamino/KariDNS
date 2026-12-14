@@ -1530,6 +1530,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **The end of an old transfer deleted the stored copy of its zone** (#TBD): when a secondary zone was removed and came back (a reconfiguration, a change of its catalog) while a transfer
   of it ran, the end of that transfer wrote the older version over the copy of the new zone and then deleted it: no copy until the next refresh. A transfer whose zone has been replaced
   writes no copy any more, for zones of `karidns.conf`, catalog zones and their members as for zones of a database.
+- **Dynamic Update: a SOA in the message changed one of several SOA records** (#TBD): in a zone with a SOA for each group of clients (locations, tags) the other SOA records kept the old serial, so
+  some secondaries did not see the change. Every SOA record of the zone gets the new serial now, as with an UPDATE without a SOA.
 - Test-timing flakes fixed on the way (#189, #190, #207, #231, #232, #235 and the `tests:` pull requests) change no
   behaviour.
 

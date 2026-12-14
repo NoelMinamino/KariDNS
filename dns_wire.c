@@ -5775,7 +5775,10 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
             zrr->next_record = next;
             dns_record_preparse_cache(standby, zrr);
             result.changed = true;
-            if (type == 6) result.soa_replaced = true;
+            if (type == 6) {
+                result.soa_replaced = true;
+                result.soa_serial = update_soa_serial(&rr);
+            }
         }
         if (replaced) continue;
 

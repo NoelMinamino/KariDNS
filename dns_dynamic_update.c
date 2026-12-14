@@ -92,7 +92,7 @@ uint32_t bump_soa_serial_method(zone_arena_t *arena, const char *zone_name, int 
   return new_serial;
 }
 
-/* karictl rollback: every apex SOA RR of the zone gets `serial` (the SOA RRs of one zone have one serial).  false: no SOA, or out of memory. */
+/* karictl rollback, and an UPDATE with a SOA: every apex SOA RR of the zone gets `serial` (the SOA RRs of one zone have one serial).  false: no SOA, or out of memory. */
 bool set_soa_serial_in_arena(zone_arena_t *arena, const char *zone_name, uint32_t serial) {
   if (!arena || !zone_name) return false;
   bool found = false;
@@ -104,17 +104,6 @@ bool set_soa_serial_in_arena(zone_arena_t *arena, const char *zone_name, uint32_
     }
   }
   return found;
-}
-
-static uint32_t soa_serial_in_arena(const zone_arena_t *arena, const char *zone_name) {
-  for (size_t i = 0; i < arena->count; i++) {
-    const dns_record_t *rec = &arena->records[i];
-    if (rec->type_code == 6 && rec->name && domain_names_match_ci(rec->name, zone_name) &&
-        rec->rdata_count >= 3 && rec->rdata[2]) {
-      return (uint32_t)strtoul(rec->rdata[2], NULL, 10);
-    }
-  }
-  return 0;
 }
 
 /* batch 14, category update (BIND lib/ns/update.c update_log(): "updating zone 'z/IN': update failed: <reason> (<RCODE>)", INFO): why an UPDATE
@@ -217,15 +206,22 @@ int handle_dynamic_update(const uint8_t *req, size_t req_len,
     for (size_t i = 0; i < z_standby->count; i++)
       if (z_standby->records[i].ttl_value > limits.max_zone_ttl) z_standby->records[i].ttl_value = limits.max_zone_ttl;
   }
-  uint32_t new_serial = result.soa_replaced ? soa_serial_in_arena(z_standby, entry->domain)
-                                            : bump_soa_serial_method(z_standby, entry->domain, veff.serial_method, time(NULL));
-  if (!result.soa_replaced && new_serial == 0) {
+  uint32_t new_serial;
+  bool serial_set;
+  if (result.soa_replaced) {
+    new_serial = result.soa_serial;                           /* (a zone with several SOA RRs, B8t-1: the others get it too) */
+    serial_set = set_soa_serial_in_arena(z_standby, entry->domain, new_serial);
+  } else {
+    new_serial = bump_soa_serial_method(z_standby, entry->domain, veff.serial_method, time(NULL));
+    serial_set = new_serial != 0;
+  }
+  if (!serial_set) {
     /* X-17: シリアルを上げられなかった (arena の確保失敗、または頂点の SOA が無い)。変更したゾーンを
      * 同じシリアルで公開するとセカンダリが転送しない (RFC 2136 §3.6) ので、UPDATE 全体を捨てて
      * SERVFAIL にする (§3.4.2.1 と同じく何も適用しない)。 */
     zone_arena_destroy(z_standby);
     pthread_mutex_unlock(&entry->writer_lock);
-    syslog(LOG_ERR, "[Update] client=%s zone='%s': SOA serial could not be incremented; update aborted",
+    syslog(LOG_ERR, "[Update] client=%s zone='%s': SOA serial could not be set; update aborted",
            client_ip, entry->domain);
     return 2; // SERVFAIL
   }

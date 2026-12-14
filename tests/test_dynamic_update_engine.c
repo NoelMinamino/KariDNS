@@ -1202,7 +1202,7 @@ static const char UPD_ZONE_TEXT[] =
     "wks IN WKS 192.0.2.5 TCP 25\n"
     "sub IN NS ns.sub\nns.sub IN A 192.0.2.53\n";
 
-static void upd_load(zone_arena_t *a) {
+static void upd_load_text(zone_arena_t *a, const char *text) {
     memset(a, 0, sizeof(*a));
     zone_arena_init(a);
     parse_error_t err;
@@ -1213,10 +1213,11 @@ static void upd_load(zone_arena_t *a) {
     ctx.default_origin = UZ;
     ctx.is_standalone_mode = true;
     ctx.err_out = &err;
-    char *b = arena_strdup(a, UPD_ZONE_TEXT); // the arena keeps pointers into the text
+    char *b = arena_strdup(a, text); // the arena keeps pointers into the text
     assert(parse_zone_fast(b, strlen(b), a, &ctx) >= 0);
     assert(test_build_index(a, true) == 0);
 }
+static void upd_load(zone_arena_t *a) { upd_load_text(a, UPD_ZONE_TEXT); }
 
 static int upd_count(const zone_arena_t *a, const char *name, uint16_t type) {
     int n = 0;
@@ -1691,17 +1692,19 @@ static void test_update_prerequisite_rules(void) {
     printf("  -> Prerequisite rules passed.\n");
 }
 
-static void upd_entry_init(zone_db_entry_t *entry) {
+static void upd_entry_init_text(zone_db_entry_t *entry, const char *text) {
     memset(entry, 0, sizeof(*entry));
     entry->domain = UZ;
     entry->view_name = "default";
     pthread_mutex_init(&entry->writer_lock, NULL);
     pthread_mutex_init(&entry->ixfr_history.lock, NULL);
-    upd_load(test_zone_slot(entry, 0));
-    upd_load(test_zone_slot(entry, 1));
+    upd_load_text(test_zone_slot(entry, 0), text);
+    upd_load_text(test_zone_slot(entry, 1), text);
     atomic_store_explicit(&entry->rcu.active, &test_zone_slot(entry, 0)->ver, memory_order_release);
     atomic_store_explicit(&entry->serial, 100, memory_order_release);
 }
+
+static void upd_entry_init(zone_db_entry_t *entry) { upd_entry_init_text(entry, UPD_ZONE_TEXT); }
 
 static void upd_entry_destroy(zone_db_entry_t *entry) {
     zone_arena_destroy(test_zone_slot(entry, 0));
@@ -1780,6 +1783,48 @@ static void test_handle_dynamic_update_serial_rules(void) {
 
     upd_entry_destroy(&entry);
     printf("  -> Serial rules passed.\n");
+}
+
+/* R5-5: a zone with a SOA for each group of clients: the serial of a SOA sent by UPDATE is the one of all of them (RFC 2181 §6.1) */
+static void test_update_soa_several(void) {
+    printf("[TEST] Dynamic Update: the serial of a SOA in the UPDATE goes to every apex SOA (R5-5)...\n");
+#define SEV_TAIL "$LOCATION none\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"
+    static const char *const order[] = {
+        /* the SOA that everybody sees first, in the middle, last, not there */
+        "$LOCATION none\n@ IN SOA ns1 h 100 3600 600 86400 60\n$LOCATION in\n@ IN SOA ns1.in h 100 3600 600 86400 61\n$LOCATION out\n@ IN SOA ns1.out h 100 3600 600 86400 62\n" SEV_TAIL,
+        "$LOCATION in\n@ IN SOA ns1.in h 100 3600 600 86400 61\n$LOCATION none\n@ IN SOA ns1 h 100 3600 600 86400 60\n$LOCATION out\n@ IN SOA ns1.out h 100 3600 600 86400 62\n" SEV_TAIL,
+        "$LOCATION in\n@ IN SOA ns1.in h 100 3600 600 86400 61\n$LOCATION out\n@ IN SOA ns1.out h 100 3600 600 86400 62\n$LOCATION none\n@ IN SOA ns1 h 100 3600 600 86400 60\n" SEV_TAIL,
+        "$LOCATION in\n@ IN SOA ns1.in h 100 3600 600 86400 61\n$LOCATION out\n@ IN SOA ns1.out h 100 3600 600 86400 62\n" SEV_TAIL,
+    };
+    for (size_t o = 0; o < sizeof(order) / sizeof(order[0]); o++) {
+        char text[1024];
+        snprintf(text, sizeof(text), "$ORIGIN upd.example.\n$TTL 300\n$LOCATION-TAG in 192.0.2.0/24\n$LOCATION-TAG out 198.51.100.0/24\n%s", order[o]);
+        zone_db_entry_t entry;
+        upd_entry_init_text(&entry, text);
+        const int nsoa = o == 3 ? 2 : 3;
+        assert(upd_img_count(atomic_load(&entry.rcu.active), UZ, 6) == nsoa);
+        upd_msg_t m;
+        upd_begin(&m);
+        upd_soa(&m, UZ, 1, 400);
+        upd_soa(&m, UZ, 1, 500);
+        upd_soa(&m, UZ, 1, 450); // older than the one before it: ignored
+        assert(handle_dynamic_update(m.b, m.len, &entry, "192.0.2.1", "<none>") == 0);
+        zone_version_t *cur = atomic_load(&entry.rcu.active);
+        assert(atomic_load(&entry.serial) == 500 && upd_img_serial(cur) == 500);
+        uint32_t id = zone_image_find_name(cur->image, UZ);
+        int n = 0;
+        for (uint32_t k = zone_image_rrset_next(cur->image, id, 6, zone_image_name_first_rr(cur->image, id)); k != ZONE_IMAGE_NONE;
+             k = zone_image_rrset_next(cur->image, id, 6, k + 1)) {
+            zone_image_soa_t nums;
+            assert(zone_image_soa(cur->image, k, NULL, 0, NULL, 0, &nums) == 0);
+            if (nums.serial != 500) printf("  [FAIL] order %zu: SOA %d has serial %u\n", o, n, nums.serial);
+            assert(nums.serial == 500);
+            n++;
+        }
+        assert(n == nsoa);
+        upd_entry_destroy(&entry);
+    }
+    printf("  -> several SOA records passed.\n");
 }
 
 /* process_dns_query_impl(): zone section before permission (RFC 2136 §3.1.2), secondary -> REFUSED */
@@ -2982,6 +3027,7 @@ int main(void) {
     test_update_prescan_errors();
     test_update_prerequisite_rules();
     test_handle_dynamic_update_serial_rules();
+    test_update_soa_several();
     test_update_dispatch_zone_section();
     test_update_tsig_matrix();
     test_send_notify_to_all_comprehensive();
