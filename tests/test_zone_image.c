@@ -2843,6 +2843,73 @@ static double m6_cpu(void) {
     return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
 
+/* The table of the image is the one of plain linear probing, name after name: the freeze finds the slots another way, the format does not know it. */
+static bool m6_table_is_plain(const zone_image_t *img) {
+    uint32_t *t = calloc(img->hash_size, sizeof(*t));
+    if (!t) return false;
+    for (uint32_t id = 0; id < img->n_names; id++) {
+        size_t s = zone_image_names(img)[id].hash & (img->hash_size - 1);
+        while (t[s]) s = (s + 1) & (img->hash_size - 1);
+        t[s] = id + 1;
+    }
+    const bool same = memcmp(t, zone_image_u32s(img, img->off_hash), img->hash_size * sizeof(*t)) == 0;
+    free(t);
+    return same;
+}
+
+/* small zones of names with one hash, mixed with others, in mixed order */
+static void m6_tables(char blk[M6_BLOCKS][2][8]) {
+    static char txt[900 * 130];
+    srandom(20261216);
+    for (int round = 0; round < 400; round++) {
+        const int n = 1 + (int)(random() % 800), share = (int)(random() % 11);
+        size_t o = (size_t)snprintf(txt, sizeof(txt), "$TTL 300\n$ORIGIN ex.test.\n@ IN SOA ns1 h 1 3600 600 86400 60\n@ IN NS ns1\n");
+        for (int i = 0; i < n; i++) {
+            char name[128];
+            if (random() % 10 < share) m6_name(blk, (int)(random() % M6_NAMES), name, sizeof(name));
+            else snprintf(name, sizeof(name), "n%ld", random() % 100000);
+            o += (size_t)snprintf(txt + o, sizeof(txt) - o, "%s IN TXT \"%d\"\n", name, i);
+        }
+        zone_image_t *img = m3_image_of(txt, "ex.test.", false, false);
+        CHECK(img != NULL && m6_table_is_plain(img));
+        zone_image_free(img);
+    }
+}
+
+/* What a load does with M6_NAMES names that have one record of a type: the index, the checks and the freeze.  The CPU time of the checks with the index, and of the freeze. */
+static void m6_type(const char *rr, bool one_hash, char blk[M6_BLOCKS][2][8], double *checks_s, double *freeze_s) {
+    const size_t cap = 256 + (size_t)M6_NAMES * 220;
+    char *txt = malloc(cap);
+    CHECK(txt != NULL);
+    if (!txt) return;
+    size_t o = (size_t)snprintf(txt, cap, "$TTL 300\n$ORIGIN ex.test.\n@ IN SOA ns1 h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n");
+    for (int i = 0; i < M6_NAMES; i++) {
+        char name[128], d[8];
+        m6_name(blk, i, name, sizeof(name));
+        if (!one_hash) { snprintf(d, sizeof(d), "%06d", i); memcpy(name, d, 6); }
+        o += (size_t)snprintf(txt + o, cap - o, "%s IN %s%s\n", name, rr, strncmp(rr, "MX", 2) == 0 ? name : "");
+    }
+    zone_arena_t a;
+    memset(&a, 0, sizeof(a));
+    zone_arena_init(&a);
+    parse_error_t err = {0};
+    parse_context_t ctx = { .base_dir = ".", .default_origin = "ex.test.", .is_standalone_mode = true, .err_out = &err };
+    char *buf = arena_strdup(&a, txt), why[320] = "";
+    free(txt);
+    CHECK(buf && parse_zone_fast(buf, o, &a, &ctx) >= 0 && a.count == (size_t)M6_NAMES + 3);
+    const zone_limits_t lim = { .max_per_type = 100, .max_types_per_name = 100 };
+    const double t0 = m6_cpu();
+    CHECK(build_zone_index(&a, true) == 0 && validate_zone_dname(&a, &err) == 0 && validate_zone_pdns_types(&a, &err, why, sizeof(why)) == 0 &&
+          zone_arena_check_limits(&a, &lim, why, sizeof(why)) == 0);
+    const double t1 = m6_cpu();
+    zone_image_t *img = zone_image_freeze(&a, "ex.test.");
+    *checks_s = t1 - t0;
+    *freeze_s = m6_cpu() - t1;
+    CHECK(img != NULL && m6_table_is_plain(img));
+    zone_image_free(img);
+    zone_arena_destroy(&a);
+}
+
 /* A zone of M6_NAMES names.  kind 0: names that do not collide, 1: names with one hash, 2: one name whose records have M6_NAMES time stamps that the
  * hash of before folded to one value.  The CPU time of the index (with the table of the RRset TTLs) and of the freeze. */
 static void m6_zone(int kind, char blk[M6_BLOCKS][2][8], double *index_s, double *freeze_s) {
@@ -2929,8 +2996,18 @@ static void run_m6_colliding_names(void) {
     m6_zone(2, blk, &i2, &none);
     printf("  %d names: index %.3f s, freeze %.3f s; with one hash %.3f s, %.3f s; one name with as many time stamps: index %.3f s\n", M6_NAMES, i0, f0, i1, f1, i2);
     CHECK(i1 < 20 * i0 + 0.1);                                           /* (before: some hundred times) */
-    CHECK(f1 < 40 * f0 + 0.1);                                           /* (what is left is the insertion into the table of the image) */
+    CHECK(f1 < 4 * f0 + 0.05);
     CHECK(i2 < 20 * i0 + 0.1);
+    m6_tables(blk);
+    static const char *const rr[] = { "A 192.0.2.7", "CNAME ns1", "DNAME ns1", "TYPE65401 \\# 3 017800", "MX 1 " };
+    for (size_t i = 0; i < sizeof(rr) / sizeof(rr[0]); i++) {
+        double cn = 0, fn = 0, cc = 0, fc = 0;
+        m6_type(rr[i], false, blk, &cn, &fn);
+        m6_type(rr[i], true, blk, &cc, &fc);
+        printf("  %-24s checks %.3f s, freeze %.3f s; with one hash %.3f s, %.3f s\n", rr[i], cn, fn, cc, fc);
+        CHECK(cc < 4 * cn + 0.1);                                        /* (before: seconds) */
+        CHECK(fc < 4 * fn + 0.05);
+    }
 }
 
 int main(void) {

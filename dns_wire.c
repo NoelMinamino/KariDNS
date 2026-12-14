@@ -5402,7 +5402,7 @@ static bool type_may_coexist_with_cname(uint16_t type) {
 }
 
 static int update_bucket_head(const zone_arena_t *arena, const char *name) {
-    return arena->hash_table[calc_fnv1a_str(name) & (arena->hash_size - 1)];
+    return *zone_arena_slot(arena, name);
 }
 
 static bool update_rec_is_at(const dns_record_t *rec, const char *name) {
@@ -5481,9 +5481,9 @@ static int update_append_record(zone_arena_t *standby, const dns_record_t *rec) 
     dns_record_preparse_cache(standby, new_rec);
 
     // In-flight chain linking
-    size_t hidx = calc_fnv1a_str(new_rec->name) & (standby->hash_size - 1);
-    new_rec->next_record = standby->hash_table[hidx];
-    standby->hash_table[hidx] = (int)standby->count;
+    int *head = zone_arena_slot(standby, new_rec->name);
+    new_rec->next_record = *head;
+    *head = (int)standby->count;
     standby->count++;
     return 0;
 }

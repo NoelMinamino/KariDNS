@@ -1539,9 +1539,10 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   zone of 80,000 records take 0.1 s of CPU time instead of 22 s. The result is the same, also the order of the records.
 - **An IXFR that deletes a record the secondary does not have was applied without a word** (#TBD): the new option `ixfr-missing-record ignore|axfr;` (`options`, `view`, `zone`, `server`) says what happens.
   `ignore`, the default, does what BIND 9.20 does: a WARNING, one for the transfer, and the rest is applied. `axfr`: a WARNING, and the whole zone is asked for at once.
-- **Names chosen to collide made the load of a zone very slow** (#TBD): 100,000 names with one value of the hash kept a load, a transfer or an UPDATE of that zone busy for two to three minutes, as did
-  records of one name with chosen tinydns time stamps. The tables of a build use a hash with a random key of the process now, and the difference of two versions that is kept for IXFR is found along the
-  sorted names of both, without a hash. The first load of a normal zone of 1,000,000 records takes about 1 % longer; a reload of it is about 9 % faster and an UPDATE about 4 %.
+- **Names chosen to collide made the load of a zone very slow** (#TBD): 100,000 names with one value of the hash kept a start, a reload, a transfer or an UPDATE of that zone busy for minutes, as did
+  records of one name with chosen tinydns time stamps. The tables of a build and of its checks use a hash with a random key of the process now, and the difference of two versions that is kept for IXFR
+  is found along the sorted names of both. A reload of such a zone takes 0.5 seconds instead of 227, as long as of any zone of this size. A normal zone of 1,000,000 records: the first load takes 1 to 3 %
+  longer, a reload is about 7 % faster and an UPDATE about 3 %.
 - Test-timing flakes fixed on the way (#189, #190, #207, #231, #232, #235 and the `tests:` pull requests) change no
   behaviour.
 

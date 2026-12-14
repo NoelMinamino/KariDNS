@@ -118,6 +118,16 @@ static void test_fnv1a_root_forms(void) {
     assert(calc_fnv1a_other_root_form("Example.COM.") == calc_fnv1a_str("example.com"));
     assert(calc_fnv1a_other_root_form("a\\.") == calc_fnv1a_str("a\\.."));                      /* "a\." : the dot belongs to the label */
     assert(calc_fnv1a_other_root_form("example.com") != calc_fnv1a_other_root_form("example.org"));
+    {   /* zone_arena_slot(): one chain for the spellings of a name, with and without the root dot */
+        int tab[1024];
+        const zone_arena_t a = { .hash_table = tab, .hash_size = 1024 };
+        assert(zone_arena_slot(&a, "Example.COM.") == zone_arena_slot(&a, "example.com") && zone_arena_slot(&a, "a\\..") == zone_arena_slot(&a, "A\\."));
+        for (int i = 0; i < 100; i++) {
+            char n[32];
+            snprintf(n, sizeof(n), "n%d.example.", i);
+            assert(zone_arena_slot(&a, n) >= tab && zone_arena_slot(&a, n) < tab + 1024);
+        }
+    }
     printf("  -> FNV-1a helpers passed.\n");
 }
 

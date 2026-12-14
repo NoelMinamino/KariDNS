@@ -618,10 +618,21 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
     while (hash_size * 3 < (size_t)n_names * 4) hash_size <<= 1;
     hashtab = calloc(hash_size, sizeof(uint32_t));
     if (!hashtab) IMG_FAIL();
+    /* Linear probing.  Names chosen to share a home would each walk over all before them (M6): after 16 slots the search follows the cursor (free since step 2) of the
+     * name in a slot, a later slot with none empty in between, and leaves the place behind its own there.  The table is that of plain probing. */
     for (uint32_t id = 0; id < n_names; id++) {
-        size_t s = names[id].hash & (hash_size - 1);
-        while (hashtab[s]) s = (s + 1) & (hash_size - 1);
+        const size_t mask = hash_size - 1;
+        size_t s = names[id].hash & mask;
+        for (int k = 0; k < 16 && hashtab[s]; k++) s = (s + 1) & mask;
+        size_t from = s;
+        while (hashtab[s]) s = ix.names[hashtab[s] - 1].cursor;
         hashtab[s] = id + 1;
+        const uint32_t behind = ix.names[id].cursor = (uint32_t)((s + 1) & mask);
+        while (from != s) {
+            uint32_t *c = &ix.names[hashtab[from] - 1].cursor;
+            from = *c;
+            *c = behind;
+        }
     }
 
     /* 11. zone level tables */

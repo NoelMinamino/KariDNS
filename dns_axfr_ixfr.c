@@ -624,12 +624,10 @@ static int xfr_ext_reject(const char *domain, const char *what) {
 /* IXFR: the records of the zone that is being changed, by name (the hash table and the chains that build_zone_index() makes again at the install), so that a
  * deletion does not compare every record of the zone.  Made at the first deletion; an added record is entered as it comes.  The SOA RRs are not in it:
  * parse_xfr_packet() replaces them itself, and a deletion sequence deletes none. */
-static int *ixfr_index_head(const zone_arena_t *a, const char *name) { return &a->hash_table[calc_fnv1a_str(name) & (a->hash_size - 1)]; }
-
 static void ixfr_index_add(zone_arena_t *a, size_t i) {
   dns_record_t *r = &a->records[i];
   if (!a->hash_table || r->type_code == 6) return;
-  int *head = ixfr_index_head(a, r->name);
+  int *head = zone_arena_slot(a, r->name);
   r->next_record = *head;
   *head = (int)i;
 }
@@ -652,14 +650,14 @@ static bool ixfr_index_make(zone_arena_t *a) {
 static int ixfr_delete_record(zone_arena_t *a, const dns_record_t *rec) {
   if ((!a->hash_table || a->count > a->hash_size) && !ixfr_index_make(a)) return -1;
   int *at = NULL;                                        /* the link that leads to the record */
-  for (int *l = ixfr_index_head(a, rec->name); *l != -1; l = &a->records[*l].next_record)
+  for (int *l = zone_arena_slot(a, rec->name); *l != -1; l = &a->records[*l].next_record)
     if ((!at || *l < *at) && compare_records(&a->records[*l], rec, true)) at = l;
   if (!at) return 0;
   const int k = *at, last = (int)--a->count;
   *at = a->records[k].next_record;
   if (k != last) {
     if (a->records[last].type_code != 6) {
-      int *l = ixfr_index_head(a, a->records[last].name);
+      int *l = zone_arena_slot(a, a->records[last].name);
       while (*l != -1 && *l != last) l = &a->records[*l].next_record;
       if (*l == last) *l = k;
     }

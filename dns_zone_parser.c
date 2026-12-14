@@ -198,9 +198,7 @@ bool compare_records(const dns_record_t *a, const dns_record_t *b, bool ignore_t
 bool record_exists_in_arena(zone_arena_t *arena, const dns_record_t *target) {
   if (!arena->hash_table) return false;
   if (!target->name) return false;
-  uint32_t hash = calc_fnv1a_str(target->name);
-  size_t idx = hash & (arena->hash_size - 1);
-  for (int i = arena->hash_table[idx]; i != -1; i = arena->records[i].next_record) {
+  for (int i = *zone_arena_slot(arena, target->name); i != -1; i = arena->records[i].next_record) {
     if (compare_records(&arena->records[i], target, false)) return true;
   }
   return false;
@@ -3630,10 +3628,9 @@ int build_zone_index(zone_arena_t *arena, bool harmonize_ttls) {
     dns_record_t *rec = &arena->records[i];
     if (!rec->name)
       continue;
-    uint32_t hash = calc_fnv1a_str(rec->name);
-    size_t idx = hash & (arena->hash_size - 1);
-    rec->next_record = arena->hash_table[idx];
-    arena->hash_table[idx] = i;
+    int *head = zone_arena_slot(arena, rec->name);
+    rec->next_record = *head;
+    *head = (int)i;
     if (rec->type_code == 47 && ((rec->generic_data && rec->generic_len >= 1) || (!rec->generic_data && rec->rdata_count >= 1 && rec->rdata[0]))) {
       nsec_cnt++;
     }
@@ -3732,7 +3729,7 @@ int validate_zone_dname(zone_arena_t *arena, parse_error_t *err) {
   for (size_t i = 0; i < arena->count; i++) {
     const dns_record_t *rec = &arena->records[i];
     if (!rec->name || rec->type_code != 39) continue;
-    size_t s = calc_fnv1a_str(rec->name) & set_mask;
+    size_t s = zone_build_hash(rec->name, 0) & set_mask;
     while (set[s] >= 0 && strcasecmp(arena->records[set[s]].name, rec->name) != 0)
       s = (s + 1) & set_mask;
     if (set[s] < 0) set[s] = (int)i;   /* (an owner with several DNAME RRs is in the set once) */
@@ -3746,7 +3743,7 @@ int validate_zone_dname(zone_arena_t *arena, parse_error_t *err) {
     while ((parent = strchr_unescaped(parent, '.')) != NULL) {
       parent++;
       if (*parent == '\0') break;
-      size_t s = calc_fnv1a_str(parent) & set_mask;
+      size_t s = zone_build_hash(parent, 0) & set_mask;
       while (set[s] >= 0) {
         if (strcasecmp(arena->records[set[s]].name, parent) == 0) {
           if (err) {
@@ -3833,8 +3830,7 @@ static int validate_zone_singletons(const zone_arena_t *arena, char *detail, siz
     }
     if (done[i >> 3] & (1u << (i & 7))) continue;
     long la = -2;   /* (canonical RDATA of a: made when the first RR of its class turns up) */
-    size_t idx = calc_fnv1a_str(a->name) & (arena->hash_size - 1);
-    for (int j = arena->hash_table[idx]; j != -1; j = arena->records[j].next_record) {
+    for (int j = *zone_arena_slot(arena, a->name); j != -1; j = arena->records[j].next_record) {
       const dns_record_t *b = &arena->records[j];
       if ((size_t)j <= i || (done[(size_t)j >> 3] & (1u << ((size_t)j & 7))) || b->type_code != a->type_code || !b->name || b->class_val != a->class_val || !domain_names_match_ci(a->name, b->name))
         continue;
@@ -3959,7 +3955,7 @@ int validate_zone_pdns_types(const zone_arena_t *arena, parse_error_t *err, char
   for (size_t i = 0; i < arena->count; i++) {
     const dns_record_t *r = &arena->records[i];
     if (r->type_code != DNS_TYPE_PDNS_ALIAS || (r->class_val != 1 && r->class_val != 0) || !r->name) continue;
-    size_t h = dns_name_hash_ci(r->name) & (cap - 1);
+    size_t h = zone_build_hash(r->name, 0) & (cap - 1);
     while (set[h] && !domain_names_match_ci(set[h], r->name)) h = (h + 1) & (cap - 1);
     set[h] = r->name;
   }
@@ -3967,7 +3963,7 @@ int validate_zone_pdns_types(const zone_arena_t *arena, parse_error_t *err, char
   for (size_t i = 0; i < arena->count && !bad; i++) {
     const dns_record_t *r = &arena->records[i];
     if ((r->type_code != 1 && r->type_code != 28) || (r->class_val != 1 && r->class_val != 0) || !r->name) continue;
-    size_t h = dns_name_hash_ci(r->name) & (cap - 1);
+    size_t h = zone_build_hash(r->name, 0) & (cap - 1);
     while (set[h]) {
       if (domain_names_match_ci(set[h], r->name)) { bad = r->name; break; }
       h = (h + 1) & (cap - 1);
@@ -4133,10 +4129,9 @@ int zone_arena_check_limits(const zone_arena_t *arena, const zone_limits_t *lim,
   for (size_t i = 0; i < arena->count && rc == 0; i++) {
     const dns_record_t *r = &arena->records[i];
     if (!r->name) continue;
-    size_t slot = calc_fnv1a_str(r->name) & (arena->hash_size - 1);
     size_t n = 0;
     bool first = true;
-    for (int j = arena->hash_table[slot]; j != -1; j = arena->records[j].next_record) {
+    for (int j = *zone_arena_slot(arena, r->name); j != -1; j = arena->records[j].next_record) {
       const dns_record_t *o = &arena->records[j];
       if (!o->name || !domain_names_match_ci(o->name, r->name)) continue;
       if ((size_t)j < i) { first = false; break; }   /* this name was grouped when its first record was visited */
