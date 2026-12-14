@@ -1524,6 +1524,9 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **An answer could hold a name that points to itself** (#464): when the RRset of an extra type (MQTYPE) or a referral did not fit and was taken out of the answer, the table of the name
   compression kept the names of that part, and what was written there next could point to one of them, for example the SOA of a NODATA answer. Only names that are part of the
   answer are pointed to now.
+- **A secondary that came back during a pass over the stored copies lost its copy** (#TBD): a secondary zone of `karidns.conf` that was removed and configured again (or added, with a copy
+  in the store) while the server looked for copies of zones that are gone had its copy deleted; it had no data until the next refresh, and none after a restart without
+  a primary. Any rebuild of the configuration now puts the deletion off to the next pass; it did so only when the configuration had a catalog zone.
 - Test-timing flakes fixed on the way (#189, #190, #207, #231, #232, #235 and the `tests:` pull requests) change no
   behaviour.
 

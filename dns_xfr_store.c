@@ -1216,7 +1216,6 @@ static uint64_t pass_run(bool *snap_deferred) {
   size_t np = 0, cap = 0, nr = 0, rcap = 0;
   hset_t cur = { 0 }, exempt = { 0 }, consok = { 0 };
   bool cur_ok = true;
-  bool has_catalog = false;
   rcu_aux_read_lock();
   server_config_t *cfg = acquire_config_snapshot();
   (void)xfr_store_config_check(cfg);                  /* (2.2: first, so that the keys of this pass are the ones of the configuration in force) */
@@ -1232,7 +1231,6 @@ static uint64_t pass_run(bool *snap_deferred) {
       if (e->source == ZONE_SRC_DB) {
         /* (a database catalog consumer that has not refreshed keeps its members' copies too: M6 per view) */
         const zone_config_t *dz = zone_entry_config((server_config_t *)cfg, e);
-        if (dz && dz->is_catalog) has_catalog = true;
         if (dz && dz->is_catalog && !atomic_load_explicit(&zone_xr(e)->xfr_refreshed, memory_order_acquire)) cur_ok = hset_add(&exempt, (uint64_t)xfr_view_tag(zone_vname(e)) + 1) && cur_ok;
         else if (dz && dz->is_catalog) {               /* (a consumer that refreshed: its copy, which the walk of the GC sees, does not hold its view's members) */
           char ck[XFR_KEY_MAX + 1];
@@ -1245,7 +1243,6 @@ static uint64_t pass_run(bool *snap_deferred) {
         /* (an entry with no key, a name too long or a view whose tag collides, is not in the set; its pending bit is cleared by the restore like any other: RS_NOINFO) */
         if (entry_info(e, cfg, snap, &xi)) {
           cur_ok = hset_add(&cur, key_hash(xi.key, (size_t)xi.klen)) && cur_ok;
-          if (xi.kind == XFR_K_CATALOG) has_catalog = true;
           if (xi.kind == XFR_K_CATALOG && !atomic_load_explicit(&zone_xr(e)->xfr_refreshed, memory_order_acquire))
             cur_ok = hset_add(&exempt, (uint64_t)xi.view_tag + 1) && cur_ok;
         }
@@ -1314,8 +1311,8 @@ static uint64_t pass_run(bool *snap_deferred) {
   void (*const pass_hook)(void) = atomic_load_explicit(&xfr_store_test_pass_hook, memory_order_acquire);
   if (pass_hook) pass_hook();
 #endif
-  if (has_catalog && cur_ok && atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire) != rebuild_gen0) {
-    /* R2 xfr-features#1: only defer GC when a catalog consumer is present, and let restore_thread() pace retries instead of spinning */
+  if (cur_ok && atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire) != rebuild_gen0) {
+    /* (with a catalog or without: a secondary that the rebuild added or brought back is not in cur, and the store may have its copy.  restore_thread() paces the retries) */
     cur_ok = false;
     if (snap_deferred) *snap_deferred = true;
   }
@@ -1328,8 +1325,8 @@ static uint64_t pass_run(bool *snap_deferred) {
   return del;
 }
 
-/* How long the restore thread waits before it asks itself for another pass when a pass put its GC off because a rebuild of the snapshot happened while it ran (pass_run(), with a
- * catalog consumer): XFR_GC_RETRY_FAST_MS for the first XFR_GC_RETRY_FAST tries, then XFR_GC_RETRY_SLOW_MS for as long as it goes on, never a stop (R3 xfr-features#2).
+/* How long the restore thread waits before it asks itself for another pass when a pass put its GC off because a rebuild of the snapshot happened while it ran (pass_run()):
+ * XFR_GC_RETRY_FAST_MS for the first XFR_GC_RETRY_FAST tries, then XFR_GC_RETRY_SLOW_MS for as long as it goes on, never a stop (R3 xfr-features#2).
  * It stopped after 8 tries: with all 8 meeting a rebuild no pass was asked for again until a reload, a catalog refresh or a database zone that left, and the
  * copies of the zones that were gone stayed in the store (the snapshots of the database deltas, which are not rebuilds, no longer put a pass off at all).
  * 0: the pass was not deferred (the count starts again). */

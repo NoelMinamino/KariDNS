@@ -1288,6 +1288,71 @@ static int life9(void) {
   return g_failed;
 }
 
+/* life 10: a configuration without a catalog zone, whose secondary n.test leaves and comes back */
+static server_config_t *conf10(bool n, bool cat) {
+  char conf[2048];
+  snprintf(conf, sizeof(conf), "options { %s };\nview \"v1\" { match-clients { any; };\n  zone \"a.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; };\n%s%s};\n", g_store,
+           n ? "  zone \"n.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; };\n" : "",
+           cat ? "  zone \"cat.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; catalog-zone yes; };\n" : "");
+  server_config_t *c = calloc(1, sizeof(*c));                              /* (kept for the life of the child) */
+  if (!c || parse_named_conf(conf, c) != 0) { printf("  [FAIL] the configuration does not parse\n"); _exit(1); }
+  return c;
+}
+static void reconf10(bool n, bool cat) {
+  server_config_t *c = conf10(n, cat);
+  atomic_store_explicit(&g_config_db.active, c, memory_order_release);
+  rebuild_zone_db_from_config(c, false);
+}
+static int life10_start(bool n, bool cat) {
+  server_config_t *c = conf10(n, cat);
+  atomic_store_explicit(&g_config_db.active, c, memory_order_release);
+  xfr_store_want(true);
+  rebuild_zone_db_from_config(c, false);
+  char msg[1024];
+  int lvl = 0;
+  if (!db_store_frontend_open_cfg(c, false, (uid_t)-1, (gid_t)-1, msg, sizeof(msg), &lvl) || !db_store_start(c)) { printf("  [FAIL] the store: %s\n", msg); return -1; }
+  xfr_store_wait_start(5000);
+  wait_pass();
+  return 0;
+}
+/* the first pass that comes by stops before its GC decides, until it is let go */
+static _Atomic int g_pass_held, g_pass_go;
+static void pass_hold_hook(void) {
+  if (atomic_exchange(&g_pass_held, 1)) return;
+  for (int i = 0; i < 2000 && !atomic_load(&g_pass_go); i++) usleep(10000);
+}
+static int life10(void) {
+  printf("[life 10: a secondary comes back while a pass runs, no catalog in the configuration (R2-11)]\n");
+  rcu_aux_thread_pin();
+  if (life10_start(true, false) != 0) return 1;
+  const time_t now = time(NULL);
+  zone_db_entry_t *n = ent("n.test.");
+  CHECK(n != NULL);
+  if (!n) return 1;
+  install(n, 12, XFR_ORIGIN_XFR, now, 0);
+  refresh_end(n, XFR_OUT_TRANSFERRED, now);
+  store_zone_t z;
+  CHECK(rec("n.test.", XFR_K_CONFIG, &z) && z.serial == 12);
+  atomic_store(&xfr_store_test_pass_hook, pass_hold_hook);
+  reconf10(false, false);                                                  /* n.test leaves: the pass that this asks for has a snapshot without it */
+  for (int i = 0; i < 1000 && !atomic_load(&g_pass_held); i++) usleep(10000);
+  CHECK(atomic_load(&g_pass_held));
+  reconf10(true, false);                                                   /* ... and it is back before the GC of that pass */
+  atomic_store(&g_pass_go, 1);
+  wait_pass();
+  atomic_store(&xfr_store_test_pass_hook, NULL);
+  n = ent("n.test.");
+  const bool kept = rec("n.test.", XFR_K_CONFIG, &z);
+  printf("  the copy of n.test. %s, serial served %u\n", kept ? "is kept" : "was DELETED", n ? (unsigned)atomic_load(&n->serial) : 0);
+  CHECK(kept);
+  CHECK(n && atomic_load(&n->serial) == 12);                               /* (restored from it by the next pass) */
+  reconf10(false, false);                                                  /* it leaves for good: the GC that nothing disturbs deletes its copy */
+  wait_pass();
+  CHECK(!rec("n.test.", XFR_K_CONFIG, &z));
+  db_store_stop();
+  return g_failed;
+}
+
 /* ---- P4 (R1, D5): the settings the primaries sent are kept in settings.dat with the copies ----
  * life R1: r.test and r2.test get one text (written once), r3.test another one past the cap (not kept: XFR_SF_RX_LOST, xfr.rx_capped); an up-to-date refresh keeps the id; zonestatus; an image
  * over 2 GiB is not stored (a fake length).  Between the lives the test makes r2's state name an id settings.dat does not have, and appends hostile records of the kind (no text, a text the
@@ -2035,6 +2100,8 @@ int main(void) {
   run_child(life8);
   snprintf(g_store, sizeof(g_store), "zone-store \"%s/store9\";", g_dir);
   run_child(life9);
+  snprintf(g_store, sizeof(g_store), "zone-store \"%s/store10\";", g_dir);
+  run_child(life10);
   snprintf(g_store, sizeof(g_store), "zone-store \"%s/storer\";", g_dir);
   snprintf(g_sdir, sizeof(g_sdir), "%s/storer", g_dir);
   run_child(lifer1);
