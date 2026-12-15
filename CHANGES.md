@@ -1541,7 +1541,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   `reconfig` on: a query for one is REFUSED, or answered from the catalog member of the name. The zones stay in the store, and are served again when the line is removed.
 - **The store's zones of a view were dropped at a start after a `reconfig` of its database** (#466): when a `reconfig` removed `database none;` from a view that had it at the start, or gave a view another
   `database-file` or `database-schema`, the next start took the zones that the store had of this view for those of another database and deleted them. They were read from the database again; while it
-  could not be reached, the view had none.
+  could not be reached, the view had none. They are kept now once the server has read the whole list of zones of the new database; a restart before that still drops them.
 - **A view that got its former database back kept answering from the other one** (#466): after a `reconfig` from one `database-file` or `database-schema` to another and a second one back, the server went on
   from the place in the change log where it had left the first database: zones that had not changed since were missing, and those of the other database were still answered, until `karictl reload -force`.
   After a change of the database the server reads the whole list of zones again now, in both directions.

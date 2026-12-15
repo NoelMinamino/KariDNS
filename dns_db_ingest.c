@@ -2852,7 +2852,7 @@ static void on_batch_begin(ing_t *g, const kdb_msg_t *m) {
   g->batch_id = m->u.batch_begin.batch_id;
   batch_table_begin(g, m->u.batch_begin.cfg_generation);
   loader_config_taken(g, m->u.batch_begin.cfg_generation);
-  if (m->u.batch_begin.cfg_generation == 0 || m->u.batch_begin.cfg_generation == g->view_gen) db_recon_sources_taken();
+  db_recon_batch_config(m->u.batch_begin.cfg_generation);
   g->batch_kind = m->u.batch_begin.kind;
   g->b_applied = g->b_rejected = g->b_shadowed = g->b_deleted = g->b_failed = g->b_unchanged = 0;
   g->b_store_err = 0;

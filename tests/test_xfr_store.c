@@ -2271,6 +2271,7 @@ static int lifed4(void) {
   db_store_stop();
   return g_failed;
 }
+#define BATCH_NEWEST() db_recon_batch_config(atomic_load(&g_config_db.active)->generation)
 /* life D6: the line goes by a reconfiguration of the run that started with it: the copies are restored then, without the loader; and the store's records of the view are no other database's at the next start */
 static int lifed6(void) {
   printf("[life D6: the line goes by a reconfiguration]\n");
@@ -2302,6 +2303,7 @@ static int lifed6(void) {
   size_t il = 0;
   db_recon_sources_refresh();                                            /* (as for the CONFIG message, which comes before any pass) */
   (void)db_recon_cursor_get("v1", &cur, id, &il);
+  BATCH_NEWEST();
   db_recon_cursor_put("v1", 77, (const uint8_t *)"ident", 5);
   CHECK(store_get_cursor(st, (uint16_t)vid, &valid, &cur, h1, &l1) == 0 && valid && cur == 77 && l1 == 13);
   CHECK(memcmp(h0, h1, 8) == 0);
@@ -2309,6 +2311,21 @@ static int lifed6(void) {
   return g_failed;
 }
 /* lives D7 to D13: a view with a source of its own.  Such a line and "database none;" exclude each other, so the configuration does not say whose the stored zones are while that one is there */
+/* a complete pass that lists s1.test and gives no cursor (a database without a change log) */
+static void pass_without_cursor(void) {
+  char why[256] = "";
+  CHECK(db_recon_begin("v1", 1, true, why, sizeof(why)));
+  db_recon_entry_t en;
+  memset(&en, 0, sizeof(en));
+  en.name = "s1.test.";
+  en.source_id = 501;
+  en.kind = KDB_ZK_SECONDARY;
+  uint32_t zid = 0;
+  CHECK(db_recon_entry(&en, &zid) >= 0);
+  db_recon_end_t out;
+  db_recon_end(true, 0, false, 0, NULL, 0, &out);
+  CHECK(!out.failed && !out.held);
+}
 #define DV1_OWN "database-file \"/nonexistent/v1.db\";"
 #define DV1_OTHER "database-file \"/nonexistent/v1b.db\";"
 /* a reconfiguration of the view, and the CONFIG message that it makes: is there a cursor for the loader? */
@@ -2330,8 +2347,9 @@ static bool reconf_cursor(const char *dv1) {
 }
 static void to_own_source(bool cursor_ok) {
   CHECK(reconf_cursor(DV1_OWN) == cursor_ok);
-  db_recon_sources_taken();                                               /* (the loader's batch with it, */
-  db_recon_cursor_put("v1", 78, (const uint8_t *)"ident", 5);             /* and its pass is over) */
+  BATCH_NEWEST();                                                         /* (the loader's batch with it, and its pass) */
+  if (!cursor_ok) pass_without_cursor();
+  db_recon_cursor_put("v1", 78, (const uint8_t *)"ident", 5);
 }
 static int lifed7(void) {
   printf("[life D7: the view gets a source of its own by a reconfiguration]\n");
@@ -2376,21 +2394,6 @@ static int lifed10(void) {
   if (source_start(DV1_OWN) == 0) db_store_stop();
   return g_failed;
 }
-/* a complete pass that lists s1.test and gives no cursor (a database without a change log) */
-static void pass_without_cursor(void) {
-  char why[256] = "";
-  CHECK(db_recon_begin("v1", 1, true, why, sizeof(why)));
-  db_recon_entry_t en;
-  memset(&en, 0, sizeof(en));
-  en.name = "s1.test.";
-  en.source_id = 501;
-  en.kind = KDB_ZK_SECONDARY;
-  uint32_t zid = 0;
-  CHECK(db_recon_entry(&en, &zid) >= 0);
-  db_recon_end_t out;
-  db_recon_end(true, 0, false, 0, NULL, 0, &out);
-  CHECK(!out.failed && !out.held);
-}
 static bool v1_ident(uint64_t *cur, uint8_t *id, size_t *il) {
   bool valid = false;
   return store_get_cursor(db_store_handle(), (uint16_t)store_view_id(db_store_handle(), "v1"), &valid, cur, id, il) == 0 && valid;
@@ -2406,9 +2409,14 @@ static int lifed11(void) {
   pass_without_cursor();                                                  /* (one of the source before, that was running: nothing is settled by it) */
   db_recon_cursor_put("v1", 79, (const uint8_t *)"ident", 5);
   CHECK(v1_ident(&cur, id, &il) && cur == 0 && il == 8 && memcmp(id, zero, 8) == 0);
-  db_recon_sources_taken();
+  CHECK(db_store_view_pending(store_view_id(db_store_handle(), "v1")));
+  BATCH_NEWEST();
+  db_recon_cursor_put("v1", 79, (const uint8_t *)"ident", 5);             /* (no complete pass yet) */
+  CHECK(!reconf_cursor(DV1_OTHER));                                       /* (a reconfiguration of something else during the pass) */
+  CHECK(v1_ident(&cur, id, &il) && cur == 0 && il == 8 && memcmp(id, zero, 8) == 0);
   pass_without_cursor();
   CHECK(v1_ident(&cur, id, &il) && cur == 0 && il == 8 && memcmp(id, zero, 8) != 0);
+  CHECK(!db_store_view_pending(store_view_id(db_store_handle(), "v1")));
   db_store_stop();
   return g_failed;
 }
@@ -2420,7 +2428,6 @@ static int lifed12(void) {
 static int lifed13(void) {
   printf("[life D13: there and back before a pass is over: the old cursor is not used]\n");
   if (source_start(DV1_OTHER) != 0) return 1;
-  db_recon_sources_taken();
   db_recon_cursor_put("v1", 80, (const uint8_t *)"ident", 5);
   CHECK(reconf_cursor(DV1_OTHER));
   CHECK(!reconf_cursor(DV1_OWN));

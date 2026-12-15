@@ -266,6 +266,19 @@ INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES
         $KS reconfig > /dev/null 2>&1
         is "... and back" d_ans www.plain.test 192.0.2.93
         refused "... without the other's" src.test
+        # there and back at once (the loader may see only the second configuration), and another change during the pass
+        sleep 2
+        B0=$(grep -c "\[DB\] batch [0-9]* complete" "$T/s.log")
+        sed "s|^view \"d\" {|& database-file \"$DB2\";|" "$T/s.conf.db" > "$T/s.conf"; $KS reconfig > /dev/null 2>&1
+        cp "$T/s.conf.db" "$T/s.conf"; $KS reconfig > /dev/null 2>&1; $KS reconfig > /dev/null 2>&1
+        kari_wait_log "$T/s.log" "\[DB\] batch [0-9]* complete" 20 $((B0 + 1)) || fail "no pass of the loader after there and back at once"
+        is "there and back at once" d_ans www.plain.test 192.0.2.93
+        refused "... without the other's" src.test
+        sleep 2
+        L0=$(grep -c "read from another database" "$T/s.log")
+        stop_srv "$SRV"; start_s
+        is "... after a restart" d_ans www.plain.test 192.0.2.93
+        [ "$(grep -c "read from another database" "$T/s.log")" = "$L0" ] && pass "... and the start kept the zones in the store" || fail "the zones were dropped at the start after there and back at once"
     fi
     disown m1.test; disown plain.test; $KS reload > /dev/null 2>&1
 
