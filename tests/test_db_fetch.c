@@ -536,7 +536,7 @@ static void test_kq_rebuild(void) {
 }
 
 /* ---------------------------------------------------------------- the views change while requests are out */
-/* a configuration with these views ("default" is always the first), in force: the directory is rebuilt, the ingest thread told */
+/* a configuration with these views ("default" is always the first; dbextra NULL: and no database block), in force: the directory is rebuilt, the ingest thread told */
 static void views_cfg(const char *dbextra, const char *views) {
     static server_config_t pool[32];
     static int used;
@@ -544,7 +544,8 @@ static void views_cfg(const char *dbextra, const char *views) {
     char *conf = malloc(cap);
     CHECK(conf != NULL && used < 32);
     if (!conf || used >= 32) return;
-    snprintf(conf, cap, "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; memory-limit 1024g; %s }; };\n"
+    if (!dbextra) snprintf(conf, cap, "view \"default\" { match-clients { any; }; };\n%s", views);
+    else snprintf(conf, cap, "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; memory-limit 1024g; %s }; };\n"
              "view \"default\" { match-clients { any; }; };\n%s", dbextra, views);
     server_config_t *c = &pool[used++];
     CHECK(parse_named_conf(conf, c) == 0);
@@ -790,6 +791,12 @@ static void test_views_change(int ctrl, kdb_enc_t *e) {
         send_zone(f[0], e, NV + 1, "vz.test.", 182, id2, 71);
         CHECK(wait_wake("int", "vz.test.", false) && vserial("int", "vz.test.") == 182);
     }
+
+    /* -- 10. no CONFIG can be made: both streams are closed, the fetch stream does not go on with the CONFIG of before */
+    views_cfg(NULL, "");
+    while (ch_next(&mc, &m, 5000)) {}
+    while (ch_next(&fc, &m, 5000)) {}
+    CHECK_MSG(mc.eof && fc.eof, "the first stream is %s, the fetch stream %s", mc.eof ? "closed" : "open", fc.eof ? "closed" : "open");
     close(a[0]);
     close(f[0]);
     #undef COLD

@@ -16,6 +16,9 @@
 #   L  a zone is being read, the loader is killed and the views change before the next one is up
 #   C  with the store, during the first fill: zones that no pass has listed yet, looked up by name
 #   G  the same with one database for both views and karidns_domain_views: a zone of int only is refused to the clients of ext
+#   S  with the store, during a load: int gets another database and the one of before again.  What was read in between (a body, or that the zone is not there) must not stay in the records, which
+#      have the version stamps of the first database: a zone with an old image, one that was never read, and one that the other database has too (as H)
+#   P  a read waits between the request and the database while int and ext change places: it belongs to the old places; the loader must not note the zone as in memory for ext (as H)
 #   H  with the store: the bodies of the fill are being read when the views change (needs the loader with the test switches, ./karidns-dbloader-evict; left out without it)
 # No root needed (as root the loader runs as nobody, or as the PostgreSQL user); needs sqlite3 or a PostgreSQL server (tests/db/pg_lib.sh), and ::1.
 . "$(dirname "$0")/lib_proc.sh"
@@ -105,7 +108,9 @@ else
     BASE="driver sqlite3; database-file \"$T/db/shared.db\";"
     db_of() { echo "database-file \"$T/db/$1.db\";"; }
 fi
-mkdb int 10.1.0; mkdb int2 10.2.0; mkdb ext 192.0.2; mkdb big 198.51.100; mkdb shared 10.1.0
+mkdb int 10.1.0; mkdb int2 10.2.0; mkdb ext 192.0.2; mkdb big 198.51.100; mkdb shared 10.1.0; mkdb part 10.3.0; mkdb empty 10.4.0
+sql part "DELETE FROM records WHERE domain_id = 1; DELETE FROM domains WHERE id = 1"
+sql empty "DELETE FROM records; DELETE FROM domains"      # (no body is read from it, so the loader keeps no connection to it and it can be locked at any time)
 sql shared "INSERT INTO karidns_domain_views (domain_id, view_name) SELECT id, 'int' FROM domains WHERE id % 2 = 1"
 [ "$(id -u)" = 0 ] && [ "$DRV" = sqlite3 ] && chown -R nobody "$T/db"
 mkdir "$T/sw"; [ "$(id -u)" = 0 ] && chown "$LUSER" "$T/sw"      # (the loader makes pause.on there)
@@ -125,10 +130,13 @@ view() {
     case "$1" in
     int)  echo "view \"int\" { match-clients { 127.0.0.1; }; $(db_of int) };" ;;
     int2) echo "view \"int\" { match-clients { 127.0.0.1; }; $(db_of int2) };" ;;
+    part) echo "view \"int\" { match-clients { 127.0.0.1; }; $(db_of part) };" ;;
     ext)  echo "view \"ext\" { match-clients { ::1; }; $(db_of ext) };" ;;
     sint) echo "view \"int\" { match-clients { 127.0.0.1; }; };" ;;        # (the database of options { }: karidns_domain_views says which zones are this view's)
     sext) echo "view \"ext\" { match-clients { ::1; }; };" ;;
+    empty) echo "view \"empty\" { match-clients { none; }; $(db_of empty) };" ;;
     big)  echo "view \"big\" { match-clients { none; }; $(db_of big) };" ;;
+    log)  echo "logging { channel \"d\" { stderr; severity dynamic; }; category default { \"d\"; }; category database { \"d\"; }; };" ;;      # (the debug lines)
     none) echo "view \"none\" { match-clients { none; }; database none; };" ;;
     esac
 }
@@ -317,6 +325,62 @@ case_H() {
     stop
 }
 
+seta() { sql int "UPDATE records SET content = '$2' WHERE name = '$1.test' AND type = 'A'"; }
+no41() { sql int "DELETE FROM records WHERE domain_id = 41; DELETE FROM domains WHERE id = 41"; }
+read_b() { [ "$(kv store.zones.rejected)" = 2 ] && [ "$(one int s2.test)" = 10.3.0.2 ]; }
+gets() { [ "$(one int "$1.test")" = "$2" ]; }
+case_S() {
+    rm -f "$T/sw/pause" "$T/sw/pause.on"
+    no41; seta s1 10.1.0.1; seta s2 10.1.0.2
+    conf "$STORE" int empty; start
+    until_ok 60 eval '[ "$(kv store.zones.stored)" = $NZ ]' || fail "S: $(kv store.zones.stored) of $NZ zones stored"
+    until_ok 60 grep -q 'Backend result for batch 1:' "$LOG"
+    : > "$T/sw/pause"
+    seta s1 10.1.0.101; seta s2 10.1.0.102
+    if [ "$DRV" = postgresql ]; then f=false; else f=0; fi
+    sql int "INSERT INTO domains (id, name, type) VALUES (41, 's41.test', 'NATIVE');
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (41, 's41.test', 'SOA', 'ns1.example.test. host.example.test. 1 3600 600 86400 300', 300, 0, $f);
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (41, 's41.test', 'NS', 'ns1.example.test.', 300, 0, $f);
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (41, 's41.test', 'A', '10.1.0.41', 300, 0, $f);"
+    $KC reload > /dev/null
+    until_ok 20 eval '[ "$(kv store.zones.known)" = 1 ]' && until_ok 20 test -e "$T/sw/pause.on" || fail "S: the changes were not listed, or are not being read"
+    hold empty || return 0
+    $KC reload > /dev/null; c=$(nlog "$TOOK")
+    conf "$STORE" part empty; $KC reconfig > /dev/null
+    rm -f "$T/sw/pause"
+    until_ok 4 read_b; rb=$?
+    o="$(kv store.zones.rejected) refused, s2 $(one int s2.test)"
+    conf "$STORE" int empty; $KC reconfig > /dev/null
+    window "$c" || return 1
+    release
+    [ $rb = 0 ] && pass "S: the other database is read during the load" || fail "S: the other database during the load: $o (want 2 refused, s2 10.3.0.2)"
+    until_ok 60 eval '[ "$(kv store.zones.known)" = 0 ]' && pass "S: the zone without an image is filled, with no query for it" || fail "S: $(kv store.zones.known) zone(s) without an image (want 0: nobody asked for s41.test)"
+    until_ok 20 eval '[ "$(kv store.zones.rejected)" = 0 ]' && pass "S: no zone stays refused" || fail "S: $(kv store.zones.rejected) zone(s) refused (want 0)"
+    until_ok 20 gets s1 10.1.0.101 && pass "S: a zone with an old image, not in the other database" || fail "S: s1.test: $(ask int s1.test) (want 10.1.0.101)"
+    until_ok 20 gets s41 10.1.0.41 && pass "S: a zone without an image, not in the other database" || fail "S: s41.test: $(ask int s41.test) (want 10.1.0.41)"
+    until_ok 20 gets s2 10.1.0.102 && pass "S: a zone that the other database has too" || fail "S: s2.test: $(ask int s2.test) (want 10.1.0.102)"
+    stop
+    no41; seta s1 10.1.0.1; seta s2 10.1.0.2
+}
+serial() { sql ext "UPDATE records SET content = 'ns1.example.test. host.example.test. $1 3600 600 86400 300' WHERE name = 's7.test' AND type = 'SOA'"; }
+case_P() {
+    rm -f "$T/sw/pause" "$T/sw/pause.on"
+    conf "$NOST" log int ext big; start; started
+    $KC trace 2 > /dev/null
+    : > "$T/sw/pause"
+    one int s7.test > /dev/null
+    until_ok 10 test -e "$T/sw/pause.on" || fail "P: s7.test is not being read"
+    conf "$NOST" log ext int big; $KC reconfig > /dev/null
+    until_ok 10 eval '[ "$(nlog "fetch stream: CONFIG generation")" -ge 1 ]' || fail "P: the fetch stream did not take the CONFIG"
+    rm -f "$T/sw/pause"
+    right "P: the view the zone was asked for" int int 7 7
+    serial 2; $KC reload > /dev/null
+    until_ok 30 grep -q "zone 's7.test' .*: sent, serial 2," "$LOG" || fail "P: the change of s7.test in ext was not sent"
+    grep "zone 's7.test' .*: sent, serial 2," "$LOG" | grep -q ', summary' && pass "P: the loader knows that ext does not have the zone in memory" || fail "P: the loader takes the zone for one that ext has in memory: $(grep "zone 's7.test' .*: sent, serial 2," "$LOG" | cut -c1-200)"
+    serial 1
+    stop
+}
+
 install_loader "$LOADER"
 echo "== $DRV: a load is going, the views change"
 try case_A
@@ -333,8 +397,10 @@ done
 if [ -n "$SWL" ]; then
     install_loader "$SWL" "KARIDNS_TEST_FETCH_PAUSE=$T/sw/pause ASAN_OPTIONS=detect_leaks=0"
     case_H
+    try case_S
+    case_P
 else
-    echo "  (H left out: no loader with the test switches, make karidns-dbloader-evict)"
+    echo "  (H, S and P left out: no loader with the test switches, make karidns-dbloader-evict)"
 fi
 echo
 echo "run_db_view_order_test ($DRV): $PASS passed, $FAILS failed"

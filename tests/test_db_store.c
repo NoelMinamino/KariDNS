@@ -14817,6 +14817,78 @@ static hd_state_t hd_state(const char *zone) {
 #define HD_FMT "known %d, marked hidden %d, in the attach table %d, in the index %d (karidns.conf's %d)"
 #define HD_ARG(s) (s).known, (s).shadowed, (s).attached, (s).indexed, (s).is_static
 
+/* A view gets another database and the one of before again: what was read from the other one takes the stamp from the record, so the pass over the first one finds every such zone changed, and only those */
+static int src_begin(const char *zone, db_stamp_t *a) {
+    CHECK(db_store_zone_stamp("default", zone, a, NULL));
+    const int gd = db_store_commit_begin("default", zone, a);
+    CHECK(gd == DBC_OK);
+    db_store_commit_source("default", zone, a);
+    return gd;
+}
+static void run_two_sources(void) {
+    static server_config_t ca, cb;
+    static const char *const zn[] = { "so0.test.", "so1.test.", "so2.test.", "so3.test.", "." };
+    enum { N = 5 };
+    printf("  [a view gets another source and the one of before again]\n");
+    ca = g_hcfg_plain;
+    cb = g_hcfg_plain;
+    cb.database.database_file = strdup("/nonexistent/other.db");
+    db_recon_entry_t e[N];
+    db_recon_end_t o;
+    db_stamp_t a;
+    store_zone_t z;
+    int res[N];
+    uint32_t zid[N];
+    char why[200];
+    memset(e, 0, sizeof(e));
+    for (int i = 0; i < N; i++) {
+        e[i].source_id = 901 + i; e[i].name = zn[i]; e[i].kind = KDB_ZK_PRIMARY; e[i].stamped = true; e[i].gen = 7; e[i].time = 70;
+    }
+    uint64_t gen = 0;
+    #define SOURCE(c) do { hd_reconf(&(c)); gen = (c).generation; db_recon_sources_refresh(); } while (0)
+    #define PASS() do { db_recon_batch_config(gen); CHECK(db_recon_begin("default", N, true, why, sizeof(why))); db_recon_entry_n(e, N, res, zid); } while (0)
+    #define PASS_END() db_recon_end(true, 0, false, 0, NULL, 0, &o)
+    for (int unstamped = 0; unstamped < 2; unstamped++) {
+        SOURCE(ca);
+        PASS();
+        PASS_END();
+        for (int i = 0; i < 3; i++) CHECK(hd_commit(zn[i], 901 + i, 5, NULL) == 0);
+        /* nothing is taken from a record of one source */
+        (void)src_begin(zn[0], &a);
+        db_store_commit_end();
+        CHECK(a.gen == 7 && kc_rec(zn[0], &z) && z.stamp_gen == a.gen);
+        SOURCE(cb);
+        (void)src_begin(zn[0], &a);                                      /* so0: a body; so1: nothing; so2: refused (it has an image); so3: refused (it has none); the root zone: a body */
+        CHECK(a.gen == UINT64_MAX && hd_commit(zn[0], 901, 5, NULL) == 0);
+        db_store_commit_end();
+        for (int i = 2; i < 4; i++) {
+            (void)src_begin(zn[i], &a);
+            db_store_mark_refused("default", zn[i], STORE_F_REJECTED_NEW, 0);
+            db_store_commit_end();
+        }
+        (void)src_begin(".", &a);
+        db_store_commit_end();
+        CHECK(kc_rec(zn[0], &z) && z.stamp_gen == UINT64_MAX && kc_rec(zn[2], &z) && (z.flags & STORE_F_REJECTED_NEW));
+        SOURCE(ca);
+        PASS();
+        CHECK_MSG(res[0] == DBR_CHANGED && res[1] == DBR_SAME && res[2] == DBR_CHANGED && res[3] == DBR_CHANGED && res[4] == DBR_CHANGED,
+                  "%s: the pass over the first source: %d %d %d %d %d (want %d %d %d %d %d)", unstamped ? "serials" : "stamps", res[0], res[1], res[2], res[3], res[4], DBR_CHANGED, DBR_SAME, DBR_CHANGED, DBR_CHANGED, DBR_CHANGED);
+        CHECK(kc_rec(zn[2], &z) && !(z.flags & STORE_F_REJECTED_NEW) && kc_rec(zn[3], &z) && !(z.flags & STORE_F_REJECTED_NEW));
+        /* the source of now has listed them: their stamps are its own, before the end of its pass too */
+        (void)src_begin(zn[0], &a);
+        db_store_commit_end();
+        CHECK(a.gen != UINT64_MAX);
+        PASS_END();
+        for (int i = 0; i < N; i++) {
+            e[i].stamped = false; e[i].has_serial = true; e[i].serial = 5;
+        }
+    }
+    #undef SOURCE
+    #undef PASS
+    #undef PASS_END
+    free(cb.database.database_file);
+}
+
 static int run_hide(const char *dir, const char *mode) {
     printf("[a zone that karidns.conf hides or shows while a commit is on its way: %s mode]\n", mode);
     static const char *const names[] = { "hc1", "hc2", "hs1", "hs2", "hs3", "hx1", "hx2", "ha1", "ha2", "hn1", "hn2", "hw1", "hw2" };
@@ -15038,6 +15110,7 @@ static int run_hide(const char *dir, const char *mode) {
         }
     }
     dbreg_cache_set_limit(0);
+    run_two_sources();
     printf("  %d zones of the heap directory in 524288 buckets: out of memory after %d rounds\n", HL, rounds);
     CHECK_MSG(in == 0 && rounds >= 3, "%d of %d zones are in memory after %d rounds (want 0, after 3 or more: a round looks at 160000 buckets)", in, HL, rounds);
     gc_end();
