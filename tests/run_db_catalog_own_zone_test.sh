@@ -234,6 +234,39 @@ EOC
     $KS reconfig > /dev/null 2>&1
     is "the database again by a reconfig: the database zone" d_ans www.m1.test 192.0.2.91
     is "... and the one in no catalog" d_ans www.plain.test 192.0.2.93
+    if [ "$2" = store ]; then       # view d gets another database by a reconfig, one without a change log, and the first one again
+        DB2="$T/db.$2/z2.db"
+        sqlite3 "$DB2" < tests/db/pdns_schema.sqlite3.sql > /dev/null
+        sqlite3 "$DB2" "PRAGMA journal_mode=WAL; INSERT INTO domains (name, type) VALUES ('src.test', 'NATIVE');
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (1, 'src.test', 'SOA', 'ns1.src.test host.src.test 1 3600 600 86400 300', 300, 0, 0), (1, 'src.test', 'NS', 'ns1.src.test', 300, 0, 0),
+(1, 'www.src.test', 'A', '192.0.2.94', 300, 0, 0);" > /dev/null
+        chown -R nobody "$T/db.$2"
+        B0=$(grep -c "\[DB\] batch [0-9]* complete" "$T/s.log")
+        sed "s|^view \"d\" {|& database-file \"$DB2\";|" "$T/s.conf.db" > "$T/s.conf"
+        $KS reconfig > /dev/null 2>&1
+        is "another database by a reconfig: its zone" d_ans www.src.test 192.0.2.94
+        refused "... and the one of the first database" plain.test
+        kari_wait_log "$T/s.log" "\[DB\] batch [0-9]* complete" 20 $((B0 + 1)) || fail "no pass of the loader over the other database"
+        sleep 2
+        L0=$(grep -c "read from another database" "$T/s.log")
+        stop_srv "$SRV"; start_s
+        is "... after a restart: its zone" d_ans www.src.test 192.0.2.94
+        [ "$(grep -c "read from another database" "$T/s.log")" = "$L0" ] && pass "... and the start kept it in the store" || fail "the zones of the other database were dropped at the next start"
+        # there and back while the server runs: the first one's change log says nothing new, and its zones have to come all the same
+        cp "$T/s.conf.db" "$T/s.conf"
+        $KS reconfig > /dev/null 2>&1
+        is "the first database again: its zone" d_ans www.plain.test 192.0.2.93
+        refused "... and the one of the other" src.test
+        sleep 2
+        sed "s|^view \"d\" {|& database-file \"$DB2\";|" "$T/s.conf.db" > "$T/s.conf"
+        $KS reconfig > /dev/null 2>&1
+        is "there and back in one run: the other" d_ans www.src.test 192.0.2.94
+        refused "... without the first one's" plain.test
+        cp "$T/s.conf.db" "$T/s.conf"
+        $KS reconfig > /dev/null 2>&1
+        is "... and back" d_ans www.plain.test 192.0.2.93
+        refused "... without the other's" src.test
+    fi
     disown m1.test; disown plain.test; $KS reload > /dev/null 2>&1
 
     [ "$2" = store ] && [ -n "${PERF:-}" ] && perf

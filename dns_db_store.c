@@ -291,7 +291,8 @@ static struct {
   _Atomic int64_t bulk_short_ms;        /* when a pass of the unlogged fill ended as one that is not complete, or before every view had one, the first since the last time every view had a complete one, or the last that brought a view further (db_recon_end(), bulk_end_check()); 0: none did */
   _Atomic uint32_t bulk_seen_ended, bulk_seen_pend;      /* ... of this fill: the views whose first pass ended, and dir_pending at the end of the last pass (db_recon_end()); 0 when a fill begins */
   _Atomic uint32_t dir_pending;         /* 0.7 fix 8: the views whose list of zones (the name index) is not complete: no valid cursor at the start, and no complete pass since; bit = the view's id in the store */
-  _Atomic uint32_t none_start;          /* the views of the store that said "database none;" at the start (same bits), until the line is gone: view_identity_refresh() */
+  _Atomic uint32_t none_start;          /* the views of the store that said "database none;" at the start (same bits), until the line is gone: db_recon_sources_refresh() */
+  _Atomic uint32_t src_moved;           /* the views that have another source, and the loader has begun no batch with the new configuration yet (same bits): db_recon_sources_refresh() */
   _Atomic bool wa_on;
   _Atomic uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost;
   _Atomic uint64_t wa_ns;               /* the time the worker attaches took */
@@ -3840,18 +3841,52 @@ void db_recon_status(db_recon_status_t *out) {
 
 /* The loader is about to get the configuration: the identity that goes with the cursors from here on is that of the source it is told.  A view that said "database none;" at the start has none yet, and
  * a reconfiguration can give a view another source: with the old one kept, the next start would take what was read since for the zones of another database, and drop them.
- * When the store was filled from another source the cursor is not used (db_recon_cursor_get()): the loader lists every zone, and the pass puts the records right. */
-static void view_identity_refresh(store_t *st, int vid, const char *view) {
-  uint8_t want[32], have[STORE_IDENT_MAX];
-  if (!view_identity_now(view, want)) return;
-  uint64_t id8, cursor = 0;
-  memcpy(&id8, want, DBS_CFGID);
-  atomic_store_explicit(&G.cfgid[vid], id8, memory_order_relaxed);
-  if (vid >= 32 || !(atomic_fetch_and(&G.none_start, ~(1u << vid)) & (1u << vid))) return;
+ * Is the source another one than the store was filled from, its records are of both until a pass over the new one is complete.  The kept identity is no source's meanwhile (k_mixed): no cursor is taken,
+ * so the loader lists every zone, also when the source before comes back; and a start drops the records.  The pass writes the new identity, with a cursor or without (view_identity_settle()).
+ * Not in a read section: it writes to the store. */
+static const uint8_t k_mixed[DBS_CFGID];
+void db_recon_sources_refresh(void) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  const int xvid = xfr_store_vid();
+  for (int vid = 0; st && vid < STORE_MAX_VIEWS; vid++) {
+    const char *const view = store_view_name(st, vid);
+    uint8_t want[32], have[STORE_IDENT_MAX];
+    if (!view) break;
+    if (vid == xvid || !view_identity_now(view, want)) continue;
+    uint64_t id8, cursor = 0;
+    memcpy(&id8, want, DBS_CFGID);
+    atomic_store_explicit(&G.cfgid[vid], id8, memory_order_relaxed);
+    const bool first = (atomic_fetch_and(&G.none_start, ~(1u << vid)) & (1u << vid)) != 0;
+    size_t hl = 0;
+    bool valid = false;
+    const bool kept = store_get_cursor(st, (uint16_t)vid, &valid, &cursor, have, &hl) == 0 && valid && hl >= DBS_CFGID;
+    if (kept && memcmp(have, want, DBS_CFGID) == 0) {
+      if (first && hl == DBS_CFGID) atomic_fetch_or(&G.dir_pending, 1u << vid);          /* (its list of zones is not complete: until a pass made it, db_store_start()) */
+      continue;
+    }
+    atomic_fetch_or(&G.src_moved, 1u << vid);
+    atomic_fetch_or(&G.dir_pending, 1u << vid);
+    if (kept && hl == DBS_CFGID && memcmp(have, k_mixed, DBS_CFGID) == 0) continue;
+    const int r = store_set_cursor(st, (uint16_t)vid, 0, k_mixed, DBS_CFGID);
+    if (r < 0) note_error(ERRC_DELETE, "the cursor of view", view, r);
+  }
+}
+
+/* the loader begins a batch with the newest configuration: what it lists from here on is of the sources that db_recon_sources_refresh() saw.  Until then a pass that ends is one of the source before */
+void db_recon_sources_taken(void) { atomic_store(&G.src_moved, 0); }
+static bool source_moved(int vid) { return (atomic_load(&G.src_moved) & (1u << vid)) != 0; }
+
+/* a complete pass ended: the records are the new source's, also when it gave no cursor (no change log, a zone that the store cannot name) */
+static void view_identity_settle(store_t *st, int vid, const char *view) {
+  uint8_t have[STORE_IDENT_MAX];
+  uint64_t cursor = 0;
   size_t hl = 0;
   bool valid = false;
-  if (store_get_cursor(st, (uint16_t)vid, &valid, &cursor, have, &hl) != 0 || !valid || hl <= DBS_CFGID || memcmp(have, want, DBS_CFGID) != 0)
-    atomic_fetch_or(&G.dir_pending, 1u << vid);          /* (its list of zones is not complete, or is another database's: until a pass made it, db_store_start()) */
+  if (source_moved(vid) || store_get_cursor(st, (uint16_t)vid, &valid, &cursor, have, &hl) != 0 || !valid || hl != DBS_CFGID || memcmp(have, k_mixed, DBS_CFGID) != 0) return;
+  const uint64_t id8 = atomic_load_explicit(&G.cfgid[vid], memory_order_relaxed);
+  memcpy(have, &id8, DBS_CFGID);
+  const int r = store_set_cursor(st, (uint16_t)vid, 0, have, DBS_CFGID);
+  if (r < 0) note_error(ERRC_DELETE, "the cursor of view", view, r);
 }
 
 /* the store's cursor of a view, for the CONFIG message: the loader's own part of the identity follows the configuration's DBS_CFGID bytes */
@@ -3860,14 +3895,13 @@ bool db_recon_cursor_get(const char *view, uint64_t *cursor, uint8_t *ident, siz
   if (!st || !view) return false;
   int vid = store_view_id(st, view);
   if (vid < 0 || vid >= STORE_MAX_VIEWS) return false;
-  view_identity_refresh(st, vid, view);
+  uint8_t want[32];
+  if (!view_identity_now(view, want)) return false;
   bool valid = false;
   uint8_t have[STORE_IDENT_MAX];
   size_t hl = 0;
   if (store_get_cursor(st, (uint16_t)vid, &valid, cursor, have, &hl) != 0 || !valid || hl <= DBS_CFGID || hl > STORE_IDENT_MAX) return false;
-  uint64_t id8;
-  memcpy(&id8, have, DBS_CFGID);
-  if (id8 != atomic_load_explicit(&G.cfgid[vid], memory_order_relaxed)) return false;      /* (the store was not filled for this configuration) */
+  if (memcmp(have, want, DBS_CFGID) != 0) return false;      /* (the store was not filled for this configuration) */
   memcpy(ident, have + DBS_CFGID, hl - DBS_CFGID);
   *ident_len = hl - DBS_CFGID;
   return true;
@@ -3882,6 +3916,7 @@ void db_recon_cursor_put(const char *view, uint64_t cursor, const uint8_t *ident
   bool held = RC.held[vid];
   rc_unlock();
   if (held) return;                                         /* (a restart then makes a pass again and finds the same) */
+  if (source_moved(vid)) return;                            /* (a cursor of the source before) */
   if (un_count_view(view) > 0) return;                        /* (a zone the store cannot name has no record: only a pass or the changes since the old cursor bring it back at the next start) */
   uint8_t buf[STORE_IDENT_MAX];
   uint64_t id8 = atomic_load_explicit(&G.cfgid[vid], memory_order_relaxed);
@@ -4684,7 +4719,7 @@ void db_recon_end(bool complete, uint64_t n_skipped, bool cursor_valid, uint64_t
   if (!active) return;
   store_journal_boost(st, false);                           /* (the entries are in: a first fill is over, the journal goes back to its size; the sweep and the cursor follow) */
   out->duration_ms = (uint64_t)((dns_mono_ns() - t0_ns) / 1000000);
-  if (complete && !pass_failed && vid >= 0 && vid < 32) atomic_fetch_and(&G.dir_pending, ~(1u << vid));         /* (every zone of the view is listed in the name index now, whatever the sweep does) */
+  if (complete && !pass_failed && vid >= 0 && vid < 32 && !source_moved(vid)) atomic_fetch_and(&G.dir_pending, ~(1u << vid));         /* (every zone of the view is listed in the name index now, whatever the sweep does) */
   if (!complete) {
     syslog(LOG_WARNING, "[Store] view '%s': the list of the zones is not complete (the database could not be read to its end, or a zone has a name that cannot be read: the loader says which): no zone is deleted, no cursor is kept", view);
     goto done;
@@ -4731,7 +4766,7 @@ void db_recon_end(bool complete, uint64_t n_skipped, bool cursor_valid, uint64_t
     RC.s.guard_total = total;
     RC.s.guard_unix = (uint64_t)rt.tv_sec;
     rc_unlock();
-    {                                                       /* the hold survives a restart: the cursor of the view is made invalid (only the configuration's hash stays, as after a purge), so the next start does not trust */
+    if (!source_moved(vid)) {                               /* the hold survives a restart: the cursor of the view is made invalid (only the configuration's hash stays, as after a purge), so the next start does not trust */
       uint8_t cfg8[DBS_CFGID];                              /* the zones it has but makes a pass; that pass finds the same and holds again, until `karictl reload -force` deletes the zones or the source is repaired */
       const uint64_t id8 = atomic_load_explicit(&G.cfgid[vid], memory_order_relaxed);
       memcpy(cfg8, &id8, DBS_CFGID);
@@ -4809,6 +4844,7 @@ void db_recon_end(bool complete, uint64_t n_skipped, bool cursor_valid, uint64_t
     }
   }
   if (cursor_valid && !out->failed) db_recon_cursor_put(view, cursor, ident, ident_len);
+  if (!out->failed) view_identity_settle(st, vid, view);
 done:;
   const bool passed = complete && !out->failed && atomic_load_explicit(&G.dir_pending, memory_order_acquire) == 0;
   store_bulk_phase(st, passed ? STORE_BULK_PASSED : STORE_BULK_BODY);      /* (an unlogged fill: it ends when every view has had its complete pass and the bodies are in, bulk_end_check(); a pass after which that is not so keeps

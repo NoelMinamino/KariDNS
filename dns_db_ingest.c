@@ -759,6 +759,7 @@ static void sane_copy(char *dst, size_t cap, const char *s, size_t n) {
  * turned into a view name.  false: no database block, or too many views. */
 static bool build_config(ing_t *g, ing_cfg_t *snap) {
   bool ok = false;
+  db_recon_sources_refresh();
   rcu_aux_read_lock();
   const server_config_t *cfg = acquire_config_snapshot();
   if (cfg && cfg->database.enabled) {
@@ -2851,6 +2852,7 @@ static void on_batch_begin(ing_t *g, const kdb_msg_t *m) {
   g->batch_id = m->u.batch_begin.batch_id;
   batch_table_begin(g, m->u.batch_begin.cfg_generation);
   loader_config_taken(g, m->u.batch_begin.cfg_generation);
+  if (m->u.batch_begin.cfg_generation == 0 || m->u.batch_begin.cfg_generation == g->view_gen) db_recon_sources_taken();
   g->batch_kind = m->u.batch_begin.kind;
   g->b_applied = g->b_rejected = g->b_shadowed = g->b_deleted = g->b_failed = g->b_unchanged = 0;
   g->b_store_err = 0;
