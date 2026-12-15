@@ -173,7 +173,11 @@ void db_recon_end(bool complete, uint64_t n_skipped, bool cursor_valid, uint64_t
 void db_recon_abort(void);
 /* a CHANGES delete: the zone of the source id (or of the name, when the loader has it) is deleted; 1 when something was deleted, 0 when there was nothing to delete, -1 when the store could not delete it (the zone stays: the caller does not keep its cursor, so that the delete is made again) */
 int db_recon_delete(const char *view, int64_t source_id, const char *name);
-/* the cursor of a view: false when the store has none for the loader (a first fill).  ident: STORE_IDENT_MAX bytes */
+/* before the CONFIG message is made (not in a read section): a view that has another source than the store was filled from gives no cursor from here on, until a pass over the new one is complete */
+void db_recon_sources_refresh(void);
+/* the loader begins a batch that it makes with the CONFIG of this generation (0: not known): with an older one than that of the change, the end of a pass, and a cursor, are of the source before */
+void db_recon_batch_config(uint64_t gen);
+/* the cursor of a view: false when the store has none for the loader (a first fill, another source).  ident: STORE_IDENT_MAX bytes */
 bool db_recon_cursor_get(const char *view, uint64_t *cursor, uint8_t *ident, size_t *ident_len);
 /* make the cursor durable (the entries it covers are recorded); a view whose guard holds a sweep back keeps no cursor (db_recon_end() made it invalid), so that a restart makes a pass again */
 void db_recon_cursor_put(const char *view, uint64_t cursor, const uint8_t *ident, size_t ident_len);

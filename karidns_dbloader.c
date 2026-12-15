@@ -815,6 +815,7 @@ struct lio {
     bool have_cfg;
     lcfg_t newcfg;                           /* the latest CONFIG, adopted between two loads (a load walks cfg.views) */
     bool have_newcfg;
+    bool newcfg_over;                        /* a CONFIG with other sources was replaced by the next one before it was taken */
     bool inv_end;
     uint64_t inv_entries, inv_seq;
     lreq_t req[LREQ_MAX];
@@ -6585,6 +6586,7 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
             io->failed = true;
             return;
         }
+        if (io->have_newcfg && !cfg_load_equal(&io->newcfg, &nc)) io->newcfg_over = true;      /* (two came during one load: the sources went there and maybe back, and the Backend waits for a list of them) */
         cfg_free(&io->newcfg);
         io->newcfg = nc;
         io->have_newcfg = true;
@@ -8602,7 +8604,8 @@ static int run_stream(int fd) {
         }
         if (io->eof) goto stopped;
         if (io->have_newcfg) {                 /* a reload of karidns.conf: read again only if the sources changed */
-            bool diff = !cfg_load_equal(&io->cfg, &io->newcfg);
+            bool diff = !cfg_load_equal(&io->cfg, &io->newcfg) || io->newcfg_over;
+            io->newcfg_over = false;
             const bool sw_off = io->cfg.signer_wait && !io->newcfg.signer_wait;       /* (read before cfg_free) */
             cfg_free(&io->cfg);
             io->cfg = io->newcfg;

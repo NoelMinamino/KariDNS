@@ -82,6 +82,12 @@ INSERT INTO karidns_domain_views (domain_id, view_name) SELECT id, 'd' FROM doma
 }
 disown() { sq "BEGIN; DELETE FROM records WHERE domain_id = (SELECT id FROM domains WHERE name = '$1'); DELETE FROM karidns_domain_views WHERE domain_id = (SELECT id FROM domains WHERE name = '$1'); DELETE FROM domains WHERE name = '$1'; COMMIT;"; }
 d_ans() { ./dag @127.0.0.1 -p $PS "$1" A +short +nohexdump 2>/dev/null; }
+d_rc() { ./dag @127.0.0.1 -p $PS "$1" "${2:-A}" +nohexdump +time=5 +tries=1 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
+refused() {   # refused TEXT NAME: no zone of the view has the name, for a query and for a transfer
+    i=0; while [ $i -lt 200 ] && [ "$(d_rc "www.$2")" != REFUSED ]; do sleep 0.1; i=$((i + 1)); done
+    n=$(./dag @127.0.0.1 -p $PS "$2" AXFR +nohexdump +noall +answer 2>/dev/null | grep -c 'IN')
+    [ "$(d_rc "www.$2")" = REFUSED ] && [ "$(d_rc "$2" SOA)" = REFUSED ] && [ "$n" = 0 ] && pass "$1: $2 REFUSED" || fail "$1: www.$2 $(d_rc "www.$2") '$(d_ans "www.$2")', SOA $(d_rc "$2" SOA), $n records by AXFR"
+}
 k_ans() { ./dag @127.0.0.1 -p $PS "$1" A +short +nohexdump -y "hmac-sha256:vk:$SECRET" 2>/dev/null; }
 wait_is() {   # wait_is d_ans|k_ans NAME ADDRESS [SECONDS]
     i=0; while [ $i -lt $((${4:-20} * 10)) ]; do [ "$($1 "$2")" = "$3" ] && return 0; sleep 0.1; i=$((i + 1)); done; return 1
@@ -184,8 +190,10 @@ EOC
 
     # view d leaves the database: the old records of the store are in no member's way (also when the hot list reads them again)
     own m1.test 11 192.0.2.91
+    own plain.test 11 192.0.2.93          # (a name that no catalog and no zone { } has)
     $KS reload > /dev/null 2>&1
     is "the database zone is back" d_ans www.m1.test 192.0.2.91
+    is "a database zone in no catalog" d_ans www.plain.test 192.0.2.93
     stop_srv "$SRV"
     cp "$T/s.conf" "$T/s.conf.db"
     sed 's/^view "d" {/& database none;/' "$T/s.conf.db" > "$T/s.conf"
@@ -194,21 +202,85 @@ EOC
     is "view d with database none, after a restart: the member" d_ans www.m1.test 192.0.2.41
     sleep 3
     [ "$(d_ans www.m1.test)" = 192.0.2.41 ] && pass "... and 3 s later" || fail "m1.test 3 s later: $(d_ans www.m1.test)"
+    refused "... and the zone in no catalog" plain.test
+    if [ "$2" = store ]; then       # (out of memory: what the store has of it)
+        $KS zonestatus plain.test d 2>&1 | grep -q 'database none' && pass "... zonestatus says why" || fail "zonestatus plain.test: $($KS zonestatus plain.test d 2>&1 | head -2)"
+        # the line goes by a reconfig of the run that started with it; the next start must not take the records for those of another database
+        cp "$T/s.conf.db" "$T/s.conf"
+        B0=$(grep -c "\[DB\] batch [0-9]* complete" "$T/s.log")
+        $KS reconfig > /dev/null 2>&1
+        is "the line goes by a reconfig after such a start: the database zone" d_ans www.m1.test 192.0.2.91
+        is "... and the one in no catalog" d_ans www.plain.test 192.0.2.93
+        kari_wait_log "$T/s.log" "\[DB\] batch [0-9]* complete" 20 $((B0 + 1)) || fail "no pass of the loader after the reconfig"
+        sleep 2                     # (the cursor is written at the end of the pass)
+    fi
     stop_srv "$SRV"
     cp "$T/s.conf.db" "$T/s.conf"
     start_s
     is "view d takes the database again, after a restart: the database zone" d_ans www.m1.test 192.0.2.91
-    # the same with a reconfig and no restart, with nothing new in the database or the catalog (with a store: without one the zones in memory are served until a restart)
+    is "... and the one in no catalog" d_ans www.plain.test 192.0.2.93
     if [ "$2" = store ]; then
-        sleep 3
-        sed 's/^view "d" {/& database none;/' "$T/s.conf.db" > "$T/s.conf"
+        if grep "read from another database" "$T/s.log" | grep .; then fail "the store's zones of view d were dropped at the next start"; else pass "... and that start kept the store's zones"; fi
+    fi
+    # the same with a reconfig and no restart, with nothing new in the database or the catalog
+    sleep 3
+    sed 's/^view "d" {/& database none;/' "$T/s.conf.db" > "$T/s.conf"
+    $KS reconfig > /dev/null 2>&1
+    is "database none by a reconfig: the member" d_ans www.m1.test 192.0.2.41
+    refused "... and the zone in no catalog" plain.test
+    $KS zonestatus plain.test d 2>&1 | grep -q 'database none' && pass "... zonestatus says why" || fail "zonestatus plain.test: $($KS zonestatus plain.test d 2>&1 | head -2)"
+    $KS notify plain.test d 2>&1 | grep -q '^ERROR.*database none' && pass "... and notify refuses" || fail "notify plain.test: $($KS notify plain.test d 2>&1 | head -1)"
+    cp "$T/s.conf.db" "$T/s.conf"
+    $KS reconfig > /dev/null 2>&1
+    is "the database again by a reconfig: the database zone" d_ans www.m1.test 192.0.2.91
+    is "... and the one in no catalog" d_ans www.plain.test 192.0.2.93
+    if [ "$2" = store ]; then       # view d gets another database by a reconfig, one without a change log, and the first one again
+        DB2="$T/db.$2/z2.db"
+        sqlite3 "$DB2" < tests/db/pdns_schema.sqlite3.sql > /dev/null
+        sqlite3 "$DB2" "PRAGMA journal_mode=WAL; INSERT INTO domains (name, type) VALUES ('src.test', 'NATIVE');
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (1, 'src.test', 'SOA', 'ns1.src.test host.src.test 1 3600 600 86400 300', 300, 0, 0), (1, 'src.test', 'NS', 'ns1.src.test', 300, 0, 0),
+(1, 'www.src.test', 'A', '192.0.2.94', 300, 0, 0);" > /dev/null
+        chown -R nobody "$T/db.$2"
+        B0=$(grep -c "\[DB\] batch [0-9]* complete" "$T/s.log")
+        sed "s|^view \"d\" {|& database-file \"$DB2\";|" "$T/s.conf.db" > "$T/s.conf"
         $KS reconfig > /dev/null 2>&1
-        is "database none by a reconfig: the member" d_ans www.m1.test 192.0.2.41
+        is "another database by a reconfig: its zone" d_ans www.src.test 192.0.2.94
+        refused "... and the one of the first database" plain.test
+        kari_wait_log "$T/s.log" "\[DB\] batch [0-9]* complete" 20 $((B0 + 1)) || fail "no pass of the loader over the other database"
+        sleep 2
+        L0=$(grep -c "read from another database" "$T/s.log")
+        stop_srv "$SRV"; start_s
+        is "... after a restart: its zone" d_ans www.src.test 192.0.2.94
+        [ "$(grep -c "read from another database" "$T/s.log")" = "$L0" ] && pass "... and the start kept it in the store" || fail "the zones of the other database were dropped at the next start"
+        # there and back while the server runs: the first one's change log says nothing new, and its zones have to come all the same
         cp "$T/s.conf.db" "$T/s.conf"
         $KS reconfig > /dev/null 2>&1
-        is "the database again by a reconfig: the database zone" d_ans www.m1.test 192.0.2.91
+        is "the first database again: its zone" d_ans www.plain.test 192.0.2.93
+        refused "... and the one of the other" src.test
+        sleep 2
+        sed "s|^view \"d\" {|& database-file \"$DB2\";|" "$T/s.conf.db" > "$T/s.conf"
+        $KS reconfig > /dev/null 2>&1
+        is "there and back in one run: the other" d_ans www.src.test 192.0.2.94
+        refused "... without the first one's" plain.test
+        cp "$T/s.conf.db" "$T/s.conf"
+        $KS reconfig > /dev/null 2>&1
+        is "... and back" d_ans www.plain.test 192.0.2.93
+        refused "... without the other's" src.test
+        # there and back at once (the loader may see only the second configuration), and another change during the pass
+        sleep 2
+        B0=$(grep -c "\[DB\] batch [0-9]* complete" "$T/s.log")
+        sed "s|^view \"d\" {|& database-file \"$DB2\";|" "$T/s.conf.db" > "$T/s.conf"; $KS reconfig > /dev/null 2>&1
+        cp "$T/s.conf.db" "$T/s.conf"; $KS reconfig > /dev/null 2>&1; $KS reconfig > /dev/null 2>&1
+        kari_wait_log "$T/s.log" "\[DB\] batch [0-9]* complete" 10 $((B0 + 1)) || echo "  (no batch: the server saw only the last configuration)"
+        is "there and back at once" d_ans www.plain.test 192.0.2.93
+        refused "... without the other's" src.test
+        sleep 2
+        L0=$(grep -c "read from another database" "$T/s.log")
+        stop_srv "$SRV"; start_s
+        is "... after a restart" d_ans www.plain.test 192.0.2.93
+        [ "$(grep -c "read from another database" "$T/s.log")" = "$L0" ] && pass "... and the start kept the zones in the store" || fail "the zones were dropped at the start after there and back at once"
     fi
-    disown m1.test; $KS reload > /dev/null 2>&1
+    disown m1.test; disown plain.test; $KS reload > /dev/null 2>&1
 
     [ "$2" = store ] && [ -n "${PERF:-}" ] && perf
     stop_srv "$SRV"; SRV=""; stop_srv "$P1"; P1=""

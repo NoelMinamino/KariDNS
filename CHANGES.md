@@ -1531,10 +1531,20 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   answer are pointed to now.
 - **A secondary that came back during a pass over the stored copies lost its copy** (#465): a secondary zone of `karidns.conf` that was removed and configured again (or added, with a copy
   in the store) while the server looked for copies of zones that are gone had its copy deleted; it had no data until the next refresh, and none after a restart without
-  a primary. Any rebuild of the configuration now puts the deletion off to the next pass; it did so only when the configuration had a catalog zone.
+  a primary. Any rebuild of the configuration now puts the deletion off to the next pass; it did so only when the configuration had a catalog zone, and (#466) only when the rebuild came before
+  the first deletion of the pass.
 - **The end of an old transfer deleted the stored copy of its zone** (#465): when a secondary zone was removed and came back (a reconfiguration, a change of its catalog) while a transfer
   of it ran, the end of that transfer wrote the older version over the copy of the new zone and then deleted it: no copy until the next refresh. A transfer whose zone has been replaced
-  writes no copy any more, for zones of `karidns.conf`, catalog zones and their members as for zones of a database.
+  writes no copy any more, for zones of `karidns.conf`, catalog zones and their members as for zones of a database; also (#466) when the zone is replaced at the moment of the write.
+- **A view with `database none;` answered from the database** (#466): after a `reconfig` that gave a view this line, the zones of the database it had in memory were served until the restart, and with
+  the zone store what the store still had of the view was served after a restart too, for every name that no `zone` and no catalog member had. Now such a view serves no zone of the database from the
+  `reconfig` on: a query for one is REFUSED, or answered from the catalog member of the name. The zones stay in the store, and are served again when the line is removed.
+- **The store's zones of a view were dropped at a start after a `reconfig` of its database** (#466): when a `reconfig` removed `database none;` from a view that had it at the start, or gave a view another
+  `database-file` or `database-schema`, the next start took the zones that the store had of this view for those of another database and deleted them. They were read from the database again; while it
+  could not be reached, the view had none. They are kept now once the server has read the whole list of zones of the new database; a restart before that still drops them.
+- **A view that got its former database back kept answering from the other one** (#466): after a `reconfig` from one `database-file` or `database-schema` to another and a second one back, the server went on
+  from the place in the change log where it had left the first database: zones that had not changed since were missing, and those of the other database were still answered, until `karictl reload -force`.
+  After a change of the database the server reads the whole list of zones again now, in both directions.
 - **Dynamic Update: a SOA in the message changed one of several SOA records** (#465): in a zone with a SOA for each group of clients (locations, tags) the other SOA records kept the old serial, so
   some secondaries did not see the change. Every SOA record of the zone gets the new serial now, as with an UPDATE without a SOA.
 - **Dynamic Update: a CNAME, DNAME, SOA or WKS could replace the record of one group of clients** (#465): in a zone with tagged records (`$LOCATION`, `$ECS-SUBNET`, tinydns locations) the first record of

@@ -1354,6 +1354,22 @@ static int life10(void) {
   return g_failed;
 }
 
+static _Atomic int g_gc_hold, g_gc_held, g_gc_go;
+static void gc_hold_hook(const char *key) {                               /* the first delete waits until the test has changed the zones */
+  (void)key;
+  if (!atomic_exchange(&g_gc_hold, 0)) return;
+  atomic_store(&g_gc_held, 1);
+  for (int i = 0; i < 2000 && !atomic_load(&g_gc_go); i++) usleep(10000);
+}
+static void gc_hold_arm(void) {
+  atomic_store(&g_gc_held, 0);
+  atomic_store(&g_gc_go, 0);
+  atomic_store(&g_gc_hold, 1);
+}
+static void gc_hold_wait(void) {
+  for (int i = 0; i < 1000 && !atomic_load(&g_gc_held); i++) usleep(10000);
+  CHECK(atomic_load(&g_gc_held));
+}
 /* life 11: n.test leaves the configuration while its copy is written (after the look at the entry, before the store writes) */
 static _Thread_local bool t_leave_in_put;
 static int leave_in_put(const char *op, uint32_t zid) {
@@ -1361,7 +1377,7 @@ static int leave_in_put(const char *op, uint32_t zid) {
   if (!t_leave_in_put || strcmp(op, "put") != 0) return 0;
   t_leave_in_put = false;
   reconf10(false, false);
-  xfr_store_wait_start(5000);                                              /* (the GC of the pass that this asks for finds no copy yet) */
+  gc_hold_wait();                                                          /* (the GC of the pass that this asks for is at the copies too: whoever comes first deletes this one, so it waits for the refresh) */
   return 0;
 }
 /* the end of the refresh of `old`, an entry whose zone has another entry (serial 12, its copy stored) by now: the copy stays as that entry wrote it, whatever the refresh ended with */
@@ -1418,6 +1434,8 @@ static int life11(void) {
   CHECK(n != NULL);
   if (!n) return 1;
   const xfr_store_counters_t c0 = ctr();
+  gc_hold_arm();
+  atomic_store(&xfr_store_test_gc_hook, gc_hold_hook);
   t_leave_in_put = true;
   refresh_end(n, XFR_OUT_TRANSFERRED, time(NULL));
   const xfr_store_counters_t c1 = ctr();
@@ -1426,7 +1444,119 @@ static int life11(void) {
   CHECK_EQ(c1.puts, c0.puts + 1);
   CHECK_EQ(c1.orphans_deleted, c0.orphans_deleted + 1);
   CHECK(!rec("n.test.", XFR_K_CONFIG, &z));
+  atomic_store(&g_gc_go, 1);
+  wait_pass();
+  atomic_store(&xfr_store_test_gc_hook, NULL);
+  CHECK(!rec("n.test.", XFR_K_CONFIG, &z));
   release_zone_snapshot(hold3);
+  db_store_stop();
+  return g_failed;
+}
+
+/* life 12: the set of zones changes while the GC walks the copies (the look at the rebuilds before the walk is over): the zones that are back keep their copies, those of zones that stay away go later */
+/* a thread that ends the refresh of the new entry, while the old one is between its look and its write */
+static _Atomic bool g_new_done;
+static void *new_entry_ends(void *arg) {
+  rcu_aux_thread_pin();
+  const xfr_store_ops_t *o = atomic_load(&g_xfr_ops);                      /* (not refresh_end(): its CHECK counts for the main thread) */
+  if (o) o->after_refresh(arg, XFR_OUT_TRANSFERRED, time(NULL));
+  atomic_store(&g_new_done, true);
+  rcu_aux_thread_unpin();
+  return NULL;
+}
+static _Thread_local bool t_replace_in_put;
+static pthread_t g_new_thr;
+static bool g_new_started;
+static int replace_in_put(const char *op, uint32_t zid) {
+  (void)zid;
+  if (!t_replace_in_put || strcmp(op, "put") != 0) return 0;
+  t_replace_in_put = false;
+  reconf10(false, true);
+  reconf10(true, true);
+  zone_db_entry_t *e = ent("n.test.");
+  if (!e) return 0;
+  install(e, 12, XFR_ORIGIN_XFR, time(NULL), 0);
+  g_new_started = pthread_create(&g_new_thr, NULL, new_entry_ends, e) == 0;
+  for (int i = 0; i < 50 && !atomic_load(&g_new_done); i++) usleep(10000);  /* (it writes its copy now, or waits for this write to end) */
+  return 0;
+}
+static int life12(void) {
+  printf("[life 12: zones come back while the GC deletes; an entry is replaced between the look and the write of its copy]\n");
+  rcu_aux_thread_pin();
+  store_test_write_fault = replace_in_put;
+  if (life10_start(true, true) != 0) return 1;
+  const time_t now = time(NULL);
+  store_zone_t z;
+  zone_db_entry_t *n = ent("n.test."), *c = ent("cat.test.");
+  CHECK(n && c);
+  if (!n || !c) return 1;
+  install(n, 12, XFR_ORIGIN_XFR, now, 0);
+  refresh_end(n, XFR_OUT_TRANSFERRED, now);
+  install(c, 13, XFR_ORIGIN_XFR, now, 0);
+  refresh_end(c, XFR_OUT_TRANSFERRED, now);
+  CHECK(rec("n.test.", XFR_K_CONFIG, &z) && rec("cat.test.", XFR_K_CATALOG, &z));
+  /* both leave; the first delete finds them back */
+  gc_hold_arm();
+  atomic_store(&xfr_store_test_gc_hook, gc_hold_hook);
+  reconf10(false, false);
+  gc_hold_wait();
+  reconf10(true, true);
+  atomic_store(&g_gc_go, 1);
+  wait_pass();
+  n = ent("n.test.");
+  c = ent("cat.test.");
+  bool kn = rec("n.test.", XFR_K_CONFIG, &z), kc = rec("cat.test.", XFR_K_CATALOG, &z);
+  printf("  back during the walk: the copy of n.test. %s, of cat.test. %s; served %u, %u\n", kn ? "is kept" : "was DELETED", kc ? "is kept" : "was DELETED",
+         n ? (unsigned)atomic_load(&n->serial) : 0, c ? (unsigned)atomic_load(&c->serial) : 0);
+  CHECK(kn && kc);
+  CHECK(n && atomic_load(&n->serial) == 12);
+  CHECK(c && atomic_load(&c->serial) == 13);
+  /* the members of a catalog that has refreshed (their copies are judged after the walk) */
+  const char *mn[2] = { "m1.test.", "m2.test." }, *u[2] = { "u1", "u2" };
+  zone_x_t *cx = c ? zone_x_need(c) : NULL;
+  if (cx) atomic_store(&cx->xfr_refreshed, true);
+  catalog_members(mn, u, 2);
+  wait_pass();
+  for (int i = 0; i < 2; i++) {
+    zone_db_entry_t *m = ent(mn[i]);
+    CHECK(m != NULL);
+    if (m) { install(m, 5, XFR_ORIGIN_XFR, now, 0); refresh_end(m, XFR_OUT_TRANSFERRED, now); }
+    CHECK(rec(mn[i], XFR_K_MEMBER, &z));
+  }
+  gc_hold_arm();
+  catalog_members(mn, u, 0);
+  gc_hold_wait();
+  catalog_members(mn, u, 2);
+  atomic_store(&g_gc_go, 1);
+  wait_pass();
+  kn = rec(mn[0], XFR_K_MEMBER, &z);
+  kc = rec(mn[1], XFR_K_MEMBER, &z);
+  printf("  members back during the walk: the copy of m1.test. %s, of m2.test. %s\n", kn ? "is kept" : "was DELETED", kc ? "is kept" : "was DELETED");
+  CHECK(kn && kc);
+  /* they leave for good: the copies go, also after a pass that gave up */
+  catalog_members(mn, u, 0);
+  bool gone = false;
+  for (int i = 0; i < 3000 && !(gone = !rec(mn[0], XFR_K_MEMBER, &z) && !rec(mn[1], XFR_K_MEMBER, &z)); i++) usleep(10000);
+  CHECK(gone);
+  atomic_store(&xfr_store_test_gc_hook, NULL);
+  /* n.test is replaced while the end of its transfer (serial 10) is between its look and its write; the new entry has serial 12: its copy is the one that stays */
+  zone_db_snapshot_t *hold = acquire_retained_zone_snapshot();
+  zone_db_entry_t *on = hold ? snapshot_get_zone_in_view(hold, "v1", "n.test.") : NULL;
+  CHECK(on != NULL);
+  if (!on) return 1;
+  install(on, 10, XFR_ORIGIN_XFR, now, 0);
+  t_replace_in_put = true;
+  refresh_end(on, XFR_OUT_TRANSFERRED, now);
+  CHECK(!t_replace_in_put && g_new_started);
+  if (g_new_started) pthread_join(g_new_thr, NULL);
+  wait_pass();
+  const bool have = rec("n.test.", XFR_K_CONFIG, &z);
+  printf("  the entry was replaced during the write: the copy has serial %u\n", have ? (unsigned)z.serial : 0);
+  CHECK(have && z.serial == 12);
+  release_zone_snapshot(hold);
+  store_check_report_t cr;
+  CHECK_EQ(store_check(db_store_handle(), &cr), 0);
+  CHECK_EQ(cr.errors, 0);
   db_store_stop();
   return g_failed;
 }
@@ -1639,13 +1769,17 @@ static void dsend(void) {
 }
 
 /* the views: v1 and v2 take database zones (R1: the same domains.id in both), v9 too in life D1 only (its copy is deleted at the next start: a view that takes no database zones) */
+static const char *g_dv1 = "";                                           /* more statements of view v1 */
+static void db_life_conf(char *conf, size_t cap, const char *dv1, bool with_v9) {
+  snprintf(conf, cap,
+           "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; }; };\n"
+           "view \"v1\" { match-clients { any; }; %s zone \"cs.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; }; };\n"
+           "view \"v2\" { match-clients { none; }; };\n%s",
+           g_dsdir, dv1, with_v9 ? "view \"v9\" { match-clients { none; }; };\n" : "");
+}
 static int db_life_start(bool with_v9) {
   char conf[2048];
-  snprintf(conf, sizeof(conf),
-           "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; }; };\n"
-           "view \"v1\" { match-clients { any; }; zone \"cs.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; }; };\n"
-           "view \"v2\" { match-clients { none; }; };\n%s",
-           g_dsdir, with_v9 ? "view \"v9\" { match-clients { none; }; };\n" : "");
+  db_life_conf(conf, sizeof(conf), g_dv1, with_v9);
   memset(&g_dcfg, 0, sizeof(g_dcfg));
   if (parse_named_conf(conf, &g_dcfg) != 0) { printf("  [FAIL] the configuration does not parse\n"); return -1; }
   atomic_store_explicit(&g_config_db.active, &g_dcfg, memory_order_release);
@@ -2126,6 +2260,197 @@ static int lifed3(void) {
   return g_failed;
 }
 
+/* life D4: view v1 says "database none;": the copies of its zones are not restored and not deleted, those of v2 are restored; without the line, in the next life, they are restored */
+static int lifed4(void) {
+  printf("[life D4: the copies of a view with \"database none;\" stay]\n");
+  rcu_aux_thread_pin();
+  g_dv1 = "database none;";
+  if (db_life_start(false) != 0) return 1;
+  xfr_store_wait_start(5000);
+  CHECK(dent("v2", "s1.test.", 5000) != NULL);
+  const xfr_store_ops_t *o = atomic_load(&g_xfr_ops);
+  if (o) o->rebuilt();
+  xfr_store_wait_start(5000);
+  store_zone_t z;
+  CHECK(drec("v1", XFR_K_DB_SLAVE, "s1.test.", &z, NULL) && drec("v1", XFR_K_DB_SLAVE, "noset.test.", &z, NULL));
+  CHECK(!dent("v1", "s1.test.", 0));
+  db_store_stop();
+  return g_failed;
+}
+#define BATCH_NEWEST() db_recon_batch_config(atomic_load(&g_config_db.active)->generation)
+/* life D6: the line goes by a reconfiguration of the run that started with it: the copies are restored then, without the loader; and the store's records of the view are no other database's at the next start */
+static int lifed6(void) {
+  printf("[life D6: the line goes by a reconfiguration]\n");
+  rcu_aux_thread_pin();
+  g_dv1 = "database none;";
+  if (db_life_start(false) != 0) return 1;
+  xfr_store_wait_start(5000);
+  CHECK(dent("v2", "s1.test.", 5000) != NULL && !dent("v1", "s1.test.", 0));
+  static server_config_t c2;
+  char conf[2048];
+  db_life_conf(conf, sizeof(conf), "", false);
+  CHECK(parse_named_conf(conf, &c2) == 0);
+  c2.generation = g_dcfg.generation + 1;
+  atomic_store_explicit(&g_config_db.active, &c2, memory_order_release);
+  rebuild_zone_db_from_config(&c2, false);
+  zone_db_entry_t *e = dent("v1", "s1.test.", 10000);
+  CHECK(e != NULL && served_serial(e) != 0);
+  store_zone_t z;
+  CHECK(drec("v1", XFR_K_DB_SLAVE, "noset.test.", &z, NULL));
+  /* a complete pass of the loader writes the cursor: with the configuration's hash, or the next start takes the records for another database's */
+  store_t *st = db_store_handle();
+  const int vid = store_view_id(st, "v1");
+  uint8_t h0[STORE_IDENT_MAX], h1[STORE_IDENT_MAX];
+  size_t l0 = 0, l1 = 0;
+  bool valid = false;
+  uint64_t cur = 0;
+  CHECK(store_get_cursor(st, (uint16_t)vid, &valid, &cur, h0, &l0) == 0 && valid && l0 >= 8);
+  uint8_t id[STORE_IDENT_MAX];
+  size_t il = 0;
+  db_recon_sources_refresh();                                            /* (as for the CONFIG message, which comes before any pass) */
+  (void)db_recon_cursor_get("v1", &cur, id, &il);
+  BATCH_NEWEST();
+  db_recon_cursor_put("v1", 77, (const uint8_t *)"ident", 5);
+  CHECK(store_get_cursor(st, (uint16_t)vid, &valid, &cur, h1, &l1) == 0 && valid && cur == 77 && l1 == 13);
+  CHECK(memcmp(h0, h1, 8) == 0);
+  db_store_stop();
+  return g_failed;
+}
+/* lives D7 to D13: a view with a source of its own.  Such a line and "database none;" exclude each other, so the configuration does not say whose the stored zones are while that one is there */
+/* a complete pass that lists s1.test and gives no cursor (a database without a change log) */
+static void pass_without_cursor(void) {
+  char why[256] = "";
+  CHECK(db_recon_begin("v1", 1, true, why, sizeof(why)));
+  db_recon_entry_t en;
+  memset(&en, 0, sizeof(en));
+  en.name = "s1.test.";
+  en.source_id = 501;
+  en.kind = KDB_ZK_SECONDARY;
+  uint32_t zid = 0;
+  CHECK(db_recon_entry(&en, &zid) >= 0);
+  db_recon_end_t out;
+  db_recon_end(true, 0, false, 0, NULL, 0, &out);
+  CHECK(!out.failed && !out.held);
+}
+#define DV1_OWN "database-file \"/nonexistent/v1.db\";"
+#define DV1_OTHER "database-file \"/nonexistent/v1b.db\";"
+/* a reconfiguration of the view, and the CONFIG message that it makes: is there a cursor for the loader? */
+static bool reconf_cursor(const char *dv1) {
+  static server_config_t c2[4];
+  static int n;
+  char conf[2048];
+  server_config_t *c = &c2[n];
+  db_life_conf(conf, sizeof(conf), dv1, false);
+  CHECK(n < 4 && parse_named_conf(conf, c) == 0);
+  c->generation = g_dcfg.generation + (uint64_t)++n;
+  atomic_store_explicit(&g_config_db.active, c, memory_order_release);
+  rebuild_zone_db_from_config(c, false);
+  uint64_t cur = 0;
+  uint8_t id[STORE_IDENT_MAX];
+  size_t il = 0;
+  db_recon_sources_refresh();
+  return db_recon_cursor_get("v1", &cur, id, &il);
+}
+static void to_own_source(bool cursor_ok) {
+  CHECK(reconf_cursor(DV1_OWN) == cursor_ok);
+  BATCH_NEWEST();                                                         /* (the loader's batch with it, and its pass) */
+  if (!cursor_ok) pass_without_cursor();
+  db_recon_cursor_put("v1", 78, (const uint8_t *)"ident", 5);
+}
+static int lifed7(void) {
+  printf("[life D7: the view gets a source of its own by a reconfiguration]\n");
+  rcu_aux_thread_pin();
+  g_dv1 = "";
+  if (db_life_start(false) != 0) return 1;
+  xfr_store_wait_start(5000);
+  CHECK(dent("v1", "s1.test.", 5000) != NULL);
+  to_own_source(false);
+  db_store_stop();
+  return g_failed;
+}
+static int lifed8(void) {
+  printf("[life D8: a start with \"database none;\" in its place]\n");
+  rcu_aux_thread_pin();
+  g_dv1 = "database none;";
+  if (db_life_start(false) != 0) return 1;
+  xfr_store_wait_start(5000);
+  db_store_stop();
+  return g_failed;
+}
+static int lifed9(void) {
+  printf("[life D9: the same, and the source is back by a reconfiguration]\n");
+  rcu_aux_thread_pin();
+  g_dv1 = "database none;";
+  if (db_life_start(false) != 0) return 1;
+  xfr_store_wait_start(5000);
+  to_own_source(true);
+  db_store_stop();
+  return g_failed;
+}
+static int source_start(const char *dv1) {
+  rcu_aux_thread_pin();
+  g_dv1 = dv1;
+  if (db_life_start(false) != 0) return 1;
+  zone_db_entry_t *e = dent("v1", "s1.test.", 5000);
+  CHECK(e != NULL && served_serial(e) != 0);
+  return 0;
+}
+static int lifed10(void) {
+  printf("[life D10: a start with the source: the zones are there]\n");
+  if (source_start(DV1_OWN) == 0) db_store_stop();
+  return g_failed;
+}
+static bool v1_ident(uint64_t *cur, uint8_t *id, size_t *il) {
+  bool valid = false;
+  return store_get_cursor(db_store_handle(), (uint16_t)store_view_id(db_store_handle(), "v1"), &valid, cur, id, il) == 0 && valid;
+}
+static int lifed11(void) {
+  printf("[life D11: another source by a reconfiguration, whose passes give no cursor]\n");
+  if (source_start(DV1_OWN) != 0) return 1;
+  CHECK(!reconf_cursor(DV1_OTHER));
+  static const uint8_t zero[8];
+  uint8_t id[STORE_IDENT_MAX];
+  size_t il = 0;
+  uint64_t cur = 1;
+  pass_without_cursor();                                                  /* (one of the source before, that was running: nothing is settled by it) */
+  db_recon_cursor_put("v1", 79, (const uint8_t *)"ident", 5);
+  CHECK(v1_ident(&cur, id, &il) && cur == 0 && il == 8 && memcmp(id, zero, 8) == 0);
+  CHECK(db_store_view_pending(store_view_id(db_store_handle(), "v1")));
+  BATCH_NEWEST();
+  db_recon_cursor_put("v1", 79, (const uint8_t *)"ident", 5);             /* (no complete pass yet) */
+  CHECK(!reconf_cursor(DV1_OTHER));                                       /* (a reconfiguration of something else during the pass) */
+  CHECK(v1_ident(&cur, id, &il) && cur == 0 && il == 8 && memcmp(id, zero, 8) == 0);
+  pass_without_cursor();
+  CHECK(v1_ident(&cur, id, &il) && cur == 0 && il == 8 && memcmp(id, zero, 8) != 0);
+  CHECK(!db_store_view_pending(store_view_id(db_store_handle(), "v1")));
+  db_store_stop();
+  return g_failed;
+}
+static int lifed12(void) {
+  printf("[life D12: a start with that source: the zones are there]\n");
+  if (source_start(DV1_OTHER) == 0) db_store_stop();
+  return g_failed;
+}
+static int lifed13(void) {
+  printf("[life D13: there and back before a pass is over: the old cursor is not used]\n");
+  if (source_start(DV1_OTHER) != 0) return 1;
+  db_recon_cursor_put("v1", 80, (const uint8_t *)"ident", 5);
+  CHECK(reconf_cursor(DV1_OTHER));
+  CHECK(!reconf_cursor(DV1_OWN));
+  CHECK(!reconf_cursor(DV1_OTHER));
+  db_store_stop();
+  return g_failed;
+}
+static int lifed5(void) {
+  printf("[life D5: ... and are restored when the line is gone]\n");
+  rcu_aux_thread_pin();
+  if (db_life_start(false) != 0) return 1;
+  zone_db_entry_t *e = dent("v1", "s1.test.", 5000);
+  CHECK(e != NULL && atomic_load(&e->serial) != 0);
+  db_store_stop();
+  return g_failed;
+}
+
 static int run_child(int (*fn)(void)) {
   fflush(stdout);
   pid_t pid = fork();
@@ -2182,6 +2507,8 @@ int main(void) {
   run_child(life10);
   snprintf(g_store, sizeof(g_store), "zone-store \"%s/store11\";", g_dir);
   run_child(life11);
+  snprintf(g_store, sizeof(g_store), "zone-store \"%s/store12\";", g_dir);
+  run_child(life12);
   snprintf(g_store, sizeof(g_store), "zone-store \"%s/storer\";", g_dir);
   snprintf(g_sdir, sizeof(g_sdir), "%s/storer", g_dir);
   run_child(lifer1);
@@ -2190,6 +2517,18 @@ int main(void) {
   run_child(lifed1);
   run_child(lifed2);
   run_child(lifed3);
+  run_child(lifed4);
+  run_child(lifed6);
+  run_child(lifed5);
+  run_child(lifed7);
+  run_child(lifed10);
+  run_child(lifed8);
+  run_child(lifed10);
+  run_child(lifed9);
+  run_child(lifed10);
+  run_child(lifed11);
+  run_child(lifed12);
+  run_child(lifed13);
   char cmd[600];
   snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
   if (system(cmd) != 0) printf("  (could not remove %s)\n", g_dir);

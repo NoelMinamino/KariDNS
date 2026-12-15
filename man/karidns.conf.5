@@ -4325,7 +4325,12 @@ AND LUA RECORDS). |
 .PP
 In a \fBview\fR: \fBdatabase\-file "<path>";\fR (sqlite3) or \fBdatabase\-schema
 "<name>";\fR (postgresql) gives the view its own source; \fBdatabase none;\fR
-makes it take no DB zones. A view without these uses the global source.
+makes it take no DB zones. A view without these uses the global source. A
+\fBreconfig\fR is enough to add or remove \fBdatabase none;\fR: the view stops
+serving the zones it had from the database at once (a query for one is REFUSED,
+or answered by another zone of the view, such as a catalog member of the name),
+and serves them again when the line goes. What the zone store has of them stays
+there.
 .PP
 \fBWhich zones a view gets (\fBkaridns_domain_views\fB, milestone B6b).\fR A
 view that uses the global source takes the zones the table

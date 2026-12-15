@@ -339,6 +339,15 @@ static bool name_in_snapshot(const char *view, const char *name) {
     return r;
 }
 
+/* the name is in the directory of the view, with its data in memory or not */
+static bool name_in_index(const char *view, const char *name) {
+    zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+    const view_snapshot_t *v = snapshot_find_view(s, view);
+    const bool r = v && zdir_find_exact(v, name) != NULL;
+    release_zone_snapshot(s);
+    return r;
+}
+
 /* ---------------------------------------------------------------- 1. install */
 static void test_install(void) {
     printf("[TEST] DB install: a zone image made of AXFR-format messages, the rejections that are the install's...\n");
@@ -886,6 +895,121 @@ static void test_own_zone_wins(void) {
     (void)snapshot_apply_db_delta();
     zone_retire_process(true);
     dbreg_reset();
+}
+
+/* "database none;" by a reconfiguration: the zones of the database that the view has are not found any more, nor one that is committed after it, and they are back when the line goes */
+static zone_db_entry_t *new_secondary_entry(const char *view, const char *zone, zone_ext_shared_t *sh, int kind);
+static void test_view_database_none(void) {
+    printf("[TEST] DB registry: a view that gets \"database none;\" serves none of its DB zones, and all of them when it loses it...\n");
+    dbreg_reset();
+#define DN_CONF "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store none; }; };\n" \
+                "view \"v1\" { match-clients { 192.0.2.1; }; };\nview \"default\" { match-clients { any; }; %s };\n"
+    server_config_t *on = load_conf(DN_CONF, ""), *none = load_conf(DN_CONF, "database none;"), *none2 = load_conf(DN_CONF, "database none;"), *on2 = load_conf(DN_CONF, "");
+    const char *nm[3] = { "dn1.test.", "dn2.test.", "dnsec.test." };
+    zone_db_entry_t *e[3];
+    rebuild(on);
+    e[0] = add_zone("default", nm[0], 3, 2, 71);
+    e[1] = add_zone("default", nm[1], 3, 2, 72);
+    e[2] = new_secondary_entry("default", nm[2], NULL, 1);
+    uint8_t dg[32] = { 1 };
+    bool sh = true, in_tick = false;
+    CHECK(dbreg_commit("default", nm[2], e[2], true, 73, 0, dg, &sh) == 0 && !sh);
+    zone_db_entry_t *other = add_zone("v1", nm[0], 3, 2, 71);
+    (void)snapshot_apply_db_delta();
+    for (int i = 0; i < 3; i++) CHECK(served("default", nm[i]) == e[i] && dbreg_own_zone("default", nm[i], false) == DBREG_OWN_READY);
+    (void)tick_list("default", e[2], &in_tick);
+    CHECK(in_tick);
+    dbreg_info_t info[1];
+    for (int round = 0; round < 2; round++) {                       /* the second one finds nothing changed (the views are copied) */
+        rebuild(round == 0 ? none : none2);
+        for (int i = 0; i < 3; i++) {
+            CHECK(!name_in_snapshot("default", nm[i]) && dbreg_own_zone("default", nm[i], false) == DBREG_OWN_NONE);
+            CHECK(dbreg_find_info("default", nm[i], info, 1) == 1 && info[0].shadowed && info[0].shadow_by == DBREG_SH_VIEW);
+        }
+        (void)tick_list("default", e[2], &in_tick);
+        CHECK(!in_tick);
+        CHECK(served("v1", nm[0]) == other);
+    }
+    /* what the loader sent before it knew: hidden, also in the snapshot that a delta of another view makes */
+    zone_db_entry_t *late = new_entry("default", "dnlate.test.");
+    {
+        msg_t m;
+        char why[128];
+        zone_msg(&m, "dnlate.test.", 1, 1);
+        CHECK(install_msgs(late, "dnlate.test.", 4, &m, 1, why, sizeof(why), NULL) == 0);
+        sh = false;
+        CHECK(dbreg_commit("default", "dnlate.test.", late, true, 74, 1, dg, &sh) == 0 && sh);
+    }
+    (void)add_zone("v1", nm[1], 3, 2, 72);
+    (void)snapshot_apply_db_delta();
+    CHECK(!name_in_snapshot("default", "dnlate.test.") && !name_in_snapshot("default", nm[0]) && name_in_snapshot("v1", nm[1]));
+    CHECK(dbreg_find_info("default", "dnlate.test.", info, 1) == 1 && info[0].shadowed && info[0].shadow_by == DBREG_SH_VIEW);
+    {
+        zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+        CHECK(snapshot_find_view(s, "default")->db_none && !snapshot_find_view(s, "v1")->db_none);
+        release_zone_snapshot(s);
+    }
+    /* memory-limit may take a zone that the view hides out of memory */
+    for (int w = 0; w < 500 && dbreg_lookup_entry("default", nm[1]); w++) {
+        (void)dbreg_test_evict("default", nm[1]);
+        zone_retire_process(true);
+        usleep(1000);
+    }
+    CHECK(dbreg_lookup_entry("default", nm[1]) == NULL);
+    (void)snapshot_apply_db_delta();
+    CHECK(!name_in_snapshot("default", nm[1]));
+    e[1] = NULL;                                                    /* (shown again without its data: it is read at the next query) */
+    rebuild(on2);
+    CHECK(name_in_index("default", nm[1]));
+    for (int i = 0; i < 3; i++) {
+        CHECK(served("default", nm[i]) == e[i] && dbreg_own_zone("default", nm[i], false) == DBREG_OWN_READY);
+        CHECK(dbreg_find_info("default", nm[i], info, 1) == 1 && !info[0].shadowed && info[0].shadow_by == DBREG_SH_NONE);
+    }
+    CHECK(served("default", "dnlate.test.") == late);
+    (void)tick_list("default", e[2], &in_tick);
+    CHECK(in_tick);
+
+    /* a catalog consumer of the database: its members go with it, and no transfer that ends late makes them again; the name of one that a DB zone had takes its place back, and the member's entry is let go */
+    zone_db_entry_t *cat = new_secondary_entry("default", "dncat.test.", NULL, 2);
+    const zone_config_t *cc = zone_entry_config(NULL, cat);
+    CHECK(dbreg_commit("default", "dncat.test.", cat, true, 75, 0, dg, &sh) == 0 && !sh);
+    (void)snapshot_apply_db_delta();
+    for (int round = 0; round < 2; round++) {
+        catalog_member_id_t *one = calloc(1, sizeof(*one));
+        CHECK(one != NULL);
+        snprintf(one[0].unique_id, sizeof(one[0].unique_id), "u1");
+        snprintf(one[0].domain, sizeof(one[0].domain), "dnm.test.");
+        const bool made = rebuild_zone_db_snapshot(NULL, "default", cat, cc, one, 1) != NULL;
+        CHECK(made == (round == 0) && member_served("default", "dnm.test.") == (round == 0));
+        if (round == 0) {
+            atomic_store(&zone_x(cat)->xfr_refreshed, true);
+            rebuild(none);
+            CHECK(!name_in_snapshot("default", "dncat.test.") && !name_in_snapshot("default", "dnm.test.") && zone_xr(cat)->catalog_member_count == 0);
+        }
+    }
+    rebuild(on);
+    CHECK(served("default", "dncat.test.") == cat && !atomic_load(&zone_x(cat)->xfr_refreshed));      /* (the stored copies of its members are kept until it has refreshed) */
+    char path[300];
+    snprintf(path, sizeof(path), "%s/dncat.zone", g_dir);
+    FILE *f = fopen(path, "w");
+    fputs("$ORIGIN fcat.test.\n$TTL 300\n@ IN SOA ns h 1 2 3 4 5\n@ IN NS ns\nns IN A 192.0.2.9\nversion IN TXT \"2\"\nuid1.zones IN PTR dn1.test.\n", f);
+    fclose(f);
+    char zs[400];
+    snprintf(zs, sizeof(zs), "database none; zone \"fcat.test\" { type master; file \"%s\"; catalog-zone yes; };", path);
+    server_config_t *cn = load_conf(DN_CONF, zs), *cd = load_conf(DN_CONF, zs + strlen("database none;"));
+    rebuild(cn);
+    CHECK(member_served("default", nm[0]));
+    zone_db_entry_t *m = served("default", nm[0]);
+    xfr_entry_hold(m);                                              /* (the test's own reference) */
+    rebuild(cd);
+    CHECK(served("default", nm[0]) == e[0]);
+    gc_snapshot_wait_idle();
+    const int refs = (int)atomic_load(&m->snapshot_refs);
+    if (refs != 1) printf("  the entry of the member that went is still referred to %d time(s)\n", refs - 1);
+    CHECK(refs == 1);
+    xfr_entry_release(m);
+    dbreg_reset();
+#undef DN_CONF
 }
 
 /* ---------------------------------------------------------------- 4. dbcfg */
@@ -3824,6 +3948,7 @@ int main(void) {
     test_incremental_delta();
     test_shadowing();
     test_own_zone_wins();
+    test_view_database_none();
     test_dbcfg();
     test_zcfg_cache();
     test_zcfg_cache_reload();

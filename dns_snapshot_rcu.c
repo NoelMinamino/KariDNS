@@ -823,7 +823,7 @@ bool attach_walk(bool (*fn)(zdir_elem_t *el, void *ud), void (*reset)(void *ud),
 /* the id of the view in the store; the answer is kept in the view of the snapshot (see view_snapshot_t.sid_state) */
 int zref_view_sid(const view_snapshot_t *view) {
   const dbdir_ops_t *ops = dbdir();
-  if (!ops || !view || !view->name) return -1;
+  if (!ops || !view || !view->name || view->db_none) return -1;
   _Atomic uint32_t *sp = (_Atomic uint32_t *)&view->sid_state;
   uint32_t st = atomic_load_explicit(sp, memory_order_relaxed);
   if (st != 0 && (st & 0xFFFFu) != 0xFFFFu) return (int)(st & 0xFFFFu) - 1;
@@ -3595,7 +3595,12 @@ typedef struct {
     uint64_t gen;
     bool hides;
 } cfg_look_t;
-/* does a zone of the configuration hide a DB zone of this name in this view? (D-PRIO: file, program, forward and
+static bool config_view_database_none(const server_config_t *cfg, const char *view) {
+    for (const view_config_t *v = cfg && view ? cfg->views : NULL; v; v = v->next)
+        if (v->name && strcasecmp(v->name, view) == 0) return v->database_none;
+    return false;
+}
+/* does the configuration hide a DB zone of this name in this view: the view takes none ("database none;"), or a zone of the configuration has the name? (D-PRIO: file, program, forward and
  * secondary zones all come from zone {} statements) */
 static cfg_look_t dbreg_config_look(const char *view, const char *name) {
     cfg_look_t l = { NULL, 0, false };
@@ -3604,7 +3609,7 @@ static cfg_look_t dbreg_config_look(const char *view, const char *name) {
     if (cfg) {
         l.cfg = cfg;
         l.gen = cfg->generation;
-        l.hides = find_zone_config_in_view(cfg, view, name) != NULL || config_view_names_in_view(cfg, view, name);
+        l.hides = config_view_database_none(cfg, view) || find_zone_config_in_view(cfg, view, name) != NULL || config_view_names_in_view(cfg, view, name);
     }
     release_config_snapshot(cfg);
     rcu_aux_read_unlock();
@@ -3620,15 +3625,10 @@ static cfg_look_t dbreg_config_look(const char *view, const char *name) {
 static bool dbreg_config_shadows(const char *view, const char *name) { return dbreg_config_look(view, name).hides; }
 
 /* "database none;": the view takes no zone of the database.  The store may still have the records of a time when it did: no loader says that they are gone. */
-static bool view_database_none(const char *view) {
-    bool none = false;
+bool view_database_none(const char *view) {
     rcu_aux_read_lock();
     server_config_t *cfg = acquire_config_snapshot();
-    for (const view_config_t *v = cfg && view ? cfg->views : NULL; v; v = v->next)
-        if (v->name && strcasecmp(v->name, view) == 0) {
-            none = v->database_none;
-            break;
-        }
+    const bool none = config_view_database_none(cfg, view);
     release_config_snapshot(cfg);
     rcu_aux_read_unlock();
     return none;
@@ -3645,10 +3645,17 @@ static bool dbreg_config_hides_locked(const cfg_look_t *l, const char *view, con
     if (!snap || !snap->built_cfg || !l->cfg || (snap->built_cfg == l->cfg && snap->built_gen == l->gen)) return l->hides;
     const view_snapshot_t *vs = snapshot_find_view(snap, view);
     if (!vs) return false;                                          /* (a view of the new configuration: it has no zones yet) */
+    if (vs->db_none) return true;
     const zdir_elem_t *el = vs->dir ? zdir_lookup(vs->dir, name) : NULL;
     if (el && (el->kind & (ZDIR_K_STATIC | ZDIR_K_SHARED))) return true;
     const size_t klen = zone_key_len(name);
     return zdir_ivdb_src(vs, calc_fnv1a_strn(name, klen), name, klen) != NULL;
+}
+
+/* why a zone that dbreg_config_hides_locked() says is hidden is (for the status of the zone); the lock is held */
+static uint8_t dbreg_config_hidden_by_locked(const char *view) {
+    const view_snapshot_t *vs = snapshot_find_view(atomic_load_explicit(&g_zone_db_active, memory_order_acquire), view);
+    return vs && vs->db_none ? DBREG_SH_VIEW : DBREG_SH_CONFIG;
 }
 
 /* Is the registry's element a zone that is, or can be, served: it has data, or its data is out of memory (taken out, or left out because of the
@@ -4017,7 +4024,7 @@ static uint64_t version_held_bytes(const zone_db_entry_t *e) {
  * cache_pinned_total() is the sum.
  * With the store, a primary that is in the heap directory (one that the store does not have, dbreg_commit_x()) is counted as one of the store is: the hard line has to leave room for the others beside it; one that is not
  * pinned is counted in g_heap_loose (cache_heap_evict_locked()).  Without the store the walk of the cache manager counts (g_cycle_pinned).  The lock is held. */
-static void pin_charge_view_locked(dbreg_zone_t *z, const zone_db_entry_t *e, bool gone) {
+static void pin_charge_view_locked(dbreg_zone_t *z, const zone_db_entry_t *e, bool gone) {    /* (the hidden zones: zdir_hide_keeps()) */
     if (!dbdir()) return;
     const bool heap = !(z->kind & ZDIR_K_STORED);
     if (heap && e && (e->source != ZONE_SRC_DB || e->is_secondary)) e = NULL;       /* (a secondary or catalog zone of the database is in memory for good: zone_bytes_db_sec()) */
@@ -4028,7 +4035,7 @@ static void pin_charge_view_locked(dbreg_zone_t *z, const zone_db_entry_t *e, bo
         cb = (cv && cv->counted ? cv->bytes : 0) + atomic_load_explicit(&e->fixed_charged, memory_order_relaxed);
         rcu_aux_read_unlock();
     }
-    const bool pinned = e && (gone || z->shadowed || (z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed));
+    const bool pinned = e && (gone || zdir_hide_keeps(z) || (z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed));
     if (pinned) cb += ixfr_history_bytes(e);      /* (its differences stay with it and are in the resident total: a small zone that changed has more of them than data) */
     const uint32_t np = pinned ? (cb > UINT32_MAX ? UINT32_MAX : (uint32_t)cb) : 0;
     g_stored_pinned = g_stored_pinned - z->pin_charge + np;
@@ -4594,7 +4601,8 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     }
     /* The attach table's room is made before anything is changed.  After the entry is stored in the element and the old one retired, a failure here would send the caller to free the entry that the element
      * (reachable through the registry and the attach table) holds: a use after free. */
-    if (!sh && !ops->attach_reserve(1)) {
+    const bool in_table = !sh || (!sh_cat && dbreg_config_hidden_by_locked(view) == DBREG_SH_VIEW);      /* (a zone that "database none;" hides is in the table too: no lookup of the view gets there, and memory-limit finds it) */
+    if (in_table && !ops->attach_reserve(1)) {
         syslog(LOG_ERR, "[Store] zone '%s' (view '%s'): no memory for the table of attached zones; the version is not registered (the zone keeps what it had)", name, view);
         if (fresh) store_elem_drop_locked(rv, z);
         goto out;
@@ -4624,7 +4632,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     memcpy(z->digest, digest, 32);
     z->last_result = DBREG_APPLIED;
     z->shadowed = sh;
-    z->shadow_by = sh_cfg ? DBREG_SH_CONFIG : sh_cat ? DBREG_SH_CATALOG : DBREG_SH_NONE;
+    z->shadow_by = sh_cfg ? dbreg_config_hidden_by_locked(view) : sh_cat ? DBREG_SH_CATALOG : DBREG_SH_NONE;
     if (created) {
         z->flags &= (uint16_t)~(ZDIR_F_EVICT_NEXT | ZDIR_F_XFRLOAD | ZDIR_F_BGLOAD);
         z->qseen = 0;
@@ -4638,7 +4646,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     }
     if (pin_keep) z->flags |= ZDIR_F_PIN;                    /* (zdir_elem_sync() makes the flags again, from the entry and its settings: the pin of the failed put is not among them) */
     pin_charge_set_locked(z, entry);
-    if (!sh) {
+    if (in_table) {
         if (!ops->attach_put(z)) syslog(LOG_ERR, "[Store] zone '%s' (view '%s'): the table of attached zones could not take the zone after it had made room (a bug)", name, view);       /* (room was made above: the entry is the element's now and must stay) */
     } else {
         ops->attach_remove(z);                                     /* hidden by a zone of karidns.conf or a catalog member: not reachable through the store */
@@ -4911,7 +4919,7 @@ retry_store:
     memcpy(z->digest, digest, 32);
     z->last_result = DBREG_APPLIED;
     z->shadowed = sh;
-    z->shadow_by = sh_cfg ? DBREG_SH_CONFIG : sh_cat ? DBREG_SH_CATALOG : DBREG_SH_NONE;
+    z->shadow_by = sh_cfg ? dbreg_config_hidden_by_locked(view) : sh_cat ? DBREG_SH_CATALOG : DBREG_SH_NONE;
     if (created) {                                                  /* new data in memory: the cache manager starts counting from here */
         z->flags &= (uint16_t)~(ZDIR_F_EVICT_NEXT | ZDIR_F_XFRLOAD | ZDIR_F_BGLOAD);
         z->qseen = 0;
@@ -5155,7 +5163,7 @@ int dbreg_commit_cold(const char *view, const char *name, int64_t source_id, uin
     memcpy(z->digest, digest, 32);
     z->last_result = DBREG_APPLIED;
     z->shadowed = sh;
-    z->shadow_by = sh_cfg ? DBREG_SH_CONFIG : sh_cat ? DBREG_SH_CATALOG : DBREG_SH_NONE;
+    z->shadow_by = sh_cfg ? dbreg_config_hidden_by_locked(view) : sh_cat ? DBREG_SH_CATALOG : DBREG_SH_NONE;
     /* a fetch of the zone is on its way (LOADING): the serial, the settings and the digest above are the newer truth, but the state is the fetch's -
      * putting ABSENT here made the next query ask the loader a second time, and a loader that sends summaries could double every fetch */
     if (atomic_load_explicit(&z->state, memory_order_relaxed) != ZDIR_ST_LOADING) {
@@ -5177,6 +5185,14 @@ static dbreg_zone_t *dbreg_catalog_hidden_zone_locked(const char *view, const ch
     dbreg_view_t *rv = dbreg_view_get(view, false);
     dbreg_zone_t *z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
     return z && dbreg_zone_known(z) && z->shadowed && z->shadow_by == DBREG_SH_CATALOG ? z : NULL;
+}
+
+/* ... (the lock is held, in the rebuild): the DB zone of this name that a catalog member hid, or that "database none;" hid while a member had the name, is served from this rebuild on: the member goes */
+static bool dbreg_takes_name_back_locked(const view_config_t *vc, const char *name) {
+    if (vc->database_none) return false;
+    dbreg_view_t *rv = dbreg_view_get(vc->name ? vc->name : "", false);
+    const dbreg_zone_t *z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
+    return z && dbreg_zone_known(z) && z->shadowed && (z->shadow_by == DBREG_SH_CATALOG || z->shadow_by == DBREG_SH_VIEW);
 }
 
 zone_db_entry_t *dbreg_lookup_entry(const char *view, const char *name) {
@@ -5307,17 +5323,15 @@ static void rec_busy_pause(void) {
 
 /* D17-1: does the database have a zone of this name in this view?  DBREG_OWN_READY: with a version to answer with (in memory, or stored, or read at the next query: cold), or a secondary, which makes its
  * first transfer only when it is shown; DBREG_OWN_KNOWN: without one (its body is not read yet, or was refused).  locked: the caller holds the registry lock, and nothing here sleeps (a cell of
- * the store that is being written: KNOWN, and the catalogs are looked at again).  What the store has of a view that says "database none;" does not count (a zone of the heap directory does: it is
- * served until the restart). */
+ * the store that is being written: KNOWN, and the catalogs are looked at again).  A view that says "database none;" has no zone of the database, whatever the registry and the store still have. */
 int dbreg_own_zone(const char *view, const char *name, bool locked) {
+    if (view_database_none(view)) return DBREG_OWN_NONE;
     if (!locked) pthread_mutex_lock(&g_zone_db_rebuild_lock);
     const dbreg_view_t *rv = dbreg_view_get(view, false);
     const dbreg_zone_t *z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
     int own = !z ? DBREG_OWN_NONE : zdir_entry(z) || (!(z->kind & ZDIR_K_STORED) && dbreg_zone_known(z)) ? DBREG_OWN_READY : DBREG_OWN_KNOWN;
-    const bool heap = z && !(z->kind & ZDIR_K_STORED) && dbreg_zone_known(z);
     if (!locked) pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     const dbdir_ops_t *ops = dbdir();
-    if (!heap && view_database_none(view)) return DBREG_OWN_NONE;
     if (own == DBREG_OWN_READY || !ops) return own;
     dbdir_rec_t r;                                                  /* (a zone of the store that is not in memory has no element) */
     const int gr = locked ? rec_get_locked(ops, view, name, &r) : ops->rec_get(view, name, &r) ? 1 : 0;
@@ -5881,11 +5895,11 @@ static uint64_t store_detach_locked(dbreg_view_t *rv, dbreg_zone_t *z);
 static uint64_t dbreg_evict_locked(dbreg_view_t *rv, dbreg_zone_t *z) {
     if (z->kind & ZDIR_K_STORED) return store_detach_locked(rv, z);          /* 0.7 S3: a zone of the store leaves memory: the record stays, the element goes (no snapshot is published) */
     zone_db_entry_t *e = zdir_entry(z);
-    if (!e || e->source != ZONE_SRC_DB || e->is_secondary || e->is_catalog_member || zone_xr(e)->catalog_member_count > 0 || z->shadowed ||
+    if (!e || e->source != ZONE_SRC_DB || e->is_secondary || e->is_catalog_member || zone_xr(e)->catalog_member_count > 0 || zdir_hide_keeps(z) ||
         (z->kind & (ZDIR_K_SHARED | ZDIR_K_STATIC | ZDIR_K_BORROWED)) || (z->flags & (ZDIR_F_PIN | ZDIR_F_DELETED | ZDIR_F_GARB | ZDIR_F_BUSY | ZDIR_F_NOTIFY_DEFER)) || (z->sig_hold & ZDIR_SIG_MEM) ||      /* (sig_hold: signer-wait keeps the version; NOTIFY_DEFER: the ring was full, the sweep has not queued its NOTIFY yet; the apex made from the image would lack the NS addresses of the loader) */
         atomic_load_explicit(&z->state, memory_order_relaxed) != ZDIR_ST_RESIDENT || e->evicted_bytes)
         return 0;
-    if (zdir_lookup(dbreg_active_dir_locked(rv->name), z->name) != z) return 0;
+    if (!z->shadowed && zdir_lookup(dbreg_active_dir_locked(rv->name), z->name) != z) return 0;      /* (one that "database none;" hides is in no index) */
     if (nrn_pending_locked(rv->name, z->name)) return 0;       /* its NOTIFY is queued: sent from the apex it has, not from one made out of the image */
     if (atomic_load_explicit(&e->active_axfr, memory_order_acquire) > 0 || atomic_load_explicit(&e->is_transferring, memory_order_acquire)) return 0;
     /* more than the registry's reference: a zone { in-view } of another view shares the entry (it would go on serving it), or an object of the entry
@@ -5975,7 +5989,7 @@ static uint64_t store_detach_locked(dbreg_view_t *rv, dbreg_zone_t *z) { return 
 static uint64_t store_detach_x_locked(dbreg_view_t *rv, dbreg_zone_t *z, bool force, bool unattached) {
     const dbdir_ops_t *ops = dbdir();
     zone_db_entry_t *e = zdir_entry(z);
-    if (!ops || !e || !store_zone_entry(e) || zone_xr(e)->catalog_member_count > 0 || z->shadowed || (z->flags & ((force ? 0 : ZDIR_F_PIN) | ZDIR_F_DELETED | ZDIR_F_GARB | ZDIR_F_BUSY | ZDIR_F_NOTIFY_DEFER)) || (!force && (z->sig_hold & ZDIR_SIG_MEM)) ||
+    if (!ops || !e || !store_zone_entry(e) || zone_xr(e)->catalog_member_count > 0 || zdir_hide_keeps(z) || (z->flags & ((force ? 0 : ZDIR_F_PIN) | ZDIR_F_DELETED | ZDIR_F_GARB | ZDIR_F_BUSY | ZDIR_F_NOTIFY_DEFER)) || (!force && (z->sig_hold & ZDIR_SIG_MEM)) ||
         atomic_load_explicit(&z->state, memory_order_relaxed) != ZDIR_ST_RESIDENT || e->evicted_bytes)
         return 0;
     if (unattached ? ops->attach_get(z->zid) == z : ops->attach_get(z->zid) != z) return 0;
@@ -6447,7 +6461,7 @@ static bool sample_eval_locked(dbreg_zone_t *z, uint32_t now32, cache_cand_t *c)
     z->qseen = q32;
     f = f > UINT32_MAX - dq ? UINT32_MAX : f + dq;
     atomic_store_explicit(&z->freq, f, memory_order_relaxed);
-    if (z->shadowed || (z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed)) return false;
+    if (zdir_hide_keeps(z) || (z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed)) return false;
     if ((z->flags & (ZDIR_F_XFRLOAD | ZDIR_F_BGLOAD)) && dq > 0) z->flags &= (uint16_t)~(ZDIR_F_EVICT_NEXT | ZDIR_F_XFRLOAD | ZDIR_F_BGLOAD);
     dbreg_view_t *rv = dbreg_view_get(zone_vname(e), false);
     if (!rv) return false;
@@ -6551,7 +6565,7 @@ static uint64_t cache_heap_evict_locked(uint64_t want, uint32_t now32, bool allo
                 visited++;
                 if (!z->loose) continue;
                 left--;
-                if (n < CACHE_HEAP_N && !z->shadowed && sample_eval_locked(z, now32, &cand[n])) n++;
+                if (n < CACHE_HEAP_N && !zdir_hide_keeps(z) && sample_eval_locked(z, now32, &cand[n])) n++;
             }
             visited += WALK_BUCKET(at_b);
             at_b++;
@@ -6676,7 +6690,7 @@ uint32_t dbreg_cache_round(void) {
             f = f > UINT32_MAX - dq ? UINT32_MAX : f + dq;
             atomic_store_explicit(&z->freq, f, memory_order_relaxed);
             if (e->is_secondary) continue;                /* (in memory for good, and counted: zone_bytes_db_sec()) */
-            if (z->shadowed || no_dir || (z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed)) {        /* (signer-wait holds it, or a zone that a dynamic UPDATE changed is never taken out until the database replaces it: it is as good as pinned; so is one that a zone of karidns.conf or a catalog member hides, and one of a view that the configuration has no more) */
+            if (zdir_hide_keeps(z) || no_dir || (z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed)) {        /* (signer-wait holds it, or a zone that a dynamic UPDATE changed is never taken out until the database replaces it: it is as good as pinned; so is one that a zone of karidns.conf or a catalog member hides, and one of a view that the configuration has no more) */
                 g_cycle_pinned += bytes + ixfr_history_bytes(e);
                 if (z->sig_hold & ZDIR_SIG_MEM) {
                     g_cycle_sig_n++;
@@ -6877,7 +6891,7 @@ uint32_t dbreg_cache_make_room(uint32_t nwant, uint32_t *relaxed_out) {
                 zone_db_entry_t *e = zdir_entry(z);
                 if (!e || e->source != ZONE_SRC_DB || e->evicted_bytes) continue;
                 uint64_t bytes = version_held_bytes(e);
-                if (bytes == 0 || e->is_secondary || z->shadowed || (z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed)) continue;
+                if (bytes == 0 || e->is_secondary || zdir_hide_keeps(z) || (z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed)) continue;
                 sumb += bytes;
                 nres++;
                 if (nc == s_room_cap) {
@@ -7296,7 +7310,7 @@ static void store_unhide_locked(dbreg_view_t *rv, dbreg_zone_t *z) {
 }
 
 /* The registry's elements of one view that the new configuration does not hide (beta design 4.5); the lock is held.
- * vc: the view of the new configuration.  *out: a malloc'ed array of the elements.  Updates the
+ * vc: the view of the new configuration; one that takes no zones of the database ("database none;") hides them all.  *out: a malloc'ed array of the elements.  Updates the
  * shadowed flags and logs the changes.  (size_t)-1: out of memory. */
 static size_t dbreg_collect_view_locked(const view_config_t *vc, zdir_elem_t ***out) {
     *out = NULL;
@@ -7311,16 +7325,23 @@ static size_t dbreg_collect_view_locked(const view_config_t *vc, zdir_elem_t ***
             next = z->next;                                              /* (round 3 review, L2: store_unhide_locked() below can retire z, and free it at once when no retire node can be made) */
             if (!dbreg_zone_known(z)) continue;
             burst_yield(&by);
-            const bool sh = view_cfg_has(vc, z->name);                  /* (D17-1: a catalog member does not hide it: the rebuild does not keep that member) */
-            if (sh && !z->shadowed)
+            const bool none = vc->database_none;                        /* (said once for the view: the rebuild) */
+            const bool sh = none || view_cfg_has(vc, z->name);          /* (D17-1: a catalog member does not hide it: the rebuild does not keep that member) */
+            const bool by_view = none || (z->shadowed && z->shadow_by == DBREG_SH_VIEW);
+            if (sh && !z->shadowed && !by_view)
                 syslog(LOG_WARNING, "[DB] zone %s from the DB is shadowed by the zone in karidns.conf (view '%s')", z->name, vc->name);
-            else if (!sh && z->shadowed)
+            else if (!sh && z->shadowed && !by_view)
                 syslog(LOG_NOTICE, "[DB] zone %s (view '%s') is served from the DB again: the %s is gone", z->name, vc->name,
                        z->shadow_by == DBREG_SH_CATALOG ? "catalog member" : "zone in karidns.conf");
             const bool unhide = !sh && z->shadowed, turned = sh != z->shadowed;
+            const uint8_t by = none ? DBREG_SH_VIEW : sh ? DBREG_SH_CONFIG : DBREG_SH_NONE, by_before = z->shadow_by;
             z->shadowed = sh;
-            if (turned) pin_charge_set_locked(z, zdir_entry(z));
-            z->shadow_by = sh ? DBREG_SH_CONFIG : DBREG_SH_NONE;
+            z->shadow_by = by;
+            if (turned || by != by_before) pin_charge_set_locked(z, zdir_entry(z));
+            if (!sh && turned && by_before == DBREG_SH_VIEW && zdir_entry(z) && zdir_entry(z)->is_secondary) {
+                zone_x_t *const zx = zone_x(zdir_entry(z));             /* (a catalog consumer is back without its members, which the tick makes: until its next refresh the GC keeps their copies, as after a start) */
+                if (zx) atomic_store_explicit(&zx->xfr_refreshed, false, memory_order_release);
+            }
             if (unhide && (z->kind & ZDIR_K_STORED) && zdir_entry(z)) {
                 store_unhide_locked(rv, z);                              /* (B1: z may be freed now; a zone of the store never enters the list) */
                 continue;
@@ -7371,6 +7392,7 @@ static zone_db_snapshot_t *snap_clone_locked(const zone_db_snapshot_t *old) {
         const view_snapshot_t *ov = &old->views[v];
         view_snapshot_t *vs = &ns->views[v];
         vs->name = strdup(ov->name ? ov->name : "");
+        vs->db_none = ov->db_none;
         ok = ok && vs->name != NULL && view_set_match_clients(vs, ov->match_clients, ov->match_clients_count, ov->match_aml);
         if (ov->dir) {
             zdir_ref(ov->dir);
@@ -7942,6 +7964,8 @@ int dbreg_find_info(const char *view, const char *name, dbreg_info_t *out, int m
             o->serial = r.serial;
             o->last_result = (r.flags & STORE_F_REJECTED_NEW) ? DBREG_REJECTED : DBREG_APPLIED;
             o->store_state = r.state == 2 /* STORE_STATE_STORED */ ? 1 : 2;
+            o->shadowed = dsnap->views[v].db_none;
+            o->shadow_by = o->shadowed ? DBREG_SH_VIEW : DBREG_SH_NONE;
             (void)dbreg_err_get_st(vn, name, r.zid, dbreg_err_stamp(&r), o->error, sizeof(o->error));
         }
         n++;
@@ -8318,7 +8342,7 @@ static bool g_rebuild_sets_changed = true;
  * the hash tables and the tick list of the old view are what the new view would be built to.  A reload at 1,000,000 DB
  * zones used to walk them four times (the registry, the ixfr depth, both hash tables, the glue): 2.3 s; this is 30 ms. */
 static bool view_reusable(const view_config_t *v, view_snapshot_t *old_view, zone_db_snapshot_t *old_snap) {
-    if (!old_view || !old_view->dir) return false;
+    if (!old_view || !old_view->dir || old_view->db_none != v->database_none) return false;
     size_t n = 0;
     for (zone_config_t *z = v->zones; z; z = z->next, n++) {
         zdir_elem_t *oe = z->domain ? zdir_find_exact(old_view, z->domain) : NULL;
@@ -8370,6 +8394,7 @@ static bool view_copy_from_old(view_snapshot_t *vs, const view_config_t *v, cons
                                bool depth_all) {
     vs->name = strdup(v->name ? v->name : "");
     if (!vs->name || !view_set_match_clients(vs, v->match_clients, v->match_clients_count, v->acl.match)) return false;
+    vs->db_none = v->database_none;
     zdir_ref(ov->dir);
     vs->dir = ov->dir;
     burst_yield_t by = BURST_YIELD_INIT;
@@ -8627,15 +8652,17 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
         
         if (old_snap && old_snap->views) {
             for (size_t v = 0; v < old_snap->view_count; v++) {
+                const bool db_none = config_view_database_none(active_config, old_snap->views[v].name);
                 zdir_iter_t it;
                 zdir_iter_init(&it, &old_snap->views[v]);
                 for (zdir_elem_t *el; (el = zdir_iter_next(&it));) {
                     zone_db_entry_t *entry = zdir_entry(el);
                     if (!entry || !view_owns_elem(el)) continue;
                     burst_yield(&by);
+                    const bool leaves = db_none && entry->source == ZONE_SRC_DB;      /* (a catalog consumer of the database that "database none;" hides from this rebuild on: its members go with it) */
                     if (zone_xr(entry)->catalog_member_count > 0) {
                         const zone_config_t *zcfg = zone_entry_config(active_config, entry);
-                        if (zcfg && zcfg->is_catalog) {
+                        if (zcfg && zcfg->is_catalog && !leaves) {
                             for (int k = 0; k < zone_xr(entry)->catalog_member_count; k++) {
                                 valid_members[valid_member_count++] = zone_xr(entry)->catalog_members[k];
                             }
@@ -8704,6 +8731,10 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
             /* 同じ名前の旧 view。ゾーンごとの照合はその view の索引と設定の索引で行う
              * (旧エントリを線形に探すと reload がゾーン数の 2 乗になる) */
             view_snapshot_t *old_view = (old_snap && v->name) ? snapshot_find_view(old_snap, v->name) : NULL;
+            vs->db_none = v->database_none;
+            if (old_view && old_view->db_none != vs->db_none)
+                syslog(LOG_NOTICE, vs->db_none ? "[DB] view '%s' takes no zones of the database now (database none): the ones it has are not served any more"
+                                               : "[DB] view '%s' takes zones of the database again: the ones it had are served", v->name);
 
             if (!(vs->dir = zdir_new())) {
                 { free(valid_members); free(vm_ht); free(vm_chain); }
@@ -8724,7 +8755,7 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
                 if (entry && view_owns_elem(oel) && entry->is_catalog_member &&
                     catalog_member_index(valid_members, valid_member_count, vm_ht, vm_chain, vm_hsize,
                                          entry->domain, zone_entry_catalog_uid(entry)) >= 0 &&
-                    !view_cfg_has(v, entry->domain) && !dbreg_catalog_hidden_zone_locked(v->name ? v->name : "", entry->domain)) {      /* (D17-1: the DB zone of the name takes its place, below) */
+                    !view_cfg_has(v, entry->domain) && !dbreg_takes_name_back_locked(v, entry->domain)) {      /* (D17-1: the DB zone of the name takes its place, below) */
                     if (!dplan_push(&member_els, &dynamic_count, &member_cap, oel)) {
                         member_oom = true;
                         break;
@@ -8812,7 +8843,8 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
                 burst_yield(&by);
                 zone_db_entry_t *dbe = zdir_entry(db_list[k]);
                 if (dbe) ixfr_history_set_depth(dbe, ixfr_history_effective(active_config, zone_entry_config(active_config, dbe)));     /* (a zone out of memory has no history) */
-                (void)zdir_insert(vs->dir, db_list[k]);      /* (a name that a zone { } or a member has is not in the list) */
+                zdir_elem_t *dup = zdir_insert(vs->dir, db_list[k]);      /* (none: a name that a zone { } has is not in the list, and no member was kept for one that is) */
+                if (dup && (dup->kind & ZDIR_K_OWNED)) zdir_elem_release(dup);
             }
             rcu_aux_read_unlock();
             free(db_list);
@@ -8829,6 +8861,13 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
             return NULL;
         }
         if (old_snap) new_snap->ixfr_history = old_snap->ixfr_history;
+        const view_snapshot_t *const hidden_in = catalog_entry_to_update->source == ZONE_SRC_DB ? snapshot_find_view(old_snap, catalog_view_name) : NULL;
+        if (hidden_in && hidden_in->db_none) {                            /* (a transfer of the consumer ended after the reconfiguration that hid it) */
+            free_catalog_member_ids(new_desired_members, new_desired_count);
+            free_zone_db_snapshot(new_snap);
+            pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+            return NULL;
+        }
         
         // Step A: the CoO intentions of this catalog (acting as $OLDCATZ) are made here and put in force with the rest of the change (cat_coo_apply()):
         // nothing is changed while the change can still fail
@@ -9232,6 +9271,8 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
         new_snap->built_cfg = active_config;
         new_snap->built_gen = active_config->generation;
     }
+    /* (counted before the publish too: the GC of the secondaries' copies that looks at the count before it deletes one must not miss a zone that is served already, gc_delete()) */
+    atomic_fetch_add_explicit(&g_zone_db_rebuild_gen, 1, memory_order_seq_cst);
     uint64_t retire_epoch = rcu_writer_publish(&g_zone_db_active, new_snap);
     if (active_config)
         for (size_t v = 0; v < g_dbreg_nviews; v++) pin_charge_heap_view_locked(&g_dbreg_views[v], dbreg_active_dir_locked(g_dbreg_views[v].name) == NULL);
