@@ -2298,9 +2298,68 @@ static int lifed6(void) {
   bool valid = false;
   uint64_t cur = 0;
   CHECK(store_get_cursor(st, (uint16_t)vid, &valid, &cur, h0, &l0) == 0 && valid && l0 >= 8);
+  uint8_t id[STORE_IDENT_MAX];
+  size_t il = 0;
+  (void)db_recon_cursor_get("v1", &cur, id, &il);                        /* (as for the CONFIG message, which comes before any pass) */
   db_recon_cursor_put("v1", 77, (const uint8_t *)"ident", 5);
   CHECK(store_get_cursor(st, (uint16_t)vid, &valid, &cur, h1, &l1) == 0 && valid && cur == 77 && l1 == 13);
   CHECK(memcmp(h0, h1, 8) == 0);
+  db_store_stop();
+  return g_failed;
+}
+/* lives D7 to D10: a view with a source of its own.  Such a line and "database none;" exclude each other, so the configuration does not say whose the stored zones are while that one is there */
+#define DV1_OWN "database-file \"/nonexistent/v1.db\";"
+static void to_own_source(bool cursor_ok) {
+  static server_config_t c2;
+  char conf[2048];
+  db_life_conf(conf, sizeof(conf), DV1_OWN, false);
+  CHECK(parse_named_conf(conf, &c2) == 0);
+  c2.generation = g_dcfg.generation + 1;
+  atomic_store_explicit(&g_config_db.active, &c2, memory_order_release);
+  rebuild_zone_db_from_config(&c2, false);
+  uint64_t cur = 0;
+  uint8_t id[STORE_IDENT_MAX];
+  size_t il = 0;
+  CHECK(db_recon_cursor_get("v1", &cur, id, &il) == cursor_ok);           /* (the CONFIG message) */
+  db_recon_cursor_put("v1", 78, (const uint8_t *)"ident", 5);             /* (the pass that it makes is over) */
+}
+static int lifed7(void) {
+  printf("[life D7: the view gets a source of its own by a reconfiguration]\n");
+  rcu_aux_thread_pin();
+  g_dv1 = "";
+  if (db_life_start(false) != 0) return 1;
+  xfr_store_wait_start(5000);
+  CHECK(dent("v1", "s1.test.", 5000) != NULL);
+  to_own_source(false);
+  db_store_stop();
+  return g_failed;
+}
+static int lifed8(void) {
+  printf("[life D8: a start with \"database none;\" in its place]\n");
+  rcu_aux_thread_pin();
+  g_dv1 = "database none;";
+  if (db_life_start(false) != 0) return 1;
+  xfr_store_wait_start(5000);
+  db_store_stop();
+  return g_failed;
+}
+static int lifed9(void) {
+  printf("[life D9: the same, and the source is back by a reconfiguration]\n");
+  rcu_aux_thread_pin();
+  g_dv1 = "database none;";
+  if (db_life_start(false) != 0) return 1;
+  xfr_store_wait_start(5000);
+  to_own_source(true);
+  db_store_stop();
+  return g_failed;
+}
+static int lifed10(void) {
+  printf("[life D10: a start with the source: the zones are there]\n");
+  rcu_aux_thread_pin();
+  g_dv1 = DV1_OWN;
+  if (db_life_start(false) != 0) return 1;
+  zone_db_entry_t *e = dent("v1", "s1.test.", 5000);
+  CHECK(e != NULL && served_serial(e) != 0);
   db_store_stop();
   return g_failed;
 }
@@ -2383,6 +2442,12 @@ int main(void) {
   run_child(lifed4);
   run_child(lifed6);
   run_child(lifed5);
+  run_child(lifed7);
+  run_child(lifed10);
+  run_child(lifed8);
+  run_child(lifed10);
+  run_child(lifed9);
+  run_child(lifed10);
   char cmd[600];
   snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
   if (system(cmd) != 0) printf("  (could not remove %s)\n", g_dir);

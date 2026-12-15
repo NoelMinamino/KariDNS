@@ -207,10 +207,12 @@ EOC
         $KS zonestatus plain.test d 2>&1 | grep -q 'database none' && pass "... zonestatus says why" || fail "zonestatus plain.test: $($KS zonestatus plain.test d 2>&1 | head -2)"
         # the line goes by a reconfig of the run that started with it; the next start must not take the records for those of another database
         cp "$T/s.conf.db" "$T/s.conf"
+        B0=$(grep -c "\[DB\] batch [0-9]* complete" "$T/s.log")
         $KS reconfig > /dev/null 2>&1
         is "the line goes by a reconfig after such a start: the database zone" d_ans www.m1.test 192.0.2.91
         is "... and the one in no catalog" d_ans www.plain.test 192.0.2.93
-        sleep 3                     # (the loader's pass ends, and the cursor is written)
+        kari_wait_log "$T/s.log" "\[DB\] batch [0-9]* complete" 20 $((B0 + 1)) || fail "no pass of the loader after the reconfig"
+        sleep 2                     # (the cursor is written at the end of the pass)
     fi
     stop_srv "$SRV"
     cp "$T/s.conf.db" "$T/s.conf"
