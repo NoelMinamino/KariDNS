@@ -1548,6 +1548,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **Zones of the database got no answer while a `reconfig` read the file of a new zone** (#467): the server read the files of zones that are new in the configuration (or changed their type) with the lock of the
   zone tables held. With a big file this took seconds (about 3 s for 1.5 million records), in which zones that were not in memory were not read (`store-mode copy`, or no store) and changes of the database were
   not taken in. The files are read before the lock is taken now; the `reconfig` takes as long as before.
+- **After a `reconfig` that changed the order of the views or the database of a view, clients could get the data of another view** (#467), when the loader was reading from the database at that moment;
+  when views were removed, the loader could start again and again, and zones that were not in memory got no answer.
 - **Dynamic Update: a SOA in the message changed one of several SOA records** (#465): in a zone with a SOA for each group of clients (locations, tags) the other SOA records kept the old serial, so
   some secondaries did not see the change. Every SOA record of the zone gets the new serial now, as with an UPDATE without a SOA.
 - **Dynamic Update: a CNAME, DNAME, SOA or WKS could replace the record of one group of clients** (#465): in a zone with tagged records (`$LOCATION`, `$ECS-SUBNET`, tinydns locations) the first record of
