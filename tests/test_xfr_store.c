@@ -1431,6 +1431,130 @@ static int life11(void) {
   return g_failed;
 }
 
+/* life 12: the set of zones changes while the GC walks the copies (the look at the rebuilds before the walk is over): the zones that are back keep their copies, those of zones that stay away go later */
+static _Atomic int g_gc_hold, g_gc_held, g_gc_go;
+static void gc_hold_hook(const char *key) {                               /* the first delete waits until the test has changed the zones */
+  (void)key;
+  if (!atomic_exchange(&g_gc_hold, 0)) return;
+  atomic_store(&g_gc_held, 1);
+  for (int i = 0; i < 2000 && !atomic_load(&g_gc_go); i++) usleep(10000);
+}
+static void gc_hold_arm(void) {
+  atomic_store(&g_gc_held, 0);
+  atomic_store(&g_gc_go, 0);
+  atomic_store(&g_gc_hold, 1);
+}
+static void gc_hold_wait(void) {
+  for (int i = 0; i < 1000 && !atomic_load(&g_gc_held); i++) usleep(10000);
+  CHECK(atomic_load(&g_gc_held));
+}
+/* a thread that ends the refresh of the new entry, while the old one is between its look and its write */
+static _Atomic bool g_new_done;
+static void *new_entry_ends(void *arg) {
+  rcu_aux_thread_pin();
+  const xfr_store_ops_t *o = atomic_load(&g_xfr_ops);                      /* (not refresh_end(): its CHECK counts for the main thread) */
+  if (o) o->after_refresh(arg, XFR_OUT_TRANSFERRED, time(NULL));
+  atomic_store(&g_new_done, true);
+  rcu_aux_thread_unpin();
+  return NULL;
+}
+static _Thread_local bool t_replace_in_put;
+static pthread_t g_new_thr;
+static bool g_new_started;
+static int replace_in_put(const char *op, uint32_t zid) {
+  (void)zid;
+  if (!t_replace_in_put || strcmp(op, "put") != 0) return 0;
+  t_replace_in_put = false;
+  reconf10(false, true);
+  reconf10(true, true);
+  zone_db_entry_t *e = ent("n.test.");
+  if (!e) return 0;
+  install(e, 12, XFR_ORIGIN_XFR, time(NULL), 0);
+  g_new_started = pthread_create(&g_new_thr, NULL, new_entry_ends, e) == 0;
+  for (int i = 0; i < 50 && !atomic_load(&g_new_done); i++) usleep(10000);  /* (it writes its copy now, or waits for this write to end) */
+  return 0;
+}
+static int life12(void) {
+  printf("[life 12: zones come back while the GC deletes; an entry is replaced between the look and the write of its copy]\n");
+  rcu_aux_thread_pin();
+  store_test_write_fault = replace_in_put;
+  if (life10_start(true, true) != 0) return 1;
+  const time_t now = time(NULL);
+  store_zone_t z;
+  zone_db_entry_t *n = ent("n.test."), *c = ent("cat.test.");
+  CHECK(n && c);
+  if (!n || !c) return 1;
+  install(n, 12, XFR_ORIGIN_XFR, now, 0);
+  refresh_end(n, XFR_OUT_TRANSFERRED, now);
+  install(c, 13, XFR_ORIGIN_XFR, now, 0);
+  refresh_end(c, XFR_OUT_TRANSFERRED, now);
+  CHECK(rec("n.test.", XFR_K_CONFIG, &z) && rec("cat.test.", XFR_K_CATALOG, &z));
+  /* both leave; the first delete finds them back */
+  gc_hold_arm();
+  atomic_store(&xfr_store_test_gc_hook, gc_hold_hook);
+  reconf10(false, false);
+  gc_hold_wait();
+  reconf10(true, true);
+  atomic_store(&g_gc_go, 1);
+  wait_pass();
+  n = ent("n.test.");
+  c = ent("cat.test.");
+  bool kn = rec("n.test.", XFR_K_CONFIG, &z), kc = rec("cat.test.", XFR_K_CATALOG, &z);
+  printf("  back during the walk: the copy of n.test. %s, of cat.test. %s; served %u, %u\n", kn ? "is kept" : "was DELETED", kc ? "is kept" : "was DELETED",
+         n ? (unsigned)atomic_load(&n->serial) : 0, c ? (unsigned)atomic_load(&c->serial) : 0);
+  CHECK(kn && kc);
+  CHECK(n && atomic_load(&n->serial) == 12);
+  CHECK(c && atomic_load(&c->serial) == 13);
+  /* the members of a catalog that has refreshed (their copies are judged after the walk) */
+  const char *mn[2] = { "m1.test.", "m2.test." }, *u[2] = { "u1", "u2" };
+  zone_x_t *cx = c ? zone_x_need(c) : NULL;
+  if (cx) atomic_store(&cx->xfr_refreshed, true);
+  catalog_members(mn, u, 2);
+  wait_pass();
+  for (int i = 0; i < 2; i++) {
+    zone_db_entry_t *m = ent(mn[i]);
+    CHECK(m != NULL);
+    if (m) { install(m, 5, XFR_ORIGIN_XFR, now, 0); refresh_end(m, XFR_OUT_TRANSFERRED, now); }
+    CHECK(rec(mn[i], XFR_K_MEMBER, &z));
+  }
+  gc_hold_arm();
+  catalog_members(mn, u, 0);
+  gc_hold_wait();
+  catalog_members(mn, u, 2);
+  atomic_store(&g_gc_go, 1);
+  wait_pass();
+  kn = rec(mn[0], XFR_K_MEMBER, &z);
+  kc = rec(mn[1], XFR_K_MEMBER, &z);
+  printf("  members back during the walk: the copy of m1.test. %s, of m2.test. %s\n", kn ? "is kept" : "was DELETED", kc ? "is kept" : "was DELETED");
+  CHECK(kn && kc);
+  /* they leave for good: the copies go, also after a pass that gave up */
+  catalog_members(mn, u, 0);
+  bool gone = false;
+  for (int i = 0; i < 500 && !(gone = !rec(mn[0], XFR_K_MEMBER, &z) && !rec(mn[1], XFR_K_MEMBER, &z)); i++) usleep(10000);
+  CHECK(gone);
+  atomic_store(&xfr_store_test_gc_hook, NULL);
+  /* n.test is replaced while the end of its transfer (serial 10) is between its look and its write; the new entry has serial 12: its copy is the one that stays */
+  zone_db_snapshot_t *hold = acquire_retained_zone_snapshot();
+  zone_db_entry_t *on = hold ? snapshot_get_zone_in_view(hold, "v1", "n.test.") : NULL;
+  CHECK(on != NULL);
+  if (!on) return 1;
+  install(on, 10, XFR_ORIGIN_XFR, now, 0);
+  t_replace_in_put = true;
+  refresh_end(on, XFR_OUT_TRANSFERRED, now);
+  CHECK(!t_replace_in_put && g_new_started);
+  if (g_new_started) pthread_join(g_new_thr, NULL);
+  wait_pass();
+  const bool have = rec("n.test.", XFR_K_CONFIG, &z);
+  printf("  the entry was replaced during the write: the copy has serial %u\n", have ? (unsigned)z.serial : 0);
+  CHECK(have && z.serial == 12);
+  release_zone_snapshot(hold);
+  store_check_report_t cr;
+  CHECK_EQ(store_check(db_store_handle(), &cr), 0);
+  CHECK_EQ(cr.errors, 0);
+  db_store_stop();
+  return g_failed;
+}
+
 /* ---- P4 (R1, D5): the settings the primaries sent are kept in settings.dat with the copies ----
  * life R1: r.test and r2.test get one text (written once), r3.test another one past the cap (not kept: XFR_SF_RX_LOST, xfr.rx_capped); an up-to-date refresh keeps the id; zonestatus; an image
  * over 2 GiB is not stored (a fake length).  Between the lives the test makes r2's state name an id settings.dat does not have, and appends hostile records of the kind (no text, a text the
@@ -2182,6 +2306,8 @@ int main(void) {
   run_child(life10);
   snprintf(g_store, sizeof(g_store), "zone-store \"%s/store11\";", g_dir);
   run_child(life11);
+  snprintf(g_store, sizeof(g_store), "zone-store \"%s/store12\";", g_dir);
+  run_child(life12);
   snprintf(g_store, sizeof(g_store), "zone-store \"%s/storer\";", g_dir);
   snprintf(g_sdir, sizeof(g_sdir), "%s/storer", g_dir);
   run_child(lifer1);
