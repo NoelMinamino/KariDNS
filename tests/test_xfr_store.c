@@ -1354,6 +1354,22 @@ static int life10(void) {
   return g_failed;
 }
 
+static _Atomic int g_gc_hold, g_gc_held, g_gc_go;
+static void gc_hold_hook(const char *key) {                               /* the first delete waits until the test has changed the zones */
+  (void)key;
+  if (!atomic_exchange(&g_gc_hold, 0)) return;
+  atomic_store(&g_gc_held, 1);
+  for (int i = 0; i < 2000 && !atomic_load(&g_gc_go); i++) usleep(10000);
+}
+static void gc_hold_arm(void) {
+  atomic_store(&g_gc_held, 0);
+  atomic_store(&g_gc_go, 0);
+  atomic_store(&g_gc_hold, 1);
+}
+static void gc_hold_wait(void) {
+  for (int i = 0; i < 1000 && !atomic_load(&g_gc_held); i++) usleep(10000);
+  CHECK(atomic_load(&g_gc_held));
+}
 /* life 11: n.test leaves the configuration while its copy is written (after the look at the entry, before the store writes) */
 static _Thread_local bool t_leave_in_put;
 static int leave_in_put(const char *op, uint32_t zid) {
@@ -1361,7 +1377,7 @@ static int leave_in_put(const char *op, uint32_t zid) {
   if (!t_leave_in_put || strcmp(op, "put") != 0) return 0;
   t_leave_in_put = false;
   reconf10(false, false);
-  xfr_store_wait_start(5000);                                              /* (the GC of the pass that this asks for finds no copy yet) */
+  gc_hold_wait();                                                          /* (the GC of the pass that this asks for is at the copies too: whoever comes first deletes this one, so it waits for the refresh) */
   return 0;
 }
 /* the end of the refresh of `old`, an entry whose zone has another entry (serial 12, its copy stored) by now: the copy stays as that entry wrote it, whatever the refresh ended with */
@@ -1418,6 +1434,8 @@ static int life11(void) {
   CHECK(n != NULL);
   if (!n) return 1;
   const xfr_store_counters_t c0 = ctr();
+  gc_hold_arm();
+  atomic_store(&xfr_store_test_gc_hook, gc_hold_hook);
   t_leave_in_put = true;
   refresh_end(n, XFR_OUT_TRANSFERRED, time(NULL));
   const xfr_store_counters_t c1 = ctr();
@@ -1426,28 +1444,16 @@ static int life11(void) {
   CHECK_EQ(c1.puts, c0.puts + 1);
   CHECK_EQ(c1.orphans_deleted, c0.orphans_deleted + 1);
   CHECK(!rec("n.test.", XFR_K_CONFIG, &z));
+  atomic_store(&g_gc_go, 1);
+  wait_pass();
+  atomic_store(&xfr_store_test_gc_hook, NULL);
+  CHECK(!rec("n.test.", XFR_K_CONFIG, &z));
   release_zone_snapshot(hold3);
   db_store_stop();
   return g_failed;
 }
 
 /* life 12: the set of zones changes while the GC walks the copies (the look at the rebuilds before the walk is over): the zones that are back keep their copies, those of zones that stay away go later */
-static _Atomic int g_gc_hold, g_gc_held, g_gc_go;
-static void gc_hold_hook(const char *key) {                               /* the first delete waits until the test has changed the zones */
-  (void)key;
-  if (!atomic_exchange(&g_gc_hold, 0)) return;
-  atomic_store(&g_gc_held, 1);
-  for (int i = 0; i < 2000 && !atomic_load(&g_gc_go); i++) usleep(10000);
-}
-static void gc_hold_arm(void) {
-  atomic_store(&g_gc_held, 0);
-  atomic_store(&g_gc_go, 0);
-  atomic_store(&g_gc_hold, 1);
-}
-static void gc_hold_wait(void) {
-  for (int i = 0; i < 1000 && !atomic_load(&g_gc_held); i++) usleep(10000);
-  CHECK(atomic_load(&g_gc_held));
-}
 /* a thread that ends the refresh of the new entry, while the old one is between its look and its write */
 static _Atomic bool g_new_done;
 static void *new_entry_ends(void *arg) {
