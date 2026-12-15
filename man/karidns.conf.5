@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-14" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-16" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -4644,7 +4644,11 @@ out of memory when its change came has no signed version here: the next query
 reads it as it is, and that is said (the WARNING, the counter). A plain
 \fBkaridns\-zone import\fR into such a zone replaces the data and keeps its
 DNSSEC records and the signer's metadata (\fBkaridns\-zone(8)\fR); the loader
-then holds the new data back until the signer has signed it.
+then holds the new data back until the signer has signed it. When a view gets
+another database by a \fBreconfig\fR and that database says that a zone waits
+for the signer, the zone is served from the database before until the signer has
+signed it there. Without a signer on the new database that does not end by
+itself: \fBkarictl reload\fR reads the zones as they are.
 .IP \(bu 2
 PostgreSQL does not poll: see "PostgreSQL" below (\fBLISTEN\fR);
 \fBpoll\-interval\fR is then only the interval of a liveness check and of the
