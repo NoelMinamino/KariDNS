@@ -917,6 +917,8 @@ struct zdir_elem {
 typedef zdir_elem_t dbreg_zone_t;
 enum { DBREG_APPLIED = 0, DBREG_REJECTED = 1 };
 enum { DBREG_SH_NONE = 0, DBREG_SH_CONFIG = 1, DBREG_SH_CATALOG = 2, DBREG_SH_VIEW = 3 /* "database none;" */ };
+/* a hidden zone stays in memory (it is one name that another zone has); not one that "database none;" hides with all the others of its view: memory-limit takes those out as any other */
+static inline bool zdir_hide_keeps(const dbreg_zone_t *z) { return z->shadowed && z->shadow_by != DBREG_SH_VIEW; }
 
 /* the open-addressing index of a directory: a power-of-two array of element pointers, NULL = empty, ZDIR_TOMB = removed */
 struct zdir_tab {
@@ -1621,6 +1623,7 @@ void dbreg_busy_clear(const char *view, const char *name);
  * removed, 0: not registered or registered with another source id (nothing done), -1: the store could not delete the zone's record (the zone stays). */
 int dbreg_delete(const char *view, const char *name, int64_t source_id);
 enum { DBREG_OWN_NONE = 0, DBREG_OWN_KNOWN, DBREG_OWN_READY };
+bool view_database_none(const char *view);      /* the view of the configuration in force says "database none;" */
 int dbreg_own_zone(const char *view, const char *name, bool locked);     /* D17-1: does the database have a zone of this name, and can it answer (dns_snapshot_rcu.c) */
 /* Publish the queued additions and removals (beta design 4.4, D1a): the directory of each view is changed in place, element by
  * element (no copy of the index unless it has to grow), and a new snapshot that shares the directories is published; what left

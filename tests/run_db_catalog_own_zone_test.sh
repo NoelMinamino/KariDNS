@@ -203,6 +203,9 @@ EOC
     sleep 3
     [ "$(d_ans www.m1.test)" = 192.0.2.41 ] && pass "... and 3 s later" || fail "m1.test 3 s later: $(d_ans www.m1.test)"
     refused "... and the zone in no catalog" plain.test
+    if [ "$2" = store ]; then       # (out of memory: what the store has of it)
+        $KS zonestatus plain.test d 2>&1 | grep -q 'database none' && pass "... zonestatus says why" || fail "zonestatus plain.test: $($KS zonestatus plain.test d 2>&1 | head -2)"
+    fi
     stop_srv "$SRV"
     cp "$T/s.conf.db" "$T/s.conf"
     start_s
@@ -214,6 +217,8 @@ EOC
     $KS reconfig > /dev/null 2>&1
     is "database none by a reconfig: the member" d_ans www.m1.test 192.0.2.41
     refused "... and the zone in no catalog" plain.test
+    $KS zonestatus plain.test d 2>&1 | grep -q 'database none' && pass "... zonestatus says why" || fail "zonestatus plain.test: $($KS zonestatus plain.test d 2>&1 | head -2)"
+    $KS notify plain.test d 2>&1 | grep -q '^ERROR.*database none' && pass "... and notify refuses" || fail "notify plain.test: $($KS notify plain.test d 2>&1 | head -1)"
     cp "$T/s.conf.db" "$T/s.conf"
     $KS reconfig > /dev/null 2>&1
     is "the database again by a reconfig: the database zone" d_ans www.m1.test 192.0.2.91

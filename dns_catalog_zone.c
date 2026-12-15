@@ -197,6 +197,7 @@ void catalog_recheck_tick(void) {
 
 void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_config_t *catalog_cfg, const char *view_name) {
     if (!catalog_entry || !catalog_cfg) return;
+    if (catalog_entry->source == ZONE_SRC_DB && view_database_none(view_name)) return;      /* (a consumer of the database that is not served any more: a transfer of it ended) */
 
     /* 制御スレッドと受信転送スレッドから呼ばれる。arena の走査中に UPDATE などの
      * writer がこの arena を standby として再利用しないよう、読み取り区間に入れる。

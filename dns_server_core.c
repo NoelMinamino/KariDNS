@@ -7201,8 +7201,9 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
       if (nheld) xfr_entry_release(e);
       (void)ctl_send_all(cfd, "OK\n", 3);
     } else if (zi->shadowed) {
-      static const char msg[] = "ERROR zone is not served from the database (hidden by another zone of the same name)\n";
-      (void)ctl_send_all(cfd, msg, sizeof(msg) - 1);
+      const char *msg = zi->shadow_by == DBREG_SH_VIEW ? "ERROR zone is not served from the database (the view says \"database none;\")\n"
+                                                       : "ERROR zone is not served from the database (hidden by another zone of the same name)\n";
+      (void)ctl_send_all(cfd, msg, strlen(msg));
     } else if (zi->store_state) {
       /* a zone of the zone store that is not in memory: it is asked for in the background and its NOTIFY is sent when it is there (the wait table of the control thread, as for a NOTIFY whose zone was detached) */
       syslog(LOG_NOTICE, "[Control] Received notify command for zone: %s (database zone, view %s, not in memory: it is attached first)", zone, zi->view);

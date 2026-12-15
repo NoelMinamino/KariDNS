@@ -940,7 +940,18 @@ static void test_view_database_none(void) {
         CHECK(snapshot_find_view(s, "default")->db_none && !snapshot_find_view(s, "v1")->db_none);
         release_zone_snapshot(s);
     }
+    /* memory-limit may take a zone that the view hides out of memory */
+    for (int w = 0; w < 500 && dbreg_lookup_entry("default", nm[1]); w++) {
+        (void)dbreg_test_evict("default", nm[1]);
+        zone_retire_process(true);
+        usleep(1000);
+    }
+    CHECK(dbreg_lookup_entry("default", nm[1]) == NULL);
+    (void)snapshot_apply_db_delta();
+    CHECK(!name_in_snapshot("default", nm[1]));
+    e[1] = NULL;                                                    /* (shown again without its data: it is read at the next query) */
     rebuild(on2);
+
     for (int i = 0; i < 3; i++) {
         CHECK(served("default", nm[i]) == e[i] && dbreg_own_zone("default", nm[i], false) == DBREG_OWN_READY);
         CHECK(dbreg_find_info("default", nm[i], info, 1) == 1 && !info[0].shadowed && info[0].shadow_by == DBREG_SH_NONE);
@@ -948,6 +959,46 @@ static void test_view_database_none(void) {
     CHECK(served("default", "dnlate.test.") == late);
     (void)tick_list("default", e[2], &in_tick);
     CHECK(in_tick);
+
+    /* a catalog consumer of the database: its members go with it, and no transfer that ends late makes them again; the name of one that a DB zone had takes its place back, and the member's entry is let go */
+    zone_db_entry_t *cat = new_secondary_entry("default", "dncat.test.", NULL, 2);
+    const zone_config_t *cc = zone_entry_config(NULL, cat);
+    CHECK(dbreg_commit("default", "dncat.test.", cat, true, 75, 0, dg, &sh) == 0 && !sh);
+    (void)snapshot_apply_db_delta();
+    for (int round = 0; round < 2; round++) {
+        catalog_member_id_t *one = calloc(1, sizeof(*one));
+        CHECK(one != NULL);
+        snprintf(one[0].unique_id, sizeof(one[0].unique_id), "u1");
+        snprintf(one[0].domain, sizeof(one[0].domain), "dnm.test.");
+        const bool made = rebuild_zone_db_snapshot(NULL, "default", cat, cc, one, 1) != NULL;
+        CHECK(made == (round == 0) && member_served("default", "dnm.test.") == (round == 0));
+        if (round == 0) {
+            atomic_store(&zone_x(cat)->xfr_refreshed, true);
+            rebuild(none);
+            CHECK(!name_in_snapshot("default", "dncat.test.") && !name_in_snapshot("default", "dnm.test.") && zone_xr(cat)->catalog_member_count == 0);
+        }
+    }
+    rebuild(on);
+    CHECK(served("default", "dncat.test.") == cat && !atomic_load(&zone_x(cat)->xfr_refreshed));      /* (the stored copies of its members are kept until it has refreshed) */
+    char path[300];
+    snprintf(path, sizeof(path), "%s/dncat.zone", g_dir);
+    FILE *f = fopen(path, "w");
+    fputs("$ORIGIN fcat.test.\n$TTL 300\n@ IN SOA ns h 1 2 3 4 5\n@ IN NS ns\nns IN A 192.0.2.9\nversion IN TXT \"2\"\nuid1.zones IN PTR dn1.test.\n", f);
+    fclose(f);
+    char zs[400];
+    snprintf(zs, sizeof(zs), "database none; zone \"fcat.test\" { type master; file \"%s\"; catalog-zone yes; };", path);
+    server_config_t *cn = load_conf(DN_CONF, zs), *cd = load_conf(DN_CONF, zs + strlen("database none;"));
+    rebuild(cn);
+    CHECK(member_served("default", nm[0]));
+    zone_db_entry_t *m = served("default", nm[0]);
+    xfr_entry_hold(m);                                              /* (the test's own reference) */
+    rebuild(cd);
+    CHECK(served("default", nm[0]) == e[0]);
+    gc_snapshot_wait_idle();
+    const int refs = (int)atomic_load(&m->snapshot_refs);
+    if (refs != 1) printf("  the entry of the member that went is still referred to %d time(s)\n", refs - 1);
+    CHECK(refs == 1);
+    xfr_entry_release(m);
     dbreg_reset();
 #undef DN_CONF
 }

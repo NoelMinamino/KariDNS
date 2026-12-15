@@ -1007,6 +1007,10 @@ att_restart:;
                 zone_version_t *ver = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
                 const zone_image_t *img = ver ? ver->image : NULL;
                 if (!img || !(img->flags & ZONE_IMAGE_F_ALIAS)) continue;
+                if (att) {                                /* (the table also has the zones of a view that says "database none;" since a reconfiguration: they are not served) */
+                    const view_snapshot_t *avs = snapshot_find_view(snap, zone_vname(e));
+                    if (avs && avs->db_none) continue;
+                }
                 const zone_config_t *zc = zone_entry_config(cfg, e);
                 alias_rset_t rs;
                 if (alias_resolvers_fill(cfg, zc, e->source == ZONE_SRC_DB, &rs) == 0) continue;

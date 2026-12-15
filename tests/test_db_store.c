@@ -12382,21 +12382,19 @@ static void ku_cases(void) {
 static void kc_cases(void) {
     store_zone_t z;
     if (kc_case("copy-looks", "the first version of a primary is stored: a copy of an earlier life as a secondary is looked for only when the store has a copy of a zone at all (the first case: it has none)")) {
-        uint64_t n0 = 0, n1 = 1;
         char zn[64];
-        for (int i = 0; i < 30 && n0 != n1; i++) {                       /* (until the restore thread has gone through the store once) */
-            if (i > 0) usleep(100000);
-            snprintf(zn, sizeof(zn), "cl%d.test.", i);
-            n0 = atomic_load(&xfr_store_test_stored_looks);
-            (void)kc_new(zn, 1);
-            n1 = atomic_load(&xfr_store_test_stored_looks);
-        }
+        xfr_store_wait_start(20000);                                     /* (until the restore thread has gone through the store once, a copy is looked for) */
+        const uint64_t n0 = atomic_load(&xfr_store_test_stored_looks);
+        (void)kc_new("cl0.test.", 1);
+        (void)kc_new("cl1.test.", 1);                                    /* (the look comes after the write that kc_new() waits for) */
+        const uint64_t n1 = atomic_load(&xfr_store_test_stored_looks);
         CHECK_MSG(n0 == n1, "a store without any copy is looked at for one at every new primary: %" PRIu64 " looks", n1);
         const int64_t s = kc_new("clsec.test.", 1);
         CHECK_MSG(atomic_load(&xfr_store_test_stored_looks) == n1, "looked for a copy again in a store without any");
         CHECK(kc_become("clsec.test.", s));
         kc_transfer("clsec.test.", 3);                                   /* (its copy is in the store) */
         (void)kc_new("cllast.test.", 1);
+        for (int i = 0; i < 1000 && atomic_load(&xfr_store_test_stored_looks) == n1; i++) usleep(10000);
         CHECK_MSG(atomic_load(&xfr_store_test_stored_looks) == n1 + 1, "the store has a copy: %" PRIu64 " look(s) for the next primary (want 1)", atomic_load(&xfr_store_test_stored_looks) - n1);
         for (int i = 0; i < g_nkz;) {                                    /* (the table of the test's database has few places) */
             if (strncmp(g_kz[i].name, "cl", 2) != 0) { i++; continue; }

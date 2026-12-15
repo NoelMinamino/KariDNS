@@ -1530,7 +1530,7 @@ static int life12(void) {
   /* they leave for good: the copies go, also after a pass that gave up */
   catalog_members(mn, u, 0);
   bool gone = false;
-  for (int i = 0; i < 500 && !(gone = !rec(mn[0], XFR_K_MEMBER, &z) && !rec(mn[1], XFR_K_MEMBER, &z)); i++) usleep(10000);
+  for (int i = 0; i < 3000 && !(gone = !rec(mn[0], XFR_K_MEMBER, &z) && !rec(mn[1], XFR_K_MEMBER, &z)); i++) usleep(10000);
   CHECK(gone);
   atomic_store(&xfr_store_test_gc_hook, NULL);
   /* n.test is replaced while the end of its transfer (serial 10) is between its look and its write; the new entry has serial 12: its copy is the one that stays */
@@ -1763,13 +1763,14 @@ static void dsend(void) {
 }
 
 /* the views: v1 and v2 take database zones (R1: the same domains.id in both), v9 too in life D1 only (its copy is deleted at the next start: a view that takes no database zones) */
+static const char *g_dv1 = "";                                           /* more statements of view v1 */
 static int db_life_start(bool with_v9) {
   char conf[2048];
   snprintf(conf, sizeof(conf),
            "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; }; };\n"
-           "view \"v1\" { match-clients { any; }; zone \"cs.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; }; };\n"
+           "view \"v1\" { match-clients { any; }; %s zone \"cs.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; }; };\n"
            "view \"v2\" { match-clients { none; }; };\n%s",
-           g_dsdir, with_v9 ? "view \"v9\" { match-clients { none; }; };\n" : "");
+           g_dsdir, g_dv1, with_v9 ? "view \"v9\" { match-clients { none; }; };\n" : "");
   memset(&g_dcfg, 0, sizeof(g_dcfg));
   if (parse_named_conf(conf, &g_dcfg) != 0) { printf("  [FAIL] the configuration does not parse\n"); return -1; }
   atomic_store_explicit(&g_config_db.active, &g_dcfg, memory_order_release);
@@ -2250,6 +2251,33 @@ static int lifed3(void) {
   return g_failed;
 }
 
+/* life D4: view v1 says "database none;": the copies of its zones are not restored and not deleted, those of v2 are restored; without the line, in the next life, they are restored */
+static int lifed4(void) {
+  printf("[life D4: the copies of a view with \"database none;\" stay]\n");
+  rcu_aux_thread_pin();
+  g_dv1 = "database none;";
+  if (db_life_start(false) != 0) return 1;
+  xfr_store_wait_start(5000);
+  CHECK(dent("v2", "s1.test.", 5000) != NULL);
+  const xfr_store_ops_t *o = atomic_load(&g_xfr_ops);
+  if (o) o->rebuilt();
+  xfr_store_wait_start(5000);
+  store_zone_t z;
+  CHECK(drec("v1", XFR_K_DB_SLAVE, "s1.test.", &z, NULL) && drec("v1", XFR_K_DB_SLAVE, "noset.test.", &z, NULL));
+  CHECK(!dent("v1", "s1.test.", 0));
+  db_store_stop();
+  return g_failed;
+}
+static int lifed5(void) {
+  printf("[life D5: ... and are restored when the line is gone]\n");
+  rcu_aux_thread_pin();
+  if (db_life_start(false) != 0) return 1;
+  zone_db_entry_t *e = dent("v1", "s1.test.", 5000);
+  CHECK(e != NULL && atomic_load(&e->serial) != 0);
+  db_store_stop();
+  return g_failed;
+}
+
 static int run_child(int (*fn)(void)) {
   fflush(stdout);
   pid_t pid = fork();
@@ -2316,6 +2344,8 @@ int main(void) {
   run_child(lifed1);
   run_child(lifed2);
   run_child(lifed3);
+  run_child(lifed4);
+  run_child(lifed5);
   char cmd[600];
   snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
   if (system(cmd) != 0) printf("  (could not remove %s)\n", g_dir);

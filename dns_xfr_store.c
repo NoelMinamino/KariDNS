@@ -42,7 +42,7 @@ static void progress_stamp(void) { atomic_store_explicit(&g_xfr_restore_progress
 typedef struct { uint64_t *w; size_t nw; } zbits_t;
 
 /* The copy of a secondary is written, or looked at and deleted, by one thread at a time: never a write between the look and the delete, or between the look whether the entry is still the zone's and
- * its write.  64 locks, by the hash of the key: a write waits for the journal (and with `sync every` for the disk), and the other secondaries must not wait with it.  A thread holds one of them at most;
+ * its write.  64 locks, by the hash of the key: a write waits for the journal, and the other secondaries must not wait with it.  A thread holds one of them at most;
  * inside it: the registry's lock, the store's, mu. */
 #define COPY_LOCKS 64
 
@@ -1037,23 +1037,28 @@ static bool hset_has(const hset_t *s, uint64_t h) {
 
 /* ---- P3: the database secondaries (3.3, 4.4, 5) ---- */
 
-/* the database views of the configuration, by store tag (a view whose tag is an earlier view's is left out: its zones are not persisted, 2.2) */
-#define XFR_DBV_MAX XFR_NOKEY_MAX
-typedef struct { uint32_t tag; char name[KARIDNS_VIEW_NAME_MAX]; } dbv_t;
-typedef struct { dbv_t v[XFR_DBV_MAX]; int n; bool db; } dbvs_t;
-static void dbvs_of(const server_config_t *cfg, dbvs_t *o) {
-  o->n = 0;
-  o->db = cfg && cfg->database.enabled;
-  for (const view_config_t *v = o->db ? cfg->views : NULL; v && o->n < XFR_DBV_MAX; v = v->next) {
-    if (v->database_none || !v->name || view_nokey(v->name)) continue;
+/* the database views of the configuration, by store tag (a view whose tag is an earlier view's is left out: its zones are not persisted, 2.2).  none: the view says "database none;": the copies of its
+ * zones are kept for the time when the line is gone, as the store keeps its primaries, and are not restored */
+typedef struct { uint32_t tag; bool none; char name[KARIDNS_VIEW_NAME_MAX]; } dbv_t;
+typedef struct { int n; dbv_t v[]; } dbvs_t;
+/* (free() it; NULL: no memory) */
+static dbvs_t *dbvs_of(const server_config_t *cfg) {
+  const view_config_t *const first = cfg && cfg->database.enabled ? cfg->views : NULL;
+  size_t nv = 0;
+  for (const view_config_t *v = first; v; v = v->next) nv++;
+  dbvs_t *const o = calloc(1, sizeof(*o) + nv * sizeof(o->v[0]));
+  for (const view_config_t *v = o ? first : NULL; v; v = v->next) {
+    if (!v->name || view_nokey(v->name)) continue;
     o->v[o->n].tag = xfr_view_tag(v->name);
+    o->v[o->n].none = v->database_none;
     snprintf(o->v[o->n].name, sizeof(o->v[o->n].name), "%s", v->name);
     o->n++;
   }
+  return o;
 }
-static const char *dbvs_find(const dbvs_t *o, uint32_t tag) {
+static const dbv_t *dbvs_find(const dbvs_t *o, uint32_t tag) {
   for (int i = 0; i < o->n; i++)
-    if (o->v[i].tag == tag) return o->v[i].name;
+    if (o->v[i].tag == tag) return &o->v[i];
   return NULL;
 }
 
@@ -1162,10 +1167,10 @@ static bool db_gc_open(void) {
          atomic_load_explicit(&X.dbj_done, memory_order_acquire) >= atomic_load_explicit(&X.dbj_posted, memory_order_acquire);
 }
 
-/* the same for a key of the store: a view that is no database view any more has no zone */
+/* the same for a key of the store: a view that is gone, or is without a database block, has no zone; the copies of one that says "database none;" are kept */
 static bool db_copy_current(const dbvs_t *dv, uint32_t tag, const char *zone, const xfr_state_t *s) {
-  const char *view = dbvs_find(dv, tag);
-  return view && db_copy_wanted(view, zone, s);
+  const dbv_t *const view = dbvs_find(dv, tag);
+  return view && (view->none || db_copy_wanted(view->name, zone, s));
 }
 
 #ifdef KARIDNS_UNIT_TEST
@@ -1285,9 +1290,8 @@ static uint64_t pass_run(bool *snap_deferred) {
   rcu_aux_read_lock();
   server_config_t *cfg = acquire_config_snapshot();
   (void)xfr_store_config_check(cfg);                  /* (2.2: first, so that the keys of this pass are the ones of the configuration in force) */
-  dbvs_t *dv = calloc(1, sizeof(*dv));                 /* (P3: the database views of this configuration, for the GC of the `d` copies) */
-  if (dv) dbvs_of(cfg, dv);
-  else cur_ok = false;
+  dbvs_t *dv = dbvs_of(cfg);                           /* (P3: the database views of this configuration, for the GC of the `d` copies) */
+  if (!dv) cur_ok = false;
   for (size_t v = 0; v < snap->view_count; v++) {
     size_t count = 0;
     zdir_elem_t *const *list = zdir_tick_list(&snap->views[v], &count);
@@ -1536,17 +1540,16 @@ static const xfr_store_ops_t g_ops = { .after_refresh = after_refresh, .rebuilt 
  * loader's job makes the entry and its refresh stores the copy again. */
 static void db_start_scan(store_t *st, uint16_t vid) {
   zbits_t b;
-  dbvs_t *dv = calloc(1, sizeof(*dv));
+  rcu_aux_read_lock();
+  server_config_t *cfg = acquire_config_snapshot();
+  dbvs_t *dv = dbvs_of(cfg);
+  release_config_snapshot(cfg);
+  rcu_aux_read_unlock();
   if (!dv || !zs_copy(&b)) {
     free(dv);
     atomic_store_explicit(&X.dbj_hold, true, memory_order_release);       /* (no memory: the `d` copies are not restored and stay exempt from the GC for this run) */
     return;
   }
-  rcu_aux_read_lock();
-  server_config_t *cfg = acquire_config_snapshot();
-  dbvs_of(cfg, dv);
-  release_config_snapshot(cfg);
-  rcu_aux_read_unlock();
   uint64_t posted = 0, dropped = 0;
   for (size_t w = 0; w < b.nw; w++) {
     for (uint64_t bits = b.w[w]; bits; bits &= bits - 1) {
@@ -1563,7 +1566,9 @@ static void db_start_scan(store_t *st, uint16_t vid) {
       if (xfr_key_parse(z.name, kl, &tag, &kc, zone, sizeof(zone)) != 0 || kc != 'd' || xfr_state_decode(z.digest, sizeof(z.digest), &s) != 0 ||
           (s.kind != XFR_K_DB_SLAVE && s.kind != XFR_K_DB_CONSUMER))
         continue;
-      const char *view = dbvs_find(dv, tag);
+      const dbv_t *const dbv = dbvs_find(dv, tag);
+      if (dbv && dbv->none) continue;
+      const char *const view = dbv ? dbv->name : NULL;
       if (!view) {
         if (rec_delete(st, vid, z.name, kl, zid)) {
           atomic_fetch_add_explicit(&X.gc_deleted, 1, memory_order_relaxed);
