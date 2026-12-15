@@ -6415,6 +6415,14 @@ static bool str_differs(const char *a, const char *b) {
   return strcmp(a, b) != 0;
 }
 
+/* did a view of both configurations get "database none;", or lose it?  (D17-1: the zones that the store has of it stand in the way of the catalog members of their names, or no longer do) */
+static bool database_none_changed(const server_config_t *o, const server_config_t *n) {
+  for (const view_config_t *a = o ? o->views : NULL; a; a = a->next)
+    for (const view_config_t *b = n->views; b; b = b->next)
+      if (a->name && b->name && strcasecmp(a->name, b->name) == 0 && a->database_none != b->database_none) return true;
+  return false;
+}
+
 /* O-09: 起動時にだけ使う設定 (docs/karidns.md "General syntax") が変わっていれば名前を並べる */
 STATIC_TEST void collect_restart_only_changes(const server_config_t *o, const server_config_t *n, char *buf, size_t sz) {
   if (o->port != n->port) append_list_item(buf, sz, "port");
@@ -6600,6 +6608,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
     return res;
   }
   if (active) collect_restart_only_changes(active, standby, res.restart_needed, sizeof(res.restart_needed));
+  const bool none_changed = database_none_changed(active, standby);
   if (!new_rt || !log_runtime_install(new_rt)) {
     if (new_rt) log_runtime_free(new_rt);
     append_list_item(res.restart_needed, sizeof(res.restart_needed), "logging (a log file in a directory not opened at start-up)");
@@ -6622,6 +6631,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
   struct timespec rz0, rz1;
   clock_gettime(CLOCK_MONOTONIC, &rz0);
   res.zones_failed = rebuild_zone_db_from_config_ext(standby, skip_unchanged, res.detail, sizeof(res.detail));
+  if (none_changed) atomic_store_explicit(&g_catalog_recheck, true, memory_order_release);      /* (the next tick looks at the members of the catalogs again) */
   clock_gettime(CLOCK_MONOTONIC, &rz1);
   logev_post(LOGC_GENERAL, 1, NULL, 0, "[Config] %s: zones rebuilt in %lld ms, %d failed to load", skip_unchanged ? "reconfig" : "reload",
              (long long)((rz1.tv_sec - rz0.tv_sec) * 1000 + (rz1.tv_nsec - rz0.tv_nsec) / 1000000), res.zones_failed);

@@ -8,7 +8,8 @@
 #   - a database SLAVE takes the name as well;
 #   - a restart, a reconfig and a change of the catalog leave it so;
 #   - the database zone is deleted: the member is made and transferred without a command, nothing but the delete is needed;
-#   - a server with nothing to do processes no catalog.
+#   - a server with nothing to do processes no catalog;
+#   - view d leaves the database ("database none;", a restart, or with a store a reconfig): the member answers, not what the store still has of the database zone; back again: the database zone.
 # PERF=N (off by default): then a catalog of N members, one of them hidden by a database zone, with a database zone deleted every second: the longest answer time of queries meanwhile.
 #
 # Needs root (the loader must be root-owned and runs as nobody).  SKIP otherwise, and when a binary or the sqlite3 CLI is missing.
@@ -180,6 +181,34 @@ EOC
     P0=$(processed); sleep 2
     [ "$(processed)" = "$P0" ] && pass "no member is passed over any more: the delete of another zone processes no catalog" || fail "the delete of away.test processed the catalogs"
     kill -0 "$SRV" 2>/dev/null && pass "the server is up" || fail "the server died"
+
+    # view d leaves the database: the old records of the store are in no member's way (also when the hot list reads them again)
+    own m1.test 11 192.0.2.91
+    $KS reload > /dev/null 2>&1
+    is "the database zone is back" d_ans www.m1.test 192.0.2.91
+    stop_srv "$SRV"
+    cp "$T/s.conf" "$T/s.conf.db"
+    sed 's/^view "d" {/& database none;/' "$T/s.conf.db" > "$T/s.conf"
+    grep -q '^view "d" { database none;' "$T/s.conf" || fail "the configuration was not changed"
+    start_s
+    is "view d with database none, after a restart: the member" d_ans www.m1.test 192.0.2.41
+    sleep 3
+    [ "$(d_ans www.m1.test)" = 192.0.2.41 ] && pass "... and 3 s later" || fail "m1.test 3 s later: $(d_ans www.m1.test)"
+    stop_srv "$SRV"
+    cp "$T/s.conf.db" "$T/s.conf"
+    start_s
+    is "view d takes the database again, after a restart: the database zone" d_ans www.m1.test 192.0.2.91
+    # the same with a reconfig and no restart, with nothing new in the database or the catalog (with a store: without one the zones in memory are served until a restart)
+    if [ "$2" = store ]; then
+        sleep 3
+        sed 's/^view "d" {/& database none;/' "$T/s.conf.db" > "$T/s.conf"
+        $KS reconfig > /dev/null 2>&1
+        is "database none by a reconfig: the member" d_ans www.m1.test 192.0.2.41
+        cp "$T/s.conf.db" "$T/s.conf"
+        $KS reconfig > /dev/null 2>&1
+        is "the database again by a reconfig: the database zone" d_ans www.m1.test 192.0.2.91
+    fi
+    disown m1.test; $KS reload > /dev/null 2>&1
 
     [ "$2" = store ] && [ -n "${PERF:-}" ] && perf
     stop_srv "$SRV"; SRV=""; stop_srv "$P1"; P1=""

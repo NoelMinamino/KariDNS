@@ -2482,6 +2482,62 @@ static int run_mode(const char *mode) {
             CHECK(cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, one_member("cm1.test."), 1) != NULL);
             CHECK_MSG(!member_served("cm1.test."), "a catalog member took the name of a zone of the store (case %d)", how);
         }
+        /* the view takes no zone of the database any more ("database none;"): what the store still has of it, in memory, stored or known, is in no member's way, and an attach of the old record
+         * (the hot list of a start) does not take the name back */
+        batch_begin(a[0], &e, 28, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, "cm1.test.", 4, 0, 170);
+        batch_end(a[0], &e, &mainc, 28, 1, 0);
+        CHECK(dbdir()->rec_get("default", "cm1.test.", &rc1) && rc1.state == STORE_STATE_STORED);
+        static server_config_t cfgn;
+        char confn[2048];
+        snprintf(confn, sizeof(confn),
+                 "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; store-mode %s; "
+                 "store-threads 2; }; };\n"
+                 "view \"default\" { match-clients { any; }; database none; zone \"static.test\" { type master; }; zone \"cat.test\" { type master; catalog-zone yes; }; };\n", sdir, mode);
+        CHECK(parse_named_conf(confn, &cfgn) == 0);
+        cfgn.generation = cfgc.generation + 1;
+        for (int how = 0; how < 3; how++) {                                  /* in memory, only stored, only known */
+            if (how == 1) {
+                for (int w = 0; w < 500 && !stored_only("cm1.test."); w++) {
+                    (void)dbreg_test_evict("default", "cm1.test.");
+                    wait_retired();
+                    usleep(10000);
+                }
+                CHECK(stored_only("cm1.test."));
+            } else if (how == 2) {
+                store_t *cst = db_store_handle();
+                store_meta_t cm;
+                memset(&cm, 0, sizeof(cm));
+                cm.source_id = 170;
+                cm.source = (uint16_t)store_view_id(cst, "default");
+                CHECK(store_set_known(cst, (uint16_t)store_view_id(cst, "default"), "cm1.test", 8, &cm, NULL) == 0);
+            } else {
+                CHECK(dbreg_lookup_entry("default", "cm1.test.") != NULL);
+            }
+            atomic_store_explicit(&g_config_db.active, &cfgn, memory_order_release);
+            CHECK(cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, one_member("cm1.test."), 1) != NULL);
+            CHECK_MSG(member_served("cm1.test."), "what the store has of a view without database zones is in the way of a catalog member (case %d)", how);
+            if (how == 1) {
+                dbdir_rec_t rn;
+                zone_db_entry_t *ent = entry_from_store(db_store_handle(), "cm1.test.", 0);
+                CHECK(ent != NULL && dbdir()->rec_get("default", "cm1.test.", &rn));
+                if (ent) {
+                    atomic_store_explicit(&ent->serial, rn.serial, memory_order_relaxed);
+                    CHECK(dbreg_attach_store("default", "cm1.test.", &rn, ent, true, NULL, NULL) == DBREG_ATT_STARTED);
+                }
+                (void)snapshot_apply_db_delta();
+                CHECK_MSG(member_served("cm1.test."), "the attach of an old record took the name from the catalog member of a view without database zones");
+                for (int w = 0; w < 500 && dbreg_lookup_entry("default", "cm1.test."); w++) {
+                    (void)dbreg_test_evict("default", "cm1.test.");
+                    wait_retired();
+                    usleep(10000);
+                }
+            }
+            atomic_store_explicit(&g_config_db.active, &cfgc, memory_order_release);
+            catalog_member_id_t *off = calloc(1, sizeof(*off));
+            CHECK(off && cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, off, 0) != NULL && !member_served("cm1.test."));
+        }
+        atomic_store(&g_catalog_skipped, 1);
         atomic_store(&g_catalog_recheck, false);
         CHECK(dbreg_delete("default", "cm1.test.", 170) == 1 && atomic_load(&g_catalog_recheck));
         atomic_store(&g_catalog_recheck, false);

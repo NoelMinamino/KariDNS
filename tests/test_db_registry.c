@@ -818,8 +818,16 @@ static void test_own_zone_wins(void) {
     catalog_recheck_tick();
     CHECK(atomic_load(&g_zone_db_rebuild_gen) == gen0);
 
-    /* -- the DB zone leaves: the tick makes the member, before the delta of the delete and after it (the element of the zone is freed once) */
-    for (int round = 0; round < 2; round++) {
+    /* -- the DB zone leaves: the tick makes the member, before the delta of the delete and after it (the element of the zone is freed once); round 2: before the delta, and the zone was out of
+     *    memory (its element in the index has no entry: that is not the member, which is still in the list of the catalog) */
+    for (int round = 0; round < 3; round++) {
+        if (round == 2) {
+            for (int w = 0; w < 500 && !dbreg_test_evict("default", "m1.test."); w++) {
+                zone_retire_process(true);
+                usleep(1000);
+            }
+            CHECK(dbreg_lookup_entry("default", "m1.test.") == NULL && zone_xr(cat)->catalog_member_count == 2);
+        }
         CHECK(dbreg_delete("default", "m1.test.", 41) == 1);
         CHECK(atomic_load(&g_catalog_recheck));
         if (round == 1) CHECK(snapshot_apply_db_delta() == 1 && !name_in_snapshot("default", "m1.test."));

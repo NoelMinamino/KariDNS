@@ -10,7 +10,7 @@ void remove_member_from_catalog_bookkeeping(zone_db_entry_t *catalog_entry, cons
 void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_config_t *catalog_cfg, const char *view_name);
 
 /* D17-1: a zone of the database wins over a catalog member of its name.  g_catalog_skipped: not 0: a member was not made (or was taken out) because of it; a database zone that leaves then
- * sets g_catalog_recheck, and the control thread's tick processes the catalogs again, so that the member is made. */
+ * sets g_catalog_recheck, and the control thread's tick processes the catalogs again, so that the member is made.  A reconfiguration that changes "database none;" of a view sets it too. */
 extern _Atomic uint64_t g_catalog_skipped;
 extern _Atomic bool g_catalog_recheck;
 bool catalog_member_blocked(const char *catalog, const char *view, const char *name, bool locked);   /* (locked: the caller holds g_zone_db_rebuild_lock) */

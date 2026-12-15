@@ -3619,6 +3619,21 @@ static cfg_look_t dbreg_config_look(const char *view, const char *name) {
 }
 static bool dbreg_config_shadows(const char *view, const char *name) { return dbreg_config_look(view, name).hides; }
 
+/* "database none;": the view takes no zone of the database.  The store may still have the records of a time when it did: no loader says that they are gone. */
+static bool view_database_none(const char *view) {
+    bool none = false;
+    rcu_aux_read_lock();
+    server_config_t *cfg = acquire_config_snapshot();
+    for (const view_config_t *v = cfg && view ? cfg->views : NULL; v; v = v->next)
+        if (v->name && strcasecmp(v->name, view) == 0) {
+            none = v->database_none;
+            break;
+        }
+    release_config_snapshot(cfg);
+    rcu_aux_read_unlock();
+    return none;
+}
+
 /* The same decision with the registry lock held, from the look the caller made before it took the lock.  What counts is the snapshot that is served: its rebuild has marked the registry's elements
  * (dbreg_collect_view_locked()) and the next one marks them again, so an element that is registered now gets the mark of the zones of that snapshot.  The look is of the configuration in force, which is another one
  *   - when a whole reconfiguration came between the look and the lock: the zone was then registered as hidden although it is shown (in memory, found by no query, until the next change of the zone), or the other way;
@@ -4518,7 +4533,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     uint32_t err_zid = ZREF_NOZID;
     if (!locked && !have_lock) pthread_mutex_lock(&g_zone_db_rebuild_lock);       /* (locked: the caller holds it, and has made the element of the zone: dbreg_attach_store()) */
     const bool sh_cfg = dbreg_config_hides_locked(&look, view, name);
-    const bool sh_cat = !sh_cfg && dbreg_catalog_member_locked(view, name);
+    const bool sh_cat = !sh_cfg && dbreg_catalog_member_locked(view, name) && !view_database_none(view);      /* (an old record of such a view does not take the name back: dbreg_own_zone()) */
     const bool sh = sh_cfg || sh_cat;
     dbreg_view_t *rv = dbreg_view_get(view, true);
     if (!rv) goto out;
@@ -5292,14 +5307,17 @@ static void rec_busy_pause(void) {
 
 /* D17-1: does the database have a zone of this name in this view?  DBREG_OWN_READY: with a version to answer with (in memory, or stored, or read at the next query: cold), or a secondary, which makes its
  * first transfer only when it is shown; DBREG_OWN_KNOWN: without one (its body is not read yet, or was refused).  locked: the caller holds the registry lock, and nothing here sleeps (a cell of
- * the store that is being written: KNOWN, and the catalogs are looked at again). */
+ * the store that is being written: KNOWN, and the catalogs are looked at again).  What the store has of a view that says "database none;" does not count (a zone of the heap directory does: it is
+ * served until the restart). */
 int dbreg_own_zone(const char *view, const char *name, bool locked) {
     if (!locked) pthread_mutex_lock(&g_zone_db_rebuild_lock);
     const dbreg_view_t *rv = dbreg_view_get(view, false);
     const dbreg_zone_t *z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
     int own = !z ? DBREG_OWN_NONE : zdir_entry(z) || (!(z->kind & ZDIR_K_STORED) && dbreg_zone_known(z)) ? DBREG_OWN_READY : DBREG_OWN_KNOWN;
+    const bool heap = z && !(z->kind & ZDIR_K_STORED) && dbreg_zone_known(z);
     if (!locked) pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     const dbdir_ops_t *ops = dbdir();
+    if (!heap && view_database_none(view)) return DBREG_OWN_NONE;
     if (own == DBREG_OWN_READY || !ops) return own;
     dbdir_rec_t r;                                                  /* (a zone of the store that is not in memory has no element) */
     const int gr = locked ? rec_get_locked(ops, view, name, &r) : ops->rec_get(view, name, &r) ? 1 : 0;
@@ -8874,8 +8892,8 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
                                                new_desired_members[i].domain, new_desired_members[i].unique_id);
             zdir_elem_t *tel = target_view && target_view->dir ? zdir_lookup(target_view->dir, new_desired_members[i].domain) : NULL;
             zone_db_entry_t *existing = zdir_entry(tel);
-            /* (D17-1: a member that gave its name to a DB zone is still in the list of the catalog, but is not there) */
-            bool found = cur_idx >= 0 && (!target_view || (tel && (!existing || existing->source != ZONE_SRC_DB)));
+            /* (D17-1: a member that gave its name to a DB zone is still in the list of the catalog, but is not there; an element without an entry is a DB zone that is out of memory) */
+            bool found = cur_idx >= 0 && (!target_view || (existing && existing->source != ZONE_SRC_DB));
             if (found && target_view &&
                 !catalog_groups_equal(&new_desired_members[i], &zone_xr(catalog_entry_to_update)->catalog_members[cur_idx])) {
                 /* R-28: group だけの変更はメンバーの削除と追加にしない (RFC 9432 §4.3.2, §5.4) */
