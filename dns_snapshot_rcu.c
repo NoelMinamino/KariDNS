@@ -8663,6 +8663,19 @@ static void new_zones_free(new_zones_t *nz) {
     free(nz->a);
 }
 
+/* Does the configuration in force have a zone of this name that the served snapshot does not know yet (the rebuild for it reads its files now, or it failed)?  A catalog member of the name is in no list of
+ * members any more then (catalog_process_membership()), but it is served until the zone is: the rebuild drops it. */
+static bool member_waits_for_zone_locked(const zone_db_snapshot_t *snap, const char *view, const char *name) {
+    bool waits = false;
+    rcu_aux_read_lock();
+    server_config_t *cfg = acquire_config_snapshot();
+    if (cfg && snap->built_cfg && (snap->built_cfg != cfg || snap->built_gen != cfg->generation))
+        waits = find_zone_config_in_view(cfg, view, name) != NULL || config_view_names_in_view(cfg, view, name);
+    release_config_snapshot(cfg);
+    rcu_aux_read_unlock();
+    return waits;
+}
+
 static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, const char *catalog_view_name, zone_db_entry_t *catalog_entry_to_update, const zone_config_t *catalog_cfg,
                                             catalog_member_id_t *new_desired_members, int new_desired_count, new_zones_t *nz);
 zone_db_snapshot_t *rebuild_zone_db_snapshot(
@@ -9252,7 +9265,8 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
                 const catalog_member_id_t *del = (j < removed_count) ? &removed_members[j] : &coo_evicted_members[j - removed_count];
                 zdir_elem_t *ex = zdir_lookup(cdir, del->domain);
                 zone_db_entry_t *en = zdir_entry(ex);
-                if (en && en->is_catalog_member && strcmp(zone_entry_catalog_uid(en), del->unique_id) == 0)
+                if (en && en->is_catalog_member && strcmp(zone_entry_catalog_uid(en), del->unique_id) == 0 &&
+                    !(j < removed_count && member_waits_for_zone_locked(old_snap, catalog_view_name, del->domain)))
                     plan_ok = dplan_push(&pl.rem, &pl.nrem, &pl.caprem, ex);
             }
             if (plan_ok && pl.nrem > 1) qsort(pl.rem, pl.nrem, sizeof(*pl.rem), cmp_ptr);
