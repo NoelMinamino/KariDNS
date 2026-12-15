@@ -157,10 +157,10 @@ change the options that need a restart (`OK reloaded (restart needed for: ...)`)
 | `store-threads` | 2 | 8 (docs/karidns.md) | `store-threads 2;` |
 | `udp-recvbuf-size` (4M) | refused by the kernel on a stock system, sockets stayed at 16 KiB | the most the kernel gives, with a NOTICE (`[IPC] NOTICE`, `[Network] NOTICE: ... (the default)`; a WARNING when the size is written, #224, #256) | raise the sysctls (section 6) |
 | `alias-max-refresh-time` | a forged TTL of 86400 stayed about 16 h | 3600 s cap (#234) | `alias-max-refresh-time 1d;` |
-| A catalog zone lists a zone that is also in the database | the catalog member was served, the database zone was hidden | the database zone is served, the member is not made, with a WARNING (#TBD) | none: delete the zone from the database (see below) |
+| A catalog zone lists a zone that is also in the database | the catalog member was served, the database zone was hidden | the database zone is served, the member is not made, with a WARNING (#465) | none: delete the zone from the database (see below) |
 | DNS Cookies to forwarders and ALIAS resolvers | none | sent and checked (#234, #238) | none; a resolver that never sends a server cookie is accepted |
 | `secondary-stale-max` | n/a | `0` (unlimited), new (#203) | already the default |
-| An IXFR that deletes a record the secondary does not have | passed over without a word | passed over with one WARNING for the transfer, as BIND 9.20 (`ixfr-missing-record ignore`, #TBD) | none; `ixfr-missing-record axfr;` asks for the whole zone instead |
+| An IXFR that deletes a record the secondary does not have | passed over without a word | passed over with one WARNING for the transfer, as BIND 9.20 (`ixfr-missing-record ignore`, #465) | none; `ixfr-missing-record axfr;` asks for the whole zone instead |
 | Forwarder warnings (`[Forward] ...`) | one line per event, written at once | event lines: rate-limited per category and second, a summary says how many were left out (#260) | none |
 | Loader log lines | the loader chose the priority and the prefix | always `[DB] ...`, at most `LOG_ERR` (#260) | none |
 | `KARIDNS_TEST_IPC_REPLY_BUDGET_US` / `_QUEUE` | read from the environment by every build | test build only (#260) | none (test switches) |
@@ -175,7 +175,7 @@ Memory notes: the Backend holds about 70 MB fixed plus about 0.45 KB for every d
 `memory-limit` bounds the zones in memory, not that part (docs/karidns.md "Memory limit"). The store's tables are
 counted against `memory-limit` before the zones (#199).
 
-**A zone that a catalog lists and the database has too** (#TBD). The server's own zone wins now, as one of `karidns.conf` always did. Before the
+**A zone that a catalog lists and the database has too** (#465). The server's own zone wins now, as one of `karidns.conf` always did. Before the
 upgrade `karictl dbstatus` counts the database zones that are `hidden by catalog members`: after it they answer with the records of the database,
 which may be old. Delete the ones that the catalog is to serve. When such a zone is deleted from the database, the member is made by itself, but it
 starts without data: the name is REFUSED (or answered by a zone above it) for about a second, then SERVFAIL until its first transfer, which starts
