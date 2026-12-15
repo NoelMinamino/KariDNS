@@ -208,6 +208,7 @@ bool db_recon_write_held(const char *view, const char *zone);
 void db_recon_write_release(void);                /* ... all of them are asked for again */
 int db_recon_write_probe(uint32_t *cursor);       /* ... one of them is; 0: there is none, 2: call again */
 uint64_t db_store_images_put(void);
+bool db_recon_mixed(const char *view);            /* its records may be another database's: it got another source, and no complete pass since */
 bool db_recon_unhold_all(const char *view);       /* of the view (NULL: of all); true: there were some */
 /* the figures of the reconcile (karictl store / dbstatus) */
 typedef store_recon_t db_recon_status_t;        /* (dns_store_status.h: the report asks for it through a function) */
@@ -237,9 +238,6 @@ enum { DBC_OK = 0, DBC_STALE /* the entry has another stamp than the body was as
  * commit a new entry, and does not commit anything for DBC_GONE). */
 int db_store_commit_begin(const char *view, const char *zone, const db_stamp_t *expect);
 void db_store_commit_end(void);
-/* after DBC_OK, before what the loader answered (a body, settings, a verdict) is recorded for the zone: while the records of the view may be another database's than the one that is read (the view got another source, no
- * complete pass since), the record gives up its stamp, which is not the version that was read: the next pass finds another version, also when the source before comes back.  *asked follows the record */
-void db_store_commit_source(const char *view, const char *zone, db_stamp_t *asked);
 /* 0.7 (CI flake row 53): before db_store_commit_begin(), the write of the image that the commit's put makes (so that the wait for the file system is not inside the records lock): the body as it goes to the
  * store (zone_image_t, the call of dbreg_commit_store_only()) or the version of the entry (the call of dbreg_commit()).  Nothing when no put can follow; db_store_commit_end() gives up a stage that no put used. */
 struct zone_db_entry_s;

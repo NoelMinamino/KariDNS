@@ -1471,7 +1471,6 @@ again:
   }
   bool marked = false;                                   /* (this try marked the record: taken back when the commit does not work) */
   const int gd = want ? db_store_commit_begin(j->view_name, j->zone, want) : DBC_OK;
-  if (want && gd == DBC_OK) db_store_commit_source(j->view_name, j->zone, &j->iv_st);
   const bool opened = gd == DBC_OK && (!want || db_store_handover_open(j->view_name, j->zone, &marked));
   if (!opened) {
     db_store_commit_end();
@@ -1692,7 +1691,6 @@ static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held) {
     db_store_commit_stage_img(j->view_name, j->zone, (const zone_image_t *)(const void *)j->img, j->source_id, j->serial, j->digest, j->shared);      /* (the image is written before the records lock, not inside it) */
     const int sgd = db_store_commit_begin(j->view_name, j->zone, job_stamp(j));
     int so = DBREG_STORE_ENTRY;
-    if (sgd == DBC_OK && job_stamp(j)) db_store_commit_source(j->view_name, j->zone, &j->iv_st);
     if (sgd == DBC_OK) db_store_signer_commit(j->view_name, j->zone);      /* (signer-wait: a held version that nothing signed here kept is served as it is, and said so) */
     if (sgd == DBC_OK) so = dbreg_commit_store_only(j->view_name, j->zone, (const zone_image_t *)(const void *)j->img, j->source_id, j->serial, j->digest, j->shared);
     db_store_commit_end();
@@ -1772,7 +1770,6 @@ static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held) {
    * back.  A zone that is in memory was updated in place already: it is registered (it serves what it has until the body for the new stamp comes) but the store takes no version from it. */
   if (dbdir()) db_store_commit_stage_entry(j->view_name, j->zone, entry, j->source_id, serial_now, j->digest);      /* (the image is written before the records lock, not inside it) */
   const int gd = db_store_commit_begin(j->view_name, j->zone, job_stamp(j));
-  if (gd == DBC_OK && job_stamp(j)) db_store_commit_source(j->view_name, j->zone, &j->iv_st);
   if (gd == DBC_GONE || (gd == DBC_STALE && created)) {
     db_store_commit_end();
     if (created) free_zone_db_entry(entry);                    /* never registered or published into a snapshot */
@@ -1822,7 +1819,6 @@ rejected:
     /* A fetched body that was refused marks the store's record (STORE_F_REJECTED_NEW: this version is not asked for again) only when the record still has the stamp the body was asked for: the database may have
      * changed the zone since, and then the newer version is not the one that was refused.  The check and the mark are one step with the writers of the stamp, as at a commit. */
     const int gd = db_store_commit_begin(j->view_name, j->zone, job_stamp(j));
-    if (gd == DBC_OK && !j->oom && job_stamp(j)) db_store_commit_source(j->view_name, j->zone, &j->iv_st);
     (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, gd == DBC_OK && !j->oom);      /* (out of memory is no verdict: not marked, asked for again) */
     db_store_commit_end();
   }
@@ -3905,6 +3901,12 @@ static void again_note(const ing_job_t *j, uint32_t serial, int cr) {
   it->norec = norec;
   if (pe != 0 && cr == 0) again_say(it->view, it->zone, pe);
 }
+/* the views got other sources: a version that waits for the store is not written over what the new database lists, which may have the same stamp (no record has this one: the entry goes, again_run()) */
+static void again_sources(void) {
+  for (uint32_t k = 0; k < g_again.n; k++) {
+    if (db_recon_mixed(g_again.a[k].view)) g_again.a[k].st.gen = g_again.a[k].st.time = UINT64_MAX;
+  }
+}
 /* milliseconds to the next write, 0: now; -1: none */
 static int64_t again_wait(void) {
   if (g_again.n == 0 || db_store_full()) return -1;
@@ -5411,7 +5413,6 @@ static void fetch_complete(ing_t *g, ing_freq_t *r, bool ok, const char *why) {
   }
   if (!ok && done.loader_failed && dbdir()) {            /* the loader cannot read the zone: mark refused only if the record still holds the stamp this fetch asked for (R2 ingest-stream#1) */
     const int gd = db_store_commit_begin(done.view_name, done.zone, done.st_valid ? &done.st : NULL);
-    if (gd == DBC_OK) db_store_commit_source(done.view_name, done.zone, &done.st);
     if (gd == DBC_OK) db_store_mark_refused(done.view_name, done.zone, dbreg_reject_flags(why), STORE_F_REJ_LIMIT & ~dbreg_reject_flags(why));
     db_store_commit_end();
   }
@@ -5532,7 +5533,6 @@ static void fetch_job_finish(ing_t *g, ing_job_t *j) {
     if (ok && !j->summary) g->since_retire++;
     if (r) {
       r->answered = true;
-      if (job_stamp(j)) r->st = j->iv_st;                /* (db_store_commit_source()) */
       r->got_np = j->zkind != KDB_ZK_PRIMARY;
       r->dropped = ok && !j->summary && j->status == KDB_ST_UNCHANGED;
       if (j->sec_again || (!ok && (j->sec || (j->iv_st_valid && j->iv_st.np) || (j->skip && j->iv_st_valid) || (!j->oom && (dbreg_reject_flags(j->reason) & STORE_F_REJ_LIMIT))))) r->sec_res = j->sec_again || j->oom ? SECR_LATER : SECR_REFUSED;      /* (refused: the zone stays what it is; skip: a primary too.  A body that is refused marks the record) */
@@ -6265,6 +6265,7 @@ static bool fetch_config(ing_t *g, const uint8_t *body, size_t len) {
  * thrown away (fetch_discard()).  The loader drops the old requests it has not begun when it reads the CONFIG.  A view that left ends its requests. */
 static void fetch_renew(ing_t *g) {
   drain_all(g);                                          /* (the bodies that came whole before the CONFIG are installed, in the view they were asked for) */
+  again_sources();
   g->fseq_old = g->fseq;
   if (g->fcur) {                                         /* (the one that is being received is read through) */
     g->fcur->skip = g->fcur->unsolicited = true;
