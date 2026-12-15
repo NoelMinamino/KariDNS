@@ -56,6 +56,7 @@ static char g_gc_log[4096][64];
 static int g_gc_logn;
 
 static int g_hot_log;
+static int g_hide_log;   /* "[DB] zone X from the DB is hidden by a zone in karidns.conf of the same name": said by the delta only (dplan_hide_push()) */
 
 void syslog(int priority, const char *format, ...) {
     (void)priority;
@@ -66,6 +67,7 @@ void syslog(int priority, const char *format, ...) {
         const char *msg = va_arg(ap, const char *);
         va_end(ap);
         if (strncmp(msg, "[DB] hot list: ", 15) == 0) g_hot_log++;       /* (dbreg_hot_emit(): zones left out for their long names, said once) */
+        if (strncmp(msg, "[DB] zone ", 10) == 0 && strstr(msg, " from the DB is hidden by a zone in karidns.conf")) g_hide_log++;
         const char *key = "[GC] Freeing deleted zone '";
         if (strncmp(msg, key, strlen(key)) == 0) {
             pthread_mutex_lock(&g_gc_log_lock);
@@ -2398,6 +2400,63 @@ static void test_dir_hidden_and_shared(void) {
     zone_retire_process(true);
 }
 
+/* A DB zone that the next delta adds while the index already has a zone of the same name is hidden by the delta (dplan_hide_push(); D-PRIO).
+ * No way to it is known (a rebuild marks the registry's zones and drops the queue; no catalog member is made over a DB zone, D17-1): the state is
+ * made by hand, as a bug would make it: the hidden element is shown again and queued after the rebuild that put the zone of karidns.conf in. */
+static bool cb_unhide(void *ud, const char *view, const dbreg_zone_t *z) {
+    (void)view;
+    if (strcmp(z->name, (const char *)ud) == 0) {
+        dbreg_zone_t *w = (dbreg_zone_t *)(uintptr_t)z;
+        w->shadowed = false;
+        w->shadow_by = DBREG_SH_NONE;
+    }
+    return true;
+}
+
+static void test_dir_hide_on_delta(void) {
+    printf("[TEST] zone directory: the delta hides a DB zone behind the zone of karidns.conf that is in the index...\n");
+    write_zone_file("hq.zone", "hq.test.", "192.0.2.5");
+    char zf[300];
+    snprintf(zf, sizeof(zf), "%s/hq.zone", g_dir);
+    server_config_t *cfg0 = load_conf("view \"default\" { match-clients { any; }; };\n");
+    rebuild(cfg0);
+    zone_db_entry_t *dbz = add_zone("default", "hq.test.", 5, 1, 9101);
+    CHECK(dbz && snapshot_apply_db_delta() == 1);
+    server_config_t *cfg1 = load_conf("view \"default\" { match-clients { any; }; zone \"hq.test\" { type master; file \"%s\"; }; };\n", zf);
+    rebuild(cfg1);
+    dbreg_info_t info[1];
+    CHECK(dbreg_find_info("default", "hq.test.", info, 1) == 1 && info[0].shadowed && info[0].shadow_by == DBREG_SH_CONFIG);
+    {
+        dbreg_cursor_t cur;
+        memset(&cur, 0, sizeof(cur));
+        bool done = false;
+        for (int round = 0; round < 10 && !done; round++) done = dbreg_walk(&cur, cb_unhide, (void *)"hq.test.");
+        CHECK(done);
+    }
+    CHECK(dbreg_find_info("default", "hq.test.", info, 1) == 1 && !info[0].shadowed);
+    CHECK(dbreg_test_queue_elem("default", "hq.test.") && dbreg_pending_count() == 1);
+    int hid0 = g_hide_log;
+    snapshot_apply_db_delta();
+    CHECK(dbreg_pending_count() == 0 && g_hide_log == hid0 + 1);                    /* the delta hid it (its warning) */
+    CHECK(dbreg_find_info("default", "hq.test.", info, 1) == 1 && info[0].shadowed && info[0].shadow_by == DBREG_SH_CONFIG);   /* hidden again, by the zone of karidns.conf */
+    {
+        zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+        view_snapshot_t *v = snapshot_find_view(s, "default");
+        zdir_elem_t *e = zdir_find_exact(v, "hq.test.");
+        CHECK(e && (e->kind & ZDIR_K_STATIC) && zdir_entry(e) != dbz && zdir_entry(e)->source == ZONE_SRC_CONFIG);   /* the zone of karidns.conf still answers */
+        CHECK(iter_count(v, "hq.test.") == 1 && zdir_count(v) == 1);
+        CHECK(dbreg_snapshot_entry(s, "default", "hq.test.") == NULL);
+        release_zone_snapshot(s);
+    }
+    rebuild(cfg0);                                                                       /* the zone { } goes: the DB zone comes back */
+    {
+        zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+        CHECK(dbreg_snapshot_entry(s, "default", "hq.test.") == dbz);
+        release_zone_snapshot(s);
+    }
+    dbreg_reset();
+    zone_retire_process(true);
+}
 /* The replaced entry of an element in the index (a DB zone that becomes another kind of zone): the tick list follows it. */
 static void test_dir_replaced_entry_ticks(void) {
     printf("[TEST] zone directory: an element whose entry is replaced (the tick list is rebuilt)...\n");
@@ -3776,6 +3835,7 @@ int main(void) {
     test_dir_delta_in_place();
     test_dir_garbage_order();
     test_dir_hidden_and_shared();
+    test_dir_hide_on_delta();
     test_dir_replaced_entry_ticks();
     test_dir_bytes_per_zone();
     test_zone_bytes();
