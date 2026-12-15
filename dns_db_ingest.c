@@ -766,9 +766,15 @@ static void sane_copy(char *dst, size_t cap, const char *s, size_t n) {
  * turned into a view name.  false: no database block, or too many views. */
 static bool build_config(ing_t *g, ing_cfg_t *snap) {
   bool ok = false;
-  db_recon_sources_refresh();
-  rcu_aux_read_lock();
-  const server_config_t *cfg = acquire_config_snapshot();
+  const server_config_t *cfg;
+  for (uint64_t gen = 0, seen;; gen = seen) {            /* (the sources are compared for the configuration the CONFIG is made of: one that came in between is looked at again) */
+    db_recon_sources_refresh();
+    rcu_aux_read_lock();
+    cfg = acquire_config_snapshot();
+    seen = cfg ? cfg->generation : 0;
+    if (seen == gen) break;
+    rcu_aux_read_unlock();
+  }
   if (cfg && cfg->database.enabled) {
     const database_config_t *db = &cfg->database;
     bool sqlite = db->driver && strcmp(db->driver, "sqlite3") == 0;

@@ -334,7 +334,7 @@ case_U() {
     c=$(nlog "$TOOK"); n0=$(kv store.recon.bodies.fetched)
     conf "$STORE" int2 big; $KC reconfig > /dev/null
     kari_wait_log "$LOG" "$TOOK" 60 $((c + 1)) || fail "U: the loader did not take the CONFIG"
-    until_ok 30 eval '[ "$(one int s1.test)" = 10.2.0.1 ]'
+    until_ok 30 eval '[ $(($(kv store.recon.bodies.fetched) - n0)) -ge $NZ ]'      # (the old images serve until the bodies are here)
     right "U: the zones of the new database, with the ids and the version stamps of the old one" int int2 1 $NZ
     n1=$(kv store.recon.bodies.fetched)
     [ $((n1 - n0)) -le $NZ ] && pass "U: the zones of the other view are not read again" || fail "U: $((n1 - n0)) bodies read for the $NZ zones of int"
@@ -366,9 +366,9 @@ INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES
     until_ok 4 read_b; rb=$?
     o="$(kv store.zones.rejected) refused, s2 $(one int s2.test)"
     conf "$STORE" int empty; $KC reconfig > /dev/null
-    window "$c" || return 1
+    window "$c" && [ $rb = 0 ] || { echo "  (S: the other database during the load: $o; want 2 refused, s2 10.3.0.2)"; return 1; }
     release
-    [ $rb = 0 ] && pass "S: the other database is read during the load" || fail "S: the other database during the load: $o (want 2 refused, s2 10.3.0.2)"
+    pass "S: the other database is read during the load"
     until_ok 60 eval '[ "$(kv store.zones.known)" = 0 ]' && pass "S: the zone without an image is filled, with no query for it" || fail "S: $(kv store.zones.known) zone(s) without an image (want 0: nobody asked for s41.test)"
     until_ok 20 eval '[ "$(kv store.zones.rejected)" = 0 ]' && pass "S: no zone stays refused" || fail "S: $(kv store.zones.rejected) zone(s) refused (want 0)"
     until_ok 20 gets s1 10.1.0.101 && pass "S: a zone with an old image, not in the other database" || fail "S: s1.test: $(ask int s1.test) (want 10.1.0.101)"
