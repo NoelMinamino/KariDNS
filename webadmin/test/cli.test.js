@@ -545,7 +545,7 @@ test('the server: audit-retention prunes the audit log in batches at the sweep, 
     close: async () => {},
   });
   const p = main([], { stdout: sink(), stderr: sink(), proc: f.proc, deps: f.deps });
-  await sleep(100);
+  for (let i = 0; i < 1000 && !f.log.lines.some((l) => l.startsWith('info audit: deleted')); i++) await sleep(10);
   f.proc.emit('SIGTERM');
   assert.equal(await p, 0);
   assert.deepEqual(calls.filter(([s]) => s.includes('prune_audit')).map(([, a]) => a), [[30], [30], [30]]);
