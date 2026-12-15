@@ -175,6 +175,7 @@ static void send_config(void) {
     if (!g_signer_wait) kdb_enc_u8(&g_enc, 9, 0);
     if (g_store) kdb_enc_u8(&g_enc, 10, 1);
     kdb_enc_end(&g_enc);
+    if (g_fetch.fd >= 0 && !g_enc.err) write_all(g_fetch.fd, g_enc.buf, g_enc.len);      /* (the requests are read with the CONFIG that stands before them on their own stream) */
     send_enc(g_main.fd);
 }
 

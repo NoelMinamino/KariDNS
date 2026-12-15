@@ -60,12 +60,20 @@ typedef struct {
     uint8_t body[KDB_MAX_BODY];
     uint8_t buf[65536];
     bool eof;
+    bool skip_cfg;                              /* the fetch stream: ch_next() passes the CONFIGs, which come before the requests ... */
+    unsigned ncfg;                              /* ... and counts them */
 } ch_t;
 
 static void ch_init(ch_t *c, int fd, kdb_dir_t dir) {
     c->fd = fd;
     c->eof = false;
+    c->skip_cfg = false;
+    c->ncfg = 0;
     kdb_framer_init(&c->fr, dir, c->body, sizeof(c->body));
+}
+static void ch_init_fetch(ch_t *c, int fd, kdb_dir_t dir) {
+    ch_init(c, fd, dir);
+    c->skip_cfg = true;
 }
 
 /* the next message, waiting up to ms; false: none (or the end of the stream, c->eof) */
@@ -79,6 +87,8 @@ static bool ch_next(ch_t *c, kdb_msg_t *m, int ms) {
                 printf("  decode: %s\n", why);
                 return false;
             }
+            if (m->type == KDB_T_CONFIG) c->ncfg++;
+            if (m->type == KDB_T_CONFIG && c->skip_cfg) continue;
             return true;
         }
         if (rc != KDB_MORE) return false;
@@ -106,6 +116,14 @@ static void ch_send(int fd, kdb_enc_t *e) {
         break;
     }
     kdb_enc_reset(e);
+}
+
+/* HELLO of a loader that has only the zone image: the Backend sends no request before it, and the CONFIG before the first one */
+static void send_hello(int fd, kdb_enc_t *e) {
+    kdb_enc_begin(e, KDB_T_HELLO);
+    kdb_enc_u16(e, 1, KDB_VERSION); kdb_enc_str(e, 2, "test-loader"); kdb_enc_str(e, 3, "sqlite3"); kdb_enc_u32(e, 4, 4243); kdb_enc_u32(e, 5, KDB_FEAT_IMAGE); kdb_enc_u32(e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_end(e);
+    ch_send(fd, e);
 }
 
 /* ---------------------------------------------------------------- zone data: the zone image of a small zone (tests/db/zimg_msgs.h) */
@@ -517,6 +535,267 @@ static void test_kq_rebuild(void) {
     close(sp[1]);
 }
 
+/* ---------------------------------------------------------------- the views change while requests are out */
+/* a configuration with these views ("default" is always the first), in force: the directory is rebuilt, the ingest thread told */
+static void views_cfg(const char *dbextra, const char *views) {
+    static server_config_t pool[32];
+    static int used;
+    const size_t cap = strlen(views) + 1024;
+    char *conf = malloc(cap);
+    CHECK(conf != NULL && used < 32);
+    if (!conf || used >= 32) return;
+    snprintf(conf, cap, "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; memory-limit 1024g; %s }; };\n"
+             "view \"default\" { match-clients { any; }; };\n%s", dbextra, views);
+    server_config_t *c = &pool[used++];
+    CHECK(parse_named_conf(conf, c) == 0);
+    free(conf);
+    rebuild_zone_db_from_config(c, false);
+    atomic_store_explicit(&g_config_db.active, c, memory_order_release);
+    db_ingest_config_changed();
+}
+static bool wait_cfg(ch_t *mainc, kdb_msg_t *m) {
+    while (ch_next(mainc, m, 10000))
+        if (m->type == KDB_T_CONFIG) return true;
+    return false;
+}
+/* the next request for vz.test. on the fetch stream (or what else ch_next() gives); the summaries of the zones of the tests before are answered on the way */
+static bool vnext(ch_t *c, kdb_msg_t *m, int ms) {
+    static kdb_enc_t e;
+    while (ch_next(c, m, ms)) {
+        if (m->type != KDB_T_FETCH_REQ || strcmp(m->u.fetch_req.name, "vz.test.") == 0) return true;
+        const kdb_fetch_req_t r = m->u.fetch_req;
+        send_failed(c->fd, &e, r.view, r.name, r.request_id);
+    }
+    return false;
+}
+/* ... with this view number and mode; its id.  The CONFIGs before it are counted in c->ncfg */
+static uint64_t vreq(ch_t *c, const char *zone, uint16_t view, uint8_t mode) {
+    kdb_msg_t m;
+    const bool ok = vnext(c, &m, 10000) && m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, zone) == 0 && m.u.fetch_req.view == view && m.u.fetch_req.mode == mode;
+    CHECK_MSG(ok, "want a request for %s in view %u mode %u, got type %04x name %s view %u mode %u", zone, view, mode, m.type, m.type == KDB_T_FETCH_REQ ? m.u.fetch_req.name : "-",
+              m.type == KDB_T_FETCH_REQ ? m.u.fetch_req.view : 0, m.type == KDB_T_FETCH_REQ ? m.u.fetch_req.mode : 0);
+    return ok ? m.u.fetch_req.request_id : 0;
+}
+static uint32_t vserial(const char *view, const char *zone) {                  /* the serial of the zone in memory, 0: not in memory */
+    zone_db_entry_t *const en = dbreg_lookup_entry(view, zone);
+    return en ? atomic_load(&en->serial) : 0;
+}
+static bool wait_wake(const char *view, const char *zone, bool failed) {
+    park_key_t k;
+    while (wake_next(&k, 10000))
+        if (park_key_is(&k, view, zone)) return k.failed == failed;
+    return false;
+}
+
+static bool make_cold(const char *view, const char *zone) {                    /* (a queued NOTIFY holds the zone; the control thread takes it, here it is the test) */
+    char qv[KARIDNS_VIEW_NAME_MAX], qz[256];
+    for (int i = 0; i < 500 && vserial(view, zone) != 0; i++) {
+        while (dbreg_notify_pop(qv, sizeof(qv), qz, sizeof(qz))) {}
+        if (!dbreg_test_evict(view, zone)) usleep(10000);
+    }
+    return vserial(view, zone) == 0;
+}
+
+#define VINT "view \"int\" { match-clients { any; }; database-file \"/nonexistent/int.db\"; };\n"
+#define VINT2 "view \"int\" { match-clients { any; }; database-file \"/nonexistent/int2.db\"; };\n"
+#define VEXT "view \"ext\" { match-clients { any; }; database-file \"/nonexistent/ext.db\"; };\n"
+static void test_views_change(int ctrl, kdb_enc_t *e) {
+    printf("[the views change while requests are out]\n");
+    static ch_t mc, fc;
+    kdb_msg_t m;
+    int a[2], f[2];
+    drain_wakes();
+    views_cfg("", VINT VEXT);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, a) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, f) == 0);
+    hand_over(ctrl, a[1], f[1]);
+    ch_init(&mc, a[0], KDB_FROM_BACKEND);
+    ch_init_fetch(&fc, f[0], KDB_FROM_BACKEND);
+    send_hello(a[0], e);
+    CHECK(wait_cfg(&mc, &m) && m.u.config.n_views == 3);
+    /* vz.test. is in both views with the same id and the same serial: nothing in the registry tells the two apart */
+    kdb_enc_begin(e, KDB_T_BATCH_BEGIN);
+    kdb_enc_u64(e, 1, 1); kdb_enc_u8(e, 2, KDB_BATCH_STARTUP); kdb_enc_u64(e, 3, 0);
+    kdb_enc_end(e);
+    send_zone(a[0], e, 1, "vz.test.", 5, 0, 71);
+    send_zone(a[0], e, 2, "vz.test.", 5, 0, 71);
+    kdb_enc_begin(e, KDB_T_BATCH_END);
+    kdb_enc_u64(e, 1, 1); kdb_enc_u32(e, 2, 2); kdb_enc_u32(e, 3, 0); kdb_enc_u32(e, 4, 0);
+    kdb_enc_end(e);
+    ch_send(a[0], e);
+    while (ch_next(&mc, &m, 10000) && m.type != KDB_T_BATCH_RESULT) {}
+    CHECK(m.type == KDB_T_BATCH_RESULT && m.u.batch_result.n_applied == 2);
+    for (int i = 0; i < 200 && (!elem_of("int", "vz.test.") || !elem_of("ext", "vz.test.")); i++) usleep(50000);
+    CHECK(elem_of("int", "vz.test.") && elem_of("ext", "vz.test."));
+    #define COLD(v) CHECK(make_cold(v, "vz.test."))
+    #define ASK(v, mode) CHECK(park_fetch_request(0, v, "vz.test.", KDB_FETCH_PRIO_QUERY, mode))
+    drain_wakes();
+
+    /* -- 1. int and ext change places: the request for int is made again with the new number; the answer to the first one, which names the number that is ext's now, is thrown away (it used to be installed in ext) */
+    COLD("int"); COLD("ext");
+    ASK("int", KDB_FETCH_FULL);
+    uint64_t id1 = vreq(&fc, "vz.test.", 1, KDB_FETCH_FULL);
+    CHECK(fc.ncfg == 1);                                                         /* (the CONFIG came before the first request) */
+    views_cfg("", VEXT VINT);
+    CHECK(wait_cfg(&mc, &m));
+    uint64_t id2 = vreq(&fc, "vz.test.", 2, KDB_FETCH_FULL);
+    CHECK(id2 > id1 && fc.ncfg == 2);
+    send_zone(f[0], e, 1, "vz.test.", 101, id1, 71);
+    send_zone(f[0], e, 2, "vz.test.", 102, id2, 71);
+    CHECK(wait_wake("int", "vz.test.", false));
+    CHECK_MSG(vserial("int", "vz.test.") == 102 && vserial("ext", "vz.test.") == 0, "int %u (want 102), ext %u (want 0: not asked for)", vserial("int", "vz.test."), vserial("ext", "vz.test."));
+
+    /* -- 2. the same with the body on its way: its beginning is here when the CONFIG changes, its end comes after it */
+    COLD("int");
+    ASK("int", KDB_FETCH_FULL);
+    id1 = vreq(&fc, "vz.test.", 2, KDB_FETCH_FULL);
+    zone_image_t *img = zi_zone("vz.test.", 111, NULL, NULL, 0);
+    zi_begin(e, 2, "vz.test.", 71, 111, 111, 0, id1, NULL, NULL, img->n_rrs, img->total_size);
+    zi_chunks(e, img, sizeof(zone_image_t), 0);
+    ch_send(f[0], e);
+    usleep(100000);                                                              /* (it is read; the checks hold as well when it is not) */
+    views_cfg("", VINT VEXT);
+    CHECK(wait_cfg(&mc, &m));                                                    /* (the body goes on before vreq() answers anything else: nothing may stand in the middle of it) */
+    zi_chunks(e, (const uint8_t *)img + sizeof(zone_image_t), img->total_size - sizeof(zone_image_t), 0);
+    kdb_enc_begin(e, KDB_T_ZONE_END);
+    kdb_enc_u64(e, 1, img->n_rrs);
+    kdb_enc_end(e);
+    ch_send(f[0], e);
+    zone_image_free(img);
+    id2 = vreq(&fc, "vz.test.", 1, KDB_FETCH_FULL);
+    send_zone(f[0], e, 1, "vz.test.", 112, id2, 71);
+    CHECK(wait_wake("int", "vz.test.", false));
+    CHECK_MSG(vserial("int", "vz.test.") == 112 && vserial("ext", "vz.test.") == 0, "int %u (want 112), ext %u (want 0)", vserial("int", "vz.test."), vserial("ext", "vz.test."));
+
+    /* -- 3. a summary: the serial of the answer to the old number does not get into the element of the other view */
+    COLD("int"); COLD("ext");
+    ASK("ext", KDB_FETCH_SUMMARY);
+    id1 = vreq(&fc, "vz.test.", 2, KDB_FETCH_SUMMARY);
+    views_cfg("", VEXT VINT);
+    id2 = vreq(&fc, "vz.test.", 1, KDB_FETCH_SUMMARY);
+    send_summary(f[0], e, 2, "vz.test.", 121, id1, 71);
+    send_summary(f[0], e, 1, "vz.test.", 122, id2, 71);
+    CHECK(wait_wake("ext", "vz.test.", false));
+    CHECK_MSG(zdir_serial(elem_of("ext", "vz.test.")) == 122 && zdir_serial(elem_of("int", "vz.test.")) != 121, "ext %u (want 122), int %u (not 121)", zdir_serial(elem_of("ext", "vz.test.")),
+              zdir_serial(elem_of("int", "vz.test.")));
+
+    /* -- 4. a CONFIG with the same views (park-timeout changes) goes out too, and the request stays as it is */
+    ASK("ext", KDB_FETCH_FULL);
+    id1 = vreq(&fc, "vz.test.", 1, KDB_FETCH_FULL);
+    unsigned nc = fc.ncfg;
+    views_cfg("park-timeout 1234;", VEXT VINT);
+    CHECK(!vnext(&fc, &m, 300) && !fc.eof && fc.ncfg == nc + 1);
+    send_zone(f[0], e, 1, "vz.test.", 131, id1, 71);
+    CHECK(wait_wake("ext", "vz.test.", false));
+    CHECK_MSG(vserial("ext", "vz.test.") == 131, "ext %u (want 131)", vserial("ext", "vz.test."));
+
+    /* -- 5. the same number, another database: the request is made again, what was read from the first file is thrown away */
+    COLD("int");
+    ASK("int", KDB_FETCH_FULL);
+    id1 = vreq(&fc, "vz.test.", 2, KDB_FETCH_FULL);
+    views_cfg("", VEXT VINT2);
+    id2 = vreq(&fc, "vz.test.", 2, KDB_FETCH_FULL);
+    CHECK(id2 > id1);
+    send_zone(f[0], e, 2, "vz.test.", 141, id1, 71);
+    send_zone(f[0], e, 2, "vz.test.", 142, id2, 71);
+    CHECK(wait_wake("int", "vz.test.", false) && vserial("int", "vz.test.") == 142);
+
+    /* -- 6. twice in quick succession: the last numbers count, one answer for each id */
+    COLD("int"); COLD("ext");
+    drain_wakes();
+    ASK("int", KDB_FETCH_FULL);
+    id1 = vreq(&fc, "vz.test.", 2, KDB_FETCH_FULL);
+    views_cfg("", VINT VEXT);
+    views_cfg("", "view \"first\" { match-clients { none; }; database none; };\n" VINT VEXT);
+    uint64_t last = 0;
+    uint16_t lastv = 0;
+    for (int i = 0; i < 2 && lastv != 2; i++) {                                  /* (the two can be one for the ingest thread) */
+        CHECK(vnext(&fc, &m, 10000) && m.type == KDB_T_FETCH_REQ && m.u.fetch_req.request_id > id1);
+        if (last) send_zone(f[0], e, lastv, "vz.test.", 150, last, 71);
+        last = m.u.fetch_req.request_id;
+        lastv = m.u.fetch_req.view;
+        if (!lastv) break;
+        if (i == 0 && lastv == 2) break;
+    }
+    CHECK_MSG(lastv == 2, "the last request names view %u (want 2)", lastv);
+    send_zone(f[0], e, 2, "vz.test.", 151, id1, 71);
+    send_zone(f[0], e, 2, "vz.test.", 152, last, 71);
+    CHECK(wait_wake("int", "vz.test.", false));
+    CHECK_MSG(vserial("int", "vz.test.") == 152 && vserial("ext", "vz.test.") == 0, "int %u (want 152), ext %u (want 0)", vserial("int", "vz.test."), vserial("ext", "vz.test."));
+
+    /* -- 7. views leave while requests are out: the queries of the view that is gone are told, the late answer with a number above the count does not close the stream (the loader was started again, and again), the
+     *       other view's request goes on */
+    COLD("int"); COLD("ext");
+    drain_wakes();
+    ASK("ext", KDB_FETCH_FULL);
+    const uint64_t ie = vreq(&fc, "vz.test.", 3, KDB_FETCH_FULL);
+    ASK("int", KDB_FETCH_FULL);
+    const uint64_t ii = vreq(&fc, "vz.test.", 2, KDB_FETCH_FULL);
+    views_cfg("", VINT);
+    id2 = vreq(&fc, "vz.test.", 1, KDB_FETCH_FULL);
+    CHECK(wait_wake("ext", "vz.test.", true));
+    send_zone(f[0], e, 3, "vz.test.", 161, ie, 71);
+    send_zone(f[0], e, 2, "vz.test.", 162, ii, 71);
+    send_zone(f[0], e, 1, "vz.test.", 163, id2, 71);
+    CHECK(wait_wake("int", "vz.test.", false) && vserial("int", "vz.test.") == 163);
+    CHECK(!vnext(&fc, &m, 100) && !fc.eof);
+    while (ch_next(&mc, &m, 0)) {}
+    CHECK(!mc.eof);
+
+    /* -- 8. the loader dies with a request out and the views change before the next one is up: the new loader gets the CONFIG, then the request with the number of now (the old number made it fail or
+     *       close the stream again and again) */
+    COLD("int");
+    drain_wakes();
+    ASK("int", KDB_FETCH_FULL);
+    id1 = vreq(&fc, "vz.test.", 1, KDB_FETCH_FULL);
+    close(a[0]);
+    close(f[0]);
+    views_cfg("", "view \"first\" { match-clients { none; }; database none; };\nview \"second\" { match-clients { none; }; database none; };\n" VINT);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, a) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, f) == 0);
+    hand_over(ctrl, a[1], f[1]);
+    ch_init(&mc, a[0], KDB_FROM_BACKEND);
+    ch_init(&fc, f[0], KDB_FROM_BACKEND);
+    CHECK(!ch_next(&fc, &m, 100) && !fc.eof);                                    /* (no request before the HELLO) */
+    send_hello(a[0], e);
+    CHECK(ch_next(&fc, &m, 10000) && m.type == KDB_T_CONFIG && m.u.config.n_views == 2);      /* (the two that take no database zones are not listed) */
+    id2 = vreq(&fc, "vz.test.", 3, KDB_FETCH_FULL);
+    CHECK(id2 > id1);
+    send_zone(f[0], e, 3, "vz.test.", 172, id2, 71);
+    CHECK(wait_wake("int", "vz.test.", false) && vserial("int", "vz.test.") == 172);
+    CHECK(wait_cfg(&mc, &m));
+
+    /* -- 9. a CONFIG of nearly KDB_MAX_BODY, twice, and a request behind them while the loader does not read: the stream holds them, and the order is right */
+    {
+        enum { NV = 1000 };
+        const size_t cap = NV * 1200;
+        char *vs = malloc(cap), pad[900];
+        CHECK(vs != NULL);
+        if (!vs) return;
+        memset(pad, 'p', sizeof(pad) - 1);
+        pad[sizeof(pad) - 1] = '\0';
+        for (int round = 0; round < 2; round++) {
+            size_t o = (size_t)snprintf(vs, cap, "%s", round ? "" : VINT);
+            for (int i = 0; i < NV; i++) o += (size_t)snprintf(vs + o, cap - o, "view \"big%04d%.40s\" { match-clients { none; }; database-file \"/nonexistent/%d/%s.db\"; };\n", i, pad, i, pad);
+            if (round) snprintf(vs + o, cap - o, "%s", VINT);
+            views_cfg("", vs);
+            CHECK(wait_cfg(&mc, &m) && m.u.config.n_views == NV + 2);           /* (the ingest thread has taken it; the fetch stream is not read here) */
+            CHECK_MSG(m.u.config.body_len > KDB_MAX_BODY - KDB_MAX_BODY / 16, "the CONFIG has %u octets (of %u)", m.u.config.body_len, KDB_MAX_BODY);
+        }
+        free(vs);
+        COLD("int");
+        drain_wakes();
+        ASK("int", KDB_FETCH_FULL);
+        ch_init_fetch(&fc, f[0], KDB_FROM_BACKEND);
+        id2 = vreq(&fc, "vz.test.", NV + 1, KDB_FETCH_FULL);
+        CHECK(fc.ncfg == 2 && !fc.eof);
+        send_zone(f[0], e, NV + 1, "vz.test.", 182, id2, 71);
+        CHECK(wait_wake("int", "vz.test.", false) && vserial("int", "vz.test.") == 182);
+    }
+    close(a[0]);
+    close(f[0]);
+    #undef COLD
+    #undef ASK
+}
+
 int main(void) {
     test_outq_room();
     test_kq_rebuild();
@@ -537,7 +816,7 @@ int main(void) {
 
     static ch_t mainc, fetchc;
     ch_init(&mainc, a[0], KDB_FROM_BACKEND);
-    ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
+    ch_init_fetch(&fetchc, f[0], KDB_FROM_BACKEND);
     kdb_enc_t e;
     kdb_enc_init(&e);
     kdb_msg_t m;
@@ -545,7 +824,7 @@ int main(void) {
 
     /* the handshake of the first stream gives the Backend its table of views (CONFIG) */
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&e);
     ch_send(a[0], &e);
     CHECK(ch_next(&mainc, &m, 5000) && m.type == KDB_T_CONFIG && m.u.config.n_views == 1);
@@ -2216,10 +2495,12 @@ int main(void) {
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, a2) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, f2) == 0);
     hand_over(c[0], a2[1], f2[1]);
     static ch_t fetch2;
-    ch_init(&fetch2, f2[0], KDB_FROM_BACKEND);
-    CHECK(ch_next(&fetch2, &m, 5000) && m.type == KDB_T_FETCH_REQ && m.u.fetch_req.request_id == id_open && strcmp(m.u.fetch_req.name, "r.test.") == 0);
-    CHECK(ch_next(&fetchc, &m, 1000) == false && fetchc.eof);                 /* the old fetch stream was closed */
-    send_failed(f2[0], &e, 0, "r.test.", id_open);
+    ch_init_fetch(&fetch2, f2[0], KDB_FROM_BACKEND);
+    CHECK(ch_next(&fetchc, &m, 5000) == false && fetchc.eof);                 /* the old fetch stream was closed */
+    CHECK(!ch_next(&fetch2, &m, 100) && !fetch2.eof && fetch2.ncfg == 0);     /* (nothing before the HELLO: the loader has no CONFIG to read a request with) */
+    send_hello(a2[0], &e);
+    CHECK(ch_next(&fetch2, &m, 5000) && m.type == KDB_T_FETCH_REQ && m.u.fetch_req.request_id > id_open && strcmp(m.u.fetch_req.name, "r.test.") == 0 && fetch2.ncfg == 1);
+    send_failed(f2[0], &e, 0, "r.test.", m.u.fetch_req.request_id);
     CHECK(wake_next(&k, 5000) && k.failed);
 
     /* -- bytes that are not KDB1: the fetch stream is closed, a request after that is answered at once */
@@ -2235,7 +2516,8 @@ int main(void) {
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, a3) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, f3) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, a4) == 0);
     hand_over(c[0], a3[1], f3[1]);
     static ch_t fetch3;
-    ch_init(&fetch3, f3[0], KDB_FROM_BACKEND);
+    ch_init_fetch(&fetch3, f3[0], KDB_FROM_BACKEND);
+    send_hello(a3[0], &e);
     usleep(100000);
     CHECK(park_fetch_request(0, "default", "r.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
     CHECK(ch_next(&fetch3, &m, 5000) && m.type == KDB_T_FETCH_REQ);
@@ -2255,9 +2537,9 @@ int main(void) {
         hand_over(c[0], a6[1], f6[1]);
         static ch_t main6, fetch6;
         ch_init(&main6, a6[0], KDB_FROM_BACKEND);
-        ch_init(&fetch6, f6[0], KDB_FROM_BACKEND);
+        ch_init_fetch(&fetch6, f6[0], KDB_FROM_BACKEND);
         kdb_enc_begin(&e, KDB_T_HELLO);
-        kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4243); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE | KDB_FEAT_FGP); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+        kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4243); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE | KDB_FEAT_FGP); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
         kdb_enc_end(&e);
         ch_send(a6[0], &e);
         CHECK(ch_next(&main6, &m, 5000) && m.type == KDB_T_CONFIG);
@@ -2309,7 +2591,8 @@ int main(void) {
         CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, a5) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, f5) == 0);
         hand_over(c[0], a5[1], f5[1]);
         static ch_t fetch5;
-        ch_init(&fetch5, f5[0], KDB_FROM_BACKEND);
+        ch_init_fetch(&fetch5, f5[0], KDB_FROM_BACKEND);
+        send_hello(a5[0], &e);
         usleep(100000);
         for (int w = 1; w < GS_W; w++) park_register_worker(w, -1);
         int nc = 0;
@@ -2905,7 +3188,8 @@ int main(void) {
             CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, a6) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, f6) == 0);
             hand_over(c[0], a6[1], f6[1]);                                                  /* a restarted loader: the same requests again on the new stream */
             static ch_t fetch6;
-            ch_init(&fetch6, f6[0], KDB_FROM_BACKEND);
+            ch_init_fetch(&fetch6, f6[0], KDB_FROM_BACKEND);
+            send_hello(a6[0], &e);
             kdb_msg_t again[4];
             for (int i = 0; i < 4; i++) CHECK(req_next(&fetch6, &again[i], 5000));
             CHECK(park_places_used() == 4);
@@ -2924,7 +3208,8 @@ int main(void) {
             int a8[2], f8[2];
             CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, a8) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, f8) == 0);
             hand_over(c[0], a8[1], f8[1]);                                                  /* and a fetch stream again for the stress below */
-            ch_init(&fetch5, f8[0], KDB_FROM_BACKEND);
+            ch_init_fetch(&fetch5, f8[0], KDB_FROM_BACKEND);
+            send_hello(a8[0], &e);
             f5[0] = f8[0];
             usleep(100000);
             drain_wakes();
@@ -2983,9 +3268,9 @@ int main(void) {
             hand_over(c[0], a9[1], f9[1]);
             static ch_t main9, fetch9;
             ch_init(&main9, a9[0], KDB_FROM_BACKEND);
-            ch_init(&fetch9, f9[0], KDB_FROM_BACKEND);
+            ch_init_fetch(&fetch9, f9[0], KDB_FROM_BACKEND);
             kdb_enc_begin(&e, KDB_T_HELLO);
-            kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4243); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+            kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4243); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
             kdb_enc_end(&e);
             ch_send(a9[0], &e);
             CHECK(ch_next(&main9, &m, 5000) && m.type == KDB_T_CONFIG);
@@ -3061,6 +3346,7 @@ int main(void) {
         #undef ST
     }
 
+    test_views_change(c[0], &e);
     usleep(300000);
     gc_snapshot_wait_idle();                          /* (the cleanup threads of the retired snapshots are joined, as the manager does before it forks) */
     printf("\n%d checks, %d failed\n", g_checks, g_failed);

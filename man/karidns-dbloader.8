@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-13" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-15" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -326,6 +326,13 @@ a restart makes a new pair of each and hands the Backend's two ends over
 together. It is a second KDB1 stream (see \fBdns_db_stream.h\fR) for the one
 thing that must not wait behind a batch: the Backend asks for one zone because a
 parked query waits for it.
+.IP \(bu 2
+\fB\fBCONFIG\fB.\fR The Backend sends every \fBCONFIG\fR on this stream too,
+before the first request and whenever it changes: a request is read with the
+\fBCONFIG\fR that stands before it, also while a load on the first stream goes
+on with an older one. When the views or their databases change, the loader drops
+the requests it has not begun, and the Backend makes the ones it still wants
+again, with the new view numbers, and throws away the answers to the old ones.
 .IP \(bu 2
 \fBRequests.\fR \fBFETCH_REQ\fR (request id, view, zone, priority 0 query / 1
 warm-up / 2 background, mode 0 the zone / 1 its summary; an optional range,

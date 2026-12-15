@@ -251,6 +251,12 @@ static void run_backend(const uint8_t *p, size_t n) {
                 k++;
             }
             if (k != m.u.config.n_views) abort();      /* the iterator sees exactly the validated entries */
+            static uint8_t prev[KDB_MAX_BODY];                  /* the CONFIG of before: a body has its own views, and whether two have the same ones does not depend on the order */
+            static size_t nprev;
+            if (!kdb_config_same_views(fr.body, fr.len, fr.body, fr.len)) abort();
+            if (kdb_config_same_views(prev, nprev, fr.body, fr.len) != kdb_config_same_views(fr.body, fr.len, prev, nprev)) abort();
+            memcpy(prev, fr.body, fr.len);
+            nprev = fr.len;
         } else if (fr.type == KDB_T_INVENTORY) {
             kdb_iter_t it;
             kdb_inventory_entry_t en;

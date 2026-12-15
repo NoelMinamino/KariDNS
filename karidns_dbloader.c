@@ -820,7 +820,9 @@ struct lio {
     uint64_t inv_entries, inv_seq;
     lreq_t req[LREQ_MAX];
     size_t nreq;
-    bool is_fetch;                           /* D1a: the fetch stream: the only message of the Backend is FETCH_REQ, queued in fq */
+    bool is_fetch;                           /* D1a: the fetch stream: the Backend sends CONFIG (fetch_take_cfg()) and FETCH_REQ, queued in fq */
+    uint8_t *fcfg_body;                      /* ... the body of the CONFIG that came last on it */
+    size_t fcfg_len;
     freq_t fq[FQ_MAX];
     size_t nfq;
     /* D1a: the fetch stream is served by a pool of workers (loader-threads of them) and read by the thread that owns the stream.  fq, nfq, fq_idle and
@@ -1787,6 +1789,7 @@ static const char *zone_type_reason(const char *type) {
  * reads the zone's own entry of zones[] (the Backend's version of it, copied by plan_diff()) and builds the ZONE_BEGIN /
  * ZONE_IMAGE / ZONE_END messages in memory, so a conversion that fails half way leaves nothing on the stream. */
 static void io_pump(struct lio *io);
+static void fetch_take_cfg(struct lio *io, const kdb_frame_t *fr, const kdb_msg_t *m);
 
 enum { ZR_UNCHANGED = 1, ZR_SENT, ZR_FAILED, ZR_FATAL };
 typedef struct {
@@ -6530,7 +6533,7 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
         io->failed = true;
         return;
     }
-    if (io->is_fetch != (m.type == KDB_T_FETCH_REQ)) {         /* D1a: the fetch stream carries FETCH_REQ and nothing else, the first stream never */
+    if (io->is_fetch ? m.type != KDB_T_FETCH_REQ && m.type != KDB_T_CONFIG : m.type == KDB_T_FETCH_REQ) {      /* D1a: the fetch stream carries FETCH_REQ and the CONFIG it is read with, the first stream never a FETCH_REQ */
         lg(LOG_ERR, "protocol error from the Backend: %s on the %s stream", kdb_type_name(m.type), io->is_fetch ? "fetch" : "first");
         io->failed = true;
         return;
@@ -6579,6 +6582,10 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
         break;
     }
     case KDB_T_CONFIG: {
+        if (io->is_fetch) {
+            fetch_take_cfg(io, fr, &m);
+            break;
+        }
         lcfg_t nc;
         if (cfg_from_msg(&m, &nc) != 0) {
             cfg_free(&nc);
@@ -7080,7 +7087,8 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
  * wait for it), takes the most urgent one (priority 0 before 1 before 2, the oldest first) and runs it through the same reader as a one-zone
  * reload (run_view() in fetch mode): its own database connection and snapshot, no batch, no inventory, no results.  The answer is ZONE_BEGIN ..
  * ZONE_IMAGE .. ZONE_END, a summary (mode 1: ZONE_BEGIN and ZONE_END with the summary flag) or ZONE_FAILED with the reason, each with the request
- * id.  The thread reads the configuration from a copy the main thread publishes whenever it takes a CONFIG into use. */
+ * id.  The configuration comes on the fetch stream too, before the requests that are read with it (dns_db_stream.h): the first stream's is taken between two loads, and the numbers of the views
+ * in the requests would mean other views until then. */
 static int g_fetch_fd = -1;
 static pthread_mutex_t g_fcfg_lock = PTHREAD_MUTEX_INITIALIZER;
 static lcfg_t g_fcfg;
@@ -7106,19 +7114,32 @@ static int cfg_dup(const lcfg_t *s, lcfg_t *d) {
     return 0;
 }
 
-static void fetch_publish_cfg(const lcfg_t *c) {
-    if (g_fetch_fd < 0) return;
+/* A CONFIG on the fetch stream: the workers read every request from now on with it.  When its views are not those of the one before, the queued requests are dropped: their view numbers are the old
+ * ones, and the Backend makes them again (a worker that has taken one answers it under its old id, which the Backend throws away). */
+static void fetch_take_cfg(struct lio *io, const kdb_frame_t *fr, const kdb_msg_t *m) {
     lcfg_t n;
-    if (cfg_dup(c, &n) != 0) {
+    uint8_t *body = malloc(fr->len);
+    if (cfg_from_msg(m, &n) != 0 || !body) {
         cfg_free(&n);
+        free(body);
         lg(LOG_ERR, "out of memory (the configuration for the fetch thread)");
+        io->failed = true;
         return;
     }
+    memcpy(body, fr->body, fr->len);
+    const bool same = io->fcfg_body && kdb_config_same_views(io->fcfg_body, io->fcfg_len, body, fr->len);
+    free(io->fcfg_body);
+    io->fcfg_body = body;
+    io->fcfg_len = fr->len;
+    pthread_mutex_lock(&io->fq_lock);
+    if (!same) io->nfq = io->nfbusy = 0;
     pthread_mutex_lock(&g_fcfg_lock);
     cfg_free(&g_fcfg);
     g_fcfg = n;
     g_fcfg_seq++;
     pthread_mutex_unlock(&g_fcfg_lock);
+    pthread_mutex_unlock(&io->fq_lock);
+    lgd(1, "fetch stream: CONFIG generation %llu", (unsigned long long)n.generation);
 }
 
 /* ZONE_FAILED for a request: the name of the request (canonical: the decoder checked it), source id 0, the reason.  not_read: the database could not be read (it is away, locked, a statement failed), or this
@@ -7698,6 +7719,7 @@ out:
     pthread_mutex_destroy(&io->fq_lock);
     pthread_mutex_destroy(&io->wlock);
     free(body);
+    free(io->fcfg_body);
     free(io);
     return NULL;
 }
@@ -8581,7 +8603,6 @@ static int run_stream(int fd) {
         status = EXIT_ERROR;
         goto done;
     }
-    fetch_publish_cfg(&io->cfg);                 /* D1a: the fetch thread (second stream) reads the sources from this copy */
     fetch_thread_start();
     if (io->cfg.store_proto) {                 /* 0.7 WP7a: no inventory; the cursors of the views came with the CONFIG */
         lg(LOG_INFO, "the store protocol is on: the loader lists the zones (MANIFEST) or follows the change log (CHANGES); it keeps no inventory");
@@ -8619,7 +8640,6 @@ static int run_stream(int fd) {
                 status = EXIT_ERROR;
                 goto done;
             }
-            fetch_publish_cfg(&io->cfg);
             if (diff) {
                 lg(LOG_NOTICE, "the database sources changed; comparing every zone with the Backend's");
                 need_load = true;

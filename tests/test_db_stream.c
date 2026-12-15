@@ -154,7 +154,7 @@ static void m_auto_status(kdb_enc_t *e, unsigned n) {
 /* a message of the given type that is well formed and acceptable in the state where the type is legal */
 static void m_valid(kdb_enc_t *e, uint16_t t) {
     switch (t) {
-    case KDB_T_HELLO: m_hello(e, 1); break;
+    case KDB_T_HELLO: m_hello(e, KDB_VERSION); break;
     case KDB_T_INVENTORY_REQ: m_inv_req(e); break;
     case KDB_T_BATCH_BEGIN: m_batch_begin(e, 7); break;
     case KDB_T_ZONE_BEGIN: m_zone_begin(e, 1, ZN, 10); break;
@@ -274,7 +274,7 @@ static kdb_rc_t sess_feed(sess_t *s, const uint8_t *p, size_t n, size_t chunk) {
 static void sess_to(sess_t *s, kdb_state_t st) {
     kdb_enc_t e;
     kdb_enc_init(&e);
-    if (st >= KDB_S_READY) m_hello(&e, 1);
+    if (st >= KDB_S_READY) m_hello(&e, KDB_VERSION);
     if (st >= KDB_S_IN_BATCH) m_batch_begin(&e, 7);
     if (st >= KDB_S_IN_ZONE) { m_zone_begin(&e, 1, ZN, 10); m_zone_image_part(&e, 10, 0, IMG_HDR); }
     CHECK(!e.err);
@@ -303,7 +303,7 @@ static void test_roundtrip_loader(void) {
     printf("[round trip: loader -> Backend]\n");
     kdb_enc_t e;
     kdb_enc_init(&e);
-    m_hello(&e, 1);
+    m_hello(&e, KDB_VERSION);
     m_inv_req(&e);
     m_batch_begin(&e, 7);
     m_profile(&e);
@@ -344,7 +344,7 @@ static void test_roundtrip_loader(void) {
                 if (rc != KDB_OK) goto done;
                 const kdb_msg_t *m = &s->m;
                 switch (idx) {
-                case 0: CHECK(m->type == KDB_T_HELLO && m->u.hello.proto == 1 && m->u.hello.pid == 1234);
+                case 0: CHECK(m->type == KDB_T_HELLO && m->u.hello.proto == KDB_VERSION && m->u.hello.pid == 1234);
                     CHECK(m->u.hello.driver.len == 7 && memcmp(m->u.hello.driver.p, "sqlite3", 7) == 0);
                     CHECK(m->u.hello.loader_version.len == 20); break;
                 case 1: CHECK(m->type == KDB_T_INVENTORY_REQ); break;
@@ -457,22 +457,22 @@ static void test_framer_rejects(void) {
     kdb_enc_init(&e);
     char reason[KDB_REASON_LEN];
 
-    m_hello(&e, 1);
+    m_hello(&e, KDB_VERSION);
     e.buf[0] = 'X';
     CHECK_RC("bad magic", send_in(KDB_S_AWAIT_HELLO, e.buf, e.len, NULL, reason), KDB_E_MAGIC);
     CHECK(strstr(reason, "magic") != NULL);
 
-    kdb_enc_reset(&e); m_hello(&e, 1);
+    kdb_enc_reset(&e); m_hello(&e, KDB_VERSION);
     e.buf[4] = 0x00; e.buf[5] = 0xFF;
     CHECK_RC("unknown type", send_in(KDB_S_AWAIT_HELLO, e.buf, e.len, NULL, NULL), KDB_E_TYPE);
-    kdb_enc_reset(&e); m_hello(&e, 1);
+    kdb_enc_reset(&e); m_hello(&e, KDB_VERSION);
     e.buf[4] = 0x00; e.buf[5] = 0x00;
     CHECK_RC("type 0", send_in(KDB_S_AWAIT_HELLO, e.buf, e.len, NULL, NULL), KDB_E_TYPE);
 
-    kdb_enc_reset(&e); m_hello(&e, 1);
+    kdb_enc_reset(&e); m_hello(&e, KDB_VERSION);
     e.buf[7] = 1;
     CHECK_RC("flags != 0", send_in(KDB_S_AWAIT_HELLO, e.buf, e.len, NULL, NULL), KDB_E_FLAGS);
-    kdb_enc_reset(&e); m_hello(&e, 1);
+    kdb_enc_reset(&e); m_hello(&e, KDB_VERSION);
     e.buf[6] = 0x80;
     CHECK_RC("flags high bit", send_in(KDB_S_AWAIT_HELLO, e.buf, e.len, NULL, NULL), KDB_E_FLAGS);
 
@@ -542,7 +542,7 @@ static void test_tlv_rejects(void) {
     CHECK_RC("duplicate tag", send_enc(KDB_S_AWAIT_HELLO, &e), KDB_E_TLV_DUP);
 
     /* unknown tags: beyond the table and 0 */
-    kdb_enc_reset(&e); m_hello(&e, 1);
+    kdb_enc_reset(&e); m_hello(&e, KDB_VERSION);
     kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_HELLO);
     kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "x"); kdb_enc_str(&e, 3, "y"); kdb_enc_u32(&e, 4, 1); kdb_enc_u8(&e, 7, 0);
     kdb_enc_end(&e);
@@ -897,7 +897,7 @@ static void test_backend_direction_rejects(void) {
       CHECK(rc == KDB_OK && m.u.batch_result.batch_id == 9 && m.u.batch_result.n_deleted == 4 && m.u.batch_result.store_error == (with ? 5u : 0u));
     }
     /* loader types on the Backend stream are unknown there */
-    kdb_enc_reset(&e); m_hello(&e, 1);
+    kdb_enc_reset(&e); m_hello(&e, KDB_VERSION);
     CHECK_RC("HELLO on Backend stream", decode_backend(&e, 2), KDB_E_TYPE);
     kdb_enc_free(&e);
 }
@@ -1017,11 +1017,11 @@ static void test_state_matrix(void) {
     /* HELLO twice, version mismatch */
     sess_init(s, &LIM);
     sess_to(s, KDB_S_READY);
-    kdb_enc_reset(&e); m_hello(&e, 1);
+    kdb_enc_reset(&e); m_hello(&e, KDB_VERSION);
     CHECK_RC("HELLO twice", sess_feed(s, e.buf, e.len, 0), KDB_E_STATE);
-    kdb_enc_reset(&e); m_hello(&e, 2);
+    kdb_enc_reset(&e); m_hello(&e, KDB_VERSION + 1);
     char reason[KDB_REASON_LEN];
-    CHECK_RC("version 2", send_in(KDB_S_AWAIT_HELLO, e.buf, e.len, NULL, reason), KDB_E_VERSION);
+    CHECK_RC("another version", send_in(KDB_S_AWAIT_HELLO, e.buf, e.len, NULL, reason), KDB_E_VERSION);
     CHECK(strstr(reason, "version") != NULL);
     kdb_enc_reset(&e); m_hello(&e, 0);
     CHECK_RC("version 0", send_enc(KDB_S_AWAIT_HELLO, &e), KDB_E_VERSION);
@@ -1186,7 +1186,7 @@ static void test_chunking(void) {
     printf("[byte-at-a-time == whole buffer]\n");
     kdb_enc_t e;
     kdb_enc_init(&e);
-    m_hello(&e, 1); m_inv_req(&e); m_batch_begin(&e, 7); m_profile(&e);
+    m_hello(&e, KDB_VERSION); m_inv_req(&e); m_batch_begin(&e, 7); m_profile(&e);
     m_zone_begin(&e, 0, ZN, 4); m_zone_image_n(&e, 4, 2); m_zone_end(&e, 4);
     m_zone_failed(&e); m_zone_delete(&e); m_batch_end(&e, 7, 1, 1, 1);
     size_t good_len = e.len;
@@ -1253,13 +1253,13 @@ static void test_encoder(void) {
         CHECK(kdb_enc_nest_end(&e) != 0);
     }
     kdb_enc_reset(&e);
-    m_hello(&e, 1);                                               /* the buffer is reusable after a reset */
+    m_hello(&e, KDB_VERSION);                                               /* the buffer is reusable after a reset */
     CHECK(!e.err && e.len > KDB_HEADER_LEN);
     CHECK(memcmp(e.buf, "KDB1", 4) == 0 && e.buf[4] == 0 && e.buf[5] == KDB_T_HELLO && e.buf[6] == 0 && e.buf[7] == 0);
     uint32_t bl = ((uint32_t)e.buf[8] << 24) | ((uint32_t)e.buf[9] << 16) | ((uint32_t)e.buf[10] << 8) | e.buf[11];
     CHECK(bl == e.len - KDB_HEADER_LEN);
     /* HELLO, byte by byte as written in the header comment: tag 1 = u16 version 1 */
-    CHECK(e.buf[12] == 0 && e.buf[13] == 1 && e.buf[14] == 0 && e.buf[15] == 2 && e.buf[16] == 0 && e.buf[17] == 1);
+    CHECK(e.buf[12] == 0 && e.buf[13] == 1 && e.buf[14] == 0 && e.buf[15] == 2 && e.buf[16] == 0 && e.buf[17] == KDB_VERSION);
     kdb_enc_free(&e);
     CHECK(kdb_type_name(KDB_T_ZONE_BEGIN)[0] == 'Z' && strcmp(kdb_type_name(0x7777), "?") == 0);
 }
@@ -1340,7 +1340,7 @@ static int gen_corpus(const char *dir) {
     kdb_enc_t e;
     kdb_enc_init(&e);
     int rc = 0;
-    m_hello(&e, 1); m_inv_req(&e); m_batch_begin(&e, 7); m_profile(&e);
+    m_hello(&e, KDB_VERSION); m_inv_req(&e); m_batch_begin(&e, 7); m_profile(&e);
     kdb_enc_begin(&e, KDB_T_ZONE_BEGIN); zb_required(&e, 1, ZN, 4); kdb_enc_str(&e, 9, "ixfr-history 5\n"); kdb_enc_str(&e, 10, "default"); kdb_enc_end(&e);
     m_zone_image_n(&e, 4, 2); m_zone_end(&e, 4);
     m_zone_failed(&e); m_zone_delete(&e); m_batch_end(&e, 7, 1, 1, 1);
@@ -1373,7 +1373,7 @@ static int gen_corpus(const char *dir) {
     m_zone_begin(&e, 0, "s.test.", 4); m_zone_image_n(&e, 4, 2); m_zone_end(&e, 4);
     rc |= write_seed(dir, "seed_install_secondary.bin", 0xD0, &e);
     kdb_enc_reset(&e);
-    m_hello(&e, 1); m_batch_begin(&e, 1);
+    m_hello(&e, KDB_VERSION); m_batch_begin(&e, 1);
     rc |= write_seed(dir, "seed_hello_batch_chunked.bin", 0x03, &e);
     kdb_enc_reset(&e);        /* B9: the auto reload report between two batches */
     m_batch_begin(&e, 2); m_batch_end(&e, 2, 0, 0, 0); m_auto_status(&e, 3); m_batch_begin(&e, 3); m_batch_end(&e, 3, 0, 0, 0);
@@ -2642,7 +2642,7 @@ static void test_store_proto(void) {
     kdb_enc_begin(&e, KDB_T_HELLO); kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "x"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 1); kdb_enc_u32(&e, 5, KDB_FEAT_STORE); kdb_enc_end(&e);
     CHECK_RC("HELLO with features", dec_loader(&e, &m, why), KDB_OK);
     CHECK(m.u.hello.features == KDB_FEAT_STORE);
-    kdb_enc_reset(&e); m_hello(&e, 1);
+    kdb_enc_reset(&e); m_hello(&e, KDB_VERSION);
     CHECK_RC("HELLO with the image feature only", dec_loader(&e, &m, why), KDB_OK);
     CHECK(m.u.hello.features == KDB_FEAT_IMAGE && m.u.hello.image_version == ZONE_IMAGE_VERSION);
     kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_HELLO); kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "x"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 1); kdb_enc_end(&e);
@@ -3258,7 +3258,7 @@ static void test_split_pages(void) {
 /* ---------------------------------------------------------------- 0.7 M3: zone images (HELLO KDB_FEAT_IMAGE, ZONE_BEGIN flag KDB_ZF_IMAGE, ZONE_IMAGE) */
 static void im_hello(kdb_enc_t *e, uint32_t features, bool with_version, uint32_t version) {
     kdb_enc_begin(e, KDB_T_HELLO);
-    kdb_enc_u16(e, 1, 1); kdb_enc_str(e, 2, "karidns-dbloader 0.7"); kdb_enc_str(e, 3, "sqlite3"); kdb_enc_u32(e, 4, 1234);
+    kdb_enc_u16(e, 1, KDB_VERSION); kdb_enc_str(e, 2, "karidns-dbloader 0.7"); kdb_enc_str(e, 3, "sqlite3"); kdb_enc_u32(e, 4, 1234);
     if (features) kdb_enc_u32(e, 5, features);
     if (with_version) kdb_enc_u32(e, 6, version);
     kdb_enc_end(e);
@@ -3577,6 +3577,64 @@ static int gen_corpus_image(const char *dir) {
     return rc;
 }
 
+/* ---------------------------------------------------------------- kdb_config_same_views(): do two CONFIGs name the same views and databases */
+typedef struct { const char *driver; unsigned n; struct { uint16_t idx; const char *name, *src, *conn; uint8_t shared; } v[3]; uint64_t gen; uint32_t pass; } sv_t;
+static void sv_enc(kdb_enc_t *e, const sv_t *c) {
+    kdb_enc_reset(e);
+    kdb_enc_begin(e, KDB_T_CONFIG);
+    kdb_enc_u64(e, 1, c->gen);
+    kdb_enc_str(e, 2, c->driver);
+    for (unsigned i = 0; i < c->n; i++) {
+        kdb_enc_nest_begin(e, 4);
+        kdb_enc_u16(e, 1, c->v[i].idx);
+        kdb_enc_str(e, 2, c->v[i].name);
+        if (c->v[i].src) kdb_enc_str(e, 3, c->v[i].src);
+        if (c->v[i].conn) kdb_enc_str(e, 4, c->v[i].conn);
+        kdb_enc_u8(e, 5, (uint8_t)i);
+        kdb_enc_u32(e, 6, 2);
+        kdb_enc_u32(e, 7, c->pass);                   /* (a limit: no view is another one because of it) */
+        kdb_enc_u64(e, 8, KDB_DEFAULT_MAX_ZONE_RECORDS);
+        kdb_enc_u64(e, 9, KDB_DEFAULT_MAX_ZONE_BYTES);
+        if (c->v[i].shared) kdb_enc_u8(e, 10, 1);
+        kdb_enc_nest_end(e);
+    }
+    kdb_enc_end(e);
+}
+static bool sv_same(const sv_t *a, const sv_t *b) {
+    kdb_enc_t x, y;
+    kdb_msg_t m;
+    char why[KDB_REASON_LEN];
+    kdb_enc_init(&x);
+    kdb_enc_init(&y);
+    sv_enc(&x, a);
+    sv_enc(&y, b);
+    CHECK_RC("a CONFIG to compare", dec_backend(&x, &m, why), KDB_OK);
+    CHECK_RC("a CONFIG to compare", dec_backend(&y, &m, why), KDB_OK);
+    const bool r = kdb_config_same_views(x.buf + KDB_HEADER_LEN, x.len - KDB_HEADER_LEN, y.buf + KDB_HEADER_LEN, y.len - KDB_HEADER_LEN);
+    CHECK(r == kdb_config_same_views(y.buf + KDB_HEADER_LEN, y.len - KDB_HEADER_LEN, x.buf + KDB_HEADER_LEN, x.len - KDB_HEADER_LEN));
+    kdb_enc_free(&x);
+    kdb_enc_free(&y);
+    return r;
+}
+static void test_config_same_views(void) {
+    const sv_t base = { "sqlite3", 2, { { 0, "int", "/v/int.db", NULL, 0 }, { 2, "ext", "/v/ext.db", NULL, 0 } }, 5, 1000 };
+    sv_t c = base;
+    CHECK(sv_same(&base, &c));
+    c.gen = 6; c.pass = 7;                          CHECK(sv_same(&base, &c));
+    c = base; c.v[1].idx = 3;                       CHECK(!sv_same(&base, &c));       /* another number */
+    c = base; c.v[1].name = "exx";                  CHECK(!sv_same(&base, &c));
+    c = base; c.v[1].name = "ex";                   CHECK(!sv_same(&base, &c));
+    c = base; c.v[1].src = "/v/ext2.db";            CHECK(!sv_same(&base, &c));       /* another database */
+    c = base; c.n = 1;                              CHECK(!sv_same(&base, &c));
+    c = base; c.v[1].src = NULL; c.v[1].shared = 1; CHECK(!sv_same(&base, &c));
+    c = base; c.v[0].name = "ext"; c.v[0].src = "/v/ext.db"; c.v[1].name = "int"; c.v[1].src = "/v/int.db";
+    CHECK(!sv_same(&base, &c));                                                       /* the two change places */
+    const sv_t pg = { "postgresql", 1, { { 0, "int", NULL, "/v/int.conn", 0 } }, 5, 1000 };
+    c = pg;                                         CHECK(sv_same(&pg, &c));
+    c.v[0].conn = "/v/ext.conn";                    CHECK(!sv_same(&pg, &c));
+    c = pg; c.driver = "sqlite3";                   CHECK(!sv_same(&pg, &c));
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--gen-corpus") == 0) return gen_corpus(argv[2]) ? 1 : 0;
     test_roundtrip_loader();
@@ -3596,6 +3654,7 @@ int main(int argc, char **argv) {
     test_fetch_stream_machine();
     test_hot_list();
     test_store_proto();
+    test_config_same_views();
     test_lookup_proto();
     test_split_pages();
     test_names();

@@ -44,7 +44,7 @@
  *   Duplicate, unknown or truncated tags, a wrong length, a missing R tag: protocol error.
  *
  * loader -> Backend
- *   HELLO (1)         1 proto_version u16 R (=1) | 2 loader_version str<=64 R | 3 driver str<=32 R | 4 pid u32 R |
+ *   HELLO (1)         1 proto_version u16 R (=KDB_VERSION) | 2 loader_version str<=64 R | 3 driver str<=32 R | 4 pid u32 R |
  *                     5 features u32 O (0.7 WP7a: bit0 KDB_FEAT_STORE: the loader speaks the store protocol below; bit1 KDB_FEAT_LOOKUP: it answers FETCH_REQ mode 2; bit2 KDB_FEAT_LOOKUP_BODY: it answers mode 3; absent = 0; 0.7 plan A, bit5 KDB_FEAT_FGP: it reads FETCH_REQ tag 9;
  *                     0.7 M3, bit3 KDB_FEAT_IMAGE: it sends the data of a zone as a zone image (ZONE_BEGIN with the image flag and ZONE_IMAGE messages); needs tag 6) |
  *                     6 image_version u32 O (0.7 M3: the version of the zone image format the loader builds, ZONE_IMAGE_VERSION of dns_zone_image.h; present exactly when
@@ -224,9 +224,12 @@
  *                     every handshake and at every change; the loader logs its messages up to that level (karidns-dbloader --debug at its start)
  *
  * The fetch stream (D1a, design 6.1) is a second KDB1 stream, made by the supervisor with the first.  It carries only what a
- * parked query waits for: FETCH_REQ from the Backend; from the loader, ZONE_BEGIN .. ZONE_IMAGE .. ZONE_END / ZONE_ABORT (PROFILE
+ * parked query waits for: CONFIG and FETCH_REQ from the Backend; from the loader, ZONE_BEGIN .. ZONE_IMAGE .. ZONE_END / ZONE_ABORT (PROFILE
  * before ZONE_BEGIN) or ZONE_FAILED for each request, every one with the request id.  No HELLO, no batches, no results: the
  * state machine starts in READY (kdb_sm_init_fetch()) and the Backend discards a zone it did not ask for.
+ * The CONFIG of the first stream is sent here as well, before the first FETCH_REQ and at every change: the loader reads a request with the CONFIG that stands before it in this stream, also while a
+ * load on the first stream goes on with an older one.  A CONFIG with other views (kdb_config_same_views()) ends the requests before it: the loader drops those it has not begun, and the Backend makes
+ * the ones it still wants again, with the new view numbers and new request ids, and throws away what comes for the old ids.
  */
 
 #include <stdint.h>
@@ -235,7 +238,7 @@
 #include "dns_wire.h" /* DNS_NAME_TEXT_SIZE */
 
 #define KDB_MAGIC "KDB1"
-#define KDB_VERSION 1
+#define KDB_VERSION 2                /* (2: the CONFIG goes out on the fetch stream too) */
 #define KDB_HEADER_LEN 12
 #define KDB_MAX_BODY (1u << 20)      /* every message */
 #define KDB_REASON_LEN 128
@@ -536,6 +539,9 @@ void kdb_auto_status_entries(const kdb_msg_t *m, kdb_iter_t *it);
 bool kdb_auto_status_entries_next(kdb_iter_t *it, kdb_auto_status_entry_t *out);
 void kdb_config_views(const kdb_msg_t *m, kdb_iter_t *it);
 bool kdb_config_views_next(kdb_iter_t *it, kdb_config_view_t *out);
+/* Do two CONFIG bodies have the same views: driver, number, name, source, connection file and mapping (shared_source) of each?  The Backend and the loader both ask this for the CONFIGs of the fetch
+ * stream, so they agree on when the requests before a CONFIG are over. */
+bool kdb_config_same_views(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen);
 void kdb_inventory_entries(const kdb_msg_t *m, kdb_iter_t *it);
 bool kdb_inventory_entries_next(kdb_iter_t *it, kdb_inventory_entry_t *out);
 /* 0.7 WP7a: the entries of MANIFEST and CHANGES */

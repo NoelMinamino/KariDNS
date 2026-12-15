@@ -1804,7 +1804,7 @@ static int db_life_start(bool with_v9) {
 static void db_hello(void) {
   kdb_msg_t m;
   kdb_enc_begin(&g_denc, KDB_T_HELLO);
-  kdb_enc_u16(&g_denc, 1, 1); kdb_enc_str(&g_denc, 2, "test-loader"); kdb_enc_str(&g_denc, 3, "sqlite3"); kdb_enc_u32(&g_denc, 4, 4242); kdb_enc_u32(&g_denc, 5, KDB_FEAT_IMAGE);
+  kdb_enc_u16(&g_denc, 1, KDB_VERSION); kdb_enc_str(&g_denc, 2, "test-loader"); kdb_enc_str(&g_denc, 3, "sqlite3"); kdb_enc_u32(&g_denc, 4, 4242); kdb_enc_u32(&g_denc, 5, KDB_FEAT_IMAGE);
   kdb_enc_u32(&g_denc, 6, ZONE_IMAGE_VERSION);
   kdb_enc_end(&g_denc);
   dsend();
