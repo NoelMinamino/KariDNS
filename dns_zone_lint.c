@@ -543,9 +543,7 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
 
 static bool is_cname(const zone_arena_t *arena, const char *name) {
     if (!arena->hash_table || arena->hash_size == 0) return false;
-    uint32_t hash = calc_fnv1a_str(name);
-    size_t idx = hash & (arena->hash_size - 1);
-    for (int j = arena->hash_table[idx]; j != -1; j = arena->records[j].next_record) {
+    for (int j = *zone_arena_slot(arena, name); j != -1; j = arena->records[j].next_record) {
         if (arena->records[j].type_code == 5 && domain_names_match_ci(arena->records[j].name, name)) {
             return true;
         }
@@ -571,9 +569,8 @@ static bool is_strict_subdomain_of(const char *name, const char *parent) {
 static uint8_t lint_sev(const zone_lint_in_t *in, int c) { return (in && in->chk) ? in->chk[c] : CHK_DEFAULT; }
 
 /* review zone_lint: the checks below used to scan every record for every record (O(n^2): hours for a zone of 10^5+ RRs).
- * They look names up in the arena's hash index instead (build_zone_index(): case-insensitive FNV-1a of the owner,
- * chains in record order).  A name is looked up in its two root forms ("a.example." / "a.example"), as
- * domain_names_match_ci() compares them, and the smallest matching index is taken, so the findings come out in the
+ * They look names up in the arena's hash index instead (build_zone_index(), zone_arena_slot(): both root forms of a name,
+ * "a.example." / "a.example", are in one chain, and the chains are in record order), so the findings come out in the
  * order of the old scans.  Without an index (no caller lints one) the arena is scanned. */
 typedef bool (*lint_pred_t)(const dns_record_t *r, const void *ctx);
 
@@ -588,37 +585,24 @@ static long lint_at_from(const zone_arena_t *a, const char *name, size_t from, s
                 return (long)j;
         return -1;
     }
-    size_t slots[2] = { calc_fnv1a_str(name) & (a->hash_size - 1), calc_fnv1a_other_root_form(name) & (a->hash_size - 1) };
-    long best = -1;
-    for (int s = 0; s < (slots[1] == slots[0] ? 1 : 2); s++) {
-        for (int j = a->hash_table[slots[s]]; j != -1; j = a->records[j].next_record) {
-            if (best >= 0 && j >= best) break;   /* the chain is in record order */
-            const dns_record_t *r = &a->records[j];
-            if ((size_t)j < from || (size_t)j == skip || !r->name || !domain_names_match_ci(r->name, name) ||
-                (pred && !pred(r, ctx)))
-                continue;
-            best = j;
-            break;
-        }
+    for (int j = *zone_arena_slot(a, name); j != -1; j = a->records[j].next_record) {
+        const dns_record_t *r = &a->records[j];
+        if ((size_t)j >= from && (size_t)j != skip && r->name && domain_names_match_ci(r->name, name) && (!pred || pred(r, ctx))) return j;
     }
-    return best;
+    return -1;
 }
 
 /* R3-Z1 (review of 2026-12-11): the records of one name in index order, each once.  Asking lint_at_from() for the next one from j + 1 starts at the
- * head of the chain again and skips what is below `from`, so stepping through the M records of a name that way costs M^2 / 2; this keeps one cursor
- * in each of the two chains lint_at_from() looks in (the root-form slots) and takes the lower index, so the whole walk is one pass. */
-typedef struct { const zone_arena_t *a; const char *name; long cur[2]; size_t lin; bool hashed; } lint_iter_t;
+ * head of the chain again and skips what is below `from`, so stepping through the M records of a name that way costs M^2 / 2; this keeps a cursor
+ * in the chain, so the whole walk is one pass. */
+typedef struct { const zone_arena_t *a; const char *name; long cur; size_t lin; bool hashed; } lint_iter_t;
 
 static void lint_iter_init(lint_iter_t *it, const zone_arena_t *a, const char *name) {
     it->a = a;
     it->name = name;
     it->lin = 0;
-    it->cur[0] = it->cur[1] = -1;
     it->hashed = name && a->hash_table && a->hash_size;
-    if (!it->hashed) return;
-    size_t s0 = calc_fnv1a_str(name) & (a->hash_size - 1), s1 = calc_fnv1a_other_root_form(name) & (a->hash_size - 1);
-    it->cur[0] = a->hash_table[s0];
-    if (s1 != s0) it->cur[1] = a->hash_table[s1];
+    it->cur = it->hashed ? *zone_arena_slot(a, name) : -1;
 }
 
 /* the next record of the name, -1 at the end */
@@ -630,13 +614,12 @@ static long lint_iter_next(lint_iter_t *it) {
             if (a->records[it->lin].name && domain_names_match_ci(a->records[it->lin].name, it->name)) return (long)it->lin++;
         return -1;
     }
-    for (;;) {
-        int k = (it->cur[0] >= 0 && (it->cur[1] < 0 || it->cur[0] < it->cur[1])) ? 0 : (it->cur[1] >= 0 ? 1 : -1);
-        if (k < 0) return -1;
-        long j = it->cur[k];
-        it->cur[k] = a->records[j].next_record;
+    while (it->cur >= 0) {
+        const long j = it->cur;
+        it->cur = a->records[j].next_record;
         if (a->records[j].name && domain_names_match_ci(a->records[j].name, it->name)) return j;
     }
+    return -1;
 }
 
 static long lint_first_at(const zone_arena_t *a, const char *name, size_t skip, lint_pred_t pred, const void *ctx) {
@@ -657,7 +640,7 @@ static bool lint_not_beside_cname(const dns_record_t *r, const void *ctx) {
  * (N TXT at one owner and "is there an NS here", N MX with one target and "is that a CNAME") walks the owner's chain N times, M records long each:
  * N x M.  The answer depends on the name only, so it is asked once.  A table that cannot grow (no memory) just does not remember. */
 typedef struct { const char **key; long *val; size_t cap, n; bool own;   /* own: the names are copied (the caller's buffer changes) */
-                 bool via_is_cname; /* the answer is is_cname() of the name (0 or -1), which looks in one chain only */ } lint_memo_t;
+                 bool via_is_cname; /* the answer is is_cname() of the name (0 or -1) */ } lint_memo_t;
 
 static void lint_memo_free(lint_memo_t *m) {
     if (m->own)
@@ -1026,7 +1009,7 @@ static void lint_wildcard(const zone_lint_in_t *in, const zone_arena_t *arena, k
 /* the hash of what compare_records(a, b, true) compares: the owner (without case), type, visibility and the canonical RDATA (two records that it
  * calls equal have the same hash; the text of the RDATA stands in for a RDATA that has no canonical form: only the same text is equal then) */
 static uint32_t lint_dup_hash(const dns_record_t *r, uint8_t *buf) {
-    uint32_t h = calc_fnv1a_str(r->name);
+    uint32_t h = (uint32_t)zone_build_hash(r->name, 0);
 #define LINT_MIX(v) (h = (h ^ (uint32_t)(v)) * 16777619u)
     LINT_MIX(r->type_code);
     LINT_MIX((uint64_t)r->tinydns_ttd);
@@ -1097,8 +1080,7 @@ static void lint_dup_records(const zone_lint_in_t *in, const zone_arena_t *arena
     for (size_t i = 0; i < arena->count; i++) {
         const dns_record_t *a = &arena->records[i];
         if (!a->name) continue;
-        size_t slot = calc_fnv1a_str(a->name) & (arena->hash_size - 1);
-        for (int j = arena->hash_table[slot]; j != -1; j = arena->records[j].next_record) {
+        for (int j = *zone_arena_slot(arena, a->name); j != -1; j = arena->records[j].next_record) {
             const dns_record_t *b = &arena->records[j];
             if ((size_t)j <= i || !b->name || b->type_code != a->type_code || !domain_names_match_ci(a->name, b->name)) continue;
             if (!compare_records(a, b, true)) continue;

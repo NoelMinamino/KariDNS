@@ -682,7 +682,7 @@ static int life1(void) {
   zone_db_entry_t *p = ent("p.test.");
   install(p, 2, XFR_ORIGIN_XFR, now, 0);
   refresh_end(p, XFR_OUT_TRANSFERRED, now);                               /* (its primaries change in life 2) */
-  /* M6: a member whose unique-id changes during its transfer: the copy its old entry writes is deleted again (no stale copy) */
+  /* M6, R2-12: a member whose unique-id changes during its transfer: its old entry writes no copy */
   const char *mn[1] = { "m.test." }, *u1[1] = { "u1" }, *u2[1] = { "u2" };
   catalog_members(mn, u1, 1);
   wait_pass();
@@ -695,7 +695,8 @@ static int life1(void) {
   xfr_store_counters_t c4 = ctr();
   if (m1) refresh_end(m1, XFR_OUT_TRANSFERRED, now);
   xfr_store_counters_t c5 = ctr();
-  CHECK_EQ(c5.orphans_deleted, c4.orphans_deleted + 1);
+  CHECK_EQ(c5.puts, c4.puts);
+  CHECK_EQ(c5.orphans_deleted, c4.orphans_deleted);
   CHECK(!rec("m.test.", XFR_K_MEMBER, &z));
   if (hold) release_zone_snapshot(hold);
   /* the copy of the new member (u2), and a member x.test whose catalog has not refreshed since the start: the GC keeps its copy (M6, per view) until it has */
@@ -1284,6 +1285,148 @@ static int life9(void) {
   rcu_aux_read_unlock();
   CHECK(zl > 0 && strstr(zs, "Store: not kept (the name is too long)") != NULL);
   g_extra_zones = "";
+  db_store_stop();
+  return g_failed;
+}
+
+/* life 10: a configuration without a catalog zone, whose secondary n.test leaves and comes back */
+static server_config_t *conf10(bool n, bool cat) {
+  char conf[2048];
+  snprintf(conf, sizeof(conf), "options { %s };\nview \"v1\" { match-clients { any; };\n  zone \"a.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; };\n%s%s};\n", g_store,
+           n ? "  zone \"n.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; };\n" : "",
+           cat ? "  zone \"cat.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; catalog-zone yes; };\n" : "");
+  server_config_t *c = calloc(1, sizeof(*c));                              /* (kept for the life of the child) */
+  if (!c || parse_named_conf(conf, c) != 0) { printf("  [FAIL] the configuration does not parse\n"); _exit(1); }
+  return c;
+}
+static void reconf10(bool n, bool cat) {
+  server_config_t *c = conf10(n, cat);
+  atomic_store_explicit(&g_config_db.active, c, memory_order_release);
+  rebuild_zone_db_from_config(c, false);
+}
+static int life10_start(bool n, bool cat) {
+  server_config_t *c = conf10(n, cat);
+  atomic_store_explicit(&g_config_db.active, c, memory_order_release);
+  xfr_store_want(true);
+  rebuild_zone_db_from_config(c, false);
+  char msg[1024];
+  int lvl = 0;
+  if (!db_store_frontend_open_cfg(c, false, (uid_t)-1, (gid_t)-1, msg, sizeof(msg), &lvl) || !db_store_start(c)) { printf("  [FAIL] the store: %s\n", msg); return -1; }
+  xfr_store_wait_start(5000);
+  wait_pass();
+  return 0;
+}
+/* the first pass that comes by stops before its GC decides, until it is let go */
+static _Atomic int g_pass_held, g_pass_go;
+static void pass_hold_hook(void) {
+  if (atomic_exchange(&g_pass_held, 1)) return;
+  for (int i = 0; i < 2000 && !atomic_load(&g_pass_go); i++) usleep(10000);
+}
+static int life10(void) {
+  printf("[life 10: a secondary comes back while a pass runs, no catalog in the configuration (R2-11)]\n");
+  rcu_aux_thread_pin();
+  if (life10_start(true, false) != 0) return 1;
+  const time_t now = time(NULL);
+  zone_db_entry_t *n = ent("n.test.");
+  CHECK(n != NULL);
+  if (!n) return 1;
+  install(n, 12, XFR_ORIGIN_XFR, now, 0);
+  refresh_end(n, XFR_OUT_TRANSFERRED, now);
+  store_zone_t z;
+  CHECK(rec("n.test.", XFR_K_CONFIG, &z) && z.serial == 12);
+  atomic_store(&xfr_store_test_pass_hook, pass_hold_hook);
+  reconf10(false, false);                                                  /* n.test leaves: the pass that this asks for has a snapshot without it */
+  for (int i = 0; i < 1000 && !atomic_load(&g_pass_held); i++) usleep(10000);
+  CHECK(atomic_load(&g_pass_held));
+  reconf10(true, false);                                                   /* ... and it is back before the GC of that pass */
+  atomic_store(&g_pass_go, 1);
+  wait_pass();
+  atomic_store(&xfr_store_test_pass_hook, NULL);
+  n = ent("n.test.");
+  const bool kept = rec("n.test.", XFR_K_CONFIG, &z);
+  printf("  the copy of n.test. %s, serial served %u\n", kept ? "is kept" : "was DELETED", n ? (unsigned)atomic_load(&n->serial) : 0);
+  CHECK(kept);
+  CHECK(n && atomic_load(&n->serial) == 12);                               /* (restored from it by the next pass) */
+  reconf10(false, false);                                                  /* it leaves for good: the GC that nothing disturbs deletes its copy */
+  wait_pass();
+  CHECK(!rec("n.test.", XFR_K_CONFIG, &z));
+  db_store_stop();
+  return g_failed;
+}
+
+/* life 11: n.test leaves the configuration while its copy is written (after the look at the entry, before the store writes) */
+static _Thread_local bool t_leave_in_put;
+static int leave_in_put(const char *op, uint32_t zid) {
+  (void)zid;
+  if (!t_leave_in_put || strcmp(op, "put") != 0) return 0;
+  t_leave_in_put = false;
+  reconf10(false, false);
+  xfr_store_wait_start(5000);                                              /* (the GC of the pass that this asks for finds no copy yet) */
+  return 0;
+}
+/* the end of the refresh of `old`, an entry whose zone has another entry (serial 12, its copy stored) by now: the copy stays as that entry wrote it, whatever the refresh ended with */
+static void old_entry_ends(const char *what, zone_db_entry_t *old, const char *zone, int kind) {
+  const time_t now = time(NULL);
+  const int outs[3] = { XFR_OUT_FAILED, XFR_OUT_UPTODATE, XFR_OUT_TRANSFERRED };
+  zone_db_entry_t *e = ent(zone);
+  CHECK(old != NULL && e != NULL && e != old);
+  if (!old || !e || e == old) return;
+  install(old, 10, XFR_ORIGIN_XFR, now, 0);
+  install(e, 12, XFR_ORIGIN_XFR, now, 0);
+  refresh_end(e, XFR_OUT_TRANSFERRED, now);
+  store_zone_t z;
+  xfr_state_t s;
+  CHECK(rec_state(zone, kind, &s, &z) && z.serial == 12);
+  for (int i = 0; i < 3; i++) {
+    const xfr_store_counters_t c0 = ctr();
+    refresh_end(old, outs[i], now + 1 + i);
+    const xfr_store_counters_t c1 = ctr();
+    const bool have = rec_state(zone, kind, &s, &z);
+    printf("  %s, outcome %d of the old entry: the copy has serial %u, %llu written, %llu deleted\n", what, outs[i], have ? (unsigned)z.serial : 0,
+           (unsigned long long)(c1.puts - c0.puts + c1.state_writes - c0.state_writes), (unsigned long long)(c1.orphans_deleted - c0.orphans_deleted));
+    CHECK(have && z.serial == 12 && !(s.flags & XFR_SF_FAILED));
+    CHECK(c1.puts == c0.puts && c1.state_writes == c0.state_writes && c1.orphans_deleted == c0.orphans_deleted && c1.put_errors == c0.put_errors);
+  }
+}
+static int life11(void) {
+  printf("[life 11: the refresh of an entry that was replaced ends after the copy of its successor was stored (R2-12)]\n");
+  rcu_aux_thread_pin();
+  store_test_write_fault = leave_in_put;
+  if (life10_start(true, true) != 0) return 1;
+  zone_db_snapshot_t *hold = acquire_retained_zone_snapshot();             /* (the old entries stay valid) */
+  if (!hold) { CHECK(hold != NULL); return 1; }
+  zone_db_entry_t *on = snapshot_get_zone_in_view(hold, "v1", "n.test."), *oc = snapshot_get_zone_in_view(hold, "v1", "cat.test.");
+  reconf10(false, false);
+  reconf10(true, true);
+  wait_pass();
+  old_entry_ends("a zone of karidns.conf", on, "n.test.", XFR_K_CONFIG);
+  old_entry_ends("a catalog zone", oc, "cat.test.", XFR_K_CATALOG);
+  const char *mn[1] = { "m.test." }, *u1[1] = { "u1" };
+  catalog_members(mn, u1, 1);
+  wait_pass();
+  zone_db_snapshot_t *hold2 = acquire_retained_zone_snapshot();
+  zone_db_entry_t *om = hold2 ? snapshot_get_zone_in_view(hold2, "v1", "m.test.") : NULL;
+  catalog_members(mn, u1, 0);                                              /* the member leaves its catalog and is back with the same unique-id */
+  catalog_members(mn, u1, 1);
+  wait_pass();
+  old_entry_ends("a catalog member", om, "m.test.", XFR_K_MEMBER);
+  if (hold2) release_zone_snapshot(hold2);
+  release_zone_snapshot(hold);
+  /* the look after the write: the entry is the zone's until its copy is being written */
+  zone_db_snapshot_t *hold3 = acquire_retained_zone_snapshot();
+  zone_db_entry_t *n = hold3 ? snapshot_get_zone_in_view(hold3, "v1", "n.test.") : NULL;
+  CHECK(n != NULL);
+  if (!n) return 1;
+  const xfr_store_counters_t c0 = ctr();
+  t_leave_in_put = true;
+  refresh_end(n, XFR_OUT_TRANSFERRED, time(NULL));
+  const xfr_store_counters_t c1 = ctr();
+  store_zone_t z;
+  CHECK(!t_leave_in_put);
+  CHECK_EQ(c1.puts, c0.puts + 1);
+  CHECK_EQ(c1.orphans_deleted, c0.orphans_deleted + 1);
+  CHECK(!rec("n.test.", XFR_K_CONFIG, &z));
+  release_zone_snapshot(hold3);
   db_store_stop();
   return g_failed;
 }
@@ -2035,6 +2178,10 @@ int main(void) {
   run_child(life8);
   snprintf(g_store, sizeof(g_store), "zone-store \"%s/store9\";", g_dir);
   run_child(life9);
+  snprintf(g_store, sizeof(g_store), "zone-store \"%s/store10\";", g_dir);
+  run_child(life10);
+  snprintf(g_store, sizeof(g_store), "zone-store \"%s/store11\";", g_dir);
+  run_child(life11);
   snprintf(g_store, sizeof(g_store), "zone-store \"%s/storer\";", g_dir);
   snprintf(g_sdir, sizeof(g_sdir), "%s/storer", g_dir);
   run_child(lifer1);

@@ -230,6 +230,10 @@ typedef struct {
    * sequence, then the serial of the SOA that ended the previous (addition) sequence */
   uint32_t ixfr_expected_serial;
   bool ixfr_bad_sequence;   /* the IXFR did not start from our serial or the sequences did not chain: ask for an AXFR */
+  bool ixfr_missing_axfr;   /* ixfr-missing-record axfr: so does a deletion of a record that the zone does not have; false (ignore): it is counted and the rest is applied */
+  uint32_t ixfr_missing;    /* those deletions, and the first of them */
+  uint16_t ixfr_missing_type;
+  char ixfr_missing_name[DNS_NAME_TEXT_SIZE];
   /* I2: the limits of one inbound transfer (0 = none; xfr_attempt() sets them from the zone / options): the RRs of the
    * zone being built and the octets of the messages read (the unsigned messages kept for TSIG are among them) */
   uint64_t max_records;
@@ -1613,6 +1617,8 @@ void dbreg_busy_clear(const char *view, const char *name);
 /* ZONE_DELETE: forget the zone; its entry leaves the view snapshot with the next snapshot_apply_db_delta().  1:
  * removed, 0: not registered or registered with another source id (nothing done), -1: the store could not delete the zone's record (the zone stays). */
 int dbreg_delete(const char *view, const char *name, int64_t source_id);
+enum { DBREG_OWN_NONE = 0, DBREG_OWN_KNOWN, DBREG_OWN_READY };
+int dbreg_own_zone(const char *view, const char *name, bool locked);     /* D17-1: does the database have a zone of this name, and can it answer (dns_snapshot_rcu.c) */
 /* Publish the queued additions and removals (beta design 4.4, D1a): the directory of each view is changed in place, element by
  * element (no copy of the index unless it has to grow), and a new snapshot that shares the directories is published; what left
  * the index is freed once the readers that can still see it are gone.  Returns the number of elements added plus removed,

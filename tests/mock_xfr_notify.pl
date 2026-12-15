@@ -21,6 +21,8 @@
 #         badnid       the same NID with RDATA of 9 octets: the secondary refuses the transfer
 #         hold         the serial is read from the file DIR/serial (--state DIR) at each request; an IXFR request whose serial is not below it gets the one
 #                      SOA; while DIR/hold exists a transfer stops after its first message ("HELD serial=<n>" in the log) and goes on when the file is gone
+#         missing      the zone that is asked for (any name), its serial from DIR/serial as in hold: an IXFR deletes www A 192.0.2.80, gone A and gone2 A, which
+#                      no version has, and adds www A 192.0.2.81; an AXFR of a serial above 10 has www A 192.0.2.81 and full A 192.0.2.99
 #       Logs "REQ qtype=<n>" per request.
 #   notify  --port P --name N
 #       Sends one NOTIFY (RFC 1996) to 127.0.0.1:P, again every second until it is answered (--timeout tries), and prints "NOTIFY rcode=<n>" or "NOTIFY none"
@@ -184,6 +186,33 @@ if ($cmd eq 'notify-sink') {
                 }
                 send_tcp_msg_ok($c, pack('n6', $id, 0x8400, 1, 2, 0, 0) . $question . a_rr("www.$o{zone}", '192.0.2.80') . soa_rr($o{zone}, $serial));
                 logline("SENT serial=$serial qtype=$qtype");
+                next;
+            }
+            if ($m eq 'missing') {
+                open my $sf, '<', "$o{state}/serial" or die "$o{state}/serial: $!";
+                chomp($serial = <$sf>);
+                close $sf;
+                (my $z = $qn) =~ s/\.$//;
+                my ($body, $an) = (soa_rr($z, $serial), 1);
+                if ($qtype == 251) {
+                    my ($sn, $se) = dec_name($q, $qe + 4);                  # the SOA in the authority section: the client's serial
+                    (undef, $se) = dec_name($q, $se + 10);
+                    (undef, $se) = dec_name($q, $se);
+                    my $theirs = unpack 'N', substr($q, $se, 4);
+                    if ($theirs < $serial) {
+                        $body .= soa_rr($z, $theirs) . a_rr("gone.$z", '192.0.2.9') . a_rr("www.$z", '192.0.2.80') . a_rr("gone2.$z", '192.0.2.9');
+                        $body .= soa_rr($z, $serial) . a_rr("www.$z", '192.0.2.81') . soa_rr($z, $serial);
+                        $an = 8;
+                    }
+                } elsif ($serial <= 10) {
+                    $body .= a_rr("www.$z", '192.0.2.80') . soa_rr($z, $serial);
+                    $an = 3;
+                } else {
+                    $body .= a_rr("www.$z", '192.0.2.81') . a_rr("full.$z", '192.0.2.99') . soa_rr($z, $serial);
+                    $an = 4;
+                }
+                send_tcp_msg($c, pack('n6', $id, 0x8400, 1, $an, 0, 0) . $question . $body);
+                logline("SENT zone=$z qtype=$qtype serial=$serial");
                 next;
             }
             my $rid = $m eq 'badid' ? ($id ^ 0x5a5a) : $id;

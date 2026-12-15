@@ -131,6 +131,70 @@ static int catalog_count(const zone_image_t *img, const char *name, uint16_t typ
     return n;
 }
 
+_Atomic uint64_t g_catalog_skipped;
+_Atomic bool g_catalog_recheck;
+static _Thread_local bool t_recheck;     /* catalog_recheck_tick(): the members that are passed over were said when the catalog came */
+
+/* does the view serve a catalog member of this name that has data? */
+static bool catalog_member_answers(const char *view, const char *name) {
+    zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
+    view_snapshot_t *vs = snapshot_find_view(snap, view);
+    zone_db_entry_t *e = vs ? zdir_entry(zdir_find_exact(vs, name)) : NULL;
+    const zone_version_t *v = e && e->is_catalog_member ? atomic_load_explicit(&e->rcu.active, memory_order_acquire) : NULL;
+    const bool has = v && v->image;
+    release_zone_snapshot(snap);
+    return has;
+}
+
+/* D17-1: a database zone of this name is in the way of the member (with the WARNING).  One that has no version yet leaves a member that answers where it is, until its body comes. */
+bool catalog_member_blocked(const char *catalog, const char *view, const char *name, bool locked) {
+    const int own = dbreg_own_zone(view, name, locked);
+    if (own == DBREG_OWN_NONE || (own == DBREG_OWN_KNOWN && !locked && catalog_member_answers(view, name))) return false;
+    /* (the first one: a delete of the zone since the look above found 0 here and asked for nothing, so it is looked at again) */
+    if (atomic_fetch_add(&g_catalog_skipped, 1) == 0 && dbreg_own_zone(view, name, locked) == DBREG_OWN_NONE) return false;
+    syslog(t_recheck ? LOG_DEBUG : LOG_WARNING, "[Catalog] Zone '%s' lists member '%s', which is a zone of the database of this server (view '%s'): the database zone is served, the member is not made",
+           catalog, name, view ? view : "");
+    return true;
+}
+
+static void catalog_recheck_one(zone_db_entry_t *e, const zone_config_t *zcfg, const char *view) {
+    uint64_t order;
+    do {                                  /* (a transfer may bring a new version, and apply its members, between the read of the old one and its change: the newest is applied last) */
+        order = atomic_load_explicit(&e->publish_order, memory_order_acquire);
+        catalog_process_membership(e, zcfg, view);
+    } while (atomic_load_explicit(&e->publish_order, memory_order_acquire) != order);
+}
+
+/* The control thread, once a second: a database zone left whose name a catalog may list.  Nothing is done when nothing asked for it. */
+void catalog_recheck_tick(void) {
+    if (!atomic_load_explicit(&g_catalog_recheck, memory_order_relaxed)) return;
+    atomic_store(&g_catalog_recheck, false);
+    uint64_t skipped = atomic_load(&g_catalog_skipped);
+    t_recheck = true;
+    rcu_aux_read_lock();
+    server_config_t *cfg = acquire_config_snapshot();
+    zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
+    for (view_config_t *v = cfg ? cfg->views : NULL; v; v = v->next)
+        for (zone_config_t *z = v->zones; z; z = z->next) {
+            zone_db_entry_t *e = z->is_catalog ? snapshot_get_zone_in_view(snap, v->name, z->domain) : NULL;
+            if (e) catalog_recheck_one(e, z, v->name);
+        }
+    for (size_t i = 0; snap && i < snap->view_count; i++) {             /* the catalog consumers of the database */
+        size_t n = 0;
+        zdir_elem_t *const *tick = zdir_tick_list(&snap->views[i], &n);
+        for (size_t k = 0; k < n; k++) {
+            zone_db_entry_t *e = zdir_entry(tick[k]);
+            const zone_config_t *zcfg = e && e->source == ZONE_SRC_DB && view_owns_elem(tick[k]) ? zone_entry_config(cfg, e) : NULL;
+            if (zcfg && zcfg->is_catalog) catalog_recheck_one(e, zcfg, zone_vname(e));
+        }
+    }
+    release_zone_snapshot(snap);
+    release_config_snapshot(cfg);
+    rcu_aux_read_unlock();
+    t_recheck = false;
+    (void)atomic_compare_exchange_strong(&g_catalog_skipped, &skipped, 0);       /* no member was passed over any more, here or by another thread meanwhile */
+}
+
 void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_config_t *catalog_cfg, const char *view_name) {
     if (!catalog_entry || !catalog_cfg) return;
 
@@ -215,6 +279,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
                         syslog(LOG_WARNING, "[Catalog] Zone '%s' generated member '%s' which collides with static config. Skipping.", catalog_entry->domain, norm_target);
                         continue;
                     }
+                    if (catalog_member_blocked(catalog_entry->domain, view_name, norm_target, false)) continue;
                     
                     // Extract unique_id
                     size_t prefix_len = name_len - suffix_len;
@@ -369,6 +434,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
     zone_db_snapshot_t *new_snap = rebuild_zone_db_snapshot(NULL, view_name, catalog_entry, catalog_cfg, new_desired, new_desired_count);
     if (!new_snap) {
         syslog(LOG_ERR, "[Catalog] Failed to rebuild zone DB snapshot; catalog membership update skipped for '%s'", catalog_entry->domain);
+        if (t_recheck) atomic_store(&g_catalog_recheck, true);            /* (out of memory: the next tick tries again) */
         return;
     }
     syslog(LOG_INFO, "[Catalog] Processed membership for '%s', desired members: %d", catalog_entry->domain, new_desired_count);

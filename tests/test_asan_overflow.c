@@ -2131,9 +2131,8 @@ int main() {
         #define CHECK_NAME_EXISTS(test_name, expected_val) do { \
             bool exists = false; \
             size_t name_len = strlen(test_name); \
-            uint32_t h = calc_fnv1a_str(test_name); \
-            size_t idx = h & (arena.hash_size - 1); \
-            for (int i = arena.hash_table[idx]; i != -1; i = arena.records[i].next_record) { \
+            const int idx = *zone_arena_slot(&arena, test_name); \
+            for (int i = idx; i != -1; i = arena.records[i].next_record) { \
                 if (strcasecmp(arena.records[i].name, test_name) == 0) { exists = true; break; } \
             } \
             if (!exists) { \
@@ -2188,9 +2187,8 @@ int main() {
                     if (p[pl - a_len - 1] != '.' || strcasecmp(p + pl - a_len, (apex)) != 0) break; \
                 } \
                 bool ex = false; \
-                uint32_t ph = calc_fnv1a_str(p); \
-                size_t pidx = ph & (arena.hash_size - 1); \
-                for (int i = arena.hash_table[pidx]; i != -1; i = arena.records[i].next_record) { \
+                const int pidx = *zone_arena_slot(&arena, p); \
+                for (int i = pidx; i != -1; i = arena.records[i].next_record) { \
                     if (strcasecmp(arena.records[i].name, p) == 0) { ex = true; break; } \
                 } \
                 if (!ex) { \
@@ -2351,9 +2349,8 @@ int main() {
         #define TEST_ENT_EXISTS(qname, expected) do { \
             bool found = false; \
             size_t nlen = strlen(qname); \
-            uint32_t h = calc_fnv1a_str(qname); \
-            size_t idx = h & (arena.hash_size - 1); \
-            for (int i = arena.hash_table[idx]; i != -1; i = arena.records[i].next_record) { \
+            const int idx = *zone_arena_slot(&arena, qname); \
+            for (int i = idx; i != -1; i = arena.records[i].next_record) { \
                 if (strcasecmp(arena.records[i].name, qname) == 0) { found = true; break; } \
             } \
             if (!found && arena.sorted_unique_names && arena.sorted_unique_count > 0) { \
@@ -2596,10 +2593,9 @@ int main() {
         }
 
         // Test in-bailiwick lookup for mail.example.com. (A + AAAA)
-        uint32_t mail_hash = calc_fnv1a_str("mail.example.com.");
-        size_t mail_idx = mail_hash & (arena.hash_size - 1);
+        const int mail_idx = *zone_arena_slot(&arena, "mail.example.com.");
         int mail_glue_count = 0;
-        for (int j = arena.hash_table[mail_idx]; j != -1; j = arena.records[j].next_record) {
+        for (int j = mail_idx; j != -1; j = arena.records[j].next_record) {
             if ((arena.records[j].type_code == 1 || arena.records[j].type_code == 28) &&
                 (strcasecmp(arena.records[j].name, "mail.example.com.") == 0 || strcasecmp(arena.records[j].name, "mail.example.com") == 0)) {
                 mail_glue_count++;
@@ -2613,10 +2609,9 @@ int main() {
         }
 
         // Test in-bailiwick lookup for sip.example.com. (A)
-        uint32_t sip_hash = calc_fnv1a_str("sip.example.com.");
-        size_t sip_idx = sip_hash & (arena.hash_size - 1);
+        const int sip_idx = *zone_arena_slot(&arena, "sip.example.com.");
         int sip_glue_count = 0;
-        for (int j = arena.hash_table[sip_idx]; j != -1; j = arena.records[j].next_record) {
+        for (int j = sip_idx; j != -1; j = arena.records[j].next_record) {
             if (arena.records[j].type_code == 1 &&
                 (strcasecmp(arena.records[j].name, "sip.example.com.") == 0 || strcasecmp(arena.records[j].name, "sip.example.com") == 0)) {
                 sip_glue_count++;
@@ -2709,12 +2704,11 @@ int main() {
             return 1;
         }
 
-        uint32_t apex_hash = calc_fnv1a_str("example.com.");
-        size_t apex_idx = apex_hash & (arena.hash_size - 1);
+        const int apex_idx = *zone_arena_slot(&arena, "example.com.");
         bool found_soa = false;
         bool found_rrsig_soa = false;
 
-        for (int i = arena.hash_table[apex_idx]; i != -1; i = arena.records[i].next_record) {
+        for (int i = apex_idx; i != -1; i = arena.records[i].next_record) {
             dns_record_t *rec = &arena.records[i];
             if (rec->type_code == 6) {
                 found_soa = true;
@@ -2738,7 +2732,7 @@ int main() {
         compress_ctx_t comp_ctx = {0};
         compress_ctx_init_packet(&comp_ctx);
 
-        for (int i = arena.hash_table[apex_idx]; i != -1; i = arena.records[i].next_record) {
+        for (int i = apex_idx; i != -1; i = arena.records[i].next_record) {
             dns_record_t *rec = &arena.records[i];
             if (rec->type_code == 6 || (rec->type_code == 46 && get_type_code(rec->rdata[0]) == 6)) {
                 if (serialize_dns_record(buf, sizeof(buf), &offset, rec, &comp_ctx, NULL, 0xFFFFFFFF) < 0) {
@@ -2786,13 +2780,12 @@ int main() {
             return 1;
         }
 
-        uint32_t sub_hash = calc_fnv1a_str("sub.example.com.");
-        size_t sub_idx = sub_hash & (arena.hash_size - 1);
+        const int sub_idx = *zone_arena_slot(&arena, "sub.example.com.");
         bool found_ns = false;
         bool found_ds = false;
         bool found_rrsig_ds = false;
 
-        for (int i = arena.hash_table[sub_idx]; i != -1; i = arena.records[i].next_record) {
+        for (int i = sub_idx; i != -1; i = arena.records[i].next_record) {
             dns_record_t *rec = &arena.records[i];
             if (rec->type_code == 2) {
                 found_ns = true;
@@ -2819,7 +2812,7 @@ int main() {
         compress_ctx_t comp_ctx = {0};
         compress_ctx_init_packet(&comp_ctx);
 
-        for (int i = arena.hash_table[sub_idx]; i != -1; i = arena.records[i].next_record) {
+        for (int i = sub_idx; i != -1; i = arena.records[i].next_record) {
             dns_record_t *rec = &arena.records[i];
             if (rec->type_code == 43) {
                 if (serialize_dns_record(buf, sizeof(buf), &offset, rec, &comp_ctx, NULL, 0xFFFFFFFF) < 0) {

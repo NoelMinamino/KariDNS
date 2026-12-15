@@ -2,7 +2,12 @@
 #include "dns_zone_image.h"
 #include "dns_utils.h"
 #include "dns_diag.h"   /* the codes only (dns_diag_code_t): parse_error_t.diag_code */
+#include "dns_siphash.h"
 #include <ctype.h>
+#include <stdatomic.h>
+#ifdef __linux__
+#include <sys/random.h>
+#endif
 
 /* Unescape a master-file string in place.  NULL = done, else why it cannot be kept: RFC 1035 5.1 \DDD is a decimal number 000-255, so
  * \300 is no octet (it used to lose its backslash and keep "300"; BIND reports a bad escape), and \000 would end a NUL-terminated string at
@@ -193,9 +198,7 @@ bool compare_records(const dns_record_t *a, const dns_record_t *b, bool ignore_t
 bool record_exists_in_arena(zone_arena_t *arena, const dns_record_t *target) {
   if (!arena->hash_table) return false;
   if (!target->name) return false;
-  uint32_t hash = calc_fnv1a_str(target->name);
-  size_t idx = hash & (arena->hash_size - 1);
-  for (int i = arena->hash_table[idx]; i != -1; i = arena->records[i].next_record) {
+  for (int i = *zone_arena_slot(arena, target->name); i != -1; i = arena->records[i].next_record) {
     if (compare_records(&arena->records[i], target, false)) return true;
   }
   return false;
@@ -3095,6 +3098,53 @@ uint32_t calc_fnv1a_strn(const char *str, size_t len) {
   }
   return hash;
 }
+/* M6: the hash of the tables that a build of a zone makes and throws away (ttl_group_probe() here, tmp_find() in dns_zone_image.c): SipHash-2-4 with a
+ * key that the process draws once, so nobody can choose names that share a slot; with FNV-1a 100,000 such names took minutes.  ASCII letters without case;
+ * one unescaped '.' at the end does not count (domain_names_match_ci()).  h: what goes before the text (the hash of another text; 0 = nothing).
+ * Two threads that draw the key at once agree on the words of the first to store them; 0 = not drawn yet. */
+static _Atomic uint64_t g_build_key[2];
+
+static uint64_t build_key_word(int i) {
+  uint64_t w = atomic_load_explicit(&g_build_key[i], memory_order_relaxed);
+  if (w == 0) {
+    uint64_t n = 0;
+#if defined(__linux__)
+    if (getrandom(&n, sizeof(n), 0) != (ssize_t)sizeof(n)) n = 0;   /* (dag is also built where the libc has no arc4random) */
+#elif !defined(_WIN32)                                              /* (Windows has only dag, which builds no zone) */
+    arc4random_buf(&n, sizeof(n));
+#endif
+    if (n == 0) n = 1;
+    w = atomic_compare_exchange_strong_explicit(&g_build_key[i], &w, n, memory_order_relaxed, memory_order_relaxed) ? n : w;
+  }
+  return w;
+}
+
+uint64_t zone_build_hash(const char *s, uint64_t h) {
+  const uint64_t key[2] = { build_key_word(0), build_key_word(1) };
+  size_t len = dns_name_len_no_root(s, strlen(s)), o = 0;
+  uint8_t buf[sizeof(h) + 256];
+  do {                                                              /* (a text longer than the buffer: the hash of each part goes before the next) */
+    if (h) {
+      memcpy(buf, &h, sizeof(h));
+      o = sizeof(h);
+    }
+    const size_t n = len < 256 ? len : 256;
+    size_t i = 0;
+    for (; n - i >= 8; i += 8) {                                    /* (eight octets at a time: 'A'..'Z' get the bit 0x20) */
+      uint64_t w;
+      memcpy(&w, s + i, 8);
+      const uint64_t low = w & 0x7f7f7f7f7f7f7f7fULL;
+      w |= ((low + 0x3f3f3f3f3f3f3f3fULL) & ~(low + 0x2525252525252525ULL) & ~w & 0x8080808080808080ULL) >> 2;
+      memcpy(buf + o + i, &w, 8);
+    }
+    for (; i < n; i++) buf[o + i] = (uint8_t)(s[i] >= 'A' && s[i] <= 'Z' ? s[i] | 0x20 : s[i]);
+    h = dns_siphash24(buf, o + n, key);
+    s += n;
+    len -= n;
+  } while (len);
+  return h;
+}
+
 static size_t next_pow2(size_t n) {
   size_t p = 8; /* S4: 小さいゾーンに 1 KiB の表を持たせない (以前は最小 256) */
   while (p < n)
@@ -3433,14 +3483,14 @@ static void select_nsec3_params(zone_arena_t *arena) {
  * cost N^2 string compares.  Open addressing; the slot holds the index of the first (lowest) record of the group, as records are added in
  * order.  `tab` has a power-of-two size above twice the record count, so a probe always ends.  find (add < 0) or find-or-add (add = index). */
 static int ttl_group_probe(int *tab, size_t mask, const zone_arena_t *arena, const char *name, uint16_t type, const dns_record_t *vis, int add) {
-  uint32_t h = (calc_fnv1a_str(name) ^ type) * 16777619u;
-  if (vis) {
-    h = (h ^ (uint8_t)vis->tinydns_loc[0]) * 16777619u;
-    h = (h ^ (uint8_t)vis->tinydns_loc[1]) * 16777619u;
-    h = (h ^ (uint32_t)vis->tinydns_ttd ^ (uint32_t)((uint64_t)vis->tinydns_ttd >> 32) ^ (vis->tinydns_ttl_countdown ? 0x9e3779b9u : 0)) * 16777619u;
-    h = (h ^ (vis->bind_location_tag ? calc_fnv1a_str(vis->bind_location_tag) : 0x51u)) * 16777619u;
-    h = (h ^ (vis->ecs_subnet_tag ? calc_fnv1a_str(vis->ecs_subnet_tag) : 0xa7u)) * 16777619u;
+  uint64_t h = 0;
+  if (vis) {                                                        /* (each part goes through the keyed hash: all of them can come from a transfer) */
+    h = (uint64_t)(uint8_t)vis->tinydns_loc[0] | (uint64_t)(uint8_t)vis->tinydns_loc[1] << 8 | (uint64_t)(vis->tinydns_ttl_countdown ? 1 : 0) << 16;
+    if (vis->tinydns_ttd) h = zone_build_hash("", h) ^ (uint64_t)vis->tinydns_ttd;
+    if (vis->bind_location_tag) h = zone_build_hash(vis->bind_location_tag, h) ^ 1u;
+    if (vis->ecs_subnet_tag) h = zone_build_hash(vis->ecs_subnet_tag, h) ^ 2u;
   }
+  h = zone_build_hash(name, h) ^ type;                              /* (the types of one name are slots next to each other) */
   for (size_t s = h & mask;; s = (s + 1) & mask) {
     int e = tab[s];
     if (e < 0) {
@@ -3578,10 +3628,9 @@ int build_zone_index(zone_arena_t *arena, bool harmonize_ttls) {
     dns_record_t *rec = &arena->records[i];
     if (!rec->name)
       continue;
-    uint32_t hash = calc_fnv1a_str(rec->name);
-    size_t idx = hash & (arena->hash_size - 1);
-    rec->next_record = arena->hash_table[idx];
-    arena->hash_table[idx] = i;
+    int *head = zone_arena_slot(arena, rec->name);
+    rec->next_record = *head;
+    *head = (int)i;
     if (rec->type_code == 47 && ((rec->generic_data && rec->generic_len >= 1) || (!rec->generic_data && rec->rdata_count >= 1 && rec->rdata[0]))) {
       nsec_cnt++;
     }
@@ -3680,7 +3729,7 @@ int validate_zone_dname(zone_arena_t *arena, parse_error_t *err) {
   for (size_t i = 0; i < arena->count; i++) {
     const dns_record_t *rec = &arena->records[i];
     if (!rec->name || rec->type_code != 39) continue;
-    size_t s = calc_fnv1a_str(rec->name) & set_mask;
+    size_t s = zone_build_hash(rec->name, 0) & set_mask;
     while (set[s] >= 0 && strcasecmp(arena->records[set[s]].name, rec->name) != 0)
       s = (s + 1) & set_mask;
     if (set[s] < 0) set[s] = (int)i;   /* (an owner with several DNAME RRs is in the set once) */
@@ -3694,7 +3743,7 @@ int validate_zone_dname(zone_arena_t *arena, parse_error_t *err) {
     while ((parent = strchr_unescaped(parent, '.')) != NULL) {
       parent++;
       if (*parent == '\0') break;
-      size_t s = calc_fnv1a_str(parent) & set_mask;
+      size_t s = zone_build_hash(parent, 0) & set_mask;
       while (set[s] >= 0) {
         if (strcasecmp(arena->records[set[s]].name, parent) == 0) {
           if (err) {
@@ -3781,8 +3830,7 @@ static int validate_zone_singletons(const zone_arena_t *arena, char *detail, siz
     }
     if (done[i >> 3] & (1u << (i & 7))) continue;
     long la = -2;   /* (canonical RDATA of a: made when the first RR of its class turns up) */
-    size_t idx = calc_fnv1a_str(a->name) & (arena->hash_size - 1);
-    for (int j = arena->hash_table[idx]; j != -1; j = arena->records[j].next_record) {
+    for (int j = *zone_arena_slot(arena, a->name); j != -1; j = arena->records[j].next_record) {
       const dns_record_t *b = &arena->records[j];
       if ((size_t)j <= i || (done[(size_t)j >> 3] & (1u << ((size_t)j & 7))) || b->type_code != a->type_code || !b->name || b->class_val != a->class_val || !domain_names_match_ci(a->name, b->name))
         continue;
@@ -3907,7 +3955,7 @@ int validate_zone_pdns_types(const zone_arena_t *arena, parse_error_t *err, char
   for (size_t i = 0; i < arena->count; i++) {
     const dns_record_t *r = &arena->records[i];
     if (r->type_code != DNS_TYPE_PDNS_ALIAS || (r->class_val != 1 && r->class_val != 0) || !r->name) continue;
-    size_t h = dns_name_hash_ci(r->name) & (cap - 1);
+    size_t h = zone_build_hash(r->name, 0) & (cap - 1);
     while (set[h] && !domain_names_match_ci(set[h], r->name)) h = (h + 1) & (cap - 1);
     set[h] = r->name;
   }
@@ -3915,7 +3963,7 @@ int validate_zone_pdns_types(const zone_arena_t *arena, parse_error_t *err, char
   for (size_t i = 0; i < arena->count && !bad; i++) {
     const dns_record_t *r = &arena->records[i];
     if ((r->type_code != 1 && r->type_code != 28) || (r->class_val != 1 && r->class_val != 0) || !r->name) continue;
-    size_t h = dns_name_hash_ci(r->name) & (cap - 1);
+    size_t h = zone_build_hash(r->name, 0) & (cap - 1);
     while (set[h]) {
       if (domain_names_match_ci(set[h], r->name)) { bad = r->name; break; }
       h = (h + 1) & (cap - 1);
@@ -4081,10 +4129,9 @@ int zone_arena_check_limits(const zone_arena_t *arena, const zone_limits_t *lim,
   for (size_t i = 0; i < arena->count && rc == 0; i++) {
     const dns_record_t *r = &arena->records[i];
     if (!r->name) continue;
-    size_t slot = calc_fnv1a_str(r->name) & (arena->hash_size - 1);
     size_t n = 0;
     bool first = true;
-    for (int j = arena->hash_table[slot]; j != -1; j = arena->records[j].next_record) {
+    for (int j = *zone_arena_slot(arena, r->name); j != -1; j = arena->records[j].next_record) {
       const dns_record_t *o = &arena->records[j];
       if (!o->name || !domain_names_match_ci(o->name, r->name)) continue;
       if ((size_t)j < i) { first = false; break; }   /* this name was grouped when its first record was visited */

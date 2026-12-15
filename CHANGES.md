@@ -16,6 +16,11 @@ ones the pull request bodies report; the host, load and method are in the pull r
 - **Zone transfers out of an expired secondary follow the query rule** (review of 2026-12-11, R2-1): a downstream secondary that
   transferred from an expired KariDNS secondary with `serve-stale no` (or past `secondary-stale-max`) now gets SERVFAIL + EDE 24 instead
   of the expired zone, as its queries did; with `serve-stale yes` (the default) and no `secondary-stale-max` nothing changes.
+- **A database zone wins over a catalog member of its name** (#465): a member of a catalog zone took the name of a zone of the server's own database
+  (the producer of the catalog could replace any of them). The member is not made now, with a WARNING that names the zone and the catalog, as for a
+  zone of `karidns.conf`; a database zone that arrives later takes the name from the member without a gap, and when it is deleted the member is made
+  without a command. Database zones that a catalog member hid until now are served after the upgrade: look for `hidden by catalog members` in
+  `karictl dbstatus` before it (docs/UPGRADING.md section 3).
 - **WebAdmin API: what a script may notice** (#463):
   - `POST /principals/{id}/credentials` with `reset-totp`, and `PUT` / `DELETE /principals/{id}/oidc` when they change or remove a link, revoke the API tokens of that user.
   - `GET .../rrsets`: a page holds at most 10,000 records, so it can have fewer RRsets than `limit`: follow `next_cursor` until it is `null`. An RRset of more records has its
@@ -1524,6 +1529,25 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **An answer could hold a name that points to itself** (#464): when the RRset of an extra type (MQTYPE) or a referral did not fit and was taken out of the answer, the table of the name
   compression kept the names of that part, and what was written there next could point to one of them, for example the SOA of a NODATA answer. Only names that are part of the
   answer are pointed to now.
+- **A secondary that came back during a pass over the stored copies lost its copy** (#465): a secondary zone of `karidns.conf` that was removed and configured again (or added, with a copy
+  in the store) while the server looked for copies of zones that are gone had its copy deleted; it had no data until the next refresh, and none after a restart without
+  a primary. Any rebuild of the configuration now puts the deletion off to the next pass; it did so only when the configuration had a catalog zone.
+- **The end of an old transfer deleted the stored copy of its zone** (#465): when a secondary zone was removed and came back (a reconfiguration, a change of its catalog) while a transfer
+  of it ran, the end of that transfer wrote the older version over the copy of the new zone and then deleted it: no copy until the next refresh. A transfer whose zone has been replaced
+  writes no copy any more, for zones of `karidns.conf`, catalog zones and their members as for zones of a database.
+- **Dynamic Update: a SOA in the message changed one of several SOA records** (#465): in a zone with a SOA for each group of clients (locations, tags) the other SOA records kept the old serial, so
+  some secondaries did not see the change. Every SOA record of the zone gets the new serial now, as with an UPDATE without a SOA.
+- **Dynamic Update: a CNAME, DNAME, SOA or WKS could replace the record of one group of clients** (#465): in a zone with tagged records (`$LOCATION`, `$ECS-SUBNET`, tinydns locations) the first record of
+  the type was replaced, whoever it was for. A record of an update has no tag, so it replaces the one without a tag now and leaves the others; when there is none without a tag, a CNAME,
+  DNAME or WKS is added, and a SOA replaces the first one as before.
+- **A large IXFR kept a secondary busy for a very long time** (#465): each deleted record was compared with every record of the zone. The record is looked up by its name now: 40,000 deletions in a
+  zone of 80,000 records take 0.1 s of CPU time instead of 22 s. The result is the same, also the order of the records.
+- **An IXFR that deletes a record the secondary does not have was applied without a word** (#465): the new option `ixfr-missing-record ignore|axfr;` (`options`, `view`, `zone`, `server`) says what happens.
+  `ignore`, the default, does what BIND 9.20 does: a WARNING, one for the transfer, and the rest is applied. `axfr`: a WARNING, and the whole zone is asked for at once.
+- **Names chosen to collide made the load of a zone very slow** (#465): 100,000 names with one value of the hash kept a start, a reload, a transfer or an UPDATE of that zone busy for minutes, as did
+  records of one name with chosen tinydns time stamps. The tables of a build and of its checks use a hash with a random key of the process now, and the difference of two versions that is kept for IXFR
+  is found along the sorted names of both. A reload of such a zone takes 0.5 seconds instead of 227, as long as of any zone of this size. A normal zone of 1,000,000 records: the first load takes 1 to 3 %
+  longer, a reload is about 7 % faster and an UPDATE about 3 %.
 - Test-timing flakes fixed on the way (#189, #190, #207, #231, #232, #235 and the `tests:` pull requests) change no
   behaviour.
 

@@ -294,6 +294,11 @@ bool compare_records(const dns_record_t *a, const dns_record_t *b, bool ignore_t
 bool record_exists_in_arena(zone_arena_t *arena, const dns_record_t *target);
 uint32_t calc_fnv1a_str(const char *str);
 uint32_t calc_fnv1a_strn(const char *str, size_t len);
+/* the keyed hash of the tables of a build (M6): the text without ASCII case and without a final root dot, h before it */
+uint64_t zone_build_hash(const char *s, uint64_t h);
+/* the head of the chain of an owner name in the arena's hash table (build_zone_index()).  Everything that fills or walks the table goes through here;
+ * both forms of a name, with the final root dot and without, are in one chain. */
+static inline int *zone_arena_slot(const zone_arena_t *a, const char *name) { return &a->hash_table[zone_build_hash(name, 0) & (a->hash_size - 1)]; }
 
 #define FNV1A_WILDCARD_PREFIX_HASH 0x23de6ae9u
 

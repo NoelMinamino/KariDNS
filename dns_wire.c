@@ -5402,7 +5402,7 @@ static bool type_may_coexist_with_cname(uint16_t type) {
 }
 
 static int update_bucket_head(const zone_arena_t *arena, const char *name) {
-    return arena->hash_table[calc_fnv1a_str(name) & (arena->hash_size - 1)];
+    return *zone_arena_slot(arena, name);
 }
 
 static bool update_rec_is_at(const dns_record_t *rec, const char *name) {
@@ -5443,10 +5443,12 @@ static uint32_t update_soa_serial(const dns_record_t *soa) {
 
 /* RFC 2136 §3.4.2.7: Update RR が置き換えるゾーンの RR か。CNAME, SOA と DNAME (RFC 6672 §5.2) は
  * 1 つしか置けないので RRset を置き換える。WKS は ADDRESS と PROTOCOL が同じなら置き換える。
- * それ以外は RDATA が同じ RR だけ。*/
+ * それ以外は RDATA が同じ RR だけ。SOA は呼び出し側が選ぶ。
+ * A record of the message has no location, time stamp or tag: it replaces only a record without one, the records that only some clients see stay */
 static bool update_replaces(const dns_record_t *zrr, const dns_record_t *rr) {
     uint16_t t = rr->type_code;
-    if (t == 5 || t == 6 || t == 39) return true;
+    if (!dns_record_same_visibility(zrr, rr)) return false;
+    if (t == 5 || t == 39) return true;
     if (t == 11) {
         uint8_t za[4], ra[4], zp, rp;
         if (update_wks_key(zrr, za, &zp) && update_wks_key(rr, ra, &rp) &&
@@ -5479,9 +5481,9 @@ static int update_append_record(zone_arena_t *standby, const dns_record_t *rec) 
     dns_record_preparse_cache(standby, new_rec);
 
     // In-flight chain linking
-    size_t hidx = calc_fnv1a_str(new_rec->name) & (standby->hash_size - 1);
-    new_rec->next_record = standby->hash_table[hidx];
-    standby->hash_table[hidx] = (int)standby->count;
+    int *head = zone_arena_slot(standby, new_rec->name);
+    new_rec->next_record = *head;
+    *head = (int)standby->count;
     standby->count++;
     return 0;
 }
@@ -5750,10 +5752,15 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
         if (conflict) continue;
 
         // SOA は頂点の SOA より新しいシリアル (RFC 1982) のときだけ置き換える。それ以外は無視 (§3.6)。
+        // 位置やタグの無い SOA を置き換える。無ければ最初に見つかった SOA。
+        int soa_idx = -1;
         if (type == 6) {
-            int soa_idx = -1;
-            for (int k = update_bucket_head(standby, name); k != -1 && soa_idx < 0; k = standby->records[k].next_record) {
-                if (update_rec_is_at(&standby->records[k], name) && standby->records[k].type_code == 6) soa_idx = k;
+            for (int k = update_bucket_head(standby, name); k != -1; k = standby->records[k].next_record) {
+                const dns_record_t *zrr = &standby->records[k];
+                if (!update_rec_is_at(zrr, name) || zrr->type_code != 6) continue;
+                const bool plain = !dns_record_is_restricted(zrr);
+                if (soa_idx < 0 || plain) soa_idx = k;
+                if (plain) break;
             }
             if (soa_idx < 0 || !serial_is_newer(update_soa_serial(&rr), update_soa_serial(&standby->records[soa_idx]))) continue;
         }
@@ -5767,7 +5774,7 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
         bool replaced = false;
         for (int k = update_bucket_head(standby, name); k != -1 && !replaced; k = standby->records[k].next_record) {
             dns_record_t *zrr = &standby->records[k];
-            if (!update_rec_is_at(zrr, name) || zrr->type_code != type || !update_replaces(zrr, &rr)) continue;
+            if (type == 6 ? k != soa_idx : (!update_rec_is_at(zrr, name) || zrr->type_code != type || !update_replaces(zrr, &rr))) continue;
             replaced = true;
             if (compare_records(zrr, &rr, false)) break; // 同じ RR (TTL も同じ): 変化なし
             int next = zrr->next_record;
@@ -5775,7 +5782,10 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
             zrr->next_record = next;
             dns_record_preparse_cache(standby, zrr);
             result.changed = true;
-            if (type == 6) result.soa_replaced = true;
+            if (type == 6) {
+                result.soa_replaced = true;
+                result.soa_serial = update_soa_serial(&rr);
+            }
         }
         if (replaced) continue;
 

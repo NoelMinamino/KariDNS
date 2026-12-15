@@ -173,6 +173,7 @@ tests/run_db_bgfetch_store_test.sh	7
 tests/run_db_bgfetch_test.sh	7
 tests/run_db_cache_store_test.sh	24
 tests/run_db_cache_test.sh	23
+tests/run_db_catalog_own_zone_test.sh	42
 tests/run_db_cold_burst_test.sh	146
 tests/run_db_cold_page_test.sh	39
 tests/run_db_converge_test.sh	45

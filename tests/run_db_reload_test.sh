@@ -17,8 +17,8 @@
 #     status and zonestatus answer at once, the parked client gets its answer when the loader runs again, a client times
 #     out after db-reload-timeout, and above 32 parked clients the next ones are refused;
 #   - D-PRIO: a zone of karidns.conf hides the database zone of the same name; the reload of that name reads the file zone;
-#   - D17-1: a catalog member with the name of a database zone wins (the database zone is hidden, in dbstatus and in the
-#     answers), comes back when the member goes away, and a database zone that arrives behind an existing member is hidden;
+#   - D17-1: a database zone with the name of a catalog member wins: no member is made of it, a database zone that arrives later takes the
+#     name of the member, and the member is made when the zone is deleted;
 #   - karictl --help lists the reload syntax and its examples run.
 #
 # Needs root (the server starts as root and drops to nobody, the loader must be root-owned).  SKIP otherwise, and when
@@ -282,8 +282,8 @@ printf '%s\n' "$OUT" | grep -q "^OK reloaded$" && pass "reload db5.test reads th
 OUT=$($KCTL zonestatus db5.test 2>&1)
 printf '%s\n' "$OUT" | grep -q "^OK serial=99 refresh=3600 retry=600 expire=86400$" && pass "zonestatus db5.test is the file zone's" || fail "zonestatus db5.test: '$OUT'"
 
-# ================================================================ D17-1: catalog members win
-echo "== D17-1: a catalog member with the name of a database zone wins"
+# ================================================================ D17-1: the database zone wins over a catalog member
+echo "== D17-1: a database zone with the name of a catalog member wins"
 add_catalog_members() {   # add_catalog_members NAME...  (the catalog zone gets a higher serial and one PTR per name)
     SERIAL=$((SERIAL + 1))
     {
@@ -296,36 +296,36 @@ SERIAL=1
 add_catalog_members db3.test db6.test
 OUT=$($KCTL reload catalog.test 2>&1)
 printf '%s\n' "$OUT" | grep -q "^OK reloaded$" && pass "the catalog zone was reloaded with two members" || fail "reload catalog.test: '$OUT'"
-kari_wait_log "$T/srv.log" "zone db3.test. from the DB is hidden by a catalog member of the same name" 10 && pass "log: db3.test is hidden by the catalog member" || { fail "no 'hidden by a catalog member' line"; grep -i "catalog" "$T/srv.log" | tail -5 | sed 's/^/         /'; }
-dbst db3.test | grep -q "status shadowed (hidden by a catalog member)" && pass "dbstatus db3.test: hidden by a catalog member" || { fail "dbstatus db3.test"; dbst db3.test | sed 's/^/         /'; }
-dbst | grep -q "hidden by catalog members" && pass "dbstatus summary counts it" || { fail "dbstatus summary"; dbst | sed 's/^/         /' | head -4; }
-[ "$(ans www.db3.test A)" != "192.0.2.30" ] && pass "www.db3.test no longer answers from the database" || fail "the database zone still answers behind the catalog member"
+kari_wait_log "$T/srv.log" "Zone 'catalog.test.' lists member 'db3.test.', which is a zone of the database" 10 && pass "log: no member is made of db3.test" || { fail "no 'is a zone of the database' line"; grep -i "catalog" "$T/srv.log" | tail -5 | sed 's/^/         /'; }
+dbst db3.test | grep -q "serial 30, status applied" && pass "dbstatus db3.test: applied" || { fail "dbstatus db3.test"; dbst db3.test | sed 's/^/         /'; }
+dbst | grep -q "hidden by catalog members" && { fail "dbstatus summary"; dbst | sed 's/^/         /' | head -4; } || pass "dbstatus summary: no zone is hidden by a catalog member"
+check_ans "www.db3.test still answers from the database" "192.0.2.30" www.db3.test A
 check_ans "the other database zones are not affected" "192.0.2.11" www.db1.test A
 # a database zone that arrives behind an existing member (db6.test is a member, not in the database yet)
+kari_wait_log "$T/srv.log" "Added new member 'db6.test.'" 10 && pass "log: db6.test is a member" || fail "db6.test is not a member"
 add_zone db6.test
 OUT=$($KCTL reload db6.test 2>&1); RC=$?
-printf '%s\n' "$OUT" | grep -q "^OK zone db6.test. (view [_a-z]*): loaded, serial 60, but hidden by a catalog member of the same name$" && pass "a new database zone behind a member: $OUT" || fail "reload db6.test: rc $RC '$OUT'"
-[ "$(ans www.db6.test A)" != "192.0.2.60" ] && pass "www.db6.test does not answer from the database" || fail "db6.test answers from the database"
-# the member of db3 goes away: the database zone comes back
+printf '%s\n' "$OUT" | grep -q "^OK zone db6.test. (view [_a-z]*): applied, serial 60$" && pass "a new database zone takes the name of a member: $OUT" || fail "reload db6.test: rc $RC '$OUT'"
+kari_wait_log "$T/srv.log" "member 'db6.test.' of catalog zone 'catalog.test.' (view '[_a-z]*') is removed: the database" 10 && pass "log: the member db6.test is removed" || fail "no 'is removed' line for db6"
+check_ans "www.db6.test A answers from the database" "192.0.2.60" www.db6.test A
+# the members go away and come back, and a full reconfiguration: nothing changes for the database zones
 add_catalog_members db6.test
-OUT=$($KCTL reload catalog.test 2>&1)
-kari_wait_log "$T/srv.log" "zone db3.test. (view '[_a-z]*') is served from the DB again: the catalog member is gone" 10 && pass "log: db3.test is served from the DB again" || fail "no 'served from the DB again' line"
-check_ans "www.db3.test A answers from the database again" "192.0.2.30" www.db3.test A
-dbst db3.test | grep -q "serial 30, status applied" && pass "dbstatus db3.test: applied again" || fail "dbstatus db3.test after the member left"
-add_catalog_members
-OUT=$($KCTL reload catalog.test 2>&1)
-kari_wait_log "$T/srv.log" "zone db6.test. (view '[_a-z]*') is served from the DB again: the catalog member is gone" 10 && pass "log: db6.test is served from the DB again" || fail "no 'served from the DB again' line for db6"
-check_ans "www.db6.test A answers from the database again" "192.0.2.60" www.db6.test A
-# a full reconfiguration lets the member win too (4.5): reconfig with the member present
-add_catalog_members db3.test
 $KCTL reload catalog.test > /dev/null 2>&1
-kari_wait_log "$T/srv.log" "zone db3.test. from the DB is hidden by a catalog member of the same name" 10 2 && pass "hidden again" || fail "db3.test not hidden the second time"
+check_ans "db3.test is no longer listed: www.db3.test A" "192.0.2.30" www.db3.test A
+add_catalog_members db3.test db6.test
+$KCTL reload catalog.test > /dev/null 2>&1
 OUT=$($KCTL reconfig 2>&1)
-printf '%s\n' "$OUT" | grep -q "^OK" && pass "reconfig with the member present: $OUT" || fail "reconfig: '$OUT'"
-dbst db3.test | grep -q "status shadowed (hidden by a catalog member)" && pass "still hidden after reconfig" || fail "dbstatus db3.test after reconfig"
+printf '%s\n' "$OUT" | grep -q "^OK" && pass "reconfig with both listed: $OUT" || fail "reconfig: '$OUT'"
+check_ans "www.db3.test A after the reconfig" "192.0.2.30" www.db3.test A
+check_ans "www.db6.test A after the reconfig" "192.0.2.60" www.db6.test A
+dbst db6.test | grep -q "serial 60, status applied" && pass "dbstatus db6.test: applied" || fail "dbstatus db6.test after the reconfig"
+# the database zone is deleted: its member is made, nothing but the delete is needed
+sq "DELETE FROM records WHERE domain_id = (SELECT id FROM domains WHERE name = 'db6.test'); DELETE FROM domains WHERE name = 'db6.test'"
+$KCTL reload db6.test > /dev/null 2>&1
+kari_wait_log "$T/srv.log" "Added new member 'db6.test.'" 10 2 && pass "log: db6.test was deleted from the database and is a member again" || fail "no member db6.test after the delete"
 add_catalog_members
 $KCTL reload catalog.test > /dev/null 2>&1
-kari_wait_log "$T/srv.log" "zone db3.test. (view '[_a-z]*') is served from the DB again: the catalog member is gone" 10 2 && pass "back again" || fail "db3.test did not come back"
+check_ans "www.db3.test A with an empty catalog" "192.0.2.30" www.db3.test A
 
 # ================================================================ loader restart
 echo "== loader restart: nothing is sent again; a change made while the loader was down is"

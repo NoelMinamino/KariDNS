@@ -43,6 +43,7 @@
 #include <sys/wait.h>
 
 #include "../dns_alias.h"
+#include "../dns_catalog_zone.h"
 #include "../dns_config_parser.h"
 #include "../dns_db_ingest.h"
 #include "../dns_db_recon.h"
@@ -618,6 +619,22 @@ static bool sold_waits(uint32_t zid, const zdir_elem_t *old, bool *waits) {
 static bool stored_only(const char *zone) {
     zref_t z;
     return zref_of(zone, &z) && z.entry == NULL && z.el == NULL && z.zid != ZREF_NOZID && z.zstate == ZREF_ST_ABSENT && dbreg_lookup_entry("default", zone) == NULL;
+}
+
+/* the name is served by a catalog member / a catalog's list of that one member (rebuild_zone_db_snapshot() takes it) */
+static bool member_served(const char *zone) {
+    rcu_aux_read_lock();
+    const zone_db_entry_t *e = zdir_entry(zdir_find_exact(snapshot_find_view(acquire_zone_snapshot(), "default"), zone));
+    const bool r = e && e->is_catalog_member;
+    rcu_aux_read_unlock();
+    return r;
+}
+static catalog_member_id_t *one_member(const char *zone) {
+    catalog_member_id_t *m = calloc(1, sizeof(*m));
+    CHECK(m != NULL);
+    snprintf(m->unique_id, sizeof(m->unique_id), "u1");
+    snprintf(m->domain, sizeof(m->domain), "%s", zone);
+    return m;
 }
 
 /* the calls of the name index that a lookup makes (the depth skip of design 2.2): ops that count and pass on */
@@ -2393,8 +2410,9 @@ static int run_mode(const char *mode) {
             CHECK(st_wins);
         }
     }
-    /* -- (round 3, the catalog sibling of EXTRA-2) a catalog member hides a zone of the store (D17-1); the member leaves (a catalog update): the zone of the store is never put in the index of
-     *    the heap directory (before: dplan of the catalog change put it there, and the delete of the store retired it while the index still had it), it is attached and answered */
+    /* -- (round 3, the catalog sibling of EXTRA-2) a zone of the store comes while a catalog member has its name: the zone wins (D17-1) and the member goes.  The zone of the store is never put in
+     *    the index of the heap directory (before: a plan put it there, and the delete of the store retired it while the index still had it), it is attached and answered.  Then the other order: the zone
+     *    is there first, in memory, only stored, or only known (no image): no member is made, until the zone is deleted */
     {
         static server_config_t cfgc;
         char confc[2048];
@@ -2413,31 +2431,23 @@ static int run_mode(const char *mode) {
         zone_db_entry_t *cat = find_zone_exact_in_view(snapshot_find_view(s, "default"), "cat.test.");
         release_zone_snapshot(s);
         CHECK(cat != NULL && catcfg != NULL);
+        CHECK(cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, one_member("cm1.test."), 1) != NULL);
+        CHECK(member_served("cm1.test."));
+        dbreg_cache_stats_t cp[2];
+        dbreg_cache_stats(&cp[0]);
+        /* (review L3) the room in the attach table that the plan asks for first is best effort: with none, the change is published all the same (before: the plan failed, and so did every change
+         * of every view, for as long as the table could not grow) and the zone is attached by store_unhide_locked() or, with no room there either, leaves memory */
+        db_store_test_attach_reserve_fail = 1;
         batch_begin(a[0], &e, 27, KDB_BATCH_DIFF);
         send_zone(a[0], &e, "cm1.test.", 3, 0, 170);
         batch_end(a[0], &e, &mainc, 27, 1, 0);
         dbdir_rec_t rc1;
-        CHECK(dbreg_lookup_entry("default", "cm1.test.") != NULL && dbdir()->rec_get("default", "cm1.test.", &rc1));
-        catalog_member_id_t *one = calloc(1, sizeof(*one));
-        CHECK(one != NULL);
-        snprintf(one->unique_id, sizeof(one->unique_id), "u1");
-        snprintf(one->domain, sizeof(one->domain), "cm1.test.");
-        dbreg_cache_stats_t cp[3];
-        dbreg_cache_stats(&cp[0]);
-        CHECK(cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, one, 1) != NULL);       /* (the member comes: the zone of the store is hidden) */
+        CHECK(dbdir()->rec_get("default", "cm1.test.", &rc1) && rc1.state == STORE_STATE_STORED);
+        for (int w = 0; w < 1000 && member_served("cm1.test."); w++) usleep(10000);       /* (the delta is at most a second behind the batch) */
+        CHECK(!member_served("cm1.test."));
         dbreg_cache_stats(&cp[1]);
-        s = acquire_retained_zone_snapshot();
-        zone_db_entry_t *mem = find_zone_exact_in_view(snapshot_find_view(s, "default"), "cm1.test.");
-        release_zone_snapshot(s);
-        CHECK(mem && mem->is_catalog_member);
-        catalog_member_id_t *none = calloc(1, sizeof(*none));
-        /* (review L3) the room in the attach table that the plan asks for first is best effort: with none, the change is published all the same (before: the plan failed, and so did every change
-         * of every view, for as long as the table could not grow) and the zone is attached by store_unhide_locked() or, with no room there either, leaves memory */
-        db_store_test_attach_reserve_fail = 1;
-        CHECK(none && cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, none, 0) != NULL);   /* (the member leaves) */
-        dbreg_cache_stats(&cp[2]);
-        CHECK_MSG(cp[1].pinned_bytes > cp[0].pinned_bytes && cp[2].pinned_bytes == cp[0].pinned_bytes, "the pinned total: %llu bytes, %llu with the zone hidden by a catalog member, %llu after (want more, then as before)",
-                  (unsigned long long)cp[0].pinned_bytes, (unsigned long long)cp[1].pinned_bytes, (unsigned long long)cp[2].pinned_bytes);
+        CHECK_MSG(cp[1].pinned_bytes == cp[0].pinned_bytes, "the pinned total: %llu bytes, %llu after the zone that a member hid was shown (want the same)",
+                  (unsigned long long)cp[0].pinned_bytes, (unsigned long long)cp[1].pinned_bytes);
         CHECK(db_store_test_attach_reserve_fail == 0);                       /* (the plan asked for the room, and was refused) */
         db_store_test_attach_reserve_fail = 0;
         s = acquire_retained_zone_snapshot();
@@ -2452,12 +2462,93 @@ static int run_mode(const char *mode) {
                rl > 12 ? outc[3] & 0x0F : -1);
         CHECK_MSG(hx == NULL, "the zone of the store that the member hid is in the index of the heap directory (of the store: %d)", hx_stored);
         CHECK_MSG(rl > 12 && (outc[3] & 0x0F) == 0 && ((outc[6] << 8) | outc[7]) == 1, "cm1.test. is not answered from the store after its member left: %d", rl);
-        CHECK(dbreg_delete("default", "cm1.test.", 170) == 1);
+        for (int how = 0; how < 3; how++) {                                  /* the zone is in memory, only stored, only known */
+            if (how == 1) {
+                for (int w = 0; w < 500 && !stored_only("cm1.test."); w++) {
+                    (void)dbreg_test_evict("default", "cm1.test.");
+                    wait_retired();
+                    usleep(10000);
+                }
+                CHECK(stored_only("cm1.test."));
+            } else if (how == 2) {
+                store_t *cst = db_store_handle();
+                store_meta_t cm;
+                memset(&cm, 0, sizeof(cm));
+                cm.source_id = 170;
+                cm.source = (uint16_t)store_view_id(cst, "default");
+                CHECK(store_set_known(cst, (uint16_t)store_view_id(cst, "default"), "cm1.test", 8, &cm, NULL) == 0);
+                CHECK(dbdir()->rec_get("default", "cm1.test.", &rc1) && rc1.state == STORE_STATE_KNOWN);
+            }
+            CHECK(cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, one_member("cm1.test."), 1) != NULL);
+            CHECK_MSG(!member_served("cm1.test."), "a catalog member took the name of a zone of the store (case %d)", how);
+        }
+        /* the view takes no zone of the database any more ("database none;"): what the store still has of it, in memory, stored or known, is in no member's way, and an attach of the old record
+         * (the hot list of a start) does not take the name back */
+        batch_begin(a[0], &e, 28, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, "cm1.test.", 4, 0, 170);
+        batch_end(a[0], &e, &mainc, 28, 1, 0);
+        CHECK(dbdir()->rec_get("default", "cm1.test.", &rc1) && rc1.state == STORE_STATE_STORED);
+        static server_config_t cfgn;
+        char confn[2048];
+        snprintf(confn, sizeof(confn),
+                 "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; store-mode %s; "
+                 "store-threads 2; }; };\n"
+                 "view \"default\" { match-clients { any; }; database none; zone \"static.test\" { type master; }; zone \"cat.test\" { type master; catalog-zone yes; }; };\n", sdir, mode);
+        CHECK(parse_named_conf(confn, &cfgn) == 0);
+        cfgn.generation = cfgc.generation + 1;
+        for (int how = 0; how < 3; how++) {                                  /* in memory, only stored, only known */
+            if (how == 1) {
+                for (int w = 0; w < 500 && !stored_only("cm1.test."); w++) {
+                    (void)dbreg_test_evict("default", "cm1.test.");
+                    wait_retired();
+                    usleep(10000);
+                }
+                CHECK(stored_only("cm1.test."));
+            } else if (how == 2) {
+                store_t *cst = db_store_handle();
+                store_meta_t cm;
+                memset(&cm, 0, sizeof(cm));
+                cm.source_id = 170;
+                cm.source = (uint16_t)store_view_id(cst, "default");
+                CHECK(store_set_known(cst, (uint16_t)store_view_id(cst, "default"), "cm1.test", 8, &cm, NULL) == 0);
+            } else {
+                CHECK(dbreg_lookup_entry("default", "cm1.test.") != NULL);
+            }
+            atomic_store_explicit(&g_config_db.active, &cfgn, memory_order_release);
+            CHECK(cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, one_member("cm1.test."), 1) != NULL);
+            CHECK_MSG(member_served("cm1.test."), "what the store has of a view without database zones is in the way of a catalog member (case %d)", how);
+            if (how == 1) {
+                dbdir_rec_t rn;
+                zone_db_entry_t *ent = entry_from_store(db_store_handle(), "cm1.test.", 0);
+                CHECK(ent != NULL && dbdir()->rec_get("default", "cm1.test.", &rn));
+                if (ent) {
+                    atomic_store_explicit(&ent->serial, rn.serial, memory_order_relaxed);
+                    CHECK(dbreg_attach_store("default", "cm1.test.", &rn, ent, true, NULL, NULL) == DBREG_ATT_STARTED);
+                }
+                (void)snapshot_apply_db_delta();
+                CHECK_MSG(member_served("cm1.test."), "the attach of an old record took the name from the catalog member of a view without database zones");
+                for (int w = 0; w < 500 && dbreg_lookup_entry("default", "cm1.test."); w++) {
+                    (void)dbreg_test_evict("default", "cm1.test.");
+                    wait_retired();
+                    usleep(10000);
+                }
+            }
+            atomic_store_explicit(&g_config_db.active, &cfgc, memory_order_release);
+            catalog_member_id_t *off = calloc(1, sizeof(*off));
+            CHECK(off && cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, off, 0) != NULL && !member_served("cm1.test."));
+        }
+        atomic_store(&g_catalog_skipped, 1);
+        atomic_store(&g_catalog_recheck, false);
+        CHECK(dbreg_delete("default", "cm1.test.", 170) == 1 && atomic_load(&g_catalog_recheck));
+        atomic_store(&g_catalog_recheck, false);
         snapshot_apply_db_delta();
         wait_retired();
         s = acquire_retained_zone_snapshot();
         CHECK(zdir_find_exact(snapshot_find_view(s, "default"), "cm1.test.") == NULL);        /* (before the fix: an element that was retired) */
         release_zone_snapshot(s);
+        CHECK(cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, one_member("cm1.test."), 1) != NULL && member_served("cm1.test."));
+        catalog_member_id_t *none = calloc(1, sizeof(*none));
+        CHECK(none && cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, none, 0) != NULL && !member_served("cm1.test."));
         atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
         rebuild_zone_db_from_config(&cfg, false);
     }
