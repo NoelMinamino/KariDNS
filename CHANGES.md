@@ -1545,6 +1545,9 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A view that got its former database back kept answering from the other one** (#466): after a `reconfig` from one `database-file` or `database-schema` to another and a second one back, the server went on
   from the place in the change log where it had left the first database: zones that had not changed since were missing, and those of the other database were still answered, until `karictl reload -force`.
   After a change of the database the server reads the whole list of zones again now, in both directions.
+- **Zones of the database got no answer while a `reconfig` read the file of a new zone** (#467): the server read the files of zones that are new in the configuration (or changed their type) with the lock of the
+  zone tables held. With a big file this took seconds (about 3 s for 1.5 million records), in which zones that were not in memory were not read (`store-mode copy`, or no store) and changes of the database were
+  not taken in. The files are read before the lock is taken now; the `reconfig` takes as long as before.
 - **Dynamic Update: a SOA in the message changed one of several SOA records** (#465): in a zone with a SOA for each group of clients (locations, tags) the other SOA records kept the old serial, so
   some secondaries did not see the change. Every SOA record of the zone gets the new serial now, as with an UPDATE without a SOA.
 - **Dynamic Update: a CNAME, DNAME, SOA or WKS could replace the record of one group of clients** (#465): in a zone with tagged records (`$LOCATION`, `$ECS-SUBNET`, tinydns locations) the first record of
