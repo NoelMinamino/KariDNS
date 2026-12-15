@@ -7547,6 +7547,13 @@ static void *fetch_worker(void *arg) {
         const bool bg = r.prio >= KDB_FETCH_PRIO_BACKGROUND;      /* (this worker reads the fill: one place of fq_bg_active until the read is over) */
         if (bg) io->fq_bg_active++;
         if (fb) fetch_take(io, fb, &r, queued, bg ? fq_bg_cap(io->fq_allowed, io->fq_fgp, io->fq_fgp_at ? tnow - io->fq_fgp_at : -1) : fq_fg_cap(io));
+        pthread_mutex_lock(&g_fcfg_lock);                         /* (before fq_lock is given back: the request is read with the CONFIG that stands before it in the stream, fetch_take_cfg()) */
+        if (g_fcfg_seq != seen) {
+            cfg_free(&lc);
+            if (cfg_dup(&g_fcfg, &lc) != 0) cfg_free(&lc);       /* (out of memory: the request below says there is no configuration) */
+            seen = g_fcfg_seq;
+        }
+        pthread_mutex_unlock(&g_fcfg_lock);
         pthread_mutex_unlock(&io->fq_lock);
 #ifdef KARIDNS_TEST_EVICT
         test_fetch_pause();
@@ -7554,15 +7561,6 @@ static void *fetch_worker(void *arg) {
             struct timespec ts = { g_test_fetch_delay_ms / 1000, (long)(g_test_fetch_delay_ms % 1000) * 1000000L };
             nanosleep(&ts, NULL);
         }
-#endif
-        pthread_mutex_lock(&g_fcfg_lock);
-        if (g_fcfg_seq != seen) {
-            cfg_free(&lc);
-            if (cfg_dup(&g_fcfg, &lc) != 0) cfg_free(&lc);       /* (out of memory: the request below says there is no configuration) */
-            seen = g_fcfg_seq;
-        }
-        pthread_mutex_unlock(&g_fcfg_lock);
-#ifdef KARIDNS_TEST_EVICT
         if (bg && g_test_fill_fail) {                         /* (a test build: the fill's reads fail, see g_test_fill_fail) */
             int frc = 0;
             x.nr_tag = lc.not_read;

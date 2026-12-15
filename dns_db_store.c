@@ -3848,6 +3848,9 @@ void db_recon_status(db_recon_status_t *out) {
  * A pass, or a cursor, counts only when the loader made its batch with the configuration of the change or a later one (G.move_gen, G.batch_gen): one of the source before may still run.
  * Not in a read section: it writes to the store.  G.ident_mu: what is looked at and what is written are one step, for this thread and the one that ends a pass. */
 static const uint8_t k_mixed[DBS_CFGID];
+/* the records that the source of now has listed while its view is mixed (G.ident_mu): their stamp is its own.  Not marked, as for lack of memory: the zone is read once more (db_store_commit_source()) */
+static bits_t g_own;
+#define STAMP_NONE UINT64_MAX                             /* the stamp of a record whose version no list has named */
 void db_recon_sources_refresh(void) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   const int xvid = xfr_store_vid();
@@ -3866,6 +3869,7 @@ void db_recon_sources_refresh(void) {
     if (changed) {
       G.move_gen[vid] = gen;
       atomic_store_explicit(&G.cfgid[vid], id8, memory_order_relaxed);
+      bits_free(&g_own);                                    /* (of every view: a zone id does not say which) */
     }
     const bool kept = store_get_cursor(st, (uint16_t)vid, &valid, &cursor, have, &hl) == 0 && valid && hl >= DBS_CFGID;
     if (changed && (!kept || memcmp(have, want, DBS_CFGID) != 0)) G.mixed[vid] = true;
@@ -3890,6 +3894,17 @@ static bool source_before(int vid) {
   const bool r = source_before_locked(vid);
   pthread_mutex_unlock(&G.ident_mu);
   return r;
+}
+
+static void own_note(const char *view, const int *res, const uint32_t *zid, size_t n) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  const int vid = st ? store_view_id(st, view) : -1;
+  if (vid < 0 || vid >= STORE_MAX_VIEWS) return;
+  pthread_mutex_lock(&G.ident_mu);
+  if (G.mixed[vid] && !source_before_locked(vid))
+    for (size_t i = 0; i < n; i++)
+      if (res[i] >= 0 && zid[i] != STORE_NONE) (void)bits_set(&g_own, zid[i]);
+  pthread_mutex_unlock(&G.ident_mu);
 }
 
 /* the configuration's part of the identity alone, with no cursor: the next start, or the next CONFIG, finds whose the records are, and the loader lists every zone.  settle: a complete pass ended, so that the
@@ -4257,7 +4272,7 @@ static int recon_decide_locked(store_t *st, const char *view, const db_recon_ent
     const uint16_t kclr = back ? STORE_F_KIND_CHG : 0;
     const bool stamp_eq = !back && e->stamped && rs.stamp_gen == e->gen && rs.stamp_time == e->time;
     /* the version of the record: the same stamp, or for an entry without one (a plain pass: no karidns_zone_state, or no change log) the serial of an image the record has */
-    const bool same = e->stamped ? stamp_eq : (!back && e->has_serial && rs.state == STORE_STATE_STORED && rs.serial == e->serial);
+    const bool same = e->stamped ? stamp_eq : (!back && e->has_serial && rs.state == STORE_STATE_STORED && rs.serial == e->serial && rs.stamp_gen != STAMP_NONE);
     const bool held = (rs.flags & STORE_F_SIGNER_HELD) != 0;
     if (t_pass_apply && lk_has(zid)) {                      /* the record is what a lookup's answer made during this pass: newer than this entry's page, which stays unapplied */
       res = DBR_SAME;
@@ -4371,8 +4386,11 @@ static int recon_apply_locked(const char *view, const db_recon_entry_t *e, uint3
 
 int db_recon_apply(const char *view, const db_recon_entry_t *e, uint32_t *zid_out) {
   rec_lock();
-  int r = recon_apply_locked(view, e, zid_out);
+  uint32_t zid = STORE_NONE;
+  int r = recon_apply_locked(view, e, &zid);
   rec_unlock();
+  own_note(view, &r, &zid, 1);
+  if (zid_out) *zid_out = zid;
   return r;
 }
 
@@ -4496,6 +4514,7 @@ void db_recon_apply_n(const char *view, const db_recon_entry_t *e, size_t n, int
     }
   }
   free(g);
+  own_note(view, res, zid, n);
 }
 
 static void rc_count(int res, bool in_pass) {
@@ -5110,6 +5129,35 @@ int db_store_commit_begin(const char *view, const char *zone, const db_stamp_t *
   if (db_store_test_commit_hook) db_store_test_commit_hook(1, zone);      /* (inside the step: another writer waits) */
 #endif
   return rc;
+}
+
+void db_store_commit_source(const char *view, const char *zone, db_stamp_t *asked) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  const int vid = st ? store_view_id(st, view) : -1;
+  if (vid < 0 || vid >= STORE_MAX_VIEWS) return;
+  store_zone_t z;
+  const bool rec = ho_look(st, view, zone, &z);
+  pthread_mutex_lock(&G.ident_mu);
+  const bool other = G.mixed[vid] && !(rec && bits_get(&g_own, z.zid));
+  pthread_mutex_unlock(&G.ident_mu);
+  if (!other) return;
+  if (rec) {
+    const int r = store_set_stamp(st, z.zid, STAMP_NONE, STAMP_NONE, 0, 0);
+    if (r < 0) {
+      note_error(ERRC_RECORD, "the record of zone", zone, r);
+      return;
+    }
+  } else {                                                  /* (a zone the store cannot name) */
+    rc_lock();
+    const int i = un_find_locked(view, 0, zone);
+    if (i >= 0) {
+      RC.un[i].stamped = true;
+      RC.un[i].gen = RC.un[i].time = STAMP_NONE;
+    }
+    rc_unlock();
+    if (i < 0) return;
+  }
+  asked->gen = asked->time = STAMP_NONE;
 }
 
 void db_store_commit_end(void) {
