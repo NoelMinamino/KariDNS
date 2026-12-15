@@ -673,7 +673,7 @@ typedef struct {
     size_t nviews;
 } lcfg_t;
 
-typedef struct { uint64_t id; uint16_t view; bool force; char zone[DNS_NAME_TEXT_SIZE]; } lreq_t;
+typedef struct { uint64_t id; bool force; char view[256]; char zone[DNS_NAME_TEXT_SIZE]; } lreq_t;      /* view: its name in the CONFIG that stood before the request ("" = none): a newer one can number the views anew before the request is done */
 
 /* D1a: a FETCH_REQ waiting for the fetch thread (priority 0 = a parked query waits, 1 = warm-up, 2 = background) */
 typedef struct { uint64_t id; uint16_t view; uint8_t prio, mode; bool range; int64_t source_id; int64_t at; char zone[DNS_NAME_TEXT_SIZE]; } freq_t;   /* at: CLOCK_MONOTONIC ms of the enqueue */
@@ -6734,7 +6734,10 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
         } else {
             lreq_t *r = &io->req[io->nreq++];
             r->id = m.u.reload_req.request_id;
-            r->view = m.u.reload_req.view;
+            const lcfg_t *const c = io->have_newcfg ? &io->newcfg : &io->cfg;
+            r->view[0] = '\0';
+            for (size_t i = 0; i < c->nviews; i++)
+                if (c->views[i].index == m.u.reload_req.view) snprintf(r->view, sizeof(r->view), "%s", c->views[i].name);
             r->force = m.u.reload_req.force != 0;
             snprintf(r->zone, sizeof(r->zone), "%s", m.u.reload_req.zone);
         }
@@ -8696,15 +8699,20 @@ static int run_stream(int fd) {
                 goto done;
             }
         }
-        for (size_t i = 0; i < io->nreq && !g_stop; i++) {
-            lreq_t r = io->req[i];
-            if (do_load(&x, io, KDB_BATCH_ZONE, r.view, r.zone, r.id, r.force, false) < 0) {
+        size_t ndone = 0;
+        while (ndone < io->nreq && !g_stop && !io->have_newcfg) {      /* (a CONFIG is waiting: it is taken first, the request may be for it) */
+            const lreq_t r = io->req[ndone++];
+            int vi = -1;
+            for (size_t i = 0; i < io->cfg.nviews; i++)
+                if (strcmp(io->cfg.views[i].name, r.view) == 0) vi = io->cfg.views[i].index;
+            if (do_load(&x, io, KDB_BATCH_ZONE, vi >= 0 ? vi : IDX_SLOTS, vi >= 0 ? r.zone : NULL, r.id, r.force, false) < 0) {      /* (a view that left: an empty batch is the answer) */
                 if (g_stop || io->eof) goto stopped;
                 status = EXIT_ERROR;
                 goto done;
             }
         }
-        io->nreq = 0;
+        memmove(&io->req[0], &io->req[ndone], (io->nreq - ndone) * sizeof(io->req[0]));
+        io->nreq -= ndone;
         if (startup_done && auto_run(&x, io) != 0) {
             if (g_stop || io->eof) goto stopped;
             status = EXIT_ERROR;
