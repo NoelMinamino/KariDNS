@@ -16,6 +16,8 @@
 #   L  a zone is being read, the loader is killed and the views change before the next one is up
 #   C  with the store, during the first fill: zones that no pass has listed yet, looked up by name
 #   G  the same with one database for both views and karidns_domain_views: a zone of int only is refused to the clients of ext
+#   U  with the store: int gets another database, whose zones have the ids and the version stamps of the first one (karidns_ext gives every zone that is there the same stamp): every zone of int is
+#      read once, those of the other view are not
 #   S  with the store, during a load: int gets another database and the one of before again.  What was read in between (a body, or that the zone is not there) must not stay in the records, which
 #      have the version stamps of the first database: a zone with an old image, one that was never read, and one that the other database has too (as H)
 #   P  a read waits between the request and the database while int and ext change places: it belongs to the old places; the loader must not note the zone as in memory for ext (as H)
@@ -325,6 +327,19 @@ case_H() {
     stop
 }
 
+case_U() {
+    conf "$STORE" int big; start; started
+    until_ok 60 eval '[ "$(kv store.zones.stored)" = $((2 * NZ)) ]' || fail "U: $(kv store.zones.stored) of $((2 * NZ)) zones stored"
+    right "U: the first database" int int 1 5
+    c=$(nlog "$TOOK"); n0=$(kv store.recon.bodies.fetched)
+    conf "$STORE" int2 big; $KC reconfig > /dev/null
+    kari_wait_log "$LOG" "$TOOK" 60 $((c + 1)) || fail "U: the loader did not take the CONFIG"
+    until_ok 30 eval '[ "$(one int s1.test)" = 10.2.0.1 ]'
+    right "U: the zones of the new database, with the ids and the version stamps of the old one" int int2 1 $NZ
+    n1=$(kv store.recon.bodies.fetched)
+    [ $((n1 - n0)) -le $NZ ] && pass "U: the zones of the other view are not read again" || fail "U: $((n1 - n0)) bodies read for the $NZ zones of int"
+    stop
+}
 seta() { sql int "UPDATE records SET content = '$2' WHERE name = '$1.test' AND type = 'A'"; }
 no41() { sql int "DELETE FROM records WHERE domain_id = 41; DELETE FROM domains WHERE id = 41"; }
 read_b() { [ "$(kv store.zones.rejected)" = 2 ] && [ "$(one int s2.test)" = 10.3.0.2 ]; }
@@ -390,6 +405,7 @@ case_B; case_D; case_F; case_T; case_L
 echo "== the zone store: the first fill is going, the views change"
 try case_C
 try case_G
+case_U
 SWL=""
 for l in "$LOADER" ./karidns-dbloader-evict; do
     [ -z "$SWL" ] && [ -x "$l" ] && grep -q KARIDNS_TEST_FETCH_PAUSE "$l" && "$l" --drivers | grep -qx "$DRV" && SWL=$l

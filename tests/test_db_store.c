@@ -14680,6 +14680,36 @@ static void ks_passes(void) {
     CHECK_MSG(n <= 10, "the unlogged fill ended after %d passes, one a second (want 10 at the most: it is looked at between them, whatever the step of the two is)", n);
 }
 
+/* A version that waits in memory for the store (the disk did not take it) is the old database's when the view gets another one: it is not written over what the new one lists, with the same stamp */
+static void ks_moved(void) {
+    static server_config_t mcfg;
+    const char *const zn = "mv1.test.";
+    kdb_msg_t m;
+    store_zone_t z;
+    printf("  -- moved: a version waits for the store, and the view gets another database\n");
+    const int64_t s = kc_new(zn, 1);
+    atomic_store(&g_kw_err, -EIO);
+    kc_pri(zn, s, 2);
+    kc_send_pri(kc_want(zn, 10000), s, 2);
+    int a = KC_DROP;
+    CHECK_MSG(kc_until(zn, 82, 10000, &a), "%s (want 192.0.2.82)", kc_str(a));
+    mcfg = g_kcfg;
+    mcfg.generation++;
+    mcfg.database.database_file = strdup("/nonexistent/moved.db");
+    atomic_store_explicit(&g_config_db.active, &mcfg, memory_order_release);
+    db_ingest_config_changed();
+    while (ch_next(&g_kmain, &m, ANSWER_WAIT_MS) && m.type != KDB_T_CONFIG) {}
+    CHECK(m.type == KDB_T_CONFIG);
+    kc_pri(zn, s, 2);
+    kc_req_t *r = kc_want(zn, 10000);
+    atomic_store(&g_kw_err, 0);
+    kc_poll(8000);                                                       /* (a window: the write would be made again after 1, 2, 4 seconds) */
+    CHECK_MSG(kc_rec(zn, &z) && z.serial == 1 && (z.flags & STORE_F_STALE), "the version of the old database was written: %s", kc_recstr(zn));
+    if (!r) r = kc_want(zn, 1000);
+    kc_send_pri(r, s, 3);
+    CHECK_MSG(kw_stored(zn, 3, 10000) && kc_until(zn, 83, 5000, &a), "the new database's version: %s, %s", kc_recstr(zn), kc_str(a));
+}
+
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
     printf("[a database primary becomes a secondary: phase %d, %s mode]\n", phase, mode);
     g_konly = only;
@@ -14729,7 +14759,10 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     }
     else if (phase >= 14 && phase <= 16) ks_fill(phase != 14, phase == 16);
     else if (phase == 17) ks_gap();
-    else if (phase == 18) ks_passes();
+    else if (phase == 18) {
+        ks_passes();
+        ks_moved();
+    }
     else if (phase == 19 || phase == 20) ks_silent(phase == 19);
     else if (phase == 1) kc_leave();
     else if (phase == 3) kl_leave();
@@ -14817,76 +14850,122 @@ static hd_state_t hd_state(const char *zone) {
 #define HD_FMT "known %d, marked hidden %d, in the attach table %d, in the index %d (karidns.conf's %d)"
 #define HD_ARG(s) (s).known, (s).shadowed, (s).attached, (s).indexed, (s).is_static
 
-/* A view gets another database and the one of before again: what was read from the other one takes the stamp from the record, so the pass over the first one finds every such zone changed, and only those */
-static int src_begin(const char *zone, db_stamp_t *a) {
-    CHECK(db_store_zone_stamp("default", zone, a, NULL));
-    const int gd = db_store_commit_begin("default", zone, a);
-    CHECK(gd == DBC_OK);
-    db_store_commit_source("default", zone, a);
-    return gd;
+/* A view gets another database.  Every zone has the same id and the stamp 0, 0 (karidns_ext.*.sql) or the same serial in all of them: the record is never the version of an entry until the source of now has listed the
+ * zone, and it is from then on, also when its pass is cut off or held */
+enum { TS_N = 6, TS_F = 1100 };
+static db_recon_entry_t g_tse[TS_N + TS_F];
+static int g_tsr[TS_N + TS_F];
+static db_recon_end_t g_tso;
+static uint64_t g_tsgen;
+static void ts_source(server_config_t *c) {
+    hd_reconf(c);
+    g_tsgen = c->generation;
+    db_recon_sources_refresh();
 }
-static void run_two_sources(void) {
-    static server_config_t ca, cb;
-    static const char *const zn[] = { "so0.test.", "so1.test.", "so2.test.", "so3.test.", "." };
-    enum { N = 5 };
-    printf("  [a view gets another source and the one of before again]\n");
-    ca = g_hcfg_plain;
-    cb = g_hcfg_plain;
-    cb.database.database_file = strdup("/nonexistent/other.db");
-    db_recon_entry_t e[N];
-    db_recon_end_t o;
+enum { TS_CUT, TS_INCOMPLETE, TS_END, TS_FORCE };
+/* a pass that lists n zones from the first on, and how it ends; the results, a letter each: C changed (read again), - not */
+static const char *ts_pass(int n, int end) {
+    static char b[4][TS_N + 1];
+    static int nb;
+    char *const s = b[nb++ & 3], why[200];
+    uint32_t zid[TS_N + TS_F];
+    db_recon_batch_config(g_tsgen);
+    CHECK(db_recon_begin("default", (uint64_t)n, end == TS_FORCE, why, sizeof(why)));
+    db_recon_entry_n(g_tse, (size_t)n, g_tsr, zid);
+    if (end == TS_CUT) db_recon_abort();
+    else db_recon_end(end != TS_INCOMPLETE, 0, false, 0, NULL, 0, &g_tso);
+    memset(s, 0, TS_N + 1);
+    for (int i = 0; i < n && i < TS_N; i++) s[i] = g_tsr[i] == DBR_CHANGED || g_tsr[i] == DBR_NEW ? 'C' : g_tsr[i] < 0 ? 'E' : '-';
+    return s;
+}
+static void ts_body(int i, bool refused) {                               /* what the loader read for the zone as its record asks for it: a body of serial 5, or "refused" */
     db_stamp_t a;
+    CHECK(db_store_zone_stamp("default", g_tse[i].name, &a, NULL) && db_store_commit_begin("default", g_tse[i].name, &a) == DBC_OK);
+    if (refused) db_store_mark_refused("default", g_tse[i].name, STORE_F_REJECTED_NEW, 0);
+    else CHECK(hd_commit(g_tse[i].name, g_tse[i].source_id, 5, NULL) == 0);
+    db_store_commit_end();
+}
+#define TS_WANT(got, want, what) do { const char *const g_ = (got); CHECK_MSG(strcmp(g_, want) == 0, "%s, %s: %s (want %s)", unst ? "serials" : "stamps", what, g_, want); } while (0)
+static void run_two_sources(void) {
+    static server_config_t ca, cb, cc;
+    static char fill[TS_F][32];
+    static const char *const zn[TS_N] = { "so0.test.", "so1.test.", "so2.test.", ".", "so4.test.", "so5.test." };      /* a stored zone, one without an image, one that is refused, one the store cannot name, a secondary, a catalog */
     store_zone_t z;
-    int res[N];
-    uint32_t zid[N];
-    char why[200];
-    memset(e, 0, sizeof(e));
-    for (int i = 0; i < N; i++) {
-        e[i].source_id = 901 + i; e[i].name = zn[i]; e[i].kind = KDB_ZK_PRIMARY; e[i].stamped = true; e[i].gen = 7; e[i].time = 70;
+    printf("  [a view gets another source]\n");
+    ca = cb = cc = g_hcfg_plain;
+    cb.database.database_file = strdup("/nonexistent/b.db");
+    cc.database.database_file = strdup("/nonexistent/c.db");
+    for (int i = 0; i < TS_N + TS_F; i++) {
+        if (i >= TS_N) snprintf(fill[i - TS_N], sizeof(fill[0]), "sf%d.test.", i);
+        g_tse[i] = (db_recon_entry_t){ .source_id = 901 + i, .name = i < TS_N ? zn[i] : fill[i - TS_N], .kind = KDB_ZK_PRIMARY, .stamped = true };
     }
-    uint64_t gen = 0;
-    #define SOURCE(c) do { hd_reconf(&(c)); gen = (c).generation; db_recon_sources_refresh(); } while (0)
-    #define PASS() do { db_recon_batch_config(gen); CHECK(db_recon_begin("default", N, true, why, sizeof(why))); db_recon_entry_n(e, N, res, zid); } while (0)
-    #define PASS_END() db_recon_end(true, 0, false, 0, NULL, 0, &o)
-    for (int unstamped = 0; unstamped < 2; unstamped++) {
-        SOURCE(ca);
-        PASS();
-        PASS_END();
-        for (int i = 0; i < 3; i++) CHECK(hd_commit(zn[i], 901 + i, 5, NULL) == 0);
-        /* nothing is taken from a record of one source */
-        (void)src_begin(zn[0], &a);
-        db_store_commit_end();
-        CHECK(a.gen == 7 && kc_rec(zn[0], &z) && z.stamp_gen == a.gen);
-        SOURCE(cb);
-        (void)src_begin(zn[0], &a);                                      /* so0: a body; so1: nothing; so2: refused (it has an image); so3: refused (it has none); the root zone: a body */
-        CHECK(a.gen == UINT64_MAX && hd_commit(zn[0], 901, 5, NULL) == 0);
-        db_store_commit_end();
-        for (int i = 2; i < 4; i++) {
-            (void)src_begin(zn[i], &a);
-            db_store_mark_refused("default", zn[i], STORE_F_REJECTED_NEW, 0);
-            db_store_commit_end();
+    g_tse[4].kind = KDB_ZK_SECONDARY;
+    g_tse[5].kind = KDB_ZK_CATALOG;
+    for (int unst = 0; unst < 2; unst++) {
+        /* (an entry without a stamp: a zone with no image, a secondary and a catalog are a change each time, as ever) */
+        #define W(stamps, serials) (unst ? serials : stamps)
+        for (int i = 0; i < TS_N + TS_F; i++) {
+            g_tse[i].stamped = !unst;
+            g_tse[i].has_serial = unst;
+            g_tse[i].serial = unst ? 5 : 0;
         }
-        (void)src_begin(".", &a);
-        db_store_commit_end();
-        CHECK(kc_rec(zn[0], &z) && z.stamp_gen == UINT64_MAX && kc_rec(zn[2], &z) && (z.flags & STORE_F_REJECTED_NEW));
-        SOURCE(ca);
-        PASS();
-        CHECK_MSG(res[0] == DBR_CHANGED && res[1] == DBR_SAME && res[2] == DBR_CHANGED && res[3] == DBR_CHANGED && res[4] == DBR_CHANGED,
-                  "%s: the pass over the first source: %d %d %d %d %d (want %d %d %d %d %d)", unstamped ? "serials" : "stamps", res[0], res[1], res[2], res[3], res[4], DBR_CHANGED, DBR_SAME, DBR_CHANGED, DBR_CHANGED, DBR_CHANGED);
-        CHECK(kc_rec(zn[2], &z) && !(z.flags & STORE_F_REJECTED_NEW) && kc_rec(zn[3], &z) && !(z.flags & STORE_F_REJECTED_NEW));
-        /* the source of now has listed them: their stamps are its own, before the end of its pass too */
-        (void)src_begin(zn[0], &a);
-        db_store_commit_end();
-        CHECK(a.gen != UINT64_MAX);
-        PASS_END();
-        for (int i = 0; i < N; i++) {
-            e[i].stamped = false; e[i].has_serial = true; e[i].serial = 5;
-        }
+        ts_source(&ca);
+        (void)ts_pass(TS_N, TS_FORCE);
+        ts_body(0, false);
+        ts_body(2, false);
+        TS_WANT(ts_pass(TS_N, TS_END), W("------", "-C--CC"), "the same source again");
+        CHECK(!db_recon_mixed("default"));
+
+        /* b: a body and a refusal before its list, a pass that is cut off, one that is not complete, an entry of a change, a body after the list */
+        ts_source(&cb);
+        CHECK(db_recon_mixed("default"));
+        ts_body(0, false);
+        ts_body(2, true);
+        TS_WANT(ts_pass(2, TS_CUT), "CC", "b, cut off after two zones");
+        CHECK(kc_rec(zn[0], &z) && z.state == STORE_STATE_STORED && (z.flags & STORE_F_STALE));      /* (the old image serves) */
+        uint32_t zid;
+        CHECK(db_recon_change("default", &g_tse[2], &zid) == DBR_CHANGED && kc_rec(zn[2], &z) && !(z.flags & STORE_F_REJECTED_NEW));
+        ts_body(0, false);
+        CHECK(kc_rec(zn[0], &z) && !(z.flags & STORE_F_STALE));
+        TS_WANT(ts_pass(TS_N, TS_INCOMPLETE), W("---CCC", "-C-CCC"), "b, not complete");
+        TS_WANT(ts_pass(TS_N, TS_INCOMPLETE), W("------", "-C--CC"), "b, not complete, again");
+        CHECK(db_recon_mixed("default"));
+        ts_body(2, true);
+
+        /* to c, whose pass is cut off, and to a, the first one: every zone once */
+        ts_source(&cc);
+        TS_WANT(ts_pass(1, TS_CUT), "C", "c, cut off after one zone");
+        ts_source(&ca);
+        TS_WANT(ts_pass(TS_N, TS_END), "CCCCCC", "a after b and c");
+        CHECK(!db_recon_mixed("default") && kc_rec(zn[2], &z) && !(z.flags & STORE_F_REJECTED_NEW));
+        ts_body(0, false);
+        ts_body(2, false);
+        TS_WANT(ts_pass(TS_N, TS_END), W("------", "-C--CC"), "a again");
+
+        /* the source before is still being listed: its entries are compared as ever */
+        ts_source(&cb);
+        g_tsgen--;
+        TS_WANT(ts_pass(TS_N, TS_END), W("------", "-C--CC"), "the list of a, made before the change");
+        CHECK(db_recon_mixed("default"));
+        g_tsgen++;
+
+        /* b lists so many zones fewer that nothing is deleted: the view stays mixed, b's zones are read once; the others are read again when a is back */
+        ts_source(&ca);
+        (void)ts_pass(TS_N + TS_F, TS_END);
+        for (int i = 0; i < 3; i += 2) ts_body(i, false);
+        ts_source(&cb);
+        TS_WANT(ts_pass(TS_N, TS_END), "CCCCCC", "b, fewer zones");
+        CHECK(g_tso.held && db_recon_mixed("default"));
+        for (int i = 0; i < 3; i += 2) ts_body(i, false);
+        TS_WANT(ts_pass(TS_N, TS_END), W("------", "-C--CC"), "b, fewer zones, again");
+        ts_body(TS_N, true);                                             /* (a zone that only a has: b does not know it) */
+        ts_source(&ca);
+        TS_WANT(ts_pass(TS_N + TS_F, TS_END), "CCCCCC", "a after a pass that was held");
+        CHECK(!g_tso.held && g_tsr[TS_N] == DBR_CHANGED && kc_rec(g_tse[TS_N].name, &z) && !(z.flags & STORE_F_REJECTED_NEW));
+        #undef W
     }
-    #undef SOURCE
-    #undef PASS
-    #undef PASS_END
     free(cb.database.database_file);
+    free(cc.database.database_file);
 }
 
 static int run_hide(const char *dir, const char *mode) {
