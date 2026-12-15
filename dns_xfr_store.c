@@ -89,6 +89,8 @@ static struct {
   /* P3 (R3): the restore jobs of the `d` copies the start gave the ingest thread, the ones that ran; dbj_hold: one could not be given (the `d` copies are kept this run) */
   _Atomic uint64_t dbj_posted, dbj_done;
   _Atomic bool dbj_hold;
+  uint32_t *held;                                     /* (the restore thread's) the tags of the views that said "database none;" at the start: their `d` copies are restored when the line is gone, db_start_scan() */
+  size_t n_held;
   /* P4 (R1): restores that put the settings of the primary in force again; restores whose settings were not kept, or are not in settings.dat any more (the whole zone is asked for) */
   _Atomic uint64_t rx_restored, rx_lost;
   /* the expired zones of the tick's last walk: answered from stale data, answered SERVFAIL (karictl status) */
@@ -1038,8 +1040,8 @@ static bool hset_has(const hset_t *s, uint64_t h) {
 /* ---- P3: the database secondaries (3.3, 4.4, 5) ---- */
 
 /* the database views of the configuration, by store tag (a view whose tag is an earlier view's is left out: its zones are not persisted, 2.2).  none: the view says "database none;": the copies of its
- * zones are kept for the time when the line is gone, as the store keeps its primaries, and are not restored */
-typedef struct { uint32_t tag; bool none; char name[KARIDNS_VIEW_NAME_MAX]; } dbv_t;
+ * zones are kept for the time when the line is gone, as the store keeps its primaries, and are not restored.  scan: db_start_scan() restores them now */
+typedef struct { uint32_t tag; bool none, scan; char name[KARIDNS_VIEW_NAME_MAX]; } dbv_t;
 typedef struct { int n; dbv_t v[]; } dbvs_t;
 /* (free() it; NULL: no memory) */
 static dbvs_t *dbvs_of(const server_config_t *cfg) {
@@ -1060,6 +1062,12 @@ static const dbv_t *dbvs_find(const dbvs_t *o, uint32_t tag) {
   for (int i = 0; i < o->n; i++)
     if (o->v[i].tag == tag) return &o->v[i];
   return NULL;
+}
+
+static bool held_has(uint32_t tag) {
+  for (size_t i = 0; i < X.n_held; i++)
+    if (X.held[i] == tag) return true;
+  return false;
 }
 
 static int copy_state_in(store_t *st, int vid, const char *view, const char *zone) {
@@ -1292,6 +1300,8 @@ static uint64_t pass_run(bool *snap_deferred) {
   (void)xfr_store_config_check(cfg);                  /* (2.2: first, so that the keys of this pass are the ones of the configuration in force) */
   dbvs_t *dv = dbvs_of(cfg);                           /* (P3: the database views of this configuration, for the GC of the `d` copies) */
   if (!dv) cur_ok = false;
+  for (int i = 0; dv && i < dv->n; i++)
+    if (held_has(dv->v[i].tag)) dv->v[i].none = true;  /* (the line is gone, and its copies have no restore jobs yet: the next pass) */
   for (size_t v = 0; v < snap->view_count; v++) {
     size_t count = 0;
     zdir_elem_t *const *list = zdir_tick_list(&snap->views[v], &count);
@@ -1417,7 +1427,7 @@ unsigned xfr_gc_defer_wait_ms(bool deferred, unsigned *cnt) {
   return XFR_GC_RETRY_SLOW_MS;
 }
 
-static void db_start_scan(store_t *st, uint16_t vid);
+static void db_start_scan(store_t *st, uint16_t vid, bool first);
 static void *restore_thread(void *arg) {
   dns_thread_name("kd-xfrrestore");
   (void)arg;
@@ -1425,7 +1435,7 @@ static void *restore_thread(void *arg) {
   store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);
   const int vid = xfr_store_vid();
   if (st && vid >= 0) zs_build(st, (uint16_t)vid);
-  if (st && vid >= 0) db_start_scan(st, (uint16_t)vid);     /* (P3, 4.4: the copies of the database secondaries, restored by jobs of the ingest thread) */
+  if (st && vid >= 0) db_start_scan(st, (uint16_t)vid, true);     /* (P3, 4.4: the copies of the database secondaries, restored by jobs of the ingest thread) */
 #ifdef KARIDNS_TEST_EVICT
   /* (the thread is stalled with entries pending, and makes no progress: the tick's skip of pending entries and the 30 s safety net are tested with it) */
   for (unsigned waited = 0; X.hold_ms && waited < X.hold_ms && !X.stop; waited += 50) usleep(50000);
@@ -1468,6 +1478,7 @@ static void *restore_thread(void *arg) {
     progress_stamp();
     bool snap_deferred = false;
     atomic_store_explicit(&X.del_failed, false, memory_order_relaxed);
+    if (X.n_held && st && vid >= 0) db_start_scan(st, (uint16_t)vid, false);
     (void)pass_run(&snap_deferred);
     if (!snap_deferred && !atomic_load_explicit(&X.del_failed, memory_order_relaxed)) atomic_store_explicit(&X.del_fails, 0, memory_order_relaxed);
     pthread_mutex_lock(&X.mu);
@@ -1537,18 +1548,53 @@ static const xfr_store_ops_t g_ops = { .after_refresh = after_refresh, .rebuilt 
 /* The restore thread's start: every stored `d` copy of the reserved view gets a restore job on the ingest thread (dns_db_ingest.c), which makes the zone's entry from the copy when the reconcile's
  * record of the zone (its domains.id) agrees with the copy's identity; the jobs and job_execute_secondary() run on that one thread, so a zone never gets two entries (M4 c).  A copy of a view that is
  * no database view any more (the database block or the view was removed) has no zone it could be restored into: it is deleted.  A KNOWN copy (its image was found damaged) is not restored: the
- * loader's job makes the entry and its refresh stores the copy again. */
-static void db_start_scan(store_t *st, uint16_t vid) {
+ * loader's job makes the entry and its refresh stores the copy again.
+ * The copies of a view that says "database none;" are left as they are, and the view is noted (X.held).  Not first: before a pass, as long as there is such a view: the same for those whose line is gone
+ * since (a reconfiguration asks for a pass).  Not for a view that gets the line later: its zones are in memory, hidden. */
+static void db_start_scan(store_t *st, uint16_t vid, bool first) {
   zbits_t b;
   rcu_aux_read_lock();
   server_config_t *cfg = acquire_config_snapshot();
   dbvs_t *dv = dbvs_of(cfg);
   release_config_snapshot(cfg);
   rcu_aux_read_unlock();
-  if (!dv || !zs_copy(&b)) {
+  size_t n_scan = 0, n_none = 0;
+  for (int i = 0; dv && i < dv->n; i++) {
+    dv->v[i].scan = !dv->v[i].none && (first || held_has(dv->v[i].tag));
+    n_scan += dv->v[i].scan;
+    n_none += dv->v[i].none;
+  }
+  if (!first && dv && n_scan == 0) {
     free(dv);
-    atomic_store_explicit(&X.dbj_hold, true, memory_order_release);       /* (no memory: the `d` copies are not restored and stay exempt from the GC for this run) */
     return;
+  }
+  bool ok = dv != NULL;
+  if (ok && first && n_none) {
+    X.held = malloc(n_none * sizeof(*X.held));
+    ok = X.held != NULL;
+    for (int i = 0; ok && i < dv->n; i++)
+      if (dv->v[i].none) X.held[X.n_held++] = dv->v[i].tag;
+  }
+  if (!ok || !zs_copy(&b)) {
+    free(dv);
+    if (first) atomic_store_explicit(&X.dbj_hold, true, memory_order_release);       /* (no memory: the `d` copies are not restored and stay exempt from the GC for this run; later: the next pass tries again, pass_run() keeps them) */
+    return;
+  }
+  if (!first) {                                       /* (the records of primaries that were becoming secondaries, as zs_build() at the start) */
+    uint32_t cur = 0;
+    for (int r = 1; r != 0;) {
+      store_read_lock();
+      for (int n = 0; n < 4096; n++) {
+        store_zone_t z;
+        if ((r = store_iter(st, &cur, &z)) == 0) break;
+        if (r != 1 || z.view == vid || z.state != STORE_STATE_STORED || !(z.flags & STORE_F_NONSTORE)) continue;
+        const char *const vn = store_view_name(st, z.view);
+        const dbv_t *const hv = vn ? dbvs_find(dv, xfr_view_tag(vn)) : NULL;
+        if (hv && hv->scan) ho_post(st, &z);
+      }
+      store_read_unlock();
+      progress_stamp();
+    }
   }
   uint64_t posted = 0, dropped = 0;
   for (size_t w = 0; w < b.nw; w++) {
@@ -1567,7 +1613,7 @@ static void db_start_scan(store_t *st, uint16_t vid) {
           (s.kind != XFR_K_DB_SLAVE && s.kind != XFR_K_DB_CONSUMER))
         continue;
       const dbv_t *const dbv = dbvs_find(dv, tag);
-      if (dbv && dbv->none) continue;
+      if (dbv ? !dbv->scan : !first) continue;
       const char *const view = dbv ? dbv->name : NULL;
       if (!view) {
         if (rec_delete(st, vid, z.name, kl, zid)) {
@@ -1587,6 +1633,14 @@ static void db_start_scan(store_t *st, uint16_t vid) {
     }
   }
   free(b.w);
+  if (!first) {
+    size_t n = 0;
+    for (size_t i = 0; i < X.n_held; i++) {
+      const dbv_t *const hv = dbvs_find(dv, X.held[i]);
+      if (!hv || !hv->scan) X.held[n++] = X.held[i];
+    }
+    X.n_held = n;
+  }
   free(dv);
   if (posted || dropped)
     syslog(LOG_INFO, "[Store] secondaries: %" PRIu64 " stored copy(ies) of database secondaries are restored by the ingest thread, %" PRIu64 " of a view that takes no database zones deleted",
@@ -1814,6 +1868,9 @@ void xfr_store_stop(void) {
   pthread_cond_broadcast(&X.cv);
   pthread_mutex_unlock(&X.mu);
   pthread_join(X.thr, NULL);
+  free(X.held);
+  X.held = NULL;
+  X.n_held = 0;
   X.thr_started = false;
   atomic_store_explicit(&g_xfr_store_mode, XFRM_OFF, memory_order_release);
 }

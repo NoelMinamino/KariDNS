@@ -433,6 +433,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
     rcu_aux_read_unlock();
     /* the list (and the group strings in it) belongs to rebuild_zone_db_snapshot() from here: the entry keeps it on success and the rebuild frees it on a NULL return */
     zone_db_snapshot_t *new_snap = rebuild_zone_db_snapshot(NULL, view_name, catalog_entry, catalog_cfg, new_desired, new_desired_count);
+    if (!new_snap && catalog_entry->source == ZONE_SRC_DB && view_database_none(view_name)) return;      /* (it was hidden meanwhile) */
     if (!new_snap) {
         syslog(LOG_ERR, "[Catalog] Failed to rebuild zone DB snapshot; catalog membership update skipped for '%s'", catalog_entry->domain);
         if (t_recheck) atomic_store(&g_catalog_recheck, true);            /* (out of memory: the next tick tries again) */

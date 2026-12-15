@@ -4601,7 +4601,8 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     }
     /* The attach table's room is made before anything is changed.  After the entry is stored in the element and the old one retired, a failure here would send the caller to free the entry that the element
      * (reachable through the registry and the attach table) holds: a use after free. */
-    if (!sh && !ops->attach_reserve(1)) {
+    const bool in_table = !sh || (!sh_cat && dbreg_config_hidden_by_locked(view) == DBREG_SH_VIEW);      /* (a zone that "database none;" hides is in the table too: no lookup of the view gets there, and memory-limit finds it) */
+    if (in_table && !ops->attach_reserve(1)) {
         syslog(LOG_ERR, "[Store] zone '%s' (view '%s'): no memory for the table of attached zones; the version is not registered (the zone keeps what it had)", name, view);
         if (fresh) store_elem_drop_locked(rv, z);
         goto out;
@@ -4645,7 +4646,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     }
     if (pin_keep) z->flags |= ZDIR_F_PIN;                    /* (zdir_elem_sync() makes the flags again, from the entry and its settings: the pin of the failed put is not among them) */
     pin_charge_set_locked(z, entry);
-    if (!sh) {
+    if (in_table) {
         if (!ops->attach_put(z)) syslog(LOG_ERR, "[Store] zone '%s' (view '%s'): the table of attached zones could not take the zone after it had made room (a bug)", name, view);       /* (room was made above: the entry is the element's now and must stay) */
     } else {
         ops->attach_remove(z);                                     /* hidden by a zone of karidns.conf or a catalog member: not reachable through the store */
@@ -8863,7 +8864,8 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
         const view_snapshot_t *const hidden_in = catalog_entry_to_update->source == ZONE_SRC_DB ? snapshot_find_view(old_snap, catalog_view_name) : NULL;
         if (hidden_in && hidden_in->db_none) {                            /* (a transfer of the consumer ended after the reconfiguration that hid it) */
             free_catalog_member_ids(new_desired_members, new_desired_count);
-            abort_rebuild_snapshot(new_snap, "the view of the catalog takes no zones of the database");
+            free_zone_db_snapshot(new_snap);
+            pthread_mutex_unlock(&g_zone_db_rebuild_lock);
             return NULL;
         }
         

@@ -1764,13 +1764,16 @@ static void dsend(void) {
 
 /* the views: v1 and v2 take database zones (R1: the same domains.id in both), v9 too in life D1 only (its copy is deleted at the next start: a view that takes no database zones) */
 static const char *g_dv1 = "";                                           /* more statements of view v1 */
-static int db_life_start(bool with_v9) {
-  char conf[2048];
-  snprintf(conf, sizeof(conf),
+static void db_life_conf(char *conf, size_t cap, const char *dv1, bool with_v9) {
+  snprintf(conf, cap,
            "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; }; };\n"
            "view \"v1\" { match-clients { any; }; %s zone \"cs.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; }; };\n"
            "view \"v2\" { match-clients { none; }; };\n%s",
-           g_dsdir, g_dv1, with_v9 ? "view \"v9\" { match-clients { none; }; };\n" : "");
+           g_dsdir, dv1, with_v9 ? "view \"v9\" { match-clients { none; }; };\n" : "");
+}
+static int db_life_start(bool with_v9) {
+  char conf[2048];
+  db_life_conf(conf, sizeof(conf), g_dv1, with_v9);
   memset(&g_dcfg, 0, sizeof(g_dcfg));
   if (parse_named_conf(conf, &g_dcfg) != 0) { printf("  [FAIL] the configuration does not parse\n"); return -1; }
   atomic_store_explicit(&g_config_db.active, &g_dcfg, memory_order_release);
@@ -2268,6 +2271,39 @@ static int lifed4(void) {
   db_store_stop();
   return g_failed;
 }
+/* life D6: the line goes by a reconfiguration of the run that started with it: the copies are restored then, without the loader; and the store's records of the view are no other database's at the next start */
+static int lifed6(void) {
+  printf("[life D6: the line goes by a reconfiguration]\n");
+  rcu_aux_thread_pin();
+  g_dv1 = "database none;";
+  if (db_life_start(false) != 0) return 1;
+  xfr_store_wait_start(5000);
+  CHECK(dent("v2", "s1.test.", 5000) != NULL && !dent("v1", "s1.test.", 0));
+  static server_config_t c2;
+  char conf[2048];
+  db_life_conf(conf, sizeof(conf), "", false);
+  CHECK(parse_named_conf(conf, &c2) == 0);
+  c2.generation = g_dcfg.generation + 1;
+  atomic_store_explicit(&g_config_db.active, &c2, memory_order_release);
+  rebuild_zone_db_from_config(&c2, false);
+  zone_db_entry_t *e = dent("v1", "s1.test.", 10000);
+  CHECK(e != NULL && served_serial(e) != 0);
+  store_zone_t z;
+  CHECK(drec("v1", XFR_K_DB_SLAVE, "noset.test.", &z, NULL));
+  /* a complete pass of the loader writes the cursor: with the configuration's hash, or the next start takes the records for another database's */
+  store_t *st = db_store_handle();
+  const int vid = store_view_id(st, "v1");
+  uint8_t h0[STORE_IDENT_MAX], h1[STORE_IDENT_MAX];
+  size_t l0 = 0, l1 = 0;
+  bool valid = false;
+  uint64_t cur = 0;
+  CHECK(store_get_cursor(st, (uint16_t)vid, &valid, &cur, h0, &l0) == 0 && valid && l0 >= 8);
+  db_recon_cursor_put("v1", 77, (const uint8_t *)"ident", 5);
+  CHECK(store_get_cursor(st, (uint16_t)vid, &valid, &cur, h1, &l1) == 0 && valid && cur == 77 && l1 == 13);
+  CHECK(memcmp(h0, h1, 8) == 0);
+  db_store_stop();
+  return g_failed;
+}
 static int lifed5(void) {
   printf("[life D5: ... and are restored when the line is gone]\n");
   rcu_aux_thread_pin();
@@ -2345,6 +2381,7 @@ int main(void) {
   run_child(lifed2);
   run_child(lifed3);
   run_child(lifed4);
+  run_child(lifed6);
   run_child(lifed5);
   char cmd[600];
   snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);

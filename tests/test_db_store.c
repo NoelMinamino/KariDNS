@@ -2549,8 +2549,28 @@ static int run_mode(const char *mode) {
         CHECK(cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, one_member("cm1.test."), 1) != NULL && member_served("cm1.test."));
         catalog_member_id_t *none = calloc(1, sizeof(*none));
         CHECK(none && cat && catcfg && rebuild_zone_db_snapshot(NULL, "default", cat, catcfg, none, 0) != NULL && !member_served("cm1.test."));
+        /* a zone that comes while its view is hidden ("database none;" by a reconfiguration, the batch was on its way): not served, and memory-limit can take it out */
+        atomic_store_explicit(&g_config_db.active, &cfgn, memory_order_release);
+        rebuild_zone_db_from_config(&cfgn, false);
+        batch_begin(a[0], &e, 29, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, "hid1.test.", 1, 0, 171);
+        batch_end(a[0], &e, &mainc, 29, 1, 0);
+        CHECK(dbreg_lookup_entry("default", "hid1.test.") != NULL);
+        {
+            zref_t zh;
+            CHECK(!zref_of("hid1.test.", &zh));
+        }
+        for (int w = 0; w < 500 && dbreg_lookup_entry("default", "hid1.test."); w++) {
+            (void)dbreg_test_evict("default", "hid1.test.");
+            wait_retired();
+            usleep(10000);
+        }
+        CHECK_MSG(dbreg_lookup_entry("default", "hid1.test.") == NULL, "a zone that came while its view was hidden cannot leave memory");
         atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
         rebuild_zone_db_from_config(&cfg, false);
+        CHECK(dbreg_delete("default", "hid1.test.", 171) == 1);
+        snapshot_apply_db_delta();
+        wait_retired();
     }
 
     /* -- the first fill over the limit: the zone is in the store, and not kept in memory */

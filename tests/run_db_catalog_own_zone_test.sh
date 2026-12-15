@@ -205,12 +205,21 @@ EOC
     refused "... and the zone in no catalog" plain.test
     if [ "$2" = store ]; then       # (out of memory: what the store has of it)
         $KS zonestatus plain.test d 2>&1 | grep -q 'database none' && pass "... zonestatus says why" || fail "zonestatus plain.test: $($KS zonestatus plain.test d 2>&1 | head -2)"
+        # the line goes by a reconfig of the run that started with it; the next start must not take the records for those of another database
+        cp "$T/s.conf.db" "$T/s.conf"
+        $KS reconfig > /dev/null 2>&1
+        is "the line goes by a reconfig after such a start: the database zone" d_ans www.m1.test 192.0.2.91
+        is "... and the one in no catalog" d_ans www.plain.test 192.0.2.93
+        sleep 3                     # (the loader's pass ends, and the cursor is written)
     fi
     stop_srv "$SRV"
     cp "$T/s.conf.db" "$T/s.conf"
     start_s
     is "view d takes the database again, after a restart: the database zone" d_ans www.m1.test 192.0.2.91
     is "... and the one in no catalog" d_ans www.plain.test 192.0.2.93
+    if [ "$2" = store ]; then
+        if grep "read from another database" "$T/s.log" | grep .; then fail "the store's zones of view d were dropped at the next start"; else pass "... and that start kept the store's zones"; fi
+    fi
     # the same with a reconfig and no restart, with nothing new in the database or the catalog
     sleep 3
     sed 's/^view "d" {/& database none;/' "$T/s.conf.db" > "$T/s.conf"

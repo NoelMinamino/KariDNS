@@ -291,6 +291,7 @@ static struct {
   _Atomic int64_t bulk_short_ms;        /* when a pass of the unlogged fill ended as one that is not complete, or before every view had one, the first since the last time every view had a complete one, or the last that brought a view further (db_recon_end(), bulk_end_check()); 0: none did */
   _Atomic uint32_t bulk_seen_ended, bulk_seen_pend;      /* ... of this fill: the views whose first pass ended, and dir_pending at the end of the last pass (db_recon_end()); 0 when a fill begins */
   _Atomic uint32_t dir_pending;         /* 0.7 fix 8: the views whose list of zones (the name index) is not complete: no valid cursor at the start, and no complete pass since; bit = the view's id in the store */
+  _Atomic uint32_t none_pending;        /* ... of those that said "database none;" at the start: they go to dir_pending when the loader brings the first thing of the view after the line is gone */
   _Atomic bool wa_on;
   _Atomic uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost;
   _Atomic uint64_t wa_ns;               /* the time the worker attaches took */
@@ -1689,7 +1690,11 @@ static void note_view_identity(store_t *st, int vid, const char *view) {
 /* the id of the view in the store; the store gets the view when it has none (the configuration was reloaded with a new view).  < 0: no room */
 static int view_ensure(store_t *st, const char *view) {
   int vid = store_view_id(st, view);
-  if (vid >= 0) return vid;
+  if (vid >= 0) {
+    if (vid < 32 && (atomic_load_explicit(&G.none_pending, memory_order_relaxed) & (1u << vid)) && !view_database_none(view) && (atomic_fetch_and(&G.none_pending, ~(1u << vid)) & (1u << vid)))
+      atomic_fetch_or(&G.dir_pending, 1u << vid);          /* (the line is gone: from here on as a view whose list was not complete at the start) */
+    return vid;
+  }
   vid = store_view_add(st, view);
   if (vid < 0) {
     note_error(ERRC_RECORD, "the view", view, vid);
@@ -5541,8 +5546,10 @@ bool db_store_start(const server_config_t *cfg) {
   if (!G.wthr_started) return false;                         /* (the ticker keeps the store's time for the database zones: a start without it is refused, as before) */
   const int xvid = xfr_store_vid();
   for (const view_config_t *v = cfg->views; v; v = v->next) {
-    if (v->database_none || !v->name) continue;
-    int vid = store_view_add(st, v->name);
+    if (!v->name) continue;
+    /* (a view that says "database none;" and that the store has: its records wait for the time when the line is gone, which may be a reconfiguration of this run, so they are checked now as any other's) */
+    const int vid = v->database_none ? store_view_id(st, v->name) : store_view_add(st, v->name);
+    if (vid < 0 && v->database_none) continue;
     if (vid < 0) {
       syslog(LOG_ERR, "[Store] no room for view '%s' in the store (%d at most); its zones are read from the database only", v->name, STORE_MAX_VIEWS);
       continue;
@@ -5557,16 +5564,17 @@ bool db_store_start(const server_config_t *cfg) {
       memcpy(&id8, want, DBS_CFGID);
       atomic_store_explicit(&G.cfgid[vid], id8, memory_order_relaxed);
     }
+    _Atomic uint32_t *const pending = v->database_none ? &G.none_pending : &G.dir_pending;      /* (no pass comes while the line is there: view_ensure()) */
     /* the identity kept with the cursor: the first DBS_CFGID bytes are the hash of the view's configuration (an older store has the whole hash: its first bytes are the same), the rest
      * is the loader's identity of its database (db_recon_cursor_put()) */
     if (store_get_cursor(st, (uint16_t)vid, &valid, &cursor, have, &hl) != 0 || !valid || hl < DBS_CFGID || memcmp(have, want, DBS_CFGID) != 0) {
       purge_view(st, vid);
       (void)store_set_cursor(st, (uint16_t)vid, 0, want, DBS_CFGID);
-      if (vid < 32) atomic_fetch_or(&G.dir_pending, 1u << vid);          /* (the store has no list of this view's zones: a first fill; a pass has to make it) */
+      if (vid < 32) atomic_fetch_or(pending, 1u << vid);          /* (the store has no list of this view's zones: a first fill; a pass has to make it) */
     } else if ((bulk_cut || hl <= DBS_CFGID) && vid < 32) {
       /* (its cursor is dropped below; or it holds the configuration's part only: no complete pass made a cursor since the first fill began (a stop or a crash cut the pass off), and the loader
        * lists every zone again, db_recon_cursor_get().  Until the pass is over a zone the store does not name is looked up by name) */
-      atomic_fetch_or(&G.dir_pending, 1u << vid);
+      atomic_fetch_or(pending, 1u << vid);
     }
   }
   if (bulk_cut) {

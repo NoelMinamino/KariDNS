@@ -339,6 +339,15 @@ static bool name_in_snapshot(const char *view, const char *name) {
     return r;
 }
 
+/* the name is in the directory of the view, with its data in memory or not */
+static bool name_in_index(const char *view, const char *name) {
+    zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+    const view_snapshot_t *v = snapshot_find_view(s, view);
+    const bool r = v && zdir_find_exact(v, name) != NULL;
+    release_zone_snapshot(s);
+    return r;
+}
+
 /* ---------------------------------------------------------------- 1. install */
 static void test_install(void) {
     printf("[TEST] DB install: a zone image made of AXFR-format messages, the rejections that are the install's...\n");
@@ -951,7 +960,7 @@ static void test_view_database_none(void) {
     CHECK(!name_in_snapshot("default", nm[1]));
     e[1] = NULL;                                                    /* (shown again without its data: it is read at the next query) */
     rebuild(on2);
-
+    CHECK(name_in_index("default", nm[1]));
     for (int i = 0; i < 3; i++) {
         CHECK(served("default", nm[i]) == e[i] && dbreg_own_zone("default", nm[i], false) == DBREG_OWN_READY);
         CHECK(dbreg_find_info("default", nm[i], info, 1) == 1 && !info[0].shadowed && info[0].shadow_by == DBREG_SH_NONE);

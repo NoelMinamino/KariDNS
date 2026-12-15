@@ -1539,6 +1539,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A view with `database none;` answered from the database** (#466): after a `reconfig` that gave a view this line, the zones of the database it had in memory were served until the restart, and with
   the zone store what the store still had of the view was served after a restart too, for every name that no `zone` and no catalog member had. Now such a view serves no zone of the database from the
   `reconfig` on: a query for one is REFUSED, or answered from the catalog member of the name. The zones stay in the store, and are served again when the line is removed.
+- **The store's zones of a view were dropped at a start after `database none;` had been removed** (#466): when the server was started with the line and the line was then removed by a `reconfig`, the next
+  start took the zones that the store had of this view for those of another database and deleted them. They were read from the database again; while it could not be reached, the view had none.
 - **Dynamic Update: a SOA in the message changed one of several SOA records** (#465): in a zone with a SOA for each group of clients (locations, tags) the other SOA records kept the old serial, so
   some secondaries did not see the change. Every SOA record of the zone gets the new serial now, as with an UPDATE without a SOA.
 - **Dynamic Update: a CNAME, DNAME, SOA or WKS could replace the record of one group of clients** (#465): in a zone with tagged records (`$LOCATION`, `$ECS-SUBNET`, tinydns locations) the first record of
