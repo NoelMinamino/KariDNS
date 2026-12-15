@@ -916,7 +916,7 @@ struct zdir_elem {
  * entry (zone_entry_config()). */
 typedef zdir_elem_t dbreg_zone_t;
 enum { DBREG_APPLIED = 0, DBREG_REJECTED = 1 };
-enum { DBREG_SH_NONE = 0, DBREG_SH_CONFIG = 1, DBREG_SH_CATALOG = 2 };
+enum { DBREG_SH_NONE = 0, DBREG_SH_CONFIG = 1, DBREG_SH_CATALOG = 2, DBREG_SH_VIEW = 3 /* "database none;" */ };
 
 /* the open-addressing index of a directory: a power-of-two array of element pointers, NULL = empty, ZDIR_TOMB = removed */
 struct zdir_tab {
@@ -990,6 +990,9 @@ typedef struct view_snapshot {
   /* 0.7 store S3: the id of the view in the zone store (zref_view_sid()): 0 = not looked up yet; low 16 bits 0xFFFF = the view has none (the high 16 bits: the store's view generation at
    * that look, so that a view that the store gets later is found); else the store view id + 1.  Set lazily by the lookup. */
   _Atomic uint32_t sid_state;
+  /* "database none;": the view takes no zone of the database.  Its elements of the registry are hidden (DBREG_SH_VIEW) and the lookup does not ask the store, which may have the zones of a
+   * time when the view took them (zref_view_sid()) */
+  bool db_none;
 } view_snapshot_t;
 
 /* ---- 0.7 store S3: the zone store is the directory of the database zones (design 2.2) ----

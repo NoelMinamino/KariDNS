@@ -1054,7 +1054,7 @@ view "other"    { database none; };
 | `alias-resolver { <ip>; ... };` | none | 1 to 8 IP addresses (more is an error, as in `options` and `zone`). The resolvers for the ALIAS records of the zones of the database when neither the zone's settings nor `options { alias-resolver }` name any (port 53; see POWERDNS ALIAS AND LUA RECORDS). |
 | `alias-max-refresh-time <duration>;` | `3600` | `alias-max-refresh-time` (5 s to 1 day) of the zones of the database when neither the zone's settings nor `options` set it (0.7; see POWERDNS ALIAS AND LUA RECORDS). |
 
-In a `view`: `database-file "<path>";` (sqlite3) or `database-schema "<name>";` (postgresql) gives the view its own source; `database none;` makes it take no DB zones. A view without these uses the global source.
+In a `view`: `database-file "<path>";` (sqlite3) or `database-schema "<name>";` (postgresql) gives the view its own source; `database none;` makes it take no DB zones. A view without these uses the global source. A `reconfig` is enough to add or remove `database none;`: the view stops serving the zones it had from the database at once (a query for one is REFUSED, or answered by another zone of the view, such as a catalog member of the name), and serves them again when the line goes. What the zone store has of them stays there.
 
 **Which zones a view gets (`karidns_domain_views`, milestone B6b).** A view that uses the global source takes the zones the table `karidns_domain_views (domain_id, view_name)` of that database assigns to it (`db/karidns_ext.*.sql`; edits are in the change log, so `karictl reload` moves a zone between views, with a `ZONE_DELETE` in the old one):
 

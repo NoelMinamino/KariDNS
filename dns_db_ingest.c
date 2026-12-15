@@ -4693,7 +4693,7 @@ static void request_clause(ing_t *g, int i, char *out, size_t cap, bool *ok, boo
     break;
   case ROUT_SHADOWED:
     snprintf(out, cap, "loaded, serial %u, but hidden by %s", g->req_serial,
-             n > 0 && info.shadow_by == DBREG_SH_CATALOG ? "a catalog member of the same name" : "the zone in karidns.conf");
+             n > 0 && info.shadow_by == DBREG_SH_CATALOG ? "a catalog member of the same name" : n > 0 && info.shadow_by == DBREG_SH_VIEW ? "\"database none;\" of the view" : "the zone in karidns.conf");
     break;
   case ROUT_REJECTED:
     *ok = false;
@@ -7629,7 +7629,7 @@ static bool status_cb(void *ud, const char *view, const dbreg_zone_t *z) {
   const char *st = z->shadowed ? "shadowed" : (z->last_result == DBREG_REJECTED ? "rejected" : "applied");
   st_append(c, "zone %s view %s: source id %lld, serial %u, status %s", z->name, view, (long long)z->source_id,
             zdir_entry(z) ? (zdir_entry(z)->is_secondary ? atomic_load_explicit(&zdir_entry(z)->serial, memory_order_relaxed) : zdir_serial(z)) : zdir_serial(z), st);
-  if (z->shadowed) st_append(c, z->shadow_by == DBREG_SH_CATALOG ? " (hidden by a catalog member)" : " (hidden by a zone in karidns.conf)");
+  if (z->shadowed) st_append(c, z->shadow_by == DBREG_SH_CATALOG ? " (hidden by a catalog member)" : z->shadow_by == DBREG_SH_VIEW ? " (the view says \"database none;\")" : " (hidden by a zone in karidns.conf)");
   if (z->last_result == DBREG_REJECTED && zdir_entry(z)) st_append(c, " (serving the last good version, serial %u)", zdir_serial(z));
   if (!zdir_entry(z)) st_append(c, z->digest && atomic_load_explicit(&z->state, memory_order_relaxed) != ZDIR_ST_ERROR
                                        ? " (the data is out of memory: it is read when a query needs it)" : " (no version loaded)");

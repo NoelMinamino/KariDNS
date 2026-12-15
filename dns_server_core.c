@@ -7149,7 +7149,8 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
   if (strcmp(cmd, "zonestatus") == 0) {
     char m[1100];
     const char *res = zi->shadowed ? (zi->shadow_by == DBREG_SH_CATALOG ? "shadowed (hidden by a catalog member)"
-                                                                         : "shadowed (hidden by a zone in karidns.conf)")
+                                      : zi->shadow_by == DBREG_SH_VIEW  ? "shadowed (the view says \"database none;\")"
+                                                                        : "shadowed (hidden by a zone in karidns.conf)")
                                    : (zi->last_result == DBREG_REJECTED ? "rejected" : "applied");
     /* B8t-2: a database secondary with settings received from its primary */
     bool rx_on = false;

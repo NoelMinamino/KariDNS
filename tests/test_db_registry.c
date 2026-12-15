@@ -888,6 +888,70 @@ static void test_own_zone_wins(void) {
     dbreg_reset();
 }
 
+/* "database none;" by a reconfiguration: the zones of the database that the view has are not found any more, nor one that is committed after it, and they are back when the line goes */
+static zone_db_entry_t *new_secondary_entry(const char *view, const char *zone, zone_ext_shared_t *sh, int kind);
+static void test_view_database_none(void) {
+    printf("[TEST] DB registry: a view that gets \"database none;\" serves none of its DB zones, and all of them when it loses it...\n");
+    dbreg_reset();
+#define DN_CONF "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store none; }; };\n" \
+                "view \"v1\" { match-clients { 192.0.2.1; }; };\nview \"default\" { match-clients { any; }; %s };\n"
+    server_config_t *on = load_conf(DN_CONF, ""), *none = load_conf(DN_CONF, "database none;"), *none2 = load_conf(DN_CONF, "database none;"), *on2 = load_conf(DN_CONF, "");
+    const char *nm[3] = { "dn1.test.", "dn2.test.", "dnsec.test." };
+    zone_db_entry_t *e[3];
+    rebuild(on);
+    e[0] = add_zone("default", nm[0], 3, 2, 71);
+    e[1] = add_zone("default", nm[1], 3, 2, 72);
+    e[2] = new_secondary_entry("default", nm[2], NULL, 1);
+    uint8_t dg[32] = { 1 };
+    bool sh = true, in_tick = false;
+    CHECK(dbreg_commit("default", nm[2], e[2], true, 73, 0, dg, &sh) == 0 && !sh);
+    zone_db_entry_t *other = add_zone("v1", nm[0], 3, 2, 71);
+    (void)snapshot_apply_db_delta();
+    for (int i = 0; i < 3; i++) CHECK(served("default", nm[i]) == e[i] && dbreg_own_zone("default", nm[i], false) == DBREG_OWN_READY);
+    (void)tick_list("default", e[2], &in_tick);
+    CHECK(in_tick);
+    dbreg_info_t info[1];
+    for (int round = 0; round < 2; round++) {                       /* the second one finds nothing changed (the views are copied) */
+        rebuild(round == 0 ? none : none2);
+        for (int i = 0; i < 3; i++) {
+            CHECK(!name_in_snapshot("default", nm[i]) && dbreg_own_zone("default", nm[i], false) == DBREG_OWN_NONE);
+            CHECK(dbreg_find_info("default", nm[i], info, 1) == 1 && info[0].shadowed && info[0].shadow_by == DBREG_SH_VIEW);
+        }
+        (void)tick_list("default", e[2], &in_tick);
+        CHECK(!in_tick);
+        CHECK(served("v1", nm[0]) == other);
+    }
+    /* what the loader sent before it knew: hidden, also in the snapshot that a delta of another view makes */
+    zone_db_entry_t *late = new_entry("default", "dnlate.test.");
+    {
+        msg_t m;
+        char why[128];
+        zone_msg(&m, "dnlate.test.", 1, 1);
+        CHECK(install_msgs(late, "dnlate.test.", 4, &m, 1, why, sizeof(why), NULL) == 0);
+        sh = false;
+        CHECK(dbreg_commit("default", "dnlate.test.", late, true, 74, 1, dg, &sh) == 0 && sh);
+    }
+    (void)add_zone("v1", nm[1], 3, 2, 72);
+    (void)snapshot_apply_db_delta();
+    CHECK(!name_in_snapshot("default", "dnlate.test.") && !name_in_snapshot("default", nm[0]) && name_in_snapshot("v1", nm[1]));
+    CHECK(dbreg_find_info("default", "dnlate.test.", info, 1) == 1 && info[0].shadowed && info[0].shadow_by == DBREG_SH_VIEW);
+    {
+        zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+        CHECK(snapshot_find_view(s, "default")->db_none && !snapshot_find_view(s, "v1")->db_none);
+        release_zone_snapshot(s);
+    }
+    rebuild(on2);
+    for (int i = 0; i < 3; i++) {
+        CHECK(served("default", nm[i]) == e[i] && dbreg_own_zone("default", nm[i], false) == DBREG_OWN_READY);
+        CHECK(dbreg_find_info("default", nm[i], info, 1) == 1 && !info[0].shadowed && info[0].shadow_by == DBREG_SH_NONE);
+    }
+    CHECK(served("default", "dnlate.test.") == late);
+    (void)tick_list("default", e[2], &in_tick);
+    CHECK(in_tick);
+    dbreg_reset();
+#undef DN_CONF
+}
+
 /* ---------------------------------------------------------------- 4. dbcfg */
 static void test_dbcfg(void) {
     printf("[TEST] DB settings: zone_entry_config() and the retirement of a replaced block...\n");
@@ -3824,6 +3888,7 @@ int main(void) {
     test_incremental_delta();
     test_shadowing();
     test_own_zone_wins();
+    test_view_database_none();
     test_dbcfg();
     test_zcfg_cache();
     test_zcfg_cache_reload();
