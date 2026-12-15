@@ -9432,6 +9432,9 @@ int rebuild_zone_db_from_config_ext(server_config_t *config, bool skip_unchanged
     zone_db_snapshot_t *new_snap = rebuild_snapshot(config, NULL, NULL, NULL, NULL, 0, &nz);
     new_zones_free(&nz);
     if (!new_snap) {
+        pthread_mutex_lock(&g_zone_db_rebuild_lock);
+        g_dbreg_force_full = true;                            /* (a catalog member may have been kept for this configuration, member_waits_for_zone_locked(): the next rebuild makes the views, it does not copy them) */
+        pthread_mutex_unlock(&g_zone_db_rebuild_lock);
         syslog(LOG_ERR, "[Core] Failed to rebuild zone DB snapshot from config due to allocation failure. Reload aborted.");
         return -1;
     }

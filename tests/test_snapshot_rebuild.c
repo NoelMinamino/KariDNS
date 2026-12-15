@@ -1446,16 +1446,12 @@ static void nz_catalog_between(void) {                /* a refresh of the catalo
     release_zone_snapshot(s2);
     release_zone_snapshot(s);
 }
-static uint64_t nz_resident(void) {                    /* what the zones hold, once the garbage collector has freed the entries that went (the same for half a second) */
+static uint64_t nz_resident(void) {                   /* what the zones hold, once the garbage collector has freed the entries that went */
     zone_bytes_t b;
-    uint64_t last = UINT64_MAX;
-    for (int i = 0, same = 0; i < 200 && same < 10; i++) {
-        rb_settle();
-        zone_bytes_get(ZBYTES_OTHER, &b);
-        same = b.resident == last ? same + 1 : 0;
-        last = b.resident;
-    }
-    return last;
+    gc_snapshot_wait_idle();
+    rb_settle();
+    zone_bytes_get(ZBYTES_OTHER, &b);
+    return b.resident;
 }
 static uint32_t nz_serial(zone_db_snapshot_t *snap, const char *zone) {
     zone_db_entry_t *e = snapshot_get_zone(snap, zone);
@@ -1499,7 +1495,9 @@ static void test_new_zones_read_before_lock(void) {
     s = build(c012, true);
     assert(nz_serial(s, "n1.example.") == 9 && nz_serial(s, "n2.example.") == 2);
     release_zone_snapshot(s);
-    assert(nz_resident() == before);
+    const uint64_t after = nz_resident();
+    if (after != before) printf("  resident bytes: %llu, %llu without the rebuild in between\n", (unsigned long long)after, (unsigned long long)before);
+    assert(after == before);
 
     /* a zone that was to stay went meanwhile: the rebuild reads its file itself */
     release_zone_snapshot(build(c01, true));
