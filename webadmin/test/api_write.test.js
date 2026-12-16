@@ -268,6 +268,20 @@ test('what the tools say: the zone checks (422, with a pointer), a busy zone, a 
     is(r, 422, 'zone-checks-failed');
     assert.equal(r.body.errors[0].pointer, '/rrsets/1/records/0');
   })();
+  // a record that is longer than its column in PostgreSQL, whatever the language of the server: the zone is refused, for a change set, a zone text and a new zone
+  const long = (type, words = 'ERROR:  value too long for type') => fail('db.import.write', `inserting a record: postgresql w_insert_record: ${words} ${type}; the transaction was rolled back and nothing was written`);
+  for (const [result, limit] of [[long('character varying(65535)'), 65535], [long('character varying(255)'), 255], [long('character varying(65535)', 'FEHLER:  Wert zu lang f\u00fcr Typ'), 65535]]) {
+    await withTools(() => result, async (d, { dom, root }) => {
+      const text = '$ORIGIN example.test.\nlong IN TXT "..."\n';
+      for (const r of [await dom('PATCH', PATCH, { body }), await dom('POST', '/datasets/main/zones/example.test/import', { body: { zone_text: text, dry_run: true } }),
+        await root('POST', '/datasets/main/zones', { body: { name: 'new.test', zone_text: text } })]) {
+        is(r, 422, 'zone-checks-failed');
+        assert.deepEqual(r.body.errors.map((e) => [e.code, e.severity]), [['db.import.rows', 'error']]);
+        assert.match(r.body.errors[0].text, new RegExp(`^a record is too long for the database: .* more than ${limit} characters$`));
+      }
+      assert.ok(!d.log.lines.some((l) => /^error /.test(l)), d.log.lines.join('|'));
+    })();
+  }
   await withTools(() => exit(4, { stdout: JSON.stringify(applyDoc({ apply: { busy: true } })) }), async (d, { dom }) => {
     const r = await dom('PATCH', PATCH, { body });
     is(r, 503, 'busy');
