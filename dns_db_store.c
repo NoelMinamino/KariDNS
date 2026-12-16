@@ -1577,13 +1577,17 @@ static bool dir_find(int sid, const char *fname, size_t len, zref_t *out) {
     if (!store_zid_is(st, cand[i], (uint16_t)sid, fname, len)) continue;
     store_zone_t z;
     if (store_zone_get(st, cand[i], &z) != 0) continue;
-    if (z.flags & STORE_F_NONSTORE) continue;                  /* (a secondary or catalog zone of the database: a heap zone; the record is the reconcile's) */
+    /* a secondary or catalog zone of the database: a heap zone, which the lookup found before it came here, unless it is not registered yet: after a start, until its copy is restored or the loader has sent
+     * it.  It is known and not ready, as a zone without an image: the query waits for it, or gets what not-ready-answer says.  (It was passed over: a zone of the store above it answered NXDOMAIN for its
+     * names.)  One whose settings were refused is no zone here */
+    const bool heap_zone = (z.flags & STORE_F_NONSTORE) != 0;
+    if (heap_zone && (z.flags & STORE_F_REJECTED_NEW)) continue;
     out->zid = z.zid;
     out->sview = (int16_t)sid;
     out->serial = z.serial;
     out->settings = z.settings;
     out->flags = z.flags;
-    out->zstate = z.state == STORE_STATE_STORED ? ZREF_ST_ABSENT : ZREF_ST_KNOWN;
+    out->zstate = z.state == STORE_STATE_STORED && !heap_zone ? ZREF_ST_ABSENT : ZREF_ST_KNOWN;
     memcpy(out->name, fname, len);
     out->name[len] = '.';
     out->name[len + 1] = '\0';
