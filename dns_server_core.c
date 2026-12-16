@@ -8893,9 +8893,11 @@ void *control_thread_func(void *arg) {
                                     atomic_store_explicit(&entry->is_transferring, false, memory_order_release);
                                     continue;
                                 }
-                                (void)atomic_exchange_explicit(&entry->refresh_now, false, memory_order_acquire);   /* taken: what is asked from here on is another refresh */
+                                const bool asked = atomic_exchange_explicit(&entry->refresh_now, false, memory_order_acquire);   /* taken: what is asked from here on is another refresh */
                                 zone_x_t *const rtx = zone_x(entry);
-                                if (rtx && atomic_exchange_explicit(&rtx->xfr_retransfer, false, memory_order_acquire)) atomic_store_explicit(&entry->serial, 0, memory_order_release);
+                                const bool whole = rtx && atomic_exchange_explicit(&rtx->xfr_retransfer, false, memory_order_acquire);
+                                if (whole) atomic_store_explicit(&entry->serial, 0, memory_order_release);
+                                bool started = false;
                                 uint32_t retry = atomic_load_explicit(&entry->retry, memory_order_acquire);
                                 atomic_store_explicit(&entry->next_check, now + (retry ? retry : 60), memory_order_release);
 
@@ -8920,11 +8922,17 @@ void *control_thread_func(void *arg) {
                                         free(bg_ctx);
                                         xfr_counter_release(&g_xfr_in_active);
                                         atomic_store_explicit(&entry->is_transferring, false, memory_order_release);
+                                    } else {
+                                        started = true;
                                     }
                                     pthread_attr_destroy(&attr);
                                 } else {
                                     xfr_counter_release(&g_xfr_in_active);
                                     atomic_store_explicit(&entry->is_transferring, false, memory_order_release);
+                                }
+                                if (!started) {   /* no memory or no thread: what was asked for is asked again at the next tick, not at the retry time */
+                                    if (whole) atomic_store_explicit(&rtx->xfr_retransfer, true, memory_order_release);
+                                    if (asked) atomic_store_explicit(&entry->refresh_now, true, memory_order_release);
                                 }
                             }
                         }
