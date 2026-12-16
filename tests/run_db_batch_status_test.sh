@@ -112,6 +112,26 @@ is "the failed batch had it without the hold" "$(cnt rel.log '^C 0 up 20 z20\.te
 is "the next load lists every zone, and only that one" "$(cnt rel.out '^ME view=0 .*complete=1 ')" 1
 has "... with the zone, without the hold" rel.log '^M 0 20 z20\.test\. .*[0-9]$'
 
+echo "== a reload of one zone the store could not record: auto reload repeats it without another request"
+run pre1 --cursor=state:"$T/st2" -- sleep:300
+grep '^STATE ' "$T/pre1.out" > "$T/st4"
+run one --auto=1 --fail-batch=3 --cursor=state:"$T/st4" -- sleep:200 "sh:sqlite3 $DB \"UPDATE records SET ttl = 313 WHERE domain_id = 20 AND type = 'SOA'\"" \
+    batches:2 sleep:300 reloadzone:0:z20.test. batches:3 sleep:5000
+ok_run one
+has "the zone of the signer is held" one.log '^C 0 up 20 z20\.test\. .* hold$'
+is "the reload of the zone, which lets it go, is answered with tag 7" "$(grep -E '^BR ' "$T/one.out" | sed -n 3p | sed 's/.* //')" "store_error=28"
+is "one more batch follows by itself, and is recorded" "$(grep -E '^BR ' "$T/one.out" | sed -n '4,$p' | sed 's/.* //' | tr '\n' ' ')" "store_error=0 "
+is "... it lists every zone" "$(cnt one.out '^ME view=0 .*complete=1 ')" 1
+
+echo "== the same without auto reload: nothing by itself, and the next reload that is asked for lists every zone"
+sqlite3 "$DB" "INSERT OR REPLACE INTO karidns_signer_state (domain_id, signed_at, signed_serial, next_due, signed_generation) VALUES (20, 1, 1, 2000000000, 1)"
+run held --fail-batch=2 --cursor=state:"$T/st2" -- sleep:300 reloadzone:0:z20.test. batches:2 sleep:2500 reload batches:3 sleep:300
+ok_run held
+has "the zone of the signer is held" held.log '^C 0 up 20 z20\.test\. .* hold$'
+is "the reload of the zone is answered with tag 7, and no batch follows by itself" "$(grep -E '^BR ' "$T/held.out" | sed 's/.* store_error=//' | tr '\n' ' ')" "0 28 0 "
+is "the next reload lists every zone" "$(cnt held.out '^ME view=0 .*complete=1 ')" 1
+has "... with the zone, without the hold" held.log '^M 0 20 z20\.test\. .*[0-9]$'
+
 echo
 echo "run_db_batch_status_test: $PASS passed, $FAILS failed"
 [ "$FAILS" -eq 0 ]

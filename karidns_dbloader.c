@@ -8733,13 +8733,19 @@ static int run_stream(int fd) {
         while (ndone < io->nreq && !g_stop && !io->have_newcfg) {      /* (a CONFIG is waiting: it is taken first, the request may be for it) */
             const lreq_t r = io->req[ndone++];
             int vi = -1;
+            bool vauto = false;
             for (size_t i = 0; i < io->cfg.nviews; i++)
-                if (strcmp(io->cfg.views[i].name, r.view) == 0) vi = io->cfg.views[i].index;
-            if (do_load(&x, io, KDB_BATCH_ZONE, vi >= 0 ? vi : IDX_SLOTS, vi >= 0 ? r.zone : NULL, r.id, r.force, false) < 0) {      /* (a view that left: an empty batch is the answer) */
+                if (strcmp(io->cfg.views[i].name, r.view) == 0) { vi = io->cfg.views[i].index; vauto = io->cfg.views[i].auto_reload; }
+            const int rc = do_load(&x, io, KDB_BATCH_ZONE, vi >= 0 ? vi : IDX_SLOTS, vi >= 0 ? r.zone : NULL, r.id, r.force, false);      /* (a view that left: an empty batch is the answer) */
+            if (rc < 0) {
                 if (g_stop || io->eof) goto stopped;
                 status = EXIT_ERROR;
                 goto done;
             }
+            /* a batch that the Backend's store could not record: the view's auto reload repeats it.  Without auto reload the next load that is asked for does (need_full), and flush_at
+             * stays 0: auto_prepare() takes it for auto reload that was turned off, and forgets need_full */
+            for (size_t i = 0; rc > 0 && vauto && io->store_retry_at && i < io->nvn; i++)
+                if (strcmp(io->vnames[i], r.view) == 0 && !io->vst[i].flush_at) io->vst[i].flush_at = io->store_retry_at;
         }
         memmove(&io->req[0], &io->req[ndone], (io->nreq - ndone) * sizeof(io->req[0]));
         io->nreq -= ndone;
