@@ -3866,6 +3866,17 @@ static bool entry_has_alias(const zone_db_entry_t *e) {
 /* an element that the alias thread may have a job for: its flag says so (set when the registry committed the entry) or the version it serves has ALIAS */
 static bool elem_has_alias(zdir_elem_t *z) { return (z->flags & ZDIR_F_ALIAS) || entry_has_alias(zdir_entry(z)); }
 
+/* the serial that a secondary of the database answers with, for the primary that takes its place: its own secondaries have that version (NOTIFY).  false: not a secondary, or one without data */
+static bool db_secondary_serial(const zone_db_entry_t *e, uint32_t *serial) {
+    if (!dbreg_entry_is_db_secondary(e)) return false;
+    rcu_aux_read_lock();                                          /* (the version: see version_held_bytes()) */
+    const zone_version_t *v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
+    const bool has = v && v->image && v->image->n_rrs > 0;
+    rcu_aux_read_unlock();
+    *serial = atomic_load_explicit(&e->serial, memory_order_relaxed);
+    return has;
+}
+
 /* what the directory keeps of a zone that the entry says: state, the flags of the image, the SOA timers */
 static void zdir_elem_sync(zdir_elem_t *z, zone_db_entry_t *entry) {
     uint16_t f = (uint16_t)(z->flags & ~(ZDIR_F_PRESIGNED | ZDIR_F_ALIAS | ZDIR_F_WILDCARD | ZDIR_F_PIN | ZDIR_F_NOCACHE));
@@ -4585,8 +4596,10 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     uint32_t told = 0;
     bool told_known = false;
     const bool was_told = !offered && has_prev && rec_told_get_locked(prev.zid, h, prev.serial, &told, &told_known);      /* (the record is that of an older version than the one that was served last) */
-    const bool had_version = cur != NULL || had_rec || was_told || (heap_out && heap->last_result == DBREG_APPLIED) || (!fresh && z->digest && z->last_result == DBREG_APPLIED && (z->kind & ZDIR_K_STORED) && zdir_serial(z) != 0);      /* (an element made for a fetch has what the record says: a record that no version came for has the serial 0) */
-    const uint32_t old_serial = cur ? zdir_serial(z) : told_known ? told : had_rec ? prev.serial : zdir_serial(heap_out ? heap : z);
+    uint32_t sec_serial = 0;
+    const bool was_sec = heap && db_secondary_serial(zdir_entry(heap), &sec_serial);      /* (the record of a secondary has no version) */
+    const bool had_version = cur != NULL || had_rec || was_told || was_sec || (heap_out && heap->last_result == DBREG_APPLIED) || (!fresh && z->digest && z->last_result == DBREG_APPLIED && (z->kind & ZDIR_K_STORED) && zdir_serial(z) != 0);      /* (an element made for a fetch has what the record says: a record that no version came for has the serial 0) */
+    const uint32_t old_serial = cur ? zdir_serial(z) : was_sec ? sec_serial : told_known ? told : had_rec ? prev.serial : zdir_serial(heap_out ? heap : z);
     /* the first fill over the limit: the zone is in the store and is not attached (its data would only be taken out again) */
     const uint8_t cm = store_entry_settings(entry) ? store_entry_settings(entry)->ext.cache_mode : 0;
     const bool cold = !offered && created && t_commit_put_err == 0 && !cur && !heap && !had_rec && !was_told && !sh && cm != 1 && dbreg_cache_limit() && dbreg_cache_over_high(0);      /* (a version that the store did not take is in memory alone: a query may wait for it) */
@@ -4879,6 +4892,8 @@ retry_store:
     }
     const bool had_version = !fresh && z->digest != NULL && z->last_result == DBREG_APPLIED;        /* (the directory knew a version of the zone) */
     const uint32_t old_serial = zdir_serial(z);
+    uint32_t sec_serial = 0;
+    const bool sec_changed = replace && !dbreg_entry_is_db_secondary(entry) && db_secondary_serial(cur, &sec_serial) && sec_serial != serial;      /* (a secondary that becomes a primary with another version) */
     if (new_digest) z->digest = new_digest;
     if (replace) {
         /* The element stays in the index and now points to the new entry (one store: a reader sees the old or the new one); the old
@@ -4936,7 +4951,7 @@ retry_store:
      * it thought the zone was here, or a fetch that is newer than the summary): the install of an entry is a first load for dns_db_install.c, which sends no
      * NOTIFY then, so the control thread is asked, as for a summary; it finds the zone in memory and sends from it.  A summary that waited for its apex (DUE) too. */
     /* (fresh && rec_older: the version the registry knew nothing of is the one of the record, whose zone was out of memory; the new one stays in memory until it is written, so this is said once) */
-    if ((z->flags & ZDIR_F_NOTIFY_DUE) || (created && !cur && had_version && old_serial != serial && !sh) || (created && fresh && put_failed && rec_older && !sh)) (void)nrn_queue_locked(z, rv->name);
+    if ((z->flags & ZDIR_F_NOTIFY_DUE) || (created && !cur && had_version && old_serial != serial && !sh) || (created && fresh && put_failed && rec_older && !sh) || (sec_changed && !sh)) (void)nrn_queue_locked(z, rv->name);
     {
         /* the apex of the summary is not used while the data is here (and the engine compares the serial, should this fail).  One with the addresses of NS hosts
          * outside the zone, of the version that is installed, stays: they cannot be made from the image, and the NOTIFY of a zone that is taken out of memory

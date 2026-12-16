@@ -232,6 +232,38 @@ if [ "$STORE" = on ]; then
 else
     oom prov.test && pass "prov.test is still out of memory" || fail "prov.test was read"
 fi
+
+echo "== a secondary of the database becomes a primary: its own secondaries have the version it served"
+sqlite3 "$T/db/z.db" <<SQL
+INSERT INTO domains (name, type) VALUES ('turn.test', 'NATIVE');
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'SOA', 'ns0.turn.test host.turn.test 1 3600 600 86400 300', 900, 0, 0 FROM domains WHERE name = 'turn.test';
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'NS', 'ns1.turn.test', 3600, 0, 0 FROM domains WHERE name = 'turn.test';
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, 'ns1.turn.test', 'A', '127.0.0.4', 600, 0, 0 FROM domains WHERE name = 'turn.test';
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, 'www.turn.test', 'A', '192.0.2.80', 300, 0, 0 FROM domains WHERE name = 'turn.test';
+SQL
+serial() { ./dag @127.0.0.1 -p "$PORT" "$1" SOA +short +nohexdump +time=5 +tries=1 2>/dev/null | awk '{ print $3; exit }'; }
+is_sec() { $KCTL dbstatus turn.test 2>/dev/null | grep -q "type: secondary"; }
+turn() {   # turn TYPE SERIAL SECONDS: the type and the serial change together, and the server has them
+    ensure_aliases
+    sqlite3 "$T/db/z.db" "BEGIN; UPDATE domains SET type = '$1', master = '127.0.0.1:1' WHERE name = 'turn.test'; UPDATE records SET content = 'ns0.turn.test host.turn.test $2 3600 600 86400 300' WHERE type = 'SOA' AND name = 'turn.test'; COMMIT"
+    $KCTL reload turn.test > /dev/null 2>&1
+    i=0
+    while [ $i -lt 150 ]; do
+        if [ "$1" = SLAVE ]; then is_sec && [ "$(serial turn.test)" = "$2" ] && return 0
+        else ! is_sec && [ "$(serial turn.test)" = "$2" ] && return 0; fi
+        sleep 0.1; i=$((i + 1))
+    done
+    return 1
+}
+turn NATIVE 1 && [ "$(q www.turn.test)" = "192.0.2.80" ] && pass "turn.test is a primary with serial 1" || fail "turn.test: $(serial turn.test)"
+turn SLAVE 1 && pass "turn.test is a secondary that answers with the data it had (its master is down)" || fail "turn.test as a SLAVE: $(serial turn.test)"
+turn NATIVE 1 && pass "turn.test is a primary again, with the same serial" || fail "turn.test as a NATIVE: $(serial turn.test)"
+sleep 3
+[ "$(got 4 turn.test)" -eq 0 ] && pass "no NOTIFY: no version changed" || fail "turn.test: 127.0.0.4 got $(got 4 turn.test) for the same serial"
+turn SLAVE 1 && turn NATIVE 2 && pass "a secondary again, then a primary with serial 2" || fail "turn.test: $(serial turn.test)"
+wait_got 4 turn.test 10 && pass "turn.test: NOTIFY to ns1.turn.test (127.0.0.4)" || fail "turn.test became a primary with a newer serial: 127.0.0.4 got $(got 4 turn.test)"
+sleep 1
+[ "$(got 4 turn.test)" -eq 1 ] && pass "... one" || fail "turn.test: 127.0.0.4 got $(got 4 turn.test) (one expected)"
 stop_srv
 : > "$T/l2"; : > "$T/l3"; : > "$T/l4"; : > "$T/l5"; : > "$T/l6"
 
