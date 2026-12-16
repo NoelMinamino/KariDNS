@@ -10743,6 +10743,12 @@ static void ks_sec_cases(void) {
         kc_pri("xs00.test.", sid[0], 9);
         kc_send_pri(kc_want("xs00.test.", 10000), sid[0], 6);
         CHECK_MSG(kc_until("xs00.test.", 82, 10000, &a), "a primary again: %s (want 192.0.2.82)", kc_str(a));
+        {                                                                /* (its secondaries have the version before: a NOTIFY waits for the control thread, and keeps the zone in memory) */
+            char nv[64], nz[300];
+            int n = 0;
+            while (dbreg_notify_pop(nv, sizeof(nv), nz, sizeof(nz))) n += strcmp(nz, "xs00.test.") == 0;
+            CHECK_MSG(n == 1, "a primary again, with a newer serial: %d NOTIFYs (want 1)", n);
+        }
         for (int i = 0; i < 200 && in_memory("xs00.test.") && !evict_zone("xs00.test."); i++) (void)kr_pump(5);
         ks_same("one is a primary again, out of memory", r0, s0);
         for (int i = 0; i < M; i++) {
