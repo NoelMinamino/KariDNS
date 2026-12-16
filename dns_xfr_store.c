@@ -1240,9 +1240,9 @@ static uint64_t gc_run(store_t *st, uint16_t vid, const hset_t *cur, hset_t *exe
         store_read_lock();                            /* (as it is now: it may have been written since it was read above) */
         const int ar = store_zone_get(st, zid, &z);
         store_read_unlock();
-        const bool same = atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire) == gen0;      /* (dv is what the pass began with: a view may be back, as in gc_delete()) */
-        const bool gone = same && ar == 0 && z.view == vid && z.state != STORE_STATE_FREE && strlen(z.name) == kl && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 &&
-                          !db_copy_current(dv, tag, zone, &s) && rec_delete(st, vid, z.name, kl, zid);
+        const bool drop = ar == 0 && z.view == vid && z.state != STORE_STATE_FREE && strlen(z.name) == kl && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 && !db_copy_current(dv, tag, zone, &s);
+        const bool same = !drop || atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire) == gen0;      /* (dv is what the pass began with: a view may be back, as in gc_delete(); a copy that is kept needs no look) */
+        const bool gone = drop && same && rec_delete(st, vid, z.name, kl, zid);
         pthread_mutex_unlock(cl);
         if (gone) deleted++;
         progress_stamp();

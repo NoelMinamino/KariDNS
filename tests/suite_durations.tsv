@@ -220,7 +220,7 @@ tests/run_db_reload_during_batch_test.sh	10
 tests/run_db_reload_requests_test.sh	45
 tests/run_db_reload_test.sh	26
 tests/run_db_schema_migrate_test.sh	2
-tests/run_db_secondary_not_ready_test.sh	139
+tests/run_db_secondary_not_ready_test.sh	230
 tests/run_db_secondary_test.sh	16
 tests/run_db_settings_test.sh	4
 tests/run_db_signed_diff_store_test.sh	10

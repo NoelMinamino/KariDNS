@@ -336,6 +336,7 @@ typedef struct {
   bool sec_came;               /* the secondaries that the store knew at the start were sent (sec_settle()) */
   bool sec_listed;             /* ... the startup batch is over: the loader could read the database (it repeats the batch until it can) */
   bool sec_asked;              /* ... a scan since then has asked for all of them */
+  uint64_t sec_gen;            /* ... they are those of the views of this configuration and later ones (db_store_secondaries_gen()) */
   bool bg_full;                /* ... the store is full (bulk_take()): said once until there is room */
   bool lt_full;                /* a zone of the list (lt) waits for room in the store: its time is past */
   bool batch_force;              /* the batch answers a `karictl reload -force`: its pass is not held back by the mass-delete guard */
@@ -2632,11 +2633,16 @@ static void send_config(ing_t *g, const char *why) {
   const bool renew = fetch_config(g, g->enc.buf + KDB_HEADER_LEN, g->enc.len - KDB_HEADER_LEN);
   send_enc(g);
   if (renew) fetch_renew(g);
-  if (g->store_proto && db_recon_scan_views(g->view_names, g->view_db, g->nview_names)) {
-    /* a view takes zones from the database (again): its secondaries that have no entry are asked for now, and are not ready until then (sec_settle()) */
-    g->sec_came = g->sec_asked = false;
-    db_store_secondaries_came(false);
-    bulk_kick(g);
+  if (g->store_proto) {
+    /* a view takes zones from the database (again): its secondaries that have no entry are asked for now, and are not ready until then (sec_settle()).  The views here are those of g->view_gen: a later
+     * configuration (its event is still to come) is not taken for seen.  It may also be that the view came back, or was there and is gone, while there was no loader */
+    const bool back = db_recon_scan_views(g->view_names, g->view_db, g->nview_names);
+    const uint64_t gen = db_store_secondaries_gen();
+    if (back || (gen != g->sec_gen && gen <= g->view_gen)) {
+      if (gen <= g->view_gen) g->sec_gen = gen;
+      g->sec_came = g->sec_asked = false;
+      bulk_kick(g);
+    }
   }
   if (g->fetch_fd >= 0 && g->fout_off < g->fout_len) fetch_flush(g);
 }
@@ -3565,7 +3571,7 @@ static void sec_settle(ing_t *g) {
   apply_delta(g);                                        /* ... and queries find it) */
   if (g->delta_failed && dbreg_pending_count() > 0) return;      /* (no memory for the index: made again) */
   g->sec_came = true;
-  db_store_secondaries_came(true);
+  db_store_secondaries_came(g->sec_gen);                 /* (not when a view is back that send_config() has not seen: it begins again there) */
 }
 /* is a zone of the view on its way? */
 static bool dbv_out(const ing_t *g, const char *view) {

@@ -313,8 +313,12 @@ bool db_store_scrub_running(void);      /* 0.7.x (audit L18): a scrub pass reads
 bool db_store_filling(void);
 /* 0.7 fix 8: a first fill whose first pass (the list of the zones) has not ended: the store does not know every zone yet (warm-before-serve holds the queries until it does) */
 bool db_store_directory_wait(void);
-/* the loader has sent the secondary and catalog zones that the store knew at the start (false: not yet; the ingest thread): until then a query that finds only the record of one finds a zone that is not ready */
-void db_store_secondaries_came(bool yes);
+/* the loader has sent the secondary and catalog zones that the store knew at the start (the ingest thread): until then a query that finds only the record of one finds a zone that is not ready.  It is so again from
+ * db_store_views_change() on, when a view takes zones of the database that took none before (the thread that loads the configuration, before it publishes n).  db_store_secondaries_gen(): the generation of the last
+ * such configuration (0: none); came(gen) does nothing when there is a later one */
+void db_store_views_change(const server_config_t *o, const server_config_t *n);
+uint64_t db_store_secondaries_gen(void);
+void db_store_secondaries_came(uint64_t gen);
 void db_store_cold_counts(uint64_t *walks, uint64_t *found);   /* 0.7: the store threads' walks of cold names (dns_park.h park_cold_ask()), and those that found a zone */
 /* the background attach of hot.list: before each batch a thread lets the attach requests of queries that wait go first for at most HOT_YIELD_US, in naps of HOT_NAP_US (dns_db_store.c hot_defer(); the tests read the ratio) */
 #define HOT_YIELD_US 400

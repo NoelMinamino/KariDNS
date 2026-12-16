@@ -216,6 +216,49 @@ for how in absent "database none;"; do
     done
 done
 
+echo "== 7. the view is back while there is no loader"
+# (no CONFIG is sent then, and the secondaries have been sent as far as the server knows: that of the view that is back was answered NXDOMAIN by the zone above until a loader was there.  key.par.test of view a, whose
+# settings the server refuses, says whether the secondaries have come: NXDOMAIN, else no answer)
+loader_pid() { pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | head -1; }
+no_loader() { [ -z "$(loader_pid)" ]; }
+loader_away() {   # the loader is stopped, and cannot be started
+    mv "$T/karidns-dbloader" "$T/karidns-dbloader.away"
+    l_p=$(loader_pid); [ -n "$l_p" ] && kill -9 "$l_p" || fail "no loader process"
+    within 20 no_loader || fail "the loader is still there"
+}
+loader_back() { mv "$T/karidns-dbloader.away" "$T/karidns-dbloader"; }      # (the manager starts it at its next try)
+reconf() { $KCTL reconfig > /dev/null 2>&1 || fail "reconfig"; }
+came() { AT=127.0.0.1; within 90 looks NXDOMAIN key.par.test && pass "$1" || { fail "$1: www.key.par.test of view a is '$(look key.par.test)', want NXDOMAIN"; slog key.par.test; }; AT=127.0.0.2; }
+for how in absent "database none;"; do
+    [ "$how" = absent ] && alt="" || alt="view \"b\" { match-clients { 127.0.0.2; }; database none; };"
+    stop_pid "$SRV" "$T/s.conf"; SRV=""; stop_pid "$P1" "$T/p1.conf"; P1=""; rm -rf "$T/store2"; mkdir "$T/store2"
+    cat "$T/both" > "$T/s.conf"; start_s
+    is par.test 192.0.2.60 "$how: view b before"
+    within 20 known s.par.test
+    stop_pid "$SRV" "$T/s.conf"; SRV=""
+    { grep -v '^view "b"' "$T/both"; echo "$alt"; } > "$T/s.conf"; cp "$T/s.conf" "$T/without"; start_s
+    came "$how: the secondaries have come"
+    loader_away
+    reconf; came "$how: a reconfig that brings no view back, no loader: they have come still"
+    rm -f "$T/looked"
+    ( while [ ! -e "$T/looked" ]; do look s.par.test 1; done > "$T/looks" ) & LOOKS=$!
+    cat "$T/both" > "$T/s.conf"; reconf
+    silent s.par.test "$how: view b is back, no loader"
+    is par.test 192.0.2.60 "$how: view b is back, no loader"
+    reconf
+    for n in 1 2 3; do silent s.par.test "$how: after another reconfig, look $n"; done
+    : > "$T/looked"; wait "$LOOKS"
+    grep -q none "$T/looks" && ! grep -q NXDOMAIN "$T/looks" && pass "$how: never NXDOMAIN in the queries since before the view was back" || fail "$how: the queries since before the view was back: $(sort "$T/looks" | uniq -c | tr -s '\n ' ' ')"
+    start_p1; loader_back
+    within 90 looks 192.0.2.61 s.par.test && pass "$how: the loader is back: the secondary of view b is transferred" || { fail "$how: www.s.par.test is '$(look s.par.test)', want 192.0.2.61"; slog "s.par.test"; }
+    came "$how: the secondaries have come again"
+done
+loader_away
+cat "$T/without" > "$T/s.conf"; reconf; cat "$T/both" > "$T/s.conf"; reconf
+is s.par.test 192.0.2.61 "view b was gone and is back, no loader: a secondary that is registered answers"
+loader_back
+came "view b was gone and is back while there was no loader: the secondaries have come again"
+
 if grep -q "AddressSanitizer\|runtime error:" "$T/s.log" "$T/s.all" "$T/p1.log" 2>/dev/null; then fail "sanitizer report in a server log"; fi
 echo
 if [ "$FAILS" -eq 0 ]; then echo "=== run_db_secondary_not_ready_test: all $PASS checks passed ==="; exit 0; fi

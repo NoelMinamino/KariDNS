@@ -6652,6 +6652,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
   }
   /* 応答キャッシュの鍵に入る: 設定が変われば以前の応答 (minimal-responses 等に依存) は引かれない */
   standby->generation = (active ? active->generation : 0) + 1;
+  db_store_views_change(active, standby);               /* (before a query can see a view that is back) */
   g_config_db.retire_epoch = rcu_writer_publish(&g_config_db.active, standby);
   g_config_db.standby_pending = true; /* 退いた設定 (旧 active) は猶予期間の後で config_standby_reap() が解放する */
   g_last_configured_time = time(NULL);

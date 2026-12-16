@@ -2370,6 +2370,48 @@ static int lifed14(void) {
   db_store_stop();
   return g_failed;
 }
+/* life D15: a rebuild while the GC looks at a copy that is kept (a view with "database none;"): the pass goes on with the next copy.  It ended, and the next one began with the same copy again */
+static char g_gc15[2][600];
+static _Atomic int g_gc15_n;
+static void gc_hook15(const char *key) {
+  const int n = atomic_load(&g_gc15_n);
+  if (n < 2) {
+    snprintf(g_gc15[n], sizeof(g_gc15[n]), "%s", key);
+    atomic_store(&g_gc15_n, n + 1);
+  }
+  gc_hold_hook(key);
+}
+static int lifed15(void) {
+  printf("[life D15: a rebuild while the GC looks at copies that are kept]\n");
+  rcu_aux_thread_pin();
+  g_dv1 = "database none;";
+  if (db_life_start(false) != 0) return 1;
+  xfr_store_wait_start(5000);
+  CHECK(dent("v2", "s1.test.", 5000) != NULL);
+  static server_config_t c2;
+  char conf[2048];
+  db_life_conf(conf, sizeof(conf), g_dv1, false);
+  CHECK(parse_named_conf(conf, &c2) == 0);
+  c2.generation = g_dcfg.generation + 1;
+  gc_hold_arm();
+  atomic_store(&xfr_store_test_gc_hook, gc_hook15);
+  const xfr_store_ops_t *o = atomic_load(&g_xfr_ops);
+  if (o) o->rebuilt();
+  gc_hold_wait();
+  atomic_store_explicit(&g_config_db.active, &c2, memory_order_release);
+  rebuild_zone_db_from_config(&c2, false);
+  atomic_store(&g_gc_go, 1);
+  for (int i = 0; i < 1000 && atomic_load(&g_gc15_n) < 2; i++) usleep(10000);
+  CHECK(atomic_load(&g_gc15_n) == 2);
+  printf("  the copies looked at: %s, then %s\n", g_gc15[0], g_gc15[1]);
+  CHECK(strcmp(g_gc15[0], g_gc15[1]) != 0);
+  wait_pass();
+  atomic_store(&xfr_store_test_gc_hook, NULL);
+  store_zone_t z;
+  CHECK(drec("v1", XFR_K_DB_SLAVE, "s1.test.", &z, NULL) && drec("v1", XFR_K_DB_SLAVE, "noset.test.", &z, NULL));
+  db_store_stop();
+  return g_failed;
+}
 /* lives D7 to D13: a view with a source of its own.  Such a line and "database none;" exclude each other, so the configuration does not say whose the stored zones are while that one is there */
 /* a complete pass that lists s1.test and gives no cursor (a database without a change log) */
 static void pass_without_cursor(void) {
@@ -2572,6 +2614,7 @@ int main(void) {
   run_child(lifed2);
   run_child(lifed3);
   run_child(lifed4);
+  run_child(lifed15);
   run_child(lifed6);
   run_child(lifed5);
   run_child(lifed14);
