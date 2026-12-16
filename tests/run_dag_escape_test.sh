@@ -88,7 +88,9 @@ run ede9.example.test A;            has "; EDE: 3 (Stale Answer): (a$(printf '\3
 run ede2.example.test A +yaml;      has 'EXTRA-TEXT: "ab.cd"' && ok
 run ede5.example.test A +yaml;      has "EXTRA-TEXT: \"q\\\"x\\\\y'z\"" && ok
 # every +yaml document above is well formed: the scalars dag writes are checked here (no module needed: a single-quoted one holds its
-# quote only doubled, a double-quoted one only escaped, neither a control byte); with PyYAML (python3) each document is also parsed whole
+# quote only doubled, a double-quoted one only escaped, neither a control byte); with a YAML module of Perl (YAML::XS or YAML::PP) each document is also parsed whole
+YMOD=""
+for m in YAML::XS YAML::PP; do [ -z "$YMOD" ] && perl -M$m -e 1 2>/dev/null && YMOD=$m; done
 yaml_check() {
     perl -ne 'chomp; next unless /^\s*(?:- |[A-Za-z_-]+: )(.*)$/; my $v = $1;
               if ($v =~ /^\x27(.*)\x27$/) { my $in = $1; $in =~ s/\x27\x27//g; if ($in =~ /\x27/) { print STDERR "line $.: a lone quote\n"; $bad = 1 } }
@@ -98,9 +100,7 @@ yaml_check() {
               if (/\xe2\x80[\xa8\xa9]/) { print STDERR "line $.: a raw U+2028/U+2029 (YAML parsers fold it)\n"; $bad = 1 }
               if (/\xed[\xa0-\xbf][\x80-\xbf]|\xef\xbf[\xbe\xbf]/) { print STDERR "line $.: a surrogate or U+FFFE/U+FFFF (not c-printable)\n"; $bad = 1 }
               END { exit($bad ? 1 : 0) }' < "$OUT" 2> "$W/yaml.err" || return 1
-    if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' 2>/dev/null; then
-        python3 -c 'import sys, yaml; list(yaml.safe_load_all(sys.stdin))' < "$OUT" 2> "$W/yaml.err"
-    fi
+    [ -z "$YMOD" ] || perl -M$YMOD -0777 -ne "my @d = ${YMOD}::Load(\$_); exit(@d ? 0 : 1)" < "$OUT" 2> "$W/yaml.err"
 }
 for n in ede1 ede2 ede5 ede6 ede7 ede8 ede9 uri1 sv1 doa1 caa1; do
     t=A; case $n in uri*) t=URI;; sv*) t=SVCB;; doa*) t=DOA;; caa*) t=CAA;; esac
