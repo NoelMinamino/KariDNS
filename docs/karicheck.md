@@ -187,7 +187,7 @@ Every database gets a line `[RESULT] Database ...: N zone(s) read, E error(s), W
 | records with a NULL `ttl` (`default-ttl` is used); a `prio` on a type other than MX / SRV; metadata that is ignored | warning |
 | the SOA serial is 0 | warning |
 | every check of `karicheck zone` on the zone (the very same code): missing NS at the apex, CNAME with other data, glue and delegation rules, inconsistent TTLs in an RRset, field ranges of SRV / NAPTR / CAA / SSHFP / HIP / WKS ..., DNSSEC algorithm and digest recommendations, NSEC3 and NSEC3PARAM rules, ZONEMD verification | as in `karicheck zone` |
-| a `PRODUCER` zone: the catalog zone itself is not served yet (decision D9, a later 0.6.x release), but its member zones are (`its N member zones are served`); secondaries that take the catalog from KariDNS will not get it. Migrating from PowerDNS works; only the catalog zone is missing. Exit status 0 when this is the only finding | warning |
+| a `PRODUCER` zone: the catalog zone itself is not served (a catalog zone cannot be produced from the database), but its member zones are (`its N member zones are served`); secondaries that take the catalog from KariDNS will not get it. Migrating from PowerDNS works; only the catalog zone is missing. Exit status 0 when this is the only finding | warning |
 | `domains.catalog` names a zone that is not a `PRODUCER` zone of the database | warning |
 | two `domains` rows of one source whose names are equal ignoring case (`Example.test` and `example.test`; both drivers; the message names both `domains.id`): not supported, PowerDNS stores names in lower case, and a full read and a one-zone read (reload request, auto reload) may pick different rows | warning |
 | **Keys and presigned zones** | |
