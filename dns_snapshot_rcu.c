@@ -3438,17 +3438,74 @@ static void fold_min_locked(void) {
     g_fold.min_q = g_fold.n ? m : 0;
 }
 
-static void fold_entry_locked(dbreg_view_t *rv, const char *zname, const zone_db_entry_t *e, bool topk) {
+static zone_fold_row_t *fold_row_find_locked(const char *view, const char *zname) {
+    for (size_t i = 0; i < g_fold.n; i++)
+        if (strcmp(g_fold.row[i].zone, zname) == 0 && strcmp(g_fold.row[i].view, view) == 0) return &g_fold.row[i];
+    return NULL;
+}
+
+/* A query that looked an entry up before the zone left memory counts itself after the fold (CI flake row 163: 3999 of 4000 queries), and a zone that a worker staged and the registry did not take
+ * (dbreg_staged_retire()) has answered queries and is never folded.  So the entry is looked at once more when its grace period is over: nobody can count on it any more, and it is not freed yet.  This is the
+ * object that the retire stack frees with the entry (store_retire_counted_locked()); when there is something to add, it goes on a list without a lock (the retire stack is worked off by threads that may hold any lock), and
+ * the next fold or reading of the totals adds it under the lock.  Nothing is done on the query path. */
+typedef struct fold_late_s {
+    struct fold_late_s *next;
+    zone_db_entry_t *e;
+    void *obj;                       /* what the retire frees with the entry, and how */
+    void (*fn)(void *);
+    const char *view;                /* (interned: zone_view_name()) */
+    uint64_t c[ZCTR_N];              /* what was folded; on the list: what came after it */
+    char zone[];
+} fold_late_t;
+static _Atomic(fold_late_t *) g_fold_late;
+
+/* the retire of an entry that left memory: its grace period is over */
+static void fold_late_cb(void *p) {
+    fold_late_t *l = p;
+    bool any = false;
+    for (int k = 0; k < ZCTR_N; k++) {
+        const uint64_t now = zone_ctr_get(l->e, k);
+        l->c[k] = now >= l->c[k] ? now - l->c[k] : (uint32_t)(now - l->c[k]);      /* (an entry with no extension counts in 32 bits) */
+        any |= l->c[k] != 0;
+    }
+    atomic_fetch_add_explicit(&g_gone_queries, l->c[ZCTR_QUERIES], memory_order_relaxed);
+    l->fn(l->obj);
+    if (!any) {
+        free(l);
+        return;
+    }
+    l->next = atomic_load_explicit(&g_fold_late, memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(&g_fold_late, &l->next, l, memory_order_release, memory_order_relaxed)) {}
+}
+
+static void fold_late_drain_locked(void) {
+    if (!atomic_load_explicit(&g_fold_late, memory_order_relaxed)) return;
+    bool rows = false;
+    for (fold_late_t *l = atomic_exchange_explicit(&g_fold_late, NULL, memory_order_acquire), *nx; l; l = nx) {
+        nx = l->next;
+        dbreg_view_t *rv = dbreg_view_get(l->view, false);
+        zone_fold_row_t *r = fold_row_find_locked(l->view, l->zone);       /* (no row: the zone is not among the most asked for, or was deleted) */
+        for (int k = 0; k < ZCTR_N; k++) {
+            if (rv) rv->fold[k] += l->c[k];
+            if (r) r->c[k] += l->c[k];
+        }
+        rows |= r != NULL;
+        free(l);
+    }
+    if (rows) fold_min_locked();
+}
+
+/* folded: what was added, for store_retire_counted_locked() */
+static void fold_entry_locked(dbreg_view_t *rv, const char *zname, const zone_db_entry_t *e, bool topk, uint64_t folded[ZCTR_N]) {
+    fold_late_drain_locked();
     atomic_fetch_add_explicit(&g_fold_seq, 1, memory_order_acq_rel);          /* (before the counters move: the step that follows, the removal from the attach table or the new entry, is in the same hold of the lock) */
     uint64_t c[ZCTR_N];
-    for (int k = 0; k < ZCTR_N; k++) c[k] = zone_ctr_get(e, k);
+    for (int k = 0; k < ZCTR_N; k++) folded[k] = c[k] = zone_ctr_get(e, k);
     for (int k = 0; k < ZCTR_N; k++) rv->fold[k] += c[k];
     rv->fold_zones++;
     g_fold.folded++;
     if (!topk || c[ZCTR_QUERIES] == 0) return;
-    zone_fold_row_t *r = NULL;
-    for (size_t i = 0; i < g_fold.n && !r; i++)
-        if (strcmp(g_fold.row[i].zone, zname) == 0 && strcmp(g_fold.row[i].view, rv->name) == 0) r = &g_fold.row[i];
+    zone_fold_row_t *r = fold_row_find_locked(rv->name, zname);
     if (r) {
         for (int k = 0; k < ZCTR_N; k++) r->c[k] += c[k];
         r->detaches++;
@@ -3489,6 +3546,7 @@ void dbreg_fold_totals_seq(uint64_t out[ZCTR_N], uint64_t *zones, uint64_t *seq)
     for (int k = 0; k < ZCTR_N; k++) out[k] = 0;
     uint64_t nz = 0;
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    fold_late_drain_locked();
     for (size_t v = 0; v < g_dbreg_nviews; v++) {
         for (int k = 0; k < ZCTR_N; k++) out[k] += g_dbreg_views[v].fold[k];
         nz += g_dbreg_views[v].fold_zones;
@@ -3504,6 +3562,7 @@ bool dbreg_fold_view_totals(const char *view, uint64_t out[ZCTR_N], uint64_t *zo
     for (int k = 0; k < ZCTR_N; k++) out[k] = 0;
     if (zones) *zones = 0;
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    fold_late_drain_locked();
     dbreg_view_t *rv = view ? dbreg_view_get(view, false) : NULL;
     if (rv) {
         for (int k = 0; k < ZCTR_N; k++) out[k] = rv->fold[k];
@@ -3521,6 +3580,7 @@ static int fold_row_cmp(const void *a, const void *b) {
 size_t dbreg_fold_topk(zone_fold_row_t *out, size_t max) {
     size_t n = 0;
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    fold_late_drain_locked();
     for (size_t i = 0; i < g_fold.n && n < max; i++) {
         const zone_fold_row_t *r = &g_fold.row[i];
         dbreg_view_t *rv = dbreg_view_get(r->view, false);
@@ -3947,6 +4007,28 @@ static void store_retire_locked(zone_db_entry_t *e, void *obj, void (*fn)(void *
     zone_entry_unref(e);
 }
 
+/* What the retire of an entry that counted queries frees with it: obj, and what the entry counted after `folded` was read (NULL: nothing of it was folded) goes into the totals (fold_late_cb(), which *fn becomes).
+ * No memory for it: obj and *fn as they are, the late counts are lost. */
+static void *fold_late_wrap(zone_db_entry_t *e, const char *zname, const uint64_t folded[ZCTR_N], void *obj, void (**fn)(void *)) {
+    const size_t l = strlen(zname) + 1;
+    fold_late_t *w = malloc(sizeof(*w) + l);
+    if (!w) return obj;
+    w->next = NULL;
+    w->e = e;
+    w->obj = obj;
+    w->fn = *fn;
+    w->view = e->view_name;
+    for (int k = 0; k < ZCTR_N; k++) w->c[k] = folded ? folded[k] : 0;
+    memcpy(w->zone, zname, l);
+    *fn = fold_late_cb;
+    return w;
+}
+/* store_retire_locked() for an entry that was folded (fold_entry_locked()) */
+static void store_retire_counted_locked(zone_db_entry_t *e, const char *zname, const uint64_t folded[ZCTR_N], void *obj, void (*fn)(void *)) {
+    obj = fold_late_wrap(e, zname, folded, obj, &fn);
+    store_retire_locked(e, obj, fn);
+}
+
 /* ---- 0.7 fix 7 (the worker's attach): staged elements ----
  * A worker that finds the image of a zone in the page cache makes the entry itself (dns_db_store.c) and answers from it at once; it takes no lock of the registry.  What it publishes for the
  * lookup is a staged element: a zdir_elem_t that is not in the registry (no name table, no cache manager), only in the staging table of dns_db_store.c, and that holds the entry and the record
@@ -3999,10 +4081,12 @@ void dbreg_staged_rec(const zdir_elem_t *z, dbdir_rec_t *rec) {
  * freed by dns_db_store.c (dbreg_staged_free(), after its own grace period: they hold no reference of the entry). */
 void dbreg_staged_retire(zdir_elem_t *z, bool entry_dead) {
     zone_db_entry_t *e = zdir_entry(z);
+    void (*fn)(void *) = staged_free_cb;
+    void *obj = entry_dead ? fold_late_wrap(e, z->name, NULL, z, &fn) : z;      /* (the queries it answered are in no total yet) */
     uint64_t ep = rcu_writer_advance_epoch();
-    if (!zone_retire_object(e, z, staged_free_cb, ep)) {
+    if (!zone_retire_object(e, obj, fn, ep)) {
         if (!rcu_writer_wait_or_leak(ep, 60000, "a staged zone element")) return;   /* (a reader still has z, and through it e: both are kept) */
-        staged_free_cb(z);
+        fn(obj);
     }
     if (entry_dead) zone_entry_unref(e);
 }
@@ -4225,10 +4309,11 @@ static void sold_retire_locked(dbreg_view_t *rv, const dbreg_sold_t *s) {
     zone_db_entry_t *oe = zdir_entry(z);
     const bool had_alias = sold_has_alias(z), published = s->published;
     atomic_fetch_sub_explicit(published ? &g_sold_waiting : &g_dbreg_pending, 1, memory_order_relaxed);
-    fold_entry_locked(rv, z->name, oe, true);                        /* (the queries it answered in the window are counted: the fold and the table leave together) */
-    atomic_fetch_add_explicit(&g_gone_queries, zone_ctr_get(oe, ZCTR_QUERIES), memory_order_relaxed);
+    uint64_t folded[ZCTR_N];
+    fold_entry_locked(rv, z->name, oe, true, folded);                        /* (the queries it answered in the window are counted: the fold and the table leave together) */
+    atomic_fetch_add_explicit(&g_gone_queries, folded[ZCTR_QUERIES], memory_order_relaxed);
     if (dbdir()) dbdir()->attach_remove(z);
-    if (!store_elem_queued_locked(z, "the replaced element")) store_retire_locked(oe, z, store_elem_free_cb);
+    if (!store_elem_queued_locked(z, "the replaced element")) store_retire_counted_locked(oe, z->name, folded, z, store_elem_free_cb);
     if (!published) atomic_store_explicit(&g_glue_dirty, true, memory_order_release);      /* (a published one: sold_published_locked() said it) */
     if (had_alias) alias_notify();       /* (after it left the table: a scan that ran while it waited has seen its targets, and only another scan drops those the new element has not) */
 }
@@ -4634,9 +4719,10 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     if (created) {
         atomic_store_explicit(&z->entry, entry, memory_order_release);       /* the initial reference of the entry is the registry's */
         if (replace) {
-            fold_entry_locked(rv, z->name, cur, true);                           /* (the new entry counts from 0: the totals of the view keep what the old one answered) */
-            atomic_fetch_add_explicit(&g_gone_queries, zone_ctr_get(cur, ZCTR_QUERIES), memory_order_relaxed);
-            store_retire_locked(cur, &g_noop_obj, noop_free_cb);              /* (a reader may hold the old entry: the retire stack frees it after the grace period) */
+            uint64_t folded[ZCTR_N];
+            fold_entry_locked(rv, z->name, cur, true, folded);                           /* (the new entry counts from 0: the totals of the view keep what the old one answered) */
+            atomic_fetch_add_explicit(&g_gone_queries, folded[ZCTR_QUERIES], memory_order_relaxed);
+            store_retire_counted_locked(cur, z->name, folded, &g_noop_obj, noop_free_cb);              /* (a reader may hold the old entry: the retire stack frees it after the grace period) */
         }
     }
     z->source_id = source_id;
@@ -6022,8 +6108,9 @@ static uint64_t store_detach_x_locked(dbreg_view_t *rv, dbreg_zone_t *z, bool fo
     }
     e->evicted = true;                                 /* (writer_lock is held) an UPDATE that waited for the lock sees it and does not change this entry */
     ixfr_history_reset(e);
-    fold_entry_locked(rv, z->name, e, true);                                 /* (design 6.1: the counters go into the totals of the view and, with the most queries, into the table of the top zones) */
-    atomic_fetch_add_explicit(&g_gone_queries, zone_ctr_get(e, ZCTR_QUERIES), memory_order_relaxed);
+    uint64_t folded[ZCTR_N];
+    fold_entry_locked(rv, z->name, e, true, folded);                                 /* (design 6.1: the counters go into the totals of the view and, with the most queries, into the table of the top zones) */
+    atomic_fetch_add_explicit(&g_gone_queries, folded[ZCTR_QUERIES], memory_order_relaxed);
     zone_version_t *a = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
     uint64_t bytes = (a && a->counted) ? a->bytes : 0;
     const uint64_t fixed = bytes ? atomic_load_explicit(&e->fixed_charged, memory_order_relaxed) : 0;
@@ -6045,7 +6132,7 @@ static uint64_t store_detach_x_locked(dbreg_view_t *rv, dbreg_zone_t *z, bool fo
     atomic_fetch_add_explicit(&g_evictions, 1, memory_order_relaxed);
     logev_post(LOGC_DATABASE, 2, NULL, 0, "[DB] zone '%s' (view '%s') taken out of memory by memory-limit: %llu bytes, %llu queries since it came in", z->name, rv->name,
                (unsigned long long)bytes, (unsigned long long)zone_ctr_get(e, ZCTR_QUERIES));
-    store_retire_locked(e, z, store_elem_free_cb);
+    store_retire_counted_locked(e, z->name, folded, z, store_elem_free_cb);
     if (had_alias) alias_notify();
     void (*eh)(int) = atomic_load_explicit(&g_evict_hook, memory_order_acquire);
     if (eh) eh(t_evict_reason);
@@ -6105,14 +6192,15 @@ static int dbreg_delete_store(const char *view, const char *name, int64_t source
     if (z && (z->kind & ZDIR_K_STORED) && (source_id == 0 || z->source_id == source_id || z->source_id == 0)) {
         zone_db_entry_t *e = zdir_entry(z);
         const bool had_alias = e && (entry_has_alias(e) || (z->flags & ZDIR_F_ALIAS));
-        if (e) fold_entry_locked(rv, z->name, e, false);
+        uint64_t folded[ZCTR_N] = { 0 };
+        if (e) fold_entry_locked(rv, z->name, e, false, folded);
         fold_forget_locked(rv, z->name);
         ops->attach_remove(z);
         dbreg_unlink(rv, z);
         z->flags |= ZDIR_F_DELETED;
         if (store_elem_queued_locked(z, "delete")) {
         } else if (e) {
-            store_retire_locked(e, z, store_elem_free_cb);
+            store_retire_counted_locked(e, z->name, folded, z, store_elem_free_cb);
         } else {
             store_elem_free_cb(z);                        /* (never in the attach table: no reader has it) */
         }
