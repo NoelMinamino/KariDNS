@@ -1519,13 +1519,14 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A NOTIFY that came during a transfer of the zone was lost** (#464): the secondary answered it, and forgot it when it saw that a transfer was running. When the primary had changed
   again after that transfer began, the secondary served the older version until the next refresh time (hours, or a day). The request is now kept and served right after the
   transfer, as BIND does. The same holds for `karictl retransfer` and for `karictl reload <zone>` of a secondary: the command was lost when the running transfer installed
-  its version, or it kept that version out of the stored copy. It now starts from the beginning when the transfer is over.
+  its version, or it kept that version out of the stored copy. It now starts from the beginning when the transfer is over. (#467) Both were also lost when the thread of the transfer could
+  not be started (no memory, too many threads); the server tries again now.
 - **TCP clients that do not read their answers held the server up** (#464): the thread that had made an answer waited up to `tcp-idle-timeout` for the client to take it, and served nobody
   else meanwhile: not its other TCP connections, not its UDP queries. The threads of the forward and program zones waited the same way. No thread waits for a client now: the
   part of an answer that the client does not take at once stays with its connection, which is not read meanwhile, and goes out when the client reads again. The limit is as before,
   `tcp-idle-timeout` for each answer, then the connection is reset. An answer that is taken at once (nearly all of them) is sent as before. Zone transfers have a thread each and are not changed.
-- **A query with thousands of questions was read to its end before it was refused** (#464): more than one question is a FORMERR (RFC 9619), but all of them were read and compared first.
-  With more than 64 questions KariDNS now answers FORMERR at once, without the questions. Up to 64 it answers as BIND does, as before.
+- **A message with thousands of questions was read to its end before it was refused** (#464, #467): more than one question is a FORMERR (RFC 9619), but all of them were read and compared first.
+  With more than 64 questions KariDNS now answers FORMERR at once, without the questions, whatever the opcode. Up to 64 it answers as BIND does, as before.
 - **An answer could hold a name that points to itself** (#464): when the RRset of an extra type (MQTYPE) or a referral did not fit and was taken out of the answer, the table of the name
   compression kept the names of that part, and what was written there next could point to one of them, for example the SOA of a NODATA answer. Only names that are part of the
   answer are pointed to now.
@@ -1536,6 +1537,12 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **The end of an old transfer deleted the stored copy of its zone** (#465): when a secondary zone was removed and came back (a reconfiguration, a change of its catalog) while a transfer
   of it ran, the end of that transfer wrote the older version over the copy of the new zone and then deleted it: no copy until the next refresh. A transfer whose zone has been replaced
   writes no copy any more, for zones of `karidns.conf`, catalog zones and their members as for zones of a database; also (#466) when the zone is replaced at the moment of the write.
+- **A zone read while memory was short could be loaded with wrong data** (#467): a record for some clients (`$LOCATION`, `$ECS-SUBNET`) became one for all, in a zone file and in an Extended AXFR, or a
+  relative name stayed without its origin. Such a load or transfer fails now, and the version before stays.
+- **A database zone that changed from secondary to primary sent no NOTIFY** (#467), although its serial was newer than the one its own secondaries had; they saw the change at their next refresh.
+- **karicheck accepted a catalog zone with two `version` records** (#467); the server does not process such a zone (RFC 9432, section 4.2.1), and karicheck says so now.
+- **The signer waited without an end for a PostgreSQL server that did not answer** (#467): nothing was signed until somebody started it again. Statements and the wait for a lock have a limit now,
+  and after 16 minutes without an answer the signer stops, and its service starts it again with a new connection.
 - **A view with `database none;` answered from the database** (#466): after a `reconfig` that gave a view this line, the zones of the database it had in memory were served until the restart, and with
   the zone store what the store still had of the view was served after a restart too, for every name that no `zone` and no catalog member had. Now such a view serves no zone of the database from the
   `reconfig` on: a query for one is REFUSED, or answered from the catalog member of the name. The zones stay in the store, and are served again when the line is removed.
@@ -1553,7 +1560,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   some secondaries did not see the change. Every SOA record of the zone gets the new serial now, as with an UPDATE without a SOA.
 - **Dynamic Update: a CNAME, DNAME, SOA or WKS could replace the record of one group of clients** (#465): in a zone with tagged records (`$LOCATION`, `$ECS-SUBNET`, tinydns locations) the first record of
   the type was replaced, whoever it was for. A record of an update has no tag, so it replaces the one without a tag now and leaves the others; when there is none without a tag, a CNAME,
-  DNAME or WKS is added, and a SOA replaces the first one as before.
+  DNAME or WKS is added, and a SOA replaces the first one as before. (#467) Deleting an RRset, or everything at a name, deleted the tagged records too, and the last NS without a tag could
+  be deleted when there was one with a tag; a prerequisite with the records of an RRset never held when there was a tagged one. Tagged records are left alone and do not count now.
 - **A large IXFR kept a secondary busy for a very long time** (#465): each deleted record was compared with every record of the zone. The record is looked up by its name now: 40,000 deletions in a
   zone of 80,000 records take 0.1 s of CPU time instead of 22 s. The result is the same, also the order of the records.
 - **An IXFR that deletes a record the secondary does not have was applied without a word** (#465): the new option `ixfr-missing-record ignore|axfr;` (`options`, `view`, `zone`, `server`) says what happens.
