@@ -217,19 +217,76 @@ static bool ixfr_rdata_equal(const zone_image_t *ia, uint32_t a, const zone_imag
   return same;
 }
 
+static bool ixfr_rr_equal(const zone_image_t *img, uint32_t rr, const zone_image_t *other, uint32_t k) {
+  return zone_image_rr_type(other, k) == zone_image_rr_type(img, rr) && zone_image_rr_class(other, k) == zone_image_rr_class(img, rr) &&
+         zone_image_rr_ttl(other, k) == zone_image_rr_ttl(img, rr) && ixfr_ext_equal(zone_image_rr_ext(img, rr), zone_image_rr_ext(other, k), img, other) &&
+         ixfr_rdata_equal(img, rr, other, k);
+}
+
+/* The RRs of one name with many RRs, by a keyed hash of what makes two RRs equal (ixfr_rr_equal(); the RDATA in its canonical form): without it every RR of the name in one version is compared with every one
+ * in the other (100,000 A records at one name: a minute). */
+typedef struct {
+  uint32_t *head, *next, first, mask;
+  uint8_t *buf;                                          /* (65535 octets) */
+} ixfr_rrtab_t;
+static uint64_t ixfr_rr_hash(const zone_image_t *img, uint32_t rr, uint8_t *buf) {
+  const uint16_t type = zone_image_rr_type(img, rr), len = zone_image_rr_rdlen(img, rr);
+  const zone_image_ext_t *x = zone_image_rr_ext(img, rr);
+  uint64_t w[4] = { (uint64_t)type << 48 | (uint64_t)zone_image_rr_class(img, rr) << 32 | zone_image_rr_ttl(img, rr), 0, 0, 0 }, h = 0;
+  if (x) {
+    const char *e = zone_image_str(img, x->ecs_tag_off), *l = zone_image_str(img, x->loc_tag_off);
+    w[1] = (uint64_t)x->ttd;
+    w[2] = (uint64_t)(uint8_t)x->loc[0] << 16 | (uint64_t)(uint8_t)x->loc[1] << 8 | ((x->flags & ZONE_IMAGE_EXT_COUNTDOWN) != 0);
+    if (e) h = zone_build_hash(e, 1);
+    if (l) h = zone_build_hash(l, h ^ 2);
+  }
+  h = zone_build_hash_data(w, sizeof(w), h);
+  if (len) {
+    memcpy(buf, zone_image_rr_rdata(img, rr), len);
+    dns_canonical_downcase_rdata(type, buf, len);
+    h = zone_build_hash_data(buf, len, h);
+  }
+  return h;
+}
+static void ixfr_rrtab_free(ixfr_rrtab_t *t) {
+  free(t->head);
+  free(t->next);
+  free(t->buf);
+}
+static bool ixfr_rrtab_make(ixfr_rrtab_t *t, const zone_image_t *img, uint32_t id) {
+  const uint32_t n = zone_image_name_rr_count(img, id);
+  size_t size = 64;
+  while (size < (size_t)n * 2) size *= 2;
+  t->first = zone_image_name_first_rr(img, id);
+  t->mask = (uint32_t)(size - 1);
+  t->head = malloc(size * sizeof(uint32_t));
+  t->next = malloc((size_t)n * sizeof(uint32_t));
+  t->buf = malloc(65535);
+  if (!t->head || !t->next || !t->buf) {
+    ixfr_rrtab_free(t);
+    return false;
+  }
+  for (size_t i = 0; i < size; i++) t->head[i] = ZONE_IMAGE_NONE;
+  for (uint32_t i = 0; i < n; i++) {
+    uint32_t *const h = &t->head[ixfr_rr_hash(img, t->first + i, t->buf) & t->mask];
+    t->next[i] = *h;
+    *h = i;
+  }
+  return true;
+}
+static bool ixfr_rrtab_has(const ixfr_rrtab_t *t, const zone_image_t *other, const zone_image_t *img, uint32_t rr) {
+  for (uint32_t i = t->head[ixfr_rr_hash(img, rr, t->buf) & t->mask]; i != ZONE_IMAGE_NONE; i = t->next[i])
+    if (ixfr_rr_equal(img, rr, other, t->first + i)) return true;
+  return false;
+}
+
 /* Is RR `rr` of image `img` also in `other`, where its owner is name `id` (ZONE_IMAGE_NONE: the owner is not there)? */
 static bool ixfr_rr_in(const zone_image_t *img, uint32_t rr, const zone_image_t *other, uint32_t id) {
   if (id == ZONE_IMAGE_NONE) return false;
   uint16_t type = zone_image_rr_type(img, rr);
-  const zone_image_ext_t *ext = zone_image_rr_ext(img, rr);
   for (uint32_t k = zone_image_rrset_next(other, id, type, zone_image_name_first_rr(other, id)); k != ZONE_IMAGE_NONE;
-       k = zone_image_rrset_next(other, id, type, k + 1)) {
-    if (zone_image_rr_class(other, k) != zone_image_rr_class(img, rr) ||
-        zone_image_rr_ttl(other, k) != zone_image_rr_ttl(img, rr))
-      continue;
-    if (!ixfr_ext_equal(ext, zone_image_rr_ext(other, k), img, other)) continue;
-    if (ixfr_rdata_equal(img, rr, other, k)) return true;
-  }
+       k = zone_image_rrset_next(other, id, type, k + 1))
+    if (ixfr_rr_equal(img, rr, other, k)) return true;
   return false;
 }
 
@@ -243,21 +300,26 @@ static bool ixfr_apex_serial(const zone_image_t *img, uint32_t *serial) {
 
 #define IXFR_MAX_DELTA 10000
 
-/* Marks the RRs of name `id` of `img` that are not in `other` (its name `oid`) in the bitmap `set`; returns how many. */
-static size_t ixfr_mark(const zone_image_t *img, uint32_t id, const zone_image_t *other, uint32_t oid, uint8_t *set) {
-  size_t n = 0;
+#define IXFR_FEW 16                /* so many RRs of a name, or records of a chain (ixfr_delete_record()), are looked through one by one */
+
+/* Marks the RRs of name `id` of `img` that are not in `other` (its name `oid`) in the bitmap `set`, and adds their number to *n.  false: out of memory. */
+static bool ixfr_mark(const zone_image_t *img, uint32_t id, const zone_image_t *other, uint32_t oid, uint8_t *set, size_t *n) {
   const uint32_t first = zone_image_name_first_rr(img, id), end = first + zone_image_name_rr_count(img, id);
+  const bool many = oid != ZONE_IMAGE_NONE && end - first > IXFR_FEW && zone_image_name_rr_count(other, oid) > IXFR_FEW;
+  ixfr_rrtab_t t;
+  if (many && !ixfr_rrtab_make(&t, other, oid)) return false;
   for (uint32_t rr = first; rr < end; rr++) {
-    if (ixfr_rr_in(img, rr, other, oid)) continue;
+    if (many ? ixfr_rrtab_has(&t, other, img, rr) : ixfr_rr_in(img, rr, other, oid)) continue;
     set[rr >> 3] |= (uint8_t)(1u << (rr & 7));
-    n++;
+    (*n)++;
   }
-  return n;
+  if (many) ixfr_rrtab_free(&t);
+  return true;
 }
 
 /* The names of both images along their canonical order (RFC 4034 §6.1), side by side: the RRs that only one of them has are marked in del / add.  No search in
  * the hash table of an image, which names chosen to collide make slow.  A name that the canonical order leaves out (zone_image_name_t.canon_rank) or that
- * has another text there is looked up.  false: more than IXFR_MAX_DELTA RRs differ. */
+ * has another text there is looked up.  false: more than IXFR_MAX_DELTA RRs differ, or out of memory. */
 static bool ixfr_compare(const zone_image_t *oi, const zone_image_t *ni, uint8_t *del, uint8_t *add, size_t *n_del, size_t *n_add) {
   const bool ranked = oi->n_canon == oi->n_names && ni->n_canon == ni->n_names;
   const uint32_t oc = oi->n_names, nc = ni->n_names;
@@ -270,11 +332,11 @@ static bool ixfr_compare(const zone_image_t *oi, const zone_image_t *ni, uint8_t
     const int c = same || !ranked ? 0 : !ot ? 1 : !nt ? -1 : compare_canonical_name(ot, nt);
     const bool look = c == 0 && !same;
     if (ot && c <= 0) {
-      *n_del += ixfr_mark(oi, o, ni, same ? n : look ? zone_image_find_name(ni, ot) : ZONE_IMAGE_NONE, del);
+      if (!ixfr_mark(oi, o, ni, same ? n : look ? zone_image_find_name(ni, ot) : ZONE_IMAGE_NONE, del, n_del)) return false;
       i++;
     }
     if (nt && c >= 0) {
-      *n_add += ixfr_mark(ni, n, oi, same ? o : look ? zone_image_find_name(oi, nt) : ZONE_IMAGE_NONE, add);
+      if (!ixfr_mark(ni, n, oi, same ? o : look ? zone_image_find_name(oi, nt) : ZONE_IMAGE_NONE, add, n_add)) return false;
       j++;
     }
     if (*n_del + *n_add > IXFR_MAX_DELTA) return false;
@@ -403,8 +465,8 @@ void ixfr_history_clear(ixfr_history_t *h) {
  * (RFC 1995 §4: deletions and additions per version). Does nothing when the zone keeps no history (ixfr-history 0), a
  * serial is missing or not newer, or when the difference is larger than IXFR_MAX_DELTA RRs. */
 /* Design note (review dns_axfr_ixfr.c [16]): the two images are compared in full, with the zone's writer_lock held by the caller, once per
- * published version.  The cost is bounded: the comparison stops when the difference passes IXFR_MAX_DELTA RRs (then there is no history entry and
- * a secondary gets an AXFR), and it is paid by the writer (UPDATE, reload, transfer), never by the query path. */
+ * published version.  The cost is in proportion to the size of the two versions, also with many RRs at one name (ixfr_rrtab_t); the comparison stops after the name at which the difference passes IXFR_MAX_DELTA
+ * RRs (then there is no history entry and a secondary gets an AXFR), and it is paid by the writer (UPDATE, reload, transfer), never by the query path. */
 void compute_ixfr_diff(zone_db_entry_t *entry, const zone_version_t *old_ver, const zone_version_t *new_ver) {
   const zone_image_t *oi = old_ver ? old_ver->image : NULL, *ni = new_ver ? new_ver->image : NULL;
   if (!oi || !ni) return;
@@ -645,19 +707,108 @@ static bool ixfr_index_make(zone_arena_t *a) {
   return true;
 }
 
+/* The records of a name with many records, by a keyed hash of all that compare_records() looks at but the TTL (struct ixfr_same): a record is in the chain of its name or in one of these.  A chain that a deletion
+ * would have to look through for more than IXFR_FEW records goes over, without its SOA records (parse_xfr_packet() replaces them in place); what is added later starts in the chain of the name again. */
+static bool ixfr_rec_hash(const dns_record_t *r, uint64_t *out) {
+  uint8_t small[512], *buf = small;
+  long len = dns_record_canonical_rdata(r, small, sizeof(small));
+  if (len < 0) {
+    buf = malloc(65535);
+    if (!buf) return false;
+    len = dns_record_canonical_rdata(r, buf, 65535);
+  }
+  const uint64_t w[3] = { (uint64_t)r->type_code << 32 | (uint64_t)(uint8_t)r->tinydns_loc[0] << 16 | (uint64_t)(uint8_t)r->tinydns_loc[1] << 8 | (r->tinydns_ttl_countdown ? 1 : 0), (uint64_t)r->tinydns_ttd,
+                          (uint64_t)len };
+  uint64_t h = zone_build_hash(r->name, 0);
+  if (r->ecs_subnet_tag) h = zone_build_hash(r->ecs_subnet_tag, h ^ 1);
+  if (r->bind_location_tag) h = zone_build_hash(r->bind_location_tag, h ^ 2);
+  h = zone_build_hash_data(w, sizeof(w), h);
+  if (len > 0) h = zone_build_hash_data(buf, (size_t)len, h);
+  if (buf != small) free(buf);
+  *out = h;
+  return true;
+}
+/* room for n more: 1, or 0 = no memory for it; -1 = no memory half way, the transfer cannot go on.  The table is of the zone's arena, which goes with the transfer */
+static int ixfr_same_room(zone_arena_t *a, struct ixfr_same *s, size_t n) {
+  if (s->tab && s->n + n <= s->size) return 1;
+  size_t size = 256;
+  while (size < (s->n + n) * 2) size *= 2;
+  int *tab = arena_alloc(a, size * sizeof(*tab));
+  if (!tab) return 0;
+  for (size_t i = 0; i < size; i++) tab[i] = -1;
+  for (size_t i = 0; s->tab && i < s->size; i++) {
+    while (s->tab[i] != -1) {
+      uint64_t h;
+      const int k = s->tab[i];
+      if (!ixfr_rec_hash(&a->records[k], &h)) return -1;
+      s->tab[i] = a->records[k].next_record;
+      a->records[k].next_record = tab[h & (size - 1)];
+      tab[h & (size - 1)] = k;
+    }
+  }
+  s->tab = tab;
+  s->size = size;
+  return 1;
+}
+/* the chain of a name that is about to be looked through; without room it stays as it is.  false: the transfer cannot go on */
+static bool ixfr_chain_split(zone_arena_t *a, struct ixfr_same *s, const char *name) {
+  int *const slot = zone_arena_slot(a, name);
+  size_t n = 0;
+  for (int k = *slot; k != -1 && n <= IXFR_FEW; k = a->records[k].next_record) n++;
+  if (n <= IXFR_FEW) return true;
+  n = 0;
+  for (int k = *slot; k != -1; k = a->records[k].next_record) n += a->records[k].type_code != 6;
+  const int room = n ? ixfr_same_room(a, s, n) : 0;
+  if (room <= 0) return room == 0;
+  for (int *l = slot; *l != -1;) {
+    const int k = *l;
+    dns_record_t *const r = &a->records[k];
+    uint64_t h;
+    if (r->type_code == 6) {
+      l = &r->next_record;
+      continue;
+    }
+    if (!ixfr_rec_hash(r, &h)) return false;
+    *l = r->next_record;
+    r->next_record = s->tab[h & (s->size - 1)];
+    s->tab[h & (s->size - 1)] = k;
+    s->n++;
+  }
+  return true;
+}
+
 /* Takes the record that equals rec (but for its TTL) out of the zone: the first one, and the last record of the zone takes its place.
  * 1 = done, 0 = the zone has no such record, -1 = out of memory. */
-static int ixfr_delete_record(zone_arena_t *a, const dns_record_t *rec) {
-  if ((!a->hash_table || a->count > a->hash_size) && !ixfr_index_make(a)) return -1;
+static int ixfr_delete_record(zone_arena_t *a, struct ixfr_same *s, const dns_record_t *rec) {
+  if (!a->hash_table || a->count > a->hash_size) {       /* (every record is in the chain of its name again) */
+    if (!ixfr_index_make(a)) return -1;
+    memset(s, 0, sizeof(*s));
+  }
+  if (a->count == 0) return 0;
+  if (!ixfr_chain_split(a, s, rec->name) || !ixfr_chain_split(a, s, a->records[a->count - 1].name)) return -1;
   int *at = NULL;                                        /* the link that leads to the record */
   for (int *l = zone_arena_slot(a, rec->name); *l != -1; l = &a->records[*l].next_record)
     if ((!at || *l < *at) && compare_records(&a->records[*l], rec, true)) at = l;
+  if (s->n) {
+    uint64_t h;
+    if (!ixfr_rec_hash(rec, &h)) return -1;
+    const int *const in_chain = at;
+    for (int *l = &s->tab[h & (s->size - 1)]; *l != -1; l = &a->records[*l].next_record)
+      if ((!at || *l < *at) && compare_records(&a->records[*l], rec, true)) at = l;
+    if (at != in_chain) s->n--;
+  }
   if (!at) return 0;
   const int k = *at, last = (int)--a->count;
   *at = a->records[k].next_record;
   if (k != last) {
     int *l = zone_arena_slot(a, a->records[last].name);
     while (*l != -1 && *l != last) l = &a->records[*l].next_record;
+    if (*l != last && s->n) {
+      uint64_t h;
+      if (!ixfr_rec_hash(&a->records[last], &h)) return -1;
+      l = &s->tab[h & (s->size - 1)];
+      while (*l != -1 && *l != last) l = &a->records[*l].next_record;
+    }
     if (*l == last) *l = k;
     a->records[k] = a->records[last];
   }
@@ -1071,7 +1222,7 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
         session->is_ixfr = false;
       if (session->is_ixfr && session->is_deleting) {
         standby->count--;                                /* (rec stays in its slot, behind the zone) */
-        const int dr = ixfr_delete_record(standby, rec);
+        const int dr = ixfr_delete_record(standby, &session->ixfr_same, rec);
         if (dr < 0) {
           syslog(LOG_ERR, "[AXFR] zone '%s': out of memory applying the IXFR (%zu records)", domain, standby->count);
           return -1;

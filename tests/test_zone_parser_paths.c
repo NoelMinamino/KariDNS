@@ -3405,6 +3405,7 @@ static void test_out_of_memory_names_and_tags(void) {
         { "w.example. CNAME \\116.example.\n", "w.example.", NULL, NULL, "t.example." },
         { "w.example. CNAME @\n", "w.example.", NULL, NULL, "example." },
         { "$ORIGIN .\nw.example. CNAME t\n", "w.example.", NULL, NULL, "t." },
+        { "w.example. ALIAS t\n", "w.example.", NULL, NULL, NULL },      /* (the record is kept in the generic form) */
     };
     for (size_t i = 0; i < N(T); i++) {
         int failed = 0, loaded = 0;
@@ -3432,12 +3433,14 @@ static void test_out_of_memory_names_and_tags(void) {
             if (parse_zone_fast(text, strlen(text), &a, &ctx) < 0) {
                 failed++;
                 assert(err.error_message);
+                if (strstr(err.error_message, "not a valid domain name")) fprintf(stderr, "room %zu: \"%s\" from\n%s", room, err.error_message, text);
+                assert(!strstr(err.error_message, "not a valid domain name"));      /* (the name is good: there was no room for it) */
             } else {
                 const dns_record_t *r = &a.records[0];
                 loaded++;
-                assert(a.count == 1 && r->rdata_count == 1);
+                assert(a.count == 1 && (!T[i].rd || r->rdata_count == 1));
                 const char *loc = r->bind_location_tag ? r->bind_location_tag : "none", *ecs = r->ecs_subnet_tag ? r->ecs_subnet_tag : "none";
-                const bool ok = strcmp(r->name, T[i].name) == 0 && strcmp(r->rdata[0], T[i].rd) == 0 &&
+                const bool ok = strcmp(r->name, T[i].name) == 0 && (!T[i].rd || strcmp(r->rdata[0], T[i].rd) == 0) &&
                                 strcmp(loc, T[i].loc ? T[i].loc : "none") == 0 && strcmp(ecs, T[i].ecs ? T[i].ecs : "none") == 0;
                 if (!ok) fprintf(stderr, "room %zu: loaded as %s %s (location %s, ecs %s) from\n%s", room, r->name, r->rdata[0], loc, ecs, text);
                 assert(ok);

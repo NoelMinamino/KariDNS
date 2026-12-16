@@ -199,6 +199,17 @@ const bad1 = await D('POST', '/datasets/main/zones/example.test/import', { body:
 eq('$INCLUDE in the text is refused', [bad1.status, type(bad1)], [422, 'zone-checks-failed']);
 const sig = await D('POST', '/datasets/main/zones/example.test/import', { body: { zone_text: '$ORIGIN example.test.\n$TTL 60\nx IN A 192.0.2.1\nx IN RRSIG A 8 3 60 20350101000000 20250101000000 1 example.test. AAAA\n' } });
 eq('DNSSEC records in the text are refused', [sig.status, type(sig)], [422, 'zone-checks-failed']);
+// a TXT record of 33000 octets: its text has more than the 65535 characters of records.content, a limit that PostgreSQL has and SQLite3 does not look at
+const long = Array.from({ length: 132 }, () => `"${'a'.repeat(250)}"`).join(' ');
+const tooLong = (r) => [r.status, type(r), r.body.errors?.map((e) => e.code), /more than 65535 characters/.test(r.body.errors?.[0]?.text)];
+for (const [what, r] of [
+  ['import', await D('POST', '/datasets/main/zones/example.test/import', { body: { zone_text: `${text}long IN TXT ${long}\n`, dry_run: true } })],
+  ['change set', await D('PATCH', '/datasets/main/zones/example.test/rrsets', { body: { rrsets: [rr('long.example.test', 'TXT', 300, long)], dry_run: true } })],
+  ['new zone', await admin('POST', '/datasets/main/zones', { body: { name: 'long.test', zone_text: `$ORIGIN long.test.\n$TTL 300\n@ IN SOA ns1 h 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\nlong IN TXT ${long}\n`, dry_run: true } })],
+]) {
+  if (PG) eq(`a TXT record that is too long for the database is refused (${what})`, tooLong(r), [422, 'zone-checks-failed', ['db.import.rows'], true]);
+  else eq(`a very long TXT record (${what})`, [r.status, r.body.allowed], [200, true]);
+}
 
 // ---------------------------------------------------------------------------------------------------------------------------------- zones: create, delete
 console.log('-- a zone is created and deleted');

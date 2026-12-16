@@ -234,6 +234,7 @@ typedef struct {
   uint32_t ixfr_missing;    /* those deletions, and the first of them */
   uint16_t ixfr_missing_type;
   char ixfr_missing_name[DNS_NAME_TEXT_SIZE];
+  struct ixfr_same { int *tab; size_t size, n; } ixfr_same;      /* the records of names with many records, for the deletions (ixfr_delete_record()); memory of the zone that is being built */
   /* I2: the limits of one inbound transfer (0 = none; xfr_attempt() sets them from the zone / options): the RRs of the
    * zone being built and the octets of the messages read (the unsigned messages kept for TSIG are among them) */
   uint64_t max_records;

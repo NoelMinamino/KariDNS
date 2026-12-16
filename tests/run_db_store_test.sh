@@ -276,11 +276,18 @@ A1=$(sf store.attach.count); A1=${A1:-0}
 [ "$(sf store.detach.count)" -gt 0 ] 2>/dev/null && pass "zones were taken out of memory ($(sf store.detach.count) detaches)" || fail "no detach: $($KA dbstatus | grep '^cache:')"
 # 0.7 store S5 (design 6.1): the counters of a zone that leaves memory are folded into the totals, so the totals of `karictl stats` do not go back with the detaches (the alerts look at their change), and the
 # busiest zones that are not in memory are listed after the zones that are (a table of 128 rows in the heap)
+# (a query that found its zone just before the zone left memory is added when the grace period of the zone is over, at a tick of the control thread; a zone that a worker attached is counted from its registration
+# by a store thread on: both within moments, CI flake row 163)
+for ST_TRY in 1 2 3 4 5 6 7 8 9 10; do
 ST_ATT0=$(sf store.zones.attached)
 ST_ALL=$($KA stats 2>/dev/null)
 ST_ATT1=$(sf store.zones.attached)
 ST_Q=$(printf '%s\n' "$ST_ALL" | sed -n 's/^karidns_queries_total{proto="udp"} \([0-9]*\)$/\1/p'); ST_T=$(printf '%s\n' "$ST_ALL" | sed -n 's/^karidns_queries_total{proto="tcp"} \([0-9]*\)$/\1/p')
 ST_SUM=$(( ${ST_Q:-0} + ${ST_T:-0} ))
+[ "$ST_SUM" -ge $(( P1 + P2 )) ] 2>/dev/null && break
+echo "  karictl stats counts $ST_SUM of $((P1 + P2)) queries at look $ST_TRY (worker attaches: $($KA store -k 2>/dev/null | grep -E '^store.attach.worker.(ok|registered|dropped)=' | tr '\n' ' '))"
+sleep 0.5
+done
 [ "$ST_SUM" -ge $(( P1 + P2 )) ] 2>/dev/null && pass "the totals of karictl stats kept every query of the two passes ($ST_SUM of $((P1 + P2)); only $(sf store.zones.attached) zones are in memory)" || fail "karictl stats counts $ST_SUM queries, the passes sent $((P1 + P2)): the counters of the zones that left memory are lost"; [ "$ST_SUM" -ge $(( P1 + P2 )) ] 2>/dev/null || kari_ipc_diag "$KA" "$T/a.log"
 ST_ROWS=$(printf '%s\n' "$ST_ALL" | grep -c '^karidns_zone_queries_total{.*proto="udp"')
 # (the number of zones in memory is not part of the `stats` text and changes while zones attach and detach: read it before and after, and allow the range the one `stats` snapshot can have seen; CI flake row 107)

@@ -572,10 +572,19 @@ P6N=$((NZ / 5 < 4000 ? NZ / 5 : 4000))
 waitfor 120 sh -c "[ \"\$($KA store -k 2>/dev/null | sed -n 's/^store.zones.stored=//p')\" -ge $P6N ] 2>/dev/null" || fail "the fill did not reach $P6N zones: $(sf store.zones.stored)"
 stored_now=$(sf store.zones.stored)
 B0=$(sf store.attach.bg_requests); C0=$(sf store.ingest.fill_throttled_ck_ms); S0=$(sf store.checkpoint.slow_bytes); K0=$(sf store.checkpoint.count)
-awk -v n=6000 -v hi="$((stored_now / 2))" 'BEGIN { srand(66); for (i = 0; i < n; i++) printf "c%d.f.test A\n", 1 + int(rand() * hi) }' > "$T/qf_p6"
-./dnsqps -s 127.0.0.1 -p "$PA" -d "$T/qf_p6" -Q 1000 -l 6 -t 1 -T 1 --json > "$T/p6.json" 2>/dev/null
-B1=$(sf store.attach.bg_requests); C1=$(sf store.ingest.fill_throttled_ck_ms); S1=$(sf store.checkpoint.slow_bytes); K1=$(sf store.checkpoint.count); ST1=$(sf store.zones.stored)
-P6="bg_requests $B0 -> $B1, checkpoints $K0 -> $K1, fill_throttled_ck_ms $C0 -> $C1, checkpoint.slow_bytes $S0 -> $S1, stored $stored_now -> $ST1 of $NZ, fg_waiting=$(sf store.attach.fg_waiting) fg_drift=$(sf store.attach.fg_drift)"
+# (a checkpoint ends with syncs, and a busy disk stalls one for seconds: CI flake row 151, no checkpoint was over in the 6 s.  The load goes on, over the zones stored meanwhile, until one that ran beside it is over, 10
+# windows at most, and not longer than the fill)
+P6W=0
+while :; do
+    P6W=$((P6W + 1))
+    awk -v n=6000 -v s="$((65 + P6W))" -v hi="$(($(sf store.zones.stored) / 2))" 'BEGIN { srand(s); for (i = 0; i < n; i++) printf "c%d.f.test A\n", 1 + int(rand() * hi) }' > "$T/qf_p6"
+    ./dnsqps -s 127.0.0.1 -p "$PA" -d "$T/qf_p6" -Q 1000 -l 6 -t 1 -T 1 --json > "$T/p6.json" 2>/dev/null
+    B1=$(sf store.attach.bg_requests); C1=$(sf store.ingest.fill_throttled_ck_ms); S1=$(sf store.checkpoint.slow_bytes); K1=$(sf store.checkpoint.count); ST1=$(sf store.zones.stored)
+    [ "${K1:-0}" -gt "${K0:-0}" ] 2>/dev/null && break
+    { [ "$P6W" -lt 10 ] && [ "${ST1:-0}" -lt "$NZ" ]; } 2>/dev/null || break
+    echo "  no checkpoint was over in window $P6W (last_us $(sf store.checkpoint.last_us), max_us $(sf store.checkpoint.max_us), stored $ST1): the load goes on"
+done
+P6="$P6W window(s) of 6 s, bg_requests $B0 -> $B1, checkpoints $K0 -> $K1 (last_us $(sf store.checkpoint.last_us), max_us $(sf store.checkpoint.max_us)), fill_throttled_ck_ms $C0 -> $C1, checkpoint.slow_bytes $S0 -> $S1, stored $stored_now -> $ST1 of $NZ, fg_waiting=$(sf store.attach.fg_waiting) fg_drift=$(sf store.attach.fg_drift)"
 echo "  $P6"
 [ "${B1:-0}" -gt "${B0:-0}" ] 2>/dev/null && [ "${K1:-0}" -gt "${K0:-0}" ] 2>/dev/null && [ "${ST1:-0}" -lt "$NZ" ] 2>/dev/null \
     && pass "the window had background attaches, checkpoints and a fill that still ran" || fail "the case is not tested (no background attach, no checkpoint, or the fill was over): $P6"

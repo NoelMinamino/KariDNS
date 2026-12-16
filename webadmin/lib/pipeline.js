@@ -22,6 +22,9 @@ import * as S from './store.js';
 
 const MAX_ATTEMPTS = 3;
 const NOT_A_BUG = /^(zone\.|db\.import\.(rows|serial|checks|strict|verify)$|db\.apply\.changes$)/;
+// PostgreSQL refuses a record that is longer than its column (records.content of the PowerDNS schema has 65535 characters, records.name 255; SQLite3 does not look at the
+// length).  The name of the type is the same in every language of the server (lc_messages), the words around it are not.
+const TOO_LONG = /\bw_insert_record: .*\bcharacter varying\((\d+)\)/;
 
 export async function loadFacts(ctx, ds, zone) {
   const facts = await ctx.db((tx) => S.zoneFacts(tx, ds.schema, zone));
@@ -70,12 +73,19 @@ function messagesTo(ctx, target, messages, maps) {
   return partOnly(ctx, target) ? out.map((m) => ({ ...m, text: hideNames(ctx, target, m.text) })) : out;
 }
 
+// the messages of a run.  A record that is too long for its column is no failed write of the database but a zone that cannot be written as rows: the code of that, and the limit
+const runMessages = (run) => (run.doc?.messages ?? []).map((m) => {
+  const long = m.code === 'db.import.write' && TOO_LONG.exec(m.text);
+  if (!long) return m;
+  return { ...m, code: 'db.import.rows', text: `a record is too long for the database: its name or its data, as text with quotes and escapes as the database stores it, has more than ${long[1]} characters` };
+});
+
 // A run that did not give a document of the success: -> the ApiError to throw.  Exit status 1 is a refusal of the change (422, or what the message says), 4 is a busy
 // zone (503), anything else a bug or a broken installation (500, logged; row level security that refuses what the API allowed is named as the bug it is).
 // `target`: the { ds, zone } of the change.
 function failure(ctx, target, run, maps) {
   const { app } = ctx;
-  const msgs = run.doc?.messages ?? [];
+  const msgs = runMessages(run);
   const errs = msgs.filter((m) => m.severity === 'error');
   if (run.code === 4) return new ApiError(503, 'busy', 'the zone is locked by another writer or the database is busy, try again', { headers: { 'Retry-After': '2' } });
   if (run.code === 1 && run.doc) {

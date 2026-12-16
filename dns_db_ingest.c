@@ -333,6 +333,10 @@ typedef struct {
   uint32_t ndbv;
   int32_t bg_probe;            /* ... the request bulk_take() has in hand is the probe of this one, + 1 (0: no probe) */
   bool bg_idle_logged;
+  bool sec_came;               /* the secondaries that the store knew at the start were sent (sec_settle()) */
+  bool sec_listed;             /* ... the startup batch is over: the loader could read the database (it repeats the batch until it can) */
+  bool sec_asked;              /* ... a scan since then has asked for all of them */
+  uint64_t sec_gen;            /* ... they are those of the views of this configuration and later ones (db_store_secondaries_gen()) */
   bool bg_full;                /* ... the store is full (bulk_take()): said once until there is room */
   bool lt_full;                /* a zone of the list (lt) waits for room in the store: its time is past */
   bool batch_force;              /* the batch answers a `karictl reload -force`: its pass is not held back by the mass-delete guard */
@@ -2607,6 +2611,7 @@ static void cleanup_stream_state(ing_t *g) {
   retire_if_due(g, true);
 }
 
+static void bulk_kick(ing_t *g);
 static void send_config(ing_t *g, const char *why) {
   ing_cfg_t snap;
   if (!build_config(g, &snap)) {
@@ -2628,6 +2633,17 @@ static void send_config(ing_t *g, const char *why) {
   const bool renew = fetch_config(g, g->enc.buf + KDB_HEADER_LEN, g->enc.len - KDB_HEADER_LEN);
   send_enc(g);
   if (renew) fetch_renew(g);
+  if (g->store_proto) {
+    /* a view takes zones from the database (again): its secondaries that have no entry are asked for now, and are not ready until then (sec_settle()).  The views here are those of g->view_gen: a later
+     * configuration (its event is still to come) is not taken for seen.  It may also be that the view came back, or was there and is gone, while there was no loader */
+    const bool back = db_recon_scan_views(g->view_names, g->view_db, g->nview_names);
+    const uint64_t gen = db_store_secondaries_gen();
+    if (back || (gen != g->sec_gen && gen <= g->view_gen)) {
+      if (gen <= g->view_gen) g->sec_gen = gen;
+      g->sec_came = g->sec_asked = false;
+      bulk_kick(g);
+    }
+  }
   if (g->fetch_fd >= 0 && g->fout_off < g->fout_len) fetch_flush(g);
 }
 
@@ -3243,6 +3259,10 @@ static void on_batch_end(ing_t *g, const kdb_msg_t *m) {
     syslog(LOG_WARNING, "[DB] batch %llu: %u more zone(s) are loaded but hidden by a zone in karidns.conf or a catalog member (not logged one by one; "
                         "see `karictl dbstatus`)", (unsigned long long)b->batch_id, g->b_shadowed - g->shadows_logged);
   if (g->batch_kind == KDB_BATCH_STARTUP) {
+    if (!g->sec_came && !g->sec_listed) {
+      g->sec_listed = true;
+      bulk_kick(g);                                      /* (a scan from the first zone to the last: sec_settle()) */
+    }
     /* the loader may have sent nothing (a restarted loader finds the Backend up to date): count the registry */
     size_t total, rej, shc, shk;
     dbreg_counts2(&total, &rej, &shc, &shk);                 /* (with the store: the zones of the heap directory and the store's records that are not secondary or catalog zones) */
@@ -3413,6 +3433,7 @@ struct ing_later {
   int64_t sid, at_ms;
   uint32_t zid;
   uint8_t tries;
+  bool np;                                               /* a secondary or catalog zone (sec_settle()) */
 };
 static int view_db_index(const ing_t *g, const char *name);
 static ing_freq_t *fetch_find_zone(ing_t *g, uint16_t view, const char *zone, uint8_t mode);
@@ -3450,6 +3471,7 @@ static void later_put(ing_t *g, const ing_freq_t *r, uint32_t zid) {
   snprintf(it.view, sizeof(it.view), "%s", r->view_name);
   snprintf(it.zone, sizeof(it.zone), "%s", r->zone);
   it.sid = r->sid;
+  it.np = r->nonstore || r->st.np;
   it.zid = zid;
   it.tries = r->sec_tries < 255 ? (uint8_t)(r->sec_tries + 1) : 255;
   it.at_ms = dns_mono_ms() + ing_backoff(r->sec_tries);
@@ -3483,6 +3505,7 @@ static bool later_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, int64_t *si
     if (at <= now) {
       const int vi = view_db_index(g, g->lt[k].view);
       if (vi < 0 || !db_recon_held(g->lt[k].zid)) {      /* (the zone changed: the scan asks for it; or the view left) */
+        if (g->lt[k].np) bulk_kick(g);                   /* (the thread that changed the record may not have said so yet: sec_settle()) */
         g->lt[k] = g->lt[--g->lt_n];
         continue;
       }
@@ -3527,6 +3550,28 @@ static bool later_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, int64_t *si
   *sid = g_lt_cur.sid;
   dbv_probe_take(g, q->view);
   return true;                                           /* (lt_due stays: others may be due) */
+}
+/* After a start, once the loader could read a database: the scan has asked for the settings of every secondary and catalog zone the store knew (they are asked for once a run), and none of them is to be asked for, is
+ * asked for or waits to be asked for again: each zone is registered, or refused.  One flag for all views: while the database of one of them cannot be read it is not set, and a zone whose settings this server refused
+ * is not ready until then (the safe side: no answer instead of a wrong one). */
+static void sec_settle(ing_t *g) {
+  if (g->sec_came || !g->sec_asked || g->bg_on || g->lt_over_ms) return;
+  if (dbv_any_away(g, NULL) || dbv_any_quiet(g)) return;
+  for (uint32_t k = 0; k < g->lt_n; k++)
+    if (g->lt[k].np) return;                             /* (a primary of the list has its image, or is not ready by its own record) */
+  for (uint32_t i = 0; i < ING_FETCH_MAX && g->nfreq > 0; i++) {
+    const ing_freq_t *r = &g->freq[i];
+    db_stamp_t now;
+    int64_t sid;
+    if (!r->active) continue;
+    if (r->bulk || r->nonstore || r->st.np) return;
+    if (r->st_valid && db_store_zone_stamp(r->view_name, r->zone, &now, &sid) && now.np) return;      /* (asked for by a query as a primary, and a secondary since: the scan passed it, as it was on its way) */
+  }
+  drain_all(g);                                          /* (what came is installed ... */
+  apply_delta(g);                                        /* ... and queries find it) */
+  if (g->delta_failed && dbreg_pending_count() > 0) return;      /* (no memory for the index: made again) */
+  g->sec_came = true;
+  db_store_secondaries_came(g->sec_gen);                 /* (not when a view is back that send_config() has not seen: it begins again there) */
 }
 /* is a zone of the view on its way? */
 static bool dbv_out(const ing_t *g, const char *view) {
@@ -5023,6 +5068,7 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
         g->bg_fail = 0;
       } else {
         scan_set(g, false);
+        if (g->sec_listed) g->sec_asked = true;
         atomic_fetch_add_explicit(&g_scan_idle, 1, memory_order_release);     /* (the end of an unlogged first fill waits for this, db_ingest_fill_scan()) */
         if (!g->bg_idle_logged && !full) {
           g->bg_idle_logged = true;
@@ -7126,6 +7172,7 @@ static void *ingest_thread(void *arg) {
   test_kq_fail_parse(getenv("KARIDNS_TEST_INGEST_KEVENT_FAIL"), 0, &g_test_kq_fail_ingest);
 #endif
   for (;;) {
+    sec_settle(g);
     xr_run(g);                                           /* 0.7 P3: the restore jobs of the database secondaries' copies (also those posted before this thread ran) */
     struct timespec ts, *tp = NULL;
     int64_t wait_ms = g_xr_later ? XR_LATER_MS : -1;

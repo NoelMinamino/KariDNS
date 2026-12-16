@@ -541,7 +541,9 @@ static int zone_pdns_type_rewrite(dns_record_t *rec, bool is_alias, const char *
       why = "ALIAS needs exactly one target name";
     } else {
       char *name = expand_domain_name(rec->rdata[0], origin, arena);
-      if (!name || strcmp(name, ".") == 0 || !validate_domain_name_length(name, NULL, NULL, NULL)) {
+      if (!name) {
+        why = "Out of memory";
+      } else if (strcmp(name, ".") == 0 || !validate_domain_name_length(name, NULL, NULL, NULL)) {
         why = "ALIAS target is not a valid domain name";
       } else {
         long w = write_uncompressed_name_ext(rd, 0, 256, name, false);
@@ -3160,6 +3162,11 @@ uint64_t zone_build_hash(const char *s, uint64_t h) {
     len -= n;
   } while (len);
   return h;
+}
+
+uint64_t zone_build_hash_data(const void *p, size_t len, uint64_t h) {
+  const uint64_t key[2] = { build_key_word(0) ^ h, build_key_word(1) };
+  return dns_siphash24(p, len, key);
 }
 
 static size_t next_pow2(size_t n) {

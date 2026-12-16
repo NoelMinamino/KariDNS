@@ -1933,6 +1933,35 @@ static void test_update_delete_tagged(void) {
     assert(upd_run(&z, &m, &ur) == 8);
     zone_arena_destroy(&z);
 
+    upd_load_text(&z, "$ORIGIN upd.example.\n$TTL 300\n$LOCATION-TAG in 192.0.2.0/24\n@ IN SOA ns1 h 100 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\nboth IN A 192.0.2.30\n"
+                      "$LOCATION in\nonly IN A 192.0.2.31\nboth IN TXT \"in\"\n");
+    static const struct { const char *name; uint16_t type, cls; int want; } P[] = {      // "in use" / "not in use" of a name and of an RRset: records of a tag alone are not there
+        { "only." UZ, 255, 255, 3 }, { "only." UZ, 255, 254, 0 }, { "only." UZ, 1, 255, 8 }, { "only." UZ, 1, 254, 0 },
+        { "both." UZ, 255, 255, 0 }, { "both." UZ, 255, 254, 6 }, { "both." UZ, 16, 255, 8 }, { "both." UZ, 16, 254, 0 }, { "both." UZ, 1, 254, 7 },
+    };
+    for (size_t i = 0; i < sizeof(P) / sizeof(P[0]); i++) {
+        upd_begin(&m);
+        upd_rr(&m, true, P[i].name, P[i].type, P[i].cls, 0, NULL, 0);
+        rc = upd_run(&z, &m, &ur);
+        if (rc != P[i].want) fprintf(stderr, "  %s type %u class %u: RCODE %d, want %d\n", P[i].name, P[i].type, P[i].cls, rc, P[i].want);
+        assert(rc == P[i].want);
+    }
+    update_policy_t *pol = calloc(1, sizeof(*pol));                // update-policy for A alone: the TXT of the tag stays and needs no grant
+    assert(pol);
+    pol->count = 1;
+    pol->rules[0].grant = true;
+    pol->rules[0].mtype = UPD_SUBDOMAIN;
+    snprintf(pol->rules[0].identity, sizeof(pol->rules[0].identity), "upd");
+    snprintf(pol->rules[0].name, sizeof(pol->rules[0].name), "%s", UZ);
+    pol->rules[0].ntypes = 1;
+    pol->rules[0].types[0] = 1;
+    upd_begin(&m);
+    upd_rr(&m, false, "both." UZ, 255, 255, 0, NULL, 0);
+    rc = process_update_sections_policy(m.b, m.len, UZ, &z, &ur, pol, "upd");
+    assert(rc == 0 && ur.changed && upd_count(&z, "both." UZ, 1) == 0 && upd_count(&z, "both." UZ, 16) == 1);
+    free(pol);
+    zone_arena_destroy(&z);
+
     upd_load_text(&z, zone);                                       // the last NS that every client sees stays
     upd_begin(&m);
     upd_named(&m, UZ, 2, 254, "ns1." UZ);

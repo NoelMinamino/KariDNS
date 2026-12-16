@@ -109,7 +109,7 @@ extern const char *_Atomic xfr_store_test_read_enomem;
 void xfr_store_test_item_allow(int64_t ms);
 /* tests: a pass calls this after its walk and restores, before the GC decides whether to defer (a test publishes snapshots there, as a stream of database deltas does) */
 extern void (*_Atomic xfr_store_test_pass_hook)(void);
-extern void (*_Atomic xfr_store_test_gc_hook)(const char *key);       /* the GC is about to delete this copy (not one of a database zone) */
+extern void (*_Atomic xfr_store_test_gc_hook)(const char *key);       /* the GC is about to delete this copy, or to look at it (one of a database secondary) */
 /* tests: so many of the next writes of a copy find no room (-ENOSPC) */
 extern _Atomic int xfr_store_test_put_fail;
 /* tests: so many of the next deletes of a record of this module fail */

@@ -36,6 +36,7 @@
  *   sh:COMMAND              run COMMAND (system()) while the loader runs: it changes the database
  *   batches:N               serve the streams until N batches have ended (BATCH_END seen) in all
  *   reload / reloadforce    RELOAD_REQ scope all (force 0 / 1);  reloadzone:VIEW:ZONE  scope one zone, force 1
+ *   auto:0 / auto:1         auto reload off / on: the CONFIG is sent again
  *   state                   print the cursor the Backend would keep for every view (the last MANIFEST_END / CHANGES with last = 1)
  * Printed (store protocol): HELLO features=N; BB kind=K req=R; MB view=V count=N cursor=C valid=B ident=TEXT flags=F; ME view=V n=N seen=N skipped=N cursor=C valid=B
  * complete=B ident=TEXT ok=B (ok: the ids of the pages were strictly ascending and their number is n); CH view=V cursor=C last=B up=N del=N; ZD view=V id=I name=NAME;
@@ -655,6 +656,9 @@ int main(int argc, char **argv) {
             if (!z) die("bad reloadzone item");
             *z++ = '\0';
             send_reload(false, true, (unsigned)atoi(buf), z);
+        } else if (strncmp(it, "auto:", 5) == 0) {
+            g_auto = it[5] == '1';
+            send_config();
         } else if (strcmp(it, "state") == 0) {
             print_state();
         } else if (strncmp(it, "hold:", 5) == 0) {

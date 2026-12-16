@@ -1550,6 +1550,30 @@ static void dmax_refresh(store_t *st, int vid) {
   pthread_mutex_unlock(&g_dmax_mu);
 }
 
+/* the loader has sent the secondary and catalog zones that the store knew at the start, or they were refused (the ingest thread says it once, dns_db_ingest.c sec_settle()): bit 0.  The bits above it: the
+ * generation of the last configuration in which a view takes zones of the database that took none before (0: the start).  One word, so that an ingest thread that has not seen that configuration cannot say it */
+static _Atomic uint64_t g_sec_came;
+uint64_t db_store_secondaries_gen(void) { return atomic_load_explicit(&g_sec_came, memory_order_acquire) >> 1; }
+void db_store_secondaries_came(uint64_t gen) {
+  uint64_t w = gen << 1;
+  (void)atomic_compare_exchange_strong_explicit(&g_sec_came, &w, w | 1, memory_order_acq_rel, memory_order_relaxed);
+}
+static bool cfg_view_takes(const server_config_t *cfg, const char *name) {
+  for (const view_config_t *v = cfg ? cfg->views : NULL; v; v = v->next)
+    if (!v->database_none && v->name && strcasecmp(v->name, name) == 0) return true;
+  return false;
+}
+/* Before the configuration n (its generation is set) takes the place of o.  Only a view that the store has zones of counts */
+void db_store_views_change(const server_config_t *o, const server_config_t *n) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  const char *vn;
+  for (int vid = 0; st && vid < STORE_MAX_VIEWS && (vn = store_view_name(st, vid)) != NULL; vid++)
+    if (cfg_view_takes(n, vn) && !cfg_view_takes(o, vn)) {
+      atomic_store_explicit(&g_sec_came, n->generation << 1, memory_order_release);
+      return;
+    }
+}
+
 /* One probe of the name index for (view sid, folded name).  A zone in memory is found through the attach table and verified by the name of its element; a zone that is not is verified in the
  * zone table.  A cell that was being written for longer than a worker may spin (store_reader_nosleep()) makes the answer "not known now" (out->busy). */
 static bool dir_find(int sid, const char *fname, size_t len, zref_t *out) {
@@ -1577,13 +1601,17 @@ static bool dir_find(int sid, const char *fname, size_t len, zref_t *out) {
     if (!store_zid_is(st, cand[i], (uint16_t)sid, fname, len)) continue;
     store_zone_t z;
     if (store_zone_get(st, cand[i], &z) != 0) continue;
-    if (z.flags & STORE_F_NONSTORE) continue;                  /* (a secondary or catalog zone of the database: a heap zone; the record is the reconcile's) */
+    /* a secondary or catalog zone of the database: a heap zone, which the lookup found before it came here.  After a start, or when its view is back, it may not be registered yet: until the loader has sent the secondaries once
+     * (db_store_secondaries_came()) such a zone is known and not ready, and the query gets what not-ready-answer says.  (It was passed over: a zone of the store above it answered NXDOMAIN for its names, as long
+     * as the database could not be read.)  Later, one without an entry is a zone whose settings were refused, which is no zone here */
+    const bool heap_zone = (z.flags & STORE_F_NONSTORE) != 0;
+    if (heap_zone && ((z.flags & STORE_F_REJECTED_NEW) || (atomic_load_explicit(&g_sec_came, memory_order_acquire) & 1))) continue;
     out->zid = z.zid;
     out->sview = (int16_t)sid;
     out->serial = z.serial;
     out->settings = z.settings;
     out->flags = z.flags;
-    out->zstate = z.state == STORE_STATE_STORED ? ZREF_ST_ABSENT : ZREF_ST_KNOWN;
+    out->zstate = z.state == STORE_STATE_STORED && !heap_zone ? ZREF_ST_ABSENT : ZREF_ST_KNOWN;
     memcpy(out->name, fname, len);
     out->name[len] = '.';
     out->name[len + 1] = '\0';
@@ -4960,7 +4988,8 @@ static int recon_delete_locked(const char *view, int64_t source_id, const char *
 static uint32_t g_scan_off;                                /* a bit for each view of the store */
 _Static_assert(STORE_MAX_VIEWS <= 32, "g_scan_off has a bit for each view");
 static bool ho_look(store_t *st, const char *view, const char *zone, store_zone_t *z);
-static bool scan_off(int vid) { return vid >= 0 && vid < STORE_MAX_VIEWS && (g_scan_off >> vid & 1); }
+static uint32_t g_scan_out;
+static bool scan_off(int vid) { return vid >= 0 && vid < STORE_MAX_VIEWS && ((g_scan_off | g_scan_out) >> vid & 1); }
 void db_recon_scan_pause(const char *view, bool on) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   for (int vid = 0; st && vid < STORE_MAX_VIEWS; vid++) {
@@ -4970,6 +4999,23 @@ void db_recon_scan_pause(const char *view, bool on) {
     if (on) g_scan_off |= 1u << vid;
     else g_scan_off &= ~(1u << vid);
   }
+}
+
+/* the views of the store that take no zones from the database now (not in karidns.conf, or `database none;`): the scan passes their records too.  It took them as asked for before, and the secondaries of a view
+ * that was missing at the start were never registered when it came back.  true: a view takes zones that did not before (the scan has to go again) */
+bool db_recon_scan_views(const char (*names)[KARIDNS_VIEW_NAME_MAX], const uint8_t *db, uint32_t n) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  uint32_t out = 0;
+  for (int vid = 0; st && vid < STORE_MAX_VIEWS; vid++) {
+    const char *const vn = store_view_name(st, vid);
+    if (!vn) break;
+    uint32_t i = 0;
+    while (i < n && (!db[i] || strcasecmp(names[i], vn) != 0)) i++;
+    if (i == n) out |= 1u << vid;
+  }
+  const bool back = (g_scan_out & ~out) != 0;
+  g_scan_out = out;
+  return back;
 }
 
 /* Is the zone asked for while the store has no room for images (db_store_full())?  A secondary or catalog zone is (its settings: it lives in memory alone), also a primary that is to become one, and the root zone.  A primary
@@ -5628,6 +5674,8 @@ void db_store_bulk_early_cancel(void) {
 
 bool db_store_start(const server_config_t *cfg) {
   if (!cfg) return true;
+  atomic_store_explicit(&g_sec_came, 0, memory_order_release);
+  g_scan_out = 0;                                            /* (no ingest thread yet) */
   if (g_dir.dirfd < 0) {                                     /* (no store: the secondaries made restore-pending by the initial load run without a restore) */
     xfr_store_core_off();
     return true;

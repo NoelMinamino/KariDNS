@@ -2356,6 +2356,17 @@ static int run_mode(const char *mode) {
         CHECK(ent == NULL && zref_present(&z) && z.entry == NULL && strcmp(zref_name(&z), "dsp.test.") == 0 && z.zstate == ZREF_ST_ABSENT);       /* (the parent is the zone to wait for) */
         rcu_aux_read_unlock();
         CHECK(attach_by_worker("dsp.test.", &k) == 1);
+        /* ... and a child that is not in memory is not: the parent has the answer */
+        CHECK(evict_zone("c.dsp.test."));
+        rcu_aux_read_lock();
+        ent = find_zone_for_query_zref(dv, "c.dsp.test.", 43, &z);
+        CHECK(ent && strcmp(ent->domain, "dsp.test.") == 0);
+        ent = find_zone_for_query_zref(dv, "c.dsp.test.", 1, &z);
+        CHECK(ent == NULL && zref_present(&z) && strcmp(zref_name(&z), "c.dsp.test.") == 0);
+        ent = find_zone_for_query_zref(dv, "www.c.dsp.test.", 43, &z);
+        CHECK(ent == NULL && zref_present(&z) && strcmp(zref_name(&z), "c.dsp.test.") == 0);
+        rcu_aux_read_unlock();
+        CHECK(attach_by_worker("c.dsp.test.", &k) == 1);
         /* the depth skip: a name much deeper than any stored zone does not make a probe for every suffix */
         g_real_ops = atomic_load(&g_dbdir);
         g_spy_ops = *g_real_ops;
@@ -3270,6 +3281,10 @@ static int run_mode(const char *mode) {
                 rcu_aux_read_unlock();
                 CHECK(staged);
                 CHECK(in_memory("wd.test."));                                          /* (answered from the staged entry) */
+                uint64_t fs0[ZCTR_N], fs1[ZCTR_N], zs0, zs1;
+                uint8_t sout[1500];
+                dbreg_fold_totals(fs0, &zs0);
+                for (int i = 0; i < 3; i++) CHECK(ask_engine(&g_wctx, &g_cc, "wd.test.", 6, sout) > 12);
                 CHECK(dbreg_delete("default", "wd.test.", 0) >= 0);                       /* (the store forgets the zone: the registry never had it) */
                 atomic_store(&g_adopt_hold, false);                                      /* (the store thread goes on) */
                 for (int t = 0; t < 2500; t++) {
@@ -3283,6 +3298,9 @@ static int run_mode(const char *mode) {
                 wait_retired();
                 db_store_counters(&w1);
                 CHECK(versions_at_most(vl0) <= vl0);                             /* (the entry was given back) */
+                dbreg_fold_totals(fs1, &zs1);
+                CHECK_MSG(fs1[ZCTR_QUERIES] == fs0[ZCTR_QUERIES] + 3 && zs1 == zs0, "the queries answered from the staged entry: folded %llu -> %llu (want +3), zones %llu -> %llu",
+                          (unsigned long long)fs0[ZCTR_QUERIES], (unsigned long long)fs1[ZCTR_QUERIES], (unsigned long long)zs0, (unsigned long long)zs1);      /* (they were in no total: CI flake row 163) */
             }
 
             /* W5c: the registration of a staged zone finds no view for the store's id (the store is closing, or the id is not one): the staged element leaves the table all the same (it held the zone's slot and its entry for ever) */
@@ -7216,6 +7234,57 @@ static int run_s5(const char *mode) {
         rcu_aux_read_unlock();
         CHECK(t1.queries_total == t0.queries_total);
         wait_retired();
+    }
+
+    /* -- 2c. (CI flake row 163) a query that found the entry before the zone left memory and counts itself after that (a worker that lost its CPU in between) is in the totals when the grace period is
+     *    over: the zone is taken out, gets a new entry, is deleted */
+    for (int way = 0; way < 3; way++) {
+        const char *const zn = nm[4 + way];
+        zref_t zr;
+        uint64_t f0[ZCTR_N], f1[ZCTR_N], z0, z1;
+        if (!in_memory(zn)) db_store_attach_zone("default", zn);
+        rcu_aux_read_lock();                                                                        /* (the read section of the worker) */
+        CHECK(zref_of(zn, &zr) && zr.entry);
+        zone_db_entry_t *late = zr.entry;
+        for (int i = 0; i < 5; i++) CHECK(ask_engine(&g_wctx, &g_cc, zn, 6, out) > 12);
+        dbreg_fold_totals(f0, &z0);
+        if (way == 0) {
+            CHECK(dbreg_test_evict("default", zn));
+        } else if (way == 1) {
+            dbdir_rec_t rr;
+            bool shd = false;
+            CHECK(dbdir()->rec_get("default", zn, &rr) && rr.state == STORE_STATE_STORED);
+            zone_db_entry_t *ne = entry_from_store(st, zn, rr.serial);
+            CHECK(ne != NULL && ne != late && dbreg_commit("default", zn, ne, true, rr.source_id, rr.serial, rr.digest, &shd) == 0);      /* (a new entry) */
+        } else {
+            CHECK(dbreg_delete("default", zn, 0) == 1);
+        }
+        dbreg_fold_totals(f1, &z1);
+        CHECK_MSG(f1[ZCTR_QUERIES] == f0[ZCTR_QUERIES] + 5 && z1 == z0 + 1, "way %d: folded %llu -> %llu queries, %llu -> %llu zones", way, (unsigned long long)f0[ZCTR_QUERIES],
+                  (unsigned long long)f1[ZCTR_QUERIES], (unsigned long long)z0, (unsigned long long)z1);
+        zone_ctr_inc(late, ZCTR_QUERIES);                                                           /* (what the engine does after the lookup: dns_query_engine.c) */
+        zone_ctr_inc(late, ZCTR_DO);
+        zone_ctr_inc(late, ZCTR_NOERROR);
+        rcu_aux_read_unlock();
+        wait_retired();
+        for (int i = 0; i < 2000; i++) {                                                            /* (the retire stack may be in the hands of the ingest thread) */
+            zone_retire_process(true);
+            dbreg_fold_totals(f1, &z1);
+            if (f1[ZCTR_QUERIES] != f0[ZCTR_QUERIES] + 5) break;
+            usleep(1000);
+        }
+        CHECK_MSG(f1[ZCTR_QUERIES] == f0[ZCTR_QUERIES] + 6 && f1[ZCTR_DO] == f0[ZCTR_DO] + 1 && f1[ZCTR_NOERROR] == f0[ZCTR_NOERROR] + 6 && z1 == z0 + 1,
+                  "way %d: the query that counted late: folded %llu -> %llu queries (want +6), DO +%llu (want 1), NOERROR +%llu (want 6), zones +%llu (want 1)", way,
+                  (unsigned long long)f0[ZCTR_QUERIES], (unsigned long long)f1[ZCTR_QUERIES], (unsigned long long)(f1[ZCTR_DO] - f0[ZCTR_DO]),
+                  (unsigned long long)(f1[ZCTR_NOERROR] - f0[ZCTR_NOERROR]), (unsigned long long)(z1 - z0));
+        if (way == 0) {
+            zone_fold_row_t rows[ZFOLD_TOPK];
+            const size_t nr = dbreg_fold_topk(rows, ZFOLD_TOPK);
+            size_t at = nr;
+            for (size_t i = 0; i < nr; i++)
+                if (strcmp(rows[i].zone, zn) == 0) at = i;
+            CHECK(at < nr && rows[at].c[ZCTR_QUERIES] == 6 && rows[at].detaches == 1);              /* (the row of the zone has it too) */
+        }
     }
 
     /* -- 3. eviction by samples: the registry is not walked; the cold zones go, the hot zone and the pinned zone stay; the attach table gets smaller after a mass detach */

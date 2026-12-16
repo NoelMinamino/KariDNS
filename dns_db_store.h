@@ -116,7 +116,7 @@ void db_store_defer_thread(bool on);
  *   - a zone whose id has another name (a rename) loses the old name; a name that another id holds is taken over;
  *   - a zone whose name the store cannot hold (the root zone) has no record: the Backend remembers it in a small list of its own (db_recon_apply()), fetches it like a
  *     secondary zone and serves it from the heap directory; it is logged once (NOTICE), counted (nonstore), and while a view has one its cursor is not kept (the next start lists the zones again);
- *   - a secondary or catalog zone is a KNOWN record with STORE_F_NONSTORE: it is a zone of the heap directory (never stored, never found by a query), and the record only makes the next
+ *   - a secondary or catalog zone is a KNOWN record with STORE_F_NONSTORE: it is a zone of the heap directory (never stored; a query finds the record only after a start, db_store_secondaries_came()), and the record only makes the next
  *     start load it again; a primary with its image that becomes a secondary, and a secondary that becomes a primary, keep what they are until the change is made (STORE_F_KIND_CHG).
  * A pass marks one bit per zone id; at its end (complete) the zones of the view that the pass did not list are deleted (the sweep), unless that would delete more than 20 percent of the
  * view's zones and more than 1,000 (decision D7, the mass-delete guard): then nothing is deleted, ERROR is logged and `karictl reload -force` (a pass that the operator asked for) deletes them.
@@ -193,6 +193,8 @@ bool db_recon_noroom_take(void);
 bool db_store_entry_line(_Atomic int64_t *last);
 /* the scan passes the records of this view (on) until it is let go: its database cannot be read now.  The thread of the scan calls it */
 void db_recon_scan_pause(const char *view, bool on);
+/* the views of the CONFIG and which of them take zones from the database: the scan leaves out the records of the others.  true: one takes them that did not before */
+bool db_recon_scan_views(const char (*names)[KARIDNS_VIEW_NAME_MAX], const uint8_t *db, uint32_t n);
 /* the fetch of a secondary or catalog zone failed: it is wanted again at the next pass of the scan */
 void db_recon_scan_retry(uint32_t zid);
 /* what the Backend's entry for a zone asks the loader for: the version stamp, and np: the settings of a secondary or catalog zone, not the body of a primary.  An answer is used only while the entry is the one it was asked for (db_store_stamp_same()) */
@@ -311,6 +313,12 @@ bool db_store_scrub_running(void);      /* 0.7.x (audit L18): a scrub pass reads
 bool db_store_filling(void);
 /* 0.7 fix 8: a first fill whose first pass (the list of the zones) has not ended: the store does not know every zone yet (warm-before-serve holds the queries until it does) */
 bool db_store_directory_wait(void);
+/* the loader has sent the secondary and catalog zones that the store knew at the start (the ingest thread): until then a query that finds only the record of one finds a zone that is not ready.  It is so again from
+ * db_store_views_change() on, when a view takes zones of the database that took none before (the thread that loads the configuration, before it publishes n).  db_store_secondaries_gen(): the generation of the last
+ * such configuration (0: none); came(gen) does nothing when there is a later one */
+void db_store_views_change(const server_config_t *o, const server_config_t *n);
+uint64_t db_store_secondaries_gen(void);
+void db_store_secondaries_came(uint64_t gen);
 void db_store_cold_counts(uint64_t *walks, uint64_t *found);   /* 0.7: the store threads' walks of cold names (dns_park.h park_cold_ask()), and those that found a zone */
 /* the background attach of hot.list: before each batch a thread lets the attach requests of queries that wait go first for at most HOT_YIELD_US, in naps of HOT_NAP_US (dns_db_store.c hot_defer(); the tests read the ratio) */
 #define HOT_YIELD_US 400
