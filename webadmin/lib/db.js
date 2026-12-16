@@ -65,7 +65,7 @@ class SqliteTx {
   async run(sql, params = []) { return { changes: Number(this.stmt(sql).run(...params.map(sqliteParam)).changes) }; }
 }
 
-// A statement inside a transaction waits BUSY_SLICE_MS for a lock in SQLite itself (DatabaseSync blocks the whole event loop while it waits); the long wait for the write lock is done
+// A statement inside a transaction waits BUSY_SLICE_MS for a lock in SQLite itself (DatabaseSync blocks the whole event loop while it waits); the long wait for the lock is done
 // by tx() in slices that give the loop back (retryBusy() of node/lib/sqlite.js, shared with the signer; busyMs, the total, is 5 seconds by default)
 
 export class SqliteBackend {
@@ -102,7 +102,7 @@ export class SqliteBackend {
     return run;
   }
 
-  // A read, or the body of a write whose BEGIN IMMEDIATE has been made, in the slot of the queue the caller holds.
+  // The body of a transaction that has its locks (attempt()), in the slot of the queue the caller holds.
   async body({ principal = null, name = null, changeSet = null, write = false }, fn) {
     try {
       if (write) {
@@ -136,13 +136,15 @@ export class SqliteBackend {
     await retryBusy(async () => busyOr(() => { this.db.exec('COMMIT'); }), { busyMs: this.busyMs, sleep: (ms) => this.sleep(ms) });
   }
 
-  // BEGIN IMMEDIATE once, with no wait inside SQLite: -> { busy: the error } while another connection holds the write lock (karidns-zone apply holds one BEGIN IMMEDIATE for a
-  // whole zone), else { value } of the transaction.
+  // BEGIN once, with no wait inside SQLite: -> { busy: the error } while another connection holds the lock, else { value } of the transaction.  A write takes the write lock
+  // (karidns-zone apply holds one BEGIN IMMEDIATE for a whole zone).  A read takes the shared locks of both files, which a COMMIT of another process keeps out: a plain BEGIN
+  // takes none, so a statement of fn would meet that COMMIT, and fn is not run again.
   async attempt(opts, fn) {
     this.db.exec('PRAGMA busy_timeout = 0');
     try {
-      this.db.exec('BEGIN IMMEDIATE');
+      this.db.exec(opts.write ? 'BEGIN IMMEDIATE' : 'BEGIN; SELECT 1 FROM main.sqlite_master, auth.sqlite_master LIMIT 1');
     } catch (e) {
+      if (!opts.write) try { this.db.exec('ROLLBACK'); } catch { /* the BEGIN itself failed */ }
       if (isBusy(e)) return { busy: e };
       throw e;
     } finally {
@@ -151,20 +153,12 @@ export class SqliteBackend {
     return { value: await this.body(opts, fn) };
   }
 
-  // A write waits for the write lock of another connection (js-server#2, R3) by trying again after 5 ms, doubling to 100 ms, for busyMs at most.  Only an attempt holds the queue:
-  // between two attempts the slot is given up and the wait is a timer, so the reads (b.tx({}, ...): the authentication of every request, the health check) and the timers of
-  // the process go on (a busy_timeout of 5 s inside SQLite stopped the whole process).  A write that waits does not hold the others of its kind back in order, either: each
-  // tries again by itself, and the one that finds the lock free goes first.
-  async writeTx(opts, fn) {
+  // A transaction waits for the lock of another connection (js-server#2, R3) by trying again after 5 ms, doubling to 100 ms, for busyMs at most.  Only an attempt holds the queue:
+  // between two attempts the slot is given up and the wait is a timer, so while a write waits the reads (b.tx({}, ...): the authentication of every request, the health check) and
+  // the timers of the process go on (a busy_timeout of 5 s inside SQLite stopped the whole process).  A transaction that waits does not hold the others back in order, either:
+  // each tries again by itself, and the one that finds the lock free goes first.
+  async tx(opts = {}, fn) {
     return retryBusy(() => this.queue(() => this.attempt(opts, fn)), { busyMs: this.busyMs, sleep: (ms) => this.sleep(ms) });
-  }
-
-  tx(opts = {}, fn) {
-    if (opts.write) return this.writeTx(opts, fn);
-    return this.queue(() => {
-      this.db.exec('BEGIN');
-      return this.body(opts, fn);
-    });
   }
 }
 

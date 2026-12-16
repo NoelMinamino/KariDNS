@@ -1,4 +1,4 @@
-.TH KARIDNS\-WEBADMIN 8 "2026-12-14" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-WEBADMIN 8 "2026-12-16" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-webadmin.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-webadmin \- the service that gives people and programs an HTTP API for
@@ -1591,8 +1591,9 @@ a write: 403 \fBtotp\-required\fR
 database is busy (SQLite3: a write waits up to 5 s for the write lock of another
 process, for instance \fBkaridns\-zone apply\fR, trying again every 5 to 100 ms;
 the reads, such as the authentication of the other requests and the health
-check, go on between the tries, and a write that has its lock but waits at
-COMMIT for a reader of another process is held for at most the same 5 s)
+check, go on between the tries, and wait in the same way for a COMMIT of another
+process; a write that has its lock but waits at COMMIT for a reader of another
+process is held for at most the same 5 s)
 .br
 \fIDo:\fR retry; raise \fBworkers\fR
 .TP 8

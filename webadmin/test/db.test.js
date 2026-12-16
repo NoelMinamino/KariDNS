@@ -123,10 +123,11 @@ test('SQLite3: a locked database is a 503 with Retry-After', async () => {
   }
 });
 
-// A process that holds the write lock of both files (what `karidns-zone apply` does for a whole zone) until its standard input ends.  -> { release(): the lock is let go }
-async function lockHolder(dir) {
+// A process that holds the write lock of both files (what `karidns-zone apply` does for a whole zone) until its standard input ends; how = EXCLUSIVE: the lock that a COMMIT
+// has while it writes.  -> { release(): the lock is let go }
+async function lockHolder(dir, how = 'IMMEDIATE') {
   const code = `const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(process.argv[1]); db.exec('PRAGMA busy_timeout = 0'); db.exec("ATTACH DATABASE '" + process.argv[2] + "' AS auth");
-    db.exec('BEGIN IMMEDIATE'); console.log('locked'); process.stdin.resume(); process.stdin.on('end', () => { db.exec('ROLLBACK'); process.exit(0); });`;
+    db.exec('BEGIN ${how}'); console.log('locked'); process.stdin.resume(); process.stdin.on('end', () => { db.exec('ROLLBACK'); process.exit(0); });`;
   const child = spawn(process.execPath, ['--no-warnings', '-e', code, path.join(dir, 'zones.sqlite3'), path.join(dir, 'auth.sqlite3')], { stdio: ['pipe', 'pipe', 'inherit'] });
   const exited = new Promise((resolve) => { child.on('exit', resolve); });
   await new Promise((resolve, reject) => {
@@ -165,6 +166,43 @@ test('SQLite3: a write that waits for the lock of another process gives the even
     holder = null;
     assert.equal(await write, 1, 'the write is done once the lock is free');
     assert.equal((await b.tx({}, (tx) => tx.get("SELECT count(*) AS n FROM auth.principals WHERE name = 'late'"))).n, 1);
+  } finally {
+    if (holder) await holder.release();
+    done();
+  }
+});
+
+test('F4-M2: SQLite3: a read that meets the COMMIT of another process waits as a write does: the event loop goes on, and the body runs once', async () => {
+  const { b, dir, done } = sqliteBackend(20000);
+  const naps = [];
+  b.sleep = (ms) => { naps.push(ms); return new Promise((r) => { setTimeout(r, ms); }); };
+  let holder;
+  try {
+    holder = await lockHolder(dir, 'EXCLUSIVE');
+    let ticks = 0;
+    const timer = setInterval(() => { ticks++; }, 5);
+    let ran = 0;
+    let settled = false;
+    const reads = ['domains', 'auth.principals'].map((t) => b.tx({}, async (tx) => { ran++; return (await tx.get(`SELECT count(*) AS n FROM ${t}`)).n; }));
+    const both = Promise.all(reads).then((r) => { settled = true; return r; }, (e) => { settled = true; return e; });
+    for (let i = 0; i < 400 && (ticks < 10 || naps.length < 8); i++) await new Promise((r) => { setTimeout(r, 10); });
+    clearInterval(timer);
+    assert.ok(ticks >= 10 && naps.length >= 8, `the timers run while the reads wait (${ticks} ticks, pauses ${naps})`);
+    assert.equal(settled, false, 'the reads still wait for the lock');
+    assert.equal(ran, 0);
+    await holder.release();
+    holder = null;
+    assert.deepEqual(await both, [3, 0], 'the reads are done once the lock is free');
+    assert.equal(ran, 2);
+    // a lock that is not let go: the busy error after busyMs, and the connection is as it was
+    b.busyMs = 100;
+    holder = await lockHolder(dir, 'EXCLUSIVE');
+    const err = await b.tx({}, async () => 1).catch((e) => e);
+    assert.equal(mapDbError(err).status, 503);
+    await holder.release();
+    holder = null;
+    assert.equal(await b.tx({}, async () => 'fine'), 'fine');
+    assert.equal(b.db.prepare('PRAGMA busy_timeout').get().timeout, 50);
   } finally {
     if (holder) await holder.release();
     done();
