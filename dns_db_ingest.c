@@ -6993,9 +6993,9 @@ static void xr_run(ing_t *g) {
   }
   static uint64_t said;
   const uint64_t all = g_xr_restored + g_xr_dropped + g_xr_waiting;
+  if (ran) apply_delta(g);                               /* (the restored zones answer now, not at the next delta of the batch; also one that the loader's job registered before its restore job ran) */
   if (all != said) {
     said = all;
-    apply_delta(g);                                      /* (the restored zones answer now, not at the next delta of the batch) */
     syslog(LOG_NOTICE, "[DB] secondaries: %" PRIu64 " database secondary zone(s) restored from their stored copies, %" PRIu64 " copy(ies) of zones no longer in the database deleted, %" PRIu64 " wait for the loader",
            g_xr_restored, g_xr_dropped, g_xr_waiting);
   }

@@ -1870,6 +1870,19 @@ static zone_db_entry_t *dent(const char *view, const char *zone, int ms) {
   }
   return NULL;
 }
+/* a query finds the zone now (the published snapshot, not the registry as dent()) */
+static bool dpub(const char *view, const char *zone) {
+  bool found = false;
+  zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+  rcu_aux_read_lock();
+  for (size_t v = 0; s && v < s->view_count; v++) {
+    zone_db_entry_t *e = s->views[v].name && strcmp(s->views[v].name, view) == 0 ? find_zone_in_view(&s->views[v], zone) : NULL;
+    found |= e && strcmp(e->domain, zone) == 0;
+  }
+  rcu_aux_read_unlock();
+  if (s) release_zone_snapshot(s);
+  return found;
+}
 static bool drec(const char *view, int kind, const char *zone, store_zone_t *z, xfr_state_t *s) {
   store_t *st = db_store_handle();
   char k[XFR_KEY_MAX + 1];
@@ -2249,10 +2262,10 @@ static int lifed3(void) {
   xfr_store_wait_start(1000);
   store_zone_t z;
   CHECK(drec("v1", XFR_K_DB_SLAVE, "s1.test.", &z, NULL) && drec("v2", XFR_K_DB_SLAVE, "s1.test.", &z, NULL) && drec("v1", XFR_K_DB_SLAVE, "noset.test.", &z, NULL));
-  CHECK(!dent("v1", "s1.test.", 0));
+  CHECK(!dent("v1", "s1.test.", 0) && !dpub("v1", "s1.test."));
   atomic_store(&g_dj_hold, 0);
   xfr_store_wait_start(10000);                                           /* ... and when it is over the zones are there */
-  CHECK(dent("v1", "s1.test.", 0) != NULL && dent("v2", "s1.test.", 0) != NULL);
+  CHECK(dpub("v1", "s1.test.") && dpub("v2", "s1.test."));
   /* noset.test has no entry (the loader is away and its settings are not known): once every job ran, the GC keeps its copy, which the reconcile's record of the zone names (it waits
    * for the loader); after a pass with the jobs done too */
   if (o) o->rebuilt();
