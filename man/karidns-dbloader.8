@@ -617,21 +617,22 @@ one pass. A plain PowerDNS database without \fBkaridns_changes\fR has no change
 log to read and is not affected.
 .IP \(bu 2
 \fBA pass.\fR Without a usable cursor (first fill, the change log has a gap, the
-identity differs, the database file was replaced, \fBkarictl reload \-force\fR)
-the loader takes the cursor of the log, sends \fBMANIFEST_BEGIN\fR (an estimate
-of the count, the cursor, the identity), pages of at most 2,048 entries and
-about 900 KiB (\fBMANIFEST\fR: id, name, kind, stamp; a page of the database
-with long names is more than one message), \fBMANIFEST_END\fR (the counts,
-\fBcomplete = 1\fR), and then drains from the cursor it took before the pass, so
-that what changed during the pass arrives as \fBCHANGES\fR. A page is one short
-statement (keyset paging by \fBdomains.id\fR: no statement or snapshot is held
-between pages, the WAL of SQLite3 can be checkpointed); a database error ends
-the pass with \fBcomplete = 0\fR (the Backend must not sweep). Zones the loader
-cannot send (a type it does not load, a name that is not a domain name) are not
-listed and are counted in \fBn_skipped\fR. The loader does not decide what is
-deleted: the Backend sweeps the zones of the source that the pass did not list,
-and applies its mass-delete guard (20 percent and more than 1,000 zones) to the
-counts.
+identity differs, the database file was replaced, \fBkarictl reload \-force\fR,
+or the zone store could not record a batch of \fBkarictl reload \-force\fR or
+one that let zones go that had waited for the signer) the loader takes the
+cursor of the log, sends \fBMANIFEST_BEGIN\fR (an estimate of the count, the
+cursor, the identity), pages of at most 2,048 entries and about 900 KiB
+(\fBMANIFEST\fR: id, name, kind, stamp; a page of the database with long names
+is more than one message), \fBMANIFEST_END\fR (the counts, \fBcomplete = 1\fR),
+and then drains from the cursor it took before the pass, so that what changed
+during the pass arrives as \fBCHANGES\fR. A page is one short statement (keyset
+paging by \fBdomains.id\fR: no statement or snapshot is held between pages, the
+WAL of SQLite3 can be checkpointed); a database error ends the pass with
+\fBcomplete = 0\fR (the Backend must not sweep). Zones the loader cannot send (a
+type it does not load, a name that is not a domain name) are not listed and are
+counted in \fBn_skipped\fR. The loader does not decide what is deleted: the
+Backend sweeps the zones of the source that the pass did not list, and applies
+its mass-delete guard (20 percent and more than 1,000 zones) to the counts.
 .IP \(bu 2
 \fBA cell that is no value\fR (SQLite3: a text or a real number in an integer
 column, a NUL byte in a text, a \fBdomains.name\fR that is a blob, which no

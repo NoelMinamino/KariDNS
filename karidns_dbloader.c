@@ -454,7 +454,7 @@ typedef struct {
     bool dv_valid;
     uint64_t dv;                         /* the last data_version seen */
     bool opened_once, nolog_auto_warned;
-    bool need_full;                      /* the next auto load compares every zone (the database file was replaced) */
+    bool need_full;                      /* the next auto load compares every zone (the database file was replaced, or a batch was lost that the change log does not say again: do_load()) */
     int64_t next_poll, flush_at, open_retry_at;
     uint32_t pending;                    /* changes seen in the log, not applied yet */
     int64_t last_poll;                   /* wall clock seconds, 0 = never */
@@ -5052,7 +5052,7 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
         }
     }
     bool full = x->store_full || vs->need_full || !vs->seq_valid;
-    const char *why = x->store_full ? "a full pass was asked for" : vs->need_full ? "the database file was replaced" : !vs->seq_valid ? "there is no cursor (first fill)" : "";
+    const char *why = x->store_full ? "a full pass was asked for" : vs->need_full ? "the database file was replaced, or the Backend's store could not record the batch before" : !vs->seq_valid ? "there is no cursor (first fill)" : "";
     if (!full && !st_ident_eq(vs->ident, vs->ident_len, x->st.ident, x->st.ident_len)) {
         full = true;
         why = "the database is not the one the cursor belongs to";
@@ -6962,9 +6962,17 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
     bool seen_view = false;
     /* 0.7 (KDB_FEAT_BATCH_STATUS): where each view's change log stood before this batch; a batch the Backend's store could not record (BATCH_RESULT tag 7) sets them
      * back, so the next load reads those changes again instead of going past them */
-    struct vsave { uint64_t seq; bool seq_valid, need_full, noname; uint8_t ident[KDB_IDENT_MAX]; uint8_t ident_len; } *vsave = io->nvn ? calloc(io->nvn, sizeof(*vsave)) : NULL;
+    struct vsave { uint64_t seq; bool seq_valid, need_full, noname, forced; uint8_t ident[KDB_IDENT_MAX]; uint8_t ident_len; size_t nwait; int64_t *wait; } *vsave = NULL;      /* (wait: the zones that waited for the signer) */
+    size_t nwait = 0;
+    for (size_t i = 0; i < io->nvn; i++) nwait += sigw_count(&io->vst[i]);
+    if (io->nvn) vsave = calloc(1, io->nvn * sizeof(*vsave) + nwait * sizeof(int64_t));
     const size_t nsave = vsave ? io->nvn : 0;
+    int64_t *wait = vsave ? (int64_t *)(void *)(vsave + nsave) : NULL;
     for (size_t i = 0; vsave && i < nsave; i++) {
+        vsave[i].wait = wait;
+        for (size_t k = 0; k < io->vst[i].nsigw; k++)
+            if (io->vst[i].sigw[k].name) wait[vsave[i].nwait++] = io->vst[i].sigw[k].id;
+        wait += vsave[i].nwait;
         vsave[i].seq = io->vst[i].seq;
         vsave[i].seq_valid = io->vst[i].seq_valid;
         vsave[i].need_full = io->vst[i].need_full;
@@ -6998,6 +7006,7 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
         db_source_t src;
         view_source(drv, v, &src);
         int st;
+        if ((size_t)slot < nsave) vsave[slot].forced = x->store_full;
         if (c->store_proto && !only_zone) {            /* 0.7 WP7a: a drain or a pass; a source without karidns_zone_state is listed from the zone list */
             st = store_view(x, &src, v);
             if (st == ST_PLAIN) st = run_view(x, &src, NULL, false);
@@ -7053,8 +7062,11 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
             /* (vs_cursor(): what the reads of this batch delivered was not recorded, so the position each kept is dropped too: a long transaction keeps the
              * cursor where it was, and the next read would skip the rows the failed one sent; external review of #424) */
             for (size_t i = 0; vsave && i < nsave; i++) {
+                /* what the change log does not say again is lost with the batch: the entries of a forced pass, and a zone that the signer is done with, which has left the list: every zone is listed */
+                bool lost = vsave[i].forced;
+                for (size_t k = 0; k < vsave[i].nwait && !lost; k++) lost = !sigw_has(&io->vst[i], vsave[i].wait[k]);
                 vs_cursor(&io->vst[i], vsave[i].seq, vsave[i].seq_valid);
-                io->vst[i].need_full = vsave[i].need_full || (vsave[i].noname && !io->vst[i].noname_owed);      /* (the pass that such names still owed was in this batch) */
+                io->vst[i].need_full = lost || vsave[i].need_full || (vsave[i].noname && !io->vst[i].noname_owed);      /* (the pass that such names still owed was in this batch) */
                 memcpy(io->vst[i].ident, vsave[i].ident, sizeof(vsave[i].ident));
                 io->vst[i].ident_len = vsave[i].ident_len;
             }

@@ -8,6 +8,8 @@
 #     changes again from the same position (the same entries, the same end cursor); after a batch that was recorded nothing is sent again
 #   - a view first read by the failed batch (the startup pass of a first fill) is listed again by the next load; without the failure that reload is
 #     a drain (no pass)
+#   - what the change log does not say again: after a failed batch of `reload -force`, or one that let a zone go that had waited for the signer, the next
+#     load lists every zone, and the one after it is a drain again
 # The Backend side (tag 7 only to a loader that offers the feature, the batch end failing when the store cannot record it) is in tests/test_db_store.c.
 # No root needed.  SKIP when the sqlite3 command line tool or a binary is missing.
 . "$(dirname "$0")/lib_proc.sh"
@@ -87,6 +89,28 @@ is "the reload lists the view again (two passes)" "$(cnt fresh.out '^ME view=0 .
 run control -- sleep:300 reload batches:2 sleep:300
 ok_run control
 is "without the failure the reload is a drain (one pass)" "$(cnt control.out '^MB ')" 1
+
+echo "== a forced pass the store could not record: the next load lists every zone"
+grep '^STATE ' "$T/control.out" > "$T/st2"
+run forced --fail-batch=2 --cursor=state:"$T/st2" -- sleep:200 reloadforce batches:2 sleep:300 reload batches:3 sleep:300 reload batches:4 sleep:300
+ok_run forced
+has "the forced pass is answered with tag 7" forced.out '^BR batch=[0-9]+ store_error=28$'
+is "two passes: the forced one and the next load; the third reload is a drain" "$(cnt forced.out '^ME view=0 .*complete=1 ')" 2
+run forcedok --cursor=state:"$T/st2" -- sleep:200 reloadforce batches:2 sleep:300 reload batches:3 sleep:300
+is "a forced pass that was recorded is not repeated" "$(cnt forcedok.out '^ME view=0 .*complete=1 ')" 1
+
+echo "== a batch with a zone that waited for the signer: the next load lists every zone"
+sqlite3 "$DB" "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (20, 'X-KARIDNS-SIGNER', '1')"
+run pre --cursor=state:"$T/st2" -- sleep:300
+grep '^STATE ' "$T/pre.out" > "$T/st3"
+run rel --auto=1 --fail-batch=3 --cursor=state:"$T/st3" -- sleep:200 "sh:sqlite3 $DB \"UPDATE records SET ttl = 312 WHERE domain_id = 20 AND type = 'SOA'\"" \
+    batches:2 sleep:300 reload batches:3 sleep:300 reload batches:4 sleep:300 reload batches:5 sleep:300
+ok_run rel
+has "the zone of the signer is held" rel.log '^C 0 up 20 z20\.test\. .* hold$'
+is "the third batch, which let it go, is answered with tag 7" "$(grep -E '^BR ' "$T/rel.out" | sed -n 3p | sed 's/.* //')" "store_error=28"
+is "the failed batch had it without the hold" "$(cnt rel.log '^C 0 up 20 z20\.test\. 0 1 0 [0-9]* [0-9]* -?[0-9]*$')" 1
+is "the next load lists every zone, and only that one" "$(cnt rel.out '^ME view=0 .*complete=1 ')" 1
+has "... with the zone, without the hold" rel.log '^M 0 20 z20\.test\. .*[0-9]$'
 
 echo
 echo "run_db_batch_status_test: $PASS passed, $FAILS failed"
