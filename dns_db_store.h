@@ -208,6 +208,7 @@ bool db_recon_write_held(const char *view, const char *zone);
 void db_recon_write_release(void);                /* ... all of them are asked for again */
 int db_recon_write_probe(uint32_t *cursor);       /* ... one of them is; 0: there is none, 2: call again */
 uint64_t db_store_images_put(void);
+bool db_recon_mixed(const char *view);            /* its records may be another database's: it got another source, and no complete pass since */
 bool db_recon_unhold_all(const char *view);       /* of the view (NULL: of all); true: there were some */
 /* the figures of the reconcile (karictl store / dbstatus) */
 typedef store_recon_t db_recon_status_t;        /* (dns_store_status.h: the report asks for it through a function) */

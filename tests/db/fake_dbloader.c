@@ -45,6 +45,7 @@
  *   no-image-flag    a primary zone that is not an image                                -> protocol error
  *   hello-no-image   a HELLO without KDB_FEAT_IMAGE                                     -> protocol error
  *   hello-version    a HELLO with another image version                                 -> protocol error
+ *   hello-proto      a HELLO with another protocol version (a loader of another release) -> protocol error
  *   image-magic      the header of the image has another magic                           -> protocol error
  *   image-size-hdr   the size in the header is not the one of ZONE_BEGIN                 -> protocol error
  *   image-short      ZONE_END before the image is complete                              -> protocol error
@@ -377,7 +378,7 @@ int main(int argc, char **argv) {
     const char *mode = argc > 3 ? argv[3] : "bad-magic";
     uint8_t b[512];
     size_t n = 0;
-    uint8_t v16[2] = { 0, 1 }, pid[4], feat[4], iver[4];
+    uint8_t v16[2] = { 0, KDB_VERSION - (strcmp(mode, "hello-proto") == 0 ? 1 : 0) }, pid[4], feat[4], iver[4];
     put32(pid, (uint32_t)getpid());
     put32(feat, KDB_FEAT_IMAGE);
     put32(iver, ZONE_IMAGE_VERSION + (strcmp(mode, "hello-version") == 0 ? 1u : 0u));

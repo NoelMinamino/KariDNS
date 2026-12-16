@@ -2,11 +2,12 @@
 // tests/run_webadmin_test.sh and tests/run_webadmin_pg_test.sh set the database up (zones example.test and other.test imported by karidns-zone), start the
 // real server on a real port and run this against it.
 //
-//   IT_BASE=http://127.0.0.1:PORT/api/v1 IT_ORIGIN=http://127.0.0.1:PORT IT_ADMIN_PASSWORD=... IT_SESSION_IDLE=8 node webadmin/test/it.mjs
+//   IT_BASE=http://127.0.0.1:PORT/api/v1 IT_ORIGIN=http://127.0.0.1:PORT IT_ADMIN_PASSWORD=... IT_SESSION_IDLE=8 IT_CONFIG=FILE IT_PID=PID node webadmin/test/it.mjs
 //
-// It prints "  [ OK ] ..." / "  [FAIL] ..." lines and exits 1 when anything failed.  The server runs with require-totp = global, session-idle = IT_SESSION_IDLE and
-// rate-login = 60 a minute.
+// It prints "  [ OK ] ..." / "  [FAIL] ..." lines and exits 1 when anything failed.  The server (process IT_PID, configuration IT_CONFIG) runs with require-totp = global,
+// session-idle = 600 (near the end this driver writes IT_SESSION_IDLE there and sends SIGHUP) and rate-login = 60 a minute.
 
+import fs from 'node:fs';
 import { hotp, totpStep, base32Decode } from '../lib/crypto.js';
 
 const BASE = process.env.IT_BASE;
@@ -257,9 +258,32 @@ const d2Tok = (await D2.do('POST', '/tokens', { body: { name: 'before', password
 eq('a password is changed with the old one', [type(await D2.do('POST', '/auth/password', { body: { current: 'wrong password 12', new: 'a new password 123' } })), (await D2.do('POST', '/auth/password', { body: { current: 'Sunrise-Harbor-42', new: 'a new password 123' } })).status, (await login('dom', 'a new password 123')).status], ['wrong-password', 200, 200]);
 eq('...and the tokens made with the old one are revoked (R4-4)', (await call('GET', '/auth/me', { token: d2Tok })).status, 401);
 
-// a session that is not used is over after session-idle seconds (the server runs with 8)
+// G1-1: 400 RRsets of one TXT record of 100 strings (25,599 characters, or 50,810 as "\# 25400 ...", which is how it can be stored) are more than the 8 MiB of a page
+const fat = Array(100).fill(`"${'x'.repeat(253)}"`).join(' ');
+const fatZone = ['$ORIGIN fat.test.', '$TTL 300', '@ SOA ns1 hostmaster 1 7200 3600 1209600 300', '@ NS ns1', 'ns1 A 192.0.2.1', ...Array.from({ length: 400 }, (_, i) => `t${1000 + i} TXT ${fat}`)].join('\n');
+const fatMade = await admin.do('POST', '/datasets/main/zones', { body: { name: 'fat.test', zone_text: `${fatZone}\n` } });
+eq('a zone with long records is made', fatMade.status, 201);
+const fatPages = [];
+for (let next = ''; next !== null && fatPages.length < 10;) {
+  const r = await admin.do('GET', `/datasets/main/zones/fat.test/rrsets?limit=500${next}`);
+  fatPages.push({ text: r.body.rrsets.reduce((n, x) => n + x.records.reduce((m, y) => m + y.content.length, 0), 0), names: names(r), cut: r.body.rrsets.some((x) => x.cut) });
+  next = r.body.next_cursor ? `&cursor=${r.body.next_cursor}` : null;
+}
+check('its pages hold at most 8 MiB of contents', fatPages.length > 1 && fatPages.every((p) => p.text <= 8 << 20 && !p.cut), () => JSON.stringify(fatPages.map((p) => p.text)));
+eq('...every RRset once', [fatPages.flatMap((p) => p.names).length, new Set(fatPages.flatMap((p) => p.names)).size], [403, 403]);
+eq('...and it is deleted', (await admin.do('DELETE', '/datasets/main/zones/fat.test', { body: { confirm: 'fat.test' } })).status, 200);
+
+// a session that is not used is over after session-idle seconds.  The server runs with 600 until here: with a few seconds from the start, a slow host ended the sessions of the
+// scenarios above between two of their requests.  Now the configuration says IDLE, and SIGHUP makes the server read it
+fs.writeFileSync(process.env.IT_CONFIG, fs.readFileSync(process.env.IT_CONFIG, 'utf8').replace(/^session-idle = .*$/m, `session-idle = ${IDLE}`));
+process.kill(Number(process.env.IT_PID), 'SIGHUP');
 const idle = await login('dom', 'a new password 123');
-eq('a session works', (await idle.do('GET', '/auth/me')).status, 200);
+let idleNow;
+for (let i = 0; i < 100 && idleNow !== IDLE; i++) {
+  if (i > 0) await sleep(200);
+  idleNow = (await idle.do('GET', '/auth/me')).body.session?.idle_timeout;
+}
+eq('a session works, with the shorter session-idle of the configuration read again', idleNow, IDLE);
 await sleep((IDLE + 1) * 1000);
 eq(`a session unused for ${IDLE} seconds is over`, (await idle.do('GET', '/auth/me')).status, 401);
 

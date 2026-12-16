@@ -1001,6 +1001,76 @@ int main(void) {
             CHECK(kevent(stk, NULL, 0, &kev, 1, &zero) == 0);
             steal_awake(0);
 
+            /* a source gives a worker at most g_worker_rx_turn full batches a turn, so that its TCP clients and its other work get their time when the
+             * source is never empty: what is left is marked (the next kevent() does not wait) and read in the next turn.  It stays busy for the
+             * thieves and is not paused; a backlog of exactly the turn's batches is read empty the next time */
+            {
+                const int turn0 = g_worker_rx_turn, pair0 = g_ipc_fds[0][1][1], nrt0 = g_num_frontend_routers;
+                uint32_t pfrom = 0;
+                CHECK(turn0 == 64 && w.adm_nwait == 0 && !w.rx_more);
+                g_worker_rx_turn = 2;
+                QUEUE(40, 0x6420);
+                CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 2 * UDP_BATCH_SIZE && w.rx_more && w.adm_nwait == 1 && w.adm_udp[2].waiting);
+                CHECK(steal_pick(0, &sa) == 1 && sa == 2 && steal_paused_mask(1, 2, &pfrom) == 0);
+                CHECK(worker_admit_resume(&w, sk[0]) == 0 && w.rx_more && w.adm_nwait == 1);   /* (the same turn: not a second share) */
+                #define NEXT_TURN() do { w.turn++; w.rx_more = false; } while (0)      /* (as the loop after its kevent()) */
+                NEXT_TURN();
+                CHECK(worker_admit_resume(&w, sk[0]) == 40 - 2 * UDP_BATCH_SIZE && !w.rx_more && w.adm_nwait == 0 && !w.adm_udp[2].waiting);
+                CHECK(steal_pick(0, &sa) == -1);
+                FRAMES(40);
+                QUEUE(2 * UDP_BATCH_SIZE, 0x6420);
+                CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 2 * UDP_BATCH_SIZE && w.rx_more && w.adm_nwait == 1);
+                NEXT_TURN();
+                CHECK(worker_admit_resume(&w, sk[0]) == 0 && !w.rx_more && w.adm_nwait == 0 && steal_pick(0, &sa) == -1);
+                FRAMES(2 * UDP_BATCH_SIZE);
+                /* ... or a thief read the rest meanwhile */
+                QUEUE(40, 0x6420);
+                CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 2 * UDP_BATCH_SIZE);
+                w.worker_idx = 0;
+                CHECK(worker_udp_steal(&w, 1, 2, sk[0]) == 40 - 2 * UDP_BATCH_SIZE);
+                w.worker_idx = 1;
+                NEXT_TURN();
+                CHECK(worker_admit_resume(&w, sk[0]) == 0 && !w.rx_more && w.adm_nwait == 0 && steal_pick(0, &sa) == -1);
+                FRAMES(40);
+                /* a source that stays full has its share in every turn, through its event (first here) or the resume, never both */
+                QUEUE(5 * UDP_BATCH_SIZE, 0x6420);
+                CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 2 * UDP_BATCH_SIZE && worker_admit_resume(&w, sk[0]) == 0);
+                NEXT_TURN();
+                CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 2 * UDP_BATCH_SIZE && w.rx_more && worker_admit_resume(&w, sk[0]) == 0 && w.adm_nwait == 1);
+                NEXT_TURN();
+                CHECK(worker_admit_resume(&w, sk[0]) == UDP_BATCH_SIZE && !w.rx_more && w.adm_nwait == 0);
+                FRAMES(5 * UDP_BATCH_SIZE);
+                /* the queue of a router (udp-receive frontend) the same way */
+                g_ipc_fds[0][1][1] = sk[0];
+                g_num_frontend_routers = 1;
+                for (int k = 0; k < UDP_BATCH_SIZE; k++) {                   /* (as the worker's thread at its start) */
+                    memset(&w.batch->rx_msgs[k], 0, sizeof(w.batch->rx_msgs[k]));
+                    w.batch->rx_iov[k].iov_base = w.batch->rx_buffers[k];
+                    w.batch->rx_msgs[k].msg_hdr.msg_iov = &w.batch->rx_iov[k];
+                    w.batch->rx_msgs[k].msg_hdr.msg_iovlen = 1;
+                }
+                const uint64_t n0 = atomic_load(&wctx.query_count);
+                for (int i = 0; i < 40; i++) {
+                    _Alignas(8) uint8_t m[sizeof(udp_ipc_t) + sizeof(qb)];
+                    udp_ipc_t mh;
+                    const size_t ql = build_query(m + sizeof(mh), (uint16_t)(0x6440 + i), true, 0);
+                    mk_ipc(&mh, 2, ql);
+                    mh.client_addr.sin.sin_port = ucl.sin_port;
+                    memcpy(m, &mh, sizeof(mh));
+                    CHECK(send(sk[1], m, sizeof(mh) + ql, 0) == (ssize_t)(sizeof(mh) + ql));
+                }
+                worker_ipc_rx(&w, sk[0]);
+                CHECK(atomic_load(&wctx.query_count) == n0 + 2 * UDP_BATCH_SIZE && w.rx_more && w.adm_nwait == 1 && w.adm_ipc[0].waiting);
+                CHECK(worker_admit_resume(&w, sk[0]) == 0 && atomic_load(&wctx.query_count) == n0 + 2 * UDP_BATCH_SIZE);
+                NEXT_TURN();
+                CHECK(worker_admit_resume(&w, sk[0]) == 0);
+                CHECK(atomic_load(&wctx.query_count) == n0 + 40 && !w.rx_more && w.adm_nwait == 0 && !w.adm_ipc[0].waiting);
+                FRAMES(40);
+                g_ipc_fds[0][1][1] = pair0;
+                g_num_frontend_routers = nrt0;
+                g_worker_rx_turn = turn0;
+            }
+
             /* an admission pause ends the owner's loop without a short read: the socket stays marked busy and is marked paused, with the owner's stale
              * clock (re-audit R-I6); a paused socket is read only by a thief whose replies go to another router (with 2 routers worker 0 -> router 0,
              * worker 1 -> router 1), within that thief's own reply budget, and what waited in it QUERY_ADMIT_MS is dropped by the thief as the owner
@@ -1249,6 +1319,32 @@ int main(void) {
                 g_be_udp_wild[1] = wild1;
                 g_be_udp_src[0] = src0;
                 g_be_udp_src[1] = src1;
+                /* the admission closes after a source had its batches of a turn: it is paused then, with the stale clock of a source that was not read
+                 * empty (REPLY_ADMIT_MS before the pause), and counted once; open again, the rest is answered */
+                {
+                    const int turn0 = g_worker_rx_turn;
+                    g_worker_rx_turn = 2;
+                    w.worker_idx = 1;
+                    t_reply_seq_on = false;
+                    reply_seen_publish(f1, 1, admit_now_ms());
+                    ra->first_ms = ra->last_ms = 0;
+                    atomic_fetch_add(&g_test_now_ms, 10);                    /* (the answers below are later than what the router took) */
+                    const uint32_t t1 = admit_now_ms();
+                    QUEUE(40, 0x64b0);
+                    CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 2 * UDP_BATCH_SIZE && w.rx_more && w.adm_nwait == 1 && !w.adm_udp[2].paused);
+                    atomic_fetch_add(&g_test_now_ms, 250);
+                    NEXT_TURN();
+                    CHECK(worker_admit_resume(&w, sk[0]) == 0 && !w.rx_more && w.adm_nwait == 1 && w.adm_udp[2].waiting && w.adm_udp[2].paused);
+                    CHECK(steal_paused_mask(1, 2, &pf) == (1ull << 2) && pf == t1 + 50);
+                    FRAMES(2 * UDP_BATCH_SIZE);
+                    reply_seen_publish(f1, 1, t1);
+                    NEXT_TURN();
+                    CHECK(worker_admit_resume(&w, sk[0]) == 40 - 2 * UDP_BATCH_SIZE && w.adm_nwait == 0 && !w.adm_udp[2].paused);
+                    CHECK(steal_pick(0, &sa) == -1 && steal_paused_mask(1, 2, &pf) == 0);
+                    FRAMES(40 - 2 * UDP_BATCH_SIZE);
+                    g_worker_rx_turn = turn0;
+                }
+                #undef NEXT_TURN
                 #undef FRAMES_ANY
                 #undef NEXT_TICK
                 #undef AT

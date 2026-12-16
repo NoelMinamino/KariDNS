@@ -832,6 +832,26 @@ bool kdb_config_views_next(kdb_iter_t *it, kdb_config_view_t *o) {
     return true;
 }
 
+static bool kstr_same(kdb_str_t a, kdb_str_t b) {
+    return (a.p == NULL) == (b.p == NULL) && a.len == b.len && (a.len == 0 || memcmp(a.p, b.p, a.len) == 0);
+}
+
+bool kdb_config_same_views(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen) {
+    const kdb_frame_t fa = { .type = KDB_T_CONFIG, .len = (uint32_t)alen, .body = a }, fb = { .type = KDB_T_CONFIG, .len = (uint32_t)blen, .body = b };
+    kdb_msg_t ma, mb;
+    char why[KDB_REASON_LEN];
+    if (alen > KDB_MAX_BODY || blen > KDB_MAX_BODY || kdb_decode(&fa, KDB_VIEWS_ANY, &ma, why, sizeof(why)) != KDB_OK ||
+        kdb_decode(&fb, KDB_VIEWS_ANY, &mb, why, sizeof(why)) != KDB_OK || ma.u.config.n_views != mb.u.config.n_views || !kstr_same(ma.u.config.driver, mb.u.config.driver))
+        return false;
+    kdb_iter_t ia, ib;
+    kdb_config_view_t va, vb;
+    kdb_config_views(&ma, &ia);
+    kdb_config_views(&mb, &ib);
+    while (kdb_config_views_next(&ia, &va) && kdb_config_views_next(&ib, &vb))
+        if (va.index != vb.index || va.shared_source != vb.shared_source || !kstr_same(va.name, vb.name) || !kstr_same(va.source, vb.source) || !kstr_same(va.conninfo_file, vb.conninfo_file)) return false;
+    return true;
+}
+
 void kdb_inventory_entries(const kdb_msg_t *m, kdb_iter_t *it) {
     bool ok = m->type == KDB_T_INVENTORY;
     it->p = ok ? m->u.inventory.body : NULL;

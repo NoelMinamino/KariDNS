@@ -1841,6 +1841,10 @@ bool xfr_store_core_start(store_t *st, bool quarantined, bool created) {
   return true;
 }
 
+static bool wait_start_over(void) {                   /* (X.mu held) */
+  return X.first_done && X.req_gen == X.done_gen &&
+         atomic_load_explicit(&X.dbj_done, memory_order_acquire) >= atomic_load_explicit(&X.dbj_posted, memory_order_acquire);
+}
 void xfr_store_wait_start(unsigned budget_ms) {
   if (!X.thr_started) return;
   struct timespec ts;
@@ -1851,10 +1855,11 @@ void xfr_store_wait_start(unsigned budget_ms) {
   pthread_mutex_lock(&X.mu);
   /* (the first pass restores the catalog zones and makes their members, and every snapshot rebuild that makes entries asks for another pass: the members' copies are restored by those.
    * Done is every asked pass done, req_gen == done_gen, not only the first, so that the members answer too when the workers start; a reconfiguration that comes meanwhile is waited for
-   * inside the budget as well) */
-  while (!(X.first_done && X.req_gen == X.done_gen) && !X.stop)
+   * inside the budget as well.  The first pass only gives the copies of the database secondaries to the ingest thread: its jobs are waited for too (the last one asks for a pass, which wakes this
+   * thread).  Without them the parent zone, which a query finds in the store at once, answered NXDOMAIN for the names of a secondary below it, flake 164) */
+  while (!wait_start_over() && !X.stop)
     if (pthread_cond_timedwait(&X.cv, &X.mu, &ts) != 0) break;
-  const bool done = X.first_done && X.req_gen == X.done_gen;
+  const bool done = wait_start_over();
   pthread_mutex_unlock(&X.mu);
   if (!done)
     syslog(LOG_NOTICE, "[Store] secondaries: the restore of the stored copies takes longer than %u ms; it goes on in the background (the zones that wait answer from their file, or not yet)", budget_ms);

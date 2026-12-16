@@ -3866,6 +3866,17 @@ static bool entry_has_alias(const zone_db_entry_t *e) {
 /* an element that the alias thread may have a job for: its flag says so (set when the registry committed the entry) or the version it serves has ALIAS */
 static bool elem_has_alias(zdir_elem_t *z) { return (z->flags & ZDIR_F_ALIAS) || entry_has_alias(zdir_entry(z)); }
 
+/* the serial that a secondary of the database answers with, for the primary that takes its place: its own secondaries have that version (NOTIFY).  false: not a secondary, or one without data */
+static bool db_secondary_serial(const zone_db_entry_t *e, uint32_t *serial) {
+    if (!dbreg_entry_is_db_secondary(e)) return false;
+    rcu_aux_read_lock();                                          /* (the version: see version_held_bytes()) */
+    const zone_version_t *v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
+    const bool has = v && v->image && v->image->n_rrs > 0;
+    rcu_aux_read_unlock();
+    *serial = atomic_load_explicit(&e->serial, memory_order_relaxed);
+    return has;
+}
+
 /* what the directory keeps of a zone that the entry says: state, the flags of the image, the SOA timers */
 static void zdir_elem_sync(zdir_elem_t *z, zone_db_entry_t *entry) {
     uint16_t f = (uint16_t)(z->flags & ~(ZDIR_F_PRESIGNED | ZDIR_F_ALIAS | ZDIR_F_WILDCARD | ZDIR_F_PIN | ZDIR_F_NOCACHE));
@@ -4585,8 +4596,10 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     uint32_t told = 0;
     bool told_known = false;
     const bool was_told = !offered && has_prev && rec_told_get_locked(prev.zid, h, prev.serial, &told, &told_known);      /* (the record is that of an older version than the one that was served last) */
-    const bool had_version = cur != NULL || had_rec || was_told || (heap_out && heap->last_result == DBREG_APPLIED) || (!fresh && z->digest && z->last_result == DBREG_APPLIED && (z->kind & ZDIR_K_STORED) && zdir_serial(z) != 0);      /* (an element made for a fetch has what the record says: a record that no version came for has the serial 0) */
-    const uint32_t old_serial = cur ? zdir_serial(z) : told_known ? told : had_rec ? prev.serial : zdir_serial(heap_out ? heap : z);
+    uint32_t sec_serial = 0;
+    const bool was_sec = heap && db_secondary_serial(zdir_entry(heap), &sec_serial);      /* (the record of a secondary has no version) */
+    const bool had_version = cur != NULL || had_rec || was_told || was_sec || (heap_out && heap->last_result == DBREG_APPLIED) || (!fresh && z->digest && z->last_result == DBREG_APPLIED && (z->kind & ZDIR_K_STORED) && zdir_serial(z) != 0);      /* (an element made for a fetch has what the record says: a record that no version came for has the serial 0) */
+    const uint32_t old_serial = cur ? zdir_serial(z) : was_sec ? sec_serial : told_known ? told : had_rec ? prev.serial : zdir_serial(heap_out ? heap : z);
     /* the first fill over the limit: the zone is in the store and is not attached (its data would only be taken out again) */
     const uint8_t cm = store_entry_settings(entry) ? store_entry_settings(entry)->ext.cache_mode : 0;
     const bool cold = !offered && created && t_commit_put_err == 0 && !cur && !heap && !had_rec && !was_told && !sh && cm != 1 && dbreg_cache_limit() && dbreg_cache_over_high(0);      /* (a version that the store did not take is in memory alone: a query may wait for it) */
@@ -4879,6 +4892,8 @@ retry_store:
     }
     const bool had_version = !fresh && z->digest != NULL && z->last_result == DBREG_APPLIED;        /* (the directory knew a version of the zone) */
     const uint32_t old_serial = zdir_serial(z);
+    uint32_t sec_serial = 0;
+    const bool sec_changed = replace && !dbreg_entry_is_db_secondary(entry) && db_secondary_serial(cur, &sec_serial) && sec_serial != serial;      /* (a secondary that becomes a primary with another version) */
     if (new_digest) z->digest = new_digest;
     if (replace) {
         /* The element stays in the index and now points to the new entry (one store: a reader sees the old or the new one); the old
@@ -4936,7 +4951,7 @@ retry_store:
      * it thought the zone was here, or a fetch that is newer than the summary): the install of an entry is a first load for dns_db_install.c, which sends no
      * NOTIFY then, so the control thread is asked, as for a summary; it finds the zone in memory and sends from it.  A summary that waited for its apex (DUE) too. */
     /* (fresh && rec_older: the version the registry knew nothing of is the one of the record, whose zone was out of memory; the new one stays in memory until it is written, so this is said once) */
-    if ((z->flags & ZDIR_F_NOTIFY_DUE) || (created && !cur && had_version && old_serial != serial && !sh) || (created && fresh && put_failed && rec_older && !sh)) (void)nrn_queue_locked(z, rv->name);
+    if ((z->flags & ZDIR_F_NOTIFY_DUE) || (created && !cur && had_version && old_serial != serial && !sh) || (created && fresh && put_failed && rec_older && !sh) || (sec_changed && !sh)) (void)nrn_queue_locked(z, rv->name);
     {
         /* the apex of the summary is not used while the data is here (and the engine compares the serial, should this fail).  One with the addresses of NS hosts
          * outside the zone, of the version that is installed, stays: they cannot be made from the image, and the NOTIFY of a zone that is taken out of memory
@@ -6762,7 +6777,7 @@ uint32_t dbreg_cache_round(void) {
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     bool over_pinned = pinned_all >= limit && pressure;
     if (over_pinned && dns_said_once_per(&g_cache_last_warn_ms, now, 60000)) {
-        syslog(LOG_WARNING, "[DB] the database zones that always stay in memory (%llu bytes: %llu of secondary and catalog zones, %llu of primary zones that are pinned, hidden or changed by an UPDATE) alone "
+        syslog(LOG_WARNING, "[DB] the database zones that always stay in memory (%llu bytes: %llu of secondary and catalog zones, %llu of primary zones that are pinned, hidden, changed by an UPDATE, held for the signer or not stored yet) alone "
                             "exceed memory-limit (%llu); every other zone is taken out of memory again soon after a query has brought it in",
                (unsigned long long)pinned_all, (unsigned long long)sec_all, (unsigned long long)(pinned_all - sec_all), (unsigned long long)limit);
     }
@@ -8578,6 +8593,106 @@ static void cat_coo_apply(const char *catalog, const pending_coo_t *add, size_t 
     }
 }
 
+/* The entry that a zone { } of a full configuration goes on with: the one the view has, if it is the view's own and nothing that is decided when an entry is made has changed (NULL: a new one is needed) */
+static zone_db_entry_t *static_entry_to_keep(const zone_config_t *z, zdir_elem_t *old_el) {
+    zone_db_entry_t *old = zdir_entry(old_el);
+    if (!old || !view_owns_elem(old_el)) return NULL;         /* (it was a zone shared from another view (zone { in-view }): this one is new) */
+    return old->kind == zone_kind_from_type(z->type) && !old->is_catalog_member && old->source != ZONE_SRC_DB ? old : NULL;
+}
+
+static zone_db_entry_t *static_entry_new(const server_config_t *cfg, const view_config_t *v, zone_config_t *z) {
+    zone_db_entry_t *entry = create_new_zone_entry(z->domain, v->name);
+    if (!entry) return NULL;
+    ixfr_history_set_depth(entry, ixfr_history_effective(cfg, z));
+    entry->kind = zone_kind_from_type(z->type);
+    entry->is_secondary = (entry->kind == ZONE_KIND_SECONDARY);
+    if (entry->is_secondary) zone_restore_pending_mark(entry);    /* 0.7: its stored copy is looked at before the first refresh (4.1) */
+    return entry;
+}
+
+/* The new zones of a configuration whose files are read before the rebuild takes the registry lock: a big file takes seconds, and the ingest thread and the attach of the zones that are not in memory wait for the
+ * lock.  In the order of the configuration; nobody else knows the entries.  The rebuild decides again with the lock held: what it has no use for is freed, what is missing it reads itself. */
+typedef struct {
+    zone_config_t *z;
+    const view_config_t *v;
+    zone_db_entry_t *entry;
+} new_zone_t;
+typedef struct {
+    new_zone_t *a;
+    size_t n, cap, next;
+} new_zones_t;
+
+#ifdef KARIDNS_UNIT_TEST
+void (*_Atomic snapshot_test_zone_read_hook)(const char *zone);       /* (a new zone's file is about to be read before the rebuild) */
+void (*_Atomic snapshot_test_zones_read_hook)(void);                  /* (they are read, the rebuild comes) */
+#endif
+
+static void new_zones_read(const server_config_t *cfg, new_zones_t *nz) {
+    zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
+    if (!snap) return;                                        /* (the start: nobody waits for the lock) */
+    for (view_config_t *v = cfg->views; v; v = v->next) {
+        const view_snapshot_t *vs = v->name ? snapshot_find_view(snap, v->name) : NULL;
+        for (zone_config_t *z = v->zones; z; z = z->next) {
+            if (!z->file || !z->domain) continue;
+            rcu_aux_read_lock();
+            const bool keep = vs && static_entry_to_keep(z, zdir_find_exact(vs, z->domain)) != NULL;
+            rcu_aux_read_unlock();
+            if (keep) continue;
+            if (nz->n == nz->cap) {
+                const size_t nc = nz->cap ? nz->cap * 2 : 16;
+                new_zone_t *na = realloc(nz->a, nc * sizeof(*na));
+                if (!na) goto listed;                         /* (no memory: the rebuild reads the rest) */
+                nz->a = na;
+                nz->cap = nc;
+            }
+            nz->a[nz->n++] = (new_zone_t){ z, v, NULL };
+        }
+    }
+listed:
+    release_zone_snapshot(snap);                              /* (not held while the files are read) */
+    for (size_t i = 0; i < nz->n; i++) {
+#ifdef KARIDNS_UNIT_TEST
+        void (*h)(const char *) = atomic_load_explicit(&snapshot_test_zone_read_hook, memory_order_acquire);
+        if (h) h(nz->a[i].z->domain);
+#endif
+        nz->a[i].entry = static_entry_new(cfg, nz->a[i].v, nz->a[i].z);
+        if (nz->a[i].entry) reload_master_zone(nz->a[i].entry, nz->a[i].z);
+    }
+#ifdef KARIDNS_UNIT_TEST
+    void (*hr)(void) = atomic_load_explicit(&snapshot_test_zones_read_hook, memory_order_acquire);
+    if (hr) hr();
+#endif
+}
+
+/* the rebuild is at this zone { } (it asks in the order of the configuration): its entry, if it was read and is needed */
+static zone_db_entry_t *new_zones_take(new_zones_t *nz, const zone_config_t *z, bool needed) {
+    if (!nz || nz->next >= nz->n || nz->a[nz->next].z != z) return NULL;
+    new_zone_t *const e = &nz->a[nz->next++];
+    zone_db_entry_t *const entry = needed ? e->entry : NULL;
+    if (entry) e->entry = NULL;
+    return entry;
+}
+
+static void new_zones_free(new_zones_t *nz) {
+    for (size_t i = 0; i < nz->n; i++) free_zone_db_entry(nz->a[i].entry);
+    free(nz->a);
+}
+
+/* Does the configuration in force have a zone of this name that the served snapshot does not know yet (the rebuild for it reads its files now, or it failed)?  A catalog member of the name is in no list of
+ * members any more then (catalog_process_membership()), but it is served until the zone is: the rebuild drops it. */
+static bool member_waits_for_zone_locked(const zone_db_snapshot_t *snap, const char *view, const char *name) {
+    bool waits = false;
+    rcu_aux_read_lock();
+    server_config_t *cfg = acquire_config_snapshot();
+    if (cfg && snap->built_cfg && (snap->built_cfg != cfg || snap->built_gen != cfg->generation))
+        waits = find_zone_config_in_view(cfg, view, name) != NULL || config_view_names_in_view(cfg, view, name);
+    release_config_snapshot(cfg);
+    rcu_aux_read_unlock();
+    return waits;
+}
+
+static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, const char *catalog_view_name, zone_db_entry_t *catalog_entry_to_update, const zone_config_t *catalog_cfg,
+                                            catalog_member_id_t *new_desired_members, int new_desired_count, new_zones_t *nz);
 zone_db_snapshot_t *rebuild_zone_db_snapshot(
     server_config_t *active_config,
     const char *catalog_view_name,
@@ -8585,6 +8700,11 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
     const zone_config_t *catalog_cfg,
     catalog_member_id_t *new_desired_members, int new_desired_count) 
 {
+    return rebuild_snapshot(active_config, catalog_view_name, catalog_entry_to_update, catalog_cfg, new_desired_members, new_desired_count, NULL);
+}
+
+static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, const char *catalog_view_name, zone_db_entry_t *catalog_entry_to_update, const zone_config_t *catalog_cfg,
+                                            catalog_member_id_t *new_desired_members, int new_desired_count, new_zones_t *nz) {
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
     zone_db_snapshot_t *old_snap = atomic_load_explicit(&g_zone_db_active, memory_order_acquire);
     zone_db_snapshot_t *new_snap = calloc(1, sizeof(zone_db_snapshot_t));
@@ -8777,17 +8897,16 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
             int64_t order = 0;
             unsigned n_kept = 0, n_new = 0;        /* (the debug 1 summary of the view below) */
             for (zone_config_t *z = v->zones; z; z = z->next) {
-                zone_db_entry_t *entry = NULL;
                 zdir_elem_t *old_el = (old_view && z->domain) ? zdir_find_exact(old_view, z->domain) : NULL;
-                zone_db_entry_t *old = zdir_entry(old_el);
-                if (old && !view_owns_elem(old_el)) old = NULL;   /* it was a zone shared from another view (zone { in-view }): this one is new */
+                zone_db_entry_t *old = old_el && view_owns_elem(old_el) ? zdir_entry(old_el) : NULL;
+                zone_db_entry_t *entry = static_entry_to_keep(z, old_el);
+                zone_db_entry_t *const read = new_zones_take(nz, z, !entry);
                 if (old) {
                     /* O-13: type が変わったゾーンと、静的ゾーンで上書きされたカタログ
                      * メンバーは再利用しない。is_secondary や EXPIRE、転送の状態は
                      * エントリ作成時に決まるので、新しいエントリを作る (旧エントリは
                      * 削除されたゾーンと同じく旧スナップショットとともに解放される)。*/
-                    if (old->kind == zone_kind_from_type(z->type) && !old->is_catalog_member && old->source != ZONE_SRC_DB) {
-                        entry = old;
+                    if (entry) {
                         n_kept++;
                         atomic_fetch_add_explicit(&entry->snapshot_refs, 1, memory_order_release);
                         /* B-3: ixfr-history may have changed; a lower depth drops the oldest diffs now */
@@ -8800,15 +8919,9 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
                 if (!entry) {
                     n_new++;
                     logev_post(LOGC_GENERAL, 1, NULL, 0, "[Core] zone '%s' in view '%s': %s, a new zone entry%s", z->domain ? z->domain : "", v->name ? v->name : "",
-                               old ? "its type changed or it replaces a catalog member" : "not in the zones before", z->file ? " (its file is read now)" : "");
-                    entry = create_new_zone_entry(z->domain, v->name);
-                    if (entry) {
-                        ixfr_history_set_depth(entry, ixfr_history_effective(active_config, z));
-                        entry->kind = zone_kind_from_type(z->type);
-                        entry->is_secondary = (entry->kind == ZONE_KIND_SECONDARY);
-                        if (entry->is_secondary) zone_restore_pending_mark(entry);    /* 0.7: its stored copy is looked at before the first refresh (4.1) */
-                    }
-                    if (entry && z->file) {
+                               old ? "its type changed or it replaces a catalog member" : "not in the zones before", read ? " (its file was read)" : z->file ? " (its file is read now)" : "");
+                    entry = read ? read : static_entry_new(active_config, v, z);
+                    if (entry && !read && z->file) {
                         reload_master_zone(entry, z);
                     }
                 }
@@ -9167,7 +9280,8 @@ zone_db_snapshot_t *rebuild_zone_db_snapshot(
                 const catalog_member_id_t *del = (j < removed_count) ? &removed_members[j] : &coo_evicted_members[j - removed_count];
                 zdir_elem_t *ex = zdir_lookup(cdir, del->domain);
                 zone_db_entry_t *en = zdir_entry(ex);
-                if (en && en->is_catalog_member && strcmp(zone_entry_catalog_uid(en), del->unique_id) == 0)
+                if (en && en->is_catalog_member && strcmp(zone_entry_catalog_uid(en), del->unique_id) == 0 &&
+                    !(j < removed_count && member_waits_for_zone_locked(old_snap, catalog_view_name, del->domain)))
                     plan_ok = dplan_push(&pl.rem, &pl.nrem, &pl.caprem, ex);
             }
             if (plan_ok && pl.nrem > 1) qsort(pl.rem, pl.nrem, sizeof(*pl.rem), cmp_ptr);
@@ -9328,8 +9442,14 @@ int rebuild_zone_db_from_config_ext(server_config_t *config, bool skip_unchanged
     if (failed && failed_sz > 0) failed[0] = '\0';
     /* 新しいエントリはスナップショットを作るときに読み込む。読み込めたものを下で 2 度読まない */
     uint64_t first_new_id = atomic_load_explicit(&g_zone_entry_id, memory_order_relaxed);
-    zone_db_snapshot_t *new_snap = rebuild_zone_db_snapshot(config, NULL, NULL, NULL, NULL, 0);
+    new_zones_t nz = { NULL, 0, 0, 0 };
+    new_zones_read(config, &nz);
+    zone_db_snapshot_t *new_snap = rebuild_snapshot(config, NULL, NULL, NULL, NULL, 0, &nz);
+    new_zones_free(&nz);
     if (!new_snap) {
+        pthread_mutex_lock(&g_zone_db_rebuild_lock);
+        g_dbreg_force_full = true;                            /* (a catalog member may have been kept for this configuration, member_waits_for_zone_locked(): the next rebuild makes the views, it does not copy them) */
+        pthread_mutex_unlock(&g_zone_db_rebuild_lock);
         syslog(LOG_ERR, "[Core] Failed to rebuild zone DB snapshot from config due to allocation failure. Reload aborted.");
         return -1;
     }

@@ -290,6 +290,11 @@ printf '$ORIGIN cat.example.\n$TTL 300\n@ SOA ns h 1 2 3 4 5\n@ NS ns.cat.exampl
 printf 'zone "cat.example" { type master; file "%s/catok.zone"; catalog-zone yes; };\n' "$TMP" > "$TMP/catok.conf"
 out=$("$KC" zones "$TMP/catok.conf" 2>&1); rc=$?
 check "catalog:valid-version" 0 "" "$out" "$rc"
+# two version records: the server does not process the zone, also when one of them says "2" (RFC 9432 5.1)
+cp "$TMP/catok.zone" "$TMP/cattwo.zone"; echo 'version TXT "1"' >> "$TMP/cattwo.zone"
+printf 'zone "cat.example" { type master; file "%s/cattwo.zone"; catalog-zone yes; };\n' "$TMP" > "$TMP/cattwo.conf"
+out=$("$KC" zones "$TMP/cattwo.conf" 2>&1); rc=$?
+check "catalog:two-versions" 1 "has 2 TXT records" "$out" "$rc"
 
 # ---- config lint ---------------------------------------------------------------------------------------
 conf_case prog_nopath   conf 1 "has type 'program' but no 'program' path specified" 'options { allow-program-zones yes; };

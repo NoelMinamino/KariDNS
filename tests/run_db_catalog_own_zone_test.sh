@@ -58,11 +58,11 @@ catalog() {   # catalog SERIAL MEMBER...
     printf '$ORIGIN cat.test.\n$TTL 300\n@ SOA ns1 host %s 3600 600 86400 60\n@ NS invalid.\nversion TXT "2"\n' "$s"
     for m in "$@"; do printf 'uid-%s.zones PTR %s.\n' "${m%%.*}" "$m"; done
 }
-for n in 1 2 3; do mkzone "m$n.test" 1 "192.0.2.4$n" > "$T/m$n.zone"; done
+for n in 1 2 3 9; do mkzone "m$n.test" 1 "192.0.2.4$n" > "$T/m$n.zone"; done      # (m9.test: in no catalog, for a SLAVE of the database)
 {
     echo "options { user \"nobody\"; pid-file \"none\"; listen-on { 127.0.0.1; }; port $PM; };"
     echo "control-channel { socket \"$T/p1.sock\"; secret \"$SECRET\"; };"
-    for n in 1 2 3; do echo "zone \"m$n.test\" { type primary; file \"$T/m$n.zone\"; allow-transfer { 127.0.0.1; }; };"; done
+    for n in 1 2 3 9; do echo "zone \"m$n.test\" { type primary; file \"$T/m$n.zone\"; allow-transfer { 127.0.0.1; }; };"; done
     echo "zone \"cat.test\" { type primary; file \"$T/cat.zone\"; allow-transfer { 127.0.0.1; }; also-notify { 127.0.0.1 port $PS; }; notify-retry-interval 1; };"
 } > "$T/p1.conf"
 for x in p1 s; do
@@ -194,6 +194,9 @@ EOC
     $KS reload > /dev/null 2>&1
     is "the database zone is back" d_ans www.m1.test 192.0.2.91
     is "a database zone in no catalog" d_ans www.plain.test 192.0.2.93
+    sq "INSERT INTO domains (name, master, type) VALUES ('m9.test', '127.0.0.1:$PM', 'SLAVE'); INSERT INTO karidns_domain_views (domain_id, view_name) SELECT id, 'd' FROM domains WHERE name = 'm9.test'"
+    $KS reload > /dev/null 2>&1
+    is "a SLAVE of the database in no catalog" d_ans www.m9.test 192.0.2.49
     stop_srv "$SRV"
     cp "$T/s.conf" "$T/s.conf.db"
     sed 's/^view "d" {/& database none;/' "$T/s.conf.db" > "$T/s.conf"
@@ -211,6 +214,7 @@ EOC
         $KS reconfig > /dev/null 2>&1
         is "the line goes by a reconfig after such a start: the database zone" d_ans www.m1.test 192.0.2.91
         is "... and the one in no catalog" d_ans www.plain.test 192.0.2.93
+        is "... and the SLAVE" d_ans www.m9.test 192.0.2.49
         kari_wait_log "$T/s.log" "\[DB\] batch [0-9]* complete" 20 $((B0 + 1)) || fail "no pass of the loader after the reconfig"
         sleep 2                     # (the cursor is written at the end of the pass)
     fi

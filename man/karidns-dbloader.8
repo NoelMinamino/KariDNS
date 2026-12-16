@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-13" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-16" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -327,6 +327,13 @@ together. It is a second KDB1 stream (see \fBdns_db_stream.h\fR) for the one
 thing that must not wait behind a batch: the Backend asks for one zone because a
 parked query waits for it.
 .IP \(bu 2
+\fB\fBCONFIG\fB.\fR The Backend sends every \fBCONFIG\fR on this stream too,
+before the first request and whenever it changes: a request is read with the
+\fBCONFIG\fR that stands before it, also while a load on the first stream goes
+on with an older one. When the views or their databases change, the loader drops
+the requests it has not begun, and the Backend makes the ones it still wants
+again, with the new view numbers, and throws away the answers to the old ones.
+.IP \(bu 2
 \fBRequests.\fR \fBFETCH_REQ\fR (request id, view, zone, priority 0 query / 1
 warm-up / 2 background, mode 0 the zone / 1 its summary; an optional range,
 which this loader refuses). A thread of the loader reads them into a queue of
@@ -610,21 +617,22 @@ one pass. A plain PowerDNS database without \fBkaridns_changes\fR has no change
 log to read and is not affected.
 .IP \(bu 2
 \fBA pass.\fR Without a usable cursor (first fill, the change log has a gap, the
-identity differs, the database file was replaced, \fBkarictl reload \-force\fR)
-the loader takes the cursor of the log, sends \fBMANIFEST_BEGIN\fR (an estimate
-of the count, the cursor, the identity), pages of at most 2,048 entries and
-about 900 KiB (\fBMANIFEST\fR: id, name, kind, stamp; a page of the database
-with long names is more than one message), \fBMANIFEST_END\fR (the counts,
-\fBcomplete = 1\fR), and then drains from the cursor it took before the pass, so
-that what changed during the pass arrives as \fBCHANGES\fR. A page is one short
-statement (keyset paging by \fBdomains.id\fR: no statement or snapshot is held
-between pages, the WAL of SQLite3 can be checkpointed); a database error ends
-the pass with \fBcomplete = 0\fR (the Backend must not sweep). Zones the loader
-cannot send (a type it does not load, a name that is not a domain name) are not
-listed and are counted in \fBn_skipped\fR. The loader does not decide what is
-deleted: the Backend sweeps the zones of the source that the pass did not list,
-and applies its mass-delete guard (20 percent and more than 1,000 zones) to the
-counts.
+identity differs, the database file was replaced, \fBkarictl reload \-force\fR,
+or the zone store could not record a batch of \fBkarictl reload \-force\fR or
+one that let zones go that had waited for the signer) the loader takes the
+cursor of the log, sends \fBMANIFEST_BEGIN\fR (an estimate of the count, the
+cursor, the identity), pages of at most 2,048 entries and about 900 KiB
+(\fBMANIFEST\fR: id, name, kind, stamp; a page of the database with long names
+is more than one message), \fBMANIFEST_END\fR (the counts, \fBcomplete = 1\fR),
+and then drains from the cursor it took before the pass, so that what changed
+during the pass arrives as \fBCHANGES\fR. A page is one short statement (keyset
+paging by \fBdomains.id\fR: no statement or snapshot is held between pages, the
+WAL of SQLite3 can be checkpointed); a database error ends the pass with
+\fBcomplete = 0\fR (the Backend must not sweep). Zones the loader cannot send (a
+type it does not load, a name that is not a domain name) are not listed and are
+counted in \fBn_skipped\fR. The loader does not decide what is deleted: the
+Backend sweeps the zones of the source that the pass did not list, and applies
+its mass-delete guard (20 percent and more than 1,000 zones) to the counts.
 .IP \(bu 2
 \fBA cell that is no value\fR (SQLite3: a text or a real number in an integer
 column, a NUL byte in a text, a \fBdomains.name\fR that is a blob, which no
@@ -756,30 +764,30 @@ Backend says so with a \fBZONE_RESULT\fR that carries the \fBsource_id\fR (tag
 5), which takes the zone off the loader's list. The zone goes on that list
 (\fBdbstatus\fR shows how many wait) and goes out without the flag with a reload
 of that zone, a reload of everything, or when it is not the signer's any more. A
-loader that connects (a restart of the loader or of the server) releases every
-held record: the scan of the store asks for its body, so the version is read as
-it is, as the full comparison of a start does without the store. A manifest pass
-of the first load after a start, or of an auto batch (a change-log gap, a
-replaced database file), does not know which zones changed: its entries carry
-\fBhold\fR for the zones the signer's state (\fBkaridns_signer_state\fR) says
-still wait, the same rule as at a start, so a zone the signer is working on
-keeps its signed version. The state is read once before the pass, so the entry
-of every other zone that has a \fBkaridns_zone_state\fR row, or is on the list
-of the waiting zones, is put off until its page is read, and the state of those
-zones is read again in a new snapshot (\fBsigner_state_in\fR, which sees the
-version the page read or a newer one, however old the writer's transaction is):
-such an entry carries \fBhold\fR when the zone is the signer's and waits now; or
-when it is on the list and has the metadata (an auto batch, whose drain holds
-every change of a signer zone the same way), or has the metadata and no state
-row (a start, a diff that keeps the holds: the metadata rule held a zone the
-signer never signed). The drain of a start and of such a diff puts its entries
-off the same way. A diff of every zone that only stands for one-zone reload
-requests that overflowed (more than 64 at once, or a gap in
-\fBkaridns_reload_requests\fR) keeps the holds the same way; a request of every
-zone (\fBkarictl reload\fR, a NULL zone) releases them. A body of the fetch
-stream is the version in the database when it is read, which can be newer than
-the one the Backend asked for: when the zone waits for the signer in the
-snapshot the body is read in, \fBZONE_BEGIN\fR carries the flag
+restart of the loader or of the server does not release what is held: the first
+batch names the zones that still wait by the signer's state in the database, and
+only the holds that it does not name are let go (0.7; \fBkaridns.conf(5)\fR,
+"Across a restart"). A manifest pass of the first load after a start, or of an
+auto batch (a change-log gap, a replaced database file), does not know which
+zones changed: its entries carry \fBhold\fR for the zones the signer's state
+(\fBkaridns_signer_state\fR) says still wait, the same rule as at a start, so a
+zone the signer is working on keeps its signed version. The state is read once
+before the pass, so the entry of every other zone that has a
+\fBkaridns_zone_state\fR row, or is on the list of the waiting zones, is put off
+until its page is read, and the state of those zones is read again in a new
+snapshot (\fBsigner_state_in\fR, which sees the version the page read or a newer
+one, however old the writer's transaction is): such an entry carries \fBhold\fR
+when the zone is the signer's and waits now; or when it is on the list and has
+the metadata (an auto batch, whose drain holds every change of a signer zone the
+same way), or has the metadata and no state row (a start, a diff that keeps the
+holds: the metadata rule held a zone the signer never signed). The drain of a
+start and of such a diff puts its entries off the same way. A diff of every zone
+that only stands for one-zone reload requests that overflowed (more than 64 at
+once, or a gap in \fBkaridns_reload_requests\fR) keeps the holds the same way; a
+request of every zone (\fBkarictl reload\fR, a NULL zone) releases them. A body
+of the fetch stream is the version in the database when it is read, which can be
+newer than the one the Backend asked for: when the zone waits for the signer in
+the snapshot the body is read in, \fBZONE_BEGIN\fR carries the flag
 \fBKDB_ZF_SIGNER_WAIT\fR (0x20), and the Backend does not let that body replace
 a signed version it has (it holds the record instead, as for an upsert with
 \fBhold\fR, and a reload request of the zone answers "held for the signer"); a

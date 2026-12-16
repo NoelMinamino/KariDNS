@@ -4,7 +4,8 @@
 //   1  preconditions (A-5), when the request has `expect`: a dry run of the expected RRsets; one that shows a difference is not as expected -> 409
 //   2  the check run: karidns-zone apply --dry-run as the check role (a trusted session that sees the whole zone) -> the generation and the diff
 //   3  the permission check on the diff (perm.js chooseGrant): one grant must allow every RRset, old and new records, and max_rr (A-24)
-//   4  the commit run: karidns-zone apply as the API's role (row level security checks every row again), --expect-generation, the principal, the change set
+//   4  the state of the zone again (signed elsewhere, kept by the signer, tagged RRsets): what it is now, or the commit run sees another generation than the check run
+//      the commit run: karidns-zone apply as the API's role (row level security checks every row again), --expect-generation, the principal, the change set
 //   5  exit status 3 ("the zone changed") -> again from 1, three times at most, with a small random pause; the permission check runs again on the new diff
 //   6  the reload (explicit by default, A-6; never for a zone the signer keeps signed, S-5)
 // One change set per zone at a time in this process (app.locks); the tools run in the pool (app.pool).
@@ -21,6 +22,20 @@ import * as S from './store.js';
 
 const MAX_ATTEMPTS = 3;
 const NOT_A_BUG = /^(zone\.|db\.import\.(rows|serial|checks|strict|verify)$|db\.apply\.changes$)/;
+
+export async function loadFacts(ctx, ds, zone) {
+  const facts = await ctx.db((tx) => S.zoneFacts(tx, ds.schema, zone));
+  if (!facts) throw notFound('no such zone');
+  return facts;
+}
+
+// A zone whose records the API edits: a primary zone, not signed elsewhere (A-26).  A zone the signer keeps signed is fine: its data are edited, the signer signs.
+export function editable(facts) {
+  if (!['NATIVE', 'MASTER'].includes(String(facts.kind).toUpperCase())) throw conflict(`the zone is a ${facts.kind} zone: its records are not edited here`, 'zone-not-editable');
+  if (facts.presigned && !facts.signer) {
+    throw conflict('the zone is signed elsewhere (PRESIGNED, not kept by karidns-signer): a change would publish records without valid signatures; sign it elsewhere and import it with karidns-zone', 'presigned-zone');
+  }
+}
 
 // -> { code, doc }: one run of karidns-zone apply.  A tool that did not run, ran too long or wrote too much is a 500 (logged); the JSON document is parsed here.
 async function runApply(ctx, argv, input, timeoutMs) {
@@ -83,14 +98,16 @@ function failure(ctx, target, run, maps) {
   return new ApiError(500, 'internal');
 }
 
-// the permission error of a refused change, with the pointer into the request when the RRset came from it
-function denial(d, entries, pointers) {
+// the permission error of a refused change, with the pointer into the request when the RRset came from it.  shown: what the principal is told of the text (the diff of a
+// check run is of the whole zone, so an entry could be outside the part of a subdomain master; the RRsets of the request itself it knows)
+function denial(d, entries, pointers, shown = (text) => text) {
   const e = entries[d.index] ?? { name: '?', type: '?' };
   const what = `${e.type} ${absolute(e.name)}`;
   let text;
   if (d.reason === 'max-rr') text = `this change would leave ${d.count} records in the scope of the grant, which allows ${d.limit} (max_rr)`;
   else if (d.reason === 'rrset') text = `none of your grants allows ${what} as the change sets it`;
   else text = `${what}: every RRset of the change set is allowed by one of your grants or another, but no single grant allows them all (one grant must allow the whole change set)`;
+  text = shown(text);
   const err = { code: d.reason === 'max-rr' ? 'max-rr' : 'not-permitted', severity: 'error', text };
   const pointer = pointers?.[d.index];
   if (pointer) err.pointer = pointer;
@@ -151,7 +168,7 @@ export async function reloadState(ctx, { ds, zone, facts, want, views = [], dele
 }
 
 // -> the response of a change set.  spec:
-//   ds, zone (canonical), facts (zoneFacts; null for a new zone), grants via ctx.auth
+//   ds, zone (canonical), facts (zoneFacts, read again under the lock of the zone; null for a new zone), grants via ctx.auth
 //   create, zoneType            a new zone (the rr lines are the whole zone)
 //   kind                        the version row: edit, import, template, rollback (create is chosen by `create`)
 //   rrsets, label, maps         the parsed RRsets of the request and where they come from; maps = renderChangeFile(): the change file (text)
@@ -194,7 +211,14 @@ export async function runChange(ctx, spec) {
         : `${hits[0].type} ${absolute(hits[0].name)} carries location / ECS tags or tinydns attributes, which the API does not edit: use karidns-zone`, 'tagged-rrset');
     }
   };
-  if (!spec.build) await tagged(spec.rrsets);
+
+  // the facts of the zone as they are now, for a change of its records
+  const look = async () => {
+    const facts = await loadFacts(ctx, spec.ds, spec.zone);
+    if (facts.id !== spec.facts.id) throw conflict('the zone was deleted and made again while this request waited; nothing was written, try again', 'changed');
+    editable(facts);
+    return facts;
+  };
 
   const release = await app.locks.acquire(`${spec.ds.name}/${spec.zone}`);
   try {
@@ -202,11 +226,24 @@ export async function runChange(ctx, spec) {
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       if (attempt > 1) await app.sleep(Math.floor(40 + app.random() * 120 * attempt));
       let cur = spec;
+      if (!spec.create) {
+        // (the caller read the facts before the wait for the lock: the zone may have been given to the signer, signed elsewhere, deleted or made again meanwhile)
+        cur = { ...spec, facts: await look() };
+      }
+      // (the head that a preview answers has to be the one of the history that the build read: it is read before and after, and when a writer of another process made a version in
+      // between, the round is made again)
+      let before;
       if (spec.build) {
+        if (spec.guardVersion && spec.dryRun) before = (await readState()).head;
         const b = await spec.build();
-        if (b.none) return { committed: false, changed: false, change_set: changeSet, diff: [], messages: [], reload: 'not requested', ...(spec.dryRun ? { dry_run: true, allowed: true, ...(spec.guardVersion ? { head_version: (await readState()).head } : {}) } : {}) };
+        if (b.none) {
+          if (before !== undefined && (await readState()).head !== before) continue;
+          return { committed: false, changed: false, change_set: changeSet, diff: [], messages: [], reload: 'not requested', ...(spec.dryRun ? { dry_run: true, allowed: true, ...(spec.guardVersion ? { head_version: before } : {}) } : {}) };
+        }
         await tagged(b.rrsets);
-        cur = { ...spec, ...b };
+        cur = { ...cur, ...b };
+      } else {
+        await tagged(spec.rrsets);
       }
       // (after the build: a version made while the history was read is not in what the build folded, and is seen here as a head that is not the expected one)
       // (the generation is read with the head: a writer of another process that commits between this read and the check run is seen by the check run as another
@@ -217,8 +254,9 @@ export async function runChange(ctx, spec) {
         if (spec.expectVersion !== undefined && head !== spec.expectVersion) {
           throw conflict(`a version was made since the preview (the newest is ${head}, the request expected ${spec.expectVersion}): nothing was written, preview again`, 'version-changed');
         }
+        if (before !== undefined && head !== before) continue;
       }
-      const r = await once(ctx, cur, { changeSet, input: cur.zoneText ?? cur.maps.text, isText, maps: isText ? null : cur.maps, argSpec, s, auth, head, gen });
+      const r = await once(ctx, cur, { changeSet, input: cur.zoneText ?? cur.maps.text, isText, maps: isText ? null : cur.maps, argSpec, s, auth, head, gen, look, tagged });
       if (!r.retry) return r.value;
     }
   } finally {
@@ -271,7 +309,7 @@ async function once(ctx, spec, c) {
   if (picked.denied) {
     const indexOf = entryIndexer(c.isText ? [] : spec.rrsets);
     const ptrs = ap.diff.map((e) => entryPointer(indexOf, e, spec.label));
-    verdict = denial(picked.denied, entries, ptrs);
+    verdict = denial(picked.denied, entries, ptrs, partOnly(ctx, spec) ? (text) => hideNames(ctx, spec, text) : undefined);
   }
   if (spec.dryRun) {
     const extra = conflicts ? { conflicts } : {};
@@ -282,8 +320,14 @@ async function once(ctx, spec, c) {
   if (!spec.create && ap.diff.length === 0) {
     return { value: { committed: false, changed: false, change_set: c.changeSet, ...summary(ctx, spec, ap), diff: [], messages, reload: 'not requested' } };
   }
-  // 4. the commit run
-  const reload = spec.want && !(spec.facts?.signer);
+  // 4. the commit run.  The lock holds only this process: another one may have given the zone to the signer, or tagged an RRset, after the facts were read and before the check
+  // run, whose generation has that change then.  So they are read once more: what changes after the check run ends the commit run with exit status 3.
+  let { facts } = spec;
+  if (!spec.create) {
+    facts = await c.look();
+    await c.tagged(spec.rrsets);
+  }
+  const reload = spec.want && !(facts?.signer);
   const cm = await runApply(ctx, commitArgv(s, spec.ds, {
     zone: spec.zone, text: c.isText, deleteOthers: spec.deleteOthers, create: spec.create, zoneType: spec.zoneType, generation: ap.generation, principal: ctx.auth.principal,
     changeSet: c.changeSet, kind: spec.kind, rollbackOf: spec.rollbackOf, comment: spec.comment, reload,
@@ -292,7 +336,7 @@ async function once(ctx, spec, c) {
   if (cm.code !== 0 || !cm.doc?.apply) throw failure(ctx, spec, cm, c.maps);
   const done = cm.doc.apply;
   const views = !spec.create && app.backend.dialect === 'sqlite' && spec.want ? await ctx.db((tx) => S.zoneViews(tx, spec.ds.schema, spec.facts.id)) : [];
-  const state = await reloadState(ctx, { ds: spec.ds, zone: spec.zone, facts: spec.facts, want: spec.want, views });
+  const state = await reloadState(ctx, { ds: spec.ds, zone: spec.zone, facts, want: spec.want, views });
   return { value: { committed: true, changed: true, change_set: c.changeSet, ...summary(ctx, spec, done), diff: showDiff(done.diff), messages: messagesTo(ctx, spec, cm.doc.messages, c.maps), reload: state } };
 }
 

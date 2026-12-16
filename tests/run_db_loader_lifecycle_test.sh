@@ -153,7 +153,7 @@ echo "== fake loaders"
 [ -x ./fake_dbloader ] && cp ./fake_dbloader "$T/fake_dbloader" || echo "SKIP part 2: ./fake_dbloader is not built (make fake_dbloader)"
 if [ -x "$T/fake_dbloader" ]; then
     chown 0:0 "$T/fake_dbloader"; chmod 755 "$T/fake_dbloader"
-    for mode in bad-magic bad-order bad-view silent hello-no-image hello-version; do
+    for mode in bad-magic bad-order bad-view silent hello-no-image hello-version hello-proto; do
         # the fake takes its mode as an argument: a wrapper script (root-owned) execs it with the fixed -s 3
         printf '#!/bin/sh\nexec "%s/fake_dbloader" -s 3 %s\n' "$T" "$mode" > "$T/fake_$mode"
         chown 0:0 "$T/fake_$mode"; chmod 755 "$T/fake_$mode"

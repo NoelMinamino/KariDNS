@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-14" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-16" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -2740,19 +2740,19 @@ another name (names compare without case) or another class, the same question
 twice, a question cut short (QDCOUNT larger than the questions present), the
 class NONE or ANY in a NOTIFY or UPDATE. Several types of one name and class are
 a good section: a QUERY with the questions \fBwww.example.test A\fR and
-\fBwww.example.test AAAA\fR is a FORMERR (RFC 9619) that echoes both. A QUERY
-with more than 64 questions is a FORMERR that echoes none: the questions are not
-read (BIND reads them all). A message whose opcode is not QUERY, NOTIFY or
-UPDATE echoes no question; an UPDATE echoes the zone names it read before the
-bad one (BIND clears the message from the prerequisite section). A first
-question whose name is compressed is never echoed (RFC 1035 \[u00A7]4.1.4). A
-FORMERR for an option carries the OPT record (RFC 6891 \[u00A7]7); one for an
-unusable OPT does not. A QUERY with no question (QDCOUNT 0) is answered NOERROR
-only when it carries a COOKIE option (a cookie-only query, RFC 7873 \[u00A7]5.4:
-the client cookie and a new server cookie come back); without one it is a
-FORMERR with no question, with the OPT when the request had one, and EDE 0 (BIND
-9.20 \fBns__client_request()\fR; RFC 9619 allows QDCOUNT 0 but gives it no
-meaning outside the cookie exchange).
+\fBwww.example.test AAAA\fR is a FORMERR (RFC 9619) that echoes both. A message
+of any opcode with more than 64 questions is a FORMERR that echoes none: the
+questions are not read (BIND reads them all). A message whose opcode is not
+QUERY, NOTIFY or UPDATE echoes no question; an UPDATE echoes the zone names it
+read before the bad one (BIND clears the message from the prerequisite
+section). A first question whose name is compressed is never echoed (RFC 1035
+\[u00A7]4.1.4). A FORMERR for an option carries the OPT record (RFC 6891
+\[u00A7]7); one for an unusable OPT does not. A QUERY with no question (QDCOUNT
+0) is answered NOERROR only when it carries a COOKIE option (a cookie-only
+query, RFC 7873 \[u00A7]5.4: the client cookie and a new server cookie come
+back); without one it is a FORMERR with no question, with the OPT when the
+request had one, and EDE 0 (BIND 9.20 \fBns__client_request()\fR; RFC 9619
+allows QDCOUNT 0 but gives it no meaning outside the cookie exchange).
 .PP
 \fBA question section that is not good\fR (the cases above, for any opcode) is
 answered FORMERR before anything else is looked at, as BIND's parse of the
@@ -4644,7 +4644,11 @@ out of memory when its change came has no signed version here: the next query
 reads it as it is, and that is said (the WARNING, the counter). A plain
 \fBkaridns\-zone import\fR into such a zone replaces the data and keeps its
 DNSSEC records and the signer's metadata (\fBkaridns\-zone(8)\fR); the loader
-then holds the new data back until the signer has signed it.
+then holds the new data back until the signer has signed it. When a view gets
+another database by a \fBreconfig\fR and that database says that a zone waits
+for the signer, the zone is served from the database before until the signer has
+signed it there. Without a signer on the new database that does not end by
+itself: \fBkarictl reload\fR reads the zones as they are.
 .IP \(bu 2
 PostgreSQL does not poll: see "PostgreSQL" below (\fBLISTEN\fR);
 \fBpoll\-interval\fR is then only the interval of a liveness check and of the
@@ -6604,15 +6608,16 @@ alone may exceed the limit: a warning is logged and every other zone is taken
 out). \fBWhat else always stays in memory:\fR the secondary zones and catalog
 zones of the database (\fBSLAVE\fR, \fBCONSUMER\fR: a transfer brings their
 data, no query does), a zone that a dynamic UPDATE or \fBkarictl rollback\fR
-changed, and a zone that a zone of \fBkaridns.conf\fR hides while it is in
-memory. They count against the limit with their IXFR differences, at once when a
-transfer makes them bigger. When they hold more than 90% of the limit, the line
-above which no zone is read for a query (the 110% below) moves up with them, so
-that the other zones go on being read, one after the other, and leave memory
-soon after; the server then uses more memory than \fBmemory\-limit\fR, and the
-warning (once a minute) says how much the secondary and catalog zones hold and
-how much the pinned, hidden and changed ones: raise \fBmemory\-limit\fR above
-their sum.
+changed, a zone that a zone of \fBkaridns.conf\fR hides while it is in memory, a
+version held for \fBkaridns\-signer\fR (\fBsigner\-wait\fR), and a version that
+the zone store could not write (no room, an I/O error), until it is
+written. They count against the limit with their IXFR differences, at once when
+a transfer makes them bigger. When they hold more than 90% of the limit, the
+line above which no zone is read for a query (the 110% below) moves up with
+them, so that the other zones go on being read, one after the other, and leave
+memory soon after; the server then uses more memory than \fBmemory\-limit\fR,
+and the warning (once a minute) says how much the secondary and catalog zones
+hold and how much the others: raise \fBmemory\-limit\fR above their sum.
 .IP \(bu 2
 \fBAdmission.\fR A zone that is read because a query waits for it is kept only
 if it is asked for at least as often as the zones the last round took out;
@@ -7872,9 +7877,12 @@ stamp or tag (\fB$LOCATION\fR, \fB$ECS\-SUBNET\fR, tinydns): a CNAME, DNAME, SOA
 or WKS of an update replaces the record that every client sees and leaves the
 records for some clients as they are; when every record of the RRset is for some
 clients, a CNAME, DNAME or WKS is added beside them, and a SOA replaces one of
-them. An update that changes nothing (only prerequisites, or only ignored or
-already present records) answers NOERROR without changing the serial or sending
-NOTIFY.
+them. Deleting an RRset, or everything at a name, likewise removes only the
+records that every client sees. The records for some clients do not count in a
+prerequisite that gives the records of an RRset, nor as the last NS record of
+the zone, which is never deleted. An update that changes nothing (only
+prerequisites, or only ignored or already present records) answers NOERROR
+without changing the serial or sending NOTIFY.
 .TP 8
 \fBcatalog\-zone yes;\fR
 \fIApplies to:\fR master, slave

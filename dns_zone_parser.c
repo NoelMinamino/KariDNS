@@ -227,7 +227,7 @@ static char *expand_domain_name_raw(char *name, const char *origin,
       return (char *)origin;
     char *fqdn = (char *)arena_alloc(arena, o_len + 2);
     if (!fqdn)
-      return (char *)origin;
+      return NULL;
     memcpy(fqdn, origin, o_len);
     fqdn[o_len] = '.';
     fqdn[o_len + 1] = '\0';
@@ -236,7 +236,7 @@ static char *expand_domain_name_raw(char *name, const char *origin,
   if (!origin || strcmp(origin, ".") == 0 || origin[0] == '\0') {
     char *fqdn = (char *)arena_alloc(arena, n_len + 2);
     if (!fqdn)
-      return name;
+      return NULL;
     memcpy(fqdn, name, n_len);
     fqdn[n_len] = '.';
     fqdn[n_len + 1] = '\0';
@@ -256,7 +256,7 @@ static char *expand_domain_name_raw(char *name, const char *origin,
   size_t total_len = n_len + 1 + o_len + (origin_has_dot ? 0 : 1);
   char *fqdn = (char *)arena_alloc(arena, total_len + 1);
   if (!fqdn)
-    return name;
+    return NULL;
   memcpy(fqdn, name, n_len);
   fqdn[n_len] = '.';
   memcpy(fqdn + n_len + 1, origin, o_len);
@@ -269,7 +269,8 @@ static char *expand_domain_name_raw(char *name, const char *origin,
 /* origin を補った名前を、クエリ名・転送で受けた名前と同じ正規形 (dns_wire.h) にする (R-29)。
  * RFC 1035 §5.1: \X と \DDD はそのオクテットを表す。"sp\032ace" と "c\(p" はそれぞれ
  * "sp\032ace"、"c(p" に、"\065bc" は "Abc" になる。正規化できない名前 (不正なエスケープ、
- * 空ラベル、長すぎる名前) はそのまま返し、validate_domain_name_length() がエラーにする。 */
+ * 空ラベル、長すぎる名前) はそのまま返し、validate_domain_name_length() がエラーにする。
+ * NULL: out of memory.  The caller fails the load: a relative name is never used as it is written. */
 static char *expand_domain_name(char *name, const char *origin, zone_arena_t *arena) {
   char *fqdn = expand_domain_name_raw(name, origin, arena);
   if (!fqdn || strcmp(fqdn, "@") == 0) return fqdn;
@@ -277,7 +278,7 @@ static char *expand_domain_name(char *name, const char *origin, zone_arena_t *ar
   size_t n = dns_name_normalize(fqdn, norm, sizeof(norm));
   if (n == (size_t)-1 || strcmp(norm, fqdn) == 0) return fqdn;
   char *copy = (char *)arena_alloc(arena, n + 1);
-  if (!copy) return fqdn;
+  if (!copy) return NULL;
   memcpy(copy, norm, n + 1);
   return copy;
 }
@@ -730,6 +731,10 @@ static int process_include(char **fields, int field_idx, zone_arena_t *arena,
     char *child_origin = *st->origin_io;
     if (field_idx > 2) {
         child_origin = expand_domain_name(fields[2], *st->origin_io, arena);
+        if (!child_origin) {
+            if (ctx->err_out) ctx->err_out->error_message = "Out of memory";
+            return -1;
+        }
         if (!validate_domain_name_length(child_origin, ctx->err_out, fields[2], cur_buf))
             return -1;
     }
@@ -1960,6 +1965,10 @@ PROCESS_RECORD:
     {
       /* RFC 1035 §5.1: 相対名の $ORIGIN は現在の origin を補って絶対名にする (R-22 d) */
       char *new_origin = expand_domain_name(fields[1], *origin_io, arena);
+      if (!new_origin) {
+        if (ctx && ctx->err_out) ctx->err_out->error_message = "Out of memory";
+        return -1;
+      }
       if (!validate_domain_name_length(new_origin, ctx ? ctx->err_out : NULL, fields[1], buf)) {
         return -1;
       }
@@ -2024,6 +2033,10 @@ PROCESS_RECORD:
         *ecs_tag_io = NULL;
       } else {
         *ecs_tag_io = arena_strdup(arena, fields[1]);
+        if (!*ecs_tag_io) {   /* (NULL is "for every client": the records below would lose their tag) */
+          if (ctx && ctx->err_out) ctx->err_out->error_message = "Out of memory";
+          return -1;
+        }
       }
     } else {
       *ecs_tag_io = NULL; /* タグ省略時はnone扱い */
@@ -2038,6 +2051,10 @@ PROCESS_RECORD:
         *loc_tag_io = NULL;
       } else {
         *loc_tag_io = arena_strdup(arena, fields[1]);
+        if (!*loc_tag_io) {
+          if (ctx && ctx->err_out) ctx->err_out->error_message = "Out of memory";
+          return -1;
+        }
       }
     } else {
       *loc_tag_io = NULL; /* タグ省略時はnone扱い */

@@ -132,11 +132,17 @@ typedef struct {
     kdb_framer_t fr;
     uint8_t body[KDB_MAX_BODY];
     uint8_t buf[65536];
+    bool skip_cfg;                              /* the fetch stream: ch_next() passes the CONFIGs, which come before the requests */
 } ch_t;
 
 static void ch_init(ch_t *c, int fd, kdb_dir_t dir) {
     c->fd = fd;
+    c->skip_cfg = false;
     kdb_framer_init(&c->fr, dir, c->body, sizeof(c->body));
+}
+static void ch_init_fetch(ch_t *c, int fd, kdb_dir_t dir) {
+    ch_init(c, fd, dir);
+    c->skip_cfg = true;
 }
 
 /* How long an answer that has to come is waited for.  The ingest thread answers a batch after the store made it durable, so the wait is as long as the disk is: measured on a disk that 4 writers
@@ -149,6 +155,7 @@ static bool ch_next(ch_t *c, kdb_msg_t *m, int ms) {
         if (rc == KDB_OK) {
             char why[KDB_REASON_LEN];
             if (kdb_decode(&fr, KDB_VIEWS_ANY, m, why, sizeof(why)) != KDB_OK) return false;
+            if (m->type == KDB_T_CONFIG && c->skip_cfg) continue;
             return true;
         }
         if (rc != KDB_MORE) return false;
@@ -1018,13 +1025,13 @@ static int run_mode(const char *mode) {
     }
     static ch_t mainc, fetchc;
     ch_init(&mainc, a[0], KDB_FROM_BACKEND);
-    ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
+    ch_init_fetch(&fetchc, f[0], KDB_FROM_BACKEND);
     kdb_enc_t e;
     kdb_enc_init(&e);
     kdb_msg_t m;
     park_key_t k;
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE | KDB_FEAT_BATCH_STATUS); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);       /* (round 3: BATCH_RESULT tag 7, the retry of a kept version) */
+    kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE | KDB_FEAT_BATCH_STATUS); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);       /* (round 3: BATCH_RESULT tag 7, the retry of a kept version) */
     kdb_enc_end(&e);
     ch_send(a[0], &e);
     CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG);
@@ -4482,7 +4489,7 @@ static int run_proto(int phase, const char *dir) {
     CHECK(db_ingest_start(a[1], cs[1], f[1]));
     static ch_t mainc, fetchc;
     ch_init(&mainc, a[0], KDB_FROM_BACKEND);
-    ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
+    ch_init_fetch(&fetchc, f[0], KDB_FROM_BACKEND);
     kdb_enc_t e;
     kdb_enc_init(&e);
     kdb_msg_t m;
@@ -4493,7 +4500,7 @@ static int run_proto(int phase, const char *dir) {
     for (int i = 0; i < PN + 16; i++) g_pserial[i] = 1;
 
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (phase > 0 ? (phase == 1 ? (KDB_FEAT_STORE | KDB_FEAT_LOOKUP) : KDB_FEAT_STORE) : 0) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (phase > 0 ? (phase == 1 ? (KDB_FEAT_STORE | KDB_FEAT_LOOKUP) : KDB_FEAT_STORE) : 0) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&e);
     ch_send(a[0], &e);
     CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG);
@@ -5502,7 +5509,7 @@ static int run_fixes(const char *dir) {
     CHECK(db_ingest_start(a[1], cs[1], f[1]));
     static ch_t mainc, fetchc;
     ch_init(&mainc, a[0], KDB_FROM_BACKEND);
-    ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
+    ch_init_fetch(&fetchc, f[0], KDB_FROM_BACKEND);
     kdb_enc_t e;
     kdb_enc_init(&e);
     kdb_msg_t m;
@@ -5511,7 +5518,7 @@ static int run_fixes(const char *dir) {
     g_query_bg_attach = no_bg_fetch;
     for (int i = 0; i < PN + 16; i++) g_pserial[i] = 1;
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_STORE | KDB_FEAT_BATCH_STATUS | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_STORE | KDB_FEAT_BATCH_STATUS | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&e);
     ch_send(a[0], &e);
     CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG && m.u.config.store_proto);
@@ -6036,7 +6043,7 @@ static int run_stamp_race(const char *dir) {
     CHECK(db_ingest_start(a[1], cs[1], f[1]));
     static ch_t mainc, fetchc;
     ch_init(&mainc, a[0], KDB_FROM_BACKEND);
-    ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
+    ch_init_fetch(&fetchc, f[0], KDB_FROM_BACKEND);
     kdb_enc_t e;
     kdb_enc_init(&e);
     kdb_msg_t m;
@@ -6044,7 +6051,7 @@ static int run_stamp_race(const char *dir) {
     g_query_bg_fetch = no_bg_fetch;
     g_query_bg_attach = no_bg_fetch;
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&e);
     ch_send(a[0], &e);
     CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG && m.u.config.store_proto);
@@ -6446,7 +6453,7 @@ static int run_signer_hold(const char *dir) {
     CHECK(db_ingest_start(a[1], cs[1], f[1]));
     static ch_t mainc, fetchc;
     ch_init(&mainc, a[0], KDB_FROM_BACKEND);
-    ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
+    ch_init_fetch(&fetchc, f[0], KDB_FROM_BACKEND);
     kdb_enc_t e;
     kdb_enc_init(&e);
     kdb_msg_t m;
@@ -6454,7 +6461,7 @@ static int run_signer_hold(const char *dir) {
     g_query_bg_fetch = no_bg_fetch;
     g_query_bg_attach = no_bg_fetch;
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&e);
     ch_send(a[0], &e);
     CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG && m.u.config.store_proto);
@@ -6782,7 +6789,7 @@ static int run_signer_presign(const char *dir) {
     CHECK(db_ingest_start(a[1], cs[1], f[1]));
     static ch_t mainc, fetchc;
     ch_init(&mainc, a[0], KDB_FROM_BACKEND);
-    ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
+    ch_init_fetch(&fetchc, f[0], KDB_FROM_BACKEND);
     kdb_enc_t e;
     kdb_enc_init(&e);
     kdb_msg_t m;
@@ -6790,7 +6797,7 @@ static int run_signer_presign(const char *dir) {
     g_query_bg_fetch = no_bg_fetch;
     g_query_bg_attach = no_bg_fetch;
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&e);
     ch_send(a[0], &e);
     CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG && m.u.config.store_proto);
@@ -6965,12 +6972,12 @@ static int run_settings(int phase, const char *dir) {
     CHECK(db_ingest_start(a[1], cs[1], f[1]));
     static ch_t mainc, fetchc;
     ch_init(&mainc, a[0], KDB_FROM_BACKEND);
-    ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
+    ch_init_fetch(&fetchc, f[0], KDB_FROM_BACKEND);
     kdb_enc_t e;
     kdb_enc_init(&e);
     kdb_msg_t m;
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&e);
     ch_send(a[0], &e);
     CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG);
@@ -7095,12 +7102,12 @@ static int run_s5(const char *mode) {
     CHECK(db_ingest_start(a[1], cs[1], f[1]));
     static ch_t mainc, fetchc;
     ch_init(&mainc, a[0], KDB_FROM_BACKEND);
-    ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
+    ch_init_fetch(&fetchc, f[0], KDB_FROM_BACKEND);
     kdb_enc_t e;
     kdb_enc_init(&e);
     kdb_msg_t m;
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&e);
     ch_send(a[0], &e);
     CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG);
@@ -7548,7 +7555,7 @@ static int run_lookup_body(const char *dir) {
     CHECK(db_ingest_start(a[1], cs[1], f[1]));
     static ch_t mainc, fetchc;
     ch_init(&mainc, a[0], KDB_FROM_BACKEND);
-    ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
+    ch_init_fetch(&fetchc, f[0], KDB_FROM_BACKEND);
     kdb_enc_t e;
     kdb_enc_init(&e);
     kdb_msg_t m;
@@ -7565,7 +7572,7 @@ static int run_lookup_body(const char *dir) {
     CHECK(!wake_for("www.early.test.", &k, 300) && lk_stats().refused == 0 && lk_stats().pending == 1);
 
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_STORE | KDB_FEAT_LOOKUP | KDB_FEAT_LOOKUP_BODY | KDB_FEAT_IMAGE | KDB_FEAT_FGP); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_STORE | KDB_FEAT_LOOKUP | KDB_FEAT_LOOKUP_BODY | KDB_FEAT_IMAGE | KDB_FEAT_FGP); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&e);
     ch_send(a[0], &e);
     CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG && m.u.config.store_proto);
@@ -7909,8 +7916,8 @@ static int run_lookup_body(const char *dir) {
         late_inline = lk_stats().body_inline - i0;
     }
 
-    /* -- 9. the loader is replaced while lookups wait for an answer (fetch_adopt()): a lookup that waits for the answer is asked again, in mode 2 until the new loader's HELLO says it has the body; one whose body is on its
-     *       way is asked again as the fetch of its zone; one whose body was not wanted (LKS_SKIP) has nothing to wait for and is over */
+    /* -- 9. the loader is replaced while lookups wait for an answer (fetch_renew()): after the HELLO of the new one a lookup that waits for the answer is asked again, in the mode that loader has; one whose body is on
+     *       its way is asked again as the fetch of its zone; one whose body was not wanted (LKS_SKIP) has nothing to wait for and is over */
     {
         drain_wakes();
         CHECK(lk_asked("r1.adopt.test."));
@@ -7929,20 +7936,23 @@ static int run_lookup_body(const char *dir) {
         hand_over(cs[0], a2[1], f2[1]);
         static ch_t mainc2, fetchc2;
         ch_init(&mainc2, a2[0], KDB_FROM_BACKEND);
-        ch_init(&fetchc2, f2[0], KDB_FROM_BACKEND);
-        CHECK(lk_next_mode(&fetchc2, "r1.adopt.test.", KDB_FETCH_LOOKUP) == r1);              /* (mode 3 asked again as mode 2: the new loader has not said it has the body) */
-        CHECK(ch_next(&fetchc2, &m, ANSWER_WAIT_MS) && m.type == KDB_T_FETCH_REQ && m.u.fetch_req.request_id == ra && m.u.fetch_req.mode == KDB_FETCH_FULL && strcmp(m.u.fetch_req.name, "skip2.test.") == 0 &&
-              m.u.fetch_req.source_id == 990101);
-        CHECK(!ch_next(&fetchc2, &m, 300));                                                    /* (the one that was to be read through is not asked again) */
-        CHECK(wake_for("b.skip2.test.", &k, 5000) && !k.failed && places_are(2, 2000));        /* (it is over: its place is back, its queries woken once more) */
+        ch_init_fetch(&fetchc2, f2[0], KDB_FROM_BACKEND);
+        CHECK(!ch_next(&fetchc2, &m, 300));                                                    /* (nothing before the HELLO) */
         kdb_enc_begin(&e, KDB_T_HELLO);
-        kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader-2"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4243); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE | KDB_FEAT_LOOKUP) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+        kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader-2"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4243); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE | KDB_FEAT_LOOKUP) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
         kdb_enc_end(&e);
         ch_send(a2[0], &e);
         CHECK(ch_next(&mainc2, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG);
-        send_zone(f2[0], &e, "skip2.test.", 3, ra, 990101);
+        const uint64_t r1n = lk_next_mode(&fetchc2, "r1.adopt.test.", KDB_FETCH_LOOKUP);      /* (mode 3 asked again as mode 2: this loader does not say it has the body) */
+        CHECK(r1n > r1);
+        CHECK(ch_next(&fetchc2, &m, ANSWER_WAIT_MS) && m.type == KDB_T_FETCH_REQ && m.u.fetch_req.request_id > ra && m.u.fetch_req.mode == KDB_FETCH_FULL && strcmp(m.u.fetch_req.name, "skip2.test.") == 0 &&
+              m.u.fetch_req.source_id == 990101);
+        const uint64_t ran = m.u.fetch_req.request_id;
+        CHECK(!ch_next(&fetchc2, &m, 300));                                                    /* (the one that was to be read through is not asked again) */
+        CHECK(wake_for("b.skip2.test.", &k, 5000) && !k.failed && places_are(2, 2000));        /* (it is over: its place is back, its queries woken once more) */
+        send_zone(f2[0], &e, "skip2.test.", 3, ran, 990101);
         CHECK(wake_for("a.skip2.test.", &k, 5000) && in_memory("skip2.test.") && places_are(1, 2000));
-        lk_none(f2[0], &e, r1);
+        lk_none(f2[0], &e, r1n);
         CHECK(wake_for("r1.adopt.test.", &k, 5000) && places_are(0, 2000));
         CHECK(db_ingest_lookup_ready());
         drain_wakes();
@@ -8449,7 +8459,7 @@ static int run_recon_thread(const char *dir) {
     CHECK(db_ingest_start(a[1], cs[1], f[1]));
     static ch_t mainc, fetchc;
     ch_init(&mainc, a[0], KDB_FROM_BACKEND);
-    ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
+    ch_init_fetch(&fetchc, f[0], KDB_FROM_BACKEND);
     kdb_enc_t e;
     kdb_enc_init(&e);
     kdb_msg_t m;
@@ -8457,7 +8467,7 @@ static int run_recon_thread(const char *dir) {
     g_query_bg_fetch = no_bg_fetch;
     g_query_bg_attach = no_bg_fetch;
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE | KDB_FEAT_LOOKUP) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE | KDB_FEAT_LOOKUP) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&e);
     ch_send(a[0], &e);
     CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG && m.u.config.store_proto);
@@ -8599,9 +8609,9 @@ static int run_recon_thread(const char *dir) {
         a[0] = a2[0];
         f[0] = f2[0];
         ch_init(&mainc, a[0], KDB_FROM_BACKEND);
-        ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
+        ch_init_fetch(&fetchc, f[0], KDB_FROM_BACKEND);
         kdb_enc_begin(&e, KDB_T_HELLO);
-        kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE | KDB_FEAT_LOOKUP) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+        kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE | KDB_FEAT_LOOKUP) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
         kdb_enc_end(&e);
         ch_send(a[0], &e);
         CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG);
@@ -8638,9 +8648,9 @@ static int run_recon_thread(const char *dir) {
         a[0] = a3[0];
         f[0] = f3[0];
         ch_init(&mainc, a[0], KDB_FROM_BACKEND);
-        ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
+        ch_init_fetch(&fetchc, f[0], KDB_FROM_BACKEND);
         kdb_enc_begin(&e, KDB_T_HELLO);
-        kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE | KDB_FEAT_LOOKUP) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+        kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE | KDB_FEAT_LOOKUP) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
         kdb_enc_end(&e);
         ch_send(a[0], &e);
         CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG);
@@ -8681,9 +8691,9 @@ static int run_recon_thread(const char *dir) {
         a[0] = a2[0];
         f[0] = f2[0];
         ch_init(&mainc, a[0], KDB_FROM_BACKEND);
-        ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
+        ch_init_fetch(&fetchc, f[0], KDB_FROM_BACKEND);
         kdb_enc_begin(&e, KDB_T_HELLO);
-        kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE | KDB_FEAT_LOOKUP) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+        kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE | KDB_FEAT_LOOKUP) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
         kdb_enc_end(&e);
         ch_send(a[0], &e);
         CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG);
@@ -9196,12 +9206,12 @@ static int run_heap(int nz, const char *mode) {
     CHECK(db_ingest_start(a[1], cs[1], f[1]));
     static ch_t mainc, fetchc;
     ch_init(&mainc, a[0], KDB_FROM_BACKEND);
-    ch_init(&fetchc, f[0], KDB_FROM_BACKEND);
+    ch_init_fetch(&fetchc, f[0], KDB_FROM_BACKEND);
     kdb_enc_t e;
     kdb_enc_init(&e);
     kdb_msg_t m;
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, 1); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&e);
     ch_send(a[0], &e);
     CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG);
@@ -9634,14 +9644,14 @@ static void kc_start(const char *dir, const char *mode) {
     g_query_bg_attach = no_bg_fetch;
     CHECK(db_ingest_start(g_ka[1], g_kcs[1], g_kf[1]));
     ch_init(&g_kmain, g_ka[0], KDB_FROM_BACKEND);
-    ch_init(&g_kfetch, g_kf[0], KDB_FROM_BACKEND);
+    ch_init_fetch(&g_kfetch, g_kf[0], KDB_FROM_BACKEND);
     kdb_enc_init(&g_ke);
 }
 static bool g_kold;                                                      /* the loader does not speak the store protocol: it sends its zones in batches, as before 0.7 */
 static void kc_hello(void) {
     kdb_msg_t m;
     kdb_enc_begin(&g_ke, KDB_T_HELLO);
-    kdb_enc_u16(&g_ke, 1, 1); kdb_enc_str(&g_ke, 2, "test-loader"); kdb_enc_str(&g_ke, 3, "sqlite3"); kdb_enc_u32(&g_ke, 4, 4242); kdb_enc_u32(&g_ke, 5, (g_kold ? 0 : KDB_FEAT_STORE) | KDB_FEAT_IMAGE | KDB_FEAT_NOT_READ | KDB_FEAT_BATCH_STATUS);
+    kdb_enc_u16(&g_ke, 1, KDB_VERSION); kdb_enc_str(&g_ke, 2, "test-loader"); kdb_enc_str(&g_ke, 3, "sqlite3"); kdb_enc_u32(&g_ke, 4, 4242); kdb_enc_u32(&g_ke, 5, (g_kold ? 0 : KDB_FEAT_STORE) | KDB_FEAT_IMAGE | KDB_FEAT_NOT_READ | KDB_FEAT_BATCH_STATUS);
     kdb_enc_u32(&g_ke, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&g_ke);
     ch_send(g_ka[0], &g_ke);
@@ -10733,6 +10743,12 @@ static void ks_sec_cases(void) {
         kc_pri("xs00.test.", sid[0], 9);
         kc_send_pri(kc_want("xs00.test.", 10000), sid[0], 6);
         CHECK_MSG(kc_until("xs00.test.", 82, 10000, &a), "a primary again: %s (want 192.0.2.82)", kc_str(a));
+        {                                                                /* (its secondaries have the version before: a NOTIFY waits for the control thread, and keeps the zone in memory) */
+            char nv[64], nz[300];
+            int n = 0;
+            while (dbreg_notify_pop(nv, sizeof(nv), nz, sizeof(nz))) n += strcmp(nz, "xs00.test.") == 0;
+            CHECK_MSG(n == 1, "a primary again, with a newer serial: %d NOTIFYs (want 1)", n);
+        }
         for (int i = 0; i < 200 && in_memory("xs00.test.") && !evict_zone("xs00.test."); i++) (void)kr_pump(5);
         ks_same("one is a primary again, out of memory", r0, s0);
         for (int i = 0; i < M; i++) {
@@ -14670,6 +14686,36 @@ static void ks_passes(void) {
     CHECK_MSG(n <= 10, "the unlogged fill ended after %d passes, one a second (want 10 at the most: it is looked at between them, whatever the step of the two is)", n);
 }
 
+/* A version that waits in memory for the store (the disk did not take it) is the old database's when the view gets another one: it is not written over what the new one lists, with the same stamp */
+static void ks_moved(void) {
+    static server_config_t mcfg;
+    const char *const zn = "mv1.test.";
+    kdb_msg_t m;
+    store_zone_t z;
+    printf("  -- moved: a version waits for the store, and the view gets another database\n");
+    const int64_t s = kc_new(zn, 1);
+    atomic_store(&g_kw_err, -EIO);
+    kc_pri(zn, s, 2);
+    kc_send_pri(kc_want(zn, 10000), s, 2);
+    int a = KC_DROP;
+    CHECK_MSG(kc_until(zn, 82, 10000, &a), "%s (want 192.0.2.82)", kc_str(a));
+    mcfg = g_kcfg;
+    mcfg.generation++;
+    mcfg.database.database_file = strdup("/nonexistent/moved.db");
+    atomic_store_explicit(&g_config_db.active, &mcfg, memory_order_release);
+    db_ingest_config_changed();
+    while (ch_next(&g_kmain, &m, ANSWER_WAIT_MS) && m.type != KDB_T_CONFIG) {}
+    CHECK(m.type == KDB_T_CONFIG);
+    kc_pri(zn, s, 2);
+    kc_req_t *r = kc_want(zn, 10000);
+    atomic_store(&g_kw_err, 0);
+    kc_poll(8000);                                                       /* (a window: the write would be made again after 1, 2, 4 seconds) */
+    CHECK_MSG(kc_rec(zn, &z) && z.serial == 1 && (z.flags & STORE_F_STALE), "the version of the old database was written: %s", kc_recstr(zn));
+    if (!r) r = kc_want(zn, 1000);
+    kc_send_pri(r, s, 3);
+    CHECK_MSG(kw_stored(zn, 3, 10000) && kc_until(zn, 83, 5000, &a), "the new database's version: %s, %s", kc_recstr(zn), kc_str(a));
+}
+
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
     printf("[a database primary becomes a secondary: phase %d, %s mode]\n", phase, mode);
     g_konly = only;
@@ -14719,7 +14765,10 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     }
     else if (phase >= 14 && phase <= 16) ks_fill(phase != 14, phase == 16);
     else if (phase == 17) ks_gap();
-    else if (phase == 18) ks_passes();
+    else if (phase == 18) {
+        ks_passes();
+        ks_moved();
+    }
     else if (phase == 19 || phase == 20) ks_silent(phase == 19);
     else if (phase == 1) kc_leave();
     else if (phase == 3) kl_leave();
@@ -14806,6 +14855,124 @@ static hd_state_t hd_state(const char *zone) {
 }
 #define HD_FMT "known %d, marked hidden %d, in the attach table %d, in the index %d (karidns.conf's %d)"
 #define HD_ARG(s) (s).known, (s).shadowed, (s).attached, (s).indexed, (s).is_static
+
+/* A view gets another database.  Every zone has the same id and the stamp 0, 0 (karidns_ext.*.sql) or the same serial in all of them: the record is never the version of an entry until the source of now has listed the
+ * zone, and it is from then on, also when its pass is cut off or held */
+enum { TS_N = 6, TS_F = 1100 };
+static db_recon_entry_t g_tse[TS_N + TS_F];
+static int g_tsr[TS_N + TS_F];
+static db_recon_end_t g_tso;
+static uint64_t g_tsgen;
+static void ts_source(server_config_t *c) {
+    hd_reconf(c);
+    g_tsgen = c->generation;
+    db_recon_sources_refresh();
+}
+enum { TS_CUT, TS_INCOMPLETE, TS_END, TS_FORCE };
+/* a pass that lists n zones from the first on, and how it ends; the results, a letter each: C changed (read again), - not */
+static const char *ts_pass(int n, int end) {
+    static char b[4][TS_N + 1];
+    static int nb;
+    char *const s = b[nb++ & 3], why[200];
+    uint32_t zid[TS_N + TS_F];
+    db_recon_batch_config(g_tsgen);
+    CHECK(db_recon_begin("default", (uint64_t)n, end == TS_FORCE, why, sizeof(why)));
+    db_recon_entry_n(g_tse, (size_t)n, g_tsr, zid);
+    if (end == TS_CUT) db_recon_abort();
+    else db_recon_end(end != TS_INCOMPLETE, 0, false, 0, NULL, 0, &g_tso);
+    memset(s, 0, TS_N + 1);
+    for (int i = 0; i < n && i < TS_N; i++) s[i] = g_tsr[i] == DBR_CHANGED || g_tsr[i] == DBR_NEW ? 'C' : g_tsr[i] < 0 ? 'E' : '-';
+    return s;
+}
+static void ts_body(int i, bool refused) {                               /* what the loader read for the zone as its record asks for it: a body of serial 5, or "refused" */
+    db_stamp_t a;
+    CHECK(db_store_zone_stamp("default", g_tse[i].name, &a, NULL) && db_store_commit_begin("default", g_tse[i].name, &a) == DBC_OK);
+    if (refused) db_store_mark_refused("default", g_tse[i].name, STORE_F_REJECTED_NEW, 0);
+    else CHECK(hd_commit(g_tse[i].name, g_tse[i].source_id, 5, NULL) == 0);
+    db_store_commit_end();
+}
+#define TS_WANT(got, want, what) do { const char *const g_ = (got); CHECK_MSG(strcmp(g_, want) == 0, "%s, %s: %s (want %s)", unst ? "serials" : "stamps", what, g_, want); } while (0)
+static void run_two_sources(void) {
+    static server_config_t ca, cb, cc;
+    static char fill[TS_F][32];
+    static const char *const zn[TS_N] = { "so0.test.", "so1.test.", "so2.test.", ".", "so4.test.", "so5.test." };      /* a stored zone, one without an image, one that is refused, one the store cannot name, a secondary, a catalog */
+    store_zone_t z;
+    printf("  [a view gets another source]\n");
+    ca = cb = cc = g_hcfg_plain;
+    cb.database.database_file = strdup("/nonexistent/b.db");
+    cc.database.database_file = strdup("/nonexistent/c.db");
+    for (int i = 0; i < TS_N + TS_F; i++) {
+        if (i >= TS_N) snprintf(fill[i - TS_N], sizeof(fill[0]), "sf%d.test.", i);
+        g_tse[i] = (db_recon_entry_t){ .source_id = 901 + i, .name = i < TS_N ? zn[i] : fill[i - TS_N], .kind = KDB_ZK_PRIMARY, .stamped = true };
+    }
+    g_tse[4].kind = KDB_ZK_SECONDARY;
+    g_tse[5].kind = KDB_ZK_CATALOG;
+    for (int unst = 0; unst < 2; unst++) {
+        /* (an entry without a stamp: a zone with no image, a secondary and a catalog are a change each time, as ever) */
+        #define W(stamps, serials) (unst ? serials : stamps)
+        for (int i = 0; i < TS_N + TS_F; i++) {
+            g_tse[i].stamped = !unst;
+            g_tse[i].has_serial = unst;
+            g_tse[i].serial = unst ? 5 : 0;
+        }
+        ts_source(&ca);
+        (void)ts_pass(TS_N, TS_FORCE);
+        ts_body(0, false);
+        ts_body(2, false);
+        TS_WANT(ts_pass(TS_N, TS_END), W("------", "-C--CC"), "the same source again");
+        CHECK(!db_recon_mixed("default"));
+
+        /* b: a body and a refusal before its list, a pass that is cut off, one that is not complete, an entry of a change, a body after the list */
+        ts_source(&cb);
+        CHECK(db_recon_mixed("default"));
+        ts_body(0, false);
+        ts_body(2, true);
+        TS_WANT(ts_pass(2, TS_CUT), "CC", "b, cut off after two zones");
+        CHECK(kc_rec(zn[0], &z) && z.state == STORE_STATE_STORED && (z.flags & STORE_F_STALE));      /* (the old image serves) */
+        uint32_t zid;
+        CHECK(db_recon_change("default", &g_tse[2], &zid) == DBR_CHANGED && kc_rec(zn[2], &z) && !(z.flags & STORE_F_REJECTED_NEW));
+        ts_body(0, false);
+        CHECK(kc_rec(zn[0], &z) && !(z.flags & STORE_F_STALE));
+        TS_WANT(ts_pass(TS_N, TS_INCOMPLETE), W("---CCC", "-C-CCC"), "b, not complete");
+        TS_WANT(ts_pass(TS_N, TS_INCOMPLETE), W("------", "-C--CC"), "b, not complete, again");
+        CHECK(db_recon_mixed("default"));
+        ts_body(2, true);
+
+        /* to c, whose pass is cut off, and to a, the first one: every zone once */
+        ts_source(&cc);
+        TS_WANT(ts_pass(1, TS_CUT), "C", "c, cut off after one zone");
+        ts_source(&ca);
+        TS_WANT(ts_pass(TS_N, TS_END), "CCCCCC", "a after b and c");
+        CHECK(!db_recon_mixed("default") && kc_rec(zn[2], &z) && !(z.flags & STORE_F_REJECTED_NEW));
+        ts_body(0, false);
+        ts_body(2, false);
+        TS_WANT(ts_pass(TS_N, TS_END), W("------", "-C--CC"), "a again");
+
+        /* the source before is still being listed: its entries are compared as ever */
+        ts_source(&cb);
+        g_tsgen--;
+        TS_WANT(ts_pass(TS_N, TS_END), W("------", "-C--CC"), "the list of a, made before the change");
+        CHECK(db_recon_mixed("default"));
+        g_tsgen++;
+
+        /* b lists so many zones fewer that nothing is deleted: the view stays mixed, b's zones are read once; the others are read again when a is back */
+        ts_source(&ca);
+        (void)ts_pass(TS_N + TS_F, TS_END);
+        for (int i = 0; i < 3; i += 2) ts_body(i, false);
+        ts_source(&cb);
+        TS_WANT(ts_pass(TS_N, TS_END), "CCCCCC", "b, fewer zones");
+        CHECK(g_tso.held && db_recon_mixed("default"));
+        for (int i = 0; i < 3; i += 2) ts_body(i, false);
+        TS_WANT(ts_pass(TS_N, TS_END), W("------", "-C--CC"), "b, fewer zones, again");
+        ts_body(TS_N, true);                                             /* (a zone that only a has: b does not know it) */
+        ts_source(&ca);
+        TS_WANT(ts_pass(TS_N + TS_F, TS_END), "CCCCCC", "a after a pass that was held");
+        CHECK(!g_tso.held && g_tsr[TS_N] == DBR_CHANGED && kc_rec(g_tse[TS_N].name, &z) && !(z.flags & STORE_F_REJECTED_NEW));
+        #undef W
+    }
+    free(cb.database.database_file);
+    free(cc.database.database_file);
+}
 
 static int run_hide(const char *dir, const char *mode) {
     printf("[a zone that karidns.conf hides or shows while a commit is on its way: %s mode]\n", mode);
@@ -15028,6 +15195,7 @@ static int run_hide(const char *dir, const char *mode) {
         }
     }
     dbreg_cache_set_limit(0);
+    run_two_sources();
     printf("  %d zones of the heap directory in 524288 buckets: out of memory after %d rounds\n", HL, rounds);
     CHECK_MSG(in == 0 && rounds >= 3, "%d of %d zones are in memory after %d rounds (want 0, after 3 or more: a round looks at 160000 buckets)", in, HL, rounds);
     gc_end();

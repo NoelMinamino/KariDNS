@@ -5630,7 +5630,7 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
         if (parse_resource_record(req, req_len, &temp_offset, standby, &temp[i], &dummy_type) != 0) return 1;
     }
     /* §3.2.3: <NAME, TYPE> ごとに RRset を作り、ゾーンの RRset と集合として等しいか
-     * (同じメンバーで、多くも少なくもない) を比べる。TTL は比べない。*/
+     * (同じメンバーで、多くも少なくもない) を比べる。TTL は比べない。位置やタグのある RR は数えない。*/
     for (int i = 0; i < temp_count; i++) {
         const dns_record_t *first = &temp[i];
         bool seen = false;
@@ -5644,7 +5644,7 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
         }
         for (int k = update_bucket_head(standby, first->name); k != -1; k = standby->records[k].next_record) {
             const dns_record_t *zrr = &standby->records[k];
-            if (!update_rec_is_at(zrr, first->name) || zrr->type_code != first->type_code) continue;
+            if (!update_rec_is_at(zrr, first->name) || zrr->type_code != first->type_code || dns_record_is_restricted(zrr)) continue;
             bool member = false;
             for (int j = i; j < temp_count && !member; j++) {
                 member = compare_records(zrr, &temp[j], true);
@@ -5700,11 +5700,11 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
         bool at_apex = domain_names_match_ci(name, zone_name);
 
         if (class_val == 255) { // ANY: RRset (TYPE ANY なら名前の全 RRset) を削除
-            // §3.4.2.3: 頂点の SOA と NS は削除しない
+            // §3.4.2.3: 頂点の SOA と NS は削除しない。位置やタグのある RR も残す (update_replaces() と同じ)
             if (at_apex && (type == 6 || type == 2)) continue;
             for (int k = update_bucket_head(standby, name); k != -1; k = standby->records[k].next_record) {
                 dns_record_t *zrr = &standby->records[k];
-                if (!update_rec_is_at(zrr, name) || (type != 255 && zrr->type_code != type)) continue;
+                if (!update_rec_is_at(zrr, name) || (type != 255 && zrr->type_code != type) || dns_record_is_restricted(zrr)) continue;
                 if (at_apex && (zrr->type_code == 6 || zrr->type_code == 2)) continue;
                 zrr->name = NULL; // Tombstone delete
                 result.changed = true;
@@ -5724,7 +5724,7 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
             if (type == 2 && at_apex) {
                 int apex_ns = 0;
                 for (int k = update_bucket_head(standby, name); k != -1; k = standby->records[k].next_record) {
-                    if (update_rec_is_at(&standby->records[k], name) && standby->records[k].type_code == 2) apex_ns++;
+                    if (update_rec_is_at(&standby->records[k], name) && standby->records[k].type_code == 2 && !dns_record_is_restricted(&standby->records[k])) apex_ns++;
                 }
                 if (apex_ns <= 1) continue;
             }
@@ -6105,7 +6105,7 @@ static bool question_section_walk(const uint8_t *req, size_t req_len, uint16_t *
     *n_read = 0;
     if (end) *end = DNS_HEADER_SIZE;
     if (qd == 0) return true;
-    if (opcode == 0 && qd > DNS_MAX_QUERY_QUESTIONS) return false;   /* KariDNS: refused anyway (RFC 9619), so they are not read */
+    if (qd > DNS_MAX_QUESTIONS) return false;   /* KariDNS: no opcode has a use for that many (RFC 9619), so they are not read */
     if (wire_question_name_compressed(req, req_len)) return false;   /* KariDNS: X-15, RFC 1035 §4.1.4 */
     char first[DNS_NAME_TEXT_SIZE], name[DNS_NAME_TEXT_SIZE];
     uint64_t seen[65536 / 64];                          /* the types asked for the one name (QDCOUNT > 1) */

@@ -452,9 +452,9 @@ export async function getZone(tx, schema, zone) {
 // How RRsets are read (planning 2.2, A-23): by domain_id, the RRsets in (name, type) order after the cursor, `limit` of them plus one to know whether there is more.
 // visibility: null = every row of the zone; else { zone, suffixes: [...] } = the names under these suffixes and the apex SOA / NS (a subdomain master).
 // from: the first owner to list (names >= from, the order of the cursor: an index range, cheap); contains: the owner has this text in it (a scan of the zone, G3)
-// -> { rows, more, cut }: the records of the RRsets in order, at most PAGE_RECORDS (R4-21: the number of RRsets bounds nothing, one RRset can hold a million records): the
-// page ends before an RRset that does not fit.  An RRset larger than that is alone on its page with its first PAGE_RECORDS records, and `cut` = { count, ttl }, the
-// number and the lowest TTL of all its records.
+// -> { rows, more, cut }: the records of the RRsets in order, at most PAGE_RECORDS (R4-21: the number of RRsets bounds nothing, one RRset can hold a million records) and
+// PAGE_TEXT characters of their contents: the page ends before an RRset that does not fit.  An RRset larger than that is alone on its page with its first records, as many
+// as fit (one at least), and `cut` = { count, ttl }, the number and the lowest TTL of all its records.
 export const PAGE_RECORDS = 10000;
 export async function listRRsets(tx, schema, domainId, { zone, name, type, visibility, after, limit, from, contains }) {
   const Z = tx.z(schema);
@@ -494,20 +494,25 @@ export async function listRRsets(tx, schema, domainId, { zone, name, type, visib
   const wanted = new Set(keys.slice(0, limit).map(keyOf));
   q.params = params;
   w.push(q.list(tx, 'k.name', [...new Set(keys.slice(0, limit).map((r) => r.name))]));
-  const found = await tx.all(`SELECT k.id, k.name, upper(k.type) AS type, k.ttl, k.content, k.prio, k.disabled FROM ${Z}records k WHERE ${w.join(' AND ')}
-                               ORDER BY k.name, upper(k.type), k.id LIMIT ${q.add(PAGE_RECORDS + 1)}`, q.params);
+  // (size: the characters of the contents up to this row.  The database leaves out the rows after the first one that is over PAGE_TEXT, so that they are never in the memory of
+  // the service)
+  const found = await tx.all(`SELECT * FROM (SELECT p.*, sum(coalesce(length(p.content), 0)) OVER (ORDER BY p.name, p.type, p.id ROWS UNBOUNDED PRECEDING) AS size
+                                FROM (SELECT k.id, k.name, upper(k.type) AS type, k.ttl, k.content, k.prio, k.disabled FROM ${Z}records k WHERE ${w.join(' AND ')}
+                                       ORDER BY k.name, upper(k.type), k.id LIMIT ${q.add(PAGE_RECORDS + 1)}) p) s
+                               WHERE s.size - coalesce(length(s.content), 0) <= ${PAGE_TEXT} ORDER BY s.name, s.type, s.id`, q.params);
   let rows = found.filter((r) => wanted.has(keyOf(r)));
   let more = keys.length > limit;
   let cut = null;
-  if (rows.length > PAGE_RECORDS) {
-    const last = rows.pop();                                   // (its RRset may go on after the rows that were read)
+  const last = rows[rows.length - 1];
+  if (rows.length > PAGE_RECORDS || Number(last.size) > PAGE_TEXT) {
+    if (rows.length > 1) rows.pop();                           // (its RRset may go on after the rows that were read)
     const whole = rows.filter((r) => keyOf(r) !== keyOf(last));
     if (whole.length > 0) {
       rows = whole;
       more = true;
     } else {
       const c = await tx.get(`SELECT count(*) AS n, min(k.ttl) AS ttl FROM ${Z}records k WHERE k.domain_id = $1 AND k.name = $2 AND upper(k.type) = $3`, [domainId, last.name, last.type]);
-      cut = { count: Number(c.n), ttl: c.ttl };
+      if (Number(c.n) > rows.length) cut = { count: Number(c.n), ttl: c.ttl };
       more = keys.length > 1;
     }
   }

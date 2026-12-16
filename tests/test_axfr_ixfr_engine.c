@@ -9454,6 +9454,45 @@ static void test_sr_i3_tagdef_limits(void) {
     printf("  -> I3 passed.\n");
 }
 
+/* A record whose tag cannot be stored (out of memory) ends the transfer: without its tag every client would see it.  Each room in the last pool the arena
+ * may have is tried, so that every allocation is once the first that fails. */
+static void test_sr_tag_out_of_memory(void) {
+    printf("[TEST] AXFR/IXFR: no memory for the tag of a record: the transfer is refused...\n");
+    static uint8_t pkt[2048];
+    for (int ecs = 0; ecs < 2; ecs++) {
+        int failed = 0, taken = 0;
+        for (size_t room = 0; room <= 2048; room += 16) {
+            zone_arena_t standby;
+            zone_arena_init(&standby);
+            assert(arena_alloc(&standby, 16) != NULL);
+            standby.current_pool_idx = standby.current_pool_cap - room;
+            char **pools = calloc(ZONE_ARENA_MAX_POOLS, sizeof(char *));
+            assert(pools);
+            pools[ZONE_ARENA_MAX_POOLS - 1] = standby.data_pools[0];
+            free(standby.data_pools);
+            standby.data_pools = pools;
+            standby.data_pool_cap = standby.data_pool_count = ZONE_ARENA_MAX_POOLS;
+            axfr_session_t s;
+            memset(&s, 0, sizeof(s));
+            s.is_extended_mode = true;
+            size_t off = sr_hdr(pkt, 1, 0, 2);
+            off = sr_put(pkt, sizeof(pkt), off, "example.com.", ecs ? DNS_TYPE_KARIDNS_ECS_STATE : DNS_TYPE_KARIDNS_LOC_STATE, DNS_CLASS_KARIDNS_EXT, (const uint8_t *)"office", 6);
+            off = sr_a(pkt, sizeof(pkt), off, "www.example.com.", 1);
+            if (parse_xfr_packet(pkt, off, &standby, NULL, &s, "example.com.") == 0) {
+                taken++;
+                assert(standby.count == 1);
+                const char *tag = ecs ? standby.records[0].ecs_subnet_tag : standby.records[0].bind_location_tag;
+                if (!tag) fprintf(stderr, "room %zu: %s was taken without its tag\n", room, standby.records[0].name);
+                assert(tag && strcmp(tag, "office") == 0);
+            } else {
+                failed++;
+            }
+            zone_arena_destroy(&standby);
+        }
+        assert(failed > 0 && taken > 0);
+    }
+}
+
 /* F-60: ECS_TRUSTED and TINYDNS_LOCDEF records (class 65302) have a limit too (XFR_ECS_TRUSTED_MAX resolvers, XFR_TAGDEF_MAX locations, the bound
  * the zone image keeps to), their arrays grow geometrically, and the trusted list is no longer parsed again for every record (once, when the
  * image is made) */
@@ -10343,6 +10382,7 @@ int main(void) {
     test_sr_i2_tsig_unsigned_run();
     test_sr_i3_tagdef_limits();
     test_sr_f60_trusted_locdef_limits();
+    test_sr_tag_out_of_memory();
     test_sr_i4_long_escaped_apex();
     test_sr_s_i1_record_class();
     test_sr_i5_txt_many_strings();

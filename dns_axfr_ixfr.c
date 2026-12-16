@@ -952,9 +952,11 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
     }
     if (session->has_current_loc_tag && session->current_loc_tag[0] != '\0') {
       rec->bind_location_tag = arena_strdup(standby, session->current_loc_tag);
+      if (!rec->bind_location_tag) return xfr_ext_reject(domain, "out of memory for the tag of a record");
     }
     if (session->has_current_ecs_tag && session->current_ecs_tag[0] != '\0') {
       rec->ecs_subnet_tag = arena_strdup(standby, session->current_ecs_tag);
+      if (!rec->ecs_subnet_tag) return xfr_ext_reject(domain, "out of memory for the tag of a record");
     }
     if (type == 6 && wrapped_soa && session->soa_set) {
       /* B8t-2 (v3): an apex SOA RR of the zone (with its attributes), not the frame */

@@ -7,7 +7,9 @@
 #     says so with a NOTIFY, which is answered; the transfer of 11 ends.  The secondary has 12 within seconds (its refresh time is an hour).
 #  2. karictl retransfer: the same with the transfer of serial 13, after whose start the primary goes back to serial 5: the command takes the
 #     primary's zone whatever its serial, so the secondary ends with 5.
-# Needs perl.
+#  3. a NOTIFY and karictl retransfer when the thread of the transfer cannot be started (a preloaded pthread_create() that fails while a file is there):
+#     the zone is asked for as soon as a thread can be had, not at the retry time (600 s).
+# Needs perl, and cc for 3.
 # ==============================================================================
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -61,7 +63,28 @@ set_serial() { echo "$1" > "$W/serial.new"; mv "$W/serial.new" "$W/serial"; }
 set_serial 10
 $M xfr-primary --port "$PM" --zone h.test --mode hold --state "$W" --log "$W/m.log" & PIDS="$PIDS $!"
 kari_wait_log "$W/m.log" "READY port=" 15 || { fail "the mock primary did not start"; exit 1; }
-"$KARIDNS" -f "$W/s.conf" > "$W/s.log" 2>&1 & PIDS="$PIDS $!"
+cat > "$W/nothread.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+static int dir = -1;      /* (open before the sandbox) */
+__attribute__((constructor)) static void init(void) { dir = open(getenv("NOTHREAD_DIR"), O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (dir >= 0 && dir < 900) { int hi = fcntl(dir, F_DUPFD_CLOEXEC, 900); if (hi >= 0) { close(dir); dir = hi; } } }
+int pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg) {
+    static int (*real)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+    struct stat st;
+    if (!real) real = (int (*)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *))dlsym(RTLD_NEXT, "pthread_create");
+    if (dir >= 0 && fstatat(dir, "nothread", &st, 0) == 0) { (void)!write(2, "NOTHREAD\n", 9); return EAGAIN; }
+    return real(t, a, fn, arg);
+}
+EOF
+SHIM=""
+${CC:-cc} -O1 -fPIC -shared -o "$W/nothread.so" "$W/nothread.c" > "$W/shim.log" 2>&1 && chmod 755 "$W/nothread.so" && SHIM="$W/nothread.so"
+env ${SHIM:+LD_PRELOAD="$SHIM" NOTHREAD_DIR="$W"} "$KARIDNS" -f "$W/s.conf" > "$W/s.log" 2>&1 & PIDS="$PIDS $!"
 wait_serial 10 && pass "the first transfer: serial 10" || { fail "the first transfer did not come (serial '$(serial)')"; exit 1; }
 
 # --- 1. a NOTIFY during a transfer
@@ -86,6 +109,27 @@ $CS retransfer h.test | grep -q '^OK' && pass "karictl retransfer is taken while
 sleep 3
 rm -f "$W/hold"
 wait_serial 5 && pass "the primary's zone is there after the transfer of 13, whatever its serial" || fail "the retransfer that came during the transfer is lost (serial '$(serial)')"
+
+# --- 3. no thread for the transfer
+# no_thread N : the server was told N times that there is no thread
+no_thread() { _i=0; while [ $_i -lt 75 ]; do [ "$(grep -c NOTHREAD "$W/s.log")" -ge "$1" ] && return 0; sleep 0.2; _i=$((_i + 1)); done; return 1; }
+if [ -z "$SHIM" ]; then
+    echo "SKIP: no thread for the transfer: cc cannot build the shim"; cat "$W/shim.log"
+else
+    set_serial 20
+    : > "$W/nothread"
+    $M notify --port "$PS" --name h.test > /dev/null
+    no_thread 1 && pass "the thread for the transfer of serial 20 is refused" || fail "no thread was refused"
+    rm -f "$W/nothread"
+    wait_serial 20 && pass "serial 20 is there when a thread can be had again" || fail "the NOTIFY is lost (serial '$(serial)', retry time 600 s)"
+    N=$(grep -c NOTHREAD "$W/s.log")
+    set_serial 6
+    : > "$W/nothread"
+    $CS retransfer h.test > /dev/null
+    no_thread $((N + 1)) || fail "no thread was refused for the retransfer"
+    rm -f "$W/nothread"
+    wait_serial 6 && pass "the retransfer is made when a thread can be had again" || fail "the retransfer is lost (serial '$(serial)')"
+fi
 
 echo "=== run_xfr_request_during_transfer_test: $FAILS check(s) failed ==="
 [ "$FAILS" -eq 0 ]

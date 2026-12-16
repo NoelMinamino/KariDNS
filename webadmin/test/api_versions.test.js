@@ -732,6 +732,38 @@ test('H7-1, PR 6 M1: a version that another process commits between the read of 
   }, { 'karictl-config': CTL_CONF })();
 });
 
+test('F3-3: the preview of a rollback answers the head of the history it was made from, also when another process makes a version just after the history was read', withTools(rollbackTools(), async (d, { root }) => {
+  await history(d);
+  // the next transaction that reads the versions after the target is followed by a version of another process
+  let writer = null;
+  const { tx0 } = d.backend;
+  const [all0, tx] = [tx0.all.bind(tx0), d.backend.tx.bind(d.backend)];
+  let folded = false;
+  tx0.all = (text, params) => { folded ||= /SELECT v\.version, v\.delta_complete/.test(text); return all0(text, params); };
+  d.backend.tx = async (...a) => {
+    const r = await tx(...a);
+    if (folded && writer) { const w = writer; writer = null; await w(); }
+    folded = false;
+    return r;
+  };
+  writer = () => addVersion(d, 4, {}, [['www.example.test', 'A', A('192.0.2.51'), A('192.0.2.99')]]);
+  const dry = await root('POST', `${V}/1/rollback`, { body: { dry_run: true, force: true } });
+  is(dry, 200);
+  assert.equal(writer, null, 'the other version was made');
+  assert.deepEqual([dry.body.head_version, dry.body.versions_undone], [4, 3], 'the new version is the head and is undone');
+  // the same when the history that was read had nothing to undo
+  writer = () => addVersion(d, 5, {}, [['www.example.test', 'A', A('192.0.2.99'), A('192.0.2.98')]]);
+  const none = await root('POST', `${V}/4/rollback`, { body: { dry_run: true, force: true } });
+  is(none, 200);
+  assert.deepEqual([none.body.head_version, none.body.versions_undone], [5, 1]);
+  // a writer that does not stop: nothing is answered that would not be true
+  let n = 5;
+  const again = async () => { await addVersion(d, ++n, {}, [['www.example.test', 'A', A('192.0.2.98'), A('192.0.2.98')]]); writer = again; };
+  writer = again;
+  is(await root('POST', `${V}/1/rollback`, { body: { dry_run: true, force: true } }), 409, 'changed');
+  assert.equal(n, 8, 'three rounds');
+}));
+
 test('H7-1: apply-template and import carry expect_version too; a zone without a version has the head 0', async () => {
   const diff = [entry('www.example.test.', 'A', ['300 A 192.0.2.50'], ['300 A 192.0.2.1'])];
   const tools = (c) => {

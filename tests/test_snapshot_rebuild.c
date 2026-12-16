@@ -1403,6 +1403,157 @@ static void test_ixfr_history_reload(void) {
     printf("  -> ixfr-history on reload passed.\n");
 }
 
+static void rb_settle(void);
+/* the files of new zones are read before the rebuild takes the registry lock (the attaches and the ingest thread go on meanwhile) */
+extern void (*_Atomic snapshot_test_zone_read_hook)(const char *zone);
+extern void (*_Atomic snapshot_test_zones_read_hook)(void);
+static int g_nz_reads, g_nz_lock_free;
+static void *nz_try_lock(void *arg) {
+    if (pthread_mutex_trylock(&g_zone_db_rebuild_lock) == 0) {
+        *(bool *)arg = true;
+        pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    }
+    return NULL;
+}
+static void nz_read_hook(const char *zone) {
+    (void)zone;
+    bool is_free = false;
+    pthread_t t;
+    assert(pthread_create(&t, NULL, nz_try_lock, &is_free) == 0);
+    pthread_join(t, NULL);
+    g_nz_reads++;
+    g_nz_lock_free += is_free;
+}
+static void nz_newer_files(void) {                    /* (what is read again from here on has serial 9) */
+    zone_with_serial("n1.zone", "n1.example.", 9);
+    zone_with_serial("n2.zone", "n2.example.", 9);
+}
+static server_config_t *g_nz_between;
+static void nz_rebuild_between(void) {                /* another rebuild comes between the read and the lock */
+    atomic_store(&snapshot_test_zones_read_hook, NULL);
+    nz_newer_files();
+    assert(rebuild_zone_db_snapshot(g_nz_between, NULL, NULL, NULL, NULL, 0) != NULL);
+}
+static void nz_catalog_between(void) {                /* a refresh of the catalog ends while the files are read: the member that gets a zone { } is served until that is */
+    server_config_t *cfg = atomic_load(&g_config_db.active);
+    zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+    zone_db_entry_t *cat = snapshot_get_zone(s, "ncat.example."), *m = snapshot_get_zone(s, "n1.example.");
+    assert(cat && m && m->is_catalog_member);
+    catalog_process_membership(cat, find_zone_config_in_view(cfg, "v", "ncat.example."), "v");
+    zone_db_snapshot_t *s2 = acquire_retained_zone_snapshot();
+    assert(snapshot_get_zone(s2, "n1.example.") == m);
+    assert(snapshot_get_zone(s2, "n2.example.") == NULL);      /* (the other one left the catalog, and has no zone { }) */
+    release_zone_snapshot(s2);
+    release_zone_snapshot(s);
+}
+static uint64_t nz_resident(void) {                   /* what the zones hold, once the garbage collector has freed the entries that went */
+    zone_bytes_t b;
+    gc_snapshot_wait_idle();
+    rb_settle();
+    zone_bytes_get(ZBYTES_OTHER, &b);
+    return b.resident;
+}
+static uint32_t nz_serial(zone_db_snapshot_t *snap, const char *zone) {
+    zone_db_entry_t *e = snapshot_get_zone(snap, zone);
+    return e ? e->serial : 0;
+}
+static void test_new_zones_read_before_lock(void) {
+    printf("[TEST] Snapshot rebuild: the files of new zones are read without the registry lock...\n");
+    #define NZ(n) "zone \"" n ".example\" { type master; file \"%s/" n ".zone\"; };\n"
+    zone_with_serial("n0.zone", "n0.example.", 1);
+    zone_with_serial("n1.zone", "n1.example.", 1);
+    zone_with_serial("n2.zone", "n2.example.", 1);
+    server_config_t *c0 = load_conf(NZ("n0"), g_dir);
+    server_config_t *c01 = load_conf(NZ("n1") NZ("n0"), g_dir, g_dir);
+    server_config_t *c012 = load_conf(NZ("n1") NZ("n0") NZ("n2"), g_dir, g_dir, g_dir);
+    release_zone_snapshot(build(c0, true));
+
+    atomic_store(&snapshot_test_zone_read_hook, nz_read_hook);
+    atomic_store(&snapshot_test_zones_read_hook, nz_newer_files);
+    zone_db_snapshot_t *s = build(c012, true);
+    assert(g_nz_reads == 2 && g_nz_lock_free == 2);   /* the two new ones, not the one that stays */
+    assert(nz_serial(s, "n0.example.") == 1 && nz_serial(s, "n1.example.") == 1 && nz_serial(s, "n2.example.") == 1);      /* (read once) */
+    release_zone_snapshot(s);
+    atomic_store(&snapshot_test_zones_read_hook, NULL);
+
+    /* nothing new: nothing is read */
+    g_nz_reads = 0;
+    release_zone_snapshot(build(c012, true));
+    assert(g_nz_reads == 0);
+
+    release_zone_snapshot(build(c0, true));           /* (what the zones hold after the same rebuilds one after the other: the last one's garbage may wait for the next publish) */
+    release_zone_snapshot(build(c01, true));
+    release_zone_snapshot(build(c012, true));
+    const uint64_t before = nz_resident();
+
+    /* a zone came meanwhile: its entry stays, the one that was read is freed */
+    release_zone_snapshot(build(c0, true));
+    zone_with_serial("n1.zone", "n1.example.", 2);
+    zone_with_serial("n2.zone", "n2.example.", 2);
+    g_nz_between = c01;
+    atomic_store(&snapshot_test_zones_read_hook, nz_rebuild_between);
+    s = build(c012, true);
+    assert(nz_serial(s, "n1.example.") == 9 && nz_serial(s, "n2.example.") == 2);
+    release_zone_snapshot(s);
+    const uint64_t after = nz_resident();
+    if (after != before) printf("  resident bytes: %llu, %llu without the rebuild in between\n", (unsigned long long)after, (unsigned long long)before);
+    assert(after == before);
+
+    /* a zone that was to stay went meanwhile: the rebuild reads its file itself */
+    release_zone_snapshot(build(c01, true));
+    zone_with_serial("n2.zone", "n2.example.", 3);
+    g_nz_between = c0;
+    g_nz_reads = 0;
+    atomic_store(&snapshot_test_zones_read_hook, nz_rebuild_between);
+    s = build(c012, true);
+    assert(g_nz_reads == 1 && nz_serial(s, "n1.example.") == 9 && nz_serial(s, "n2.example.") == 3);
+    release_zone_snapshot(s);
+
+    /* a file with an error is counted and named once; a zone that changes its type is a new one */
+    wfile("n3.zone", "$ORIGIN n3.example.\n@ IN SOA ns h 1 2 3 4 5\nwww IN A\n");
+    server_config_t *cbad = load_conf(NZ("n3") "zone \"n0.example\" { type slave; masters { 192.0.2.9; }; file \"%s/n0.zone\"; };\n", g_dir, g_dir);
+    g_nz_reads = 0;
+    char failed[200];
+    atomic_store_explicit(&g_config_db.active, cbad, memory_order_release);
+    assert(rebuild_zone_db_from_config_ext(cbad, true, failed, sizeof(failed)) == 1);
+    assert(strstr(failed, "n3.example") && !strchr(failed, ','));
+    s = acquire_retained_zone_snapshot();
+    assert(g_nz_reads == 2 && snapshot_get_zone(s, "n0.example.")->is_secondary && nz_serial(s, "n0.example.") == 1);
+    assert(snapshot_get_zone(s, "n3.example.") != NULL && nz_serial(s, "n3.example.") == 0);
+    release_zone_snapshot(s);
+    atomic_store(&snapshot_test_zone_read_hook, NULL);
+
+    /* a catalog member becomes a zone { }, and a refresh of the catalog ends while its file is read */
+    #define NCAT(s, more) "$ORIGIN ncat.example.\n$TTL 60\n@ IN SOA ns h " s " 7200 3600 1209600 60\n@ IN NS ns\nversion IN TXT \"2\"\nu1.zones IN PTR n1.example.\n" more
+    #define NCC "zone \"ncat.example\" { type slave; catalog-zone yes; masters { 192.0.2.9; }; file \"%s/ncat.zone\"; };\n"
+    wfile("ncat.zone", NCAT("1", "u2.zones IN PTR n2.example.\n"));
+    zone_with_serial("n1.zone", "n1.example.", 5);
+    server_config_t *cc = load_conf("view \"v\" { match-clients { any; };\n" NCC "};\n", g_dir);
+    server_config_t *cc1 = load_conf("view \"v\" { match-clients { any; };\n" NCC NZ("n1") "};\n", g_dir, g_dir);
+    cc1->generation = cc->generation + 1;
+    s = build(cc, true);
+    zone_db_entry_t *cat = snapshot_get_zone(s, "ncat.example.");
+    zone_config_t *ccz = find_zone_config_in_view(cc, "v", "ncat.example.");
+    assert(cat && ccz);
+    catalog_process_membership(cat, ccz, "v");
+    release_zone_snapshot(s);
+    s = acquire_retained_zone_snapshot();
+    assert(snapshot_get_zone(s, "n1.example.") && snapshot_get_zone(s, "n2.example."));
+    release_zone_snapshot(s);
+    wfile("ncat.zone", NCAT("2", ""));
+    assert(reload_master_zone(cat, ccz) == RELOAD_OK);
+    atomic_store(&snapshot_test_zones_read_hook, nz_catalog_between);
+    s = build(cc1, true);
+    atomic_store(&snapshot_test_zones_read_hook, NULL);
+    zone_db_entry_t *n1 = snapshot_get_zone(s, "n1.example.");
+    assert(n1 && !n1->is_catalog_member && n1->serial == 5 && snapshot_get_zone(s, "n2.example.") == NULL);
+    release_zone_snapshot(s);
+    #undef NCC
+    #undef NCAT
+    #undef NZ
+    printf("  -> new zones read before the lock passed.\n");
+}
+
 /* batch 8: zone { in-view "a"; } -- the referencing view holds the entry of the owner view (BIND bin/named/server.c configure_zone() adds the zone
  * object of the other view with dns_view_addzone()).  The snapshot has one zone_db_entry_t, in two views; it ticks and is listed once. */
 static void test_snapshot_in_view(void) {
@@ -1995,6 +2146,7 @@ int main(void) {
     assert(mkdtemp(g_dir));
     test_rebuild_two_views();
     test_ixfr_history_reload();
+    test_new_zones_read_before_lock();
     test_snapshot_rebuild_sibling_glue();
     test_snapshot_retain_release_and_gc();
     test_lookup_across_views_multi();

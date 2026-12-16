@@ -454,7 +454,7 @@ typedef struct {
     bool dv_valid;
     uint64_t dv;                         /* the last data_version seen */
     bool opened_once, nolog_auto_warned;
-    bool need_full;                      /* the next auto load compares every zone (the database file was replaced) */
+    bool need_full;                      /* the next auto load compares every zone (the database file was replaced, or a batch was lost that the change log does not say again: do_load()) */
     int64_t next_poll, flush_at, open_retry_at;
     uint32_t pending;                    /* changes seen in the log, not applied yet */
     int64_t last_poll;                   /* wall clock seconds, 0 = never */
@@ -673,7 +673,7 @@ typedef struct {
     size_t nviews;
 } lcfg_t;
 
-typedef struct { uint64_t id; uint16_t view; bool force; char zone[DNS_NAME_TEXT_SIZE]; } lreq_t;
+typedef struct { uint64_t id; bool force; char view[256]; char zone[DNS_NAME_TEXT_SIZE]; } lreq_t;      /* view: its name in the CONFIG that stood before the request ("" = none): a newer one can number the views anew before the request is done */
 
 /* D1a: a FETCH_REQ waiting for the fetch thread (priority 0 = a parked query waits, 1 = warm-up, 2 = background) */
 typedef struct { uint64_t id; uint16_t view; uint8_t prio, mode; bool range; int64_t source_id; int64_t at; char zone[DNS_NAME_TEXT_SIZE]; } freq_t;   /* at: CLOCK_MONOTONIC ms of the enqueue */
@@ -820,7 +820,9 @@ struct lio {
     uint64_t inv_entries, inv_seq;
     lreq_t req[LREQ_MAX];
     size_t nreq;
-    bool is_fetch;                           /* D1a: the fetch stream: the only message of the Backend is FETCH_REQ, queued in fq */
+    bool is_fetch;                           /* D1a: the fetch stream: the Backend sends CONFIG (fetch_take_cfg()) and FETCH_REQ, queued in fq */
+    uint8_t *fcfg_body;                      /* ... the body of the CONFIG that came last on it */
+    size_t fcfg_len;
     freq_t fq[FQ_MAX];
     size_t nfq;
     /* D1a: the fetch stream is served by a pool of workers (loader-threads of them) and read by the thread that owns the stream.  fq, nfq, fq_idle and
@@ -1787,6 +1789,7 @@ static const char *zone_type_reason(const char *type) {
  * reads the zone's own entry of zones[] (the Backend's version of it, copied by plan_diff()) and builds the ZONE_BEGIN /
  * ZONE_IMAGE / ZONE_END messages in memory, so a conversion that fails half way leaves nothing on the stream. */
 static void io_pump(struct lio *io);
+static void fetch_take_cfg(struct lio *io, const kdb_frame_t *fr, const kdb_msg_t *m);
 
 enum { ZR_UNCHANGED = 1, ZR_SENT, ZR_FAILED, ZR_FATAL };
 typedef struct {
@@ -5049,7 +5052,7 @@ static int store_view(ctx_t *x, const db_source_t *src, const lview_t *v) {
         }
     }
     bool full = x->store_full || vs->need_full || !vs->seq_valid;
-    const char *why = x->store_full ? "a full pass was asked for" : vs->need_full ? "the database file was replaced" : !vs->seq_valid ? "there is no cursor (first fill)" : "";
+    const char *why = x->store_full ? "a full pass was asked for" : vs->need_full ? "the database file was replaced, or the Backend's store could not record the batch before" : !vs->seq_valid ? "there is no cursor (first fill)" : "";
     if (!full && !st_ident_eq(vs->ident, vs->ident_len, x->st.ident, x->st.ident_len)) {
         full = true;
         why = "the database is not the one the cursor belongs to";
@@ -6530,7 +6533,7 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
         io->failed = true;
         return;
     }
-    if (io->is_fetch != (m.type == KDB_T_FETCH_REQ)) {         /* D1a: the fetch stream carries FETCH_REQ and nothing else, the first stream never */
+    if (io->is_fetch ? m.type != KDB_T_FETCH_REQ && m.type != KDB_T_CONFIG : m.type == KDB_T_FETCH_REQ) {      /* D1a: the fetch stream carries FETCH_REQ and the CONFIG it is read with, the first stream never a FETCH_REQ */
         lg(LOG_ERR, "protocol error from the Backend: %s on the %s stream", kdb_type_name(m.type), io->is_fetch ? "fetch" : "first");
         io->failed = true;
         return;
@@ -6579,6 +6582,10 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
         break;
     }
     case KDB_T_CONFIG: {
+        if (io->is_fetch) {
+            fetch_take_cfg(io, fr, &m);
+            break;
+        }
         lcfg_t nc;
         if (cfg_from_msg(&m, &nc) != 0) {
             cfg_free(&nc);
@@ -6734,7 +6741,10 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
         } else {
             lreq_t *r = &io->req[io->nreq++];
             r->id = m.u.reload_req.request_id;
-            r->view = m.u.reload_req.view;
+            const lcfg_t *const c = io->have_newcfg ? &io->newcfg : &io->cfg;
+            r->view[0] = '\0';
+            for (size_t i = 0; i < c->nviews; i++)
+                if (c->views[i].index == m.u.reload_req.view) snprintf(r->view, sizeof(r->view), "%s", c->views[i].name);
             r->force = m.u.reload_req.force != 0;
             snprintf(r->zone, sizeof(r->zone), "%s", m.u.reload_req.zone);
         }
@@ -6952,9 +6962,17 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
     bool seen_view = false;
     /* 0.7 (KDB_FEAT_BATCH_STATUS): where each view's change log stood before this batch; a batch the Backend's store could not record (BATCH_RESULT tag 7) sets them
      * back, so the next load reads those changes again instead of going past them */
-    struct vsave { uint64_t seq; bool seq_valid, need_full, noname; uint8_t ident[KDB_IDENT_MAX]; uint8_t ident_len; } *vsave = io->nvn ? calloc(io->nvn, sizeof(*vsave)) : NULL;
+    struct vsave { uint64_t seq; bool seq_valid, need_full, noname, forced; uint8_t ident[KDB_IDENT_MAX]; uint8_t ident_len; size_t nwait; int64_t *wait; } *vsave = NULL;      /* (wait: the zones that waited for the signer) */
+    size_t nwait = 0;
+    for (size_t i = 0; i < io->nvn; i++) nwait += sigw_count(&io->vst[i]);
+    if (io->nvn) vsave = calloc(1, io->nvn * sizeof(*vsave) + nwait * sizeof(int64_t));
     const size_t nsave = vsave ? io->nvn : 0;
+    int64_t *wait = vsave ? (int64_t *)(void *)(vsave + nsave) : NULL;
     for (size_t i = 0; vsave && i < nsave; i++) {
+        vsave[i].wait = wait;
+        for (size_t k = 0; k < io->vst[i].nsigw; k++)
+            if (io->vst[i].sigw[k].name) wait[vsave[i].nwait++] = io->vst[i].sigw[k].id;
+        wait += vsave[i].nwait;
         vsave[i].seq = io->vst[i].seq;
         vsave[i].seq_valid = io->vst[i].seq_valid;
         vsave[i].need_full = io->vst[i].need_full;
@@ -6988,6 +7006,7 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
         db_source_t src;
         view_source(drv, v, &src);
         int st;
+        if ((size_t)slot < nsave) vsave[slot].forced = x->store_full;
         if (c->store_proto && !only_zone) {            /* 0.7 WP7a: a drain or a pass; a source without karidns_zone_state is listed from the zone list */
             st = store_view(x, &src, v);
             if (st == ST_PLAIN) st = run_view(x, &src, NULL, false);
@@ -7043,8 +7062,11 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
             /* (vs_cursor(): what the reads of this batch delivered was not recorded, so the position each kept is dropped too: a long transaction keeps the
              * cursor where it was, and the next read would skip the rows the failed one sent; external review of #424) */
             for (size_t i = 0; vsave && i < nsave; i++) {
+                /* what the change log does not say again is lost with the batch: the entries of a forced pass, and a zone that the signer is done with, which has left the list: every zone is listed */
+                bool lost = vsave[i].forced;
+                for (size_t k = 0; k < vsave[i].nwait && !lost; k++) lost = !sigw_has(&io->vst[i], vsave[i].wait[k]);
                 vs_cursor(&io->vst[i], vsave[i].seq, vsave[i].seq_valid);
-                io->vst[i].need_full = vsave[i].need_full || (vsave[i].noname && !io->vst[i].noname_owed);      /* (the pass that such names still owed was in this batch) */
+                io->vst[i].need_full = lost || vsave[i].need_full || (vsave[i].noname && !io->vst[i].noname_owed);      /* (the pass that such names still owed was in this batch) */
                 memcpy(io->vst[i].ident, vsave[i].ident, sizeof(vsave[i].ident));
                 io->vst[i].ident_len = vsave[i].ident_len;
             }
@@ -7077,7 +7099,8 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
  * wait for it), takes the most urgent one (priority 0 before 1 before 2, the oldest first) and runs it through the same reader as a one-zone
  * reload (run_view() in fetch mode): its own database connection and snapshot, no batch, no inventory, no results.  The answer is ZONE_BEGIN ..
  * ZONE_IMAGE .. ZONE_END, a summary (mode 1: ZONE_BEGIN and ZONE_END with the summary flag) or ZONE_FAILED with the reason, each with the request
- * id.  The thread reads the configuration from a copy the main thread publishes whenever it takes a CONFIG into use. */
+ * id.  The configuration comes on the fetch stream too, before the requests that are read with it (dns_db_stream.h): the first stream's is taken between two loads, and the numbers of the views
+ * in the requests would mean other views until then. */
 static int g_fetch_fd = -1;
 static pthread_mutex_t g_fcfg_lock = PTHREAD_MUTEX_INITIALIZER;
 static lcfg_t g_fcfg;
@@ -7103,19 +7126,32 @@ static int cfg_dup(const lcfg_t *s, lcfg_t *d) {
     return 0;
 }
 
-static void fetch_publish_cfg(const lcfg_t *c) {
-    if (g_fetch_fd < 0) return;
+/* A CONFIG on the fetch stream: the workers read every request from now on with it.  When its views are not those of the one before, the queued requests are dropped: their view numbers are the old
+ * ones, and the Backend makes them again (a worker that has taken one answers it under its old id, which the Backend throws away). */
+static void fetch_take_cfg(struct lio *io, const kdb_frame_t *fr, const kdb_msg_t *m) {
     lcfg_t n;
-    if (cfg_dup(c, &n) != 0) {
+    uint8_t *body = malloc(fr->len);
+    if (cfg_from_msg(m, &n) != 0 || !body) {
         cfg_free(&n);
+        free(body);
         lg(LOG_ERR, "out of memory (the configuration for the fetch thread)");
+        io->failed = true;
         return;
     }
+    memcpy(body, fr->body, fr->len);
+    const bool same = io->fcfg_body && kdb_config_same_views(io->fcfg_body, io->fcfg_len, body, fr->len);
+    free(io->fcfg_body);
+    io->fcfg_body = body;
+    io->fcfg_len = fr->len;
+    pthread_mutex_lock(&io->fq_lock);
+    if (!same) io->nfq = io->nfbusy = 0;
     pthread_mutex_lock(&g_fcfg_lock);
     cfg_free(&g_fcfg);
     g_fcfg = n;
     g_fcfg_seq++;
     pthread_mutex_unlock(&g_fcfg_lock);
+    pthread_mutex_unlock(&io->fq_lock);
+    lgd(1, "fetch stream: CONFIG generation %llu", (unsigned long long)n.generation);
 }
 
 /* ZONE_FAILED for a request: the name of the request (canonical: the decoder checked it), source id 0, the reason.  not_read: the database could not be read (it is away, locked, a statement failed), or this
@@ -7523,6 +7559,13 @@ static void *fetch_worker(void *arg) {
         const bool bg = r.prio >= KDB_FETCH_PRIO_BACKGROUND;      /* (this worker reads the fill: one place of fq_bg_active until the read is over) */
         if (bg) io->fq_bg_active++;
         if (fb) fetch_take(io, fb, &r, queued, bg ? fq_bg_cap(io->fq_allowed, io->fq_fgp, io->fq_fgp_at ? tnow - io->fq_fgp_at : -1) : fq_fg_cap(io));
+        pthread_mutex_lock(&g_fcfg_lock);                         /* (before fq_lock is given back: the request is read with the CONFIG that stands before it in the stream, fetch_take_cfg()) */
+        if (g_fcfg_seq != seen) {
+            cfg_free(&lc);
+            if (cfg_dup(&g_fcfg, &lc) != 0) cfg_free(&lc);       /* (out of memory: the request below says there is no configuration) */
+            seen = g_fcfg_seq;
+        }
+        pthread_mutex_unlock(&g_fcfg_lock);
         pthread_mutex_unlock(&io->fq_lock);
 #ifdef KARIDNS_TEST_EVICT
         test_fetch_pause();
@@ -7530,15 +7573,6 @@ static void *fetch_worker(void *arg) {
             struct timespec ts = { g_test_fetch_delay_ms / 1000, (long)(g_test_fetch_delay_ms % 1000) * 1000000L };
             nanosleep(&ts, NULL);
         }
-#endif
-        pthread_mutex_lock(&g_fcfg_lock);
-        if (g_fcfg_seq != seen) {
-            cfg_free(&lc);
-            if (cfg_dup(&g_fcfg, &lc) != 0) cfg_free(&lc);       /* (out of memory: the request below says there is no configuration) */
-            seen = g_fcfg_seq;
-        }
-        pthread_mutex_unlock(&g_fcfg_lock);
-#ifdef KARIDNS_TEST_EVICT
         if (bg && g_test_fill_fail) {                         /* (a test build: the fill's reads fail, see g_test_fill_fail) */
             int frc = 0;
             x.nr_tag = lc.not_read;
@@ -7695,6 +7729,7 @@ out:
     pthread_mutex_destroy(&io->fq_lock);
     pthread_mutex_destroy(&io->wlock);
     free(body);
+    free(io->fcfg_body);
     free(io);
     return NULL;
 }
@@ -8578,7 +8613,6 @@ static int run_stream(int fd) {
         status = EXIT_ERROR;
         goto done;
     }
-    fetch_publish_cfg(&io->cfg);                 /* D1a: the fetch thread (second stream) reads the sources from this copy */
     fetch_thread_start();
     if (io->cfg.store_proto) {                 /* 0.7 WP7a: no inventory; the cursors of the views came with the CONFIG */
         lg(LOG_INFO, "the store protocol is on: the loader lists the zones (MANIFEST) or follows the change log (CHANGES); it keeps no inventory");
@@ -8616,7 +8650,6 @@ static int run_stream(int fd) {
                 status = EXIT_ERROR;
                 goto done;
             }
-            fetch_publish_cfg(&io->cfg);
             if (diff) {
                 lg(LOG_NOTICE, "the database sources changed; comparing every zone with the Backend's");
                 need_load = true;
@@ -8696,15 +8729,26 @@ static int run_stream(int fd) {
                 goto done;
             }
         }
-        for (size_t i = 0; i < io->nreq && !g_stop; i++) {
-            lreq_t r = io->req[i];
-            if (do_load(&x, io, KDB_BATCH_ZONE, r.view, r.zone, r.id, r.force, false) < 0) {
+        size_t ndone = 0;
+        while (ndone < io->nreq && !g_stop && !io->have_newcfg) {      /* (a CONFIG is waiting: it is taken first, the request may be for it) */
+            const lreq_t r = io->req[ndone++];
+            int vi = -1;
+            bool vauto = false;
+            for (size_t i = 0; i < io->cfg.nviews; i++)
+                if (strcmp(io->cfg.views[i].name, r.view) == 0) { vi = io->cfg.views[i].index; vauto = io->cfg.views[i].auto_reload; }
+            const int rc = do_load(&x, io, KDB_BATCH_ZONE, vi >= 0 ? vi : IDX_SLOTS, vi >= 0 ? r.zone : NULL, r.id, r.force, false);      /* (a view that left: an empty batch is the answer) */
+            if (rc < 0) {
                 if (g_stop || io->eof) goto stopped;
                 status = EXIT_ERROR;
                 goto done;
             }
+            /* a batch that the Backend's store could not record: the view's auto reload repeats it.  Without auto reload the next load that is asked for does (need_full), and flush_at
+             * stays 0: auto_prepare() takes it for auto reload that was turned off, and forgets need_full */
+            for (size_t i = 0; rc > 0 && vauto && io->store_retry_at && i < io->nvn; i++)
+                if (strcmp(io->vnames[i], r.view) == 0 && !io->vst[i].flush_at) io->vst[i].flush_at = io->store_retry_at;
         }
-        io->nreq = 0;
+        memmove(&io->req[0], &io->req[ndone], (io->nreq - ndone) * sizeof(io->req[0]));
+        io->nreq -= ndone;
         if (startup_done && auto_run(&x, io) != 0) {
             if (g_stop || io->eof) goto stopped;
             status = EXIT_ERROR;

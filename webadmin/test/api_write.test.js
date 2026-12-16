@@ -127,6 +127,21 @@ test('the permission check runs again on the diff karidns-zone found', withTools
   assert.deepEqual([dry.body.allowed, dry.body.diff], [false, undefined]);
 }));
 
+test('G1-2: the refusal of a diff names nothing outside the part of a subdomain master', withTools(standard({ diff: [entry('a.sub.example.test.', 'A', null, ['300 A 192.0.2.50']), entry('mail.example.test.', 'A', ['3600 A 192.0.2.9'], null)] }), async (d, { sub }, t) => {
+  const body = { rrsets: [rr('a.sub.example.test', 'A', 300, '192.0.2.50')] };
+  const r = await sub('PATCH', PATCH, { body });
+  is(r, 403, 'forbidden');
+  assert.doesNotMatch(r.text, /mail/);
+  assert.match(r.body.errors[0].text, /A \(a name outside your part of the zone\)/);
+  const dry = await sub('PATCH', PATCH, { body: { ...body, dry_run: true } });
+  is(dry, 200);
+  assert.equal(dry.body.allowed, false);
+  assert.doesNotMatch(dry.text, /mail/);
+  assert.equal(t.calls.length, 2, 'nothing was committed');
+  // what is inside its part is named
+  assert.match((await sub('PATCH', PATCH, { body: { rrsets: [rr('a.sub.example.test', 'MX', 300, '10 m.example.test.')] } })).body.errors[0].text, /MX a\.sub\.example\.test\./);
+}));
+
 test('max_rr: the records in the scope of the grant after the change (A-24)', withTools(standard({ diff: [entry('x.sub.example.test.', 'A', null, ['300 A 192.0.2.1', '300 A 192.0.2.2', '300 A 192.0.2.3'])], check: { records_after: 50 } }), async (d, { root, dom }, t) => {
   const p = await d.makePolicy({ name: 'capped', allowed_types: ['A', 'TXT'], ttl_min: 0, ttl_max: 86400, max_rr: 4 });
   await d.makeUser('capped', 'capped password 12', { grants: [{ role: 'subdomain_master', zone: 'example.test', suffix: 'sub.example.test', policyId: p, schema: '' }] });
@@ -299,6 +314,61 @@ test('zones the API does not edit: a secondary, a zone signed elsewhere, RRsets 
   is(imp, 409, 'tagged-rrset');
   assert.match(imp.body.detail, /use karidns-zone to import/);
 }));
+
+test('F3-1: the zone is looked at again when a change has waited for its lock: given to the signer, signed elsewhere, tagged, made again or deleted meanwhile', withTools(standard(), async (d, { dom }, t) => {
+  // a change that waits for the lock of the zone while `meanwhile` happens in the database (another process)
+  const waits = async (meanwhile, body = www()) => {
+    t.calls.length = 0;
+    const key = 'main/example.test';
+    const release = await d.app.locks.acquire(key);
+    const change = dom('PATCH', PATCH, { body });
+    try {
+      for (let i = 0; i < 400 && d.app.locks.counts.get(key) !== 2; i++) await new Promise((r) => { setTimeout(r, 10); });
+      assert.equal(d.app.locks.counts.get(key), 2, 'the change waits');
+      for (const s of meanwhile) await run(d, s);
+    } finally {
+      release();
+    }
+    return change;
+  };
+  const signer = await waits(["INSERT INTO domainmetadata (domain_id, kind, content) VALUES (1, 'PRESIGNED', '1'), (1, 'X-KARIDNS-SIGNER', '1')"], www({ reload: true }));
+  is(signer, 200);
+  assert.equal(signer.body.reload, 'waiting for the signer');
+  assert.ok(!t.calls.some((c) => c.file === KCTL), 'the unsigned change is not published');
+  is(await waits(["DELETE FROM domainmetadata WHERE domain_id = 1 AND kind = 'X-KARIDNS-SIGNER'"]), 409, 'presigned-zone');
+  assert.equal(t.calls.length, 0);
+  await run(d, 'DELETE FROM domainmetadata WHERE domain_id = 1');
+  is(await waits(["INSERT INTO karidns_record_tags (record_id, location_tag) SELECT id, 'office' FROM records WHERE name = 'www.example.test' AND content = '192.0.2.10'"]), 409, 'tagged-rrset');
+  assert.equal(t.calls.length, 0);
+  await run(d, 'DELETE FROM karidns_record_tags');
+  const other = await waits(['DELETE FROM records WHERE domain_id = 1', 'DELETE FROM domains WHERE id = 1', "INSERT INTO domains (id, name, type) VALUES (77, 'example.test', 'NATIVE')"]);
+  is(other, 409, 'changed');
+  assert.match(other.body.detail, /made again.*nothing was written/);
+  is(await waits(['DELETE FROM domains WHERE id = 77']), 404, 'not-found');
+  assert.equal(t.calls.length, 0);
+}, { 'karictl-config': CTL_CONF }));
+
+test('the zone is looked at again after the check run: another process gave it to the signer, signed it elsewhere or tagged an RRset just before that run', async () => {
+  let before = [];
+  let db;
+  await withTools(async (c) => {
+    if (c.argv.includes('--dry-run')) for (const s of before.splice(0)) await run(db, s);
+    return standard()(c);
+  }, async (d, { dom }, t) => {
+    db = d;
+    const meanwhile = (...list) => { t.calls.length = 0; before = list; return dom('PATCH', PATCH, { body: www({ reload: true }) }); };
+    const signer = await meanwhile("INSERT INTO domainmetadata (domain_id, kind, content) VALUES (1, 'PRESIGNED', '1'), (1, 'X-KARIDNS-SIGNER', '1')");
+    is(signer, 200);
+    assert.equal(signer.body.reload, 'waiting for the signer');
+    assert.ok(!t.calls.some((c) => c.file === KCTL), 'the unsigned change is not published');
+    is(await meanwhile("DELETE FROM domainmetadata WHERE domain_id = 1 AND kind = 'X-KARIDNS-SIGNER'"), 409, 'presigned-zone');
+    assert.equal(t.calls.length, 1, 'the check run and no commit run');
+    await run(d, 'DELETE FROM domainmetadata WHERE domain_id = 1');
+    await run(d, 'DELETE FROM karidns_record_tags');
+    is(await meanwhile("INSERT INTO karidns_record_tags (record_id, location_tag) SELECT id, 'office' FROM records WHERE name = 'www.example.test' AND content = '192.0.2.10'"), 409, 'tagged-rrset');
+    assert.equal(t.calls.length, 1);
+  }, { 'karictl-config': CTL_CONF })();
+});
 
 test('a signer zone: the change is made, the reload waits for the signer; SQLite3 reloads with karictl otherwise', withTools(standard(), async (d, { dom, root }, t) => {
   const reload = await dom('PATCH', PATCH, { body: www({ reload: true }) });

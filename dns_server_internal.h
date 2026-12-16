@@ -350,9 +350,10 @@ struct park_table;
 /* 0.7 reply admission (dns_server_core.c reply_admit()): one source of queries of a worker (its UDP socket of a listen address, or the queue of a router) */
 typedef struct {
   uint32_t drained_ms;               /* when the worker last read it empty (0: not yet) */
-  bool waiting;                      /* not read to the end because the replies waited for the router: read again when they no longer wait */
+  bool waiting;                      /* not read to the end: the replies waited for the router (read again when they no longer wait), or it had its batches of the turn */
   bool paused;                       /* left unread by the admission since it was last read empty (only then are its queries looked at for their age) */
   bool taken;                        /* a batch was taken from it and it was not read empty since (a pause that begins then keeps drained_ms) */
+  uint32_t cut_turn;                 /* the turn (udp_pass_t.turn) in which it last had its batches and was left (admit_src_turn_over()): it is not read again in that turn */
 } admit_src_t;
 /* 0.7 reply admission: a thread's side of one queue to a router (its sends on descriptor fd1 - 1): last_ms, its last send; first_ms, its first send
  * since it last saw the router take everything (0: none); closed_ms, when the admission closed (0: open) */
@@ -392,6 +393,8 @@ typedef struct {
   admit_src_t adm_udp[MAX_BIND_ADDRS];
   admit_src_t adm_ipc[KARIDNS_ROUTER_THREADS_MAX];
   int adm_nwait;
+  bool rx_more;                      /* one of them had its batches of this turn and may hold more: the next kevent() does not wait (admit_src_turn_over()) */
+  uint32_t turn;                     /* the turns of the worker's loop */
   uint32_t adm_now;                  /* the time of the last admission check (ms, reply_admit()) */
   uint32_t rx_clock_ms;              /* 0.7 #402: the batch being run came from a source the admission had left unread (paused): its stale clock (admit_src_t.drained_ms; a
                                       * thief's: the owner's, worker_udp_steal()), admit_now_ms() time; its queries may have waited unread since then, and a query parked
@@ -2321,6 +2324,9 @@ int64_t park_left_ms(const udp_pass_t *w, int64_t now, int64_t *budget);   /* (0
 extern void (*g_test_steal_stale_hook)(int self);           /* (worker_udp_steal(): between a thief's stale decision and its read) */
 bool reply_admit(udp_pass_t *pass, int fd, int f);
 bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, int f, int in_fd);
+extern int g_worker_rx_turn;
+void worker_ipc_rx(udp_pass_t *pass, int active_fd);
+int worker_admit_resume(udp_pass_t *pass, int be_reply_fd);
 bool log_rl_ok(log_rl_t *rl, unsigned long n, unsigned long *held);
 size_t auxlog_rec_cap(void);
 int router_send_clients(int fd, struct mmsghdr *msgs, int n, bool *stuck);

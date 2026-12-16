@@ -9,7 +9,9 @@
 #   - recordSuccess() takes signed_at from the server's clock (the one of karidns_changes.changed_at), not from the signer's;
 #   - the change log is read in pages (more, the cursor moves when a drain ends, every row once) and a log pruned past the cursor is a gap;
 #   - (0.7) recordSuccess() stores the generation the signature left (signed_generation), and catchUp() names a zone whose writer's transaction began before the
-#     signature and committed after it with the serial as signed: by the times (changed_at = the writer's now()) that edit is older than signed_at.
+#     signature and committed after it with the serial as signed: by the times (changed_at = the writer's now()) that edit is older than signed_at;
+#   - (0.7) a statement that waits for a lock, or runs too long, ends in an error and the connection goes on; a server that does not answer at all (a proxy that forwards nothing any more) ends
+#     the connection and is fatal (limits made small here).
 # SKIP (exit 0, with the reason) without node 22, signer/node_modules/pg (npm ci in signer/) or a PostgreSQL server (tests/db/pg_lib.sh).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -41,6 +43,7 @@ PGPORT_=$(pq "SHOW port")
 PGROLE_=$(pq "SELECT current_user")
 cat > "$T/t.mjs" <<EOF
 import assert from 'node:assert/strict';
+import net from 'node:net';
 import { createRequire } from 'node:module';
 import { PgDb } from '$ROOT/signer/lib/db_pg.js';
 const pg = createRequire('$ROOT/signer/package.json')('pg');
@@ -210,6 +213,43 @@ await check('0.7: a writer whose transaction began before the signature and comm
   } finally {
     await w.end();
     await s.end();
+  }
+});
+await check('0.7: the waits have an end: a lock, a long statement, a server that does not answer', async () => {
+  const inTime = (p) => Promise.race([p, new Promise((r, f) => setTimeout(() => f(new Error('no end after 8 s')), 8000))]);
+  let silent = false;
+  const proxy = net.createServer({ allowHalfOpen: true }, (a) => {      // (one that hangs does not end its side when the client does)
+    const b = net.connect('$PGSOCK/.s.PGSQL.$PGPORT_');
+    for (const [x, y] of [[a, b], [b, a]]) { x.on('data', (d) => { if (!silent) y.write(d); }); x.on('error', () => {}); x.on('close', () => y.destroy()); }
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  const fatal = [];
+  const d3 = new PgDb({ Client: pg.Client, conn: { ...conn, host: '127.0.0.1', port: proxy.address().port }, onFatal: (e) => fatal.push(e.message) });
+  d3.limits = { statement: 1500, lock: 500, answer: 1000, end: 1000 };
+  const o = new pg.Client(conn);
+  await o.connect();
+  try {
+    await d3.open();
+    await d3.markDue([A], 1);
+    await o.query('BEGIN; SELECT 1 FROM karidns_signer_state FOR UPDATE');
+    await assert.rejects(inTime(d3.markDue([A], 2)), /lock timeout/);
+    await o.query('ROLLBACK');
+    await d3.markDue([A], 2);
+    await assert.rejects(inTime(d3.query('SELECT pg_sleep(20)')), /statement timeout/);
+    assert.equal((await d3.getMeta(A)).signer, false);
+    assert.deepEqual(fatal, []);
+    silent = true;
+    await assert.rejects(inTime(d3.getMeta(A)), /Query read timeout/);
+    assert.deepEqual(fatal.slice(0, 1), ['the database did not answer in time']);
+    await assert.rejects(inTime(d3.getMeta(A)), /closed|not queryable|terminated/i);      // (at once: nothing waits behind it)
+    await inTime(d3.close());                                                              // (the connection that listens too: the daemon ends)
+    const d4 = new PgDb({ Client: pg.Client, conn: { ...conn, host: '127.0.0.1', port: proxy.address().port }, onFatal: () => {} });
+    d4.limits = d3.limits;
+    await assert.rejects(inTime(d4.open()), /timeout/);                                    // (nor at the start)
+  } finally {
+    await o.end();
+    proxy.close();
+    await inTime(d3.close()).catch(() => {});
   }
 });
 await db.close();

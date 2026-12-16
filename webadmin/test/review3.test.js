@@ -149,6 +149,38 @@ test('R4-21: a page of RRsets holds a bounded number of records: it ends before 
   }
 });
 
+test('G1-1: a page of RRsets holds a bounded size of contents as well: it ends before an RRset that does not fit, and what does not fit is not read', async () => {
+  const d = await deploy();
+  try {
+    await cast(d);
+    const txt = (name, n, size, ttl = 300) => manyRecords(d, name, n, { type: 'TXT', ttl, content: `"${'x'.repeat(size - 2)}"` });
+    const M = PAGE_TEXT;
+    await txt('t1.example.test', 4, M / 8);              // half a page each: two fill a page to the last character
+    await txt('t2.example.test', 4, M / 8);
+    await txt('t3.example.test', 4, M / 8);
+    await txt('t4.example.test', 10, M / 8, 60);         // more than a page
+    await txt('t5.example.test', 1, M + 1);              // one record that is more than a page
+    await txt('t6.example.test', 2, M + 1);
+    await txt('t7.example.test', 1, 10);
+    const root = d.as(await d.login('root', ROOT_PW));
+    let most = 0;                                        // (the most text one statement gave the service)
+    const { tx0 } = d.backend;
+    const all0 = tx0.all.bind(tx0);
+    tx0.all = async (...a) => { const rows = await all0(...a); most = Math.max(most, rows.reduce((n, r) => n + (r.content?.length ?? 0), 0)); return rows; };
+    const all = await pages(root, RR, 'rrsets');
+    assert.deepEqual(all.map((p) => keysOf(p).filter((k) => /^t\d/.test(k))), [
+      ['t1.example.test. TXT 4'], ['t2.example.test. TXT 4', 't3.example.test. TXT 4'], ['t4.example.test. TXT 8'], ['t5.example.test. TXT 1'], ['t6.example.test. TXT 1'], ['t7.example.test. TXT 1'],
+    ]);
+    const got = all.flatMap(keysOf);
+    assert.equal(new Set(got).size, got.length, 'nothing twice');
+    assert.equal(got.length, 7 + 9, 'and nothing left out');
+    assert.deepEqual(all.flatMap((p) => p.rrsets).filter((r) => 'cut' in r).map((r) => [r.name, r.cut, r.record_count, r.ttl]), [['t4.example.test.', true, 10, 60], ['t6.example.test.', true, 2, 300]]);
+    assert.ok(most <= 2 * M + 1, `one statement read ${most} characters`);
+  } finally {
+    await d.close();
+  }
+});
+
 test('R4-21: an RRset of 200,000 records is answered (the lowest TTL is not made from an argument list)', async () => {
   const d = await deploy();
   try {

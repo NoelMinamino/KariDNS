@@ -507,6 +507,76 @@ static void test_fi_delta_hide(void) {
 }
 
 /* ---------------------------------------------------------------------------
+ * A catalog member is to become a zone { }, it leaves the catalog while the file is read (it is kept until the zone is there), and the rebuild fails for lack of memory.  The next configuration
+ * has no such zone: the member, which is in no catalog any more, goes.
+ * ------------------------------------------------------------------------- */
+extern void (*_Atomic snapshot_test_zones_read_hook)(void);
+static server_config_t *g_kept_cfg;
+static void kept_between(void) {
+    fi_pause();
+    cat_run(g_kept_cfg, true, true);
+    fi_resume();
+}
+static void test_fi_member_kept_rebuild_fails(void) {
+    static server_config_t *cfg[2];                          /* (kept: snapshots that wait for their release have zones of them) */
+    char conf[1024], b[2048];
+    snprintf(g_cdir, sizeof(g_cdir), "/tmp/karidns_fi_kept_XXXXXX");
+    assert(mkdtemp(g_cdir));
+    cwrite("d1.zone", "$ORIGIN d1.test.\n$TTL 300\n@ IN SOA ns h 1 7200 3600 1209600 300\n@ IN NS ns\nns IN A 192.0.2.1\n");
+    fi_reset();
+    for (int i = 0; i < 2; i++) {
+        snprintf(conf, sizeof(conf), "view \"default\" { match-clients { any; };\n  zone \"cat1.example\" { type master; file \"%s/cat1.zone\"; catalog-zone yes; masters { 127.0.0.1; }; };\n", g_cdir);
+        if (i) snprintf(conf + strlen(conf), sizeof(conf) - strlen(conf), "  zone \"d1.test\" { type master; file \"%s/d1.zone\"; };\n", g_cdir);
+        snprintf(conf + strlen(conf), sizeof(conf) - strlen(conf), "};\n");
+        cfg[i] = calloc(1, sizeof(*cfg[i]));
+        assert(cfg[i]);
+        if (parse_named_conf(conf, cfg[i]) != 0) { fprintf(stderr, "config rejected:\n%s", conf); abort(); }
+    }
+    g_kept_cfg = cfg[1];
+    unsigned runs = 0, failed = 0;
+    uint64_t gen = 1;
+    FI_SWEEP({
+        fi_pause();
+        snprintf(b, sizeof(b), CATHDR("cat1.example.") "version IN TXT \"2\"\nu1.zones IN PTR d1.test.\n", g_serial++);
+        cwrite("cat1.zone", b);
+        cfg[0]->generation = gen++;
+        atomic_store_explicit(&g_config_db.active, cfg[0], memory_order_release);
+        rebuild_zone_db_from_config(cfg[0], false);
+        snprintf(b, sizeof(b), CATHDR("cat1.example.") "version IN TXT \"2\"\n", g_serial++);
+        cwrite("cat1.zone", b);
+        cfg[1]->generation = gen++;
+        atomic_store_explicit(&g_config_db.active, cfg[1], memory_order_release);
+        atomic_store(&snapshot_test_zones_read_hook, kept_between);
+        fi_resume();
+        const int r = rebuild_zone_db_from_config(cfg[1], false);
+        fi_pause();
+        atomic_store(&snapshot_test_zones_read_hook, NULL);
+        zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+        zone_db_entry_t *d = find_zone_in_view(&s->views[0], "d1.test.");
+        if (r < 0) {
+            failed++;
+            assert(d && d->is_catalog_member);
+        }
+        release_zone_snapshot(s);
+        cfg[0]->generation = gen++;
+        atomic_store_explicit(&g_config_db.active, cfg[0], memory_order_release);
+        rebuild_zone_db_from_config(cfg[0], false);
+        s = acquire_retained_zone_snapshot();
+        assert(find_zone_in_view(&s->views[0], "d1.test.") == NULL);
+        release_zone_snapshot(s);
+        gc_snapshot_wait_idle();
+        zone_retire_process(true);
+        fi_resume();
+        runs++;
+    });
+    fi_reset();
+    atomic_store_explicit(&g_config_db.active, NULL, memory_order_release);
+    tmpdir_remove(g_cdir);
+    printf("  -> a member kept for a zone { } whose rebuild fails: %u runs, the rebuild failed in %u\n", runs, failed);
+    assert(failed > 1);
+}
+
+/* ---------------------------------------------------------------------------
  * The cleanup thread of a retired snapshot cannot be started (pthread_create fails once).  The snapshot stays queued with its garbage
  * (the garbage of every later snapshot waits behind it, the release is in order), and the next try frees all of it: the next publish
  * (case 1) or the control thread's tick (case 2, gc_start_pending()) starts the threads.
@@ -786,6 +856,7 @@ int main(void) {
     test_fi_gc_thread_start();
     test_gc_reclaim_queue();
     test_fi_delta_hide();
+    test_fi_member_kept_rebuild_fails();
     test_fi_catalog_membership();
     test_gc_detach_torn_queue();                 /* last: it leaves the process in the Backend's mode */
     tmpdir_remove(g_cdir);

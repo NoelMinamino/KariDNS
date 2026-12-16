@@ -97,7 +97,7 @@ STATIC_TEST _Atomic int64_t g_ing_fetch_timeout_ms = 30000;    /* (atomic: the t
 STATIC_TEST _Atomic int64_t g_ing_fetch_gone_ms = 20 * 60 * 1000;      /* (more than the 900 seconds a statement may take on PostgreSQL, dns_db_pgsql.c: the loader says then that it failed) */
 /* review 2026-11-23 D-L4: a zone begun on a stream (ZONE_BEGIN) that gets no more data for this long is given up and the stream closed (zone_stalled()); a variable for the unit test */
 STATIC_TEST _Atomic int64_t g_ing_zone_stall_ms = 120000;      /* (atomic: the test changes it while the thread runs) */
-#define ING_FETCH_OUT_MAX (1u << 20)
+#define ING_FETCH_OUT_MAX (4u << 20)      /* (a CONFIG is up to KDB_MAX_BODY, and several can follow each other) */
 
 typedef struct {
   uint64_t generation;
@@ -390,6 +390,10 @@ typedef struct {
   ing_profile_t *fprofiles;
   size_t fnprof, fcprof, fprof_bytes;
   uint64_t fseq;               /* request ids */
+  uint64_t fseq_old;           /* ... up to this one they are of a CONFIG with other views: what still comes for them is thrown away (fetch_renew()) */
+  bool fcfg;                   /* the CONFIG went out on this fetch stream: before it no request does (they wait in freq for fetch_renew()) */
+  uint8_t *fcfg_body;          /* ... its body, for kdb_config_same_views() */
+  size_t fcfg_len;
   uint32_t nfreq;
   uint32_t nsum;                         /* ... of which summary fetches (D1a step 6) */
   bool delta_failed;                     /* the last publication failed (out of memory): the delta interval paces the next try, whatever the garbage says */
@@ -441,6 +445,9 @@ enum { ROUT_NONE = 0, ROUT_APPLIED, ROUT_SHADOWED, ROUT_REJECTED, ROUT_FAILED, R
 static void answer_request(ing_t *g);
 static void fetch_adopt(ing_t *g, int fd);
 static void fetch_drop(ing_t *g);
+static bool fetch_config(ing_t *g, const uint8_t *body, size_t len);
+static void fetch_renew(ing_t *g);
+static void fetch_flush(ing_t *g);
 #ifdef KARIDNS_UNIT_TEST
 _Atomic int db_ingest_test_validate_oom;    /* the next n checks of a zone's image have no memory (zone_image_validate_ex() -2) */
 _Atomic uint64_t db_ingest_test_warm_scan;   /* round 3 ingest-stream#1 and review M2: the items of the warm list a take looked at or moved besides the one it took (0: the takes are O(1)) */
@@ -759,9 +766,15 @@ static void sane_copy(char *dst, size_t cap, const char *s, size_t n) {
  * turned into a view name.  false: no database block, or too many views. */
 static bool build_config(ing_t *g, ing_cfg_t *snap) {
   bool ok = false;
-  db_recon_sources_refresh();
-  rcu_aux_read_lock();
-  const server_config_t *cfg = acquire_config_snapshot();
+  const server_config_t *cfg;
+  for (uint64_t gen = 0, seen;; gen = seen) {            /* (the sources are compared for the configuration the CONFIG is made of: one that came in between is looked at again) */
+    db_recon_sources_refresh();
+    rcu_aux_read_lock();
+    cfg = acquire_config_snapshot();
+    seen = cfg ? cfg->generation : 0;
+    if (seen == gen) break;
+    rcu_aux_read_unlock();
+  }
   if (cfg && cfg->database.enabled) {
     const database_config_t *db = &cfg->database;
     bool sqlite = db->driver && strcmp(db->driver, "sqlite3") == 0;
@@ -2600,6 +2613,7 @@ static void send_config(ing_t *g, const char *why) {
     syslog(LOG_ERR, "[DB] cannot build CONFIG for the loader (no database block, or more than %d views); "
                     "closing the stream", KDB_MAX_CONFIG_VIEWS);
     drop_stream(g);
+    fetch_drop(g);                           /* (the loader's views are not those of the table here any more; the requests that are out wait for the next loader, fetch_renew()) */
     return;
   }
   /* the state machine checks view indexes and limits against the configuration it was sent; a batch in progress keeps
@@ -2607,11 +2621,14 @@ static void send_config(ing_t *g, const char *why) {
   if (!g->in_batch) g->sm.lim.view_count = snap.nviews;
   g->sm.lim.max_zone_records = snap.max_zone_records;
   g->sm.lim.max_zone_bytes = snap.max_zone_bytes;
-  g->fsm.lim = g->sm.lim;                  /* the fetch stream's machine checks against the same configuration */
-  g->fsm.lim.view_count = snap.nviews;     /* (the newest one, also during a batch of the first stream) */
+  g->fsm.lim = g->sm.lim;                  /* the fetch stream's machine checks against the same configuration ... */
+  g->fsm.lim.view_count = KDB_VIEWS_ANY;   /* (... but for the view numbers: an answer is the one of its request, on_fetch_begin(), and one to an earlier request may have a number that is gone) */
   syslog(LOG_INFO, "[DB] sent CONFIG generation %llu to the loader (%s): driver %s, %u view(s)",
          (unsigned long long)snap.generation, why, snap.driver, snap.nviews);
+  const bool renew = fetch_config(g, g->enc.buf + KDB_HEADER_LEN, g->enc.len - KDB_HEADER_LEN);
   send_enc(g);
+  if (renew) fetch_renew(g);
+  if (g->fetch_fd >= 0 && g->fout_off < g->fout_len) fetch_flush(g);
 }
 
 /* does the comma separated list of the loader's drivers contain name? */
@@ -2985,14 +3002,15 @@ static zdir_apex_t *apex_from_begin(const kdb_zone_begin_t *zb, bool want_naddr)
 }
 
 /* The name of view number v as the loader meant it ("" = none): a zone message of a batch reads the table of the batch's
- * CONFIG (batch_table_begin), the fetch stream the newest one (its requests name the views of the newest CONFIG). */
-static const char *view_name_at(const ing_t *g, uint32_t v, bool of_batch) {
-  if (of_batch && g->in_batch) return v < g->b_n ? g->b_names[v] : "";
+ * CONFIG (batch_table_begin).  Not for the fetch stream: there the request says which view it is. */
+static const char *view_name_at(const ing_t *g, uint32_t v) {
+  if (g->in_batch) return v < g->b_n ? g->b_names[v] : "";
   return v < g->nview_names ? g->view_names[v] : "";
 }
 
-/* the job of a ZONE_BEGIN (either stream), with its settings resolved; NULL: out of memory */
-static ing_job_t *job_from_begin(ing_t *g, const kdb_zone_begin_t *zb, bool of_batch) {
+/* the job of a ZONE_BEGIN, with its settings resolved; view_name: the view of the request (the fetch stream), NULL = of the batch.  NULL: out of memory */
+static ing_job_t *job_from_begin(ing_t *g, const kdb_zone_begin_t *zb, const char *view_name) {
+  const bool of_batch = view_name == NULL;
   ing_job_t *j = calloc(1, sizeof(*j));
   if (!j) return NULL;
   j->view = zb->view;
@@ -3003,7 +3021,7 @@ static ing_job_t *job_from_begin(ing_t *g, const kdb_zone_begin_t *zb, bool of_b
   j->rr_count = zb->rr_count;
   j->fetch_id = zb->request_id;
   memcpy(j->digest, zb->digest, KDB_DIGEST_LEN);
-  snprintf(j->view_name, sizeof(j->view_name), "%s", view_name_at(g, zb->view, of_batch));
+  snprintf(j->view_name, sizeof(j->view_name), "%s", of_batch ? view_name_at(g, zb->view) : view_name);
   if (j->view_name[0] == '\0') {
     j->skip = true;
     job_reject(j, "the view is not in the configuration");
@@ -3072,7 +3090,7 @@ static ing_job_t *job_from_begin(ing_t *g, const kdb_zone_begin_t *zb, bool of_b
 }
 
 static void on_zone_begin(ing_t *g, const kdb_msg_t *m) {
-  ing_job_t *j = job_from_begin(g, &m->u.zone_begin, true);
+  ing_job_t *j = job_from_begin(g, &m->u.zone_begin, NULL);
   if (!j) {
     syslog(LOG_ERR, "[DB] out of memory; closing the stream");
     drop_stream(g);
@@ -3112,7 +3130,7 @@ static void on_zone_failed(ing_t *g, const kdb_msg_t *m) {
   atomic_fetch_add_explicit(&g_st.tot_failed, 1, memory_order_relaxed);
   syslog(LOG_WARNING, "[DB] the loader could not read zone '%s' (view %u, id %lld): %s", zf->name,
          (unsigned)zf->view, (long long)zf->source_id, reason);
-  const char *vname = view_name_at(g, zf->view, true);
+  const char *vname = view_name_at(g, zf->view);
   if (vname[0]) {
     /* a zone of the same name in flight must be finished first (it would race on the record) */
     drain_name(g, vname, zf->name);
@@ -3127,7 +3145,7 @@ static void on_zone_failed(ing_t *g, const kdb_msg_t *m) {
 static void on_zone_delete(ing_t *g, const kdb_msg_t *m) {
   const kdb_zone_delete_t *zd = &m->u.zone_delete;
   uint8_t st = KDB_ST_UNCHANGED;
-  const char *vname = view_name_at(g, zd->view, true);
+  const char *vname = view_name_at(g, zd->view);
   if (vname[0]) {
     drain_name(g, vname, zd->name);                      /* a zone of the same name may be in flight */
     int r = dbreg_delete(vname, zd->name, zd->source_id);
@@ -3191,7 +3209,7 @@ static void on_zone_hold(ing_t *g, const kdb_msg_t *m) {
     protocol_error(g, "ZONE_HOLD with the store protocol on");
     return;
   }
-  const char *vname = view_name_at(g, h->view, true);
+  const char *vname = view_name_at(g, h->view);
   if (!vname[0]) return;
   if (h->state == KDB_HOLD_UNSIGNED) {                     /* (a zone the Backend has no version of: it is read as it is) */
     db_signer_unsigned_note(vname, h->name);
@@ -3889,6 +3907,12 @@ static void again_note(const ing_job_t *j, uint32_t serial, int cr) {
   it->norec = norec;
   if (pe != 0 && cr == 0) again_say(it->view, it->zone, pe);
 }
+/* the views got other sources: a version that waits for the store is not written over what the new database lists, which may have the same stamp (no record has this one: the entry goes, again_run()) */
+static void again_sources(void) {
+  for (uint32_t k = 0; k < g_again.n; k++) {
+    if (db_recon_mixed(g_again.a[k].view)) g_again.a[k].st.gen = g_again.a[k].st.time = UINT64_MAX;
+  }
+}
 /* milliseconds to the next write, 0: now; -1: none */
 static int64_t again_wait(void) {
   if (g_again.n == 0 || db_store_full()) return -1;
@@ -3976,7 +4000,7 @@ static void on_manifest_begin(ing_t *g, const kdb_msg_t *m) {
     protocol_error(g, "MANIFEST_BEGIN with the store protocol off");
     return;
   }
-  const char *vname = view_name_at(g, mb->view, true);
+  const char *vname = view_name_at(g, mb->view);
   if (!vname[0]) syslog(LOG_WARNING, "[DB] a manifest pass for view %u, which the configuration does not have; it is ignored", (unsigned)mb->view);
   else later_release(g, vname);                          /* (this view's alone: a source without a change log makes a pass at every change, which says nothing of the database of another view) */
   db_recon_post_begin(mb->batch_id, mb->view, g->sm.lim.view_count, vname, mb->count, g->batch_force);
@@ -4028,7 +4052,7 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
     protocol_error(g, "CHANGES with the store protocol off");
     return;
   }
-  const char *vname = view_name_at(g, c->view, true);
+  const char *vname = view_name_at(g, c->view);
   if (!vname[0]) {
     syslog(LOG_WARNING, "[DB] changes for view %u, which the configuration does not have; they are ignored", (unsigned)c->view);
     return;
@@ -4802,6 +4826,7 @@ static void farm_write(ing_t *g, bool on) {
 static void fetch_drop(ing_t *g) {
   if (g->fetch_fd >= 0) close(g->fetch_fd);              /* the kqueue forgets the descriptor */
   g->fetch_fd = -1;
+  g->fcfg = false;
   g->fwrite_armed = false;
   g->fout_len = g->fout_off = 0;
   g->fresume = false;
@@ -4869,6 +4894,7 @@ static uint16_t fgp_wire(const ing_t *g) {
   return (uint16_t)(v < KDB_FGP_MAX ? v : KDB_FGP_MAX);
 }
 static bool fetch_send_req(ing_t *g, const ing_freq_t *r) {
+  if (!g->fcfg) return g->fetch_fd >= 0;                 /* (a new loader that has not said HELLO: the request goes out after its CONFIG, fetch_renew()) */
 #ifdef KARIDNS_UNIT_TEST
   if (db_ingest_test_fetch_req_hook) db_ingest_test_fetch_req_hook(r->zone);       /* (tests: where the thread was when it made the request) */
 #endif
@@ -6210,11 +6236,68 @@ static void fetch_protocol_error(ing_t *g, const char *reason) {
   fetch_drop(g);
 }
 
-static void fetch_discard(ing_t *g, const kdb_zone_begin_t *zb, const char *why) {
+static void fetch_discard(ing_t *g, uint64_t id, const char *why) {
+  if (id <= g->fseq_old) return;                         /* (an answer to a request that was made again since: expected) */
   g->funsolicited++;
   if (g->funsolicited <= 8)
     syslog(LOG_WARNING, "[DB] the loader sent a zone on the fetch stream that was not asked for (%s); discarded", why);
-  (void)zb;
+}
+
+/* The CONFIG goes out on the fetch stream too, before the first request and whenever it changes: a request is read with the CONFIG that stands before it in the stream, whatever the loader does on
+ * the first stream meanwhile (a load can take minutes there, and it takes a CONFIG between two loads).  true: the views (numbers, names, sources) are not those of the requests that are out, or the
+ * loader is a new one: fetch_renew(). */
+static bool fetch_config(ing_t *g, const uint8_t *body, size_t len) {
+  const bool renew = !g->fcfg || !kdb_config_same_views(g->fcfg_body, g->fcfg_len, body, len);
+  if (g->fetch_fd < 0) return renew;
+  uint8_t *const nb = malloc(len);
+  kdb_enc_reset(&g->fenc);
+  if (!nb || kdb_enc_raw_msg(&g->fenc, KDB_T_CONFIG, body, len) != 0 || !fetch_queue(g)) {
+    free(nb);
+    if (g->fetch_fd >= 0) {                              /* (a loader with the CONFIG of before must get no request) */
+      syslog(LOG_ERR, "[DB] out of memory for the CONFIG of the fetch stream; closing it");
+      fetch_drop(g);
+    }
+    return true;
+  }
+  memcpy(nb, body, len);
+  free(g->fcfg_body);
+  g->fcfg_body = nb;
+  g->fcfg_len = len;
+  g->fcfg = true;
+  return renew;
+}
+
+/* Every request that is out is made again with the number its view has now, under a new id: the answers to the old ids may be data of another view, or of the database the view had before, and are
+ * thrown away (fetch_discard()).  The loader drops the old requests it has not begun when it reads the CONFIG.  A view that left ends its requests. */
+static void fetch_renew(ing_t *g) {
+  drain_all(g);                                          /* (the bodies that came whole before the CONFIG are installed, in the view they were asked for) */
+  again_sources();
+  g->fseq_old = g->fseq;
+  if (g->fcur) {                                         /* (the one that is being received is read through) */
+    g->fcur->skip = g->fcur->unsolicited = true;
+    g->fcur->lk_skip = false;
+  }
+  for (uint32_t i = 0; i < ING_FETCH_MAX && g->nfreq > 0; i++) {
+    ing_freq_t *const r = &g->freq[i];
+    if (!r->active) continue;
+    if (r->lk && r->lkst == LKS_SKIP) {                  /* 0.7: a lookup whose body was not wanted has nothing left to wait for */
+      fetch_complete(g, r, true, NULL);
+      continue;
+    }
+    const int vi = view_db_index(g, r->view_name);
+    if (vi < 0) {
+      fetch_complete(g, r, false, "the view takes no zones from the database any more");
+      continue;
+    }
+    if (g->req_wait && g->req_fetch_id == r->id) g->req_fetch_id = g->fseq + 1;
+    r->id = ++g->fseq;
+    r->view = (uint16_t)vi;
+    r->body_seen = false;
+    if (r->lk && r->lkst == LKS_ASK && r->mode == KDB_FETCH_LOOKUP_FULL && !(g->loader_feat & KDB_FEAT_LOOKUP_BODY)) r->mode = KDB_FETCH_LOOKUP;
+    r->sent_ms = dns_mono_ms();
+    late_set(g, r, false);
+    (void)fetch_send_req(g, r);
+  }
 }
 
 static void on_fetch_begin(ing_t *g, const kdb_zone_begin_t *zb) {
@@ -6240,13 +6323,13 @@ static void on_fetch_begin(ing_t *g, const kdb_zone_begin_t *zb) {
     j->skip = j->unsolicited = true;
     j->fetch_id = zb->request_id;
     if (wanted) j->lk_skip = true;                       /* (the end of the body is the end of the request) */
-    else fetch_discard(g, zb, r ? (r->lk ? "it is not the body the lookup's answer announced" : "it is not what the request wants") : "no such request");
+    else fetch_discard(g, zb->request_id, r ? (r->lk ? "it is not the body the lookup's answer announced" : "it is not what the request wants") : "no such request");
     job_free(g->fcur);
     g->fcur = j;
     return;
   }
   prof_swap(g);
-  ing_job_t *j = job_from_begin(g, zb, false);
+  ing_job_t *j = job_from_begin(g, zb, r->view_name);
   prof_swap(g);
   if (!j) {
     syslog(LOG_ERR, "[DB] out of memory; closing the fetch stream");
@@ -6288,7 +6371,7 @@ static void on_fetch_failed(ing_t *g, const kdb_zone_failed_t *zf) {
   fetch_profiles_clear(g);
   ing_freq_t *r = fetch_find(g, zf->request_id);
   if (!r || r->view != zf->view || !domain_names_match_ci(r->zone, zf->name)) {
-    fetch_discard(g, NULL, "a failure of no request");
+    fetch_discard(g, zf->request_id, "a failure of no request");
     return;
   }
   char reason[KDB_REASON_LEN];
@@ -6312,7 +6395,7 @@ static void on_fetch_failed(ing_t *g, const kdb_zone_failed_t *zf) {
 static void on_lookup_result(ing_t *g, const kdb_lookup_result_t *l) {
   ing_freq_t *r = fetch_find(g, l->request_id);
   if (!r || !r->lk || r->lkst != LKS_ASK || r->view != l->view) {      /* (not a lookup, or answered already: a second answer, and a body that follows it, are no part of the request) */
-    fetch_discard(g, NULL, "an answer of no lookup");
+    fetch_discard(g, l->request_id, "an answer of no lookup");
     return;
   }
   lookup_hist(dns_mono_ns() - r->lk_t0);
@@ -6542,29 +6625,13 @@ static void fetch_adopt(ing_t *g, int fd) {
   ing_cfg_t snap;
   snapshot_cfg(&snap);
   kdb_limits_t lim = { snap.max_zone_records ? snap.max_zone_records : KDB_DEFAULT_MAX_ZONE_RECORDS,
-                       snap.max_zone_bytes ? snap.max_zone_bytes : KDB_DEFAULT_MAX_ZONE_BYTES, snap.nviews ? snap.nviews : KDB_VIEWS_ANY };
+                       snap.max_zone_bytes ? snap.max_zone_bytes : KDB_DEFAULT_MAX_ZONE_BYTES, KDB_VIEWS_ANY };
   kdb_framer_init(&g->ffr, KDB_FROM_LOADER, g->fbody, KDB_MAX_BODY);
   g->fresume = false;
   kdb_sm_init_fetch(&g->fsm, &lim);
   kdb_enc_reset(&g->fenc);
   g->fout_len = g->fout_off = 0;
-  syslog(LOG_INFO, "[DB] loader fetch stream connected");
-  for (uint32_t i = 0; i < ING_FETCH_MAX && g->fetch_fd >= 0; i++)      /* what a restarted loader has not answered is asked again */
-    if (g->freq[i].active) {
-      ing_freq_t *r = &g->freq[i];
-      if (r->lk) {                                       /* 0.7: a lookup whose body was not wanted has nothing left to wait for; the others are asked again, with the mode the loader answers */
-        r->body_seen = false;
-        if (r->lkst == LKS_SKIP) {
-          fetch_complete(g, r, true, NULL);
-          continue;
-        }
-        if (r->lkst == LKS_ASK && r->mode == KDB_FETCH_LOOKUP_FULL && !(g->loader_feat & KDB_FEAT_LOOKUP_BODY)) r->mode = KDB_FETCH_LOOKUP;      /* (the new loader has not said it has the body: it is asked what every loader that looks up answers) */
-      }
-      r->sent_ms = dns_mono_ms();
-      late_set(g, r, false);
-      (void)fetch_send_req(g, r);
-    }
-  if (g->fetch_fd >= 0 && g->fout_off < g->fout_len) fetch_flush(g);
+  syslog(LOG_INFO, "[DB] loader fetch stream connected");      /* (what a restarted loader has not answered is asked again after its HELLO, with its CONFIG: fetch_renew()) */
 }
 
 /* D1a step 7: the cache thread makes the hot list (design 8.4), a slice at a time, every hot-list-interval; only with memory-limit (the frequencies are kept then)
@@ -6901,6 +6968,7 @@ static void xr_run(ing_t *g) {
     g_xr_later = keep;
   }
   if (atomic_load_explicit(&g_xr_n, memory_order_acquire) == 0) return;
+  uint32_t ran = 0;
   for (;;) {
     pthread_mutex_lock(&g_xr_mu);
     xr_job_t *q = g_xr_head;
@@ -6921,16 +6989,17 @@ static void xr_run(ing_t *g) {
       q->next = g_xr_later;
       g_xr_later = q;
     }
-    xfr_store_db_job_done();
+    ran++;
   }
   static uint64_t said;
   const uint64_t all = g_xr_restored + g_xr_dropped + g_xr_waiting;
+  if (ran) apply_delta(g);                               /* (the restored zones answer now, not at the next delta of the batch; also one that the loader's job registered before its restore job ran) */
   if (all != said) {
     said = all;
-    apply_delta(g);                                      /* (the restored zones answer now, not at the next delta of the batch) */
     syslog(LOG_NOTICE, "[DB] secondaries: %" PRIu64 " database secondary zone(s) restored from their stored copies, %" PRIu64 " copy(ies) of zones no longer in the database deleted, %" PRIu64 " wait for the loader",
            g_xr_restored, g_xr_dropped, g_xr_waiting);
   }
+  while (ran-- > 0) xfr_store_db_job_done();             /* (after the delta: the start waits for the jobs, and then the queries have to find the zones) */
 }
 
 /* review 2026-11-23 D-L4: a zone begun on a stream and never finished.  The loader builds the messages of a zone in memory before it writes the first

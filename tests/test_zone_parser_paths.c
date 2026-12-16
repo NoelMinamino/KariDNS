@@ -3383,8 +3383,77 @@ static void test_r3z1_linear_checks(void) {
     printf("  -> R3-Z1 passed.\n");
 }
 
+/* Out of memory while a tag line is read or a name is completed: the load fails.  A zone that loads has every record with its whole name and its tag (a
+ * record without its tag is for every client).  Each room in the last pool the arena may have is tried, so that every allocation is once the first
+ * that fails; some lines after the directives need no memory and would be read all the same. */
+static void test_out_of_memory_names_and_tags(void) {
+    printf("[TEST] Zone parser: out of memory for a tag or a name fails the load...\n");
+    char dir[] = "/tmp/karidns_zpoomXXXXXX", inc[64], incz[128];
+    assert(mkdtemp(dir));
+    snprintf(inc, sizeof(inc), "%s/i.zone", dir);
+    snprintf(incz, sizeof(incz), "$INCLUDE %s an-origin-of-more-than-sixteen-octets\n", inc);
+    FILE *f = fopen(inc, "w");
+    assert(f && fputs("w A 192.0.2.1\n", f) >= 0 && fclose(f) == 0);
+    const struct { const char *text, *name, *loc, *ecs, *rd; } T[] = {
+        { "$LOCATION office-with-a-name-of-more-than-sixteen-octets\nw.example. A 192.0.2.1\n", "w.example.", "office-with-a-name-of-more-than-sixteen-octets", NULL, "192.0.2.1" },
+        { "$ECS-SUBNET office-with-a-name-of-more-than-sixteen-octets\nw.example. A 192.0.2.1\n", "w.example.", NULL, "office-with-a-name-of-more-than-sixteen-octets", "192.0.2.1" },
+        { "$ORIGIN an-origin-of-more-than-sixteen-octets\nw A 192.0.2.1\n", "w.an-origin-of-more-than-sixteen-octets.example.", NULL, NULL, "192.0.2.1" },
+        { incz, "w.an-origin-of-more-than-sixteen-octets.example.", NULL, NULL, "192.0.2.1" },
+        { "w A 192.0.2.1\n", "w.example.", NULL, NULL, "192.0.2.1" },
+        { "\\119.example. A 192.0.2.1\n", "w.example.", NULL, NULL, "192.0.2.1" },
+        { "w.example. CNAME t\n", "w.example.", NULL, NULL, "t.example." },
+        { "w.example. CNAME \\116.example.\n", "w.example.", NULL, NULL, "t.example." },
+        { "w.example. CNAME @\n", "w.example.", NULL, NULL, "example." },
+        { "$ORIGIN .\nw.example. CNAME t\n", "w.example.", NULL, NULL, "t." },
+    };
+    for (size_t i = 0; i < N(T); i++) {
+        int failed = 0, loaded = 0;
+        for (size_t room = 0; room <= 2048; room += 16) {
+            char text[256];
+            snprintf(text, sizeof(text), "$TTL 300\n%s", T[i].text);
+            zone_arena_t a;
+            zone_arena_init(&a);
+            assert(arena_alloc(&a, 16) != NULL);
+            a.current_pool_idx = a.current_pool_cap - room;
+            char **pools = calloc(ZONE_ARENA_MAX_POOLS, sizeof(char *));
+            assert(pools);
+            pools[ZONE_ARENA_MAX_POOLS - 1] = a.data_pools[0];
+            free(a.data_pools);
+            a.data_pools = pools;
+            a.data_pool_cap = a.data_pool_count = ZONE_ARENA_MAX_POOLS;
+            char *visited_paths[16] = { 0 };
+            dev_t visited_devs[16] = { 0 };
+            ino_t visited_inos[16] = { 0 };
+            parse_error_t err;
+            memset(&err, 0, sizeof(err));
+            parse_context_t ctx = { .base_dir = dir, .default_origin = i == 8 ? "example" : "example.", .is_standalone_mode = true, .err_out = &err,
+                                    .visited_paths = visited_paths, .visited_devs = visited_devs, .visited_inos = visited_inos, .visited_cap = 16,
+                                    .load_file_cb = zt_load_file_cb };
+            if (parse_zone_fast(text, strlen(text), &a, &ctx) < 0) {
+                failed++;
+                assert(err.error_message);
+            } else {
+                const dns_record_t *r = &a.records[0];
+                loaded++;
+                assert(a.count == 1 && r->rdata_count == 1);
+                const char *loc = r->bind_location_tag ? r->bind_location_tag : "none", *ecs = r->ecs_subnet_tag ? r->ecs_subnet_tag : "none";
+                const bool ok = strcmp(r->name, T[i].name) == 0 && strcmp(r->rdata[0], T[i].rd) == 0 &&
+                                strcmp(loc, T[i].loc ? T[i].loc : "none") == 0 && strcmp(ecs, T[i].ecs ? T[i].ecs : "none") == 0;
+                if (!ok) fprintf(stderr, "room %zu: loaded as %s %s (location %s, ecs %s) from\n%s", room, r->name, r->rdata[0], loc, ecs, text);
+                assert(ok);
+            }
+            zone_arena_destroy(&a);
+        }
+        if (!failed || !loaded) fprintf(stderr, "case %zu: %d loads failed, %d did not\n", i, failed, loaded);
+        assert(failed > 0 && loaded > 0);
+    }
+    unlink(inc);
+    rmdir(dir);
+}
+
 int main(void) {
     printf("=== Starting Zone Parser Path Coverage Tests ===\n");
+    test_out_of_memory_names_and_tags();
     test_r3_pr3_zone_parser();
     test_review_2026_11_22();
     test_low_l4_zone_parser();
