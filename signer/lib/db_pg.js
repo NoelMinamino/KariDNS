@@ -18,6 +18,7 @@ const LOCK_MS = 60000;
 // for the connection that only listens.
 const ANSWER_MS = 60000;
 const KEEPALIVE_MS = 60000;
+const END_MS = 5000;                    // how long close() waits for the server to end its side of a connection
 const LOCK_KEY = "'karidns-signer:' || coalesce(current_schema(), '') || ':' || $1::text";
 // The identity of the server, read with the snapshot on every look (the rule and the reasons: dns_db_pgsql.c SERVER_IDENT_SQL, the same text): system
 // identifier (when the role may read it), start time of the postmaster, the last checkpoint (crash recovery ends with one).  NULL when the role may not
@@ -46,12 +47,12 @@ export class PgDb {
     this.epoch = null;                  // the life of the server the cursor was taken under (changesStart, changesSince)
     this.done = null;                   // what the drains before handed out: { cursor they ended at, hw: the highest seq, snap: the first snapshot of the last } (F-50)
     this.changesPage = CHANGES_PAGE;    // (the tests make it small)
-    this.limits = { statement: STATEMENT_MS, lock: LOCK_MS, answer: ANSWER_MS };      // (these too)
+    this.limits = { statement: STATEMENT_MS, lock: LOCK_MS, answer: ANSWER_MS, end: END_MS };      // (these too)
   }
 
   async open() {
     const { statement, lock, answer } = this.limits;
-    const conn = { ...this.conn, keepAlive: true, keepAliveInitialDelayMillis: KEEPALIVE_MS, query_timeout: statement + answer };
+    const conn = { connectionTimeoutMillis: answer, ...this.conn, keepAlive: true, keepAliveInitialDelayMillis: KEEPALIVE_MS, query_timeout: statement + answer };      // (connect_timeout of the conninfo goes first)
     this.c = new this.Client(conn);
     this.l = new this.Client(conn);
     for (const cl of [this.c, this.l]) cl.on('error', (e) => this.onFatal?.(e));
@@ -78,10 +79,16 @@ export class PgDb {
     await this.l.query('LISTEN karidns_changes');
   }
 
+  // (a server that hangs never ends its side of a connection: its socket is closed after END_MS, so that the daemon ends)
   async close() {
-    for (const cl of [this.c, this.l]) {
-      try { await cl?.end(); } catch { /* gone */ }
-    }
+    await Promise.all([this.c, this.l].map(async (cl) => {
+      let timer;
+      try {
+        await Promise.race([cl?.end(), new Promise((resolve) => { timer = setTimeout(resolve, this.limits.end); })]);
+      } catch { /* gone */ }
+      clearTimeout(timer);
+      cl?.connection?.stream?.destroy();
+    }));
     this.c = null;
     this.l = null;
     this.wake();

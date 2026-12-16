@@ -652,8 +652,10 @@ written.
 an error after 15 minutes, and after 1 minute of waiting for a lock: what it was
 for is tried again, as after any error. When the server does not answer at all
 (it hangs, or the network is gone), the signer gives the connection up after 16
-minutes at the latest, stops with exit status 1, and the rc script starts it
-again 10 s later. Before, it waited without an end and signed nothing.
+minutes at the latest, waits for the zones that are being signed, stops with
+exit status 1, and the rc script starts it again 10 s later. At the start it
+waits 1 minute for a connection (\fBconnect_timeout\fR of the conninfo changes
+that). Before, it waited without an end and signed nothing.
 .SH THE SERVER WAITS FOR THE SIGNER
 A change to a signed zone (by the WebAdmin, a script, \fBkaridns\-zone
 import\fR) puts records into the database that have no valid signature yet. A

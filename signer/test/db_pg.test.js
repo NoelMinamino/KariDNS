@@ -91,6 +91,14 @@ test('a statement and the wait for a lock have an end; a server that does not an
   assert.deepEqual([fatal, main.ended], [['the database did not answer in time'], true]);
   main.end = async () => { throw new Error('gone'); };                    // (nobody waits for the end)
   await assert.rejects(db.dropState(1), /Query read timeout/);
+  // the end of the connections waits for the server too: not without an end
+  assert.deepEqual([main.opts.connectionTimeoutMillis, listener.opts.connectionTimeoutMillis], [60000, 60000]);
+  db.limits.end = 50;
+  let destroyed = 0;
+  listener.end = () => new Promise(() => {});
+  for (const c of [main, listener]) c.connection = { stream: { destroy: () => { destroyed++; } } };
+  await db.close();
+  assert.equal(destroyed, 2);
 });
 
 test('a connection error is fatal', async () => {

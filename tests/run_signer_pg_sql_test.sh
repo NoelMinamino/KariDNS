@@ -218,14 +218,14 @@ await check('0.7: a writer whose transaction began before the signature and comm
 await check('0.7: the waits have an end: a lock, a long statement, a server that does not answer', async () => {
   const inTime = (p) => Promise.race([p, new Promise((r, f) => setTimeout(() => f(new Error('no end after 8 s')), 8000))]);
   let silent = false;
-  const proxy = net.createServer((a) => {
+  const proxy = net.createServer({ allowHalfOpen: true }, (a) => {      // (one that hangs does not end its side when the client does)
     const b = net.connect('$PGSOCK/.s.PGSQL.$PGPORT_');
     for (const [x, y] of [[a, b], [b, a]]) { x.on('data', (d) => { if (!silent) y.write(d); }); x.on('error', () => {}); x.on('close', () => y.destroy()); }
   });
   await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
   const fatal = [];
   const d3 = new PgDb({ Client: pg.Client, conn: { ...conn, host: '127.0.0.1', port: proxy.address().port }, onFatal: (e) => fatal.push(e.message) });
-  d3.limits = { statement: 1500, lock: 500, answer: 1000 };
+  d3.limits = { statement: 1500, lock: 500, answer: 1000, end: 1000 };
   const o = new pg.Client(conn);
   await o.connect();
   try {
@@ -242,6 +242,10 @@ await check('0.7: the waits have an end: a lock, a long statement, a server that
     await assert.rejects(inTime(d3.getMeta(A)), /Query read timeout/);
     assert.deepEqual(fatal.slice(0, 1), ['the database did not answer in time']);
     await assert.rejects(inTime(d3.getMeta(A)), /closed|not queryable|terminated/i);      // (at once: nothing waits behind it)
+    await inTime(d3.close());                                                              // (the connection that listens too: the daemon ends)
+    const d4 = new PgDb({ Client: pg.Client, conn: { ...conn, host: '127.0.0.1', port: proxy.address().port }, onFatal: () => {} });
+    d4.limits = d3.limits;
+    await assert.rejects(inTime(d4.open()), /timeout/);                                    // (nor at the start)
   } finally {
     await o.end();
     proxy.close();
