@@ -2112,6 +2112,16 @@ static int ctlcap_connect(const struct sockaddr_un *sun, int *fd_out) {
     return strncmp(b, "CHALLENGE ", 10) == 0 ? 1 : -1;
 }
 
+/* end a connection of ctlcap_connect() and wait until the server has closed its side as well (bounded by the time-out of the socket): after that its descriptor is
+ * free.  A plain close() leaves that to a later moment of the control thread: a descriptor came free while the child below had just used up all of them.
+ * false: the server did not close it in time */
+static bool ctlcap_close_wait(int fd) {
+    char e;
+    const bool ended = shutdown(fd, SHUT_WR) == 0 && recv(fd, &e, 1, 0) == 0;
+    close(fd);
+    return ended;
+}
+
 static void test_control_connection_cap_and_emfile(void) {
     printf("[TEST] Server Core: R2-2 control connections are capped (%d) and the socket pauses on EMFILE...\n", CTRL_CLIENTS_MAX);
     server_config_t cfg;
@@ -2172,7 +2182,7 @@ static void test_control_connection_cap_and_emfile(void) {
     }
     if (r != 1) printf("  [state] no challenge after a held connection was closed (last %d, %d tries)\n", r, tries);
     assert(r == 1);
-    for (int k = 0; k < CTRL_CLIENTS_MAX; k++) if (held[k] >= 0) close(held[k]);
+    for (int k = 0; k < CTRL_CLIENTS_MAX; k++) if (held[k] >= 0) (void)ctlcap_close_wait(held[k]);   /* (false: the server had ended it itself, after 5 s) */
     test_stop_thread(th);
 
     /* B. EMFILE: in a child, whose descriptors can be used up without harm to this process */
@@ -2190,7 +2200,7 @@ static void test_control_connection_cap_and_emfile(void) {
         {                                                /* the control socket is registered after the signals: a connection that gets its challenge says it is */
             int pfd;
             if (ctlcap_connect(&sun, &pfd) != 1) _exit(13);
-            close(pfd);
+            if (!ctlcap_close_wait(pfd)) _exit(14);          /* (its descriptor in this process must be free before the rest is used up) */
         }
         struct rlimit rl;
         if (getrlimit(RLIMIT_NOFILE, &rl) != 0) _exit(7);
