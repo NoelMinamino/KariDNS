@@ -493,7 +493,7 @@ Zone of 1,000 records, one page of 500: 5 to 7 ms (SQLite3), 8 to 17 ms (Postgre
 | a write: 403 `totp-required` | a global master's session before its TOTP step | enrol and confirm ([The first login](#totp-the-first-login)) |
 | 500 `internal` | a bug or a broken installation; the body has only the request id | find the id in the log |
 | 503 `busy` | the pool of tool runs is full (`workers` + 64), or the database is busy (SQLite3: a write waits up to 5 s for the write lock of another process, for instance `karidns-zone apply`, trying again every 5 to 100 ms; the reads, such as the authentication of the other requests and the health check, go on between the tries, and wait in the same way for a COMMIT of another process; a write that has its lock but waits at COMMIT for a reader of another process is held for at most the same 5 s) | retry; raise `workers` |
-| 409 `changed` | the zone kept changing under the request (another writer, the signer) | retry |
+| 409 `changed` | the zone kept changing under the request (another writer, the signer), or was deleted and made again while the request waited | retry |
 | a change is in the database but the DNS answer is old | no reload was asked for | `POST .../reload`, or `reload: true`, or `reload-after-change = yes`; a zone the signer keeps signed is reloaded by the signer |
 
 ## SEE ALSO
