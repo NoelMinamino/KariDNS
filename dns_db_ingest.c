@@ -3492,6 +3492,7 @@ static bool later_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, int64_t *si
     if (at <= now) {
       const int vi = view_db_index(g, g->lt[k].view);
       if (vi < 0 || !db_recon_held(g->lt[k].zid)) {      /* (the zone changed: the scan asks for it; or the view left) */
+        if (g->lt[k].np) bulk_kick(g);                   /* (the thread that changed the record may not have said so yet: sec_settle()) */
         g->lt[k] = g->lt[--g->lt_n];
         continue;
       }
@@ -3543,10 +3544,16 @@ static bool later_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, int64_t *si
 static void sec_settle(ing_t *g) {
   if (g->sec_came || !g->sec_asked || g->bg_on || g->lt_over_ms) return;
   if (dbv_any_away(g, NULL) || dbv_any_quiet(g)) return;
-  for (uint32_t i = 0; i < ING_FETCH_MAX && g->nfreq > 0; i++)
-    if (g->freq[i].active && (g->freq[i].bulk || g->freq[i].nonstore || g->freq[i].st.np)) return;
   for (uint32_t k = 0; k < g->lt_n; k++)
     if (g->lt[k].np) return;                             /* (a primary of the list has its image, or is not ready by its own record) */
+  for (uint32_t i = 0; i < ING_FETCH_MAX && g->nfreq > 0; i++) {
+    const ing_freq_t *r = &g->freq[i];
+    db_stamp_t now;
+    int64_t sid;
+    if (!r->active) continue;
+    if (r->bulk || r->nonstore || r->st.np) return;
+    if (r->st_valid && db_store_zone_stamp(r->view_name, r->zone, &now, &sid) && now.np) return;      /* (asked for by a query as a primary, and a secondary since: the scan passed it, as it was on its way) */
+  }
   drain_all(g);                                          /* (what came is installed ... */
   apply_delta(g);                                        /* ... and queries find it) */
   if (g->delta_failed && dbreg_pending_count() > 0) return;      /* (no memory for the index: made again) */

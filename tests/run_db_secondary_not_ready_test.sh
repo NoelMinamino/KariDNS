@@ -32,7 +32,7 @@ stop_pid() {   # stop_pid PID CONF: TERM, a bounded wait for the manager (it sto
 cleanup() {
     stop_pid "$SRV" "$T/s.conf"
     stop_pid "$P1" "$T/p1.conf"
-    [ -n "$ALIAS" ] && { ifconfig lo0 inet "$ALIAS" -alias 2>/dev/null || ifconfig lo inet "$ALIAS" -alias 2>/dev/null; }
+    [ -n "$ALIAS" ] && ifconfig lo0 inet "$ALIAS" -alias 2>/dev/null
     if [ -n "${KARI_KEEP:-}" ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
@@ -156,8 +156,8 @@ is gone.par.test NXDOMAIN "no zone any more"
 is bad.par.test NXDOMAIN "settings that the loader refuses"
 is key.par.test NXDOMAIN "settings that the server refuses"
 
-if ! ifconfig lo0 2>/dev/null | grep -q "inet 127.0.0.2 "; then
-    if ifconfig lo0 inet 127.0.0.2/32 alias 2>/dev/null || ifconfig lo inet 127.0.0.2/32 alias 2>/dev/null; then ALIAS=127.0.0.2
+if [ "$(uname -s)" != "Linux" ] && ! ifconfig lo0 2>/dev/null | grep -q "inet 127.0.0.2 "; then
+    if ifconfig lo0 inet 127.0.0.2/32 alias 2>/dev/null; then ALIAS=127.0.0.2
     else fail "the loopback address 127.0.0.2 cannot be added, the part with two views is not run"; exit 1; fi
 fi
 echo "== 5. two views, the database of one of them cannot be read"
