@@ -7879,7 +7879,7 @@ records for some clients as they are; when every record of the RRset is for some
 clients, a CNAME, DNAME or WKS is added beside them, and a SOA replaces one of
 them. Deleting an RRset, or everything at a name, likewise removes only the
 records that every client sees. The records for some clients do not count in a
-prerequisite that gives the records of an RRset, nor as the last NS record of
+prerequisite, nor as the last NS record of
 the zone, which is never deleted. An update that changes nothing (only
 prerequisites, or only ignored or already present records) answers NOERROR
 without changing the serial or sending NOTIFY.

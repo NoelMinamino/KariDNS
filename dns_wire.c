@@ -5409,11 +5409,11 @@ static bool update_rec_is_at(const dns_record_t *rec, const char *name) {
     return rec->name && strcasecmp(rec->name, name) == 0; // name == NULL は削除済み (tombstone)
 }
 
-/* 同じ名前に、type_code == type (type 255 は全型) のレコードがあるか。*/
+/* 同じ名前に、type_code == type (type 255 は全型) のレコードがあるか。位置やタグのある RR は数えない (値のある前提条件と同じ)。*/
 static bool update_zone_has(const zone_arena_t *arena, const char *name, uint16_t type) {
     for (int k = update_bucket_head(arena, name); k != -1; k = arena->records[k].next_record) {
         const dns_record_t *r = &arena->records[k];
-        if (update_rec_is_at(r, name) && (type == 255 || r->type_code == type)) return true;
+        if (update_rec_is_at(r, name) && (type == 255 || r->type_code == type) && !dns_record_is_restricted(r)) return true;
     }
     return false;
 }
@@ -5677,9 +5677,9 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
         /* update-policy: nothing has been changed yet, so a refusal leaves the zone as it is (lib/ns/update.c: "denied by update-policy" is REFUSED) */
         if (pol) {
             if (class_val == 255 && type == 255) {
-                /* every RRset of the name goes: each type that is there must be allowed (ssu_checkall()) */
+                /* every RRset of the name goes: each type that is there must be allowed (ssu_checkall()); not the records with a location or a tag, which stay */
                 for (int k = update_bucket_head(standby, name); k != -1; k = standby->records[k].next_record) {
-                    if (!update_rec_is_at(&standby->records[k], name)) continue;
+                    if (!update_rec_is_at(&standby->records[k], name) || dns_record_is_restricted(&standby->records[k])) continue;
                     if (!update_policy_allows(pol, signer, name, standby->records[k].type_code)) { update_deny(out, name, standby->records[k].type_code); return 5; } // REFUSED
                 }
             } else if (!update_policy_allows(pol, signer, name, type)) {
