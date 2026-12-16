@@ -344,7 +344,7 @@ test('a page of RRsets is two statements: the keys, then the records of those na
   assert.equal(tx.log.length, 2);
   assert.match(tx.log[0][0], /^SELECT k\.name, upper\(k\.type\) AS type FROM "public"\.records k WHERE k\.domain_id = \$1 .* GROUP BY k\.name, upper\(k\.type\) ORDER BY k\.name, upper\(k\.type\) LIMIT \$\d+$/);
   assert.equal(tx.log[0][1].at(-1), 3, 'one more than the page');
-  assert.match(tx.log[1][0], /^SELECT k\.id, k\.name, upper\(k\.type\) AS type, .* FROM "public"\.records k WHERE k\.domain_id = \$1 .* AND k\.name = ANY\(\$4::text\[\]\) ORDER BY k\.name, upper\(k\.type\), k\.id LIMIT \$5$/);
+  assert.match(tx.log[1][0], /\(SELECT k\.id, k\.name, upper\(k\.type\) AS type, .* FROM "public"\.records k WHERE k\.domain_id = \$1 .* AND k\.name = ANY\(\$4::text\[\]\)\s+ORDER BY k\.name, upper\(k\.type\), k\.id LIMIT \$5\) p\) s\s+WHERE /);
   assert.deepEqual(tx.log[1][1], [7, 'example.test', '.example.test', ['a.example.test'], S.PAGE_RECORDS + 1]);
   assert.deepEqual(rows.map((r) => `${r.id} ${r.name} ${r.type}`), ['1 a.example.test A', '3 a.example.test MX'], 'the TXT of the same name is for the next page');
   assert.deepEqual([rows[1].disabled, more, cut], [true, true, null]);

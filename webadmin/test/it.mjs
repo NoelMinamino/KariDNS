@@ -257,6 +257,21 @@ const d2Tok = (await D2.do('POST', '/tokens', { body: { name: 'before', password
 eq('a password is changed with the old one', [type(await D2.do('POST', '/auth/password', { body: { current: 'wrong password 12', new: 'a new password 123' } })), (await D2.do('POST', '/auth/password', { body: { current: 'Sunrise-Harbor-42', new: 'a new password 123' } })).status, (await login('dom', 'a new password 123')).status], ['wrong-password', 200, 200]);
 eq('...and the tokens made with the old one are revoked (R4-4)', (await call('GET', '/auth/me', { token: d2Tok })).status, 401);
 
+// (here: no other session waits meanwhile)  G1-1: 400 RRsets of one TXT record of 100 strings (25,599 characters, or 50,810 as "\# 25400 ...", which is how it can be stored) are more than the 8 MiB of a page
+const fat = Array(100).fill(`"${'x'.repeat(253)}"`).join(' ');
+const fatZone = ['$ORIGIN fat.test.', '$TTL 300', '@ SOA ns1 hostmaster 1 7200 3600 1209600 300', '@ NS ns1', 'ns1 A 192.0.2.1', ...Array.from({ length: 400 }, (_, i) => `t${1000 + i} TXT ${fat}`)].join('\n');
+const fatMade = await admin.do('POST', '/datasets/main/zones', { body: { name: 'fat.test', zone_text: `${fatZone}\n` } });
+eq('a zone with long records is made', fatMade.status, 201);
+const fatPages = [];
+for (let next = ''; next !== null && fatPages.length < 10;) {
+  const r = await admin.do('GET', `/datasets/main/zones/fat.test/rrsets?limit=500${next}`);
+  fatPages.push({ text: r.body.rrsets.reduce((n, x) => n + x.records.reduce((m, y) => m + y.content.length, 0), 0), names: names(r), cut: r.body.rrsets.some((x) => x.cut) });
+  next = r.body.next_cursor ? `&cursor=${r.body.next_cursor}` : null;
+}
+check('its pages hold at most 8 MiB of contents', fatPages.length > 1 && fatPages.every((p) => p.text <= 8 << 20 && !p.cut), () => JSON.stringify(fatPages.map((p) => p.text)));
+eq('...every RRset once', [fatPages.flatMap((p) => p.names).length, new Set(fatPages.flatMap((p) => p.names)).size], [403, 403]);
+eq('...and it is deleted', (await admin.do('DELETE', '/datasets/main/zones/fat.test', { body: { confirm: 'fat.test' } })).status, 200);
+
 // a session that is not used is over after session-idle seconds (the server runs with 8)
 const idle = await login('dom', 'a new password 123');
 eq('a session works', (await idle.do('GET', '/auth/me')).status, 200);

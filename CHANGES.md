@@ -23,8 +23,8 @@ ones the pull request bodies report; the host, load and method are in the pull r
   `karictl dbstatus` before it (docs/UPGRADING.md section 3).
 - **WebAdmin API: what a script may notice** (#463):
   - `POST /principals/{id}/credentials` with `reset-totp`, and `PUT` / `DELETE /principals/{id}/oidc` when they change or remove a link, revoke the API tokens of that user.
-  - `GET .../rrsets`: a page holds at most 10,000 records, so it can have fewer RRsets than `limit`: follow `next_cursor` until it is `null`. An RRset of more records has its
-    first 10,000, `cut: true` and `record_count`. `GET .../versions/{n}` likewise holds at most 8 MiB of records a page (`cut: true` on a larger RRset).
+  - `GET .../rrsets`: a page holds at most 10,000 records and (#467) 8 MiB of their contents, so it can have fewer RRsets than `limit`: follow `next_cursor` until it is `null`. A
+    larger RRset has its first records, `cut: true` and `record_count`. `GET .../versions/{n}` likewise holds at most 8 MiB of records a page (`cut: true` on a larger RRset).
   - The answer to a change of a subdomain master has no `records`, and its messages do not name what is outside his part of the zone.
   - An `expect` on the SOA never matched; it is compared without its serial now, so a client can say which SOA its change is based on.
   - `GET .../export` is made one at a time by the service: another request meanwhile is 503 `busy` with `Retry-After`.
@@ -305,6 +305,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   many records under few names made an answer as large as the zone, which could use up the memory of the service for everybody; an RRset of more than about 120,000 records was a
   500. A page holds at most 10,000 records now; a larger RRset is cut and marked, with the number of its records, and the GUI shows it read only. The delta of a version, the rows
   of the audit log and the members of a group have bounds too (see the upgrade notes).
+- **WebAdmin: one page of long records could be very large** (#467): a page of RRsets holds at most 8 MiB of record contents now, besides the 10,000 records.
 - **WebAdmin: a session kept its second-factor mark after TOTP was switched off** (#463, review of 2026-12-11, R4-13): when the user was made a global master afterwards, or
   `require-totp` was made stricter, that session went on (12 hours at most) although no second factor was set up. Switching TOTP off takes the mark away now: such a session can do
   nothing but enrol, as `require-totp` promises.
