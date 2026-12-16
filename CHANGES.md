@@ -1544,6 +1544,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   relative name stayed without its origin. Such a load or transfer fails now, and the version before stays.
 - **A database zone that changed from secondary to primary sent no NOTIFY** (#467), although its serial was newer than the one its own secondaries had; they saw the change at their next refresh.
 - **karicheck accepted a catalog zone with two `version` records** (#467); the server does not process such a zone (RFC 9432, section 4.2.1), and karicheck says so now.
+- **WebAdmin on PostgreSQL answered 500 for a record that is too long for the database** (#468; more than 65535 characters as it is stored, e.g. a very long TXT): it is a 422 that says so now.
+- **WebAdmin: the update button could ask for the reload of a zone that was given to the signer at that moment** (#468): it is a 409 now, as before and after that moment.
 - **The signer waited without an end for a PostgreSQL server that did not answer** (#467): nothing was signed until somebody started it again. Statements and the wait for a lock have a limit now,
   and after 16 minutes without an answer the signer stops, and its service starts it again with a new connection.
 - **A view with `database none;` answered from the database** (#466): after a `reconfig` that gave a view this line, the zones of the database it had in memory were served until the restart, and with
@@ -1566,7 +1568,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **Dynamic Update: a CNAME, DNAME, SOA or WKS could replace the record of one group of clients** (#465): in a zone with tagged records (`$LOCATION`, `$ECS-SUBNET`, tinydns locations) the first record of
   the type was replaced, whoever it was for. A record of an update has no tag, so it replaces the one without a tag now and leaves the others; when there is none without a tag, a CNAME,
   DNAME or WKS is added, and a SOA replaces the first one as before. (#467) Deleting an RRset, or everything at a name, deleted the tagged records too, and the last NS without a tag could
-  be deleted when there was one with a tag; a prerequisite with the records of an RRset never held when there was a tagged one. Tagged records are left alone and do not count now.
+  be deleted when there was one with a tag; a prerequisite with the records of an RRset never held when there was a tagged one. Tagged records are left alone and do not count now (#468: also for the other prerequisites and for `update-policy`).
 - **A large IXFR kept a secondary busy for a very long time** (#465): each deleted record was compared with every record of the zone. The record is looked up by its name now: 40,000 deletions in a
   zone of 80,000 records take 0.1 s of CPU time instead of 22 s. The result is the same, also the order of the records.
 - **An IXFR that deletes a record the secondary does not have was applied without a word** (#465): the new option `ixfr-missing-record ignore|axfr;` (`options`, `view`, `zone`, `server`) says what happens.
