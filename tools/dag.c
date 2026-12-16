@@ -3888,7 +3888,7 @@ KARIDNS_TOOL_FN void print_multi_server_summary(bool use_ldnsz, bool is_yaml, bo
                 print_ldnsz_payload(r->resp_buf, r->resp_len);
             }
         } else {
-            printf(";; View details in browser:\n;; https://ldns.jp/?dnsz=");
+            printf(";; View details in browser:\n;; https://ldns.jp/#dnsz=");
             print_ldnsz_payload(g_results[0].resp_buf, g_results[0].resp_len);
         }
         printf("\n");

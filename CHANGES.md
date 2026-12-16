@@ -1516,6 +1516,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **dag / dnsqps**, external audit of 2026-12 (#415): `dag --replay` copies an NS target of 255 characters or more with its NUL and escapes the capture path in the JSON
   summary (and a byte that is no UTF-8 as `\u00XX`); the CA files and client certificate of one line of a `dag -f` batch no longer carry over to the next line (a TLS context for each set of settings; a `+keepopen` connection is reused only for the same CA file, certificate, host name and kind: TCP, DoT, DoH); `dnsqps` frees a
   lost query behind a young slot at the timeout, as it did before the IDs skipped busy slots.
+- **dag `+ldnsz` with one response prints `https://ldns.jp/#dnsz=...`** (#468), not `/?dnsz=`: the web server refused the URL of a large response as too long, and a fragment is not sent to it. The payload is the same; a
+  script that reads the URL has to expect `/#dnsz=`.
 - **tinydns data / PowerDNS rows**, external audit of 2026-12 (#415): a tinydns record is never made with a NULL string when the arena is full (the parse fails); numbers
   are read over their length; an escaped dot (`a\.b`) is no label border in the occlusion, empty-non-terminal and NSEC `ordername` code of a presigned zone, and a NUL octet in a
   LUA string is `\000` in its row, not the end of the code.

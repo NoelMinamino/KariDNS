@@ -523,7 +523,7 @@ SERVER             | PROTO | RCODE   | ANS | AUT | ADD | SEM_HASH   | TIME   | M
 ### LDNSZ Web Inspection URLs (`+ldnsz`)
 
 When `+ldnsz` is supplied:
-- **Single Server**: Generates a web inspector URL on `https://ldns.jp/?dnsz=<payload>`, allowing detailed GUI analysis of wire-format packets.
+- **Single Server**: Generates a web inspector URL on `https://ldns.jp/#dnsz=<payload>`, allowing detailed GUI analysis of wire-format packets.
 - **Multiple Servers**: Generates a diff URL on `https://ldns.jp/diff/#c=<payload1>,<payload2>`, allowing visual side-by-side binary comparison.
 - **`+trace`**: Generates a trace viewer URL on `https://ldns.jp/trace/#c=<payload1>,<payload2>,...` (one payload per delegation hop, same encoding as the diff URL), allowing the delegation path to be inspected step by step.
 
