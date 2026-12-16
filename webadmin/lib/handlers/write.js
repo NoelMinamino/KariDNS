@@ -209,13 +209,16 @@ export async function reloadZone(ctx) {
   const ds = dataset(ctx);
   const zone = zoneParam(ctx);
   zoneGrants(ctx, ds, zone);
-  const facts = await loadFacts(ctx, ds, zone);
-  if (facts.signer) throw conflict('the zone is kept signed by karidns-signer: the signer asks for the reload when it has signed the change (S-5)', 'signer-managed');
-  wantReload(app, true);                                     // refuses (400) a SQLite3 deployment that has no karictl-config
   const changeSet = noChangeSet(ctx);
-  let views = [];
-  if (app.backend.dialect === 'sqlite') views = await ctx.db((tx) => S.zoneViews(tx, ds.schema, facts.id));
-  else await ctx.db((tx) => S.requestReload(tx, ds.schema, zone), { write: true, changeSet });
+  // (the facts are read in the transaction that asks for the reload: a zone given to the signer meanwhile is a 409, not a reload of its unsigned data)
+  const { facts, views } = await ctx.db(async (tx) => {
+    const f = await S.zoneFacts(tx, ds.schema, zone);
+    if (!f) throw notFound('no such zone');
+    if (f.signer) throw conflict('the zone is kept signed by karidns-signer: the signer asks for the reload when it has signed the change (S-5)', 'signer-managed');
+    wantReload(app, true);                                   // refuses (400) a SQLite3 deployment that has no karictl-config
+    if (tx.dialect === 'pg') await S.requestReload(tx, ds.schema, zone);
+    return { facts: f, views: tx.dialect === 'sqlite' ? await S.zoneViews(tx, ds.schema, f.id) : [] };
+  }, { write: app.backend.dialect === 'pg', changeSet });
   const state = await reloadState(ctx, { ds, zone, facts, want: true, views });
   if (state.startsWith('failed')) throw reloadFailed(state);
   return { zone: absolute(zone), change_set: changeSet, reload: state };

@@ -312,6 +312,26 @@ test('the update button on PostgreSQL is a row in karidns_reload_requests; every
   assert.ok(!c.tx.log.some((l) => /INSERT/.test(l[0])));
 });
 
+test('the update button asks for the reload in the transaction that looked at the zone: one given to the signer after another transaction is a 409', async () => {
+  const { reloadZone } = await import('../lib/handlers/write.js');
+  const w = writeCtx([grant('global_master', null, null)], [ZONE_FACTS]);
+  // another process gives the zone to the signer when the first transaction that looked at it is over
+  const zone = { ...ZONE_FACTS[1][0] };
+  const tx = fakeTx([[ZONE_FACTS[0], [zone]]]);
+  const asked = [];
+  w.ctx.db = async (fn) => {
+    const from = tx.log.length;
+    const r = await fn(tx);
+    if (tx.log.slice(from).some(([sql]) => /karidns_reload_requests/.test(sql))) asked.push(zone.signer);
+    if (tx.log.slice(from).some(([sql]) => ZONE_FACTS[0].test(sql))) Object.assign(zone, { presigned: true, signer: true });
+    return r;
+  };
+  assert.equal((await reloadZone(w.ctx)).reload, 'requested');
+  assert.deepEqual(asked, [false], 'the zone was not the signer\'s when the reload was asked for');
+  await assert.rejects(reloadZone(w.ctx), (e) => e.status === 409 && e.code === 'signer-managed');
+  assert.equal(asked.length, 1, 'no request for a zone the signer keeps');
+});
+
 test('a change set on PostgreSQL asks the commit run for the reload request, and the check run is the check role', async () => {
   const { rrsetsPatch } = await import('../lib/handlers/write.js');
   const grants = [{ role: 'domain_master', data_schema: 'public', zone_name: 'example.test', name_suffix: null, policy: { allowed_types: ['A'], allow_wildcard: false, allow_delegation: false, allow_dname: false, apex_editable: false, ttl_min: 0, ttl_max: 9999, max_rr: null } }];
