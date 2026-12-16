@@ -348,6 +348,28 @@ test('F3-1: the zone is looked at again when a change has waited for its lock: g
   assert.equal(t.calls.length, 0);
 }, { 'karictl-config': CTL_CONF }));
 
+test('the zone is looked at again after the check run: another process gave it to the signer, signed it elsewhere or tagged an RRset just before that run', async () => {
+  let before = [];
+  let db;
+  await withTools(async (c) => {
+    if (c.argv.includes('--dry-run')) for (const s of before.splice(0)) await run(db, s);
+    return standard()(c);
+  }, async (d, { dom }, t) => {
+    db = d;
+    const meanwhile = (...list) => { t.calls.length = 0; before = list; return dom('PATCH', PATCH, { body: www({ reload: true }) }); };
+    const signer = await meanwhile("INSERT INTO domainmetadata (domain_id, kind, content) VALUES (1, 'PRESIGNED', '1'), (1, 'X-KARIDNS-SIGNER', '1')");
+    is(signer, 200);
+    assert.equal(signer.body.reload, 'waiting for the signer');
+    assert.ok(!t.calls.some((c) => c.file === KCTL), 'the unsigned change is not published');
+    is(await meanwhile("DELETE FROM domainmetadata WHERE domain_id = 1 AND kind = 'X-KARIDNS-SIGNER'"), 409, 'presigned-zone');
+    assert.equal(t.calls.length, 1, 'the check run and no commit run');
+    await run(d, 'DELETE FROM domainmetadata WHERE domain_id = 1');
+    await run(d, 'DELETE FROM karidns_record_tags');
+    is(await meanwhile("INSERT INTO karidns_record_tags (record_id, location_tag) SELECT id, 'office' FROM records WHERE name = 'www.example.test' AND content = '192.0.2.10'"), 409, 'tagged-rrset');
+    assert.equal(t.calls.length, 1);
+  }, { 'karictl-config': CTL_CONF })();
+});
+
 test('a signer zone: the change is made, the reload waits for the signer; SQLite3 reloads with karictl otherwise', withTools(standard(), async (d, { dom, root }, t) => {
   const reload = await dom('PATCH', PATCH, { body: www({ reload: true }) });
   is(reload, 200);

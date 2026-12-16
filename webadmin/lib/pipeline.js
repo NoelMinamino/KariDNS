@@ -4,7 +4,8 @@
 //   1  preconditions (A-5), when the request has `expect`: a dry run of the expected RRsets; one that shows a difference is not as expected -> 409
 //   2  the check run: karidns-zone apply --dry-run as the check role (a trusted session that sees the whole zone) -> the generation and the diff
 //   3  the permission check on the diff (perm.js chooseGrant): one grant must allow every RRset, old and new records, and max_rr (A-24)
-//   4  the commit run: karidns-zone apply as the API's role (row level security checks every row again), --expect-generation, the principal, the change set
+//   4  the state of the zone again (signed elsewhere, kept by the signer, tagged RRsets): what it is now, or the commit run sees another generation than the check run
+//      the commit run: karidns-zone apply as the API's role (row level security checks every row again), --expect-generation, the principal, the change set
 //   5  exit status 3 ("the zone changed") -> again from 1, three times at most, with a small random pause; the permission check runs again on the new diff
 //   6  the reload (explicit by default, A-6; never for a zone the signer keeps signed, S-5)
 // One change set per zone at a time in this process (app.locks); the tools run in the pool (app.pool).
@@ -211,6 +212,14 @@ export async function runChange(ctx, spec) {
     }
   };
 
+  // the facts of the zone as they are now, for a change of its records
+  const look = async () => {
+    const facts = await loadFacts(ctx, spec.ds, spec.zone);
+    if (facts.id !== spec.facts.id) throw conflict('the zone was deleted and made again while this request waited; nothing was written, try again', 'changed');
+    editable(facts);
+    return facts;
+  };
+
   const release = await app.locks.acquire(`${spec.ds.name}/${spec.zone}`);
   try {
     const readState = () => ctx.db((tx) => S.headState(tx, spec.ds.schema, spec.facts.id));
@@ -219,10 +228,7 @@ export async function runChange(ctx, spec) {
       let cur = spec;
       if (!spec.create) {
         // (the caller read the facts before the wait for the lock: the zone may have been given to the signer, signed elsewhere, deleted or made again meanwhile)
-        const facts = await loadFacts(ctx, spec.ds, spec.zone);
-        if (facts.id !== spec.facts.id) throw conflict('the zone was deleted and made again while this request waited; nothing was written, try again', 'changed');
-        editable(facts);
-        cur = { ...spec, facts };
+        cur = { ...spec, facts: await look() };
       }
       // (the head that a preview answers has to be the one of the history that the build read: it is read before and after, and when a writer of another process made a version in
       // between, the round is made again)
@@ -250,7 +256,7 @@ export async function runChange(ctx, spec) {
         }
         if (before !== undefined && head !== before) continue;
       }
-      const r = await once(ctx, cur, { changeSet, input: cur.zoneText ?? cur.maps.text, isText, maps: isText ? null : cur.maps, argSpec, s, auth, head, gen });
+      const r = await once(ctx, cur, { changeSet, input: cur.zoneText ?? cur.maps.text, isText, maps: isText ? null : cur.maps, argSpec, s, auth, head, gen, look, tagged });
       if (!r.retry) return r.value;
     }
   } finally {
@@ -314,8 +320,14 @@ async function once(ctx, spec, c) {
   if (!spec.create && ap.diff.length === 0) {
     return { value: { committed: false, changed: false, change_set: c.changeSet, ...summary(ctx, spec, ap), diff: [], messages, reload: 'not requested' } };
   }
-  // 4. the commit run
-  const reload = spec.want && !(spec.facts?.signer);
+  // 4. the commit run.  The lock holds only this process: another one may have given the zone to the signer, or tagged an RRset, after the facts were read and before the check
+  // run, whose generation has that change then.  So they are read once more: what changes after the check run ends the commit run with exit status 3.
+  let { facts } = spec;
+  if (!spec.create) {
+    facts = await c.look();
+    await c.tagged(spec.rrsets);
+  }
+  const reload = spec.want && !(facts?.signer);
   const cm = await runApply(ctx, commitArgv(s, spec.ds, {
     zone: spec.zone, text: c.isText, deleteOthers: spec.deleteOthers, create: spec.create, zoneType: spec.zoneType, generation: ap.generation, principal: ctx.auth.principal,
     changeSet: c.changeSet, kind: spec.kind, rollbackOf: spec.rollbackOf, comment: spec.comment, reload,
@@ -324,7 +336,7 @@ async function once(ctx, spec, c) {
   if (cm.code !== 0 || !cm.doc?.apply) throw failure(ctx, spec, cm, c.maps);
   const done = cm.doc.apply;
   const views = !spec.create && app.backend.dialect === 'sqlite' && spec.want ? await ctx.db((tx) => S.zoneViews(tx, spec.ds.schema, spec.facts.id)) : [];
-  const state = await reloadState(ctx, { ds: spec.ds, zone: spec.zone, facts: spec.facts, want: spec.want, views });
+  const state = await reloadState(ctx, { ds: spec.ds, zone: spec.zone, facts, want: spec.want, views });
   return { value: { committed: true, changed: true, change_set: c.changeSet, ...summary(ctx, spec, done), diff: showDiff(done.diff), messages: messagesTo(ctx, spec, cm.doc.messages, c.maps), reload: state } };
 }
 
