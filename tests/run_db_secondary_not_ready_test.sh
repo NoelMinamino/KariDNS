@@ -18,7 +18,7 @@ id nobody >/dev/null 2>&1 || { echo "SKIP: no user nobody"; exit 0; }
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_notready.XXXXXX") || exit 1
 chmod 755 "$T"
-P1=""; SRV=""; ALIAS=""
+P1=""; SRV=""; ALIAS=""; LOOKS=""
 stop_pid() {   # stop_pid PID CONF: TERM, a bounded wait for the manager (it stops its children first), then whatever is left of CONF is killed
     [ -n "$1" ] || return 0
     kill -TERM "$1" 2>/dev/null
@@ -31,6 +31,7 @@ stop_pid() {   # stop_pid PID CONF: TERM, a bounded wait for the manager (it sto
 }
 cleanup() {
     stop_pid "$SRV" "$T/s.conf"
+    [ -n "$LOOKS" ] && kill "$LOOKS" 2>/dev/null
     stop_pid "$P1" "$T/p1.conf"
     [ -n "$ALIAS" ] && ifconfig lo0 inet "$ALIAS" -alias 2>/dev/null
     if [ -n "${KARI_KEEP:-}" ]; then echo "kept $T"; else rm -rf "$T"; fi
@@ -247,7 +248,7 @@ for how in absent "database none;"; do
     is par.test 192.0.2.60 "$how: view b is back, no loader"
     reconf
     for n in 1 2 3; do silent s.par.test "$how: after another reconfig, look $n"; done
-    : > "$T/looked"; wait "$LOOKS"
+    : > "$T/looked"; wait "$LOOKS"; LOOKS=""
     grep -q none "$T/looks" && ! grep -q NXDOMAIN "$T/looks" && pass "$how: never NXDOMAIN in the queries since before the view was back" || fail "$how: the queries since before the view was back: $(sort "$T/looks" | uniq -c | tr -s '\n ' ' ')"
     start_p1; loader_back
     within 90 looks 192.0.2.61 s.par.test && pass "$how: the loader is back: the secondary of view b is transferred" || { fail "$how: www.s.par.test is '$(look s.par.test)', want 192.0.2.61"; slog "s.par.test"; }
