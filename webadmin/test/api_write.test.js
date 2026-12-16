@@ -127,6 +127,21 @@ test('the permission check runs again on the diff karidns-zone found', withTools
   assert.deepEqual([dry.body.allowed, dry.body.diff], [false, undefined]);
 }));
 
+test('G1-2: the refusal of a diff names nothing outside the part of a subdomain master', withTools(standard({ diff: [entry('a.sub.example.test.', 'A', null, ['300 A 192.0.2.50']), entry('mail.example.test.', 'A', ['3600 A 192.0.2.9'], null)] }), async (d, { sub }, t) => {
+  const body = { rrsets: [rr('a.sub.example.test', 'A', 300, '192.0.2.50')] };
+  const r = await sub('PATCH', PATCH, { body });
+  is(r, 403, 'forbidden');
+  assert.doesNotMatch(r.text, /mail/);
+  assert.match(r.body.errors[0].text, /A \(a name outside your part of the zone\)/);
+  const dry = await sub('PATCH', PATCH, { body: { ...body, dry_run: true } });
+  is(dry, 200);
+  assert.equal(dry.body.allowed, false);
+  assert.doesNotMatch(dry.text, /mail/);
+  assert.equal(t.calls.length, 2, 'nothing was committed');
+  // what is inside its part is named
+  assert.match((await sub('PATCH', PATCH, { body: { rrsets: [rr('a.sub.example.test', 'MX', 300, '10 m.example.test.')] } })).body.errors[0].text, /MX a\.sub\.example\.test\./);
+}));
+
 test('max_rr: the records in the scope of the grant after the change (A-24)', withTools(standard({ diff: [entry('x.sub.example.test.', 'A', null, ['300 A 192.0.2.1', '300 A 192.0.2.2', '300 A 192.0.2.3'])], check: { records_after: 50 } }), async (d, { root, dom }, t) => {
   const p = await d.makePolicy({ name: 'capped', allowed_types: ['A', 'TXT'], ttl_min: 0, ttl_max: 86400, max_rr: 4 });
   await d.makeUser('capped', 'capped password 12', { grants: [{ role: 'subdomain_master', zone: 'example.test', suffix: 'sub.example.test', policyId: p, schema: '' }] });

@@ -83,14 +83,16 @@ function failure(ctx, target, run, maps) {
   return new ApiError(500, 'internal');
 }
 
-// the permission error of a refused change, with the pointer into the request when the RRset came from it
-function denial(d, entries, pointers) {
+// the permission error of a refused change, with the pointer into the request when the RRset came from it.  shown: what the principal is told of the text (the diff of a
+// check run is of the whole zone, so an entry could be outside the part of a subdomain master; the RRsets of the request itself it knows)
+function denial(d, entries, pointers, shown = (text) => text) {
   const e = entries[d.index] ?? { name: '?', type: '?' };
   const what = `${e.type} ${absolute(e.name)}`;
   let text;
   if (d.reason === 'max-rr') text = `this change would leave ${d.count} records in the scope of the grant, which allows ${d.limit} (max_rr)`;
   else if (d.reason === 'rrset') text = `none of your grants allows ${what} as the change sets it`;
   else text = `${what}: every RRset of the change set is allowed by one of your grants or another, but no single grant allows them all (one grant must allow the whole change set)`;
+  text = shown(text);
   const err = { code: d.reason === 'max-rr' ? 'max-rr' : 'not-permitted', severity: 'error', text };
   const pointer = pointers?.[d.index];
   if (pointer) err.pointer = pointer;
@@ -271,7 +273,7 @@ async function once(ctx, spec, c) {
   if (picked.denied) {
     const indexOf = entryIndexer(c.isText ? [] : spec.rrsets);
     const ptrs = ap.diff.map((e) => entryPointer(indexOf, e, spec.label));
-    verdict = denial(picked.denied, entries, ptrs);
+    verdict = denial(picked.denied, entries, ptrs, partOnly(ctx, spec) ? (text) => hideNames(ctx, spec, text) : undefined);
   }
   if (spec.dryRun) {
     const extra = conflicts ? { conflicts } : {};
