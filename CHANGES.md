@@ -1555,6 +1555,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A view that got its former database back kept answering from the other one** (#466): after a `reconfig` from one `database-file` or `database-schema` to another and a second one back, the server went on
   from the place in the change log where it had left the first database: zones that had not changed since were missing, and those of the other database were still answered, until `karictl reload -force`.
   After a change of the database the server reads the whole list of zones again now, in both directions.
+- **TCP clients got no answer for seconds while more UDP queries came than the server could answer** (#467): a worker read its UDP queries until none was left before it looked at its TCP
+  connections. It looks at them after at most 1,024 queries of each listen address now.
 - **Zones of the database that were not in memory could get no answer for seconds while a `reconfig` read a big file of a new zone** (#467):
   the files are read before the zone tables are locked now.
 - **After a `reconfig` that changed the order of the views or the database of a view, clients could get the data of another view** (#467), when the loader was reading from the database at that moment;

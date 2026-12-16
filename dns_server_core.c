@@ -4479,9 +4479,27 @@ static int udp_rx_batch(udp_pass_t *pass, int fd, int sock_idx, int reply_fd, in
   return n_recv;
 }
 
-/* udp-receive backend: the queries of this worker's own socket sock_idx, batch after batch until one comes back short.  A second full batch in one
- * wake says the socket is behind (32 or more were queued): the worker is marked busy on that address and the other workers may read it too
- * (steal_owner_note()); a short batch clears the mark.  Returns the number of queries run (the tests). */
+/* 0.7: the full batches that a worker reads from one source (its UDP socket of an address, the queue of a router) before it looks at the rest of its work.
+ * Without a limit a worker that got more queries than it can answer never came back short, so it never left the source: its TCP clients, its other
+ * sources and its parked queries waited for as long as that lasted (measured: 8 s and more).  64 batches are 1024 queries, about 1 ms at the 0.9 M
+ * queries/s a worker was measured to answer at most; the rest is read in the next turn, whose kevent() does not wait (udp_pass_t.rx_more). */
+#define WORKER_RX_TURN_BATCHES 64
+STATIC_TEST int g_worker_rx_turn = WORKER_RX_TURN_BATCHES;
+
+/* The source s has had its batches of this turn and may hold more: it is read again in the next one (worker_admit_resume()).  Not a pause of the admission:
+ * a source that was not paused does not become one, and the marks for the thieves stay as they are (busy) */
+static void admit_src_turn_over(udp_pass_t *pass, admit_src_t *s) {
+  if (!s->waiting) {
+    s->waiting = true;
+    pass->adm_nwait++;
+  }
+  s->cut_turn = pass->turn;
+  pass->rx_more = true;
+}
+
+/* udp-receive backend: the queries of this worker's own socket sock_idx, batch after batch until one comes back short (or the turn's share is read:
+ * g_worker_rx_turn).  A second full batch in one wake says the socket is behind (32 or more were queued): the worker is marked busy on that address
+ * and the other workers may read it too (steal_owner_note()); a short batch clears the mark.  Returns the number of queries run (the tests). */
 int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd) {
   if (sock_idx < 0 || sock_idx >= g_be_udp_count || sock_idx >= MAX_BIND_ADDRS) return 0;
   int total = 0, full = 0;
@@ -4502,9 +4520,13 @@ int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd) {
       break;
     }
     (void)steal_owner_note(pass->worker_idx, sock_idx, ++full, false);
+    if (full >= g_worker_rx_turn) {
+      admit_src_turn_over(pass, s);
+      return total;
+    }
   }
   /* only a short batch clears the mark (docs/karidns.md "busy for that address until a read comes back short").  A loop ended by an admission pause
-   * (the only other way out) leaves the socket unread with queries in it (it was readable, or left waiting by an earlier pause), so it marks the
+   * (the only other way to come here) leaves the socket unread with queries in it (it was readable, or left waiting by an earlier pause), so it marks the
    * socket busy, also when the pause came before a second full batch or before any read (re-audit R-I6), and paused with its stale clock (the
    * paused mark, before the busy one: a thief that sees the busy bit through g_steal_nbusy sees it too): only a worker of another router may read
    * it then, within its own reply budget (steal_pick(), worker_udp_steal()).  The marks stay until this worker, open again, reads the socket. */
@@ -4865,13 +4887,14 @@ uint64_t steal_lent(int w) {
 
 /* udp-receive frontend: the queries a router sent on this worker's queue active_fd (its end of the pair), batch after batch until one comes back
  * short; the replies go back on the same pair.  0.7 reply admission: no batch while the replies of that pair wait for the router (admit_src_take()) */
-static void worker_ipc_rx(udp_pass_t *pass, int active_fd) {
+STATIC_TEST void worker_ipc_rx(udp_pass_t *pass, int active_fd) {
   udp_batch_ctx_t *batch = pass->batch;
   const int w = pass->worker_idx;
   int f = -1;
   for (int r = 0; r < g_num_frontend_routers && r < KARIDNS_ROUTER_THREADS_MAX && w >= 0 && w < KARIDNS_WORKER_THREADS_MAX; r++)
     if (g_ipc_fds[r][w][1] == active_fd) f = r;
   admit_src_t *const s = f >= 0 ? &pass->adm_ipc[f] : NULL;
+  int full = 0;
   while (!s || admit_src_take(pass, s, active_fd, f, active_fd)) {
     for (int k = 0; k < UDP_BATCH_SIZE; k++) {
       batch->rx_iov[k].iov_len = sizeof(batch->rx_buffers[k]);
@@ -4917,19 +4940,24 @@ static void worker_ipc_rx(udp_pass_t *pass, int active_fd) {
       if (s) admit_src_drained(pass, s);
       break;   // the queue was emptied by this batch (EV_CLEAR: a message that comes later raises the event again), as in the router
     }
+    if (s && ++full >= g_worker_rx_turn) {       /* (0.7: as worker_udp_rx()) */
+      admit_src_turn_over(pass, s);
+      break;
+    }
   }
 }
 
 /* 0.7 reply admission: the sources the admission left waiting are read again (the worker's loop calls this after each kevent() while some wait;
- * each one looks at the age of its replies again first).  Returns the queries of its own UDP sockets that were run */
-static int worker_admit_resume(udp_pass_t *pass, int be_reply_fd) {
+ * each one looks at the age of its replies again first), and those that had their batches of an earlier turn (admit_src_turn_over(); not of this one: its
+ * event was served in it already).  Returns the queries of its own UDP sockets that were run */
+STATIC_TEST int worker_admit_resume(udp_pass_t *pass, int be_reply_fd) {
   const int w = pass->worker_idx;
   int own = 0;
   if (w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return 0;
   for (int a = 0; a < g_be_udp_count && a < MAX_BIND_ADDRS && pass->adm_nwait > 0; a++)
-    if (pass->adm_udp[a].waiting) own += worker_udp_rx(pass, g_be_udp_fds[w][a], a, be_reply_fd);
+    if (pass->adm_udp[a].waiting && pass->adm_udp[a].cut_turn != pass->turn) own += worker_udp_rx(pass, g_be_udp_fds[w][a], a, be_reply_fd);
   for (int f = 0; f < g_num_frontend_routers && f < KARIDNS_ROUTER_THREADS_MAX && pass->adm_nwait > 0; f++)
-    if (pass->adm_ipc[f].waiting) worker_ipc_rx(pass, g_ipc_fds[f][w][1]);
+    if (pass->adm_ipc[f].waiting && pass->adm_ipc[f].cut_turn != pass->turn) worker_ipc_rx(pass, g_ipc_fds[f][w][1]);
   return own;
 }
 
@@ -5269,7 +5297,7 @@ worker_startup_success:;
     /* 0.7 work stealing: right away after a full stolen batch, STEAL_POLL_US while a worker is busy (and a little after), else asleep, marked cold
      * so that a worker that falls behind can wake it (steal_may_sleep() false: one became busy meanwhile) */
     struct timespec steal_ts;
-    if (steal_active && (steal_mode != STEAL_BLOCK || !steal_may_sleep(w))) {
+    if (steal_active && !pass.rx_more && (steal_mode != STEAL_BLOCK || !steal_may_sleep(w))) {
       const long steal_ns = steal_mode == STEAL_WARM ? (long)STEAL_POLL_US * 1000L : steal_mode == STEAL_ADMIT ? IPC_REPLY_PAUSE_US * 1000L : 0L;
       if (!park_tp || park_tp->tv_sec > 0 || park_tp->tv_nsec > steal_ns) {
         steal_ts.tv_sec = 0;
@@ -5282,6 +5310,11 @@ worker_startup_success:;
     if (pass.adm_nwait > 0 && (!park_tp || park_tp->tv_sec > 0 || park_tp->tv_nsec > IPC_REPLY_PAUSE_US * 1000L)) {
       adm_ts.tv_sec = 0;
       adm_ts.tv_nsec = IPC_REPLY_PAUSE_US * 1000L;
+      park_tp = &adm_ts;
+    }
+    if (pass.rx_more) {                  /* (a source with more queries than one turn takes: what else there is to do, and on) */
+      adm_ts.tv_sec = 0;
+      adm_ts.tv_nsec = 0;
       park_tp = &adm_ts;
     }
 #ifdef KARIDNS_TEST_EVICT
@@ -5297,6 +5330,8 @@ worker_startup_success:;
       break;
     }
     kq_fails = 0;
+    pass.turn++;
+    pass.rx_more = false;
 
     rcu_reader_enter(ctx);
     server_config_t *active = acquire_config_snapshot();
