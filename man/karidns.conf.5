@@ -6608,15 +6608,16 @@ alone may exceed the limit: a warning is logged and every other zone is taken
 out). \fBWhat else always stays in memory:\fR the secondary zones and catalog
 zones of the database (\fBSLAVE\fR, \fBCONSUMER\fR: a transfer brings their
 data, no query does), a zone that a dynamic UPDATE or \fBkarictl rollback\fR
-changed, and a zone that a zone of \fBkaridns.conf\fR hides while it is in
-memory. They count against the limit with their IXFR differences, at once when a
-transfer makes them bigger. When they hold more than 90% of the limit, the line
-above which no zone is read for a query (the 110% below) moves up with them, so
-that the other zones go on being read, one after the other, and leave memory
-soon after; the server then uses more memory than \fBmemory\-limit\fR, and the
-warning (once a minute) says how much the secondary and catalog zones hold and
-how much the pinned, hidden and changed ones: raise \fBmemory\-limit\fR above
-their sum.
+changed, a zone that a zone of \fBkaridns.conf\fR hides while it is in memory, a
+version held for \fBkaridns\-signer\fR (\fBsigner\-wait\fR), and a version that
+the zone store could not write (no room, an I/O error), until it is
+written. They count against the limit with their IXFR differences, at once when
+a transfer makes them bigger. When they hold more than 90% of the limit, the
+line above which no zone is read for a query (the 110% below) moves up with
+them, so that the other zones go on being read, one after the other, and leave
+memory soon after; the server then uses more memory than \fBmemory\-limit\fR,
+and the warning (once a minute) says how much the secondary and catalog zones
+hold and how much the others: raise \fBmemory\-limit\fR above their sum.
 .IP \(bu 2
 \fBAdmission.\fR A zone that is read because a query waits for it is kept only
 if it is asked for at least as often as the zones the last round took out;

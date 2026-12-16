@@ -7310,6 +7310,7 @@ static void degraded_end(store_t *s) {
   const uint32_t nviews = atomic_load_explicit(&s->nviews, memory_order_acquire);
   for (uint32_t i = 0; i < nviews && i < STORE_MAX_VIEWS; i++) known += VG(s, V_VIEW(i, 0));
   if (s->o.room_again) atomic_store_explicit(&s->room_due, true, memory_order_release);     /* (the tick tells the owner, store_tick(): its locks come before the writer mutex) */
+  if (!s->deg_said) return;                                /* (a state that came again within the minute and was not said: neither is its end) */
   st_log(s, 5, "store: there is room again (%" PRIu64 " bytes free): zone images are stored again; %" PRIu64 " zone(s) are without an image now%s", st_avail(s), known,
          !known ? "" : s->o.room_again ? ": they are fetched from the database again" : ": they get theirs when they are loaded again");
 }
@@ -8475,7 +8476,7 @@ static void space_checkpoint(store_t *s, bool probe) {
     if (full_h) snprintf(tf, sizeof(tf), "; at the growth of the last hour (%" PRIu64 " bytes an hour) it is full in about %" PRIu64 " hour(s)", rate, full_h);
     else if (pending) snprintf(tf, sizeof(tf), "; %" PRIu64 " zone(s) are still to be stored: at the size of the zones stored so far they take about %" PRIu64 " bytes more", known, pending);
     st_log(s, 4, "store: the file system is getting full: %" PRIu64 " bytes are free (%" PRIu64 " of them kept for the cleaner), the store holds %" PRIu64 " bytes (%" PRIu64
-                 " bytes of the segments are dead and can be won by the cleaner)%s; when it is full new zone images are not stored (zones are kept without an image and read from the database)",
+                 " bytes of the segments are dead and can be won by the cleaner)%s; when it is full, changes of the database are not taken until there is room; zones go on answering with what they have",
            (uint64_t)avail, s->reserve_bytes, bytes, dead, tf);
   }
 }

@@ -6762,7 +6762,7 @@ uint32_t dbreg_cache_round(void) {
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     bool over_pinned = pinned_all >= limit && pressure;
     if (over_pinned && dns_said_once_per(&g_cache_last_warn_ms, now, 60000)) {
-        syslog(LOG_WARNING, "[DB] the database zones that always stay in memory (%llu bytes: %llu of secondary and catalog zones, %llu of primary zones that are pinned, hidden or changed by an UPDATE) alone "
+        syslog(LOG_WARNING, "[DB] the database zones that always stay in memory (%llu bytes: %llu of secondary and catalog zones, %llu of primary zones that are pinned, hidden, changed by an UPDATE, held for the signer or not stored yet) alone "
                             "exceed memory-limit (%llu); every other zone is taken out of memory again soon after a query has brought it in",
                (unsigned long long)pinned_all, (unsigned long long)sec_all, (unsigned long long)(pinned_all - sec_all), (unsigned long long)limit);
     }

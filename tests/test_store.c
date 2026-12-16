@@ -4747,6 +4747,20 @@ static void test_space(int mode) {
   CHECK(log_count(5, "there is room again") >= 1);
   CHECK_EQ(st.degraded_since_unix, 0);
   check_consistent(s, "space 3");
+  /* 4. full again within the minute and over again: the beginning is not said a second time, and then neither is the end */
+  log_clear();
+  g_fake_cap = dir_usage(d.path) + (int64_t)(256u << 10) / 2;
+  CHECK_EQ(store_checkpoint(s), 0);
+  (void)put_i(s, 0, 5001, 1, NULL);
+  store_stats(s, &st);
+  CHECK(st.state & STORE_ST_DEGRADED_NOSPC);
+  CHECK_EQ(log_count(3, "no room for zone images"), 0);
+  g_fake_cap = dir_usage(d.path) + (int64_t)(64u << 20);
+  CHECK_EQ(store_checkpoint(s), 0);
+  CHECK_EQ(put_i(s, 0, 5002, 1, NULL), 0);
+  store_stats(s, &st);
+  CHECK(!(st.state & STORE_ST_DEGRADED_NOSPC));
+  CHECK_EQ(log_count(5, "there is room again"), 0);
   store_test_fs_free = NULL;
   atomic_store(&store_test_jr_floor, -1);
   CHECK_EQ(store_close(s), 0);
