@@ -273,7 +273,9 @@ echo "== S1: the names are capped"
 $KCTL reload > /dev/null 2>&1
 wait_ans www.sg.test 192.0.2.25 8 && pass "reload of every zone" || fail "reload"
 n=1; while [ $n -le 8 ]; do addsigned c$n.test 1 192.0.2.5$n; n=$((n + 1)); done
-sleep 3
+bad=""      # (each zone is served with its first version before it is changed: a body that is read later than the change would be the changed one)
+n=1; while [ $n -le 8 ]; do wait_ans www.c$n.test 192.0.2.5$n 30 || bad="$bad c$n.test:$(qa www.c$n.test)"; n=$((n + 1)); done
+[ -z "$bad" ] && pass "eight new zones are served" || fail "new zones are not served:$bad"
 n=1; while [ $n -le 8 ]; do sq "UPDATE records SET content = '192.0.2.6$n' WHERE name = 'www.c$n.test' AND type = 'A'"; n=$((n + 1)); done
 wait_dbst "^    waiting for the signer: 8 zone(s): c1.test, c2.test, c3.test, c4.test, c5.test, c6.test, and 2 more$" 8 && pass "dbstatus: 8 zones wait; six names and 'and 2 more'" || { fail "the capped list"; dbst | sed 's/^/         /'; }
 check_ans "...none of them is served changed" "192.0.2.51" www.c1.test
