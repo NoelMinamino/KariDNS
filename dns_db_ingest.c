@@ -333,6 +333,10 @@ typedef struct {
   uint32_t ndbv;
   int32_t bg_probe;            /* ... the request bulk_take() has in hand is the probe of this one, + 1 (0: no probe) */
   bool bg_idle_logged;
+  bool sec_came;               /* the secondaries that the store knew at the start were sent (sec_settle()) */
+  bool sec_listed;             /* ... the startup batch is over: the loader could read the database (it repeats the batch until it can) */
+  bool sec_asked;              /* ... a scan since then has asked for all of them */
+  uint64_t sec_seq;            /* ... and the last of these requests */
   bool bg_full;                /* ... the store is full (bulk_take()): said once until there is room */
   bool lt_full;                /* a zone of the list (lt) waits for room in the store: its time is past */
   bool batch_force;              /* the batch answers a `karictl reload -force`: its pass is not held back by the mass-delete guard */
@@ -3243,6 +3247,10 @@ static void on_batch_end(ing_t *g, const kdb_msg_t *m) {
     syslog(LOG_WARNING, "[DB] batch %llu: %u more zone(s) are loaded but hidden by a zone in karidns.conf or a catalog member (not logged one by one; "
                         "see `karictl dbstatus`)", (unsigned long long)b->batch_id, g->b_shadowed - g->shadows_logged);
   if (g->batch_kind == KDB_BATCH_STARTUP) {
+    if (!g->sec_came && !g->sec_listed) {
+      g->sec_listed = true;
+      bulk_kick(g);                                      /* (a scan from the first zone to the last: sec_settle()) */
+    }
     /* the loader may have sent nothing (a restarted loader finds the Backend up to date): count the registry */
     size_t total, rej, shc, shk;
     dbreg_counts2(&total, &rej, &shc, &shk);                 /* (with the store: the zones of the heap directory and the store's records that are not secondary or catalog zones) */
@@ -3338,6 +3346,20 @@ static void on_hot_ack(const kdb_msg_t *m) {
 /* ------------------------------------------------------------------------------------------------------------- */
 /* the store protocol (0.7 WP7b, store design 5.3, 5.4): the loader lists the zones, the Backend decides what it wants */
 /* ------------------------------------------------------------------------------------------------------------- */
+
+/* After a start, once the loader could read the database: the scan has asked for the settings of every secondary and catalog zone the store knew (they are asked for once a run), and every one of these requests is
+ * over: each zone is registered, or refused. */
+static void sec_settle(ing_t *g) {
+  if (g->sec_came || !g->sec_asked) return;
+  for (uint32_t i = 0; i < ING_FETCH_MAX && g->nfreq > 0; i++)
+    if (g->freq[i].active && g->freq[i].id <= g->sec_seq) return;
+  int64_t at;
+  if (dbv_any_away(g, &at) || dbv_any_quiet(g) || g->lt_n > 0 || g->lt_over_ms) return;  /* (a zone whose request failed, or that waits for a database that cannot be read, is asked for again) */
+  drain_all(g);                                          /* (what came is installed ... */
+  apply_delta(g);                                        /* ... and queries find it) */
+  g->sec_came = true;
+  db_store_secondaries_came(true);
+}
 
 /* the background fetch of the wanted bodies has work: the scan of the store starts (or goes through the store once more when it ends) */
 static void bulk_kick(ing_t *g) {
@@ -5023,6 +5045,10 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
         g->bg_fail = 0;
       } else {
         scan_set(g, false);
+        if (!g->sec_came && g->sec_listed && !g->sec_asked) {
+          g->sec_asked = true;
+          g->sec_seq = g->fseq;
+        }
         atomic_fetch_add_explicit(&g_scan_idle, 1, memory_order_release);     /* (the end of an unlogged first fill waits for this, db_ingest_fill_scan()) */
         if (!g->bg_idle_logged && !full) {
           g->bg_idle_logged = true;
@@ -6298,6 +6324,7 @@ static void fetch_renew(ing_t *g) {
     late_set(g, r, false);
     (void)fetch_send_req(g, r);
   }
+  if (g->sec_asked) g->sec_seq = g->fseq;                /* (the ids are new: sec_settle()) */
 }
 
 static void on_fetch_begin(ing_t *g, const kdb_zone_begin_t *zb) {
@@ -7126,6 +7153,7 @@ static void *ingest_thread(void *arg) {
   test_kq_fail_parse(getenv("KARIDNS_TEST_INGEST_KEVENT_FAIL"), 0, &g_test_kq_fail_ingest);
 #endif
   for (;;) {
+    sec_settle(g);
     xr_run(g);                                           /* 0.7 P3: the restore jobs of the database secondaries' copies (also those posted before this thread ran) */
     struct timespec ts, *tp = NULL;
     int64_t wait_ms = g_xr_later ? XR_LATER_MS : -1;

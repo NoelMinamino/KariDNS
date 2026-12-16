@@ -1053,7 +1053,8 @@ zone_db_entry_t *find_zone_for_query_zref(view_snapshot_t *view, const char *qna
   zref_t *z = out ? out : &own;
   (void)zref_find_suffix(view, qname, z);
   zone_db_entry_t *entry = z->entry;
-  if (z->cold || qtype != 43 || !entry || !domain_names_match_ci(entry->domain, qname)) return entry;
+  const char *zn = entry ? entry->domain : zref_present(z) && !z->busy ? zref_name(z) : NULL;      /* (a child whose data is not here is no reason to wait: the answer is the parent's) */
+  if (z->cold || qtype != 43 || !zn || !domain_names_match_ci(zn, qname)) return entry;
   size_t q_len = zone_key_len(qname);
   if (q_len == 0) return entry; // ルート自身の DS は親を持たない
   const char *dot = strchr_unescaped(qname, '.');

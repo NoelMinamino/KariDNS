@@ -1,7 +1,7 @@
 #!/bin/sh
 # tests/run_db_secondary_not_ready_test.sh -- a secondary of the database that the store knows and that has no entry yet (the server was started and the loader cannot read the database; the zone has no stored
 # copy) is not answered by the zone above it: nothing, or SERVFAIL with `not-ready-answer servfail;`.  (It was NXDOMAIN from the zone above, which the store has, and REFUSED without one.)  A name that no zone has
-# is NXDOMAIN as ever; a row that is deleted while the server is stopped is no zone; one whose settings are refused (domains.master NULL) is none either; with the masters up the zone answers.
+# is NXDOMAIN as ever; a row that is deleted while the server is stopped is no zone; one whose settings are refused (by the loader: domains.master NULL; by the server: a TSIG key that karidns.conf does not have) is none either, once the loader has said so; the DS of such a zone is the zone above's; with the masters up the zone answers.
 # Needs root (the loader must be root-owned and runs as nobody).  SKIP otherwise, and when a program or the sqlite3 CLI is missing.  KARIDNS=./karidns-asan runs it on the ASan build.
 cd "$(dirname "$0")/.." || exit 1
 ROOT=$(pwd)
@@ -16,9 +16,9 @@ command -v sqlite3 >/dev/null 2>&1 || { echo "SKIP: the sqlite3 command line too
 ./karidns-dbloader --drivers | grep -qx sqlite3 || { echo "SKIP: karidns-dbloader has no SQLite3 driver"; exit 0; }
 id nobody >/dev/null 2>&1 || { echo "SKIP: no user nobody"; exit 0; }
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_dbtype.XXXXXX") || exit 1
+T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_notready.XXXXXX") || exit 1
 chmod 755 "$T"
-P1=""; SRV=""; w_pids=""; f_pids=""
+P1=""; SRV=""
 stop_pid() {   # stop_pid PID CONF: TERM, a bounded wait for the manager (it stops its children first), then whatever is left of CONF is killed
     [ -n "$1" ] || return 0
     kill -TERM "$1" 2>/dev/null
@@ -30,7 +30,6 @@ stop_pid() {   # stop_pid PID CONF: TERM, a bounded wait for the manager (it sto
     return 0
 }
 cleanup() {
-    for c_p in $w_pids $f_pids; do kill -TERM "$c_p" 2>/dev/null; done      # (the loops that ask, when the test is stopped in the middle)
     stop_pid "$SRV" "$T/s.conf"
     stop_pid "$P1" "$T/p1.conf"
     if [ -n "${KARI_KEEP:-}" ]; then echo "kept $T"; else rm -rf "$T"; fi
@@ -84,7 +83,6 @@ start_s() {   # the log of this run is s.log (the one before is appended to s.al
 }
 zkey() { $KCTL store -k zone "$1" 2>/dev/null | awk -F= -v k="store.zone.$2" '$1 == k { print $2 }'; }   # zkey ZONE KEY: a figure of the zone's record
 zline() { $KCTL store -k zone "$1" 2>&1 | grep -E '^store\.zone\.(state|flags|serial|stamp_gen|attached|staged)=|^ERROR' | tr '\n' ' '; }
-key() { $KCTL store -k 2>/dev/null | awk -F= -v k="$1" '$1 == k { print $2 }'; }
 within() {   # within SECONDS COMMAND... : the command is run until it succeeds, for at most this time (by the clock: a command may take seconds itself)
     wi_end=$(($(date +%s) + $1)); shift
     until "$@"; do
@@ -102,111 +100,59 @@ look() {
 }
 looks() { [ "$(look "$2")" = "$1" ]; }                              # looks WANT ZONE
 wait_look() { within "$3" looks "$1" "$2"; }                        # wait_look WANT ZONE SECONDS
-stored_all() { [ "$(key store.zones.stored)" = "$NZ" ]; }
-change_over() { co_f=$(zkey "$1" flags); [ $((${co_f:-0} & 64)) -ne 0 ] && [ "$(zkey "$1" state)" = known ]; }     # change_over ZONE: its record is the memory of a secondary (STORE_F_NONSTORE, 64) and has lost the primary's image
-copy_is() { $KCTL zonestatus "$1" 2>&1 | grep -q "^Store: copy serial $2, "; }   # copy_is ZONE SERIAL
-# watch SECONDS ZONE... : every answer of the zones in this time is added to $T/seen.ZONE.  "none" counts as a wrong one (only()), so each query waits longer than a busy machine stands still (3 s were seen).  Each zone is asked by a loop of its own, so that one that does not answer does not keep the others from being asked.
-watch() {
-    w_s=$1; shift
-    w_pids=""
-    for w_z in "$@"; do
-        (
-            trap - EXIT INT TERM
-            w_end=$(($(date +%s) + w_s))
-            while [ "$(date +%s)" -lt "$w_end" ]; do look "$w_z" 10 >> "$T/seen.$w_z"; sleep 0.1; done
-        ) &
-        w_pids="$w_pids $!"
-    done
-    for w_p in $w_pids; do wait "$w_p"; done
-    w_pids=""
-}
-# first_begin ZONE WANT ... : every zone is asked from now on until it gives WANT, for at most 30 seconds, and all its answers are kept ($T/pre.ZONE).  Called before the server is started.
-first_begin() {
-    f_pids=""
-    while [ $# -gt 0 ]; do
-        : > "$T/pre.$1"
-        (
-            trap - EXIT INT TERM
-            f_end=$(($(date +%s) + 30))
-            while [ "$(date +%s)" -lt "$f_end" ]; do
-                f_a=$(look "$1")
-                echo "$f_a" >> "$T/pre.$1"
-                [ "$f_a" = "$2" ] && exit 0
-                sleep 0.1
-            done
-        ) &
-        f_pids="$f_pids $!"
-        shift 2
-    done
-}
-# first_end ZONE WANT ... (the same list): each zone gave WANT, and before that no answer, REFUSED or SERVFAIL alone: the zone is read from the store when it is asked for, but old data is not given meanwhile
-first_end() {
-    for f_p in $f_pids; do wait "$f_p"; done
-    f_pids=""
-    while [ $# -gt 0 ]; do
-        f_all=$(uniq -c "$T/pre.$1" | awk '{ printf "%s%s x%s", sep, $2, $1; sep = ", " }')
-        f_bad=$(awk -v w="$2" '$1 != w && $1 != "none" && $1 != "REFUSED" && $1 != "SERVFAIL" { n++ } END { print n + 0 }' "$T/pre.$1")
-        if [ "$(tail -n 1 "$T/pre.$1")" = "$2" ] && [ "$f_bad" = 0 ]; then pass "$1: nothing but $2 from the start of the server on ($f_all)"
-        else fail "$1: the answers from the start of the server on: $f_all (want $2, before it only none, REFUSED or SERVFAIL)"; slog "$1"; fi
-        shift 2
-    done
-}
-only() {   # only ZONE TEXT ADDRESS... : the answers seen were these addresses alone
-    o_z=$1; o_t=$2; shift 2
-    o_n=$(wc -l < "$T/seen.$o_z" | tr -d ' ')
-    o_bad=$(awk -v ok=" $* " 'index(ok, " " $1 " ") == 0 { n++ } END { print n + 0 }' "$T/seen.$o_z")
-    o_all=$(sort "$T/seen.$o_z" | uniq -c | awk '{ printf "%s%s x%s", sep, $2, $1; sep = ", " }')
-    if [ "$o_n" -gt 0 ] && [ "$o_bad" = 0 ]; then pass "$o_z $o_t ($o_all)"
-    else fail "$o_z $o_t: $o_bad of $o_n answers are not $* ($o_all)"; slog "$o_z"; fi
-    : > "$T/seen.$o_z"
-}
-# no_way_back ZONE OLD NEW: once NEW was seen, OLD is not seen again (asked before only(), which empties the list)
-no_way_back() {
-    if awk -v o="$2" -v n="$3" '$1 == n { s = 1 } $1 == o && s { b++ } END { exit b > 0 }' "$T/seen.$1"; then pass "$1: $2 does not come back after $3"
-    else fail "$1: $2 came back after $3: $(uniq -c "$T/seen.$1" | awk '{ printf "%s x%s ", $2, $1 }')"; fi
-}
 
 mkzone s.par.test 7 192.0.2.61 > "$T/z/s.zone"
 echo "options { user \"nobody\"; pid-file \"none\"; listen-on { 127.0.0.1; }; port $PM; }; zone \"s.par.test\" { type primary; file \"$T/z/s.zone\"; allow-transfer { 127.0.0.1; }; };" > "$T/p1.conf"
 sq "UPDATE domains SET master = '127.0.0.1:$PM' WHERE name = 's.par.test';
-    INSERT INTO domains (name, type, master) VALUES ('gone.par.test', 'SLAVE', '127.0.0.1:$PD'), ('bad.par.test', 'SLAVE', NULL);"
-is() { is_g=$(look "$1" "${4:-1}"); [ "$is_g" = "$2" ] && pass "$3: www.$1 $2" || { fail "$3: www.$1 is '$is_g', want '$2'"; slog "$1"; }; }       # is ZONE WANT TEXT [SECONDS]
+    INSERT INTO domains (name, type, master) VALUES ('gone.par.test', 'SLAVE', '127.0.0.1:$PD'), ('bad.par.test', 'SLAVE', NULL), ('key.par.test', 'SLAVE', '127.0.0.1:$PD');
+    INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'TSIG-ALLOW-AXFR', 'nosuch' FROM domains WHERE name = 'key.par.test';"
+# (a query that must get an answer is repeated for a while, as one can be lost on a busy machine; one that must get none is asked once)
+is() { within 20 looks "$2" "$1" && pass "$3: www.$1 $2" || { fail "$3: www.$1 is '$(look "$1")', want '$2'"; slog "$1"; }; }       # is ZONE WANT TEXT
+silent() { s_g=$(look "$1" 2); [ "$s_g" = none ] && pass "$2: www.$1 is not answered" || { fail "$2: www.$1 is '$s_g', want no answer"; slog "$1"; }; }       # silent ZONE TEXT
 known() { [ "$(zkey "$1" state)" = known ]; }
-away() { mv "$T/db/z.db" "$T/db/z.db.away"; }
-back() { mv "$T/db/z.db.away" "$T/db/z.db"; }
+ds() { ./dag @127.0.0.1 -p "$PS" "$1" DS +nohexdump +time=5 +tries=3 2>/dev/null | awk '/status: / { s = $0; sub(/.*status: /, "", s); sub(/[^A-Z0-9].*/, "", s) } $4 == "SOA" { o = $1 } END { print s, o }'; }       # ds NAME: the rcode and the owner of the SOA
+ds_is() { d_g=$(ds "$1"); [ "$d_g" = "NXDOMAIN par.test." ] || [ "$d_g" = "NOERROR par.test." ] && pass "$2: the DS of $1 is answered by par.test ($d_g)" || { fail "$2: the DS of $1: '$d_g', want an answer of par.test"; slog "$1"; }; }
 
 echo "== 1. the zones are in the store's directory, no master answers"
 start_s
-wait_look 192.0.2.60 par.test 20 && pass "par.test answers" || fail "par.test: $(look par.test)"
-for z in s.par.test alone.test gone.par.test; do within 20 known "$z" && pass "$z is known to the store" || fail "$z: $(zline "$z")"; done
-is s.par.test none "no transfer yet"
-bad0=$(look bad.par.test 1)
+is par.test 192.0.2.60 "a zone of the store"
+for z in s.par.test alone.test gone.par.test bad.par.test key.par.test; do within 20 known "$z" && pass "$z is known to the store" || fail "$z: $(zline "$z")"; done
+is bad.par.test NXDOMAIN "settings that the loader refuses"
+is key.par.test NXDOMAIN "settings that the server refuses"
+silent s.par.test "no transfer yet"
 
 echo "== 2. a restart while the database cannot be read"
 stop_pid "$SRV" "$T/s.conf"; SRV=""
-away; start_s
-wait_look 192.0.2.60 par.test 20 && pass "par.test answers from the store" || fail "par.test: $(look par.test)"
-is s.par.test none "below a zone of the store"
-is alone.test none "below no zone"
+mv "$T/db/z.db" "$T/db/z.db.away"
+start_s
+is par.test 192.0.2.60 "a zone of the store"
+silent s.par.test "below a zone of the store"
+silent alone.test "below no zone"
 is nosuch.par.test NXDOMAIN "a name that no zone has"
-is bad.par.test "$bad0" "refused settings, as before the restart"
+is bad.par.test NXDOMAIN "settings that the loader refused"
+ds_is s.par.test "a zone that is not ready"
+sleep 8                                                                      # (the requests for the settings have failed more than once)
+silent s.par.test "later"
+silent alone.test "later"
 
 echo "== 3. the same with not-ready-answer servfail"
 stop_pid "$SRV" "$T/s.conf"; SRV=""
 sed 's/notify no;/notify no; not-ready-answer servfail;/' "$T/s.conf" > "$T/s2" && cat "$T/s2" > "$T/s.conf"
 start_s
-wait_look 192.0.2.60 par.test 20 && pass "par.test answers from the store" || fail "par.test: $(look par.test)"
-is s.par.test SERVFAIL "below a zone of the store" 8
-is alone.test SERVFAIL "below no zone" 8
+is par.test 192.0.2.60 "a zone of the store"
+is s.par.test SERVFAIL "below a zone of the store"
+is alone.test SERVFAIL "below no zone"
 
 echo "== 4. the database is back, a row was deleted meanwhile, the masters are up"
 stop_pid "$SRV" "$T/s.conf"; SRV=""
-back; sq "DELETE FROM domains WHERE name = 'gone.par.test'"
+mv "$T/db/z.db.away" "$T/db/z.db"; sq "DELETE FROM domains WHERE name = 'gone.par.test'"
 "$KARIDNS" -c "$T/p1.conf" -f > "$T/p1.log" 2>&1 &
 P1=$!
 start_s
-wait_look 192.0.2.61 s.par.test 30 && pass "s.par.test answers with the masters' data" || { fail "s.par.test: $(look s.par.test)"; slog "s.par.test"; }
-wait_look NXDOMAIN gone.par.test 20 && pass "gone.par.test is no zone any more: par.test answers" || { fail "gone.par.test: $(look gone.par.test)"; slog "gone.par.test"; }
+is s.par.test 192.0.2.61 "the masters' data"
+is gone.par.test NXDOMAIN "no zone any more"
+is bad.par.test NXDOMAIN "settings that the loader refuses"
+is key.par.test NXDOMAIN "settings that the server refuses"
 
 if grep -q "AddressSanitizer\|runtime error:" "$T/s.log" "$T/s.all" "$T/p1.log" 2>/dev/null; then fail "sanitizer report in a server log"; fi
 echo

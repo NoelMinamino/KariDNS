@@ -2356,6 +2356,17 @@ static int run_mode(const char *mode) {
         CHECK(ent == NULL && zref_present(&z) && z.entry == NULL && strcmp(zref_name(&z), "dsp.test.") == 0 && z.zstate == ZREF_ST_ABSENT);       /* (the parent is the zone to wait for) */
         rcu_aux_read_unlock();
         CHECK(attach_by_worker("dsp.test.", &k) == 1);
+        /* ... and a child that is not in memory is not: the parent has the answer */
+        CHECK(evict_zone("c.dsp.test."));
+        rcu_aux_read_lock();
+        ent = find_zone_for_query_zref(dv, "c.dsp.test.", 43, &z);
+        CHECK(ent && strcmp(ent->domain, "dsp.test.") == 0);
+        ent = find_zone_for_query_zref(dv, "c.dsp.test.", 1, &z);
+        CHECK(ent == NULL && zref_present(&z) && strcmp(zref_name(&z), "c.dsp.test.") == 0);
+        ent = find_zone_for_query_zref(dv, "www.c.dsp.test.", 43, &z);
+        CHECK(ent == NULL && zref_present(&z) && strcmp(zref_name(&z), "c.dsp.test.") == 0);
+        rcu_aux_read_unlock();
+        CHECK(attach_by_worker("c.dsp.test.", &k) == 1);
         /* the depth skip: a name much deeper than any stored zone does not make a probe for every suffix */
         g_real_ops = atomic_load(&g_dbdir);
         g_spy_ops = *g_real_ops;

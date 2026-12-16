@@ -1550,6 +1550,10 @@ static void dmax_refresh(store_t *st, int vid) {
   pthread_mutex_unlock(&g_dmax_mu);
 }
 
+/* the loader has sent the secondary and catalog zones that the store knew at the start, or they were refused (the ingest thread says it once, dns_db_ingest.c sec_settle()) */
+static _Atomic bool g_sec_came;
+void db_store_secondaries_came(bool yes) { atomic_store_explicit(&g_sec_came, yes, memory_order_release); }
+
 /* One probe of the name index for (view sid, folded name).  A zone in memory is found through the attach table and verified by the name of its element; a zone that is not is verified in the
  * zone table.  A cell that was being written for longer than a worker may spin (store_reader_nosleep()) makes the answer "not known now" (out->busy). */
 static bool dir_find(int sid, const char *fname, size_t len, zref_t *out) {
@@ -1577,11 +1581,11 @@ static bool dir_find(int sid, const char *fname, size_t len, zref_t *out) {
     if (!store_zid_is(st, cand[i], (uint16_t)sid, fname, len)) continue;
     store_zone_t z;
     if (store_zone_get(st, cand[i], &z) != 0) continue;
-    /* a secondary or catalog zone of the database: a heap zone, which the lookup found before it came here, unless it is not registered yet: after a start, until its copy is restored or the loader has sent
-     * it.  It is known and not ready, as a zone without an image: the query waits for it, or gets what not-ready-answer says.  (It was passed over: a zone of the store above it answered NXDOMAIN for its
-     * names.)  One whose settings were refused is no zone here */
+    /* a secondary or catalog zone of the database: a heap zone, which the lookup found before it came here.  After a start it may not be registered yet: until the loader has sent the secondaries once
+     * (db_store_secondaries_came()) such a zone is known and not ready, and the query gets what not-ready-answer says.  (It was passed over: a zone of the store above it answered NXDOMAIN for its names, as long
+     * as the database could not be read.)  Later, one without an entry is a zone whose settings were refused, which is no zone here */
     const bool heap_zone = (z.flags & STORE_F_NONSTORE) != 0;
-    if (heap_zone && (z.flags & STORE_F_REJECTED_NEW)) continue;
+    if (heap_zone && ((z.flags & STORE_F_REJECTED_NEW) || atomic_load_explicit(&g_sec_came, memory_order_acquire))) continue;
     out->zid = z.zid;
     out->sview = (int16_t)sid;
     out->serial = z.serial;
@@ -5632,6 +5636,7 @@ void db_store_bulk_early_cancel(void) {
 
 bool db_store_start(const server_config_t *cfg) {
   if (!cfg) return true;
+  db_store_secondaries_came(false);
   if (g_dir.dirfd < 0) {                                     /* (no store: the secondaries made restore-pending by the initial load run without a restore) */
     xfr_store_core_off();
     return true;

@@ -1545,7 +1545,7 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
 - **A database zone that changed from secondary to primary sent no NOTIFY** (#467), although its serial was newer than the one its own secondaries had; they saw the change at their next refresh.
 - **karicheck accepted a catalog zone with two `version` records** (#467); the server does not process such a zone (RFC 9432, section 4.2.1), and karicheck says so now.
 - **WebAdmin on PostgreSQL answered 500 for a record that is too long for the database** (#468; more than 65535 characters as it is stored, e.g. a very long TXT): it is a 422 that says so now.
-- **WebAdmin: the update button could ask for the reload of a zone that was given to the signer at that moment** (#468): it is a 409 now, as before and after that moment.
+- **WebAdmin: the update button could ask for the reload of a zone that was given to the signer a moment before** (#468): the check and the request are one transaction now.
 - **The signer waited without an end for a PostgreSQL server that did not answer** (#467): nothing was signed until somebody started it again. Statements and the wait for a lock have a limit now,
   and after 16 minutes without an answer the signer stops, and its service starts it again with a new connection.
 - **A view with `database none;` answered from the database** (#466): after a `reconfig` that gave a view this line, the zones of the database it had in memory were served until the restart, and with

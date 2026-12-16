@@ -210,7 +210,7 @@ export async function reloadZone(ctx) {
   const zone = zoneParam(ctx);
   zoneGrants(ctx, ds, zone);
   const changeSet = noChangeSet(ctx);
-  // (the facts are read in the transaction that asks for the reload: a zone given to the signer meanwhile is a 409, not a reload of its unsigned data)
+  // (the facts are read in the transaction that asks for the reload, so that a zone given to the signer since the page was read is a 409.  One that is given to it between the two statements is not seen)
   const { facts, views } = await ctx.db(async (tx) => {
     const f = await S.zoneFacts(tx, ds.schema, zone);
     if (!f) throw notFound('no such zone');
