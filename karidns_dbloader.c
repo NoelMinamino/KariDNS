@@ -7798,11 +7798,10 @@ static void auto_close(vstate_t *vs) {
     vs->dv_valid = false;
 }
 
-/* auto reload is (now) off for this view: forget everything about it */
+/* auto reload is (now) off for this view: forget everything about it but need_full: the zones that a lost batch had are compared by the next load, whoever asks for it */
 static void auto_off(vstate_t *vs) {
     auto_close(vs);
     vs->opened_once = false;
-    vs->need_full = false;
     vs->next_poll = vs->flush_at = vs->open_retry_at = 0;
     vs->pending = 0;
     vs->last_poll = 0;
@@ -8743,7 +8742,7 @@ static int run_stream(int fd) {
                 goto done;
             }
             /* a batch that the Backend's store could not record: the view's auto reload repeats it.  Without auto reload the next load that is asked for does (need_full), and flush_at
-             * stays 0: auto_prepare() takes it for auto reload that was turned off, and forgets need_full */
+             * stays 0: auto_prepare() takes it for auto reload that was turned off */
             for (size_t i = 0; rc > 0 && vauto && io->store_retry_at && i < io->nvn; i++)
                 if (strcmp(io->vnames[i], r.view) == 0 && !io->vst[i].flush_at) io->vst[i].flush_at = io->store_retry_at;
         }

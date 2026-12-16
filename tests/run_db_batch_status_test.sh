@@ -132,6 +132,15 @@ is "the reload of the zone is answered with tag 7, and no batch follows by itsel
 is "the next reload lists every zone" "$(cnt held.out '^ME view=0 .*complete=1 ')" 1
 has "... with the zone, without the hold" held.log '^M 0 20 z20\.test\. .*[0-9]$'
 
+echo "== auto reload is turned off before it repeats the batch: the next reload that is asked for lists every zone"
+sqlite3 "$DB" "INSERT OR REPLACE INTO karidns_signer_state (domain_id, signed_at, signed_serial, next_due, signed_generation) VALUES (20, 1, 1, 2000000000, 1)"
+run off --auto=1 --fail-batch=2 --cursor=state:"$T/st2" -- sleep:300 reloadzone:0:z20.test. batches:2 auto:0 sleep:2500 reload batches:3 sleep:300
+ok_run off
+has "auto reload is off" off.err "auto reload is off"
+is "the reload of the zone is answered with tag 7, and no batch follows by itself" "$(grep -E '^BR ' "$T/off.out" | sed 's/.* store_error=//' | tr '\n' ' ')" "0 28 0 "
+is "the next reload lists every zone" "$(cnt off.out '^ME view=0 .*complete=1 ')" 1
+has "... with the zone, without the hold" off.log '^M 0 20 z20\.test\. .*[0-9]$'
+
 echo
 echo "run_db_batch_status_test: $PASS passed, $FAILS failed"
 [ "$FAILS" -eq 0 ]
