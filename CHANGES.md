@@ -306,6 +306,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   500. A page holds at most 10,000 records now; a larger RRset is cut and marked, with the number of its records, and the GUI shows it read only. The delta of a version, the rows
   of the audit log and the members of a group have bounds too (see the upgrade notes).
 - **WebAdmin: one page of long records could be very large** (#467): a page of RRsets holds at most 8 MiB of record contents now, besides the 10,000 records.
+- **WebAdmin: a change that had waited for another change of its zone used what it knew before the wait** (#467): when the zone was given to the signer, signed elsewhere or made again
+  meanwhile, unsigned records could be published. The zone is looked at again after the wait, and the change is refused where it would have been refused at the start.
 - **WebAdmin: a session kept its second-factor mark after TOTP was switched off** (#463, review of 2026-12-11, R4-13): when the user was made a global master afterwards, or
   `require-totp` was made stricter, that session went on (12 hours at most) although no second factor was set up. Switching TOTP off takes the mark away now: such a session can do
   nothing but enrol, as `require-totp` promises.

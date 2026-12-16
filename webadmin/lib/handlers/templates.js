@@ -6,11 +6,11 @@ import { shape, query, LIMIT, CURSOR } from '../validate.js';
 import * as S from '../store.js';
 import { reply } from '../http.js';
 import { renderChangeFile, templateRRsets, templateLabel } from '../changes.js';
-import { runChange } from '../pipeline.js';
+import { runChange, loadFacts, editable } from '../pipeline.js';
 import { parseTemplate, templateZoneText, templateMessages, templateComment } from '../templates.js';
 import { clip } from '../../../node/lib/run.js';
 import { dataset, zoneParam, zoneGrants, requireGlobal, idParam, idCursor, page } from './common.js';
-import { loadFacts, editable, wantReload, noChangeSet, EXPECT_VERSION, EXPECT_REVISION, checkRevision } from './write.js';
+import { wantReload, noChangeSet, EXPECT_VERSION, EXPECT_REVISION, checkRevision } from './write.js';
 
 const EDIT_MS = 120000;
 

@@ -8,7 +8,7 @@ import { shape } from '../validate.js';
 import * as S from '../store.js';
 import { reply } from '../http.js';
 import { parseChangeSet, parseCreate, createRRsets, renderChangeFile, renderExpectations, rrsetLabel } from '../changes.js';
-import { runChange, reloadState } from '../pipeline.js';
+import { runChange, reloadState, loadFacts, editable } from '../pipeline.js';
 import { reloadAvailable } from '../config.js';
 import { canonicalZone, absolute } from '../names.js';
 import { templateComment } from '../templates.js';
@@ -18,20 +18,6 @@ import { dataset, zoneParam, zoneGrants, requireGlobal } from './common.js';
 
 const EDIT_MS = 120000;            // the tools may take this long for one change set (a large zone is read twice)
 const IMPORT_RUN_MS = 300000;      // ... and this long for an import
-
-export async function loadFacts(ctx, ds, zone) {
-  const facts = await ctx.db((tx) => S.zoneFacts(tx, ds.schema, zone));
-  if (!facts) throw notFound('no such zone');
-  return facts;
-}
-
-// A zone whose records the API edits: a primary zone, not signed elsewhere (A-26).  A zone the signer keeps signed is fine: its data are edited, the signer signs.
-export function editable(facts) {
-  if (!['NATIVE', 'MASTER'].includes(String(facts.kind).toUpperCase())) throw conflict(`the zone is a ${facts.kind} zone: its records are not edited here`, 'zone-not-editable');
-  if (facts.presigned && !facts.signer) {
-    throw conflict('the zone is signed elsewhere (PRESIGNED, not kept by karidns-signer): a change would publish records without valid signatures; sign it elsewhere and import it with karidns-zone', 'presigned-zone');
-  }
-}
 
 // Reload after the change?  `requested` is the request's own wish; else the configuration's (reload-after-change).  A SQLite3 deployment reloads with karictl, which
 // needs its restricted key: a request for a reload that cannot be done is refused before anything is written.

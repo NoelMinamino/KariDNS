@@ -315,6 +315,39 @@ test('zones the API does not edit: a secondary, a zone signed elsewhere, RRsets 
   assert.match(imp.body.detail, /use karidns-zone to import/);
 }));
 
+test('F3-1: the zone is looked at again when a change has waited for its lock: given to the signer, signed elsewhere, tagged, made again or deleted meanwhile', withTools(standard(), async (d, { dom }, t) => {
+  // a change that waits for the lock of the zone while `meanwhile` happens in the database (another process)
+  const waits = async (meanwhile, body = www()) => {
+    t.calls.length = 0;
+    const key = 'main/example.test';
+    const release = await d.app.locks.acquire(key);
+    const change = dom('PATCH', PATCH, { body });
+    try {
+      for (let i = 0; i < 400 && d.app.locks.counts.get(key) !== 2; i++) await new Promise((r) => { setTimeout(r, 10); });
+      assert.equal(d.app.locks.counts.get(key), 2, 'the change waits');
+      for (const s of meanwhile) await run(d, s);
+    } finally {
+      release();
+    }
+    return change;
+  };
+  const signer = await waits(["INSERT INTO domainmetadata (domain_id, kind, content) VALUES (1, 'PRESIGNED', '1'), (1, 'X-KARIDNS-SIGNER', '1')"], www({ reload: true }));
+  is(signer, 200);
+  assert.equal(signer.body.reload, 'waiting for the signer');
+  assert.ok(!t.calls.some((c) => c.file === KCTL), 'the unsigned change is not published');
+  is(await waits(["DELETE FROM domainmetadata WHERE domain_id = 1 AND kind = 'X-KARIDNS-SIGNER'"]), 409, 'presigned-zone');
+  assert.equal(t.calls.length, 0);
+  await run(d, 'DELETE FROM domainmetadata WHERE domain_id = 1');
+  is(await waits(["INSERT INTO karidns_record_tags (record_id, location_tag) SELECT id, 'office' FROM records WHERE name = 'www.example.test' AND content = '192.0.2.10'"]), 409, 'tagged-rrset');
+  assert.equal(t.calls.length, 0);
+  await run(d, 'DELETE FROM karidns_record_tags');
+  const other = await waits(['DELETE FROM records WHERE domain_id = 1', 'DELETE FROM domains WHERE id = 1', "INSERT INTO domains (id, name, type) VALUES (77, 'example.test', 'NATIVE')"]);
+  is(other, 409, 'changed');
+  assert.match(other.body.detail, /made again.*nothing was written/);
+  is(await waits(['DELETE FROM domains WHERE id = 77']), 404, 'not-found');
+  assert.equal(t.calls.length, 0);
+}, { 'karictl-config': CTL_CONF }));
+
 test('a signer zone: the change is made, the reload waits for the signer; SQLite3 reloads with karictl otherwise', withTools(standard(), async (d, { dom, root }, t) => {
   const reload = await dom('PATCH', PATCH, { body: www({ reload: true }) });
   is(reload, 200);

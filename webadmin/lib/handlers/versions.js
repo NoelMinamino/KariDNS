@@ -7,10 +7,10 @@ import { shape, query, LIMIT, CURSOR, decodeCursor, encodeCursor } from '../vali
 import * as S from '../store.js';
 import { rrVisible } from '../perm.js';
 import { renderChangeFile, renderExpectations, parseLine } from '../changes.js';
-import { runChange, checkDiff } from '../pipeline.js';
+import { runChange, checkDiff, loadFacts, editable } from '../pipeline.js';
 import { fold, diffEntries, showEntry, rollbackRRsets, outsideChanges, MAX_FOLD_ROWS, MAX_FOLD_TEXT } from '../versions.js';
 import { dataset, zoneParam, zoneGrants, versionParam, page } from './common.js';
-import { loadFacts, editable, wantReload, EXPECT_VERSION } from './write.js';
+import { wantReload, EXPECT_VERSION } from './write.js';
 
 const EDIT_MS = 120000;
 const VERSION_CURSOR = (o) => Number.isSafeInteger(o?.v) && o.v >= 1 && o.v <= 2147483647;

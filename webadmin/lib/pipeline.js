@@ -22,6 +22,20 @@ import * as S from './store.js';
 const MAX_ATTEMPTS = 3;
 const NOT_A_BUG = /^(zone\.|db\.import\.(rows|serial|checks|strict|verify)$|db\.apply\.changes$)/;
 
+export async function loadFacts(ctx, ds, zone) {
+  const facts = await ctx.db((tx) => S.zoneFacts(tx, ds.schema, zone));
+  if (!facts) throw notFound('no such zone');
+  return facts;
+}
+
+// A zone whose records the API edits: a primary zone, not signed elsewhere (A-26).  A zone the signer keeps signed is fine: its data are edited, the signer signs.
+export function editable(facts) {
+  if (!['NATIVE', 'MASTER'].includes(String(facts.kind).toUpperCase())) throw conflict(`the zone is a ${facts.kind} zone: its records are not edited here`, 'zone-not-editable');
+  if (facts.presigned && !facts.signer) {
+    throw conflict('the zone is signed elsewhere (PRESIGNED, not kept by karidns-signer): a change would publish records without valid signatures; sign it elsewhere and import it with karidns-zone', 'presigned-zone');
+  }
+}
+
 // -> { code, doc }: one run of karidns-zone apply.  A tool that did not run, ran too long or wrote too much is a 500 (logged); the JSON document is parsed here.
 async function runApply(ctx, argv, input, timeoutMs) {
   const { app } = ctx;
@@ -153,7 +167,7 @@ export async function reloadState(ctx, { ds, zone, facts, want, views = [], dele
 }
 
 // -> the response of a change set.  spec:
-//   ds, zone (canonical), facts (zoneFacts; null for a new zone), grants via ctx.auth
+//   ds, zone (canonical), facts (zoneFacts, read again under the lock of the zone; null for a new zone), grants via ctx.auth
 //   create, zoneType            a new zone (the rr lines are the whole zone)
 //   kind                        the version row: edit, import, template, rollback (create is chosen by `create`)
 //   rrsets, label, maps         the parsed RRsets of the request and where they come from; maps = renderChangeFile(): the change file (text)
@@ -196,7 +210,6 @@ export async function runChange(ctx, spec) {
         : `${hits[0].type} ${absolute(hits[0].name)} carries location / ECS tags or tinydns attributes, which the API does not edit: use karidns-zone`, 'tagged-rrset');
     }
   };
-  if (!spec.build) await tagged(spec.rrsets);
 
   const release = await app.locks.acquire(`${spec.ds.name}/${spec.zone}`);
   try {
@@ -204,11 +217,20 @@ export async function runChange(ctx, spec) {
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       if (attempt > 1) await app.sleep(Math.floor(40 + app.random() * 120 * attempt));
       let cur = spec;
+      if (!spec.create) {
+        // (the caller read the facts before the wait for the lock: the zone may have been given to the signer, signed elsewhere, deleted or made again meanwhile)
+        const facts = await loadFacts(ctx, spec.ds, spec.zone);
+        if (facts.id !== spec.facts.id) throw conflict('the zone was deleted and made again while this request waited; nothing was written, try again', 'changed');
+        editable(facts);
+        cur = { ...spec, facts };
+      }
       if (spec.build) {
         const b = await spec.build();
         if (b.none) return { committed: false, changed: false, change_set: changeSet, diff: [], messages: [], reload: 'not requested', ...(spec.dryRun ? { dry_run: true, allowed: true, ...(spec.guardVersion ? { head_version: (await readState()).head } : {}) } : {}) };
         await tagged(b.rrsets);
-        cur = { ...spec, ...b };
+        cur = { ...cur, ...b };
+      } else {
+        await tagged(spec.rrsets);
       }
       // (after the build: a version made while the history was read is not in what the build folded, and is seen here as a head that is not the expected one)
       // (the generation is read with the head: a writer of another process that commits between this read and the check run is seen by the check run as another
