@@ -1892,6 +1892,56 @@ static void test_update_replace_tagged(void) {
     printf("  -> records with a tag passed.\n");
 }
 
+/* A record with a tag is not what a message means: the deletes leave it, the last NS and a prerequisite with values do not count it */
+static void test_update_delete_tagged(void) {
+    printf("[TEST] Dynamic Update: a delete leaves the records with a tag...\n");
+    static const char zone[] = "$ORIGIN upd.example.\n$TTL 300\n$LOCATION-TAG in 192.0.2.0/24\n$ECS-SUBNET-TAG sub 198.51.100.0/24\n"
+                               "$LOCATION in\n@ IN NS ns.in\nwww IN A 192.0.2.10\nall IN A 192.0.2.20\nall IN TXT \"in\"\n$LOCATION none\n"
+                               "$ECS-SUBNET sub\nwww IN A 192.0.2.11\n$ECS-SUBNET none\n"
+                               "@ IN SOA ns1 h 100 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\nwww IN A 192.0.2.12\nwww IN A 192.0.2.13\nall IN A 192.0.2.21\nall IN TXT \"all\"\n";
+    const uint8_t a12[4] = { 192, 0, 2, 12 }, a13[4] = { 192, 0, 2, 13 }, a11[4] = { 192, 0, 2, 11 };
+    zone_arena_t z;
+    upd_msg_t m;
+    update_result_t ur;
+
+    upd_load_text(&z, zone);                                       // the prerequisite "www has the A records .12 and .13", then the two deletes
+    upd_begin(&m);
+    upd_rr(&m, true, "www." UZ, 1, 1, 0, a12, 4);
+    upd_rr(&m, true, "www." UZ, 1, 1, 0, a13, 4);
+    upd_rr(&m, false, "www." UZ, 1, 255, 0, NULL, 0);
+    upd_rr(&m, false, "all." UZ, 255, 255, 0, NULL, 0);
+    int rc = upd_run(&z, &m, &ur);
+    printf("  RCODE %d, %d A at www, %d A and %d TXT at all\n", rc, upd_count(&z, "www." UZ, 1), upd_count(&z, "all." UZ, 1), upd_count(&z, "all." UZ, 16));
+    assert(rc == 0 && ur.changed);
+    assert(upd_count(&z, "www." UZ, 1) == 2 && upd_get_loc(&z, "www." UZ, 1, "in"));
+    assert(upd_count(&z, "all." UZ, 1) == 1 && upd_get_loc(&z, "all." UZ, 1, "in"));
+    assert(upd_count(&z, "all." UZ, 16) == 1 && upd_get_loc(&z, "all." UZ, 16, "in"));
+    zone_arena_destroy(&z);
+
+    upd_load_text(&z, zone);                                       // only records with a tag are left: nothing to delete
+    upd_begin(&m);
+    upd_rr(&m, false, "www." UZ, 1, 255, 0, NULL, 0);
+    upd_rr(&m, false, "www." UZ, 1, 255, 0, NULL, 0);
+    assert(upd_run(&z, &m, &ur) == 0 && upd_count(&z, "www." UZ, 1) == 2);
+    zone_arena_destroy(&z);
+
+    upd_load_text(&z, zone);                                       // the record of a tag is no member of the RRset that the message names
+    upd_begin(&m);
+    upd_rr(&m, true, "www." UZ, 1, 1, 0, a11, 4);
+    upd_rr(&m, true, "www." UZ, 1, 1, 0, a12, 4);
+    upd_rr(&m, true, "www." UZ, 1, 1, 0, a13, 4);
+    assert(upd_run(&z, &m, &ur) == 8);
+    zone_arena_destroy(&z);
+
+    upd_load_text(&z, zone);                                       // the last NS that every client sees stays
+    upd_begin(&m);
+    upd_named(&m, UZ, 2, 254, "ns1." UZ);
+    rc = upd_run(&z, &m, &ur);
+    printf("  %d NS at the apex\n", upd_count(&z, UZ, 2));
+    assert(rc == 0 && !ur.changed && upd_count(&z, UZ, 2) == 2 && upd_get_loc(&z, UZ, 2, NULL));
+    zone_arena_destroy(&z);
+}
+
 /* process_dns_query_impl(): zone section before permission (RFC 2136 §3.1.2), secondary -> REFUSED */
 static int upd_query(const upd_msg_t *m, const char *zname, uint16_t ztype, const char *client,
                      zone_db_snapshot_t *snap, server_config_t *cfg, uint8_t *res, size_t res_cap) {
@@ -3094,6 +3144,7 @@ int main(void) {
     test_handle_dynamic_update_serial_rules();
     test_update_soa_several();
     test_update_replace_tagged();
+    test_update_delete_tagged();
     test_update_dispatch_zone_section();
     test_update_tsig_matrix();
     test_send_notify_to_all_comprehensive();

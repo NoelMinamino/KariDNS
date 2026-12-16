@@ -867,9 +867,9 @@ static void test_error_qd_echo(void) {
 #undef Q
 }
 
-/* A QUERY never has many questions (RFC 9619): above DNS_MAX_QUERY_QUESTIONS none is read and none is echoed */
+/* No message has many questions (RFC 9619): above DNS_MAX_QUESTIONS none is read and none is echoed, whatever the opcode */
 static void test_many_questions(void) {
-    printf("[TEST] dns_question_section_check: a QUERY with more than 64 questions is not read...\n");
+    printf("[TEST] dns_question_section_check: more than 64 questions are not read...\n");
     static uint8_t m[DNS_HEADER_SIZE + 64 + 65536 * 6], b[64 + 65536 * 6];
     size_t n = sizeof(WWW_EXAMPLE_COM), at64 = 0;
     memcpy(b, WWW_EXAMPLE_COM, n);
@@ -892,8 +892,12 @@ static void test_many_questions(void) {
     const size_t len = qe_msg(m, 0, 65, b, at64 + 6);
     CHECK(dns_build_error_response_qs(NULL, m, len, res, sizeof(res), 1, 0, dns_error_qd_echo(m, len), NULL, false, NULL) == DNS_HEADER_SIZE);
     CHECK((res[3] & 15) == 1 && res[4] == 0 && res[5] == 0);      /* FORMERR, QDCOUNT 0 */
-    dns_question_section_check(m, qe_msg(m, 4, 65, b, at64 + 6), &qs);
-    CHECK(qs.ok && qs.echo == 65);                          /* (another opcode: as before) */
+    for (int op = 1; op < 16; op++) {                       /* every other opcode: the same limit */
+        dns_question_section_check(m, qe_msg(m, (uint8_t)op, 64, b, at64), &qs);
+        CHECK(qs.ok && qs.n_read == 64 && qs.echo == (op == 4 || op == 5 ? 64 : 0));
+        dns_question_section_check(m, qe_msg(m, (uint8_t)op, 65, b, at64 + 6), &qs);
+        CHECK(!qs.ok && qs.echo == 0 && qs.n_read == 0 && qs.read_end == DNS_HEADER_SIZE);
+    }
 }
 
 /* RFC 1035 4.1.4: a pointer goes to a prior occurrence of the name.  What a rolled back part of an answer left in the compression table can point to
