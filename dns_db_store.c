@@ -4968,7 +4968,8 @@ static int recon_delete_locked(const char *view, int64_t source_id, const char *
 static uint32_t g_scan_off;                                /* a bit for each view of the store */
 _Static_assert(STORE_MAX_VIEWS <= 32, "g_scan_off has a bit for each view");
 static bool ho_look(store_t *st, const char *view, const char *zone, store_zone_t *z);
-static bool scan_off(int vid) { return vid >= 0 && vid < STORE_MAX_VIEWS && (g_scan_off >> vid & 1); }
+static uint32_t g_scan_out;
+static bool scan_off(int vid) { return vid >= 0 && vid < STORE_MAX_VIEWS && ((g_scan_off | g_scan_out) >> vid & 1); }
 void db_recon_scan_pause(const char *view, bool on) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   for (int vid = 0; st && vid < STORE_MAX_VIEWS; vid++) {
@@ -4978,6 +4979,23 @@ void db_recon_scan_pause(const char *view, bool on) {
     if (on) g_scan_off |= 1u << vid;
     else g_scan_off &= ~(1u << vid);
   }
+}
+
+/* the views of the store that take no zones from the database now (not in karidns.conf, or `database none;`): the scan passes their records too.  It took them as asked for before, and the secondaries of a view
+ * that was missing at the start were never registered when it came back.  true: a view takes zones that did not before (the scan has to go again) */
+bool db_recon_scan_views(const char (*names)[KARIDNS_VIEW_NAME_MAX], const uint8_t *db, uint32_t n) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  uint32_t out = 0;
+  for (int vid = 0; st && vid < STORE_MAX_VIEWS; vid++) {
+    const char *const vn = store_view_name(st, vid);
+    if (!vn) break;
+    uint32_t i = 0;
+    while (i < n && (!db[i] || strcasecmp(names[i], vn) != 0)) i++;
+    if (i == n) out |= 1u << vid;
+  }
+  const bool back = (g_scan_out & ~out) != 0;
+  g_scan_out = out;
+  return back;
 }
 
 /* Is the zone asked for while the store has no room for images (db_store_full())?  A secondary or catalog zone is (its settings: it lives in memory alone), also a primary that is to become one, and the root zone.  A primary
@@ -5637,6 +5655,7 @@ void db_store_bulk_early_cancel(void) {
 bool db_store_start(const server_config_t *cfg) {
   if (!cfg) return true;
   db_store_secondaries_came(false);
+  g_scan_out = 0;                                            /* (no ingest thread yet) */
   if (g_dir.dirfd < 0) {                                     /* (no store: the secondaries made restore-pending by the initial load run without a restore) */
     xfr_store_core_off();
     return true;

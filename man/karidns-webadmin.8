@@ -578,9 +578,9 @@ service answers 409 \fBprecondition\-failed\fR with the record set as it is: the
 page shows, per record set, what was loaded, what is there now and the person's
 change, and the person takes theirs (the entry is dropped and the page read
 again) or keeps their own (the precondition becomes the present state; preview
-again). 409 \fBchanged\fR (the zone kept changing), 403 (the record set that no
-grant allows is named at its entry) and 422 (the zone checks) are shown where
-they belong.
+again). 409 \fBchanged\fR (the zone kept changing, or was deleted and made again
+meanwhile), 403 (the record set that no grant allows is named at its entry) and
+422 (the zone checks) are shown where they belong.
 .IP \(bu 2
 \fBThe update button.\fR Changes are in the database after a commit; the servers
 serve them after a reload, which is explicit (\fBreload\-after\-change\fR sets
@@ -1473,12 +1473,13 @@ tables) by hand as the owner after a big import; nothing breaks if you do not.
 \fBMemory.\fR \fBkaridns\-zone apply \-\-dry\-run\fR (the check run) of a zone
 of 1,000 records: 12 MB resident; of 100,000 records: 87 MB; \fBexport\fR of
 100,000 records (2.3 MB of text): 128 MB. With \fBworkers\fR at 4 that is up to
-4 of them at a time, and an export is limited to 256 MiB of output. The service
-itself is about 100 MB resident when idle. A password hash at the default
-\fBscrypt\-ln = 17\fR needs 128 MiB while it runs and takes 240 to 250 ms
-(\fBscrypt\-ln = 14\fR: 30 ms; 19: 1 s); at most two run at a time, so a burst
-of eight logins takes about a second and holds 256 MiB, and more than 64 waiting
-answers 503.
+4 check runs at a time; exports are made one at a time, and the text of one (at
+most 256 MiB) is in the memory of the service until the client has it. The
+service itself is about 100 MB resident when idle. A password hash at the
+default \fBscrypt\-ln = 17\fR needs 128 MiB while it runs and takes 240 to 250
+ms (\fBscrypt\-ln = 14\fR: 30 ms; 19: 1 s); at most two run at a time, so a
+burst of eight logins takes about a second and holds 256 MiB, and more than 64
+waiting answers 503.
 .PP
 \fBNot measured:\fR more than one request at a time (the pool and the rate
 limits bound it; nothing was loaded to find the limit), several DNS hosts, a

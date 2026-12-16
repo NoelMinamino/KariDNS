@@ -2610,6 +2610,7 @@ static void cleanup_stream_state(ing_t *g) {
   retire_if_due(g, true);
 }
 
+static void bulk_kick(ing_t *g);
 static void send_config(ing_t *g, const char *why) {
   ing_cfg_t snap;
   if (!build_config(g, &snap)) {
@@ -2631,6 +2632,12 @@ static void send_config(ing_t *g, const char *why) {
   const bool renew = fetch_config(g, g->enc.buf + KDB_HEADER_LEN, g->enc.len - KDB_HEADER_LEN);
   send_enc(g);
   if (renew) fetch_renew(g);
+  if (g->store_proto && db_recon_scan_views(g->view_names, g->view_db, g->nview_names)) {
+    /* a view takes zones from the database (again): its secondaries that have no entry are asked for now, and are not ready until then (sec_settle()) */
+    g->sec_came = g->sec_asked = false;
+    db_store_secondaries_came(false);
+    bulk_kick(g);
+  }
   if (g->fetch_fd >= 0 && g->fout_off < g->fout_len) fetch_flush(g);
 }
 

@@ -184,6 +184,38 @@ for n in 1 2 3; do silent s.par.test "view b after a reconfig, look $n"; done
 mv "$T/db/b.db.away" "$T/db/b.db"
 within 90 looks NXDOMAIN key.par.test && pass "view b, the database is back: settings that the server refuses: NXDOMAIN" || { fail "view b: www.key.par.test is '$(look key.par.test)', want NXDOMAIN"; slog key.par.test; }
 
+echo "== 6. a view that takes no zones at the start, or for a while, takes them again by a reconfig"
+# (the database stays as it is, so that nothing but the view's return asks for the secondary.  start: its master is down before, so that no copy in the store brings it back; later: it is up, as a refresh that failed
+# is tried again later and later)
+cp "$T/s.conf" "$T/both"
+stop_pid "$SRV" "$T/s.conf"; SRV=""
+sqlite3 "$T/db/b.db" "UPDATE domains SET master = '127.0.0.1:$PM' WHERE name = 's.par.test'"
+p1_up() { ./dag @127.0.0.1 -p "$PM" s.par.test SOA +short +time=1 +tries=1 2>/dev/null | grep -q .; }
+start_p1() {
+    "$KARIDNS" -c "$T/p1.conf" -f >> "$T/p1.log" 2>&1 &
+    P1=$!
+    within 20 p1_up || fail "the master did not start"
+}
+for how in absent "database none;"; do
+    [ "$how" = absent ] && alt="" || alt="view \"b\" { match-clients { 127.0.0.2; }; database none; };"
+    for when in start later; do
+        stop_pid "$SRV" "$T/s.conf"; SRV=""; stop_pid "$P1" "$T/p1.conf"; P1=""; rm -rf "$T/store2"; mkdir "$T/store2"
+        [ "$when" = later ] && start_p1
+        cat "$T/both" > "$T/s.conf"; start_s
+        is par.test 192.0.2.60 "$how $when: view b before"
+        within 20 known s.par.test
+        if [ "$when" = start ]; then silent s.par.test "$how $when: before"; stop_pid "$SRV" "$T/s.conf"; SRV=""
+        else is s.par.test 192.0.2.61 "$how $when: before"; fi
+        { grep -v '^view "b"' "$T/both"; echo "$alt"; } > "$T/s.conf"
+        if [ "$when" = start ]; then start_s; else $KCTL reconfig > /dev/null 2>&1 || fail "reconfig"; fi
+        AT=127.0.0.1; is par.test 192.0.2.63 "$how $when: view a"; AT=127.0.0.2
+        [ "$when" = start ] && start_p1
+        cat "$T/both" > "$T/s.conf"; $KCTL reconfig > /dev/null 2>&1 || fail "reconfig"
+        is par.test 192.0.2.60 "$how $when: view b is back"
+        within 40 looks 192.0.2.61 s.par.test && pass "$how $when: the secondary of view b is back" || { fail "$how $when: www.s.par.test is '$(look s.par.test)', want 192.0.2.61"; slog "s.par.test"; }
+    done
+done
+
 if grep -q "AddressSanitizer\|runtime error:" "$T/s.log" "$T/s.all" "$T/p1.log" 2>/dev/null; then fail "sanitizer report in a server log"; fi
 echo
 if [ "$FAILS" -eq 0 ]; then echo "=== run_db_secondary_not_ready_test: all $PASS checks passed ==="; exit 0; fi

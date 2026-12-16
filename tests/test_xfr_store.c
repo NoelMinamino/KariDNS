@@ -2333,6 +2333,43 @@ static int lifed6(void) {
   db_store_stop();
   return g_failed;
 }
+/* life D14: view v1 leaves the configuration and is back while the GC is at the copies: they were judged with the views that the pass began with, and deleted */
+static void reconf14(bool v1) {
+  static server_config_t c[2];
+  static int n;
+  char conf[2048];
+  db_life_conf(conf, sizeof(conf), "", false);
+  char *const a = strstr(conf, "view \"v1\""), *const b = strstr(conf, "view \"v2\"");
+  CHECK(a && b && n < 2);
+  if (!a || !b || n >= 2) return;
+  if (!v1) memmove(a, b, strlen(b) + 1);
+  CHECK(parse_named_conf(conf, &c[n]) == 0);
+  c[n].generation = g_dcfg.generation + 1 + (uint64_t)n;
+  atomic_store_explicit(&g_config_db.active, &c[n], memory_order_release);
+  rebuild_zone_db_from_config(&c[n], false);
+  n++;
+}
+static int lifed14(void) {
+  printf("[life D14: the view is back while the GC looks at the copies of its secondaries]\n");
+  rcu_aux_thread_pin();
+  g_dv1 = "";
+  if (db_life_start(false) != 0) return 1;
+  xfr_store_wait_start(5000);
+  CHECK(dent("v1", "s1.test.", 5000) != NULL);
+  store_zone_t z;
+  CHECK(drec("v1", XFR_K_DB_SLAVE, "s1.test.", &z, NULL));
+  gc_hold_arm();
+  atomic_store(&xfr_store_test_gc_hook, gc_hold_hook);
+  reconf14(false);
+  gc_hold_wait();
+  reconf14(true);
+  atomic_store(&g_gc_go, 1);
+  wait_pass();
+  atomic_store(&xfr_store_test_gc_hook, NULL);
+  CHECK(drec("v1", XFR_K_DB_SLAVE, "s1.test.", &z, NULL));
+  db_store_stop();
+  return g_failed;
+}
 /* lives D7 to D13: a view with a source of its own.  Such a line and "database none;" exclude each other, so the configuration does not say whose the stored zones are while that one is there */
 /* a complete pass that lists s1.test and gives no cursor (a database without a change log) */
 static void pass_without_cursor(void) {
@@ -2537,6 +2574,7 @@ int main(void) {
   run_child(lifed4);
   run_child(lifed6);
   run_child(lifed5);
+  run_child(lifed14);
   run_child(lifed7);
   run_child(lifed10);
   run_child(lifed8);

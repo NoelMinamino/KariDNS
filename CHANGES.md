@@ -1570,7 +1570,8 @@ Fixes from the external reviews and audits of the 0.7 cycle. Each has a test tha
   DNAME or WKS is added, and a SOA replaces the first one as before. (#467) Deleting an RRset, or everything at a name, deleted the tagged records too, and the last NS without a tag could
   be deleted when there was one with a tag; a prerequisite with the records of an RRset never held when there was a tagged one. Tagged records are left alone and do not count now (#468: also for the other prerequisites and for `update-policy`).
 - **A large IXFR kept a secondary busy for a very long time** (#465): each deleted record was compared with every record of the zone. The record is looked up by its name now: 40,000 deletions in a
-  zone of 80,000 records take 0.1 s of CPU time instead of 22 s. The result is the same, also the order of the records.
+  zone of 80,000 records take 0.1 s of CPU time instead of 22 s. The result is the same, also the order of the records. (#468) The same when the records are all of one name, and for the
+  primary, which compared every record of a name in one version with every one in the other.
 - **An IXFR that deletes a record the secondary does not have was applied without a word** (#465): the new option `ixfr-missing-record ignore|axfr;` (`options`, `view`, `zone`, `server`) says what happens.
   `ignore`, the default, does what BIND 9.20 does: a WARNING, one for the transfer, and the rest is applied. `axfr`: a WARNING, and the whole zone is asked for at once.
 - **Names chosen to collide made the load of a zone very slow** (#465): 100,000 names with one value of the hash kept a start, a reload, a transfer or an UPDATE of that zone busy for minutes, as did

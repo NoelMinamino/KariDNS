@@ -8979,7 +8979,8 @@ static void test_m7_ixfr_delete_same_result(void) {
     int dels = 0, miss = 0;
     srandom(20261214);
     for (int round = 0; round < 300; round++) {
-        const int n = 1 + (int)(random() % 60), names = 1 + (int)(random() % 12), nseq = 1 + (int)(random() % 5);
+        const bool big = round % 3 == 2;                                  /* (names with so many records that the deletion does not look through them, IXFR_FEW) */
+        const int n = 1 + (int)(random() % (big ? 400 : 60)), names = 1 + (int)(random() % 12), nseq = 1 + (int)(random() % 5);
         zone_arena_t active, standby, ref;
         m7_zone(&active, n, names);
         zone_arena_init(&standby);
@@ -9005,7 +9006,7 @@ static void test_m7_ixfr_delete_same_result(void) {
                     char owner[64], want[64];
                     const int hn = (int)(random() % (names + 1));
                     /* (few values, so that a deletion meets records of the zone, records an earlier sequence added, also twice with another TTL, and none) */
-                    const uint32_t val = random() % 2 ? (uint32_t)(hn + names * (int)(random() % 6)) : (uint32_t)(random() % 80);
+                    const uint32_t val = random() % 2 ? (uint32_t)(hn + names * (int)(random() % (big ? 40 : 6))) : (uint32_t)(random() % 80);
                     const uint32_t ttl = 60 + (uint32_t)(random() % 3);
                     if (hn == 1) snprintf(owner, sizeof(owner), "%s", random() % 4 ? apex : "Example.COM.");
                     else snprintf(owner, sizeof(owner), "%s%d.%s", random() % 4 ? "h" : "H", hn, apex);
@@ -9109,12 +9110,11 @@ static double m7_cpu(void) {
 }
 
 /* 40,000 deletions in a zone of 80,000 records: compared with the time that the same zone needs to be thawed, which every IXFR pays (before: each deletion
- * was compared with every record, some hundred times as much) */
-static void test_m7_ixfr_delete_cost(void) {
-    printf("[TEST] AXFR/IXFR: M7 the cost of many deletions...\n");
+ * was compared with every record, some hundred times as much; later only with those of its name, as much again when they are all of one name) */
+static void m7_delete_cost(int names) {
     enum { N = 80000, D = 40000 };
     zone_arena_t active, standby, t;
-    m7_zone(&active, N, N);
+    m7_zone(&active, N, names);
     zone_arena_init(&t);
     const double t0 = m7_cpu();
     assert(thaw_zone_arena(&active.ver, &t) == 0);
@@ -9137,7 +9137,7 @@ static void test_m7_ixfr_delete_cost(void) {
         } else {
             char owner[64];
             const int v = (int)(((long long)i * 7919) % N);
-            snprintf(owner, sizeof(owner), v == 1 ? "example.com." : "h%d.example.com.", v);
+            snprintf(owner, sizeof(owner), v % names == 1 ? "example.com." : "h%d.example.com.", v % names);
             m.off = m7_txt_wire(m.p, sizeof(m.p), m.off, owner, (uint32_t)v, 60);
             m7_count(&m);
         }
@@ -9149,10 +9149,16 @@ static void test_m7_ixfr_delete_cost(void) {
         }
     }
     assert(s.is_finished && s.ixfr_missing == 0 && standby.count == 1 + N - D);
-    printf("  %d deletions in %d records: %.3f s of CPU time, the thaw of the zone %.3f s\n", D, N, used, thaw);
+    printf("  %d deletions in %d records at %d name(s): %.3f s of CPU time, the thaw of the zone %.3f s\n", D, N, names, used, thaw);
     assert(used < 30 * thaw);
     zone_arena_destroy(&standby);
     zone_arena_destroy(&active);
+}
+static void test_m7_ixfr_delete_cost(void) {
+    printf("[TEST] AXFR/IXFR: M7 the cost of many deletions...\n");
+    m7_delete_cost(80000);
+    m7_delete_cost(40);
+    m7_delete_cost(1);
     printf("  -> M7 cost passed.\n");
 }
 
@@ -9205,7 +9211,10 @@ static void test_ixfr_diff_same_result(void) {
     printf("[TEST] AXFR/IXFR: M6 the difference of two versions along the canonical order is the one of the lookup of each name...\n");
     static const char *const owner[] = { "@", "a", "A", "b.a", "B.a", "*.a", "c.b.a", "x\\.y", "x.y", "\\001z", "\\200", "ab", "a-b", "z", "Zz.z", "aa", "\\065\\097" };
     static const char *const data[] = { "60 A 192.0.2.1", "61 A 192.0.2.1", "62 A 192.0.2.1", "60 A 192.0.2.2", "60 TXT \"a\"", "60 TXT \"A\"", "60 MX 1 m.a", "60 MX 1 M.A",
-                                        "60 NS ns.b", "70 NS ns.b", "60 TYPE65300 \\# 2 4142", "60 TYPE65300 \\# 2 6162" };
+                                        "60 NS ns.b", "70 NS ns.b", "60 TYPE65300 \\# 2 4142", "60 TYPE65300 \\# 2 6162",
+                                        /* (so that a name can have more than IXFR_FEW RRs) */
+                                        "60 A 192.0.2.3", "61 A 192.0.2.3", "62 A 192.0.2.3", "60 A 192.0.2.4", "60 MX 2 m.a", "60 MX 2 M.a", "70 MX 2 m.A", "60 TXT \"b\"", "60 TXT \"a\" \"b\"", "60 TXT \"ab\"",
+                                        "60 SRV 1 2 3 T.b", "60 SRV 1 2 3 t.B", "60 NS NS.b", "60 NS ns.c" };
     enum { NO = sizeof(owner) / sizeof(owner[0]), ND = sizeof(data) / sizeof(data[0]), NL = NO * ND };
     static char text[2][NL * 64 + 256];
     long deleted = 0, added = 0;
@@ -9279,6 +9288,41 @@ static double diff_cost(char blk[M6_BLOCKS][2][8], int kind) {
     zone_arena_destroy(&z[0]);
     zone_arena_destroy(&z[1]);
     return used;
+}
+
+/* 80,000 A records at one name, or each at a name of its own; 4,000 of them are others in the second version */
+static double diff_cost_owner(bool one) {
+    enum { N = 80000, D = 4000 };
+    const size_t cap = 256 + (size_t)N * 48;
+    char *text = malloc(cap);
+    assert(text != NULL);
+    zone_arena_t z[2];
+    for (int v = 0; v < 2; v++) {
+        size_t o = (size_t)snprintf(text, cap, "$ORIGIN example.com.\n$TTL 60\n@ IN SOA ns1 admin %d 7200 3600 1209600 300\n", 100 + v);
+        for (int i = 0; i < N; i++) o += (size_t)snprintf(text + o, cap - o, "h%d IN A %d.%d.%d.%d\n", one ? 0 : i, v && i % (N / D) == 0 ? 11 : 10, i >> 16, i >> 8 & 255, i & 255);
+        diff_zone(&z[v], text, false);
+    }
+    free(text);
+    zone_db_entry_t e;
+    memset(&e, 0, sizeof(e));
+    e.domain = "example.com.";
+    pthread_mutex_init(&e.ixfr_history.lock, NULL);
+    const double t0 = m7_cpu();
+    compute_ixfr_diff(&e, &z[0].ver, &z[1].ver);
+    const double used = m7_cpu() - t0;
+    assert(e.ixfr_history.count == 1 && e.ixfr_history.entries[0]->deleted_count == D + 1 && e.ixfr_history.entries[0]->added_count == D + 1);
+    ixfr_history_clear(&e.ixfr_history);
+    pthread_mutex_destroy(&e.ixfr_history.lock);
+    zone_arena_destroy(&z[0]);
+    zone_arena_destroy(&z[1]);
+    return used;
+}
+static void test_ixfr_diff_one_owner(void) {
+    printf("[TEST] AXFR/IXFR: the difference of two versions with 80,000 records at one name...\n");
+    const double own = diff_cost_owner(false), one = diff_cost_owner(true);
+    printf("  a name for each: %.4f s of CPU time, one name %.4f s\n", own, one);
+    assert(one < 20 * own + 0.1);                                       /* (before: each with each) */
+    printf("  -> the difference at one name passed.\n");
 }
 
 static void test_ixfr_diff_colliding_names(void) {
@@ -10378,6 +10422,7 @@ int main(void) {
     test_m7_ixfr_delete_cost();
     test_ixfr_diff_same_result();
     test_ixfr_diff_colliding_names();
+    test_ixfr_diff_one_owner();
     test_sr_i2_size_limits();
     test_sr_i2_tsig_unsigned_run();
     test_sr_i3_tagdef_limits();

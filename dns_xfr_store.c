@@ -104,7 +104,7 @@ void (*_Atomic xfr_store_test_restore_hook)(zone_db_entry_t *e);
 const char *_Atomic xfr_store_test_read_enomem;
 void xfr_store_test_item_allow(int64_t ms) { atomic_store_explicit(&X.item_allow_ms, ms, memory_order_relaxed); }
 void (*_Atomic xfr_store_test_pass_hook)(void);
-void (*_Atomic xfr_store_test_gc_hook)(const char *key);                            /* (before each delete of a copy that is not of a database zone) */
+void (*_Atomic xfr_store_test_gc_hook)(const char *key);                            /* (before each delete of a copy, and each look at one of a database secondary) */
 extern void (*_Atomic db_ingest_test_handover_done_hook)(zone_db_entry_t *ne);      /* (dns_db_ingest.c) */
 _Atomic int xfr_store_test_put_fail;
 _Atomic uint64_t xfr_store_test_stored_looks, xfr_store_test_gone_asks;
@@ -1235,15 +1235,21 @@ static uint64_t gc_run(store_t *st, uint16_t vid, const hset_t *cur, hset_t *exe
       }
       if (sok && (s.kind == XFR_K_DB_SLAVE || s.kind == XFR_K_DB_CONSUMER)) {
         if (kc != 'd' || !db_gc_open()) continue;
+        GC_TEST_HOOK(z.name);
         pthread_mutex_t *const cl = copy_lock(z.name, kl);      /* (a primary that becomes a secondary between the look and the delete writes its copy after the delete, not before it) */
         store_read_lock();                            /* (as it is now: it may have been written since it was read above) */
         const int ar = store_zone_get(st, zid, &z);
         store_read_unlock();
-        const bool gone = ar == 0 && z.view == vid && z.state != STORE_STATE_FREE && strlen(z.name) == kl && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 &&
+        const bool same = atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire) == gen0;      /* (dv is what the pass began with: a view may be back, as in gc_delete()) */
+        const bool gone = same && ar == 0 && z.view == vid && z.state != STORE_STATE_FREE && strlen(z.name) == kl && xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0 &&
                           !db_copy_current(dv, tag, zone, &s) && rec_delete(st, vid, z.name, kl, zid);
         pthread_mutex_unlock(cl);
         if (gone) deleted++;
         progress_stamp();
+        if (!same) {
+          *changed = true;
+          goto out;
+        }
         continue;
       }
       if (sok && s.kind == XFR_K_MEMBER) {

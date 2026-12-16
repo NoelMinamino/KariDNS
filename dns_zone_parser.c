@@ -3164,6 +3164,11 @@ uint64_t zone_build_hash(const char *s, uint64_t h) {
   return h;
 }
 
+uint64_t zone_build_hash_data(const void *p, size_t len, uint64_t h) {
+  const uint64_t key[2] = { build_key_word(0) ^ h, build_key_word(1) };
+  return dns_siphash24(p, len, key);
+}
+
 static size_t next_pow2(size_t n) {
   size_t p = 8; /* S4: 小さいゾーンに 1 KiB の表を持たせない (以前は最小 256) */
   while (p < n)

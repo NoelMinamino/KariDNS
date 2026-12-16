@@ -220,6 +220,7 @@ tests/run_db_reload_during_batch_test.sh	10
 tests/run_db_reload_requests_test.sh	45
 tests/run_db_reload_test.sh	26
 tests/run_db_schema_migrate_test.sh	2
+tests/run_db_secondary_not_ready_test.sh	139
 tests/run_db_secondary_test.sh	16
 tests/run_db_settings_test.sh	4
 tests/run_db_signed_diff_store_test.sh	10
@@ -274,6 +275,7 @@ tests/run_glue_truncation_test.sh	1
 tests/run_in_view_test.sh	21
 tests/run_install_test.sh	41
 tests/run_ipc_drops_test.sh	24
+tests/run_ixfr_missing_record_test.sh	1
 tests/run_ixfr_roundtrip_test.sh	2
 tests/run_karicheck_codes_test.sh	61
 tests/run_karicheck_database_conf_test.sh	1
@@ -371,6 +373,7 @@ tests/run_tcp_adversary_test.sh	11
 tests/run_tcp_slow_reader_test.sh	5
 tests/run_tcp_stall_rcu_test.sh	2
 tests/run_tcp_timeouts_test.sh	3
+tests/run_tcp_unread_answer_test.sh	26
 tests/run_thread_counts_test.sh	1
 tests/run_thread_names_test.sh	1
 tests/run_tinydns_location_test.sh	2
@@ -405,6 +408,7 @@ tests/run_xfr_dispatch_fault_test.sh	1
 tests/run_xfr_failover_test.sh	78
 tests/run_xfr_notify_test.sh	21
 tests/run_xfr_out_of_zone_test.sh	2
+tests/run_xfr_request_during_transfer_test.sh	10
 tests/run_xfr_request_shape_test.sh	17
 tests/run_xfr_sources_test.sh	32
 tests/run_zone_file_compat_test.sh	1

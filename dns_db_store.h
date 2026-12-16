@@ -193,6 +193,8 @@ bool db_recon_noroom_take(void);
 bool db_store_entry_line(_Atomic int64_t *last);
 /* the scan passes the records of this view (on) until it is let go: its database cannot be read now.  The thread of the scan calls it */
 void db_recon_scan_pause(const char *view, bool on);
+/* the views of the CONFIG and which of them take zones from the database: the scan leaves out the records of the others.  true: one takes them that did not before */
+bool db_recon_scan_views(const char (*names)[KARIDNS_VIEW_NAME_MAX], const uint8_t *db, uint32_t n);
 /* the fetch of a secondary or catalog zone failed: it is wanted again at the next pass of the scan */
 void db_recon_scan_retry(uint32_t zid);
 /* what the Backend's entry for a zone asks the loader for: the version stamp, and np: the settings of a secondary or catalog zone, not the body of a primary.  An answer is used only while the entry is the one it was asked for (db_store_stamp_same()) */
