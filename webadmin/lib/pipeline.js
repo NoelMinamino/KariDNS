@@ -224,9 +224,16 @@ export async function runChange(ctx, spec) {
         editable(facts);
         cur = { ...spec, facts };
       }
+      // (the head that a preview answers has to be the one of the history that the build read: it is read before and after, and when a writer of another process made a version in
+      // between, the round is made again)
+      let before;
       if (spec.build) {
+        if (spec.guardVersion && spec.dryRun) before = (await readState()).head;
         const b = await spec.build();
-        if (b.none) return { committed: false, changed: false, change_set: changeSet, diff: [], messages: [], reload: 'not requested', ...(spec.dryRun ? { dry_run: true, allowed: true, ...(spec.guardVersion ? { head_version: (await readState()).head } : {}) } : {}) };
+        if (b.none) {
+          if (before !== undefined && (await readState()).head !== before) continue;
+          return { committed: false, changed: false, change_set: changeSet, diff: [], messages: [], reload: 'not requested', ...(spec.dryRun ? { dry_run: true, allowed: true, ...(spec.guardVersion ? { head_version: before } : {}) } : {}) };
+        }
         await tagged(b.rrsets);
         cur = { ...cur, ...b };
       } else {
@@ -241,6 +248,7 @@ export async function runChange(ctx, spec) {
         if (spec.expectVersion !== undefined && head !== spec.expectVersion) {
           throw conflict(`a version was made since the preview (the newest is ${head}, the request expected ${spec.expectVersion}): nothing was written, preview again`, 'version-changed');
         }
+        if (before !== undefined && head !== before) continue;
       }
       const r = await once(ctx, cur, { changeSet, input: cur.zoneText ?? cur.maps.text, isText, maps: isText ? null : cur.maps, argSpec, s, auth, head, gen });
       if (!r.retry) return r.value;
