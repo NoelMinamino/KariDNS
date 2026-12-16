@@ -300,7 +300,7 @@ X (ZONE_SOA_RETRY, "zone.soa.retry", 'W', "the SOA retry interval is longer than
 X (ZONE_SOA_EXPIRE, "zone.soa.expire", 'W', "the SOA expire time is shorter than refresh + retry, or not greater than the minimum")
 X (ZONE_SOA_MINIMUM, "zone.soa.minimum", 'W', "the TTL of negative answers, min(SOA TTL, minimum), is over 7 days")
 X (ZONE_NS_MISSING, "zone.ns.missing", 'E', "the zone has no NS record at the apex")
-X (ZONE_CATALOG_VERSION, "zone.catalog.version", 'E', "a catalog zone lacks its version TXT record")
+X (ZONE_CATALOG_VERSION, "zone.catalog.version", 'E', "a catalog zone lacks its version TXT record, or has more than one")
 X (ZONE_CATALOG_NAME_TOO_LONG, "zone.catalog.name-too-long", 'E', "a name in a catalog zone is too long to check")
 X (ZONE_CATALOG_ORPHAN_GROUP, "zone.catalog.orphan-group", 'W', "a group TXT record of a catalog zone has no member PTR record")
 X (ZONE_CATALOG_MEMBER_PTRS, "zone.catalog.member-ptrs", 'E', "a member node of a catalog zone has more than one PTR record")

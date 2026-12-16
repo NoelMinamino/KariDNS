@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-12-08" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-16" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -558,7 +558,8 @@ tinydns data a TTL that is not decimal digits and more than 4096 \fB%\fR
 location lines
 .IP \(bu 2
 Catalog zones (\fBcatalog\-zone yes;\fR): \fBversion.<zone> TXT "2"\fR is
-required, and group TXT records without a member PTR record give warnings
+required, exactly once, and group TXT records without a member PTR record give
+warnings
 .RE
 .IP 3. 4
 \fBRecord Field Validation\fR:
@@ -2453,7 +2454,7 @@ days
 \fBzone.catalog.version\fR
 \fISeverity:\fR error
 .br
-\fIMeaning:\fR a catalog zone lacks its version TXT record
+\fIMeaning:\fR a catalog zone lacks its version TXT record, or has more than one
 .TP 8
 \fBzone.catalog.name\-too\-long\fR
 \fISeverity:\fR error

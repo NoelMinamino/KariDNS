@@ -2227,20 +2227,21 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
         char version_txt[DNS_NAME_TEXT_SIZE + 16];
         snprintf(version_txt, sizeof(version_txt), "version.%s", domain);
         bool found_version = false;
+        int n_version = 0;
         for (size_t i = 0; i < arena->count; i++) {
             if (arena->records[i].type_code == 16 && domain_names_match_ci(arena->records[i].name, version_txt)) {
+                n_version++;
                 /* the first character-string, as the server reads it (dns_catalog_zone.c); of a "\#" record that is the first length-prefixed string of
                  * its octets, its text fields being only the tokens of that form (zone-parse-io#2) */
                 const dns_record_t *vr = &arena->records[i];
                 const bool is_two = vr->generic_data ? (vr->generic_len >= 2 && vr->generic_data[0] == 1 && vr->generic_data[1] == '2')
                                                      : (vr->rdata_count > 0 && vr->rdata[0] && strcmp(vr->rdata[0], "2") == 0);
-                if (is_two) {
-                    found_version = true;
-                    break;
-                }
+                if (is_two) found_version = true;
             }
         }
-        if (!found_version) {
+        if (n_version > 1) {   /* (exactly one, as the server wants it: dns_catalog_zone.c, RFC 9432 sections 4.2.1 and 5.1) */
+            kc_error(t, DC_ZONE_CATALOG_VERSION, "Catalog zone '%s': '%s' has %d TXT records (RFC 9432 section 4.2.1 wants exactly one); the catalog zone is broken and karidns will not process it\n", domain, version_txt, n_version);
+        } else if (!found_version) {
             kc_error(t, DC_ZONE_CATALOG_VERSION, "Catalog zone '%s' is missing '%s TXT \"2\"'\n", domain, version_txt);
         }
 
