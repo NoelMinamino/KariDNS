@@ -166,7 +166,7 @@ export class SqliteDb {
     this.releaseLock = acquireFileLock(`${this.file}.signer.lock`, { sqlite: this.sqlite });
     try {
       this.db = new this.sqlite.DatabaseSync(this.file);
-      this.db.exec(`PRAGMA busy_timeout = ${BUSY_SLICE_MS}`);
+      this.db.exec(`PRAGMA busy_timeout = ${this.busyMs}`);          // (the checks below wait inside SQLite: nothing else runs yet; the slice of retry() comes after them)
       for (const t of ['karidns_signer_state', 'karidns_key_requests', 'karidns_changes', 'cryptokeys', 'domainmetadata', 'domains']) {
         if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(t)) {
           throw new Error(`table ${t} does not exist in ${this.file} (apply db/karidns_ext.sqlite3.sql)`);
@@ -179,6 +179,7 @@ export class SqliteDb {
         throw new Error(`karidns_signer_state has no column signed_generation, or karidns_zone_state is missing, in ${this.file} (a database made before 0.7): `
           + 'apply db/karidns_ext.sqlite3.sql again, then db/karidns_ext_signed_generation.sqlite3.sql once');
       }
+      this.db.exec(`PRAGMA busy_timeout = ${BUSY_SLICE_MS}`);
     } catch (e) {
       this.close();
       throw e;

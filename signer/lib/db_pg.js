@@ -10,6 +10,14 @@ import { KEPT_HEAD, KEPT_TAIL, noteIds, STORED_KEYS, STORED_KEYS_RE } from './ke
 const CHUNK = 5000;
 const RETRY_DUES = 16;                  // (recordFailure; scheduler.js backoff() is constant from the 7th failure on)
 const CHANGES_PAGE = 10000;             // rows of the change log read at a time
+// How long a statement may take: 15 minutes, as in the loader (dns_db_pgsql.c).  The longest statement of catchUp(), the only one that reads every zone, took 0.6 s with 500,000 signed
+// zones, and 11 s on one CPU that four other programs kept busy.  A lock is waited for a minute (every other query of the signer waits meanwhile).  Both end in an error of that query.
+const STATEMENT_MS = 900000;
+const LOCK_MS = 60000;
+// A server that does not answer even that error (it hangs, or the network is gone): given up a minute later, with the connection (lost()).  TCP keepalive finds a dead network sooner, and
+// for the connection that only listens.
+const ANSWER_MS = 60000;
+const KEEPALIVE_MS = 60000;
 const LOCK_KEY = "'karidns-signer:' || coalesce(current_schema(), '') || ':' || $1::text";
 // The identity of the server, read with the snapshot on every look (the rule and the reasons: dns_db_pgsql.c SERVER_IDENT_SQL, the same text): system
 // identifier (when the role may read it), start time of the postmaster, the last checkpoint (crash recovery ends with one).  NULL when the role may not
@@ -38,11 +46,14 @@ export class PgDb {
     this.epoch = null;                  // the life of the server the cursor was taken under (changesStart, changesSince)
     this.done = null;                   // what the drains before handed out: { cursor they ended at, hw: the highest seq, snap: the first snapshot of the last } (F-50)
     this.changesPage = CHANGES_PAGE;    // (the tests make it small)
+    this.limits = { statement: STATEMENT_MS, lock: LOCK_MS, answer: ANSWER_MS };      // (these too)
   }
 
   async open() {
-    this.c = new this.Client(this.conn);
-    this.l = new this.Client(this.conn);
+    const { statement, lock, answer } = this.limits;
+    const conn = { ...this.conn, keepAlive: true, keepAliveInitialDelayMillis: KEEPALIVE_MS, query_timeout: statement + answer };
+    this.c = new this.Client(conn);
+    this.l = new this.Client(conn);
     for (const cl of [this.c, this.l]) cl.on('error', (e) => this.onFatal?.(e));
     await this.c.connect();
     await this.l.connect();
@@ -51,6 +62,8 @@ export class PgDb {
       await this.c.query(sp);
       await this.l.query(sp);
     }
+    await this.c.query(`SET statement_timeout = ${statement}`);          // (not as options of the connection: a pooler refuses those)
+    await this.c.query(`SET lock_timeout = ${lock}`);
     for (const t of ['karidns_signer_state', 'karidns_key_requests', 'karidns_changes']) {
       const r = await this.c.query('SELECT to_regclass($1) IS NOT NULL AS ok', [t]);
       if (!r.rows[0].ok) throw new Error(`table ${t} does not exist (apply db/karidns_ext.pgsql.sql${this.schema ? ` in the schema ${this.schema}` : ''})`);
@@ -87,7 +100,20 @@ export class PgDb {
   }
 
   query(text, params) {
-    return this.q(() => this.c.query(text, params));
+    return this.q(async () => {
+      try {
+        return await this.c.query(text, params);
+      } catch (e) {
+        if (e.message === 'Query read timeout') this.lost();             // (pg's query_timeout)
+        throw e;
+      }
+    });
+  }
+
+  // No answer in time: the connection is of no use any more, the query still waits in it.  It is closed, so that what comes after fails at once, and the daemon ends (and is started again).
+  lost() {
+    this.c?.end().catch(() => {});
+    this.onFatal?.(new Error('the database did not answer in time'));
   }
 
   // The advisory lock of a zone: its key names the schema the tables are in as the server resolves it (current_schema()), not as the configuration spells

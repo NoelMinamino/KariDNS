@@ -608,6 +608,30 @@ async function lockHolder(file) {
   return { release: async () => { child.stdin.end(); await exited; } };
 }
 
+test('open() waits for the lock of another process; the short slice holds only afterwards', async () => {
+  const t = fresh();
+  let child;
+  let db;
+  try {
+    // (the holder lets go by its own clock: open() does not give the event loop back)
+    const code = `const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(process.argv[1]); db.exec('BEGIN EXCLUSIVE');
+      console.log('locked'); setTimeout(() => { db.exec('ROLLBACK'); db.close(); }, 700);`;
+    t.db.close();                                                  // (the lock file of the signer: one signer per database)
+    t.raw.exec('PRAGMA journal_mode = DELETE');                    // (with a WAL a reader waits only while the file is recovered or checkpointed at the last close)
+    child = spawn(process.execPath, ['--no-warnings', '-e', code, t.file], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const exited = new Promise((resolve) => { child.on('exit', resolve); });
+    await new Promise((resolve, reject) => { child.stdout.once('data', resolve); child.once('error', reject); });
+    db = new SqliteDb({ file: t.file, sqlite });
+    db.open();
+    assert.equal(db.db.prepare('PRAGMA busy_timeout').get().timeout, 50);
+    await exited;
+  } finally {
+    db?.close();
+    child?.kill();
+    t.done();
+  }
+});
+
 // timer ticks while a promise is pending: a bounded wait for ten ticks of 5 ms (a process that stands still in SQLite gives none, R4-8)
 async function ticksWhile(p) {
   let ticks = 0;

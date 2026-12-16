@@ -73,6 +73,26 @@ test('open: a database without karidns_signer_state.signed_generation (made befo
   await assert.rejects(db.open(), /karidns_signer_state has no column signed_generation, or karidns_zone_state is missing \(a database made before 0\.7\): apply db\/karidns_ext\.pgsql\.sql again in the schema ks$/);
 });
 
+test('a statement and the wait for a lock have an end; a server that does not answer at all ends the connection and is fatal', async () => {
+  FakeClient.all = [];
+  FakeClient.script = (text) => (/to_regclass/.test(text) ? { rows: [{ ok: true }] } : { rows: [] });
+  const fatal = [];
+  const db = new PgDb({ Client: FakeClient, conn: { database: 'x' }, onFatal: (e) => fatal.push(e.message) });
+  await db.open();
+  const [main, listener] = FakeClient.all;
+  const sent = main.log.map(([t]) => t);
+  assert.ok(sent.includes('SET statement_timeout = 900000') && sent.includes('SET lock_timeout = 60000'), sent.join('; '));
+  for (const c of [main, listener]) assert.deepEqual([c.opts.database, c.opts.keepAlive, c.opts.keepAliveInitialDelayMillis, c.opts.query_timeout], ['x', true, 60000, 960000]);
+  FakeClient.script = () => { throw new Error('canceling statement due to statement timeout'); };
+  await assert.rejects(db.dropState(1), /statement timeout/);
+  assert.deepEqual([fatal, main.ended], [[], undefined], 'an error of the server: the connection stays');
+  FakeClient.script = () => { throw new Error('Query read timeout'); };
+  await assert.rejects(db.dropState(1), /Query read timeout/);
+  assert.deepEqual([fatal, main.ended], [['the database did not answer in time'], true]);
+  main.end = async () => { throw new Error('gone'); };                    // (nobody waits for the end)
+  await assert.rejects(db.dropState(1), /Query read timeout/);
+});
+
 test('a connection error is fatal', async () => {
   const { main, listener, fatal } = await open(undefined);
   main.h.error(new Error('connection lost'));

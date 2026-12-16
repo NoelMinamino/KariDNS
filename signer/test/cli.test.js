@@ -254,7 +254,8 @@ test('openDb: SQLite3 and PostgreSQL', async () => {
     for (const pg of [{ Client: FakeClient }, { default: { Client: FakeClient } }]) {
       const d = await openDb(cfg, { importPg: async () => pg, readPrivate: () => "host=/tmp dbname=k user=signer\n", onFatal: () => {} });
       assert.equal(d.schema, 'ks');
-      assert.deepEqual(made.at(-1).o, { host: '/tmp', database: 'k', user: 'signer' });
+      const { host, database, user } = made.at(-1).o;
+      assert.deepEqual({ host, database, user }, { host: '/tmp', database: 'k', user: 'signer' });
       await d.close();
     }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
