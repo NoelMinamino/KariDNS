@@ -85,7 +85,7 @@ karidns-zone = $T/karidns-zone
 karicheck = $KARICHECK
 scrypt-ln = 14
 require-totp = global
-session-idle = 8
+session-idle = 600
 rate-login = 60
 rate-api = 1000
 rate-write = 1000
@@ -113,7 +113,7 @@ i=0
 while [ $i -lt 100 ] && ! grep -q "karidns-webadmin [^ ]* started" "$T/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
 if grep -q "karidns-webadmin [^ ]* started" "$T/server.log"; then ok "the server started (pid $SRV)"; else bad "the server did not start" "$(cat "$T/server.log")"; exit 1; fi
 
-IT_BASE="http://127.0.0.1:$PORT/api/v1" IT_ORIGIN="http://127.0.0.1:$PORT" IT_ADMIN_PASSWORD="$ADMIN_PW" IT_SESSION_IDLE=8 "$NODE" webadmin/test/it.mjs > "$T/it.out" 2>&1
+IT_BASE="http://127.0.0.1:$PORT/api/v1" IT_ORIGIN="http://127.0.0.1:$PORT" IT_ADMIN_PASSWORD="$ADMIN_PW" IT_SESSION_IDLE=8 IT_CONFIG="$CONF" IT_PID="$SRV" "$NODE" webadmin/test/it.mjs > "$T/it.out" 2>&1
 IT_RC=$?
 cat "$T/it.out"
 [ $IT_RC = 0 ] && ok "the integration scenarios (webadmin/test/it.mjs)" || bad "the integration scenarios failed"
