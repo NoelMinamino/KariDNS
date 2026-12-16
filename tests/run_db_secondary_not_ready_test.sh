@@ -2,7 +2,7 @@
 # tests/run_db_secondary_not_ready_test.sh -- a secondary of the database that the store knows and that has no entry yet (the server was started and the loader cannot read the database; the zone has no stored
 # copy) is not answered by the zone above it: nothing, or SERVFAIL with `not-ready-answer servfail;`.  (It was NXDOMAIN from the zone above, which the store has, and REFUSED without one.)  A name that no zone has
 # is NXDOMAIN as ever; a row that is deleted while the server is stopped is no zone; one whose settings are refused (by the loader: domains.master NULL; by the server: a TSIG key that karidns.conf does not have) is none either, once the loader has said so; the DS of such a zone is the zone above's; with the masters up the zone answers.
-# Needs root (the loader must be root-owned and runs as nobody).  SKIP otherwise, and when a program or the sqlite3 CLI is missing.  KARIDNS=./karidns-asan runs it on the ASan build.
+# Needs root (the loader must be root-owned and runs as nobody; the loopback address 127.0.0.2, added and removed here).  SKIP otherwise, and when a program or the sqlite3 CLI is missing.  KARIDNS=./karidns-asan runs it on the ASan build.
 cd "$(dirname "$0")/.." || exit 1
 ROOT=$(pwd)
 . "$ROOT/tests/lib_proc.sh"
@@ -18,7 +18,7 @@ id nobody >/dev/null 2>&1 || { echo "SKIP: no user nobody"; exit 0; }
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_notready.XXXXXX") || exit 1
 chmod 755 "$T"
-P1=""; SRV=""
+P1=""; SRV=""; ALIAS=""
 stop_pid() {   # stop_pid PID CONF: TERM, a bounded wait for the manager (it stops its children first), then whatever is left of CONF is killed
     [ -n "$1" ] || return 0
     kill -TERM "$1" 2>/dev/null
@@ -32,6 +32,7 @@ stop_pid() {   # stop_pid PID CONF: TERM, a bounded wait for the manager (it sto
 cleanup() {
     stop_pid "$SRV" "$T/s.conf"
     stop_pid "$P1" "$T/p1.conf"
+    [ -n "$ALIAS" ] && { ifconfig lo0 inet "$ALIAS" -alias 2>/dev/null || ifconfig lo inet "$ALIAS" -alias 2>/dev/null; }
     if [ -n "${KARI_KEEP:-}" ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
@@ -92,8 +93,9 @@ within() {   # within SECONDS COMMAND... : the command is run until it succeeds,
     return 0
 }
 # look ZONE [SECONDS]: the address of www.ZONE in the answer section, or the rcode when there is none, or "none" for no answer in this time (2; one try).  The glue of the zone's NS is an address too: it is not looked at.
+AT=127.0.0.1
 look() {
-    ./dag @127.0.0.1 -p "$PS" "www.$1" A +nohexdump +time="${2:-2}" +tries=1 2>/dev/null | awk -v n="www.$1." '
+    ./dag "@$AT" -p "$PS" "www.$1" A +nohexdump +time="${2:-2}" +tries=1 2>/dev/null | awk -v n="www.$1." '
         /status: / { s = $0; sub(/.*status: /, "", s); sub(/[^A-Z0-9].*/, "", s) }
         $4 == "A" && tolower($1) == n { a = $5 }
         END { if (a != "") print a; else if (s != "") print s; else print "none" }'
@@ -153,6 +155,34 @@ is s.par.test 192.0.2.61 "the masters' data"
 is gone.par.test NXDOMAIN "no zone any more"
 is bad.par.test NXDOMAIN "settings that the loader refuses"
 is key.par.test NXDOMAIN "settings that the server refuses"
+
+if ! ifconfig lo0 2>/dev/null | grep -q "inet 127.0.0.2 "; then
+    if ifconfig lo0 inet 127.0.0.2/32 alias 2>/dev/null || ifconfig lo inet 127.0.0.2/32 alias 2>/dev/null; then ALIAS=127.0.0.2
+    else fail "the loopback address 127.0.0.2 cannot be added, the part with two views is not run"; exit 1; fi
+fi
+echo "== 5. two views, the database of one of them cannot be read"
+stop_pid "$SRV" "$T/s.conf"; SRV=""
+cp "$T/db/z.db" "$T/db/a.db"; cp "$T/db/z.db" "$T/db/b.db"; chown nobody "$T/db/a.db" "$T/db/b.db"
+sqlite3 "$T/db/b.db" "UPDATE domains SET master = '127.0.0.1:$PD' WHERE name = 's.par.test'"
+mkdir "$T/store2"
+sed -e 's/listen-on { 127.0.0.1; }/listen-on { 127.0.0.1; 127.0.0.2; }/' -e 's/ not-ready-answer servfail;//' -e "s|$T/db/z.db|$T/db/a.db|" -e "s|$T/store\"|$T/store2\"|" "$T/s.conf" > "$T/s2"
+{ cat "$T/s2"; echo "view \"a\" { match-clients { 127.0.0.1; }; };"; echo "view \"b\" { match-clients { 127.0.0.2; }; database-file \"$T/db/b.db\"; };"; } > "$T/s.conf"
+AT=127.0.0.2
+start_s
+is par.test 192.0.2.60 "view b, a zone of the store"
+is key.par.test NXDOMAIN "view b, settings that the server refuses"
+silent s.par.test "view b, no transfer yet"
+stop_pid "$SRV" "$T/s.conf"; SRV=""
+mv "$T/db/b.db" "$T/db/b.db.away"
+sqlite3 "$T/db/a.db" "UPDATE records SET content = '192.0.2.63' WHERE name = 'www.par.test' AND type = 'A'"
+start_s
+AT=127.0.0.1; is par.test 192.0.2.63 "view a, the change made while the server was stopped"
+AT=127.0.0.2; is par.test 192.0.2.60 "view b, a zone of the store"
+for n in 1 2 3 4 5 6; do silent s.par.test "view b, look $n"; sleep 1; done                     # (the request is made again after 1, 2, 4 seconds)
+$KCTL reconfig > /dev/null 2>&1 || fail "reconfig"
+for n in 1 2 3; do silent s.par.test "view b after a reconfig, look $n"; done
+mv "$T/db/b.db.away" "$T/db/b.db"
+within 90 looks NXDOMAIN key.par.test && pass "view b, the database is back: settings that the server refuses: NXDOMAIN" || { fail "view b: www.key.par.test is '$(look key.par.test)', want NXDOMAIN"; slog key.par.test; }
 
 if grep -q "AddressSanitizer\|runtime error:" "$T/s.log" "$T/s.all" "$T/p1.log" 2>/dev/null; then fail "sanitizer report in a server log"; fi
 echo

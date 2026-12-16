@@ -336,7 +336,6 @@ typedef struct {
   bool sec_came;               /* the secondaries that the store knew at the start were sent (sec_settle()) */
   bool sec_listed;             /* ... the startup batch is over: the loader could read the database (it repeats the batch until it can) */
   bool sec_asked;              /* ... a scan since then has asked for all of them */
-  uint64_t sec_seq;            /* ... and the last of these requests */
   bool bg_full;                /* ... the store is full (bulk_take()): said once until there is room */
   bool lt_full;                /* a zone of the list (lt) waits for room in the store: its time is past */
   bool batch_force;              /* the batch answers a `karictl reload -force`: its pass is not held back by the mass-delete guard */
@@ -3347,20 +3346,6 @@ static void on_hot_ack(const kdb_msg_t *m) {
 /* the store protocol (0.7 WP7b, store design 5.3, 5.4): the loader lists the zones, the Backend decides what it wants */
 /* ------------------------------------------------------------------------------------------------------------- */
 
-/* After a start, once the loader could read the database: the scan has asked for the settings of every secondary and catalog zone the store knew (they are asked for once a run), and every one of these requests is
- * over: each zone is registered, or refused. */
-static void sec_settle(ing_t *g) {
-  if (g->sec_came || !g->sec_asked) return;
-  for (uint32_t i = 0; i < ING_FETCH_MAX && g->nfreq > 0; i++)
-    if (g->freq[i].active && g->freq[i].id <= g->sec_seq) return;
-  int64_t at;
-  if (dbv_any_away(g, &at) || dbv_any_quiet(g) || g->lt_n > 0 || g->lt_over_ms) return;  /* (a zone whose request failed, or that waits for a database that cannot be read, is asked for again) */
-  drain_all(g);                                          /* (what came is installed ... */
-  apply_delta(g);                                        /* ... and queries find it) */
-  g->sec_came = true;
-  db_store_secondaries_came(true);
-}
-
 /* the background fetch of the wanted bodies has work: the scan of the store starts (or goes through the store once more when it ends) */
 static void bulk_kick(ing_t *g) {
   if (!g->store_proto) return;
@@ -3435,6 +3420,7 @@ struct ing_later {
   int64_t sid, at_ms;
   uint32_t zid;
   uint8_t tries;
+  bool np;                                               /* a secondary or catalog zone (sec_settle()) */
 };
 static int view_db_index(const ing_t *g, const char *name);
 static ing_freq_t *fetch_find_zone(ing_t *g, uint16_t view, const char *zone, uint8_t mode);
@@ -3472,6 +3458,7 @@ static void later_put(ing_t *g, const ing_freq_t *r, uint32_t zid) {
   snprintf(it.view, sizeof(it.view), "%s", r->view_name);
   snprintf(it.zone, sizeof(it.zone), "%s", r->zone);
   it.sid = r->sid;
+  it.np = r->nonstore || r->st.np;
   it.zid = zid;
   it.tries = r->sec_tries < 255 ? (uint8_t)(r->sec_tries + 1) : 255;
   it.at_ms = dns_mono_ms() + ing_backoff(r->sec_tries);
@@ -3549,6 +3536,22 @@ static bool later_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, int64_t *si
   *sid = g_lt_cur.sid;
   dbv_probe_take(g, q->view);
   return true;                                           /* (lt_due stays: others may be due) */
+}
+/* After a start, once the loader could read a database: the scan has asked for the settings of every secondary and catalog zone the store knew (they are asked for once a run), and none of them is to be asked for, is
+ * asked for or waits to be asked for again: each zone is registered, or refused.  One flag for all views: while the database of one of them cannot be read it is not set, and a zone whose settings this server refused
+ * is not ready until then (the safe side: no answer instead of a wrong one). */
+static void sec_settle(ing_t *g) {
+  if (g->sec_came || !g->sec_asked || g->bg_on || g->lt_over_ms) return;
+  if (dbv_any_away(g, NULL) || dbv_any_quiet(g)) return;
+  for (uint32_t i = 0; i < ING_FETCH_MAX && g->nfreq > 0; i++)
+    if (g->freq[i].active && (g->freq[i].bulk || g->freq[i].nonstore || g->freq[i].st.np)) return;
+  for (uint32_t k = 0; k < g->lt_n; k++)
+    if (g->lt[k].np) return;                             /* (a primary of the list has its image, or is not ready by its own record) */
+  drain_all(g);                                          /* (what came is installed ... */
+  apply_delta(g);                                        /* ... and queries find it) */
+  if (g->delta_failed && dbreg_pending_count() > 0) return;      /* (no memory for the index: made again) */
+  g->sec_came = true;
+  db_store_secondaries_came(true);
 }
 /* is a zone of the view on its way? */
 static bool dbv_out(const ing_t *g, const char *view) {
@@ -5045,10 +5048,7 @@ static bool bulk_take(ing_t *g, park_fetch_req_t *q, uint32_t *zid, uint32_t *ba
         g->bg_fail = 0;
       } else {
         scan_set(g, false);
-        if (!g->sec_came && g->sec_listed && !g->sec_asked) {
-          g->sec_asked = true;
-          g->sec_seq = g->fseq;
-        }
+        if (g->sec_listed) g->sec_asked = true;
         atomic_fetch_add_explicit(&g_scan_idle, 1, memory_order_release);     /* (the end of an unlogged first fill waits for this, db_ingest_fill_scan()) */
         if (!g->bg_idle_logged && !full) {
           g->bg_idle_logged = true;
@@ -6324,7 +6324,6 @@ static void fetch_renew(ing_t *g) {
     late_set(g, r, false);
     (void)fetch_send_req(g, r);
   }
-  if (g->sec_asked) g->sec_seq = g->fseq;                /* (the ids are new: sec_settle()) */
 }
 
 static void on_fetch_begin(ing_t *g, const kdb_zone_begin_t *zb) {
