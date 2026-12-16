@@ -2229,7 +2229,8 @@ static _Atomic int g_dj_hold, g_dj_seen;
 static void dj_hook(const char *zone) {
   (void)zone;
   atomic_fetch_add(&g_dj_seen, 1);
-  for (int i = 0; i < 1000 && atomic_load(&g_dj_hold); i++) usleep(10000);         /* (bounded: 10 s) */
+  for (int i = 0; i < 3000 && atomic_load(&g_dj_hold); i++) usleep(10000);         /* (bounded: 30 s) */
+  usleep(50000);                                                                   /* (released, a job still takes its time: who does not wait for it sees no zone) */
 }
 static int lifed3(void) {
   printf("[life D3: the restore jobs held; the GC keeps the copies (R3)]\n");
@@ -2237,18 +2238,21 @@ static int lifed3(void) {
   atomic_store(&g_dj_hold, 1);
   atomic_store(&db_ingest_test_xfr_job_hook, dj_hook);
   if (db_life_start(false) != 0) return 1;
-  xfr_store_wait_start(5000);
+  const int64_t w0 = dns_mono_ms();
+  xfr_store_wait_start(1000);                                            /* flake 164: the start waits for the jobs too, up to its budget ... */
+  CHECK(dns_mono_ms() - w0 >= 900);
   for (int i = 0; i < 500 && atomic_load(&g_dj_seen) == 0; i++) usleep(10000);
   CHECK(atomic_load(&g_dj_seen) > 0);
   const xfr_store_ops_t *o = atomic_load(&g_xfr_ops);
   CHECK(o != NULL);
   if (o) o->rebuilt();                                                   /* (a reconfiguration's pass while the jobs wait) */
-  xfr_store_wait_start(5000);
+  xfr_store_wait_start(1000);
   store_zone_t z;
   CHECK(drec("v1", XFR_K_DB_SLAVE, "s1.test.", &z, NULL) && drec("v2", XFR_K_DB_SLAVE, "s1.test.", &z, NULL) && drec("v1", XFR_K_DB_SLAVE, "noset.test.", &z, NULL));
   CHECK(!dent("v1", "s1.test.", 0));
   atomic_store(&g_dj_hold, 0);
-  CHECK(dent("v1", "s1.test.", 5000) != NULL && dent("v2", "s1.test.", 5000) != NULL);
+  xfr_store_wait_start(10000);                                           /* ... and when it is over the zones are there */
+  CHECK(dent("v1", "s1.test.", 0) != NULL && dent("v2", "s1.test.", 0) != NULL);
   /* noset.test has no entry (the loader is away and its settings are not known): once every job ran, the GC keeps its copy, which the reconcile's record of the zone names (it waits
    * for the loader); after a pass with the jobs done too */
   if (o) o->rebuilt();

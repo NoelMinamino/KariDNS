@@ -6968,6 +6968,7 @@ static void xr_run(ing_t *g) {
     g_xr_later = keep;
   }
   if (atomic_load_explicit(&g_xr_n, memory_order_acquire) == 0) return;
+  uint32_t ran = 0;
   for (;;) {
     pthread_mutex_lock(&g_xr_mu);
     xr_job_t *q = g_xr_head;
@@ -6988,7 +6989,7 @@ static void xr_run(ing_t *g) {
       q->next = g_xr_later;
       g_xr_later = q;
     }
-    xfr_store_db_job_done();
+    ran++;
   }
   static uint64_t said;
   const uint64_t all = g_xr_restored + g_xr_dropped + g_xr_waiting;
@@ -6998,6 +6999,7 @@ static void xr_run(ing_t *g) {
     syslog(LOG_NOTICE, "[DB] secondaries: %" PRIu64 " database secondary zone(s) restored from their stored copies, %" PRIu64 " copy(ies) of zones no longer in the database deleted, %" PRIu64 " wait for the loader",
            g_xr_restored, g_xr_dropped, g_xr_waiting);
   }
+  while (ran-- > 0) xfr_store_db_job_done();             /* (after the delta: the start waits for the jobs, and then the queries have to find the zones) */
 }
 
 /* review 2026-11-23 D-L4: a zone begun on a stream and never finished.  The loader builds the messages of a zone in memory before it writes the first
