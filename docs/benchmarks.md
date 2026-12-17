@@ -50,8 +50,8 @@ A figure like `697 (773)` is in **thousands of answers a second**:
   timeout). If it loses more, 80 %, 70 % and so on are tried. So the clean rate is a step, not the exact edge.
 - `L`: measured with the older method, a ladder of rising rates; the figure is the highest step at which 2 of 3 runs of 30 s lost
   at most 0.1 %.
-- `>=`: the true value may be higher, because the sender reached its own limit first. `dnsperf` sends at most about 770,000 a
-  second here.
+- `>=`: the true value may be higher: the sender sent less than it was asked for and nothing was lost, so the limit of the
+  server was not reached.
 - `-`: not measured.
 
 Most cells were measured once. Differences of a few per cent mean nothing.
