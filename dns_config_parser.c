@@ -424,18 +424,8 @@ conf_token_t get_next_token(token_ctx_t *ctx) {
 }
 
 void free_rate_limit_config(rate_limit_config_t *rrl) {
-  if (rrl->exempt_clients) {
-    for (int i = 0; i < rrl->exempt_clients_count; i++) {
-      free(rrl->exempt_clients[i].ip);
-    }
-    free(rrl->exempt_clients);
-    rrl->exempt_clients = NULL;
-  }
-  if (rrl->exempt_clients_parsed) {
-    free(rrl->exempt_clients_parsed);
-    rrl->exempt_clients_parsed = NULL;
-  }
-  rrl->exempt_clients_count = 0;
+  aml_unref(rrl->exempt_clients);
+  rrl->exempt_clients = NULL;
 }
 
 const zone_ext_t zone_ext_default = {0}; /* 全ゼロ = すべて既定 */
@@ -1193,13 +1183,22 @@ static int in_view_resolve(token_ctx_t *ctx, server_config_t *cfg) {
   return 0;
 }
 
+/* rate-limit { exempt-clients } of options or a zone.  As in BIND 9.20 (lib/dns/rrl.c dns_rrl()) the list is matched with the client's address alone: a
+ * `key` element is accepted and never matches. */
+static int rrl_exempt_resolve(token_ctx_t *ctx, server_config_t *cfg, rate_limit_config_t *rrl, const char *label) {
+  if (!rrl->exempt_clients) return 0;
+  char what[DNS_NAME_TEXT_SIZE + 64];
+  snprintf(what, sizeof(what), "%s rate-limit exempt-clients", label);
+  return aml_resolve(ctx, cfg, rrl->exempt_clients, what, false, 0);
+}
+
 /* After the parse: every list resolved, acl_query_active set, and transfer-acl-match / update-acl-match any / all refused where the
  * list that applies has a negated key (the flat evaluation of those settings cannot say "not signed with k"). */
 static void view_shadow_warn(const server_config_t *cfg);
 static int resolve_all_acl_lists(token_ctx_t *ctx, server_config_t *cfg) {
   for (acl_def_t *a = cfg->acls; a; a = a->next)
     if (acl_def_resolve(ctx, cfg, a, NULL) != 0) return -1;
-  if (acl_set_resolve(ctx, cfg, &cfg->acl, "options") != 0) return -1;
+  if (acl_set_resolve(ctx, cfg, &cfg->acl, "options") != 0 || rrl_exempt_resolve(ctx, cfg, &cfg->rrl, "options") != 0) return -1;
   cfg->acl_query_active = cfg->acl.query || cfg->acl.query_on;
   for (view_config_t *v = cfg->views; v; v = v->next) {
     char label[KARIDNS_VIEW_NAME_MAX + 16];
@@ -1217,7 +1216,7 @@ static int resolve_all_acl_lists(token_ctx_t *ctx, server_config_t *cfg) {
       if (!zx) continue;
       char label[DNS_NAME_TEXT_SIZE + 16];
       snprintf(label, sizeof(label), "zone '%.255s'", z->domain);
-      if (acl_set_resolve(ctx, cfg, &zx->acl, label) != 0) return -1;
+      if (acl_set_resolve(ctx, cfg, &zx->acl, label) != 0 || rrl_exempt_resolve(ctx, cfg, &zx->rrl, label) != 0) return -1;
       if (zx->acl.query || zx->acl.query_on) cfg->acl_query_active = true;
       if (zx->upd_policy)   /* update-policy: the identity of a rule is a key name */
         for (int r = 0; r < zx->upd_policy->count; r++)
@@ -1976,6 +1975,7 @@ static bool aml_text_is(const char *t, const char *name) {
 
 /* `what`: for the messages.  The '{' has been read; reads up to and including the matching '}'.  NULL after reporting an error. */
 static void conf_warn_here(const token_ctx_t *ctx, const char *what, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static int read_port(token_ctx_t *ctx, const char *what, int *out);
 static aml_t *parse_aml_body(token_ctx_t *ctx, const char *what, int depth) {
   aml_t *l = aml_new();
   char db[96];
@@ -2073,7 +2073,15 @@ static aml_t *parse_aml_body(token_ctx_t *ctx, const char *what, int depth) {
     }
     if (!bad) {
       tok = get_next_token(ctx);
-      if (tok.type != TOKEN_SEMICOLON) {
+      if (ctx->aml_port_ok && e.kind == AML_E_NET && tok.type == TOKEN_STRING && strcmp(tok.value, "port") == 0) {   /* parse_exempt_clients() */
+        int port;
+        free_token(&tok);
+        if (read_port(ctx, what, &port) != 0) bad = true;
+        else tok = get_next_token(ctx);
+      }
+      if (bad) {
+        /* read_port() has reported it */
+      } else if (tok.type != TOKEN_SEMICOLON) {
         conf_error(ctx, what, "expected ';' after the element but found %s", tok_desc(&tok, db, sizeof(db)));
         free_token(&tok);
         bad = true;
@@ -3051,7 +3059,7 @@ static int parse_notify_targets(token_ctx_t *ctx, const char *what, notify_targe
   return 0;
 }
 
-/* `what` { <address> [port <n>]; ... };  for the statements that list plain addresses (masters, forwarders, exempt-clients, ...):
+/* `what` { <address> [port <n>]; ... };  for the statements that list plain addresses (forwarders, alias-resolver, ...):
  * appends to *list.  -1 with a message that names the place on a syntax error. */
 static int parse_ip_port_list(token_ctx_t *ctx, const char *what, ip_port_t **list, int *count, int defport, bool list_port) {
   char db[96];
@@ -3201,6 +3209,24 @@ static void rrl_ignored(token_ctx_t *ctx, const char *fmt, ...) {
   cfg_diag(ctx, DIAG_WARNING, DC_CONF_WARNING, "%s\n", msg);
 }
 
+/* rate-limit { exempt-clients { <address_match_list> }; }: the list of allow-query and the others (names are resolved by rrl_exempt_resolve()).  Two things
+ * BIND refuses stay accepted, as up to 0.7.0: `port <n>` after an address (no effect), and a second statement in the block, which adds to the first. */
+static int parse_exempt_clients(token_ctx_t *ctx, rate_limit_config_t *rrl) {
+  ctx->aml_port_ok = true;
+  aml_t *l = parse_aml_statement(ctx, "rate-limit exempt-clients");
+  ctx->aml_port_ok = false;
+  if (!l) return -1;
+  if (!rrl->exempt_clients) {
+    rrl->exempt_clients = l;
+    return 0;
+  }
+  const aml_elem_t e = {.kind = AML_E_LIST, .u.list = l};
+  if (aml_push(rrl->exempt_clients, &e)) return 0;
+  aml_unref(l);
+  ctx->error_occurred = true;
+  return -1;
+}
+
 static int parse_rate_limit_config(token_ctx_t *ctx, rate_limit_config_t *rrl) {
   conf_token_t tok = get_next_token(ctx);
   if (tok.type != TOKEN_LBRACE) {
@@ -3231,11 +3257,8 @@ static int parse_rate_limit_config(token_ctx_t *ctx, rate_limit_config_t *rrl) {
     free_token(&tok);
 
     if (strcmp(key, "exempt-clients") == 0) {
-      if (parse_ip_port_list(ctx, "rate-limit exempt-clients", &rrl->exempt_clients, &rrl->exempt_clients_count, 53, false) != 0) {
-        free(key);
-        return -1;
-      }
       free(key);
+      if (parse_exempt_clients(ctx, rrl) != 0) return -1;
       continue;
     }
 
@@ -3363,18 +3386,6 @@ static int parse_rate_limit_config(token_ctx_t *ctx, rate_limit_config_t *rrl) {
     return -1;
   }
   free_token(&tok);
-
-  if (rrl->exempt_clients_count > 0 && rrl->exempt_clients) {
-    rrl->exempt_clients_parsed = calloc(rrl->exempt_clients_count, sizeof(cidr_entry_t));
-    if (rrl->exempt_clients_parsed) {
-      for (int i = 0; i < rrl->exempt_clients_count; i++) {
-        if (!cidr_entry_parse(&rrl->exempt_clients_parsed[i], rrl->exempt_clients[i].ip)) {   /* an entry that does not parse never matches: say so */
-          conf_error(ctx, "rate-limit exempt-clients", "'%.64s' is not an IP address or a CIDR prefix (only addresses and prefixes can be listed here: no named ACLs, no negation, no nested lists)", rrl->exempt_clients[i].ip);
-          return -1;
-        }
-      }
-    }
-  }
 
   return 0;
 }
@@ -10746,7 +10757,7 @@ static zone_ext_t *zone_ext_clone(const zone_ext_t *s) {
   d->allow_transfer = NULL; d->allow_transfer_count = 0; d->allow_transfer_parsed = NULL;
   d->allow_update = NULL; d->allow_update_count = 0; d->allow_update_parsed = NULL;
   acl_set_copy(&d->acl, &s->acl);   /* the lists are immutable: shared by reference */
-  d->rrl.exempt_clients = NULL; d->rrl.exempt_clients_count = 0; d->rrl.exempt_clients_parsed = NULL;
+  d->rrl.exempt_clients = aml_ref(s->rrl.exempt_clients);
   d->program_path = NULL; d->program_args = NULL; d->program_args_count = 0; d->program_user = NULL;
   d->forwarders = NULL; d->forwarders_count = 0;
   d->file_format = NULL;
@@ -10761,7 +10772,6 @@ static zone_ext_t *zone_ext_clone(const zone_ext_t *s) {
             zx_notify_targets(&d->also_notify, &d->also_notify_count, s->also_notify, s->also_notify_count) &&
             zx_strs(&d->allow_transfer, &d->allow_transfer_count, s->allow_transfer, s->allow_transfer_count) &&
             zx_strs(&d->allow_update, &d->allow_update_count, s->allow_update, s->allow_update_count) &&
-            zx_ipports(&d->rrl.exempt_clients, &d->rrl.exempt_clients_count, s->rrl.exempt_clients, s->rrl.exempt_clients_count) &&
             zx_strs(&d->program_args, &d->program_args_count, s->program_args, s->program_args_count) &&
             zx_ipports(&d->forwarders, &d->forwarders_count, s->forwarders, s->forwarders_count) &&
             zx_ipports(&d->alias_resolvers, &d->alias_resolvers_count, s->alias_resolvers, s->alias_resolvers_count) &&
@@ -10791,9 +10801,6 @@ static zone_ext_t *zone_ext_clone(const zone_ext_t *s) {
     ok = false;
   if (ok && s->allow_update_parsed && s->allow_update_count > 0 &&
       !(d->allow_update_parsed = zx_memdup(s->allow_update_parsed, (size_t)s->allow_update_count * sizeof(acl_entry_t))))
-    ok = false;
-  if (ok && s->rrl.exempt_clients_parsed && s->rrl.exempt_clients_count > 0 &&
-      !(d->rrl.exempt_clients_parsed = zx_memdup(s->rrl.exempt_clients_parsed, (size_t)s->rrl.exempt_clients_count * sizeof(cidr_entry_t))))
     ok = false;
   if (ok && s->ecs_trusted_resolvers_parsed && s->ecs_trusted_resolvers_count > 0 &&
       !(d->ecs_trusted_resolvers_parsed = zx_memdup(s->ecs_trusted_resolvers_parsed, (size_t)s->ecs_trusted_resolvers_count * sizeof(acl_entry_t))))

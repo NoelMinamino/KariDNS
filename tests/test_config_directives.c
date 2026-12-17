@@ -100,6 +100,7 @@ static void expect_reject(const char *label, const char *txt) {
     }
 }
 static void expect_debug(const char *label, const char *txt, const char *want);
+static void expect_silent(const char *label, const char *txt, server_config_t *cfg);
 
 static void expect_an_error(const char *label, const char *txt, const char *want); /* defined below, with parse_capture() */
 static const zone_config_t *zone_in_view(const server_config_t *cfg, const char *view, const char *domain); /* defined below */
@@ -1272,8 +1273,7 @@ static void test_zone_rate_limit(void) {
             CHECK(r->slip == 4);
             CHECK(r->log_only == true);
             CHECK(r->early_drop == true);
-            CHECK(r->exempt_clients_count == 2);
-            CHECK(r->exempt_clients_parsed != NULL);
+            CHECK(r->exempt_clients && r->exempt_clients->count == 2);      /* `port` after an address: accepted as up to 0.7.0, no effect */
         }
         free_server_config_fields(&cfg);
     }
@@ -3034,7 +3034,7 @@ static void test_alias_resolver_option(void) {
 }
 
 /* the settings text of a database zone has the cap of the file zones on also-notify (KARIDNS_ALSO_NOTIFY_MAX), and rate-limit exempt-clients
- * entries that do not parse are an error */
+ * entries that are nothing a match list can have are an error */
 static void test_db_also_notify_cap_and_exempt_clients(void) {
     printf("[TEST] also-notify cap in database settings, rate-limit exempt-clients entries...\n");
     char err[200];
@@ -3053,11 +3053,83 @@ static void test_db_also_notify_cap_and_exempt_clients(void) {
     }
     expect_reject("exempt-clients: a prefix length over 32", "options { rate-limit { responses-per-second 5; exempt-clients { 192.0.2.0/33; }; }; };");
     expect_reject("exempt-clients: a word that is no address", "options { rate-limit { responses-per-second 5; exempt-clients { exmaple; }; }; };");
-    expect_reject("exempt-clients: a named acl", "acl a { 10.0.0.0/8; }; options { rate-limit { responses-per-second 5; exempt-clients { a; }; }; };");
-    expect_reject("exempt-clients: a negation", "options { rate-limit { responses-per-second 5; exempt-clients { !10.0.0.0/8; }; }; };");
     server_config_t cfg;
     if (parse_ok("options { rate-limit { responses-per-second 5; exempt-clients { 192.0.2.0/24; 2001:db8::/32; 198.51.100.7; }; }; };", &cfg))
         free_server_config_fields(&cfg);
+}
+
+/* 0.7.1: rate-limit { exempt-clients } is an address match list, as in BIND 9.20 (lib/dns/rrl.c dns_rrl(): dns_acl_match() with the address and no signer) */
+static bool exempts(const rate_limit_config_t *r, const char *ip) {
+    aml_subject_t s;
+    uint8_t b[16];
+    CHECK(aml_subject_from_ip(&s, b, ip, NULL));
+    return r->exempt_clients && aml_allows(r->exempt_clients, &s);
+}
+
+static void test_exempt_clients_match_list(void) {
+    printf("[TEST] rate-limit exempt-clients as an address match list...\n");
+    server_config_t cfg;
+    char txt[2048];
+    aml_iface_t ifs[2] = { { .family = AF_INET, .addr = { 198, 51, 100, 5 }, .mask = { 255, 255, 255, 0 } }, { .family = AF_INET6, .addr = { 0x20, 0x01, 0x0d, 0xb8, 9 }, .mask = { 0xff, 0xff, 0xff, 0xff, 0xff } } };
+    aml_set_interfaces(ifs, 2);
+    static const struct { const char *list, *yes, *no; } t[] = {
+        { "192.0.2.0/24; 2001:db8::/32; 10.0.0.1;", "192.0.2.7 2001:db8::1 10.0.0.1", "192.0.3.1 2001:db9::1 10.0.0.2" },
+        { "any;", "192.0.2.7 2001:db8::1", "" },
+        { "none;", "", "192.0.2.7 2001:db8::1" },
+        { "", "", "192.0.2.7" },
+        { "trusted;", "203.0.113.9 2001:db8:7::1", "203.0.113.66 192.0.2.7" },                        /* the acl is written after options */
+        { "!192.0.2.7; 192.0.2.0/24;", "192.0.2.8", "192.0.2.7 198.51.100.1" },                       /* the first element that matches decides */
+        { "192.0.2.0/24; !192.0.2.7;", "192.0.2.7 192.0.2.8", "198.51.100.1" },
+        { "!trusted; any;", "192.0.2.7 203.0.113.66", "203.0.113.9" },
+        { "{ !192.0.2.7; 192.0.2.0/24; }; 192.0.2.7;", "192.0.2.7 192.0.2.8", "198.51.100.1" },       /* a negated match in a nested list is no match */
+        { "localhost;", "198.51.100.5 2001:db8:900::", "198.51.100.6" },
+        { "localnets;", "198.51.100.5 198.51.100.77 2001:db8:9ff::1", "198.51.101.1" },
+        { "key k;", "", "192.0.2.7" },                                                                /* accepted, never matches: no signer is given */
+        { "!key k; key k; 192.0.2.7;", "192.0.2.7", "192.0.2.8" },
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++)
+        for (int zone = 0; zone < 2; zone++) {
+            snprintf(txt, sizeof(txt), "%s rate-limit { responses-per-second 5; exempt-clients { %s }; }; %s\nacl trusted { !203.0.113.66; 203.0.113.0/24; 2001:db8:7::/48; };\n"
+                     "key k { algorithm hmac-sha256; secret \"%s\"; };", zone ? "zone \"z.test\" { type master; file \"z\";" : "options {", t[i].list, "};", SECRET_OK);
+            expect_silent(t[i].list, txt, &cfg);
+            const rate_limit_config_t *r = zone ? (first_zone(&cfg) ? &zext(first_zone(&cfg))->rrl : NULL) : &cfg.rrl;
+            CHECK(r && r->configured);
+            for (int want = 0; r && want < 2; want++) {
+                char ips[200], *save = NULL;
+                snprintf(ips, sizeof(ips), "%s", want ? t[i].yes : t[i].no);
+                for (char *ip = strtok_r(ips, " ", &save); ip; ip = strtok_r(NULL, " ", &save)) {
+                    g_checks++;
+                    if (exempts(r, ip) != (want == 1)) { g_failed++; printf("  [FAIL] exempt-clients { %s } (%s): %s is %sexempt\n", t[i].list, zone ? "zone" : "options", ip, want ? "not " : ""); }
+                }
+            }
+            free_server_config_fields(&cfg);
+        }
+    aml_set_interfaces(NULL, 0);
+
+    /* as up to 0.7.0: a second statement of the block adds to the first, and `port` after an address has no effect (both are errors in BIND) */
+    if (parse_ok("options { rate-limit { exempt-clients { 192.0.2.1 port 53; }; exempt-clients { 192.0.2.2; }; }; };", &cfg)) {
+        CHECK(exempts(&cfg.rrl, "192.0.2.1") && exempts(&cfg.rrl, "192.0.2.2") && !exempts(&cfg.rrl, "192.0.2.3"));
+        free_server_config_fields(&cfg);
+    }
+    /* the names of a zone of a view are those of the view; the copy of a zone's configuration (settings received from a primary) shares the list */
+    snprintf(txt, sizeof(txt), "view \"v\" { key vk { algorithm hmac-sha256; secret \"%s\"; };\n zone \"c.test\" { type slave; masters { 192.0.2.1; };\n"
+             "  rate-limit { exempt-clients { key vk; a; }; }; }; };\nacl a { 192.0.2.9; };", SECRET_OK);
+    if (parse_ok(txt, &cfg)) {
+        char note[200];
+        zone_config_t *base = view_find_zone_config(cfg.views, "c.test");
+        zone_config_t *copy = base ? zone_config_with_received("c.test.", base, NULL, &cfg, note, sizeof(note)) : NULL;
+        CHECK(copy && zext(copy)->rrl.exempt_clients == zext(base)->rrl.exempt_clients);
+        free_server_config_fields(&cfg);
+        CHECK(copy && exempts(&zext(copy)->rrl, "192.0.2.9") && !exempts(&zext(copy)->rrl, "192.0.2.8"));   /* (the copy outlives the configuration) */
+        if (copy) free_zone_config(copy);
+    }
+
+    expect_an_error("exempt-clients: an undefined acl", "options {\n rate-limit { exempt-clients { 192.0.2.1; nosuch; }; };\n};", "line 2: options rate-limit exempt-clients: entry 'nosuch' is not");
+    expect_an_error("exempt-clients: in a zone", "zone \"z.test\" { type master; file \"z\";\n rate-limit { exempt-clients { nosuch; }; }; };", "line 2: zone 'z.test.' rate-limit exempt-clients: entry 'nosuch'");
+    expect_an_error("exempt-clients: an undefined key", "options { rate-limit { exempt-clients { key nokey; }; }; };", "key 'nokey' is not defined");
+    expect_an_error("exempt-clients: a port that is none", "options { rate-limit { exempt-clients { 192.0.2.1 port 0; }; }; };", "1-65535");
+    expect_an_error("exempt-clients: a port after a name", "acl a { any; }; options { rate-limit { exempt-clients { a port 53; }; }; };", "expected ';' after the element");
+    expect_an_error("a port in another list", "options { allow-query { 192.0.2.1 port 53; }; rate-limit { exempt-clients { any; }; }; };", "expected ';' after the element");
 }
 
 /* 0.7: alias-max-refresh-time <duration>; in options, in a zone, in options { database { } } and in the settings text of a database zone */
@@ -5487,8 +5559,8 @@ static void test_low_l1(void) {
     /* F1: the second rate-limit block replaces the first and frees its exempt-clients (LSan sees a leak) */
     if (parse_ok("options { rate-limit { responses-per-second 5; exempt-clients { 192.0.2.1; 192.0.2.3; }; }; "
                  "rate-limit { responses-per-second 7; exempt-clients { 192.0.2.2; }; }; };", &cfg)) {
-        CHECK(cfg.rrl.responses_per_second == 7 && cfg.rrl.exempt_clients_count == 1);
-        CHECK(cfg.rrl.exempt_clients_count == 1 && strcmp(cfg.rrl.exempt_clients[0].ip, "192.0.2.2") == 0);
+        CHECK(cfg.rrl.responses_per_second == 7 && cfg.rrl.exempt_clients && cfg.rrl.exempt_clients->count == 1);
+        CHECK(aml_allows_ip(cfg.rrl.exempt_clients, "192.0.2.2", NULL) && !aml_allows_ip(cfg.rrl.exempt_clients, "192.0.2.1", NULL));
         free_server_config_fields(&cfg);
     }
 
@@ -5833,7 +5905,7 @@ static void test_r3_pr3_config(void) {
         CHECK(r->nxdomains_per_second == 0 && r->errors_per_second == 0 && r->all_per_second == 0);
         CHECK(r->ipv4_prefix_length == 24 && !r->ipv4_prefix_length_set && r->ipv6_prefix_length == 56 && !r->ipv6_prefix_length_set);
         CHECK(r->window_seconds == 15 && r->slip == 2);
-        CHECK(r->exempt_clients == NULL && r->exempt_clients_count == 0 && r->exempt_clients_parsed == NULL);
+        CHECK(r->exempt_clients == NULL);
         free_server_config_fields(&cfg);
     }
 }
@@ -5888,6 +5960,7 @@ int main(void) {
     test_alias_resolver_option();
     test_alias_max_refresh_option();
     test_db_also_notify_cap_and_exempt_clients();
+    test_exempt_clients_match_list();
     test_zone_config_index();
     test_zone_ext_layout();
     test_zone_flat_list_removed();

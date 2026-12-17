@@ -95,6 +95,10 @@ typedef enum { NOTIFY_MODE_INHERIT = 0, NOTIFY_MODE_YES = 1, NOTIFY_MODE_NO = 2,
 #define KARIDNS_ALIAS_MAX_REFRESH_MAX 86400
 #define KARIDNS_ALIAS_MAX_REFRESH_DEFAULT 3600
 
+/* BIND address match list (BIND 9.20 ARM "Address Match Lists"), compiled: elements are evaluated in order and the first one that
+ * matches decides (dns_tsig_acl.h: aml_t, aml_match()). */
+typedef struct aml aml_t;
+
 typedef struct {
   bool configured;
   bool early_drop;
@@ -113,9 +117,8 @@ typedef struct {
   bool ipv6_prefix_length_set;
   uint32_t window_seconds;
   uint32_t slip;
-  ip_port_t *exempt_clients;
-  int exempt_clients_count;
-  cidr_entry_t *exempt_clients_parsed;
+  aml_t *exempt_clients;          /* NULL = not written; names are resolved when the parse ends */
+  uint64_t rsv[2];                /* not used: keeps the offsets after this struct in server_config_t and zone_ext_t, so the code of the query path is that of the measured build */
 } rate_limit_config_t;
 
 /* KariDNS alerts { } (options and zone): thresholds the control thread compares with the counters (0.6.1).  The statement names are
@@ -305,10 +308,6 @@ typedef struct {
   char what[48];        /* the statement ("notify-source", "primaries source-v6", ...) */
 } xfr_source_t;
 #define KARIDNS_XFR_SOURCES_MAX 128
-
-/* BIND address match list (BIND 9.20 ARM "Address Match Lists"), compiled: elements are evaluated in order and the first one that
- * matches decides (dns_tsig_acl.h: aml_t, aml_match()).  The statements below are shared with the zone, view and options level. */
-typedef struct aml aml_t;
 
 /* allow-query, allow-query-on, allow-transfer, allow-update and allow-notify of one level (zone, view or options).  NULL = the
  * statement is not written at this level (the next level up applies); an empty list `{ };` is written and matches nobody. */
@@ -1118,6 +1117,7 @@ typedef struct {
   bool dir_pinned;      // directory is the one the running server was started with (config_pin_directory): the file cannot change it
   char *dir_written;    // the directory statement as the configuration writes it (owned by parse_named_conf_ext), NULL = none
   const tsig_key_t *scope_keys; // the keys of the view whose statements are being checked after the parse (a name is defined when it is global or in this list)
+  bool aml_port_ok;     // an address of the list being read may be followed by `port <n>` (rate-limit exempt-clients), which has no effect
 } token_ctx_t;
 
 /* options { directory } (BIND 9.20 ARM: "the working directory of the server"; every relative path is relative to it) is read once, when

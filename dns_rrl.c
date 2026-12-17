@@ -4,6 +4,7 @@
 #include "dns_utils.h"
 #include "dns_said_once.h"
 #include "dns_siphash.h"
+#include "dns_tsig_acl.h"
 #include "dns_spin.h"
 
 #include <arpa/inet.h>
@@ -125,19 +126,13 @@ static uint32_t rrl_rate(const rate_limit_config_t *cfg, rrl_response_class_t cl
   }
 }
 
+/* exempt-clients: the first element of the list that matches the client's address decides.  No key is given, as in BIND (lib/dns/rrl.c dns_rrl() calls
+ * dns_acl_match() without a signer). */
 static bool rrl_is_exempt(const struct sockaddr *client_addr, const rate_limit_config_t *cfg) {
-  if (cfg->exempt_clients_count > 0 && cfg->exempt_clients_parsed) {
-    for (int i = 0; i < cfg->exempt_clients_count; i++) {
-      if (cidr_entry_match_sockaddr(&cfg->exempt_clients_parsed[i], (const struct sockaddr_storage *)(const void *)client_addr)) return true;
-    }
-  } else if (cfg->exempt_clients_count > 0 && cfg->exempt_clients) {
-    char ip_str[IP_TEXT_SIZE];
-    (void)client_ip_text(client_addr, ip_str);   /* (no sprintf, and match_cidr() of it parses back without inet_pton: dns_cidr.h) */
-    for (int i = 0; i < cfg->exempt_clients_count; i++) {
-      if (match_cidr(ip_str, cfg->exempt_clients[i].ip)) return true;
-    }
-  }
-  return false;
+  if (!cfg->exempt_clients) return false;
+  aml_subject_t s;
+  aml_subject_from_sockaddr(&s, client_addr, NULL);
+  return aml_allows(cfg->exempt_clients, &s);
 }
 
 /* キーのハッシュ。対象は BIND の make_key() と同じ:

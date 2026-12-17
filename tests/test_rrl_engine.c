@@ -14,6 +14,7 @@
 #include "dns_siphash.h"
 #include "dns_cidr.h"
 #include "dns_config_parser.h"
+#include "dns_tsig_acl.h"
 
 #include <fcntl.h>
 
@@ -26,6 +27,14 @@ int open_via_dir_cache(const char *path, int flags, mode_t mode, bool writable) 
     (void)mode;
     (void)writable;
     return open(path, flags);
+}
+
+/* an exempt-clients list of one prefix */
+static aml_t *list_of(const char *prefix, bool neg) {
+    aml_t *l = aml_new();
+    aml_elem_t e = { .kind = AML_E_NET, .neg = neg };
+    assert(l && cidr_entry_parse(&e.u.net, prefix) && aml_push(l, &e));
+    return l;
 }
 
 static void test_siphash_and_init(void) {
@@ -140,27 +149,25 @@ static void test_rrl_rate_limiting_and_slip(void) {
     assert(allow == false);
 
     // Test exempt clients
-    ip_port_t exempt;
-    exempt.ip = "192.0.2.0/24";
-    exempt.port = 0;
-    cfg.exempt_clients = &exempt;
-    cfg.exempt_clients_count = 1;
-
+    for (int i = 0; i < 6; i++) allow = rrl_check(&cli1, RRL_RESP_NOERROR, &cfg, &slip);
+    assert(allow == false);
+    cfg.exempt_clients = list_of("192.0.2.0/24", false);
     allow = rrl_check(&cli1, RRL_RESP_NOERROR, &cfg, &slip);
     assert(allow == true); // Exempt!
+    assert(rrl_check(&cli6_b, RRL_RESP_NXDOMAIN, &cfg, &slip) == false); // not in the list
 
-    // Test exempt_clients_parsed
-    cidr_entry_t parsed_exempt;
-    memset(&parsed_exempt, 0, sizeof(parsed_exempt));
-    assert(cidr_entry_parse(&parsed_exempt, "192.0.2.0/24"));
-    cfg.exempt_clients_parsed = &parsed_exempt;
-    cfg.exempt_clients = NULL;
+    // a negated element that matches first: not exempt, whatever follows
+    aml_unref(cfg.exempt_clients);
+    cfg.exempt_clients = list_of("192.0.2.0/24", true);
+    aml_elem_t any = { .kind = AML_E_ANY };
+    assert(aml_push(cfg.exempt_clients, &any));
     allow = rrl_check(&cli1, RRL_RESP_NOERROR, &cfg, &slip);
-    assert(allow == true);
+    assert(allow == false);
+    assert(rrl_check(&cli6_b, RRL_RESP_NXDOMAIN, &cfg, &slip) == true); // any
 
     // Test log_only mode
-    cfg.exempt_clients_parsed = NULL;
-    cfg.exempt_clients_count = 0;
+    aml_unref(cfg.exempt_clients);
+    cfg.exempt_clients = NULL;
     cfg.log_only = true;
     cfg.responses_per_second = 1;
     uint64_t dropped_before = atomic_load(&g_rrl_dropped_total), slipped_before = atomic_load(&g_rrl_slip_total);
@@ -222,19 +229,12 @@ static void test_rrl_client_exhaustion_and_shutdown(void) {
     assert(rrl_is_client_exhausted(NULL, &cfg) == false);
 
     // Test exempt client in rrl_is_client_exhausted
-    ip_port_t exempt;
-    exempt.ip = "198.51.100.0/24";
-    exempt.port = 0;
-    cfg.exempt_clients = &exempt;
-    cfg.exempt_clients_count = 1;
+    cfg.exempt_clients = list_of("198.51.100.0/24", false);
     assert(rrl_is_client_exhausted(&cli, &cfg) == false);
-
-    cidr_entry_t parsed_exempt;
-    memset(&parsed_exempt, 0, sizeof(parsed_exempt));
-    assert(cidr_entry_parse(&parsed_exempt, "198.51.100.0/24"));
-    cfg.exempt_clients_parsed = &parsed_exempt;
-    cfg.exempt_clients = NULL;
-    assert(rrl_is_client_exhausted(&cli, &cfg) == false);
+    aml_unref(cfg.exempt_clients);
+    cfg.exempt_clients = list_of("198.51.100.0/24", true);
+    assert(rrl_is_client_exhausted(&cli, &cfg) == true);
+    aml_unref(cfg.exempt_clients);
 
     rate_limit_config_t uncfg;
     memset(&uncfg, 0, sizeof(uncfg));
