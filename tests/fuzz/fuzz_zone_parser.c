@@ -2,7 +2,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdlib.h>
-#include "../../dns_zone_parser.h"
+#include "dns_zone_parser.h"
 
 // Override syslog to prevent massive disk I/O and CPU usage during fuzzing
 void syslog(int priority, const char *format, ...) {

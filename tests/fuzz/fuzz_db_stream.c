@@ -20,12 +20,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../dns_db_stream.h"
-#include "../../dns_zone_image.h"
-#include "../../dns_db_install.h"
-#include "../../dns_axfr_ixfr.h"
-#include "../../dns_snapshot_rcu.h"
-#include "../../dns_utils.h"
+#include "dns_db_stream.h"
+#include "dns_zone_image.h"
+#include "dns_db_install.h"
+#include "dns_axfr_ixfr.h"
+#include "dns_snapshot_rcu.h"
+#include "dns_utils.h"
 #include "../../tests/db/xfr_mocks.h"
 
 void syslog(int priority, const char *format, ...) {

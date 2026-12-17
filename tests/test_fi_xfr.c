@@ -7,16 +7,16 @@
 #include <assert.h>
 #include <signal.h>
 #include "fi/kari_fi.h"
-#include "../dns_wire.h"
-#include "../dns_zone_parser.h"
-#include "../dns_axfr_ixfr.h"
-#include "../dns_dynamic_update.h"
+#include "dns_wire.h"
+#include "dns_zone_parser.h"
+#include "dns_axfr_ixfr.h"
+#include "dns_dynamic_update.h"
 
 #include <limits.h>
 #include <arpa/inet.h>
-#include "../dns_server_internal.h"
-#include "../dns_query_engine.h"
-#include "../dns_snapshot_rcu.h"
+#include "dns_server_internal.h"
+#include "dns_query_engine.h"
+#include "dns_snapshot_rcu.h"
 #include "test_zone_slots.h"
 
 // Mock globals

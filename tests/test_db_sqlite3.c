@@ -37,7 +37,7 @@ static void *ut_realloc(void *p, size_t n) {
 }
 #define main dbloader_main
 #define realloc ut_realloc
-#include "../karidns_dbloader.c"
+#include "../src/db/karidns_dbloader.c"
 /* changes_since() takes a position: a fresh one at a cursor */
 #define CSPOS(n) (&(db_change_pos_t){ .cursor = (n) })
 #undef realloc

@@ -18,7 +18,7 @@
 #include <string.h>
 
 #include "../db/xfr_mocks.h"
-#include "../../dns_alias.h"
+#include "dns_alias.h"
 
 void syslog(int priority, const char *format, ...) {
     (void)priority;

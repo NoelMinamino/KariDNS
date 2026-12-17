@@ -5,7 +5,7 @@
  * 0), then N threads that call it at the same moments (one winner per interval, whatever the order) and N threads on CLOCK_MONOTONIC (the times of
  * the winners are an interval apart).  Also built for ThreadSanitizer (test_said_once-tsan, tests/run_rcu_tsan_units_test.sh).
  */
-#include "../dns_said_once.h"
+#include "dns_said_once.h"
 
 #include <pthread.h>
 #include <sched.h>

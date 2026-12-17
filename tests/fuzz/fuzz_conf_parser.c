@@ -8,8 +8,8 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include "../../dns_config_parser.h"
-#include "../../dns_tsig_acl.h"
+#include "dns_config_parser.h"
+#include "dns_tsig_acl.h"
 
 // Override syslog to prevent massive disk I/O and CPU usage during fuzzing
 void syslog(int priority, const char *format, ...) {

@@ -14,11 +14,11 @@
 #include <stdatomic.h>
 #include <syslog.h>
 
-#include "../../dns_wire.h"
-#include "../../dns_zone_parser.h"
-#include "../../dns_axfr_ixfr.h"
-#include "../../dns_snapshot_rcu.h"
-#include "../../dns_server_internal.h"
+#include "dns_wire.h"
+#include "dns_zone_parser.h"
+#include "dns_axfr_ixfr.h"
+#include "dns_snapshot_rcu.h"
+#include "dns_server_internal.h"
 
 _Atomic int g_control_kq = -1;
 int g_notify_ipc[2] = {-1, -1};

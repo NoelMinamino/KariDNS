@@ -39,7 +39,7 @@
 
 #ifdef KARIDNS_DB_POSTGRESQL
 
-#include "../dns_db_pgsql.c"
+#include "../src/db/dns_db_pgsql.c"
 /* changes_since() takes a position: a fresh one at a cursor (reads every row from it) */
 #define CSPOS(n) (&(db_change_pos_t){ .cursor = (n) })
 

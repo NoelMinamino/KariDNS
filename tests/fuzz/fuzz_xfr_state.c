@@ -17,7 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../dns_xfr_state.h"
+#include "dns_xfr_state.h"
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   if (size < XFR_STATE_LEN + 8) return 0;

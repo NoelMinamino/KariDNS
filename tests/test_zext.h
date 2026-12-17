@@ -4,7 +4,7 @@
  * tzx(&z)->field = ... で z->ext を必要なら確保して返す。確保したブロックは記録して
  * 終了まで到達可能にしておく (LeakSanitizer に漏れとして出さない)。テストの z は
  * 手で組んだ構造体なので、free_zone_config() は呼ばれない。 */
-#include "../dns_config_parser.h"
+#include "dns_config_parser.h"
 
 #define TZX_MAX 8192
 static zone_ext_t *tzx_registry[TZX_MAX];

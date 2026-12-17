@@ -13,8 +13,8 @@
 #include <stdbool.h>
 #include <sys/types.h>
 
-#include "../../dns_pdns_reader.h"
-#include "../../dns_tsig_acl.h"
+#include "dns_pdns_reader.h"
+#include "dns_tsig_acl.h"
 #include "../db/pdns_confcheck.h"
 
 void syslog(int priority, const char *format, ...) {

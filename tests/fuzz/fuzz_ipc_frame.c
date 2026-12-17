@@ -14,7 +14,7 @@
 #include <string.h>
 #include <sys/uio.h>
 
-#include "../../dns_ipc_frame.h"
+#include "dns_ipc_frame.h"
 
 #define FZ_DGRAM_MAX 65616               /* the router's receive buffer (UDP_IPC_BUFFER_SIZE) */
 #define FZ_FRAMES 16                     /* UDP_BATCH_SIZE */

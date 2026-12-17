@@ -20,9 +20,9 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
-#include "../dns_wire.h"
-#include "../dns_utils.h"
-#include "../dns_mem_advice.h"
+#include "dns_wire.h"
+#include "dns_utils.h"
+#include "dns_mem_advice.h"
 
 #ifndef explicit_bzero
 #if defined(OPENSSL_VERSION_NUMBER)

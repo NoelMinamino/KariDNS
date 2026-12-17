@@ -6,7 +6,7 @@
 
 #include "tapstat_core.h"
 #include "dnstap_decode.h"
-#include "../dns_siphash.h"
+#include "dns_siphash.h"
 
 /* ====================================================================== */
 /* Frame Streams reader                                                    */

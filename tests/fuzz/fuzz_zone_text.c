@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../dns_zone_text.h"
+#include "dns_zone_text.h"
 
 /* the parsers log through syslog(): keep the fuzzer quiet and fast */
 void syslog(int priority, const char *format, ...) {

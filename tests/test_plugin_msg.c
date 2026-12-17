@@ -11,8 +11,8 @@
 #include <string.h>
 #include <sys/socket.h>
 
-#include "../dns_plugin_msg.h"
-#include "../dns_log_state.h"
+#include "dns_plugin_msg.h"
+#include "dns_log_state.h"
 
 static int g_fail, g_checks;
 #define CHECK(c)                                                                \

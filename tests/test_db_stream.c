@@ -20,9 +20,9 @@
 #include <limits.h>
 #include <sys/stat.h>
 
-#include "../dns_db_stream.h"
-#include "../dns_db_checkproto.h"
-#include "../dns_zone_image.h"
+#include "dns_db_stream.h"
+#include "dns_db_checkproto.h"
+#include "dns_zone_image.h"
 
 static int g_checks = 0, g_failed = 0;
 #define CHECK(cond) do { g_checks++; if (!(cond)) { g_failed++; \

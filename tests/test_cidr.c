@@ -1,6 +1,6 @@
-#include "../dns_cidr.h"
-#include "../dns_config_parser.h"
-#include "../dns_tsig_acl.h"
+#include "dns_cidr.h"
+#include "dns_config_parser.h"
+#include "dns_tsig_acl.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

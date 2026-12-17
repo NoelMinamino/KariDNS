@@ -6,7 +6,7 @@
  * (fetch capacity from the histogram, the ingest thread's busy share and fetch-rate; the queries not answered for overload; once a minute).  The figures are checked
  * against the W9 measurements the constants come from (docs/karidns.md "Memory by number of zones"): the estimate must be within the manual's 10% of them.
  */
-#include "../dns_mem_advice.h"
+#include "dns_mem_advice.h"
 
 #include <stdio.h>
 #include <stdlib.h>

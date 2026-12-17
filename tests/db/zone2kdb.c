@@ -29,8 +29,8 @@
 #include <syslog.h>
 
 #include "zrows_feed.h"
-#include "../../dns_pdns_reader.h"
-#include "../../dns_db_stream.h"
+#include "dns_pdns_reader.h"
+#include "dns_db_stream.h"
 
 #ifndef KARIDNS_VERSION
 #define KARIDNS_VERSION "dev"

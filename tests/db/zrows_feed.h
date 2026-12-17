@@ -2,7 +2,7 @@
 #define ZROWS_FEED_H
 
 /* tests only: the rows of dns_zone_rows.c into a reader zone, the way the loader hands them over.  Links with dns_pdns_reader.c. */
-#include "../../dns_zone_rows.h"
+#include "dns_zone_rows.h"
 
 /* B8: the extension rows (tags, tinydns attributes, tag definitions) and the X-KARIDNS-FORMAT metadata of r into a reader zone, the way the
  * loader hands them over (row ids are 1..n in file order, as the import gives them).  Call before pdns_zone_finish(); 0, or -1 (z->failed). */

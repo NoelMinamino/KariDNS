@@ -64,7 +64,7 @@
 #include <sys/user.h>
 #endif
 
-#include "../../dns_db_stream.h"
+#include "dns_db_stream.h"
 
 void syslog(int priority, const char *format, ...) {
     (void)priority;

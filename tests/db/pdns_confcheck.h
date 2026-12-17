@@ -13,7 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
-#include "../../dns_config_parser.h"
+#include "dns_config_parser.h"
 
 static bool pdns_key_same(const char *a, const char *b) {
     size_t la = strlen(a), lb = strlen(b);

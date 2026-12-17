@@ -5,9 +5,9 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <fcntl.h>
-#include "../dns_config_parser.h"
+#include "dns_config_parser.h"
 #include "test_zext.h"
-#include "../dns_utils.h"
+#include "dns_utils.h"
 
 // Stub for open_via_dir_cache when running unit tests outside full server
 int open_via_dir_cache(const char *path, int flags, mode_t mode, bool writable) {

@@ -281,7 +281,7 @@ fi
 echo "-- the documented sequence: ./configure; make; make karidns-dbloader karidns-zone (with DB drivers); make install"
 B=$T/build
 mkdir -p "$B"
-(cd "$ROOT" && cp Makefile configure VERSION LICENSE README.md ./*.sample ./*.c ./*.h "$B/" && cp -R tools man docs db packaging "$B/") || bad "copying the sources"
+(cd "$ROOT" && cp Makefile configure VERSION LICENSE README.md ./*.sample "$B/" && tar -cf - $(find src -name '*.[ch]') | tar -xf - -C "$B" && cp -R tools man docs db packaging "$B/") || bad "copying the sources"
 cat > "$T/cc" <<'EOF'
 #!/bin/sh
 # a compiler stub: writes the file of -o (an executable script), compiles nothing

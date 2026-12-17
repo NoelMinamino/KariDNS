@@ -8,7 +8,7 @@
  */
 
 #include <stdio.h>
-#include "../../dns_zone_rows.h"
+#include "dns_zone_rows.h"
 
 typedef enum { Z2S_SQLITE3, Z2S_PGSQL } z2s_dialect_t;
 void z2s_print_sql(FILE *fp, z2s_dialect_t d, const zrows_t *r);

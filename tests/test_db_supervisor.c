@@ -34,10 +34,10 @@
 #include <sys/wait.h>
 
 #include <pwd.h>
-#include "../dns_db_supervisor.h"
-#include "../dns_priv_sandbox.h"
-#include "../dns_utils.h"
-#include "../dns_log.h"
+#include "dns_db_supervisor.h"
+#include "dns_priv_sandbox.h"
+#include "dns_utils.h"
+#include "dns_log.h"
 
 /* what dns_priv_sandbox.c and dns_utils.c take from the server (dns_server_core.c, dns_dnstap.c, dns_wire.c, dns_snapshot_rcu.c): not used here */
 char g_startup_cwd[PATH_MAX];

@@ -118,15 +118,15 @@ printf '$TTL 300\n@ IN SOA ns1 hostmaster 1 2 1 3600 60\nthis is not a zone file
 
 # ------------------------------------------------------------------------------------------------ L: lint
 bad=""
-for p in $(grep -h -o '"\[[A-Za-z0-9]*[] ]' "$ROOT"/dns_*.c | grep -v '/dns_log.c' | tr -d '"[] ' | sort -u); do
+for p in $(grep -h -o '"\[[A-Za-z0-9]*[] ]' "$ROOT"/src/*/dns_*.c "$ROOT"/src/*/*/dns_*.c | grep -v '/dns_log.c' | tr -d '"[] ' | sort -u); do
     case "$p" in ERROR|WARNING|FATAL|INFO|CRITICAL|Prefix) continue ;; esac
-    grep -q "{ \"$p\", LOGC_" "$ROOT/dns_log.c" || bad="$bad $p"
+    grep -q "{ \"$p\", LOGC_" "$ROOT/src/server/core/dns_log.c" || bad="$bad $p"
 done
 # dns_log.c itself shows "[Prefix]" in a comment and is read by the loop above; its own strings are table entries
 [ -z "$bad" ] && pass "L: every [Prefix] of the sources is in the category table" || fail "L: prefixes missing from the table of dns_log.c:$bad"
 # L2 (0.7): karicheck drops the parsers' syslog lines (nothing is printed twice); each syslog() call of the parsers it runs has its dns_diag()
 # twin or is marked "log only" (tests/check_log_twins.pl), so that what a line tells the user is not lost either
-if out=$(perl "$DIR/check_log_twins.pl" "$ROOT/dns_config_parser.c" "$ROOT/dns_zone_parser.c" "$ROOT/dns_tinydns_parser.c" 2>&1); then
+if out=$(perl "$DIR/check_log_twins.pl" "$ROOT/src/config/dns_config_parser.c" "$ROOT/src/lib/dns_zone_parser.c" "$ROOT/src/lib/dns_tinydns_parser.c" 2>&1); then
     pass "L2: $(printf '%s\n' "$out" | tail -1)"
 else
     fail "L2: syslog() lines of the parsers without a dns_diag() twin: $out"

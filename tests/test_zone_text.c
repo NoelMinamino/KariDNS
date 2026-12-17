@@ -30,11 +30,11 @@
 #include <sys/stat.h>
 #include <syslog.h>
 
-#include "../dns_zone_render.h"
-#include "../dns_zone_text.h"
-#include "../dns_zone_rows.h"
-#include "../dns_pdns_reader.h"
-#include "../dns_utils.h"
+#include "dns_zone_render.h"
+#include "dns_zone_text.h"
+#include "dns_zone_rows.h"
+#include "dns_pdns_reader.h"
+#include "dns_utils.h"
 #include "db/zrows_feed.h"
 
 void syslog(int priority, const char *format, ...) {

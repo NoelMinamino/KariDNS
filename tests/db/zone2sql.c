@@ -10,7 +10,7 @@
 #include <string.h>
 
 #include "zone2sql.h"
-#include "../../dns_log.h"
+#include "dns_log.h"
 #undef syslog
 
 int main(int argc, char **argv) {

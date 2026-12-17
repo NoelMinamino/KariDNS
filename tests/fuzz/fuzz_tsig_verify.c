@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
-#include "../../dns_wire.h"
+#include "dns_wire.h"
 
 
 static int initial_check_done = 0;

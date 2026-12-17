@@ -16,10 +16,10 @@
 #include <ctype.h>
 #include <openssl/evp.h>
 
-#include "../../dns_pdns_reader.h"
-#include "../../dns_db_stream.h"
-#include "../../dns_axfr_ixfr.h"
-#include "../../dns_zone_image.h"
+#include "dns_pdns_reader.h"
+#include "dns_db_stream.h"
+#include "dns_axfr_ixfr.h"
+#include "dns_zone_image.h"
 
 typedef struct { uint8_t *buf; size_t len, cap; size_t n_msgs; } rt_buf_t;
 

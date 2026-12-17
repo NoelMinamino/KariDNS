@@ -2,9 +2,9 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdlib.h>
-#include "../../dns_config_parser.h"
-#include "../../dns_zone_parser.h"
-#include "../../dns_zone_image.h"
+#include "dns_config_parser.h"
+#include "dns_zone_parser.h"
+#include "dns_zone_image.h"
 #include "../test_image_helper.h"
 
 // Override syslog to prevent massive disk I/O and CPU usage during fuzzing
@@ -16,7 +16,7 @@ void syslog(int priority, const char *format, ...) {
 // Mock main so we can include dns_server_core.c directly
 // and test its internal static/non-static functions
 #define main karidns_main
-#include "../../dns_server_core.c"
+#include "../../src/server/core/dns_server_core.c"
 #undef main
 
 static zone_arena_t g_fuzz_arena;

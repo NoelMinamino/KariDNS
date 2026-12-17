@@ -11,9 +11,9 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include "../dns_store.h"
-#include "../dns_store_status.h"
-#include "../dns_epoch_rcu.h"
+#include "dns_store.h"
+#include "dns_store_status.h"
+#include "dns_epoch_rcu.h"
 
 #include <ctype.h>
 #include <dirent.h>

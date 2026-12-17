@@ -36,7 +36,7 @@ sub known_codes {
     my $h = $ENV{KC_CODES_H};
     if (!$h) {
         my $dir = $0; $dir =~ s{/[^/]*$}{} or $dir = '.';
-        $h = "$dir/../../dns_diag_codes.h";
+        $h = "$dir/../../src/lib/dns_diag_codes.h";
     }
     open my $in, '<', $h or fail("cannot read $h: $!");
     my %c;

@@ -27,10 +27,10 @@
 #include <strings.h>
 
 #include "../db/xfr_mocks.h"
-#include "../../dns_pdns_reader.h"
-#include "../../dns_zone_changes.h"
-#include "../../dns_zone_parser.h"
-#include "../../dns_zone_render.h"
+#include "dns_pdns_reader.h"
+#include "dns_zone_changes.h"
+#include "dns_zone_parser.h"
+#include "dns_zone_render.h"
 
 void syslog(int priority, const char *format, ...) {
     (void)priority;

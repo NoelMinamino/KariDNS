@@ -11,7 +11,7 @@
 #include "../tools/dag_output_yaml.h"
 #include "../tools/dag_edns_client.h"
 #include "../tools/dag_tsig_client.h"
-#include "../dns_wire.h"
+#include "dns_wire.h"
 
 #define main dag_main
 #include "../tools/dag.c"

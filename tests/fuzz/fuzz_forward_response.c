@@ -23,7 +23,7 @@
 #include <string.h>
 
 #include "../db/xfr_mocks.h"
-#include "../../dns_cookie_client.h"
+#include "dns_cookie_client.h"
 
 void syslog(int priority, const char *format, ...) {
     (void)priority;
