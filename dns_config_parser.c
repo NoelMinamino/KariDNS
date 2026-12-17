@@ -3331,9 +3331,13 @@ static int parse_rate_limit_config(token_ctx_t *ctx, rate_limit_config_t *rrl) {
         bad = true;
         range = v4 ? "0-32" : "0-128";
       }
-    } else if (strcmp(key, "qps-scale") == 0 || strcmp(key, "min-table-size") == 0 ||
-               strcmp(key, "max-table-size") == 0) {
-      /* BIND の設定をそのまま読めるように受け付けるが、表は固定長でこれらは効かない (D-05) */
+    } else if (strcmp(key, "min-table-size") == 0 || strcmp(key, "max-table-size") == 0) {
+      /* the table has a fixed size (D-05); the limits stay the same without it, so debug 1 only (0.7.1) */
+      char loc[300];
+      ctx_location(ctx, loc, sizeof(loc));
+      conf_debug_loc(loc, "rate-limit: '%s' has no effect in KariDNS (the table has a fixed size)", key);
+    } else if (strcmp(key, "qps-scale") == 0) {
+      /* read for BIND's sake, but the limits are not scaled (D-05): a warning */
       rrl_ignored(ctx, "rate-limit option '%s' is accepted for BIND compatibility but has no effect", key);
     } else if (strcmp(key, "window") == 0) {
       if (valid && num_val > 0) {
@@ -4106,7 +4110,9 @@ static int parse_fstrm_option(token_ctx_t *ctx, const char *key) {
   tok = get_next_token(ctx);
   if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
   free_token(&tok);
-  conf_warn_here(ctx, what, "accepted, no effect in KariDNS: the dnstap writer has its own settings (dnstap { queue-size })");
+  char loc[300];
+  ctx_location(ctx, loc, sizeof(loc));
+  conf_debug_loc(loc, "%s: no effect in KariDNS: the dnstap writer has its own settings (dnstap { queue-size })", what);
   return 0;
 }
 

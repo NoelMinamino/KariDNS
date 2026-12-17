@@ -39,7 +39,7 @@ Install the packages and restart; the configuration, the zone store and the data
 
    | Statement | What 0.7 refuses |
    |---|---|
-   | `rate-limit { }` | a negative value, a value above `INT_MAX`, a non-number, `window 0`, a prefix out of range, an unknown option (only `qps-scale`, `min-table-size`, `max-table-size` still pass, with a warning) |
+   | `rate-limit { }` | a negative value, a value above `INT_MAX`, a non-number, `window 0`, a prefix out of range, an unknown option (only `qps-scale`, `min-table-size`, `max-table-size` still pass, without an effect) |
    | `alias-max-refresh-time` | below 5 seconds or above 1 day |
    | `store-max-zones` | below 1024 or above 2^31 |
    | `router-threads`, `worker-threads` | outside 1..8 and 1..128 |

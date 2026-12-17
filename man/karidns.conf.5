@@ -1303,9 +1303,7 @@ T}
 .RS 4
 \fBWarning:\fR When \fBtsig\-key\fR is taken out and the addresses stay in
 \fBallow\-transfer { 192.0.2.0/24; };\fR, these addresses transfer the zone
-\fBwithout a key\fR. Write the last row of the list instead. (\fBkaricheck
-conf\fR warns about every list with addresses and a key, this one too; here the
-address alone does not let a client in.)
+\fBwithout a key\fR. Write the last row of the list instead.
 .RE
 .SS Listening addresses: listen-on, listen-on-v6, blackhole
 \fBlisten\-on [ port <n> ] { <address match list>; };\fR and
@@ -1543,10 +1541,17 @@ budgets.
 \fIDescription:\fR 0\[u2013]128. IPv6 clients in the same prefix share their
 budgets.
 .TP 8
-\fBqps\-scale\fR, \fBmin\-table\-size\fR, \fBmax\-table\-size\fR
+\fBqps\-scale\fR
 \fIDefault:\fR \[u2014]
 .br
-\fIDescription:\fR Accepted for BIND compatibility; no effect (warning).
+\fIDescription:\fR Accepted for BIND compatibility; no effect: the limits are
+not scaled (warning).
+.TP 8
+\fBmin\-table\-size\fR, \fBmax\-table\-size\fR
+\fIDefault:\fR \[u2014]
+.br
+\fIDescription:\fR Accepted for BIND compatibility; no effect (a line at
+\fBdebug 1\fR).
 .TP 8
 \fBwindow <seconds>;\fR
 \fIDefault:\fR \fB15\fR
@@ -1588,8 +1593,8 @@ compared: a \fBkey\fR element is accepted (the key must be defined) and never
 matches, as in BIND.
 .PP
 Negative or non-numeric values, and unknown keys, are configuration errors (see
-above); only \fBqps\-scale\fR, \fBmin\-table\-size\fR and \fBmax\-table\-size\fR
-are accepted with a warning.
+above); only \fBqps\-scale\fR (with a warning), \fBmin\-table\-size\fR and
+\fBmax\-table\-size\fR are accepted without an effect.
 .SS alerts { ... } (in options or zone; KariDNS only, 0.6.1)
 Threshold alerts. The control thread reads the counters every \fBinterval\fR
 seconds, works out what happened since the last check, and writes \fBone\fR line
@@ -1727,7 +1732,7 @@ to the socket. \fBfile\fR is an error.
 \fBfstrm\-set\-*\fR
 \fIDefault:\fR \[u2014]
 .br
-\fIDescription:\fR Read; no effect (a warning).
+\fIDescription:\fR Read; no effect (a line at \fBdebug 1\fR).
 .PP
 A \fBdnstap\fR block without \fBdnstap\-output\fR is a configuration error, and
 so are an unknown word in the block and a second block. The message types are
@@ -2534,9 +2539,10 @@ what, because only a resolver uses them or because they tune how BIND works
 \fBforwarders\fR in \fBoptions\fR, \fBmanaged\-keys\-directory\fR,
 \fBsession\-keyfile\fR, \fBdump\-file\fR, \fBstatistics\-file\fR,
 \fBzone\-statistics\fR, \fBtcp\-clients\fR, \fBtransfer\-format\fR,
-\fBmax\-journal\-size\fR, \fBinterface\-interval\fR,
-\fBparental\-agents\fR, ...), \fBtype hint\fR zones, a secondary zone that takes
-the settings of its primary over an unsigned transfer, a primary that has no
+\fBmax\-journal\-size\fR, \fBinterface\-interval\fR, \fBparental\-agents\fR,
+\fBfstrm\-set\-*\fR, \fBmin\-table\-size\fR and \fBmax\-table\-size\fR of
+\fBrate\-limit\fR, ...), \fBtype hint\fR zones, a secondary zone that takes the
+settings of its primary over an unsigned transfer, a primary that has no
 Extended AXFR version 3, a socket buffer smaller than asked for, the record size
 advice for ZFS. \fBkaricheck\fR does not print them. \fBrecursion yes\fR,
 options whose missing effect an operator can notice (\fBdnssec\-policy\fR,

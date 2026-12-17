@@ -193,13 +193,16 @@ addresses and \fBkey\fR elements now lets in a client from a listed address
 \fBor\fR signed with a listed key, where it used to need the address \fBand\fR
 the key (more permissive: \fB[WARNING] Zone 'example.test.': allow\-transfer
 lists addresses and keys: it now lets in ...\fR); write \fBtransfer\-acl\-match
-all;\fR to keep the old meaning, or \fBany\fR to say it on purpose. For
-\fBallow\-update\fR with keys and negated entries, the order now decides, so a
-negated entry before a key refuses that key's requests (stricter;
-\fBupdate\-acl\-match any;\fR keeps the old meaning). No warning is printed for
-a list of addresses only, for a list with an explicit \fBtransfer\-acl\-match\fR
-/ \fBupdate\-acl\-match\fR, or for a zone whose ACL comes from \fBoptions\fR or
-\fBview\fR (those statements did nothing before).
+all;\fR to keep the old meaning, or \fBany\fR to say it on purpose. The list is
+evaluated for this: one that lets no address in without a key, such as \fB{ !{
+!192.0.2.0/24; any; }; key "k"; }\fR (the address \fBand\fR the key) or \fB{
+!192.0.2.9; key "k"; }\fR, gives no warning. For \fBallow\-update\fR with keys
+and negated entries, the order now decides, so a negated entry before a key
+refuses that key's requests (stricter; \fBupdate\-acl\-match any;\fR keeps the
+old meaning). No warning is printed for a list of addresses only, for a list
+with an explicit \fBtransfer\-acl\-match\fR / \fBupdate\-acl\-match\fR, or for a
+zone whose ACL comes from \fBoptions\fR or \fBview\fR (those statements did
+nothing before).
 .IP \(bu 2
 \fBserver <prefix> { ... }\fR and \fBkey { }\fR in \fBview { }\fR (BIND 9.20;
 karidns(8) "\fBserver\fR" and "\fBkey\fR"). Errors with file and line: an
@@ -253,7 +256,7 @@ checked (an unsupported \fBdeny\fR, \fBlocal\fR, a count such as \fBA(3)\fR, and
 \fBallow\-update\fR in the same zone are errors; an unsupported \fBgrant\fR is
 dropped with a warning). What is accepted without effect gives a warning
 (\fBcheck\-sibling\fR, \fBcheck\-spf\fR, \fBtcp\-keepalive\-timeout\fR,
-\fBfstrm\-set\-*\fR, \fBdefault\-primaries\fR).
+\fBdefault\-primaries\fR); \fBfstrm\-set\-*\fR gives none.
 .IP \(bu 2
 \fBcontrol\-channel { keys { } }\fR (karidns(8) "Restricted control keys"): an
 \fBallow\-group\fR that names no group (or a bad gid) is an error with file and

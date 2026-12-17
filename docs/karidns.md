@@ -385,8 +385,7 @@ In the settings text of a database zone `tsig-key` is the name of the setting an
 
 > [!WARNING]
 > When `tsig-key` is taken out and the addresses stay in `allow-transfer { 192.0.2.0/24; };`, these addresses transfer the zone
-> **without a key**. Write the last row of the list instead. (`karicheck conf` warns about every list with
-> addresses and a key, this one too; here the address alone does not let a client in.)
+> **without a key**. Write the last row of the list instead.
 
 
 ### Listening addresses: `listen-on`, `listen-on-v6`, `blackhole`
@@ -453,14 +452,15 @@ Every value is an integer from 0 to 2147483647 (`window` from 1, the prefix leng
 | `all-per-second <n>;` | `0` | Limit for all responses to one client prefix, whatever the name. When both limits apply, this one decides. |
 | `ipv4-prefix-length <n>;` | `24` | 0–32. IPv4 clients in the same prefix share their budgets. |
 | `ipv6-prefix-length <n>;` | `56` | 0–128. IPv6 clients in the same prefix share their budgets. |
-| `qps-scale`, `min-table-size`, `max-table-size` | — | Accepted for BIND compatibility; no effect (warning). |
+| `qps-scale` | — | Accepted for BIND compatibility; no effect: the limits are not scaled (warning). |
+| `min-table-size`, `max-table-size` | — | Accepted for BIND compatibility; no effect (a line at `debug 1`). |
 | `window <seconds>;` | `15` | Accounting window (maximum 3600). As in BIND 9: the budget of a key starts at its per-second rate and never holds more than one second of responses; every response is counted, also a limited one, so the balance goes down to -window × rate and a client that keeps sending stays limited until it has been quiet for up to the window; a key unused for longer than the window starts again at the rate. |
 | `slip <n>;` | `2` | Every *n*-th limited UDP response is sent truncated (TC=1) instead of being dropped; `0` drops all. |
 | `log-only yes\|no;` | `no` | Only log what would be limited; nothing is dropped, and the dropped / slipped counters do not count it. |
 | `early-drop yes\|no;` | `no` | For `type program` zones: drop UDP queries before they are passed to the program when the client's budget for a positive answer to this QNAME/QTYPE (or its `all-per-second` budget) is already exhausted. |
 | `exempt-clients { <address match list>; ... };` | none | Clients that are never limited: an address match list as in BIND 9.20 (addresses, prefixes, `acl` names, `!`, nested lists, `any`, `none`, `localhost`, `localnets`; the first element that matches decides, see [Address match lists](#address-match-lists-acls)). Only the address of the client is compared: a `key` element is accepted (the key must be defined) and never matches, as in BIND. |
 
-Negative or non-numeric values, and unknown keys, are configuration errors (see above); only `qps-scale`, `min-table-size` and `max-table-size` are accepted with a warning.
+Negative or non-numeric values, and unknown keys, are configuration errors (see above); only `qps-scale` (with a warning), `min-table-size` and `max-table-size` are accepted without an effect.
 
 ### `alerts { ... }` (in `options` or `zone`; KariDNS only, 0.6.1)
 
@@ -516,7 +516,7 @@ If the limit is removed from the configuration, or the zone leaves it, while an 
 | `dnstap-output unix "<path>";` | required with `dnstap` | UNIX socket of the Frame Streams collector (e.g. `fstrm_capture`). The first connection is made at startup. When the collector goes away (or was not running at startup), the server reconnects through the connect broker, first after 1 s and then with the interval doubling up to 60 s; events produced while disconnected are dropped. The reconnection runs as the `user` karidns runs as, so that user must be allowed to connect to the socket. `file` is an error. |
 | `dnstap-identity ( "<text>" \| none \| hostname );` | none (BIND: the host name) | dnstap `identity` field. |
 | `dnstap-version ( "<text>" \| none );` | none (BIND: its version) | dnstap `version` field. |
-| `fstrm-set-*` | — | Read; no effect (a warning). |
+| `fstrm-set-*` | — | Read; no effect (a line at `debug 1`). |
 
 A `dnstap` block without `dnstap-output` is a configuration error, and so are an unknown word in the block and a second block. The message types are taken over on reload; a changed socket path needs a restart. Each worker's queue holds 4096 messages, and the start goes on when the collector cannot be reached; both can only be changed in KariDNS's own form of the block (`queue-size`, `require-connect`), which has no counterpart in BIND: see [Earlier spellings](#earlier-spellings).
 
@@ -705,7 +705,7 @@ logging {
 - `size` without `versions` (BIND `ISC_LOG_ROLLNEVER`): when the next line does not fit, **no more lines are written to the file** until it is removed or shorter than `size`; the file is looked at again about once a second. (Earlier KariDNS versions truncated the file; write `versions 0` for that. A warning is given when the configuration is read.) `size` unlimited / absent: the file grows.
 - A file never exceeds `size` (BIND lets the last line pass it).
 - **Messages about the configuration.** What the server finds while it reads the configuration (category `config`) is kept until the file is read and then written once, by the `logging` statement of that same file (or the built-in channels); a reload does the same. When the configuration is refused at a start, its messages go to syslog and standard error. While the server starts, an error (severity `error` or above) goes to syslog and standard error also when the `logging` statement sends its category elsewhere, so the reason of a refused start is always on the terminal. A refused reload is logged by the channels in use, which stay in force. At most 10000 messages are kept (debug lines are counted apart): a line says how many more there were, and an error is never dropped.
-- **What an ordinary configuration does not need to say is at `debug 1`**: BIND options whose missing effect changes neither the answers nor who may do what, because only a resolver uses them or because they tune how BIND works (`recursion no`, `allow-recursion`, `allow-query-cache`, `dnssec-validation`, `empty-zones-enable`, `max-cache-size`, `forwarders` in `options`, `managed-keys-directory`, `session-keyfile`, `dump-file`, `statistics-file`, `zone-statistics`, `tcp-clients`, `transfer-format`, `max-journal-size`, `interface-interval`, `parental-agents`, ...), `type hint` zones, a secondary zone that takes the settings of its primary over an unsigned transfer, a primary that has no Extended AXFR version 3, a socket buffer smaller than asked for, the record size advice for ZFS. `karicheck` does not print them. `recursion yes`, options whose missing effect an operator can notice (`dnssec-policy`, `inline-signing`, `response-policy`, `rrset-order`, `allow-new-zones`, ...) and options that BIND 9.20 itself warns about or refuses are warnings. To see the debug lines of the configuration:
+- **What an ordinary configuration does not need to say is at `debug 1`**: BIND options whose missing effect changes neither the answers nor who may do what, because only a resolver uses them or because they tune how BIND works (`recursion no`, `allow-recursion`, `allow-query-cache`, `dnssec-validation`, `empty-zones-enable`, `max-cache-size`, `forwarders` in `options`, `managed-keys-directory`, `session-keyfile`, `dump-file`, `statistics-file`, `zone-statistics`, `tcp-clients`, `transfer-format`, `max-journal-size`, `interface-interval`, `parental-agents`, `fstrm-set-*`, `min-table-size` and `max-table-size` of `rate-limit`, ...), `type hint` zones, a secondary zone that takes the settings of its primary over an unsigned transfer, a primary that has no Extended AXFR version 3, a socket buffer smaller than asked for, the record size advice for ZFS. `karicheck` does not print them. `recursion yes`, options whose missing effect an operator can notice (`dnssec-policy`, `inline-signing`, `response-policy`, `rrset-order`, `allow-new-zones`, ...) and options that BIND 9.20 itself warns about or refuses are warnings. To see the debug lines of the configuration:
 
 ```text
 logging {

@@ -101,6 +101,7 @@ static void expect_reject(const char *label, const char *txt) {
 }
 static void expect_debug(const char *label, const char *txt, const char *want);
 static void expect_silent(const char *label, const char *txt, server_config_t *cfg);
+static bool ok_with(const char *label, const char *txt, const char *want, server_config_t *cfg);
 
 static void expect_an_error(const char *label, const char *txt, const char *want); /* defined below, with parse_capture() */
 static const zone_config_t *zone_in_view(const server_config_t *cfg, const char *view, const char *domain); /* defined below */
@@ -1320,6 +1321,11 @@ static void test_zone_rate_limit(void) {
         CHECK(cfg.rrl.ipv6_prefix_length == 64 && cfg.rrl.ipv6_prefix_length_set);
         free_server_config_fields(&cfg);
     }
+    /* the table sizes are named at debug 1 only (0.7.1), qps-scale would change the limits: a warning */
+    expect_debug("rate-limit table sizes", "options { rate-limit { responses-per-second 8;\n min-table-size 500; max-table-size 20000; }; };",
+                 "line 2: rate-limit: 'min-table-size' has no effect|rate-limit: 'max-table-size' has no effect");
+    if (ok_with("rate-limit qps-scale", "options { rate-limit { responses-per-second 8; qps-scale 250; }; };", "'qps-scale' is accepted for BIND compatibility but has no effect", &cfg))
+        free_server_config_fields(&cfg);
     if (parse_ok("options { rate-limit { responses-per-second 8; referrals-per-second 3; ipv4-prefix-length 0; "
                  "ipv6-prefix-length 128; }; };", &cfg)) {
         CHECK(cfg.rrl.referrals_per_second == 3 && cfg.rrl.referrals_per_second_set);
@@ -4963,9 +4969,8 @@ static void test_bind_option_values_dnstap(void) {
         CHECK_STR(cfg.dnstap.version, "none");
         free_server_config_fields(&cfg);
     }
-    if (ok_with("fstrm", "options { fstrm-set-buffer-hint 8192; fstrm-set-flush-timeout 1; fstrm-set-input-queue-size 512; fstrm-set-output-notify-threshold 32;\n"
-                "  fstrm-set-output-queue-model mpsc; fstrm-set-output-queue-size 1024; fstrm-set-reopen-interval 5s; };", "fstrm-set-buffer-hint: accepted, no effect|fstrm-set-reopen-interval: accepted", &cfg))
-        free_server_config_fields(&cfg);
+    expect_debug("fstrm", "options { fstrm-set-buffer-hint 8192; fstrm-set-flush-timeout 1; fstrm-set-input-queue-size 512; fstrm-set-output-notify-threshold 32;\n"
+                "  fstrm-set-output-queue-model mpsc; fstrm-set-output-queue-size 1024; fstrm-set-reopen-interval 5s; };", "line 1: options fstrm-set-buffer-hint: no effect in KariDNS|line 2: options fstrm-set-reopen-interval: no effect");
     /* the KariDNS grammar keeps working, and its values agree with the BIND ones or the file is refused */
     if (ok_with("kariDNS form", "options { dnstap { socket \"/k\"; identity \"i\"; version \"v\"; queue-size 100; auth-query yes; auth-response no; }; };", "", &cfg)) {
         CHECK(!cfg.dnstap.bind_form && cfg.dnstap.log_auth_query && !cfg.dnstap.log_auth_response && cfg.dnstap.queue_size == 100);
