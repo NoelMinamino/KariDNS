@@ -12,13 +12,15 @@ Differences from 0.7.0. An ordinary configuration starts without a warning, as w
 
 - A message about the configuration is written once, by the `logging` statement of that configuration (0.7.0: up to twice on the terminal and
   in syslog, before `logging` was read). The reason of a refused start is always on the terminal and in syslog.
-- `debug 1` instead of a warning, and nothing in `karicheck`: a secondary without TSIG that takes its primary's settings; BIND options that only a
-  resolver uses (`recursion no`, `dnssec-validation`, `empty-zones-enable`, `max-cache-size`, `dump-file`, ...); `type hint` zones.
+- `debug 1` instead of a warning, and nothing in `karicheck`: a secondary without TSIG that takes its primary's settings; `type hint` zones; BIND options
+  whose missing effect changes neither the answers nor who may do what (`recursion no`, `dnssec-validation`, `tcp-clients`, `zone-statistics`, ...).
 - `debug 1` as well: a primary without Extended AXFR version 3, a socket buffer smaller than asked for, the ZFS record size advice.
 - `[Zone] Reload successful` and `[AXFR] Successfully transferred zone` are `info` (were `notice`).
 - A primary that is down is an `info` line with its port when another primary serves the zone; one `error` names all primaries when every one failed.
 - `karidns.conf.sample` passes `karicheck` without a message: the blocks with a placeholder secret and the buffer sizes are comments.
 - `view { match-destinations { ... }; }` works as in BIND 9.20 (0.7.0 ignored it with a warning, so the view matched more requests than written).
+- `rate-limit { exempt-clients { ... }; }` takes an address match list as in BIND 9.20: `acl` names, `!`, nested lists, `localhost`, `localnets`.
+- The manuals and `karidns.conf.sample` use BIND's names only. The twelve earlier names of KariDNS stay accepted (docs/karidns.md, "Earlier spellings").
 
 ## 0.7.0
 

@@ -44,7 +44,7 @@ also reads the queries of a worker that is behind (work stealing): the kernel
 gives each client flow to one worker's socket by a hash, so a few busy clients
 can fill one socket while other workers wait; a worker that read a second full
 batch (16 queries) in one go, or that stops reading its socket because its
-replies wait for its router (the reply admission, see \fBudp\-sndbuf\-size\fR),
+replies wait for its router (the reply admission, see \fBudp\-send\-buffer\fR),
 is marked busy for that address until a read comes back short, and a worker that
 read less than a batch (16) of its own in a turn reads one batch at a time from
 its socket, with the receive-only descriptor it already has (nothing is handed
@@ -461,10 +461,10 @@ logging {
     channel queries_log { file "/home/dns/log/queries.log" versions 3 size 10M; };
     category queries { queries_log; };
 };
+key "karictl" { algorithm hmac\-sha256; secret "..."; };
 control\-channel {
     socket "/home/dns/run/control.sock";
-    algorithm "hmac\-sha256";
-    secret "...";
+    keys { "karictl"; };
 };
 .fi
 .RE
@@ -1213,8 +1213,8 @@ primaries" under the PostgreSQL driver, and \fBkaricheck conf\fR, which warns
 about \fBserver\-id\fR together with \fBalias\-resolver\fR.
 .RE
 .SH ZONE FILE FORMAT
-The default \fBfile\-format\fR is the master file format of RFC 1035 \[u00A7]5
-as BIND reads it.
+The default format is the master file format of RFC 1035 \[u00A7]5 as BIND reads
+it.
 .IP \(bu 2
 \fBRecords\fR: \fB<owner> [<TTL>] [<class>] <type> <RDATA>\fR; TTL and class may
 appear in either order, each once. PowerDNS's \fBALIAS <target>\fR and \fBLUA
@@ -1561,7 +1561,7 @@ BIND-style zone files.
 zone "example.com." {
     type master;
     file "/usr/local/etc/karidns/data/example.com.tinydns";
-    file\-format tinydns;   # omit for the default "bind" format
+    file\-format tinydns;   # omit for a master file
 };
 .fi
 .RE

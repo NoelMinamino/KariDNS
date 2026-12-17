@@ -183,11 +183,9 @@ A change to a signed zone (by the WebAdmin, a script, `karidns-zone import`) put
 ```text
 # karidns.conf
 key "signer" { algorithm hmac-sha256; secret "c2lnbmVyLXNlY3JldC0wMTIzNDU2Nzg5YWJjZGVmMDEyMw=="; };   # a secret of your own
-options {
-    control-channel {
-        socket "/var/run/karidns/karidns.sock";
-        keys { "signer" read-only yes allow-commands { reload-zone; }; };
-    };
+control-channel {
+    socket "/var/run/karidns/karidns.sock";
+    keys { "signer" read-only yes allow-commands { reload-zone; }; };
 };
 ```
 

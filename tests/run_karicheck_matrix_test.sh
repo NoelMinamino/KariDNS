@@ -322,10 +322,16 @@ out=$("$KC" conf karidns.conf.sample 2>&1); rc=$?
 check "conf:sample" 0 "is valid" "$out" "$rc"
 [ -z "$("$KC" conf karidns.conf.sample 2>&1 >/dev/null)" ] && rc=0 || rc=1
 check "conf:sample-silent" 0 "" "" "$rc"
-# the control-channel block without its comment signs: the placeholder is an error; the key block: a key nobody uses only warns
-perl -ne '$in = 1 if m{^// control-channel \{}; s{^// ?}{} if $in; print; $in = 0 if /^\};/' karidns.conf.sample > "$TMP/sample_ctl.conf"
+# the control-channel block and its key without their comment signs: the placeholder is an error; the key block: a key nobody uses only warns
+perl -ne '$in = 1 if $n < 2 && m{^// (key "karictl"|control-channel) \{}; s{^// ?}{} if $in; print; if ($in && /^\};/) { $in = 0; $n++ }' karidns.conf.sample > "$TMP/sample_ctl.conf"
 out=$("$KC" conf "$TMP/sample_ctl.conf" 2>&1); rc=$?
-check "conf:sample-placeholder" 1 "control-channel: secret is still the sample placeholder" "$out" "$rc"
+check "conf:sample-placeholder" 1 "key 'karictl': the secret is still the sample placeholder" "$out" "$rc"
+perl -pe 's/UkVQTEFDRS1NRTpvcGVuc3NsLXJhbmQtYmFzZTY0LTMy/c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0/' "$TMP/sample_ctl.conf" > "$TMP/sample_real.conf"
+out=$("$KC" conf "$TMP/sample_real.conf" 2>&1); rc=$?
+check "conf:sample-control-channel" 0 "is valid" "$out" "$rc"
+printf 'control-channel { algorithm hmac-sha256; secret "UkVQTEFDRS1NRTpvcGVuc3NsLXJhbmQtYmFzZTY0LTMy"; };\n' > "$TMP/ctl_secret.conf"
+out=$("$KC" conf "$TMP/ctl_secret.conf" 2>&1); rc=$?
+check "conf:control-channel-placeholder" 1 "control-channel: secret is still the sample placeholder" "$out" "$rc"
 perl -ne '$in = 1 if m{^// key "tsig-key-example" \{}; s{^// ?}{} if $in; print; $in = 0 if /^\};/' karidns.conf.sample > "$TMP/sample_key.conf"
 out=$("$KC" conf "$TMP/sample_key.conf" 2>&1); rc=$?
 check "conf:sample-unused-key-warning" 0 "key 'tsig-key-example': secret is still the sample placeholder" "$out" "$rc"

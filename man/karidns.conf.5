@@ -16,12 +16,13 @@ reference of every statement follows in CONFIGURATION REFERENCE.
 .nf
 options {
     port 53;
-    bind\-address { 0.0.0.0; ::; };
+    listen\-on { any; };
+    listen\-on\-v6 { any; };
     user "named";
     group "named";
     pid\-file "/var/run/karidns/karidns.pid"; // "none" to disable
-    udp\-recvbuf\-size 4M;
-    udp\-sndbuf\-size 4M;
+    udp\-receive\-buffer 4M;
+    udp\-send\-buffer 4M;
 \&
     rate\-limit {
         responses\-per\-second 50;
@@ -44,10 +45,14 @@ logging {
     category queries { queries_log; };
 };
 \&
-control\-channel {
-    socket "/var/run/karidns/control.sock";
+key "karictl" {
     algorithm "hmac\-sha256";
     secret "UkVQTEFDRS1NRTpvcGVuc3NsLXJhbmQtYmFzZTY0LTMy"; // placeholder: replace with `openssl rand \-base64 32`
+};
+\&
+control\-channel {
+    socket "/var/run/karidns/control.sock";
+    keys { "karictl"; };
 };
 \&
 key "transfer\-key" {
@@ -58,10 +63,9 @@ key "transfer\-key" {
 zone "example.com" {
     type master;
     file "/usr/local/etc/namedb/master/example.com.zone";
-    file\-format bind;   # "bind" (default) or "tinydns"; see TINYDNS ZONE FORMAT below
     allow\-transfer { 192.168.1.100; };
     also\-notify { 192.168.1.100 port 53; };
-    notify\-source "192.168.1.1";
+    notify\-source 192.168.1.1;
 };
 .fi
 .RE
@@ -92,37 +96,38 @@ error (reload and startup fail, \fBkaricheck conf\fR shows it): it used to be
 skipped silently, so a typo such as \fBalow\-transfer\fR left a zone open or
 closed. Options that BIND 9 documents for those statements but KariDNS does not
 implement (\fBinline\-signing\fR, \fBdnssec\-policy\fR, \fBauto\-dnssec\fR,
-\fBkey\-directory\fR, \fBmax\-journal\-size\fR, \fBzone\-statistics\fR, ...) are
-skipped with a warning; those that only a resolver uses (\fBrecursion no\fR,
-\fBdnssec\-validation\fR, ...) are named at \fBdebug 1\fR only (see
+\fBkey\-directory\fR, \fBixfr\-from\-differences\fR, ...) are skipped with a
+warning; those whose missing effect changes neither the answers nor who may do
+what (\fBrecursion no\fR, \fBdnssec\-validation\fR, \fBmax\-journal\-size\fR,
+\fBzone\-statistics\fR, ...) are named at \fBdebug 1\fR only (see
 \fBlogging\fR). An unknown key in \fBcontrol\-channel { }\fR is a configuration
 error as well. So is an unknown statement in \fBoptions { }\fR and in \fBkey {
 }\fR, with the file and line (\fB[ERROR] karidns.conf:12: options: unknown
-option 'bind\-adress' ...\fR): a misspelt \fBbind\-address\fR, \fBuser\fR,
+option 'lisen\-on' ...\fR): a misspelt \fBlisten\-on\fR, \fBuser\fR,
 \fBpid\-file\fR, \fBsecret\fR or \fBalgorithm\fR used to have no effect. The
 options that BIND 9.18 or 9.20 documents for \fBoptions { }\fR but KariDNS does
-not implement (\fBdnssec\-policy\fR, \fBforwarders\fR, ...; the list is the
-union of the two ARMs plus the options of older BIND versions) are skipped with
-a warning (\fB[WARNING] karidns.conf:3: options: 'dnssec\-policy' is a BIND
-option that KariDNS does not implement; it is ignored\fR). \fBkey { }\fR takes
-\fBalgorithm\fR and \fBsecret\fR, each once, and both are required (BIND does
-too): a key that lacks one, or has any other statement, is an error. Unknown
-statements in \fBlogging\fR are still skipped without a message. An unknown
-top-level statement (BIND refuses it; a BIND statement that KariDNS does not
-implement is skipped) is skipped up to its \fB;\fR or closing \fB}\fR with a
-warning that names it and the line (\fB[WARNING] karidns.conf:7: configuration:
-unknown statement 'zonee' is skipped ...\fR), so a misspelt \fBzone\fR does not
-go unnoticed. The lexer refuses what it used to cope with silently: a \fB/*
-comment\fR that is never closed (it swallowed the rest of the file), a quoted
-string that is never closed, and a token longer than 4096 bytes (it was cut and
-used with a warning) are syntax errors, and so is an \fBinclude\fR path that is
-longer than \fBPATH_MAX\fR (a cut path opened another file). An address-list
-element with host bits below its prefix length (\fB10.0.0.1/8\fR) is accepted,
-as in BIND (the network is matched), with a warning that names the file and line
-(\fBkaricheck conf\fR shows it too). Out of memory while the configuration is
-read ends the process (\fBexit(1)\fR), at start-up and on a reload alike: the
-parser has no way back from a failed allocation, and a half-read configuration
-is never applied.
+not implement (\fBdnssec\-policy\fR, \fBresponse\-policy\fR, ...; the list is
+the union of the two ARMs plus the options of older BIND versions) are skipped
+with a warning (\fB[WARNING] karidns.conf:3: options: 'dnssec\-policy' is a BIND
+option that KariDNS does not implement; it is ignored\fR), or at \fBdebug 1\fR
+as above. \fBkey { }\fR takes \fBalgorithm\fR and \fBsecret\fR, each once, and
+both are required (BIND does too): a key that lacks one, or has any other
+statement, is an error. An unknown statement in \fBlogging\fR is an error as
+well. An unknown top-level statement (BIND refuses it; a BIND statement that
+KariDNS does not implement is skipped) is skipped up to its \fB;\fR or closing
+\fB}\fR with a warning that names it and the line (\fB[WARNING] karidns.conf:7:
+configuration: unknown statement 'zonee' is skipped ...\fR), so a misspelt
+\fBzone\fR does not go unnoticed. The lexer refuses what it used to cope with
+silently: a \fB/* comment\fR that is never closed (it swallowed the rest of the
+file), a quoted string that is never closed, and a token longer than 4096 bytes
+(it was cut and used with a warning) are syntax errors, and so is an
+\fBinclude\fR path that is longer than \fBPATH_MAX\fR (a cut path opened another
+file). An address-list element with host bits below its prefix length
+(\fB10.0.0.1/8\fR) is accepted, as in BIND (the network is matched), with a
+warning that names the file and line (\fBkaricheck conf\fR shows it too). Out of
+memory while the configuration is read ends the process (\fBexit(1)\fR), at
+start-up and on a reload alike: the parser has no way back from a failed
+allocation, and a half-read configuration is never applied.
 .IP \(bu 2
 Zone names are normalized to their fully qualified form (a trailing \fB.\fR is
 added), so \fB"example.com"\fR and \fB"example.com."\fR are the same zone. A
@@ -167,16 +172,12 @@ was loaded at start-up (those trees are reached through the directory file
 descriptors opened then, with \fBopenat()\fR) (the zone answers SERVFAIL and
 \fBkarictl reload\fR / \fBreconfig\fR report it) until the next restart.
 .IP \(bu 2
-Unknown top-level blocks are skipped silently (up to the next \fB;\fR at the
-same block level), so a misspelled statement name has no effect; \fBoptions\fR,
-\fBkey\fR, \fBzone\fR, \fBview\fR, \fBcontrol\-channel\fR, \fBlogging\fR and
-\fBcontrols\fR are strict, see above. Use \fBkaricheck conf\fR to validate a
-configuration.
+Use \fBkaricheck conf\fR to validate a configuration.
 .IP \(bu 2
-Settings that are fixed when the server starts (\fBport\fR, \fBbind\-address\fR,
-\fBlisten\-on\fR, \fBlisten\-on\-v6\fR, \fBuser\fR, \fBgroup\fR,
-\fBpid\-file\fR, \fBudp\-recvbuf\-size\fR, \fBudp\-sndbuf\-size\fR,
-\fBtcp\-window\fR, \fBrouter\-threads\fR, \fBworker\-threads\fR,
+Settings that are fixed when the server starts (\fBport\fR, \fBlisten\-on\fR,
+\fBlisten\-on\-v6\fR, \fBuser\fR, \fBgroup\fR, \fBpid\-file\fR,
+\fBudp\-receive\-buffer\fR, \fBudp\-send\-buffer\fR, \fBtcp\-receive\-buffer\fR,
+\fBtcp\-send\-buffer\fR, \fBrouter\-threads\fR, \fBworker\-threads\fR,
 \fBudp\-receive\fR, the \fBcontrol\-channel\fR socket path, \fBdnstap\fR, a log
 file in a directory that was not open at start-up (see \fBlogging\fR), and the
 interface snapshot that \fBlocalhost\fR / \fBlocalnets\fR in address match lists
@@ -204,7 +205,8 @@ A zone. Top-level zones and \fBview\fR blocks cannot be mixed in one
 configuration.
 T}
 \&\fBview "<name>" { ... };\fR	T{
-A view containing \fBmatch\-clients\fR and \fBzone\fR blocks.
+A view containing \fBmatch\-clients\fR, \fBmatch\-destinations\fR and \fBzone\fR
+blocks.
 T}
 \&\fBkey "<name>" { ... };\fR	T{
 A TSIG key, visible in every view (a \fBkey\fR inside a \fBview\fR is visible in
@@ -232,9 +234,6 @@ BIND's rndc channel: read, checked and ignored (see \fBcontrols\fR).
 T}
 \&\fBstatistics\-channels { ... };\fR	T{
 BIND's HTTP statistics server: not implemented, skipped with a warning.
-T}
-\&\fBdnstap { ... };\fR	T{
-dnstap output (same block as inside \fBoptions\fR).
 T}
 \&\fBacl "<name>" { ... };\fR	T{
 A named address match list (see Address match lists).
@@ -288,23 +287,18 @@ warning, \fBkarictl\fR answers \fBOK (restart needed for: directory)\fR, and
 relative paths keep resolving against the old one until the next
 restart. \fBkaricheck conf\fR checks that it exists and is a directory.
 .TP 8
-\fBbind\-address { <addr>; ... };\fR or \fBbind\-address <addr>;\fR
-\fIDefault:\fR all addresses (\fB0.0.0.0\fR and \fB::\fR)
-.br
-\fIDescription:\fR KariDNS's own statement: addresses to listen on (IPv4 and
-IPv6), each at \fBport\fR. An element that is not an IPv4 or IPv6 address is a
-configuration error with the file and line. Combined with \fBlisten\-on\fR /
-\fBlisten\-on\-v6\fR: the union (see "Listening addresses").
-.TP 8
 \fBlisten\-on [ port <n> ] { <address match list>; ... };\fR and \fBlisten\-on\-v6 [ port <n> ] { ... };\fR
 \fIDefault:\fR \fB0.0.0.0\fR and \fB::\fR
 .br
 \fIDescription:\fR BIND 9.20 syntax, may be written several times: the IPv4 /
 IPv6 addresses of this host that the list allows, at the port of the
-statement. See "Listening addresses". \fBtls\fR, \fBhttp\fR and \fBproxy\fR are
-configuration errors (this server has no DNS-over-TLS, DNS-over-HTTPS or PROXYv2
-listener). DNS over TLS (DoT, RFC 7858) and zone transfers over TLS (XoT, RFC
-9103) are not supported in 0.7; they are planned for 0.8.
+statement. A family without a statement listens on all its addresses, as in
+BIND: write \fBlisten\-on\-v6 { none; };\fR to stay off IPv6. Only addresses the
+host has at start are listened on. See "Listening addresses". \fBtls\fR,
+\fBhttp\fR and \fBproxy\fR are configuration errors (this server has no
+DNS-over-TLS, DNS-over-HTTPS or PROXYv2 listener). DNS over TLS (DoT, RFC 7858)
+and zone transfers over TLS (XoT, RFC 9103) are not supported in 0.7; they are
+planned for 0.8.
 .TP 8
 \fBblackhole { <address match list>; ... };\fR
 \fIDefault:\fR none
@@ -342,84 +336,80 @@ once absolute is a start-up error, never a truncated path. BIND's \fBnamed\fR
 writes a relative pid file relative to its working directory,
 i.e. \fBdirectory\fR.
 .TP 8
-\fBudp\-recvbuf\-size <size>;\fR
+\fBudp\-receive\-buffer <size>;\fR
 \fIDefault:\fR \fB4M\fR
 .br
 \fIDescription:\fR \fBSO_RCVBUF\fR of the UDP sockets. Accepts a
 \fBK\fR/\fBM\fR/\fBG\fR suffix, up to 2147483647 octets; \fB0\fR keeps the
-default and a non-zero value is held to at least 4096 (as BIND does for
-\fBudp\-receive\-buffer\fR). A value that is not a size (\fBjunk\fR, \fB\-8k\fR,
-\fB4G\fR) is a configuration error with the file and line. The same size is
-asked for the queues between the Frontend routers and the Backend workers (one
-\fBAF_UNIX\fR datagram socket pair for each router and worker). \fBThe kernel
-refuses a request above its limit instead of clipping it\fR: the limit is
+default (in BIND it is the system's) and a non-zero value is held to at least
+4096, as in BIND. A value that is not a size (\fBjunk\fR, \fB\-8k\fR, \fB4G\fR)
+is a configuration error with the file and line. The same size is asked for the
+queues between the Frontend routers and the Backend workers (one \fBAF_UNIX\fR
+datagram socket pair for each router and worker). \fBThe kernel refuses a
+request above its limit instead of clipping it\fR: the limit is
 \fBkern.ipc.maxsockbuf * MCLBYTES / (MSIZE + MCLBYTES)\fR, about 8/9 of
 \fBkern.ipc.maxsockbuf\fR, which is 2 MiB on a stock FreeBSD, so the \fB4M\fR
 default is refused there. The server then asks for the most the kernel takes
 (about 1.8 MB on a stock system; the socket never gets less than it had) and
 says so at start-up at \fBdebug 1\fR (categories \fBgeneral\fR and
 \fBnetwork\fR; not shown by default): \fB[IPC] ... asked N, got M (limited by
-kern.ipc.maxsockbuf=X; set it to Y to get N, or lower udp\-recvbuf\-size /
-udp\-sndbuf\-size)\fR and, for each UDP socket, \fB[Network] UDP SO_RCVBUF:
-asked N, got M (limited by kern.ipc.maxsockbuf=X; set it to Y to get
-N ...)\fR. To get the full size set the sysctl to Y (\fBsysctl
-kern.ipc.maxsockbuf=8388608\fR, and in \fB/etc/sysctl.conf\fR) or write a size
-that fits. \fBnet.local.dgram.maxdgram\fR limits one message (a reply above it
-is refused with \fBEMSGSIZE\fR). The sizes in force are in \fBkarictl
-ipcstats\fR (\fBipcbuf.*\fR). What is dropped between the routers and the
-workers is counted: \fBkarictl ipcstats\fR (\fBkarictl(8)\fR).
+kern.ipc.maxsockbuf=X; set it to Y to get N, ...)\fR and, for each UDP socket,
+\fB[Network] UDP SO_RCVBUF: asked N, got M (limited by kern.ipc.maxsockbuf=X;
+set it to Y to get N ...)\fR. To get the full size set the sysctl to Y
+(\fBsysctl kern.ipc.maxsockbuf=8388608\fR, and in \fB/etc/sysctl.conf\fR) or
+write a size that fits. \fBnet.local.dgram.maxdgram\fR limits one message (a
+reply above it is refused with \fBEMSGSIZE\fR). The sizes in force are in
+\fBkarictl ipcstats\fR (\fBipcbuf.*\fR). What is dropped between the routers and
+the workers is counted: \fBkarictl ipcstats\fR (\fBkarictl(8)\fR).
 .TP 8
-\fBudp\-sndbuf\-size <size>;\fR
+\fBudp\-send\-buffer <size>;\fR
 \fIDefault:\fR \fB4M\fR
 .br
 \fIDescription:\fR \fBSO_SNDBUF\fR of the UDP sockets and of the queues between
 the routers and the workers (same syntax, same limits and same message as
-\fBudp\-recvbuf\-size\fR). On FreeBSD 15 the queue of a connected \fBAF_UNIX\fR
-datagram socket is held to the sender's \fBSO_SNDBUF\fR (measured on 15.1; the
-receiver's \fBSO_RCVBUF\fR does not limit it), so this is the size of the queue
-of the replies of each worker to its router (and of the queries of a router to a
-worker). A worker whose queue is full waits for its router (pauses of 1 ms) for
-at most 50 ms per batch before it drops (\fBipc.worker.reply.retried\fR in
-\fBkarictl ipcstats\fR). Because a queue sized in octets can hold seconds of
-replies when the router is short of CPU (a small VM under host CPU steal), a
-worker also measures how long its oldest reply has waited for the router: from
-200 ms on it reads no new query until the router has caught up, and it stops at
-any age when the replies that wait, together with the answers it owes for its
-parked UDP queries (database zones out of memory, whose answers join the queue
-when their zones come), would take the router 200 ms or more at the rate it has
-been taking them (each reply carries a number, and the router hands back the
-last one it took; a rate not measured for 2 s is forgotten; the replies the
-number says still wait are counted as waiting even when they carry the same
-clock tick as the last reply taken, which matters on a VM whose clock ticks
-every 10 ms). The replies of program and forward zones (sent by the asynchronous
-threads on the same queue) have an account of their own: a program or forward
-query is dropped without an answer when the program and forward replies already
-waiting in that queue are 200 ms old, so that they cannot hold the other zones'
-answers behind them (see \fBforward\-timeout\fR). A socket it stopped reading is
-read without an answer when it reads again if it was not read empty for 500 ms
-or more (counted from the pause when the socket had been read empty just before
-it; after full batches it may hold queries of any age, so from the last empty
-read, but from at most 200 ms before the pause: a worker that reads at its
-capacity may not read its socket empty for long while the socket holds only a
-moment of queries) (a query that waits so long would be answered after the
-client's time-out; \fBipc.worker.admit.*\fR in \fBkarictl ipcstats\fR).
+\fBudp\-receive\-buffer\fR). On FreeBSD 15 the queue of a connected
+\fBAF_UNIX\fR datagram socket is held to the sender's \fBSO_SNDBUF\fR (measured
+on 15.1; the receiver's \fBSO_RCVBUF\fR does not limit it), so this is the size
+of the queue of the replies of each worker to its router (and of the queries of
+a router to a worker). A worker whose queue is full waits for its router (pauses
+of 1 ms) for at most 50 ms per batch before it drops
+(\fBipc.worker.reply.retried\fR in \fBkarictl ipcstats\fR). Because a queue
+sized in octets can hold seconds of replies when the router is short of CPU (a
+small VM under host CPU steal), a worker also measures how long its oldest reply
+has waited for the router: from 200 ms on it reads no new query until the router
+has caught up, and it stops at any age when the replies that wait, together with
+the answers it owes for its parked UDP queries (database zones out of memory,
+whose answers join the queue when their zones come), would take the router 200
+ms or more at the rate it has been taking them (each reply carries a number, and
+the router hands back the last one it took; a rate not measured for 2 s is
+forgotten; the replies the number says still wait are counted as waiting even
+when they carry the same clock tick as the last reply taken, which matters on a
+VM whose clock ticks every 10 ms). The replies of program and forward zones
+(sent by the asynchronous threads on the same queue) have an account of their
+own: a program or forward query is dropped without an answer when the program
+and forward replies already waiting in that queue are 200 ms old, so that they
+cannot hold the other zones' answers behind them (see \fBforward\-timeout\fR). A
+socket it stopped reading is read without an answer when it reads again if it
+was not read empty for 500 ms or more (counted from the pause when the socket
+had been read empty just before it; after full batches it may hold queries of
+any age, so from the last empty read, but from at most 200 ms before the pause:
+a worker that reads at its capacity may not read its socket empty for long while
+the socket holds only a moment of queries) (a query that waits so long would be
+answered after the client's time-out; \fBipc.worker.admit.*\fR in \fBkarictl
+ipcstats\fR).
 .TP 8
 \fBtcp\-mss <n>;\fR
 \fIDefault:\fR not set (OS default)
 .br
 \fIDescription:\fR 536\[u2013]65495. See TRANSPORT TUNING.
 .TP 8
-\fBtcp\-window <size>;\fR
+\fBtcp\-receive\-buffer <size>;\fR \fBtcp\-send\-buffer <size>;\fR
 \fIDefault:\fR not set (OS default)
 .br
-\fIDescription:\fR 4K\[u2013]64M, \fBK\fR/\fBM\fR suffix allowed. See TRANSPORT
+\fIDescription:\fR \fBSO_RCVBUF\fR and \fBSO_SNDBUF\fR of the TCP listeners,
+each on its own; \fBK\fR/\fBM\fR/\fBG\fR suffix allowed, a non-zero value below
+4096 is raised to 4096 (as BIND), \fB0\fR is the OS default. See TRANSPORT
 TUNING.
-.TP 8
-\fBudp\-bufsize <n>;\fR
-\fIDefault:\fR \fB1232\fR
-.br
-\fIDescription:\fR 512\[u2013]4096. Maximum UDP response size and the payload
-size advertised in the response OPT. See TRANSPORT TUNING.
 .TP 8
 \fBtcp\-connection\-reuse yes|no;\fR
 \fIDefault:\fR \fBno\fR
@@ -500,7 +490,8 @@ BIND 9.20.31 answers (RFC 8482 \[u00A7]4.1): the first one in the zone, with its
 covering RRSIGs when DO=1, whatever DO or signing. \fBno\fR: every RRset at the
 name. The same rules apply to an answer from a wildcard (the query name as
 owner). Another value is a configuration error with the file and line. Options
-only. BIND takes a boolean and answers \fByes\fR like \fBrrset\fR.
+only. BIND 9.20 takes a boolean, its default is \fBno\fR, and it answers
+\fByes\fR like \fBrrset\fR.
 .TP 8
 \fBanswer\-rrsig\-queries yes|no;\fR
 \fIDefault:\fR \fBno\fR
@@ -733,13 +724,6 @@ written and different is an error). A directory that cannot be used is an ERROR
 and a start without the store (only with a database block is it a refused
 start). See "Secondary zones: the copies in the zone store".
 .TP 8
-\fBnsid "<string>";\fR
-\fIDefault:\fR not set
-.br
-\fIDescription:\fR NSID (RFC 5001) value returned to queries that request it, at
-most 128 octets (a longer one is a configuration error: it would not fit a
-512-octet response). \fBserver\-id\fR (below) sets the same value.
-.TP 8
 \fBversion ( "<text>" | none );\fR \fBhostname ( "<text>" | none );\fR \fBserver\-id ( "<text>" | none | hostname );\fR
 \fIDefault:\fR the KariDNS version, the host name, none
 .br
@@ -747,8 +731,9 @@ most 128 octets (a longer one is a configuration error: it would not fit a
 \fBid.server\fR TXT queries in class CH (RFC 4892), as BIND's built-in CHAOS
 zones give them. \fBnone\fR leaves the name without a TXT record (NOERROR with
 no answer, the SOA in the authority section); a quoted \fB"none"\fR is the text
-none. \fBserver\-id\fR is also the NSID of EDNS queries, so an \fBnsid\fR with
-another value is an error. See "BIND option values".
+none. \fBserver\-id\fR is also the NSID (RFC 5001) of EDNS queries that ask for
+it: at most 128 octets (a longer one is a configuration error: it would not fit
+a 512-octet response). See "BIND option values".
 .TP 8
 \fBrequire\-server\-cookie yes|no;\fR
 \fIDefault:\fR \fBno\fR
@@ -767,11 +752,11 @@ view.
 \fBmax\-udp\-size <n>;\fR \fBedns\-udp\-size <n>;\fR
 \fIDefault:\fR \fB1232\fR
 .br
-\fIDescription:\fR \fBmax\-udp\-size\fR is \fBudp\-bufsize\fR under BIND's name:
-512..4096, a value outside is lowered or raised with a warning (BIND does it
-silently); with \fBudp\-bufsize\fR written too, the two must agree. Can be
-overridden per view. \fBedns\-udp\-size\fR is the size of the queries a resolver
-sends; it is read and has no effect.
+\fIDescription:\fR \fBmax\-udp\-size\fR: the largest UDP response and the
+payload size advertised in the response OPT, 512..4096; a value outside is
+lowered or raised with a warning (BIND does it silently). Can be overridden per
+view. See TRANSPORT TUNING. \fBedns\-udp\-size\fR is the size of the queries a
+resolver sends; it is read and has no effect.
 .TP 8
 \fBnocookie\-udp\-size <n>;\fR
 \fIDefault:\fR \fB4096\fR
@@ -785,18 +770,6 @@ value below 128 is raised to 128 with a warning, as BIND does (silently there);
 above 4096 it is the same as 4096; not a number, negative or above 2147483647 is
 a configuration error. Also in \fBview\fR. Not for TCP, and not for forward or
 program zones.
-.TP 8
-\fBudp\-receive\-buffer <n>;\fR \fBudp\-send\-buffer <n>;\fR \fBtcp\-receive\-buffer <n>;\fR \fBtcp\-send\-buffer <n>;\fR
-\fIDefault:\fR see below
-.br
-\fIDescription:\fR BIND names. \fBudp\-receive\-buffer\fR /
-\fBudp\-send\-buffer\fR are \fBudp\-recvbuf\-size\fR / \fBudp\-sndbuf\-size\fR
-(both names with different values is an error; the four names are read by one
-parser and a bad value is an error under each; BIND raises a non-zero value
-below 4096 to 4096; \fB0\fR keeps KariDNS's
-\fB4M\fR). \fBtcp\-receive\-buffer\fR / \fBtcp\-send\-buffer\fR set the two
-directions of \fBtcp\-window\fR separately; a direction that is written replaces
-\fBtcp\-window\fR for it.
 .TP 8
 \fBmax\-records <n>;\fR \fBmax\-records\-per\-type <n>;\fR \fBmax\-types\-per\-name <n>;\fR \fBmax\-zone\-ttl <ttl>;\fR
 \fIDefault:\fR \fB0\fR (none)
@@ -838,9 +811,10 @@ kept already ends at the time it was given.
 \fIDefault:\fR \fBtext\fR
 .br
 \fIDescription:\fR \fBtext\fR is accepted (zone files are read as text);
-\fBraw\fR is an error: a raw file read as text would fail in a confusing
-way. \fBmasterfile\-style\fR is a BIND option that KariDNS does not implement (a
-warning).
+\fBraw\fR is an error: a raw file read as text would fail in a confusing way. A
+tinydns \fBdata\fR file is named in the zone (\fBfile\-format tinydns;\fR, see
+TINYDNS ZONE FORMAT). \fBmasterfile\-style\fR (how BIND writes a file) has no
+effect.
 .TP 8
 \fBcheck\-names\fR, \fBcheck\-integrity\fR, \fBcheck\-mx\fR, \fBcheck\-mx\-cname\fR, \fBcheck\-srv\-cname\fR, \fBcheck\-dup\-records\fR, \fBcheck\-wildcard\fR, \fBcheck\-sibling\fR, \fBcheck\-spf\fR, \fBcheck\-svcb\fR
 \fIDefault:\fR see below
@@ -856,12 +830,16 @@ files (\fBno\fR turns BIND's SVCB checks off).
 \fIDefault:\fR none
 .br
 \fIDescription:\fR BIND 9.20 syntax, in \fBoptions\fR or \fBview\fR: the zone of
-that name is a catalog zone (as \fBcatalog\-zone yes;\fR in the zone). The other
-parts are read and have no effect (members use the primaries of the catalog zone
-and are always in memory). A zone of the server's own database wins over a
-catalog member of the same name: the member is not made, with a WARNING that
-names both (\fBkarictl dbstatus\fR counts the database zones that are hidden by
-catalog members).
+that name, which is written as a zone of its own, is a catalog zone (RFC 9432,
+schema version 2: exactly one \fBversion.<zone> TXT "2"\fR is required; a second
+version TXT record makes the catalog zone broken and it is not processed, RFC
+9432 \[u00A7]4.1, \[u00A7]5.1). Member zones listed under \fBzones.<zone>\fR are
+served as secondary zones that transfer from the primaries of the catalog
+zone. The other parts are read and have no effect (members use the primaries of
+the catalog zone and are always in memory). A zone of the server's own database
+wins over a catalog member of the same name: the member is not made, with a
+WARNING that names both (\fBkarictl dbstatus\fR counts the database zones that
+are hidden by catalog members).
 .TP 8
 \fBcookie\-secret "<32 hex digits>";\fR
 \fIDefault:\fR random per process
@@ -1132,7 +1110,8 @@ CNAME is always an error
 \fBcheck\-wildcard\fR
 \fIFinding:\fR an owner name with a \fB*\fR label that is not the first
 .br
-\fIWithout the option:\fR no finding; \fByes\fR / \fBno\fR: a warning
+\fIWithout the option:\fR no finding (BIND's default is \fByes\fR); \fByes\fR: a
+warning; \fBno\fR: no finding
 .TP 8
 \fBcheck\-dup\-records\fR
 \fIFinding:\fR the same RR twice in an RRset
@@ -1185,13 +1164,11 @@ error (BIND \fBcheck.c\fR).
 \fBdnstap in BIND's grammar.\fR \fBdnstap { auth; };\fR \fBdnstap { auth query;
 };\fR with \fBdnstap\-output unix "<socket>";\fR, \fBdnstap\-identity ( "<text>"
 | none | hostname );\fR, \fBdnstap\-version ( "<text>" | none );\fR and
-\fBfstrm\-set\-*\fR (read, no effect). The first word of the block tells the
-grammars apart; the KariDNS statements (\fBsocket\fR,
-\fBidentity\fR, ...) cannot be mixed with the list. \fBauth\fR and \fBall\fR
-select AUTH_QUERY and AUTH_RESPONSE; \fBclient\fR, \fBresolver\fR,
-\fBforwarder\fR and \fBupdate\fR are accepted with a note. \fBdnstap\-output
-file\fR is an error (the Backend would open a file; use a UNIX socket). BIND
-requires \fBdnstap\-output\fR with \fBdnstap\fR, and so does this form.
+\fBfstrm\-set\-*\fR (read, no effect). \fBauth\fR and \fBall\fR select
+AUTH_QUERY and AUTH_RESPONSE; \fBclient\fR, \fBresolver\fR, \fBforwarder\fR and
+\fBupdate\fR are accepted with a note. \fBdnstap\-output file\fR is an error
+(the Backend would open a file; use a UNIX socket). BIND requires
+\fBdnstap\-output\fR with \fBdnstap\fR, and so does this form.
 .PP
 \fBWhat stays different from BIND.\fR \fBmax\-records\-per\-type\fR and
 \fBmax\-types\-per\-name\fR default to no limit here (BIND: 100; a value above
@@ -1200,7 +1177,137 @@ requires \fBdnstap\-output\fR with \fBdnstap\fR, and so does this form.
 \fBmasterfile\-format raw\fR is refused; \fBauthors.bind\fR is not served;
 \fBedns\-udp\-size\fR has no effect; the \fBdnstap\-output\fR file mode and
 \fBupdate\-policy local\fR are not available.
-.SS Listening addresses: listen-on, listen-on-v6, bind-address, blackhole
+.SS Earlier spellings
+Twelve statements had names of KariDNS's own before BIND's were read. The
+manuals use BIND's names; the earlier ones stay accepted, without a warning, and
+mean what they always did. Two of them need care when they are replaced:
+\fBbind\-address\fR (a family that is not written) and \fBtsig\-key\fR (an
+\fBallow\-transfer\fR with addresses).
+.TP 8
+\fBbind\-address { <addr>; ... };\fR (\fBoptions\fR)
+\fIBIND's:\fR \fBlisten\-on { ... };\fR and \fBlisten\-on\-v6 { ... };\fR
+(\fBany\fR for \fB0.0.0.0\fR and \fB::\fR)
+.br
+\fIWhat differs:\fR \fB\fBbind\-address\fB opens only the addresses
+written. \fBlisten\-on\fB alone leaves IPv6 open on all addresses, as in
+BIND\fR: write \fBlisten\-on\-v6 { none; };\fR too. \fBlisten\-on\fR takes only
+addresses the host has at start (another one gives a warning and no socket), no
+IPv6 link-local address, and has a \fBport\fR of its own. Both written: the
+addresses are added together.
+.TP 8
+\fBudp\-bufsize <n>;\fR (\fBoptions\fR)
+\fIBIND's:\fR \fBmax\-udp\-size <n>;\fR
+.br
+\fIWhat differs:\fR A value outside 512..4096 is an error; BIND's name adjusts
+it with a warning. Different values under the two names are an error.
+.TP 8
+\fBudp\-recvbuf\-size <size>;\fR (\fBoptions\fR)
+\fIBIND's:\fR \fBudp\-receive\-buffer <size>;\fR
+.br
+\fIWhat differs:\fR Nothing. Different values under the two names are an error.
+.TP 8
+\fBudp\-sndbuf\-size <size>;\fR (\fBoptions\fR)
+\fIBIND's:\fR \fBudp\-send\-buffer <size>;\fR
+.br
+\fIWhat differs:\fR As above.
+.TP 8
+\fBtcp\-window <size>;\fR (\fBoptions\fR)
+\fIBIND's:\fR \fBtcp\-receive\-buffer <size>; tcp\-send\-buffer <size>;\fR
+.br
+\fIWhat differs:\fR One line sets both directions, 4K..64M, anything else is an
+error. A direction written under BIND's name wins.
+.TP 8
+\fBnsid "<text>";\fR (\fBoptions\fR)
+\fIBIND's:\fR \fBserver\-id "<text>";\fR
+.br
+\fIWhat differs:\fR \fBnsid\fR is the answer to the NSID option only, at most
+128 octets; \fBserver\-id\fR also answers \fBid.server\fR TXT in class
+CH. Different values are an error.
+.TP 8
+\fBtsig\-key "<key>";\fR (\fBzone\fR)
+\fIBIND's:\fR the key where it is used: \fBprimaries { <addr> key "<key>";
+};\fR, \fBalso\-notify { <addr> key "<key>"; };\fR, \fBserver <addr> { keys {
+"<key>"; }; };\fR, \fBallow\-transfer { key "<key>"; };\fR
+.br
+\fIWhat differs:\fR One line does four things; see the list below. The \fBkey\fR
+of an element and the \fBkeys\fR of a \fBserver\fR statement win over it.
+.TP 8
+\fBcatalog\-zone yes;\fR (\fBzone\fR)
+\fIBIND's:\fR \fBcatalog\-zones { zone "<name>"; };\fR (\fBoptions\fR,
+\fBview\fR)
+.br
+\fIWhat differs:\fR Nothing. Both written is the same as one; \fBcatalog\-zone
+no;\fR does not take back a zone that \fBcatalog\-zones\fR names.
+.TP 8
+\fBdnstap { socket "<path>"; identity "<text>"; version "<text>"; log\-queries <bool>; log\-responses <bool>; queue\-size <n>; require\-connect <bool>; };\fR (\fBoptions\fR or top level; \fBsocket\-path\fR, \fBauth\-query\fR, \fBauth\-response\fR and \fBqueue_size\fR are further spellings)
+\fIBIND's:\fR \fBdnstap { auth; }; dnstap\-output unix "<path>";
+dnstap\-identity "<text>"; dnstap\-version "<text>";\fR (\fBoptions\fR)
+.br
+\fIWhat differs:\fR \fBlog\-queries\fR / \fBlog\-responses\fR are \fBauth
+query;\fR / \fBauth response;\fR: without either both are sent, with one of them
+only those set to \fByes\fR. \fBqueue\-size\fR (messages in the queue of each
+worker, 4096; 0 to 1048576, below 64 is the default, rounded up to a power of
+two) and \fBrequire\-connect yes;\fR (do not start when the collector cannot be
+reached) have no counterpart. One block is written in one of the two forms;
+\fBdnstap\-output\fR may stand beside either.
+.TP 8
+\fBcontrol\-channel { secret "<base64>"; algorithm "<name>"; };\fR
+\fIBIND's:\fR \fBkey "<name>" { algorithm ...; secret "..."; };\fR and
+\fBcontrol\-channel { keys { "<name>"; }; };\fR
+.br
+\fIWhat differs:\fR A key without a name and with full power; the log calls it
+\fB(main)\fR. Both may be written, with different secrets. \fBkarictl.conf\fR
+does not change.
+.TP 8
+\fBnotify\-source <ipv6>;\fR (\fBzone\fR)
+\fIBIND's:\fR \fBnotify\-source\-v6 <ipv6>;\fR
+.br
+\fIWhat differs:\fR Nothing. \fBnotify\-source\-v6\fR wins when both are
+written.
+.TP 8
+\fBfile\-format bind;\fR (\fBzone\fR)
+\fIBIND's:\fR \fBmasterfile\-format text;\fR, or nothing (it is the default)
+.br
+\fIWhat differs:\fR Nothing. \fBfile\-format tinydns;\fR has no counterpart and
+stays.
+.PP
+In the settings text of a database zone \fBtsig\-key\fR is the name of the
+setting and stays (Settings of database zones).
+.PP
+\fBReplacing \fBtsig\-key "k";\fB\fR in \fBkaridns.conf\fR, use by use:
+.PP
+.TS
+lbw(35) lbw(36)
+lw(35) lw(36).
+\&What it does	\&Written with BIND's statements
+_
+T{
+A secondary signs its requests to the primary, checks the answers, and takes a
+NOTIFY from the primary only when it is signed
+T}	\&\fBprimaries { 192.0.2.1 key "k"; };\fR
+\&Every NOTIFY of the zone is signed	T{
+\fBalso\-notify { 192.0.2.2 key "k"; };\fR, and for an NS host \fBserver
+192.0.2.2 { keys { "k"; }; };\fR
+T}
+T{
+A primary lets the key transfer (no addresses in \fBallow\-transfer\fR)
+T}	\&\fBallow\-transfer { key "k"; };\fR
+T{
+A primary with addresses in \fBallow\-transfer\fR asks for an address of the
+list \fBand\fR the key
+T}	T{
+\fBallow\-transfer { !{ !192.0.2.0/24; any; }; key "k"; };\fR
+T}
+.TE
+.PP
+.RS 4
+\fBWarning:\fR When \fBtsig\-key\fR is taken out and the addresses stay in
+\fBallow\-transfer { 192.0.2.0/24; };\fR, these addresses transfer the zone
+\fBwithout a key\fR. Write the last row of the list instead. (\fBkaricheck
+conf\fR warns about every list with addresses and a key, this one too; here the
+address alone does not let a client in.)
+.RE
+.SS Listening addresses: listen-on, listen-on-v6, blackhole
 \fBlisten\-on [ port <n> ] { <address match list>; };\fR and
 \fBlisten\-on\-v6 ...\fR follow BIND 9.20 (ARM "Interfaces"): the list is
 matched against the addresses of the interfaces of this host, and the server
@@ -1232,23 +1339,20 @@ interface of this host: nothing is listened on for it\fR). An IPv6 address in
 in BIND. IPv6 link-local interface addresses are not listened on (the snapshot
 carries no scope id); use \fBany\fR or a global address.
 .IP \(bu 2
-\fBDefaults.\fR Neither \fBlisten\-on\fR / \fBlisten\-on\-v6\fR nor
-\fBbind\-address\fR: \fB0.0.0.0\fR and \fB::\fR, as before. With a
-\fBlisten\-on\fR or \fBlisten\-on\-v6\fR statement, a family that is not written
-anywhere (no statement, no \fBbind\-address\fR element of that family) listens
-on its wildcard address, which is BIND's default ("all IPv6 interfaces"): write
-\fBlisten\-on\-v6 { none; };\fR to stay off IPv6. With only \fBbind\-address\fR,
-exactly the addresses listed, as before.
+\fBDefaults.\fR Neither \fBlisten\-on\fR nor \fBlisten\-on\-v6\fR: \fB0.0.0.0\fR
+and \fB::\fR. With only one of the two, the other family listens on its wildcard
+address, which is BIND's default ("all IPv6 interfaces"): \fB\fBlisten\-on {
+192.0.2.1; };\fB alone leaves IPv6 open on all addresses\fR; write
+\fBlisten\-on\-v6 { none; };\fR to stay off IPv6.
 .IP \(bu 2
-\fBUnion with \fBbind\-address\fB.\fR The addresses of all \fBlisten\-on\fR,
-\fBlisten\-on\-v6\fR and \fBbind\-address\fR statements are added together (a
-\fBbind\-address\fR element is at \fBoptions { port }\fR). The same address and
-port twice is one socket. \fBThe same address with two different ports is a
+\fBSeveral statements.\fR The addresses of all \fBlisten\-on\fR and
+\fBlisten\-on\-v6\fR statements are added together. The same address and port
+twice is one socket. \fBThe same address with two different ports is a
 configuration error\fR naming both places (\fBoptions listen\-on: address
 192.0.2.1 is listened on at port 53 (karidns.conf:2) and at port 5353\fR): this
 server gives an address one port. A wildcard address makes the specific
 addresses of the same family and port redundant (\fBlisten\-on { any; };
-bind\-address { 127.0.0.1; };\fR is just \fB0.0.0.0\fR).
+listen\-on { 127.0.0.1; };\fR is just \fB0.0.0.0\fR).
 .IP \(bu 2
 \fBLimit.\fR At most 64 addresses (UDP sockets of the Frontend, notify-source
 pre-binds included); more is a configuration error. \fBany\fR is one address
@@ -1311,12 +1415,12 @@ There is no option to turn it off, as in BIND.
 .RE
 .IP \(bu 2
 \fBANY over TCP, and over UDP with a valid server cookie\fR, is answered as
-\fBminimal\-any\fR says. The default is \fByes\fR (= \fBhinfo\fR), as BIND's
-default \fByes\fR: the synthesized \fBHINFO "RFC8482" ""\fR of RFC 8482 section
-4.2 (with DO=1 at a signed name, one RRset and its RRSIGs). \fBminimal\-any
-rrset;\fR gives one RRset, as BIND answers; \fBminimal\-any no;\fR every RRset
-at the name. Over UDP without a valid cookie the TC=1 answer comes first,
-whatever the style.
+\fBminimal\-any\fR says. The default is \fByes\fR (= \fBhinfo\fR); BIND 9.20's
+default is \fBno\fR, and KariDNS's \fByes\fR is intended: the synthesized
+\fBHINFO "RFC8482" ""\fR of RFC 8482 section 4.2 (with DO=1 at a signed name,
+one RRset and its RRSIGs). \fBminimal\-any rrset;\fR gives one RRset, as BIND
+answers; \fBminimal\-any no;\fR every RRset at the name. Over UDP without a
+valid cookie the TC=1 answer comes first, whatever the style.
 .IP \(bu 2
 \fBA question for type RRSIG\fR is answered FORMERR with EDE 30 Invalid Query
 Type ("RRSIG queries are not supported"; IANA Extended DNS Error registry), with
@@ -1473,12 +1577,15 @@ dropped / slipped counters do not count it.
 are passed to the program when the client's budget for a positive answer to this
 QNAME/QTYPE (or its \fBall\-per\-second\fR budget) is already exhausted.
 .TP 8
-\fBexempt\-clients { <addr/cidr>; ... };\fR
+\fBexempt\-clients { <address match list>; ... };\fR
 \fIDefault:\fR none
 .br
-\fIDescription:\fR Clients that are never limited. Only addresses and CIDR
-prefixes: a named ACL, a negation or a nested list is an error (BIND accepts an
-address match list here).
+\fIDescription:\fR Clients that are never limited: an address match list as in
+BIND 9.20 (addresses, prefixes, \fBacl\fR names, \fB!\fR, nested lists,
+\fBany\fR, \fBnone\fR, \fBlocalhost\fR, \fBlocalnets\fR; the first element that
+matches decides, see Address match lists). Only the address of the client is
+compared: a \fBkey\fR element is accepted (the key must be defined) and never
+matches, as in BIND.
 .PP
 Negative or non-numeric values, and unknown keys, are configuration errors (see
 above); only \fBqps\-scale\fR, \fBmin\-table\-size\fR and \fBmax\-table\-size\fR
@@ -1586,10 +1693,18 @@ written. \fBkarictl stats\fR shows how many alerts are raised
 (\fBkaridns_alerts_active\fR). \fBkaricheck conf\fR reports an unknown statement
 (\fBconf.alerts.option\fR), a bad value or an \fBinterval\fR outside 10..3600
 (\fBconf.alerts.range\fR) and a block with no limit (\fBconf.alerts.empty\fR).
-.SS dnstap { ... } (top level or in options)
+.SS dnstap { ... } (in options)
 .TP 8
-\fBsocket "<path>";\fR (alias \fBsocket\-path\fR)
-\fIDefault:\fR required
+\fBdnstap { auth [ query | response ]; ... };\fR
+\fIDefault:\fR no dnstap
+.br
+\fIDescription:\fR What is sent: \fBauth;\fR both \fBAUTH_QUERY\fR and
+\fBAUTH_RESPONSE\fR messages, \fBauth query;\fR or \fBauth response;\fR one of
+them. \fBall\fR is as \fBauth\fR; \fBclient\fR, \fBresolver\fR, \fBforwarder\fR
+and \fBupdate\fR are accepted with a warning (this server has no such messages).
+.TP 8
+\fBdnstap\-output unix "<path>";\fR
+\fIDefault:\fR required with \fBdnstap\fR
 .br
 \fIDescription:\fR UNIX socket of the Frame Streams collector
 (e.g. \fBfstrm_capture\fR). The first connection is made at startup. When the
@@ -1597,51 +1712,30 @@ collector goes away (or was not running at startup), the server reconnects
 through the connect broker, first after 1 s and then with the interval doubling
 up to 60 s; events produced while disconnected are dropped. The reconnection
 runs as the \fBuser\fR karidns runs as, so that user must be allowed to connect
-to the socket.
+to the socket. \fBfile\fR is an error.
 .TP 8
-\fBidentity "<string>";\fR
-\fIDefault:\fR none
+\fBdnstap\-identity ( "<text>" | none | hostname );\fR
+\fIDefault:\fR none (BIND: the host name)
 .br
 \fIDescription:\fR dnstap \fBidentity\fR field.
 .TP 8
-\fBversion "<string>";\fR
-\fIDefault:\fR none
+\fBdnstap\-version ( "<text>" | none );\fR
+\fIDefault:\fR none (BIND: its version)
 .br
 \fIDescription:\fR dnstap \fBversion\fR field.
 .TP 8
-\fBqueue\-size <n>;\fR (alias \fBqueue_size\fR)
-\fIDefault:\fR \fB4096\fR
+\fBfstrm\-set\-*\fR
+\fIDefault:\fR \[u2014]
 .br
-\fIDescription:\fR Entries in each worker's dnstap ring buffer, and in the one
-ring of the other threads (0\[u2013]1048576; values below 64 use the default;
-rounded up to a power of two). See "Loss" below.
-.TP 8
-\fBrequire\-connect yes|no;\fR
-\fIDefault:\fR \fBno\fR
-.br
-\fIDescription:\fR Abort startup when the collector cannot be reached (otherwise
-startup continues and the server keeps trying to connect).
-.TP 8
-\fBlog\-queries yes|no;\fR (alias \fBauth\-query\fR)
-\fIDefault:\fR see below
-.br
-\fIDescription:\fR Emit \fBAUTH_QUERY\fR messages.
-.TP 8
-\fBlog\-responses yes|no;\fR (alias \fBauth\-response\fR)
-\fIDefault:\fR see below
-.br
-\fIDescription:\fR Emit \fBAUTH_RESPONSE\fR messages.
+\fIDescription:\fR Read; no effect (a warning).
 .PP
-\fBsocket\fR is required (a block without it, and without \fBdnstap\-output\fR,
-is a configuration error), an option that is not in this table is an error, and
-a second \fBdnstap\fR block (at the top level or in \fBoptions\fR) is an error
-too: the block used to be read with an unknown option dropped, or with no
-socket, and then did nothing.
-.PP
-When neither \fBlog\-queries\fR nor \fBlog\-responses\fR is given, both queries
-and responses are logged. When one of them is given, only the types set to
-\fByes\fR are logged (the other one defaults to \fBno\fR). The message types are
-taken over on reload; a changed \fBsocket\fR path needs a restart.
+A \fBdnstap\fR block without \fBdnstap\-output\fR is a configuration error, and
+so are an unknown word in the block and a second block. The message types are
+taken over on reload; a changed socket path needs a restart. Each worker's queue
+holds 4096 messages, and the start goes on when the collector cannot be reached;
+both can only be changed in KariDNS's own form of the block (\fBqueue\-size\fR,
+\fBrequire\-connect\fR), which has no counterpart in BIND: see Earlier
+spellings.
 .PP
 \fBAUTH_QUERY\fR and \fBAUTH_RESPONSE\fR messages carry \fBquery_zone\fR (the
 zone that contains the QNAME in the client's view, looked up when the message is
@@ -1649,10 +1743,10 @@ sent). At shutdown the queued messages are sent and the Frame Streams session is
 ended with STOP / FINISH.
 .PP
 \fBTransport.\fR Frame Streams <https://farsightsec.github.io/fstrm/> over a
-UNIX stream socket, bidirectional: the consumer listens on \fBsocket\fR,
-\fBkaridns\fR connects and sends READY with the content type
-\fBprotobuf:dnstap.Dnstap\fR; an ACCEPT that lists content types must list this
-one (otherwise \fBkaridns\fR logs it and does not use the connection), then
+UNIX stream socket, bidirectional: the consumer listens on the socket of
+\fBdnstap\-output\fR, \fBkaridns\fR connects and sends READY with the content
+type \fBprotobuf:dnstap.Dnstap\fR; an ACCEPT that lists content types must list
+this one (otherwise \fBkaridns\fR logs it and does not use the connection), then
 START and the data frames; at shutdown STOP, and \fBkaridns\fR waits up to 2 s
 for FINISH. The run \fBuser\fR must be allowed to connect (write permission on
 the socket file): a consumer that creates its socket again at every start needs
@@ -1663,30 +1757,30 @@ go through the connect broker, which connects to this path only);
 the server starts.
 .PP
 \fBWhat a frame contains.\fR One \fBDnstap\fR message (type \fBMESSAGE\fR) per
-DNS message; \fBkaridns\fR sends \fBAUTH_QUERY\fR and \fBAUTH_RESPONSE\fR only
-(\fBlog\-queries\fR, \fBlog\-responses\fR). Top level: \fBidentity\fR and
-\fBversion\fR when configured (absent otherwise). \fBMessage\fR: \fBtype\fR;
-\fBsocket_family\fR (INET / INET6); \fBsocket_protocol\fR (UDP or TCP);
-\fBquery_address\fR and \fBquery_port\fR (the client); \fBresponse_address\fR
-(the server's address the query came to, when known) and \fBresponse_port\fR
-(when not 0); \fBquery_zone\fR (the wire-format name of the zone that contains
-the QNAME, chosen in the client's view by the sender thread when the frame is
-sent, so a reload in between gives the new configuration; absent when no zone
-contains the name, e.g. REFUSED, or the message has no question); for
-\fBAUTH_QUERY\fR \fBquery_time_sec\fR / \fBquery_time_nsec\fR and
-\fBquery_message\fR, for \fBAUTH_RESPONSE\fR \fBresponse_time_sec\fR /
-\fBresponse_time_nsec\fR and \fBresponse_message\fR. An \fBAUTH_RESPONSE\fR
-carries the response only (no \fBquery_message\fR, no query time): pair it with
-its query by client address, port and DNS ID, or read the question in the
-response. The times are the wall clock (\fBCLOCK_REALTIME\fR) when the message
-was recorded: the query when it was parsed, the response when it was built. Not
-filled: \fBpolicy\fR, \fBhttp_protocol\fR, \fBextra\fR. A zone transfer (AXFR,
-IXFR) is one \fBAUTH_RESPONSE\fR per DNS message of the transfer. A message
-recorded by a worker thread (UDP and TCP queries and responses) is cut at 4096
-octets, without a mark (the DNS message ends early); \fBdnstap truncated\fR in
-\fBkarictl status\fR (\fBkaridns_dnstap_truncated_total\fR) counts them. The
-other threads (transfers, the responses of the asynchronous I/O threads) send up
-to 65535 octets.
+DNS message; \fBkaridns\fR sends \fBAUTH_QUERY\fR and \fBAUTH_RESPONSE\fR
+only. Top level: \fBidentity\fR and \fBversion\fR when configured (absent
+otherwise). \fBMessage\fR: \fBtype\fR; \fBsocket_family\fR (INET / INET6);
+\fBsocket_protocol\fR (UDP or TCP); \fBquery_address\fR and \fBquery_port\fR
+(the client); \fBresponse_address\fR (the server's address the query came to,
+when known) and \fBresponse_port\fR (when not 0); \fBquery_zone\fR (the
+wire-format name of the zone that contains the QNAME, chosen in the client's
+view by the sender thread when the frame is sent, so a reload in between gives
+the new configuration; absent when no zone contains the name, e.g. REFUSED, or
+the message has no question); for \fBAUTH_QUERY\fR \fBquery_time_sec\fR /
+\fBquery_time_nsec\fR and \fBquery_message\fR, for \fBAUTH_RESPONSE\fR
+\fBresponse_time_sec\fR / \fBresponse_time_nsec\fR and
+\fBresponse_message\fR. An \fBAUTH_RESPONSE\fR carries the response only (no
+\fBquery_message\fR, no query time): pair it with its query by client address,
+port and DNS ID, or read the question in the response. The times are the wall
+clock (\fBCLOCK_REALTIME\fR) when the message was recorded: the query when it
+was parsed, the response when it was built. Not filled: \fBpolicy\fR,
+\fBhttp_protocol\fR, \fBextra\fR. A zone transfer (AXFR, IXFR) is one
+\fBAUTH_RESPONSE\fR per DNS message of the transfer. A message recorded by a
+worker thread (UDP and TCP queries and responses) is cut at 4096 octets, without
+a mark (the DNS message ends early); \fBdnstap truncated\fR in \fBkarictl
+status\fR (\fBkaridns_dnstap_truncated_total\fR) counts them. The other threads
+(transfers, the responses of the asynchronous I/O threads) send up to 65535
+octets.
 .PP
 \fBLoss.\fR Each worker thread queues its messages in its own ring of
 \fBqueue\-size\fR slots, the other threads in one shared ring of the same size;
@@ -1722,11 +1816,11 @@ one worker): at 50,000 queries a second, both types logged and 8 workers (about
 \fBqueue\-size\fR for longer pauses; a consumer that is slower on average loses
 messages whatever the size.
 .PP
-\fBCounting.\fR With \fBlog\-queries\fR and \fBlog\-responses\fR both on (the
-default) every query is two frames. A consumer that counts frames for rates or
-top lists counts each query twice: count one message type, or send responses
-only (\fBlog\-queries no;\fR, which also halves the frames). A query that is not
-answered (a rate-limit drop) has an \fBAUTH_QUERY\fR and no \fBAUTH_RESPONSE\fR.
+\fBCounting.\fR With \fBdnstap { auth; };\fR every query is two frames. A
+consumer that counts frames for rates or top lists counts each query twice:
+count one message type, or send responses only (\fBdnstap { auth response;
+};\fR, which also halves the frames). A query that is not answered (a rate-limit
+drop) has an \fBAUTH_QUERY\fR and no \fBAUTH_RESPONSE\fR.
 .PP
 \fBPrivacy.\fR Frames carry the full client address and port and the whole DNS
 message (the query name). Nothing is truncated or anonymised by \fBkaridns\fR:
@@ -1741,11 +1835,9 @@ Grafana; its Prometheus output had no per-zone metric (it decodes
 \fBquery_zone\fR but does not export it) and counted queries and responses
 together.
 .PP
-The block is also read in BIND's grammar, \fBdnstap { auth; };\fR (with
-\fBdnstap\-output unix "<socket>";\fR in \fBoptions\fR); see "BIND option
-values". A socket path that does not fit \fBsockaddr_un.sun_path\fR (103 bytes
-here) is a configuration error (\fBkaricheck conf\fR shows it); it used to be
-cut, which connected another socket.
+A socket path that does not fit \fBsockaddr_un.sun_path\fR (103 bytes here) is a
+configuration error (\fBkaricheck conf\fR shows it); it used to be cut, which
+connected another socket.
 .SS ecs-tags / location-tags
 .RS 2
 .nf
@@ -2073,10 +2165,10 @@ each message (octets, answer RRs, TSIG verified or unsigned). 10: each record.
 .TP 8
 \fBxfer\-out\fR
 1: the \fBallow\-transfer\fR decision and the rule that made it (an element of
-the list, the zone's \fBtsig\-key\fR, \fBtransfer\-acl\-match\fR, a database
-zone's ACL and \fBacl\-ceiling\fR) with the key's name; what the answer will be
-(the client's and our serial, IXFR, the SOA alone, AXFR, the differences used,
-the format). 3: each message sent.
+the list, the key of the zone, \fBtransfer\-acl\-match\fR, a database zone's ACL
+and \fBacl\-ceiling\fR) with the key's name; what the answer will be (the
+client's and our serial, IXFR, the SOA alone, AXFR, the differences used, the
+format). 3: each message sent.
 .TP 8
 \fBnotify\fR
 1: a received NOTIFY accepted or refused and why (from a primary of the zone or
@@ -2435,17 +2527,22 @@ counted apart): a line says how many more there were, and an error is never
 dropped.
 .IP \(bu 2
 \fBWhat an ordinary configuration does not need to say is at \fBdebug 1\fB\fR:
-BIND options and zones that have no meaning for an authoritative server
+BIND options whose missing effect changes neither the answers nor who may do
+what, because only a resolver uses them or because they tune how BIND works
 (\fBrecursion no\fR, \fBallow\-recursion\fR, \fBallow\-query\-cache\fR,
 \fBdnssec\-validation\fR, \fBempty\-zones\-enable\fR, \fBmax\-cache\-size\fR,
-\fBmanaged\-keys\-directory\fR, \fBsession\-keyfile\fR, \fBdump\-file\fR,
-\fBstatistics\-file\fR, \fBtype hint\fR, ...), a secondary zone that takes the
-settings of its primary over an unsigned transfer, a primary that has no
+\fBforwarders\fR in \fBoptions\fR, \fBmanaged\-keys\-directory\fR,
+\fBsession\-keyfile\fR, \fBdump\-file\fR, \fBstatistics\-file\fR,
+\fBzone\-statistics\fR, \fBtcp\-clients\fR, \fBtransfer\-format\fR,
+\fBmax\-journal\-size\fR, \fBinterface\-interval\fR,
+\fBparental\-agents\fR, ...), \fBtype hint\fR zones, a secondary zone that takes
+the settings of its primary over an unsigned transfer, a primary that has no
 Extended AXFR version 3, a socket buffer smaller than asked for, the record size
-advice for ZFS. \fBkaricheck\fR does not print them. \fBrecursion yes\fR and
+advice for ZFS. \fBkaricheck\fR does not print them. \fBrecursion yes\fR,
 options whose missing effect an operator can notice (\fBdnssec\-policy\fR,
-\fBinline\-signing\fR, \fBresponse\-policy\fR, ...) are warnings. To see the
-debug lines of the configuration:
+\fBinline\-signing\fR, \fBresponse\-policy\fR, \fBrrset\-order\fR,
+\fBallow\-new\-zones\fR, ...) and options that BIND 9.20 itself warns about or
+refuses are warnings. To see the debug lines of the configuration:
 .PP
 .RS 2
 .nf
@@ -2621,18 +2718,17 @@ a key nobody uses only gets a warning (\fBconf.tsig.secret\-placeholder\fR). The
 name of a key is at most 255 bytes.
 .PP
 Keys are referenced by \fBallow\-transfer { key "<name>"; }\fR,
-\fBallow\-update\fR, \fBtsig\-key\fR, the \fBkey\fR of a \fBprimaries\fR /
-\fBalso\-notify\fR element and the \fBkeys\fR of a \fBserver\fR statement. Key
-names are domain names: references match regardless of case and of a trailing
-dot (\fBkey "K1"\fR is referenced by \fBkey "k1."\fR). A zone that references an
-undefined key in \fBtsig\-key\fR or \fBallow\-transfer\fR is an
+\fBallow\-update\fR, the \fBkey\fR of a \fBprimaries\fR / \fBalso\-notify\fR
+element and the \fBkeys\fR of a \fBserver\fR statement. Key names are domain
+names: references match regardless of case and of a trailing dot (\fBkey "K1"\fR
+is referenced by \fBkey "k1."\fR). A zone that references an undefined key is an
 error. \fBkarictl tsig\-keygen\fR prints a new key block.
 .PP
 TSIG processing (RFC 8945 \[u00A7]5.2, \[u00A7]5.3) is the same for every opcode
 (QUERY, NOTIFY, UPDATE) and for AXFR/IXFR. The server first checks the request's
 TSIG against the key that the request names (key name and algorithm); only then
-does it apply \fBallow\-transfer\fR, \fBallow\-update\fR or
-\fBmasters\fR/\fBtsig\-key\fR:
+does it apply \fBallow\-transfer\fR, \fBallow\-update\fR or the key of the
+\fBprimaries\fR:
 .PP
 .TS
 lbw(35) lbw(36)
@@ -2679,15 +2775,15 @@ T}
 .TE
 .PP
 A signed response that would not fit the client's UDP size with its TSIG is
-truncated (TC=1). A NOTIFY is accepted from a \fBmasters\fR address and, when
-that primary has a \fBkey\fR (or else the zone has \fBtsig\-key\fR), only when
-it is signed with that key. The answers to a NOTIFY are BIND 9.20's: NOERROR
-with AA and a refresh for a secondary when the sender is one of its primaries or
-\fBallow\-notify\fR allows it, REFUSED otherwise; NOERROR with AA and nothing
-else for a primary zone (also one that is out of memory); NOTAUTH with AA=0 when
-the QNAME is not exactly the name of a zone of the client's view (no such zone,
-a name below a zone's apex, or a forward or program zone, which take no NOTIFY);
-REFUSED when no view matches the client. AA is set on NOERROR
+truncated (TC=1). A NOTIFY is accepted from a \fBprimaries\fR address and, when
+that primary has a \fBkey\fR (its own, or that of the \fBserver\fR statement),
+only when it is signed with that key. The answers to a NOTIFY are BIND 9.20's:
+NOERROR with AA and a refresh for a secondary when the sender is one of its
+primaries or \fBallow\-notify\fR allows it, REFUSED otherwise; NOERROR with AA
+and nothing else for a primary zone (also one that is out of memory); NOTAUTH
+with AA=0 when the QNAME is not exactly the name of a zone of the client's view
+(no such zone, a name below a zone's apex, or a forward or program zone, which
+take no NOTIFY); REFUSED when no view matches the client. AA is set on NOERROR
 only. \fBallow\-update\fR is evaluated in BIND's order: a \fBkey\fR element
 matches a request signed with that key (see "Address match lists"). A truncated
 RRL \fBslip\fR response to a signed request is signed with the request's key as
@@ -2827,24 +2923,10 @@ configuration, next to \fBoptions\fR and \fBzone\fR. Written inside \fBoptions
 \fBkaricheck conf\fR reports it) instead of being ignored, which used to leave
 the server without a control socket.
 .TP 8
-\fBsocket "<path>";\fR (alias \fBsocket\-path\fR)
+\fBsocket "<path>";\fR
 \fIDefault:\fR \fB/var/run/karidns/control.sock\fR
 .br
 \fIDescription:\fR UNIX socket for \fBkarictl\fR.
-.TP 8
-\fBsecret "<base64>";\fR
-\fIDefault:\fR none
-.br
-\fIDescription:\fR Shared secret; must match \fBkarictl.conf\fR. Authentication
-is an HMAC challenge-response. The placeholder of the sample (\fBUkVQTEFD...\fR)
-is a start-up error (and a \fBkaricheck conf\fR error), as it is for a key an
-ACL uses.
-.TP 8
-\fBalgorithm "<name>";\fR
-\fIDefault:\fR \fBhmac\-sha256\fR
-.br
-\fIDescription:\fR HMAC of the challenge-response: one of the TSIG algorithm
-names above. \fBkarictl.conf\fR must name the same algorithm.
 .TP 8
 \fBallow\-group "<group>";\fR
 \fIDefault:\fR none
@@ -2859,20 +2941,24 @@ key. Resolved when the configuration is read; an unknown group is an error. See
 \fBkeys { "<key>" [ read\-only yes|no ] [ allow\-commands { <command>; ... } ]; ... };\fR
 \fIDefault:\fR none
 .br
-\fIDescription:\fR Restricted control keys: top-level \fBkey\fR statements that
-the control channel accepts, each with what it may run. See \fBRestricted
-control keys\fR below.
+\fIDescription:\fR The keys of the control channel: top-level \fBkey\fR
+statements, whose secret and algorithm the \fBkarictl.conf\fR of the client must
+match. Authentication is an HMAC challenge-response. A key written as
+\fB"<key>";\fR may run every command; with \fBread\-only\fR it may run only what
+it is given, see \fBRestricted control keys\fR below. A key whose secret is the
+placeholder of the sample (\fBUkVQTEFD...\fR) is a start-up error (and a
+\fBkaricheck conf\fR error), as it is for a key an ACL uses.
 .PP
 Any other key is a configuration error that names the key (\fBcontrol\-channel:
 unknown option 'port' (supported: socket, secret, algorithm, allow\-group,
 keys)\fR): the server refuses to start, a \fBkarictl reload\fR / \fBreconfig\fR
 is refused and keeps the running configuration, and \fBkaricheck conf\fR reports
-it as an error. The channel is a UNIX socket only; there is no \fBport\fR or
-\fBbind\-address\fR. A misspelt \fBsecret\fR or \fBsocket\fR used to be skipped,
-which left the channel without the secret or on the default socket without a
-word. Servers that run side by side need a \fBsocket\fR each: without it every
-one binds \fB/var/run/karidns/control.sock\fR, and the last one to start takes
-the path over.
+it as an error. The channel is a UNIX socket only; there is no port and no
+address. A misspelt \fBsecret\fR or \fBsocket\fR used to be skipped, which left
+the channel without the secret or on the default socket without a word. Servers
+that run side by side need a \fBsocket\fR each: without it every one binds
+\fB/var/run/karidns/control.sock\fR, and the last one to start takes the path
+over.
 .PP
 \fBConnections.\fR At most 64 control connections are open at once (every state:
 waiting for the challenge answer, authenticated, a \fBreload\fR waiting for the
@@ -2903,7 +2989,6 @@ key "debug" { algorithm hmac\-sha256; secret "<base64>"; };
 \&
 control\-channel {
     socket "/var/run/karidns/control.sock";
-    secret "<base64>";                      // optional: the unnamed key, full power, as before
     keys {
         "admin";                            // full power
         "web" read\-only yes allow\-commands { reload\-zone; rollback; };
@@ -2951,17 +3036,12 @@ T}
 .TE
 .RE
 .IP \(bu 2
-The unnamed \fBsecret\fR (and \fBalgorithm\fR) of the block keep working as they
-always did: a full-power key that is logged as \fB(main)\fR. A configuration
-with only \fBkeys { }\fR and no \fBsecret\fR is valid.
-.IP \(bu 2
 \fBNothing changes for \fBkarictl\fB or the protocol.\fR The client's
 \fBkarictl.conf\fR holds the \fBsecret\fR and the \fBalgorithm\fR of the key it
 uses (the name of the key is not sent). The server computes the HMAC of the
-challenge for the unnamed secret and for every listed key, each with its own
-algorithm, compares all of them in constant time and takes the key that
-matches. Two keys (the unnamed secret included) must therefore not have the same
-secret: that is a configuration error.
+challenge for every listed key, each with its own algorithm, compares all of
+them in constant time and takes the key that matches. Two keys must therefore
+not have the same secret: that is a configuration error.
 .IP \(bu 2
 A command the key may not run is answered with \fBERROR command not allowed for
 key "web"\fR (\fBkarictl\fR exits 3); the connection stays open, so the client
@@ -3011,8 +3091,8 @@ not start.
 .IP \(bu 2
 Use a key of its own for the control channel. \fBkaricheck conf\fR warns when a
 listed key is also used for TSIG anywhere (\fBallow\-transfer\fR,
-\fBallow\-update\fR, \fBallow\-notify\fR, \fBallow\-query\fR and
-\fBmatch\-clients\fR lists, a zone's \fBtsig\-key\fR, \fBprimaries\fR and
+\fBallow\-update\fR, \fBallow\-notify\fR, \fBallow\-query\fR,
+\fBmatch\-clients\fR and \fBmatch\-destinations\fR lists, \fBprimaries\fR and
 \fBalso\-notify\fR entries, \fBserver { keys }\fR, \fBupdate\-policy\fR, an
 \fBacl { }\fR block, \fBacl\-ceiling\fR): whoever holds a key for zone
 transfers, for example a secondary, could then also control the server.
@@ -3022,16 +3102,16 @@ was: read, checked and ignored.
 .PP
 \fBKeys in a view.\fR A \fBkey\fR statement inside \fBview { }\fR has the same
 options and is visible only to that view: its zones' \fBallow\-transfer\fR,
-\fBallow\-update\fR, \fBallow\-query\fR, \fBtsig\-key\fR, \fBprimaries\fR /
-\fBalso\-notify\fR \fBkey\fR and the view's \fBserver\fR statements may name it,
-and a request that reaches the view is verified with the keys of that view and
-the global keys (BIND \fBbin/named/tsigconf.c\fR: the ring of a view is the
-global keys plus its own). The same name may be used in two different views with
-different secrets. A name that is already a global key, or twice in one view, is
-a configuration error, exactly as in BIND (\fBlib/isccfg/check.c\fR; the view's
-keys do not \fIshadow\fR a global key). A name used in a view that is neither
-global nor in that view is rejected for that view (\fBkey 'k' is not defined in
-any key {} block\fR). The view is chosen first, by the client's address
+\fBallow\-update\fR, \fBallow\-query\fR, \fBprimaries\fR / \fBalso\-notify\fR
+\fBkey\fR and the view's \fBserver\fR statements may name it, and a request that
+reaches the view is verified with the keys of that view and the global keys
+(BIND \fBbin/named/tsigconf.c\fR: the ring of a view is the global keys plus its
+own). The same name may be used in two different views with different secrets. A
+name that is already a global key, or twice in one view, is a configuration
+error, exactly as in BIND (\fBlib/isccfg/check.c\fR; the view's keys do not
+\fIshadow\fR a global key). A name used in a view that is neither global nor in
+that view is rejected for that view (\fBkey 'k' is not defined in any key {}
+block\fR). The view is chosen first, by the client's address
 (\fBmatch\-clients\fR), and then the request's TSIG is verified against that
 view's keys; a \fBkey\fR entry in \fBmatch\-clients\fR is still not
 supported. Limits: a named \fBacl { }\fR block, a \fBremote\-servers\fR /
@@ -3048,6 +3128,13 @@ Clients that use this view: an address match list (addresses, prefixes,
 lists, \fB!\fR) that may also name TSIG keys with \fBkey <name>\fR; see
 \fBChoosing a view by TSIG key\fR below. A view without \fBmatch\-clients\fR
 matches every client.
+.TP 8
+\fBmatch\-destinations { <acl>; ... };\fR
+Addresses of this server that use this view: an address match list as in
+\fBmatch\-clients\fR, compared with the address the request came to (also \fBkey
+<name>\fR). The view is chosen when \fBmatch\-clients\fR \fBand\fR
+\fBmatch\-destinations\fR allow the request. A view without it matches every
+address. See \fBChoosing a view by destination address\fR below.
 .TP 8
 \fBnotify yes|no|explicit|primary\-only|master\-only;\fR
 Replaces the \fBoptions\fR value for the zones of this view that have no
@@ -3142,6 +3229,20 @@ check made for the chosen view is reused by the server (the MAC is not verified
 twice). With a keyed view in front of the others a signed request is verified
 once for each keyed view up to the one chosen.
 .PP
+\fBChoosing a view by destination address.\fR \fBmatch\-destinations\fR (BIND
+9.20) gives one server a different content on each of its addresses: \fBview
+"in" { match\-destinations { 192.0.2.53; }; ... }; view "out" {
+match\-destinations { 198.51.100.53; }; ... };\fR. Both lists of a view must
+allow the request, with the same TSIG identity for their \fBkey\fR elements, and
+the first view in the order written that does is taken; it applies to queries
+over UDP and TCP, transfers, NOTIFY and UPDATE. The address is the destination
+of the datagram (also on a wildcard socket), or the local address of the TCP
+connection; behind a NAT or a load balancer that rewrites it, it is the address
+the packet had when it reached this host. If the system does not tell the
+address, no view whose \fBmatch\-destinations\fR restricts anything is
+chosen. \fBlocalhost\fR is any address of this host and \fBlocalnets\fR any
+address of its networks, as of the start of the server.
+.PP
 The view name is at most 63 characters; a longer name is a configuration
 error. Views are checked in the order they are defined; the first match is
 used. A query from a client that matches no view is answered as if no zone
@@ -3221,11 +3322,11 @@ T}
 .TE
 .PP
 Requests through the owner view are not affected (owner zone, owner view,
-\fBoptions\fR). \fBtransfer\-acl\-match\fR, \fBupdate\-acl\-match\fR, the zone's
-\fBtsig\-key\fR and \fBupdate\-policy\fR are the owner zone's in both
-modes. Transfers, NOTIFY targets and sources (\fBalso\-notify\fR, \fBnotify\fR,
-\fBnotify\-source\fR), \fBixfr\-history\fR and the other transfer options are
-those of the owner zone and the owner view: the zone is one object.
+\fBoptions\fR). \fBtransfer\-acl\-match\fR, \fBupdate\-acl\-match\fR and
+\fBupdate\-policy\fR are the owner zone's in both modes. Transfers, NOTIFY
+targets and sources (\fBalso\-notify\fR, \fBnotify\fR, \fBnotify\-source\fR),
+\fBixfr\-history\fR and the other transfer options are those of the owner zone
+and the owner view: the zone is one object.
 .PP
 \fBZones of the database and members of a catalog.\fR \fBzone "x.test" {
 in\-view "v1"; };\fR where x.test is a zone of the database of v1 (or a member
@@ -3341,10 +3442,9 @@ change including the NS hosts.
 and only an answer that verifies stops the retransmission (RFC 8945 section
 5.4). The key must be defined in a \fBkey { }\fR block, otherwise the
 configuration is rejected. \fBPrecedence:\fR the \fBkey\fR of an address wins
-over the \fBkeys\fR of the \fBserver\fR statement that covers the address, which
-wins over the zone's \fBtsig\-key\fR; an address without any (and every NS host)
-is sent unsigned. (BIND: the element's key, else the server's; the zone
-\fBtsig\-key\fR is KariDNS.)
+over the \fBkeys\fR of the \fBserver\fR statement that covers the address, as in
+BIND; an address without any is sent unsigned. An NS host has no element: write
+a \fBserver\fR statement for it.
 .IP \(bu 2
 \fBNot supported (a configuration error, not a silent no-op).\fR \fBtls
 <name>\fR (NOTIFY has no encrypted transport; it goes over UDP, or over TCP: see
@@ -3418,10 +3518,7 @@ in \fBoptions\fR only.
 \fIMeaning:\fR Local address of NOTIFY messages (no port: the 9.20 grammar has
 none, a \fBport\fR is an error). \fB*\fR = the system chooses. The \fBsource\fR
 of the \fBalso\-notify\fR list an address is written in wins over it, and the
-\fBnotify\-source\fR of a \fBserver\fR statement for the address wins over
-both. The KariDNS zone statement \fBnotify\-source <address>\fR keeps its old
-meaning (either family, no warning); \fBnotify\-source\-v6\fR of the same zone
-wins for IPv6.
+\fBnotify\-source\fR of a \fBserver\fR statement for the address wins over both.
 .TP 8
 \fBtransfer\-source ( <ipv4> | * );\fR, \fBtransfer\-source\-v6 ( <ipv6> | * );\fR
 \fIDefault:\fR \fB*\fR
@@ -3671,10 +3768,10 @@ What the options do on an authoritative server (the BIND source places are
 The TSIG key that signs the refresh check, the IXFR/AXFR request and the NOTIFY
 to that server, and verifies its answers. \fBPrecedence, highest first:\fR the
 \fBkey\fR written on the \fBprimaries\fR / \fBalso\-notify\fR element, the
-\fBkeys\fR of the \fBserver\fR statement, the zone's \fBtsig\-key\fR
-(KariDNS). The \fBkeys\fR of a server statement never makes an \fIincoming\fR
-NOTIFY from that server require a signature (BIND uses it for requests only); a
-\fBkey\fR written on a \fBprimaries\fR element still does, as before.
+\fBkeys\fR of the \fBserver\fR statement. The \fBkeys\fR of a server statement
+never makes an \fIincoming\fR NOTIFY from that server require a signature (BIND
+uses it for requests only); a \fBkey\fR written on a \fBprimaries\fR element
+still does, as before.
 .TP 8
 \fBtransfer\-source\fR, \fBtransfer\-source\-v6\fR, \fBnotify\-source\fR, \fBnotify\-source\-v6\fR
 Local address of the TCP connection to the server / of the NOTIFY to it (the UDP
@@ -3781,12 +3878,11 @@ failed: <reason>\fR (cannot connect, timed out, the connection was closed before
 the answer, the answer has an impossible length, the reply is not an answer to
 this NOTIFY, the answer fails TSIG verification ...). The NOTIFY is signed
 exactly as over UDP (the \fBkey\fR of the \fBalso\-notify\fR element, else the
-\fBkeys\fR of the \fBserver\fR statement, else the zone's \fBtsig\-key\fR; a
-fresh time signed for every attempt) and only an answer with the same ID and
-QNAME whose TSIG verifies (RFC 8945 section 5.3) counts. The answer is the
-peer's: its length is checked before it is read, and a peer that sends nothing,
-one octet at a time, or garbage holds only its own attempt for at most
-\fBnotify\-tcp\-timeout\fR seconds.
+\fBkeys\fR of the \fBserver\fR statement; a fresh time signed for every attempt)
+and only an answer with the same ID and QNAME whose TSIG verifies (RFC 8945
+section 5.3) counts. The answer is the peer's: its length is checked before it
+is read, and a peer that sends nothing, one octet at a time, or garbage holds
+only its own attempt for at most \fBnotify\-tcp\-timeout\fR seconds.
 .PP
 The connection leaves from the address a UDP NOTIFY would leave from: the
 \fBnotify\-source\fR of the server statement, else the \fBsource\fR of the
@@ -5255,7 +5351,7 @@ that is installed: it stays, so that a zone that is taken out of memory again
 keeps them; a zone that the cache manager takes out of memory gets a new one,
 built from the image that leaves, so the SOA question that follows does not read
 it again). The size of the answer on UDP is the one of the zone in memory (the
-EDNS size of the client, \fBudp\-bufsize\fR, 512 without EDNS). A summary that
+EDNS size of the client, \fBmax\-udp\-size\fR, 512 without EDNS). A summary that
 comes without an apex (the settings of the zone said \fBnotify no\fR and no
 \fBallow\-transfer\fR) gets one when a reload makes the zone keep it: after
 \fBkarictl reconfig\fR or SIGHUP the Backend asks the loader for the summary of
@@ -6878,11 +6974,11 @@ within a second: to the \fBalso\-notify\fR addresses (the zone's
 \fBALSO\-NOTIFY\fR metadata, the view's, options') and, unless \fBnotify
 explicit\fR, to the addresses of the NS hosts of the apex except the host named
 in the SOA MNAME (\fBnotify\-to\-soa\fR), exactly as for a zone in memory, with
-\fBnotify\-source\fR, the \fBserver\fR statement, the zone's \fBtsig\-key\fR,
-\fBnotify\-rate\fR and the retransmissions of RFC 1996 3.6. The addresses of an
-NS host come, in this order, from the glue of the apex (hosts inside the zone),
-from a zone of the view that is in memory (its image), and from the \fBaddresses
-the loader found in the database by name\fR (tag 22 of ZONE_BEGIN,
+\fBnotify\-source\fR, the \fBserver\fR statement, the key, \fBnotify\-rate\fR
+and the retransmissions of RFC 1996 3.6. The addresses of an NS host come, in
+this order, from the glue of the apex (hosts inside the zone), from a zone of
+the view that is in memory (its image), and from the \fBaddresses the loader
+found in the database by name\fR (tag 22 of ZONE_BEGIN,
 \fBkaridns\-dbloader(8)\fR; hosts outside the zone in any zone of the same
 source, whether that zone is in memory or not). They are kept with the apex
 block (only for a zone that sends NOTIFY to its NS hosts; at most 8 for a host,
@@ -7193,8 +7289,8 @@ from the \fBAXFR\-MASTER\-TSIG\fR metadata (it must be defined in
 undefined key). The data comes by AXFR/IXFR, never from \fBrecords\fR
 .TP 8
 \fBCONSUMER\fR
-a \fBcatalog consumer\fR: like a \fBzone { type slave; catalog\-zone yes; }\fR
-of \fBkaridns.conf\fR (RFC 9432); the member zones the catalog lists are
+a \fBcatalog consumer\fR: like a secondary zone of \fBkaridns.conf\fR that
+\fBcatalog\-zones\fR names (RFC 9432); the member zones the catalog lists are
 created, transferred from the same masters and removed again like those of a
 configured catalog zone. Masters and key as for \fBSLAVE\fR
 .TP 8
@@ -7453,8 +7549,9 @@ test tool.)
 .SS Address match lists (ACLs)
 \fBallow\-query\fR, \fBallow\-query\-on\fR, \fBallow\-transfer\fR,
 \fBallow\-update\fR and \fBallow\-notify\fR (in \fBoptions\fR, \fBview\fR and
-\fBzone\fR), \fBmatch\-clients\fR, \fBecs\-trusted\-resolvers\fR and \fBacl\fR
-take an address match list, as in BIND 9.20 (ARM "Address Match Lists"):
+\fBzone\fR), \fBmatch\-clients\fR, \fBmatch\-destinations\fR,
+\fBecs\-trusted\-resolvers\fR and \fBacl\fR take an address match list, as in
+BIND 9.20 (ARM "Address Match Lists"):
 .PP
 .RS 2
 .nf
@@ -7570,8 +7667,8 @@ NOTIFY is signed with. A catalog member has no \fBzone { }\fR: its primaries are
 those of its catalog zone (the primaries the transfer uses; the copy of the
 first one kept in the member is the fallback when the catalog zone is not in the
 view), with the key rule of a configured secondary (the key of the primaries
-element, else the \fBtsig\-key\fR of the catalog zone), so a NOTIFY from the
-primary of the catalog starts the member's refresh at once.
+element, else that of the \fBserver\fR statement), so a NOTIFY from the primary
+of the catalog starts the member's refresh at once.
 .PP
 \fBOrder of evaluation and \fBtransfer\-acl\-match\fB /
 \fBupdate\-acl\-match\fB.\fR Before this release KariDNS read
@@ -7591,14 +7688,6 @@ from 192.0.2.1) -- \fBmore permissive\fR
 \fIto keep the old meaning:\fR \fBtransfer\-acl\-match all;\fR in the zone (or
 write \fB{ !{ !192.0.2.1; any; }; key "k"; };\fR)
 .TP 8
-\fBallow\-transfer { 192.0.2.1; };\fR with \fBtsig\-key "k"\fR in the zone
-\fIbefore:\fR address \fBand\fR a request signed with the key
-.br
-\fInow (no *-acl-match):\fR unchanged: the list says who may ask, and a zone
-that has a \fBtsig\-key\fR and addresses in its list still needs a request
-signed with the \fBtsig\-key\fR (or a key of the list). With a list of keys
-only, the \fBtsig\-key\fR is one more key that may transfer, as before
-.TP 8
 \fBallow\-update { !192.0.2.9; 192.0.2.0/24; key "k"; };\fR
 \fIbefore:\fR the address list matched \fBor\fR the request was signed with a
 listed key (\fB!\fR entries only ever removed addresses)
@@ -7613,9 +7702,9 @@ addresses only, or keys only
 .br
 \fInow (no *-acl-match):\fR unchanged
 .PP
-\fBkaricheck conf\fR warns about the first and the third row for every zone that
-writes its own list (see karicheck(8)), so a configuration that has become more
-permissive is found before it is loaded. Writing \fBtransfer\-acl\-match
+\fBkaricheck conf\fR warns about the first and the second row for every zone
+that writes its own list (see karicheck(8)), so a configuration that has become
+more permissive is found before it is loaded. Writing \fBtransfer\-acl\-match
 any|all;\fR / \fBupdate\-acl\-match any|all;\fR keeps the meaning of the earlier
 releases exactly (\fBany\fR/\fBall\fR as described in the zone table): the list
 is then split into its address entries (evaluated in order, as above) and its
@@ -7708,11 +7797,12 @@ the built-in service table) is also left out with a warning ("its RDATA cannot
 be encoded"); the rest of the zone is served and transferred. \fBkaricheck\fR
 reports such a record as an error.
 .TP 8
-\fBfile\-format bind|tinydns;\fR
+\fBfile\-format tinydns;\fR
 \fIApplies to:\fR master
 .br
-\fIDescription:\fR \fBbind\fR (default) or \fBtinydns\fR (djbdns \fBdata\fR
-file). See TINYDNS ZONE FORMAT.
+\fIDescription:\fR The file is a djbdns \fBdata\fR file (KariDNS only; BIND's
+\fBmasterfile\-format\fR has no such value). Not written: a master file, as in
+BIND. See TINYDNS ZONE FORMAT.
 .TP 8
 \fBprimaries [ port <n> ] { ( <list> | <addr> [port <n>] ) [key <name>]; ... };\fR (also \fBmasters\fR)
 \fIApplies to:\fR slave, catalog
@@ -7720,38 +7810,30 @@ file). See TINYDNS ZONE FORMAT.
 \fIDescription:\fR Primary servers (BIND 9.20 ARM "primaries"; list names,
 \fBport\fR, \fBkey\fR, errors: see \fBalso\-notify\fR and
 \fBremote\-servers\fR). NOTIFY is accepted from any listed address, and when
-that address has a \fBkey\fR (or else the zone has \fBtsig\-key\fR) only when
-signed with it; the refresh and transfer ask the entries \fBin order\fR (a
-failure, an up-to-date answer or a primary that is behind goes on to the next;
-the first one that is ahead is transferred from): SOA, IXFR and AXFR requests to
-an entry are signed with its \fBkey\fR, else with the zone's \fBtsig\-key\fR,
-and the answers are verified with the same key (the \fBkey\fR of the primary
-wins over \fBtsig\-key\fR). An address may also be a prefix (\fB10.0.0.0/8\fR,
-as before: it only widens who may send NOTIFY; do not use it for the first
-entry). A list name is replaced by the addresses of the list. \fBtls\fR is a
-configuration error. \fBsource ( <ipv4> | * ) [ source\-v6 ... ]\fR before the
-braces is the local address of the connections to the addresses written in that
-statement (an address taken from a named list keeps that list's source). A later
-\fBprimaries\fR/\fBmasters\fR statement replaces the earlier one. Port default:
-\fBoptions { port }\fR (53 when not written; a catalog member uses the same
-default for the primary of its catalog zone). Transfer requests carry the EDNS
-EXPIRE option (RFC 7314); the returned value (capped by SOA EXPIRE) sets the
-zone's expire timer, so a secondary that transfers from another secondary
-expires no later than its source. The refresh sends IXFR (AXFR when the zone has
-no data yet, or after \fBkarictl retransfer\fR). Every message of the answer
-must carry the request's ID, QR=1 and OPCODE 0, and the first one the request's
-question (RFC 5936 \[u00A7]2.2.1); otherwise the transfer is rejected and
-logged. An answer with an error RCODE ends the transfer at once and is logged
-with the RCODE (and the TSIG error, when the primary rejected the zone's
-\fBtsig\-key\fR); a primary that answers IXFR with FORMERR or NOTIMP is asked
-once more with AXFR (RFC 1995 \[u00A7]4).
-.TP 8
-\fBtsig\-key "<name>";\fR
-\fIApplies to:\fR slave, master
-.br
-\fIDescription:\fR Key used to sign SOA/AXFR/IXFR requests to the primary. On a
-primary it is also accepted for incoming transfers. Outgoing NOTIFY messages of
-the zone are signed with it.
+that address has a \fBkey\fR (its own, else the \fBkeys\fR of the \fBserver\fR
+statement that covers it) only when signed with it; the refresh and transfer ask
+the entries \fBin order\fR (a failure, an up-to-date answer or a primary that is
+behind goes on to the next; the first one that is ahead is transferred from):
+SOA, IXFR and AXFR requests to an entry are signed with that key, and the
+answers are verified with the same key. An address may also be a prefix
+(\fB10.0.0.0/8\fR, as before: it only widens who may send NOTIFY; do not use it
+for the first entry). A list name is replaced by the addresses of the
+list. \fBtls\fR is a configuration error. \fBsource ( <ipv4> | * ) [
+source\-v6 ... ]\fR before the braces is the local address of the connections to
+the addresses written in that statement (an address taken from a named list
+keeps that list's source). A later \fBprimaries\fR/\fBmasters\fR statement
+replaces the earlier one. Port default: \fBoptions { port }\fR (53 when not
+written; a catalog member uses the same default for the primary of its catalog
+zone). Transfer requests carry the EDNS EXPIRE option (RFC 7314); the returned
+value (capped by SOA EXPIRE) sets the zone's expire timer, so a secondary that
+transfers from another secondary expires no later than its source. The refresh
+sends IXFR (AXFR when the zone has no data yet, or after \fBkarictl
+retransfer\fR). Every message of the answer must carry the request's ID, QR=1
+and OPCODE 0, and the first one the request's question (RFC 5936 \[u00A7]2.2.1);
+otherwise the transfer is rejected and logged. An answer with an error RCODE
+ends the transfer at once and is logged with the RCODE (and the TSIG error, when
+the primary rejected the key); a primary that answers IXFR with FORMERR or
+NOTIMP is asked once more with AXFR (RFC 1995 \[u00A7]4).
 .TP 8
 \fBallow\-query { <acl>; ... };\fR, \fBallow\-query\-on { <acl>; ... };\fR
 \fIApplies to:\fR all
@@ -7771,21 +7853,20 @@ REFUSED with EDE 18 otherwise. See Address match lists.
 .br
 \fIDescription:\fR Who may transfer the zone (AXFR/IXFR over TCP); replaces the
 \fBview\fR and \fBoptions\fR statements (written \fB{ }\fR it allows
-nobody). \fBWithout an \fBallow\-transfer\fB at any level and without
-\fBtsig\-key\fB, transfers are refused.\fR The list is evaluated in BIND's order
-(first match decides; a \fBkey\fR element matches a request signed with that
-key; the zone's \fBtsig\-key\fR still has to sign the request when the list has
-addresses); with \fBtransfer\-acl\-match\fR written it is the older "address and
-key" / "address or key" combination: see Address match lists. The outbound
-transfers that run at the same time are bounded by \fBtransfers\-out\fR
-(server-wide, default 10; see Transfer and NOTIFY options); there is no per-zone
-limit. The first message of an answer carries an OPT when the request had one
-(RFC 5936 \[u00A7]2.2.5). An IXFR request needs the client's SOA in the
-Authority section (RFC 1995 \[u00A7]3), otherwise it gets FORMERR; a client
-whose serial is the same as or newer than the zone's (RFC 1982 comparison) gets
-the current SOA only (RFC 1995 \[u00A7]2), also over UDP. A transfer request for
-a zone that has no data yet (a secondary before its first transfer) gets
-SERVFAIL with EDE 14 (Not Ready).
+nobody). \fBWithout an \fBallow\-transfer\fB at any level, transfers are
+refused.\fR The list is evaluated in BIND's order (first match decides; a
+\fBkey\fR element matches a request signed with that key; to ask for an address
+\fBand\fR a key write \fB{ !{ !192.0.2.0/24; any; }; key "k"; };\fR); with
+\fBtransfer\-acl\-match\fR written it is the older "address and key" / "address
+or key" combination: see Address match lists. The outbound transfers that run at
+the same time are bounded by \fBtransfers\-out\fR (server-wide, default 10; see
+Transfer and NOTIFY options); there is no per-zone limit. The first message of
+an answer carries an OPT when the request had one (RFC 5936 \[u00A7]2.2.5). An
+IXFR request needs the client's SOA in the Authority section (RFC 1995
+\[u00A7]3), otherwise it gets FORMERR; a client whose serial is the same as or
+newer than the zone's (RFC 1982 comparison) gets the current SOA only (RFC 1995
+\[u00A7]2), also over UDP. A transfer request for a zone that has no data yet (a
+secondary before its first transfer) gets SERVFAIL with EDE 14 (Not Ready).
 .TP 8
 \fBalso\-notify [ port <n> ] { <addr> [port <n>] [key <name>]; <list>; ... };\fR
 \fIApplies to:\fR master
@@ -7801,11 +7882,12 @@ transfer. Each NOTIFY goes over UDP (over TCP for a server with \fBtcp\-only
 yes\fR, see NOTIFY over TCP) and is retransmitted until the server answers with
 the same ID and QNAME from the address and port it was sent to (RFC 1996
 \[u00A7]3.6); see \fBnotify\-retries\fR (by default 2 retransmissions 5 s apart,
-then TCP). When the zone has \fBtsig\-key\fR, every NOTIFY is signed with that
-key and only an answer whose TSIG verifies ends the exchange (RFC 8945
-\[u00A7]5.4); an answer that fails verification is logged and ignored, and the
-NOTIFY is made over TCP at once. A NOTIFY that gets no answer over UDP after the
-last retransmission is made once over TCP.
+then TCP). A NOTIFY to a server with a key (the \fBkey\fR of the element, else
+the \fBkeys\fR of its \fBserver\fR statement) is signed, and only an answer
+whose TSIG verifies ends the exchange (RFC 8945 \[u00A7]5.4); an answer that
+fails verification is logged and ignored, and the NOTIFY is made over TCP at
+once. A NOTIFY that gets no answer over UDP after the last retransmission is
+made once over TCP.
 .TP 8
 \fBnotify yes|no|explicit|primary\-only|master\-only;\fR
 \fIApplies to:\fR master, slave
@@ -7847,14 +7929,14 @@ meant \fBall\fR). The options are what the database loader writes for database
 zones, whose settings are evaluated as before (see "Settings of database
 zones"). \fBkaricheck conf\fR warns when a list has become more permissive.
 .TP 8
-\fBnotify\-source "<addr>";\fR
+\fBnotify\-source ( <ipv4> | * );\fR, \fBnotify\-source\-v6 ( <ipv6> | * );\fR
 \fIApplies to:\fR master
 .br
-\fIDescription:\fR Source address of outgoing NOTIFY messages (either family;
-BIND's \fBnotify\-source\fR / \fBnotify\-source\-v6\fR and the other transfer
-and NOTIFY options -- \fBtransfer\-source\fR, \fBmin\-refresh\-time\fR,
-\fBmax\-transfer\-time\-in\fR, \fBmulti\-master\fR, \fBrequest\-ixfr\fR, ... --
-are also written in a \fBzone\fR, see Transfer and NOTIFY options).
+\fIDescription:\fR Source address of outgoing NOTIFY messages (these and the
+other transfer and NOTIFY options -- \fBtransfer\-source\fR,
+\fBmin\-refresh\-time\fR, \fBmax\-transfer\-time\-in\fR, \fBmulti\-master\fR,
+\fBrequest\-ixfr\fR, ... -- are also written in a \fBzone\fR, see Transfer and
+NOTIFY options).
 .TP 8
 \fBallow\-update { <acl>; key "<name>"; ... };\fR
 \fIApplies to:\fR master
@@ -7887,16 +7969,6 @@ some clients do not count in a prerequisite, nor as the last NS record of the
 zone, which is never deleted. An update that changes nothing (only
 prerequisites, or only ignored or already present records) answers NOERROR
 without changing the serial or sending NOTIFY.
-.TP 8
-\fBcatalog\-zone yes;\fR
-\fIApplies to:\fR master, slave
-.br
-\fIDescription:\fR Marks the zone as a catalog zone (RFC 9432, schema version 2:
-exactly one \fBversion.<zone> TXT "2"\fR is required; a second version TXT
-record makes the catalog zone broken and it is not processed, RFC 9432
-\[u00A7]4.1, \[u00A7]5.1). Member zones listed under \fBzones.<zone>\fR are
-served as secondary zones that transfer from the catalog zone's first
-\fBmasters\fR entry.
 .TP 8
 \fBrate\-limit { ... };\fR
 \fIApplies to:\fR all
@@ -7997,16 +8069,18 @@ and enforced as \fBforward\-timeout\fR: from when the worker read the query, the
 time in the server's queue included, with the same drops.
 .SH TRANSPORT TUNING (TCP MSS / WINDOW, UDP PAYLOAD SIZE)
 These directives correspond to \fBdag\fR's \fB+tcp\-mss\fR, \fB+tcp\-window\fR
-and \fB+bufsize\fR. Each has a server-wide form in \fBoptions {}\fR and a
-per-zone override in \fBzone {}\fR. All of them default to "not set", which
-keeps the previous behaviour (OS defaults for TCP, a 1232-byte UDP payload cap).
+and \fB+bufsize\fR. Each has a server-wide form in \fBoptions {}\fR (BIND's
+names, and \fBtcp\-mss\fR) and a per-zone override in \fBzone {}\fR (KariDNS
+only). All of them default to "not set": OS defaults for TCP, a 1232-byte UDP
+payload cap.
 .PP
 .RS 2
 .nf
 options {
-    tcp\-mss 1220;          # 536..65495
-    tcp\-window 256K;       # 4K..64M, K/M suffix allowed
-    udp\-bufsize 1232;      # 512..4096
+    tcp\-mss 1220;             # 536..65495
+    tcp\-receive\-buffer 256K;  # K/M suffix allowed; at least 4096
+    tcp\-send\-buffer 256K;
+    max\-udp\-size 1232;        # 512..4096
 };
 \&
 zone "example.com" {
@@ -8020,12 +8094,13 @@ zone "example.com" {
 .fi
 .RE
 .PP
-Out-of-range or malformed values (\fB1k\fR for an MSS, \fB2MB\fR,
-\fB65M\fR, ...) are rejected at load time instead of being clamped, so a tuning
-setting can never be silently ignored.
+Malformed values (\fB1k\fR for an MSS, \fB2MB\fR, ...) are rejected at load
+time, and so are out-of-range values of \fBtcp\-mss\fR and the \fBzone\-*\fR
+directives. The directives with BIND's names take a value that is out of range
+to the nearest limit, as BIND does.
 .TP 8
-\fBtcp\-window\fR
-\fIApplied to:\fR \fBSO_RCVBUF\fR and \fBSO_SNDBUF\fR of every TCP listener
+\fBtcp\-receive\-buffer\fR / \fBtcp\-send\-buffer\fR
+\fIApplied to:\fR \fBSO_RCVBUF\fR / \fBSO_SNDBUF\fR of every TCP listener
 .br
 \fIWhen:\fR before \fBlisten()\fR
 .br
@@ -8065,7 +8140,7 @@ handshake.
 \fIEffect:\fR Send buffer; the setting that matters for large responses and
 AXFR/IXFR. Applied before the transfer thread takes over the connection.
 .TP 8
-\fBudp\-bufsize\fR / \fBzone\-udp\-bufsize\fR
+\fBmax\-udp\-size\fR / \fBzone\-udp\-bufsize\fR
 \fIApplied to:\fR UDP response size cap and the payload size advertised in the
 response OPT
 .br
@@ -8101,11 +8176,11 @@ tuning.
 client can query more than one zone over the same connection. The buffers are
 switched per query, and only when the value changes. A query for a zone without
 \fBzone\-tcp\-window\fR / \fBzone\-tcp\-sndbuf\fR puts back the value the socket
-had before any zone setting was applied (that is, the \fBtcp\-window\fR value or
-the OS default).
+had before any zone setting was applied (that is, the \fBoptions\fR value or the
+OS default).
 .IP \(bu 2
-Values above \fBkern.ipc.maxsockbuf\fR are truncated by the kernel;
-\fBtcp\-window\fR logs a warning when that happens.
+Values above \fBkern.ipc.maxsockbuf\fR are truncated by the kernel; for the
+buffers of \fBoptions\fR the server logs a warning when that happens.
 .PP
 When no zone uses \fBzone\-tcp\-*\fR, the TCP query path does no extra zone
 lookup and no \fBsetsockopt()\fR calls.
@@ -8122,13 +8197,13 @@ l lw(27) lw(28).
 \&Socket option	\&Value used	\&When
 _
 \&\fBSO_RCVBUF\fR	T{
-\fBzone\-tcp\-window\fR, else \fBtcp\-window\fR
+\fBzone\-tcp\-window\fR, else \fBtcp\-receive\-buffer\fR
 T}	T{
 before \fBconnect()\fR, so it covers the window advertised in the SYN; this is
 the one that speeds up receiving a large AXFR/IXFR
 T}
 \&\fBSO_SNDBUF\fR	T{
-\fBzone\-tcp\-sndbuf\fR, else \fBtcp\-window\fR
+\fBzone\-tcp\-sndbuf\fR, else \fBtcp\-send\-buffer\fR
 T}	\&before \fBconnect()\fR
 \&\fBTCP_MAXSEG\fR	\&\fBzone\-tcp\-mss\fR, else \fBtcp\-mss\fR	T{
 after \fBconnect()\fR: lowers the send MSS only, for the same FreeBSD reason as
@@ -8402,8 +8477,8 @@ T{
 \fBallow\-transfer { <addresses> key "<name>"; ... };\fR and
 \fBtransfer\-acl\-match\fR
 T}	T{
-the zone has an \fBallow\-transfer\fR (or a \fBtsig\-key\fR, which on a primary
-may also transfer): the addresses (with their \fB!\fR), the key \fInames\fR
+the zone has an \fBallow\-transfer\fR: the addresses (with their \fB!\fR), the
+key \fInames\fR
 T}
 \&\fBecs\-trusted\-resolvers { ... };\fR	T{
 the zone or \fBoptions\fR has the list and the zone's own data has none
@@ -8437,7 +8512,7 @@ primary does and needs no \fBlocation\-tags\fR of its own for the zone.
 that does not parse is dropped with a warning), and merged with the zone as the
 secondary has it: \fBa statement written in the secondary's own \fBzone {}\fB >
 the received statement > the secondary's \fBoptions\fB\fR. Statements the
-secondary does not take from the primary (\fBmasters\fR, \fBtsig\-key\fR,
+secondary does not take from the primary (\fBmasters\fR,
 \fBalso\-notify\fR, ...) are parsed and ignored. A TSIG key name in the received
 \fBallow\-transfer\fR is valid only if the secondary defines that key; otherwise
 that ACL fails closed (\fBnone\fR, logged and shown by \fBzonestatus\fR) while
@@ -8458,26 +8533,27 @@ the secondary with its next transfer.
 \fBWarning:\fR Over an unsigned transfer a path attacker (or anybody who can
 answer instead of the primary) can change the ACLs of the secondary: widen
 \fBallow\-transfer\fR, add a trusted ECS resolver. Sign the transfer with a TSIG
-key (\fBtsig\-key\fR in the secondary's zone, \fBallow\-transfer { key ...; }\fR
-on the primary) whenever the settings are accepted, or write the statements that
-matter in the secondary's own \fBzone {}\fR (they win) or set
+key (the \fBkey\fR of the secondary's \fBprimaries\fR, \fBallow\-transfer {
+key ...; }\fR on the primary) whenever the settings are accepted, or write the
+statements that matter in the secondary's own \fBzone {}\fR (they win) or set
 \fBprimary\-settings no;\fR. The server names each secondary zone whose transfer
 is not signed at \fBdebug 1\fR (category \fBconfig\fR).
 .RE
 .SS Forward and program zones: not applied upstream
 The TCP connection a \fBtype forward;\fR zone opens to its forwarder (the
 fallback after a truncated UDP answer) does not use \fBzone\-tcp\-*\fR /
-\fBtcp\-mss\fR / \fBtcp\-window\fR; it keeps the OS defaults. The right values
-for that connection depend on the forwarder and the path to it, not on the
-zone's settings. A \fBtype program;\fR zone talks to its program over a pipe, so
-there is no TCP connection to tune. In both cases the settings still apply to
-the client's connection to KariDNS, like for any other zone.
+\fBtcp\-mss\fR / \fBtcp\-receive\-buffer\fR / \fBtcp\-send\-buffer\fR; it keeps
+the OS defaults. The right values for that connection depend on the forwarder
+and the path to it, not on the zone's settings. A \fBtype program;\fR zone talks
+to its program over a pipe, so there is no TCP connection to tune. In both cases
+the settings still apply to the client's connection to KariDNS, like for any
+other zone.
 .PP
 Per-zone UDP \fIsocket\fR buffers are not possible: all zones share the same UDP
-sockets. The server-wide \fBudp\-recvbuf\-size\fR / \fBudp\-sndbuf\-size\fR stay
-the knobs for those. What can be set per zone on UDP is the EDNS payload size
-(\fBzone\-udp\-bufsize\fR). Values above 1232 risk IP fragmentation on paths
-with a smaller MTU (this is the reason for the DNS Flag Day 2020 default); lower
-values push more answers to TCP.
+sockets. The server-wide \fBudp\-receive\-buffer\fR / \fBudp\-send\-buffer\fR
+stay the knobs for those. What can be set per zone on UDP is the EDNS payload
+size (\fBzone\-udp\-bufsize\fR). Values above 1232 risk IP fragmentation on
+paths with a smaller MTU (this is the reason for the DNS Flag Day 2020 default);
+lower values push more answers to TCP.
 .SH SEE ALSO
 karidns(8), karicheck(8), karictl(8)

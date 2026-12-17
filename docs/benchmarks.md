@@ -9,7 +9,7 @@ The short version, for one server machine with 8 logical CPUs and a 1 Gbit/s net
 - **With ordinary answers KariDNS 0.7.0 and NSD both reach the limit of the network card**, about 770,000 answers a second.
   This comparison cannot say which of the two is faster.
 - **With short answers NSD is the faster one on 4 CPUs**: by 5 to 30 % at 192 flows, most with 20,000 zones.
-- **0.7.0 against 0.6.2**: 1.4 to 2.3 times the clean rate in these tables, where the network card stops 0.7.0 in many cells.
+- **0.7.0 against 0.6.2**: 1.3 to 2.3 times the clean rate in these tables, where the network card stops 0.7.0 in many cells.
 - **SQLite3 and PostgreSQL** zones are answered at the rate of zone files with 1 and 100 zones, and about 7 to 9 % below it
   with 20,000 zones on 4 CPUs.
 - **100 million zones (1 billion records)** are served from one machine with 16 GB of memory, with the limits of section 5.
@@ -206,7 +206,7 @@ were made for few zones: with 20,000 they answered a few thousand queries a seco
 | 0.0.5 | 171 (189) | 214 (237) | 171 (189) | >= 192 (213) | 3 L | 3 L |
 | 0.4.2 | 355 (444) | 397 (440) | 270 L | 270 L | 2 L | 2 L |
 | 0.5.0 | 408 (453) | 420 (466) | 215 L | 190 L | 1 L | 1 L |
-| 0.6.2 | 436 (484) | 445 (556) | - | - | 422 (468) | 466 (518) |
+| 0.6.2 | 436 (484) | 445 (556) | 518 (575) | - | 422 (468) | 466 (518) |
 | 0.7.0 | 697 (774) | 693 (770) | 697 (774) | >= 694 (770) | 699 (776) | >= 693 (770) |
 | 0.6.2, SQLite3 | 450 (500) | 497 (552) | 514 (571) | 488 (542) | 480 (533) | 491 (545) |
 | 0.7.0, SQLite3 | 694 (770) | >= 694 (770) | 698 (775) | 693 (770) | 700 (777) | >= 693 (770) |

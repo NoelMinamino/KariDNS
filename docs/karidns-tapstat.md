@@ -34,7 +34,7 @@ karidns-tapstat -V | -h
 
 It works in one of two ways:
 
-- `-s socket` — it listens on a UNIX domain socket as a **Frame Streams** receiver. `karidns` (or any dnstap sender) connects to that socket (`dnstap { socket "..."; }`), the two sides run the bidirectional handshake (the sender's READY, the receiver's ACCEPT, the sender's START), data frames follow, and the sender ends with STOP, which the receiver answers with FINISH. Every `-i` seconds it writes a summary and starts over. A sender that goes away is simply reconnected by `karidns`; several senders may be connected at once (up to 16), and their frames are added together.
+- `-s socket` — it listens on a UNIX domain socket as a **Frame Streams** receiver. `karidns` (or any dnstap sender) connects to that socket (`dnstap { auth; }; dnstap-output unix "...";`), the two sides run the bidirectional handshake (the sender's READY, the receiver's ACCEPT, the sender's START), data frames follow, and the sender ends with STOP, which the receiver answers with FINISH. Every `-i` seconds it writes a summary and starts over. A sender that goes away is simply reconnected by `karidns`; several senders may be connected at once (up to 16), and their frames are added together.
 - `-r file` — it reads a Frame Streams file (START, data frames, optional STOP; `-` reads standard input) and writes one summary at the end.
 
 The summary goes to standard output, or, with `-o`, into a file that is replaced atomically. Nothing is uploaded or sent anywhere: files and standard output only.
@@ -47,7 +47,7 @@ Everything on the socket and in the file is treated as hostile: Frame Streams le
 
 ### What is counted
 
-`karidns` sends `AUTH_QUERY` and `AUTH_RESPONSE` messages (`dnstap { log-queries yes; log-responses yes; }`; both by default).
+`karidns` sends `AUTH_QUERY` and `AUTH_RESPONSE` messages (`dnstap { auth; };`, or `auth query;` / `auth response;` for one of them).
 
 - The zone, qname, qtype and client tables count the messages of one type, chosen with `-t`: `response` (default) or `query`. With `-t response` the messages of the other type are only counted in the totals. If `karidns` is set to log queries only, use `-t query`.
 - The rcode table always counts `AUTH_RESPONSE` messages (a query has no response code). It is the low four bits of the DNS header (RFC 1035 section 4.1.1); the EDNS extended part (RFC 6891) is not added.
@@ -166,9 +166,9 @@ karidns-tapstat -s /var/run/karidns/tapstat.sock -z example.test,example.org -i 
 with, in `karidns.conf`:
 
 ```text
-dnstap {
-    socket "/var/run/karidns/tapstat.sock";
-    log-responses yes;
+options {
+    dnstap { auth response; };
+    dnstap-output unix "/var/run/karidns/tapstat.sock";
 };
 ```
 

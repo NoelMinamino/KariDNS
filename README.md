@@ -413,7 +413,8 @@ A representative example. Every configuration statement and option is listed in 
 ```
 options {
     port 53;
-    bind-address { 127.0.0.1; 192.0.2.1; };
+    listen-on { 127.0.0.1; 192.0.2.1; };
+    listen-on-v6 { none; }; # without it IPv6 is open on all addresses, as in BIND
     user "bind";
     group "bind";
 
@@ -421,7 +422,7 @@ options {
     tcp-connection-reuse yes;
     tcp-idle-timeout 100; # units of 100 ms, as in BIND (10 s); "10000ms" is also accepted
     minimal-any yes;
-    nsid "karidns-node-01";
+    server-id "karidns-node-01"; # NSID and id.server
 
     # RFC 9018 DNS Server Cookies (SipHash-2-4). Use the SAME secret on every server of an anycast set.
     # 128-bit = 32 hex digits, e.g. from: openssl rand -hex 16
@@ -446,9 +447,13 @@ key "tsig-key-primary" {
     secret "c2VjcmV0LWtleS1leGFtcGxlCg==";
 };
 
-control-channel {
+key "karictl" {
     algorithm hmac-sha256;
     secret "Y29udHJvbC1zZWNyZXQta2V5Cg==";
+};
+
+control-channel {
+    keys { "karictl"; };
 };
 
 logging {
@@ -464,7 +469,6 @@ logging {
 zone "example.com" {
     type master;
     file "master/example.com.zone";
-    file-format bind; # "bind" (default) or "tinydns"
     also-notify { 198.51.100.2 port 53; };
     allow-transfer { key "tsig-key-primary"; };
 };
@@ -479,8 +483,7 @@ zone "tinydns.example.com" {
 zone "slave.example.net" {
     type slave;
     file "slave/slave.example.net.zone";
-    masters { 192.0.2.100 port 53; };
-    tsig-key "tsig-key-primary";
+    primaries { 192.0.2.100 port 53 key "tsig-key-primary"; };
 };
 
 # Transparent forward zone

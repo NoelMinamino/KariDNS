@@ -15,7 +15,7 @@ KariDNS supports three steering mechanisms tailored for authoritative DNS deploy
 
 | Feature | tinydns `location` (`%`) | BIND `$LOCATION` | BIND `$ECS-SUBNET` |
 | :--- | :--- | :--- | :--- |
-| **Zone Format** | tinydns data file (`file-format tinydns;`) | Standard BIND zone (`file-format bind;`) | Standard BIND zone (`file-format bind;`) |
+| **Zone Format** | tinydns data file (`file-format tinydns;`) | Standard BIND zone (the default) | Standard BIND zone (the default) |
 | **Client Identifier** | Direct Client Source IP (IPv4) | Direct Client Source IP (IPv4 & IPv6) | EDNS Client Subnet (IPv4 & IPv6, RFC 7871) |
 | **Granularity** | Record-level | Record-level | Record-level |
 | **Tagging Syntax** | Trailing `:loc` field (e.g. `::in`) | In-band `$LOCATION <tag>` directive | In-band `$ECS-SUBNET <tag>` directive |
@@ -125,7 +125,8 @@ ECS processing requires enabling `ecs-enable` and declaring authorized recursive
 ```text
 options {
     port 53;
-    bind-address { 0.0.0.0; ::; };
+    listen-on { any; };
+    listen-on-v6 { any; };
 
     # Enable ECS processing globally
     ecs-enable yes;
