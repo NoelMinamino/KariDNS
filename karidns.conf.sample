@@ -76,9 +76,9 @@ options {
     // catalog-zones { zone "catalog.example"; };   // catalog-zone yes; と同じ
 
     // UDPソケットバッファサイズ (未指定時のデフォルト: 4M)
-    // OSの上限値(kern.ipc.maxsockbuf sysctl)を超えると切り詰められます
-    udp-recvbuf-size 4M;
-    udp-sndbuf-size 4M;
+    // OSの上限値(kern.ipc.maxsockbuf sysctl)を超えると切り詰められます (実際の大きさは karictl ipcstats で確認できます)
+    // udp-recvbuf-size 4M;
+    // udp-sndbuf-size 4M;
 
     // TCP / UDP の転送パラメータ (未指定時は OS 既定値、UDP ペイロード上限は 1232)
     // tcp-window は listen ソケットに設定するため、変更の反映には再起動が必要です
@@ -148,17 +148,17 @@ logging {
 
 // karictl コントロールチャネルの設定
 // karictlコマンドによる動的リロードやステータス確認を許可する場合に設定します
-control-channel {
-    // コントロール用UNIXドメインソケットパス (未指定時は /var/run/karidns/control.sock)
-    // 一般ユーザーで起動する場合は書き込み可能なディレクトリを指定する
-    // (bindできない場合は起動エラーになる)
-    // socket "/var/run/karidns/control.sock";
-    algorithm "hmac-sha256";
-    // karictl.conf側の key "karictl" に設定した secret と一致させてください
-    // 下の値はプレースホルダです (このままだと起動エラーになります)。
-    // 必ず `openssl rand -base64 32` の出力に置き換えてください
-    secret "UkVQTEFDRS1NRTpvcGVuc3NsLXJhbmQtYmFzZTY0LTMy";
-};
+// (使うときは下の行のコメントを外し、secret を `openssl rand -base64 32` の出力に置き換えてください。
+// プレースホルダのままだと起動エラーになります)
+// control-channel {
+//     // コントロール用UNIXドメインソケットパス (未指定時は /var/run/karidns/control.sock)
+//     // 一般ユーザーで起動する場合は書き込み可能なディレクトリを指定する
+//     // (bindできない場合は起動エラーになる)
+//     // socket "/var/run/karidns/control.sock";
+//     algorithm "hmac-sha256";
+//     // karictl.conf側の key "karictl" に設定した secret と一致させてください
+//     secret "UkVQTEFDRS1NRTpvcGVuc3NsLXJhbmQtYmFzZTY0LTMy";
+// };
 
 // 制限付きのキー (control-channel の keys { })。Web 画面などに、状態の確認とゾーン 1 つの reload だけを許す鍵を渡せます。
 // 鍵は TSIG と同じトップレベルの key 文で定義し、keys { } で列挙します (上の secret は従来どおり全権の鍵です)。
@@ -179,12 +179,12 @@ control-channel {
 // include "/usr/local/etc/karidns/keys.conf";
 
 // ゾーン転送(AXFR)やNOTIFYで使用するTSIGキー
-key "tsig-key-example" {
-    algorithm "hmac-sha256";
-    // プレースホルダです。`openssl rand -base64 32` の出力に置き換えてください
-    // (この鍵を ACL、update-policy、zone の tsig-key で使うと、プレースホルダのままでは起動エラーになります。誰も使わない鍵は警告だけです)
-    secret "UkVQTEFDRS1NRTpvcGVuc3NsLXJhbmQtYmFzZTY0LTMy";
-};
+// (使うときは下の行のコメントを外し、secret を `openssl rand -base64 32` の出力に置き換えてください。プレースホルダのままの鍵を
+// ACL、update-policy、zone の tsig-key で使うと起動エラーになります。誰も使わない鍵は警告だけです)
+// key "tsig-key-example" {
+//     algorithm "hmac-sha256";
+//     secret "UkVQTEFDRS1NRTpvcGVuc3NsLXJhbmQtYmFzZTY0LTMy";
+// };
 
 // 相手サーバーごとの設定 (BIND の server 文)。アドレスまたはプレフィックスで指定し、最も長く一致するものが使われます。
 // keys はそのサーバーへの転送要求・更新確認・NOTIFY に署名する鍵です (primaries / also-notify の key が優先、zone の tsig-key より優先)。

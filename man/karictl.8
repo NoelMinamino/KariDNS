@@ -725,20 +725,21 @@ the largest size requested (\fBudp\-recvbuf\-size\fR, \fBudp\-sndbuf\-size\fR),
 \fBgot\fR the smallest size any socket of the kind has (0: not set yet; a UDP
 socket is set when its router has started). A \fBgot\fR below \fBasked\fR means
 the kernel limit \fBkern.ipc.maxsockbuf\fR held the request down (the server
-asks for the most the kernel takes; the start-up \fBWARNING\fR says which value
-to set).
+asks for the most the kernel takes; a start-up line at \fBdebug 1\fR says which
+value to set).
 .PP
 A queue is full when the worker (or the router) does not read it as fast as it
 is filled: a CPU that is busy with something else, or buffers that are too
 small. The size of the queues is \fBudp\-recvbuf\-size\fR /
 \fBudp\-sndbuf\-size\fR; when the kernel did not give the size asked for the
-server says so at start-up (\fB[IPC] WARNING\fR, see \fBudp\-recvbuf\-size\fR in
-\fBkaridns(8)\fR) and the sysctls \fBkern.ipc.maxsockbuf\fR,
-\fBnet.local.dgram.recvspace\fR and \fBnet.local.dgram.maxdgram\fR are the ones
-to raise. A datagram that the kernel drops at a full UDP socket of the router
-(before the router has read it) is in \fBnetstat \-s \-p udp\fR ("dropped due to
-full socket buffers"), not here. Every drop is also logged, once a second at the
-most (\fB[Frontend\->Backend IPC] dropped N UDP message(s): ...\fR).
+server says so at start-up (an \fB[IPC]\fR line at \fBdebug 1\fR, see
+\fBudp\-recvbuf\-size\fR in \fBkaridns(8)\fR) and the sysctls
+\fBkern.ipc.maxsockbuf\fR, \fBnet.local.dgram.recvspace\fR and
+\fBnet.local.dgram.maxdgram\fR are the ones to raise. A datagram that the kernel
+drops at a full UDP socket of the router (before the router has read it) is in
+\fBnetstat \-s \-p udp\fR ("dropped due to full socket buffers"), not
+here. Every drop is also logged, once a second at the most
+(\fB[Frontend\->Backend IPC] dropped N UDP message(s): ...\fR).
 .PP
 .RS 2
 .nf
@@ -1781,8 +1782,8 @@ reload needed)
 .TP 8
 \fBstore.fs.blksize\fR, \fB.recordsize_warning\fR
 \fBst_blksize\fR of a table file (on ZFS the record size of the dataset) and 1
-when it is above 32 KiB (the server says so in syslog; see "The zone store" in
-karidns.md)
+when it is above 32 KiB (the server says so at \fBdebug 1\fR; see "The zone
+store" in karidns.md)
 .TP 8
 \fBstore.fs.align_bytes\fR, \fB.align_pads\fR, \fB.align_pad_bytes\fR
 The record size the images are aligned to (COPY mode on ZFS: an image that would

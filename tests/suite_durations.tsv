@@ -90,6 +90,7 @@ tests/run_cname_child_zone_test.sh	0
 tests/run_compressed_qname_test.sh	1
 tests/run_config_acl_bool_test.sh	2
 tests/run_config_duplicate_rejection_test.sh	1
+tests/run_config_messages_test.sh	12
 tests/run_configure_test.sh	27
 tests/run_control_adversary_test.sh	7
 tests/run_coverage_merge_test.sh	0

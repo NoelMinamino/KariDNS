@@ -317,13 +317,17 @@ conf_case zones_nofile  zones 1 "Could not open file" 'zone "m.example" { type m
 zone "s.example" { type slave; file "s"; masters { 192.0.2.1; }; };'
 out=$("$KC" conf /nonexistent/x.conf 2>&1); rc=$?
 check "conf:missing" 1 "Could not open file" "$out" "$rc"
-# the shipped sample is not usable as it is: the control-channel secret is still the placeholder, which is an error (a key nobody uses only warns)
+# the shipped sample loads as it is, without a warning (0.7.1: the blocks with a placeholder secret are comments)
 out=$("$KC" conf karidns.conf.sample 2>&1); rc=$?
-check "conf:sample-placeholder" 1 "control-channel: secret is still the sample placeholder" "$out" "$rc"
-# with a real secret in the control-channel (the 2nd and 3rd secrets of the sample are keys: one unused, which only warns) it loads
-perl -pe 'if (!$d && s/UkVQTEFDRS1NRTpvcGVuc3NsLXJhbmQtYmFzZTY0LTMy/c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0/) { $d = 1 }' karidns.conf.sample > "$TMP/sample_real.conf"
-out=$("$KC" conf "$TMP/sample_real.conf" 2>&1); rc=$?
 check "conf:sample" 0 "is valid" "$out" "$rc"
+[ -z "$("$KC" conf karidns.conf.sample 2>&1 >/dev/null)" ] && rc=0 || rc=1
+check "conf:sample-silent" 0 "" "" "$rc"
+# the control-channel block without its comment signs: the placeholder is an error; the key block: a key nobody uses only warns
+perl -ne '$in = 1 if m{^// control-channel \{}; s{^// ?}{} if $in; print; $in = 0 if /^\};/' karidns.conf.sample > "$TMP/sample_ctl.conf"
+out=$("$KC" conf "$TMP/sample_ctl.conf" 2>&1); rc=$?
+check "conf:sample-placeholder" 1 "control-channel: secret is still the sample placeholder" "$out" "$rc"
+perl -ne '$in = 1 if m{^// key "tsig-key-example" \{}; s{^// ?}{} if $in; print; $in = 0 if /^\};/' karidns.conf.sample > "$TMP/sample_key.conf"
+out=$("$KC" conf "$TMP/sample_key.conf" 2>&1); rc=$?
 check "conf:sample-unused-key-warning" 0 "key 'tsig-key-example': secret is still the sample placeholder" "$out" "$rc"
 # a key that an ACL uses with the placeholder is an error
 printf 'key "k" { algorithm hmac-sha256; secret "UkVQTEFDRS1NRTpvcGVuc3NsLXJhbmQtYmFzZTY0LTMy"; };\nzone "z.example" { type master; file "z"; allow-transfer { key k; }; };\n' > "$TMP/used_key.conf"

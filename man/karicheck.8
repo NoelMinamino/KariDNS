@@ -250,8 +250,8 @@ gives a warning. \fBupdate\-policy\fR rules are checked (an unsupported
 \fBdeny\fR, \fBlocal\fR, a count such as \fBA(3)\fR, and \fBallow\-update\fR in
 the same zone are errors; an unsupported \fBgrant\fR is dropped with a
 warning). What is accepted without effect gives a warning (\fBcheck\-sibling\fR,
-\fBcheck\-spf\fR, \fBedns\-udp\-size\fR, \fBtcp\-keepalive\-timeout\fR,
-\fBfstrm\-set\-*\fR, \fBdefault\-primaries\fR).
+\fBcheck\-spf\fR, \fBtcp\-keepalive\-timeout\fR, \fBfstrm\-set\-*\fR,
+\fBdefault\-primaries\fR).
 .IP \(bu 2
 \fBcontrol\-channel { keys { } }\fR (karidns(8) "Restricted control keys"): an
 \fBallow\-group\fR that names no group (or a bad gid) is an error with file and
@@ -307,19 +307,24 @@ recommends an absolute path), and the relative \fBfile\fR, \fBinclude\fR,
 \fBpid\-file\fR and log paths are resolved against it as \fBkaridns\fR does. A
 class after a zone or view name is accepted when it is \fBIN\fR and an error
 with file and line otherwise (\fBzone 'x.test.': class 'CH' is not supported
-(only IN)\fR). The zone types \fBhint\fR, \fBstub\fR, \fBstatic\-stub\fR,
-\fBmirror\fR, \fBredirect\fR (and \fBdelegation\-only\fR) give a warning with
-file and line (\fBthe zone is not loaded\fR) and the rest of their block is
-skipped, so a stock BIND \fBnamed.conf\fR passes with warnings
-only. \fBin\-view\fR is checked as BIND does (\fBlib/isccfg/check.c\fR): the
-zone must exist in a view that is defined earlier -- as a \fBzone { }\fR of it,
-or, when that view takes zones from the database or has a catalog zone, as a
-name that is looked for in the database or the catalog at run time and so cannot
-be checked here (\fB'in\-view' zone 'x.test.' does not exist in view 'v1', or
-view 'v1' is not yet defined\fR; a type that cannot be shared in KariDNS gives
-its own message), only \fBin\-view\fR, \fBforward\fR and \fBforwarders\fR may be
-written with it (\fBzone 'x.test.': 'in\-view' used with incompatible zone
-options\fR; \fBallow\-query\fR, \fBallow\-query\-on\fR, \fBallow\-transfer\fR,
+(only IN)\fR). The zone types \fBstub\fR, \fBstatic\-stub\fR, \fBmirror\fR,
+\fBredirect\fR (and \fBdelegation\-only\fR) give a warning with file and line
+(\fBthe zone is not loaded\fR) and the rest of their block is skipped; a
+\fBhint\fR zone, and the BIND options that only a resolver uses (\fBrecursion
+no\fR, \fBallow\-recursion\fR, \fBdnssec\-validation\fR,
+\fBempty\-zones\-enable\fR, \fBmax\-cache\-size\fR, \fBdump\-file\fR, ...), are
+skipped without a message (the server names them at \fBdebug 1\fR, category
+\fBconfig\fR), so a stock BIND \fBnamed.conf\fR passes silently. \fBrecursion
+yes\fR is a warning. \fBin\-view\fR is checked as BIND does
+(\fBlib/isccfg/check.c\fR): the zone must exist in a view that is defined
+earlier -- as a \fBzone { }\fR of it, or, when that view takes zones from the
+database or has a catalog zone, as a name that is looked for in the database or
+the catalog at run time and so cannot be checked here (\fB'in\-view'
+zone 'x.test.' does not exist in view 'v1', or view 'v1' is not yet defined\fR;
+a type that cannot be shared in KariDNS gives its own message), only
+\fBin\-view\fR, \fBforward\fR and \fBforwarders\fR may be written with it
+(\fBzone 'x.test.': 'in\-view' used with incompatible zone options\fR;
+\fBallow\-query\fR, \fBallow\-query\-on\fR, \fBallow\-transfer\fR,
 \fBallow\-update\fR and \fBallow\-notify\fR are accepted with the KariDNS
 \fBin\-view\-settings view\fR), and \fBin\-view\-settings\fR takes \fBowner\fR
 or \fBview\fR; every message has the file and line. \fBkaricheck zones\fR and
@@ -1421,7 +1426,8 @@ zone
 \fISeverity:\fR warning
 .br
 \fIMeaning:\fR a secondary takes the settings of its primary over a transfer
-without TSIG
+without TSIG (0.7.1: an ordinary secondary; the server says it at debug 1)
+(retired: no longer printed)
 .TP 8
 \fBconf.control\-key.tsig\fR
 \fISeverity:\fR warning

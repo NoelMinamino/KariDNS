@@ -417,8 +417,8 @@ current primary group, and \fBprogram\-user\fR of \fBtype program\fR zones
 (which defaults to \fBoptions { user }\fR) must be that user as well.
 .PP
 Everything the process needs must then be usable by that user. \fBkaridns
-refuses to start\fR (non-zero exit status and an \fB[ERROR]\fR message on stderr
-and syslog) instead of running half-broken when:
+refuses to start\fR (non-zero exit status and the reason on stderr and syslog,
+whatever the \fBlogging\fR statement says) instead of running half-broken when:
 .IP \(bu 2
 the listen port cannot be bound over UDP \fBor\fR TCP \[u2014] ports below 1024
 (such as 53) require root, so use e.g. \fBport 10053;\fR or \fB\-p 10053\fR; a

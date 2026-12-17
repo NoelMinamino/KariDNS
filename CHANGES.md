@@ -6,6 +6,19 @@ Release notes of KariDNS, newest first. Every entry names the pull request that 
 
 A pull request that changes behaviour adds its line here (docs/RELEASING.md).
 
+## 0.7.1
+
+Differences from 0.7.0. An ordinary configuration starts without a warning, as with BIND.
+
+- A message about the configuration is written once, by the `logging` statement of that configuration (0.7.0: up to twice on the terminal and
+  in syslog, before `logging` was read). The reason of a refused start is always on the terminal and in syslog.
+- `debug 1` instead of a warning, and nothing in `karicheck`: a secondary without TSIG that takes its primary's settings; BIND options that only a
+  resolver uses (`recursion no`, `dnssec-validation`, `empty-zones-enable`, `max-cache-size`, `dump-file`, ...); `type hint` zones.
+- `debug 1` as well: a primary without Extended AXFR version 3, a socket buffer smaller than asked for, the ZFS record size advice.
+- `[Zone] Reload successful` and `[AXFR] Successfully transferred zone` are `info` (were `notice`).
+- A primary that is down is an `info` line with its port when another primary serves the zone; one `error` names all primaries when every one failed.
+- `karidns.conf.sample` passes `karicheck` without a message: the blocks with a placeholder secret and the buffer sizes are comments.
+
 ## 0.7.0
 
 Everything here is a difference from 0.6.2 (the last release). Every entry names the pull request (`#N`). Operators

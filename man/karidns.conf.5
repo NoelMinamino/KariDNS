@@ -91,27 +91,28 @@ An unknown statement inside \fBzone { }\fR or \fBview { }\fR is a configuration
 error (reload and startup fail, \fBkaricheck conf\fR shows it): it used to be
 skipped silently, so a typo such as \fBalow\-transfer\fR left a zone open or
 closed. Options that BIND 9 documents for those statements but KariDNS does not
-implement (\fBallow\-query\fR, \fBinline\-signing\fR, \fBdnssec\-policy\fR,
-\fBauto\-dnssec\fR, \fBkey\-directory\fR, \fBmax\-journal\-size\fR,
-\fBzone\-statistics\fR, \fBrecursion\fR, ...) are skipped with a warning. An
-unknown key in \fBcontrol\-channel { }\fR is a configuration error as well. So
-is an unknown statement in \fBoptions { }\fR and in \fBkey { }\fR, with the file
-and line (\fB[ERROR] karidns.conf:12: options: unknown
+implement (\fBinline\-signing\fR, \fBdnssec\-policy\fR, \fBauto\-dnssec\fR,
+\fBkey\-directory\fR, \fBmax\-journal\-size\fR, \fBzone\-statistics\fR, ...) are
+skipped with a warning; those that only a resolver uses (\fBrecursion no\fR,
+\fBdnssec\-validation\fR, ...) are named at \fBdebug 1\fR only (see
+\fBlogging\fR). An unknown key in \fBcontrol\-channel { }\fR is a configuration
+error as well. So is an unknown statement in \fBoptions { }\fR and in \fBkey {
+}\fR, with the file and line (\fB[ERROR] karidns.conf:12: options: unknown
 option 'bind\-adress' ...\fR): a misspelt \fBbind\-address\fR, \fBuser\fR,
 \fBpid\-file\fR, \fBsecret\fR or \fBalgorithm\fR used to have no effect. The
 options that BIND 9.18 or 9.20 documents for \fBoptions { }\fR but KariDNS does
-not implement (\fBrecursion\fR, \fBforwarders\fR, ...; the list is the union of
-the two ARMs plus the options of older BIND versions) are skipped with a warning
-(\fB[WARNING] karidns.conf:3: options: 'recursion' is a BIND option that KariDNS
-does not implement; it is ignored\fR). \fBkey { }\fR takes \fBalgorithm\fR and
-\fBsecret\fR, each once, and both are required (BIND does too): a key that lacks
-one, or has any other statement, is an error. Unknown statements in
-\fBlogging\fR are still skipped without a message. An unknown top-level
-statement (BIND refuses it; a BIND statement that KariDNS does not implement is
-skipped) is skipped up to its \fB;\fR or closing \fB}\fR with a warning that
-names it and the line (\fB[WARNING] karidns.conf:7: configuration: unknown
-statement 'zonee' is skipped ...\fR), so a misspelt \fBzone\fR does not go
-unnoticed. The lexer refuses what it used to cope with silently: a \fB/*
+not implement (\fBdnssec\-policy\fR, \fBforwarders\fR, ...; the list is the
+union of the two ARMs plus the options of older BIND versions) are skipped with
+a warning (\fB[WARNING] karidns.conf:3: options: 'dnssec\-policy' is a BIND
+option that KariDNS does not implement; it is ignored\fR). \fBkey { }\fR takes
+\fBalgorithm\fR and \fBsecret\fR, each once, and both are required (BIND does
+too): a key that lacks one, or has any other statement, is an error. Unknown
+statements in \fBlogging\fR are still skipped without a message. An unknown
+top-level statement (BIND refuses it; a BIND statement that KariDNS does not
+implement is skipped) is skipped up to its \fB;\fR or closing \fB}\fR with a
+warning that names it and the line (\fB[WARNING] karidns.conf:7: configuration:
+unknown statement 'zonee' is skipped ...\fR), so a misspelt \fBzone\fR does not
+go unnoticed. The lexer refuses what it used to cope with silently: a \fB/*
 comment\fR that is never closed (it swallowed the rest of the file), a quoted
 string that is never closed, and a token longer than 4096 bytes (it was cut and
 used with a warning) are syntax errors, and so is an \fBinclude\fR path that is
@@ -356,25 +357,23 @@ refuses a request above its limit instead of clipping it\fR: the limit is
 \fBkern.ipc.maxsockbuf\fR, which is 2 MiB on a stock FreeBSD, so the \fB4M\fR
 default is refused there. The server then asks for the most the kernel takes
 (about 1.8 MB on a stock system; the socket never gets less than it had) and
-logs it at start-up, as a \fBNOTICE\fR when the size is the default (not
-written: \fBasked N (the default), got M ...\fR) and as a \fBWARNING\fR when
-\fBudp\-recvbuf\-size\fR / \fBudp\-sndbuf\-size\fR asked for it (#256): \fB[IPC]
-WARNING: ... asked N, got M (limited by kern.ipc.maxsockbuf=X; set it to Y to
-get N, or lower udp\-recvbuf\-size / udp\-sndbuf\-size)\fR and, for each UDP
-socket, \fB[Network] WARNING: UDP SO_RCVBUF: asked N, got M (limited by
-kern.ipc.maxsockbuf=X; set it to Y to get N ...)\fR. To get the full size set
-the sysctl to Y (\fBsysctl kern.ipc.maxsockbuf=8388608\fR, and in
-\fB/etc/sysctl.conf\fR) or write a size that
-fits. \fBnet.local.dgram.maxdgram\fR limits one message (a reply above it is
-refused with \fBEMSGSIZE\fR). The sizes in force are in \fBkarictl ipcstats\fR
-(\fBipcbuf.*\fR). What is dropped between the routers and the workers is
-counted: \fBkarictl ipcstats\fR (\fBkarictl(8)\fR).
+says so at start-up at \fBdebug 1\fR (categories \fBgeneral\fR and
+\fBnetwork\fR; not shown by default): \fB[IPC] ... asked N, got M (limited by
+kern.ipc.maxsockbuf=X; set it to Y to get N, or lower udp\-recvbuf\-size /
+udp\-sndbuf\-size)\fR and, for each UDP socket, \fB[Network] UDP SO_RCVBUF:
+asked N, got M (limited by kern.ipc.maxsockbuf=X; set it to Y to get
+N ...)\fR. To get the full size set the sysctl to Y (\fBsysctl
+kern.ipc.maxsockbuf=8388608\fR, and in \fB/etc/sysctl.conf\fR) or write a size
+that fits. \fBnet.local.dgram.maxdgram\fR limits one message (a reply above it
+is refused with \fBEMSGSIZE\fR). The sizes in force are in \fBkarictl
+ipcstats\fR (\fBipcbuf.*\fR). What is dropped between the routers and the
+workers is counted: \fBkarictl ipcstats\fR (\fBkarictl(8)\fR).
 .TP 8
 \fBudp\-sndbuf\-size <size>;\fR
 \fIDefault:\fR \fB4M\fR
 .br
 \fIDescription:\fR \fBSO_SNDBUF\fR of the UDP sockets and of the queues between
-the routers and the workers (same syntax, same limits and same warning as
+the routers and the workers (same syntax, same limits and same message as
 \fBudp\-recvbuf\-size\fR). On FreeBSD 15 the queue of a connected \fBAF_UNIX\fR
 datagram socket is held to the sender's \fBSO_SNDBUF\fR (measured on 15.1; the
 receiver's \fBSO_RCVBUF\fR does not limit it), so this is the size of the queue
@@ -2423,10 +2422,46 @@ absent: the file grows.
 .IP \(bu 2
 A file never exceeds \fBsize\fR (BIND lets the last line pass it).
 .IP \(bu 2
-Messages written before the channels exist (the first lines of a start: the
-version, the warnings and errors found while the configuration is read) go to
-syslog, like BIND's messages before its \fBlogging\fR statement is applied; a
-reload reports what it finds in the configuration through the channels in use.
+\fBMessages about the configuration.\fR What the server finds while it reads the
+configuration (category \fBconfig\fR) is kept until the file is read and then
+written once, by the \fBlogging\fR statement of that same file (or the built-in
+channels); a reload does the same. When the configuration is refused at a start,
+its messages go to syslog and standard error. While the server starts, an error
+(severity \fBerror\fR or above) goes to syslog and standard error also when the
+\fBlogging\fR statement sends its category elsewhere, so the reason of a refused
+start is always on the terminal. A refused reload is logged by the channels in
+use, which stay in force. At most 10000 messages are kept (debug lines are
+counted apart): a line says how many more there were, and an error is never
+dropped.
+.IP \(bu 2
+\fBWhat an ordinary configuration does not need to say is at \fBdebug 1\fB\fR:
+BIND options and zones that have no meaning for an authoritative server
+(\fBrecursion no\fR, \fBallow\-recursion\fR, \fBallow\-query\-cache\fR,
+\fBdnssec\-validation\fR, \fBempty\-zones\-enable\fR, \fBmax\-cache\-size\fR,
+\fBmanaged\-keys\-directory\fR, \fBsession\-keyfile\fR, \fBdump\-file\fR,
+\fBstatistics\-file\fR, \fBtype hint\fR, ...), a secondary zone that takes the
+settings of its primary over an unsigned transfer, a primary that has no
+Extended AXFR version 3, a socket buffer smaller than asked for, the record size
+advice for ZFS. \fBkaricheck\fR does not print them. \fBrecursion yes\fR and
+options whose missing effect an operator can notice (\fBdnssec\-policy\fR,
+\fBinline\-signing\fR, \fBresponse\-policy\fR, ...) are warnings. To see the
+debug lines of the configuration:
+.PP
+.RS 2
+.nf
+logging {
+    channel config_debug { file "/var/log/named/config.log"; severity debug 1; print\-time yes; print\-severity yes; };
+    category config { default_syslog; config_debug; };
+};
+.fi
+.RE
+.IP \(bu 2
+\fBA primary that does not answer.\fR When another primary of the zone then
+serves it, the failed connection is an \fBinfo\fR line with the address and port
+(category \fBxfer\-in\fR). When every primary failed, one \fBerror\fR line names
+each with its port and the reason: \fB[AXFR] Failed to transfer zone
+example.test. from 192.0.2.1 port 53 (cannot connect), 192.0.2.2 port 53 (cannot
+connect)\fR.
 .IP \(bu 2
 The supervisor (the manager, with the supervisors of the plugins and of
 \fBkaridns\-dbloader\fR), the UDP routers and the connect broker are separate
@@ -3687,8 +3722,8 @@ BADVERS, as in BIND.
 \fBbogus\fR, \fBtcp\-keepalive\fR, \fBpadding\fR, \fBsend\-cookie\fR, \fBrequire\-cookie\fR, \fBquery\-source\fR, \fBquery\-source\-v6\fR
 Accepted and checked; \fBno effect in KariDNS\fR (BIND uses them for its
 resolver, DS checks of \fBparental\-agents\fR or encrypted transports; KariDNS
-sends no DNS COOKIE). \fBkaricheck conf\fR and the server print \fBaccepted, no
-effect in KariDNS\fR with \fBfile:line\fR.
+sends no DNS COOKIE). The server says so at \fBdebug 1\fR (category
+\fBconfig\fR) with \fBfile:line\fR.
 .TP 8
 \fBtcp\-only\fR
 \fByes\fR: the NOTIFY to that server goes over TCP from the start (BIND
@@ -6160,8 +6195,8 @@ the ARC and 240 from disk, against 6 to 10 and 150 with 16K, measured on the
 build host), and the ARC keeps the neighbours too. The record size applies to
 files written after it was set, so after a change copy the store (stop the
 server, \fBcp \-R\fR it, or \fBzfs send | zfs recv\fR). The server reads
-\fBst_blksize\fR of a table file at the start and logs a WARNING with the
-recommended value when it is above 32 KiB
+\fBst_blksize\fR of a table file at the start and logs the recommended value at
+\fBdebug 1\fR (category \fBdatabase\fR) when it is above 32 KiB
 (\fBstore.fs.recordsize_warning\fR). The host has to hold the Backend's heap,
 \fBvfs.zfs.arc.max\fR, the loader and about a gigabyte for the system together:
 \fBkarictl store\fR adds the sum (\fBstore.memory.arc.*\fR; the server cannot
@@ -7621,11 +7656,12 @@ BIND zone types of a resolving or caching server, \fBhint\fR, \fBstub\fR,
 \fBstatic\-stub\fR, \fBmirror\fR, \fBredirect\fR (and \fBdelegation\-only\fR of
 older BIND versions), are accepted so that a stock BIND \fBnamed.conf\fR can be
 read: the zone is \fBnot loaded\fR, the rest of its block is skipped, and a
-warning with the file and line says so (\fBkaricheck conf\fR shows
-it). \fBforward\fR keeps its KariDNS meaning (this server relays the queries of
-the zone; in BIND it is a resolver-side type, which \fBkaricheck conf\fR
-notes). A zone with \fBin\-view\fR has no \fBtype\fR. Any other value is an
-error.
+warning with the file and line says so (\fBkaricheck conf\fR shows it); for
+\fBhint\fR, which every stock \fBnamed.conf\fR has, only a line at \fBdebug 1\fR
+(category \fBconfig\fR). \fBforward\fR keeps its KariDNS meaning (this server
+relays the queries of the zone; in BIND it is a resolver-side type, which
+\fBkaricheck conf\fR notes). A zone with \fBin\-view\fR has no \fBtype\fR. Any
+other value is an error.
 .TP 8
 \fBin\-view "<view>";\fR
 \fIApplies to:\fR (no type)
@@ -8425,17 +8461,8 @@ answer instead of the primary) can change the ACLs of the secondary: widen
 key (\fBtsig\-key\fR in the secondary's zone, \fBallow\-transfer { key ...; }\fR
 on the primary) whenever the settings are accepted, or write the statements that
 matter in the secondary's own \fBzone {}\fR (they win) or set
-\fBprimary\-settings no;\fR. Since 0.7 a secondary \fBzone {}\fR with
-\fBprimary\-settings yes\fR (the default) and a primary whose transfer is not
-signed is reported by \fBkaricheck conf\fR
-(\fBconf.zone.primary\-settings\-unsigned\fR, with the place of the
-\fBprimaries\fR statement) and logged at warning (\fBconfig\fR) when the server
-reads the configuration. The key is the one the transfer uses: the \fBkey\fR of
-the \fBprimaries\fR entry (or of its list), else the \fBkeys\fR of the
-\fBserver\fR statement that covers the primary's address (the view's own
-\fBserver\fR statements when it has any, else the top-level ones), else the
-zone's \fBtsig\-key\fR; a primary for which none of them names a key is
-reported.
+\fBprimary\-settings no;\fR. The server names each secondary zone whose transfer
+is not signed at \fBdebug 1\fR (category \fBconfig\fR).
 .RE
 .SS Forward and program zones: not applied upstream
 The TCP connection a \fBtype forward;\fR zone opens to its forwarder (the
