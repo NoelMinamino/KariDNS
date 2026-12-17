@@ -15,7 +15,7 @@ Read this first: if one point is a must for you, stop here.
 - **DNSSEC: pre-signed zones only.** KariDNS serves signatures it is given; it does not sign and does not validate. `dnssec-policy`, `inline-signing`, `auto-dnssec`, `key-directory` (BIND), `dnssec-signing` (Knot DNS) and PowerDNS online signing (`pdnsutil secure-zone`) have no effect; a PowerDNS zone whose keys are not `PRESIGNED` is refused. If your server signs for you today, choose one way: (1) sign with `dnssec-signzone` (BIND's tools) before each reload and give KariDNS the `.signed` file (tested: answers with `+dnssec` carry RRSIG and NSEC records); (2) keep a signing server as a hidden primary and make KariDNS its secondary: signed zones pass an AXFR / IXFR as data (tested between two KariDNS servers); (3) with database zones let `karidns-signer` (Node.js, BIND's `dnssec-keygen` / `dnssec-signzone`) keep the zones signed ([karidns-signer(8)](karidns-signer.md)).
 - **UDP and TCP only.** There is no DoT, DoH, DoQ or zone transfer over TLS (XoT); `listen-on ... tls` and `tls` in `also-notify` are configuration errors.
 - **Dynamic Update** (`allow-update`, `update-policy`, TSIG, RFC 2136) works, but the changes are kept in memory only: they are gone when the zone is reloaded or the server restarts, and there is no journal (`max-journal-size` is ignored). Persistent changes go through the zone file or the database. For a DHCP server or an ACME client that updates DNS (RFC 2136 `nsupdate`), the changes that must survive are made in a database zone instead: a script calls `karidns-zone apply --changes - <zone>` with a change file (`--reload` on PostgreSQL, else `karictl reload <zone>` afterwards), or uses the WebAdmin API (`PATCH .../rrsets` with an API token). A BIND server that keeps its zone in a journal has no direct equivalent.
-- **No catalog zone producer.** A catalog zone can be consumed (members become secondary zones); KariDNS cannot make one. Knot `catalog-role: generate`, NSD `catalog: producer` and PowerDNS `PRODUCER` zones have no equivalent.
+- **Catalog zones are not generated.** KariDNS takes a catalog zone (members become secondary zones), and it serves one that you write yourself, as BIND does: an ordinary primary zone with the `version` TXT record and a PTR record for each member (RFC 9432). Tested: a BIND 9.20 secondary took such a catalog from KariDNS, and a member added to the file was served there after the reload. What is missing is the automatic list of members: Knot `catalog-role: generate`, NSD `catalog: producer` and PowerDNS `PRODUCER` zones have no equivalent.
 - **No `rndc`, `nsd-control`, `knotc` or `pdns_control` protocol.** The control tool is `karictl` ([karictl(8)](karictl.md)); a zone is added or removed by editing the configuration and `karictl reconfig`. There is no HTTP statistics channel: `karictl stats` prints Prometheus text or JSON.
 - **A secondary keeps what it transferred in the zone store** (`/var/db/karidns/store`), not in a zone file: a restart serves the last good copy. For a text copy transfer the zone with `dag <zone> AXFR`.
 
@@ -250,7 +250,7 @@ NSD's zone files are standard master files: they load as they are. `nsd.conf` is
 | `request-xfr: AXFR 192.0.2.53 key` | `type secondary; primaries { 192.0.2.53 key "key"; };` |
 | `allow-notify: 192.0.2.53 key` | the address and key of `primaries` are accepted; more with `allow-notify { ...; };` |
 | `outgoing-interface` | `transfer-source`, `notify-source` |
-| `catalog: consumer` | `catalog-zone yes;` on the zone (or `catalog-zones` in `options`); `catalog: producer`: none |
+| `catalog: consumer` | `catalog-zone yes;` on the zone (or `catalog-zones` in `options`); `catalog: producer`: none, write the catalog zone file yourself (section 1) |
 | `pattern:`, `include-pattern:` | none: repeat the statements, or `include` a file per zone |
 | `nsd-control reload`, `reconfig`, `notify`, `transfer` / `force_transfer`, `zonestatus`, `stats`, `status`, `stop` | `karictl reload`, `reconfig`, `notify`, `retransfer`, `zonestatus`, `stats`, `status`, `stop` |
 | `nsd-control addzone` / `delzone` | edit the configuration, `karictl reconfig` |
@@ -324,7 +324,7 @@ Knot's zone files are standard master files. Its `knot.conf` (YAML) is converted
 | `acl: action: update` | `allow-update { key "id"; };` (in memory only: section 1) |
 | `zone: domain, file, storage` | `zone "domain" { type primary; file "..."; };`, `directory` |
 | `mod-rrl: rate-limit, slip, whitelist` | `rate-limit { responses-per-second N; slip N; exempt-clients { ...; }; };` |
-| `zone: catalog-role: interpret` | `catalog-zone yes;`; `generate` / `member` (producing a catalog): none |
+| `zone: catalog-role: interpret` | `catalog-zone yes;`; `generate` / `member` (producing a catalog): none, write the catalog zone file yourself (section 1) |
 | `log: target, any: info` | `logging { channel c { syslog daemon; severity info; }; category default { c; }; };` |
 | `dnssec-signing: on`, `policy` | none (section 1: sign with `dnssec-signzone`, or keep Knot as the signing primary and KariDNS as its secondary) |
 | `knotc zone-reload`, `zone-notify`, `zone-retransfer` / `zone-refresh`, `zone-status`, `stats`, `stop` | `karictl reload <zone>`, `notify`, `retransfer`, `zonestatus`, `stats`, `stop` |
@@ -390,7 +390,7 @@ Differences that bite: a Knot zone file that Knot signs automatically must be si
 
 ## 8. What is missing, in one list
 
-No recursion and no validation; no signing of any kind; no DoT, DoH, DoQ, XoT; dynamic updates are not persistent; no catalog zone producer; no statistics channel (`karictl stats` instead); no `rndc`-style runtime `addzone` / `delzone` / `freeze`; no RPZ, DNS64 or `rrset-order`; PowerDNS LUA records are not run; no patterns or templates in the configuration (database zones have profiles).
+No recursion and no validation; no signing of any kind; no DoT, DoH, DoQ, XoT; dynamic updates are not persistent; no generated catalog zones (a hand-written one is served); no statistics channel (`karictl stats` instead); no `rndc`-style runtime `addzone` / `delzone` / `freeze`; no RPZ, DNS64 or `rrset-order`; PowerDNS LUA records are not run; no patterns or templates in the configuration (database zones have profiles).
 
 ## SEE ALSO
 
