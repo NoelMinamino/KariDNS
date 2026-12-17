@@ -119,13 +119,11 @@ kari_wait_answer "$DAG" "$P1" f.test. || true
 if wait_grep "serial number (3) received from primary 127.0.0.1 < ours (5)" "$W/sa.log" 15; then
     pass "F2: a primary that is behind is logged ('serial number (3) received from primary ... < ours (5)') and is not an error"
 else fail "F2: no 'serial number (3) received from primary' line for the primary that is behind"; fi
-if grep -q "Failed to transfer zone f.test. from 127.0.0.1" "$W/sa.log"; then
-    # the first primary refused connections at the very start (that failure is expected); none may follow the start of p1
-    n_fail=$(grep -c "Failed to transfer zone f.test. from 127.0.0.1" "$W/sa.log")
-    n_beh=$(grep -c "received from primary" "$W/sa.log")
-    if [ "$n_fail" -le 2 ] && [ "$n_beh" -ge 1 ]; then pass "F2b: the primary that is behind is not counted as a failed transfer ($n_fail failures logged, all from the start)"
-    else fail "F2b: $n_fail failed transfers logged next to $n_beh 'behind' lines"; fi
-else pass "F2b: the primary that is behind is not logged as a failed transfer"; fi
+# (the first primary refused connections at the very start: an info line, 0.7.1, because the second one served the zone)
+n_fail=$(grep -c "Failed to transfer zone f.test. from 127.0.0.1" "$W/sa.log")
+if [ "$n_fail" = 0 ]; then pass "F2b: neither the primary that is behind nor the one that was down is logged as a failed transfer"
+else fail "F2b: $n_fail failed transfers logged: $(grep "Failed to transfer zone f.test." "$W/sa.log" | head -2)"; fi
+grep -q "Failed to connect to 127.0.0.1 port $P1 for zone f.test." "$W/sa.log" && pass "F2c: the primary that was down is named with its port" || fail "F2c: no line about the primary that was down"
 [ "$(serial_of "$SA" f.test)" = "5" ] && pass "F3: the zone stays at serial 5 (the older primary is not followed)" || fail "F3: the serial of the secondary is $(serial_of "$SA" f.test)"
 
 cat > "$W/sb.conf" <<EOF

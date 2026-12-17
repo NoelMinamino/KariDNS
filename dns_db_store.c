@@ -600,7 +600,7 @@ static bool store_name(const char *zone, char *out, size_t cap, size_t *len) {
 
 static void store_log_cb(void *ctx, int level, const char *msg) {
   (void)ctx;
-  syslog(level == 3 ? LOG_ERR : level == 4 ? LOG_WARNING : level == 5 ? LOG_NOTICE : LOG_INFO, "[Store] %s", msg);
+  syslog(level == 3 ? LOG_ERR : level == 4 ? LOG_WARNING : level == 5 ? LOG_NOTICE : level == 7 ? LOG_DEBUG : LOG_INFO, "[Store] %s", msg);
 }
 
 /* what the record of a zone says (dns_db_store.c, "the order of the writes").  rec_np(): the database wants a secondary or catalog zone; rec_memory(): the zone is one, and the record is only the memory of it */

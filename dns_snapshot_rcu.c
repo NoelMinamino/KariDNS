@@ -2929,7 +2929,7 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
   }
   if (entry->is_secondary) entry->xfr_origin = XFR_ORIGIN_FILE;      /* 0.7: the file's version (D7 compares it with the stored copy; never written to the file) */
   pthread_mutex_unlock(&entry->writer_lock);
-  syslog(LOG_NOTICE, "[Zone] Reload successful for '%s'", entry->domain);
+  syslog(LOG_INFO, "[Zone] Reload successful for '%s'", entry->domain);
   {
     /* 0.7 M3, debug 1: what was read, how long it took, and whether the secondaries are told (RFC 1996 §4.5) */
     struct timespec t1;

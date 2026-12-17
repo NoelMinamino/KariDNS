@@ -745,10 +745,11 @@ if [ -n "${STORE_ZFS_PARENT:-}" ] && command -v zfs > /dev/null 2>&1 && zfs list
     if [ -n "${MP128:-}" ] && [ -d "$MP128" ]; then
         chown nobody "$MP128"; chmod 700 "$MP128"
         conf a "memory-limit 1m; store \"$MP128/store\"; store-threads 2; store-segment-size 1m; store-scrub-interval off;"
+        printf 'logging { channel dbg { stderr; severity debug 1; print-severity yes; }; category database { dbg; }; };\n' >> "$T/a.conf"    # (0.7.1: the advice is at debug 1)
         start_one a
         [ "$(sf store.fstype)" = zfs ] && [ "$(sf store.mode)" = copy ] && pass "auto: copy mode on ZFS (store.mode=copy)" || fail "fstype=$(sf store.fstype) mode=$(sf store.mode)"
         [ "$(sf store.fs.recordsize_warning)" = 1 ] && [ "$(sf store.fs.blksize)" -gt 32768 ] 2>/dev/null && pass "a record size of $(sf store.fs.blksize): store.fs.recordsize_warning=1" || fail "recordsize_warning=$(sf store.fs.recordsize_warning) blksize=$(sf store.fs.blksize)"
-        grep -q "\[Store\] store: the store is on ZFS with a record size of" "$T/a.log" && pass "the log has the WARNING with the recommended value ($(grep -o 'set recordsize=[0-9A-Za-z]*' "$T/a.log" | head -1))" || fail "no record size WARNING in the log: $(grep -i 'record size' "$T/a.log" | head -2)"
+        grep -q "debug 1: \[Store\] store: the store is on ZFS with a record size of" "$T/a.log" && pass "the log has the advice at debug 1 with the recommended value ($(grep -o 'set recordsize=[0-9A-Za-z]*' "$T/a.log" | head -1))" || fail "no record size line in the log: $(grep -i 'record size' "$T/a.log" | head -2)"
         $KA store -k 2>/dev/null | grep -q '^store.memory.arc.total_bytes=' && pass "karictl store has the sum of the Backend, the ARC, the loader and the system against RAM ($($KA store -k | grep -E '^store.memory.arc.(total_bytes|ram_bytes|level)=' | tr '\n' ' '))" || fail "no store.memory.arc.* keys: $($KA store -k | grep -c memory)"
         stop_one "$SRV"; SRV=""
         pass "ZFS: record size checked"

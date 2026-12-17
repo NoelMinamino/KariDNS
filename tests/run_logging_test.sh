@@ -238,7 +238,7 @@ if grep -E -q '^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0
 else fail "C: config.log"; cat "$LG/config.log" 2>/dev/null | head -5; fi
 grep -q 'nonsense-option' "$LG/config.log" && pass "C: the configuration error reached the config category (file:line text)" || fail "C: the reload error is not in config.log"
 # xfer-in: the failed connection of the secondary; severity critical channel stays empty
-if grep -q 'xfer-in: \[AXFR\] Failed to connect to 127.0.0.1 for zone' "$LG/xfer.log" 2>/dev/null; then pass "C: xfer.log has the [AXFR] error with its category"; else fail "C: xfer.log"; cat "$LG/xfer.log" 2>/dev/null | head -3; fi
+if grep -q "xfer-in: \[AXFR\] Failed to transfer zone sec.test. from 127.0.0.1 port $CLOSED (cannot connect)" "$LG/xfer.log" 2>/dev/null; then pass "C: xfer.log has the [AXFR] error with its category"; else fail "C: xfer.log"; cat "$LG/xfer.log" 2>/dev/null | head -3; fi
 [ "$(size_of "$LG/xfer_crit.log")" = 0 ] && pass "C: a channel with severity critical receives no error" || fail "C: xfer_crit.log is not empty"
 # notify: the warning-only channel has no notice line, the info channel has both
 if grep -q 'warning' "$LG/notify.log" 2>/dev/null && ! grep -q 'notice:' "$LG/notify.log" 2>/dev/null &&

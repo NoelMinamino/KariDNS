@@ -128,7 +128,7 @@ typedef struct store_opts {
                                    * journal); under the same boot id the journal replay alone is exact. */
   uint64_t hash_seed[2];          /* both 0 = random (created stores only); tests pin it */
   bool     force_rebuild;         /* rebuild ix / sx / free list / counters at open (tests, repair) */
-  void   (*log)(void *ctx, int level, const char *msg);  /* optional: 3 = error, 4 = warning, 6 = info */
+  void   (*log)(void *ctx, int level, const char *msg);  /* optional: 3 = error, 4 = warning, 5 = notice, 6 = info, 7 = debug */
   void    *log_ctx;
   /* 0.7 WP9 (S6): the cleaner, the disk-full behaviour, the scrub.  Every field is "0 = the default". */
   bool     no_degrade;            /* a write that finds no room is refused (-ENOSPC) instead of being kept as a record without an image (KNOWN): tests */

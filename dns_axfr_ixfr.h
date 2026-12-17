@@ -53,6 +53,10 @@ typedef struct {
   bool has_eff;               /* eff is filled in (the scheduler does); a zeroed context (a unit test) asks for IXFR with EXPIRE and has no time limits */
   xfr_eff_t eff;              /* the transfer / timer options of the zone (xfr_opts_effective()); multi-master is applied only with several primaries */
   uint32_t per_ns_limit;      /* transfers-per-ns */
+  /* 0.7.1: why the try at a primary failed (a constant text; NULL: no reason noted), for the one line of the refresh (xfr_log_failures()), and whether
+   * it was only that the primary could not be reached: said at info, and at error only when every primary of the zone failed */
+  const char *fail_why[XFR_PRIMARIES_MAX];
+  bool fail_unreachable[XFR_PRIMARIES_MAX];
 } axfr_bg_ctx_t;
 
 static inline bool ctx_request_ixfr(const axfr_bg_ctx_t *c, const xfr_primary_t *p) {
