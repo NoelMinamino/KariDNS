@@ -5227,24 +5227,34 @@ static const char *const k_bind_view_options[] = {
   "update-check-ksk", "v6-bias", "validate-except", "zero-no-soa-ttl", "zone-statistics", NULL
 };
 
-/* 0.7.1: the options of these lists that BIND uses only for resolving, its cache, DNSSEC validation, the empty zones of a resolver and the files it
- * writes at run time (checked against the BIND 9.20 ARM).  An authoritative server loses nothing without them, and an ordinary named.conf has some:
- * they are named at debug 1 (conf_debug_loc()).  Not here, so still a warning, is everything whose missing effect the operator of an authoritative
- * server can notice, and what BIND 9.20 itself no longer takes.  `recursion` is here for `recursion no`; `yes` asks for something this server does
- * not do and keeps the warning (bind_option_skip()).  trust-anchors, managed-keys and trusted-keys are top-level statements too. */
-static const char *const k_bind_resolver_options[] = {
+/* 0.7.1: the options of these lists that an ordinary configuration may have, that BIND 9.20 takes without a message, and whose missing effect changes neither
+ * the answers nor who may do what (checked against the 9.20 ARM and lib/isccfg/namedconf.c of 9.20.31).  They are named at debug 1 (conf_debug_loc()).
+ * Not here, so still a warning: what changes answers, safety or what the operator gets (allow-new-zones, dnssec-policy, response-policy, sortlist,
+ * rrset-order, ...), and what BIND 9.20 itself warns about (deprecated, obsolete, experimental) or no longer takes.  `recursion` is here for `recursion no`,
+ * `answer-cookie` for `yes` (bind_option_skip()).  trust-anchors, managed-keys and trusted-keys are top-level statements too. */
+static const char *const k_bind_quiet_options[] = {
+  /* resolving, its cache, DNSSEC validation, the empty zones of a resolver, the files it writes at run time */
   "allow-query-cache", "allow-query-cache-on", "allow-recursion", "allow-recursion-on", "attach-cache", "auth-nxdomain", "bindkeys-file",
   "clients-per-query", "deny-answer-addresses", "deny-answer-aliases", "disable-algorithms", "disable-ds-digests", "disable-empty-zone",
   "dnssec-accept-expired", "dnssec-must-be-secure", "dnssec-validation", "dual-stack-servers", "dump-file", "edns-udp-size", "empty-contact", "empty-server",
-  "empty-zones-enable", "fetch-quota-params", "fetches-per-server", "fetches-per-zone", "ipv4only-contact", "ipv4only-enable", "ipv4only-server",
-  "lame-ttl", "managed-keys", "managed-keys-directory", "max-cache-size", "max-cache-ttl", "max-clients-per-query", "max-ncache-ttl",
+  "empty-zones-enable", "fetch-quota-params", "fetches-per-server", "fetches-per-zone", "forward", "forwarders", "ipv4only-contact", "ipv4only-enable",
+  "ipv4only-server", "lame-ttl", "managed-keys", "managed-keys-directory", "max-cache-size", "max-cache-ttl", "max-clients-per-query", "max-ncache-ttl",
   "max-recursion-depth", "max-recursion-queries", "max-rsa-exponent-size", "max-stale-ttl", "max-validation-failures-per-fetch",
   "max-validations-per-fetch", "memstatistics", "memstatistics-file", "min-cache-ttl", "min-ncache-ttl", "nta-lifetime", "nta-recheck", "prefetch",
   "qname-minimization", "query-source", "query-source-v6", "recursing-file", "recursion", "recursive-clients", "request-nsid",
   "resolver-query-timeout", "resolver-use-dns64", "root-key-sentinel", "secroots-file", "send-cookie", "servfail-ttl", "session-keyalg",
   "session-keyfile", "session-keyname", "stale-answer-client-timeout", "stale-answer-enable", "stale-answer-ttl", "stale-cache-enable",
   "stale-refresh-time", "statistics-file", "synth-from-dnssec", "trust-anchor-telemetry", "trust-anchors", "trusted-keys", "v6-bias",
-  "validate-except", "zero-no-soa-ttl-cache", NULL
+  "validate-except", "zero-no-soa-ttl-cache",
+  /* limits, sockets and statistics of BIND's own making */
+  "automatic-interface-scan", "http-listener-clients", "http-port", "http-streams-per-connection", "https-port", "interface-interval", "reuseport",
+  "tcp-clients", "tcp-listen-queue", "tls-port", "update-quota", "zone-statistics",
+  /* how messages and files are written: the data are the same */
+  "journal", "masterfile-style", "max-ixfr-ratio", "max-journal-size", "message-compression", "min-transfer-rate-in", "preferred-glue",
+  "response-padding", "transfer-format", "transfer-message-size",
+  /* parameters of something this server does not have (what would switch it on is a warning or an error of its own) */
+  "answer-cookie", "geoip-directory", "lmdb-mapsize", "new-zones-directory", "nsec3-test-zone", "parental-agents", "parental-source",
+  "parental-source-v6", "sig-signing-nodes", "sig-signing-signatures", "sig-signing-type", "tkey-gssapi-keytab", NULL
 };
 
 static bool name_in_list(const char *const *list, const char *key) {
@@ -5253,32 +5263,34 @@ static bool name_in_list(const char *const *list, const char *key) {
   return false;
 }
 
-/* Skips the rest of the statement `key`, an option of BIND that KariDNS does not implement.  true: it has no meaning for an authoritative server (said
- * at debug 1); false: the caller warns. */
+/* Skips the rest of the statement `key`, an option of BIND that KariDNS does not implement.  true: an operator loses nothing by it (said at debug 1); false:
+ * the caller warns.  `recursion yes` asks for something this server does not do, `answer-cookie no` for answers without the option it sends. */
 static bool bind_option_skip(token_ctx_t *ctx, const char *loc, const char *what, const char *key) {
-  bool quiet = name_in_list(k_bind_resolver_options, key);
+  bool quiet = name_in_list(k_bind_quiet_options, key);
   bool ended = false;
-  if (quiet && strcmp(key, "recursion") == 0) {
+  const bool is_rec = strcmp(key, "recursion") == 0;
+  if (is_rec || strcmp(key, "answer-cookie") == 0) {
     conf_token_t tok = get_next_token(ctx);
     bool on = false;
-    if (tok.type == TOKEN_STRING && parse_config_bool(tok.value, &on) && on) quiet = false;
+    if (tok.type == TOKEN_STRING && parse_config_bool(tok.value, &on) && on == is_rec) quiet = false;
     ended = tok.type == TOKEN_SEMICOLON || tok.type == TOKEN_EOF;
     free_token(&tok);
   }
-  if (quiet) conf_debug_loc(loc, "%s: '%.64s' is a BIND option without a meaning for an authoritative server; it is ignored", what, key);
+  if (quiet) conf_debug_loc(loc, "%s: '%.64s' is a BIND option without an effect in KariDNS; it is ignored", what, key);
   if (!ended) skip_unknown_block(ctx);
   return quiet;
 }
 
 /* The statement `key` (already read) inside zone / view `what` is not one KariDNS implements.  Skips the statement and
- * returns 0 when BIND documents it (warning, or debug 1: k_bind_resolver_options), or reports a configuration error and returns -1 (the caller frees its
+ * returns 0 when BIND documents it (warning, or debug 1: k_bind_quiet_options), or reports a configuration error and returns -1 (the caller frees its
  * partial result and returns -1). */
 static int unknown_statement(token_ctx_t *ctx, const char *kind, const char *name, const char *key, bool in_view) {
   if (name_in_list(in_view ? k_bind_view_options : k_bind_zone_options, key)) {
     char loc[300], what[DNS_NAME_TEXT_SIZE + 16];
     ctx_location(ctx, loc, sizeof(loc));
     snprintf(what, sizeof(what), "%s '%s'", kind, name);
-    if (bind_option_skip(ctx, loc, what, key)) return 0;
+    if (strcmp(key, "forward") == 0 && !in_view) skip_unknown_block(ctx);   /* `forward first` asks this server to resolve when the forwarders fail */
+    else if (bind_option_skip(ctx, loc, what, key)) return 0;
     syslog(LOG_WARNING, "[Config] %s '%s': option '%s' is a BIND option that KariDNS does not implement; it is ignored", kind,
            name, key);
     dns_diag_at(DIAG_WARNING, DC_CONF_OPTION_BIND_UNIMPLEMENTED, loc, "%s '%s': option '%s' is a BIND option that KariDNS does not implement; it is ignored\n", kind,
@@ -5363,7 +5375,7 @@ static const char *const k_bind_key_options[] = { NULL };
 static const char *const k_bind_anchor_statements[] = { "managed-keys", "trust-anchors", "trusted-keys", NULL };
 
 /* The statement `key` (already read) inside the block `what` (options, key 'name') is not one KariDNS implements.
- * Skips the statement and returns 0 when BIND documents it (warning, or debug 1: k_bind_resolver_options), else reports a configuration error with the place
+ * Skips the statement and returns 0 when BIND documents it (warning, or debug 1: k_bind_quiet_options), else reports a configuration error with the place
  * in the file and returns -1 (the caller frees its partial result and returns -1). */
 static int unknown_block_statement(token_ctx_t *ctx, const char *what, const char *const *bind_list, const char *key) {
   if (name_in_list(bind_list, key)) {
@@ -8807,7 +8819,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
   config->tcp_idle_timeout = 10000;
   config->tcp_initial_timeout = 10000;
   config->minimal_responses = false;
-  config->minimal_any = MINIMAL_ANY_HINFO;   /* 0.7: yes (hinfo), as BIND's default yes (named.conf ARM: "The default is yes") */
+  config->minimal_any = MINIMAL_ANY_HINFO;   /* 0.7: yes (hinfo); BIND 9.20's default is no (bin/named/config.c), BIND main has yes */
   config->minimal_any_ttl = 86400;
   config->answer_rrsig_queries = false;
   config->wire_cache_max_records = 0;

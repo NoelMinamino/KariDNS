@@ -200,6 +200,12 @@ options {
     session-keyfile "session.key";
     dump-file "dump.db";
     statistics-file "named.stats";
+    tcp-clients 1000;
+    transfer-format many-answers;
+    interface-interval 0;
+    max-journal-size 10m;
+    zone-statistics yes;
+    forwarders { 192.0.2.53; };
     notify explicit;
     $3
 };
@@ -209,7 +215,7 @@ zone "p01.example.test" { type master; file "zones/m01"; };
 $(control "$1")
 EOC
 }
-BIND_OPTS="recursion allow-recursion allow-query-cache dnssec-validation empty-zones-enable auth-nxdomain max-cache-size managed-keys-directory session-keyfile dump-file statistics-file"
+BIND_OPTS="recursion allow-recursion allow-query-cache dnssec-validation empty-zones-enable auth-nxdomain max-cache-size managed-keys-directory session-keyfile dump-file statistics-file tcp-clients transfer-format interface-interval max-journal-size zone-statistics forwarders"
 zone "$W/zones/m01" p01.example.test 1
 bind_conf b "$PB" "" "" > "$W/b.conf"
 "$KARICHECK" conf "$W/b.conf" > "$W/kc.out" 2> "$W/kc.err"; same "A10: karicheck conf accepts the BIND configuration" $? 0
@@ -231,7 +237,7 @@ kill -TERM "$BDPID" 2>/dev/null; kari_wait_no_proc "karidns $W/bd.conf" 20 || fa
 count_opts() {
     _co=""
     for o in $BIND_OPTS; do
-        _n=$(grep -c "^config: debug 1: \[Config\] $W/b.conf:[0-9]*: options: '$o' is a BIND option without a meaning" "$1")
+        _n=$(grep -c "^config: debug 1: \[Config\] $W/b.conf:[0-9]*: options: '$o' is a BIND option without an effect" "$1")
         [ "$_n" = "$2" ] || _co="$_co $o:$_n"
     done
     _n=$(grep -c "^config: debug 1: \[Config\] $W/b.conf:[0-9]*: zone '\.': type 'hint' is for a resolver" "$1")

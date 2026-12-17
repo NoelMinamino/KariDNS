@@ -3724,10 +3724,18 @@ static void test_strict_options_and_key(void) {
     /* a BIND option KariDNS does not implement: warning, skipped, the rest of options { } still applies */
     static const char *const bind_only[] = {
         "recursion yes;" /* asks for something this server does not do */, "dnssec-policy default;", "key-directory \"k\";",
-        "min-transfer-rate-in 10240 5;" /* BIND 9.20 only; not implemented */, "zero-no-soa-ttl yes;", "forwarders { 192.0.2.1; };",
-        "allow-new-zones yes;", "dnssec-enable yes;" /* BIND 9.16 and older */,
+        "zero-no-soa-ttl yes;", "allow-new-zones yes;", "dnssec-enable yes;" /* BIND 9.16 and older */,
         "allow-proxy { any; };" /* BIND 9.20 only */, "use-alt-transfer-source no;" /* BIND 9.18 only */,
-        "reuseport yes;", "tkey-dhkey \"k\" 1;",
+        /* what changes answers, safety or what the operator gets */
+        "answer-cookie no;", "rrset-order { order cyclic; };", "sortlist { localnets; };", "no-case-compress { any; };", "dns64 64:ff9b::/96 { clients { any; }; };",
+        "response-policy { zone \"r\"; };", "allow-update-forwarding { any; };", "ixfr-from-differences yes;",
+        /* what BIND 9.20 itself warns about (deprecated, obsolete, experimental) */
+        "heartbeat-interval 60;", "keep-response-order { any; };", "sig-validity-interval 30;", "nxdomain-redirect \"x\";", "avoid-v4-udp-ports { 5353; };",
+        "avoid-v6-udp-ports { 5353; };", "use-v4-udp-ports { range 1024 65535; };", "use-v6-udp-ports { range 1024 65535; };", "tkey-domain \"d\";",
+        "tkey-gssapi-credential \"c\";", "sig0checks-quota 1;", "sig0checks-quota-exempt { any; };",
+        /* what it no longer takes */
+        "tkey-dhkey \"k\" 1;", "lock-file none;", "files 1000;", "datasize 1m;", "stacksize 1m;", "coresize 1m;", "reserved-sockets 10;", "glue-cache yes;",
+        "resolver-nonbackoff-tries 3;", "resolver-retry-interval 800;", "suppress-initial-notify yes;",
     };
     for (size_t i = 0; i < sizeof(bind_only) / sizeof(bind_only[0]); i++) {
         snprintf(txt, sizeof(txt), "options {\n %s\n port 5300;\n};", bind_only[i]);
@@ -3743,18 +3751,34 @@ static void test_strict_options_and_key(void) {
         }
     }
 
-    /* 0.7.1: an option that has no meaning for an authoritative server says nothing, but at debug 1 */
-    static const char *const resolver_only[][2] = {
+    /* 0.7.1: an option of an ordinary configuration that an operator loses nothing by says nothing, but at debug 1 */
+    static const char *const quiet[][2] = {
         { "recursion", "no" }, { "recursion", "0" }, { "allow-recursion", "{ any; }" }, { "allow-query-cache", "{ localhost; }" }, { "dnssec-validation", "auto" },
         { "max-cache-size", "100m" }, { "empty-zones-enable", "no" }, { "auth-nxdomain", "no" }, { "managed-keys-directory", "\"d\"" }, { "session-keyfile", "\"s\"" },
         { "dump-file", "\"d.db\"" }, { "statistics-file", "\"n.stats\"" }, { "query-source", "address 192.0.2.1 port 5353" }, { "fetches-per-server", "10 fail" },
         { "deny-answer-addresses", "{ 192.0.2.0/24; } except-from { \"example.test\"; }" },
+        { "tcp-clients", "150" }, { "tcp-listen-queue", "10" }, { "transfer-format", "many-answers" }, { "transfer-message-size", "20480" }, { "interface-interval", "60" },
+        { "automatic-interface-scan", "yes" }, { "masterfile-style", "full" }, { "max-journal-size", "10m" }, { "max-ixfr-ratio", "100%" }, { "message-compression", "yes" },
+        { "reuseport", "yes" }, { "zone-statistics", "full" }, { "update-quota", "100" }, { "http-port", "80" }, { "https-port", "443" }, { "tls-port", "853" },
+        { "http-listener-clients", "300" }, { "http-streams-per-connection", "100" }, { "lmdb-mapsize", "32M" }, { "new-zones-directory", "\"d\"" },
+        { "tkey-gssapi-keytab", "\"k\"" }, { "preferred-glue", "A" }, { "response-padding", "{ any; } block-size 128" }, { "resolver-query-timeout", "10" },
+        { "resolver-use-dns64", "no" }, { "min-transfer-rate-in", "10240 5" }, { "sig-signing-nodes", "100" }, { "sig-signing-signatures", "10" },
+        { "sig-signing-type", "65534" }, { "parental-source", "192.0.2.1" }, { "parental-source-v6", "*" }, { "nsec3-test-zone", "no" }, { "forward", "first" },
+        { "forwarders", "{ 192.0.2.53; 192.0.2.54 port 5353; }" }, { "answer-cookie", "yes" }, { "geoip-directory", "\"/g\"" },
     };
-    for (size_t i = 0; i < sizeof(resolver_only) / sizeof(resolver_only[0]); i++) {
+    expect_debug("in a zone", "zone \"z.test\" { type primary; file \"z\"; journal \"z.jnl\"; parental-agents { 192.0.2.1; }; max-journal-size 1m; max-ixfr-ratio unlimited; zone-statistics yes; };",
+                 "'journal' is a|'parental-agents' is a|'max-journal-size' is a|'max-ixfr-ratio' is a|'zone-statistics' is a");
+    expect_debug("forwarders in a view", "view \"v\" { match-clients { any; }; forward only; forwarders { 192.0.2.53; }; };", "view 'v': 'forward' is a|view 'v': 'forwarders' is a");
+    {   /* a relay zone is not a resolver: `forward first` there still warns */
+        int rc = parse_capture("zone \"f.test\" { type forward; forward first; forwarders { 192.0.2.53; }; };", &cfg, msg, sizeof(msg));
+        CHECK(rc == 0 && strstr(msg, "option 'forward' is a BIND option that KariDNS does not implement") != NULL);
+        if (rc == 0) free_server_config_fields(&cfg);
+    }
+    for (size_t i = 0; i < sizeof(quiet) / sizeof(quiet[0]); i++) {
         char want[200];
-        snprintf(txt, sizeof(txt), "options {\n %s %s;\n port 5300;\n};", resolver_only[i][0], resolver_only[i][1]);
-        snprintf(want, sizeof(want), "line 2: options: '%s' is a BIND option without a meaning", resolver_only[i][0]);
-        expect_debug(resolver_only[i][0], txt, want);
+        snprintf(txt, sizeof(txt), "options {\n %s %s;\n port 5300;\n};", quiet[i][0], quiet[i][1]);
+        snprintf(want, sizeof(want), "line 2: options: '%s' is a BIND option without an effect", quiet[i][0]);
+        expect_debug(quiet[i][0], txt, want);
         if (parse_ok(txt, &cfg)) { CHECK(cfg.port == 5300); free_server_config_fields(&cfg); }
     }
     expect_debug("in a view", "view \"v\" {\n match-clients { any; };\n recursion no;\n zone \"x\" { type primary; file \"x.db\"; };\n};", "line 3: view 'v': 'recursion'");
@@ -3762,7 +3786,7 @@ static void test_strict_options_and_key(void) {
                  "server '192.0.2.1': bogus has|padding has no effect|send-cookie has no effect|query-source has no effect");
     expect_debug("trust anchors", "trust-anchors { . initial-key 257 3 8 \"AwEAAQ==\"; };\nmanaged-keys { };\n", "line 1: 'trust-anchors' is for a resolver|line 2: 'managed-keys'");
     expect_debug("edns-udp-size", "options { edns-udp-size 1232; };", "options edns-udp-size: no effect");
-    expect_debug("edns-udp-size in a view", "view \"v\" { match-clients { any; }; edns-udp-size 1232; };", "view 'v': 'edns-udp-size' is a BIND option without a meaning");
+    expect_debug("edns-udp-size in a view", "view \"v\" { match-clients { any; }; edns-udp-size 1232; };", "view 'v': 'edns-udp-size' is a BIND option without an effect");
 
     /* anything else is an error with the line */
     expect_an_error("misspelt bind-address", "options {\n port 53;\n bind-adress { 192.0.2.1; };\n};",

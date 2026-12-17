@@ -43,18 +43,21 @@ check "a typo in a zone" "zone \"a.test\" { type primary; file \"$T/a.zone\"; al
 check "an unknown option with a value" "zone \"a.test\" { type primary; file \"$T/a.zone\"; frobnicate 3; };" error "unknown option 'frobnicate'"
 check "an unknown option with a block" "zone \"a.test\" { type primary; file \"$T/a.zone\"; frobnicate { a; b; }; };" error "unknown option 'frobnicate'"
 check "notify-retr... that is not an option" "zone \"a.test\" { type primary; file \"$T/a.zone\"; notify-retry-foo 3; };" error "unknown option 'notify-retry-foo'"
-for o in zone-statistics inline-signing key-directory dnssec-policy auto-dnssec max-journal-size zero-no-soa-ttl dialup; do   # check-names and masterfile-format are implemented (tests/run_bind_option_values_test.sh)
+for o in inline-signing key-directory dnssec-policy auto-dnssec sig-validity-interval zero-no-soa-ttl dialup; do   # check-names and masterfile-format are implemented (tests/run_bind_option_values_test.sh)
     check "BIND option $o" "zone \"a.test\" { type primary; file \"$T/a.zone\"; $o yes; };" warn "option '$o' is a BIND option that KariDNS does not implement"
+done
+for s in "zone-statistics yes" "max-journal-size 1m" "max-ixfr-ratio 50%" "journal \"a.jnl\"" "masterfile-style full"; do   # 0.7.1: the server logs it at debug 1
+    check "an option an operator loses nothing by: $s" "zone \"a.test\" { type primary; file \"$T/a.zone\"; $s; };" ok
 done
 check "allow-query in a zone is implemented (no warning)" "zone \"a.test\" { type primary; file \"$T/a.zone\"; allow-query { 192.0.2.0/24; }; allow-query-on { any; }; allow-notify { none; }; };" ok
 check "BIND option with a block""zone \"a.test\" { type primary; file \"$T/a.zone\"; server-addresses { 192.0.2.7; }; };" warn "option 'server-addresses' is a BIND option"
-check "BIND option and a known one together" "zone \"a.test\" { type primary; file \"$T/a.zone\"; also-notify { 192.0.2.9; }; zone-statistics yes; };" warn "option 'zone-statistics' is a BIND option"
+check "BIND option and a known one together" "zone \"a.test\" { type primary; file \"$T/a.zone\"; also-notify { 192.0.2.9; }; inline-signing yes; };" warn "option 'inline-signing' is a BIND option"
 
 echo "== view { }"
 check "a plain view" "view \"v\" { match-clients { any; }; zone \"a.test\" { type primary; file \"$T/a.zone\"; }; };" ok
 check "a typo in a view" "view \"v\" { match-clients { any; }; mach-clients { any; }; zone \"a.test\" { type primary; file \"$T/a.zone\"; }; };" error "view 'v': unknown option 'mach-clients'"
 check "an unknown option in a zone of a view" "view \"v\" { zone \"a.test\" { type primary; file \"$T/a.zone\"; nonsense yes; }; };" error "zone 'a.test.': unknown option 'nonsense'"
-for o in recursion zone-statistics dnssec-policy; do
+for o in recursion ixfr-from-differences dnssec-policy; do
     check "BIND option $o in a view" "view \"v\" { match-clients { any; }; $o yes; zone \"a.test\" { type primary; file \"$T/a.zone\"; }; };" warn "view 'v': option '$o' is a BIND option that KariDNS does not implement"
 done
 for s in "recursion no" "dnssec-validation yes" "max-cache-size 16m"; do   # 0.7.1: no meaning for an authoritative server: the server logs it at debug 1
@@ -70,11 +73,11 @@ echo "== options { }"
 check "a plain options" "options { port 5300; minimal-responses yes; }; $Z" ok
 check "a typo in options" "options {${NL} port 5300;${NL} bind-adress { 127.0.0.1; };${NL}}; $Z" error ":3: options: unknown option 'bind-adress'"
 check "an unknown option in options" "options { nonsense-option yes; };" error "options: unknown option 'nonsense-option'"
-for o in recursion zero-no-soa-ttl allow-update-forwarding; do   # directory is implemented (tests/run_bind_compat_paths_test.sh)
+for o in recursion zero-no-soa-ttl allow-update-forwarding heartbeat-interval coresize; do   # directory is implemented (tests/run_bind_compat_paths_test.sh)
     check "BIND option $o in options" "options {${NL} $o yes;${NL}};" warn ":2: options: '$o' is a BIND option that KariDNS does not implement"
 done
 
-for s in "recursion no" "allow-recursion { any; }" "dnssec-validation auto" "empty-zones-enable no" "dump-file \"d.db\"" "statistics-file \"n.stats\""; do
+for s in "recursion no" "allow-recursion { any; }" "dnssec-validation auto" "empty-zones-enable no" "tcp-clients 1000" "transfer-format many-answers" "answer-cookie yes" "dump-file \"d.db\"" "statistics-file \"n.stats\""; do
     check "a resolver option in options: $s" "options { $s; };" ok
 done
 
