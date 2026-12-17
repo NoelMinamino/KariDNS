@@ -104,6 +104,7 @@
 "dnstap-log"
 "match-clients"
 "match-destinations"
+"match-destinations"
 "match-recursive-only"
 "ecs-tag"
 "location"

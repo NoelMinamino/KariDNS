@@ -319,6 +319,7 @@ typedef struct {
   aml_t *update;
   aml_t *notify;
   aml_t *match;   /* view { match-clients } as written: kept so that its names are checked with file:line; the view is chosen with the flat list */
+  aml_t *match_dst;   /* view { match-destinations }: the view is chosen with this list and the address the request came to (select_view_req()) */
 } acl_set_t;
 
 /* ---- Batch 7: options that take a value and are written in options { }, view { } and zone { } (BIND 9.20 lib/isccfg/namedconf.c zone clauses,
@@ -700,6 +701,7 @@ typedef struct view_config {
   int match_clients_count;
   acl_entry_t *match_clients_parsed;
   char match_loc[240];          /* "file:line" of match-clients ("" = not written): for the warning about a view that an earlier one hides */
+  char match_dst_loc[240];      /* the same of match-destinations */
   zone_config_t *zones;
   zone_cfg_index_t zone_index; /* zones の索引。手で組んだ設定 (テスト) では空で、線形探索になる */
   notify_target_t *also_notify; /* view { also-notify { } }: replaces the options list for the zones of this view that have none of their own */

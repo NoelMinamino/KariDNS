@@ -4812,7 +4812,7 @@ static void test_udp_ipc_from_recv(void) {
 #endif
     /* a wildcard socket whose datagram has no destination cmsg: no source (the reply then leaves from the system's choice) */
     mh.msg_controllen = 0;
-    assert(udp_ipc_from_recv(&h, &mh, 12, 4, true, NULL) == UDP_RX_OK && h.sock_fd_idx == 4 && h.payload_len == 12 && !h.has_source_addr);
+    assert(udp_ipc_from_recv(&h, &mh, 12, 4, true, NULL) == UDP_RX_OK && h.sock_fd_idx == 4 && h.payload_len == 12 && !h.has_source_addr && h.source_addr.ss_family == 0);
     /* IPv6 wildcard: IPV6_PKTINFO */
     struct in6_pktinfo pi6;
     memset(&pi6, 0, sizeof(pi6));
@@ -4828,7 +4828,7 @@ static void test_udp_ipc_from_recv(void) {
     /* a cmsg of another kind is passed over */
     int other = 1;
     mh.msg_controllen = be_put_cmsg(&cb, SOL_SOCKET, SCM_RIGHTS + 100, &other, sizeof(other));
-    assert(udp_ipc_from_recv(&h, &mh, 100, 0, true, NULL) == UDP_RX_OK && !h.has_source_addr);
+    assert(udp_ipc_from_recv(&h, &mh, 100, 0, true, NULL) == UDP_RX_OK && !h.has_source_addr && h.source_addr.ss_family == 0);
 
     /* specific IPv4: the bound address, not the cmsg (a specific socket is not asked for one: what is there is ignored) */
     router_src_t bs4, bs6;
@@ -4855,7 +4855,7 @@ static void test_udp_ipc_from_recv(void) {
     /* a specific socket without a known address (the NOTIFY sockets): no source */
     router_src_t none;
     memset(&none, 0, sizeof(none));
-    assert(udp_ipc_from_recv(&h, &mh, 30, 1, false, &none) == UDP_RX_OK && !h.has_source_addr);
+    assert(udp_ipc_from_recv(&h, &mh, 30, 1, false, &none) == UDP_RX_OK && !h.has_source_addr && h.source_addr.ss_family == 0);
     /* a name longer than the room of the header is held to it */
     mh.msg_namelen = 200;
     assert(udp_ipc_from_recv(&h, &mh, 30, 1, false, &none) == UDP_RX_OK && h.addr_len == sizeof(h.client_addr));

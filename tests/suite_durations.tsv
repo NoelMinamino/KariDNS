@@ -393,6 +393,7 @@ tests/run_udp_oversize_test.sh	3
 tests/run_udp_router_split_test.sh	23
 tests/run_update_secondary_refused_test.sh	6
 tests/run_version_test.sh	1
+tests/run_view_match_destinations_test.sh	8
 tests/run_view_match_key_test.sh	3
 tests/run_view_same_zone_test.sh	6
 tests/run_webadmin_oidc_test.sh	4

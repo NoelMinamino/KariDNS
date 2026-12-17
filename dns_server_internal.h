@@ -1111,6 +1111,9 @@ static inline bool view_owns_elem(const zdir_elem_t *e) { return !(e->kind & ZDI
 typedef struct zone_db_snapshot {
   view_snapshot_t *views;
   size_t view_count;
+  /* match-destinations, by view: the list as written (a reference), NULL for a view without one or with one that matches every address (it starts with
+   * `any`).  NULL: no view has one, and select_view_req() does not look at the address the request came to */
+  aml_t **match_dst;
   _Atomic(int) reader_count;
   uint64_t retire_epoch;
   int ixfr_history;   /* options { ixfr-history } the entries' depth was set with (a reused view redoes it when it changed) */

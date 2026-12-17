@@ -186,7 +186,8 @@ static bool kuse_aml(const aml_t *l, const char *key, char *where, size_t wsz, c
 static bool kuse_acl_set(const acl_set_t *s, const char *key, char *where, size_t wsz, const char *scope) {
     return kuse_aml(s->query, key, where, wsz, "allow-query", scope) || kuse_aml(s->query_on, key, where, wsz, "allow-query-on", scope) ||
            kuse_aml(s->transfer, key, where, wsz, "allow-transfer", scope) || kuse_aml(s->update, key, where, wsz, "allow-update", scope) ||
-           kuse_aml(s->notify, key, where, wsz, "allow-notify", scope) || kuse_aml(s->match, key, where, wsz, "match-clients", scope);
+           kuse_aml(s->notify, key, where, wsz, "allow-notify", scope) || kuse_aml(s->match, key, where, wsz, "match-clients", scope) ||
+           kuse_aml(s->match_dst, key, where, wsz, "match-destinations", scope);
 }
 
 static bool kuse_targets(const notify_target_t *t, int n, const char *key, char *where, size_t wsz, const char *what, const char *scope) {

@@ -18,6 +18,7 @@ Differences from 0.7.0. An ordinary configuration starts without a warning, as w
 - `[Zone] Reload successful` and `[AXFR] Successfully transferred zone` are `info` (were `notice`).
 - A primary that is down is an `info` line with its port when another primary serves the zone; one `error` names all primaries when every one failed.
 - `karidns.conf.sample` passes `karicheck` without a message: the blocks with a placeholder secret and the buffer sizes are comments.
+- `view { match-destinations { ... }; }` works as in BIND 9.20 (0.7.0 ignored it with a warning, so the view matched more requests than written).
 
 ## 0.7.0
 

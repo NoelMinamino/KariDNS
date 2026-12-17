@@ -3189,15 +3189,15 @@ view_snapshot_t *select_view(zone_db_snapshot_t *snap, const char *client_ip) {
   if (!snap) return NULL;
   for (size_t i = 0; i < snap->view_count; i++) {
     view_snapshot_t *v = &snap->views[i];
+    if (snap->match_dst && snap->match_dst[i]) continue;     /* the address the request came to is not known here */
     if (v->match_aml ? view_match_aml(v, client_ip, NULL) : view_match_addr(v, client_ip)) return v;
   }
   return NULL;
 }
 
-view_snapshot_t *select_view_req(zone_db_snapshot_t *snap, const server_config_t *cfg, const char *client_ip, const uint8_t *req,
+/* select_view_req() without a match-destinations in the configuration (snap is not NULL, *tsig_done is false) */
+view_snapshot_t *select_view_src(zone_db_snapshot_t *snap, const server_config_t *cfg, const char *client_ip, const uint8_t *req,
                                  size_t req_len, tsig_request_t *tsig, bool *tsig_done) {
-  *tsig_done = false;
-  if (!snap) return NULL;
   /* only a message with an additional section can carry a TSIG (RFC 8945 §5.1) */
   const bool signed_possible = cfg && req && req_len >= DNS_HEADER_SIZE && (req[10] | req[11]) != 0;
   for (size_t i = 0; i < snap->view_count; i++) {
@@ -3222,6 +3222,37 @@ view_snapshot_t *select_view_req(zone_db_snapshot_t *snap, const server_config_t
       }
       return v;
     }
+  }
+  return NULL;
+}
+
+/* select_view_req() when some view has match-destinations (snap is not NULL, *tsig_done is false).  BIND get_matching_view_sync(): both lists are asked
+ * with the one identity of the request, and an element `key` of either needs the signature to verify in the ring of the view.  An address that is not
+ * known (dst NULL) matches no view that has the statement: its list may say `!address; any;`.  No allocation, no text: dst is compared in binary. */
+view_snapshot_t *select_view_dst(zone_db_snapshot_t *snap, const server_config_t *cfg, const char *client_ip, const void *dst, const uint8_t *req,
+                                 size_t req_len, tsig_request_t *tsig, bool *tsig_done) {
+  const bool signed_possible = cfg && req && req_len >= DNS_HEADER_SIZE && (req[10] | req[11]) != 0;
+  aml_subject_t to;
+  aml_subject_from_sockaddr(&to, dst, NULL);
+  for (size_t i = 0; i < snap->view_count; i++) {
+    view_snapshot_t *v = &snap->views[i];
+    const aml_t *md = snap->match_dst[i];
+    if (md && !to.addr) continue;
+    bool checked = false;
+    const char *key = NULL;
+    if (signed_possible && (v->match_aml || (md && md->has_key))) {
+      tsig_check_request_nolog(cfg, v->name, req, req_len, tsig);
+      checked = tsig->status != TSIG_REQ_NONE;
+      if (tsig->status == TSIG_REQ_VALID && tsig->key) key = tsig->key->name;
+    }
+    if (!(v->match_aml ? view_match_aml(v, client_ip, key) : view_match_addr(v, client_ip))) continue;
+    to.key = key;
+    if (md && !aml_allows(md, &to)) continue;
+    if (checked) {
+      tsig_log_request_error(tsig, client_ip);
+      *tsig_done = true;
+    }
+    return v;
   }
   return NULL;
 }
@@ -3968,7 +3999,7 @@ static int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len,
   zref_t own_pel;                                        /* (the zone that is not in memory: not_ready_zone points to it, so it lives as long as the function) */
   if (snap && !route) {
     bool done = false;
-    own_route.view = select_view_req(snap, cfg, client_ip, req, req_len, &tsig, &done);
+    own_route.view = select_view_req(snap, cfg, client_ip, t_qacl.local_valid ? &t_qacl.local : NULL, req, req_len, &tsig, &done);
     zref_clear(&own_pel);
     own_route.entry = own_route.view ? find_zone_for_query_zref(own_route.view, qname, ((req[2] >> 3) & 0x0F) == 0 ? qtype : 0, &own_pel) : NULL;
     /* D1a: a zone that is in the directory and not in memory (TLS, DoH and the other callers that do not park): "not ready", not REFUSED.  A zone of the store is asked for in the background (the
@@ -5298,7 +5329,7 @@ void dnstap_fill_query_zone(dnstap_event_meta_t *meta, const uint8_t *wire, size
     tsig_request_t dtsig;
     bool dtsig_done;
     server_config_t *dcfg = acquire_config_snapshot();
-    view_snapshot_t *view = snap ? select_view_req(snap, dcfg, client_ip, (wire[2] & 0x80) ? NULL : wire, wire_len, &dtsig, &dtsig_done) : NULL;
+    view_snapshot_t *view = snap ? select_view_req(snap, dcfg, client_ip, meta->has_server_addr ? &meta->server_addr : NULL, (wire[2] & 0x80) ? NULL : wire, wire_len, &dtsig, &dtsig_done) : NULL;
     release_config_snapshot(dcfg);
     zone_db_entry_t *entry = view ? find_zone_in_view(view, qname) : NULL;
     if (entry) {

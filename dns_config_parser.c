@@ -455,6 +455,7 @@ static void acl_set_free(acl_set_t *s) {
   aml_unref(s->update);
   aml_unref(s->notify);
   aml_unref(s->match);
+  aml_unref(s->match_dst);
   memset(s, 0, sizeof(*s));
 }
 
@@ -465,6 +466,7 @@ static void acl_set_copy(acl_set_t *d, const acl_set_t *s) {
   d->update = aml_ref(s->update);
   d->notify = aml_ref(s->notify);
   d->match = aml_ref(s->match);
+  d->match_dst = aml_ref(s->match_dst);
 }
 
 static void xo_free_fields(xfr_opts_t *xo);
@@ -1119,9 +1121,9 @@ static int acl_def_resolve(token_ctx_t *ctx, server_config_t *cfg, acl_def_t *a,
 }
 
 static int acl_set_resolve(token_ctx_t *ctx, server_config_t *cfg, acl_set_t *s, const char *label) {
-  static const char *const names[6] = { "allow-query", "allow-query-on", "allow-transfer", "allow-update", "allow-notify", "match-clients" };
-  aml_t *const lists[6] = { s->query, s->query_on, s->transfer, s->update, s->notify, s->match };
-  for (int i = 0; i < 6; i++) {
+  static const char *const names[7] = { "allow-query", "allow-query-on", "allow-transfer", "allow-update", "allow-notify", "match-clients", "match-destinations" };
+  aml_t *const lists[7] = { s->query, s->query_on, s->transfer, s->update, s->notify, s->match, s->match_dst };
+  for (int i = 0; i < 7; i++) {
     if (!lists[i]) continue;
     char what[DNS_NAME_TEXT_SIZE + 64];
     snprintf(what, sizeof(what), "%s %s", label, names[i]);
@@ -2182,21 +2184,24 @@ static bool aml_matches_all(const aml_t *l, int depth) {
   return false;
 }
 
-/* KariDNS warning (BIND says nothing): a view whose match-clients names a `key` is chosen only when no earlier view matched, so it can never be
+/* KariDNS warning (BIND says nothing): a view whose match-clients or match-destinations names a `key` is chosen only when no earlier view matched, so it can never be
  * chosen for a client that an earlier view matches whatever it sends.  The views are tried in the order written (BIND get_matching_view_sync()).
- * A view without match-clients matches every client. */
+ * A view without match-clients matches every client, one without match-destinations every address of the server. */
 static void view_shadow_warn(const server_config_t *cfg) {
   const view_config_t *all = NULL;   /* the first view that matches every client */
   for (const view_config_t *v = cfg->views; v; v = v->next) {
-    if (all && v->acl.match && v->acl.match->has_key) {
+    const bool key_mc = v->acl.match && v->acl.match->has_key;
+    if (all && (key_mc || (v->acl.match_dst && v->acl.match_dst->has_key))) {
+      const char *loc = key_mc ? v->match_loc : v->match_dst_loc;
       char what[KARIDNS_VIEW_NAME_MAX + 32];
-      snprintf(what, sizeof(what), "view '%s' match-clients", v->name);
-      conf_warn_loc(v->match_loc[0] ? v->match_loc : "karidns.conf", what,
+      snprintf(what, sizeof(what), "view '%s' %s", v->name, key_mc ? "match-clients" : "match-destinations");
+      conf_warn_loc(loc[0] ? loc : "karidns.conf", what,
                     "KariDNS warning (BIND does not check this): this list names a key, but the view '%.64s' (%s) comes first and matches every "
                     "client, so this view can never be chosen; write it before '%.64s'",
                     all->name, all->acl.match ? all->match_loc : "no match-clients", all->name);
     }
-    if (!all && ((!v->acl.match && v->match_clients_count == 0) || aml_matches_all(v->acl.match, 0))) all = v;
+    if (!all && ((!v->acl.match && v->match_clients_count == 0) || aml_matches_all(v->acl.match, 0)) &&
+        (!v->acl.match_dst || aml_matches_all(v->acl.match_dst, 0))) all = v;
   }
 }
 
@@ -9651,6 +9656,16 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
               free(view->match_clients_parsed);
               view->match_clients_parsed = acl_list_parse(view->match_clients, view->match_clients_count);
             }
+          }
+        } else if (strcmp(tok.value, "match-destinations") == 0) {
+          /* BIND 9.20 get_matching_view_sync(): dns_acl_allowed(destaddr, tsig identity, matchdestinations), after match-clients */
+          free_token(&tok);
+          char mdwhat[KARIDNS_VIEW_NAME_MAX + 32];
+          snprintf(mdwhat, sizeof(mdwhat), "view '%s' match-destinations", view->name);
+          ctx_location(ctx, view->match_dst_loc, sizeof(view->match_dst_loc));
+          if (parse_aml_slot(ctx, mdwhat, &view->acl.match_dst) != 0) {
+            free_partial_view(view);
+            return -1;
           }
         } else if (strcmp(tok.value, "notify") == 0) {
           free_token(&tok);

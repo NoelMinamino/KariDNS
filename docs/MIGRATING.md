@@ -44,7 +44,7 @@ Read this first: if one point is a must for you, stop here.
 | `allow-transfer { key k; }` | the same; **without any `allow-transfer` (or `tsig-key`) transfers are refused** (the default of BIND 9.20 is `none` too) |
 | `also-notify { 192.0.2.53 key k; }`, `notify yes\|no\|explicit` | the same |
 | `allow-notify`, `allow-query`, `allow-update`, `update-policy` | the same |
-| `view "v" { match-clients { office; }; zone ...; };`, `in-view` | the same |
+| `view "v" { match-clients { office; }; match-destinations { 192.0.2.53; }; zone ...; };`, `in-view` | the same |
 | `rate-limit { responses-per-second 20; slip 2; exempt-clients {...}; }` | the same |
 | `catalog-zones { zone "c.example" default-primaries {...}; };` | the same, in `options` or `view`; `default-primaries` is accepted and has no effect: the members come from the primaries of the catalog zone |
 | `logging { channel ...; category ...; }` | the same |

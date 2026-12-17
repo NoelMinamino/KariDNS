@@ -1394,10 +1394,13 @@ static void snapshot_release_views(zone_db_snapshot_t *snap) {
     vs->match_clients_parsed = NULL;
     aml_unref(vs->match_aml);   /* NULL is fine */
     vs->match_aml = NULL;
+    if (snap->match_dst) aml_unref(snap->match_dst[v]);
     zdir_unref(vs->dir);
     vs->dir = NULL;
     view_ivdb_free(vs);
   }
+  free(snap->match_dst);
+  snap->match_dst = NULL;
   free(snap->views);
   snap->views = NULL;
 }
@@ -7460,8 +7463,14 @@ static size_t dbreg_collect_view_locked(const view_config_t *vc, zdir_elem_t ***
 /* The match-clients of a view snapshot from a list of names (the view's configuration, or the view of the snapshot being
  * replaced): copies of the names and the parsed ACL.  aml: the list as written; only one with a `key` element, or that the flat list cannot say (aml_t.flat_inexact), is kept (a reference,
  * select_view_req() evaluates it with the TSIG key of the request; the names are empty for it).  false: out of memory (what was allocated
- * stays for free_zone_db_snapshot() to release). */
-static bool view_set_match_clients(view_snapshot_t *vs, char *const *names, int count, aml_t *aml) {
+ * stays for free_zone_db_snapshot() to release).  dst: the match-destinations as written; a list that starts with `any` restricts nothing and is not
+ * kept, so that such a view costs what a view without the statement does.  snap: the snapshot the view is of. */
+static bool view_set_match_lists(zone_db_snapshot_t *snap, view_snapshot_t *vs, char *const *names, int count, aml_t *aml, aml_t *dst) {
+    if (dst && !(dst->count > 0 && dst->elems[0].kind == AML_E_ANY && !dst->elems[0].neg)) {
+        if (!snap->match_dst) snap->match_dst = calloc(snap->view_count, sizeof(aml_t *));
+        if (!snap->match_dst) return false;
+        snap->match_dst[vs - snap->views] = aml_ref(dst);
+    }
     vs->match_clients_count = count;
     vs->match_clients = NULL;
     vs->match_clients_parsed = NULL;
@@ -7497,7 +7506,7 @@ static zone_db_snapshot_t *snap_clone_locked(const zone_db_snapshot_t *old) {
         view_snapshot_t *vs = &ns->views[v];
         vs->name = strdup(ov->name ? ov->name : "");
         vs->db_none = ov->db_none;
-        ok = ok && vs->name != NULL && view_set_match_clients(vs, ov->match_clients, ov->match_clients_count, ov->match_aml);
+        ok = ok && vs->name != NULL && view_set_match_lists(ns, vs, ov->match_clients, ov->match_clients_count, ov->match_aml, old->match_dst ? old->match_dst[v] : NULL);
         if (ov->dir) {
             zdir_ref(ov->dir);
             vs->dir = ov->dir;
@@ -8494,10 +8503,10 @@ static bool snapshot_views_reusable(zone_db_snapshot_t *old_snap, server_config_
  * hashed), the match-clients come from the new configuration.  The ixfr-history depth follows the new configuration: for the zone { }
  * blocks always (cheap), for every entry when options { ixfr-history } changed.  false: out of memory (free_zone_db_snapshot()
  * releases what was allocated). */
-static bool view_copy_from_old(view_snapshot_t *vs, const view_config_t *v, const view_snapshot_t *ov, server_config_t *cfg,
+static bool view_copy_from_old(zone_db_snapshot_t *snap, view_snapshot_t *vs, const view_config_t *v, const view_snapshot_t *ov, server_config_t *cfg,
                                bool depth_all) {
     vs->name = strdup(v->name ? v->name : "");
-    if (!vs->name || !view_set_match_clients(vs, v->match_clients, v->match_clients_count, v->acl.match)) return false;
+    if (!vs->name || !view_set_match_lists(snap, vs, v->match_clients, v->match_clients_count, v->acl.match, v->acl.match_dst)) return false;
     vs->db_none = v->database_none;
     zdir_ref(ov->dir);
     vs->dir = ov->dir;
@@ -8821,7 +8830,7 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
         atomic_init(&new_snap->reader_count, 0);
         int vidx = 0;
         for (view_config_t *v = active_config->views; v; v = v->next, vidx++) {
-            if (!view_copy_from_old(&new_snap->views[vidx], v, snapshot_find_view(old_snap, v->name), active_config,
+            if (!view_copy_from_old(new_snap, &new_snap->views[vidx], v, snapshot_find_view(old_snap, v->name), active_config,
                                     old_snap->ixfr_history != active_config->ixfr_history)) {
                 abort_rebuild_snapshot(new_snap, "view copy");
                 return NULL;
@@ -8928,7 +8937,7 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
                 abort_rebuild_snapshot(new_snap, "vs->name");
                 return NULL;
             }
-            if (!view_set_match_clients(vs, v->match_clients, v->match_clients_count, v->acl.match)) {
+            if (!view_set_match_lists(new_snap, vs, v->match_clients, v->match_clients_count, v->acl.match, v->acl.match_dst)) {
                 { free(valid_members); free(vm_ht); free(vm_chain); }
                 abort_rebuild_snapshot(new_snap, "vs->match_clients");
                 return NULL;
