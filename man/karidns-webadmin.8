@@ -16,7 +16,7 @@ karidns\-webadmin \-\-version | \-h | \-\-help
 .SH OVERVIEW
 .RS 2
 .nf
- browser (item F) / scripts with API tokens
+ browser / scripts with API tokens
         |  HTTPS            (a reverse proxy: nginx, relayd; or the built\-in TLS)
         v
  karidns\-webadmin           Node.js 22 (22.13 or newer with SQLite3), one process, user karidns\-webadmin, 127.0.0.1:8053 or a UNIX socket
@@ -532,9 +532,9 @@ everywhere), the start page with the person's grants, and \fBAbout\fR
 (versions). English and Japanese, chosen by the browser and changed in the
 account.
 .PP
-It also has \fBthe zone screens\fR (item F). Everything they show is what the
-API answers; what is hidden is a hint, and every call can still be refused (the
-page handles 401, 403, 404, 409, 422, 429 and 503 everywhere):
+It also has \fBthe zone screens\fR. Everything they show is what the API
+answers; what is hidden is a hint, and every call can still be refused (the page
+handles 401, 403, 404, 409, 422, 429 and 503 everywhere):
 .IP \(bu 2
 \fBZones\fR (menu "Zones"): the zones the person has a grant on, with its role
 on each, the kind, the serial and notes (kept signed by the signer, signed
@@ -626,8 +626,8 @@ requests with their state, and a form for \fBenable\fR (not signed yet) or
 \fBadd\fR (kept by the signer). Keys and signatures are the signer's: this only
 asks.
 .PP
-The history, the templates, the administration and the audit log are the screens
-of item F:
+The history, the templates, the administration and the audit log are the
+screens:
 .IP \(bu 2
 \fBVersions\fR (section "Versions" of a zone; every person with a grant on the
 zone): every saved change is a version, listed newest first with its number,
@@ -775,7 +775,7 @@ tests/run_all_suite.sh \-\-with\-gui\fR or \fB\-\-only\-gui\fR runs them, and CI
 runs them in a job of their own (\fBwebadmin\-gui\-freebsd\fR), so that a
 browser step cannot fail the build of the server.
 .IP \(bu 2
-\fBIdentity providers\fR (item F; set-up under SIGNING IN WITH AN IDENTITY
+\fBIdentity providers\fR(set-up under SIGNING IN WITH AN IDENTITY
 PROVIDER). With \fB[oidc]\fR sections the sign-in screen has a button for each
 provider below the password form ("Sign in with Corp ID"), and the sign-in
 dialog that opens after a 401 has them too (a click leaves the page; the browser

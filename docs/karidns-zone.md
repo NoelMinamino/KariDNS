@@ -167,7 +167,7 @@ delete <owner> <type>
 
 **`--types-list`** prints the record types a change file may name, one per line (with `--json`: the key `types`, `"command": "types"`).
 
-### render (0.6.0 item F, the WebAdmin GUI)
+### render
 
 `karidns-zone render --json <zone>` turns **stored PowerDNS records** into the text a change file takes as `rdata`. It reads no database and no configuration: it is a filter, and it is what the WebAdmin API runs (one run for a page of RRsets) for `GET .../rrsets?rdata=1`, so that what a client read can be sent back in a change set unchanged. The stored form (`records.content`) is not that form: names have no final dot (the change file reads them relative to the zone), and the priority of MX and SRV is in a column of its own.
 

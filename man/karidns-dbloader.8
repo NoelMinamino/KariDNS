@@ -319,9 +319,9 @@ block). \fBkaricheck db\fR passes them from \fBkaridns.conf\fR.
 \fB\-\-version\fR, \fB\-h\fR, \fB\-\-help\fR
 Print the version, or the usage text.
 .SH THE FETCH STREAM
-D1a. \fBkaridns\fR starts the loader with a second socket, descriptor 4, next to
-the stream on descriptor 3 (\fB\-s 3 \-\-fetch\-fd 4\fR); a restart makes a new
-pair of each and hands the Backend's two ends over together. It is a second KDB1
+\fBkaridns\fR starts the loader with a second socket, descriptor 4, next to the
+stream on descriptor 3 (\fB\-s 3 \-\-fetch\-fd 4\fR); a restart makes a new pair
+of each and hands the Backend's two ends over together. It is a second KDB1
 stream (see \fBdns_db_stream.h\fR) for the one thing that must not wait behind a
 batch: the Backend asks for one zone because a parked query waits for it.
 .IP \(bu 2
@@ -504,8 +504,8 @@ zone that changed still is.
 Backend keeps the settings it has for the zone), and a request for a range of a
 zone.
 .SH THE HOT LIST AND THE STATE FILE
-D1a step 7. With \fB\-\-state\-file\fR the loader keeps, for the Backend, the
-list of the zones that are asked for most (see \fBkaridns.conf\fR,
+With \fB\-\-state\-file\fR the loader keeps, for the Backend, the list of the
+zones that are asked for most (see \fBkaridns.conf\fR,
 \fBloader\-state\-file\fR, \fBhot\-list\-size\fR, \fBhot\-list\-interval\fR and
 \fBwarm\-before\-serve\fR). Two messages on the first stream carry it, both in
 parts (at most 16384 zones and 1 MiB each; the zones are named by view name and
@@ -842,7 +842,7 @@ batch and counts them in \fBBATCH_END\fR: zones = manifest entries and upserts,
 deleted = deletes). \fBtests/run_db_manifest_test.sh\fR and
 \fBtests/run_db_pg_manifest_test.sh\fR check the protocol and the memory with a
 stand-in for the Backend.
-.SS What the Backend does with it (WP7b)
+.SS What the Backend does with it
 The Backend sets \fBstore_proto\fR in \fBCONFIG\fR only when the loader's
 \fBHELLO\fR offers the feature and the zone store is open (a server with
 \fBstore none;\fR works as before, with the inventory; a loader without the bit
@@ -1499,7 +1499,7 @@ and \fBkaridns\-dbloader\fR use none of it (but for the metadata
 \fBX\-KARIDNS\-SIGNER\fR, below). A database that only has the loader's and the
 importer's roles behaves as it did before: RLS is off and nothing is logged.
 .PP
-\fBThe signer's tables (0.6.0 item C).\fR The daemon that uses them is
+\fBThe signer's tables.\fR The daemon that uses them is
 \fBkaridns\-signer(8)\fR. \fBkaridns_key_requests\fR and
 \fBkaridns_signer_state\fR are in \fBdb/karidns_ext.pgsql.sql\fR and
 \fBdb/karidns_ext.sqlite3.sql\fR (per data schema, like the other

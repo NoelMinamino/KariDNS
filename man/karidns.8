@@ -235,8 +235,7 @@ Network I/O events for TCP connections and UDP sockets are managed using FreeBSD
 The Backend is the only process in Capsicum capability mode (\fBcap_enter(2)\fR
 is called once, after its threads are started). The others are confined by other
 means, and some of them are trusted with more than the shape of what they
-send. This is the threat model the code is built to (Capsicum review
-2026-11-23):
+send. This is the threat model the code is built to:
 .TP 8
 Manager (supervisor)
 \fICapability mode:\fR no
@@ -1195,7 +1194,7 @@ expansion); a truncated answer of the resolver is retried over TCP (PowerDNS
 5.1.4 takes it for an answer without data); an ALIAS beside A / AAAA and an
 ALIAS in a signed zone are zone errors; \fBENABLE\-LUA\-RECORDS=1\fR is
 refused. LUA records themselves are \fBnot\fR run: this release implements what
-PowerDNS does with \fBenable\-lua\-records=no\fR (design decision D13).
+PowerDNS does with \fBenable\-lua\-records=no\fR.
 .PP
 .RS 4
 \fBNote:\fR Dynamic Update (RFC 2136) works on zones that hold ALIAS records,
@@ -1780,10 +1779,10 @@ recursive resolvers (\fBecs\-enable yes;\fR and
 longest-prefix matching declared with \fB%<loc>:<prefix>\fR lines and trailing
 \fB:loc\fR record tags.
 .IP \(bu 2
-\fBSeveral SOA records per zone (B8t-1)\fR: a SOA can carry a tinydns location
-or time stamp, or a \fB$LOCATION\fR / \fB$ECS\-SUBNET\fR tag; a client gets the
-first SOA it sees, and a client that sees none is refused. See "Several SOA
-records, and a client that sees none" in the tinydns section.
+\fBSeveral SOA records per zone\fR: a SOA can carry a tinydns location or time
+stamp, or a \fB$LOCATION\fR / \fB$ECS\-SUBNET\fR tag; a client gets the first
+SOA it sees, and a client that sees none is refused. See "Several SOA records,
+and a client that sees none" in the tinydns section.
 .IP \(bu 2
 \fBTTLs of records that only some clients see\fR: the lowest-TTL rule for an
 RRset (RFC 2181 \[u00A7]5.2) applies only among records with the same location,

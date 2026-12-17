@@ -14,7 +14,7 @@ Read this first: if one point is a must for you, stop here.
 - **The server runs on FreeBSD** (it uses `kqueue` and Capsicum). `dag` and `dnsqps` also run on Linux, macOS and Windows; the other tools are for the server's host.
 - **DNSSEC: pre-signed zones only.** KariDNS serves signatures it is given; it does not sign and does not validate. `dnssec-policy`, `inline-signing`, `auto-dnssec`, `key-directory` (BIND), `dnssec-signing` (Knot DNS) and PowerDNS online signing (`pdnsutil secure-zone`) have no effect; a PowerDNS zone whose keys are not `PRESIGNED` is refused. If your server signs for you today, choose one way: (1) sign with `dnssec-signzone` (BIND's tools) before each reload and give KariDNS the `.signed` file (tested: answers with `+dnssec` carry RRSIG and NSEC records); (2) keep a signing server as a hidden primary and make KariDNS its secondary: signed zones pass an AXFR / IXFR as data (tested between two KariDNS servers); (3) with database zones let `karidns-signer` (Node.js, BIND's `dnssec-keygen` / `dnssec-signzone`) keep the zones signed ([karidns-signer(8)](karidns-signer.md)).
 - **UDP and TCP only.** There is no DoT, DoH, DoQ or zone transfer over TLS (XoT); `listen-on ... tls` and `tls` in `also-notify` are configuration errors.
-- **Dynamic Update** (`allow-update`, `update-policy`, TSIG, RFC 2136) works, but the changes are kept in memory only: they are gone when the zone is reloaded or the server restarts, and there is no journal (`max-journal-size` is ignored). Persistent changes go through the zone file or the database.
+- **Dynamic Update** (`allow-update`, `update-policy`, TSIG, RFC 2136) works, but the changes are kept in memory only: they are gone when the zone is reloaded or the server restarts, and there is no journal (`max-journal-size` is ignored). Persistent changes go through the zone file or the database. For a DHCP server or an ACME client that updates DNS (RFC 2136 `nsupdate`), the changes that must survive are made in a database zone instead: a script calls `karidns-zone apply --changes - <zone>` with a change file (`--reload` on PostgreSQL, else `karictl reload <zone>` afterwards), or uses the WebAdmin API (`PATCH .../rrsets` with an API token). A BIND server that keeps its zone in a journal has no direct equivalent.
 - **No catalog zone producer.** A catalog zone can be consumed (members become secondary zones); KariDNS cannot make one. Knot `catalog-role: generate`, NSD `catalog: producer` and PowerDNS `PRODUCER` zones have no equivalent.
 - **No `rndc`, `nsd-control`, `knotc` or `pdns_control` protocol.** The control tool is `karictl` ([karictl(8)](karictl.md)); a zone is added or removed by editing the configuration and `karictl reconfig`. There is no HTTP statistics channel: `karictl stats` prints Prometheus text or JSON.
 - **A secondary keeps what it transferred in the zone store** (`/var/db/karidns/store`), not in a zone file: a restart serves the last good copy. For a text copy transfer the zone with `dag <zone> AXFR`.
@@ -41,7 +41,7 @@ Read this first: if one point is a must for you, stop here.
 |---|---|
 | `zone "x" { type primary; file "x.zone"; };` | the same (`master` too) |
 | `type secondary; primaries { 192.0.2.53 key k; }; file ...` | the same (`masters` too); the `file` is only the initial data, transfers go to the zone store |
-| `allow-transfer { key k; }` | the same; **without any `allow-transfer` (or `tsig-key`) transfers are refused** (BIND allows everybody) |
+| `allow-transfer { key k; }` | the same; **without any `allow-transfer` (or `tsig-key`) transfers are refused** (the default of BIND 9.20 is `none` too) |
 | `also-notify { 192.0.2.53 key k; }`, `notify yes\|no\|explicit` | the same |
 | `allow-notify`, `allow-query`, `allow-update`, `update-policy` | the same |
 | `view "v" { match-clients { office; }; zone ...; };`, `in-view` | the same |
@@ -59,7 +59,7 @@ Read this first: if one point is a must for you, stop here.
 - `minimal-responses`: BIND 9.20 acts as `no-auth-recursive` (no authority NS and no glue in answers to queries with RD set); KariDNS defaults to `no`. Write `minimal-responses no-auth-recursive;` to get the same answers.
 - ANY: BIND answers all RRsets; KariDNS (`minimal-any yes`) answers `HINFO "RFC8482" ""` over TCP and an empty TC=1 over UDP without a valid server cookie. `minimal-any no;` gives the RRsets back over TCP.
 - A type RRSIG or NXNAME question is FORMERR with EDE 30 (as BIND 9.20.31 does).
-- `allow-transfer` default: see the table. `dnssec-policy` and the rest of section 1.
+- `allow-transfer` has the same default in both: nobody. `dnssec-policy` and the rest of section 1.
 - Not implemented, ignored with a warning: `ixfr-from-differences`, `transfer-format`, `empty-zones-enable`, `sig-validity-interval`, `max-journal-size`, `zone-statistics`, `stale-answer-enable`.
 
 Before (`named.conf`) and after (`karidns.conf`); the zone files are not changed:
@@ -182,7 +182,7 @@ options {
 };
 ```
 
-Differences that bite: a database zone with `ALLOW-AXFR-FROM` is refused without `acl-ceiling`; the SQLite3 file must be readable by the loader's user and its directory writable (WAL files); the file must be in WAL mode; the zone store is on by default (`store none;` in `database { }` turns it off); PowerDNS answers from the database at once and KariDNS from memory or its store, so a change shows after the reload (automatic with the extension or `auto-reload`).
+Differences that bite: PowerDNS allows zone transfers to `127.0.0.0/8` and `::1` by default (`allow-axfr-ips`), KariDNS to nobody until a zone has `ALLOW-AXFR-FROM` rows or `TSIG-ALLOW-AXFR` and the server has an `acl-ceiling`; a database zone with `ALLOW-AXFR-FROM` is refused without `acl-ceiling`; the SQLite3 file must be readable by the loader's user and its directory writable (WAL files); the file must be in WAL mode; the zone store is on by default (`store none;` in `database { }` turns it off); PowerDNS answers from the database at once and KariDNS from memory or its store, so a change shows after the reload (automatic with the extension or `auto-reload`).
 
 ## 5. tinydns (djbdns)
 
@@ -195,7 +195,7 @@ KariDNS loads the plain `data` file, not `data.cdb` (`tinydns-data` compiles the
 | `=host:ip` makes A and PTR | the PTR is in the reverse zone, which needs **its own `.2.0.192.in-addr.arpa:...` line and `zone` statement**, else `karicheck` says `No SOA record found` |
 | `%in:10.0.0.0/8` and `:in` locations by client address | the same (a prefix may end in `/n`); BIND-style tags for IPv6 and ECS: the guide above |
 | `axfrdns` + `tcpserver` rules `192.0.2.:allow,AXFR="example.com"` | `allow-transfer { 192.0.2.10; };` in the zone (per zone, not per rule line) |
-| no NOTIFY, no IXFR (axfrdns: AXFR only) | KariDNS sends NOTIFY (`also-notify`), accepts it, and does IXFR |
+| axfrdns does AXFR (its manual does not mention IXFR); tinydns sends no NOTIFY and takes none (a separate script does it) | KariDNS sends NOTIFY (`also-notify`), accepts it, and does IXFR |
 | `tinydns-data` (compile), `svc -h` | `karicheck zone`, `karictl reload` |
 | `dnscache` (resolver) | not part of KariDNS |
 
@@ -319,7 +319,7 @@ Knot's zone files are standard master files. Its `knot.conf` (YAML) is converted
 | `key: id, algorithm, secret` | `key "id" { algorithm ...; secret "..."; };` |
 | `remote: id, address, key` and `zone: master: remote` | `primaries { 192.0.2.53 key "id"; };` on a `type secondary` zone |
 | `zone: notify: remote` | `also-notify { 192.0.2.10 key "id"; };` |
-| `acl: action: transfer` (`address`, `key`) | `allow-transfer { 192.0.2.10; key "id"; }; transfer-acl-match all;` (Knot needs the address and the key together) |
+| `acl: action: transfer` (`address`, `key`) | `allow-transfer { 192.0.2.10; key "id"; }; transfer-acl-match all;` (in the Knot manual each of `address` and `key` that is written has to match; the manual does not spell out the combination) |
 | `acl: action: notify` | `allow-notify { 192.0.2.53; };` (the addresses of `primaries` are accepted too) |
 | `acl: action: update` | `allow-update { key "id"; };` (in memory only: section 1) |
 | `zone: domain, file, storage` | `zone "domain" { type primary; file "..."; };`, `directory` |

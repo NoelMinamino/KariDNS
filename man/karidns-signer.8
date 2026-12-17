@@ -13,10 +13,10 @@ karidns\-signer \-\-version | \-h | \-\-help
 .fi
 .RE
 .SH DESCRIPTION
-\fBkaridns\-signer\fR (0.6.0, item C) is a Node.js daemon that
-\fBorchestrates\fR the signing of the zones in a PowerDNS 5.1 database that
-\fBkaridns(8)\fR serves through \fBkaridns\-dbloader(8)\fR. It does no DNSSEC
-arithmetic and does not touch the zone data itself:
+\fBkaridns\-signer\fR is a Node.js daemon that \fBorchestrates\fR the signing of
+the zones in a PowerDNS 5.1 database that \fBkaridns(8)\fR serves through
+\fBkaridns\-dbloader(8)\fR. It does no DNSSEC arithmetic and does not touch the
+zone data itself:
 .PP
 .TS
 lbw(35) lbw(36)
@@ -531,9 +531,9 @@ key. A failed reload is a warning (the zone is signed; the server serves the old
 version until it reloads).
 .IP 8. 4
 \fBState.\fR \fBkaridns_signer_state\fR: \fBsigned_at\fR, \fBsigned_serial\fR,
-\fBsigned_generation\fR (the generation of step 6), \fBmin_expire\fR,
-\fBnext_due\fR, \fBattempts\fR = 0, \fBlast_error\fR NULL. Keys of an
-\fBenable\fR request are stored now (see above) and the request is answered.
+\fBsigned_generation\fR, \fBmin_expire\fR, \fBnext_due\fR, \fBattempts\fR = 0,
+\fBlast_error\fR NULL. Keys of an \fBenable\fR request are stored now (see
+above) and the request is answered.
 .PP
 \fBDeviations from a plain \fBdnssec\-signzone\fB run, and why.\fR \fB\-i\fR is
 \fBrefresh + jitter\fR (the run is placed up to \fBjitter\fR before the refresh

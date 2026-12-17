@@ -315,19 +315,18 @@ only. \fBin\-view\fR is checked as BIND does (\fBlib/isccfg/check.c\fR): the
 zone must exist in a view that is defined earlier -- as a \fBzone { }\fR of it,
 or, when that view takes zones from the database or has a catalog zone, as a
 name that is looked for in the database or the catalog at run time and so cannot
-be checked here (in-view phase 2) (\fB'in\-view' zone 'x.test.' does not exist
-in view 'v1', or view 'v1' is not yet defined\fR; a type that cannot be shared
-in KariDNS gives its own message), only \fBin\-view\fR, \fBforward\fR and
-\fBforwarders\fR may be written with it (\fBzone 'x.test.': 'in\-view' used with
-incompatible zone options\fR; \fBallow\-query\fR, \fBallow\-query\-on\fR,
-\fBallow\-transfer\fR, \fBallow\-update\fR and \fBallow\-notify\fR are accepted
-with the KariDNS \fBin\-view\-settings view\fR), and \fBin\-view\-settings\fR
-takes \fBowner\fR or \fBview\fR; every message has the file and
-line. \fBkaricheck zones\fR and \fBkaricheck zone\fR check a shared zone once,
-in the view that owns it. \fBmax\-records\-per\-type\fR or
-\fBmax\-types\-per\-name\fR above BIND's default of 100 gives a warning (the
-value is applied as written). A \fBport\fR that is not a number in 1-65535 is an
-error with file and line.
+be checked here (\fB'in\-view' zone 'x.test.' does not exist in view 'v1', or
+view 'v1' is not yet defined\fR; a type that cannot be shared in KariDNS gives
+its own message), only \fBin\-view\fR, \fBforward\fR and \fBforwarders\fR may be
+written with it (\fBzone 'x.test.': 'in\-view' used with incompatible zone
+options\fR; \fBallow\-query\fR, \fBallow\-query\-on\fR, \fBallow\-transfer\fR,
+\fBallow\-update\fR and \fBallow\-notify\fR are accepted with the KariDNS
+\fBin\-view\-settings view\fR), and \fBin\-view\-settings\fR takes \fBowner\fR
+or \fBview\fR; every message has the file and line. \fBkaricheck zones\fR and
+\fBkaricheck zone\fR check a shared zone once, in the view that owns
+it. \fBmax\-records\-per\-type\fR or \fBmax\-types\-per\-name\fR above BIND's
+default of 100 gives a warning (the value is applied as written). A \fBport\fR
+that is not a number in 1-65535 is an error with file and line.
 .IP \(bu 2
 Every CIDR in \fBecs\-tags\fR and \fBlocation\-tags\fR (in \fBoptions\fR and in
 zones) must be valid (the server refuses to start with one that is not, too);
