@@ -6,7 +6,7 @@
 
 ## THE RELEASE NUMBER
 
-The file **`VERSION`** at the top of the source tree is the one source of the release number: one line, three numbers, `x.y.z` (for example `0.6.0`). Every program of the tree reports it:
+The file **`VERSION`** at the top of the source tree is the one source of the release number: one line, three numbers, `x.y.z` (for example `0.7.0`). Every program of the tree reports it:
 
 | Component | How it gets the number |
 |---|---|
@@ -22,7 +22,7 @@ The file **`VERSION`** at the top of the source tree is the one source of the re
 From the top of the source tree:
 
 ```sh
-make set-version V=0.6.2          # or: sh tools/set_version.sh 0.6.2
+make set-version V=0.7.0          # or: sh tools/set_version.sh 0.7.0
 sh tests/run_version_test.sh
 git diff --stat                   # VERSION, signer/ and webadmin/ package.json and package-lock.json, webadmin/ui/js/version.js
 ```
