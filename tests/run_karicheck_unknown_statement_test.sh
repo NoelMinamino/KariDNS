@@ -54,8 +54,11 @@ echo "== view { }"
 check "a plain view" "view \"v\" { match-clients { any; }; zone \"a.test\" { type primary; file \"$T/a.zone\"; }; };" ok
 check "a typo in a view" "view \"v\" { match-clients { any; }; mach-clients { any; }; zone \"a.test\" { type primary; file \"$T/a.zone\"; }; };" error "view 'v': unknown option 'mach-clients'"
 check "an unknown option in a zone of a view" "view \"v\" { zone \"a.test\" { type primary; file \"$T/a.zone\"; nonsense yes; }; };" error "zone 'a.test.': unknown option 'nonsense'"
-for o in recursion dnssec-validation max-cache-size zone-statistics; do
+for o in recursion zone-statistics dnssec-policy; do
     check "BIND option $o in a view" "view \"v\" { match-clients { any; }; $o yes; zone \"a.test\" { type primary; file \"$T/a.zone\"; }; };" warn "view 'v': option '$o' is a BIND option that KariDNS does not implement"
+done
+for s in "recursion no" "dnssec-validation yes" "max-cache-size 16m"; do   # 0.7.1: no meaning for an authoritative server: the server logs it at debug 1
+    check "a resolver option in a view: $s" "view \"v\" { match-clients { any; }; $s; zone \"a.test\" { type primary; file \"$T/a.zone\"; }; };" ok
 done
 check "minimal-responses in a view is read (batch 8)" "view \"v\" { match-clients { any; }; minimal-responses yes; zone \"a.test\" { type primary; file \"$T/a.zone\"; }; };" ok
 
@@ -69,6 +72,10 @@ check "a typo in options" "options {${NL} port 5300;${NL} bind-adress { 127.0.0.
 check "an unknown option in options" "options { nonsense-option yes; };" error "options: unknown option 'nonsense-option'"
 for o in recursion zero-no-soa-ttl allow-update-forwarding; do   # directory is implemented (tests/run_bind_compat_paths_test.sh)
     check "BIND option $o in options" "options {${NL} $o yes;${NL}};" warn ":2: options: '$o' is a BIND option that KariDNS does not implement"
+done
+
+for s in "recursion no" "allow-recursion { any; }" "dnssec-validation auto" "empty-zones-enable no" "dump-file \"d.db\"" "statistics-file \"n.stats\""; do
+    check "a resolver option in options: $s" "options { $s; };" ok
 done
 
 echo "== key { }"

@@ -2148,6 +2148,19 @@ static void conf_warn_loc(const char *loc, const char *what, const char *fmt, ..
   dns_diag_at(DIAG_WARNING, DC_CONF_WARNING, loc, "%s: %s: %s\n", loc, what, msg);
 }
 
+/* 0.7.1: something BIND accepts silently and the operator of an authoritative server loses nothing by: category config at debug 1, for a channel of
+ * the `logging` statement that asks for it (severity debug 1) or karidns -d 1.  karicheck says nothing. */
+static void conf_debug_loc(const char *loc, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void conf_debug_loc(const char *loc, const char *fmt, ...) {
+  if (!klog_debug_has_reader()) return;
+  char msg[600];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, ap);
+  va_end(ap);
+  syslog(LOG_DEBUG, "[Config] %s%s%s", loc ? loc : "", loc ? ": " : "", msg);   /* log only: no finding of karicheck */
+}
+
 /* Does the list surely match every client, whatever its address and TSIG key?  Deliberately conservative: a non-negated `any`, a non-negated
  * nested list or acl that does, or both 0.0.0.0/0 and ::/0, before any negated element.  Key, none, localhost and other prefixes are passed over
  * (they cannot stop a later `any` from matching). */
@@ -5058,19 +5071,19 @@ static int parse_server_block(token_ctx_t *ctx, server_stmt_t **list, const char
         break;
       }
     }
-    /* options that BIND uses only for its resolver, DS checks or encrypted transports: valid, and nothing for an authoritative server to do */
+    /* options that BIND uses only for its resolver, DS checks or encrypted transports: valid, and nothing for an authoritative server to do (0.7.1: debug 1) */
     switch (k_sv_options[oi].kind == SVK_IGNORED_SOURCE ? 1000 : (int)bit) {
       case SV_B_BOGUS:
-        conf_warn_loc(oloc, what, "bogus is accepted, no effect in KariDNS (BIND uses it to stop its resolver from querying a server)");
+        conf_debug_loc(oloc, "%s: bogus has no effect in KariDNS (BIND uses it to stop its resolver from querying a server)", what);
         break;
       case SV_B_SEND_COOKIE: case SV_B_REQUIRE_COOKIE:
-        conf_warn_loc(oloc, what, "%s is accepted, no effect in KariDNS (it sends no DNS COOKIE in its SOA, transfer and NOTIFY requests)", key);
+        conf_debug_loc(oloc, "%s: %s has no effect in KariDNS (it sends no DNS COOKIE in its SOA, transfer and NOTIFY requests)", what, key);
         break;
       case SV_B_TCP_KEEPALIVE: case SV_PADDING:
-        conf_warn_loc(oloc, what, "%s is accepted, no effect in KariDNS (BIND uses it for the queries of its resolver)", key);
+        conf_debug_loc(oloc, "%s: %s has no effect in KariDNS (BIND uses it for the queries of its resolver)", what, key);
         break;
       case 1000:
-        conf_warn_loc(oloc, what, "%s is accepted, no effect in KariDNS (BIND uses it for the DS checks of parental-agents)", key);
+        conf_debug_loc(oloc, "%s: %s has no effect in KariDNS (BIND uses it for the DS checks of parental-agents)", what, key);
         break;
       default: break;
     }
@@ -5198,22 +5211,62 @@ static const char *const k_bind_view_options[] = {
   "update-check-ksk", "v6-bias", "validate-except", "zero-no-soa-ttl", "zone-statistics", NULL
 };
 
+/* 0.7.1: the options of these lists that BIND uses only for resolving, its cache, DNSSEC validation, the empty zones of a resolver and the files it
+ * writes at run time (checked against the BIND 9.20 ARM).  An authoritative server loses nothing without them, and an ordinary named.conf has some:
+ * they are named at debug 1 (conf_debug_loc()).  Not here, so still a warning, is everything whose missing effect the operator of an authoritative
+ * server can notice, and what BIND 9.20 itself no longer takes.  `recursion` is here for `recursion no`; `yes` asks for something this server does
+ * not do and keeps the warning (bind_option_skip()).  trust-anchors, managed-keys and trusted-keys are top-level statements too. */
+static const char *const k_bind_resolver_options[] = {
+  "allow-query-cache", "allow-query-cache-on", "allow-recursion", "allow-recursion-on", "attach-cache", "auth-nxdomain", "bindkeys-file",
+  "clients-per-query", "deny-answer-addresses", "deny-answer-aliases", "disable-algorithms", "disable-ds-digests", "disable-empty-zone",
+  "dnssec-accept-expired", "dnssec-must-be-secure", "dnssec-validation", "dual-stack-servers", "dump-file", "edns-udp-size", "empty-contact", "empty-server",
+  "empty-zones-enable", "fetch-quota-params", "fetches-per-server", "fetches-per-zone", "ipv4only-contact", "ipv4only-enable", "ipv4only-server",
+  "lame-ttl", "managed-keys", "managed-keys-directory", "max-cache-size", "max-cache-ttl", "max-clients-per-query", "max-ncache-ttl",
+  "max-recursion-depth", "max-recursion-queries", "max-rsa-exponent-size", "max-stale-ttl", "max-validation-failures-per-fetch",
+  "max-validations-per-fetch", "memstatistics", "memstatistics-file", "min-cache-ttl", "min-ncache-ttl", "nta-lifetime", "nta-recheck", "prefetch",
+  "qname-minimization", "query-source", "query-source-v6", "recursing-file", "recursion", "recursive-clients", "request-nsid",
+  "resolver-query-timeout", "resolver-use-dns64", "root-key-sentinel", "secroots-file", "send-cookie", "servfail-ttl", "session-keyalg",
+  "session-keyfile", "session-keyname", "stale-answer-client-timeout", "stale-answer-enable", "stale-answer-ttl", "stale-cache-enable",
+  "stale-refresh-time", "statistics-file", "synth-from-dnssec", "trust-anchor-telemetry", "trust-anchors", "trusted-keys", "v6-bias",
+  "validate-except", "zero-no-soa-ttl-cache", NULL
+};
+
 static bool name_in_list(const char *const *list, const char *key) {
   for (size_t i = 0; list[i]; i++)
     if (strcmp(list[i], key) == 0) return true;
   return false;
 }
 
+/* Skips the rest of the statement `key`, an option of BIND that KariDNS does not implement.  true: it has no meaning for an authoritative server (said
+ * at debug 1); false: the caller warns. */
+static bool bind_option_skip(token_ctx_t *ctx, const char *loc, const char *what, const char *key) {
+  bool quiet = name_in_list(k_bind_resolver_options, key);
+  bool ended = false;
+  if (quiet && strcmp(key, "recursion") == 0) {
+    conf_token_t tok = get_next_token(ctx);
+    bool on = false;
+    if (tok.type == TOKEN_STRING && parse_config_bool(tok.value, &on) && on) quiet = false;
+    ended = tok.type == TOKEN_SEMICOLON || tok.type == TOKEN_EOF;
+    free_token(&tok);
+  }
+  if (quiet) conf_debug_loc(loc, "%s: '%.64s' is a BIND option without a meaning for an authoritative server; it is ignored", what, key);
+  if (!ended) skip_unknown_block(ctx);
+  return quiet;
+}
+
 /* The statement `key` (already read) inside zone / view `what` is not one KariDNS implements.  Skips the statement and
- * returns 0 when BIND documents it (warning), or reports a configuration error and returns -1 (the caller frees its
+ * returns 0 when BIND documents it (warning, or debug 1: k_bind_resolver_options), or reports a configuration error and returns -1 (the caller frees its
  * partial result and returns -1). */
 static int unknown_statement(token_ctx_t *ctx, const char *kind, const char *name, const char *key, bool in_view) {
   if (name_in_list(in_view ? k_bind_view_options : k_bind_zone_options, key)) {
+    char loc[300], what[DNS_NAME_TEXT_SIZE + 16];
+    ctx_location(ctx, loc, sizeof(loc));
+    snprintf(what, sizeof(what), "%s '%s'", kind, name);
+    if (bind_option_skip(ctx, loc, what, key)) return 0;
     syslog(LOG_WARNING, "[Config] %s '%s': option '%s' is a BIND option that KariDNS does not implement; it is ignored", kind,
            name, key);
-    cfg_diag(ctx, DIAG_WARNING, DC_CONF_OPTION_BIND_UNIMPLEMENTED, "%s '%s': option '%s' is a BIND option that KariDNS does not implement; it is ignored\n", kind,
+    dns_diag_at(DIAG_WARNING, DC_CONF_OPTION_BIND_UNIMPLEMENTED, loc, "%s '%s': option '%s' is a BIND option that KariDNS does not implement; it is ignored\n", kind,
             name, key);
-    skip_unknown_block(ctx);
     return 0;
   }
   syslog(LOG_ERR, "[Config] %s '%s': unknown option '%.64s' (neither a KariDNS option nor a BIND option for this statement; check the spelling)", kind, name,
@@ -5290,17 +5343,19 @@ static const char *const k_bind_options_options[] = {
 };
 
 static const char *const k_bind_key_options[] = { NULL };
+/* top-level statements of BIND that only a validating resolver uses */
+static const char *const k_bind_anchor_statements[] = { "managed-keys", "trust-anchors", "trusted-keys", NULL };
 
 /* The statement `key` (already read) inside the block `what` (options, key 'name') is not one KariDNS implements.
- * Skips the statement and returns 0 when BIND documents it (warning), else reports a configuration error with the place
+ * Skips the statement and returns 0 when BIND documents it (warning, or debug 1: k_bind_resolver_options), else reports a configuration error with the place
  * in the file and returns -1 (the caller frees its partial result and returns -1). */
 static int unknown_block_statement(token_ctx_t *ctx, const char *what, const char *const *bind_list, const char *key) {
   if (name_in_list(bind_list, key)) {
     char loc[300];
     ctx_location(ctx, loc, sizeof(loc));
+    if (bind_option_skip(ctx, loc, what, key)) return 0;
     syslog(LOG_WARNING, "[Config] %s: %s: '%.64s' is a BIND option that KariDNS does not implement; it is ignored", loc, what, key);
     dns_diag_at(DIAG_WARNING, DC_CONF_OPTION_BIND_UNIMPLEMENTED, loc, "%s: %s: '%.64s' is a BIND option that KariDNS does not implement; it is ignored\n", loc, what, key);
-    skip_unknown_block(ctx);
     return 0;
   }
   conf_error(ctx, what, "unknown option '%.64s' (neither a KariDNS option nor a BIND option for this statement; check the spelling)", key);
@@ -5833,9 +5888,18 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
         if (!canon && zone_type_is_skipped(val)) {
           /* a BIND zone type that only a caching / resolving server uses (hint, stub, static-stub, mirror, redirect): the zone is not
            * loaded, the rest of its block is skipped, and the configuration is accepted so that a stock BIND named.conf can be checked
-           * and used (BIND 9.20 ARM "Zone Types") */
+           * and used (BIND 9.20 ARM "Zone Types").  0.7.1: a hint zone is in every stock named.conf and means nothing here: debug 1 */
           char loc[300];
           ctx_location(ctx, loc, sizeof(loc));
+          if (strcasecmp(val, "hint") == 0) {
+            conf_debug_loc(loc, "zone '%s': type 'hint' is for a resolver; the zone is not loaded", zone->domain);
+            free(key);
+            free(val);
+            free_zone_config(zone);
+            if (skip_rest_of_zone_block(ctx) != 0) return -1;
+            *zone_out = NULL;
+            return 0;
+          }
           syslog(LOG_WARNING, "[Config] %s: zone '%s': type '%s' is a BIND zone type for resolvers that KariDNS (authoritative only) does not "
                  "implement; the zone is not loaded", loc, zone->domain, val);
           dns_diag_at(DIAG_WARNING, DC_CONF_ZONE_TYPE_RESOLVER, loc, "%s: zone '%s': type '%s' is a BIND zone type for resolvers that KariDNS (authoritative only) does not "
@@ -8688,6 +8752,24 @@ static int control_keys_resolve(token_ctx_t *ctx, server_config_t *cfg) {
   return 0;
 }
 
+/* 0.7.1: a secondary takes the settings of its primary (primary-settings yes, the default; Extended AXFR version 3) over a transfer that is not signed.
+ * An ordinary secondary, so debug 1, once per zone (docs/karidns.md has the advice).  The key is the one the transfer signs with
+ * (xfr_primary_setup()).  After servers_check_keys(): every key named is defined. */
+static void primary_settings_debug(const server_config_t *config) {
+  if (!klog_debug_has_reader()) return;
+  for (const view_config_t *v = config->views; v; v = v->next)
+    for (const zone_config_t *z = v->zones; z; z = z->next) {
+      const zone_ext_t *zx = z->ext;
+      if (!zx || zx->primary_settings_off || !z->type || strcmp(z->type, "slave") != 0) continue;
+      for (int i = 0; i < zx->masters_count; i++)
+        if (!peer_key_name(zx->masters[i].key, config_server_find_ip(config, v->name, zx->masters[i].ip), zx->tsig_key)) {
+          conf_debug_loc(NULL, "zone '%s' (view '%s'): primary-settings yes and primary %s has no TSIG key: the settings of the primary are taken from an "
+                         "unsigned transfer", z->domain, v->name ? v->name : "", zx->masters[i].ip ? zx->masters[i].ip : "?");
+          break;
+        }
+    }
+}
+
 static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) {
   int nr_rc = 0;
   memset(config, 0, sizeof(server_config_t));
@@ -9398,7 +9480,9 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
             free(key);
             return -1;
           }
-          conf_warn_here(ctx, "options edns-udp-size", "accepted, no effect in KariDNS: it is the size of the queries a resolver sends; max-udp-size limits the responses");
+          char loc[300];
+          ctx_location(ctx, loc, sizeof(loc));
+          conf_debug_loc(loc, "options edns-udp-size: no effect in KariDNS: it is the size of the queries a resolver sends; max-udp-size limits the responses");
         } else if (strcmp(key, "catalog-zones") == 0) {
           if (parse_catalog_zones(ctx, "options", &config->catz_names, &config->catz_count) != 0) {
             free(key);
@@ -10033,6 +10117,12 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
       conf_warn_loc(loc, "statistics-channels", "KariDNS has no statistics channel; the statement is accepted and ignored");
       free_token(&tok);
       skip_unknown_block(ctx);
+    } else if (name_in_list(k_bind_anchor_statements, tok.value)) {
+      char loc[300];
+      ctx_location(ctx, loc, sizeof(loc));
+      conf_debug_loc(loc, "'%s' is for a resolver that validates; it is ignored", tok.value);
+      free_token(&tok);
+      skip_unknown_block(ctx);
     } else {
       /* BIND refuses an unknown statement; this server skips it (a BIND statement it does not implement), but a misspelt `zonee` must not go unnoticed */
       char loc[300];
@@ -10216,6 +10306,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
   }
   ctx->scope_keys = NULL;
   if (servers_check_keys(ctx, config) != 0) return -1;
+  primary_settings_debug(config);
 
   config->any_zone_tcp_opts = false;
   for (view_config_t *v = config->views; v && !config->any_zone_tcp_opts; v = v->next) {

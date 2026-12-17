@@ -7,7 +7,7 @@
 #   - zone "x" IN { }, view "v" IN { }; another class is an error with file:line
 #   - a FreeBSD style BIND named.conf (root hint zone, localhost, empty zones, listen-on, forwarders, ...) is accepted by karicheck conf
 #     with warnings only and served by karidns
-#   - zone types hint / stub / static-stub / mirror / redirect are skipped with a warning; in-view with no view before it is an error (the rest of in-view: tests/run_in_view_test.sh)
+#   - zone types hint / stub / static-stub / mirror / redirect are skipped, all but hint with a warning; in-view with no view before it is an error (the rest of in-view: tests/run_in_view_test.sh)
 #   - karicheck: the same $INCLUDE verdicts and messages as the server (standalone and from a configuration), invalid TTLs and ports are
 #     errors, a zone without any TTL is a warning
 # Runs as a normal user on 127.0.0.1 (as root the server drops to nobody); needs no root.
@@ -86,7 +86,7 @@ EOF
 
 OUT=$("$KARICHECK" conf "$W/etc/s1.conf" 2>&1); RC=$?
 [ $RC -eq 0 ] && pass "karicheck conf accepts directory, a relative include, a class and skipped zone types" || fail "karicheck conf s1 (rc=$RC): $OUT"
-echo "$OUT" | grep -q "zone '.': type 'hint'.*is not loaded" && pass "karicheck conf warns that the hint zone is not loaded" || fail "no hint warning: $OUT"
+echo "$OUT" | grep -q "hint" && fail "karicheck conf speaks of the hint zone (0.7.1: every stock named.conf has one): $OUT" || pass "karicheck conf says nothing about the hint zone"
 echo "$OUT" | grep -q "zone 'stub.test.': type 'stub'.*is not loaded" && pass "karicheck conf warns that the stub zone is not loaded" || fail "no stub warning: $OUT"
 OUT=$("$KARICHECK" zones "$W/etc/s1.conf" 2>&1); RC=$?
 [ $RC -eq 0 ] && echo "$OUT" | grep -q "Zone 'main.test.' is valid" && pass "karicheck zones resolves the file and the \$INCLUDE lines through directory" || fail "karicheck zones s1 (rc=$RC): $OUT"
@@ -236,7 +236,7 @@ controls { inet 127.0.0.1 port 953 allow { 127.0.0.1; } keys { "rndc-key"; }; };
 EOF
 OUT=$("$KARICHECK" conf "$W/etc/s2.conf" 2>&1); RC=$?
 if [ $RC -eq 0 ] && ! echo "$OUT" | grep -q "\[ERROR\]"; then pass "karicheck conf accepts a FreeBSD style BIND named.conf"; else fail "karicheck conf s2 (rc=$RC): $OUT"; fi
-for t in hint mirror static-stub redirect; do
+for t in mirror static-stub redirect; do
     echo "$OUT" | grep -q "type '$t' is a BIND zone type.*is not loaded" && pass "karicheck conf warns about type $t" || fail "no warning for type $t: $OUT"
 done
 echo "$OUT" | grep -q "listen-on' is a BIND option" && fail "listen-on is still reported as unimplemented: $OUT" || pass "listen-on is implemented (no warning)"

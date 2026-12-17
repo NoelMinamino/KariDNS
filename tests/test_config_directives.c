@@ -36,6 +36,8 @@
 #include "../dns_config_parser.h"
 #include "test_zext.h"
 #include "../dns_utils.h"
+#include "../dns_log.h"
+#undef syslog
 #include "../dns_tsig_acl.h"
 #include "../dns_zone_parser.h"
 
@@ -97,6 +99,7 @@ static void expect_reject(const char *label, const char *txt) {
         if (rc == 0) free_server_config_fields(&cfg);
     }
 }
+static void expect_debug(const char *label, const char *txt, const char *want);
 
 static void expect_an_error(const char *label, const char *txt, const char *want); /* defined below, with parse_capture() */
 static const zone_config_t *zone_in_view(const server_config_t *cfg, const char *view, const char *domain); /* defined below */
@@ -3648,9 +3651,9 @@ static void test_strict_options_and_key(void) {
 
     /* a BIND option KariDNS does not implement: warning, skipped, the rest of options { } still applies */
     static const char *const bind_only[] = {
-        "recursion no;",
-        "min-transfer-rate-in 10240 5;" /* BIND 9.20 only; not implemented */, "zero-no-soa-ttl yes;", "dnssec-validation auto;", "forwarders { 192.0.2.1; };",
-        "max-cache-size 100m;", "allow-new-zones yes;", "dnssec-enable yes;" /* BIND 9.16 and older */,
+        "recursion yes;" /* asks for something this server does not do */, "dnssec-policy default;", "key-directory \"k\";",
+        "min-transfer-rate-in 10240 5;" /* BIND 9.20 only; not implemented */, "zero-no-soa-ttl yes;", "forwarders { 192.0.2.1; };",
+        "allow-new-zones yes;", "dnssec-enable yes;" /* BIND 9.16 and older */,
         "allow-proxy { any; };" /* BIND 9.20 only */, "use-alt-transfer-source no;" /* BIND 9.18 only */,
         "reuseport yes;", "tkey-dhkey \"k\" 1;",
     };
@@ -3667,6 +3670,27 @@ static void test_strict_options_and_key(void) {
             printf("  [FAIL] no warning with a line for '%s': %s\n", bind_only[i], msg);
         }
     }
+
+    /* 0.7.1: an option that has no meaning for an authoritative server says nothing, but at debug 1 */
+    static const char *const resolver_only[][2] = {
+        { "recursion", "no" }, { "recursion", "0" }, { "allow-recursion", "{ any; }" }, { "allow-query-cache", "{ localhost; }" }, { "dnssec-validation", "auto" },
+        { "max-cache-size", "100m" }, { "empty-zones-enable", "no" }, { "auth-nxdomain", "no" }, { "managed-keys-directory", "\"d\"" }, { "session-keyfile", "\"s\"" },
+        { "dump-file", "\"d.db\"" }, { "statistics-file", "\"n.stats\"" }, { "query-source", "address 192.0.2.1 port 5353" }, { "fetches-per-server", "10 fail" },
+        { "deny-answer-addresses", "{ 192.0.2.0/24; } except-from { \"example.test\"; }" },
+    };
+    for (size_t i = 0; i < sizeof(resolver_only) / sizeof(resolver_only[0]); i++) {
+        char want[200];
+        snprintf(txt, sizeof(txt), "options {\n %s %s;\n port 5300;\n};", resolver_only[i][0], resolver_only[i][1]);
+        snprintf(want, sizeof(want), "line 2: options: '%s' is a BIND option without a meaning", resolver_only[i][0]);
+        expect_debug(resolver_only[i][0], txt, want);
+        if (parse_ok(txt, &cfg)) { CHECK(cfg.port == 5300); free_server_config_fields(&cfg); }
+    }
+    expect_debug("in a view", "view \"v\" {\n match-clients { any; };\n recursion no;\n zone \"x\" { type primary; file \"x.db\"; };\n};", "line 3: view 'v': 'recursion'");
+    expect_debug("server statement options of a resolver", "server 192.0.2.1 { bogus yes; padding 128; send-cookie no; query-source 192.0.2.9; };",
+                 "server '192.0.2.1': bogus has|padding has no effect|send-cookie has no effect|query-source has no effect");
+    expect_debug("trust anchors", "trust-anchors { . initial-key 257 3 8 \"AwEAAQ==\"; };\nmanaged-keys { };\n", "line 1: 'trust-anchors' is for a resolver|line 2: 'managed-keys'");
+    expect_debug("edns-udp-size", "options { edns-udp-size 1232; };", "options edns-udp-size: no effect");
+    expect_debug("edns-udp-size in a view", "view \"v\" { match-clients { any; }; edns-udp-size 1232; };", "view 'v': 'edns-udp-size' is a BIND option without a meaning");
 
     /* anything else is an error with the line */
     expect_an_error("misspelt bind-address", "options {\n port 53;\n bind-adress { 192.0.2.1; };\n};",
@@ -3922,7 +3946,9 @@ static void test_bind_compat_paths(void) {
         int rc = parse_capture(txt, &cfg, msg, sizeof(msg));
         CHECK_MSG(rc == 0, "type %s: %s", skipped[i], msg);
         if (rc == 0) {
-            CHECK(strstr(msg, "line 1") != NULL && strstr(msg, "is not loaded") != NULL);
+            /* (0.7.1: a hint zone is in every stock named.conf: nothing, and one line at debug 1) */
+            if (strcasecmp(skipped[i], "hint") == 0) CHECK_MSG(msg[0] == '\0', "%s", msg);
+            else CHECK(strstr(msg, "line 1") != NULL && strstr(msg, "is not loaded") != NULL);
             CHECK(view_find_zone_config(cfg.views, ".") == NULL);
             const zone_config_t *z = first_zone(&cfg);
             CHECK(z != NULL && strcmp(z->domain, "example.") == 0);
@@ -3930,6 +3956,7 @@ static void test_bind_compat_paths(void) {
             free_server_config_fields(&cfg);
         }
     }
+    expect_debug("a hint zone", "zone \".\" { type hint; file \"named.root\"; };", "line 1: zone '.': type 'hint' is for a resolver");
     /* only skipped zones: an empty configuration, still valid; a skipped top-level zone does not forbid views */
     if (parse_ok("zone \".\" { type hint; file \"named.root\"; };", &cfg)) {
         CHECK(cfg.views && !cfg.views->zones);
@@ -4007,6 +4034,40 @@ static bool ok_with(const char *label, const char *txt, const char *want, server
     return true;
 }
 
+/* 0.7.1: what the server logs at debug 1 (category config) about something ordinary.  The text must parse with nothing on standard error (karicheck is
+ * silent), and the debug lines must hold every fragment of `want` ("": there must be none).  Without a reader of debug lines none is made. */
+static char g_dbg_lines[8192];
+static void dbg_hook(int cat, int prio, const char *fmt, va_list ap, int saved_errno) {
+    (void)cat;
+    if ((prio & LOG_PRIMASK) != LOG_DEBUG) return;
+    size_t n = strlen(g_dbg_lines);
+    n += klog_vformat(g_dbg_lines + n, sizeof(g_dbg_lines) - n - 1, fmt, ap, saved_errno);
+    if (n < sizeof(g_dbg_lines) - 1) memcpy(g_dbg_lines + n, "\n", 2);
+}
+
+static void expect_debug(const char *label, const char *txt, const char *want) {
+    char msg[4096];
+    server_config_t cfg;
+    g_dbg_lines[0] = '\0';
+    klog_set_hook(dbg_hook);
+    int rc = parse_capture(txt, &cfg, msg, sizeof(msg));
+    klog_set_hook(NULL);
+    g_checks += 3;
+    if (rc != 0) { g_failed++; printf("  [FAIL] %s: rejected: %s\n", label, msg); return; }
+    free_server_config_fields(&cfg);
+    if (msg[0]) { g_failed++; printf("  [FAIL] %s: not silent: %s\n", label, msg); }
+    if (!*want && g_dbg_lines[0]) { g_failed++; printf("  [FAIL] %s: debug lines: %s\n", label, g_dbg_lines); }
+    char frag[256];
+    for (const char *p = want; p && *p;) {
+        const char *bar = strchr(p, '|');
+        snprintf(frag, sizeof(frag), "%.*s", (int)(bar ? (size_t)(bar - p) : strlen(p)), p);
+        g_checks++;
+        const char *at = strstr(g_dbg_lines, frag);
+        if (!at || strstr(at + 1, frag)) { g_failed++; printf("  [FAIL] %s: '%s' is not there once; the debug lines are: %s\n", label, frag, g_dbg_lines); }
+        p = bar ? bar + 1 : NULL;
+    }
+}
+
 static void expect_silent(const char *label, const char *txt, server_config_t *cfg) {
     char msg[4096];
     int rc = parse_capture(txt, cfg, msg, sizeof(msg));
@@ -4015,55 +4076,41 @@ static void expect_silent(const char *label, const char *txt, server_config_t *c
     if (msg[0]) { g_failed++; printf("  [FAIL] %s: not silent: %s\n", label, msg); }
 }
 
-/* 0.7 (audit M3): a secondary that takes its primary's settings (primary-settings yes, the default) over a transfer without TSIG is
- * warned about, with the place of the primaries statement; a key of the zone, of the entry or of a remote-servers list, and
- * primary-settings no, are silent (docs/karidns.md, Extended AXFR version 3) */
+/* A secondary that takes its primary's settings (primary-settings yes, the default) over a transfer without TSIG is named at debug 1, once (0.7.1;
+ * a warning in 0.7.0); a key of the zone, of the entry or of a remote-servers list, and primary-settings no, are silent (docs/karidns.md, Extended
+ * AXFR version 3) */
 static void test_primary_settings_unsigned(void) {
     printf("[*] primary-settings over an unsigned transfer (audit M3)...\n");
-    server_config_t cfg;
     char txt[1024];
     const char *key = "key \"k\" { algorithm hmac-sha256; secret \"dGVzdC1vbmx5LWR1bW15LWtleS1kby1ub3QtdXNl\"; };\n";
-    if (ok_with("no key", "zone \"z.test\" {\n type slave;\n masters { 192.0.2.1; 192.0.2.2; };\n};",
-                "line 3|zone 'z.test.'|primary 192.0.2.1 (and 1 more) has no TSIG key|primary-settings no", &cfg))
-        free_server_config_fields(&cfg);
+    expect_debug("no key", "zone \"z.test\" {\n type slave;\n masters { 192.0.2.1; 192.0.2.2; };\n};",
+                "zone 'z.test.' (view '__default__')|primary 192.0.2.1 has no TSIG key");
     snprintf(txt, sizeof(txt), "%sview \"v\" { zone \"z.test\" { type secondary; primaries { 192.0.2.1 key \"k\"; 192.0.2.2; }; }; };", key);
-    if (ok_with("in a view, one of two unsigned", txt, "zone 'z.test.' (view 'v')|primary 192.0.2.2 has no TSIG key", &cfg))
-        free_server_config_fields(&cfg);
+    expect_debug("in a view, one of two unsigned", txt, "zone 'z.test.' (view 'v')|primary 192.0.2.2 has no TSIG key");
     snprintf(txt, sizeof(txt), "%szone \"z.test\" { type slave; masters { 192.0.2.1; }; tsig-key \"k\"; };", key);
-    expect_silent("the zone's tsig-key", txt, &cfg);
-    free_server_config_fields(&cfg);
+    expect_debug("the zone's tsig-key", txt, "");
     snprintf(txt, sizeof(txt), "%szone \"z.test\" { type slave; masters { 192.0.2.1 key \"k\"; }; };", key);
-    expect_silent("the entry's key", txt, &cfg);
-    free_server_config_fields(&cfg);
+    expect_debug("the entry's key", txt, "");
     snprintf(txt, sizeof(txt), "%sremote-servers \"p\" { 192.0.2.1 key \"k\"; };\nzone \"z.test\" { type slave; masters { p; }; };", key);
-    expect_silent("the key of a remote-servers list", txt, &cfg);
-    free_server_config_fields(&cfg);
-    expect_silent("primary-settings no", "zone \"z.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; };", &cfg);
-    free_server_config_fields(&cfg);
+    expect_debug("the key of a remote-servers list", txt, "");
+    expect_debug("primary-settings no", "zone \"z.test\" { type slave; masters { 192.0.2.1; }; primary-settings no; };", "");
     /* the `keys` of the server statement that covers the primary sign the transfer as well (peer_key_name(), xfr_primary_setup()): the
-     * warning takes the key the transfer takes, view by view */
+     * message takes the key the transfer takes, view by view */
     snprintf(txt, sizeof(txt), "%sserver 192.0.2.1 { keys k; };\nzone \"z.test\" { type secondary; primaries { 192.0.2.1; }; };", key);
-    expect_silent("the keys of a top-level server statement", txt, &cfg);
-    free_server_config_fields(&cfg);
+    expect_debug("the keys of a top-level server statement", txt, "");
     snprintf(txt, sizeof(txt), "%sserver 192.0.2.0/24 { keys k; };\nzone \"z.test\" { type secondary; primaries { 192.0.2.1; 192.0.2.9; }; };", key);
-    expect_silent("the keys of a server statement for a prefix", txt, &cfg);
-    free_server_config_fields(&cfg);
+    expect_debug("the keys of a server statement for a prefix", txt, "");
     snprintf(txt, sizeof(txt), "%sserver 192.0.2.0/24 { keys k; };\nzone \"z.test\" { type secondary; primaries { 192.0.2.1; 198.51.100.1; }; };", key);
-    if (ok_with("a primary outside the server statement's prefix", txt, "primary 198.51.100.1 has no TSIG key", &cfg))
-        free_server_config_fields(&cfg);
+    expect_debug("a primary outside the server statement's prefix", txt, "primary 198.51.100.1 has no TSIG key");
     snprintf(txt, sizeof(txt), "%sview \"v\" { server 192.0.2.1 { keys k; }; zone \"z.test\" { type secondary; primaries { 192.0.2.1; }; }; };", key);
-    expect_silent("the keys of a view's own server statement", txt, &cfg);
-    free_server_config_fields(&cfg);
+    expect_debug("the keys of a view's own server statement", txt, "");
     /* a view's own server statements replace the top-level ones as a whole (config_server_find()): the top-level key does not reach it */
     snprintf(txt, sizeof(txt), "%sserver 192.0.2.1 { keys k; };\nview \"v\" { server 192.0.2.7 { keys k; }; zone \"z.test\" { type secondary; primaries { 192.0.2.1; }; }; };", key);
-    if (ok_with("a view with server statements of its own", txt, "zone 'z.test.' (view 'v')|primary 192.0.2.1 has no TSIG key", &cfg))
-        free_server_config_fields(&cfg);
+    expect_debug("a view with server statements of its own", txt, "zone 'z.test.' (view 'v')|primary 192.0.2.1 has no TSIG key");
     snprintf(txt, sizeof(txt), "%sserver 192.0.2.1 { keys k; };\nview \"v\" { zone \"z.test\" { type secondary; primaries { 192.0.2.1; }; }; };", key);
-    expect_silent("a view without server statements takes the top-level ones", txt, &cfg);
-    free_server_config_fields(&cfg);
+    expect_debug("a view without server statements takes the top-level ones", txt, "");
     snprintf(txt, sizeof(txt), "%sserver 192.0.2.1 { transfers 2; };\nzone \"z.test\" { type secondary; primaries { 192.0.2.1; }; };", key);
-    if (ok_with("a server statement without keys", txt, "primary 192.0.2.1 has no TSIG key|or keys in a server statement", &cfg))
-        free_server_config_fields(&cfg);
+    expect_debug("a server statement without keys", txt, "primary 192.0.2.1 has no TSIG key");
     /* a key that is not defined: the configuration is refused (servers_check_keys()) before the warning is looked at */
     expect_an_error("a server statement with an undefined key", "server 192.0.2.1 { keys nokey; };\nzone \"z.test\" { type secondary; primaries { 192.0.2.1; }; };",
                     "server '192.0.2.1': unknown key 'nokey'");
@@ -4758,7 +4805,7 @@ static void test_bind_option_values_aliases(void) {
     if (ok_with("udp-bufsize and max-udp-size agree", "options { udp-bufsize 1400; max-udp-size 1400; };", "", &cfg)) free_server_config_fields(&cfg);
     expect_an_error("udp size conflict", "options { udp-bufsize 1400; max-udp-size 1500; };", "max-udp-size 1500 and udp-bufsize 1400|same setting");
     expect_an_error("max-udp-size junk", "options { max-udp-size big; };", "max-udp-size");
-    if (ok_with("edns-udp-size", "options { edns-udp-size 1232; };", "edns-udp-size: accepted, no effect", &cfg)) {
+    if (ok_with("edns-udp-size", "options { edns-udp-size 1232; };", "", &cfg)) {
         CHECK(cfg.udp_bufsize == 0);                                         /* it is not the size of the responses */
         free_server_config_fields(&cfg);
     }
@@ -5451,8 +5498,8 @@ static void test_low_l1(void) {
         CHECK(rc == 0);
         CHECK_MSG(strstr(msg, "unknown statement 'zonee' is skipped") != NULL && strstr(msg, "line 2") != NULL, "%s", msg);
         if (rc == 0) free_server_config_fields(&cfg);
-        rc = parse_capture("statistics-channels { inet 127.0.0.1 port 8053; };\ntrust-anchors { };\n", &cfg, msg, sizeof(msg));
-        CHECK(rc == 0 && strstr(msg, "statistics-channels") != NULL && strstr(msg, "unknown statement 'trust-anchors'") != NULL);
+        rc = parse_capture("statistics-channels { inet 127.0.0.1 port 8053; };\nzonee { };\n", &cfg, msg, sizeof(msg));
+        CHECK(rc == 0 && strstr(msg, "statistics-channels") != NULL && strstr(msg, "unknown statement 'zonee'") != NULL);
         if (rc == 0) free_server_config_fields(&cfg);
     }
 

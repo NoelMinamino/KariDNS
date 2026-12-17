@@ -139,15 +139,15 @@ EOF
 zone "$W/k1.zone" a.test 1
 "$KARICHECK" conf "$W/k1.conf" > "$W/kc.out" 2>&1
 rc=$?
-for want in "bogus is accepted, no effect in KariDNS" "tcp-keepalive is accepted, no effect in KariDNS" \
-            "padding cannot exceed 512" "padding is accepted, no effect in KariDNS" "send-cookie is accepted, no effect in KariDNS" \
-            "require-cookie is accepted, no effect in KariDNS" "query-source is accepted, no effect in KariDNS" \
+for want in "padding cannot exceed 512" \
             "View 'v1': it has server statements of its own, so the top-level server statements do not apply in this view"; do
     if grep -q "$want" "$W/kc.out"; then pass "K: karicheck conf says '$want'"
     else fail "K: karicheck conf has no '$want'"; cat "$W/kc.out"; fi
 done
+# 0.7.1: options BIND uses for its resolver only: debug 1 in the server, nothing here
+grep -q "bogus\|tcp-keepalive\|-cookie\|query-source\|no effect" "$W/kc.out" && { fail "K: an option of a resolver is warned about"; cat "$W/kc.out"; } || pass "K: bogus, tcp-keepalive, padding, send-cookie, require-cookie and query-source are not warned about"
 grep -q "tcp-only" "$W/kc.out" && { fail "K: tcp-only has an effect now (NOTIFY over TCP) and must not be warned about"; cat "$W/kc.out"; } || pass "K: tcp-only is not warned about"
-grep -q "k1.conf:[0-9]*: server '192.0.2.0/24': bogus" "$W/kc.out" && pass "K: the warnings name file:line and the statement" || { fail "K: no file:line in the warnings"; cat "$W/kc.out"; }
+grep -q "k1.conf:[0-9]*: server '192.0.2.0/24': padding" "$W/kc.out" && pass "K: the warnings name file:line and the statement" || { fail "K: no file:line in the warnings"; cat "$W/kc.out"; }
 grep -q "View 'v2'" "$W/kc.out" && fail "K: v2 has no server statements of its own and must not be mentioned" || pass "K: a view without statements of its own is not mentioned"
 [ "$rc" -eq 0 ] && pass "K: the warnings do not make karicheck conf fail" || fail "K: karicheck conf exit status $rc"
 kc_err() { # kc_err NAME TEXT EXPECTED : the file is refused and the message has EXPECTED

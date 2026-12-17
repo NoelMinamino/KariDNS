@@ -143,19 +143,12 @@ static void test_parse_options(void) {
         CHECK(v4("192.0.2.6", want) && s->xo.src[XSRC_XFER4].state == 1 && memcmp(s->xo.src[XSRC_XFER4].addr, want, 4) == 0);
     }
     /* padding 128 is in range; the clamps are tested below.  Warnings: options with no effect on an authoritative server */
-    CHECK(strstr(err, "bogus is accepted, no effect in KariDNS") != NULL);
+    CHECK(strstr(err, "bogus") == NULL && strstr(err, "tcp-keepalive") == NULL && strstr(err, "no effect") == NULL);   /* 0.7.1: for a resolver: debug 1 */
     CHECK(strstr(err, "tcp-only") == NULL); /* tcp-only sends NOTIFY over TCP now: no warning */
-    CHECK(strstr(err, "tcp-keepalive is accepted, no effect in KariDNS") != NULL);
-    CHECK(strstr(err, "padding is accepted, no effect in KariDNS") != NULL);
-    CHECK(strstr(err, "send-cookie is accepted, no effect in KariDNS") != NULL);
-    CHECK(strstr(err, "require-cookie is accepted, no effect in KariDNS") != NULL);
-    CHECK(strstr(err, "query-source is accepted, no effect in KariDNS") != NULL);
     /* the ones that have an effect are not warned about */
     CHECK(strstr(err, "transfers is accepted") == NULL && strstr(err, "keys is accepted") == NULL && strstr(err, "edns is accepted") == NULL &&
           strstr(err, "request-nsid is accepted") == NULL && strstr(err, "max-udp-size is accepted") == NULL &&
           strstr(err, "transfer-format is accepted") == NULL);
-    /* the warnings name the file position of the option: this is a string, so "line N" */
-    CHECK(strstr(err, "line 3: server '192.0.2.0/24'") != NULL || strstr(err, "line 7: server '192.0.2.0/24'") != NULL);
     s = find6(&c, NULL, "2001:db8:1::1");
     CHECK(s != NULL && s->family == AF_INET6 && s->plen == 32 && s->key && strcmp(s->key, "k1") == 0);
     if (s) {
