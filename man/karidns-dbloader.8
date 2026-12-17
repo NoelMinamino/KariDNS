@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-16" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-17" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -42,40 +42,39 @@ Backend's version is not sent. The first zones are served as soon as the first
 batch part is published; a line \fBinitial load complete\fR is logged when the
 first batch is done.
 .IP \(bu 2
-\fBZone images (0.7).\fR The loader builds the data of a zone as a \fBzone
-image\fR (\fBdns_zone_image.h\fR, the format the store keeps and the query
-engine reads): the rows are converted to records, the zone is indexed and
-frozen, and the bytes of the image are sent in \fBZONE_IMAGE\fR messages of at
-most 1 MiB between \fBZONE_BEGIN\fR (flag \fBimage\fR, the size of the image,
-the number of RRs in it; the SOA counts once) and \fBZONE_END\fR. The Backend
-checks the image (the zone, the sizes, the counts, the SOA and extension rules,
-the limits of the zone) and installs it as it is: there is no text of RRs to
-parse any more. This moves the work of building a zone to the loader
-(\fBloader\-threads\fR) and takes it from the one thread that reads the
-stream. A Backend takes only a loader that says in HELLO that it sends images
-and which image version it builds (the version of the Backend is checked: a
-loader of another version is refused with a line in the log,
-\fBkaridns\-dbloader\fR and \fBkaridns\fR of one release always agree); there is
-no other way to send the data of a zone. \fBmax\-zone\-bytes\fR is the size of
-the image of one zone, \fBmax\-zone\-records\fR the number of RRs in it (with
-the SOA once: the AXFR counted it twice). The digest of a zone is SHA-256 of the
-image (with the markers of the settings, the profile and a presigned zone), so a
-zone the store holds with the digest of the previous release is sent once more
-at the first start after the upgrade. Measured on 4 vCPU (QEMU), SQLite3, zones
-of 11 records (about 1 KB of image each), an empty store, \fBloader\-threads
-4\fR, the first start of 100,000 and of 200,000 zones until every zone is in the
-store: 3.6 s and 7.2 s (27,700 zones a second), the same as with the
-\fBZONE_DATA\fR stream of 0.6 (3.5 s and 7.2 s). The Backend used less CPU for
-it, 24 microseconds a zone against 34 (with \fBloader\-threads 1\fR: 28 against
-51), of which the check of the image is 2.6 microseconds
-(\fBstore.fill.validate_ns_per_image\fR); the loader used more, about 110
-microseconds a zone against 88 (22 CPU seconds against 17.6 for 200,000 zones:
-the one-zone reads of the fill now also build and freeze the image), and it is
-the loader that bounds the first start (three of the four cores at 4 threads),
-so the time did not change; \fBkaridns\-dbloader \-\-dump\fR of the same 200,000
-zones takes 2.0 s (98,000 zones a second) against 1.7 s (120,000). With
-\fBloader\-threads 1\fR the first start of 200,000 zones takes 18.7 s against
-17.2 s.
+\fBZone images.\fR The loader builds the data of a zone as a \fBzone image\fR
+(\fBdns_zone_image.h\fR, the format the store keeps and the query engine reads):
+the rows are converted to records, the zone is indexed and frozen, and the bytes
+of the image are sent in \fBZONE_IMAGE\fR messages of at most 1 MiB between
+\fBZONE_BEGIN\fR (flag \fBimage\fR, the size of the image, the number of RRs in
+it; the SOA counts once) and \fBZONE_END\fR. The Backend checks the image (the
+zone, the sizes, the counts, the SOA and extension rules, the limits of the
+zone) and installs it as it is: there is no text of RRs to parse any more. This
+moves the work of building a zone to the loader (\fBloader\-threads\fR) and
+takes it from the one thread that reads the stream. A Backend takes only a
+loader that says in HELLO that it sends images and which image version it builds
+(the version of the Backend is checked: a loader of another version is refused
+with a line in the log, \fBkaridns\-dbloader\fR and \fBkaridns\fR of one release
+always agree); there is no other way to send the data of a
+zone. \fBmax\-zone\-bytes\fR is the size of the image of one zone,
+\fBmax\-zone\-records\fR the number of RRs in it (with the SOA once: the AXFR
+counted it twice). The digest of a zone is SHA-256 of the image (with the
+markers of the settings, the profile and a presigned zone), so a zone the store
+holds with the digest of the previous release is sent once more at the first
+start after the upgrade. Measured on 4 vCPU (QEMU), SQLite3, zones of 11 records
+(about 1 KB of image each), an empty store, \fBloader\-threads 4\fR, the first
+start of 100,000 and of 200,000 zones until every zone is in the store: 3.6 s
+and 7.2 s (27,700 zones a second), the same as with the \fBZONE_DATA\fR stream
+of 0.6 (3.5 s and 7.2 s). The Backend used less CPU for it, 24 microseconds a
+zone against 34 (with \fBloader\-threads 1\fR: 28 against 51), of which the
+check of the image is 2.6 microseconds (\fBstore.fill.validate_ns_per_image\fR);
+the loader used more, about 110 microseconds a zone against 88 (22 CPU seconds
+against 17.6 for 200,000 zones: the one-zone reads of the fill now also build
+and freeze the image), and it is the loader that bounds the first start (three
+of the four cores at 4 threads), so the time did not change;
+\fBkaridns\-dbloader \-\-dump\fR of the same 200,000 zones takes 2.0 s (98,000
+zones a second) against 1.7 s (120,000). With \fBloader\-threads 1\fR the first
+start of 200,000 zones takes 18.7 s against 17.2 s.
 .IP \(bu 2
 \fBReload.\fR \fBkarictl reload\fR makes it compare the databases with the
 inventory: new zones, zones whose SOA serial differs, zones the change log table
@@ -193,18 +192,18 @@ runs as; its output is meant to be read by \fBkaricheck\fR. No \fB\-\-dump\fR.
 .TP 8
 \fB\-\-state\-file PATH\fR
 With \fB\-s\fR (started by \fBkaridns\fR when \fBloader\-state\-file\fR is set):
-the file the loader keeps the hot list in (D1a step 7). The loader reads it at
-its start, sends its zones to the Backend as \fBWARM_LIST\fR after the startup
-load, and writes it again (\fBPATH.tmp\fR, mode 0600, \fBfsync\fR, \fBrename\fR)
-when the Backend sends a \fBHOT_LIST\fR, merged with what it had. A file that is
-missing is the first start; one that is empty, truncated, damaged (the last line
-is \fBEND <count> <checksum>\fR) or larger than 64 MiB is ignored with a log
-line and replaced by the next list. The loader user needs write permission on
-the \fBdirectory\fR of the file. The Backend never names this path to the loader
-(it comes from the command line the supervisor builds from \fBkaridns.conf\fR),
-so a compromised Backend cannot make the loader write anywhere. With
-\fB\-\-check\fR: check that the loader can use it (the directory exists and can
-be written, the file can be read and is valid); \fBkaricheck db\fR passes it.
+the file the loader keeps the hot list in. The loader reads it at its start,
+sends its zones to the Backend as \fBWARM_LIST\fR after the startup load, and
+writes it again (\fBPATH.tmp\fR, mode 0600, \fBfsync\fR, \fBrename\fR) when the
+Backend sends a \fBHOT_LIST\fR, merged with what it had. A file that is missing
+is the first start; one that is empty, truncated, damaged (the last line is
+\fBEND <count> <checksum>\fR) or larger than 64 MiB is ignored with a log line
+and replaced by the next list. The loader user needs write permission on the
+\fBdirectory\fR of the file. The Backend never names this path to the loader (it
+comes from the command line the supervisor builds from \fBkaridns.conf\fR), so a
+compromised Backend cannot make the loader write anywhere. With \fB\-\-check\fR:
+check that the loader can use it (the directory exists and can be written, the
+file can be read and is valid); \fBkaricheck db\fR passes it.
 .TP 8
 \fB\-\-drivers\fR
 Print the compiled-in drivers, one per line, and exit.
@@ -221,8 +220,8 @@ each, \fB<N>[DB] text\fR with \fBN\fR the syslog priority (0 .. 7) and a newline
 at the end, at most 500 bytes (a longer text is cut and ends in \fB...\fR;
 control characters become \fB?\fR). \fBkaridns\fR starts the loader this way,
 with a pipe as its standard error, reads the lines and logs them in the
-\fBdatabase\fR category (see MESSAGES). Since 0.7 this includes the messages of
-the code the loader shares with the server (the zone checks, such as \fB[Zone]
+\fBdatabase\fR category (see MESSAGES). This includes the messages of the code
+the loader shares with the server (the zone checks, such as \fB[Zone]
 example.com.: using NSEC3PARAM ...\fR), which went to syslog before: the line is
 \fB<N>[DB] [Zone] text\fR. Without this option \fB\-s\fR logs to syslog
 (identity \fBkaridns\-dbloader\fR, \fB[DB]\fR in front of the text). If standard
@@ -241,8 +240,8 @@ tests export it (\fBtests/lib_proc.sh\fR). A loader that \fBkaridns\fR starts
 has a cleared environment and \fB\-\-log\-stderr\fR, so it is not affected.
 .TP 8
 \fB\-\-debug N\fR
-The debug level, 0 .. 99 (default 0): the debug messages up to it are written
-(0.7).  \fBkaridns\fR passes the level in force when it starts the loader
+The debug level, 0 .. 99 (default 0): the debug messages up to it are
+written.  \fBkaridns\fR passes the level in force when it starts the loader
 (\fBkaridns \-d\fR, \fBkarictl trace\fR), so a loader started again while the
 level is raised comes up with it, and in stream mode the Backend tells the
 loader every later change (the KDB1 message \fBDEBUG\fR).  With
@@ -310,7 +309,7 @@ Stream mode, what \fBkaridns\fR runs: \fBFD\fR is the socket to the Backend
 (descriptor 3). \fB\-\-fetch\-fd FD\fR (descriptor 4) is the second stream, for
 fetches (below); without it the loader works as before.
 .TP 8
-\fB\-\-auto\-reload\fR, \fB\-\-server\-id ID\fR, \fB\-\-ecs\-tag NAME\fR, \fB\-\-location\-tag NAME\fR, \fB\-\-max\-zone\-records N\fR, \fB\-\-max\-zone\-bytes N\fR
+\fB\-\-auto\-reload\fR, \fB\-\-server\-id ID\fR, \fB\-\-ecs\-tag NAME\fR, \fB\-\-location\-tag NAME\fR, \fB\-\-max\-zone\-records N\fR, \fB\-\-max\-zone\-bytes N\fR, \fB\-\-zone\-checks LIST\fR
 With \fB\-\-check\fR only: the values of the configuration that change what is
 an error (change log triggers are required with auto reload; \fBserver\-id\fR of
 a PostgreSQL view; the tags of \fBoptions { ecs\-tags }\fR /
@@ -320,12 +319,11 @@ block). \fBkaricheck db\fR passes them from \fBkaridns.conf\fR.
 \fB\-\-version\fR, \fB\-h\fR, \fB\-\-help\fR
 Print the version, or the usage text.
 .SH THE FETCH STREAM
-D1a (milestone 2). \fBkaridns\fR starts the loader with a second socket,
-descriptor 4, next to the stream on descriptor 3 (\fB\-s 3 \-\-fetch\-fd 4\fR);
-a restart makes a new pair of each and hands the Backend's two ends over
-together. It is a second KDB1 stream (see \fBdns_db_stream.h\fR) for the one
-thing that must not wait behind a batch: the Backend asks for one zone because a
-parked query waits for it.
+D1a. \fBkaridns\fR starts the loader with a second socket, descriptor 4, next to
+the stream on descriptor 3 (\fB\-s 3 \-\-fetch\-fd 4\fR); a restart makes a new
+pair of each and hands the Backend's two ends over together. It is a second KDB1
+stream (see \fBdns_db_stream.h\fR) for the one thing that must not wait behind a
+batch: the Backend asks for one zone because a parked query waits for it.
 .IP \(bu 2
 \fB\fBCONFIG\fB.\fR The Backend sends every \fBCONFIG\fR on this stream too,
 before the first request and whenever it changes: a request is read with the
@@ -340,8 +338,8 @@ which this loader refuses). A thread of the loader reads them into a queue of
 1280, takes the most urgent first (the oldest within a priority; a request of
 priority 0 or 1 that has waited 200 ms goes before the other of the two, the
 oldest such request first, so that neither starves the other; a request of
-priority 2, the fill, never goes before them, however long it waited (0.7): a
-query does not join a body of the fill on its way, the Backend asks for its zone
+priority 2, the fill, never goes before them, however long it waited: a query
+does not join a body of the fill on its way, the Backend asks for its zone
 itself. Every priority and mode is covered: the age counts, not the class) and
 reads the zone through the same code as a one-zone reload: its own connection
 and snapshot, no batch, no inventory, no results. A request beyond the queue is
@@ -361,26 +359,26 @@ queue (the Backend has given it up and asks for the zone again) is dropped
 unread; a line at LOG_INFO counts them (\fBdropped N requests of the fill that
 waited 1200 s in the queue ...\fR, 0.7).
 .IP \(bu 2
-\fBBatches (0.7).\fR A worker that finds more requests of the same kind queued
-reads them together: the same view, the same priority (a query that waits is
-never held up by a batch of the background fill) and the same kind, bodies (mode
-0) or lookups (modes 2 and 3); a zone that is in the batch already stays queued
-for the next one. A batch of requests of queries, of the warm-up or of lookups
-is at most 16 requests (64 while more than 16 of them queue: a batch costs about
-one read whatever its size) and no more than the worker's share of what is
-queued (queued / workers, rounded up), so that the other workers of the pool
-still find requests; a batch of the fill (the background class, priority 2)
-takes up to 128 (\fBDB_IN_MAX\fR, one \fBIN\fR statement per table), and only
+\fBBatches.\fR A worker that finds more requests of the same kind queued reads
+them together: the same view, the same priority (a query that waits is never
+held up by a batch of the background fill) and the same kind, bodies (mode 0) or
+lookups (modes 2 and 3); a zone that is in the batch already stays queued for
+the next one. A batch of requests of queries, of the warm-up or of lookups is at
+most 16 requests (64 while more than 16 of them queue: a batch costs about one
+read whatever its size) and no more than the worker's share of what is queued
+(queued / workers, rounded up), so that the other workers of the pool still find
+requests; a batch of the fill (the background class, priority 2) takes up to 128
+(\fBDB_IN_MAX\fR, one \fBIN\fR statement per table), and only
 \fBloader\-threads\fR - 1 workers read the fill at a time, so that one is always
 free for a query (it waits for a request that is not of the fill); and with a
 single worker (\fBloader\-threads 1\fR) a batch of the fill falls with the
 number P of requests of queries the server holds or has in flight at the loader,
-which the server sends with every request (0.7): \fB128 * 4 / (4 + P)\fR, at
-least 16 (P = 1: 102, P = 4: 64, 28 or more: 16; 128 when nothing came from the
-server for a second); with one request alone nothing changes. Which request a
-worker takes: priority 0 (a query) before 1 (the warm-up) before 2 (the fill),
-the oldest first; a query or warm-up request that has waited 200 ms goes before
-the other of the two, and the fill never goes before them. The queue holds 1280
+which the server sends with every request: \fB128 * 4 / (4 + P)\fR, at least 16
+(P = 1: 102, P = 4: 64, 28 or more: 16; 128 when nothing came from the server
+for a second); with one request alone nothing changes. Which request a worker
+takes: priority 0 (a query) before 1 (the warm-up) before 2 (the fill), the
+oldest first; a query or warm-up request that has waited 200 ms goes before the
+other of the two, and the fill never goes before them. The queue holds 1280
 requests (more are answered "busy"): the Backend keeps up to 128 bodies of a
 fill in flight for each worker of the fill (at least 256, at most 1024) beside
 the requests of queries. A batch of bodies is one snapshot, one
@@ -442,16 +440,15 @@ once; otherwise, and always for a fetch, the zones are read 128 at a time with
 \fBscan_apex_in\fR, and their location tags and tinydns attributes with
 \fBscan_ext_in\fR: a fetch of summaries used to read the apex rows and the
 extension tables of every zone of the source); a zone with more than that sends
-no apex. With them goes tag 22, the \fBNOTIFY addresses\fR (D1a step 7): the A
-and AAAA records, in \fBany zone of the same source\fR, whose name is an NS
-target that is \fIoutside\fR the zone (found by name, \fBrecords.name =
-lower(<NS target>)\fR: an equality on the name index, one lookup per NS record;
-PowerDNS stores names in lower case, a name stored with capitals is not found),
-at most 8 for one target and 1152 bytes in all (the first ones in
-\fBrecords.id\fR order; more do not take the apex away, they are cut), as
-records of the NS index in tag 20, the type and the address; the summary of a
-fetch and the summaries of a batch carry them alike (before 0.7 the summary of a
-fetch left tag 22 out). The Backend keeps them with the apex only for a zone
+no apex. With them goes tag 22, the \fBNOTIFY addresses\fR: the A and AAAA
+records, in \fBany zone of the same source\fR, whose name is an NS target that
+is \fIoutside\fR the zone (found by name, \fBrecords.name = lower(<NS
+target>)\fR: an equality on the name index, one lookup per NS record; PowerDNS
+stores names in lower case, a name stored with capitals is not found), at most 8
+for one target and 1152 bytes in all (the first ones in \fBrecords.id\fR order;
+more do not take the apex away, they are cut), as records of the NS index in tag
+20, the type and the address; the summary of a fetch and the summaries of a
+batch carry them alike. The Backend keeps them with the apex only for a zone
 that sends NOTIFY to its NS hosts (\fBnotify yes\fR or \fBprimary\-only\fR) and
 sends NOTIFY to them when the zone changes while its data is out of memory
 (\fBkaridns(8)\fR, "Zone transfers" and "NOTIFY"); it checks the list again
@@ -463,7 +460,7 @@ keep an apex, the Backend asks for the summary of the zones out of memory that
 have none (mode 1, priority warm-up). Or \fBZONE_FAILED\fR with the request id
 and the reason (the zone is not in the database, its type is not supported, no
 SOA, the database could not be read, busy). Never silence. \fB"Could not be
-read" is no verdict (0.7, \fBKDB_FEAT_NOT_READ\fB, HELLO bit 0x80):\fR when the
+read" is no verdict (\fBKDB_FEAT_NOT_READ\fB, HELLO bit 0x80):\fR when the
 Backend says in \fBCONFIG\fR (tag 12) that it takes it, a \fBZONE_FAILED\fR for
 an error of the database carries tag 6. The errors are the same for SQLite3 and
 PostgreSQL (the two drivers there are): the file or the server cannot be opened,
@@ -551,15 +548,15 @@ limit of a list is the one its first part says. The file is not trusted when it
 is read: it may be damaged, or written by somebody who could write in the
 directory; whatever its contents, the Backend reads only zones it has in its
 directory, at most 100000 of them, at the rate of \fBfetch\-rate\fR.
-.SH THE STORE PROTOCOL (0.7)
-With the zone store (0.7) the loader keeps no table of the zones it has sent:
-its resident size does not grow with the number of zones (measured on FreeBSD
-15.1 with SQLite3, first fill: 12.8 MB at 10,000 zones, 14.5 MB at 100,000, 14.6
-MB at 1,000,000; after a drain of every zone: 13.4, 15.4 and 15.3 MB; the
-libraries and the page cache of SQLite3 are in that). The loader offers itself
-in \fBHELLO\fR (tag 5, \fBfeatures\fR bit 0); the Backend that wants the
-protocol sets \fBstore_proto\fR in \fBCONFIG\fR (tag 10). The loader then sends
-no \fBINVENTORY_REQ\fR, the Backend no \fBINVENTORY\fR, and nobody waits for
+.SH THE STORE PROTOCOL
+With the zone store the loader keeps no table of the zones it has sent: its
+resident size does not grow with the number of zones (measured on FreeBSD 15.1
+with SQLite3, first fill: 12.8 MB at 10,000 zones, 14.5 MB at 100,000, 14.6 MB
+at 1,000,000; after a drain of every zone: 13.4, 15.4 and 15.3 MB; the libraries
+and the page cache of SQLite3 are in that). The loader offers itself in
+\fBHELLO\fR (tag 5, \fBfeatures\fR bit 0); the Backend that wants the protocol
+sets \fBstore_proto\fR in \fBCONFIG\fR (tag 10). The loader then sends no
+\fBINVENTORY_REQ\fR, the Backend no \fBINVENTORY\fR, and nobody waits for
 \fBINVENTORY_END\fR. Without the flag everything works as before (the inventory
 of the zones the Backend has, \fBBATCH_*\fR, \fBZONE_*\fR with bodies).
 .IP \(bu 2
@@ -584,37 +581,37 @@ can no longer be loaded: with the name when the loader still has it, else by
 id. Domains with ids close together are read with one statement, others with one
 statement each. A \fBCHANGES\fR message has at most 2,048 entries and about 900
 KiB (the entries of the zones that wait for the signer at a start are as many as
-such zones; 0.7 review); a drain is as many messages as it needs. The last
-\fBCHANGES\fR of a drain has \fBlast = 1\fR and the cursor to keep; the Backend
-makes it durable when it has recorded the entries. An empty drain sends
-nothing. PostgreSQL: the cursor is the xmin of a snapshot, so while a long
-transaction stays open it does not move, and every drain used to read every row
-since it again; a drain now skips the rows the drain before it of the same view
-delivered (those up to the highest \fBseq\fR it read whose transaction its first
-snapshot saw committed) and reads only the newer rows and those of the
-transactions that were still open (0.7, external audit F-50; after a start of
-the loader, a pass or a failed drain the next drain reads every row from the
-cursor once; so does a drain on a hot standby, whose snapshots do not list the
-running transactions, and the first drain after the server was restarted or
-another server took over: a position is kept with the identity of the server,
-read with the snapshot: its system identifier, start time and last checkpoint,
-so that crash recovery, which ends with a checkpoint and may give the xids and
-seq values of lost commits out again, drops it too; a role that may not call
-\fBpg_control_checkpoint()\fR keeps no position at all). The same holds with
-\fBstore none\fR (the legacy protocol: each load reads the change log once,
-\fBchanges_since\fR). \fBOne full pass follows every restart, crash recovery or
-failover of the PostgreSQL server\fR (also a
-\fBpg_stat_reset_shared('bgwriter')\fR): the cursor is kept with the life of the
-server (its system identifier, start time and \fBstats_reset\fR of
-\fBpg_stat_bgwriter\fR, which crash recovery resets), because such an event can
-lose commits whose WAL was not written (\fBsynchronous_commit = off\fR, an
-asynchronous standby) and give their transaction ids out again below the cursor,
-where the change log cannot show them; a pass of the store protocol logs "the
-database is not the one the cursor belongs to", a \fBstore none\fR load "the
-database server was restarted, recovered from a crash or is another one ...;
-comparing every zone". A cursor the Backend kept from before 0.7 also leads to
-one pass. A plain PowerDNS database without \fBkaridns_changes\fR has no change
-log to read and is not affected.
+such zones); a drain is as many messages as it needs. The last \fBCHANGES\fR of
+a drain has \fBlast = 1\fR and the cursor to keep; the Backend makes it durable
+when it has recorded the entries. An empty drain sends nothing. PostgreSQL: the
+cursor is the xmin of a snapshot, so while a long transaction stays open it does
+not move, and every drain used to read every row since it again; a drain now
+skips the rows the drain before it of the same view delivered (those up to the
+highest \fBseq\fR it read whose transaction its first snapshot saw committed)
+and reads only the newer rows and those of the transactions that were still open
+(external audit F-50; after a start of the loader, a pass or a failed drain the
+next drain reads every row from the cursor once; so does a drain on a hot
+standby, whose snapshots do not list the running transactions, and the first
+drain after the server was restarted or another server took over: a position is
+kept with the identity of the server, read with the snapshot: its system
+identifier, start time and last checkpoint, so that crash recovery, which ends
+with a checkpoint and may give the xids and seq values of lost commits out
+again, drops it too; a role that may not call \fBpg_control_checkpoint()\fR
+keeps no position at all). The same holds with \fBstore none\fR (the legacy
+protocol: each load reads the change log once, \fBchanges_since\fR). \fBOne full
+pass follows every restart, crash recovery or failover of the PostgreSQL
+server\fR (also a \fBpg_stat_reset_shared('bgwriter')\fR): the cursor is kept
+with the life of the server (its system identifier, start time and
+\fBstats_reset\fR of \fBpg_stat_bgwriter\fR, which crash recovery resets),
+because such an event can lose commits whose WAL was not written
+(\fBsynchronous_commit = off\fR, an asynchronous standby) and give their
+transaction ids out again below the cursor, where the change log cannot show
+them; a pass of the store protocol logs "the database is not the one the cursor
+belongs to", a \fBstore none\fR load "the database server was restarted,
+recovered from a crash or is another one ...; comparing every zone". A cursor
+the Backend kept from before 0.7 also leads to one pass. A plain PowerDNS
+database without \fBkaridns_changes\fR has no change log to read and is not
+affected.
 .IP \(bu 2
 \fBA pass.\fR Without a usable cursor (first fill, the change log has a gap, the
 identity differs, the database file was replaced, \fBkarictl reload \-force\fR,
@@ -766,10 +763,10 @@ Backend says so with a \fBZONE_RESULT\fR that carries the \fBsource_id\fR (tag
 of that zone, a reload of everything, or when it is not the signer's any more. A
 restart of the loader or of the server does not release what is held: the first
 batch names the zones that still wait by the signer's state in the database, and
-only the holds that it does not name are let go (0.7; \fBkaridns.conf(5)\fR,
-"Across a restart"). A manifest pass of the first load after a start, or of an
-auto batch (a change-log gap, a replaced database file), does not know which
-zones changed: its entries carry \fBhold\fR for the zones the signer's state
+only the holds that it does not name are let go (\fBkaridns.conf(5)\fR, "Across
+a restart"). A manifest pass of the first load after a start, or of an auto
+batch (a change-log gap, a replaced database file), does not know which zones
+changed: its entries carry \fBhold\fR for the zones the signer's state
 (\fBkaridns_signer_state\fR) says still wait, the same rule as at a start, so a
 zone the signer is working on keeps its signed version. The state is read once
 before the pass, so the entry of every other zone that has a
@@ -830,13 +827,9 @@ without the change log (the one-zone reload and the lookup of a name send the
 serial too, no stamp, so with the zone store \fBkarictl reload <zone>\fR
 compares the serial as well and \fBkarictl reload <zone> force\fR reads the
 zone; with \fBstore none\fR \fBkarictl reload <zone>\fR reads it). The loader
-notes that once per view. (Before the review of 2026-12-11, round 2, such a
-source was sent with the stamps, which never moved: the Backend took every zone
-it had for unchanged, and no auto reload, \fBkarictl reload\fR or restart read a
-changed zone, whatever its serial; only \fBkarictl reload <zone> force\fR
-did.) Above 100,000 zones the next pass of such a source is not made before ten
-times the duration of the last one. Both are logged as unsuited above 100,000
-zones: apply \fBdb/karidns_ext.*.sql\fR.
+notes that once per view. Above 100,000 zones the next pass of such a source is
+not made before ten times the duration of the last one. Both are logged as
+unsuited above 100,000 zones: apply \fBdb/karidns_ext.*.sql\fR.
 .IP \(bu 2
 \fBNot in this version.\fR The verify pass (\fBKDB_MF_VERIFY\fR: a pass whose
 entries carry the digest of each zone, for the Backend to compare with the zone
@@ -849,7 +842,7 @@ batch and counts them in \fBBATCH_END\fR: zones = manifest entries and upserts,
 deleted = deletes). \fBtests/run_db_manifest_test.sh\fR and
 \fBtests/run_db_pg_manifest_test.sh\fR check the protocol and the memory with a
 stand-in for the Backend.
-.SS What the Backend does with it (0.7, WP7b)
+.SS What the Backend does with it (WP7b)
 The Backend sets \fBstore_proto\fR in \fBCONFIG\fR only when the loader's
 \fBHELLO\fR offers the feature and the zone store is open (a server with
 \fBstore none;\fR works as before, with the inventory; a loader without the bit
@@ -929,11 +922,8 @@ when it comes, for up to 20 minutes, but it holds no place, no share of the
 lookups and no place of the warm-up any more, and when the zone changes
 meanwhile the newer version is asked for (at most two versions of a zone are
 asked for at a time, and a third time by a query that waits for it; when one is
-over, the newest is). (A 0.7 development version before this marked the zones it
-could not read: such a mark in a store goes as above, with a new stamp or
-\fBreload <zone>\fR, not with \fBreload \-force\fR; for many zones, start with
-an empty store.) \fBkarictl store\fR shows how many records have no body now
-(\fBstore.recon.bodies.known\fR) and how many bodies the background fetch
+over, the newest is). \fBkarictl store\fR shows how many records have no body
+now (\fBstore.recon.bodies.known\fR) and how many bodies the background fetch
 brought, failed, and has in flight.
 .IP \(bu 2
 \fBThe cursor\fR is made durable (with the next group commit of the store) when
@@ -963,19 +953,19 @@ complete (\fBcomplete = 0\fR) deletes nothing and keeps no cursor. Changes
 (\fBCHANGES\fR deletes) are explicit and are applied as they come; the guard
 concerns the sweep only.
 .IP \(bu 2
-\fBA batch the store could not record\fR (0.7, \fBKDB_FEAT_BATCH_STATUS\fR,
-HELLO bit 0x10). When the Backend's store cannot record a batch (its disk is
-full, a write fails, the journal is in the state \fIfailed\fR),
-\fBBATCH_RESULT\fR carries tag 7, the errno (\fBENOSPC\fR, \fBEIO\fR). The
-loader then sets the change-log position of every view back to where it stood
-before the batch (views it met only in that batch start with a pass), logs
-\fBERROR\fR, exits the load with an error and reads the same changes again on
-the next load: no change is skipped. The tag is sent only to a loader whose
-\fBHELLO\fR has the bit (an older loader would reject the unknown tag); to an
-older loader the Backend logs \fBERROR\fR and the batch counts as done. After a
-restart of the loader or the server, the loader starts from the cursor the
-Backend sends in \fBCONFIG\fR, which is the last one the store made durable: a
-batch that was not recorded is read again either way.
+\fBA batch the store could not record\fR (\fBKDB_FEAT_BATCH_STATUS\fR, HELLO bit
+0x10). When the Backend's store cannot record a batch (its disk is full, a write
+fails, the journal is in the state \fIfailed\fR), \fBBATCH_RESULT\fR carries tag
+7, the errno (\fBENOSPC\fR, \fBEIO\fR). The loader then sets the change-log
+position of every view back to where it stood before the batch (views it met
+only in that batch start with a pass), logs \fBERROR\fR, exits the load with an
+error and reads the same changes again on the next load: no change is
+skipped. The tag is sent only to a loader whose \fBHELLO\fR has the bit (an
+older loader would reject the unknown tag); to an older loader the Backend logs
+\fBERROR\fR and the batch counts as done. After a restart of the loader or the
+server, the loader starts from the cursor the Backend sends in \fBCONFIG\fR,
+which is the last one the store made durable: a batch that was not recorded is
+read again either way.
 .IP \(bu 2
 \fBSecondary and catalog zones\fR are heap zones (the Backend transfers them
 from their masters); the store keeps a record for each, flagged \fInonstore\fR,
@@ -1012,10 +1002,10 @@ zone directory: it is counted as rejected and logged once per batch, with the
 store as without it.
 .IP \(bu 2
 \fBNot reported to the loader.\fR The loader's report of the failed zones of a
-reload (\fBkaridns_server_status.failed_zones\fR, B11) has the zones the loader
-could not read; the zones the Backend rejects while it installs the bodies
-afterwards are in its log (\fB[DB] zone ... rejected\fR), in
-\fBstore.zones.rejected\fR and \fBkarictl dbstatus\fR.
+reload (\fBkaridns_server_status.failed_zones\fR) has the zones the loader could
+not read; the zones the Backend rejects while it installs the bodies afterwards
+are in its log (\fB[DB] zone ... rejected\fR), in \fBstore.zones.rejected\fR and
+\fBkarictl dbstatus\fR.
 .SH MESSAGES
 Run on its own (\fB\-\-dump\fR, \fB\-\-check\fR), the loader writes its messages
 to standard error, \fBkaridns\-dbloader: text\fR, as it always did (the dump
@@ -1028,12 +1018,12 @@ every start: \fBkaridns\-dbloader \-s 3 [\-\-fetch\-fd 4] [\-\-state\-file PATH]
 reads the pipe without blocking and logs each line in the \fBdatabase\fR
 category of BIND's \fBlogging { }\fR statement, with the severity of \fBN\fR
 (\fB<3>\fR error, \fB<4>\fR warning, \fB<5>\fR notice, \fB<6>\fR info) and, for
-a debug message (0.7, \fB\-\-debug\fR), \fB<7:L>\fR with \fBL\fR its debug
-level, 1 .. 99, logged at \fBdebug L\fR (the loader writes levels 1 and 2; an
-\fBL\fR above 10, the highest level of the server's own messages, is logged at
-\fBdebug 10\fR; a channel with \fBseverity dynamic\fR writes it while the debug
-level in force is at least \fBL\fR, \fBseverity debug <n>\fR when \fBn\fR is at
-least \fBL\fR; the text is cut at 255 bytes), so a configuration such as
+a debug message (\fB\-\-debug\fR), \fB<7:L>\fR with \fBL\fR its debug level,
+1 .. 99, logged at \fBdebug L\fR (the loader writes levels 1 and 2; an \fBL\fR
+above 10, the highest level of the server's own messages, is logged at \fBdebug
+10\fR; a channel with \fBseverity dynamic\fR writes it while the debug level in
+force is at least \fBL\fR, \fBseverity debug <n>\fR when \fBn\fR is at least
+\fBL\fR; the text is cut at 255 bytes), so a configuration such as
 .PP
 .RS 2
 .nf
@@ -1143,12 +1133,11 @@ statement-level triggers (one log row per distinct domain per statement),
 newer. Apply it in the schema that holds the PowerDNS tables.
 .TP 8
 \fBdb/karidns_ext_v1_to_v2.sqlite3.sql\fR, \fBdb/karidns_ext_v1_to_v2.pgsql.sql\fR
-Convert a database from schema version 1 (the extension files of the early
-betas) to version 2. The loader reads both versions and serves a version 1
-database without a change log.
+Convert a database from schema version 1 to version 2. The loader reads both
+versions and serves a version 1 database without a change log.
 .TP 8
 \fBdb/karidns_ext_signed_generation.sqlite3.sql\fR
-SQLite3 (0.7): adds the column \fBkaridns_signer_state.signed_generation\fR to a
+SQLite3: adds the column \fBkaridns_signer_state.signed_generation\fR to a
 database made before 0.7 (the schema version stays 3). Apply it once, after
 \fBdb/karidns_ext.sqlite3.sql\fR; a database that has the column refuses it
 (\fBduplicate column name\fR) and is not changed. SQLite3 has no \fBADD COLUMN
@@ -1166,12 +1155,12 @@ trigger gives a version the next number of its zone, the name of its principal
 and the session user as \fBdb_role\fR) and on \fBkaridns_zone_version_rrsets\fR
 (an RRset goes only to a version of the same transaction), nothing that writes
 the change log \fBkaridns_changes\fR (its triggers run as the owner; a writer
-that could write it could fake or hide a change; 0.7: the script takes back what
-it granted there before), and only the column privilege \fBSELECT (domain_id)\fR
-on \fBcryptokeys\fR (never \fBcontent\fR, the private keys). On PostgreSQL 17
-and later also \fBMAINTAIN\fR on \fBrecords\fR, so that \fBkaridns\-zone\fR can
-run \fBANALYZE records\fR after a large import (below). Not for the loader: give
-the loader \fBkaridns_loader_role.pgsql.sql\fR.
+that could write it could fake or hide a change; the script takes back what it
+granted there before), and only the column privilege \fBSELECT (domain_id)\fR on
+\fBcryptokeys\fR (never \fBcontent\fR, the private keys). On PostgreSQL 17 and
+later also \fBMAINTAIN\fR on \fBrecords\fR, so that \fBkaridns\-zone\fR can run
+\fBANALYZE records\fR after a large import (below). Not for the loader: give the
+loader \fBkaridns_loader_role.pgsql.sql\fR.
 .PP
 A bulk import writes one change-log row per changed row (SQLite3) or per
 statement (PostgreSQL); a big import makes the next reload compare every zone
@@ -1543,10 +1532,10 @@ WebAdmin's role may \fBINSERT\fR only the columns \fBdomain_id\fR, \fBkind\fR,
 \fBmin_expire\fR (the earliest RRSIG expiration of the zone, as \fBkaridns\-zone
 import \-\-signer\fR reports it), \fBnext_due\fR (when the signer wants to look
 at the zone again; indexed), \fBattempts\fR (failed runs since the last
-success), \fBlast_error\fR, \fBlast_duration_ms\fR, \fBsigned_generation\fR
-(0.7: the zone generation, \fBkaridns_zone_state.generation\fR, that the
-signature left, as \fBkaridns\-zone import \-\-signer\fR reads it in its
-transaction; NULL in a row of 0.6). Only the signer writes it.
+success), \fBlast_error\fR, \fBlast_duration_ms\fR, \fBsigned_generation\fR (the
+zone generation, \fBkaridns_zone_state.generation\fR, that the signature left,
+as \fBkaridns\-zone import \-\-signer\fR reads it in its transaction; NULL in a
+row of 0.6). Only the signer writes it.
 .TP 8
 \fBkaridns_signer_monitor\fR (a view)
 one row per zone with \fBX\-KARIDNS\-SIGNER\fR = 1 (0.6.1): \fBdomain_id\fR,
@@ -1568,27 +1557,22 @@ zone the signer keeps signed. The server and the loader know it in one place:
 with \fBdatabase { signer\-wait yes; }\fR (the default) the loader does not
 reload such a zone because of the change log or a moved serial, only on a reload
 request or in a full comparison, so a change that is not signed yet is not
-served; at its start (0.7) it reads the signer's state
-(\fBkaridns_signer_state\fR, which it needs SELECT on: the \fBkaridns_*\fR grant
-of \fBdb/karidns_loader_role.pgsql.sql\fR) to tell which zones still wait, and
+served; at its start it reads the signer's state (\fBkaridns_signer_state\fR,
+which it needs SELECT on: the \fBkaridns_*\fR grant of
+\fBdb/karidns_loader_role.pgsql.sql\fR) to tell which zones still wait, and
 holds them back in its first batch as well (\fBkaridns(8)\fR, "The signer's
 zones"). A zone waits when its state row has no \fBsigned_serial\fR, its SOA
 serial is not \fBsigned_serial\fR, or its generation
 (\fBkaridns_zone_state.generation\fR) is not \fBsigned_generation\fR, or the row
 has no \fBsigned_generation\fR (written by 0.6: the zone waits until the signer
-has signed it once more) (0.7). Before 0.7 the rule compared times,
-\fBkaridns_zone_state.changed_at\fR after \fBsigned_at\fR, which missed a writer
-whose transaction began before the signature (PostgreSQL stamps \fBchanged_at\fR
-with the writer's \fBnow()\fR) or that wrote just after it, and committed with
-the serial as signed: such a change was served unsigned after a restart. A
-\fBkaridns_signer_state\fR without the column \fBsigned_generation\fR is an
-error: the load fails with a message that names the SQL file to apply. The
-generation grows under the lock of the zone's row with every later change, so it
-has no such gap (\fBkaridns\-signer(8)\fR, SCHEDULING). \fBPowerDNS\fR on the
-same database reads it live and serves a change at once, signed or not: there
-the zone is only as safe as the order of the writes; keep PowerDNS and the
-signer apart, or let the signer be the only writer of a signed zone's DNSSEC
-records.
+has signed it once more). A \fBkaridns_signer_state\fR without the column
+\fBsigned_generation\fR is an error: the load fails with a message that names
+the SQL file to apply. The generation grows under the lock of the zone's row
+with every later change, so it has no such gap (\fBkaridns\-signer(8)\fR,
+SCHEDULING). \fBPowerDNS\fR on the same database reads it live and serves a
+change at once, signed or not: there the zone is only as safe as the order of
+the writes; keep PowerDNS and the signer apart, or let the signer be the only
+writer of a signed zone's DNSSEC records.
 .SS What version 3 adds
 .TP 8
 PostgreSQL (\fBdb/karidns_ext.pgsql.sql\fR)
@@ -1789,24 +1773,24 @@ the owner
 Owns everything and is not subject to RLS (no \fBFORCE\fR). The only role that
 may \fBUPDATE\fR or \fBDELETE\fR audit rows.
 .PP
-\fB\fBMAINTAIN\fB on \fBrecords\fB (0.7, PostgreSQL 17 and later).\fR After
-imports that wrote or removed 1000 records or more, \fBkaridns\-zone\fR runs
-\fBANALYZE (SKIP_LOCKED) records\fR when the statistics are stale (never
-analyzed, or as many rows changed as would make autovacuum analyze:
-\fBkaridns\-zone(8)\fR): a table filled in bulk has no planner statistics until
-autovacuum's first analyze, and the WebAdmin API's RRset queries plan badly
-until then (measured on PostgreSQL 18 with a zone of 100000 records: 124 to 678
-ms before, 3 to 4 ms after). Only the owner of a table may analyze it, and on
-PostgreSQL 17 and later a role with \fBMAINTAIN\fR on it; the writer, API and
-signer role scripts grant \fBMAINTAIN\fR on \fBrecords\fR on such a server. The
-check role script takes it back from its role (it runs the writer script first):
-a check run never commits, so it has nothing to analyze. It allows
-\fBANALYZE\fR, \fBVACUUM\fR, \fBCLUSTER\fR, \fBREINDEX\fR and \fBLOCK TABLE\fR
-of the table; the roles could lock the table in any mode already (\fBUPDATE\fR
-and \fBDELETE\fR allow that), and the statistics are those autovacuum gathers
-anyway (\fBpg_stats\fR does not show them to a role that RLS binds). On
-PostgreSQL 13 to 16 nothing is granted: \fBkaridns\-zone\fR prints a note
-(\fBdb.import.analyze\-denied\fR) and autovacuum refreshes the statistics later.
+\fB\fBMAINTAIN\fB on \fBrecords\fB (PostgreSQL 17 and later).\fR After imports
+that wrote or removed 1000 records or more, \fBkaridns\-zone\fR runs \fBANALYZE
+(SKIP_LOCKED) records\fR when the statistics are stale (never analyzed, or as
+many rows changed as would make autovacuum analyze: \fBkaridns\-zone(8)\fR): a
+table filled in bulk has no planner statistics until autovacuum's first analyze,
+and the WebAdmin API's RRset queries plan badly until then (measured on
+PostgreSQL 18 with a zone of 100000 records: 124 to 678 ms before, 3 to 4 ms
+after). Only the owner of a table may analyze it, and on PostgreSQL 17 and later
+a role with \fBMAINTAIN\fR on it; the writer, API and signer role scripts grant
+\fBMAINTAIN\fR on \fBrecords\fR on such a server. The check role script takes it
+back from its role (it runs the writer script first): a check run never commits,
+so it has nothing to analyze. It allows \fBANALYZE\fR, \fBVACUUM\fR,
+\fBCLUSTER\fR, \fBREINDEX\fR and \fBLOCK TABLE\fR of the table; the roles could
+lock the table in any mode already (\fBUPDATE\fR and \fBDELETE\fR allow that),
+and the statistics are those autovacuum gathers anyway (\fBpg_stats\fR does not
+show them to a role that RLS binds). On PostgreSQL 13 to 16 nothing is granted:
+\fBkaridns\-zone\fR prints a note (\fBdb.import.analyze\-denied\fR) and
+autovacuum refreshes the statistics later.
 .PP
 Nobody gets \fBBYPASSRLS\fR or superuser.
 .PP
@@ -1821,7 +1805,7 @@ neither uses its privileges nor may \fBSET ROLE\fR to it. The checks of
 or the check role (\fBis_api_caller()\fR, \fBis_signer_caller()\fR, the audit's
 summary mode, the never-commit triggers) count a membership on PostgreSQL 16 and
 later only when it inherits the role or allows \fBSET ROLE\fR to it, so such an
-owner is the operator (0.7; before, the owner's own writes were refused at
+owner is the operator (before, the owner's own writes were refused at
 \fBCOMMIT\fR with "the check role never commits", its SOA inserts as the
 signer's and its grants as the API's). Before 16 every membership counts, and
 there is no such membership. A membership that you give with \fBGRANT ... WITH
@@ -1862,16 +1846,15 @@ or to a superuser. The last one is the common install: the superuser makes the
 database and gives the owner \fBGRANT CREATE ON DATABASE <database> TO <owner>;
 GRANT CREATE ON SCHEMA public TO <owner>;\fR (\fBpg_database_owner\fR has
 exactly one member, the owner of the database, and no role can be made a member
-of it, so \fBpublic\fR is then in a superuser's hands). Before 0.7 that layout
-was refused, and the WebAdmin's change sets that raise the serial failed with
-\fBpublic is not a KariDNS data schema\fR. A database that belongs to another
-role that is not a superuser is refused, by \fBbump_serial()\fR and already by
-the API and check role scripts (\fBkaridns_auth.check_data_schema()\fR), whoever
-runs them (the owner of the tables, or a superuser: the schema is compared with
-the owner of the KariDNS functions), with the rule in the message and the hint
-\fBALTER SCHEMA public OWNER TO <owner>\fR (or make the owner or a superuser the
-owner of the database). With \fBpublic\fR not the owner's, the scripts' \fBGRANT
-USAGE ON SCHEMA public\fR gives the warning \fBno privileges were granted for
+of it, so \fBpublic\fR is then in a superuser's hands). A database that belongs
+to another role that is not a superuser is refused, by \fBbump_serial()\fR and
+already by the API and check role scripts
+(\fBkaridns_auth.check_data_schema()\fR), whoever runs them (the owner of the
+tables, or a superuser: the schema is compared with the owner of the KariDNS
+functions), with the rule in the message and the hint \fBALTER SCHEMA public
+OWNER TO <owner>\fR (or make the owner or a superuser the owner of the
+database). With \fBpublic\fR not the owner's, the scripts' \fBGRANT USAGE ON
+SCHEMA public\fR gives the warning \fBno privileges were granted for
 "public"\fR: harmless, \fBpublic\fR grants \fBUSAGE\fR to every role on
 PostgreSQL 15 and later.
 .PP
@@ -2014,10 +1997,10 @@ adds a count to \fBkaridns_auth.audit_counts\fR (an \fBUNLOGGED\fR table of the
 owner that no other role may read or write), and a deferred trigger adds them to
 the row at \fBCOMMIT\fR (also after \fBSET CONSTRAINTS ... IMMEDIATE\fR, at the
 end of each statement then) and deletes them. The session cannot set the counts
-back (0.7; before, they were kept in a setting of the session, which it could
-change before its \fBCOMMIT\fR, and the row understated the rows and
-statements). The API role and any role that is a member of it (also after \fBSET
-ROLE\fR) cannot turn the detail off; the restricted roles are the rows of
+back (before, they were kept in a setting of the session, which it could change
+before its \fBCOMMIT\fR, and the row understated the rows and statements). The
+API role and any role that is a member of it (also after \fBSET ROLE\fR) cannot
+turn the detail off; the restricted roles are the rows of
 \fBkaridns_auth.audit_restricted_roles\fR, which only the owner writes. The
 tables of \fBkaridns_auth\fR are always logged row by row. SQLite3 has no
 summary mode.
@@ -2124,7 +2107,7 @@ times (\fBcreated_at\fR, \fBlast_seen\fR, \fBexpires_at\fR), \fBtotp_ok\fR,
 \fBpreferences\fR
 \fIWhere:\fR \fBkaridns_auth\fR / the auth file
 .br
-\fIWhat it holds:\fR What a user chose for itself on its account screen (0.7):
+\fIWhat it holds:\fR What a user chose for itself on its account screen:
 \fBprincipal_id\fR, \fBidle_timeout\fR (seconds, at least 60, NULL = the
 service's \fBsession\-idle\fR; the API ends a session after the smaller of the
 two). Deleted with the principal; audited. A version 3 database or auth file
@@ -2136,18 +2119,17 @@ applied again; until then \fBkaridns\-webadmin \-\-check\fR names it as missing.
 \fIWhere:\fR \fBkaridns_auth\fR / the auth file
 .br
 \fIWhat it holds:\fR The state of a sign-in with an OpenID Connect provider that
-has started and not come back (item F, milestone M5): the SHA-256 of the
-\fBstate\fR parameter (the key) and of the cookie that ties the flow to the
-browser, the provider's name, the nonce, the PKCE code verifier, the route to
-return to, \fBcreated_at\fR, \fBexpires_at\fR (ten minutes; at most an hour by a
-constraint). Used once: read and deleted by the callback. Not
-audited. \fBPostgreSQL: the API role has no privilege on the table\fR; it calls
-the SECURITY DEFINER functions \fBoidc_state_put(...)\fR (false when 1000 are
-waiting), \fBoidc_state_take(state_hash)\fR (returns the row of an unexpired
-state and deletes it) and \fBoidc_lookup(issuer, subject)\fR (the id of the
-user, not disabled, whom the identity \fBcredentials.oidc_issuer\fR,
-\fBoidc_subject\fR is linked to), and \fBsweep_expired()\fR deletes the states
-that are over.
+has started and not come back: the SHA-256 of the \fBstate\fR parameter (the
+key) and of the cookie that ties the flow to the browser, the provider's name,
+the nonce, the PKCE code verifier, the route to return to, \fBcreated_at\fR,
+\fBexpires_at\fR (ten minutes; at most an hour by a constraint). Used once: read
+and deleted by the callback. Not audited. \fBPostgreSQL: the API role has no
+privilege on the table\fR; it calls the SECURITY DEFINER functions
+\fBoidc_state_put(...)\fR (false when 1000 are waiting),
+\fBoidc_state_take(state_hash)\fR (returns the row of an unexpired state and
+deletes it) and \fBoidc_lookup(issuer, subject)\fR (the id of the user, not
+disabled, whom the identity \fBcredentials.oidc_issuer\fR, \fBoidc_subject\fR is
+linked to), and \fBsweep_expired()\fR deletes the states that are over.
 .TP 8
 \fBtemplates\fR, \fBtemplate_records\fR
 \fIWhere:\fR \fBkaridns_auth\fR / the auth file
@@ -2361,8 +2343,8 @@ the former trigger (a \fBWHEN\fR clause with \fBcanon_type()\fR and two
 2.1 s, 0.87 s, 0.69 s; \fBSET ordername = .., auth = ..\fR: 2.1 s, 0.72 s (the
 trigger does not fire), 0.69 s. Those figures are of
 \fBpg_has_role(.., 'MEMBER')\fR, one call per row. On PostgreSQL 16 and later
-(0.7) the function makes two calls per row (\fBUSAGE\fR, then \fBSET\fR) for a
-role that is no signer; measured again on PostgreSQL 17.12 on a shared virtual
+the function makes two calls per row (\fBUSAGE\fR, then \fBSET\fR) for a role
+that is no signer; measured again on PostgreSQL 17.12 on a shared virtual
 machine (a noisy host: the runs spread by \[u00B1]20%), with an owner that is
 not a superuser (a superuser is answered from \fBis_superuser\fR before any
 call), 100,000 rows, \fBSET ttl = ttl + 1\fR, median of five: 2.4 s with the
@@ -2412,10 +2394,9 @@ package of its own (\fBkaridns\-signer\fR, Distribution Guide, 2.6). In a
 package without the loader \fBkaricheck db\fR reports \fBDB support is not
 installed\fR. See Distribution Guide.
 .SH MEASUREMENTS
-Measured on 2026-10-26 on the FreeBSD 15.1 build host (4 vCPU, about 10 GB RAM,
-virtual disk), \fBkaridns\fR 0.5.0 built from the v0.6 beta branch (milestone
-B12), SQLite3 3.53.3, a SQLite3 source whose file was copied just before each
-run (warm page cache). The database generator is
+Measured on a FreeBSD 15.1 host (4 vCPU, about 10 GB RAM, virtual disk) with
+SQLite3 3.53.3, a SQLite3 source whose file was copied just before each run
+(warm page cache). The database generator is
 \fBtests/db/gen_sqlite3_zones.sh\fR; the measurement scripts and raw results are
 kept with the project's benchmark records, outside the source tree. Every figure
 is \fBone run\fR unless it says "median"; the host is shared with the load
@@ -2435,25 +2416,25 @@ apex A and MX, \fBwww\fR, and A / CNAME / AAAA / TXT / MX hosts;
 \fBdb/karidns_ext.sqlite3.sql\fR applied after the bulk load. Each database is
 made in about 30 s.)
 .PP
-\fBPostgreSQL measurements (the beta leftovers).\fR The same two data sets in
-PostgreSQL 18.6 on the same host, with \fBtests/db/gen_pgsql_zones.sh CONNINFO
-ZONES RRS\fR (the same rows as the SQLite3 generator,
-\fBtests/db/pdns_schema.pgsql.sql\fR, \fBdb/karidns_ext.pgsql.sql\fR applied
-after the load, \fBANALYZE domains, records\fR; 90 s for \fBz10k\fR and 103 s
-for \fBz1m\fR, about 2.4 GB and 2.6 GB). Every run worked on a clone of the
-database (\fBCREATE DATABASE ... TEMPLATE\fR, 3.1 s) that was dropped
-afterwards, as the SQLite3 runs worked on a copy of the file. The loader
-connected over the UNIX socket as an unprivileged role with a
-\fBconninfo\-file\fR, the server had its default settings (\fBmax_connections
-20\fR, no tuning), the default thread counts (\fBingest\-threads 1\fR,
-\fBloader\-threads 1\fR), and the edits of the steps were made with
-\fBpsql\fR. The harness is the one of the SQLite3 figures with those edits
-changed; the steps are the same (start, \fBkarictl reload\fR with nothing / 1% /
-10% changed, \fBkarictl reload <zone>\fR five times for an add, five for a
-change, one delete, and auto reload eight times with \fBpoll\-interval 1\fR and
-\fBcoalesce 200\fR). One run each unless it says otherwise; the database server
-shares the host with \fBkaridns\fR and the load generator, and the virtual disk
-is slow, so single outliers (a checkpoint) are in the figures.
+\fBPostgreSQL measurements .\fR The same two data sets in PostgreSQL 18.6 on the
+same host, with \fBtests/db/gen_pgsql_zones.sh CONNINFO ZONES RRS\fR (the same
+rows as the SQLite3 generator, \fBtests/db/pdns_schema.pgsql.sql\fR,
+\fBdb/karidns_ext.pgsql.sql\fR applied after the load, \fBANALYZE domains,
+records\fR; 90 s for \fBz10k\fR and 103 s for \fBz1m\fR, about 2.4 GB and 2.6
+GB). Every run worked on a clone of the database (\fBCREATE
+DATABASE ... TEMPLATE\fR, 3.1 s) that was dropped afterwards, as the SQLite3
+runs worked on a copy of the file. The loader connected over the UNIX socket as
+an unprivileged role with a \fBconninfo\-file\fR, the server had its default
+settings (\fBmax_connections 20\fR, no tuning), the default thread counts
+(\fBingest\-threads 1\fR, \fBloader\-threads 1\fR), and the edits of the steps
+were made with \fBpsql\fR. The harness is the one of the SQLite3 figures with
+those edits changed; the steps are the same (start, \fBkarictl reload\fR with
+nothing / 1% / 10% changed, \fBkarictl reload <zone>\fR five times for an add,
+five for a change, one delete, and auto reload eight times with
+\fBpoll\-interval 1\fR and \fBcoalesce 200\fR). One run each unless it says
+otherwise; the database server shares the host with \fBkaridns\fR and the load
+generator, and the virtual disk is slow, so single outliers (a checkpoint) are
+in the figures.
 .TP 8
 T-START: first answer / \fBinitial load complete\fR
 \fIz10k: before; after:\fR 1.7-2.1 s / 31.7-32.2 s (2 runs); 1.2 s / 31.4-31.6 s
@@ -2589,12 +2570,11 @@ whole reload 14-15 s instead of 60 s. \fBbulk\-threshold\fR keeps its meaning
 the changed ones); only the cost of reading below it fell, so the break-even
 moved: for PostgreSQL a higher threshold than 25% may now pay. A reload of one
 zone (\fBkarictl reload <zone>\fR, \fB\-\-zone\fR) is read as before. SQLite3
-has the same calls since 0.7 (\fBdomain_id IN (...)\fR with one kept statement
-for each table and size class of 2, 4, ... 128 zones; the ids a call does not
-need are bound NULL): a statement costs no round trip there but a few
-microseconds of CPU, which was a third of the loader's CPU for a zone fetched on
-its own. With \fBloader\-threads\fR above 1 each worker reads groups of up to 64
-zones.
+has the same calls (\fBdomain_id IN (...)\fR with one kept statement for each
+table and size class of 2, 4, ... 128 zones; the ids a call does not need are
+bound NULL): a statement costs no round trip there but a few microseconds of
+CPU, which was a third of the loader's CPU for a zone fetched on its own. With
+\fBloader\-threads\fR above 1 each worker reads groups of up to 64 zones.
 .IP \(bu 2
 \fBWhat is left.\fR The reload without changes at \fBz1m\fR (4.2 s) is the
 Backend's 1.95 s, the list's 2.0 s and the comparison's 0.25 s; the list could
@@ -2765,40 +2745,40 @@ because a one-zone reload read the list of all zones of the source. The loader
 now looks the zone up by name (\fBfind_zone\fR of the drivers, an index on
 \fBdomains.name\fR; PostgreSQL falls back to \fBlower()\fR only when the exact
 spelling is not found) and asks the inventory for that one name. What remained
-(an add 0.17 s, a delete 0.2-0.6 s at 1,000,000 zones) was profiled in the beta
-leftovers: 58 ms were still in the loader, because the SQLite3 \fBfind_zone\fR
-was written \fBname = ? OR name = ?\fR with an explicit \fBCOLLATE\fR, for which
-SQLite chooses \fBSCAN domains\fR (8,400 pages) instead of the index; it is an
-\fBIN\fR list now (\fBEXPLAIN QUERY PLAN\fR: \fBSEARCH name_index\fR). About 105
-ms were in the Backend: \fBsnapshot_apply_db_delta()\fR copied the zone list of
-the view and rebuilt both hash tables from every name (90 ms of the 105; the
-delta of the first second of a start does the same with 25,000 zones). It now
-copies the hash tables of the old snapshot (\fBmemcpy\fR) and patches them: an
-added zone is appended and linked, a removed one is unlinked and the last entry
-takes its slot, so the work per change is a chain walk; the tables are rebuilt
-only when the load factor would pass one half, or when a catalog consumer
-leaves. What was still proportional to the number of zones was the copy of the
-tables (about 30 MB at 1,000,000 zones) and one reference count per zone for the
-new snapshot (and one release per zone when the old snapshot was freed by its
-cleanup thread): \fBsnapshot_apply_db_delta()\fR took 19 ms instead of 105
-ms. D1a (the zone directory) removed that: the views of a snapshot share one
-directory per view, \fBsnapshot_apply_db_delta()\fR inserts and removes the
-changed elements in place (open addressing; a tombstone for a removal, a bigger
-table only when the load would pass one half) and publishes a snapshot that only
-holds the names, the match-clients and a reference of each directory, so the
-work is proportional to the change. What leaves the directory is freed when the
-snapshot that was current at that time and every older one are drained. A new
-entry that replaces a served one (a database zone that changes kind, for example
-from primary to secondary) takes the place of the old one in the directory at
-the commit, not at the next delta. The other 10-20 ms of an add are the loader's
-read, the stream and the first query. Of about 40 single reloads one in twenty
-was delayed by about 0.5 s (0.56 s once, 0.57 s before the change); it also
-happened for a change, which publishes no delta, and the cause was not found.
+(an add 0.17 s, a delete 0.2-0.6 s at 1,000,000 zones) was profiled: 58 ms were
+still in the loader, because the SQLite3 \fBfind_zone\fR was written \fBname =
+? OR name = ?\fR with an explicit \fBCOLLATE\fR, for which SQLite chooses
+\fBSCAN domains\fR (8,400 pages) instead of the index; it is an \fBIN\fR list
+now (\fBEXPLAIN QUERY PLAN\fR: \fBSEARCH name_index\fR). About 105 ms were in
+the Backend: \fBsnapshot_apply_db_delta()\fR copied the zone list of the view
+and rebuilt both hash tables from every name (90 ms of the 105; the delta of the
+first second of a start does the same with 25,000 zones). It now copies the hash
+tables of the old snapshot (\fBmemcpy\fR) and patches them: an added zone is
+appended and linked, a removed one is unlinked and the last entry takes its
+slot, so the work per change is a chain walk; the tables are rebuilt only when
+the load factor would pass one half, or when a catalog consumer leaves. What was
+still proportional to the number of zones was the copy of the tables (about 30
+MB at 1,000,000 zones) and one reference count per zone for the new snapshot
+(and one release per zone when the old snapshot was freed by its cleanup
+thread): \fBsnapshot_apply_db_delta()\fR took 19 ms instead of 105 ms. The zone
+directory removed that: the views of a snapshot share one directory per view,
+\fBsnapshot_apply_db_delta()\fR inserts and removes the changed elements in
+place (open addressing; a tombstone for a removal, a bigger table only when the
+load would pass one half) and publishes a snapshot that only holds the names,
+the match-clients and a reference of each directory, so the work is proportional
+to the change. What leaves the directory is freed when the snapshot that was
+current at that time and every older one are drained. A new entry that replaces
+a served one (a database zone that changes kind, for example from primary to
+secondary) takes the place of the old one in the directory at the commit, not at
+the next delta. The other 10-20 ms of an add are the loader's read, the stream
+and the first query. Of about 40 single reloads one in twenty was delayed by
+about 0.5 s (0.56 s once, 0.57 s before the change); it also happened for a
+change, which publishes no delta, and the cause was not found.
 .IP \(bu 2
 \fBThe 0.13 / 0.26 / 0.52 s one-zone reloads\fR (about one in twenty at
 1,000,000 zones, with either source, add, change or delete, delta or not) had
-two causes in the Backend, both fixed after B13: the control thread's one-second
-tick walked every zone of the snapshot inside an RCU read section (90-250 ms at
+two causes in the Backend, both fixed: the control thread's one-second tick
+walked every zone of the snapshot inside an RCU read section (90-250 ms at
 1,000,000 zones) looking for secondaries to refresh and for NOTIFY requests, so
 a \fBkarictl reload <zone>\fR that arrived during the walk waited for it, and
 the grace period of the batch (\fBzone_retire_process\fR) waited for that read
@@ -2839,11 +2819,8 @@ at \fBz10k\fR (1,000 zones of 1,000 records) and 34 MB at \fBz1m\fR. Each extra
 93 MB for 1, 2, 4 threads at \fBz10k\fR) and little with small ones.
 .IP \(bu 2
 \fBT-QPS (L)\fR (no database block, \fBtests/karidns\-test.conf\fR, \fBdnsperf
-\-c 4 \-T 2 \-q 200 \-l 20\fR, three runs, host idle): the v0.6 beta branch 475k
-(median of 6 runs; 495k and 461k in the two rounds) against 483k for \fBmain\fR
-before the database work (484k and 465k), the figure of 2026-10-09 being
-481k. The spread between runs of one build (445k-508k) is larger than the
-difference: no regression.
+\-c 4 \-T 2 \-q 200 \-l 20\fR, three runs, host idle): 475k to 483k queries a
+second; the spread between runs of one build is 445k-508k.
 .PP
 \fBThread sweep.\fR Start of \fBkaridns\fR with each combination, in seconds
 until \fBinitial load complete\fR (one run each; reloads in the full results):

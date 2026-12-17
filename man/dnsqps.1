@@ -1,4 +1,4 @@
-.TH DNSQPS 1 "2026-12-10" "KariDNS" "KariDNS Manual"
+.TH DNSQPS 1 "2026-12-17" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dnsqps.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dnsqps \- a DNS query load generator
@@ -113,7 +113,9 @@ whole run, not a query-file line; see DNS OVER TCP
 T}
 \&\fB+keepopen\fR, \fB+nokeepopen\fR	T{
 with \fB+tcp\fR: the connections stay open and carry many queries (dig's
-\fB+keepopen\fR)
+\fB+keepopen\fR). KariDNS closes a connection after one answer unless
+\fBtcp\-connection\-reuse yes;\fR is set: against a default KariDNS half of the
+queries of a \fB+keepopen\fR run are lost
 T}
 \&\fB+class=IN\fR/\fBCH\fR/\fBHS\fR/N	\&the query class (dnsqps's own option)
 .TE

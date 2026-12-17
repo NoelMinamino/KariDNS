@@ -440,7 +440,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.empty` | error | the zone has no records |
 | `zone.out-of-zone` | warning | a record outside the zone is ignored |
 | `zone.tinydns.out-of-zone` | warning | tinydns records that belong to no zone of the view are ignored |
-| `zone.tinydns.skipped` | warning | tinydns lines with data that cannot be kept are left out (such a line is a zone.syntax error) (retired: no longer printed) |
+| `zone.tinydns.skipped` | warning | tinydns lines with data that cannot be kept are left out (0.7: such a line is a zone.syntax error) (retired: no longer printed) |
 | `zone.ttl.missing` | warning | records have no TTL and no $TTL |
 | `zone.string.long` | warning | a character-string of more than 255 octets |
 | `zone.limits` | error | the zone breaks a size limit of the configuration |

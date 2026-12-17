@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-14" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-17" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -73,23 +73,23 @@ Whether query and response logging are enabled
 .IP \(bu 2
 Current and high-water TCP connection counts
 .IP \(bu 2
-Size of the zone versions and IXFR deltas (D1a): the bytes of the published
-versions of the zones (the version, its image and its glue block) and of the
-IXFR deltas the zones keep (the records of the difference and the data in them
-as it is used, with the overhead of each block: a difference of one SOA counts
-about 1.8 KB; 0.7), for the zones that come from the database and for the
-others, as \fBresident\fR (what the zones serve now) and \fBretired\fR (versions
-that a newer one replaced and that are not freed yet, because a reader or a
-transfer may still hold them). Since 0.7 the bytes of the zone entry itself (the
-entry, the lock it makes, a database zone's settings block, about 0.85 KB) are
-in it, counted with the zone's first version, and the images and glue blocks are
-counted at the size the allocator really holds. The directory, the response
-cache and the park tables are not in it. An IXFR delta that left the history
-stays counted as resident until the last transfer that reads it has released
-it. A database zone that \fBmemory\-limit\fR takes out of memory gives up its
-IXFR deltas at once (they are not served while the zone is out of memory, and
-the zone comes back without them), so evicting and fetching a zone again does
-not add to the resident bytes. Read only: nothing limits them yet
+Size of the zone versions and IXFR deltas: the bytes of the published versions
+of the zones (the version, its image and its glue block) and of the IXFR deltas
+the zones keep (the records of the difference and the data in them as it is
+used, with the overhead of each block: a difference of one SOA counts about 1.8
+KB), for the zones that come from the database and for the others, as
+\fBresident\fR (what the zones serve now) and \fBretired\fR (versions that a
+newer one replaced and that are not freed yet, because a reader or a transfer
+may still hold them). The bytes of the zone entry itself (the entry, the lock it
+makes, a database zone's settings block, about 0.85 KB) are in it, counted with
+the zone's first version, and the images and glue blocks are counted at the size
+the allocator really holds. The directory, the response cache and the park
+tables are not in it. An IXFR delta that left the history stays counted as
+resident until the last transfer that reads it has released it. A database zone
+that \fBmemory\-limit\fR takes out of memory gives up its IXFR deltas at once
+(they are not served while the zone is out of memory, and the zone comes back
+without them), so evicting and fetching a zone again does not add to the
+resident bytes. Read only: nothing limits them yet
 .IP \(bu 2
 The bytes the zones keep for \fBrollback\fR (the previous versions, see
 \fBrollback\fR): \fBzone versions kept for rollback: database zones N bytes,
@@ -97,15 +97,15 @@ other zones N bytes\fR. They are not served; they are freed when the
 \fBrollback\-window\fR is over, or earlier when the database \fBmemory\-limit\fR
 needs the room
 .IP \(bu 2
-What waits to be freed (0.7): \fBretired zone snapshots waiting: N (oldest N
-ms)\fR (zone-db snapshots that a reload or a change replaced and that a reader
-still holds: a dynamic update, a control command, a zone transfer that waits for
-a database zone to be read (\fBtransfer\-fetch\-timeout\fR), or a thread inside
-a read section; they are freed in order, so one held snapshot keeps the later
-ones too. A transfer that is being sent holds none, 0.7 R11), \fBretired zone
-versions waiting: N\fR (zone versions and objects on the retire stack, not freed
-yet: a reader that stays in its read section keeps every version replaced after
-it entered (a reload, an UPDATE, a database batch never wait for it: the count
+What waits to be freed: \fBretired zone snapshots waiting: N (oldest N ms)\fR
+(zone-db snapshots that a reload or a change replaced and that a reader still
+holds: a dynamic update, a control command, a zone transfer that waits for a
+database zone to be read (\fBtransfer\-fetch\-timeout\fR), or a thread inside a
+read section; they are freed in order, so one held snapshot keeps the later ones
+too. A transfer that is being sent holds none), \fBretired zone versions
+waiting: N\fR (zone versions and objects on the retire stack, not freed yet: a
+reader that stays in its read section keeps every version replaced after it
+entered (a reload, an UPDATE, a database batch never wait for it: the count
 rises and falls when it leaves), a reader holds them, or the version is the one
 a running outbound transfer sends: it is freed when that transfer ends) and
 \fBreclaim warnings (snapshot held over 60 s): N\fR. Nothing limits these and no
@@ -114,12 +114,12 @@ writes a warning in the category \fBgeneral\fR (\fB[GC] the oldest retired zone
 snapshot has waited N s ...: held by ...\fR, naming the kind of reader slot or
 the retained references), at most once a minute while it waits
 .IP \(bu 2
-Expired secondaries (0.7): \fBsecondaries expired: N (S serving stale, F
-SERVFAIL)\fR, the secondary zones past their expire deadline (the control
-thread's last walk of the secondaries), those answered from stale data
-(\fBserve\-stale\fR, EDE 3) and those answered SERVFAIL (EDE 24; karidns(8)
-"Secondary zones: the copies in the zone store"); \fBstats\fR has them as the
-gauge \fBkaridns_secondaries_expired{answer="stale"|"servfail"}\fR and, in JSON,
+Expired secondaries: \fBsecondaries expired: N (S serving stale, F SERVFAIL)\fR,
+the secondary zones past their expire deadline (the control thread's last walk
+of the secondaries), those answered from stale data (\fBserve\-stale\fR, EDE 3)
+and those answered SERVFAIL (EDE 24; karidns(8) "Secondary zones: the copies in
+the zone store"); \fBstats\fR has them as the gauge
+\fBkaridns_secondaries_expired{answer="stale"|"servfail"}\fR and, in JSON,
 \fBsecondaries_expired\fR \fB{total, stale, servfail}\fR in \fBserver\fR
 .IP \(bu 2
 Frontend process health status
@@ -128,14 +128,14 @@ Security counters: RRL dropped/slipped responses, Extended DNS Error counters
 (18 Prohibited, 20 Not Authoritative, 21 Not Supported, other) and truncated
 dnstap messages
 .IP \(bu 2
-IPC drops (0.7): \fBIPC dropped (router/worker queues, see karictl ipcstats):
-N\fR, the queries and replies that were lost between the Frontend routers and
-the Backend workers because a queue was full (or for another reason) and that no
+IPC drops: \fBIPC dropped (router/worker queues, see karictl ipcstats): N\fR,
+the queries and replies that were lost between the Frontend routers and the
+Backend workers because a queue was full (or for another reason) and that no
 worker answered; \fBipcstats\fR has each place. 0 is what a server should
 show. The line is left out by a server of a version without \fBipcstats\fR
 .IP \(bu 2
-dnstap (0.7): \fBdnstap dropped (queue full): N\fR (messages lost because a ring
-was full: the collector reads too slowly, or \fBqueue\-size\fR is too small),
+dnstap: \fBdnstap dropped (queue full): N\fR (messages lost because a ring was
+full: the collector reads too slowly, or \fBqueue\-size\fR is too small),
 \fBdnstap dropped (not connected): N\fR (messages lost while no collector was
 connected), \fBdnstap connected: yes|no|no (not configured)\fR and \fBdnstap
 reconnects: N\fR (connections made by the background retry); see karidns(8)
@@ -185,44 +185,44 @@ was asked for; the zone answers when it is up)\fR (a plugin that never came up,
 or a refused replacement, is asked for again), \fBOK reloaded (program zone: a
 new plugin with these settings is already on its way)\fR, and \fBERROR no plugin
 runs for this zone: allow\-program\-zones is not yes, or the zone has no
-program\fR. \fBreload \-force\fR (0.7, the zone store) is the full reload for
-which the loader lists every zone of its databases again (a manifest pass)
-instead of reading the change log from its cursor. With the zone store the
-Backend deletes the zones of a view that the pass does not list, unless that
-would delete more than 20 percent of the view's zones and more than 1,000: then
-nothing is deleted, \fBERROR\fR is logged, \fBkarictl dbstatus\fR shows
-\fBMASS\-DELETE GUARD HELD\fR and \fBkarictl store\fR has
-\fBstore.recon.guard.*\fR. \fBThe operator's release of that guard is \fBreload
-\-force\fB\fR: the pass it asks for is not held back, the zones the database no
-longer lists are deleted and the guard is let go. It needs the permission
-\fBreload\fR of a restricted control key, like a full \fBreload\fR. A zone that
-is not in \fBkaridns.conf\fR is looked up in the database. For a \fBdatabase
-zone\fR the loader reads that zone only (also a zone just added to the database,
-which the server does not know yet). When several views take database zones and
-no view is named, the loader is asked about every one of them (a mapping in
-\fBkaridns_domain_views\fR may have moved the zone) and the reply is one line,
-\fB<z>: view <v1>: <result>; view <v2>: <result>\fR, \fBOK\fR when at least one
-view has the zone and \fBERROR\fR when it is rejected or failed there or when no
-view has it (\fBzone not found (it is not in the database of any view that takes
-database zones)\fR); a named view gives the single-view replies below, converts
-it, and sends it when its content differs from the version the server serves,
-whatever its serial; \fBforce\fR sends it even when the content is the same
-(D1a: not a zone that is out of memory and unchanged; there is nothing in memory
-to replace, the next query reads it from the database, and the reply is
-\fBunchanged, serial <n> (not in memory)\fR). With the zone store (0.7) a reload
-of one zone without \fBforce\fR is decided by the version stamp of the database
-(\fBkaridns_zone_state\fR; the serial for a source without stamps; a zone
-without a stamp is always read): a zone that did not change is \fBunchanged,
-serial <n> (not in memory)\fR and is not read, one that changed has its body
-read, and the answer waits for it, and so has one whose version was refused
-before (the answer says why, or \fBapplied\fR when it is good now); \fBforce\fR
-reads the body whatever the stamp says, also for a zone that is not in memory
-(nearly every zone of a big server is stored and not in memory). \fBkarictl\fR
-waits for the loader's answer, but the server does not: the connection is parked
-and answered when the result arrives, or after \fBdb\-reload\-timeout\fR seconds
-(\fBERROR timeout: ...\fR; the reload may still be applied). At most 32 clients
-wait at once; the next ones get \fBERROR too many reloads are waiting for the
-database loader; try again later\fR. Replies (all \fBOK\fR unless marked):
+program\fR. \fBreload \-force\fR (the zone store) is the full reload for which
+the loader lists every zone of its databases again (a manifest pass) instead of
+reading the change log from its cursor. With the zone store the Backend deletes
+the zones of a view that the pass does not list, unless that would delete more
+than 20 percent of the view's zones and more than 1,000: then nothing is
+deleted, \fBERROR\fR is logged, \fBkarictl dbstatus\fR shows \fBMASS\-DELETE
+GUARD HELD\fR and \fBkarictl store\fR has \fBstore.recon.guard.*\fR. \fBThe
+operator's release of that guard is \fBreload \-force\fB\fR: the pass it asks
+for is not held back, the zones the database no longer lists are deleted and the
+guard is let go. It needs the permission \fBreload\fR of a restricted control
+key, like a full \fBreload\fR. A zone that is not in \fBkaridns.conf\fR is
+looked up in the database. For a \fBdatabase zone\fR the loader reads that zone
+only (also a zone just added to the database, which the server does not know
+yet). When several views take database zones and no view is named, the loader is
+asked about every one of them (a mapping in \fBkaridns_domain_views\fR may have
+moved the zone) and the reply is one line, \fB<z>: view <v1>: <result>; view
+<v2>: <result>\fR, \fBOK\fR when at least one view has the zone and \fBERROR\fR
+when it is rejected or failed there or when no view has it (\fBzone not found
+(it is not in the database of any view that takes database zones)\fR); a named
+view gives the single-view replies below, converts it, and sends it when its
+content differs from the version the server serves, whatever its serial;
+\fBforce\fR sends it even when the content is the same (not a zone that is out
+of memory and unchanged; there is nothing in memory to replace, the next query
+reads it from the database, and the reply is \fBunchanged, serial <n> (not in
+memory)\fR). With the zone store a reload of one zone without \fBforce\fR is
+decided by the version stamp of the database (\fBkaridns_zone_state\fR; the
+serial for a source without stamps; a zone without a stamp is always read): a
+zone that did not change is \fBunchanged, serial <n> (not in memory)\fR and is
+not read, one that changed has its body read, and the answer waits for it, and
+so has one whose version was refused before (the answer says why, or
+\fBapplied\fR when it is good now); \fBforce\fR reads the body whatever the
+stamp says, also for a zone that is not in memory (nearly every zone of a big
+server is stored and not in memory). \fBkarictl\fR waits for the loader's
+answer, but the server does not: the connection is parked and answered when the
+result arrives, or after \fBdb\-reload\-timeout\fR seconds (\fBERROR
+timeout: ...\fR; the reload may still be applied). At most 32 clients wait at
+once; the next ones get \fBERROR too many reloads are waiting for the database
+loader; try again later\fR. Replies (all \fBOK\fR unless marked):
 .RS 8
 .IP \(bu 2
 \fBOK zone <z> (view <v>): applied, serial <n>\fR: the new version is served.
@@ -271,9 +271,9 @@ the zones served from the database are taken over as they are (a reload at
 1,000,000 database zones takes about 30 ms instead of walking every zone), and
 the loader is told about the new configuration afterwards. \fBreload\fR and
 \fBreconfig\fR answer when the configuration and the zones are applied, not when
-the memory they replaced is freed (0.7): a thread that stays in a read section
-of the server only keeps that memory longer (\fBretired zone versions waiting\fR
-in \fBstatus\fR). \fBreload\fR (without arguments) and \fBreconfig\fR answer:
+the memory they replaced is freed: a thread that stays in a read section of the
+server only keeps that memory longer (\fBretired zone versions waiting\fR in
+\fBstatus\fR). \fBreload\fR (without arguments) and \fBreconfig\fR answer:
 .RS 8
 .IP \(bu 2
 \fBOK\fR (\fBOK reloaded\fR for \fBreload\fR): the configuration was applied and
@@ -283,8 +283,7 @@ needed for: port, ...)\fR follows.
 \fBERROR configuration applied, but N zone(s) failed to load: <zones>\fR: the
 new configuration is in use, and the listed zones (also logged to syslog) answer
 SERVFAIL until their files can be loaded. A zone transfer that is being sent
-does not make a zone fail (0.7: before, a reload waited 5 s for it and listed
-the zone here); it goes on with the version it started with.
+does not make a zone fail; it goes on with the version it started with.
 .IP \(bu 2
 \fBERROR configuration not applied: <reason>\fR: the file could not be read, has
 an error (see syslog or \fBkaricheck conf\fR), or a log file could not be
@@ -303,7 +302,7 @@ itself, with what the command was to do (\fBreload\fR: every zone file and the
 request to the database loader), within a second of the reader leaving; the log
 says when (\fBThe postponed reload was applied\fR). karictl exits with status 3
 for this reply, as for every \fBERROR\fR. A zone transfer that waits for a slow
-client is not such a reader (0.7).
+client is not such a reader.
 .PP
 Every \fBERROR\fR reply makes \fBkarictl\fR exit with status 3.
 .RE
@@ -324,11 +323,11 @@ zone is not in memory: sent from its apex)\fR); a name server whose address the
 apex does not give is sent to once the zone that holds the address has been
 read, and a zone with no apex (more than 8 NS names) is read first (see "NOTIFY
 for a zone that is out of memory" in \fBkaridns(8)\fR). A database zone of the
-zone store (0.7) that is not in memory is attached first (the answer is \fBOK
-(the zone is not in memory: it is attached first)\fR), and its NOTIFY is sent
-when it is there; if a name server of the zone is in another stored zone that is
-not in memory, that zone is asked for too and the NOTIFY waits for it for a
-second at the most.
+zone store that is not in memory is attached first (the answer is \fBOK (the
+zone is not in memory: it is attached first)\fR), and its NOTIFY is sent when it
+is there; if a name server of the zone is in another stored zone that is not in
+memory, that zone is asked for too and the NOTIFY waits for it for a second at
+the most.
 .TP 8
 \fBretransfer <zone> [view]\fR
 For a secondary zone (including a catalog member zone), discard the current
@@ -336,10 +335,10 @@ serial and start a new transfer (AXFR) from the primary immediately, or right
 after the transfer of the zone that runs at that moment. For any other zone the
 server answers \fBERROR zone is not a secondary\fR and karictl exits with status
 3; the zone is not changed. A \fBSLAVE\fR or \fBCONSUMER\fR zone from the
-database (milestone B7b) is a secondary and is transferred again like any other;
-a \fBNATIVE\fR / \fBMASTER\fR zone from the database is a primary zone: the
-answer is \fBERROR zone is a primary zone from the database; read it again
-with 'karictl reload <zone>'\fR.
+database is a secondary and is transferred again like any other; a \fBNATIVE\fR
+/ \fBMASTER\fR zone from the database is a primary zone: the answer is \fBERROR
+zone is a primary zone from the database; read it again with 'karictl reload
+<zone>'\fR.
 .TP 8
 \fBrollback <zone> [view] [local]\fR
 Put the zone back to the version it had before its last reload. The server keeps
@@ -398,11 +397,11 @@ the data back that you rolled back). A change only in a file that the zone
 \fB$INCLUDE\fRs is not noticed by that check: use \fBforce\fR. \fBreconfig\fR
 already skips files that did not change. A restart reads the file again.
 .IP \(bu 2
-\fBDatabase zone in the zone store (0.7).\fR A zone that is in memory is found
-like any other. One that is not in memory has no previous version to go back to
-(the store holds the current image only; the version before the last one is kept
-with the zone in memory): the answer is \fBERROR the zone is in the zone store
-and not in memory: it has no previous version to roll back to ...\fR.
+\fBDatabase zone in the zone store.\fR A zone that is in memory is found like
+any other. One that is not in memory has no previous version to go back to (the
+store holds the current image only; the version before the last one is kept with
+the zone in memory): the answer is \fBERROR the zone is in the zone store and
+not in memory: it has no previous version to roll back to ...\fR.
 .IP \(bu 2
 \fBDatabase zone.\fR The server compares the loader's (source id, serial,
 digest) with what it recorded when it installed the zone, and a rollback does
@@ -433,29 +432,29 @@ refresh=<n> retry=<n> expire=<n>\fR; for a secondary the values the zone uses,
 held to \fBmin\-refresh\-time\fR ... \fBmax\-retry\-time\fR). For a zone from
 the database the line goes on with \fBsource=database view=<v> id=<domains.id>
 result=<applied|rejected|shadowed (hidden by ...)>\fR and the last error, if
-any; a zone of the zone store (0.7) that is not in memory shows the record of
-the store (its serial and id) and \fB(in the zone store, not in memory)\fR, or
+any; a zone of the zone store that is not in memory shows the record of the
+store (its serial and id) and \fB(in the zone store, not in memory)\fR, or
 \fB(in the zone store without a body yet: ...)\fR for a zone the store knows and
 has not read from the database yet; without the store, a zone whose data
 \fBmemory\-limit\fR took out of memory shows the serial the server keeps for it
-and \fB(not in memory: memory\-limit; a query reads it)\fR (before 0.7: \fB(no
-version loaded)\fR). A secondary that applies settings received from its primary
-(Extended AXFR version 3, see karidns(8)) adds \fBsettings=primary\fR (and
-\fBnote: ...\fR when part of them is not in force, e.g. a TSIG key the received
-\fBallow\-transfer\fR names is not defined here). A secondary (0.7: of
-karidns.conf, a catalog member, or a database secondary) adds lines: \fBStore:
-copy serial <n>, <bytes> bytes, saved <UTC>\fR (its copy in the zone store; when
-the primary sent settings with the zone, followed by \fB, the settings of the
-primary kept\fR or \fB, the settings of the primary not kept (a restart asks for
-the whole zone)\fR; or \fBStore: no copy\fR, \fBStore: off\fR without a store,
-\fBStore: restore pending\fR while the start has not looked at the copy yet,
-\fBStore: not kept (...)\fR for a zone whose copy cannot be named),
-\fBLast\-refresh: <UTC>  Last\-attempt: <UTC> [(failed)]  Expires: <UTC>\fR, and
-when the zone is expired \fBExpired: since <UTC> (<duration>), serving stale
-data (serve\-stale)\fR or \fBExpired: since <UTC> (<duration>), answering
-SERVFAIL (serve\-stale no | secondary\-stale\-max <d> reached)\fR (karidns(8)
-"Secondary zones: the copies in the zone store"). \fBkarictl store\fR lists the
-copies as the \fBxfr.*\fR and \fBsecondary.*\fR keys.
+and \fB(not in memory: memory\-limit; a query reads it)\fR. A secondary that
+applies settings received from its primary (Extended AXFR version 3, see
+karidns(8)) adds \fBsettings=primary\fR (and \fBnote: ...\fR when part of them
+is not in force, e.g. a TSIG key the received \fBallow\-transfer\fR names is not
+defined here). A secondary (of karidns.conf, a catalog member, or a database
+secondary) adds lines: \fBStore: copy serial <n>, <bytes> bytes, saved <UTC>\fR
+(its copy in the zone store; when the primary sent settings with the zone,
+followed by \fB, the settings of the primary kept\fR or \fB, the settings of the
+primary not kept (a restart asks for the whole zone)\fR; or \fBStore: no
+copy\fR, \fBStore: off\fR without a store, \fBStore: restore pending\fR while
+the start has not looked at the copy yet, \fBStore: not kept (...)\fR for a zone
+whose copy cannot be named), \fBLast\-refresh: <UTC>  Last\-attempt: <UTC>
+[(failed)]  Expires: <UTC>\fR, and when the zone is expired \fBExpired: since
+<UTC> (<duration>), serving stale data (serve\-stale)\fR or \fBExpired: since
+<UTC> (<duration>), answering SERVFAIL (serve\-stale no | secondary\-stale\-max
+<d> reached)\fR (karidns(8) "Secondary zones: the copies in the zone
+store"). \fBkarictl store\fR lists the copies as the \fBxfr.*\fR and
+\fBsecondary.*\fR keys.
 .TP 8
 \fBobservatory [zone [view]]\fR
 Display per-zone statistics for all zones, or only for the given zone (and
@@ -503,8 +502,8 @@ transfers in and their failures, response cache hits and misses, SOA serial,
 role, time of the last transfer). The counters are cumulative since the server
 started (Prometheus \fBcounter\fRs); a zone that a reload replaces starts again
 at 0, which \fBrate()\fR handles as a counter reset. The queries and replies
-that were lost between the routers and the workers (0.7, \fBipcstats\fR below)
-are in the server part too:
+that were lost between the routers and the workers (\fBipcstats\fR below) are in
+the server part too:
 \fBkaridns_ipc_events_total{event="router.worker.dropped_full"}\fR and the other
 events of \fBipcstats\fR (the name without the \fBipc.\fR prefix;
 \fBrouter.worker.spilled\fR is not a loss), in JSON \fBipc\fR
@@ -554,11 +553,11 @@ karictl stats \-\-zones '*.example.test' \-\-limit 100
 .TP 8
 \fBipcstats\fR
 The queries and replies that were lost, or moved, between the Frontend routers
-and the Backend workers (0.7), as lines \fBipc.<name>=<number>\fR: counters
-since the server started, summed over the routers and the workers. The reply is
-text (a \fBkarictl\fR of another version reads what is there: a name it does not
-know is printed or left out, never an error). Needs the read permission of a
-restricted control key.
+and the Backend workers, as lines \fBipc.<name>=<number>\fR: counters since the
+server started, summed over the routers and the workers. The reply is text (a
+\fBkarictl\fR of another version reads what is there: a name it does not know is
+printed or left out, never an error). Needs the read permission of a restricted
+control key.
 .RS 8
 .TP 8
 \fBipc.router.worker.spilled\fR
@@ -581,9 +580,9 @@ datagrams that the router dropped: larger than its receive buffer
 \fBipc.router.reply.short\fR, \fB.bad_length\fR, \fB.bad_socket\fR
 replies of a worker that the router dropped as malformed: shorter than the IPC
 header, a length that does not fit the message, a socket number that does not
-exist. Since 0.7 B3 phase 3 a worker packs the replies of one batch into few
-datagrams (frames, see \fBudp\-receive\fR in \fBkaridns(8)\fR), and these count
-the frames: a reply of no octet is a bad length too
+exist. A worker packs the replies of one batch into few datagrams (frames, see
+\fBudp\-receive\fR in \fBkaridns(8)\fR), and these count the frames: a reply of
+no octet is a bad length too
 .TP 8
 \fBipc.router.client.dropped_full\fR, \fB.dropped_error\fR
 replies that the router could not send to the client: the UDP send buffer was
@@ -603,7 +602,7 @@ messages of a router that a worker dropped as malformed
 \fBipc.worker.reply.dropped_full\fR, \fB.dropped_error\fR
 replies that a worker had answered and the queue to the router did not take:
 full, or another error (counted in replies, also when several went in one
-datagram). A full queue is waited for first (0.7): the worker sends the refused
+datagram). A full queue is waited for first: the worker sends the refused
 datagram again, in order, at once and then after pauses of 1 millisecond that
 leave the CPU to the router, for at most 50 milliseconds per batch; only what is
 still refused then is dropped and counted here. Meanwhile new queries wait in
@@ -634,7 +633,7 @@ datagram, not a reply, so not in \fBipc.dropped.total\fR. It stays 0 unless the
 Backend sends something broken
 .TP 8
 \fBipc.worker.admit.paused\fR, \fBipc.worker.admit.paused_ms\fR
-reply admission (0.7): the times a worker stopped reading queries, and the
+reply admission: the times a worker stopped reading queries, and the
 milliseconds it did not read, because the oldest reply in its queue to the
 router had waited 200 ms or more (a router starved of CPU, for example on a
 small VM under host CPU steal). The queries then wait in the kernel's socket
@@ -644,15 +643,15 @@ less than 200 ms. Not a loss, not in \fBipc.dropped.total\fR; 0 on a server
 whose routers keep up
 .TP 8
 \fBipc.worker.admit.dropped_stale\fR
-reply admission (0.7): queries that waited 500 ms or more in a socket (or a
-router's queue) that the worker had stopped reading: when it reads again it
-reads them without an answer, as one that late would reach its client after the
-client's time-out (and keep the queue of replies full). Only after a pause of
-the admission, never on a server whose routers keep up. A loss, in
+reply admission: queries that waited 500 ms or more in a socket (or a router's
+queue) that the worker had stopped reading: when it reads again it reads them
+without an answer, as one that late would reach its client after the client's
+time-out (and keep the queue of replies full). Only after a pause of the
+admission, never on a server whose routers keep up. A loss, in
 \fBipc.dropped.total\fR
 .TP 8
 \fBipc.worker.async.dropped_late\fR
-program and forward zones (0.7): queries dropped without an answer because their
+program and forward zones: queries dropped without an answer because their
 zone's \fBprogram\-timeout\fR / \fBforward\-timeout\fR (counted from when the
 worker read the query) could not be kept: the queue of the asynchronous threads
 predicted a wait that left less than 100 ms of it, or less than 100 ms was left
@@ -660,10 +659,10 @@ when a thread took the query. A loss, in \fBipc.dropped.total\fR; a WARNING is
 logged at most once a second while they go on
 .TP 8
 \fBipc.worker.async.dropped_behind\fR
-program and forward zones (0.7): queries dropped without an answer because the
-program and forward replies already waiting in the worker's queue to its router
-were 200 ms old (more would hold the other zones' answers behind them; the
-router is behind). A loss, in \fBipc.dropped.total\fR; logged as above
+program and forward zones: queries dropped without an answer because the program
+and forward replies already waiting in the worker's queue to its router were 200
+ms old (more would hold the other zones' answers behind them; the router is
+behind). A loss, in \fBipc.dropped.total\fR; logged as above
 .TP 8
 \fBipc.dropped.total\fR
 the sum of all of them but \fBspilled\fR, \fBcut\fR, the two \fBretried\fR and
@@ -681,11 +680,11 @@ send from one source port reach one router, however many routers there are.
 With \fBudp\-receive backend\fR (the default, see \fBkaridns(8)\fR) the workers
 read the queries from their own UDP sockets, and the lines
 \fBipcworker.<n>.queries=<number>\fR (one per worker, from 0) count them,
-whichever worker's socket they came from. Since 0.7 a worker that is idle also
-reads a batch from the socket of a worker that is behind (work stealing, with 2
-or more workers): \fBipcworker.<n>.stolen=<number>\fR counts the queries worker
-\fIn\fR ran from other workers' sockets and \fBipcworker.<n>.lent=<number>\fR
-the queries other workers ran from its sockets, so the share of the clients the
+whichever worker's socket they came from. A worker that is idle also reads a
+batch from the socket of a worker that is behind (work stealing, with 2 or more
+workers): \fBipcworker.<n>.stolen=<number>\fR counts the queries worker \fIn\fR
+ran from other workers' sockets and \fBipcworker.<n>.lent=<number>\fR the
+queries other workers ran from its sockets, so the share of the clients the
 kernel gave to worker \fIn\fR's sockets is \fBqueries \- stolen + lent\fR and
 the work it did is \fBqueries\fR; the router lines then count only what came in
 on the routers' NOTIFY sockets. The kernel shares the clients out over the
@@ -700,8 +699,8 @@ at 0 but for the NOTIFY sockets. A datagram that the kernel drops at a full UDP
 socket of a worker (the worker did not read it in time) is in \fBnetstat \-s \-p
 udp\fR, as for a router's.
 .PP
-Beside them, each worker has the reply-admission counters of the totals above
-(0.7), so that a worker that pauses or drops can be told from the others:
+Beside them, each worker has the reply-admission counters of the totals above,
+so that a worker that pauses or drops can be told from the others:
 \fBipcworker.<n>.admit_paused\fR and \fBipcworker.<n>.admit_paused_ms\fR
 (\fBipc.worker.admit.paused\fR, \fB.paused_ms\fR),
 \fBipcworker.<n>.admit_dropped_stale\fR (\fBipc.worker.admit.dropped_stale\fR),
@@ -762,42 +761,41 @@ zones with a rejected version), the last batch the loader delivered (id, kind
 time, and its applied / rejected / shadowed / deleted counts), the state of auto
 reload (\fBauto reload: off\fR, or \fBon\fR with poll-interval, coalesce, the
 number of auto batches since the start and, per view, the last poll, the applied
-change log position, the pending changes and the last error; B9; under a view a
-line \fBwaiting for the signer: N zone(s): a, b, ...\fR when zones with the
-metadata \fBX\-KARIDNS\-SIGNER\fR = \fB1\fR changed and wait for
-\fBkaridns\-signer\fR to sign them and ask for a reload, see \fBsigner\-wait\fR
-in \fBkaridns(8)\fR; 0.7, the zone store: a line \fBsigner\-wait: since the
-start N version(s) waited for the signer ... (K kept by the version in memory
-alone; C held across a start of the loader or the server), M version(s) served
-that the signer has not signed yet ...; held in memory now: Z zone(s), B bytes
-(counted against memory\-limit)\fR once a version was held or served unsigned
-(also without the store since 0.7), and with a zone named, the lines
-\fBsigner\-wait: the database has another version, which waits for the
-signer; ... keeps serving ...\fR and \fBsigner\-wait: serving a version the
-signer has not signed yet ...\fR), for a PostgreSQL view whose schema has the
-multi-server tables (B11) one line \fBreload requests (view <name>): server\-id
-<id>, last applied generation <n>, ok yes|no, status written <time>|never, last
-error: <text>|none\fR (the id this server reports under in
-\fBkaridns_server_status\fR, the highest \fBkaridns_reload_requests\fR
-generation it has applied, whether every zone of that reload loaded, when its
-status row was last written, and why a read of the requests or a write of the
-status row failed; the server keeps serving when it cannot write the row), the
-size of the zone versions and IXFR deltas (the same numbers as in \fBstatus\fR),
-the fetches of whole zones from the database (\fBfetch: rate=unlimited|N/s
-refused_by_rate=N issued=N concurrency=N\fR; \fBrate=unlimited\fR is the default
-(\fBfetch\-rate\fR, 0.7); \fBrefused_by_rate\fR counts only the background
-requests that found the bucket short (a query waits for a token); \fBissued\fR
-counts the zones the Backend asked the loader for: a query, a transfer, the
-warm-up), then \fBfetchq: in_flight=N places=N peak=N table_full=N
-ring_dropped=N park_full=N park_timeout=N loader_busy=N ingest_busy=P%
-fill_busy=P% hist=A,B,C,D,E queued=N queue_peak=N waited=N queue_dropped=N
-queue_full=N\fR (0.7: where a fetch is held up; all counted since the start
-except \fBin_flight\fR, \fBqueued\fR and \fBingest_busy\fR: \fBin_flight\fR and
-\fBpeak\fR are the fetches on their way now and the most there have been at one
-time; \fBplaces\fR, the places of \fBfetch\-concurrency\fR in use now
-(whole-zone fetches in flight: 0 at rest); \fBqueued\fR, \fBqueue_peak\fR and
-\fBwaited\fR, the requests that wait now for a place of
-\fBfetch\-concurrency\fR, a token of \fBfetch\-rate\fR or room under
+change log position, the pending changes and the last error; under a view a line
+\fBwaiting for the signer: N zone(s): a, b, ...\fR when zones with the metadata
+\fBX\-KARIDNS\-SIGNER\fR = \fB1\fR changed and wait for \fBkaridns\-signer\fR to
+sign them and ask for a reload, see \fBsigner\-wait\fR in \fBkaridns(8)\fR; with
+the zone store, a line \fBsigner\-wait: since the start N version(s) waited for
+the signer ... (K kept by the version in memory alone; C held across a start of
+the loader or the server), M version(s) served that the signer has not signed
+yet ...; held in memory now: Z zone(s), B bytes (counted against
+memory\-limit)\fR once a version was held or served unsigned (also without the
+store), and with a zone named, the lines \fBsigner\-wait: the database has
+another version, which waits for the signer; ... keeps serving ...\fR and
+\fBsigner\-wait: serving a version the signer has not signed yet ...\fR), for a
+PostgreSQL view whose schema has the multi-server tables one line \fBreload
+requests (view <name>): server\-id <id>, last applied generation <n>, ok yes|no,
+status written <time>|never, last error: <text>|none\fR (the id this server
+reports under in \fBkaridns_server_status\fR, the highest
+\fBkaridns_reload_requests\fR generation it has applied, whether every zone of
+that reload loaded, when its status row was last written, and why a read of the
+requests or a write of the status row failed; the server keeps serving when it
+cannot write the row), the size of the zone versions and IXFR deltas (the same
+numbers as in \fBstatus\fR), the fetches of whole zones from the database
+(\fBfetch: rate=unlimited|N/s refused_by_rate=N issued=N concurrency=N\fR;
+\fBrate=unlimited\fR is the default (\fBfetch\-rate\fR); \fBrefused_by_rate\fR
+counts only the background requests that found the bucket short (a query waits
+for a token); \fBissued\fR counts the zones the Backend asked the loader for: a
+query, a transfer, the warm-up), then \fBfetchq: in_flight=N places=N peak=N
+table_full=N ring_dropped=N park_full=N park_timeout=N loader_busy=N
+ingest_busy=P% fill_busy=P% hist=A,B,C,D,E queued=N queue_peak=N waited=N
+queue_dropped=N queue_full=N\fR (where a fetch is held up; all counted since the
+start except \fBin_flight\fR, \fBqueued\fR and \fBingest_busy\fR:
+\fBin_flight\fR and \fBpeak\fR are the fetches on their way now and the most
+there have been at one time; \fBplaces\fR, the places of
+\fBfetch\-concurrency\fR in use now (whole-zone fetches in flight: 0 at rest);
+\fBqueued\fR, \fBqueue_peak\fR and \fBwaited\fR, the requests that wait now for
+a place of \fBfetch\-concurrency\fR, a token of \fBfetch\-rate\fR or room under
 \fBmemory\-limit\fR (they are not refused: they wait in order, up to
 \fBpark\-timeout\fR), the most there have been, and how many had to wait;
 \fBqueue_dropped\fR, those that ran out of \fBpark\-timeout\fR;
@@ -816,24 +814,23 @@ seconds; \fBfill_busy\fR, the part of that the bodies of the first fill (the
 background fetch of the zones the store lists without a body) took; \fBhist\fR,
 the time from the request to the install of the fetches that succeeded: up to 1
 ms, up to 10 ms, up to 100 ms, up to 1 s, more; see "\fBkarictl dbstatus\fR
-shows it" under "Memory limit (D1a)" in \fBkaridns(8)\fR), then (0.7, the first
-fill of the zone store) \fBlookup of names while the first pass has not listed
-every zone: ready=yes|no in_flight=N found=N none=N failed=N refused=N
-same_name=N\fR (the by-name lookups of queries for a name that no stored zone
-covers while a view's first pass has not listed every zone, see "The first fill
-and the queries (0.7)" in \fBkaridns(8)\fR: \fBready\fR, the store protocol is
-on and the loader answers lookups, which is when a query is parked for one;
-\fBin_flight\fR, the lookups out now (at most 32, counted from the worker's
-request to the end of the ingest thread's work on it); all the others are
-counted since the start: \fBfound\fR, lookups that gave a zone, which is then
-known (its query is answered from it); \fBnone\fR, lookups that found no zone of
-the view that encloses the name (the query is REFUSED, as for any name the
-server does not serve); \fBfailed\fR, lookups that ended in a failure (the
-loader or its fetch stream went away, the loader named a zone that does not
-enclose the name, the zone could not be recorded, or the zone the lookup found
-could not be read from the database (the body that came with it failed); each is
-logged as \fB[DB] lookup of the name ... failed\fR, and the query is not
-answered (0.7 first-fill latency: dropped and counted,
+shows it" under "Memory limit" in \fBkaridns(8)\fR), then (the first fill of the
+zone store) \fBlookup of names while the first pass has not listed every zone:
+ready=yes|no in_flight=N found=N none=N failed=N refused=N same_name=N\fR (the
+by-name lookups of queries for a name that no stored zone covers while a view's
+first pass has not listed every zone, see "The first fill and the queries" in
+\fBkaridns(8)\fR: \fBready\fR, the store protocol is on and the loader answers
+lookups, which is when a query is parked for one; \fBin_flight\fR, the lookups
+out now (at most 32, counted from the worker's request to the end of the ingest
+thread's work on it); all the others are counted since the start: \fBfound\fR,
+lookups that gave a zone, which is then known (its query is answered from it);
+\fBnone\fR, lookups that found no zone of the view that encloses the name (the
+query is REFUSED, as for any name the server does not serve); \fBfailed\fR,
+lookups that ended in a failure (the loader or its fetch stream went away, the
+loader named a zone that does not enclose the name, the zone could not be
+recorded, or the zone the lookup found could not be read from the database (the
+body that came with it failed); each is logged as \fB[DB] lookup of the
+name ... failed\fR, and the query is not answered (dropped and counted,
 \fBstore.lookup.drop.failed\fR; SERVFAIL + EDE 14 with \fBnot\-ready\-answer
 servfail\fR), not refused; a loader that said it is busy is overload and the
 query is dropped, see \fBstore.lookup.drop.queue\fR); \fBrefused\fR, requests of
@@ -842,87 +839,86 @@ the workers that the ingest thread did not send because there is nothing to ask
 that does not look names up; a loader that is only away does not count: the
 lookup waits for it and is dropped at its time); \fBsame_name\fR, requests that
 joined a lookup of the same name that was on its way), with the zone store the
-state of its journal (0.7: \fBstore: journal=ok|nospace|failed error=N
-failed_at=T unwritten=N batch_commit_errors=N\fR, see \fBstore.journal.state\fR
-under \fBstore\fR), the NOTIFY of zones that are out of memory (D1a: \fBnotify
-of zones out of memory: queued=N deferred=N\fR, the zones whose serial changed
-while their data was out of memory that were handed to the control thread, and
-the ones that did not fit in the ring of 1024 and are queued later), the zone
-transfers of zones that are out of memory (D1a, \fBtransfers of zones out of
-memory: waited=N loaded=N failed=N summary_answers=N marked=N timeout=Nms\fR:
-transfers that had to wait for the zone, the zones they got, the ones that ended
-with SERVFAIL, the IXFRs answered from the summary without reading the zone, the
-zones marked evict-next, and \fBtransfer\-fetch\-timeout\fR) and the cost of the
-zone directory (\fBzone directory: N elements, B bytes in the registry + I bytes
-in the indexes of the views (P bytes per zone)\fR; the entries and images are
-not in it), then \fBalias: scans=N\fR (0.7: how many times the thread that
-resolves the targets of ALIAS records scanned the zone directory for them since
-the start; a scan follows a zone with ALIAS records coming, changing, going or
-being taken out of memory and a reconfiguration, not every zone that is fetched
-or evicted, so the number stays where it is while zones without ALIAS records
-come and go; see "Expansion" under POWERDNS ALIAS AND LUA RECORDS in
-\fBkaridns(8)\fR). The warm-up and the cache (D1a step 7): \fBresidency:
-directory=N resident=N out_of_memory=N evictions=N\fR (the zones of the
-directory with and without data in memory), \fBqueries: answered=N parked=N
-hit_rate=P%\fR (the queries the zones answered, and the ones that had to wait
-for their zone; the hit rate is the share answered by a zone already in memory),
-\fBwarm: received=0|1 queued=N loaded=N skipped=N (memory limit N, already in
-memory or gone N) failed=N pending=N in_flight=N\fR (the zones of the loader's
-hot list: queued to read, read, not read because the memory limit's high water
-mark was reached or because they were in memory or gone, failed, still waiting,
-being read), \fBwarm\-before\-serve: off\fR, \fBholding the queries (N ms
-left)\fR or \fBqueries accepted after N ms\fR (the queries are held while the
-hot list is read; the control channel is not), and \fBstate\-file: <path>
-at_start=... hot_lists_sent=N ... acks: written=N unchanged=N failed=N ...\fR
-(what the loader found in its state file at its start, how many hot lists the
-Backend sent, and what the loader answered; \fBstate\-file: none\fR without
-\fBloader\-state\-file\fR). The line \fBmemory:\fR (0.7) says what the database
-needs in memory and what \fBmemory\-limit\fR does about it: \fBmemory: zones=N
-(how the size of a zone was found) all_resident: zone_data=X backend=X loader=X
-| memory\-limit=L fit=P% backend=X loader=X | recommended=R (half of the zones:
-at least H) | status=ok|notice|warning|error\fR; \fBzone_data\fR is what
-\fBmemory\-limit\fR would count with every zone in memory, \fBbackend\fR and
-\fBloader\fR the resident sizes of the processes (\fBbackend\fR after
-\fBall_resident:\fR with every zone in memory, after \fBmemory\-limit=\fR under
-the limit), \fBfit\fR the share of the zones that fit under the limit,
-\fBrecommended\fR the \fBmemory\-limit\fR that keeps every zone, \fBstatus\fR
-the level of the syslog line the server says about it (\fBnotice\fR: below what
-every zone needs, \fBwarning\fR: less than half of the zones fit, \fBerror\fR:
-the limit cannot hold the zones of the reads in flight). With no limit in force
-(\fBmemory\-limit unlimited\fR, or none written without the zone store): \fB| no
-memory\-limit | recommended=R | status=ok\fR; with the default from the RAM
-(0.7, no \fBmemory\-limit\fR written and the zone store) \fBmemory\-limit=L
-(default)\fR. With the zone store in \fBmap\fR mode and the RAM known (0.7.x,
-audit L18) the line ends with \fB| ram: store_pages=X need=X of RAM fit_zones=N
-(P%) status=ok|short\fR: the store's pages that queries for every zone read,
-what they need with the system, the loader and the Backend's heap, the zones
-whose pages the RAM holds when the queries are spread over the store, and
-\fBshort\fR when the need is above the RAM. The same figures are in syslog at
-every start and reload (docs/karidns.md, "Memory limit"). These lines come after
-the \fBzone directory:\fR line; the lines before keep their form. Then, the
-totals since the server started, and the last protocol error of the loader
-link. With a zone name (and optionally a view): that zone's view, database id,
-SOA serial, status (\fBapplied\fR, \fBrejected\fR or \fBshadowed\fR) and the
-last error, then, for a \fBSLAVE\fR or \fBCONSUMER\fR zone (B7b), its type,
-masters and TSIG key and the last successful transfer with the serial (with the
-zone store, 0.7, \fBa copy is kept in the zone store; a restart restores it\fR,
-without it \fBkept in memory only; a restart transfers it again\fR; \fBsettings
-from the primary: in force\fR when the primary sent settings, B8t-2) and (0.7)
-the lines \fBStore:\fR, \fBLast\-refresh:\fR and \fBExpired:\fR of
-\fBzonestatus\fR, indented, then (B7a) the settings it runs with: where they
-come from (\fBprofile 'name'\fR with the zone's own metadata overriding it,
-\fBthe zone's own metadata\fR, or \fBnone\fR), its \fBallow\-transfer\fR and
-\fBallow\-update\fR entries with their match mode, the entries
-\fBacl\-ceiling\fR cuts away (\fBlies outside acl\-ceiling\fR, \fBis narrowed by
-acl\-ceiling\fR, or \fBno acl\-ceiling is configured: these ACLs refuse
-everybody\fR) and a \fBsettings error\fR line when a TSIG key the settings name
-is no longer defined in \fBkaridns.conf\fR. The summary also counts the distinct
-settings (zones with the same settings share one block) and the zones that name
-an undefined key. A zone that was rejected keeps serving its last good version
-(its serial is shown). Without a \fBdatabase\fR block the server answers
-\fBERROR no database block is configured\fR. With the zone store (0.7) the
-\fBstore pass:\fR line shows the reconcile with the loader: the pass that runs
-or ran last (the entries it listed, new / changed / renamed / unchanged /
+state of its journal (\fBstore: journal=ok|nospace|failed error=N failed_at=T
+unwritten=N batch_commit_errors=N\fR, see \fBstore.journal.state\fR under
+\fBstore\fR), the NOTIFY of zones that are out of memory (\fBnotify of zones out
+of memory: queued=N deferred=N\fR, the zones whose serial changed while their
+data was out of memory that were handed to the control thread, and the ones that
+did not fit in the ring of 1024 and are queued later), the zone transfers of
+zones that are out of memory (\fBtransfers of zones out of memory: waited=N
+loaded=N failed=N summary_answers=N marked=N timeout=Nms\fR: transfers that had
+to wait for the zone, the zones they got, the ones that ended with SERVFAIL, the
+IXFRs answered from the summary without reading the zone, the zones marked
+evict-next, and \fBtransfer\-fetch\-timeout\fR) and the cost of the zone
+directory (\fBzone directory: N elements, B bytes in the registry + I bytes in
+the indexes of the views (P bytes per zone)\fR; the entries and images are not
+in it), then \fBalias: scans=N\fR (how many times the thread that resolves the
+targets of ALIAS records scanned the zone directory for them since the start; a
+scan follows a zone with ALIAS records coming, changing, going or being taken
+out of memory and a reconfiguration, not every zone that is fetched or evicted,
+so the number stays where it is while zones without ALIAS records come and go;
+see "Expansion" under POWERDNS ALIAS AND LUA RECORDS in \fBkaridns(8)\fR). The
+warm-up and the cache: \fBresidency: directory=N resident=N out_of_memory=N
+evictions=N\fR (the zones of the directory with and without data in memory),
+\fBqueries: answered=N parked=N hit_rate=P%\fR (the queries the zones answered,
+and the ones that had to wait for their zone; the hit rate is the share answered
+by a zone already in memory), \fBwarm: received=0|1 queued=N loaded=N skipped=N
+(memory limit N, already in memory or gone N) failed=N pending=N in_flight=N\fR
+(the zones of the loader's hot list: queued to read, read, not read because the
+memory limit's high water mark was reached or because they were in memory or
+gone, failed, still waiting, being read), \fBwarm\-before\-serve: off\fR,
+\fBholding the queries (N ms left)\fR or \fBqueries accepted after N ms\fR (the
+queries are held while the hot list is read; the control channel is not), and
+\fBstate\-file: <path> at_start=... hot_lists_sent=N ... acks: written=N
+unchanged=N failed=N ...\fR (what the loader found in its state file at its
+start, how many hot lists the Backend sent, and what the loader answered;
+\fBstate\-file: none\fR without \fBloader\-state\-file\fR). The line
+\fBmemory:\fR says what the database needs in memory and what
+\fBmemory\-limit\fR does about it: \fBmemory: zones=N (how the size of a zone
+was found) all_resident: zone_data=X backend=X loader=X | memory\-limit=L fit=P%
+backend=X loader=X | recommended=R (half of the zones: at least H) |
+status=ok|notice|warning|error\fR; \fBzone_data\fR is what \fBmemory\-limit\fR
+would count with every zone in memory, \fBbackend\fR and \fBloader\fR the
+resident sizes of the processes (\fBbackend\fR after \fBall_resident:\fR with
+every zone in memory, after \fBmemory\-limit=\fR under the limit), \fBfit\fR the
+share of the zones that fit under the limit, \fBrecommended\fR the
+\fBmemory\-limit\fR that keeps every zone, \fBstatus\fR the level of the syslog
+line the server says about it (\fBnotice\fR: below what every zone needs,
+\fBwarning\fR: less than half of the zones fit, \fBerror\fR: the limit cannot
+hold the zones of the reads in flight). With no limit in force (\fBmemory\-limit
+unlimited\fR, or none written without the zone store): \fB| no memory\-limit |
+recommended=R | status=ok\fR; with the default from the RAM (no
+\fBmemory\-limit\fR written and the zone store) \fBmemory\-limit=L
+(default)\fR. With the zone store in \fBmap\fR mode and the RAM known the line
+ends with \fB| ram: store_pages=X need=X of RAM fit_zones=N (P%)
+status=ok|short\fR: the store's pages that queries for every zone read, what
+they need with the system, the loader and the Backend's heap, the zones whose
+pages the RAM holds when the queries are spread over the store, and \fBshort\fR
+when the need is above the RAM. The same figures are in syslog at every start
+and reload (docs/karidns.md, "Memory limit"). These lines come after the \fBzone
+directory:\fR line; the lines before keep their form. Then, the totals since the
+server started, and the last protocol error of the loader link. With a zone name
+(and optionally a view): that zone's view, database id, SOA serial, status
+(\fBapplied\fR, \fBrejected\fR or \fBshadowed\fR) and the last error, then, for
+a \fBSLAVE\fR or \fBCONSUMER\fR zone, its type, masters and TSIG key and the
+last successful transfer with the serial (with the zone store, \fBa copy is kept
+in the zone store; a restart restores it\fR, without it \fBkept in memory only;
+a restart transfers it again\fR; \fBsettings from the primary: in force\fR when
+the primary sent settings) and the lines \fBStore:\fR, \fBLast\-refresh:\fR and
+\fBExpired:\fR of \fBzonestatus\fR, indented, then the settings it runs with:
+where they come from (\fBprofile 'name'\fR with the zone's own metadata
+overriding it, \fBthe zone's own metadata\fR, or \fBnone\fR), its
+\fBallow\-transfer\fR and \fBallow\-update\fR entries with their match mode, the
+entries \fBacl\-ceiling\fR cuts away (\fBlies outside acl\-ceiling\fR, \fBis
+narrowed by acl\-ceiling\fR, or \fBno acl\-ceiling is configured: these ACLs
+refuse everybody\fR) and a \fBsettings error\fR line when a TSIG key the
+settings name is no longer defined in \fBkaridns.conf\fR. The summary also
+counts the distinct settings (zones with the same settings share one block) and
+the zones that name an undefined key. A zone that was rejected keeps serving its
+last good version (its serial is shown). Without a \fBdatabase\fR block the
+server answers \fBERROR no database block is configured\fR. With the zone store
+the \fBstore pass:\fR line shows the reconcile with the loader: the pass that
+runs or ran last (the entries it listed, new / changed / renamed / unchanged /
 already asked for / refused with this version), the sweep (zones the pass did
 not list, deleted), the bodies (records without one now, fetched, failed, in
 flight) and the changes applied; a \fBMASS\-DELETE GUARD HELD:\fR line says that
@@ -940,9 +936,9 @@ karictl dbstatus example.test
 .RE
 .TP 8
 \fBstore [\-j | \-k] [zone <name> [view]]\fR
-Show the zone store of the database zones (0.7): its state, the zones in it, the
-zones in memory, how often zones were attached and how fast, the queries that
-had to wait for a zone ("cold" queries), the second-level cache and the memory
+Show the zone store of the database zones: its state, the zones in it, the zones
+in memory, how often zones were attached and how fast, the queries that had to
+wait for a zone ("cold" queries), the second-level cache and the memory
 advice. Every figure is a counter, a value kept where it changes, or a bounded
 sample: a request never walks the zones, and a poll costs the same at 10 million
 zones as at a hundred, so it is safe once a second. Reading never resets a
@@ -978,20 +974,26 @@ most 4096 random pages, taken at most every 10 seconds; where \fBmincore\fR is
 not allowed \fBstore.cache.page.available\fR is 0 and
 \fBstore.cache.page.note\fR says \fBn/a\fR and why.
 .PP
-\fBThe names of the keys are an interface.\fR They are flat and dotted, the same
-in the \fB\-j\fR and the \fB\-k\fR form; in JSON every number is a number (an
-integer, never a string, never a float) and every other value a
-string. \fBschema\fR is the version of the list (now 1): a key is never renamed
-or given another unit within a schema, new keys can appear at any time, so a
-reader takes the keys it knows and ignores the others. Names ending in
-\fB_bytes\fR are bytes, \fB_us\fR microseconds, \fB_pct\fR an integer
-percentage; a latency percentile is the upper bound of the bucket it falls in
-(the buckets are 1, 2, 4, ... 8388608 microseconds, so it is exact to a factor
-of 2; \fBstore.attach.p*_us\fR and \fBstore.cold.p*_us\fR come from buckets an
-eighth of a power of two wide, exact to an eighth, 0.7); \fBmax_us\fR is
-exact. A rate is the difference of a counter between two polls divided by the
-difference of \fBstore.time.mono_ms\fR (the server's monotonic clock in
-milliseconds; \fBstore.time.unix\fR is the wall clock in seconds).
+\fBThe names of the keys are an interface.\fR The table below lists the keys an
+operator uses; a store prints more (several hundred: the
+\fBstore.cold_page.*\fR, \fBstore.journal.*\fR, \fBstore.recon.*\fR,
+\fBstore.index.*\fR, \fBstore.recovery.*\fR, \fBstore.segments.*\fR,
+\fBstore.space.*\fR, \fBstore.tables.*\fR, \fBstore.writes.*\fR,
+\fBsecondary.*\fR and \fBstore.memory.*\fR families), and those may change
+within store format 1. They are flat and dotted, the same in the \fB\-j\fR and
+the \fB\-k\fR form; in JSON every number is a number (an integer, never a
+string, never a float) and every other value a string. \fBschema\fR is the
+version of the list (now 1): a key is never renamed or given another unit within
+a schema, new keys can appear at any time, so a reader takes the keys it knows
+and ignores the others. Names ending in \fB_bytes\fR are bytes, \fB_us\fR
+microseconds, \fB_pct\fR an integer percentage; a latency percentile is the
+upper bound of the bucket it falls in (the buckets are 1, 2, 4, ... 8388608
+microseconds, so it is exact to a factor of 2; \fBstore.attach.p*_us\fR and
+\fBstore.cold.p*_us\fR come from buckets an eighth of a power of two wide, exact
+to an eighth); \fBmax_us\fR is exact. A rate is the difference of a counter
+between two polls divided by the difference of \fBstore.time.mono_ms\fR (the
+server's monotonic clock in milliseconds; \fBstore.time.unix\fR is the wall
+clock in seconds).
 .TP 8
 \fBschema\fR
 Version of this key list (1)
@@ -1062,16 +1064,15 @@ size at which a checkpoint is forced (100 MiB: a replay of that takes about a
 second; 400 MiB while a first fill runs, see \fBstore.journal.boost\fR)
 .TP 8
 \fBstore.journal.bound_bytes\fR, \fB.peak_bytes\fR, \fB.limit_waits\fR, \fB.limit_wait_us\fR, \fB.limit_wait_max_us\fR
-0.7: the bound of the journal (twice \fB.max_bytes\fR), the largest size the
-journal (every file since the last checkpoint) reached since the open, and the
-writes that waited at that bound for a checkpoint (their number, total and
-longest wait). When a checkpoint takes longer than the writing of
-\fB.max_bytes\fR of records (the disk does not keep up), the pass of the loader
-(the reconcile thread) waits there for it between two groups of entries, with no
-lock held, and the thread that also answers lookups waits only at four times
-\fB.max_bytes\fR: the journal, the replay after a crash and the clean stop stay
-bounded; a WARNING at most once a minute. \fB.limit_waits\fR stays 0 when the
-disk keeps up
+The bound of the journal (twice \fB.max_bytes\fR), the largest size the journal
+(every file since the last checkpoint) reached since the open, and the writes
+that waited at that bound for a checkpoint (their number, total and longest
+wait). When a checkpoint takes longer than the writing of \fB.max_bytes\fR of
+records (the disk does not keep up), the pass of the loader (the reconcile
+thread) waits there for it between two groups of entries, with no lock held, and
+the thread that also answers lookups waits only at four times \fB.max_bytes\fR:
+the journal, the replay after a crash and the clean stop stay bounded; a WARNING
+at most once a minute. \fB.limit_waits\fR stays 0 when the disk keeps up
 .TP 8
 \fBstore.journal.boost\fR, \fB.boosts\fR
 0.7: \fB.boost\fR is 1 while a first fill (the manifest pass that had to reserve
@@ -1095,12 +1096,12 @@ replays up to 400 MiB (about 4 s) instead of 100 MiB, a crash after it replays
 what it did before
 .TP 8
 \fBstore.journal.bytes_written\fR
-0.7: the bytes the journal files took since the start (every record and the
-header of every file): what the journal wrote to the device. It stays at the
-headers of a few files while an unlogged first fill runs (\fBstore.bulk.*\fR)
+The bytes the journal files took since the start (every record and the header of
+every file): what the journal wrote to the device. It stays at the headers of a
+few files while an unlogged first fill runs (\fBstore.bulk.*\fR)
 .TP 8
 \fBstore.bulk.active\fR, \fB.fills\fR, \fB.unlogged_records\fR, \fB.checkpoints\fR, \fB.next_checkpoint_bytes\fR, \fB.since_unix\fR, \fB.ended_unix\fR
-0.7: the first fill of an empty store is unlogged (see "The first fill without a
+The first fill of an empty store is unlogged (see "The first fill without a
 journal" under the zone store in karidns.md). \fB.active\fR is 1 while it runs,
 2 once the passes of every view have listed their zones (it ends when the fill
 has nothing more to fetch), 0 otherwise; \fB.fills\fR counts the fills that
@@ -1114,7 +1115,7 @@ of the segments at which the next one is due (0 while a pass runs); when the
 fill began (or was resumed) and when the last one ended
 .TP 8
 \fBstore.bulk.resumed\fR, \fB.recoveries\fR, \fB.recovered_known\fR
-0.7: the start found an unlogged fill going on (1) and went on with it;
+The start found an unlogged fill going on (1) and went on with it;
 \fB.recoveries\fR is 1 when the server had not stopped cleanly (a crash or kill
 \-9 cut the fill off: nothing was replayed, the store went back to its last bulk
 checkpoint, or to the start of the fill, and rebuilt its tables; the cursors of
@@ -1140,26 +1141,26 @@ checkpoint flushed everything instead). The write of the tables runs outside the
 store's writer mutex: writers go on meanwhile
 .TP 8
 \fBstore.checkpoint.table_bytes\fR, \fB.table_last_bytes\fR
-0.7: the bytes of the tables (\fBzt\fR, \fBzc\fR, \fBnx\fR, \fBix\fR, \fBsx\fR)
-that checkpoints wrote since the open, and the last one: a checkpoint copies the
+The bytes of the tables (\fBzt\fR, \fBzc\fR, \fBnx\fR, \fBix\fR, \fBsx\fR) that
+checkpoints wrote since the open, and the last one: a checkpoint copies the
 pages that changed since the one before and writes the copy, so the writers
 never wait for a page that is being written out (\fB.paced_us\fR: the time a
 checkpoint waited because it had written more than 256 MiB a second, so that the
 writers' journal appends do not queue behind a burst of it)
 .TP 8
 \fBstore.tables.budget_bytes\fR, \fB.mapped_bytes\fR, \fB.cold_bytes\fR, \fB.cold_sweeps\fR
-0.7: the limit of the file pages the store keeps mapped
-(\fBstore\-table\-memory\fR, or by the RAM), what it maps now (tables, index,
-the runs of a first fill), and the bytes it has deactivated and the ticks that
-did it since the start (karidns(8) "Resident tables"); \fB.cold_sweeps\fR stays
-0 while \fB.mapped_bytes\fR is below the limit
+The limit of the file pages the store keeps mapped (\fBstore\-table\-memory\fR,
+or by the RAM), what it maps now (tables, index, the runs of a first fill), and
+the bytes it has deactivated and the ticks that did it since the start
+(karidns(8) "Resident tables"); \fB.cold_sweeps\fR stays 0 while
+\fB.mapped_bytes\fR is below the limit
 .TP 8
 \fBstore.tables.private_bytes\fR, \fB.private_index_bytes\fR
-0.7: the pages of the tables that the server changed and no checkpoint has given
-back to the page cache yet: memory of the process that the kernel cannot drop (0
+The pages of the tables that the server changed and no checkpoint has given back
+to the page cache yet: memory of the process that the kernel cannot drop (0
 after a restart until a zone changes); \fB.private_index_bytes\fR is the share
-of \fBix\fR and \fBsx\fR (0.7: a generation that a growth or a rebuild makes is
-a file written by the builder and mapped from it, so it counts only the pages
+of \fBix\fR and \fBsx\fR (a generation that a growth or a rebuild makes is a
+file written by the builder and mapped from it, so it counts only the pages
 changed since; during the listing pass of a first fill no generation grows at
 all: the new names go into the index delta, \fBstore.index.delta.*\fR; a small
 index grown inside the writer mutex is counted whole until a checkpoint wrote
@@ -1167,113 +1168,110 @@ it). \fBmemory\-limit\fR counts it: the zones in memory get the limit less this,
 at least a tenth of the limit (docs/karidns.md, "The tables in memory")
 .TP 8
 \fBstore.tables.private_max\fR, \fB.private_checkpoints\fR, \fB.released_bytes\fR, \fB.release_max_us\fR, \fB.release_errors\fR
-0.7: the bound of that memory (a 32nd of the RAM, at least 64 MiB and at most 1
-GiB): a checkpoint is made when the private pages grew by this much since the
-last checkpoint gave its pages back (\fB.private_checkpoints\fR counts them;
-during a first fill too, also while its pass lists the zones), and every
-checkpoint maps the pages it wrote and nobody changed since from their files
-again (\fB.released_bytes\fR; \fB.release_max_us\fR is the longest hold of the
-store's writer mutex by one step of that, at most 4 MiB). \fB.release_errors\fR
-counts the runs that could not be mapped again (should stay 0: the tables then
-keep their private pages until the next start, an ERROR says so)
+The bound of that memory (a 32nd of the RAM, at least 64 MiB and at most 1 GiB):
+a checkpoint is made when the private pages grew by this much since the last
+checkpoint gave its pages back (\fB.private_checkpoints\fR counts them; during a
+first fill too, also while its pass lists the zones), and every checkpoint maps
+the pages it wrote and nobody changed since from their files again
+(\fB.released_bytes\fR; \fB.release_max_us\fR is the longest hold of the store's
+writer mutex by one step of that, at most 4 MiB). \fB.release_errors\fR counts
+the runs that could not be mapped again (should stay 0: the tables then keep
+their private pages until the next start, an ERROR says so)
 .TP 8
 \fBstore.writes.commits\fR, \fB.puts\fR, \fB.replaces\fR, \fB.deletes\fR, \fB.growths\fR, \fB.errors\fR
 Writer counters since the open (\fBerrors\fR counts a commit or a checkpoint
 that failed in the background too; it is tried again)
 .TP 8
 \fBstore.writes.names_refused\fR
-0.7: writer calls refused because the zone's name holds a zero byte (no writer
-of the server makes such a name; a recovery would take one for a page of the
-long names that did not reach the disk). Should stay 0
+Writer calls refused because the zone's name holds a zero byte (no writer of the
+server makes such a name; a recovery would take one for a page of the long names
+that did not reach the disk). Should stay 0
 .TP 8
 \fBstore.reserve.zones\fR, \fB.nx_bytes\fR, \fB.zones_used\fR, \fB.nx_used\fR, \fB.refused\fR
-0.7: the address space the tables of the store are reserved for until the next
-start (\fBstore\-max\-zones\fR, or the RAM; see "Address space of the tables"
-under the zone store in karidns.md): the zones \fBzt\fR and \fBzc\fR have room
-for and the bytes of \fBnx\fR, what is used of them (the highest zone id, the
-bytes of long names), and the writes refused because a table was full (the zone
-is served from the database; an ERROR names
-\fBstore\-max\-zones\fR). \fB.refused\fR should stay 0; a WARNING says when a
-table is over 80 %
+The address space the tables of the store are reserved for until the next start
+(\fBstore\-max\-zones\fR, or the RAM; see "Address space of the tables" under
+the zone store in karidns.md): the zones \fBzt\fR and \fBzc\fR have room for and
+the bytes of \fBnx\fR, what is used of them (the highest zone id, the bytes of
+long names), and the writes refused because a table was full (the zone is served
+from the database; an ERROR names \fBstore\-max\-zones\fR). \fB.refused\fR
+should stay 0; a WARNING says when a table is over 80 %
 .TP 8
 \fBstore.journal.commit_switches\fR
-0.7: commits that switched the journal to the next file (made ahead): the
-records of a commit are synced in their file while the writers append to the
-next one, so an append never waits for the sync of its file (UFS holds the
-file's lock for a sync). A file goes once neither superblock names the chain it
-is in
+Commits that switched the journal to the next file (made ahead): the records of
+a commit are synced in their file while the writers append to the next one, so
+an append never waits for the sync of its file (UFS holds the file's lock for a
+sync). A file goes once neither superblock names the chain it is in
 .TP 8
 \fBstore.journal.state\fR, \fB.error\fR, \fB.failed_at_unix\fR
-0.7: the write of the journal, which is made after the writer mutex (see "The
-journal ring" under the zone store in karidns.md): \fBok\fR; \fBnospace\fR (a
-write met ENOSPC: new records and every wait for the journal get "no space" at
-once, the flusher writes again every 0.1 to 1 s until there is room, then
-\fBok\fR; a WARNING once a minute); \fBfailed\fR (a write failed three times
-with another error, EIO: the store takes no more records, writes no table page
-and makes no clean checkpoint at the stop; an ERROR once a minute; restart the
-server, the open replays what was written). \fB.error\fR is the errno of the
-last failed write, \fB.failed_at_unix\fR when the state became \fBfailed\fR
+The write of the journal, which is made after the writer mutex (see "The journal
+ring" under the zone store in karidns.md): \fBok\fR; \fBnospace\fR (a write met
+ENOSPC: new records and every wait for the journal get "no space" at once, the
+flusher writes again every 0.1 to 1 s until there is room, then \fBok\fR; a
+WARNING once a minute); \fBfailed\fR (a write failed three times with another
+error, EIO: the store takes no more records, writes no table page and makes no
+clean checkpoint at the stop; an ERROR once a minute; restart the server, the
+open replays what was written). \fB.error\fR is the errno of the last failed
+write, \fB.failed_at_unix\fR when the state became \fBfailed\fR
 .TP 8
 \fBstore.journal.ring_bytes\fR, \fB.ring_unwritten_bytes\fR, \fB.ring_peak_bytes\fR
-0.7: the memory of the journal ring (the records wait there for their write: at
-most 64 MiB, counted in \fBmemory\-limit\fR), what waits now, and the most that
+The memory of the journal ring (the records wait there for their write: at most
+64 MiB, counted in \fBmemory\-limit\fR), what waits now, and the most that
 waited since the start
 .TP 8
 \fBstore.journal.ring_waits\fR, \fB.ring_wait_max_us\fR, \fB.ring_full_in_lock\fR
-0.7: writer calls that waited before the writer mutex because the ring was
-nearly full (a write that stalls for seconds), the longest such wait, and the
+Writer calls that waited before the writer mutex because the ring was nearly
+full (a write that stalls for seconds), the longest such wait, and the
 reservations that found it full inside the mutex and wrote it there (the old
 behaviour; should stay 0)
 .TP 8
 \fBstore.journal.leader_writes\fR, \fB.bytes_per_write\fR, \fB.write_max_us\fR, \fB.retries\fR, \fB.ck_waits\fR
-0.7: the \fBpwrite()\fR calls that wrote the ring (a writer, or the flusher,
-writes every record that waits, in order), their mean size, the longest one, the
-writes tried again after an error, and the runs of table pages a checkpoint held
-until the journal was written up to them (a checkpoint never writes a table page
-whose change the kernel's journal does not hold yet)
+The \fBpwrite()\fR calls that wrote the ring (a writer, or the flusher, writes
+every record that waits, in order), their mean size, the longest one, the writes
+tried again after an error, and the runs of table pages a checkpoint held until
+the journal was written up to them (a checkpoint never writes a table page whose
+change the kernel's journal does not hold yet)
 .TP 8
 \fBstore.journal.defer_busy\fR
-0.7: calls of a thread that wanted to defer (not wait for its journal records)
-and found no free slot: they waited instead. Should stay 0
+Calls of a thread that wanted to defer (not wait for its journal records) and
+found no free slot: they waited instead. Should stay 0
 .TP 8
 \fBstore.writes.prewrites\fR, \fB.prewrite_misses\fR
-0.7: image records that \fBstore_put()\fR wrote before the writer mutex (the
-change inside it only records where they are), and those it wrote again inside
-the mutex because the zone, its record or the open segment changed in between. A
-new zone and a full segment are written inside the mutex
+Image records that \fBstore_put()\fR wrote before the writer mutex (the change
+inside it only records where they are), and those it wrote again inside the
+mutex because the zone, its record or the open segment changed in between. A new
+zone and a full segment are written inside the mutex
 .TP 8
 \fBstore.writes.stage_staged\fR, \fB.stage_used\fR, \fB.stage_mismatches\fR, \fB.stage_unused\fR, \fB.stage_fallbacks\fR
-0.7: the images that a builder wrote to the store before it took the records
-lock of the Backend (\fBstore_put_stage()\fR): written ahead
-(\fBstage_staged\fR), used by the put that followed (\fBstage_used\fR), dropped
-because the put was another (\fBstage_mismatches\fR: the put wrote its own image
-inside the lock), given up with no put (\fBstage_unused\fR), of which because
-the records lock stayed taken for 2 ms (\fBstage_fallbacks\fR: the put then
-writes inside the lock). \fBstage_used\fR is most of \fBstage_staged\fR when the
-writes of the store keep up
+The images that a builder wrote to the store before it took the records lock of
+the Backend (\fBstore_put_stage()\fR): written ahead (\fBstage_staged\fR), used
+by the put that followed (\fBstage_used\fR), dropped because the put was another
+(\fBstage_mismatches\fR: the put wrote its own image inside the lock), given up
+with no put (\fBstage_unused\fR), of which because the records lock stayed taken
+for 2 ms (\fBstage_fallbacks\fR: the put then writes inside the
+lock). \fBstage_used\fR is most of \fBstage_staged\fR when the writes of the
+store keep up
 .TP 8
 \fBstore.ahead.allocs\fR, \fB.alloc_us\fR, \fB.alloc_max_us\fR, \fB.thread_max_us\fR, \fB.errors\fR
-0.7: the allocation of the blocks ahead of the tables (\fBzt\fR, \fBzc\fR,
-\fBnx\fR: \fBposix_fallocate()\fR when what is in use nears the end of what is
-mapped, and for \fBstore_reserve()\fR), so that a growth inside the writer mutex
-is a mapping: how many were made, their total and longest time in microseconds
-(every caller, the one of \fBstore_reserve()\fR too), the longest round of the
-thread of its own (\fB.thread_max_us\fR: what the thread waited for the disk,
-without the reserve), and how many failed (a full disk or an I/O error: nothing
-is done then, the checkpoint that extends the file meets the same error). Since
-0.7 the flusher makes them in a thread of its own: a slow disk (up to 11 s were
-seen on UFS) no longer stops the periodic commit and the journal ring's
-background leader
+The allocation of the blocks ahead of the tables (\fBzt\fR, \fBzc\fR, \fBnx\fR:
+\fBposix_fallocate()\fR when what is in use nears the end of what is mapped, and
+for \fBstore_reserve()\fR), so that a growth inside the writer mutex is a
+mapping: how many were made, their total and longest time in microseconds (every
+caller, the one of \fBstore_reserve()\fR too), the longest round of the thread
+of its own (\fB.thread_max_us\fR: what the thread waited for the disk, without
+the reserve), and how many failed (a full disk or an I/O error: nothing is done
+then, the checkpoint that extends the file meets the same error). The flusher
+makes them in a thread of its own: a slow disk (up to 11 s were seen on UFS) no
+longer stops the periodic commit and the journal ring's background leader
 .TP 8
 \fBstore.ahead.busy_kicks\fR, \fB.unallocated_growths\fR
-0.7: how often the commit thread asked for the blocks ahead while that thread
-was still in its round before (the work lags behind the writers; the commit
-thread went on), and the growths of a table that found its blocks not allocated
-yet (the checkpoint allocates them when it extends the file: a longer checkpoint
-and a later warning about a full disk, never a wrong answer)
+How often the commit thread asked for the blocks ahead while that thread was
+still in its round before (the work lags behind the writers; the commit thread
+went on), and the growths of a table that found its blocks not allocated yet
+(the checkpoint allocates them when it extends the file: a longer checkpoint and
+a later warning about a full disk, never a wrong answer)
 .TP 8
 \fBstore.segment.precreated\fR, \fB.inline_creates\fR, \fB.precreate_ready\fR
-0.7: the file of the next segment (\fBseg.N\fR) is made ahead by a thread of the
+The file of the next segment (\fBseg.N\fR) is made ahead by a thread of the
 flusher once the open segment is half full (the first segment of an empty store
 as soon as the store is open or a first fill begins), outside every lock, so
 that the writer mutex does not wait for the file system to make a 256 MiB
@@ -1283,22 +1281,21 @@ made the first segment, a fill faster than the disk, a failure of the thread:
 the old behaviour), and 1 while a file waits
 .TP 8
 \fBstore.segment.precreate_errors\fR, \fB.precreate_us\fR, \fB.precreate_max_us\fR, \fB.inline_create_max_us\fR
-0.7: files the thread could not make (the writer makes it then and meets the
-error itself), the time the thread took for its files (total and longest, no
-lock held), and the longest file made inside the writer mutex (the part of
+Files the thread could not make (the writer makes it then and meets the error
+itself), the time the thread took for its files (total and longest, no lock
+held), and the longest file made inside the writer mutex (the part of
 \fBstore.lock.writer_hold_max_us\fR that a segment file made)
 .TP 8
 \fBstore.writes.growths_background\fR
 Of \fBgrowths\fR: the index growths that were built outside the writer mutex (a
 growth is made inside it only when the index fills up to one half before the
 build ends). The changes the writers made to the index while it was built are
-made on the new one with no lock too, in rounds (0.7); only the last few
-thousand of them are made inside the mutex, with the record that puts the new
-index in
+made on the new one with no lock too, in rounds; only the last few thousand of
+them are made inside the mutex, with the record that puts the new index in
 .TP 8
 \fBstore.index.waits\fR, \fB.wait_us\fR, \fB.wait_max_us\fR, \fB.wait_giveups\fR
-0.7: the waits of the reconcile thread (the pass of the loader) for the build of
-the next index generation. A build begins at 3/8 of the index; when the index is
+The waits of the reconcile thread (the pass of the loader) for the build of the
+next index generation. A build begins at 3/8 of the index; when the index is
 past 7/16 before it ends, the pass waits between two groups of entries, with no
 lock held, instead of filling the old index to one half, where the growth would
 be made inside the writer mutex (the build dropped, every zone put in again:
@@ -1309,15 +1306,15 @@ WARNING). A first fill that announces its size (the loader's estimate, up to a
 quarter of \fBmemory\-limit\fR) makes its index once and waits for nothing
 .TP 8
 \fBstore.index.delta.active\fR, \fB.frozen\fR, \fB.count\fR
-0.7: 1 while the listing pass of an unlogged first fill puts its new names into
-the index delta instead of \fBix\fR / \fBsx\fR (no index growth and no wait for
-one during the pass; the indexes are built once after it, see
+1 while the listing pass of an unlogged first fill puts its new names into the
+index delta instead of \fBix\fR / \fBsx\fR (no index growth and no wait for one
+during the pass; the indexes are built once after it, see
 \fBstore.index.build.*\fR); the memtables of the delta that wait for their spill
 (more than a few: the disk is behind; the pass then gives the spill up to 200 ms
 between two groups, \fB.waits\fR); deltas begun since the start
 .TP 8
 \fBstore.index.delta.bytes\fR, \fB.peak_bytes\fR, \fB.bloom_bytes\fR
-0.7: the anonymous memory of the delta now and at most since the start: its
+The anonymous memory of the delta now and at most since the start: its
 memtables, the Bloom filter of its runs (\fB.bloom_bytes\fR), the fences of the
 runs. The delta and a build beside it stay within an eighth of
 \fBmemory\-limit\fR (without a limit: within \fBstore.tables.private_max\fR): a
@@ -1327,27 +1324,27 @@ of a build a sixteenth each per index; a small limit makes small memtables and
 more spills. \fBmemory\-limit\fR counts it
 .TP 8
 \fBstore.index.delta.runs\fR, \fB.run_entries\fR, \fB.spills\fR, \fB.spill_us\fR, \fB.merges\fR, \fB.scratch_bytes\fR
-0.7: the runs of the delta (files \fBixr.N\fR beneath the store directory,
-sorted by hash, read through the page cache), their entries, the memtables
-written as runs and their total time, the merges of runs, the bytes the spills
-and merges wrote. The runs are scratch: removed with the delta, and by the next
-start after a crash
+The runs of the delta (files \fBixr.N\fR beneath the store directory, sorted by
+hash, read through the page cache), their entries, the memtables written as runs
+and their total time, the merges of runs, the bytes the spills and merges
+wrote. The runs are scratch: removed with the delta, and by the next start after
+a crash
 .TP 8
 \fBstore.index.delta.name_clashes\fR
-0.7: runs begun under a file name (\fBixr.<n>\fR) that was still there. The
-names are reserved for the whole store until their files are unlinked, so this
-stays 0; a value above 0 is a bug (the old file is unlinked first, so a mapping
-of it is never cut; also logged at WARNING)
+Runs begun under a file name (\fBixr.<n>\fR) that was still there. The names are
+reserved for the whole store until their files are unlinked, so this stays 0; a
+value above 0 is a bug (the old file is unlinked first, so a mapping of it is
+never cut; also logged at WARNING)
 .TP 8
 \fBstore.index.delta.spill_errors\fR, \fB.full\fR, \fB.waits\fR
-0.7: writes of a run that failed (ENOSPC, EIO: the memtable stays in memory and
-keeps answering; tried again a second later); changes refused because every
-memtable was full (\fB\-ENOSPC\fR, the zone is listed again by the next pass);
-waits of the pass for the spill
+Writes of a run that failed (ENOSPC, EIO: the memtable stays in memory and keeps
+answering; tried again a second later); changes refused because every memtable
+was full (\fB\-ENOSPC\fR, the zone is listed again by the next pass); waits of
+the pass for the spill
 .TP 8
 \fBstore.index.build.count\fR, \fB.us\fR, \fB.max_us\fR, \fB.in_lock\fR
-0.7: the builds of \fBix\fR / \fBsx\fR outside the writer mutex (the growth of
-an index, and the one build after the listing pass of a first fill) by the file
+The builds of \fBix\fR / \fBsx\fR outside the writer mutex (the growth of an
+index, and the one build after the listing pass of a first fill) by the file
 builder: the entries of a pass over the zone table go into bucket files by the
 slot they belong to, each bucket is placed in a window (a sixteenth of an eighth
 of \fBmemory\-limit\fR, at most 64 MiB) and the window written into the new
@@ -1358,7 +1355,7 @@ mutex (at 3/4 of it, when the build outside the mutex did not end in time; also
 by the builder; a WARNING each time)
 .TP 8
 \fBstore.index.build.bytes\fR, \fB.peak_bytes\fR, \fB.written_bytes\fR, \fB.buckets\fR, \fB.carries\fR
-0.7: the builder's anonymous memory (its window and the bucket buffers of 64 KiB
+The builder's anonymous memory (its window and the bucket buffers of 64 KiB
 each) now and at most, the bytes it wrote (windows and buckets), the bucket
 files it made (none for an index that fits one window: a small store writes its
 generation files and nothing else), the entries carried into the next window
@@ -1371,42 +1368,40 @@ could be started)
 \fBstore.lock.writer_holds\fR, \fB.writer_holds_slow\fR, \fB.writer_hold_max_us\fR, \fB.writer_hold_max_site\fR
 Holds of the store's writer mutex since the open, those of 1 ms or more, the
 longest one in microseconds, and the function that held it (\fB\-\fR before the
-first hold). No sync of the disk is waited for inside it (0.7); a long hold is
-CPU work of one call (an nx pass, a repair, a growth inside the mutex; the
-memory of a replaced index generation is released after it, 0.7), or a wait of
-the disk that another thread causes: a store into a page of the tables waits
-while a checkpoint writes that page out, and the append of a journal record
-meets the file system's back-pressure (up to 2.7 s were measured in a first fill
-of ten million zones under load; 0.7 no longer appends to a file that a sync
+first hold). No sync of the disk is waited for inside it; a long hold is CPU
+work of one call (an nx pass, a repair, a growth inside the mutex; the memory of
+a replaced index generation is released after it), or a wait of the disk that
+another thread causes: a store into a page of the tables waits while a
+checkpoint writes that page out, and the append of a journal record meets the
+file system's back-pressure (up to 2.7 s were measured in a first fill of ten
+million zones under load; the store no longer appends to a file that a sync
 holds: see \fB.journal.commit_switches\fR and \fBstore.writes.prewrites\fR). A
 hold of a second or more is also logged (at most once a minute) with its
 function
 .TP 8
 \fBstore.lock.site.<function>.slow\fR, \fB.over_10ms\fR, \fB.over_100ms\fR, \fB.slow_us\fR, \fB.max_us\fR
-The holds of the writer mutex of 1 ms or more by the function that took it
-(0.7): how many, how many of 10 ms and of 100 ms or more, their total time and
-the longest. A function appears with its first such hold; at most 24 functions
-are kept (\fB<function>\fR is cut at 24 characters). The distribution says
-whether \fB.writer_hold_max_us\fR was one event or a pattern
+The holds of the writer mutex of 1 ms or more by the function that took it: how
+many, how many of 10 ms and of 100 ms or more, their total time and the
+longest. A function appears with its first such hold; at most 24 functions are
+kept (\fB<function>\fR is cut at 24 characters). The distribution says whether
+\fB.writer_hold_max_us\fR was one event or a pattern
 .TP 8
 \fBstore.lock.records_holds\fR, \fB.records_holds_slow\fR, \fB.records_hold_max_us\fR, \fB.records_wait_max_us\fR, \fB.records_hold_max_site\fR
 The mutex that orders the writers of the records (the reconcile, the commit of a
 body, a lookup's answer): holds since the start, those of 1 ms or more, the
 longest hold and the longest wait for it, in microseconds, and the function of
-the longest hold (\fB\-\fR before the first; 0.7) (the line is there when a
-loader is running)
+the longest hold (the line is there when a loader is running)
 .TP 8
 \fBstore.lock.writer_hold_p50_us\fR, \fB.writer_hold_p99_us\fR, \fB.writer_hold_p999_us\fR, \fB.records_hold_p999_us\fR
-0.7: percentiles of every hold of the writer mutex (and the 99.9th of the
-records mutex) since the start, from a histogram of an eighth of an octave
-(exact to an eighth, at most the longest hold). The target of 0.7 is a p99.9 of
-2 ms
+Percentiles of every hold of the writer mutex (and the 99.9th of the records
+mutex) since the start, from a histogram of an eighth of an octave (exact to an
+eighth, at most the longest hold). The target of 0.7 is a p99.9 of 2 ms
 .TP 8
 \fBstore.recon.settle_errors\fR, \fB.batch_store_errors\fR, \fB.batch_store_last_error\fR
-0.7: the waits for the journal after the records mutex that found it full or
-failed (the store calls had returned), the batch ends whose commit failed (the
-store's cursor stays where it was durable: the next start reads the changes
-again), and the errno of the last one (0: it worked)
+The waits for the journal after the records mutex that found it full or failed
+(the store calls had returned), the batch ends whose commit failed (the store's
+cursor stays where it was durable: the next start reads the changes again), and
+the errno of the last one (0: it worked)
 .TP 8
 \fBstore.recovery.created\fR, \fB.was_clean\fR, \fB.used_older_super\fR, \fB.rebuilt\fR, \fB.journals_read\fR, \fB.records_replayed\fR, \fB.journal_torn\fR, \fB.rebuilt_zones\fR, \fB.dropped_zones\fR, \fB.open_us\fR
 What the last open found and did, and how long it took. \fB.rebuilt_zones\fR is
@@ -1457,13 +1452,13 @@ of 64, for attaches that waited to be registered (a long round no longer holds
 the attaches back)
 .TP 8
 \fBstore.attach.build_ns_per_zone\fR
-0.7: the mean time of the first half of an attach on the store threads (the
-record and image read, the checks, the entry made; not the registration), in
+The mean time of the first half of an attach on the store threads (the record
+and image read, the checks, the entry made; not the registration), in
 nanoseconds, timed for one attach in eight
 .TP 8
 \fBstore.attach.worker.ok\fR, \fB.mean_us\fR, \fB.max_us\fR, \fB.slow_1ms\fR
-0.7: zones that a worker attached itself and answered from (MAP mode, the image
-in the page cache; also in \fBstore.attach.count\fR), the mean time that took in
+Zones that a worker attached itself and answered from (MAP mode, the image in
+the page cache; also in \fBstore.attach.count\fR), the mean time that took in
 microseconds, the longest, and how many took 1 ms or more (the attaches that
 succeeded; one of 1 ms or more is a page that had left memory since the
 residency thread's last look, the worker waiting for the disk, or a worker the
@@ -1482,21 +1477,21 @@ memory already, changed or gone (dropped: the answer the worker gave was the
 version the record had)
 .TP 8
 \fBstore.attach.shed\fR, \fB.newest_first\fR, \fB.queued\fR
-0.7: the attach requests of the workers that the store threads dropped unread
-because nobody waited for them any more (every worker that had a query for the
-zone had left the zone's claim: the queries ended at \fBpark\-timeout\fR, or
-another request did the zone); the requests taken newest first because the store
-threads were behind (the oldest request of a ring was over 300 ms old, the same
-budget as the admission of cold names below: the queries that came last have the
-most time left; one take in eight is still the oldest); the slots of the
-workers' attach rings in use now (waiting requests and the slots of requests
-taken out of order). A request that a query still waits for is never dropped. A
-\fB.shed\fR that rises with \fBstore.cold.timeout\fR means more first touches of
-stored zones are asked for than the store threads attach (\fBstore\-threads\fR,
-a larger \fBmemory\-limit\fR).
+The attach requests of the workers that the store threads dropped unread because
+nobody waited for them any more (every worker that had a query for the zone had
+left the zone's claim: the queries ended at \fBpark\-timeout\fR, or another
+request did the zone); the requests taken newest first because the store threads
+were behind (the oldest request of a ring was over 300 ms old, the same budget
+as the admission of cold names below: the queries that came last have the most
+time left; one take in eight is still the oldest); the slots of the workers'
+attach rings in use now (waiting requests and the slots of requests taken out of
+order). A request that a query still waits for is never dropped. A \fB.shed\fR
+that rises with \fBstore.cold.timeout\fR means more first touches of stored
+zones are asked for than the store threads attach (\fBstore\-threads\fR, a
+larger \fBmemory\-limit\fR).
 .TP 8
 \fBstore.attach.fg_waiting\fR, \fB.bg_requests\fR, \fB.fg_drift\fR
-0.7: attach requests that a query waits for, queued now and not taken by a store
+Attach requests that a query waits for, queued now and not taken by a store
 thread yet (what holds the fill and slows a bulk checkpoint:
 \fBstore.ingest.fgp.att\fR; a request whose query left at \fBpark\-timeout\fR is
 counted until a store thread takes it); the background attach requests made (the
@@ -1505,27 +1500,27 @@ which hold nothing); times that count stayed above 0 for 10 s with no request
 pending, which is a bug (a WARNING says so once; it should always be 0)
 .TP 8
 \fBstore.cold_page.mincore\fR, \fB.cached\fR, \fB.not_resident\fR
-0.7: the workers' first lookup of a query reads no slot of the store's name
-index whose page is not known to be in memory: the \fBmincore(2)\fR calls of the
+The workers' first lookup of a query reads no slot of the store's name index
+whose page is not known to be in memory: the \fBmincore(2)\fR calls of the
 residency thread and of the seeds (a worker never calls it), the slots a worker
 read because the residency bitmap of the index called their page resident (one
 bit a page, no system call), the lookups that met a page not known resident
 (each ends a lookup: the name is handed to a store thread)
 .TP 8
 \fBstore.cold_page.res_ix_swept\fR, \fB.res_ix_found\fR, \fB.res_ix_gone\fR, \fB.res_ix_seeded\fR, \fB.res_ix_recorded\fR, \fB.res_ix_seeds\fR, \fB.res_ix_seed_us_last\fR, \fB.res_ix_seed_us_max\fR
-0.7: the residency bitmap of the name index (one bit a 4 KiB page; a 100M-zone
-index about 64 KB): the pages the residency thread's sweep looked at (at most
-65,536 a second, a pass at most once a second), the bits it set, the bits it
-cleared (a page that had left memory while the bitmap called it resident: a
-worker may have waited for the disk on it once), the bits set by the seed when
-an index generation is published or the store opened (the warm-up after a
-restart), the bits the store threads set for the slots they read; the seeds
-made, and the time of the last one and of the longest (microseconds: one
-\fBmincore(2)\fR pass over the whole index, made by the thread that publishes it
-or opens the store, never a worker)
+The residency bitmap of the name index (one bit a 4 KiB page; a 100M-zone index
+about 64 KB): the pages the residency thread's sweep looked at (at most 65,536 a
+second, a pass at most once a second), the bits it set, the bits it cleared (a
+page that had left memory while the bitmap called it resident: a worker may have
+waited for the disk on it once), the bits set by the seed when an index
+generation is published or the store opened (the warm-up after a restart), the
+bits the store threads set for the slots they read; the seeds made, and the time
+of the last one and of the longest (microseconds: one \fBmincore(2)\fR pass over
+the whole index, made by the thread that publishes it or opens the store, never
+a worker)
 .TP 8
 \fBstore.cold_page.res_hit\fR, \fB.res_stale\fR, \fB.res_miss\fR, \fB.res_asked\fR, \fB.res_dropped\fR, \fB.res_refreshed\fR, \fB.res_gone\fR, \fB.res_recorded\fR, \fB.res_swept\fR, \fB.res_found\fR, \fB.res_entries\fR, \fB.res_cpu_us\fR, \fB.res_pressed_s\fR, \fB.res_ask_looks\fR, \fB.res_ask_skipped\fR, \fB.res_trusted_set\fR, \fB.res_trusted_gone\fR, \fB.res_mincore_retry\fR, \fB.res_mincore_capped\fR
-0.7: the residency bitmaps of the segments (one bit a 4 KiB page of the stored
+The residency bitmaps of the segments (one bit a 4 KiB page of the stored
 images, and for each chunk of 64 pages the time the residency thread last looked
 at it) that the worker's attach reads instead of calling \fBmincore(2)\fR: looks
 at a page whose bit was set and whose chunk was looked at within 2 s; set, but
@@ -1570,9 +1565,9 @@ in a chunk looked at within the last second is not asked about (the store
 thread's read sets it)
 .TP 8
 \fBstore.cold_page.mincore_max_us\fR, \fB.mincore_slow_1ms\fR, \fB.mincore_slow_100ms\fR
-0.7: the residency thread's \fBmincore(2)\fR calls: the longest (microseconds,
-since the start), and how many took 1 ms or more and 100 ms or more (a
-page-table lock held long under memory pressure; the workers do not wait for it)
+The residency thread's \fBmincore(2)\fR calls: the longest (microseconds, since
+the start), and how many took 1 ms or more and 100 ms or more (a page-table lock
+held long under memory pressure; the workers do not wait for it)
 .TP 8
 \fBstore.cold_page.handed_off\fR, \fB.stale\fR, \fB.walks\fR, \fB.walks_found\fR, \fB.shed_admit\fR, \fB.dead\fR, \fB.rejoin\fR
 The names handed to the store threads (one per name and worker; the queries that
@@ -1590,9 +1585,9 @@ worker that would have waited for the disk goes on with the next query; the
 query is answered when the walk is over
 .TP 8
 \fBstore.lookup.available\fR, \fB.ready\fR
-0.7, the lookups of the first start (a query for a name that no stored zone
-covers while a view's first pass has not listed every zone): 1 when the figures
-below are there; 1 when the loader answers lookups
+the lookups of the first start (a query for a name that no stored zone covers
+while a view's first pass has not listed every zone): 1 when the figures below
+are there; 1 when the loader answers lookups
 .TP 8
 \fBstore.lookup.asked\fR, \fB.found\fR, \fB.none\fR, \fB.failed\fR
 Requests of the workers that the ingest thread took; how they ended: a zone was
@@ -1621,24 +1616,22 @@ name was known when it was to go; dropped because the queue was full; dropped
 because they waited \fBpark\-timeout\fR
 .TP 8
 \fBstore.lookup.drop.room\fR, \fB.drop.timeout\fR, \fB.drop.queue\fR, \fB.drop.failed\fR
-0.7: queries that were dropped (nothing is answered, like a query that
+Queries that were dropped (nothing is answered, like a query that
 \fBrate\-limit\fR drops; a TCP connection stays open and its next message is
 read) because the lookup found no room in the worker's park table, its
 \fBpark\-timeout\fR was up before the lookup was answered, or the ingest thread
 dropped the lookup (its queue was full, or it waited there until its time was
 up); and queries not answered because their lookup failed (the database or the
-loader: 0.7 first-fill latency, before SERVFAIL + EDE 14; this was
-\fBstore.lookup.servfail\fR)
+loader: the, before SERVFAIL + EDE 14; this was \fBstore.lookup.servfail\fR)
 .TP 8
 \fBstore.lookup.remembered\fR, \fB.reask_suppressed\fR, \fB.remember_releases\fR
-0.7: names whose lookup the ingest thread shed (its queue was full, they waited
-there until \fBpark\-timeout\fR, or the loader said it was busy) and put in the
-table of the shed names; queries for such a name that their worker dropped at
-once, with no request, because the request would be shed again (also a drop,
-like \fB.drop.*\fR); times the names were forgotten before their time because
-the ingest thread had caught up (its queue was empty and a place free; at most
-eight times in a \fBpark\-timeout\fR). A name is remembered for
-\fBpark\-timeout\fR
+Names whose lookup the ingest thread shed (its queue was full, they waited there
+until \fBpark\-timeout\fR, or the loader said it was busy) and put in the table
+of the shed names; queries for such a name that their worker dropped at once,
+with no request, because the request would be shed again (also a drop, like
+\fB.drop.*\fR); times the names were forgotten before their time because the
+ingest thread had caught up (its queue was empty and a place free; at most eight
+times in a \fBpark\-timeout\fR). A name is remembered for \fBpark\-timeout\fR
 .TP 8
 \fBstore.lookup.drain.passes\fR, \fB.drain.cut\fR, \fB.drain.pass_max\fR, \fB.drain.pass_max_us\fR
 The passes of the ingest thread over the workers' rings and queues that handled
@@ -1652,16 +1645,16 @@ means the thread does not keep up
 The same for a query that waits for a zone that is out of memory: the park table
 was full (\fBpark\-max\fR), its \fBpark\-timeout\fR was up before the zone was
 there, the wait queue of the ingest thread was full, the read of the zone failed
-or the query could not wait (0.7 first-fill latency: never SERVFAIL while the
-data is being loaded; zone transfers and UPDATE still get SERVFAIL + EDE 14)
+or the query could not wait (never SERVFAIL while the data is being loaded; zone
+transfers and UPDATE still get SERVFAIL + EDE 14)
 .TP 8
 \fBstore.ingest.journal_wait_slices\fR
-0.7: slices of 5 ms in which the ingest thread waited for the store's journal
-(at 4 times its limit: the disk is behind the writes) and made the requests of
-queries meanwhile
+Slices of 5 ms in which the ingest thread waited for the store's journal (at 4
+times its limit: the disk is behind the writes) and made the requests of queries
+meanwhile
 .TP 8
 \fBstore.ingest.fill_throttled\fR, \fBstore.ingest.fill_stalled_windows\fR, \fBstore.ingest.fill_failed_windows\fR
-0.7: times the fill's limit of bodies in flight went below its maximum: while P
+Times the fill's limit of bodies in flight went below its maximum: while P
 requests of queries wait (for the ingest thread or for an attach) it is the
 maximum times 4 / (4 + P), not below its old share (a quarter of
 \fBfetch\-concurrency\fR, 1 to 32 bodies in flight: 4 with the defaults), and it
@@ -1676,7 +1669,7 @@ is the loader being behind, as under a flood of queries, and leaves the window a
 stall of the queries
 .TP 8
 \fBstore.ingest.fill_throttled_ms\fR, \fBstore.ingest.fill_throttled_ck_ms\fR, \fBstore.ingest.fill_limit\fR
-0.7: the time (ms) the fill's limit of bodies in flight was below its maximum
+The time (ms) the fill's limit of bodies in flight was below its maximum
 (\fBloader\-threads\fR - 1 times 128, 256 to 1024), for any reason (queries or
 lookups waited, the store threads were behind on the attach rings, a checkpoint
 ran while an attach waited); the part of it in which a checkpoint of the store
@@ -1686,9 +1679,9 @@ while the fill does not ask for its limit (it waits 5 s to retry failed reads,
 waits for the store's journal, or has no loader) nothing is counted
 .TP 8
 \fBstore.ingest.fgp.wait\fR, \fBstore.ingest.fgp.fly\fR, \fBstore.ingest.fgp.att\fR, \fBstore.ingest.fgp.behind\fR
-0.7: the foreground pressure the ingest thread read when it last set the fill's
-limit (gauges): requests of queries and lookups it holds, fetches in flight at
-the loader that are not the fill's, attach requests a query waits for
+The foreground pressure the ingest thread read when it last set the fill's limit
+(gauges): requests of queries and lookups it holds, fetches in flight at the
+loader that are not the fill's, attach requests a query waits for
 (\fBstore.attach.fg_waiting\fR: the engine's background attaches are not
 counted), and 1 while the store threads are behind on an attach ring. The fill's
 limit is its maximum times 4 / (4 + \fBwait\fR + \fBatt\fR), at least its old
@@ -1696,23 +1689,23 @@ share, and that share while \fBbehind\fR is 1 or a checkpoint runs while
 \fBatt\fR is not 0
 .TP 8
 \fBstore.ingest.fetch_timeouts\fR
-0.7: fetches the loader did not answer within the time the ingest thread waits
-(30 s; 120 s while it answers others; a body is waited for longer, and counted
-again if it is given up after 20 minutes); counted apart from reads that failed,
-in the window's line of the queries not answered too ("the loader did not answer
-N requests in time")
+Fetches the loader did not answer within the time the ingest thread waits (30 s;
+120 s while it answers others; a body is waited for longer, and counted again if
+it is given up after 20 minutes); counted apart from reads that failed, in the
+window's line of the queries not answered too ("the loader did not answer N
+requests in time")
 .TP 8
 \fBstore.checkpoint.slow_bytes\fR, \fBstore.checkpoint.slow_paced_us\fR
-0.7: table bytes bulk checkpoints wrote at 32 MiB/s because attaches of queries
+Table bytes bulk checkpoints wrote at 32 MiB/s because attaches of queries
 waited, and the time they gave way at that rate
 .TP 8
 \fBstore.bulk.presyncs\fR, \fBstore.bulk.presync_max_us\fR
-0.7: early syncs of the segments of an unlogged first fill, one each time 128
-MiB more were written (no commit syncs them in such a fill), so that a bulk
+Early syncs of the segments of an unlogged first fill, one each time 128 MiB
+more were written (no commit syncs them in such a fill), so that a bulk
 checkpoint's own sync finds little; and the longest
 .TP 8
 \fBstore.fetch.query.rtt.p50_us\fR, \fB.p99_us\fR, \fB.max_us\fR
-0.7: the fetches of queries from the database, from the request to the install
+The fetches of queries from the database, from the request to the install
 .TP 8
 \fBstore.lookup.rtt.p50_us\fR, \fB.p99_us\fR, \fB.max_us\fR, \fB.rtt.hist.*\fR
 The time from the request to the answer (without the body), as the attach times:
@@ -1720,7 +1713,7 @@ the upper bound of the bucket that holds the percentile, the longest, the
 buckets (<= 1 us, <= 2 us, ... in the JSON and \fB\-k\fR forms)
 .TP 8
 \fBstore.hot.state\fR, \fB.listed\fR, \fB.attached\fR, \fB.skipped\fR, \fB.written_at_stop\fR, \fB.threads\fR, \fB.attached_per_s\fR
-0.7: the hot list of the store: \fBnone\fR, \fBattaching\fR, \fBdone\fR,
+The hot list of the store: \fBnone\fR, \fBattaching\fR, \fBdone\fR,
 \fBhigh\-mark\fR (stopped at the high mark of \fBmemory\-limit\fR) or \fBoff\fR
 (\fBstore\-hot\-list no;\fR); the ids read at the start; the zones it attached
 and the ones it skipped (in memory already, not stored, or that could not be
@@ -1765,11 +1758,11 @@ Free bytes that only the cleaner may use (images are refused below that: half a
 segment, 256 KiB to 128 MiB); what the store occupies
 .TP 8
 \fBstore.space.estimate_bytes\fR, \fB.reprobe_in_lock\fR
-0.7: the free space the store reckons with between two readings (the last
-reading less every byte written or reserved since, the journal ring's unwritten
-bytes included), and the readings made inside the store's writer lock to confirm
-a refusal (only when the estimate says the call does not fit, i.e. the file
-system is nearly full, and at most every 100 ms)
+The free space the store reckons with between two readings (the last reading
+less every byte written or reserved since, the journal ring's unwritten bytes
+included), and the readings made inside the store's writer lock to confirm a
+refusal (only when the estimate says the call does not fit, i.e. the file system
+is nearly full, and at most every 100 ms)
 .TP 8
 \fBstore.space.growth_bytes_per_hour\fR, \fB.full_in_hours\fR
 The growth over the last hour (0 until five minutes of history exist, or when
@@ -1842,8 +1835,8 @@ Attaches that failed; \fBstore.attach.fail.checksum\fR, \fB.record\fR,
 .TP 8
 \fBstore.attach.p50_us\fR, \fB.p90_us\fR, \fB.p99_us\fR, \fB.p999_us\fR, \fB.max_us\fR
 Time of an attach: the percentiles from a finer histogram than the buckets below
-(0.7: one bucket per microsecond up to 7 us, then eight per power of two), exact
-to an eighth (\fB.p999_us\fR is the 99.9th percentile, 0.7)
+(one bucket per microsecond up to 7 us, then eight per power of two), exact to
+an eighth (\fB.p999_us\fR is the 99.9th percentile, 0.7)
 .TP 8
 \fBstore.attach.hist.le_<2^i>us\fR, \fB.hist.more\fR
 The histogram: attaches that took at most 1, 2, 4, ... 8388608 microseconds
@@ -1897,14 +1890,13 @@ syslog about \fBmemory\-limit\fR
 \fBstore.tables.private_max\fR)
 .TP 8
 \fBstore.memory.store_pages_bytes\fR, \fB.ram_bytes\fR, \fB.ram_need_bytes\fR, \fB.ram_need_all_bytes\fR, \fB.ram_fit_zones\fR, \fB.ram_short\fR
-0.7.x (audit L18), \fBmap\fR mode with the RAM known (0 otherwise): the store's
-pages that queries for every zone read (the tables and every image with its
-record header), the RAM (\fBhw.physmem\fR), what queries for every zone need
-(the system, the loader, the Backend's heap at the limit and those pages) and
-the same with every zone in memory, the zones whose pages the RAM holds when the
-queries are spread over the store (about a page each), and 1 when the need is
-above the RAM (the server then says so at WARNING; see "The RAM for the store's
-pages" in \fBkaridns(8)\fR)
+\fBmap\fR mode with the RAM known (0 otherwise): the store's pages that queries
+for every zone read (the tables and every image with its record header), the RAM
+(\fBhw.physmem\fR), what queries for every zone need (the system, the loader,
+the Backend's heap at the limit and those pages) and the same with every zone in
+memory, the zones whose pages the RAM holds when the queries are spread over the
+store (about a page each), and 1 when the need is above the RAM (the server then
+says so at WARNING; see "The RAM for the store's pages" in \fBkaridns(8)\fR)
 .TP 8
 \fBstore.recon.available\fR
 1 when the figures below are there (the Backend has a loader that speaks the
@@ -1953,13 +1945,12 @@ version kept serving across the start (\fBkaridns(8)\fR, "The signer's zones",
 "Across a restart")
 .TP 8
 \fBstore.recon.thread\fR, \fB.busy_pct\fR, \fB.entries_per_s\fR, \fB.queued\fR, \fB.apply_ns_per_entry\fR
-0.7, the reconcile thread (the pages of a manifest pass are decoded and recorded
-on a thread of their own, not on the one that answers the fetches and the
-lookups): 1 when it runs; the share of the last second it was busy, the entries
-it applied a second in that second, the pages that wait for it now (a ring of 8;
-the thread that reads the stream stops reading when it is full), the wall time
-of the apply of an entry (records in groups of up to 32) in the last second that
-had entries
+the reconcile thread (the pages of a manifest pass are decoded and recorded on a
+thread of their own, not on the one that answers the fetches and the lookups): 1
+when it runs; the share of the last second it was busy, the entries it applied a
+second in that second, the pages that wait for it now (a ring of 8; the thread
+that reads the stream stops reading when it is full), the wall time of the apply
+of an entry (records in groups of up to 32) in the last second that had entries
 .TP 8
 \fBstore.recon.thread_entries\fR, \fB.thread_pages\fR, \fB.ring_full_stops\fR
 Since the start: entries and pages the thread applied; how often the thread that
@@ -1981,8 +1972,8 @@ microseconds. The loop has the bodies of the fill as well (they are built on
 that thread with \fBingest\-threads 1\fR) and the commit at the end of a batch
 .TP 8
 \fBstore.fill.images\fR, \fB.image_bytes\fR, \fB.validate_ns\fR, \fB.validate_ns_per_image\fR
-0.7: zone images the Backend took from the loader since the start (a first fill,
-a reload, a fetch), their size in bytes, the time spent in
+Zone images the Backend took from the loader since the start (a first fill, a
+reload, a fetch), their size in bytes, the time spent in
 \fBzone_image_validate_ex()\fR (the check that every image passes before it is
 stored or served) in nanoseconds in all and per image
 .TP 8
@@ -2001,13 +1992,13 @@ the zone count when the fill is complete), or \fB.store_only\fR +
 \fB.resident\fR against the number of zones, never \fB.resident\fR alone
 .TP 8
 \fBxfr.view\fR, \fBxfr.records\fR, \fBxfr.image_bytes\fR, \fBxfr.puts\fR, \fBxfr.puts_uptodate\fR, \fBxfr.put_nospc\fR, \fBxfr.put_errors\fR, \fBxfr.state_writes\fR, \fBxfr.state_stale\fR, \fBxfr.state_skipped\fR, \fBxfr.orphans_deleted\fR, \fBxfr.unstorable\fR, \fBxfr.restored\fR, \fBxfr.restored_expired\fR, \fBxfr.file_won\fR, \fBxfr.restore_bad\fR, \fBxfr.restore_identity\fR, \fBxfr.restore_pending\fR, \fBxfr.restore_ms\fR, \fBxfr.restore_timeouts\fR, \fBxfr.gc_deleted\fR, \fBxfr.stale_capped\fR
-0.7, the \fBsecondaries:\fR part of the text form: the copies of the secondary
-zones in the store's view \fB_karidns\-xfr\fR (none: \fBxfr.view = none\fR) and
-what the writes after a refresh, the restore at the start and the GC did since
-the start; karidns(8) "Secondary zones: the copies in the zone store"
+the \fBsecondaries:\fR part of the text form: the copies of the secondary zones
+in the store's view \fB_karidns\-xfr\fR (none: \fBxfr.view = none\fR) and what
+the writes after a refresh, the restore at the start and the GC did since the
+start; karidns(8) "Secondary zones: the copies in the zone store"
 .TP 8
 \fBxfr.rx_texts\fR, \fBxfr.rx_bytes\fR, \fBxfr.rx_capped\fR, \fBxfr.rx_restored\fR, \fBxfr.rx_lost\fR
-0.7: the settings that primaries sent (Extended AXFR version 3) kept in
+The settings that primaries sent (Extended AXFR version 3) kept in
 \fBsettings.dat\fR: the texts there and the octets of their records (at most
 131,072 texts and 16 MiB), the new texts not kept because that cap was reached,
 the restores that put a zone's received settings in force again, and the
@@ -2015,8 +2006,8 @@ restores that found them not kept (the zone asks for the whole zone at its first
 refresh)
 .TP 8
 \fBsecondary.expired_zones\fR, \fB.expired_stale\fR, \fB.expired_servfail\fR, \fB.stale_answers\fR, \fB.expire_events\fR
-0.7: the secondaries past their expire deadline (the control thread's last walk
-of the secondaries), of them those answered from stale data (serve-stale, EDE 3)
+The secondaries past their expire deadline (the control thread's last walk of
+the secondaries), of them those answered from stale data (serve-stale, EDE 3)
 and those answered SERVFAIL (EDE 24); the answers given from stale data, and the
 \fBexpired\fR events since the start
 .TP 8
@@ -2042,19 +2033,19 @@ zone), digest of the zone content (hex)
 1 when the zone is attached now (where the server can tell)
 .TP 8
 \fBstore.zone.elem\fR, \fB.resident\fR, \fB.staged\fR, \fB.elem_state\fR
-0.7, for a zone that does not answer: the attach table has an element for the
-zone, the element has its data, a worker's attach of it is in the staging table
-and not registered yet, the element's state (\fBresident\fR, \fBloading\fR,
+for a zone that does not answer: the attach table has an element for the zone,
+the element has its data, a worker's attach of it is in the staging table and
+not registered yet, the element's state (\fBresident\fR, \fBloading\fR,
 \fBerror\fR, \fBabsent\fR; \fBreplaced\fR: the zone became a secondary or a
 catalog zone and the old data waits for the queries that were under way;
 \fBnone\fR without an element). Read only
 .TP 8
 \fBstore.zone.att_claim\fR, \fB.att_claim_req\fR, \fB.att_claim_workers\fR, \fB.fetch_claim\fR
-0.7: a claim for the attach of the zone is held (the workers that waited for a
-store thread joined it), its request is in a ring, the workers that wait (a bit
-set: bit n is worker n, bit 15 every worker from 15 up), and the claim for the
-fetch of the zone from the database is held. A claim that stays held while
-nothing is attached or fetched is a request that was lost
+A claim for the attach of the zone is held (the workers that waited for a store
+thread joined it), its request is in a ring, the workers that wait (a bit set:
+bit n is worker n, bit 15 every worker from 15 up), and the claim for the fetch
+of the zone from the database is held. A claim that stays held while nothing is
+attached or fetched is a request that was lost
 .PP
 A bad argument, a zone that is not in the store (\fBERROR zone not found\fR), a
 name in several views without a view, or \fBzone\fR without a store are answered
@@ -2062,12 +2053,12 @@ name in several views without a view, or \fBzone\fR without a store are answered
 .RE
 .TP 8
 \fBstore compact\fR, \fBstore checkpoint\fR, \fBstore scrub start\fR, \fBstore scrub stop\fR
-Change the store (0.7); they are not read commands, so they need the main
-control key (a restricted key, read-only or with \fBallow\-commands\fR, does not
-have them). \fBstore compact\fR asks the cleaner to run without its rate limit
-until no segment is dead enough (it returns at once; \fBstore.compact.*\fR shows
-the progress), then the server writes a checkpoint and removes the segments that
-are empty. The cleaner runs by itself, at 16 MiB a second at most, whenever a
+Change the store; they are not read commands, so they need the main control key
+(a restricted key, read-only or with \fBallow\-commands\fR, does not have
+them). \fBstore compact\fR asks the cleaner to run without its rate limit until
+no segment is dead enough (it returns at once; \fBstore.compact.*\fR shows the
+progress), then the server writes a checkpoint and removes the segments that are
+empty. The cleaner runs by itself, at 16 MiB a second at most, whenever a
 segment is half dead; this is for after a mass change, or before a
 measurement. \fBstore checkpoint\fR writes a checkpoint now (the journal is cut,
 what was written is durable) and answers when it is done. \fBstore scrub
@@ -2087,22 +2078,22 @@ karictl store scrub start
 .RE
 .TP 8
 \fBtrace [level]\fR
-Change the debug level in force of the server (0.7; \fBrndc trace\fR): without
-an argument one more (at most 99), with one that level, a number from 0 to
-99. The reply is \fBOK debug level is now N\fR; a level that is not a number
-from 0 to 99 is answered \fBERROR trace: the debug level must be a number from 0
-to 99\fR, a second argument \fBERROR trace takes one argument at most: ...\fR
-(exit status 3, the level is not changed). The server logs each change as
-\fB[Control] debug level is now N\fR (category \fBgeneral\fR, notice). The
-channels with \fBseverity dynamic\fR write the messages up to the level, and the
-built-in \fBdefault_debug\fR (the file \fBkaridns.run\fR in \fBoptions {
-directory }\fR) writes everything up to it while it is above 0; see karidns(8),
+Change the debug level in force of the server (\fBrndc trace\fR): without an
+argument one more (at most 99), with one that level, a number from 0 to 99. The
+reply is \fBOK debug level is now N\fR; a level that is not a number from 0 to
+99 is answered \fBERROR trace: the debug level must be a number from 0 to 99\fR,
+a second argument \fBERROR trace takes one argument at most: ...\fR (exit status
+3, the level is not changed). The server logs each change as \fB[Control] debug
+level is now N\fR (category \fBgeneral\fR, notice). The channels with
+\fBseverity dynamic\fR write the messages up to the level, and the built-in
+\fBdefault_debug\fR (the file \fBkaridns.run\fR in \fBoptions { directory }\fR)
+writes everything up to it while it is above 0; see karidns(8),
 \fBlogging\fR. The level is not kept across a restart (\fBkaridns \-d\fR sets it
-at the start). Every process of the server follows (0.7): the sandboxed process,
-which has the control channel, hands the level to the supervisor (with the
-supervisors of the plugins and of \fBkaridns\-dbloader\fR), the UDP routers, the
-connect broker and the loader, and a loader that is started again later comes up
-with the level in force.
+at the start). Every process of the server follows: the sandboxed process, which
+has the control channel, hands the level to the supervisor (with the supervisors
+of the plugins and of \fBkaridns\-dbloader\fR), the UDP routers, the connect
+broker and the loader, and a loader that is started again later comes up with
+the level in force.
 .RS 8
 .PP
 .RS 2

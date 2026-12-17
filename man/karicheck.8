@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-12-16" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-17" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -63,19 +63,19 @@ for \fB<domain>\fR without a configuration file. The third argument is treated
 as a configuration file if it contains \fB.conf\fR, and as a zone file
 otherwise. A relative path is resolved against the current directory; the server
 resolves relative zone paths (also with \fB../\fR) against the directory it was
-started from. Run as root (0.7, tools review T4-L4), \fBkaricheck\fR reads the
-file (or standard input) as root and then drops to the user \fBnobody\fR, or to
-the user \fB\-u\fR names, before it parses it: an \fB$INCLUDE\fR is opened with
-that user's rights (one only root may read is an error) and a fault in a parser
-has no root to give away. \fB\-u root\fR keeps root. If the user does not exist
-the run stops (\fBio.privilege\-drop\fR, or a usage error for
-\fB\-u\fR). \fBconf\fR, \fBzones\fR, \fBzone <domain> [config]\fR and \fBdb\fR
-keep root unless \fB\-u\fR names a user: they read what \fBkaridns\fR itself
-reads as root when it starts, before its own drop (the configuration, its
-includes, the TSIG key files and the zone files, often mode 0600 and root's),
-and the parsers open those files while they parse, so there is no set of files
-to open first; with \fB\-u\fR they run as that user from the start (\fBdb\fR
-then checks with that user's rights instead of dropping to \fBloader\-user\fR).
+started from. Run as root, \fBkaricheck\fR reads the file (or standard input) as
+root and then drops to the user \fBnobody\fR, or to the user \fB\-u\fR names,
+before it parses it: an \fB$INCLUDE\fR is opened with that user's rights (one
+only root may read is an error) and a fault in a parser has no root to give
+away. \fB\-u root\fR keeps root. If the user does not exist the run stops
+(\fBio.privilege\-drop\fR, or a usage error for \fB\-u\fR). \fBconf\fR,
+\fBzones\fR, \fBzone <domain> [config]\fR and \fBdb\fR keep root unless
+\fB\-u\fR names a user: they read what \fBkaridns\fR itself reads as root when
+it starts, before its own drop (the configuration, its includes, the TSIG key
+files and the zone files, often mode 0600 and root's), and the parsers open
+those files while they parse, so there is no set of files to open first; with
+\fB\-u\fR they run as that user from the start (\fBdb\fR then checks with that
+user's rights instead of dropping to \fBloader\-user\fR).
 .TP 8
 \fBzone <domain> \-\fR
 The zone text is read from standard input (BIND format, at most 64 MiB; a bigger
@@ -315,9 +315,9 @@ only. \fBin\-view\fR is checked as BIND does (\fBlib/isccfg/check.c\fR): the
 zone must exist in a view that is defined earlier -- as a \fBzone { }\fR of it,
 or, when that view takes zones from the database or has a catalog zone, as a
 name that is looked for in the database or the catalog at run time and so cannot
-be checked here (D1a, in-view phase 2) (\fB'in\-view' zone 'x.test.' does not
-exist in view 'v1', or view 'v1' is not yet defined\fR; a type that cannot be
-shared in KariDNS gives its own message), only \fBin\-view\fR, \fBforward\fR and
+be checked here (in-view phase 2) (\fB'in\-view' zone 'x.test.' does not exist
+in view 'v1', or view 'v1' is not yet defined\fR; a type that cannot be shared
+in KariDNS gives its own message), only \fBin\-view\fR, \fBforward\fR and
 \fBforwarders\fR may be written with it (\fBzone 'x.test.': 'in\-view' used with
 incompatible zone options\fR; \fBallow\-query\fR, \fBallow\-query\-on\fR,
 \fBallow\-transfer\fR, \fBallow\-update\fR and \fBallow\-notify\fR are accepted
@@ -375,10 +375,8 @@ bytes (then no status row can be written); a \fBserver\-id\fR together with an
 \fBalias\-resolver\fR (in \fBoptions { database { } }\fR or in \fBoptions\fR)
 gives a warning that ALIAS answers can differ between the servers that share the
 database, because each server's resolver and the moment of its lookup decide
-them (milestone B11b; the SOA serials and the zone transfers are the same; a
-resolver named only in a zone's profile text is not seen; LUA records are never
-run, so they need no warning); \fBacl\-ceiling\fR entries are valid and its keys
-are defined. \fBacl\-ceiling\-match\fR must be \fBany\fR or \fBall\fR; \fBall\fR
+them; \fBacl\-ceiling\fR entries are valid and its keys are
+defined. \fBacl\-ceiling\-match\fR must be \fBany\fR or \fBall\fR; \fBall\fR
 gives a warning when the ceiling lists only addresses or only keys (that kind
 alone decides then). A database block \fBwithout \fBacl\-ceiling\fB\fR gives a
 warning: the ACLs a database zone carries (transfers, dynamic updates) refuse
@@ -413,16 +411,15 @@ same as \fBkaridns\fR' (standalone mode used to accept any absolute path).
 .IP \(bu 2
 TTLs: a \fB$TTL\fR, record TTL or \fB$GENERATE\fR TTL that is not digits with
 optional \fBs\fR/\fBm\fR/\fBh\fR/\fBd\fR/\fBw\fR units, or above 2147483647, is
-an error at its position (it used to become 3600); so are malformed SOA refresh,
-retry, expire and minimum fields and a SOA serial that is not a plain number
-0-4294967295 (BIND 9.20 \fBfromtext_soa()\fR; the same in the \fBZ\fR line of a
-tinydns file); a number after a unit (\fB1h30\fR) is not a TTL. A zone in which
-some record has no TTL at all (no \fB$TTL\fR, no earlier TTL, no SOA to take the
-minimum from) gives a warning that names the file and line of the first such
-record (\fBzone.db:12: no TTL specified for 'www.example.test.' ...\fR, the path
-of the \fB$INCLUDE\fR file when it is in one) and how many records there are:
-BIND rejects it ("no TTL specified"), \fBkaridns\fR serves those records with
-3600.
+an error at its position; so are malformed SOA refresh, retry, expire and
+minimum fields and a SOA serial that is not a plain number 0-4294967295 (BIND
+9.20 \fBfromtext_soa()\fR; the same in the \fBZ\fR line of a tinydns file); a
+number after a unit (\fB1h30\fR) is not a TTL. A zone in which some record has
+no TTL at all (no \fB$TTL\fR, no earlier TTL, no SOA to take the minimum from)
+gives a warning that names the file and line of the first such record
+(\fBzone.db:12: no TTL specified for 'www.example.test.' ...\fR, the path of the
+\fB$INCLUDE\fR file when it is in one) and how many records there are: BIND
+rejects it ("no TTL specified"), \fBkaridns\fR serves those records with 3600.
 .IP \(bu 2
 Classes: a zone has the class of its first record; a record of another class is
 an error at its line (\fBclass 'CH' != zone class 'IN'\fR, as BIND
@@ -503,9 +500,9 @@ client that sees both gets an RRset with differing TTLs; the TTLs are kept)
 .IP \(bu 2
 SOA MNAME pointing to a CNAME (warning)
 .IP \(bu 2
-SOA timers (0.7, warnings): a retry interval longer than the refresh interval
-(RFC 1912 \[u00A7]2.2: retry is a fraction of refresh), an expire time shorter
-than refresh + retry (a secondary that misses one refresh would expire the zone
+SOA timers (warnings): a retry interval longer than the refresh interval (RFC
+1912 \[u00A7]2.2: retry is a fraction of refresh), an expire time shorter than
+refresh + retry (a secondary that misses one refresh would expire the zone
 before it retries) or not greater than the minimum (RFC 1912 \[u00A7]2.2: expire
 "must be greater than the minimum and retry intervals"), and a TTL of negative
 answers, min(SOA TTL, minimum) (RFC 2308 \[u00A7]5), above 7 days (BIND
@@ -568,9 +565,9 @@ warnings
 A/AAAA addresses; SRV, NAPTR, CAA (RFC 8659 tags and flags), SSHFP, HIP, WKS,
 GPOS, X25, ISDN, EUI48/EUI64, CSYNC, DSYNC and SVCB/HTTPS target fields
 .IP \(bu 2
-The structure of the RDATA (0.7, errors of the record's line, as the parser
-reports them: the server does not load such a zone; karidns(8) "The structure of
-the RDATA"): DS / CDS digest sizes of the SHA-1, SHA-256 and SHA-384 types
+The structure of the RDATA (errors of the record's line, as the parser reports
+them: the server does not load such a zone; karidns(8) "The structure of the
+RDATA"): DS / CDS digest sizes of the SHA-1, SHA-256 and SHA-384 types
 (\fBzone.ds.digest\-length\fR), SSHFP fingerprint sizes
 (\fBzone.sshfp.fingerprint\-length\fR), the CAA tag
 (\fBzone.caa.tag\-syntax\fR), ZONEMD digest sizes
@@ -595,8 +592,8 @@ in BIND. The same octets as \fB\e#\fR or as a tinydns \fB:\fR line are refused
 by the parser (\fBzone.syntax\fR), and over the wire by the server. As BIND: DS,
 SSHFP, CAA (BIND errors too); KariDNS only: the TLSA / SMIMEA hash sizes
 .IP \(bu 2
-LP (0.7, warning \fBzone.lp.fqdn\-owner\fR): the FQDN is the owner name itself,
-in the text form, as \fB\e#\fR or as a tinydns \fB:\fR line (RFC 6742
+LP (warning \fBzone.lp.fqdn\-owner\fR): the FQDN is the owner name itself, in
+the text form, as \fB\e#\fR or as a tinydns \fB:\fR line (RFC 6742
 \[u00A7]2.4.1.2: it "MUST NOT have the same value as the owner name"). A
 warning, not an error: the RFC sets no rule for a server that receives such an
 LP, so the server serves it and takes it in a transfer or an UPDATE as it is
@@ -624,15 +621,15 @@ iterations and salt), not once per RR: hash algorithm, reserved flag bits,
 opt-out (RFC 9276 \[u00A7]3.1), iterations and salt as above, and a warning for
 a chain that matches no NSEC3PARAM with Flags 0 (the server does not use it)
 .IP \(bu 2
-The NSEC chain of a zone that has NSEC records (0.7, warnings): one NSEC per
-name with authoritative data and per delegation point, none below a delegation
-or a DNAME or outside the zone, and one per name (RFC 4035 \[u00A7]2.3); in
-canonical order (RFC 4034 \[u00A7]6.1) each NSEC names the next owner and the
-last names the apex (RFC 4034 \[u00A7]4.1.1); the type bitmap lists exactly the
-types at its owner, NSEC and RRSIG included, and at a delegation point only NS,
-DS, NSEC and RRSIG (RFC 4034 \[u00A7]4.1.2). The RFCs say MUST; these are
-warnings because the server serves such a zone as it is (its denials are wrong
-for the names concerned) and \fBnamed\-checkzone\fR does not verify the chain
+The NSEC chain of a zone that has NSEC records (warnings): one NSEC per name
+with authoritative data and per delegation point, none below a delegation or a
+DNAME or outside the zone, and one per name (RFC 4035 \[u00A7]2.3); in canonical
+order (RFC 4034 \[u00A7]6.1) each NSEC names the next owner and the last names
+the apex (RFC 4034 \[u00A7]4.1.1); the type bitmap lists exactly the types at
+its owner, NSEC and RRSIG included, and at a delegation point only NS, DS, NSEC
+and RRSIG (RFC 4034 \[u00A7]4.1.2). The RFCs say MUST; these are warnings
+because the server serves such a zone as it is (its denials are wrong for the
+names concerned) and \fBnamed\-checkzone\fR does not verify the chain
 (\fBdnssec\-verify\fR does)
 .RE
 .IP 4. 4
@@ -803,7 +800,7 @@ warning
 every check of \fBkaricheck zone\fR on the zone (the very same code): missing NS at the apex, CNAME with other data, glue and delegation rules, inconsistent TTLs in an RRset, field ranges of SRV / NAPTR / CAA / SSHFP / HIP / WKS ..., DNSSEC algorithm and digest recommendations, NSEC3 and NSEC3PARAM rules, ZONEMD verification
 as in \fBkaricheck zone\fR
 .TP 8
-a \fBPRODUCER\fR zone: the catalog zone itself is not served yet (decision D9, a later 0.6.x release), but its member zones are (\fBits N member zones are served\fR); secondaries that take the catalog from KariDNS will not get it. Migrating from PowerDNS works; only the catalog zone is missing. Exit status 0 when this is the only finding
+a \fBPRODUCER\fR zone: the catalog zone itself is not served (a catalog zone cannot be produced from the database), but its member zones are (\fBits N member zones are served\fR); secondaries that take the catalog from KariDNS will not get it. Migrating from PowerDNS works; only the catalog zone is missing. Exit status 0 when this is the only finding
 warning
 .TP 8
 \fBdomains.catalog\fR names a zone that is not a \fBPRODUCER\fR zone of the database
@@ -837,13 +834,13 @@ error
 an \fBallow\-transfer\fR / \fBallow\-update\fR / \fBecs\-trusted\-resolvers\fR entry that lies outside \fBacl\-ceiling\fR, a key that \fBacl\-ceiling\fR does not list, or ACLs while no \fBacl\-ceiling\fR is configured (a database ACL refuses every client then)
 warning
 .TP 8
-\fBloader\-state\-file\fR (D1a step 7): the directory does not exist or cannot be written by the loader user (the loader writes \fB<file>.tmp\fR there and renames it), the file cannot be read by it
+\fBloader\-state\-file\fR: the directory does not exist or cannot be written by the loader user (the loader writes \fB<file>.tmp\fR there and renames it), the file cannot be read by it
 error
 .TP 8
 \fBloader\-state\-file\fR that is not a valid hot list (empty, truncated, a bad count or checksum: the loader ignores it and the next list replaces it); a directory that everybody can write in; \fBloader\-state\-file\fR or \fBwarm\-before\-serve\fR without a \fBmemory\-limit\fR in force (\fBmemory\-limit unlimited\fR, or no \fBmemory\-limit\fR and no zone store; with the store an unset \fBmemory\-limit\fR is the default from the RAM, 0.7) (\fBkaricheck conf\fR)
 warning
 .TP 8
-\fBMemory (0.7, only when the whole configuration is checked, not for \fBkaricheck db VIEW\fB)\fR
+\fBMemory (only when the whole configuration is checked, not for \fBkaricheck db VIEW\fB)\fR
 .TP 8
 the zones and the records the loaders counted (\fBkaridns\-dbloader \-\-check\fR prints an \fBM\fR line), what they need in memory (the Backend with every zone resident, the loader) and the \fBmemory\-limit\fR that keeps every zone, with the share of zones that fit under the \fBmemory\-limit\fR in force (the same figures and lines the server says in syslog at its start; \fBdb.memory.estimate\fR); with the zone store and no \fBmemory\-limit\fR, the default the server will use, computed from the RAM of the host karicheck runs on (\fBmemory\-limit is not set: 384M is used ...\fR, see karidns(8) "Memory limit"); with \fBmemory\-limit unlimited\fR (or no limit without the store) the estimate is all it says
 info
@@ -854,7 +851,7 @@ note
 \fBmemory\-limit\fR keeps less than half of the zones in memory (\fBdb.memory.limit\-low\fR): counted in the warnings
 warning
 .TP 8
-with the zone store in \fBmap\fR mode (0.7.x, audit L18): the store's pages that queries for every zone read (its tables and every image), the Backend's heap, the loader and the system need more than the RAM of the host karicheck runs on (\fBdb.memory.ram\-small\fR): traffic spread over more zones than the RAM holds the pages of reads the store from the disk again and again, and a higher \fBmemory\-limit\fR does not help; the line says how many zones the RAM holds and the RAM every zone needs (see karidns(8) "The RAM for the store's pages"): counted in the warnings
+with the zone store in \fBmap\fR mode (0.7.x): the store's pages that queries for every zone read (its tables and every image), the Backend's heap, the loader and the system need more than the RAM of the host karicheck runs on (\fBdb.memory.ram\-small\fR): traffic spread over more zones than the RAM holds the pages of reads the store from the disk again and again, and a higher \fBmemory\-limit\fR does not help; the line says how many zones the RAM holds and the RAM every zone needs (see karidns(8) "The RAM for the store's pages"): counted in the warnings
 warning
 .TP 8
 \fBmemory\-limit\fR cannot hold the zones of the reads in flight, 4 x \fBfetch\-concurrency\fR (\fBdb.memory.limit\-tiny\fR): counted in the errors, exit status 1

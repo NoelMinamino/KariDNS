@@ -1,4 +1,4 @@
-.TH KARIDNS\-WEBADMIN 8 "2026-12-16" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-WEBADMIN 8 "2026-12-17" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-webadmin.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-webadmin \- the service that gives people and programs an HTTP API for
@@ -19,7 +19,7 @@ karidns\-webadmin \-\-version | \-h | \-\-help
  browser (item F) / scripts with API tokens
         |  HTTPS            (a reverse proxy: nginx, relayd; or the built\-in TLS)
         v
- karidns\-webadmin           Node.js 22.13+, one process, user karidns\-webadmin, 127.0.0.1:8053 or a UNIX socket
+ karidns\-webadmin           Node.js 22 (22.13 or newer with SQLite3), one process, user karidns\-webadmin, 127.0.0.1:8053 or a UNIX socket
         |  SQL  (PostgreSQL: role karidns_api, row level security on;  SQLite3: the zone file + the auth file)
         |  runs: karidns\-zone (read and write zone data), karicheck, karictl (SQLite3: the reload)
         v
@@ -107,9 +107,9 @@ no install scripts, and CI runs \fBnpm audit \-\-audit\-level=high\fR.
 \fIOwner, mode:\fR root:karidns-webadmin, 0640
 .br
 \fIHolds:\fR the settings (no secret, but policy: \fBtrusted\-proxy\fR,
-\fBrequire\-totp\fR, ...); since 0.7 the start, \fB\-\-check\fR and SIGHUP
-refuse a symbolic link, another owner than root or the service user, and a file
-the group or others can write (\fBchmod go\-w\fR)
+\fBrequire\-totp\fR, ...) the start, \fB\-\-check\fR and SIGHUP refuse a
+symbolic link, another owner than root or the service user, and a file the group
+or others can write (\fBchmod go\-w\fR)
 .TP 8
 \fBapi.conninfo\fR, \fBcheck.conninfo\fR (PostgreSQL)
 \fIOwner, mode:\fR karidns-webadmin, \fB0600\fR
@@ -132,7 +132,7 @@ at the first start; the directory is made by the rc script at the start (0700)
 when it is missing and its parent exists; an existing directory is never
 changed, and a \fB.\fR or \fB..\fR component or a symbolic link in its path is
 refused; a missing one is made only when every directory above it belongs to
-root and is closed to others (0.7: \fBinstall \-d\fR follows a symbolic link and
+root and is closed to others (\fBinstall \-d\fR follows a symbolic link and
 gives what it finds to the user; a sticky directory such as \fB/tmp\fR only with
 an entry of root below it)
 .TP 8
@@ -227,8 +227,8 @@ Node's CA list, so a database whose certificate comes from your own CA needs
 that CA in the environment of the service
 (\fBNODE_EXTRA_CA_CERTS=/path/to/ca.pem\fR). To a host that is not local (a Unix
 socket directory, \fBlocalhost\fR, \fB127.0.0.0/8\fR and \fB::1\fR are local)
-\fB\fBsslmode=allow\fB and \fBprefer\fB are refused\fR (0.7): \fB\-\-check\fR
-names the problem \fBconninfo: sslmode=prefer to HOST would be plain text
+\fB\fBsslmode=allow\fB and \fBprefer\fB are refused\fR: \fB\-\-check\fR names
+the problem \fBconninfo: sslmode=prefer to HOST would be plain text
 (karidns\-webadmin does not negotiate TLS): use sslmode=disable for plain text
 on purpose, or require / verify\-full\fR, and the service does not start. Write
 \fBsslmode=disable\fR when plain text is what you want, else \fBrequire\fR or
@@ -371,8 +371,8 @@ curl \-s \-b jar \-c jar \-H 'Content\-Type: application/json' \-H "Origin: $O" 
 .fi
 .RE
 .PP
-Enrolment and confirmation ask for the password again (0.7): a stolen cookie of
-a session that has not done its TOTP step is not enough to turn TOTP on (which
+Enrolment and confirmation ask for the password again: a stolen cookie of a
+session that has not done its TOTP step is not enough to turn TOTP on (which
 ends every other session of the user) and lock the owner out. A user without a
 password (it signs in with an identity provider) leaves \fBpassword\fR out and
 needs a sign-in less than 10 minutes old (the TOTP step, a confirmation or a
@@ -390,21 +390,21 @@ An unsafe request (POST, PUT, PATCH, DELETE) with a session cookie needs the
 \fBpublic\-origin\fR, and \fBContent\-Type: application/json\fR. Automation
 should not use the cookie: make an \fBAPI token\fR (\fBPOST /api/v1/tokens
 {"name":"ci","password":"<your password>"}\fR: a login session is needed to make
-it, and the password again, 0.7; a user without a password needs a sign-in less
-than 10 minutes old) and send \fBAuthorization: Bearer kdt_...\fR; a token needs
-no CSRF header, can be read-only, and expires (90 days by default, 365 at
-most). \fBWhat a token cannot do\fR (0.7): make tokens, change a password or
-TOTP, make users or groups, set a password, reset TOTP, unlock, link an
-identity, make a \fBglobal_master\fR grant, add a member to a group that holds
-one or enable again a disabled user or group that holds one: those need a login
-session of a global master (403 \fBsession\-only\fR), so a stolen token cannot
-make a login of its own or give global power. A token is revoked when its user
-changes the password (unless \fBtokens: false\fR is sent), when an administrator
-sets the password or disables the user, and when the user becomes a global
-master (a token made with less power does not get global power). On PostgreSQL
-such a promotion (a \fBglobal_master\fR grant to a group, a member added to a
-group that holds one, such a group enabled again) holds a transaction advisory
-lock for the group and for every member, directly or through groups, until it
+it, and the password again; a user without a password needs a sign-in less than
+10 minutes old) and send \fBAuthorization: Bearer kdt_...\fR; a token needs no
+CSRF header, can be read-only, and expires (90 days by default, 365 at
+most). \fBWhat a token cannot do\fR: make tokens, change a password or TOTP,
+make users or groups, set a password, reset TOTP, unlock, link an identity, make
+a \fBglobal_master\fR grant, add a member to a group that holds one or enable
+again a disabled user or group that holds one: those need a login session of a
+global master (403 \fBsession\-only\fR), so a stolen token cannot make a login
+of its own or give global power. A token is revoked when its user changes the
+password (unless \fBtokens: false\fR is sent), when an administrator sets the
+password or disables the user, and when the user becomes a global master (a
+token made with less power does not get global power). On PostgreSQL such a
+promotion (a \fBglobal_master\fR grant to a group, a member added to a group
+that holds one, such a group enabled again) holds a transaction advisory lock
+for the group and for every member, directly or through groups, until it
 commits; each is an entry of the server's lock table, so for a group of very
 many members the server's \fBmax_locks_per_transaction\fR (times
 \fBmax_connections\fR) must leave room for them, else the change fails with "out
@@ -532,9 +532,9 @@ everywhere), the start page with the person's grants, and \fBAbout\fR
 (versions). English and Japanese, chosen by the browser and changed in the
 account.
 .PP
-It also has \fBthe zone screens\fR (item F, milestone M3). Everything they show
-is what the API answers; what is hidden is a hint, and every call can still be
-refused (the page handles 401, 403, 404, 409, 422, 429 and 503 everywhere):
+It also has \fBthe zone screens\fR (item F). Everything they show is what the
+API answers; what is hidden is a hint, and every call can still be refused (the
+page handles 401, 403, 404, 409, 422, 429 and 503 everywhere):
 .IP \(bu 2
 \fBZones\fR (menu "Zones"): the zones the person has a grant on, with its role
 on each, the kind, the serial and notes (kept signed by the signer, signed
@@ -627,7 +627,7 @@ requests with their state, and a form for \fBenable\fR (not signed yet) or
 asks.
 .PP
 The history, the templates, the administration and the audit log are the screens
-of item F, milestone M4:
+of item F:
 .IP \(bu 2
 \fBVersions\fR (section "Versions" of a zone; every person with a grant on the
 zone): every saved change is a version, listed newest first with its number,
@@ -773,15 +773,15 @@ without a font). They are the category \fBgui\fR of \fBtests/run_all_suite.sh\fR
 with a provider): a plain suite run leaves them out and says so; \fBsh
 tests/run_all_suite.sh \-\-with\-gui\fR or \fB\-\-only\-gui\fR runs them, and CI
 runs them in a job of their own (\fBwebadmin\-gui\-freebsd\fR), so that a
-browser step cannot fail the build of the server (0.7).
+browser step cannot fail the build of the server.
 .IP \(bu 2
-\fBIdentity providers\fR (item F, milestone M5; set-up under SIGNING IN WITH AN
-IDENTITY PROVIDER). With \fB[oidc]\fR sections the sign-in screen has a button
-for each provider below the password form ("Sign in with Corp ID"), and the
-sign-in dialog that opens after a 401 has them too (a click leaves the page; the
-browser asks first if there is a draft). The button is a plain link to the
-service, which sends the browser to the provider and back to the page the person
-was at; if it did not work, the screen says so with one message in the person's
+\fBIdentity providers\fR (item F; set-up under SIGNING IN WITH AN IDENTITY
+PROVIDER). With \fB[oidc]\fR sections the sign-in screen has a button for each
+provider below the password form ("Sign in with Corp ID"), and the sign-in
+dialog that opens after a 401 has them too (a click leaves the page; the browser
+asks first if there is a draft). The button is a plain link to the service,
+which sends the browser to the provider and back to the page the person was at;
+if it did not work, the screen says so with one message in the person's
 language. A person whose TOTP is on and who comes in through a provider is asked
 for the code on a page of its own; a person with no password sees no password
 form in the account and gives the code alone to switch TOTP off. The account
@@ -789,11 +789,11 @@ shows the identity the user is linked to (read only: a global master links and
 unlinks, in the user's page under \fIAdministration\fR). A group has no
 identity.
 .IP \(bu 2
-\fBInternationalized names\fR (0.7). A zone name or a record name may be typed
-in Unicode. The service stores its A-labels, converted by libidn2 exactly as
-\fBdig +idnin\fR converts the name: \fBkaridns\-zone idn\fR does it, so
-karidns-zone must be built with libidn2 (the packages are). Under the field the
-page shows the name that will be stored (\fB\[u4F8B]\[u3048].test\fR \[u2192]
+\fBInternationalized names\fR. A zone name or a record name may be typed in
+Unicode. The service stores its A-labels, converted by libidn2 exactly as \fBdig
++idnin\fR converts the name: \fBkaridns\-zone idn\fR does it, so karidns-zone
+must be built with libidn2 (the packages are). Under the field the page shows
+the name that will be stored (\fB\[u4F8B]\[u3048].test\fR \[u2192]
 \fBxn\-\-r8jz45g.test\fR) and the warnings.
 .RS 2
 .IP \(bu 2
@@ -809,13 +809,13 @@ search takes either form; a label typed in Unicode matches a whole label. The
 API reference has the rules ("INTERNATIONALIZED NAMES AND LDNS.JP").
 .RE
 .IP \(bu 2
-\fBldns.jp\fR (0.7). Each zone (its SOA) and each record set has a link
-"ldns.jp" that opens ldns.jp <https://ldns.jp/> in a new tab, which asks a
-public resolver (\fBldns\-resolver\fR: Google by default, Cloudflare, IIJ or
-Alibaba) over DNS over HTTPS: the zone as the world sees it. The service sends
-nothing; a click sends the name to ldns.jp and to that resolver. It is on by
-default; \fBldns\-link = no\fR in the configuration removes the links, for
-internal views and zones whose names should not leave the house.
+\fBldns.jp\fR. Each zone (its SOA) and each record set has a link "ldns.jp" that
+opens ldns.jp <https://ldns.jp/> in a new tab, which asks a public resolver
+(\fBldns\-resolver\fR: Google by default, Cloudflare, IIJ or Alibaba) over DNS
+over HTTPS: the zone as the world sees it. The service sends nothing; a click
+sends the name to ldns.jp and to that resolver. It is on by default;
+\fBldns\-link = no\fR in the configuration removes the links, for internal views
+and zones whose names should not leave the house.
 .IP \(bu 2
 \fBStorage.\fR The page keeps the chosen language in \fBlocalStorage\fR and
 nothing else: no token, no zone data, no secret.
@@ -909,10 +909,10 @@ discovery document, \fBauthorization_endpoint\fR, \fBtoken_endpoint\fR,
 http loopback issuer: http or https on a loopback host only), without
 credentials or a fragment, and, for an https issuer, a host name, not an IP
 address and not \fBlocalhost\fR or a name below \fB.localhost\fR (RFC 6761)
-unless the issuer itself is such a name (0.7) (for an http loopback issuer the
-host must be \fBlocalhost\fR, an IPv4 literal \fB127.x.x.x\fR or \fB[::1]\fR, so
-an IP literal is accepted there); each request has 10 seconds, a size limit (64
-KiB for the discovery document, 256 KiB for the key set, 128 KiB for the token
+unless the issuer itself is such a name (for an http loopback issuer the host
+must be \fBlocalhost\fR, an IPv4 literal \fB127.x.x.x\fR or \fB[::1]\fR, so an
+IP literal is accepted there); each request has 10 seconds, a size limit (64 KiB
+for the discovery document, 256 KiB for the key set, 128 KiB for the token
 answer) and must answer JSON; a redirect (3xx) is not followed but counts as a
 failure; and the \fBissuer\fR inside the discovery document must be exactly the
 configured issuer (OpenID Connect Discovery 1.0, section 4.3), or the provider
@@ -1013,17 +1013,17 @@ service karidns_webadmin reload          # SIGHUP: reads the configuration again
 \fBdaemon(8)\fR as this user with \fBsu \-m\fR),
 \fBkaridns_webadmin_flags\fR. The script makes the directory of the TOTP key and
 \fB/var/run/karidns_webadmin\fR (for the socket of \fBlisten\fR) for the service
-user, and \fB/var/run/karidns_webadmin_pid\fR for root (0.7.x), with the two pid
-files in it made for the service user at each start, sets \fBulimit \-c 0\fR,
-and starts the program under \fBdaemon \-r\fR, which starts it again 10 seconds
+user, and \fB/var/run/karidns_webadmin_pid\fR for root, with the two pid files
+in it made for the service user at each start, sets \fBulimit \-c 0\fR, and
+starts the program under \fBdaemon \-r\fR, which starts it again 10 seconds
 after it dies (for example because the database was down at
 boot). \fBdaemon(8)\fR writes the numbers into the pid files as the service
 user, but the service user cannot remove or replace them (a FIFO in their place
 would hold the \fBread\fR of root), so \fBservice karidns_webadmin reload\fR and
 \fBstop\fR (run as root) signal the pid of a file only when it is a decimal
-process id of a running process of the service user (0.7: never \fB\-1\fR, which
-is every process, nor a process of somebody else). A \fBsupervisor.pid\fR that
-an exit of the rc script's own did not remove (a \fBkill\fR, a crash) is removed
+process id of a running process of the service user (never \fB\-1\fR, which is
+every process, nor a process of somebody else). A \fBsupervisor.pid\fR that an
+exit of the rc script's own did not remove (a \fBkill\fR, a crash) is removed
 before \fBrc.subr\fR reads it when it names no process of the service user, and
 the start makes a pid directory that is not root's again and removes a directory
 or a FIFO in the place of a pid file. An instance that an earlier build started
@@ -1042,9 +1042,9 @@ certificate and key again (the built-in TLS only); the database, the datasets,
 \fBworkers\fR, the paths of the tools and of the key file, the GUI files, the
 log, the listen address and switching TLS on or off need a restart. SIGHUP keeps
 those as they run (TLS on or off too) and warns (\fBthe configuration changes
-karidns\-zone, ...: that needs a restart, the running values stay until then\fR;
-0.7). A configuration with a mistake is refused and the old settings stay (the
-log says why).
+karidns\-zone, ...: that needs a restart, the running values stay until
+then\fR). A configuration with a mistake is refused and the old settings stay
+(the log says why).
 .SS The log
 One line per request, to syslog (\fBlogger(1)\fR, tag \fBkaridns\-webadmin\fR,
 \fBnotice\fR): \fB<client address> <request id> <user or \-> <METHOD> <route
@@ -1131,9 +1131,13 @@ that speaks another JSON schema. From 0.6 to 0.7: the configuration file must be
 a regular file of root or of the service user that the group and others cannot
 write (\fBchown root karidns\-webadmin.conf; chmod go\-w
 karidns\-webadmin.conf\fR), else the service does not start and configtest says
-why.
+why. The table \fBsessions\fR has a column \fBmfa_ok\fR (whether a session
+passed a second factor): on PostgreSQL \fBkaridns_ext.pgsql.sql\fR adds it; on
+SQLite3 run \fBDROP TABLE sessions;\fR in the auth file (everybody signs in
+again) and apply \fBkaridns_auth.sqlite3.sql\fR; \fBkaridns\-webadmin
+\-\-check\fR names the column when it is missing.
 .PP
-\fBRotate the TOTP key\fR (0.7) with the service stopped, as the service user:
+\fBRotate the TOTP key\fR with the service stopped, as the service user:
 .PP
 .RS 2
 .nf
@@ -1220,7 +1224,7 @@ a token leaked
 \fBDELETE /api/v1/tokens/{id}\fR (the owner or an administrator); disabling a
 user revokes its tokens and ends its sessions, and so does a password change
 (unless \fBtokens: false\fR). A leaked token of a global master cannot make
-users, passwords, TOTP resets, identity links or global grants (0.7)
+users, passwords, TOTP resets, identity links or global grants
 .SH SECURITY
 What the service does, in short (the details are in the API reference,
 "Security"):
@@ -1246,18 +1250,18 @@ wrong password cost the same time and give the same answer; ten failures lock
 the account for 15 minutes and longer. Asking for the password again (change it,
 set TOTP up, switch TOTP off, make an API token) is limited like a login; a
 password checked before an administrator's reset or disable does not write after
-it (0.7: the credential state is checked again when the change is written).
+it (the credential state is checked again when the change is written).
 .IP \(bu 2
 \fBRate limits\fR (in memory): 5 logins a minute per client and per user name,
 20 requests a second and 2 writes a second per principal. Per client means an
 IPv4 address or an IPv6 /64. A client whose bad credentials have used its tokens
-is refused with 429 before the database is asked (0.7, review round 3; a request
-with good credentials takes no token, and a credential that worked in the last
-minute (up to 1024 of them are remembered) still goes on to the database when
-its client has no token left, so made-up cookies from the address of real users
-do not lock them out); a flood of requests that each get past that bucket (many
-clients) still costs a database lookup each: put a rate limit in the proxy (the
-nginx example does).
+is refused with 429 before the database is asked (a request with good
+credentials takes no token, and a credential that worked in the last minute (up
+to 1024 of them are remembered) still goes on to the database when its client
+has no token left, so made-up cookies from the address of real users do not lock
+them out); a flood of requests that each get past that bucket (many clients)
+still costs a database lookup each: put a rate limit in the proxy (the nginx
+example does).
 .IP \(bu 2
 \fBIdentity providers\fR: an ID token is accepted only with a signature of the
 provider's own key set (never \fBnone\fR, never a shared secret), for this
@@ -1281,8 +1285,7 @@ address and the request would reach another resource); the CSRF token is kept in
 memory and the cookie is not readable by the page; the answers of the API carry
 \fBCross\-Origin\-Resource\-Policy: same\-origin\fR like the files. The tests
 scan the source (\fBui_scan.test.js\fR), run the screens against hostile data on
-a fake DOM and in Firefox, and the review of milestone M6 is
-\fBui_review.test.js\fR.
+a fake DOM and in Firefox, and the review of is \fBui_review.test.js\fR.
 .IP \(bu 2
 \fBSecrets\fR: see the table of files. The service never logs a secret and never
 reads the key material of the DNSSEC keys.
@@ -1396,13 +1399,12 @@ global master still reads slower than a domain master (22 against 10 ms a page),
 whose rows are covered by a grant on the zone with no function call per row;
 both are a few times what SQLite3 costs without any policy.
 .PP
-\fBReading for the web interface\fR (item F; the same host and method, measured
-on 2026-11-09 by \fBtests/run_webadmin_write_test.sh\fR and
-\fB..._write_pg_test.sh\fR with \fBBIG=100000 ZONES=10000\fR: a zone of 100,000
-records and 10,000 more zones with no records; a global master unless said; the
-median of 3; the PostgreSQL column of the RRset rows was measured again on
-2026-11-11 with 0.6.1, the 0.6.0 figure in brackets; the list of zones was not
-measured again):
+\fBReading for the web interface\fR (the same host and method, measured by
+\fBtests/run_webadmin_write_test.sh\fR and \fB..._write_pg_test.sh\fR with
+\fBBIG=100000 ZONES=10000\fR: a zone of 100,000 records and 10,000 more zones
+with no records; a global master unless said; the median of 3; the PostgreSQL
+column of the RRset rows was measured again; the list of zones was not measured
+again):
 .PP
 .TS
 lbw(33) lb lb
@@ -1511,7 +1513,7 @@ loader's: \fBkaridns\-dbloader(8)\fR, "Measurements").
 .TP 8
 \fB\-\-check\fR: \fBconninfo: sslmode=prefer to HOST would be plain text ...\fR
 \fIBecause:\fR \fBallow\fR and \fBprefer\fR do not try TLS in this service; to
-another host they are refused (0.7)
+another host they are refused
 .br
 \fIDo:\fR \fBsslmode=verify\-full\fR (or \fBrequire\fR), or
 \fBsslmode=disable\fR for plain text on purpose

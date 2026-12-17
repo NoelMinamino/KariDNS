@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-08" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-17" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -30,27 +30,26 @@ backend.
 \fBFrontend Router Processes\fR: Send every UDP reply, and the NOTIFY messages
 (router 0). The manager creates every UDP socket, as root and before any process
 is forked (the Backend binds its TCP listeners itself). With \fBudp\-receive
-backend\fR (the default since 0.7 B3 phase 2) each Backend worker has its own
-socket for each listen address (all of them in the address's
-\fBSO_REUSEPORT_LB\fR group, so the kernel shares the clients out over the
-workers by their address and port): the worker reads the queries itself, on a
-descriptor that may only receive (Capsicum \fBCAP_RECV\fR and \fBCAP_EVENT\fR:
-no send, no connect), and hands the reply to a router over the IPC, which sends
-it on its own descriptor of the same socket (only \fBCAP_SEND\fR,
-\fBCAP_CONNECT\fR, \fBCAP_GETSOCKNAME\fR; the router never reads it), so the
-reply leaves from the socket and the address the query came to. The Backend
-never sends a UDP datagram itself. The replies of worker \fIw\fR go to router
-\fIw\fR mod \fIrouters\fR. With 2 or more workers an idle worker also reads the
-queries of a worker that is behind (0.7 work stealing): the kernel gives each
-client flow to one worker's socket by a hash, so a few busy clients can fill one
-socket while other workers wait; a worker that read a second full batch (16
-queries) in one go, or that stops reading its socket because its replies wait
-for its router (the reply admission, see \fBudp\-sndbuf\-size\fR), is marked
-busy for that address until a read comes back short, and a worker that read less
-than a batch (16) of its own in a turn reads one batch at a time from its
-socket, with the receive-only descriptor it already has (nothing is handed over
-or opened), and answers through its own router on its own socket of the same
-listen address. A socket left unread by the reply admission is read only by
+backend\fR (the default) each Backend worker has its own socket for each listen
+address (all of them in the address's \fBSO_REUSEPORT_LB\fR group, so the kernel
+shares the clients out over the workers by their address and port): the worker
+reads the queries itself, on a descriptor that may only receive (Capsicum
+\fBCAP_RECV\fR and \fBCAP_EVENT\fR: no send, no connect), and hands the reply to
+a router over the IPC, which sends it on its own descriptor of the same socket
+(only \fBCAP_SEND\fR, \fBCAP_CONNECT\fR, \fBCAP_GETSOCKNAME\fR; the router never
+reads it), so the reply leaves from the socket and the address the query came
+to. The Backend never sends a UDP datagram itself. The replies of worker \fIw\fR
+go to router \fIw\fR mod \fIrouters\fR. With 2 or more workers an idle worker
+also reads the queries of a worker that is behind (work stealing): the kernel
+gives each client flow to one worker's socket by a hash, so a few busy clients
+can fill one socket while other workers wait; a worker that read a second full
+batch (16 queries) in one go, or that stops reading its socket because its
+replies wait for its router (the reply admission, see \fBudp\-sndbuf\-size\fR),
+is marked busy for that address until a read comes back short, and a worker that
+read less than a batch (16) of its own in a turn reads one batch at a time from
+its socket, with the receive-only descriptor it already has (nothing is handed
+over or opened), and answers through its own router on its own socket of the
+same listen address. A socket left unread by the reply admission is read only by
 workers whose replies go to another router (one of the same router would only
 add to the router that is behind), only while their own replies would wait at
 most 50 ms with one more batch, and what waited in it 500 ms or more is read
@@ -64,10 +63,10 @@ woken by the one that falls behind; with no worker behind the cost is a few
 memory accesses per wake-up, and with one worker it is off. The replies of one
 client may then leave in another order than its queries came (UDP DNS matches
 them by ID); \fBkarictl ipcstats\fR shows what each worker stole and lent. A
-worker whose wait for events (\fBkevent(2)\fR) fails (0.7; before, it stopped
-without a word, and the clients the kernel gave to its sockets went unanswered
-until a restart) logs it at \fBLOG_CRIT\fR (\fB[Backend] worker <n>: waiting for
-its events failed: kevent: <error> (<k> in a row) ...\fR, at most once a second)
+worker whose wait for events (\fBkevent(2)\fR) fails (before, it stopped without
+a word, and the clients the kernel gave to its sockets went unanswered until a
+restart) logs it at \fBLOG_CRIT\fR (\fB[Backend] worker <n>: waiting for its
+events failed: kevent: <error> (<k> in a row) ...\fR, at most once a second)
 and, after a short pause (10 ms, doubled with each failure in a row), makes a
 new kqueue that watches its sockets, its IPC queues, its TCP listeners and its
 open TCP connections again (\fB[Backend] worker <n>: watching its sockets on a
@@ -90,33 +89,33 @@ each worker its queries) no other worker can take its share: it keeps trying,
 once a second, and logs that it does. The Backend does not end for it: the
 Manager does not restart a Backend, and the end of any child ends the whole
 server. The control thread (karictl, signals, the 1 s housekeeping) and each
-Frontend router do the same since 0.7 (before, the control thread stopped
-without a word and a router ended with status 0): the failure is logged
-(\fB[Control]: waiting for its events failed ...\fR, \fB[Frontend <n>]: ...\fR)
-and a new kqueue watches the control socket, its connections, the signals and
-the timer (\fB[Control] watching the control socket on a new kqueue\fR), or the
-router's sockets and the workers' reply queues (\fB[Frontend <n>] watching its
-sockets on a new kqueue\fR). The control thread keeps trying; a router that
-fails 5 times in a row logs \fB[Frontend <n>] router gives up: ... (kevent:
-<error>)\fR at \fBLOG_CRIT\fR and ends with status 1, which ends the server. The
-ingest thread of \fBdatabase { }\fR does the same (before, it stopped with one
-log line, and no zone came from the database any more): \fB[DB] the ingest
-thread: waiting for its events failed ...\fR, then \fB[DB] the ingest thread:
-watching the loader streams on a new kqueue (...)\fR; it keeps trying. When a
-child of the Manager ends, its line names it: \fB[Manager] Child process <pid>
-(Frontend router <n> | the Backend | the connect broker) exited (status=<n>)\fR
-or \fBkilled by signal <n> (<name>)\fR. With \fBudp\-receive frontend\fR the
-routers read the queries on sockets of their own and dispatch them to the
-workers over the IPC, as before. One router is started when the server may run
-on up to 3 CPUs, from 4 CPUs on half of the CPUs the server may run on, at most
-8 (4 CPUs: 2 routers, 8: 4, 16 and more: 8; \fBrouter\-threads\fR sets the
-number). A router reads at most 4 batches from one worker's queue of replies (or
-from one of its sockets) before it serves the others, so one busy worker cannot
-hold it while the replies of the others wait. A router costs about as much CPU
-per query as a worker: with 2 routers and 6 workers on 8 CPUs the routers were
-the limit (about 90 % of a CPU each at 550,000 queries a second) while the
-machine was 38 % idle. An idle router wakes once a second (see "PERFORMANCE AND
-OPERATIONS", FreeBSD 14 and swap).
+Frontend router do the same (before, the control thread stopped without a word
+and a router ended with status 0): the failure is logged (\fB[Control]: waiting
+for its events failed ...\fR, \fB[Frontend <n>]: ...\fR) and a new kqueue
+watches the control socket, its connections, the signals and the timer
+(\fB[Control] watching the control socket on a new kqueue\fR), or the router's
+sockets and the workers' reply queues (\fB[Frontend <n>] watching its sockets on
+a new kqueue\fR). The control thread keeps trying; a router that fails 5 times
+in a row logs \fB[Frontend <n>] router gives up: ... (kevent: <error>)\fR at
+\fBLOG_CRIT\fR and ends with status 1, which ends the server. The ingest thread
+of \fBdatabase { }\fR does the same (before, it stopped with one log line, and
+no zone came from the database any more): \fB[DB] the ingest thread: waiting for
+its events failed ...\fR, then \fB[DB] the ingest thread: watching the loader
+streams on a new kqueue (...)\fR; it keeps trying. When a child of the Manager
+ends, its line names it: \fB[Manager] Child process <pid> (Frontend router <n> |
+the Backend | the connect broker) exited (status=<n>)\fR or \fBkilled by signal
+<n> (<name>)\fR. With \fBudp\-receive frontend\fR the routers read the queries
+on sockets of their own and dispatch them to the workers over the IPC, as
+before. One router is started when the server may run on up to 3 CPUs, from 4
+CPUs on half of the CPUs the server may run on, at most 8 (4 CPUs: 2 routers, 8:
+4, 16 and more: 8; \fBrouter\-threads\fR sets the number). A router reads at
+most 4 batches from one worker's queue of replies (or from one of its sockets)
+before it serves the others, so one busy worker cannot hold it while the replies
+of the others wait. A router costs about as much CPU per query as a worker: with
+2 routers and 6 workers on 8 CPUs the routers were the limit (about 90 % of a
+CPU each at 550,000 queries a second) while the machine was 38 % idle. An idle
+router wakes once a second (see "PERFORMANCE AND OPERATIONS", FreeBSD 14 and
+swap).
 .IP \(bu 2
 \fBBackend Process\fR: Operates in FreeBSD Capsicum capability mode
 (\fBcap_enter(2)\fR). DNS packet parsing and response generation are performed
@@ -128,29 +127,26 @@ the receive-only sockets the manager handed over before the fork; the replies
 still leave through the routers. Configuration and zone files are accessed via
 pre-opened directory descriptors (\fBopenat(2)\fR / \fBrenameat(2)\fR).
 .IP \(bu 2
-\fBHow many threads (0.7)\fR: the counts follow the CPUs the server may run on
-(its CPU set, see \fBcpuset(1)\fR and the CPU limit of a jail), not the CPUs of
-the machine: under \fBcpuset \-l 0\fR on an 8-CPU host the server starts 1
-router and 1 worker, where the machine's 8 CPUs used to give 2 routers and 6
-workers (that was measured at half the throughput on one CPU: about 3 context
-switches per query). On 8 usable CPUs it starts 4 routers and 4 workers (it
-started 2 and 6 before 0.7: the 2 routers were saturated at about 550k queries a
-second while the workers were not). The workers own the UDP sockets
-(\fBudp\-receive backend\fR) and the kernel gives each client flow (address and
-port) to one of them by a hash; with few flows the work stealing (above) evens
-the load out. Measured with work stealing on the Xeon test server (8 CPUs, 1 GbE
-with one queue, 20,000 zone-file zones, \fBminimal\-responses yes\fR, dnsqps
-from another host, at most 0.1 % lost, 2026-11-27): 4 + 4 answered 1.0M queries
-a second from both 24 and 192 flows, about what the 1 GbE wire carries for these
-answers, while \fBworker\-threads 8\fR answered 825k from 24 flows (before work
-stealing 4 + 4 answered 800k from 24 flows; on 2026-11-26 \fBworker\-threads
-8\fR had a 99th percentile of the answer time 2 to 4 times worse, 0.3 to 0.66 ms
-against 0.16 ms). So the default stays 4 + 4. The decision is logged once at
-start (\fB[Startup] 4 routers, 4 workers (8 CPUs usable of 8)\fR, with \fB; set
-by router\-threads and worker\-threads\fR when the options set it); \fBkarictl
-status\fR shows the machine's CPUs (\fBCPUs found\fR) and the workers started
-(\fBworker threads\fR). A CPU set that is changed while the server runs is not
-noticed: restart the server.
+\fBHow many threads\fR: the counts follow the CPUs the server may run on (its
+CPU set, see \fBcpuset(1)\fR and the CPU limit of a jail), not the CPUs of the
+machine: under \fBcpuset \-l 0\fR on an 8-CPU host the server starts 1 router
+and 1 worker, where the machine's 8 CPUs used to give 2 routers and 6 workers
+(that was measured at half the throughput on one CPU: about 3 context switches
+per query). On 8 usable CPUs it starts 4 routers and 4 workers. The workers own
+the UDP sockets (\fBudp\-receive backend\fR) and the kernel gives each client
+flow (address and port) to one of them by a hash; with few flows the work
+stealing (above) evens the load out. Measured with work stealing on the Xeon
+test server (8 CPUs, 1 GbE with one queue, 20,000 zone-file zones,
+\fBminimal\-responses yes\fR, dnsqps from another host, at most 0.1 % lost): 4 +
+4 answered 1.0M queries a second from both 24 and 192 flows, about what the 1
+GbE wire carries for these answers, while \fBworker\-threads 8\fR answered 825k
+from 24 flows (\fBworker\-threads 8\fR gave a 99th percentile of the answer time
+2 to 4 times worse, 0.3 to 0.66 ms against 0.16 ms). So the default stays 4 +
+4. The decision is logged once at start (\fB[Startup] 4 routers, 4 workers (8
+CPUs usable of 8)\fR, with \fB; set by router\-threads and worker\-threads\fR
+when the options set it); \fBkarictl status\fR shows the machine's CPUs (\fBCPUs
+found\fR) and the workers started (\fBworker threads\fR). A CPU set that is
+changed while the server runs is not noticed: restart the server.
 .IP \(bu 2
 \fBCPUs\fR: the routers and the worker threads are not pinned to CPUs (since
 0.6.1), so the scheduler can move a thread that another busy thread displaces;
@@ -476,15 +472,14 @@ control\-channel {
 .SH CONFIGURATION
 The configuration file is described in karidns.conf(5).
 .SH PERFORMANCE AND OPERATIONS
-.SS FreeBSD 14: idle processes and swap (0.7)
+.SS FreeBSD 14: idle processes and swap
 When memory is short, FreeBSD 14 swaps out a whole process all of whose threads
-have slept longer than \fBvm.swap_idle_threshold1\fR (2 s by default). Before
-0.7 an idle UDP router slept until the next reply came, so on a host under
-memory pressure it was swapped out. The replies of its workers then waited until
-the router was read back from swap: 3 to 12 s on a busy disk, seen on loaded
-FreeBSD 14.4 hosts. FreeBSD 15 no longer swaps out processes.
+have slept longer than \fBvm.swap_idle_threshold1\fR (2 s by default). The
+replies of its workers then waited until the router was read back from swap: 3
+to 12 s on a busy disk, seen on loaded FreeBSD 14.4 hosts. FreeBSD 15 no longer
+swaps out processes.
 .PP
-Since 0.7 the processes on the path of an answer never sleep that long:
+The processes on the path of an answer never sleep that long:
 .IP \(bu 2
 The routers, the connect broker (transfers, NOTIFY over TCP, forward zones,
 dnstap) and the manager (the plugins' UP relay, the forward of \fBSIGHUP\fR, the
@@ -501,7 +496,7 @@ The Backend always has threads that nap for milliseconds.
 an external process that the operator runs, and the same FreeBSD 14 swap-out
 applies to it: a plugin that answers queries should not sleep longer than 2 s
 either (a timeout of a second on its wait is enough).
-.SS Thread names (0.7)
+.SS Thread names
 Every process of the server and every thread has a short name that says its
 role, so that \fBprocstat \-t <pid>\fR, \fBps \-H \-o tdname \-p <pid>\fR,
 \fBtop \-H\fR (the \fB\-H\fR threads view) and dtrace
@@ -702,13 +697,13 @@ authenticated via an HMAC challenge-response (\fBcontrol\-channel { algorithm
 restricted to some commands (\fBcontrol\-channel { keys { } }\fR, see above);
 every command is logged with the name of the key.
 .PP
-\fBReloads and long readers (0.7).\fR A reload (\fBkarictl reload\fR,
-\fBreconfig\fR, \fBSIGHUP\fR), a database batch and a dynamic UPDATE replace
-zone versions and snapshots; the old ones are freed once no thread of the server
-can still read them (the grace period of the epoch RCU). A thread that stays
-long in a read section does not make any of them wait: a reload answers as soon
-as the configuration and the zones are applied, and the memory the old versions
-take stays allocated until that thread leaves, then it is freed by the control
+\fBReloads and long readers.\fR A reload (\fBkarictl reload\fR, \fBreconfig\fR,
+\fBSIGHUP\fR), a database batch and a dynamic UPDATE replace zone versions and
+snapshots; the old ones are freed once no thread of the server can still read
+them (the grace period of the epoch RCU). A thread that stays long in a read
+section does not make any of them wait: a reload answers as soon as the
+configuration and the zones are applied, and the memory the old versions take
+stays allocated until that thread leaves, then it is freed by the control
 thread's tick and the reclaim thread. During that time \fBkarictl status\fR
 shows it (\fBretired zone snapshots waiting\fR, \fBretired zone versions
 waiting\fR, rising and then falling back to 0) and after 60 s the server writes
@@ -736,8 +731,8 @@ postponed does not wait again: it is merged into the postponed one (a full
 reload, the request to the loader) and answers \fBERROR reload postponed\fR
 after a short try (0.1 s) unless the readers have left.  The log says so once,
 then at most once a minute while it waits, and once when the reload is
-applied. Since 0.7 a zone transfer that waits for its client is not such a
-reader (see "Outbound transfers").
+applied. A zone transfer that waits for its client is not such a reader (see
+"Outbound transfers").
 .SH PROGRAM ZONE PLUGINS (TEST-ONLY FEATURE)
 KariDNS supports dynamic external program-backed zones (\fBtype program;\fR)
 exclusively for testing and anomaly fuzzing.
@@ -862,7 +857,7 @@ records locally for forward zones. Incoming queries matching the zone are
 forwarded to the configured \fBforwarders\fR list in order, failing over to the
 next forwarder within the shared \fBforward\-timeout\fR budget. Each forwarder
 gets the remaining time divided by the number of forwarders not tried yet (with
-two forwarders and the default 2000 ms: 1000 ms each, the second one also gets
+two forwarders and the default 3000 ms: 1500 ms each, the second one also gets
 what the first one did not use). A reply whose ID, QR bit or question does not
 match is discarded and the wait for that forwarder continues (RFC 5452
 \[u00A7]9.1). The fallback to TCP after a truncated reply, including its
@@ -888,17 +883,17 @@ forwarders, KariDNS assigns a fresh cryptographic random transaction ID
 ID match before relaying the answer with the client's original transaction ID
 restored.
 .IP \(bu 2
-\fBDNS Cookies to the forwarders (0.7, RFC 7873)\fR: every UDP query to a
-forwarder carries a COOKIE option of this server's own, as the queries to the
-ALIAS resolvers do (see "POWERDNS ALIAS AND LUA RECORDS"): a client cookie of 8
-random octets per forwarder address (\[u00A7]4.1, RFC 9018 \[u00A7]3), replaced
-about once a day (one day minus a random 0 to 40 %, \[u00A7]7.1; the server
-cookie learnt for the old one is dropped with it), and the newest server cookie
-that address sent (\[u00A7]5.1). The client's message is relayed as before, but
-its OPT RR is this server's on that hop (RFC 6891 \[u00A7]6.1.1: an OPT RR is
-not forwarded): the client's COOKIE option is replaced by this server's, the
-other options (ECS, NSID, padding, ...), the payload size and the DO bit go as
-the client sent them; a query without an OPT RR gets one (payload 512, RFC 6891
+\fBDNS Cookies to the forwarders (RFC 7873)\fR: every UDP query to a forwarder
+carries a COOKIE option of this server's own, as the queries to the ALIAS
+resolvers do (see "POWERDNS ALIAS AND LUA RECORDS"): a client cookie of 8 random
+octets per forwarder address (\[u00A7]4.1, RFC 9018 \[u00A7]3), replaced about
+once a day (one day minus a random 0 to 40 %, \[u00A7]7.1; the server cookie
+learnt for the old one is dropped with it), and the newest server cookie that
+address sent (\[u00A7]5.1). The client's message is relayed as before, but its
+OPT RR is this server's on that hop (RFC 6891 \[u00A7]6.1.1: an OPT RR is not
+forwarded): the client's COOKIE option is replaced by this server's, the other
+options (ECS, NSID, padding, ...), the payload size and the DO bit go as the
+client sent them; a query without an OPT RR gets one (payload 512, RFC 6891
 \[u00A7]6.2.5) and the reply to that client has none again (\[u00A7]7). In the
 reply the forwarder's COOKIE option is taken out and the client's own cookies
 are put in (this server's server cookie for the client, as for any other zone):
@@ -938,16 +933,16 @@ without cookies and not sent to one that sends cookies. There is no option to
 require cookies from the forwarders. The cookies between the client and this
 server are this server's own (\[u00A7]5.2): a UDP query with an invalid server
 cookie, or a client cookie alone with \fBrequire\-server\-cookie yes\fR, gets
-BADCOOKIE from this server and is not forwarded, as for an authoritative zone
-(0.7; it used to be forwarded); over TCP it is forwarded and the reply carries a
-fresh server cookie. Forward-zone queries are answered by several threads (the
-async I/O pool for UDP and TCP); each keeps its own cookies for up to 64
-forwarder addresses (the least recently used one is reused) and learns each
-forwarder's server cookie for its own client cookie (\[u00A7]4.2), and a
-process-wide mark per forwarder makes every thread expect cookies from a
-forwarder as soon as one thread has seen its server cookie.
+BADCOOKIE from this server and is not forwarded, as for an authoritative zone;
+over TCP it is forwarded and the reply carries a fresh server
+cookie. Forward-zone queries are answered by several threads (the async I/O pool
+for UDP and TCP); each keeps its own cookies for up to 64 forwarder addresses
+(the least recently used one is reused) and learns each forwarder's server
+cookie for its own client cookie (\[u00A7]4.2), and a process-wide mark per
+forwarder makes every thread expect cookies from a forwarder as soon as one
+thread has seen its server cookie.
 .RE
-.SH POWERDNS ALIAS AND LUA RECORDS (milestone B9a)
+.SH POWERDNS ALIAS AND LUA RECORDS
 KariDNS reads, serves and transfers the two record types that PowerDNS adds to
 the DNS: \fBALIAS\fR (a name that stands for the addresses of another name, the
 "ANAME" idea) and \fBLUA\fR (a record whose answer is the result of a Lua
@@ -1122,8 +1117,8 @@ allowed. (PowerDNS gives the upstream TTL as it is, without the ALIAS record's
 TTL and without counting down.)
 .IP \(bu 2
 \fBRefresh.\fR A target is queried again after two thirds of its TTL, at most
-\fBalias\-max\-refresh\-time\fR (default 3600 s, 0.7) and at least 5 seconds
-after the last time (an upstream TTL of 0 gives a 5 second refresh and TTL 0
+\fBalias\-max\-refresh\-time\fR (default 3600 s) and at least 5 seconds after
+the last time (an upstream TTL of 0 gives a 5 second refresh and TTL 0
 answers). Without the cap an answer with a TTL of a day would be kept for 16
 hours, also a forged one; with it, the resolver is asked again within the cap
 whatever the TTL, and the TTL served stays the rule above. A target that zones
@@ -1133,11 +1128,11 @@ already held (one fetched longer ago than the new value is looked up at once). A
 new zone version keeps the results of the targets it still has; a target that no
 zone has any more is dropped.
 .IP \(bu 2
-\fBDNS Cookies (0.7, RFC 7873).\fR Every query to a resolver carries a COOKIE
-option: a client cookie of 8 random octets per resolver address (\[u00A7]4.1,
-RFC 9018 \[u00A7]3), replaced about once a day (one day minus a random 0 to 40
-%, \[u00A7]7.1; the server cookie learnt for the old one is dropped with it),
-and the newest server cookie that address sent (\[u00A7]5.1). A response whose
+\fBDNS Cookies (RFC 7873).\fR Every query to a resolver carries a COOKIE option:
+a client cookie of 8 random octets per resolver address (\[u00A7]4.1, RFC 9018
+\[u00A7]3), replaced about once a day (one day minus a random 0 to 40 %,
+\[u00A7]7.1; the server cookie learnt for the old one is dropped with it), and
+the newest server cookie that address sent (\[u00A7]5.1). A response whose
 COOKIE option carries another client cookie or has an illegal length (valid are
 8 and 16 to 40 octets) is ignored and the thread keeps waiting for the real
 answer (\[u00A7]5.3), as for a wrong ID. A resolver that never sent a server
@@ -1178,20 +1173,20 @@ ms tick (about 100 per second) and 3 s for one resolution. The results are about
 \fBLogs.\fR The first failure of a target and its recovery are logged once
 (\fB[Alias] ...\fR in syslog).
 .IP \(bu 2
-\fBScans (0.7).\fR The thread finds the targets by scanning the zone directory,
-which costs time in proportion to the number of zones, so it scans when it is
-told that the zones with ALIAS records may have changed, and when the
-configuration changes, and not whenever the zone snapshot changes. A zone with
-ALIAS records that is published, reloaded, updated, rolled back, transferred,
-read from the database, replaced, deleted or taken out of memory by
-\fBmemory\-limit\fR, a zone that comes back into memory, a reload or
-reconfiguration, and a change of the members of a catalog zone tell it, after
-the change can be seen by queries. Zones without ALIAS records tell nothing: a
-database of a million zones that is fetched into and evicted from all the time
-costs no scan. Several notices within one tick (100 ms) are one scan. \fBkarictl
-dbstatus\fR counts the scans since the start (\fBalias: scans=N\fR); the
-category \fBgeneral\fR at debug level 2 logs each one (\fB[Alias] scanning the
-zones for ALIAS records\fR).
+\fBScans.\fR The thread finds the targets by scanning the zone directory, which
+costs time in proportion to the number of zones, so it scans when it is told
+that the zones with ALIAS records may have changed, and when the configuration
+changes, and not whenever the zone snapshot changes. A zone with ALIAS records
+that is published, reloaded, updated, rolled back, transferred, read from the
+database, replaced, deleted or taken out of memory by \fBmemory\-limit\fR, a
+zone that comes back into memory, a reload or reconfiguration, and a change of
+the members of a catalog zone tell it, after the change can be seen by
+queries. Zones without ALIAS records tell nothing: a database of a million zones
+that is fetched into and evicted from all the time costs no scan. Several
+notices within one tick (100 ms) are one scan. \fBkarictl dbstatus\fR counts the
+scans since the start (\fBalias: scans=N\fR); the category \fBgeneral\fR at
+debug level 2 logs each one (\fB[Alias] scanning the zones for ALIAS
+records\fR).
 .PP
 Differences from PowerDNS, on purpose: the TTL rule above; the stale answers and
 the "never resolved" SERVFAIL window; the SOA record that every NODATA answer
@@ -1238,9 +1233,9 @@ was. Zero-length RDATA is legal for a type without a defined format
 (\fBTYPE65534 \e# 0\fR) and is transferred (AXFR/IXFR) and served like any other
 record.
 .IP \(bu 2
-\fBThe structure of the RDATA (0.7).\fR One rule holds for a record in its text
-form, as \fB\e#\fR, as a tinydns \fB:\fR line, in a transfer (AXFR/IXFR in), in
-an UPDATE and in a database zone; a record of a zone file or a database row that
+\fBThe structure of the RDATA.\fR One rule holds for a record in its text form,
+as \fB\e#\fR, as a tinydns \fB:\fR line, in a transfer (AXFR/IXFR in), in an
+UPDATE and in a database zone; a record of a zone file or a database row that
 breaks it is an error of its line, and the zone is not loaded (the version in
 service stays), a transfer is rejected, an UPDATE gets FORMERR: A 4 octets, AAAA
 16, NID 10, L32 6, L64 10, EUI48 6, EUI64 8 (RFC 1035 \[u00A7]3.4.1, RFC 3596
@@ -1260,34 +1255,33 @@ SPF, AVC, RESINFO and WALLET one or more; LOC version 0 is 16 octets (RFC 1876
 \[u00A7]3.4.2, RFC 2535 \[u00A7]3.1, RFC 4398 \[u00A7]2, RFC 7553 \[u00A7]4.5,
 RFC 7477 \[u00A7]2.1.1); the names in RRSIG and NSEC are not compressed (RFC
 4034 \[u00A7]3.1.7, \[u00A7]4.1.1), and RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY,
-CDNSKEY and DS have their RFC 4034 / RFC 5155 layout (before 0.7 a transfer kept
-such a record as octets). APL items fill the RDATA, with a prefix of 0-32 and at
-most 4 octets for IPv4, 0-128 and 16 for IPv6, and no trailing zero octet (RFC
-3123 \[u00A7]4); the IPSECKEY gateway has its type's size or is an uncompressed
-name (RFC 4025 \[u00A7]2); HIP has a HIT and a public key, and its rendezvous
-servers are uncompressed names (RFC 8005 \[u00A7]5); the AMTRELAY relay has its
-type's size or is an uncompressed name (RFC 8777 \[u00A7]4.2); DSYNC is RRtype,
-scheme, port and one uncompressed target (RFC 9859 \[u00A7]2.1); TALINK is two
-uncompressed names (draft-ietf-dnsop-dnssec-trust-history-02 \[u00A7]3,
-expired); SVCB and HTTPS have an uncompressed target and SvcParams in strictly
-increasing key order, \fBmandatory\fR lists keys that are in the record and not
-itself, \fBalpn\fR holds non-empty alpn-ids, \fBno\-default\-alpn\fR is empty
-and needs \fBalpn\fR, \fBport\fR is 2 octets, \fBipv4hint\fR / \fBipv6hint\fR
-non-empty lists of addresses, \fBdohpath\fR a relative URI template containing
-the variable \fBdns\fR (RFC 9461 \[u00A7]5), \fBohttp\fR empty (RFC 9540
-\[u00A7]4), and \fBtls\-supported\-groups\fR (\fBkey9\fR) a non-empty list of
-unique 2-octet group numbers (draft-ietf-tls-key-share-prediction-05
-\[u00A7]3.1; RFC 9460 \[u00A7]2.2, \[u00A7]7, \[u00A7]8; \fBech\fR and other
-unknown keys are opaque). An IPSECKEY gateway type, an AMTRELAY relay type or an
-APL address family that is not defined takes any octets. A TXT with RDLENGTH 0
-in a transfer or an UPDATE is not TXT RDATA (one or more strings, RFC 1035
-\[u00A7]3.3.14): the transfer is rejected and the old zone kept, the UPDATE gets
-FORMERR, as in BIND (before 0.7 it was dropped and the rest applied). SIG and
-NXT from the wire may have compressed names (RFC 3597 \[u00A7]4: a receiver
-SHOULD decompress them): they are written out in full and kept so; as \fB\e#\fR
-a pointer is an error. A digest type, fingerprint type, matching type, hash
-algorithm or LOC version that is not listed takes any size, and an unknown type
-any octets. BIND 9.20 refuses the DS, SSHFP and CAA cases as well
+CDNSKEY and DS have their RFC 4034 / RFC 5155 layout. APL items fill the RDATA,
+with a prefix of 0-32 and at most 4 octets for IPv4, 0-128 and 16 for IPv6, and
+no trailing zero octet (RFC 3123 \[u00A7]4); the IPSECKEY gateway has its type's
+size or is an uncompressed name (RFC 4025 \[u00A7]2); HIP has a HIT and a public
+key, and its rendezvous servers are uncompressed names (RFC 8005 \[u00A7]5); the
+AMTRELAY relay has its type's size or is an uncompressed name (RFC 8777
+\[u00A7]4.2); DSYNC is RRtype, scheme, port and one uncompressed target (RFC
+9859 \[u00A7]2.1); TALINK is two uncompressed names
+(draft-ietf-dnsop-dnssec-trust-history-02 \[u00A7]3, expired); SVCB and HTTPS
+have an uncompressed target and SvcParams in strictly increasing key order,
+\fBmandatory\fR lists keys that are in the record and not itself, \fBalpn\fR
+holds non-empty alpn-ids, \fBno\-default\-alpn\fR is empty and needs \fBalpn\fR,
+\fBport\fR is 2 octets, \fBipv4hint\fR / \fBipv6hint\fR non-empty lists of
+addresses, \fBdohpath\fR a relative URI template containing the variable
+\fBdns\fR (RFC 9461 \[u00A7]5), \fBohttp\fR empty (RFC 9540 \[u00A7]4), and
+\fBtls\-supported\-groups\fR (\fBkey9\fR) a non-empty list of unique 2-octet
+group numbers (draft-ietf-tls-key-share-prediction-05 \[u00A7]3.1; RFC 9460
+\[u00A7]2.2, \[u00A7]7, \[u00A7]8; \fBech\fR and other unknown keys are
+opaque). An IPSECKEY gateway type, an AMTRELAY relay type or an APL address
+family that is not defined takes any octets. A TXT with RDLENGTH 0 in a transfer
+or an UPDATE is not TXT RDATA (one or more strings, RFC 1035 \[u00A7]3.3.14):
+the transfer is rejected and the old zone kept, the UPDATE gets FORMERR, as in
+BIND. SIG and NXT from the wire may have compressed names (RFC 3597 \[u00A7]4: a
+receiver SHOULD decompress them): they are written out in full and kept so; as
+\fB\e#\fR a pointer is an error. A digest type, fingerprint type, matching type,
+hash algorithm or LOC version that is not listed takes any size, and an unknown
+type any octets. BIND 9.20 refuses the DS, SSHFP and CAA cases as well
 (\fBds_43.c\fR, \fBsshfp_44.c\fR, \fBcaa_257.c\fR); it does not check the TLSA /
 SMIMEA hash sizes, which KariDNS does. \fBkaricheck zone\fR reports each
 (\fBzone.ds.digest\-length\fR, \fBzone.sshfp.fingerprint\-length\fR,
@@ -1303,15 +1297,14 @@ TLSA data that is not hex, a number out of range, ...) is an error of its line,
 the zone is not loaded and answers SERVFAIL until it is reloaded; at a reload
 the version served before stays, \fBkarictl reload\fR says that the zone failed,
 and the log names the zone and \fBfile:line\fR (\fBoffset=\fR is the byte offset
-in that file). Before 0.7.0 such a record was left out with a warning and the
-rest of the zone was served. tinydns data lines do not pass the text parser and
-still leave such a record out; an UPDATE or a transfer with such an RR is
-refused as a whole. Text RDATA that the encoder used to take although its type
-does not allow it is an error of its line too: an X25 address that is not
-decimal digits (\fBzone.x25.address\fR, RFC 1183 \[u00A7]3.1), a GPOS longitude,
-latitude or altitude that is not a decimal number (\fBzone.gpos.coordinate\fR,
-RFC 1712 \[u00A7]3), a type of an RRSIG, NSEC, NSEC3 or CSYNC that is neither a
-mnemonic nor \fBTYPEnnn\fR (\fBzone.rdata.type\-name\fR, RFC 4034 \[u00A7]3.2,
+in that file). tinydns data lines do not pass the text parser and still leave
+such a record out; an UPDATE or a transfer with such an RR is refused as a
+whole. Text RDATA that the encoder used to take although its type does not allow
+it is an error of its line too: an X25 address that is not decimal digits
+(\fBzone.x25.address\fR, RFC 1183 \[u00A7]3.1), a GPOS longitude, latitude or
+altitude that is not a decimal number (\fBzone.gpos.coordinate\fR, RFC 1712
+\[u00A7]3), a type of an RRSIG, NSEC, NSEC3 or CSYNC that is neither a mnemonic
+nor \fBTYPEnnn\fR (\fBzone.rdata.type\-name\fR, RFC 4034 \[u00A7]3.2,
 \[u00A7]4.2, RFC 3597 \[u00A7]5), and an A6 without its address suffix or prefix
 name (\fBzone.a6.fields\fR, RFC 2874 \[u00A7]3.1.1).
 .IP \(bu 2
@@ -1391,19 +1384,18 @@ in BIND (lib/dns/ttl.c \fBbind_ttl()\fR) a number without a unit is accepted
 only on its own (\fB30\fR), not after a unit (\fB1h30\fR is an error), and the
 text may be at most 63 characters long. A \fB$TTL\fR or record TTL that is not
 in that notation (\fB1x\fR, \fBabc\fR, a sign, \fB1h\-5\fR) or above 2147483647
-is a zone file error at that position, as is a \fB$TTL\fR without a value. It
-used to be read as 3600 without a word. The SOA refresh, retry, expire and
-minimum fields use the same notation (up to 4294967295) and are errors when
-malformed. \fBThe SOA serial\fR must be a plain decimal number 0-4294967295
-(leading zeros allowed): BIND 9.20 reads it as a number token
-(lib/dns/rdata/generic/soa_6.c \fBfromtext_soa()\fR, lib/isc/lex.c,
+is a zone file error at that position, as is a \fB$TTL\fR without a value. The
+SOA refresh, retry, expire and minimum fields use the same notation (up to
+4294967295) and are errors when malformed. \fBThe SOA serial\fR must be a plain
+decimal number 0-4294967295 (leading zeros allowed): BIND 9.20 reads it as a
+number token (lib/dns/rdata/generic/soa_6.c \fBfromtext_soa()\fR, lib/isc/lex.c,
 lib/isc/parseint.c) and rejects the zone for a sign, a unit, a hex prefix, an
 empty value or a value above 32 bits; here such a serial is a zone file error
 (\fBInvalid SOA serial ...\fR / \fBSOA serial out of range ...\fR) at its
 position, also in the \fBZ\fR line of a tinydns data file (an empty tinydns
-serial still means the time stamp of the data file). It used to be read as 0 or
-cut to 32 bits. A TTL above 2147483647 in a transferred or database record is
-still served as 2147483647 (RFC 8767 \[u00A7]4).
+serial still means the time stamp of the data file). A TTL above 2147483647 in a
+transferred or database record is still served as 2147483647 (RFC 8767
+\[u00A7]4).
 .IP \(bu 2
 \fB\fB$ORIGIN <name>\fB\fR and the origin argument of \fB\fB$INCLUDE <file>
 [<origin>]\fB\fR: a name without a trailing dot is relative to the current
@@ -1430,9 +1422,8 @@ syntax): \fB<range>\fR is \fBstart\-stop[/step]\fR (at most 100,000 records per
 statement, and at most 1,000,000 generated records in a zone, its \fB$INCLUDE\fR
 files included; a statement that would go past the total, or make the zone
 larger than its \fBmax\-records\fR, is a zone file error at that statement
-before it makes a record. BIND has neither bound; before 0.7 a 350 KB file of
-10,000 statements asked for 10^9 records and the load ran out of memory). For
-each value, \fB$\fR in \fB<lhs>\fR and \fB<rhs>\fR is replaced by the value,
+before it makes a record. BIND has neither bound). For each value, \fB$\fR in
+\fB<lhs>\fR and \fB<rhs>\fR is replaced by the value,
 \fB${offset[,width[,base]]}\fR with base \fBd\fR, \fBo\fR, \fBx\fR, \fBX\fR,
 \fBn\fR or \fBN\fR (\fBn\fR/\fBN\fR: nibbles in reverse order separated by dots,
 as for \fBip6.arpa\fR; the width counts the dots), \fB$$\fR gives \fB$\fR and
@@ -1446,10 +1437,9 @@ string): put such records in the zone file itself.
 .IP \(bu 2
 \fBQuoted strings\fR are fields of their own (RFC 1035 \[u00A7]5.1): text right
 after a closing \fB"\fR (\fB"abc"def\fR) or a \fB"\fR inside a field (\fBab"c
-d"\fR) is a zone file error (BIND reads both as two fields; before 0.7 KariDNS
-kept one field \fBabc"def\fR). The one exception is the value of a
-\fBkey="value"\fR pair (RFC 9460 \[u00A7]2.1, \fBalpn="h2,h3"\fR). A \fB"\fR
-that belongs to the text is written \fB\e"\fR.
+d"\fR) is a zone file error (BIND reads both as two fields). The one exception
+is the value of a \fBkey="value"\fR pair (RFC 9460 \[u00A7]2.1,
+\fBalpn="h2,h3"\fR). A \fB"\fR that belongs to the text is written \fB\e"\fR.
 .IP \(bu 2
 \fBA \fB\e\fB before the end of a line\fR (LF or CR LF) outside quotes is a zone
 file error (\fBa '\e' at the end of a line escapes nothing\fR), as in BIND: an
@@ -1555,8 +1545,7 @@ name got the root.
 .IP \(bu 2
 \fBTag names\fR of \fB$LOCATION\-TAG\fR, \fB$ECS\-SUBNET\-TAG\fR,
 \fB$LOCATION\fR and \fB$ECS\-SUBNET\fR are at most 63 characters, as in the
-database tables; a longer name is a zone file error (it used to be cut to 63, so
-two names that differ after the 63rd character were one tag).
+database tables; a longer name is a zone file error.
 .IP \(bu 2
 \fBA NUL byte\fR anywhere in a zone file, an \fB$INCLUDE\fR file or a tinydns
 data file is an error (\fBthe zone file contains a NUL byte\fR, \fB$INCLUDE file
@@ -1594,10 +1583,10 @@ with a warning when the zone is loaded (\fBkaricheck\fR reports it as
 .RE
 .PP
 .RS 4
-\fBImportant:\fR \fBMalformed fields are errors (0.7).\fR djbdns reads several
-fields loosely and KariDNS used to do the same; a line with such a field now
-fails the load of the data file (the version in service stays, \fBkaricheck\fR
-reports \fBzone.syntax\fR, or the code of the check where it has one:
+\fBImportant:\fR \fBMalformed fields are errors.\fR djbdns reads several fields
+loosely and KariDNS used to do the same; a line with such a field now fails the
+load of the data file (the version in service stays, \fBkaricheck\fR reports
+\fBzone.syntax\fR, or the code of the check where it has one:
 \fBzone.tinydns.ipv6\-hex\fR for the \fBip6\fR field, \fBzone.location.prefix\fR
 for a \fB/n\fR above 32, \fBzone.srv.port\-range\fR,
 \fBzone.sshfp.fingerprint\-hex\fR, ... (karicheck(8)); and \fBkaridns\-zone
@@ -1689,7 +1678,7 @@ allocation on the hot path. As an extension, \fB<prefix>\fR may end in \fB/n\fR
 (\fB/0\fR\[u2013]\fB/32\fR) to give the prefix length in bits,
 e.g. \fB%in:10.0.0.0/8\fR.
 .RE
-.SS Several SOA records, and a client that sees none (milestone B8t-1)
+.SS Several SOA records, and a client that sees none
 A zone can have one SOA record per client group: a \fBZ\fR line per location in
 a tinydns data file (the format allows it: \fBtinydns\-data.c\fR stores the SOA
 like every record, with its location and time stamp), or \fB$LOCATION\fR /
@@ -1743,28 +1732,27 @@ transfer left out every restricted RR, and it kept all SOA records.) An IXFR of
 such a zone is answered with the whole zone, as RFC 1995 \[u00A7]4 allows,
 unless the requester is up to date (then one SOA).
 .IP \(bu 2
-\fBExtended AXFR of such a zone (milestone B8t-2)\fR is the whole zone, for a
-KariDNS secondary that speaks version 3 (see "Secondary zones: Extended AXFR
-version 3 and the settings of the primary"): the frame is the reference SOA,
-every SOA record travels in the body with its attributes, and the secondary ends
-up with exactly the SOA set of the primary and answers each client as the
-primary does. A secondary of version 2 is refused (REFUSED with a text): sending
-it the reference SOA alone would show a hidden SOA to everybody. A KariDNS
-secondary outside every SOA's location can still refresh: the extension makes
-the primary answer with the reference SOA whatever the requester's address is (a
-SOA or IXFR question that carries the extension option for the zone gets it
-too).
+\fBExtended AXFR of such a zone\fR is the whole zone, for a KariDNS secondary
+that speaks version 3 (see "Secondary zones: Extended AXFR version 3 and the
+settings of the primary"): the frame is the reference SOA, every SOA record
+travels in the body with its attributes, and the secondary ends up with exactly
+the SOA set of the primary and answers each client as the primary does. A
+secondary of version 2 is refused (REFUSED with a text): sending it the
+reference SOA alone would show a hidden SOA to everybody. A KariDNS secondary
+outside every SOA's location can still refresh: the extension makes the primary
+answer with the reference SOA whatever the requester's address is (a SOA or IXFR
+question that carries the extension option for the zone gets it too).
 .IP \(bu 2
-\fBTTLs of an RRset (milestone B8t-2).\fR The TTLs of the RRs of one name and
-type are brought to the lowest one (RFC 2181 \[u00A7]5.2) only among RRs that
-are seen by the same clients: no location / tag / time stamp, or the same. An RR
-that only some clients see keeps the TTL it was written with, also when an RR
-that everybody sees has the same name and type: a client that sees both gets an
-RRset whose RRs have different TTLs, as it does from tinydns
-(\fB+www:192.0.2.1:300\fR and \fB+www:192.0.2.2:60::in\fR). \fBkaricheck\fR
-warns for that case (an unrestricted and a restricted RR of one name and type
-with different TTLs). A zone without such RRs is unchanged. The rule is the same
-for zone files, database zones and zones received from a primary.
+\fBTTLs of an RRset.\fR The TTLs of the RRs of one name and type are brought to
+the lowest one (RFC 2181 \[u00A7]5.2) only among RRs that are seen by the same
+clients: no location / tag / time stamp, or the same. An RR that only some
+clients see keeps the TTL it was written with, also when an RR that everybody
+sees has the same name and type: a client that sees both gets an RRset whose RRs
+have different TTLs, as it does from tinydns (\fB+www:192.0.2.1:300\fR and
+\fB+www:192.0.2.2:60::in\fR). \fBkaricheck\fR warns for that case (an
+unrestricted and a restricted RR of one name and type with different TTLs). A
+zone without such RRs is unchanged. The rule is the same for zone files,
+database zones and zones received from a primary.
 .IP \(bu 2
 \fBCache.\fR A zone with restricted RRs is never served from the response cache,
 so the answer cannot be shared between clients.
@@ -1797,12 +1785,12 @@ or time stamp, or a \fB$LOCATION\fR / \fB$ECS\-SUBNET\fR tag; a client gets the
 first SOA it sees, and a client that sees none is refused. See "Several SOA
 records, and a client that sees none" in the tinydns section.
 .IP \(bu 2
-\fBTTLs of records that only some clients see (B8t-2)\fR: the lowest-TTL rule
-for an RRset (RFC 2181 \[u00A7]5.2) applies only among records with the same
-location, tag and time stamp; a record with a location, tag or time stamp keeps
-the TTL it was written with, also beside a record for everybody. \fBkaricheck\fR
-warns when the two have different TTLs. See "Several SOA records, and a client
-that sees none".
+\fBTTLs of records that only some clients see\fR: the lowest-TTL rule for an
+RRset (RFC 2181 \[u00A7]5.2) applies only among records with the same location,
+tag and time stamp; a record with a location, tag or time stamp keeps the TTL it
+was written with, also beside a record for everybody. \fBkaricheck\fR warns when
+the two have different TTLs. See "Several SOA records, and a client that sees
+none".
 .IP \(bu 2
 \fBKariDNS Extended AXFR (Option 65153)\fR: Replicates zone directives, tags,
 the SOA set and (version 3) the primary's zone settings across KariDNS primary
@@ -1846,8 +1834,8 @@ Sent to the manager process, stops all child processes (backend, frontend
 routers, connect broker), removes the PID file and exits. A child that has not
 ended 10 seconds after the SIGTERM it was sent is killed with SIGKILL
 (logged). The backend is given up to 120 seconds while it writes the clean
-checkpoint of the zone store of database zones (0.7; a kill there is a crash of
-the store, and a first fill that has not ended goes back to its last bulk
+checkpoint of the zone store of database zones (a kill there is a crash of the
+store, and a first fill that has not ended goes back to its last bulk
 checkpoint, at worst to the empty store): the manager logs at 10 seconds that it
 waits. A second \fBSIGTERM\fR or \fBSIGINT\fR to the manager kills the remaining
 children at once. The exit status is then non-zero.
@@ -1858,8 +1846,8 @@ The time zone of the time stamps (\fBprint\-time local\fR); passed on to
 \fBkaridns\-dbloader\fR and the program zone plugins.
 .TP 8
 \fBKARIDNS_NOSYSLOG=1\fR
-A test hook (0.7, in the spirit of BIND's \fBnamed \-T nosyslog\fR): every line
-the server would give \fBsyslog(3)\fR -- the built-in \fBdefault_syslog\fR,
+A test hook (in the spirit of BIND's \fBnamed \-T nosyslog\fR): every line the
+server would give \fBsyslog(3)\fR -- the built-in \fBdefault_syslog\fR,
 \fBsyslog\fR channels, and the messages written before the logging statement is
 in force -- goes to standard error only, as \fBKariDNS <pid> \- \- <text>\fR,
 the same copy that \fBopenlog(3)\fR's \fBLOG_PERROR\fR prints on standard error
@@ -1871,26 +1859,25 @@ error the tests read. Do not set it for a daemonized server: its standard error
 is \fB/dev/null\fR, so those lines would be lost.
 .TP 8
 \fBKARIDNS_NO_DEFAULT_STORE=1\fR
-A test hook (0.7): a \fBdatabase { }\fR block without \fBstore\fR runs without a
-zone store, as if \fB/var/db/karidns\fR did not exist (logged as \fBthe zone
-store is off: KARIDNS_NO_DEFAULT_STORE=1 ...\fR); a store the block names is
-used as before. Only the value \fB1\fR counts. The integration tests export it
+A test hook: a \fBdatabase { }\fR block without \fBstore\fR runs without a zone
+store, as if \fB/var/db/karidns\fR did not exist (logged as \fBthe zone store is
+off: KARIDNS_NO_DEFAULT_STORE=1 ...\fR); a store the block names is used as
+before. Only the value \fB1\fR counts. The integration tests export it
 (\fBtests/lib_proc.sh\fR, \fBtests/run_all_suite.sh\fR), so that their result
 does not depend on whether the build host has \fB/var/db/karidns\fR; the tests
 of the store name their directory.
 .TP 8
 \fBKARIDNS_TEST_XFR_PUT_FAIL=n\fR, \fBKARIDNS_TEST_XFR_KILL_BEFORE_PUT=<zone>|1\fR, \fBKARIDNS_TEST_STALE_LOG_INTERVAL=s\fR, \fBKARIDNS_TEST_STORE_BOOT_ID=n\fR, \fBKARIDNS_TEST_XFR_RESTORE_HOLD_MS=ms\fR, \fBKARIDNS_TEST_XFR_RESTORE_NET_MS=ms\fR
-Test hooks of the secondaries' copies (0.7,
-\fBtests/run_secondary_store_test.sh\fR): the first n puts of a copy fail as if
-the disk were full; the process kills itself between the install of a transfer
-of the zone (or of any zone) and the put of its copy; the hourly
-\fBsecondary\-expired\fR lines come every s seconds; the store is opened as if
-the host had booted with id n; the restore thread waits ms milliseconds, making
-no progress, before its first pass; the tick's safety net for a stuck restore
-fires after ms milliseconds instead of 30 s. They exist only in the test build
-(\fBkaridns\-evict\fR, \fBmake evict\fR, and the instrumented build of \fBmake
-coverage\fR, compiled with \fB\-DKARIDNS_TEST_EVICT\fR): the release binary does
-not read these variables.
+Test hooks of the secondaries' copies (\fBtests/run_secondary_store_test.sh\fR):
+the first n puts of a copy fail as if the disk were full; the process kills
+itself between the install of a transfer of the zone (or of any zone) and the
+put of its copy; the hourly \fBsecondary\-expired\fR lines come every s seconds;
+the store is opened as if the host had booted with id n; the restore thread
+waits ms milliseconds, making no progress, before its first pass; the tick's
+safety net for a stuck restore fires after ms milliseconds instead of 30 s. They
+exist only in the test build (\fBkaridns\-evict\fR, \fBmake evict\fR, and the
+instrumented build of \fBmake coverage\fR, compiled with
+\fB\-DKARIDNS_TEST_EVICT\fR): the release binary does not read these variables.
 .TP 8
 \fBKARIDNS_XFER_MINUTE_SECS=n\fR
 A test hook: a "minute" of the transfer time limits is n seconds (1..60); see
@@ -1951,6 +1938,9 @@ database signed (key requests, scheduling, key rollover)
 database (modes, serial rules, views, the writer role, backups)
 .IP \(bu 2
 \fBdag(1)\fR \[u2014] DNS anomaly generator and test client
+.IP \(bu 2
+\fBMIGRATING\fR \[u2014] Moving to KariDNS from BIND, PowerDNS, tinydns, NSD or
+Knot DNS
 .IP \(bu 2
 \fBKariDNS 'type program' Zone Guide\fR \[u2014] Complete guide to external
 dynamic program zone plugins (IPC specs, Perl/Python/C/Rust/Go implementations)
