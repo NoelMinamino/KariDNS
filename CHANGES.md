@@ -429,6 +429,7 @@ Defects of 0.6.2 only. A defect that arose and was fixed inside 0.7 has no entry
 
 ### Performance
 
+- **Measured figures** beside 0.6.2, NSD, Knot DNS, BIND and PowerDNS, with their conditions: docs/benchmarks.md.
 - **A name that does not exist costs the same however many labels it has** (#464): the search for a wildcard, a DNAME and the
   closest encloser no longer goes up the name label by label.
 - **UDP path** (#226, #227, #230, #275, #283): routers and workers use the CPUs better (workers read their own sockets, replies

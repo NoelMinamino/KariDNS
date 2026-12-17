@@ -168,6 +168,8 @@ karidns-webadmin --check -c /usr/local/etc/karidns/karidns-webadmin.conf
 ### 3e. `dnsqps`
 A DNS load generator (UDP and TCP, open and closed loop; sendto, `mmsg`, AF_XDP and netmap back ends; agents and a controller to drive several hosts), for measuring a server you operate. See the **[dnsqps(1) Manual](docs/dnsqps.md)**.
 
+Measured figures of KariDNS beside NSD, Knot DNS, BIND and PowerDNS, with their conditions: **[docs/benchmarks.md](docs/benchmarks.md)**.
+
 ### 4. `dag` (DNS Anomaly Generator)
 A test client, protocol debugger, and packet fuzzer for DNS servers. For full option specifications and fuzzing modes, see the **[dag(1) Manual](docs/dag.md)**.
 
