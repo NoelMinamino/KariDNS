@@ -9,6 +9,8 @@
 #   C  a real mistake is a warning: one line from karicheck, one from the server, where its `logging` statement says
 #   D  a refused configuration, and a start that is refused later, show the reason on the terminal once, whatever `logging` says; the same at a reload, in
 #      the log, and the server goes on with the configuration it has
+#   G  a reload that adds a program zone: the manager reads the file again for it, and what the Backend has said about the file is not said a second
+#      time; when the file does not parse any more at that moment, the manager writes what it found
 #   E  a primary that is down is an info line with its port when the next one serves the zone; one error with every primary when none does
 # The lines of a start are read from standard error: KARIDNS_NOSYSLOG=1 (lib_proc.sh) gives the copy that syslog(3) with LOG_PERROR prints there.
 # No root is needed (everything is on 127.0.0.1 and ::1).
@@ -40,8 +42,9 @@ pass() { echo "PASS: $*"; PASSES=$((PASSES + 1)); }
 fail() { echo "FAIL: $*"; FAILS=$((FAILS + 1)); }
 cleanup() {
     set +e
+    [ -n "${PID_g:-}" ] && kill -CONT "$PID_g" 2>/dev/null   # (part G stops the manager for a while)
     kari_kill_tree $PIDS
-    kari_kill_conf "$W/p.conf" "$W/s.conf" "$W/b.conf" "$W/bd.conf" "$W/d.conf" "$W/m.conf" "$W/r.conf" "$W/e.conf"
+    kari_kill_conf "$W/p.conf" "$W/s.conf" "$W/b.conf" "$W/bd.conf" "$W/d.conf" "$W/m.conf" "$W/r.conf" "$W/e.conf" "$W/g.conf"
     rm -rf "$W"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
@@ -109,7 +112,7 @@ cat > "$W/prog.pl" <<EOP
 while (<STDIN>) { print "END\\n"; }
 EOP
 chmod 755 "$W/prog.pl"
-: > "$W/s.log"; : > "$W/b.log"; : > "$W/d.log"; : > "$W/m.log"; : > "$W/r.log"; : > "$W/e.log"; chmod 666 "$W"/*.log
+: > "$W/s.log"; : > "$W/b.log"; : > "$W/d.log"; : > "$W/m.log"; : > "$W/r.log"; : > "$W/e.log"; : > "$W/g.log"; chmod 666 "$W"/*.log
 [ "$(id -u)" -eq 0 ] && chown nobody "$W"/*.log
 secondary() { # secondary NAME EXTRA-LOGGING : the shape of a production secondary
     cat <<EOC
@@ -311,6 +314,40 @@ bind_conf r "$PB" "" "$TOFILE" > "$W/r.conf"        # (the port of the server m)
 sed "s|$W/r.sock|$W/m.sock|" "$W/r.conf" > "$W/r.conf2"; mv "$W/r.conf2" "$W/r.conf"
 refused "D7: another server runs, with every category in a file" "already running"
 stop m
+
+# ------------------------------------------------------------------------------------------------ G: the manager reads the file again
+# g_conf EXTRA-STATEMENTS : one warning (qps-scale) and one line at debug 1 (recursion no) about the file
+g_conf() {
+    bind_conf g "$PX" "allow-program-zones yes; rate-limit { responses-per-second 1000; qps-scale 250; };" \
+        "logging { channel g { file \"$W/g.log\"; severity debug 1; print-category yes; print-severity yes; }; category default { g; }; }; $1"
+}
+prog() { echo "zone \"$1.example.test\" { type program; program \"$W/prog.pl\"; program-user \"$RUNAS\"; program-timeout 2000; };"; }
+said() { echo "$(cat "$W/g.log" "$W/g.term" | grep -c "'qps-scale' is accepted") $(cat "$W/g.log" "$W/g.term" | grep -c "'recursion' is a BIND option without an effect")"; }
+g_conf "" > "$W/g.conf"
+start g
+wait_up "$PX" p01.example.test || fail "G: the server does not answer"
+same "G1: the start: the warning and the debug line once" "$(said)" "1 1"
+g_conf "$(prog g1)" > "$W/g.conf"
+same "G2: a reload that adds a program zone" "$(ctl g reload | grep -c '^OK')" 1
+# the manager does not know g1 from its first reading: the plugin can start only after it read the file again
+kari_wait_log "$W/g.log" "'g1.example.test.*the plugin is up" 20 && pass "G3: ... the manager read the file again and started the plugin" || { fail "G3: the plugin of g1 does not start"; tail -20 "$W/g.log" "$W/g.term"; }
+same "G4: ... each line once for the reload, none from the manager" "$(said)" "2 2"
+# the file is broken between the reading of the Backend and the one of the manager, which is stopped meanwhile
+g_conf "$(prog g1) $(prog g2)" > "$W/g.conf"
+cp "$W/g.conf" "$W/g.good"
+sleep 1.2                                    # (the manager reads the file at most once a second)
+kill -STOP "$PID_g"
+same "G5: a reload while the manager is stopped" "$(ctl g reload | grep -c '^OK')" 1
+sed 's/qps-scale 250; };/qps-scale 250; }; recursionn no;/' "$W/g.good" > "$W/g.conf"
+kill -CONT "$PID_g"
+if kari_wait_log "$W/g.log" "g.conf does not parse" 20; then pass "G6: the manager says that the file does not parse"; else fail "G6: no line about the broken file"; tail -20 "$W/g.log" "$W/g.term"; fi
+mv "$W/g.good" "$W/g.conf"
+kari_wait_log "$W/g.log" "'g2.example.test.*the plugin is up" 30 && pass "G7: ... and starts the new zone when the file is good again" || { fail "G7: the plugin of g2 does not start"; tail -20 "$W/g.log" "$W/g.term"; }
+# (the Backend asks again after a refusal, so the broken file may have been read more than once)
+broken=$(cat "$W/g.log" "$W/g.term" | grep -c "g.conf does not parse")
+same "G8: each reading of the broken file gave its reason and the warning once, the good one nothing" \
+    "$(cat "$W/g.log" "$W/g.term" | grep -c "unknown option 'recursionn'") $(said | cut -d' ' -f1)" "$broken $((3 + broken))"
+stop g
 
 # ------------------------------------------------------------------------------------------------ E: no primary answers
 cat > "$W/e.conf" <<EOC
