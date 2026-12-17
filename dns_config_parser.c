@@ -2665,7 +2665,7 @@ static int config_build_listen(token_ctx_t *ctx, server_config_t *cfg) {
   } else {
     char loc[300];
     ctx_location(ctx, loc, sizeof(loc));
-    conf_warn_loc(loc, "options", "listen-on, listen-on-v6 and bind-address select no address: the server would listen nowhere");
+    conf_warn_loc(loc, "options", "listen-on and listen-on-v6 select no address: the server would listen nowhere");
   }
   if (g_port_override) cfg->port = g_port_override;
   return 0;

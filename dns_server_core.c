@@ -2667,7 +2667,7 @@ STATIC_TEST reply_age_t *reply_age_of(int fd) {
  * earlier ones were taken).  ms times compare modulo 2^32.
  * The stamp is the clock's tick (CLOCK_MONOTONIC_FAST: 10 ms on a VM with kern.hz=100), so the frames of a burst share one stamp, and "sent up to
  * seen" cannot tell the first frame of the last stamp from its last: with seen equal to the last send the age read 0 while ~930 of a burst of 1000
- * frames still waited, the worker read on, and its answers left after the client's 1 s (flake 124, 2026-12-04, pc101: 10-1409 late answers per run
+ * frames still waited, the worker read on, and its answers left after the client's 1 s (flake 124, 2026-12-04: 10-1409 late answers per run
  * of run_reply_admission_test.sh part B; 0 in 10 of 10 runs with this rule and the depth rule at any age).  So while the router's number says
  * frames of this thread still wait (reply_seq_depth() > 0) and the last frame it took carries the stamp of this thread's last send, the waiting
  * frames all carry that stamp: the age is from it.  (A number entry with an older stamp is the case above: the age from first_ms / seen.) */
@@ -3608,6 +3608,17 @@ STATIC_TEST void xfr_build_primaries(server_config_t *active, zone_db_snapshot_t
   ctx->nprim = n;
 }
 
+/* The name of a buffer size in a message: the earlier spelling where the configuration wrote that one, else BIND's. */
+static const char *udp_buf_name(const server_config_t *cfg, bool send) {
+  const char *early = send ? "udp-sndbuf-size" : "udp-recvbuf-size";
+  return cfg && strcmp(cfg->alias_note[send ? 2 : 1].name, early) == 0 ? early : send ? "udp-send-buffer" : "udp-receive-buffer";
+}
+
+static const char *tcp_buf_name(const server_config_t *cfg, bool send) {
+  if (cfg->tcp_window > 0 && !(send ? cfg->tcp_sndbuf_set : cfg->tcp_rcvbuf_set)) return "tcp-window";
+  return send ? "tcp-send-buffer" : "tcp-receive-buffer";
+}
+
 /* tcp-window: listen() 前に listen ソケットの SO_RCVBUF / SO_SNDBUF を設定する。
  * accept 済みソケットはこの値を引き継ぐため、SYN-ACK で通知する初期ウィンドウから効く。
  * listen ソケットは reload で作り直さないので、変更の反映には再起動が必要。
@@ -3625,15 +3636,15 @@ STATIC_TEST void apply_tcp_listen_opts(int fd, const server_config_t *cfg, bool 
     if (want <= 0) continue;
     if (setsockopt(fd, SOL_SOCKET, opts[k], &want, sizeof(want)) != 0) {
       if (verbose)
-        syslog(LOG_WARNING, "[Network] Failed to set TCP %s to %d (tcp-window): %m", names[k], want);
+        syslog(LOG_WARNING, "[Network] Failed to set TCP %s to %d (%s): %m", names[k], want, tcp_buf_name(cfg, k == 1));
       continue;
     }
     int actual = 0;
     socklen_t optlen = sizeof(actual);
     if (verbose && getsockopt(fd, SOL_SOCKET, opts[k], &actual, &optlen) == 0 && actual < want)
       syslog(LOG_WARNING,
-             "[Network] TCP %s truncated by OS: requested %d bytes (tcp-window), got %d bytes "
-             "(raise kern.ipc.maxsockbuf)", names[k], want, actual);
+             "[Network] TCP %s truncated by OS: requested %d bytes (%s), got %d bytes "
+             "(raise kern.ipc.maxsockbuf)", names[k], want, tcp_buf_name(cfg, k == 1), actual);
   }
 }
 
@@ -6439,7 +6450,9 @@ STATIC_TEST config_reload_result_t perform_config_reload(void) {
 /* "a, b" の形で item を足す (重複は足さない)。入りきらなければ足さない */
 static void append_list_item(char *buf, size_t sz, const char *item) {
   size_t used = strlen(buf);
-  if (strstr(buf, item)) return;
+  const size_t len = strlen(item);
+  for (const char *p = buf; (p = strstr(p, item)) != NULL; p += len)   /* a whole item: "udp-receive" is not in "udp-receive-buffer" */
+    if ((p == buf || p[-1] == ' ') && (p[len] == '\0' || p[len] == ',')) return;
   snprintf(buf + used, sz - used, "%s%s", used ? ", " : "", item);
 }
 
@@ -6462,7 +6475,7 @@ STATIC_TEST void collect_restart_only_changes(const server_config_t *o, const se
   bool addrs_differ = o->bind_address_count != n->bind_address_count;
   for (int i = 0; !addrs_differ && i < n->bind_address_count; i++)
     addrs_differ = str_differs(o->bind_addresses[i], n->bind_addresses[i]);
-  if (addrs_differ) append_list_item(buf, sz, "bind-address");
+  if (addrs_differ) append_list_item(buf, sz, n->bind_address_count > 0 ? "bind-address" : "listen-on");   /* (the name the new file uses) */
   /* listen-on / listen-on-v6 (and the union with bind-address): the sockets are opened once, so a different set of addresses or ports
    * is a restart.  blackhole is a plain list the workers read from the snapshot, so it is applied by the reload. */
   bool listen_differs = o->listen_count != n->listen_count;
@@ -6485,10 +6498,10 @@ STATIC_TEST void collect_restart_only_changes(const server_config_t *o, const se
   if (str_differs(o->group, n->group)) append_list_item(buf, sz, "group");
   if (str_differs(o->pid_file, n->pid_file)) append_list_item(buf, sz, "pid-file");
   if (n->directory_changed) append_list_item(buf, sz, "directory");
-  if (o->udp_recvbuf_size != n->udp_recvbuf_size) append_list_item(buf, sz, "udp-recvbuf-size");
-  if (o->udp_sndbuf_size != n->udp_sndbuf_size) append_list_item(buf, sz, "udp-sndbuf-size");
-  if (o->tcp_window != n->tcp_window) append_list_item(buf, sz, "tcp-window");
-  if (cfg_tcp_rcvbuf(o) != cfg_tcp_rcvbuf(n) || cfg_tcp_sndbuf(o) != cfg_tcp_sndbuf(n)) append_list_item(buf, sz, "tcp-receive-buffer / tcp-send-buffer");
+  if (o->udp_recvbuf_size != n->udp_recvbuf_size) append_list_item(buf, sz, udp_buf_name(n, false));
+  if (o->udp_sndbuf_size != n->udp_sndbuf_size) append_list_item(buf, sz, udp_buf_name(n, true));
+  if (cfg_tcp_rcvbuf(o) != cfg_tcp_rcvbuf(n)) append_list_item(buf, sz, tcp_buf_name(n, false));
+  if (cfg_tcp_sndbuf(o) != cfg_tcp_sndbuf(n)) append_list_item(buf, sz, tcp_buf_name(n, true));
   if (o->response_cache_size != n->response_cache_size) append_list_item(buf, sz, "response-cache-size");
   if (o->router_threads != n->router_threads) append_list_item(buf, sz, "router-threads");
   if (o->worker_threads != n->worker_threads) append_list_item(buf, sz, "worker-threads");
@@ -9001,8 +9014,9 @@ void *control_thread_func(void *arg) {
 /* One UDP socket buffer: sockbuf_set() asks for `want`; the log says what it got and, when that is less, why and which sysctl to set (the sizes are also shown by
  * karictl ipcstats, sockbuf_note()).  `what` is the option's name in the message, `knob` the configuration statement.  0.7.1: at debug 1, for a size the
  * configuration wrote as for the default: BIND says nothing either, and a stock FreeBSD (kern.ipc.maxsockbuf 2 MB) gives about 1.8 MB of the 4M default. */
-/* were udp-recvbuf-size / udp-sndbuf-size written?  Set by udp_buf_sizes() for the sockets made after it (the message tells the default). */
+/* were udp-receive-buffer / udp-send-buffer written, and under which name?  Set by udp_buf_sizes() for the sockets made after it (the message tells the default). */
 static bool g_udp_buf_set[2];   /* [0] receive, [1] send */
+static const char *g_udp_buf_name[2] = { "udp-receive-buffer", "udp-send-buffer" };
 
 /* the sizes asked for the UDP sockets and the queues between the routers and the workers: the configuration's, else 4M (one place for the three users) */
 static void udp_buf_sizes(const server_config_t *cfg, int *rcv, int *snd) {
@@ -9010,6 +9024,8 @@ static void udp_buf_sizes(const server_config_t *cfg, int *rcv, int *snd) {
   *snd = cfg && cfg->udp_sndbuf_size > 0 ? cfg->udp_sndbuf_size : 4 * 1024 * 1024;
   g_udp_buf_set[0] = cfg && cfg->udp_recvbuf_set;
   g_udp_buf_set[1] = cfg && cfg->udp_sndbuf_set;
+  g_udp_buf_name[0] = udp_buf_name(cfg, false);
+  g_udp_buf_name[1] = udp_buf_name(cfg, true);
 }
 
 static void udp_sockbuf_one(int fd, int opt, int want, const char *what, const char *knob) {
@@ -9029,8 +9045,8 @@ static void udp_sockbuf_one(int fd, int opt, int want, const char *what, const c
 }
 
 void setup_udp_socket_buffers(int fd, int desired_rcv, int desired_snd) {
-  if (desired_rcv > 0) udp_sockbuf_one(fd, SO_RCVBUF, desired_rcv, "SO_RCVBUF", "udp-recvbuf-size");
-  if (desired_snd > 0) udp_sockbuf_one(fd, SO_SNDBUF, desired_snd, "SO_SNDBUF", "udp-sndbuf-size");
+  if (desired_rcv > 0) udp_sockbuf_one(fd, SO_RCVBUF, desired_rcv, "SO_RCVBUF", g_udp_buf_name[0]);
+  if (desired_snd > 0) udp_sockbuf_one(fd, SO_SNDBUF, desired_snd, "SO_SNDBUF", g_udp_buf_name[1]);
 }
 
 /* The family and the address of a bound socket's sockaddr as the destination of its queries (see router_src_t); false (out->valid unset) for another family. */
@@ -10389,11 +10405,11 @@ STATIC_TEST void setup_ipc_tables(int num_workers) {
   ipc_set_buf(g_notify_ipc[1], SO_SNDBUF, nbufsize, false);
   if (g_ipc_buf_short > 0)
     syslog(LOG_DEBUG, "[IPC] %d socket buffer setting(s) between the routers and the workers did not get the size asked for (last: asked %d%s, got %d%s%s; limited by "
-                        "kern.ipc.maxsockbuf=%lld; set it to %lu to get %d, or lower udp-recvbuf-size / udp-sndbuf-size).  A queue that is too small drops queries and replies when a "
+                        "kern.ipc.maxsockbuf=%lld; set it to %lu to get %d, or lower %s / %s).  A queue that is too small drops queries and replies when a "
                         "worker is busy (counted: karictl ipcstats).  net.local.dgram.recvspace=%lld is what a socket keeps when the kernel could not enlarge it; "
                         "net.local.dgram.maxdgram=%lld limits one message",
            g_ipc_buf_short, g_ipc_buf_asked, g_ipc_buf_written ? "" : " (the default)", g_ipc_buf_got, g_ipc_buf_err ? ", setsockopt: " : "", g_ipc_buf_err ? strerror(g_ipc_buf_err) : "",
-           sockbuf_maxsockbuf(), sockbuf_maxsockbuf_for((unsigned long)g_ipc_buf_asked), g_ipc_buf_asked,
+           sockbuf_maxsockbuf(), sockbuf_maxsockbuf_for((unsigned long)g_ipc_buf_asked), g_ipc_buf_asked, g_udp_buf_name[0], g_udp_buf_name[1],
            sysctl_num("net.local.dgram.recvspace"), sysctl_num("net.local.dgram.maxdgram"));
   if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, g_notify_resp_ipc) < 0) {
     syslog(LOG_CRIT, "[IPC] Failed to create NOTIFY response socketpair: %m");
@@ -10543,7 +10559,7 @@ STATIC_TEST bool preflight_listen_ports(server_config_t *cfg) {
   }
   /* a configuration that selects no address (listen-on { none; } and the like) would start a server that answers nobody */
   if (cfg->listen_count == 0) {
-    syslog(LOG_ERR, "[Startup] Refusing to start: listen-on, listen-on-v6 and bind-address select no address to listen on");
+    syslog(LOG_ERR, "[Startup] Refusing to start: listen-on and listen-on-v6 select no address to listen on");
     return false;
   }
   return true;

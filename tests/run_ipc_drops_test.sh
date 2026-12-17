@@ -223,6 +223,8 @@ if [ "$MAXB" -gt 65536 ] && [ "$MAXB" -lt 1073741824 ] 2>/dev/null; then
     *"asked $ASK, got "*"limited by kern.ipc.maxsockbuf=$MAXB; set it to $NEED to get $ASK"*) ok "the line says: asked $ASK, got M (limited by kern.ipc.maxsockbuf=$MAXB; set it to $NEED to get $ASK)" ;;
     *) bad "the line does not say asked / got / the sysctl and the value to set" "$W" ;;
     esac
+    # 0.7.1: the messages name the setting as the configuration wrote it (here the earlier names), BIND's names below
+    case "$W" in *"or lower udp-recvbuf-size / udp-sndbuf-size)"*) ok "the line names the settings as they were written" ;; *) bad "the names of the settings" "$W" ;; esac
     gotv() { ctl ipcstats 2>/dev/null | sed -n "s/^ipcbuf\.$1=//p" | head -1; }
     i=0; while [ $i -lt 150 ] && [ "$(gotv udp.rcv.got)" -le 0 ] 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     QR=$(gotv queue.rcv.got); QS=$(gotv queue.snd.got); UR=$(gotv udp.rcv.got); US=$(gotv udp.snd.got)
@@ -236,6 +238,11 @@ if [ "$MAXB" -gt 65536 ] && [ "$MAXB" -lt 1073741824 ] 2>/dev/null; then
     grep -q "debug 1: \[Network\] UDP SO_RCVBUF: asked $ASK, got .*kern.ipc.maxsockbuf=$MAXB; set it to $NEED" "$LOG" && ok "the UDP socket line has the same words" || bad "no UDP socket line with the sysctl and the value to set" "$(grep -i 'network' "$LOG" | head -3)"
     OUT=$(perl "$CLIENT" "$PORT" 2000 100 1 10 16 0)
     [ "$(kv "$OUT" unanswered)" = 0 ] && ok "the server with the clamped buffers answers 2000 queries" || bad "clamped buffers: $OUT"
+    stop_server
+    write_conf "$ASK"
+    perl -pi -e 's/udp-recvbuf-size/udp-receive-buffer/; s/udp-sndbuf-size/udp-send-buffer/' "$T/karidns.conf"
+    start_server
+    kari_wait_log "$LOG" '\[IPC\] .*or lower udp-receive-buffer / udp-send-buffer)' 15 && grep -q 'or lower udp-receive-buffer)' "$LOG" && ! grep -q 'recvbuf-size\|sndbuf-size' "$LOG" && ok "with BIND's names in the file both lines use them" || bad "the names of the settings" "$(grep 'or lower' "$LOG" | head -3)"
     stop_server
     # D2 (0.7, user 2026-11-24): the default size (not written; `0` keeps the default) that the kernel does not give is said in the same way (0.7.1: debug 1)
     if [ "$MAXB" -lt 4718592 ]; then

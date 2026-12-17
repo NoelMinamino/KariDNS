@@ -8027,6 +8027,30 @@ static void test_plan_threads_and_cpus(void) {
     buf[0] = '\0';
     collect_restart_only_changes(&a, &b, buf, sizeof(buf));
     assert(strstr(buf, "udp-receive") != NULL);
+
+    /* 0.7.1: a buffer size is named as the new configuration writes it, BIND's name when it writes none; udp-receive beside udp-receive-buffer */
+    static const struct { const char *from, *to, *want; } names[] = {
+        { "options { };", "options { udp-receive-buffer 64K; udp-send-buffer 64K; udp-receive frontend; };", "udp-receive-buffer, udp-send-buffer, udp-receive" },
+        { "options { };", "options { udp-recvbuf-size 64K; udp-sndbuf-size 64K; };", "udp-recvbuf-size, udp-sndbuf-size" },
+        { "options { udp-recvbuf-size 64K; };", "options { };", "udp-receive-buffer" },
+        { "options { };", "options { tcp-window 64K; };", "tcp-window" },
+        { "options { tcp-window 64K; };", "options { };", "tcp-receive-buffer, tcp-send-buffer" },
+        { "options { tcp-window 64K; };", "options { tcp-receive-buffer 64K; tcp-send-buffer 32K; };", "tcp-send-buffer" },
+        { "options { tcp-window 64K; };", "options { tcp-window 32K; tcp-send-buffer 64K; };", "tcp-window" },
+        { "options { tcp-window 64K; };", "options { tcp-receive-buffer 64K; tcp-send-buffer 64K; };", "" },
+        { "options { };", "options { bind-address { 127.0.0.1; }; };", "bind-address" },
+        { "options { bind-address { 127.0.0.1; }; };", "options { listen-on { none; }; };", "listen-on" },
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        server_config_t from, to;
+        assert(parse_named_conf(names[i].from, &from) == 0 && parse_named_conf(names[i].to, &to) == 0);
+        buf[0] = '\0';
+        collect_restart_only_changes(&from, &to, buf, sizeof(buf));
+        if (strcmp(buf, names[i].want) != 0) printf("  \"%s\" -> \"%s\": '%s', expected '%s'\n", names[i].from, names[i].to, buf, names[i].want);
+        assert(strcmp(buf, names[i].want) == 0);
+        free_server_config_fields(&from);
+        free_server_config_fields(&to);
+    }
 }
 
 /* 0.7: how long an explicit reload waits for the readers of the configuration before: the longest program-timeout or forward-timeout of the
