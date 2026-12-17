@@ -173,7 +173,7 @@ DoH notes: like `dig`, the DNS message ID is random (RFC 8484 §4.1 recommends 0
 : Alias for `+proxy`, kept for `dig`/`kdig` compatibility; behaves identically.
 
 `+[no]keepopen`
-: Keep the TCP, TLS or HTTPS connection open between consecutive queries to the same server (RFC 7766 connection reuse), e.g. when several queries are given on the command line or in a batch file.
+: Keep the TCP, TLS or HTTPS connection open between consecutive queries to the same server (RFC 7766 connection reuse), e.g. when several queries are given on the command line or in a batch file. KariDNS closes a connection after one answer unless it has `tcp-connection-reuse yes;`: the second query on the same connection then fails with `end of file`.
 
 `+[no]dns64prefix`
 : Automatically query `ipv4only.arpa` for `AAAA` records to discover local DNS64 prefixes (RFC 7050). Known difference: `dig +dns64prefix` ignores `+noedns` and `+qr` for its lookups; `dag` applies them.

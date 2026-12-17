@@ -170,8 +170,7 @@ Legend:
 
 ## Verification Status Note
 
-The table was rewritten on 2026-10-08 after an RFC compliance audit of the server and tools and the fixes that
-followed it. Each statement above was checked against the source code and, for the cited sections, against the RFC
+Each statement above was checked against the source code and, for the cited sections, against the RFC
 text. Where a claim is backed by an automated test, the test is listed for that RFC in
 [`tests/TEST_MATRIX.md`](tests/TEST_MATRIX.md) section 2, for example:
 - ZONEMD: `tests/run_zonemd_val_test.sh` (RFC 8976 Appendix A.1–A.5) and `tests/run_karicheck_zonemd_ldns_test.sh`

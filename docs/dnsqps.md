@@ -51,7 +51,7 @@ dnsqps --reflect 127.0.0.1:15300 -l 2                # a reflector, for ceiling 
 | `+cd`, `+ad`, `+aa` | the CD, AD and AA flags (off by default) |
 | `+opcode=N` | the opcode, 0-15 (for tests) |
 | `+tcp`, `+vc`, `+notcp` | DNS over TCP (RFC 7766), a connection per query (dig's `+tcp`); for the whole run, not a query-file line; see DNS OVER TCP |
-| `+keepopen`, `+nokeepopen` | with `+tcp`: the connections stay open and carry many queries (dig's `+keepopen`) |
+| `+keepopen`, `+nokeepopen` | with `+tcp`: the connections stay open and carry many queries (dig's `+keepopen`). KariDNS closes a connection after one answer unless `tcp-connection-reuse yes;` is set: against a default KariDNS half of the queries of a `+keepopen` run are lost |
 | `+class=IN`/`CH`/`HS`/N | the query class (dnsqps's own option) |
 
 `+no` forms exist for each (`+nocd`, `+noedns`, `+nosubnet`, ...). A line of the query file may use all of them; at most 32 different option sets are kept per file.
