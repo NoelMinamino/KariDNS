@@ -386,7 +386,7 @@ kari_lost_diag() {
 # kari_ipc_diag KARICTL LOG : for a test that lost a query (or got a wrong answer under load) on a server it started.  KARICTL is the command that
 # reaches that server ("./karictl -c conf"), LOG its log.  Prints the drop counters between the routers and the workers that are not 0
 # (karictl ipcstats, 0.7: a query dropped there was never counted anywhere before) and the lines of the log about the IPC and UDP socket buffers
-# and the drops ("[IPC] WARNING ..." says a buffer did not get the size asked for).  So the next failure shows whether the loss was there.
+# and the drops ("[IPC] ... asked N, got M", at debug 1 since 0.7.1, says a buffer did not get the size asked for; ipcbuf.*.got has the sizes).  So the next failure shows whether the loss was there.
 kari_ipc_diag() {
     _kid_ctl=$1
     _kid_log=$2

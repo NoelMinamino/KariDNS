@@ -4401,7 +4401,6 @@ static void test_sockbuf_set(void) {
     assert(sockbuf_limit_for(2097152) == 1864135);                   // the stock 2 MB
     assert(sockbuf_maxsockbuf_for(2048) == 2304);
     assert(sockbuf_maxsockbuf_for(4194304) == 4718592);              // what the 4 MB default needs
-    assert(sockbuf_short_level(true) == LOG_WARNING && sockbuf_short_level(false) == LOG_NOTICE);   // 0.7: a written size the kernel does not give: WARNING; the default: NOTICE
     for (unsigned long n = 1; n < 20000000UL; n = n * 3 + 7) assert(sockbuf_limit_for(sockbuf_maxsockbuf_for(n)) >= n);
 
     int s = socket(AF_INET, SOCK_DGRAM, 0);
@@ -6443,10 +6442,10 @@ static void test_log_hand_off_after_priv_dir_check(void) {
 // ----------------------------------------------------------------------------
 static char *klog_slurp(const char *path) {
     FILE *f = fopen(path, "r");
-    char *buf = calloc(1, 262144);
+    char *buf = calloc(1, 2097152);
     assert(buf);
     if (f) {
-        size_t n = fread(buf, 1, 262143, f);
+        size_t n = fread(buf, 1, 2097151, f);
         buf[n] = '\0';
         fclose(f);
     }
@@ -6713,6 +6712,87 @@ static void test_klog_site_rate(void) {
     unlink(p);
     rmdir(dir);
     printf("  -> the rate limit of a call site passed.\n");
+}
+
+/* 0.7.1: the messages of the configuration are kept while it is read and written once, through the routing in force at the end */
+static void test_klog_hold(void) {
+    printf("[TEST] Logging: the messages of the configuration are kept until its logging is in force (0.7.1)...\n");
+    char dir[] = "/tmp/karidns_klog_hold_XXXXXX";
+    assert(mkdtemp(dir));
+    char conf[1024], p_old[300], p_new[300], p_err[300];
+    snprintf(p_old, sizeof(p_old), "%s/old.log", dir);
+    snprintf(p_new, sizeof(p_new), "%s/new.log", dir);
+    snprintf(p_err, sizeof(p_err), "%s/stderr", dir);
+    snprintf(conf, sizeof(conf), "logging { channel o { file \"%s\"; print-category yes; print-severity yes; }; category default { o; }; };", p_old);
+    klog_install_conf(conf);
+
+    klog_hold_begin(klog_category_for_message);
+    assert(klog_debug_has_reader());
+    errno = ENOENT;
+    kdns_syslog(LOG_WARNING, "[Config] a %s warning: %m", "100%");
+    kdns_syslog(LOG_DEBUG, "[Config] a debug line");
+    kdns_syslog(LOG_ERR, "[Logging] an error");
+    kdns_logc(LOGC_NOTIFY, LOG_NOTICE, "[Config] a category given");
+    assert(klog_lines(p_old) == 0);
+    /* the configuration is in force: its channels take what was kept, debug 1 included */
+    snprintf(conf, sizeof(conf), "logging { channel n { file \"%s\"; severity debug 1; print-category yes; print-severity yes; }; category default { n; }; };", p_new);
+    klog_install_conf(conf);
+    klog_hold_end(true);
+    const char *want = "config: warning: [Config] a 100% warning: No such file or directory\n"
+                       "config: debug 1: [Config] a debug line\n"
+                       "general: error: [Logging] an error\n"
+                       "notify: notice: [Config] a category given\n";
+    klog_expect(p_new, want);
+    assert(klog_lines(p_old) == 0);
+    klog_hold_end(true);                       /* nothing is kept: nothing is written again */
+    klog_hold_exit();
+    klog_expect(p_new, want);
+
+    klog_hold_begin(klog_category_for_message);
+    kdns_syslog(LOG_WARNING, "[Config] not wanted");
+    klog_hold_end(false);
+    klog_expect(p_new, want);
+
+    /* the bound: the lines over it are counted, for each kind, and an error is written at once */
+    klog_hold_begin(klog_category_for_message);
+    for (int i = 0; i < KLOG_HOLD_MAX + 3; i++) kdns_syslog(LOG_INFO, "[Config] line %d", i);
+    for (int i = 0; i < KLOG_HOLD_MAX + 2; i++) kdns_syslog(LOG_DEBUG, "[Config] debug line %d", i);
+    assert(klog_lines(p_new) == 4);
+    kdns_syslog(LOG_ERR, "[Config] an error over the bound");
+    assert(klog_lines(p_new) == 5);
+    klog_hold_exit();
+    assert(klog_lines(p_new) == 5 + 2 * KLOG_HOLD_MAX + 2);
+    char *s = klog_slurp(p_new);
+    assert(strstr(s, "config: warning: [Config] 3 more message(s) about the configuration could not be kept"));
+    assert(strstr(s, "config: debug 1: [Config] 2 more debug message(s) about the configuration could not be kept"));
+    free(s);
+
+    /* while the server starts an error reaches syslog (here: its copy on standard error) also when the category has a file only; a warning does not */
+    setenv("KARIDNS_NOSYSLOG", "1", 1);
+    klog_nosyslog_from_env("t");
+    fflush(stderr);
+    int saved = dup(STDERR_FILENO), efd = open(p_err, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    assert(saved >= 0 && efd >= 0 && dup2(efd, STDERR_FILENO) >= 0);
+    close(efd);
+    klog_install_conf(conf);
+    klog_set_starting(true);
+    kdns_syslog(LOG_ERR, "[Startup] refused");
+    kdns_syslog(LOG_WARNING, "[Startup] a warning");
+    klog_set_starting(false);
+    kdns_syslog(LOG_ERR, "[Startup] after the start");
+    dup2(saved, STDERR_FILENO);
+    close(saved);
+    unsetenv("KARIDNS_NOSYSLOG");
+    klog_nosyslog_from_env("t");
+    s = klog_slurp(p_err);
+    assert(strncmp(s, "t ", 2) == 0 && strstr(s, " - - [Startup] refused\n") && !strstr(s, "warning") && !strstr(s, "after"));
+    free(s);
+
+    unlink(p_old);
+    unlink(p_new);
+    unlink(p_err);
+    rmdir(dir);
+    printf("  -> the kept messages passed.\n");
 }
 
 static void test_klog_routing(void) {
@@ -11502,6 +11582,7 @@ int main(void) {
         test_klog_categories_levels_lines();
         test_klog_format();
         test_klog_routing();
+        test_klog_hold();
         test_klog_site_rate();
         test_klog_debug_level();
         test_klog_aux_state();
@@ -11617,6 +11698,7 @@ int main(void) {
     test_klog_categories_levels_lines();
     test_klog_format();
     test_klog_routing();
+    test_klog_hold();
     test_klog_site_rate();
     test_klog_debug_level();
     test_klog_aux_state();

@@ -60,6 +60,10 @@ void dns_vdiag_plain(FILE *fp, const char *fmt, va_list ap);
 /* "[OK] ..." on stdout (a check that passed, no diagnostic): printed in text mode, dropped in JSON mode */
 void dns_vdiag_ok(const char *fmt, va_list ap);
 
+/* The server (0.7.1): the text path prints nothing.  Every message of the parser is a syslog() line too (tests/check_log_twins.pl), and the server
+ * writes that one, once, where its `logging` statement says (dns_log.h klog_hold_begin()). */
+void dns_diag_set_silent(bool silent);
+
 /* ---- JSON mode (karicheck --json) ---- */
 /* JSON mode is on and not suspended */
 bool dns_diag_json_enabled(void);

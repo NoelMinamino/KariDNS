@@ -184,6 +184,12 @@ static struct {
 static FILE *g_codelog;
 #endif
 
+static bool g_silent;   /* dns_diag_set_silent() */
+
+void dns_diag_set_silent(bool silent) {
+    g_silent = silent;
+}
+
 bool dns_diag_json_enabled(void) {
     return g.json && !g.suspended;
 }
@@ -365,6 +371,7 @@ void dns_vdiag(int sev, dns_diag_code_t code, const char *file, long line, const
         json_store(sev, code, file, line, fmt, ap);
         return;
     }
+    if (g_silent) return;
     int s = sev & DIAG_SEV_MASK;
     if (s > DIAG_INFO) s = DIAG_INFO;
     FILE *fp = s == DIAG_INFO && !(sev & DIAG_STDERR) ? stdout : stderr;
@@ -430,7 +437,7 @@ void dns_diag_at(int sev, dns_diag_code_t code, const char *loc, const char *fmt
 
 void dns_vdiag_detail(const char *fmt, va_list ap) {
     if (!dns_diag_json_enabled()) {
-        vfprintf(stderr, fmt, ap);
+        if (!g_silent) vfprintf(stderr, fmt, ap);
     } else if (g.nmsgs > 0 && g.dropped == 0) {
         diag_msg_t *m = &g.msgs[g.nmsgs - 1];
         if (!m->text) return;
