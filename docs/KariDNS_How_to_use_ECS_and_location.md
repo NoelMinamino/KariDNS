@@ -241,7 +241,7 @@ KariDNS solves this with **Extended AXFR**:
   - KariDNS sends the zone **as the requester sees it now** (the way `axfrdns` of djbdns does): the unrestricted records, plus the records whose tinydns location or `$LOCATION` tag matches the requester's address and whose tinydns time stamp is active. Records of other locations and tags are not sent, and neither are `$ECS-SUBNET`-tagged records (a transfer has no client subnet). A tinydns countdown record is sent with TTL 2.
   - The opening and closing SOA is the first SOA the requester sees (a zone can have one SOA per location or tag, all with one serial; see karidns(8) "Several SOA records"); every other SOA record is left out. A requester that sees no SOA is refused (REFUSED, AA=0, EDE 18).
   - KariDNS hides all internal CLASS `65302` directive markers, locations, tags and time stamps: the standard slave receives a clean, compliant zone.
-  - This prevents the records of other locations and tags, and unknown meta-records, from leaking to external secondary servers. (Before B8t-1 only the unrestricted records were sent.)
+  - This prevents the records of other locations and tags, and unknown meta-records, from leaking to external secondary servers.
   - A standard IXFR of a zone with such records is answered with the whole zone (RFC 1995 §4).
 
 ---
@@ -288,8 +288,8 @@ dag example.com AXFR @127.0.0.1 -p 53 +tcp
 
 ## 8. Architectural Guarantees
 
-- **Zero Hot-Path Allocations (Rule 1)**: Tag resolution and prefix matching are implemented with bitwise comparisons and stack buffers; no `malloc` or `free` calls occur during query processing.
-- **Capsicum Sandbox Safety (Rule 2)**: All tags and network structures are compiled prior to sandbox entry (`cap_enter(2)`).
+- **No Allocation on the Query Path**: Tag resolution and prefix matching are implemented with bitwise comparisons and stack buffers; no `malloc` or `free` calls occur during query processing.
+- **Capsicum Sandbox**: All tags and network structures are compiled prior to sandbox entry (`cap_enter(2)`).
 - **Lock-Free RCU Updates**: Dynamic zone reloads (`karictl reload`) swap arena snapshots atomically, ensuring zero-downtime steering updates.
 
 ---

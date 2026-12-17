@@ -12,7 +12,7 @@ KariDNS is an authoritative DNS server designed for FreeBSD, developed in collab
 ## Architecture & Design
 
 - **Privilege-Separated Processes & Capsicum Sandboxing:**
-  - **Frontend:** Creates every UDP socket before the processes are forked and sends all UDP replies; the Backend workers receive the UDP queries on receive-only sockets (Capsicum `CAP_RECV`) handed over before the fork (`udp-receive backend`, the default; `udp-receive frontend` lets the routers read them, as before 0.7) (one router process up to 3 CPUs, from 4 CPUs on half of the CPUs the server may run on, at most 8; `router-threads` / `worker-threads` set them).
+  - **Frontend:** Creates every UDP socket before the processes are forked and sends all UDP replies; the Backend workers receive the UDP queries on receive-only sockets (Capsicum `CAP_RECV`) handed over before the fork (`udp-receive backend`, the default; `udp-receive frontend` lets the routers read them) (one router process up to 3 CPUs, from 4 CPUs on half of the CPUs the server may run on, at most 8; `router-threads` / `worker-threads` set them).
   - **Backend:** Enters Capsicum capability mode (`cap_enter()`) to parse DNS queries and generate responses without direct filesystem or network socket creation privileges. Zone and configuration files are reloaded using pre-opened directory descriptors (`openat`/`renameat`).
   - A supervisor process starts and monitors the others, and a small connect broker opens the outbound connections the sandboxed backend needs (zone transfers from a primary, forward zones, dnstap reconnection).
 - **Memory Arenas:**
@@ -53,6 +53,8 @@ KariDNS is an authoritative DNS server designed for FreeBSD, developed in collab
   - For detailed configuration, usage, and examples, see **[KariDNS: Client Geolocation & Subnet Steering Guide](docs/KariDNS_How_to_use_ECS_and_location.md)**.
 - **Logging:** BIND 9.20 `logging { channel ...; category ...; }`: the operational messages (transfers, NOTIFY, updates, TSIG errors, configuration, ...) go to the categories of BIND and from there to files, syslog, stderr or nowhere, with severities and `print-time` formats; `querylog` switches the query log. Query and response logs are written through per-worker ring buffers by a separate logger thread (rate-limited with `query-log-max-qps`), with size- and date-based rotation. **dnstap** output (Frame Streams over a UNIX socket) is also available.
 - **Catalog Zones (RFC 9432):** Member zones listed in a catalog zone are served as secondary zones automatically.
+- **Database Zones & the Zone Store:** `options { database { ... }; }` serves zones from a PowerDNS 5.1 database (SQLite3 or PostgreSQL; ALIAS records are expanded through `alias-resolver`) that `karidns-dbloader` reads. The server keeps the zones as images in a zone store on disk (`/var/db/karidns/store`, on by default), so that its memory hardly depends on the number of zones (`memory-limit`), a restart serves at once, and secondary zones keep their last good copy across restarts. A query for data that is still being loaded is dropped, not answered SERVFAIL (`not-ready-answer`). See [karidns(8)](docs/karidns.md), [karidns-dbloader(8)](docs/karidns-dbloader.md) and the first fill of the store in [docs/UPGRADING.md](docs/UPGRADING.md).
+- **Not supported:** the server has no TLS listener: no DoT, DoH or zone transfer over TLS (XoT); only the client `dag` speaks TLS and HTTPS. `type program` zones are for tests only (the plugin runs outside the Capsicum sandbox).
 
 ---
 
@@ -64,7 +66,8 @@ KariDNS implements specifications according to official IETF RFC standards. For 
 - **[Client Geolocation & Subnet Steering Guide (ECS & Location)](docs/KariDNS_How_to_use_ECS_and_location.md)**
 - **['type program' Zone Plugin Guide](docs/KariDNS_how_to_use_type_program_zone.md)**
 - **[Installation & Multi-Platform Distribution Guide (FreeBSD, Linux, macOS, Homebrew)](docs/distribution.md)**
-- **[Release notes (CHANGES.md)](CHANGES.md)** and **[Upgrading from 0.6 to 0.7](docs/UPGRADING.md)**
+- **[Release notes (CHANGES.md)](CHANGES.md)** and **[Upgrading from 0.6.2 to 0.7](docs/UPGRADING.md)**
+- **[Moving to KariDNS from BIND, PowerDNS, tinydns, NSD or Knot DNS](docs/MIGRATING.md)**
 
 ---
 
@@ -94,7 +97,7 @@ KariDNS natively parses, validates, and serializes the following standard and ex
 The main authoritative DNS server daemon. For detailed architecture and configuration options, see the **[karidns(8) Manual](docs/karidns.md)**.
 
 ### 2. `karictl`
-An authenticated management tool (RNDC-style) that communicates with the server over a UNIX domain socket using an HMAC challenge-response (HMAC-SHA256 by default). Besides the commands below it provides `reconfig`, `zonestatus`, per-zone statistics (`observatory`) and `tsig-keygen`. For command reference and configuration details, see the **[karictl(8) Manual](docs/karictl.md)**.
+An authenticated management tool (RNDC-style) that communicates with the server over a UNIX domain socket using an HMAC challenge-response (HMAC-SHA256 by default). Besides the commands below it provides `reconfig`, `zonestatus`, `observatory` (per-zone statistics), `stats` and `ipcstats` (counters), `dbstatus` (database zones), `store` (the zone store: state, `compact`, `checkpoint`, `scrub`), `rollback`, `trace` / `notrace` and `tsig-keygen`. For command reference and configuration details, see the **[karictl(8) Manual](docs/karictl.md)**.
 
 ```sh
 # Check server status
@@ -134,6 +137,9 @@ Query analytics outside the server: it receives the dnstap stream of `karidns` o
 ./karidns-tapstat -s /var/run/karidns/tapstat.sock -z example.com -i 60 -f prom -o /var/tmp/karidns_tapstat.prom
 ```
 
+### 3a1. `karidns-dbloader` (database packages)
+The process the server starts for `database { }`: it reads the PowerDNS 5.1 tables (SQLite3 or PostgreSQL) and sends the zones to the server; `--check` and `--dump` are for the administrator, and `karicheck db` runs the check. Normally you do not start it yourself. See the **[karidns-dbloader(8) Manual](docs/karidns-dbloader.md)**.
+
 ### 3b. `karidns-zone` (database packages)
 The importer and exporter for zones in a PowerDNS 5.1 database (SQLite3 or PostgreSQL): `import` writes a zone file or a tinydns data file into the database in one transaction (with the checks of `karicheck`, the `check-*` options and size limits of the configuration, and a read-back through the loader's reader before the commit), `export` writes a zone, or every zone (`--all --dir`, a backup), as a zone file in canonical order. It runs as an ordinary user. See the **[karidns-zone(8) Manual](docs/karidns-zone.md)**.
 
@@ -158,6 +164,11 @@ A Node.js service, the HTTP API of a KariDNS database (PostgreSQL or SQLite3) un
 karidns-webadmin --create-admin admin --bootstrap-conninfo-file /usr/local/etc/karidns/owner.conninfo   # PostgreSQL; SQLite3 needs no option
 karidns-webadmin --check -c /usr/local/etc/karidns/karidns-webadmin.conf
 ```
+
+### 3e. `dnsqps`
+A DNS load generator (UDP and TCP, open and closed loop; sendto, `mmsg`, AF_XDP and netmap back ends; agents and a controller to drive several hosts), for measuring a server you operate. See the **[dnsqps(1) Manual](docs/dnsqps.md)**.
+
+Measured figures of KariDNS beside NSD, Knot DNS, BIND and PowerDNS, with their conditions: **[docs/benchmarks.md](docs/benchmarks.md)**.
 
 ### 4. `dag` (DNS Anomaly Generator)
 A test client, protocol debugger, and packet fuzzer for DNS servers. For full option specifications and fuzzing modes, see the **[dag(1) Manual](docs/dag.md)**.
@@ -227,8 +238,8 @@ KariDNS and its tools are distributed as pre-built packages for FreeBSD, Linux, 
 
 > [!IMPORTANT]
 > **Platform Support Scope:**
-> - **FreeBSD (Full Suite):** Includes the authoritative server daemon (`karidns`), management tool (`karictl`), syntax validator (`karicheck`), and DNS testing client (`dag`), along with sample configs and `rc.d` service scripts.
-> - **Linux, macOS & Windows (Client Only):** Since `karidns` relies on FreeBSD-native kernel features (`kqueue`, `Capsicum`), non-FreeBSD platforms distribute **`dag` only** (as an ultra-fast, feature-rich DNS query tool and fuzzer alternative to `dig`). macOS packages are built for Apple Silicon (arm64) only; on Intel Macs use Homebrew or build from source.
+> - **FreeBSD (Full Suite):** Includes the authoritative server daemon (`karidns`), management tool (`karictl`), syntax validator (`karicheck`), `karidns-tapstat`, and the DNS tools `dag` and `dnsqps`, along with sample configs and `rc.d` service scripts. Packages with the database loader (`karidns-sqlite3`, `karidns-postgresql`, `karidns-db`) and the daemons `karidns-signer` and `karidns-webadmin` are described in the [Distribution Guide](docs/distribution.md).
+> - **Linux, macOS & Windows (Client Tools Only):** Since `karidns` relies on FreeBSD-native kernel features (`kqueue`, `Capsicum`), non-FreeBSD platforms distribute the client tools **`dag`** (an ultra-fast, feature-rich DNS query tool and fuzzer alternative to `dig`) and **`dnsqps`** (the load generator). Linux packages exist for x86_64 and aarch64. macOS packages are built for Apple Silicon (arm64) only; on Intel Macs use Homebrew or build from source.
 
 ### 1. FreeBSD Installation (`karidns` Full Suite)
 
@@ -264,18 +275,18 @@ service karidns start
 
 ---
 
-### 2. macOS Installation (`dag` only)
+### 2. macOS Installation (`dag` and `dnsqps`)
 
 #### Option A: Generic Tarball (.tar.gz) [Apple Silicon]
 ```sh
 curl -LO https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/dag-?.?.?-macos-arm64.tar.gz
 tar -xzf dag-?.?.?-macos-arm64.tar.gz
-sudo cp dag-?.?.?/dag /usr/local/bin/
+sudo cp dag-?.?.?/dag dag-?.?.?/dnsqps /usr/local/bin/
 ```
 
 #### Option B: Standalone DMG (.dmg) [Apple Silicon]
 1. Download `dag-?.?.?-macos-arm64.dmg` from GitHub Releases.
-2. Double-click the DMG and copy `bin/dag` to `/usr/local/bin` (or your preferred `$PATH`).
+2. Double-click the DMG and copy `bin/dag` and `bin/dnsqps` to `/usr/local/bin` (or your preferred `$PATH`).
 
 #### Option C: Homebrew Tap (Apple Silicon and Intel; builds from source)
 ```sh
@@ -284,7 +295,7 @@ brew install NoelMinamino/tap/dag
 
 ---
 
-### 3. Linux Installation (`dag` only)
+### 3. Linux Installation (`dag` and `dnsqps`)
 
 #### RPM-based (RHEL 9, Rocky Linux 9, AlmaLinux 9, Fedora)
 ```sh
@@ -306,12 +317,14 @@ sudo dpkg -i dag_?.?.?_amd64.deb
 ```sh
 curl -LO https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/dag-?.?.?-linux-x86_64.tar.gz
 tar -xzf dag-?.?.?-linux-x86_64.tar.gz
-sudo cp dag-?.?.?/dag /usr/local/bin/
+sudo cp dag-?.?.?/dag dag-?.?.?/dnsqps /usr/local/bin/
 ```
+
+On aarch64 use the files with `aarch64` (`dag-?.?.?-1.el9.aarch64.rpm`, `dag_?.?.?_arm64.deb`, `dag-?.?.?-linux-aarch64.tar.gz`).
 
 ---
 
-### 4. Windows Installation (`dag.exe` only)
+### 4. Windows Installation (`dag.exe` and `dnsqps.exe`)
 
 Download `dag-?.?.?-windows-x86_64.zip` from [GitHub Releases](https://github.com/NoelMinamino/KariDNS/releases).
 
@@ -329,7 +342,7 @@ For complete packaging details and checksum verification, see the **[Distributio
 ## Building from Source
 
 ### Prerequisites
-- **Operating System:** FreeBSD (for full suite), Linux / macOS / Windows (MSYS2 UCRT64) (for `dag` client)
+- **Operating System:** FreeBSD (for full suite), Linux / macOS / Windows (MSYS2 UCRT64) (for the `dag` and `dnsqps` clients)
 - **Compiler:** Clang or GCC (C11 support required)
 - **Libraries:** OpenSSL (`libcrypto`, `libssl`), `zlib`, `libidn2` (optional, for IDN support), `pthread`
 
@@ -341,7 +354,7 @@ make all
 ```
 `make` alone still works on FreeBSD and Linux (BSD make and GNU make 4), as it always did; GNU make 3.81 (macOS) needs `./configure` first.
 
-To compile all utilities on FreeBSD (`karidns`, `dag`, `karictl`, `karicheck`):
+To compile all utilities on FreeBSD (`karidns`, `dag`, `karictl`, `karicheck`, `karidns-tapstat`, `dnsqps`):
 ```sh
 make all
 ```
@@ -352,9 +365,9 @@ make karidns-dbloader karidns-zone DB_DRIVERS="sqlite3 postgresql"
 
 `karidns-signer` (the signer daemon, [manual](docs/karidns-signer.md)) is Node.js and is not built: `cd signer && npm ci --ignore-scripts`, then `node signer/bin/karidns-signer.js --check -c <config>`; it needs Node 22.13 or newer and BIND 9.20's `dnssec-keygen` and `dnssec-signzone`. `karidns-webadmin` (the API, [manual](docs/karidns-api.md)) is the same: `cd webadmin && npm ci --ignore-scripts`, then `node webadmin/bin/karidns-webadmin.js --check -c <config>`; Node 22.13 or newer, `karidns-zone` and `karicheck`.
 
-To compile only the `dag` client (on Linux, macOS, Windows MSYS2, or FreeBSD):
+To compile only the client tools (on Linux, macOS, Windows MSYS2, or FreeBSD):
 ```sh
-make dag
+make dag dnsqps
 ```
 
 The default build uses `-march=native`; use `./configure --march=none` (or `make MARCH_FLAGS= ...`) for a binary that runs on other CPUs of the same architecture.

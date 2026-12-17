@@ -1,4 +1,4 @@
-.TH DAG 1 "2026-12-16" "KariDNS" "KariDNS Manual"
+.TH DAG 1 "2026-12-17" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dag.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dag \- DNS Anomaly Generator, Protocol Inspector, and Multi-Server Verification
@@ -284,7 +284,9 @@ identically.
 \fB+[no]keepopen\fR
 Keep the TCP, TLS or HTTPS connection open between consecutive queries to the
 same server (RFC 7766 connection reuse), e.g. when several queries are given on
-the command line or in a batch file.
+the command line or in a batch file. KariDNS closes a connection after one
+answer unless it has \fBtcp\-connection\-reuse yes;\fR: the second query on the
+same connection then fails with \fBend of file\fR.
 .TP 8
 \fB+[no]dns64prefix\fR
 Automatically query \fBipv4only.arpa\fR for \fBAAAA\fR records to discover local

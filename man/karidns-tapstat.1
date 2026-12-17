@@ -1,4 +1,4 @@
-.TH KARIDNS\-TAPSTAT 1 "2026-11-28" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-TAPSTAT 1 "2026-12-17" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-tapstat.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-tapstat \- Aggregates the dnstap stream of \fBkaridns\fR into periodic
@@ -168,16 +168,16 @@ file's group; any other is refused with a message on standard error. A mode with
 the 16 places, so it is accepted with a warning only.
 .TP 8
 \fB\-u user\fR
-The only sender allowed (0.7, tools review T4-L5): a user name or a numeric uid,
-repeatable up to 16 times. \fBkaridns\fR connects as the user it runs as
-(\fBoptions { user }\fR), at its start after the privilege drop and through its
-connect broker when it reconnects, so \fB\-u\fR with that user admits
-\fBkaridns\fR and refuses every other local user that the socket mode lets in,
-root and the members of the socket's group included. A refused sender is
-reported on standard error and counted (\fBsenders refused\fR in the
-summary). \fB\-u\fR needs the peer's credentials (\fBLOCAL_PEERCRED\fR on
-FreeBSD, \fBSO_PEERCRED\fR on Linux); on a system without them \fB\-u\fR is a
-usage error and the socket mode alone decides, as without \fB\-u\fR.
+The only sender allowed: a user name or a numeric uid, repeatable up to 16
+times. \fBkaridns\fR connects as the user it runs as (\fBoptions { user }\fR),
+at its start after the privilege drop and through its connect broker when it
+reconnects, so \fB\-u\fR with that user admits \fBkaridns\fR and refuses every
+other local user that the socket mode lets in, root and the members of the
+socket's group included. A refused sender is reported on standard error and
+counted (\fBsenders refused\fR in the summary). \fB\-u\fR needs the peer's
+credentials (\fBLOCAL_PEERCRED\fR on FreeBSD, \fBSO_PEERCRED\fR on Linux); on a
+system without them \fB\-u\fR is a usage error and the socket mode alone
+decides, as without \fB\-u\fR.
 .TP 8
 \fB\-l rate\fR
 The bytes per second one sender may send, with \fBK\fR, \fBM\fR or \fBG\fR
@@ -198,10 +198,10 @@ floods does not keep the others out. A connection whose handshake is not done is
 read while its sender is paused: exactly the rest of the control frame it is in,
 counted against the bucket, never a data frame behind it. So a second connection
 of a throttled sender gets its \fBACCEPT\fR at once, and its data waits for the
-rate (0.7; before, the first connection took every refill and the second one
-waited for it to finish). A dnstap message of \fBkaridns\fR takes a few hundred
-bytes, so \fB64M\fR is some 200,000 messages a second; raise \fB\-l\fR for a
-busier server.
+rate (before, the first connection took every refill and the second one waited
+for it to finish). A dnstap message of \fBkaridns\fR takes a few hundred bytes,
+so \fB64M\fR is some 200,000 messages a second; raise \fB\-l\fR for a busier
+server.
 .TP 8
 \fB\-w seconds\fR
 Close a sender that has sent nothing for this long after the handshake, 1 to

@@ -1,4 +1,4 @@
-.TH KARIDNS\-ZONE 8 "2026-12-11" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-ZONE 8 "2026-12-17" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-zone.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-zone \- writes a zone file into a PowerDNS 5.1 database (\fBimport\fR)
@@ -116,8 +116,7 @@ is \fBNATIVE\fR (what \fBpdnsutil load\-zone\fR creates), or \fBMASTER\fR with
 \fB\-\-type MASTER\fR. A zone whose \fBdomains.type\fR is not \fBNATIVE\fR or
 \fBMASTER\fR is not a zone the server serves from records: the import goes on,
 with the warning \fBdb.import.not\-primary\fR, and the records are read back as
-a primary zone's all the same (0.7: they used to be written unchecked, and a
-change of \fBdomains.type\fR to \fBMASTER\fR would have served them).
+a primary zone's all the same.
 .SS Modes
 .TP 8
 \fB\-\-mode replace\fR (the default)
@@ -164,11 +163,10 @@ A new zone takes the file's serial. A merge or a \fB\-\-types\fR import that
 does not write the SOA does not touch the serial.
 .SS Signer mode (\-\-signer)
 \fBkaridns\-zone import \-\-signer <zone> <file>\fR writes a zone that
-\fBkaridns\-signer\fR signed (0.6.0 item C). The file is the zone as
-\fBdnssec\-signzone\fR wrote it from an \fBexport\fR of the zone; the tool takes
-from it the DNSSEC records and nothing else, so it works with the rights of the
-signer role alone (below) and cannot change the data of the zone. In ONE
-transaction:
+\fBkaridns\-signer\fR signed. The file is the zone as \fBdnssec\-signzone\fR
+wrote it from an \fBexport\fR of the zone; the tool takes from it the DNSSEC
+records and nothing else, so it works with the rights of the signer role alone
+(below) and cannot change the data of the zone. In ONE transaction:
 .IP 1. 4
 The \fBRRSIG\fR, \fBNSEC\fR, \fBNSEC3\fR, \fBNSEC3PARAM\fR and \fBDNSKEY\fR
 records of the database are replaced by the file's, in the layout PowerDNS
@@ -290,10 +288,9 @@ null. SQLite3: \fBseq_first\fR and \fBseq_last\fR are the first and the last
 write lock, so all rows between them are its own; both null when it wrote no
 row, and \fBxid\fR is null).
 .IP \(bu 2
-\fBgeneration\fR (0.7) is the zone generation
-(\fBkaridns_zone_state.generation\fR) as the write leaves it, read in its
-transaction after its own writes; null when the database has no
-\fBkaridns_zone_state\fR. The signer stores it as
+\fBgeneration\fR is the zone generation (\fBkaridns_zone_state.generation\fR) as
+the write leaves it, read in its transaction after its own writes; null when the
+database has no \fBkaridns_zone_state\fR. The signer stores it as
 \fBkaridns_signer_state.signed_generation\fR: the zone waits for the signer
 while its generation is another (karidns-signer.md). PostgreSQL: the transaction
 is REPEATABLE READ, so a writer that commits after its snapshot and changed the
@@ -535,7 +532,7 @@ always, with the codes of \fBkaricheck(8)\fR.
 .PP
 \fB\fB\-\-types\-list\fB\fR prints the record types a change file may name, one
 per line (with \fB\-\-json\fR: the key \fBtypes\fR, \fB"command": "types"\fR).
-.SS render (0.6.0 item F, the WebAdmin GUI)
+.SS render
 \fBkaridns\-zone render \-\-json <zone>\fR turns \fBstored PowerDNS records\fR
 into the text a change file takes as \fBrdata\fR. It reads no database and no
 configuration: it is a filter, and it is what the WebAdmin API runs (one run for
@@ -589,7 +586,7 @@ required, and no other option is (the answer is a document of the schema of
 \fBkaricheck \-\-json\fR, \fB"command": "render"\fR). The input path is fuzzed
 (\fBtests/fuzz/fuzz_zone_changes.c\fR, which also checks that a rendered text is
 one safe line that renders again, to a fixed point).
-.SS idn (0.7, the WebAdmin)
+.SS idn (the WebAdmin)
 \fBkaridns\-zone idn \-\-json\fR converts internationalized names exactly as
 \fBdig +idnin\fR and \fBdig +idnout\fR do. The WebAdmin API runs it, once per
 request, for the names given in Unicode and for the names it shows with their
@@ -773,7 +770,7 @@ at N and as many again, at most 64 Ki more, \fB$GENERATE\fR and \fB$INCLUDE\fR
 included), and refused when it has more than N records after the records out of
 the zone are dropped, as the server counts. It bounds the input, not the zone
 (the zone read back keeps the limits of the configuration). The WebAdmin passes
-its \fBmax\-input\-records\fR (0.7): a dry run costs some kilobytes of memory a
+its \fBmax\-input\-records\fR: a dry run costs some kilobytes of memory a
 record.
 .TP 8
 \fB\-\-types\-list\fR
@@ -809,10 +806,8 @@ file that appeared in between is never replaced. Output files are never opened
 through a symbolic link: an existing link is not followed (without
 \fB\-\-force\fR it is an error, with \fB\-\-force\fR the link itself is
 replaced). A file that \fB\-\-force\fR replaces keeps its permission bits; a new
-file gets \fB0666\fR less the umask (0.7: a replaced file used to get that as
-well, so a \fB0600\fR backup became readable by everyone under the usual
-umask). With \fB\-\-json\fR the zone text cannot go to standard output: give a
-file.
+file gets \fB0666\fR less the umask. With \fB\-\-json\fR the zone text cannot go
+to standard output: give a file.
 .PP
 \fB\fBexport \-\-all \-\-dir DIR\fB\fR writes \fB<name>.zone\fR (BIND format) or
 \fB<name>.tinydns\fR (a tinydns data file) for every primary zone, in the order
@@ -1127,10 +1122,9 @@ the NSEC3 records, so the file serves it as the database did. Remove the
 .SH LIMITS
 .IP \(bu 2
 \fBimport\fR reads up to 64 MiB from standard input and a zone file of up to 256
-MiB (the server's limit for a zone file and an \fB$INCLUDE\fR; since 0.7, a
-larger file used to be read whole). A zone file read from standard input cannot
-use \fB$INCLUDE\fR (there is no directory to read from;
-\fBzone.include\-stdin\fR).
+MiB (the server's limit for a zone file and an \fB$INCLUDE\fR a larger file used
+to be read whole). A zone file read from standard input cannot use
+\fB$INCLUDE\fR (there is no directory to read from; \fBzone.include\-stdin\fR).
 .IP \(bu 2
 One zone per \fBimport <zone> <file>\fR: a BIND-format file with several zones
 is not split. \fBimport \-\-all\fR reads tinydns data files only.

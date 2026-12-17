@@ -62,7 +62,7 @@ Unlike traditional CGI-like designs, KariDNS **does not fork or execute a new pr
    - Access to each plugin's STDIN and STDOUT is serialized with a per-plugin mutex, ensuring request and response stream order integrity across concurrent pool threads. A plugin therefore handles one query at a time; a slow plugin ties up pool threads, not the query workers.
 
 3. **Fault Tolerance and Deadline Monitoring**
-   - Each query is assigned a single deadline based on `program-timeout` (default: 3000 ms since 0.7, was 2000; counted from when KariDNS read the query, so the time the query waited in KariDNS's queue of asynchronous threads comes off the plugin's share, and a query with less than 100 ms of it left is dropped without an answer), shared by all reads and writes of that exchange. If the plugin does not respond within this deadline, KariDNS stops waiting and synthesizes a `SERVFAIL` response to the client.
+   - Each query is assigned a single deadline based on `program-timeout` (default: 3000 ms was 2000; counted from when KariDNS read the query, so the time the query waited in KariDNS's queue of asynchronous threads comes off the plugin's share, and a query with less than 100 ms of it left is dropped without an answer), shared by all reads and writes of that exchange. If the plugin does not respond within this deadline, KariDNS stops waiting and synthesizes a `SERVFAIL` response to the client.
    - Every failed exchange (timeout, broken pipe, a declared response length above 65,535) increments a counter of consecutive failures, and a successful exchange resets it. When the counter reaches `program-max-failures` (default: 5), KariDNS kills the process (`SIGKILL`) and marks the zone dead: it answers `SERVFAIL` until the manager has started the plugin again, with the same waits as for a plugin that exited (see Restarts above).
 
 4. **Transparent Binary Wire Passthrough & Truncation**
@@ -184,7 +184,7 @@ zone "dynamic.example.com." {
     # OS user under which the plugin process runs (optional; defaults to options.user)
     program-user "nobody";
 
-    # Plugin response timeout in milliseconds, 1..30000 (default: 2000; 0 or above 30000 is a configuration error)
+    # Plugin response timeout in milliseconds, 1..30000 (default: 3000; 0 or above 30000 is a configuration error)
     program-timeout 1500;
 
     # Maximum consecutive communication failures before isolation (default: 5)

@@ -1780,7 +1780,7 @@ static const char *zone_type_reason(const char *type) {
     if (!type) return "domains.type is NULL";
     if (strcasecmp(type, "NATIVE") == 0 || strcasecmp(type, "MASTER") == 0) return NULL;
     if (strcasecmp(type, "SLAVE") == 0 || strcasecmp(type, "CONSUMER") == 0) return NULL;      /* B7b: see zone_sec_kind() */
-    if (strcasecmp(type, "PRODUCER") == 0) return "catalog producer zones (type PRODUCER) are not loaded yet (later 0.6.x)";
+    if (strcasecmp(type, "PRODUCER") == 0) return "catalog producer zones (type PRODUCER) are not supported";
     return "unsupported domains.type";
 }
 

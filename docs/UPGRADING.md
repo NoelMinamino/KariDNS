@@ -1,361 +1,155 @@
-# Upgrading from 0.6 to 0.7
+# Upgrading from 0.6.2 to 0.7
 
 ## NAME
 
-**UPGRADING** — a checklist for operators who move a KariDNS server from 0.6.x to 0.7.
+**UPGRADING** — the order of work for an operator who moves a KariDNS server from 0.6.2 (the last 0.6 release, tag `v0.6.2`) to 0.7.
 
-What changed, release by release, is in [CHANGES.md](../CHANGES.md) (every entry names its pull request). This page
-is the order of work. The manuals have the detail: [karidns(8)](karidns.md), [karicheck(8)](karicheck.md),
-[karictl(8)](karictl.md), [karidns-dbloader(8)](karidns-dbloader.md), [karidns-zone(8)](karidns-zone.md),
-[karidns-signer(8)](karidns-signer.md), [karidns-webadmin(8)](karidns-webadmin.md) and
-[distribution.md](distribution.md) (packages).
+What changed is in [CHANGES.md](../CHANGES.md) (every entry names its pull request); the detail of each setting is in the manuals
+([karidns(8)](karidns.md), [karicheck(8)](karicheck.md), [karictl(8)](karictl.md), [karidns-dbloader(8)](karidns-dbloader.md),
+[karidns-signer(8)](karidns-signer.md), [karidns-webadmin(8)](karidns-webadmin.md)). A move from another DNS server is in
+[MIGRATING.md](MIGRATING.md).
+
+**The order**: back up; run the `karicheck` of 0.7 over the configuration, the zone files and the database (1); apply the SQL files
+of a database installation **before 0.7 starts** (2); install the packages and start (3); let a first fill of the zone store end (4);
+check (6). Section 6 also has the roll back.
 
 ## 1. Before the upgrade
 
-1. **Back up** what you cannot make again: the configuration (`karidns.conf` and its includes, the `karictl.conf`,
-   TSIG key files), the zone files of primary zones, and the database
-   (PostgreSQL `pg_dump`, SQLite3 `.backup`, not `cp`). With the WebAdmin also the **TOTP key file**
-   ([BACKUP, RESTORE, UPGRADE](karidns-webadmin.md)). `karidns-zone export --all --dir <dir>` writes every database
-   zone as a zone file.
-2. **Check the configuration with the new `karicheck`** (install it first; it does not need the new server running):
-
-   ```sh
-   karicheck conf /usr/local/etc/karidns/karidns.conf
-   karicheck --json conf /usr/local/etc/karidns/karidns.conf     # one document, a code for every message
-   ```
-
-   0.7 refuses to start on values that 0.6 accepted (#248, #234, #211, #220, #287):
+1. **Back up** what you cannot make again: the configuration (`karidns.conf`, its includes, `karictl.conf`, TSIG key files), the zone files
+   of primary zones, the database (PostgreSQL `pg_dump`, SQLite3 `.backup`, not `cp`) and, with the WebAdmin, the TOTP key file. Keep
+   the 0.6.2 packages for a roll back.
+2. **Check the configuration** with the new `karicheck` (install it first; the new server need not run):
+   `karicheck conf /usr/local/etc/karidns/karidns.conf` (`karicheck --json conf ...` gives a code for every message). 0.7 refuses to
+   start on values that 0.6 accepted:
 
    | Statement | What 0.7 refuses |
    |---|---|
-   | `rate-limit { ... }` | a negative value, a value above `INT_MAX`, a non-number, `window 0`, a prefix length out of range, an unknown option in the block |
-   | `alias-max-refresh-time` | below 5 seconds or above 1 day (`conf.alias-max-refresh-time`) |
+   | `rate-limit { }` | a negative value, a value above `INT_MAX`, a non-number, `window 0`, a prefix out of range, an unknown option (only `qps-scale`, `min-table-size`, `max-table-size` still pass, with a warning) |
+   | `alias-max-refresh-time` | below 5 seconds or above 1 day |
    | `store-max-zones` | below 1024 or above 2^31 |
    | `router-threads`, `worker-threads` | outside 1..8 and 1..128 |
-   | `program-timeout`, `forward-timeout` | 0 (it meant the default, 2000) or above 30000 ms (#287) |
+   | `forward-timeout`, `program-timeout` | 0 (it meant the default) or above 30000 ms |
+   | `dnstap { }` | an unknown option, a block without `socket` (unless `dnstap-output unix` gives it), a second block |
+   | `database { alias-resolver }` | more than 8 addresses |
+   | `key { }`, `control-channel { }` | a secret of white space only |
+   | `alerts { interval }`, `acl-ceiling`, `ecs-trusted-resolvers` | an interval outside a 32-bit number; a negated `key`, `any` or a nested negation |
 
-   Fix what `karicheck conf` reports with its file and line before you install the new server.
-3. **Check every zone file** with the new `karicheck` (0.7 is stricter, #247, #180). A file that loaded under 0.6
-   can be refused under 0.7; the server then keeps the zone out or keeps the old data (as for any bad zone), so find
-   them first:
+3. **Check every zone file**: `karicheck zones /usr/local/etc/karidns/karidns.conf` (or `karicheck zone <name> <file>`). A file that
+   loaded under 0.6 can be refused now; each is an error at its line, and the zone is kept out (first start: SERVFAIL until reloaded)
+   or keeps its old data (reload: `karictl reload` answers `ERROR configuration applied, but N zone(s) failed to load`). The list
+   is the section "Stricter zone files" of [CHANGES.md](../CHANGES.md); the diagnostic codes are in [karicheck(8)](karicheck.md)
+   (new codes, `zone.tinydns.skipped` retired: scripts that match on codes must follow). tinydns data lines still leave a record that
+   cannot be encoded out. `karidns-zone export` writes escaped names as BIND does.
+4. **Database zones**: `karicheck db` (it runs `karidns-dbloader --check`). The SQLite3 loader opens the file **read only**: its user needs
+   read permission on the file and a writable directory (or the `-wal` and `-shm` files). The drivers read integers strictly (a cell
+   that is not exactly `-?digits` is an error naming the column).
+5. **Permissions are checked more**: a `karictl.conf` (or any file given with `-c`) that holds the secret and that group or others can
+   read is refused by `karictl` (exit 2: `chmod 600`); the WebAdmin's TOTP key file and TLS key must be owned by the service user;
+   `karidns-signer.conf` and `karidns-webadmin.conf` must be regular files of root or the service user with no write bit for group or
+   others, and the signer's SQLite3 file must not be readable by others (`service karidns_signer configtest` names the fix);
+   `sslmode` `allow` / `prefer` to a host that is not local is refused. The zone store directory must belong to root or the server's
+   user and not be writable by others.
+6. **Tools of one release**: `karictl` and `karidns` (and the signer, the WebAdmin, `karidns-zone`, `karicheck`) must be of the same
+   release; so must `dnsqps` agents and their controller. `dag --replay` refuses pcapng (convert with `editcap -F pcap`); `dag +trace`
+   with a TSIG key stops at a response that fails verification; `dag` prints type 128 as `NXNAME` and `+ldnsz` makes
+   `https://ldns.jp/#dnsz=...`; `karidns-tapstat` closes a sender silent for `-w` seconds (default 600) and limits one sender to `-l`
+   bytes a second (default `64M`).
 
-   ```sh
-   karicheck zones /usr/local/etc/karidns/karidns.conf           # every zone of the configuration
-   karicheck zone example.test /path/to/example.test.zone        # one file
-   ```
+## 2. The database (database installations only)
 
-   What 0.7 now rejects (each is an error at its line):
+The schema version stays 3. Apply the SQL files again as the owner of the PowerDNS tables (they create what is missing and replace
+functions):
 
-   - tinydns IPv4 addresses that are not exactly four decimal octets 0-255 (`999.1.1.1`, `1.2.3.4junk`,
-     `not-an-ip`: 0.6 accepted or dropped them), in every line type and the `%` prefix;
-   - a NUL byte in a zone file, an `$INCLUDE` file, a tinydns data file or a configuration file (`io.nul-byte`);
-   - `$GENERATE` that makes more than 1,000,000 records in a zone, or that would take the zone past `max-records`;
-   - a quoted string that is not a field of its own (`"abc"def`), tag names above 63 characters, bad tinydns IPv6,
-     location code (above 2 characters), time stamp, NAPTR strings or SSHFP fingerprint;
-   - a file above 256 MiB (also for `karidns-zone import`);
-   - a record that cannot be encoded (it was dropped silently, `zone.record.wire`);
-   - a `\` at the end of a line outside quotes (it joined the next line into the record) and fields after the last
-     one of a type with a fixed number of fields (`x MX 10 a b`: `extra input text`; they were dropped silently),
-     text after the value of `$TTL`, `$ORIGIN` or `$INCLUDE`, a quoted name, number or address (`x CNAME "a"`), an
-     AMTRELAY of type 0 without the relay `.`, and an RRSIG signer with more labels than its Labels field;
-   - in SVCB / HTTPS a SvcParam quoted as a whole (`"alpn=h2"`), an upper-case key, `keyNNNNN` with leading zeros,
-     an escape in `mandatory` / `port` / `ipv4hint` / `ipv6hint` / `ech`, an empty alpn-id (`alpn=h2,`), `keyNNNNN`
-     of a named key whose value is not that key's wire form (`key1=h2`); `key="value"` outside SVCB / HTTPS
-     (`x TXT a="b"`); a DOA without its data field (write `-` for empty data); a 32-bit number that is no
-     decimal number in DOA, CSYNC, ZONEMD or the RRSIG Original TTL (`1h`);
-   - an SVCB in AliasMode with SvcParams, a `_dns` SVCB without `alpn` or without `dohpath` when its alpn names
-     HTTP (BIND's `check-svcb`, on by default; write `check-svcb no;` in `options`, `view` or `zone` to turn these two
-     checks off), a `dohpath` / `key7` that is not a relative URI template with the variable `dns` (RFC 9461 5), a
-     `tls-supported-groups` / `key9` that is empty, odd-length or lists a group twice
-     (draft-ietf-tls-key-share-prediction-05 3.1, also checked on the wire), and a KEY / DNSKEY number of more than
-     12 characters.
+- PostgreSQL: `db/karidns_ext.pgsql.sql`, `db/karidns_loader_role.pgsql.sql`, `db/karidns_api_role.pgsql.sql` and the scripts of the
+  roles you use (`karidns_writer_role`, `karidns_signer_role` **once for every signer role**, `karidns_check_role`); what each does is
+  in [karidns-dbloader(8)](karidns-dbloader.md) "Roles (PostgreSQL)". The API, writer and signer roles may insert only `zone` and `force`
+  into `karidns_reload_requests`; the writer lost its write rights on `karidns_changes`. `REVOKE TEMPORARY ON DATABASE ... FROM PUBLIC` is
+  recommended.
+- SQLite3: `db/karidns_ext.sqlite3.sql`, `db/karidns_audit.sqlite3.sql`, `db/karidns_auth.sqlite3.sql`.
+- **`karidns_signer_state.signed_generation`** (a DNSSEC safety fix): PostgreSQL gets the column from `karidns_ext.pgsql.sql`; on SQLite3
+  apply `db/karidns_ext_signed_generation.sqlite3.sql` **once** after `karidns_ext.sqlite3.sql` (a second run fails with `duplicate
+  column name` and changes nothing). Without the column `karidns-signer` refuses to start and the loader fails the load of the database.
+  Every signer zone is signed once after the upgrade, and the loader keeps serving its last signed version until then.
+- **WebAdmin: `sessions.mfa_ok`**: PostgreSQL gets it from the two scripts above; on SQLite3 run `DROP TABLE sessions;` in the auth
+  file (everybody signs in again), then apply `karidns_auth.sqlite3.sql`. `karidns-webadmin --check` names what is missing.
+- A server-only installation without the WebAdmin tables has nothing to apply. A PowerDNS database with none of the `karidns_*`
+  files is read as it is ([karidns-dbloader(8)](karidns-dbloader.md), "Migrating from PowerDNS").
 
-   `karicheck zone` also stops reporting `zone.tinydns.skipped` (the cases are errors now): update any script that
-   matches on that code.
-4. **Database zones**: run `karicheck db` (it runs `karidns-dbloader --check`, no database library in karicheck).
-   On PostgreSQL it now warns when an integer column of the PowerDNS tables is not int2, int4 or int8 (#250), and the
-   drivers read integers strictly: a cell that is not exactly `-?digits` is an error that names the column (#249,
-   #250).
-5. **File permissions are checked more** (#187, #185):
-   - the WebAdmin's TOTP key file and TLS key must be owned by the service user (they are opened once with
-     `O_NOFOLLOW` and checked on the descriptor: a symbolic link is refused);
-   - the zone store directory must be owned by root or the user the server runs as, not writable by group or others,
-     and not locked by another server, otherwise the server refuses to start (a name you gave) or runs without a
-     store (the default directory);
-   - `sslmode` `allow` / `prefer` in a PostgreSQL `conninfo` to a host that is not local is refused by the WebAdmin and
-     the signer (node-pg would send plain text): use `require` or better (`disable` stays a warning).
-   - `karidns-signer.conf` and `karidns-webadmin.conf` must be regular files (not symbolic links) owned by root or the
-     service user, with no write bit for group or others, and the signer's SQLite3 `sqlite-file` must not be readable
-     by others (#253; 0.6 only warned about the SQLite3 file): `chown root <file>; chmod go-w <file>`, and
-     `chmod o-rwx <sqlite-file>`. `service karidns_signer configtest` and `service karidns_webadmin configtest` name
-     the file and the fix ([distribution.md](distribution.md)).
-   - every `karictl.conf` that holds a `secret` must be private to its owner (#257): `karictl` refuses one that group
-     or others can read or write (exit status 2, the message names the file and the fix). Check them before the
-     upgrade, including the ones of the signer and the WebAdmin (`karictl-config`) and any `karidns.conf` you pass
-     with `-c`:
+## 3. Install and start
 
-     ```sh
-     ls -l /usr/local/etc/karidns/karictl.conf     # must be -rw------- (0600) or -r-------- (0400)
-     chmod 600 /usr/local/etc/karidns/karictl.conf
-     ```
-6. **`karictl` and `karidns` of one release.** The status structure grew (#179, #180); install both together.
-   - **`dnsqps` agents and their controller of one release** (#257): the agent protocol is v2 and does not talk to
-     v1 (`no valid HELLO`). Upgrade every `dnsqps --agent` host and the controller together.
-   - Scripts that run `dag +trace`, `+nssearch` or `+trace2` with a TSIG key: a response that fails verification now
-     ends the trace (`+nssearch` exits 1) instead of being followed as `dig` does (#257, docs/dag.md).
-   - `dag --replay` refuses pcapng files (exit status 1): convert them first (`editcap -F pcap in.pcapng out.pcap`).
-   - `karidns-tapstat` closes a sender that is silent for `-w` seconds (default 600) after the handshake; with a
-     quiet server raise `-w` above its quietest stretch (each close costs about a second of dnstap messages).
-   - `karidns-tapstat` reads at most `-l` bytes a second from one sender (default `64M`, about 200,000 dnstap
-     messages a second; `-l 0` = no limit), and `-u <the user karidns runs as>` admits only that sender. Its
-     summaries have two more counters (`senders refused`, `throttled`; JSON `senders_refused`, `senders_throttled`;
-     Prometheus `karidns_tapstat_senders`): parsers that expect the old text lines exactly need the new line.
-   - `karicheck zone <domain> <file>` run by root parses the file as `nobody` (`-u user` to choose, `-u root` to keep
-     root): an `$INCLUDE` that only root may read is an error there now.
-   - `karicheck zone` and `karidns-dbloader --check` warn about NSEC chains (order, closure, gaps, type bitmaps) and
-     SOA timers (retry > refresh, expire < refresh + retry or <= minimum, a negative TTL over 7 days): a check that counted
-     warnings may see more.
-   - The log lines of the query path (workers, the async pool) pass a rate limit of their call site (20 a second; a
-     `[Logging] N line(s) like "..." suppressed` line reports the rest) and go through the query logger thread
-     (docs/karidns.md, logging); the other threads are not limited.
-7. **Plan the disk**: with a database or secondary zones the store is on by default (section 3). About 1.2-1.6 KB of
-   disk per small database zone (#185), and free space for the first fill and the cleaner.
-8. Read "CHANGES.md / Upgrade notes" once for the items that are specific to your setup (DNS Cookies, `signer-wait`).
+`pkg add` the 0.7 packages (the database package first: `karidns-signer` and `karidns-webadmin` need its `karidns-zone`), or
+`./configure && make && make install` from source ([building.md](building.md)); `make install` never overwrites a configuration
+file. An installation keeps its `karidns.conf` and the user it names. The rc scripts never change an existing `/var/log/named`, signer
+work directory or WebAdmin key directory; every directory above the signer's work directory must belong to root (the 0.7 package gives
+`/var/db/karidns-signer` back to root, 0755; from source: `chown root:wheel /var/db/karidns-signer; chmod 0755 /var/db/karidns-signer`).
+Upgrade every signer of one database together. Then `karicheck conf` with the installed binary and `service karidns restart` (a `reload`
+does not apply options that need a restart: `OK reloaded (restart needed for: ...)`).
 
-## 2. Install
+**Changed defaults** (the last column keeps the 0.6 behaviour):
 
-Packages: `pkg add` the 0.7 packages. An installation keeps its `karidns.conf` and with it the user it names
-(`bind`, `named` or `karidns`); the rc scripts never change an existing `/var/log/named`, signer work directory or
-WebAdmin key directory (#181). If a directory is missing the start is refused and says what to set
-(`karidns_log_owner`). **The signer's work directory**: every directory above it must now belong to root and be
-closed to others; an earlier rc script made `/var/db/karidns-signer` the signer user's. The 0.7 package's
-post-install script gives that directory (only it, not the `work` directory below it) to root:wheel, mode 0755; an
-installation from source does it by hand, else the start stops with the fix: `chown root:wheel /var/db/karidns-signer;
-chmod 0755 /var/db/karidns-signer` ([karidns-signer.md](karidns-signer.md), "Setup"). **Several signers on one
-PostgreSQL database**: the zone lock of 0.7 names the schema as the server resolves it; an older signer without
-`schema` takes another lock for the same zone, so upgrade every signer instance of a database together. **Order with the signer and the WebAdmin**: `karidns-signer` and `karidns-webadmin` require
-`karidns-zone` from a 0.7 database package: `pkg add` the database package first, or `pkg upgrade` (the table in
-[distribution.md](distribution.md), 2.6 "The signer package").
-
-From source: `./configure && make && make install` (docs/building.md; `make install` never builds anything and never
-overwrites an existing configuration file, it installs `*.sample`).
-
-Then `karicheck conf` again with the installed binary and `service karidns restart`. A `reload` does not
-change the options that need a restart (`OK reloaded (restart needed for: ...)`).
-
-## 3. Changed defaults
-
-| What | 0.6 | 0.7 | Keep the old behaviour |
+| What | 0.6.2 | 0.7 | Keep the old |
 |---|---|---|---|
-| Zone store | none | on in `/var/db/karidns/store` when there is a `database { }` block or a secondary zone (#185, #203); a start as root makes `/var/db/karidns` (root, 0755) when it is missing | `store none;` in `database { }`, `zone-store none;` in `options` |
-| `fetch-rate` | 200 zones/s | `unlimited` (#184) | `fetch-rate 200;` |
-| Requests over `fetch-concurrency` or `fetch-rate` | shed | wait in an ordered queue (#184) | none |
-| Query for a database zone under overload | REFUSED / SERVFAIL | dropped and counted (#194, #195) | none |
-| UDP receive | routers read, workers answer over IPC | `udp-receive backend`: each worker reads its own socket (#227) | `udp-receive frontend;` |
-| Routers / workers | by all CPUs of the machine (from 4 CPUs: 2 routers + the rest) | by the CPUs the process may run on; from 4 CPUs half of them routers, up to 8 (#220, #226) | `router-threads N; worker-threads N;` |
-| Zone images on ZFS (COPY mode) | n/a | aligned to the record of the dataset (`store-align yes`, #259): large zones use more disk (section 6) | `store-align no;` |
-| `store-threads` | 2 | 8 (docs/karidns.md) | `store-threads 2;` |
-| `udp-recvbuf-size` (4M) | refused by the kernel on a stock system, sockets stayed at 16 KiB | the most the kernel gives, with a NOTICE (`[IPC] NOTICE`, `[Network] NOTICE: ... (the default)`; a WARNING when the size is written, #224, #256) | raise the sysctls (section 6) |
-| `alias-max-refresh-time` | a forged TTL of 86400 stayed about 16 h | 3600 s cap (#234) | `alias-max-refresh-time 1d;` |
-| A catalog zone lists a zone that is also in the database | the catalog member was served, the database zone was hidden | the database zone is served, the member is not made, with a WARNING (#465) | none: delete the zone from the database (see below) |
-| DNS Cookies to forwarders and ALIAS resolvers | none | sent and checked (#234, #238) | none; a resolver that never sends a server cookie is accepted |
-| `secondary-stale-max` | n/a | `0` (unlimited), new (#203) | already the default |
-| An IXFR that deletes a record the secondary does not have | passed over without a word | passed over with one WARNING for the transfer, as BIND 9.20 (`ixfr-missing-record ignore`, #465) | none; `ixfr-missing-record axfr;` asks for the whole zone instead |
-| Forwarder warnings (`[Forward] ...`) | one line per event, written at once | event lines: rate-limited per category and second, a summary says how many were left out (#260) | none |
-| Loader log lines | the loader chose the priority and the prefix | always `[DB] ...`, at most `LOG_ERR` (#260) | none |
-| `KARIDNS_TEST_IPC_REPLY_BUDGET_US` / `_QUEUE` | read from the environment by every build | test build only (#260) | none (test switches) |
-| `database { memory-limit }` not written | none: every database zone stays in memory | with the zone store: half of the RAM above 256 MB, at least `64M` (512 MB: `128M`, 1 GB: `384M`, 16 GB: `8064M`; #256); the coldest zones above it are taken out and read again from the store; the start logs `[DB] memory-limit is not set: 362M is used (the default: half of the 980 MB of RAM above 256 MB, at least 64M) ...` at NOTICE. Without the store (`store none;`, `zone-store none;`) still none | `memory-limit unlimited;` (or a size) |
-| ANY over UDP | answered (all RRsets, or the `minimal-any` answer) | empty, TC=1, unless the query has a valid server cookie (RFC 8482 4.4, #266); TCP unchanged; forward and program zones relay it as before | none (as BIND); clients retry over TCP |
-| `minimal-any` | `no`: every RRset | `yes` (#266, as BIND): ANY over TCP (or UDP with a valid cookie) gets `HINFO "RFC8482" ""`; `rrset` gives one RRset as BIND does; a wildcard ANY is minimized too | `minimal-any no;` |
-| Query for type RRSIG | the RRSIG RRset of the name | FORMERR + EDE 30 (#266); forward and program zones relay it | `answer-rrsig-queries yes;` |
-| `dag ... ANY` | RD=1 | RD=0 unless `+recurse` / `+rdflag` (#266, as dig from BIND main) | `dag +recurse ... ANY` |
-| `nocookie-udp-size` | accepted, no effect | UDP answers without a valid server cookie are limited to it (default 4096: no change with `max-udp-size 1232`; #266) | remove the statement, or raise it |
+| Zone store | none | on in `/var/db/karidns/store` with a `database { }` block or a secondary zone; a start as root makes `/var/db/karidns` (root, 0755). About 1.2-1.6 KB of disk per small database zone and a first fill | `store none;` in `database { }`, `zone-store none;` in `options` |
+| `database { memory-limit }` unset | no limit | with the store: half of the RAM above 256 MB, at least `64M`; the coldest zones leave memory and are read from the store. The limit counts what a zone really takes (fewer zones fit with the same value) | `memory-limit unlimited;` |
+| `fetch-rate` | 200 zones/s | `unlimited`; a request over `fetch-concurrency` waits | `fetch-rate 200;` |
+| Query for a database zone under overload | REFUSED / SERVFAIL | dropped and counted | none |
+| Query whose zone could not be read (database down, loader gone, first fill, a secondary before its first transfer) | SERVFAIL, EDE 14 | dropped and counted (AXFR, IXFR, UPDATE keep SERVFAIL); `store.lookup.servfail` is `store.lookup.drop.failed` | `not-ready-answer servfail;` |
+| `park-timeout`, `park-max` | 1500 ms, 1024 | 800 ms (longer acts as 800), 16384 per worker | write the old numbers |
+| `forward-timeout`, `program-timeout` | 2000 ms | 3000 ms, counted from the moment the worker read the query | write the old value |
+| UDP receive, threads | routers read; threads by all CPUs | `udp-receive backend` (workers read their own sockets); threads by the CPUs the process may run on, half of them routers from 4 CPUs; `store-threads` 8 | `udp-receive frontend;`, `router-threads`, `worker-threads` |
+| ZFS images | n/a | aligned to the record (`store-align yes`: 10M zones of 100 records take 84 GB, not 51 GB) | `store-align no;` |
+| `udp-recvbuf-size` 4M | refused by the kernel, sockets stayed at 16 KiB | the most the kernel gives, with a NOTICE or WARNING | raise `kern.ipc.maxsockbuf` (`8388608`) |
+| ANY over UDP, `minimal-any` | all RRsets (`no`) | empty with TC=1 without a valid server cookie; `minimal-any yes` gives `HINFO "RFC8482" ""`; `dag ANY` sends RD=0 | `minimal-any no;` |
+| Query for type RRSIG / NXNAME | the RRset / NODATA | FORMERR with EDE 30 | `answer-rrsig-queries yes;` (RRSIG only) |
+| NOTIFY | primary zone: REFUSED; forward and program zones: NOTIMP | as BIND 9.20: NOERROR; NOTAUTH (also for a name that is not a zone of the view) | none |
+| AXFR / IXFR out of an expired secondary | the expired zone | with `serve-stale no` or past `secondary-stale-max`: SERVFAIL, EDE 24 | none |
+| DNS Cookies to forwarders and ALIAS resolvers | none | sent and checked | none |
+| `alias-max-refresh-time` | a forged TTL of 86400 stayed about 16 h | 3600 s cap | `alias-max-refresh-time 1d;` |
+| A database zone and a catalog member of the same name | the member was served | the database zone is served and the member is not made (WARNING) | none |
 
-Memory notes: the Backend holds about 70 MB fixed plus about 0.45 KB for every database zone in the directory;
-`memory-limit` bounds the zones in memory, not that part (docs/karidns.md "Memory limit"). The store's tables are
-counted against `memory-limit` before the zones (#199).
+**A zone that a catalog lists and the database has too.** Before the upgrade `karictl dbstatus` counts the database zones that are
+`hidden by catalog members`: after it they answer with the records of the database, which may be old. Delete the ones that the catalog is
+to serve; such a member starts without data and answers SERVFAIL until its first transfer.
 
-**A zone that a catalog lists and the database has too** (#465). The server's own zone wins now, as one of `karidns.conf` always did. Before the
-upgrade `karictl dbstatus` counts the database zones that are `hidden by catalog members`: after it they answer with the records of the database,
-which may be old. Delete the ones that the catalog is to serve. When such a zone is deleted from the database, the member is made by itself, but it
-starts without data: the name is REFUSED (or answered by a zone above it) for about a second, then SERVFAIL until its first transfer, which starts
-at once. Plan for this short gap when a zone moves from the database into the catalog.
+## 4. The first fill of the zone store
 
-## 4. New required settings
+A database server with an empty store does a **first fill** (the loader lists the zones, the Backend fetches the bodies in the
+background); queries are answered meanwhile. Secondary zones get their stored copy with the first refresh of each zone. 0.6 had no
+store: the **store format is version 1**, so the upgrade has nothing to migrate or quarantine; a later release that changes the format
+says so, and its first start quarantines the old store instead of migrating it ([RELEASING.md](RELEASING.md)). For a very large
+database set `store-max-zones` and, on ZFS, the dataset and ARC as [karidns(8)](karidns.md) "The zone store" says.
 
-Nothing is required for a small install. For a very large database (more than about 30 million zones, or fewer
-with little RAM) set the store's address space:
+**A small machine: let the first fill end before the traffic comes.** On 1 vCPU the fill and the queries share the CPU. Measured with
+100,000 SQLite3 zones, 512 MB and 30,000 queries a second: about 48 % of the queries were answered while the store was filled for the
+first time, 100 % afterwards and after a restart. The fill is over when `karictl store -k` shows `store.bulk.active=0` (1 or 2 while it
+runs; `store.bulk.ended_unix` says when it ended) and the log has `[Store] the first fill is over` (INFO).
 
-```
-database {
-    store-max-zones 100000000;      # restart-only, 1024 .. 2^31
-};
-```
+## 5. WebAdmin and signer: what a script has to follow
 
-The default is sized from the RAM (zones = `hw.physmem` / 256 B rounded up to a power of two, 1M .. 32M zones: a 512
-MB host reserves 2M, a 16 GB host 32M; #211). A table at its reservation refuses new zones (an ERROR a minute names
-`store-max-zones`; the zone is served from the database). The log line `store: address space reserved for the tables`
-and `karictl store` (`store.reserve.*`) show it. Reservations are `PROT_NONE`: they show in `ulimit -v` and VSZ
-monitoring, not in memory.
+- `max-input-records` (default 20000) bounds the input of every `karidns-zone apply` of the API (422 above it). A token can no longer
+  make principals, set passwords, reset TOTP, link identities or make a `global_master` grant (403 `session-only`); `POST /tokens` and TOTP
+  enrolment take `password` (403 `wrong-password` / `reauth-required`); a password change revokes the user's tokens unless `"tokens": false`;
+  `PUT /principals/{self}/password` is 409 `self` (use `POST /auth/password`, which replaces the session). `GET .../rrsets` gives at most
+  10,000 records and 8 MiB a page: follow `next_cursor` until `null`; `GET .../export` is one at a time (503 `busy`); rollback, import,
+  `apply-template` and the template editor take `expect_version` / `expect_revision` (409). All of it is in [karidns-api(8)](karidns-api.md).
+- Behind a proxy without `trusted-proxy` the start and `--check` warn; entries are kept in canonical form and a value that is not an
+  IP address is refused. `karidns-webadmin --check` warns about API tokens that belong to groups.
+- The pid files of the signer and the WebAdmin are in directories of root's (`/var/run/karidns_signer`, `/var/run/karidns_webadmin_pid`).
 
-For a ZFS host: make the dataset of the store with `recordsize=16K` (or 8K), `compression=lz4`, `atime=off`
-(docs/karidns.md "The zone store", ZFS); the server logs `store.fs.recordsize_warning` above 32 KiB.
-
-## 5. Database schema and migrations
-
-- **Schema version stays 3.** No `karidns_ext_v1_to_v2` style migration is needed from 0.6.x (one column on SQLite3 is
-  added by a small file of its own: the next item but one). The SQL files changed,
-  so apply them again as the owner of the PowerDNS tables (they only create what is missing and replace functions;
-  #187):
-  - PostgreSQL: `db/karidns_ext.pgsql.sql`, then `db/karidns_loader_role.pgsql.sql` for the role of the server's loader (it has no rights on a `karidns_*` table
-    that the first file has just made; `karicheck db` says what is missing), `db/karidns_api_role.pgsql.sql`, and the role scripts you use
-    (`db/karidns_writer_role.pgsql.sql`, `db/karidns_signer_role.pgsql.sql`, `db/karidns_check_role.pgsql.sql`):
-    they add the table `karidns_auth.preferences`, the function `karidns_auth.group_tokens()`, an ordered
-    `karidns_changes` write, and on PostgreSQL 17+ the `MAINTAIN` privilege on `records` for the writer, signer and
-    API roles (not the check role) so that `karidns-zone` can run `ANALYZE` after a large import; applying the file
-    again also remakes the never-commit triggers of the check role, so that on PostgreSQL 16 and later an owner that
-    created the roles with `CREATEROLE` is no longer taken for the check role, the signer or the API
-    ([karidns-dbloader.md](karidns-dbloader.md), "Roles (PostgreSQL)"). The file also moves the counts of the
-    audit's summary rows into the owner's table `karidns_auth.audit_counts` (the session can no longer understate
-    them) and lets `bump_serial` accept the `public` schema of a database a superuser owns (PostgreSQL 15+); the
-    API, signer and check role scripts take back the memberships that `createrole_self_grant` (PostgreSQL 16+) gave
-    the owner, and the API and check role scripts refuse a schema that `bump_serial` would refuse. Run
-    `db/karidns_writer_role.pgsql.sql` again for the role of `karidns-zone`: it takes back the write rights on the
-    change log `karidns_changes` and `DELETE` on `karidns_reload_requests` that earlier versions granted (the triggers
-    that write them run as the owner). Apply it again also after every later
-    `pg_upgrade` from PostgreSQL 15 or older to 16 or newer (the condition of those triggers is chosen when they are
-    made). **Run the script of every signer role again, all of them, in one go** (`db/karidns_signer_role.pgsql.sql`, once for each signer role): the policy
-    names of a signer role are now at most 63 bytes, and a name that an older version cut to 63 bytes can be the new name of another role whose name begins the
-    same (a role name of 40 bytes or more, or with multibyte characters). The script of one role replaces such a policy of the other role and prints a
-    `WARNING: ... belongs to another role`; that other role has no RESTRICTIVE policy until its own script has run (its writes are then bound by its permissive
-    policies only). The roles of the API, the writer and the signer take back the table-level `INSERT` on `karidns_reload_requests` (they may insert `zone` and
-    `force` only) and on `karidns_zone_versions` (every column but `id` and `at`): run those scripts again too. No KariDNS role needs temporary tables:
-    `REVOKE TEMPORARY ON DATABASE <database> FROM PUBLIC;` is recommended;
-  - SQLite3: `db/karidns_ext.sqlite3.sql`, `db/karidns_audit.sqlite3.sql` and `db/karidns_auth.sqlite3.sql` (the
-    auth file gets the table `preferences` and its audit triggers).
-- **`karidns_signer_state.signed_generation`** (a DNSSEC safety fix, #420): the signer records the zone generation its
-  signature left, and a zone counts as changed since its signature (the signer's catch-up scan; the loader's
-  `signer-wait` after a restart) when its generation is another, or when its state row has none. 0.6 compared times, which missed a writer whose
-  transaction began before a signature and committed after it with the SOA serial unchanged: a signer that did not see
-  that change in the change log never signed it, and a restart of the server served it unsigned ([karidns-signer.md](karidns-signer.md), SCHEDULING).
-  - PostgreSQL: applying `db/karidns_ext.pgsql.sql` again (above) adds the column.
-  - SQLite3: apply `db/karidns_ext_signed_generation.sqlite3.sql` **once**, after `db/karidns_ext.sqlite3.sql`:
-    `sqlite3 /var/db/karidns/zones.sqlite3 < /usr/local/share/karidns/db/karidns_ext_signed_generation.sqlite3.sql`.
-    SQLite3 cannot add a column only when it is missing, so a second run (or a database made by 0.7) fails with
-    `duplicate column name: signed_generation` and changes nothing.
-  - **Apply the SQL before 0.7 starts** (stop `karidns-signer` and the server, apply, upgrade, start). There is no
-    compatibility path: without the column `karidns-signer` refuses to start (`karidns_signer_state has no column
-    signed_generation ...: apply ...`) and the loader fails the load of the database with the same hint.
-  - **Every signer zone is signed once after the upgrade.** A state row written by 0.6 has no generation, so the zone
-    counts as changed: the signer's first catch-up scan makes it due, and the loader keeps serving its last signed
-    version (`signer-wait`) until the signer has signed it again. Plan for the signing time of all signer zones
-    ([karidns-signer.md](karidns-signer.md), MEASUREMENTS).
-- Until the SQL is applied `karidns-webadmin --check` and the service refuse to start with `missing tables:
-  auth.preferences` or the names of the missing privileges.
-- `karidns-webadmin --check` also warns about API tokens that belong to groups (the API no longer makes them).
-- **Scripts that use the WebAdmin API** may notice (details in [CHANGES.md](../CHANGES.md), "WebAdmin API: what a script may notice"):
-  - an administrator's TOTP reset and a changed or removed identity link revoke the API tokens of that user: make new ones;
-  - `GET .../rrsets` and `GET .../versions/{n}` can give fewer RRsets than `limit`, and `GET /principals/{id}/members` comes in pages: follow
-    `next_cursor` until it is `null`; an RRset of more than 10,000 records or 8 MiB is cut and says so;
-  - `GET .../export` is made one at a time: a script that exports zones in parallel gets 503 `busy` with `Retry-After` and has to
-    ask again (or export one after the other, or with `karidns-zone export --all`);
-  - the answer to a change of a subdomain master has no `records` (the totals of the zone);
-  - an `expect` on the SOA of a zone never matched before; it is compared without the serial now.
-- **karidns-webadmin behind a proxy**: `--check` and the start warn when `trusted-proxy` is empty although the service listens on
-  loopback or a UNIX socket and `public-origin` is another host. Set it to the address of the proxy (`local` for the socket); the
-  sample file has it for a proxy on the same machine now.
-- The server, `karidns-dbloader` and `karicheck db` use none of the WebAdmin objects, so a server-only installation
-  has nothing to apply. (A PowerDNS database that has none of the `karidns_*` files yet is read as it is, without a change log; the
-  steps from there to everything are in [karidns-dbloader.md](karidns-dbloader.md), "Migrating from PowerDNS".)
-
-## 6. The zone store: first fill and disk use
-
-- **First start.** A database server with an empty store does a **first fill**: the loader makes a manifest pass
-  (the zone names, in `domains.id` order) and the Backend fetches the bodies in the background; queries are answered
-  meanwhile (a zone not yet read is fetched for the query, #184, #191, #194). The first fill of an empty store keeps
-  no journal (the database is the source of truth, #206): after a crash during it the pass is read again. Measured
-  (10M zones, lab host): about 2 minutes for the pass on UFS under load, about 7 minutes for the whole fill on ZFS
-  (CHANGES.md, Performance).
-- **Disk use.** About 1.2-1.6 KB per small database zone, plus a journal ring (64 MiB of address space) and segment
-  files (`store-segment-size`, 256 MiB). Free space is read at every checkpoint; the cleaner needs room to copy
-  before it frees a segment, and a new image is refused below that (docs/karidns.md "The zone store").
-- **Alignment on ZFS** (#259). In COPY mode on ZFS an image that would lie across a record boundary it need not
-  cross starts at the boundary. Zones of about a kilobyte cost nothing measurable (+0.15 %); zones whose images are
-  more than half a record (16 KiB records: images above 8 KiB, about 70 records and more) are stored one to a record:
-  10M zones of 100 records used 84 GB instead of 51 GB. A store that exists keeps its records where they are (they
-  are read as before); a zone written again, a first fill into an empty store, and a record the cleaner moves are
-  aligned, so a store becomes aligned as it is rewritten. To align a whole store at once, stop the server, move the
-  store away and let the next start make a first fill. `store-align no;` keeps the old layout for every write.
-- **Secondary zones** (also without a database): the default store is made on the first start and a NOTICE says so;
-  the copies appear with the first refresh of each zone (a zone that does not change is stored by its "up to date"
-  answer). The first start after the upgrade transfers or checks every secondary as before; later restarts serve the
-  last good copy at once, also with the primary down, and the expire clock is kept (#203). `[Zone]
-  secondary-expired:` lines report expired, stale and refreshed zones; `secondary-stale-max` limits staleness.
-- **Never touch the store while the server runs.** One store belongs to one server (a lock file).
-  `karictl store` shows state, `karictl store scrub start` and `karictl store compact` run maintenance.
-- **`signer-wait` zones** are held across restarts (#246): a zone whose signer state is not current waits for
-  `karidns-signer` and keeps serving its signed version; keep the signer running after the upgrade. A zone with no
-  signed version is served unsigned and warned about (`karictl dbstatus <zone>`).
-
-## 7. Signer and WebAdmin
-
-- Upgrade `karidns-webadmin`, `karidns-signer`, `karidns-zone` and `karicheck` **with the same release**: the service
-  refuses a `karidns-zone` that speaks another JSON schema.
-- Apply the SQL files (section 5), then `service karidns_webadmin configtest`, then restart.
-- The pid files of both services are in a directory of root's (`/var/run/karidns_signer`, `/var/run/karidns_webadmin_pid`). A `karidns_webadmin` that an
-  earlier build started with its pid files in `/var/run/karidns_webadmin/` is still found by `service karidns_webadmin stop`, `restart` and `status` until it
-  is stopped, so `pkg upgrade` while it runs needs no stop first.
-- New settings and behaviour (docs/karidns-webadmin.md, docs/karidns-api.md): `rate-reload` (6 reloads a minute per
-  principal; the GUI counts down), a per-user idle sign-out (the effective idle is the smaller of `session-idle` and the
-  user's choice), `karidns-webadmin --rotate-totp-key` (with the service stopped; the old key stays as `totp.key.old`,
-  the service refuses to start while `totp.key.new` exists), and IDN names converted as dig does (needs libidn2 for
-  `karidns-zone idn`; the packages depend on it).
-- `karidns-zone` runs `ANALYZE records` after an import that changed 1000 records or more (#187).
-
-## 8. Recommended sysctls
-
-Since 0.7 the server logs a WARNING at start-up when the kernel refuses a socket buffer (#224). On a stock FreeBSD
-(`kern.ipc.maxsockbuf` 2 MiB) the `udp-recvbuf-size 4M` default is refused and the server falls back to about
-1.8 MB:
+## 6. After the upgrade and rolling back
 
 ```sh
-sysctl kern.ipc.maxsockbuf=8388608            # to get the 4M buffers; put it in /etc/sysctl.conf
-sysctl net.local.dgram.maxdgram=65616         # replies above 8112 octets through the IPC (type program zones; docs)
+karictl status; karictl ipcstats; karictl store; karictl dbstatus
 ```
 
-`net.local.dgram.maxdgram` limits one IPC message: a reply above it is refused with `EMSGSIZE` and logged (the
-default 8192 gives 8112 bytes of reply; the program-zone guide says 65616 or more for 65,535). Reply frames are sized
-under it (at most 64 KiB, #230). `karictl ipcstats` shows `ipcbuf.*.asked` / `.got` and every drop; `got` below `asked` means
-the sysctl held the request down. Also see `net.local.dgram.recvspace` in karictl(8).
+`ipc.dropped.total` stays near 0, `store.reserve.refused` is 0; watch the log for `[IPC] WARNING`, `[Network] WARNING`, `[Store]` and
+`[Zone] secondary-expired:` lines for a day, and compare the `memory sizing:` line of `karictl dbstatus` with `memory-limit`.
 
-The Backend's virtual size follows the RAM since 0.7 (about 1 GB on a 512 MB host, was 5.9 GB), so a `ulimit -v` of 1 GB on a 512 MB host no longer stops the store from opening; a store that cannot reserve its tables still falls back to database-only and the log says so (#209, #211).
-
-## 9. After the upgrade: check
-
-```sh
-karictl status          # "[Startup] N routers, M workers (C CPUs usable of T)" is in the log
-karictl ipcstats        # ipc.dropped.total should stay near 0; ipcbuf.*.got = asked
-karictl store           # store.* keys; store.reserve.refused must be 0
-karictl dbstatus        # held= long_reader=, signer-wait: lines
-```
-
-Watch the log for `[IPC] WARNING`, `[Network] WARNING`, `[Store]` and `[Zone] secondary-expired:` lines for a day (`[IPC] NOTICE` and `[Network] NOTICE: ... (the default)` say that the default socket buffers are smaller than asked: raise the sysctls of section 8 on a busy server).
-A database with the store and no `memory-limit` logs `[DB] memory-limit is not set: <L> is used ...` once at the start; `karictl dbstatus`
-shows `memory-limit=<L> (default)` on its `memory:` line. Compare the `memory sizing:` line (what every zone needs) with it: a NOTICE or
-WARNING after it means the default keeps only part of the zones in memory; set `memory-limit` (or `unlimited`) if the host has the RAM.
-
-## 10. Rolling back
-
-- **Server and tools**: `pkg add` the 0.6.x packages (with `-f` to replace). `karictl` and `karidns` must be of the
-  same release.
-- **Configuration**: a 0.7 configuration that uses `store-*` (`store-align` and `store-table-memory` included),
-  `zone-store`, `router-threads`, `worker-threads`, `udp-receive`, `secondary-stale-max`, `ixfr-missing-record`, `alias-max-refresh-time`,
-  `answer-rrsig-queries`, `minimal-any hinfo` / `minimal-any rrset` (0.6 takes only `yes` / `no`) or
-  `memory-limit unlimited` is not understood by 0.6: remove those lines first (0.6 refuses to start on them). 0.6
-  answers ANY and RRSIG queries as before 0.7 (`minimal-any` defaults to `no` there).
-- **The store**: 0.6 reads no store. Stop the server cleanly first (the manual says to downgrade only after a clean stop, #199), then the directory can be removed; database zones are read from the database as in 0.6.
-  Secondary zones start as in 0.6 (zone file or nothing, then a transfer) and lose their stored copies and expire
-  clocks (docs/karidns.md "Upgrade and downgrade").
-- **Database**: the SQL files only add objects (`auth.preferences`, `group_tokens()`, grants, the column
-  `karidns_signer_state.signed_generation`) that 0.6 ignores; a schema rollback is not needed. Restore from the backup of step 1 if you changed data.
-- **WebAdmin**: rotate-key writes `totp.key.old`; to go back keep the key file that matches the database.
+**Rolling back to 0.6**: `pkg add -f` the 0.6.2 packages (`karictl` and `karidns` of one release). Remove from the configuration what 0.6
+does not know, or it refuses to start: `store-*` (`store-align`, `store-table-memory` too), `zone-store`, `router-threads`, `worker-threads`,
+`udp-receive`, `secondary-stale-max`, `ixfr-missing-record`, `alias-max-refresh-time`, `answer-rrsig-queries`, `not-ready-answer`,
+`minimal-any hinfo` / `rrset`, `memory-limit unlimited` / `auto` / `<N>%` (`check-svcb` is known to both). Stop the server cleanly, then the
+store directory can go: database zones are read from the database as in 0.6, secondary zones start from their file or nothing and
+transfer again (they lose their stored copies and expire clocks). The SQL files only add objects that 0.6 ignores, so no schema roll back
+is needed (restore the backup if you changed data); the sessions of a SQLite3 WebAdmin were dropped by the upgrade. 0.6 does not write
+`signed_generation`, so a new upgrade signs every signer zone once more.
