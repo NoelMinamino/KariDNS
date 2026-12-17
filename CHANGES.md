@@ -6,7 +6,7 @@ Release notes of KariDNS, newest first. Every entry names the pull request that 
 
 A pull request that changes behaviour adds its line here (docs/RELEASING.md).
 
-## 0.7.0 (unreleased)
+## 0.7.0
 
 Everything here is a difference from 0.6.2 (the last release). Every entry names the pull request (`#N`). Operators
 upgrading from 0.6 follow [docs/UPGRADING.md](docs/UPGRADING.md); `karicheck conf`, `karicheck zones` and `karicheck db`
