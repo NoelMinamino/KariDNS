@@ -2248,6 +2248,7 @@ For complete configuration syntax, query evaluation flows, and Extended AXFR det
 - [`karidns-signer(8)`](karidns-signer.md) — The signer daemon: keeps the zones of a database signed (key requests, scheduling, key rollover)
 - [`karidns-zone(8)`](karidns-zone.md) — Import and export of zones in a PowerDNS database (modes, serial rules, views, the writer role, backups)
 - [`dag(1)`](dag.md) — DNS anomaly generator and test client
+- [`MIGRATING`](MIGRATING.md) — Moving to KariDNS from BIND, PowerDNS, tinydns, NSD or Knot DNS
 - [`KariDNS 'type program' Zone Guide`](KariDNS_how_to_use_type_program_zone.md) — Complete guide to external dynamic program zone plugins (IPC specs, Perl/Python/C/Rust/Go implementations)
 - [`KariDNS Client Geolocation & Subnet Steering Guide`](KariDNS_How_to_use_ECS_and_location.md) — Comprehensive guide for BIND $LOCATION, $ECS-SUBNET, tinydns location, and Extended AXFR
 - [`KariDNS RFC Guideline`](../KariDNS_RFC_GUIDELINE.md) — Detailed RFC compliance and design boundary document
