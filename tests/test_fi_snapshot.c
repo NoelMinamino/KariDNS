@@ -255,7 +255,7 @@ static void test_fi_catalog_membership(void) {
     static char conf[4096];
     snprintf(conf, sizeof(conf),
         "options { directory \"%s\"; };\n"
-        "view \"internal\" { match-clients { 10.0.0.0/8; };\n"
+        "view \"internal\" { match-clients { 10.0.0.0/8; }; match-destinations { 10.0.0.53; };\n"
         "  zone \"cat1.example\" { type master; file \"%s/cat1.zone\"; catalog-zone yes; masters { 127.0.0.1; }; };\n"
         "  zone \"cat2.example\" { type master; file \"%s/cat2.zone\"; catalog-zone yes; };\n"
         "};\n"
@@ -288,6 +288,7 @@ static void test_fi_catalog_membership(void) {
                 /* whatever failed, the published snapshot must stay usable */
                 zone_db_snapshot_t *snap = acquire_zone_snapshot();
                 assert(snap);
+                assert(snap->match_dst && snap->match_dst[0] && !snap->match_dst[1]);   /* never a view without its restriction */
                 retain_zone_snapshot(snap);
                 for (size_t v = 0; v < snap->view_count; v++) {
                     (void)find_zone_in_view(&snap->views[v], "m1.example.");

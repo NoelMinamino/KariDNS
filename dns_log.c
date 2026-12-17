@@ -215,6 +215,15 @@ size_t klog_build_line(const log_channel_t *ch, int cat, int level, const struct
 
 static _Atomic int g_klog_role = KLOG_ROLE_BACKEND;
 
+/* 0.7.1: while the server starts (main(), from the moment its `logging` is in force to the forks) an error is the reason why it does not: it must
+ * reach syslog and the terminal (LOG_PERROR) also when the configuration sends its category only to a file (klog_record()).  One process and one
+ * thread then; the processes forked later inherit false. */
+static bool g_klog_starting;
+
+void klog_set_starting(bool on) {
+  g_klog_starting = on;
+}
+
 void klog_set_role(klog_role_t role) {
   atomic_store_explicit(&g_klog_role, (int)role, memory_order_relaxed);
 }
@@ -819,6 +828,12 @@ void klog_record(log_runtime_t *rt, int cat, int level, const struct timespec *t
       klog_channel_emit(ch, cat, level, ts, msg);
       if (ndone < LOG_ROUTE_MAX) done[ndone++] = ch;
     }
+  }
+  if (g_klog_starting && level <= LOG_LVL_ERROR) {
+    bool said = false;
+    for (int i = 0; i < ndone && !said; i++) said = done[i]->dest == LOGDEST_SYSLOG;
+    if (!said) klog_syslog_text(klog_syslog_priority(level), msg);
+    return;
   }
   if (level > LOG_LVL_WARNING || !klog_aux_floor_active(rt)) return;
   for (int i = 0; i < g_klog_floor->nroute[cat]; i++) {

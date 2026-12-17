@@ -304,7 +304,7 @@ key "upd" { algorithm hmac-sha256; secret "$KEYSECRET"; };
 zone "ex.test" { type master; file "$W/s.zone"; update-policy { grant upd zonesub A; }; };
 EOF
 "$KARICHECK" conf "$W/s5.conf" > "$W/s5.check" 2>&1 && pass "karicheck conf: the BIND dnstap grammar, catalog-zones, the buffer names and require-server-cookie are read" || fail "karicheck conf s5: $(cat "$W/s5.check")"
-grep -q "fstrm-set-buffer-hint: accepted, no effect" "$W/s5.check" && pass "karicheck says that fstrm-set-* has no effect" || fail "no fstrm note: $(cat "$W/s5.check")"
+grep -q "fstrm-set" "$W/s5.check" && fail "a message about fstrm-set-* (debug 1 only since 0.7.1): $(cat "$W/s5.check")" || pass "karicheck says nothing about fstrm-set-*"
 sed 's#dnstap-output unix "[^"]*"#dnstap-output file "/var/log/dnstap.log"#' "$W/s5.conf" > "$W/s5b.conf"
 "$KARICHECK" conf "$W/s5b.conf" > "$W/s5b.check" 2>&1 && fail "dnstap-output file was accepted" || { grep -q "mode file is not supported" "$W/s5b.check" && pass "dnstap-output file is an error (a file would be opened by the Backend)" || fail "dnstap-output file message: $(cat "$W/s5b.check")"; }
 start s5

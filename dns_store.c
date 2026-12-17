@@ -10612,7 +10612,7 @@ static void fs_open_checks(store_t *s) {
   atomic_store_explicit(&s->fs_blksize, (uint32_t)st.st_blksize, memory_order_relaxed);
   if (strcmp(s->fstype, "zfs") == 0 && st.st_blksize > 32768) {
     atomic_store_explicit(&s->fs_rec_warn, 1, memory_order_relaxed);
-    st_log(s, 4, "store: the store is on ZFS with a record size of %" PRIu64 " bytes (st_blksize): a zone image is about a kilobyte, and every read of one reads and decompresses a whole record "
+    st_log(s, 7, "store: the store is on ZFS with a record size of %" PRIu64 " bytes (st_blksize): a zone image is about a kilobyte, and every read of one reads and decompresses a whole record "
                  "(about 50 us from the ARC at 128 KiB against 6 to 10 us at 16 KiB, and the ARC keeps more of the neighbours' bytes than of the zone); set recordsize=16K (and compression=lz4, atime=off) "
                  "on the dataset of the store (`zfs set recordsize=16K <dataset>`); it applies to files written afterwards, so the segments that exist keep the old size until the store is copied "
                  "(stop the server and `cp -R` it, or `zfs send | zfs recv`)", (uint64_t)st.st_blksize);

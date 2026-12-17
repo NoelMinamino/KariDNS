@@ -47,15 +47,15 @@ Validate the configuration file (see Configuration checks).
 \fBzones [config_path]\fR
 Validate the configuration file, then every \fBtype master\fR / \fBtype
 primary\fR zone declared in it (the type name is case-insensitive), using each
-zone's \fBfile\-format\fR. Secondary, forward and program zones are not checked
-and are reported as skipped. Prints the number of checked and skipped zones and
-the number of errors at the end (\fBChecked N zones (M skipped). Errors: E\fR).
+zone's format. Secondary, forward and program zones are not checked and are
+reported as skipped. Prints the number of checked and skipped zones and the
+number of errors at the end (\fBChecked N zones (M skipped). Errors: E\fR).
 .TP 8
 \fBzone <domain> [config_path]\fR
 Look up \fB<domain>\fR in the configuration file and validate its zone file with
-the zone's settings (\fBfile\-format\fR, \fBcatalog\-zone\fR, tags). If several
-views define the zone, each view's definition is checked; the exit status is 1
-if any of them fails.
+the zone's settings (the format, a catalog zone, tags). If several views define
+the zone, each view's definition is checked; the exit status is 1 if any of them
+fails.
 .TP 8
 \fBzone <domain> <zone_file_path>\fR
 Standalone mode: parse and validate \fB<zone_file_path>\fR as a BIND-format zone
@@ -107,8 +107,8 @@ Print the version and exit.
 .SS Configuration checks
 .IP \(bu 2
 Syntax of the whole file, including \fBinclude\fR files, with the same rules as
-\fBkaridns\fR (undefined TSIG keys in \fBtsig\-key\fR / \fBallow\-transfer\fR,
-duplicate zones/views/keys/acls, invalid option values, ...).
+\fBkaridns\fR (undefined TSIG keys, duplicate zones/views/keys/acls, invalid
+option values, ...).
 .IP \(bu 2
 Boolean values other than
 \fByes\fR/\fBtrue\fR/\fB1\fR/\fBno\fR/\fBfalse\fR/\fB0\fR are errors.
@@ -133,39 +133,43 @@ An unknown statement inside \fBzone { }\fR or \fBview { }\fR is an error
 (\fB[ERROR] zone 'example.test.': unknown option 'alow\-transfer' ...\fR):
 \fBkaridns\fR used to skip such a statement without a word, so a typo silently
 left a zone open or closed. Options that BIND 9 documents for a \fBzone\fR or
-\fBview\fR statement but KariDNS does not implement (\fBallow\-query\fR,
-\fBinline\-signing\fR, \fBdnssec\-policy\fR, \fBauto\-dnssec\fR,
-\fBkey\-directory\fR, \fBmax\-journal\-size\fR, \fBzone\-statistics\fR,
-\fBrecursion\fR, ...) give a warning (\fB[WARNING] ... is a BIND option that
-KariDNS does not implement; it is ignored\fR) and are skipped. An unknown key
-inside \fBcontrol\-channel { }\fR is an error too (\fB[ERROR] control\-channel:
-unknown option 'port' (supported: socket, secret, algorithm, allow\-group,
-keys)\fR): \fBkaridns\fR refuses to start with it, so \fBkaricheck conf\fR does
-not call such a file valid. The same holds for \fBoptions { }\fR and \fBkey {
-}\fR, with the file and line (\fB[ERROR] karidns.conf:12: options: unknown
-option 'bind\-adress' ...\fR); BIND options of \fBoptions { }\fR that KariDNS
-does not implement (\fBrecursion\fR, \fBforwarders\fR, ...) give a warning, and
-a \fBkey\fR without \fBsecret\fR or \fBalgorithm\fR is an error. \fBlogging {
-}\fR and \fBcontrols { }\fR are strict as well (an unknown statement or option,
-a channel with no or two destinations, an unknown category, an undefined
-channel, an invalid size or severity, a \fBunix\fR control, an unknown key or a
-duplicate address in \fBcontrols\fR are errors with the file and line); what
-KariDNS accepts but does not do (\fBbuffered yes\fR, a \fBsize\fR without
+\fBview\fR statement but KariDNS does not implement (\fBinline\-signing\fR,
+\fBdnssec\-policy\fR, \fBauto\-dnssec\fR, \fBkey\-directory\fR,
+\fBixfr\-from\-differences\fR, ...) give a warning (\fB[WARNING] ... is a BIND
+option that KariDNS does not implement; it is ignored\fR) and are skipped; those
+whose missing effect changes neither the answers nor who may do what
+(\fBmax\-journal\-size\fR, \fBzone\-statistics\fR, ...) are skipped without a
+message (see below). An unknown key inside \fBcontrol\-channel { }\fR is an
+error too (\fB[ERROR] control\-channel: unknown option 'port' (supported:
+socket, secret, algorithm, allow\-group, keys)\fR): \fBkaridns\fR refuses to
+start with it, so \fBkaricheck conf\fR does not call such a file valid. The same
+holds for \fBoptions { }\fR and \fBkey { }\fR, with the file and line
+(\fB[ERROR] karidns.conf:12: options: unknown option 'lisen\-on' ...\fR); BIND
+options of \fBoptions { }\fR that KariDNS does not implement
+(\fBresponse\-policy\fR, \fBallow\-new\-zones\fR, ...) give a warning, and a
+\fBkey\fR without \fBsecret\fR or \fBalgorithm\fR is an error. \fBlogging { }\fR
+and \fBcontrols { }\fR are strict as well (an unknown statement or option, a
+channel with no or two destinations, an unknown category, an undefined channel,
+an invalid size or severity, a \fBunix\fR control, an unknown key or a duplicate
+address in \fBcontrols\fR are errors with the file and line); what KariDNS
+accepts but does not do (\fBbuffered yes\fR, a \fBsize\fR without
 \fBversions\fR, an \fBinet\fR control, \fBstatistics\-channels\fR) gives a
-warning. Unknown top-level blocks are still skipped without a message.
+warning.
 .IP \(bu 2
 Address match lists (BIND 9.20 ARM "Address Match Lists"): \fBallow\-query\fR,
 \fBallow\-query\-on\fR, \fBallow\-transfer\fR, \fBallow\-update\fR and
 \fBallow\-notify\fR (in \fBoptions\fR, \fBview\fR and \fBzone\fR),
-\fBmatch\-clients\fR, \fBecs\-trusted\-resolvers\fR and \fBacl\fR take an
-address, a prefix, \fBany\fR, \fBnone\fR, \fBlocalhost\fR, \fBlocalnets\fR,
-\fBkey <name>\fR (not in \fBecs\-trusted\-resolvers\fR; in \fBmatch\-clients\fR
-it selects the view by the TSIG key of the request), a defined \fBacl\fR name,
-or a nested \fB{ ... }\fR list, each optionally negated with \fB!\fR; in
-\fBallow\-update\fR the bare name of a defined key is accepted as well. Anything
-else is an error, and so is a statement written twice in the same block,
-\fBport\fR / \fBtransport\fR in front of the braces of \fBallow\-transfer\fR, an
-\fBacl\fR that contains itself, lists nested more than 8 deep, and
+\fBmatch\-clients\fR, \fBmatch\-destinations\fR, \fBexempt\-clients\fR (in
+\fBrate\-limit\fR), \fBecs\-trusted\-resolvers\fR and \fBacl\fR take an address,
+a prefix, \fBany\fR, \fBnone\fR, \fBlocalhost\fR, \fBlocalnets\fR, \fBkey
+<name>\fR (not in \fBecs\-trusted\-resolvers\fR; in \fBmatch\-clients\fR and
+\fBmatch\-destinations\fR it selects the view by the TSIG key of the request; in
+\fBexempt\-clients\fR it never matches), a defined \fBacl\fR name, or a nested
+\fB{ ... }\fR list, each optionally negated with \fB!\fR; in \fBallow\-update\fR
+the bare name of a defined key is accepted as well. Anything else is an error,
+and so is a statement written twice in the same block, \fBport\fR /
+\fBtransport\fR in front of the braces of \fBallow\-transfer\fR, an \fBacl\fR
+that contains itself, lists nested more than 8 deep, and
 \fBtransfer\-acl\-match\fR / \fBupdate\-acl\-match\fR with an
 \fBallow\-transfer\fR / \fBallow\-update\fR that has a negated key (the flat
 evaluation they ask for cannot say that). Errors name the place of the element
@@ -175,11 +179,12 @@ is not an address, prefix, any, none, localhost, localnets or a defined acl\fR,
 the element but found '}'\fR). \fBlocalhost\fR and \fBlocalnets\fR are expanded
 from the interfaces of the host \fBkaricheck\fR runs on where the flat lists
 need them; the server evaluates them against its own start-up snapshot (see
-karidns(8) "Address match lists"). A view whose \fBmatch\-clients\fR names a
-\fBkey\fR and that follows a view which surely matches every client (\fBany\fR,
-\fB0.0.0.0/0\fR with \fB::/0\fR, no \fBmatch\-clients\fR) gets a \fB[WARNING]\fR
-with \fBfile:line\fR ("KariDNS warning (BIND does not check this) ... can never
-be chosen"); it is not an error.
+karidns(8) "Address match lists"). A view whose \fBmatch\-clients\fR or
+\fBmatch\-destinations\fR names a \fBkey\fR and that follows a view which surely
+matches every client (\fBany\fR, \fB0.0.0.0/0\fR with \fB::/0\fR, no
+\fBmatch\-clients\fR, and no \fBmatch\-destinations\fR that restricts) gets a
+\fB[WARNING]\fR with \fBfile:line\fR ("KariDNS warning (BIND does not check
+this) ... can never be chosen"); it is not an error.
 .IP \(bu 2
 \fBWarnings when a list means something else since the first-match evaluation\fR
 (karidns(8) "Address match lists"): for a zone that writes its own
@@ -188,13 +193,16 @@ addresses and \fBkey\fR elements now lets in a client from a listed address
 \fBor\fR signed with a listed key, where it used to need the address \fBand\fR
 the key (more permissive: \fB[WARNING] Zone 'example.test.': allow\-transfer
 lists addresses and keys: it now lets in ...\fR); write \fBtransfer\-acl\-match
-all;\fR to keep the old meaning, or \fBany\fR to say it on purpose. For
-\fBallow\-update\fR with keys and negated entries, the order now decides, so a
-negated entry before a key refuses that key's requests (stricter;
-\fBupdate\-acl\-match any;\fR keeps the old meaning). No warning is printed for
-a list of addresses only, for a list with an explicit \fBtransfer\-acl\-match\fR
-/ \fBupdate\-acl\-match\fR, or for a zone whose ACL comes from \fBoptions\fR or
-\fBview\fR (those statements did nothing before).
+all;\fR to keep the old meaning, or \fBany\fR to say it on purpose. The list is
+evaluated for this: one that lets no address in without a key, such as \fB{ !{
+!192.0.2.0/24; any; }; key "k"; }\fR (the address \fBand\fR the key) or \fB{
+!192.0.2.9; key "k"; }\fR, gives no warning. For \fBallow\-update\fR with keys
+and negated entries, the order now decides, so a negated entry before a key
+refuses that key's requests (stricter; \fBupdate\-acl\-match any;\fR keeps the
+old meaning). No warning is printed for a list of addresses only, for a list
+with an explicit \fBtransfer\-acl\-match\fR / \fBupdate\-acl\-match\fR, or for a
+zone whose ACL comes from \fBoptions\fR or \fBview\fR (those statements did
+nothing before).
 .IP \(bu 2
 \fBserver <prefix> { ... }\fR and \fBkey { }\fR in \fBview { }\fR (BIND 9.20;
 karidns(8) "\fBserver\fR" and "\fBkey\fR"). Errors with file and line: an
@@ -208,15 +216,15 @@ legal for an IPv4 server\fR), a \fBkeys\fR name that is not defined for \fBevery
 view that uses the statement\fR (\fBserver '192.0.2.1': unknown key 'k' (in
 view 'v2')\fR: a view's own keys count only in that view), a view key with the
 name of a global key or a second key of one name in a view, and a key used in a
-zone of a view (\fBtsig\-key\fR, \fBallow\-transfer\fR, \fBallow\-update\fR, a
-\fBprimaries\fR / \fBalso\-notify\fR \fBkey\fR) that is neither global nor in
-that view. Warnings (\fBaccepted, no effect in KariDNS\fR): \fBbogus\fR,
-\fBtcp\-keepalive\fR, \fBpadding\fR, \fBsend\-cookie\fR, \fBrequire\-cookie\fR,
-\fBquery\-source\fR, \fBquery\-source\-v6\fR; \fBpadding\fR above 512 says
-\fBlowered to 512\fR. \fB[NOTE]\fR for a view that has \fBserver\fR statements
-of its own while the top level has some: the top-level ones do not apply in that
-view. The source addresses of \fBserver\fR statements are in the \fB[INFO]
-Source addresses\fR line.
+zone of a view (\fBallow\-transfer\fR, \fBallow\-update\fR, a \fBprimaries\fR /
+\fBalso\-notify\fR \fBkey\fR) that is neither global nor in that view. Warnings
+(\fBaccepted, no effect in KariDNS\fR): \fBbogus\fR, \fBtcp\-keepalive\fR,
+\fBpadding\fR, \fBsend\-cookie\fR, \fBrequire\-cookie\fR, \fBquery\-source\fR,
+\fBquery\-source\-v6\fR; \fBpadding\fR above 512 says \fBlowered to
+512\fR. \fB[NOTE]\fR for a view that has \fBserver\fR statements of its own
+while the top level has some: the top-level ones do not apply in that view. The
+source addresses of \fBserver\fR statements are in the \fB[INFO] Source
+addresses\fR line.
 .IP \(bu 2
 A logging \fBcategory\fR may list several channels (up to 8; BIND writes to all
 of them). A \fBsize\fR without \fBversions\fR on a log file gives a warning: the
@@ -230,28 +238,25 @@ above 1200 is an error with file and line (\fBoptions tcp\-idle\-timeout: 10000
 is more than the maximum of 1200 (120 seconds) ... write 10000ms\fR); a value
 below BIND's minimum gives the BIND warning (\fBvalue is out of range: raising
 to 25\fR). \fBversion\fR, \fBhostname\fR and \fBserver\-id\fR take a quoted
-string, \fBnone\fR (and \fBhostname\fR for \fBserver\-id\fR); a \fBserver\-id\fR
-that differs from \fBnsid\fR is an error. \fBminimal\-responses\fR takes
-\fByes\fR, \fBno\fR, \fBno\-auth\fR or \fBno\-auth\-recursive\fR in
-\fBoptions\fR and in \fBview\fR (the view's value is the one its clients
-get). \fBmax\-records\fR, \fBmax\-records\-per\-type\fR,
-\fBmax\-types\-per\-name\fR, \fBmax\-zone\-ttl\fR, \fBserial\-update\-method\fR,
-\fBrollback\-window\fR (a number of seconds or a time with units; \fB0\fR keeps
-no previous version for \fBkarictl rollback\fR; a bad value is an error with
-file and line), \fBmasterfile\-format\fR (\fBraw\fR is an error) and the
-\fBcheck\-*\fR options are read in \fBoptions\fR, \fBview\fR and
-\fBzone\fR. Both names of a buffer setting with two values
-(\fBudp\-recvbuf\-size\fR and \fBudp\-receive\-buffer\fR, \fBudp\-bufsize\fR and
-\fBmax\-udp\-size\fR) are an error. \fBdnstap\fR is read in BIND's grammar too
-(\fBdnstap { auth; }; dnstap\-output unix "...";\fR; \fBdnstap\-output file\fR,
-mixing the two grammars and \fBdnstap\fR without \fBdnstap\-output\fR are
-errors). \fBcatalog\-zones\fR marks the zones it names; a name that is no zone
-gives a warning. \fBupdate\-policy\fR rules are checked (an unsupported
-\fBdeny\fR, \fBlocal\fR, a count such as \fBA(3)\fR, and \fBallow\-update\fR in
-the same zone are errors; an unsupported \fBgrant\fR is dropped with a
-warning). What is accepted without effect gives a warning (\fBcheck\-sibling\fR,
-\fBcheck\-spf\fR, \fBedns\-udp\-size\fR, \fBtcp\-keepalive\-timeout\fR,
-\fBfstrm\-set\-*\fR, \fBdefault\-primaries\fR).
+string, \fBnone\fR (and \fBhostname\fR for
+\fBserver\-id\fR). \fBminimal\-responses\fR takes \fByes\fR, \fBno\fR,
+\fBno\-auth\fR or \fBno\-auth\-recursive\fR in \fBoptions\fR and in \fBview\fR
+(the view's value is the one its clients get). \fBmax\-records\fR,
+\fBmax\-records\-per\-type\fR, \fBmax\-types\-per\-name\fR,
+\fBmax\-zone\-ttl\fR, \fBserial\-update\-method\fR, \fBrollback\-window\fR (a
+number of seconds or a time with units; \fB0\fR keeps no previous version for
+\fBkarictl rollback\fR; a bad value is an error with file and line),
+\fBmasterfile\-format\fR (\fBraw\fR is an error) and the \fBcheck\-*\fR options
+are read in \fBoptions\fR, \fBview\fR and \fBzone\fR. A setting written under
+BIND's name and an earlier one of KariDNS with two values is an error
+(karidns(8) "Earlier spellings"). \fBdnstap\fR without \fBdnstap\-output\fR and
+\fBdnstap\-output file\fR are errors. \fBcatalog\-zones\fR marks the zones it
+names; a name that is no zone gives a warning. \fBupdate\-policy\fR rules are
+checked (an unsupported \fBdeny\fR, \fBlocal\fR, a count such as \fBA(3)\fR, and
+\fBallow\-update\fR in the same zone are errors; an unsupported \fBgrant\fR is
+dropped with a warning). What is accepted without effect gives a warning
+(\fBcheck\-sibling\fR, \fBcheck\-spf\fR, \fBtcp\-keepalive\-timeout\fR,
+\fBdefault\-primaries\fR); \fBfstrm\-set\-*\fR gives none.
 .IP \(bu 2
 \fBcontrol\-channel { keys { } }\fR (karidns(8) "Restricted control keys"): an
 \fBallow\-group\fR that names no group (or a bad gid) is an error with file and
@@ -260,7 +265,7 @@ a key listed twice, two keys with one secret, \fBallow\-commands\fR without
 \fBread\-only yes\fR and an unknown or test-only command name are errors with
 file and line. A key listed in \fBkeys { }\fR that is also used for TSIG
 anywhere (\fBallow\-transfer\fR, \fBallow\-update\fR, \fBallow\-notify\fR,
-\fBallow\-query\fR, \fBmatch\-clients\fR, a zone's \fBtsig\-key\fR,
+\fBallow\-query\fR, \fBmatch\-clients\fR, \fBmatch\-destinations\fR,
 \fBprimaries\fR / \fBalso\-notify\fR entries, \fBserver { keys }\fR,
 \fBupdate\-policy\fR, an \fBacl { }\fR block, \fBacl\-ceiling\fR) is a warning
 with the place of the use: whoever holds the key for DNS could also control the
@@ -279,15 +284,14 @@ error). \fBalias\-max\-refresh\-time\fR (the same places, and the settings of a
 database zone): 5 seconds to 1 day, as seconds or with the units s, m, h, d, w
 (\fBconf.alias\-max\-refresh\-time\fR, an error otherwise).
 .IP \(bu 2
-\fBlisten\-on\fR / \fBlisten\-on\-v6\fR / \fBblackhole\fR / \fBbind\-address\fR
-(BIND 9.20 ARM "Interfaces", "blackhole"; karidns(8) "Listening addresses"): the
-lists are evaluated against the interface addresses of the machine
-\fBkaricheck\fR runs on, and \fB[INFO] Listening (UDP and TCP) on: ...\fR shows
-the addresses that result (IPv6 as \fB[addr]:port\fR). Errors with file and
-line: \fBtls\fR, \fBhttp\fR or \fBproxy\fR (not supported), an invalid or
-repeated \fBport\fR, an unknown acl name or a \fBkey\fR element in the list, a
-\fBbind\-address\fR element that is not an IP address, one address with two
-ports (\fBoptions listen\-on: address 192.0.2.1 is listened on at port 53
+\fBlisten\-on\fR / \fBlisten\-on\-v6\fR / \fBblackhole\fR (BIND 9.20 ARM
+"Interfaces", "blackhole"; karidns(8) "Listening addresses"): the lists are
+evaluated against the interface addresses of the machine \fBkaricheck\fR runs
+on, and \fB[INFO] Listening (UDP and TCP) on: ...\fR shows the addresses that
+result (IPv6 as \fB[addr]:port\fR). Errors with file and line: \fBtls\fR,
+\fBhttp\fR or \fBproxy\fR (not supported), an invalid or repeated \fBport\fR, an
+unknown acl name or a \fBkey\fR element in the list, one address with two ports
+(\fBoptions listen\-on: address 192.0.2.1 is listened on at port 53
 (karidns.conf:2) and at port 5353\fR), more than 64 addresses. Warnings: an
 address in a \fBlisten\-on\fR list that no interface of this machine has (BIND
 does not listen on it either), an IPv6 address in \fBlisten\-on\fR (or IPv4 in
@@ -297,9 +301,9 @@ therefore warns about its addresses when checked here.
 .IP \(bu 2
 \fBtype forward\fR zones must have \fBforwarders\fR; a forwarder equal to one of
 the addresses the server listens on (\fBlisten\-on\fR, \fBlisten\-on\-v6\fR,
-\fBbind\-address\fR, with their ports) gives a self-loop warning. A note
-(\fB[INFO]\fR) reminds that in BIND \fBtype forward\fR is a resolver-side zone
-type, so a BIND configuration that relies on it is not equivalent.
+with their ports) gives a self-loop warning. A note (\fB[INFO]\fR) reminds that
+in BIND \fBtype forward\fR is a resolver-side zone type, so a BIND configuration
+that relies on it is not equivalent.
 .IP \(bu 2
 BIND 9.20 compatibility of paths and syntax: \fBoptions { directory }\fR must
 exist and be a directory (errors; a relative one gives a warning, BIND
@@ -307,19 +311,27 @@ recommends an absolute path), and the relative \fBfile\fR, \fBinclude\fR,
 \fBpid\-file\fR and log paths are resolved against it as \fBkaridns\fR does. A
 class after a zone or view name is accepted when it is \fBIN\fR and an error
 with file and line otherwise (\fBzone 'x.test.': class 'CH' is not supported
-(only IN)\fR). The zone types \fBhint\fR, \fBstub\fR, \fBstatic\-stub\fR,
-\fBmirror\fR, \fBredirect\fR (and \fBdelegation\-only\fR) give a warning with
-file and line (\fBthe zone is not loaded\fR) and the rest of their block is
-skipped, so a stock BIND \fBnamed.conf\fR passes with warnings
-only. \fBin\-view\fR is checked as BIND does (\fBlib/isccfg/check.c\fR): the
-zone must exist in a view that is defined earlier -- as a \fBzone { }\fR of it,
-or, when that view takes zones from the database or has a catalog zone, as a
-name that is looked for in the database or the catalog at run time and so cannot
-be checked here (\fB'in\-view' zone 'x.test.' does not exist in view 'v1', or
-view 'v1' is not yet defined\fR; a type that cannot be shared in KariDNS gives
-its own message), only \fBin\-view\fR, \fBforward\fR and \fBforwarders\fR may be
-written with it (\fBzone 'x.test.': 'in\-view' used with incompatible zone
-options\fR; \fBallow\-query\fR, \fBallow\-query\-on\fR, \fBallow\-transfer\fR,
+(only IN)\fR). The zone types \fBstub\fR, \fBstatic\-stub\fR, \fBmirror\fR,
+\fBredirect\fR (and \fBdelegation\-only\fR) give a warning with file and line
+(\fBthe zone is not loaded\fR) and the rest of their block is skipped; a
+\fBhint\fR zone, and the BIND options whose missing effect changes neither the
+answers nor who may do what (those of a resolver: \fBrecursion no\fR,
+\fBallow\-recursion\fR, \fBdnssec\-validation\fR, \fBempty\-zones\-enable\fR,
+\fBmax\-cache\-size\fR, \fBforwarders\fR in \fBoptions\fR,
+\fBdump\-file\fR, ...; those that tune how BIND works: \fBtcp\-clients\fR,
+\fBtransfer\-format\fR, \fBmax\-journal\-size\fR, \fBzone\-statistics\fR,
+\fBinterface\-interval\fR, ...), are skipped without a message (the server names
+them at \fBdebug 1\fR, category \fBconfig\fR), so a stock BIND \fBnamed.conf\fR
+passes silently. \fBrecursion yes\fR is a warning. \fBin\-view\fR is checked as
+BIND does (\fBlib/isccfg/check.c\fR): the zone must exist in a view that is
+defined earlier -- as a \fBzone { }\fR of it, or, when that view takes zones
+from the database or has a catalog zone, as a name that is looked for in the
+database or the catalog at run time and so cannot be checked here (\fB'in\-view'
+zone 'x.test.' does not exist in view 'v1', or view 'v1' is not yet defined\fR;
+a type that cannot be shared in KariDNS gives its own message), only
+\fBin\-view\fR, \fBforward\fR and \fBforwarders\fR may be written with it
+(\fBzone 'x.test.': 'in\-view' used with incompatible zone options\fR;
+\fBallow\-query\fR, \fBallow\-query\-on\fR, \fBallow\-transfer\fR,
 \fBallow\-update\fR and \fBallow\-notify\fR are accepted with the KariDNS
 \fBin\-view\-settings view\fR), and \fBin\-view\-settings\fR takes \fBowner\fR
 or \fBview\fR; every message has the file and line. \fBkaricheck zones\fR and
@@ -338,9 +350,8 @@ statement is a warning that names it and its line (\fBunknown statement 'zonee'
 is skipped\fR); an address-list element with host bits below the prefix length
 (\fB10.0.0.1/8\fR) is a warning with file and line.
 .IP \(bu 2
-The placeholder secret of \fBkaridns.conf.sample\fR is an error for the
-\fBcontrol\-channel\fR secret and for a key that an ACL, an \fBupdate\-policy\fR
-rule or \fBcontrol\-channel { keys }\fR uses
+The placeholder secret of \fBkaridns.conf.sample\fR is an error for a key that
+an ACL, an \fBupdate\-policy\fR rule or \fBcontrol\-channel { keys }\fR uses
 (\fBconf.tsig.secret\-placeholder\-used\fR), and a warning for a key nobody
 uses. A database configuration whose CONFIG message for the loader would exceed
 1 MiB is an error.
@@ -553,7 +564,7 @@ relay \fB.\fR, an RRSIG signer with more labels than the Labels field; in
 tinydns data a TTL that is not decimal digits and more than 4096 \fB%\fR
 location lines
 .IP \(bu 2
-Catalog zones (\fBcatalog\-zone yes;\fR): \fBversion.<zone> TXT "2"\fR is
+Catalog zones (named in \fBcatalog\-zones\fR): \fBversion.<zone> TXT "2"\fR is
 required, exactly once, and group TXT records without a member PTR record give
 warnings
 .RE
@@ -912,7 +923,7 @@ is 1 and a line says so).
 .nf
 {
   "karicheck": 1,
-  "version": "0.7.0",
+  "version": "0.7.1",
   "command": "zone",
   "result": "fail",
   "counts": { "error": 1, "warning": 2, "checked": 1, "skipped": 0, "dropped": 0 },
@@ -1421,7 +1432,8 @@ zone
 \fISeverity:\fR warning
 .br
 \fIMeaning:\fR a secondary takes the settings of its primary over a transfer
-without TSIG
+without TSIG (0.7.1: an ordinary secondary; the server says it at debug 1)
+(retired: no longer printed)
 .TP 8
 \fBconf.control\-key.tsig\fR
 \fISeverity:\fR warning

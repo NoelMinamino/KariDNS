@@ -166,7 +166,8 @@ Because executing external binaries involves system-level privileges, `allow-pro
 ```text
 options {
     port 53;
-    bind-address { 0.0.0.0; ::; };
+    listen-on { any; };
+    listen-on-v6 { any; };
 
     # Mandatory security guard: enable program zones
     allow-program-zones yes;

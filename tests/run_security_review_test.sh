@@ -119,7 +119,7 @@ EOF
         kc "$T/l.conf"
         [ -e "$T/out/ran" ] && bad "P1: the loader was run for loader-user \"$n\"" || ok "P1: loader-user \"$n\": the loader was not run"
     done
-    # (e) the good case: run as nobody, empty environment, no inherited descriptor (S-5: 300 is above the old 3..255 loop)
+    # (e) the good case: run as nobody, empty environment, no inherited descriptor (S-5: 300 is above the old 3..255 loop); the column FD of fstat is read, a size may be 300 too
     ldrconf "$T/ldr" 'loader-user "nobody";'
     NOBODY_UID=$(id -u nobody)
     OUT=$(KC_CANARY=leaked perl -MPOSIX -e 'open(F, "<", "/dev/null") or die; POSIX::dup2(fileno(F), 300) or die; exec(@ARGV)' ./karicheck conf "$T/l.conf" 2>&1); ST=$?
@@ -128,7 +128,7 @@ EOF
     else bad "P1: the loader ran as uid $(sort -u "$T/out/uid" 2>/dev/null | tr '\n' ' ')" "$OUT"; fi
     if [ -f "$T/out/env" ] && ! grep -q KC_CANARY "$T/out/env"; then ok "P1: the loader's environment does not carry the caller's variables"
     else bad "P1: the loader inherited the environment" "$(cat "$T/out/env" 2>/dev/null)"; fi
-    if [ -f "$T/out/fds" ] && ! awk '$0 ~ /(^|[ \t])300([ \t]|$)/ { f = 1 } END { exit f ? 0 : 1 }' "$T/out/fds"; then ok "S-5: descriptor 300 of the caller is not open in the loader"
+    if [ -f "$T/out/fds" ] && ! awk '$4 ~ /^300[^0-9]*$/ { f = 1 } END { exit f ? 0 : 1 }' "$T/out/fds"; then ok "S-5: descriptor 300 of the caller is not open in the loader"
     else bad "S-5: descriptor 300 reached the loader" "$(cat "$T/out/fds" 2>/dev/null)"; fi
 else
     echo "  [SKIP] needs root, karidns-dbloader and perl"

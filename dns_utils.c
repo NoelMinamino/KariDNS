@@ -978,7 +978,82 @@ void klog_syslog_text(int prio, const char *msg) {
   (void)w;
 }
 
+/* ---- the messages of the configuration are kept until it has been read (dns_log.h klog_hold_begin()) ---- */
+typedef struct klog_held {
+  struct klog_held *next;
+  int cat, prio;
+  char text[];
+} klog_held_t;
+static _Thread_local struct {
+  bool on;
+  int (*category)(const char *fmt);
+  klog_held_t *head, *tail;
+  unsigned kept[2], lost[2];            /* [0] above debug, [1] debug */
+} t_hold;
+
+void klog_hold_begin(int (*category)(const char *fmt)) {
+  t_hold.on = true;
+  t_hold.category = category;
+}
+
+bool klog_debug_has_reader(void) {
+  return t_hold.on || atomic_load_explicit(&g_klog_hook, memory_order_acquire) != NULL;
+}
+
+/* true: the line is kept (or counted as lost); false: write it now */
+static bool klog_hold_add(int cat, int prio, const char *fmt, va_list ap, int saved_errno) {
+  const int debug = (prio & LOG_PRIMASK) == LOG_DEBUG;
+  char msg[KLOG_MSG_MAX];
+  klog_held_t *h = NULL;
+  size_t len = 0;
+  if (t_hold.kept[debug] < KLOG_HOLD_MAX) {
+    len = klog_vformat(msg, sizeof(msg), fmt, ap, saved_errno);
+    h = malloc(sizeof(*h) + len + 1);
+  }
+  if (!h) {
+    if ((prio & LOG_PRIMASK) <= LOG_ERR) return false;
+    t_hold.lost[debug]++;
+    return true;
+  }
+  h->next = NULL;
+  h->cat = cat == LOGC_AUTO && t_hold.category ? t_hold.category(fmt) : cat;
+  h->prio = prio;
+  memcpy(h->text, msg, len + 1);
+  if (t_hold.tail) t_hold.tail->next = h;
+  else t_hold.head = h;
+  t_hold.tail = h;
+  t_hold.kept[debug]++;
+  return true;
+}
+
+void klog_hold_end(bool write_them) {
+  klog_held_t *h = t_hold.head;
+  const unsigned lost = t_hold.lost[0], lost_debug = t_hold.lost[1];
+  const bool routed = atomic_load_explicit(&g_klog_hook, memory_order_acquire) != NULL;
+  memset(&t_hold, 0, sizeof(t_hold));
+  while (h) {
+    klog_held_t *next = h->next;
+    if (write_them && (routed || (h->prio & LOG_PRIMASK) != LOG_DEBUG)) kdns_logc(h->cat, h->prio, "%s", h->text);
+    free(h);
+    h = next;
+  }
+  if (!write_them) return;
+  if (lost) kdns_logc(LOGC_CONFIG, LOG_WARNING, "[Config] %u more message(s) about the configuration could not be kept and are not shown", lost);
+  if (lost_debug && routed) kdns_logc(LOGC_CONFIG, LOG_DEBUG, "[Config] %u more debug message(s) about the configuration could not be kept and are not shown", lost_debug);
+}
+
+void klog_hold_exit(void) {
+  if (t_hold.on) klog_hold_end(true);
+}
+
 static void klog_dispatch(int cat, int prio, const char *fmt, va_list ap, int saved_errno) {
+  if (t_hold.on) {
+    va_list hap;
+    va_copy(hap, ap);
+    const bool held = klog_hold_add(cat, prio, fmt, hap, saved_errno);
+    va_end(hap);
+    if (held) return;
+  }
   klog_hook_t hook = atomic_load_explicit(&g_klog_hook, memory_order_acquire);
   if (hook) {
     hook(cat, prio, fmt, ap, saved_errno);

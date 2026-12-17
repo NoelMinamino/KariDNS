@@ -2,7 +2,7 @@
 
 This document describes how to install and use KariDNS and its accompanying toolset (`dag`, `karictl`, `karicheck`) across supported operating systems. Release packages are built by the GitHub Actions release workflow (`.github/workflows/release.yml`, which calls `release-build.yml`) with the scripts under `packaging/`, and are published on [GitHub Releases](https://github.com/NoelMinamino/KariDNS/releases). They are built for the baseline instruction set of their architecture (`./configure --march=none`), so they run on any compatible CPU.
 
-In the commands below, replace `?.?.?` with the release version (for example `0.7.0`).
+In the commands below, replace `?.?.?` with the release version (for example `0.7.1`).
 
 Report problems with a package as an issue at <https://github.com/NoelMinamino/KariDNS/issues>. The maintainer address in the package metadata is a no-reply address; mail sent to it is not read.
 
@@ -138,7 +138,7 @@ The release workflow builds and publishes all four packages for each FreeBSD ver
 
 ```sh
 sh packaging/freebsd/build_pkg.sh --db sqlite3 "" ./dist          # the number of the file VERSION
-pkg add ./dist/karidns-sqlite3-0.7.0-FreeBSD-15-amd64.pkg
+pkg add ./dist/karidns-sqlite3-0.7.1-FreeBSD-15-amd64.pkg
 ```
 
 `pkg add` of a downloaded file does not fetch dependencies: install `libidn2` and `sqlite3` (or `postgresqlNN-client`) first, as in §2.1. The packages with a loader also install the SQL files that create the KariDNS tables and triggers (`/usr/local/share/karidns/db/`, for example `sqlite3 /var/db/karidns/zones.sqlite3 < /usr/local/share/karidns/db/karidns_ext.sqlite3.sql`) and the manual. `karidns` refuses a `database { driver x; }` that the installed loader does not have, and `karicheck db` in the plain package says `DB support is not installed`. To go from one package to another, remove the installed one first (`pkg delete karidns`) and install the other; the configuration files you created are not touched.

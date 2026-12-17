@@ -1085,6 +1085,42 @@ KARIDNS_TOOL_FN bool kc_aml_negation(const aml_t *l, int depth) {
     return false;
 }
 
+/* Does the list let some address in without a key?  The list is evaluated with the addresses at which its answer can change: the lowest of each
+ * family, and for every network in it (and for localhost / localnets those of the interfaces) the first address and the one behind the last.  Between
+ * two of these the same elements match, so no other address needs a look.  root is the whole list, l the part whose networks are tried. */
+static bool kc_aml_net_admits(const aml_t *root, int family, const uint8_t *addr, const uint8_t *mask) {
+    const int len = family == AF_INET ? 4 : 16;
+    uint8_t a[16];
+    const aml_subject_t s = { .family = family, .addr = a, .key = NULL };
+    for (int i = 0; i < len; i++) a[i] = addr[i] & mask[i];
+    if (aml_allows(root, &s)) return true;
+    int i = len - 1;
+    for (int k = 0; k < len; k++) a[k] = addr[k] | (uint8_t)~mask[k];
+    while (i >= 0 && ++a[i] == 0) i--;
+    return i >= 0 && aml_allows(root, &s);   /* (i < 0: the network ends with the last address of the family) */
+}
+
+static bool kc_aml_addr_admits(const aml_t *root, const aml_t *l, int depth) {
+    static const uint8_t zero[16];
+    if (!l || depth > AML_MAX_DEPTH) return false;
+    if (depth == 0 && (kc_aml_net_admits(root, AF_INET, zero, zero) || kc_aml_net_admits(root, AF_INET6, zero, zero))) return true;
+    for (int i = 0; i < l->count; i++) {
+        const aml_elem_t *e = &l->elems[i];
+        if (e->kind == AML_E_NET && (e->u.net.family == AF_INET || e->u.net.family == AF_INET6) &&
+            kc_aml_net_admits(root, e->u.net.family, e->u.net.addr, e->u.net.mask)) return true;
+        if (e->kind == AML_E_LIST && kc_aml_addr_admits(root, e->u.list, depth + 1)) return true;
+        if (e->kind == AML_E_LOCALHOST || e->kind == AML_E_LOCALNETS) {
+            uint8_t all[16];
+            const aml_iface_t *ifs;
+            const size_t n = aml_get_interfaces(&ifs);
+            memset(all, 0xff, sizeof(all));
+            for (size_t k = 0; k < n; k++)
+                if (kc_aml_net_admits(root, ifs[k].family, ifs[k].addr, e->kind == AML_E_LOCALHOST ? all : ifs[k].mask)) return true;
+        }
+    }
+    return false;
+}
+
 /* Append printf text to the malloc'd line *buf (a list of addresses is one message, so karicheck --json carries it as one).  *len is the
  * length so far (0 with *buf NULL at the start); (size_t)-1 after an allocation failure, when *buf is NULL and nothing more is added. */
 static void kc_catf(char **buf, size_t *len, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
@@ -1249,10 +1285,11 @@ KARIDNS_TOOL_FN int check_config(const char *config_path, server_config_t *cfg) 
                 dns_diag(DIAG_WARNING, DC_CONF_ACL_TRANSFER_MATCH, NULL, 0, "Zone '%s': transfer-acl-match has no effect: allow-transfer lists only %s "
                                 "(the option chooses between addresses and keys)\n",
                         z->domain, t_addr ? "addresses" : "keys");
-        } else if (zx->acl.transfer && tl && tl->has_addr && tl->has_key) {
+        } else if (zx->acl.transfer && tl && tl->has_addr && tl->has_key && kc_aml_addr_admits(tl, tl, 0)) {
             /* with no transfer-acl-match the list is evaluated in BIND's way now: the first element that matches decides, so a client
              * from a listed address OR signed with a listed key is let in; it used to take the address AND the key.  (A zone's
-             * tsig-key with a list of addresses only is unchanged: the request still has to be signed.) */
+             * tsig-key with a list of addresses only is unchanged: the request still has to be signed.)  A list that lets no address in
+             * without a key, such as { !{ !net; any; }; key "k"; }, says what it means: no warning (0.7.1). */
             dns_diag(DIAG_WARNING, DC_CONF_ACL_TRANSFER_ORDER, NULL, 0, "Zone '%s': allow-transfer lists addresses and keys: it now lets in a client from a listed address "
                             "or signed with a listed key (BIND's first-match order; it used to need both). Write "
                             "'transfer-acl-match all;' in the zone to keep the old meaning, or 'any' to make this one explicit\n",

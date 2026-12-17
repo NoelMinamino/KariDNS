@@ -1705,7 +1705,7 @@ static const char *vk_select(zone_db_snapshot_t *snap, const server_config_t *cf
     uint8_t pkt[1024];
     size_t n = vk_query(pkt, sizeof(pkt), key, corrupt);
     assert(n > 0);
-    view_snapshot_t *v = select_view_req(snap, cfg, ip, pkt, n, t, done);
+    view_snapshot_t *v = select_view_req(snap, cfg, ip, NULL, pkt, n, t, done);
     return v ? v->name : NULL;
 }
 
@@ -1722,7 +1722,7 @@ static int vk_answer(zone_db_snapshot_t *snap, const char *ip, tsig_key_t *key, 
     tsig_request_t t;
     bool done = false;
     server_config_t *cfg = atomic_load_explicit(&g_config_db.active, memory_order_acquire);
-    route.view = select_view_req(snap, cfg, ip, pkt, n, &t, &done);
+    route.view = select_view_req(snap, cfg, ip, NULL, pkt, n, &t, &done);
     route.tsig = done ? &t : NULL;
     route.entry = route.view ? find_zone_for_query(route.view, "www.a.example.", 1) : NULL;
     int len = process_dns_query_cap_routed(pkt, n, res, 4096, cap, "www.a.example.", 1, ip, &cc, false, NULL, snap, &route);
@@ -1840,6 +1840,148 @@ static void test_snapshot_view_match_inexact(void) {
         assert(strcmp(select_view(snap, "127.0.0.1")->name, "vz") == 0);
         release_zone_snapshot(snap);
     }
+}
+
+/* ---- match-destinations (BIND 9.20 get_matching_view_sync(): match-clients with the source address AND match-destinations with the destination address,
+ * both with the identity of the TSIG key, for each view in order) ---- */
+static const void *md_addr(struct sockaddr_storage *ss, const char *text) {
+    memset(ss, 0, sizeof(*ss));
+    if (!text) return NULL;
+    if (inet_pton(AF_INET, text, &((struct sockaddr_in *)ss)->sin_addr) == 1) ss->ss_family = AF_INET;
+    else {
+        assert(inet_pton(AF_INET6, text, &((struct sockaddr_in6 *)ss)->sin6_addr) == 1);
+        ss->ss_family = AF_INET6;
+    }
+    return ss;
+}
+
+/* the view of a query from src to dst (NULL: not known), "-" for none; the engine, which takes dst from query_set_local_addr() when its caller has made
+ * no route, must choose the same: the zone a.example is in view "vf" only */
+static const char *md_select(zone_db_snapshot_t *snap, const server_config_t *cfg, const char *src, const char *dst, tsig_key_t *key, bool corrupt, bool *done) {
+    uint8_t pkt[1024], res[4096];
+    struct sockaddr_storage ss;
+    const void *to = md_addr(&ss, dst);
+    size_t n = vk_query(pkt, sizeof(pkt), key, corrupt);
+    assert(n > 0);
+    tsig_request_t t;
+    view_snapshot_t *v = select_view_req(snap, cfg, src, to ? to : &ss, pkt, n, &t, done);      /* (a transport that does not know it passes family 0) */
+    compress_ctx_t cc;
+    memset(&cc, 0, sizeof(cc));
+    compress_ctx_init_packet(&cc);
+    query_set_local_addr(to);
+    int len = process_dns_query_cap(pkt, n, res, 4096, sizeof(res), "www.a.example.", 1, src, &cc, false, NULL, snap);
+    assert(len > 12 && ((res[3] & 0x0F) == 0) == (v && strcmp(v->name, "vf") == 0));
+    dnstap_event_meta_t meta;                  /* the zone of a dnstap event: looked up in the same view, with the addresses of the event */
+    memset(&meta, 0, sizeof(meta));
+    struct sockaddr_storage cl;
+    memcpy(&meta.client_addr, md_addr(&cl, src), sizeof(cl));
+    if ((meta.has_server_addr = to != NULL)) memcpy(&meta.server_addr, to, sizeof(ss));
+    dnstap_fill_query_zone(&meta, pkt, n);
+    assert((meta.query_zone_len > 0) == (v && strcmp(v->name, "vf") == 0));
+    return v ? v->name : "-";
+}
+#define MD_IS(src, dst, key, want) assert(strcmp(md_select(snap, cfg, src, dst, key, false, &done), want) == 0)
+
+static void test_snapshot_view_match_destinations(void) {
+    printf("[TEST] Snapshot rebuild: views chosen by the address the request came to (match-destinations)...\n");
+    const aml_iface_t *ifv;
+    const size_t ifn = aml_get_interfaces(&ifv);
+    static const aml_iface_t host[2] = {
+        { .family = AF_INET, .addr = { 198, 51, 100, 1 }, .mask = { 255, 255, 255, 0 } },
+        { .family = AF_INET6, .addr = { 0x20, 0x01, 0x0d, 0xb8, 0, 9, [15] = 1 }, .mask = { 255, 255, 255, 255, 255, 255, 255, 255 } },
+    };
+    aml_set_interfaces(host, 2);
+    wfile("vk_a.zone", "$ORIGIN a.example.\n$TTL 60\n@ IN SOA ns h 1 2 3 4 5\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.11\n");
+    wfile("mdcat.zone", "$ORIGIN mdcat.example.\n$TTL 60\n@ IN SOA ns h 1 2 3 4 5\n@ IN NS ns\nns IN A 192.0.2.1\nversion IN TXT \"2\"\n");
+    server_config_t *cfg = load_conf(
+        "options { directory \"%s\"; };\n"
+        "key \"ka\" { algorithm hmac-sha256; secret \"" VK_KEY_A "\"; };\n"
+        "key \"kb\" { algorithm hmac-sha256; secret \"" VK_KEY_B "\"; };\n"
+        "acl \"front\" { 192.0.2.53; 2001:db8::53; };\n"
+        "view \"vf\" { match-destinations { front; }; zone \"a.example\" { type master; file \"%s/vk_a.zone\"; };\n"
+        "  zone \"mdcat.example\" { type master; file \"%s/mdcat.zone\"; catalog-zone yes; }; };\n"
+        "view \"vc\" { match-clients { 10.0.0.0/8; }; match-destinations { !192.0.2.54; 192.0.2.0/24; }; };\n"
+        "view \"vk\" { match-destinations { key kb; }; };\n"
+        "view \"vb\" { match-clients { key ka; }; match-destinations { 203.0.113.1; }; };\n"
+        "view \"vn\" { match-clients { 127.0.0.1; }; match-destinations { !{ 203.0.113.0/24; 192.0.2.0/24; }; any; }; };\n"
+        "view \"vl\" { match-destinations { localhost; }; };\n"
+        "view \"vm\" { match-destinations { localnets; }; match-clients { !{ !10.0.0.0/8; }; 10.0.0.0/8; }; };\n"
+        "view \"v0\" { match-destinations { none; }; };\n"
+        "view \"va\" { match-clients { 10.9.0.0/16; }; match-destinations { any; }; };\n",
+        g_dir, g_dir, g_dir);
+    assert(cfg->views && cfg->views->acl.match_dst);
+    tsig_key_t *ka = find_tsig_key_by_name(cfg, "ka"), *kb = find_tsig_key_by_name(cfg, "kb");
+    assert(ka && kb);
+    for (int round = 0; round < 4; round++) {
+        /* start-up, reload of every zone, reload that copies the views, and a catalog update (the views of the old snapshot, snap_clone_locked()) */
+        zone_db_snapshot_t *snap;
+        if (round < 3) snap = build(cfg, round == 2);
+        else {
+            catalog_member_id_t *none = calloc(1, sizeof(*none));
+            assert(none != NULL);
+            zone_db_snapshot_t *cur = build(cfg, true);
+            snap = rebuild_zone_db_snapshot(NULL, "vf", snapshot_get_zone_in_view(cur, "vf", "mdcat.example."), NULL, none, 0);
+        }
+        assert(snap && snap->view_count == 9 && snap->match_dst);
+        assert(snap->match_dst[0] && !snap->views[0].match_aml && !snap->match_dst[8]);      /* `any` first: as not written */
+        bool done;
+        MD_IS("127.0.0.1", "192.0.2.53", NULL, "vf");                  /* the acl */
+        MD_IS("2001:db8::7", "2001:db8::53", NULL, "vf");
+        assert(!done);
+        MD_IS("10.1.1.1", "192.0.2.53", NULL, "vf");                   /* vf comes before vc, which would match too */
+        MD_IS("10.1.1.1", "192.0.2.55", NULL, "vc");                   /* both lists */
+        MD_IS("10.1.1.1", "192.0.2.54", NULL, "-");                    /* ... the destination is negated */
+        MD_IS("192.0.2.9", "192.0.2.55", NULL, "-");                   /* ... the client does not match */
+        MD_IS("127.0.0.1", "192.0.2.55", NULL, "-");                   /* vn: the negated nested list */
+        MD_IS("127.0.0.1", "203.0.113.9", NULL, "-");
+        MD_IS("127.0.0.1", "198.18.0.1", NULL, "vn");
+        MD_IS("192.0.2.9", "198.51.100.1", NULL, "vl");                /* localhost: an address of the host */
+        MD_IS("192.0.2.9", "2001:db8:9::1", NULL, "vl");
+        MD_IS("10.1.1.1", "198.51.100.77", NULL, "vm");                /* localnets: a network of the host (a broadcast, say); match-clients is a list the flat one cannot say */
+        MD_IS("192.0.2.9", "198.51.100.77", NULL, "-");
+        /* keys: an element of either list, with the one identity of the request */
+        MD_IS("192.0.2.9", "198.18.0.1", kb, "vk");
+        assert(done);                                                  /* the check of that view is handed on */
+        MD_IS("192.0.2.9", "198.18.0.1", ka, "-");
+        MD_IS("192.0.2.9", "203.0.113.1", ka, "vb");
+        assert(done);
+        MD_IS("192.0.2.9", "203.0.113.2", ka, "-");                    /* the key of match-clients, another destination */
+        MD_IS("192.0.2.9", "203.0.113.1", NULL, "-");
+        MD_IS("127.0.0.1", "198.18.0.1", ka, "vn");                    /* vk and vb tried the signature, vn has no key: the engine checks it */
+        assert(!done);
+        assert(strcmp(md_select(snap, cfg, "192.0.2.9", "198.18.0.1", kb, true, &done), "-") == 0);      /* BADSIG: no identity */
+        /* the destination is not known: no view with a list that restricts, `!x; any;` and a key included; `any` does not restrict */
+        MD_IS("127.0.0.1", NULL, NULL, "-");
+        MD_IS("192.0.2.9", NULL, kb, "-");
+        MD_IS("10.9.1.1", NULL, NULL, "va");
+        assert(select_view(snap, "127.0.0.1") == NULL && strcmp(select_view(snap, "10.9.1.1")->name, "va") == 0);
+        /* an IPv4-mapped address is an IPv6 address (BIND without match-mapped-addresses; the listeners are IPV6_V6ONLY, so none comes in) */
+        MD_IS("127.0.0.1", "::ffff:192.0.2.53", NULL, "vn");
+        MD_IS("192.0.2.9", "::ffff:192.0.2.53", NULL, "-");
+        if (round < 3) release_zone_snapshot(snap);       /* (the snapshot of round 3 is not published) */
+    }
+
+    /* a reload that changes the list, and one that takes it away: the snapshot follows, also when the views are copied */
+    server_config_t *c2 = load_conf("options { directory \"%s\"; };\nview \"vf\" { match-destinations { 192.0.2.99; }; zone \"a.example\" { type master; file \"%s/vk_a.zone\"; }; };\n", g_dir, g_dir);
+    bool done;
+    cfg = c2;
+    zone_db_snapshot_t *snap = build(c2, false);
+    MD_IS("127.0.0.1", "192.0.2.99", NULL, "vf");
+    MD_IS("127.0.0.1", "192.0.2.53", NULL, "-");
+    release_zone_snapshot(snap);
+    cfg = load_conf("options { directory \"%s\"; };\nview \"vf\" { match-destinations { 192.0.2.53; }; zone \"a.example\" { type master; file \"%s/vk_a.zone\"; }; };\n", g_dir, g_dir);
+    snap = build(cfg, true);
+    MD_IS("127.0.0.1", "192.0.2.99", NULL, "-");
+    MD_IS("127.0.0.1", "192.0.2.53", NULL, "vf");
+    release_zone_snapshot(snap);
+    /* without the statement nothing looks at the destination: select_view_req() takes the path it always took */
+    cfg = load_conf("options { directory \"%s\"; };\nview \"vf\" { zone \"a.example\" { type master; file \"%s/vk_a.zone\"; }; };\n", g_dir, g_dir);
+    snap = build(cfg, true);
+    assert(!snap->match_dst);
+    MD_IS("127.0.0.1", "192.0.2.99", NULL, "vf");
+    MD_IS("127.0.0.1", NULL, NULL, "vf");
+    release_zone_snapshot(snap);
+    aml_set_interfaces(ifv, ifn);
 }
 
 /* ---- karictl rollback: the previous version (entry->prev), its memory class, its window, and zone_rollback() ---- */
@@ -2180,6 +2322,7 @@ int main(void) {
     test_snapshot_rebuild_case_30();
     test_snapshot_view_match_key();
     test_snapshot_view_match_inexact();
+    test_snapshot_view_match_destinations();
     test_snapshot_rebuild_type_change();
     test_snapshot_rebuild_case_32();
     test_snapshot_low_l2_catalog_version();

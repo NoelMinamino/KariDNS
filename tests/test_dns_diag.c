@@ -241,6 +241,17 @@ static void test_text_mode(void) {
     dns_diag_set_zone(NULL, NULL);
     dns_diag_set_line(0);
 
+    /* the server (0.7.1): its log has the message, standard error nothing; a fixed output line (dns_diag_plain()) is no finding and stays */
+    cap_begin(&ce, 2);
+    dns_diag_set_silent(true);
+    dns_diag(DIAG_ERROR, DC_CONF_SYNTAX, "f.conf", 3, "silent\n");
+    dns_diag_at(DIAG_WARNING, DC_CONF_WARNING, "f.conf:9", "silent\n");
+    dns_diag_detail("silent\n");
+    dns_diag_set_silent(false);
+    dns_diag(DIAG_WARNING, DC_CONF_WARNING, NULL, 0, "shown\n");
+    cap_end(&ce, err, sizeof(err));
+    CHECK_STR(err, "[WARNING] shown\n");
+
     /* a line that does not fit the buffer of one write comes out whole as well, and a tagged one with the tag */
     char big[2501], want[5100], got[6000];          /* (big holds the 2500 bytes it is filled with: gcc -Wformat-truncation sees that two of them fit want) */
     memset(big, 'y', 2500);

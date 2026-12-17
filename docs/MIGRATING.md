@@ -10,7 +10,7 @@
 
 Read this first: if one point is a must for you, stop here.
 
-- **Authoritative only.** There is no recursion and no cache. `recursion`, `allow-recursion`, `dnssec-validation`, `forwarders` and `forward` in `options`, `rrset-order`, `response-policy` (RPZ) and `dns64` are read and ignored with a warning. The zone types `hint`, `stub`, `static-stub`, `mirror` and `redirect` are not loaded. A `type forward` zone relays the queries of that one zone to upstream servers; it does not make KariDNS a resolver.
+- **Authoritative only.** There is no recursion and no cache. `recursion no`, `allow-recursion`, `dnssec-validation`, `forwarders` and `forward` in `options` are read and have no effect (a line at `debug 1`, no warning); `recursion yes`, `response-policy` (RPZ), `dns64` and `rrset-order` are ignored with a warning. The zone types `hint`, `stub`, `static-stub`, `mirror` and `redirect` are not loaded. A `type forward` zone relays the queries of that one zone to upstream servers; it does not make KariDNS a resolver.
 - **The server runs on FreeBSD** (it uses `kqueue` and Capsicum). `dag` and `dnsqps` also run on Linux, macOS and Windows; the other tools are for the server's host.
 - **DNSSEC: pre-signed zones only.** KariDNS serves signatures it is given; it does not sign and does not validate. `dnssec-policy`, `inline-signing`, `auto-dnssec`, `key-directory` (BIND), `dnssec-signing` (Knot DNS) and PowerDNS online signing (`pdnsutil secure-zone`) have no effect; a PowerDNS zone whose keys are not `PRESIGNED` is refused. If your server signs for you today, choose one way: (1) sign with `dnssec-signzone` (BIND's tools) before each reload and give KariDNS the `.signed` file (tested: answers with `+dnssec` carry RRSIG and NSEC records); (2) keep a signing server as a hidden primary and make KariDNS its secondary: signed zones pass an AXFR / IXFR as data (tested between two KariDNS servers); (3) with database zones let `karidns-signer` (Node.js, BIND's `dnssec-keygen` / `dnssec-signzone`) keep the zones signed ([karidns-signer(8)](karidns-signer.md)).
 - **UDP and TCP only.** There is no DoT, DoH, DoQ or zone transfer over TLS (XoT); `listen-on ... tls` and `tls` in `also-notify` are configuration errors.
@@ -35,17 +35,17 @@ Read this first: if one point is a must for you, stop here.
 
 ## 3. BIND
 
-**What is taken over unchanged.** The configuration syntax is BIND 9.20's: `named.conf` loads as it is (the tested file below gave one warning, for `recursion`). Zone files (including `$GENERATE`, `$INCLUDE`), TSIG keys with their secrets, address match lists, `acl`, `view`, `key`, `server`, `logging` (channels and categories), `controls` (read and ignored) and the `rate-limit` block work with the same names. Unknown statements inside `zone { }`, `view { }` and `options { }` are errors (a typo is not silently ignored); BIND options that KariDNS does not implement are warnings.
+**What is taken over unchanged.** The configuration syntax is BIND 9.20's: `named.conf` loads as it is (the file below gives no warning). Zone files (including `$GENERATE`, `$INCLUDE`), TSIG keys with their secrets, address match lists, `acl`, `view`, `key`, `server`, `logging` (channels and categories), `controls` (read and ignored) and the `rate-limit` block work with the same names. Unknown statements inside `zone { }`, `view { }` and `options { }` are errors (a typo is not silently ignored); a BIND option that KariDNS does not implement is a warning when its missing effect changes the answers, who may do what, or what you get from it, else a line at `debug 1`.
 
 | BIND | KariDNS |
 |---|---|
 | `zone "x" { type primary; file "x.zone"; };` | the same (`master` too) |
 | `type secondary; primaries { 192.0.2.53 key k; }; file ...` | the same (`masters` too); the `file` is only the initial data, transfers go to the zone store |
-| `allow-transfer { key k; }` | the same; **without any `allow-transfer` (or `tsig-key`) transfers are refused** (the default of BIND 9.20 is `none` too) |
+| `allow-transfer { key k; }` | the same; **without any `allow-transfer` transfers are refused** (the default of BIND 9.20 is `none` too) |
 | `also-notify { 192.0.2.53 key k; }`, `notify yes\|no\|explicit` | the same |
 | `allow-notify`, `allow-query`, `allow-update`, `update-policy` | the same |
-| `view "v" { match-clients { office; }; zone ...; };`, `in-view` | the same |
-| `rate-limit { responses-per-second 20; slip 2; exempt-clients {...}; }` | the same |
+| `view "v" { match-clients { office; }; match-destinations { 192.0.2.53; }; zone ...; };`, `in-view` | the same |
+| `rate-limit { responses-per-second 20; slip 2; exempt-clients { office; }; }` | the same; `nxdomains-per-second` and `errors-per-second` have no limit unless they are written (BIND: that of `responses-per-second`); not in a `view` (ignored with a warning) |
 | `catalog-zones { zone "c.example" default-primaries {...}; };` | the same, in `options` or `view`; `default-primaries` is accepted and has no effect: the members come from the primaries of the catalog zone |
 | `logging { channel ...; category ...; }` | the same |
 | `rndc reload` / `reload zone` / `reconfig` | `karictl reload` / `karictl reload <zone>` / `karictl reconfig` |
@@ -60,7 +60,7 @@ Read this first: if one point is a must for you, stop here.
 - ANY: BIND answers all RRsets; KariDNS (`minimal-any yes`) answers `HINFO "RFC8482" ""` over TCP and an empty TC=1 over UDP without a valid server cookie. `minimal-any no;` gives the RRsets back over TCP.
 - A type RRSIG or NXNAME question is FORMERR with EDE 30 (as BIND 9.20.31 does).
 - `allow-transfer` has the same default in both: nobody. `dnssec-policy` and the rest of section 1.
-- Not implemented, ignored with a warning: `ixfr-from-differences`, `transfer-format`, `empty-zones-enable`, `sig-validity-interval`, `max-journal-size`, `zone-statistics`, `stale-answer-enable`.
+- Not implemented, ignored with a warning: `ixfr-from-differences`, `dnssec-policy`, `inline-signing`, `sortlist`, `rrset-order`, `allow-new-zones`, `allow-update-forwarding`, `statistics-channels`, and the options BIND 9.20 itself warns about or no longer has. Without an effect and without a warning: `transfer-format`, `max-journal-size`, `zone-statistics`, `tcp-clients`, `interface-interval`, `empty-zones-enable` and the options of a resolver.
 
 Before (`named.conf`) and after (`karidns.conf`); the zone files are not changed:
 
@@ -101,10 +101,8 @@ options {
     minimal-any no;                         # BIND's ANY answer
     rate-limit { responses-per-second 20; };
 };
-control-channel {                           # for karictl (rndc's job)
-    algorithm "hmac-sha256";
-    secret "cmFuZG9tLWNvbnRyb2wta2V5LWV4YW1wbGUtMzJi";
-};
+key "karictl" { algorithm hmac-sha256; secret "cmFuZG9tLWNvbnRyb2wta2V5LWV4YW1wbGUtMzJi"; };
+control-channel { keys { "karictl"; }; };   # for karictl (rndc's job)
 key "xfer-key" { algorithm hmac-sha256; secret "bWlncmF0aW9uLWV4YW1wbGUta2V5LTMyLWJ5dGVzIQ=="; };
 zone "example.com" {
     type primary;
@@ -250,7 +248,7 @@ NSD's zone files are standard master files: they load as they are. `nsd.conf` is
 | `request-xfr: AXFR 192.0.2.53 key` | `type secondary; primaries { 192.0.2.53 key "key"; };` |
 | `allow-notify: 192.0.2.53 key` | the address and key of `primaries` are accepted; more with `allow-notify { ...; };` |
 | `outgoing-interface` | `transfer-source`, `notify-source` |
-| `catalog: consumer` | `catalog-zone yes;` on the zone (or `catalog-zones` in `options`); `catalog: producer`: none, write the catalog zone file yourself (section 1) |
+| `catalog: consumer` | `catalog-zones { zone "<name>"; };` in `options`; `catalog: producer`: none, write the catalog zone file yourself (section 1) |
 | `pattern:`, `include-pattern:` | none: repeat the statements, or `include` a file per zone |
 | `nsd-control reload`, `reconfig`, `notify`, `transfer` / `force_transfer`, `zonestatus`, `stats`, `status`, `stop` | `karictl reload`, `reconfig`, `notify`, `retransfer`, `zonestatus`, `stats`, `status`, `stop` |
 | `nsd-control addzone` / `delzone` | edit the configuration, `karictl reconfig` |
@@ -288,10 +286,8 @@ options {
     version none;
     rate-limit { responses-per-second 200; };
 };
-control-channel {
-    algorithm "hmac-sha256";
-    secret "cmFuZG9tLWNvbnRyb2wta2V5LWV4YW1wbGUtMzJi";
-};
+key "karictl" { algorithm hmac-sha256; secret "cmFuZG9tLWNvbnRyb2wta2V5LWV4YW1wbGUtMzJi"; };
+control-channel { keys { "karictl"; }; };
 key "xfer-key" { algorithm hmac-sha256; secret "bWlncmF0aW9uLWV4YW1wbGUta2V5LTMyLWJ5dGVzIQ=="; };
 zone "example.com" {
     type primary;
@@ -324,7 +320,7 @@ Knot's zone files are standard master files. Its `knot.conf` (YAML) is converted
 | `acl: action: update` | `allow-update { key "id"; };` (in memory only: section 1) |
 | `zone: domain, file, storage` | `zone "domain" { type primary; file "..."; };`, `directory` |
 | `mod-rrl: rate-limit, slip, whitelist` | `rate-limit { responses-per-second N; slip N; exempt-clients { ...; }; };` |
-| `zone: catalog-role: interpret` | `catalog-zone yes;`; `generate` / `member` (producing a catalog): none, write the catalog zone file yourself (section 1) |
+| `zone: catalog-role: interpret` | `catalog-zones { zone "<name>"; };` in `options`; `generate` / `member` (producing a catalog): none, write the catalog zone file yourself (section 1) |
 | `log: target, any: info` | `logging { channel c { syslog daemon; severity info; }; category default { c; }; };` |
 | `dnssec-signing: on`, `policy` | none (section 1: sign with `dnssec-signzone`, or keep Knot as the signing primary and KariDNS as its secondary) |
 | `knotc zone-reload`, `zone-notify`, `zone-retransfer` / `zone-refresh`, `zone-status`, `stats`, `stop` | `karictl reload <zone>`, `notify`, `retransfer`, `zonestatus`, `stats`, `stop` |
@@ -368,10 +364,8 @@ options {
     group "karidns";
     listen-on { 192.0.2.1; };
 };
-control-channel {
-    algorithm "hmac-sha256";
-    secret "cmFuZG9tLWNvbnRyb2wta2V5LWV4YW1wbGUtMzJi";
-};
+key "karictl" { algorithm hmac-sha256; secret "cmFuZG9tLWNvbnRyb2wta2V5LWV4YW1wbGUtMzJi"; };
+control-channel { keys { "karictl"; }; };
 key "xfer-key" { algorithm hmac-sha256; secret "bWlncmF0aW9uLWV4YW1wbGUta2V5LTMyLWJ5dGVzIQ=="; };
 zone "example.com" {
     type primary;

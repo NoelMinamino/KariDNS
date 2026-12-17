@@ -11,6 +11,7 @@
 #endif
 #include "../dns_wire.h"
 #include "../dns_config_parser.h"
+#include "../dns_tsig_acl.h"
 #include "test_zext.h"
 /* S6a: パース済みの設定のゾーンは views の中にある (cfg.zones は手で組む設定用) */
 #define CFG_ZONES(c) ((c).views ? (c).views->zones : NULL)
@@ -3354,8 +3355,8 @@ int main() {
             printf("FAIL: gen1 config parsing failed\n");
             return 1;
         }
-        if (!cfg_reload.keys || cfg_reload.rrl.exempt_clients_count != 2) {
-            printf("FAIL: gen1 expected keys and rrl.exempt_clients_count == 2\n");
+        if (!cfg_reload.keys || !cfg_reload.rrl.exempt_clients || cfg_reload.rrl.exempt_clients->count != 2) {
+            printf("FAIL: gen1 expected keys and 2 exempt-clients\n");
             free_server_config_fields(&cfg_reload);
             return 1;
         }
@@ -3367,9 +3368,8 @@ int main() {
             printf("FAIL: free_server_config_fields did not reset cfg->keys to NULL\n");
             return 1;
         }
-        if (cfg_reload.rrl.exempt_clients_count != 0 || cfg_reload.rrl.exempt_clients != NULL) {
-            printf("FAIL: free_server_config_fields did not zero out cfg->rrl (exempt_clients_count=%d)\n",
-                   cfg_reload.rrl.exempt_clients_count);
+        if (cfg_reload.rrl.exempt_clients != NULL) {
+            printf("FAIL: free_server_config_fields did not zero out cfg->rrl\n");
             return 1;
         }
 
@@ -3387,9 +3387,8 @@ int main() {
             free_server_config_fields(&cfg_reload);
             return 1;
         }
-        if (cfg_reload.rrl.exempt_clients_count != 0) {
-            printf("FAIL: gen2 rrl.exempt_clients_count leaked across reload! (%d)\n",
-                   cfg_reload.rrl.exempt_clients_count);
+        if (cfg_reload.rrl.exempt_clients != NULL) {
+            printf("FAIL: gen2 rrl.exempt_clients leaked across reload!\n");
             free_server_config_fields(&cfg_reload);
             return 1;
         }

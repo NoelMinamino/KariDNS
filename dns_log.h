@@ -38,6 +38,22 @@ void kdns_logc(int cat, int prio, const char *fmt, ...) __attribute__((format(pr
 void klog_syslog_text(int prio, const char *msg);
 bool klog_nosyslog_from_env(const char *ident);
 
+/* ---- the messages of the configuration (0.7.1) ----
+ * The configuration is read before its own `logging` statement is in force.  Between klog_hold_begin() and klog_hold_end() the general log lines of
+ * the calling thread (kdns_syslog(), kdns_logc(): the parser's) are therefore kept, each with its category and priority, and written once at the
+ * end: klog_hold_end(true) sends them through the routing in force by then (the channels of the configuration just read; before the server has any,
+ * syslog(3) and standard error, without the debug ones), klog_hold_end(false) drops them.  Other threads are not affected.
+ * Bounded: KLOG_HOLD_MAX lines above debug and as many debug ones.  An error that cannot be kept (the bound, no memory) is written at once; the
+ * other lines are counted and the number is said at the end.  klog_hold_exit() is klog_hold_end(true) for atexit(): the server may end while
+ * lines are kept (a configuration that is refused, no memory in the parser), and the reason must not be lost.
+ * category: the category of a "[Prefix] text" format (the server's klog_category_for_message()). */
+#define KLOG_HOLD_MAX 10000
+void klog_hold_begin(int (*category)(const char *fmt));
+void klog_hold_end(bool write);
+void klog_hold_exit(void);
+/* false in a program without a logging runtime that is not collecting lines either (karidns-zone): a line that exists at debug only has no reader */
+bool klog_debug_has_reader(void);
+
 /* ---- event messages (batch 14: update-security, update, xfer-out, query-errors) ----
  *
  * Messages that arise in a worker thread of the Backend, or that an attacker can make happen at will (a refused UPDATE or transfer, a malformed

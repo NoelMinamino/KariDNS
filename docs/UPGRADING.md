@@ -13,6 +13,21 @@ What changed is in [CHANGES.md](../CHANGES.md) (every entry names its pull reque
 of a database installation **before 0.7 starts** (2); install the packages and start (3); let a first fill of the zone store end (4);
 check (6). Section 6 also has the roll back.
 
+## From 0.7.0 to 0.7.1
+
+Install the packages and restart; the configuration, the zone store and the database stay as they are. What an operator notices:
+
+- **Fewer lines at start.** An ordinary configuration starts without a warning, and each message about the configuration is written once. What went to
+  `debug 1` (BIND options without an effect here, a secondary without TSIG, the socket buffers) is shown by a channel with `severity debug 1`.
+- **`match-destinations` in a view is applied.** 0.7.0 ignored it with a warning. A view that has it now takes only the requests to these addresses:
+  look at the other views of such a configuration, which get the rest.
+- **`exempt-clients` takes an address match list** (`acl` names, `!`). Lists of addresses and prefixes mean what they did.
+- **Severities.** `[Zone] Reload successful` and `[AXFR] Successfully transferred zone` are `info`, not `notice`: a channel or a syslog rule at `notice`
+  no longer shows them. A primary that is down is `info` while another one serves the zone, and one `error` when none does.
+- **Names.** The manuals use BIND's names. The earlier ones of KariDNS (`bind-address`, `tsig-key`, ...) work as before, without a warning; before you
+  replace them, read the two differences in [karidns(8)](karidns.md), "Earlier spellings".
+
+
 ## 1. Before the upgrade
 
 1. **Back up** what you cannot make again: the configuration (`karidns.conf`, its includes, `karictl.conf`, TSIG key files), the zone files
@@ -24,12 +39,12 @@ check (6). Section 6 also has the roll back.
 
    | Statement | What 0.7 refuses |
    |---|---|
-   | `rate-limit { }` | a negative value, a value above `INT_MAX`, a non-number, `window 0`, a prefix out of range, an unknown option (only `qps-scale`, `min-table-size`, `max-table-size` still pass, with a warning) |
+   | `rate-limit { }` | a negative value, a value above `INT_MAX`, a non-number, `window 0`, a prefix out of range, an unknown option (only `qps-scale`, `min-table-size`, `max-table-size` still pass, without an effect) |
    | `alias-max-refresh-time` | below 5 seconds or above 1 day |
    | `store-max-zones` | below 1024 or above 2^31 |
    | `router-threads`, `worker-threads` | outside 1..8 and 1..128 |
    | `forward-timeout`, `program-timeout` | 0 (it meant the default) or above 30000 ms |
-   | `dnstap { }` | an unknown option, a block without `socket` (unless `dnstap-output unix` gives it), a second block |
+   | `dnstap { }` | an unknown option, a block without a socket (`dnstap-output unix`), a second block |
    | `database { alias-resolver }` | more than 8 addresses |
    | `key { }`, `control-channel { }` | a secret of white space only |
    | `alerts { interval }`, `acl-ceiling`, `ecs-trusted-resolvers` | an interval outside a 32-bit number; a negated `key`, `any` or a nested negation |
@@ -98,7 +113,7 @@ does not apply options that need a restart: `OK reloaded (restart needed for: ..
 | `forward-timeout`, `program-timeout` | 2000 ms | 3000 ms, counted from the moment the worker read the query | write the old value |
 | UDP receive, threads | routers read; threads by all CPUs | `udp-receive backend` (workers read their own sockets); threads by the CPUs the process may run on, half of them routers from 4 CPUs; `store-threads` 8 | `udp-receive frontend;`, `router-threads`, `worker-threads` |
 | ZFS images | n/a | aligned to the record (`store-align yes`: 10M zones of 100 records take 84 GB, not 51 GB) | `store-align no;` |
-| `udp-recvbuf-size` 4M | refused by the kernel, sockets stayed at 16 KiB | the most the kernel gives, with a NOTICE or WARNING | raise `kern.ipc.maxsockbuf` (`8388608`) |
+| UDP socket buffers (`udp-receive-buffer`, 4M) | refused by the kernel, sockets stayed at 16 KiB | the most the kernel gives, with a NOTICE or WARNING | raise `kern.ipc.maxsockbuf` (`8388608`) |
 | ANY over UDP, `minimal-any` | all RRsets (`no`) | empty with TC=1 without a valid server cookie; `minimal-any yes` gives `HINFO "RFC8482" ""`; `dag ANY` sends RD=0 | `minimal-any no;` |
 | Query for type RRSIG / NXNAME | the RRset / NODATA | FORMERR with EDE 30 | `answer-rrsig-queries yes;` (RRSIG only) |
 | NOTIFY | primary zone: REFUSED; forward and program zones: NOTIMP | as BIND 9.20: NOERROR; NOTAUTH (also for a name that is not a zone of the view) | none |
@@ -142,7 +157,7 @@ runs; `store.bulk.ended_unix` says when it ended) and the log has `[Store] the f
 karictl status; karictl ipcstats; karictl store; karictl dbstatus
 ```
 
-`ipc.dropped.total` stays near 0, `store.reserve.refused` is 0; watch the log for `[IPC] WARNING`, `[Network] WARNING`, `[Store]` and
+`ipc.dropped.total` stays near 0, `store.reserve.refused` is 0; watch the log for `[IPC]`, `[Network]`, `[Store]` warnings and
 `[Zone] secondary-expired:` lines for a day, and compare the `memory sizing:` line of `karictl dbstatus` with `memory-limit`.
 
 **Rolling back to 0.6**: `pkg add -f` the 0.6.2 packages (`karictl` and `karidns` of one release). Remove from the configuration what 0.6

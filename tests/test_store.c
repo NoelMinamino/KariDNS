@@ -1104,6 +1104,9 @@ static void test_superblock_damage(void) {
   uint64_t sa = 0, sbq = 0;
   CHECK_EQ(read_u64_at(pa, 16, &sa), 0);
   CHECK_EQ(read_u64_at(pb, 16, &sbq), 0);
+  uint64_t la = 0, lb = 0;                                                /* the last record each copy holds (sb_t ckpt_lsn) */
+  CHECK_EQ(read_u64_at(pa, 72, &la), 0);
+  CHECK_EQ(read_u64_at(pb, 72, &lb), 0);
   const char *newer = sa > sbq ? pa : pb, *older = sa > sbq ? pb : pa;
   /* 1. the NEWER copy is damaged: the older one plus the longer journal chain give the same store */
   flip_byte(newer, 100);
@@ -1112,7 +1115,8 @@ static void test_superblock_damage(void) {
     store_stats_t st;
     store_stats(s, &st);
     CHECK(st.recovery.used_older_super);
-    CHECK(st.recovery.records_replayed > 400);
+    /* every record after the older copy, which is not always the one of the creation: the flusher may make a checkpoint while the zones are put, by its interval for one (flake 166) */
+    CHECK_EQ(st.recovery.records_replayed, sa > sbq ? la - lb : lb - la);
     CHECK_EQ(st.zones_stored, 400);
     CHECK(verify_i(s, 0, 399, 1));
     bool valid;

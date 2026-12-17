@@ -1374,7 +1374,7 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
   logev_post(LOGC_NOTIFY, 1, NULL, 0, "[Notify] zone '%s' (view '%s'): %d destination(s): %d from also-notify%s, the others from the apex NS hosts%s; %s%s",
              domain, view_name ? view_name : "", ntargets, an_count, mode == NOTIFY_MODE_EXPLICIT ? " (notify explicit)" : "",
              eff.notify_to_soa ? " (notify-to-soa yes: the SOA MNAME host too)" : " (not the SOA MNAME host)",
-             key ? "the zone's tsig-key is " : "the zone has no tsig-key (a key of also-notify or of a server statement may sign)", key && key->name ? key->name : "");
+             key ? "the zone's tsig-key is " : "no key for the whole zone (a key of also-notify or of a server statement may sign)", key && key->name ? key->name : "");
   int nsent = 0;
   for (int i = 0; i < ntargets; i++) {
     if (wi >= 0 && wcont && nwait_is_done(wi, &targets[i].addr)) {   /* (an earlier look of this round sent to it: a second NOTIFY would only restart its retransmissions) */

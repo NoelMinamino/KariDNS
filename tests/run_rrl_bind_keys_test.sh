@@ -11,7 +11,10 @@
 #  2. One name six times: limited after 2.
 #  3. Six random NXDOMAIN names of one zone: limited after 2 (key = zone).
 #  4. Six names answered by one wildcard: limited after 2 (key = "*.<zone>").
-#  5. Root only: 127.0.0.2 and 127.0.0.3 share the default /24 bucket, and are
+#  5. 0.7.1: exempt-clients is an address match list (dns_rrl()): an acl name exempts, a negated
+#     element in front of it does not, a list in a zone applies to that zone, and a reload
+#     brings the new list.
+#  6. Root only: 127.0.0.2 and 127.0.0.3 share the default /24 bucket, and are
 #     counted apart with ipv4-prefix-length 32 (loopback aliases; SKIP otherwise).
 # ==============================================================================
 
@@ -62,13 +65,16 @@ for i in 1 2 3 4 5 6 7 8 9; do echo "n$i IN A 192.0.2.$i"; echo "p$i IN A 192.0.
 } > "$TMP_DIR/example.test.zone"
 
 BIND_ADDRS="127.0.0.1;"
+ACL='acl friends { 127.0.0.0/8; };'
+ZONE_RRL=""
 write_conf() { # $1 = extra rate-limit options
 cat > "$TMP_DIR/karidns.conf" <<EOF
 options {
     port $PORT; bind-address { $BIND_ADDRS }; pid-file "none"; $USER_OPT
     rate-limit { responses-per-second 2; nxdomains-per-second 2; window 1; slip 1; $1 };
 };
-zone "example.test" { type primary; file "$TMP_DIR/example.test.zone"; };
+$ACL
+zone "example.test" { type primary; file "$TMP_DIR/example.test.zone"; $ZONE_RRL };
 EOF
 chmod 644 "$TMP_DIR"/*
 }
@@ -110,6 +116,28 @@ n=$(limited 127.0.0.1 r1.example.test r2.example.test r3.example.test r4.example
 sleep 1.2
 n=$(limited 127.0.0.1 a.wc.example.test b.wc.example.test c.wc.example.test d.wc.example.test e.wc.example.test f.wc.example.test)
 [ "$n" -ge 3 ] && pass "6 wildcard names: $n limited (one *.<zone> bucket)" || fail "wildcard names: $n limited (expected >= 3)"
+
+# exempt-clients
+reload() { # $1 = how many reloads the log has then
+    kill -HUP "$SERVER_PID"
+    kari_wait_log "$TMP_DIR/karidns.log" "reloaded successfully" 20 "$1" || fail "the reload is not in the log"
+    sleep 1.2
+}
+six() { limited 127.0.0.1 "$1" "$1" "$1" "$1" "$1" "$1"; }
+write_conf "exempt-clients { friends; };"
+reload 1
+n=$(six n8.example.test)
+[ "$n" = 0 ] && pass "exempt-clients { <acl name>; }: none of 6 limited" || fail "exempt-clients with an acl: $n limited (expected 0)"
+write_conf "exempt-clients { !127.0.0.1; friends; };"
+reload 2
+n=$(six n8.example.test)
+[ "$n" -ge 3 ] && pass "exempt-clients { !127.0.0.1; <acl name>; }: $n of 6 limited" || fail "exempt-clients with a negation: $n limited (expected >= 3)"
+ZONE_RRL="rate-limit { responses-per-second 2; window 1; slip 1; exempt-clients { { !127.0.0.9; localhost; }; }; };"
+write_conf ""
+reload 3
+n=$(six n9.example.test)
+[ "$n" = 0 ] && pass "exempt-clients { { !127.0.0.9; localhost; }; } of the zone: none of 6 limited" || fail "exempt-clients of the zone: $n limited (expected 0)"
+ZONE_RRL=""
 
 if [ "$(id -u)" = "0" ] && command -v ifconfig > /dev/null 2>&1; then
     for a in 127.0.0.2 127.0.0.3; do

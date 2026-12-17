@@ -277,10 +277,29 @@ zone "b.test" { type master; file "$W/open.test.zone"; allow-transfer { 192.0.2.
 zone "c.test" { type master; file "$W/open.test.zone"; allow-transfer { 192.0.2.1; }; tsig-key k1; };
 zone "d.test" { type master; file "$W/open.test.zone"; allow-update { !192.0.2.9; 192.0.2.0/24; key k1; }; };
 zone "e.test" { type master; file "$W/open.test.zone"; allow-transfer { 192.0.2.1; }; };
+acl nets { 192.0.2.0/24; 2001:db8::/32; };
+zone "n1.test" { type master; file "$W/open.test.zone"; allow-transfer { !{ !192.0.2.0/24; any; }; key k1; }; };
+zone "n2.test" { type master; file "$W/open.test.zone"; allow-transfer { !{ !nets; any; }; key k1; }; };
+zone "n3.test" { type master; file "$W/open.test.zone"; allow-transfer { !192.0.2.9; key k1; }; };
+zone "n4.test" { type master; file "$W/open.test.zone"; allow-transfer { !192.0.2.0/24; key k1; 192.0.2.7; }; };
+zone "n5.test" { type master; file "$W/open.test.zone"; allow-transfer { !{ !localhost; any; }; key k1; }; };
+zone "y1.test" { type master; file "$W/open.test.zone"; allow-transfer { key k1; nets; }; };
+zone "y2.test" { type master; file "$W/open.test.zone"; allow-transfer { !192.0.2.9; key k1; 192.0.2.8/31; }; };
+zone "y3.test" { type master; file "$W/open.test.zone"; allow-transfer { !{ !192.0.2.0/24; 192.0.2.0/25; }; { key k1; any; }; }; };
+zone "y4.test" { type master; file "$W/open.test.zone"; allow-transfer { !0.0.0.0/1; !::/0; key k1; any; }; };
+zone "y5.test" { type master; file "$W/open.test.zone"; allow-transfer { localhost; key k1; }; };
+zone "y6.test" { type master; file "$W/open.test.zone"; allow-transfer { !{ !nets; any; }; key k1; 2001:db8:1::/48; }; };
 EOF
 OUT=$("$KARICHECK" conf "$W/warn1.conf" 2>&1); RC=$?
 [ $RC -eq 0 ] || fail "karicheck warn1 (rc=$RC): $OUT"
 echo "$OUT" | grep -q "Zone 'a.test.': allow-transfer lists addresses and keys: it now lets in" && pass "karicheck conf: warns that { address; key; } became address OR key" || fail "warning for a.test: $OUT"
+# 0.7.1: the list is evaluated: the warning is for a list that lets some address in without a key, however it is written
+for z in n1 n2 n3 n4 n5; do
+    echo "$OUT" | grep -q "Zone '$z.test.'" && fail "no warning expected for $z.test (no address gets in without the key): $OUT" || pass "karicheck conf: no warning for $z.test (no address gets in without the key)"
+done
+for z in y1 y2 y3 y4 y5 y6; do
+    echo "$OUT" | grep -q "Zone '$z.test.': allow-transfer lists addresses and keys: it now lets in" && pass "karicheck conf: a warning for $z.test (an address gets in without the key)" || fail "warning for $z.test: $OUT"
+done
 echo "$OUT" | grep -q "Zone 'b.test.': allow-transfer lists" && fail "no warning expected for transfer-acl-match all: $OUT" || pass "karicheck conf: no warning with transfer-acl-match all"
 echo "$OUT" | grep -q "Zone 'c.test.'" && fail "no warning expected for addresses plus the zone's tsig-key (unchanged): $OUT" || pass "karicheck conf: no warning for addresses plus the zone's tsig-key (that stays address AND key)"
 echo "$OUT" | grep -q "Zone 'd.test.': allow-update has keys and negated entries" && pass "karicheck conf: warns for allow-update with keys and negated entries" || fail "warning for d.test: $OUT"

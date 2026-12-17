@@ -11,7 +11,7 @@
 #   C  the Backend is stopped (SIGSTOP) while 2000 queries come, paced so that the router can read them all: the queues to the workers fill up
 #      and every query that did not fit is counted (router.worker.dropped_full > 0), none is lost without a count; the Backend goes on (SIGCONT)
 #      and the ones that were queued are answered
-#   D  an IPC / UDP buffer above kern.ipc.maxsockbuf: the kernel refuses it, every buffer gets the most the kernel takes, the warning says "asked N, got M (limited by kern.ipc.maxsockbuf=X; set it to Y)"
+#   D  an IPC / UDP buffer above kern.ipc.maxsockbuf: the kernel refuses it, every buffer gets the most the kernel takes, a line at debug 1 says "asked N, got M (limited by kern.ipc.maxsockbuf=X; set it to Y)"
 #   E  (0.7 IPC backpressure) the router stopped while 400 queries come, with a small reply queue (test switches KARIDNS_TEST_IPC_REPLY_QUEUE, _BUDGET_US):
 #      with no wait (the worker before 0.7) the replies that do not fit are dropped and counted; with the wait every query is answered, none dropped.
 #      The switches exist only in the test build (./karidns of make coverage, or ./karidns-evict): E is skipped without one; a release ./karidns has none (E0)
@@ -89,6 +89,7 @@ options {
     udp-sndbuf-size $1;
     $USER_OPT
 };
+logging { channel dbg { stderr; severity debug 1; print-severity yes; }; category network { dbg; }; category general { dbg; }; };
 control-channel { socket "$CTRL_SOCK"; algorithm hmac-sha256; secret "c3RhdHMtdGVzdC1zZWNyZXQta2V5LTAwMQ=="; };
 zone "example.test" { type primary; file "$T/example.zone"; };
 EOF
@@ -216,12 +217,14 @@ if [ "$MAXB" -gt 65536 ] && [ "$MAXB" -lt 1073741824 ] 2>/dev/null; then
     NEED=$(((ASK * 2304 + 2047) / 2048))                # the kern.ipc.maxsockbuf that gives ASK
     write_conf "$ASK"
     start_server
-    kari_wait_log "$LOG" '\[IPC\] WARNING' 15 && ok "the server logs \"[IPC] WARNING\"" || bad "no [IPC] WARNING line in the log" "$(head -12 "$LOG")"
-    W=$(grep '\[IPC\] WARNING' "$LOG" | head -1)
+    kari_wait_log "$LOG" 'debug 1: \[IPC\] .*asked' 15 && ok "the server says at debug 1 that a buffer is smaller than asked for" || bad "no [IPC] line about the buffers in the log" "$(head -12 "$LOG")"
+    W=$(grep '\[IPC\] .*asked' "$LOG" | head -1)
     case "$W" in
-    *"asked $ASK, got "*"limited by kern.ipc.maxsockbuf=$MAXB; set it to $NEED to get $ASK"*) ok "the warning says: asked $ASK, got M (limited by kern.ipc.maxsockbuf=$MAXB; set it to $NEED to get $ASK)" ;;
-    *) bad "the warning does not say asked / got / the sysctl and the value to set" "$W" ;;
+    *"asked $ASK, got "*"limited by kern.ipc.maxsockbuf=$MAXB; set it to $NEED to get $ASK"*) ok "the line says: asked $ASK, got M (limited by kern.ipc.maxsockbuf=$MAXB; set it to $NEED to get $ASK)" ;;
+    *) bad "the line does not say asked / got / the sysctl and the value to set" "$W" ;;
     esac
+    # 0.7.1: the messages name the setting as the configuration wrote it (here the earlier names), BIND's names below
+    case "$W" in *"or lower udp-recvbuf-size / udp-sndbuf-size)"*) ok "the line names the settings as they were written" ;; *) bad "the names of the settings" "$W" ;; esac
     gotv() { ctl ipcstats 2>/dev/null | sed -n "s/^ipcbuf\.$1=//p" | head -1; }
     i=0; while [ $i -lt 150 ] && [ "$(gotv udp.rcv.got)" -le 0 ] 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     QR=$(gotv queue.rcv.got); QS=$(gotv queue.snd.got); UR=$(gotv udp.rcv.got); US=$(gotv udp.snd.got)
@@ -232,18 +235,23 @@ if [ "$MAXB" -gt 65536 ] && [ "$MAXB" -lt 1073741824 ] 2>/dev/null; then
         [ "${v:-0}" -le "$LIMIT" ] 2>/dev/null && [ "${v:-0}" -ge $((LIMIT / 2)) ] 2>/dev/null || allok=0
     done
     [ "$allok" = 1 ] && ok "every buffer got the most the kernel takes (between $((LIMIT / 2)) and $LIMIT), not the small default" || bad "a buffer is not near the limit $LIMIT" "$(ctl ipcstats | grep ipcbuf)"
-    grep -q "\[Network\] WARNING: UDP SO_RCVBUF: asked $ASK, got .*kern.ipc.maxsockbuf=$MAXB; set it to $NEED" "$LOG" && ok "the UDP socket warning has the same words" || bad "no UDP socket warning with the sysctl and the value to set" "$(grep -i 'network' "$LOG" | head -3)"
+    grep -q "debug 1: \[Network\] UDP SO_RCVBUF: asked $ASK, got .*kern.ipc.maxsockbuf=$MAXB; set it to $NEED" "$LOG" && ok "the UDP socket line has the same words" || bad "no UDP socket line with the sysctl and the value to set" "$(grep -i 'network' "$LOG" | head -3)"
     OUT=$(perl "$CLIENT" "$PORT" 2000 100 1 10 16 0)
     [ "$(kv "$OUT" unanswered)" = 0 ] && ok "the server with the clamped buffers answers 2000 queries" || bad "clamped buffers: $OUT"
     stop_server
-    # D2 (0.7, user 2026-11-24): the default size (not written; `0` keeps the default) that the kernel does not give is a NOTICE, not a WARNING
+    write_conf "$ASK"
+    perl -pi -e 's/udp-recvbuf-size/udp-receive-buffer/; s/udp-sndbuf-size/udp-send-buffer/' "$T/karidns.conf"
+    start_server
+    kari_wait_log "$LOG" '\[IPC\] .*or lower udp-receive-buffer / udp-send-buffer)' 15 && grep -q 'or lower udp-receive-buffer)' "$LOG" && ! grep -q 'recvbuf-size\|sndbuf-size' "$LOG" && ok "with BIND's names in the file both lines use them" || bad "the names of the settings" "$(grep 'or lower' "$LOG" | head -3)"
+    stop_server
+    # D2 (0.7, user 2026-11-24): the default size (not written; `0` keeps the default) that the kernel does not give is said in the same way (0.7.1: debug 1)
     if [ "$MAXB" -lt 4718592 ]; then
         write_conf 0
         start_server
-        kari_wait_log "$LOG" '\[IPC\] NOTICE' 15 && ok "the default size the kernel does not give: [IPC] NOTICE" || bad "no [IPC] NOTICE line" "$(grep -i 'ipc\]\|network\]' "$LOG" | head -4)"
-        grep -q "\[IPC\] NOTICE: .*asked 4194304 (the default), got .*kern.ipc.maxsockbuf=$MAXB" "$LOG" && ok "... it says the default and the sysctl" || bad "notice text" "$(grep '\[IPC\] NOTICE' "$LOG" | head -1)"
-        grep -q "\[Network\] NOTICE: UDP SO_RCVBUF: asked 4194304 (the default), got" "$LOG" && ok "the UDP sockets: [Network] NOTICE" || bad "no UDP NOTICE" "$(grep -i 'network\]' "$LOG" | head -3)"
-        ! grep -q "\[IPC\] WARNING\|\[Network\] WARNING: UDP" "$LOG" && ok "no WARNING for the default size" || bad "a WARNING for the default" "$(grep 'WARNING' "$LOG" | head -3)"
+        kari_wait_log "$LOG" 'debug 1: \[IPC\] .*asked' 15 && ok "the default size the kernel does not give: an [IPC] line at debug 1" || bad "no [IPC] line" "$(grep -i 'ipc\]\|network\]' "$LOG" | head -4)"
+        grep -q "debug 1: \[IPC\] .*asked 4194304 (the default), got .*kern.ipc.maxsockbuf=$MAXB" "$LOG" && ok "... it says the default and the sysctl" || bad "the text" "$(grep '\[IPC\]' "$LOG" | head -1)"
+        grep -q "debug 1: \[Network\] UDP SO_RCVBUF: asked 4194304 (the default), got" "$LOG" && ok "the UDP sockets: a [Network] line at debug 1" || bad "no UDP line" "$(grep -i 'network\]' "$LOG" | head -3)"
+        ! grep -E -q '(notice|warning|error): \[(IPC|Network)\] .*asked' "$LOG" && ok "nothing above debug 1 about the sizes" || bad "a buffer line above debug 1" "$(grep 'asked' "$LOG" | head -3)"
         stop_server
     else
         echo "  (kern.ipc.maxsockbuf $MAXB gives the 4M default: part D2 skipped)"

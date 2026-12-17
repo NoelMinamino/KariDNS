@@ -2204,12 +2204,11 @@ static void test_ecs_cookie_rrl_dnstap_edges(void) {
         assert(rrl_check(&s4, RRL_RESP_NOERROR, &rc, &slip));   /* rate 0: unlimited */
         rc.responses_per_second = 2; rc.nodata_per_second = 1; rc.nxdomains_per_second = 1; rc.errors_per_second = 1;
         rc.window_seconds = 1; rc.slip = 2;
-        ip_port_t ex[2] = { { "192.0.2.0/24", 0 }, { "2001:db8:ff::/48", 0 } };
-        cidr_entry_t exp[2]; cidr_entry_parse(&exp[0], ex[0].ip); cidr_entry_parse(&exp[1], ex[1].ip);
+        aml_t *ex = aml_new();
+        aml_elem_t e4 = { .kind = AML_E_NET }, e6 = { .kind = AML_E_NET };
+        assert(ex && cidr_entry_parse(&e4.u.net, "192.0.2.0/24") && cidr_entry_parse(&e6.u.net, "2001:db8:ff::/48") && aml_push(ex, &e4) && aml_push(ex, &e6));
         for (int mode = 0; mode < 6; mode++) {
             rc.exempt_clients = mode == 1 || mode == 2 ? ex : NULL;
-            rc.exempt_clients_count = mode == 1 || mode == 2 ? 2 : 0;
-            rc.exempt_clients_parsed = mode == 2 ? exp : NULL;
             rc.log_only = mode == 3;
             rc.responses_per_second = mode == 4 ? 0xFFFFFFFFu : 2;
             rc.nodata_per_second = mode == 4 ? 0xFFFFFFFFu : 1;
@@ -2227,6 +2226,7 @@ static void test_ecs_cookie_rrl_dnstap_edges(void) {
                 if ((i & 63) == 0) { (void)rrl_check(&sx, cl, &rc, &slip); (void)rrl_is_client_exhausted(&s4, &rc); (void)rrl_is_client_exhausted(&s6, &rc); }
             }
         }
+        aml_unref(ex);
         rc.configured = false; (void)rrl_is_client_exhausted(&s4, &rc); (void)rrl_is_client_exhausted(&s4, NULL);
         rc.configured = true; rc.responses_per_second = 0; (void)rrl_is_client_exhausted(&s4, &rc);
         uint8_t hb[12] = {0};

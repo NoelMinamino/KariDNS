@@ -231,6 +231,7 @@ options {
     ecs-enable yes;
     ecs-trusted-resolvers { 192.0.2.200; };
 };
+logging { channel dbg { stderr; severity debug 1; }; category xfer-in { dbg; }; };
 control-channel { socket "$TMP_DIR/s.sock"; algorithm hmac-sha256; secret "$SECRET"; };
 zone "loc.test" { type slave; masters { 127.0.0.1 port $PORT1; }; };
 zone "bt.test" { type slave; masters { 127.0.0.1 port $PORT1; }; };
@@ -461,7 +462,7 @@ if [ -n "$OLD" ]; then
     expect "old.test: the \$LOCATION tag arrived" "$OUT" "10\.1\.1\.1"
     OUT=$("$DAG" srv.oldt.test A @127.0.0.1 -p $PORT2 +short 2>&1)
     expect "oldt.test: the tinydns location arrived" "$OUT" "10\.10\.1\.1"
-    expect "S logged that the old primary speaks version 2 only" "$(cat "$TMP_DIR/s.log")" "primary 127\.0\.0\.1 speaks Extended AXFR version 2 only"
+    expect "S logged that the old primary speaks version 2 only" "$(cat "$TMP_DIR/s.log")" "primary 127\.0\.0\.1 speaks Extended AXFR version 2 only"   # (debug 1 since 0.7.1: the channel of s.conf)
     OUT=$(SC zonestatus old.test)
     reject "old.test: no settings from a version 2 primary" "$OUT" "settings=primary"
     mk_old_serial() { sed 's/( 5 3600/( 6 3600/' "$TMP_DIR/old.test.zone" > "$TMP_DIR/old.new" && mv "$TMP_DIR/old.new" "$TMP_DIR/old.test.zone"; chmod 644 "$TMP_DIR/old.test.zone"; }

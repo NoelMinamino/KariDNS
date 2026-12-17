@@ -206,6 +206,11 @@ static const zone_config_t *m_find_zone(const server_config_t *cfg, const char *
   return NULL;
 }
 
+static int m_config_category(const char *fmt) {
+  (void)fmt;
+  return LOGC_CONFIG;
+}
+
 /* The configuration file again (the Backend asks for a zone, or settings, that the manager's copy does not have: a reload changed them) */
 static void m_reread(plug_sup_t *s) {
   if (!s->config_path[0]) return;
@@ -219,7 +224,9 @@ static void m_reread(plug_sup_t *s) {
     free(txt);
     return;
   }
+  klog_hold_begin(m_config_category);
   int rc = parse_named_conf_ext(txt, s->config_path, c);
+  klog_hold_end(rc != 0);         /* 0.7.1: the Backend has read the same file and written what there is to say about it */
   free(txt);
   if (rc != 0) {
     syslog(LOG_ERR, "[Manager] %s does not parse; the program zones it adds or changes are not started", s->config_path);

@@ -32,12 +32,13 @@ It works in one of two ways:
 .IP \(bu 2
 \fB\-s socket\fR \[u2014] it listens on a UNIX domain socket as a \fBFrame
 Streams\fR receiver. \fBkaridns\fR (or any dnstap sender) connects to that
-socket (\fBdnstap { socket "..."; }\fR), the two sides run the bidirectional
-handshake (the sender's READY, the receiver's ACCEPT, the sender's START), data
-frames follow, and the sender ends with STOP, which the receiver answers with
-FINISH. Every \fB\-i\fR seconds it writes a summary and starts over. A sender
-that goes away is simply reconnected by \fBkaridns\fR; several senders may be
-connected at once (up to 16), and their frames are added together.
+socket (\fBdnstap { auth; }; dnstap\-output unix "...";\fR), the two sides run
+the bidirectional handshake (the sender's READY, the receiver's ACCEPT, the
+sender's START), data frames follow, and the sender ends with STOP, which the
+receiver answers with FINISH. Every \fB\-i\fR seconds it writes a summary and
+starts over. A sender that goes away is simply reconnected by \fBkaridns\fR;
+several senders may be connected at once (up to 16), and their frames are added
+together.
 .IP \(bu 2
 \fB\-r file\fR \[u2014] it reads a Frame Streams file (START, data frames,
 optional STOP; \fB\-\fR reads standard input) and writes one summary at the end.
@@ -61,7 +62,7 @@ silent for \fB\-w\fR seconds afterwards as well. The content type accepted is
 \fBprotobuf:dnstap.Dnstap\fR.
 .SS What is counted
 \fBkaridns\fR sends \fBAUTH_QUERY\fR and \fBAUTH_RESPONSE\fR messages (\fBdnstap
-{ log\-queries yes; log\-responses yes; }\fR; both by default).
+{ auth; };\fR, or \fBauth query;\fR / \fBauth response;\fR for one of them).
 .IP \(bu 2
 The zone, qname, qtype and client tables count the messages of one type, chosen
 with \fB\-t\fR: \fBresponse\fR (default) or \fBquery\fR. With \fB\-t response\fR
@@ -287,9 +288,9 @@ with, in \fBkaridns.conf\fR:
 .PP
 .RS 2
 .nf
-dnstap {
-    socket "/var/run/karidns/tapstat.sock";
-    log\-responses yes;
+options {
+    dnstap { auth response; };
+    dnstap\-output unix "/var/run/karidns/tapstat.sock";
 };
 .fi
 .RE

@@ -424,18 +424,8 @@ conf_token_t get_next_token(token_ctx_t *ctx) {
 }
 
 void free_rate_limit_config(rate_limit_config_t *rrl) {
-  if (rrl->exempt_clients) {
-    for (int i = 0; i < rrl->exempt_clients_count; i++) {
-      free(rrl->exempt_clients[i].ip);
-    }
-    free(rrl->exempt_clients);
-    rrl->exempt_clients = NULL;
-  }
-  if (rrl->exempt_clients_parsed) {
-    free(rrl->exempt_clients_parsed);
-    rrl->exempt_clients_parsed = NULL;
-  }
-  rrl->exempt_clients_count = 0;
+  aml_unref(rrl->exempt_clients);
+  rrl->exempt_clients = NULL;
 }
 
 const zone_ext_t zone_ext_default = {0}; /* 全ゼロ = すべて既定 */
@@ -455,6 +445,7 @@ static void acl_set_free(acl_set_t *s) {
   aml_unref(s->update);
   aml_unref(s->notify);
   aml_unref(s->match);
+  aml_unref(s->match_dst);
   memset(s, 0, sizeof(*s));
 }
 
@@ -465,6 +456,7 @@ static void acl_set_copy(acl_set_t *d, const acl_set_t *s) {
   d->update = aml_ref(s->update);
   d->notify = aml_ref(s->notify);
   d->match = aml_ref(s->match);
+  d->match_dst = aml_ref(s->match_dst);
 }
 
 static void xo_free_fields(xfr_opts_t *xo);
@@ -482,8 +474,6 @@ static void free_zone_ext_fields(zone_ext_t *x) {
   }
   acl_set_free(&x->acl);
   notify_targets_free(x->masters, x->masters_count);
-  free(x->masters_loc);
-  x->masters_loc = NULL;
   if (x->masters_parsed) {
     free(x->masters_parsed);
     x->masters_parsed = NULL;
@@ -1121,9 +1111,9 @@ static int acl_def_resolve(token_ctx_t *ctx, server_config_t *cfg, acl_def_t *a,
 }
 
 static int acl_set_resolve(token_ctx_t *ctx, server_config_t *cfg, acl_set_t *s, const char *label) {
-  static const char *const names[6] = { "allow-query", "allow-query-on", "allow-transfer", "allow-update", "allow-notify", "match-clients" };
-  aml_t *const lists[6] = { s->query, s->query_on, s->transfer, s->update, s->notify, s->match };
-  for (int i = 0; i < 6; i++) {
+  static const char *const names[7] = { "allow-query", "allow-query-on", "allow-transfer", "allow-update", "allow-notify", "match-clients", "match-destinations" };
+  aml_t *const lists[7] = { s->query, s->query_on, s->transfer, s->update, s->notify, s->match, s->match_dst };
+  for (int i = 0; i < 7; i++) {
     if (!lists[i]) continue;
     char what[DNS_NAME_TEXT_SIZE + 64];
     snprintf(what, sizeof(what), "%s %s", label, names[i]);
@@ -1193,13 +1183,22 @@ static int in_view_resolve(token_ctx_t *ctx, server_config_t *cfg) {
   return 0;
 }
 
+/* rate-limit { exempt-clients } of options or a zone.  As in BIND 9.20 (lib/dns/rrl.c dns_rrl()) the list is matched with the client's address alone: a
+ * `key` element is accepted and never matches. */
+static int rrl_exempt_resolve(token_ctx_t *ctx, server_config_t *cfg, rate_limit_config_t *rrl, const char *label) {
+  if (!rrl->exempt_clients) return 0;
+  char what[DNS_NAME_TEXT_SIZE + 64];
+  snprintf(what, sizeof(what), "%s rate-limit exempt-clients", label);
+  return aml_resolve(ctx, cfg, rrl->exempt_clients, what, false, 0);
+}
+
 /* After the parse: every list resolved, acl_query_active set, and transfer-acl-match / update-acl-match any / all refused where the
  * list that applies has a negated key (the flat evaluation of those settings cannot say "not signed with k"). */
 static void view_shadow_warn(const server_config_t *cfg);
 static int resolve_all_acl_lists(token_ctx_t *ctx, server_config_t *cfg) {
   for (acl_def_t *a = cfg->acls; a; a = a->next)
     if (acl_def_resolve(ctx, cfg, a, NULL) != 0) return -1;
-  if (acl_set_resolve(ctx, cfg, &cfg->acl, "options") != 0) return -1;
+  if (acl_set_resolve(ctx, cfg, &cfg->acl, "options") != 0 || rrl_exempt_resolve(ctx, cfg, &cfg->rrl, "options") != 0) return -1;
   cfg->acl_query_active = cfg->acl.query || cfg->acl.query_on;
   for (view_config_t *v = cfg->views; v; v = v->next) {
     char label[KARIDNS_VIEW_NAME_MAX + 16];
@@ -1217,7 +1216,7 @@ static int resolve_all_acl_lists(token_ctx_t *ctx, server_config_t *cfg) {
       if (!zx) continue;
       char label[DNS_NAME_TEXT_SIZE + 16];
       snprintf(label, sizeof(label), "zone '%.255s'", z->domain);
-      if (acl_set_resolve(ctx, cfg, &zx->acl, label) != 0) return -1;
+      if (acl_set_resolve(ctx, cfg, &zx->acl, label) != 0 || rrl_exempt_resolve(ctx, cfg, &zx->rrl, label) != 0) return -1;
       if (zx->acl.query || zx->acl.query_on) cfg->acl_query_active = true;
       if (zx->upd_policy)   /* update-policy: the identity of a rule is a key name */
         for (int r = 0; r < zx->upd_policy->count; r++)
@@ -1976,6 +1975,7 @@ static bool aml_text_is(const char *t, const char *name) {
 
 /* `what`: for the messages.  The '{' has been read; reads up to and including the matching '}'.  NULL after reporting an error. */
 static void conf_warn_here(const token_ctx_t *ctx, const char *what, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static int read_port(token_ctx_t *ctx, const char *what, int *out);
 static aml_t *parse_aml_body(token_ctx_t *ctx, const char *what, int depth) {
   aml_t *l = aml_new();
   char db[96];
@@ -2073,7 +2073,15 @@ static aml_t *parse_aml_body(token_ctx_t *ctx, const char *what, int depth) {
     }
     if (!bad) {
       tok = get_next_token(ctx);
-      if (tok.type != TOKEN_SEMICOLON) {
+      if (ctx->aml_port_ok && e.kind == AML_E_NET && tok.type == TOKEN_STRING && strcmp(tok.value, "port") == 0) {   /* parse_exempt_clients() */
+        int port;
+        free_token(&tok);
+        if (read_port(ctx, what, &port) != 0) bad = true;
+        else tok = get_next_token(ctx);
+      }
+      if (bad) {
+        /* read_port() has reported it */
+      } else if (tok.type != TOKEN_SEMICOLON) {
         conf_error(ctx, what, "expected ';' after the element but found %s", tok_desc(&tok, db, sizeof(db)));
         free_token(&tok);
         bad = true;
@@ -2150,6 +2158,19 @@ static void conf_warn_loc(const char *loc, const char *what, const char *fmt, ..
   dns_diag_at(DIAG_WARNING, DC_CONF_WARNING, loc, "%s: %s: %s\n", loc, what, msg);
 }
 
+/* 0.7.1: something BIND accepts silently and the operator of an authoritative server loses nothing by: category config at debug 1, for a channel of
+ * the `logging` statement that asks for it (severity debug 1) or karidns -d 1.  karicheck says nothing. */
+static void conf_debug_loc(const char *loc, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void conf_debug_loc(const char *loc, const char *fmt, ...) {
+  if (!klog_debug_has_reader()) return;
+  char msg[600];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, ap);
+  va_end(ap);
+  syslog(LOG_DEBUG, "[Config] %s%s%s", loc ? loc : "", loc ? ": " : "", msg);   /* log only: no finding of karicheck */
+}
+
 /* Does the list surely match every client, whatever its address and TSIG key?  Deliberately conservative: a non-negated `any`, a non-negated
  * nested list or acl that does, or both 0.0.0.0/0 and ::/0, before any negated element.  Key, none, localhost and other prefixes are passed over
  * (they cannot stop a later `any` from matching). */
@@ -2171,21 +2192,24 @@ static bool aml_matches_all(const aml_t *l, int depth) {
   return false;
 }
 
-/* KariDNS warning (BIND says nothing): a view whose match-clients names a `key` is chosen only when no earlier view matched, so it can never be
+/* KariDNS warning (BIND says nothing): a view whose match-clients or match-destinations names a `key` is chosen only when no earlier view matched, so it can never be
  * chosen for a client that an earlier view matches whatever it sends.  The views are tried in the order written (BIND get_matching_view_sync()).
- * A view without match-clients matches every client. */
+ * A view without match-clients matches every client, one without match-destinations every address of the server. */
 static void view_shadow_warn(const server_config_t *cfg) {
   const view_config_t *all = NULL;   /* the first view that matches every client */
   for (const view_config_t *v = cfg->views; v; v = v->next) {
-    if (all && v->acl.match && v->acl.match->has_key) {
+    const bool key_mc = v->acl.match && v->acl.match->has_key;
+    if (all && (key_mc || (v->acl.match_dst && v->acl.match_dst->has_key))) {
+      const char *loc = key_mc ? v->match_loc : v->match_dst_loc;
       char what[KARIDNS_VIEW_NAME_MAX + 32];
-      snprintf(what, sizeof(what), "view '%s' match-clients", v->name);
-      conf_warn_loc(v->match_loc[0] ? v->match_loc : "karidns.conf", what,
+      snprintf(what, sizeof(what), "view '%s' %s", v->name, key_mc ? "match-clients" : "match-destinations");
+      conf_warn_loc(loc[0] ? loc : "karidns.conf", what,
                     "KariDNS warning (BIND does not check this): this list names a key, but the view '%.64s' (%s) comes first and matches every "
                     "client, so this view can never be chosen; write it before '%.64s'",
                     all->name, all->acl.match ? all->match_loc : "no match-clients", all->name);
     }
-    if (!all && ((!v->acl.match && v->match_clients_count == 0) || aml_matches_all(v->acl.match, 0))) all = v;
+    if (!all && ((!v->acl.match && v->match_clients_count == 0) || aml_matches_all(v->acl.match, 0)) &&
+        (!v->acl.match_dst || aml_matches_all(v->acl.match_dst, 0))) all = v;
   }
 }
 
@@ -2641,7 +2665,7 @@ static int config_build_listen(token_ctx_t *ctx, server_config_t *cfg) {
   } else {
     char loc[300];
     ctx_location(ctx, loc, sizeof(loc));
-    conf_warn_loc(loc, "options", "listen-on, listen-on-v6 and bind-address select no address: the server would listen nowhere");
+    conf_warn_loc(loc, "options", "listen-on and listen-on-v6 select no address: the server would listen nowhere");
   }
   if (g_port_override) cfg->port = g_port_override;
   return 0;
@@ -3035,7 +3059,7 @@ static int parse_notify_targets(token_ctx_t *ctx, const char *what, notify_targe
   return 0;
 }
 
-/* `what` { <address> [port <n>]; ... };  for the statements that list plain addresses (masters, forwarders, exempt-clients, ...):
+/* `what` { <address> [port <n>]; ... };  for the statements that list plain addresses (forwarders, alias-resolver, ...):
  * appends to *list.  -1 with a message that names the place on a syntax error. */
 static int parse_ip_port_list(token_ctx_t *ctx, const char *what, ip_port_t **list, int *count, int defport, bool list_port) {
   char db[96];
@@ -3185,6 +3209,24 @@ static void rrl_ignored(token_ctx_t *ctx, const char *fmt, ...) {
   cfg_diag(ctx, DIAG_WARNING, DC_CONF_WARNING, "%s\n", msg);
 }
 
+/* rate-limit { exempt-clients { <address_match_list> }; }: the list of allow-query and the others (names are resolved by rrl_exempt_resolve()).  Two things
+ * BIND refuses stay accepted, as up to 0.7.0: `port <n>` after an address (no effect), and a second statement in the block, which adds to the first. */
+static int parse_exempt_clients(token_ctx_t *ctx, rate_limit_config_t *rrl) {
+  ctx->aml_port_ok = true;
+  aml_t *l = parse_aml_statement(ctx, "rate-limit exempt-clients");
+  ctx->aml_port_ok = false;
+  if (!l) return -1;
+  if (!rrl->exempt_clients) {
+    rrl->exempt_clients = l;
+    return 0;
+  }
+  const aml_elem_t e = {.kind = AML_E_LIST, .u.list = l};
+  if (aml_push(rrl->exempt_clients, &e)) return 0;
+  aml_unref(l);
+  ctx->error_occurred = true;
+  return -1;
+}
+
 static int parse_rate_limit_config(token_ctx_t *ctx, rate_limit_config_t *rrl) {
   conf_token_t tok = get_next_token(ctx);
   if (tok.type != TOKEN_LBRACE) {
@@ -3215,11 +3257,8 @@ static int parse_rate_limit_config(token_ctx_t *ctx, rate_limit_config_t *rrl) {
     free_token(&tok);
 
     if (strcmp(key, "exempt-clients") == 0) {
-      if (parse_ip_port_list(ctx, "rate-limit exempt-clients", &rrl->exempt_clients, &rrl->exempt_clients_count, 53, false) != 0) {
-        free(key);
-        return -1;
-      }
       free(key);
+      if (parse_exempt_clients(ctx, rrl) != 0) return -1;
       continue;
     }
 
@@ -3292,9 +3331,13 @@ static int parse_rate_limit_config(token_ctx_t *ctx, rate_limit_config_t *rrl) {
         bad = true;
         range = v4 ? "0-32" : "0-128";
       }
-    } else if (strcmp(key, "qps-scale") == 0 || strcmp(key, "min-table-size") == 0 ||
-               strcmp(key, "max-table-size") == 0) {
-      /* BIND の設定をそのまま読めるように受け付けるが、表は固定長でこれらは効かない (D-05) */
+    } else if (strcmp(key, "min-table-size") == 0 || strcmp(key, "max-table-size") == 0) {
+      /* the table has a fixed size (D-05); the limits stay the same without it, so debug 1 only (0.7.1) */
+      char loc[300];
+      ctx_location(ctx, loc, sizeof(loc));
+      conf_debug_loc(loc, "rate-limit: '%s' has no effect in KariDNS (the table has a fixed size)", key);
+    } else if (strcmp(key, "qps-scale") == 0) {
+      /* read for BIND's sake, but the limits are not scaled (D-05): a warning */
       rrl_ignored(ctx, "rate-limit option '%s' is accepted for BIND compatibility but has no effect", key);
     } else if (strcmp(key, "window") == 0) {
       if (valid && num_val > 0) {
@@ -3347,18 +3390,6 @@ static int parse_rate_limit_config(token_ctx_t *ctx, rate_limit_config_t *rrl) {
     return -1;
   }
   free_token(&tok);
-
-  if (rrl->exempt_clients_count > 0 && rrl->exempt_clients) {
-    rrl->exempt_clients_parsed = calloc(rrl->exempt_clients_count, sizeof(cidr_entry_t));
-    if (rrl->exempt_clients_parsed) {
-      for (int i = 0; i < rrl->exempt_clients_count; i++) {
-        if (!cidr_entry_parse(&rrl->exempt_clients_parsed[i], rrl->exempt_clients[i].ip)) {   /* an entry that does not parse never matches: say so */
-          conf_error(ctx, "rate-limit exempt-clients", "'%.64s' is not an IP address or a CIDR prefix (only addresses and prefixes can be listed here: no named ACLs, no negation, no nested lists)", rrl->exempt_clients[i].ip);
-          return -1;
-        }
-      }
-    }
-  }
 
   return 0;
 }
@@ -4079,7 +4110,9 @@ static int parse_fstrm_option(token_ctx_t *ctx, const char *key) {
   tok = get_next_token(ctx);
   if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
   free_token(&tok);
-  conf_warn_here(ctx, what, "accepted, no effect in KariDNS: the dnstap writer has its own settings (dnstap { queue-size })");
+  char loc[300];
+  ctx_location(ctx, loc, sizeof(loc));
+  conf_debug_loc(loc, "%s: no effect in KariDNS: the dnstap writer has its own settings (dnstap { queue-size })", what);
   return 0;
 }
 
@@ -5060,19 +5093,19 @@ static int parse_server_block(token_ctx_t *ctx, server_stmt_t **list, const char
         break;
       }
     }
-    /* options that BIND uses only for its resolver, DS checks or encrypted transports: valid, and nothing for an authoritative server to do */
+    /* options that BIND uses only for its resolver, DS checks or encrypted transports: valid, and nothing for an authoritative server to do (0.7.1: debug 1) */
     switch (k_sv_options[oi].kind == SVK_IGNORED_SOURCE ? 1000 : (int)bit) {
       case SV_B_BOGUS:
-        conf_warn_loc(oloc, what, "bogus is accepted, no effect in KariDNS (BIND uses it to stop its resolver from querying a server)");
+        conf_debug_loc(oloc, "%s: bogus has no effect in KariDNS (BIND uses it to stop its resolver from querying a server)", what);
         break;
       case SV_B_SEND_COOKIE: case SV_B_REQUIRE_COOKIE:
-        conf_warn_loc(oloc, what, "%s is accepted, no effect in KariDNS (it sends no DNS COOKIE in its SOA, transfer and NOTIFY requests)", key);
+        conf_debug_loc(oloc, "%s: %s has no effect in KariDNS (it sends no DNS COOKIE in its SOA, transfer and NOTIFY requests)", what, key);
         break;
       case SV_B_TCP_KEEPALIVE: case SV_PADDING:
-        conf_warn_loc(oloc, what, "%s is accepted, no effect in KariDNS (BIND uses it for the queries of its resolver)", key);
+        conf_debug_loc(oloc, "%s: %s has no effect in KariDNS (BIND uses it for the queries of its resolver)", what, key);
         break;
       case 1000:
-        conf_warn_loc(oloc, what, "%s is accepted, no effect in KariDNS (BIND uses it for the DS checks of parental-agents)", key);
+        conf_debug_loc(oloc, "%s: %s has no effect in KariDNS (BIND uses it for the DS checks of parental-agents)", what, key);
         break;
       default: break;
     }
@@ -5200,22 +5233,74 @@ static const char *const k_bind_view_options[] = {
   "update-check-ksk", "v6-bias", "validate-except", "zero-no-soa-ttl", "zone-statistics", NULL
 };
 
+/* 0.7.1: the options of these lists that an ordinary configuration may have, that BIND 9.20 takes without a message, and whose missing effect changes neither
+ * the answers nor who may do what (checked against the 9.20 ARM and lib/isccfg/namedconf.c of 9.20.31).  They are named at debug 1 (conf_debug_loc()).
+ * Not here, so still a warning: what changes answers, safety or what the operator gets (allow-new-zones, dnssec-policy, response-policy, sortlist,
+ * rrset-order, ...), and what BIND 9.20 itself warns about (deprecated, obsolete, experimental) or no longer takes.  `recursion` is here for `recursion no`,
+ * `answer-cookie` for `yes` (bind_option_skip()).  trust-anchors, managed-keys and trusted-keys are top-level statements too. */
+static const char *const k_bind_quiet_options[] = {
+  /* resolving, its cache, DNSSEC validation, the empty zones of a resolver, the files it writes at run time */
+  "allow-query-cache", "allow-query-cache-on", "allow-recursion", "allow-recursion-on", "attach-cache", "auth-nxdomain", "bindkeys-file",
+  "clients-per-query", "deny-answer-addresses", "deny-answer-aliases", "disable-algorithms", "disable-ds-digests", "disable-empty-zone",
+  "dnssec-accept-expired", "dnssec-must-be-secure", "dnssec-validation", "dual-stack-servers", "dump-file", "edns-udp-size", "empty-contact", "empty-server",
+  "empty-zones-enable", "fetch-quota-params", "fetches-per-server", "fetches-per-zone", "forward", "forwarders", "ipv4only-contact", "ipv4only-enable",
+  "ipv4only-server", "lame-ttl", "managed-keys", "managed-keys-directory", "max-cache-size", "max-cache-ttl", "max-clients-per-query", "max-ncache-ttl",
+  "max-recursion-depth", "max-recursion-queries", "max-rsa-exponent-size", "max-stale-ttl", "max-validation-failures-per-fetch",
+  "max-validations-per-fetch", "memstatistics", "memstatistics-file", "min-cache-ttl", "min-ncache-ttl", "nta-lifetime", "nta-recheck", "prefetch",
+  "qname-minimization", "query-source", "query-source-v6", "recursing-file", "recursion", "recursive-clients", "request-nsid",
+  "resolver-query-timeout", "resolver-use-dns64", "root-key-sentinel", "secroots-file", "send-cookie", "servfail-ttl", "session-keyalg",
+  "session-keyfile", "session-keyname", "stale-answer-client-timeout", "stale-answer-enable", "stale-answer-ttl", "stale-cache-enable",
+  "stale-refresh-time", "statistics-file", "synth-from-dnssec", "trust-anchor-telemetry", "trust-anchors", "trusted-keys", "v6-bias",
+  "validate-except", "zero-no-soa-ttl-cache",
+  /* limits, sockets and statistics of BIND's own making */
+  "automatic-interface-scan", "http-listener-clients", "http-port", "http-streams-per-connection", "https-port", "interface-interval", "reuseport",
+  "tcp-clients", "tcp-listen-queue", "tls-port", "update-quota", "zone-statistics",
+  /* how messages and files are written: the data are the same */
+  "journal", "masterfile-style", "max-ixfr-ratio", "max-journal-size", "message-compression", "min-transfer-rate-in", "preferred-glue",
+  "response-padding", "transfer-format", "transfer-message-size",
+  /* parameters of something this server does not have (what would switch it on is a warning or an error of its own) */
+  "answer-cookie", "geoip-directory", "lmdb-mapsize", "new-zones-directory", "nsec3-test-zone", "parental-agents", "parental-source",
+  "parental-source-v6", "sig-signing-nodes", "sig-signing-signatures", "sig-signing-type", "tkey-gssapi-keytab", NULL
+};
+
 static bool name_in_list(const char *const *list, const char *key) {
   for (size_t i = 0; list[i]; i++)
     if (strcmp(list[i], key) == 0) return true;
   return false;
 }
 
+/* Skips the rest of the statement `key`, an option of BIND that KariDNS does not implement.  true: an operator loses nothing by it (said at debug 1); false:
+ * the caller warns.  `recursion yes` asks for something this server does not do, `answer-cookie no` for answers without the option it sends. */
+static bool bind_option_skip(token_ctx_t *ctx, const char *loc, const char *what, const char *key) {
+  bool quiet = name_in_list(k_bind_quiet_options, key);
+  bool ended = false;
+  const bool is_rec = strcmp(key, "recursion") == 0;
+  if (is_rec || strcmp(key, "answer-cookie") == 0) {
+    conf_token_t tok = get_next_token(ctx);
+    bool on = false;
+    if (tok.type == TOKEN_STRING && parse_config_bool(tok.value, &on) && on == is_rec) quiet = false;
+    ended = tok.type == TOKEN_SEMICOLON || tok.type == TOKEN_EOF;
+    free_token(&tok);
+  }
+  if (quiet) conf_debug_loc(loc, "%s: '%.64s' is a BIND option without an effect in KariDNS; it is ignored", what, key);
+  if (!ended) skip_unknown_block(ctx);
+  return quiet;
+}
+
 /* The statement `key` (already read) inside zone / view `what` is not one KariDNS implements.  Skips the statement and
- * returns 0 when BIND documents it (warning), or reports a configuration error and returns -1 (the caller frees its
+ * returns 0 when BIND documents it (warning, or debug 1: k_bind_quiet_options), or reports a configuration error and returns -1 (the caller frees its
  * partial result and returns -1). */
 static int unknown_statement(token_ctx_t *ctx, const char *kind, const char *name, const char *key, bool in_view) {
   if (name_in_list(in_view ? k_bind_view_options : k_bind_zone_options, key)) {
+    char loc[300], what[DNS_NAME_TEXT_SIZE + 16];
+    ctx_location(ctx, loc, sizeof(loc));
+    snprintf(what, sizeof(what), "%s '%s'", kind, name);
+    if (strcmp(key, "forward") == 0 && !in_view) skip_unknown_block(ctx);   /* `forward first` asks this server to resolve when the forwarders fail */
+    else if (bind_option_skip(ctx, loc, what, key)) return 0;
     syslog(LOG_WARNING, "[Config] %s '%s': option '%s' is a BIND option that KariDNS does not implement; it is ignored", kind,
            name, key);
-    cfg_diag(ctx, DIAG_WARNING, DC_CONF_OPTION_BIND_UNIMPLEMENTED, "%s '%s': option '%s' is a BIND option that KariDNS does not implement; it is ignored\n", kind,
+    dns_diag_at(DIAG_WARNING, DC_CONF_OPTION_BIND_UNIMPLEMENTED, loc, "%s '%s': option '%s' is a BIND option that KariDNS does not implement; it is ignored\n", kind,
             name, key);
-    skip_unknown_block(ctx);
     return 0;
   }
   syslog(LOG_ERR, "[Config] %s '%s': unknown option '%.64s' (neither a KariDNS option nor a BIND option for this statement; check the spelling)", kind, name,
@@ -5292,17 +5377,19 @@ static const char *const k_bind_options_options[] = {
 };
 
 static const char *const k_bind_key_options[] = { NULL };
+/* top-level statements of BIND that only a validating resolver uses */
+static const char *const k_bind_anchor_statements[] = { "managed-keys", "trust-anchors", "trusted-keys", NULL };
 
 /* The statement `key` (already read) inside the block `what` (options, key 'name') is not one KariDNS implements.
- * Skips the statement and returns 0 when BIND documents it (warning), else reports a configuration error with the place
+ * Skips the statement and returns 0 when BIND documents it (warning, or debug 1: k_bind_quiet_options), else reports a configuration error with the place
  * in the file and returns -1 (the caller frees its partial result and returns -1). */
 static int unknown_block_statement(token_ctx_t *ctx, const char *what, const char *const *bind_list, const char *key) {
   if (name_in_list(bind_list, key)) {
     char loc[300];
     ctx_location(ctx, loc, sizeof(loc));
+    if (bind_option_skip(ctx, loc, what, key)) return 0;
     syslog(LOG_WARNING, "[Config] %s: %s: '%.64s' is a BIND option that KariDNS does not implement; it is ignored", loc, what, key);
     dns_diag_at(DIAG_WARNING, DC_CONF_OPTION_BIND_UNIMPLEMENTED, loc, "%s: %s: '%.64s' is a BIND option that KariDNS does not implement; it is ignored\n", loc, what, key);
-    skip_unknown_block(ctx);
     return 0;
   }
   conf_error(ctx, what, "unknown option '%.64s' (neither a KariDNS option nor a BIND option for this statement; check the spelling)", key);
@@ -5707,12 +5794,6 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
       notify_targets_free(x->masters, x->masters_count);
       x->masters = NULL;
       x->masters_count = 0;
-      {
-        char mloc[300];
-        ctx_location(ctx, mloc, sizeof(mloc));
-        free(x->masters_loc);
-        x->masters_loc = strdup(mloc);   /* (NULL when out of memory: the message after the parse has no place then) */
-      }
       if (parse_notify_targets(ctx, what, &x->masters, &x->masters_count, true) != 0) {
         free(key);
         free_zone_config(zone);
@@ -5841,9 +5922,18 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
         if (!canon && zone_type_is_skipped(val)) {
           /* a BIND zone type that only a caching / resolving server uses (hint, stub, static-stub, mirror, redirect): the zone is not
            * loaded, the rest of its block is skipped, and the configuration is accepted so that a stock BIND named.conf can be checked
-           * and used (BIND 9.20 ARM "Zone Types") */
+           * and used (BIND 9.20 ARM "Zone Types").  0.7.1: a hint zone is in every stock named.conf and means nothing here: debug 1 */
           char loc[300];
           ctx_location(ctx, loc, sizeof(loc));
+          if (strcasecmp(val, "hint") == 0) {
+            conf_debug_loc(loc, "zone '%s': type 'hint' is for a resolver; the zone is not loaded", zone->domain);
+            free(key);
+            free(val);
+            free_zone_config(zone);
+            if (skip_rest_of_zone_block(ctx) != 0) return -1;
+            *zone_out = NULL;
+            return 0;
+          }
           syslog(LOG_WARNING, "[Config] %s: zone '%s': type '%s' is a BIND zone type for resolvers that KariDNS (authoritative only) does not "
                  "implement; the zone is not loaded", loc, zone->domain, val);
           dns_diag_at(DIAG_WARNING, DC_CONF_ZONE_TYPE_RESOLVER, loc, "%s: zone '%s': type '%s' is a BIND zone type for resolvers that KariDNS (authoritative only) does not "
@@ -8696,41 +8786,21 @@ static int control_keys_resolve(token_ctx_t *ctx, server_config_t *cfg) {
   return 0;
 }
 
-/* 0.7 (audit M3): a secondary zone that takes the settings of its primary (primary-settings yes, the default; Extended AXFR version 3) from a
- * primary whose transfer is not signed.  The settings carry ACLs (allow-transfer, ecs-trusted-resolvers): anybody who can answer instead of
- * the primary can widen them (docs/karidns.md, the [!WARNING] of "Secondary zones: Extended AXFR version 3 and the settings of the
- * primary").  After the lists are expanded (so that the key of a remote-servers list counts) and after servers_check_keys() (every key
- * named is defined).  The key is the one the transfer signs with (xfr_primary_setup()): peer_key_name() of the primaries element's key, the
- * `server` statement of the view that covers the primary's address (config_server_find_ip(): the view's own list, else the top-level one)
- * and the zone's tsig-key.  Shared by karicheck and the server's start-up and reload log; a database or catalog member secondary has no
- * zone { } and is not looked at. */
-static void primary_settings_notes(const server_config_t *config) {
+/* 0.7.1: a secondary takes the settings of its primary (primary-settings yes, the default; Extended AXFR version 3) over a transfer that is not signed.
+ * An ordinary secondary, so debug 1, once per zone (docs/karidns.md has the advice).  The key is the one the transfer signs with
+ * (xfr_primary_setup()).  After servers_check_keys(): every key named is defined. */
+static void primary_settings_debug(const server_config_t *config) {
+  if (!klog_debug_has_reader()) return;
   for (const view_config_t *v = config->views; v; v = v->next)
     for (const zone_config_t *z = v->zones; z; z = z->next) {
       const zone_ext_t *zx = z->ext;
-      if (!zx || zx->primary_settings_off || zx->masters_count <= 0 || !z->type ||
-          (strcasecmp(z->type, "slave") != 0 && strcasecmp(z->type, "secondary") != 0))
-        continue;
-      int unsigned_n = 0, first = -1;
+      if (!zx || zx->primary_settings_off || !z->type || strcmp(z->type, "slave") != 0) continue;
       for (int i = 0; i < zx->masters_count; i++)
         if (!peer_key_name(zx->masters[i].key, config_server_find_ip(config, v->name, zx->masters[i].ip), zx->tsig_key)) {
-          if (first < 0) first = i;
-          unsigned_n++;
+          conf_debug_loc(NULL, "zone '%s' (view '%s'): primary-settings yes and primary %s has no TSIG key: the settings of the primary are taken from an "
+                         "unsigned transfer", z->domain, v->name ? v->name : "", zx->masters[i].ip ? zx->masters[i].ip : "?");
+          break;
         }
-      if (first < 0) continue;
-      const char *loc = zx->masters_loc ? zx->masters_loc : "configuration";
-      bool dflt = !v->name || strcmp(v->name, "__default__") == 0;
-      char more[48] = "";
-      if (unsigned_n > 1) snprintf(more, sizeof(more), " (and %d more)", unsigned_n - 1);
-      const char *ip = zx->masters[first].ip ? zx->masters[first].ip : "?";
-      syslog(LOG_WARNING, "[Config] %s: zone '%s'%s%s%s: primary %s%s has no TSIG key, and primary-settings is yes (the default): the settings the primary "
-             "sends with the zone (allow-transfer, ecs-trusted-resolvers, ...) are taken from an unsigned transfer. Sign it (tsig-key, key in "
-             "primaries, or keys in a server statement) or write 'primary-settings no;' (docs/karidns.md, Extended AXFR version 3, WARNING)", loc, z->domain,
-             dflt ? "" : " (view '", dflt ? "" : v->name, dflt ? "" : "')", ip, more);
-      dns_diag_at(DIAG_WARNING, DC_CONF_ZONE_PRIMARY_SETTINGS_UNSIGNED, loc, "%s: zone '%s'%s%s%s: primary %s%s has no TSIG key, and primary-settings is yes "
-                  "(the default): the settings the primary sends with the zone (allow-transfer, ecs-trusted-resolvers, ...) are taken from an unsigned "
-                  "transfer. Sign it (tsig-key, key in primaries, or keys in a server statement) or write 'primary-settings no;' (docs/karidns.md, Extended AXFR version 3, WARNING)\n",
-                  loc, z->domain, dflt ? "" : " (view '", dflt ? "" : v->name, dflt ? "" : "')", ip, more);
     }
 }
 
@@ -8755,7 +8825,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
   config->tcp_idle_timeout = 10000;
   config->tcp_initial_timeout = 10000;
   config->minimal_responses = false;
-  config->minimal_any = MINIMAL_ANY_HINFO;   /* 0.7: yes (hinfo), as BIND's default yes (named.conf ARM: "The default is yes") */
+  config->minimal_any = MINIMAL_ANY_HINFO;   /* 0.7: yes (hinfo); BIND 9.20's default is no (bin/named/config.c), BIND main has yes */
   config->minimal_any_ttl = 86400;
   config->answer_rrsig_queries = false;
   config->wire_cache_max_records = 0;
@@ -9444,7 +9514,9 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
             free(key);
             return -1;
           }
-          conf_warn_here(ctx, "options edns-udp-size", "accepted, no effect in KariDNS: it is the size of the queries a resolver sends; max-udp-size limits the responses");
+          char loc[300];
+          ctx_location(ctx, loc, sizeof(loc));
+          conf_debug_loc(loc, "options edns-udp-size: no effect in KariDNS: it is the size of the queries a resolver sends; max-udp-size limits the responses");
         } else if (strcmp(key, "catalog-zones") == 0) {
           if (parse_catalog_zones(ctx, "options", &config->catz_names, &config->catz_count) != 0) {
             free(key);
@@ -9613,6 +9685,16 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
               free(view->match_clients_parsed);
               view->match_clients_parsed = acl_list_parse(view->match_clients, view->match_clients_count);
             }
+          }
+        } else if (strcmp(tok.value, "match-destinations") == 0) {
+          /* BIND 9.20 get_matching_view_sync(): dns_acl_allowed(destaddr, tsig identity, matchdestinations), after match-clients */
+          free_token(&tok);
+          char mdwhat[KARIDNS_VIEW_NAME_MAX + 32];
+          snprintf(mdwhat, sizeof(mdwhat), "view '%s' match-destinations", view->name);
+          ctx_location(ctx, view->match_dst_loc, sizeof(view->match_dst_loc));
+          if (parse_aml_slot(ctx, mdwhat, &view->acl.match_dst) != 0) {
+            free_partial_view(view);
+            return -1;
           }
         } else if (strcmp(tok.value, "notify") == 0) {
           free_token(&tok);
@@ -10079,6 +10161,12 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
       conf_warn_loc(loc, "statistics-channels", "KariDNS has no statistics channel; the statement is accepted and ignored");
       free_token(&tok);
       skip_unknown_block(ctx);
+    } else if (name_in_list(k_bind_anchor_statements, tok.value)) {
+      char loc[300];
+      ctx_location(ctx, loc, sizeof(loc));
+      conf_debug_loc(loc, "'%s' is for a resolver that validates; it is ignored", tok.value);
+      free_token(&tok);
+      skip_unknown_block(ctx);
     } else {
       /* BIND refuses an unknown statement; this server skips it (a BIND statement it does not implement), but a misspelt `zonee` must not go unnoticed */
       char loc[300];
@@ -10262,7 +10350,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
   }
   ctx->scope_keys = NULL;
   if (servers_check_keys(ctx, config) != 0) return -1;
-  primary_settings_notes(config);
+  primary_settings_debug(config);
 
   config->any_zone_tcp_opts = false;
   for (view_config_t *v = config->views; v && !config->any_zone_tcp_opts; v = v->next) {
@@ -10679,7 +10767,6 @@ static zone_ext_t *zone_ext_clone(const zone_ext_t *s) {
   *d = *s;
   /* every pointer of the copy is rebuilt below; until then it must not alias the source */
   d->masters = NULL; d->masters_count = 0; d->masters_parsed = NULL; /* notify_mode is copied with *d = *s */
-  d->masters_loc = NULL;   /* only the messages after the parse read it: not copied */
   d->tsig_key = NULL;
   d->tsig_keys = NULL; d->tsig_keys_count = 0;
   d->also_notify = NULL; d->also_notify_count = 0; /* also_notify_set is copied with *d = *s */
@@ -10688,7 +10775,7 @@ static zone_ext_t *zone_ext_clone(const zone_ext_t *s) {
   d->allow_transfer = NULL; d->allow_transfer_count = 0; d->allow_transfer_parsed = NULL;
   d->allow_update = NULL; d->allow_update_count = 0; d->allow_update_parsed = NULL;
   acl_set_copy(&d->acl, &s->acl);   /* the lists are immutable: shared by reference */
-  d->rrl.exempt_clients = NULL; d->rrl.exempt_clients_count = 0; d->rrl.exempt_clients_parsed = NULL;
+  d->rrl.exempt_clients = aml_ref(s->rrl.exempt_clients);
   d->program_path = NULL; d->program_args = NULL; d->program_args_count = 0; d->program_user = NULL;
   d->forwarders = NULL; d->forwarders_count = 0;
   d->file_format = NULL;
@@ -10703,7 +10790,6 @@ static zone_ext_t *zone_ext_clone(const zone_ext_t *s) {
             zx_notify_targets(&d->also_notify, &d->also_notify_count, s->also_notify, s->also_notify_count) &&
             zx_strs(&d->allow_transfer, &d->allow_transfer_count, s->allow_transfer, s->allow_transfer_count) &&
             zx_strs(&d->allow_update, &d->allow_update_count, s->allow_update, s->allow_update_count) &&
-            zx_ipports(&d->rrl.exempt_clients, &d->rrl.exempt_clients_count, s->rrl.exempt_clients, s->rrl.exempt_clients_count) &&
             zx_strs(&d->program_args, &d->program_args_count, s->program_args, s->program_args_count) &&
             zx_ipports(&d->forwarders, &d->forwarders_count, s->forwarders, s->forwarders_count) &&
             zx_ipports(&d->alias_resolvers, &d->alias_resolvers_count, s->alias_resolvers, s->alias_resolvers_count) &&
@@ -10733,9 +10819,6 @@ static zone_ext_t *zone_ext_clone(const zone_ext_t *s) {
     ok = false;
   if (ok && s->allow_update_parsed && s->allow_update_count > 0 &&
       !(d->allow_update_parsed = zx_memdup(s->allow_update_parsed, (size_t)s->allow_update_count * sizeof(acl_entry_t))))
-    ok = false;
-  if (ok && s->rrl.exempt_clients_parsed && s->rrl.exempt_clients_count > 0 &&
-      !(d->rrl.exempt_clients_parsed = zx_memdup(s->rrl.exempt_clients_parsed, (size_t)s->rrl.exempt_clients_count * sizeof(cidr_entry_t))))
     ok = false;
   if (ok && s->ecs_trusted_resolvers_parsed && s->ecs_trusted_resolvers_count > 0 &&
       !(d->ecs_trusted_resolvers_parsed = zx_memdup(s->ecs_trusted_resolvers_parsed, (size_t)s->ecs_trusted_resolvers_count * sizeof(acl_entry_t))))

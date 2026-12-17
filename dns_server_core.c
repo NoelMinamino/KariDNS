@@ -2,6 +2,7 @@
 #define STATIC_TEST
 #include "dns_zone_parser.h"
 #include "dns_config_parser.h"
+#include "dns_diag.h"
 #include "dns_utils.h"
 #include "dns_said_once.h"
 #include "dns_kq_retry.h"
@@ -875,7 +876,6 @@ static off_t log_file_accept(int fd, const char *path, uid_t target_uid) {
   }
   if (why) {
     syslog(LOG_ERR, "[Logging] Refusing to use log file '%s': %s", path, why);
-    fprintf(stderr, "[ERROR] [Logging] Refusing to use log file '%s': %s\n", path, why);
     return -1;
   }
   return st.st_size;
@@ -1011,8 +1011,6 @@ int log_open_channels(log_channel_t *list, bool hand_off) {
           : "";
       syslog(LOG_ERR, "[Logging] Failed to open log file '%s': %s%s",
              ch->file_path, strerror(open_errno), hint);
-      fprintf(stderr, "[ERROR] [Logging] Failed to open log file '%s': %s%s\n",
-              ch->file_path, strerror(open_errno), hint);
       hard = true;
     }
     time_t now = time(NULL);
@@ -2669,7 +2667,7 @@ STATIC_TEST reply_age_t *reply_age_of(int fd) {
  * earlier ones were taken).  ms times compare modulo 2^32.
  * The stamp is the clock's tick (CLOCK_MONOTONIC_FAST: 10 ms on a VM with kern.hz=100), so the frames of a burst share one stamp, and "sent up to
  * seen" cannot tell the first frame of the last stamp from its last: with seen equal to the last send the age read 0 while ~930 of a burst of 1000
- * frames still waited, the worker read on, and its answers left after the client's 1 s (flake 124, 2026-12-04, pc101: 10-1409 late answers per run
+ * frames still waited, the worker read on, and its answers left after the client's 1 s (flake 124, 2026-12-04: 10-1409 late answers per run
  * of run_reply_admission_test.sh part B; 0 in 10 of 10 runs with this rule and the depth rule at any age).  So while the router's number says
  * frames of this thread still wait (reply_seq_depth() > 0) and the last frame it took carries the stamp of this thread's last send, the waiting
  * frames all carry that stamp: the age is from it.  (A number entry with an older stamp is the case above: the age from first_ms / seen.) */
@@ -3610,6 +3608,17 @@ STATIC_TEST void xfr_build_primaries(server_config_t *active, zone_db_snapshot_t
   ctx->nprim = n;
 }
 
+/* The name of a buffer size in a message: the earlier spelling where the configuration wrote that one, else BIND's. */
+static const char *udp_buf_name(const server_config_t *cfg, bool send) {
+  const char *early = send ? "udp-sndbuf-size" : "udp-recvbuf-size";
+  return cfg && strcmp(cfg->alias_note[send ? 2 : 1].name, early) == 0 ? early : send ? "udp-send-buffer" : "udp-receive-buffer";
+}
+
+static const char *tcp_buf_name(const server_config_t *cfg, bool send) {
+  if (cfg->tcp_window > 0 && !(send ? cfg->tcp_sndbuf_set : cfg->tcp_rcvbuf_set)) return "tcp-window";
+  return send ? "tcp-send-buffer" : "tcp-receive-buffer";
+}
+
 /* tcp-window: listen() 前に listen ソケットの SO_RCVBUF / SO_SNDBUF を設定する。
  * accept 済みソケットはこの値を引き継ぐため、SYN-ACK で通知する初期ウィンドウから効く。
  * listen ソケットは reload で作り直さないので、変更の反映には再起動が必要。
@@ -3627,15 +3636,15 @@ STATIC_TEST void apply_tcp_listen_opts(int fd, const server_config_t *cfg, bool 
     if (want <= 0) continue;
     if (setsockopt(fd, SOL_SOCKET, opts[k], &want, sizeof(want)) != 0) {
       if (verbose)
-        syslog(LOG_WARNING, "[Network] Failed to set TCP %s to %d (tcp-window): %m", names[k], want);
+        syslog(LOG_WARNING, "[Network] Failed to set TCP %s to %d (%s): %m", names[k], want, tcp_buf_name(cfg, k == 1));
       continue;
     }
     int actual = 0;
     socklen_t optlen = sizeof(actual);
     if (verbose && getsockopt(fd, SOL_SOCKET, opts[k], &actual, &optlen) == 0 && actual < want)
       syslog(LOG_WARNING,
-             "[Network] TCP %s truncated by OS: requested %d bytes (tcp-window), got %d bytes "
-             "(raise kern.ipc.maxsockbuf)", names[k], want, actual);
+             "[Network] TCP %s truncated by OS: requested %d bytes (%s), got %d bytes "
+             "(raise kern.ipc.maxsockbuf)", names[k], want, tcp_buf_name(cfg, k == 1), actual);
   }
 }
 
@@ -4088,7 +4097,7 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
             query_route_t route;
             tsig_request_t route_tsig;   /* written only when a view with `match-clients { key ...; }` has checked the TSIG (select_view_req()) */
             bool route_tsig_done;
-            route.view = select_view_req(snap, acquire_config_snapshot(), client_ip, req_buf, (size_t)payload_received, &route_tsig, &route_tsig_done);
+            route.view = select_view_req(snap, acquire_config_snapshot(), client_ip, &ipc_msg->source_addr, req_buf, (size_t)payload_received, &route_tsig, &route_tsig_done);
             route.tsig = route_tsig_done ? &route_tsig : NULL;
             zref_t pel;
             bool wa_tried = false;                /* 0.7 fix 7: the worker attached the zone (or tried to) once for this query */
@@ -5633,7 +5642,7 @@ process_tcp_client: ;
           tsig_request_t xfr_tsig;
           bool xfr_tsig_done;
           (void)client_ip_note(&ctx_tcp->client_addr);
-          view_snapshot_t *xfr_view = select_view_req(snap, cfg, ctx_tcp->client_ip, msg, msg_len, &xfr_tsig, &xfr_tsig_done);
+          view_snapshot_t *xfr_view = select_view_req(snap, cfg, ctx_tcp->client_ip, &ctx_tcp->server_addr, msg, msg_len, &xfr_tsig, &xfr_tsig_done);
           const zone_config_t *zcfg = xfr_view
               ? find_zone_config_in_view(cfg, xfr_view->name, qname)
               : NULL;
@@ -5961,7 +5970,7 @@ process_tcp_client: ;
             tsig_request_t route_tsig;   /* as in the UDP path above */
             bool route_tsig_done;
             (void)client_ip_note(&ctx_tcp->client_addr);   /* (the text of the connection parses back without inet_pton: dns_cidr.h) */
-            route.view = select_view_req(snap, acquire_config_snapshot(), ctx_tcp->client_ip, msg, msg_len, &route_tsig, &route_tsig_done);
+            route.view = select_view_req(snap, acquire_config_snapshot(), ctx_tcp->client_ip, &ctx_tcp->server_addr, msg, msg_len, &route_tsig, &route_tsig_done);
             route.tsig = route_tsig_done ? &route_tsig : NULL;
             zref_t pel;
             bool wa_tried = false;                /* 0.7 fix 7: the worker attached the zone (or tried to) once for this query */
@@ -6441,7 +6450,9 @@ STATIC_TEST config_reload_result_t perform_config_reload(void) {
 /* "a, b" の形で item を足す (重複は足さない)。入りきらなければ足さない */
 static void append_list_item(char *buf, size_t sz, const char *item) {
   size_t used = strlen(buf);
-  if (strstr(buf, item)) return;
+  const size_t len = strlen(item);
+  for (const char *p = buf; (p = strstr(p, item)) != NULL; p += len)   /* a whole item: "udp-receive" is not in "udp-receive-buffer" */
+    if ((p == buf || p[-1] == ' ') && (p[len] == '\0' || p[len] == ',')) return;
   snprintf(buf + used, sz - used, "%s%s", used ? ", " : "", item);
 }
 
@@ -6464,7 +6475,7 @@ STATIC_TEST void collect_restart_only_changes(const server_config_t *o, const se
   bool addrs_differ = o->bind_address_count != n->bind_address_count;
   for (int i = 0; !addrs_differ && i < n->bind_address_count; i++)
     addrs_differ = str_differs(o->bind_addresses[i], n->bind_addresses[i]);
-  if (addrs_differ) append_list_item(buf, sz, "bind-address");
+  if (addrs_differ) append_list_item(buf, sz, n->bind_address_count > 0 ? "bind-address" : "listen-on");   /* (the name the new file uses) */
   /* listen-on / listen-on-v6 (and the union with bind-address): the sockets are opened once, so a different set of addresses or ports
    * is a restart.  blackhole is a plain list the workers read from the snapshot, so it is applied by the reload. */
   bool listen_differs = o->listen_count != n->listen_count;
@@ -6487,10 +6498,10 @@ STATIC_TEST void collect_restart_only_changes(const server_config_t *o, const se
   if (str_differs(o->group, n->group)) append_list_item(buf, sz, "group");
   if (str_differs(o->pid_file, n->pid_file)) append_list_item(buf, sz, "pid-file");
   if (n->directory_changed) append_list_item(buf, sz, "directory");
-  if (o->udp_recvbuf_size != n->udp_recvbuf_size) append_list_item(buf, sz, "udp-recvbuf-size");
-  if (o->udp_sndbuf_size != n->udp_sndbuf_size) append_list_item(buf, sz, "udp-sndbuf-size");
-  if (o->tcp_window != n->tcp_window) append_list_item(buf, sz, "tcp-window");
-  if (cfg_tcp_rcvbuf(o) != cfg_tcp_rcvbuf(n) || cfg_tcp_sndbuf(o) != cfg_tcp_sndbuf(n)) append_list_item(buf, sz, "tcp-receive-buffer / tcp-send-buffer");
+  if (o->udp_recvbuf_size != n->udp_recvbuf_size) append_list_item(buf, sz, udp_buf_name(n, false));
+  if (o->udp_sndbuf_size != n->udp_sndbuf_size) append_list_item(buf, sz, udp_buf_name(n, true));
+  if (cfg_tcp_rcvbuf(o) != cfg_tcp_rcvbuf(n)) append_list_item(buf, sz, tcp_buf_name(n, false));
+  if (cfg_tcp_sndbuf(o) != cfg_tcp_sndbuf(n)) append_list_item(buf, sz, tcp_buf_name(n, true));
   if (o->response_cache_size != n->response_cache_size) append_list_item(buf, sz, "response-cache-size");
   if (o->router_threads != n->router_threads) append_list_item(buf, sz, "router-threads");
   if (o->worker_threads != n->worker_threads) append_list_item(buf, sz, "worker-threads");
@@ -6599,10 +6610,12 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
   config_standby_reap(false); /* 周期処理がまだ解放していなければここで (待ったので必ず解放できる) */
 
   free_server_config_fields(standby);
+  klog_hold_begin(klog_category_for_message);   /* 0.7.1: its messages are written once, where its own `logging` says (below), or the one in use when it is refused */
   if (parse_named_conf_ext(config_str, g_config_path, standby) != 0) {
     res.status = CONFIG_RELOAD_PARSE_ERROR;
     snprintf(res.detail, sizeof(res.detail), "configuration error in %s (see syslog)", g_config_path);
     syslog(LOG_ERR, "Failed to reload configuration: parse error.");
+    klog_hold_end(true);
     free(config_str);
     return res;
   }
@@ -6615,8 +6628,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
   if (geteuid() == 0 && !standby->user) {
     syslog(LOG_ERR,
            "[Config] Reload rejected: running as root but new configuration has no 'user' directive in options{}.");
-    fprintf(stderr,
-           "[ERROR] Reload rejected: running as root but new configuration has no 'user' directive in options{}.\n");
+    klog_hold_end(true);
     free_server_config_fields(standby);
     res.status = CONFIG_RELOAD_REJECTED;
     snprintf(res.detail, sizeof(res.detail), "running as root but the configuration has no 'user' in options{}");
@@ -6635,8 +6647,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
   if (!new_rt && log_status != LOGRT_RESTART) {
     syslog(LOG_ERR, "[Config] Reload rejected: one or more log files could not be opened; "
                     "keeping the current configuration.");
-    fprintf(stderr, "[ERROR] Reload rejected: one or more log files could not be opened; "
-                    "keeping the current configuration.\n");
+    klog_hold_end(true);
     free_server_config_fields(standby);
     res.status = CONFIG_RELOAD_REJECTED;
     snprintf(res.detail, sizeof(res.detail), "one or more log files could not be opened");
@@ -6650,6 +6661,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
   } else {
     auxlog_changed();   /* 0.7 M2: the manager, the routers and the broker take the new channels */
   }
+  klog_hold_end(true);
   /* 応答キャッシュの鍵に入る: 設定が変われば以前の応答 (minimal-responses 等に依存) は引かれない */
   standby->generation = (active ? active->generation : 0) + 1;
   db_store_views_change(active, standby);               /* (before a query can see a view that is back) */
@@ -9000,12 +9012,11 @@ void *control_thread_func(void *arg) {
 // ============================================================================
 
 /* One UDP socket buffer: sockbuf_set() asks for `want`; the log says what it got and, when that is less, why and which sysctl to set (the sizes are also shown by
- * karictl ipcstats, sockbuf_note()).  `what` is the option's name in the message, `knob` the configuration statement. */
-/* 0.7 (small-VPS defaults, user 2026-11-24): were udp-recvbuf-size / udp-sndbuf-size written?  Set by udp_buf_sizes() for the sockets made after it.  A size the
- * kernel does not give is a WARNING when the operator asked for it, a NOTICE for the default: a stock FreeBSD (kern.ipc.maxsockbuf 2 MB) gives about 1.8 MB of the
- * 4M default, and five WARNING lines at every start of a small host said nothing the operator had done wrong. */
+ * karictl ipcstats, sockbuf_note()).  `what` is the option's name in the message, `knob` the configuration statement.  0.7.1: at debug 1, for a size the
+ * configuration wrote as for the default: BIND says nothing either, and a stock FreeBSD (kern.ipc.maxsockbuf 2 MB) gives about 1.8 MB of the 4M default. */
+/* were udp-receive-buffer / udp-send-buffer written, and under which name?  Set by udp_buf_sizes() for the sockets made after it (the message tells the default). */
 static bool g_udp_buf_set[2];   /* [0] receive, [1] send */
-STATIC_TEST int sockbuf_short_level(bool written) { return written ? LOG_WARNING : LOG_NOTICE; }
+static const char *g_udp_buf_name[2] = { "udp-receive-buffer", "udp-send-buffer" };
 
 /* the sizes asked for the UDP sockets and the queues between the routers and the workers: the configuration's, else 4M (one place for the three users) */
 static void udp_buf_sizes(const server_config_t *cfg, int *rcv, int *snd) {
@@ -9013,6 +9024,8 @@ static void udp_buf_sizes(const server_config_t *cfg, int *rcv, int *snd) {
   *snd = cfg && cfg->udp_sndbuf_size > 0 ? cfg->udp_sndbuf_size : 4 * 1024 * 1024;
   g_udp_buf_set[0] = cfg && cfg->udp_recvbuf_set;
   g_udp_buf_set[1] = cfg && cfg->udp_sndbuf_set;
+  g_udp_buf_name[0] = udp_buf_name(cfg, false);
+  g_udp_buf_name[1] = udp_buf_name(cfg, true);
 }
 
 static void udp_sockbuf_one(int fd, int opt, int want, const char *what, const char *knob) {
@@ -9027,13 +9040,13 @@ static void udp_sockbuf_one(int fd, int opt, int want, const char *what, const c
   }
   const long long mx = sockbuf_maxsockbuf();
   const bool written = g_udp_buf_set[opt == SO_RCVBUF ? 0 : 1];
-  syslog(sockbuf_short_level(written), "[Network] %s: UDP %s: asked %d%s, got %d (limited by kern.ipc.maxsockbuf=%lld; set it to %lu to get %d, or lower %s); a full socket buffer loses %s",
-         written ? "WARNING" : "NOTICE", what, want, written ? "" : " (the default)", got, mx, sockbuf_maxsockbuf_for((unsigned long)want), want, knob, opt == SO_RCVBUF ? "queries" : "replies");
+  syslog(LOG_DEBUG, "[Network] UDP %s: asked %d%s, got %d (limited by kern.ipc.maxsockbuf=%lld; set it to %lu to get %d, or lower %s); a full socket buffer loses %s",
+         what, want, written ? "" : " (the default)", got, mx, sockbuf_maxsockbuf_for((unsigned long)want), want, knob, opt == SO_RCVBUF ? "queries" : "replies");
 }
 
 void setup_udp_socket_buffers(int fd, int desired_rcv, int desired_snd) {
-  if (desired_rcv > 0) udp_sockbuf_one(fd, SO_RCVBUF, desired_rcv, "SO_RCVBUF", "udp-recvbuf-size");
-  if (desired_snd > 0) udp_sockbuf_one(fd, SO_SNDBUF, desired_snd, "SO_SNDBUF", "udp-sndbuf-size");
+  if (desired_rcv > 0) udp_sockbuf_one(fd, SO_RCVBUF, desired_rcv, "SO_RCVBUF", g_udp_buf_name[0]);
+  if (desired_snd > 0) udp_sockbuf_one(fd, SO_SNDBUF, desired_snd, "SO_SNDBUF", g_udp_buf_name[1]);
 }
 
 /* The family and the address of a bound socket's sockaddr as the destination of its queries (see router_src_t); false (out->valid unset) for another family. */
@@ -10306,7 +10319,7 @@ STATIC_TEST bool daemonize(void) {
  * net.local.dgram.*) is counted; setup_ipc_tables() logs one warning for all of them. */
 static int g_ipc_buf_short;
 static int g_ipc_buf_asked, g_ipc_buf_got, g_ipc_buf_err;
-static bool g_ipc_buf_written;    /* 0.7: a short one was a size the configuration wrote (udp-recvbuf-size / udp-sndbuf-size): WARNING, else NOTICE */
+static bool g_ipc_buf_written;    /* 0.7: a short one was a size the configuration wrote (udp-recvbuf-size / udp-sndbuf-size) */
 static void ipc_set_buf(int fd, int opt, int size, bool queue) {
   int err = 0;
   const int got = sockbuf_set(fd, opt, size, &err);          /* the size asked for, or the most the kernel takes (sockbuf_set()) */
@@ -10391,12 +10404,12 @@ STATIC_TEST void setup_ipc_tables(int num_workers) {
   ipc_set_buf(g_notify_ipc[1], SO_RCVBUF, nbufsize, false);
   ipc_set_buf(g_notify_ipc[1], SO_SNDBUF, nbufsize, false);
   if (g_ipc_buf_short > 0)
-    syslog(sockbuf_short_level(g_ipc_buf_written), "[IPC] %s: %d socket buffer setting(s) between the routers and the workers did not get the size asked for (last: asked %d%s, got %d%s%s; limited by "
-                        "kern.ipc.maxsockbuf=%lld; set it to %lu to get %d, or lower udp-recvbuf-size / udp-sndbuf-size).  A queue that is too small drops queries and replies when a "
+    syslog(LOG_DEBUG, "[IPC] %d socket buffer setting(s) between the routers and the workers did not get the size asked for (last: asked %d%s, got %d%s%s; limited by "
+                        "kern.ipc.maxsockbuf=%lld; set it to %lu to get %d, or lower %s / %s).  A queue that is too small drops queries and replies when a "
                         "worker is busy (counted: karictl ipcstats).  net.local.dgram.recvspace=%lld is what a socket keeps when the kernel could not enlarge it; "
                         "net.local.dgram.maxdgram=%lld limits one message",
-           g_ipc_buf_written ? "WARNING" : "NOTICE", g_ipc_buf_short, g_ipc_buf_asked, g_ipc_buf_written ? "" : " (the default)", g_ipc_buf_got, g_ipc_buf_err ? ", setsockopt: " : "", g_ipc_buf_err ? strerror(g_ipc_buf_err) : "",
-           sockbuf_maxsockbuf(), sockbuf_maxsockbuf_for((unsigned long)g_ipc_buf_asked), g_ipc_buf_asked,
+           g_ipc_buf_short, g_ipc_buf_asked, g_ipc_buf_written ? "" : " (the default)", g_ipc_buf_got, g_ipc_buf_err ? ", setsockopt: " : "", g_ipc_buf_err ? strerror(g_ipc_buf_err) : "",
+           sockbuf_maxsockbuf(), sockbuf_maxsockbuf_for((unsigned long)g_ipc_buf_asked), g_ipc_buf_asked, g_udp_buf_name[0], g_udp_buf_name[1],
            sysctl_num("net.local.dgram.recvspace"), sysctl_num("net.local.dgram.maxdgram"));
   if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, g_notify_resp_ipc) < 0) {
     syslog(LOG_CRIT, "[IPC] Failed to create NOTIFY response socketpair: %m");
@@ -10455,8 +10468,6 @@ STATIC_TEST bool preflight_writable_path(const char *path, const char *what, boo
     return true;
   syslog(LOG_ERR, "[Startup] Cannot create %s '%s': '%s' is not writable by uid %u (%s). %s",
          what, path, problem, (unsigned)geteuid(), strerror(err), hint);
-  fprintf(stderr, "[ERROR] Cannot create %s '%s': '%s' is not writable by uid %u (%s). %s\n",
-          what, path, problem, (unsigned)geteuid(), strerror(err), hint);
   return false;
 }
 
@@ -10470,9 +10481,6 @@ STATIC_TEST bool check_unix_socket_path(const char *path, const char *what) {
   syslog(LOG_ERR, "[Config] Refusing to start: the %s '%.40s...' is %zu bytes long; a UNIX socket path holds at most %zu bytes (sun_path). "
          "Use a shorter name: a relative one is resolved against options { directory } or the directory karidns was started in.",
          what, path, strlen(path), sizeof(un.sun_path) - 1);
-  fprintf(stderr, "[ERROR] Refusing to start: the %s '%.40s...' is %zu bytes long; a UNIX socket path holds at most %zu bytes (sun_path). "
-          "Use a shorter name: a relative one is resolved against options { directory } or the directory karidns was started in.\n",
-          what, path, strlen(path), sizeof(un.sun_path) - 1);
   return false;
 }
 
@@ -10494,7 +10502,6 @@ STATIC_TEST bool validate_program_zone_users(server_config_t *cfg) {
       char id_err[256];
       if (identity_names_root(zext(z)->program_user, NULL, id_err, sizeof(id_err))) {
         syslog(LOG_ERR, "[Config] Refusing: zone '%s': program-user: %s", z->domain, id_err);
-        fprintf(stderr, "[ERROR] Refusing: zone '%s': program-user: %s\n", z->domain, id_err);
         return false;
       }
       if (geteuid() == 0)
@@ -10506,11 +10513,6 @@ STATIC_TEST bool validate_program_zone_users(server_config_t *cfg) {
                       "set program-user to the user karidns runs as.",
              z->domain, zext(z)->program_user, found ? "differs from the running user" : "not found",
              (unsigned)geteuid());
-      fprintf(stderr, "[ERROR] Refusing to start: zone '%s': program-user '%s' %s; a non-root "
-                      "process (uid %u) cannot switch to another user. Start karidns as root, or "
-                      "set program-user to the user karidns runs as.\n",
-              z->domain, zext(z)->program_user, found ? "differs from the running user" : "not found",
-              (unsigned)geteuid());
       return false;
     }
   }
@@ -10550,8 +10552,6 @@ STATIC_TEST bool preflight_listen_ports(server_config_t *cfg) {
         const char *proto = (type == SOCK_DGRAM) ? "UDP" : "TCP";
         syslog(LOG_ERR, "[Startup] Refusing to start: cannot bind %s port %d on %s: %s%s",
                proto, (int)la->port, la->text, strerror(err), bind_error_hint(err, la->port));
-        fprintf(stderr, "[ERROR] Refusing to start: cannot bind %s port %d on %s: %s%s\n",
-                proto, (int)la->port, la->text, strerror(err), bind_error_hint(err, la->port));
         return false;
       }
       close(fd);
@@ -10559,8 +10559,7 @@ STATIC_TEST bool preflight_listen_ports(server_config_t *cfg) {
   }
   /* a configuration that selects no address (listen-on { none; } and the like) would start a server that answers nobody */
   if (cfg->listen_count == 0) {
-    syslog(LOG_ERR, "[Startup] Refusing to start: listen-on, listen-on-v6 and bind-address select no address to listen on");
-    fprintf(stderr, "[ERROR] Refusing to start: listen-on, listen-on-v6 and bind-address select no address to listen on\n");
+    syslog(LOG_ERR, "[Startup] Refusing to start: listen-on and listen-on-v6 select no address to listen on");
     return false;
   }
   return true;
@@ -10596,8 +10595,6 @@ STATIC_TEST bool preflight_xfr_sources(server_config_t *cfg) {
         close(fd);
         syslog(LOG_ERR, "[Startup] Refusing to start: %s: %s %s: cannot use it as a source address: %s", s->loc[0] ? s->loc : "configuration",
                s->what, s->text, strerror(err));
-        fprintf(stderr, "[ERROR] Refusing to start: %s: %s %s: cannot use it as a source address: %s\n", s->loc[0] ? s->loc : "configuration",
-                s->what, s->text, strerror(err));
         return false;
       }
       close(fd);
@@ -10615,8 +10612,6 @@ STATIC_TEST bool priv_dir_fd_needed(int dir_fd, uid_t euid, const char *what, co
   const int e = errno;
   syslog(LOG_ERR, "[Startup] Refusing to start: the directory '%s' of the %s cannot be opened: %s (as root it is not used by its path)", dir_buf, what,
          strerror(e));
-  fprintf(stderr, "[ERROR] Refusing to start: the directory '%s' of the %s cannot be opened: %s (as root it is not used by its path)\n", dir_buf, what,
-          strerror(e));
   return false;
 }
 
@@ -10629,8 +10624,6 @@ static bool priv_dir_fd_safe(int dfd, const char *dir_buf) {
   if (!ok) {
     syslog(LOG_ERR, "[Startup] Refusing to use directory '%s': not root-owned and non-writable by "
                      "group/other (possible pre-planted directory attack)", dir_buf);
-    fprintf(stderr, "[ERROR] Refusing to use directory '%s': not root-owned and non-writable by "
-                     "group/other (possible pre-planted directory attack)\n", dir_buf);
   }
   return ok;
 }
@@ -10678,7 +10671,6 @@ bool ensure_priv_dir_safe(const char *dir_buf) {
   int dfd = open(dir_buf, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY);
   if (dfd < 0) {
     syslog(LOG_ERR, "[Startup] Failed to verify directory '%s': %s", dir_buf, strerror(errno));
-    fprintf(stderr, "[ERROR] Failed to verify directory '%s': %s\n", dir_buf, strerror(errno));
     return false;
   }
   bool ok = priv_dir_fd_safe(dfd, dir_buf);
@@ -10746,18 +10738,12 @@ STATIC_TEST bool startup_dir_shared_with_log(const char *path, const char *what)
       syslog(LOG_ERR, "[Startup] Refusing to start: the directory '%s' of the log file '%s', made by this start, contains the %s directory '%s'; "
                       "the run user writes to a log directory, and could replace the %s directory in it: put the log files in a directory of their "
                       "own that is not above it", ldir, ch->file_path, what, dir, what);
-      fprintf(stderr, "[ERROR] Refusing to start: the directory '%s' of the log file '%s', made by this start, contains the %s directory '%s'; "
-                      "the run user writes to a log directory, and could replace the %s directory in it: put the log files in a directory of their "
-                      "own that is not above it\n", ldir, ch->file_path, what, dir, what);
       return true;
     }
     if (!log_dir_was_created(ldir) && ds.st_uid == 0 && !(ds.st_mode & (S_IWGRP | S_IWOTH))) continue;
     syslog(LOG_ERR, "[Startup] Refusing to start: the %s directory '%s' is also the directory of the log file '%s'; the run user writes to a "
                     "log directory, and must not be able to write to the %s directory: put the log files in a directory of their own", what, dir,
            ch->file_path, what);
-    fprintf(stderr, "[ERROR] Refusing to start: the %s directory '%s' is also the directory of the log file '%s'; the run user writes to a "
-                    "log directory, and must not be able to write to the %s directory: put the log files in a directory of their own\n", what,
-            dir, ch->file_path, what);
     return true;
   }
   return false;
@@ -10889,6 +10875,12 @@ int main(int argc, char **argv) {
   char *config_str = read_entire_file(g_config_path, NULL, NULL);
   if (!config_str)
     return 1;
+  /* 0.7.1: the messages of the parse (and of the checks up to the logging runtime) are kept and written once, when the `logging` statement of the file is in
+   * force.  Every way out before that (a refused configuration, no memory in the parser) ends in exit(): klog_hold_exit() then writes them to syslog(3)
+   * and standard error.  dns_diag() is the output of karicheck: the server's copy of each message is the log line. */
+  dns_diag_set_silent(true);
+  atexit(klog_hold_exit);
+  klog_hold_begin(klog_category_for_message);
   if (parse_named_conf_ext(config_str, g_config_path, &g_config_db.config_a) != 0) {
     free(config_str);
     return 1;
@@ -10900,8 +10892,6 @@ int main(int argc, char **argv) {
   if (g_config_db.config_a.directory && !dir_fd_cache_add_root(g_config_db.config_a.directory)) {
     syslog(LOG_ERR, "[Config] Refusing to start: options { directory \"%s\"; } cannot be opened: %s", g_config_db.config_a.directory,
            strerror(errno));
-    fprintf(stderr, "[ERROR] Refusing to start: options { directory \"%s\"; } cannot be opened: %s\n", g_config_db.config_a.directory,
-            strerror(errno));
     free_server_config_fields(&g_config_db.config_a);
     return 1;
   }
@@ -10911,8 +10901,6 @@ int main(int argc, char **argv) {
   if (g_config_db.config_a.directory && chdir(g_config_db.config_a.directory) != 0) {
     syslog(LOG_ERR, "[Config] Refusing to start: cannot change to options { directory \"%s\"; }: %s", g_config_db.config_a.directory,
            strerror(errno));
-    fprintf(stderr, "[ERROR] Refusing to start: cannot change to options { directory \"%s\"; }: %s\n", g_config_db.config_a.directory,
-            strerror(errno));
     free_server_config_fields(&g_config_db.config_a);
     return 1;
   }
@@ -10945,8 +10933,6 @@ int main(int argc, char **argv) {
     if (pn < 0 || (size_t)pn >= sizeof(cli_pid_abs)) {
       syslog(LOG_ERR, "[Config] Refusing to start: the PID file '%.64s' is %d bytes long once it is made absolute against the directory "
              "karidns was started in (at most %zu); use a shorter path or an absolute one", effective_pid_file, pn, sizeof(cli_pid_abs) - 1);
-      fprintf(stderr, "[ERROR] Refusing to start: the PID file '%.64s' is %d bytes long once it is made absolute against the directory "
-              "karidns was started in (at most %zu); use a shorter path or an absolute one\n", effective_pid_file, pn, sizeof(cli_pid_abs) - 1);
       free_server_config_fields(&g_config_db.config_a);
       return 1;
     }
@@ -10955,8 +10941,6 @@ int main(int argc, char **argv) {
   if (effective_pid_file && strlen(effective_pid_file) >= sizeof(g_pid_file_path)) {
     syslog(LOG_ERR, "[Config] Refusing to start: the PID file path is %zu bytes long (at most %zu)", strlen(effective_pid_file),
            sizeof(g_pid_file_path) - 1);
-    fprintf(stderr, "[ERROR] Refusing to start: the PID file path is %zu bytes long (at most %zu)\n", strlen(effective_pid_file),
-            sizeof(g_pid_file_path) - 1);
     free_server_config_fields(&g_config_db.config_a);
     return 1;
   }
@@ -10972,10 +10956,6 @@ int main(int argc, char **argv) {
            "[Config] Server started as root but no 'user' directive is set in options{}. "
            "Refusing to start: running as root without privilege drop is not permitted. "
            "Add 'user \"named\";' (and optionally 'group \"named\";') to the options block.");
-    fprintf(stderr,
-           "[ERROR] Server started as root but no 'user' directive is set in options{}. "
-           "Refusing to start: running as root without privilege drop is not permitted. "
-           "Add 'user \"named\";' (and optionally 'group \"named\";') to the options block.\n");
     free_server_config_fields(&g_config_db.config_a);
     return 1;
   }
@@ -10988,7 +10968,6 @@ int main(int argc, char **argv) {
     if (!resolve_run_identity(g_config_db.config_a.user, g_config_db.config_a.group,
                               &g_run_identity, id_err, sizeof(id_err))) {
       syslog(LOG_ERR, "[Config] Refusing to start: %s", id_err);
-      fprintf(stderr, "[ERROR] Refusing to start: %s\n", id_err);
       free_server_config_fields(&g_config_db.config_a);
       return 1;
     }
@@ -11020,7 +10999,6 @@ int main(int argc, char **argv) {
     char db_err[512];
     if (!db_sup_init(&dbsup, &g_config_db.config_a, db_err, sizeof(db_err))) {
       syslog(LOG_ERR, "[Config] Refusing to start: %s", db_err);
-      fprintf(stderr, "[ERROR] Refusing to start: %s\n", db_err);
       free_server_config_fields(&g_config_db.config_a);
       return 1;
     }
@@ -11036,7 +11014,6 @@ int main(int argc, char **argv) {
     if (!start_rt || !log_runtime_install(start_rt)) {
       if (start_rt) log_runtime_free(start_rt);
       syslog(LOG_ERR, "[Startup] Refusing to start: one or more log files could not be opened.");
-      fprintf(stderr, "[ERROR] Refusing to start: one or more log files could not be opened.\n");
       free_server_config_fields(&g_config_db.config_a);
       return 1;
     }
@@ -11047,6 +11024,8 @@ int main(int argc, char **argv) {
     gid_t log_gid;
     resolve_log_owner(&log_uid, &log_gid);
     klog_aux_init(log_uid);
+    klog_hold_end(true);
+    klog_set_starting(true);   /* 0.7.1: until the start is through, its errors reach syslog and the terminal wherever `logging` sends them */
   }
 
   // 待受ポートを実際に bind できるか確認する (実際の bind は子プロセスで行う)。
@@ -11072,7 +11051,6 @@ int main(int argc, char **argv) {
     const char *sock_path = g_config_db.config_a.control.socket_path ? g_config_db.config_a.control.socket_path : "/var/run/karidns/control.sock";
     if (control_socket_in_use(sock_path)) {
       syslog(LOG_ERR, "Another KariDNS instance is already running (control socket %s answers)", sock_path);
-      fprintf(stderr, "Another KariDNS instance is already running (control socket %s answers).\n", sock_path);
       free_server_config_fields(&g_config_db.config_a);
       log_startup_refused();
       return 1;
@@ -11142,10 +11120,8 @@ int main(int argc, char **argv) {
     if (g_pid_fd < 0) {
       if (errno == ELOOP) {
         syslog(LOG_ERR, "Refusing to open pidfile %s: path is a symlink (possible attack)", effective_pid_file);
-        fprintf(stderr, "Refusing to open pidfile %s: path is a symlink (possible attack)\n", effective_pid_file);
       }
       syslog(LOG_ERR, "Failed to open pidfile %s: %s", effective_pid_file, strerror(errno));
-      fprintf(stderr, "Failed to open pidfile %s: %s\n", effective_pid_file, strerror(errno));
       cleanup_pid_file();
       free_server_config_fields(&g_config_db.config_a);
       log_startup_refused();
@@ -11153,7 +11129,6 @@ int main(int argc, char **argv) {
     }
     if (flock(g_pid_fd, LOCK_EX | LOCK_NB) < 0) {
       syslog(LOG_ERR, "Another KariDNS instance is already running (pidfile %s locked)", effective_pid_file);
-      fprintf(stderr, "Another KariDNS instance is already running (pidfile %s locked).\n", effective_pid_file);
       close(g_pid_fd);                  /* the file is the running instance's: not unlinked (g_supervisor_pid is not set yet) */
       g_pid_fd = -1;
       free_server_config_fields(&g_config_db.config_a);
@@ -11168,7 +11143,6 @@ int main(int argc, char **argv) {
      * start's and goes, as when a later step refuses the start */
     int e = errno;
     syslog(LOG_ERR, "[Startup] Refusing to start: cannot run as a daemon: %s", strerror(e));
-    fprintf(stderr, "[ERROR] Refusing to start: cannot run as a daemon: %s\n", strerror(e));
     if (g_pid_fd >= 0) {
       strlcpy(g_pid_file_path, effective_pid_file, sizeof(g_pid_file_path));
       g_supervisor_pid = getpid();
@@ -11178,6 +11152,7 @@ int main(int argc, char **argv) {
     log_startup_refused();
     return 1;
   }
+  klog_set_starting(false);    /* (the broker inherits the state; below, the zones are loaded: their errors go where `logging` says) */
   if (!start_connect_broker()) {
     /* (logged by it; the daemon's stderr is /dev/null by now, the foreground server's the terminal) */
     fprintf(stderr, "[ERROR] Refusing to start: the connect broker could not be started (see the log)\n");
@@ -11220,6 +11195,7 @@ int main(int argc, char **argv) {
              failed_zones);
   }
 
+  klog_set_starting(true);
   const int usable_cpus = usable_cpu_count();
   int num_workers = 1;
   plan_threads(usable_cpus, g_config_db.config_a.router_threads, g_config_db.config_a.worker_threads, &g_num_frontend_routers, &num_workers);
@@ -11241,7 +11217,6 @@ int main(int argc, char **argv) {
     if (!be_udp_budget(num_workers, addrs, g_num_frontend_routers, lim, be_err, sizeof(be_err)) ||
         !open_backend_udp_sockets(&g_config_db.config_a, num_workers, be_err, sizeof(be_err))) {
       syslog(LOG_ERR, "[Startup] Refusing to start: %s", be_err);
-      fprintf(stderr, "[ERROR] Refusing to start: %s\n", be_err);
       if (g_broker_pid > 0) kill(g_broker_pid, SIGTERM);
       cleanup_pid_file();
       free_server_config_fields(&g_config_db.config_a);
@@ -11261,7 +11236,6 @@ int main(int argc, char **argv) {
                             "/var/run/karidns/control.sock";
     if (strlen(sock_path) >= sizeof(un.sun_path)) {
       syslog(LOG_ERR, "Control socket path too long (max %zu bytes): %s", sizeof(un.sun_path) - 1, sock_path);
-      fprintf(stderr, "Control socket path too long (max %zu bytes): %s\n", sizeof(un.sun_path) - 1, sock_path);
       cleanup_pid_file();
       free_server_config_fields(&g_config_db.config_a);
       log_startup_refused();
@@ -11339,8 +11313,6 @@ int main(int argc, char **argv) {
             int e = errno;
             syslog(LOG_ERR, "[Startup] control-channel allow-group: cannot give the socket '%s' to group %s: %s", sock_path,
                    g_config_db.config_a.control.allow_group, dir_fd < 0 ? "directory not open" : strerror(e));
-            fprintf(stderr, "[ERROR] control-channel allow-group: cannot give the socket '%s' to group %s: %s\n", sock_path,
-                    g_config_db.config_a.control.allow_group, dir_fd < 0 ? "directory not open" : strerror(e));
             umask(old_mask);
             close(g_control_sock);
             g_control_sock = -1;
@@ -11378,8 +11350,6 @@ int main(int argc, char **argv) {
             : "";
         syslog(LOG_ERR, "[Startup] Failed to bind control socket '%s': %s%s",
                sock_path, strerror(bind_errno), hint);
-        fprintf(stderr, "[ERROR] Failed to bind control socket '%s': %s%s\n",
-                sock_path, strerror(bind_errno), hint);
         umask(old_mask);
         close(g_control_sock);
         g_control_sock = -1;
@@ -11394,7 +11364,6 @@ int main(int argc, char **argv) {
     } else {
       int sock_errno = errno;
       syslog(LOG_ERR, "[Startup] Failed to create control socket: %s", strerror(sock_errno));
-      fprintf(stderr, "[ERROR] Failed to create control socket: %s\n", strerror(sock_errno));
       if (dir_fd >= 0)
         close(dir_fd);
       cleanup_pid_file();
@@ -11409,7 +11378,6 @@ int main(int argc, char **argv) {
   // ログと同じディレクトリに置いた pid file 等の検証が「root所有でない」として失敗する。
   if (!hand_off_logging_channels()) {
     syslog(LOG_CRIT, "[Startup] Cannot take the fchown right off the log descriptors; aborting startup");
-    fprintf(stderr, "[ERROR] Cannot take the fchown right off the log descriptors; aborting startup\n");
     if (g_broker_pid > 0) kill(g_broker_pid, SIGTERM);
     cleanup_pid_file();
     exit(1);
@@ -11421,7 +11389,6 @@ int main(int argc, char **argv) {
     if (!db_store_frontend_open_cfg(&g_config_db.config_a, g_run_identity.privileged, g_run_identity.has_user ? g_run_identity.uid : (uid_t)-1,
                                     g_run_identity.has_group ? g_run_identity.gid : (gid_t)-1, st_msg, sizeof(st_msg), &st_level)) {
       syslog(LOG_CRIT, "[Startup] %s", st_msg);
-      fprintf(stderr, "[ERROR] %s\n", st_msg);
       if (g_broker_pid > 0) kill(g_broker_pid, SIGTERM);
       cleanup_pid_file();
       exit(1);
@@ -11451,6 +11418,7 @@ int main(int argc, char **argv) {
     }
   }
 
+  klog_set_starting(false);
   gc_snapshot_wait_idle(); // GC threads of the startup configuration must be gone: the Backend is forked from one thread
   pid_t backend_pid = fork();
   if (backend_pid < 0) {

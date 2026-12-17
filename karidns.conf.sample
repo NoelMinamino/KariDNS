@@ -3,18 +3,16 @@ options {
     // 場合は 10053 などを指定する (bindできないポートでは起動エラーになる)
     port 53;
     
-    // リッスンするIPアドレス (IPv4 / IPv6)
-    bind-address { 0.0.0.0; ::; };
+    // リッスンするIPアドレス (IPv4 / IPv6)。書き方は BIND 9 と同じ
+    listen-on { any; };
+    listen-on-v6 { any; };
 
-    // BIND 9 の書き方もそのまま使える。bind-address と併用すると両方のアドレスの和集合になる
-    // (同じアドレスにポートが2つあるとエラー)。リストは起動時のインターフェースのアドレスと
-    // 照合する。`any` だけのリストはワイルドカード (0.0.0.0 / ::) を開く。
+    // リストは起動時のインターフェースのアドレスと照合する (無いアドレスは警告になり、待ち受けない)。
+    // `any` だけのリストはワイルドカード (0.0.0.0 / ::) を開く。
     // どちらも書かない側のアドレスファミリ (listen-on だけ書いて listen-on-v6 を書かない等) は
     // ワイルドカードで待ち受ける。IPv6 を使わないなら listen-on-v6 { none; }; と書く。
     // 変更の反映には再起動が必要 (reload すると "restart needed" と表示される)。
-    // listen-on { 127.0.0.1; };
-    // listen-on port 5353 { 192.0.2.1; };
-    // listen-on-v6 { none; };
+    // 例: listen-on { 127.0.0.1; };  listen-on port 5353 { 192.0.2.1; };  listen-on-v6 { none; };
 
     // blackhole: リストに一致する送信元からのリクエストは、応答せずに捨てる (UDP も TCP も)。
     // 先頭に一致した要素で決まる ("!192.0.2.1;" だけでは何も捨てない。それ以外を捨てるなら
@@ -66,28 +64,29 @@ options {
     // version none;  hostname none;  server-id "ns1";
     // minimal-responses no-auth;   // yes | no | no-auth | no-auth-recursive
     // require-server-cookie yes;   // サーバー Cookie の無い UDP クエリに BADCOOKIE を返す (RFC 7873)
-    // max-udp-size 1232;           // udp-bufsize の別名。udp-receive-buffer / udp-send-buffer / tcp-receive-buffer / tcp-send-buffer も使える
+    // max-udp-size 1232;           // UDP の応答の上限 (512..4096)
     // max-records 1000000;  max-records-per-type 100;  max-types-per-name 100;  max-zone-ttl 1d;   // 超えるゾーンは読み込まない
     // serial-update-method unixtime;    // Dynamic Update の SOA シリアル: increment | unixtime | date
     // rollback-window 1h;               // karictl rollback のために、リロードやDBインストールで置き換わった直前の版を残す時間 (0 = 残さない)。options / view / zone に書ける
     // check-mx-cname warn;  check-srv-cname ignore;  check-integrity yes;  check-names primary fail;   // karicheck の指摘の重さ (fail | warn | ignore)
-    // dnstap の BIND 形式 (dnstap-output は unix だけ):
+    // dnstap (dnstap-output は unix だけ):
     // dnstap { auth; };  dnstap-output unix "/var/run/dnstap.sock";  dnstap-identity hostname;
-    // catalog-zones { zone "catalog.example"; };   // catalog-zone yes; と同じ
+    // catalog-zones { zone "catalog.example"; };   // catalog.example (別に zone として書く) をカタログゾーンとして扱う
 
     // UDPソケットバッファサイズ (未指定時のデフォルト: 4M)
-    // OSの上限値(kern.ipc.maxsockbuf sysctl)を超えると切り詰められます
-    udp-recvbuf-size 4M;
-    udp-sndbuf-size 4M;
+    // OSの上限値(kern.ipc.maxsockbuf sysctl)を超えると切り詰められます (実際の大きさは karictl ipcstats で確認できます)
+    // udp-receive-buffer 4M;
+    // udp-send-buffer 4M;
 
     // TCP / UDP の転送パラメータ (未指定時は OS 既定値、UDP ペイロード上限は 1232)
-    // tcp-window は listen ソケットに設定するため、変更の反映には再起動が必要です
+    // tcp-receive-buffer / tcp-send-buffer は listen ソケットに設定するため、変更の反映には再起動が必要です
     // tcp-mss は接続確立後に送信 MSS を下げる方向にのみ効きます
     // ゾーン単位の上書き (zone-tcp-mss / zone-tcp-window / zone-tcp-sndbuf /
     // zone-udp-bufsize) と制約は docs/karidns.md の TRANSPORT TUNING を参照
     // tcp-mss 1220;
-    // tcp-window 256K;
-    // udp-bufsize 1232;
+    // tcp-receive-buffer 256K;
+    // tcp-send-buffer 256K;
+    // max-udp-size 1232;
 
     // Response Rate Limiting (RRL) - DNSリフレクション攻撃対策
     // 指定しない場合はRRLは無効（制限なし）となります
@@ -99,6 +98,7 @@ options {
         window 15;
         slip 2;
         // log-only yes; // 有効にすると制限はせずログ出力のみ行います
+        // 制限しないクライアント (BIND の address match list。acl 名、"!"、localhost / localnets も書ける)
         exempt-clients { 127.0.0.1/32; 192.168.0.0/16; ::1/128; };
     };
 
@@ -148,27 +148,30 @@ logging {
 
 // karictl コントロールチャネルの設定
 // karictlコマンドによる動的リロードやステータス確認を許可する場合に設定します
-control-channel {
-    // コントロール用UNIXドメインソケットパス (未指定時は /var/run/karidns/control.sock)
-    // 一般ユーザーで起動する場合は書き込み可能なディレクトリを指定する
-    // (bindできない場合は起動エラーになる)
-    // socket "/var/run/karidns/control.sock";
-    algorithm "hmac-sha256";
-    // karictl.conf側の key "karictl" に設定した secret と一致させてください
-    // 下の値はプレースホルダです (このままだと起動エラーになります)。
-    // 必ず `openssl rand -base64 32` の出力に置き換えてください
-    secret "UkVQTEFDRS1NRTpvcGVuc3NsLXJhbmQtYmFzZTY0LTMy";
-};
+// (使うときは下の行のコメントを外し、secret を `openssl rand -base64 32` の出力に置き換えてください。
+// プレースホルダのままだと起動エラーになります)
+// key "karictl" {
+//     algorithm "hmac-sha256";
+//     // karictl.conf側の key "karictl" に設定した secret と一致させてください
+//     secret "UkVQTEFDRS1NRTpvcGVuc3NsLXJhbmQtYmFzZTY0LTMy";
+// };
+// control-channel {
+//     // コントロール用UNIXドメインソケットパス (未指定時は /var/run/karidns/control.sock)
+//     // 一般ユーザーで起動する場合は書き込み可能なディレクトリを指定する
+//     // (bindできない場合は起動エラーになる)
+//     // socket "/var/run/karidns/control.sock";
+//     keys { "karictl"; };
+// };
 
 // 制限付きのキー (control-channel の keys { })。Web 画面などに、状態の確認とゾーン 1 つの reload だけを許す鍵を渡せます。
-// 鍵は TSIG と同じトップレベルの key 文で定義し、keys { } で列挙します (上の secret は従来どおり全権の鍵です)。
+// 鍵は TSIG と同じトップレベルの key 文で定義し、keys { } で列挙します (名前だけを書いた鍵は全権です)。
 //   read-only yes          : status / zonestatus / observatory / dbstatus だけ
 //   allow-commands { ... } : read-only の鍵に足すコマンド (reload, reload-zone, reconfig, stop, notify, retransfer, rollback, trace)
 // 許されないコマンドは ERROR command not allowed for key "<name>" になり、全コマンドが鍵の名前つきで syslog に残ります。
 // 制御用の鍵は TSIG と別にしてください (karicheck conf は、TSIG にも使っている鍵を警告します)。
 // key "web" { algorithm hmac-sha256; secret "<openssl rand -base64 32 の出力>"; };
 // control-channel {
-//     keys { "web" read-only yes allow-commands { reload-zone; }; };
+//     keys { "karictl"; "web" read-only yes allow-commands { reload-zone; }; };
 //     allow-group "www";   // この group のユーザーも socket に接続できます (socket は group 書き込み可の 0660 になります)。
 //                          // Web 用ユーザーは karidns.conf を読めないようにしてください (0640 root:karidns など)。ディレクトリの x 権限は運用側の責任です
 // };
@@ -179,15 +182,15 @@ control-channel {
 // include "/usr/local/etc/karidns/keys.conf";
 
 // ゾーン転送(AXFR)やNOTIFYで使用するTSIGキー
-key "tsig-key-example" {
-    algorithm "hmac-sha256";
-    // プレースホルダです。`openssl rand -base64 32` の出力に置き換えてください
-    // (この鍵を ACL、update-policy、zone の tsig-key で使うと、プレースホルダのままでは起動エラーになります。誰も使わない鍵は警告だけです)
-    secret "UkVQTEFDRS1NRTpvcGVuc3NsLXJhbmQtYmFzZTY0LTMy";
-};
+// (使うときは下の行のコメントを外し、secret を `openssl rand -base64 32` の出力に置き換えてください。プレースホルダのままの鍵を
+// ACL や update-policy で使うと起動エラーになります。誰も使わない鍵は警告だけです)
+// key "tsig-key-example" {
+//     algorithm "hmac-sha256";
+//     secret "UkVQTEFDRS1NRTpvcGVuc3NsLXJhbmQtYmFzZTY0LTMy";
+// };
 
 // 相手サーバーごとの設定 (BIND の server 文)。アドレスまたはプレフィックスで指定し、最も長く一致するものが使われます。
-// keys はそのサーバーへの転送要求・更新確認・NOTIFY に署名する鍵です (primaries / also-notify の key が優先、zone の tsig-key より優先)。
+// keys はそのサーバーへの転送要求・更新確認・NOTIFY に署名する鍵です (primaries / also-notify の key が優先)。
 // transfer-source / notify-source もこの文が primaries / also-notify の source より優先されます。
 // server 192.168.1.100 { keys "tsig-key-example"; transfer-source 192.168.1.1; transfers 1; };
 // view の中にも key { } (その view だけで有効。トップレベルと同じ名前は不可) と server { } (書くとトップレベルの server は使われない) を書けます。
@@ -212,7 +215,7 @@ zone "example.com" {
     // 先頭から最初に一致した規則で決まる。署名された UPDATE だけを受け付ける
     // update-policy { grant tsig-key-example zonesub A AAAA TXT; };
     // セカンダリ側 (type slave) では primaries を複数並べると先頭から順に問い合わせる:
-    //   primaries source 192.168.1.1 { 192.168.1.100; 192.168.1.101 key "tsig-key"; };  multi-master yes;
+    //   primaries source 192.168.1.1 { 192.168.1.100; 192.168.1.101 key "tsig-key-example"; };  multi-master yes;
     // ゾーン単位の転送パラメータ (クエリ受信後に接続へ適用。MSS は下げる方向のみ)
     // zone-tcp-sndbuf 2M;       // AXFR など大きな応答の送信バッファ
     // zone-tcp-window 128K;
@@ -238,10 +241,10 @@ zone "example.com" {
 zone "slave.example.net" {
     type slave;
     file "/usr/local/etc/karidns/zones/slave.example.net.zone";
-    masters { 10.0.0.1 port 53; };
+    primaries { 10.0.0.1 port 53; };
     // 転送を TSIG で署名する鍵。上の tsig-key-example の secret を実際の値に置き換えてから有効にしてください
     // (プレースホルダのままの鍵を使うと起動エラーになります)
-    // tsig-key "tsig-key-example";
+    // primaries { 10.0.0.1 port 53 key "tsig-key-example"; };
     // マスターからの転送を受ける TCP 接続にも適用されます (受信バッファは connect 前に設定)
     // zone-tcp-window 1M;
 };

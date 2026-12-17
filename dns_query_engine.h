@@ -120,7 +120,8 @@ extern void (*g_query_bg_fetch)(const char *view_name, const char *zone);
 /* 0.7 store S3: the same for a zone of the store that is not in memory and whose image is stored: it is attached from the store (dns_park.c park_bg_attach()), not fetched */
 extern void (*g_query_bg_attach)(const char *view_name, const char *zone);
 
-/* The view of a client by its address alone: a view whose match-clients has a `key` element is evaluated as for an unsigned request. */
+/* The view of a client by its address alone: a view whose match-clients has a `key` element is evaluated as for an unsigned request, and a view with
+ * match-destinations is not chosen (the address the request came to is not known). */
 view_snapshot_t *select_view(zone_db_snapshot_t *snap, const char *client_ip);
 /* The view of a request (BIND bin/named/server.c get_matching_view_sync()): the views are tried in order, and a view whose match-clients has a
  * `key` element is matched with the TSIG key the request verifies with in THAT view's key ring (tsig_check_request_nolog(cfg, view name, ...)):
@@ -128,9 +129,21 @@ view_snapshot_t *select_view(zone_db_snapshot_t *snap, const char *client_ip);
  * elements of such a list still match it.  Views without a `key` are matched by address as select_view() does and cost the same; the TSIG is
  * parsed only when a view of that kind is reached and the message has an additional section.  When the view returned is one of the kind
  * with a `key` and the request carried a TSIG, *tsig_done is true and *tsig holds the check against that view (logged when it failed);
- * otherwise *tsig_done is false and *tsig is not meaningful.  cfg may be NULL (no key is known then); tsig and tsig_done may not be NULL. */
-view_snapshot_t *select_view_req(zone_db_snapshot_t *snap, const server_config_t *cfg, const char *client_ip, const uint8_t *req,
+ * otherwise *tsig_done is false and *tsig is not meaningful.  cfg may be NULL (no key is known then); tsig and tsig_done may not be NULL.
+ * dst: the address the request came to (sockaddr_in / sockaddr_in6 / ipc_sockaddr_t), for a view with match-destinations: both lists must allow the
+ * request, with the same key.  NULL, or family 0 as udp_ipc_from_recv() and tcp_ctx_alloc() leave it: not known, and such a view is not chosen.
+ * Without the statement in the configuration select_view_src() is taken, which does not look at dst (one branch here). */
+view_snapshot_t *select_view_src(zone_db_snapshot_t *snap, const server_config_t *cfg, const char *client_ip, const uint8_t *req,
                                  size_t req_len, tsig_request_t *tsig, bool *tsig_done);
+view_snapshot_t *select_view_dst(zone_db_snapshot_t *snap, const server_config_t *cfg, const char *client_ip, const void *dst, const uint8_t *req,
+                                 size_t req_len, tsig_request_t *tsig, bool *tsig_done);
+static inline view_snapshot_t *select_view_req(zone_db_snapshot_t *snap, const server_config_t *cfg, const char *client_ip, const void *dst,
+                                               const uint8_t *req, size_t req_len, tsig_request_t *tsig, bool *tsig_done) {
+  *tsig_done = false;
+  if (!snap) return NULL;
+  if (__builtin_expect(snap->match_dst != NULL, 0)) return select_view_dst(snap, cfg, client_ip, dst, req, req_len, tsig, tsig_done);
+  return select_view_src(snap, cfg, client_ip, req, req_len, tsig, tsig_done);
+}
 void compute_program_zone_fingerprint(const zone_config_t *z, char *out, size_t out_cap);
 /* 0.6.2: owe the plugin a RELOAD line (only with program-reload-line yes); written now when no exchange runs, else right after it */
 void program_plugin_request_reload(program_plugin_t *p);
