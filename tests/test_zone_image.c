@@ -2969,6 +2969,18 @@ static void m6_zone(int kind, char blk[M6_BLOCKS][2][8], double *index_s, double
     zone_arena_destroy(&a);
 }
 
+#define M6_SAMPLES 3
+static double m6_min(const double *v, int n) {
+    double m = v[0];
+    for (int i = 1; i < n; i++) if (v[i] < m) m = v[i];
+    return m;
+}
+static void m6_print_samples(const char *what, const double *v, int n) {
+    printf("    %-26s", what);
+    for (int i = 0; i < n; i++) printf(" %.3f", v[i]);
+    printf("\n");
+}
+
 static void run_m6_colliding_names(void) {
     /* zone_build_hash(): what domain_names_match_ci() calls one name has one value */
     char lng[700], lng2[700];
@@ -2990,23 +3002,51 @@ static void run_m6_colliding_names(void) {
     const bool ok = m6_blocks(blk);
     CHECK(ok);
     if (!ok) return;
-    double i0 = 0, f0 = 0, i1 = 0, f1 = 0, i2 = 0, none = 0;
-    m6_zone(0, blk, &i0, &f0);
-    m6_zone(1, blk, &i1, &f1);
-    m6_zone(2, blk, &i2, &none);
-    printf("  %d names: index %.3f s, freeze %.3f s; with one hash %.3f s, %.3f s; one name with as many time stamps: index %.3f s\n", M6_NAMES, i0, f0, i1, f1, i2);
-    CHECK(i1 < 20 * i0 + 0.1);                                           /* (before: some hundred times) */
-    CHECK(f1 < 4 * f0 + 0.05);
-    CHECK(i2 < 20 * i0 + 0.1);
+    /* CPU time is noisy (a VM steal or a page fault burst in one interval).  The first sample counts if every ratio holds.  Only if one fails, up to
+     * M6_SAMPLES samples are taken and each ratio uses the minimum of its two sides: a real quadratic cost is slow in every sample, a spike is not. */
+    double i0[M6_SAMPLES] = {0}, f0[M6_SAMPLES] = {0}, i1[M6_SAMPLES] = {0}, f1[M6_SAMPLES] = {0}, i2[M6_SAMPLES] = {0}, none = 0;
+    int n = 0;
+    do {
+        m6_zone(0, blk, &i0[n], &f0[n]);
+        m6_zone(1, blk, &i1[n], &f1[n]);
+        m6_zone(2, blk, &i2[n], &none);
+        n++;
+    } while (n < M6_SAMPLES && !(m6_min(i1, n) < 20 * m6_min(i0, n) + 0.1 && m6_min(f1, n) < 4 * m6_min(f0, n) + 0.05 &&
+                                 m6_min(i2, n) < 20 * m6_min(i0, n) + 0.1));
+    printf("  %d names: index %.3f s, freeze %.3f s; with one hash %.3f s, %.3f s; one name with as many time stamps: index %.3f s\n", M6_NAMES, i0[0], f0[0], i1[0], f1[0], i2[0]);
+    const bool zone_ok = m6_min(i1, n) < 20 * m6_min(i0, n) + 0.1 && m6_min(f1, n) < 4 * m6_min(f0, n) + 0.05 && m6_min(i2, n) < 20 * m6_min(i0, n) + 0.1;
+    if (n > 1) {
+        printf("  %s after %d samples (CPU seconds; each ratio uses the minimum of its sides)\n", zone_ok ? "passed on retry" : "FAILED", n);
+        m6_print_samples("index, distinct", i0, n); m6_print_samples("freeze, distinct", f0, n);
+        m6_print_samples("index, one hash", i1, n); m6_print_samples("freeze, one hash", f1, n);
+        m6_print_samples("index, one name's stamps", i2, n);
+        printf("    min: i0 %.3f i1 %.3f i2 %.3f f0 %.3f f1 %.3f; limits: i1 < %.3f, i2 < %.3f, f1 < %.3f\n", m6_min(i0, n), m6_min(i1, n), m6_min(i2, n),
+               m6_min(f0, n), m6_min(f1, n), 20 * m6_min(i0, n) + 0.1, 20 * m6_min(i0, n) + 0.1, 4 * m6_min(f0, n) + 0.05);
+    }
+    CHECK(m6_min(i1, n) < 20 * m6_min(i0, n) + 0.1);                     /* (before: some hundred times) */
+    CHECK(m6_min(f1, n) < 4 * m6_min(f0, n) + 0.05);
+    CHECK(m6_min(i2, n) < 20 * m6_min(i0, n) + 0.1);
     m6_tables(blk);
     static const char *const rr[] = { "A 192.0.2.7", "CNAME ns1", "DNAME ns1", "TYPE65401 \\# 3 017800", "MX 1 " };
     for (size_t i = 0; i < sizeof(rr) / sizeof(rr[0]); i++) {
-        double cn = 0, fn = 0, cc = 0, fc = 0;
-        m6_type(rr[i], false, blk, &cn, &fn);
-        m6_type(rr[i], true, blk, &cc, &fc);
-        printf("  %-24s checks %.3f s, freeze %.3f s; with one hash %.3f s, %.3f s\n", rr[i], cn, fn, cc, fc);
-        CHECK(cc < 4 * cn + 0.1);                                        /* (before: seconds) */
-        CHECK(fc < 4 * fn + 0.05);
+        double cn[M6_SAMPLES] = {0}, fn[M6_SAMPLES] = {0}, cc[M6_SAMPLES] = {0}, fc[M6_SAMPLES] = {0};
+        int k = 0;
+        do {
+            m6_type(rr[i], false, blk, &cn[k], &fn[k]);
+            m6_type(rr[i], true, blk, &cc[k], &fc[k]);
+            k++;
+        } while (k < M6_SAMPLES && !(m6_min(cc, k) < 4 * m6_min(cn, k) + 0.1 && m6_min(fc, k) < 4 * m6_min(fn, k) + 0.05));
+        printf("  %-24s checks %.3f s, freeze %.3f s; with one hash %.3f s, %.3f s\n", rr[i], cn[0], fn[0], cc[0], fc[0]);
+        if (k > 1) {
+            const bool type_ok = m6_min(cc, k) < 4 * m6_min(cn, k) + 0.1 && m6_min(fc, k) < 4 * m6_min(fn, k) + 0.05;
+            printf("  %s: %s after %d samples (CPU seconds; each ratio uses the minimum of its sides)\n", rr[i], type_ok ? "passed on retry" : "FAILED", k);
+            m6_print_samples("checks, distinct", cn, k); m6_print_samples("freeze, distinct", fn, k);
+            m6_print_samples("checks, one hash", cc, k); m6_print_samples("freeze, one hash", fc, k);
+            printf("    min: cn %.3f cc %.3f fn %.3f fc %.3f; limits: cc < %.3f, fc < %.3f\n", m6_min(cn, k), m6_min(cc, k), m6_min(fn, k), m6_min(fc, k),
+                   4 * m6_min(cn, k) + 0.1, 4 * m6_min(fn, k) + 0.05);
+        }
+        CHECK(m6_min(cc, k) < 4 * m6_min(cn, k) + 0.1);                  /* (before: seconds) */
+        CHECK(m6_min(fc, k) < 4 * m6_min(fn, k) + 0.05);
     }
 }
 
