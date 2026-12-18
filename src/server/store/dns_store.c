@@ -9916,7 +9916,7 @@ _Static_assert(sizeof(hothdr_t) == ST_HOT_HDR, "hothdr_t");
 static uint64_t hot_hsum(const hothdr_t *h) { return st_sum64(h, ST_HOT_HDR - 8, 0x686F746C697374ull); }
 
 /* hot.list is a hint (0.7): it is written with no fsync (two of them made a stop of the server take up to 5.4 s on ZFS while a first fill wrote, with the Manager's kill at 10 s).
- *  A crash may leave the file the old, the new, or a mix of both: store_hot_read() takes it only when its header, its size and the sum
+ * A crash may leave the file the old, the new, or a mix of both: store_hot_read() takes it only when its header, its size and the sum
  * of its ids agree (the header, with the sum, is written last), so a mix is never used.  It is written in place, not renamed: the store's directory descriptor has no CAP_RENAMEAT in
  * the Backend's sandbox.  An empty list: the file goes. */
 int store_hot_write(store_t *s, const uint32_t *zids, size_t n) {

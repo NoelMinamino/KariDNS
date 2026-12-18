@@ -4,7 +4,7 @@
 /*
  * dns_zone_import.h - the ZoneImporter of 0.6.0: a zone file (or a tinydns data file) into a PowerDNS 5.1 database, in one transaction.
  * The command line tool `karidns-zone import` (M3) is a thin shell over this.  Ordinary process code (malloc allowed); the server does not
- * link it. 
+ * link it.
  *
  * What one import does
  *   1. reads the text (a file, "-" = standard input, or text the caller holds) and parses it with the server's parser through

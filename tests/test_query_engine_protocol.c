@@ -1480,7 +1480,7 @@ static void put_opt_sz(req_t *q, uint16_t udp_size, const uint8_t *opts, size_t 
 }
 
 /* End of the last parsed record (or of the question section): must equal the message length, i.e. no bytes
- * of the request (prerequisite/update/answer records) are left behind (RFC wire-format rule, R-12). */
+ * of the request (prerequisite/update/answer records) are left behind (error responses truncate before appending OPT, R-12). */
 static size_t gr_end(const gr_resp_t *r) {
     uint16_t qd = (uint16_t)((r->msg[4] << 8) | r->msg[5]);
     size_t end = get_question_end_offset(r->msg, r->len, qd);

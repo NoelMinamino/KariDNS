@@ -1,5 +1,5 @@
 // histlib.js: the logic of the history and template screens that needs no DOM: the paths, the compare form, the marker "changed outside the versions",
-// the conflicts of a rollback, and the text form of a template.  Everything here is a hint for the person: the service decides (5.4).
+// the conflicts of a rollback, and the text form of a template.  Everything here is a hint for the person: the service decides.
 
 import { zonePath, parseRecordLine } from './zonelib.js';
 

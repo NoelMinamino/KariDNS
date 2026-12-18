@@ -1,4 +1,4 @@
-// The DS records of a signed zone, from the public keys in its DNSKEY RRset.  The
+// The DS records of a signed zone, from the public keys in its DNSKEY RRset (non-secret values may be computed in the web tier).  The
 // API never reads cryptokeys.content; the DNSKEY records are ordinary records of the zone.
 //   key tag        RFC 4034 appendix B (not for algorithm 1, RSA/MD5: obsolete)
 //   DS             RFC 4034 section 5.1: key tag, algorithm, digest type, digest = H(owner name in canonical wire form | DNSKEY RDATA); RFC 4509 digest type 2

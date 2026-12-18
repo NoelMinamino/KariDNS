@@ -1,5 +1,5 @@
 // S4 and S5: the records of one zone.  The RRsets are read a page at a time with their text form (?rdata=1, G2) and shown with the reason when one cannot be
-// edited here.  Editing collects a draft in memory (F-13); the panel under the table previews it as a dry run and commits it.  Zone data is hostile text (5.2): it is
+// edited here.  Editing collects a draft in memory (F-13); the panel under the table previews it as a dry run and commits it.  Zone data is hostile text: it is
 // drawn through format.js only.
 
 import { h, link, fill } from '../dom.js';

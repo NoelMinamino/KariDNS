@@ -9271,7 +9271,7 @@ int be_udp_reply_router(int worker, int routers) {
  * A router read one worker's reply queue until a read came back short.  A worker that keeps its queue fed (a thief whose admission is open, or one
  * reading a backlog) held its router that way, and the other workers of that router aged past REPLY_ADMIT_MS and paused (measured 2026-12-04 under
  * a starved router, 2 routers / 4 workers: late answers 2.6-5.5 k with the cap against 34-52 k without, in time 822-840 k against 780-793 k of 1.2 M;
- * no visible cost at 760k qps).  Four batches per queue per turn: 1, 2 and 8 were measured too and were no better (measured on main before #402; the gain held with #402's other changes in (g)).  The turn counter wraps after 2^32 turns: a queue then skipped for one turn is read in the next */
+ * no visible cost at 760k qps).  Four batches per queue per turn: 1, 2 and 8 were measured too and were no better (measured on main before #402; the gain held with #402's other changes).  The turn counter wraps after 2^32 turns: a queue then skipped for one turn is read in the next */
 void router_fair_init(router_fair_t *rf, int workers) {
   memset(rf, 0, sizeof(*rf));
   rf->lim = MAX_BIND_ADDRS + (workers < 0 ? 0 : workers < KARIDNS_WORKER_THREADS_MAX ? workers : KARIDNS_WORKER_THREADS_MAX);
