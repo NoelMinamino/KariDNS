@@ -18,6 +18,7 @@
 #include <fcntl.h>
 
 #include "dns_wire.h"
+#include "dns_edns_resp.h"
 #include "dns_config_parser.h"
 #include "test_zext.h"
 #include "dns_zone_parser.h"

@@ -66,7 +66,6 @@ static inline bool dns_wks_protocol_from_text(const char *s, uint8_t *out) {
 bool dns_wks_port_from_text(const char *s, uint8_t proto, uint16_t *out);
 
 // Forward declarations
-struct server_config_s;
 struct evp_pkey_st;
 typedef struct evp_pkey_st EVP_PKEY;
 
@@ -682,14 +681,6 @@ const dns_rdata_name_layout_t *dns_rdata_name_layout(uint16_t type);
 int parse_edns_opt(const uint8_t *req, size_t req_len,
                    uint16_t qdcount, uint16_t ancount, uint16_t nscount, uint16_t arcount,
                    edns_info_t *edns);
-void assemble_edns_opt(uint8_t *res, size_t max_res_len,
-                       uint16_t *offset_inout, uint16_t *arcount_inout,
-                       edns_info_t *edns, uint8_t rcode_ext, bool is_tcp,
-                       struct server_config_s *cfg);
-// assemble_edns_opt() が書く OPT RR のうち、EDE を除いた部分のバイト数の上限。
-// 応答本文を組み立てる前に差し引いておくと、切り詰め (TC=1) 応答にも OPT が必ず入る
-// (EDE は解決中に増えるので含めない。入りきらない場合は assemble_edns_opt() が EDE を省く)。
-size_t edns_opt_reserve_len(const edns_info_t *edns, bool is_tcp, const struct server_config_s *cfg);
 // msg (ヘッダの各カウントが有効な DNS メッセージ) の中から OPT RR を探す。
 bool dns_find_opt_rr(const uint8_t *msg, size_t msg_len, size_t *opt_off, size_t *opt_len);
 // 応答を質問セクションまで切り詰める (AN/NS/AR を落とす) が、OPT RR があれば
@@ -700,15 +691,6 @@ size_t dns_truncate_keep_opt(uint8_t *res, size_t res_len, size_t q_end);
 // 引き継ぎ、QR=1、AA は引数どおり、TC/RA/Z/AD は 0 (RFC 1035 §4.1.1、RFC 4035 §3.1.6)。
 // カウント (4〜11 バイト目) は変更しない。
 void dns_init_response_header(uint8_t *res, const uint8_t *req, uint8_t rcode, bool aa);
-// エラー応答の共通ビルダー。ヘッダは dns_init_response_header() (AA=0)、本文は要求の質問セクションを
-// qd_keep 個だけ写し、それ以外 (回答・権威・追加、UPDATE の各セクション) は返さない。質問を区切れない、
-// または入らないときは QDCOUNT=0。edns が OPT 付きの要求なら OPT (EDE を含む) を付ける (RFC 6891 §6.1.1、
-// §7)。MQTYPE と EXPIRE は応答データに関するオプションなので付けない。edns=NULL なら OPT なし。質問セクションが
-// 不正な要求への FORMERR も OPT なし (BIND と同じ。dns_question_section_ok())。
-// 戻り値は応答の長さ (要求がヘッダより短い、または max_res_len < 12 なら 0)。
-int dns_build_error_response(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
-                             uint8_t rcode, uint8_t ext_rcode, uint16_t qd_keep,
-                             edns_info_t *edns, bool is_tcp, struct server_config_s *cfg);
 /* The question section of one request, walked once (dns_question_section_check()): ok is dns_question_section_ok(), echo is dns_error_qd_echo().
  * 0.7: the callers that answer one request with an error keep it and pass it on, so that a request of many questions is walked once, not once
  * for each check (a 65,531-octet TCP query of 10,920 questions was walked four times on the way to its FORMERR). */
@@ -719,10 +701,6 @@ typedef struct {
     size_t read_end;     /* ... and the offset after them: an error answer that echoes n_read questions copies up to here without walking them again */
 } dns_qsection_t;
 void dns_question_section_check(const uint8_t *req, size_t req_len, dns_qsection_t *out);
-/* dns_build_error_response() with the walk of the request's question section already made (qs; NULL: walked here) */
-int dns_build_error_response_qs(const dns_qsection_t *qs, const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
-                                uint8_t rcode, uint8_t ext_rcode, uint16_t qd_keep,
-                                edns_info_t *edns, bool is_tcp, struct server_config_s *cfg);
 // OPT の VERSION がこのサーバーの実装 (0) を超える要求か (RFC 6891 §6.1.3)。
 static inline bool edns_version_unsupported(const edns_info_t *edns) {
     return edns->present && edns->version > 0;
@@ -730,7 +708,7 @@ static inline bool edns_version_unsupported(const edns_info_t *edns) {
 /* The EDNS errors that make a request a FORMERR, in the order the query path checks them (dns_query_engine.c process_query_body()); the AXFR / IXFR
  * dispatch of the TCP worker (dns_server_core.c) makes the same checks in the same order with these functions:
  *   the question section (FORMERR without OPT)
- *   edns_request_opt_check(): the OPT RR cannot be used, or an option overruns its RDATA: FORMERR without OPT (RFC 6891 §6.1.1, §6.1.2)
+ *   edns_request_opt_check() (dns_edns_resp.h): the OPT RR cannot be used, or an option overruns its RDATA: FORMERR without OPT (RFC 6891 §6.1.1, §6.1.2)
  *   the TSIG (FORMERR / NOTAUTH, RFC 8945 §5.2)
  *   the EDNS version (BADVERS, edns_version_unsupported(), RFC 6891 §6.1.3)
  *   edns_request_option_check(): COOKIE (RFC 7873 §5.2.2), ECS (RFC 7871 §6, §7.2.1), edns-tcp-keepalive (RFC 7828 §3.2.1):
@@ -740,18 +718,11 @@ static inline bool edns_version_unsupported(const edns_info_t *edns) {
  *   edns_request_xfr_mqtype_check(), which is edns_request_mqtype_check() and then any MQTYPE-Query at all (§3.3: "a non-data RRTYPE (e.g., ANY, AXFR)") */
 typedef enum { EDNS_REQ_OK = 0, EDNS_REQ_OPT_UNUSABLE, EDNS_REQ_OPT_OVERRUN, EDNS_REQ_MQTYPE, EDNS_REQ_COOKIE, EDNS_REQ_ECS, EDNS_REQ_KEEPALIVE,
                EDNS_REQ_MQTYPE_XFR } edns_req_err_t;
-/* parse_rc is what parse_edns_opt() returned for the request.  Also drops the options the configuration turns off (a malformed ECS without ecs-enable,
- * MQTYPE without rfc10029-mqtype: the option of a feature this server does not implement is ignored, RFC 6891 §6.1.2). */
-edns_req_err_t edns_request_opt_check(const struct server_config_s *cfg, int parse_rc, edns_info_t *edns);
 edns_req_err_t edns_request_option_check(const edns_info_t *edns);
 edns_req_err_t edns_request_mqtype_check(const edns_info_t *edns);
 edns_req_err_t edns_request_xfr_mqtype_check(const edns_info_t *edns);
 /* the reason, for the logs ("" for EDNS_REQ_OK) */
 const char *edns_req_err_text(edns_req_err_t e);
-// その要求への BADVERS 応答 (OPT VERSION 0、質問を qd_keep 個写す)。クエリ経路と AXFR/IXFR の受付で共有する。
-// qs: the walk of the question section already made (NULL: walked here)
-int dns_build_badvers_response_qs(const dns_qsection_t *qs, const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
-                                  uint16_t qd_keep, edns_info_t *edns, bool is_tcp, struct server_config_s *cfg);
 
 // UPDATE (RFC 2136) の処理結果。changed が false なら standby は active と同じ内容。
 typedef struct {

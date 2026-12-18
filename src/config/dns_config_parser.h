@@ -10,6 +10,7 @@
  * time it waited in KariDNS (the queue of the asynchronous threads) comes off what the plugin or the forwarders get (dns_server_core.c async_io_admit()) */
 #define KARIDNS_ZONE_ASYNC_TIMEOUT_DEFAULT_MS 3000
 #define KARIDNS_KEY_NAME_MAX 255   /* the longest name of a TSIG key (a DNS name: 255 bytes on the wire); a longer one is a configuration error */
+#define KARIDNS_PROGRAM_ZONES_MAX 256   /* program zones in one configuration; more is a configuration error (the manager supervises a plugin for each: PLUG_MAX_ZONES in dns_plugin_msg.h) */
 
 /* tcp-mss / tcp-window / udp-bufsize と zone-tcp-* / zone-udp-bufsize の許容範囲 */
 #define KARIDNS_TCP_MSS_MIN      536                 /* RFC 1122 §3.3.3 の既定 MSS */

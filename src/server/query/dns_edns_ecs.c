@@ -1,7 +1,6 @@
 #define OPENSSL_SUPPRESS_DEPRECATED 1
 #include "dns_edns_ecs.h"
 #include "dns_server_internal.h"
-#include "dns_utils.h"
 #include "dns_tsig_acl.h"
 #include "dns_siphash.h"
 #include "dns_zone_image.h"

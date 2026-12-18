@@ -32,8 +32,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "dns_config_parser.h"
 
-#define PLUG_MAX_ZONES 256              /* program zones in one configuration; more is a configuration error */
+#define PLUG_MAX_ZONES KARIDNS_PROGRAM_ZONES_MAX /* program zones in one configuration; more is a configuration error (the parser refuses more) */
 #define PLUG_SLOTS (3 * PLUG_MAX_ZONES) /* a zone has a running plugin and, while its settings change, a replacement; the third share is for
                                           * plugins that were switched away from and are stopped once their readers are gone */
 #define PLUG_MAGIC 0x4b505331u          /* "KPS1" */

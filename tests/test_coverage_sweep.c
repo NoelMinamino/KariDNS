@@ -13,6 +13,7 @@
 #include <netinet/in.h>
 
 #include "dns_wire.h"
+#include "dns_edns_resp.h"
 #include "dns_config_parser.h"
 #include "dns_plugin_sup.h"
 #include "test_zext.h"
