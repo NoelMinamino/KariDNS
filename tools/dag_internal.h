@@ -504,6 +504,7 @@ void init_query_spec(query_spec_t *spec);
 void deep_copy_query_opts(query_opts_t *dst, const query_opts_t *src);
 void free_query_opts(query_opts_t *qo);
 void prescan_always_global_options(int argc, char **argv, query_spec_t *global_spec);
+int dag_arg_consume_count(int argc, char **argv, int i);
 int parse_arg_slice(int start, int end, int argc, char **argv, query_spec_t *spec);
 int execute_query_spec(query_spec_t *spec);
 void finish_query_tuple(const query_spec_t *spec);

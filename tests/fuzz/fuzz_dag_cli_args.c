@@ -48,6 +48,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     parse_arg_slice(0, 1, 1, fake_argv, &spec);
     free_query_opts(&spec.qo);
 
+    /* dig's spelling (abbreviations, aliases, +opt=value): canonical form, then the parser; the canonical form is a fixed point */
+    char *canon_argv[3] = { "dag", arg, NULL };
+    char *canon_pool = dag_canon_plus_argv(2, canon_argv, get_arg_consume_count);
+    init_query_spec(&spec);
+    parse_arg_slice(1, 2, 2, canon_argv, &spec);
+    free_query_opts(&spec.qo);
+    if (dag_plus_canon(canon_argv[1], NULL, 0) != 0) abort();
+    free(canon_pool);
+
     parse_break_arg(arg);
 
     free(arg);

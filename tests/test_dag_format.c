@@ -1123,6 +1123,157 @@ static void test_dag_format_case_23(void) {
     free_query_opts(&spec.qo);
 }
 
+/* dig 9.20 spelling of the +options (tools/dag_plus_opts.c): every row was measured with dig 9.20.31 (accepted or "Invalid option"). */
+static void check_plus_canon(const char *in, const char *want) {
+    char out[128];
+    size_t need = dag_plus_canon(in, out, sizeof(out));
+    if (want == NULL) {
+        if (need != 0) fprintf(stderr, "dag_plus_canon(\"%s\") = \"%s\", expected no change\n", in, out);
+        assert(need == 0);
+    } else {
+        if (need == 0 || strcmp(out, want) != 0)
+            fprintf(stderr, "dag_plus_canon(\"%s\") = \"%s\", expected \"%s\"\n", in, need ? out : "(no change)", want);
+        assert(need == strlen(want) + 1);
+        assert(strcmp(out, want) == 0);
+    }
+}
+
+static void test_dag_plus_option_spelling(void) {
+    printf("[TEST] DAG Format: dig 9.20 spelling of the +options (abbreviations, aliases, case, =value)...\n");
+    static const char *const rows[][2] = {
+        /* abbreviations: the shortest dig accepts, and the longer prefixes */
+        { "+shor", "+short" }, { "+shor=1", "+short" }, { "+sh", NULL }, { "+s", NULL }, { "+short", NULL }, { "+short=1", "+short" },
+        { "+com", "+comments" }, { "+comm", "+comments" }, { "+stat", "+stats" }, { "+st", "+stats" }, { "+sta", "+stats" },
+        { "+co", "+coflag" }, { "+nocoflag", NULL }, { "+noco", "+nocoflag" }, { "+coo", "+cookie" }, { "+coo=0102030405060708", "+cookie=0102030405060708" },
+        { "+ad", "+adflag" }, { "+add", "+additional" }, { "+cd", "+cdflag" }, { "+cl", "+class" }, { "+noclass", NULL }, { "+nocl", "+noclass" },
+        { "+ttl", "+ttlid" }, { "+nottl", "+nottlid" }, { "+ttli", "+ttlid" }, { "+ttlu", "+ttlunits" }, { "+v", "+vc" }, { "+nov", "+novc" },
+        { "+do", "+dnssec" }, { "+nodo", "+nodnssec" }, { "+dnss", "+dnssec" }, { "+dns", NULL }, { "+dns6", "+dns64prefix" },
+        { "+aa", "+aaflag" }, { "+aaf", "+aaflag" }, { "+aao", "+aaflag" }, { "+aaonly", "+aaflag" }, { "+noaaonly", "+noaaflag" },
+        { "+al", "+all" }, { "+noal", "+noall" }, { "+an", "+answer" }, { "+ans", "+answer" }, { "+au", "+authority" },
+        { "+ba", "+badcookie" }, { "+be", "+besteffort" }, { "+cm", "+cmd" }, { "+cr", "+crypto" }, { "+de", "+defname" },
+        { "+he", "+header-only" }, { "+hex", NULL }, { "+i", "+ignore" }, { "+ig", "+ignore" }, { "+noig", "+noignore" }, { "+id", NULL },
+        { "+ide", "+identify" }, { "+idn", NULL }, { "+idni", "+idnin" }, { "+idno", "+idnout" }, { "+mu", "+multiline" }, { "+multi", "+multiline" },
+        { "+nomulti", "+nomultiline" }, { "+nsi", "+nsid" }, { "+nss", "+nssearch" }, { "+on", "+onesoa" }, { "+qr", NULL }, { "+qu", "+question" },
+        { "+ra", "+raflag" }, { "+rd", "+rdflag" }, { "+rec", "+recurse" }, { "+re", NULL }, { "+rr", "+rrcomments" }, { "+se", "+search" },
+        { "+shows", "+showsearch" }, { "+show", NULL }, { "+showbadc", "+showbadcookie" }, { "+showbadv", "+showbadvers" }, { "+showbad", NULL },
+        { "+tcf", "+tcflag" }, { "+tc", NULL }, { "+tcp", NULL }, { "+tcp=1", "+tcp" }, { "+tra", "+trace" }, { "+tr", NULL },
+        { "+unk", "+unknownformat" }, { "+un", NULL }, { "+y", "+yaml" }, { "+ya", "+yaml" }, { "+z", "+zflag" }, { "+zf", "+zflag" },
+        { "+keepa", "+keepalive" }, { "+keepo", "+keepopen" }, { "+keep", NULL }, { "+fa", "+fail" }, { "+fu", "+fuzztime" }, { "+fu=7", "+fuzztime=7" },
+        { "+expa", "+expandaaaa" }, { "+expi", "+expire" }, { "+exp", NULL }, { "+edns", NULL }, { "+edn", NULL }, { "+ednsf=0x80", "+ednsflags=0x80" },
+        { "+ednsn", "+ednsnegotiation" }, { "+ednso=65001:0102", "+ednsopt=65001:0102" }, { "+edns=1", NULL }, { "+noedns=1", "+noedns" },
+        { "+tls", NULL }, { "+tls=1", "+tls" }, { "+tl", NULL }, { "+tls-ca", NULL }, { "+tls-ca=/f", NULL }, { "+notls-ca=1", "+notls-ca" },
+        { "+prox", "+proxy" }, { "+proxy", NULL }, { "+proxy=192.0.2.1#1-192.0.2.2#53", NULL }, { "+proxy-p", "+proxy-plain" }, { "+pro", NULL },
+        /* case: "no" in any case, the first letters in lower case, the rest in any case */
+        { "+NOshort", "+noshort" }, { "+NoShort", NULL }, { "+nOshort", "+noshort" }, { "+SHORT", NULL }, { "+sHort", NULL }, { "+shorT", "+short" },
+        { "+NOshorT", "+noshort" }, { "+cmD", "+cmd" }, { "+alL", "+all" }, { "+cOm", NULL }, { "+coM", NULL }, { "+comMents", "+comments" },
+        { "+NOV", NULL }, { "+vC", "+vc" }, { "+yAml", "+yaml" }, { "+yamL", "+yaml" }, { "+NOcookie", "+nocookie" },
+        /* values: required (+tries=3), none (+short=1), optional, and the "no" forms that do not exist */
+        { "+ti=3", "+timeout=3" }, { "+time=3", "+timeout=3" }, { "+timeout=3", NULL }, { "+ti", NULL }, { "+timeout", NULL }, { "+notimeout", NULL },
+        { "+notimeout=1", NULL }, { "+tri=2", "+tries=2" }, { "+tries=2", NULL }, { "+tri", NULL }, { "+notri=2", NULL }, { "+ret=2", "+retry=2" },
+        { "+retr=2", "+retry=2" }, { "+retri=2", "+retry=2" }, { "+retrie=2", "+retry=2" }, { "+retries=2", "+retry=2" }, { "+retry=2", NULL }, { "+ret", NULL },
+        { "+noretry", NULL }, { "+noretries=1", NULL }, { "+nd=2", "+ndots=2" }, { "+ndots=2", NULL }, { "+nd", NULL }, { "+nondots=1", NULL },
+        { "+dom=example.test", "+domain=example.test" }, { "+domain=example.test", NULL }, { "+dom", NULL }, { "+nodomain", NULL }, { "+nodom=x", NULL },
+        { "+bu=512", "+bufsize=512" }, { "+bu", "+bufsize" }, { "+bufsize=0", NULL }, { "+nobu", NULL }, { "+nobufsize=1", NULL },
+        { "+qi=3", "+qid=3" }, { "+qid=3", NULL }, { "+qi", NULL }, { "+qid", NULL }, { "+noqi", "+noqid" }, { "+noqi=1", "+noqid" }, { "+noqid", NULL },
+        { "+op=5", "+opcode=5" }, { "+opcode=UPDATE", NULL }, { "+op", NULL }, { "+noop", "+noopcode" }, { "+noop=1", "+noopcode" },
+        { "+su=192.0.2.0/24", "+subnet=192.0.2.0/24" }, { "+su", NULL }, { "+nosu", "+nosubnet" }, { "+nosu=1", "+nosubnet" },
+        { "+pa=64", "+padding=64" }, { "+pa", "+padding" }, { "+nopa", "+nopadding" }, { "+nopa=5", "+nopadding" },
+        { "+sp=40", "+split=40" }, { "+sp", "+split" }, { "+split=40", NULL }, { "+nosp", "+nosplit" }, { "+nosp=1", NULL },
+        { "+tls-ce=/c", "+tls-certfile=/c" }, { "+tls-ce", NULL }, { "+notls-ce", "+notls-certfile" }, { "+notls-ce=x", "+notls-certfile" },
+        { "+tls-h=h.test", "+tls-hostname=h.test" }, { "+tls-h", NULL }, { "+notls-h", "+notls-hostname" },
+        { "+tls-k=/k", "+tls-keyfile=/k" }, { "+tls-k", NULL }, { "+notls-k", "+notls-keyfile" }, { "+tls-c", NULL }, { "+tls-c=x", NULL },
+        /* +http is dig's abbreviation of +https; plain HTTP is +http-plain; dig's out-of-table prefixes are not copied */
+        { "+http", "+https" }, { "+http=/q", "+https=/q" }, { "+nohttp", "+nohttps" }, { "+https", NULL }, { "+https=/q", NULL }, { "+https-get", NULL },
+        { "+https-g", "+https-get" }, { "+https-p=/x", "+https-post=/x" }, { "+https-", NULL }, { "+htt", NULL }, { "+ht", NULL }, { "+http-", NULL },
+        { "+http-p", NULL }, { "+http-pla", NULL }, { "+http-plain", NULL }, { "+http-plain=/x", NULL }, { "+http-plain-get", NULL },
+        { "+http-plain-post=/x", NULL }, { "+nohttp-plain", NULL }, { "+http-get", NULL }, { "+http-post=/x", NULL },
+        /* options only dag has keep their exact spelling */
+        { "+udp", NULL }, { "+u", NULL }, { "+ud", NULL }, { "+allcompare", NULL }, { "+al", "+all" }, { "+ldnsz", NULL }, { "+glue", NULL },
+        { "+glue=indomain", NULL }, { "+noglue", NULL }, { "+qmin", NULL }, { "+qmin=ns", NULL }, { "+noqmin", NULL }, { "+roothints=/r", NULL },
+        { "+trace2", NULL }, { "+trace2=brief", NULL }, { "+notrace2", NULL }, { "+trace2-maxqueries=9", NULL }, { "+mqtype=A,AAAA", NULL },
+        { "+tcp-mss=1400", NULL }, { "+tcp-window=4096", NULL }, { "+tsig=hmac-sha256:k:c2VjcmV0", NULL }, { "+sig0", NULL }, { "+sig0-pkey=/k", NULL },
+        { "+sig0-name=k.test", NULL }, { "+sig0-alg=13", NULL }, { "+sig0-keytag=1", NULL }, { "+hexdump", NULL }, { "+nohexdump", NULL },
+        { "+hexdump-query", NULL }, { "+nohexdump-response", NULL }, { "+cookies", NULL }, { "+sig", NULL }, { "+map", NULL }, { "+top", NULL },
+        /* not an option, or not a name */
+        { "short", NULL }, { "-x", NULL }, { "-q", NULL }, { "", NULL }, { "+", NULL }, { "+=", NULL }, { "+=1", NULL }, { "+no", NULL },
+        { "+NO", NULL }, { "+nos", NULL }, { "+xyz", NULL }, { "+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", NULL },
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) check_plus_canon(rows[i][0], rows[i][1]);
+    assert(dag_plus_canon(NULL, NULL, 0) == 0);
+    char small[3];
+    assert(dag_plus_canon("+shor", small, sizeof(small)) == 7);   /* too small: the size comes back, nothing is written */
+    assert(dag_plus_canon("+shor", NULL, 0) == 7);
+
+    /* argv: the value of -q / -y stays as it is; unchanged arguments keep their pointer; nothing to change gives no block */
+    char *argv1[] = { "dag", "-q", "+sh", "+shor", "+ti=3", "@127.0.0.1", "+NOcmd", "+http", "-y", "+cm", "example.test", "+short", NULL };
+    int argc1 = 12;
+    char *keep = argv1[11];
+    char *pool = dag_canon_plus_argv(argc1, argv1, get_arg_consume_count);
+    assert(pool != NULL);
+    assert(strcmp(argv1[2], "+sh") == 0 && strcmp(argv1[3], "+short") == 0 && strcmp(argv1[4], "+timeout=3") == 0);
+    assert(strcmp(argv1[6], "+nocmd") == 0 && strcmp(argv1[7], "+https") == 0 && strcmp(argv1[9], "+cm") == 0 && argv1[11] == keep);
+    assert(dag_arg_consume_count(argc1, argv1, 1) == 2 && dag_arg_consume_count(argc1, argv1, 3) == 1);
+    free(pool);
+    char *argv2[] = { "dag", "+short", "example.test", "+xyz", NULL };
+    assert(dag_canon_plus_argv(4, argv2, NULL) == NULL);   /* nothing changed */
+    char *argv3[] = { "dag", "+shor", NULL };
+    pool = dag_canon_plus_argv(2, argv3, NULL);            /* no consume function: every argument is an option or a name */
+    assert(pool != NULL && strcmp(argv3[1], "+short") == 0);
+    free(pool);
+    assert(dag_canon_plus_argv(1, argv3, NULL) == NULL);
+
+    /* the canonical line parses as the full names do */
+    char *line[] = { "dag", "+shor", "+ti=3", "+NOcmd", "+http", "+ret=2", "+co", "+ad", "+nocd", "+bu", "+sp", "+noqi", "+udp", "example.test" };
+    int n = (int)(sizeof(line) / sizeof(line[0]));
+    pool = dag_canon_plus_argv(n, line, get_arg_consume_count);
+    query_spec_t spec;
+    init_query_spec(&spec);
+    assert(parse_arg_slice(1, n, n, line, &spec) == 0);
+    assert(spec.dopt.short_mode && !spec.dopt.show_cmd && spec.qo.timeout_sec == 3 && spec.qo.tries == 3);
+    assert(spec.qo.use_doh && spec.qo.doh_tls && spec.port == 443);   /* +http = +https (TLS), not plain HTTP */
+    assert(spec.qo.compact_answers_ok && spec.qo.ad_flag && !spec.qo.cd_flag && spec.qo.want_opt && spec.dopt.split_width == 56 && spec.qo.qid_override == -1);
+    assert(spec.force_udp && !spec.use_tcp);
+    free_query_opts(&spec.qo);
+    free(pool);
+
+    /* the "no" forms that were missing, and +split / +bufsize without a value */
+    char *neg[] = { "dag", "+tls-certfile=/c", "+tls-keyfile=/k", "+tls-hostname=h.test", "+qid=7", "+https-get", "+notls-certfile", "+notls-keyfile",
+                    "+notls-hostname", "+noqid", "+nohttps-get", "example.test" };
+    n = (int)(sizeof(neg) / sizeof(neg[0]));
+    init_query_spec(&spec);
+    assert(parse_arg_slice(1, n, n, neg, &spec) == 0);
+    assert(spec.qo.tls_certfile == NULL && spec.qo.tls_keyfile == NULL && spec.qo.tls_hostname == NULL);
+    assert(spec.qo.qid_override == -1 && !spec.qo.use_doh);
+    free_query_opts(&spec.qo);
+    const char *post[] = { "+nohttps-post", "+nohttp-plain-get", "+nohttp-plain-post" };
+    for (size_t i = 0; i < 3; i++) {
+        char *a[] = { "dag", "+http-plain", (char *)post[i] };
+        init_query_spec(&spec);
+        assert(parse_arg_slice(1, 3, 3, a, &spec) == 0 && !spec.qo.use_doh);
+        free_query_opts(&spec.qo);
+    }
+    char *plain[] = { "dag", "+http-plain=/p", "example.test" };
+    init_query_spec(&spec);
+    assert(parse_arg_slice(1, 3, 3, plain, &spec) == 0 && spec.qo.use_doh && !spec.qo.doh_tls && spec.port == 80);
+    free_query_opts(&spec.qo);
+    char *tlsp[] = { "dag", "+http=/p", "example.test" };
+    init_query_spec(&spec);
+    assert(parse_arg_slice(1, 3, 3, tlsp, &spec) == 0 && spec.qo.use_doh && spec.qo.doh_tls && spec.port == 443 && strcmp(spec.qo.doh_path, "/p") == 0);
+    free_query_opts(&spec.qo);
+
+    /* still invalid after the canonical layer: the parser says so */
+    const char *bad[] = { "+sh", "+tr", "+cookies", "+tries", "+nodomain", "+u" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char *b[] = { "dag", (char *)bad[i] };
+        char *pb = dag_canon_plus_argv(2, b, NULL);
+        init_query_spec(&spec);
+        fflush(stderr);
+        assert(parse_arg_slice(1, 2, 2, b, &spec) < 0);
+        free_query_opts(&spec.qo);
+        free(pb);
+    }
+}
+
 static void test_dag_format_case_24(void) {
     printf("[TEST] DAG Format: Trace mode option setup...\n");
     char *args[] = { "dag", "+trace", "example.com" };
@@ -1367,6 +1518,7 @@ int main(void) {
     test_dag_format_case_22();
     test_dag_format_case_23();
     test_dag_format_case_24();
+    test_dag_plus_option_spelling();
     test_dag_format_case_25();
     test_dag_format_case_26();
     test_dag_format_case_27();

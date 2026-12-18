@@ -1,4 +1,4 @@
-.TH DAG 1 "2026-12-17" "KariDNS" "KariDNS Manual"
+.TH DAG 1 "2026-12-18" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dag.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dag \- DNS Anomaly Generator, Protocol Inspector, and Multi-Server Verification
@@ -104,9 +104,56 @@ Per-user defaults can be configured via \fB${HOME}/.digrc\fR. This file is read
 and its options applied before command-line arguments, unless the \fB\-r\fR
 option is supplied.
 .IP \(bu 2
+The \fB+\fR options are spelled as in \fBdig\fR 9.20 (see \fB+\fR option
+spelling).
+.IP \(bu 2
 Up to 64 queries can be given on one command line (see MULTIPLE QUERIES & BATCH
 PROCESSING).
 .SH OPTIONS
+.SS + option spelling
+Like \fBdig\fR 9.20, \fBdag\fR accepts a \fB+keyword\fR option in any
+unambiguous abbreviation that \fBdig\fR accepts, and its aliases: \fB+shor\fR is
+\fB+short\fR, \fB+ti=5\fR is \fB+timeout=5\fR, \fB+com\fR is \fB+comments\fR,
+\fB+stat\fR is \fB+stats\fR, \fB+co\fR is \fB+coflag\fR, \fB+ad\fR is
+\fB+adflag\fR, \fB+cd\fR is \fB+cdflag\fR, \fB+cl\fR is \fB+class\fR, \fB+ttl\fR
+is \fB+ttlid\fR, \fB+v\fR is \fB+vc\fR, \fB+do\fR is \fB+dnssec\fR, \fB+ret=2\fR
+and \fB+retries=2\fR are \fB+retry=2\fR, and \fB+http\fR is \fB+https\fR. Rules,
+as \fBdig\fR measures them (BIND 9.20.31):
+.IP \(bu 2
+A leading \fBno\fR may be in any case (\fB+NOshort\fR); the first letters of the
+keyword (those \fBdig\fR tells the options apart by) must be lower case, the
+rest may be in any case (\fB+sHort\fR is invalid, \fB+shorT\fR is valid).
+.IP \(bu 2
+The shortest accepted abbreviation is the one \fBdig\fR accepts: \fB+sh\fR and
+\fB+tr\fR are invalid (\fB+shor\fR and \fB+tra\fR are the shortest),
+\fB+cookies\fR is invalid.
+.IP \(bu 2
+A value given to an option that takes none is ignored (\fB+short=1\fR,
+\fB+tcp=1\fR, \fB+nocmd=1\fR). An option that needs a value (\fB+domain=\fR,
+\fB+ndots=\fR, \fB+timeout=\fR, \fB+tries=\fR, \fB+retry=\fR, \fB+qid=\fR,
+\fB+opcode=\fR, \fB+subnet=\fR, \fB+tls\-certfile=\fR, \fB+tls\-keyfile=\fR,
+\fB+tls\-hostname=\fR) is invalid without it, and \fB+nodomain\fR,
+\fB+nondots\fR, \fB+notimeout\fR, \fB+notries\fR, \fB+noretry\fR and
+\fB+nobufsize\fR do not exist; \fB+noqid\fR, \fB+noopcode\fR, \fB+nosubnet\fR
+and \fB+notls\-certfile\fR, \fB+notls\-keyfile\fR, \fB+notls\-hostname\fR
+do. \fBdag\fR also takes \fB+padding\fR and \fB+nopadding\fR without a value
+(dag extension: \fBdig\fR needs \fB+padding=N\fR).
+.IP \(bu 2
+Options only \fBdag\fR has take their exact spelling: \fB+allcompare\fR,
+\fB+ldnsz\fR, \fB+glue\fR, \fB+qmin\fR, \fB+roothints=\fR, \fB+trace2\fR,
+\fB+trace2\-maxqueries=\fR, \fB+mqtype=\fR, \fB+tcp\-mss=\fR,
+\fB+tcp\-window=\fR, \fB+tsig=\fR, \fB+sig0\fR, \fB+sig0\-*\fR, \fB+hexdump\fR,
+\fB+hexdump\-query\fR, \fB+hexdump\-response\fR, \fB+udp\fR, \fB+http\-get\fR,
+\fB+http\-post\fR. \fB+u\fR and \fB+ud\fR are invalid (\fBdig\fR ignores them
+silently; \fB+udp\fR forces UDP in \fBdag\fR).
+.IP \(bu 2
+The abbreviations of \fB+http\-plain*\fR and \fB+https\-get\fR /
+\fB+https\-post\fR shorter than the keyword itself are not accepted where
+\fBdig\fR reads past its keyword table (\fB+htt\fR, \fB+http\-p\fR,
+\fB+http\-pla\fR, \fB+pro\fR).
+.PP
+The same rules apply on the command line, in \fB~/.digrc\fR, in \fB\-f\fR batch
+lines and in the \fB+dnssec\fR / \fB+tls\-ca\fR options of \fB\-\-replay\fR.
 .SS Query Target & General Options
 .TP 8
 \fB\-4\fR
@@ -242,7 +289,9 @@ certificate verification.
 .TP 8
 \fB+[no]https[=endpoint]\fR
 Use \fBDNS over HTTPS (DoH)\fR (RFC 8484) over TLS. Default port is 443; default
-endpoint URI path is \fB/dns\-query\fR. Request method defaults to HTTP POST.
+endpoint URI path is \fB/dns\-query\fR. Request method defaults to HTTP POST. As
+in \fBdig\fR 9.20, \fB+http\fR is an abbreviation of \fB+https\fR (TLS), not
+plain HTTP.
 .TP 8
 \fB+[no]https\-get[=endpoint]\fR
 Use DoH with HTTP GET method (transmitting wire query as Base64URL in

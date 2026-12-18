@@ -58,7 +58,7 @@ SRCS = src/server/core/dns_server_core.c src/server/core/dns_log.c src/server/co
 OBJS = $(SRCS:.c=.o)
 
 # dag を構成するモジュール (dag.c 以外)。fuzz / unit test / asan ビルドでも共有する
-DAG_MOD_SRCS = tools/dag_output_yaml.c tools/dag_batch.c tools/dag_axfr_client.c tools/dag_trace.c tools/dag_trace_common.c tools/dag_iter.c tools/dag_roothints.c tools/dag_idn.c tools/dag_tsig_client.c tools/dag_edns_client.c tools/dag_transport.c tools/dag_http.c tools/dag_tls.c tools/dag_replay.c tools/dnstap_decode.c tools/dag_pcap_l4.c tools/dag_tcp_reassembly.c
+DAG_MOD_SRCS = tools/dag_output_yaml.c tools/dag_batch.c tools/dag_plus_opts.c tools/dag_axfr_client.c tools/dag_trace.c tools/dag_trace_common.c tools/dag_iter.c tools/dag_roothints.c tools/dag_idn.c tools/dag_tsig_client.c tools/dag_edns_client.c tools/dag_transport.c tools/dag_http.c tools/dag_tls.c tools/dag_replay.c tools/dnstap_decode.c tools/dag_pcap_l4.c tools/dag_tcp_reassembly.c
 DAG_TARGET = dag
 DAG_SRCS = tools/dag.c $(DAG_MOD_SRCS) src/lib/dns_wire.c src/lib/dns_utils.c src/lib/dns_zone_parser.c src/lib/dns_cidr.c
 
@@ -197,16 +197,16 @@ FUZZ_DAG_BATCH_FILE_TARGET = tests/fuzz/fuzz_dag_batch_file
 FUZZ_DAG_BATCH_FILE_SRCS = tests/fuzz/fuzz_dag_batch_file.c $(DAG_MOD_SRCS) src/lib/dns_wire.c src/lib/dns_utils.c src/lib/dns_zone_parser.c src/lib/dns_cidr.c
 
 FUZZ_DAG_REPLAY_PCAP_READER_TARGET = tests/fuzz/fuzz_dag_replay_pcap_reader
-FUZZ_DAG_REPLAY_PCAP_READER_SRCS = tests/fuzz/fuzz_dag_replay_pcap_reader.c tools/dag_replay.c tools/dnstap_decode.c tools/dag_http.c tools/dag_tls.c tools/dag_pcap_l4.c tools/dag_tcp_reassembly.c src/lib/dns_wire.c src/lib/dns_utils.c src/lib/dns_zone_parser.c src/lib/dns_cidr.c
+FUZZ_DAG_REPLAY_PCAP_READER_SRCS = tests/fuzz/fuzz_dag_replay_pcap_reader.c tools/dag_replay.c tools/dag_plus_opts.c tools/dnstap_decode.c tools/dag_http.c tools/dag_tls.c tools/dag_pcap_l4.c tools/dag_tcp_reassembly.c src/lib/dns_wire.c src/lib/dns_utils.c src/lib/dns_zone_parser.c src/lib/dns_cidr.c
 
 FUZZ_DAG_REPLAY_DIFF_TARGET = tests/fuzz/fuzz_dag_replay_diff
-FUZZ_DAG_REPLAY_DIFF_SRCS = tests/fuzz/fuzz_dag_replay_diff.c tools/dag_replay.c tools/dnstap_decode.c tools/dag_http.c tools/dag_tls.c tools/dag_pcap_l4.c tools/dag_tcp_reassembly.c src/lib/dns_wire.c src/lib/dns_utils.c src/lib/dns_zone_parser.c src/lib/dns_cidr.c
+FUZZ_DAG_REPLAY_DIFF_SRCS = tests/fuzz/fuzz_dag_replay_diff.c tools/dag_replay.c tools/dag_plus_opts.c tools/dnstap_decode.c tools/dag_http.c tools/dag_tls.c tools/dag_pcap_l4.c tools/dag_tcp_reassembly.c src/lib/dns_wire.c src/lib/dns_utils.c src/lib/dns_zone_parser.c src/lib/dns_cidr.c
 
 FUZZ_TAPSTAT_TARGET = tests/fuzz/fuzz_tapstat
 FUZZ_TAPSTAT_SRCS = tests/fuzz/fuzz_tapstat.c tools/tapstat_core.c tools/dnstap_decode.c
 
 FUZZ_DAG_TCP_REASSEMBLY_TARGET = tests/fuzz/fuzz_dag_tcp_reassembly
-FUZZ_DAG_TCP_REASSEMBLY_SRCS = tests/fuzz/fuzz_dag_tcp_reassembly.c tools/dag_tcp_reassembly.c tools/dag_pcap_l4.c tools/dag_replay.c tools/dnstap_decode.c tools/dag_http.c tools/dag_tls.c src/lib/dns_wire.c src/lib/dns_utils.c src/lib/dns_zone_parser.c src/lib/dns_cidr.c
+FUZZ_DAG_TCP_REASSEMBLY_SRCS = tests/fuzz/fuzz_dag_tcp_reassembly.c tools/dag_tcp_reassembly.c tools/dag_pcap_l4.c tools/dag_replay.c tools/dag_plus_opts.c tools/dnstap_decode.c tools/dag_http.c tools/dag_tls.c src/lib/dns_wire.c src/lib/dns_utils.c src/lib/dns_zone_parser.c src/lib/dns_cidr.c
 
 .PHONY: distclean
 .PHONY: dnsqps_test fuzz_dnsqps_resp fuzz_dnsqps_args fuzz_dnsqps_msg fuzz_dnsqps_tcp
@@ -335,13 +335,13 @@ src/lib/dns_utils.o: src/lib/dns_utils.c
 src/lib/dns_cidr.o: src/lib/dns_cidr.c
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c src/lib/dns_cidr.c -o src/lib/dns_cidr.o
 
-tools/dag.o: tools/dag.c tools/dag_internal.h tools/dag_output_yaml.h tools/dag_batch.h tools/dag_axfr_client.h tools/dag_trace.h tools/dag_iter.h tools/dag_tsig_client.h tools/dag_edns_client.h tools/dag_transport.h
+tools/dag.o: tools/dag.c tools/dag_internal.h tools/dag_plus_opts.h tools/dag_output_yaml.h tools/dag_batch.h tools/dag_axfr_client.h tools/dag_trace.h tools/dag_iter.h tools/dag_tsig_client.h tools/dag_edns_client.h tools/dag_transport.h
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag.c -o tools/dag.o
 
 tools/dag_output_yaml.o: tools/dag_output_yaml.c tools/dag_output_yaml.h tools/dag_internal.h
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_output_yaml.c -o tools/dag_output_yaml.o
 
-tools/dag_batch.o: tools/dag_batch.c tools/dag_batch.h tools/dag_internal.h
+tools/dag_batch.o: tools/dag_batch.c tools/dag_batch.h tools/dag_internal.h tools/dag_plus_opts.h
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_batch.c -o tools/dag_batch.o
 
 tools/dag_axfr_client.o: tools/dag_axfr_client.c tools/dag_axfr_client.h tools/dag_internal.h
@@ -361,6 +361,9 @@ tools/dag_roothints.o: tools/dag_roothints.c tools/dag_roothints.h tools/dag_int
 
 tools/dag_idn.o: tools/dag_idn.c tools/dag_idn.h
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_idn.c -o tools/dag_idn.o
+
+tools/dag_plus_opts.o: tools/dag_plus_opts.c tools/dag_plus_opts.h
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_plus_opts.c -o tools/dag_plus_opts.o
 
 tools/dag_tsig_client.o: tools/dag_tsig_client.c tools/dag_tsig_client.h tools/dag_internal.h
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_tsig_client.c -o tools/dag_tsig_client.o
@@ -383,7 +386,7 @@ tools/dag_tls.o: tools/dag_tls.c tools/dag_tls.h tools/dag_internal.h
 tools/dag_http.o: tools/dag_http.c tools/dag_http.h tools/dag_internal.h
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_http.c -o tools/dag_http.o
 
-tools/dag_replay.o: tools/dag_replay.c tools/dag_replay.h tools/dag_pcap_l4.h tools/dag_tcp_reassembly.h tools/dag_http.h tools/dag_tls.h
+tools/dag_replay.o: tools/dag_replay.c tools/dag_replay.h tools/dag_plus_opts.h tools/dag_pcap_l4.h tools/dag_tcp_reassembly.h tools/dag_http.h tools/dag_tls.h
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c tools/dag_replay.c -o tools/dag_replay.o
 
 tools/karictl.o: tools/karictl.c
@@ -438,7 +441,7 @@ TEST_COV_SWEEP_NET_SRCS = tests/test_coverage_sweep_net.c $(DAG_MOD_SRCS) src/li
 TEST_COV_SWEEP_TOOLS_SRCS = tests/test_coverage_sweep_tools.c tests/test_coverage_sweep_karictl_main.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_wire.c src/lib/dns_utils.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/zone/dns_zone_lint.c src/db/dns_db_checkproto.c src/lib/dns_mem_advice.c $(TEST_SYSLOG_QUIET)
 TEST_COV_SWEEP_DAG_SRCS = tests/test_coverage_sweep_dag.c $(DAG_MOD_SRCS) src/lib/dns_wire.c src/lib/dns_utils.c src/lib/dns_zone_parser.c src/lib/dns_cidr.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
 TEST_DAGREASM_SRCS = tests/test_dag_reassembly.c tools/dag_pcap_l4.c tools/dag_tcp_reassembly.c $(TEST_SYSLOG_QUIET)
-TEST_DAG_TOOLS_SRCS = tests/test_dag_tools.c tools/dag_tcp_reassembly.c tools/dag_pcap_l4.c tools/dag_tsig_client.c tools/dag_replay.c tools/dnstap_decode.c tools/dag_transport.c tools/dag_http.c tools/dag_tls.c src/lib/dns_zone_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/lib/dns_wire.c src/lib/dns_utils.c $(TEST_SYSLOG_QUIET)
+TEST_DAG_TOOLS_SRCS = tests/test_dag_tools.c tools/dag_tcp_reassembly.c tools/dag_pcap_l4.c tools/dag_tsig_client.c tools/dag_replay.c tools/dag_plus_opts.c tools/dnstap_decode.c tools/dag_transport.c tools/dag_http.c tools/dag_tls.c src/lib/dns_zone_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/lib/dns_wire.c src/lib/dns_utils.c $(TEST_SYSLOG_QUIET)
 TEST_SERVER_CORE_SRCS = tests/test_server_core.c src/server/core/dns_server_core.c src/server/core/dns_log.c src/server/core/dns_log_state.c src/db/dns_db_stream.c src/server/dbsync/dns_db_ingest.c src/server/dbsync/dns_db_recon.c src/server/store/dns_db_store.c src/server/store/dns_xfr_store.c src/server/store/dns_xfr_state.c src/server/core/dns_park.c src/lib/dns_mem_advice.c src/server/store/dns_store_status.c src/server/store/dns_store.c src/server/dbsync/dns_db_install.c src/server/core/dns_snapshot_rcu.c src/server/core/dns_epoch_rcu.c src/lib/dns_wire.c src/server/query/dns_edns_resp.c src/lib/dns_utils.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/server/query/dns_query_engine.c src/server/core/dns_plugin_sup.c src/server/core/dns_plugin_msg.c src/server/query/dns_alias.c src/server/query/dns_cookie_client.c src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c src/server/xfr/dns_catalog_zone.c src/server/core/dns_dnstap.c src/server/query/dns_edns_ecs.c src/server/xfr/dns_dynamic_update.c src/server/xfr/dns_axfr_ixfr.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
 
 FI_WRAP_LDFLAGS  = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=strdup -Wl,--wrap=strndup -Wl,--wrap=posix_memalign

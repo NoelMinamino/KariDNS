@@ -24,6 +24,8 @@ Differences from 0.7.0. An ordinary configuration starts without a warning, as w
 - `rate-limit { exempt-clients { ... }; }` takes an address match list as in BIND 9.20: `acl` names, `!`, nested lists, `localhost`, `localnets`.
 - The manuals and `karidns.conf.sample` use BIND's names only. The twelve earlier names of KariDNS stay accepted (docs/karidns.md, "Earlier spellings").
   Messages use BIND's names too, and the earlier one where the configuration wrote it.
+- `dag` reads the `+` options as `dig` 9.20 does: abbreviations and aliases (`+shor`, `+ti=5`, `+co`, `+do`), `+NOshort`, and a value on an option without one (`+short=1`).
+  `+http` is `+https` (TLS) as in `dig`; plain HTTP is `+http-plain` (0.7.0: `+http` was plain HTTP).
 
 ## 0.7.0
 
