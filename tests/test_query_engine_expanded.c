@@ -11230,8 +11230,8 @@ static void test_cookie_client_msg(void) {
         assert(r == k - 11 - bl && out[cn - 11 - bl + 13] == 0xC0 && out[cn - 11 - bl + 14] == 12);
     }
     /* R5-A: which RDATA pointers move.  RFC 3597 s4: a receiver decompresses the names of the RFC 1035 types (MUST) and of RP AFSDB RT SIG PX NXT NAPTR SRV (SHOULD),
-     * so a pointer in those moves with the RRs behind a changed OPT RR; the other types (KX DNAME A6 RRSIG NSEC NSAP-PTR LP TALINK, ...) never carry one, their
-     * RDATA is not read and a pointer-looking octet pair there stays as it is.  `skip` octets of fixed fields (NAPTR: ORDER, PREFERENCE and three empty
+     * so a pointer in those moves with the RRs behind a changed OPT RR; types outside RFC 3597 s4's MUST/SHOULD list (KX DNAME A6 RRSIG NSEC NSAP-PTR LP TALINK, ...)
+     * are not decompressed, so their RDATA is not read and a pointer-looking octet pair there stays as it is.  `skip` octets of fixed fields (NAPTR: ORDER, PREFERENCE and three empty
      * character-strings), then `nn` pointers to the owner of an A RR behind the OPT RR. */
     {
         static const struct { uint16_t type; uint8_t skip, nn; bool moves; } prow[] = {

@@ -1712,9 +1712,11 @@ size_t dns_rdata_names_off(const dns_rdata_name_layout_t *row, const uint8_t *rd
         }
         return off;
     }
-    /* A6 (RFC 2874 §3.1.1): prefix len, ceil((128 - prefix len) / 8) octets of suffix, prefix name; a prefix len of 0 has no name */
-    if (len == 0 || rd[0] == 0 || rd[0] > 128) return (size_t)-1;
-    return 1 + (size_t)(128 - rd[0] + 7) / 8;
+    if (row->type == 38) {   /* A6 (RFC 2874 §3.1.1): prefix len, ceil((128 - prefix len) / 8) octets of suffix, prefix name; a prefix len of 0 has no name */
+        if (len == 0 || rd[0] == 0 || rd[0] > 128) return (size_t)-1;
+        return 1 + (size_t)(128 - rd[0] + 7) / 8;
+    }
+    return (size_t)-1;
 }
 
 long dns_record_canonical_rdata(const dns_record_t *rec, uint8_t *buf, size_t cap) {

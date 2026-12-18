@@ -675,8 +675,8 @@ bool parse_soa_serial_strict(const char *s, uint32_t *out, int *err);
  *                       uncompressed (RFC 3597 §4: "servers MUST NOT compress domain names embedded in the RDATA of types that are
  *                       class-specific or not well-known"; RFC 2782 SRV, RFC 4034 §4.1.1 / §3.1.7 RRSIG / NSEC, RFC 6672 §2.1 DNAME).
  *   DNS_RDN_DECOMPRESS  RFC 3597 §4, what a receiver does: it MUST decompress the names of the well-known types (the set above) and SHOULD
- *                       also decompress RP AFSDB RT SIG PX NXT NAPTR SRV.  KX, DNAME, A6, RRSIG, NSEC are not there: their RFCs
- *                       (RFC 2230, RFC 6672, RFC 2874, RFC 4034) never allowed a pointer in the RDATA.
+ *                       also decompress RP AFSDB RT SIG PX NXT NAPTR SRV.  KX, DNAME, A6, RRSIG, NSEC are not in RFC 3597 §4's MUST/SHOULD
+ *                       list, so receivers do not decompress pointers in their RDATA.
  *   DNS_RDN_DOWNCASE    RFC 4034 §6.2 item 3 (canonical form: the names in the RDATA are lower case) for NS MD MF CNAME SOA MB MG MR PTR
  *                       MINFO MX RP AFSDB RT SIG PX NXT NAPTR KX SRV DNAME A6 RRSIG, as RFC 6840 §5.1 corrects the list: HINFO holds
  *                       no name (it is not here) and NSEC's next domain name is NOT lowered (RRSIG's signer name is).  Types that are

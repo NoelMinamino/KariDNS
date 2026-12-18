@@ -2825,6 +2825,8 @@ static void test_wire_rdata_name_table(void) {
     CHECK(dns_rdata_names_off(a6, a6p, 4) == 2);
     a6p[0] = 119;
     CHECK(dns_rdata_names_off(a6, a6p, 4) == 3);
+    const dns_rdata_name_layout_t unknown_var = { 65500, 0, 1, 0, DNS_RDN_VARIABLE };
+    CHECK(dns_rdata_names_off(&unknown_var, a6p, 4) == (size_t)-1);
 }
 
 /* Canonical form (RFC 4034 s6.2 item 3, RFC 6840 s5.1) of every type from the matrix above: fixed fields and everything that is not a name keep
