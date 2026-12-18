@@ -1343,6 +1343,17 @@ address, which is BIND's default ("all IPv6 interfaces"): \fB\fBlisten\-on {
 192.0.2.1; };\fB alone leaves IPv6 open on all addresses\fR; write
 \fBlisten\-on\-v6 { none; };\fR to stay off IPv6.
 .IP \(bu 2
+\fBExplicit addresses are cheaper per packet.\fR A socket bound to one address
+knows the address a query came to, so the server reads and answers it with plain
+\fBrecvfrom()\fR / \fBsendto()\fR and no per-packet ancillary data (\fBcmsg\fR),
+which costs less CPU per query. A wildcard socket (\fBany\fR, \fB0.0.0.0\fR,
+\fB::\fR, which is the default) must ask the kernel for the destination address
+of every datagram and set it again on the reply, so that a multi-homed host
+answers from the address the query was sent to; that stays fully supported. For
+a high-QPS deployment, list the host's addresses explicitly in \fBlisten\-on\fR
+/ \fBlisten\-on\-v6\fR; keep \fBany\fR where the set of addresses changes or the
+source address of replies must follow the query.
+.IP \(bu 2
 \fBSeveral statements.\fR The addresses of all \fBlisten\-on\fR and
 \fBlisten\-on\-v6\fR statements are added together. The same address and port
 twice is one socket. \fBThe same address with two different ports is a

@@ -2397,13 +2397,26 @@ STATIC_TEST ssize_t (*g_sendmmsg_fn)(int, struct mmsghdr *, size_t, int) = sendm
  * 捨ててしまうため、失敗した 1 通だけを飛ばして残りを送り直す。
  * EAGAIN / ENOBUFS (非ブロッキングで送信バッファ満杯) は送り直しても失敗するので、そこで止めて
  * 送れなかった残りの件数を返す (*rest: msgs[n - *rest .. n) が未送信)。
- * 戻り値: そのメッセージ自身の失敗で捨てた件数 (*last_err に最後の errno)。 */
+ * 戻り値: そのメッセージ自身の失敗で捨てた件数 (*last_err に最後の errno)。
+ *
+ * cmsg の無い 1 iovec のメッセージ (明示アドレスで bind したソケットへの返信と、接続済みの IPC) は sendto() で送る。FreeBSD の libc は sendmmsg()
+ * を sendmsg() のループにしていて、sendmsg() は呼び出しごとに msghdr と iovec を copyin し、iovec を malloc/free する (copyiniov(): 1 件でも
+ * M_IOV)。sendto() は iovec をスタックに組むので、それが無い。結果 (成功 1 / errno) は 1 通の sendmmsg() と同じで、以降の再送・件数の
+ * 計算はこの 1 つのループのまま。g_sendmmsg_fn を差し替えた単体試験は従来どおり差し替えた関数を通る。 */
 static int sendmmsg_run(int fd, struct mmsghdr *msgs, int n, int *rest, int *last_err) {
   int off = 0;
   int hard = 0;
   *rest = 0;
+  const bool plain = g_sendmmsg_fn == sendmmsg;
   while (off < n) {
-    int r = (int)g_sendmmsg_fn(fd, msgs + off, (size_t)(n - off), MSG_DONTWAIT);
+    int r;
+    const struct msghdr *const mh = &msgs[off].msg_hdr;
+    if (plain && mh->msg_controllen == 0 && mh->msg_iovlen == 1) {
+      r = sendto(fd, mh->msg_iov[0].iov_base, mh->msg_iov[0].iov_len, MSG_DONTWAIT, (const struct sockaddr *)mh->msg_name,
+                 mh->msg_name != NULL ? mh->msg_namelen : 0) >= 0 ? 1 : -1;
+    } else {
+      r = (int)g_sendmmsg_fn(fd, msgs + off, (size_t)(n - off), MSG_DONTWAIT);
+    }
     if (r > 0) {
       off += r;
       continue;
@@ -4405,27 +4418,57 @@ STATIC_TEST void park_service(udp_pass_t *w, int kq) {
  * used to build (udp_ipc_from_recv(): the client, the destination, sock_idx), and run through udp_one() exactly as a message of a router; the replies
  * go on reply_fd, the IPC pair to the router that sends this worker's replies (be_udp_reply_router()), which sends them on its descriptor of this
  * worker's socket of the same listen address.  A query that parks keeps the header (and so sock_idx) and reply_fd in its entry (park_udp()).
- * No allocation: the batch buffers of the worker.  Returns what recvmmsg() returned (<= 0: nothing read); *served: the queries run. */
-static int udp_rx_batch(udp_pass_t *pass, int fd, int sock_idx, int reply_fd, int *served) {
+ * No allocation: the batch buffers of the worker.  Returns the datagrams read (0: nothing), those that were dropped (short, cut) included; *served: the queries
+ * run; *drained: the queue was read empty (a wildcard socket: the batch came back short, a socket of one address: recvfrom() said EAGAIN), so the next
+ * datagram raises the event again and the caller need not read again. */
+static int udp_rx_batch(udp_pass_t *pass, int fd, int sock_idx, int reply_fd, int *served, bool *drained) {
   udp_batch_ctx_t *batch = pass->batch;
   const bool want_dst = g_be_udp_wild[sock_idx];       /* (only a wildcard socket was asked for the destination: udp_listen_socket()) */
   const router_src_t *const bound_src = &g_be_udp_src[sock_idx];
   *served = 0;
-  for (int k = 0; k < UDP_BATCH_SIZE; k++) {
-    udp_ipc_t *h = (udp_ipc_t *)batch->rx_buffers[k];
-    struct msghdr *mh = &batch->urx_msgs[k].msg_hdr;
-    batch->urx_iov[k].iov_base = batch->rx_buffers[k] + sizeof(udp_ipc_t);
-    batch->urx_iov[k].iov_len = BUFFER_SIZE;            /* (as the router: a larger datagram comes cut, MSG_TRUNC, and is dropped) */
-    mh->msg_iov = &batch->urx_iov[k];
-    mh->msg_iovlen = 1;
-    mh->msg_name = &h->client_addr;
-    mh->msg_namelen = sizeof(h->client_addr);
-    mh->msg_control = want_dst ? batch->urx_cbuf[k].buf : NULL;
-    mh->msg_controllen = want_dst ? sizeof(batch->urx_cbuf[k].buf) : 0;
-    mh->msg_flags = 0;
+  int n_recv = 0;
+  if (want_dst) {
+    for (int k = 0; k < UDP_BATCH_SIZE; k++) {
+      udp_ipc_t *h = (udp_ipc_t *)batch->rx_buffers[k];
+      struct msghdr *mh = &batch->urx_msgs[k].msg_hdr;
+      batch->urx_iov[k].iov_base = batch->rx_buffers[k] + sizeof(udp_ipc_t);
+      batch->urx_iov[k].iov_len = BUFFER_SIZE;          /* (as the router: a larger datagram comes cut, MSG_TRUNC, and is dropped) */
+      mh->msg_iov = &batch->urx_iov[k];
+      mh->msg_iovlen = 1;
+      mh->msg_name = &h->client_addr;
+      mh->msg_namelen = sizeof(h->client_addr);
+      mh->msg_control = batch->urx_cbuf[k].buf;
+      mh->msg_controllen = sizeof(batch->urx_cbuf[k].buf);
+      mh->msg_flags = 0;
+    }
+    n_recv = recvmmsg(fd, batch->urx_msgs, UDP_BATCH_SIZE, MSG_DONTWAIT, NULL);
+    if (n_recv < 0) n_recv = 0;
+    *drained = udp_batch_drained(n_recv);
+  } else {
+    /* A socket bound to one address needs no cmsg: recvfrom() reads each datagram with no msghdr and no iovec copy-in (recvmsg() mallocs and frees
+     * one per call in the kernel: copyiniov()).  One extra byte of room tells a datagram larger than BUFFER_SIZE (it comes cut to BUFFER_SIZE + 1
+     * bytes), which is dropped and counted as the MSG_TRUNC of the wildcard read is.  A datagram of 0 bytes is a slot like any other (it is counted
+     * as too short below): only the empty queue (EAGAIN) ends the read, never a short datagram, or 16 of them would end every batch and leave the
+     * EV_CLEAR event unarmed with queries behind them.  Any other error ends it too, as the libc recvmmsg() loop did (the read of the next turn
+     * starts again).  What is read goes into the same fields as a recvmmsg() batch, so the loop below is one for both. */
+    *drained = false;
+    while (n_recv < UDP_BATCH_SIZE) {
+      udp_ipc_t *h = (udp_ipc_t *)batch->rx_buffers[n_recv];
+      socklen_t alen = sizeof(h->client_addr);
+      const ssize_t r = recvfrom(fd, batch->rx_buffers[n_recv] + sizeof(udp_ipc_t), BUFFER_SIZE + 1, MSG_DONTWAIT, (struct sockaddr *)&h->client_addr, &alen);
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        *drained = true;                                /* (EAGAIN: the queue is empty) */
+        break;
+      }
+      struct mmsghdr *m = &batch->urx_msgs[n_recv];
+      m->msg_len = (unsigned int)r;
+      m->msg_hdr.msg_namelen = alen;
+      m->msg_hdr.msg_flags = r > BUFFER_SIZE ? MSG_TRUNC : 0;
+      n_recv++;
+    }
   }
-  const int n_recv = recvmmsg(fd, batch->urx_msgs, UDP_BATCH_SIZE, MSG_DONTWAIT, NULL);
-  if (n_recv <= 0) return n_recv;                       /* EAGAIN (EV_CLEAR: the next datagram raises the event again) */
+  if (n_recv == 0) return 0;                            /* (EV_CLEAR: the next datagram raises the event again) */
   pass->active_fd = reply_fd;
   pass->n_tx = 0;
   pass->woken = false;
@@ -4483,9 +4526,10 @@ int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd) {
     steal_clock_note(pass->worker_idx, sock_idx, pass->rx_clock_ms);   /*  for the thieves too, before the paused mark goes) */
     steal_paused_note(pass->worker_idx, sock_idx, 0);   /* (reading again: no longer paused) */
     int served;
-    const int n_recv = udp_rx_batch(pass, fd, sock_idx, reply_fd, &served);
+    bool batch_drained;
+    const int n_recv = udp_rx_batch(pass, fd, sock_idx, reply_fd, &served, &batch_drained);
     if (n_recv > 0) total += served;
-    if (n_recv <= 0 || udp_batch_drained(n_recv)) {     /* (as the router and the IPC read loop) */
+    if (batch_drained) {                                /* (as the router and the IPC read loop) */
       admit_src_drained(pass, s);
       drained = true;
       break;
@@ -4834,9 +4878,10 @@ int worker_udp_steal(udp_pass_t *pass, int victim, int a, int reply_fd) {
     }
   }
   int served;
-  const int n_recv = udp_rx_batch(pass, g_be_udp_fds[victim][a], a, reply_fd, &served);
+  bool batch_drained;
+  const int n_recv = udp_rx_batch(pass, g_be_udp_fds[victim][a], a, reply_fd, &served, &batch_drained);
   if (atomic_load_explicit(r, memory_order_relaxed) != t) atomic_store_explicit(r, t, memory_order_relaxed);   /* (steal_pick() rotates over the addresses by it; a store per ms at most: thieves share the line) */
-  if (g_reply_admit && (n_recv <= 0 || udp_batch_drained(n_recv))) {    /* (read empty: the owner, paused, need not drop what comes after) */
+  if (g_reply_admit && batch_drained) {    /* (read empty: the owner, paused, need not drop what comes after) */
     _Atomic uint32_t *const e = &g_steal[victim].emptied_ms[a];
     if (atomic_load_explicit(e, memory_order_relaxed) != t) atomic_store_explicit(e, t, memory_order_relaxed);
   }
@@ -6867,15 +6912,6 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
     fctx->ipc_tx_msgs[k].msg_hdr.msg_control = NULL;
     fctx->ipc_tx_msgs[k].msg_hdr.msg_controllen = 0;
 
-    fctx->ipc_rx_iov[k].iov_base = fctx->ipc_rx_buffers[k];
-    fctx->ipc_rx_iov[k].iov_len = sizeof(fctx->ipc_rx_buffers[k]);
-    fctx->ipc_rx_msgs[k].msg_hdr.msg_iov = &fctx->ipc_rx_iov[k];
-    fctx->ipc_rx_msgs[k].msg_hdr.msg_iovlen = 1;
-    fctx->ipc_rx_msgs[k].msg_hdr.msg_name = NULL;
-    fctx->ipc_rx_msgs[k].msg_hdr.msg_namelen = 0;
-    fctx->ipc_rx_msgs[k].msg_hdr.msg_control = NULL;
-    fctx->ipc_rx_msgs[k].msg_hdr.msg_controllen = 0;
-
     fctx->cli_tx_msgs[k].msg_hdr.msg_iov = &fctx->cli_tx_iov[k];
     fctx->cli_tx_msgs[k].msg_hdr.msg_iovlen = 1;
     fctx->cli_tx_msgs[k].msg_hdr.msg_control = NULL;
@@ -7224,16 +7260,28 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
           }
         }
       } else if (ud >= MAX_BIND_ADDRS && ud < 999) {
-        // (3) IPC Inbound from Backend -> UDP Outbound (recvmmsg / sendmmsg バッチ化)
+        // (3) IPC Inbound from Backend -> UDP Outbound (recv() の繰り返しと sendmmsg_run() のバッチ化)
         int worker_idx = ud - MAX_BIND_ADDRS;
         int fd = g_ipc_fds[router_id][worker_idx][0];
         int fair_batches = 0;
         while (1) {
-          for (int k = 0; k < UDP_BATCH_SIZE; k++) {
-            fctx->ipc_rx_iov[k].iov_len = sizeof(fctx->ipc_rx_buffers[k]);
+          /* The socketpair of a worker is a datagram socket with no peer address and no cmsg to read: recv() per datagram has no msghdr and no iovec
+           * copy-in (recvmmsg() is a loop of recvmsg() in libc, each with a malloc/free of the iovec in the kernel).  Only the empty queue (EAGAIN) ends
+           * the batch as drained: a datagram of 0 bytes (the Backend is not trusted here) takes a slot like any other, so UDP_BATCH_SIZE of them
+           * neither read as 'queue emptied' (the event is EV_CLEAR: nothing would raise it again for the frames behind them) nor flood the loop; any
+           * other error ends the batch as the libc loop did. */
+          int n_recv = 0;
+          bool batch_drained = false;
+          while (n_recv < UDP_BATCH_SIZE) {
+            const ssize_t rl = recv(fd, fctx->ipc_rx_buffers[n_recv], sizeof(fctx->ipc_rx_buffers[n_recv]), MSG_DONTWAIT);
+            if (rl < 0) {
+              if (errno == EINTR) continue;
+              batch_drained = true;                  /* (EAGAIN) */
+              break;
+            }
+            fctx->ipc_rx_len[n_recv++] = (size_t)rl;
           }
-          int n_recv = recvmmsg(fd, fctx->ipc_rx_msgs, UDP_BATCH_SIZE, MSG_DONTWAIT, NULL);
-          if (n_recv <= 0)
+          if (n_recv == 0)
             break; // EAGAIN
 
           int cur_sock_idx = -1;
@@ -7249,7 +7297,7 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
              * is behind it cannot be found.  It is counted as before (short / bad_length), and once more as a cut datagram when it was not the
              * first frame (a packed datagram damaged half way: the replies behind it are lost and their number is not known). */
             uint8_t *const dg = fctx->ipc_rx_buffers[k];
-            const size_t dlen = fctx->ipc_rx_msgs[k].msg_len;
+            const size_t dlen = fctx->ipc_rx_len[k];
             size_t foff = 0;
           for (;;) {
             const size_t fstart = foff;
@@ -7365,7 +7413,7 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
           }
           reply_seen_publish(router_id, worker_idx, seen_ms);   /* (0.7 reply admission: after the replies were sent on to the clients) */
           reply_seq_publish(router_id, worker_idx, seen_seq, seen_seq_ms);
-          if (udp_batch_drained(n_recv))
+          if (batch_drained)
             break;   // (as for the UDP sockets above)
           if (++fair_batches >= ROUTER_FAIR_BATCHES) {
             router_fair_cut(&fair, ud);   /* (as for the UDP sockets above) */
