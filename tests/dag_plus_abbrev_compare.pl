@@ -63,6 +63,7 @@ sub rejected {
         open STDOUT, '>&', $w or exit 127;
         open STDERR, '>&', $w or exit 127;
         open STDIN, '<', '/dev/null';
+        alarm 10;
         exec $prog, '-r', $opt, '-f', '/dev/null' or exit 127;
     }
     close $w;
@@ -83,9 +84,17 @@ sub allowed {
     my $b0 = $b;   # dig's switch reads the first letters as written: +uNexpected is not +unexpected, it falls into the no-op of 'u'
     $b = lc $b;
     return 1 if $b0 =~ /^u/ && $b0 !~ /^un/;                       # dig ignores +u... silently (a fallthrough of its switch); dag: +udp only
-    my %whole = map { $_ => 1 } qw(http https http-plain http-plain-get http-plain-post https-get https-post proxy proxy-plain);
-    return 1 if !$dig_rej && $dag_rej && !$whole{$b} && $b =~ /^(ht|htt|http-|https-|pr|pro|proxy-)/;   # dig reads past its keyword table
-    return 1 if $has_val && $b =~ /^(http|prox)/;                # +http=1, +proxy=1: dig checks the value (a path, a proxy address) as part of the name
+    # Only the exact prefixes where dig 9.20 reads past its keyword table (or skips full spelling on http-plain*):
+    # do NOT broaden to https-g / https-p / proxy-p, which dag accepts and must keep matching dig on.
+    my %dig_ub_prefix = map { $_ => 1 } qw(
+        ht htt http- http-p http-pl http-pla http-plai
+        http-plain- http-plain-g http-plain-ge http-plain-p http-plain-po http-plain-pos
+        https- pr pro proxy-
+    );
+    return 1 if !$dig_rej && $dag_rej && $dig_ub_prefix{$b};
+    # dig rejects "=1" on DoH / proxy options as a bad endpoint path (must start with '/') or bad proxy address syntax, whereas dag accepts any string there
+    return 1 if $has_val && $dig_rej && !$dag_rej && !$dig_ub_prefix{$b}
+        && $b =~ /^(https?|https-g(?:e|et)?|https-p(?:o|os|ost)?|http-plain(?:-(?:get|post))?|prox(?:y|y-p(?:l|la|lai|lain)?)?)$/;
     return 1 if $dig_rej && !$dag_rej && $dag_only{$b};         # an option dig does not have
     return 1 if $dig_rej && !$dag_rej && $b =~ /^pa(d|dd|ddi|ddin|dding)?$/;   # +padding and +nopadding without a value: dag extension
     return 0;

@@ -17,7 +17,8 @@ size_t dag_plus_canon(const char *arg, char *out, size_t cap);
 
 /* Rewrites argv[1..argc-1] in place with the canonical spelling.  consume(argc, argv, i) gives the number of arguments the
  * argument i takes (the option and its value, like -q +name), so a value that looks like "+x" is left alone; NULL means one.
- * Returns the block that holds the new strings (NULL when nothing changed): the caller frees it after the last use of argv. */
+ * Returns the block that holds the new strings (NULL when nothing changed): the caller frees it after the last use of argv;
+ * entries of argv that were rewritten point into that block and must not be read after free(). */
 char *dag_canon_plus_argv(int argc, char **argv, int (*consume)(int argc, char **argv, int i));
 
 #endif /* DAG_PLUS_OPTS_H */

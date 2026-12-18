@@ -1223,7 +1223,7 @@ static void test_dag_plus_option_spelling(void) {
     assert(dag_canon_plus_argv(1, argv3, NULL) == NULL);
 
     /* the canonical line parses as the full names do */
-    char *line[] = { "dag", "+shor", "+ti=3", "+NOcmd", "+http", "+ret=2", "+co", "+ad", "+nocd", "+bu", "+sp", "+noqi", "+udp", "example.test" };
+    char *line[] = { "dag", "+shor", "+ti=3", "+NOcmd", "+http", "+ret=2", "+co", "+ad", "+nocd", "+bu=512", "+bu", "+sp=20", "+sp", "+noqi", "+udp", "example.test" };
     int n = (int)(sizeof(line) / sizeof(line[0]));
     pool = dag_canon_plus_argv(n, line, get_arg_consume_count);
     query_spec_t spec;
@@ -1231,8 +1231,22 @@ static void test_dag_plus_option_spelling(void) {
     assert(parse_arg_slice(1, n, n, line, &spec) == 0);
     assert(spec.dopt.short_mode && !spec.dopt.show_cmd && spec.qo.timeout_sec == 3 && spec.qo.tries == 3);
     assert(spec.qo.use_doh && spec.qo.doh_tls && spec.port == 443);   /* +http = +https (TLS), not plain HTTP */
-    assert(spec.qo.compact_answers_ok && spec.qo.ad_flag && !spec.qo.cd_flag && spec.qo.want_opt && spec.dopt.split_width == 56 && spec.qo.qid_override == -1);
+    assert(spec.qo.compact_answers_ok && spec.qo.ad_flag && !spec.qo.cd_flag && spec.qo.want_opt && spec.qo.udp_payload_size == 1232);
+    assert(spec.dopt.split_width == 20 && spec.qo.qid_override == -1);   /* +split without value keeps prior width (dig 9.20) */
     assert(spec.force_udp && !spec.use_tcp);
+    free_query_opts(&spec.qo);
+    free(pool);
+    /* +multiline +split keeps multiline's default width (44), and +nosplit +split stays 0 */
+    char *ml[] = { "dag", "+mu", "+sp", "example.test" };
+    pool = dag_canon_plus_argv(4, ml, get_arg_consume_count);
+    init_query_spec(&spec);
+    assert(parse_arg_slice(1, 4, 4, ml, &spec) == 0 && spec.dopt.multiline && spec.dopt.split_width == 44);
+    free_query_opts(&spec.qo);
+    free(pool);
+    char *ns[] = { "dag", "+nosp", "+sp", "example.test" };
+    pool = dag_canon_plus_argv(4, ns, get_arg_consume_count);
+    init_query_spec(&spec);
+    assert(parse_arg_slice(1, 4, 4, ns, &spec) == 0 && spec.dopt.split_width == 0);
     free_query_opts(&spec.qo);
     free(pool);
 

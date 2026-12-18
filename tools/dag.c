@@ -5223,7 +5223,7 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
             if (w < 0) w = 0;
             spec->dopt.split_width = (w == 0) ? 0 : ((w + 3) / 4) * 4;
         } else if (strcmp(arg, "+split") == 0) {
-            spec->dopt.split_width = 56;   /* dig: +split without a value = 56 */
+            /* dig 9.20: +split without a value is a no-op (keeps current width and multiline default 44) */
         } else if (strcmp(arg, "+nosplit") == 0) {
             spec->dopt.split_width = 0;
         } else if (strcmp(arg, "+unknownformat") == 0) {
@@ -5446,7 +5446,8 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
                 spec->qo.want_opt = true; spec->qo.udp_payload_size = (uint16_t)bsz;
             }
         } else if (strcmp(arg, "+bufsize") == 0) {
-            spec->qo.want_opt = true;   /* dig: +bufsize without a value keeps the advertised size */
+            spec->qo.want_opt = true;
+            spec->qo.udp_payload_size = 1232;   /* dig 9.20: +bufsize without a value resets to default EDNS UDP size (1232) */
         } else if (strcmp(arg, "+adflag") == 0) {
             spec->adflag = true; spec->qo.ad_flag = true; spec->qo.ad_explicit = true;
         } else if (strcmp(arg, "+noadflag") == 0) {

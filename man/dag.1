@@ -147,10 +147,11 @@ Options only \fBdag\fR has take their exact spelling: \fB+allcompare\fR,
 \fB+http\-post\fR. \fB+u\fR and \fB+ud\fR are invalid (\fBdig\fR ignores them
 silently; \fB+udp\fR forces UDP in \fBdag\fR).
 .IP \(bu 2
-The abbreviations of \fB+http\-plain*\fR and \fB+https\-get\fR /
-\fB+https\-post\fR shorter than the keyword itself are not accepted where
-\fBdig\fR reads past its keyword table (\fB+htt\fR, \fB+http\-p\fR,
-\fB+http\-pla\fR, \fB+pro\fR).
+Prefixes where \fBdig\fR reads past its keyword table (\fB+htt\fR,
+\fB+http\-p\fR, \fB+http\-pla\fR, \fB+pro\fR) are not accepted;
+\fB+http\-plain*\fR take their full spelling, while \fB+https\-get\fR /
+\fB+https\-post\fR accept abbreviations from \fB+https\-g\fR / \fB+https\-p\fR
+and \fB+proxy\-plain\fR from \fB+proxy\-p\fR.
 .PP
 The same rules apply on the command line, in \fB~/.digrc\fR, in \fB\-f\fR batch
 lines and in the \fB+dnssec\fR / \fB+tls\-ca\fR options of \fB\-\-replay\fR.
@@ -308,7 +309,8 @@ either). \fBdag\fR speaks HTTP/1.1, whereas \fBdig\fR uses HTTP/2 (RFC 8484
 \fB+[no]http\-plain[=endpoint]\fR, \fB+[no]http\-plain\-get[=endpoint]\fR, \fB+[no]http\-plain\-post[=endpoint]\fR
 Send DNS queries over unencrypted plain HTTP (RFC 8484 message format). Default
 port is 80; default endpoint is \fB/dns\-query\fR; the default method is
-POST. \fB+http\fR, \fB+http\-get\fR and \fB+http\-post\fR are aliases.
+POST. \fB+http\-get\fR and \fB+http\-post\fR are aliases (\fBdag\fR only);
+\fB+http\fR is an abbreviation of \fB+https\fR (TLS).
 .TP 8
 \fB+[no]proxy[=spec]\fR
 Prepend a \fBHAProxy PROXYv2\fR binary header before the DNS packet.

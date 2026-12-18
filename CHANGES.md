@@ -6,6 +6,13 @@ Release notes of KariDNS, newest first. Every entry names the pull request that 
 
 A pull request that changes behaviour adds its line here (docs/RELEASING.md).
 
+## 0.8.0 (unreleased)
+
+Differences from 0.7.1.
+
+- `dag` reads the `+` options as `dig` 9.20 does: abbreviations and aliases (`+shor`, `+ti=5`, `+co`, `+do`), `+NOshort`, and a value on an option without one (`+short=1`).
+  `+http` is `+https` (TLS) as in `dig`; plain HTTP is `+http-plain` (0.7.x: `+http` was plain HTTP).
+
 ## 0.7.1
 
 Differences from 0.7.0. An ordinary configuration starts without a warning, as with BIND.
@@ -24,8 +31,6 @@ Differences from 0.7.0. An ordinary configuration starts without a warning, as w
 - `rate-limit { exempt-clients { ... }; }` takes an address match list as in BIND 9.20: `acl` names, `!`, nested lists, `localhost`, `localnets`.
 - The manuals and `karidns.conf.sample` use BIND's names only. The twelve earlier names of KariDNS stay accepted (docs/karidns.md, "Earlier spellings").
   Messages use BIND's names too, and the earlier one where the configuration wrote it.
-- `dag` reads the `+` options as `dig` 9.20 does: abbreviations and aliases (`+shor`, `+ti=5`, `+co`, `+do`), `+NOshort`, and a value on an option without one (`+short=1`).
-  `+http` is `+https` (TLS) as in `dig`; plain HTTP is `+http-plain` (0.7.0: `+http` was plain HTTP).
 
 ## 0.7.0
 

@@ -50,9 +50,8 @@ parse_bad() {
 # --- the mock server (UDP and TCP; ttl-test.example answers with ten A records of different TTLs) -------------------------------
 perl "$SCRIPT_DIR/mock_dns_server.pl" --port "$PORT" --host 127.0.0.1 >"$TMP_DIR/mock.log" 2>&1 &
 MOCK_PID=$!
-kari_wait_port "$PORT" 10 || true
-if ! kari_alive "$MOCK_PID"; then
-    echo "FAIL: the mock DNS server did not start"; cat "$TMP_DIR/mock.log"; exit 1
+if ! kari_wait_port "$PORT" 10 || ! kari_alive "$MOCK_PID"; then
+    echo "FAIL: the mock DNS server did not start on port $PORT"; cat "$TMP_DIR/mock.log"; exit 1
 fi
 
 # run OPTS...: one query to the mock server, without what changes from run to run (id, cookie, times)
@@ -131,6 +130,7 @@ chk_qr "+noad +ad sets AD again"         '^;; flags: .*ad' +noad +ad
 chk_qr "+cd sets the CD flag"            '^;; flags: .*cd' +cd
 chk_qr "+rd is on, +nord clears it"      '^;; flags: ad;' +nord
 chk_qr "+bu=777 is the UDP size"         'udp: 777' +bu=777
+chk_qr "+bu=512 +bu resets to 1232"      'udp: 1232' +bu=512 +bu
 chk_qr "+noqi leaves a random id"        'id: [0-9]+' +qi=4242 +noqi
 chk_qr "+qi=4242 is the id"              'id: 4242' +qi=4242
 chk_qr "+op=5 is the opcode"             'opcode: UPDATE' +op=5
@@ -140,7 +140,7 @@ chk_qr "+nsi asks for the NSID"          '^; NSID' +nsi
 chk_qr "+keepa sends the keepalive"      'TCP-KEEPALIVE' +keepa
 chk_qr "+pa=64 pads"                     '^; PADDING' +pa=64
 chk_qr "+ednsf=0x40 sets the Z bits"     'flags: ' +ednsf=0x40
-echo -n "  the +qid=4242 / +qi=4242 queries are the same ... "
+printf '  the +qid=4242 / +qi=4242 queries are the same ... '
 a=$(qr +qid=4242 | sed -e '/^;; Query time/d'); b=$(qr +qi=4242 | sed -e '/^;; Query time/d')
 [ "$a" = "$b" ] && echo ok || { echo FAIL; FAILED=$((FAILED + 1)); }
 
@@ -174,6 +174,8 @@ out=$("$DAG" -r @127.0.0.1 -p "$PORT" +nohexdump -f "$TMP_DIR/batch_bad.txt" 2>&
 case $out in *"Invalid option: +sh"*) ok "+sh on a batch line is invalid" ;; *) fail "+sh on a batch line: $out" ;; esac
 
 echo "=== 9. an option value that looks like +x is left alone ==="
+out=$("$DAG" -r @127.0.0.1 -p "$DEAD_PORT" +nohexdump +nocookie +tries=1 +time=1 +qr -q +cm -t A +shor 2>&1)
+case $out in *";+cm."*) ok "-q +cm kept +cm as QNAME (not rewritten to +cmd)" ;; *) fail "-q +cm did not preserve QNAME: $out" ;; esac
 out=$("$DAG" -r @127.0.0.1 -p "$PORT" +nohexdump +tries=1 +time=2 -q ttl-test.example -t A +shor 2>&1)
 case $out in *"ANSWER SECTION"*|*"192.0.2."*) ok "-q NAME and +shor on one line" ;; *) fail "-q NAME +shor: $out" ;; esac
 

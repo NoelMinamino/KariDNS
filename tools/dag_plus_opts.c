@@ -197,10 +197,14 @@ char *dag_canon_plus_argv(int argc, char **argv, int (*consume)(int argc, char *
             int n = consume ? consume(argc, argv, i) : 1;
             if (n < 1) n = 1;
             if (argv[i] && argv[i][0] == '+') {
-                size_t need = dag_plus_canon(argv[i], w, w ? total - (size_t)(w - pool) : 0);
+                size_t rem = w ? total - (size_t)(w - pool) : 0;
+                size_t need = dag_plus_canon(argv[i], w, rem);
                 if (need) {
                     if (pass == 0) total += need;
-                    else { argv[i] = w; w += need; }
+                    else {
+                        if (need > rem) break;
+                        argv[i] = w; w += need;
+                    }
                 }
             }
             i += n;

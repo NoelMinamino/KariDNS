@@ -2283,8 +2283,13 @@ static int run_replay_mode_args(int argc, char **argv) {
 
 /* --replay takes dig's spelling of the +options too (+do, +tls-ca=file; abbreviations and aliases, see dag_plus_opts.h). */
 int run_replay_mode(int argc, char **argv) {
-    char *pool = dag_canon_plus_argv(argc, argv, replay_arg_consume);
-    int rc = run_replay_mode_args(argc, argv);
+    char **av = malloc(((size_t)argc + 1) * sizeof(*av));
+    if (!av) return 1;
+    for (int i = 0; i < argc; i++) av[i] = argv[i];
+    av[argc] = NULL;
+    char *pool = dag_canon_plus_argv(argc, av, replay_arg_consume);
+    int rc = run_replay_mode_args(argc, av);
     free(pool);
+    free(av);
     return rc;
 }

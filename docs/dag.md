@@ -74,7 +74,7 @@ Like `dig` 9.20, `dag` accepts a `+keyword` option in any unambiguous abbreviati
 - The shortest accepted abbreviation is the one `dig` accepts: `+sh` and `+tr` are invalid (`+shor` and `+tra` are the shortest), `+cookies` is invalid.
 - A value given to an option that takes none is ignored (`+short=1`, `+tcp=1`, `+nocmd=1`). An option that needs a value (`+domain=`, `+ndots=`, `+timeout=`, `+tries=`, `+retry=`, `+qid=`, `+opcode=`, `+subnet=`, `+tls-certfile=`, `+tls-keyfile=`, `+tls-hostname=`) is invalid without it, and `+nodomain`, `+nondots`, `+notimeout`, `+notries`, `+noretry` and `+nobufsize` do not exist; `+noqid`, `+noopcode`, `+nosubnet` and `+notls-certfile`, `+notls-keyfile`, `+notls-hostname` do. `dag` also takes `+padding` and `+nopadding` without a value (dag extension: `dig` needs `+padding=N`).
 - Options only `dag` has take their exact spelling: `+allcompare`, `+ldnsz`, `+glue`, `+qmin`, `+roothints=`, `+trace2`, `+trace2-maxqueries=`, `+mqtype=`, `+tcp-mss=`, `+tcp-window=`, `+tsig=`, `+sig0`, `+sig0-*`, `+hexdump`, `+hexdump-query`, `+hexdump-response`, `+udp`, `+http-get`, `+http-post`. `+u` and `+ud` are invalid (`dig` ignores them silently; `+udp` forces UDP in `dag`).
-- The abbreviations of `+http-plain*` and `+https-get` / `+https-post` shorter than the keyword itself are not accepted where `dig` reads past its keyword table (`+htt`, `+http-p`, `+http-pla`, `+pro`).
+- Prefixes where `dig` reads past its keyword table (`+htt`, `+http-p`, `+http-pla`, `+pro`) are not accepted; `+http-plain*` take their full spelling, while `+https-get` / `+https-post` accept abbreviations from `+https-g` / `+https-p` and `+proxy-plain` from `+proxy-p`.
 
 The same rules apply on the command line, in `~/.digrc`, in `-f` batch lines and in the `+dnssec` / `+tls-ca` options of `--replay`.
 
@@ -174,7 +174,7 @@ The same rules apply on the command line, in `~/.digrc`, in `-f` batch lines and
 DoH notes: like `dig`, the DNS message ID is random (RFC 8484 §4.1 recommends 0 for cache friendliness; `dig` 9.20 does not use 0 either). `dag` speaks HTTP/1.1, whereas `dig` uses HTTP/2 (RFC 8484 §5.2 recommends HTTP/2).
 
 `+[no]http-plain[=endpoint]`, `+[no]http-plain-get[=endpoint]`, `+[no]http-plain-post[=endpoint]`
-: Send DNS queries over unencrypted plain HTTP (RFC 8484 message format). Default port is 80; default endpoint is `/dns-query`; the default method is POST. `+http`, `+http-get` and `+http-post` are aliases.
+: Send DNS queries over unencrypted plain HTTP (RFC 8484 message format). Default port is 80; default endpoint is `/dns-query`; the default method is POST. `+http-get` and `+http-post` are aliases (`dag` only); `+http` is an abbreviation of `+https` (TLS).
 
 `+[no]proxy[=spec]`
 : Prepend a **HAProxy PROXYv2** binary header before the DNS packet.

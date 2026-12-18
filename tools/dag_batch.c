@@ -64,9 +64,13 @@ static int run_batch_line_args(const query_spec_t *spec, int argc, char **argv, 
 
 /* The line in dig's spelling of the +options (+v = +vc, +sh... see dag_plus_opts.h): the full names are what the code above and the parser read. */
 static int run_batch_line(const query_spec_t *spec, int argc, char **argv, int line_num, bool first) {
-    char *pool = dag_canon_plus_argv(argc, argv, dag_arg_consume_count);
-    int rc = run_batch_line_args(spec, argc, argv, line_num, first);
+    char **av = malloc(((size_t)argc + 1) * sizeof(*av));
+    if (!av) return 1;
+    for (int i = 0; i <= argc; i++) av[i] = argv[i];
+    char *pool = dag_canon_plus_argv(argc, av, dag_arg_consume_count);
+    int rc = run_batch_line_args(spec, argc, av, line_num, first);
     free(pool);
+    free(av);
     return rc;
 }
 
