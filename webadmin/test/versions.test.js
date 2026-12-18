@@ -1,4 +1,4 @@
-// The pure parts of E (planning 5 and 6): the arithmetic of the history (fold, diff, rollback set, outside changes), templates (validation, the zone text karicheck
+// The pure parts of E: the arithmetic of the history (fold, diff, rollback set, outside changes), templates (validation, the zone text karicheck
 // reads, the RRsets they make) and the creation of a zone from a template.
 
 import test from 'node:test';

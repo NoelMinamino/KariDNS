@@ -1,4 +1,4 @@
-// The history and template screens (S9, S10) on the fake DOM against a scripted API (planning 8.1, F-11): what is on the page, what the forms send, how every refusal is
+// The history and template screens (S9, S10) on the fake DOM against a scripted API: what is on the page, what the forms send, how every refusal is
 // shown, hostile data (no element may come from it).
 
 import test from 'node:test';

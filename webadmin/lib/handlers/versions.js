@@ -1,4 +1,4 @@
-// The history of a zone (planning 6): the versions, one version's delta, the diff between two versions (or one version and now), and the rollback to a version
+// The history of a zone: the versions, one version's delta, the diff between two versions (or one version and now), and the rollback to a version
 // as a change set of its own.  The versions are written by karidns-zone in the transaction of each change; this file only reads them, and the rollback goes
 // through the same pipeline as every other change set (pipeline.js), so it is validated, checked against the grants, versioned and, on request, reloaded.
 
@@ -27,7 +27,7 @@ const view = (v) => ({
   delta_complete: v.delta_complete, ...(v.rrsets === undefined ? {} : { rrsets: v.rrsets }),
 });
 
-// An unexplained change of the zone between two versions (planning 6.2): the generation grew in between although no version says why.  The audit log tells what it
+// An unexplained change of the zone between two versions: the generation grew in between although no version says why.  The audit log tells what it
 // was; a change of nothing but DNSSEC records and the SOA serial (the signer re-signing) is no change of the RRsets.  -> null (none), or { basis: 'audit', count,
 // rrsets } / { basis: 'generation' } (the audit log has no row of the zone in the window, so it cannot tell, or the first rows of a long window are all the signer's and the
 // rest was not read: the marker says that something happened, not what).  `truncated: true` on an audit marker: the count is what the first rows hold, at least
@@ -152,7 +152,7 @@ export async function diff(ctx) {
   return { from: a, to, rrsets: p.items.map((x) => showEntry(x.owner, x.type, x.before, x.after)), next_cursor: p.next_cursor };
 }
 
-// the conflict of a rollback (planning 6.4 step 2): an RRset that is not as the newest version of it left it - something else changed it, so restoring it would
+// the conflict of a rollback: an RRset that is not as the newest version of it left it - something else changed it, so restoring it would
 // undo that too.  e: the entry of the check run (before = the RRset now); rr: the RRset of the plan (expect = how the version left it)
 const CONFLICT = {
   code: 'version-conflict',

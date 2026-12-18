@@ -1,4 +1,4 @@
-// Zone data templates (planning 5): the request body of a template turned into what is stored, the zone text that `karicheck` validates, and the messages of
+// Zone data templates: the request body of a template turned into what is stored, the zone text that `karicheck` validates, and the messages of
 // karicheck turned back into pointers into the template.  Pure functions.  Turning a template into the RRsets of a zone is changes.js (templateRRsets).
 //
 // A template is a name, a description, SOA defaults for a zone made from it, and a list of records whose owners are relative to the zone: '@' is the apex, 'www' is
@@ -90,7 +90,7 @@ export function parseTemplate(body, { types, create = false } = {}) {
   return out;
 }
 
-// The zone text karicheck reads for a template (planning 5.3): the template's records under a name that is never a real zone (RFC 6761: .invalid), with an SOA of
+// The zone text karicheck reads for a template: the template's records under a name that is never a real zone (RFC 6761: .invalid), with an SOA of
 // its own and, when the template has no NS at the apex, a name server outside the zone (so that no glue is asked for).  -> { text, base }: record i is line
 // base + 1 + i of the text.
 export function templateZoneText(records) {
@@ -101,7 +101,7 @@ export function templateZoneText(records) {
   return { text: `${lines.join('\n')}\n`, base };
 }
 
-// The comment of the version a template makes (planning 5.1: the template and its revision are all that is left of the link): "<comment> [template "<name>" (id N,
+// The comment of the version a template makes: "<comment> [template "<name>" (id N,
 // revision R)]", the comment cut when the whole would pass the 1024 octets a version keeps.
 export function templateComment(tpl, comment) {
   const note = `template "${tpl.name}" (id ${tpl.id}, revision ${tpl.revision})`;

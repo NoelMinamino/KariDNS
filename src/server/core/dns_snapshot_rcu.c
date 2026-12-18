@@ -9301,7 +9301,7 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
             entry->source = ZONE_SRC_CATALOG;
             entry->kind = ZONE_KIND_SECONDARY;
             entry->is_secondary = true;
-            zone_restore_pending_mark(entry);         /* 0.7: the member's stored copy is looked at before its first refresh (planing_0.7.x_secondary_store.md 4.1, 7) */
+            zone_restore_pending_mark(entry);         /* 0.7: the member's stored copy is looked at before its first refresh */
             if (added_members[i].group_count > 0) {
                 mx->groups = calloc(added_members[i].group_count, sizeof(char*));
                 if (mx->groups) {

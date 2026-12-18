@@ -1,4 +1,4 @@
-// The API client and the session of the GUI against a scripted fetch (planning 8.1): the CSRF header, problem documents, Retry-After, the repeat after a stale token,
+// The API client and the session of the GUI against a scripted fetch: the CSRF header, problem documents, Retry-After, the repeat after a stale token,
 // the sign-in dialog after a 401, and the session timer (F-14: no request on its own; a warning two minutes before the end; the end a minute early).
 
 import test from 'node:test';

@@ -1,4 +1,4 @@
-// Names in the API (planning 8.1).  In the API a name is absolute with the final dot ("www.example.test."); in the database (PowerDNS) and in the grants it
+// Names in the API.  In the API a name is absolute with the final dot ("www.example.test."); in the database (PowerDNS) and in the grants it
 // is canonical: lower case, no final dot.  Zone names are the plain LDH names of node/lib/names.js (they reach argv words and file names); an owner name
 // may also hold '_' (service labels), '*' (a whole label: a wildcard) and '/' (RFC 2317 reverse zones), 1 to 63 octets a label, 253 in all.  Backslash
 // escapes and non-ASCII octets are refused in 0.6.0 (A-labels only).

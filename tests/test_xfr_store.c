@@ -1,5 +1,5 @@
 /*
- * test_xfr_store.c - the secondaries' copies in the zone store (0.7; planing_0.7.x_secondary_store.md section 13, unit part).
+ * test_xfr_store.c - the secondaries' copies in the zone store (0.7; unit part).
  *
  *  1. dns_xfr_state.c alone: the state (every field, version and garbage refused), the key (the root, 245 / 246 octets, the case of the view name, a forced tag
  *     collision whose identities differ, the view order), identity against the primaries digest (a primaries change keeps, a unique-id change does not, an owner

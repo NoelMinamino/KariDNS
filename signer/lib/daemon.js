@@ -1,4 +1,4 @@
-// The daemon loop (planning 3.6): which zone is signed when.  Everything it knows about the outside comes through `deps`, so the unit tests drive it
+// The daemon loop: which zone is signed when.  Everything it knows about the outside comes through `deps`, so the unit tests drive it
 // with a fake database, a fake pipeline and a fake clock.
 //
 //   deps: { db, ctx (the pipeline's context: config, run, tools, work, ...), sign(ctx, job), log, clock() -> epoch seconds, sleep(ms), rand() }

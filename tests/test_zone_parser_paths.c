@@ -2840,7 +2840,7 @@ static void test_low_l4_wire_encoders(void) {
     printf("  -> LOC, long hex, character-strings, NSEC3 hash and SvcParamKey checks passed.\n");
 }
 
-/* ---- the external review of 2026-11-22, group 2 (planning/planing_0.7.x_review_2026-11-22.md) ---- */
+/* ---- the external review of 2026-11-22, group 2 ---- */
 static char *rv_include_cb(parse_context_t *ctx, const char *path, dev_t *out_dev, ino_t *out_ino) {
     (void)ctx;
     return zone_read_include_file(path, ZONE_INCLUDE_MAX_BYTES, out_dev, out_ino);   /* the tools' reader: it refuses a NUL byte */

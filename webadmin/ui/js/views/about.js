@@ -1,4 +1,4 @@
-// S16: About (planning 3): the versions of the service and of the tools it runs, and of these files.  A difference between the service's version and the GUI's own
+// S16: About: the versions of the service and of the tools it runs, and of these files.  A difference between the service's version and the GUI's own
 // means the page is old: "reload the page" (4.4).
 
 import { h, fill } from '../dom.js';

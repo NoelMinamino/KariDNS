@@ -4,7 +4,7 @@
 #include "dns_mem_advice.h"
 
 /*
- * dns_db_store - the zone store in the server (0.7 store S2 and S3; design: planning/planing_0.7.x_store_10m_design.md sections 2.1, 2.2, 3.4, 4.1, 4.2).
+ * dns_db_store - the zone store in the server (0.7 store S2 and S3).
  *
  * dns_store.c is the store itself (files, index, journal).  This module is what the server does with it:
  *
@@ -278,7 +278,7 @@ void db_store_test_rec_hold_start(void);
 void db_store_test_rec_hold_release_join(void);
 #endif
 
-/* ---- 0.7 P3 (planing_0.7.x_secondary_store.md 3.3, 4.4): what dns_xfr_store.c needs of the database for the copies of the database secondaries ---- */
+/* ---- 0.7 P3: what dns_xfr_store.c needs of the database for the copies of the database secondaries ---- */
 struct zone_db_entry_s;
 /* the id in settings.dat of the settings of a database zone's entry (made durable when it has none yet); 0: no settings, no id could be made, or not a database zone */
 uint32_t db_store_settings_id_of(const struct zone_db_entry_s *e);

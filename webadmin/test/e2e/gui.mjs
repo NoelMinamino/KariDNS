@@ -1,4 +1,4 @@
-// The browser scenarios of the GUI (planning 8.2, F-9): Firefox headless through geckodriver (wd.mjs), against a running karidns-webadmin on SQLite3.  Not a node:test
+// The browser scenarios of the GUI: Firefox headless through geckodriver (wd.mjs), against a running karidns-webadmin on SQLite3.  Not a node:test
 // file: tests/run_webadmin_gui_test.sh sets the service up and runs this.  Milestone M2: the sign-in, the TOTP enrolment, the account, the session timer, the tabs,
 // the language, the keyboard, the labels, the hostile texts.  It prints "  [ OK ] ..." / "  [FAIL] ..." lines, exits 1 when anything failed and 3 when no browser could be started.
 //

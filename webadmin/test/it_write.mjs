@@ -357,7 +357,7 @@ eq('/ui/ files: an ETag, and a 304 for it', [css.status, css.headers.get('cache-
 eq('...nothing outside the files', [(await fetch(`${origin}/ui/../etc/passwd`, NOKA)).status, (await fetch(`${origin}/ui/%2e%2e/etc/passwd`, NOKA)).status, (await fetch(`${origin}/etc/passwd`, NOKA)).status], [404, 404, 404]);
 
 
-// ---------------------------------------------------------------------------------------------------------------------------------- cost (planning 2.3, assumption 13.7)
+// ---------------------------------------------------------------------------------------------------------------------------------- cost
 console.log('-- the cost of a change set');
 const time = async (fn) => {
   const t0 = process.hrtime.bigint();
@@ -398,7 +398,7 @@ if (BIG > 0) {
   check('a change set of the big zone takes under 60 seconds', median(bigSet) < 60000 && median(bigSub) < 60000, () => `${median(bigSet)} / ${median(bigSub)} ms`);
   const rd = (await time(() => admin('GET', `${BP}?limit=500`)));
   console.log(`  [COST] ${PG ? 'PostgreSQL' : 'SQLite3'}, GET rrsets of the big zone, one page of 500 RRsets as a global master: ${rd.ms.toFixed(0)} ms`);
-  // paging as a domain master and as a subdomain master (planning A-23: on PostgreSQL row level security tests every row of the page again): the first 20 pages of 500
+  // paging as a domain master and as a subdomain master: the first 20 pages of 500
   // RRsets of the zone, the median of a page and the time of all 20, against the same as a global master
   const domBig = await mk('/principals', { kind: 'user', name: 'bigdom', password: 'Granite-Pine-2468' });
   await mk('/grants', { principal: domBig.principal.id, role: 'domain_master', zone: 'big.test', policy: web });

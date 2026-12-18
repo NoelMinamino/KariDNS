@@ -1,5 +1,5 @@
 /*
- * dns_xfr_store.c - the secondaries keep what they transferred in the zone store (0.7; see dns_xfr_store.h and planing_0.7.x_secondary_store.md).
+ * dns_xfr_store.c - the secondaries keep what they transferred in the zone store (0.7; see dns_xfr_store.h).
  */
 #include "dns_xfr_store.h"
 

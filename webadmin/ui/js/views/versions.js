@@ -1,4 +1,4 @@
-// S9: the history of a zone (planning 3): the versions newest first (who, when, the comment, the serial, how many record sets, and the marker "changed outside the
+// S9: the history of a zone: the versions newest first (who, when, the comment, the serial, how many record sets, and the marker "changed outside the
 // versions" for the masters of the whole zone), one version's delta, the difference between two versions or one version and the zone as it is, and the rollback.  The
 // service keeps the newest 100 versions of a zone, so the list is one page; a subdomain master sees the part of each change under its suffix.  Comments and names are
 // written by others: they are drawn as text only.

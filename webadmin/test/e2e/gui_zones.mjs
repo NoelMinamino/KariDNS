@@ -1,4 +1,4 @@
-// The browser scenarios of the zone screens (planning 8.2, F-9; milestone M3): Firefox headless through geckodriver (wd.mjs) against a running karidns-webadmin with a REAL
+// The browser scenarios of the zone screens: Firefox headless through geckodriver (wd.mjs) against a running karidns-webadmin with a REAL
 // karidns (and its loader) behind it, so that the update button is checked with `dag`.  Not a node:test file: tests/run_webadmin_gui_test.sh (SQLite3) and
 // tests/run_webadmin_gui_pg_test.sh (PostgreSQL) set the service up and run this.  Prints "  [ OK ] ..." / "  [FAIL] ..." lines, exits 1 when anything failed and 3 when no
 // browser could be started.
@@ -649,7 +649,7 @@ try {
   });
 
   // ------------------------------------------------------------------------------------------------------------------------------------------ hostile data
-  console.log('-- hostile zone data (planning 5.2)');
+  console.log('-- hostile zone data');
   await scenario('record data, names and a display name with markup, script tags and bidi controls are text; nothing runs; the policy is not violated', async () => {
     await zonePage('xss.test.');
     const t = await bodyText();

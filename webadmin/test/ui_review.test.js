@@ -1,4 +1,4 @@
-// The self-review of milestone M6 (planning 5, CLAUDE.md Rule 4): what the review of webadmin/ui found, as tests.
+// The self-review of milestone M6 (sibling-code and own-change review): what the review of webadmin/ui found, as tests.
 // 1. A name that is "." or ".." (or its %2e spelling) is taken out of an address by the browser, so a request built from it would reach another resource.
 // 2. A string that is given to a message is hostile text: its invisible and reordering characters are made visible in every message, flash and aria-label alike.
 // 3. The colours of the style sheet: WCAG 2.1 AA contrast (1.4.3 text 4.5:1, 1.4.11 the borders of controls and the focus ring 3:1) in both colour schemes.

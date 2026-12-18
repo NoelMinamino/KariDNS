@@ -1,4 +1,4 @@
-// The findings of the security self-review of M5 (planning 8, CLAUDE.md rule 4): each test is a case that was open before the fix.
+// The findings of the security self-review of M5 (sibling-code and own-change review): each test is a case that was open before the fix.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';

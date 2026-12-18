@@ -1,4 +1,4 @@
-// S7: import a zone text into a zone (planning 3), for the masters of the whole zone.  The text is typed, pasted or read from a file chosen here (strict UTF-8, the size
+// S7: import a zone text into a zone, for the masters of the whole zone.  The text is typed, pasted or read from a file chosen here (strict UTF-8, the size
 // checked before it is sent).  "Replace" makes the zone the text's; "merge" replaces only the RRsets the text has.  The preview is a dry run; its diff is shown in pages
 // of 200 RRsets (F-21).  Export is a plain link in the frame of the zone.
 

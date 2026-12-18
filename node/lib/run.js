@@ -1,4 +1,4 @@
-// Child processes (planning 3.9): spawn(file, argv) only, never a shell; a fixed environment; a timeout; a cap on the output.  The tools we run
+// Child processes: spawn(file, argv) only, never a shell; a fixed environment; a timeout; a cap on the output.  The tools we run
 // (dnssec-keygen, dnssec-signzone, karidns-zone, karicheck, karictl) take every value as an argv word, so nothing here quotes or interprets anything.
 
 import { spawn } from 'node:child_process';
@@ -78,7 +78,7 @@ export function runChild(file, argv, { cwd, timeoutMs = 60000, maxOutput = 1 << 
   });
 }
 
-// a message of a tool's standard error for the log and the state table: control characters and anything past 1 KB removed (planning 3.9)
+// a message of a tool's standard error for the log and the state table: control characters and anything past 1 KB removed
 export function clip(text, max = 1024) {
   const s = String(text).replace(/[\0-\x08\x0b-\x1f\x7f]/g, '?').trim();
   return s.length > max ? `${s.slice(0, max)}...` : s;

@@ -1,4 +1,4 @@
-// qr.js: a QR Code encoder for the TOTP enrolment screen (F-5, planning 5.3): the secret is drawn in the page and never sent to another site, so the encoder is ours.
+// qr.js: a QR Code encoder for the TOTP enrolment screen (F-5): the secret is drawn in the page and never sent to another site, so the encoder is ours.
 // ISO/IEC 18004: byte mode, error correction level M (L when the text does not fit), versions 1 to 10 (up to 213 octets at M, 271 at L: the otpauth:// URI of
 // KariDNS is about 112 octets plus the user name).  A longer text throws RangeError and the screen shows the key as text only.  The tests compare the symbols with
 // the ones libqrencode makes (webadmin/test/qr_fixtures.json, generated once).

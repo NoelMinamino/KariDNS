@@ -1,5 +1,5 @@
 #!/bin/sh
-# run_db_firstfill_latency_test.sh - 0.7 first-fill latency (planning W4): while a first fill runs, every query is answered within 1 s, and none is answered SERVFAIL.
+# run_db_firstfill_latency_test.sh - 0.7 first-fill latency: while a first fill runs, every query is answered within 1 s, and none is answered SERVFAIL.
 #
 # Phase 1, for loader-threads 1 (the small server: one worker, which the fill and the queries share) and loader-threads 4: a database of FFL_ZONES zones (default 200000,
 # tests/db/gen_sqlite3_zones.sh), an empty store, and a slow database (the test loader waits FFL_DELAY_MS before every read of its fetch pool, KARIDNS_TEST_FETCH_DELAY_MS, as a

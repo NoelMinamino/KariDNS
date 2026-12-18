@@ -1,7 +1,7 @@
 #!/bin/sh
 # run_secondary_store_db_test.sh - the database secondaries (SLAVE, CONSUMER) keep what they transferred in the zone store (0.7, P3).
 #
-# planing_0.7.x_secondary_store.md 3.3, 4.4, 5 and section 13, integration test 15.  A primary P1 (zone files) and the server under test S whose zones
+# Integration test.  A primary P1 (zone files) and the server under test S whose zones
 # come from a SQLite3 database (tests/db/pdns_schema.sqlite3.sql + db/karidns_ext.sqlite3.sql) with `database { store "<dir>"; }`.  The SLAVE and CONSUMER
 # zones of the database are transferred from P1; their copies are records of the store's reserved view.  Checked:
 #   1. the copies are written (xfr.records, dbstatus says a copy is kept; P4: the `Store:` lines of zonestatus and dbstatus);

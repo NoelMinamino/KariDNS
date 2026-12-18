@@ -1,4 +1,4 @@
-// The zone screens (S3, S4, S5, S5a, reload, S14) on the fake DOM against a scripted API (planning 8.1, F-11): what is on the page, what the forms send, how every refusal is
+// The zone screens (S3, S4, S5, S5a, reload, S14) on the fake DOM against a scripted API: what is on the page, what the forms send, how every refusal is
 // shown, hostile data (no element may come from it).
 
 import test from 'node:test';

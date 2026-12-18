@@ -42,7 +42,7 @@ test('a PostgreSQL configuration', () => {
   assert.deepEqual(validate(c), []);
 });
 
-test('defaults of the planning (S-4)', () => {
+test('the configuration defaults', () => {
   const d = defaults();
   assert.equal(d.validity, 14 * 86400);
   assert.equal(d.refresh, 302400);

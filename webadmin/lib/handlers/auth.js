@@ -1,4 +1,4 @@
-// /auth/*, /tokens: logging in and out, the session, TOTP, the password, API tokens (planning 3, 4).
+// /auth/*, /tokens: logging in and out, the session, TOTP, the password, API tokens.
 
 import crypto from 'node:crypto';
 import { ApiError, badRequest, forbidden, notFound, conflict } from '../errors.js';

@@ -1,4 +1,4 @@
-// The permission rules in JavaScript (planning 3.3).  One rule set, three implementations: the SQL functions karidns_auth.rr_ok / rr_visible / zone_grant /
+// The permission rules in JavaScript.  One rule set, three implementations: the SQL functions karidns_auth.rr_ok / rr_visible / zone_grant /
 // is_global / policy_subset / may_grant (db/karidns_ext.pgsql.sql), this file, and, on SQLite3, this file alone.  tests/auth_vectors.json holds cases that
 // both implementations must answer alike (webadmin/test/perm.test.js runs them here, tests/run_webadmin_pg_test.sh against the SQL functions): if you
 // change a rule, change it in both and add a vector.
@@ -133,7 +133,7 @@ export const maySetGrant = (grants, grant) => isGlobal(grants) || mayGrant(grant
 export const auditVisible = (grants, { schema, zone }) => isGlobal(grants) || (zone !== null && zone !== undefined && zoneGrant(grants, schema, zone) === 'domain_master');
 
 // ---------------------------------------------------------------------------------------------------------------------------------- change sets
-// Rule 1 of planning 4.10 (3.3 step 4): ONE grant must allow the whole change set, every RRset of it, the records it removes and the records it writes (row level
+// Rule 1 of the permission rules: ONE grant must allow the whole change set, every RRset of it, the records it removes and the records it writes (row level
 // security checks each row of both kinds again, so a record that is out of the policy's TTL range cannot be touched either).  An item is
 //   { name, type, ttls }   name canonical, type any spelling, ttls the TTLs of the records involved; no ttls (a DELETE of the request: nothing is known of the
 //                          records yet) means "any record the grant allows", tested with its lowest TTL.

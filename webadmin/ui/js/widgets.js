@@ -1,4 +1,4 @@
-// widgets.js: the small parts every screen uses (planning 7.1): a labelled field (a real <label for>, hint and error tied with aria-describedby), a checkbox, a select,
+// widgets.js: the small parts every screen uses: a labelled field (a real <label for>, hint and error tied with aria-describedby), a checkbox, a select,
 // a message line, a button that is disabled while its work runs, a two-step confirmation, and the text of an error from the API.
 
 import { h, fill } from './dom.js';

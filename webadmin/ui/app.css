@@ -1,5 +1,5 @@
 /* KariDNS WebAdmin: the one stylesheet.  No inline style anywhere (the page's policy forbids it); state is shown with classes and the hidden attribute.  Contrast is
-   at least 4.5:1 in both colour schemes, focus is always visible, and nothing is told by colour alone (planning 7.1).  The colours are tokens: 6-digit hex here and in
+   at least 4.5:1 in both colour schemes, focus is always visible, and nothing is told by colour alone.  The colours are tokens: 6-digit hex here and in
    the dark block below, read by webadmin/test/ui_review.test.js, which computes the contrast of every pair the rules use. */
 :root {
   color-scheme: light dark;

@@ -1,4 +1,4 @@
-// The argv of the programs the API runs (planning 2.1): karidns-zone, karicheck, karictl.  Pure functions: the settings in, an array of words out.  No word is
+// The argv of the programs the API runs: karidns-zone, karicheck, karictl.  Pure functions: the settings in, an array of words out.  No word is
 // built from text that was not validated (zone names: names.js; the principal's name and the comment are checked by the validators of the request), and none
 // goes through a shell.
 

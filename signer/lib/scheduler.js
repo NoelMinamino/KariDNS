@@ -1,4 +1,4 @@
-// The arithmetic of when a zone is looked at again (planning 3.6).  Pure; the daemon (daemon.js) holds the state.
+// The arithmetic of when a zone is looked at again.  Pure; the daemon (daemon.js) holds the state.
 
 const DAY = 86400;
 
@@ -34,7 +34,7 @@ export function expireProblem({ raw, now, refresh, validity }) {
   return `the earliest signature of the zone expires at ${when}, within refresh of now, although the zone was just signed: a signature that dnssec-signzone keeps (of a key that is not active any more?) or a wrong clock; the zone is not signed again before ${MIN_RESIGN_INTERVAL} s (at most validity - refresh - jitter)`;
 }
 
-// 1 minute doubling to 1 hour (planning 3.3): attempts is the number of failures so far, at least 1
+// 1 minute doubling to 1 hour: attempts is the number of failures so far, at least 1
 export function backoff(attempts) {
   const n = Math.max(1, attempts);
   return Math.min(3600, 60 * 2 ** Math.min(n - 1, 12));
@@ -48,7 +48,7 @@ export function busyDelay(times) {
 // How many times in a row a run may find the zone changed (exit status 3) and be repeated at once; after that the error backoff applies.
 export const CHANGED_RETRIES = 3;
 
-// The change log of the signer's zones, debounced (planning 3.6): a zone is due `debounce` seconds after its last change, but at most `max` seconds
+// The change log of the signer's zones, debounced: a zone is due `debounce` seconds after its last change, but at most `max` seconds
 // after the first change of the burst.  An entry keeps the log rows that reported the zone, so that the rows of our own writes can be dropped when the
 // zone is flushed (a write id is known only after the run that made it).
 export class Debounce {
@@ -116,7 +116,7 @@ export class Debounce {
   get size() { return this.zones.size; }
 }
 
-// the rows of our own writes: PostgreSQL by xid8, SQLite3 by a range of seq (planning 3.4)
+// the rows of our own writes: PostgreSQL by xid8, SQLite3 by a range of seq
 export class OwnWrites {
   constructor(cap = 4096) {
     this.cap = cap;

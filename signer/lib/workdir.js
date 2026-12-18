@@ -1,4 +1,4 @@
-// The work directory (planning 3.9): <work>/<zone>.<pid>.<n>/ with mode 0700, files 0600; key files are overwritten before they are unlinked; the left-overs
+// The work directory: <work>/<zone>.<pid>.<n>/ with mode 0700, files 0600; key files are overwritten before they are unlinked; the left-overs
 // of a process that died (kill -9) are wiped at the next start.  <work> itself must be ours and closed to others.
 
 import fs from 'node:fs';

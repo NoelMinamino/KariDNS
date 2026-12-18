@@ -1,4 +1,4 @@
-// One zone (planning 3.3), and the two key requests (3.5).  signZone() never throws: every outcome is a value.
+// One zone, and the two key requests.  signZone() never throws: every outcome is a value.
 //
 //   { status: 'signed', serial, minExpire, writeId, generation, durationMs, request, warnings }    request: null, or { state, message } for the key request this run answers
 //   { status: 'changed' }   karidns-zone found the zone changed since the export (exit status 3): sign again

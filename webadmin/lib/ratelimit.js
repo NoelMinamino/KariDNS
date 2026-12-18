@@ -1,4 +1,4 @@
-// Token buckets in memory (planning 8.2): login attempts per address and per (user name, address), requests per principal, writes per principal.  One process serves
+// Token buckets in memory: login attempts per address and per (user name, address), requests per principal, writes per principal.  One process serves
 // the API, so one process counts.  Keys that have been idle long enough to be full again are dropped, so an attacker cannot grow the table by sending
 // many different keys.
 

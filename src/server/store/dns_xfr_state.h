@@ -2,7 +2,7 @@
 #define DNS_XFR_STATE_H
 
 /*
- * dns_xfr_state - the pure part of the secondaries' copies in the zone store (0.7, planing_0.7.x_secondary_store.md 2.2, 2.3, 3.1, 4.3, 4.5): the key of a copy,
+ * dns_xfr_state - the pure part of the secondaries' copies in the zone store (0.7): the key of a copy,
  * the 32-byte "secondary state" kept in the record's digest, the identity and the primaries digest, and the decisions that need no server (D7, the up-to-date
  * rule, the clock sanity of a restore, the skip rule of a failure write).  No I/O, no allocation, no lock: dns_xfr_store.c (the server), the unit test and the
  * fuzz harness (tests/fuzz/fuzz_xfr_state.c) link it alone.

@@ -1,4 +1,4 @@
-// The route table of /api/v1 (planning 4).  Paths are relative to /api/v1.  auth: 'none' needs no credential; the rest needs a session or a token.  preTotp: a
+// The route table of /api/v1.  Paths are relative to /api/v1.  auth: 'none' needs no credential; the rest needs a session or a token.  preTotp: a
 // session that has not done its TOTP step yet may call it.  sessionOnly: a token may not (it would make tokens that make tokens; R4-2, review of 2026-12-11: nor make
 // principals, set passwords, reset TOTP or link identities, which would let a stolen token make a login of its own).  Some routes refuse a token only for some bodies, in
 // their handlers (three routes): POST /grants with the role global_master, POST /principals/:id/members to a group that holds one and PATCH /principals/:id that enables again a
@@ -15,7 +15,7 @@ import * as versions from './handlers/versions.js';
 import * as templates from './handlers/templates.js';
 import { IMPORT_MS } from './http.js';
 import { dataset, zoneParam, zoneGrants, requireGlobal } from './handlers/common.js';
-import { ZONE_TEXT_LIMIT as ZIP } from './changes.js';           // a zone text travels in a JSON string: 16 MiB, received within 5 minutes (planning 8.2)
+import { ZONE_TEXT_LIMIT as ZIP } from './changes.js';           // a zone text travels in a JSON string: 16 MiB, received within 5 minutes
 
 // a zone of the path that the principal has no grant on: 404 (as the handler would answer it)
 const zoneScope = (ctx) => { zoneGrants(ctx, dataset(ctx), zoneParam(ctx)); };

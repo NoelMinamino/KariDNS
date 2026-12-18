@@ -1,4 +1,4 @@
-// Every SQL statement of the API (planning 2.2), as functions of a `tx` (db.js).  The text is the same for PostgreSQL and SQLite3 except where a `tx.dialect`
+// Every SQL statement of the API, as functions of a `tx` (db.js).  The text is the same for PostgreSQL and SQLite3 except where a `tx.dialect`
 // branch says otherwise (arrays of record types, row level security, the lookup functions of sessions and tokens).  Rows come out normalised: booleans are
 // booleans, timestamps are ISO text, ids are numbers.  Nothing here decides who may do what: the handlers do that with perm.js (and on PostgreSQL row
 // level security checks the same rows again).
@@ -449,7 +449,7 @@ export async function getZone(tx, schema, zone) {
   return z;
 }
 
-// How RRsets are read (planning 2.2, A-23): by domain_id, the RRsets in (name, type) order after the cursor, `limit` of them plus one to know whether there is more.
+// How RRsets are read: by domain_id, the RRsets in (name, type) order after the cursor, `limit` of them plus one to know whether there is more.
 // visibility: null = every row of the zone; else { zone, suffixes: [...] } = the names under these suffixes and the apex SOA / NS (a subdomain master).
 // from: the first owner to list (names >= from, the order of the cursor: an index range, cheap); contains: the owner has this text in it (a scan of the zone, G3)
 // -> { rows, more, cut }: the records of the RRsets in order, at most PAGE_RECORDS (R4-21: the number of RRsets bounds nothing, one RRset can hold a million records) and
@@ -678,7 +678,7 @@ export async function deleteZone(tx, schema, id, zone) {
   await tx.run(`DELETE FROM ${Z}domains WHERE id = $1`, [id]);
 }
 
-// a reload request for a zone (PostgreSQL: every loader on the database reloads it, planning 2.5); zone undefined: every zone of the schema
+// a reload request for a zone (PostgreSQL: every loader on the database reloads it); zone undefined: every zone of the schema
 export const requestReload = (tx, schema, zone) => (zone === undefined
   ? tx.run(`INSERT INTO ${tx.z(schema)}karidns_reload_requests DEFAULT VALUES`)
   : tx.run(`INSERT INTO ${tx.z(schema)}karidns_reload_requests (zone) VALUES ($1)`, [zone]));
@@ -810,7 +810,7 @@ export async function clearOidc(tx, id) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- zone versions (M4)
-// The history of a zone (planning 6): karidns_zone_versions and karidns_zone_version_rrsets, written by karidns-zone in the transaction of a change.  The API only
+// The history of a zone: karidns_zone_versions and karidns_zone_version_rrsets, written by karidns-zone in the transaction of a change.  The API only
 // reads them.  `visibility` is that of listRRsets: null = every row; else { zone, suffixes } = the names under these suffixes and the apex SOA / NS (a subdomain
 // master).  On PostgreSQL row level security shows the same rows; on SQLite3 this condition is the only filter.
 const sfxCond = (q, col, s) => `(${col} = ${q.add(s)} OR substr(${col}, length(${col}) - ${s.length}) = ${q.add(`.${s}`)})`;
@@ -962,7 +962,7 @@ export async function auditRecordChanges(tx, schema, zone, { since, sinceIncl = 
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- zone templates (M4)
-// karidns_auth.templates / template_records (planning 5.2): readable by every principal, written by global masters (row level security on PostgreSQL).
+// karidns_auth.templates / template_records: readable by every principal, written by global masters (row level security on PostgreSQL).
 const SOA_COLS = ['soa_mname', 'soa_rname', 'soa_refresh', 'soa_retry', 'soa_expire', 'soa_minimum'];
 const template = (r) => ({
   id: r.id, name: r.name, description: r.description ?? null, revision: r.revision,

@@ -2,7 +2,7 @@
 # ==============================================================================
 # tests/run_secondary_store_test.sh - the secondaries keep what they transferred in the zone store (0.7)
 # ==============================================================================
-# planing_0.7.x_secondary_store.md section 13 (integration).  A primary and a secondary on 127.0.0.1; the secondary has
+# Integration test.  A primary and a secondary on 127.0.0.1; the secondary has
 # options { zone-store "<dir>"; } and no database block (D1).  Zones have REFRESH 2 / RETRY 1 and EXPIRE 8 or 20, with
 # min-refresh-time 1, min-retry-time 1 as tests/run_zone_type_secondary_test.sh.
 #

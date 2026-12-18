@@ -1,4 +1,4 @@
-// The write side of /datasets (planning 4, 4.1, 5.4, 7): change sets (PATCH .../rrsets), the creation, update and deletion of zones, the import of a zone text, the
+// The write side of /datasets: change sets (PATCH .../rrsets), the creation, update and deletion of zones, the import of a zone text, the
 // reload, the zone metadata the API may write, and DNSSEC (the DS records, key requests).  The zone data itself is written by karidns-zone (pipeline.js); what is
 // written here is the rest: the SQL of the zone-level operations, and the decisions about who may.
 
@@ -119,7 +119,7 @@ export async function zoneCreate(ctx) {
   if (c.zoneText !== undefined) {
     spec = { ...base, zoneText: NO_NUL(c.zoneText, '/zone_text'), timeoutMs: IMPORT_RUN_MS };
   } else {
-    // a template: copied into the zone (planning 5.4); the version keeps its name, id and revision in the comment
+    // a template: copied into the zone; the version keeps its name, id and revision in the comment
     if (c.templateId !== undefined || c.template !== undefined) {
       tpl = await ctx.db((tx) => (c.templateId !== undefined ? S.getTemplate(tx, c.templateId) : S.getTemplateByName(tx, c.template)));
       if (!tpl) throw notFound('no such template');

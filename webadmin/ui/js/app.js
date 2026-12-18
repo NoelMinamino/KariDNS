@@ -1,5 +1,5 @@
 // app.js: the page.  createApp(env) wires the parts together (env is the browser: window, document, fetch, storage, BroadcastChannel, timers, clipboard; the tests give
-// a fake one); the last lines start it when there is a real window.  Planning 4: hash routes, one API client, one session, the views of the screens.
+// a fake one); the last lines start it when there is a real window.  Hash routes, one API client, one session, the views of the screens.
 
 import { h, link, fill, setDocument, setTitle, setLang, setTheme, openDialog } from './dom.js';
 import { createTheme } from './theme.js';

@@ -1,4 +1,4 @@
-// The files of the GUI (webadmin/ui) as text (planning 8.1): no HTML-string sink, no eval, no inline script, style or handler, no outside origin, only dom.js makes
+// The files of the GUI (webadmin/ui) as text: no HTML-string sink, no eval, no inline script, style or handler, no outside origin, only dom.js makes
 // elements; every module can be loaded (so that the coverage gate sees it); the version of the files is the package's.  Also the catalogs (F-6, 7.2).
 
 import test from 'node:test';

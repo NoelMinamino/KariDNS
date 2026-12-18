@@ -4837,7 +4837,7 @@ static void test_append_fault(void) {
   tdir_free(&d);
 }
 
-/* 0.7 (planing_0.7.x_secondary_store.md 2.4): store_put_ex(STORE_PUT_NO_DEGRADE) and store_set_digest() */
+/* 0.7: store_put_ex(STORE_PUT_NO_DEGRADE) and store_set_digest() */
 static int fault_set_digest(const char *op, uint32_t zid) {
   (void)zid;
   return strcmp(op, "set_digest") == 0 ? -EIO : 0;
@@ -5034,7 +5034,7 @@ static void test_xfr_writers(void) {
   CHECK(olds > 0 && news > 0);
 }
 
-/* 0.7 (#203 review; planing_0.7.x_secondary_store.md 3.1 W1, 13 tests 9 and 13): a secondary's image that is larger than a segment gets a segment of its own (seg_place()), is stored with
+/* 0.7 (#203 review): a secondary's image that is larger than a segment gets a segment of its own (seg_place()), is stored with
  * store_put_ex(NO_DEGRADE) between small ones, read back whole and after a reopen; and kill -9 at every crash point of the put of its next version (as large) leaves the old version or the
  * new one, whole, with a consistent store.  (The 2 GiB limit is the caller's, dns_xfr_store.c put_image(): test_xfr_store.) */
 static int put_big(store_t *s, uint32_t i, uint64_t ver, size_t n) {
@@ -7271,7 +7271,7 @@ static void test_group_journal(void) {
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
-/* 0.7: the journal ring (the record is written after the writer mutex; planning planing_0.7.x_store_journal_offlock.md, 4.2)            */
+/* 0.7: the journal ring (the record is written after the writer mutex)            */
 /* ------------------------------------------------------------------------------------------------------------------ */
 
 /* the leader's hook: while g_jh_hold is set, a leader that begins a round waits there (its records are applied and not in the kernel: the window the ring opens); a kill at
@@ -9357,7 +9357,7 @@ static void test_bulk_kill_loop(int iters) {
   tdir_free(&d);
 }
 
-/* The nx rule for every fuzzy checkpoint (planning "Code check" item 1): a zt cell changed after P on a page marked at P is copied with its new value; its long name went to a page of nx first
+/* The nx rule for every fuzzy checkpoint: a zt cell changed after P on a page marked at P is copied with its new value; its long name went to a page of nx first
  * marked after P.  After a power loss that took the journal past P, the open rebuilds from the tables: the cell has its name (written by the rule), not bytes that were never written. */
 static void nxh_hook(int step) {
   if (step == 2 && g_bk_s) {
@@ -10249,7 +10249,7 @@ static void test_priv_conc(void) {
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
-/* 0.7: the index delta of a bulk pass and the file builder (planning ixsx bulk build: B + C + Q2)                     */
+/* 0.7: the index delta of a bulk pass and the file builder                     */
 /* ------------------------------------------------------------------------------------------------------------------ */
 
 /* a zone of a pass, made as the pass makes it: the producer gives the spill a short time between its writes when the frozen memtables wait (store_index_wait(), dns_db_recon.c) */

@@ -9,7 +9,7 @@
 #   P2  row level security is the second check: as the API role with karidns.principal set to a subdomain master, a domain master, a member of a group, a
 #       disabled user and nobody, a SELECT sees the rows the API would show, a write outside the scope is refused or changes no row (the queries the API would
 #       never send);
-#   P3  the server never logged that RLS refused what the API had allowed (that is a bug, planning 3.3 step 5);
+#   P3  the server never logged that RLS refused what the API had allowed (that is a bug);
 #   P4  --create-admin needs the connection of the table owner (the API role cannot make the first user), the connection files are checked like the loader's;
 #   P5  --rotate-totp-key refuses the API role's connection (row level security binds it) before it writes anything, and with the owner's it wraps every stored
 #       TOTP secret again, keeps the old key as totp.key.old and leaves no totp.key.new.

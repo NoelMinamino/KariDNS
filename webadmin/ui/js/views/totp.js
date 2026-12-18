@@ -1,4 +1,4 @@
-// S2: TOTP enrolment (planning 3, 5.3).  POST /auth/totp {enroll} gives the secret and the otpauth:// URI; the QR code is drawn here by our own encoder (the secret
+// S2: TOTP enrolment.  POST /auth/totp {enroll} gives the secret and the otpauth:// URI; the QR code is drawn here by our own encoder (the secret
 // goes to no other site), the text form of the key is hidden until the user asks, and after the confirmation every element that held the secret is removed and the
 // variables are cleared.  The URI itself is never put in the page as text.  Enrolment and confirmation ask for the password again (R4-3, review of 2026-12-11): it is
 // asked for first, kept in the memory of this screen until the confirmation (both requests carry it) and cleared with the secret; an account without a password needs a

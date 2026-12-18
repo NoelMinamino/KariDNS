@@ -7,7 +7,7 @@
  * Turns the rows of one PowerDNS zone (domains.name, records, domainmetadata) into a parsed zone_arena_t, the list of
  * empty non-terminals, the zone flags, the settings text and, on request, the KDB1 messages of dns_db_stream.h.
  * No DB driver, no I/O: the caller (a driver callback in karidns-dbloader / karicheck, or a test) hands over rows
- * that are already in memory.  Ordinary process code (malloc allowed, CLAUDE.md Rules 1-2 do not apply); every
+ * that are already in memory.  Ordinary process code (malloc allowed, the server's no-allocation and sandbox rules do not apply); every
  * byte of every row is untrusted DB content.
  *
  * How a zone is converted (design 3.4): each enabled row becomes one zone-file line under "$ORIGIN ."
@@ -320,7 +320,7 @@ typedef int (*pdns_emit_fn)(void *ud, const uint8_t *msg, size_t len);
 int pdns_zone_encode_kdb(pdns_zone_t *z, const pdns_kdb_params_t *p, pdns_emit_fn emit, void *ud,
                          char *err, size_t errlen);
 
-/* ------------------------------------------------------------------ zone images (0.7 M3: planning_0.7.x_store_m3_image_design.md) */
+/* ------------------------------------------------------------------ zone images (0.7 M3) */
 /* The zone as the image the Backend serves from, built here instead of there.  pdns_zone_build_image() takes the arena of a finished primary zone with rows
  * (not a summary, not a secondary): the reference SOA first (a SOA set has none: every SOA is a row), the tinydns flag, build_zone_index(true), zone_image_freeze()
  * with the zone name as the apex, and then zone_image_validate_ex() with what ZONE_BEGIN will say (a zone that the Backend would refuse is a failure of the loader, with

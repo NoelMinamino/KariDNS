@@ -1,4 +1,4 @@
-// S10, "apply to a zone" (planning 3; A-17): every record set of a template REPLACES the zone's record set of the same name and type; the zone's other record sets stay.  It
+// S10, "apply to a zone": every record set of a template REPLACES the zone's record set of the same name and type; the zone's other record sets stay.  It
 // is a change set like any other, so there is a preview (a dry run) and the same refusals; the copy is the only link between a zone and a template (the version names the
 // template and its revision).  To undo it, roll back to the version before.
 

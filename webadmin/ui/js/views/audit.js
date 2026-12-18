@@ -1,4 +1,4 @@
-// S12: the audit log (planning 3): who changed what and when, newest first, with the filters of the API (zone, user or group, change set, table, since, until) and paging
+// S12: the audit log: who changed what and when, newest first, with the filters of the API (zone, user or group, change set, table, since, until) and paging
 // by cursor.  A global master reads all of it, a domain master the rows of its zones.  The `before` and `after` of a row are the database's rows as JSON: they are shown as
 // text, pretty-printed, and never interpreted (what is in them was written by others: it is hostile like any zone data).  A change set links to the versions of its zone
 // where there is a version.

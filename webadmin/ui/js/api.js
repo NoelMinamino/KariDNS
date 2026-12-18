@@ -1,4 +1,4 @@
-// api.js: the client of /api/v1 (planning 4.4).  Same origin, so the browser sends the session cookie itself; an unsafe request carries the CSRF token (kept in
+// api.js: the client of /api/v1.  Same origin, so the browser sends the session cookie itself; an unsafe request carries the CSRF token (kept in
 // memory only) and the browser adds Origin.  Every answer that is not 2xx is an RFC 9457 problem document and becomes an ApiProblem; a network failure or an
 // answer that is not JSON becomes one too (code "network", "timeout", "bad-response"), so a view handles one kind of error.
 

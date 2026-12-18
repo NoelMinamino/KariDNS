@@ -1,4 +1,4 @@
-// S15: the account of the person who is signed in (planning 3): password, TOTP, API tokens, language, sign out.  The service decides everything (the password rules,
+// S15: the account of the person who is signed in: password, TOTP, API tokens, language, sign out.  The service decides everything (the password rules,
 // whether TOTP may be switched off, who may make tokens); this screen shows what it answers.
 
 import { h, link, fill } from '../dom.js';

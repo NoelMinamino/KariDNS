@@ -34,7 +34,7 @@
  * so after power loss the journal prefix that was synced is complete and only points at durable images.
  *
  * fsync(), never fdatasync() (0.7, measured on FreeBSD 15.1 UFS with soft updates, in a bhyve guest with the power cut by bhyvectl --destroy): fdatasync() of a file that grew by an append,
- * or of a new file whose only write was its first, is not durable there, fsync() is (planning: 2026-11-19_first_fill_ab/vps, fdtest).  With fdatasync the superblocks of a store that was cut
+ * or of a new file whose only write was its first, is not durable there, fsync() is.  With fdatasync the superblocks of a store that was cut
  * within 30 s of its first start were 0 bytes (the whole store lost), the tail of the journal was lost, and thousands of changed zones were damaged.  fsync() costs the same on ZFS (the ZIL
  * is written for both).  A new file is durable only with its directory entry: the directory is fsynced after files are created (dir_dirty, create_store(), a checkpoint).
  *
@@ -163,7 +163,7 @@
  * when more than half of nx is dead).
  *
  * ======================================================================================================================
- * THE BULK FILL (0.7, planing_0.7.x_first_fill_writes.md)
+ * THE BULK FILL (0.7)
  * ======================================================================================================================
  *
  * The first fill of an empty store is read from the database, which stays the source of every zone: a fill that a crash cuts off can be read again.  Its journal (5 GB at 10M zones), the
@@ -459,7 +459,7 @@ typedef struct retire {
  * Hints (hash, zone id, which index) that the pass inserted: a memtable that the writers fill in place (two words a slot: the hash, then the zone id | which << 32 | DX_VALID, the second
  * stored last with release), memtables frozen when full and waiting for their spill, and sorted runs in files (16 B entries, a fence of the first hash of every 4 KiB page in memory).
  * A Bloom filter covers the keys of the runs (the spill thread is its only writer).  A view is immutable but for the slots of its memtable m; a change publishes a new one (s->dv). */
-#define DX_MAXF 4                             /* frozen memtables waiting for the spill (4 x the memtable bound: planning 3.1) */
+#define DX_MAXF 4                             /* frozen memtables waiting for the spill (4 x the memtable bound) */
 #define DX_MAXR 64                            /* runs of one view */
 #define DX_FAN 8                              /* runs of one tier merged into one run of the next (size-tiered) */
 #define DX_RSLOTS 128                         /* the names of the run files: ixr.0 .. ixr.127 (the open removes every one) */
@@ -1136,7 +1136,7 @@ bool store_reader_busy_take(void) {
   return b;
 }
 
-/* 0.7 cold lookups (planning: the cold overload at 100M zones): a query worker that reads a page of the tables (ix, zt, zc, nx) that is not in memory waits for the disk inside the lookup, and four
+/* 0.7 cold lookups: a query worker that reads a page of the tables (ix, zt, zc, nx) that is not in memory waits for the disk inside the lookup, and four
  * workers that do that synchronously were the whole ceiling of the cold queries (measured on the 8-CPU Xeon test server, 100M zones: 88 % of the workers' time in faults on the tables at 20k cold queries a second,
  * 6.9k answered).  With store_reader_nofault(true) the name index (ix) slots a lookup reads are looked at first in the generation's residency bitmap (below: no system call), and a page not known
  * resident ends the lookup: "would wait for the disk" (store_reader_cold()), and the worker hands the name to a store thread instead of waiting (dns_server_core.c).  A page that leaves memory
@@ -1191,7 +1191,7 @@ static int st_mincore_timed(const void *a, size_t len, char *vec) {
  * at the end of a mapping that borders on a hole fails with ENOMEM.  Only "not resident" is ever wrong.  Measured on FreeBSD 15.1 (UFS and ZFS) beside a thread that maps and unmaps in a
  * loop: 72-84 % of calls of 256 mapped pages reported some of them not resident, and 4 % of one-page calls; ORing more looks of the same range lowers the odds and does not close them (1, 2,
  * 3, 4, 8 looks: 40,876, 25,537, 20,299, 17,625, 12,718 of 76,800 mapped pages still "not resident"), one-page looks of the pages a range call reported not resident leave 15 %, 4 %, 1.3 %
- * after 1, 2, 3 of them (planning/results/2026-12-02_fixB_image_residency/mincore_restart).  So an answer of "not resident" for a page whose bit was set (a page that would be counted gone)
+ * after 1, 2, 3 of them.  So an answer of "not resident" for a page whose bit was set (a page that would be counted gone)
  * is asked about again by one-page calls, up to ST_MC_CONFIRM of them, and the page stays when one says resident; ENOMEM is tried again later.  This lowers the odds of a false "gone" by
  * orders of magnitude where the map changes now and then (a server), and does not close them: a page can still be counted gone that was not, which costs a look and, when many do in a second,
  * a withdrawn trust; it never makes a worker trust a page that is not mapped. */
@@ -1272,7 +1272,7 @@ void store_nofault_counts(uint64_t *mincore_calls, uint64_t *cached, uint64_t *c
 }
 /* ---- flake 103: residency without a system call on a worker ----
  * A worker no longer asks the kernel whether a page is resident.  mincore(2) takes the process's vm_map lock (shared) and its pmap mutex, the lock every page fault of the process and the page daemon
- * (pmap_ts_referenced(), pmap_remove_all()) take too; in two CI stalls of 1.3 s the workers were spinning on that mutex inside pmap_mincore() (planning/planing_0.7.x_flake103_mincore.md).
+ * (pmap_ts_referenced(), pmap_remove_all()) take too; in two CI stalls of 1.3 s the workers were spinning on that mutex inside pmap_mincore().
  *   - The name index: every generation has a bitmap of its mapping, one bit a 4 KiB page (a 100M-zone index: about 64 KB), made by whoever publishes the generation, who also seeds it with
  *     mincore() before the publish (and store_open(): the warm-up after a restart); the store threads set the bits of what they read (store_reader_record(): the walk of a cold name), and one
  *     residency thread sweeps every index at a budget of ST_RES_BUDGET pages a second (a pass at most once a second), setting and clearing bits.  A worker reads one bit: set, it reads the
@@ -3185,8 +3185,7 @@ static int journal_create(store_t *s, uint32_t gen) {
  * also says where they go (the extent the position is in: a journal file and its offset), and the ops are applied.  After the mutex, the first thread that needs the ring written
  * up to some position is the leader (jw_wait()): it pwrite()s every byte published when it starts, in order, one span (the bytes of one extent, at most JW_RUN) per call; the others
  * wait, or lead the next round.  The flusher leads for the threads that do not wait (store_defer()).  A switch of the journal file begins an extent whose first bytes are the new
- * file's header, so the header is in the kernel before any record of its file, and nothing after an unwritten header is written.  The rules that make this exact (planning
- * planing_0.7.x_store_journal_offlock.md):
+ * file's header, so the header is in the kernel before any record of its file, and nothing after an unwritten header is written.  The rules that make this exact:
  *   T  (tables never ahead of the kernel's journal, N1): a checkpoint pwrite()s a copied run of table pages only after jr_tail has passed the jr_pub it reads after the copy
  *      (ck_write_tab()).  The pairing: a writer publishes jr_pub, then atomic_thread_fence(release), then its apply stores; the checkpoint copies, atomic_thread_fence(acquire),
  *      then reads jr_pub.  If the copy read a word that an apply wrote, the fences synchronize and the jr_pub it reads covers that record (C11 7.17.4).
@@ -3504,7 +3503,7 @@ static int jr_room_locked(store_t *s, uint64_t n, unsigned exts) {
 
 /* The journal's room on the file system (writer mutex held, before anything is applied): the estimate less jr_floor().  Refused: the file system is probed again here (only
  * when it is nearly full) before -ENOSPC. */
-/* The probe again inside the mutex (the deviation from the plan's "unlock, probe, retry", planning 10.4): only when the estimate says that the call does not fit, i.e. the
+/* The probe again inside the mutex (the deviation from the plan's "unlock, probe, retry"): only when the estimate says that the call does not fit, i.e. the
  * file system is within the call's size of the threshold or below it (nearly full), and at most once every 100 ms; counted (store.space.reprobe_in_lock).  Elsewhere the probe is
  * made before the mutex (st_probe_stale()).  The emergency cleaning keeps its own probe. */
 static void st_reprobe_locked(store_t *s) {
@@ -3513,7 +3512,7 @@ static void st_reprobe_locked(store_t *s) {
   fs_probe(s);
 }
 static int jr_space_locked(store_t *s, uint64_t n) {
-  if (s->in_cleaner) { space_used(s, n); return 0; }   /* (the cleaner's records make room: not refused, as its appends are not; planning 10.4) */
+  if (s->in_cleaner) { space_used(s, n); return 0; }   /* (the cleaner's records make room: not refused, as its appends are not) */
   int64_t est = atomic_load_explicit(&s->avail_est, memory_order_relaxed);
   if (est >= 0 && (uint64_t)est < n + jr_floor(s)) {
     st_reprobe_locked(s);
@@ -4706,7 +4705,7 @@ static void ck_after(store_t *s) {
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
-/* THE INDEX DELTA of a bulk pass (0.7: planning/ixsx bulk build, plan B + C)                                          */
+/* THE INDEX DELTA of a bulk pass (0.7: ixsx bulk build, plan B + C)                                          */
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* THE INDEX DELTA.  The pass of a first fill lists every zone: 10M to 100M new names at 300k a second.  Before, every one went into ix / sx, which grew by builds of a whole new generation in
  * anonymous memory (up to three of them resident at 100M zones, 15 GB) and stopped the pass in store_index_wait() for up to 30 s.  Now, from the begin of a pass of an unlogged fill
@@ -5425,7 +5424,7 @@ static void dx_remove_scratch(store_t *s) {
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
-/* THE FILE BUILDER: a generation of ix / sx made as a file (0.7, planning/ixsx bulk build 3.4)                         */
+/* THE FILE BUILDER: a generation of ix / sx made as a file (0.7, ixsx bulk build)                         */
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* The entries (hash, zone id) of one pass over zt go into P bucket files by the top of their home slot (P = the table over a window of FB_WIN bytes; a table that fits one window is made in
  * memory with no bucket at all).  Each bucket is placed in an anonymous window of its slots (linear probing from the home slot; an entry that probes past the window's end is carried to the
@@ -6575,7 +6574,7 @@ int store_bulk_begin(store_t *s) {
   return r;
 }
 
-/* (writer mutex) the build that replaces the delta begins (the pass ended, or the end of the fill was asked for): generations of four times the live zones, as a growth (planning 3.4 step 1) */
+/* (writer mutex) the build that replaces the delta begins (the pass ended, or the end of the fill was asked for): generations of four times the live zones, as a growth */
 static void dx_build_start_locked(store_t *s) {
   if (!s->dx || s->rg_active || atomic_load_explicit(&s->rg_stop, memory_order_relaxed)) return;
   const uint64_t zones = VG(s, V_KNOWN) + VG(s, V_STORED), n = ix_slots_for(zones + zones / 3 + 1);
@@ -8247,7 +8246,7 @@ int store_set_stamp(store_t *s, uint32_t zid, uint64_t gen, uint64_t time, uint1
   return wr_done(s, r);
 }
 
-/* 0.7 (a secondary's copy, planing_0.7.x_secondary_store.md 2.4): the digest, the settings id and the flags of the zone (view, name), only when its serial is expect_serial.  The zone is looked up
+/* 0.7 (a secondary's copy): the digest, the settings id and the flags of the zone (view, name), only when its serial is expect_serial.  The zone is looked up
  * by name under the writer mutex, so a zone id that a delete freed and a put gave to another zone meanwhile is never written; the image, the stamp and the state stay.  One journal record. */
 int store_set_digest(store_t *s, uint16_t view, const char *name, size_t len, uint32_t expect_serial, uint32_t settings, const uint8_t digest[STORE_DIGEST_LEN], uint16_t set,
                      uint16_t clear) {
@@ -9916,8 +9915,8 @@ _Static_assert(sizeof(hothdr_t) == ST_HOT_HDR, "hothdr_t");
 
 static uint64_t hot_hsum(const hothdr_t *h) { return st_sum64(h, ST_HOT_HDR - 8, 0x686F746C697374ull); }
 
-/* hot.list is a hint (0.7): it is written with no fsync (two of them made a stop of the server take up to 5.4 s on ZFS while a first fill wrote, with the Manager's kill at 10 s,
- * planning/results/2026-11-25_slow_stop_gemini.md).  A crash may leave the file the old, the new, or a mix of both: store_hot_read() takes it only when its header, its size and the sum
+/* hot.list is a hint (0.7): it is written with no fsync (two of them made a stop of the server take up to 5.4 s on ZFS while a first fill wrote, with the Manager's kill at 10 s).
+ * A crash may leave the file the old, the new, or a mix of both: store_hot_read() takes it only when its header, its size and the sum
  * of its ids agree (the header, with the sum, is written last), so a mix is never used.  It is written in place, not renamed: the store's directory descriptor has no CAP_RENAMEAT in
  * the Backend's sandbox.  An empty list: the file goes. */
 int store_hot_write(store_t *s, const uint32_t *zids, size_t n) {

@@ -1,4 +1,4 @@
-// dom.js: the ONLY module that creates elements (planning 4.1, 5.2).  Text reaches the page as text nodes, never as HTML; an attribute is set from a fixed list
+// dom.js: the ONLY module that creates elements.  Text reaches the page as text nodes, never as HTML; an attribute is set from a fixed list
 // of names (never href, src, style or on* from data); events are added with addEventListener.  The views use nothing of the DOM but what is here and a small
 // subset (textContent, append, replaceChildren, classList, focus, dialogs), so the fake DOM of the tests (test/fakedom.js) can run them in Node (F-11).
 

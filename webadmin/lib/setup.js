@@ -1,4 +1,4 @@
-// Opening the database, the checks of `--check` and of the start (planning 4.3, 9), and `--create-admin`.
+// Opening the database, the checks of `--check` and of the start, and `--create-admin`.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -50,7 +50,7 @@ export async function inspect(config, { backend, run, st = {}, uid = process.get
   const notes = [];
   const warnings = [];
   const versions = {};
-  let types = null;                         // the record types karidns-zone's change file takes (its own list, planning 8.1)
+  let types = null;                         // the record types karidns-zone's change file takes (its own list)
   let ui = null;                            // the files of the GUI (static.js), read here once and kept by the service
   if (problems.length) return { problems, notes, warnings, versions, types, ui };
   const proxy = proxyWarning(s);
@@ -87,7 +87,7 @@ export async function inspect(config, { backend, run, st = {}, uid = process.get
     const p = st.auth ?? (() => { try { return fs.lstatSync(s['auth-file']); } catch { return null; } })();
     if (p && uid !== undefined && (p.mode & 0o077) !== 0) problems.push(`auth-file ${s['auth-file']} has mode ${(p.mode & 0o777).toString(8).padStart(4, '0')}: it holds the password hashes, it must be 0600`);
   }
-  // the private key of the built-in TLS: a secret like a connection file (planning 8.4: the service user's, mode 0600)
+  // the private key of the built-in TLS: a secret like a connection file (the service user's, mode 0600)
   if (s['tls-key']) checkFile('tls-key', s['tls-key'], st.tls);
   try {
     const st2 = fs.lstatSync(s['totp-key-file']);
@@ -127,7 +127,7 @@ export async function inspect(config, { backend, run, st = {}, uid = process.get
     else {
       versions['karidns-zone'] = clip(firstLine(z), 120);
       notes.push(`karidns-zone (${s['karidns-zone']}): ${versions['karidns-zone']}`);
-      // the JSON schema number of its documents (planning 4.3): a tool that speaks another one is refused
+      // the JSON schema number of its documents: a tool that speaks another one is refused
       const t = await run(s['karidns-zone'], typesArgv(), { timeoutMs: 10000, maxOutput: 1 << 16 });
       let doc = null;
       try { doc = JSON.parse(t.stdout); } catch { /* reported below */ }

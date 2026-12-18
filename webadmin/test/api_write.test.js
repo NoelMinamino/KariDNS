@@ -1,4 +1,4 @@
-// The write side through the HTTP server over SQLite3, with a scripted karidns-zone and karictl (M3): change sets (the pipeline of planning 2.3), zones created,
+// The write side through the HTTP server over SQLite3, with a scripted karidns-zone and karictl (M3): change sets (the pipeline), zones created,
 // changed and deleted, the import, the reload, the metadata and DNSSEC.  The real karidns-zone runs in tests/run_webadmin_write_test.sh.
 
 import test from 'node:test';

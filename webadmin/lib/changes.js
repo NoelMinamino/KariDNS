@@ -1,4 +1,4 @@
-// Change sets (planning 2.3, 4.1, 8.1): the request body of PATCH .../rrsets and of zone creation turned into what karidns-zone reads (the change file of
+// Change sets: the request body of PATCH .../rrsets and of zone creation turned into what karidns-zone reads (the change file of
 // docs/karidns-zone.md, A-4), and the documents karidns-zone prints turned back into what the API shows.  Pure functions.
 //
 // Names reach the change file as absolute names made by names.js; a record's text is checked here for the characters that could end its line or hide the rest

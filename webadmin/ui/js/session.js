@@ -1,4 +1,4 @@
-// session.js: who is signed in, and for how long (planning 5.3).
+// session.js: who is signed in, and for how long.
 //
 // - The CSRF token is held in memory only (api.js sends it); after a page reload it is fetched again by GET /auth/me.
 // - F-14: NO background request extends the session.  The idle timeout of the service (every authenticated request moves `last_seen`) keeps its meaning: the GUI

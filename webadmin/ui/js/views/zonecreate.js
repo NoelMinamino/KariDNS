@@ -1,4 +1,4 @@
-// S6: a new zone (planning 3), for global masters.  Three ways: a form (SOA values, name servers, more records), a template that is copied (its values are the
+// S6: a new zone, for global masters.  Three ways: a form (SOA values, name servers, more records), a template that is copied (its values are the
 // defaults of the form's), or a zone text (a file or pasted).  The dry run shows the whole new zone; the commit makes it and goes to its page.
 
 import { h, fill, link } from '../dom.js';

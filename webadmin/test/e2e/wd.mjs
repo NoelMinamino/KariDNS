@@ -1,4 +1,4 @@
-// wd.mjs: a small W3C WebDriver client for the browser tests (planning 8.2, F-9): geckodriver started by us, Firefox headless with a fresh profile that does not talk
+// wd.mjs: a small W3C WebDriver client for the browser tests: geckodriver started by us, Firefox headless with a fresh profile that does not talk
 // to the network, and the few commands the scenarios need, over the global fetch.  No npm package.  Everything the browser writes (profile, downloads, geckodriver's
 // log) is inside `dir`.
 

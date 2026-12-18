@@ -1,4 +1,4 @@
-// The parts every screen that changes zone data shares (planning 3 S5, S6, S7; F-21): the diff of a change set in pages of 200 RRsets, the messages of the zone checks,
+// The parts every screen that changes zone data shares: the diff of a change set in pages of 200 RRsets, the messages of the zone checks,
 // the summary of a result, and the flow "preview, then commit" with a comment, the reload box, the refusals of the service and the wait that Retry-After asks for.
 // The service decides everything; this shows what it answers.
 
@@ -16,7 +16,7 @@ const SIGN = { add: '+', replace: '~', delete: '-' };
 const lines = (recs, sign, cls) => (recs ?? []).map((r) => h('div', { class: `line ${cls}` }, h('span', { class: 'sign' }, sign), ' ', render(lineText(r))));
 
 // the diff [{ name, type, change, before, after }] as a table, 200 RRsets a page; names are relative to `zone` when it is given.  Additions and removals are told by
-// their sign and by a word, not by colour (planning 5.2 rule 4).
+// their sign and by a word, not by colour.
 export function diffView(ctx, diff, zone) {
   const t = ctx.i18n.t;
   let page = 0;
@@ -45,7 +45,7 @@ export function diffView(ctx, diff, zone) {
   return box;
 }
 
-// the messages of the zone checks (errors and warnings, with their karicheck codes and the text of the tool, planning 7.2) as a list; null when there are none
+// the messages of the zone checks (errors and warnings, with their karicheck codes and the text of the tool) as a list; null when there are none
 export function messageList(ctx, msgs) {
   if (!msgs || msgs.length === 0) return null;
   const t = ctx.i18n.t;

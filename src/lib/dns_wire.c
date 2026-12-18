@@ -1589,7 +1589,7 @@ long write_uncompressed_name(uint8_t *buf, size_t offset, size_t max_len, const 
 
 /* X-38: WKS のポート名 (RFC 1035 §3.4.2 "both ports and protocols are expressed using mnemonics or decimal
  * numbers")。BIND は getservbyname() で引くが、ゾーンは Capsicum の中で読むので /etc/services は開けない
- * (CLAUDE.md Rule 2)。IANA の登録名 (FreeBSD の /etc/services と同じ) の主なものを固定表で持つ。
+ * (Backend のサンドボックス則: 新規 open をしない)。IANA の登録名 (FreeBSD の /etc/services と同じ) の主なものを固定表で持つ。
  * proto が 0 の行は TCP と UDP の両方、それ以外はその番号のプロトコルだけ。 */
 static const struct { const char *name; uint16_t port; uint8_t proto; } wks_services[] = {
     { "tcpmux", 1, 0 },       { "echo", 7, 0 },          { "discard", 9, 0 },      { "systat", 11, 0 },
@@ -2791,7 +2791,7 @@ int write_dns_name_str(uint8_t *packet_buf, uint16_t *offset, const char *name, 
 
 
 // Type Bitmap (NSEC/NSEC3/CSYNC用) を構築するヘルパー。型の一覧は rdata[] の一部なので MAX_RDATA 個以下で、
-// 作業領域はスタックに置く (X-23: 問い合わせの応答を組み立てる経路なので malloc しない。CLAUDE.md Rule 1)。
+// 作業領域はスタックに置く (X-23: 問い合わせの応答を組み立てる経路なので malloc しない。ホットパスの動的確保禁止則)。
 static int encode_type_bitmap(uint8_t *res, size_t max_res_len, uint16_t *offset, char *const *types, int type_count) {
     if (type_count == 0) return 0;
     if (type_count < 0 || type_count > MAX_RDATA) return -1;

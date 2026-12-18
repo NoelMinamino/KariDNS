@@ -18,7 +18,7 @@
  *     OPT RR, ckc_msg_check() checks the COOKIE of a response, ckc_msg_rewrite() replaces the COOKIE options of a message (or adds or
  *     removes its OPT RR).
  *
- * A table is used by one thread at a time and holds no pointer to the heap (CLAUDE.md Rule 1): the ALIAS thread has one, every thread
+ * A table is used by one thread at a time and holds no pointer to the heap (the no-allocation rule): the ALIAS thread has one, every thread
  * that answers queries has its own for the forwarders (dns_query_engine.c).  The only state shared between threads is the optional
  * array of process-wide marks (C11 atomics, ckc_table_t.marks): a slot per address hash holds the address while some thread knows it
  * is cookie capable.  A thread whose own entry is not (yet) marked takes the process-wide mark as its own (ckc_expected()), so the

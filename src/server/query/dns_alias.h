@@ -9,7 +9,7 @@
  * A / AAAA (and ANY) at the ALIAS name with the addresses its resolver gives for the target, as PowerDNS does with expand-alias=yes.
  * Without it (the default) ALIAS is stored and transferred and nothing else (PowerDNS's default: A / AAAA at the name are NODATA).
  *
- * How (CLAUDE.md Rules 1 and 2; nothing blocks and nothing allocates on the query path):
+ * How (the no-allocation and sandbox rules; nothing blocks and nothing allocates on the query path):
  *   - One auxiliary thread of the Backend (alias_start()) keeps a table of jobs, one per (resolver set, target name, A or AAAA).  The
  *     targets are found by scanning the published zone versions (an image with ZONE_IMAGE_F_ALIAS); a job is added when a zone is
  *     published or the configuration changes and dropped when no zone refers to the target any more.

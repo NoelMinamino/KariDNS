@@ -1,5 +1,5 @@
 // Keys: the ISC `Private-key-format: v1.x` text that cryptokeys.content holds (PowerDNS stores it so) <-> the K<zone>+<alg>+<tag>.private / .key files that
-// dnssec-signzone reads (planning 3.5).  The public key is computed from the private text with node:crypto (key arithmetic only: signing stays in
+// dnssec-signzone reads.  The public key is computed from the private text with node:crypto (key arithmetic only: signing stays in
 // dnssec-signzone):
 //   RSA 8, 10         RFC 3110 section 2: exponent length (1 octet, or 0 and 2 octets), exponent, modulus; no leading zero octets
 //   ECDSA 13, 14      RFC 6605 section 4: x | y, each as long as the curve's field (32 / 48 octets), without the 0x04 of the uncompressed point

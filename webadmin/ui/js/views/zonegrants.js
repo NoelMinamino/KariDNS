@@ -1,4 +1,4 @@
-// S11, the "Grants" section of a zone (planning 3): who holds a grant on this zone, and the form to give one.  A domain master may give domain-master and subdomain-master
+// S11, the "Grants" section of a zone: who holds a grant on this zone, and the form to give one.  A domain master may give domain-master and subdomain-master
 // grants on ITS zone with a record policy no wider than its own; a global master may give any.  The service enforces it (403 `escalation`, a grant one cannot see is
 // 404); the page lists the policies it believes are within the person's own and shows the service's refusal otherwise.
 

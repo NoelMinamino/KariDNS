@@ -1,5 +1,5 @@
-// zonelib.js: the logic of the zone screens that needs no DOM (planning 4.1): names relative to a zone and back, the lines of a records box, the reasons why an RRset
-// is shown but not edited (planning 3, S4), the API paths, the remaining time of a signature.  Everything here is a hint for the person: the service decides (5.4).
+// zonelib.js: the logic of the zone screens that needs no DOM: names relative to a zone and back, the lines of a records box, the reasons why an RRset
+// is shown but not edited, the API paths, the remaining time of a signature.  Everything here is a hint for the person: the service decides.
 
 import { enc } from './api.js';
 

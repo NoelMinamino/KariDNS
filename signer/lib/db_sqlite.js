@@ -1,4 +1,4 @@
-// SQLite3 side of the database interface (planning 3.1).  The signer touches only the schedule (karidns_signer_state), the cryptokeys it adds, the key
+// SQLite3 side of the database interface.  The signer touches only the schedule (karidns_signer_state), the cryptokeys it adds, the key
 // requests and the change log; the zone data goes through karidns-zone.  Built-in node:sqlite, no package.  Times are unix seconds.
 //
 // The interface (db_pg.js has the same):

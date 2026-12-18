@@ -1,4 +1,4 @@
-// a11y.mjs: the checks of planning 7.1 / F-22 that a script can make on whatever is on the screen, shared by the drivers (gui.mjs, gui_zones.mjs: one copy, Rule 4).
+// a11y.mjs: the checks that a script can make on whatever is on the screen, shared by the drivers (gui.mjs, gui_zones.mjs: one copy, sibling-code rule).
 // pageProblems runs IN THE PAGE (b.exec(pageProblems)), so it uses nothing of this file; it returns the list of problems (empty: none).  What a script cannot judge (reading
 // order, whether a text makes sense, the behaviour with a screen reader) is the manual checklist of docs/karidns-webadmin-gui-checklist.md.
 //

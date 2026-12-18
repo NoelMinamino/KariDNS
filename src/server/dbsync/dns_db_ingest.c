@@ -6878,7 +6878,7 @@ static void *cache_thread(void *arg) {
 }
 
 /* ------------------------------------------------------------------------------------------------------------- */
-/* 0.7 P3: the restore of the database secondaries' copies (planing_0.7.x_secondary_store.md 4.4)                  */
+/* 0.7 P3: the restore of the database secondaries' copies                  */
 /* ------------------------------------------------------------------------------------------------------------- */
 
 /* The restore thread of the store (dns_xfr_store.c) posts one job per stored copy of a database secondary at its start, maybe before this thread runs.  The jobs run on this thread (the stream
@@ -7614,7 +7614,7 @@ void db_ingest_config_changed(void) {
 /* ------------------------------------------------------------------------------------------------------------- */
 
 /* "YYYY-MM-DD HH:MM:SS UTC" without the C library's time functions: gmtime_r() and localtime_r() load a time zone file
- * on first use, which the Backend must not do in capability mode (CLAUDE.md Rule 2; it is a SIGTRAP).  The days are
+ * on first use, which the Backend must not do in capability mode (the Backend sandbox rule: no new open; it is a SIGTRAP).  The days are
  * converted with the civil-from-days algorithm (proleptic Gregorian calendar). */
 static void fmt_time(int64_t t, char *buf, size_t n) {
   if (t <= 0) {

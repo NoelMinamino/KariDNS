@@ -1,4 +1,4 @@
-// A box for a zone text (a zone file, BIND format) that is typed, pasted or read from a file chosen on this machine (planning 3 S6 and S7).  A file is decoded as
+// A box for a zone text (a zone file, BIND format) that is typed, pasted or read from a file chosen on this machine.  A file is decoded as
 // strict UTF-8: a file in another encoding is refused with the hint to write the bytes as \DDD, because the service takes JSON, which is Unicode.  The size is checked
 // before anything is sent (the service says its limit in GET /version, G5).
 

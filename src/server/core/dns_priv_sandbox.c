@@ -36,7 +36,7 @@ typedef struct dir_fd_entry {
 } dir_fd_entry_t;
 
 static dir_fd_entry_t *g_dir_fd_table = NULL;
-/* The one pthread mutex outside the RCU rule of CLAUDE.md: it guards the directory fd table, is held across the open of a directory, and is
+/* The one pthread mutex outside the lock-free RCU rule of the server: it guards the directory fd table, is held across the open of a directory, and is
  * taken only at startup, at reload (zone files, logs) and in the control paths; the query path never touches it. */
 static pthread_mutex_t g_dir_fd_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_dir_fd_fchown_dropped = false;

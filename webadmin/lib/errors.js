@@ -1,4 +1,4 @@
-// Errors of the API as RFC 9457 problem documents (planning 4.2).  A handler throws an ApiError; the server turns it into application/problem+json.
+// Errors of the API as RFC 9457 problem documents.  A handler throws an ApiError; the server turns it into application/problem+json.
 // Anything else that is thrown is a bug or a database failure: the body of a 500 carries the request id and nothing else.
 
 const TITLES = {
@@ -47,7 +47,7 @@ export function problem(err, requestId) {
 
 // A database error -> an ApiError, or null when it is not one we understand (the caller then logs it and answers 500).  PostgreSQL by SQLSTATE, SQLite by
 // the message.  A privilege error (42501) after the API itself allowed the request means row level security disagreed with the API: that is a bug, the
-// caller logs it and answers 500 (planning 3.3 step 5), so it is not mapped here.
+// caller logs it and answers 500, so it is not mapped here.
 export function mapDbError(e) {
   const msg = String(e?.message ?? '');
   switch (e?.code) {

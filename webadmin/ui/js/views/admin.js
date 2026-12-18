@@ -1,4 +1,4 @@
-// S11: administration (planning 3): users, groups, record policies and grants, for global masters.  Everything the page shows is what the service answers; the
+// S11: administration: users, groups, record policies and grants, for global masters.  Everything the page shows is what the service answers; the
 // service refuses what a person may not do (403), and the page hides it as a hint.  A domain master has no menu entry here: it manages the grants of its zones from the
 // "Grants" section of the zone (zonegrants.js).
 

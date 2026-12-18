@@ -1,4 +1,4 @@
-// change sets, permission of a whole diff, DS records, zone metadata, the pool and the zone lock: the pure parts of the write side (planning 2.3, 4.1, 8.1)
+// change sets, permission of a whole diff, DS records, zone metadata, the pool and the zone lock: the pure parts of the write side
 
 import test from 'node:test';
 import assert from 'node:assert/strict';

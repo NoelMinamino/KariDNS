@@ -6517,7 +6517,7 @@ static int parse_dnstap_bind_entries(token_ctx_t *ctx, server_config_t *config, 
 }
 
 /* options { dnstap-output ( file | unix ) "path" [size ..] [versions ..] [suffix ..]; }: a UNIX socket is what KariDNS writes to.  A file would be a new
- * file opened by the Backend (CLAUDE.md rule 2), so it is refused; size, versions and suffix go with a file only (BIND check.c). */
+ * file opened by the Backend (the Backend sandbox rule: no new file open), so it is refused; size, versions and suffix go with a file only (BIND check.c). */
 static int parse_dnstap_output(token_ctx_t *ctx, server_config_t *config) {
   conf_token_t tok = get_next_token(ctx);
   if (tok.type != TOKEN_STRING || !tok.value) { free_token(&tok); return -1; }
@@ -9430,7 +9430,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
         if (ctx) ctx->error_occurred = true;
         return -1;
       }
-      /* 0.7 (planing_0.7.x_secondary_store.md D8): the store keeps the secondaries' copies in a view of this name; no configured view may have it */
+      /* 0.7: the store keeps the secondaries' copies in a view of this name; no configured view may have it */
       if (strcasecmp(tok.value, KARIDNS_XFR_STORE_VIEW) == 0) {
         syslog(LOG_ERR, "[Config] View name '%s' is reserved (the zone store keeps the copies of the secondary zones under it); rejecting configuration", tok.value);
         cfg_diag(ctx, DIAG_ERROR, DC_CONF_VIEW_NAME_RESERVED, "View name '%s' is reserved (the zone store keeps the copies of the secondary zones under it)\n", tok.value);
