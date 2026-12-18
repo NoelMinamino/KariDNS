@@ -4766,7 +4766,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     }
   q_offset += 4;
   memcpy(res, req, q_offset);
-  register_wire_name_for_compression(res, q_offset, DNS_HEADER_SIZE, comp_ctx);
+  /* (the question name is put into the compression table only where an answer is written with it -- the two serializations below and, after the response cache missed, resolve_name(); a cache hit, the most frequent answer, copies its body whole and never reads the table.  compress_ctx_init_packet() above is still made for every query.) */
   /* R-05: RA/Z/AD/TC は問い合わせから写さない。AA=1 は権威データの応答の既定で、委任・REFUSED・
    * SERVFAIL・BADCOOKIE ではそれぞれの経路で落とす。 */
   dns_init_response_header(res, req, 0, true);
@@ -5047,6 +5047,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       xfr_log_udp_ixfr(client_ip, qe_client_port(), db_entry->domain, client_serial, current_serial, is_up_to_date, false);
 
     if (soa_rr != ZONE_IMAGE_NONE) {
+      register_wire_name_for_compression(res, q_offset, DNS_HEADER_SIZE, comp_ctx);
       if (image_serialize_rr(zimg, soa_rr, res, body_max_len, &offset, comp_ctx, NULL, soa_ttl) >= 0) {
         ancount = 1;
       }
@@ -5065,6 +5066,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   if (ref_soa_ask && qtype == 6 && (current_zone->image->flags & ZONE_IMAGE_F_SOA_ATTR)) {
     const zone_image_t *zimg = current_zone->image;
     uint32_t soa_rr = zone_image_apex_soa(zimg);
+    if (soa_rr != ZONE_IMAGE_NONE) register_wire_name_for_compression(res, q_offset, DNS_HEADER_SIZE, comp_ctx);
     if (soa_rr != ZONE_IMAGE_NONE &&
         image_serialize_rr(zimg, soa_rr, res, body_max_len, &offset, comp_ctx, NULL, zone_image_rr_ttl(zimg, soa_rr)) >= 0)
       ancount = 1;
@@ -5141,6 +5143,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     }
     if (db_entry) ZONE_OBS_ADD(db_entry, wirecache_misses, 1);
   }
+  register_wire_name_for_compression(res, q_offset, DNS_HEADER_SIZE, comp_ctx);   /* (no cached body: the answer is built with compression from here on, and a lookup that was not made, a client that cannot be served from the cache, comes here too) */
 
   uint16_t qtypes[17];
   int num_qtypes = 1;
