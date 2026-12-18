@@ -7699,18 +7699,6 @@ static bool log_parse_uint(const char *s, unsigned long max, unsigned long *out)
   return true;
 }
 
-static int log_semi(token_ctx_t *ctx, const char *what, const char *after) {
-  char db[96];
-  conf_token_t t = get_next_token(ctx);
-  if (t.type == TOKEN_SEMICOLON) {
-    free_token(&t);
-    return 0;
-  }
-  conf_error(ctx, what, "expected ';' after %s but found %s", after, tok_desc(&t, db, sizeof(db)));
-  free_token(&t);
-  return -1;
-}
-
 /* The next token, which must be a word or a string.  Returns its text (the caller frees it), or NULL after an error has been reported. */
 static char *log_word(token_ctx_t *ctx, const char *what, const char *expect) {
   char db[96];
@@ -7820,11 +7808,11 @@ static int log_channel_clause(token_ctx_t *ctx, log_channel_t *ch, const char *w
     if (strcmp(key, "file") == 0) return log_channel_file(ctx, ch, what);
     if (strcmp(key, "null") == 0) {
       ch->dest = LOGDEST_NULL;
-      return log_semi(ctx, what, "null");
+      return cfg_expect_semi(ctx, what, "null");
     }
     if (strcmp(key, "stderr") == 0) {
       ch->dest = LOGDEST_STDERR;
-      return log_semi(ctx, what, "stderr");
+      return cfg_expect_semi(ctx, what, "stderr");
     }
     ch->dest = LOGDEST_SYSLOG;
     ch->syslog_facility = LOG_DAEMON;
@@ -7847,7 +7835,7 @@ static int log_channel_clause(token_ctx_t *ctx, log_channel_t *ch, const char *w
       conf_warn_loc(loc, what, "syslog: unknown facility '%.40s'; daemon is used (BIND does the same)", t.value);
     }
     free_token(&t);
-    return log_semi(ctx, what, "the syslog facility");
+    return cfg_expect_semi(ctx, what, "the syslog facility");
   }
   if (strcmp(key, "severity") == 0) {
     if (seen->severity) { log_dup_clause(ctx, what, key); return -1; }
@@ -7890,7 +7878,7 @@ static int log_channel_clause(token_ctx_t *ctx, log_channel_t *ch, const char *w
       return -1;
     }
     free(v);
-    return log_semi(ctx, what, "the severity");
+    return cfg_expect_semi(ctx, what, "the severity");
   }
   if (strcmp(key, "print-time") == 0) {
     if (seen->print_time) { log_dup_clause(ctx, what, key); return -1; }
@@ -7905,7 +7893,7 @@ static int log_channel_clause(token_ctx_t *ctx, log_channel_t *ch, const char *w
     else ok = false;
     if (!ok) conf_error(ctx, what, "print-time: invalid value '%.64s' (expected yes, no, local, iso8601 or iso8601-utc)", v);
     free(v);
-    return ok ? log_semi(ctx, what, "print-time") : -1;
+    return ok ? cfg_expect_semi(ctx, what, "print-time") : -1;
   }
   if (strcmp(key, "print-category") == 0 || strcmp(key, "print-severity") == 0 || strcmp(key, "buffered") == 0) {
     /* "print-category" / "print-severity" differ at index 6; "buffered" is the third */
@@ -7918,7 +7906,7 @@ static int log_channel_clause(token_ctx_t *ctx, log_channel_t *ch, const char *w
     bool ok = parse_config_bool(v, dst);
     if (!ok) conf_error(ctx, what, "%s: invalid value '%.64s' (expected yes or no)", key, v);
     free(v);
-    if (!ok || log_semi(ctx, what, key) != 0) return -1;
+    if (!ok || cfg_expect_semi(ctx, what, key) != 0) return -1;
     if (key[0] == 'b' && *dst) {
       char loc[300];
       ctx_location(ctx, loc, sizeof(loc));
@@ -7940,7 +7928,7 @@ static int log_channel_clause(token_ctx_t *ctx, log_channel_t *ch, const char *w
       conf_error(ctx, what, "max-qps: invalid value '%.64s' (expected a number)", v);
     }
     free(v);
-    return ok ? log_semi(ctx, what, "max-qps") : -1;
+    return ok ? cfg_expect_semi(ctx, what, "max-qps") : -1;
   }
   conf_error(ctx, what, "unknown option '%.64s' (expected file, syslog, null, stderr, severity, print-time, print-severity, print-category, "
                         "buffered or max-qps)", key);
@@ -8005,7 +7993,7 @@ static int parse_log_channel(token_ctx_t *ctx, server_config_t *config) {
     free_token(&t);
     if (log_channel_clause(ctx, ch, what, key, &seen) != 0) return -1;
   }
-  if (log_semi(ctx, what, "'}'") != 0) return -1;
+  if (cfg_expect_semi(ctx, what, "'}'") != 0) return -1;
   if (!seen.dest) {
     conf_error(ctx, what, "exactly one of file, syslog, null, and stderr must be present");
     return -1;
@@ -8069,9 +8057,9 @@ static int parse_log_category(token_ctx_t *ctx, log_pend_t **pend, int *npend, i
     p->name = t.value;
     t.value = NULL;
     snprintf(p->loc, sizeof(p->loc), "%.*s", (int)sizeof(p->loc) - 1, loc);
-    if (log_semi(ctx, what, "the channel name") != 0) return -1;
+    if (cfg_expect_semi(ctx, what, "the channel name") != 0) return -1;
   }
-  return log_semi(ctx, what, "'}'");
+  return cfg_expect_semi(ctx, what, "'}'");
 }
 
 /* The channel of the file by that name (the newest definition), NULL if there is none */
@@ -8149,13 +8137,7 @@ static int parse_logging_statement(token_ctx_t *ctx, server_config_t *config) {
       goto out;
     }
   }
-  t = get_next_token(ctx);
-  if (t.type != TOKEN_SEMICOLON) {
-    conf_error(ctx, "logging", "expected ';' after '}' but found %s", tok_desc(&t, db, sizeof(db)));
-    free_token(&t);
-    goto out;
-  }
-  free_token(&t);
+  if (cfg_expect_semi(ctx, "logging", "'}'") != 0) goto out;
   rc = logging_bind_categories(ctx, config, pend, npend);
 out:
   for (int i = 0; i < npend; i++) free(pend[i].name);
@@ -8323,7 +8305,7 @@ static int parse_controls_inet(token_ctx_t *ctx, server_config_t *config) {
       t.value = NULL;
       c->key_loc[c->nkeys] = strdup(kloc);
       c->nkeys++;
-      if (!c->key_loc[c->nkeys - 1] || log_semi(ctx, what, "the key name") != 0) {
+      if (!c->key_loc[c->nkeys - 1] || cfg_expect_semi(ctx, what, "the key name") != 0) {
         ctx->error_occurred = true;
         return -1;
       }
@@ -8371,7 +8353,7 @@ static int parse_controls_statement(token_ctx_t *ctx, server_config_t *config) {
       return -1;
     }
   }
-  return log_semi(ctx, "controls", "'}'");
+  return cfg_expect_semi(ctx, "controls", "'}'");
 }
 
 /* check_controls(): the allow lists must name defined acls, the keys must be defined (top-level) keys.  Run when the file has been read. */
@@ -8562,7 +8544,7 @@ static int parse_control_keys(token_ctx_t *ctx, server_config_t *config) {
         }
         allow |= bit;
         free_token(&t);
-        if (log_semi(ctx, what, "the command name") != 0) { free(name); return -1; }
+        if (cfg_expect_semi(ctx, what, "the command name") != 0) { free(name); return -1; }
       }
     }
     if (ac_set && !(ro_set && ro)) {
@@ -8583,7 +8565,7 @@ static int parse_control_keys(token_ctx_t *ctx, server_config_t *config) {
     snprintf(k->loc, sizeof(k->loc), "%s", kloc);
     k->perm = ro ? (CTLP_READ | allow) : CTLP_FULL;
   }
-  return log_semi(ctx, what, "'}'");
+  return cfg_expect_semi(ctx, what, "'}'");
 }
 
 /* When the file has been read: each listed key must be a top-level key and listed once, the control channel must be able to use its
