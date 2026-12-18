@@ -35,6 +35,7 @@ src/server/xfr/dns_axfr_ixfr.c
 src/server/xfr/dns_axfr_ixfr.h
 src/server/xfr/dns_catalog_zone.c
 src/server/core/dns_server_core.c
+src/server/core/dns_control.c
 tests/test_dynamic_update_engine.c
 tests/test_axfr_ixfr_engine.c
 tests/run_notify_source_test.sh
@@ -158,6 +159,7 @@ note: Capsicum, the Backend acquires no new I/O: every cap_rights_limit / cap_en
 src/server/core/dns_priv_sandbox.c
 src/server/core/dns_priv_sandbox.h
 src/server/core/dns_server_core.c
+src/server/core/dns_control.c
 src/server/core/dns_plugin_sup.c
 src/server/core/dns_dnstap.c
 src/server/core/dns_log.c
@@ -229,6 +231,7 @@ src/server/core/dns_park.c
 src/server/core/dns_park.h
 src/server/core/dns_ipc_frame.h
 src/server/core/dns_server_core.c
+src/server/core/dns_control.c
 tests/test_park.c
 tests/test_server_core.c
 

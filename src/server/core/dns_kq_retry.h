@@ -1,5 +1,5 @@
-/* dns_kq_retry.h - 0.7: a thread whose kevent() wait fails makes a new kqueue (the worker threads, the control thread and the Frontend routers in
- * dns_server_core.c, the ingest thread in dns_db_ingest.c).
+/* dns_kq_retry.h - 0.7: a thread whose kevent() wait fails makes a new kqueue (the worker threads and the Frontend routers in
+ * dns_server_core.c, the control thread in dns_control.c, the ingest thread in dns_db_ingest.c).
  *
  * Before 0.7 a kevent() error other than EINTR ended such a loop: without a word for a worker and the control thread, with status 0 for a router, with
  * one log line for the ingest thread.  Now the loop logs the error (kq_fail_wait(): LOG_CRIT with errno, at most once a second per thread), waits

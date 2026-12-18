@@ -662,7 +662,7 @@ static bool counting_find(int sid, const char *fname, size_t len, zref_t *out) {
 
 /* a reader that is stopped between the two probes of a lookup (the heap directory's index, then the store): ops whose find() holds the thread that asked for it at its first question for g_gate_name */
 extern _Atomic size_t g_dbreg_test_sold_rebuilt;        /* (dns_snapshot_rcu.c, unit-test builds) */
-int obspage_select(zone_db_snapshot_t *snap, const char *pattern, const char *cursor, size_t limit, const zone_db_entry_t ***out, size_t *n_out, char *cursor_out, size_t cursor_cap);   /* (dns_server_core.c, unit-test builds) */
+int obspage_select(zone_db_snapshot_t *snap, const char *pattern, const char *cursor, size_t limit, const zone_db_entry_t ***out, size_t *n_out, char *cursor_out, size_t cursor_cap);   /* (dns_control.c, unit-test builds) */
 static const char *g_gate_name;
 static _Thread_local bool t_gate;
 static _Atomic bool g_gate_in, g_gate_open;
@@ -765,7 +765,7 @@ static void *zv_thread(void *arg) {
 }
 
 zone_db_entry_t *glue_shared_entry(view_snapshot_t *view, const view_snapshot_t *owner, const char *domain);      /* (dns_snapshot_rcu.c) */
-bool notify_zone_by_name(const char *view, const char *zone);             /* (dns_server_core.c: the control thread's NOTIFY of a zone by name) */
+bool notify_zone_by_name(const char *view, const char *zone);             /* (dns_control.c: the control thread's NOTIFY of a zone by name) */
 extern int g_notify_ipc[2];                                                  /* (dns_server_core.c: where the NOTIFY messages go to the Frontend; a test reads them) */
 extern int g_notify_test_fail;                                               /* (dns_notify.c: the next this many NOTIFY messages cannot be made) */
 
@@ -7047,8 +7047,8 @@ static int run_settings(int phase, const char *dir) {
 
 /* ---------------------------------------------------------------- S5: the light entry, the statistics of the zones that leave memory, eviction by samples, the attach table, the leftovers */
 /* `test_db_store s5 [map|copy]` (its own process: the ingest thread and the store are process wide) */
-void stats_collect_totals(zone_db_snapshot_t *snap, karidns_stats_total_t *t);        /* (dns_server_core.c, unit-test builds) */
-extern void (*g_stats_walk_hook)(int attempt);                                         /* (dns_server_core.c: called after the walk of the zones in memory, before the check of the fold sequence) */
+void stats_collect_totals(zone_db_snapshot_t *snap, karidns_stats_total_t *t);        /* (dns_control.c, unit-test builds) */
+extern void (*g_stats_walk_hook)(int attempt);                                         /* (dns_control.c: called after the walk of the zones in memory, before the check of the fold sequence) */
 static const char *g_l3_zone;
 static void l3_walk_hook(int attempt) {
     if (attempt == 0 && g_l3_zone) (void)dbreg_test_evict("default", g_l3_zone);           /* (a zone leaves memory after the walk has counted it) */

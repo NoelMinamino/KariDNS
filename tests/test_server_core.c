@@ -1956,7 +1956,7 @@ static int run_ctrl_cmd(const struct sockaddr_un *sun, const char *secret, const
     return run_ctrl_cmd_md(sun, EVP_sha256(), secret, cmd, out_buf, out_buf_sz);
 }
 
-/* low batch L3, dns_server_core.c [H4]: the AUTH line and the commands are written in ONE send(), so the server reads several lines with one
+/* low batch L3, dns_control.c [H4]: the AUTH line and the commands are written in ONE send(), so the server reads several lines with one
  * recv() and no later event announces the rest (EV_CLEAR).  `cmds` is every command line, '\n' included.  The whole answer (the "OK\n" of the
  * AUTH first) is read until the server closes the connection; -1 when the challenge cannot be read. */
 static int run_ctrl_pipelined(const struct sockaddr_un *sun, const char *secret, const char *cmds, char *out_buf, size_t out_buf_sz) {
@@ -4954,7 +4954,7 @@ static void test_router_reply_fd_and_budget(void) {
     assert(be_udp_budget(1, 1, 1, 1024, err, sizeof(err)));                   /* (a small server under a low limit still starts) */
 
     /* karictl ipcstats: the queries of each worker (one writer per slot) with udp-receive backend only; the drops of the worker's own sockets */
-    static char fb[65536];                                                     /* (the control thread's buffer: dns_server_core.c "ipcstats") */
+    static char fb[65536];                                                     /* (the control thread's buffer: dns_control.c "ipcstats") */
     const uint64_t w1 = ipcd_wrecv(1);
     ipcd_wrecv_add(1, 5);
     ipcd_wrecv_add(1, 0);
@@ -6967,7 +6967,7 @@ static void test_klog_routing(void) {
 }
 
 int ctrl_trace_command(const char *cmd, const char *arg, const char *extra, char *reply, size_t n);
-#define AUXLOG_TEST_ROUTER0 0x4u   /* AUXLOG_ROUTER(0) of dns_server_core.c */
+#define AUXLOG_TEST_ROUTER0 0x4u   /* AUXLOG_ROUTER(0) of dns_control.c */
 extern bool g_auxlog_ready;
 extern uint32_t g_auxlog_owed;
 extern int g_num_frontend_routers;
