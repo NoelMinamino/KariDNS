@@ -25,6 +25,7 @@
 #include "dag_transport.h"
 #include "dag_plus_opts.h"
 #include "karidns_tool_linkage.h"
+#include <stddef.h>   /* offsetof: PLUS_BOOL_OPTS */
 #ifdef _WIN32
 #include <shellapi.h>   /* CommandLineToArgvW: the arguments in UTF-8 (main) */
 #endif
@@ -4706,6 +4707,60 @@ void prescan_always_global_options(int argc, char **argv, query_spec_t *global_s
     }
 }
 
+/* The +X / +noX options that only set one bool (no side effect). "+X" stores !inverted, "+noX" stores inverted:
+ * +fail clears qo.nofail, +hexdump-query clears no_hexdump_query. Options that touch a second field or a
+ * port/EDNS state (+multiline, +all, +dnssec, +tls, +ttlunits, ...) stay explicit in parse_query_arg_token. */
+typedef struct {
+    const char *name;   /* without the leading '+' */
+    size_t offset;      /* of the bool in query_spec_t */
+    bool inverted;
+} plus_bool_opt_t;
+
+static const plus_bool_opt_t PLUS_BOOL_OPTS[] = {
+    {"ignore", offsetof(query_spec_t, qo.ignore_tc), false},
+    {"fail", offsetof(query_spec_t, qo.nofail), true},
+    {"ldnsz", offsetof(query_spec_t, use_ldnsz), false},
+    {"answer", offsetof(query_spec_t, dopt.show_answer), false},
+    {"authority", offsetof(query_spec_t, dopt.show_authority), false},
+    {"additional", offsetof(query_spec_t, dopt.show_additional), false},
+    {"question", offsetof(query_spec_t, dopt.show_question), false},
+    {"comments", offsetof(query_spec_t, dopt.show_comments), false},
+    {"stats", offsetof(query_spec_t, dopt.show_stats), false},
+    {"identify", offsetof(query_spec_t, dopt.identify), false},
+    {"expandaaaa", offsetof(query_spec_t, dopt.expandaaaa), false},
+    {"nssearch", offsetof(query_spec_t, do_nssearch), false},
+    {"class", offsetof(query_spec_t, dopt.show_class), false},
+    {"crypto", offsetof(query_spec_t, dopt.show_crypto), false},
+    {"besteffort", offsetof(query_spec_t, dopt.besteffort), false},
+    {"showbadcookie", offsetof(query_spec_t, dopt.show_badcookie_msg), false},
+    {"ednsnegotiation", offsetof(query_spec_t, qo.edns_negotiation), false},
+    {"showbadvers", offsetof(query_spec_t, dopt.show_badvers_msg), false},
+    {"qr", offsetof(query_spec_t, dopt.show_query_message), false},
+    {"onesoa", offsetof(query_spec_t, dopt.onesoa), false},
+    {"unknownformat", offsetof(query_spec_t, dopt.force_unknown_format), false},
+    {"idnin", offsetof(query_spec_t, qo.idnin), false},
+    {"idnout", offsetof(query_spec_t, dopt.idnout), false},
+    {"raflag", offsetof(query_spec_t, qo.ra_flag), false},
+    {"keepopen", offsetof(query_spec_t, qo.keep_tcp_open), false},
+    {"hexdump-query", offsetof(query_spec_t, no_hexdump_query), true},
+    {"hexdump-response", offsetof(query_spec_t, no_hexdump_response), true},
+};
+
+/* Apply arg ("+X" or "+noX", already canonical) when it is in PLUS_BOOL_OPTS; false when it is not. */
+static bool apply_plus_bool_opt(const char *arg, query_spec_t *spec) {
+    if (arg[0] != '+') return false;
+    for (size_t k = 0; k < sizeof(PLUS_BOOL_OPTS) / sizeof(PLUS_BOOL_OPTS[0]); k++) {
+        const plus_bool_opt_t *o = &PLUS_BOOL_OPTS[k];
+        bool on;
+        if (strcmp(arg + 1, o->name) == 0) on = true;
+        else if (strncmp(arg + 1, "no", 2) == 0 && strcmp(arg + 3, o->name) == 0) on = false;
+        else continue;
+        *(bool *)((char *)spec + o->offset) = (on != o->inverted);
+        return true;
+    }
+    return false;
+}
+
 KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_spec_t *spec) {
     const char *arg = argv[i];
 
@@ -5016,6 +5071,7 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
     }
 
     if (arg[0] == '-' || arg[0] == '+') {
+        if (apply_plus_bool_opt(arg, spec)) return 1;
         if (strcmp(arg, "+tcp") == 0 || strcmp(arg, "--tcp") == 0 || strcmp(arg, "+vc") == 0) {
             spec->use_tcp = true; spec->qo.use_tcp = true;
             spec->force_udp = false;
@@ -5025,18 +5081,6 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
         } else if (strcmp(arg, "+udp") == 0) {
             spec->force_udp = true;
             spec->use_tcp = false; spec->qo.use_tcp = false;
-        } else if (strcmp(arg, "+ignore") == 0) {
-            spec->qo.ignore_tc = true;
-        } else if (strcmp(arg, "+noignore") == 0) {
-            spec->qo.ignore_tc = false;
-        } else if (strcmp(arg, "+fail") == 0) {
-            spec->qo.nofail = false;
-        } else if (strcmp(arg, "+nofail") == 0) {
-            spec->qo.nofail = true;
-        } else if (strcmp(arg, "+ldnsz") == 0) {
-            spec->use_ldnsz = true;
-        } else if (strcmp(arg, "+noldnsz") == 0) {
-            spec->use_ldnsz = false;
         } else if (strcmp(arg, "+allcompare") == 0) {
             g_want_allcompare = true;
         } else if (strcmp(arg, "+noall") == 0) {
@@ -5050,44 +5094,12 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
                 spec->dopt.show_additional = spec->dopt.show_comments = spec->dopt.show_stats =
                 spec->dopt.show_cmd = true;
             spec->no_hexdump_query = spec->no_hexdump_response = false;
-        } else if (strcmp(arg, "+answer") == 0) {
-            spec->dopt.show_answer = true;
-        } else if (strcmp(arg, "+noanswer") == 0) {
-            spec->dopt.show_answer = false;
-        } else if (strcmp(arg, "+authority") == 0) {
-            spec->dopt.show_authority = true;
-        } else if (strcmp(arg, "+noauthority") == 0) {
-            spec->dopt.show_authority = false;
-        } else if (strcmp(arg, "+additional") == 0) {
-            spec->dopt.show_additional = true;
-        } else if (strcmp(arg, "+noadditional") == 0) {
-            spec->dopt.show_additional = false;
-        } else if (strcmp(arg, "+question") == 0) {
-            spec->dopt.show_question = true;
-        } else if (strcmp(arg, "+noquestion") == 0) {
-            spec->dopt.show_question = false;
-        } else if (strcmp(arg, "+comments") == 0) {
-            spec->dopt.show_comments = true;
-        } else if (strcmp(arg, "+nocomments") == 0) {
-            spec->dopt.show_comments = false;
-        } else if (strcmp(arg, "+stats") == 0) {
-            spec->dopt.show_stats = true;
-        } else if (strcmp(arg, "+nostats") == 0) {
-            spec->dopt.show_stats = false;
-        } else if (strcmp(arg, "+identify") == 0) {
-            spec->dopt.identify = true;
-        } else if (strcmp(arg, "+noidentify") == 0) {
-            spec->dopt.identify = false;
         } else if (strcmp(arg, "+multiline") == 0 || strcmp(arg, "+multi") == 0) {
             spec->dopt.multiline = true;
             if (spec->dopt.split_width == 56) spec->dopt.split_width = 44;
         } else if (strcmp(arg, "+nomultiline") == 0 || strcmp(arg, "+nomulti") == 0) {
             spec->dopt.multiline = false;
             if (spec->dopt.split_width == 44) spec->dopt.split_width = 56;
-        } else if (strcmp(arg, "+expandaaaa") == 0) {
-            spec->dopt.expandaaaa = true;
-        } else if (strcmp(arg, "+noexpandaaaa") == 0) {
-            spec->dopt.expandaaaa = false;
         } else if (strcmp(arg, "+yaml") == 0) {
             spec->dopt.yaml = true;
         } else if (strcmp(arg, "+noyaml") == 0) {
@@ -5140,10 +5152,6 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
                 return -1;
             }
             spec->trace2.max_queries = (int)v;
-        } else if (strcmp(arg, "+nssearch") == 0) {
-            spec->do_nssearch = true;
-        } else if (strcmp(arg, "+nonssearch") == 0) {
-            spec->do_nssearch = false;
         } else if (strcmp(arg, "+glue") == 0 || strcmp(arg, "+glue=all") == 0) {
             spec->qo.use_glue = true;
             spec->qo.glue_indomain = false;
@@ -5171,18 +5179,6 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
             spec->qo.use_glue = false;
         } else if (strncmp(arg, "+ndots=", 7) == 0) {
             spec->qo.ndots = atoi(arg + 7);
-        } else if (strcmp(arg, "+class") == 0) {
-            spec->dopt.show_class = true;
-        } else if (strcmp(arg, "+noclass") == 0) {
-            spec->dopt.show_class = false;
-        } else if (strcmp(arg, "+crypto") == 0) {
-            spec->dopt.show_crypto = true;
-        } else if (strcmp(arg, "+nocrypto") == 0) {
-            spec->dopt.show_crypto = false;
-        } else if (strcmp(arg, "+besteffort") == 0) {
-            spec->dopt.besteffort = true;
-        } else if (strcmp(arg, "+nobesteffort") == 0) {
-            spec->dopt.besteffort = false;
         } else if (strcmp(arg, "+badcookie") == 0) {
             spec->qo.want_opt = true;
             spec->qo.want_cookie = true;
@@ -5194,30 +5190,10 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
             }
         } else if (strcmp(arg, "+nobadcookie") == 0) {
             spec->qo.retry_on_badcookie = false;
-        } else if (strcmp(arg, "+showbadcookie") == 0) {
-            spec->dopt.show_badcookie_msg = true;
-        } else if (strcmp(arg, "+noshowbadcookie") == 0) {
-            spec->dopt.show_badcookie_msg = false;
-        } else if (strcmp(arg, "+ednsnegotiation") == 0) {
-            spec->qo.edns_negotiation = true;
-        } else if (strcmp(arg, "+noednsnegotiation") == 0) {
-            spec->qo.edns_negotiation = false;
-        } else if (strcmp(arg, "+showbadvers") == 0) {
-            spec->dopt.show_badvers_msg = true;
-        } else if (strcmp(arg, "+noshowbadvers") == 0) {
-            spec->dopt.show_badvers_msg = false;
-        } else if (strcmp(arg, "+qr") == 0) {
-            spec->dopt.show_query_message = true;
-        } else if (strcmp(arg, "+noqr") == 0) {
-            spec->dopt.show_query_message = false;
         } else if (strcmp(arg, "+rrcomments") == 0) {
             spec->dopt.rrcomments = true; spec->dopt.rrcomments_set = true;
         } else if (strcmp(arg, "+norrcomments") == 0) {
             spec->dopt.rrcomments = false; spec->dopt.rrcomments_set = true;
-        } else if (strcmp(arg, "+onesoa") == 0) {
-            spec->dopt.onesoa = true;
-        } else if (strcmp(arg, "+noonesoa") == 0) {
-            spec->dopt.onesoa = false;
         } else if (strncmp(arg, "+split=", 7) == 0) {
             int w = atoi(arg + 7);
             if (w < 0) w = 0;
@@ -5226,10 +5202,6 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
             /* dig 9.20: +split without a value is a no-op (keeps current width and multiline default 44) */
         } else if (strcmp(arg, "+nosplit") == 0) {
             spec->dopt.split_width = 0;
-        } else if (strcmp(arg, "+unknownformat") == 0) {
-            spec->dopt.force_unknown_format = true;
-        } else if (strcmp(arg, "+nounknownformat") == 0) {
-            spec->dopt.force_unknown_format = false;
         } else if (strcmp(arg, "+ttlunits") == 0) {
             spec->dopt.ttlunits = true; spec->dopt.ttlid = true; spec->dopt.explicit_ttlid = true;
         } else if (strcmp(arg, "+nottlunits") == 0) {
@@ -5256,14 +5228,6 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
         } else if (strcmp(arg, "+noidn") == 0) {
             spec->qo.idnin = false;
             spec->dopt.idnout = false;
-        } else if (strcmp(arg, "+idnin") == 0) {
-            spec->qo.idnin = true;
-        } else if (strcmp(arg, "+noidnin") == 0) {
-            spec->qo.idnin = false;
-        } else if (strcmp(arg, "+idnout") == 0) {
-            spec->dopt.idnout = true;
-        } else if (strcmp(arg, "+noidnout") == 0) {
-            spec->dopt.idnout = false;
         } else if (strcmp(arg, "--version") == 0 || strcmp(arg, "-v") == 0) {
             printf("KariDNS dag v%s\n", KARIDNS_VERSION);
             exit(0);
@@ -5271,10 +5235,6 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
             spec->norecurse = true; spec->qo.rd_flag = false; spec->qo.rd_explicit = true;
         } else if (strcmp(arg, "+rec") == 0 || strcmp(arg, "+recurse") == 0 || strcmp(arg, "+rdflag") == 0) {
             spec->norecurse = false; spec->qo.rd_flag = true; spec->qo.rd_explicit = true;
-        } else if (strcmp(arg, "+raflag") == 0) {
-            spec->qo.ra_flag = true;
-        } else if (strcmp(arg, "+noraflag") == 0) {
-            spec->qo.ra_flag = false;
         } else if (strcmp(arg, "+aaonly") == 0 || strcmp(arg, "+aaflag") == 0) {
             spec->aaflag = true; spec->qo.aa_flag = true;
         } else if (strcmp(arg, "+noaaonly") == 0 || strcmp(arg, "+noaaflag") == 0) {
@@ -5303,10 +5263,6 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
             spec->qo.want_opt = true; spec->qo.send_keepalive = true;
         } else if (strcmp(arg, "+nokeepalive") == 0) {
             spec->qo.send_keepalive = false;
-        } else if (strcmp(arg, "+keepopen") == 0) {
-            spec->qo.keep_tcp_open = true;
-        } else if (strcmp(arg, "+nokeepopen") == 0) {
-            spec->qo.keep_tcp_open = false;
         } else if (strncmp(arg, "+fuzztime=", 10) == 0) {
             spec->qo.fuzztime = strtoll(arg + 10, NULL, 10);
         } else if (strcmp(arg, "+fuzztime") == 0) {
@@ -5414,14 +5370,6 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
             spec->no_hexdump_response = true;
         } else if (strcmp(arg, "+hexdump") == 0) {
             spec->no_hexdump_query = false;
-            spec->no_hexdump_response = false;
-        } else if (strcmp(arg, "+nohexdump-query") == 0) {
-            spec->no_hexdump_query = true;
-        } else if (strcmp(arg, "+hexdump-query") == 0) {
-            spec->no_hexdump_query = false;
-        } else if (strcmp(arg, "+nohexdump-response") == 0) {
-            spec->no_hexdump_response = true;
-        } else if (strcmp(arg, "+hexdump-response") == 0) {
             spec->no_hexdump_response = false;
         } else if (strcmp(arg, "+edns") == 0) {
             spec->qo.want_opt = true;
