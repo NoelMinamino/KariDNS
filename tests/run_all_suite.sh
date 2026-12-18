@@ -1465,9 +1465,19 @@ if [ "${ASAN_UNITS}" -eq 0 ]; then
     fi
 fi
 
-# build_helper NAME COMMAND: a helper that tests use but only a few Makefile targets build (the DB tests SKIP their parts without it).  A helper that is not built
-# because the environment lacks something is not a case for this function (the loader is asked for the drivers the host has, below); a build that fails is an
-# error, and the run stops before any test, like a failed `make all`: the tests would SKIP the parts that need the helper and the run would pass.
+SUMMARY_FILE="${LOG_DIR}/summary.tsv"
+# The times of the previous run order this one (longest first, see below).  Clear SUMMARY_FILE before helper builds so an early exit never leaves a stale summary behind.
+PREV_SUMMARY="${SUITE_TMP}/prev_summary.tsv"
+if [ -f "${SUMMARY_FILE}" ]; then
+    cp "${SUMMARY_FILE}" "${PREV_SUMMARY}" 2>/dev/null || : > "${PREV_SUMMARY}"
+else
+    : > "${PREV_SUMMARY}"
+fi
+rm -f "${SUMMARY_FILE}"
+
+# build_helper NAME COMMAND: a helper that server/DB shell tests use but only a few Makefile targets build (DB tests SKIP their parts without it).
+# Built only when the plan selects at least one non-dag shell test, so unit-only or dag-only runs do not require FreeBSD/DB helpers; when needed, a build
+# failure is an error and stops the run before any test, like a failed `make all`.
 build_helper() {
     _bh_log="${LOG_DIR}/build_$1.log"
     if as_user "$2" > "${_bh_log}" 2>&1; then
@@ -1479,39 +1489,32 @@ build_helper() {
     exit 1
 }
 
-# Test helpers that several DB tests use but only run_db_dump_test.sh builds: built
-# here, before any test starts, or the tests running next to it SKIP their DB parts
-# (as the user who ran sudo, like run_db_dump_test.sh)
-for _h in zone2sql zone2kdb; do
-    [ -x "tests/db/${_h}" ] && continue
-    build_helper "${_h}" "make ${_h}"
-done
-# karidns-dbloader with the drivers CI builds: sqlite3 and, when libpq is installed (pkg-config or pg_config, as the Makefile looks), postgresql.  A plain
-# make builds sqlite3 only and every PostgreSQL test SKIPped without a word.  KARIDNS_DB_DRIVERS overrides (a loader with exactly those drivers is wanted).
-if [ -n "${KARIDNS_DB_DRIVERS:-}" ]; then _dbd="${KARIDNS_DB_DRIVERS}"
-elif { pkg-config --exists libpq || pg_config --version; } >/dev/null 2>&1; then _dbd="sqlite3 postgresql"
-else _dbd="sqlite3"; fi
-_dbh=$(./karidns-dbloader --drivers 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
-[ "${_dbh}" = "${_dbd}" ] || build_helper karidns-dbloader "make karidns-dbloader DB_DRIVERS='${_dbd}'"
-# karidns-zone (0.6.0): the command line of the ZoneImporter / ZoneExporter, with the drivers of the loader (its --version lists them)
-_zd=$(./karidns-zone --version 2>/dev/null | sed -n 's/.*(drivers: \(.*\))/\1/p' | tr -d ',')
-[ "${_zd}" = "${_dbd}" ] || build_helper karidns-zone "make karidns-zone DB_DRIVERS='${_dbd}'"
-# the stand-in for the Backend on both loader streams (run_db_fetch_test.sh); it SKIPs without it
-[ -x ./fetch_backend ] || build_helper fetch_backend "make fetch_backend"
-# the hostile loader (run_db_hostile_loader_test.sh, run_db_loader_lifecycle_test.sh part 2): a loader that sends bad zone images, made with the zone parser
-[ -x ./fake_dbloader ] || build_helper fake_dbloader "make fake_dbloader"
-# karidns with the test-only karictl evict (run_db_park_test.sh, run_xfr_dispatch_fault_test.sh): ./karidns has it in the instrumented build of `make coverage`, else ./karidns-evict
-grep -q 'no such zone in memory' ./karidns 2>/dev/null || [ -x ./karidns-evict ] || build_helper karidns-evict "make karidns-evict"
-
-SUMMARY_FILE="${LOG_DIR}/summary.tsv"
-# The times of the previous run order this one (longest first, see below)
-PREV_SUMMARY="${SUITE_TMP}/prev_summary.tsv"
-if [ -f "${SUMMARY_FILE}" ]; then
-    cp "${SUMMARY_FILE}" "${PREV_SUMMARY}" 2>/dev/null || : > "${PREV_SUMMARY}"
-else
-    : > "${PREV_SUMMARY}"
+if awk -F'|' '$3 == "sh" && $2 != "dag" { found=1; exit } END { exit !found }' "${PLAN_FILE}"; then
+    # Test helpers that several DB tests use but only run_db_dump_test.sh builds: built
+    # here, before any test starts, or the tests running next to it SKIP their DB parts
+    # (as the user who ran sudo, like run_db_dump_test.sh)
+    for _h in zone2sql zone2kdb; do
+        [ -x "tests/db/${_h}" ] && continue
+        build_helper "${_h}" "make ${_h}"
+    done
+    # karidns-dbloader with the drivers CI builds: sqlite3 and, when libpq is installed (pkg-config or pg_config, as the Makefile looks), postgresql.  A plain
+    # make builds sqlite3 only and every PostgreSQL test SKIPped without a word.  KARIDNS_DB_DRIVERS overrides (a loader with exactly those drivers is wanted).
+    if [ -n "${KARIDNS_DB_DRIVERS:-}" ]; then _dbd="${KARIDNS_DB_DRIVERS}"
+    elif { pkg-config --exists libpq || pg_config --version; } >/dev/null 2>&1; then _dbd="sqlite3 postgresql"
+    else _dbd="sqlite3"; fi
+    _dbh=$(./karidns-dbloader --drivers 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    [ "${_dbh}" = "${_dbd}" ] || build_helper karidns-dbloader "make karidns-dbloader DB_DRIVERS='${_dbd}'"
+    # karidns-zone (0.6.0): the command line of the ZoneImporter / ZoneExporter, with the drivers of the loader (its --version lists them)
+    _zd=$(./karidns-zone --version 2>/dev/null | sed -n 's/.*(drivers: \(.*\))/\1/p' | tr -d ',')
+    [ "${_zd}" = "${_dbd}" ] || build_helper karidns-zone "make karidns-zone DB_DRIVERS='${_dbd}'"
+    # the stand-in for the Backend on both loader streams (run_db_fetch_test.sh); it SKIPs without it
+    [ -x ./fetch_backend ] || build_helper fetch_backend "make fetch_backend"
+    # the hostile loader (run_db_hostile_loader_test.sh, run_db_loader_lifecycle_test.sh part 2): a loader that sends bad zone images, made with the zone parser
+    [ -x ./fake_dbloader ] || build_helper fake_dbloader "make fake_dbloader"
+    # karidns with the test-only karictl evict (run_db_park_test.sh, run_xfr_dispatch_fault_test.sh): ./karidns has it in the instrumented build of `make coverage`, else ./karidns-evict
+    grep -q 'no such zone in memory' ./karidns 2>/dev/null || [ -x ./karidns-evict ] || build_helper karidns-evict "make karidns-evict"
 fi
-rm -f "${SUMMARY_FILE}"
+
 touch "${SUMMARY_FILE}"
 SKIP_LINES_FILE="${LOG_DIR}/skip_lines.tsv"
 

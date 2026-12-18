@@ -7,8 +7,10 @@
 #      the unit test next to it still runs and passes
 #   2. a target that builds nothing and exits 0 (test_db_pgsql without libpq): still the environment's SKIP, and the suite passes
 #   3. a unit test of the plan that the old list of binaries did not name (the list is the registered bin tests now): built
-#   4. a helper of the DB tests (zone2sql) that does not build: the run stops before any test, with the build log, and a non-zero exit status
+#   4. a helper of the DB tests (zone2sql) that does not build: a non-dag shell run stops before any test with the build log (and clears stale summary.tsv),
+#      while a unit-only run does not build server/DB helpers
 #   5. --fail-on-skip and the plain run agree on 1 (the FAIL is not a SKIP that a flag turns into one)
+#   6. a registered script missing from the tree is FAIL (127), not SKIP
 # No server, no root, no network.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -48,9 +50,10 @@ MK
 }
 
 # run NAME ARGS...: the suite in the scratch tree -> $SB/NAME.out, $SB/NAME.rc
+# Clear SUDO_USER and KARI_SUITE_STATUS so a nested run under sudo or `make coverage-run` never drops into su(1) on root-0700 $SB or overwrites the outer status file.
 run() {
     _n=$1; shift
-    ( cd "$SB/t" && NO_COLOR=1 KARIDNS_DB_DRIVERS=sqlite3 sh tests/run_all_suite.sh -j 1 "$@" ) > "$SB/$_n.out" 2>&1
+    ( cd "$SB/t" && SUDO_USER= KARI_SUITE_STATUS= NO_COLOR=1 KARIDNS_DB_DRIVERS=sqlite3 sh tests/run_all_suite.sh -j 1 "$@" ) > "$SB/$_n.out" 2>&1
     echo $? > "$SB/$_n.rc"
 }
 rc() { cat "$SB/$1.rc"; }
@@ -81,18 +84,32 @@ run three -t test_dnsqps
 
 echo "=== 4. a helper that does not build ==="
 mktree
+stub "$SB/t/tests/run_db_dump_test.sh"
+mkdir -p "$SB/t/tests/.test_logs"
+echo "PASS|stale|core|0|0|stale|" > "$SB/t/tests/.test_logs/summary.tsv"
 rm -f "$SB/t/tests/db/zone2sql"
-run four -t test_dns_diag
+run four -t run_db_dump_test
 [ "$(rc four)" -ne 0 ] && ok "the suite exits non-zero ($(rc four))" || bad "the suite passed with a helper that does not build"
 has four 'zone2sql_marker' && ok "the build error of the helper is shown" || bad "the build error of the helper is not shown"
-has four '\[ PASS \] test_dns_diag' && bad "a test ran although the helper failed" || ok "no test ran"
+has four '\[ PASS \] tests/run_db_dump_test.sh' && bad "a test ran although the helper failed" || ok "no test ran"
+[ ! -f "$SB/t/tests/.test_logs/summary.tsv" ] && ok "stale summary.tsv was cleared before helper build failure" || bad "stale summary.tsv remained after helper build failure"
+run four_unit -t test_dns_diag
+[ "$(rc four_unit)" -eq 0 ] && has four_unit '\[ PASS \] test_dns_diag' && ok "unit-only run skips server/DB helper builds" || bad "unit-only run failed on missing DB helper (rc $(rc four_unit))"
 
 echo "=== 5. --fail-on-skip does not change the verdict on a build failure ==="
 mktree
 run five --fail-on-skip -t test_dns_diag,test_cidr
 [ "$(rc five)" -ne 0 ] && has five '\[ FAIL \] test_cidr' && ok "FAIL with --fail-on-skip as well" || bad "--fail-on-skip: rc $(rc five)"
 
+echo "=== 6. a registered script missing from the tree is FAIL (127), not SKIP ==="
+mktree
+run six -t run_config_messages_test
+[ "$(rc six)" -ne 0 ] && ok "missing script exits non-zero ($(rc six))" || bad "missing script exited 0"
+has six '\[ FAIL \] tests/run_config_messages_test.sh' && ok "missing script is reported as FAIL" || bad "missing script is not reported as FAIL"
+has six 'registered but not found' && ok "missing script reason is shown" || bad "missing script reason is missing"
+grep -q '^FAIL|tests/run_config_messages_test.sh|core|[0-9]*|127|' "$SB/t/tests/.test_logs/summary.tsv" && ok "summary.tsv: FAIL with exit 127" || bad "summary.tsv missing FAIL 127 for missing script"
+
 if [ "$FAILS" -eq 0 ]; then echo "=== suite build failure: all passed ==="; exit 0; fi
 echo "=== suite build failure: $FAILS failed ==="
-for n in one two three four five; do [ -f "$SB/$n.out" ] && { echo "--- $n (rc $(rc $n)) ---"; tail -n 30 "$SB/$n.out"; }; done
+for n in one two three four four_unit five six; do [ -f "$SB/$n.out" ] && { echo "--- $n (rc $(rc $n)) ---"; tail -n 30 "$SB/$n.out"; }; done
 exit 1
