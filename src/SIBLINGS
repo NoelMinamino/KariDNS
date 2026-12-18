@@ -158,6 +158,7 @@ note: Capsicum, the Backend acquires no new I/O: every cap_rights_limit / cap_en
 src/server/core/dns_priv_sandbox.c
 src/server/core/dns_priv_sandbox.h
 src/server/core/dns_server_core.c
+src/server/core/dns_control.c
 src/server/core/dns_plugin_sup.c
 src/server/core/dns_dnstap.c
 src/server/core/dns_log.c

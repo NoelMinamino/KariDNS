@@ -44,6 +44,7 @@
 #include <unistd.h>
 #include <sys/un.h>
 #include <sys/uio.h>
+#include <sys/utsname.h>
 
 #if defined(__APPLE__)
 /* macOS has no recvmmsg/sendmmsg and no struct mmsghdr. The server itself is
@@ -71,6 +72,7 @@ extern char g_startup_cwd[PATH_MAX];
 #define MAX_EVENTS 1024
 #define BUFFER_SIZE 4096
 #define MAX_BIND_ADDRS 64
+#define MAX_FRONTEND_ROUTERS KARIDNS_ROUTER_THREADS_MAX
 
 /* kevent idents / udata values of the control thread and the workers (the files that set and read them share the numbers) */
 #define CTL_NOTIFY_EVENT 2                  /* control thread, EVFILT_USER: a zone wants a NOTIFY round (notify_request_send()) */
@@ -1932,11 +1934,11 @@ uint32_t get_effective_query_log_max_qps(const server_config_t *cfg);
 void log_write_rotated(log_channel_t *ch, const char *log_buf, int len, struct tm *tm_info);
 void fill_observatory_snapshot(const zone_db_entry_t *e, server_config_t *cfg, zone_observatory_snapshot_t *out);
 
-/* ---- 0.6.1: karictl stats and threshold alerts (dns_server_core.c, control thread) ---- */
+/* ---- 0.6.1: karictl stats and threshold alerts (dns_control.c, control thread) ---- */
 /* Sums the counters of every zone of the snapshot (a shared zone once) and adds the counters that belong to no zone. */
 void stats_collect_totals(zone_db_snapshot_t *snap, karidns_stats_total_t *t);
 /* One page of zones from the cursor (NULL = the start) that match the glob `pattern` (NULL = all), in directory order (see obspage_select() in
- * dns_server_core.c): at most `limit` entries of `snap` (valid while snap is held) in *out (free() it), their number in *n, and in cursor_out the
+ * dns_control.c): at most `limit` entries of `snap` (valid while snap is held) in *out (free() it), their number in *n, and in cursor_out the
  * cursor of the next page ("" = the end).  Cost O(page + OBSPAGE_SCAN_MAX at the most).  OBSPAGE_STALE: the cursor does not fit the directories now. */
 enum { OBSPAGE_OOM = -1, OBSPAGE_STALE = -2 };
 int obspage_select(zone_db_snapshot_t *snap, const char *pattern, const char *cursor, size_t limit, const zone_db_entry_t ***out, size_t *n,
@@ -2027,7 +2029,7 @@ void *control_thread_func(void *arg);
  * reloads leave room for other commands; a compiled bound as CTRL_PARK_MAX is).  A connection beyond it is closed at once, so the control socket can
  * take no more of the process's descriptors (RLIMIT_NOFILE, shared with the TCP clients, the broker and the loader) than this */
 #define CTRL_CLIENTS_MAX 64
-void control_listen_pause(int kq, int err);   /* (dns_server_core.c; the control thread only) */
+void control_listen_pause(int kq, int err);   /* (dns_control.c; the control thread only) */
 void *response_logger_thread_func(void *arg);
 void *query_logger_thread_func(void *arg);
 bool init_async_io_pool(void);
@@ -2245,14 +2247,34 @@ enum { SOCKBUF_IPC = 0, SOCKBUF_UDP = 1 };   /* sockbuf_note(): the queues betwe
 /* dns_server_core.c log_rl_ok(): a log line about what comes at the rate of the packets, at most one a second per thread */
 typedef struct { time_t last; unsigned long held; } log_rl_t;
 
-#ifdef KARIDNS_UNIT_TEST
+/* 0.8 R4-B: what dns_server_core.c and dns_control.c (the control thread, moved out of the core) both use.  The globals were file-local
+ * (g_cli_port_override, g_manager_pid, g_host_status_info) or declared for the unit tests only; udp_buf_name() and tcp_buf_name() were static. */
 extern const char *g_config_path;
+extern int g_cli_port_override;
+extern pid_t g_manager_pid;   /* the manager that forked the Backend: only a SIGHUP it forwards reloads (P5) */
+extern _Atomic bool g_control_signals_ready;
+extern bool g_auxlog_ready;
 extern int g_broker_sock;
-extern pid_t g_broker_pid;
-bool start_connect_broker(void);
 extern int g_num_workers;
 extern int g_num_frontend_routers;
 extern int g_ipc_fds[KARIDNS_ROUTER_THREADS_MAX][KARIDNS_WORKER_THREADS_MAX][2];
+extern size_t g_ipc_pack_max;
+bool log_rl_ok(log_rl_t *rl, unsigned long n, unsigned long *held);
+typedef struct {
+  struct utsname un;
+  int ncpus;
+} host_status_info_t;
+extern host_status_info_t g_host_status_info;   /* D-12: what karictl status returns about the host (taken before the sandbox) */
+const char *udp_buf_name(const server_config_t *cfg, bool send);
+const char *tcp_buf_name(const server_config_t *cfg, bool send);
+#ifdef KARIDNS_TEST_EVICT
+extern _Atomic uint32_t g_test_xfr_delay_ms;   /* TEST ONLY: set by karictl xfr-delay (the control thread), read by the TCP zone transfer dispatch */
+extern _Atomic int g_test_xfr_fail;            /* TEST ONLY: set by karictl xfr-fail */
+#endif
+
+#ifdef KARIDNS_UNIT_TEST
+extern pid_t g_broker_pid;
+bool start_connect_broker(void);
 extern pid_t g_supervisor_pid;
 extern int g_pid_fd;
 extern char g_pid_file_path[1024];
@@ -2306,7 +2328,6 @@ int ipc_send_spill(int (*fds)[2], int nw, int *rr, struct mmsghdr *msgs, int n);
 int ipc_reply_flush(int fd, struct iovec *iov, int n);
 extern long g_ipc_reply_budget_us;
 extern ssize_t (*g_ipc_sendmsg_fn)(int, const struct msghdr *, int);
-extern size_t g_ipc_pack_max;
 extern bool g_reply_admit;
 extern _Atomic uint32_t g_test_now_ms;   /* (admit_now_ms() returns it while it is not 0) */
 extern _Atomic int g_test_async_tcp_res_fail_at, g_test_async_tcp_res_allocs, g_test_async_tcp_res_live;   /* (async_tcp_res_alloc(): fail buffer number N / count them) */
@@ -2332,7 +2353,6 @@ bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, int f, int i
 extern int g_worker_rx_turn;
 void worker_ipc_rx(udp_pass_t *pass, int active_fd);
 int worker_admit_resume(udp_pass_t *pass, int be_reply_fd);
-bool log_rl_ok(log_rl_t *rl, unsigned long n, unsigned long *held);
 size_t auxlog_rec_cap(void);
 int router_send_clients(int fd, struct mmsghdr *msgs, int n, bool *stuck);
 extern long g_router_tx_budget_us;
@@ -2366,6 +2386,9 @@ extern _Atomic uint64_t g_resp_log_head;
 #ifdef KARIDNS_UNIT_TEST
 /* true: the logger threads and the control thread return (the unit tests stop them with it instead of pthread_cancel(), which TSan does not support) */
 extern _Atomic bool g_test_threads_stop;
+#define TEST_THREADS_STOPPING() atomic_load_explicit(&g_test_threads_stop, memory_order_acquire)
+#else
+#define TEST_THREADS_STOPPING() false
 #endif
 
 #endif /* DNS_SERVER_INTERNAL_H */
