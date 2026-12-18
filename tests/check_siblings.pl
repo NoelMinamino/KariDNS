@@ -1,5 +1,5 @@
 #!/usr/bin/perl
-# check_siblings.pl - reads src/SIBLINGS (the sibling map of CLAUDE.md Rule 4) and
+# check_siblings.pl - reads src/SIBLINGS (the sibling map: a fix in one member of a family must reach the others) and
 #   --check-paths        verifies that every listed path exists; exit 1 if one is stale (renamed or deleted without the map)
 #   --diff [BASE]        names the families that the change since BASE touches (default: origin/main, else main) and the other
 #                        members of each to look at; advisory: always exits 0

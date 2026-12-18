@@ -15,7 +15,9 @@ ok()  { echo "  [OK] $1"; }
 bad() { echo "  [FAIL] $1"; FAIL=1; }
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/layer_lint.XXXXXX") || exit 1
-trap 'rm -rf "$T"' EXIT INT TERM
+trap 'rm -rf "$T"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 LINT="perl $ROOT/tests/check_layer_includes.pl"
 SIB="perl $ROOT/tests/check_siblings.pl"
@@ -64,6 +66,36 @@ mk "$T/top";   echo 'int x;' > "$T/top/stray.c"
 expect_fail "a .c in the top directory" "$T/top" 'stray.c: a .c / .h file in the top directory'
 mk "$T/dir";   mkdir "$T/dir/src/other"; echo 'int y;' > "$T/dir/src/other/dns_g.c"
 expect_fail "a file outside the layer directories" "$T/dir" 'src/other/dns_g.c: not in a known layer'
+
+mk "$T/anglenos"; echo '#include"dns_b.h"' >> "$T/anglenos/src/lib/dns_a.h"
+expect_fail "an include without a space after #include" "$T/anglenos" 'src/lib/dns_a.h:2: includes dns_b.h'
+mk "$T/angle"; echo '#include <dns_b.h>' >> "$T/angle/src/lib/dns_a.h"
+expect_fail "an include in angle brackets" "$T/angle" 'src/lib/dns_a.h:2: includes dns_b.h'
+mk "$T/toolh"; printf '#include "shared_x.h"\n' >> "$T/toolh/tools/dag_x.c"; printf '#include "dns_b.h"\n' > "$T/toolh/tools/shared_x.h"
+expect_fail "dag -> tools/ header -> config header (the ceiling is transitive)" "$T/toolh" 'tools/shared_x.h:1: includes dns_b.h'
+mk "$T/toolh2"; echo '#include "dag_t.h"' >> "$T/toolh2/src/lib/dns_a.h"; echo '/* tool */' > "$T/toolh2/tools/dag_t.h"
+expect_fail "src/ including a tools/ header" "$T/toolh2" 'src/lib/dns_a.h:2: includes dag_t.h'
+mk "$T/toolh3"; printf '#include "shared_y.h"\n' >> "$T/toolh3/tools/karicheck.c"; printf '#include "dns_d.h"\n' > "$T/toolh3/tools/shared_y.h"
+OUT=$($LINT --root "$T/toolh3" 2>&1) && ok "a tools/ header under the ceiling of its includer is quiet" || bad "a tools/ header under its ceiling was refused: $OUT"
+
+# only the tracked files count where git is there: an untracked scratch file passes, the same file added fails
+if command -v git >/dev/null 2>&1; then
+    mk "$T/git_untracked"
+    G="git -C $T/git_untracked"
+    if $G init -q . >/dev/null 2>&1; then
+        $G add -A >/dev/null 2>&1
+        echo 'int x;' > "$T/git_untracked/scratch.c"
+        OUT=$($LINT --root "$T/git_untracked" 2>&1) && ok "an untracked scratch.c in the top directory is ignored" || bad "an untracked scratch.c failed the check: $OUT"
+        OUT=$($LINT --all-files --root "$T/git_untracked" 2>&1); RC=$?
+        [ $RC -eq 1 ] && ok "--all-files looks at the untracked file too" || bad "--all-files did not fail on scratch.c (rc=$RC): $OUT"
+        $G add scratch.c >/dev/null 2>&1
+        expect_fail "a tracked scratch.c in the top directory" "$T/git_untracked" 'scratch.c: a .c / .h file in the top directory'
+    else
+        echo "  [SKIP] git init failed: the untracked-file case is not run"
+    fi
+else
+    echo "  [SKIP] no git: the untracked-file case is not run"
+fi
 
 # a downward include and a tool inside its ceiling stay quiet (done by the clean tree: karicheck -> db, karidns_zone -> zoneio, dag -> lib)
 

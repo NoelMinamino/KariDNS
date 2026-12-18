@@ -1,4 +1,4 @@
-# src/SIBLINGS - the sibling map of CLAUDE.md Rule 4 (0.8 R3).
+# src/SIBLINGS - the sibling map (0.8 R3).
 #
 # A fix in one member of a family usually has to reach the others.  Directories cannot say that (a family crosses layers and
 # processes), so this file does.  Read by tests/check_siblings.pl:
@@ -38,7 +38,7 @@ tests/run_not_ready_answer_test.sh
 tests/run_update_secondary_refused_test.sh
 
 [edns-error-responses]
-note: CLAUDE.md Rule 3: an error response is cut after the question section before OPT is appended; QUERY, AXFR / IXFR and the core's error paths call the same builders (dns_edns_resp.c).
+note: RFC 6891 §7: an error response is cut after the question section before OPT is appended; QUERY, AXFR / IXFR and the core's error paths call the same builders (dns_edns_resp.c).
 src/server/query/dns_edns_resp.c
 src/server/query/dns_edns_resp.h
 src/server/query/dns_edns_ecs.c
@@ -120,7 +120,7 @@ tests/test_store_status.c
 tests/run_store_default_parent_test.sh
 
 [rcu-and-park]
-note: lock-free design (CLAUDE.md section 3): memory orders, epoch advance and grace periods, the parked-query life cycle; TSan and the arm64 ordering check cover the members together.
+note: lock-free design (RCU on C11 atomics, no mutex): memory orders, epoch advance and grace periods, the parked-query life cycle; TSan and the arm64 ordering check cover the members together.
 src/server/core/dns_epoch_rcu.c
 src/server/core/dns_epoch_rcu.h
 src/server/core/dns_snapshot_rcu.c
@@ -150,7 +150,7 @@ tests/check_diag_codes.pl
 tests/check_log_twins.pl
 
 [capsicum-sandbox]
-note: CLAUDE.md Rule 2: every cap_rights_limit / cap_enter site and every fd the Backend receives; grep src/server/ for cap_ when one of them changes.
+note: Capsicum, the Backend acquires no new I/O: every cap_rights_limit / cap_enter site and every fd the Backend receives; grep src/server/ for cap_ when one of them changes.
 src/server/core/dns_priv_sandbox.c
 src/server/core/dns_priv_sandbox.h
 src/server/core/dns_server_core.c
@@ -187,6 +187,7 @@ webadmin/ui/js/views/account.js
 webadmin/ui/js/views/adminprincipal.js
 webadmin/test/api_auth.test.js
 webadmin/test/it.mjs
+webadmin/test/e2e/gui.mjs
 tests/run_webadmin_gui_test.sh
 
 [signer-and-webadmin-db]
@@ -204,3 +205,19 @@ tests/run_signer_test.sh
 tests/run_signer_pg_test.sh
 tests/run_webadmin_test.sh
 tests/run_webadmin_pg_test.sh
+
+[time-and-sequence]
+note: unsigned timestamp subtraction (guard a stamp in the future, as ATT_FUTURE_TICKS and rate_level() do), the 24-bit frame sequence that wraps and skips 0, a clock that steps backwards, and kern.hz=100 (a 10 ms tick aliases): check every member when one changes.
+src/server/core/dns_park.c
+src/server/core/dns_park.h
+src/server/core/dns_ipc_frame.h
+src/server/core/dns_server_core.c
+tests/test_park.c
+tests/test_server_core.c
+
+[test-registration]
+note: a new test is listed in tests/TEST_MATRIX.md and tests/run_all_suite.sh, built from the Makefile (UT_* lists, the -asan variant, COV_BIN_OBJS for the coverage gate) and counted by tests/coverage_gate.pl.
+tests/TEST_MATRIX.md
+tests/run_all_suite.sh
+tests/coverage_gate.pl
+Makefile

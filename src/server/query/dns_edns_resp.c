@@ -46,7 +46,7 @@ int dns_build_error_response_qs(const dns_qsection_t *qs, const uint8_t *req, si
         qd_keep = 0;
         q_end = DNS_HEADER_SIZE;
     }
-    /* CLAUDE.md Rule 3: 質問の直後で切ってから OPT を付ける (要求の残りのバイトを残さない) */
+    /* RFC 6891 §7: 質問の直後で切ってから OPT を付ける (要求の残りのバイトを残さない) */
     memcpy(res + DNS_HEADER_SIZE, req + DNS_HEADER_SIZE, q_end - DNS_HEADER_SIZE);
     res[4] = (uint8_t)(qd_keep >> 8); res[5] = (uint8_t)(qd_keep & 0xFF);
     res[6] = 0; res[7] = 0;
@@ -63,7 +63,7 @@ int dns_build_error_response_qs(const dns_qsection_t *qs, const uint8_t *req, si
     return offset;
 }
 
-/* dns_wire.h: the EDNS checks of a request, shared by the query path and the AXFR / IXFR dispatch of the TCP worker */
+/* dns_edns_resp.h: the EDNS checks of a request, shared by the query path and the AXFR / IXFR dispatch of the TCP worker */
 edns_req_err_t edns_request_opt_check(const struct server_config_s *cfg, int parse_rc, edns_info_t *edns) {
     if (parse_rc < 0) return EDNS_REQ_OPT_UNUSABLE;
     if (edns->has_opt_overrun) return EDNS_REQ_OPT_OVERRUN;
