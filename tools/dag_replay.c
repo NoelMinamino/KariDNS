@@ -45,6 +45,7 @@
 #include <openssl/ssl.h>
 
 #include "dag_replay.h"
+#include "dag_plus_opts.h"
 #include "dag_pcap_l4.h"
 #include "dag_tcp_reassembly.h"
 
@@ -1600,10 +1601,22 @@ static size_t build_text_query(const char *qname, uint16_t qtype, bool dnssec_ok
     return off;
 }
 
+/* The options of --replay that take a value (their value may look like "+x"; dag_plus_opts.h leaves it alone). */
+static int replay_arg_consume(int argc, char **argv, int i) {
+    static const char *const with_value[] = {
+        "--replay", "--server1", "--server2", "--server1-transport", "--server2-transport", "--rate", "--rate-limit", "--workers",
+        "--concurrency", "--timeout-ms", "--stop-after", "--output-diff", "--output", "--output-format", "--transport", "--max-queries",
+    };
+    if (i + 1 >= argc) return 1;
+    for (size_t k = 0; k < sizeof(with_value) / sizeof(with_value[0]); k++)
+        if (strcmp(argv[i], with_value[k]) == 0) return 2;
+    return 1;
+}
+
 #ifndef _WIN32
 __attribute__((noinline))
 #endif
-int run_replay_mode(int argc, char **argv) {
+static int run_replay_mode_args(int argc, char **argv) {
     replay_options_t opts;
     memset(&opts, 0, sizeof(opts));
     opts.server1_port = 0;   /* 0 = transport default (53 / 853 / 443) */
@@ -2266,4 +2279,17 @@ int run_replay_mode(int argc, char **argv) {
 
     /* 比較モードで不一致があれば 1 (CI で失敗として扱えるように) */
     return (compared && mismatched > 0) ? 1 : 0;
+}
+
+/* --replay takes dig's spelling of the +options too (+do, +tls-ca=file; abbreviations and aliases, see dag_plus_opts.h). */
+int run_replay_mode(int argc, char **argv) {
+    char **av = malloc(((size_t)argc + 1) * sizeof(*av));
+    if (!av) return 1;
+    for (int i = 0; i < argc; i++) av[i] = argv[i];
+    av[argc] = NULL;
+    char *pool = dag_canon_plus_argv(argc, av, replay_arg_consume);
+    int rc = run_replay_mode_args(argc, av);
+    free(pool);
+    free(av);
+    return rc;
 }

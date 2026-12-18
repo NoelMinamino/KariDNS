@@ -23,6 +23,7 @@
 #include "dag_tsig_client.h"
 #include "dag_edns_client.h"
 #include "dag_transport.h"
+#include "dag_plus_opts.h"
 #include "karidns_tool_linkage.h"
 #ifdef _WIN32
 #include <shellapi.h>   /* CommandLineToArgvW: the arguments in UTF-8 (main) */
@@ -120,6 +121,7 @@ server_result_t *alloc_result_row(void) {
 static bool g_want_allcompare = false;
 char g_last_server_ip[INET6_ADDRSTRLEN + 1] = {0};
 zone_arena_t g_dag_arena;
+static char *g_dag_plus_pool;   /* the canonical +option strings of the command line (see dag_plus_opts.h); lives as long as argv */
 
 void reset_dag_arena(void) {
     zone_arena_destroy(&g_dag_arena);
@@ -3941,6 +3943,11 @@ KARIDNS_TOOL_FN void usage(const char *prog) {
         "  -h, --help                   Display this help message and exit\n"
         "  -v, --version                Display version information and exit\n"
         "\n"
+        "The +options follow dig 9.20: a keyword may be abbreviated (+shor = +short, +ti=5 = +timeout=5, +com = +comments,\n"
+        "+co = +coflag, +do = +dnssec), \"no\" may be in any case, and a value given to an option without one is ignored\n"
+        "(+short=1 = +short). Options only dag has (+glue, +hexdump, +udp, +trace2, ...) take their exact spelling.\n"
+        "  Example: dag example.com A @127.0.0.1 +noall +ans +shor\n"
+        "\n"
         "Transport & Protocol Options:\n"
         "  +[no]tcp                     Use TCP transport (+[no]vc)\n"
         "  +udp                         Force UDP transport (opposite of +tcp)\n"
@@ -3949,13 +3956,13 @@ KARIDNS_TOOL_FN void usage(const char *prog) {
         "  +tls-certfile=file           Load client TLS certificate chain from file\n"
         "  +tls-keyfile=file            Load client TLS private key from file\n"
         "  +tls-hostname=host           Explicitly specify expected TLS Server Name Indication (SNI)\n"
-        "  +[no]https[=endpoint]        Use DNS-over-HTTPS (DoH) mode [default endpoint: /dns-query, port: 443]\n"
+        "  +[no]https[=endpoint]        Use DNS-over-HTTPS (DoH) mode (+http) [default endpoint: /dns-query, port: 443]\n"
         "  +[no]https-get[=endpoint]    Use GET method instead of POST for DoH\n"
         "  +[no]https-post[=endpoint]   Use POST method for DoH\n"
-        "  +[no]http-plain[=endpoint]   Use plain HTTP DNS mode (+http) [default endpoint: /dns-query, port: 80]\n"
+        "  +[no]http-plain[=endpoint]   Use plain HTTP DNS mode, no TLS [default endpoint: /dns-query, port: 80]\n"
         "  +[no]http-plain-get[=ep]     Use GET method for plain HTTP (+http-get)\n"
         "  +[no]http-plain-post[=ep]    Use POST method for plain HTTP (+http-post)\n"
-        "  +[no]http[=endpoint]         Alias for +http-plain\n"
+        "  +[no]http[=endpoint]         Abbreviation of +https, as in dig 9.20 (plain HTTP is +http-plain)\n"
         "  +[no]http-get[=endpoint]     Alias for +http-plain-get\n"
         "  +[no]http-post[=endpoint]    Alias for +http-plain-post\n"
         "  +[no]proxy[=spec]            Inject PROXYv2 transport header ahead of any TLS handshake (e.g. +proxy=192.0.2.1#1234-192.0.2.2#53)\n"
@@ -4658,6 +4665,9 @@ KARIDNS_TOOL_FN int get_arg_consume_count(int argc, char **argv, int i) {
     return 1;
 }
 
+/* The number of arguments argv[i] takes (the option and its value); dag_batch.c and dag_replay.c use it to leave a value like "+x" of -q alone. */
+int dag_arg_consume_count(int argc, char **argv, int i) { return get_arg_consume_count(argc, argv, i); }
+
 void prescan_always_global_options(int argc, char **argv, query_spec_t *global_spec) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "+cmd") == 0) global_spec->dopt.show_cmd = true;
@@ -5212,6 +5222,8 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
             int w = atoi(arg + 7);
             if (w < 0) w = 0;
             spec->dopt.split_width = (w == 0) ? 0 : ((w + 3) / 4) * 4;
+        } else if (strcmp(arg, "+split") == 0) {
+            /* dig 9.20: +split without a value is a no-op (keeps current width and multiline default 44) */
         } else if (strcmp(arg, "+nosplit") == 0) {
             spec->dopt.split_width = 0;
         } else if (strcmp(arg, "+unknownformat") == 0) {
@@ -5281,6 +5293,8 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
             spec->qo.opcode_override = -1;
         } else if (strncmp(arg, "+qid=", 5) == 0) {
             spec->qo.qid_override = atoi(arg + 5);
+        } else if (strcmp(arg, "+noqid") == 0) {
+            spec->qo.qid_override = -1;
         } else if (strcmp(arg, "+header-only") == 0) {
             spec->qo.header_only = spec->dopt.query_header_only = true;
         } else if (strcmp(arg, "+noheader-only") == 0) {
@@ -5343,10 +5357,18 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
         } else if (strncmp(arg, "+tls-hostname=", 14) == 0) {
             if (spec->qo.tls_hostname) free(spec->qo.tls_hostname);
             spec->qo.tls_hostname = strdup(arg + 14);
-        } else if (strncmp(arg, "+https=", 7) == 0) {
+        } else if (strcmp(arg, "+notls-certfile") == 0) {
+            free(spec->qo.tls_certfile); spec->qo.tls_certfile = NULL;
+        } else if (strcmp(arg, "+notls-keyfile") == 0) {
+            free(spec->qo.tls_keyfile); spec->qo.tls_keyfile = NULL;
+        } else if (strcmp(arg, "+notls-hostname") == 0) {
+            free(spec->qo.tls_hostname); spec->qo.tls_hostname = NULL;
+        } else if (strncmp(arg, "+https=", 7) == 0 || strncmp(arg, "+http=", 6) == 0) {
+            /* +http is dig 9.20's abbreviation of +https (TLS); plain HTTP is +http-plain */
+            const char *val = (arg[5] == 's') ? (arg + 7) : (arg + 6);
             if (spec->qo.doh_path) free(spec->qo.doh_path);
-            spec->qo.use_doh = true; spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = true; spec->qo.doh_path = strdup(arg + 7); if (spec->port == 53) spec->port = 443;
-        } else if (strcmp(arg, "+https") == 0) {
+            spec->qo.use_doh = true; spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = true; spec->qo.doh_path = strdup(val); if (spec->port == 53) spec->port = 443;
+        } else if (strcmp(arg, "+https") == 0 || strcmp(arg, "+http") == 0) {
             if (spec->qo.doh_path) free(spec->qo.doh_path);
             spec->qo.use_doh = true; spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = true; spec->qo.doh_path = strdup("/dns-query"); if (spec->port == 53) spec->port = 443;
         } else if (strncmp(arg, "+https-get=", 11) == 0) {
@@ -5361,11 +5383,11 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
         } else if (strcmp(arg, "+https-post") == 0) {
             if (spec->qo.doh_path) free(spec->qo.doh_path);
             spec->qo.use_doh = true; spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = true; spec->qo.doh_path = strdup("/dns-query"); if (spec->port == 53) spec->port = 443;
-        } else if (strncmp(arg, "+http-plain=", 12) == 0 || strncmp(arg, "+http=", 6) == 0) {
-            const char *val = (strncmp(arg, "+http-plain=", 12) == 0) ? (arg + 12) : (arg + 6);
+        } else if (strncmp(arg, "+http-plain=", 12) == 0) {
+            const char *val = arg + 12;
             if (spec->qo.doh_path) free(spec->qo.doh_path);
             spec->qo.use_doh = true; spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = false; spec->qo.doh_path = strdup(val); if (spec->port == 53) spec->port = 80;
-        } else if (strcmp(arg, "+http-plain") == 0 || strcmp(arg, "+http") == 0) {
+        } else if (strcmp(arg, "+http-plain") == 0) {
             if (spec->qo.doh_path) free(spec->qo.doh_path);
             spec->qo.use_doh = true; spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = false; spec->qo.doh_path = strdup("/dns-query"); if (spec->port == 53) spec->port = 80;
         } else if (strncmp(arg, "+http-plain-get=", 16) == 0 || strncmp(arg, "+http-get=", 10) == 0) {
@@ -5382,7 +5404,9 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
         } else if (strcmp(arg, "+http-plain-post") == 0 || strcmp(arg, "+http-post") == 0) {
             if (spec->qo.doh_path) free(spec->qo.doh_path);
             spec->qo.use_doh = true; spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = false; spec->qo.doh_path = strdup("/dns-query"); if (spec->port == 53) spec->port = 80;
-        } else if (strcmp(arg, "+nohttps") == 0 || strcmp(arg, "+nohttp-plain") == 0 || strcmp(arg, "+nohttp") == 0) {
+        } else if (strcmp(arg, "+nohttps") == 0 || strcmp(arg, "+nohttp-plain") == 0 || strcmp(arg, "+nohttp") == 0 ||
+                   strcmp(arg, "+nohttps-get") == 0 || strcmp(arg, "+nohttps-post") == 0 ||
+                   strcmp(arg, "+nohttp-plain-get") == 0 || strcmp(arg, "+nohttp-plain-post") == 0) {
             spec->qo.use_doh = false;
             if (spec->port == 443 || spec->port == 80) spec->port = 53;
         } else if (strcmp(arg, "+nohexdump") == 0) {
@@ -5421,6 +5445,9 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
             if (*endptr == '\0' && bsz >= 0 && bsz <= 65535) {
                 spec->qo.want_opt = true; spec->qo.udp_payload_size = (uint16_t)bsz;
             }
+        } else if (strcmp(arg, "+bufsize") == 0) {
+            spec->qo.want_opt = true;
+            spec->qo.udp_payload_size = 1232;   /* dig 9.20: +bufsize without a value resets to default EDNS UDP size (1232) */
         } else if (strcmp(arg, "+adflag") == 0) {
             spec->adflag = true; spec->qo.ad_flag = true; spec->qo.ad_explicit = true;
         } else if (strcmp(arg, "+noadflag") == 0) {
@@ -6067,6 +6094,10 @@ int main(int argc, char **argv) {
             }
         }
     }
+
+    /* dig's spelling of the +options (abbreviations, aliases, +short=1): the parser and the prescan below read the full name */
+    free(g_dag_plus_pool);
+    g_dag_plus_pool = dag_canon_plus_argv(argc, argv, get_arg_consume_count);
 
     query_spec_t global_spec;
     init_query_spec(&global_spec);

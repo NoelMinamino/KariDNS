@@ -174,6 +174,19 @@ tests/run_dag_multiline_ds_single_line_test.sh
 tests/run_dag_yaml_edns_options_test.sh
 docs/dag.md
 
+[dag-plus-options]
+note: the +keyword spelling of dig 9.20 (abbreviations, aliases, case, =value) is canonicalized by tools/dag_plus_opts.c before the parser reads an argument: on the command line and in ~/.digrc (main), on a batch line (-f), and in the options of --replay; a new +option goes into the parser, the table (or the dag-only list) of dag_plus_opts.c, the help text, docs/dag.md, the fuzz harnesses and tests/run_dag_plus_abbrev_test.sh together (dnsqps keeps its own +option parser, tools/dnsqps_opts.c).
+tools/dag.c
+tools/dag_plus_opts.c
+tools/dag_batch.c
+tools/dag_replay.c
+tests/test_dag_format.c
+tests/fuzz/fuzz_dag_cli_args.c
+tests/fuzz/fuzz_dag_batch_file.c
+tests/run_dag_plus_abbrev_test.sh
+tests/dag_plus_abbrev_compare.pl
+docs/dag.md
+
 [webadmin-auth-and-lifecycle]
 note: login, reauth, TOTP verify / disable and the dispose() / unmount / logout / principal-change life cycle of every view and dialog.
 webadmin/lib/handlers/auth.js

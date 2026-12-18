@@ -59,11 +59,24 @@ dag [global-queryopt...] [query...]
 - A response that `dag` receives and then discards (a message shorter than the 12-octet header, a transaction ID, question or opcode mismatch, or a mismatching client COOKIE; RFC 5452 section 9.1) is dumped as well, right after its warning line: `;; Discarded response (N bytes, UDP from 192.0.2.1#53):` followed by the hex dump of the received octets (`TCP` over TCP). `dig` shows only the warning. The message is still discarded, so the exit code and the retry behaviour are the same as in `dig`. This dump follows the response dump: it is turned off by `+nohexdump`, `+nohexdump-response`, `+nocomments`, `+noall`, `+short` and `+yaml`.
 - Unlike `dig`, a truncated UDP response (`TC=1`) is printed like any other response before `;; Truncated, retrying in TCP mode.` and the TCP retry to the same server; both responses are recorded for the comparison summary and `+ldnsz` (see [Note on TC (Truncation) Retries](#response-equivalence-comparison-allcompare)). `+ignore` keeps the UDP response and does not retry.
 - Per-user defaults can be configured via `${HOME}/.digrc`. This file is read and its options applied before command-line arguments, unless the `-r` option is supplied.
+- The `+` options are spelled as in `dig` 9.20 (see [`+` option spelling](#-option-spelling)).
 - Up to 64 queries can be given on one command line (see [MULTIPLE QUERIES & BATCH PROCESSING](#multiple-queries--batch-processing)).
 
 ---
 
 ## OPTIONS
+
+### `+` option spelling
+
+Like `dig` 9.20, `dag` accepts a `+keyword` option in any unambiguous abbreviation that `dig` accepts, and its aliases: `+shor` is `+short`, `+ti=5` is `+timeout=5`, `+com` is `+comments`, `+stat` is `+stats`, `+co` is `+coflag`, `+ad` is `+adflag`, `+cd` is `+cdflag`, `+cl` is `+class`, `+ttl` is `+ttlid`, `+v` is `+vc`, `+do` is `+dnssec`, `+ret=2` and `+retries=2` are `+retry=2`, and `+http` is `+https`. Rules, as `dig` measures them (BIND 9.20.31):
+
+- A leading `no` may be in any case (`+NOshort`); the first letters of the keyword (those `dig` tells the options apart by) must be lower case, the rest may be in any case (`+sHort` is invalid, `+shorT` is valid).
+- The shortest accepted abbreviation is the one `dig` accepts: `+sh` and `+tr` are invalid (`+shor` and `+tra` are the shortest), `+cookies` is invalid.
+- A value given to an option that takes none is ignored (`+short=1`, `+tcp=1`, `+nocmd=1`). An option that needs a value (`+domain=`, `+ndots=`, `+timeout=`, `+tries=`, `+retry=`, `+qid=`, `+opcode=`, `+subnet=`, `+tls-certfile=`, `+tls-keyfile=`, `+tls-hostname=`) is invalid without it, and `+nodomain`, `+nondots`, `+notimeout`, `+notries`, `+noretry` and `+nobufsize` do not exist; `+noqid`, `+noopcode`, `+nosubnet` and `+notls-certfile`, `+notls-keyfile`, `+notls-hostname` do. `dag` also takes `+padding` and `+nopadding` without a value (dag extension: `dig` needs `+padding=N`).
+- Options only `dag` has take their exact spelling: `+allcompare`, `+ldnsz`, `+glue`, `+qmin`, `+roothints=`, `+trace2`, `+trace2-maxqueries=`, `+mqtype=`, `+tcp-mss=`, `+tcp-window=`, `+tsig=`, `+sig0`, `+sig0-*`, `+hexdump`, `+hexdump-query`, `+hexdump-response`, `+udp`, `+http-get`, `+http-post`. `+u` and `+ud` are invalid (`dig` ignores them silently; `+udp` forces UDP in `dag`).
+- Prefixes where `dig` reads past its keyword table (`+htt`, `+http-p`, `+http-pla`, `+pro`) are not accepted; `+http-plain*` take their full spelling, while `+https-get` / `+https-post` accept abbreviations from `+https-g` / `+https-p` and `+proxy-plain` from `+proxy-p`.
+
+The same rules apply on the command line, in `~/.digrc`, in `-f` batch lines and in the `+dnssec` / `+tls-ca` options of `--replay`.
 
 ### Query Target & General Options
 
@@ -150,7 +163,7 @@ dag [global-queryopt...] [query...]
 : Specify the expected Server Name Indication (SNI) and hostname for TLS certificate verification.
 
 `+[no]https[=endpoint]`
-: Use **DNS over HTTPS (DoH)** (RFC 8484) over TLS. Default port is 443; default endpoint URI path is `/dns-query`. Request method defaults to HTTP POST.
+: Use **DNS over HTTPS (DoH)** (RFC 8484) over TLS. Default port is 443; default endpoint URI path is `/dns-query`. Request method defaults to HTTP POST. As in `dig` 9.20, `+http` is an abbreviation of `+https` (TLS), not plain HTTP.
 
 `+[no]https-get[=endpoint]`
 : Use DoH with HTTP GET method (transmitting wire query as Base64URL in `?dns=` query parameter).
@@ -161,7 +174,7 @@ dag [global-queryopt...] [query...]
 DoH notes: like `dig`, the DNS message ID is random (RFC 8484 §4.1 recommends 0 for cache friendliness; `dig` 9.20 does not use 0 either). `dag` speaks HTTP/1.1, whereas `dig` uses HTTP/2 (RFC 8484 §5.2 recommends HTTP/2).
 
 `+[no]http-plain[=endpoint]`, `+[no]http-plain-get[=endpoint]`, `+[no]http-plain-post[=endpoint]`
-: Send DNS queries over unencrypted plain HTTP (RFC 8484 message format). Default port is 80; default endpoint is `/dns-query`; the default method is POST. `+http`, `+http-get` and `+http-post` are aliases.
+: Send DNS queries over unencrypted plain HTTP (RFC 8484 message format). Default port is 80; default endpoint is `/dns-query`; the default method is POST. `+http-get` and `+http-post` are aliases (`dag` only); `+http` is an abbreviation of `+https` (TLS).
 
 `+[no]proxy[=spec]`
 : Prepend a **HAProxy PROXYv2** binary header before the DNS packet.

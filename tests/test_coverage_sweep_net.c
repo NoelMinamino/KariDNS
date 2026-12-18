@@ -823,7 +823,7 @@ static void test_dag_cli_matrix(fsrv_t *s, fsrv_t *s2) {
         }
     }
     char http[300]; snprintf(http, sizeof(http), "@127.0.0.1 -p %d +time=2 +tries=1", s->http_port);
-    const char *httpopts[] = { "+http-plain", "+http-plain-get", "+http-plain-post=/q", "+http-plain=/x", "+http", "+http-get=/g" };
+    const char *httpopts[] = { "+http-plain", "+http-plain-get", "+http-plain-post=/q", "+http-plain=/x", "+http-post", "+http-get=/g" };
     for (size_t i = 0; i < N(httpopts); i++)
         for (size_t n = 0; n < 6; n++) run_line("%s %s %s", http, httpopts[i], tlsnames[n]);
     run_line("@127.0.0.1 -p %d +https +time=1 +tries=1 ok.test.", s->port);          /* TLS to a non-TLS port */

@@ -1,4 +1,5 @@
 #include "dag_batch.h"
+#include "dag_plus_opts.h"
 
 /* One line of a batch file (-f), as dig 9.20 runs it. Every line starts from all the options given on the command
  * line (dig clones its default lookup; transport, display, EDNS, TSIG, @server, -p, ...); the options on the line
@@ -7,7 +8,7 @@
  * query). The first query of the file prints the full banner, the first query of each later line only the
  * "; <<>> dag <<>>" line, further queries on a line none. Lines run in this process, so +keepopen keeps the
  * connection open across lines. */
-static int run_batch_line(const query_spec_t *spec, int argc, char **argv, int line_num, bool first) {
+static int run_batch_line_args(const query_spec_t *spec, int argc, char **argv, int line_num, bool first) {
     int n = 1;
     for (int k = 1; k < argc; k++) {
         if (strcmp(argv[k], "+tcp") == 0 || strcmp(argv[k], "+notcp") == 0 ||
@@ -59,6 +60,18 @@ static int run_batch_line(const query_spec_t *spec, int argc, char **argv, int l
     }
     free_query_opts(&line_spec.qo);
     return last_rc;
+}
+
+/* The line in dig's spelling of the +options (+v = +vc, +sh... see dag_plus_opts.h): the full names are what the code above and the parser read. */
+static int run_batch_line(const query_spec_t *spec, int argc, char **argv, int line_num, bool first) {
+    char **av = malloc(((size_t)argc + 1) * sizeof(*av));
+    if (!av) return 1;
+    for (int i = 0; i <= argc; i++) av[i] = argv[i];
+    char *pool = dag_canon_plus_argv(argc, av, dag_arg_consume_count);
+    int rc = run_batch_line_args(spec, argc, av, line_num, first);
+    free(pool);
+    free(av);
+    return rc;
 }
 
 /* Returns the exit status of the last query that failed (0 when all succeeded), like several queries given on

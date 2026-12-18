@@ -6,6 +6,13 @@ Release notes of KariDNS, newest first. Every entry names the pull request that 
 
 A pull request that changes behaviour adds its line here (docs/RELEASING.md).
 
+## 0.8.0 (unreleased)
+
+Differences from 0.7.1.
+
+- `dag` reads the `+` options as `dig` 9.20 does: abbreviations and aliases (`+shor`, `+ti=5`, `+co`, `+do`), `+NOshort`, and a value on an option without one (`+short=1`).
+  `+http` is `+https` (TLS) as in `dig`; plain HTTP is `+http-plain` (0.7.x: `+http` was plain HTTP).
+
 ## 0.7.1
 
 Differences from 0.7.0. An ordinary configuration starts without a warning, as with BIND.

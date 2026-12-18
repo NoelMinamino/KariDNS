@@ -45,10 +45,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     }
     line_argv[line_argc] = NULL;
 
+    /* the same line as a batch line is run: dig's spelling of the +options first (see run_batch_line) */
+    char *canon_pool = dag_canon_plus_argv(line_argc, line_argv, get_arg_consume_count);
     query_spec_t local_spec;
     init_query_spec(&local_spec);
     parse_arg_slice(1, line_argc, line_argc, line_argv, &local_spec);
     free_query_opts(&local_spec.qo);
+    free(canon_pool);
 
     free(line);
     return 0;

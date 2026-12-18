@@ -744,6 +744,12 @@ static void test_dag_replay_mode_cli_and_protobuf_varint(void) {
     char *argv_no_file[] = { "dag", "--replay", "/tmp/non_existent_file_xyz_123.pcap", "--server1", "127.0.0.1:5353" };
     assert(run_replay_mode(5, argv_no_file) == 1);
 
+    // 3b. the +options of --replay are read in dig's spelling (+do, +NOdo, +tls-h=...); a value that looks like a canonicalizable "+opt" (+cm) is left alone, and caller argv stays intact
+    char *argv_plus[] = { "dag", "--replay", "+cm", "--server1", "127.0.0.1:5353", "+do", "+NOdo", "+tls-ca=/nonexistent", "+tls-h=h.test",
+                          "--server2", "127.0.0.1:5354", "--compare-recorded" };
+    assert(run_replay_mode(12, argv_plus) == 1);
+    assert(strcmp(argv_plus[2], "+cm") == 0 && strcmp(argv_plus[5], "+do") == 0 && strcmp(argv_plus[8], "+tls-h=h.test") == 0);
+
     // 4. Protobuf varint decoding for DNSTAP frame
     // Outer frame: dnstap.Dnstap (tag 14: message, len 28)
     // Inner message: dnstap.Message

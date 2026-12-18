@@ -69,7 +69,7 @@ my %tier_b_files = map { $_ => 1 } (
 );
 
 my %tier_c_files = map { $_ => 1 } (
-    "tools/dag.c", "tools/dag_output_yaml.c", "tools/dag_batch.c",
+    "tools/dag.c", "tools/dag_output_yaml.c", "tools/dag_batch.c", "tools/dag_plus_opts.c",
     "tools/dag_axfr_client.c", "tools/dag_trace.c", "tools/dag_trace_common.c",
     "tools/dag_iter.c", "tools/dag_roothints.c", "tools/dag_idn.c", "tools/dag_tsig_client.c",
     "tools/dag_edns_client.c", "tools/dag_transport.c", "tools/dag_replay.c",
