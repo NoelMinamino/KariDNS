@@ -555,7 +555,7 @@ static void test_log_write_rotated(void) {
     printf("[TEST] Server Core: log_write_rotated size & timestamp rotation...\n");
 
     char template_path[256];
-    snprintf(template_path, sizeof(template_path), "/tmp/karidns_test_rot_%ld.log", (long)time(NULL));
+    snprintf(template_path, sizeof(template_path), "/tmp/karidns_test_rot_%ld_%ld.log", (long)getpid(), (long)time(NULL));
 
     log_channel_t ch;
     memset(&ch, 0, sizeof(ch));
@@ -836,9 +836,11 @@ static void test_tcp_rest_of_answer(void) {
         if (r == 0) r = tcp_rest_send(c);
         assert(r >= 0);
         turns++;
-        struct pollfd p = { .fd = sv[1], .events = POLLIN };
-        assert(poll(&p, 1, 5000) == 1);
-        assert(!tcp_rest_drain(sv[1], got, sizeof(got), &n, &err) || n == sizeof(got));
+        /* while the send is not done, watch its socket too: the window update may come after the reader has emptied its buffer, and then nothing is left to read */
+        struct pollfd p[2] = { { .fd = sv[1], .events = POLLIN }, { .fd = sv[0], .events = POLLOUT } };
+        assert(poll(p, (nfds_t)(r == 0 ? 2 : 1), 5000) > 0);
+        if (p[0].revents & (POLLIN | POLLHUP | POLLERR))
+            assert(!tcp_rest_drain(sv[1], got, sizeof(got), &n, &err) || n == sizeof(got));
     }
     assert(r == 1 && turns > 2 && got[0] == 0xFF && got[1] == 0xFF && memcmp(got + 2, msg, sizeof(msg)) == 0);
     tcp_rest_keep(c, msg, sizeof(msg), 0, true, 5000);
@@ -1360,7 +1362,7 @@ static void test_response_logger_thread_func(void) {
     printf("[TEST] Server Core: response_logger_thread_func asynchronous consumer...\n");
 
     char log_path[256];
-    snprintf(log_path, sizeof(log_path), "/tmp/karidns_test_resp_thread_%ld.log", (long)time(NULL));
+    snprintf(log_path, sizeof(log_path), "/tmp/karidns_test_resp_thread_%ld_%ld.log", (long)getpid(), (long)time(NULL));
     unlink(log_path);
 
     log_runtime_t *test_rt = test_install_file_runtime(LOGC_RESPONSES, "resp", log_path, true);
@@ -1425,7 +1427,7 @@ static void test_query_logger_thread_func(void) {
     printf("[TEST] Server Core: query_logger_thread_func asynchronous consumer & batching...\n");
 
     char log_path[256];
-    snprintf(log_path, sizeof(log_path), "/tmp/karidns_test_query_thread_%ld.log", (long)time(NULL));
+    snprintf(log_path, sizeof(log_path), "/tmp/karidns_test_query_thread_%ld_%ld.log", (long)getpid(), (long)time(NULL));
     unlink(log_path);
 
     log_runtime_t *test_rt = test_install_file_runtime(LOGC_QUERIES, "q", log_path, true);
@@ -1752,8 +1754,8 @@ static log_runtime_t *test_install_event_runtime(const char *path_sec, const cha
 static void test_event_ring_and_logger(void) {
     printf("[TEST] Server Core: event messages through the worker ring and the query logger thread...\n");
     char sec_path[256], qe_path[256];
-    snprintf(sec_path, sizeof(sec_path), "/tmp/karidns_test_ev_sec_%ld.log", (long)time(NULL));
-    snprintf(qe_path, sizeof(qe_path), "/tmp/karidns_test_ev_qe_%ld.log", (long)time(NULL));
+    snprintf(sec_path, sizeof(sec_path), "/tmp/karidns_test_ev_sec_%ld_%ld.log", (long)getpid(), (long)time(NULL));
+    snprintf(qe_path, sizeof(qe_path), "/tmp/karidns_test_ev_qe_%ld_%ld.log", (long)getpid(), (long)time(NULL));
     unlink(sec_path);
     unlink(qe_path);
     log_runtime_t *rt = test_install_event_runtime(sec_path, qe_path, 3 /* debug 3 */);
@@ -2425,7 +2427,7 @@ static void test_control_socket_thread_and_commands(void) {
     printf("[TEST] Server Core: control_thread_func HMAC auth & commands...\n");
 
     char sock_path[256];
-    snprintf(sock_path, sizeof(sock_path), "/tmp/karidns_test_ctrl_%ld.sock", (long)time(NULL));
+    snprintf(sock_path, sizeof(sock_path), "/tmp/karidns_test_ctrl_%ld_%ld.sock", (long)getpid(), (long)time(NULL));
     unlink(sock_path);
 
     int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -4537,6 +4539,37 @@ static void test_set_listen(server_config_t *cfg, const char *ip, int port) {
     cfg->listen_count = 1;
 }
 
+/* pick a free UDP port from the OS ephemeral range so concurrent test_server_core runs never join the same SO_REUSEPORT_LB group */
+static int test_free_udp_port(int family) {
+    int s = socket(family, SOCK_DGRAM, 0);
+    assert(s >= 0);
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    socklen_t sl;
+    if (family == AF_INET) {
+        struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+        a->sin_family = AF_INET;
+        a->sin_len = sizeof(*a);
+        a->sin_addr.s_addr = htonl(INADDR_ANY);
+        sl = sizeof(*a);
+    } else {
+        int v6only = 1;
+        setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
+        a->sin6_family = AF_INET6;
+        a->sin6_len = sizeof(*a);
+        a->sin6_addr = in6addr_any;
+        sl = sizeof(*a);
+    }
+    assert(bind(s, (struct sockaddr *)&ss, sl) == 0);
+    assert(getsockname(s, (struct sockaddr *)&ss, &sl) == 0);
+    int port = (family == AF_INET) ? ntohs(((struct sockaddr_in *)&ss)->sin_port)
+                                   : ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+    close(s);
+    assert(port > 0);
+    return port;
+}
+
 static void test_open_router_udp_sockets_and_buffers(void) {
     printf("[TEST] Server Core: open_router_udp_sockets & setup_udp_socket_buffers...\n");
 
@@ -4547,8 +4580,9 @@ static void test_open_router_udp_sockets_and_buffers(void) {
 
     server_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.port = 35353;
-    test_set_listen(&cfg, "127.0.0.1", 35353);
+    const int p4_spec = test_free_udp_port(AF_INET);
+    cfg.port = p4_spec;
+    test_set_listen(&cfg, "127.0.0.1", p4_spec);
     cfg.udp_recvbuf_size = 524288;
     cfg.udp_sndbuf_size = 524288;
 
@@ -4572,7 +4606,7 @@ static void test_open_router_udp_sockets_and_buffers(void) {
     close(out_fds[0]);
 
     // a wildcard socket is asked for it (the reply has to leave from the address the query came to) and keeps no address
-    test_set_listen(&cfg, "0.0.0.0", 35354);
+    test_set_listen(&cfg, "0.0.0.0", test_free_udp_port(AF_INET));
     cfg.listen[0].wildcard = true;
     memset(out_src, 0x55, sizeof(out_src));
     num = open_router_udp_sockets(&cfg, out_fds, out_is_wc, out_src);
@@ -4599,8 +4633,11 @@ static void test_open_router_udp_sockets_and_buffers(void) {
     if (v6ok) {
         static listen_addr_t l6[2];
         memset(l6, 0, sizeof(l6));
-        l6[0].family = AF_INET6; l6[0].wildcard = true; l6[0].port = 35355; snprintf(l6[0].text, sizeof(l6[0].text), "::");
-        l6[1].family = AF_INET6; l6[1].port = 35356; snprintf(l6[1].text, sizeof(l6[1].text), "::1");
+        const int p6_0 = test_free_udp_port(AF_INET6);
+        int p6_1 = test_free_udp_port(AF_INET6);
+        while (p6_1 == p6_0) p6_1 = test_free_udp_port(AF_INET6);
+        l6[0].family = AF_INET6; l6[0].wildcard = true; l6[0].port = (uint16_t)p6_0; snprintf(l6[0].text, sizeof(l6[0].text), "::");
+        l6[1].family = AF_INET6; l6[1].port = (uint16_t)p6_1; snprintf(l6[1].text, sizeof(l6[1].text), "::1");
         l6[1].addr[15] = 1;
         cfg.listen = l6;
         cfg.listen_count = 2;
@@ -5065,9 +5102,11 @@ static void test_be_udp_capsicum(void) {
 static void test_open_backend_udp_sockets(void) {
     printf("[TEST] Server Core: open_backend_udp_sockets (one socket per worker and address, SO_REUSEPORT_LB, the destination of a wildcard socket)...\n");
     static listen_addr_t la[4];
-    const int P = 35371;
-    be_listen(&la[0], AF_INET, "127.0.0.1", P, false);
-    be_listen(&la[1], AF_INET, "0.0.0.0", P + 1, true);
+    const int p0 = test_free_udp_port(AF_INET);
+    int p1 = test_free_udp_port(AF_INET);
+    while (p1 == p0) p1 = test_free_udp_port(AF_INET);
+    be_listen(&la[0], AF_INET, "127.0.0.1", p0, false);
+    be_listen(&la[1], AF_INET, "0.0.0.0", p1, true);
     server_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.listen = la;
@@ -5102,7 +5141,7 @@ static void test_open_backend_udp_sockets(void) {
     to.sin_family = AF_INET;
     to.sin_len = sizeof(to);
     to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    to.sin_port = htons(P);
+    to.sin_port = htons(p0);
     int cl[64];
     for (int k = 0; k < 64; k++) {
         cl[k] = socket(AF_INET, SOCK_DGRAM, 0);
@@ -5130,7 +5169,7 @@ static void test_open_backend_udp_sockets(void) {
     assert(bind(c, (struct sockaddr *)&ca, sizeof(ca)) == 0);
     socklen_t cal = sizeof(ca);
     assert(getsockname(c, (struct sockaddr *)&ca, &cal) == 0);
-    to.sin_port = htons(P + 1);
+    to.sin_port = htons(p1);
     uint8_t q[sizeof(udp_ipc_t) + 64];
     memset(q, 0, sizeof(q));
     assert(sendto(c, "wildcard-query-01", 17, 0, (struct sockaddr *)&to, sizeof(to)) == 17);
@@ -5165,17 +5204,21 @@ static void test_open_backend_udp_sockets(void) {
     for (int w = 0; w < 3; w++) assert(g_be_udp_fds[w][0] == -1 && g_be_udp_fds[w][1] == -1);
 
     /* a bind that fails (an address the host does not have): the start is refused, and the sockets made before it are closed again */
-    be_listen(&la[2], AF_INET, "127.0.0.1", P + 2, false);
-    be_listen(&la[3], AF_INET, "192.0.2.1", P + 3, false);
+    const int p2 = test_free_udp_port(AF_INET);
+    const int p3 = test_free_udp_port(AF_INET);
+    be_listen(&la[2], AF_INET, "127.0.0.1", p2, false);
+    be_listen(&la[3], AF_INET, "192.0.2.1", p3, false);
     cfg.listen = &la[2];
     cfg.listen_count = 2;
     err[0] = '\0';
-    assert(!open_backend_udp_sockets(&cfg, 3, err, sizeof(err)) && strstr(err, "cannot bind the UDP receive socket 0 of 192.0.2.1#35374"));
+    char want_err[128];
+    snprintf(want_err, sizeof(want_err), "cannot bind the UDP receive socket 0 of 192.0.2.1#%d", p3);
+    assert(!open_backend_udp_sockets(&cfg, 3, err, sizeof(err)) && strstr(err, want_err));
     assert(g_be_udp_count == 0);
     for (int w = 0; w < 3; w++) assert(g_be_udp_fds[w][0] == -1);
     /* (the port of the first address is free again: nothing kept it) */
     int t = socket(AF_INET, SOCK_DGRAM, 0);
-    to.sin_port = htons(P + 2);
+    to.sin_port = htons(p2);
     assert(t >= 0 && bind(t, (struct sockaddr *)&to, sizeof(to)) == 0);
     close(t);
 
@@ -5189,13 +5232,14 @@ static void test_open_backend_udp_sockets(void) {
     l6.sin6_addr = in6addr_loopback;
     if (s6 >= 0) { v6ok = bind(s6, (struct sockaddr *)&l6, sizeof(l6)) == 0; close(s6); }
     if (v6ok) {
-        be_listen(&la[0], AF_INET6, "::", P + 4, true);
+        const int p4 = test_free_udp_port(AF_INET6);
+        be_listen(&la[0], AF_INET6, "::", p4, true);
         cfg.listen = la;
         cfg.listen_count = 1;
         assert(open_backend_udp_sockets(&cfg, 2, err, sizeof(err)) && g_be_udp_count == 1 && g_be_udp_wild[0]);
         int c6 = socket(AF_INET6, SOCK_DGRAM, 0);
         assert(c6 >= 0);
-        l6.sin6_port = htons(P + 4);
+        l6.sin6_port = htons(p4);
         assert(sendto(c6, "v6-wildcard-query", 17, 0, (struct sockaddr *)&l6, sizeof(l6)) == 17);
         bool seen = false;
         for (int round = 0; round < 200 && !seen; round++) {
@@ -5294,7 +5338,7 @@ static void test_router_backend_mode(void) {
     printf("[TEST] Server Core: a router of udp-receive backend sends the replies on the worker's socket, checks the socket index, reads no query...\n");
     ipcd_init();
     static listen_addr_t la;
-    const int P = 35381;
+    const int P = test_free_udp_port(AF_INET);
     be_listen(&la, AF_INET, "127.0.0.1", P, false);
     static server_config_t rcfg;
     memset(&rcfg, 0, sizeof(rcfg));
@@ -6873,16 +6917,19 @@ static void test_klog_routing(void) {
     assert(n == 1 && r[0]->name && strcmp(r[0]->name, "null") == 0);
     log_runtime_release(held);
 
+    char p_guard[300];
+    snprintf(p_guard, sizeof(p_guard), "%s/guard.log", dir);
+    snprintf(conf, sizeof(conf), "logging { channel g2 { file \"%s\"; }; category default { g2; }; };", p_guard);
     bool prev = klog_guard_enter();
     assert(!prev);
-    log_runtime_t *none_while_inside = klog_install_conf("logging { channel g2 { file \"/tmp/karidns_klog_guard.log\"; }; category default { g2; }; };");
+    log_runtime_t *none_while_inside = klog_install_conf(conf);
     (void)none_while_inside;
     kdns_syslog(LOG_ERR, "[Config] logged inside a log call");          /* syslog() only */
-    assert(klog_lines("/tmp/karidns_klog_guard.log") == 0);
+    assert(klog_lines(p_guard) == 0);
     klog_guard_leave(prev);
     kdns_syslog(LOG_ERR, "[Config] logged outside");
-    assert(klog_lines("/tmp/karidns_klog_guard.log") == 1);
-    unlink("/tmp/karidns_klog_guard.log");
+    assert(klog_lines(p_guard) == 1);
+    unlink(p_guard);
 
     /* a supervisor / router / broker process opens the file by name for every line, so it follows a roll done by the Backend */
     char p_aux[300], p_aux_old[320];
@@ -8109,8 +8156,8 @@ static void test_perform_config_reload_valid_and_diff(void) {
     printf("[TEST] Server Core: perform_config_reload with valid zone files and AST updates...\n");
     char conf_path[256];
     char zone_path[256];
-    snprintf(conf_path, sizeof(conf_path), "/tmp/karidns_reload_test_%ld.conf", (long)time(NULL));
-    snprintf(zone_path, sizeof(zone_path), "/tmp/karidns_reload_test_%ld.zone", (long)time(NULL));
+    snprintf(conf_path, sizeof(conf_path), "/tmp/karidns_reload_test_%ld_%ld.conf", (long)getpid(), (long)time(NULL));
+    snprintf(zone_path, sizeof(zone_path), "/tmp/karidns_reload_test_%ld_%ld.zone", (long)getpid(), (long)time(NULL));
 
     FILE *fz = fopen(zone_path, "w");
     assert(fz != NULL);
@@ -8797,7 +8844,7 @@ static void test_query_log_rate_limiting_decay(void) {
 static void test_log_write_rotated_size_limit_zero(void) {
     printf("[TEST] Server Core: log_write_rotated size limit disabled (0)...\n");
     char path[256];
-    snprintf(path, sizeof(path), "/tmp/test_log_unlimited_%ld.log", (long)time(NULL));
+    snprintf(path, sizeof(path), "/tmp/test_log_unlimited_%ld_%ld.log", (long)getpid(), (long)time(NULL));
     log_channel_t ch;
     memset(&ch, 0, sizeof(ch));
     ch.file_path = path;
@@ -8806,7 +8853,7 @@ static void test_log_write_rotated_size_limit_zero(void) {
     pthread_mutex_init(&ch.lock, NULL);
     ch.fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (ch.fd < 0) {
-        snprintf(path, sizeof(path), "test_log_unlimited_%ld.log", (long)time(NULL));
+        snprintf(path, sizeof(path), "test_log_unlimited_%ld_%ld.log", (long)getpid(), (long)time(NULL));
         ch.fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     }
     assert(ch.fd >= 0);
@@ -8864,7 +8911,8 @@ static void test_ensure_priv_dir_safe_symlink_attack(void) {
         printf("  -> symlink rejection passed (skipped for non-root).\n");
         return;
     }
-    char path[] = "/tmp/test_symlink_privdir";
+    char path[128];
+    snprintf(path, sizeof(path), "/tmp/test_symlink_privdir_%ld", (long)getpid());
     unlink(path);
     if (symlink("/etc", path) == 0) {
         bool ok = ensure_priv_dir_safe(path);
@@ -8880,7 +8928,8 @@ static void test_ensure_priv_dir_safe_world_writable(void) {
         printf("  -> world-writable rejection passed (skipped for non-root).\n");
         return;
     }
-    char path[] = "/tmp/test_world_writable_dir";
+    char path[128];
+    snprintf(path, sizeof(path), "/tmp/test_world_writable_dir_%ld", (long)getpid());
     rmdir(path);
     mkdir(path, 0755);
     chmod(path, 0777);
