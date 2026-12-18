@@ -22,6 +22,8 @@
 #include "test_image_helper.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_dynamic_update.h"
+#include "dns_notify.h"
+#include "dns_update_apply.h"
 #include "dns_query_engine.h"
 #include "dns_axfr_ixfr.h"
 #include "dns_utils.h"
@@ -2287,7 +2289,7 @@ static void test_update_tsig_matrix(void) {
     printf("  -> TSIG matrix passed.\n");
 }
 
-/* ---- NOTIFY over TCP (dns_dynamic_update.c): the exchange on a socketpair, and the whole path from send_notify_to_all() through the
+/* ---- NOTIFY over TCP (dns_notify.c): the exchange on a socketpair, and the whole path from send_notify_to_all() through the
  * (mock) connect broker.  The mock broker hands out one end of a socketpair and keeps the other for the test, which plays the peer. ---- */
 #include <poll.h>
 

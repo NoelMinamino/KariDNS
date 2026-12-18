@@ -39,6 +39,7 @@
 #include "dns_log.h"
 #undef syslog
 #include "dns_tsig_acl.h"
+#include "dns_update_apply.h"
 #include "dns_zone_parser.h"
 
 /* dns_config_parser.c calls this through the privileged-directory cache in the real server. */

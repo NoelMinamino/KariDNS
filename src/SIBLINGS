@@ -27,6 +27,10 @@ note: QUERY, NOTIFY in / out, UPDATE, AXFR, IXFR and the not_ready answers of ea
 src/server/query/dns_query_engine.c
 src/server/xfr/dns_dynamic_update.c
 src/server/xfr/dns_dynamic_update.h
+src/server/xfr/dns_notify.c
+src/server/xfr/dns_notify.h
+src/server/xfr/dns_update_apply.c
+src/server/xfr/dns_update_apply.h
 src/server/xfr/dns_axfr_ixfr.c
 src/server/xfr/dns_axfr_ixfr.h
 src/server/xfr/dns_catalog_zone.c
@@ -58,7 +62,7 @@ note: RFC 8945 verification and its error mapping (BADSIG / BADKEY / BADTIME, th
 src/lib/dns_wire.c
 src/config/dns_tsig_acl.c
 src/server/xfr/dns_axfr_ixfr.c
-src/server/xfr/dns_dynamic_update.c
+src/server/xfr/dns_notify.c
 tools/dag.c
 tools/dag_trace_common.c
 tools/dag_tsig_client.c

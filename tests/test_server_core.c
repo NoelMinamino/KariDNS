@@ -46,7 +46,7 @@
 #include "dns_axfr_ixfr.h"
 #include "dns_edns_ecs.h"
 #include "dns_priv_sandbox.h"
-#include "dns_dynamic_update.h"
+#include "dns_notify.h"
 #include "dns_log.h"
 #include "dns_log_state.h"
 #include <stdarg.h>

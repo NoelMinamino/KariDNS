@@ -49,7 +49,7 @@
 #include "dns_db_recon.h"
 #include "dns_db_store.h"
 #include "dns_db_stream.h"
-#include "dns_dynamic_update.h"
+#include "dns_notify.h"
 #include "dns_epoch_rcu.h"
 #include "dns_park.h"
 #include "dns_query_engine.h"
@@ -767,7 +767,7 @@ static void *zv_thread(void *arg) {
 zone_db_entry_t *glue_shared_entry(view_snapshot_t *view, const view_snapshot_t *owner, const char *domain);      /* (dns_snapshot_rcu.c) */
 bool notify_zone_by_name(const char *view, const char *zone);             /* (dns_server_core.c: the control thread's NOTIFY of a zone by name) */
 extern int g_notify_ipc[2];                                                  /* (dns_server_core.c: where the NOTIFY messages go to the Frontend; a test reads them) */
-extern int g_notify_test_fail;                                               /* (dns_dynamic_update.c: the next this many NOTIFY messages cannot be made) */
+extern int g_notify_test_fail;                                               /* (dns_notify.c: the next this many NOTIFY messages cannot be made) */
 
 /* the NOTIFY messages that the control thread put on the NOTIFY pair since the last call: the last octet of each IPv4 destination (192.0.2.x) in last[], at most max; returns how many there were */
 static int nt_take(int *last, int max) {

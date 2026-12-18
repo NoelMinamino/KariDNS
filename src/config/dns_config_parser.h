@@ -268,7 +268,7 @@ typedef struct {
  * bin/named/server.c configure_peer()).  A statement describes the remote server(s) an address prefix covers.  Where BIND uses an option
  * (lib/dns/zone.c, xfrin.c, lib/ns/xfrout.c, client.c): keys, transfers, transfer-source(-v6), notify-source(-v6), request-ixfr,
  * request-expire, edns, edns-udp-size, edns-version, request-nsid for our requests to the server; tcp-only for our NOTIFY (over TCP,
- * dns_dynamic_update.c notify_tcp_start()); provide-ixfr, transfer-format and
+ * dns_notify.c notify_tcp_start()); provide-ixfr, transfer-format and
  * max-udp-size for what we send to it.  The others are accepted and have no effect on an authoritative server (resolver.c, checkds). ---- */
 #define SV_B_BOGUS          (1u << 0)
 #define SV_B_EDNS           (1u << 1)

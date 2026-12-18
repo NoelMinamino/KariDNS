@@ -2,6 +2,7 @@
 #define STATIC_TEST
 #include "dns_snapshot_rcu.h"
 #include "dns_dynamic_update.h"
+#include "dns_notify.h"
 #include "dns_server_internal.h"
 #include "dns_catalog_zone.h"
 #include "dns_zone_parser.h"
