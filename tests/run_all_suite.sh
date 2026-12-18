@@ -959,6 +959,7 @@ register_test "core" "sh" "tests/run_worker_kqueue_test.sh" "A worker, the contr
 register_test "core" "sh" "tests/run_db_ingest_kqueue_test.sh" "The ingest thread whose kevent() fails (0.7, test switch KARIDNS_TEST_INGEST_KEVENT_FAIL), real karidns + loader + SQLite3: one failure: logged, a new kqueue; a zone evicted after it is fetched and answered, karictl reload of a DB zone answers OK and a database edit reaches the server (root; SKIP without the test build)"
 register_test "core" "sh" "tests/run_udp_client_stray_test.sh" "The UDP load clients (udp_router_split_client.pl, ipc_drops_client.pl) count a datagram from another port as foreign, never as an answer: a mock server sends two strays from a second port (an id no query has, the id of a real query) and every query is answered once, nothing bad, foreign=2 (CI flake row 98; SKIP without perl)"
 register_test "core" "sh" "tests/run_config_messages_test.sh" "Messages about the configuration (0.7.1): an ordinary secondary and an ordinary BIND named.conf start, reload and pass karicheck without a warning and without a message twice; the same facts once at debug 1; a real mistake once; a refused start shows its reason on the terminal; a dead primary is info, all dead one error"
+register_test "core" "sh" "tests/run_suite_build_failure_test.sh" "The suite runner and a build that fails: a unit test binary that does not compile is a FAIL with its build log (it was SKIP \"binary not found\" and the suite passed), a target that builds nothing (test_db_pgsql without libpq) stays a SKIP, the unit tests are those of the plan (test_dnsqps and the test_fi_* were not in the list of binaries), a helper of the DB tests that does not build stops the run (a scratch tree with stubs and a Makefile of its own; no server, no root)"
 
 # If -l or --list, print tests and exit
 if [ "${LIST_ONLY}" -eq 1 ]; then
@@ -1439,43 +1440,33 @@ echo ""
 
 START_TIME=$(date +%s 2>/dev/null || perl -e 'print time')
 
-# Ensure unit test binaries are built if category 'unit' is active
-if is_category_selected "unit"; then
-    echo "${C_CYAN}==> Ensuring unit test binaries are built...${C_RESET}"
-    for _b in test_dns_diag test_mem_advice test_said_once test_store_status test_store test_db_store test_xfr_store test_vulnerability_fixes test_response_cache test_asan_overflow test_tinydns_parser test_conf_include test_config_directives test_acl_match test_listen_on test_xfr_opts test_server_stmt test_wire_helpers test_zone_image test_zone_parser_paths test_tinydns_paths test_sig0_sign test_snapshot_rebuild test_dnssec_proofs test_query_engine_protocol test_dag_format test_dag_reassembly test_hash_table test_epoch_rcu test_cidr test_dnstap_engine test_tapstat test_edns_ecs_engine test_rfc_vectors test_dynamic_update_engine test_axfr_ixfr_engine test_rrl_engine test_query_engine_expanded test_coverage_sweep test_coverage_sweep_dag test_coverage_sweep_net test_coverage_sweep_tools test_catalog_zone_engine test_snapshot_sandbox_engine test_dag_tools test_server_core test_db_pgsql test_db_sqlite3 test_db_stream test_db_registry test_zone_dir test_park test_db_fetch test_park_worker test_pdns_reader test_presigned test_zone_text test_zone_import test_db_supervisor test_plugin_msg test_dag_iter; do
-        # not the ones that --exclude / --tests leave out (a sweep binary is a minute of compiling), nor with --asan (make unit-test-bins-asan builds those)
-        if [ "${ASAN_UNITS}" -eq 0 ] && [ ! -x "./${_b}" ] && is_name_matched "${_b}"; then
-            as_user "make ${_b}" >/dev/null 2>&1 || true
-        fi
-    done
+# A build that fails must not look like a test that was not there (a unit test binary that did not compile was SKIP "binary not found", and the suite passed).
+# The unit test binaries of the plan (the registered bin tests that are selected, so a shard builds its own) are made here; the build log of each goes to
+# tests/.test_logs/build_<name>.log, and one that failed leaves its exit status in BUILD_FAIL_DIR/<name>: run_job() reports FAIL with the log for it.  A target that
+# builds nothing and exits 0 (test_db_pgsql without libpq: "SKIP: libpq is not installed") is the environment's own SKIP, and stays one.  Not with --asan:
+# make unit-test-bins-asan builds those, and a missing -asan binary is a FAIL in run_job().
+BUILD_FAIL_DIR="${SUITE_TMP}/build_fail"
+mkdir -p "${BUILD_FAIL_DIR}"
+if [ "${ASAN_UNITS}" -eq 0 ]; then
+    _unit_bins=$(awk -F'|' '$3 == "bin" { print $4 }' "${PLAN_FILE}")
+    if [ -n "${_unit_bins}" ]; then
+        echo "${C_CYAN}==> Ensuring unit test binaries are built...${C_RESET}"
+        for _b in ${_unit_bins}; do
+            [ -x "./${_b}" ] && continue
+            as_user "make ${_b}" > "${LOG_DIR}/build_${_b}.log" 2>&1
+            _brc=$?
+            if [ "${_brc}" -ne 0 ]; then
+                echo "${_brc}" > "${BUILD_FAIL_DIR}/${_b}"
+                echo "${C_RED}BUILD FAILED: make ${_b} (exit ${_brc}); the test fails; log: tests/.test_logs/build_${_b}.log${C_RESET}" >&2
+            else
+                rm -f "${LOG_DIR}/build_${_b}.log"
+            fi
+        done
+    fi
 fi
 
-# Test helpers that several DB tests use but only run_db_dump_test.sh builds: built
-# here, before any test starts, or the tests running next to it SKIP their DB parts
-# (as the user who ran sudo, like run_db_dump_test.sh)
-for _h in zone2sql zone2kdb; do
-    [ -x "tests/db/${_h}" ] && continue
-    as_user "make ${_h}" >/dev/null 2>&1 || true
-done
-# karidns-dbloader with the drivers CI builds: sqlite3 and, when libpq is installed (pkg-config or pg_config, as the Makefile looks), postgresql.  A plain
-# make builds sqlite3 only and every PostgreSQL test SKIPped without a word.  KARIDNS_DB_DRIVERS overrides (a loader with exactly those drivers is wanted).
-if [ -n "${KARIDNS_DB_DRIVERS:-}" ]; then _dbd="${KARIDNS_DB_DRIVERS}"
-elif { pkg-config --exists libpq || pg_config --version; } >/dev/null 2>&1; then _dbd="sqlite3 postgresql"
-else _dbd="sqlite3"; fi
-_dbh=$(./karidns-dbloader --drivers 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
-[ "${_dbh}" = "${_dbd}" ] || as_user "make karidns-dbloader DB_DRIVERS='${_dbd}'" >/dev/null 2>&1 || true
-# karidns-zone (0.6.0): the command line of the ZoneImporter / ZoneExporter, with the drivers of the loader (its --version lists them)
-_zd=$(./karidns-zone --version 2>/dev/null | sed -n 's/.*(drivers: \(.*\))/\1/p' | tr -d ',')
-[ "${_zd}" = "${_dbd}" ] || as_user "make karidns-zone DB_DRIVERS='${_dbd}'" >/dev/null 2>&1 || true
-# the stand-in for the Backend on both loader streams (run_db_fetch_test.sh); it SKIPs without it
-[ -x ./fetch_backend ] || as_user "make fetch_backend" >/dev/null 2>&1 || true
-# the hostile loader (run_db_hostile_loader_test.sh, run_db_loader_lifecycle_test.sh part 2): a loader that sends bad zone images, made with the zone parser
-[ -x ./fake_dbloader ] || as_user "make fake_dbloader" >/dev/null 2>&1 || true
-# karidns with the test-only karictl evict (run_db_park_test.sh, run_xfr_dispatch_fault_test.sh): ./karidns has it in the instrumented build of `make coverage`, else ./karidns-evict
-grep -q 'no such zone in memory' ./karidns 2>/dev/null || [ -x ./karidns-evict ] || as_user "make karidns-evict" >/dev/null 2>&1 || true
-
 SUMMARY_FILE="${LOG_DIR}/summary.tsv"
-# The times of the previous run order this one (longest first, see below)
+# The times of the previous run order this one (longest first, see below).  Clear SUMMARY_FILE before helper builds so an early exit never leaves a stale summary behind.
 PREV_SUMMARY="${SUITE_TMP}/prev_summary.tsv"
 if [ -f "${SUMMARY_FILE}" ]; then
     cp "${SUMMARY_FILE}" "${PREV_SUMMARY}" 2>/dev/null || : > "${PREV_SUMMARY}"
@@ -1483,6 +1474,47 @@ else
     : > "${PREV_SUMMARY}"
 fi
 rm -f "${SUMMARY_FILE}"
+
+# build_helper NAME COMMAND: a helper that server/DB shell tests use but only a few Makefile targets build (DB tests SKIP their parts without it).
+# Built only when the plan selects at least one non-dag shell test, so unit-only or dag-only runs do not require FreeBSD/DB helpers; when needed, a build
+# failure is an error and stops the run before any test, like a failed `make all`.
+build_helper() {
+    _bh_log="${LOG_DIR}/build_$1.log"
+    if as_user "$2" > "${_bh_log}" 2>&1; then
+        rm -f "${_bh_log}"
+        return 0
+    fi
+    echo "${C_RED}ERROR: '$2' failed; the tests that use $1 would SKIP their parts, so the run stops here.  Build log ${_bh_log}, its last lines:${C_RESET}" >&2
+    tail -n 25 "${_bh_log}" | sed 's/^/    /' >&2
+    exit 1
+}
+
+if awk -F'|' '$3 == "sh" && $2 != "dag" { found=1; exit } END { exit !found }' "${PLAN_FILE}"; then
+    # Test helpers that several DB tests use but only run_db_dump_test.sh builds: built
+    # here, before any test starts, or the tests running next to it SKIP their DB parts
+    # (as the user who ran sudo, like run_db_dump_test.sh)
+    for _h in zone2sql zone2kdb; do
+        [ -x "tests/db/${_h}" ] && continue
+        build_helper "${_h}" "make ${_h}"
+    done
+    # karidns-dbloader with the drivers CI builds: sqlite3 and, when libpq is installed (pkg-config or pg_config, as the Makefile looks), postgresql.  A plain
+    # make builds sqlite3 only and every PostgreSQL test SKIPped without a word.  KARIDNS_DB_DRIVERS overrides (a loader with exactly those drivers is wanted).
+    if [ -n "${KARIDNS_DB_DRIVERS:-}" ]; then _dbd="${KARIDNS_DB_DRIVERS}"
+    elif { pkg-config --exists libpq || pg_config --version; } >/dev/null 2>&1; then _dbd="sqlite3 postgresql"
+    else _dbd="sqlite3"; fi
+    _dbh=$(./karidns-dbloader --drivers 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    [ "${_dbh}" = "${_dbd}" ] || build_helper karidns-dbloader "make karidns-dbloader DB_DRIVERS='${_dbd}'"
+    # karidns-zone (0.6.0): the command line of the ZoneImporter / ZoneExporter, with the drivers of the loader (its --version lists them)
+    _zd=$(./karidns-zone --version 2>/dev/null | sed -n 's/.*(drivers: \(.*\))/\1/p' | tr -d ',')
+    [ "${_zd}" = "${_dbd}" ] || build_helper karidns-zone "make karidns-zone DB_DRIVERS='${_dbd}'"
+    # the stand-in for the Backend on both loader streams (run_db_fetch_test.sh); it SKIPs without it
+    [ -x ./fetch_backend ] || build_helper fetch_backend "make fetch_backend"
+    # the hostile loader (run_db_hostile_loader_test.sh, run_db_loader_lifecycle_test.sh part 2): a loader that sends bad zone images, made with the zone parser
+    [ -x ./fake_dbloader ] || build_helper fake_dbloader "make fake_dbloader"
+    # karidns with the test-only karictl evict (run_db_park_test.sh, run_xfr_dispatch_fault_test.sh): ./karidns has it in the instrumented build of `make coverage`, else ./karidns-evict
+    grep -q 'no such zone in memory' ./karidns 2>/dev/null || [ -x ./karidns-evict ] || build_helper karidns-evict "make karidns-evict"
+fi
+
 touch "${SUMMARY_FILE}"
 SKIP_LINES_FILE="${LOG_DIR}/skip_lines.tsv"
 
@@ -1545,15 +1577,26 @@ EOF
                     sh tests/run_unit_with_watchdog.sh "$(ut_limit "${_cmd}")" "./${_cmd}-asan"
             fi
         elif [ ! -x "./${_cmd}" ]; then
-            _status="SKIP"
-            _skip_reason="binary ./${_cmd} not found"
+            if [ -f "${BUILD_FAIL_DIR}/${_cmd}" ]; then
+                # make ${_cmd} failed (the build step above): a test that cannot be built is a failure with the build log, not a test that was not there
+                _status="FAIL"
+                _exit_code=$(cat "${BUILD_FAIL_DIR}/${_cmd}")
+                { echo "*** FAIL: ./${_cmd} did not build: make ${_cmd} exited with ${_exit_code}.  Build log (tests/.test_logs/build_${_cmd}.log):"
+                  cat "${LOG_DIR}/build_${_cmd}.log" 2>/dev/null; } > "${_log}"
+            else
+                # the build succeeded and made no binary (test_db_pgsql without libpq): the environment's SKIP
+                _status="SKIP"
+                _skip_reason="binary ./${_cmd} not found"
+            fi
         else
             set -- "./${_cmd}"
         fi
     else
         if [ ! -f "${_cmd}" ]; then
-            _status="SKIP"
-            _skip_reason="script ${_cmd} not found"
+            # a registered script that is not in the tree is an error of the registry or of the checkout, not something the environment lacks
+            _status="FAIL"
+            _exit_code=127
+            echo "*** FAIL: script ${_cmd} is registered but not found" > "${_log}"
         else
             set -- sh "${_cmd}"
         fi

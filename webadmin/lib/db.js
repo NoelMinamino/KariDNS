@@ -78,6 +78,7 @@ export class SqliteBackend {
     this.tail = Promise.resolve();
     this.dialect = 'sqlite';
     this.sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });       // (the tests replace it)
+    this.now = Date.now;                                                              // (the clock of the total wait: the tests replace it, with sleep, by a clock of their own)
   }
 
   open() {
@@ -133,7 +134,7 @@ export class SqliteBackend {
   // connection, and a request that began in it would read what is not committed.  The wait is a timer, so the process goes on; the wait itself is short, the others hold a
   // shared lock for a moment.)  fn is not run again: nothing has to be undone or repeated.
   async commit() {
-    await retryBusy(async () => busyOr(() => { this.db.exec('COMMIT'); }), { busyMs: this.busyMs, sleep: (ms) => this.sleep(ms) });
+    await retryBusy(async () => busyOr(() => { this.db.exec('COMMIT'); }), { busyMs: this.busyMs, sleep: (ms) => this.sleep(ms), now: this.now });
   }
 
   // BEGIN once, with no wait inside SQLite: -> { busy: the error } while another connection holds the lock, else { value } of the transaction.  A write takes the write lock
@@ -158,7 +159,7 @@ export class SqliteBackend {
   // the timers of the process go on (a busy_timeout of 5 s inside SQLite stopped the whole process).  A transaction that waits does not hold the others back in order, either:
   // each tries again by itself, and the one that finds the lock free goes first.
   async tx(opts = {}, fn) {
-    return retryBusy(() => this.queue(() => this.attempt(opts, fn)), { busyMs: this.busyMs, sleep: (ms) => this.sleep(ms) });
+    return retryBusy(() => this.queue(() => this.attempt(opts, fn)), { busyMs: this.busyMs, sleep: (ms) => this.sleep(ms), now: this.now });
   }
 }
 

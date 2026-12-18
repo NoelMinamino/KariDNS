@@ -143,7 +143,7 @@ With `minimal-responses` and `minimal-any` set as above, the answers of BIND and
 
 KariDNS reads the tables of a PowerDNS 5.1 `gsqlite3` or `gpgsql` database as they are, so the data does not move. [karidns-dbloader(8)](karidns-dbloader.md), "Migrating from PowerDNS", is the reference (the steps, the PostgreSQL roles, the extension SQL files for zone versions, the WebAdmin and several servers on one database); this is the summary.
 
-1. Nothing changes in the database: `karicheck db karidns.conf` reads it and reports what KariDNS cannot serve. With a SQLite3 file in WAL mode both servers can run on the same file side by side (tested: the answers for the zone below were identical).
+1. The tables and rows do not change (`karicheck db karidns.conf` reads them and reports what KariDNS cannot serve). For SQLite3, however, PowerDNS's `schema.sqlite3.sql` creates the database in rollback-journal (`DELETE`) mode, which `karicheck` and `karidns-dbloader` refuse: run `PRAGMA journal_mode=WAL;` once as the database owner (persisted in the file; PowerDNS works with WAL unchanged). With WAL mode enabled, both servers can run on the same SQLite3 file side by side (tested: the answers for the zone below were identical).
 2. Apply `db/karidns_ext.*.sql` when you want a change log (reload finds edits that keep the serial), several views, the WebAdmin or `karidns-signer`; without it a reload compares SOA serials only.
 3. Write a `database { }` block (below) and the settings of the old `pdns.conf` that KariDNS keeps in its own configuration.
 

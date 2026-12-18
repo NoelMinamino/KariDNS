@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-17" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-18" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -1244,11 +1244,15 @@ and the files below add tables, triggers and functions of their own next to them
 the four tables \fBdomains\fR, \fBrecords\fR, \fBdomainmetadata\fR and
 \fBcryptokeys\fR as PowerDNS wrote them (\fBPRESIGNED\fR zones, \fBALIAS\fR and
 \fBLUA\fR records, the metadata kinds of \fBkaridns(8)\fR, "Settings of database
-zones"; the zone types are in "Database zone types" there). Nothing has to be
-changed in the database, and \fBkaricheck db\fR accepts it with a warning that
-says what is missing. By design a source without the extension is listed from
-the zone list, with the SOA serial in place of the version stamp of a zone. What
-you have and what you do not:
+zones"; the zone types are in "Database zone types" there). No tables or rows
+have to be changed, and \fBkaricheck db\fR accepts it with a warning that says
+what is missing \[u2014] except that for SQLite3, PowerDNS's
+\fBschema.sqlite3.sql\fR leaves the file in rollback-journal (\fBDELETE\fR)
+mode, which \fBkaricheck\fR and \fBkaridns\-dbloader\fR refuse until \fBPRAGMA
+journal_mode=WAL;\fR is run once as the database owner (persisted in the file;
+PowerDNS continues to work with WAL unchanged). By design a source without the
+extension is listed from the zone list, with the SOA serial in place of the
+version stamp of a zone. What you have and what you do not:
 .TP 8
 Zones, records, metadata, presigned zones
 \fIPlain PowerDNS database:\fR served
