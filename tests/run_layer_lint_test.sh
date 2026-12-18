@@ -79,22 +79,32 @@ mk "$T/toolh3"; printf '#include "shared_y.h"\n' >> "$T/toolh3/tools/karicheck.c
 OUT=$($LINT --root "$T/toolh3" 2>&1) && ok "a tools/ header under the ceiling of its includer is quiet" || bad "a tools/ header under its ceiling was refused: $OUT"
 
 # only the tracked files count where git is there: an untracked scratch file passes, the same file added fails
-if command -v git >/dev/null 2>&1; then
-    mk "$T/git_untracked"
+mk "$T/git_untracked"
+if command -v git >/dev/null 2>&1 && git -C "$T/git_untracked" init -q . >/dev/null 2>&1; then
     G="git -C $T/git_untracked"
-    if $G init -q . >/dev/null 2>&1; then
-        $G add -A >/dev/null 2>&1
-        echo 'int x;' > "$T/git_untracked/scratch.c"
-        OUT=$($LINT --root "$T/git_untracked" 2>&1) && ok "an untracked scratch.c in the top directory is ignored" || bad "an untracked scratch.c failed the check: $OUT"
-        OUT=$($LINT --all-files --root "$T/git_untracked" 2>&1); RC=$?
-        [ $RC -eq 1 ] && ok "--all-files looks at the untracked file too" || bad "--all-files did not fail on scratch.c (rc=$RC): $OUT"
-        $G add scratch.c >/dev/null 2>&1
-        expect_fail "a tracked scratch.c in the top directory" "$T/git_untracked" 'scratch.c: a .c / .h file in the top directory'
-    else
-        echo "  [SKIP] git init failed: the untracked-file case is not run"
-    fi
+    $G add -A >/dev/null 2>&1
+    echo 'int x;' > "$T/git_untracked/scratch.c"
+    OUT=$($LINT --root "$T/git_untracked" 2>&1) && ok "an untracked scratch.c in the top directory is ignored" || bad "an untracked scratch.c failed the check: $OUT"
+    OUT=$($LINT --all-files --root "$T/git_untracked" 2>&1); RC=$?
+    [ $RC -eq 1 ] && ok "--all-files looks at the untracked file too" || bad "--all-files did not fail on scratch.c (rc=$RC): $OUT"
+    $G add scratch.c >/dev/null 2>&1
+    expect_fail "a tracked scratch.c in the top directory" "$T/git_untracked" 'scratch.c: a .c / .h file in the top directory'
 else
-    echo "  [SKIP] no git: the untracked-file case is not run"
+    # no git in this VM (e.g. coverage image): stub `git ls-files -z` so the tracked-vs-untracked path still runs without skipping
+    mkdir -p "$T/fakebin" "$T/git_untracked/.git"
+    cat > "$T/fakebin/git" <<'EOF'
+#!/bin/sh
+exec perl -e 'open my $f, "<", $ENV{FAKE_GIT_LIST} or exit 1; while (<$f>) { chomp; print "$_\0" if length; }'
+EOF
+    chmod +x "$T/fakebin/git"
+    (cd "$T/git_untracked" && find src tools -name '*.[ch]') > "$T/tracked.list"
+    echo 'int x;' > "$T/git_untracked/scratch.c"
+    OUT=$(PATH="$T/fakebin:$PATH" FAKE_GIT_LIST="$T/tracked.list" $LINT --root "$T/git_untracked" 2>&1) && ok "an untracked scratch.c in the top directory is ignored (stub git)" || bad "an untracked scratch.c failed the check: $OUT"
+    OUT=$(PATH="$T/fakebin:$PATH" FAKE_GIT_LIST="$T/tracked.list" $LINT --all-files --root "$T/git_untracked" 2>&1); RC=$?
+    [ $RC -eq 1 ] && ok "--all-files looks at the untracked file too (stub git)" || bad "--all-files did not fail on scratch.c (rc=$RC): $OUT"
+    echo 'scratch.c' >> "$T/tracked.list"
+    OUT=$(PATH="$T/fakebin:$PATH" FAKE_GIT_LIST="$T/tracked.list" $LINT --root "$T/git_untracked" 2>&1); RC=$?
+    if [ $RC -eq 1 ] && printf '%s\n' "$OUT" | grep -q -- 'scratch.c: a .c / .h file in the top directory'; then ok "a tracked scratch.c in the top directory is caught (stub git)"; else bad "a tracked scratch.c not caught (rc=$RC): $OUT"; fi
 fi
 
 # a downward include and a tool inside its ceiling stay quiet (done by the clean tree: karicheck -> db, karidns_zone -> zoneio, dag -> lib)

@@ -90,5 +90,5 @@ for my $f (@order) {
     print "    $note{$f}\n" if $note{$f};
     print "    look at the siblings: ", join(', ', @others), "\n" if @others;
 }
-print "check_siblings: ", ($hit ? "$hit family(ies) touched; state in the PR body how each was checked (Siblings-checked:)" : "no sibling family touched"), "\n";
+print "check_siblings: ", ($hit ? "$hit family(ies) touched; review the sibling members above" : "no sibling family touched"), "\n";
 exit 0;

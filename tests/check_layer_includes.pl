@@ -59,7 +59,12 @@ my (@files, @top);
 my $tracked;
 if (!$all_files && -e "$root/.git") {
     # the tracked files only; a failure of git (not a work tree, no git) falls back to the disk
-    if (open(my $g, '-|', 'git', '-C', $root, 'ls-files', '-z', '--', '*.c', '*.h')) {
+    no warnings 'exec';
+    open(my $saved_err, '>&', \*STDERR);
+    open(\*STDERR, '>', File::Spec->devnull());
+    my $ok_open = open(my $g, '-|', 'git', '-C', $root, 'ls-files', '-z', '--', '*.c', '*.h');
+    if ($saved_err) { open(\*STDERR, '>&', $saved_err); close($saved_err); }
+    if ($ok_open) {
         local $/ = "\0";
         my @l;
         while (my $p = <$g>) { chomp $p; push @l, $p if length $p; }
