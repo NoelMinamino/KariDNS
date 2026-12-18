@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <ctype.h>
 #include <string.h>
 #include <strings.h>
 #include <limits.h>
@@ -2690,6 +2691,219 @@ static void test_wire_get_type_code_mnemonics(void) {
     CHECK(get_type_code("UNKNOWN_TYPE_XYZ") == 0);
 }
 
+/* R5-A: get_type_code() bisects a name-sorted table instead of a switch ladder; the answers stay those of the ladder. */
+static void test_wire_type_mnemonic_table(void) {
+    printf("[TEST] Wire: type mnemonic table is sorted, agrees with format_type_name(), TYPEnnn and invalid input as before...\n");
+    size_t n = dns_type_mnemonic_count();
+    CHECK(n == 95);   /* every row of the old ladder (and of TYPE_NAMES): TA and DLV included, no 54 */
+    CHECK(dns_type_mnemonic_at(n, NULL) == NULL && dns_type_mnemonic_at((size_t)-1, NULL) == NULL);
+    uint16_t seen[95];
+    size_t nseen = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint16_t code = 0;
+        const char *name = dns_type_mnemonic_at(i, &code);
+        CHECK(name != NULL && name[0] != '\0' && code != 0);
+        if (!name)
+            continue;
+        CHECK(dns_type_mnemonic_at(i, NULL) == name);
+        if (i > 0) {   /* strictly ascending in ASCII order, so a duplicate is also caught */
+            const char *prev = dns_type_mnemonic_at(i - 1, NULL);
+            CHECK(strcmp(prev, name) < 0);
+        }
+        /* upper, lower and mixed case reach the same code; the code spells back to the same name */
+        char up[32], lo[32], mx[32];
+        size_t len = strlen(name);
+        CHECK(len < sizeof(up));
+        for (size_t k = 0; k <= len; k++) {
+            up[k] = (char)toupper((unsigned char)name[k]);
+            lo[k] = (char)tolower((unsigned char)name[k]);
+            mx[k] = (k & 1) ? lo[k] : up[k];
+        }
+        CHECK(strcmp(up, name) == 0);   /* the table holds upper-case spellings */
+        CHECK(get_type_code(up) == code && get_type_code(lo) == code && get_type_code(mx) == code);
+        char tb[16];
+        CHECK_STR(format_type_name(code, tb, sizeof(tb)), name);
+        CHECK_STR(dns_type_to_string(code), name);
+        for (size_t k = 0; k < nseen; k++)
+            CHECK(seen[k] != code);   /* no alias in the table: one name per code */
+        if (nseen < 95)
+            seen[nseen++] = code;
+    }
+    /* the other direction: every code that has a name in TYPE_NAMES is in the mnemonic table */
+    size_t named = 0;
+    for (unsigned t = 1; t < 65536; t++) {
+        char tb[16];
+        const char *nm = format_type_name((uint16_t)t, tb, sizeof(tb));
+        if (nm == tb)
+            continue;   /* TYPEnnn */
+        named++;
+        CHECK(get_type_code(nm) == t);
+    }
+    CHECK(named == n);
+    /* RFC 3597 5: TYPEnnn, exactly as the ladder took it (leading zeros and a known number included) */
+    CHECK(get_type_code("TYPE0") == 0 && get_type_code("TYPE65536") == 0 && get_type_code("TYPE65535") == 65535);
+    CHECK(get_type_code("TYPE01") == 1 && get_type_code("TYPE00001") == 1 && get_type_code("type1") == 1 && get_type_code("TyPe255") == 255);
+    CHECK(get_type_code("TYPE1") == 1 && get_type_code("TYPE99999999999999999999") == 0);
+    CHECK(get_type_code("TYPE") == 0 && get_type_code("TYPE-1") == 0 && get_type_code("TYPE1x") == 0 && get_type_code("TYPE1 ") == 0);
+    CHECK(get_type_code("TYPE+1") == 0 && get_type_code("TYPE 1") == 0 && get_type_code("TYPEA") == 0);
+    /* not a type */
+    CHECK(get_type_code(NULL) == 0 && get_type_code("") == 0 && get_type_code(" ") == 0 && get_type_code("A ") == 0 && get_type_code(" A") == 0);
+    CHECK(get_type_code("AA") == 0 && get_type_code("AAAAA") == 0 && get_type_code("NSAP-") == 0 && get_type_code("NSAP_PTR") == 0);
+    CHECK(get_type_code("NSAP-PTR") == 23 && get_type_code("nsap-ptr") == 23 && get_type_code("NSAP") == 22);
+    CHECK(get_type_code("Z") == 0 && get_type_code("ZZZZZZ") == 0 && get_type_code("0") == 0 && get_type_code("!") == 0);
+    CHECK(get_type_code("A\xc3\x84") == 0);   /* a non-ASCII byte is no letter in any locale of the table */
+    CHECK(get_type_code("NSEC3PARAMNSEC3PARAM") == 0);
+    CHECK(get_type_code("TYPE000000000000000001") == 1 && get_type_code("TYPE0000000000000000001") == 1 && get_type_code("TYPE00000000000000000001") == 0);   /* 23 characters fit, 24 do not */
+}
+
+/* R5-A: the table of names in the RDATA (dns_rdata_name_row()), one row of this hand-written matrix per type, each flag with the RFC text behind it:
+ *   C  compressed on send: only the RFC 1035 "well-known" types (RFC 3597 s4)
+ *   R  decompressed on receipt: those, and SHOULD RP AFSDB RT SIG PX NXT NAPTR SRV (RFC 3597 s4)
+ *   D  lower-cased in the canonical form: RFC 4034 s6.2 item 3 with RFC 6840 s5.1 (HINFO holds no name, NSEC's next name is kept, RRSIG's signer is lowered)
+ *   B  the layout BIND 9.20 enforces on the wire (dag, T-12): a fact about dig, not an RFC list
+ *   V  the start of the first name depends on the RDATA (NAPTR RFC 3403 s4.1, A6 RFC 2874 s3.1.1) */
+typedef struct { uint16_t type; uint8_t skip, nn, tail; const char *fl; } rdn_exp_t;
+static const rdn_exp_t RDN_EXP[] = {
+    { 2, 0, 1, 0, "CRDB" }, { 3, 0, 1, 0, "CRDB" }, { 4, 0, 1, 0, "CRDB" }, { 5, 0, 1, 0, "CRDB" }, { 6, 0, 2, 20, "CRDB" },
+    { 7, 0, 1, 0, "CRDB" }, { 8, 0, 1, 0, "CRDB" }, { 9, 0, 1, 0, "CRDB" }, { 12, 0, 1, 0, "CRDB" }, { 14, 0, 2, 0, "CRDB" },
+    { 15, 2, 1, 0, "CRDB" }, { 17, 0, 2, 0, "RDB" }, { 18, 2, 1, 0, "RDB" }, { 21, 2, 1, 0, "RDB" }, { 23, 0, 1, 0, "" },
+    { 24, 18, 1, 0, "RD" }, { 26, 2, 2, 0, "RD" }, { 30, 0, 1, 0, "RD" }, { 33, 6, 1, 0, "RDB" }, { 35, 0, 1, 0, "RDV" },
+    { 36, 2, 1, 0, "DB" }, { 38, 0, 1, 0, "DV" }, { 39, 0, 1, 0, "DB" }, { 46, 18, 1, 0, "D" }, { 47, 0, 1, 0, "" }, { 107, 2, 1, 0, "" },
+};
+#define RDN_N (sizeof(RDN_EXP) / sizeof(RDN_EXP[0]))
+static const rdn_exp_t *rdn_exp(uint16_t t) {
+    for (size_t i = 0; i < RDN_N; i++) if (RDN_EXP[i].type == t) return &RDN_EXP[i];
+    return NULL;
+}
+static unsigned rdn_flags(const char *fl) {
+    unsigned f = 0;
+    for (; *fl; fl++)
+        f |= *fl == 'C' ? DNS_RDN_COMPRESS : *fl == 'R' ? DNS_RDN_DECOMPRESS : *fl == 'D' ? DNS_RDN_DOWNCASE : *fl == 'B' ? DNS_RDN_BIND_WIRE : DNS_RDN_VARIABLE;
+    return f;
+}
+
+static void test_wire_rdata_name_table(void) {
+    printf("[TEST] Wire: the RDATA name table agrees with the RFC 3597 / 4034 / 6840 matrix for all 65536 types...\n");
+    size_t rows = 0;
+    for (unsigned t = 0; t < 65536; t++) {
+        const dns_rdata_name_layout_t *r = dns_rdata_name_row((uint16_t)t), *fixed = dns_rdata_name_layout((uint16_t)t);
+        const rdn_exp_t *e = rdn_exp((uint16_t)t);
+        CHECK((r != NULL) == (e != NULL));
+        if (!r || !e) {
+            CHECK(fixed == NULL);
+            continue;
+        }
+        rows++;
+        CHECK(r->type == t && r->skip == e->skip && r->nnames == e->nn && r->tail == e->tail && r->flags == rdn_flags(e->fl));
+        CHECK(fixed == ((r->flags & DNS_RDN_VARIABLE) ? NULL : r));   /* the fixed-layout view leaves NAPTR and A6 out */
+    }
+    CHECK(rows == RDN_N);
+    /* the first name: a fixed skip; NAPTR after ORDER, PREFERENCE and three character-strings; A6 after the suffix; (size_t)-1 when there is none or the fields do not fit */
+    const dns_rdata_name_layout_t *mx = dns_rdata_name_row(15), *naptr = dns_rdata_name_row(35), *a6 = dns_rdata_name_row(38);
+    uint8_t rd[64];
+    memset(rd, 0, sizeof(rd));
+    CHECK(dns_rdata_names_off(mx, rd, 0) == 2 && dns_rdata_names_off(dns_rdata_name_row(33), rd, 0) == 6);
+    uint8_t np[] = { 0, 1, 0, 2, 1, 'U', 3, 'E', '2', 'U', 2, '!', '!', 3, 'a', 1, 'b', 0 };   /* 4 + (1+1) + (1+3) + (1+2), then the name at 13 */
+    CHECK(dns_rdata_names_off(naptr, np, sizeof(np)) == 13);
+    CHECK(dns_rdata_names_off(naptr, np, 13) == 13);             /* handed back as it is: the walk of the name then fails */
+    CHECK(dns_rdata_names_off(naptr, np, 11) == 13 && dns_rdata_names_off(naptr, np, 10) == (size_t)-1);   /* the third string starts at 10 */
+    CHECK(dns_rdata_names_off(naptr, np, 4) == (size_t)-1 && dns_rdata_names_off(naptr, np, 0) == (size_t)-1);
+    uint8_t big[8] = { 0, 0, 0, 0, 255, 0, 0, 0 };
+    CHECK(dns_rdata_names_off(naptr, big, sizeof(big)) == (size_t)-1);   /* the first string runs past the RDATA: no second string to read */
+    uint8_t a6p[4] = { 0, 1, 2, 3 };
+    CHECK(dns_rdata_names_off(a6, a6p, 0) == (size_t)-1);
+    CHECK(dns_rdata_names_off(a6, a6p, 4) == (size_t)-1);        /* prefix length 0: the whole address, no prefix name (RFC 2874 s3.1.1) */
+    a6p[0] = 129;
+    CHECK(dns_rdata_names_off(a6, a6p, 4) == (size_t)-1);        /* more than 128 */
+    a6p[0] = 128;
+    CHECK(dns_rdata_names_off(a6, a6p, 4) == 1);                 /* a full prefix: no suffix octets, the name follows at once */
+    a6p[0] = 1;
+    CHECK(dns_rdata_names_off(a6, a6p, 4) == 17);                /* 127 bits of suffix: 16 octets */
+    a6p[0] = 121;
+    CHECK(dns_rdata_names_off(a6, a6p, 4) == 2);                 /* 7 bits: 1 octet */
+    a6p[0] = 120;
+    CHECK(dns_rdata_names_off(a6, a6p, 4) == 2);
+    a6p[0] = 119;
+    CHECK(dns_rdata_names_off(a6, a6p, 4) == 3);
+}
+
+/* Canonical form (RFC 4034 s6.2 item 3, RFC 6840 s5.1) of every type from the matrix above: fixed fields and everything that is not a name keep
+ * their octets (upper-case 'A' fillers), the names of the D types are lowered, those of the other types keep their case (RFC 3597 s7). */
+static void test_wire_canonical_downcase_matrix(void) {
+    printf("[TEST] Wire: dns_canonical_downcase_rdata lowers the names of the RFC 4034 s6.2 / RFC 6840 s5.1 types and nothing else...\n");
+    static const uint8_t UPPER[] = { 3, 'F', 'O', 'O', 3, 'B', 'A', 'R', 0 };
+    static const uint8_t LOWER[] = { 3, 'f', 'o', 'o', 3, 'b', 'a', 'r', 0 };
+    for (unsigned t = 0; t < 65536; t++) {
+        const rdn_exp_t *e = rdn_exp((uint16_t)t);
+        uint8_t in[160], want[160];
+        size_t n = 0, name_off = 0, nnames = 1, tail = 0;
+        bool lowers = e && strchr(e->fl, 'D') != NULL;
+        if (e && strchr(e->fl, 'V') && t == 35) {            /* NAPTR: ORDER PREFERENCE, "U", "E2U", "!A!B!" (letters that are not a name), then the replacement */
+            static const uint8_t pre[] = { 'A', 'A', 'A', 'A', 1, 'U', 3, 'E', '2', 'U', 5, '!', 'A', '!', 'B', '!' };
+            memcpy(in, pre, sizeof(pre));
+            n = name_off = sizeof(pre);
+        } else if (e && t == 38) {                           /* A6: prefix length 100, a suffix of 4 octets of 'A', the prefix name */
+            in[0] = 100;
+            memset(in + 1, 'A', 4);
+            n = name_off = 5;
+        } else if (e) {
+            memset(in, 'A', e->skip);
+            n = name_off = e->skip;
+            nnames = e->nn;
+            tail = e->tail;
+        }
+        for (size_t k = 0; k < nnames; k++) { memcpy(in + n, UPPER, sizeof(UPPER)); n += sizeof(UPPER); }
+        memset(in + n, 'A', tail);
+        n += tail;
+        if (t == 30) { in[n++] = 'A'; in[n++] = 'B'; }       /* NXT: the type bitmap after the name is not a name */
+        memcpy(want, in, n);
+        if (lowers)
+            for (size_t k = 0; k < nnames; k++) memcpy(want + name_off + k * sizeof(UPPER), LOWER, sizeof(LOWER));
+        dns_canonical_downcase_rdata((uint16_t)t, in, n);
+        if (memcmp(in, want, n) != 0) { g_failed++; g_checks++; printf("  [FAIL] %s:%d: type %u canonical RDATA differs\n", __FILE__, __LINE__, t); }
+        else g_checks++;
+        /* any cut of the same RDATA is handled without reading outside it (ASan) and never lowers more than the whole one */
+        if (e && t < 256) {
+            for (size_t cut = 0; cut < n; cut += 3) {
+                uint8_t part[160];
+                memcpy(part, in, cut);
+                dns_canonical_downcase_rdata((uint16_t)t, part, cut);
+            }
+        }
+    }
+    /* a label longer than 63 ends the walk: after a good first name the second one stays as it is, and a broken first name is left whole */
+    uint8_t soa[] = { 1, 'A', 0, 64, 0, 0, 0, 2, 'B', 'C', 0 };
+    dns_canonical_downcase_rdata(6, soa, sizeof(soa));
+    CHECK(soa[1] == 'a');
+    uint8_t soa3[] = { 64, 'A', 0, 1, 'B', 0 };
+    dns_canonical_downcase_rdata(6, soa3, sizeof(soa3));
+    CHECK(soa3[1] == 'A' && soa3[4] == 'B');
+    uint8_t soa2[] = { 1, 'A', 0, 1, 'B', 0 };
+    dns_canonical_downcase_rdata(6, soa2, sizeof(soa2));
+    CHECK(soa2[1] == 'a' && soa2[4] == 'b');
+    uint8_t mx2[] = { 0, 1 };
+    dns_canonical_downcase_rdata(15, mx2, sizeof(mx2));
+    CHECK(mx2[0] == 0 && mx2[1] == 1);
+}
+
+/* R5-A: the one list of TSIG Error names (RFC 8945 s3; BADMODE BADNAME BADALG are RFC 2930 s2.6) */
+static void test_wire_tsig_error_name(void) {
+    printf("[TEST] Wire: dns_tsig_error_name for every 16-bit value...\n");
+    for (unsigned e = 0; e < 65536; e++) {
+        const char *n = dns_tsig_error_name((uint16_t)e);
+        switch (e) {
+        case 16: CHECK_STR(n, "BADSIG"); break;
+        case 17: CHECK_STR(n, "BADKEY"); break;
+        case 18: CHECK_STR(n, "BADTIME"); break;
+        case 19: CHECK_STR(n, "BADMODE"); break;
+        case 20: CHECK_STR(n, "BADNAME"); break;
+        case 21: CHECK_STR(n, "BADALG"); break;
+        case 22: CHECK_STR(n, "BADTRUNC"); break;
+        default: CHECK(n == NULL);   /* NOERROR (0), BADVERS (16 is BADSIG in a TSIG), BADCOOKIE (23) and the rest: the caller's own words */
+        }
+    }
+}
+
 static void test_wire_is_meta_rrtype_checks(void) {
     printf("[TEST] Wire: is_meta_rrtype for pseudo types and standard types...\n");
     CHECK(is_meta_rrtype(41) == true);  // OPT
@@ -3848,6 +4062,10 @@ int main(void) {
     
     test_wire_format_type_name_various_types();
     test_wire_get_type_code_mnemonics();
+    test_wire_type_mnemonic_table();
+    test_wire_rdata_name_table();
+    test_wire_canonical_downcase_matrix();
+    test_wire_tsig_error_name();
     test_wire_is_meta_rrtype_checks();
     test_wire_hex_char_to_val_and_hex_decode();
     test_wire_compare_canonical_name_ordering();

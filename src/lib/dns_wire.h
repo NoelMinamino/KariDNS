@@ -662,20 +662,52 @@ bool parse_ttl_strict(const char *ttl_str, uint64_t max, uint32_t *out);
 /* SOA serial from text, as BIND 9.20 reads it (digits only, 0..4294967295); *err: 0 ok, 1 not a number or empty, 2 out of range (may be NULL) */
 bool parse_soa_serial_strict(const char *s, uint32_t *out, int *err);
 
-/* S5 Phase B: where domain names sit in the RDATA of the types the server reads names from, and which of them
- * serialize_dns_record() compresses. This is the single table the zone image (dns_zone_image.c) uses to write
- * RDATA stored uncompressed: `skip` octets of fixed fields, then `nnames` consecutive domain names. The names are
- * compressed (RFC 1035 §4.1.4) only when `compress` is set: NS MD MF CNAME MB MG MR PTR (§3.3), MX (§3.3.9),
- * SOA (§3.3.13) and MINFO (§3.3.7), exactly the types serialize_dns_record() passes a compress_ctx_t for. Every
- * other type is written uncompressed (RFC 3597 §4, RFC 2782 for SRV, RFC 4034 §4.1.1 / §3.1.7 for NSEC / RRSIG,
- * RFC 6672 §2.1 for DNAME). NULL: the type has no leading domain name. */
+/* R5-A: the one table of where domain names sit in the RDATA of the types the server reads names from (S5 Phase B started it for the
+ * zone image).  A row says: `skip` octets of fixed fields, then `nnames` consecutive domain names, then `tail` fixed octets (SOA);
+ * `flags` says what each walker may do with those names.  The walkers read the same row:
+ *   dns_canonical_downcase_rdata()      DNS_RDN_DOWNCASE
+ *   serialize_dns_record() / the zone image (dns_zone_image.c)   DNS_RDN_COMPRESS
+ *   shift_ptrs() (dns_cookie_client.c)  DNS_RDN_DECOMPRESS
+ *   dag_check_rdata() (tools/dag.c)     DNS_RDN_BIND_WIRE
+ * The four sets are different on purpose, each one has its own RFC text (a type is not "in" or "out" of a single list):
+ *   DNS_RDN_COMPRESS    the names serialize_dns_record() compresses (RFC 1035 §4.1.4): only the "well-known" types of RFC 3597 §4, those
+ *                       defined in RFC 1035 that hold names: NS MD MF CNAME MB MG MR PTR MX SOA MINFO.  Every other type is written
+ *                       uncompressed (RFC 3597 §4: "servers MUST NOT compress domain names embedded in the RDATA of types that are
+ *                       class-specific or not well-known"; RFC 2782 SRV, RFC 4034 §4.1.1 / §3.1.7 RRSIG / NSEC, RFC 6672 §2.1 DNAME).
+ *   DNS_RDN_DECOMPRESS  RFC 3597 §4, what a receiver does: it MUST decompress the names of the well-known types (the set above) and SHOULD
+ *                       also decompress RP AFSDB RT SIG PX NXT NAPTR SRV.  KX, DNAME, A6, RRSIG, NSEC are not there: their RFCs
+ *                       (RFC 2230, RFC 6672, RFC 2874, RFC 4034) never allowed a pointer in the RDATA.
+ *   DNS_RDN_DOWNCASE    RFC 4034 §6.2 item 3 (canonical form: the names in the RDATA are lower case) for NS MD MF CNAME SOA MB MG MR PTR
+ *                       MINFO MX RP AFSDB RT SIG PX NXT NAPTR KX SRV DNAME A6 RRSIG, as RFC 6840 §5.1 corrects the list: HINFO holds
+ *                       no name (it is not here) and NSEC's next domain name is NOT lowered (RRSIG's signer name is).  Types that are
+ *                       not in the list keep their case (RFC 3597 §7): NSAP-PTR, LP (RFC 6742), TALINK, ...
+ *   DNS_RDN_BIND_WIRE   the types whose RDATA layout BIND 9.20 (dns_rdata_fromwire()) enforces and dag reports as "malformed" like dig:
+ *                       tools/dag.c, T-12.  It is a fact about dig, not an RFC list (DNAME and KX are there, SIG PX NXT NSEC are not).
+ *   DNS_RDN_VARIABLE    where the first name starts depends on the RDATA (NAPTR RFC 3403 §4.1: three <character-string>s; A6 RFC 2874
+ *                       §3.1.1: prefix length, then a suffix of ceil((128 - prefix) / 8) octets): `skip` is 0 and dns_rdata_names_off() says
+ *                       where.  dns_rdata_name_layout() leaves these rows out (its callers know only a fixed `skip`); dns_rdata_name_row()
+ *                       returns every row.
+ * Rows are sorted by `type` (bisected); tests/test_wire_helpers.c holds the same matrix by hand and compares all 65536 types with it. */
+#define DNS_RDN_COMPRESS 0x01
+#define DNS_RDN_DECOMPRESS 0x02
+#define DNS_RDN_DOWNCASE 0x04
+#define DNS_RDN_VARIABLE 0x08
+#define DNS_RDN_BIND_WIRE 0x10
 typedef struct {
     uint16_t type;
-    uint8_t skip;     /* octets before the first name */
+    uint8_t skip;     /* octets before the first name (0 for DNS_RDN_VARIABLE) */
     uint8_t nnames;   /* consecutive names (1 or 2) */
-    uint8_t compress; /* serialize_dns_record() compresses these names */
+    uint8_t tail;     /* fixed octets after the names (SOA: serial, refresh, retry, expire, minimum: RFC 1035 §3.3.13) */
+    uint8_t flags;    /* DNS_RDN_* */
 } dns_rdata_name_layout_t;
+/* The row of a type whose names start at a fixed `skip` (every row but DNS_RDN_VARIABLE), else NULL */
 const dns_rdata_name_layout_t *dns_rdata_name_layout(uint16_t type);
+/* The row of a type with names in its RDATA (DNS_RDN_VARIABLE rows too), else NULL */
+const dns_rdata_name_layout_t *dns_rdata_name_row(uint16_t type);
+/* The offset of the first name of RDATA rd[0..len) for the row (the row's `skip`, or what NAPTR / A6 compute from their leading fields).  (size_t)-1: the type
+ * has no name in this RDATA (A6 with prefix length 0, RFC 2874 §3.1.1: the whole address is in the suffix) or the leading fields do not fit in len.  An
+ * offset at or past len is returned as it is: the caller's name walk then fails, as it does for a missing name. */
+size_t dns_rdata_names_off(const dns_rdata_name_layout_t *row, const uint8_t *rd, size_t len);
 
 // EDNS
 int parse_edns_opt(const uint8_t *req, size_t req_len,

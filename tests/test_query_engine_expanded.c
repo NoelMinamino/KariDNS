@@ -11229,6 +11229,67 @@ static void test_cookie_client_msg(void) {
         r = ckc_msg_rewrite(m, k, out, sizeof(out), NULL, 0, CKC_RW_DROP, NULL);
         assert(r == k - 11 - bl && out[cn - 11 - bl + 13] == 0xC0 && out[cn - 11 - bl + 14] == 12);
     }
+    /* R5-A: which RDATA pointers move.  RFC 3597 s4: a receiver decompresses the names of the RFC 1035 types (MUST) and of RP AFSDB RT SIG PX NXT NAPTR SRV (SHOULD),
+     * so a pointer in those moves with the RRs behind a changed OPT RR; the other types (KX DNAME A6 RRSIG NSEC NSAP-PTR LP TALINK, ...) never carry one, their
+     * RDATA is not read and a pointer-looking octet pair there stays as it is.  `skip` octets of fixed fields (NAPTR: ORDER, PREFERENCE and three empty
+     * character-strings), then `nn` pointers to the owner of an A RR behind the OPT RR. */
+    {
+        static const struct { uint16_t type; uint8_t skip, nn; bool moves; } prow[] = {
+            { 2, 0, 1, 1 }, { 3, 0, 1, 1 }, { 4, 0, 1, 1 }, { 5, 0, 1, 1 }, { 6, 0, 2, 1 }, { 7, 0, 1, 1 }, { 8, 0, 1, 1 }, { 9, 0, 1, 1 },
+            { 12, 0, 1, 1 }, { 14, 0, 2, 1 }, { 15, 2, 1, 1 }, { 17, 0, 2, 1 }, { 18, 2, 1, 1 }, { 21, 2, 1, 1 }, { 24, 18, 1, 1 }, { 26, 2, 2, 1 },
+            { 30, 0, 1, 1 }, { 33, 6, 1, 1 }, { 35, 7, 1, 1 },
+            { 23, 0, 1, 0 }, { 36, 2, 1, 0 }, { 39, 0, 1, 0 }, { 46, 18, 1, 0 }, { 47, 0, 1, 0 }, { 58, 0, 2, 0 }, { 107, 2, 1, 0 }, { 99, 0, 1, 0 }, { 65, 2, 1, 0 },
+        };
+        static const uint8_t ns1[] = { 3, 'n', 's', '1', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 4, 't', 'e', 's', 't', 0 };
+        static const uint8_t a_rr[] = { 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1 };
+        uint8_t big[28];
+        size_t bl = ckc_option_put(big, sizeof(big), cc, sc, 16);
+        assert(bl == 28);
+        for (size_t i = 0; i < sizeof(prow) / sizeof(prow[0]); i++) {
+            /* the RR under test is in the ANSWER section (a SIG RR in the additional section would make the message one that is not relayed: has_sig), its
+             * pointers point forward to the owner of the A RR behind the OPT RR; the pointer is a pointer at or after the old end of the OPT RR either way */
+            size_t k = ckt_msg(m, 9, 0x81, 0x80, false, 0, NULL, 0);
+            size_t rdl = (size_t)prow[i].skip + 2u * prow[i].nn;
+            size_t a_owner = k + 11 + rdl + 11 + bl;
+            m[k++] = 0; m[k++] = (uint8_t)(prow[i].type >> 8); m[k++] = (uint8_t)prow[i].type; m[k++] = 0; m[k++] = 1;
+            m[k++] = 0; m[k++] = 0; m[k++] = 0; m[k++] = 60;
+            m[k++] = 0; m[k++] = (uint8_t)rdl;
+            size_t rd = k;
+            memset(m + k, 0, prow[i].skip); k += prow[i].skip;
+            for (unsigned q = 0; q < prow[i].nn; q++) { m[k++] = (uint8_t)(0xC0 | (a_owner >> 8)); m[k++] = (uint8_t)a_owner; }
+            size_t opt_at = k;
+            m[k++] = 0; m[k++] = 0; m[k++] = 41; m[k++] = 4; m[k++] = 0xD0; m[k++] = 0; m[k++] = 0; m[k++] = 0; m[k++] = 0;
+            m[k++] = 0; m[k++] = (uint8_t)bl; memcpy(m + k, big, bl); k += bl;
+            assert(k == a_owner);
+            memcpy(m + k, ns1, sizeof(ns1)); k += sizeof(ns1);
+            memcpy(m + k, a_rr, sizeof(a_rr)); k += sizeof(a_rr);
+            m[7] = 1; m[11] = 2;
+            assert(ckc_msg_scan(m, k, &mm) && mm.opt_count == 1 && mm.opt_off == opt_at && mm.opt_end == a_owner && mm.rr_end == k);
+            for (int mode = CKC_RW_KEEP; mode <= CKC_RW_DROP; mode++) {
+                r = ckc_msg_rewrite(m, k, out, sizeof(out), mode == CKC_RW_KEEP ? mine : NULL, mode == CKC_RW_KEEP ? myl : 0, mode, NULL);
+                size_t shift = k - r;
+                if (!(r > 0 && shift == (mode == CKC_RW_KEEP ? bl - myl : 11 + bl))) { fprintf(stderr, "  type %u mode %d: rewrite gave %zu\n", prow[i].type, mode, r); assert(0); }
+                for (unsigned q = 0; q < prow[i].nn; q++) {
+                    size_t at = rd + prow[i].skip + 2u * q;
+                    size_t pt = (size_t)(((out[at] & 0x3F) << 8) | out[at + 1]);
+                    if (pt != (prow[i].moves ? a_owner - shift : a_owner)) { fprintf(stderr, "  type %u pointer %u: %zu\n", prow[i].type, q, pt); assert(0); }
+                }
+            }
+            if (prow[i].moves) {   /* a pointer into the OPT RR is refused where the names are read, and only there */
+                m[rd + prow[i].skip] = 0xC0; m[rd + prow[i].skip + 1] = (uint8_t)opt_at;
+                assert(ckc_msg_rewrite(m, k, out, sizeof(out), NULL, 0, CKC_RW_DROP, NULL) == 0);
+            }
+        }
+        /* NAPTR: a character-string that runs past the RDATA (no name to read) cannot be relocated; the other types have no such field */
+        size_t k = ckt_msg(m, 9, 0x81, 0x80, false, 0, NULL, 0);
+        m[k++] = 0; m[k++] = 0; m[k++] = 41; m[k++] = 4; m[k++] = 0xD0; m[k++] = 0; m[k++] = 0; m[k++] = 0; m[k++] = 0;
+        m[k++] = 0; m[k++] = (uint8_t)bl; memcpy(m + k, big, bl); k += bl;
+        static const uint8_t bad_naptr[] = { 0, 0, 35, 0, 1, 0, 0, 0, 60, 0, 7, 0, 0, 0, 0, 200, 0, 0 };   /* owner root, NAPTR IN, TTL 60, RDATA of 7 octets, the first string 200 */
+        memcpy(m + k, bad_naptr, sizeof(bad_naptr)); k += sizeof(bad_naptr);
+        m[11] = 2;
+        assert(ckc_msg_scan(m, k, &mm));
+        assert(ckc_msg_rewrite(m, k, out, sizeof(out), NULL, 0, CKC_RW_DROP, NULL) == 0);
+    }
     printf("  -> messages passed.\n");
 }
 

@@ -719,6 +719,13 @@ static void test_dag_cli_parsing_helpers_and_error_paths(void) {
     assert(strcmp(rcode_name(23), "BADCOOKIE") == 0);
     assert(rcode_name(999) != NULL);
 
+    /* R5-A: the TSIG Error names come from dns_tsig_error_name(); the rest is the RCODE name as before */
+    assert(strcmp(tsig_rcode_name(16), "BADSIG") == 0 && strcmp(tsig_rcode_name(17), "BADKEY") == 0 && strcmp(tsig_rcode_name(18), "BADTIME") == 0);
+    assert(strcmp(tsig_rcode_name(19), "BADMODE") == 0 && strcmp(tsig_rcode_name(20), "BADNAME") == 0 && strcmp(tsig_rcode_name(21), "BADALG") == 0);
+    assert(strcmp(tsig_rcode_name(22), "BADTRUNC") == 0);
+    assert(strcmp(tsig_rcode_name(0), "NOERROR") == 0 && strcmp(tsig_rcode_name(5), "REFUSED") == 0 && strcmp(tsig_rcode_name(23), "BADCOOKIE") == 0);
+    assert(strcmp(tsig_rcode_name(12), "RESERVED12") == 0 && strcmp(tsig_rcode_name(999), rcode_name(999)) == 0 && strcmp(tsig_rcode_name(999), "?999") == 0);
+
     assert(strcmp(opcode_name(0), "QUERY") == 0);
     assert(strcmp(opcode_name(1), "IQUERY") == 0);
     assert(strcmp(opcode_name(2), "STATUS") == 0);
@@ -1396,6 +1403,60 @@ static void test_txt_like_wire_check(void) {
     printf("  -> TXT-like wire check passed.\n");
 }
 
+/* R5-A: dag_check_rdata() takes the names BIND 9.20 checks from the DNS_RDN_BIND_WIRE rows of the RDATA name table.  Every type is tried with
+ * an RDATA that fits its layout, with one octet too many, with the fixed part only, with one name cut off, and with a pointer where the names
+ * are: the types of the hand-written list (what dns_rdata_fromwire() of BIND parses) are malformed or not accordingly, every other type is never malformed. */
+static void test_bind_rdata_wire_matrix(void) {
+    printf("[TEST] dag: the RDATA names BIND checks (NS MD MF CNAME MB MG MR PTR DNAME MX AFSDB RT KX MINFO RP SOA SRV) for all 65536 types...\n");
+    static const struct { uint16_t type; uint8_t skip, nn, tail; } rows[] = {
+        { 2, 0, 1, 0 }, { 3, 0, 1, 0 }, { 4, 0, 1, 0 }, { 5, 0, 1, 0 }, { 7, 0, 1, 0 }, { 8, 0, 1, 0 }, { 9, 0, 1, 0 }, { 12, 0, 1, 0 }, { 39, 0, 1, 0 },
+        { 15, 2, 1, 0 }, { 18, 2, 1, 0 }, { 21, 2, 1, 0 }, { 36, 2, 1, 0 }, { 14, 0, 2, 0 }, { 17, 0, 2, 0 }, { 6, 0, 2, 20 }, { 33, 6, 1, 0 },
+    };
+    static const uint8_t qname[] = { 1, 'q', 0 };
+    for (unsigned t = 0; t < 65536; t++) {
+        /* what the other branches of dag_check_rdata() decide themselves: A and AAAA by class and length, TXT-like, SVCB / HTTPS, OPT */
+        if (t == 1 || t == 28 || t == 16 || t == 99 || t == 56 || t == 258 || t == 261 || t == 262 || t == 64 || t == 65 || t == 41) continue;
+        size_t ri = 0;
+        bool bind = false;
+        for (size_t i = 0; i < N(rows); i++) if (rows[i].type == t) { bind = true; ri = i; }
+        for (int variant = 0; variant < 6; variant++) {
+            uint8_t pkt[256], rd[100];
+            size_t rl = 0;
+            const unsigned skip = bind ? rows[ri].skip : 0, nn = bind ? rows[ri].nn : 1, tail = bind ? rows[ri].tail : 0;
+            memset(rd, 0, sizeof(rd));
+            rl = skip;
+            bool good = true;
+            switch (variant) {
+            case 0: for (unsigned k = 0; k < nn; k++) { rd[rl++] = 1; rd[rl++] = 'n'; rd[rl++] = 0; } rl += tail; break;   /* fits */
+            case 1: for (unsigned k = 0; k < nn; k++) { rd[rl++] = 1; rd[rl++] = 'n'; rd[rl++] = 0; } rl += tail + 1; good = false; break;   /* one octet more */
+            case 2: good = false; break;                                                                                  /* the fixed part only */
+            case 3: for (unsigned k = 0; k < nn; k++) { rd[rl++] = 1; rd[rl++] = 'n'; rd[rl++] = 0; } rl += tail; rl--; good = false; break;   /* one octet less */
+            case 4: for (unsigned k = 0; k < nn; k++) { rd[rl++] = 0xC0; rd[rl++] = 12; } rl += tail; break;                /* pointers to the question name */
+            default: rd[rl++] = 0xFF; good = false; break;                                                                /* an octet that is no name */
+            }
+            memset(pkt, 0, sizeof(pkt));
+            pkt[2] = 0x84; pkt[5] = 1; pkt[7] = 1;                            /* QR AA, QDCOUNT 1, ANCOUNT 1 */
+            size_t off = 12;
+            memcpy(pkt + off, qname, sizeof(qname)); off += sizeof(qname);
+            pkt[off++] = 0; pkt[off++] = 1; pkt[off++] = 0; pkt[off++] = 1;   /* A IN */
+            pkt[off++] = 0;                                                   /* the owner: the root */
+            pkt[off++] = (uint8_t)(t >> 8); pkt[off++] = (uint8_t)t;
+            pkt[off++] = 0; pkt[off++] = 1;                                   /* IN */
+            off += 4;
+            pkt[off++] = (uint8_t)(rl >> 8); pkt[off++] = (uint8_t)rl;
+            memcpy(pkt + off, rd, rl); off += rl;
+            dag_parse_t ps;
+            dag_parse_message(pkt, off, &ps);
+            assert(!ps.fatal);
+            if (ps.malformed != (bind && !good)) {
+                printf("  type %u variant %d: malformed=%d, expected %d\n", t, variant, (int)ps.malformed, (int)(bind && !good));
+                assert(0);
+            }
+        }
+    }
+    printf("  -> BIND RDATA name matrix passed.\n");
+}
+
 /* The limits of BIND 9.20.30 (CVE-2026-19630) on decompression, as dig applies them: 2 pointers in a row that point at
  * pointers, 128 pointers for one name, 4 pointers per octet of the message.  The pointers live in the RDATA of a NULL
  * record (BIND does not decompress it) and the owner names of the records after it point into them. */
@@ -1504,6 +1565,7 @@ int main(void) {
     test_hex_query_opts();
     test_compression_limits();
     test_txt_like_wire_check();
+    test_bind_rdata_wire_matrix();
     test_amtrelay_layout();
     test_idn_like_dig();
     test_dig_compat_formatting();

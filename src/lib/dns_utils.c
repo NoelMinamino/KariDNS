@@ -62,252 +62,143 @@ bool is_meta_rrtype(uint16_t type_code) {
     }
 }
 
+/* The mnemonics the zone parsers and dag accept, sorted by strcmp() (ASCII) order so that type_code_upper() can bisect: one more row
+ * goes in its place, not at the end.  TYPE_NAMES below (sorted by code) is the reverse direction; a unit test checks that the two
+ * tables agree and verify_type_names_sorted() checks the order at start-up.  Each row is a name with its code, no heap, no state. */
+typedef struct { const char *name; uint16_t code; } type_mnemonic_t;
+static const type_mnemonic_t TYPE_MNEMONICS[] = {
+    {"A", 1},
+    {"A6", 38},
+    {"AAAA", 28},
+    {"AFSDB", 18},
+    {"AMTRELAY", 260},
+    {"ANY", 255},
+    {"APL", 42},
+    {"ATMA", 34},
+    {"AVC", 258},
+    {"AXFR", 252},
+    {"BRID", 68},
+    {"CAA", 257},
+    {"CDNSKEY", 60},
+    {"CDS", 59},
+    {"CERT", 37},
+    {"CNAME", 5},
+    {"CSYNC", 62},
+    {"DHCID", 49},
+    {"DLV", 32769},
+    {"DNAME", 39},
+    {"DNSKEY", 48},
+    {"DOA", 259},
+    {"DS", 43},
+    {"DSYNC", 66},
+    {"EID", 31},
+    {"EUI48", 108},
+    {"EUI64", 109},
+    {"GID", 102},
+    {"GPOS", 27},
+    {"HHIT", 67},
+    {"HINFO", 13},
+    {"HIP", 55},
+    {"HTTPS", 65},
+    {"IPSECKEY", 45},
+    {"ISDN", 20},
+    {"IXFR", 251},
+    {"KEY", 25},
+    {"KX", 36},
+    {"L32", 105},
+    {"L64", 106},
+    {"LOC", 29},
+    {"LP", 107},
+    {"MAILA", 254},
+    {"MAILB", 253},
+    {"MB", 7},
+    {"MD", 3},
+    {"MF", 4},
+    {"MG", 8},
+    {"MINFO", 14},
+    {"MR", 9},
+    {"MX", 15},
+    {"NAPTR", 35},
+    {"NID", 104},
+    {"NIMLOC", 32},
+    {"NINFO", 56},
+    {"NS", 2},
+    {"NSAP", 22},
+    {"NSAP-PTR", 23},
+    {"NSEC", 47},
+    {"NSEC3", 50},
+    {"NSEC3PARAM", 51},
+    {"NULL", 10},
+    {"NXNAME", 128},
+    {"NXT", 30},
+    {"OPENPGPKEY", 61},
+    {"OPT", 41},
+    {"PTR", 12},
+    {"PX", 26},
+    {"RESINFO", 261},
+    {"RKEY", 57},
+    {"RP", 17},
+    {"RRSIG", 46},
+    {"RT", 21},
+    {"SIG", 24},
+    {"SINK", 40},
+    {"SMIMEA", 53},
+    {"SOA", 6},
+    {"SPF", 99},
+    {"SRV", 33},
+    {"SSHFP", 44},
+    {"SVCB", 64},
+    {"TA", 32768},
+    {"TALINK", 58},
+    {"TKEY", 249},
+    {"TLSA", 52},
+    {"TSIG", 250},
+    {"TXT", 16},
+    {"UID", 101},
+    {"UINFO", 100},
+    {"UNSPEC", 103},
+    {"URI", 256},
+    {"WALLET", 262},
+    {"WKS", 11},
+    {"X25", 19},
+    {"ZONEMD", 63},
+};
+#define TYPE_MNEMONICS_N (sizeof(TYPE_MNEMONICS) / sizeof(TYPE_MNEMONICS[0]))
+
 /* type_str は大文字の綴り。get_type_code() から呼ぶ */
 static uint16_t type_code_upper(const char *type_str) {
-  switch (type_str[0]) {
-  case 'A':
-    if (strcmp(type_str, "A") == 0)
-      return 1;
-    if (strcmp(type_str, "AAAA") == 0)
-      return 28;
-    if (strcmp(type_str, "AFSDB") == 0)
-      return 18;
-    if (strcmp(type_str, "ATMA") == 0)
-      return 34;
-    if (strcmp(type_str, "A6") == 0)
-      return 38;
-    if (strcmp(type_str, "APL") == 0)
-      return 42;
-    if (strcmp(type_str, "ANY") == 0)
-      return 255;
-    if (strcmp(type_str, "AVC") == 0)
-      return 258;
-    if (strcmp(type_str, "AMTRELAY") == 0)
-      return 260;
-    if (strcmp(type_str, "AXFR") == 0)
-      return 252;
-    break;
-  case 'B':
-    if (strcmp(type_str, "BRID") == 0)
-      return 68;
-    break;
-  case 'C':
-    if (strcmp(type_str, "CNAME") == 0)
-      return 5;
-    if (strcmp(type_str, "CERT") == 0)
-      return 37;
-    if (strcmp(type_str, "CDS") == 0)
-      return 59;
-    if (strcmp(type_str, "CDNSKEY") == 0)
-      return 60;
-    if (strcmp(type_str, "CSYNC") == 0)
-      return 62;
-    if (strcmp(type_str, "CAA") == 0)
-      return 257;
-    break;
-  case 'D':
-    if (strcmp(type_str, "DS") == 0)
-      return 43;
-    if (strcmp(type_str, "DNAME") == 0)
-      return 39;
-    if (strcmp(type_str, "DNSKEY") == 0)
-      return 48;
-    if (strcmp(type_str, "DHCID") == 0)
-      return 49;
-    if (strcmp(type_str, "DOA") == 0)
-      return 259;
-    if (strcmp(type_str, "DLV") == 0)
-      return 32769;
-    if (strcmp(type_str, "DSYNC") == 0)
-      return 66;
-    break;
-  case 'E':
-    if (strcmp(type_str, "EID") == 0)
-      return 31;
-    if (strcmp(type_str, "EUI48") == 0)
-      return 108;
-    if (strcmp(type_str, "EUI64") == 0)
-      return 109;
-    break;
-  case 'G':
-    if (strcmp(type_str, "GPOS") == 0)
-      return 27;
-    if (strcmp(type_str, "GID") == 0)
-      return 102;
-    break;
-  case 'H':
-    if (strcmp(type_str, "HINFO") == 0)
-      return 13;
-    if (strcmp(type_str, "HTTPS") == 0)
-      return 65;
-    if (strcmp(type_str, "HIP") == 0)
-      return 55;
-    if (strcmp(type_str, "HHIT") == 0)
-      return 67;
-    break;
-  case 'I':
-    if (strcmp(type_str, "ISDN") == 0)
-      return 20;
-    if (strcmp(type_str, "IPSECKEY") == 0)
-      return 45;
-    if (strcmp(type_str, "IXFR") == 0)
-      return 251;
-    break;
-  case 'K':
-    if (strcmp(type_str, "KEY") == 0)
-      return 25;
-    if (strcmp(type_str, "KX") == 0)
-      return 36;
-    break;
-  case 'L':
-    if (strcmp(type_str, "LOC") == 0)
-      return 29;
-    if (strcmp(type_str, "L32") == 0)
-      return 105;
-    if (strcmp(type_str, "L64") == 0)
-      return 106;
-    if (strcmp(type_str, "LP") == 0)
-      return 107;
-    break;
-  case 'M':
-    if (strcmp(type_str, "MX") == 0)
-      return 15;
-    if (strcmp(type_str, "MD") == 0)
-      return 3;
-    if (strcmp(type_str, "MF") == 0)
-      return 4;
-    if (strcmp(type_str, "MB") == 0)
-      return 7;
-    if (strcmp(type_str, "MG") == 0)
-      return 8;
-    if (strcmp(type_str, "MR") == 0)
-      return 9;
-    if (strcmp(type_str, "MINFO") == 0)
-      return 14;
-    if (strcmp(type_str, "MAILB") == 0)
-      return 253;
-    if (strcmp(type_str, "MAILA") == 0)
-      return 254;
-    break;
-  case 'N':
-    if (strcmp(type_str, "NS") == 0)
-      return 2;
-    if (strcmp(type_str, "NULL") == 0)
-      return 10;
-    if (strcmp(type_str, "NSAP") == 0)
-      return 22;
-    if (strcmp(type_str, "NSAP-PTR") == 0)
-      return 23;
-    if (strcmp(type_str, "NXT") == 0)
-      return 30;
-    if (strcmp(type_str, "NIMLOC") == 0)
-      return 32;
-    if (strcmp(type_str, "NXNAME") == 0)
-      return 128;
-    if (strcmp(type_str, "NAPTR") == 0)
-      return 35;
-    if (strcmp(type_str, "NSEC") == 0)
-      return 47;
-    if (strcmp(type_str, "NSEC3") == 0)
-      return 50;
-    if (strcmp(type_str, "NSEC3PARAM") == 0)
-      return 51;
-    if (strcmp(type_str, "NINFO") == 0)
-      return 56;
-    if (strcmp(type_str, "NID") == 0)
-      return 104;
-    break;
-  case 'O':
-    if (strcmp(type_str, "OPT") == 0)
-      return 41;
-    if (strcmp(type_str, "OPENPGPKEY") == 0)
-      return 61;
-    break;
-  case 'P':
-    if (strcmp(type_str, "PTR") == 0)
-      return 12;
-    if (strcmp(type_str, "PX") == 0)
-      return 26;
-    break;
-  case 'R':
-    if (strcmp(type_str, "RP") == 0)
-      return 17;
-    if (strcmp(type_str, "RT") == 0)
-      return 21;
-    if (strcmp(type_str, "RKEY") == 0)
-      return 57;
-    if (strcmp(type_str, "RRSIG") == 0)
-      return 46;
-    if (strcmp(type_str, "RESINFO") == 0)
-      return 261;
-    break;
-  case 'S':
-    if (strcmp(type_str, "SOA") == 0)
-      return 6;
-    if (strcmp(type_str, "SRV") == 0)
-      return 33;
-    if (strcmp(type_str, "SIG") == 0)
-      return 24;
-    if (strcmp(type_str, "SINK") == 0)
-      return 40;
-    if (strcmp(type_str, "SSHFP") == 0)
-      return 44;
-    if (strcmp(type_str, "SMIMEA") == 0)
-      return 53;
-    if (strcmp(type_str, "SVCB") == 0)
-      return 64;
-    if (strcmp(type_str, "SPF") == 0)
-      return 99;
-    break;
-  case 'T':
-    if (strcmp(type_str, "TXT") == 0)
-      return 16;
-    if (strcmp(type_str, "TLSA") == 0)
-      return 52;
-    if (strcmp(type_str, "TALINK") == 0)
-      return 58;
-    if (strcmp(type_str, "TKEY") == 0)
-      return 249;
-    if (strcmp(type_str, "TSIG") == 0)
-      return 250;
-    if (strcmp(type_str, "TA") == 0)
-      return 32768;
-    if (strncmp(type_str, "TYPE", 4) == 0) {
-      char *endptr;
-      long tval = strtol(type_str + 4, &endptr, 10);
-      /* the first character must be a digit: strtol alone also takes "TYPE+1" and "TYPE 1" */
-      if (isdigit((unsigned char)type_str[4]) && *endptr == '\0' && tval > 0 && tval <= 65535) {
-        return (uint16_t)tval;
-      }
-      return 0;
+  if (strncmp(type_str, "TYPE", 4) == 0) {
+    /* RFC 3597 5 generic TYPEnnn: no table row starts with "TYPE", so a bad number is simply 0 */
+    char *endptr;
+    long tval = strtol(type_str + 4, &endptr, 10);
+    /* the first character must be a digit: strtol alone also takes "TYPE+1" and "TYPE 1" */
+    if (isdigit((unsigned char)type_str[4]) && *endptr == '\0' && tval > 0 && tval <= 65535) {
+      return (uint16_t)tval;
     }
-    break;
-  case 'U':
-    if (strcmp(type_str, "URI") == 0)
-      return 256;
-    if (strcmp(type_str, "UINFO") == 0)
-      return 100;
-    if (strcmp(type_str, "UID") == 0)
-      return 101;
-    if (strcmp(type_str, "UNSPEC") == 0)
-      return 103;
-    break;
-  case 'W':
-    if (strcmp(type_str, "WKS") == 0)
-      return 11;
-    if (strcmp(type_str, "WALLET") == 0)
-      return 262;
-    break;
-  case 'X':
-    if (strcmp(type_str, "X25") == 0)
-      return 19;
-    break;
-  case 'Z':
-    if (strcmp(type_str, "ZONEMD") == 0)
-      return 63;
-    break;
+    return 0;
+  }
+  size_t lo = 0, hi = TYPE_MNEMONICS_N;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    int c = strcmp(type_str, TYPE_MNEMONICS[mid].name);
+    if (c == 0)
+      return TYPE_MNEMONICS[mid].code;
+    if (c < 0)
+      hi = mid;
+    else
+      lo = mid + 1;
   }
   return 0;
+}
+
+size_t dns_type_mnemonic_count(void) { return TYPE_MNEMONICS_N; }
+
+const char *dns_type_mnemonic_at(size_t i, uint16_t *code) {
+  if (i >= TYPE_MNEMONICS_N)
+    return NULL;
+  if (code)
+    *code = TYPE_MNEMONICS[i].code;
+  return TYPE_MNEMONICS[i].name;
 }
 
 /* RR 型のニーモニックは大文字小文字を区別しない (RFC 1035 §2.3.3, §5.1。BIND/NSD も同じ)。
@@ -491,6 +382,23 @@ const char *dns_rcode_name(unsigned rcode) {
   return rcode < sizeof(names) / sizeof(names[0]) ? names[rcode] : "RCODE";
 }
 
+/* R5-A: the one list of TSIG error names (the RCODE space beyond 15: RFC 8945 §3 "Error" field and the IANA DNS RCODEs registry, RFC 6895 §2.3):
+ * 16 BADSIG, 17 BADKEY, 18 BADTIME (RFC 8945 §5.2), 22 BADTRUNC (RFC 8945 §5.2.2.1), and 19 BADMODE, 20 BADNAME, 21 BADALG of the TKEY
+ * RFC 2930 §2.6.  NULL for the rest, NOERROR (0) included: the callers keep their own words for those (dag prints the RCODE name,
+ * the ACL log says FORMERR, NOTIFY says "malformed TSIG"). */
+const char *dns_tsig_error_name(uint16_t err) {
+  switch (err) {
+  case 16: return "BADSIG";
+  case 17: return "BADKEY";
+  case 18: return "BADTIME";
+  case 19: return "BADMODE";
+  case 20: return "BADNAME";
+  case 21: return "BADALG";
+  case 22: return "BADTRUNC";
+  default: return NULL;
+  }
+}
+
 const char *dns_type_to_string(uint16_t type_code) {
     const char *n = lookup_type_name(type_code);
     if (n) return n;
@@ -515,6 +423,15 @@ static void verify_type_names_sorted(void) {
             fprintf(stderr,
                 "FATAL: TYPE_NAMES is not strictly sorted at index %zu (%u >= %u)\n",
                 i, TYPE_NAMES[i - 1].type, TYPE_NAMES[i].type);
+            abort();
+            /* LCOV_EXCL_STOP */
+        }
+    }
+    for (size_t i = 1; i < TYPE_MNEMONICS_N; i++) {
+        if (strcmp(TYPE_MNEMONICS[i - 1].name, TYPE_MNEMONICS[i].name) >= 0) {
+            /* LCOV_EXCL_START */
+            fprintf(stderr, "FATAL: TYPE_MNEMONICS is not strictly sorted at index %zu (%s >= %s)\n", i, TYPE_MNEMONICS[i - 1].name,
+                    TYPE_MNEMONICS[i].name);
             abort();
             /* LCOV_EXCL_STOP */
         }

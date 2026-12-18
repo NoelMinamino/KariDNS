@@ -72,6 +72,10 @@ int recv_take_rights(struct msghdr *mh, int *out, int cap);
 #endif
 
 uint16_t get_type_code(const char *type_str);
+/* The name-sorted mnemonic table behind get_type_code() (strcmp order, strictly ascending), for the unit test that checks the order and that it agrees
+ * with format_type_name(): the count, and row i (NULL past the end; *code may be NULL). */
+size_t dns_type_mnemonic_count(void);
+const char *dns_type_mnemonic_at(size_t i, uint16_t *code);
 /* The directory part of path ("." without a slash, "/" for a file in the root); malloc()ed, the caller free()s it.  NULL for a NULL path
  * or on out of memory. */
 char *get_base_dir(const char *path);
@@ -86,6 +90,8 @@ const char *dns_class_text(uint16_t qclass, char *buf, size_t buf_size);
 const char *dns_class_literal(uint16_t qclass);
 /* The mnemonic of an RCODE 0..10 (RFC 1035 4.1.1, RFC 2136 2.2, RFC 6895); "RCODE" for the rest */
 const char *dns_rcode_name(unsigned rcode);
+/* The name of a TSIG Error (RFC 8945 §3): 16 BADSIG, 17 BADKEY, 18 BADTIME, 19 BADMODE, 20 BADNAME, 21 BADALG, 22 BADTRUNC; NULL for any other value (0 included) */
+const char *dns_tsig_error_name(uint16_t err);
 
 /* Returns true for QTYPE-only / pseudo-RR "meta-types" (OPT, TKEY, TSIG,
  * IXFR, AXFR, MAILB, MAILA, ANY, and NXNAME per RFC 9824) that MUST NOT be
