@@ -11,7 +11,7 @@
 #  3. AXFR, EDNS version 0, signed: the transfer still works (SOA ... SOA)
 #  4. A query with EDNS version 1 (query path, shared helper): BADVERS
 # 0.7: the other EDNS errors the query path answers FORMERR, found by the same
-# functions (dns_wire.h edns_request_opt_check() / edns_request_option_check() /
+# functions (dns_edns_resp.h edns_request_opt_check() / edns_request_option_check() /
 # edns_request_mqtype_check()) in the same order, before allow-transfer:
 #  5. a malformed COOKIE (RFC 7873 §5.2.2), ECS (RFC 7871 §6, §7.2.1: family,
 #     padding bits), edns-tcp-keepalive with a length (RFC 7828 §3.2.1), MQTYPE-Response

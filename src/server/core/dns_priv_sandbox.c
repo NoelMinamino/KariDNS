@@ -2,7 +2,6 @@
 #include "dns_priv_sandbox.h"
 #include "dns_server_internal.h"
 #include "dns_log.h"
-#include "dns_dnstap.h"
 #include "dns_utils.h"
 
 #include <dirent.h>

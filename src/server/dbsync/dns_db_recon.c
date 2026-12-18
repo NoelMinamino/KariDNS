@@ -20,7 +20,6 @@
 #include "dns_epoch_rcu.h"
 #include "dns_log.h"
 #include "dns_server_internal.h"
-#include "dns_store_status.h"
 
 enum { RTI_PAGE = 1, RTI_BEGIN, RTI_END };
 

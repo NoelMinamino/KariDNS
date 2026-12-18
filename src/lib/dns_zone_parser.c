@@ -1,5 +1,4 @@
 #include "dns_zone_parser.h"
-#include "dns_zone_image.h"
 #include "dns_utils.h"
 #include "dns_diag.h"   /* the codes only (dns_diag_code_t): parse_error_t.diag_code */
 #include "dns_siphash.h"
@@ -3063,18 +3062,6 @@ void zone_arena_destroy(zone_arena_t *arena) {
 }
 
 zone_version_t zone_version_empty;
-
-zone_version_t *zone_version_new(zone_arena_t *builder) {
-  zone_version_t *v = calloc(1, sizeof(*v));
-  if (!v) return NULL;
-  v->image = builder->image;
-  v->heap = true;
-  /* D1a (8.1): recorded when the image is frozen into a version.  0.7 (B1): the blocks the allocator really holds for the version and the image (size
-   * classes, headers), which memory-limit counts; the glue block is added by zone_glue_track_build() the same way */
-  v->bytes = dns_alloc_size(v, sizeof(*v)) + (v->image ? dns_alloc_size(v->image, v->image->total_size) : 0);
-  builder->image = NULL;
-  return v;
-}
 
 zone_version_t *zone_version_new_ext(struct zone_image_s *image, size_t image_bytes, void (*image_free)(void *ref), void *ref) {
   zone_version_t *v = calloc(1, sizeof(*v));

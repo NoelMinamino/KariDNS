@@ -129,6 +129,9 @@ typedef struct zone_image_s {
  * the image never holds a record it cannot serve). `apex` is the zone name. NULL on failure (the cause is logged
  * with syslog); the builder is not modified. */
 zone_image_t *zone_image_freeze(const zone_arena_t *builder, const char *apex);
+/* S5 B-3: make the published version out of a frozen builder: a new heap zone_version_t takes over builder->image (the builder
+ * keeps nothing of it and can be destroyed). NULL on out of memory; the builder still owns the image then. */
+zone_version_t *zone_version_new(zone_arena_t *builder);
 void zone_image_free(zone_image_t *img);
 /* Rebuild a builder from an image: records in file order (zone_image_seq_rr(); the order the zone was frozen in),
  * text RDATA made from the wire form the way AXFR / UPDATE records are (parse_resource_record()), tinydns / tag

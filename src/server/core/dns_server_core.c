@@ -6,7 +6,6 @@
 #include "dns_utils.h"
 #include "dns_said_once.h"
 #include "dns_kq_retry.h"
-#include "dns_siphash.h"
 #include "dns_spin.h"
 #include <arpa/inet.h>
 #include <assert.h>
@@ -66,6 +65,7 @@
 #include "dns_log_state.h"
 #include "dns_catalog_zone.h"
 #include "dns_edns_ecs.h"
+#include "dns_edns_resp.h"
 #include "dns_rrl.h"
 #include "dns_tsig_acl.h"
 #include "dns_priv_sandbox.h"

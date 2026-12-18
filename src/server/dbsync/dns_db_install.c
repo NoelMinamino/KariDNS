@@ -6,13 +6,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "dns_log.h"
 #include <time.h>
 
-#include "dns_axfr_ixfr.h"
 #include "dns_dynamic_update.h"
 #include "dns_utils.h"
-#include "dns_wire.h"
 
 static void set_why(char *why, size_t whylen, const char *msg) {
   if (why && whylen) snprintf(why, whylen, "%s", msg);

@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #endif
 #include "dns_wire.h"
+#include "dns_edns_resp.h"
 #include "dns_config_parser.h"
 #include "dns_tsig_acl.h"
 #include "test_zext.h"

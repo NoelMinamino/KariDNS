@@ -1,0 +1,127 @@
+#!/bin/sh
+# run_layer_lint_test.sh - the layer rule of the C sources and the sibling map (0.8 R3).
+#   1. tests/check_layer_includes.pl passes on this tree: no #include goes to a higher layer (lib < config < zone < db < zoneio < server),
+#      no header base name is used twice, no source sits in the top directory, the tools stay under their ceilings (docs: the script's header);
+#   2. the check fails when it should: on a scratch tree each rule is broken once and the script must exit 1 and name the file
+#      (an upward include, a tool over its ceiling, a collision, a .c in the top directory, a file outside the layers);
+#   3. tests/check_siblings.pl --check-paths passes on this tree (every path of src/SIBLINGS exists), fails on a stale path, and
+#      --diff stays advisory (exit 0).
+# Needs sh and perl only.  Run from anywhere.
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT" || exit 1
+FAIL=0
+ok()  { echo "  [OK] $1"; }
+bad() { echo "  [FAIL] $1"; FAIL=1; }
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/layer_lint.XXXXXX") || exit 1
+trap 'rm -rf "$T"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+LINT="perl $ROOT/tests/check_layer_includes.pl"
+SIB="perl $ROOT/tests/check_siblings.pl"
+
+# 1. this tree
+OUT=$($LINT 2>&1) && ok "this tree: $OUT" || bad "this tree has a layer violation: $OUT"
+
+# 2. a scratch tree, then one rule broken at a time
+mk() {  # mk DIR: a clean tree with one file in each layer, each including the layer below
+    d=$1
+    mkdir -p "$d/src/lib" "$d/src/config" "$d/src/zone" "$d/src/db" "$d/src/zoneio" "$d/src/server/core" "$d/tools" "$d/tests"
+    echo '/* lib */'                                      > "$d/src/lib/dns_a.h"
+    printf '#include "dns_a.h"\n'                         > "$d/src/config/dns_b.h"
+    printf '#include "dns_b.h"\n'                         > "$d/src/zone/dns_c.h"
+    printf '#include "dns_c.h"\n'                         > "$d/src/db/dns_d.h"
+    printf '#include "dns_d.h"\n'                         > "$d/src/zoneio/dns_e.h"
+    printf '#include "dns_e.h"\n#include "dns_a.h"\n'     > "$d/src/server/core/dns_f.h"
+    printf '#include "dns_a.h"\n#include <stdio.h>\n'     > "$d/tools/dag_x.c"
+    printf '#include "dns_d.h"\n'                         > "$d/tools/karicheck.c"
+    printf '#include "dns_e.h"\n'                         > "$d/tools/karidns_zone.c"
+    mkdir -p "$d/src"; printf '[f]\nnote: n\nsrc/lib/dns_a.h\n' > "$d/src/SIBLINGS"
+}
+expect_fail() {  # expect_fail "what" DIR PATTERN
+    OUT=$($LINT --root "$2" 2>&1); RC=$?
+    if [ $RC -eq 1 ] && printf '%s\n' "$OUT" | grep -q -- "$3"; then ok "$1 is caught"; else bad "$1 not caught (rc=$RC): $OUT"; fi
+}
+
+mk "$T/clean"
+OUT=$($LINT --root "$T/clean" 2>&1) && ok "the scratch tree is clean" || bad "the scratch tree is not clean: $OUT"
+
+mk "$T/up";    echo '#include "dns_b.h"' >> "$T/up/src/lib/dns_a.h"
+expect_fail "an include from lib to config" "$T/up" 'src/lib/dns_a.h:2: includes dns_b.h'
+mk "$T/up2";   echo '#include "dns_f.h"' >> "$T/up2/src/zoneio/dns_e.h"
+expect_fail "an include from zoneio to server" "$T/up2" 'src/zoneio/dns_e.h:2: includes dns_f.h'
+mk "$T/up3";   echo '#include "../../src/config/dns_b.h"' >> "$T/up3/src/lib/dns_a.h"
+expect_fail "an include by a path (base name decides)" "$T/up3" 'src/lib/dns_a.h:2: includes dns_b.h'
+mk "$T/tool";  echo '#include "dns_f.h"' >> "$T/tool/tools/karidns_zone.c"
+expect_fail "a tool that includes a server header" "$T/tool" 'tools/karidns_zone.c:2: includes dns_f.h'
+mk "$T/tool2"; echo '#include "dns_c.h"' >> "$T/tool2/tools/dag_x.c"
+expect_fail "dag over its ceiling (lib only)" "$T/tool2" 'tools/dag_x.c:3: includes dns_c.h'
+mk "$T/tool3"; echo '#include "dns_e.h"' >> "$T/tool3/tools/karicheck.c"
+expect_fail "karicheck over its ceiling (db)" "$T/tool3" 'tools/karicheck.c:2: includes dns_e.h'
+mk "$T/coll";  echo '/* twin */' > "$T/coll/tools/dns_a.h"
+expect_fail "a header base name used twice" "$T/coll" 'collides with'
+mk "$T/top";   echo 'int x;' > "$T/top/stray.c"
+expect_fail "a .c in the top directory" "$T/top" 'stray.c: a .c / .h file in the top directory'
+mk "$T/dir";   mkdir "$T/dir/src/other"; echo 'int y;' > "$T/dir/src/other/dns_g.c"
+expect_fail "a file outside the layer directories" "$T/dir" 'src/other/dns_g.c: not in a known layer'
+
+mk "$T/anglenos"; echo '#include"dns_b.h"' >> "$T/anglenos/src/lib/dns_a.h"
+expect_fail "an include without a space after #include" "$T/anglenos" 'src/lib/dns_a.h:2: includes dns_b.h'
+mk "$T/angle"; echo '#include <dns_b.h>' >> "$T/angle/src/lib/dns_a.h"
+expect_fail "an include in angle brackets" "$T/angle" 'src/lib/dns_a.h:2: includes dns_b.h'
+mk "$T/toolh"; printf '#include "shared_x.h"\n' >> "$T/toolh/tools/dag_x.c"; printf '#include "dns_b.h"\n' > "$T/toolh/tools/shared_x.h"
+expect_fail "dag -> tools/ header -> config header (the ceiling is transitive)" "$T/toolh" 'tools/shared_x.h:1: includes dns_b.h'
+mk "$T/toolh2"; echo '#include "dag_t.h"' >> "$T/toolh2/src/lib/dns_a.h"; echo '/* tool */' > "$T/toolh2/tools/dag_t.h"
+expect_fail "src/ including a tools/ header" "$T/toolh2" 'src/lib/dns_a.h:2: includes dag_t.h'
+mk "$T/toolh3"; printf '#include "shared_y.h"\n' >> "$T/toolh3/tools/karicheck.c"; printf '#include "dns_d.h"\n' > "$T/toolh3/tools/shared_y.h"
+OUT=$($LINT --root "$T/toolh3" 2>&1) && ok "a tools/ header under the ceiling of its includer is quiet" || bad "a tools/ header under its ceiling was refused: $OUT"
+
+# only the tracked files count where git is there: an untracked scratch file passes, the same file added fails
+mk "$T/git_untracked"
+if command -v git >/dev/null 2>&1 && git -C "$T/git_untracked" init -q . >/dev/null 2>&1; then
+    G="git -C $T/git_untracked"
+    $G add -A >/dev/null 2>&1
+    echo 'int x;' > "$T/git_untracked/scratch.c"
+    OUT=$($LINT --root "$T/git_untracked" 2>&1) && ok "an untracked scratch.c in the top directory is ignored" || bad "an untracked scratch.c failed the check: $OUT"
+    OUT=$($LINT --all-files --root "$T/git_untracked" 2>&1); RC=$?
+    [ $RC -eq 1 ] && ok "--all-files looks at the untracked file too" || bad "--all-files did not fail on scratch.c (rc=$RC): $OUT"
+    $G add scratch.c >/dev/null 2>&1
+    expect_fail "a tracked scratch.c in the top directory" "$T/git_untracked" 'scratch.c: a .c / .h file in the top directory'
+else
+    # no git in this VM (e.g. coverage image): stub `git ls-files -z` so the tracked-vs-untracked path still runs without skipping
+    mkdir -p "$T/fakebin" "$T/git_untracked/.git"
+    cat > "$T/fakebin/git" <<'EOF'
+#!/bin/sh
+exec perl -e 'open my $f, "<", $ENV{FAKE_GIT_LIST} or exit 1; while (<$f>) { chomp; print "$_\0" if length; }'
+EOF
+    chmod +x "$T/fakebin/git"
+    (cd "$T/git_untracked" && find src tools -name '*.[ch]') > "$T/tracked.list"
+    echo 'int x;' > "$T/git_untracked/scratch.c"
+    OUT=$(PATH="$T/fakebin:$PATH" FAKE_GIT_LIST="$T/tracked.list" $LINT --root "$T/git_untracked" 2>&1) && ok "an untracked scratch.c in the top directory is ignored (stub git)" || bad "an untracked scratch.c failed the check: $OUT"
+    OUT=$(PATH="$T/fakebin:$PATH" FAKE_GIT_LIST="$T/tracked.list" $LINT --all-files --root "$T/git_untracked" 2>&1); RC=$?
+    [ $RC -eq 1 ] && ok "--all-files looks at the untracked file too (stub git)" || bad "--all-files did not fail on scratch.c (rc=$RC): $OUT"
+    echo 'scratch.c' >> "$T/tracked.list"
+    OUT=$(PATH="$T/fakebin:$PATH" FAKE_GIT_LIST="$T/tracked.list" $LINT --root "$T/git_untracked" 2>&1); RC=$?
+    if [ $RC -eq 1 ] && printf '%s\n' "$OUT" | grep -q -- 'scratch.c: a .c / .h file in the top directory'; then ok "a tracked scratch.c in the top directory is caught (stub git)"; else bad "a tracked scratch.c not caught (rc=$RC): $OUT"; fi
+fi
+
+# a downward include and a tool inside its ceiling stay quiet (done by the clean tree: karicheck -> db, karidns_zone -> zoneio, dag -> lib)
+
+# 3. the sibling map
+OUT=$($SIB --check-paths 2>&1) && ok "src/SIBLINGS: $OUT" || bad "src/SIBLINGS has a stale path: $OUT"
+OUT=$($SIB --root "$T/clean" --check-paths 2>&1) && ok "the scratch map is accepted" || bad "the scratch map is refused: $OUT"
+mk "$T/stale"; echo 'src/lib/no_such_file.c' >> "$T/stale/src/SIBLINGS"
+OUT=$($SIB --root "$T/stale" --check-paths 2>&1); RC=$?
+if [ $RC -eq 1 ] && printf '%s\n' "$OUT" | grep -q 'no_such_file.c: no such file'; then ok "a stale path is caught"; else bad "a stale path is not caught (rc=$RC): $OUT"; fi
+mk "$T/nonote"; printf '[g]\nsrc/lib/dns_a.h\n' >> "$T/nonote/src/SIBLINGS"
+OUT=$($SIB --root "$T/nonote" --check-paths 2>&1); RC=$?
+if [ $RC -eq 1 ] && printf '%s\n' "$OUT" | grep -q '\[g\]: no note'; then ok "a family without a note is caught"; else bad "a family without a note is not caught (rc=$RC): $OUT"; fi
+OUT=$($SIB --root "$T/clean" src/lib/dns_a.h tests/unrelated.c 2>&1); RC=$?
+if [ $RC -eq 0 ] && printf '%s\n' "$OUT" | grep -q '^\[f\] touched: src/lib/dns_a.h'; then ok "FILE names the family (advisory, exit 0)"; else bad "FILE listing failed (rc=$RC): $OUT"; fi
+OUT=$($SIB --root "$T/clean" --diff no-such-base 2>&1); RC=$?
+[ $RC -eq 0 ] && ok "--diff with a base that does not exist still exits 0" || bad "--diff exited $RC: $OUT"
+
+[ $FAIL -eq 0 ] && echo "run_layer_lint_test: PASS" || echo "run_layer_lint_test: FAIL"
+exit $FAIL

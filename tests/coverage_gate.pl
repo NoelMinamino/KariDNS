@@ -60,7 +60,7 @@ my %tier_a_files = map { $_ => 1 } (
     "dns_wire.c", "dns_zone_parser.c", "dns_config_parser.c", "dns_tinydns_parser.c",
     "dns_utils.c", "dns_cidr.c", "dns_tsig_acl.c", "dns_query_engine.c",
     "dns_axfr_ixfr.c", "dns_dynamic_update.c", "dns_catalog_zone.c",
-    "dns_rrl.c", "dns_edns_ecs.c"
+    "dns_rrl.c", "dns_edns_ecs.c", "dns_edns_resp.c"
 );
 
 my %tier_b_files = map { $_ => 1 } (

@@ -8,6 +8,7 @@
 #include "dns_catalog_zone.h"
 #include "dns_dnstap.h"
 #include "dns_edns_ecs.h"
+#include "dns_edns_resp.h"
 #include "dns_priv_sandbox.h"
 #include "dns_dynamic_update.h"
 #include "dns_tsig_acl.h"

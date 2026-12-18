@@ -26,6 +26,7 @@
 #include <openssl/rand.h>
 
 #include "dns_wire.h"
+#include "dns_edns_resp.h"
 #include "dns_utils.h"
 #include "dns_config_parser.h"
 #include "dns_zone_parser.h"

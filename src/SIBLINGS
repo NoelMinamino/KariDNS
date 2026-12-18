@@ -1,0 +1,223 @@
+# src/SIBLINGS - the sibling map (0.8 R3).
+#
+# A fix in one member of a family usually has to reach the others.  Directories cannot say that (a family crosses layers and
+# processes), so this file does.  Read by tests/check_siblings.pl:
+#   perl tests/check_siblings.pl --check-paths        every path below exists (exit 1 if one is stale: renamed or deleted)
+#   perl tests/check_siblings.pl --diff [BASE]        the families a change touches and the other members to look at (advisory: exit 0)
+#   perl tests/check_siblings.pl FILE...              the same for the files named
+#
+# Format: a line `[family]` starts a family; `note: text` is what must stay in step; every other non-blank, non-# line is one
+# repo-relative path.  A path that ends in `/` is a directory (a member is any file under it).  A file may be in several families.
+
+[query-serving-paths]
+note: UDP (udp_one), TCP (worker_thread_func), the async I/O pool and the entry wrappers of the engine answer the same request; park and not_ready blocks are repeated between UDP and TCP.
+src/server/core/dns_server_core.c
+src/server/query/dns_query_engine.c
+src/server/query/dns_query_engine.h
+src/server/core/dns_park.c
+src/server/core/dns_park.h
+tests/test_server_core.c
+tests/test_query_engine_expanded.c
+tests/run_not_ready_answer_test.sh
+tests/run_tcp_adversary_test.sh
+tests/run_udp_oversize_test.sh
+
+[opcodes-and-not-ready]
+note: QUERY, NOTIFY in / out, UPDATE, AXFR, IXFR and the not_ready answers of each opcode: a change of one opcode's gate (ACL, TSIG, REFUSED / NOTIMP / SERVFAIL rules) is checked in the others.
+src/server/query/dns_query_engine.c
+src/server/xfr/dns_dynamic_update.c
+src/server/xfr/dns_dynamic_update.h
+src/server/xfr/dns_axfr_ixfr.c
+src/server/xfr/dns_axfr_ixfr.h
+src/server/xfr/dns_catalog_zone.c
+src/server/core/dns_server_core.c
+tests/test_dynamic_update_engine.c
+tests/test_axfr_ixfr_engine.c
+tests/run_notify_source_test.sh
+tests/run_not_ready_answer_test.sh
+tests/run_update_secondary_refused_test.sh
+
+[edns-error-responses]
+note: RFC 6891 §7: an error response is cut after the question section before OPT is appended; QUERY, AXFR / IXFR and the core's error paths call the same builders (dns_edns_resp.c).
+src/server/query/dns_edns_resp.c
+src/server/query/dns_edns_resp.h
+src/server/query/dns_edns_ecs.c
+src/lib/dns_wire.c
+src/lib/dns_wire.h
+src/server/query/dns_query_engine.c
+src/server/xfr/dns_axfr_ixfr.c
+src/server/core/dns_server_core.c
+tests/test_wire_helpers.c
+tests/test_asan_overflow.c
+tests/test_edns_ecs_engine.c
+tests/run_xfr_badvers_test.sh
+tests/run_xfr_request_shape_test.sh
+
+[tsig-verify]
+note: RFC 8945 verification and its error mapping (BADSIG / BADKEY / BADTIME, the cases with omitted fields) are repeated by the ACL, the transfers, NOTIFY answers and dag.
+src/lib/dns_wire.c
+src/config/dns_tsig_acl.c
+src/server/xfr/dns_axfr_ixfr.c
+src/server/xfr/dns_dynamic_update.c
+tools/dag.c
+tools/dag_trace_common.c
+tools/dag_tsig_client.c
+tests/run_tsig_error_matrix_test.sh
+tests/run_axfr_multikey_tsig_test.sh
+tests/run_dag_axfr_tsig_unsigned_intermediate_test.sh
+
+[zone-formats-and-rdata]
+note: the RR types are spelled out in each member (parser, generic \# of RFC 3597, tinydns ':', lint, text writer, rows, render, PowerDNS reader, karicheck, dag print_rdata); a new or changed type goes through all of them.
+src/lib/dns_zone_parser.c
+src/lib/dns_zone_parser.h
+src/lib/dns_tinydns_parser.c
+src/lib/dns_wire.c
+src/zone/dns_zone_lint.c
+src/zone/dns_zone_image.c
+src/zoneio/dns_zone_text.c
+src/zoneio/dns_zone_rows.c
+src/zoneio/dns_zone_render.c
+src/zoneio/dns_zone_import.c
+src/zoneio/dns_zone_export.c
+src/zoneio/dns_zone_changes.c
+src/db/dns_pdns_reader.c
+tools/karicheck.c
+tools/karidns_zone.c
+tools/dag.c
+tests/test_zone_text.c
+tests/test_zone_import.c
+tests/test_tinydns_parser.c
+tests/test_pdns_reader.c
+tests/test_zone_image.c
+tests/run_karicheck_codes_test.sh
+
+[db-drivers]
+note: SQLite3 and PostgreSQL behind db_driver_t: a driver function is added or changed in both, and the _pg tests mirror the SQLite3 tests.
+src/db/dns_db_driver.h
+src/db/dns_db_sqlite3.c
+src/db/dns_db_pgsql.c
+src/db/karidns_dbloader.c
+src/db/dns_db_stream.c
+src/db/dns_db_checkproto.c
+db/
+tests/test_db_sqlite3.c
+tests/test_db_pgsql.c
+tests/run_db_sqlite_basic_test.sh
+tests/run_db_pg_fetch_test.sh
+tests/run_db_pg_sqlite_diff_test.sh
+
+[store-modes]
+note: `store` (MAP / COPY) and `store none` take different paths in the zone store, the database store and the transfer store; a change to one mode is checked in the other.
+src/server/store/dns_store.c
+src/server/store/dns_store.h
+src/server/store/dns_db_store.c
+src/server/store/dns_xfr_store.c
+src/server/store/dns_store_status.c
+src/server/dbsync/dns_db_ingest.c
+tests/test_store.c
+tests/test_db_store.c
+tests/test_store_status.c
+tests/run_store_default_parent_test.sh
+
+[rcu-and-park]
+note: lock-free design (RCU on C11 atomics, no mutex): memory orders, epoch advance and grace periods, the parked-query life cycle; TSan and the arm64 ordering check cover the members together.
+src/server/core/dns_epoch_rcu.c
+src/server/core/dns_epoch_rcu.h
+src/server/core/dns_snapshot_rcu.c
+src/server/core/dns_snapshot_rcu.h
+src/server/core/dns_park.c
+src/server/core/dns_park.h
+src/server/store/dns_store.c
+tests/test_epoch_rcu.c
+tests/test_park.c
+tests/test_snapshot_rebuild.c
+tests/run_rcu_tsan_units_test.sh
+
+[logging-and-diag]
+note: the library front end (dns_log.h, dns_utils.c) and the server channel runtime (dns_log.c, dns_log_state.c) share the klog_ names; diagnostic codes (dns_diag_codes.h) are used by the parser, karicheck and the loader.
+src/lib/dns_log.h
+src/lib/dns_utils.c
+src/lib/dns_diag.c
+src/lib/dns_diag.h
+src/lib/dns_diag_codes.h
+src/server/core/dns_log.c
+src/server/core/dns_log_state.c
+src/server/core/dns_log_state.h
+src/zoneio/dns_zone_msg.c
+tests/run_logging_test.sh
+tests/run_log_events_test.sh
+tests/check_diag_codes.pl
+tests/check_log_twins.pl
+
+[capsicum-sandbox]
+note: Capsicum, the Backend acquires no new I/O: every cap_rights_limit / cap_enter site and every fd the Backend receives; grep src/server/ for cap_ when one of them changes.
+src/server/core/dns_priv_sandbox.c
+src/server/core/dns_priv_sandbox.h
+src/server/core/dns_server_core.c
+src/server/core/dns_plugin_sup.c
+src/server/core/dns_dnstap.c
+src/server/core/dns_log.c
+src/server/dbsync/dns_db_ingest.c
+src/server/store/dns_db_store.c
+tests/run_capsicum_axfr_test.sh
+tests/run_capsicum_enosys_test.sh
+
+[dag-output-modes]
+note: dag prints the same answer in the normal, +short, +yaml and +multiline formats; a change of one output is checked in the others and against dig.
+tools/dag.c
+tools/dag_output_yaml.c
+tools/dag_trace.c
+tools/dag_edns_client.c
+tools/dag_iter.c
+tests/run_dag_dig_output_compat_test.sh
+tests/run_dag_multiline_ds_single_line_test.sh
+tests/run_dag_yaml_edns_options_test.sh
+docs/dag.md
+
+[webadmin-auth-and-lifecycle]
+note: login, reauth, TOTP verify / disable and the dispose() / unmount / logout / principal-change life cycle of every view and dialog.
+webadmin/lib/handlers/auth.js
+webadmin/lib/handlers/oidc.js
+webadmin/lib/session.js
+webadmin/lib/oidc.js
+webadmin/ui/js/session.js
+webadmin/ui/js/views/login.js
+webadmin/ui/js/views/totp.js
+webadmin/ui/js/views/account.js
+webadmin/ui/js/views/adminprincipal.js
+webadmin/test/api_auth.test.js
+webadmin/test/it.mjs
+webadmin/test/e2e/gui.mjs
+tests/run_webadmin_gui_test.sh
+
+[signer-and-webadmin-db]
+note: the signer and the WebAdmin both read and write the karidns_* tables, through SQLite3 and PostgreSQL, and both call karidns-zone; a schema, query or locking change reaches both and both drivers.
+db/
+signer/lib/db_pg.js
+signer/lib/db_sqlite.js
+signer/lib/pipeline.js
+webadmin/lib/db.js
+webadmin/lib/pipeline.js
+webadmin/lib/store.js
+node/lib/
+tools/karidns_zone.c
+tests/run_signer_test.sh
+tests/run_signer_pg_test.sh
+tests/run_webadmin_test.sh
+tests/run_webadmin_pg_test.sh
+
+[time-and-sequence]
+note: unsigned timestamp subtraction (guard a stamp in the future, as ATT_FUTURE_TICKS and rate_level() do), the 24-bit frame sequence that wraps and skips 0, a clock that steps backwards, and kern.hz=100 (a 10 ms tick aliases): check every member when one changes.
+src/server/core/dns_park.c
+src/server/core/dns_park.h
+src/server/core/dns_ipc_frame.h
+src/server/core/dns_server_core.c
+tests/test_park.c
+tests/test_server_core.c
+
+[test-registration]
+note: a new test is listed in tests/TEST_MATRIX.md and tests/run_all_suite.sh, built from the Makefile (UT_* lists, the -asan variant, COV_BIN_OBJS for the coverage gate) and counted by tests/coverage_gate.pl.
+tests/TEST_MATRIX.md
+tests/run_all_suite.sh
+tests/coverage_gate.pl
+Makefile

@@ -23,7 +23,6 @@
 #include "dns_zone_image.h"
 #include "dns_utils.h"
 #include "dns_cidr.h"
-#include "dns_tsig_acl.h"
 
 _Static_assert(sizeof(zone_image_name_t) == 24, "zone_image_name_t");
 _Static_assert(sizeof(zone_image_rr_t) == 24, "zone_image_rr_t");
@@ -2220,4 +2219,16 @@ int zone_image_check_limits(const zone_image_t *img, const zone_limits_t *lim, c
     free(types);
     if (rc == -2) snprintf(err, errlen, "out of memory checking the limits of the zone");
     return rc;
+}
+
+zone_version_t *zone_version_new(zone_arena_t *builder) {
+  zone_version_t *v = calloc(1, sizeof(*v));
+  if (!v) return NULL;
+  v->image = builder->image;
+  v->heap = true;
+  /* D1a (8.1): recorded when the image is frozen into a version.  0.7 (B1): the blocks the allocator really holds for the version and the image (size
+   * classes, headers), which memory-limit counts; the glue block is added by zone_glue_track_build() the same way */
+  v->bytes = dns_alloc_size(v, sizeof(*v)) + (v->image ? dns_alloc_size(v->image, v->image->total_size) : 0);
+  builder->image = NULL;
+  return v;
 }

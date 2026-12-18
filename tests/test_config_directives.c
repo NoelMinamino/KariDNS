@@ -1098,7 +1098,7 @@ static void test_zone_program_and_forward(void) {
     expect_reject("program-max-failures not a number", "zone \"d.test\" { type program; program-max-failures x; };");
     expect_reject("program-reload-line not a boolean", "zone \"d.test\" { type program; program-reload-line maybe; };");
     expect_reject("program-reload-line ';' missing", "zone \"d.test\" { type program; program-reload-line yes };");
-    /* 0.6.2: at most PLUG_MAX_ZONES (256) program zones */
+    /* 0.6.2: at most KARIDNS_PROGRAM_ZONES_MAX (256) program zones */
     {
         size_t cap = 300 * 96;
         char *many = malloc(cap);
