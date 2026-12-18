@@ -836,9 +836,11 @@ static void test_tcp_rest_of_answer(void) {
         if (r == 0) r = tcp_rest_send(c);
         assert(r >= 0);
         turns++;
-        struct pollfd p = { .fd = sv[1], .events = POLLIN };
-        assert(poll(&p, 1, 5000) == 1);
-        assert(!tcp_rest_drain(sv[1], got, sizeof(got), &n, &err) || n == sizeof(got));
+        /* while the send is not done, watch its socket too: the window update may come after the reader has emptied its buffer, and then nothing is left to read */
+        struct pollfd p[2] = { { .fd = sv[1], .events = POLLIN }, { .fd = sv[0], .events = (short)(r == 0 ? POLLOUT : 0) } };
+        assert(poll(p, 2, 5000) > 0);
+        if (p[0].revents & (POLLIN | POLLHUP | POLLERR))
+            assert(!tcp_rest_drain(sv[1], got, sizeof(got), &n, &err) || n == sizeof(got));
     }
     assert(r == 1 && turns > 2 && got[0] == 0xFF && got[1] == 0xFF && memcmp(got + 2, msg, sizeof(msg)) == 0);
     tcp_rest_keep(c, msg, sizeof(msg), 0, true, 5000);
