@@ -25,6 +25,7 @@
 #include "dns_query_engine.h"
 #include "dns_server_internal.h"
 #include "dns_dynamic_update.h"
+#include "dns_notify.h"
 #include "dns_catalog_zone.h"
 #include "dns_axfr_ixfr.h"
 #include "dns_rrl.h"

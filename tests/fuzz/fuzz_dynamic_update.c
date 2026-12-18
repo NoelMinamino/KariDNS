@@ -18,6 +18,7 @@
 #include "dns_zone_image.h"
 #include "../test_image_helper.h"
 #include "dns_dynamic_update.h"
+#include "dns_notify.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_epoch_rcu.h"
 #include "dns_server_internal.h"
@@ -72,7 +73,7 @@ size_t resolve_ip_port_to_sockaddr(const char *ip, int port, struct sockaddr_sto
     (void)ip; (void)port; (void)out; return 0;
 }
 
-/* ---- the answer to a NOTIFY (dns_dynamic_update.c): the bytes of a peer, as a UDP datagram and as the reply on a TCP connection ----
+/* ---- the answer to a NOTIFY (dns_notify.c): the bytes of a peer, as a UDP datagram and as the reply on a TCP connection ----
  * An input that starts with 0x7E is such an answer.  A signed NOTIFY to 192.0.2.10 is pending (sent again for every input), so that the ID
  * and the source address can be right: notify_handle_response() then gets as far as the TSIG checks.  The TCP side goes through the framing
  * of notify_tcp_roundtrip() on a socketpair. */

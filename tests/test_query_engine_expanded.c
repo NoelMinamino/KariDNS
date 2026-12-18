@@ -33,7 +33,7 @@
 #include "dns_siphash.h"
 #include "dns_alias.h"
 #include "dns_server_internal.h"
-#include "dns_dynamic_update.h"
+#include "dns_update_apply.h"
 #include "tst_entry.h"
 
 // Mock globals

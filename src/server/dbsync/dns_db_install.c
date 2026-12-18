@@ -8,7 +8,7 @@
 #include <string.h>
 #include <time.h>
 
-#include "dns_dynamic_update.h"
+#include "dns_notify.h"
 #include "dns_utils.h"
 
 static void set_why(char *why, size_t whylen, const char *msg) {

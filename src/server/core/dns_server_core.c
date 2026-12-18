@@ -69,7 +69,7 @@
 #include "dns_rrl.h"
 #include "dns_tsig_acl.h"
 #include "dns_priv_sandbox.h"
-#include "dns_dynamic_update.h"
+#include "dns_notify.h"
 #include "dns_axfr_ixfr.h"
 #include "dns_query_engine.h"
 #include "dns_snapshot_rcu.h"
