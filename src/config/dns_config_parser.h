@@ -119,7 +119,6 @@ typedef struct {
   uint32_t window_seconds;
   uint32_t slip;
   aml_t *exempt_clients;          /* NULL = not written; names are resolved when the parse ends */
-  uint64_t rsv[2];                /* not used: keeps the offsets after this struct in server_config_t and zone_ext_t, so the code of the query path is that of the measured build */
 } rate_limit_config_t;
 
 /* KariDNS alerts { } (options and zone): thresholds the control thread compares with the counters (0.6.1).  The statement names are

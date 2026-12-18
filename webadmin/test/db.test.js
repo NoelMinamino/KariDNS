@@ -243,18 +243,28 @@ test('SQLite3: a COMMIT that waits for a reader of another process is tried agai
 
 test('SQLite3: the wait for the lock ends after busyMs with the busy error of SQLite, and another error is not retried', async () => {
   const { b, dir, done } = sqliteBackend(120);
+  // a clock of the test: a pause moves it by the time asked for and nothing else does.  The lock is the real one (another process holds it), but the pauses must not
+  // depend on how fast the machine is: with the real clock and real timers a loaded VM (kern.hz=100) spends more than the 80 ms that are left of busyMs after the pause of
+  // 40 ms, the wait ends after 5 + 10 + 20 ms and the pauses are [5, 10, 20] (CI flake row 167)
+  let clock = 0;
   const naps = [];
-  b.sleep = (ms) => { naps.push(ms); return new Promise((r) => { setTimeout(r, ms); }); };
+  b.now = () => clock;
+  b.sleep = (ms) => { naps.push(ms); clock += ms; return Promise.resolve(); };
   let holder;
   try {
     holder = await lockHolder(dir);
-    const t0 = Date.now();
     const err = await b.tx({ write: true }, async () => 1).catch((e) => e);
     assert.match(String(err?.message), /database is locked/);
     assert.equal(mapDbError(err).status, 503);
-    assert.ok(Date.now() - t0 >= 50 && Date.now() - t0 < 5000, `${Date.now() - t0} ms`);
-    assert.deepEqual(naps.slice(0, 4), [5, 10, 20, 40], 'the pauses double');
-    assert.ok(naps.every((n) => n <= 100));
+    assert.deepEqual(naps, [5, 10, 20, 40], 'the pauses double; the next one (80 ms, after 75 ms) would be over busyMs');
+    assert.equal(clock, 75);
+    // the pause stops doubling at 100 ms
+    naps.length = 0;
+    clock = 0;
+    b.busyMs = 400;
+    await assert.rejects(b.tx({ write: true }, async () => 1), /database is locked/);
+    assert.deepEqual(naps, [5, 10, 20, 40, 80, 100, 100]);
+    b.busyMs = 120;
     // the lock is let go: the connection is as it was (busy_timeout short again, no transaction left open)
     await holder.release();
     holder = null;
