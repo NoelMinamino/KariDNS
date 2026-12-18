@@ -11,8 +11,8 @@ void syslog(int priority, const char *format, ...) {
     (void)format;
 }
 
-#include "../../dns_wire.h"
-#include "../../dns_zone_parser.h"
+#include "dns_wire.h"
+#include "dns_zone_parser.h"
 
 /* R-33: the text fields decoded from a DNSSEC RR are a valid zone-parser form: when the text encoder accepts them,
  * decoding its output gives the same fields again (text -> wire -> text is stable). */

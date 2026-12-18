@@ -11,8 +11,8 @@
 #include <fcntl.h>
 #include <sys/types.h>
 
-#include "../../dns_zone_parser.h"
-#include "../../dns_zone_image.h"
+#include "dns_zone_parser.h"
+#include "dns_zone_image.h"
 
 // Override syslog to prevent massive disk I/O and CPU usage during fuzzing
 #include <stdarg.h>

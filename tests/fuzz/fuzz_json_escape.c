@@ -17,7 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../dns_diag.h"
+#include "dns_diag.h"
 
 /* the content of a JSON string (without the quotes): only legal escapes, no raw control character or quote, valid UTF-8 (RFC 3629) */
 static bool content_ok(const unsigned char *s, size_t n) {

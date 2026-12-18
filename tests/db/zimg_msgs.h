@@ -16,9 +16,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#include "../../dns_db_stream.h"
-#include "../../dns_zone_image.h"
-#include "../../dns_zone_parser.h"
+#include "dns_db_stream.h"
+#include "dns_zone_image.h"
+#include "dns_zone_parser.h"
 
 static int zi_www_varies;                       /* a test sets it: the address of www follows the serial of the zone (192.0.2.80 + serial % 4), so that two versions differ */
 static inline void zi_silent(const dns_record_t *rec, void *ud) { (void)rec; (void)ud; }

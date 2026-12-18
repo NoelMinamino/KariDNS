@@ -14,7 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../dns_server_internal.h"
+#include "dns_server_internal.h"
 
 #define TEST_ZONE_SLOTS_MAX 512
 

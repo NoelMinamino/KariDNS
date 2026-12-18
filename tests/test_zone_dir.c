@@ -25,8 +25,8 @@
 #include <unistd.h>
 #include <syslog.h>
 
-#include "../dns_config_parser.h"
-#include "../dns_utils.h"
+#include "dns_config_parser.h"
+#include "dns_utils.h"
 #include "db/xfr_mocks.h"
 
 void syslog(int priority, const char *format, ...) {

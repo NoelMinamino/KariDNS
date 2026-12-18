@@ -34,8 +34,8 @@
 #include <sys/time.h>
 #endif
 
-#include "../dns_park.h"
-#include "../dns_db_stream.h"      /* KDB_FETCH_* (the values the rings carry) */
+#include "dns_park.h"
+#include "dns_db_stream.h"      /* KDB_FETCH_* (the values the rings carry) */
 
 static _Atomic int g_checks, g_failed;      /* (the concurrency case checks from several threads) */
 #define CHECK(cond) do { g_checks++; if (!(cond)) { g_failed++; \

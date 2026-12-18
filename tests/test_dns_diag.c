@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
-#include "../dns_diag.c"
+#include "../src/lib/dns_diag.c"
 #include "test_tmpdir.h"
 
 static int g_fail;

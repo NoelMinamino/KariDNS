@@ -19,9 +19,9 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 
-#include "../../dns_wire.h"
-#include "../../dns_zone_parser.h"
-#include "../../dns_zone_image.h"
+#include "dns_wire.h"
+#include "dns_zone_parser.h"
+#include "dns_zone_image.h"
 
 int open_via_dir_cache(const char *path, int flags, mode_t mode, bool writable) {
     (void)mode; (void)writable;

@@ -29,7 +29,7 @@ G=$(sed -n "s/^export const GUI_VERSION = '\([^']*\)';.*/\1/p" webadmin/ui/js/ve
 [ "$G" = "$V" ] && ok "webadmin/ui/js/version.js is $V" || bad "webadmin/ui/js/version.js says '$G', VERSION says $V"
 
 # no number of its own anywhere else
-L=$(grep -n -E '#define KARIDNS_VERSION "' ./*.c ./*.h tools/*.c tools/*.h | grep -v '"dev"')
+L=$(grep -n -E '#define KARIDNS_VERSION "' src/*/*.c src/*/*.h src/*/*/*.c src/*/*/*.h tools/*.c tools/*.h | grep -v '"dev"')
 [ -z "$L" ] && ok "the C fallbacks of KARIDNS_VERSION are \"dev\"" || bad "a C source defines a number: $L"
 L=$(grep -n -E "VERSION = '[0-9]" signer/lib/*.js webadmin/lib/*.js node/lib/*.js)
 [ -z "$L" ] && ok "signer and webadmin read their package.json" || bad "a Node module holds a number: $L"

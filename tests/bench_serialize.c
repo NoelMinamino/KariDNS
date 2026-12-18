@@ -6,7 +6,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include "../dns_wire.h"
+#include "dns_wire.h"
 static uint32_t bench_parse_dnssec_time(const char *str) {
     int year, month, day, hour, min, sec;
     if (sscanf(str, "%4d%2d%2d%2d%2d%2d", &year, &month, &day, &hour, &min, &sec) != 6) {
@@ -23,7 +23,7 @@ static uint32_t bench_parse_dnssec_time(const char *str) {
     int64_t total_seconds = days_since_epoch * 86400LL + hour * 3600LL + min * 60LL + sec;
     return (uint32_t)total_seconds;
 }
-#include "../dns_zone_parser.h" // For parse_dnssec_time
+#include "dns_zone_parser.h" // For parse_dnssec_time
 #include <fcntl.h>
 #include <unistd.h>
 

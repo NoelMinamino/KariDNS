@@ -15,7 +15,7 @@
 #include <stdio.h>
 #include <limits.h>
 
-#include "../../dns_db_supervisor.h"
+#include "dns_db_supervisor.h"
 
 /* what dns_priv_sandbox.c and dns_utils.c take from the server: not used here (as in tests/test_db_supervisor.c) */
 char g_startup_cwd[PATH_MAX];

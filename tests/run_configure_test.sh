@@ -27,7 +27,8 @@ trap 'exit 1' HUP INT TERM
 
 # the scratch tree: the sources and the headers (make -n needs them), no objects
 mkdir -p "$T/tools"
-cp "$ROOT"/*.c "$ROOT"/*.h "$ROOT/Makefile" "$ROOT/VERSION" "$ROOT/configure" "$T/"
+cp "$ROOT/Makefile" "$ROOT/VERSION" "$ROOT/configure" "$T/"
+(cd "$ROOT" && tar -cf - $(find src -name '*.[ch]')) | tar -xf - -C "$T"
 cp "$ROOT"/tools/*.c "$ROOT"/tools/*.h "$T/tools/"
 cd "$T" || exit 1
 
@@ -293,7 +294,7 @@ PROBE
 probe() {   # configure arguments: the three strings the headers give with the flags configure wrote
     cfg --with-db-drivers=none --march=none "$@" || return 1
     _fl=$(sed -n 's/^CFLAGS += //p' config.mk)
-    eval "$REALCC $_fl -I. probe.c -o probe.out" 2> "$T/probe.err" && ./probe.out | tr '\n' ' '
+    eval "$REALCC $_fl -Isrc/lib -Isrc/config probe.c -o probe.out" 2> "$T/probe.err" && ./probe.out | tr '\n' ' '
 }
 P=$(probe); R="/usr/local/libexec/karidns-dbloader /usr/local/etc/ssl/cert.pem /usr/local/share/certs/ca-root-nss.crt "
 [ "$P" = "$R" ] && ok "without options: loader-path default and the two CA bundles are the FreeBSD ones" || bad "defaults: '$P' $(head -3 "$T/probe.err")"
@@ -306,7 +307,7 @@ if grep -q 'KARIDNS_SYSCONFDIR "/ssl/cert.pem"' tools/dag_tls.c && grep -q 'KARI
 else
     bad "dag_tls.c has a fixed /usr/local CA bundle name"
 fi
-if grep -n '"/usr/local/' tools/dag_transport.c tools/dag_tls.c tools/dag_http.c dns_config_parser.h > "$T/fixed" 2>&1; then
+if grep -n '"/usr/local/' tools/dag_transport.c tools/dag_tls.c tools/dag_http.c src/config/dns_config_parser.h > "$T/fixed" 2>&1; then
     bad "a fixed /usr/local path in dag's TLS code or in the loader default: $(cat "$T/fixed")"
 else
     ok "no fixed /usr/local path in dag's TLS code or in the loader default"

@@ -26,10 +26,10 @@
 #include <syslog.h>
 #include <sys/stat.h>
 
-#include "../dns_pdns_reader.h"
-#include "../dns_presigned.h"
-#include "../dns_utils.h"
-#include "../dns_zone_rows.h"
+#include "dns_pdns_reader.h"
+#include "dns_presigned.h"
+#include "dns_utils.h"
+#include "dns_zone_rows.h"
 #include "db/xfr_mocks.h"
 #include "db/pdns_roundtrip.h"
 

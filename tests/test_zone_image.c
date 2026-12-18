@@ -31,12 +31,12 @@
 #include <sys/stat.h>
 #include <time.h>
 
-#include "../dns_wire.h"
-#include "../dns_utils.h"
-#include "../dns_zone_parser.h"
-#include "../dns_zone_image.h"
-#include "../dns_tsig_acl.h"
-#include "../dns_cidr.h"
+#include "dns_wire.h"
+#include "dns_utils.h"
+#include "dns_zone_parser.h"
+#include "dns_zone_image.h"
+#include "dns_tsig_acl.h"
+#include "dns_cidr.h"
 #include "zone_image_walk.h"
 #include "colliding_names.h"
 #include <sys/wait.h>

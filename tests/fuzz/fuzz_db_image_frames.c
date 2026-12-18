@@ -25,10 +25,10 @@
 #include <fcntl.h>
 #include <sys/types.h>
 
-#include "../../dns_db_stream.h"
-#include "../../dns_wire.h"
-#include "../../dns_zone_parser.h"
-#include "../../dns_zone_image.h"
+#include "dns_db_stream.h"
+#include "dns_wire.h"
+#include "dns_zone_parser.h"
+#include "dns_zone_image.h"
 #include "../zone_image_walk.h"
 
 void syslog(int priority, const char *format, ...) {

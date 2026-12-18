@@ -87,9 +87,9 @@ static inline void *dag_memmem(const void *haystack, size_t haystacklen,
 #include <idn2.h>
 #endif
 
-#include "../dns_wire.h"
-#include "../dns_utils.h"
-#include "../dns_zone_parser.h"
+#include "dns_wire.h"
+#include "dns_utils.h"
+#include "dns_zone_parser.h"
 #include "dag_replay.h"
 
 #if !defined(__FreeBSD__) && !defined(__OpenBSD__) && !defined(__NetBSD__) && !defined(__APPLE__)

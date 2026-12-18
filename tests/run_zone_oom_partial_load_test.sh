@@ -40,7 +40,7 @@ trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # Build the OOM wrapper shared library
 echo "=== Building OOM wrapper shared library ==="
-INCLUDES="-I$ROOT_DIR -I/opt/homebrew/opt/openssl@3/include -I/usr/local/opt/openssl@3/include -I/opt/homebrew/include -I/usr/local/include"
+INCLUDES="$(for d in lib config zone db zoneio server/core server/query server/xfr server/store server/dbsync; do printf -- "-I%s/src/%s " "$ROOT_DIR" "$d"; done)-I/opt/homebrew/opt/openssl@3/include -I/usr/local/opt/openssl@3/include -I/opt/homebrew/include -I/usr/local/include"
 cc -shared -fPIC $INCLUDES -o "$TMP_DIR/oom_zone_wrapper.so" "$ROOT_DIR/tests/oom_zone_wrapper.c" -ldl -lpthread
 
 # Prepare 3 zone files

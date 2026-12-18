@@ -25,12 +25,12 @@
 #include <sys/types.h>
 #include <openssl/rand.h>
 
-#include "../dns_wire.h"
-#include "../dns_utils.h"
-#include "../dns_config_parser.h"
-#include "../dns_zone_parser.h"
-#include "../dns_tsig_acl.h"
-#include "../dns_cidr.h"
+#include "dns_wire.h"
+#include "dns_utils.h"
+#include "dns_config_parser.h"
+#include "dns_zone_parser.h"
+#include "dns_tsig_acl.h"
+#include "dns_cidr.h"
 
 int open_via_dir_cache(const char *path, int flags, mode_t mode, bool writable) {
     (void)mode; (void)writable;

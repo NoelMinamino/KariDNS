@@ -6,8 +6,8 @@
 #include <stdbool.h>
 #include <sys/types.h>
 
-#include "../dns_wire.h"
-#include "../dns_utils.h"
+#include "dns_wire.h"
+#include "dns_utils.h"
 #include "dnstap_decode.h"
 
 #define DIFF_RCODE           (1U << 0)

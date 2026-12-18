@@ -7,10 +7,10 @@
 #include <assert.h>
 #include <fcntl.h>
 #include "fi/kari_fi.h"
-#include "../dns_config_parser.h"
-#include "../dns_zone_parser.h"
-#include "../dns_wire.h"
-#include "../dns_utils.h"
+#include "dns_config_parser.h"
+#include "dns_zone_parser.h"
+#include "dns_wire.h"
+#include "dns_utils.h"
 
 int open_via_dir_cache(const char *path, int flags, mode_t mode, bool writable) {
     (void)mode;

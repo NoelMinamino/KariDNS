@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
-#include "../../dns_wire.h"
+#include "dns_wire.h"
 
 // Fuzzing harness for tsig_sign_packet to detect bounds check issues
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {

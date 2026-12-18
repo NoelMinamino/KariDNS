@@ -8,19 +8,19 @@
 #include <stdarg.h>
 #include <stdatomic.h>
 #include "fi/kari_fi.h"
-#include "../dns_config_parser.h"
+#include "dns_config_parser.h"
 #include "test_zext.h"
 #include "test_tmpdir.h"
-#include "../dns_zone_parser.h"
-#include "../dns_snapshot_rcu.h"
-#include "../dns_epoch_rcu.h"
-#include "../dns_priv_sandbox.h"
+#include "dns_zone_parser.h"
+#include "dns_snapshot_rcu.h"
+#include "dns_epoch_rcu.h"
+#include "dns_priv_sandbox.h"
 
 #include <limits.h>
-#include "../dns_server_internal.h"
-#include "../dns_query_engine.h"
-#include "../dns_axfr_ixfr.h"
-#include "../dns_catalog_zone.h"
+#include "dns_server_internal.h"
+#include "dns_query_engine.h"
+#include "dns_axfr_ixfr.h"
+#include "dns_catalog_zone.h"
 #include <unistd.h>
 
 // Mock globals

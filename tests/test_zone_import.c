@@ -34,11 +34,11 @@
 #include <dirent.h>
 #include <sys/stat.h>
 
-#include "../dns_zone_changes.h"
-#include "../dns_zone_import.h"
-#include "../dns_zone_export.h"
-#include "../dns_zone_rows.h"
-#include "../dns_zone_text.h"
+#include "dns_zone_changes.h"
+#include "dns_zone_import.h"
+#include "dns_zone_export.h"
+#include "dns_zone_rows.h"
+#include "dns_zone_text.h"
 
 /* dns_zone_import.c, KARIDNS_UNIT_TEST: zi_read_fd() on a descriptor */
 size_t zi_test_read_fd(zi_t *z, int fd, size_t size_hint, size_t max);

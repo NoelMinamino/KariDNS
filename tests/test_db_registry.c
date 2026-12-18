@@ -39,13 +39,13 @@
 #include <ftw.h>
 #include <time.h>
 
-#include "../dns_config_parser.h"
-#include "../dns_db_install.h"
-#include "../dns_zone_image.h"
-#include "../dns_db_stream.h"
-#include "../dns_alias.h"
-#include "../dns_catalog_zone.h"
-#include "../dns_utils.h"
+#include "dns_config_parser.h"
+#include "dns_db_install.h"
+#include "dns_zone_image.h"
+#include "dns_db_stream.h"
+#include "dns_alias.h"
+#include "dns_catalog_zone.h"
+#include "dns_utils.h"
 #include "db/xfr_mocks.h"
 
 int hot_cand_cmp(const void *a, const void *b);         /* (dns_snapshot_rcu.c, STATIC_TEST: the order of the hot list) */

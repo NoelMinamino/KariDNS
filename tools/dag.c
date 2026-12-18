@@ -28,7 +28,7 @@
 #include <shellapi.h>   /* CommandLineToArgvW: the arguments in UTF-8 (main) */
 #endif
 #ifndef _WIN32
-#include "../dns_log.h"
+#include "dns_log.h"
 #undef syslog   /* dag calls no syslog() of its own; dns_log.h is here for klog_set_hook() */
 
 /* The wire code dag shares with the server (dns_wire.c) gives syslog(3) what it cannot parse ("RR from wire: ..."): from dag such lines would

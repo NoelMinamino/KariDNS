@@ -10,8 +10,8 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include "../dns_zone_parser.h"
-#include "../dns_zone_image.h"
+#include "dns_zone_parser.h"
+#include "dns_zone_image.h"
 
 /* The apex the image is frozen with: the owner of the first SOA, else NULL. */
 static inline const char *test_apex_of(const zone_arena_t *a) {

@@ -33,13 +33,13 @@
 #include <grp.h>
 #include <stdatomic.h>
 
-#include "../dns_config_parser.h"
+#include "dns_config_parser.h"
 #include "test_zext.h"
-#include "../dns_utils.h"
-#include "../dns_log.h"
+#include "dns_utils.h"
+#include "dns_log.h"
 #undef syslog
-#include "../dns_tsig_acl.h"
-#include "../dns_zone_parser.h"
+#include "dns_tsig_acl.h"
+#include "dns_zone_parser.h"
 
 /* dns_config_parser.c calls this through the privileged-directory cache in the real server. */
 int open_via_dir_cache(const char *path, int flags, mode_t mode, bool writable) {

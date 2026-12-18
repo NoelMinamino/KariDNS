@@ -46,13 +46,13 @@
 #include <netinet/udp.h>
 #include <netinet/udp_var.h>
 
-#include "../dns_config_parser.h"
-#include "../dns_db_stream.h"
-#include "../dns_park.h"
-#include "../dns_query_engine.h"
-#include "../dns_server_internal.h"
-#include "../dns_snapshot_rcu.h"
-#include "../dns_utils.h"
+#include "dns_config_parser.h"
+#include "dns_db_stream.h"
+#include "dns_park.h"
+#include "dns_query_engine.h"
+#include "dns_server_internal.h"
+#include "dns_snapshot_rcu.h"
+#include "dns_utils.h"
 
 static int g_checks = 0, g_failed = 0;
 #define CHECK(cond) do { g_checks++; if (!(cond)) { g_failed++; \

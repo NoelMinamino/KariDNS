@@ -29,9 +29,9 @@
 #include <syslog.h>
 #include <sys/stat.h>
 
-#include "../dns_pdns_reader.h"
-#include "../dns_config_parser.h"
-#include "../dns_utils.h"
+#include "dns_pdns_reader.h"
+#include "dns_config_parser.h"
+#include "dns_utils.h"
 #include "db/zone2sql.h"
 #include "db/zrows_feed.h"
 #include "db/xfr_mocks.h"

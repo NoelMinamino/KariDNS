@@ -4,7 +4,7 @@
  * view_name (NULL here) looks the zone up across all views, as the former (view, domain) arguments did. */
 #include <stdio.h>
 #include <string.h>
-#include "../dns_server_internal.h"
+#include "dns_server_internal.h"
 
 static inline const zone_db_entry_t *tst_entry(const char *view, const char *domain) {
     static zone_db_entry_t e;

@@ -9,14 +9,14 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #endif
-#include "../dns_wire.h"
-#include "../dns_config_parser.h"
-#include "../dns_tsig_acl.h"
+#include "dns_wire.h"
+#include "dns_config_parser.h"
+#include "dns_tsig_acl.h"
 #include "test_zext.h"
 /* S6a: パース済みの設定のゾーンは views の中にある (cfg.zones は手で組む設定用) */
 #define CFG_ZONES(c) ((c).views ? (c).views->zones : NULL)
-#include "../dns_zone_parser.h"
-#include "../dns_utils.h"
+#include "dns_zone_parser.h"
+#include "dns_utils.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/types.h>

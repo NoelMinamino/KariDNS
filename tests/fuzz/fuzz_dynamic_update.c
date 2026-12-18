@@ -13,17 +13,17 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 
-#include "../../dns_wire.h"
-#include "../../dns_zone_parser.h"
-#include "../../dns_zone_image.h"
+#include "dns_wire.h"
+#include "dns_zone_parser.h"
+#include "dns_zone_image.h"
 #include "../test_image_helper.h"
-#include "../../dns_dynamic_update.h"
-#include "../../dns_snapshot_rcu.h"
-#include "../../dns_epoch_rcu.h"
-#include "../../dns_server_internal.h"
+#include "dns_dynamic_update.h"
+#include "dns_snapshot_rcu.h"
+#include "dns_epoch_rcu.h"
+#include "dns_server_internal.h"
 #include "../test_zone_slots.h"
 #include "../test_zext.h"
-#include "../../dns_config_parser.h"
+#include "dns_config_parser.h"
 
 // Mock globals
 _Atomic int g_control_kq = -1;
