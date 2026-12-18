@@ -1,4 +1,4 @@
-// The GUI against the real service (planning 8.1 and 8.2 in Node): karidns-webadmin on a SQLite3 deployment serves the files of webadmin/ui, and the application of
+// The GUI against the real service: karidns-webadmin on a SQLite3 deployment serves the files of webadmin/ui, and the application of
 // webadmin/ui/js (on the fake DOM, with a fetch that behaves like a browser: it keeps the cookie and sends Origin) signs in, enrols TOTP, makes a token, changes the
 // password, meets a 401 and signs in again.  What the scripted tests of ui_views.test.js assume about the API is checked here against the API itself.
 

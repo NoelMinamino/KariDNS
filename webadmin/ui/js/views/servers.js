@@ -1,4 +1,4 @@
-// S14: the servers (planning 3): per dataset and server the generation that has been applied, whether every zone loaded, and the zones that did not (the service shows a
+// S14: the servers: per dataset and server the generation that has been applied, whether every zone loaded, and the zones that did not (the service shows a
 // person the lines of its own zones only).  SQLite3 has no such table: the service says so and the page shows its note.  Refreshed when the person asks.
 
 import { h, fill } from '../dom.js';

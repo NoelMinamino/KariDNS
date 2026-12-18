@@ -1,4 +1,4 @@
-// The configuration file of karidns-signer (planning 3.8): lines `key = value`, `#` comments, `[zone <name>]` sections for per-zone values.
+// The configuration file of karidns-signer: lines `key = value`, `#` comments, `[zone <name>]` sections for per-zone values.
 // Parsed here, no dependency.  parseConfig() is pure (text in, object out); loadConfig() reads the file (the conninfo file is read and checked by node/lib/conf.js readPrivateFile).
 
 import os from 'node:os';

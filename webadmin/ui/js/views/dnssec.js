@@ -1,4 +1,4 @@
-// S13: DNSSEC of one zone (planning 3), display only plus requests (D-SIGNER, 4.9): the keys with their key tags, the DS records to put in the parent zone (copy
+// S13: DNSSEC of one zone, display only plus requests (D-SIGNER, 4.9): the keys with their key tags, the DS records to put in the parent zone (copy
 // buttons), what the signer is doing (when it signed, when it is due again, how long the signatures last), and the key requests with their state.  A request asks
 // karidns-signer to start signing the zone ("enable") or for one more key ("add"); the signer answers it.
 

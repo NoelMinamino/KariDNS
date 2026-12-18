@@ -1,4 +1,4 @@
-// The files of the GUI (static.js; item F, M1): read once at the start, served from memory under / and /ui/, with the headers of planning 5.1, GET and HEAD only,
+// The files of the GUI (static.js; item F, M1): read once at the start, served from memory under / and /ui/, with the security headers, GET and HEAD only,
 // nothing but the files that were read.  The GUI itself comes in M2; the placeholder page of webadmin/ui/ is what is served until then.
 
 import test from 'node:test';

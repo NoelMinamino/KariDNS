@@ -1,4 +1,4 @@
-// The files of the GUI (planning of item F, 4.1, 5.1; decisions F-2, F-23).  They are read ONCE, when the service starts, into memory; a request is answered from that
+// The files of the GUI.  They are read ONCE, when the service starts, into memory; a request is answered from that
 // map and never touches the file system, so there is no path to traverse, no directory to list and no race with a file that is replaced.  What is served is `/` (the
 // page) and `/ui/<path>` (everything else); anything else that is not under /api/v1/ is a 404.  GET and HEAD only.
 //

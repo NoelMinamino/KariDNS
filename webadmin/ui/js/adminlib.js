@@ -1,4 +1,4 @@
-// adminlib.js: the logic of the administration and audit screens that needs no DOM (planning 3 S11, S12): a record policy from its form and the hint "no wider than mine",
+// adminlib.js: the logic of the administration and audit screens that needs no DOM: a record policy from its form and the hint "no wider than mine",
 // the lookup of a user or group by name, the filters of the audit log and its rows.  Everything here is a hint for the person: the service decides (5.4) - above all the
 // rule against escalation (a domain master grants only on its own zone with a policy no wider than its own: 403 `escalation`).
 

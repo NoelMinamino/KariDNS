@@ -1,4 +1,4 @@
-// The arithmetic of the history of a zone (planning 6): what a version changed, what changed between two versions, what a rollback has to restore, and which
+// The arithmetic of the history of a zone: what a version changed, what changed between two versions, what a rollback has to restore, and which
 // changes of the audit log are not explained by a version.  Pure functions: the rows of karidns_zone_version_rrsets in, documents out.
 //
 // A row is { version, owner, type, before, after }: the RRset `owner` / `type` (owner canonical: lower case, no final dot) as canonical lines "<ttl> <TYPE> <rdata>"

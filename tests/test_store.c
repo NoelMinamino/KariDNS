@@ -9357,7 +9357,7 @@ static void test_bulk_kill_loop(int iters) {
   tdir_free(&d);
 }
 
-/* The nx rule for every fuzzy checkpoint (planning "Code check" item 1): a zt cell changed after P on a page marked at P is copied with its new value; its long name went to a page of nx first
+/* The nx rule for every fuzzy checkpoint: a zt cell changed after P on a page marked at P is copied with its new value; its long name went to a page of nx first
  * marked after P.  After a power loss that took the journal past P, the open rebuilds from the tables: the cell has its name (written by the rule), not bytes that were never written. */
 static void nxh_hook(int step) {
   if (step == 2 && g_bk_s) {
@@ -10249,7 +10249,7 @@ static void test_priv_conc(void) {
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
-/* 0.7: the index delta of a bulk pass and the file builder (planning ixsx bulk build: B + C + Q2)                     */
+/* 0.7: the index delta of a bulk pass and the file builder                     */
 /* ------------------------------------------------------------------------------------------------------------------ */
 
 /* a zone of a pass, made as the pass makes it: the producer gives the spill a short time between its writes when the frozen memtables wait (store_index_wait(), dns_db_recon.c) */

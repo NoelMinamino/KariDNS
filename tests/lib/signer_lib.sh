@@ -1,6 +1,6 @@
 # tests/lib/signer_lib.sh - shared by tests/run_signer_test.sh (SQLite3) and tests/run_signer_pg_test.sh (PostgreSQL): sourced, not run.
 #
-# The scenarios of karidns-signer (0.6.0 item C, planning 3.11) are the same on both databases; a test script sets the database up, defines the
+# The scenarios of karidns-signer (0.6.0 item C) are the same on both databases; a test script sets the database up, defines the
 # hooks below, and calls the sg_phase_* functions it wants.  Everything is plain sh (FreeBSD has no bash).
 #
 # Variables the script sets:

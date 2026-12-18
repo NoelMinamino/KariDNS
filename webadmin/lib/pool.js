@@ -1,4 +1,4 @@
-// Two small limits of the write side (planning 2.1, 8.2): a bounded pool for the child processes, and a lock per zone so that the change sets of one zone go one
+// Two small limits of the write side: a bounded pool for the child processes, and a lock per zone so that the change sets of one zone go one
 // after the other (the generation of the database covers other writers; this keeps our own requests from conflicting with each other).
 
 import { ApiError } from './errors.js';

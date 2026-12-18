@@ -2,7 +2,7 @@
 #define DNS_MEM_ADVICE_H
 
 /*
- * dns_mem_advice.h - how much memory a database needs, and what to say about memory-limit (0.7 P-F, planning "how database zones are served", 5).
+ * dns_mem_advice.h - how much memory a database needs, and what to say about memory-limit (0.7 P-F).
  *
  * Pure functions, no I/O and no logging: the server (dns_db_ingest.c) says the lines in syslog, `karictl dbstatus` shows the figures, and
  * `karicheck db` (through the `M` line of the loader's check protocol) says the same about a database before the server runs.  Everything

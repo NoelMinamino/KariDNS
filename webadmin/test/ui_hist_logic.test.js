@@ -1,4 +1,4 @@
-// The logic of the history, template, administration and audit screens that needs no DOM (planning 8.1): the compare form, the markers of changes outside the versions, the
+// The logic of the history, template, administration and audit screens that needs no DOM: the compare form, the markers of changes outside the versions, the
 // conflicts of a rollback, the text form of a template, a record policy from its form, the lookup of a principal, the filters of the audit log.
 
 import test from 'node:test';

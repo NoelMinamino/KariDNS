@@ -1,4 +1,4 @@
-// Zone versions and templates through the HTTP server over SQLite3 (E, planning 5 and 6): the list with the marker for changes outside the versions, a version's delta,
+// Zone versions and templates through the HTTP server over SQLite3 (E): the list with the marker for changes outside the versions, a version's delta,
 // the diff between two versions and against the zone, the rollback (conflicts, force, permissions, signer zones), template CRUD with the karicheck validation, a zone made
 // from a template and a template applied to a zone.  karidns-zone and karicheck are scripted here; the real ones run in tests/run_webadmin_versions_test.sh.
 

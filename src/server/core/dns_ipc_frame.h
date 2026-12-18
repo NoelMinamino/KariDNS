@@ -9,7 +9,7 @@
  * it was before the framing, so the senders of a single message (the asynchronous resolution threads, the logging state) did not change.
  *
  * Why: FreeBSD's libc implements sendmmsg() and recvmmsg() as loops of sendmsg() / recvmsg(), so one reply cost one IPC sendmsg() in the worker
- * and one recvmsg() in the router (about 19 % of a worker's time at 600k qps, planning B3 "R/W split and worker profile").  The replies of one
+ * and one recvmsg() in the router (about 19 % of a worker's time at 600k qps).  The replies of one
  * receive batch now go in as few datagrams as fit under the unix-dgram limit (net.local.dgram.maxdgram: a larger datagram is refused with
  * EMSGSIZE whatever the socket buffers are, measured on FreeBSD 15.1).
  *

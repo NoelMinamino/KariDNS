@@ -1,4 +1,4 @@
-// The configuration file of karidns-webadmin (planning 9): lines `key = value`, `#` comments, `[dataset <name>]` sections.  The same format as the signer's;
+// The configuration file of karidns-webadmin: lines `key = value`, `#` comments, `[dataset <name>]` sections.  The same format as the signer's;
 // the value parsers are the shared ones (node/lib/conf.js).  parseConfig() is pure (text in, object out); loadConfig() reads the file.
 
 import os from 'node:os';

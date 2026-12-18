@@ -1,4 +1,4 @@
-// S8: the settings of one zone (planning 3): its attributes, the metadata it has, and (for global masters) the catalog and views it is in, the metadata the service
+// S8: the settings of one zone: its attributes, the metadata it has, and (for global masters) the catalog and views it is in, the metadata the service
 // writes, and deleting the zone.  Everybody with a grant reads; the service refuses the rest, and the form for it is not offered.
 
 import { h, fill } from '../dom.js';

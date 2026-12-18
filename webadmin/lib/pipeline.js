@@ -1,4 +1,4 @@
-// The pipeline of one change set (planning 2.3): the check run, the permission check of the whole diff against ONE grant, the commit run with the generation the
+// The pipeline of one change set: the check run, the permission check of the whole diff against ONE grant, the commit run with the generation the
 // check run saw, the retries when the zone changed in between, the preconditions, and the reload.  Used by PATCH .../rrsets, the import and the creation of a zone.
 //
 //   1  preconditions (A-5), when the request has `expect`: a dry run of the expected RRsets; one that shows a difference is not as expected -> 409
@@ -185,7 +185,7 @@ export async function reloadState(ctx, { ds, zone, facts, want, views = [], dele
 //   zoneText, deleteOthers      instead of rrsets: a zone text (import)
 //   expectations                renderExpectations(rrsets) or null
 //   conflict                    { code, detail, error(entry, rrset) }: what an expectation that does not hold is called (default: precondition-failed, A-5); a dry run
-//                               then reports them in `conflicts` and goes on instead of failing (a rollback, planning 6.4)
+//                               then reports them in `conflicts` and goes on instead of failing (a rollback)
 //   rollbackOf                  the version a rollback restores (kind rollback)
 //   build                       instead of rrsets / label / maps / expectations: async () => { rrsets, label, maps, expectations } | { none: true }, called with
 //                               the zone locked at the start of each round (a rollback reads the history there, so a change set of this process cannot slip in between)

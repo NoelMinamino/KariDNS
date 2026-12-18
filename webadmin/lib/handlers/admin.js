@@ -1,4 +1,4 @@
-// /principals, /rr-policies, /grants: users, groups, memberships, record policies and grants (planning 3.3, 4).  Changing is for global masters, except grants, which a
+// /principals, /rr-policies, /grants: users, groups, memberships, record policies and grants.  Changing is for global masters, except grants, which a
 // domain master may make inside its zone with a policy no wider than its own (no escalation, rule 2 of the plan).  Reading (0.6.0):
 //   a global master reads everything;
 //   a domain master (a domain_master grant on some zone, Z = those zones) sees itself and its groups (directly or through groups) in full, and in the short form (id, kind,

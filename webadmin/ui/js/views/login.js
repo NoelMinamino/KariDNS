@@ -1,4 +1,4 @@
-// S1: the sign-in form (planning 3).  The same form is the login screen and the dialog that opens over the current screen after a 401.  The code field appears when
+// S1: the sign-in form.  The same form is the login screen and the dialog that opens over the current screen after a 401.  The code field appears when
 // the service asks for it (401 totp-required) or when the user says they have one.  The service gives one answer for every refusal (wrong name, wrong password,
 // disabled, locked, wrong code), and so does this screen.  A 429 disables the button until Retry-After has passed.
 

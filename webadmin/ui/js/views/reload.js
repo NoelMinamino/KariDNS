@@ -1,4 +1,4 @@
-// The "update" button of a zone and what follows it (planning 3 S4 and S14, F-14).  A reload is explicit (D-RELOAD): the button asks the service to make the servers
+// The "update" button of a zone and what follows it.  A reload is explicit (D-RELOAD): the button asks the service to make the servers
 // read the zone again.  The page then looks at the zone and at the servers every five seconds, for two minutes at most (the only polling the interface does: it
 // would otherwise keep the session alive), and says how many servers have applied the request.  A zone the signer keeps signed has no button: the signer asks.  A 429
 // (rate-reload) disables the button until Retry-After has passed, counting down in its label, as the other limits do.

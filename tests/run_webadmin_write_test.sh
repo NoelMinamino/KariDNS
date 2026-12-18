@@ -7,7 +7,7 @@
 # a change set is in the DNS answer after the reload (not before, without one), a write outside the grant is refused, max_rr, a conflict between the check run and
 # the commit run (the API repeats; a zone that changes every time: 409), preconditions, a signer zone that the API does not reload (the operator's karictl does),
 # the import, a zone made and deleted (its grants go), metadata, key requests, the audit log, and the cost of a change set of a small and of a zone of 20,000
-# records (planning assumption 13.7: the lines "[COST]").
+# records.
 # Environment: ZONE (default ./karidns-zone), KARICHECK, KARIDNS, LOADER, NODE, BIG (records of the big zone, default 20000), ZONES (more, empty zones for the cost of the search in the zone list, default 0).  Needs root; SKIP (exit 0, with the
 # reason) otherwise and without node 22.13, the sqlite3 tool, the user nobody or a binary.  About 2 minutes.
 set -u

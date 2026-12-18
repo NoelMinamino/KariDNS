@@ -1,4 +1,4 @@
-// The logic of the zone screens that needs no DOM (planning 8.1): names relative to a zone, the lines of a records box, the reasons an RRset is not edited, the draft
+// The logic of the zone screens that needs no DOM: names relative to a zone, the lines of a records box, the reasons an RRset is not edited, the draft
 // change set and its request, the pointers of the service's errors, the diff in pages.
 
 import test from 'node:test';

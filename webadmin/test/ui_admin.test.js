@@ -1,4 +1,4 @@
-// The administration and audit screens (S11, S12) on the fake DOM against a scripted API (planning 8.1, F-11): users, groups, policies, grants, the actions on credentials,
+// The administration and audit screens (S11, S12) on the fake DOM against a scripted API: users, groups, policies, grants, the actions on credentials,
 // the grants tab of a zone for a domain master, the audit log with its filters; hostile data (no element may come from it).
 
 import test from 'node:test';

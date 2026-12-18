@@ -21,7 +21,7 @@ const buttonIn = (el, re) => byText(el, 'button', re);
 const chosen = (ui, el, v) => { el.value = v; el.dispatchEvent(new FakeEvent('change')); return flush(); };
 const typed = (ui, el, v) => { el.value = v; el.dispatchEvent(new FakeEvent('input')); };
 const errorsOf = (root) => findAll(root, (e) => e.tagName === 'P' && e.className === 'error' && !e.hidden).map((e) => e.textContent);
-// every control has exactly one label and every button a name (planning 7.1)
+// every control has exactly one label and every button a name
 function labelled(ui) {
   for (const input of findAll(ui.root, (e) => ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.tagName))) {
     const label = findAll(ui.root, (e) => e.tagName === 'LABEL' && e.htmlFor === input.getAttribute('id'));

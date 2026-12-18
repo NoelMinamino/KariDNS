@@ -1,4 +1,4 @@
-// The frame every screen of one zone shares (planning 3 S4): the name, what kind of zone it is, its serial and generation, the signer's state, my role and policy, and
+// The frame every screen of one zone shares: the name, what kind of zone it is, its serial and generation, the signer's state, my role and policy, and
 // the sections (records, import, settings, DNSSEC) as links.  The zone's document is read here; the section is built from it.
 
 import { h, link, fill, fileLink } from '../dom.js';

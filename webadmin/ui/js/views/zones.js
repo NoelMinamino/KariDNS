@@ -1,4 +1,4 @@
-// S3: the zones the person has a grant on (planning 3): a dataset selector (hidden when there is one), a search (a part of the name or its start, the kind, signed or
+// S3: the zones the person has a grant on: a dataset selector (hidden when there is one), a search (a part of the name or its start, the kind, signed or
 // not), the role per zone, and paging by cursor ("next", no totals).  For a global master also the way to a new zone and the reload of a whole dataset.
 
 import { h, link, fill } from '../dom.js';

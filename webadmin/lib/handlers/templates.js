@@ -1,4 +1,4 @@
-// Zone templates (planning 5): /templates (everyone reads, global masters write), the validation of a template with karicheck, and "apply a template to a zone"
+// Zone templates: /templates (everyone reads, global masters write), the validation of a template with karicheck, and "apply a template to a zone"
 // (a change set of REPLACE operations).  Making a zone from a template is POST /datasets/{ds}/zones with `template` (handlers/write.js).
 
 import { ApiError, badRequest, conflict, notFound } from '../errors.js';
@@ -14,7 +14,7 @@ import { wantReload, noChangeSet, EXPECT_VERSION, EXPECT_REVISION, checkRevision
 
 const EDIT_MS = 120000;
 
-// Validate the records of a template (planning 5.3): `karicheck --json zone template.invalid -` on the zone text they make.  -> the messages (errors and warnings),
+// Validate the records of a template: `karicheck --json zone template.invalid -` on the zone text they make.  -> the messages (errors and warnings),
 // each pointing at the record it is about.  A karicheck that did not run, or did not answer with a document, is a 500 (logged).
 export async function checkRecords(ctx, records) {
   const { app } = ctx;

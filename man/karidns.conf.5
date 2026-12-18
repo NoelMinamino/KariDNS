@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-17" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-19" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -5034,11 +5034,11 @@ zone that a query attaches stays in memory, so a database larger than the host
 is a server the kernel kills: on a 16 GB host with 10 million zones of 100
 records (104 GB of zone data, which the sizing line said) the Backend grew from
 2 to 14.7 GB in 70 seconds of queries, where \fBmemory\-limit 8G\fR served the
-same traffic with the Backend at 10.3 GB (planning, 1B run). \fBWhat it costs
-when every zone fits:\fR nothing measurable: on a 1 vCPU / 1 GB virtual machine
-(UFS, 1,000 database zones and 100 zone files) the processes held 76.9 MB with
-the default and 76.5 MB without a limit after every zone was asked for, the
-start took 87 and 88 ms, and the same zones were in memory before and after the
+same traffic with the Backend at 10.3 GB. \fBWhat it costs when every zone
+fits:\fR nothing measurable: on a 1 vCPU / 1 GB virtual machine (UFS, 1,000
+database zones and 100 zone files) the processes held 76.9 MB with the default
+and 76.5 MB without a limit after every zone was asked for, the start took 87
+and 88 ms, and the same zones were in memory before and after the
 queries. \fBWithout the store\fR (\fBstore none\fR, \fBzone\-store none\fR, or
 the default directory that could not be made or used: a WARNING at the start
 says so) an unset \fBmemory\-limit\fR stays no limit, as before: there a limit

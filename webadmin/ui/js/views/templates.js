@@ -1,4 +1,4 @@
-// S10: zone templates (planning 3, 5 of the API manual).  Everybody reads them; global masters write them.  A template is a named set of records whose owners are relative to
+// S10: zone templates.  Everybody reads them; global masters write them.  A template is a named set of records whose owners are relative to
 // the zone ("@" is the apex), with defaults for the SOA of a zone made from it.  It is COPIED into a zone (a new zone, or "apply" in the zone's Template section): nothing
 // links the zone to the template afterwards.  The records are written one a line, "owner [ttl] TYPE data", and checked by the zone checks (karicheck) before they are stored.
 

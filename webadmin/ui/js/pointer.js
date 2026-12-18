@@ -1,6 +1,6 @@
 import { plain } from './format.js';
 
-// pointer.js: where an error of the service belongs on the screen (planning 4.4, 10: one module for every form).  The service points at the cause with a JSON
+// pointer.js: where an error of the service belongs on the screen.  The service points at the cause with a JSON
 // pointer (RFC 6901) into the request: "/rrsets/3/records/0", "/soa/mname", "/zone_text".  A form keeps a map from pointers to its fields; the change set draft keeps
 // the order of the entries it sent.  What cannot be placed is returned, and the screen shows it as a general message.
 

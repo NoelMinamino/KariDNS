@@ -1,4 +1,4 @@
-// Who is asking?  (planning 3.2, 3.3, 8.3)  A request carries a session cookie (a browser) or a bearer token (automation), never both.  This file finds the
+// Who is asking?   A request carries a session cookie (a browser) or a bearer token (automation), never both.  This file finds the
 // session or the token, checks the CSRF token and the Origin of an unsafe request that carries a cookie, loads the principal and its effective grants (once,
 // for the whole request) and says what the credential may do (a read-only token, a session that has not done its TOTP step yet).
 

@@ -1,4 +1,4 @@
-// Grants (planning 3 S11): the table of grants and the form that makes one, used by the administration (a global master: any principal, role and zone), by a principal's
+// Grants: the table of grants and the form that makes one, used by the administration (a global master: any principal, role and zone), by a principal's
 // page, and by the "Grants" section of a zone (a domain master: its own zone only, with the policies the page thinks are no wider than its own).  The no-escalation rule is
 // the service's (403 `escalation`); the page only offers what is likely to be accepted and shows the refusal.
 

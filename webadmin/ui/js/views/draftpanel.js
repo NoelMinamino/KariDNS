@@ -1,4 +1,4 @@
-// The change set being put together for a zone (planning 3 S5 and S5a, F-13): the entries of the draft with an undo each, the preview (a dry run), the commit, and what
+// The change set being put together for a zone: the entries of the draft with an undo each, the preview (a dry run), the commit, and what
 // follows a refusal: a precondition that no longer holds (409, per RRset: what I loaded, what is there now, what I want, "take theirs" or "keep mine"), a change that
 // is not allowed (403, which RRset), a zone check that refuses (422, which record), the zone that kept changing (409 changed).
 

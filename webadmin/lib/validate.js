@@ -1,4 +1,4 @@
-// Hand-written validators for the fixed request shapes (planning 8.1; one dependency only, so no schema library).  A spec says what each field of an
+// Hand-written validators for the fixed request shapes.  A spec says what each field of an
 // object may be; unknown fields are refused, so a typo is not silently ignored.  A mistake is a 400 with a JSON pointer to the field.
 
 import { ApiError } from './errors.js';

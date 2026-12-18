@@ -1,4 +1,4 @@
-// The screens of the GUI (S1, S2, S15, S16 and the frame) run in Node on the fake DOM against a scripted API (planning 8.1, F-11): what is on the page, what the
+// The screens of the GUI (S1, S2, S15, S16 and the frame) run in Node on the fake DOM against a scripted API: what is on the page, what the
 // forms send, how every refusal is shown, the 401 dialog, the idle warning, the tabs, and hostile data (no element may come from it).
 
 import test from 'node:test';

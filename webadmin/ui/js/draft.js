@@ -1,4 +1,4 @@
-// draft.js: the change set that is being put together (planning 3 S5, F-13).  A draft is a list of entries, one per RRset (name and type): an RRset added, replaced
+// draft.js: the change set that is being put together.  A draft is a list of entries, one per RRset (name and type): an RRset added, replaced
 // or deleted, with the records as they were when the person loaded them (the precondition, G2).  It lives in memory only: no storage of the browser holds zone
 // data.  It survives a new sign-in of the same person and is dropped for another one (5.3); a warning is given before the page is left while one exists.
 

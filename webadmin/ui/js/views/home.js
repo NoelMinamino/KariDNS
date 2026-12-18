@@ -1,4 +1,4 @@
-// The start page after the sign-in: who you are and what you may do (the effective grants of GET /auth/me, planning 2), and the way to the zones (S3).
+// The start page after the sign-in: who you are and what you may do (the effective grants of GET /auth/me), and the way to the zones (S3).
 
 import { h, link } from '../dom.js';
 import { render } from '../format.js';

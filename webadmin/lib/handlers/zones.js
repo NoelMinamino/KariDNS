@@ -1,4 +1,4 @@
-// /datasets, the zones and their RRsets, the export, the audit log, the servers, /health and /version (the read side of planning 4).  A zone the principal has
+// /datasets, the zones and their RRsets, the export, the audit log, the servers, /health and /version (the read side of the API).  A zone the principal has
 // no grant on does not exist for it: 404, not 403 (A-25), so that zone names do not leak.
 
 import { finished } from 'node:stream';

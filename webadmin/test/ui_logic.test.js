@@ -1,4 +1,4 @@
-// The DOM-free parts of the GUI and dom.js on the fake DOM (planning 8.1): dom.js, format.js (hostile text made visible), router.js (hostile names), i18n.js, widgets.js.
+// The DOM-free parts of the GUI and dom.js on the fake DOM: dom.js, format.js (hostile text made visible), router.js (hostile names), i18n.js, widgets.js.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';

@@ -1,5 +1,5 @@
 #!/bin/sh
-# run_webadmin_gui_measure.sh - what the web interface costs in a browser (0.6.0 item F, milestone M6; planning 8.2 "measured once"): loading the GUI, the records of a zone of
+# run_webadmin_gui_measure.sh - what the web interface costs in a browser (0.6.0 item F, milestone M6): loading the GUI, the records of a zone of
 # BIG records (default 100000) a page at a time, the search, the preview and the commit of one record set.  SQLite3, one browser (Firefox headless through geckodriver, the
 # memory watchdog of tests/lib_webadmin_gui.sh on), a global master with TOTP off, the service and the browser on the same host.  Not part of the suite: it measures, it
 # does not test (webadmin/test/e2e/gui_measure.mjs prints the "[MEAS]" lines; docs/karidns-webadmin-gui.md "Measurements" has the numbers of the last run).

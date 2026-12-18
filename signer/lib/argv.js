@@ -1,4 +1,4 @@
-// The argv of every child process (planning 3.3).  Pure functions: the settings and the paths in, an array of words out.  No word is ever built from
+// The argv of every child process.  Pure functions: the settings and the paths in, an array of words out.  No word is ever built from
 // text that was not validated (zone names: names.js; numbers: formatted here), and no word is passed through a shell.
 
 import path from 'node:path';

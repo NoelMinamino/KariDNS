@@ -1,4 +1,4 @@
-// The measurements of the web interface in a browser (planning 8.2, last paragraph: "measured once in M6"): what loading the GUI costs, the list of the records of a big zone,
+// The measurements of the web interface in a browser: what loading the GUI costs, the list of the records of a big zone,
 // and the preview and the commit of one record set in it.  Not a test: tests/run_webadmin_gui_measure.sh sets up SQLite3, a global master with TOTP off and the zone
 // big.test of GUI_BIG records, runs this under the memory watchdog and prints "  [MEAS] ..." lines.  Times are what the driver sees (the page's own work plus the WebDriver
 // round trip of a few milliseconds; the driver polls every 100 ms, so a time is good to about +-0.1 s), the median of the runs named in each line.

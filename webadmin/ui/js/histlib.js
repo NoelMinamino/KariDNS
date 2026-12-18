@@ -1,5 +1,5 @@
-// histlib.js: the logic of the history and template screens that needs no DOM (planning 3 S9, S10): the paths, the compare form, the marker "changed outside the versions",
-// the conflicts of a rollback, and the text form of a template (planning 5).  Everything here is a hint for the person: the service decides (5.4).
+// histlib.js: the logic of the history and template screens that needs no DOM: the paths, the compare form, the marker "changed outside the versions",
+// the conflicts of a rollback, and the text form of a template.  Everything here is a hint for the person: the service decides (5.4).
 
 import { zonePath, parseRecordLine } from './zonelib.js';
 
@@ -19,7 +19,7 @@ export function parseCompare(from, to) {
   return { from: Number(a), to: Number(b) };
 }
 
-// "changed outside the versions" (planning 6.2, docs "Changes outside the versions") as the list gives it -> null (none) or { basis: 'audit' | 'generation', count, rrsets, truncated }
+// "changed outside the versions" as the list gives it -> null (none) or { basis: 'audit' | 'generation', count, rrsets, truncated }
 // (`truncated`: the service read only the first rows of a long window, so `count` is "at least"; H7-D3)
 export function outsideOf(m) {
   if (m === null || m === undefined || typeof m !== 'object') return null;

@@ -1,4 +1,4 @@
-// The HTTP server (planning 2.1, 4.2, 8.2): node:http, one process.  Limits on the headers, the body and the time a request may take; the route table; the
+// The HTTP server: node:http, one process.  Limits on the headers, the body and the time a request may take; the route table; the
 // authentication and the rate limits before a handler runs; problem+json for every error; the security headers on every answer.
 
 import crypto from 'node:crypto';
@@ -16,7 +16,7 @@ import { readPrivateFile } from '../../node/lib/conf.js';
 export const PREFIX = '/api/v1';
 const BODY_LIMIT = 1 << 20;
 const REQUEST_MS = 30000;                   // a request body is received within this time ...
-const IMPORT_MS = 300000;                   // ... a zone import within this (planning 8.2); the server's requestTimeout is the larger
+const IMPORT_MS = 300000;                   // ... a zone import within this; the server's requestTimeout is the larger
 const LINGER_MS = 2000;                     // a connection closed after a 408 reads on for this long at most (lingerClose)
 const JSON_TYPE = /^application\/json\s*(?:;\s*charset\s*=\s*"?utf-?8"?\s*)?$/i;
 const UNSAFE = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);

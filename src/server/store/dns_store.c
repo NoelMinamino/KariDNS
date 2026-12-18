@@ -459,7 +459,7 @@ typedef struct retire {
  * Hints (hash, zone id, which index) that the pass inserted: a memtable that the writers fill in place (two words a slot: the hash, then the zone id | which << 32 | DX_VALID, the second
  * stored last with release), memtables frozen when full and waiting for their spill, and sorted runs in files (16 B entries, a fence of the first hash of every 4 KiB page in memory).
  * A Bloom filter covers the keys of the runs (the spill thread is its only writer).  A view is immutable but for the slots of its memtable m; a change publishes a new one (s->dv). */
-#define DX_MAXF 4                             /* frozen memtables waiting for the spill (4 x the memtable bound: planning 3.1) */
+#define DX_MAXF 4                             /* frozen memtables waiting for the spill (4 x the memtable bound) */
 #define DX_MAXR 64                            /* runs of one view */
 #define DX_FAN 8                              /* runs of one tier merged into one run of the next (size-tiered) */
 #define DX_RSLOTS 128                         /* the names of the run files: ixr.0 .. ixr.127 (the open removes every one) */
@@ -1136,7 +1136,7 @@ bool store_reader_busy_take(void) {
   return b;
 }
 
-/* 0.7 cold lookups (planning: the cold overload at 100M zones): a query worker that reads a page of the tables (ix, zt, zc, nx) that is not in memory waits for the disk inside the lookup, and four
+/* 0.7 cold lookups: a query worker that reads a page of the tables (ix, zt, zc, nx) that is not in memory waits for the disk inside the lookup, and four
  * workers that do that synchronously were the whole ceiling of the cold queries (measured on the 8-CPU Xeon test server, 100M zones: 88 % of the workers' time in faults on the tables at 20k cold queries a second,
  * 6.9k answered).  With store_reader_nofault(true) the name index (ix) slots a lookup reads are looked at first in the generation's residency bitmap (below: no system call), and a page not known
  * resident ends the lookup: "would wait for the disk" (store_reader_cold()), and the worker hands the name to a store thread instead of waiting (dns_server_core.c).  A page that leaves memory
@@ -3503,7 +3503,7 @@ static int jr_room_locked(store_t *s, uint64_t n, unsigned exts) {
 
 /* The journal's room on the file system (writer mutex held, before anything is applied): the estimate less jr_floor().  Refused: the file system is probed again here (only
  * when it is nearly full) before -ENOSPC. */
-/* The probe again inside the mutex (the deviation from the plan's "unlock, probe, retry", planning 10.4): only when the estimate says that the call does not fit, i.e. the
+/* The probe again inside the mutex (the deviation from the plan's "unlock, probe, retry"): only when the estimate says that the call does not fit, i.e. the
  * file system is within the call's size of the threshold or below it (nearly full), and at most once every 100 ms; counted (store.space.reprobe_in_lock).  Elsewhere the probe is
  * made before the mutex (st_probe_stale()).  The emergency cleaning keeps its own probe. */
 static void st_reprobe_locked(store_t *s) {
@@ -3512,7 +3512,7 @@ static void st_reprobe_locked(store_t *s) {
   fs_probe(s);
 }
 static int jr_space_locked(store_t *s, uint64_t n) {
-  if (s->in_cleaner) { space_used(s, n); return 0; }   /* (the cleaner's records make room: not refused, as its appends are not; planning 10.4) */
+  if (s->in_cleaner) { space_used(s, n); return 0; }   /* (the cleaner's records make room: not refused, as its appends are not) */
   int64_t est = atomic_load_explicit(&s->avail_est, memory_order_relaxed);
   if (est >= 0 && (uint64_t)est < n + jr_floor(s)) {
     st_reprobe_locked(s);
@@ -6574,7 +6574,7 @@ int store_bulk_begin(store_t *s) {
   return r;
 }
 
-/* (writer mutex) the build that replaces the delta begins (the pass ended, or the end of the fill was asked for): generations of four times the live zones, as a growth (planning 3.4 step 1) */
+/* (writer mutex) the build that replaces the delta begins (the pass ended, or the end of the fill was asked for): generations of four times the live zones, as a growth */
 static void dx_build_start_locked(store_t *s) {
   if (!s->dx || s->rg_active || atomic_load_explicit(&s->rg_stop, memory_order_relaxed)) return;
   const uint64_t zones = VG(s, V_KNOWN) + VG(s, V_STORED), n = ix_slots_for(zones + zones / 3 + 1);

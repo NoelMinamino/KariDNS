@@ -1,4 +1,4 @@
-// S9, the rollback of a zone to a version (planning 3, 6.4 of the API manual): a dry run first (the diff, the conflicts, the SOA that is left alone), then the commit.  A
+// S9, the rollback of a zone to a version: a dry run first (the diff, the conflicts, the SOA that is left alone), then the commit.  A
 // conflict is a record set that was changed after the versions that would be undone, by something that is not a version: the commit is refused (409 `version-conflict`)
 // unless `force`, and `force` is a second question that lists what it overwrites.  The service decides everything; this shows what it answers.
 

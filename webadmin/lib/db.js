@@ -1,4 +1,4 @@
-// The two ways to reach the database (planning 2.2).  A backend runs a function inside a transaction and hands it a `tx` with the same small interface on
+// The two ways to reach the database.  A backend runs a function inside a transaction and hands it a `tx` with the same small interface on
 // both databases:
 //
 //   tx.dialect            'pg' or 'sqlite'

@@ -1,4 +1,4 @@
-// The history, template, administration and audit screens against the real API (planning 8.1 and 8.2 in Node): karidns-webadmin on a SQLite3 deployment with a scripted
+// The history, template, administration and audit screens against the real API: karidns-webadmin on a SQLite3 deployment with a scripted
 // karidns-zone and karicheck, and the application of webadmin/ui/js on the fake DOM with a fetch that behaves like a browser.  What ui_hist.test.js, ui_admin.test.js and
 // ui_admin2.test.js assume about the API is checked here against the API itself: every request these screens make must pass the validators of the service (unknown
 // fields are refused there), and the answers must be ones the screens understand.  The real karidns-zone runs in the browser tests (tests/run_webadmin_gui_test.sh).

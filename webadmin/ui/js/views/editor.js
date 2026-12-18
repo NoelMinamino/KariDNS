@@ -1,4 +1,4 @@
-// The editor of one RRset (planning 3 S5): a dialog with the TTL and the records, one record a line in the text a change set takes (zone-file syntax, G2: names are
+// The editor of one RRset: a dialog with the TTL and the records, one record a line in the text a change set takes (zone-file syntax, G2: names are
 // absolute, MX and SRV carry their priority).  OK puts an entry into the draft of the zone; nothing is sent.  A new RRset also asks for its name and type; the SOA has
 // its own form with a warning, because every change set that names it writes the next serial.
 

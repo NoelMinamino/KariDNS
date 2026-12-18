@@ -1,4 +1,4 @@
-// diffmodel.js: the diff of a change set as the service gives it (a dry run, a commit, an import, a new zone) made ready for the screen (planning 3 S5 / S7, F-21).  The
+// diffmodel.js: the diff of a change set as the service gives it (a dry run, a commit, an import, a new zone) made ready for the screen.  The
 // service answers with the whole diff; the page shows it in pages of 200 RRsets.  Pure functions.
 
 export const DIFF_PAGE = 200;

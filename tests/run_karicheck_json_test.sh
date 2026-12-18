@@ -1,5 +1,5 @@
 #!/bin/sh
-# run_karicheck_json_test.sh - `karicheck --json`: the JSON document of conf, zones, zone and db (planing 0.6.x karicheck --json).
+# run_karicheck_json_test.sh - `karicheck --json`: the JSON document of conf, zones, zone and db.
 #
 # For every command: a run that is clean, one with warnings and one with errors; the document must be valid JSON of the documented
 # shape (tests/lib/json_check.pl: schema, the codes against dns_diag_codes.h, the counts against the messages), stdout must hold only

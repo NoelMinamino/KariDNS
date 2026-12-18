@@ -1,4 +1,4 @@
-// format.js: text from the API (zone data, names, comments, error texts) is hostile (planning 5.2).  Characters that are invisible or reorder what is around
+// format.js: text from the API (zone data, names, comments, error texts) is hostile.  Characters that are invisible or reorder what is around
 // them are made visible before display: C0 / C1 controls and DEL as \DDD (decimal, as a zone file writes them), bidi controls, zero-width and other format
 // characters, line and paragraph separators, private-use and lone surrogate code points as <U+XXXX> in a distinct style.  The result is text nodes only.
 
