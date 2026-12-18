@@ -3879,23 +3879,25 @@ static void test_reply_depth(void) {
     assert(reply_seq_later(0xFFFFFFu, 1) && !reply_seq_later(1, 0xFFFFFFu) && reply_seq_later(0, 0x7FFFFFu) && !reply_seq_later(0, 0x800000u));
 
     /* the router's publication (router 2, worker 5): never back; 0, a number of more than 24 bits and entries out of range ignored; a later time (a
-     * new life of the sender, numbering from 1) replaces; across the wrap a later number replaces */
-    reply_seq_publish(2, 5, 100, 5000);
-    assert(reply_seq_seen(2, 5) == ((uint64_t)5000 << 32 | 100));
-    reply_seq_publish(2, 5, 90, 5000);
-    reply_seq_publish(2, 5, 0, 6000);
-    reply_seq_publish(2, 5, 0x1000064u, 6000);
-    reply_seq_publish(-1, 5, 200, 6000); reply_seq_publish(KARIDNS_ROUTER_THREADS_MAX, 5, 200, 6000); reply_seq_publish(2, KARIDNS_WORKER_THREADS_MAX, 200, 6000);
-    assert(reply_seq_seen(2, 5) == ((uint64_t)5000 << 32 | 100));
-    reply_seq_publish(2, 5, 3, 6000);
-    assert((reply_seq_seen(2, 5) & 0xFFFFFFu) == 3);
-    reply_seq_publish(2, 5, 2, 6000);
-    assert((reply_seq_seen(2, 5) & 0xFFFFFFu) == 3);
-    reply_seq_publish(2, 5, 0xFFFFFEu, 7000);
-    reply_seq_publish(2, 5, 2, 7000);
-    assert(reply_seq_seen(2, 5) == ((uint64_t)7000 << 32 | 2));
-    /* an entry more than 10 s ahead of the router's clock (idle 24.8 days: it looks later than every new time) takes any number */
+     * new life of the sender, numbering from 1) replaces; across the wrap a later number replaces.  Stamps relative to admit_now_ms() so hosts
+     * whose monotonic uptime exceeds 2^31 ms (~24.85 days) do not see small constants as >10 s ahead of the router's clock. */
     const uint32_t now0 = admit_now_ms();
+    const uint32_t t0 = now0 - 2000u, t1 = now0 - 1000u, t2 = now0;
+    reply_seq_publish(2, 5, 100, t0);
+    assert(reply_seq_seen(2, 5) == ((uint64_t)t0 << 32 | 100));
+    reply_seq_publish(2, 5, 90, t0);
+    reply_seq_publish(2, 5, 0, t1);
+    reply_seq_publish(2, 5, 0x1000064u, t1);
+    reply_seq_publish(-1, 5, 200, t1); reply_seq_publish(KARIDNS_ROUTER_THREADS_MAX, 5, 200, t1); reply_seq_publish(2, KARIDNS_WORKER_THREADS_MAX, 200, t1);
+    assert(reply_seq_seen(2, 5) == ((uint64_t)t0 << 32 | 100));
+    reply_seq_publish(2, 5, 3, t1);
+    assert((reply_seq_seen(2, 5) & 0xFFFFFFu) == 3);
+    reply_seq_publish(2, 5, 2, t1);
+    assert((reply_seq_seen(2, 5) & 0xFFFFFFu) == 3);
+    reply_seq_publish(2, 5, 0xFFFFFEu, t2);
+    reply_seq_publish(2, 5, 2, t2);
+    assert(reply_seq_seen(2, 5) == ((uint64_t)t2 << 32 | 2));
+    /* an entry more than 10 s ahead of the router's clock (idle 24.8 days: it looks later than every new time) takes any number */
     reply_seq_publish(2, 6, 50, now0 + 20000);
     reply_seq_publish(2, 6, 10, now0);
     assert(reply_seq_seen(2, 6) == ((uint64_t)now0 << 32 | 10));

@@ -899,13 +899,19 @@ int main(void) {
             CHECK(ipcd_total(IPCD_WURX_SHORT) == s1 + 2 * UDP_BATCH_SIZE + 4);
             CHECK(recv(us, sink, sizeof(sink), MSG_DONTWAIT) < 0 && errno == EAGAIN);       /* (read to the end) */
             CHECK(!read_answer_ms(sk[1], 0).got);
-            /* exactly UDP_BATCH_SIZE of them, nothing behind: all counted, none run, the socket empty */
-            for (int i = 0; i < UDP_BATCH_SIZE; i++) CHECK(sendto(uc, "", 0, 0, (struct sockaddr *)&ua, sizeof(ua)) == 0);
+            /* exactly UDP_BATCH_SIZE short datagrams, nothing behind: 15 zero-byte + 1 one-byte via udp_send_queued() so lo0 netisr has
+             * delivered all 16 to `us` before the single worker_udp_rx() call (0-byte datagrams leave FIONREAD at 0) */
+            for (int i = 0; i < UDP_BATCH_SIZE - 1; i++) CHECK(sendto(uc, "", 0, 0, (struct sockaddr *)&ua, sizeof(ua)) == 0);
+            CHECK(udp_send_queued(uc, &ua, us, "x", 1));
             CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 0 && ipcd_total(IPCD_WURX_SHORT) == s1 + 3 * UDP_BATCH_SIZE + 4);
             CHECK(recv(us, sink, sizeof(sink), MSG_DONTWAIT) < 0 && errno == EAGAIN);
-            /* a datagram one byte over BUFFER_SIZE, then a query */
+            /* a datagram of exactly BUFFER_SIZE is not cut (kills r >= BUFFER_SIZE mutant); one byte over is counted (trunc), then a query */
             static uint8_t over[4097];
             memset(over, 0, sizeof(over));
+            CHECK(udp_send_queued(uc, &ua, us, over, BUFFER_SIZE));
+            CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 1 && ipcd_total(IPCD_WURX_TRUNC) == t1);
+            CHECK(recv(us, sink, sizeof(sink), MSG_DONTWAIT) < 0 && errno == EAGAIN);
+            (void)read_answer_ms(sk[1], 50);
             CHECK(udp_send_queued(uc, &ua, us, over, sizeof(over)));
             UDP_IN(0x6120 + wild);
             CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 1);
