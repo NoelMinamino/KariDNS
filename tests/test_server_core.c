@@ -4550,13 +4550,15 @@ static int test_free_udp_port(int family) {
         struct sockaddr_in *a = (struct sockaddr_in *)&ss;
         a->sin_family = AF_INET;
         a->sin_len = sizeof(*a);
-        a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a->sin_addr.s_addr = htonl(INADDR_ANY);
         sl = sizeof(*a);
     } else {
+        int v6only = 1;
+        setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
         struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
         a->sin6_family = AF_INET6;
         a->sin6_len = sizeof(*a);
-        a->sin6_addr = in6addr_loopback;
+        a->sin6_addr = in6addr_any;
         sl = sizeof(*a);
     }
     assert(bind(s, (struct sockaddr *)&ss, sl) == 0);
@@ -4631,8 +4633,11 @@ static void test_open_router_udp_sockets_and_buffers(void) {
     if (v6ok) {
         static listen_addr_t l6[2];
         memset(l6, 0, sizeof(l6));
-        l6[0].family = AF_INET6; l6[0].wildcard = true; l6[0].port = (uint16_t)test_free_udp_port(AF_INET6); snprintf(l6[0].text, sizeof(l6[0].text), "::");
-        l6[1].family = AF_INET6; l6[1].port = (uint16_t)test_free_udp_port(AF_INET6); snprintf(l6[1].text, sizeof(l6[1].text), "::1");
+        const int p6_0 = test_free_udp_port(AF_INET6);
+        int p6_1 = test_free_udp_port(AF_INET6);
+        while (p6_1 == p6_0) p6_1 = test_free_udp_port(AF_INET6);
+        l6[0].family = AF_INET6; l6[0].wildcard = true; l6[0].port = (uint16_t)p6_0; snprintf(l6[0].text, sizeof(l6[0].text), "::");
+        l6[1].family = AF_INET6; l6[1].port = (uint16_t)p6_1; snprintf(l6[1].text, sizeof(l6[1].text), "::1");
         l6[1].addr[15] = 1;
         cfg.listen = l6;
         cfg.listen_count = 2;
@@ -5099,7 +5104,7 @@ static void test_open_backend_udp_sockets(void) {
     static listen_addr_t la[4];
     const int p0 = test_free_udp_port(AF_INET);
     int p1 = test_free_udp_port(AF_INET);
-    if (p1 == p0) p1 = test_free_udp_port(AF_INET);
+    while (p1 == p0) p1 = test_free_udp_port(AF_INET);
     be_listen(&la[0], AF_INET, "127.0.0.1", p0, false);
     be_listen(&la[1], AF_INET, "0.0.0.0", p1, true);
     server_config_t cfg;
