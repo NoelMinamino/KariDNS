@@ -1605,6 +1605,7 @@ static bool cfg_u32_in(token_ctx_t *ctx, const char *zone, const char *name, con
 
 /* "<name> <bool>;" の値とセミコロンを読む。不正な値や構文は -1。 */
 static const char *tok_desc(const conf_token_t *t, char *buf, size_t n);
+static int cfg_expect_semi(token_ctx_t *ctx, const char *what, const char *after);
 static void conf_error(token_ctx_t *ctx, const char *what, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static int parse_bool_statement(token_ctx_t *ctx, const char *zone, const char *name, bool *out) {
   char db[80];
@@ -1620,13 +1621,7 @@ static int parse_bool_statement(token_ctx_t *ctx, const char *zone, const char *
     return -1;
   }
   free_token(&tok);
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) {
-    conf_error(ctx, name, "expected ';' after the value but found %s", tok_desc(&tok, db, sizeof(db)));
-    free_token(&tok);
-    return -1;
-  }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, name, "the value") != 0) return -1;
   return 0;
 }
 
@@ -1658,13 +1653,7 @@ static int parse_minimal_any(token_ctx_t *ctx, uint8_t *out) {
     return -1;
   }
   free_token(&tok);
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) {
-    conf_error(ctx, "minimal-any", "expected ';' after the value but found %s", tok_desc(&tok, db, sizeof(db)));
-    free_token(&tok);
-    return -1;
-  }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, "minimal-any", "the value") != 0) return -1;
   return 0;
 }
 
@@ -1745,20 +1734,9 @@ static int parse_string_list_inner(token_ctx_t *ctx, char ***list, int *count) {
     tok.value = NULL;
     free_token(&tok);
     if (append_str(ctx, list, count, val) != 0) return -1;
-    tok = get_next_token(ctx);
-    if (tok.type != TOKEN_SEMICOLON) {
-      free_token(&tok);
-      return -1;
-    }
-    free_token(&tok);
+    if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
   }
-  conf_token_t tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) {
-    free_token(&tok);
-    return -1;
-  }
-  free_token(&tok);
-  return 0;
+  return cfg_expect_semi(ctx, NULL, NULL);
 }
 
 static int parse_string_list(token_ctx_t *ctx, char ***list, int *count) {
@@ -1793,9 +1771,7 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
             free_token(&tok);
             if (closing_neg) {
                 neg_depth = 0;
-                tok = get_next_token(ctx);
-                if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-                free_token(&tok);
+                if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
             }
             continue;
         }
@@ -1891,13 +1867,9 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
                 if (append_str(ctx, list, count, val) != 0) return -1;
             }
         }
-        tok = get_next_token(ctx);
-        if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-        free_token(&tok);
+        if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
     }
-    tok = get_next_token(ctx);
-    if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-    free_token(&tok);
+    if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
     return 0;
 }
 
@@ -1958,6 +1930,23 @@ static void conf_error(token_ctx_t *ctx, const char *what, const char *fmt, ...)
   syslog(LOG_ERR, "[Config] %s: %s: %s", loc, what, msg);
   dns_diag_at(DIAG_ERROR, DC_CONF_SYNTAX, loc, "%s: %s: %s\n", loc, what, msg);
   ctx->error_occurred = true;
+}
+
+/* Reads the next token, which has to be the ';' that ends a statement.  0 when it is.  Otherwise -1, the token is dropped, and the error is
+ * "expected ';' after <after> but found <token>" when `after` is given (`what` names the statement) or nothing when `after` is NULL (the
+ * callers that reported nothing before). */
+static int cfg_expect_semi(token_ctx_t *ctx, const char *what, const char *after) {
+  conf_token_t tok = get_next_token(ctx);
+  if (tok.type != TOKEN_SEMICOLON) {
+    if (after) {
+      char db[96];
+      conf_error(ctx, what, "expected ';' after %s but found %s", after, tok_desc(&tok, db, sizeof(db)));
+    }
+    free_token(&tok);
+    return -1;
+  }
+  free_token(&tok);
+  return 0;
 }
 
 /* ---- BIND address match lists (BIND 9.20 ARM "Address Match Lists", dns_tsig_acl.h) ----
@@ -2118,14 +2107,10 @@ static aml_t *parse_aml_statement(token_ctx_t *ctx, const char *what) {
   free_token(&tok);
   aml_t *l = parse_aml_body(ctx, what, 0);
   if (!l) return NULL;
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) {
-    conf_error(ctx, what, "expected ';' after '}' but found %s", tok_desc(&tok, db, sizeof(db)));
-    free_token(&tok);
+  if (cfg_expect_semi(ctx, what, "'}'") != 0) {
     aml_unref(l);
     return NULL;
   }
-  free_token(&tok);
   return l;
 }
 
@@ -2282,9 +2267,7 @@ static int parse_tcp_timeout(token_ctx_t *ctx, const char *key, uint32_t min_uni
     res = (uint32_t)(v * 100);
   }
   free_token(&tok);
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
   *out_ms = res;
   return 0;
 }
@@ -2304,9 +2287,7 @@ static int parse_in_view_settings(token_ctx_t *ctx, const char *what, uint8_t *o
     return -1;
   }
   free_token(&tok);
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
   return 0;
 }
 
@@ -2328,9 +2309,7 @@ static int parse_minimal_responses(token_ctx_t *ctx, const char *what, uint8_t *
     return -1;
   }
   free_token(&tok);
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
   return 0;
 }
 
@@ -2368,9 +2347,7 @@ static int parse_chaos_statement(token_ctx_t *ctx, server_config_t *cfg, const c
     c->hostname_none = none;
   }
   free_token(&tok);
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
   return 0;
 }
 
@@ -2465,14 +2442,10 @@ static int parse_listen_statement(token_ctx_t *ctx, server_config_t *cfg, bool v
   }
   aml_t *l = parse_aml_body(ctx, what, 0);
   if (!l) return -1;
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) {
-    conf_error(ctx, what, "expected ';' after '}' but found %s", tok_desc(&tok, db, sizeof(db)));
-    free_token(&tok);
+  if (cfg_expect_semi(ctx, what, "'}'") != 0) {
     aml_unref(l);
     return -1;
   }
-  free_token(&tok);
   if (cfg->listen_stmt_count >= LISTEN_STMT_MAX) {
     conf_error(ctx, what, "more than %d listen-on / listen-on-v6 statements", LISTEN_STMT_MAX);
     aml_unref(l);
@@ -3029,13 +3002,7 @@ static int parse_notify_targets(token_ctx_t *ctx, const char *what, notify_targe
     }
     if (!ctx->restricted && (e->list || e->key)) e->where = strdup(loc);
   }
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) {
-    conf_error(ctx, what, "expected ';' after '}' but found %s", tok_desc(&tok, db, sizeof(db)));
-    free_token(&tok);
-    return -1;
-  }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, what, "'}'") != 0) return -1;
   for (int i = first; i < *count; i++) {
     notify_target_t *e = &(*list)[i];
     /* An address without a port takes the `port` of its list; when the list has none either, the port stays 0 until expand_targets() knows
@@ -3112,13 +3079,7 @@ static int parse_ip_port_list(token_ctx_t *ctx, const char *what, ip_port_t **li
     }
     free_token(&tok);
   }
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) {
-    conf_error(ctx, what, "expected ';' after '}' but found %s", tok_desc(&tok, db, sizeof(db)));
-    free_token(&tok);
-    return -1;
-  }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, what, "'}'") != 0) return -1;
   return 0;
 }
 
@@ -3271,12 +3232,10 @@ static int parse_rate_limit_config(token_ctx_t *ctx, rate_limit_config_t *rrl) {
     tok.value = NULL;
     free_token(&tok);
 
-    tok = get_next_token(ctx);
-    if (tok.type != TOKEN_SEMICOLON) {
-      free(key); free(val); free_token(&tok);
+    if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
+      free(key); free(val);
       return -1;
     }
-    free_token(&tok);
 
     char *endptr;
     errno = 0;
@@ -3383,12 +3342,7 @@ static int parse_rate_limit_config(token_ctx_t *ctx, rate_limit_config_t *rrl) {
     rrl->referrals_per_second = rrl->responses_per_second;
   }
   
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) {
-    free_token(&tok);
-    return -1;
-  }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
 
   return 0;
 }
@@ -3624,13 +3578,10 @@ static int parse_ecs_tags_block(token_ctx_t *ctx, const char *what, ecs_tag_def_
         break;
       }
 
-      tok = get_next_token(ctx);
-      if (tok.type != TOKEN_SEMICOLON) {
-        free_token(&tok);
+      if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
         cidr_err = true;
         break;
       }
-      free_token(&tok);
     }
     if (cidr_err) {
       free(tag_name);
@@ -3639,15 +3590,12 @@ static int parse_ecs_tags_block(token_ctx_t *ctx, const char *what, ecs_tag_def_
       return -1;
     }
 
-    tok = get_next_token(ctx);
-    if (tok.type != TOKEN_SEMICOLON) {
+    if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
       free(tag_name);
       for (int c = 0; c < cidr_count; c++) free(cidrs[c].cidr);
       free(cidrs);
-      free_token(&tok);
       return -1;
     }
-    free_token(&tok);
 
     ecs_tag_def_t *new_out_tags = safe_realloc_or_die(*out_tags, sizeof(ecs_tag_def_t) * (*out_count + 1));
     if (!new_out_tags) {
@@ -3663,12 +3611,7 @@ static int parse_ecs_tags_block(token_ctx_t *ctx, const char *what, ecs_tag_def_
     (*out_count)++;
   }
 
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) {
-    free_token(&tok);
-    return -1;
-  }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
   return 0;
 }
 
@@ -3727,12 +3670,7 @@ static int parse_transport_param(token_ctx_t *ctx, const char *zone_domain, cons
     return -1;
   }
   free_token(&tok);
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) {
-    free_token(&tok);
-    return -1;
-  }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
   *out = (int)v;
   return 0;
 }
@@ -4075,9 +4013,7 @@ static int parse_zv_option(token_ctx_t *ctx, const char *what, const char *key, 
       conf_warn_here(ctx, what, "%s is accepted, no effect in KariDNS (zone_lint has no such check)", key);
   }
   free_token(&tok);
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
   return 0;
 }
 
@@ -4106,9 +4042,7 @@ static int parse_fstrm_option(token_ctx_t *ctx, const char *key) {
     return -1;
   }
   free_token(&tok);
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
   char loc[300];
   ctx_location(ctx, loc, sizeof(loc));
   conf_debug_loc(loc, "%s: no effect in KariDNS: the dnstap writer has its own settings (dnstap { queue-size })", what);
@@ -4204,9 +4138,7 @@ static int parse_catalog_zones(token_ctx_t *ctx, const char *what, char ***names
       }
     }
   }
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
   return 0;
 }
 
@@ -4400,9 +4332,7 @@ static int parse_update_policy(token_ctx_t *ctx, const char *what, const char *z
     }
     pol->rules[pol->count++] = rule;
   }
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); free(pol); return -1; }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) { free(pol); return -1; }
   free(x->upd_policy);
   x->upd_policy = pol;
   return 0;
@@ -4614,13 +4544,7 @@ static int parse_options_xfr_limit(token_ctx_t *ctx, server_config_t *config, co
       return -1;
     }
     free_token(&tok);
-    tok = get_next_token(ctx);
-    if (tok.type != TOKEN_SEMICOLON) {
-      conf_error(ctx, what, "expected ';' after the value but found %s", tok_desc(&tok, db, sizeof(db)));
-      free_token(&tok);
-      return -1;
-    }
-    free_token(&tok);
+    if (cfg_expect_semi(ctx, what, "the value") != 0) return -1;
     *t[i].v = (uint32_t)u;
     *t[i].set = true;
     return 1;
@@ -5109,13 +5033,7 @@ static int parse_server_block(token_ctx_t *ctx, server_stmt_t **list, const char
       default: break;
     }
   }
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) {
-    conf_error(ctx, what, "expected ';' after '}' but found %s", tok_desc(&tok, db, sizeof(db)));
-    free_token(&tok);
-    goto fail;
-  }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, what, "'}'") != 0) goto fail;
   /* check_servers(): a request to an IPv4 server leaves from an IPv4 address and one to an IPv6 server from an IPv6 address */
   {
     int bad = s->family == AF_INET ? (s->xo.src[XSRC_NOTIFY6].state ? XSRC_NOTIFY6 : (s->xo.src[XSRC_XFER6].state ? XSRC_XFER6 : -1))
@@ -5398,7 +5316,6 @@ static int unknown_block_statement(token_ctx_t *ctx, const char *what, const cha
 /* key <name> { algorithm <string>; secret <string>; };  after the word `key` has been read (BIND 9.20 ARM "key Block Definition and Usage"):
  * top level and inside view { }.  Returns the key (heap, next == NULL), or NULL after an error has been reported. */
 static tsig_key_t *parse_key_block(token_ctx_t *ctx) {
-  char db[96];
   tsig_key_t *tsig = NULL;
   char *key_prop = NULL, *val = NULL;
   conf_token_t tok = get_next_token(ctx);
@@ -5446,12 +5363,7 @@ static tsig_key_t *parse_key_block(token_ctx_t *ctx) {
       val = tok.value;
       tok.value = NULL;
       free_token(&tok);
-      tok = get_next_token(ctx);
-      if (tok.type != TOKEN_SEMICOLON) {
-        free_token(&tok);
-        goto fail;
-      }
-      free_token(&tok);
+      if (cfg_expect_semi(ctx, NULL, NULL) != 0) goto fail;
       if (strcmp(key_prop, "algorithm") == 0 ? tsig->algorithm != NULL : tsig->secret != NULL) {
         conf_error(ctx, what, "'%s' is given twice", key_prop);
         goto fail;
@@ -5505,13 +5417,7 @@ static tsig_key_t *parse_key_block(token_ctx_t *ctx) {
     free(key_prop);
     key_prop = NULL;
   }
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) {
-    conf_error(ctx, what, "expected ';' after '}' but found %s", tok_desc(&tok, db, sizeof(db)));
-    free_token(&tok);
-    goto fail;
-  }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, what, "'}'") != 0) goto fail;
   /* BIND requires both ("key 'x' must have both 'secret' and 'algorithm' defined").  A key without a secret cannot
    * sign or verify, and the callers would silently fall back to hmac-sha256 for a missing algorithm. */
   if (!tsig->secret || !tsig->algorithm) {
@@ -5770,9 +5676,7 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
         return -1;
       }
       free_token(&tok);
-      tok = get_next_token(ctx);
-      if (tok.type != TOKEN_SEMICOLON) { free(key); free_zone_config(zone); free_token(&tok); return -1; }
-      free_token(&tok);
+      if (cfg_expect_semi(ctx, NULL, NULL) != 0) { free(key); free_zone_config(zone); return -1; }
       free(key);
       continue;
     }
@@ -5889,15 +5793,12 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
       char *val = tok.value;
       tok.value = NULL;
       free_token(&tok);
-      tok = get_next_token(ctx);
-      if (tok.type != TOKEN_SEMICOLON) {
+      if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
         free(key);
         free(val);
         free_zone_config(zone);
-        free_token(&tok);
         return -1;
       }
-      free_token(&tok);
       if (strcmp(key, "type") == 0) {
         /* D-23: 型名は小文字の正規名で持つ (使う側は strcmp("master") などで比べる) */
         const char *canon = NULL;
@@ -6000,9 +5901,7 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
       x->program_path = tok.value;
       tok.value = NULL;
       free_token(&tok);
-      tok = get_next_token(ctx);
-      if (tok.type != TOKEN_SEMICOLON) { free(key); free_zone_config(zone); free_token(&tok); return -1; }
-      free_token(&tok);
+      if (cfg_expect_semi(ctx, NULL, NULL) != 0) { free(key); free_zone_config(zone); return -1; }
     } else if (strcmp(key, "program-args") == 0) {
       if (parse_string_list(ctx, &x->program_args, &x->program_args_count) != 0) {
         free(key); free_zone_config(zone); return -1;
@@ -6015,9 +5914,7 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
       tok.value = NULL;
       free_token(&tok);
       if (!x->program_user) { free(key); free_zone_config(zone); if (ctx) ctx->error_occurred = true; return -1; }
-      tok = get_next_token(ctx);
-      if (tok.type != TOKEN_SEMICOLON) { free(key); free_zone_config(zone); free_token(&tok); return -1; }
-      free_token(&tok);
+      if (cfg_expect_semi(ctx, NULL, NULL) != 0) { free(key); free_zone_config(zone); return -1; }
     } else if (strcmp(key, "program-timeout") == 0 || strcmp(key, "program-max-failures") == 0) {
       /* 0.6.2 (audit): digits only and within range.  A bad value was ignored silently and a large one cut to 32 bits.  0.7 (review D-L8): program-timeout is
        * 1..KARIDNS_ZONE_WAIT_MAX_MS: a query that waits for a plugin holds an async thread and a reload's reader for that long, and 0..2^31-1 let a hung plugin hold
@@ -6094,14 +5991,11 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
         return -1;
       }
       free_token(&tok);
-      tok = get_next_token(ctx);
-      if (tok.type != TOKEN_SEMICOLON) {
+      if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
         free(key);
         free_zone_config(zone);
-        free_token(&tok);
         return -1;
       }
-      free_token(&tok);
     } else if (strcmp(key, "disable-auto-tc-flag") == 0) {
       tok = get_next_token(ctx);
       if (tok.type != TOKEN_STRING) {
@@ -6118,14 +6012,11 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
         return -1;
       }
       free_token(&tok);
-      tok = get_next_token(ctx);
-      if (tok.type != TOKEN_SEMICOLON) {
+      if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
         free(key);
         free_zone_config(zone);
-        free_token(&tok);
         return -1;
       }
-      free_token(&tok);
     } else if (strcmp(key, "ixfr-history") == 0) {
       int v = 0;
       if (parse_transport_param(ctx, zone->domain, key, false, 0, IXFR_HISTORY_MAX, &v) != 0) {
@@ -6183,14 +6074,11 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
         return -1;
       }
       free_token(&tok);
-      tok = get_next_token(ctx);
-      if (tok.type != TOKEN_SEMICOLON) {
+      if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
         free(key);
         free_zone_config(zone);
-        free_token(&tok);
         return -1;
       }
-      free_token(&tok);
       x->primary_settings_off = !v;
     } else if (strcmp(key, "cache") == 0) {
       /* D1a step 5: pin | no-cache | auto (docs/karidns.md, database { memory-limit }); a zone of karidns.conf is always in memory, so it has no effect there */
@@ -6209,14 +6097,11 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
         return -1;
       }
       free_token(&tok);
-      tok = get_next_token(ctx);
-      if (tok.type != TOKEN_SEMICOLON) {
+      if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
         free(key);
         free_zone_config(zone);
-        free_token(&tok);
         return -1;
       }
-      free_token(&tok);
       x->cache_mode = (uint8_t)cm;
     } else if (strcmp(key, "transfer-acl-match") == 0 || strcmp(key, "update-acl-match") == 0) {
       /* D14: which kinds of entry of allow-transfer / allow-update have to match (docs/karidns.md) */
@@ -6234,14 +6119,11 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
         return -1;
       }
       free_token(&tok);
-      tok = get_next_token(ctx);
-      if (tok.type != TOKEN_SEMICOLON) {
+      if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
         free(key);
         free_zone_config(zone);
-        free_token(&tok);
         return -1;
       }
-      free_token(&tok);
       if (key[0] == 't') x->transfer_acl_match = m;
       else x->update_acl_match = m;
     } else if (unknown_statement(ctx, "zone", zone->domain, key, false) != 0) {
@@ -6251,13 +6133,10 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
     }
     free(key);
   }
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) {
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
     free_zone_config(zone);
-    free_token(&tok);
     return -1;
   }
-  free_token(&tok);
   if (x->iv) {
     /* a zone of another view (the target is looked up when the whole file has been read): no type, no data of its own */
     char iw[DNS_NAME_TEXT_SIZE + 16];
@@ -6633,9 +6512,7 @@ static int parse_dnstap_bind_entries(token_ctx_t *ctx, server_config_t *config, 
     }
     tok = get_next_token(ctx);
   }
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
   return 0;
 }
 
@@ -6710,9 +6587,7 @@ static int parse_dnstap_text(token_ctx_t *ctx, server_config_t *config, const ch
                : dnstap_set_string(ctx, &config->dnstap.version, &config->dnstap.origin_version, 'b', what, val);
   free_token(&tok);
   if (rc != 0) return -1;
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
   return 0;
 }
 
@@ -6749,9 +6624,7 @@ static int parse_dnstap_block(token_ctx_t *ctx, server_config_t *config) {
     char *val = tok.value;
     tok.value = NULL;
     free_token(&tok);
-    tok = get_next_token(ctx);
-    if (tok.type != TOKEN_SEMICOLON) { free(key_prop); free(val); free_token(&tok); return -1; }
-    free_token(&tok);
+    if (cfg_expect_semi(ctx, NULL, NULL) != 0) { free(key_prop); free(val); return -1; }
 
     if (strcmp(key_prop, "socket") == 0 || strcmp(key_prop, "socket-path") == 0 || strcmp(key_prop, "identity") == 0 || strcmp(key_prop, "version") == 0) {
       bool is_sock = key_prop[0] == 's', is_id = key_prop[0] == 'i';
@@ -6799,9 +6672,7 @@ static int parse_dnstap_block(token_ctx_t *ctx, server_config_t *config) {
     config->dnstap.log_auth_query = true;
     config->dnstap.log_auth_response = true;
   }
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
   return 0;
 }
 
@@ -6833,9 +6704,7 @@ static int db_take_string(token_ctx_t *ctx, const char *scope, const char *key, 
     free(val);
     return -1;
   }
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) { free(val); free_token(&tok); return -1; }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) { free(val); return -1; }
   free(*dst);
   *dst = val;
   return 0;
@@ -6885,9 +6754,7 @@ static int db_take_uint_word(token_ctx_t *ctx, const char *key, bool allow_suffi
   int rc = db_uint_word_value(ctx, key, tok.value, allow_suffix, lo, hi, word, word_value, &v);
   free_token(&tok);
   if (rc != 0) return -1;
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
   *out = v;
   return 0;
 }
@@ -7074,9 +6941,7 @@ static int parse_database_option(token_ctx_t *ctx, database_config_t *db, const 
     }
     free_token(&tok);
     if (rc != 0) return -1;
-    tok = get_next_token(ctx);
-    if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-    free_token(&tok);
+    if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
     return 0;
   }
   if (strcmp(key, "acl-ceiling") == 0) {
@@ -7160,9 +7025,7 @@ static int parse_database_block(token_ctx_t *ctx, server_config_t *config) {
     free(key);
     if (rc != 0) return -1;
   }
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
   return 0;
 }
 
@@ -7179,9 +7042,7 @@ static int parse_view_database_option(token_ctx_t *ctx, view_config_t *view, con
     return -1;
   }
   free_token(&tok);
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) { free_token(&tok); return -1; }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
   view->database_none = true;
   return 0;
 }
@@ -7302,13 +7163,7 @@ static int parse_notify_mode(token_ctx_t *ctx, const char *what, uint8_t *out) {
     return -1;
   }
   free_token(&tok);
-  tok = get_next_token(ctx);
-  if (tok.type != TOKEN_SEMICOLON) {
-    conf_error(ctx, what, "expected ';' after the value but found %s", tok_desc(&tok, db, sizeof(db)));
-    free_token(&tok);
-    return -1;
-  }
-  free_token(&tok);
+  if (cfg_expect_semi(ctx, what, "the value") != 0) return -1;
   *out = (uint8_t)m;
   return 0;
 }
@@ -8897,14 +8752,11 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           char *val = tok.value;
           tok.value = NULL;
           free_token(&tok);
-          tok = get_next_token(ctx);
-          if (tok.type != TOKEN_SEMICOLON) {
+          if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
             free(key);
             free(val);
-            free_token(&tok);
             return -1;
           }
-          free_token(&tok);
           if (strcmp(key, "port") == 0) {
             char *endptr;
             long pval = strtol(val, &endptr, 10);
@@ -8974,14 +8826,11 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
             char *dup_addr = tok.value;
             tok.value = NULL;
             free_token(&tok);
-            tok = get_next_token(ctx);
-            if (tok.type != TOKEN_SEMICOLON) {
+            if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
               free(key);
               free(dup_addr);
-              free_token(&tok);
               return -1;
             }
-            free_token(&tok);
             if (append_str(ctx, &config->bind_addresses, &config->bind_address_count, dup_addr) != 0) return -1;
             if (bind_address_check(ctx, config, bind_first_new) != 0) {
               free(key);
@@ -9131,9 +8980,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           OPENSSL_cleanse(secret, sizeof(secret));
           OPENSSL_cleanse(tok.value, strlen(tok.value));
           free_token(&tok);
-          tok = get_next_token(ctx);
-          if (tok.type != TOKEN_SEMICOLON) { free(key); free_token(&tok); return -1; }
-          free_token(&tok);
+          if (cfg_expect_semi(ctx, NULL, NULL) != 0) { free(key); return -1; }
         } else if (strcmp(key, "cookie-algorithm") == 0) {
           tok = get_next_token(ctx);
           if (tok.type != TOKEN_STRING) { free(key); free_token(&tok); return -1; }
@@ -9145,9 +8992,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
             free(key); free_token(&tok); return -1;
           }
           free_token(&tok);
-          tok = get_next_token(ctx);
-          if (tok.type != TOKEN_SEMICOLON) { free(key); free_token(&tok); return -1; }
-          free_token(&tok);
+          if (cfg_expect_semi(ctx, NULL, NULL) != 0) { free(key); return -1; }
         } else if (strcmp(key, "nsid") == 0) {
           tok = get_next_token(ctx);
           if (tok.type != TOKEN_STRING) { free(key); free_token(&tok); return -1; }
@@ -9161,9 +9006,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           config->nsid_string = tok.value;
           tok.value = NULL;
           free_token(&tok);
-          tok = get_next_token(ctx);
-          if (tok.type != TOKEN_SEMICOLON) { free(key); free_token(&tok); return -1; }
-          free_token(&tok);
+          if (cfg_expect_semi(ctx, NULL, NULL) != 0) { free(key); return -1; }
         } else if (strcmp(key, "minimal-responses") == 0) {
           if (parse_minimal_responses(ctx, "options", &config->minimal_responses) != 0) {
             free(key);
@@ -9198,13 +9041,10 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
             return -1;
           }
           free_token(&tok);
-          tok = get_next_token(ctx);
-          if (tok.type != TOKEN_SEMICOLON) {
+          if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
             free(key);
-            free_token(&tok);
             return -1;
           }
-          free_token(&tok);
         } else if (strcmp(key, "query-log-max-qps") == 0) {
           tok = get_next_token(ctx);
           if (tok.type != TOKEN_STRING) {
@@ -9224,13 +9064,10 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
             return -1;
           }
           free_token(&tok);
-          tok = get_next_token(ctx);
-          if (tok.type != TOKEN_SEMICOLON) {
+          if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
             free(key);
-            free_token(&tok);
             return -1;
           }
-          free_token(&tok);
         } else if (strcmp(key, "query-log-buffer-size") == 0) {
           tok = get_next_token(ctx);
           if (tok.type != TOKEN_STRING) {
@@ -9249,13 +9086,10 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
             return -1;
           }
           free_token(&tok);
-          tok = get_next_token(ctx);
-          if (tok.type != TOKEN_SEMICOLON) {
+          if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
             free(key);
-            free_token(&tok);
             return -1;
           }
-          free_token(&tok);
         } else if (strcmp(key, "allow-program-zones") == 0) {
           if (parse_bool_statement(ctx, NULL, key, &config->allow_program_zones) != 0) {
             free(key);
@@ -9277,13 +9111,10 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           }
           config->max_mqtypes = mq > 16 ? 16 : (int)mq;
           free_token(&tok);
-          tok = get_next_token(ctx);
-          if (tok.type != TOKEN_SEMICOLON) {
+          if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
             free(key);
-            free_token(&tok);
             return -1;
           }
-          free_token(&tok);
         } else if (strcmp(key, "minimal-any-ttl") == 0) {
           tok = get_next_token(ctx);
           if (tok.type != TOKEN_STRING) {
@@ -9303,13 +9134,10 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           }
           config->minimal_any_ttl = (uint32_t)v;
           free_token(&tok);
-          tok = get_next_token(ctx);
-          if (tok.type != TOKEN_SEMICOLON) {
+          if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
             free(key);
-            free_token(&tok);
             return -1;
           }
-          free_token(&tok);
         } else if (strcmp(key, "wire-cache-max-records") == 0) {
           tok = get_next_token(ctx);
           if (tok.type != TOKEN_STRING) {
@@ -9325,13 +9153,10 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           }
           config->wire_cache_max_records = v;
           free_token(&tok);
-          tok = get_next_token(ctx);
-          if (tok.type != TOKEN_SEMICOLON) {
+          if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
             free(key);
-            free_token(&tok);
             return -1;
           }
-          free_token(&tok);
         } else if (strcmp(key, "alias-resolver") == 0) {
           if (parse_alias_resolvers(ctx, "options", &config->alias_resolvers, &config->alias_resolvers_count) != 0) {
             free(key);
@@ -9607,12 +9432,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
         }
         free(key);
       }
-      tok = get_next_token(ctx);
-      if (tok.type != TOKEN_SEMICOLON) {
-        free_token(&tok);
-        return -1;
-      }
-      free_token(&tok);
+      if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
     } else if (strcmp(tok.value, "view") == 0) {
       free_token(&tok);
       tok = get_next_token(ctx);
@@ -9864,9 +9684,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           if (urc != 0) { free_partial_view(view); return -1; }
         }
       }
-      tok = get_next_token(ctx);
-      if (tok.type != TOKEN_SEMICOLON) { free_partial_view(view); free_token(&tok); return -1; }
-      free_token(&tok);
+      if (cfg_expect_semi(ctx, NULL, NULL) != 0) { free_partial_view(view); return -1; }
       for (view_config_t *existing = config->views; existing; existing = existing->next) {
         if (strcasecmp(existing->name, view->name) == 0) {
           syslog(LOG_ERR, "[Config] Duplicate view '%s' defined; rejecting configuration", view->name);
@@ -10038,14 +9856,11 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           char *val = tok.value;
           tok.value = NULL;
           free_token(&tok);
-          tok = get_next_token(ctx);
-          if (tok.type != TOKEN_SEMICOLON) {
+          if (cfg_expect_semi(ctx, NULL, NULL) != 0) {
             free(key_prop);
             free(val);
-            free_token(&tok);
             return -1;
           }
-          free_token(&tok);
           if (strcmp(key_prop, "socket") == 0 || strcmp(key_prop, "socket-path") == 0) {
             if (config->control.socket_path) free(config->control.socket_path);
             config->control.socket_path = val;
@@ -10136,12 +9951,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
         }
         free(key_prop);
       }
-      tok = get_next_token(ctx);
-      if (tok.type != TOKEN_SEMICOLON) {
-        free_token(&tok);
-        return -1;
-      }
-      free_token(&tok);
+      if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
     } else if (strcmp(tok.value, "dnstap") == 0) {
       free_token(&tok);
       if (parse_dnstap_block(ctx, config) != 0) {
