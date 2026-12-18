@@ -11,14 +11,14 @@
  *
  * Built from a zone_arena_t (the "builder", filled by a parser, an UPDATE or an AXFR) after build_zone_index() by
  * zone_image_freeze(); turned back into a builder by zone_image_thaw() (UPDATE). The image is never modified after
- * freeze, so any number of threads may read it (CLAUDE.md §3: lock-free reads).
+ * freeze, so any number of threads may read it (lock-free reads).
  *
  * Contract with serialize_dns_record(): for a record that was loaded by the server (dns_record_preparse_cache()
  * has run) image_serialize_rr() writes the same bytes, returns the same status and leaves the same compression
  * state, for any message size, owner override and compress_ctx_t. RDATA is stored uncompressed; the types whose
  * names serialize_dns_record() compresses (RFC 1035 §4.1.4) are listed in dns_rdata_name_layout() (dns_wire.c).
  *
- * Nothing on the query path allocates (CLAUDE.md Rule 1): the accessors decode into caller buffers.
+ * Nothing on the query path allocates (the no-allocation rule): the accessors decode into caller buffers.
  */
 
 #include <stddef.h>

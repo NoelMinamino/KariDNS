@@ -2,7 +2,7 @@
 #define DNS_XFR_STORE_H
 
 /*
- * dns_xfr_store - the secondaries keep what they transferred in the zone store (0.7; design planing_0.7.x_secondary_store.md, revision 3.2).
+ * dns_xfr_store - the secondaries keep what they transferred in the zone store (0.7).
  *
  * What is stored: the frozen image of a secondary's active version and the 32-byte secondary state (dns_xfr_state.h) in the record's digest, in the reserved store view
  * `_karidns-xfr` (KARIDNS_XFR_STORE_VIEW) under the key "<tag><k>.<zone>".  Who: configuration secondaries (`zone { type slave; }`, with or without `file`), catalog zones

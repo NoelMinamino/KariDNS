@@ -1,5 +1,5 @@
 #!/bin/sh
-# run_db_store_bulk_test.sh - 0.7, the unlogged bulk fill of an empty zone store ("THE BULK FILL" in dns_store.c, planning planing_0.7.x_first_fill_writes.md).
+# run_db_store_bulk_test.sh - 0.7, the unlogged bulk fill of an empty zone store ("THE BULK FILL" in dns_store.c).
 #
 # A database of BULK_ZONES zones (default 200000, tests/db/gen_sqlite3_zones.sh) is read into an empty store by the real server (the test build, karidns-evict: the cadence of the bulk checkpoints is
 # set small with KARIDNS_TEST_STORE_BULK_BYTES, default 8 MiB) and loader.  Checked:

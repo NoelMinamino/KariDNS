@@ -9,7 +9,7 @@
  * and answers when the zone is published (or with SERVFAIL + EDE 14 when the time is up).  Nothing in this milestone makes a zone non-resident, so with every
  * zone in memory none of this runs; the pieces are here, tested, and the worker has the hooks.
  *
- * Three structures, none of them with a lock or an allocation on the query path (CLAUDE.md rule 1):
+ * Three structures, none of them with a lock or an allocation on the query path (the no-allocation rule):
  *   park_table_t       one per worker, owned by the worker thread alone.  Everything is allocated at start (calloc: pages nobody touched cost no memory):
  *                      the entries (a header of about 100 bytes each: state, deadline, the links below), the payloads (two sizes of block: a request that
  *                      is parked is kept at about its own length, 256 bytes for the usual one, a block of the longest possible one for the few that need it),
@@ -50,8 +50,8 @@
  * that wait comes off the budget (park_left_ms(), dns_server_core.c); the answer then still passes the queue to the router, which the reply
  * admission holds to REPLY_ADMIT_MS (200 ms) with the parked UDP queries counted as replies owed (park_table_t.nudp, reply_admit()):
  * 800 + 200 = 1000.  (Until 2026-12-04 the budget ran from the park and the owed answers were not counted: with every router behind, a cold burst
- * had answers that waited up to 490 ms unread and up to 1.14 s in the queue to the router, planning/results/2026-12-04_pr402_load (l).)
- * Measured 2026-12-04 (planning/results/2026-12-04_pr402_load (j), a loader slower than
+ * had answers that waited up to 490 ms unread and up to 1.14 s in the queue to the router.)
+ * Measured 2026-12-04 (a loader slower than
  * the demand, fetch-rate 100): with park-timeout 1500, 82 % of the parked answers came after 1 s (1.0-1.5 s); with 800, none, and as many queries
  * were answered (2178 against 2179 of 4000: the fetch queue is FIFO, so a longer wait only made the same answers late); 1000 left 15 late.  A
  * parked query whose time is up is not answered (not-ready-answer drop, the default; SERVFAIL + EDE 14 only with not-ready-answer servfail).  The

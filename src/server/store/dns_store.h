@@ -2,7 +2,7 @@
 #define DNS_STORE_H
 
 /*
- * dns_store - the zone store of KariDNS 0.7 (design: planning/planing_0.7.x_store_10m_design.md; this is WP1 of the schedule).
+ * dns_store - the zone store of KariDNS 0.7 (this is WP1 of the schedule).
  *
  * The store is a directory of files (the Frontend opens it and hands the directory fd to the Backend; everything below is
  * `openat`, `pread`, `pwrite`, `mmap` on files beneath that fd):
@@ -570,7 +570,7 @@ unsigned store_view_depth_min(const store_t *s, uint16_t view);   /* 0.7: the fe
  * -ENOSPC is returned too when even the record cannot be made (a table that cannot grow), and with opts.no_degrade. */
 int  store_put(store_t *s, uint16_t view, const char *name, size_t len, const store_meta_t *meta,
                const void *image, size_t image_len, uint32_t *zid);
-/* 0.7 (a secondary's copy, planing_0.7.x_secondary_store.md 2.4): store_put() with per-call flags.  STORE_PUT_NO_DEGRADE: when there is no room (after the cleaner ran and the put was tried
+/* 0.7 (a secondary's copy): store_put() with per-call flags.  STORE_PUT_NO_DEGRADE: when there is no room (after the cleaner ran and the put was tried
  * again) the call returns -ENOSPC and the zone's record (and its old image) stay as they were, and a zone without a record gets none (no KNOWN fallback); the store is not marked degraded by the call (the disk-full
  * counters count it).  store_put() == store_put_ex(..., 0, ...). */
 #define STORE_PUT_NO_DEGRADE 0x1u

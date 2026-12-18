@@ -1,7 +1,7 @@
 #!/bin/sh
 # CI smoke test of dag on every platform (FreeBSD, Linux, macOS, Windows MinGW).
 # X-09: queries tests/mock_dns_server.pl on the loopback address only; no real domain names and no public
-# resolvers (CLAUDE.md section 6), so the CI does not depend on the Internet.
+# resolvers (no-real-domains convention), so the CI does not depend on the Internet.
 #
 # Usage: sh tests/run_ci_dag_smoke.sh          (DAG=./dag.exe on Windows, PORT=10553 by default)
 . "$(dirname "$0")/lib_proc.sh"

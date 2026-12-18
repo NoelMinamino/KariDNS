@@ -1708,7 +1708,7 @@ int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
           free(rx_text);
           return -1;
         }
-        entry->xfr_origin = XFR_ORIGIN_XFR;            /* 0.7: a transferred version; a restore never replaces it (planing_0.7.x_secondary_store.md 4.1) */
+        entry->xfr_origin = XFR_ORIGIN_XFR;            /* 0.7: a transferred version; a restore never replaces it */
         pthread_mutex_unlock(&entry->writer_lock);
         zone_ext_shared_unref(rx_prev);
         free(rx_text);
@@ -2236,7 +2236,7 @@ void *axfr_bg_thread_func(void *arg) {
       /* every primary was at its transfers-per-ns quota: look again at the next tick instead of waiting for the retry time */
       atomic_store_explicit(&ctx->entry->next_check, time(NULL) + 1, memory_order_release);
     }
-    /* 0.7 (planing_0.7.x_secondary_store.md 3.1): the copy in the zone store follows the outcome, while this thread still holds is_transferring (the one writer of the
+    /* 0.7: the copy in the zone store follows the outcome, while this thread still holds is_transferring (the one writer of the
      * record's state) and no lock; the transfer slot stays held during the put */
     const int outcome = run.transferred_idx >= 0 ? XFR_OUT_TRANSFERRED : run.uptodate > 0 ? XFR_OUT_UPTODATE : run.tried > 0 ? XFR_OUT_FAILED : XFR_OUT_NONE;
     if (outcome == XFR_OUT_TRANSFERRED || outcome == XFR_OUT_UPTODATE) {

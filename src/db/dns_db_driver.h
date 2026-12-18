@@ -7,7 +7,7 @@
  * A driver reads the PowerDNS 5.1 tables and hands the rows to callbacks, nothing else.  Everything after the rows are
  * read (content parser, metadata mapping, NSEC3 rebuild, stream encoding) is shared and driver independent
  * (dns_pdns_reader.h), so two drivers give identical output by construction.  Ordinary process code (malloc allowed,
- * CLAUDE.md Rules 1-2 do not apply); every byte of every row is untrusted database content.
+ * the server's no-allocation and sandbox rules do not apply); every byte of every row is untrusted database content.
  *
  * Row structs (db_zone_row_t, db_record_row_t, db_meta_row_t, db_change_row_t) are defined in dns_pdns_reader.h.
  *

@@ -6,7 +6,7 @@
  *
  * They used to be part of tools/karicheck.c.  `karidns-dbloader --check` (B12, beta design 7.2) runs the very same code on the zone
  * the PowerDNS reader built from the rows of a database, so a zone file and a database zone are judged by one implementation.
- * Ordinary process code (malloc allowed, CLAUDE.md Rules 1-2 do not apply).
+ * Ordinary process code (malloc allowed, the server's no-allocation and sandbox rules do not apply).
  *
  * Every finding goes through kc_error() / kc_warning() / kc_info() / kc_ok() / kc_detail() with a kc_tally_t; kc_error, _warning, _info and
  * _finding take the code of the message (dns_diag_codes.h).  Without a sink they print "[ERROR] ..." / "[WARNING] ..." on stderr and

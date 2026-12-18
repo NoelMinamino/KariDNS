@@ -1,5 +1,5 @@
 /*
- * fuzz_xfr_state.c - the secondary state and the key of a copy in the zone store (dns_xfr_state.c; planing_0.7.x_secondary_store.md 2.2, 2.3, 13).
+ * fuzz_xfr_state.c - the secondary state and the key of a copy in the zone store (dns_xfr_state.c).
  *
  * The record's digest and name come from the store's files: a cell CRC protects the bytes, not their meaning, so every byte may arrive.  The input is a
  * state (its first 32 bytes) and a key (the rest).  Properties:

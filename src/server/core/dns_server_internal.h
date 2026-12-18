@@ -604,7 +604,7 @@ struct zone_db_entry_s {
   uint8_t pooled;                 /* the entry (and the name behind it) is a slot of the entry pool, not a malloc block (zone_entry_free_block()) */
   uint32_t block_bytes;           /* 0.7 (B1): the size of the block create_new_zone_entry() got from the allocator (0: the entry is not from there); never changes */
   uint8_t light;                  /* 0.7 store S5: made by create_light_zone_entry(): no extension from the start, and a writer lock that libthr makes when it is first used */
-  /* 0.7 (planing_0.7.x_secondary_store.md 4.1): the stored copy of this secondary has not been looked at yet: the tick does not refresh it (no serial-0 AXFR before the restore decided, no
+  /* 0.7: the stored copy of this secondary has not been looked at yet: the tick does not refresh it (no serial-0 AXFR before the restore decided, no
    * transfer whose N+1 a later restore would overwrite with N).  Set at creation only when a restore will run (zone_restore_pending_mark()), cleared on every way out of the restore */
   _Atomic bool restore_pending;
   uint8_t xfr_origin;             /* 0.7: where the active version of a secondary came from (XFR_ORIGIN_*), written under writer_lock */
@@ -752,7 +752,7 @@ static inline uint32_t zone_expire_option_value(zone_db_entry_t *e, time_t now) 
   return left > (time_t)UINT32_MAX ? UINT32_MAX : (uint32_t)left;   /* the option is 32 bits (RFC 7314 §3) */
 }
 
-/* ---- 0.7: the copies of the secondaries in the zone store (planing_0.7.x_secondary_store.md; dns_xfr_store.c) ----
+/* ---- 0.7: the copies of the secondaries in the zone store (dns_xfr_store.c) ----
  * The modules that do not link the store (the transfer, the snapshot rebuild, the query path in the unit tests) reach it through g_xfr_ops, which dns_xfr_store.c sets
  * when the store core runs (NULL: no copies).  g_xfr_store_mode says whether a restore will run: XFRM_WANTED while the supervisor loads the configuration (a store is
  * configured; the core start clears the bits when it does not open), XFRM_ACTIVE once the restore thread runs with the reserved view, XFRM_OFF otherwise. */
@@ -2075,7 +2075,7 @@ bool be_udp_budget(int workers, int addrs, int routers, long long nofile, char *
 bool open_backend_udp_sockets(server_config_t *cfg, int num_workers, char *err, size_t errlen);
 void be_udp_close_all(void);
 int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd);
-/* ---- 0.7 work stealing (udp-receive backend, 2 or more workers; planning: planing_0.7.x_worker_steal.md) ----
+/* ---- 0.7 work stealing (udp-receive backend, 2 or more workers) ----
  * The kernel gives each client flow to one worker's socket by a hash, so with few flows one worker's socket overflows while others idle.  An idle
  * worker then reads one batch from a busy worker's socket (the Backend's threads hold every worker's receive-only descriptor already: nothing is
  * handed over) and answers it as its own: on its own pair to its own router, which sends it on its own socket of the same listen address (every

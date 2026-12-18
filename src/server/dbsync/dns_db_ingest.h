@@ -7,7 +7,7 @@
  *
  * One thread owns the KDB1 stream.  Its I/O is read() / write() on the stream descriptor, recvmsg() on the control
  * descriptor (the supervisor hands over a new stream after every loader restart, SCM_RIGHTS) and kevent() on its own
- * kqueue; all descriptors exist before cap_enter() and are limited to those rights (CLAUDE.md Rule 2: no open, no
+ * kqueue; all descriptors exist before cap_enter() and are limited to those rights (Backend sandbox rule: no open, no
  * connect, no sendto).  Everything the loader sends is untrusted input (dns_db_stream.h).
  *
  * The thread runs the whole protocol: HELLO -> CONFIG -> INVENTORY_REQ -> INVENTORY (the registry of DB zones,
@@ -104,7 +104,7 @@ zone_db_entry_t *db_ingest_xfr_await(zdir_elem_t *el, const char *view);
 /* 0.7 store S3: the same for a zone of the store that is not in memory (the zone with its trailing dot): the entry held with xfr_entry_hold(), or NULL when it did not come in time */
 zone_db_entry_t *db_ingest_xfr_await_zone(const char *zone, const char *view);
 
-/* 0.7 P3 (planing_0.7.x_secondary_store.md 4.4): the restore of the stored copy of a database secondary (zone with its trailing dot) as a job of the ingest thread, serialized with the
+/* 0.7 P3: the restore of the stored copy of a database secondary (zone with its trailing dot) as a job of the ingest thread, serialized with the
  * loader's jobs of the same zone (no zone gets two entries).  Any thread; the job may be posted before the ingest thread runs (it runs them at its start).  false: no memory */
 bool db_ingest_xfr_restore_post(const char *view, const char *zone);
 #ifdef KARIDNS_UNIT_TEST

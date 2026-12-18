@@ -1,7 +1,7 @@
 /*
  * dns_zone_image.c - S5 Phase B: the compact immutable zone image (see dns_zone_image.h).
  *
- * Byte parity with serialize_dns_record() (CLAUDE.md Rule 3/4):
+ * Byte parity with serialize_dns_record() (wire-format parity rule):
  *  - freeze asks serialize_dns_record() itself for the RDATA (no compress_ctx_t, so every name is expanded and
  *    nothing depends on what was written before) and stores those bytes.  Every RDATA name keeps the case as
  *    written, with or without a context (D17-4, RFC 4343 s2-s4); the lower-case form exists only in
@@ -2131,7 +2131,7 @@ int zone_image_check_policy(const void *buf, size_t len, const zone_image_policy
 }
 
 int zone_image_asm_add(uint8_t **buf, size_t *len, size_t *cap, uint64_t announced, uint64_t limit, const uint8_t *body, size_t n) {
-    /* The loader is untrusted (CLAUDE.md 4): its announced size is a promise, not a reason to reserve memory.  The size is checked again here against what an image can be at all (zone_image_validate() works in
+    /* The loader is untrusted: its announced size is a promise, not a reason to reserve memory.  The size is checked again here against what an image can be at all (zone_image_validate() works in
      * 32 bits: the bound of the state machine, dns_db_stream.c) and against max-zone-bytes (`limit`; no tighter bound follows from max-zone-records, since one record may hold 64 KiB of RDATA, RFC 1035 3.2.1).
      * The buffer holds what has come, grown by doubling from at most ZONE_IMAGE_ASM_FIRST up to the announced size and never past it, so a huge announcement with a tiny body costs the body. */
     if (announced == 0 || announced > ZONE_IMAGE_ASM_MAX || (limit && announced > limit) || (uint64_t)*len > announced || (uint64_t)n > announced - *len) return -1;

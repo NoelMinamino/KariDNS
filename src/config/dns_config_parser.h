@@ -338,7 +338,7 @@ enum {
 #define ZV_MAX_ZONE_TTL       (1u << 3)
 #define ZV_SERIAL_METHOD      (1u << 4)
 #define ZV_ROLLBACK_WINDOW    (1u << 5)
-#define ZV_STALE_MAX          (1u << 6)   /* 0.7: secondary-stale-max (planing_0.7.x_secondary_store.md D9) */
+#define ZV_STALE_MAX          (1u << 6)   /* 0.7: secondary-stale-max */
 #define ROLLBACK_WINDOW_DEFAULT 3600u    /* seconds: how long the version before the last reload / database install is kept for `karictl rollback` */
 #define ZV_CHK(c)             (1u << (8 + (c)))      /* the check-* option ZC_c is written at this level */
 typedef struct zone_vopts {
@@ -930,7 +930,7 @@ typedef struct server_config_s {
   control_channel_config_t control;
   dnstap_config_t dnstap;
   database_config_t database;  /* options { database { } }; .enabled == false when absent */
-  /* 0.7 (planing_0.7.x_secondary_store.md D1): options { zone-store "<dir>" | none; } (restart-only): the zone store without a database block (the copies of the secondaries); a synonym of
+  /* 0.7: options { zone-store "<dir>" | none; } (restart-only): the zone store without a database block (the copies of the secondaries); a synonym of
    * database { store } (both given and different is an error).  zone_store_set: written; zone_store_none: `none`; zone_store_dir: the directory (NULL with none) */
   char *zone_store_dir;
   bool zone_store_none;

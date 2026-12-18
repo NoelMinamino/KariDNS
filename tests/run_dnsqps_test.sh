@@ -3,7 +3,7 @@
 # --help, the engine against dnsqps's own loopback reflector (closed loop, open loop, the I/O paths of the platform, generated queries, interval lines, the
 # JSON report, the null target, a target that does not answer), and the paths that are not built or not on this OS.
 # A real server is used by tests/run_dnsqps_karidns_test.sh; the kernel-bypass paths by run_dnsqps_xdp_test.sh and run_dnsqps_netmap_test.sh.
-# No real domain names (CLAUDE.md section 6): example.test, 127.0.0.1.
+# No real domain names (no-real-domains convention): example.test, 127.0.0.1.
 #
 # Usage: sh tests/run_dnsqps_test.sh          (DNSQPS=./dnsqps.exe on Windows)
 . "$(dirname "$0")/lib_proc.sh"

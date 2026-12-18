@@ -882,7 +882,7 @@ int main(void) {
         RAW_ANSWER(rh, rid);
         CHECK(rid == 0x6103 && rh.sock_fd_idx == 2);
 
-        /* -- 0.7 work stealing (planing_0.7.x_worker_steal.md): the socket `us` is worker 1's now; worker 0 (this pass, with the park table) is the
+        /* -- 0.7 work stealing: the socket `us` is worker 1's now; worker 0 (this pass, with the park table) is the
          *    thief.  A stolen batch is run as worker 0's own: its frames go on worker 0's pair (sk) with the listen address's index 2, so the router
          *    sends them on worker 0's socket of the same address (same address and port); stolen / lent count it; what is left stays for the owner */
         {

@@ -4837,7 +4837,7 @@ static void test_append_fault(void) {
   tdir_free(&d);
 }
 
-/* 0.7 (planing_0.7.x_secondary_store.md 2.4): store_put_ex(STORE_PUT_NO_DEGRADE) and store_set_digest() */
+/* 0.7: store_put_ex(STORE_PUT_NO_DEGRADE) and store_set_digest() */
 static int fault_set_digest(const char *op, uint32_t zid) {
   (void)zid;
   return strcmp(op, "set_digest") == 0 ? -EIO : 0;
@@ -5034,7 +5034,7 @@ static void test_xfr_writers(void) {
   CHECK(olds > 0 && news > 0);
 }
 
-/* 0.7 (#203 review; planing_0.7.x_secondary_store.md 3.1 W1, 13 tests 9 and 13): a secondary's image that is larger than a segment gets a segment of its own (seg_place()), is stored with
+/* 0.7 (#203 review): a secondary's image that is larger than a segment gets a segment of its own (seg_place()), is stored with
  * store_put_ex(NO_DEGRADE) between small ones, read back whole and after a reopen; and kill -9 at every crash point of the put of its next version (as large) leaves the old version or the
  * new one, whole, with a consistent store.  (The 2 GiB limit is the caller's, dns_xfr_store.c put_image(): test_xfr_store.) */
 static int put_big(store_t *s, uint32_t i, uint64_t ver, size_t n) {
@@ -7271,7 +7271,7 @@ static void test_group_journal(void) {
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
-/* 0.7: the journal ring (the record is written after the writer mutex; planning planing_0.7.x_store_journal_offlock.md, 4.2)            */
+/* 0.7: the journal ring (the record is written after the writer mutex)            */
 /* ------------------------------------------------------------------------------------------------------------------ */
 
 /* the leader's hook: while g_jh_hold is set, a leader that begins a round waits there (its records are applied and not in the kernel: the window the ring opens); a kill at

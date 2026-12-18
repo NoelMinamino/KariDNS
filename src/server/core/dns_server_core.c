@@ -2731,7 +2731,7 @@ STATIC_TEST void reply_seen_publish(int f, int w, uint32_t sent_ms) {
  * The age of the oldest waiting reply bounds how long the head of the queue has waited, not how much waits behind it: with a backlog to read (its
  * socket after a pause, or a paused worker's socket it steals from) a worker could put seconds of its router's work into its queue within one
  * REPLY_ADMIT_MS, and every answer then left after the client's 1 s (measured 2026-12-04: 3227 reply frames waiting on average against 716, the
- * router taking ~1000 a second; planning/results/2026-12-04_pr402_load (c)).  So the worker also counts what waits: each frame of a worker thread
+ * router taking ~1000 a second).  So the worker also counts what waits: each frame of a worker thread
  * carries a 24-bit number (udp_ipc_t.seq, ipc_reply_flush()), the router hands back the number of the last one it took beside seen_ms
  * (reply_seq_publish(); the router only stores it), and the depth is what the worker sent after it (reply_seq_depth()).  The rate at which the router
  * takes this queue is measured by the worker (reply_depth_wait()): over windows of REPLY_RATE_WIN_MS or more in which frames waited at every check (a
@@ -2746,7 +2746,7 @@ STATIC_TEST void reply_seen_publish(int f, int w, uint32_t sent_ms) {
  * reply_age_ms(): 0 late in 10 of 10 runs, 73-93 pauses a run.)  The router's number is the
  * worker's hostile input: one "ahead" of what it sent is no frame of its own (depth 0: fails open, the age rule still holds) and a depth is never more
  * than it sent.  The asynchronous threads (program and forward zones) send on a worker's pair with number 0: not counted.  Measured with router
- * fairness and the pause-class steal mark (planning/results/2026-12-04_pr402_load (g)): under a starved router in time 931-946 k of 1.2 M against
+ * fairness and the pause-class steal mark: under a starved router in time 931-946 k of 1.2 M against
  * 836-844 k without it, late answers 0.9-1.9 k; equal at 760k qps (+0.4 % worker CPU, within the noise).  Cost per admission check: one relaxed
  * 64-bit load and a few operations; 3 octets of each frame that were reserved. */
 #define REPLY_SEQ_MASK 0xFFFFFFu
@@ -2755,7 +2755,7 @@ STATIC_TEST void reply_seen_publish(int f, int w, uint32_t sent_ms) {
 #define REPLY_RATE_GAP_MS 10
 #define REPLY_RATE_MIN 100u
 #define REPLY_RATE_TTL_MS 2000          /* (40 windows; twice the client's 1 s: a rate that old describes a load that has ended) */
-/* Flake 128 (planning/results/2026-12-05_flake128): while no rate is known (none measured yet, or forgotten) the depth rule judged nothing (wait 0),
+/* Flake 128: while no rate is known (none measured yet, or forgotten) the depth rule judged nothing (wait 0),
  * and only the age rule held.  On a host short of CPU the worker's checks came ~11 ms apart, just over REPLY_RATE_GAP_MS, so every check began a new
  * window and no rate was sampled for 0.2-1.2 s of an overload, or ever: a worker read up to ~1900 frames into its queue before the oldest reply was
  * REPLY_ADMIT_MS old, and those answers left after the client's 1 s (run_reply_admission_test.sh part B: 8771 late in 11 of 20 runs).  So with
@@ -2810,7 +2810,7 @@ STATIC_TEST uint32_t reply_seq_depth(const reply_age_t *a, uint32_t seen) {
 
 /* An admission check of the queue a (router f's of worker w) at now: the rate window (above), and the predicted wait in ms of what waits and of the
  * owed answers (0: nothing waits or is owed, or no rate is known and no frame waits).  owed (0.7 #402): the worker's parked UDP queries (park_table_t.nudp),
- * whose answers join the queue when their zones come.  Measured 2026-12-04 (planning/results/2026-12-04_pr402_load (l)): with every router behind
+ * whose answers join the queue when their zones come.  Measured 2026-12-04: with every router behind
  * (cold burst, 2 routers / 4 workers, KARIDNS_TEST_ROUTER_REPLY_US=1000) a worker read on while its queue was short, as the queries it read parked and
  * left nothing in it; their zones came in tens of ms and the answers joined the queue together: 384 frames waiting at 467 a second, answers 0.7-0.84 s
  * in the queue after a park of 20 ms (254 answers after 1 s in one run of (k)).  Counted, a worker reads no more queries while the replies that
@@ -2837,7 +2837,7 @@ static void reply_rate_sample(reply_age_t *a, uint32_t n, uint32_t ms, uint32_t 
  * waiting (chk_ms), is kept.  Pieces add up until they cover REPLY_RATE_WIN_MS, then they are one sample; pieces older than REPLY_RATE_TTL_MS are
  * forgotten.  (Flake 128 fix: a worker that runs in slots shorter than a window -- its CPU starved, the router not -- had every window cut by the
  * gap rule, so no rate was ever measured and the start rate held it to ~100 frames a slot: 5.8 k in time against 15.5 k, matrix 3w of
- * planning/results/2026-12-05_flake128/matrix.)  Each piece was busy at every check no more than REPLY_RATE_GAP_MS apart, as a window is */
+ * the flake 128 runs.)  Each piece was busy at every check no more than REPLY_RATE_GAP_MS apart, as a window is */
 static void reply_rate_piece(reply_age_t *a, uint32_t now, uint32_t taken, uint32_t pub) {
   if (!a->win) return;
   uint32_t ms = a->chk_ms - a->win_ms, n = (a->chk_taken - a->win_seen) & REPLY_SEQ_MASK;
@@ -2962,8 +2962,8 @@ STATIC_TEST bool admit_src_take(udp_pass_t *pass, admit_src_t *s, int reply_fd, 
     }
     /* The stale clock of a pause that begins (it then holds until the source is read empty: a pause that ends and comes back keeps it, so under
      * sustained overload with many short pauses what waits is still dropped QUERY_ADMIT_MS after the clock).  The age of what waits in the source
-     * cannot be read at no cost (a receive time per query, SO_TIMESTAMP, cost +4 to +10 % worker CPU at 760k qps and lowered the capacity,
-     * planning/results/2026-12-04_pr402_load (f); FIONREAD would need a new right in the sandbox), so it is bounded:
+     * cannot be read at no cost (a receive time per query, SO_TIMESTAMP, cost +4 to +10 % worker CPU at 760k qps and lowered the capacity;
+     * FIONREAD would need a new right in the sandbox), so it is bounded:
      * - Its last batch came back short (or it was never read): it was emptied then, and what came since raised the event that brought the worker here
      *   (EV_CLEAR), so it is about as old as this pause: counted from now.  An idle socket's first query is not stale because the last empty read
      *   lay long back.
@@ -3122,7 +3122,7 @@ STATIC_TEST int ipc_send_spill(int (*fds)[2], int nw, int *rr, struct mmsghdr *m
 async_io_pool_t g_async_io_pool;
 
 /* ---- 0.7 (#402): program and forward zones (the asynchronous threads) under overload ----
- * Measured 2026-12-04 (planning/results/2026-12-04_pr402_load (j)): with the routers behind, 36-44 % of the forward zone answers left more than 1 s
+ * Measured 2026-12-04: with the routers behind, 36-44 % of the forward zone answers left more than 1 s
  * after the query (up to 3.5 s) while the reply admission never closed: a forward query waits in the queue of the asynchronous threads (4096 tasks)
  * and then its reply waits in the worker's queue to the router, and the admission counts only the worker's own replies (their frames carry
  * the worker's numbers; an async reply carries number 0 and is stamped by the async thread, whose reply_age_t no worker reads).
@@ -3829,7 +3829,7 @@ static void park_ask_again(park_table_t *pt, int widx) {
  * first deadline.  A first run: park-timeout, held to what is left of PARK_ANSWER_BUDGET_MS after the time the query may have waited unread in its
  * source: a batch the admission had left unread (w->rx_clock_ms, the stale clock of the source: what waited longer than QUERY_ADMIT_MS by it was
  * dropped before the read) holds queries up to now - rx_clock_ms old, and their answers must still leave within the client's 1 s.  Measured 2026-12-04
- * (planning/results/2026-12-04_pr402_load (l), cold burst with every router behind): parked queries had waited up to 490 ms unread, by a clock that
+ * (cold burst with every router behind): parked queries had waited up to 490 ms unread, by a clock that
  * was never exceeded; with the budget counted from the park, that wait came on top of the park and of the queue to the router.  The ingest thread's
  * wait queue keeps park-timeout (a zone it brings late still answers the client's retry). */
 STATIC_TEST int64_t park_left_ms(const udp_pass_t *w, int64_t now, int64_t *budget) {
@@ -4549,7 +4549,7 @@ int worker_udp_rx(udp_pass_t *pass, int fd, int sock_idx, int reply_fd) {
   return total;
 }
 
-/* ---- 0.7 work stealing (dns_server_internal.h; planning: planing_0.7.x_worker_steal.md) ----
+/* ---- 0.7 work stealing (dns_server_internal.h) ----
  * One slot per worker.  busy: the owner's addresses that are behind (one writer, the owner; MAX_BIND_ADDRS = 64 bits); paused: those of them that
  * the owner's reply admission left unread (its router is behind: read only by thieves of another router, steal_pick()).  stolen: written by the worker
  * itself.  cold: the worker sleeps in kevent() without a timeout; a waker takes it with an exchange, so one worker is woken once.  kq1: the worker's
@@ -4743,7 +4743,7 @@ static int steal_pick_addr(int v, uint64_t b) {
 
 /* The victim is the next worker (round the workers) with a busy address that is not paused (steal_pick_addr()).  Only when there is none, a paused
  * one, and only of a worker whose replies go to another router than the thief's: a socket is paused because its owner's router is behind, and a
- * thief of the same router would only add to that router's queue (measured 2026-12-04, planning/results/2026-12-04_pr402_load (c): with every pause
+ * thief of the same router would only add to that router's queue (measured 2026-12-04: with every pause
  * open to every thief, the thieves pulled the paused sockets' backlog into their own queues at CPU speed and most answers left after the client's
  * 1 s).  Whether the thief's own queue has room for it is worker_udp_steal()'s (the thief's reply budget).  -1: nothing busy; STEAL_PICK_PAUSED:
  * busy sockets, all paused and of the thief's own router (one router, or the other router's sockets not paused): nothing this thief may read, and
@@ -4810,7 +4810,7 @@ int steal_thief_step(steal_thief_t *t, int self, int got) {
  * with one more batch must wait at most STEAL_PAUSED_BUDGET_MS at the rate its router takes it; with the rate not known yet, only an empty queue.  A
  * pause says the owner's router is behind, so the queries of such a socket are old already: their answers have to leave at once.  (Measured in place
  * of a gate "the thief's queue is empty and it was not paused itself within 1 s": in time 931-946 k against 836-844 k of 1.2 M under a starved
- * router, late answers 0.9-1.9 k against 1.3-1.4 k; planning/results/2026-12-04_pr402_load (g).)  reply_admit() ran just before: the rate is this
+ * router, late answers 0.9-1.9 k against 1.3-1.4 k.)  reply_admit() ran just before: the rate is this
  * check's */
 #define STEAL_PAUSED_BUDGET_MS 50
 #ifdef KARIDNS_UNIT_TEST
@@ -9271,8 +9271,7 @@ int be_udp_reply_router(int worker, int routers) {
  * A router read one worker's reply queue until a read came back short.  A worker that keeps its queue fed (a thief whose admission is open, or one
  * reading a backlog) held its router that way, and the other workers of that router aged past REPLY_ADMIT_MS and paused (measured 2026-12-04 under
  * a starved router, 2 routers / 4 workers: late answers 2.6-5.5 k with the cap against 34-52 k without, in time 822-840 k against 780-793 k of 1.2 M;
- * no visible cost at 760k qps).  Four batches per queue per turn: 1, 2 and 8 were measured too and were no better (planning/results/
- * 2026-12-04_pr402_load (e), on main before #402; the gain held with #402's other changes in (g)).  The turn counter wraps after 2^32 turns: a queue then skipped for one turn is read in the next */
+ * no visible cost at 760k qps).  Four batches per queue per turn: 1, 2 and 8 were measured too and were no better (measured on main before #402; the gain held with #402's other changes in (g)).  The turn counter wraps after 2^32 turns: a queue then skipped for one turn is read in the next */
 void router_fair_init(router_fair_t *rf, int workers) {
   memset(rf, 0, sizeof(*rf));
   rf->lim = MAX_BIND_ADDRS + (workers < 0 ? 0 : workers < KARIDNS_WORKER_THREADS_MAX ? workers : KARIDNS_WORKER_THREADS_MAX);
