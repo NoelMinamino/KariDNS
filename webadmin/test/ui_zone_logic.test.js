@@ -74,7 +74,7 @@ test('rdataOf and expectOf: the text a change set takes, with the TTL each recor
   assert.deepEqual(expectOf({ ttl: null, records: [{ content: 'a', rdata: 'a' }] }), [{ ttl: 0, content: 'a' }]);
 });
 
-test('why an RRset is shown but not edited (planning 3 S4)', () => {
+test('why an RRset is shown but not edited', () => {
   const types = ['A', 'TXT', 'SOA', 'NS'];
   assert.equal(editReason(rr(), zone(), types), null);
   assert.equal(editReason(rr(), zone({ kind: 'SLAVE' }), types), 'zone-kind');

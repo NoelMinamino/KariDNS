@@ -62,7 +62,7 @@ test('NSEC3PARAM metadata', () => {
 
 const SIGN = { zone: 'example.test', dir: '/w/z', inFile: '/w/z/in.zone', outFile: '/w/z/out.zone', validity: 1209600, refresh: 302400, jitter: 86400, verify: true, mode: 'csk', nsec3: null, keyStems: ['Kexample.test.+013+08808'] };
 
-test('dnssec-signzone: NSEC, one CSK, with the settings of the planning', () => {
+test('dnssec-signzone: NSEC, one CSK, with the default settings', () => {
   assert.deepEqual(signzoneArgv(SIGN), [
     '-q', '-o', 'example.test', '-f', '/w/z/out.zone', '-O', 'full', '-K', '/w/z', '-d', '/w/z',
     '-e', 'now+1209600', '-i', '388800', '-j', '86400', '-N', 'increment', '-R', '-u', '-z',

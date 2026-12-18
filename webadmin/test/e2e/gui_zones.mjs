@@ -649,7 +649,7 @@ try {
   });
 
   // ------------------------------------------------------------------------------------------------------------------------------------------ hostile data
-  console.log('-- hostile zone data (planning 5.2)');
+  console.log('-- hostile zone data');
   await scenario('record data, names and a display name with markup, script tags and bidi controls are text; nothing runs; the policy is not violated', async () => {
     await zonePage('xss.test.');
     const t = await bodyText();
