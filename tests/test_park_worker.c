@@ -1531,7 +1531,7 @@ int main(void) {
     park_service(&w, -1);
     a = read_answer(sk[1]);
     CHECK(!a.got && table.nwait == 0 && table.nready == 0 && park_cnt_get(PARK_CNT_ZONE_TIMEOUT) == zt0 + 1);
-    /* ... with options { not-ready-answer servfail; } (0.7 W6) the same query is answered SERVFAIL + EDE 14 when its time is up, and counted the same */
+    /* ... with options { not-ready-answer servfail; } (0.7 W6) the same query is answered SERVFAIL + EDE 14 when its time is up, and is not counted as dropped (0.8 K6 L1: each query once: the count of the queries not answered during the start sums these) */
     cfg.not_ready_answer = NOT_READY_SERVFAIL;
     SEND_QUERY(0x4002, true, 0);
     CHECK(table.nwait == 1);
@@ -1539,7 +1539,7 @@ int main(void) {
     usleep(30000);
     park_service(&w, -1);
     a = read_answer(sk[1]);
-    CHECK(a.got && a.id == 0x4002 && a.rcode == 2 && a.ede == 14 && table.nwait == 0 && park_cnt_get(PARK_CNT_ZONE_TIMEOUT) == zt0 + 2);
+    CHECK(a.got && a.id == 0x4002 && a.rcode == 2 && a.ede == 14 && table.nwait == 0 && park_cnt_get(PARK_CNT_ZONE_TIMEOUT) == zt0 + 1);
     cfg.not_ready_answer = NOT_READY_DROP;
     w.park_timeout_ms = 5000;
 
@@ -1884,25 +1884,36 @@ int main(void) {
                   "servfail: %d rcode %d EDE 14 %d", rl2, rl2 > 12 ? rb2[3] & 0x0F : -1, found);
     }
 
-    /* -- 0.8 K6 (Q1): a name that no zone covers, while a server without the zone store is starting (g_db_start_gate, dns_db_ingest.c k6_gate()): an ordinary query is not answered and is counted, as for a zone whose
-     *    data is being loaded; SERVFAIL + EDE 14 with not-ready-answer servfail; a zone transfer question and any other opcode keep their answer; after the start (the gate is off) the name is REFUSED as before */
+    /* -- 0.8 K6 (Q1): a name that no zone covers, while a server without the zone store is starting (g_db_start_gate, dns_db_ingest.c k6_gate_eval(), and the view armed: db_start_gate_arm()): an ordinary IN query is not answered and is counted, as for a zone
+     *    whose data is being loaded; SERVFAIL + EDE 14 with not-ready-answer servfail; a zone transfer question, UPDATE, NOTIFY and a class other than IN (ANY) keep their answer; a view that is not armed, or was cleared (its
+     *    first load worked), and every view after the start (the gate is off) are REFUSED as before */
     {
         uint8_t qb3[512], rb3[4096];
-        #define ASK_NOZONE(id, qt, op) ({ size_t ql3 = build_query(qb3, (id), true, 0); qb3[2] = (uint8_t)((qb3[2] & 0x87) | ((op) << 3)); \
+        #define ASK_NOZONE_C(id, qt, op, qc) ({ size_t ql3 = build_query(qb3, (id), true, 0); qb3[2] = (uint8_t)((qb3[2] & 0x87) | ((op) << 3)); qb3[29] = 0; qb3[30] = (uint8_t)(qc); /* (the class: after "www.park.test." and the type) */ \
             rcu_reader_enter(&wctx); zone_db_snapshot_t *sn3 = acquire_zone_snapshot(); \
             int rl3 = process_dns_query_cap(qb3, ql3, rb3, 1232, 0, "x.nozone.invalid.", (qt), "127.0.0.1", &cc, false, NULL, sn3); \
             rcu_reader_exit(&wctx); rl3; })
+        #define ASK_NOZONE(id, qt, op) ASK_NOZONE_C(id, qt, op, 1)
+        db_start_gate_reset();
         const uint64_t g0 = atomic_load(&g_not_ready_dropped_total);
         atomic_store(&g_db_start_gate, false);
         int r0 = ASK_NOZONE(0x7501, 1, 0);
         CHECK_MSG(r0 > 12 && (rb3[3] & 0x0F) == 5 && atomic_load(&g_not_ready_dropped_total) == g0, "no gate: REFUSED, not counted (%d)", r0);
         atomic_store(&g_db_start_gate, true);
+        int r0b = ASK_NOZONE(0x7507, 1, 0);                                              /* (0.8 K6 D1: the gate is on and no view is armed: its first load has worked) */
+        CHECK_MSG(r0b > 12 && (rb3[3] & 0x0F) == 5 && atomic_load(&g_not_ready_dropped_total) == g0, "gate on, the view is not armed: REFUSED, not counted (%d)", r0b);
+        db_start_gate_arm("default");
+        CHECK(db_start_gate_silent("default") && !db_start_gate_silent("other") && !db_start_gate_silent(NULL) && !db_start_gate_silent(""));
         int r1 = ASK_NOZONE(0x7502, 1, 0);
         CHECK_MSG(r1 == DNS_NR_DROP && atomic_load(&g_not_ready_dropped_total) == g0 + 1, "gate: not answered and counted (%d)", r1);
         int r2 = ASK_NOZONE(0x7503, 252, 0);                                             /* (AXFR of a name with no zone: as before) */
         CHECK_MSG(r2 != DNS_NR_DROP && atomic_load(&g_not_ready_dropped_total) == g0 + 1, "gate: AXFR is not dropped (%d)", r2);
         int r3 = ASK_NOZONE(0x7504, 1, 4);                                               /* (NOTIFY) */
         CHECK_MSG(r3 != DNS_NR_DROP && atomic_load(&g_not_ready_dropped_total) == g0 + 1, "gate: NOTIFY is not dropped (%d)", r3);
+        int r3b = ASK_NOZONE(0x7508, 1, 5);                                              /* (UPDATE) */
+        CHECK_MSG(r3b != DNS_NR_DROP && atomic_load(&g_not_ready_dropped_total) == g0 + 1, "gate: UPDATE is not dropped (%d)", r3b);
+        int r3c = ASK_NOZONE_C(0x7509, 1, 0, 255);                                       /* (class ANY: not an IN query, REFUSED; the other classes are refused before the gate, CH after it) */
+        CHECK_MSG(r3c > 12 && (rb3[3] & 0x0F) == 5 && atomic_load(&g_not_ready_dropped_total) == g0 + 1, "gate: class ANY is REFUSED, not dropped (%d)", r3c);
         cfg.not_ready_answer = NOT_READY_SERVFAIL;
         int r4 = ASK_NOZONE(0x7505, 1, 0);
         bool ede14 = false;
@@ -1912,6 +1923,15 @@ int main(void) {
         atomic_store(&g_db_start_gate, false);
         int r5 = ASK_NOZONE(0x7506, 1, 0);
         CHECK_MSG(r5 > 12 && (rb3[3] & 0x0F) == 5, "gate off again: REFUSED (%d)", r5);
+        atomic_store(&g_db_start_gate, true);
+        db_start_gate_clear("default");                                                  /* (its first load worked: REFUSED although the gate is on for others) */
+        int r6 = ASK_NOZONE(0x750a, 1, 0);
+        CHECK_MSG(r6 > 12 && (rb3[3] & 0x0F) == 5 && atomic_load(&g_not_ready_dropped_total) == g0 + 1 && !db_start_gate_silent("default"), "gate on, the view was cleared: REFUSED, not counted (%d)", r6);
+        db_start_gate_arm("default");                                                    /* (a cleared view is not armed again) */
+        CHECK(!db_start_gate_silent("default"));
+        atomic_store(&g_db_start_gate, false);
+        db_start_gate_reset();
+        #undef ASK_NOZONE_C
         #undef ASK_NOZONE
     }
 

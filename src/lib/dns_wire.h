@@ -132,7 +132,8 @@ typedef struct {
     uint64_t not_ready_dropped;
     /* 0.8 K6: the initial load of the database (KARIDNS_DB_STATE_*): db_state; db_state_ms: starting = ms so far, ready = the length of the start; db_zones_unread: the zones the store lists that have no body yet (0 without
      * the zone store); db_start_dropped: ordinary queries not answered while the state was starting (so far, or in all once ready).  Appended (32 bytes): karictl and karidns of different builds refuse each other's reply */
-    int db_state;
+    int32_t db_state;
+    int32_t db_state_pad;                                   /* (no implicit padding: 0) */
     int64_t db_state_ms;
     uint64_t db_zones_unread;
     uint64_t db_start_dropped;

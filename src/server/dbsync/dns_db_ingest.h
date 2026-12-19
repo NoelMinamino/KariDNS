@@ -55,7 +55,7 @@ uint64_t db_ingest_ram(void);           /* 0.7.x: the RAM the memory figures are
 bool db_ingest_lookup_ready(void);
 bool db_ingest_lookup_wanted(void);     /* the loader looks names up, or did and is away: a query for a name that no zone covers waits (0.7) */
 /* 0.8 K6: the state of the initial load of the database (dns_wire.h KARIDNS_DB_STATE_*): starting from the start of the ingest thread until the loader's startup batch has ended and (store protocol) no view waits for
- * the first pass of the store; ready after that, once per start of the Backend.  Any thread; no lock. */
+ * the first pass of the store; ready after that, once per start of the Backend (a zone store that held every view at the start is ready at once).  Any thread; no lock. */
 typedef struct {
     int state;                 /* KARIDNS_DB_STATE_NONE (no database block), _STARTING, _READY */
     int64_t ms;                /* starting: the time so far; ready: the length of the start (the monotonic clock) */

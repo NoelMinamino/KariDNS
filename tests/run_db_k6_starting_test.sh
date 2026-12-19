@@ -11,11 +11,13 @@
 #   - the database comes (the file moved in): one end line, `[DB] starting ended after N s: ... K queries not answered during the start` with K = karidns_db_start_dropped_total (and at least
 #     the queries the test sent); `database: ready`; a name with no zone is REFUSED again; a loader that restarts (killed) and a reload do not begin the state again (still one begin line).
 # Phase B, the same with `not-ready-answer servfail`: the query gets SERVFAIL + EDE 14 (not counted), the begin line names SERVFAIL, REFUSED after the start.
-# Phase C, the zone store with every zone in it (a run before), the database away at the start (K6.3): the zones that are stored are answered at once, a name no zone covers is REFUSED at
-#   once (the store protocol: every name is known, so the gate is off), the state stays `starting` (the loader's startup batch has not ended: nothing else says the database is read) and the
-#   one WARNING says that no view waits for the first pass; when the database comes the state ends.
+# Phase C, the zone store and the database away at the start (K6.3, D2): C1, an empty store (a first run) stays `starting` (nothing says the database was read: the WARNING says a view waits for the
+#   first pass of the store), the database comes: ready, the store holds every zone; C2, the store holds every view and the database is away again: `ready` at once, the stored zones are answered, a name no
+#   zone covers is REFUSED (the store knows every name, no gate), one begin and one end line, no `still starting` warning, and the loader's line about the database that cannot be read says the outage.
 # Phase D, the zone store, an empty store and a database of KZ zones: exactly one begin line and one end line (the end line after `initial load complete`), `state: ready` in dbstatus, the
 #   Prometheus and JSON outputs of karictl stats, and `karictl reload` does not begin the state again.
+# Phase E, `store none`, three views (D1): vb's database cannot be read, va's can, vn has "database none;" (loopback aliases 127.0.0.2/3/4 as the clients of the views): va answers REFUSED for a name no zone
+#   covers although the state is still `starting`, vb is not answered (dag exit 9, counted), vn is REFUSED, class ANY in vb is REFUSED, an UPDATE for vb is answered; the database of vb comes: ready.
 # Needs root (the loader runs as nobody), sqlite3, perl, ./dag, ./karictl, the server and the loader.  SKIP otherwise (and without KARIDNS_TEST_START_WARN_S in the server: make evict).
 . "$(dirname "$0")/lib_proc.sh"
 set -u
@@ -43,10 +45,11 @@ cleanup() {
     set +e
     [ -n "$SRV" ] && kari_kill_tree "$SRV"
     kari_kill_conf "$T/a.conf"
+    for ip in ${EADDED:-}; do [ "$ip" = skip ] || ifconfig lo0 inet "$ip" -alias 2>/dev/null; done
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
-PASS=0; FAILS=0
+PASS=0; FAILS=0; EADDED=""
 pass() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }
 fail() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; }
 PA=$(kari_port 0 $((23000 + $$ % 15000)))
@@ -151,7 +154,6 @@ waitfor 20 served && pass "the zones of the database are answered" || fail "www.
 dagq nx1.test SOA | status_of | grep -q REFUSED && pass "a name no zone covers is REFUSED again (EDE 20)" || fail "nx1.test after the start: $(dagq nx1.test SOA | status_of)"
 $KA reload > /dev/null 2>&1
 sleep 1
-LP=$(pgrep -f "karidns-dbloader" | head -3 | tr '\n' ' ')
 for p in $(pgrep -f "$T/karidns-dbloader" 2>/dev/null); do kill -KILL "$p" 2>/dev/null; done      # (the loader of this test only: its path is in $T)
 waitfor 30 sh -c "$KA dbstatus 2>/dev/null | grep -q 'loader: connected'" || fail "the loader did not come back"
 sleep 1
@@ -176,26 +178,35 @@ dagq nx1.test SOA | status_of | grep -q REFUSED && pass "REFUSED after the start
 stop_srv
 
 echo
-echo "######## C. the zone store holds every zone, the database is away at the start: the stored zones answer, the state stays starting (K6.3)"
+echo "######## C. the zone store, the database away at the start (K6.3, D2): C1 an empty store stays starting; C2 a store that holds every view is ready at once"
 mkdb "$T/dbC" "$NZ"
+mv "$T/dbC" "$T/dbC.gone"
 conf "$T/dbC" "store \"$T/store\";"
 start_srv
 waitfor 60 ctl_up || fail "the control channel did not answer"
-waitfor 60 st_has '^database: ready' && pass "a first run fills the store: ready" || { fail "the first run did not become ready"; say_state; tail -10 "$T/a.log"; }
-waitfor 60 sh -c "[ \"\$($KA store -k 2>/dev/null | sed -n 's/^store.zones.stored=//p' | head -1)\" -ge $NZ ] 2>/dev/null" && pass "the store holds the $NZ zones" || fail "the store holds $($KA store -k 2>/dev/null | sed -n 's/^store.zones.stored=//p' | head -1) zones"
+waitfor 30 st_has '^database: starting for' && pass "C1: an empty store and no database: starting ($($KA status 2>&1 | grep '^database:' | cut -c1-120))" || { fail "C1: the state"; say_state; }
+waitfor 20 grep -q '\[DB\] still starting after 2 s' "$T/a.log" && pass "C1: the one warning: $(grep 'still starting after' "$T/a.log" | head -1 | sed 's/.*\[DB\]/[DB]/' | cut -c1-200)" || fail "C1: no 'still starting after 2 s' line"
+grep 'still starting after' "$T/a.log" | grep -q ', [1-9][0-9]* view(s) wait for the first pass' && pass "C1: it says a view waits for the first pass of the store" || fail "C1: the warning: $(grep 'still starting after' "$T/a.log" | cut -c1-250)"
+sleep 1
+st_has '^database: starting for' && pass "C1: still starting (nothing says the database was read)" || { fail "C1: the state after the warning"; say_state; }
+mv "$T/dbC.gone" "$T/dbC"
+waitfor 90 st_has '^database: ready' && pass "C1: the database came: ready" || { fail "C1: the state did not end"; say_state; tail -10 "$T/a.log"; }
+[ "$(nlog '\[DB\] starting ended after')" = 1 ] && pass "C1: one end line" || fail "C1: end lines: $(nlog '\[DB\] starting ended after')"
+waitfor 60 sh -c "[ \"\$($KA store -k 2>/dev/null | sed -n 's/^store.zones.stored=//p' | head -1)\" -ge $NZ ] 2>/dev/null" && pass "C1: the store holds the $NZ zones" || fail "C1: the store holds $($KA store -k 2>/dev/null | sed -n 's/^store.zones.stored=//p' | head -1) zones"
 stop_srv
 mv "$T/dbC" "$T/dbC.gone"
 start_srv
 waitfor 60 ctl_up || fail "the control channel did not answer"
-waitfor 30 served && pass "a stored zone is answered at once while the database is away" || fail "www.z3.test is not answered from the store"
-dagq nx1.test SOA | status_of | grep -q REFUSED && pass "a name no zone covers is REFUSED (the store knows every name: no gate, no drop)" || fail "nx1.test with a populated store: $(dagq nx1.test SOA | status_of)"
-waitfor 20 grep -q '\[DB\] still starting after 2 s' "$T/a.log" && pass "the one warning: $(grep 'still starting after' "$T/a.log" | head -1 | sed 's/.*\[DB\]/[DB]/' | cut -c1-200)" || fail "no 'still starting after 2 s' line"
-grep 'still starting after' "$T/a.log" | grep -q ', 0 view(s) wait for the first pass' && pass "it says that no view waits for the first pass of the store" || fail "the warning does not say it: $(grep 'still starting after' "$T/a.log" | cut -c1-250)"
-st_has '^database: starting for' && pass "the state stays starting until the loader's startup batch ends: $($KA status 2>&1 | grep '^database:' | cut -c1-120)" || { fail "the state"; say_state; }
-mv "$T/dbC.gone" "$T/dbC"
-waitfor 90 st_has '^database: ready' && pass "the database is back: ready" || { fail "the state did not end"; say_state; }
-[ "$(nlog '\[DB\] starting ended after')" = 1 ] && pass "one end line" || fail "end lines: $(nlog '\[DB\] starting ended after')"
+waitfor 30 st_has '^database: ready' && pass "C2: a store that holds every view and no database: ready at once ($($KA status 2>&1 | grep '^database:' | cut -c1-100))" || { fail "C2: the state"; say_state; }
+waitfor 30 served && pass "C2: a stored zone is answered while the database is away" || fail "C2: www.z3.test is not answered from the store"
+dagq nx1.test SOA | status_of | grep -q REFUSED && pass "C2: a name no zone covers is REFUSED (the store knows every name: no gate, no drop)" || fail "C2: nx1.test with a populated store: $(dagq nx1.test SOA | status_of)"
+[ "$(nlog '\[DB\] starting: the database zones are being loaded')" = 1 ] && [ "$(nlog '\[DB\] starting ended after')" = 1 ] && pass "C2: one begin line, one end line" || fail "C2: begin $(nlog '\[DB\] starting: the database zones') end $(nlog '\[DB\] starting ended after')"
+waitfor 20 grep -q "could not be read" "$T/a.log" && pass "C2: the unreadable database is still said: $(grep 'could not be read' "$T/a.log" | head -1 | sed 's/.*\(view\)/\1/' | cut -c1-140)" || fail "C2: no line about the database that cannot be read"
+sleep 2.5
+[ "$(nlog 'still starting after')" = 0 ] && pass "C2: no 'still starting' warning (the state is ready)" || fail "C2: the warning was written"
+st_has '^database: ready' && pass "C2: still ready" || { fail "C2: the state"; say_state; }
 stop_srv
+mv "$T/dbC.gone" "$T/dbC"
 
 # ------------------------------------------------------------------------------------------------------------------------------------------------------------
 echo
@@ -218,5 +229,66 @@ sleep 1
 stop_srv
 
 echo
+echo
+echo "######## E. store none, three views (D1): the database of one view cannot be read, the other views answer; a view with \"database none;\", UPDATE and a class other than IN are not dropped"
+EADDED=""
+for ip in 127.0.0.2 127.0.0.3 127.0.0.4; do
+    ifconfig lo0 2>/dev/null | grep -q "inet $ip " && continue
+    if ifconfig lo0 inet "$ip/32" alias 2>/dev/null; then EADDED="$EADDED $ip"; else echo "  [SKIP] phase E: cannot add the loopback alias $ip"; EADDED="skip"; break; fi
+done
+if [ "$EADDED" != skip ]; then
+    mkdb "$T/dbEa" "$NZ"
+    mkdb "$T/dbEb" "$NZ"
+    mv "$T/dbEb" "$T/dbEb.gone"
+    cat > "$T/a.conf" <<EOC
+options {
+    user "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PA; notify no; allow-transfer { 127.0.0.1; }; send-extended-errors yes;
+    database { driver sqlite3; database-file "$T/dbEa/z.db"; loader-user "nobody"; loader-path "$T/karidns-dbloader"; acl-ceiling { 127.0.0.1; };
+               park-timeout 5000; store none; };
+};
+view "va" { match-clients { 127.0.0.2; }; database-file "$T/dbEa/z.db"; };
+view "vb" { match-clients { 127.0.0.3; }; database-file "$T/dbEb/z.db"; };
+view "vn" { match-clients { 127.0.0.4; }; database none; };
+control-channel { socket "$T/a.sock"; secret "$SECRET"; };
+EOC
+    start_srv
+    waitfor 60 ctl_up || fail "the control channel did not answer"
+    vq() { ./dag @127.0.0.1 -p "$PA" -b "$1" "$2" "${3:-A}" +nohexdump +time=1 +tries=1 ${4:-} 2>&1; }
+    # the view va was read in the startup batch that said vb could not be: it answers (REFUSED for a name it does not have), vb is silent
+    ok=0; i=0
+    while [ $i -lt 300 ]; do vq 127.0.0.2 nx1.test SOA | status_of | grep -q REFUSED && { ok=1; break; }; sleep 0.1; i=$((i + 1)); done
+    [ "$ok" = 1 ] && pass "E: the view whose database was read answers REFUSED for a name no zone covers" || { fail "E: view va stays silent"; say_state; tail -12 "$T/a.log"; }
+    st_has '^database: starting for' && pass "E: the state is still starting (the database of vb was not read): $($KA status 2>&1 | grep '^database:' | cut -c1-90)" || { fail "E: the state"; say_state; }
+    vq 127.0.0.2 www.z3.test A | grep -q 'status: NOERROR' && pass "E: a zone of va is answered" || fail "E: www.z3.test in va"
+    E0=$(prom karidns_db_start_dropped_total); E0=${E0:-0}
+    vq 127.0.0.3 nx1.test SOA > "$T/e.vb.out"; rc=$?
+    { [ "$rc" = 9 ] && ! grep -q 'status:' "$T/e.vb.out"; } && pass "E: the view whose database cannot be read is not answered (dag exit 9)" || { fail "E: vb: exit $rc $(grep 'status:' "$T/e.vb.out" | head -1)"; }
+    E1=$(prom karidns_db_start_dropped_total); E1=${E1:-0}
+    [ "$((E1 - E0))" -ge 1 ] 2>/dev/null && pass "E: and counted: karidns_db_start_dropped_total $E0 -> $E1" || fail "E: karidns_db_start_dropped_total $E0 -> $E1"
+    vq 127.0.0.4 nx1.test SOA | status_of | grep -q REFUSED && pass "E: a view with database none is REFUSED (never silent)" || fail "E: vn: $(vq 127.0.0.4 nx1.test SOA | status_of)"
+
+    cat > "$T/upd.pl" <<'EOP'
+use strict; use warnings; use IO::Socket::INET;
+my ($src, $port, $opcode, $qclass) = @ARGV;      # a raw question: opcode 5 = UPDATE (type SOA), 0 = QUERY
+my $s = IO::Socket::INET->new(Proto => 'udp', LocalAddr => $src, PeerAddr => "127.0.0.1:$port") or die "socket: $!";
+my $name = join('', map { chr(length($_)) . $_ } split(/\./, 'nx1.test')) . "\0";
+my $pkt = pack('nnnnnn', 0x5151, $opcode << 11, 1, 0, 0, 0) . $name . pack('nn', 6, $qclass);
+$s->send($pkt);
+my $rin = ''; vec($rin, fileno($s), 1) = 1;
+my $r = $rin;
+if (select($r, undef, undef, 2) > 0) { my $buf; $s->recv($buf, 4096); printf("answered rcode=%d opcode=%d\n", ord(substr($buf, 3, 1)) & 15, (ord(substr($buf, 2, 1)) >> 3) & 15); exit 0; }
+print "no answer\n"; exit 9;
+EOP
+    perl "$T/upd.pl" 127.0.0.3 "$PA" 5 1 > "$T/upd.out" 2>&1 && grep -q '^answered' "$T/upd.out" && pass "E: an UPDATE for the silent view is answered ($(cat "$T/upd.out"))" || fail "E: UPDATE in vb: $(cat "$T/upd.out")"
+    perl "$T/upd.pl" 127.0.0.3 "$PA" 0 255 > "$T/any.out" 2>&1 && grep -q 'rcode=5 ' "$T/any.out" && pass "E: class ANY in the silent view is REFUSED, not dropped" || fail "E: class ANY in vb: $(cat "$T/any.out")"
+    mv "$T/dbEb.gone" "$T/dbEb"
+    waitfor 90 st_has '^database: ready' && pass "E: the database of vb came: ready" || { fail "E: the state did not end"; say_state; tail -12 "$T/a.log"; }
+    vq 127.0.0.3 nx1.test SOA | status_of | grep -q REFUSED && pass "E: vb is REFUSED for a name no zone covers after the start" || fail "E: vb after the start: $(vq 127.0.0.3 nx1.test SOA | status_of)"
+    vq 127.0.0.3 www.z3.test A | grep -q 'status: NOERROR' && pass "E: a zone of vb is answered" || fail "E: www.z3.test in vb"
+    stop_srv
+fi
+for ip in $EADDED; do [ "$ip" = skip ] || ifconfig lo0 inet "$ip" -alias 2>/dev/null; done
+
+
 echo "run_db_k6_starting_test ($DRIVER): $PASS passed, $FAILS failed"
 [ "$FAILS" = 0 ]

@@ -4126,8 +4126,8 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
               }
             }
             if (__builtin_expect(w->expired == 2, 0) && !route.entry && !zref_present(&pel) && lookup_wanted(route.view, req_buf[2], qclass)) {      /* 0.7: the time of the lookup was up and still no zone has the name: dropped, counted */
-              park_cnt_note(PARK_CNT_LK_TIMEOUT);
               if (!not_ready_servfail()) {
+                park_cnt_note(PARK_CNT_LK_TIMEOUT);       /* (0.8 K6: counted when it is dropped; with not-ready-answer servfail it is answered, and `each query once` of the start counts it as nothing) */
                 return;
               }
               w->lookup_failed = true;                    /* (0.7 W6, not-ready-answer servfail: answered "not ready" as a failed lookup is, below) */
@@ -4161,8 +4161,8 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
                   return;
                 }
                 if (w->expired) {                         /* 0.7: its time was up and the zone is still not there: dropped, counted (W6: answered "not ready" with not-ready-answer servfail) */
-                  park_cnt_note(w->expired == 2 ? PARK_CNT_LK_TIMEOUT : PARK_CNT_ZONE_TIMEOUT);
                   if (!not_ready_servfail()) {
+                    park_cnt_note(w->expired == 2 ? PARK_CNT_LK_TIMEOUT : PARK_CNT_ZONE_TIMEOUT);
                     return;
                   }
                 }
@@ -6055,8 +6055,8 @@ process_tcp_client: ;
             int res_len = 0;
             const bool lk_failed_tcp = ctx_tcp->lookup_failed;   /* (the state is cleared below, before the answer is built: a failed lookup was counted at its wake-up) */
             if (__builtin_expect(ctx_tcp->expired == 2, 0) && !route.entry && !zref_present(&pel) && lookup_wanted(route.view, msg[2], qclass)) {      /* 0.7: as udp_one(): the time of the lookup was up and still no zone has the name: dropped (the connection stays open), counted */
-              park_cnt_note(PARK_CNT_LK_TIMEOUT);
               if (!not_ready_servfail()) {
+                park_cnt_note(PARK_CNT_LK_TIMEOUT);
                 tcp_drop_message(ctx_tcp);
                 rcu_reader_exit(ctx);
                 continue;
@@ -6158,8 +6158,8 @@ process_tcp_client: ;
                 }
               }
               if (ctx_tcp->expired || (park_on && !ctx_tcp->not_ready_now && left <= 0)) {      /* 0.7: its time was up and the zone is still not there: dropped (the connection stays open), counted */
-                park_cnt_note(ctx_tcp->expired == 2 ? PARK_CNT_LK_TIMEOUT : PARK_CNT_ZONE_TIMEOUT);
                 if (!not_ready_servfail()) {
+                  park_cnt_note(ctx_tcp->expired == 2 ? PARK_CNT_LK_TIMEOUT : PARK_CNT_ZONE_TIMEOUT);
                   tcp_drop_message(ctx_tcp);
                   rcu_reader_exit(ctx);
                   continue;

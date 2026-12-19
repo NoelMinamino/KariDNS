@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdarg.h>
 #include <syslog.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -340,9 +341,25 @@ static uint16_t elem_flags(const char *zone) {
     return dbreg_find_info("default", zone, &inf, 1) == 1 ? inf.flags : 0xFFFF;
 }
 
+/* 0.8 K6 (M1): what the state was when the lines `initial load complete` and `starting ended after` were written (the ingest thread writes them: the state and the gate of the engine must have changed before the first
+ * of them, so that whoever sees it finds the server ready); the sequence numbers say which came first */
+static _Atomic int g_log_seq, g_complete_seq, g_complete_starting = -1, g_complete_gate = -1, g_ended_seq;
 void syslog(int priority, const char *format, ...) {
     (void)priority;
-    (void)format;
+    if (!format) return;
+    const char *msg = format;                                    /* (kdns_syslog() hands the finished line over as syslog(prio, "%s", line)) */
+    va_list ap;
+    va_start(ap, format);
+    if (strcmp(format, "%s") == 0) msg = va_arg(ap, const char *);
+    va_end(ap);
+    if (!msg) return;
+    if (strstr(msg, "initial load complete")) {
+        atomic_store(&g_complete_starting, db_ingest_starting() ? 1 : 0);
+        atomic_store(&g_complete_gate, atomic_load(&g_db_start_gate) ? 1 : 0);
+        atomic_store(&g_complete_seq, atomic_fetch_add(&g_log_seq, 1) + 1);
+    } else if (strstr(msg, "starting ended after")) {
+        atomic_store(&g_ended_seq, atomic_fetch_add(&g_log_seq, 1) + 1);
+    }
 }
 
 /* ---------------------------------------------------------------- B2 W5: the admission gate, places and tokens (helpers) */
@@ -825,7 +842,7 @@ int main(void) {
         db_start_info_t si;
         db_ingest_start_info(&si);
         CHECK(si.state == KARIDNS_DB_STATE_STARTING && db_ingest_starting() && !si.batch_ended && si.pending_views == 0 && si.pending[0] == '\0' && si.unread == 0);
-        CHECK(atomic_load(&g_db_start_gate) && si.wall0 > 0 && si.wall1 == 0 && si.ms >= 0);
+        CHECK(atomic_load(&g_db_start_gate) && si.wall0 > 0 && si.wall1 == 0 && si.ms >= 0 && db_start_gate_silent("default"));      /* (every view that takes zones from the database is armed) */
     }
 
     static ch_t mainc, fetchc;
@@ -863,7 +880,24 @@ int main(void) {
         CHECK(ch_next(&mainc, &m, 5000) && m.type == KDB_T_BATCH_RESULT);        /* (BATCH_RESULT follows on_batch_end(): it has been looked at) */
         db_start_info_t si;
         db_ingest_start_info(&si);
-        CHECK(si.state == KARIDNS_DB_STATE_STARTING && !si.batch_ended && db_ingest_starting() && atomic_load(&g_db_start_gate));
+        CHECK(si.state == KARIDNS_DB_STATE_STARTING && !si.batch_ended && db_ingest_starting() && atomic_load(&g_db_start_gate) && db_start_gate_silent("default"));      /* (no mask: every view was not read) */
+    }
+    {   /* 0.8 K6 D1: the same, with tag 6 naming the views that could not be read (bit n of octet n/8 = view n): view 1 (there is none here) only: the view `default` was read, so it is not silent any more, but the
+         * start does not end with a view that was not */
+        kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
+        kdb_enc_u64(&e, 1, 901); kdb_enc_u8(&e, 2, KDB_BATCH_STARTUP); kdb_enc_u64(&e, 3, 0);
+        kdb_enc_end(&e);
+        const uint8_t mask1[1] = { 0x02 };
+        kdb_enc_begin(&e, KDB_T_BATCH_END);
+        kdb_enc_u64(&e, 1, 901); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_u8(&e, 5, KDB_BEF_VIEW_ERR); kdb_enc_bytes(&e, 6, mask1, sizeof(mask1));
+        kdb_enc_end(&e);
+        ch_send(a[0], &e);
+        CHECK(ch_next(&mainc, &m, 5000) && m.type == KDB_T_BATCH_RESULT);
+        db_start_info_t si;
+        db_ingest_start_info(&si);
+        CHECK(si.state == KARIDNS_DB_STATE_STARTING && !si.batch_ended && db_ingest_starting() && atomic_load(&g_db_start_gate) && !db_start_gate_silent("default"));
+        db_start_gate_arm("default");                                          /* (a view that was cleared is not armed again) */
+        CHECK(!db_start_gate_silent("default"));
     }
 
     /* a zone in memory, installed from a batch of the first stream (r.test.), and a second one (s.test.) */
@@ -890,6 +924,9 @@ int main(void) {
         db_start_info_t sj;
         db_ingest_start_info(&sj);
         CHECK(sj.state == KARIDNS_DB_STATE_READY && sj.ms == si.ms && sj.dropped == si.dropped && sj.wall1 == si.wall1);      /* (fixed once it has ended) */
+        CHECK_MSG(atomic_load(&g_complete_starting) == 0 && atomic_load(&g_complete_gate) == 0 && atomic_load(&g_ended_seq) > atomic_load(&g_complete_seq) && atomic_load(&g_complete_seq) > 0,
+                  "the state is ready and the gate open when `initial load complete` is written, and the end line follows it (starting %d, gate %d, seq complete %d ended %d)",
+                  atomic_load(&g_complete_starting), atomic_load(&g_complete_gate), atomic_load(&g_complete_seq), atomic_load(&g_ended_seq));
     }
     CHECK(dbreg_lookup_entry("default", "r.test.") != NULL && dbreg_lookup_entry("default", "s.test.") != NULL);
     for (int i = 0; i < 100 && !elem_of("default", "r.test."); i++) usleep(50000);            /* (the view delta runs within a second) */

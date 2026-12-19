@@ -1651,8 +1651,11 @@ int main(int argc, char **argv) {
             printf("queries not answered while their data was being loaded (not-ready-answer drop): %llu\n", (unsigned long long)st.not_ready_dropped);
             /* 0.8 K6: the state of the initial load of the database (no line without a database block) */
             if (st.db_state == KARIDNS_DB_STATE_STARTING) {
-                printf("database: starting for %.1f s (%llu zone(s) cannot be read yet; %llu queries not answered so far)\n", (double)st.db_state_ms / 1000.0,
-                       (unsigned long long)st.db_zones_unread, (unsigned long long)st.db_start_dropped);
+                if (st.db_zones_unread)         /* (the zones the zone store lists and has no body of yet: 0 without the store, where there is nothing to say) */
+                    printf("database: starting for %.1f s (%llu zone(s) without a body yet; %llu queries not answered so far)\n", (double)st.db_state_ms / 1000.0,
+                           (unsigned long long)st.db_zones_unread, (unsigned long long)st.db_start_dropped);
+                else
+                    printf("database: starting for %.1f s (%llu queries not answered so far)\n", (double)st.db_state_ms / 1000.0, (unsigned long long)st.db_start_dropped);
             } else if (st.db_state == KARIDNS_DB_STATE_READY) {
                 printf("database: ready (the start took %.1f s; %llu queries were not answered during it; %llu zone(s) without a body yet are fetched on demand)\n",
                        (double)st.db_state_ms / 1000.0, (unsigned long long)st.db_start_dropped, (unsigned long long)st.db_zones_unread);

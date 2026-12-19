@@ -4610,6 +4610,20 @@ static int run_proto(int phase, const char *dir) {
                 atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
                 CHECK(db_store_pending_views(NULL, 0) == 1);
             }
+            {   /* L2: a view that the configuration in force has and the store does not know yet (a reload added it while the start lasts) counts as waiting for its first pass, whatever dir_pending says */
+                static server_config_t cfg_new;
+                char conf3[2048];
+                snprintf(conf3, sizeof(conf3),
+                         "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; store-mode map; store-threads 2; }; };\n"
+                         "view \"default\" { match-clients { 127.0.0.1; }; };\n"
+                         "view \"added\" { match-clients { any; }; database-file \"/nonexistent/added.db\"; };\n", sdir);
+                CHECK(parse_named_conf(conf3, &cfg_new) == 0);
+                atomic_store_explicit(&g_config_db.active, &cfg_new, memory_order_release);
+                char names[64];
+                CHECK(db_store_pending_views(names, sizeof(names)) == 2 && strcmp(names, "default, added") == 0);
+                atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
+                CHECK(db_store_pending_views(NULL, 0) == 1);
+            }
             {   /* condition 1 without condition 2: the loader's startup batch has ended and the first pass of the view has not listed its zones: still starting (a new view of a reload, a loader that sent no pass) */
                 p_batch_begin(a[0], &e, 900, KDB_BATCH_STARTUP, 0);
                 p_batch_end(a[0], &e, 900, 0, 0);
