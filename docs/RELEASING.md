@@ -83,11 +83,12 @@ To look at a package without installing it: `pkg info -F <file>`, `pkg info -l -
 3. The release workflow (`.github/workflows/release.yml`, started by the pushed tag only) calls the reusable build `.github/workflows/release-build.yml`, which starts with the job "Check the tag against the file VERSION": it runs `tests/run_version_test.sh` and **refuses a tag that is not `v` + the number of `VERSION`** (the fix is `make set-version`, a new commit, and the tag on that commit). Then it builds and tests the packages of every platform with the number without its `v` (each build runs `./configure --march=none`: the baseline instruction set, not the CPU of the build host), and then `release.yml` publishes a draft release with the files and `SHA256SUMS.txt` and pushes the formula to the Homebrew tap (the only job with `contents: write` and the tap token).
 4. Check the draft release and publish it.
 
-**FreeBSD 15 aarch64 packages** are not built by the release workflow (GitHub has no FreeBSD arm64 runner at hardware speed); they are built by hand on a FreeBSD 15 arm64 host (a Raspberry Pi 4 or newer, or a VM on Apple Silicon) and attached to the draft release. They are **optional**: a release that has only the amd64 packages is complete, and FreeBSD 14 is amd64 only. Release steps 1 to 3 come first (the tag exists and the draft release has the amd64 files and `SHA256SUMS.txt`); then, as an ordinary user on the arm64 host, in a clean checkout of the tag with `node24`, `npm-node24`, `bind-tools`, `sqlite3`, `postgresql17-client` and `libidn2` installed:
+**FreeBSD 15 aarch64 packages** are not built by the release workflow (GitHub has no FreeBSD arm64 runner at hardware speed); they are built by hand on a FreeBSD 15 arm64 host (a Raspberry Pi 4 or newer, or a VM on Apple Silicon) and attached to the draft release. They are **optional**: a release that has only the amd64 packages is complete, and FreeBSD 14 is amd64 only. Release steps 1 to 3 come first (the tag exists and the draft release has the amd64 files and `SHA256SUMS.txt`); then, as an ordinary user on the arm64 host, in a clean checkout of the tag with `pkgconf`, `perl5`, `node24`, `npm-node24`, `bind-tools`, `sqlite3`, `postgresql17-client` and `libidn2` installed (and **no** ports `openssl` package, so the binaries link the base system OpenSSL; `build_pkg.sh` refuses ports OpenSSL; install `gh` too if uploading from the arm64 host rather than another machine):
 
 ```sh
+./configure --march=none --with-db-drivers="sqlite3 postgresql" && make all karidns-dbloader karidns-zone
 sh tests/run_install_test.sh; sh tests/run_md2man_test.sh
-sh tests/run_signer_pkg_test.sh; sh tests/run_webadmin_pkg_test.sh     # the checks before the release, as above
+sh tests/run_signer_pkg_test.sh; sh tests/run_webadmin_pkg_test.sh     # check any SKIP line before continuing
 mkdir dist
 sh packaging/freebsd/build_pkg.sh --db none "" ./dist
 sh packaging/freebsd/build_pkg.sh --db sqlite3 "" ./dist
@@ -97,10 +98,11 @@ sh packaging/freebsd/build_signer_pkg.sh "" ./dist
 sh packaging/freebsd/build_webadmin_pkg.sh "" ./dist
 ```
 
-The scripts are the ones of the amd64 build; the ABI in the file names comes from `pkg config ABI` (`pkg_abi` in `packaging/freebsd/pkg_files.sh`, which spells the machine `aarch64`, not `arm64`), so the six files are `karidns-X.Y.Z-FreeBSD-15-aarch64.pkg`, `karidns-sqlite3-...`, `karidns-postgresql-...`, `karidns-db-...`, `karidns-signer-...` and `karidns-webadmin-...`. Check that every file name ends in `-FreeBSD-15-aarch64.pkg` and that `pkg info -F FILE` shows `Architecture: FreeBSD:15:aarch64`. Then append their checksums to the release file and attach everything (the draft stays a draft until all are there):
+The scripts are the ones of the amd64 build; the ABI in the file names comes from `pkg config ABI` (`pkg_abi` in `packaging/freebsd/pkg_files.sh`, which spells the machine `aarch64`, not `arm64`), so the six files are `karidns-X.Y.Z-FreeBSD-15-aarch64.pkg`, `karidns-sqlite3-...`, `karidns-postgresql-...`, `karidns-db-...`, `karidns-signer-...` and `karidns-webadmin-...`. Check that every file name ends in `-FreeBSD-15-aarch64.pkg` and that `pkg info -F FILE` shows `Architecture: FreeBSD:15:aarch64`. Then download the draft release's `SHA256SUMS.txt`, append the new checksums and attach everything (the draft stays a draft until all are there):
 
 ```sh
-(cd dist && sha256 -r *-FreeBSD-15-aarch64.pkg | awk '{ print $1 "  " $2 }') >> SHA256SUMS.txt   # after downloading the draft's SHA256SUMS.txt: "hash  name", two spaces, as sha256sum writes
+gh release download vX.Y.Z -p SHA256SUMS.txt
+(cd dist && sha256 -r *-FreeBSD-15-aarch64.pkg | awk '{ print $1 "  " $2 }') >> SHA256SUMS.txt   # "hash  name", two spaces, as sha256sum writes
 gh release upload vX.Y.Z dist/*-FreeBSD-15-aarch64.pkg --clobber
 gh release upload vX.Y.Z SHA256SUMS.txt --clobber
 ```
