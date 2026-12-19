@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "dns_log.h"
+#include "dns_wire.h"
 
 /* ------------------------------------------------------------------------------------------------------------- */
 /* the option                                                                                                      */
@@ -322,27 +323,18 @@ static bool shift_ptrs(uint8_t *out, size_t len, size_t opt_off, size_t old_end,
         uint16_t type = (uint16_t)((out[off] << 8) | out[off + 1]);
         size_t rd = off + 10, rdlen = (size_t)((out[off + 8] << 8) | out[off + 9]);
         if (rdlen > len - rd) return false;
-        size_t rend = rd + rdlen, skip = 0;
-        int names = 0;
-        switch (type) {
-        case 2: case 3: case 4: case 5: case 7: case 8: case 9: case 12: case 30: names = 1; break;   /* NS MD MF CNAME MB MG MR PTR NXT */
-        case 6: case 14: case 17: names = 2; break;                                                 /* SOA MINFO RP */
-        case 15: case 18: case 21: skip = 2; names = 1; break;                                      /* MX AFSDB RT */
-        case 26: skip = 2; names = 2; break;                                                        /* PX */
-        case 33: skip = 6; names = 1; break;                                                        /* SRV */
-        case 24: skip = 18; names = 1; break;                                                       /* SIG */
-        case 35:                                                                                    /* NAPTR: 3 character-strings first */
-            skip = 4;
-            for (int s = 0; s < 3; s++) {
-                if (skip >= rdlen) return false;
-                skip += 1 + (size_t)out[rd + skip];
-            }
-            names = 1;
-            break;
-        default: break;
+        size_t rend = rd + rdlen, p = rd;
+        unsigned names = 0;
+        /* the types RFC 3597 section 4 says a receiver decompresses (the well-known ones MUST be, RP AFSDB RT SIG PX NXT NAPTR SRV SHOULD be):
+         * DNS_RDN_DECOMPRESS rows of the table in dns_wire.c; NAPTR starts its name after three character-strings */
+        const dns_rdata_name_layout_t *row = dns_rdata_name_row(type);
+        if (row && (row->flags & DNS_RDN_DECOMPRESS)) {
+            size_t first = dns_rdata_names_off(row, out + rd, rdlen);
+            if (first == (size_t)-1) return false;
+            p = rd + first;
+            names = row->nnames;
         }
-        size_t p = rd + skip;
-        for (int n = 0; n < names; n++)
+        for (unsigned n = 0; n < names; n++)
             if (p > rend || !shift_name_ptr(out, rend, p, opt_off, old_end, delta, &p)) return false;
         off = rend;
     }

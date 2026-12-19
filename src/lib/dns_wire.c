@@ -1644,70 +1644,79 @@ static size_t downcase_wire_name(uint8_t *p, size_t avail) {
 /* RFC 4034 §6.2 item 3 の型 (RFC 6840 §5.1 で NSEC を除く。HINFO は名前を含まない) は、正規形で RDATA 内の
  * ドメイン名も小文字にする。一覧に無い型の名前はそのまま (RFC 3597 §7)。
  * serialize_dns_record() はキャッシュ済みの NS/CNAME/PTR/DNAME/MX/SOA の名前を元の大文字小文字のまま書くので、
- * 正規形が要る呼び出し側 (ZONEMD、UPDATE の RR 比較) はこれで小文字にする。rd は非圧縮の RDATA。 */
+ * 正規形が要る呼び出し側 (ZONEMD、UPDATE の RR 比較) はこれで小文字にする。rd は非圧縮の RDATA。
+ * 型の一覧と名前の位置は g_rdata_name_layout (DNS_RDN_DOWNCASE) */
 void dns_canonical_downcase_rdata(uint16_t type, uint8_t *rd, size_t len) {
-    size_t off, n;
-    switch (type) {
-        case 2: case 3: case 4: case 5: case 7: case 8: case 9: case 12: // NS MD MF CNAME MB MG MR PTR
-        case 30: case 39: // NXT (名前 + ビットマップ), DNAME
-            downcase_wire_name(rd, len);
-            break;
-        case 6: case 14: case 17: // SOA, MINFO, RP: 先頭に名前が 2 つ
-            n = downcase_wire_name(rd, len);
-            if (n > 0) downcase_wire_name(rd + n, len - n);
-            break;
-        case 15: case 18: case 21: case 36: // MX, AFSDB, RT, KX: 16 ビットの値 + 名前
-            if (len > 2) downcase_wire_name(rd + 2, len - 2);
-            break;
-        case 26: // PX: preference + MAP822 + MAPX400
-            if (len > 2 && (n = downcase_wire_name(rd + 2, len - 2)) > 0) {
-                downcase_wire_name(rd + 2 + n, len - 2 - n);
-            }
-            break;
-        case 33: // SRV: priority, weight, port + target
-            if (len > 6) downcase_wire_name(rd + 6, len - 6);
-            break;
-        case 24: case 46: // SIG, RRSIG: 18 オクテットの固定部 + Signer's Name
-            if (len > 18) downcase_wire_name(rd + 18, len - 18);
-            break;
-        case 35: // NAPTR: order, preference, flags, services, regexp (character-string) + replacement
-            off = 4;
-            for (int s = 0; s < 3 && off < len; s++) off += 1 + (size_t)rd[off];
-            if (off < len) downcase_wire_name(rd + off, len - off);
-            break;
-        case 38: // A6 (RFC 2874 §3.1.1): prefix len, ceil((128 - prefix len) / 8) オクテットの suffix, prefix name
-            if (len > 0 && rd[0] > 0 && rd[0] <= 128) {
-                off = 1 + (size_t)(128 - rd[0] + 7) / 8;
-                if (off < len) downcase_wire_name(rd + off, len - off);
-            }
-            break;
-        default:
-            break;
+    const dns_rdata_name_layout_t *row = dns_rdata_name_row(type);
+    if (!row || !(row->flags & DNS_RDN_DOWNCASE)) return;
+    size_t p = dns_rdata_names_off(row, rd, len);
+    for (unsigned k = 0; k < row->nnames && p < len; k++) {
+        size_t n = downcase_wire_name(rd + p, len - p);
+        if (n == 0) break;   /* a broken name: what follows it cannot be found */
+        p += n;
     }
 }
 
-/* S5 Phase B: see dns_wire.h. The `compress` column mirrors the comp_ctx calls in serialize_dns_record(): NS MD MF
- * CNAME MB MG MR PTR (case 2..12 there), MX, SOA and MINFO. Unit test tests/test_zone_image.c checks the table
- * against serialize_dns_record() for every RR of tests/zones/ and the fuzz harness does it for arbitrary input. */
+/* R5-A: see dns_wire.h for the flags and the RFC text behind each of them; sorted by type (dns_rdata_name_row() bisects).
+ * COMPRESS mirrors the comp_ctx calls in serialize_dns_record(): NS MD MF CNAME MB MG MR PTR (case 2..12 there), MX, SOA and MINFO.
+ * Unit test tests/test_zone_image.c checks the table against serialize_dns_record() for every RR of tests/zones/ and the fuzz harness
+ * does it for arbitrary input; tests/test_wire_helpers.c checks the flags of every type against the RFC matrix. */
+#define RDN_WK (DNS_RDN_COMPRESS | DNS_RDN_DECOMPRESS | DNS_RDN_DOWNCASE | DNS_RDN_BIND_WIRE)   /* RFC 1035 "well-known" with names */
 static const dns_rdata_name_layout_t g_rdata_name_layout[] = {
-    { 2, 0, 1, 1 },   { 3, 0, 1, 1 },   { 4, 0, 1, 1 },   { 5, 0, 1, 1 },   /* NS MD MF CNAME */
-    { 7, 0, 1, 1 },   { 8, 0, 1, 1 },   { 9, 0, 1, 1 },   { 12, 0, 1, 1 },  /* MB MG MR PTR */
-    { 6, 0, 2, 1 },                                                         /* SOA: MNAME RNAME, then 20 octets */
-    { 14, 0, 2, 1 },                                                        /* MINFO */
-    { 15, 2, 1, 1 },                                                        /* MX: PREFERENCE, EXCHANGE */
-    { 17, 0, 2, 0 },                                                        /* RP */
-    { 18, 2, 1, 0 },  { 21, 2, 1, 0 },  { 36, 2, 1, 0 },  { 107, 2, 1, 0 }, /* AFSDB RT KX LP */
-    { 23, 0, 1, 0 },  { 39, 0, 1, 0 },                                      /* NSAP-PTR, DNAME */
-    { 24, 18, 1, 0 }, { 46, 18, 1, 0 },                                     /* SIG, RRSIG: Signer's Name */
-    { 26, 2, 2, 0 },                                                        /* PX */
-    { 30, 0, 1, 0 },  { 47, 0, 1, 0 },                                      /* NXT, NSEC: next domain name */
-    { 33, 6, 1, 0 },                                                        /* SRV: target */
+    { 2, 0, 1, 0, RDN_WK },   { 3, 0, 1, 0, RDN_WK },   { 4, 0, 1, 0, RDN_WK },   { 5, 0, 1, 0, RDN_WK },    /* NS MD MF CNAME */
+    { 6, 0, 2, 20, RDN_WK },                                                                                 /* SOA: MNAME RNAME, then 20 octets */
+    { 7, 0, 1, 0, RDN_WK },   { 8, 0, 1, 0, RDN_WK },   { 9, 0, 1, 0, RDN_WK },                              /* MB MG MR */
+    { 12, 0, 1, 0, RDN_WK },                                                                                 /* PTR */
+    { 14, 0, 2, 0, RDN_WK },                                                                                 /* MINFO */
+    { 15, 2, 1, 0, RDN_WK },                                                                                 /* MX: PREFERENCE, EXCHANGE */
+    { 17, 0, 2, 0, DNS_RDN_DECOMPRESS | DNS_RDN_DOWNCASE | DNS_RDN_BIND_WIRE },                             /* RP */
+    { 18, 2, 1, 0, DNS_RDN_DECOMPRESS | DNS_RDN_DOWNCASE | DNS_RDN_BIND_WIRE },                             /* AFSDB */
+    { 21, 2, 1, 0, DNS_RDN_DECOMPRESS | DNS_RDN_DOWNCASE | DNS_RDN_BIND_WIRE },                             /* RT */
+    { 23, 0, 1, 0, 0 },                                                                                      /* NSAP-PTR: no case folding in RFC 4034 §6.2 */
+    { 24, 18, 1, 0, DNS_RDN_DECOMPRESS | DNS_RDN_DOWNCASE },                                                 /* SIG: Signer's Name */
+    { 26, 2, 2, 0, DNS_RDN_DECOMPRESS | DNS_RDN_DOWNCASE },                                                  /* PX: MAP822 MAPX400 */
+    { 30, 0, 1, 0, DNS_RDN_DECOMPRESS | DNS_RDN_DOWNCASE },                                                  /* NXT: next domain name */
+    { 33, 6, 1, 0, DNS_RDN_DECOMPRESS | DNS_RDN_DOWNCASE | DNS_RDN_BIND_WIRE },                             /* SRV: target (RFC 2782: not compressed on send) */
+    { 35, 0, 1, 0, DNS_RDN_DECOMPRESS | DNS_RDN_DOWNCASE | DNS_RDN_VARIABLE },                              /* NAPTR: 4 + 3 character-strings, replacement */
+    { 36, 2, 1, 0, DNS_RDN_DOWNCASE | DNS_RDN_BIND_WIRE },                                                   /* KX */
+    { 38, 0, 1, 0, DNS_RDN_DOWNCASE | DNS_RDN_VARIABLE },                                                    /* A6: prefix len, suffix, prefix name */
+    { 39, 0, 1, 0, DNS_RDN_DOWNCASE | DNS_RDN_BIND_WIRE },                                                   /* DNAME */
+    { 46, 18, 1, 0, DNS_RDN_DOWNCASE },                                                                      /* RRSIG: Signer's Name (RFC 6840 §5.1: lowered) */
+    { 47, 0, 1, 0, 0 },                                                                                      /* NSEC: next domain name (RFC 6840 §5.1: NOT lowered) */
+    { 107, 2, 1, 0, 0 },                                                                                     /* LP (RFC 6742): FQDN, kept as written */
 };
 
-const dns_rdata_name_layout_t *dns_rdata_name_layout(uint16_t type) {
-    for (size_t i = 0; i < sizeof(g_rdata_name_layout) / sizeof(g_rdata_name_layout[0]); i++)
-        if (g_rdata_name_layout[i].type == type) return &g_rdata_name_layout[i];
+const dns_rdata_name_layout_t *dns_rdata_name_row(uint16_t type) {
+    size_t lo = 0, hi = sizeof(g_rdata_name_layout) / sizeof(g_rdata_name_layout[0]);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (g_rdata_name_layout[mid].type == type) return &g_rdata_name_layout[mid];
+        if (g_rdata_name_layout[mid].type < type) lo = mid + 1;
+        else hi = mid;
+    }
     return NULL;
+}
+
+const dns_rdata_name_layout_t *dns_rdata_name_layout(uint16_t type) {
+    const dns_rdata_name_layout_t *row = dns_rdata_name_row(type);
+    return (row && !(row->flags & DNS_RDN_VARIABLE)) ? row : NULL;
+}
+
+size_t dns_rdata_names_off(const dns_rdata_name_layout_t *row, const uint8_t *rd, size_t len) {
+    if (!(row->flags & DNS_RDN_VARIABLE)) return row->skip;
+    if (row->type == 35) {   /* NAPTR (RFC 3403 §4.1): ORDER, PREFERENCE, then FLAGS, SERVICES, REGEXP as <character-string>s, REPLACEMENT */
+        size_t off = 4;
+        for (int s = 0; s < 3; s++) {
+            if (off >= len) return (size_t)-1;
+            off += 1 + (size_t)rd[off];
+        }
+        return off;
+    }
+    if (row->type == 38) {   /* A6 (RFC 2874 §3.1.1): prefix len, ceil((128 - prefix len) / 8) octets of suffix, prefix name; a prefix len of 0 has no name */
+        if (len == 0 || rd[0] == 0 || rd[0] > 128) return (size_t)-1;
+        return 1 + (size_t)(128 - rd[0] + 7) / 8;
+    }
+    return (size_t)-1;
 }
 
 long dns_record_canonical_rdata(const dns_record_t *rec, uint8_t *buf, size_t cap) {

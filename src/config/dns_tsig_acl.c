@@ -265,14 +265,10 @@ bool config_tsig_key_used(const server_config_t *cfg, const char *key, char *whe
     return false;
 }
 
+/* The Error of a request is 0 (FORMERR: no TSIG Error is set), 16, 17, 18 or 22 (tsig_check_request_nolog() below), the words of dns_tsig_error_name() */
 static const char *tsig_error_name(uint16_t error) {
-    switch (error) {
-    case 16: return "BADSIG";
-    case 17: return "BADKEY";
-    case 18: return "BADTIME";
-    case 22: return "BADTRUNC";
-    default: return "FORMERR";
-    }
+    const char *n = dns_tsig_error_name(error);
+    return n ? n : "FORMERR";
 }
 
 void tsig_check_request_nolog(const server_config_t *cfg, const char *view_name, const uint8_t *req, size_t req_len, tsig_request_t *t) {

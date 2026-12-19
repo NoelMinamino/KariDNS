@@ -239,7 +239,9 @@ static int notify_answer_tsig(const notify_pending_t *p, const uint8_t *msg, siz
 }
 
 static const char *notify_tsig_why(int tv) {
-  return tv == -1 ? "unsigned" : tv == 16 ? "BADSIG" : tv == 17 ? "BADKEY" : tv == 18 ? "BADTIME" : "malformed TSIG";
+  if (tv == -1) return "unsigned";
+  const char *n = tv > 0 ? dns_tsig_error_name((uint16_t)tv) : NULL;   /* tsig_verify_packet() returns 16, 17 or 18 here */
+  return n ? n : "malformed TSIG";
 }
 
 /* An answer that was accepted: log it (the same words over UDP and TCP) */

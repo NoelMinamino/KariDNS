@@ -1502,7 +1502,7 @@ int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
                                     NULL, 0, false, err_mac, &err_mac_len);
         if (tv == 16 || tv == 17)
           syslog(LOG_WARNING, "[AXFR] zone '%s': the primary rejected our TSIG key '%s' (%s)", entry->domain,
-                 tsig_key->name ? tsig_key->name : "", tv == 17 ? "BADKEY" : "BADSIG");
+                 tsig_key->name ? tsig_key->name : "", dns_tsig_error_name((uint16_t)tv));
         else if (tv != 0)
           syslog(LOG_WARNING, "[AXFR] zone '%s': the error response is not signed with key '%s'", entry->domain,
                  tsig_key->name ? tsig_key->name : "");

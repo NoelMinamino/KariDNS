@@ -848,7 +848,7 @@ int image_serialize_rr(const zone_image_t *img, uint32_t rr_idx, uint8_t *res, s
     const uint8_t *rd = zone_image_bytes(img, rr->rdata_off);
     size_t len = rr->rdata_len;
     const dns_rdata_name_layout_t *lay = (rr->flags & ZONE_IMAGE_RR_RAW) ? NULL : dns_rdata_name_layout(rec_type);
-    if (!lay || !lay->compress) {
+    if (!lay || !(lay->flags & DNS_RDN_COMPRESS)) {
         if (len > 0) {
             if ((size_t)offset + len > max_res_len) return -1;
             memcpy(&res[offset], rd, len);
@@ -1321,7 +1321,7 @@ static int thaw_one(const zone_image_t *img, uint32_t k, zone_arena_t *a, uint8_
     const dns_rdata_name_layout_t *rlay = dns_rdata_name_layout(rr->type);
     /* A raw RR keeps its RDATA as it is (never compressed, RDATA of any shape): even for a type whose text form
      * exists, decoding it would make the record compressible (tinydns ":fqdn:4:...:" generic data). */
-    bool decoded = !(raw && rlay && rlay->compress) && parse_resource_record(pkt, p, &off, a, &rec, &t) == 0;
+    bool decoded = !(raw && rlay && (rlay->flags & DNS_RDN_COMPRESS)) && parse_resource_record(pkt, p, &off, a, &rec, &t) == 0;
     if (!decoded) {
         if (!raw) {
             syslog(LOG_ERR, "[Image] thaw: RR %u (type %u) cannot be decoded", k, rr->type);
@@ -1375,7 +1375,7 @@ static int thaw_one(const zone_image_t *img, uint32_t k, zone_arena_t *a, uint8_
                 (rr->rdata_len == 0 || memcmp(chk + 11, zone_image_rr_rdata(img, k), rr->rdata_len) == 0);
     if (!same) {
         const dns_rdata_name_layout_t *lay = dns_rdata_name_layout(rr->type);
-        if (lay && lay->compress) {
+        if (lay && (lay->flags & DNS_RDN_COMPRESS)) {
             syslog(LOG_ERR, "[Image] thaw: RR %u (type %u) does not round-trip", k, rr->type);
             return -1;
         }
@@ -1686,7 +1686,7 @@ int zone_image_validate(const void *buf, size_t len, char *why, size_t whylen) {
             if (!(r->flags & ZONE_IMAGE_RR_RAW) && r->rdata_len) {
                 /* image_serialize_rr() writes these types name by name: the names must be whole names of at most 255 octets */
                 const dns_rdata_name_layout_t *lay = dns_rdata_name_layout(r->type);
-                if (lay && lay->compress) {
+                if (lay && (lay->flags & DNS_RDN_COMPRESS)) {
                     const uint8_t *rd = vs.s + r->rdata_off;
                     size_t pos = lay->skip;
                     for (unsigned q = 0; q < lay->nnames; q++) {

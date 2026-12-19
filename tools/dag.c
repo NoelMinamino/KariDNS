@@ -348,12 +348,8 @@ const char *rcode_name(uint16_t rcode) {
 
 /* TSIG RR の Error フィールド (RFC 8945 §3; 16 は BADSIG, RFC 6895 §2.3) */
 const char *tsig_rcode_name(uint16_t error) {
-    switch (error) {
-        case 16: return "BADSIG"; case 17: return "BADKEY"; case 18: return "BADTIME";
-        case 19: return "BADMODE"; case 20: return "BADNAME"; case 21: return "BADALG";
-        case 22: return "BADTRUNC";
-        default: return rcode_name(error);
-    }
+    const char *n = dns_tsig_error_name(error);
+    return n ? n : rcode_name(error);
 }
 
 /* tsig_verify_packet() の結果を dig と同じ文で出す (";; Couldn't verify signature: <isc_result_totext>")。
@@ -2651,20 +2647,6 @@ static int dag_check_rdata(const uint8_t *pkt, size_t len, uint16_t type, uint16
             if (klass == 3) { DAG_NAME_AT(p); return (p + 2 == rend) ? DAG_NAME_OK : -1; } /* CH A: name + address */
             return (klass != 1 || rend - r == 4) ? DAG_NAME_OK : -1;
         case 28: return (klass != 1 || rend - r == 16) ? DAG_NAME_OK : -1;
-        case 2: case 3: case 4: case 5: case 7: case 8: case 9: case 12: case 39:
-            DAG_NAME_AT(p); break;
-        case 15: case 18: case 21: case 36:
-            if (rend - p < 2) return -1;
-            DAG_NAME_AT(p + 2); break;
-        case 14: case 17:
-            DAG_NAME_AT(p); DAG_NAME_AT(p); break;
-        case 6:
-            DAG_NAME_AT(p); DAG_NAME_AT(p);
-            if (rend - p < 20) return -1;
-            p += 20; break;
-        case 33:
-            if (rend - p < 6) return -1;
-            DAG_NAME_AT(p + 6); break;
         case 16: case 99: case 56: case 258: case 261: case 262: /* TXT-like: BIND generic_fromwire_txt() (txt_fromwire) */
             if (p == rend) return -1;
             while (p < rend) {
@@ -2693,8 +2675,17 @@ static int dag_check_rdata(const uint8_t *pkt, size_t len, uint16_t type, uint16
                 p += 4 + (size_t)olen;
             }
             break;
-        default:
-            return DAG_NAME_OK;
+        default: {
+            /* NS MD MF CNAME MB MG MR PTR DNAME / MX AFSDB RT KX / MINFO RP / SOA / SRV: the names BIND checks, DNS_RDN_BIND_WIRE rows of dns_rdata_name_row() */
+            const dns_rdata_name_layout_t *row = dns_rdata_name_row(type);
+            if (!row || !(row->flags & DNS_RDN_BIND_WIRE)) return DAG_NAME_OK;
+            if (rend - p < row->skip) return -1;
+            p += row->skip;
+            for (unsigned k = 0; k < row->nnames; k++) DAG_NAME_AT(p);
+            if (rend - p < row->tail) return -1;   /* SOA: serial, refresh, retry, expire, minimum */
+            p += row->tail;
+            break;
+        }
     }
 #undef DAG_NAME_AT
     return (p == rend) ? DAG_NAME_OK : -1;

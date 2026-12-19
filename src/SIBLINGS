@@ -59,8 +59,10 @@ tests/run_xfr_badvers_test.sh
 tests/run_xfr_request_shape_test.sh
 
 [tsig-verify]
-note: RFC 8945 verification and its error mapping (BADSIG / BADKEY / BADTIME, the cases with omitted fields) are repeated by the ACL, the transfers, NOTIFY answers and dag.
+note: RFC 8945 verification and its error mapping (BADSIG / BADKEY / BADTIME, the cases with omitted fields) are repeated by the ACL, the transfers, NOTIFY answers and dag; the error names come from dns_tsig_error_name() (dns_utils.c), each caller keeps its own words for a code that has no name.
 src/lib/dns_wire.c
+src/lib/dns_utils.c
+src/lib/dns_utils.h
 src/config/dns_tsig_acl.c
 src/server/xfr/dns_axfr_ixfr.c
 src/server/xfr/dns_notify.c
@@ -70,6 +72,20 @@ tools/dag_tsig_client.c
 tests/run_tsig_error_matrix_test.sh
 tests/run_axfr_multikey_tsig_test.sh
 tests/run_dag_axfr_tsig_unsigned_intermediate_test.sh
+
+[rdata-name-walkers]
+note: where domain names sit in the RDATA is one table (g_rdata_name_layout in dns_wire.c, flags in dns_wire.h); the compress-on-send (RFC 3597 s4 well-known), decompress-on-receipt (RFC 3597 s4), canonical-lower-case (RFC 4034 s6.2 / RFC 6840 s5.1) and BIND-wire (dag) sets differ on purpose, so a new type is decided for each flag.
+src/lib/dns_wire.c
+src/lib/dns_wire.h
+src/zone/dns_zone_image.c
+src/zone/dns_zone_lint.c
+src/server/query/dns_cookie_client.c
+src/server/xfr/dns_axfr_ixfr.c
+tools/dag.c
+tests/test_wire_helpers.c
+tests/test_zone_image.c
+tests/test_dag_format.c
+tests/test_query_engine_expanded.c
 
 [zone-formats-and-rdata]
 note: the RR types are spelled out in each member (parser, generic \# of RFC 3597, tinydns ':', lint, text writer, rows, render, PowerDNS reader, karicheck, dag print_rdata); a new or changed type goes through all of them.
