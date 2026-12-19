@@ -61,6 +61,12 @@ static int g_checks = 0, g_failed = 0;
     printf("  [FAIL] %s:%d: %s: ", __FILE__, __LINE__, #cond); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ssize_t payload_received);
+/* C1-f: udp_one() runs inside the caller's read section (the batch loops of the worker and park_service() enter it) */
+static void udp_one_rcu(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ssize_t payload_received) {
+    rcu_reader_enter(w->ctx);
+    udp_one(w, ipc_msg, req_buf, payload_received);
+    rcu_reader_exit(w->ctx);
+}
 void park_service(udp_pass_t *w, int kq);
 extern _Atomic bool dns_core_test_lookup_force;
 
@@ -722,6 +728,16 @@ static void test_steal_paused_race(void) {
     g_be_udp_count = saved_count;
 }
 
+/* C1-f: ipc_reply_flush() can sleep up to 50 ms on a full queue to the router, so it must never run inside a read section: every send is looked at, and
+ * the section of this thread (t_rcu_own_observed names the slot that rcu_reader_enter() took) must be idle.  Before the batch-level section, udp_one()
+ * flushed the 16th reply of a batch before it left its own. */
+static int rcu_probe_calls, rcu_probe_inside;
+static ssize_t rcu_probe_sendmsg(int fd, const struct msghdr *m, int flags) {
+    rcu_probe_calls++;
+    if (t_rcu_own_observed && atomic_load_explicit(t_rcu_own_observed, memory_order_relaxed) != RCU_EPOCH_IDLE) rcu_probe_inside++;
+    return sendmsg(fd, m, flags);
+}
+
 int main(void) {
     printf("[a worker parks a query for a zone that is not in memory]\n");
     char dir[] = "/tmp/karidns_parkw_XXXXXX";
@@ -768,9 +784,10 @@ int main(void) {
     w.park_timeout_ms = 5000;
     udp_batch_ctx_t *batch = &wctx.batch;
     uint8_t *rx = batch->rx_buffers[0];
+    g_ipc_sendmsg_fn = rcu_probe_sendmsg;                                    /* C1-f: every reply flush of this test is looked at (the checks below, and at the end) */
 
     #define SEND_QUERY(id, edns, pad) do { size_t ql_ = build_query(rx + sizeof(udp_ipc_t), (id), (edns), (pad)); \
-        mk_ipc((udp_ipc_t *)rx, 7, ql_); w.n_tx = 0; udp_one(&w, (udp_ipc_t *)rx, rx + sizeof(udp_ipc_t), (ssize_t)ql_); } while (0)
+        mk_ipc((udp_ipc_t *)rx, 7, ql_); w.n_tx = 0; udp_one_rcu(&w, (udp_ipc_t *)rx, rx + sizeof(udp_ipc_t), (ssize_t)ql_); } while (0)
     #define FLUSH() do { if (w.n_tx > 0) { for (int k_ = 0; k_ < w.n_tx; k_++) send(sk[0], batch->tx_buffers[k_], batch->tx_iov[k_].iov_len, 0); w.n_tx = 0; } } while (0)
 
     /* -- in memory: answered at once, nothing parked */
@@ -1098,12 +1115,15 @@ int main(void) {
                     memcpy(m, &mh, sizeof(mh));
                     CHECK(send(sk[1], m, sizeof(mh) + ql, 0) == (ssize_t)(sizeof(mh) + ql));
                 }
+                const int rp0 = rcu_probe_calls;
                 worker_ipc_rx(&w, sk[0]);
                 CHECK(atomic_load(&wctx.query_count) == n0 + 2 * UDP_BATCH_SIZE && w.rx_more && w.adm_nwait == 1 && w.adm_ipc[0].waiting);
                 CHECK(worker_admit_resume(&w, sk[0]) == 0 && atomic_load(&wctx.query_count) == n0 + 2 * UDP_BATCH_SIZE);
                 NEXT_TURN();
                 CHECK(worker_admit_resume(&w, sk[0]) == 0);
                 CHECK(atomic_load(&wctx.query_count) == n0 + 40 && !w.rx_more && w.adm_nwait == 0 && !w.adm_ipc[0].waiting);
+                /* C1-f: 40 queries = two full batches of 16 (the 16th reply fills tx_iov: flushed inside udp_one() before) and one of 8 */
+                CHECK_MSG(rcu_probe_calls >= rp0 + 3 && rcu_probe_inside == 0, "C1-f: %d flushes for 40 queries, %d of them inside a read section", rcu_probe_calls - rp0, rcu_probe_inside);
                 FRAMES(40);
                 g_ipc_fds[0][1][1] = pair0;
                 g_num_frontend_routers = nrt0;
@@ -1667,7 +1687,7 @@ int main(void) {
         const uint64_t tf0 = park_lookup_take_fails();
         while (park_fetch_pop(park_fetch_ring(0), &q)) {}                                          /* (what the tests before left in the ring) */
         #define SEND_LK(id) do { size_t ql_ = build_lk_query(rx + sizeof(udp_ipc_t), (id)); \
-            mk_ipc((udp_ipc_t *)rx, 7, ql_); w.n_tx = 0; udp_one(&w, (udp_ipc_t *)rx, rx + sizeof(udp_ipc_t), (ssize_t)ql_); } while (0)
+            mk_ipc((udp_ipc_t *)rx, 7, ql_); w.n_tx = 0; udp_one_rcu(&w, (udp_ipc_t *)rx, rx + sizeof(udp_ipc_t), (ssize_t)ql_); } while (0)
         SEND_LK(0x7101);
         CHECK(w.n_tx == 0 && table.nwait == 1 && table.nlook == 1);
         CHECK(park_fetch_pop(park_fetch_ring(0), &q) && strcmp(q.zone, "www.late.test.") == 0 && q.mode == KDB_FETCH_LOOKUP && !park_fetch_pop(park_fetch_ring(0), &q));
@@ -1778,7 +1798,7 @@ int main(void) {
         const uint64_t zf_lk = park_cnt_get(PARK_CNT_ZONE_FAILED);
         {
             size_t ql_ = build_lk_query_edns(rx + sizeof(udp_ipc_t), 0x7102);
-            mk_ipc((udp_ipc_t *)rx, 7, ql_); w.n_tx = 0; udp_one(&w, (udp_ipc_t *)rx, rx + sizeof(udp_ipc_t), (ssize_t)ql_);
+            mk_ipc((udp_ipc_t *)rx, 7, ql_); w.n_tx = 0; udp_one_rcu(&w, (udp_ipc_t *)rx, rx + sizeof(udp_ipc_t), (ssize_t)ql_);
         }
         CHECK(table.nwait == 1 && park_fetch_pop(park_fetch_ring(0), &q));
         CHECK(park_wake_push(park_wake_ring(0), "default", "www.late.test.", true));
@@ -1894,7 +1914,7 @@ int main(void) {
         mk_ipc((udp_ipc_t *)rx, 7, sl);
         w.n_tx = 0;
         const uint64_t zf_ts = park_cnt_get(PARK_CNT_ZONE_FAILED);
-        udp_one(&w, (udp_ipc_t *)rx, qb, (ssize_t)sl);
+        udp_one_rcu(&w, (udp_ipc_t *)rx, qb, (ssize_t)sl);
         CHECK(w.n_tx == 0 && park_cnt_get(PARK_CNT_ZONE_FAILED) == zf_ts + 1);     /* (0.7 first-fill latency: a validly signed ordinary query is not answered "not ready" either: it is dropped) */
         FLUSH();
         a = read_answer(sk[1]);
@@ -1912,7 +1932,7 @@ int main(void) {
         qb[sl - 10] ^= 0x55;                                           /* (inside the MAC) */
         mk_ipc((udp_ipc_t *)rx, 7, sl);
         w.n_tx = 0;
-        udp_one(&w, (udp_ipc_t *)rx, qb, (ssize_t)sl);
+        udp_one_rcu(&w, (udp_ipc_t *)rx, qb, (ssize_t)sl);
         FLUSH();
         a = read_answer(sk[1]);
         CHECK(a.got && a.id == 0x7202 && a.rcode == 9);
@@ -1924,7 +1944,7 @@ int main(void) {
             CHECK(k1 && tsig_sign_packet_ex(qb, &sl, 2000, k1, 0, NULL, NULL, NULL, 0, false, &tt) == 0);
             mk_ipc((udp_ipc_t *)rx, 7, sl);
             w.n_tx = 0;
-            udp_one(&w, (udp_ipc_t *)rx, qb, (ssize_t)sl);
+            udp_one_rcu(&w, (udp_ipc_t *)rx, qb, (ssize_t)sl);
             FLUSH();
             struct pollfd pf2 = { sk[1], POLLIN, 0 };
             rn = poll(&pf2, 1, 1000) > 0 ? recv(sk[1], raw, sizeof(raw), MSG_PEEK) : -1;
@@ -1941,7 +1961,7 @@ int main(void) {
             CHECK(tsig_sign_packet(qb, &sl, 2000, &bad, 0, NULL, NULL, NULL, 0, false) == 0);
             mk_ipc((udp_ipc_t *)rx, 7, sl);
             w.n_tx = 0;
-            udp_one(&w, (udp_ipc_t *)rx, qb, (ssize_t)sl);
+            udp_one_rcu(&w, (udp_ipc_t *)rx, qb, (ssize_t)sl);
             FLUSH();
             struct pollfd pf3 = { sk[1], POLLIN, 0 };
             rn = poll(&pf3, 1, 1000) > 0 ? recv(sk[1], raw, sizeof(raw), MSG_PEEK) : -1;
@@ -2021,7 +2041,7 @@ int main(void) {
         w.park = &table;
         uint32_t f1 = atomic_load(&el->freq);
         #define OPQ(id, opcode, name) do { size_t ql_ = build_op(rx + sizeof(udp_ipc_t), (id), (opcode), (name)); mk_ipc((udp_ipc_t *)rx, 7, ql_); \
-            w.n_tx = 0; udp_one(&w, (udp_ipc_t *)rx, rx + sizeof(udp_ipc_t), (ssize_t)ql_); } while (0)
+            w.n_tx = 0; udp_one_rcu(&w, (udp_ipc_t *)rx, rx + sizeof(udp_ipc_t), (ssize_t)ql_); } while (0)
         OPQ(0x7601, 4, "park.test");
         CHECK(w.n_tx == 1 && table.nwait == 0 && !park_fetch_pop(park_fetch_ring(0), &q));
         FLUSH();
@@ -2071,7 +2091,7 @@ int main(void) {
         w.park = &table;
         uint32_t f2 = atomic_load(&el->freq);
         #define IXQ(id, serial, nosoa) do { size_t ql_ = build_ixfr(rx + sizeof(udp_ipc_t), (id), (serial), (nosoa)); mk_ipc((udp_ipc_t *)rx, 7, ql_); \
-            w.n_tx = 0; udp_one(&w, (udp_ipc_t *)rx, rx + sizeof(udp_ipc_t), (ssize_t)ql_); } while (0)
+            w.n_tx = 0; udp_one_rcu(&w, (udp_ipc_t *)rx, rx + sizeof(udp_ipc_t), (ssize_t)ql_); } while (0)
         static server_config_t cfgD, cfgA;
         char confx[1600];
         snprintf(confx, sizeof(confx), "options { directory \"%s\"; };\nview \"default\" { match-clients { any; }; zone \"park.test\" { type master; file \"%s\"; }; };\n", dir, zf);
@@ -2446,6 +2466,8 @@ int main(void) {
     park_unregister_worker(0);
     park_free(&table);
     atomic_store(&el->entry, entry);
+    CHECK_MSG(rcu_probe_calls > 0 && rcu_probe_inside == 0, "C1-f: %d reply flushes in all, %d inside a read section", rcu_probe_calls, rcu_probe_inside);
+    g_ipc_sendmsg_fn = sendmsg;
     unlink(zf);
     rmdir(dir);
     test_steal_concurrent();

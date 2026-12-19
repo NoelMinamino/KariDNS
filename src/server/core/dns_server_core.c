@@ -3665,9 +3665,8 @@ STATIC_TEST void apply_zone_tcp_opts(int fd, tcp_stream_ctx_t *c, const zone_con
 
 /* Is the peer sa (sockaddr_in / sockaddr_in6) matched by options { blackhole }?  Reads the list from the current configuration snapshot
  * (a reload that adds or removes it applies at once); the list is a plain aml_t, so there is no allocation. */
-static bool blackhole_drops(worker_ctx_t *ctx, const void *sa) {
+static bool blackhole_drops_in(const void *sa) {         /* (the caller is in a read section: udp_one()) */
   bool drop = false;
-  rcu_reader_enter(ctx);
   server_config_t *cfg = acquire_config_snapshot();
   if (cfg && cfg->blackhole) {
     aml_subject_t subj;
@@ -3675,6 +3674,12 @@ static bool blackhole_drops(worker_ctx_t *ctx, const void *sa) {
     drop = aml_allows(cfg->blackhole, &subj);
   }
   release_config_snapshot(cfg);
+  return drop;
+}
+
+static bool blackhole_drops(worker_ctx_t *ctx, const void *sa) {
+  rcu_reader_enter(ctx);
+  const bool drop = blackhole_drops_in(sa);
   rcu_reader_exit(ctx);
   return drop;
 }
@@ -3977,7 +3982,10 @@ static bool worker_attach_try_nf(const view_snapshot_t *view, const zref_t *pel,
 
 /* One request of the UDP loop of the worker, from the question to the answer in the batch of datagrams to send (or the park table: a zone that
  * is in the directory without its data parks the query).  The first pass and the second one, after a wake-up or a time-out, are the same
- * code: w->woken says which.  The function enters and leaves the read section itself, on every path. */
+ * code: w->woken says which.  C1-f: the CALLER holds the read section (rcu_reader_enter() once per batch of up to UDP_BATCH_SIZE requests, or for the
+ * one request of park_service()) and leaves it before it flushes the replies; udp_one() neither enters nor leaves it, except to flush a full batch
+ * of replies (ipc_reply_flush() can sleep: never inside the section).  Nothing of a request is read after the section is left: the pointers it
+ * took (the snapshot, the zone entry) are not used by the next one, which looks them up again.  Parking copies the request out of the buffer. */
 STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ssize_t payload_received) {
   worker_ctx_t *ctx = w->ctx;
   udp_batch_ctx_t *batch = w->batch;
@@ -3989,7 +3997,7 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
             /* options { blackhole } (BIND 9.20 lib/ns/client.c: "dropped request: blackholed peer"; the list's first match for the
              * source address is not negated): dropped before anything else looks at the packet, the response cache and the logs included,
              * and a NOTIFY answer from such an address is not passed on either.  No allocation: the subject lives on the stack. */
-            if (__builtin_expect(blackhole_on, 0) && blackhole_drops(ctx, client_addr)) return;
+            if (__builtin_expect(blackhole_on, 0) && blackhole_drops_in(client_addr)) return;
 
             // クエリパケットの検証: QRビットが0(クエリ)であることを期待
             uint8_t flags = req_buf[2];
@@ -4003,7 +4011,6 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
             }
 
             char client_ip[IP_TEXT_SIZE];
-            rcu_reader_enter(ctx);
             zone_db_snapshot_t *snap = acquire_zone_snapshot();
             /* audit L19: the text without sprintf (libc inet_ntop6() was a sixth of a worker for IPv6 clients), and the thread remembers it, so
              * the view, ACL, cookie and server lookups below get the address back without inet_pton() (dns_cidr.h ip_text_parse()) */
@@ -4094,7 +4101,6 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
             if (__builtin_expect(pel.cold, 0)) {                  /* 0.7: the name's zone is not known without the disk: a store thread walks it (udp_park_cold()) */
               const int pc = udp_park_cold(w, route.view, &pel, qname, qtype, ipc_msg, req_buf, (size_t)payload_received);
               if (pc != 0) {
-                rcu_reader_exit(ctx);
                 return;                               /* parked for the walk of its name, or dropped (overload: counted) */
               }
               nf_off = true;
@@ -4106,14 +4112,12 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
             bool not_ready = false, answered = false;
             if (__builtin_expect(!route.entry && !zref_present(&pel) && (!w->woken || w->lookup_woken) && !w->not_ready, 0) && lookup_wanted(route.view, req_buf[2], qclass)) {
               if (udp_park_lookup(w, route.view, qname, qtype, ipc_msg, req_buf, (size_t)payload_received) != 0) {
-                rcu_reader_exit(ctx);
                 return;                               /* 0.7: parked for the lookup of its name (answered when the zone is known, or REFUSED when no zone has the name), or dropped (overload: counted) */
               }
             }
             if (__builtin_expect(w->expired == 2, 0) && !route.entry && !zref_present(&pel) && lookup_wanted(route.view, req_buf[2], qclass)) {      /* 0.7: the time of the lookup was up and still no zone has the name: dropped, counted */
               park_cnt_note(PARK_CNT_LK_TIMEOUT);
               if (!not_ready_servfail()) {
-                rcu_reader_exit(ctx);
                 return;
               }
               w->lookup_failed = true;                    /* (0.7 W6, not-ready-answer servfail: answered "not ready" as a failed lookup is, below) */
@@ -4139,19 +4143,16 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
                 if (!w->woken && pel.el && ((req_buf[2] >> 3) & 0x0F) == 0) atomic_fetch_add_explicit(&pel.el->freq, 1, memory_order_relaxed);        /* the zone is asked for (an UPDATE does not count), once per query (a query that comes back after a wake-up or a time-out is not counted again) */
                 if (!w->not_ready && !wa_tried && !pel.el && ((wa_tried = true)) && worker_attach_try_nf(route.view, &pel, w->worker_idx, !w->woken)) goto relookup_udp;      /* 0.7 fix 7: the image is in the page cache: attached here, no wait */
                 if (!w->not_ready && udp_park(w, route.view, &pel, ipc_msg, req_buf, (size_t)payload_received)) {
-                  rcu_reader_exit(ctx);
                   return;                                 /* parked: it is answered when the zone is there, or its time is up */
                 }
                 if (w->park_drop) {                       /* 0.7: overload (no room in the park table, or its time is up): the query is dropped and counted, never answered REFUSED or SERVFAIL for a zone the database may have */
                   park_cnt_note(w->park_drop - 1);
                   w->park_drop = 0;
-                  rcu_reader_exit(ctx);
                   return;
                 }
                 if (w->expired) {                         /* 0.7: its time was up and the zone is still not there: dropped, counted (W6: answered "not ready" with not-ready-answer servfail) */
                   park_cnt_note(w->expired == 2 ? PARK_CNT_LK_TIMEOUT : PARK_CNT_ZONE_TIMEOUT);
                   if (!not_ready_servfail()) {
-                    rcu_reader_exit(ctx);
                     return;
                   }
                 }
@@ -4165,7 +4166,6 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
                 if (rlog_enabled) {
                   submit_response_log(LOG_ACT_DROP_RRL, client_ip, client_port, qname, qclass, qtype, 2, has_edns, dnssec_ok);
                 }
-                rcu_reader_exit(ctx);
                 return;
               }
               memcpy(heap_req, req_buf, (size_t)payload_received);
@@ -4206,7 +4206,6 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
                   submit_response_log(LOG_ACT_DROP_RRL, client_ip, client_port, qname, qclass, qtype, 2, has_edns, dnssec_ok);
                 }
               }
-              rcu_reader_exit(ctx);
               return;
             }
 
@@ -4228,7 +4227,6 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
                                                            * its wake-up; a secondary before its first transfer, review #279, 3): dropped and logged as such */
               if (not_ready && !w->lookup_failed) park_cnt_note(PARK_CNT_ZONE_FAILED);
               if (rlog_enabled) submit_unanswered_log(res_len, client_ip, client_port, qname, qclass, qtype, has_edns, dnssec_ok);
-              rcu_reader_exit(ctx);
               return;
             }
             if (res_len > 0) {
@@ -4264,7 +4262,6 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
                   submit_response_log(LOG_ACT_DROP_RRL, client_ip, client_port, qname, 
                                       qclass, qtype, res_buf[3] & 0x0F, has_edns, dnssec_ok);
                 }
-                rcu_reader_exit(ctx);
                 return;
               }
               /* A FORMERR repeated to one client, port and ID is answered every time (UDP and TCP), as named 9.20 does: its ns_client_error()
@@ -4302,16 +4299,18 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
               batch->tx_iov[w->n_tx].iov_base = batch->tx_buffers[w->n_tx];
               w->n_tx++;
               if (w->n_tx == UDP_BATCH_SIZE) {
+                /* C1-f: the flush may sleep (a full queue to the router is waited for, up to 50 ms: ipc_reply_flush()): never inside the read
+                 * section, which would hold every writer's grace period for that time.  Nothing of this query is read after it. */
+                rcu_reader_exit(ctx);
                 ipc_reply_flush(active_fd, batch->tx_iov, w->n_tx);
                 w->n_tx = 0;
+                rcu_reader_enter(ctx);                /* (the rest of the batch goes on in a section) */
               }
-              rcu_reader_exit(ctx);
             } else {
               if (rlog_enabled) {
                 submit_response_log(LOG_ACT_DROP_MALFORMED, client_ip, client_port, "<malformed>", 
                                     0, 0, 0, false, false);
               }
-              rcu_reader_exit(ctx);
             }
 }
 
@@ -4390,7 +4389,9 @@ STATIC_TEST void park_service(udp_pass_t *w, int kq) {
       w->lookup_failed = failed && lk;
       park_release(t, e);                                 /* (before the request runs: it may park again, and takes a free entry) */
       w->n_tx = 0;
+      rcu_reader_enter(w->ctx);                           /* C1-f: udp_one() runs in the caller's read section; left before the replies are flushed */
       udp_one(w, ipc, req, len);
+      rcu_reader_exit(w->ctx);
       if (w->n_tx > 0) {
         ipc_reply_flush(w->active_fd, w->batch->tx_iov, w->n_tx);
         w->n_tx = 0;
@@ -4478,6 +4479,7 @@ static int udp_rx_batch(udp_pass_t *pass, int fd, int sock_idx, int reply_fd, in
   pass->n_tx = 0;
   pass->woken = false;
   int n_served = 0;
+  rcu_reader_enter(pass->ctx);                          /* C1-f: one read section for the batch (udp_one() does not enter it); left before the flush below */
   for (int p = 0; p < n_recv; p++) {
     udp_ipc_t *h = (udp_ipc_t *)batch->rx_buffers[p];
     const int rx = udp_ipc_from_recv(h, &batch->urx_msgs[p].msg_hdr, batch->urx_msgs[p].msg_len, sock_idx, want_dst, bound_src);
@@ -4488,6 +4490,7 @@ static int udp_rx_batch(udp_pass_t *pass, int fd, int sock_idx, int reply_fd, in
     udp_one(pass, h, batch->rx_buffers[p] + sizeof(udp_ipc_t), h->payload_len);
     n_served++;
   }
+  rcu_reader_exit(pass->ctx);
   atomic_fetch_add_explicit(&pass->ctx->query_count, (uint64_t)n_served, memory_order_relaxed);
   ipcd_wrecv_add(pass->worker_idx, (uint64_t)n_served);
   if (pass->n_tx > 0) {
@@ -4936,6 +4939,7 @@ STATIC_TEST void worker_ipc_rx(udp_pass_t *pass, int active_fd) {
     pass->woken = false;
     pass->rx_clock_ms = s && s->paused ? s->drained_ms : 0;   /* (0.7 #402: as worker_udp_rx()) */
     int n_served = 0;                  /* (the messages that were run: not the ones dropped below) */
+    rcu_reader_enter(pass->ctx);       /* C1-f: as udp_rx_batch() */
     for (int p = 0; p < n_recv; p++) {
       ssize_t received = (ssize_t)batch->rx_msgs[p].msg_len;
       if (received < (ssize_t)sizeof(udp_ipc_t)) {
@@ -4952,6 +4956,7 @@ STATIC_TEST void worker_ipc_rx(udp_pass_t *pass, int active_fd) {
       udp_one(pass, ipc_msg, batch->rx_buffers[p] + sizeof(udp_ipc_t), ipc_msg->payload_len);
       n_served++;
     }
+    rcu_reader_exit(pass->ctx);
     atomic_fetch_add_explicit(&pass->ctx->query_count, (uint64_t)n_served, memory_order_relaxed);
     if (pass->n_tx > 0) {
       ipc_reply_flush(active_fd, batch->tx_iov, pass->n_tx);
