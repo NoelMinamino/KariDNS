@@ -2556,17 +2556,29 @@ static size_t build_key_rdata_from_pkey(EVP_PKEY *pkey, uint8_t algorithm, uint8
         const size_t cl = sig0_ecdsa_coord_len(algorithm); // 32 (alg 13) or 48 (alg 14)
         if (!sig0_ecdsa_key_matches(pkey, algorithm) || pos + 2 * cl > max_out) return 0;
         BIGNUM *qx = NULL, *qy = NULL;
-        if (EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_EC_PUB_X, &qx) != 1 ||
-            EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_EC_PUB_Y, &qy) != 1) {
+        if (EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_EC_PUB_X, &qx) == 1 &&
+            EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_EC_PUB_Y, &qy) == 1) {
+            const int nx = BN_bn2binpad(qx, &out[pos], (int)cl);
+            const int ny = BN_bn2binpad(qy, &out[pos + cl], (int)cl);
             BN_free(qx); BN_free(qy);
+            if (nx == (int)cl && ny == (int)cl) {
+                pos += 2 * cl;
+                return pos;
+            }
             return 0;
         }
-        const int nx = BN_bn2binpad(qx, &out[pos], (int)cl);
-        const int ny = BN_bn2binpad(qy, &out[pos + cl], (int)cl);
         BN_free(qx); BN_free(qy);
-        if (nx != (int)cl || ny != (int)cl) return 0;
-        pos += 2 * cl;
-        return pos;
+        /* OpenSSL 3.0 legacy EVP_PKEY_assign_EC_KEY keys do not export OSSL_PKEY_PARAM_EC_PUB_X/Y */
+        unsigned char *pub = NULL;
+        size_t pub_len = EVP_PKEY_get1_encoded_public_key(pkey, &pub);
+        if (pub && pub_len == 1 + 2 * cl && pub[0] == 0x04) {
+            memcpy(&out[pos], pub + 1, 2 * cl);
+            pos += 2 * cl;
+            OPENSSL_free(pub);
+            return pos;
+        }
+        if (pub) OPENSSL_free(pub);
+        return 0;
     } else if (algorithm == 15) { // Ed25519 (RFC 8080)
         size_t raw_len = 32;
         if (pos + raw_len > max_out) return 0;
