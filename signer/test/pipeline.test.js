@@ -329,7 +329,7 @@ test('keys that cannot sign: none active, no KSK, the same key twice, a SHA-1 ke
     [[row(KSK, 257, false, true)], /no active key/],
     [[row(ZSK, 256)], /no active key-signing key/],
     [[row(KSK, 257), { ...row(KSK, 257), id: 9 }], /same algorithm and key tag/],
-    [[{ id: 1, flags: 257, active: true, published: true, content: 'Private-key-format: v1.2\nAlgorithm: 5 (RSASHA1)\n' }], /RFC 8624/],
+    [[{ id: 1, flags: 257, active: true, published: true, content: 'Private-key-format: v1.2\nAlgorithm: 5 (RSASHA1)\n' }], /RFC 9904/],
   ]) {
     const s = setup(SQLITE_CONF, { keys });
     try {

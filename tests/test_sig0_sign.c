@@ -229,11 +229,16 @@ static void test_ecdsa_fixed_width(void) {
         sig0_key_t key = { .signer_name = signer, .algorithm = alg, .key_tag = 0, .pkey = pkey, .fuzztime = FUZZ };
         uint8_t pkt[1024];
         const size_t orig = build_query(pkt);
-        for (int i = 0; i < 3000; i++) {
+        const size_t cl = (alg == 14) ? 48 : 32;
+        int padded = 0;
+        for (int i = 0; i < 3000 && padded < 8; i++) {
             size_t len = build_query(pkt);
             assert(sig0_sign_packet(pkt, &len, sizeof(pkt), &key) == 0);
             check_and_verify(pkt, len, orig, signer_wire, sizeof(signer_wire) - 1, pkey, alg, tag, false);
+            const uint8_t *sig = pkt + len - 2 * cl;
+            if (sig[0] == 0 || sig[cl] == 0) padded++;
         }
+        assert(padded > 0);
         EVP_PKEY_free(pkey);
     }
     printf("  -> fixed-width ECDSA signatures verified.\n");
@@ -313,6 +318,25 @@ static void test_error_paths(void) {
     len = orig;
     assert(sig0_sign_packet(pkt, &len, sizeof(pkt), &p256_as_14) == -1 && len == orig && pkt[10] == 0 && pkt[11] == 0);
     assert(sig0_sign_packet(pkt, &len, sizeof(pkt), &p384_as_13) == -1 && len == orig && pkt[10] == 0 && pkt[11] == 0);
+    /* Same-bit-width EC curves that are NOT P-256 / P-384 (secp256k1 as 13, brainpoolP384r1 as 14) must be refused too */
+    {
+        EVP_PKEY *k256k1 = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "secp256k1");
+        assert(k256k1 != NULL);
+        sig0_key_t k256_as_13 = key; k256_as_13.algorithm = 13; k256_as_13.pkey = k256k1;
+        assert(compute_sig0_keytag(&k256_as_13) == 0);
+        len = orig;
+        assert(sig0_sign_packet(pkt, &len, sizeof(pkt), &k256_as_13) == -1 && len == orig && pkt[10] == 0 && pkt[11] == 0);
+        EVP_PKEY_free(k256k1);
+
+        EVP_PKEY *bp384 = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "brainpoolP384r1");
+        if (bp384) {
+            sig0_key_t bp_as_14 = key; bp_as_14.algorithm = 14; bp_as_14.pkey = bp384;
+            assert(compute_sig0_keytag(&bp_as_14) == 0);
+            len = orig;
+            assert(sig0_sign_packet(pkt, &len, sizeof(pkt), &bp_as_14) == -1 && len == orig && pkt[10] == 0 && pkt[11] == 0);
+            EVP_PKEY_free(bp384);
+        }
+    }
     /* a non-EC key labelled 14 */
     EVP_PKEY *ed = gen_key(15);
     sig0_key_t ed_as_14 = key; ed_as_14.algorithm = 14; ed_as_14.pkey = ed;

@@ -4003,6 +4003,7 @@ static void test_dag_tsig_client_p384_and_curve_matching(void) {
     /* RFC 6605 s4: the loaded P-384 key signs a request (SIG(0) RR = 1 + 10 + 18 + signer name + 96 octets) and has a key tag */
     {
         char sname[] = "k.example.";
+        free((void *)key_ec384.signer_name);
         key_ec384.signer_name = strdup(sname);
         assert(compute_sig0_keytag(&key_ec384) != 0);
         uint8_t pkt[512] = { 0x12, 0x34, 0x28, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'a', 0, 0, 1, 0, 1 };
@@ -4010,7 +4011,8 @@ static void test_dag_tsig_client_p384_and_curve_matching(void) {
         assert(sig0_sign_packet(pkt, &plen, sizeof(pkt), &key_ec384) == 0);
         assert(plen == 19 + 1 + 10 + 18 + 11 + 96 && pkt[11] == 1);
         /* a PEM file of a P-384 key is detected as algorithm 14 as well */
-        char pem_path[] = "/tmp/kari_sig0_p384_test.pem";
+        char pem_path[128];
+        snprintf(pem_path, sizeof(pem_path), "/tmp/kari_sig0_p384_%d.pem", (int)getpid());
         FILE *pf = fopen(pem_path, "w");
         assert(pf != NULL && PEM_write_PrivateKey(pf, key_ec384.pkey, NULL, NULL, 0, NULL, NULL) == 1);
         fclose(pf);

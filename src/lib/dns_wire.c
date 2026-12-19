@@ -36,6 +36,9 @@
 #include <openssl/md5.h>
 #include <openssl/bn.h>
 #include <openssl/ecdsa.h>
+#include <openssl/ec.h>
+#include <openssl/objects.h>
+#include <openssl/core_names.h>
 #include "dns_utils.h"
 #include "dns_zone_parser.h"
 
@@ -2501,10 +2504,19 @@ static size_t sig0_ecdsa_coord_len(uint8_t algorithm) {
     return algorithm == 13 ? 32 : (algorithm == 14 ? 48 : 0);
 }
 
-/* True when `pkey` is an EC key on the curve that ECDSA algorithm 13 (P-256) or 14 (P-384) names (RFC 6605 s1). */
+/* True when `pkey` is an EC key on the curve that ECDSA algorithm 13 (P-256) or 14 (P-384) names (RFC 6605 s1).
+ * Compares the curve NID (not bit width), so same-width curves such as secp256k1 or brainpoolP384r1 are refused. */
 static bool sig0_ecdsa_key_matches(EVP_PKEY *pkey, uint8_t algorithm) {
-    size_t cl = sig0_ecdsa_coord_len(algorithm);
-    return cl != 0 && EVP_PKEY_is_a(pkey, "EC") && EVP_PKEY_get_bits(pkey) == (int)(cl * 8);
+    const int want = algorithm == 13 ? NID_X9_62_prime256v1
+                   : algorithm == 14 ? NID_secp384r1 : NID_undef;
+    if (want == NID_undef || !pkey || !EVP_PKEY_is_a(pkey, "EC")) return false;
+    char grp[64];
+    size_t glen = 0;
+    if (EVP_PKEY_get_utf8_string_param(pkey, OSSL_PKEY_PARAM_GROUP_NAME, grp, sizeof(grp), &glen) != 1 || glen == 0)
+        return false;
+    int nid = OBJ_sn2nid(grp);
+    if (nid == NID_undef) nid = EC_curve_nist2nid(grp);
+    return nid == want;
 }
 
 static size_t build_key_rdata_from_pkey(EVP_PKEY *pkey, uint8_t algorithm, uint8_t *out, size_t max_out) {
@@ -2542,26 +2554,19 @@ static size_t build_key_rdata_from_pkey(EVP_PKEY *pkey, uint8_t algorithm, uint8
         return pos;
     } else if (algorithm == 13 || algorithm == 14) { // ECDSA P-256 / P-384: RFC 6605 s4 key = X | Y, each a fixed-width big-endian integer
         const size_t cl = sig0_ecdsa_coord_len(algorithm); // 32 (alg 13) or 48 (alg 14)
-        uint8_t pt_buf[128];
-        size_t pt_len = 0;
-        if (EVP_PKEY_get_octet_string_param(pkey, "encoded-pub-key", pt_buf, sizeof(pt_buf), &pt_len) == 1 &&
-            pt_len == 1 + 2 * cl && pt_buf[0] == 0x04) {
-            if (pos + 2 * cl > max_out) return 0;
-            memcpy(&out[pos], pt_buf + 1, 2 * cl);
-            pos += 2 * cl;
-            return pos;
+        if (!sig0_ecdsa_key_matches(pkey, algorithm) || pos + 2 * cl > max_out) return 0;
+        BIGNUM *qx = NULL, *qy = NULL;
+        if (EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_EC_PUB_X, &qx) != 1 ||
+            EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_EC_PUB_Y, &qy) != 1) {
+            BN_free(qx); BN_free(qy);
+            return 0;
         }
-        unsigned char *pub = NULL;
-        size_t pub_len = EVP_PKEY_get1_encoded_public_key(pkey, &pub);
-        if (pub && pub_len == 1 + 2 * cl && pub[0] == 0x04) {
-            if (pos + 2 * cl > max_out) { OPENSSL_free(pub); return 0; }
-            memcpy(&out[pos], pub + 1, 2 * cl);
-            pos += 2 * cl;
-            OPENSSL_free(pub);
-            return pos;
-        }
-        if (pub) OPENSSL_free(pub);
-        return 0;
+        const int nx = BN_bn2binpad(qx, &out[pos], (int)cl);
+        const int ny = BN_bn2binpad(qy, &out[pos + cl], (int)cl);
+        BN_free(qx); BN_free(qy);
+        if (nx != (int)cl || ny != (int)cl) return 0;
+        pos += 2 * cl;
+        return pos;
     } else if (algorithm == 15) { // Ed25519 (RFC 8080)
         size_t raw_len = 32;
         if (pos + raw_len > max_out) return 0;

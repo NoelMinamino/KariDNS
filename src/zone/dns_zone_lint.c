@@ -170,9 +170,9 @@ static int cmp_rec_by_visibility_ttl(const void *pa, const void *pb) {
 typedef struct { int alg_num; const char *name; const char *status; bool discouraged; } dnssec_alg_info_t;
 
 /* IANA "DNS Security Algorithm Numbers" registry, column "Use for DNSSEC Signing" (RFC 9904, which obsoletes RFC 8624, makes the registry
- * the canonical source); discouraged = MUST NOT / NOT RECOMMENDED (the warning).  17 SM2SM3 (RFC 9563), 19 MTLMLDSA44
- * (draft-kaizer-dnsop-ml-dsa-mtl-dnssec), 23 ECC-GOST12 (RFC 9558) and the private algorithms 252 INDIRECT, 253 PRIVATEDNS,
- * 254 PRIVATEOID (RFC 4034 appendix A.1) are valid. */
+ * the canonical source; RFC 9905 deprecates SHA-1 algorithms 5 and 7 to MUST NOT for signing); discouraged = MUST NOT / NOT RECOMMENDED
+ * (the warning).  17 SM2SM3 (RFC 9563), 18 MLDSA44 (draft-westerbaan-dnssec-mldsa), 19 MTLMLDSA44 (draft-kaizer-dnsop-ml-dsa-mtl-dnssec),
+ * 23 ECC-GOST12 (RFC 9558) and the private algorithms 252 INDIRECT, 253 PRIVATEDNS, 254 PRIVATEOID (RFC 4034 appendix A.1) are valid. */
 static const dnssec_alg_info_t KNOWN_DNSSEC_ALGS[] = {
     {1,  "RSAMD5",              "MUST NOT (非推奨・危殆化)", true},
     {3,  "DSA",                 "MUST NOT (非推奨)", true},

@@ -5,7 +5,7 @@
 //   ECDSA 13, 14      RFC 6605 section 4: x | y, each as long as the curve's field (32 / 48 octets), without the 0x04 of the uncompressed point
 //   Ed25519 15        RFC 8080 section 3: the 32 octet public key of RFC 8032
 //   Ed448 16          RFC 8080 section 3: the 57 octet public key of RFC 8032
-// Key tag: RFC 4034 appendix B.  Algorithms 5 and 7 (RSA/SHA-1) are refused: RFC 8624 section 3.1 says MUST NOT sign with them.
+// Key tag: RFC 4034 appendix B.  Algorithms 5 and 7 (RSA/SHA-1) are refused: MUST NOT for signing in the IANA registry (RFC 9904 / RFC 9905).
 
 import crypto from 'node:crypto';
 import { canonicalZone } from '../../node/lib/names.js';
@@ -92,7 +92,7 @@ export function parsePrivate(text) {
   const algorithm = Number(am[1]);
   const alg = ALGORITHMS.get(algorithm);
   if (!alg) {
-    if (algorithm === 5 || algorithm === 7) throw new Error(`algorithm ${algorithm} (RSA/SHA-1) is refused: RFC 8624 says MUST NOT sign with it`);
+    if (algorithm === 5 || algorithm === 7) throw new Error(`algorithm ${algorithm} (RSA/SHA-1) is refused: MUST NOT sign with it (RFC 9904 / RFC 9905)`);
     throw new Error(`algorithm ${algorithm} is not supported (8, 10, 13, 14, 15 and 16 are)`);
   }
   const fields = new Map();
