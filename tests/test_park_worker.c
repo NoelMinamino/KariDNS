@@ -1115,7 +1115,7 @@ int main(void) {
                     memcpy(m, &mh, sizeof(mh));
                     CHECK(send(sk[1], m, sizeof(mh) + ql, 0) == (ssize_t)(sizeof(mh) + ql));
                 }
-                const int rp0 = rcu_probe_calls;
+                const int rp0 = rcu_probe_calls, ri0 = rcu_probe_inside;
                 worker_ipc_rx(&w, sk[0]);
                 CHECK(atomic_load(&wctx.query_count) == n0 + 2 * UDP_BATCH_SIZE && w.rx_more && w.adm_nwait == 1 && w.adm_ipc[0].waiting);
                 CHECK(worker_admit_resume(&w, sk[0]) == 0 && atomic_load(&wctx.query_count) == n0 + 2 * UDP_BATCH_SIZE);
@@ -1123,7 +1123,7 @@ int main(void) {
                 CHECK(worker_admit_resume(&w, sk[0]) == 0);
                 CHECK(atomic_load(&wctx.query_count) == n0 + 40 && !w.rx_more && w.adm_nwait == 0 && !w.adm_ipc[0].waiting);
                 /* C1-f: 40 queries = two full batches of 16 (the 16th reply fills tx_iov: flushed inside udp_one() before) and one of 8 */
-                CHECK_MSG(rcu_probe_calls >= rp0 + 3 && rcu_probe_inside == 0, "C1-f: %d flushes for 40 queries, %d of them inside a read section", rcu_probe_calls - rp0, rcu_probe_inside);
+                CHECK_MSG(rcu_probe_calls >= rp0 + 3 && rcu_probe_inside == ri0, "C1-f: %d flushes for 40 queries, %d of them inside a read section", rcu_probe_calls - rp0, rcu_probe_inside - ri0);
                 FRAMES(40);
                 g_ipc_fds[0][1][1] = pair0;
                 g_num_frontend_routers = nrt0;
