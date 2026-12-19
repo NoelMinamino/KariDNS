@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <openssl/evp.h>
 #include "dns_zone_lint.h"
+#include "dns_zone_canon.h"
 #include "dns_utils.h"
 #include "dns_wire.h"
 
@@ -248,9 +249,9 @@ static void check_dnssec_blob_length(kc_tally_t *t, int alg_num, const char *rec
 typedef struct { int digest_type; const char *name; const char *status; int octets; } ds_digest_info_t;
 /* octets: the length of the digest, RFC 4034 5.1.4 (SHA-1), RFC 4509 2 (SHA-256), RFC 5933 4 (GOST), RFC 6605 5 (SHA-384) */
 static const ds_digest_info_t KNOWN_DS_DIGESTS[] = {
-    {1, "SHA-1",            "MUST NOT (非推奨・危殆化, RFC 8624 §3.3)", 20},
+    {1, "SHA-1",            "MUST NOT (非推奨・危殆化, RFC 9904 Table 3)", 20},
     {2, "SHA-256",          "MUST", 32},
-    {3, "GOST R 34.11-94",  "MUST NOT (非推奨, RFC 8624 §3.3)", 32},
+    {3, "GOST R 34.11-94",  "MUST NOT (非推奨, RFC 9904 Table 3)", 32},
     {4, "SHA-384",          "MAY", 48},
 };
 
@@ -299,51 +300,6 @@ static void check_ds_digest_type(kc_tally_t *t, int digest_type, int algorithm, 
     kc_warning(t, DC_ZONE_DS_DIGEST_UNKNOWN, "%s '%s': unknown DS digest type %d\n", rec_type, rec_name, digest_type);
 }
 
-/* RFC 4034 §6.2 の正規形の RR 1 件 (名前は非圧縮、所有者名と item 3 の型の RDATA 内の名前は小文字)。 */
-typedef struct {
-    const dns_record_t *rec;
-    uint8_t *wire;      /* 所有者名, TYPE, CLASS, TTL, RDLENGTH, RDATA */
-    uint16_t len;
-    uint16_t rdata_off;
-} kc_canon_rr_t;
-
-static bool kc_canonical_rr(const dns_record_t *rec, kc_canon_rr_t *out) {
-    uint8_t buf[65535];
-    uint16_t len = 0;
-    /* owner_name を渡すと所有者名は非圧縮形で書かれる (rec->name_wire は元の大文字小文字のまま)。D17-4 以降
-     * serialize_dns_record() は名前の大文字小文字を変えないので、正規形 (RFC 4034 §6.2) の小文字化はここで行う */
-    if (serialize_dns_record(buf, sizeof(buf), &len, rec, NULL, rec->name, 0xFFFFFFFF) != 0) return false;
-    size_t owner = 0;
-    while (owner < len && buf[owner] != 0) owner += 1 + (size_t)buf[owner];
-    owner++;
-    if (owner + 10 > len) return false;
-    dns_canonical_downcase_rdata(2 /* one name */, buf, owner);
-    size_t rdlen = ((size_t)buf[owner + 8] << 8) | buf[owner + 9];
-    if (owner + 10 + rdlen != len) return false;
-    /* RFC 4034 §6.2 item 3 の型の RDATA 内の名前を小文字に (K-01。共通関数は dns_wire.c) */
-    dns_canonical_downcase_rdata(rec->type_code, buf + owner + 10, rdlen);
-    out->wire = malloc(len);
-    if (!out->wire) return false;
-    memcpy(out->wire, buf, len);
-    out->rec = rec;
-    out->len = len;
-    out->rdata_off = (uint16_t)(owner + 10);
-    return true;
-}
-
-/* RFC 4034 §6.1 (所有者名)、RFC 8976 §3.3.1 (同じ所有者名の RRset は TYPE の昇順)、RFC 4034 §6.3 (RDATA を
- * 左詰めのオクテット列として比べ、短い方が先)。全順序なので、重複した RR は qsort() 後に必ず隣り合う。 */
-static int kc_cmp_canon_rr(const void *a, const void *b) {
-    const kc_canon_rr_t *x = a, *y = b;
-    int c = compare_canonical_name(x->rec->name, y->rec->name);
-    if (c != 0) return c;
-    if (x->rec->type_code != y->rec->type_code) return x->rec->type_code < y->rec->type_code ? -1 : 1;
-    size_t lx = (size_t)(x->len - x->rdata_off), ly = (size_t)(y->len - y->rdata_off);
-    int m = memcmp(x->wire + x->rdata_off, y->wire + y->rdata_off, lx < ly ? lx : ly);
-    if (m != 0) return m;
-    return lx < ly ? -1 : (lx > ly ? 1 : 0);
-}
-
 static bool validate_zonemd_scheme_halg(const dns_record_t *zm, uint8_t *out_scheme,
                                         uint8_t *out_halg, bool warn, kc_tally_t *t) {
     if (!zm || zm->rdata_count < 3 || !zm->rdata[1] || !zm->rdata[2]) return false;
@@ -367,22 +323,6 @@ static bool validate_zonemd_scheme_halg(const dns_record_t *zm, uint8_t *out_sch
     if (out_scheme) *out_scheme = (uint8_t)scheme_val;
     if (out_halg) *out_halg = (uint8_t)halg_val;
     return true;
-}
-
-/* RFC 8976 §3.3.1 の SIMPLE scheme でゾーンのダイジェストを計算する。halg 1 = SHA-384, 2 = SHA-512。 */
-static bool kc_zone_digest(const kc_canon_rr_t *rrs, size_t n, uint8_t halg, uint8_t *md, unsigned int *md_len) {
-    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
-    if (!mdctx) return false;
-    bool ok = EVP_DigestInit_ex(mdctx, halg == 1 ? EVP_sha384() : EVP_sha512(), NULL) == 1;
-    for (size_t i = 0; ok && i < n; i++) {
-        /* RFC 8976 §3.3.1.1 / RFC 4034 §6.3: 所有者名・CLASS・TYPE・RDATA が等しい重複は 1 回だけ含める */
-        if (i > 0 && kc_cmp_canon_rr(&rrs[i - 1], &rrs[i]) == 0 &&
-            rrs[i - 1].rec->class_val == rrs[i].rec->class_val) continue;
-        ok = EVP_DigestUpdate(mdctx, rrs[i].wire, rrs[i].len) == 1;
-    }
-    if (ok) ok = EVP_DigestFinal_ex(mdctx, md, md_len) == 1;
-    EVP_MD_CTX_free(mdctx);
-    return ok;
 }
 
 /* The Scheme and Hash Algorithm of a ZONEMD (RFC 8976 section 2.2: serial 4 octets, scheme 1, hash algorithm 1, digest), whether
@@ -439,46 +379,35 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
     uint32_t soa_serial = 0;
     if (soa) (void)dns_record_soa_serial(soa, &soa_serial);
 
-    kc_canon_rr_t *rrs = calloc(arena->count, sizeof(*rrs));
-    if (!rrs) {
+    /* the records the digest covers, in canonical form and order (RFC 8976 §3.3.1.1; dns_zone_canon.c, shared with the signer) */
+    zone_canon_rr_t *rrs = NULL;
+    size_t n = 0;
+    const dns_record_t *bad = NULL;
+    zone_canon_status_t cs = zone_canon_zonemd_set(arena, domain, &rrs, &n, &bad);
+    if (cs == ZONE_CANON_OOM) {
         kc_error(t, DC_INTERNAL_OOM, "Out of memory computing the ZONEMD digest of zone '%s'\n", domain);
         return false;
     }
-    size_t n = 0;
-    bool canon_ok = true;
-    for (size_t i = 0; i < arena->count; i++) {
-        const dns_record_t *r = &arena->records[i];
-        bool at_apex = domain_names_match_ci(r->name, domain);
-        /* RFC 8976 §3.3.1.1: apex の ZONEMD とそれを覆う RRSIG は含めない。apex 以外の ZONEMD は普通の RR として
-         * 含める (Appendix A.2 の non-apex)。ゾーン外のデータは zone_arena_drop_out_of_zone() で除いてある。 */
-        if (at_apex && r->type_code == 63) continue;
-        if (at_apex && r->type_code == 46 &&
-            (r->generic_data ? (r->generic_len >= 2 && (((unsigned)r->generic_data[0] << 8) | r->generic_data[1]) == 63)
-                             : (r->rdata_count > 0 && get_type_code(r->rdata[0]) == 63))) continue;
-        if (!kc_canonical_rr(r, &rrs[n])) {
-            kc_error(t, DC_ZONE_ZONEMD_CANONICAL, "Record '%s %s' cannot be converted to canonical wire form; the ZONEMD digest of zone '%s' "
-                        "is not computed\n", r->name, r->type ? r->type : "", domain);
-            canon_ok = false;
-            break;
-        }
-        n++;
+    if (cs == ZONE_CANON_RECORD) {
+        kc_error(t, DC_ZONE_ZONEMD_CANONICAL, "Record '%s %s' cannot be converted to canonical wire form; the ZONEMD digest of zone '%s' "
+                    "is not computed\n", bad->name, bad->type ? bad->type : "", domain);
+        return false;
     }
-    if (canon_ok) qsort(rrs, n, sizeof(*rrs), kc_cmp_canon_rr);
 
     /* step 4, once for all: how many apex ZONEMDs there are for each supported (Scheme 1, Hash 1 / 2) and which is the first (R3-Z1: a scan of the arena for each
      * ZONEMD was ZONEMDs x records) */
     size_t zm_n[3] = {0, 0, 0}, zm_first[3] = {0, 0, 0};
-    for (size_t j = 0; canon_ok && j < arena->count; j++) {
+    for (size_t j = 0; j < arena->count; j++) {
         const dns_record_t *o = &arena->records[j];
         uint8_t os, oh;
         if (o->type_code != 63 || !domain_names_match_ci(o->name, domain) || !zonemd_scheme_halg(o, &os, &oh) || os != 1 || (oh != 1 && oh != 2)) continue;
         if (zm_n[oh]++ == 0) zm_first[oh] = j;
     }
-    bool all_valid = canon_ok;
+    bool all_valid = true;
     bool have_md[3] = {false, false, false};
     uint8_t md[3][EVP_MAX_MD_SIZE];
     unsigned int md_len[3] = {0, 0, 0};
-    for (size_t i = 0; canon_ok && i < arena->count; i++) {
+    for (size_t i = 0; i < arena->count; i++) {
         const dns_record_t *zm = &arena->records[i];
         if (zm->type_code != 63 || !domain_names_match_ci(zm->name, domain)) continue;
         uint8_t scheme, halg;
@@ -520,7 +449,7 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
             continue;
         }
         if (!have_md[halg]) {
-            if (!kc_zone_digest(rrs, n, halg, md[halg], &md_len[halg])) {
+            if (!zone_canon_digest(rrs, n, halg, md[halg], &md_len[halg])) {
                 kc_error(t, DC_ZONE_ZONEMD_COMPUTE_FAILED, "Computing the ZONEMD digest (Hash %d) of zone '%s' failed\n", halg, domain);
                 all_valid = false;
                 continue;
@@ -539,8 +468,7 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
         }
     }
 
-    for (size_t i = 0; i < n; i++) free(rrs[i].wire);
-    free(rrs);
+    zone_canon_free(rrs, n);
     return all_valid;
 }
 

@@ -69,15 +69,15 @@ check "Rule 1: SSHFP algorithm 99 is a warning" 0 "${TMP_DIR}/r1" \
     "^\[WARNING\] SSHFP record for 'host\.example\.com\.' uses algorithm '99' which is outside standard RFC assignments" \
     "^\[RESULT\] Zone 'example\.com\.': 0 error\(s\), 1 warning\(s\)$"
 
-# Rule 2: RFC 9904 + IANA registry (algorithm 1) / RFC 8624 §3.3 (DS digest 1): algorithm 1 (RSAMD5) and DS digest type 1 (SHA-1) are MUST NOT
+# Rule 2: RFC 9904 + IANA registry (algorithm 1) / RFC 9904 Table 3 (DS digest 1): algorithm 1 (RSAMD5) and DS digest type 1 (SHA-1) are MUST NOT
 KEY_B64=$(perl -MMIME::Base64 -e 'print encode_base64("\x03\x01\x00\x01" . ("\xab" x 128), "")')
 { zone_head
   echo "example.com. IN DNSKEY 257 3 1 ${KEY_B64}"
   echo "example.com. IN DS 12345 1 1 AABBCCDDEEFF0011223344556677889900112233"; } > "${TMP_DIR}/rfc8624.zone"
 run "${TMP_DIR}/r2" zone example.com "${TMP_DIR}/rfc8624.zone"
-check "Rule 2: RFC 8624 algorithm 1 and DS digest 1 are warnings" 0 "${TMP_DIR}/r2" \
+check "Rule 2: RFC 9904 algorithm 1 and DS digest 1 are warnings" 0 "${TMP_DIR}/r2" \
     "^\[WARNING\] DNSKEY 'example\.com\.': DNSSEC algorithm 1 \(RSAMD5\) is MUST NOT .*\(RFC 9904\)$" \
-    "^\[WARNING\] DS 'example\.com\.': DS digest type 1 \(SHA-1\) is MUST NOT .*RFC 8624 §3\.3\)$" \
+    "^\[WARNING\] DS 'example\.com\.': DS digest type 1 \(SHA-1\) is MUST NOT .*RFC 9904 Table 3\)$" \
     "^\[RESULT\] Zone 'example\.com\.': 0 error\(s\), 2 warning\(s\)$"
 
 # Rule 3: tcp-idle-timeout is a non-negative number of 100 ms units (BIND) or of milliseconds with the suffix ms (0ms = default)

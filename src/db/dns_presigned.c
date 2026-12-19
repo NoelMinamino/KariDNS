@@ -13,6 +13,7 @@
 
 #include "dns_presigned.h"
 #include "dns_utils.h"
+#include "dns_dnssec_key.h"
 
 #define T_NS 2
 #define T_SOA 6
@@ -151,22 +152,14 @@ static void salt_text(const presigned_n3param_t *p, char *out /* >= 511 */) {
 }
 
 /* RFC 5155 s5: IH(salt, x, 0) = H(x || salt); IH(salt, x, k) = H(IH(salt, x, k-1) || salt).  The owner name x is in
- * canonical wire form (RFC 4034 s6.2: lower case, uncompressed). */
+ * canonical wire form (RFC 4034 s6.2: lower case, uncompressed).  The hash itself is dns_nsec3_hash() (dns_dnssec_key.c, shared with
+ * the signer); md is the context it reuses for the many names of a zone. */
 static bool nsec3_hash_ctx(EVP_MD_CTX *md, const char *name, const presigned_n3param_t *p, char out[33]) {
     uint8_t wire[256 + 2];
     long wl = write_uncompressed_name_ext(wire, 0, 256, name, true);
     if (wl <= 0) return false;
-    uint8_t dg[EVP_MAX_MD_SIZE];
-    unsigned dl = 0;
-    if (EVP_DigestInit_ex(md, EVP_sha1(), NULL) != 1 || EVP_DigestUpdate(md, wire, (size_t)wl) != 1 ||
-        (p->salt_len && EVP_DigestUpdate(md, p->salt, p->salt_len) != 1) || EVP_DigestFinal_ex(md, dg, &dl) != 1 || dl != 20)
-        return false;
-    for (unsigned i = 0; i < p->iterations; i++) {
-        /* (type NULL: the context starts again with the digest it has; OpenSSL 3 does not look the algorithm up at every iteration) */
-        if (EVP_DigestInit_ex(md, NULL, NULL) != 1 || EVP_DigestUpdate(md, dg, 20) != 1 ||
-            (p->salt_len && EVP_DigestUpdate(md, p->salt, p->salt_len) != 1) || EVP_DigestFinal_ex(md, dg, &dl) != 1 || dl != 20)
-            return false;
-    }
+    uint8_t dg[20];
+    if (dns_nsec3_hash(md, wire, (size_t)wl, p->salt, p->salt_len, p->iterations, dg) != 0) return false;
     char b32[40];
     dns_base32hex_encode(dg, 20, b32, sizeof(b32));
     size_t n = strlen(b32);

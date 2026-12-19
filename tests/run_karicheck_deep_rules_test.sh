@@ -262,7 +262,7 @@ $TTL 3600
 ns1     IN A     192.0.2.1
 child   IN DS    12345 8 1 2BB183437027340B64FEA36B73D5E8B9F2E48A96
 EOF
-run_check_zone_warn "Warn on deprecated DS digest type (SHA-1)" "example.com" "$TMP_DIR/deprecated_ds_digest.zone" "MUST NOT (非推奨・危殆化, RFC 8624"
+run_check_zone_warn "Warn on deprecated DS digest type (SHA-1)" "example.com" "$TMP_DIR/deprecated_ds_digest.zone" "MUST NOT (非推奨・危殆化, RFC 9904 Table 3"
 
 # 14. Valid Zone check passes with 0 errors
 cat <<'EOF' > "$TMP_DIR/valid_zone.zone"

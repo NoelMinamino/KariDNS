@@ -257,3 +257,45 @@ tests/TEST_MATRIX.md
 tests/run_all_suite.sh
 tests/coverage_gate.pl
 Makefile
+
+[dnssec-algorithms]
+note: the DNSSEC algorithm set (numbers, mnemonics, IANA "Use for DNSSEC Signing" status per RFC 9904, key and signature sizes, what a signer may use) is one table, src/lib/dns_dnssec_alg.c; these lists repeat parts of it and must follow it: karicheck's KNOWN_DNSSEC_ALGS and blob lengths, dag's dnssec_algo_name(), the BIND 9.20 text names of dns_secalg_from_text() (BIND has no name for 18 on purpose), the signer's keys.js ALGORITHMS, the WebAdmin ALGORITHMS (UI and write.js), the CHECK constraints of cryptokeys / the signer request tables (SQLite3 and PostgreSQL), the API document.
+src/lib/dns_dnssec_alg.c
+src/lib/dns_dnssec_alg.h
+src/lib/dns_dnssec_key.c
+src/zone/dns_zone_lint.c
+src/lib/dns_wire.c
+tools/dag_edns_client.c
+signer/lib/keys.js
+webadmin/ui/js/views/dnssec.js
+webadmin/lib/handlers/write.js
+db/karidns_ext.sqlite3.sql
+db/karidns_ext.pgsql.sql
+db/karidns_audit.sqlite3.sql
+docs/karidns-api.md
+tests/test_dnssec_key.c
+
+[dnssec-key-code]
+note: key text, DNSKEY RDATA, key tag, DS digest, sign / verify and the NSEC3 hash live in src/lib/dns_dnssec_key.c; dag's SIG(0) loader (tools/dag_tsig_client.c) and sig0_sign_packet() (dns_wire.c) are callers, not copies.  A change of what a key file may contain or how a signature is formed reaches all of them and the signer.
+src/lib/dns_dnssec_key.c
+src/lib/dns_dnssec_key.h
+src/lib/dns_wire.c
+tools/dag_tsig_client.c
+tests/test_dnssec_key.c
+tests/test_sig0_sign.c
+tests/test_dag_tools.c
+tests/fuzz/fuzz_dnssec_key_text.c
+
+[nsec3-hash]
+note: the NSEC3 hash (RFC 5155 section 5) is dns_nsec3_hash() (src/lib/dns_dnssec_key.c); dns_presigned.c uses it.  OPEN SIBLING: compute_nsec3_hash() in src/server/query/dns_query_engine.c still has its own SHA1_* copy; it is query-path code, so merging it needs the NIC matrix (the project gate for hot-path changes) and was left out of G1 on purpose.
+src/lib/dns_dnssec_key.c
+src/db/dns_presigned.c
+src/server/query/dns_query_engine.c
+
+[zone-canonical-form]
+note: canonical RRs, their order, duplicate removal and the ZONEMD SIMPLE digest (RFC 4034 section 6, RFC 6840 section 5.1, RFC 8976 section 3.3.1) are src/zone/dns_zone_canon.c, used by the karicheck ZONEMD check and the signer; the RDATA name layout table is in dns_wire.c.
+src/zone/dns_zone_canon.c
+src/zone/dns_zone_canon.h
+src/zone/dns_zone_lint.c
+src/lib/dns_wire.c
+tests/test_zone_canon.c
