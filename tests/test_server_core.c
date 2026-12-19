@@ -5711,30 +5711,49 @@ static void test_router_backend_mode(void) {
         const int in_drain = be_wait_readable(sink, 5000);           /* the router is reading the NOTIFY queue: its messages reach the sink */
         if (in_drain != 1) printf("  [state] no NOTIFY reached the sink within 5 s\n");
         assert(in_drain == 1);
-        assert(pthread_create(&rdr, NULL, r210_reader, NULL) == 0);
         r->sock_fd_idx = 0;
         memcpy(&r->client_addr.sin, &sa, sizeof(sa));                  /* (the reply to the sink: one stream in the router's order) */
         const uint64_t full0 = ipcd_total(IPCD_RCLI_FULL), err0 = ipcd_total(IPCD_RCLI_ERR), re0 = ipcd_total(IPCD_RCLI_RETRIED);
         const uint64_t drop0 = r210_ip_drops();
-        const uint32_t seq0 = atomic_load(&r210_seq);                  /* (frames numbered later are queued after the reply) */
-        assert(send(worker_end, m, sizeof(udp_ipc_t) + 20, 0) == (ssize_t)(sizeof(udp_ipc_t) + 20));
-        int waited = 0;
-        while (!atomic_load(&r210_reply_seen) && waited < 30000) {    /* (the bound only gives time) */
-            usleep(1000);
-            waited++;
+        /* The frames numbered up to seq1 (read right after the send) may be queued before the reply: only those numbered after seq1 are certainly queued
+         * after it. A test thread preempted between seq0 and the send lets the feeders number frames the router then rightly takes before the reply: such
+         * a round (window = seq1 - seq0 above half of R210_MAX_TAKEN) measures nothing and is run again, at most 3 times; a round with a small window
+         * is the first and the last. A starving router still fails: it takes more than R210_MAX_TAKEN frames after seq1, or never sends the reply */
+        uint32_t seq0 = 0, seq1 = 0, window = 0, taken = 0;
+        bool seen = false;
+        int attempts = 0;
+        while (attempts < 3) {
+            attempts++;
+            atomic_store(&r210_reply_seen, false);
+            r210_last_before = 0;                                      /* (no reader runs here) */
+            assert(pthread_create(&rdr, NULL, r210_reader, NULL) == 0);
+            seq0 = atomic_load(&r210_seq);
+            assert(send(worker_end, m, sizeof(udp_ipc_t) + 20, 0) == (ssize_t)(sizeof(udp_ipc_t) + 20));
+            seq1 = atomic_load(&r210_seq);                             /* (frames numbered later are queued after the reply) */
+            window = seq1 - seq0;
+            int waited = 0;
+            while (!atomic_load(&r210_reply_seen) && waited < 30000) {    /* (the bound only gives time) */
+                usleep(1000);
+                waited++;
+            }
+            seen = atomic_load(&r210_reply_seen);
+            if (!seen || window <= R210_MAX_TAKEN / 2 || attempts >= 3) break;
+            atomic_store(&r210_rstop, true);                           /* (a round the test thread was too late for: the reader stops, the next round starts clean) */
+            pthread_join(rdr, NULL);
+            atomic_store(&r210_rstop, false);
         }
-        const bool seen = atomic_load(&r210_reply_seen);
         atomic_store(&r210_stop, true);
         for (int k = 0; k < R29_FEEDERS; k++) pthread_join(fd2[k], NULL);
         for (int k = 0; k < 2000 && !atomic_load(&r210_reply_seen); k++) usleep(1000);   /* (once the feeders stopped: kept from it, or lost) */
         const bool late = atomic_load(&r210_reply_seen);
         atomic_store(&r210_rstop, true);
         pthread_join(rdr, NULL);
-        const uint32_t taken = r210_last_before > seq0 ? r210_last_before - seq0 : 0;
+        taken = (int32_t)(r210_last_before - seq1) > 0 ? r210_last_before - seq1 : 0;   /* (wrap-safe) */
         if (!seen || taken > R210_MAX_TAKEN)
-            printf("  [state] the reply: at the sink %d (after the feeders stopped: %d), frames queued after it and sent before it %u (at most %d), NOTIFY"
+            printf("  [state] the reply: at the sink %d (after the feeders stopped: %d), frames queued after it and sent before it %u (at most %d),"
+                   " seq0 %u seq1 %u window %u attempts %d, NOTIFY"
                    " frames at the sink %llu, client socket full %llu, refused %llu, retried %llu, loopback input drops %llu\n", seen, late, taken,
-                   R210_MAX_TAKEN, (unsigned long long)atomic_load(&r210_notifies), (unsigned long long)(ipcd_total(IPCD_RCLI_FULL) - full0),
+                   R210_MAX_TAKEN, seq0, seq1, window, attempts, (unsigned long long)atomic_load(&r210_notifies), (unsigned long long)(ipcd_total(IPCD_RCLI_FULL) - full0),
                    (unsigned long long)(ipcd_total(IPCD_RCLI_ERR) - err0), (unsigned long long)(ipcd_total(IPCD_RCLI_RETRIED) - re0),
                    (unsigned long long)(r210_ip_drops() - drop0));
         assert(seen && taken <= R210_MAX_TAKEN);
