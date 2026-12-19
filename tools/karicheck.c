@@ -356,14 +356,56 @@ static void karicheck_report_out_of_zone(const dns_record_t *rec, void *ud) {
 
 /* parse_context_t.zone_exists: name が view (ud) のゾーンの頂点か */
 /* program_zone_guard_check()'s lookup of a user (the account database of the host karicheck runs on) */
+#define KC_ID_LOOKUP_BUF_MAX (1024 * 1024)
 static bool kc_ident_lookup(const char *user, uid_t *uid, gid_t *gid, void *arg) {
     (void)arg;
     struct passwd pw, *res = NULL;
-    char buf[4096];
-    if (getpwnam_r(user, &pw, buf, sizeof(buf), &res) != 0 || !res) return false;
-    *uid = pw.pw_uid;
-    *gid = pw.pw_gid;
-    return true;
+    char stackbuf[4096];
+    char *buf = stackbuf;
+    size_t len = sizeof(stackbuf);
+    int rc;
+    /* the same growing buffer as lookup_user_ids() (a long group list does not fit 4096 bytes: ERANGE is not "no such user") */
+    while ((rc = getpwnam_r(user, &pw, buf, len, &res)) == ERANGE && len < KC_ID_LOOKUP_BUF_MAX) {
+        if (buf != stackbuf) free(buf);
+        len *= 2;
+        buf = malloc(len);
+        if (!buf) return false;
+    }
+    bool ok = rc == 0 && res;
+    if (ok) {
+        *uid = pw.pw_uid;
+        *gid = pw.pw_gid;
+    }
+    if (buf != stackbuf) free(buf);
+    return ok;
+}
+
+static bool kc_group_lookup(const char *group, gid_t *gid, void *arg) {
+    (void)arg;
+    struct group gr, *res = NULL;
+    char stackbuf[4096];
+    char *buf = stackbuf;
+    size_t len = sizeof(stackbuf);
+    int rc;
+    while ((rc = getgrnam_r(group, &gr, buf, len, &res)) == ERANGE && len < KC_ID_LOOKUP_BUF_MAX) {
+        if (buf != stackbuf) free(buf);
+        len *= 2;
+        buf = malloc(len);
+        if (!buf) return false;
+    }
+    bool ok = rc == 0 && res;
+    if (ok) *gid = gr.gr_gid;
+    if (buf != stackbuf) free(buf);
+    return ok;
+}
+
+/* The accounts every host has for its own daemons: a program-user that is one of them is shared with whatever else runs as it, and program-zone-mode guarded kills every
+ * process of the program-user when the plugin stops (0.8 A2) */
+static bool kc_shared_account(const char *user) {
+    static const char *const names[] = { "nobody", "www", "www-data", "daemon", "operator", "bin", "sys", "man", "news", "uucp", "games", "mail", "smmsp", "mailnull", "proxy", NULL };
+    for (int i = 0; names[i]; i++)
+        if (strcmp(user, names[i]) == 0) return true;
+    return false;
 }
 
 static bool kc_view_has_zone(const void *ud, const char *name) {
@@ -1354,7 +1396,13 @@ KARIDNS_TOOL_FN int check_config(const char *config_path, server_config_t *cfg) 
                     /* 0.8 A2: the rules of program-zone-mode guarded, the verdict karidns gives at start and the manager gives at every START of a plugin
                      * (program_zone_guard_check()).  karicheck cannot know how karidns will be started: that is the note below, not a verdict here */
                     char why[512];
-                    switch (program_zone_guard_check(cfg, z, true, kc_ident_lookup, NULL, why, sizeof(why))) {
+                    program_guard_live_t live;
+                    program_guard_live_from_cfg(cfg, kc_ident_lookup, kc_group_lookup, NULL, &live);
+                    if (zx->program_user && kc_shared_account(zx->program_user))
+                        dns_diag(DIAG_WARNING, DC_CONF_ZONE_PROGRAM_USER_SHARED, NULL, 0, "Zone '%s': program-user '%s' is a system account that other programs run as: program-zone-mode guarded "
+                                 "kills every process of that user on the host when the plugin stops, and karidns refuses to start the plugin while anything else runs as it. "
+                                 "Create a dedicated user for the plugin (pw useradd)\n", z->domain, zx->program_user);
+                    switch (program_zone_guard_check(cfg, z, true, kc_ident_lookup, NULL, &live, why, sizeof(why))) {
                     case PROGRAM_GUARD_NO_USER:
                         dns_diag(DIAG_ERROR, DC_CONF_ZONE_PROGRAM_USER_UNSET, NULL, 0, "Zone '%s': %s; karidns refuses to start\n", z->domain, why);
                         free(buf);

@@ -21,8 +21,10 @@
  * 0.8 A2, program-zone-mode guarded (the default): every START goes through program_zone_guard_check() (a user of its own for each plugin, karidns started by
  * root); the child is made its own session leader, with no new privileges and resource limits before the exec; when a plugin stops, ends or is killed the manager
  * kills its process group and runs a helper that becomes the plugin's user and kills every process of that uid (plug_sweep_uid(): the uid is the plugin's own, so
- * that is the plugin and what it started, however it left the process group); a sweep that cannot be run is owed, and no plugin of that user starts until it has
- * been.  program-zone-mode free keeps the 0.7 steps.
+ * that is the plugin and what it started, however it left the process group, the sweep going on pass after pass until nothing is left); a sweep that cannot be run is
+ * owed, and no plugin of that user starts until it has been.  Because that kills every process of the uid on the host, a START for a user that has a process the manager
+ * did not start is refused (uid_foreign_proc()), and who the server and the loader are is what they were started with (plug_sup_set_identities()).  program-zone-mode free
+ * keeps the 0.7 steps.
  *
  * Backend: the table of the plugins (program_plugin_table_t) is published through RCU (rcu_writer_publish(), read by the pool threads in
  * their read section); it is rebuilt on the control thread only (startup, reload, UP / DOWN), never on the query path (Rule 1).  An object
@@ -92,12 +94,18 @@ typedef struct {
   /* 0.7 M2: what the manager does with a KLS1 record (the Backend's debug level and logging runtime, dns_log_state.h) that comes on the pair;
    * dns_log.c klog_state_apply() in the server, NULL (the record is refused) where dns_log.c is not linked */
   bool (*logstate)(const uint8_t *rec, size_t len, const char *who);
+  /* 0.8 A2: who the running server and the database loader are (the identities they were started with, never the ones of a configuration read again by a reload: user /
+   * group / loader-user / loader-group are restart-only), the ones the rules of the plugin's user are checked against.  live_set = false: taken from the configuration */
+  program_guard_live_t live;
+  bool live_set;
 } plug_sup_t;
 
 /* The Backend's end of the pair (-1 when it could not be made, or in the manager after the fork) */
 extern int g_plug_ctrl_fd;
 
 void plug_sup_init(plug_sup_t *s, const server_config_t *cfg, const char *config_path);
+/* The identities the running server (uid and effective gid after the privilege drop; has_server = false: none) and the database loader (has_loader) were started with */
+void plug_sup_set_identities(plug_sup_t *s, bool has_server, uid_t server_uid, gid_t server_gid, bool has_loader, uid_t loader_uid, gid_t loader_gid);
 /* Create the pair; call before forking the Backend.  false: err says why */
 bool plug_sup_open_pair(plug_sup_t *s, char *err, size_t errlen);
 /* In the manager after the fork: close the Backend's end; arm SIGIO on the manager's end (the loop takes it) */
@@ -176,6 +184,11 @@ void plug_note_cap_drop(struct program_plugin *p, uint32_t cap);
 bool plug_cap_warn_due(struct program_plugin_stats *st, int64_t now_ms, uint64_t *dropped);
 /* What `karictl plugins` and zonestatus show of the program zones (dns_control.c); one line per program zone, text */
 size_t plug_format_status(char *buf, size_t cap, const char *only_view, const char *only_zone);
+/* The longest line plug_format_status() writes (zone 255 + view 63 + user 47 + the fixed text and the 64-bit counts: about 650), and a buffer for every program zone.  A
+ * buffer that is too small ends the output with the line PLUG_STATUS_TRUNC_NOTE (when that line fits) so that the missing plugins show */
+#define PLUG_STATUS_LINE_MAX 704
+#define PLUG_STATUS_MAX (PLUG_MAX_ZONES * PLUG_STATUS_LINE_MAX + 64)
+#define PLUG_STATUS_TRUNC_NOTE "more: output truncated\n"
 /* The numbers behind karictl stats (karidns_plugin_*): one row per plugin of the published table */
 typedef struct {
   char zone[PLUG_ZONE_MAX], view[PLUG_VIEW_MAX];

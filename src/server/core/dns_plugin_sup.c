@@ -42,6 +42,7 @@
 #include <sys/procctl.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
+#include <sys/proc.h>
 #endif
 
 /* 0.8 A2: program-zone-mode guarded needs procctl(PROC_NO_NEW_PRIVS_CTL) (FreeBSD 14): a build without it refuses to start a plugin in guarded mode (fail closed) */
@@ -100,6 +101,21 @@ static bool send_record(int fd, const plug_msg_t *m, const int *fds, int nfd, in
 /* ======================================================================================================================================
  * manager
  * ====================================================================================================================================== */
+
+void plug_sup_set_identities(plug_sup_t *s, bool has_server, uid_t server_uid, gid_t server_gid, bool has_loader, uid_t loader_uid, gid_t loader_gid) {
+  memset(&s->live, 0, sizeof(s->live));
+  s->live.server.present = has_server;
+  s->live.server.uid_known = has_server;
+  s->live.server.uid = server_uid;
+  s->live.server.gid_known = has_server && server_gid != (gid_t)-1;
+  s->live.server.gid = server_gid;
+  s->live.loader.present = has_loader;
+  s->live.loader.uid_known = has_loader && loader_uid != (uid_t)-1;
+  s->live.loader.uid = loader_uid;
+  s->live.loader.gid_known = has_loader && loader_gid != (gid_t)-1;
+  s->live.loader.gid = loader_gid;
+  s->live_set = true;
+}
 
 void plug_sup_init(plug_sup_t *s, const server_config_t *cfg, const char *config_path) {
   memset(s, 0, sizeof(*s));
@@ -193,6 +209,8 @@ static void m_stop_proc(plug_sup_t *s, pid_t pid, int pd) {
  * dead plugin.) */
 
 #define PLUG_SWEEP_SLACK_MS 100   /* a process must have started this much before the cut of a sweep to be killed by it (one that started in the last 100 ms before the replacement is left to the sweep that comes when the replacement stops) */
+#define PLUG_SWEEP_PASSES 1000    /* a sweep repeats until no process of the uid is left to kill, at most this often (about a second and a half): a descendant that forks while a pass runs is seen by the next one */
+#define PLUG_SWEEP_PAUSE_MS 1     /* the pause between two passes: short, a process that the pass did not see (it was being forked) forks again every few ms, and the passes must outrun that */
 
 /* CLOCK_REALTIME in ms: what the start time of a process (ki_start) is compared with */
 static int64_t wall_ms(void) {
@@ -201,38 +219,95 @@ static int64_t wall_ms(void) {
   return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* Every descriptor but stdin, stdout and stderr: what a child that becomes another user must not take with it */
+static void close_fds_above_stderr(void) {
+#ifdef __FreeBSD__
+  closefrom(STDERR_FILENO + 1);
+#else
+  long maxfd = sysconf(_SC_OPEN_MAX);
+  for (int fd = STDERR_FILENO + 1; fd < (maxfd > 0 ? maxfd : 1024); fd++) close(fd);
+#endif
+}
+
+#ifdef __FreeBSD__
+#ifndef SZOMB
+#define SZOMB 5
+#endif
+/* The processes of `uid` (effective or real) in the process table that are not this process, not zombies (they hold nothing and cannot be killed again), not a pid of
+ * skip[] and, when cut_ms != 0, started before that wall clock time; they get the signal sig (0: none, they are only counted).  Returns how many there were (-1: the table
+ * could not be read), *first (if not NULL) = the pid of the first one, 0 = none. */
+static int uid_procs(uid_t uid, int64_t cut_ms, int sig, const pid_t *skip, int nskip, pid_t *first) {
+  static const int what[2] = { KERN_PROC_UID, KERN_PROC_RUID };
+  int found = 0;
+  if (first) *first = 0;
+  for (int w = 0; w < 2; w++) {
+    int mib[4] = { CTL_KERN, KERN_PROC, what[w], (int)uid };
+    size_t len = 0;
+    if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0) return -1;
+    len += len / 4 + 64 * sizeof(struct kinfo_proc);        /* (processes come meanwhile) */
+    struct kinfo_proc *kp = malloc(len);
+    if (!kp) return -1;
+    if (sysctl(mib, 4, kp, &len, NULL, 0) != 0) {
+      free(kp);
+      return -1;
+    }
+    for (size_t i = 0; i < len / sizeof(*kp); i++) {
+      if (kp[i].ki_pid == getpid() || kp[i].ki_structsize != sizeof(*kp) || kp[i].ki_stat == SZOMB) continue;
+      bool skipped = false;
+      for (int k = 0; k < nskip && !skipped; k++) skipped = skip[k] == kp[i].ki_pid;
+      if (skipped) continue;
+      const int64_t st = (int64_t)kp[i].ki_start.tv_sec * 1000 + kp[i].ki_start.tv_usec / 1000;
+      /* (the start time of a process is the boot time and the uptime added: it can differ from CLOCK_REALTIME by a step of the clock since the boot, so the slack keeps the
+       * plugin that the cut belongs to out of reach) */
+      if (cut_ms != 0 && st + PLUG_SWEEP_SLACK_MS >= cut_ms) continue;
+      found++;
+      if (first && !*first) *first = kp[i].ki_pid;
+      if (sig) (void)kill(kp[i].ki_pid, sig);   /* (a process that is gone meanwhile: ESRCH, as good) */
+    }
+    free(kp);
+  }
+  return found;
+}
+#endif
+
+static void sweep_pause(void) {
+  const struct timespec ts = { 0, PLUG_SWEEP_PAUSE_MS * 1000000L };
+  (void)nanosleep(&ts, NULL);
+}
+
 /* The helper's work, in a forked child that is already the plugin's user: every process of the uid, or (older_than_ms != 0) only those that started before that wall
- * clock time, so that a plugin of the same uid that came up meanwhile (the replacement of `karictl reload <zone>` runs beside the old one until it is up) is spared.
+ * clock time, so that a plugin of the same uid that came up meanwhile (the replacement of `karictl reload <zone>` runs beside the old one until it is up) is spared.  One
+ * pass cannot be enough: a descendant that forks while the pass runs leaves a child the pass did not see, and a tree of processes that keep forking refills the places
+ * of the processes that were killed (RLIMIT_NPROC leaves room as they die) faster than a pass can kill them.  So each pass first stops every process (a stopped process
+ * forks no more, and its place stays taken), then kills them, and it goes on until a pass finds nothing left.
  * 0: done (nothing left is also done), else the exit status of the helper */
 static int sweep_as_user(int64_t older_than_ms) {
-  if (older_than_ms == 0) {
-    /* kill(-1) reports ESRCH when nothing at all could be found, and EPERM when there are processes (those of other users) and none of them may be signalled
-     * by this user (killpg1() in the kernel keeps the last error unless one was signalled): either way no process of this user is left, the usual case */
-    return kill(-1, SIGKILL) == 0 || errno == ESRCH || errno == EPERM ? 0 : 4;
-  }
+  for (int pass = 0; pass < PLUG_SWEEP_PASSES; pass++) {
+    if (older_than_ms == 0) {
+      /* kill(-1) reports ESRCH when nothing at all could be found, and EPERM when there are processes (those of other users) and none of them may be signalled
+       * by this user (killpg1() in the kernel keeps the last error unless one was signalled): either way no process of this user is left, the usual case */
+      if (kill(-1, SIGSTOP) != 0) return errno == ESRCH || errno == EPERM ? 0 : 4;
+      if (kill(-1, SIGKILL) != 0 && errno != ESRCH && errno != EPERM) return 4;
 #ifdef __FreeBSD__
-  int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_UID, (int)geteuid() };
-  size_t len = 0;
-  if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0) return 5;
-  len += len / 4 + 64 * sizeof(struct kinfo_proc);        /* (processes come meanwhile) */
-  struct kinfo_proc *kp = malloc(len);
-  if (!kp) return 6;
-  if (sysctl(mib, 4, kp, &len, NULL, 0) != 0) {
-    free(kp);
-    return 5;
-  }
-  for (size_t i = 0; i < len / sizeof(*kp); i++) {
-    if (kp[i].ki_pid == getpid() || kp[i].ki_structsize != sizeof(*kp)) continue;
-    const int64_t st = (int64_t)kp[i].ki_start.tv_sec * 1000 + kp[i].ki_start.tv_usec / 1000;
-    /* (the start time of a process is the boot time and the uptime added: it can differ from CLOCK_REALTIME by a step of the clock since the boot, so the slack keeps the
-     * plugin that the cut belongs to out of reach) */
-    if (st + PLUG_SWEEP_SLACK_MS < older_than_ms) (void)kill(kp[i].ki_pid, SIGKILL);   /* (a process that is gone meanwhile: ESRCH, as good) */
-  }
-  free(kp);
-  return 0;
-#else
-  return 7;   /* no list of the processes of a user: the caller keeps the sweep owed */
+      /* kill(-1) goes on reporting success while a zombie of the uid is there, and the plugin that was just killed is one until the manager collects it (it is the manager's
+       * child, and this helper runs before that): the processes that are left to kill are counted in the process table, which leaves zombies out */
+      const int left = uid_procs(geteuid(), 0, 0, NULL, 0, NULL);
+      if (left < 0) return 5;
+      if (left == 0) return 0;
 #endif
+    } else {
+#ifdef __FreeBSD__
+      int n = uid_procs(geteuid(), older_than_ms, SIGSTOP, NULL, 0, NULL);
+      if (n < 0) return 5;
+      if (n == 0) return 0;
+      (void)uid_procs(geteuid(), older_than_ms, SIGKILL, NULL, 0, NULL);
+#else
+      return 7;   /* no list of the processes of a user: the caller keeps the sweep owed */
+#endif
+    }
+    sweep_pause();
+  }
+  return 8;   /* still processes after the last pass: not done (owed) */
 }
 
 /* Kill the processes of `uid` (see above).  true: the helper ran and reported success.  Never for root, never when the manager cannot become the user */
@@ -247,14 +322,40 @@ static bool plug_sweep_uid(uid_t uid, gid_t gid, int64_t older_than_ms) {
     sigset_t empty;
     sigemptyset(&empty);
     sigprocmask(SIG_SETMASK, &empty, NULL);
-    if (setgroups(0, NULL) != 0 || setgid(gid) != 0 || setuid(uid) != 0 || getuid() != uid || geteuid() != uid) _exit(3);
-    _exit(sweep_as_user(older_than_ms));
+    close_fds_above_stderr();   /* (the manager's sockets, the loader's, the log files: nothing of them goes to the plugin's user) */
+    int rc = 3;
+    if (setgroups(0, NULL) == 0 && setgid(gid) == 0 && setuid(uid) == 0 && getuid() == uid && geteuid() == uid) rc = sweep_as_user(older_than_ms);
+    backend_profile_flush();    /* (coverage builds only: _exit() would lose the counts of this child) */
+    _exit(rc);
   }
   int st = 0;
   pid_t w;
   while ((w = waitpid(h, &st, 0)) < 0 && errno == EINTR) {
   }
-  return w == h && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+  if (w == h && WIFEXITED(st) && WEXITSTATUS(st) == 0) return true;
+  /* (what the helper says: 3 could not become the user, 4 kill(-1) failed, 5 / 6 the process table could not be read, 7 none on this system, 8 processes were still there
+   * after PLUG_SWEEP_PASSES passes) */
+  syslog(LOG_ERR, "[Plugin] the sweep of uid %u failed: %s %d", (unsigned)uid, w != h ? "waitpid() returned" : WIFEXITED(st) ? "the helper exited with status" : "the helper was killed by signal",
+         w != h ? (int)w : WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st));
+  return false;
+}
+
+/* 0.8 A2: a plugin's uid sweep kills EVERY process of that uid on the host, so the uid must be one nothing else uses.  The pid of the first process of `uid` that is not
+ * ours (0: none; -1: the process table could not be read, or there is no list on this system: refused as well, fail closed).  The processes of a plugin that was just stopped
+ * and is not collected yet are skipped (they are listed in stopping[]); a zombie holds nothing. */
+static pid_t uid_foreign_proc(const plug_sup_t *s, uid_t uid) {
+#ifdef __FreeBSD__
+  pid_t skip[PLUG_SLOTS];
+  int n = 0;
+  for (int i = 0; i < s->nstopping && n < PLUG_SLOTS; i++) skip[n++] = s->stopping[i].pid;
+  pid_t first = 0;
+  if (uid_procs(uid, 0, 0, skip, n, &first) < 0) return -1;
+  return first;
+#else
+  (void)s;
+  (void)uid;
+  return -1;
+#endif
 }
 
 /* The start time of the oldest other running plugin of the same uid (a guarded one, or a free one of a mode that was changed by a reload: it runs beside the plugin that is
@@ -284,11 +385,12 @@ static void m_owe(plug_sup_t *s, uid_t uid, bool owe) {
   if (owe && s->nowed < (int)(sizeof(s->owed_uid) / sizeof(s->owed_uid[0]))) s->owed_uid[s->nowed++] = uid;
 }
 
-/* The plugin of sl has ended or been killed: its process group, then every process of its user (older than a running plugin of the same user, if there is one).  A
- * sweep that cannot be run is logged, and no plugin of that user is started until one has (m_try_start()) */
-static void m_clean_up(plug_sup_t *s, const plug_mslot_t *sl) {
+/* The plugin of sl has ended or been killed: its process group (pgroup: only while the plugin is not collected yet, so that its pid cannot name another process), then
+ * every process of its user (older than a running plugin of the same user, if there is one).  A sweep that cannot be run is logged, and no plugin of that user is
+ * started until one has (m_try_start()) */
+static void m_clean_up(plug_sup_t *s, const plug_mslot_t *sl, bool pgroup) {
   if (!sl->guarded || sl->uid == 0 || sl->uid == (uid_t)-1) return;
-  if (sl->pid > 0) (void)killpg(sl->pid, SIGKILL);   /* (the plugin made itself the leader of its group: setsid() in the child) */
+  if (pgroup && sl->pid > 0) (void)killpg(sl->pid, SIGKILL);   /* (the plugin made itself the leader of its group: setsid() in the child) */
   const int64_t cut = m_successor_cut(s, sl);
   if (plug_sweep_uid(sl->uid, sl->gid, cut)) {
     if (cut == 0) m_owe(s, sl->uid, false);
@@ -316,7 +418,7 @@ static void m_free_exec(plug_mslot_t *sl) {
 static void m_release(plug_sup_t *s, plug_mslot_t *sl) {
   if (sl->state == PLUG_MS_RUN) {
     m_stop_proc(s, sl->pid, sl->pd);
-    m_clean_up(s, sl);
+    m_clean_up(s, sl, true);                       /* (the process is killed, and collected later: its pid is still its own) */
   }
   m_free_exec(sl);
   memset(sl, 0, sizeof(*sl));
@@ -398,6 +500,21 @@ static bool plug_ident_lookup(const char *user, uid_t *uid, gid_t *gid, void *ar
   return lookup_user_ids(user, uid, gid);
 }
 
+static bool plug_group_lookup(const char *group, gid_t *gid, void *arg) {
+  (void)arg;
+  return lookup_group_id(group, gid);
+}
+
+/* Some other slot runs, or is about to restart, a plugin of `uid` (a guarded one, or a free one that a reload to guarded replaces): the processes of that user are the
+ * manager's own then */
+static bool m_uid_in_use(const plug_sup_t *s, const plug_mslot_t *self, uid_t uid) {
+  for (int i = 0; i < PLUG_SLOTS; i++) {
+    const plug_mslot_t *o = &s->s[i];
+    if (o != self && o->uid == uid && (o->state == PLUG_MS_RUN || o->state == PLUG_MS_WAIT)) return true;
+  }
+  return false;
+}
+
 static void m_start_request(plug_sup_t *s, const plug_msg_t *m) {
   plug_mslot_t *sl = &s->s[m->slot];
   /* a repeat (the Backend got no answer) is ignored; a refused START is evaluated again when the Backend asks again (its backoff, a reload) */
@@ -439,7 +556,14 @@ static void m_start_request(plug_sup_t *s, const plug_msg_t *m) {
     /* 0.8 A2: the rules of program-zone-mode guarded, the one verdict karidns gives at start and karicheck gives (program_zone_guard_check()); the user is looked up
      * again here, the manager's own reading of the configuration decides (never the Backend's) */
     char why[512];
-    if (program_zone_guard_check(s->cfg, z, geteuid() == 0, plug_ident_lookup, NULL, why, sizeof(why)) != PROGRAM_GUARD_OK) {
+    /* who the server and the loader are: what they were started with, not what this reading of the file says (user / group / loader-user / loader-group take a restart) */
+    program_guard_live_t cfg_live;
+    const program_guard_live_t *live = &s->live;
+    if (!s->live_set) {
+      program_guard_live_from_cfg(s->cfg, plug_ident_lookup, plug_group_lookup, NULL, &cfg_live);
+      live = &cfg_live;
+    }
+    if (program_zone_guard_check(s->cfg, z, geteuid() == 0, plug_ident_lookup, NULL, live, why, sizeof(why)) != PROGRAM_GUARD_OK) {
       m_refuse(s, m->slot, why);
       return;
     }
@@ -450,6 +574,21 @@ static void m_start_request(plug_sup_t *s, const plug_msg_t *m) {
     if (!lookup_user_ids(x->program_user, &uid, &gid)) {   /* (the check above looked it up: a change in between) */
       m_refuse(s, m->slot, "program-user not found");
       return;
+    }
+    /* the cleanup of a plugin kills every process of its user on the host: a user that anything else runs a process as (a login, a daemon, `nobody`) is refused, naming the
+     * process.  Not when a plugin of this user is ours already, or an earlier sweep of it is owed (what is there is the plugin's own) */
+    if (!m_uid_in_use(s, sl, uid) && !m_is_owed(s, uid)) {
+      const pid_t other = uid_foreign_proc(s, uid);
+      if (other != 0) {
+        char why2[300];
+        if (other > 0)
+          snprintf(why2, sizeof(why2), "program-user '%.64s' has other processes (pid %d): guarded kills every process of that user when a plugin stops, so it needs a dedicated user "
+                   "nothing else on this host uses", x->program_user, (int)other);
+        else
+          snprintf(why2, sizeof(why2), "program-user '%.64s': the processes of that user cannot be listed here, so that nothing else runs as it cannot be checked", x->program_user);
+        m_refuse(s, m->slot, why2);
+        return;
+      }
     }
   } else if (!x->program_user) {
     if (geteuid() == 0) {
@@ -585,12 +724,7 @@ bool plug_spawn_process(const plug_mslot_t *m, plug_proc_t *out, char *err, size
     sigprocmask(SIG_SETMASK, &empty, NULL);
     if (child_fd_to(in_pipe[0], STDIN_FILENO) != 0 || child_fd_to(out_pipe[1], STDOUT_FILENO) != 0) _exit(126);
     /* every other inherited descriptor (the manager's sockets, the loader's, the log files) is closed; stderr is inherited */
-#ifdef __FreeBSD__
-    closefrom(STDERR_FILENO + 1);
-#else
-    long maxfd = sysconf(_SC_OPEN_MAX);
-    for (int fd = STDERR_FILENO + 1; fd < (maxfd > 0 ? maxfd : 1024); fd++) close(fd);
-#endif
+    close_fds_above_stderr();
     /* never exec as root: no program-user while running as root is refused (the manager checked it before the fork; fail-closed here) */
     if (!m->user && geteuid() == 0) {
       (void)!write(STDERR_FILENO, msg_root, root_len);
@@ -626,7 +760,10 @@ bool plug_spawn_process(const plug_mslot_t *m, plug_proc_t *out, char *err, size
         { RLIMIT_CORE, 0 }, { RLIMIT_NOFILE, PLUG_RLIMIT_NOFILE }, { RLIMIT_NPROC, PLUG_RLIMIT_NPROC }, { RLIMIT_AS, PLUG_RLIMIT_AS },
       };
       for (size_t i = 0; i < sizeof(lim) / sizeof(lim[0]); i++) {
-        const struct rlimit rl = { lim[i].v, lim[i].v };
+        /* never above the hard limit of the system (it may be lower than ours: setrlimit() would refuse to raise it) */
+        struct rlimit rl = { lim[i].v, lim[i].v };
+        struct rlimit cur;
+        if (getrlimit(lim[i].res, &cur) == 0 && cur.rlim_max < rl.rlim_max) rl.rlim_cur = rl.rlim_max = cur.rlim_max;
         if (setrlimit(lim[i].res, &rl) != 0) {
           (void)!write(STDERR_FILENO, msg_hard[2], hard_len[2]);
           _exit(126);
@@ -719,7 +856,7 @@ static void m_ended(plug_sup_t *s, uint32_t slot, int st, int64_t now) {
            WIFEXITED(st) ? WEXITSTATUS(st) : -1);
   if (sl->pd >= 0) close(sl->pd);
   sl->pd = -1;
-  m_clean_up(s, sl);                               /* 0.8 A2: what the plugin left behind (sl->pid is still its pid: its process group) */
+  m_clean_up(s, sl, false);                        /* 0.8 A2: what the plugin left behind (its process group was killed before it was collected, plug_sup_tick()) */
   sl->pid = 0;
   plug_msg_t m;
   plug_msg_init(&m, PLUG_MSG_DOWN, slot, sl->gen, sl->seq);
@@ -797,8 +934,18 @@ void plug_sup_tick(plug_sup_t *s) {
     plug_mslot_t *sl = &s->s[i];
     if (sl->state != PLUG_MS_RUN || sl->pid <= 0) continue;
     int st = 0;
-    pid_t w = waitpid(sl->pid, &st, WNOHANG);
-    if (w == sl->pid || (w < 0 && errno == ECHILD)) m_ended(s, i, w == sl->pid ? st : 0, now);
+    /* 0.8 A2: the end is looked at without collecting the process (WNOWAIT): until it is collected its pid names it and its group, so the group is killed before and
+     * not after (a pid that is free again could be another process's group) */
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    if (waitid(P_PID, (id_t)sl->pid, &si, WEXITED | WNOHANG | WNOWAIT) == 0) {
+      if (si.si_pid != sl->pid) continue;                                      /* still running */
+      if (sl->guarded) (void)killpg(sl->pid, SIGKILL);
+      pid_t w = waitpid(sl->pid, &st, WNOHANG);
+      m_ended(s, i, w == sl->pid ? st : 0, now);
+    } else if (errno == ECHILD) {
+      m_ended(s, i, 0, now);
+    }
   }
   for (int i = 0; i < s->nstopping;) {
     int st;
@@ -941,6 +1088,9 @@ static void stats_reset(program_plugin_stats_t *st) {
 static bool stats_in_use(const program_plugin_stats_t *st) {
   for (int i = 0; i < PLUG_SLOTS; i++)
     if (s_bs[i].gen && s_bs[i].obj && s_bs[i].obj->stats == st) return true;
+  /* an object that is retired (its slot's obj is NULL) is still read by the pool threads until its epoch has passed: its counters are not free yet */
+  for (const retire_t *r = s_retire; r; r = r->next)
+    if (r->obj && r->obj->stats == st) return true;
   return false;
 }
 
@@ -1041,8 +1191,12 @@ size_t plug_format_status(char *buf, size_t cap, const char *only_view, const ch
                      (unsigned long long)atomic_load_explicit(&st->dropped_cap, memory_order_relaxed),
                      (unsigned long long)atomic_load_explicit(&st->timeouts, memory_order_relaxed),
                      (unsigned long long)atomic_load_explicit(&st->failures, memory_order_relaxed), open ? "open" : "closed");
-    if (w < 0 || (size_t)w >= cap - len) {        /* (a full buffer: the lines that fit, and a line cut short is taken out again) */
+    if (w < 0 || (size_t)w >= cap - len) {        /* (a full buffer: the lines that fit, and a line cut short is taken out again, then a line that says so) */
       buf[len] = '\0';
+      if (cap - len > sizeof(PLUG_STATUS_TRUNC_NOTE)) {
+        memcpy(buf + len, PLUG_STATUS_TRUNC_NOTE, sizeof(PLUG_STATUS_TRUNC_NOTE));
+        len += sizeof(PLUG_STATUS_TRUNC_NOTE) - 1;
+      }
       break;
     }
     len += (size_t)w;
@@ -1468,8 +1622,9 @@ static void plug_note_mode(const server_config_t *cfg) {
   if (noted == cfg->program_zone_mode) return;
   noted = cfg->program_zone_mode;
   if (cfg->program_zone_mode == PROGRAM_ZONE_FREE)
-    syslog(LOG_WARNING, "[Plugin] program-zone-mode free: %d plugin(s) run unconfined with the authority of user '%s' (they can signal the server and read what it reads); "
-           "no new-privileges flag, no resource limits, descendants are not killed, replies are not checked", count, cfg->user ? cfg->user : "the user karidns runs as");
+    syslog(LOG_WARNING, "[Plugin] program-zone-mode free: %d plugin(s) run unconfined with the authority of each plugin's program-user (default options { user }: %s; they can "
+           "signal the server and read what it reads); no new-privileges flag, no resource limits, descendants are not killed, replies are not checked", count,
+           cfg->user ? cfg->user : "the user karidns runs as");
   else
     syslog(LOG_INFO, "[Plugin] %d program zone(s) enabled (program-zone-mode guarded)", count);
 }

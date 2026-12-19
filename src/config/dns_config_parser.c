@@ -10741,23 +10741,36 @@ zone_config_t *zone_config_with_received_in_view(const char *domain, const char 
  * 0.8 A2: program-zone-mode guarded, the rules for the user of a plugin (see dns_config_parser.h)
  * ====================================================================================================================================== */
 
-static bool guard_same_user(const char *a, const char *b, program_ident_fn id, void *arg, uid_t uid, bool *same_uid, gid_t gid, bool *same_gid) {
-  /* the same name is the same user, whether or not the account can be looked up here (karicheck on another host) */
-  uid_t ou;
-  gid_t og;
-  *same_uid = *same_gid = false;
-  if (strcmp(a, b) == 0) {
-    *same_uid = true;
-    return true;
+/* The identity a process is dropped to: the uid of `user`, and the gid it keeps afterwards, `group` when that is configured, else the primary group of the user */
+static void guard_who_fill(program_guard_who_t *w, const char *user, const char *group, program_ident_fn id, program_group_fn grp, void *arg) {
+  memset(w, 0, sizeof(*w));
+  if (!user && !group) return;
+  w->present = true;
+  uid_t u;
+  gid_t g;
+  if (user && id(user, &u, &g, arg)) {
+    w->uid_known = w->gid_known = true;
+    w->uid = u;
+    w->gid = g;
   }
-  if (!id(b, &ou, &og, arg)) return false;
-  *same_uid = ou == uid;
-  *same_gid = og == gid;
-  return true;
+  if (group) {
+    w->gid_known = grp && grp(group, &g, arg);
+    if (w->gid_known) w->gid = g;
+  }
+}
+
+void program_guard_live_from_cfg(const server_config_t *cfg, program_ident_fn id, program_group_fn grp, void *arg, program_guard_live_t *live) {
+  memset(live, 0, sizeof(*live));
+  guard_who_fill(&live->server, cfg->user, cfg->group, id, grp, arg);
+  if (cfg->database.enabled) guard_who_fill(&live->loader, cfg->database.loader_user, cfg->database.loader_group, id, grp, arg);
+}
+
+static bool guard_who_same_uid(const program_guard_who_t *w, uid_t uid) {
+  return w->present && w->uid_known && w->uid == uid;
 }
 
 program_guard_t program_zone_guard_check(const server_config_t *cfg, const zone_config_t *z, bool server_is_root, program_ident_fn id, void *arg,
-                                         char *detail, size_t detail_len) {
+                                         const program_guard_live_t *live, char *detail, size_t detail_len) {
   if (detail && detail_len) detail[0] = '\0';
 #define GUARD_FAIL(v, ...) do { if (detail && detail_len) snprintf(detail, detail_len, __VA_ARGS__); return (v); } while (0)
   const zone_ext_t *x = zext(z);
@@ -10773,22 +10786,31 @@ program_guard_t program_zone_guard_check(const server_config_t *cfg, const zone_
   if (!id(x->program_user, &uid, &gid, arg)) GUARD_FAIL(PROGRAM_GUARD_UNKNOWN, "program-user '%.64s' not found", x->program_user);
   if (uid == 0 || gid == 0)
     GUARD_FAIL(PROGRAM_GUARD_ROOT, "program-user '%.64s' is uid 0 or in group 0; refusing to run the plugin as root or in the root group", x->program_user);
-  bool su, sg;
-  if (cfg->user && guard_same_user(x->program_user, cfg->user, id, arg, uid, &su, gid, &sg)) {
-    if (su) GUARD_FAIL(PROGRAM_GUARD_SAME_UID, "program-user '%.64s' is the user karidns runs as (options { user }): a plugin that can signal the server and read what it reads "
-                                              "is what guarded refuses", x->program_user);
-    if (sg) GUARD_FAIL(PROGRAM_GUARD_SAME_GID, "program-user '%.64s' has the primary group of options { user } '%.64s': a shared group gives the plugin access to the server's "
-                                              "group-readable files", x->program_user, cfg->user);
+  if (live) {
+    const program_guard_who_t *sv = &live->server, *ld = &live->loader;
+    if (guard_who_same_uid(sv, uid))
+      GUARD_FAIL(PROGRAM_GUARD_SAME_UID, "program-user '%.64s' is the user karidns runs as (options { user }): a plugin that can signal the server and read what it reads "
+                                         "is what guarded refuses", x->program_user);
+    if (sv->present && sv->gid_known && sv->gid == gid)
+      GUARD_FAIL(PROGRAM_GUARD_SAME_GID, "program-user '%.64s' has the group karidns runs as (options { group }, else the primary group of options { user }): a shared group "
+                                         "gives the plugin access to the server's group-readable files", x->program_user);
+    if (guard_who_same_uid(ld, uid))
+      GUARD_FAIL(PROGRAM_GUARD_SAME_UID, "program-user '%.64s' is the database loader's user (database { loader-user })", x->program_user);
+    if (ld->present && ld->gid_known && ld->gid == gid)
+      GUARD_FAIL(PROGRAM_GUARD_SAME_GID, "program-user '%.64s' has the group of the database loader (database { loader-group }, else the primary group of loader-user): a "
+                                         "shared group gives the plugin access to the loader's group-readable files", x->program_user);
   }
-  if (cfg->database.enabled && cfg->database.loader_user &&
-      guard_same_user(x->program_user, cfg->database.loader_user, id, arg, uid, &su, gid, &sg) && su)
-    GUARD_FAIL(PROGRAM_GUARD_SAME_UID, "program-user '%.64s' is the database loader's user (database { loader-user })", x->program_user);
   for (const view_config_t *v = cfg->views; v; v = v->next)
     for (const zone_config_t *w = v->zones; w; w = w->next) {
       if (w == z || !w->type || strcasecmp(w->type, "program") != 0) continue;
       const zone_ext_t *wx = zext(w);
       if (!wx->program_path || !wx->program_user) continue;
-      if (guard_same_user(x->program_user, wx->program_user, id, arg, uid, &su, gid, &sg) && su)
+      /* the same name is the same user, whether or not the account can be looked up here */
+      bool same = strcmp(x->program_user, wx->program_user) == 0;
+      uid_t ou;
+      gid_t og;
+      if (!same && id(wx->program_user, &ou, &og, arg)) same = ou == uid;
+      if (same)
         GUARD_FAIL(PROGRAM_GUARD_SAME_UID, "program-user '%.64s' is also the program-user of zone '%.128s': guarded runs one user per plugin (even for the same program "
                                           "in two views)", x->program_user, w->domain ? w->domain : "");
     }

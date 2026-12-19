@@ -10,6 +10,8 @@
  *           procctl(PROC_NO_NEW_PRIVS_STATUS) say in this process)
  *   fork    forks a child that forks again, setsid()s and sleeps (a daemon that nothing of the plugin's own names any more), writes the daemon's pid to
  *           EVDIR/daemon.<uid>.pid, and answers TXT "forked"
+ *   forkloop  like fork, but the daemon and every process it makes keep forking (each new one in its own session) until RLIMIT_NPROC stops them: the processes
+ *           a sweep of the user must catch although some of them fork while it runs (a pass that sees a process is followed by another one)
  *   hang    never answers (reads nothing more, sleeps)
  *   slow    answers TXT "slow" after DELAY_MS (default 300) milliseconds
  *   crash   exits at once
@@ -17,6 +19,8 @@
  *
  * Plain C, no library but libc; compiled by the test (a build without cc skips it).
  */
+#define FORKLOOP_SECONDS 20     /* the whole forkloop tree ends this long after it starts (CLOCK_MONOTONIC) */
+#define FORKLOOP_NPROC_MAX 32   /* forkloop runs only under this RLIMIT_NPROC */
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -129,6 +133,49 @@ int main(int argc, char **argv) {
                     fclose(f);
                 }
                 for (;;) sleep(1000);
+            }
+            if (p > 0) waitpid(p, NULL, 0);
+            answer_txt(q, ql, "forked");
+        } else if (strcmp(label, "forkloop") == 0) {
+            /* never a fork bomb: only as a user that is not root, with RLIMIT_NPROC at most FORKLOOP_NPROC_MAX (the limit the manager sets for a guarded plugin) */
+            struct rlimit np;
+            if (geteuid() == 0 || getuid() == 0 || getrlimit(RLIMIT_NPROC, &np) != 0 || np.rlim_cur == RLIM_INFINITY || np.rlim_cur > FORKLOOP_NPROC_MAX) {
+                answer_txt(q, ql, "refused");
+                continue;
+            }
+            pid_t p = fork();
+            if (p == 0) {
+                if (fork() != 0) _exit(0);
+                setsid();
+                /* a test tool must end by itself whatever happens to the limits: ONE absolute deadline (CLOCK_MONOTONIC, FORKLOOP_SECONDS from now) for the whole tree.  A
+                 * timer is not inherited: each process sets its own alarm to the time that is left, and a process that sees the deadline gone exits, so a tree that renewed
+                 * its timers would never end, the places of the processes that die being taken by new ones */
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                const time_t deadline = now.tv_sec + FORKLOOP_SECONDS;
+                alarm(FORKLOOP_SECONDS);
+                char path[512];
+                snprintf(path, sizeof(path), "%s/daemon.%d.pid", evdir, (int)getuid());
+                FILE *f = fopen(path, "w");
+                if (f) {
+                    fprintf(f, "%d\n", (int)getpid());
+                    fclose(f);
+                }
+                for (;;) {                              /* every process of the tree forks (fork() fails at the limit: tried again) */
+                    pid_t c = fork();
+                    if (c == 0) {
+                        setsid();
+                        clock_gettime(CLOCK_MONOTONIC, &now);
+                        const time_t left = deadline - now.tv_sec;
+                        if (left <= 0) _exit(0);
+                        alarm((unsigned)left);
+                        continue;
+                    }
+                    clock_gettime(CLOCK_MONOTONIC, &now);
+                    if (now.tv_sec >= deadline) _exit(0);        /* (the parents end at the deadline as well, whatever the alarm) */
+                    const struct timespec ts = { 0, 2000000L };
+                    nanosleep(&ts, NULL);
+                }
             }
             if (p > 0) waitpid(p, NULL, 0);
             answer_txt(q, ql, "forked");

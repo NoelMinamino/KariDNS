@@ -1269,19 +1269,37 @@ void *safe_calloc_or_die_test_wrapper(size_t nmemb, size_t size);
  * (validate_program_zone_users()), the manager at every START of a plugin (m_start_request()) and karicheck.  `id` resolves a user name to its uid and primary gid
  * (false: no such user); the callers bring their own lookup (the unit test a table), so the verdict is the same everywhere.  server_is_root: karidns is started by root
  * (the manager can switch the plugin to its user).  The verdict is the first rule broken; `detail` gets the wording (no zone name, no trailing newline).  A zone without a
- * program path runs no plugin: PROGRAM_GUARD_OK. */
+ * program path runs no plugin: PROGRAM_GUARD_OK.  `live`: who the server and the database loader are (program_guard_who_t; NULL: nobody to compare with, only the other zones). */
 typedef bool (*program_ident_fn)(const char *user, uid_t *uid, gid_t *gid, void *arg);
+typedef bool (*program_group_fn)(const char *group, gid_t *gid, void *arg);
+/* Who the server and the database loader run as, for the rules of the plugin's user.  The EFFECTIVE identity counts: the uid of options { user } (database { loader-user }) and
+ * the gid it keeps after the privilege drop, which is options { group } (database { loader-group }) when that is set, else the primary group of the user.  The manager brings the
+ * identities the running server resolved at its start (a reload that edited the restart-only user / group must not move them); karidns' start and karicheck resolve them from
+ * the configuration (program_guard_live_from_cfg()).  present = false: there is no such process (no database block); an identity that cannot be looked up (karicheck on
+ * another host) is not known and not compared. */
+typedef struct {
+  bool present;
+  bool uid_known, gid_known;
+  uid_t uid;
+  gid_t gid;
+} program_guard_who_t;
+typedef struct {
+  program_guard_who_t server;
+  program_guard_who_t loader;
+} program_guard_live_t;
+/* The identities of cfg's options { user / group } and database { loader-user / loader-group } (the loader only with the database block on), looked up with `id` and `grp` */
+void program_guard_live_from_cfg(const server_config_t *cfg, program_ident_fn id, program_group_fn grp, void *arg, program_guard_live_t *live);
 typedef enum {
   PROGRAM_GUARD_OK = 0,
   PROGRAM_GUARD_NOT_ROOT,       /* karidns is not started by root: no plugin can run as a user of its own */
   PROGRAM_GUARD_NO_USER,        /* program-user is not written (guarded does not take options { user } in its place) */
   PROGRAM_GUARD_UNKNOWN,        /* no such user */
   PROGRAM_GUARD_ROOT,           /* uid 0, or primary group 0 */
-  PROGRAM_GUARD_SAME_UID,       /* the uid of options { user }, of database { loader-user } or of another program zone (`other` is its zone, or "" for the first two) */
-  PROGRAM_GUARD_SAME_GID        /* the primary group of options { user } */
+  PROGRAM_GUARD_SAME_UID,       /* the uid of the server, of the database loader or of another program zone */
+  PROGRAM_GUARD_SAME_GID        /* the effective group of the server or of the database loader */
 } program_guard_t;
 program_guard_t program_zone_guard_check(const server_config_t *cfg, const zone_config_t *z, bool server_is_root, program_ident_fn id, void *arg,
-                                         char *detail, size_t detail_len);
+                                         const program_guard_live_t *live, char *detail, size_t detail_len);
 /* the one definition of the default: zone { program-max-waiting } or KARIDNS_PROGRAM_MAX_WAITING_DEFAULT */
 static inline uint32_t program_max_waiting_of(const zone_ext_t *x) {
   return x->program_max_waiting ? x->program_max_waiting : KARIDNS_PROGRAM_MAX_WAITING_DEFAULT;

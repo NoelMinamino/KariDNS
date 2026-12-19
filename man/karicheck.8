@@ -284,13 +284,20 @@ the same verdict as karidns' start and its manager is given (errors):
 when it does not, \fBconf.zone.program\-user\-unknown\fR: its uid cannot be
 checked), not be root by another name, not be the user of \fBoptions { user }\fR
 or of \fBdatabase { loader\-user }\fR or of another program zone (by name or by
-uid; \fBconf.zone.program\-user\-same\fR), and not have the primary group of
-\fBoptions { user }\fR (\fBconf.zone.program\-user\-gid\fR);
-\fBprogram\-max\-waiting\fR is 1 to 16. \fBkaricheck\fR run by a user that is
-not root adds a note that guarded mode needs karidns started by root
-(\fBconf.program\-zones.not\-root\fR). With \fBprogram\-zone\-mode free;\fR the
-0.7 rules apply: a \fBprogram\-user\fR that differs from \fBoptions { user }\fR
-is a warning (\fBconf.zone.program\-user\-differs\fR).
+uid; \fBconf.zone.program\-user\-same\fR), and not have the group the server
+(\fBoptions { group }\fR, else the primary group of \fBoptions { user }\fR) or
+the loader (\fBdatabase { loader\-group }\fR, else the primary group of
+\fBloader\-user\fR) keeps (\fBconf.zone.program\-user\-gid\fR); a
+\fBprogram\-user\fR that is a system account other programs run as
+(\fBnobody\fR, \fBwww\fR, \fBdaemon\fR, ...) gives a warning
+(\fBconf.zone.program\-user\-shared\fR): guarded kills every process of that
+user when the plugin stops, and karidns refuses to start the plugin while
+another process runs as it; \fBprogram\-max\-waiting\fR is 1 to
+16. \fBkaricheck\fR run by a user that is not root adds a note that guarded mode
+needs karidns started by root (\fBconf.program\-zones.not\-root\fR). With
+\fBprogram\-zone\-mode free;\fR the 0.7 rules apply: a \fBprogram\-user\fR that
+differs from \fBoptions { user }\fR is a warning
+(\fBconf.zone.program\-user\-differs\fR).
 .IP \(bu 2
 \fBalias\-resolver { ... };\fR (in \fBoptions\fR, in a zone, and in \fBoptions {
 database { } }\fR): at most 8 entries, each an IP address (a host name is an
@@ -1528,7 +1535,14 @@ another program zone
 \fBconf.zone.program\-user\-gid\fR
 \fISeverity:\fR error
 .br
-\fIMeaning:\fR program-user has the primary group of options user
+\fIMeaning:\fR program-user has the group of options (group, else the primary
+group of user) or of the database loader
+.TP 8
+\fBconf.zone.program\-user\-shared\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR program-user is a system account that other programs run as
+(guarded kills every process of that user)
 .TP 8
 \fBconf.zone.program\-user\-unknown\fR
 \fISeverity:\fR warning

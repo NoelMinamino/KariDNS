@@ -145,6 +145,8 @@ fx conf.zone.program-count conf "$T/prog.conf"
 cfix conf.zone.program-user-unset 'options { allow-program-zones yes; }; zone "p.test" { type program; program "/bin/sh"; };'
 cfix conf.zone.program-user-same 'options { user "nobody"; allow-program-zones yes; }; zone "p.test" { type program; program "/bin/sh"; program-user "nobody"; };'
 cfix conf.zone.program-user-unknown 'options { allow-program-zones yes; }; zone "p.test" { type program; program "/bin/sh"; program-user "no-such-user-karidns-test"; };'
+# a system account that other programs run as (the check is by name: the account need not exist on this host)
+cfix conf.zone.program-user-shared 'options { allow-program-zones yes; }; zone "p.test" { type program; program "/bin/sh"; program-user "www"; };'
 # the list of source addresses (karidns.conf.sample used to print it with its notify-source; the sample no longer sets one, review karidns.conf.sample [6])
 cfix conf.xfr-source.list 'options { notify-source 192.0.2.1; transfer-source 192.0.2.2; };'
 

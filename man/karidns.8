@@ -743,9 +743,10 @@ applied. A zone transfer that waits for its client is not such a reader (see
 KariDNS supports dynamic external program-backed zones (\fBtype program;\fR):
 the answers of a zone come from a plugin, a process of its own that the manager
 starts and that speaks the line protocol of KariDNS: Complete Guide to 'type
-program' Zones over its stdin and stdout. Plugins are confined by default
-(\fBprogram\-zone\-mode guarded;\fR); \fBprogram\-zone\-mode free;\fR keeps the
-unconfined 0.7 behaviour for testing and anomaly fuzzing.
+program' Zones over its stdin and stdout. Plugins are hardened and isolated by
+uid by default (\fBprogram\-zone\-mode guarded;\fR; no file system or network
+confinement); \fBprogram\-zone\-mode free;\fR keeps the unconfined 0.7 behaviour
+for testing and anomaly fuzzing.
 .PP
 .RS 2
 .nf
@@ -813,30 +814,38 @@ or the start-up asks it for a zone's plugin). At most 256 zones of type
 .IP \(bu 2
 \fBThe trust contract of \fBprogram\-zone\-mode guarded\fB (the default).\fR
 What is enforced, and tested (\fBtests/run_program_zone_guarded_test.sh\fR): a
-separate process of a user of its own, one uid per plugin (so that no plugin can
-signal or read another, or the server, through the uid; \fBkaricheck conf\fR,
-the start and the manager refuse a configuration that breaks it); a start by
-root only; its own session and process group (\fBsetsid(2)\fR); no new
-privileges (\fBPROC_NO_NEW_PRIVS_CTL\fR: a setuid program it runs gives nothing
-back; a build without it refuses to start plugins in guarded mode);
-\fBRLIMIT_NOFILE\fR 64, \fBRLIMIT_NPROC\fR 32 (the plugin's user only),
-\fBRLIMIT_CORE\fR 0 and \fBRLIMIT_AS\fR 2 GiB (no \fBRLIMIT_CPU\fR: it counts
-the CPU seconds of a long-lived process, \fBprogram\-timeout\fR bounds one
-answer); an empty environment (only \fBTZ\fR) and \fBclosefrom(3)\fR; its
-process group killed, and every other process of its user (a child that called
-\fBsetsid()\fR or forked twice included: the uid is the plugin's own, so this is
-the plugin and what it started), when the plugin stops, ends or is killed at
-\fBprogram\-max\-failures\fR or \fBkarictl reload <zone>\fR replaces it (the
-replacement that runs beside the old one is spared: only the processes that
-started more than 0.1 s before it are killed, the others when the replacement
+separate process of a dedicated user, one uid per plugin and no other process of
+the host under it (the manager refuses a user that has a process it did not
+start, naming the pid; \fBkaricheck conf\fR warns for the well-known system
+accounts) (so that no plugin can signal or read another, or the server, through
+the uid; \fBkaricheck conf\fR, the start and the manager refuse a configuration
+that breaks it); a start by root only; its own session and process group
+(\fBsetsid(2)\fR); no new privileges (\fBPROC_NO_NEW_PRIVS_CTL\fR: a setuid
+program it runs gives nothing back; a build without it refuses to start plugins
+in guarded mode); \fBRLIMIT_NOFILE\fR 64, \fBRLIMIT_NPROC\fR 32 (the plugin's
+user only), \fBRLIMIT_CORE\fR 0 and \fBRLIMIT_AS\fR 2 GiB (no \fBRLIMIT_CPU\fR:
+it counts the CPU seconds of a long-lived process, \fBprogram\-timeout\fR bounds
+one answer); an empty environment (only \fBTZ\fR) and \fBclosefrom(3)\fR; its
+process group killed, and every other process of its user \fBon the host\fR (a
+child that called \fBsetsid()\fR or forked twice included: the uid is the
+plugin's own, so this is the plugin and what it started; a process that forks
+while the sweep runs is caught by one of the up to 50 passes that follow), when
+the plugin stops, ends or is killed at \fBprogram\-max\-failures\fR or
+\fBkarictl reload <zone>\fR replaces it (the replacement that runs beside the
+old one is spared: only the processes that started more than 0.1 s before it are
+killed, the others when the replacement stops, so a descendant that calls
+\fBsetsid()\fR in that 0.1 s outlives the old plugin until the replacement
 stops); when that sweep cannot be run (no \fBfork(2)\fR), a plugin of that user
 is not started until one has; at most \fBprogram\-max\-waiting\fR queries hold
-or wait for one plugin (below); every reply is checked against its query (ID, QR
-bit, question section; a reply that does not answer is dropped, and five in a
-row are a failure). \fBNot enforced\fR: no filesystem or network confinement (a
-plugin can read every file and use every socket its user can, and it can use the
-CPU without limit); \fBjail(2)\fR is not used. Treat a plugin as code you trust
-to run, not as a sandbox.
+or wait for one plugin (below; the cap is per plugin, so the caps of several
+plugins can add up to more than the 16 pool threads, a cap of 16 gives no
+protection from that plugin, and a plugin being replaced can hold up to twice
+its cap for a short time); every reply is checked against its query (ID, QR bit,
+question section; a reply that does not answer is dropped, and five in a row are
+a failure). \fBNot enforced\fR: no filesystem or network confinement (a plugin
+can read every file and use every socket its user can, and it can use the CPU
+without limit); \fBjail(2)\fR is not used. Treat a plugin as code you trust to
+run, not as a sandbox.
 .IP \(bu 2
 \fBConcurrency cap (\fBprogram\-max\-waiting\fB, also in \fBfree\fB mode).\fR A
 plugin answers one query at a time. At most \fBprogram\-max\-waiting\fR (default

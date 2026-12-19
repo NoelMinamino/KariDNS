@@ -7829,6 +7829,11 @@ static bool core_ident_lookup(const char *user, uid_t *uid, gid_t *gid, void *ar
   return lookup_user_ids(user, uid, gid);
 }
 
+static bool core_group_lookup(const char *group, gid_t *gid, void *arg) {
+  (void)arg;
+  return lookup_group_id(group, gid);
+}
+
 /* 0.8 A2, program-zone-mode guarded (the default): every program zone must meet the rules of program_zone_guard_check() (the same verdict as the manager gives at every
  * START of a plugin and karicheck gives): a user of its own, karidns started as root.  The start is refused with the reason, naming program-zone-mode free; where that is
  * the way out.
@@ -7840,13 +7845,15 @@ STATIC_TEST bool validate_program_zone_users(server_config_t *cfg) {
   if (!cfg)
     return true;
   const bool guarded = cfg->program_zone_mode == PROGRAM_ZONE_GUARDED;
+  program_guard_live_t live;   /* who the server and the loader will run as (options { user / group }, database { loader-user / loader-group }) */
+  program_guard_live_from_cfg(cfg, core_ident_lookup, core_group_lookup, NULL, &live);
   for (view_config_t *v = cfg->views; v; v = v->next) {
     for (zone_config_t *z = v->zones; z; z = z->next) {
       if (guarded) {
         /* (without allow-program-zones no plugin is run: the Backend refuses the zones at its start, with its own message) */
         if (!cfg->allow_program_zones || !z->type || strcasecmp(z->type, "program") != 0) continue;
         char why[512];
-        if (program_zone_guard_check(cfg, z, geteuid() == 0, core_ident_lookup, NULL, why, sizeof(why)) != PROGRAM_GUARD_OK) {
+        if (program_zone_guard_check(cfg, z, geteuid() == 0, core_ident_lookup, NULL, &live, why, sizeof(why)) != PROGRAM_GUARD_OK) {
           syslog(LOG_ERR, "[Config] Refusing to start: zone '%s': %s", z->domain ? z->domain : "", why);
           return false;
         }
@@ -8768,6 +8775,9 @@ int main(int argc, char **argv) {
   // 0.6.2: the plugins of the program zones are started by the manager; the pair to the Backend exists before the Backend is forked
   // (always: a reload may add a program zone)
   plug_sup_init(&g_plug_sup, &g_config_db.config_a, g_config_path);
+  /* 0.8 A2: the identities the server and the loader were resolved to at this start; the manager checks every plugin's user against them, never against a later reading of
+   * the file (user / group / loader-user / loader-group take a restart) */
+  plug_sup_set_identities(&g_plug_sup, g_run_identity.has_user, g_run_identity.uid, g_run_identity.gid, dbsup.enabled, dbsup.id.uid, dbsup.id.gid);
   {
     char plug_err[256];
     if (!plug_sup_open_pair(&g_plug_sup, plug_err, sizeof(plug_err))) {

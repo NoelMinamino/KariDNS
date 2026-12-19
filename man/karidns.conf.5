@@ -904,14 +904,20 @@ BLOCKS).
 every plugin needs its own \fBprogram\-user\fR, which must not be root (uid 0 or
 group 0), the user of \fBoptions { user }\fR, the user of \fBdatabase {
 loader\-user }\fR, nor the \fBprogram\-user\fR of any other program zone (also
-not for the same program in two views), and its primary group must not be that
-of \fBoptions { user }\fR; karidns must be started by root; the manager starts
-the plugin in its own session with no new privileges (\fBprocctl(2)\fR
-\fBPROC_NO_NEW_PRIVS_CTL\fR) and with \fBRLIMIT_NOFILE\fR 64, \fBRLIMIT_NPROC\fR
-32, \fBRLIMIT_CORE\fR 0 and \fBRLIMIT_AS\fR 2 GiB, kills its process group and
-every other process of its user when it stops, ends or is killed, and every
-reply is checked against its query. \fBfree\fR: the 0.7 behaviour, for testing
-and anomaly fuzzing. See PROGRAM ZONE PLUGINS.
+not for the same program in two views), and its primary group must not be the
+group karidns keeps (\fBoptions { group }\fR, else the primary group of
+\fBoptions { user }\fR) nor that of the database loader (\fBdatabase {
+loader\-group }\fR, else the primary group of \fBloader\-user\fR); karidns must
+be started by root; the manager starts the plugin in its own session with no new
+privileges (\fBprocctl(2)\fR \fBPROC_NO_NEW_PRIVS_CTL\fR) and with
+\fBRLIMIT_NOFILE\fR 64, \fBRLIMIT_NPROC\fR 32, \fBRLIMIT_CORE\fR 0 and
+\fBRLIMIT_AS\fR 2 GiB, kills its process group and every other process of its
+user on the host when it stops, ends or is killed (so the user must be a
+dedicated one: create it with \fBpw useradd\fR, never \fBnobody\fR, \fBwww\fR or
+another account that runs other programs; the manager refuses to start a plugin
+for a user that has a process it did not start), and every reply is checked
+against its query. \fBfree\fR: the 0.7 behaviour, for testing and anomaly
+fuzzing. See PROGRAM ZONE PLUGINS.
 .TP 8
 \fBrouter\-threads <n>;\fR \fBworker\-threads <n>;\fR
 \fIDefault:\fR by the CPUs the server may run on

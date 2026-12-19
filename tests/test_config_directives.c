@@ -1052,8 +1052,19 @@ static void test_zone_types_and_files(void) {
 static const struct { const char *name; uid_t uid; gid_t gid; } g_guard_users[] = {
     { "run", 100, 100 }, { "loader", 101, 101 }, { "p1", 200, 200 }, { "p2", 201, 201 }, { "p1alias", 200, 250 },   /* same uid as p1 under another name */
     { "rungroup", 300, 100 },                                                                                           /* the primary group of "run" */
+    { "p3", 202, 500 }, { "p4", 203, 600 }, { "p5", 204, 101 },                                                         /* the group of options { group }; of loader-group; the primary group of "loader" */
     { "gid0", 301, 0 }, { "uid0", 0, 5 },
 };
+static const struct { const char *name; gid_t gid; } g_guard_groups[] = { { "svcgrp", 500 }, { "ldgrp", 600 } };
+static bool guard_group_lookup(const char *group, gid_t *gid, void *arg) {
+    (void)arg;
+    for (size_t i = 0; i < sizeof(g_guard_groups) / sizeof(g_guard_groups[0]); i++)
+        if (strcmp(group, g_guard_groups[i].name) == 0) {
+            *gid = g_guard_groups[i].gid;
+            return true;
+        }
+    return false;
+}
 static bool guard_lookup(const char *user, uid_t *uid, gid_t *gid, void *arg) {
     (*(int *)arg)++;
     for (size_t i = 0; i < sizeof(g_guard_users) / sizeof(g_guard_users[0]); i++)
@@ -1082,7 +1093,9 @@ static void test_program_zone_guard(void) {
         snprintf(txt, sizeof(txt), "%s%s zone \"a.test\" { type program; program \"/bin/true\"; %s };", base, (extra), (zonebody)); \
         if (parse_ok(txt, &cfg)) { \
             const zone_config_t *gz = first_zone(&cfg); \
-            program_guard_t gv = gz ? program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, why, sizeof(why)) : PROGRAM_GUARD_ROOT; \
+            program_guard_live_t live; \
+            program_guard_live_from_cfg(&cfg, guard_lookup, guard_group_lookup, &lookups, &live); \
+            program_guard_t gv = gz ? program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, &live, why, sizeof(why)) : PROGRAM_GUARD_ROOT; \
             CHECK(gv == (want)); \
             if (gv != (want)) printf("         (%s: verdict %d: %s)\n", (zonebody), (int)gv, why); \
             if ((wanttext)[0]) CHECK(strstr(why, (wanttext)) != NULL); \
@@ -1096,14 +1109,57 @@ static void test_program_zone_guard(void) {
     GUARD_CASE("", "program-user \"gid0\";", PROGRAM_GUARD_ROOT, "group 0");
     GUARD_CASE("", "program-user \"run\";", PROGRAM_GUARD_SAME_UID, "options { user }");
     GUARD_CASE("", "program-user \"rungroup\";", PROGRAM_GUARD_SAME_GID, "primary group");   /* another uid, the run user's primary group */
-    /* the database loader's user, only when the database block is on */
+    /* H-1: the group karidns keeps is options { group } when it is set, not the primary group of the user: a plugin in that group is refused, one in the primary group
+     * (the group the server no longer has) is not */
+    #define GUARD_CASE_GROUP(zonebody, want, wanttext) do { \
+        snprintf(txt, sizeof(txt), "options { user \"run\"; group \"svcgrp\"; allow-program-zones yes; }; zone \"a.test\" { type program; program \"/bin/true\"; %s };", (zonebody)); \
+        if (parse_ok(txt, &cfg)) { \
+            program_guard_live_t live; \
+            program_guard_live_from_cfg(&cfg, guard_lookup, guard_group_lookup, &lookups, &live); \
+            program_guard_t gv = program_zone_guard_check(&cfg, first_zone(&cfg), true, guard_lookup, &lookups, &live, why, sizeof(why)); \
+            CHECK(gv == (want)); \
+            if ((wanttext)[0]) CHECK(strstr(why, (wanttext)) != NULL); \
+            free_server_config_fields(&cfg); \
+        } } while (0)
+    GUARD_CASE_GROUP("program-user \"p3\";", PROGRAM_GUARD_SAME_GID, "options { group }");
+    GUARD_CASE_GROUP("program-user \"rungroup\";", PROGRAM_GUARD_OK, "");
+    GUARD_CASE_GROUP("program-user \"run\";", PROGRAM_GUARD_SAME_UID, "options { user }");
+    #undef GUARD_CASE_GROUP
+    /* a server user that cannot be looked up here (karicheck on another host) is present but not known, and not compared; without `live` there is nobody to compare with */
+    snprintf(txt, sizeof(txt), "options { user \"ghost\"; group \"nogrp\"; allow-program-zones yes; }; zone \"a.test\" { type program; program \"/bin/true\"; program-user \"p1\"; };");
+    if (parse_ok(txt, &cfg)) {
+        program_guard_live_t live;
+        program_guard_live_from_cfg(&cfg, guard_lookup, guard_group_lookup, &lookups, &live);
+        CHECK(live.server.present && !live.server.uid_known && !live.server.gid_known);
+        CHECK(program_zone_guard_check(&cfg, first_zone(&cfg), true, guard_lookup, &lookups, &live, why, sizeof(why)) == PROGRAM_GUARD_OK);
+        free_server_config_fields(&cfg);
+    }
+    snprintf(txt, sizeof(txt), "%s zone \"a.test\" { type program; program \"/bin/true\"; program-user \"run\"; };", base);
+    if (parse_ok(txt, &cfg)) {
+        CHECK(program_zone_guard_check(&cfg, first_zone(&cfg), true, guard_lookup, &lookups, NULL, why, sizeof(why)) == PROGRAM_GUARD_OK);   /* (live NULL: only the other program zones count) */
+        free_server_config_fields(&cfg);
+    }
+    /* the database loader: its user, its group (database { loader-group }) and the primary group of its user, only when the database block is on */
     snprintf(txt, sizeof(txt), "%s zone \"a.test\" { type program; program \"/bin/true\"; program-user \"loader\"; };", base);
     if (parse_ok(txt, &cfg)) {
         const zone_config_t *gz = first_zone(&cfg);
+        program_guard_live_t live;
         cfg.database.loader_user = strdup("loader");
-        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_OK);   /* (no database block: the loader runs nowhere) */
+        program_guard_live_from_cfg(&cfg, guard_lookup, guard_group_lookup, &lookups, &live);
+        CHECK(!live.loader.present);
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, &live, why, sizeof(why)) == PROGRAM_GUARD_OK);   /* (no database block: the loader runs nowhere) */
         cfg.database.enabled = true;
-        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_SAME_UID && strstr(why, "loader"));
+        program_guard_live_from_cfg(&cfg, guard_lookup, guard_group_lookup, &lookups, &live);
+        CHECK(live.loader.present && live.loader.uid == 101 && live.loader.gid == 101);
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, &live, why, sizeof(why)) == PROGRAM_GUARD_SAME_UID && strstr(why, "loader"));
+        guard_set_user(gz, "p5");   /* the primary group of loader-user */
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, &live, why, sizeof(why)) == PROGRAM_GUARD_SAME_GID && strstr(why, "database loader"));
+        cfg.database.loader_group = strdup("ldgrp");   /* H-1: with loader-group the loader keeps that group, not the primary group of its user */
+        program_guard_live_from_cfg(&cfg, guard_lookup, guard_group_lookup, &lookups, &live);
+        CHECK(live.loader.gid == 600);
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, &live, why, sizeof(why)) == PROGRAM_GUARD_OK);
+        guard_set_user(gz, "p4");
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, &live, why, sizeof(why)) == PROGRAM_GUARD_SAME_GID && strstr(why, "loader-group"));
         free_server_config_fields(&cfg);
     }
     /* one uid per plugin: by name, by uid under another name, and the same program in two views; a zone without a plugin to run is not counted */
@@ -1111,23 +1167,23 @@ static void test_program_zone_guard(void) {
              "zone \"b.test\" { type program; program \"/bin/true\"; program-user \"p1\"; };", base);
     if (parse_ok(txt, &cfg)) {
         const zone_config_t *gz = first_zone(&cfg);
-        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_SAME_UID && strstr(why, "b.test"));
-        CHECK(program_zone_guard_check(&cfg, gz->next, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_SAME_UID && strstr(why, "a.test"));
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, NULL, why, sizeof(why)) == PROGRAM_GUARD_SAME_UID && strstr(why, "b.test"));
+        CHECK(program_zone_guard_check(&cfg, gz->next, true, guard_lookup, &lookups, NULL, why, sizeof(why)) == PROGRAM_GUARD_SAME_UID && strstr(why, "a.test"));
         guard_set_user(gz->next, "p2");   /* another user */
-        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_OK);
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, NULL, why, sizeof(why)) == PROGRAM_GUARD_OK);
         guard_set_user(gz->next, "p1alias");
-        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_SAME_UID);   /* the uid, not the name */
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, NULL, why, sizeof(why)) == PROGRAM_GUARD_SAME_UID);   /* the uid, not the name */
         free(zone_ext_mut((zone_config_t *)gz->next)->program_path);
         zone_ext_mut((zone_config_t *)gz->next)->program_path = NULL;
-        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_OK);   /* b.test runs nothing */
-        CHECK(program_zone_guard_check(&cfg, gz->next, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_OK && why[0] == '\0');   /* and has no verdict of its own */
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, NULL, why, sizeof(why)) == PROGRAM_GUARD_OK);   /* b.test runs nothing */
+        CHECK(program_zone_guard_check(&cfg, gz->next, true, guard_lookup, &lookups, NULL, why, sizeof(why)) == PROGRAM_GUARD_OK && why[0] == '\0');   /* and has no verdict of its own */
         free_server_config_fields(&cfg);
     }
     /* views: the same program and user in two views is refused too */
     snprintf(txt, sizeof(txt), "%s view \"v1\" { match-clients { any; }; zone \"a.test\" { type program; program \"/bin/true\"; program-user \"p1\"; }; };"
              "view \"v2\" { match-clients { any; }; zone \"a.test\" { type program; program \"/bin/true\"; program-user \"p1\"; }; };", base);
     if (parse_ok(txt, &cfg)) {
-        CHECK(cfg.views && program_zone_guard_check(&cfg, cfg.views->zones, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_SAME_UID);
+        CHECK(cfg.views && program_zone_guard_check(&cfg, cfg.views->zones, true, guard_lookup, &lookups, NULL, why, sizeof(why)) == PROGRAM_GUARD_SAME_UID);
         free_server_config_fields(&cfg);
     }
     /* karidns not started by root: refused first, before anything about the user is looked at */
@@ -1135,10 +1191,10 @@ static void test_program_zone_guard(void) {
     if (parse_ok(txt, &cfg)) {
         const zone_config_t *gz = first_zone(&cfg);
         lookups = 0;
-        CHECK(program_zone_guard_check(&cfg, gz, false, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_NOT_ROOT && strstr(why, "program-zone-mode free;") && lookups == 0);
-        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, NULL, 0) == PROGRAM_GUARD_OK);   /* (no text asked for) */
+        CHECK(program_zone_guard_check(&cfg, gz, false, guard_lookup, &lookups, NULL, why, sizeof(why)) == PROGRAM_GUARD_NOT_ROOT && strstr(why, "program-zone-mode free;") && lookups == 0);
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, NULL, NULL, 0) == PROGRAM_GUARD_OK);   /* (no text asked for) */
         zone_ext_mut((zone_config_t *)gz)->program_path = NULL;
-        CHECK(program_zone_guard_check(&cfg, gz, false, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_OK);   /* no plugin to run: nothing to refuse */
+        CHECK(program_zone_guard_check(&cfg, gz, false, guard_lookup, &lookups, NULL, why, sizeof(why)) == PROGRAM_GUARD_OK);   /* no plugin to run: nothing to refuse */
         free_server_config_fields(&cfg);
     }
     #undef GUARD_CASE

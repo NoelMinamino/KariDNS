@@ -19,6 +19,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/param.h>   /* __FreeBSD_version */
+#include <grp.h>
+#include <pwd.h>
+#include <signal.h>
 
 #include "dns_wire.h"
 #include "dns_config_parser.h"
@@ -12439,7 +12442,8 @@ static void test_plugin_backend_table(void) {
         assert(plug_format_status(st, sizeof(st), NULL, NULL) > 0);
         assert(strstr(st, "zone=b.test. view=v mode=guarded state=up pid=") && strstr(st, "starts=2 last_exit=signal:9"));
         assert(plug_format_status(st, sizeof(st), "w", NULL) == 0 && plug_format_status(st, sizeof(st), NULL, "none.test.") == 0);
-        assert(plug_format_status(st, 40, NULL, NULL) == 0 && st[0] == '\0');       /* a buffer that holds no line: nothing, and no overrun */
+        assert(plug_format_status(st, 40, NULL, NULL) == strlen(PLUG_STATUS_TRUNC_NOTE) && strcmp(st, PLUG_STATUS_TRUNC_NOTE) == 0);   /* a buffer that holds no line: no plugin, no overrun, and a line that says plugins are missing (L-7) */
+        assert(plug_format_status(st, 20, NULL, NULL) == 0 && st[0] == '\0');       /* (not even that line fits) */
         assert(plug_format_status(st, 0, NULL, NULL) == 0);
         plug_stat_row_t rows[8];
         assert(plug_stats_rows(rows, 1) == 1);                                      /* (as many as asked for) */
@@ -12958,6 +12962,7 @@ static void test_plugin_manager_guarded(void) {
     server_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.allow_program_zones = true;                          /* (guarded: the zeroed mode) */
+    cfg.group = (char *)"wheel";                             /* (a group of options: the manager looks it up for who the server is when it was not told, plug_group_lookup()) */
     view_config_t view;
     memset(&view, 0, sizeof(view));
     view.name = "v";
@@ -12993,8 +12998,8 @@ static void test_plugin_manager_guarded(void) {
     assert(s.starts == 0);
 
     if (geteuid() != 0) {
-        /* 2. not started by root: refused with a user of its own */
-        tzx(&za)->program_user = (char *)"nobody";
+        /* 2. not started by root: refused with a user of its own (the account is not looked up before that: no host account is borrowed) */
+        tzx(&za)->program_user = (char *)"karidns-no-such-user";
         compute_program_zone_fingerprint(&za, true, fpa, sizeof(fpa));
         plug_msg_init(&m, PLUG_MSG_START, 4, 40, 0);
         strcpy(m.zone, "ga.test.");
@@ -13049,20 +13054,30 @@ static void test_plugin_manager_guarded(void) {
         }
         assert(s.nstopping == 0);
     } else {
-        struct passwd *pw = getpwnam("nobody");
-        bool busy = false;   /* (the sweep at STOP kills every process of the plugin's user: not an account another service uses) */
-        FILE *ps = popen("ps -U nobody -o pid= 2>/dev/null", "r");
-        if (ps) {
-            char l[64];
-            busy = fgets(l, sizeof(l), ps) != NULL;
-            pclose(ps);
+        /* users made for this test (pw useradd, removed again): the sweep at STOP kills every process of the plugin's user, so an account a service of this host uses is
+         * never borrowed, and the manager refuses (H-2) a user that anything else runs a process as */
+        char nm[3][48];
+        uid_t uu[3];
+        gid_t ug[3];
+        bool made = true;
+        for (int i = 0; i < 3; i++) {
+            char cmd[300];
+            snprintf(nm[i], sizeof(nm[i]), "kdt%d_%c", (int)getpid(), 'a' + i);
+            snprintf(cmd, sizeof(cmd), "pw useradd -n %s -s /usr/sbin/nologin -d /nonexistent -c 'karidns unit test' >/dev/null 2>&1", nm[i]);
+            struct passwd *pw = system(cmd) == 0 ? getpwnam(nm[i]) : NULL;
+            if (!pw || pw->pw_uid == 0 || pw->pw_gid == 0) {
+                made = false;
+                break;
+            }
+            uu[i] = pw->pw_uid;
+            ug[i] = pw->pw_gid;
         }
-        if (!pw || pw->pw_uid == 0 || busy) {
-            printf("  (SKIP the root part: no user nobody, or it runs a process)\n");
+        if (!made) {
+            printf("  (SKIP the root part: pw useradd made no users)\n");
         } else {
             /* 2. two plugins, one user: the first is started, the second refused (the uid is the plugin's own) */
-            tzx(&za)->program_user = (char *)"nobody";
-            tzx(&zb)->program_user = (char *)"nobody";
+            tzx(&za)->program_user = nm[0];
+            tzx(&zb)->program_user = nm[0];
             compute_program_zone_fingerprint(&za, true, fpa, sizeof(fpa));
             compute_program_zone_fingerprint(&zb, true, fpb, sizeof(fpb));
             plug_msg_init(&m, PLUG_MSG_START, 4, 40, 0);
@@ -13079,10 +13094,20 @@ static void test_plugin_manager_guarded(void) {
             strcpy(m.view, "v");
             strcpy(m.fingerprint, fpa);
             plug_sup_handle(&s, &m);
-            assert(s.s[5].state == PLUG_MS_WAIT && s.s[5].guarded && s.s[5].uid == pw->pw_uid);
+            assert(s.s[5].state == PLUG_MS_WAIT && s.s[5].guarded && s.s[5].uid == uu[0]);
             plug_sup_tick(&s);
             assert(s.s[5].state == PLUG_MS_RUN && ps_recv(bk, &r, &nfds, 1000) && r.type == PLUG_MSG_UP);
             const pid_t pid = s.s[5].pid;
+            /* a second START of the same zone for the user the plugin runs as (a replacement: the reload of a changed zone) is not refused for that user's process, the
+             * plugin's own: H-2 looks for a process the manager does not know */
+            plug_msg_init(&m, PLUG_MSG_START, 8, 80, 0);
+            strcpy(m.zone, "ga.test.");
+            strcpy(m.view, "v");
+            strcpy(m.fingerprint, fpa);
+            plug_sup_handle(&s, &m);
+            assert(s.s[8].state == PLUG_MS_WAIT);
+            plug_msg_init(&m, PLUG_MSG_STOP, 8, 80, 0);
+            plug_sup_handle(&s, &m);
             /* STOP: the process and its group are gone (the process group is its own: setsid() in the child) */
             plug_msg_init(&m, PLUG_MSG_STOP, 5, 50, 0);
             plug_sup_handle(&s, &m);
@@ -13092,7 +13117,93 @@ static void test_plugin_manager_guarded(void) {
             }
             assert(s.nstopping == 0 && kill(pid, 0) != 0);
             assert(s.nowed == 0);
+
+            /* H-2: a process of the user that the manager did not start (a login, a daemon) refuses the START, and the refusal names no plugin of ours: a sweep would kill it */
+            pid_t other = fork();
+            assert(other >= 0);
+            if (other == 0) {
+                if (setgroups(0, NULL) != 0 || setgid(ug[1]) != 0 || setuid(uu[1]) != 0) _exit(1);
+                for (;;) pause();
+            }
+            tzx(&zb)->program_user = nm[1];
+            compute_program_zone_fingerprint(&zb, true, fpb, sizeof(fpb));
+            bool seen = false;
+            for (int i = 0; i < 100 && !seen; i++) {                 /* (the child has made itself that user: wait for it) */
+                char cmd[100];
+                snprintf(cmd, sizeof(cmd), "ps -U %u -o pid= | grep -q %d", (unsigned)uu[1], (int)other);
+                seen = system(cmd) == 0;
+                if (!seen) usleep(20000);
+            }
+            assert(seen);
+            plug_msg_init(&m, PLUG_MSG_START, 9, 90, 0);
+            strcpy(m.zone, "gb.test.");
+            strcpy(m.view, "v");
+            strcpy(m.fingerprint, fpb);
+            plug_sup_handle(&s, &m);
+            assert(s.s[9].state == PLUG_MS_REFUSED);
+            assert(ps_recv(bk, &r, &nfds, 1000) && r.type == PLUG_MSG_DOWN && r.slot == 9 && (r.flags & PLUG_DOWN_REFUSED));
+            assert(kill(other, 0) == 0);                             /* (and nothing killed it) */
+            kill(other, SIGKILL);
+            (void)waitpid(other, NULL, 0);
+            plug_msg_init(&m, PLUG_MSG_START, 9, 91, 0);             /* the process is gone: the same START is accepted */
+            strcpy(m.zone, "gb.test.");
+            strcpy(m.view, "v");
+            strcpy(m.fingerprint, fpb);
+            plug_sup_handle(&s, &m);
+            assert(s.s[9].state == PLUG_MS_WAIT && s.s[9].uid == uu[1]);
+            plug_msg_init(&m, PLUG_MSG_STOP, 9, 91, 0);
+            plug_sup_handle(&s, &m);
+            tzx(&zb)->program_user = NULL;
+
+            /* M-1: who the server and the loader are is what they were STARTED with (plug_sup_set_identities()), not what this reading of the configuration says (options { user }
+             * and group are restart-only: a reload that edited them must not move the check).  The configuration says options { user } is somebody else */
+            cfg.user = (char *)"edited-after-start";
+            plug_sup_set_identities(&s, true, uu[0], ug[2], false, (uid_t)-1, (gid_t)-1);
+            tzx(&za)->program_user = nm[0];
+            compute_program_zone_fingerprint(&za, true, fpa, sizeof(fpa));
+            plug_msg_init(&m, PLUG_MSG_START, 10, 100, 0);
+            strcpy(m.zone, "ga.test.");
+            strcpy(m.view, "v");
+            strcpy(m.fingerprint, fpa);
+            plug_sup_handle(&s, &m);
+            assert(s.s[10].state == PLUG_MS_REFUSED);                /* the uid the server runs as */
+            assert(ps_recv(bk, &r, &nfds, 1000) && r.type == PLUG_MSG_DOWN && r.slot == 10 && (r.flags & PLUG_DOWN_REFUSED));
+            tzx(&zb)->program_user = nm[2];                          /* the group the server runs as (its effective group, not the primary group of anyone's user) */
+            compute_program_zone_fingerprint(&zb, true, fpb, sizeof(fpb));
+            plug_msg_init(&m, PLUG_MSG_START, 11, 110, 0);
+            strcpy(m.zone, "gb.test.");
+            strcpy(m.view, "v");
+            strcpy(m.fingerprint, fpb);
+            plug_sup_handle(&s, &m);
+            assert(s.s[11].state == PLUG_MS_REFUSED);
+            assert(ps_recv(bk, &r, &nfds, 1000) && r.type == PLUG_MSG_DOWN && r.slot == 11 && (r.flags & PLUG_DOWN_REFUSED));
+            plug_sup_set_identities(&s, true, 31337, 31337, true, uu[1], ug[1]);   /* a loader that runs as nm[1]: the user of the zone */
+            tzx(&zb)->program_user = nm[1];
+            compute_program_zone_fingerprint(&zb, true, fpb, sizeof(fpb));
+            plug_msg_init(&m, PLUG_MSG_START, 12, 120, 0);
+            strcpy(m.zone, "gb.test.");
+            strcpy(m.view, "v");
+            strcpy(m.fingerprint, fpb);
+            plug_sup_handle(&s, &m);
+            assert(s.s[12].state == PLUG_MS_REFUSED);
+            assert(ps_recv(bk, &r, &nfds, 1000) && r.type == PLUG_MSG_DOWN && r.slot == 12 && (r.flags & PLUG_DOWN_REFUSED));
+            plug_sup_set_identities(&s, true, 31337, 31337, false, (uid_t)-1, (gid_t)-1);   /* nobody of those: accepted */
+            plug_msg_init(&m, PLUG_MSG_START, 12, 121, 0);
+            strcpy(m.zone, "gb.test.");
+            strcpy(m.view, "v");
+            strcpy(m.fingerprint, fpb);
+            plug_sup_handle(&s, &m);
+            assert(s.s[12].state == PLUG_MS_WAIT);
+            plug_msg_init(&m, PLUG_MSG_STOP, 12, 121, 0);
+            plug_sup_handle(&s, &m);
+            cfg.user = NULL;
             tzx(&za)->program_user = NULL;
+            tzx(&zb)->program_user = NULL;
+            for (int i = 0; i < 3; i++) {
+                char cmd[200];
+                snprintf(cmd, sizeof(cmd), "pw userdel -n %s >/dev/null 2>&1; pw groupdel -n %s >/dev/null 2>&1", nm[i], nm[i]);
+                (void)!system(cmd);
+            }
         }
     }
     plug_sup_stop_all(&s);
