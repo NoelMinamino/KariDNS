@@ -882,6 +882,45 @@ int main(void) {
         RAW_ANSWER(rh, rid);
         CHECK(rid == 0x6103 && rh.sock_fd_idx == 2);
 
+        /* Hot path (C2-a): a socket of one address is read with recvfrom() (the wildcard read, recvmmsg() with a cmsg, is run on the same socket for the
+         * other half).  A datagram of 0 bytes takes a slot and is counted (short); it never ends the read, and UDP_BATCH_SIZE of them in a row are not
+         * 'the queue is empty' (the event is EV_CLEAR: nothing raises it again for the queries behind them).  So 2 batches and more of them, then a
+         * query, are read by ONE call, which answers it, and the socket is empty after; a cut datagram (BUFFER_SIZE + 1) is counted (trunc) and the
+         * query behind it answered; a datagram of exactly BUFFER_SIZE is not cut */
+        for (int wild = 0; wild < 2; wild++) {
+            g_be_udp_wild[2] = wild != 0;
+            const uint64_t s1 = ipcd_total(IPCD_WURX_SHORT), t1 = ipcd_total(IPCD_WURX_TRUNC);
+            uint8_t sink[16];
+            for (int i = 0; i < 2 * UDP_BATCH_SIZE + 4; i++) CHECK(sendto(uc, "", 0, 0, (struct sockaddr *)&ua, sizeof(ua)) == 0);
+            UDP_IN(0x6110 + wild);
+            CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 1);
+            RAW_ANSWER(rh, rid);
+            CHECK(rid == 0x6110 + wild && rh.sock_fd_idx == 2 && rh.client_addr.sin.sin_port == ucl.sin_port);
+            CHECK(ipcd_total(IPCD_WURX_SHORT) == s1 + 2 * UDP_BATCH_SIZE + 4);
+            CHECK(recv(us, sink, sizeof(sink), MSG_DONTWAIT) < 0 && errno == EAGAIN);       /* (read to the end) */
+            CHECK(!read_answer_ms(sk[1], 0).got);
+            /* exactly UDP_BATCH_SIZE short datagrams, nothing behind: 15 zero-byte + 1 one-byte via udp_send_queued() so lo0 netisr has
+             * delivered all 16 to `us` before the single worker_udp_rx() call (0-byte datagrams leave FIONREAD at 0) */
+            for (int i = 0; i < UDP_BATCH_SIZE - 1; i++) CHECK(sendto(uc, "", 0, 0, (struct sockaddr *)&ua, sizeof(ua)) == 0);
+            CHECK(udp_send_queued(uc, &ua, us, "x", 1));
+            CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 0 && ipcd_total(IPCD_WURX_SHORT) == s1 + 3 * UDP_BATCH_SIZE + 4);
+            CHECK(recv(us, sink, sizeof(sink), MSG_DONTWAIT) < 0 && errno == EAGAIN);
+            /* a datagram of exactly BUFFER_SIZE is not cut (kills r >= BUFFER_SIZE mutant); one byte over is counted (trunc), then a query */
+            static uint8_t over[4097];
+            memset(over, 0, sizeof(over));
+            CHECK(udp_send_queued(uc, &ua, us, over, BUFFER_SIZE));
+            CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 1 && ipcd_total(IPCD_WURX_TRUNC) == t1);
+            CHECK(recv(us, sink, sizeof(sink), MSG_DONTWAIT) < 0 && errno == EAGAIN);
+            (void)read_answer_ms(sk[1], 50);
+            CHECK(udp_send_queued(uc, &ua, us, over, sizeof(over)));
+            UDP_IN(0x6120 + wild);
+            CHECK(worker_udp_rx(&w, us, 2, sk[0]) == 1);
+            RAW_ANSWER(rh, rid);
+            CHECK(rid == 0x6120 + wild && ipcd_total(IPCD_WURX_TRUNC) == t1 + 1);
+            CHECK(recv(us, sink, sizeof(sink), MSG_DONTWAIT) < 0 && errno == EAGAIN);
+        }
+        g_be_udp_wild[2] = false;
+
         /* -- 0.7 work stealing: the socket `us` is worker 1's now; worker 0 (this pass, with the park table) is the
          *    thief.  A stolen batch is run as worker 0's own: its frames go on worker 0's pair (sk) with the listen address's index 2, so the router
          *    sends them on worker 0's socket of the same address (same address and port); stolen / lent count it; what is left stays for the owner */

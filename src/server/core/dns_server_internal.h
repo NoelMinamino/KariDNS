@@ -142,8 +142,7 @@ typedef struct {
   struct mmsghdr ipc_tx_msgs[UDP_BATCH_SIZE];
   struct iovec   ipc_tx_iov[UDP_BATCH_SIZE];
 
-  struct mmsghdr ipc_rx_msgs[UDP_BATCH_SIZE];
-  struct iovec   ipc_rx_iov[UDP_BATCH_SIZE];
+  size_t         ipc_rx_len[UDP_BATCH_SIZE];   /* (the bytes of each datagram that recv() read into ipc_rx_buffers[k]) */
   alignas(8) uint8_t ipc_rx_buffers[UDP_BATCH_SIZE][UDP_IPC_BUFFER_SIZE];
 
   struct mmsghdr cli_tx_msgs[UDP_BATCH_SIZE];

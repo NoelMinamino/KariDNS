@@ -3152,6 +3152,89 @@ static void test_sendmmsg_skip_failed(void) {
     printf("  -> sendmmsg_skip_failed passed.\n");
 }
 
+/* Hot path (C2-a): a message with no cmsg and one iovec goes out with sendto() (no msghdr / iovec copy-in in the kernel), one with a cmsg through
+ * sendmmsg(), the errors count as they did, and a replaced g_sendmmsg_fn (the unit tests' refusing socket) takes every message */
+static int be_wait_readable(int fd, int ms);
+static int sr_mock_calls, sr_mock_msgs;
+static ssize_t sr_mock_sendmmsg(int fd, struct mmsghdr *m, size_t n, int flags) {
+    (void)fd; (void)m; (void)flags;
+    sr_mock_calls++;
+    sr_mock_msgs += (int)n;
+    return (ssize_t)n;
+}
+static void test_sendmmsg_run_sendto(void) {
+    printf("[TEST] Server Core: sendmmsg_run sends a plain message with sendto() and keeps the error semantics and the g_sendmmsg_fn hook...\n");
+    int rx = socket(AF_INET, SOCK_DGRAM, 0), tx = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(rx >= 0 && tx >= 0);
+    struct sockaddr_in ra, any;
+    memset(&ra, 0, sizeof(ra));
+    ra.sin_family = AF_INET;
+    ra.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(rx, (struct sockaddr *)&ra, sizeof(ra)) != 0) {
+        fprintf(stderr, "test_sendmmsg_run_sendto needs a UDP loopback on 127.0.0.1 (bind: %s)\n", strerror(errno));
+        assert(0);
+    }
+    socklen_t ral = sizeof(ra);
+    assert(getsockname(rx, (struct sockaddr *)&ra, &ral) == 0);
+    memset(&any, 0, sizeof(any));
+    any.sin_family = AF_INET;
+    any.sin_addr.s_addr = htonl(INADDR_ANY);
+    assert(bind(tx, (struct sockaddr *)&any, sizeof(any)) == 0);
+    static uint8_t too_big[70000];                        /* (more than a UDP datagram holds: EMSGSIZE, a failure of its own) */
+    struct iovec iov[3];
+    struct mmsghdr m[3];
+    memset(m, 0, sizeof(m));
+    iov[0].iov_base = (void *)"plain-1"; iov[0].iov_len = 7;
+    iov[1].iov_base = too_big;          iov[1].iov_len = sizeof(too_big);
+    iov[2].iov_base = (void *)"plain-3"; iov[2].iov_len = 7;
+    for (int i = 0; i < 3; i++) {
+        m[i].msg_hdr.msg_iov = &iov[i];
+        m[i].msg_hdr.msg_iovlen = 1;
+        m[i].msg_hdr.msg_name = &ra;
+        m[i].msg_hdr.msg_namelen = sizeof(ra);
+    }
+    const uint64_t err0 = ipcd_total(IPCD_RCLI_ERR);
+    assert(sendmmsg_skip_failed(tx, m, 3, "test", false, IPCD_RCLI_FULL) == 1);      /* the failed one is skipped, the others go */
+    assert(ipcd_total(IPCD_RCLI_ERR) == err0 + 1);
+    char buf[32];
+    ssize_t n;
+    assert(be_wait_readable(rx, 5000) == 1 && (n = recv(rx, buf, sizeof(buf), MSG_DONTWAIT)) == 7 && memcmp(buf, "plain-1", 7) == 0);
+    assert(be_wait_readable(rx, 5000) == 1 && (n = recv(rx, buf, sizeof(buf), MSG_DONTWAIT)) == 7 && memcmp(buf, "plain-3", 7) == 0);
+    assert(recv(rx, buf, sizeof(buf), MSG_DONTWAIT) < 0);
+#ifdef IP_SENDSRCADDR
+    /* a message with a cmsg between two plain ones: all three arrive, in order (the source address of the middle one is the one the cmsg names) */
+    static router_cmsg_buf_t cb;
+    memset(&cb, 0, sizeof(cb));
+    struct cmsghdr *cm = (struct cmsghdr *)cb.buf;
+    cm->cmsg_level = IPPROTO_IP;
+    cm->cmsg_type = IP_SENDSRCADDR;
+    cm->cmsg_len = CMSG_LEN(sizeof(struct in_addr));
+    struct in_addr lo = { htonl(INADDR_LOOPBACK) };
+    memcpy(CMSG_DATA(cm), &lo, sizeof(lo));
+    m[1].msg_hdr.msg_control = cb.buf;
+    m[1].msg_hdr.msg_controllen = CMSG_SPACE(sizeof(struct in_addr));
+    iov[1].iov_base = (void *)"cmsg-2";
+    iov[1].iov_len = 6;
+    assert(sendmmsg_skip_failed(tx, m, 3, "test", false, IPCD_RCLI_FULL) == 0);
+    static const char *const want[3] = { "plain-1", "cmsg-2", "plain-3" };
+    for (int i = 0; i < 3; i++)
+        assert(be_wait_readable(rx, 5000) == 1 && (n = recv(rx, buf, sizeof(buf), MSG_DONTWAIT)) == (ssize_t)strlen(want[i]) && memcmp(buf, want[i], (size_t)n) == 0);
+    m[1].msg_hdr.msg_control = NULL;
+    m[1].msg_hdr.msg_controllen = 0;
+#endif
+    /* a replaced send (the tests' refusing socket) takes every message, plain or not: nothing reaches the socket */
+    ssize_t (*saved)(int, struct mmsghdr *, size_t, int) = g_sendmmsg_fn;
+    g_sendmmsg_fn = sr_mock_sendmmsg;
+    sr_mock_calls = sr_mock_msgs = 0;
+    assert(sendmmsg_skip_failed(tx, m, 3, "test", false, IPCD_RCLI_FULL) == 0);
+    g_sendmmsg_fn = saved;
+    assert(sr_mock_calls == 1 && sr_mock_msgs == 3);
+    assert(recv(rx, buf, sizeof(buf), MSG_DONTWAIT) < 0);
+    close(rx);
+    close(tx);
+    printf("  -> sendmmsg_run sendto path passed.\n");
+}
+
 /* B3 phase 3: one frame (dns_ipc_frame.h) at off of buf: a udp_ipc_t for socket idx with pl octets of payload (the octets are the low byte of
  * idx + their index).  Returns the frame's length (header + payload, unpadded). */
 static size_t ipcf_put(uint8_t *buf, size_t off, int32_t idx, uint16_t pl) {
@@ -3796,23 +3879,25 @@ static void test_reply_depth(void) {
     assert(reply_seq_later(0xFFFFFFu, 1) && !reply_seq_later(1, 0xFFFFFFu) && reply_seq_later(0, 0x7FFFFFu) && !reply_seq_later(0, 0x800000u));
 
     /* the router's publication (router 2, worker 5): never back; 0, a number of more than 24 bits and entries out of range ignored; a later time (a
-     * new life of the sender, numbering from 1) replaces; across the wrap a later number replaces */
-    reply_seq_publish(2, 5, 100, 5000);
-    assert(reply_seq_seen(2, 5) == ((uint64_t)5000 << 32 | 100));
-    reply_seq_publish(2, 5, 90, 5000);
-    reply_seq_publish(2, 5, 0, 6000);
-    reply_seq_publish(2, 5, 0x1000064u, 6000);
-    reply_seq_publish(-1, 5, 200, 6000); reply_seq_publish(KARIDNS_ROUTER_THREADS_MAX, 5, 200, 6000); reply_seq_publish(2, KARIDNS_WORKER_THREADS_MAX, 200, 6000);
-    assert(reply_seq_seen(2, 5) == ((uint64_t)5000 << 32 | 100));
-    reply_seq_publish(2, 5, 3, 6000);
-    assert((reply_seq_seen(2, 5) & 0xFFFFFFu) == 3);
-    reply_seq_publish(2, 5, 2, 6000);
-    assert((reply_seq_seen(2, 5) & 0xFFFFFFu) == 3);
-    reply_seq_publish(2, 5, 0xFFFFFEu, 7000);
-    reply_seq_publish(2, 5, 2, 7000);
-    assert(reply_seq_seen(2, 5) == ((uint64_t)7000 << 32 | 2));
-    /* an entry more than 10 s ahead of the router's clock (idle 24.8 days: it looks later than every new time) takes any number */
+     * new life of the sender, numbering from 1) replaces; across the wrap a later number replaces.  Stamps relative to admit_now_ms() so hosts
+     * whose monotonic uptime exceeds 2^31 ms (~24.85 days) do not see small constants as >10 s ahead of the router's clock. */
     const uint32_t now0 = admit_now_ms();
+    const uint32_t t0 = now0 - 2000u, t1 = now0 - 1000u, t2 = now0;
+    reply_seq_publish(2, 5, 100, t0);
+    assert(reply_seq_seen(2, 5) == ((uint64_t)t0 << 32 | 100));
+    reply_seq_publish(2, 5, 90, t0);
+    reply_seq_publish(2, 5, 0, t1);
+    reply_seq_publish(2, 5, 0x1000064u, t1);
+    reply_seq_publish(-1, 5, 200, t1); reply_seq_publish(KARIDNS_ROUTER_THREADS_MAX, 5, 200, t1); reply_seq_publish(2, KARIDNS_WORKER_THREADS_MAX, 200, t1);
+    assert(reply_seq_seen(2, 5) == ((uint64_t)t0 << 32 | 100));
+    reply_seq_publish(2, 5, 3, t1);
+    assert((reply_seq_seen(2, 5) & 0xFFFFFFu) == 3);
+    reply_seq_publish(2, 5, 2, t1);
+    assert((reply_seq_seen(2, 5) & 0xFFFFFFu) == 3);
+    reply_seq_publish(2, 5, 0xFFFFFEu, t2);
+    reply_seq_publish(2, 5, 2, t2);
+    assert(reply_seq_seen(2, 5) == ((uint64_t)t2 << 32 | 2));
+    /* an entry more than 10 s ahead of the router's clock (idle 24.8 days: it looks later than every new time) takes any number */
     reply_seq_publish(2, 6, 50, now0 + 20000);
     reply_seq_publish(2, 6, 10, now0);
     assert(reply_seq_seen(2, 6) == ((uint64_t)now0 << 32 | 10));
@@ -5467,6 +5552,28 @@ static void test_router_backend_mode(void) {
                    (unsigned long long)(ipcd_total(IPCD_RREP_BADLEN) - bl0));
         assert(ipcd_total(IPCD_RREP_CUT) == cut0 + 1 && ipcd_total(IPCD_RREP_BADLEN) == bl0 + 1);
         assert(be_wait_readable(c, 200) == 0);
+        /* Hot path (C2-a): the router reads a worker's socketpair with recv(), one datagram a slot.  A datagram of 0 bytes (the Backend is not
+         * trusted) takes a slot and is counted (short), it never ends the read: 2 batches and more of them, then a reply, and the reply is sent (a read
+         * that stopped at the first empty datagram, or took UDP_BATCH_SIZE of them for a drained queue, would leave it in the socket: the event is
+         * EV_CLEAR and nothing raises it again) */
+        {
+            const uint64_t sh0 = ipcd_total(IPCD_RREP_SHORT);
+            int empties = 0;
+            for (int i = 0; i < 2 * UDP_BATCH_SIZE + 4; i++) {
+                ssize_t sn;
+                for (int t = 0; (sn = send(worker_end, "", 0, 0)) < 0 && (errno == ENOBUFS || errno == EAGAIN) && t < 5000; t++) usleep(200);
+                if (sn == 0) empties++;
+            }
+            assert(empties == 2 * UDP_BATCH_SIZE + 4);
+            r->sock_fd_idx = 0;                                  /* (the bad indexes above left their last one in the header) */
+            assert(send(worker_end, m, sizeof(udp_ipc_t) + 20, 0) == (ssize_t)(sizeof(udp_ipc_t) + 20));
+            rd = be_wait_readable(c, 5000);
+            n = rd == 1 ? recvfrom(c, buf, sizeof(buf), MSG_DONTWAIT, (struct sockaddr *)&from, &fl) : -1;
+            if (n != 20) printf("  [state] reply behind %d empty datagrams: poll %d, recv %zd, short +%llu\n", empties, rd, n, (unsigned long long)(ipcd_total(IPCD_RREP_SHORT) - sh0));
+            assert(n == 20 && memcmp(buf, "\x12\x34\x81\x80reply-from-router", 20) == 0);
+            assert(ipcd_total(IPCD_RREP_SHORT) == sh0 + (uint64_t)empties);
+            assert(be_wait_readable(c, 200) == 0);
+        }
     }
     /* a query to the listen address stays in the worker's socket: the router does not read it, and nothing comes on the worker's IPC */
     assert(sendto(c, "query-for-worker", 16, 0, (struct sockaddr *)&srv, sizeof(srv)) == 16);
@@ -11719,6 +11826,7 @@ int main(void) {
     test_open_backend_udp_sockets();
     test_router_backend_mode();
     test_sendmmsg_skip_failed();
+    test_sendmmsg_run_sendto();
     test_ipc_frame_parse_pack();
     test_ipc_reply_flush();
     test_ipc_reply_backpressure();
