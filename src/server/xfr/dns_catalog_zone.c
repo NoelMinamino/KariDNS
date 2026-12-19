@@ -131,6 +131,68 @@ static int catalog_count(const zone_image_t *img, const char *name, uint16_t typ
     return n;
 }
 
+/* 0.8 A10: see dns_catalog_zone.h */
+static int catalog_name_cmp(const void *a, const void *b) {
+    return strcasecmp(*(char *const *)a, *(char *const *)b);
+}
+
+int catalog_image_check(const zone_image_t *img, const char *catalog_domain, char *why, size_t whylen, uint32_t *members) {
+    if (members) *members = 0;
+    if (whylen) why[0] = '\0';
+#define CAT_BAD(...) do { snprintf(why, whylen, __VA_ARGS__); goto bad; } while (0)
+    char **targets = NULL;
+    size_t nt = 0;
+    char version_txt[DNS_NAME_TEXT_SIZE + 16], suffix[DNS_NAME_TEXT_SIZE + 16];
+    snprintf(version_txt, sizeof(version_txt), "version.%s", catalog_domain);
+    uint32_t vrr;
+    const int vcount = catalog_count(img, version_txt, 16, &vrr);
+    if (vcount != 1) CAT_BAD("%d version TXT records (RFC 9432 4.2.1 requires exactly 1)", vcount);
+    char v[8];
+    if (!catalog_txt_first(img, vrr, v, sizeof(v)) || strcmp(v, "2") != 0) CAT_BAD("the version TXT record is not \"2\" (RFC 9432 4.2.1)");
+    if (catalog_count(img, catalog_domain, 2, NULL) < 1) CAT_BAD("no NS record at the apex (RFC 9432 4)");
+    snprintf(suffix, sizeof(suffix), ".zones.%s", catalog_domain);
+    const size_t suffix_len = strlen(suffix);
+    uint32_t n_ptr = 0;
+    for (uint32_t seq = 0; seq < img->n_rrs; seq++) {                       /* the member nodes: a PTR directly below zones.<catalog> (RFC 9432 4.1) */
+        const uint32_t rr = zone_image_seq_rr(img, seq);
+        if (zone_image_rr_type(img, rr) != 12) continue;
+        const char *rn = zone_image_name_text(img, zone_image_rr_name(img, rr));
+        const size_t nl = strlen(rn);
+        if (nl > suffix_len && strcasecmp(rn + nl - suffix_len, suffix) == 0 && catalog_prefix_is_single_label(rn, nl - suffix_len)) n_ptr++;
+    }
+    targets = calloc(n_ptr ? n_ptr : 1, sizeof(*targets));
+    if (!targets) CAT_BAD("out of memory");
+    for (uint32_t seq = 0; seq < img->n_rrs; seq++) {
+        const uint32_t rr = zone_image_seq_rr(img, seq);
+        if (zone_image_rr_type(img, rr) != 12) continue;
+        const uint32_t nid = zone_image_rr_name(img, rr);
+        const char *rn = zone_image_name_text(img, nid);
+        const size_t nl = strlen(rn);
+        if (!(nl > suffix_len && strcasecmp(rn + nl - suffix_len, suffix) == 0 && catalog_prefix_is_single_label(rn, nl - suffix_len))) continue;
+        if (zone_image_rrset_next(img, nid, 12, zone_image_name_first_rr(img, nid)) != rr) continue;       /* (a node is looked at once, at its first PTR) */
+        if (catalog_count(img, rn, 12, NULL) > 1) CAT_BAD("a member node has more than one PTR record (RFC 9432 4.1 requires exactly 1)");
+        char coo_name[DNS_NAME_TEXT_SIZE + 24];
+        snprintf(coo_name, sizeof(coo_name), "coo.%s", rn);
+        if (catalog_count(img, coo_name, 12, NULL) > 1) CAT_BAD("a member node has more than one coo PTR record (RFC 9432 4.3.1)");
+        char tgt[DNS_NAME_TEXT_SIZE];
+        if (zone_image_rr_target(img, rr, tgt, sizeof(tgt)) != 0) CAT_BAD("a member PTR record has no readable target");
+        if (nt >= n_ptr || !(targets[nt] = strdup(tgt))) CAT_BAD("out of memory");
+        nt++;
+    }
+    if (nt > 1) qsort(targets, nt, sizeof(*targets), catalog_name_cmp);
+    for (size_t i = 0; i + 1 < nt; i++)
+        if (strcasecmp(targets[i], targets[i + 1]) == 0) CAT_BAD("a member zone is named by more than one node (RFC 9432 5.1)");
+    if (members) *members = (uint32_t)nt;
+    for (size_t i = 0; i < nt; i++) free(targets[i]);
+    free(targets);
+    return 0;
+bad:
+    for (size_t i = 0; i < nt; i++) free(targets[i]);
+    free(targets);
+    return -1;
+#undef CAT_BAD
+}
+
 _Atomic uint64_t g_catalog_skipped;
 _Atomic bool g_catalog_recheck;
 static _Thread_local bool t_recheck;     /* catalog_recheck_tick(): the members that are passed over were said when the catalog came */

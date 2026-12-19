@@ -1402,6 +1402,14 @@ static void t_export(void) {
     log_reset();
     CHECK(do_export("example.test", NULL, NULL) == NULL);
     LOG_HAS("db.export.zone-type");
+    be_exec("UPDATE domains SET type = 'CONSUMER', master = '192.0.2.1' WHERE name = 'example.test'");
+    log_reset();
+    CHECK(do_export("example.test", NULL, NULL) == NULL);
+    LOG_HAS("db.export.zone-type");
+    be_exec("UPDATE domains SET type = 'PRODUCER', master = NULL WHERE name = 'example.test'");      /* 0.8 A10: the rows of a catalog producer, not the generated catalog */
+    char *pa = do_export("example.test", NULL, NULL);
+    CHECK(pa != NULL && strstr(pa, "example.test") != NULL);
+    free(pa);
     be_exec("UPDATE domains SET type = 'MASTER' WHERE name = 'example.test'");
     char *a = do_export("EXAMPLE.test.", NULL, NULL);
     CHECK(a != NULL);

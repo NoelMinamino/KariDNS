@@ -1,0 +1,1 @@
+cat.testns1.cat.testns1.cat.test host.cat.test 99 1 2 3 48a.testMASTER{"producer":{"unique":"a.b"}}9b.testMASTER{"producer":{"coo":"","group":"x"}}10c.testMASTERnot json11d.testMASTER{"producer":{"unique":"same"}}12e.testMASTER{"producer":{"unique":"SAME"}}

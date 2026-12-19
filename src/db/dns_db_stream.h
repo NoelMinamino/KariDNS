@@ -180,7 +180,8 @@
  *                     11 sigw_mark u8 O (0/1; 0.7: the Backend takes the ZONE_BEGIN flag KDB_ZF_SIGNER_WAIT on the fetch stream; sent only to a loader whose HELLO features have
  *                         KDB_FEAT_SIGW_MARK (an older loader refuses an unknown tag), and a loader sets the flag only when it got this tag (an older Backend refuses the bit)) |
  *                     12 not_read u8 O (0/1; 0.7: the Backend takes ZONE_FAILED tag 6; sent only to a loader whose HELLO features have KDB_FEAT_NOT_READ, and a loader sends tag 6 only when it got
- *                         this tag: both ends refuse a message with a tag they do not know)
+ *                         this tag: both ends refuse a message with a tag they do not know) |
+ *                     13 catprod u8 O (0/1; 0.8 A10: the Backend takes ZONE_BEGIN flag KDB_ZF_CATALOG_PRODUCED (bit6) and sends FETCH_REQ tag 10; sent only to a loader whose HELLO features have KDB_FEAT_CATPROD)
  *   RELOAD_REQ (0x8002) 1 request_id u64 R | 2 scope u8 R (0 all, 1 one zone) | 3 view view O | 4 zone name O |
  *                     5 force u8 R (0/1); scope 1 needs tags 3 and 4, scope 0 forbids them.  The view is the one of the CONFIG that stands before the request in the stream.
  *                     Store protocol: scope 0 with force = 1 is a MANIFEST pass of every source (`karictl reload -force`); scope 0 without it drains the change log; scope 1
@@ -208,6 +209,8 @@
  *                         holds or has in flight at the loader when it sends this one (its wait queue and lookups, and its fetches that are not the fill's, this one included), at most
  *                         KDB_FGP_MAX.  A loader with a single worker sizes a batch of the fill from the latest value, max(FETCH_BATCH_MAX, DB_IN_MAX * FGP_HALF / (FGP_HALF + P)), and
  *                         takes a value older than KDB_FGP_STALE_MS for 0 (nothing came from the Backend for that long)
+ *                     10 have_serial u32 O (0.8 A10; only to a loader whose HELLO features have KDB_FEAT_CATPROD, only in mode 0, and only when the Backend has a stored version of the zone): the SOA
+ *                         serial of that version.  A loader that makes a catalog zone from the database (RFC 9432) gives a changed catalog a serial above it (RFC 1982), whatever it has in memory.
  *                     0.7, mode 2 (KDB_FETCH_LOOKUP; only to a loader whose HELLO features have KDB_FEAT_LOOKUP): the first start of a store has not listed every zone yet, and a
  *                     query asks for a name it does not know.  Tag 3 is the query name; the loader finds the zone of the view that encloses it (the name and its parent names, the
  *                     longest one that the view serves and the loader can send; the root is not looked for) and answers LOOKUP_RESULT, or ZONE_FAILED (a database error).  Tags 6, 7
@@ -251,6 +254,7 @@
 #define KDB_FEAT_SIGW_MARK 0x40u    /* HELLO features: the loader can mark a body of the fetch stream KDB_ZF_SIGNER_WAIT (0.7); the Backend that takes the flag says so in CONFIG tag 11 */
 #define KDB_FEAT_NOT_READ 0x80u     /* HELLO features: the loader can say in ZONE_FAILED (tag 6) that the zone could not be read, which is no verdict on it (0.7); the Backend that takes the tag says so in CONFIG tag 12 */
 #define KDB_FEAT_FGP 0x20u          /* HELLO features: the loader reads FETCH_REQ tag 9, the foreground pressure (0.7 plan A); the Backend sends the tag only to such a loader (an older one refuses an unknown tag) */
+#define KDB_FEAT_CATPROD 0x100u     /* HELLO features: the loader makes catalog zones (RFC 9432) from the database (0.8 A10): it marks them with ZONE_BEGIN flag KDB_ZF_CATALOG_PRODUCED once CONFIG tag 13 said the Backend takes it, and reads FETCH_REQ tag 10 */
 #define KDB_FGP_MAX 4096u            /* FETCH_REQ tag 9: the largest value (the Backend clamps to it, the loader refuses more) */
 #define KDB_FGP_STALE_MS 1000        /* the loader takes a value of tag 9 older than this for 0 */
 /* 0.7 plan A: the pressure of the foreground (requests of queries that wait) at which the fill's share of the paths it shares with the queries halves: the Backend's limit of the fill's bodies in flight
@@ -314,6 +318,8 @@ enum { KDB_ZK_PRIMARY = 0, KDB_ZK_SECONDARY, KDB_ZK_CATALOG };
 #define KDB_APEX_GLUE_BYTES 2048 /* ... and the bytes of the list (8 names, 8 AAAA records of 22 octets each: 1408) */
 #define KDB_NOTIFY_ADDR_PER_NS 8 /* D1a step 7: addresses of one NS target in the NOTIFY address list (tag 22) */
 #define KDB_NOTIFY_ADDR_BYTES 1152 /* ... and the bytes of the list (8 targets, 8 AAAA records of 18 octets each) */
+#define KDB_ZF_CATALOG_PRODUCED 0x40u /* 0.8 A10: the zone is a catalog zone (RFC 9432) that the loader made from the database (domains.type PRODUCER and the domains whose catalog it is): the Backend checks the image as a catalog
+                                  * (the validator of the catalog consumer, dns_catalog_zone.c) and refuses a broken one, keeping the version it has.  Only on a primary with an image, no summary; only after CONFIG tag 13 said the Backend takes it */
 #define KDB_ZF_IMAGE 0x10u      /* 0.7 M3: the data of the zone is a zone image (ZONE_BEGIN tag 23 = its size, ZONE_IMAGE messages): required for every primary zone with data; rr_count is the n_rrs of the image */
 #define KDB_ZF_SUMMARY 0x8u     /* D1a, fetch stream: the zone's summary (serial, kind, settings), no data, rr_count 0, zero digest */
 #define KDB_ZF_SIGNER_WAIT 0x20u /* 0.7, fetch stream: the body is of a zone that waits for karidns-signer in the snapshot the loader read it in (it may be newer than the version the
@@ -441,6 +447,7 @@ typedef struct {
     bool store_proto;           /* tag 10 (0.7 WP7a): the store protocol (MANIFEST / CHANGES instead of INVENTORY); absent = false */
     bool sigw_mark;             /* tag 11 (0.7): the Backend takes ZONE_BEGIN flag KDB_ZF_SIGNER_WAIT on the fetch stream; absent = false */
     bool not_read;              /* tag 12 (0.7): the Backend takes ZONE_FAILED tag 6; absent = false */
+    bool catprod;               /* tag 13 (0.8 A10): the Backend takes ZONE_BEGIN flag KDB_ZF_CATALOG_PRODUCED and says in FETCH_REQ tag 10 which serial it has; sent only to a loader with KDB_FEAT_CATPROD; absent = false */
     uint32_t n_views;
     const uint8_t *body; uint32_t body_len;       /* for kdb_config_views() */
 } kdb_config_t;
@@ -470,6 +477,8 @@ typedef struct {
     int64_t source_id;          /* tag 8; 0 = absent */
     uint16_t fg_pressure;       /* tag 9 (0.7 plan A): <= KDB_FGP_MAX; 0 = absent */
     bool has_fgp;               /* tag 9 was there */
+    uint32_t have_serial;       /* tag 10 (0.8 A10): the SOA serial of the version the Backend has of the zone (only to a loader with KDB_FEAT_CATPROD, only for a body, mode 0) */
+    bool has_serial;            /* tag 10 was there */
 } kdb_fetch_req_t;
 
 /* 0.7: LOOKUP_RESULT (the entry is a claim of an untrusted loader, as a MANIFEST entry: the Backend checks it) */

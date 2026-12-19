@@ -234,6 +234,8 @@ bool db_store_fetch_hold(const char *view, const char *zone, const db_stamp_t *e
 bool db_store_fetch_forced_take(const char *view, const char *zone);
 /* what the Backend's entry for the zone asks for (the store's record, or the entry of a zone the store cannot name); *sid (may be NULL): its domain id.  false: there is no such entry (an unknown or deleted zone) */
 bool db_store_zone_stamp(const char *view, const char *zone, db_stamp_t *out, int64_t *sid);
+/* 0.8 A10: the SOA serial of the version of the zone that the store holds (an image): false when it has none.  The loader that makes a catalog zone goes on from it (FETCH_REQ tag 10). */
+bool db_store_zone_serial(const char *view, const char *zone, uint32_t *serial);
 enum { DBC_OK = 0, DBC_STALE /* the entry has another stamp than the body was asked for, or is of the other kind */, DBC_GONE /* the entry is gone */ };
 /* Start the commit of a body (after the install into the zone's entry, before dbreg_commit()); expect: the stamp it was asked for, NULL for a body that has no condition.  Always followed by db_store_commit_end()
  * on the same thread.  After DBC_STALE or DBC_GONE the store takes no version from this thread (dbreg_commit() of a zone that is in memory, whose entry was updated, still registers it; the caller does not

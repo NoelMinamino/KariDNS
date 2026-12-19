@@ -30,7 +30,12 @@
  *   secondary-prim   a primary zone whose settings name masters                                   -> zone rejected
  *   secondary-ok     secondary with masters { 127.0.0.1 port 1; } (the transfer fails, the zone is registered) -> applied
  *   catalog-ok       zone_kind catalog (a CONSUMER) with masters                                  -> applied
- *   ext-flag-bit     a reserved zone flag bit (64: bit 3 is the fetch summary since D1a, bit 4 the zone image since M3, bit 5 the signer-wait mark of 0.7) -> protocol error
+ *   ext-flag-bit     a reserved zone flag bit (128: bit 3 is the fetch summary since D1a, bit 4 the zone image since M3, bit 5 the signer-wait mark of 0.7, bit 6 the catalog-produced mark of 0.8) -> protocol error
+ *   produced-ok      a catalog zone (KDB_ZF_CATALOG_PRODUCED): version "2", an NS, two member nodes, coo and group  -> applied
+ *   produced-no-version, produced-two-versions, produced-ptr2, produced-same, produced-coo2, produced-no-ns
+ *                    the same mark on a catalog that a consumer could not use (0 or 2 version records, two PTR at a node, two nodes for one member, two coo, no NS) -> rejected, the old version stays
+ *   produced-secondary  the mark on a secondary zone                                                                                    -> protocol error
+ *   produced-nofeat  the mark from a loader whose HELLO did not say KDB_FEAT_CATPROD                                                  -> protocol error
  *   ext-image-flag   the zone image flag without the size of the image                                                          -> protocol error
  *   ext-ok           the extended flag on a zone                                         -> applied
  *   again            ok1.test twice in one batch (the second replaces the first)       -> both applied
@@ -277,7 +282,25 @@ static void bad_zone(int fd, const char *mode) {
     } else if (strcmp(mode, "catalog-ok") == 0) {
         zone_begin_ex(fd, z, 2, 0, 0, 0, 0, "masters { 127.0.0.1 port 1; };", NULL); zone_end(fd, 0);
     } else if (strcmp(mode, "ext-flag-bit") == 0) {              /* a reserved zone flag: protocol error */
-        zone_begin(fd, z, 0, 64, 2, 0);
+        zone_begin(fd, z, 0, 128, 2, 0);
+    } else if (strcmp(mode, "produced-nofeat") == 0) {           /* the mark without the feature bit: protocol error */
+        snprintf(t, sizeof(t), "%s@ NS invalid.\nversion TXT \"2\"\n", soa5);
+        img = text_image(z, t, false);
+        image_zone_ex(fd, z, 5, KDB_ZF_CATALOG_PRODUCED, img, 0, NULL, NULL);
+    } else if (strcmp(mode, "produced-secondary") == 0) {        /* the catalog-produced mark on a secondary: protocol error */
+        zone_begin_ex(fd, z, 1, KDB_ZF_CATALOG_PRODUCED, 0, 0, 0, "masters { 192.0.2.1; };", NULL); zone_end(fd, 0);
+    } else if (strncmp(mode, "produced-", 9) == 0) {             /* 0.8 A10: a catalog zone with the mark, good or broken */
+        const char *m = mode + 9, *body, *ns = "@ NS invalid.\n";
+        if (strcmp(m, "ok") == 0) body = "version TXT \"2\"\nu1.zones PTR m1.test.\ncoo.u1.zones PTR other.test.\ngroup.u1.zones TXT \"g\"\nu2.zones PTR m2.test.\n";
+        else if (strcmp(m, "no-version") == 0) body = "u1.zones PTR m1.test.\n";
+        else if (strcmp(m, "two-versions") == 0) body = "version TXT \"2\"\nversion TXT \"3\"\nu1.zones PTR m1.test.\n";
+        else if (strcmp(m, "ptr2") == 0) body = "version TXT \"2\"\nu1.zones PTR m1.test.\nu1.zones PTR m2.test.\n";
+        else if (strcmp(m, "same") == 0) body = "version TXT \"2\"\nu1.zones PTR m1.test.\nu2.zones PTR M1.test.\n";
+        else if (strcmp(m, "coo2") == 0) body = "version TXT \"2\"\nu1.zones PTR m1.test.\ncoo.u1.zones PTR a.test.\ncoo.u1.zones PTR b.test.\n";
+        else { body = "version TXT \"2\"\nu1.zones PTR m1.test.\n"; ns = ""; }          /* no-ns */
+        snprintf(t, sizeof(t), "%s%s%s", soa5, ns, body);
+        img = text_image(z, t, false);
+        image_zone_ex(fd, z, 5, KDB_ZF_CATALOG_PRODUCED, img, 0, NULL, NULL);
     } else if (strcmp(mode, "ext-image-flag") == 0) {            /* the zone image flag (bit 4) with no image size (tag 23): protocol error */
         zone_begin(fd, z, 0, 16, 2, 0);
     } else if (strcmp(mode, "ext-ok") == 0) {                    /* the extended flag on a zone that has no extension: accepted */
@@ -380,7 +403,7 @@ int main(int argc, char **argv) {
     size_t n = 0;
     uint8_t v16[2] = { 0, KDB_VERSION - (strcmp(mode, "hello-proto") == 0 ? 1 : 0) }, pid[4], feat[4], iver[4];
     put32(pid, (uint32_t)getpid());
-    put32(feat, KDB_FEAT_IMAGE);
+    put32(feat, KDB_FEAT_IMAGE | (strncmp(mode, "produced-", 9) == 0 && strcmp(mode, "produced-nofeat") != 0 ? KDB_FEAT_CATPROD : 0u));
     put32(iver, ZONE_IMAGE_VERSION + (strcmp(mode, "hello-version") == 0 ? 1u : 0u));
     n += tlv(b + n, 1, v16, 2);
     n += tlv(b + n, 2, "fake", 4);

@@ -37,7 +37,7 @@ NZ=300
 DB="$T/z.db"
 sh tests/db/gen_sqlite3_zones.sh "$DB" $NZ 7 > /dev/null || { fail "cannot build the database"; exit 1; }
 sqlite3 "$DB" "INSERT INTO domains (name, type, master) VALUES ('slave.test', 'SLAVE', '192.0.2.1');
-INSERT INTO domains (name, type) VALUES ('producer.test', 'PRODUCER');
+INSERT INTO domains (name, type) VALUES ('producer.test', 'WEIRD');
 UPDATE records SET ttl = 301 WHERE domain_id = 3 AND type = 'SOA';" > /dev/null
 
 # run NAME OPTION... -- ITEM...: the harness output in $T/NAME.out (the entries in $T/NAME.log), its status in $RC
@@ -70,12 +70,12 @@ run first -- sleep:300
 feat "the loader says it has the store protocol, the lookup of names, the body of the zone with the answer of a lookup, zone images (0.7 M3), the store error of a batch (0.7) and FETCH_REQ tag 9, the foreground pressure (0.7 plan A), the signer-wait mark of a fetched body (0.7)" first.out 0x7F
 is "one pass" "$(cnt first.out '^MB ')" 1
 has "the pass starts with a count, a valid cursor, an identity" first.out "^MB view=0 count=$((NZ + 2)) cursor=[0-9]+ valid=1 ident=sqlite3:[0-9a-f]+:[0-9a-f]+ flags=0$"
-has "the pass ends complete, with every entry counted and the ids in ascending order (ok=1), one zone not offered (PRODUCER)" first.out "^ME view=0 n=$NLIST seen=$NLIST skipped=1 cursor=[0-9]+ valid=1 complete=1 ident=sqlite3:[0-9a-f]+:[0-9a-f]+ ok=1$"
+has "the pass ends complete, with every entry counted and the ids in ascending order (ok=1), one zone not offered (WEIRD)" first.out "^ME view=0 n=$NLIST seen=$NLIST skipped=1 cursor=[0-9]+ valid=1 complete=1 ident=sqlite3:[0-9a-f]+:[0-9a-f]+ ok=1$"
 is "every offered zone is in the log once" "$(awk '$1 == "M" && $2 == 0 { print $3 }' "$T/first.log" | sort -n | uniq | wc -l | tr -d ' ')" "$NLIST"
 is "... and no zone twice" "$(awk '$1 == "M" && $2 == 0 { print $3 }' "$T/first.log" | sort -n | uniq -d | wc -l | tr -d ' ')" 0
 has "a zone with a state row is stamped (generation, time)" first.log '^M 0 3 z3\.test\. 0 1 [1-9][0-9]* [1-9][0-9]* -1$'
 has "the SLAVE zone is a secondary (kind 1)" first.log '^M 0 301 slave\.test\. 1 '
-hasnt "the PRODUCER zone is not offered" first.log 'producer'
+hasnt "the WEIRD zone is not offered" first.log 'producer'
 has "BATCH_END counts the entries" first.out "^BE zones=$NLIST failed=0 deleted=0$"
 hasnt "no CHANGES in a first fill (the log is empty after the pass)" first.out '^CH '
 hasnt "the loader keeps no zone table: no body of a zone is sent on the first stream" first.out '^ZD |^ZF '
@@ -97,7 +97,7 @@ INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT
 DELETE FROM records WHERE domain_id = 7;
 DELETE FROM domains WHERE id = 7;
 UPDATE domains SET name = 'renamed9.test' WHERE id = 9;
-UPDATE domains SET type = 'PRODUCER' WHERE id = 11"
+UPDATE domains SET type = 'WEIRD' WHERE id = 11"
 NEWID=$(sqlite3 "$DB" "SELECT id FROM domains WHERE name = 'new1.test'")
 run chg --cursor=state:"$T/st1" -- sleep:300
 [ $RC -eq 0 ] && pass "the harness ran to the end" || { fail "the harness failed (status $RC)"; head "$T/chg.out"; }
@@ -108,7 +108,7 @@ has "the serial change of z5 is an upsert, stamped" chg.log '^C 0 up 5 z5\.test\
 has "the new zone is an upsert" chg.log "^C 0 up $NEWID new1\.test\. 0 1 "
 has "the rename is an upsert with the new name" chg.log '^C 0 up 9 renamed9\.test\. 0 1 '
 has "the deleted zone is a delete by id with no name" chg.log '^C 0 del 7 - '
-has "a zone that became a PRODUCER is a delete (the Backend must not keep the old one), with its name" chg.log '^C 0 del 11 z11\.test\. '
+has "a zone that became a WEIRD is a delete (the Backend must not keep the old one), with its name" chg.log '^C 0 del 11 z11\.test\. '
 hasnt "a zone that did not change is not mentioned" chg.log '^C 0 up 6 '
 CUR1=$(sed -n 's/.* cursor=\([0-9]*\) .*/\1/p' "$T/st1" | head -1)
 CUR2=$(field chg.out '^CH ' cursor)

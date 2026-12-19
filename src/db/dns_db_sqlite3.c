@@ -74,7 +74,8 @@ struct db_conn {
     sqlite3_stmt *st_uname[2];  /* unreadable_name(): one domain, any */
     sqlite3_stmt *st_ntrg, *st_schv;      /* names_logged() */
     sqlite3_stmt *st_zlk[6];    /* 0.7: find_zones_in(), one statement per size class (SQ_ZLK_MIN << i names), kept: the lookup of a name must not parse SQL */
-    sqlite3_stmt *st_in[11][7]; /* 0.7: scan_records_in, scan_metadata_in, scan_ext_in (records, metadata, tags, tinydns, tagdefs), zones_with_keys_in (cryptokeys), scan_domain_views_in, scan_apex_in, manifest_in (with and without views), signer_state_in x size class (2 << i ids), kept */
+    sqlite3_stmt *st_catm, *st_catp;      /* 0.8 A10: scan_catalog_members, scan_producers */
+    sqlite3_stmt *st_in[12][7]; /* 0.7: scan_records_in, scan_metadata_in, scan_ext_in (records, metadata, tags, tinydns, tagdefs), zones_with_keys_in (cryptokeys), scan_domain_views_in, scan_apex_in, manifest_in (with and without views), signer_state_in x size class (2 << i ids), kept */
     sqlite3_stmt *st_mpage, *st_cpage, *st_cnt, *st_cntv;      /* 0.7 WP3: manifest_page, changes_page, count_domains (all, one view) */
     db_mgroup_t mg;             /* the manifest row being assembled */
     bool has_domain_views;
@@ -1677,7 +1678,7 @@ static int sq_scan_ext(db_conn_t *c, const int64_t *domain_id, const db_ext_sink
  * has an IN list; its text depends on how many ids there are, so there is one kept statement for each table and size class (2, 4, ... 128 = DB_IN_MAX ids; parsed at
  * the first use of the class); the placeholders a call does not need are bound NULL, which is equal to no id.  Where a one-zone statement is a few microseconds,
  * a fetch of 64 zones asks the database seven times instead of about 450. */
-enum { IN_REC, IN_META, IN_XT, IN_XD, IN_XG, IN_KEY, IN_DV, IN_APEX, IN_MAN, IN_MAN_NV, IN_SIG, IN_KINDS };
+enum { IN_REC, IN_META, IN_XT, IN_XD, IN_XG, IN_KEY, IN_DV, IN_APEX, IN_MAN, IN_MAN_NV, IN_SIG, IN_CAT, IN_KINDS };
 _Static_assert(IN_KINDS == sizeof(((db_conn_t *)0)->st_in) / sizeof(((db_conn_t *)0)->st_in[0]), "st_in has a row for every kind");
 
 static sqlite3_stmt *in_stmt(db_conn_t *c, int kind, const int64_t *ids, size_t n, int *err) {
@@ -1715,6 +1716,7 @@ static sqlite3_stmt *in_stmt(db_conn_t *c, int kind, const int64_t *ids, size_t 
                               ") ORDER BY d.id" } },
             /* signer_state_in: the zones with the signer's metadata, their state row, and the rule of signer_waiting() for each */
             [IN_SIG] = { { SQ_SS_IN(SQ_SW_RULE), SQ_SS_IN_TAIL } },
+            [IN_CAT] = { { "SELECT id, catalog FROM domains WHERE id IN (", ") ORDER BY id" } },
         };
         char sql[4096];
         size_t o = (size_t)snprintf(sql, sizeof(sql), "%s", k_in[kind].part[0]);
@@ -1736,6 +1738,131 @@ static sqlite3_stmt *in_stmt(db_conn_t *c, int kind, const int64_t *ids, size_t 
         else bnull(c, st, (int)i + 1);
     }
     return st;
+}
+
+/* 0.8 A10: domains.catalog of the listed domains */
+static int sq_scan_catalogs_in(db_conn_t *c, const int64_t *ids, size_t n, db_catalog_cb cb, void *ud) {
+    int err;
+    sqlite3_stmt *st = in_stmt(c, IN_CAT, ids, n, &err);
+    if (!st) return err;
+    int ret = 0;
+    for (;;) {
+        int rc = bstep(c, st);
+        if (rc == SQLITE_DONE) break;
+        if (rc != SQLITE_ROW) {
+            ret = sql_fail(c, rc, "scan_catalogs_in");
+            break;
+        }
+        bool bad = false;
+        int64_t id = col_int(c, st, 0, "domains", 0, "id", &bad);
+        const char *cat = bad ? NULL : col_text(c, st, 1, "domains", id, "catalog", &bad);
+        if (row_ends(c, bad)) {
+            ret = c->cell_rc;
+            break;
+        }
+        if (bad) continue;                                  /* (a cell that is no value: this domain names no catalog) */
+        if (cb(ud, id, cat) != 0) {
+            ret = DB_STOPPED;
+            break;
+        }
+    }
+    rearm(st);
+    return ret;
+}
+
+/* 0.8 A10: the catalog producer zones (dns_db_driver.h scan_producers) */
+static int sq_scan_producers(db_conn_t *c, db_zone_cb cb, void *ud) {
+    int ret = prep(c, &c->st_catp, "SELECT id, name, type FROM domains WHERE upper(type) = 'PRODUCER' ORDER BY id");
+    if (ret != 0) return ret;
+    sqlite3_stmt *st = c->st_catp;
+    rearm(st);
+    for (;;) {
+        int rc = bstep(c, st);
+        if (rc == SQLITE_DONE) break;
+        if (rc != SQLITE_ROW) {
+            ret = sql_fail(c, rc, "scan_producers");
+            break;
+        }
+        bool bad = false;
+        db_zone_row_t z;
+        memset(&z, 0, sizeof(z));
+        z.id = col_int(c, st, 0, "domains", 0, "id", &bad);
+        if (bad) {
+            ret = c->cell_rc;
+            break;
+        }
+        z.name = col_dname(c, st, 1, z.id, &bad);
+        z.type = col_text(c, st, 2, "domains", z.id, "type", &bad);
+        if (row_ends(c, bad)) {
+            ret = c->cell_rc;
+            break;
+        }
+        if (bad || !z.name) continue;                          /* (a cell that is no value: the catalog cannot be named; the pass or the zone list says so) */
+        if (cb(ud, &z) != 0) {
+            ret = DB_STOPPED;
+            break;
+        }
+    }
+    rearm(st);
+    return ret;
+}
+
+/* 0.8 A10: the candidate members of a catalog (dns_db_driver.h scan_catalog_members).  lower(catalog) is ASCII-only in SQLite, which is what a domain name's case is. */
+static int sq_scan_catalog_members(db_conn_t *c, const char *producer, db_member_cb cb, void *ud) {
+    size_t n = strlen(producer);
+    if (n > 1) n = dns_name_len_no_root(producer, n);
+    char a[1100];                 /* the name in lower case without the dot, then the dot for the second spelling */
+    if (n > sizeof(a) - 2) return 0;
+    for (size_t i = 0; i < n; i++) a[i] = (char)((unsigned char)producer[i] >= 'A' && (unsigned char)producer[i] <= 'Z' ? producer[i] + 32 : producer[i]);
+    a[n] = '.';
+    int ret = prep(c, &c->st_catm,
+                   "SELECT d.id, d.name, d.type, d.master, d.catalog, r.content, r.id, d.options FROM domains d "
+                   "LEFT JOIN records r ON r.domain_id = d.id AND r.type = 'SOA' AND r.name = d.name AND r.disabled = 0 "
+                   "WHERE lower(d.catalog) IN (?1, ?2) ORDER BY d.id, r.id");
+    if (ret != 0) return ret;
+    sqlite3_stmt *st = c->st_catm;
+    rearm(st);
+    btext(c, st, 1, a, (int)n, SQLITE_TRANSIENT);
+    btext(c, st, 2, a, (int)n + 1, SQLITE_TRANSIENT);
+    bool have_prev = false;
+    int64_t prev = 0;
+    for (;;) {
+        int rc = bstep(c, st);
+        if (rc == SQLITE_DONE) break;
+        if (rc != SQLITE_ROW) {
+            ret = sql_fail(c, rc, "scan_catalog_members");
+            break;
+        }
+        bool bad = false;
+        int64_t id = col_int(c, st, 0, "domains", prev, "id", &bad);
+        if (bad) {
+            ret = c->cell_rc;
+            break;
+        }
+        if (have_prev && id == prev) continue;      /* more than one enabled apex SOA: the first is enough here */
+        have_prev = true;
+        prev = id;
+        db_member_row_t m;
+        memset(&m, 0, sizeof(m));
+        m.zone.id = id;
+        m.zone.name = col_dname(c, st, 1, id, &bad);
+        m.zone.type = col_text(c, st, 2, "domains", id, "type", &bad);
+        m.zone.master = col_text(c, st, 3, "domains", id, "master", &bad);
+        m.zone.catalog = col_text(c, st, 4, "domains", id, "catalog", &bad);
+        m.zone.soa_content = col_text(c, st, 5, "records", sqlite3_column_int64(st, 6), "content", &bad);
+        m.options = col_text(c, st, 7, "domains", id, "options", &bad);
+        if (row_ends(c, bad)) {
+            ret = c->cell_rc;
+            break;
+        }
+        m.zone.bad = bad ? c->err : NULL;
+        if (cb(ud, &m) != 0) {
+            ret = DB_STOPPED;
+            break;
+        }
+    }
+    rearm(st);
+    return ret;
 }
 
 static int sq_scan_records_in(db_conn_t *c, const int64_t *ids, size_t n, db_record_cb cb, void *ud) {
@@ -2431,6 +2558,7 @@ const db_driver_t db_driver_sqlite3 = {
     .signer_waiting = sq_signer_waiting,        /* 0.7 signer-wait: the zones that wait for the signer (a start, a pass) */
     .signer_state_in = sq_signer_state_in,
     .signer_zones = sq_signer_zones,
+    .scan_catalog_members = sq_scan_catalog_members, .scan_catalogs_in = sq_scan_catalogs_in, .scan_producers = sq_scan_producers,      /* 0.8 A10 */
     .count_domains = sq_count_domains, .manifest_page = sq_manifest_page, .current_cursor = sq_current_cursor, .changes_page = sq_changes_page,      /* 0.7 store, WP3 */
     /* M2, the ZoneImporter: write access (open_write connections only) */
     .open_write = sq_open_write, .w_begin = sq_w_begin, .w_commit = sq_w_commit, .w_rollback = sq_w_rollback,

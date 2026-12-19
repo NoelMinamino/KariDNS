@@ -1,0 +1,1 @@
+cat.testinvalid.{"a":[1,2,{"b":[null,true,false,-1.5e3]}],"producer":{"group":["\u00e9","\ud83d\ude00","q\x","with space"],"coo":"x.test.","unique":"u"}}

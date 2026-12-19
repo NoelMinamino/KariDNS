@@ -1757,8 +1757,15 @@ static void test_fetch_req_and_inventory(void) {
     CHECK_RC("mode 4", dec_backend(&e, &m, why), KDB_E_RANGE);
     kdb_enc_reset(&e); fz_fetch_req(&e, 1, NVIEWS, ZN, 0, 0); kdb_enc_end(&e);
     CHECK_RC("view out of range", dec_backend(&e, &m, why), KDB_E_RANGE);
+    kdb_enc_reset(&e); fz_fetch_req(&e, 1, 0, ZN, 0, 0); kdb_enc_u32(&e, 10, 7); kdb_enc_end(&e);                      /* 0.8 A10: tag 10 is the serial the Backend has */
+    CHECK_RC("tag 10, the serial the Backend has", dec_backend(&e, &m, why), KDB_OK);
+    CHECK(m.u.fetch_req.has_serial && m.u.fetch_req.have_serial == 7);
+    kdb_enc_reset(&e); fz_fetch_req(&e, 1, 0, ZN, 0, KDB_FETCH_SUMMARY); kdb_enc_u32(&e, 10, 7); kdb_enc_end(&e);
+    CHECK_RC("tag 10 with a summary", dec_backend(&e, &m, why), KDB_E_RANGE);
     kdb_enc_reset(&e); fz_fetch_req(&e, 1, 0, ZN, 0, 0); kdb_enc_u8(&e, 10, 1); kdb_enc_end(&e);
-    CHECK_RC("unknown tag 10", dec_backend(&e, &m, why), KDB_E_TLV_UNKNOWN);
+    CHECK_RC("tag 10 of one octet", dec_backend(&e, &m, why), KDB_E_TLV_LEN);
+    kdb_enc_reset(&e); fz_fetch_req(&e, 1, 0, ZN, 0, 0); kdb_enc_u8(&e, 11, 1); kdb_enc_end(&e);
+    CHECK_RC("unknown tag 11", dec_backend(&e, &m, why), KDB_E_TLV_UNKNOWN);
     kdb_enc_reset(&e); fz_fetch_req(&e, 1, 0, ZN, 0, 0); kdb_enc_u8(&e, 5, 1); kdb_enc_end(&e);
     CHECK_RC("duplicate tag", dec_backend(&e, &m, why), KDB_E_TLV_DUP);
     kdb_enc_reset(&e); fz_fetch_req(&e, 1, 0, "not canonical", 0, 0); kdb_enc_end(&e);

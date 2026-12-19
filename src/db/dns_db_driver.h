@@ -156,6 +156,9 @@ static inline void db_list_add(char *list, size_t cap, unsigned *n, const char *
 }
 
 typedef int (*db_zone_cb)(void *ud, const db_zone_row_t *row);
+/* 0.8 A10 (catalog zone producer): a row of `domains` whose catalog may be the producer being made (dns_pdns_reader.h db_member_row_t), and the catalog of a domain */
+typedef int (*db_member_cb)(void *ud, const db_member_row_t *row);
+typedef int (*db_catalog_cb)(void *ud, int64_t domain_id, const char *catalog);      /* catalog NULL: the column is NULL */
 /* D1a step 6: the enabled SOA and NS records at the apex of a zone (the name of the record is the name of the domain), for the summary of a zone; and
  * the enabled A and AAAA records of the zone whose name is the target of one of its apex NS records, when that target is at or below the apex (the
  * glue, RFC 2181 9; the comparison of the names ignores case and a trailing dot of the NS target), and (D1a step 7) the enabled A and AAAA records, in any zone of the
@@ -660,6 +663,16 @@ typedef struct db_driver {
      * else ANALYZE (SKIP_LOCKED) records: DB_ANALYZE_DONE, or DB_ANALYZE_SKIPPED when another session held a conflicting lock (a running
      * VACUUM or ANALYZE; ANALYZE does not wait for it, and so never cancels an autovacuum).  0 (*res set), -1, DB_ERR_RETRY. */
     int (*w_analyze)(db_conn_t *c, uint64_t changed, db_analyze_t *res);
+
+    /* ---- 0.8 A10: catalog zone producer.  NULL = the driver has none.  Both are reads inside a snapshot, in domain id order. ---- */
+    /* The domains whose `catalog` may name the producer (a name with or without the trailing dot, compared in lower case: the caller decides what belongs to the catalog),
+     * each with its apex SOA content (NULL: none enabled) and `options` (NULL if NULL).  The caller keeps only the rows it can use (dns_pdns_reader.c pdns_catalog_add_member()). */
+    int (*scan_catalog_members)(db_conn_t *c, const char *producer, db_member_cb cb, void *ud);
+    /* domains.catalog of the listed domains (1..DB_IN_MAX ids; a domain that is not there gives no row): who is a member now (the loader's change detection for a catalog) */
+    int (*scan_catalogs_in)(db_conn_t *c, const int64_t *ids, size_t n, db_catalog_cb cb, void *ud);
+    /* The catalog producer zones (domains.type PRODUCER, any case): id and name (the other members of the row are NULL), in id order.  The loader asks once for each view after it started, to learn
+     * which catalogs to watch (a start that resumes at the change log's cursor lists no zone). */
+    int (*scan_producers)(db_conn_t *c, db_zone_cb cb, void *ud);
 } db_driver_t;
 
 #define DB_IN_MAX 128u        /* the most zones of one scan_*_in call */

@@ -35,6 +35,8 @@ static void *ut_realloc(void *p, size_t n) {
     if (ut_realloc_fail && --ut_realloc_fail == 0) return NULL;
     return realloc(p, n);
 }
+#define CAT_BIG 3                                /* (0.8 A10: a catalog of 3 members is "big" here, and 300 ms is its bound: test_catalog_loader()) */
+#define CAT_REGEN_MS 300
 #define main dbloader_main
 #define realloc ut_realloc
 #include "../src/db/karidns_dbloader.c"
@@ -1910,14 +1912,13 @@ static void test_check_mode(void) {
     /* the views that karidns_domain_views names, and a zone type that is not loaded */
     raw_exec(db, "CREATE TABLE karidns_domain_views (domain_id INTEGER NOT NULL, view_name VARCHAR(64) NOT NULL, PRIMARY KEY (domain_id, view_name))");
     sqlf(db, "INSERT INTO karidns_domain_views VALUES (1, 'va'), (1, 'Vb')");
-    add_zone(db, 4, "prod.test", "PRODUCER");
+    add_zone(db, 4, "prod.test", "WEIRD");                       /* (a type that is not loaded; PRODUCER is, since 0.8 A10) */
     sqlf(db, "UPDATE domains SET catalog = 'nothere.test' WHERE id = 1");
     out = check_run(path, false, &st);
     CHECK(check_lines_ok(out));
     CHECK(strstr(out, "Z\tgood.test.\t1\tprimary\tva\tVb\n") || strstr(out, "Z\tgood.test.\t1\tprimary\tVb\tva\n"));       /* the rows of one zone come in table order */
     CHECK_HAS(out, "Z\tprod.test.\t4\tother\t*\n");
-    CHECK_HAS(out, "W\tprod.test.\t4\tthe catalog zone prod.test. is not served (catalog producer zones are not supported yet); its 0 member zones are served; secondaries that take the catalog from KariDNS will not get it\n");
-    CHECK(strstr(out, "E\tprod.test.") == NULL);
+    CHECK_HAS(out, "E\tprod.test.\t4\tunsupported domains.type\n");
     CHECK_HAS(out, "W\tgood.test.\t1\tdomains.catalog names 'nothere.test'");
     free(out);
 
@@ -4982,7 +4983,7 @@ static void test_store_loader(void) {
     add_simple_zone(db, 1, 10, "a.test");
     add_simple_zone(db, 2, 20, "b.test");
     add_simple_zone(db, 3, 30, "c.test");
-    add_zone(db, 4, "p.test", "PRODUCER");
+    add_zone(db, 4, "p.test", "WEIRD");
     add_zone(db, 5, "s.test", "SLAVE");
     raw_exec(db, "INSERT INTO karidns_domain_views (domain_id, view_name) VALUES (2, 'other'), (3, 'beta'), (3, 'gamma')");
 
@@ -5037,7 +5038,7 @@ static void test_store_loader(void) {
 #define SL_BEGIN(kind) do { x.batch_id++; x.batch_kind = (kind); x.batch_open = false; x.n_zones = x.n_failed = x.n_deleted = x.n_read = 0; memset(&c, 0, sizeof(c)); } while (0)
 #define SL_END() do { sc_read(sv[1], &fr, &sm, &c); if (x.batch_open) { x.batch_open = false; CHECK(send_batch_end(&x) == 0); sc_read(sv[1], &fr, &sm, &c); } } while (0)
 
-    /* the first fill: a pass over the zones of the view; the PRODUCER zone is not offered, the zone mapped to another view is not this view's */
+    /* the first fill: a pass over the zones of the view; the zone of a type that is not loaded is not offered, the zone mapped to another view is not this view's */
     SL_BEGIN(KDB_BATCH_STARTUP);
     CHECK(store_view(&x, &src, v) == EXIT_OK);
     SL_END();
@@ -5050,11 +5051,11 @@ static void test_store_loader(void) {
     SL_END();
     CHECK(!c.bad && c.bb == 0 && c.mb == 0 && c.ch == 0 && !x.batch_open);
     /* changes: a serial (ids 1 and 2 are close together: one statement reads both; 2 is mapped to another view: a delete), a new zone, a deleted zone, a zone that
-     * became a PRODUCER */
+     * became of a type that is not loaded */
     raw_exec(db, "UPDATE records SET content = 'ns1.a.test hostmaster.a.test 8 7200 3600 1209600 300' WHERE id = 10;"
                  "UPDATE records SET ttl = 3601 WHERE id = 20;"
                  "DELETE FROM records WHERE domain_id = 3; DELETE FROM domains WHERE id = 3;"
-                 "UPDATE domains SET type = 'PRODUCER' WHERE id = 5");
+                 "UPDATE domains SET type = 'WEIRD' WHERE id = 5");
     add_simple_zone(db, 6, 60, "n.test");
     SL_BEGIN(KDB_BATCH_AUTO);
     uint64_t before = vs->seq;
@@ -5382,7 +5383,7 @@ static void test_store_loader(void) {
     sqlite3 *pdb = make_db("plain_sl.db", ppath, sizeof(ppath));
     add_simple_zone(pdb, 1, 10, "a.test");
     add_simple_zone(pdb, 2, 20, "b.test");
-    add_zone(pdb, 3, "p.test", "PRODUCER");
+    add_zone(pdb, 3, "p.test", "WEIRD");
     add_zone(pdb, 4, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.test", "NATIVE");
     sqlite3_close(pdb);
     int sv2[2];
@@ -5609,7 +5610,7 @@ static void test_lookup(void) {
     add_simple_zone(db, 4, 40, "other.test");
     add_simple_zone(db, 5, 50, "UPPER.TEST");
     add_zone(db, 6, "sec.example.test", "SLAVE");
-    add_zone(db, 7, "x.sec.example.test", "PRODUCER");
+    add_zone(db, 7, "x.sec.example.test", "WEIRD");
     add_simple_zone(db, 8, 80, "y.sec.example.test");
     raw_exec(db, "INSERT INTO karidns_domain_views (domain_id, view_name) VALUES (3, 'other'), (2, 'beta'), (2, 'other')");
 
@@ -7321,6 +7322,204 @@ static void test_batches_07(void) {
     sqlite3_close(db);
 }
 
+/* ------------------------------------------------------------------ 0.8 A10: the catalog zone producer (driver reads, the loader's catalog code) */
+typedef struct { int64_t id[16]; char name[16][40]; char type[16][16]; char opt[16][80]; bool has_soa[16]; size_t n; bool stop_at_first; } catm_t;
+static int catm_cb(void *ud, const db_member_row_t *r) {
+    catm_t *m = ud;
+    if (m->n < 16) {
+        m->id[m->n] = r->zone.id;
+        snprintf(m->name[m->n], sizeof(m->name[0]), "%s", r->zone.name ? r->zone.name : "(null)");
+        snprintf(m->type[m->n], sizeof(m->type[0]), "%s", r->zone.type ? r->zone.type : "(null)");
+        snprintf(m->opt[m->n], sizeof(m->opt[0]), "%s", r->options ? r->options : "(null)");
+        m->has_soa[m->n] = r->zone.soa_content != NULL;
+        m->n++;
+    }
+    return m->stop_at_first;
+}
+typedef struct { int64_t id[16]; char cat[16][40]; size_t n; bool stop; } catc_t;
+static int catc_cb(void *ud, int64_t id, const char *cat) {
+    catc_t *c = ud;
+    if (c->n < 16) {
+        c->id[c->n] = id;
+        snprintf(c->cat[c->n], sizeof(c->cat[0]), "%s", cat ? cat : "(null)");
+        c->n++;
+    }
+    return c->stop;
+}
+typedef struct { int64_t id[16]; size_t n; bool stop; } catp_t;
+static int catp_cb(void *ud, const db_zone_row_t *r) {
+    catp_t *c = ud;
+    if (c->n < 16) c->id[c->n++] = r->id;
+    return c->stop;
+}
+
+static void test_catalog_loader(void) {
+    printf("catalog zone producer (0.8 A10): the driver reads, producer_read(), the stamp, the serial, the changes a catalog is made again for\n");
+    char path[600];
+    sqlite3 *db = make_db("cat.db", path, sizeof(path));
+    char *ext = slurp(g_ext_path);
+    CHECK(ext != NULL);
+    if (!db || !ext) return;
+    raw_exec(db, ext);
+    free(ext);
+    add_zone(db, 1, "cat.test", "PRODUCER");
+    add_rec(db, 10, 1, "cat.test", "SOA", "ns1.cat.test host.cat.test 100 7200 3600 1209600 300", 300, -1, 0, NULL);
+    add_rec(db, 11, 1, "cat.test", "NS", "invalid.", 300, -1, 0, NULL);
+    add_rec(db, 12, 1, "version.cat.test", "TXT", "\"9\"", 300, -1, 0, NULL);          /* ignored */
+    add_zone(db, 2, "m1.test", "MASTER");
+    add_rec(db, 20, 2, "m1.test", "SOA", "ns1.m1.test h.m1.test 1 7200 3600 1209600 300", 300, -1, 0, NULL);
+    add_zone(db, 3, "m2.test", "MASTER");
+    add_rec(db, 30, 3, "m2.test", "SOA", "ns1.m2.test h.m2.test 1 7200 3600 1209600 300", 300, -1, 0, NULL);
+    add_zone(db, 4, "n1.test", "NATIVE");
+    add_rec(db, 40, 4, "n1.test", "SOA", "ns1.n1.test h.n1.test 1 7200 3600 1209600 300", 300, -1, 0, NULL);
+    add_zone(db, 5, "p2.test", "producer");                                            /* (the type in any case) */
+    add_rec(db, 50, 5, "p2.test", "SOA", "ns1.p2.test h.p2.test 1 7200 3600 1209600 300", 300, -1, 0, NULL);
+    sqlf(db, "UPDATE domains SET catalog = 'CAT.test.' WHERE id IN (2, 4, 5); UPDATE domains SET catalog = 'cat.test', options = '{\"producer\":{\"unique\":\"x\"}}' WHERE id = 3");
+    char err[400];
+    int rc = 0;
+    db_conn_t *c = open_driver(path, 0, err, sizeof(err), &rc);
+    CHECK(c != NULL && rc == 0);
+    if (!c) return;
+    const db_driver_t *D = &db_driver_sqlite3;
+    db_schema_info_t si;
+    CHECK(D->check_schema(c, &si) == 0);
+    /* the driver: the candidates of a catalog (any case and spelling of its name), with the SOA and the options; the callback may stop; a name too long for a domain name has none */
+    catm_t m;
+    memset(&m, 0, sizeof(m));
+    CHECK(D->scan_catalog_members(c, "cat.test", catm_cb, &m) == 0 && m.n == 4);
+    CHECK(m.id[0] == 2 && m.id[1] == 3 && m.id[2] == 4 && m.id[3] == 5 && strcmp(m.opt[0], "(null)") == 0 && strstr(m.opt[1], "unique") && m.has_soa[0]);
+    CHECK(strcmp(m.type[3], "producer") == 0);
+    memset(&m, 0, sizeof(m));
+    CHECK(D->scan_catalog_members(c, "CAT.TEST.", catm_cb, &m) == 0 && m.n == 4);
+    memset(&m, 0, sizeof(m));
+    m.stop_at_first = true;
+    CHECK(D->scan_catalog_members(c, "cat.test.", catm_cb, &m) == DB_STOPPED && m.n == 1);
+    char longname[1300];
+    memset(longname, 'a', sizeof(longname) - 1);
+    longname[sizeof(longname) - 1] = '\0';
+    memset(&m, 0, sizeof(m));
+    CHECK(D->scan_catalog_members(c, longname, catm_cb, &m) == 0 && m.n == 0);
+    catc_t catc;
+    memset(&catc, 0, sizeof(catc));
+    const int64_t ids[3] = { 2, 3, 99 };
+    CHECK(D->scan_catalogs_in(c, ids, 3, catc_cb, &catc) == 0 && catc.n == 2 && catc.id[0] == 2 && strcmp(catc.cat[0], "CAT.test.") == 0 && strcmp(catc.cat[1], "cat.test") == 0);
+    memset(&catc, 0, sizeof(catc));
+    catc.stop = true;
+    CHECK(D->scan_catalogs_in(c, ids, 3, catc_cb, &catc) == DB_STOPPED && catc.n == 1);
+    CHECK(D->scan_catalogs_in(c, ids, 0, catc_cb, &catc) == -1);
+    catp_t catp;
+    memset(&catp, 0, sizeof(catp));
+    CHECK(D->scan_producers(c, catp_cb, &catp) == 0 && catp.n == 2 && catp.id[0] == 1 && catp.id[1] == 5);
+    memset(&catp, 0, sizeof(catp));
+    catp.stop = true;
+    CHECK(D->scan_producers(c, catp_cb, &catp) == DB_STOPPED && catp.n == 1);
+
+    /* the loader: producer_read() (no snapshot open: it opens one), the catalog, the stamp, the serial */
+    ctx_t x;
+    memset(&x, 0, sizeof(x));
+    x.drv = D;
+    x.conn = c;
+    x.nthreads = 1;
+    x.fetch = true;                                                                  /* (a read that keeps the members of the catalog for producers_affected(); the view's name is "") */
+    zinfo_t z;
+    memset(&z, 0, sizeof(z));
+    z.id = 1;
+    z.name = (char *)"cat.test";
+    z.type = (char *)"PRODUCER";
+    z.canon = (char *)"cat.test.";
+    z.has_serial = true;
+    lprod_t lp;
+    CHECK(producer_read(&x, &z, false, &lp) == 0 && lp.cat != NULL && lp.err == NULL && !x.snap_open);
+    CHECK(pdns_catalog_n_members(lp.cat) == 3 && pdns_catalog_n_excluded(lp.cat) == 1 && pdns_catalog_n_ignored(lp.cat) == 1);        /* m1, m2 (unique x), p2; n1 is NATIVE; the version row */
+    uint32_t dbs = 0;
+    CHECK(pdns_catalog_db_serial(lp.cat, &dbs) && dbs == 100);
+    /* the serial: the first catalog of the process, the same content again, a changed one, the Backend's version, the serial of the database ahead */
+    uint32_t s1 = 0, s2 = 0, s3 = 0;
+    bool ch = false;
+    producer_serial(&x, &z, lp.cat, &s1, &ch);
+    CHECK(ch && pdns_serial_gt(s1, 100));                                           /* the clock is above 100 */
+    producer_serial(&x, &z, lp.cat, &s2, &ch);
+    CHECK(!ch && s2 == s1);
+    x.check = true;
+    producer_serial(&x, &z, lp.cat, &s3, &ch);
+    CHECK(ch && s3 == 100);                                                          /* --check: the serial of the database, nothing remembered */
+    x.check = false;
+    const uint64_t ms1 = pdns_catalog_member_stamp(lp.cat);
+    pdns_catalog_free(lp.cat);
+    free(lp.err);
+    /* a member comes: the stamp and the serial move */
+    add_zone(db, 6, "m3.test", "MASTER");
+    add_rec(db, 60, 6, "m3.test", "SOA", "ns1.m3.test h.m3.test 1 7200 3600 1209600 300", 300, -1, 0, NULL);
+    sqlf(db, "UPDATE domains SET catalog = 'cat.test' WHERE id = 6");
+    uint64_t ms2 = 0;
+    CHECK(producer_stamp(&x, 1, "cat.test", &ms2) == 0 && ms2 != 0 && ms2 != ms1);
+    CHECK(producer_read(&x, &z, false, &lp) == 0 && lp.cat && pdns_catalog_n_members(lp.cat) == 4);
+    z.g_ok = true;                                                                   /* the Backend has a version with a serial above this one: the catalog goes on from it */
+    z.g_serial = s1 + 1000;
+    producer_serial(&x, &z, lp.cat, &s3, &ch);
+    CHECK(ch && pdns_serial_gt(s3, s1 + 1000));
+    z.g_ok = false;
+    pdns_catalog_free(lp.cat);
+    free(lp.err);
+    /* a catalog that cannot be made: no SOA (the zone is refused with the reason), a name that is no name */
+    add_zone(db, 7, "nosoa.test", "PRODUCER");
+    zinfo_t z7 = z;
+    z7.id = 7;
+    z7.name = (char *)"nosoa.test";
+    CHECK(producer_read(&x, &z7, false, &lp) == 0 && lp.cat == NULL && lp.err && strstr(lp.err, "no enabled apex SOA"));
+    free(lp.err);
+    zinfo_t zb = z;
+    zb.name = (char *)"";
+    CHECK(producer_read(&x, &zb, false, &lp) == 0 && lp.cat == NULL && lp.err && strstr(lp.err, "not a valid domain name"));
+    free(lp.err);
+    zb.name = NULL;
+    CHECK(producer_read(&x, &zb, false, &lp) == 0 && lp.cat == NULL && lp.err && strstr(lp.err, "NULL"));
+    free(lp.err);
+    /* the changes a catalog is made again for: a member that left, a domain that names the catalog now, an unrelated one; the catalog is known to this process by now */
+    int64_t *aff = NULL;
+    size_t naff = 0;
+    int64_t chg1[1] = { 2 };
+    usleep(400 * 1000);                                                              /* (the bound for a big catalog is over) */
+    CHECK(producers_prime(&x) == 0);                                                 /* the producers of the source: cat.test, nosoa.test, p2.test; keeps their members */
+    CHECK(producers_affected(&x, chg1, 1, &aff, &naff) == 0 && naff == 1 && aff[0] == 1);
+    free(aff);
+    int64_t chg2[1] = { 4 };                                                         /* n1.test names the catalog (NATIVE): its row changed, so the catalog is looked at again */
+    CHECK(producers_affected(&x, chg2, 1, &aff, &naff) == 0 && naff == 1 && aff[0] == 1);
+    free(aff);
+    sqlf(db, "UPDATE domains SET catalog = NULL WHERE id = 4");
+    CHECK(producers_affected(&x, chg2, 1, &aff, &naff) == 0 && naff == 0);
+    int64_t chg3[1] = { 99 };
+    CHECK(producers_affected(&x, chg3, 1, &aff, &naff) == 0 && naff == 0);
+    /* a catalog of CAT_BIG members is made again at most once in CAT_REGEN_MS */
+    add_zone(db, 8, "m4.test", "MASTER");
+    add_rec(db, 80, 8, "m4.test", "SOA", "ns1.m4.test h.m4.test 1 7200 3600 1209600 300", 300, -1, 0, NULL);
+    sqlf(db, "UPDATE domains SET catalog = 'cat.test' WHERE id = 8");
+    CHECK(producer_read(&x, &z, false, &lp) == 0 && lp.cat);                         /* (it is read, and the process now holds its members) */
+    producer_serial(&x, &z, lp.cat, &s1, &ch);                                       /* ... and its version, made now */
+    CHECK(ch);
+    pdns_catalog_free(lp.cat);
+    free(lp.err);
+    CHECK(producers_affected(&x, chg1, 1, &aff, &naff) == 0 && naff == 0);          /* too soon: put off */
+    CHECK(producers_affected(&x, NULL, 0, &aff, &naff) == 0 && naff == 0);          /* ... and not yet due */
+    usleep(400 * 1000);
+    CHECK(producers_affected(&x, NULL, 0, &aff, &naff) == 0 && naff == 1 && aff[0] == 1);          /* due: made without a change in the log */
+    free(aff);
+    CHECK(producers_affected(&x, NULL, 0, &aff, &naff) == 0 && naff == 0);          /* (and once) */
+    /* the mapping of domains to views: the members of the view "va" are the domains without a row (p2) and those with a row for it (m1, m4) */
+    sqlf(db, "INSERT INTO karidns_domain_views (domain_id, view_name) VALUES (2, 'vb'), (2, 'VA'), (3, 'vb'), (6, 'vb'), (8, 'va')");
+    x.map_view = "va";
+    CHECK(producer_read(&x, &z, false, &lp) == 0 && lp.cat && pdns_catalog_n_members(lp.cat) == 3);
+    pdns_catalog_free(lp.cat);
+    free(lp.err);
+    x.map_view = NULL;
+    /* the serial an entry without a stamp carries (a plain source in the store protocol) */
+    uint32_t es = 0;
+    CHECK(producer_entry_serial(&x, &z, &es) == 0 && es != 0);
+    producers_free(&x);
+    D->close(c);
+    sqlite3_close(db);
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : "tests/db";
     snprintf(g_schema, sizeof(g_schema), "%s/pdns_schema.sqlite3.sql", dir);
@@ -7382,6 +7581,7 @@ int main(int argc, char **argv) {
     test_signer_generation();
     test_store_big_messages();
     test_lookup();
+    test_catalog_loader();
     test_scan_in();
     test_find_zones_classes();
     test_fetch_batch();

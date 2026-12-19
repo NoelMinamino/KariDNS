@@ -5161,6 +5161,15 @@ static bool ho_look(store_t *st, const char *view, const char *zone, store_zone_
   return ok;
 }
 
+bool db_store_zone_serial(const char *view, const char *zone, uint32_t *serial) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (!st || !view || !zone) return false;
+  store_zone_t z;
+  if (!ho_look(st, view, zone, &z) || z.img_len == 0) return false;
+  *serial = z.serial;
+  return true;
+}
+
 /* What the Backend's entry for the zone asks for: the store's record, or the entry of a zone the store cannot name (RC.un). */
 bool db_store_zone_stamp(const char *view, const char *zone, db_stamp_t *out, int64_t *sid) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);

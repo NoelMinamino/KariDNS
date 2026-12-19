@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-19" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-20" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -7399,12 +7399,18 @@ created, transferred from the same masters and removed again like those of a
 configured catalog zone. Masters and key as for \fBSLAVE\fR
 .TP 8
 \fBPRODUCER\fR
-the catalog zone itself is not supported (KariDNS cannot produce a catalog zone
-from the database): it is reported (\fBZONE_FAILED\fR, \fBkarictl dbstatus
-<zone>\fR) and not served, so secondaries that take the catalog from KariDNS do
-not get it. Its member zones (\fBdomains.catalog\fR) are ordinary zones and are
-served, so a PowerDNS database that has catalog zones can be migrated;
-\fBkaricheck db\fR reports the \fBPRODUCER\fR zone as a warning, not an error
+a \fBcatalog zone made from the database\fR (RFC 9432), as PowerDNS 5.1 makes
+it: its own SOA and NS rows, the \fBversion\fR record, and one member node for
+each zone of type \fBMASTER\fR or \fBPRODUCER\fR whose \fBdomains.catalog\fR
+names it (\fBdomains.options\fR
+\fB{"producer":{"unique":...,"coo":...,"group":[...]}}\fR for the
+properties). The serial moves when the member list does, NOTIFY and IXFR follow,
+and the Backend checks the catalog before it serves it. Its other rows are
+ignored. A \fBNATIVE\fR, \fBSLAVE\fR or \fBCONSUMER\fR zone with \fBcatalog\fR
+set is not listed (a warning of \fBkaricheck db\fR, as in PowerDNS); the same
+server cannot also take the catalog from a primary (\fBcatalog\-zones\fR, an
+error of \fBkaricheck db\fR). See karidns-dbloader(8), "CATALOG ZONES
+(PRODUCER)"
 .TP 8
 anything else
 the zone is skipped and reported

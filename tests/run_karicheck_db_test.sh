@@ -107,6 +107,11 @@ zone() {                # zone ID NAME [SERIAL]
     printf "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (%s, '%s', 'SOA', 'ns1.%s hostmaster.%s %s 3600 600 86400 300', 3600, NULL, '0'), (%s, '%s', 'NS', 'ns1.%s', 3600, NULL, '0'), (%s, 'ns1.%s', 'A', '192.0.2.1', 3600, NULL, '0');\n" \
         "$1" "$2" "$2" "$2" "${3:-2024010101}" "$1" "$2" "$2" "$1" "$2"
 }
+prod() {                # prod ID NAME: a catalog producer (0.8 A10) with its SOA and the single NS "invalid." (RFC 9432 4)
+    printf "INSERT INTO domains (id, name, type) VALUES (%s, '%s', 'PRODUCER');\n" "$1" "$2"
+    printf "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (%s, '%s', 'SOA', 'ns1.%s hostmaster.%s 2024010101 3600 600 86400 300', 3600, NULL, '0'), (%s, '%s', 'NS', 'invalid.', 3600, NULL, '0');\n" \
+        "$1" "$2" "$2" "$2" "$1" "$2"
+}
 rec() {                 # rec DOMAIN_ID NAME TYPE CONTENT [TTL|NULL] [PRIO|NULL]
     printf "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) VALUES (%s, '%s', '%s', '%s', %s, %s, '0');\n" "$1" "$2" "$3" "$4" "${5:-3600}" "${6:-NULL}"
 }
@@ -389,18 +394,57 @@ clean "a CONSUMER zone with a master"
 db_reset
 sql "INSERT INTO domains (id, name, type) VALUES (32, 'cat.test', 'PRODUCER')"
 conf; run
-warn "a PRODUCER zone is a warning: the catalog zone is not served, nothing else is wrong" "cat.test.' (domains.id 32): the catalog zone cat.test. is not served (catalog producer zones are not supported yet); its 0 member zones are served; secondaries that take the catalog from KariDNS will not get it"
-status "a PRODUCER zone alone: exit 0 (D9: only the catalog zone itself is missing)" 0
+err "a PRODUCER zone without an SOA record: no catalog can be made (an error)" "cat.test.' (domains.id 32): .*no enabled apex SOA record"
 db_reset
-sql "INSERT INTO domains (id, name, type) VALUES (32, 'cat.test', 'PRODUCER');
+sql "$(prod 32 cat.test)"
+conf; run
+clean "a PRODUCER zone alone: a catalog without members is clean"
+has "the catalog says what it lists" "catalog producer: 0 member(s) listed"
+db_reset
+sql "$(prod 32 cat.test)
+$(zone 34 m1.test)
+$(zone 35 m2.test)
+UPDATE domains SET catalog = 'Cat.Test.', type = 'MASTER' WHERE id IN (34, 35)"
+conf; run
+clean "a PRODUCER zone with two MASTER members (the catalog name in any case, with the dot): clean"
+has "the catalog lists both" "catalog producer: 2 member(s) listed, 0 not listed, 0 zone(s) with this catalog excluded"
+nowarn "the members of a PRODUCER zone have a catalog to name" "domains.catalog names"
+has "the PRODUCER zone and its members are read, no error" "RESULT.*4 zone(s) read, 0 error(s)"
+db_reset
+sql "$(prod 32 cat.test)
 $(zone 34 m1.test)
 $(zone 35 m2.test)
 UPDATE domains SET catalog = 'cat.test' WHERE id IN (34, 35)"
 conf; run
-warn "a PRODUCER zone with members: they are counted as served" "cat.test.' (domains.id 32): the catalog zone cat.test. is not served .*its 2 member zones are served; secondaries"
-status "a PRODUCER zone with members: exit 0" 0
-nowarn "the members of a PRODUCER zone have a catalog to name" "domains.catalog names"
-has "the PRODUCER zone and its members are read, no error" "RESULT.*4 zone(s) read, 0 error(s)"
+warn "NATIVE zones with the catalog are not listed, as in PowerDNS 5.1: the warning says how to list them" "zone 'm1.test' (domains.id 34) has catalog 'cat.test' but is of type NATIVE: it is not listed, as in PowerDNS 5.1 (change the type to MASTER to list it)"
+has "both are counted as excluded" "catalog producer: 0 member(s) listed, 0 not listed, 2 zone(s) with this catalog excluded for their type"
+status "NATIVE members: a warning only, exit 0" 0
+db_reset
+sql "$(prod 32 cat.test)
+$(rec 32 version.cat.test TXT '"9"')
+$(rec 32 x.cat.test A 192.0.2.7)
+$(zone 34 m1.test)
+UPDATE domains SET catalog = 'cat.test', type = 'MASTER', options = '{\"producer\":{\"unique\":\"two.labels\",\"coo\":\"\"}}' WHERE id = 34"
+conf; run
+warn "rows of the catalog zone itself other than the SOA and NS are ignored, a unique id that is no label leaves the member out" "other row(s) of the catalog zone itself are ignored"
+has "the unique id that is no label is said" "the unique id in domains.options is not usable; not listed"
+has "no member is listed" "catalog producer: 0 member(s) listed, 1 not listed"
+db_reset
+sql "$(prod 32 cat.test)"
+conf "" 'zone "cat.test" { type secondary; primaries { 192.0.2.9; }; catalog-zone yes; };'; run
+err "a catalog that the same server makes from the database and takes from a primary (catalog-zones): an error, the members would clash" "consumes this zone as a catalog (catalog-zones) and the database produces it"
+db_reset
+sql "$(prod 32 cat.test)"
+conf "" 'zone "cat.test" { type primary; file "/nonexistent/cat.zone"; };'; run
+has "a zone file of the same name only hides the database zone (D-PRIO, a warning), it is no catalog consumer" "D-PRIO: .*has a zone with this name in the configuration"
+hasnt "... and is not the error of the consumed catalog" "consumes this zone as a catalog"
+db_reset
+sql "$(prod 32 cat.test)
+$(prod 36 other.test)
+UPDATE domains SET catalog = 'cat.test' WHERE id = 36"
+conf; run
+clean "a PRODUCER zone is a member of another catalog (PowerDNS lists it with the group pdns-member-catalog)"
+has "the first catalog lists it" "catalog producer: 1 member(s) listed"
 db_reset
 sql "$(zone 33 member.test)
 UPDATE domains SET catalog = 'nocat.test' WHERE id = 33"

@@ -309,7 +309,7 @@ A line that is neither `a` nor `u`, a TAB and a name of 1 to 1024 octets, or mor
 
 ## EXPORT OUTPUT
 
-`export <zone>` writes to standard output; `export <zone> <file>` writes the file (`-` is standard output). `<zone>` is a name with or without the final dot, in any case. Only primary zones (`NATIVE`, `MASTER`) have records the server serves; a `SLAVE`, `CONSUMER` or `PRODUCER` zone is `db.export.zone-type`. A zone with a row in `cryptokeys` but without `PRESIGNED` is refused (the server does not serve it: online signing is not supported).
+`export <zone>` writes to standard output; `export <zone> <file>` writes the file (`-` is standard output). `<zone>` is a name with or without the final dot, in any case. Only zones that have rows of their own (`NATIVE`, `MASTER`, and `PRODUCER`: a catalog zone made from the database exports its SOA, NS and whatever else its rows hold, not the generated version and member nodes) are exported; a `SLAVE` or `CONSUMER` zone is `db.export.zone-type`. A zone with a row in `cryptokeys` but without `PRESIGNED` is refused (the server does not serve it: online signing is not supported).
 
 The BIND text is `$ORIGIN`, `$TTL` (the TTL most records have), the tag definitions, then one record per line: owners relative to the zone (`@` for the apex), names inside the zone in RDATA relative, other names absolute with the dot, TTL written when it differs from `$TTL`, strings quoted, long base64 / hex blobs not wrapped. Every name, string and tag that comes from the database is escaped, so no value can end its line, start a directive or a comment or open a group; a record the format cannot hold makes the export fail and names it (`record 12 (www.example.test. A): ...`).
 

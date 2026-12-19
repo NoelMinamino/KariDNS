@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-18" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-20" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -967,6 +967,19 @@ server, the loader starts from the cursor the Backend sends in \fBCONFIG\fR,
 which is the last one the store made durable: a batch that was not recorded is
 read again either way.
 .IP \(bu 2
+\fBCatalog zones made from the database\fR (\fBKDB_FEAT_CATPROD\fR, HELLO bit
+0x100; section "CATALOG ZONES (PRODUCER)"). The Backend tells a loader with the
+bit in \fBCONFIG\fR tag 13 that it takes the \fBZONE_BEGIN\fR flag
+\fBKDB_ZF_CATALOG_PRODUCED\fR (0x40; a zone image of a primary zone, never a
+summary) and sends \fBFETCH_REQ\fR tag 10, the SOA serial of the version the
+store holds of the zone (only for a body, mode 0): the loader makes a changed
+catalog's serial from it. The stamp of a producer in a \fBMANIFEST\fR or
+\fBCHANGES\fR entry is its \fBkaridns_zone_state\fR generation XOR 64 bits of
+the digest of its member list, so that a member that changes makes the Backend
+fetch the catalog; a loader that starts again at the cursor of the change log
+reads the producers (and their members) before its first drain, to know whose
+changes to watch. The flag from a loader without the bit is a protocol error.
+.IP \(bu 2
 \fBSecondary and catalog zones\fR are heap zones (the Backend transfers them
 from their masters); the store keeps a record for each, flagged \fInonstore\fR,
 that no query finds and that only makes the next start load the zone again (it
@@ -1232,6 +1245,159 @@ therefore pick different rows. \fBkaricheck db\fR (\fBkaridns\-dbloader
 \-\-check\fR) warns about every pair of \fBdomains\fR rows of one source whose
 names are equal ignoring case, with both \fBdomains.id\fR values (both drivers);
 fix the data, do not rely on either row.
+.SH CATALOG ZONES (PRODUCER)
+A zone of \fBdomains.type\fR \fBPRODUCER\fR is a catalog zone (RFC 9432) that
+the loader \fBmakes from the database\fR, as PowerDNS 5.1 does: the secondaries
+that take the catalog (BIND \fBcatalog\-zones\fR, Knot, NSD, PowerDNS
+\fBCONSUMER\fR, another KariDNS) learn the member zones from it. It goes to the
+Backend like any primary zone (a zone image), is served, transferred (AXFR /
+IXFR, TSIG, \fBallow\-transfer\fR) and announced (NOTIFY) like any primary zone
+of the database, and needs no setting of its own. The schema and the triggers
+are the PowerDNS ones: a database that PowerDNS 5.1 serves as a producer works
+as it is.
+.PP
+\fBWhat the catalog holds\fR (\fBP\fR is the producer):
+.PP
+.TS
+lbw(35) lbw(36)
+lw(35) lw(36).
+\&Record	\&Where it comes from
+_
+\&\fBP SOA\fR, \fBP NS\fR	T{
+the enabled \fBSOA\fR and apex \fBNS\fR rows of \fBP\fR in \fBrecords\fR. With
+no \fBNS\fR row the single record \fBP 0 IN NS invalid.\fR is made (RFC 9432
+4). A producer without an enabled apex \fBSOA\fR is refused (\fBZONE_FAILED\fR,
+\fBkaricheck db\fR error); its members are served as ordinary zones.
+T}
+\&\fBversion.P 0 IN TXT "2"\fR	\&made (RFC 9432 4.2.1).
+\&\fB<unique>.zones.P 0 IN PTR <member>.\fR	\&one for each member (RFC 9432 4.1).
+T{
+\fBcoo.<unique>.zones.P 0 IN PTR <name>.\fR
+T}	T{
+the \fBcoo\fR property of the member (RFC 9432 4.3.1).
+T}
+T{
+\fBgroup.<unique>.zones.P 0 IN TXT "<group>"\fR
+T}	T{
+one for each group of the member (RFC 9432 4.3.2).
+T}
+.TE
+.PP
+Every other row of \fBP\fR in \fBrecords\fR (a \fBversion\fR, a \fBzones\fR
+node, an \fBA\fR record, ...) is \fBignored\fR, as in PowerDNS: only the
+generated content is the catalog. \fBkaricheck db\fR says how many rows are
+ignored. The generated records have TTL 0 (RFC 9432 4.1: no meaning).
+.PP
+\fBThe members\fR of \fBP\fR are the rows of \fBdomains\fR whose \fBcatalog\fR
+names \fBP\fR (in any case, with or without the final dot), whose \fBtype\fR is
+\fBMASTER\fR or \fBPRODUCER\fR (the types PowerDNS 5.1.4 lists), that have an
+enabled apex \fBSOA\fR, and that the view serves (\fBkaridns_domain_views\fR: a
+domain without a row, or with a row for this view). A \fBNATIVE\fR, \fBSLAVE\fR
+or \fBCONSUMER\fR zone that has \fBcatalog\fR set is \fBnot listed\fR, as in
+PowerDNS: \fBkaridns\-dbloader \-\-check\fR and \fBkaricheck db\fR say so for
+each (the first three, then a count) and how to list it (change the type to
+\fBMASTER\fR). A member of type \fBPRODUCER\fR gets the group
+\fBpdns\-member\-catalog\fR (as PowerDNS gives it). A zone that names itself as
+its catalog is not listed (PowerDNS fails the transfer of such a catalog;
+KariDNS never makes a broken catalog). Two rows of one name (names that differ
+in case only) are listed once, the lowest id.
+.PP
+\fBThe node name \fB<unique>\fB\fR is what a consumer recognises a member by
+(RFC 9432 4.1, 5.4: a changed name is the removal of the member, with the
+\fBdeletion of its data on the consumer\fR, and its addition). The loader makes
+the name PowerDNS 5.1.4 makes, so a migration from PowerDNS keeps every member's
+name and no consumer resets a member: the base32hex (lower case, 32 characters,
+no padding) of \fBSHA\-1(wire form of the member's name in lower case | the
+domains.id of the member as decimal text)\fR, i.e. the NSEC3 hash of RFC 5155
+with no iterations and the id as the salt. It does not depend on the producer,
+on \fBcatalog\fR or on \fBoptions\fR. \fBA member whose row is deleted and
+created again has a new id and so a new name\fR, as with PowerDNS: the consumers
+remove and add it (RFC 9432 5.5 says how to move a member without that: put
+\fBcoo\fR in the old catalog's member first).
+.PP
+\fB\fBdomains.options\fB\fR is a JSON text; the properties are under
+\fBproducer\fR:
+\fB{"producer":{"unique":"<label>","coo":"<name>","group":["g1","g2"]}}\fR. Other
+keys (\fBconsumer\fR, ...) are ignored. \fBunique\fR replaces the computed name
+(one label of 1 to 63 printable characters without a dot, a blank, a quote, a
+parenthesis, a semicolon, a backslash, \fB@\fR or \fB$\fR; its case is kept);
+\fBcoo\fR is the new catalog of the member (a domain name; an empty one is
+ignored with a warning and never written as \fBPTR .\fR); \fBgroup\fR is a list
+of strings of at most 255 octets, sorted and without duplicates. The text is
+\fBuntrusted\fR: a text that is not a JSON object loses all its properties; a
+property of the wrong type is dropped; a \fBunique\fR that is not a string, is
+no label, or is the one of another member leaves the member out (both members,
+for a name two have) (a catalog with such a node would be broken, RFC 9432 4.1,
+5.1; PowerDNS fails the transfer); every case is a warning of \fB\-\-check\fR
+and in the log, never a broken catalog. The reader is fuzzed
+(\fBtests/fuzz/fuzz_pdns_catalog.c\fR).
+.PP
+\fBThe serial\fR is made by the rule RFC 1982 gives for a serial that is made
+from the clock (as BIND \fBserial\-update\-method unixtime\fR): when the content
+changed (a member came, left or changed a property, or an own row of the catalog
+changed; the serial of the row is not part of the content) the new serial is the
+highest (RFC 1982 arithmetic) of the serial in the SOA row, \fBthe serial the
+Backend has + 1\fR and the clock (unix seconds). The serial in the SOA row
+(\fB2026121901\fR style serials are common) only moves the catalog when it is
+ahead. When the content is the same the Backend's serial stays. The Backend's
+serial is the one in its inventory (\fBstore none\fR) or comes with the fetch
+request (FETCH_REQ tag 10, \fBKDB_FEAT_CATPROD\fR); a loader that starts again
+has no digest to compare, so it gives the first catalog it makes a new serial
+(one extra change of the serial per restart of the loader, never a serial that
+goes back; a restart of the whole server with the zone store keeps the version
+it has until a member changes). With \fBstore none\fR a restart of the server
+forgets the serial: the catalog starts again at the highest of the SOA row and
+the clock, so keep the serial of the catalog's SOA row \fBbelow the clock\fR (1
+will do): then it is the clock, which never goes back, and a serial in the style
+of \fB2026121901\fR (above the clock) would make a secondary that saw a higher
+one wait until the clock passes it. NOTIFY goes to the secondaries when the
+serial changes (\fBalso\-notify\fR, the zone's settings), and IXFR gives them
+the difference: one \fBPTR\fR for one member that came or left.
+.PP
+\fBChange detection.\fR The loader remembers the members of the version it made
+last (\fBdomains.id\fR of each). A change of the change log (or of the serial,
+for a database without a change log) names a domain: a catalog is made again
+when that domain was a member, or its \fBcatalog\fR names the catalog
+now. Nothing is needed in the schema or in the triggers. A start of the loader,
+\fBkarictl reload\fR and a gap in the change log compare everything: every
+producer is read. With the store protocol the stamp of the producer (the version
+stamp that tells the Backend a body is needed) is its \fBkaridns_zone_state\fR
+generation XOR 64 bits of the digest of its member list, so the Backend fetches
+the catalog when a member changes though no row of the producer did.
+.PP
+\fBWhat the Backend checks.\fR The loader marks the zone (\fBZONE_BEGIN\fR flag
+\fBKDB_ZF_CATALOG_PRODUCED\fR, negotiated by \fBKDB_FEAT_CATPROD\fR) and the
+Backend, which trusts the loader no more than any input, reads the image as a
+consumer would (the checks of \fBdns_catalog_zone.c\fR): exactly one
+\fBversion\fR TXT \fB"2"\fR, an NS at the apex, exactly one PTR at every member
+node, no two nodes for one member, at most one \fBcoo\fR for a member. A catalog
+that fails is \fBrefused\fR and the zone keeps its last good version (\fBkarictl
+dbstatus <zone>\fR: \fBrejected\fR, with the reason). \fBkarictl dbstatus
+<zone>\fR shows \fBcatalog producer: N member(s), serial S\fR for a catalog that
+was accepted from the loader; a catalog that came out of the zone store (the
+zone is attached on demand) shows \fBcatalog zone: N member(s) ...\fR after the
+same checks of the image.
+.PP
+\fBWhat is not done.\fR The same server cannot make a catalog from the database
+and take it from a primary (\fBcatalog\-zones { zone "P"; };\fR): \fBkaricheck
+db\fR reports it as an error (\fBdb.catalog.consumed\fR). A hand-written catalog
+zone file is a primary zone as before; the two are not mixed. A zone that is a
+member of two catalogs in PowerDNS terms (a column holds one value) is a member
+of one. A catalog is read from the database once for each change batch (the
+loader's \fBauto\-reload\fR coalescing, \fBcoalesce\fR), never once for each
+member, and a catalog of \fB1000 members or more is made at most once in 5
+seconds\fR because of changes of its members: a change that comes sooner waits
+for the rest of the 5 seconds (and the changes that come meanwhile are one
+version); a change of the rows of the catalog itself is not held back. The bound
+is fixed (\fBcatalog\-regen\-interval\fR is not a setting). A catalog costs the
+time of reading its members: the query compares \fBlower(domains.catalog)\fR, so
+the index of the PowerDNS schema on \fBcatalog\fR is not used and the
+\fBdomains\fR table is scanned (the numbers are in "MEASUREMENTS").
+.PP
+\fBkaridns\-zone export <catalog>\fR writes the \fBrows\fR of the producer (its
+SOA, its NS, whatever else the table holds), not the generated catalog: the
+version and the member nodes are not rows; \fBimport\fR into a zone of this type
+writes rows as for any zone.
 .SH MIGRATING FROM POWERDNS
 This section follows an operator of a PowerDNS 5.1 \fBgsqlite3\fR / \fBgpgsql\fR
 database from "KariDNS reads it as it is" to "KariDNS has everything it has to
@@ -1318,8 +1484,9 @@ What PowerDNS does and KariDNS does not is in the other sections: a zone with
 \fBcryptokeys\fR rows that are not \fBPRESIGNED=1\fR (PowerDNS would sign
 online) is an error of \fBkaricheck db\fR and is not served (KariDNS serves
 signed data only; \fBkaricheck(8)\fR, "Database checks");
-\fBENABLE\-LUA\-RECORDS=1\fR rejects the zone; the catalog \fBPRODUCER\fR zone
-itself is not served (\fBkaricheck db\fR, karicheck(8)).
+\fBENABLE\-LUA\-RECORDS=1\fR rejects the zone; a catalog \fBPRODUCER\fR zone is
+made from the database like PowerDNS makes it (section "CATALOG ZONES
+(PRODUCER)").
 .PP
 \fB2. Everything, step by step.\fR Once per database and data schema; every file
 can be applied again (they create what is missing and replace functions). The

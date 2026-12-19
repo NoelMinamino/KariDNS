@@ -2077,7 +2077,7 @@ int pdns_zone_encode_image(pdns_zone_t *z, const pdns_kdb_params_t *p, pdns_emit
         kdb_enc_i64(&enc, 3, p->source_id) != 0 || kdb_enc_u8(&enc, 4, p->zone_kind) != 0 ||
         kdb_enc_u32(&enc, 5, z->serial) != 0 ||
         kdb_enc_u32(&enc, 6, (z->flags & PDNS_F_PRESIGNED ? KDB_ZF_PRESIGNED : 0) | (z->has_ext ? KDB_ZF_EXTENDED : 0) |
-                             (img->flags & ZONE_IMAGE_F_TINYDNS ? KDB_ZF_TINYDNS : 0) | KDB_ZF_IMAGE | (p->zflags & KDB_ZF_SIGNER_WAIT)) != 0 ||
+                             (img->flags & ZONE_IMAGE_F_TINYDNS ? KDB_ZF_TINYDNS : 0) | KDB_ZF_IMAGE | (p->zflags & (KDB_ZF_SIGNER_WAIT | KDB_ZF_CATALOG_PRODUCED))) != 0 ||
         kdb_enc_u64(&enc, 7, img->n_rrs) != 0 || kdb_enc_bytes(&enc, 8, digest, KDB_DIGEST_LEN) != 0 ||
         (z->settings && *z->settings && kdb_enc_str(&enc, 9, z->settings) != 0) ||
         (profile && *profile && kdb_enc_str(&enc, 10, profile) != 0) ||
@@ -2103,4 +2103,1013 @@ out:
     kdb_enc_free(&enc);
     zone_image_free(img);
     return rc;
+}
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* catalog zone PRODUCER (0.8 A10, RFC 9432): see dns_pdns_reader.h                                               */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+/* RFC 1982 3.2: s1 > s2 */
+bool pdns_serial_gt(uint32_t a, uint32_t b) {
+    return (a < b && b - a > 0x80000000u) || (a > b && a - b < 0x80000000u);
+}
+
+uint32_t pdns_catalog_next_serial(uint32_t db_serial, bool have_cur, uint32_t cur_serial, uint32_t now_unix) {
+    uint32_t s = db_serial;
+    if (have_cur && pdns_serial_gt(cur_serial + 1u, s)) s = cur_serial + 1u;
+    if (pdns_serial_gt(now_unix, s)) s = now_unix;
+    return s;
+}
+
+bool pdns_catalog_default_unique(const char *name, int64_t id, char out[33]) {
+    presigned_n3param_t p;
+    memset(&p, 0, sizeof(p));
+    int n = snprintf((char *)p.salt, sizeof(p.salt), "%lld", (long long)id);
+    if (!name || n <= 0 || n >= (int)sizeof(p.salt)) return false;
+    p.salt_len = (uint8_t)n;
+    p.iterations = 0;
+    return presigned_nsec3_hash(name, &p, out);
+}
+
+bool pdns_catalog_unique_ok(const char *s) {
+    if (!s) return false;
+    size_t n = strlen(s);
+    if (n == 0 || n > PDNS_CATALOG_UNIQUE_MAX) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 0x20 || c >= 0x7F) return false;
+        if (strchr(".\\\"();@$", c)) return false;
+    }
+    return true;
+}
+
+/* ---- a small strict JSON reader (RFC 8259): only what the options need; depth and size are bounded ---- */
+typedef struct { const unsigned char *p, *end; } cjs_t;
+#define CJS_DEPTH 16
+
+static void cjs_ws(cjs_t *j) {
+    while (j->p < j->end && (*j->p == ' ' || *j->p == '\t' || *j->p == '\n' || *j->p == '\r')) j->p++;
+}
+
+static int cjs_hex4(const unsigned char *s, unsigned *v) {
+    unsigned x = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned char c = s[i];
+        unsigned d;
+        if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (unsigned)(c - 'A' + 10);
+        else return -1;
+        x = x << 4 | d;
+    }
+    *v = x;
+    return 0;
+}
+
+/* a string at j->p (the opening quote).  *out: malloc'ed UTF-8 text, NUL ended (it has no NUL inside).  0, -1 syntax, -2 out of memory */
+static int cjs_string(cjs_t *j, char **out) {
+    *out = NULL;
+    if (j->p >= j->end || *j->p != '"') return -1;
+    j->p++;
+    size_t room = (size_t)(j->end - j->p);
+    char *b = malloc(room + 1);
+    if (!b) return -2;
+    size_t n = 0;
+    for (;;) {
+        if (j->p >= j->end) goto bad;
+        unsigned char c = *j->p++;
+        if (c == '"') break;
+        if (c < 0x20) goto bad;
+        if (c != '\\') {
+            b[n++] = (char)c;
+            continue;
+        }
+        if (j->p >= j->end) goto bad;
+        c = *j->p++;
+        switch (c) {
+        case '"': case '\\': case '/': b[n++] = (char)c; break;
+        case 'b': b[n++] = '\b'; break;
+        case 'f': b[n++] = '\f'; break;
+        case 'n': b[n++] = '\n'; break;
+        case 'r': b[n++] = '\r'; break;
+        case 't': b[n++] = '\t'; break;
+        case 'u': {
+            unsigned v, w;
+            if (j->end - j->p < 4 || cjs_hex4(j->p, &v) != 0) goto bad;
+            j->p += 4;
+            if (v >= 0xD800 && v <= 0xDBFF) {                    /* a high surrogate needs its low one (RFC 8259 7) */
+                if (j->end - j->p < 6 || j->p[0] != '\\' || j->p[1] != 'u' || cjs_hex4(j->p + 2, &w) != 0 || w < 0xDC00 || w > 0xDFFF) goto bad;
+                j->p += 6;
+                v = 0x10000u + ((v - 0xD800u) << 10) + (w - 0xDC00u);
+            } else if (v >= 0xDC00 && v <= 0xDFFF) {
+                goto bad;
+            }
+            if (v == 0) goto bad;                                /* no NUL in a name or a group */
+            if (v < 0x80) {
+                b[n++] = (char)v;
+            } else if (v < 0x800) {
+                b[n++] = (char)(0xC0 | v >> 6);
+                b[n++] = (char)(0x80 | (v & 0x3F));
+            } else if (v < 0x10000) {
+                b[n++] = (char)(0xE0 | v >> 12);
+                b[n++] = (char)(0x80 | ((v >> 6) & 0x3F));
+                b[n++] = (char)(0x80 | (v & 0x3F));
+            } else {
+                b[n++] = (char)(0xF0 | v >> 18);
+                b[n++] = (char)(0x80 | ((v >> 12) & 0x3F));
+                b[n++] = (char)(0x80 | ((v >> 6) & 0x3F));
+                b[n++] = (char)(0x80 | (v & 0x3F));
+            }
+            break;
+        }
+        default: goto bad;
+        }
+    }
+    b[n] = '\0';
+    *out = b;
+    return 0;
+bad:
+    free(b);
+    return -1;
+}
+
+static int cjs_number(cjs_t *j) {
+    const unsigned char *s = j->p;
+    if (j->p < j->end && *j->p == '-') j->p++;
+    if (j->p >= j->end) return -1;
+    if (*j->p == '0') {
+        j->p++;
+    } else if (*j->p >= '1' && *j->p <= '9') {
+        while (j->p < j->end && *j->p >= '0' && *j->p <= '9') j->p++;
+    } else {
+        return -1;
+    }
+    if (j->p < j->end && *j->p == '.') {
+        j->p++;
+        if (j->p >= j->end || *j->p < '0' || *j->p > '9') return -1;
+        while (j->p < j->end && *j->p >= '0' && *j->p <= '9') j->p++;
+    }
+    if (j->p < j->end && (*j->p == 'e' || *j->p == 'E')) {
+        j->p++;
+        if (j->p < j->end && (*j->p == '+' || *j->p == '-')) j->p++;
+        if (j->p >= j->end || *j->p < '0' || *j->p > '9') return -1;
+        while (j->p < j->end && *j->p >= '0' && *j->p <= '9') j->p++;
+    }
+    return j->p > s ? 0 : -1;
+}
+
+static int cjs_lit(cjs_t *j, const char *w) {
+    size_t n = strlen(w);
+    if ((size_t)(j->end - j->p) < n || memcmp(j->p, w, n) != 0) return -1;
+    j->p += n;
+    return 0;
+}
+
+/* any value, skipped (but checked) */
+static int cjs_value(cjs_t *j, int depth) {
+    if (depth > CJS_DEPTH) return -1;
+    cjs_ws(j);
+    if (j->p >= j->end) return -1;
+    switch (*j->p) {
+    case '"': {
+        char *s;
+        int rc = cjs_string(j, &s);
+        free(s);
+        return rc;
+    }
+    case '{':
+    case '[': {
+        const bool obj = *j->p == '{';
+        const unsigned char close = obj ? '}' : ']';
+        j->p++;
+        cjs_ws(j);
+        if (j->p < j->end && *j->p == close) {
+            j->p++;
+            return 0;
+        }
+        for (;;) {
+            if (obj) {
+                char *k;
+                cjs_ws(j);
+                int rc = cjs_string(j, &k);
+                free(k);
+                if (rc != 0) return rc;
+                cjs_ws(j);
+                if (j->p >= j->end || *j->p != ':') return -1;
+                j->p++;
+            }
+            int rc = cjs_value(j, depth + 1);
+            if (rc != 0) return rc;
+            cjs_ws(j);
+            if (j->p >= j->end) return -1;
+            if (*j->p == ',') {
+                j->p++;
+                continue;
+            }
+            if (*j->p == close) {
+                j->p++;
+                return 0;
+            }
+            return -1;
+        }
+    }
+    case 't': return cjs_lit(j, "true");
+    case 'f': return cjs_lit(j, "false");
+    case 'n': return cjs_lit(j, "null");
+    default: return cjs_number(j);
+    }
+}
+
+static int cmp_strp(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static void props_warn(pdns_catalog_props_t *p, const char *w) {
+    if (!p->warn[0]) snprintf(p->warn, sizeof(p->warn), "%s", w);
+}
+
+void pdns_catalog_props_free(pdns_catalog_props_t *p) {
+    if (!p) return;
+    free(p->unique);
+    free(p->coo);
+    for (size_t i = 0; i < p->n_group; i++) free(p->group[i]);
+    free(p->group);
+    memset(p, 0, sizeof(*p));
+}
+
+/* the "group" array at j->p ('['): the strings are kept (sorted later), other elements dropped.  0, -1 syntax, -2 out of memory */
+static int cjs_group(cjs_t *j, pdns_catalog_props_t *p, size_t *gcap) {
+    j->p++;
+    cjs_ws(j);
+    if (j->p < j->end && *j->p == ']') {
+        j->p++;
+        return 0;
+    }
+    for (;;) {
+        int rc;
+        cjs_ws(j);
+        if (j->p < j->end && *j->p == '"') {
+            char *s;
+            rc = cjs_string(j, &s);
+            if (rc == 0) {
+                if (strlen(s) > PDNS_CATALOG_GROUP_MAX) {
+                    free(s);
+                    props_warn(p, "options: a group is longer than 255 octets; dropped");
+                } else if (p->n_group >= PDNS_CATALOG_GROUPS_MAX) {
+                    free(s);
+                    props_warn(p, "options: more than 64 groups; the rest is dropped");
+                } else {
+                    if (p->n_group >= *gcap) {
+                        size_t nc = *gcap ? *gcap * 2 : 4;
+                        char **ng = realloc(p->group, nc * sizeof(*ng));
+                        if (!ng) {
+                            free(s);
+                            return -2;
+                        }
+                        p->group = ng;
+                        *gcap = nc;
+                    }
+                    p->group[p->n_group++] = s;
+                }
+            }
+        } else {
+            rc = cjs_value(j, 2);
+            if (rc == 0) props_warn(p, "options: a group that is not a string is dropped");
+        }
+        if (rc != 0) return rc;
+        cjs_ws(j);
+        if (j->p >= j->end) return -1;
+        if (*j->p == ',') {
+            j->p++;
+            continue;
+        }
+        if (*j->p == ']') {
+            j->p++;
+            return 0;
+        }
+        return -1;
+    }
+}
+
+/* the "producer" object (RFC 8259 4); keys of other names are skipped.  0, -1 syntax, -2 out of memory */
+static int cjs_producer(cjs_t *j, pdns_catalog_props_t *p) {
+    j->p++;                                                    /* '{' */
+    cjs_ws(j);
+    if (j->p < j->end && *j->p == '}') {
+        j->p++;
+        return 0;
+    }
+    size_t gcap = 0;
+    for (;;) {
+        char *key;
+        cjs_ws(j);
+        int rc = cjs_string(j, &key);
+        if (rc != 0) return rc;
+        cjs_ws(j);
+        if (j->p >= j->end || *j->p != ':') {
+            free(key);
+            return -1;
+        }
+        j->p++;
+        cjs_ws(j);
+        if (j->p >= j->end) {
+            free(key);
+            return -1;
+        }
+        if (strcmp(key, "unique") == 0 || strcmp(key, "coo") == 0) {
+            const bool is_unique = key[0] == 'u';
+            if (*j->p == '"') {
+                char *s;
+                rc = cjs_string(j, &s);
+                if (rc == 0) {
+                    char **slot = is_unique ? &p->unique : &p->coo;
+                    free(*slot);                                   /* (a key that comes twice: the last wins, as in PowerDNS's map) */
+                    *slot = s;
+                    if (is_unique) p->unique_bad = false;
+                }
+            } else {
+                rc = cjs_value(j, 1);
+                if (rc == 0) {
+                    if (is_unique) {
+                        free(p->unique);
+                        p->unique = NULL;
+                        p->unique_bad = true;
+                        props_warn(p, "options: unique is not a string");
+                    } else {
+                        free(p->coo);
+                        p->coo = NULL;
+                        props_warn(p, "options: coo is not a string; dropped");
+                    }
+                }
+            }
+        } else if (strcmp(key, "group") == 0) {
+            for (size_t i = 0; i < p->n_group; i++) free(p->group[i]);                    /* (the last wins) */
+            p->n_group = 0;
+            if (*j->p == '[') {
+                rc = cjs_group(j, p, &gcap);
+            } else {
+                rc = cjs_value(j, 1);
+                if (rc == 0) props_warn(p, "options: group is not an array; dropped");
+            }
+        } else {
+            rc = cjs_value(j, 1);
+        }
+        free(key);
+        if (rc != 0) return rc;
+        cjs_ws(j);
+        if (j->p >= j->end) return -1;
+        if (*j->p == ',') {
+            j->p++;
+            continue;
+        }
+        if (*j->p == '}') {
+            j->p++;
+            return 0;
+        }
+        return -1;
+    }
+}
+
+/* the top-level object: only the key "producer" (an object) is read.  0, -1 syntax, -2 out of memory */
+static int cjs_top(cjs_t *j, pdns_catalog_props_t *p) {
+    cjs_ws(j);
+    if (j->p >= j->end || *j->p != '{') return -1;
+    j->p++;
+    cjs_ws(j);
+    if (j->p < j->end && *j->p == '}') {
+        j->p++;
+    } else {
+        for (;;) {
+            char *key;
+            cjs_ws(j);
+            int rc = cjs_string(j, &key);
+            if (rc != 0) return rc;
+            cjs_ws(j);
+            if (j->p >= j->end || *j->p != ':') {
+                free(key);
+                return -1;
+            }
+            j->p++;
+            cjs_ws(j);
+            if (strcmp(key, "producer") == 0 && j->p < j->end && *j->p == '{') {
+                pdns_catalog_props_free(p);                  /* (the last "producer" wins) */
+                rc = cjs_producer(j, p);
+            } else {
+                if (strcmp(key, "producer") == 0) props_warn(p, "options: producer is not an object; ignored");
+                rc = cjs_value(j, 1);
+            }
+            free(key);
+            if (rc != 0) return rc;
+            cjs_ws(j);
+            if (j->p >= j->end) return -1;
+            if (*j->p == ',') {
+                j->p++;
+                continue;
+            }
+            if (*j->p == '}') {
+                j->p++;
+                break;
+            }
+            return -1;
+        }
+    }
+    cjs_ws(j);
+    return j->p == j->end ? 0 : -1;                          /* text after the object is no JSON text */
+}
+
+int pdns_catalog_options_parse(const char *json, pdns_catalog_props_t *p) {
+    memset(p, 0, sizeof(*p));
+    if (!json) return 0;
+    size_t n = strlen(json);
+    if (n == 0) return 0;
+    if (n > PDNS_CATALOG_OPTIONS_MAX) {
+        p->json_bad = true;
+        props_warn(p, "options: longer than 65535 octets; ignored");
+        return 0;
+    }
+    cjs_t j = { (const unsigned char *)json, (const unsigned char *)json + n };
+    int rc = cjs_top(&j, p);
+    if (rc == -2) {
+        pdns_catalog_props_free(p);
+        return -1;
+    }
+    if (rc != 0) {                                                      /* malformed: no properties at all */
+        pdns_catalog_props_free(p);
+        p->json_bad = true;
+        props_warn(p, "options: not a JSON object; the properties are ignored");
+        return 0;
+    }
+    if (p->unique && !pdns_catalog_unique_ok(p->unique)) {
+        free(p->unique);
+        p->unique = NULL;
+        p->unique_bad = true;
+        props_warn(p, "options: unique is not one label (1 to 63 printable characters without '.')");
+    }
+    if (p->coo) {
+        char abs[DNS_NAME_TEXT_SIZE];
+        if (p->coo[0] == '\0') {
+            free(p->coo);
+            p->coo = NULL;
+            props_warn(p, "options: coo is empty; ignored (never written as a PTR to the root)");
+        } else if (pdns_text_check(p->coo, strlen(p->coo), true) != NULL || !pdns_apex_name(p->coo, abs) || strcmp(abs, ".") == 0) {
+            free(p->coo);
+            p->coo = NULL;
+            props_warn(p, "options: coo is not a domain name; dropped");
+        } else {
+            char *c = strdup(abs);
+            free(p->coo);
+            p->coo = c;
+            if (!c) {
+                pdns_catalog_props_free(p);
+                return -1;
+            }
+        }
+    }
+    if (p->n_group > 1) {                                               /* std::set<std::string>: byte order, no duplicates */
+        qsort(p->group, p->n_group, sizeof(char *), cmp_strp);
+        size_t w = 1;
+        for (size_t i = 1; i < p->n_group; i++) {
+            if (strcmp(p->group[i], p->group[w - 1]) == 0) free(p->group[i]);
+            else p->group[w++] = p->group[i];
+        }
+        p->n_group = w;
+    }
+    return 0;
+}
+
+/* ---- the catalog ---- */
+typedef struct {
+    int64_t id;
+    char *name;                         /* canonical absolute */
+    char *unique;
+    char *coo;                          /* canonical absolute, or NULL */
+    char **groups;
+    size_t ngroups;
+    bool dup;                           /* a second member with this unique: left out */
+} cmember_t;
+
+typedef struct { int64_t id, ttl; bool ttl_null; char *content; } cown_t;
+
+struct pdns_catalog {
+    char pname[DNS_NAME_TEXT_SIZE];     /* canonical absolute, "cat.test." */
+    char powner[DNS_NAME_TEXT_SIZE];    /* the same without the trailing dot, how a row names it */
+    bool have_soa;
+    cown_t soa;
+    cown_t *ns;
+    size_t nns, cns;
+    size_t n_ignored, n_skipped, n_excluded;
+    cmember_t *m;
+    size_t nm, cm;
+    char **warn;
+    size_t nwarn, warn_dropped;
+    uint8_t digest[KDB_DIGEST_LEN];
+    uint8_t mh[KDB_DIGEST_LEN];         /* the digest of the member list alone */
+    uint64_t mstamp;
+    uint32_t db_serial;
+    bool members_ok, finished;
+};
+
+#define CAT_WARN_MAX 64
+
+static void cat_warn(pdns_catalog_t *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void cat_warn(pdns_catalog_t *c, const char *fmt, ...) {
+    if (c->nwarn >= CAT_WARN_MAX) {
+        c->warn_dropped++;
+        return;
+    }
+    char t[600];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(t, sizeof(t), fmt, ap);
+    va_end(ap);
+    sanitize_msg(t);
+    char **nw = realloc(c->warn, (c->nwarn + 1) * sizeof(*nw));
+    if (!nw) {
+        c->warn_dropped++;
+        return;
+    }
+    c->warn = nw;
+    c->warn[c->nwarn] = strdup(t);
+    if (c->warn[c->nwarn]) c->nwarn++;
+    else c->warn_dropped++;
+}
+
+pdns_catalog_t *pdns_catalog_new(const char *producer_name) {
+    pdns_catalog_t *c = calloc(1, sizeof(*c));
+    if (!c) return NULL;
+    if (!pdns_canonical_zone_name(producer_name, c->pname)) {
+        free(c);
+        return NULL;
+    }
+    size_t n = strlen(c->pname);
+    memcpy(c->powner, c->pname, n + 1);
+    if (n > 1 && c->powner[n - 1] == '.' && !dns_char_is_escaped(c->pname, n - 1)) c->powner[n - 1] = '\0';
+    return c;
+}
+
+static void cmember_free(cmember_t *m) {
+    free(m->name);
+    free(m->unique);
+    free(m->coo);
+    for (size_t i = 0; i < m->ngroups; i++) free(m->groups[i]);
+    free(m->groups);
+}
+
+void pdns_catalog_free(pdns_catalog_t *c) {
+    if (!c) return;
+    free(c->soa.content);
+    for (size_t i = 0; i < c->nns; i++) free(c->ns[i].content);
+    free(c->ns);
+    for (size_t i = 0; i < c->nm; i++) cmember_free(&c->m[i]);
+    free(c->m);
+    for (size_t i = 0; i < c->nwarn; i++) free(c->warn[i]);
+    free(c->warn);
+    free(c);
+}
+
+static bool owner_is_apex(const pdns_catalog_t *c, const char *name) {
+    char abs[DNS_NAME_TEXT_SIZE];
+    return name && name_to_absolute(name, strlen(name), abs, sizeof(abs)) && strcasecmp(abs, c->pname) == 0;
+}
+
+int pdns_catalog_add_own(pdns_catalog_t *c, const db_record_row_t *row) {
+    if (row->disabled) return 0;
+    if (!row->bad && row->type && owner_is_apex(c, row->name) && row->content) {
+        if (strcasecmp(row->type, "SOA") == 0) {
+            if (!c->have_soa) {
+                char *s = strdup(row->content);
+                if (!s) return -1;
+                c->soa.id = row->id;
+                c->soa.ttl = row->ttl;
+                c->soa.ttl_null = row->ttl_null;
+                c->soa.content = s;
+                c->have_soa = true;
+                return 0;
+            }
+        } else if (strcasecmp(row->type, "NS") == 0) {
+            if (c->nns >= c->cns) {
+                size_t nc = c->cns ? c->cns * 2 : 4;
+                cown_t *nn = realloc(c->ns, nc * sizeof(*nn));
+                if (!nn) return -1;
+                c->ns = nn;
+                c->cns = nc;
+            }
+            char *s = strdup(row->content);
+            if (!s) return -1;
+            c->ns[c->nns].id = row->id;
+            c->ns[c->nns].ttl = row->ttl;
+            c->ns[c->nns].ttl_null = row->ttl_null;
+            c->ns[c->nns].content = s;
+            c->nns++;
+            return 0;
+        }
+    }
+    c->n_ignored++;
+    return 0;
+}
+
+static int cmember_cmp(const void *a, const void *b) {
+    const cmember_t *x = a, *y = b;
+    int r = strcasecmp(x->name, y->name);
+    if (r) return r;
+    r = strcmp(x->name, y->name);
+    return r ? r : (x->id < y->id ? -1 : x->id > y->id);
+}
+
+static int cmember_ucmp(const void *a, const void *b) {
+    const cmember_t *x = *(const cmember_t *const *)a, *y = *(const cmember_t *const *)b;
+    int r = strcasecmp(x->unique, y->unique);
+    return r ? r : (x->id < y->id ? -1 : x->id > y->id);
+}
+
+int pdns_catalog_add_member(pdns_catalog_t *c, const db_member_row_t *row) {
+    const db_zone_row_t *z = &row->zone;
+    char cat[DNS_NAME_TEXT_SIZE], name[DNS_NAME_TEXT_SIZE];
+    if (z->bad) {                                                       /* a cell of the row is no value: it may be a member, it cannot be listed */
+        c->n_skipped++;
+        cat_warn(c, "domains.id %lld: %.300s; not listed", (long long)z->id, z->bad);
+        return 0;
+    }
+    if (!z->catalog || !pdns_canonical_zone_name(z->catalog, cat) || strcasecmp(cat, c->pname) != 0) return 0;      /* (not one of this producer's) */
+    if (!z->type || (strcasecmp(z->type, "MASTER") != 0 && strcasecmp(z->type, "PRODUCER") != 0)) {
+        /* PowerDNS 5.1.4 lists MASTER and PRODUCER zones only (A10-P1): a NATIVE, SLAVE or CONSUMER zone with this catalog stays out */
+        c->n_excluded++;
+        if (c->n_excluded <= 3)
+            cat_warn(c, "zone '%.200s' (domains.id %lld) has catalog '%.200s' but is of type %.20s: it is not listed, as in PowerDNS 5.1 (change the type to MASTER to list it)",
+                     z->name ? z->name : "?", (long long)z->id, c->powner, z->type ? z->type : "NULL");
+        return 0;
+    }
+    if (!z->name || !pdns_canonical_zone_name(z->name, name)) {
+        c->n_skipped++;
+        cat_warn(c, "domains.id %lld: the member name is not a valid domain name; not listed", (long long)z->id);
+        return 0;
+    }
+    const char *tbad = pdns_text_check(name, strlen(name), true);          /* the PTR of the catalog is a zone file line: a name that cannot be written in one is not listed */
+    if (tbad) {
+        c->n_skipped++;
+        cat_warn(c, "domains.id %lld: the member name %s; not listed", (long long)z->id, tbad);
+        return 0;
+    }
+    if (strcasecmp(name, c->pname) == 0) {
+        c->n_skipped++;
+        cat_warn(c, "zone '%.200s' (domains.id %lld) has itself as its catalog; not listed (PowerDNS 5.1 fails the transfer of such a catalog)", name, (long long)z->id);
+        return 0;
+    }
+    if (!z->soa_content) {
+        c->n_skipped++;
+        cat_warn(c, "zone '%.200s' (domains.id %lld) has no enabled apex SOA record; not listed", name, (long long)z->id);
+        return 0;
+    }
+    pdns_catalog_props_t pr;
+    if (pdns_catalog_options_parse(row->options, &pr) != 0) return -1;
+    if (pr.warn[0]) cat_warn(c, "zone '%.200s' (domains.id %lld): %s", name, (long long)z->id, pr.warn);
+    char uniq[PDNS_CATALOG_UNIQUE_MAX + 1];
+    if (pr.unique_bad) {
+        c->n_skipped++;
+        cat_warn(c, "zone '%.200s' (domains.id %lld): the unique id in domains.options is not usable; not listed (a broken label would break the catalog)", name, (long long)z->id);
+        pdns_catalog_props_free(&pr);
+        return 0;
+    }
+    if (pr.unique) {
+        snprintf(uniq, sizeof(uniq), "%s", pr.unique);
+    } else if (!pdns_catalog_default_unique(name, z->id, uniq)) {
+        c->n_skipped++;
+        cat_warn(c, "zone '%.200s' (domains.id %lld): no unique id can be made for the name; not listed", name, (long long)z->id);
+        pdns_catalog_props_free(&pr);
+        return 0;
+    }
+    /* the longest owner it makes must be a name: coo.<unique>.zones.<P> (RFC 1035 2.3.4) */
+    char owner[DNS_NAME_TEXT_SIZE + 80], abs[DNS_NAME_TEXT_SIZE];
+    snprintf(owner, sizeof(owner), "coo.%s.zones.%s", uniq, c->powner);
+    if (!name_to_absolute(owner, strlen(owner), abs, sizeof(abs))) {
+        c->n_skipped++;
+        cat_warn(c, "zone '%.200s' (domains.id %lld): its node name in the catalog is too long; not listed", name, (long long)z->id);
+        pdns_catalog_props_free(&pr);
+        return 0;
+    }
+    if (c->nm >= c->cm) {
+        size_t nc = c->cm ? c->cm * 2 : 64;
+        cmember_t *nm = realloc(c->m, nc * sizeof(*nm));
+        if (!nm) {
+            pdns_catalog_props_free(&pr);
+            return -1;
+        }
+        c->m = nm;
+        c->cm = nc;
+    }
+    cmember_t *m = &c->m[c->nm];
+    memset(m, 0, sizeof(*m));
+    m->id = z->id;
+    m->name = strdup(name);
+    m->unique = strdup(uniq);
+    m->coo = pr.coo;                                                   /* (moved) */
+    pr.coo = NULL;
+    const bool prod = strcasecmp(z->type, "PRODUCER") == 0;
+    bool has_pg = false;
+    for (size_t i = 0; i < pr.n_group; i++) has_pg |= strcmp(pr.group[i], PDNS_CATALOG_PRODUCER_GROUP) == 0;
+    const size_t ng = pr.n_group + (prod && !has_pg ? 1 : 0);
+    m->groups = ng ? calloc(ng, sizeof(char *)) : NULL;
+    if (!m->name || !m->unique || (ng && !m->groups)) {
+        cmember_free(m);
+        pdns_catalog_props_free(&pr);
+        return -1;
+    }
+    for (size_t i = 0; i < pr.n_group; i++) {                           /* (moved) */
+        m->groups[m->ngroups++] = pr.group[i];
+        pr.group[i] = NULL;
+    }
+    if (prod && !has_pg) {
+        char *g = strdup(PDNS_CATALOG_PRODUCER_GROUP);
+        if (!g) {
+            cmember_free(m);
+            pdns_catalog_props_free(&pr);
+            return -1;
+        }
+        m->groups[m->ngroups++] = g;
+        qsort(m->groups, m->ngroups, sizeof(char *), cmp_strp);
+    }
+    pr.n_group = 0;
+    pdns_catalog_props_free(&pr);
+    c->nm++;
+    return 0;
+}
+
+/* the SOA content without its serial: the other fields, one blank apart (the digest does not depend on how the row is spaced) */
+static size_t soa_no_serial(const char *content, char *out, size_t cap) {
+    size_t o = 0;
+    int field = 0;
+    const char *p = content;
+    out[0] = '\0';
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        const char *s = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        if (p == s) break;
+        if (field++ == 2) continue;
+        if (o + (size_t)(p - s) + 2 > cap) return 0;
+        if (o) out[o++] = ' ';
+        memcpy(out + o, s, (size_t)(p - s));
+        o += (size_t)(p - s);
+        out[o] = '\0';
+    }
+    return o;
+}
+
+static int cmp_i64_rd(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+static int cown_cmp(const void *a, const void *b) {
+    const cown_t *x = a, *y = b;
+    int r = strcasecmp(x->content, y->content);
+    return r ? r : (x->ttl < y->ttl ? -1 : x->ttl > y->ttl);
+}
+
+static int cat_hash_u64(EVP_MD_CTX *md, uint64_t v) {
+    uint8_t b[8];
+    for (int i = 0; i < 8; i++) b[i] = (uint8_t)(v >> (56 - 8 * i));
+    return EVP_DigestUpdate(md, b, 8) == 1 ? 0 : -1;
+}
+
+static int cat_hash_str(EVP_MD_CTX *md, const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    return cat_hash_u64(md, n) == 0 && (n == 0 || EVP_DigestUpdate(md, s, n) == 1) ? 0 : -1;
+}
+
+/* the members by name, then the duplicates out: the same name twice (rows that differ in case only) lists it once (the lowest id), the same unique twice
+ * leaves both out (RFC 9432 4.1: one node per member).  0, -1 out of memory */
+static int cat_dedup(pdns_catalog_t *c) {
+    if (c->nm > 1) qsort(c->m, c->nm, sizeof(*c->m), cmember_cmp);
+    size_t w = 0;
+    for (size_t i = 0; i < c->nm; i++) {
+        if (w && strcasecmp(c->m[w - 1].name, c->m[i].name) == 0) {
+            c->n_skipped++;
+            cat_warn(c, "domains.id %lld names '%.200s' again (domains.id %lld lists it); not listed twice", (long long)c->m[i].id, c->m[i].name, (long long)c->m[w - 1].id);
+            cmember_free(&c->m[i]);
+            continue;
+        }
+        if (w != i) c->m[w] = c->m[i];
+        w++;
+    }
+    c->nm = w;
+    if (c->nm < 2) return 0;
+    cmember_t **by = malloc(c->nm * sizeof(*by));
+    if (!by) return -1;
+    for (size_t i = 0; i < c->nm; i++) by[i] = &c->m[i];
+    qsort(by, c->nm, sizeof(*by), cmember_ucmp);
+    for (size_t i = 0; i + 1 < c->nm; i++) {
+        if (strcasecmp(by[i]->unique, by[i + 1]->unique) != 0) continue;
+        by[i]->dup = by[i + 1]->dup = true;
+        cat_warn(c, "the unique id '%.64s' is used by more than one member (domains.id %lld and %lld): none of them is listed", by[i]->unique, (long long)by[i]->id,
+                 (long long)by[i + 1]->id);
+    }
+    free(by);
+    w = 0;
+    for (size_t i = 0; i < c->nm; i++) {
+        if (c->m[i].dup) {
+            c->n_skipped++;
+            cmember_free(&c->m[i]);
+            continue;
+        }
+        if (w != i) c->m[w] = c->m[i];
+        w++;
+    }
+    c->nm = w;
+    return 0;
+}
+
+/* the digest of the member list (name, unique, coo, groups of each, in name order) */
+int pdns_catalog_members_done(pdns_catalog_t *c) {
+    if (c->members_ok) return 0;
+    if (cat_dedup(c) != 0) return -1;
+    EVP_MD_CTX *mm = EVP_MD_CTX_new();
+    unsigned ml = 0;
+    bool ok = mm && EVP_DigestInit_ex(mm, EVP_sha256(), NULL) == 1 && cat_hash_u64(mm, c->nm) == 0;
+    for (size_t i = 0; ok && i < c->nm; i++) {
+        const cmember_t *m = &c->m[i];
+        ok = cat_hash_str(mm, m->name) == 0 && cat_hash_str(mm, m->unique) == 0 && cat_hash_str(mm, m->coo) == 0 && cat_hash_u64(mm, m->ngroups) == 0;
+        for (size_t g = 0; ok && g < m->ngroups; g++) ok = cat_hash_str(mm, m->groups[g]) == 0;
+    }
+    ok = ok && EVP_DigestFinal_ex(mm, c->mh, &ml) == 1 && ml == KDB_DIGEST_LEN;
+    EVP_MD_CTX_free(mm);
+    if (!ok) return -1;
+    c->mstamp = 0;
+    for (int i = 0; i < 8; i++) c->mstamp = c->mstamp << 8 | c->mh[i];
+    c->members_ok = true;
+    return 0;
+}
+
+int pdns_catalog_member_ids(const pdns_catalog_t *c, int64_t **ids, size_t *n) {
+    *ids = NULL;
+    *n = 0;
+    if (c->nm == 0) return 0;
+    int64_t *v = malloc(c->nm * sizeof(*v));
+    if (!v) return -1;
+    for (size_t i = 0; i < c->nm; i++) v[i] = c->m[i].id;
+    for (size_t i = 1; i < c->nm; i++) {                                /* (the members are in name order: insertion sort would be O(n^2); qsort) */
+        if (v[i] < v[i - 1]) {
+            qsort(v, c->nm, sizeof(*v), cmp_i64_rd);
+            break;
+        }
+    }
+    *ids = v;
+    *n = c->nm;
+    return 0;
+}
+
+int pdns_catalog_finish(pdns_catalog_t *c, char *err, size_t errlen) {
+    if (c->finished) return 0;
+    if (!c->have_soa || !pdns_soa_serial(c->soa.content, &c->db_serial)) {
+        snprintf(err, errlen, c->have_soa ? "the catalog producer zone '%s': its SOA record has no readable serial" : "the catalog producer zone '%s' has no enabled apex SOA record",
+                 c->powner);
+        sanitize_msg(err);
+        return -2;
+    }
+    char sn[2048];
+    if (!soa_no_serial(c->soa.content, sn, sizeof(sn))) {
+        snprintf(err, errlen, "the catalog producer zone '%s': its SOA record is too long", c->powner);
+        sanitize_msg(err);
+        return -2;
+    }
+    if (pdns_catalog_members_done(c) != 0) return -1;
+    if (c->nns > 1) qsort(c->ns, c->nns, sizeof(*c->ns), cown_cmp);
+    EVP_MD_CTX *md = EVP_MD_CTX_new();
+    unsigned dl = 0;
+    bool ok = md && EVP_DigestInit_ex(md, EVP_sha256(), NULL) == 1;
+    ok = ok && cat_hash_str(md, "KCAT1") == 0 && cat_hash_str(md, c->pname) == 0 && cat_hash_u64(md, c->soa.ttl_null ? ~0ull : (uint64_t)c->soa.ttl) == 0 &&
+         cat_hash_str(md, sn) == 0 && cat_hash_u64(md, c->nns) == 0;
+    for (size_t i = 0; ok && i < c->nns; i++)
+        ok = cat_hash_u64(md, c->ns[i].ttl_null ? ~0ull : (uint64_t)c->ns[i].ttl) == 0 && cat_hash_str(md, c->ns[i].content) == 0;
+    ok = ok && EVP_DigestUpdate(md, c->mh, KDB_DIGEST_LEN) == 1 && EVP_DigestFinal_ex(md, c->digest, &dl) == 1 && dl == KDB_DIGEST_LEN;
+    EVP_MD_CTX_free(md);
+    if (!ok) return -1;
+    c->finished = true;
+    return 0;
+}
+
+size_t pdns_catalog_n_members(const pdns_catalog_t *c) { return c->nm; }
+size_t pdns_catalog_n_skipped(const pdns_catalog_t *c) { return c->n_skipped; }
+size_t pdns_catalog_n_excluded(const pdns_catalog_t *c) { return c->n_excluded; }
+size_t pdns_catalog_n_ignored(const pdns_catalog_t *c) { return c->n_ignored; }
+const uint8_t *pdns_catalog_digest(const pdns_catalog_t *c) { return c->digest; }
+uint64_t pdns_catalog_member_stamp(const pdns_catalog_t *c) { return c->members_ok ? c->mstamp : 0; }
+size_t pdns_catalog_n_warnings(const pdns_catalog_t *c) { return c->nwarn; }
+const char *pdns_catalog_warning(const pdns_catalog_t *c, size_t i) { return i < c->nwarn ? c->warn[i] : ""; }
+size_t pdns_catalog_warnings_dropped(const pdns_catalog_t *c) { return c->warn_dropped; }
+bool pdns_catalog_db_serial(const pdns_catalog_t *c, uint32_t *serial) {
+    if (!c->finished) return false;
+    *serial = c->db_serial;
+    return true;
+}
+
+/* one generated row of the catalog */
+static int cat_row(pdns_zone_t *z, int64_t id, int64_t ttl, const char *owner, const char *type, const char *content) {
+    db_record_row_t r;
+    memset(&r, 0, sizeof(r));
+    r.id = id;
+    r.ttl = ttl;
+    r.prio_null = true;
+    r.name = owner;
+    r.type = type;
+    r.content = content;
+    return pdns_zone_add_record(z, &r);
+}
+
+/* a character-string of a TXT RR in presentation form (RFC 1035 5.1): quotes, backslash and octets outside 0x20..0x7E escaped */
+static char *cat_txt_quote(const char *s) {
+    size_t n = strlen(s);
+    char *o = malloc(n * 4 + 3);
+    if (!o) return NULL;
+    size_t k = 0;
+    o[k++] = '"';
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch == '"' || ch == '\\') {
+            o[k++] = '\\';
+            o[k++] = (char)ch;
+        } else if (ch < 0x20 || ch > 0x7E) {
+            k += (size_t)snprintf(o + k, 5, "\\%03u", (unsigned)ch);
+        } else {
+            o[k++] = (char)ch;
+        }
+    }
+    o[k++] = '"';
+    o[k] = '\0';
+    return o;
+}
+
+/* the SOA content with the third field (the serial) replaced; false: it does not fit */
+static bool soa_with_serial(const char *content, uint32_t serial, char *out, size_t cap) {
+    const char *p = content;
+    size_t o = 0;
+    int field = 0;
+    out[0] = '\0';
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        const char *s = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        if (p == s) break;
+        if (o + (size_t)(p - s) + 14 > cap) return false;
+        if (o) out[o++] = ' ';
+        if (field++ == 2) {
+            o += (size_t)snprintf(out + o, 12, "%u", (unsigned)serial);
+        } else {
+            memcpy(out + o, s, (size_t)(p - s));
+            o += (size_t)(p - s);
+        }
+        out[o] = '\0';
+    }
+    return true;
+}
+
+int pdns_catalog_fill(const pdns_catalog_t *c, pdns_zone_t *z, uint32_t serial) {
+    char content[2200];
+    if (!soa_with_serial(c->soa.content, serial, content, sizeof(content))) return -1;
+    db_record_row_t r;
+    memset(&r, 0, sizeof(r));
+    r.id = c->soa.id;                                                   /* the SOA: the row of the database with the serial this version gets */
+    r.ttl = c->soa.ttl;
+    r.ttl_null = c->soa.ttl_null;
+    r.prio_null = true;
+    r.name = c->powner;
+    r.type = "SOA";
+    r.content = content;
+    if (pdns_zone_add_record(z, &r) != 0) return -1;
+    if (c->nns == 0) {
+        if (cat_row(z, 0, 0, c->powner, "NS", "invalid.") != 0) return -1;      /* RFC 9432 4: a single NS with the target "invalid." */
+    } else {
+        for (size_t i = 0; i < c->nns; i++) {
+            memset(&r, 0, sizeof(r));
+            r.id = c->ns[i].id;
+            r.ttl = c->ns[i].ttl;
+            r.ttl_null = c->ns[i].ttl_null;
+            r.prio_null = true;
+            r.name = c->powner;
+            r.type = "NS";
+            r.content = c->ns[i].content;
+            if (pdns_zone_add_record(z, &r) != 0) return -1;
+        }
+    }
+    char owner[DNS_NAME_TEXT_SIZE + 80];
+    snprintf(owner, sizeof(owner), "version.%s", c->powner);
+    if (cat_row(z, 0, 0, owner, "TXT", "\"2\"") != 0) return -1;              /* RFC 9432 4.2.1 */
+    for (size_t i = 0; i < c->nm; i++) {
+        const cmember_t *m = &c->m[i];
+        snprintf(owner, sizeof(owner), "%s.zones.%s", m->unique, c->powner);
+        if (cat_row(z, 0, 0, owner, "PTR", m->name) != 0) return -1;           /* RFC 9432 4.1 */
+        if (m->coo) {
+            snprintf(owner, sizeof(owner), "coo.%s.zones.%s", m->unique, c->powner);
+            if (cat_row(z, 0, 0, owner, "PTR", m->coo) != 0) return -1;        /* RFC 9432 4.3.1 */
+        }
+        for (size_t g = 0; g < m->ngroups; g++) {
+            char *q = cat_txt_quote(m->groups[g]);
+            if (!q) return -1;
+            snprintf(owner, sizeof(owner), "group.%s.zones.%s", m->unique, c->powner);
+            int rc = cat_row(z, 0, 0, owner, "TXT", q);                          /* RFC 9432 4.3.2 */
+            free(q);
+            if (rc != 0) return -1;
+        }
+    }
+    return 0;
 }

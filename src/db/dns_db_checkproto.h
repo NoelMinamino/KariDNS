@@ -14,7 +14,8 @@
  *                                    zone: the canonical zone name ("" = about the source, not a zone), id: domains.id (0 = none)
  *                                    code: the code of the zone check that found it (dns_diag_codes.h, for karicheck --json); a line
  *                                    without one is a db.finding.  Plain ASCII, never escaped; an unknown code counts as none.
- *   Z  <zone> <id> <kind> <view>...  a zone of the source (before its findings): kind primary | secondary | catalog | other;
+ *   Z  <zone> <id> <kind> <view>...  a zone of the source (before its findings): kind primary | secondary | catalog | producer (0.8 A10: a catalog zone
+ *                                    made from the database) | other;
  *                                    the views of karidns_domain_views that name it ("*" = it has no row: every view of the source)
  *   S  <zone> <id> <text> <profile> <profile-text>
  *                                    the settings text of a zone (what the loader would send in ZONE_BEGIN) and the profile it names

@@ -236,7 +236,7 @@ fi
 
 # ================================================================ rejected zones
 echo "== rejected zones"
-for case in "nokey.test:TSIG key 'ghost'" "nomaster.test:domains.master is NULL" "hostm.test:host names are not supported" "prod.test:PRODUCER"; do
+for case in "nokey.test:TSIG key 'ghost'" "nomaster.test:domains.master is NULL" "hostm.test:host names are not supported" "prod.test:no enabled apex SOA"; do
     z=${case%%:*}; why=${case#*:}
     OUT=$(dbst "$z")
     if printf '%s\n' "$OUT" | grep -q "status rejected (no version loaded), last error: .*$why"; then pass "$z: rejected, dbstatus says '$why'"
