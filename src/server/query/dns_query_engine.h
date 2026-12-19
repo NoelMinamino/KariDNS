@@ -66,6 +66,15 @@ int process_dns_query_impl_cap(const uint8_t *req, size_t req_len, uint8_t *res,
                                zone_db_snapshot_t *snap, server_config_t *cfg,
                                zone_db_entry_t **out_matched_entry);
 
+typedef struct query_pre {
+  dns_qsection_t qs;                    /* dns_question_section_check() of the request: the one FORMERR authority, walked once */
+  char qname_lc[DNS_NAME_TEXT_SIZE];    /* the question name as text in ASCII lower case, NUL-ended (RFC 4343: only the lookup keys are folded; the answer keeps the case of the request) */
+} query_pre_t;
+/* C1-c: the question of one request, parsed once by the transport (UDP udp_one(), TCP) and handed to the engine inside the route, so that the engine
+ * does not walk the question section and copy and fold the name again.  Valid for exactly this req / req_len / qname (the engine ignores it for the
+ * TSIG-stripped request).  Stack only, nothing allocated. */
+void query_pre_fill(query_pre_t *pre, const uint8_t *req, size_t req_len, const char *qname);
+
 /* E2: the client's view and the closest zone that holds QNAME (find_zone_for_query(): QTYPE 0 for a non-QUERY opcode), when the
  * caller has already looked them up (to decide program / forward zones).  The *_routed functions take them instead of
  * looking them up again; route NULL = look them up (what the functions above do).  Valid only for the same snap, client_ip,
@@ -77,6 +86,7 @@ typedef struct {
   view_snapshot_t *view;
   zone_db_entry_t *entry;
   const tsig_request_t *tsig;
+  const query_pre_t *pre;               /* NULL = not parsed by the caller (the engine does it); every other field set the same way as before */
 } query_route_t;
 
 /* C2: a sibling zone of the view that holds a glue target (append_glue_records(), additional-from-auth yes), and what is needed to

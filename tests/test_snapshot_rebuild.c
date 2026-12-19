@@ -1724,6 +1724,7 @@ static int vk_answer(zone_db_snapshot_t *snap, const char *ip, tsig_key_t *key, 
     server_config_t *cfg = atomic_load_explicit(&g_config_db.active, memory_order_acquire);
     route.view = select_view_req(snap, cfg, ip, NULL, pkt, n, &t, &done);
     route.tsig = done ? &t : NULL;
+    route.pre = NULL;
     route.entry = route.view ? find_zone_for_query(route.view, "www.a.example.", 1) : NULL;
     int len = process_dns_query_cap_routed(pkt, n, res, 4096, cap, "www.a.example.", 1, ip, &cc, false, NULL, snap, &route);
     uint8_t res2[4096];

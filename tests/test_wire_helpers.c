@@ -869,6 +869,72 @@ static void test_error_qd_echo(void) {
 #undef Q
 }
 
+/* C1-c: the one-question case of dns_question_section_check() reaches the verdict of the general walk without writing the name as text.  The reference is the
+ * general walk's own test, built from the same public primitives: the name is not compressed (wire_question_name_compressed()), expand_wire_name_to_buffer()
+ * accepts it, TYPE and CLASS are inside the message, and NOTIFY / UPDATE ask for no class NONE or ANY.  Hand-made shapes first, then random names (labels of
+ * random length, 0x40 / 0x80 / 0xC0 label types, cut-off ends, names around the 255-octet limit) for every opcode. */
+static bool one_question_reference(const uint8_t *m, size_t len, uint16_t *n_read, size_t *end) {
+    *n_read = 0; *end = DNS_HEADER_SIZE;
+    if (wire_question_name_compressed(m, len)) return false;
+    char name[DNS_NAME_TEXT_SIZE];
+    size_t next;
+    if (expand_wire_name_to_buffer(m, len, DNS_HEADER_SIZE, &next, name, sizeof(name)) < 0 || next + 4 > len) return false;
+    const unsigned op = (m[2] >> 3) & 0x0F;
+    const unsigned cls = (unsigned)((m[next + 2] << 8) | m[next + 3]);
+    if ((op == 4 || op == 5) && (cls == 254 || cls == 255)) return false;
+    *n_read = 1; *end = next + 4;
+    return true;
+}
+
+static void test_one_question_fast_path(void) {
+    printf("[TEST] dns_question_section_check: the one-question case agrees with the general walk (C1-c)...\n");
+    uint8_t m[600];
+    uint32_t seed = 0x5eed1234u;
+    unsigned n_ok = 0, n_bad = 0;
+    for (unsigned it = 0; it < 60000; it++) {
+        seed = seed * 1664525u + 1013904223u;
+        size_t len = DNS_HEADER_SIZE, nlab = (seed >> 8) % 8;
+        memset(m, 0, sizeof(m));
+        m[2] = (uint8_t)(((seed >> 4) % 16) << 3);                       /* any opcode */
+        m[5] = 1;                                                        /* QDCOUNT 1 */
+        const unsigned mode = (seed >> 12) % 8;
+        for (size_t l = 0; l < nlab; l++) {
+            seed = seed * 1664525u + 1013904223u;
+            unsigned ll = mode == 0 ? 63 : mode == 1 ? 1 + (seed >> 9) % 5 : (seed >> 9) % 70;      /* 64 .. 69: not a label */
+            if (mode == 2 && l == nlab - 1) ll = 0x40 + (seed >> 16) % 0xC0;                       /* 0x40 / 0x80 / 0xC0 label types */
+            if (len + 1 + ll >= sizeof(m) - 8) break;
+            m[len++] = (uint8_t)ll;
+            for (unsigned k = 0; k < (ll & 0x3F) && len < sizeof(m) - 8; k++) { seed = seed * 1664525u + 1013904223u; m[len++] = (uint8_t)(seed >> 20); }
+        }
+        if (mode != 3) m[len++] = 0;                                    /* mode 3: no root label */
+        seed = seed * 1664525u + 1013904223u;
+        const unsigned tail = mode == 4 ? (seed >> 8) % 6 : 4;        /* mode 4: TYPE / CLASS cut short */
+        const unsigned cls = (seed >> 16) % 4 == 0 ? 254 + (seed >> 24) % 2 : 1;
+        m[len] = 0; m[len + 1] = (uint8_t)(1 + (seed >> 5) % 40); m[len + 2] = (uint8_t)(cls >> 8); m[len + 3] = (uint8_t)cls;
+        len += tail;
+        uint16_t rn; size_t re;
+        const bool want = one_question_reference(m, len, &rn, &re);
+        dns_qsection_t qs;
+        dns_question_section_check(m, len, &qs);
+        CHECK(qs.ok == want);
+        if (want) { CHECK(qs.n_read == rn && qs.read_end == re); n_ok++; } else n_bad++;
+    }
+    CHECK(n_ok > 2000 && n_bad > 2000);                                  /* both verdicts were met often */
+    /* the 255-octet name: 127 labels of one octet, and four labels that make 255 / 256 */
+    for (int over = 0; over < 2; over++) {
+        size_t len = DNS_HEADER_SIZE;
+        memset(m, 0, sizeof(m));
+        m[5] = 1;
+        for (int i = 0; i < 127; i++) { m[len++] = 1; m[len++] = 'a'; }
+        if (over) { m[len++] = 1; m[len++] = 'b'; }
+        m[len++] = 0; m[len + 1] = 1; m[len + 3] = 1; len += 4;
+        dns_qsection_t qs;
+        dns_question_section_check(m, len, &qs);
+        CHECK(qs.ok == (over == 0));
+    }
+    printf("  -> %u good and %u bad single questions agree.\n", n_ok, n_bad);
+}
+
 /* No message has many questions (RFC 9619): above DNS_MAX_QUESTIONS none is read and none is echoed, whatever the opcode */
 static void test_many_questions(void) {
     printf("[TEST] dns_question_section_check: more than 64 questions are not read...\n");
@@ -3938,6 +4004,7 @@ int main(void) {
     test_skip_wire_name();
     test_error_qd_echo();
     test_many_questions();
+    test_one_question_fast_path();
     test_compress_after_rollback();
     test_error_response_no_opt();
     test_name_compression();

@@ -4074,6 +4074,7 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
             bool route_tsig_done;
             route.view = select_view_req(snap, acquire_config_snapshot(), client_ip, &ipc_msg->source_addr, req_buf, (size_t)payload_received, &route_tsig, &route_tsig_done);
             route.tsig = route_tsig_done ? &route_tsig : NULL;
+            route.pre = NULL;                     /* (C1-c: set where the engine answers, below) */
             zref_t pel;
             bool wa_tried = false;                /* 0.7 fix 7: the worker attached the zone (or tried to) once for this query */
             bool nf_off = false;                  /* 0.7: the name could not be handed off: it is looked up waiting for the disk */
@@ -4215,6 +4216,9 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
                                                      UDP_IPC_BUFFER_SIZE - sizeof(udp_ipc_t), qname,
                                                      qtype, client_ip, &(*w->cc), false, &rrl_cfg, snap, &route, &pel, false);
             } else {
+              query_pre_t pre;                                /* C1-c: the question section and the folded name, made once here and used by the engine (route.pre) */
+              query_pre_fill(&pre, req_buf, (size_t)payload_received, qname);
+              route.pre = &pre;
               res_len = process_dns_query_cap_routed(req_buf, payload_received, res_buf, UDP_DEFAULT_MAX_RES_LEN,
                                                      UDP_IPC_BUFFER_SIZE - sizeof(udp_ipc_t), qname,
                                                      qtype, client_ip, &(*w->cc), false, &rrl_cfg, snap, &route);
@@ -5979,6 +5983,7 @@ process_tcp_client: ;
             (void)client_ip_note(&ctx_tcp->client_addr);   /* (the text of the connection parses back without inet_pton: dns_cidr.h) */
             route.view = select_view_req(snap, acquire_config_snapshot(), ctx_tcp->client_ip, &ctx_tcp->server_addr, msg, msg_len, &route_tsig, &route_tsig_done);
             route.tsig = route_tsig_done ? &route_tsig : NULL;
+            route.pre = NULL;                     /* (C1-c: set where the engine answers, below) */
             zref_t pel;
             bool wa_tried = false;                /* 0.7 fix 7: the worker attached the zone (or tried to) once for this query */
             bool nf_off = false;                  /* 0.7: as udp_one() */
@@ -6213,6 +6218,9 @@ process_tcp_client: ;
                                                      qname, qtype, ctx_tcp->client_ip,
                                                      &thread_compress_ctx, true, NULL, snap, &route, &pel, false);
             } else {
+              query_pre_t pre;                                /* C1-c: as the UDP path */
+              query_pre_fill(&pre, msg, msg_len, qname);
+              route.pre = &pre;
               res_len = process_dns_query_cap_routed(msg, msg_len, tcp_res_buf, 65535, 0,
                                                      qname, qtype, ctx_tcp->client_ip,
                                                      &thread_compress_ctx, true, NULL, snap, &route);
