@@ -1884,6 +1884,37 @@ int main(void) {
                   "servfail: %d rcode %d EDE 14 %d", rl2, rl2 > 12 ? rb2[3] & 0x0F : -1, found);
     }
 
+    /* -- 0.8 K6 (Q1): a name that no zone covers, while a server without the zone store is starting (g_db_start_gate, dns_db_ingest.c k6_gate()): an ordinary query is not answered and is counted, as for a zone whose
+     *    data is being loaded; SERVFAIL + EDE 14 with not-ready-answer servfail; a zone transfer question and any other opcode keep their answer; after the start (the gate is off) the name is REFUSED as before */
+    {
+        uint8_t qb3[512], rb3[4096];
+        #define ASK_NOZONE(id, qt, op) ({ size_t ql3 = build_query(qb3, (id), true, 0); qb3[2] = (uint8_t)((qb3[2] & 0x87) | ((op) << 3)); \
+            rcu_reader_enter(&wctx); zone_db_snapshot_t *sn3 = acquire_zone_snapshot(); \
+            int rl3 = process_dns_query_cap(qb3, ql3, rb3, 1232, 0, "x.nozone.invalid.", (qt), "127.0.0.1", &cc, false, NULL, sn3); \
+            rcu_reader_exit(&wctx); rl3; })
+        const uint64_t g0 = atomic_load(&g_not_ready_dropped_total);
+        atomic_store(&g_db_start_gate, false);
+        int r0 = ASK_NOZONE(0x7501, 1, 0);
+        CHECK_MSG(r0 > 12 && (rb3[3] & 0x0F) == 5 && atomic_load(&g_not_ready_dropped_total) == g0, "no gate: REFUSED, not counted (%d)", r0);
+        atomic_store(&g_db_start_gate, true);
+        int r1 = ASK_NOZONE(0x7502, 1, 0);
+        CHECK_MSG(r1 == DNS_NR_DROP && atomic_load(&g_not_ready_dropped_total) == g0 + 1, "gate: not answered and counted (%d)", r1);
+        int r2 = ASK_NOZONE(0x7503, 252, 0);                                             /* (AXFR of a name with no zone: as before) */
+        CHECK_MSG(r2 != DNS_NR_DROP && atomic_load(&g_not_ready_dropped_total) == g0 + 1, "gate: AXFR is not dropped (%d)", r2);
+        int r3 = ASK_NOZONE(0x7504, 1, 4);                                               /* (NOTIFY) */
+        CHECK_MSG(r3 != DNS_NR_DROP && atomic_load(&g_not_ready_dropped_total) == g0 + 1, "gate: NOTIFY is not dropped (%d)", r3);
+        cfg.not_ready_answer = NOT_READY_SERVFAIL;
+        int r4 = ASK_NOZONE(0x7505, 1, 0);
+        bool ede14 = false;
+        for (int i = 12; i + 6 <= r4; i++) if (rb3[i] == 0 && rb3[i + 1] == 15 && rb3[i + 4] == 0 && rb3[i + 5] == 14) ede14 = true;
+        CHECK_MSG(r4 > 12 && (rb3[3] & 0x0F) == 2 && ede14 && atomic_load(&g_not_ready_dropped_total) == g0 + 1, "gate + servfail: SERVFAIL + EDE 14, not counted (%d)", r4);
+        cfg.not_ready_answer = NOT_READY_DROP;
+        atomic_store(&g_db_start_gate, false);
+        int r5 = ASK_NOZONE(0x7506, 1, 0);
+        CHECK_MSG(r5 > 12 && (rb3[3] & 0x0F) == 5, "gate off again: REFUSED (%d)", r5);
+        #undef ASK_NOZONE
+    }
+
     /* -- the request to fetch cannot be handed over (the ring is full): the query is not answered "not ready" for that; it stays parked, the request is marked pending and the
      *    worker makes it again, at every pass, until the ring has room (0.7: a full ring is never a SERVFAIL) */
     while (park_fetch_push(park_fetch_ring(0), "default", "other.test.", KDB_FETCH_PRIO_BACKGROUND, KDB_FETCH_SUMMARY)) {}

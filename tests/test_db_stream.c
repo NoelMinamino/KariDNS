@@ -2889,8 +2889,13 @@ static void test_store_proto(void) {
     kdb_enc_reset(&e); m_batch_end(&e, 7, 0, 0, 0);
     CHECK_RC("BATCH_END without flags", dec_loader(&e, &m, why), KDB_OK);
     CHECK(m.u.batch_end.flags == 0);
-    kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_BATCH_END); kdb_enc_u64(&e, 1, 7); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_u8(&e, 5, 2); kdb_enc_end(&e);
-    CHECK_RC("BATCH_END flag 2", dec_loader(&e, &m, why), KDB_E_RANGE);
+    kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_BATCH_END); kdb_enc_u64(&e, 1, 7); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_u8(&e, 5, KDB_BEF_VIEW_ERR); kdb_enc_end(&e);
+    CHECK_RC("BATCH_END with KDB_BEF_VIEW_ERR (0.8 K6)", dec_loader(&e, &m, why), KDB_OK);
+    CHECK(m.u.batch_end.flags == KDB_BEF_VIEW_ERR);
+    kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_BATCH_END); kdb_enc_u64(&e, 1, 7); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_u8(&e, 5, KDB_BEF_SIGNER_SET | KDB_BEF_VIEW_ERR); kdb_enc_end(&e);
+    CHECK_RC("BATCH_END with both flags", dec_loader(&e, &m, why), KDB_OK);
+    kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_BATCH_END); kdb_enc_u64(&e, 1, 7); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_u8(&e, 5, 4); kdb_enc_end(&e);
+    CHECK_RC("BATCH_END flag 4", dec_loader(&e, &m, why), KDB_E_RANGE);
 
     /* the Backend's state machine: a pass and a drain in a batch (batch 7: sess_to() sends BATCH_BEGIN 7) */
     kdb_enc_reset(&e);

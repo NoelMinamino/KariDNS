@@ -47,6 +47,7 @@
 #include "dns_mem_advice.h"
 #include "dns_said_once.h"
 #include "dns_park.h"
+#include "dns_query_engine.h"
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_store_status.h"
@@ -272,6 +273,7 @@ typedef struct {
   uint32_t b_n;
   uint64_t batch_id;
   uint8_t batch_kind;
+
   uint32_t b_applied, b_rejected, b_shadowed, b_deleted, b_failed;
   /* builders and work in flight */
   uint32_t nbuilders;          /* 0 = the stream thread builds */
@@ -2200,6 +2202,111 @@ static _Atomic uint64_t g_fetch_timeouts;                  /* (review #279, 2) f
  * window after that has reads that ended well and no such drop. */
 #define DD_WINDOW_MS 60000
 static int64_t g_dd_window_ms = DD_WINDOW_MS;              /* (the test builds: KARIDNS_TEST_DBDOWN_LOG_S, db_ingest_start()) */
+
+/* ---- 0.8 K6: the state of the initial load of the database ("starting", docs/karidns.md "The state of the start") ----
+ * One state for the server, from the start of this thread: starting -> ready, once.  It ends when both hold: (1) the loader has connected and its KDB_BATCH_STARTUP batch has ended (on_batch_end(), the moment of
+ * `initial load complete`) and said that every view was read (no BATCH_END KDB_BEF_VIEW_ERR: a load that could not read a database is tried again by the loader, and the empty startup batch that answers a
+ * `karictl reload` before the first load worked carries the flag), and (2) with the store protocol no view that takes zones from the database waits for the first pass of the store (db_store_pending_views()), so that every zone name is known (stored or
+ * KNOWN).  The zones that are still KNOWN without a body after that are `ready` ("filling": they are fetched in the background or when a query asks, as before).  A loader that restarts, a database that cannot be read
+ * and a reload after the end do not begin it again; only a start of the Backend does.  A reload while it lasts neither ends nor restarts it: a view that the reload adds with a database joins condition 2 (the store notes its
+ * list as not complete), one that it removes leaves it (db_store_pending_views() counts the views of the configuration in force).
+ * Written by this thread only (k6_begin() before it runs); the control thread and the workers read relaxed / acquire atomics. */
+#define K6_WARN_MS 60000
+static _Atomic int g_k6_state;                             /* KARIDNS_DB_STATE_*, none until db_ingest_start() with a database block */
+static _Atomic int64_t g_k6_t0, g_k6_len_ms;               /* dns_mono_ms() at the begin, the length once ready (monotonic clock: a step of the wall clock changes neither) */
+static _Atomic int64_t g_k6_wall0, g_k6_wall1;             /* time(NULL) at the begin and at the end: shown only */
+static _Atomic uint64_t g_k6_drop0, g_k6_dropped;          /* k6_dropped_total() at the begin, and the queries not answered during the start (set at the end) */
+static _Atomic bool g_k6_batch;                            /* condition 1 */
+static bool g_k6_warned;                                   /* (this thread) the line of a start that lasts has been written */
+static int64_t g_k6_warn_ms = K6_WARN_MS;                  /* (the test builds: KARIDNS_TEST_START_WARN_S, db_ingest_start()) */
+/* The queries that were not answered because their data was not there: the engine's not-ready drops (g_not_ready_dropped_total; it includes the queries a failed fetch or lookup dropped, which store.park.drop.failed and
+ * store.lookup.drop.failed count again) and the drops of the workers that never reach the engine (store.park.drop.{room,timeout,queue}, store.lookup.drop.{room,timeout,queue,reask_suppressed}).  Monotonic. */
+static uint64_t k6_dropped_total(void) {
+  return atomic_load_explicit(&g_not_ready_dropped_total, memory_order_relaxed) + park_cnt_get(PARK_CNT_LK_ROOM) + park_cnt_get(PARK_CNT_LK_TIMEOUT) + park_cnt_get(PARK_CNT_LK_QUEUE) +
+         park_cnt_get(PARK_CNT_ZONE_ROOM) + park_cnt_get(PARK_CNT_ZONE_TIMEOUT) + park_cnt_get(PARK_CNT_ZONE_QUEUE) + park_cnt_get(PARK_CNT_LK_REMEMBERED);
+}
+/* the gate of the engine (Q1): a name with no zone is not answered while a server without the store is starting */
+static void k6_gate(bool starting) { atomic_store_explicit(&g_db_start_gate, starting && !db_store_enabled(), memory_order_relaxed); }
+static void k6_begin(void) {
+  atomic_store_explicit(&g_k6_t0, dns_mono_ms(), memory_order_relaxed);
+  atomic_store_explicit(&g_k6_wall0, (int64_t)time(NULL), memory_order_relaxed);
+  atomic_store_explicit(&g_k6_drop0, k6_dropped_total(), memory_order_relaxed);
+  atomic_store_explicit(&g_k6_batch, false, memory_order_relaxed);
+  atomic_store_explicit(&g_k6_len_ms, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_k6_dropped, 0, memory_order_relaxed);
+  g_k6_warned = false;
+  atomic_store_explicit(&g_k6_state, KARIDNS_DB_STATE_STARTING, memory_order_release);
+  k6_gate(true);
+  server_config_t *cfg;
+  rcu_aux_read_lock();
+  cfg = acquire_config_snapshot();
+  const bool servfail = cfg && cfg->not_ready_answer == NOT_READY_SERVFAIL;
+  rcu_aux_read_unlock();
+  syslog(LOG_NOTICE, "[DB] starting: the database zones are being loaded; a query whose zone has not come yet is %s until the start ends",
+         servfail ? "answered SERVFAIL (not-ready-answer servfail)" : "not answered (not-ready-answer drop)");
+}
+static bool k6_ended(ing_t *g, unsigned *views) {
+  *views = 0;
+  if (!atomic_load_explicit(&g_k6_batch, memory_order_relaxed)) return false;
+  if (g->store_proto) *views = db_store_pending_views(NULL, 0);
+  return *views == 0;
+}
+static void k6_tick(ing_t *g, int64_t now) {
+  if (atomic_load_explicit(&g_k6_state, memory_order_relaxed) != KARIDNS_DB_STATE_STARTING) return;
+  const int64_t t0 = atomic_load_explicit(&g_k6_t0, memory_order_relaxed);
+  unsigned views;
+  if (k6_ended(g, &views)) {
+    const int64_t len = now - t0;
+    const uint64_t dropped = k6_dropped_total() - atomic_load_explicit(&g_k6_drop0, memory_order_relaxed);
+    atomic_store_explicit(&g_k6_len_ms, len, memory_order_relaxed);
+    atomic_store_explicit(&g_k6_dropped, dropped, memory_order_relaxed);
+    atomic_store_explicit(&g_k6_wall1, (int64_t)time(NULL), memory_order_relaxed);
+    atomic_store_explicit(&g_k6_state, KARIDNS_DB_STATE_READY, memory_order_release);
+    k6_gate(false);
+    size_t total, rej, shc, shk;
+    dbreg_counts2(&total, &rej, &shc, &shk);
+    if (g->store_proto) {
+      db_recon_status_t rs;
+      db_recon_status(&rs);
+      syslog(LOG_NOTICE, "[DB] starting ended after %.1f s: %zu zone(s) known (%llu without a body yet, fetched in the background or when a query asks), %llu queries not answered during the start",
+             (double)len / 1000.0, total, (unsigned long long)rs.known_now, (unsigned long long)dropped);
+    } else {
+      syslog(LOG_NOTICE, "[DB] starting ended after %.1f s: %zu zone(s) known, %llu queries not answered during the start", (double)len / 1000.0, total, (unsigned long long)dropped);
+    }
+    return;
+  }
+  if (!g_k6_warned && now - t0 >= g_k6_warn_ms) {
+    g_k6_warned = true;
+    views = g->store_proto ? db_store_pending_views(NULL, 0) : 0;           /* (k6_ended() counts them only after the startup batch) */
+    syslog(LOG_WARNING, "[DB] still starting after %lld s: the loader %s, its initial load has %s, %u view(s) wait for the first pass of the zone store; %llu queries not answered so far; "
+                        "the zones that are here go on answering (a database that cannot be read keeps this state: see the other [DB] lines)",
+           (long long)((now - t0 + 500) / 1000), atomic_load_explicit(&g_st.connected, memory_order_relaxed) ? "is connected" : "is not connected",
+           atomic_load_explicit(&g_k6_batch, memory_order_relaxed) ? "ended" : "not ended", views,
+           (unsigned long long)(k6_dropped_total() - atomic_load_explicit(&g_k6_drop0, memory_order_relaxed)));
+  }
+}
+bool db_ingest_starting(void) { return atomic_load_explicit(&g_k6_state, memory_order_acquire) == KARIDNS_DB_STATE_STARTING; }
+void db_ingest_start_info(db_start_info_t *out) {
+  memset(out, 0, sizeof(*out));
+  out->state = atomic_load_explicit(&g_k6_state, memory_order_acquire);
+  if (out->state == KARIDNS_DB_STATE_NONE) return;
+  out->wall0 = atomic_load_explicit(&g_k6_wall0, memory_order_relaxed);
+  if (out->state == KARIDNS_DB_STATE_STARTING) {
+    out->ms = dns_mono_ms() - atomic_load_explicit(&g_k6_t0, memory_order_relaxed);
+    out->dropped = k6_dropped_total() - atomic_load_explicit(&g_k6_drop0, memory_order_relaxed);
+  } else {
+    out->ms = atomic_load_explicit(&g_k6_len_ms, memory_order_relaxed);
+    out->dropped = atomic_load_explicit(&g_k6_dropped, memory_order_relaxed);
+    out->wall1 = atomic_load_explicit(&g_k6_wall1, memory_order_relaxed);
+  }
+  if (db_store_enabled()) {                                 /* the zones the store lists and has no body of (the registry of the reconcile thread); without the store the loader's batch is all there is: not counted */
+    db_recon_status_t rs;
+    db_recon_status(&rs);
+    out->unread = rs.known_now;
+  }
+  out->batch_ended = atomic_load_explicit(&g_k6_batch, memory_order_relaxed);
+  out->pending_views = db_store_pending_views(out->pending, sizeof(out->pending));
+}
 static void dd_note(ing_t *g, bool ok, const char *why) {
   g->dd_last_ok = ok;
   if (ok) {
@@ -3272,6 +3379,10 @@ static void on_batch_end(ing_t *g, const kdb_msg_t *m) {
       syslog(LOG_INFO, "[DB] initial load complete: %zu zone(s) served from the database (%llu of them still without a body: fetched in the background, or when a query asks for it)", total, (unsigned long long)rs.known_now);
     } else {
       syslog(LOG_INFO, "[DB] initial load complete: %zu zone(s) served from the database", total);
+    }
+    if (!(b->flags & KDB_BEF_VIEW_ERR)) {                              /* 0.8 K6 condition 1: a startup batch of a load that read every view (the answer to a `karictl reload` before the first load worked is a startup batch too, and an empty one when a database cannot be read) */
+      atomic_store_explicit(&g_k6_batch, true, memory_order_relaxed);   /* (the end of the start is looked at here, and by the loop of the thread while the store's first pass runs) */
+      k6_tick(g, dns_mono_ms());
     }
   }
   if ((b->flags & KDB_BEF_SIGNER_SET) && g->sig_carry) signer_carry_end(g);
@@ -7198,6 +7309,7 @@ static void *ingest_thread(void *arg) {
     const int64_t ww = wr_wait(g);                       /* (a zone that a failing disk did not take is asked for, or all of them after a write that worked) */
     if (ww >= 0 && (wait_ms < 0 || wait_ms > ww)) wait_ms = ww;
     if (g->hold && (wait_ms < 0 || wait_ms > 50)) wait_ms = 50;           /* warm-before-serve: look at the warm-up and the time often */
+    if (atomic_load_explicit(&g_k6_state, memory_order_relaxed) == KARIDNS_DB_STATE_STARTING && (wait_ms < 0 || wait_ms > 100)) wait_ms = 100;   /* 0.8 K6: the first pass of the store ends on another thread: the end of the start is seen within 100 ms */
     if (g->cur || g->fcur) {                                               /* D-L4: a zone is open on a stream: look at its stall clock (zone_stall_check()) */
       int64_t tick = atomic_load_explicit(&g_ing_zone_stall_ms, memory_order_relaxed) / 10;
       if (tick > 1000) tick = 1000;
@@ -7288,6 +7400,7 @@ static void *ingest_thread(void *arg) {
     apex_walk_step(g);
     fetch_expire(g);
     dd_tick(g, dns_mono_ms());                               /* (0.7 first-fill latency: the line of the queries a database that cannot be read left unanswered) */
+    k6_tick(g, dns_mono_ms());                               /* (0.8 K6: the end of the start, the line of one that lasts) */
     wake_flush(g);
     hold_check(g);
     if (g->stream_fd >= 0 && g->out_off < g->out_len) out_flush(g);
@@ -7317,6 +7430,9 @@ bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd) {
     const char *dd = getenv("KARIDNS_TEST_DBDOWN_LOG_S");  /* (the test builds only: the window of dd_tick() in seconds, tests/run_db_firstfill_latency_test.sh) */
     const unsigned long v = dd && *dd ? strtoul(dd, NULL, 10) : 0;
     if (v >= 1 && v <= 3600) g_dd_window_ms = (int64_t)v * 1000;
+    const char *sw = getenv("KARIDNS_TEST_START_WARN_S");  /* (0.8 K6: the time after which a start that lasts is said, in seconds) */
+    const unsigned long sv = sw && *sw ? strtoul(sw, NULL, 10) : 0;
+    if (sv >= 1 && sv <= 3600) g_k6_warn_ms = (int64_t)sv * 1000;
     const char *ft = getenv("KARIDNS_TEST_FETCH_TIMEOUT_MS"); /* (review #279, B: the time the ingest thread waits for a fetch, so that a test sees bodies of the fill expire) */
     const unsigned long fv = ft && *ft ? strtoul(ft, NULL, 10) : 0;
     if (fv >= 100 && fv <= 600000) atomic_store_explicit(&g_ing_fetch_timeout_ms, (int64_t)fv, memory_order_relaxed);
@@ -7422,6 +7538,7 @@ bool db_ingest_start(int stream_fd, int ctrl_fd, int fetch_fd) {
   }
   set_fetch_limits(&snap);
   atomic_store_explicit(&g_xfr_timeout_ms, snap.xfr_timeout_ms ? snap.xfr_timeout_ms : KARIDNS_DB_XFR_FETCH_TIMEOUT_DEFAULT, memory_order_relaxed);
+  k6_begin();                                              /* 0.8 K6: the state of the initial load begins with the thread (the loader has not said HELLO yet) */
   pthread_t t;
   if (pthread_create(&t, NULL, ingest_thread, g) != 0) {
     syslog(LOG_ERR, "[DB] cannot create the ingest thread");
@@ -7848,6 +7965,22 @@ size_t db_ingest_status(const char *zone, const char *view, char *out, size_t ca
   char err[ST_STR], ver[ST_STR], t1[40], t2[40], t3[40];
   int64_t err_time = 0;
   st_get_strings(err, sizeof(err), ver, sizeof(ver), &err_time);
+  {                                                /* 0.8 K6: the state of the initial load comes first */
+    db_start_info_t si;
+    db_ingest_start_info(&si);
+    fmt_time(si.wall0, t2, sizeof(t2));
+    fmt_time(si.wall1, t3, sizeof(t3));
+    if (si.state == KARIDNS_DB_STATE_STARTING) {
+      st_append(&c, "state: starting since %s (%.1f s): %s; %llu queries not answered so far\n", t2, (double)si.ms / 1000.0,
+                !si.batch_ended ? "waiting for the loader's first load (the batch of the start)" : si.pending_views == 0 ? "ending" : "the loader's first load has ended",
+                (unsigned long long)si.dropped);
+      if (si.pending_views > 0) st_append(&c, "state: first pass of the zone store is running in %u view(s): %s\n", si.pending_views, si.pending);
+    } else if (si.state == KARIDNS_DB_STATE_READY) {
+      st_append(&c, "state: ready (the start took %.1f s, ended %s; %llu queries not answered during it)\n", (double)si.ms / 1000.0, t3, (unsigned long long)si.dropped);
+    }
+    if (si.unread > 0)
+      st_append(&c, "filling: %llu zone(s) without a body yet (fetched in the background or when a query asks for it)\n", (unsigned long long)si.unread);
+  }
   fmt_time(atomic_load(&g_st.since), t1, sizeof(t1));
   if (atomic_load(&g_st.connected))
     st_append(&c, "loader: connected since %s (pid %u, %s)\n", t1, atomic_load(&g_st.pid), ver);

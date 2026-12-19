@@ -122,6 +122,17 @@ the zone store"); \fBstats\fR has them as the gauge
 \fBkaridns_secondaries_expired{answer="stale"|"servfail"}\fR and, in JSON,
 \fBsecondaries_expired\fR \fB{total, stale, servfail}\fR in \fBserver\fR
 .IP \(bu 2
+The state of the database's initial load (0.8, only with a \fBdatabase\fR
+block): \fBdatabase: starting for 3.2 s (412 zone(s) cannot be read yet; 57
+queries not answered so far)\fR while the zones are being loaded after the
+start, then \fBdatabase: ready (the start took 7.4 s; 3121 queries were not
+answered during it; 12034 zone(s) without a body yet are fetched on
+demand)\fR. The zones counted are those the zone store lists and has no body of
+yet (0 without the zone store); the queries are the ordinary ones that were not
+answered as not ready or dropped while it lasted
+(\fBkaridns_not_ready_dropped_total\fR and the park and lookup drops, each
+once). See "The state of the start" in \fBkaridns(8)\fR
+.IP \(bu 2
 Frontend process health status
 .IP \(bu 2
 Security counters: RRL dropped/slipped responses, Extended DNS Error counters
@@ -502,11 +513,19 @@ responses by RCODE, EDNS / DO / ECS queries, rate-limit drops and slips, NOTIFY,
 transfers in and their failures, response cache hits and misses, SOA serial,
 role, time of the last transfer). The counters are cumulative since the server
 started (Prometheus \fBcounter\fRs); a zone that a reload replaces starts again
-at 0, which \fBrate()\fR handles as a counter reset. The queries and replies
-that were lost between the routers and the workers (\fBipcstats\fR below) are in
-the server part too:
-\fBkaridns_ipc_events_total{event="router.worker.dropped_full"}\fR and the other
-events of \fBipcstats\fR (the name without the \fBipc.\fR prefix;
+at 0, which \fBrate()\fR handles as a counter reset. The state of the database's
+initial load (0.8) is in the server part: \fBkaridns_db_starting\fR (gauge, 1
+while the database is starting), \fBkaridns_db_start_seconds\fR (gauge: how long
+the start has lasted, or took), \fBkaridns_db_zones_unread\fR (gauge: the zones
+the zone store lists and has no body of yet) and
+\fBkaridns_db_start_dropped_total\fR (counter: the ordinary queries not answered
+while it was starting); in JSON \fBdb_state\fR (\fBnone\fR, \fBstarting\fR or
+\fBready\fR), \fBdb_start_ms\fR, \fBdb_zones_unread\fR and
+\fBdb_start_dropped\fR. A server without a \fBdatabase\fR block reports
+\fBkaridns_db_starting 0\fR and zeros. The queries and replies that were lost
+between the routers and the workers (\fBipcstats\fR below) are in the server
+part too: \fBkaridns_ipc_events_total{event="router.worker.dropped_full"}\fR and
+the other events of \fBipcstats\fR (the name without the \fBipc.\fR prefix;
 \fBrouter.worker.spilled\fR is not a loss), in JSON \fBipc\fR
 \fB{"router.worker.spilled":N, ...}\fR. They are left out when the server does
 not know \fBipcstats\fR. Queries that no zone answered (REFUSED for a name
@@ -797,17 +816,24 @@ karictl plugins dyn.example. internal
 \fBdbstatus [zone [view]]\fR
 Show the state of the zones served from a database (\fBoptions { database
 { ... }; }\fR, SQLite3 or PostgreSQL through \fBkaridns\-dbloader\fR). Without
-arguments: whether the loader is connected (with its process ID, version and
-drivers, and since when), how many DB zones the server holds (served, hidden by
-a zone of the same name in \fBkaridns.conf\fR, hidden by a catalog member of the
-same name (for up to a second, until the database zone takes the name), and
-zones with a rejected version), the last batch the loader delivered (id, kind
-\fBstartup\fR / \fBfull\fR / \fBdiff\fR / \fBzone\fR / \fBauto\fR; a
-\fBreload\fR is a \fBdiff\fR batch, a \fBreload <zone>\fR a \fBzone\fR batch,
-time, and its applied / rejected / shadowed / deleted counts), the state of auto
-reload (\fBauto reload: off\fR, or \fBon\fR with poll-interval, coalesce, the
-number of auto batches since the start and, per view, the last poll, the applied
-change log position, the pending changes and the last error; under a view a line
+arguments: first the state of the initial load (0.8: \fBstate: starting since
+<time> (3.2 s): waiting for the loader's first load (the batch of the start); N
+queries not answered so far\fR, with a second \fBstate:\fR line naming the views
+whose first pass of the zone store is running, or \fBstate: ready (the start
+took 7.4 s, ended <time>; N queries not answered during it)\fR, and \fBfilling:
+N zone(s) without a body yet (fetched in the background or when a query asks for
+it)\fR while the zone store lists zones it has no body of), then whether the
+loader is connected (with its process ID, version and drivers, and since when),
+how many DB zones the server holds (served, hidden by a zone of the same name in
+\fBkaridns.conf\fR, hidden by a catalog member of the same name (for up to a
+second, until the database zone takes the name), and zones with a rejected
+version), the last batch the loader delivered (id, kind \fBstartup\fR /
+\fBfull\fR / \fBdiff\fR / \fBzone\fR / \fBauto\fR; a \fBreload\fR is a
+\fBdiff\fR batch, a \fBreload <zone>\fR a \fBzone\fR batch, time, and its
+applied / rejected / shadowed / deleted counts), the state of auto reload
+(\fBauto reload: off\fR, or \fBon\fR with poll-interval, coalesce, the number of
+auto batches since the start and, per view, the last poll, the applied change
+log position, the pending changes and the last error; under a view a line
 \fBwaiting for the signer: N zone(s): a, b, ...\fR when zones with the metadata
 \fBX\-KARIDNS\-SIGNER\fR = \fB1\fR changed and wait for \fBkaridns\-signer\fR to
 sign them and ask for a reload, see \fBsigner\-wait\fR in \fBkaridns(8)\fR; with

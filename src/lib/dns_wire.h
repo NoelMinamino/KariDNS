@@ -130,7 +130,17 @@ typedef struct {
     uint64_t secondaries_expired_servfail;
     /* 0.7 W6: ordinary queries not answered because the data of their answer was being loaded (options { not-ready-answer drop; }, g_not_ready_dropped_total).  Appended (8 bytes) */
     uint64_t not_ready_dropped;
+    /* 0.8 K6: the initial load of the database (KARIDNS_DB_STATE_*): db_state; db_state_ms: starting = ms so far, ready = the length of the start; db_zones_unread: the zones the store lists that have no body yet (0 without
+     * the zone store); db_start_dropped: ordinary queries not answered while the state was starting (so far, or in all once ready).  Appended (32 bytes): karictl and karidns of different builds refuse each other's reply */
+    int db_state;
+    int64_t db_state_ms;
+    uint64_t db_zones_unread;
+    uint64_t db_start_dropped;
 } karidns_status_t;
+
+#define KARIDNS_DB_STATE_NONE     0   /* no database { } block */
+#define KARIDNS_DB_STATE_STARTING 1   /* the zones of the database are being loaded after the (re)start of the Backend */
+#define KARIDNS_DB_STATE_READY    2
 
 #define KARIDNS_DNSTAP_LINK_OFF  0   /* no dnstap block */
 #define KARIDNS_DNSTAP_LINK_DOWN 1   /* configured, no collector connected */

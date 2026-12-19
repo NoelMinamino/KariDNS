@@ -325,6 +325,9 @@ void db_store_cold_counts(uint64_t *walks, uint64_t *found);   /* 0.7: the store
 #define HOT_NAP_US 50
 /* ... of one view (its id in the store, zref_view_sid(); a view that has none: false) */
 bool db_store_view_pending(int sid);
+/* 0.8 K6: how many views that take zones from the database in the configuration in force still wait for the first pass of the store (a bit of db_store_directory_wait() that belongs to a view the configuration
+ * has dropped, or set to "database none;", does not count: nothing clears it).  out (may be NULL, cap 0) gets their names separated by ", ", cut at cap.  Any thread. */
+unsigned db_store_pending_views(char *out, size_t cap);
 /* in every build (dns_db_store.c: the coverage of the test programs and of karidns merges) */
 extern int db_store_test_stg_fail;
 extern _Atomic bool db_store_test_not_resident;

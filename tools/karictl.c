@@ -913,6 +913,15 @@ static void prom_server(const karidns_status_t *st, const karidns_stats_total_t 
     printf("karidns_secondaries_expired{answer=\"servfail\"} %llu\n", ULL(st->secondaries_expired_servfail));
     prom_family("karidns_not_ready_dropped_total", "counter", "Ordinary queries not answered because the data of their answer was being loaded (not-ready-answer drop).");
     printf("karidns_not_ready_dropped_total %llu\n", ULL(st->not_ready_dropped));
+    /* 0.8 K6: the state of the initial load of the database (none: 0 and no zone) */
+    prom_family("karidns_db_starting", "gauge", "1 while the zones of the database are being loaded after the start (a query whose zone has not come yet is not answered), else 0.");
+    printf("karidns_db_starting %d\n", st->db_state == KARIDNS_DB_STATE_STARTING ? 1 : 0);
+    prom_family("karidns_db_start_seconds", "gauge", "How long the start of the database has lasted so far, or took (the last start).");
+    printf("karidns_db_start_seconds %.3f\n", (double)st->db_state_ms / 1000.0);
+    prom_family("karidns_db_zones_unread", "gauge", "Zones of the database that the zone store lists and has no body of yet (fetched in the background or when a query asks).");
+    printf("karidns_db_zones_unread %llu\n", ULL(st->db_zones_unread));
+    prom_family("karidns_db_start_dropped_total", "counter", "Ordinary queries not answered while the database was starting.");
+    printf("karidns_db_start_dropped_total %llu\n", ULL(st->db_start_dropped));
     prom_family("karidns_queries_total", "counter", "Queries answered for a zone, by transport (queries no zone answered are in karidns_unzoned_responses_total).");
     printf("karidns_queries_total{proto=\"udp\"} %llu\n", ULL(t->queries_total - t->tcp_queries));
     printf("karidns_queries_total{proto=\"tcp\"} %llu\n", ULL(t->tcp_queries));
@@ -997,6 +1006,9 @@ static void json_server(const karidns_status_t *st, const karidns_stats_total_t 
     printf(",\"secondaries_expired\":{\"total\":%llu,\"stale\":%llu,\"servfail\":%llu}", ULL(st->secondaries_expired), ULL(st->secondaries_expired_stale),
            ULL(st->secondaries_expired_servfail));
     printf(",\"not_ready_dropped\":%llu", ULL(st->not_ready_dropped));
+    printf(",\"db_state\":\"%s\",\"db_start_ms\":%lld,\"db_zones_unread\":%llu,\"db_start_dropped\":%llu",
+           st->db_state == KARIDNS_DB_STATE_STARTING ? "starting" : st->db_state == KARIDNS_DB_STATE_READY ? "ready" : "none", (long long)st->db_state_ms,
+           ULL(st->db_zones_unread), ULL(st->db_start_dropped));
     printf(",\"queries\":{\"udp\":%llu,\"tcp\":%llu}", ULL(t->queries_total - t->tcp_queries), ULL(t->tcp_queries));
     printf(",\"responses\":{\"NOERROR\":%llu,\"FORMERR\":%llu,\"SERVFAIL\":%llu,\"NXDOMAIN\":%llu,\"NOTIMP\":%llu,\"REFUSED\":%llu",
            ULL(t->responses_noerror + t->responses_nodata + t->unzoned_responses[0]), ULL(t->unzoned_responses[1]),
@@ -1573,7 +1585,7 @@ int main(int argc, char **argv) {
     int rc = 0;
     int sock = karictl_open_session(conf_path, cli_sock_path, &rc);
     if (sock < 0) return rc;
-    char buf[1024];
+    char buf[2048];                                     /* (the status reply: "OK " and karidns_status_t, 0.8 K6 made it longer than 1024 octets) */
     ssize_t r;
 
     send(sock, cmd_msg, strlen(cmd_msg), 0);
@@ -1637,6 +1649,14 @@ int main(int argc, char **argv) {
             printf("secondaries expired: %llu (%llu serving stale, %llu SERVFAIL)\n", (unsigned long long)st.secondaries_expired,
                    (unsigned long long)st.secondaries_expired_stale, (unsigned long long)st.secondaries_expired_servfail);
             printf("queries not answered while their data was being loaded (not-ready-answer drop): %llu\n", (unsigned long long)st.not_ready_dropped);
+            /* 0.8 K6: the state of the initial load of the database (no line without a database block) */
+            if (st.db_state == KARIDNS_DB_STATE_STARTING) {
+                printf("database: starting for %.1f s (%llu zone(s) cannot be read yet; %llu queries not answered so far)\n", (double)st.db_state_ms / 1000.0,
+                       (unsigned long long)st.db_zones_unread, (unsigned long long)st.db_start_dropped);
+            } else if (st.db_state == KARIDNS_DB_STATE_READY) {
+                printf("database: ready (the start took %.1f s; %llu queries were not answered during it; %llu zone(s) without a body yet are fetched on demand)\n",
+                       (double)st.db_state_ms / 1000.0, (unsigned long long)st.db_start_dropped, (unsigned long long)st.db_zones_unread);
+            }
             printf("server is up and running%s\n", st.frontend_alive ? "" : " (Frontend is down)");
             
             printf("\n--- Security & Rate Limit Stats ---\n");

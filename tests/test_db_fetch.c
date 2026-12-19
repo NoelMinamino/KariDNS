@@ -38,6 +38,7 @@
 
 #include "dns_config_parser.h"
 #include "dns_db_ingest.h"
+#include "dns_query_engine.h"
 #include "dns_db_stream.h"
 #include "dns_dynamic_update.h"
 #include "dns_park.h"
@@ -820,6 +821,12 @@ int main(void) {
     for (int i = 0; i < 3; i++) fcntl(ends[i], F_SETFL, fcntl(ends[i], F_GETFL, 0) | O_NONBLOCK);
     park_register_worker(0, -1);
     CHECK(db_ingest_start(a[1], c[1], f[1]));
+    {   /* 0.8 K6: the state begins with the thread: starting, the engine's gate on (no zone store here), the startup batch not ended */
+        db_start_info_t si;
+        db_ingest_start_info(&si);
+        CHECK(si.state == KARIDNS_DB_STATE_STARTING && db_ingest_starting() && !si.batch_ended && si.pending_views == 0 && si.pending[0] == '\0' && si.unread == 0);
+        CHECK(atomic_load(&g_db_start_gate) && si.wall0 > 0 && si.wall1 == 0 && si.ms >= 0);
+    }
 
     static ch_t mainc, fetchc;
     ch_init(&mainc, a[0], KDB_FROM_BACKEND);
@@ -845,6 +852,20 @@ int main(void) {
     db_ingest_debug_changed();
     CHECK(ch_next(&mainc, &m, 5000) && m.type == KDB_T_DEBUG && m.u.debug.level == 0);
 
+    {   /* 0.8 K6: a startup batch of a load in which a view could not be read (BATCH_END KDB_BEF_VIEW_ERR: an empty one, as the answer to a reload request is) does not end the start */
+        kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
+        kdb_enc_u64(&e, 1, 900); kdb_enc_u8(&e, 2, KDB_BATCH_STARTUP); kdb_enc_u64(&e, 3, 0);
+        kdb_enc_end(&e);
+        kdb_enc_begin(&e, KDB_T_BATCH_END);
+        kdb_enc_u64(&e, 1, 900); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_u8(&e, 5, KDB_BEF_VIEW_ERR);
+        kdb_enc_end(&e);
+        ch_send(a[0], &e);
+        CHECK(ch_next(&mainc, &m, 5000) && m.type == KDB_T_BATCH_RESULT);        /* (BATCH_RESULT follows on_batch_end(): it has been looked at) */
+        db_start_info_t si;
+        db_ingest_start_info(&si);
+        CHECK(si.state == KARIDNS_DB_STATE_STARTING && !si.batch_ended && db_ingest_starting() && atomic_load(&g_db_start_gate));
+    }
+
     /* a zone in memory, installed from a batch of the first stream (r.test.), and a second one (s.test.) */
     kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);
     kdb_enc_u64(&e, 1, 1); kdb_enc_u8(&e, 2, KDB_BATCH_STARTUP); kdb_enc_u64(&e, 3, 0);
@@ -858,6 +879,18 @@ int main(void) {
     int results = 0;
     while (ch_next(&mainc, &m, 5000) && m.type != KDB_T_BATCH_RESULT) results++;
     CHECK(results == 2 && m.type == KDB_T_BATCH_RESULT);
+    {   /* 0.8 K6: the end of the loader's startup batch ends the start (no store protocol here): ready, once; the gate is off, the length and the count are kept */
+        db_start_info_t si;
+        for (int i = 0; i < 100; i++) {
+            db_ingest_start_info(&si);
+            if (si.state == KARIDNS_DB_STATE_READY) break;
+            usleep(50000);
+        }
+        CHECK(si.state == KARIDNS_DB_STATE_READY && !db_ingest_starting() && si.batch_ended && si.wall1 >= si.wall0 && si.ms >= 0 && si.ms < 60000 && !atomic_load(&g_db_start_gate));
+        db_start_info_t sj;
+        db_ingest_start_info(&sj);
+        CHECK(sj.state == KARIDNS_DB_STATE_READY && sj.ms == si.ms && sj.dropped == si.dropped && sj.wall1 == si.wall1);      /* (fixed once it has ended) */
+    }
     CHECK(dbreg_lookup_entry("default", "r.test.") != NULL && dbreg_lookup_entry("default", "s.test.") != NULL);
     for (int i = 0; i < 100 && !elem_of("default", "r.test."); i++) usleep(50000);            /* (the view delta runs within a second) */
     CHECK(elem_of("default", "r.test.") != NULL && zdir_entry(elem_of("default", "r.test.")) != NULL);

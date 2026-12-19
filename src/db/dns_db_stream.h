@@ -93,7 +93,8 @@
  *   PROFILE (10)      1 name str ne <=255 R | 2 settings text<=65535 R
  *   BATCH_END (11)    1 batch_id u64 R | 2 n_zones u32 R | 3 n_failed u32 R | 4 n_deleted u32 R | 5 flags u8 O (0.7, bit0 KDB_BEF_SIGNER_SET: the batch said which
  *                     zones of karidns-signer still wait for it (MANIFEST / CHANGES entries with KDB_EF_HOLD, or ZONE_HOLD): the holds of an earlier loader that it did not
- *                     say again are let go; the loader sets it on the first batch after its start (or a change of the sources) in which every view was read)
+ *                     say again are let go; the loader sets it on the first batch after its start (or a change of the sources) in which every view was read;
+ *                     0.8 K6, bit1 KDB_BEF_VIEW_ERR: a view could not be read for this batch, which the loader tries again)
  *   AUTO_STATUS (12)  B9; only between batches (state READY), no state change.  1 ENTRY nested, repeatable (<= 1024), one per view
  *                     that has auto reload on: 1 view view R | 2 last_poll u64 R (unix seconds, 0 = never) |
  *                     3 applied_seq u64 R (change log position of the last complete load) | 4 pending u32 R (changes seen, not yet
@@ -261,6 +262,7 @@
 #define KDB_EF_FORCE 0x2u            /* CHANGES entry: read the body whatever the stamp says */
 #define KDB_EF_HOLD 0x4u             /* CHANGES upsert and MANIFEST entry (signer-wait, 0.7): a zone the Backend has keeps the version it has; one it does not have is read as it is */
 #define KDB_BEF_SIGNER_SET 0x1u      /* BATCH_END flags (0.7 signer-wait): the batch said which zones wait for the signer; the holds of an earlier loader it did not say again are let go */
+#define KDB_BEF_VIEW_ERR 0x2u        /* BATCH_END flags (0.8 K6): a view could not be read for this batch (the loader retries): the batch is no proof that the first load of the databases worked, so it does not end the Backend's `starting` state */
 enum { KDB_HOLD_RELEASE = 0, KDB_HOLD_KEEP = 1, KDB_HOLD_UNSIGNED = 2 };      /* ZONE_HOLD state (0.7 signer-wait without the store protocol) */
 #define KDB_MANIFEST_PAGE_MAX 16384  /* entries of one MANIFEST / CHANGES message */
 #define KDB_IDENT_MAX 64             /* database identity, bytes */

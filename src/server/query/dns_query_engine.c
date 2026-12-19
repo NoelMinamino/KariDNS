@@ -2908,6 +2908,7 @@ void server_responses_get(uint64_t resp[16], uint64_t unzoned[16], uint64_t *tcp
 /* D1a: process_dns_not_ready_routed() is asked whether the query may be parked (see there) */
 static _Thread_local bool t_nr_probe;
 _Atomic uint64_t g_not_ready_dropped_total;                /* 0.7 W6 (dns_query_engine.h) */
+_Atomic bool g_db_start_gate;                             /* 0.8 K6 (dns_query_engine.h) */
 /* X-20: 直前の要求の TSIG の状態 (鍵は設定スナップショット内)。RRL の slip 応答の署名に使う */
 static _Thread_local tsig_request_t t_query_tsig;
 
@@ -4961,6 +4962,16 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   res[10] = 0; res[11] = 0;
 
   if (!current_zone) {
+    /* 0.8 K6 (Q1, user 2026-12-19): without the zone store, while the database is starting, a name that no zone covers may be one that the loader has not sent yet: an ordinary query is not answered, as for a zone whose
+     * data is being loaded (the default; counted), or SERVFAIL + EDE 14 with `not-ready-answer servfail`.  Only a view that takes zones from the database; zone transfers, UPDATE and the other opcodes keep their answers.
+     * After the start it is REFUSED as before.  One relaxed load, on the branch of a name with no zone only. */
+    if (__builtin_expect(atomic_load_explicit(&g_db_start_gate, memory_order_relaxed), 0) && view && !view->db_none && opcode == 0 && qtype != 251 && qtype != 252) {
+      if (!(cfg && cfg->not_ready_answer == NOT_READY_SERVFAIL)) {
+        atomic_fetch_add_explicit(&g_not_ready_dropped_total, 1, memory_order_relaxed);
+        return DNS_NR_DROP;
+      }
+      return build_not_ready_response(req, req_len, res, max_res_len, is_tcp, cfg, &edns);
+    }
     res[2] &= ~0x04; // R-06: 権威を持たない名前への REFUSED は AA=0 (RFC 1035 §4.1.1)
     res[3] = (res[3] & 0xF0) | 5;
     if (!view) {

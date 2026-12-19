@@ -4589,6 +4589,37 @@ static int run_proto(int phase, const char *dir) {
 
     if (phase == 1) {
         CHECK(!ch_next(&fetchc, &m, 200));                               /* an empty store has nothing to ask for */
+        {   /* 0.8 K6: starting, and the first pass of the view is what it waits for (the store protocol: the engine's gate stays off, the store's lookup is what covers the names) */
+            db_start_info_t si;
+            db_ingest_start_info(&si);
+            CHECK(si.state == KARIDNS_DB_STATE_STARTING && db_ingest_starting() && !si.batch_ended && si.pending_views == 1 && strcmp(si.pending, "default") == 0);
+            CHECK(db_store_pending_views(NULL, 0) == 1 && !atomic_load(&g_db_start_gate));
+            char tiny[4];
+            CHECK(db_store_pending_views(tiny, sizeof(tiny)) == 1 && strcmp(tiny, "def") == 0);        /* (cut at the size) */
+            {   /* a view that the configuration in force no longer takes zones from ("database none;") leaves the condition although the store still lists its pass as pending (nothing clears the bit) */
+                static server_config_t cfg_none;
+                char conf2[2048];
+                snprintf(conf2, sizeof(conf2),
+                         "options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; store \"%s\"; store-mode map; store-threads 2; }; };\n"
+                         "view \"default\" { match-clients { any; }; database none; zone \"static.test\" { type master; }; };\n", sdir);
+                CHECK(parse_named_conf(conf2, &cfg_none) == 0);
+                atomic_store_explicit(&g_config_db.active, &cfg_none, memory_order_release);
+                CHECK(db_store_directory_wait() && db_store_pending_views(NULL, 0) == 0);
+                char none[8] = "x";
+                CHECK(db_store_pending_views(none, sizeof(none)) == 0 && none[0] == '\0');
+                atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
+                CHECK(db_store_pending_views(NULL, 0) == 1);
+            }
+            {   /* condition 1 without condition 2: the loader's startup batch has ended and the first pass of the view has not listed its zones: still starting (a new view of a reload, a loader that sent no pass) */
+                p_batch_begin(a[0], &e, 900, KDB_BATCH_STARTUP, 0);
+                p_batch_end(a[0], &e, 900, 0, 0);
+                CHECK(p_result(&mainc, &m, 10000));
+                usleep(300000);                                                            /* (the loop of the ingest thread looks every 100 ms while it starts) */
+                db_start_info_t sb;
+                db_ingest_start_info(&sb);
+                CHECK(sb.state == KARIDNS_DB_STATE_STARTING && sb.batch_ended && sb.pending_views == 1 && db_ingest_starting());
+            }
+        }
 
         /* -- A0. the lookup of a name (0.7, FETCH_REQ mode 2) while the first pass has not listed the zones: the loader (this test) answers on the fetch stream, which a pass does not hold up */
         {
@@ -4819,6 +4850,15 @@ static int run_proto(int phase, const char *dir) {
         db_recon_test_entry_hook = NULL;
         db_ingest_test_fetch_req_hook = NULL;
         CHECK(!db_store_directory_wait());                                              /* (the pass has ended: every zone is listed) */
+        {                                                                               /* 0.8 K6: the startup batch has ended and no view waits for its pass any more: ready, and the zones without a body yet are "filling" */
+            db_start_info_t si;
+            for (int i = 0; i < 100; i++) {
+                db_ingest_start_info(&si);
+                if (si.state == KARIDNS_DB_STATE_READY) break;
+                usleep(50000);
+            }
+            CHECK(si.state == KARIDNS_DB_STATE_READY && si.batch_ended && si.pending_views == 0 && si.pending[0] == '\0' && db_store_pending_views(NULL, 0) == 0 && !db_ingest_starting());
+        }
         {                                                                               /* once the pass has ended an unknown name is refused at once: nothing is parked, no lookup is asked for */
             static wk_t lw2;
             wk_init(&lw2);

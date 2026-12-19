@@ -286,6 +286,8 @@ static void *ctl_server(void *arg) {
             st.dnstap_dropped_queue_full = 7; st.dnstap_dropped_not_connected = 2; st.dnstap_reconnects = 1;   /* 0.7 */
             st.dnstap_link = mode == 6 ? KARIDNS_DNSTAP_LINK_DOWN : KARIDNS_DNSTAP_LINK_UP;
             st.reclaim_snapshots_waiting = 2; st.reclaim_oldest_age_ms = 61500; st.reclaim_zone_versions_waiting = 3; st.reclaim_warnings = 1;   /* 0.7 R1 */
+            st.db_state = mode == 6 ? KARIDNS_DB_STATE_STARTING : (mode & 1) ? KARIDNS_DB_STATE_READY : KARIDNS_DB_STATE_NONE;   /* 0.8 K6: the three states */
+            st.db_state_ms = 7400; st.db_zones_unread = 12034; st.db_start_dropped = 3121;
             snprintf(st.config_file, sizeof(st.config_file), "/etc/karidns.conf");
             char out[3 + sizeof(st)]; memcpy(out, "OK ", 3); memcpy(out + 3, &st, sizeof(st));
             send(c, out, mode == 7 ? 5 : sizeof(out), 0);

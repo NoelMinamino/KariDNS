@@ -120,6 +120,10 @@ struct zref;
 /* 0.7 W6: ordinary queries the engine did not answer because the data of the answer was being loaded (DNS_NR_DROP: a database zone, a secondary before its first transfer;
  * options { not-ready-answer drop; }); karictl stats karidns_not_ready_dropped_total */
 extern _Atomic uint64_t g_not_ready_dropped_total;
+/* 0.8 K6 (Q1): true while the database of a server without the zone store is starting (the ingest thread writes it: dns_db_ingest.c k6_publish()).  An ordinary query whose name has no zone, in a view that takes zones
+ * from the database, is then not answered (REFUSED would be wrong: the zone may not have come yet) and counted as not ready, or answered SERVFAIL + EDE 14 with `not-ready-answer servfail`.  One relaxed load, read only
+ * on the branch of a name with no zone. */
+extern _Atomic bool g_db_start_gate;
 int process_dns_not_ready_routed(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len, size_t res_cap, const char *qname,
                                  uint16_t qtype, const char *client_ip, compress_ctx_t *comp_ctx, bool is_tcp,
                                  const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, const query_route_t *route,
