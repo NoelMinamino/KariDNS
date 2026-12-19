@@ -16,6 +16,7 @@ Differences from 0.7.1.
 - A UDP listener bound to one address (an explicit `listen-on` / `listen-on-v6` address) is answered with `sendto()` and, under the default `udp-receive backend`, read with `recvfrom()`, which costs less CPU per query than the `recvmsg()` / `sendmsg()` of a wildcard listener (0.7.x: both used `recvmsg()` / `sendmsg()`); the replies of the backend to the router are read with `recv()`.
 - The worker query path parses the question section once across transport and engine, defers compression-table registration until a response-cache miss, skips the TSIG scan when a request provably carries no TSIG (no RR after the question or a sole root OPT in the additional section), and settles idle dnstap / error-log / no-cookie checks inline, cutting worker CPU per query with no change to answers.
 - The worker enters its read-side (RCU) section once for a batch of up to 16 UDP requests, not once per request, and leaves it before it sends the replies; a full queue to the router, which a worker waits for up to 50 ms, no longer holds up the grace period of a zone change meanwhile (0.7.x: the 16th reply of a batch was sent inside the section).
+- An async I/O thread (program and forward zones over UDP) now leaves its RCU read section before flushing the reply to the router, so a full router queue (up to 50 ms) no longer holds up configuration and zone swaps.
 
 ## 0.7.1
 
