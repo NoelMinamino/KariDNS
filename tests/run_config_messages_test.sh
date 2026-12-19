@@ -176,10 +176,24 @@ tail -n +$((n0 + 1)) "$W/s.log" > "$W/s.log2"
 bad_lines "$W/s.log2" > "$W/bad"
 none "A9: the reload: no line at warning or above" "$W/bad"
 
-# E: the dead primary of s07 (first in its list)
+# E: the dead primary of s07 (first in its list).  At start-up all 17 zones hit 127.0.0.1 at once under the default
+# transfers-per-ns 2 (keyed by IP, not port), so s07's first primary ($DEAD) can be deferred by quota before connect()
+# and its second ($PP) then answers once a slot frees, leaving no Failed-to-connect line from start-up.  Trigger a solo
+# retransfer now that all 17 zones are idle so $DEAD is always tried and fails over to $PP without quota contention.
+n_e=$(wc -l < "$W/s.log")
+ctl s retransfer s07.example.test >/dev/null
+_ei=0
+while [ $_ei -lt 200 ]; do
+    tail -n +$((n_e + 1)) "$W/s.log" > "$W/s.loge"
+    grep -q "^xfer-in: info: \[AXFR\] Failed to connect to 127.0.0.1 port $DEAD for zone s07.example.test" "$W/s.loge" \
+        && grep -q "Successfully transferred zone s07.example.test" "$W/s.loge" && break
+    sleep 0.1; _ei=$((_ei + 1))
+done
 same "E1: a primary that is down is an info line with its port" \
-    "$(grep -c "^xfer-in: info: \[AXFR\] Failed to connect to 127.0.0.1 port $DEAD for zone s07.example.test" "$W/s.log" | sed 's/^[1-9][0-9]*$/yes/')" yes
-same "E2: ... and the zone came from the next one" "$(grep -c "Successfully transferred zone s07.example.test" "$W/s.log" | sed 's/^[1-9][0-9]*$/yes/')" yes
+    "$(grep -c "^xfer-in: info: \[AXFR\] Failed to connect to 127.0.0.1 port $DEAD for zone s07.example.test" "$W/s.loge" | sed 's/^[1-9][0-9]*$/yes/')" yes
+same "E2: ... and the zone came from the next one" "$(grep -c "Successfully transferred zone s07.example.test" "$W/s.loge" | sed 's/^[1-9][0-9]*$/yes/')" yes
+bad_lines "$W/s.loge" > "$W/bad"
+none "E2b: ... with no line at warning or above" "$W/bad"
 stop s
 
 # ------------------------------------------------------------------------------------------------ A: an ordinary BIND configuration
