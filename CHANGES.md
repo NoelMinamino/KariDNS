@@ -10,6 +10,7 @@ A pull request that changes behaviour adds its line here (docs/RELEASING.md).
 
 Differences from 0.7.1.
 
+- FreeBSD 15 `aarch64` packages (`karidns`, `-sqlite3`, `-postgresql`, `-db`, `-signer`, `-webadmin`) can be built on an arm64 host with the same scripts and attached to a release by hand; the package scripts name the ABI `aarch64`, not `arm64` (docs/RELEASING.md, docs/distribution.md).
 - `dag` reads the `+` options as `dig` 9.20 does: abbreviations and aliases (`+shor`, `+ti=5`, `+co`, `+do`), `+NOshort`, and a value on an option without one (`+short=1`).
   `+http` is `+https` (TLS) as in `dig`; plain HTTP is `+http-plain` (0.7.x: `+http` was plain HTTP).
 - A UDP listener bound to one address (an explicit `listen-on` / `listen-on-v6` address) is answered with `sendto()` and, under the default `udp-receive backend`, read with `recvfrom()`, which costs less CPU per query than the `recvmsg()` / `sendmsg()` of a wildcard listener (0.7.x: both used `recvmsg()` / `sendmsg()`); the replies of the backend to the router are read with `recv()`.

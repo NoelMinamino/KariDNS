@@ -17,7 +17,7 @@ OUT_DIR="${2:-./dist}"
 case "$VERSION" in -*) echo "build_signer_pkg.sh: usage: build_signer_pkg.sh [version] [output_dir]" >&2; exit 2 ;; esac
 . packaging/freebsd/pkg_files.sh
 
-ARCH=$(pkg config ABI 2>/dev/null || echo "FreeBSD:$(uname -r | cut -d. -f1):$(uname -m)")
+ARCH=$(pkg_abi)
 ABI_SUFFIX=$(echo "$ARCH" | tr ':' '-')
 
 DEPS=""
