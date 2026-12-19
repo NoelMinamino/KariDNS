@@ -530,6 +530,171 @@ static void build_notify(req_t *q, const char *zone, tsig_key_t *sign_with) {
     }
 }
 
+/* ---------------------------------------------------------------- C1-c / C1-d: what a transport hands the engine */
+/* The engine as udp_one() / the TCP loop call it: the question section and the folded name checked once (query_pre_fill(), route.pre), and the request shown to
+ * carry no TSIG RR (query_no_tsig(), route.no_tsig) before the view is chosen.  shortcut false = the same call without both (the route of a transport that
+ * parsed nothing): the two answers must be the same octets.  *no_tsig_out: what query_no_tsig() said. */
+static size_t gr_query_transport(const uint8_t *req, size_t req_len, const char *qname, uint16_t qtype, const char *ip, bool shortcut, bool *no_tsig_out, uint8_t *res, size_t res_cap) {
+    query_pre_t pre;
+    query_pre_fill(&pre, req, req_len, qname);
+    const bool nt = query_no_tsig(req, req_len, &pre.qs);
+    if (no_tsig_out) *no_tsig_out = nt;
+    tsig_request_t t;
+    bool done = false;
+    query_route_t route;
+    route.view = select_view_req(&g_gr.snap, &g_gr.cfg, ip, NULL, req, req_len, shortcut && nt, &t, &done);
+    route.tsig = done ? &t : NULL;
+    route.entry = route.view ? find_zone_for_query(route.view, qname, qtype) : NULL;
+    route.pre = shortcut ? &pre : NULL;
+    route.no_tsig = shortcut && nt;
+    compress_ctx_t comp;
+    memset(&comp, 0, sizeof(comp));
+    compress_ctx_init_packet(&comp);
+    zone_db_entry_t *matched = NULL;
+    const rate_limit_config_t *rrl_out = NULL;
+    int n = process_dns_query_impl_cap_routed(req, req_len, res, res_cap, res_cap, qname, qtype, ip, &comp, false, &rrl_out, &g_gr.snap, &g_gr.cfg, &matched, &route, NULL);
+    return n < 0 ? 0 : (size_t)n;
+}
+
+/* both calls, the same octets (the message ID aside: it is the request's), the response parsed; returns what query_no_tsig() said */
+static bool gr_transport_same(const req_t *q, const char *qname, uint16_t qtype, gr_resp_t *r) {
+    static uint8_t a[4096], b[4096];
+    bool nt = false, nt2 = false;
+    size_t la = gr_query_transport(q->b, q->n, qname, qtype, "192.0.2.100", true, &nt, a, sizeof(a));
+    size_t lb = gr_query_transport(q->b, q->n, qname, qtype, "192.0.2.100", false, &nt2, b, sizeof(b));
+    assert(nt == nt2);
+    assert(la == lb && la >= DNS_HEADER_SIZE);
+    assert(memcmp(a, b, la) == 0);
+    memcpy(g_gr.res, a, la);
+    assert(gr_parse(g_gr.res, la, r));
+    return nt;
+}
+
+static void put_rr_hdr(req_t *q, const char *owner, uint16_t type, uint16_t cls, uint32_t ttl, uint16_t rdlen) { put_name(q, owner); put16(q, type); put16(q, cls); put32(q, ttl); put16(q, rdlen); }
+
+static void test_transport_question_and_no_tsig(void) {
+    printf("[TEST] Query engine: the question parsed once by the transport (C1-c) and the sole-OPT / no-RR TSIG shortcut (C1-d, RFC 8945 5.1)...\n");
+    server_config_t *cfg = notify_cfg("zone \"example.\" { type master; file \"x\"; };");
+    tsig_key_t *k1 = cfg_key(cfg, "k1");
+    assert(k1);
+    gr_setup("example.", ZONE_TXT);
+    g_gr.cfg = *cfg;
+    g_gr.view.name = "__default__";
+    gr_resp_t r;
+    req_t q, s;
+    size_t qend;
+
+    /* no RR after the question, and the sole OPT: the shortcut applies, the answer is the one of the full path */
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 0); put_question(&q, "www.example.", 1, 1);
+    assert(gr_transport_same(&q, "www.example.", 1, &r));
+    CHECK(&r, r.rcode == 0 && gr_count(&r, 1, 1) == 1);
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 1); put_question(&q, "www.example.", 1, 1); put_opt(&q, 0, 0, 0, NULL, 0);
+    assert(gr_transport_same(&q, "www.example.", 1, &r));
+    CHECK(&r, r.rcode == 0 && gr_count(&r, 3, 41) == 1 && gr_count(&r, 1, 1) == 1);
+    /* the case of the request is kept in the answer (RFC 4343 2.1), the name folded for the lookups only */
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 1); put_question(&q, "WwW.ExAmPlE.", 1, 1); put_opt(&q, 0, 0, 0, NULL, 0);
+    assert(gr_transport_same(&q, "WwW.ExAmPlE.", 1, &r));
+    CHECK(&r, r.rcode == 0 && gr_count(&r, 1, 1) == 1 && memcmp(g_gr.res + 12, q.b + 12, 13) == 0);
+    /* an OPT whose RDLENGTH runs past the message is no TSIG either: the full path and the shortcut both answer FORMERR */
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 1); put_question(&q, "www.example.", 1, 1); put_rr_hdr(&q, "", 41, 4096, 0, 40);
+    assert(gr_transport_same(&q, "www.example.", 1, &r));
+    CHECK(&r, r.rcode == 1);
+
+    /* a TSIG RR (the key k1) is signed on: ARCOUNT 2 (OPT, TSIG), and ARCOUNT 1 (the TSIG alone).  No shortcut: the answer is signed. */
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 1); put_question(&q, "www.example.", 1, 1); put_opt(&q, 0, 0, 0, NULL, 0);
+    size_t len = q.n;
+    assert(tsig_sign_packet(q.b, &len, sizeof(q.b), k1, 0, NULL, NULL, NULL, 0, false) == 0);
+    q.n = len;
+    assert(((q.b[10] << 8) | q.b[11]) == 2);
+    {
+        static uint8_t a[4096];
+        bool nt = true;
+        size_t la = gr_query_transport(q.b, q.n, "www.example.", 1, "192.0.2.100", true, &nt, a, sizeof(a));
+        assert(!nt && la > DNS_HEADER_SIZE && gr_parse(a, la, &r));
+        CHECK(&r, r.rcode == 0 && gr_first(&r, 3, 250) && strcasecmp(gr_first(&r, 3, 250)->name, "k1.") == 0 && gr_count(&r, 3, 41) == 1);
+    }
+    put_hdr(&s, 0x4592, 0x0100, 1, 0, 0, 0); put_question(&s, "www.example.", 1, 1);
+    qend = s.n;
+    len = s.n;
+    assert(tsig_sign_packet(s.b, &len, sizeof(s.b), k1, 0, NULL, NULL, NULL, 0, false) == 0);
+    s.n = len;
+    assert(((s.b[10] << 8) | s.b[11]) == 1);
+    {
+        static uint8_t a[4096];
+        bool nt = true;
+        size_t la = gr_query_transport(s.b, s.n, "www.example.", 1, "192.0.2.100", true, &nt, a, sizeof(a));
+        assert(!nt && la > DNS_HEADER_SIZE && gr_parse(a, la, &r));
+        CHECK(&r, r.rcode == 0 && gr_first(&r, 3, 250) && strcasecmp(gr_first(&r, 3, 250)->name, "k1.") == 0);
+    }
+    /* a TSIG that does not verify (one octet of the MAC changed) is not shortcut either: NOTAUTH, unsigned */
+    {
+        req_t bad = s;
+        bad.b[bad.n - 30] ^= 0x01;
+        bool nt = true;
+        static uint8_t a[4096];
+        size_t la = gr_query_transport(bad.b, bad.n, "www.example.", 1, "192.0.2.100", true, &nt, a, sizeof(a));
+        assert(!nt && la > DNS_HEADER_SIZE && gr_parse(a, la, &r));
+        CHECK(&r, r.rcode == 9);
+    }
+
+    /* a TSIG RR where it may not be (the answer or the authority section) with an OPT in the additional section: FORMERR (RFC 8945 5.2: the TSIG is the last RR
+     * of the additional section).  The counts are what rule it out for the shortcut: the OPT is the only RR of the additional section here. */
+    for (int sect = 0; sect < 2; sect++) {
+        put_hdr(&q, 0x4592, 0x0100, 1, sect == 0, sect == 1, 1); put_question(&q, "www.example.", 1, 1);
+        memcpy(q.b + q.n, s.b + qend, s.n - qend); q.n += s.n - qend;          /* the TSIG RR of s, in the answer / authority section */
+        put_opt(&q, 0, 0, 0, NULL, 0);
+        bool nt = true;
+        static uint8_t a[4096];
+        size_t la = gr_query_transport(q.b, q.n, "www.example.", 1, "192.0.2.100", true, &nt, a, sizeof(a));
+        assert(!nt && la > DNS_HEADER_SIZE && gr_parse(a, la, &r));
+        CHECK(&r, r.rcode == 1 && gr_count(&r, 3, 250) == 0);
+    }
+    /* ... and the other way round: an OPT in the answer / authority section where the first RR of the additional section would be looked for, and the TSIG in
+     * the additional section: the request is signed, so it is checked and never answered as unsigned (a NOERROR answer would be the shortcut's) */
+    for (int sect = 0; sect < 2; sect++) {
+        put_hdr(&q, 0x4592, 0x0100, 1, sect == 0, sect == 1, 1); put_question(&q, "www.example.", 1, 1);
+        put_opt(&q, 0, 0, 0, NULL, 0);
+        memcpy(q.b + q.n, s.b + qend, s.n - qend); q.n += s.n - qend;
+        assert(!gr_transport_same(&q, "www.example.", 1, &r));
+        CHECK(&r, r.rcode != 0 && gr_first(&r, 3, 250));      /* (checked as a signed request: the answer carries the TSIG of k1, as the full path's does) */
+    }
+    /* the additional section holds one RR that is not an OPT (an A record, an OPT with an owner name, a type other than 41): the full path */
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 1); put_question(&q, "www.example.", 1, 1); put_rr_hdr(&q, "x.example.", 1, 1, 0, 4); q.b[q.n++] = 1; q.b[q.n++] = 2; q.b[q.n++] = 3; q.b[q.n++] = 4;
+    assert(!gr_transport_same(&q, "www.example.", 1, &r));
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 1); put_question(&q, "www.example.", 1, 1); put_rr_hdr(&q, "x.example.", 41, 4096, 0, 0);
+    assert(!gr_transport_same(&q, "www.example.", 1, &r));
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 1); put_question(&q, "www.example.", 1, 1); put_rr_hdr(&q, "", 250, 255, 0, 0);
+    assert(!gr_transport_same(&q, "www.example.", 1, &r));
+    /* OPT and a second RR: ARCOUNT 2 */
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 2); put_question(&q, "www.example.", 1, 1); put_opt(&q, 0, 0, 0, NULL, 0); put_rr_hdr(&q, "y.example.", 1, 1, 0, 0);
+    assert(!gr_transport_same(&q, "www.example.", 1, &r));
+    /* the question did not parse (a pointer in the name, QDCOUNT 2, a header only): no shortcut, FORMERR from the one check */
+    put_hdr(&q, 0x4592, 0x0100, 1, 0, 0, 1); q.b[q.n++] = 0xC0; q.b[q.n++] = 0x0C; put16(&q, 1); put16(&q, 1); put_opt(&q, 0, 0, 0, NULL, 0);
+    assert(!gr_transport_same(&q, ".", 1, &r));
+    CHECK(&r, r.rcode == 1);
+    put_hdr(&q, 0x4592, 0x0100, 2, 0, 0, 1); put_question(&q, "www.example.", 1, 1); put_question(&q, "www.example.", 28, 1); put_opt(&q, 0, 0, 0, NULL, 0);
+    assert(!gr_transport_same(&q, "www.example.", 1, &r));
+    CHECK(&r, r.rcode == 1);
+    {
+        uint8_t h[12] = { 0x45, 0x92, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1 };
+        query_pre_t pre;
+        query_pre_fill(&pre, h, sizeof(h), "");
+        assert(!pre.qs.ok && !query_no_tsig(h, sizeof(h), &pre.qs));
+        assert(!query_no_tsig(h, 11, &pre.qs));
+    }
+    /* NOTIFY / UPDATE of class NONE or ANY is not a question the section check takes (getquestions()): FORMERR, whatever follows it */
+    put_hdr(&q, 0x4592, 0x2400, 1, 0, 0, 1); put_question(&q, "example.", 6, 254); put_opt(&q, 0, 0, 0, NULL, 0);
+    assert(!gr_transport_same(&q, "example.", 6, &r));
+    CHECK(&r, r.rcode == 1);
+    put_hdr(&q, 0x4592, 0x2800, 1, 0, 0, 1); put_question(&q, "example.", 6, 255); put_opt(&q, 0, 0, 0, NULL, 0);
+    assert(!gr_transport_same(&q, "example.", 6, &r));
+    CHECK(&r, r.rcode == 1);
+    zone_arena_destroy(&g_gr.arena);
+    free_server_config_fields(cfg);
+    free(cfg);
+    printf("  -> transport question and TSIG shortcut passed.\n");
+}
+
 static void test_notify_authorization(void) {
     printf("[TEST] Query engine: RFC 1996 NOTIFY authorization with RFC 8945 TSIG...\n");
     static const char *MASTER = "192.0.2.100";
@@ -2154,6 +2319,7 @@ int main(void) {
     test_in_view_db_names();
     test_expired_secondary_zone();
     test_notify_authorization();
+    test_transport_question_and_no_tsig();
     test_notify_catalog_member();
     test_notify_server_stmt_key();
     test_signed_query();

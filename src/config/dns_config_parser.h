@@ -1024,7 +1024,13 @@ const view_config_t *config_find_view(const server_config_t *cfg, const char *na
 /* require-server-cookie for the clients of a view: the view's statement, else options' */
 bool config_require_server_cookie(const server_config_t *cfg, const char *view_name);
 /* nocookie-udp-size of the view (else options', else 4096): the largest UDP answer to a query without a valid server cookie (BIND 9.20 lib/ns/client.c client_allocsendbuf()) */
-uint16_t config_nocookie_udp_size(const server_config_t *cfg, const char *view_name);
+uint16_t config_nocookie_udp_size_view(const server_config_t *cfg, const char *view_name);   /* the answer when some view writes the statement */
+/* the nocookie-udp-size of the view (BIND 9.20), else options', else 4096.  C1-d: inline, a query without a valid server cookie asks it, and no view writes it in most configurations */
+static inline uint16_t config_nocookie_udp_size(const server_config_t *cfg, const char *view_name) {
+  if (!cfg) return 4096;
+  if (__builtin_expect(cfg->any_view_nocookie, 0)) return config_nocookie_udp_size_view(cfg, view_name);
+  return cfg->nocookie_udp_size ? cfg->nocookie_udp_size : 4096;
+}
 
 /* B7a: the first TSIG key name that the settings x of a DB zone name (allow-transfer key, allow-update name, tsig-key) and
  * cfg does not define in a key {} block, or NULL when all exist */

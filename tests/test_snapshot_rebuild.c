@@ -1705,7 +1705,7 @@ static const char *vk_select(zone_db_snapshot_t *snap, const server_config_t *cf
     uint8_t pkt[1024];
     size_t n = vk_query(pkt, sizeof(pkt), key, corrupt);
     assert(n > 0);
-    view_snapshot_t *v = select_view_req(snap, cfg, ip, NULL, pkt, n, t, done);
+    view_snapshot_t *v = select_view_req(snap, cfg, ip, NULL, pkt, n, false, t, done);
     return v ? v->name : NULL;
 }
 
@@ -1722,9 +1722,10 @@ static int vk_answer(zone_db_snapshot_t *snap, const char *ip, tsig_key_t *key, 
     tsig_request_t t;
     bool done = false;
     server_config_t *cfg = atomic_load_explicit(&g_config_db.active, memory_order_acquire);
-    route.view = select_view_req(snap, cfg, ip, NULL, pkt, n, &t, &done);
+    route.view = select_view_req(snap, cfg, ip, NULL, pkt, n, false, &t, &done);
     route.tsig = done ? &t : NULL;
     route.pre = NULL;
+    route.no_tsig = false;
     route.entry = route.view ? find_zone_for_query(route.view, "www.a.example.", 1) : NULL;
     int len = process_dns_query_cap_routed(pkt, n, res, 4096, cap, "www.a.example.", 1, ip, &cc, false, NULL, snap, &route);
     uint8_t res2[4096];
@@ -1865,7 +1866,7 @@ static const char *md_select(zone_db_snapshot_t *snap, const server_config_t *cf
     size_t n = vk_query(pkt, sizeof(pkt), key, corrupt);
     assert(n > 0);
     tsig_request_t t;
-    view_snapshot_t *v = select_view_req(snap, cfg, src, to ? to : &ss, pkt, n, &t, done);      /* (a transport that does not know it passes family 0) */
+    view_snapshot_t *v = select_view_req(snap, cfg, src, to ? to : &ss, pkt, n, false, &t, done);      /* (a transport that does not know it passes family 0) */
     compress_ctx_t cc;
     memset(&cc, 0, sizeof(cc));
     compress_ctx_init_packet(&cc);

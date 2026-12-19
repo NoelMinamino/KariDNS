@@ -127,7 +127,7 @@ int query_client_port(void) { return qe_client_port(); }
 /* The final answer of a query is an error: log it in query-errors (BIND query.c log_queryerror(): "query failed (SERVFAIL) for name/class/type" at debug 1; the
  * other results at debug 3; INFO when the query log is on, as BIND's NS_SERVER_LOGQUERIES).  Only QUERYs (UPDATE, NOTIFY and the transfers have their own
  * categories).  Nothing is built unless some channel passes the level. */
-static void qe_log_failure(const server_config_t *cfg, const uint8_t *req, size_t req_len, const uint8_t *res, int len, const char *client_ip) {
+static void qe_log_failure_slow(const server_config_t *cfg, const uint8_t *req, size_t req_len, const uint8_t *res, int len, const char *client_ip) {
   const char *why = t_qerr_why;
   t_qerr_why = NULL;
   if (len < DNS_HEADER_SIZE || req_len < DNS_HEADER_SIZE) return;
@@ -152,6 +152,17 @@ static void qe_log_failure(const server_config_t *cfg, const uint8_t *req, size_
                      : rcode == 1 ? "malformed query" : rcode == 2 ? "no answer could be made" : rcode == 5 ? "query refused"
                      : rcode == 4 ? "not implemented" : "not authorized";
   logev_post(LOGC_QUERY_ERRORS, level, client_ip, qe_client_port(), "query failed (%s) for %s/%s/%s: %s", dns_rcode_name(rcode), name, cls, tstr, reason);
+}
+
+/* C1-d: an answer that is no error (NOERROR, NXDOMAIN, no header) logs nothing: that is settled here, inline, and the reason of the last failure is cleared as
+ * qe_log_failure_slow() does first of all. */
+static inline void qe_log_failure(const server_config_t *cfg, const uint8_t *req, size_t req_len, const uint8_t *res, int len, const char *client_ip) {
+  const unsigned rc = len >= DNS_HEADER_SIZE ? (unsigned)(res[3] & 0x0F) : 0;
+  if (rc == 0 || rc == 3) {
+    t_qerr_why = NULL;
+    return;
+  }
+  qe_log_failure_slow(cfg, req, req_len, res, len, client_ip);
 }
 
 /* 0.7 M3, debug 3 in category client: the view and the zone a message was routed to and the RCODE of its answer, one line per message (through the
@@ -3196,9 +3207,9 @@ view_snapshot_t *select_view(zone_db_snapshot_t *snap, const char *client_ip) {
 
 /* select_view_req() without a match-destinations in the configuration (snap is not NULL, *tsig_done is false) */
 view_snapshot_t *select_view_src(zone_db_snapshot_t *snap, const server_config_t *cfg, const char *client_ip, const uint8_t *req,
-                                 size_t req_len, tsig_request_t *tsig, bool *tsig_done) {
-  /* only a message with an additional section can carry a TSIG (RFC 8945 §5.1) */
-  const bool signed_possible = cfg && req && req_len >= DNS_HEADER_SIZE && (req[10] | req[11]) != 0;
+                                 size_t req_len, bool no_tsig, tsig_request_t *tsig, bool *tsig_done) {
+  /* only a message with an additional section can carry a TSIG (RFC 8945 §5.1), and not one that the caller has shown to have none (query_no_tsig()) */
+  const bool signed_possible = cfg && req && req_len >= DNS_HEADER_SIZE && !no_tsig && (req[10] | req[11]) != 0;
   for (size_t i = 0; i < snap->view_count; i++) {
     view_snapshot_t *v = &snap->views[i];
     if (!v->match_aml) {
@@ -3229,8 +3240,8 @@ view_snapshot_t *select_view_src(zone_db_snapshot_t *snap, const server_config_t
  * with the one identity of the request, and an element `key` of either needs the signature to verify in the ring of the view.  An address that is not
  * known (dst NULL) matches no view that has the statement: its list may say `!address; any;`.  No allocation, no text: dst is compared in binary. */
 view_snapshot_t *select_view_dst(zone_db_snapshot_t *snap, const server_config_t *cfg, const char *client_ip, const void *dst, const uint8_t *req,
-                                 size_t req_len, tsig_request_t *tsig, bool *tsig_done) {
-  const bool signed_possible = cfg && req && req_len >= DNS_HEADER_SIZE && (req[10] | req[11]) != 0;
+                                 size_t req_len, bool no_tsig, tsig_request_t *tsig, bool *tsig_done) {
+  const bool signed_possible = cfg && req && req_len >= DNS_HEADER_SIZE && !no_tsig && (req[10] | req[11]) != 0;
   aml_subject_t to;
   aml_subject_from_sockaddr(&to, dst, NULL);
   for (size_t i = 0; i < snap->view_count; i++) {
@@ -3952,6 +3963,14 @@ static void query_pre_fold(char *dst, const char *src) {
   dst[n] = '\0';
 }
 
+bool query_no_tsig_opt(const uint8_t *req, size_t req_len, const dns_qsection_t *qs) {
+  /* one question that parsed (n_read == QDCOUNT == 1), no answer and authority RRs, one additional RR (the header is there: query_no_tsig()) */
+  if (!qs->ok || qs->n_read != 1 || req[4] != 0 || req[5] != 1 || (req[6] | req[7] | req[8] | req[9]) != 0 || req[10] != 0 || req[11] != 1) return false;
+  const size_t o = qs->read_end;                  /* the offset after the question: where that RR starts */
+  /* a root owner (0x00), TYPE 41 (RFC 6891 §6.1.2), and the 11 octets of an RR with an empty RDATA at least */
+  return o + 11 <= req_len && req[o] == 0x00 && (uint16_t)((req[o + 1] << 8) | req[o + 2]) == 41;
+}
+
 void query_pre_fill(query_pre_t *pre, const uint8_t *req, size_t req_len, const char *qname) {
   dns_question_section_check(req, req_len, &pre->qs);
   query_pre_fold(pre->qname_lc, qname);
@@ -3964,14 +3983,6 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
                               zone_db_snapshot_t *snap, server_config_t *cfg,
                               zone_db_entry_t **out_matched_entry, tsig_request_t *tsig,
                               const query_route_t *route, const zref_t *not_ready_zone);
-
-static int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_t *res,
-                                             size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype,
-                                             const char *client_ip, compress_ctx_t *comp_ctx,
-                                             bool is_tcp, const rate_limit_config_t **out_rrl_cfg,
-                                             zone_db_snapshot_t *snap, server_config_t *cfg,
-                                             zone_db_entry_t **out_matched_entry, const query_route_t *route,
-                                             const zref_t *not_ready_zone);
 
 int process_dns_query_impl_cap(const uint8_t *req, size_t req_len, uint8_t *res,
                                size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype,
@@ -3988,13 +3999,13 @@ int process_dns_query_impl_cap(const uint8_t *req, size_t req_len, uint8_t *res,
 /* RFC 8945 §5.2、§5.3: TSIG の付いた要求は、どの OPCODE でも先に TSIG を検証し (鍵は要求の鍵名と
  * アルゴリズムで決める)、TSIG RR を除いた要求を処理して、応答に TSIG を付ける (検証できれば同じ鍵で
  * 署名、鍵と MAC のエラーは無署名)。TSIG のエラーは NOTAUTH、解釈できない TSIG は FORMERR。 */
-static int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_t *res,
-                                             size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype,
-                                             const char *client_ip, compress_ctx_t *comp_ctx,
-                                             bool is_tcp, const rate_limit_config_t **out_rrl_cfg,
-                                             zone_db_snapshot_t *snap, server_config_t *cfg,
-                                             zone_db_entry_t **out_matched_entry, const query_route_t *route,
-                                             const zref_t *not_ready_zone) {
+int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_t *res,
+                                      size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype,
+                                      const char *client_ip, compress_ctx_t *comp_ctx,
+                                      bool is_tcp, const rate_limit_config_t **out_rrl_cfg,
+                                      zone_db_snapshot_t *snap, server_config_t *cfg,
+                                      zone_db_entry_t **out_matched_entry, const query_route_t *route,
+                                      const zref_t *not_ready_zone) {
   t_query_rrl_info.zone = NULL; /* D-05: 早い段階で返す応答 (エラー) のために先に消す */
   t_query_rrl_info.wildcard = false;
   t_qerr_why = NULL;
@@ -4013,7 +4024,7 @@ static int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len,
   zref_t own_pel;                                        /* (the zone that is not in memory: not_ready_zone points to it, so it lives as long as the function) */
   if (snap && !route) {
     bool done = false;
-    own_route.view = select_view_req(snap, cfg, client_ip, t_qacl.local_valid ? &t_qacl.local : NULL, req, req_len, &tsig, &done);
+    own_route.view = select_view_req(snap, cfg, client_ip, t_qacl.local_valid ? &t_qacl.local : NULL, req, req_len, false, &tsig, &done);
     zref_clear(&own_pel);
     own_route.entry = own_route.view ? find_zone_for_query_zref(own_route.view, qname, ((req[2] >> 3) & 0x0F) == 0 ? qtype : 0, &own_pel) : NULL;
     /* D1a: a zone that is in the directory and not in memory (TLS, DoH and the other callers that do not park): "not ready", not REFUSED.  A zone of the store is asked for in the background (the
@@ -4024,10 +4035,13 @@ static int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len,
     }
     own_route.tsig = done ? &tsig : NULL;
     own_route.pre = NULL;                                  /* (C1-c: the caller of the transport parsed no question) */
+    own_route.no_tsig = false;                             /* (C1-d: and did not look for a TSIG) */
     route = &own_route;
   }
   if (route && route->tsig) {
     if (route->tsig != &tsig) tsig = *route->tsig;
+  } else if (route && route->no_tsig) {
+    tsig.status = TSIG_REQ_NONE;          /* (C1-d: shown to carry no TSIG RR by query_no_tsig(): the request is not parsed for one, and nothing else of tsig is read when the status is NONE) */
   } else {
     tsig_check_request(cfg, route && route->view ? route->view->name : NULL, req, req_len, client_ip, &tsig);
   }
@@ -5359,7 +5373,7 @@ void dnstap_fill_query_zone(dnstap_event_meta_t *meta, const uint8_t *wire, size
     tsig_request_t dtsig;
     bool dtsig_done;
     server_config_t *dcfg = acquire_config_snapshot();
-    view_snapshot_t *view = snap ? select_view_req(snap, dcfg, client_ip, meta->has_server_addr ? &meta->server_addr : NULL, (wire[2] & 0x80) ? NULL : wire, wire_len, &dtsig, &dtsig_done) : NULL;
+    view_snapshot_t *view = snap ? select_view_req(snap, dcfg, client_ip, meta->has_server_addr ? &meta->server_addr : NULL, (wire[2] & 0x80) ? NULL : wire, wire_len, false, &dtsig, &dtsig_done) : NULL;
     release_config_snapshot(dcfg);
     zone_db_entry_t *entry = view ? find_zone_in_view(view, qname) : NULL;
     if (entry) {

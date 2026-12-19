@@ -80,6 +80,7 @@ typedef struct worker_ctx worker_ctx_t;
 
 extern _Atomic int g_dnstap_sock; /* written by the sender thread (reconnect, close) and read by enter_capsicum_sandbox */
 extern _Atomic bool g_dnstap_connected;
+extern _Atomic bool g_dnstap_configured;   /* dnstap is set up at start-up (dnstap_enable_reconnect()): only then is a message that finds no collector counted as lost */
 extern _Atomic uint64_t g_dnstap_truncated_total;
 
 // 出力する dnstap Message.type のビットマスク (bit N = type N)。
@@ -130,12 +131,24 @@ void fill_dnstap_event(dnstap_event_meta_t *meta,
                        const void *server_addr,
                        bool has_server_addr, uint8_t protocol);
 
-void write_dnstap_event(worker_ctx_t *ctx, uint8_t message_type,
+void dnstap_write_event(worker_ctx_t *ctx, uint8_t message_type,
                         const uint8_t *wire, size_t wire_len,
                         const void *client_addr,
                         socklen_t client_addr_len,
                         const void *server_addr,
                         bool has_server_addr, uint8_t protocol);
+/* The record of one message for the collector (or its count when none is connected).  C1-d: nothing happens without dnstap (neither set up nor connected: the
+ * common server), so that case is two loads here and no call into dns_dnstap.c, twice per query. */
+static inline void write_dnstap_event(worker_ctx_t *ctx, uint8_t message_type,
+                                      const uint8_t *wire, size_t wire_len,
+                                      const void *client_addr,
+                                      socklen_t client_addr_len,
+                                      const void *server_addr,
+                                      bool has_server_addr, uint8_t protocol) {
+    if (__builtin_expect(!atomic_load_explicit(&g_dnstap_connected, memory_order_relaxed) &&
+                         !atomic_load_explicit(&g_dnstap_configured, memory_order_relaxed), 1)) return;
+    dnstap_write_event(ctx, message_type, wire, wire_len, client_addr, client_addr_len, server_addr, has_server_addr, protocol);
+}
 
 void *dnstap_sender_thread_func(void *arg);
 

@@ -23,7 +23,7 @@ void dnstap_set_message_types(bool log_auth_query, bool log_auth_response) {
 dnstap_aux_ring_t g_aux_dnstap_ring;
 
 /* 0.7: dnstap is set up (dnstap_enable_reconnect(), at start-up): only then is a message that finds no collector counted as lost */
-static _Atomic bool g_dnstap_configured = false;
+_Atomic bool g_dnstap_configured = false;
 /* written by the sender thread only, read by the control thread (dnstap_get_counters()) */
 static _Atomic uint64_t g_dnstap_discarded = 0;     /* taken out of the rings while disconnected */
 static _Atomic uint64_t g_dnstap_unencodable = 0;   /* dnstap_build_message() gave 0 */
@@ -392,7 +392,7 @@ static void dnstap_count_not_connected(worker_ctx_t *ctx, uint8_t message_type) 
     }
 }
 
-void write_dnstap_event(worker_ctx_t *ctx, uint8_t message_type,
+void dnstap_write_event(worker_ctx_t *ctx, uint8_t message_type,
                         const uint8_t *wire, size_t wire_len,
                         const void *client_addr,
                         socklen_t client_addr_len,

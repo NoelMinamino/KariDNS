@@ -87,6 +87,7 @@ typedef struct {
   zone_db_entry_t *entry;
   const tsig_request_t *tsig;
   const query_pre_t *pre;               /* NULL = not parsed by the caller (the engine does it); every other field set the same way as before */
+  bool no_tsig;                         /* C1-d: the caller has shown that the request carries no TSIG RR (query_no_tsig()): the engine does not look for one.  false = look */
 } query_route_t;
 
 /* C2: a sibling zone of the view that holds a glue target (append_glue_records(), additional-from-auth yes), and what is needed to
@@ -123,6 +124,12 @@ int process_dns_not_ready_routed(const uint8_t *req, size_t req_len, uint8_t *re
                                  uint16_t qtype, const char *client_ip, compress_ctx_t *comp_ctx, bool is_tcp,
                                  const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, const query_route_t *route,
                                  const struct zref *elem, bool probe);
+/* The engine's one entry for a query with its route and configuration (process_dns_query_cap_routed() and process_dns_not_ready_routed() call it; the tests that
+ * stand in for a transport call it with the configuration of their own).  not_ready_zone: as elem above, or NULL. */
+int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype,
+                                      const char *client_ip, compress_ctx_t *comp_ctx, bool is_tcp, const rate_limit_config_t **out_rrl_cfg,
+                                      zone_db_snapshot_t *snap, server_config_t *cfg, zone_db_entry_t **out_matched_entry, const query_route_t *route,
+                                      const struct zref *not_ready_zone);
 
 /* D1a step 8: the hook the engine calls (view name, zone name) for a zone that a CNAME chain or the glue of a name server leads into and that is in the directory
  * without its data: it asks for the zone in the background.  Set by the server (dns_server_core.c); NULL = none. */
@@ -144,15 +151,26 @@ view_snapshot_t *select_view(zone_db_snapshot_t *snap, const char *client_ip);
  * request, with the same key.  NULL, or family 0 as udp_ipc_from_recv() and tcp_ctx_alloc() leave it: not known, and such a view is not chosen.
  * Without the statement in the configuration select_view_src() is taken, which does not look at dst (one branch here). */
 view_snapshot_t *select_view_src(zone_db_snapshot_t *snap, const server_config_t *cfg, const char *client_ip, const uint8_t *req,
-                                 size_t req_len, tsig_request_t *tsig, bool *tsig_done);
+                                 size_t req_len, bool no_tsig, tsig_request_t *tsig, bool *tsig_done);
 view_snapshot_t *select_view_dst(zone_db_snapshot_t *snap, const server_config_t *cfg, const char *client_ip, const void *dst, const uint8_t *req,
-                                 size_t req_len, tsig_request_t *tsig, bool *tsig_done);
+                                 size_t req_len, bool no_tsig, tsig_request_t *tsig, bool *tsig_done);
+/* no_tsig: the caller has shown that the request has no TSIG RR (query_no_tsig() below), so the TSIG is not parsed for a view with a `key`; false = parse it when a view needs it. */
 static inline view_snapshot_t *select_view_req(zone_db_snapshot_t *snap, const server_config_t *cfg, const char *client_ip, const void *dst,
-                                               const uint8_t *req, size_t req_len, tsig_request_t *tsig, bool *tsig_done) {
+                                               const uint8_t *req, size_t req_len, bool no_tsig, tsig_request_t *tsig, bool *tsig_done) {
   *tsig_done = false;
   if (!snap) return NULL;
-  if (__builtin_expect(snap->match_dst != NULL, 0)) return select_view_dst(snap, cfg, client_ip, dst, req, req_len, tsig, tsig_done);
-  return select_view_src(snap, cfg, client_ip, req, req_len, tsig, tsig_done);
+  if (__builtin_expect(snap->match_dst != NULL, 0)) return select_view_dst(snap, cfg, client_ip, dst, req, req_len, no_tsig, tsig, tsig_done);
+  return select_view_src(snap, cfg, client_ip, req, req_len, no_tsig, tsig, tsig_done);
+}
+/* C1-d, RFC 8945 §5.1 (the TSIG is the last RR of the additional section): true only when the request provably has no TSIG RR, so that nothing parses the
+ * additional section for one.  Exactly two shapes: no RR after the question (ANCOUNT, NSCOUNT and ARCOUNT all 0), or the one question followed by the one RR of
+ * the additional section being an OPT (type 41, root owner), with ANCOUNT = NSCOUNT = 0.  Any other count (a TSIG put in the answer or authority section
+ * together with an OPT is a FORMERR, RFC 8945 §5.2) takes the full check.  qs: the question section check of the same request. */
+bool query_no_tsig_opt(const uint8_t *req, size_t req_len, const dns_qsection_t *qs);
+static inline bool query_no_tsig(const uint8_t *req, size_t req_len, const dns_qsection_t *qs) {
+  if (req_len < DNS_HEADER_SIZE) return false;
+  if ((req[6] | req[7] | req[8] | req[9] | req[10] | req[11]) == 0) return true;
+  return query_no_tsig_opt(req, req_len, qs);
 }
 void compute_program_zone_fingerprint(const zone_config_t *z, char *out, size_t out_cap);
 /* 0.6.2: owe the plugin a RELOAD line (only with program-reload-line yes); written now when no exchange runs, else right after it */
