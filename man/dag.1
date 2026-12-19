@@ -1,4 +1,4 @@
-.TH DAG 1 "2026-12-18" "KariDNS" "KariDNS Manual"
+.TH DAG 1 "2026-12-19" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dag.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dag \- DNS Anomaly Generator, Protocol Inspector, and Multi-Server Verification
@@ -755,8 +755,8 @@ ML-DSA-44). Server-side verification in KariDNS is out of scope.
 \fB+sig0\-pkey=file\fR
 Specify the private key file in PKCS#8 / traditional PEM format (\fB.key\fR or
 \fB.pem\fR) or BIND DNSSEC private key format (\fB.private\fR). The key
-algorithm is auto-detected (supporting RSA, ECDSA P-256, Ed25519, and
-ML-DSA-44). Setting this option automatically enables SIG(0) signing.
+algorithm is auto-detected (supporting RSA, ECDSA P-256, ECDSA P-384, Ed25519,
+and ML-DSA-44). Setting this option automatically enables SIG(0) signing.
 .TP 8
 \fB+sig0\-name=name\fR
 Specify the signer's domain name (identity of the KEY RR), e.g.,
@@ -764,9 +764,9 @@ Specify the signer's domain name (identity of the KEY RR), e.g.,
 extracted when using BIND \fB\-k\fR / \fB.private\fR keys.
 .TP 8
 \fB+sig0\-alg=N\fR
-Override the algorithm number (e.g., 8 for RSASHA256, 13 for ECDSAP256SHA256, 15
-for ED25519, 18 for MLDSA44). If omitted, \fBdag\fR automatically determines the
-algorithm from the loaded private key.
+Override the algorithm number (e.g., 8 for RSASHA256, 13 for ECDSAP256SHA256, 14
+for ECDSAP384SHA384, 15 for ED25519, 18 for MLDSA44). If omitted, \fBdag\fR
+automatically determines the algorithm from the loaded private key.
 .PP
 .RS 4
 \fBML-DSA-44 (algorithm 18, \fBMLDSA44\fB)\fR follows
@@ -778,7 +778,18 @@ the bare 2420-octet pure ML-DSA signature with an empty context string. It needs
 the key in \fBPrivateKey:\fR as either the 32-octet seed or the 2560-octet
 expanded private key; a PEM file is read as is (e.g. \fBopenssl genpkey
 \-algorithm ML\-DSA\-44\fR). A message with a 2.4 KB signature exceeds the usual
-UDP payload sizes, so use \fB+tcp\fR for signed UPDATEs.
+UDP payload sizes, so use \fB+tcp\fR for signed UPDATEs. The draft defines the
+use of ML-DSA-44 in DNSSEC (DS, DNSKEY, RRSIG) only; its IANA entry says "no
+determination" for transaction security. SIG(0) here reuses the DNSSEC algorithm
+number 18, as it does for every other algorithm.
+.RE
+.PP
+.RS 4
+\fBECDSA P-384 (algorithm 14, \fBECDSAP384SHA384\fB)\fR follows RFC 6605
+\[u00A7]4: the KEY public key is the 96 octets \fBX | Y\fR (48 octets each,
+big-endian, zero-padded) and the signature is the 96 octets \fBr | s\fR (48
+octets each, zero-padded) over a SHA-384 digest. A P-384 key labelled with
+another algorithm number, or another EC key labelled 13 or 14, is refused.
 .RE
 .TP 8
 \fB+sig0\-keytag=N\fR

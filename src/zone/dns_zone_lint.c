@@ -169,23 +169,26 @@ static int cmp_rec_by_visibility_ttl(const void *pa, const void *pb) {
 
 typedef struct { int alg_num; const char *name; const char *status; bool discouraged; } dnssec_alg_info_t;
 
-/* IANA "DNS Security Algorithm Numbers"; discouraged = RFC 8624 MUST NOT / NOT RECOMMENDED (the warning).  17 SM2SM3 (RFC 9563),
- * 23 ECC-GOST12 (RFC 9558) and the private algorithms 252 INDIRECT, 253 PRIVATEDNS, 254 PRIVATEOID (RFC 4034 appendix A.1) are valid. */
+/* IANA "DNS Security Algorithm Numbers" registry, column "Use for DNSSEC Signing" (RFC 9904, which obsoletes RFC 8624, makes the registry
+ * the canonical source); discouraged = MUST NOT / NOT RECOMMENDED (the warning).  17 SM2SM3 (RFC 9563), 19 MTLMLDSA44
+ * (draft-kaizer-dnsop-ml-dsa-mtl-dnssec), 23 ECC-GOST12 (RFC 9558) and the private algorithms 252 INDIRECT, 253 PRIVATEDNS,
+ * 254 PRIVATEOID (RFC 4034 appendix A.1) are valid. */
 static const dnssec_alg_info_t KNOWN_DNSSEC_ALGS[] = {
     {1,  "RSAMD5",              "MUST NOT (非推奨・危殆化)", true},
     {3,  "DSA",                 "MUST NOT (非推奨)", true},
-    {5,  "RSASHA1",             "NOT RECOMMENDED", true},
+    {5,  "RSASHA1",             "MUST NOT (非推奨)", true},
     {6,  "DSA-NSEC3-SHA1",      "MUST NOT (非推奨)", true},
-    {7,  "RSASHA1-NSEC3-SHA1",  "NOT RECOMMENDED", true},
-    {8,  "RSASHA256",           "MUST", false},
+    {7,  "RSASHA1-NSEC3-SHA1",  "MUST NOT (非推奨)", true},
+    {8,  "RSASHA256",           "RECOMMENDED", false},
     {10, "RSASHA512",           "NOT RECOMMENDED", true},
     {12, "ECC-GOST",            "MUST NOT (非推奨)", true},
-    {13, "ECDSAP256SHA256",     "MUST", false},
+    {13, "ECDSAP256SHA256",     "RECOMMENDED", false},
     {14, "ECDSAP384SHA384",     "MAY", false},
     {15, "ED25519",             "RECOMMENDED", false},
     {16, "ED448",               "MAY", false},
     {17, "SM2SM3",              "MAY", false},
     {18, "MLDSA44",             "MAY", false},  // draft-westerbaan-dnssec-mldsa (IANA: MAY for signing and validation)
+    {19, "MTLMLDSA44",          "MAY", false},  // draft-kaizer-dnsop-ml-dsa-mtl-dnssec (IANA: MAY for signing and validation)
     {23, "ECC-GOST12",          "MAY", false},
     {252, "INDIRECT",           "MAY", false},
     {253, "PRIVATEDNS",         "MAY", false},
@@ -200,7 +203,7 @@ static void check_dnssec_algorithm(kc_tally_t *t, int alg_num, const char *rec_n
     for (size_t i = 0; i < sizeof(KNOWN_DNSSEC_ALGS)/sizeof(KNOWN_DNSSEC_ALGS[0]); i++) {
         if (KNOWN_DNSSEC_ALGS[i].alg_num == alg_num) {
             if (KNOWN_DNSSEC_ALGS[i].discouraged) {
-                kc_warning(t, DC_ZONE_DNSSEC_ALGORITHM_DEPRECATED, "%s '%s': DNSSEC algorithm %d (%s) is %s (RFC 8624)\n",
+                kc_warning(t, DC_ZONE_DNSSEC_ALGORITHM_DEPRECATED, "%s '%s': DNSSEC algorithm %d (%s) is %s (RFC 9904)\n",
                         rec_type, rec_name, alg_num, KNOWN_DNSSEC_ALGS[i].name, KNOWN_DNSSEC_ALGS[i].status);
             }
             return;

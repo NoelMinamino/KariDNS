@@ -126,7 +126,7 @@ SELECT r.id, d.name, r.kind, r.state, r.message FROM karidns_key_requests r JOIN
 | Column | |
 |---|---|
 | `kind` | `enable`: start signing the zone. The signer generates the first key (a `csk`) or keys (`key_type` `ksk` or `zsk` makes a KSK **and** a ZSK), signs the zone, stores the keys, and sets the metadata `X-KARIDNS-SIGNER`, `PRESIGNED` and (NSEC3) `NSEC3PARAM`. `add`: one more key (`ksk` or `zsk`; `csk` makes a key with the SEP bit, like `ksk`) for a zone the signer signs; the zone is signed again with it at once. The statement that stores the key answers an `add` request, so a crash in between never leaves it pending for a second key. A new key never has the algorithm and key tag of a key the zone has (RFC 4034 appendix B: the tag is 16 bits; `dnssec-keygen` runs in an empty directory and cannot see the zone's keys): such a key is made again, up to 16 times. |
-| `algorithm` | 8 (RSASHA256), 10 (RSASHA512), 13 (ECDSAP256SHA256, the default), 14 (ECDSAP384SHA384), 15 (Ed25519), 16 (Ed448). Algorithms 5 and 7 (SHA-1) are refused (RFC 8624). |
+| `algorithm` | 8 (RSASHA256), 10 (RSASHA512), 13 (ECDSAP256SHA256, the default), 14 (ECDSAP384SHA384), 15 (Ed25519), 16 (Ed448). Algorithms 5 and 7 (SHA-1) are refused (MUST NOT for signing in the IANA registry; RFC 9904, which obsoletes RFC 8624). |
 | `bits` | RSA only, 1024 to 8192. |
 | `key_type` | `csk` (default; one key with the SEP bit signs everything), `ksk` (flags 257) or `zsk` (flags 256). |
 | `nsec` | `enable` only: `nsec3` (default) or `nsec`. A zone that is signed already keeps its chain; the parameters are those of its `NSEC3PARAM` metadata. |
@@ -368,7 +368,7 @@ dnssec-verify -z -o example.test example.test.signed      # -z: a CSK (one key w
 - [`karictl(8)`](karictl.md) — `reload`, `dbstatus`
 - [`karicheck(8)`](karicheck.md) — `karicheck zone`
 - [Distribution Guide](distribution.md) — the FreeBSD packages
-- RFC 4034, RFC 4035 (DNSSEC), RFC 5155 (NSEC3), RFC 6781 and RFC 7583 (key rollover), RFC 8624 (algorithms), RFC 9276 (NSEC3 parameters)
+- RFC 4034, RFC 4035 (DNSSEC), RFC 5155 (NSEC3), RFC 6781 and RFC 7583 (key rollover), RFC 9904 and the IANA "DNS Security Algorithm Numbers" registry (algorithms), RFC 9276 (NSEC3 parameters)
 
 ---
 

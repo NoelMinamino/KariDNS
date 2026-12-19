@@ -131,9 +131,20 @@ zone_case alg253    0 "!unknown DNSSEC algorithm" "k DNSKEY 257 3 253 $K"
 zone_case alg254    0 "!unknown DNSSEC algorithm" "k DNSKEY 257 3 254 $K"
 zone_case alg17_ok  0 "!is NOT RECOMMENDED" "k DNSKEY 257 3 17 $K"
 zone_case alg99     0 "unknown DNSSEC algorithm number 99" "k DNSKEY 257 3 99 $K"
-zone_case alg5      0 "DNSSEC algorithm 5 (RSASHA1) is NOT RECOMMENDED" "k DNSKEY 257 3 5 $K"
+zone_case alg5      0 "DNSSEC algorithm 5 (RSASHA1) is MUST NOT" "k DNSKEY 257 3 5 $K"
+zone_case alg5_cite 0 "(RFC 9904)" "k DNSKEY 257 3 5 $K"
+zone_case alg7      0 "DNSSEC algorithm 7 (RSASHA1-NSEC3-SHA1) is MUST NOT" "k DNSKEY 257 3 7 $K"
+zone_case alg10     0 "DNSSEC algorithm 10 (RSASHA512) is NOT RECOMMENDED" "k DNSKEY 257 3 10 $K"
+zone_case alg12     0 "DNSSEC algorithm 12 (ECC-GOST) is MUST NOT" "k DNSKEY 257 3 12 $K"
+# RFC 9904 + the IANA registry: 19 MTLMLDSA44 is an assigned algorithm (it used to draw "unknown DNSSEC algorithm number 19"); 8, 13, 14, 15, 16, 18 are not discouraged
+zone_case alg19_unk 0 "!unknown DNSSEC algorithm" "k DNSKEY 257 3 19 $K"
+zone_case alg19_dep 0 "!DNSSEC algorithm 19" "k DNSKEY 257 3 19 $K"
+zone_case alg19_sum 0 "0 error(s), 0 warning(s)" "k DNSKEY 257 3 19 $K"
+for a in 8 13 14 15 16 18; do
+    zone_case "alg${a}_clean" 0 "!DNSSEC algorithm" "k DNSKEY 257 3 $a $K"
+done
 zone_case alg3      0 "DNSSEC algorithm 3 (DSA) is MUST NOT" "k DNSKEY 257 3 3 $K"
-zone_case alg8      0 "!(RFC 8624)" "k DNSKEY 257 3 8 $K"
+zone_case alg8      0 "!(RFC 9904)" "k DNSKEY 257 3 8 $K"
 
 # ---- CAA ------------------------------------------------------------------------------------------------
 zone_case caa_issuemail  0 "!critical flag" "c CAA 128 issuemail \"ca.example\""
