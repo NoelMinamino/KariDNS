@@ -3324,8 +3324,10 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
                                       &thread_compress_ctx, false, &rrl_cfg, task.snap);
       free(task.req_buf);
 
-      // rrl_cfg は設定の中を指し、submit_response_log() も設定を読むので、
-      // 応答の送出まで読み取り区間を保つ (IPC への send は非ブロッキング。満杯の待ちは IPC_REPLY_BUDGET_US まで)。
+      // rrl_cfg は設定の中を指し、submit_response_log() も設定を読むので、応答を組み立てるまで読み取り区間を保つ。
+      // IPC への送出は区間の外で行う: 満杯のキューは IPC_REPLY_BUDGET_US まで待つので、区間の中で待つと
+      // 待つ間ずっと全ライタの grace period (readers_safe()) を止める (TCP の送出と同じ)。
+      size_t send_len = 0;                                  /* octets of res_buf_full to send (udp_ipc_t + payload); 0: nothing */
       if (res_len > 0) {
         bool slip_triggered = false;
         /* D-05: ワーカーの UDP 経路と同じキー */
@@ -3342,8 +3344,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
           udp_ipc_t *res_msg = (udp_ipc_t *)res_buf_full;
           *res_msg = task.ipc_hdr;
           res_msg->payload_len = res_len;
-          struct iovec rv = { res_buf_full, sizeof(udp_ipc_t) + (size_t)res_len };
-          if (ipc_reply_flush(task.active_fd, &rv, 1) == 0) async_seen_sent(task.rf, task.rw, res_msg->sent_ms);   /* (a full queue is waited for, as the workers' batches are) */
+          send_len = sizeof(udp_ipc_t) + (size_t)res_len;
         } else if (slip_triggered) {
           submit_response_log(LOG_ACT_SENT, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype,
                               res_buf[3] & 0x0F, task.has_edns, task.dnssec_ok);
@@ -3355,8 +3356,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
           udp_ipc_t *res_msg = (udp_ipc_t *)res_buf_full;
           *res_msg = task.ipc_hdr;
           res_msg->payload_len = qlen;
-          struct iovec rv = { res_buf_full, sizeof(udp_ipc_t) + (size_t)qlen };
-          if (ipc_reply_flush(task.active_fd, &rv, 1) == 0) async_seen_sent(task.rf, task.rw, res_msg->sent_ms);
+          send_len = sizeof(udp_ipc_t) + (size_t)qlen;
         } else {
           submit_response_log(LOG_ACT_DROP_RRL, task.client_ip, task.client_port, task.qname,
                               task.qclass, task.qtype, res_buf[3] & 0x0F, task.has_edns, task.dnssec_ok);
@@ -3365,6 +3365,10 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
         submit_unanswered_log(res_len, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype, task.has_edns, task.dnssec_ok);
       }
       rcu_slot_reader_exit(&g_async_io_rcu_ctxs[thread_idx]);
+      if (send_len > 0) {                                   /* (a full queue is waited for, as the workers' batches are: outside the read section) */
+        struct iovec rv = { res_buf_full, send_len };
+        if (ipc_reply_flush(task.active_fd, &rv, 1) == 0) async_seen_sent(task.rf, task.rw, ((const udp_ipc_t *)res_buf_full)->sent_ms);
+      }
       release_zone_snapshot(task.snap);
       t_async_deadline_ms = 0;
       if (t_async_late) async_drop_note(ASYNC_ADMIT_LATE, task.rw);
