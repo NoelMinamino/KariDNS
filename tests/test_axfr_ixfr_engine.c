@@ -1636,7 +1636,7 @@ static void test_not_ready_any_udp_tc(void) {
     view_snapshot_t v;
     memset(&v, 0, sizeof(v));
     v.name = "default";
-    query_route_t route = { &v, NULL, NULL };
+    query_route_t route = { .view = &v };
     zref_t z;
     zref_clear(&z);
     z.el = el;
@@ -1728,7 +1728,7 @@ static void test_not_ready_cookie(void) {
     view_snapshot_t v;
     memset(&v, 0, sizeof(v));
     v.name = "default";
-    query_route_t route = { &v, NULL, NULL };
+    query_route_t route = { .view = &v };
     zref_t z;
     zref_clear(&z);
     z.el = el;

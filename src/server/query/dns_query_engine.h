@@ -124,8 +124,8 @@ int process_dns_not_ready_routed(const uint8_t *req, size_t req_len, uint8_t *re
                                  uint16_t qtype, const char *client_ip, compress_ctx_t *comp_ctx, bool is_tcp,
                                  const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, const query_route_t *route,
                                  const struct zref *elem, bool probe);
-/* The engine's one entry for a query with its route and configuration (process_dns_query_cap_routed() and process_dns_not_ready_routed() call it; the tests that
- * stand in for a transport call it with the configuration of their own).  not_ready_zone: as elem above, or NULL. */
+/* Internal / unit-test entry for a query with its route and configuration (process_dns_query_cap_routed() and process_dns_not_ready_routed() call it; tests
+ * simulating a transport call it with a local configuration).  not_ready_zone: as elem above, or NULL. */
 int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype,
                                       const char *client_ip, compress_ctx_t *comp_ctx, bool is_tcp, const rate_limit_config_t **out_rrl_cfg,
                                       zone_db_snapshot_t *snap, server_config_t *cfg, zone_db_entry_t **out_matched_entry, const query_route_t *route,
@@ -165,7 +165,8 @@ static inline view_snapshot_t *select_view_req(zone_db_snapshot_t *snap, const s
 /* C1-d, RFC 8945 §5.1 (the TSIG is the last RR of the additional section): true only when the request provably has no TSIG RR, so that nothing parses the
  * additional section for one.  Exactly two shapes: no RR after the question (ANCOUNT, NSCOUNT and ARCOUNT all 0), or the one question followed by the one RR of
  * the additional section being an OPT (type 41, root owner), with ANCOUNT = NSCOUNT = 0.  Any other count (a TSIG put in the answer or authority section
- * together with an OPT is a FORMERR, RFC 8945 §5.2) takes the full check.  qs: the question section check of the same request. */
+ * together with an OPT is a FORMERR, RFC 8945 §5.2) takes the full check.  Precondition: qs MUST be the dns_question_section_check() result of the same
+ * (req, req_len), so qs->ok guarantees req_len >= DNS_HEADER_SIZE. */
 bool query_no_tsig_opt(const uint8_t *req, size_t req_len, const dns_qsection_t *qs);
 static inline bool query_no_tsig(const uint8_t *req, size_t req_len, const dns_qsection_t *qs) {
   if (req_len < DNS_HEADER_SIZE) return false;
