@@ -330,18 +330,26 @@ if wait_up 127.0.0.1 $PA m.test; then
     # enough queries to rotate the 1k query log several times
     j=0
     while [ $j -lt 30 ]; do answer 127.0.0.1 $PA q$j.m.test A >/dev/null; j=$((j + 1)); done
-    # The query log is written from a ring buffer by the logger thread, which writes everything that is pending as
-    # one batch and rotates before a batch when the file would exceed the size: the burst above can leave a batch
-    # larger than 1k in q.log.0, and the thread may still be behind. Wait (bounded, 15 s) for the state that is
-    # checked instead of a fixed time, and feed it one more query per round so that a later, small rotation
-    # replaces an oversized q.log.0.
+    # The query log is written from a ring buffer by the logger thread, a line at a time for a file with a size limit
+    # (the file is rolled before the line that would pass the size), so q.log.0 never holds more than 1k.  The thread may
+    # still be behind the queries above, and a slow (coverage, -O0) host answers each query slowly: wait for the state
+    # that is checked, bounded by the clock (30 s) and not by a number of rounds, and feed it one more query per round.
     # "versions 2 size 1k": q.log.0 (and q.log.1) hold the older queries, nothing beyond .1 is kept
-    qlog_rotated() {
-        [ -f "$TMP/alog/q.log.0" ] && grep -q "q[0-9]*\.m\.test" "$TMP/alog/q.log.0" "$TMP/alog/q.log" 2>/dev/null &&
-        [ ! -f "$TMP/alog/q.log.2" ] && [ "$(wc -c < "$TMP/alog/q.log.0")" -le 1024 ]
+    # qlog_state prints why the state is not there yet (nothing when it is); a rotation moves q.log.0 to .1 and q.log
+    # to .0 one after the other, so a look that lands in it says "no q.log.0" or "gone while read" and the next round
+    # looks again.
+    qlog_state() {
+        q0="$TMP/alog/q.log.0"
+        [ -f "$q0" ] || { echo "no q.log.0"; return; }
+        [ ! -f "$TMP/alog/q.log.2" ] || { echo "q.log.2 exists (only .0 and .1 are kept)"; return; }
+        sz=$(wc -c < "$q0" 2>/dev/null) || { echo "q.log.0 gone while read"; return; }
+        [ "${sz:-9999}" -le 1024 ] || { echo "q.log.0 is $sz bytes (over 1024)"; return; }
+        grep -q "q[0-9]*\.m\.test" "$q0" "$TMP/alog/q.log" 2>/dev/null || echo "no query of q<N>.m.test in q.log.0 or q.log"
     }
+    qlog_rotated() { [ -z "$(qlog_state)" ]; }
     j=0
-    while [ $j -lt 75 ] && ! qlog_rotated; do
+    qdeadline=$(( $(date +%s) + 30 ))
+    while ! qlog_rotated && [ "$(date +%s)" -lt "$qdeadline" ]; do
         sleep 0.2
         answer 127.0.0.1 $PA q$((30 + j)).m.test A >/dev/null
         j=$((j + 1))
@@ -349,7 +357,7 @@ if wait_up 127.0.0.1 $PA m.test; then
     if qlog_rotated; then
         ok "query log rotated (versions 2, size 1k)"
     else
-        fail "query log not rotated as configured: $(ls -l "$TMP/a/" | tr '\n' ' ')"
+        fail "query log not rotated as configured ($(qlog_state); $j more queries): $(ls -l "$TMP/alog/" | tr '\n' ' ')"
     fi
     # program zone over UDP/TCP, then enough to trip its rate limit (drop + slip)
     answer 127.0.0.1 $PA normal.prog.test A >/dev/null
