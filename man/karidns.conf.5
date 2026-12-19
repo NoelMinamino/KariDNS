@@ -993,7 +993,9 @@ Not Ready (RFC 8914 4.15), AA=0, as BIND does (a resolver may cache it for up to
 UPDATE always get SERVFAIL + EDE 14; a zone whose file failed to load is
 SERVFAIL; a query dropped for overload (the park table or the wait queue full,
 \fBrate\-limit\fR) is dropped. The value is read only when a query cannot be
-answered: answered queries do not look at it.
+answered: answered queries do not look at it. Without the zone store it also
+decides what a name that no zone covers gets while the database is starting (see
+"The state of the start" under "The first fill and the queries").
 .TP 8
 \fBresponse\-cache\-size <size>;\fR
 \fIDefault:\fR \fB32M\fR
@@ -5888,6 +5890,66 @@ written in an unlogged fill: a transfer that comes during it ends the fill first
 and its copy is stored once that end is on disk (the zone is served from memory
 meanwhile), so a crash never leaves a copy written in part; a copy that was not
 stored yet is transferred again after the restart.
+.PP
+\fBThe state of the start (0.8).\fR The server has one state for the load of the
+database: \fBstarting\fR from the start of the Backend until the loader's first
+load is done, then \fBready\fR (\fBnone\fR without a \fBdatabase\fR block;
+\fBkarictl status\fR, \fBkarictl dbstatus\fR and \fBkarictl stats\fR show
+it). It ends when both hold: (1) the loader has connected and its startup batch
+has ended, a batch of a load in which every view could be read (a load in which
+a database could not be read is tried again, with 1, 2, 4 ... 30 seconds between
+the tries, and the empty startup batch that answers a \fBkarictl reload\fR
+before the first load worked says so: it does not end the state), and (2) with
+the zone store, no view that takes zones from the database waits any more for
+the first pass of the store (a view of the configuration that the store does not
+know yet waits too), so that every zone name is known (stored, or listed without
+a body). A zone store that already holds every view when the server starts (the
+list of zones of every view is complete, as after a restart) is \fBready\fR at
+once, whatever the database does: it knows every name and answers every stored
+zone, and the \fB[DB]\fR lines about a database that cannot be read say that it
+is away; only a store that is empty (the first run), or has a view whose list is
+not complete, waits for the loader. The zones that are still listed without a
+body then are \fBready\fR, fetched in the background or when a query asks, and
+\fBkarictl dbstatus\fR shows them as \fBfilling: N zone(s) without a body yet\fR
+(a first fill of ten million zones can take more than 40 minutes: that is not
+the start). A restart of the loader, a database that cannot be read later and
+\fBkarictl reload\fR do not begin the state again; only the start of the Backend
+does. A \fBkarictl reload\fR while it lasts neither ends nor restarts it: with
+the zone store, a view that the reload adds with a database waits for its first
+pass too, and a view it removes (or sets to \fBdatabase none;\fR) no longer
+holds the end. Two NOTICE lines mark it, \fB[DB] starting: the database zones
+are being loaded; ...\fR and \fB[DB] starting ended after 7.4 s: 1000000 zone(s)
+known (12034 without a body yet, fetched in the background or when a query
+asks), 3121 queries not answered during the start\fR; the length is read from
+the monotonic clock, and the count is what the engine did not answer as not
+ready plus what the workers dropped (\fBstore.park.drop.*\fR,
+\fBstore.lookup.drop.*\fR), each query once. \fB[DB] initial load
+complete: ...\fR is unchanged and comes first. A start that lasts 60 seconds
+(the database is down, the loader cannot start) is said once more as a WARNING,
+\fB[DB] still starting after 60 s: ...\fR. With the zone store a name that no
+stored zone covers is looked up or REFUSED as described above. Without it
+(\fBstore none;\fR, or a directory that cannot be used) every zone comes with
+the loader's startup batch, so an ordinary query (class IN, opcode QUERY) for a
+name that no zone covers, in a view that takes zones from the database and whose
+database the loader has not read yet, is \fBnot answered\fR while the state is
+\fBstarting\fR (counted as not ready, \fBkaridns_not_ready_dropped_total\fR;
+SERVFAIL with Extended DNS Error 14 with \fBnot\-ready\-answer servfail\fR),
+because the zone may be one that has not come yet; after the start it is REFUSED
+with Extended DNS Error 20 as for any name the server does not serve. This is
+per view: a view stops being silent when the loader's startup batch has read its
+database, so a view whose database cannot be read does not silence the others,
+and a view with \fBdatabase none;\fR is never silent. Zone transfers, UPDATE,
+NOTIFY and a class other than IN are not changed by it. A database that cannot
+be read at the start keeps the state \fBstarting\fR when there is no zone store,
+or when the store is empty (the first run): the loader tries again, and the
+state ends with the first startup batch in which every view was read, with a
+WARNING after 60 seconds. When the store already holds every view the state is
+\fBready\fR at once and the stored zones are answered (a name that no stored
+zone covers is REFUSED, the store knows every name). With several views, a view
+whose database cannot be read keeps the state \fBstarting\fR until a batch has
+read it; the other views answer as usual. \fBkarictl status\fR and \fBstats\fR
+carry the state in the binary status reply, so karictl and karidns of different
+builds refuse each other's reply (docs/karictl.md).
 .PP
 \fBA database that cannot be read.\fR An ordinary query (opcode QUERY) is never
 answered SERVFAIL or another error while the data of its answer is being loaded:

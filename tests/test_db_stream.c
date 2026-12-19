@@ -1362,6 +1362,25 @@ static int gen_corpus(const char *dir) {
     m_zone_delete(&e); m_batch_end(&e, 10, 0, 0, 1);
     rc |= write_seed(dir, "seed_loader_request_delete.bin", 0xC0, &e);
     kdb_enc_reset(&e);
+    kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);       /* 0.8 K6: an empty startup batch of a load in which a view could not be read: BATCH_END flags 2 (KDB_BEF_VIEW_ERR) with the mask of tag 6 */
+    kdb_enc_u64(&e, 1, 11); kdb_enc_u8(&e, 2, KDB_BATCH_STARTUP); kdb_enc_u64(&e, 3, 0);
+    kdb_enc_end(&e);
+    {
+        const uint8_t mask[2] = { 0x05, 0x80 };
+        kdb_enc_begin(&e, KDB_T_BATCH_END);
+        kdb_enc_u64(&e, 1, 11); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_u8(&e, 5, KDB_BEF_VIEW_ERR); kdb_enc_bytes(&e, 6, mask, sizeof(mask));
+        kdb_enc_end(&e);
+    }
+    rc |= write_seed(dir, "seed_loader_batch_view_err.bin", 0xC0, &e);
+    kdb_enc_reset(&e);
+    kdb_enc_begin(&e, KDB_T_BATCH_BEGIN);       /* ... and flags 3 (KDB_BEF_SIGNER_SET | KDB_BEF_VIEW_ERR), no mask (every view) */
+    kdb_enc_u64(&e, 1, 12); kdb_enc_u8(&e, 2, KDB_BATCH_STARTUP); kdb_enc_u64(&e, 3, 0);
+    kdb_enc_end(&e);
+    kdb_enc_begin(&e, KDB_T_BATCH_END);
+    kdb_enc_u64(&e, 1, 12); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_u8(&e, 5, KDB_BEF_SIGNER_SET | KDB_BEF_VIEW_ERR);
+    kdb_enc_end(&e);
+    rc |= write_seed(dir, "seed_loader_batch_view_err_signer.bin", 0xC0, &e);
+    kdb_enc_reset(&e);
     m_config(&e); m_reload_req(&e, false); m_reload_req(&e, true); m_inventory(&e); m_inventory_end(&e);
     m_zone_result(&e); m_batch_result(&e);
     rc |= write_seed(dir, "seed_backend.bin", 0x80, &e);
@@ -2889,8 +2908,28 @@ static void test_store_proto(void) {
     kdb_enc_reset(&e); m_batch_end(&e, 7, 0, 0, 0);
     CHECK_RC("BATCH_END without flags", dec_loader(&e, &m, why), KDB_OK);
     CHECK(m.u.batch_end.flags == 0);
-    kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_BATCH_END); kdb_enc_u64(&e, 1, 7); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_u8(&e, 5, 2); kdb_enc_end(&e);
-    CHECK_RC("BATCH_END flag 2", dec_loader(&e, &m, why), KDB_E_RANGE);
+    kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_BATCH_END); kdb_enc_u64(&e, 1, 7); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_u8(&e, 5, KDB_BEF_VIEW_ERR); kdb_enc_end(&e);
+    CHECK_RC("BATCH_END with KDB_BEF_VIEW_ERR (0.8 K6)", dec_loader(&e, &m, why), KDB_OK);
+    CHECK(m.u.batch_end.flags == KDB_BEF_VIEW_ERR);
+    kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_BATCH_END); kdb_enc_u64(&e, 1, 7); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_u8(&e, 5, KDB_BEF_SIGNER_SET | KDB_BEF_VIEW_ERR); kdb_enc_end(&e);
+    CHECK_RC("BATCH_END with both flags", dec_loader(&e, &m, why), KDB_OK);
+    kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_BATCH_END); kdb_enc_u64(&e, 1, 7); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_u8(&e, 5, 4); kdb_enc_end(&e);
+    CHECK_RC("BATCH_END flag 4", dec_loader(&e, &m, why), KDB_E_RANGE);
+    {   /* 0.8 K6 D1: tag 6, the views that were not read (a bit mask: bit n of octet n/8 is view n) */
+        static uint8_t big[KDB_VIEW_MASK_MAX + 1];
+        const uint8_t mk[3] = { 0x01, 0x00, 0x80 };
+        kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_BATCH_END); kdb_enc_u64(&e, 1, 7); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_u8(&e, 5, KDB_BEF_VIEW_ERR); kdb_enc_bytes(&e, 6, mk, sizeof(mk)); kdb_enc_end(&e);
+        CHECK_RC("BATCH_END with the mask of the views not read", dec_loader(&e, &m, why), KDB_OK);
+        CHECK(m.u.batch_end.flags == KDB_BEF_VIEW_ERR && m.u.batch_end.view_err.len == sizeof(mk) && memcmp(m.u.batch_end.view_err.p, mk, sizeof(mk)) == 0);
+        kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_BATCH_END); kdb_enc_u64(&e, 1, 7); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_u8(&e, 5, KDB_BEF_SIGNER_SET | KDB_BEF_VIEW_ERR); kdb_enc_bytes(&e, 6, big, KDB_VIEW_MASK_MAX); kdb_enc_end(&e);
+        CHECK_RC("BATCH_END with the longest mask and both flags", dec_loader(&e, &m, why), KDB_OK);
+        CHECK(m.u.batch_end.view_err.len == KDB_VIEW_MASK_MAX);
+        kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_BATCH_END); kdb_enc_u64(&e, 1, 7); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_u8(&e, 5, KDB_BEF_VIEW_ERR); kdb_enc_bytes(&e, 6, big, KDB_VIEW_MASK_MAX + 1); kdb_enc_end(&e);
+        CHECK(dec_loader(&e, &m, why) != KDB_OK);                                                    /* (more than a u16 view number can name) */
+        kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_BATCH_END); kdb_enc_u64(&e, 1, 7); kdb_enc_u32(&e, 2, 0); kdb_enc_u32(&e, 3, 0); kdb_enc_u32(&e, 4, 0); kdb_enc_end(&e);
+        CHECK_RC("BATCH_END without flags", dec_loader(&e, &m, why), KDB_OK);
+        CHECK(m.u.batch_end.flags == 0 && m.u.batch_end.view_err.p == NULL && m.u.batch_end.view_err.len == 0);
+    }
 
     /* the Backend's state machine: a pass and a drain in a batch (batch 7: sess_to() sends BATCH_BEGIN 7) */
     kdb_enc_reset(&e);

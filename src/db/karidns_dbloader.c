@@ -603,6 +603,7 @@ typedef struct {
     bool sigw_keep;                   /* 0.7 signer-wait: a diff of everything that only stands for one-zone reload requests that overflowed (more than RW_ZONES / LREQ_MAX, a gap in the
                                        * requests): the zones the signer's state says wait stay held, as at a start; the others are read as they are */
     bool sig_set;                     /* 0.7 signer-wait (d): this load says which zones wait for the signer (a reconcile of every view): BATCH_END KDB_BEF_SIGNER_SET when every view was read */
+    bool view_err;                    /* 0.8 K6: a view could not be read for this load: BATCH_END KDB_BEF_VIEW_ERR (the Backend's start does not end with it) */
     uint16_t vslot;                   /* the view being read (lio.vnames) */
     int bulk_threshold;               /* percent of the zones of a source above which one bulk scan beats one query per zone */
     int64_t *chg;                     /* ids listed in the change log since the last load, sorted */
@@ -846,6 +847,8 @@ struct lio {
     uint64_t batch_seq;
     uint64_t batches_ended, batch_results;   /* BATCH_ENDs sent / BATCH_RESULTs received: a load waits for the difference */
     uint32_t batch_store_err;            /* 0.7: BATCH_RESULT tag 7 of the batch being waited for (the errno; 0 = recorded) */
+    uint8_t vmask[KDB_VIEW_MASK_MAX];    /* 0.8 K6: the views of the load being made that could not be read (bit n of octet n/8 = view n), BATCH_END tag 6; vmask_len: the octets up to the last bit set */
+    size_t vmask_len;
     unsigned store_tries;                /* ... such batches in a row */
     _Atomic int64_t store_said_ms;       /* ... and when that was logged last: once when it begins, then every 10 minutes */
     bool store_quiet;                    /* ... the last one was not */
@@ -2775,7 +2778,8 @@ static int send_simple_header(ctx_t *x) {
 static int send_batch_end(ctx_t *x) {
     if (kdb_enc_begin(&x->enc, KDB_T_BATCH_END) != 0 || kdb_enc_u64(&x->enc, 1, x->io ? x->batch_id : 1) != 0 ||
         kdb_enc_u32(&x->enc, 2, x->n_zones) != 0 || kdb_enc_u32(&x->enc, 3, x->n_failed) != 0 ||
-        kdb_enc_u32(&x->enc, 4, x->n_deleted) != 0 || (x->sig_set && kdb_enc_u8(&x->enc, 5, KDB_BEF_SIGNER_SET) != 0) ||
+        kdb_enc_u32(&x->enc, 4, x->n_deleted) != 0 || ((x->sig_set || x->view_err) && kdb_enc_u8(&x->enc, 5, (uint8_t)((x->sig_set ? KDB_BEF_SIGNER_SET : 0) | (x->view_err ? KDB_BEF_VIEW_ERR : 0))) != 0) ||
+        (x->view_err && x->io && x->io->vmask_len && kdb_enc_bytes(&x->enc, 6, x->io->vmask, x->io->vmask_len) != 0) ||    /* (0.8 K6: which views) */
         kdb_enc_end(&x->enc) != 0 || send_enc(x) != 0)
         return -1;
     return 0;
@@ -6943,6 +6947,7 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
     x->batch_id = ++io->batch_seq;
     x->batch_kind = kind;
     x->change_seq = 0;
+    x->view_err = false;
     x->batch_open = false;
     x->req_id = req_id;
     x->force = force;
@@ -6981,6 +6986,8 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
         vsave[i].ident_len = io->vst[i].ident_len;
     }
     io->batch_store_err = 0;
+    memset(io->vmask, 0, sizeof(io->vmask));
+    io->vmask_len = 0;
     lgd(1, "batch %llu (%s): reading %s%s%s%s%s", (unsigned long long)x->batch_id, batch_kind_name(kind), only_view >= 0 ? "one view" : "every view",
         only_zone ? ", zone " : "", only_zone ? only_zone : "", force ? ", forced" : "", req_id ? ", answers a request" : "");
     for (size_t i = 0; i < c->nviews; i++) {
@@ -7022,6 +7029,8 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
             if (!only_zone || !(x->verdict || x->told)) {      /* (what the database has of the one zone is the answer to the request, not a load that failed: rw_process() would ask for it again for ever) */
                 lg(LOG_ERR, "view '%s' could not be read", v->name);
                 errs++;
+                io->vmask[v->index >> 3] |= (uint8_t)(1u << (v->index & 7));       /* (a view number is a u16: KDB_VIEW_MASK_MAX octets hold them all) */
+                if ((size_t)(v->index >> 3) + 1 > io->vmask_len) io->vmask_len = (size_t)(v->index >> 3) + 1;
             } else {
                 fz_add(&io->fz, v->index, only_zone, x->errtext, strlen(x->errtext));
             }
@@ -7032,6 +7041,7 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
     ctx_view_reset(x);
     x->map_view = NULL;
     if (errs) x->sig_set = false;
+    x->view_err = errs > 0;                                    /* 0.8 K6: the batch below says it */
     if (x->io_error) { free(vsave); return -1; }
     if (only_zone && !seen_view && send_request_failure(x, (uint16_t)only_view, only_zone, "the view takes no zones from the database", false) != 0) {
         free(vsave);

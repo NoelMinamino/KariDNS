@@ -10085,14 +10085,14 @@ static void test_query_engine_program_zone_cap(void) {
     pthread_t ct[8];
     for (int i = 0; i < 8; i++) pthread_create(&ct[i], NULL, pz_caller, &cm);
     for (int i = 0; i < 8; i++) pthread_join(ct[i], NULL);
+    close(in_p[1]);                                                                    /* the responder ends at the end of its stdin */
+    pthread_join(rt, NULL);
     /* every query was answered or dropped, none was lost, the count is back to 0 and the cap held it (a query past the cap never reached the lock) */
     assert(atomic_load(&capped2) + atomic_load(&answered2) == 8 * 150);
     assert(atomic_load(&plugin.holders) == 0);
     assert(atomic_load(&capped2) > 0 && atomic_load(&answered2) > 0);                  /* 8 threads against 4 places and a slow plugin: both happen */
     assert(atomic_load(&st->dropped_cap) == cap0 + 1 + (uint64_t)atomic_load(&capped2));
     assert(atomic_load(&resp.answered) >= atomic_load(&answered2));
-    close(in_p[1]);                                                                    /* the responder ends at the end of its stdin */
-    pthread_join(rt, NULL);
 
     pthread_mutex_destroy(&plugin.lock);
     close(in_p[0]);

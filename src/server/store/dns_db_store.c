@@ -2460,6 +2460,30 @@ bool db_store_directory_wait(void) { return atomic_load_explicit(&G.dir_pending,
 /* the same for one view (its id in the store, zref_view_sid()): the list of its zones is not complete, so a name that no stored zone covers may still be a zone that the pass has not listed (0.7, the by-name lookup) */
 bool db_store_view_pending(int sid) { return sid >= 0 && sid < 32 && (atomic_load_explicit(&G.dir_pending, memory_order_acquire) & (1u << sid)) != 0; }
 
+unsigned db_store_pending_views(char *out, size_t cap) {
+  if (out && cap) out[0] = '\0';
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (!st) return 0;
+  const uint32_t pend = atomic_load_explicit(&G.dir_pending, memory_order_acquire);
+  unsigned n = 0;
+  size_t len = 0;
+  rcu_aux_read_lock();
+  server_config_t *cfg = acquire_config_snapshot();
+  if (cfg && cfg->database.enabled) {
+    for (const view_config_t *v = cfg->views; v; v = v->next) {
+      if (!v->name || v->database_none) continue;                         /* (a view that takes no zones of a database, or one the configuration no longer has: its bit, if any, does not count) */
+      const int vid = store_view_id(st, v->name);
+      if (vid >= 0 && !(vid < 32 && (pend & (1u << vid)))) continue;     /* (a view the store does not know yet, one that a reload added, counts: its first pass is still to come) */
+      n++;
+      if (out && cap && len + 1 < cap) len += (size_t)snprintf(out + len, cap - len, "%s%s", len ? ", " : "", v->name);
+    }
+  }
+  release_config_snapshot(cfg);
+  rcu_aux_read_unlock();
+  if (out && cap && len >= cap) out[cap - 1] = '\0';
+  return n;
+}
+
 bool db_store_filling(void) {
   db_recon_status_t r;
   db_recon_status(&r);

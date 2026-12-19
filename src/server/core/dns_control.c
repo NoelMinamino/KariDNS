@@ -2154,6 +2154,14 @@ void *control_thread_func(void *arg) {
               /* (0.7: the gauges of the tick's last walk of the secondaries) */
               xfr_store_expired(&st.secondaries_expired, &st.secondaries_expired_stale, &st.secondaries_expired_servfail);
               st.not_ready_dropped = atomic_load_explicit(&g_not_ready_dropped_total, memory_order_relaxed);   /* (0.7 W6) */
+              {                                                                       /* 0.8 K6: the state of the initial load of the database (dns_db_ingest.c) */
+                db_start_info_t si;
+                db_ingest_start_info(&si);
+                st.db_state = si.state;
+                st.db_state_ms = si.ms;
+                st.db_zones_unread = si.unread;
+                st.db_start_dropped = si.dropped;
+              }
               snprintf(st.version, sizeof(st.version), "%s", KARIDNS_VERSION);
               snprintf(st.hostname, sizeof(st.hostname), "%s", g_host_status_info.un.nodename);
               snprintf(st.os_name, sizeof(st.os_name), "%s", g_host_status_info.un.sysname);

@@ -93,7 +93,8 @@
  *   PROFILE (10)      1 name str ne <=255 R | 2 settings text<=65535 R
  *   BATCH_END (11)    1 batch_id u64 R | 2 n_zones u32 R | 3 n_failed u32 R | 4 n_deleted u32 R | 5 flags u8 O (0.7, bit0 KDB_BEF_SIGNER_SET: the batch said which
  *                     zones of karidns-signer still wait for it (MANIFEST / CHANGES entries with KDB_EF_HOLD, or ZONE_HOLD): the holds of an earlier loader that it did not
- *                     say again are let go; the loader sets it on the first batch after its start (or a change of the sources) in which every view was read)
+ *                     say again are let go; the loader sets it on the first batch after its start (or a change of the sources) in which every view was read;
+ *                     0.8 K6, bit1 KDB_BEF_VIEW_ERR: a view could not be read for this batch, which the loader tries again) | 6 unread bytes O (0.8 K6: with bit1, which views: bit n of octet n/8 is view n; none given = every view)
  *   AUTO_STATUS (12)  B9; only between batches (state READY), no state change.  1 ENTRY nested, repeatable (<= 1024), one per view
  *                     that has auto reload on: 1 view view R | 2 last_poll u64 R (unix seconds, 0 = never) |
  *                     3 applied_seq u64 R (change log position of the last complete load) | 4 pending u32 R (changes seen, not yet
@@ -261,6 +262,9 @@
 #define KDB_EF_FORCE 0x2u            /* CHANGES entry: read the body whatever the stamp says */
 #define KDB_EF_HOLD 0x4u             /* CHANGES upsert and MANIFEST entry (signer-wait, 0.7): a zone the Backend has keeps the version it has; one it does not have is read as it is */
 #define KDB_BEF_SIGNER_SET 0x1u      /* BATCH_END flags (0.7 signer-wait): the batch said which zones wait for the signer; the holds of an earlier loader it did not say again are let go */
+#define KDB_BEF_VIEW_ERR 0x2u        /* BATCH_END flags (0.8 K6): a view could not be read for this batch (the loader retries): the batch is no proof that the first load of the databases worked, so it does not end the Backend's `starting` state */
+#define KDB_VIEW_MASK_MAX 8192       /* BATCH_END tag 6: the bit mask of the views that were not read (a view number is a u16: 65536 bits) */
+_Static_assert(KDB_VIEW_MASK_MAX * 8 >= 65536, "BATCH_END tag 6: one bit for every u16 view number");
 enum { KDB_HOLD_RELEASE = 0, KDB_HOLD_KEEP = 1, KDB_HOLD_UNSIGNED = 2 };      /* ZONE_HOLD state (0.7 signer-wait without the store protocol) */
 #define KDB_MANIFEST_PAGE_MAX 16384  /* entries of one MANIFEST / CHANGES message */
 #define KDB_IDENT_MAX 64             /* database identity, bytes */
@@ -423,7 +427,7 @@ typedef struct { kdb_str_t reason; } kdb_zone_abort_t;
 typedef struct { uint16_t view; char name[DNS_NAME_TEXT_SIZE]; int64_t source_id; kdb_str_t reason; uint64_t request_id; /* 0 = absent */ bool not_read; /* tag 6 */ } kdb_zone_failed_t;
 typedef struct { uint16_t view; char name[DNS_NAME_TEXT_SIZE]; int64_t source_id; } kdb_zone_delete_t;
 typedef struct { kdb_str_t name, settings; } kdb_profile_t;
-typedef struct { uint64_t batch_id; uint32_t n_zones, n_failed, n_deleted; uint8_t flags; /* tag 5 (KDB_BEF_*); 0 = absent */ } kdb_batch_end_t;
+typedef struct { uint64_t batch_id; uint32_t n_zones, n_failed, n_deleted; uint8_t flags; /* tag 5 (KDB_BEF_*); 0 = absent */ kdb_str_t view_err; /* tag 6 (0.8 K6): the views that could not be read, one bit a view number (bit n of octet n/8, low bit first); p == NULL: absent */ } kdb_batch_end_t;
 typedef struct { uint16_t view; char name[DNS_NAME_TEXT_SIZE]; int64_t source_id; uint8_t state; /* KDB_HOLD_* */ } kdb_zone_hold_t;
 typedef struct { uint32_t n_entries; const uint8_t *body; uint32_t body_len; } kdb_auto_status_t;     /* entries: kdb_auto_status_entries() */
 

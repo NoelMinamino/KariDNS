@@ -351,7 +351,6 @@ zone.aaaa.address
 zone.aaaa.fields
 zone.catalog.orphan-group
 zone.dnssec.key-base64
-zone.dnssec.mldsa-length
 zone.ds.digest-null
 zone.ds.digest-unknown
 zone.ecs.tag-undefined

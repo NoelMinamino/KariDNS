@@ -68,7 +68,7 @@ static const kdb_tspec_t sp_zone_abort[] = { S(KT_STR, KS_REQ, 255) };
 static const kdb_tspec_t sp_zone_failed[] = { S(KT_U16, KS_REQ | KS_VIEW, 0), S(KT_NAME, KS_REQ, 0), S(KT_I64, KS_REQ, 0), S(KT_STR, KS_REQ, 255), S(KT_U64, 0, 0), S(KT_U8, KS_MAXV, 1) };
 static const kdb_tspec_t sp_zone_delete[] = { S(KT_U16, KS_REQ | KS_VIEW, 0), S(KT_NAME, KS_REQ, 0), S(KT_I64, KS_REQ, 0) };
 static const kdb_tspec_t sp_profile[] = { S(KT_STR, KS_REQ | KS_NE, 255), S(KT_TEXT, KS_REQ, 65535) };
-static const kdb_tspec_t sp_batch_end[] = { S(KT_U64, KS_REQ, 0), S(KT_U32, KS_REQ, 0), S(KT_U32, KS_REQ, 0), S(KT_U32, KS_REQ, 0), S(KT_U8, KS_MAXV, KDB_BEF_SIGNER_SET) };
+static const kdb_tspec_t sp_batch_end[] = { S(KT_U64, KS_REQ, 0), S(KT_U32, KS_REQ, 0), S(KT_U32, KS_REQ, 0), S(KT_U32, KS_REQ, 0), S(KT_U8, KS_MAXV, KDB_BEF_SIGNER_SET | KDB_BEF_VIEW_ERR), S(KT_BYTES, 0, KDB_VIEW_MASK_MAX) };
 /* 0.7 signer-wait without the store protocol */
 static const kdb_tspec_t sp_zone_hold[] = { S(KT_U16, KS_REQ | KS_VIEW, 0), S(KT_NAME, KS_REQ, 0), S(KT_I64, KS_REQ, 0), S(KT_U8, KS_REQ | KS_MAXV, KDB_HOLD_UNSIGNED) };
 /* B11 adds the optional tags 6..11 (flags, server id, last reload request applied, ok, report error, time of the last report) */
@@ -553,6 +553,7 @@ kdb_rc_t kdb_decode(const kdb_frame_t *fr, uint32_t vc, kdb_msg_t *m, char *why,
         m->u.batch_end.n_failed = (uint32_t)V(3).u;
         m->u.batch_end.n_deleted = (uint32_t)V(4).u;
         m->u.batch_end.flags = V(5).present ? (uint8_t)V(5).u : 0;
+        m->u.batch_end.view_err = gstr(&V(6));
         break;
     case KDB_T_ZONE_HOLD:
         m->u.zone_hold.view = (uint16_t)V(1).u;

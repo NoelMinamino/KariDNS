@@ -2908,6 +2908,49 @@ void server_responses_get(uint64_t resp[16], uint64_t unzoned[16], uint64_t *tcp
 /* D1a: process_dns_not_ready_routed() is asked whether the query may be parked (see there) */
 static _Thread_local bool t_nr_probe;
 _Atomic uint64_t g_not_ready_dropped_total;                /* 0.7 W6 (dns_query_engine.h) */
+_Atomic bool g_db_start_gate;                             /* 0.8 K6 (dns_query_engine.h) */
+/* 0.8 K6: the views that are silent while the start lasts (D1, user 2026-12-19: one view whose database cannot be read does not silence the others).  An open-addressing table of the 62-bit
+ * hashes of their names: slot = key | armed (key: bit 1 always set, bit 0 clear; 0 = empty); written by the ingest thread only, read by every worker, one atomic word at a time (a slot is never freed: clearing only drops
+ * bit 0, so a probe never ends early).  2048 views at most are armed (KARIDNS_DB_MAX_VIEWS 1024 listed), the table has 4096 slots. */
+#define DB_GATE_SLOTS 4096u
+static _Atomic uint64_t g_db_gate_tab[DB_GATE_SLOTS];
+static uint64_t db_gate_key(const char *view) {
+  uint64_t h = 1469598103934665603ull;                      /* FNV-1a, 64 bit */
+  for (const unsigned char *p = (const unsigned char *)view; *p; p++) h = (h ^ *p) * 1099511628211ull;
+  return (h & ~3ull) | 2ull;
+}
+void db_start_gate_reset(void) {
+  for (unsigned i = 0; i < DB_GATE_SLOTS; i++) atomic_store_explicit(&g_db_gate_tab[i], 0, memory_order_relaxed);
+}
+/* the slot of key, or the empty slot where it belongs; DB_GATE_SLOTS: the table is full */
+static unsigned db_gate_find(uint64_t key) {
+  unsigned i = (unsigned)(key >> 2) & (DB_GATE_SLOTS - 1);
+  for (unsigned n = 0; n < DB_GATE_SLOTS; n++, i = (i + 1) & (DB_GATE_SLOTS - 1)) {
+    const uint64_t v = atomic_load_explicit(&g_db_gate_tab[i], memory_order_relaxed);
+    if (v == 0 || (v & ~1ull) == key) return i;
+  }
+  return DB_GATE_SLOTS;
+}
+void db_start_gate_arm(const char *view) {
+  if (!view || !*view) return;
+  const uint64_t key = db_gate_key(view);
+  const unsigned i = db_gate_find(key);
+  if (i < DB_GATE_SLOTS && atomic_load_explicit(&g_db_gate_tab[i], memory_order_relaxed) == 0) atomic_store_explicit(&g_db_gate_tab[i], key | 1ull, memory_order_release);
+}
+void db_start_gate_clear(const char *view) {
+  if (!view || !*view) return;
+  const uint64_t key = db_gate_key(view);
+  const unsigned i = db_gate_find(key);
+  if (i < DB_GATE_SLOTS && atomic_load_explicit(&g_db_gate_tab[i], memory_order_relaxed) != 0) atomic_store_explicit(&g_db_gate_tab[i], key, memory_order_release);
+}
+bool db_start_gate_silent(const char *view) {
+  if (!view || !*view) return false;
+  const uint64_t key = db_gate_key(view);
+  const unsigned i = db_gate_find(key);
+  if (i >= DB_GATE_SLOTS) return false;
+  const uint64_t v = atomic_load_explicit(&g_db_gate_tab[i], memory_order_acquire);
+  return (v & ~1ull) == key && (v & 1ull) != 0;
+}
 /* X-20: 直前の要求の TSIG の状態 (鍵は設定スナップショット内)。RRL の slip 応答の署名に使う */
 static _Thread_local tsig_request_t t_query_tsig;
 
@@ -4961,6 +5004,16 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   res[10] = 0; res[11] = 0;
 
   if (!current_zone) {
+    /* 0.8 K6 (Q1, user 2026-12-19): without the zone store, while the database is starting, a name that no zone covers may be one that the loader has not sent yet: an ordinary query is not answered, as for a zone whose
+     * data is being loaded (the default; counted), or SERVFAIL + EDE 14 with `not-ready-answer servfail`.  Only an IN query, in a view that takes zones from the database and has not had its first load yet (db_start_gate_silent()); zone transfers, UPDATE and the other opcodes keep their answers.
+     * After the start it is REFUSED as before.  One relaxed load, on the branch of a name with no zone only. */
+    if (__builtin_expect(atomic_load_explicit(&g_db_start_gate, memory_order_relaxed), 0) && view && !view->db_none && opcode == 0 && qclass == 1 && qtype != 251 && qtype != 252 && db_start_gate_silent(view->name)) {
+      if (!(cfg && cfg->not_ready_answer == NOT_READY_SERVFAIL)) {
+        atomic_fetch_add_explicit(&g_not_ready_dropped_total, 1, memory_order_relaxed);
+        return DNS_NR_DROP;
+      }
+      return build_not_ready_response(req, req_len, res, max_res_len, is_tcp, cfg, &edns);
+    }
     res[2] &= ~0x04; // R-06: 権威を持たない名前への REFUSED は AA=0 (RFC 1035 §4.1.1)
     res[3] = (res[3] & 0xF0) | 5;
     if (!view) {

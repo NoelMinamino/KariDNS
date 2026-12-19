@@ -121,7 +121,13 @@ run_mode() {
         [ "$(grep -c 'protocol error from the loader' "$L")" -eq 1 ] && pass "$mode: logged once" || fail "$mode: logged $(grep -c 'protocol error from the loader' "$L") times"
         grep "protocol error from the loader" "$L" | head -1 | grep -q "closing the stream" && pass "$mode: the stream is closed" || fail "$mode: no 'closing the stream'"
         wait_log "$L" "Database loader .* started .*restart" 10 && pass "$mode: the supervisor restarted the loader" || fail "$mode: no restart"
-        refused bad.test && pass "$mode: the partial zone was thrown away (bad.test REFUSED)" || fail "$mode: bad.test answers"
+        # (0.8 K6, Q1: this loader never ends its startup batch, so the database stays `starting`, and without the zone store a name that no zone covers is not answered then; REFUSED after the start)
+        $KCTL status 2>&1 | grep -q '^database: starting for' && pass "$mode: karictl status: database: starting" || { fail "$mode: the database is not starting"; $KCTL status 2>&1 | grep '^database:' | sed 's/^/         /'; }
+        ND0=$($KCTL stats 2>/dev/null | sed -n 's/^karidns_not_ready_dropped_total //p' | head -1); ND0=${ND0:-0}
+        $DAG bad.test SOA +nohexdump +time=1 +tries=1 > "$T/$mode.bad.out" 2>&1; BRC=$?
+        { [ "$BRC" = 9 ] && ! grep -q "status: " "$T/$mode.bad.out"; } && pass "$mode: the partial zone was thrown away: bad.test is not answered while the start lasts (dag exit 9)" || { fail "$mode: bad.test: exit $BRC, $(grep 'status:' "$T/$mode.bad.out" | head -1)"; }
+        ND1=$($KCTL stats 2>/dev/null | sed -n 's/^karidns_not_ready_dropped_total //p' | head -1); ND1=${ND1:-0}
+        [ "$ND1" -gt "$ND0" ] 2>/dev/null && pass "$mode: counted as not ready (karidns_not_ready_dropped_total $ND0 -> $ND1)" || fail "$mode: karidns_not_ready_dropped_total $ND0 -> $ND1"
         wait_ans 192.0.2.10 www.ok1.test A && pass "$mode: ok1.test (completed before the error) answers" || fail "$mode: ok1.test does not answer"
         $KCTL dbstatus 2>&1 | grep -Eq "^last protocol error: .*($pat)" && pass "$mode: dbstatus shows the protocol error" || { fail "$mode: dbstatus protocol error"; $KCTL dbstatus 2>&1 | sed 's/^/         /'; }
         ;;
