@@ -829,23 +829,25 @@ one answer); an empty environment (only \fBTZ\fR) and \fBclosefrom(3)\fR; its
 process group killed, and every other process of its user \fBon the host\fR (a
 child that called \fBsetsid()\fR or forked twice included: the uid is the
 plugin's own, so this is the plugin and what it started; a process that forks
-while the sweep runs is caught by one of the up to 50 passes that follow), when
-the plugin stops, ends or is killed at \fBprogram\-max\-failures\fR or
-\fBkarictl reload <zone>\fR replaces it (the replacement that runs beside the
-old one is spared: only the processes that started more than 0.1 s before it are
-killed, the others when the replacement stops, so a descendant that calls
-\fBsetsid()\fR in that 0.1 s outlives the old plugin until the replacement
-stops); when that sweep cannot be run (no \fBfork(2)\fR), a plugin of that user
-is not started until one has; at most \fBprogram\-max\-waiting\fR queries hold
-or wait for one plugin (below; the cap is per plugin, so the caps of several
-plugins can add up to more than the 16 pool threads, a cap of 16 gives no
-protection from that plugin, and a plugin being replaced can hold up to twice
-its cap for a short time); every reply is checked against its query (ID, QR bit,
-question section; a reply that does not answer is dropped, and five in a row are
-a failure). \fBNot enforced\fR: no filesystem or network confinement (a plugin
-can read every file and use every socket its user can, and it can use the CPU
-without limit); \fBjail(2)\fR is not used. Treat a plugin as code you trust to
-run, not as a sandbox.
+while the sweep runs is caught by one of the up to 1000 passes (about a second)
+that follow), when the plugin stops, ends or is killed at
+\fBprogram\-max\-failures\fR or \fBkarictl reload <zone>\fR replaces it (the
+replacement that runs beside the old one is spared: only the processes that
+started more than 0.1 s before it are killed, the others when the replacement
+stops, so a descendant started less than 0.1 s before the replacement, or while
+the old plugin runs beside it, that left the process group survives until the
+replacement stops); when that sweep cannot be run (no \fBfork(2)\fR) or
+processes still remain after all passes, a plugin of that user is not started
+until one has; at most \fBprogram\-max\-waiting\fR queries hold or wait for one
+plugin (below; the cap is per plugin, so the caps of several plugins can add up
+to more than the 16 pool threads, a cap of 16 gives no protection from that
+plugin, and a plugin being replaced can hold up to twice its cap for a short
+time); every reply is checked against its query (ID, QR bit, question section; a
+reply that does not answer is dropped, and five in a row are a failure). \fBNot
+enforced\fR: no filesystem or network confinement (a plugin can read every file
+and use every socket its user can, and it can use the CPU without limit);
+\fBjail(2)\fR is not used. Treat a plugin as code you trust to run, not as a
+sandbox.
 .IP \(bu 2
 \fBConcurrency cap (\fBprogram\-max\-waiting\fB, also in \fBfree\fB mode).\fR A
 plugin answers one query at a time. At most \fBprogram\-max\-waiting\fR (default
