@@ -2863,15 +2863,28 @@ int main(void) {
             printf("[0.7 P-B: fetch-rate 4: the requests over it wait]\n");
             gate_cfg("fetch-concurrency 256; fetch-rate 4; park-timeout 5000; memory-limit 1024g;", 256, 4, 0);
             drain_wakes();
+            int64_t t0 = mono_ms();                                                    /* (before the reset: the bucket is full from here, no token comes earlier than t0 + 250) */
             park_rate_reset();
             unsigned long long r0 = ST("fetch", "refused_by_rate"), s0 = ST("cache", "shed");
             static kdb_msg_t got[8];
-            int64_t t0 = mono_ms();
             for (int i = 0; i < 8; i++) CHECK(IS_COLD(30 + i) && worker_ask(0, COLD_EL(30 + i), "default", cz[30 + i], KDB_FETCH_FULL) == 1);
             for (int i = 0; i < 4; i++) CHECK(req_next(&fetch5, &got[i], 2000) && strcmp(got[i].u.fetch_req.name, cz[30 + i]) == 0);
             CHECK(mono_ms() - t0 < 600);
-            for (int i = 0; i < 100 && ST("fetchq", "queued") != 4; i++) usleep(2000);
-            CHECK(ST("fetchq", "queued") == 4 && park_places_used() == 4);
+            /* The ones over the rate wait in the queue; every request is either started (it holds a place) or queued, and the bucket starts one more every 250 ms since t0, so on a slow run (ASan, a loaded
+             * host: the first four and the checks take long) a token may have come since the four were read: 4 + k started, 4 - k queued, k <= the time passed / 250 ms.  Read both until they add up to
+             * 8 (a token moves a request between them in two steps), then check them against the time of the read: no more started than the bucket gave, and while fewer than three tokens
+             * could have come some are still waiting. */
+            unsigned long long wq = 0, wp = 0;
+            int64_t tq = 0;
+            for (int i = 0; i < 100; i++) {
+                wq = ST("fetchq", "queued");
+                wp = park_places_used();
+                tq = mono_ms() - t0;
+                if (wq + wp == 8) break;
+                usleep(2000);
+            }
+            CHECK(wq + wp == 8 && wp >= 4 && wp <= 4 + (unsigned long long)((tq + 50) / 250));
+            CHECK(wq >= 1 || tq >= 700);
             CHECK(!park_wake_pending(park_wake_ring(0)) && ST("fetch", "refused_by_rate") == r0 && ST("cache", "shed") == s0);
             for (int i = 4; i < 8; i++) CHECK(req_next(&fetch5, &got[i], 4000) && strcmp(got[i].u.fetch_req.name, cz[30 + i]) == 0);
             int64_t dt = mono_ms() - t0;
@@ -2882,11 +2895,24 @@ int main(void) {
             drain_wakes_settled();
             /* one token a second: the first goes out, two wait; the reload to no rate (the default) lets them out at once */
             gate_cfg("fetch-concurrency 256; fetch-rate 1; park-timeout 5000; memory-limit 1024g;", 256, 1, 0);
+            const int64_t t1r = mono_ms();                                           /* (before the reset: the next token comes at t1r + 1000 at the earliest) */
             park_rate_reset();
             for (int i = 0; i < 3; i++) CHECK(IS_COLD(38 + i) && worker_ask(0, COLD_EL(38 + i), "default", cz[38 + i], KDB_FETCH_FULL) == 1);
             CHECK(req_next(&fetch5, &got[0], 2000) && strcmp(got[0].u.fetch_req.name, cz[38]) == 0);
-            for (int i = 0; i < 100 && ST("fetchq", "queued") != 2; i++) usleep(2000);
-            CHECK(ST("fetchq", "queued") == 2 && !ch_next(&fetch5, &m2, 150));
+            /* as above: started + queued = 3 at every instant, and a token (one a second) that came while the checks were slow moves one from the queue to a place and sends it out */
+            for (int i = 0; i < 100; i++) {
+                wq = ST("fetchq", "queued");
+                wp = park_places_used();
+                tq = mono_ms() - t1r;
+                if (wq + wp == 3) break;
+                usleep(2000);
+            }
+            CHECK(wq + wp == 3 && wp >= 1 && wp <= 1 + (unsigned long long)((tq + 50) / 1000));
+            CHECK(wq >= 1 || tq >= 1900);
+            /* nothing goes out before the next token: checked only while no token can come within the 150 ms of the wait (on a slow run one that did is read first by the reads after the reload,
+             * the requests go out in order) */
+            if (mono_ms() - t1r + 150 + 50 < 1000) CHECK(!ch_next(&fetch5, &m2, 150));
+            else printf("  (slow run: fetch-rate 1 quiet window skipped, %lld ms elapsed)\n", (long long)(mono_ms() - t1r));
             int64_t t1 = mono_ms();
             gate_cfg("fetch-concurrency 256; park-timeout 5000; memory-limit 1024g;", 256, 0, 0);
             CHECK(req_next(&fetch5, &got[1], 2000) && req_next(&fetch5, &got[2], 2000) && strcmp(got[1].u.fetch_req.name, cz[39]) == 0 && strcmp(got[2].u.fetch_req.name, cz[40]) == 0);
