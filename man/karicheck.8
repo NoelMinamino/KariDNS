@@ -274,10 +274,30 @@ server.
 .IP \(bu 2
 \fBtype program\fR zones: \fBprogram\fR must be set and be an absolute path, and
 \fBprogram\-args\fR may have at most 62 entries, and there may be at most 256
-program zones (errors); a \fBprogram\fR that is not executable and a
-\fBprogram\-user\fR that differs from \fBoptions { user }\fR give
-warnings. \fBallow\-program\-zones yes;\fR is required when any program zone
-exists.
+program zones (errors); a \fBprogram\fR that is not executable gives a
+warning. \fBallow\-program\-zones yes;\fR is required when any program zone
+exists. With \fBprogram\-zone\-mode guarded;\fR (the default, see karidns(8)
+"PROGRAM ZONE PLUGINS") each plugin needs a \fBprogram\-user\fR of its own, and
+the same verdict as karidns' start and its manager is given (errors):
+\fBprogram\-user\fR must be set (\fBconf.zone.program\-user\-unset\fR;
+\fBoptions { user }\fR is not taken in its place), exist on this host (a warning
+when it does not, \fBconf.zone.program\-user\-unknown\fR: its uid cannot be
+checked), not be root by another name, not be the user of \fBoptions { user }\fR
+or of \fBdatabase { loader\-user }\fR or of another program zone (by name or by
+uid; \fBconf.zone.program\-user\-same\fR), and not have the group the server
+(\fBoptions { group }\fR, else the primary group of \fBoptions { user }\fR) or
+the loader (\fBdatabase { loader\-group }\fR, else the primary group of
+\fBloader\-user\fR) keeps (\fBconf.zone.program\-user\-gid\fR); a
+\fBprogram\-user\fR that is a system account other programs run as
+(\fBnobody\fR, \fBwww\fR, \fBdaemon\fR, ...) gives a warning
+(\fBconf.zone.program\-user\-shared\fR): guarded kills every process of that
+user when the plugin stops, and karidns refuses to start the plugin while
+another process runs as it; \fBprogram\-max\-waiting\fR is 1 to
+16. \fBkaricheck\fR run by a user that is not root adds a note that guarded mode
+needs karidns started by root (\fBconf.program\-zones.not\-root\fR). With
+\fBprogram\-zone\-mode free;\fR the 0.7 rules apply: a \fBprogram\-user\fR that
+differs from \fBoptions { user }\fR is a warning
+(\fBconf.zone.program\-user\-differs\fR).
 .IP \(bu 2
 \fBalias\-resolver { ... };\fR (in \fBoptions\fR, in a zone, and in \fBoptions {
 database { } }\fR): at most 8 entries, each an IP address (a host name is an
@@ -1498,7 +1518,37 @@ first-match order
 \fBconf.zone.program\-user\-differs\fR
 \fISeverity:\fR warning
 .br
-\fIMeaning:\fR program-user differs from options user
+\fIMeaning:\fR program-user differs from options user (program-zone-mode free)
+.TP 8
+\fBconf.zone.program\-user\-unset\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR a program zone has no program-user (program-zone-mode guarded
+needs one)
+.TP 8
+\fBconf.zone.program\-user\-same\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR program-user is the user of options, of the database loader or of
+another program zone
+.TP 8
+\fBconf.zone.program\-user\-gid\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR program-user has the group of options (group, else the primary
+group of user) or of the database loader
+.TP 8
+\fBconf.zone.program\-user\-shared\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR program-user is a system account that other programs run as
+(guarded kills every process of that user)
+.TP 8
+\fBconf.zone.program\-user\-unknown\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR program-user does not exist on this host, so its uid and group
+cannot be checked
 .TP 8
 \fBconf.zone.program\-args\fR
 \fISeverity:\fR error
@@ -1535,6 +1585,12 @@ first-match order
 .br
 \fIMeaning:\fR program zones are configured but allow-program-zones is not
 enabled
+.TP 8
+\fBconf.program\-zones.not\-root\fR
+\fISeverity:\fR info
+.br
+\fIMeaning:\fR program-zone-mode guarded needs karidns started as root; this
+check runs as another user
 .TP 8
 \fBconf.tag.cidr\fR
 \fISeverity:\fR error

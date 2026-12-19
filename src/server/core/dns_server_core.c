@@ -2259,6 +2259,7 @@ static const char *const g_ipcd_names[IPCD_COUNT] = {
   "worker.rx.short", "worker.rx.bad_length", "worker.reply.dropped_full", "worker.reply.dropped_error", "worker.async.dropped_full",
   "worker.udp.truncated", "worker.udp.short", "router.reply.cut", "router.client.retried", "worker.reply.retried",
   "worker.admit.paused", "worker.admit.paused_ms", "worker.admit.dropped_stale", "worker.async.dropped_late", "worker.async.dropped_behind",
+  "worker.async.dropped_cap",
 };
 _Static_assert(sizeof(g_ipcd_names) / sizeof(g_ipcd_names[0]) == IPCD_COUNT, "a name for every IPC counter");
 /* udp-receive backend: the queries each worker read from its own UDP sockets (ipcworker.<w>.queries).  The workers are threads of the Backend, which
@@ -3186,7 +3187,8 @@ STATIC_TEST int async_io_admit(const async_io_task_t *t, int64_t now_ms, size_t 
 /* A program / forward query of worker `worker` (task.rw; -1: a TCP query, no worker's queue) dropped for why (ASYNC_ADMIT_*): counted (late and behind
  * also per worker, ipcworker.<w>.async_dropped), and a warning at most once a second per thread */
 STATIC_TEST void async_drop_note(int why, int worker) {
-  ipcd_add(why == ASYNC_ADMIT_LATE ? IPCD_WASYNC_LATE : why == ASYNC_ADMIT_BEHIND ? IPCD_WASYNC_BEHIND : IPCD_WASYNC_FULL, 1);
+  ipcd_add(why == ASYNC_ADMIT_LATE ? IPCD_WASYNC_LATE : why == ASYNC_ADMIT_BEHIND ? IPCD_WASYNC_BEHIND : why == ASYNC_ADMIT_CAP ? IPCD_WASYNC_CAP : IPCD_WASYNC_FULL, 1);
+  if (why == ASYNC_ADMIT_CAP) return;   /* (0.8 A2: the plugin is named and warned about once a minute by plug_note_cap_drop(), not by thread) */
   if (why == ASYNC_ADMIT_LATE || why == ASYNC_ADMIT_BEHIND) ipcw_add(worker, IPCW_ASYNC_DROPPED, 1);
   static _Thread_local log_rl_t rl;
   unsigned long held = 0;
@@ -3373,6 +3375,8 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       t_async_deadline_ms = 0;
       if (t_async_late) async_drop_note(ASYNC_ADMIT_LATE, task.rw);
       t_async_late = false;
+      if (t_async_capped) async_drop_note(ASYNC_ADMIT_CAP, task.rw);   /* 0.8 A2: past program-max-waiting (the plugin has been named in the log) */
+      t_async_capped = false;
       async_svc_note((uint32_t)(monotonic_ms() - t_take));
     } else {
       // TCP async resolution
@@ -3410,6 +3414,8 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       t_async_deadline_ms = 0;
       if (t_async_late) async_drop_note(ASYNC_ADMIT_LATE, task.rw);
       t_async_late = false;
+      if (t_async_capped) async_drop_note(ASYNC_ADMIT_CAP, task.rw);   /* 0.8 A2: past program-max-waiting (the plugin has been named in the log) */
+      t_async_capped = false;
       async_svc_note((uint32_t)(monotonic_ms() - t_take));
     }
   }
@@ -7817,14 +7823,42 @@ STATIC_TEST bool check_unix_socket_path(const char *path, const char *what) {
   return false;
 }
 
-/* 非root起動時、type "program" ゾーンの program-user (未指定なら options.user を
+/* program-user lookup of program_zone_guard_check() (the same lookup as the manager's, dns_plugin_sup.c) */
+static bool core_ident_lookup(const char *user, uid_t *uid, gid_t *gid, void *arg) {
+  (void)arg;
+  return lookup_user_ids(user, uid, gid);
+}
+
+static bool core_group_lookup(const char *group, gid_t *gid, void *arg) {
+  (void)arg;
+  return lookup_group_id(group, gid);
+}
+
+/* 0.8 A2, program-zone-mode guarded (the default): every program zone must meet the rules of program_zone_guard_check() (the same verdict as the manager gives at every
+ * START of a plugin and karicheck gives): a user of its own, karidns started as root.  The start is refused with the reason, naming program-zone-mode free; where that is
+ * the way out.
+ *
+ * program-zone-mode free (0.7): 非root起動時、type "program" ゾーンの program-user (未指定なら options.user を
  * 継承) が実行ユーザーと異なると、プラグイン子プロセスは setuid できず
  * 応答不能のまま動き続けてしまう。起動前に検出して起動を中止する。 */
 STATIC_TEST bool validate_program_zone_users(server_config_t *cfg) {
   if (!cfg)
     return true;
+  const bool guarded = cfg->program_zone_mode == PROGRAM_ZONE_GUARDED;
+  program_guard_live_t live;   /* who the server and the loader will run as (options { user / group }, database { loader-user / loader-group }) */
+  program_guard_live_from_cfg(cfg, core_ident_lookup, core_group_lookup, NULL, &live);
   for (view_config_t *v = cfg->views; v; v = v->next) {
     for (zone_config_t *z = v->zones; z; z = z->next) {
+      if (guarded) {
+        /* (without allow-program-zones no plugin is run: the Backend refuses the zones at its start, with its own message) */
+        if (!cfg->allow_program_zones || !z->type || strcasecmp(z->type, "program") != 0) continue;
+        char why[512];
+        if (program_zone_guard_check(cfg, z, geteuid() == 0, core_ident_lookup, NULL, &live, why, sizeof(why)) != PROGRAM_GUARD_OK) {
+          syslog(LOG_ERR, "[Config] Refusing to start: zone '%s': %s", z->domain ? z->domain : "", why);
+          return false;
+        }
+        continue;
+      }
       if (!z->type || strcasecmp(z->type, "program") != 0 || !zext(z)->program_user)
         continue;
       uid_t puid;
@@ -8741,6 +8775,9 @@ int main(int argc, char **argv) {
   // 0.6.2: the plugins of the program zones are started by the manager; the pair to the Backend exists before the Backend is forked
   // (always: a reload may add a program zone)
   plug_sup_init(&g_plug_sup, &g_config_db.config_a, g_config_path);
+  /* 0.8 A2: the identities the server and the loader were resolved to at this start; the manager checks every plugin's user against them, never against a later reading of
+   * the file (user / group / loader-user / loader-group take a restart) */
+  plug_sup_set_identities(&g_plug_sup, g_run_identity.has_user, g_run_identity.uid, g_run_identity.gid, dbsup.enabled, dbsup.id.uid, dbsup.id.gid);
   {
     char plug_err[256];
     if (!plug_sup_open_pair(&g_plug_sup, plug_err, sizeof(plug_err))) {

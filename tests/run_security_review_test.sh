@@ -72,9 +72,9 @@ if has_user nobody; then
     else bad "karidns started with group \"$ROOTGROUP\" (exit $ST)" "$OUT"; fi
 fi
 for n in $ROOTNAMES; do
-    printf 'options { allow-program-zones yes; database { driver sqlite3; database-file "%s/x.db"; loader-user "%s"; }; };\n' "$T" "$n" > "$T/c.conf"
+    printf 'options { allow-program-zones yes; program-zone-mode free; database { driver sqlite3; database-file "%s/x.db"; loader-user "%s"; }; };\n' "$T" "$n" > "$T/c.conf"
     expect_kc "karicheck: database loader-user \"$n\"" "$T/c.conf" "loader-user / loader-group: .*uid 0"
-    printf 'options { allow-program-zones yes; };\nzone "p.test" { type program; program "/bin/true"; program-user "%s"; };\n' "$n" > "$T/c.conf"
+    printf 'options { allow-program-zones yes; program-zone-mode free; };\nzone "p.test" { type program; program "/bin/true"; program-user "%s"; };\n' "$n" > "$T/c.conf"
     expect_kc "karicheck: program-user \"$n\"" "$T/c.conf" "program-user: .*uid 0"
 done
 printf 'options { database { driver sqlite3; database-file "%s/x.db"; loader-user "nobody"; loader-group "%s"; }; };\n' "$T" "$ROOTGROUP" > "$T/c.conf"
@@ -250,7 +250,7 @@ exec sleep 30.$PORT
 EOF
     chmod 755 "$T/plug.sh"
     cat > "$T/prog.conf" <<EOF
-options { port $PORT; bind-address { 127.0.0.1; }; pid-file "none"; $RUN_USER allow-program-zones yes; };
+options { port $PORT; bind-address { 127.0.0.1; }; pid-file "none"; $RUN_USER allow-program-zones yes; program-zone-mode free; };
 zone "prog.test" { type program; program "$T/plug.sh"; program-user "nobody"; program-args { }; };
 zone "z.test" { type primary; file "$T/z.zone"; };
 EOF

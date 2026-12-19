@@ -646,6 +646,7 @@ register_test "core" "sh" "tests/run_forward_zone_test.sh" "RFC 5452 Forward zon
 register_test "core" "sh" "tests/run_program_zone_test.sh" "Dynamic backend records via program zone plugin"
 register_test "core" "sh" "tests/run_program_zone_supervisor_test.sh" "program zones 0.6.2: the RELOAD line (program-reload-line), the plugin supervisor (restart, reload, backoff), karictl reload <zone>"
 register_test "core" "sh" "tests/run_program_zone_reload_views_test.sh" "program zones 0.6.2: karictl reload <zone> with the zone in two views"
+register_test "core" "sh" "tests/run_program_zone_guarded_test.sh" "program zones 0.8 A2: program-zone-mode guarded (user of its own, hardening, descendants killed, program-max-waiting, karictl plugins)"
 register_test "core" "sh" "tests/run_karictl_observatory_test.sh" "karictl observatory IPC metrics query"
 register_test "core" "sh" "tests/run_karictl_stats_test.sh" "karictl stats (Prometheus text, JSON, paging) and options/zone alerts { } (0.6.1)"
 register_test "core" "sh" "tests/run_karictl_store_test.sh" "karictl store (0.7 WP5): text, -j JSON and -k key=value of the zone store report without a store (state=none), zone <name> and bad arguments, a read-only key, polling"

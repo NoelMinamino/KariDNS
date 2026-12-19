@@ -131,7 +131,7 @@ options {
     max-mqtypes 4;
     rfc10029-mqtype yes;
     additional-from-auth yes;
-    allow-program-zones yes;
+    allow-program-zones yes; program-zone-mode free;
 };
 logging {
     channel qlog { file "$W/queries.log" versions 10 size 10M; print-time yes; print-category yes; print-severity yes; };
@@ -160,8 +160,8 @@ start s
 wait_all() { for i in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17; do wait_up "$PS" "s$i.example.test" || return 1; done; }
 if wait_all; then pass "A3: the 17 zones are transferred"; else fail "A3: not every zone of the secondary answers"; tail -20 "$W/s.term"; fi
 kari_wait_log "$W/s.log" "the plugin is up" 10
-# the one warning of this configuration that stays: type program is for tests
-bad_lines "$W/s.log" | grep -v 'program zone(s) enabled. This is a TEST-ONLY feature' > "$W/bad"
+# the one warning of this configuration that stays: program-zone-mode free runs the plugin unconfined (0.8 A2)
+bad_lines "$W/s.log" | grep -v 'program-zone-mode free: .* plugin(s) run unconfined' > "$W/bad"
 none "A4: no line at warning or above in the log" "$W/bad"
 twice "$W/s.log" > "$W/dup"
 none "A5: no message twice in the log" "$W/dup"
@@ -337,7 +337,7 @@ stop m
 # ------------------------------------------------------------------------------------------------ G: the manager reads the file again
 # g_conf EXTRA-STATEMENTS : one warning (qps-scale) and one line at debug 1 (recursion no) about the file
 g_conf() {
-    bind_conf g "$PX" "allow-program-zones yes; rate-limit { responses-per-second 1000; qps-scale 250; };" \
+    bind_conf g "$PX" "allow-program-zones yes; program-zone-mode free; rate-limit { responses-per-second 1000; qps-scale 250; };" \
         "logging { channel g { file \"$W/g.log\"; severity debug 1; print-category yes; print-severity yes; }; category default { g; }; }; $1"
 }
 prog() { echo "zone \"$1.example.test\" { type program; program \"$W/prog.pl\"; program-user \"$RUNAS\"; program-timeout 2000; };"; }

@@ -173,7 +173,7 @@ static inline bool query_no_tsig(const uint8_t *req, size_t req_len, const dns_q
   if ((req[6] | req[7] | req[8] | req[9] | req[10] | req[11]) == 0) return true;
   return query_no_tsig_opt(req, req_len, qs);
 }
-void compute_program_zone_fingerprint(const zone_config_t *z, char *out, size_t out_cap);
+void compute_program_zone_fingerprint(const zone_config_t *z, bool guarded, char *out, size_t out_cap);   /* guarded: options { program-zone-mode } is guarded (0.8 A2: a change of the mode restarts the plugin) */
 /* 0.6.2: owe the plugin a RELOAD line (only with program-reload-line yes); written now when no exchange runs, else right after it */
 void program_plugin_request_reload(program_plugin_t *p);
 size_t get_question_end_offset(const uint8_t *pkt, size_t len, uint16_t qdcount);
@@ -300,6 +300,7 @@ int64_t monotonic_ms(void);   /* (CLOCK_MONOTONIC in ms) */
  * async_io_worker_func()); 0: none.  A program or forward zone's budget is held to it (async_deadline_cap()) */
 extern _Thread_local int64_t t_async_deadline_ms;
 extern _Thread_local bool t_async_late;   /* set when a program zone query was dropped for that (dispatch_to_program_zone(): the plugin's lock took the time) */
+extern _Thread_local bool t_async_capped; /* 0.8 A2: set when a program zone query was dropped for program-max-waiting (dispatch_to_program_zone()); the async thread counts it (IPCD_WASYNC_CAP) */
 static inline int64_t async_deadline_cap(int64_t deadline) {
   return (t_async_deadline_ms != 0 && t_async_deadline_ms < deadline) ? t_async_deadline_ms : deadline;
 }

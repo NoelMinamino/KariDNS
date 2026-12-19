@@ -75,7 +75,7 @@ options {
     port $PORT;
     bind-address { 127.0.0.1; };
     user "nobody";
-    allow-program-zones yes;
+    allow-program-zones yes; program-zone-mode free;
 };
 
 zone "brokentest.example." {
@@ -100,7 +100,7 @@ options {
     port $PORT;
     bind-address { 127.0.0.1; };
     $USER_OPT
-    allow-program-zones yes;
+    allow-program-zones yes; program-zone-mode free;
 };
 
 zone "brokentest.example." {

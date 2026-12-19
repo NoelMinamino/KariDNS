@@ -5921,6 +5921,11 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
       if (parse_transport_param(ctx, zone->domain, key, false, is_timeout ? 1 : 0, is_timeout ? KARIDNS_ZONE_WAIT_MAX_MS : INT32_MAX, &v) != 0) { free(key); free_zone_config(zone); return -1; }
       if (strcmp(key, "program-timeout") == 0) x->program_timeout_ms = (uint32_t)v;
       else x->program_max_failures = (uint32_t)v;
+    } else if (strcmp(key, "program-max-waiting") == 0) {
+      /* 0.8 A2: the queries that may hold or wait for this plugin; the plugin takes one at a time, so a few more only add latency */
+      int v = 0;
+      if (parse_transport_param(ctx, zone->domain, key, false, 1, KARIDNS_PROGRAM_MAX_WAITING_MAX, &v) != 0) { free(key); free_zone_config(zone); return -1; }
+      x->program_max_waiting = (uint32_t)v;
     } else if (strcmp(key, "program-reload-line") == 0) {
       /* 0.6.2: a reload writes "RELOAD\n" to the plugin.  Opt-in: a plugin written to the earlier protocol may take an unknown line as an error */
       if (parse_bool_statement(ctx, zone->domain, key, &x->program_reload_line) != 0) { free(key); free_zone_config(zone); return -1; }
@@ -8442,7 +8447,7 @@ uint32_t control_command_perm(const char *cmd, bool has_arg) {
   if (!cmd) return CTLP_OTHER;
   if (strcmp(cmd, "reload") == 0) return has_arg ? CTLP_RELOAD_ZONE : CTLP_RELOAD;
   if (strcmp(cmd, "status") == 0 || strcmp(cmd, "zonestatus") == 0 || strcmp(cmd, "observatory") == 0 || strcmp(cmd, "dbstatus") == 0 || strcmp(cmd, "store") == 0 ||
-      strcmp(cmd, "stats") == 0 || strcmp(cmd, "obspage") == 0 || strcmp(cmd, "ipcstats") == 0)
+      strcmp(cmd, "stats") == 0 || strcmp(cmd, "obspage") == 0 || strcmp(cmd, "ipcstats") == 0 || strcmp(cmd, "plugins") == 0)
     return CTLP_READ;
   if (strcmp(cmd, "notrace") == 0) return CTLP_TRACE;   /* (the name `trace` allows both, as rndc's trace / notrace are one switch) */
   uint32_t p = control_perm_from_name(cmd);
@@ -9226,6 +9231,34 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           tok = get_next_token(ctx);
           if (tok.type != TOKEN_SEMICOLON) {
             conf_error(ctx, "options", "udp-receive: missing ';'");
+            free(key);
+            free_token(&tok);
+            return -1;
+          }
+          free_token(&tok);
+        } else if (strcmp(key, "program-zone-mode") == 0) {
+          /* 0.8 A2 (reloadable): guarded | free (PROGRAM_ZONE_*); a second statement replaces the first.  Read here, applied below (the user copy of free) */
+          tok = get_next_token(ctx);
+          if (tok.type != TOKEN_STRING || !tok.value) {
+            conf_error(ctx, "options", "program-zone-mode: a value is required (guarded or free)");
+            free(key);
+            free_token(&tok);
+            return -1;
+          }
+          if (strcasecmp(tok.value, "guarded") == 0) {
+            config->program_zone_mode = PROGRAM_ZONE_GUARDED;
+          } else if (strcasecmp(tok.value, "free") == 0) {
+            config->program_zone_mode = PROGRAM_ZONE_FREE;
+          } else {
+            conf_error(ctx, "options", "program-zone-mode: invalid value '%.64s' (expected guarded or free)", tok.value);
+            free(key);
+            free_token(&tok);
+            return -1;
+          }
+          free_token(&tok);
+          tok = get_next_token(ctx);
+          if (tok.type != TOKEN_SEMICOLON) {
+            conf_error(ctx, "options", "program-zone-mode: missing ';'");
             free(key);
             free_token(&tok);
             return -1;
@@ -10029,7 +10062,8 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           if (ctx) ctx->error_occurred = true;
           return -1;
         }
-        if (!zext(z)->program_user && config->user) {
+        /* 0.8 A2: only program-zone-mode free takes options { user } in the place of a missing program-user (the 0.7 behaviour); guarded needs the user written */
+        if (config->program_zone_mode == PROGRAM_ZONE_FREE && !zext(z)->program_user && config->user) {
           zone_ext_t *zx = zone_ext_mut(z);
           if (!zx) return -1;
           zx->program_user = strdup(config->user);
@@ -10701,4 +10735,85 @@ zone_config_t *zone_config_with_received_in_view(const char *domain, const char 
   }
   if (rx && b->zone_udp_bufsize == 0 && rx->zone_udp_bufsize > 0) x->zone_udp_bufsize = rx->zone_udp_bufsize;
   return c;
+}
+
+/* ======================================================================================================================================
+ * 0.8 A2: program-zone-mode guarded, the rules for the user of a plugin (see dns_config_parser.h)
+ * ====================================================================================================================================== */
+
+/* The identity a process is dropped to: the uid of `user`, and the gid it keeps afterwards, `group` when that is configured, else the primary group of the user */
+static void guard_who_fill(program_guard_who_t *w, const char *user, const char *group, program_ident_fn id, program_group_fn grp, void *arg) {
+  memset(w, 0, sizeof(*w));
+  if (!user && !group) return;
+  w->present = true;
+  uid_t u;
+  gid_t g;
+  if (user && id(user, &u, &g, arg)) {
+    w->uid_known = w->gid_known = true;
+    w->uid = u;
+    w->gid = g;
+  }
+  if (group) {
+    w->gid_known = grp && grp(group, &g, arg);
+    if (w->gid_known) w->gid = g;
+  }
+}
+
+void program_guard_live_from_cfg(const server_config_t *cfg, program_ident_fn id, program_group_fn grp, void *arg, program_guard_live_t *live) {
+  memset(live, 0, sizeof(*live));
+  guard_who_fill(&live->server, cfg->user, cfg->group, id, grp, arg);
+  if (cfg->database.enabled) guard_who_fill(&live->loader, cfg->database.loader_user, cfg->database.loader_group, id, grp, arg);
+}
+
+static bool guard_who_same_uid(const program_guard_who_t *w, uid_t uid) {
+  return w->present && w->uid_known && w->uid == uid;
+}
+
+program_guard_t program_zone_guard_check(const server_config_t *cfg, const zone_config_t *z, bool server_is_root, program_ident_fn id, void *arg,
+                                         const program_guard_live_t *live, char *detail, size_t detail_len) {
+  if (detail && detail_len) detail[0] = '\0';
+#define GUARD_FAIL(v, ...) do { if (detail && detail_len) snprintf(detail, detail_len, __VA_ARGS__); return (v); } while (0)
+  const zone_ext_t *x = zext(z);
+  if (!x->program_path) return PROGRAM_GUARD_OK;
+  if (!server_is_root)
+    GUARD_FAIL(PROGRAM_GUARD_NOT_ROOT, "program-zone-mode guarded needs karidns started as root (each plugin runs as its own user); "
+                                       "use program-zone-mode free; to run plugins as the server's user");
+  if (!x->program_user)
+    GUARD_FAIL(PROGRAM_GUARD_NO_USER, "program-user is not set: program-zone-mode guarded needs a user of its own for every plugin "
+                                      "(it does not take options { user }); set program-user, or use program-zone-mode free;");
+  uid_t uid = 0;
+  gid_t gid = 0;
+  if (!id(x->program_user, &uid, &gid, arg)) GUARD_FAIL(PROGRAM_GUARD_UNKNOWN, "program-user '%.64s' not found", x->program_user);
+  if (uid == 0 || gid == 0)
+    GUARD_FAIL(PROGRAM_GUARD_ROOT, "program-user '%.64s' is uid 0 or in group 0; refusing to run the plugin as root or in the root group", x->program_user);
+  if (live) {
+    const program_guard_who_t *sv = &live->server, *ld = &live->loader;
+    if (guard_who_same_uid(sv, uid))
+      GUARD_FAIL(PROGRAM_GUARD_SAME_UID, "program-user '%.64s' is the user karidns runs as (options { user }): a plugin that can signal the server and read what it reads "
+                                         "is what guarded refuses", x->program_user);
+    if (sv->present && sv->gid_known && sv->gid == gid)
+      GUARD_FAIL(PROGRAM_GUARD_SAME_GID, "program-user '%.64s' has the group karidns runs as (options { group }, else the primary group of options { user }): a shared group "
+                                         "gives the plugin access to the server's group-readable files", x->program_user);
+    if (guard_who_same_uid(ld, uid))
+      GUARD_FAIL(PROGRAM_GUARD_SAME_UID, "program-user '%.64s' is the database loader's user (database { loader-user })", x->program_user);
+    if (ld->present && ld->gid_known && ld->gid == gid)
+      GUARD_FAIL(PROGRAM_GUARD_SAME_GID, "program-user '%.64s' has the group of the database loader (database { loader-group }, else the primary group of loader-user): a "
+                                         "shared group gives the plugin access to the loader's group-readable files", x->program_user);
+  }
+  for (const view_config_t *v = cfg->views; v; v = v->next)
+    for (const zone_config_t *w = v->zones; w; w = w->next) {
+      if (w == z || !w->type || strcasecmp(w->type, "program") != 0) continue;
+      const zone_ext_t *wx = zext(w);
+      if (!wx->program_path || !wx->program_user) continue;
+      /* the same name is the same user, whether or not the account can be looked up here */
+      bool same = strcmp(x->program_user, wx->program_user) == 0;
+      uid_t ou;
+      gid_t og;
+      if (!same && id(wx->program_user, &ou, &og, arg)) same = ou == uid;
+      if (same)
+        GUARD_FAIL(PROGRAM_GUARD_SAME_UID, "program-user '%.64s' is also the program-user of zone '%.128s': guarded runs one user per plugin (even for the same program "
+                                          "in two views)", x->program_user, w->domain ? w->domain : "");
+    }
+#undef GUARD_FAIL
+  return PROGRAM_GUARD_OK;
 }

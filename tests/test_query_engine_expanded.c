@@ -19,6 +19,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/param.h>   /* __FreeBSD_version */
+#include <grp.h>
+#include <pwd.h>
+#include <signal.h>
 
 #include "dns_wire.h"
 #include "dns_config_parser.h"
@@ -2198,14 +2201,14 @@ static void test_program_plugins_and_forward_zone_helpers(void) {
     tzx(&zcfg)->program_args_count = 2;
 
     char fp[256];
-    compute_program_zone_fingerprint(&zcfg, fp, sizeof(fp));
+    compute_program_zone_fingerprint(&zcfg, true, fp, sizeof(fp));
     /* the fingerprint is a hash of everything that decides how the plugin is started: 16 hex digits */
     assert(strlen(fp) == 16 && strspn(fp, "0123456789abcdef") == 16);
     char fp2[256];
-    compute_program_zone_fingerprint(&zcfg, fp2, sizeof(fp2));
+    compute_program_zone_fingerprint(&zcfg, true, fp2, sizeof(fp2));
     assert(strcmp(fp, fp2) == 0);                                   // stable
     tzx(&zcfg)->program_timeout_ms = 1501;
-    compute_program_zone_fingerprint(&zcfg, fp2, sizeof(fp2));
+    compute_program_zone_fingerprint(&zcfg, true, fp2, sizeof(fp2));
     assert(strcmp(fp, fp2) != 0);                                   // a number changed
     tzx(&zcfg)->program_timeout_ms = 1500;
     {   // a change in the LAST argument of a long list is noticed (the old text form was cut at 512 octets)
@@ -2217,9 +2220,9 @@ static void test_program_plugins_and_forward_zone_helpers(void) {
         }
         tzx(&zcfg)->program_args = long_args;
         tzx(&zcfg)->program_args_count = NLONG;
-        compute_program_zone_fingerprint(&zcfg, fp, sizeof(fp));
+        compute_program_zone_fingerprint(&zcfg, true, fp, sizeof(fp));
         long_args[NLONG - 1][strlen(long_args[NLONG - 1]) - 1] = 'X';
-        compute_program_zone_fingerprint(&zcfg, fp2, sizeof(fp2));
+        compute_program_zone_fingerprint(&zcfg, true, fp2, sizeof(fp2));
         assert(strcmp(fp, fp2) != 0);
         for (int i = 0; i < NLONG; i++) free(long_args[i]);
         tzx(&zcfg)->program_args = (char **)args;
@@ -9968,6 +9971,223 @@ static void test_query_engine_program_zone_late_reply(void) {
     printf("  -> Program zone late reply passed.\n");
 }
 
+/* ---- 0.8 A2: program-max-waiting (the cap) and the replies checked in program-zone-mode guarded ---- */
+
+/* The plugin's side of the pipes for the tests below: reads "QUERY ...\n", the 2-byte length and the query, answers with a frame (after delay_us) until the stdin pipe is closed */
+typedef struct { int in_fd, out_fd, delay_us; _Atomic int answered; } pz_responder_t;
+
+static bool pz_read_full(int fd, uint8_t *b, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, b + got, n - got);
+        if (r <= 0) return false;
+        got += (size_t)r;
+    }
+    return true;
+}
+
+static void *pz_responder(void *arg) {
+    pz_responder_t *p = arg;
+    for (;;) {
+        uint8_t c, hdr[2], q[600], frame[700];
+        do { if (!pz_read_full(p->in_fd, &c, 1)) return NULL; } while (c != '\n');   /* "QUERY udp 127.0.0.1\n" */
+        if (!pz_read_full(p->in_fd, hdr, 2)) return NULL;
+        const size_t ql = ((size_t)hdr[0] << 8) | hdr[1];
+        if (ql > sizeof(q) || !pz_read_full(p->in_fd, q, ql)) return NULL;
+        if (p->delay_us) usleep((useconds_t)p->delay_us);
+        const size_t fl = pz_frame(frame, q, ql, (uint16_t)((q[0] << 8) | q[1]), 7);
+        if (write(p->out_fd, frame, fl) != (ssize_t)fl) return NULL;
+        atomic_fetch_add(&p->answered, 1);
+    }
+}
+
+typedef struct { const uint8_t *req; size_t req_len; int n; _Atomic int *capped, *answered; bool expect_answer; } pz_caller_t;
+
+static void *pz_caller(void *arg) {
+    pz_caller_t *c = arg;
+    uint8_t res[512];
+    for (int i = 0; i < c->n; i++) {
+        t_async_capped = false;
+        int r = dispatch_to_program_zone("", "plugtest.example.", c->req, c->req_len, res, sizeof(res), sizeof(res), "127.0.0.1", false);
+        if (t_async_capped) {
+            assert(r == 0);
+            atomic_fetch_add(c->capped, 1);
+        } else {
+            assert(r > 12 && (res[3] & 0x0F) == (c->expect_answer ? 0 : 2));   /* (an answer, or the SERVFAIL of a plugin that does not answer) */
+            atomic_fetch_add(c->answered, 1);
+        }
+    }
+    return NULL;
+}
+
+static void test_query_engine_program_zone_cap(void) {
+    printf("[TEST] Query Engine: program-max-waiting drops past the cap, counts it, and never leaks the count...\n");
+    int in_p[2], out_p[2];
+    assert(pipe(in_p) == 0 && pipe(out_p) == 0);
+    program_plugin_t plugin;
+    memset(&plugin, 0, sizeof(plugin));
+    strncpy(plugin.domain, "plugtest.example.", sizeof(plugin.domain) - 1);
+    plugin.pid = -1;
+    plugin.proc_fd = -1;
+    plugin.stdin_fd = in_p[1];
+    plugin.stdout_fd = out_p[0];
+    pthread_mutex_init(&plugin.lock, NULL);
+    plugin.timeout_ms = 700;
+    plugin.max_failures = 100;
+    plugin.max_waiting = 2;
+    atomic_init(&plugin.consecutive_failures, 0);
+    atomic_init(&plugin.dead, false);
+    program_plugins_set_for_test(&plugin, 1);
+    uint8_t req[64];
+    size_t req_len = 0;
+    build_dns_query(req, &req_len, 0x1234, "plugtest.example.", 1, false);
+    program_plugin_stats_t *st = plug_stats(&plugin);
+    const uint64_t cap0 = atomic_load(&st->dropped_cap), to0 = atomic_load(&st->timeouts), fail0 = atomic_load(&st->failures);
+
+    /* 1. a plugin that answers nothing: two threads hold it (one in the exchange, one at the lock), the third is dropped at once, unanswered */
+    _Atomic int capped = 0, answered = 0;
+    pz_caller_t c1 = { req, req_len, 1, &capped, &answered, false };
+    pthread_t t1, t2;
+    pthread_create(&t1, NULL, pz_caller, &c1);
+    pthread_create(&t2, NULL, pz_caller, &c1);
+    for (int i = 0; i < 5000 && atomic_load(&plugin.holders) < 2; i++) usleep(1000);   /* (a bound for a loaded host: both threads are in) */
+    assert(atomic_load(&plugin.holders) == 2);
+    uint8_t res[512];
+    t_async_capped = false;
+    int r = dispatch_to_program_zone("", "plugtest.example.", req, req_len, res, sizeof(res), sizeof(res), "127.0.0.1", false);
+    assert(r == 0 && t_async_capped);
+    assert(atomic_load(&plugin.holders) == 2);                                        /* the dropped query left no count behind */
+    assert(atomic_load(&st->dropped_cap) == cap0 + 1);
+    t_async_capped = false;
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    /* both held threads ran out of time (SERVFAIL, one failure each) and nothing is counted as held any more */
+    assert(atomic_load(&plugin.holders) == 0);
+    assert(atomic_load(&st->failures) >= fail0 + 1 && atomic_load(&st->timeouts) >= to0 + 1);
+    assert(atomic_load(&capped) == 0);
+
+    /* 2. a dead plugin is not counted at all (SERVFAIL without I/O) */
+    atomic_store(&plugin.dead, true);
+    r = dispatch_to_program_zone("", "plugtest.example.", req, req_len, res, sizeof(res), sizeof(res), "127.0.0.1", false);
+    assert(r >= 12 && (res[3] & 0x0F) == 2 && atomic_load(&plugin.holders) == 0 && atomic_load(&st->dropped_cap) == cap0 + 1);
+    atomic_store(&plugin.dead, false);
+
+    /* 3. the cap of an object that has none (0, a hand-made one) is the default 4 */
+    plugin.max_waiting = 0;
+    pz_responder_t resp = { in_p[0], out_p[1], 2000, 0 };
+    pz_drain(in_p[0]);
+    pz_drain(out_p[0]);
+    plugin.timeout_ms = 5000;
+    pthread_t rt;
+    pthread_create(&rt, NULL, pz_responder, &resp);
+    _Atomic int capped2 = 0, answered2 = 0;
+    pz_caller_t cm = { req, req_len, 150, &capped2, &answered2, true };
+    pthread_t ct[8];
+    for (int i = 0; i < 8; i++) pthread_create(&ct[i], NULL, pz_caller, &cm);
+    for (int i = 0; i < 8; i++) pthread_join(ct[i], NULL);
+    /* every query was answered or dropped, none was lost, the count is back to 0 and the cap held it (a query past the cap never reached the lock) */
+    assert(atomic_load(&capped2) + atomic_load(&answered2) == 8 * 150);
+    assert(atomic_load(&plugin.holders) == 0);
+    assert(atomic_load(&capped2) > 0 && atomic_load(&answered2) > 0);                  /* 8 threads against 4 places and a slow plugin: both happen */
+    assert(atomic_load(&st->dropped_cap) == cap0 + 1 + (uint64_t)atomic_load(&capped2));
+    assert(atomic_load(&resp.answered) >= atomic_load(&answered2));
+    close(in_p[1]);                                                                    /* the responder ends at the end of its stdin */
+    pthread_join(rt, NULL);
+
+    pthread_mutex_destroy(&plugin.lock);
+    close(in_p[0]);
+    close(out_p[0]); close(out_p[1]);
+    program_plugins_set_for_test(NULL, 0);
+    printf("  -> program-max-waiting passed.\n");
+}
+
+static void test_query_engine_program_zone_guarded_replies(void) {
+    printf("[TEST] Query Engine: program-zone-mode guarded checks every reply (free passes it on as written)...\n");
+    int in_p[2], out_p[2];
+    assert(pipe(in_p) == 0 && pipe(out_p) == 0);
+    program_plugin_t plugin;
+    memset(&plugin, 0, sizeof(plugin));
+    strncpy(plugin.domain, "plugtest.example.", sizeof(plugin.domain) - 1);
+    plugin.pid = -1;
+    plugin.proc_fd = -1;
+    plugin.stdin_fd = in_p[1];
+    plugin.stdout_fd = out_p[0];
+    pthread_mutex_init(&plugin.lock, NULL);
+    plugin.timeout_ms = 300;
+    plugin.max_failures = 100;
+    atomic_init(&plugin.consecutive_failures, 0);
+    atomic_init(&plugin.dead, false);
+    program_plugins_set_for_test(&plugin, 1);
+    uint8_t q1[64], q2[64], res[512], frames[1024];
+    size_t l1 = 0, l2 = 0;
+    build_dns_query(q1, &l1, 0x1111, "a.plugtest.example.", 1, false);
+    build_dns_query(q2, &l2, 0x2222, "b.plugtest.example.", 1, false);
+
+    /* free: a reply with another ID, and one with another question, are the answer as the plugin wrote it (anomaly testing) */
+    plugin.guarded = false;
+    size_t fl = pz_frame(frames, q1, l1, 0xBEEF, 4);
+    assert(write(out_p[1], frames, fl) == (ssize_t)fl);
+    int n = dispatch_to_program_zone("", "plugtest.example.", q1, l1, res, sizeof(res), sizeof(res), "127.0.0.1", false);
+    assert(n > 12 && res[0] == 0xBE && res[1] == 0xEF && !plugin.resync);
+    fl = pz_frame(frames, q2, l2, 0x1111, 5);                      /* the ID of q1, the question of q2 */
+    assert(write(out_p[1], frames, fl) == (ssize_t)fl);
+    n = dispatch_to_program_zone("", "plugtest.example.", q1, l1, res, sizeof(res), sizeof(res), "127.0.0.1", false);
+    assert(n > 12 && res[n - 1] == 5);
+
+    /* guarded: the same two replies are dropped as not answering the query; the frames that follow it are read (a valid one is taken), no failure is counted */
+    plugin.guarded = true;
+    fl = pz_frame(frames, q1, l1, 0xBEEF, 4);
+    fl += pz_frame(frames + fl, q2, l2, 0x1111, 5);
+    fl += pz_frame(frames + fl, q1, l1, 0x1111, 6);                 /* the right one, third */
+    assert(write(out_p[1], frames, fl) == (ssize_t)fl);
+    n = dispatch_to_program_zone("", "plugtest.example.", q1, l1, res, sizeof(res), sizeof(res), "127.0.0.1", false);
+    assert(n > 12 && res[0] == 0x11 && res[1] == 0x11 && res[n - 1] == 6);
+    assert(atomic_load(&plugin.consecutive_failures) == 0);
+
+    /* guarded: a plugin that only ever sends replies that do not answer gets SERVFAIL (a failure), and QR=0 is not a reply */
+    fl = 0;
+    for (int i = 0; i < 5; i++) fl += pz_frame(frames + fl, q1, l1, 0xBEEF, 9);
+    assert(write(out_p[1], frames, fl) == (ssize_t)fl);
+    n = dispatch_to_program_zone("", "plugtest.example.", q1, l1, res, sizeof(res), sizeof(res), "127.0.0.1", false);
+    assert(n >= 12 && (res[3] & 0x0F) == 2 && atomic_load(&plugin.consecutive_failures) == 1 && plugin.resync);
+    fl = pz_frame(frames, q1, l1, 0x1111, 8);
+    frames[2 + 2] &= 0x7F;                                          /* QR=0: a query, not a reply (written after the drain of the failed exchange) */
+    pz_drain(in_p[0]);
+    pz_late_t w = { out_p[1], in_p[0], frames, fl };
+    pthread_t wt;
+    pthread_create(&wt, NULL, pz_late_writer, &w);
+    n = dispatch_to_program_zone("", "plugtest.example.", q1, l1, res, sizeof(res), sizeof(res), "127.0.0.1", false);
+    pthread_join(wt, NULL);
+    assert(n >= 12 && (res[3] & 0x0F) == 2);
+
+    pthread_mutex_destroy(&plugin.lock);
+    close(in_p[0]); close(in_p[1]);
+    close(out_p[0]); close(out_p[1]);
+    program_plugins_set_for_test(NULL, 0);
+    printf("  -> guarded replies passed.\n");
+}
+
+static void test_plugin_cap_warning_rate(void) {
+    printf("[TEST] plug_cap_warn_due: at most one WARNING a minute per plugin, whichever thread drops...\n");
+    program_plugin_stats_t st;
+    memset(&st, 0, sizeof(st));
+    uint64_t n = 99;
+    atomic_store(&st.warn_dropped, 5);
+    assert(plug_cap_warn_due(&st, 1000, &n) && n == 5);              /* the first drop reports at once, with the drops so far */
+    atomic_store(&st.warn_dropped, 3);
+    assert(!plug_cap_warn_due(&st, 1000, &n) && n == 5);             /* the same instant, a second thread: no */
+    assert(!plug_cap_warn_due(&st, 30000, &n));
+    assert(!plug_cap_warn_due(&st, 60999, &n));                       /* 1 ms short of a minute */
+    assert(plug_cap_warn_due(&st, 61000, &n) && n == 3);              /* a minute later: due, with the drops since */
+    assert(atomic_load(&st.warn_dropped) == 0);
+    assert(!plug_cap_warn_due(&st, 61001, &n));
+    assert(!plug_cap_warn_due(&st, 5, &n));                            /* a clock that went back: not a second WARNING */
+    assert(plug_cap_warn_due(&st, 200000, &n));
+    program_plugin_stats_t st0;
+    memset(&st0, 0, sizeof(st0));
+    assert(plug_cap_warn_due(&st0, 0, &n));                            /* (time 0 counts: the stamp is time + 1, 0 means "never") */
+}
+
 static void test_query_engine_opcode_header_validations(void) {
     printf("[TEST] Query Engine: Opcode NOTIFY / UPDATE packet header validations...\n");
 
@@ -12152,10 +12372,16 @@ static void test_plugin_backend_table(void) {
     assert(pt_recv(&ma) && ma.type == PLUG_MSG_START && strcmp(ma.zone, "a.test.") == 0 && strcmp(ma.view, "v") == 0);
     assert(pt_recv(&mb) && mb.type == PLUG_MSG_START && strcmp(mb.zone, "b.test.") == 0);
     char fp[PLUG_FP_MAX];
-    compute_program_zone_fingerprint(&zb, fp, sizeof(fp));
+    compute_program_zone_fingerprint(&zb, true, fp, sizeof(fp));
     assert(strcmp(mb.fingerprint, fp) == 0);
     program_plugin_t *pa = pt_find("a.test."), *pb = pt_find("b.test.");
     assert(pa && pb && atomic_load(&pa->dead) && atomic_load(&pb->dead) && pa->seq == 0);
+    {   /* 0.8 A2: karictl plugins before the manager has answered: starting, no process, the cap and the mode of the configuration (guarded, 4) */
+        char st[2048];
+        assert(plug_format_status(st, sizeof(st), NULL, NULL) > 0);
+        assert(strstr(st, "zone=a.test. view=v mode=guarded state=starting pid=0 user=- starts=0 last_exit=- waiting=0 max_waiting=4 dropped_cap=0 timeouts=0 failures=0 breaker=closed"));
+        assert(strstr(st, "zone=b.test. view=v mode=guarded state=starting"));
+    }
 
     /* 2. UP: a live object with the descriptors; bad records are refused and their descriptors closed */
     int a_in, a_out, b_in, b_out, sent[2];
@@ -12196,11 +12422,40 @@ static void test_plugin_backend_table(void) {
     m.status = 9;
     plug_backend_apply(&m, sizeof(m), 0, NULL, 0);
     assert(atomic_load(&pb->dead));
+    {   /* 0.8 A2: it ended (status 9 = killed by signal 9): down until the manager has started it again; the first start is counted */
+        char st[2048];
+        assert(plug_format_status(st, sizeof(st), "V", "B.TEST.") > 0 && !strstr(st, "a.test."));      /* (view and zone: case does not matter) */
+        assert(strstr(st, "zone=b.test. view=v mode=guarded state=down pid=0 user=- starts=1 last_exit=signal:9 waiting=0 max_waiting=4"));
+        assert(strstr(st, "breaker=closed"));
+        atomic_store(&pb->consecutive_failures, pb->max_failures ? pb->max_failures : 5);
+        pb->max_failures = pb->max_failures ? pb->max_failures : 5;
+        assert(plug_format_status(st, sizeof(st), "v", "b.test.") > 0 && strstr(st, "breaker=open"));   /* (program-max-failures reached) */
+        atomic_store(&pb->consecutive_failures, 0);
+    }
     pt_up(mb.slot, mb.gen, 2, &x_in, &x_out, NULL);                     /* the restart: a new object */
     assert(pt_find("b.test.") != pb && pt_find("b.test.")->seq == 2);
     close(b_in); close(b_out);
     b_in = x_in; b_out = x_out;
     pb = pt_find("b.test.");
+    {   /* 0.8 A2: the counts of the zone went on through the restart (a new object, the same entry); up, with the pid of the process */
+        char st[2048];
+        assert(plug_format_status(st, sizeof(st), NULL, NULL) > 0);
+        assert(strstr(st, "zone=b.test. view=v mode=guarded state=up pid=") && strstr(st, "starts=2 last_exit=signal:9"));
+        assert(plug_format_status(st, sizeof(st), "w", NULL) == 0 && plug_format_status(st, sizeof(st), NULL, "none.test.") == 0);
+        assert(plug_format_status(st, 40, NULL, NULL) == strlen(PLUG_STATUS_TRUNC_NOTE) && strcmp(st, PLUG_STATUS_TRUNC_NOTE) == 0);   /* a buffer that holds no line: no plugin, no overrun, and a line that says plugins are missing (L-7) */
+        assert(plug_format_status(st, 20, NULL, NULL) == 0 && st[0] == '\0');       /* (not even that line fits) */
+        assert(plug_format_status(st, 0, NULL, NULL) == 0);
+        plug_stat_row_t rows[8];
+        assert(plug_stats_rows(rows, 1) == 1);                                      /* (as many as asked for) */
+        assert(plug_stats_rows(rows, 8) == 2);
+        const plug_stat_row_t *rb = strcmp(rows[0].zone, "b.test.") == 0 ? &rows[0] : &rows[1];
+        assert(strcmp(rb->zone, "b.test.") == 0 && strcmp(rb->view, "v") == 0 && rb->up && rb->guarded && rb->starts == 2 && rb->max_waiting == 4 && rb->holders == 0);
+        atomic_store(&pb->dead, true);
+        assert(plug_stats_rows(rows, 8) == 2 && !(strcmp(rows[0].zone, "b.test.") == 0 ? rows[0].up : rows[1].up));
+        atomic_store(&pb->dead, false);
+        /* the entry is the zone's: a plugin that was never up for another zone does not share it; plug_stats() of an object without one is a scratch entry */
+        assert(plug_stats(pa) != plug_stats(pb) && plug_stats(NULL) == plug_stats(&(program_plugin_t){ .stats = NULL }));
+    }
 
     /* 4. reload, nothing changed: no message, the same objects, the RELOAD line to a.test. only */
     plug_backend_reconfigure(&cfg);
@@ -12552,6 +12807,7 @@ static void test_plugin_manager(void) {
     server_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.allow_program_zones = true;
+    cfg.program_zone_mode = PROGRAM_ZONE_FREE;   /* (0.7 behaviour: /bin/cat as the user that runs the test; guarded is tested below) */
     view_config_t view;
     memset(&view, 0, sizeof(view));
     view.name = "v";
@@ -12564,14 +12820,14 @@ static void test_plugin_manager(void) {
     view.zones = &z;
     cfg.views = &view;
     char fp[PLUG_FP_MAX];
-    compute_program_zone_fingerprint(&z, fp, sizeof(fp));
+    compute_program_zone_fingerprint(&z, false, fp, sizeof(fp));
     /* the configuration file the manager reads again for a zone its copy does not have */
     char path[] = "/tmp/karidns_plugsup_XXXXXX";
     int cf = mkstemp(path);
     assert(cf >= 0);
     const char *conf = geteuid() == 0
-        ? "options { allow-program-zones yes; };\nview \"v\" { zone \"f.test.\" { type program; program \"/bin/cat\"; program-user \"nobody\"; }; };\n"
-        : "options { allow-program-zones yes; };\nview \"v\" { zone \"f.test.\" { type program; program \"/bin/cat\"; }; };\n";
+        ? "options { allow-program-zones yes; program-zone-mode free; };\nview \"v\" { zone \"f.test.\" { type program; program \"/bin/cat\"; program-user \"nobody\"; }; };\n"
+        : "options { allow-program-zones yes; program-zone-mode free; };\nview \"v\" { zone \"f.test.\" { type program; program \"/bin/cat\"; }; };\n";
     assert(write(cf, conf, strlen(conf)) == (ssize_t)strlen(conf));
     close(cf);
 
@@ -12653,7 +12909,7 @@ static void test_plugin_manager(void) {
     char ffp[PLUG_FP_MAX];
     const zone_config_t *fz = s.own_cfg && s.own_cfg->views ? s.own_cfg->views->zones : NULL;
     assert(fz && strcmp(fz->domain, "f.test.") == 0);
-    compute_program_zone_fingerprint(fz, ffp, sizeof(ffp));
+    compute_program_zone_fingerprint(fz, false, ffp, sizeof(ffp));
     plug_msg_init(&m, PLUG_MSG_START, 9, 91, 0);                          /* the slot again, with another generation */
     strcpy(m.zone, "f.test.");
     strcpy(m.view, "v");
@@ -12698,6 +12954,265 @@ static void test_plugin_manager(void) {
     printf("  -> the manager's supervisor passed.\n");
 }
 
+/* 0.8 A2: the manager in program-zone-mode guarded (the default): every START goes through program_zone_guard_check() (the same verdict as karidns' start and karicheck), and
+ * a plugin that is stopped takes what it started with it.  Not run by root: refusals only (the rest needs users); by root: refused for a shared uid, started for a user of its own */
+static void test_plugin_manager_guarded(void) {
+    printf("[TEST] Plugins 0.8 A2: the manager in program-zone-mode guarded (refusals; by root: one user per plugin, descendants killed at STOP)...\n");
+    static plug_sup_t s;
+    server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.allow_program_zones = true;                          /* (guarded: the zeroed mode) */
+    cfg.group = (char *)"wheel";                             /* (a group of options: the manager looks it up for who the server is when it was not told, plug_group_lookup()) */
+    view_config_t view;
+    memset(&view, 0, sizeof(view));
+    view.name = "v";
+    zone_config_t za, zb;
+    memset(&za, 0, sizeof(za));
+    memset(&zb, 0, sizeof(zb));
+    za.domain = "ga.test.";
+    zb.domain = "gb.test.";
+    za.type = zb.type = "program";
+    tzx(&za)->program_path = tzx(&zb)->program_path = (char *)"/bin/cat";
+    za.next = &zb;
+    view.zones = &za;
+    cfg.views = &view;
+    char fpa[PLUG_FP_MAX], fpb[PLUG_FP_MAX];
+    int saved = g_plug_ctrl_fd;
+    char err[256];
+    plug_sup_init(&s, &cfg, "");
+    assert(plug_sup_open_pair(&s, err, sizeof(err)));
+    int bk = g_plug_ctrl_fd;
+    plug_msg_t m, r;
+    int nfds;
+
+    /* 1. no program-user: refused, whoever runs the test (guarded never takes options { user } in its place) */
+    compute_program_zone_fingerprint(&za, true, fpa, sizeof(fpa));
+    plug_msg_init(&m, PLUG_MSG_START, 3, 30, 0);
+    strcpy(m.zone, "ga.test.");
+    strcpy(m.view, "v");
+    strcpy(m.fingerprint, fpa);
+    plug_sup_handle(&s, &m);
+    assert(s.s[3].state == PLUG_MS_REFUSED);
+    assert(ps_recv(bk, &r, &nfds, 1000) && r.type == PLUG_MSG_DOWN && r.slot == 3 && r.seq == 0 && (r.flags & PLUG_DOWN_REFUSED));
+    plug_sup_tick(&s);
+    assert(s.starts == 0);
+
+    if (geteuid() != 0) {
+        /* 2. not started by root: refused with a user of its own (the account is not looked up before that: no host account is borrowed) */
+        tzx(&za)->program_user = (char *)"karidns-no-such-user";
+        compute_program_zone_fingerprint(&za, true, fpa, sizeof(fpa));
+        plug_msg_init(&m, PLUG_MSG_START, 4, 40, 0);
+        strcpy(m.zone, "ga.test.");
+        strcpy(m.view, "v");
+        strcpy(m.fingerprint, fpa);
+        plug_sup_handle(&s, &m);
+        assert(s.s[4].state == PLUG_MS_REFUSED);
+        assert(ps_recv(bk, &r, &nfds, 1000) && r.type == PLUG_MSG_DOWN && r.slot == 4 && (r.flags & PLUG_DOWN_REFUSED));
+        plug_sup_tick(&s);
+        assert(s.starts == 0);
+        tzx(&za)->program_user = NULL;
+
+        /* 3. a sweep that cannot be made (the manager is not root: nothing can become the plugin's user) owes the uid: a plugin of that user is not started until a
+         * sweep has succeeded (slots are made by hand: a guarded plugin cannot be started here) */
+        plug_mslot_t *o = &s.s[6];
+        o->gen = 60;
+        o->state = PLUG_MS_RUN;
+        o->pid = 0;
+        o->pd = -1;
+        o->guarded = true;
+        o->uid = 31337;
+        o->gid = 31337;
+        snprintf(o->zone, sizeof(o->zone), "old.test.");
+        plug_msg_init(&m, PLUG_MSG_STOP, 6, 60, 0);
+        plug_sup_handle(&s, &m);
+        assert(s.s[6].state == PLUG_MS_FREE && s.nowed == 1 && s.owed_uid[0] == 31337);
+        plug_mslot_t *n = &s.s[7];
+        n->gen = 70;
+        n->state = PLUG_MS_WAIT;
+        n->start_at_ms = 0;
+        n->backoff_s = 1;
+        n->guarded = true;
+        n->uid = 31337;
+        n->gid = 31337;
+        n->path = strdup("/bin/cat");
+        n->argv = calloc(2, sizeof(char *));
+        n->argv[0] = n->path;
+        snprintf(n->zone, sizeof(n->zone), "new.test.");
+        plug_sup_tick(&s);
+        assert(s.starts == 0 && s.s[7].state == PLUG_MS_WAIT && s.s[7].seq == 0 && s.s[7].backoff_s == 2);   /* not started: it waits (the backoff doubled) */
+        assert(s.s[7].start_at_ms > 0 && s.nowed == 1);
+        n->uid = 31338;                                                  /* another user: not held back by it */
+        n->start_at_ms = 0;
+        plug_sup_tick(&s);
+        assert(s.starts == 1 && s.s[7].state == PLUG_MS_RUN && s.nowed == 1);
+        plug_msg_init(&m, PLUG_MSG_STOP, 7, 70, 0);
+        plug_sup_handle(&s, &m);                                         /* (stopped: its own sweep cannot be made either) */
+        assert(s.nowed == 2 && s.owed_uid[1] == 31338);
+        for (int i = 0; i < 100 && s.nstopping; i++) {
+            usleep(20000);
+            plug_sup_tick(&s);
+        }
+        assert(s.nstopping == 0);
+    } else {
+        /* users made for this test (pw useradd, removed again): the sweep at STOP kills every process of the plugin's user, so an account a service of this host uses is
+         * never borrowed, and the manager refuses (H-2) a user that anything else runs a process as */
+        char nm[3][48];
+        uid_t uu[3];
+        gid_t ug[3];
+        bool made = true;
+        for (int i = 0; i < 3; i++) {
+            char cmd[300];
+            snprintf(nm[i], sizeof(nm[i]), "kdt%d_%c", (int)getpid(), 'a' + i);
+            snprintf(cmd, sizeof(cmd), "pw useradd -n %s -s /usr/sbin/nologin -d /nonexistent -c 'karidns unit test' >/dev/null 2>&1", nm[i]);
+            struct passwd *pw = system(cmd) == 0 ? getpwnam(nm[i]) : NULL;
+            if (!pw || pw->pw_uid == 0 || pw->pw_gid == 0) {
+                made = false;
+                break;
+            }
+            uu[i] = pw->pw_uid;
+            ug[i] = pw->pw_gid;
+        }
+        if (!made) {
+            printf("  (SKIP the root part: pw useradd made no users)\n");
+        } else {
+            /* 2. two plugins, one user: the first is started, the second refused (the uid is the plugin's own) */
+            tzx(&za)->program_user = nm[0];
+            tzx(&zb)->program_user = nm[0];
+            compute_program_zone_fingerprint(&za, true, fpa, sizeof(fpa));
+            compute_program_zone_fingerprint(&zb, true, fpb, sizeof(fpb));
+            plug_msg_init(&m, PLUG_MSG_START, 4, 40, 0);
+            strcpy(m.zone, "ga.test.");
+            strcpy(m.view, "v");
+            strcpy(m.fingerprint, fpa);
+            plug_sup_handle(&s, &m);
+            assert(s.s[4].state == PLUG_MS_REFUSED);                 /* (shared with gb.test.) */
+            assert(ps_recv(bk, &r, &nfds, 1000) && r.type == PLUG_MSG_DOWN && (r.flags & PLUG_DOWN_REFUSED));
+            tzx(&zb)->program_user = NULL;                           /* gb.test. is not a user of that uid any more */
+            compute_program_zone_fingerprint(&za, true, fpa, sizeof(fpa));
+            plug_msg_init(&m, PLUG_MSG_START, 5, 50, 0);
+            strcpy(m.zone, "ga.test.");
+            strcpy(m.view, "v");
+            strcpy(m.fingerprint, fpa);
+            plug_sup_handle(&s, &m);
+            assert(s.s[5].state == PLUG_MS_WAIT && s.s[5].guarded && s.s[5].uid == uu[0]);
+            plug_sup_tick(&s);
+            assert(s.s[5].state == PLUG_MS_RUN && ps_recv(bk, &r, &nfds, 1000) && r.type == PLUG_MSG_UP);
+            const pid_t pid = s.s[5].pid;
+            /* a second START of the same zone for the user the plugin runs as (a replacement: the reload of a changed zone) is not refused for that user's process, the
+             * plugin's own: H-2 looks for a process the manager does not know */
+            plug_msg_init(&m, PLUG_MSG_START, 8, 80, 0);
+            strcpy(m.zone, "ga.test.");
+            strcpy(m.view, "v");
+            strcpy(m.fingerprint, fpa);
+            plug_sup_handle(&s, &m);
+            assert(s.s[8].state == PLUG_MS_WAIT);
+            plug_msg_init(&m, PLUG_MSG_STOP, 8, 80, 0);
+            plug_sup_handle(&s, &m);
+            /* STOP: the process and its group are gone (the process group is its own: setsid() in the child) */
+            plug_msg_init(&m, PLUG_MSG_STOP, 5, 50, 0);
+            plug_sup_handle(&s, &m);
+            for (int i = 0; i < 100 && s.nstopping; i++) {
+                usleep(20000);
+                plug_sup_tick(&s);
+            }
+            assert(s.nstopping == 0 && kill(pid, 0) != 0);
+            assert(s.nowed == 0);
+
+            /* H-2: a process of the user that the manager did not start (a login, a daemon) refuses the START, and the refusal names no plugin of ours: a sweep would kill it */
+            pid_t other = fork();
+            assert(other >= 0);
+            if (other == 0) {
+                if (setgroups(0, NULL) != 0 || setgid(ug[1]) != 0 || setuid(uu[1]) != 0) _exit(1);
+                for (;;) pause();
+            }
+            tzx(&zb)->program_user = nm[1];
+            compute_program_zone_fingerprint(&zb, true, fpb, sizeof(fpb));
+            bool seen = false;
+            for (int i = 0; i < 100 && !seen; i++) {                 /* (the child has made itself that user: wait for it) */
+                char cmd[100];
+                snprintf(cmd, sizeof(cmd), "ps -U %u -o pid= | grep -q %d", (unsigned)uu[1], (int)other);
+                seen = system(cmd) == 0;
+                if (!seen) usleep(20000);
+            }
+            assert(seen);
+            plug_msg_init(&m, PLUG_MSG_START, 9, 90, 0);
+            strcpy(m.zone, "gb.test.");
+            strcpy(m.view, "v");
+            strcpy(m.fingerprint, fpb);
+            plug_sup_handle(&s, &m);
+            assert(s.s[9].state == PLUG_MS_REFUSED);
+            assert(ps_recv(bk, &r, &nfds, 1000) && r.type == PLUG_MSG_DOWN && r.slot == 9 && (r.flags & PLUG_DOWN_REFUSED));
+            assert(kill(other, 0) == 0);                             /* (and nothing killed it) */
+            kill(other, SIGKILL);
+            (void)waitpid(other, NULL, 0);
+            plug_msg_init(&m, PLUG_MSG_START, 9, 91, 0);             /* the process is gone: the same START is accepted */
+            strcpy(m.zone, "gb.test.");
+            strcpy(m.view, "v");
+            strcpy(m.fingerprint, fpb);
+            plug_sup_handle(&s, &m);
+            assert(s.s[9].state == PLUG_MS_WAIT && s.s[9].uid == uu[1]);
+            plug_msg_init(&m, PLUG_MSG_STOP, 9, 91, 0);
+            plug_sup_handle(&s, &m);
+            tzx(&zb)->program_user = NULL;
+
+            /* M-1: who the server and the loader are is what they were STARTED with (plug_sup_set_identities()), not what this reading of the configuration says (options { user }
+             * and group are restart-only: a reload that edited them must not move the check).  The configuration says options { user } is somebody else */
+            cfg.user = (char *)"edited-after-start";
+            plug_sup_set_identities(&s, true, uu[0], ug[2], false, (uid_t)-1, (gid_t)-1);
+            tzx(&za)->program_user = nm[0];
+            compute_program_zone_fingerprint(&za, true, fpa, sizeof(fpa));
+            plug_msg_init(&m, PLUG_MSG_START, 10, 100, 0);
+            strcpy(m.zone, "ga.test.");
+            strcpy(m.view, "v");
+            strcpy(m.fingerprint, fpa);
+            plug_sup_handle(&s, &m);
+            assert(s.s[10].state == PLUG_MS_REFUSED);                /* the uid the server runs as */
+            assert(ps_recv(bk, &r, &nfds, 1000) && r.type == PLUG_MSG_DOWN && r.slot == 10 && (r.flags & PLUG_DOWN_REFUSED));
+            tzx(&zb)->program_user = nm[2];                          /* the group the server runs as (its effective group, not the primary group of anyone's user) */
+            compute_program_zone_fingerprint(&zb, true, fpb, sizeof(fpb));
+            plug_msg_init(&m, PLUG_MSG_START, 11, 110, 0);
+            strcpy(m.zone, "gb.test.");
+            strcpy(m.view, "v");
+            strcpy(m.fingerprint, fpb);
+            plug_sup_handle(&s, &m);
+            assert(s.s[11].state == PLUG_MS_REFUSED);
+            assert(ps_recv(bk, &r, &nfds, 1000) && r.type == PLUG_MSG_DOWN && r.slot == 11 && (r.flags & PLUG_DOWN_REFUSED));
+            plug_sup_set_identities(&s, true, 31337, 31337, true, uu[1], ug[1]);   /* a loader that runs as nm[1]: the user of the zone */
+            tzx(&zb)->program_user = nm[1];
+            compute_program_zone_fingerprint(&zb, true, fpb, sizeof(fpb));
+            plug_msg_init(&m, PLUG_MSG_START, 12, 120, 0);
+            strcpy(m.zone, "gb.test.");
+            strcpy(m.view, "v");
+            strcpy(m.fingerprint, fpb);
+            plug_sup_handle(&s, &m);
+            assert(s.s[12].state == PLUG_MS_REFUSED);
+            assert(ps_recv(bk, &r, &nfds, 1000) && r.type == PLUG_MSG_DOWN && r.slot == 12 && (r.flags & PLUG_DOWN_REFUSED));
+            plug_sup_set_identities(&s, true, 31337, 31337, false, (uid_t)-1, (gid_t)-1);   /* nobody of those: accepted */
+            plug_msg_init(&m, PLUG_MSG_START, 12, 121, 0);
+            strcpy(m.zone, "gb.test.");
+            strcpy(m.view, "v");
+            strcpy(m.fingerprint, fpb);
+            plug_sup_handle(&s, &m);
+            assert(s.s[12].state == PLUG_MS_WAIT);
+            plug_msg_init(&m, PLUG_MSG_STOP, 12, 121, 0);
+            plug_sup_handle(&s, &m);
+            cfg.user = NULL;
+            tzx(&za)->program_user = NULL;
+            tzx(&zb)->program_user = NULL;
+            for (int i = 0; i < 3; i++) {
+                char cmd[200];
+                snprintf(cmd, sizeof(cmd), "pw userdel -n %s >/dev/null 2>&1; pw groupdel -n %s >/dev/null 2>&1", nm[i], nm[i]);
+                (void)!system(cmd);
+            }
+        }
+    }
+    plug_sup_stop_all(&s);
+    plug_sup_close_manager_end(&s);
+    close(bk);
+    g_plug_ctrl_fd = saved;
+    printf("  -> the manager in guarded mode passed.\n");
+}
+
 int main(void) {
     printf("=== Starting Expanded Query Engine Unit Tests ===\n");
     test_chaos_builtin_zones();
@@ -12707,8 +13222,12 @@ int main(void) {
     test_query_engine_program_zone_plugin_pipe_timeout_and_dead_mark();
     test_query_engine_program_zone_reply_bounded_by_buffer();
     test_query_engine_program_zone_late_reply();
+    test_query_engine_program_zone_cap();
+    test_query_engine_program_zone_guarded_replies();
+    test_plugin_cap_warning_rate();
     test_plugin_backend_table();
     test_plugin_manager();
+    test_plugin_manager_guarded();
     test_plugin_reload_line_write();
     test_query_engine_opcode_header_validations();
     test_all_rr_types_and_resolution();

@@ -10,6 +10,8 @@ A pull request that changes behaviour adds its line here (docs/RELEASING.md).
 
 Differences from 0.7.1.
 
+- Program zones (`type program`) are no longer test-only: `program-zone-mode guarded;` (the default) runs each plugin hardened as a dedicated `program-user` and kills every process of that user when it stops (0.7.x: `options { user }`; `program-zone-mode free;` keeps that); a non-root start is refused.
+- `program-max-waiting <n>;` (default 4, also in `free` mode) drops the queries past that many waiting for one plugin, counted in `ipc.worker.async.dropped_cap`; `karictl plugins` and `karidns_plugin_*` in `karictl stats` show each plugin.
 - `dag` SIG(0) now signs with `ECDSAP384SHA384` (algorithm 14, RFC 6605 §4) and checks the exact EC curve NID for algorithms 13 and 14 (0.7.x: algorithm 14 failed with key tag 0); `karicheck` and `karidns-signer` follow RFC 9904 / RFC 9905 and the IANA DNS Security Algorithm Numbers registry (algorithm 19 `MTLMLDSA44` is known, algorithms 5 and 7 are `MUST NOT`).
 - FreeBSD 15 `aarch64` packages (`karidns`, `-sqlite3`, `-postgresql`, `-db`, `-signer`, `-webadmin`) can be built on an arm64 host with the same scripts and attached to a release by hand; the package scripts name the ABI `aarch64`, not `arm64` (docs/RELEASING.md, docs/distribution.md).
 - `dag` reads the `+` options as `dig` 9.20 does: abbreviations and aliases (`+shor`, `+ti=5`, `+co`, `+do`), `+NOshort`, and a value on an option without one (`+short=1`).

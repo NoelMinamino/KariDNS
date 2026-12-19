@@ -2194,7 +2194,7 @@ void *control_thread_func(void *arg) {
                 static const char multi[] = "ERROR zone exists in multiple views; specify view (e.g. 'zonestatus <zone> <view>')\n";
                 (void)ctl_send_all(cfd, multi, sizeof(multi) - 1);
               } else if (lr.entry) {
-                char smsg[1024];
+                char smsg[2560];
                 char rx_note[160];
                 /* B8t-2: a secondary says that settings received from its primary are in force (and which part is not) */
                 bool rx_on = zone_rx_settings_status(lr.entry, rx_note, sizeof(rx_note));
@@ -2211,6 +2211,17 @@ void *control_thread_func(void *arg) {
                   rcu_aux_read_lock();
                   slen += (int)xfr_store_zonestatus(lr.entry, active_cfg, smsg + slen, sizeof(smsg) - (size_t)slen);
                   rcu_aux_read_unlock();
+                }
+                /* 0.8 A2: a program zone adds its plugin (the line of `karictl plugins`) */
+                if (lr.zcfg && lr.zcfg->type && strcasecmp(lr.zcfg->type, "program") == 0 && lr.view_name && slen > 0 && (size_t)slen < sizeof(smsg) - 1) {
+                  char pl[PLUG_STATUS_LINE_MAX + 24];   /* (one zone in one view: one line) */
+                  const size_t pn = plug_format_status(pl, sizeof(pl), lr.view_name, lr.zcfg->domain);
+                  if (pn > 0) slen += snprintf(smsg + slen, sizeof(smsg) - (size_t)slen, "plugin: %s", pl);   /* (the line ends in a newline) */
+                  if (slen >= (int)sizeof(smsg)) {   /* cut: the reply says so */
+                    static const char cut[] = " [truncated]\n";
+                    slen = (int)sizeof(smsg) - 1;
+                    memcpy(smsg + slen - (sizeof(cut) - 1), cut, sizeof(cut) - 1);
+                  }
                 }
                 (void)ctl_send_all(cfd, smsg, slen);
               } else {
@@ -2562,6 +2573,18 @@ void *control_thread_func(void *arg) {
               store_status_set_memory_fn(ctrl_store_memory);
               size_t stlen = store_status_control(arg, view_arg, stbuf, sizeof(stbuf));
               (void)ctl_send_all(cfd, stbuf, stlen);
+            } else if (strcmp(cmd, "plugins") == 0) {
+              /* 0.8 A2: one line per program zone (plug_format_status()), `plugins [zone [view]]`; a read command */
+              static char plbuf[PLUG_STATUS_MAX];   /* (the control thread is one: no two commands use it at once) */
+              char canon_buf[256];
+              const char *canon_arg = (arg && strlen(arg) > 0) ? find_configured_domain(arg, canon_buf, sizeof(canon_buf)) : NULL;
+              size_t pllen = plug_format_status(plbuf, sizeof(plbuf), view_arg, canon_arg);
+              if (pllen == 0) {
+                static const char none[] = "(no program zone has a plugin)\n";
+                (void)ctl_send_all(cfd, none, sizeof(none) - 1);
+              } else {
+                (void)ctl_send_all(cfd, plbuf, pllen);
+              }
             } else if (strcmp(cmd, "ipcstats") == 0) {
               /* 0.7: the queries and replies lost between the routers and the workers (ipcd_t), as "ipc.<name>=<n>" lines (a read command) */
               char ipbuf[65536];        /* (udp-receive backend: eight ipcworker lines per worker, up to 128: about 47 KB) */

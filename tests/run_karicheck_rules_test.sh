@@ -137,7 +137,7 @@ check "Rule 4: SSHFP fp_type 99 is a warning" 0 "${TMP_DIR}/r4" \
 cat > "${TMP_DIR}/prog_relative.conf" <<EOF
 options {
     user "nobody";
-    allow-program-zones yes;
+    allow-program-zones yes; program-zone-mode free;
 };
 zone "prog1.example" {
     type program;
@@ -150,7 +150,7 @@ check "Rule 5: relative program path is an error" 1 "${TMP_DIR}/r5a" \
 cat > "${TMP_DIR}/prog_user.conf" <<EOF
 options {
     user "nobody";
-    allow-program-zones yes;
+    allow-program-zones yes; program-zone-mode free;
 };
 zone "prog2.example" {
     type program;

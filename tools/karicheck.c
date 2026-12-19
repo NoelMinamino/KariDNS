@@ -355,6 +355,59 @@ static void karicheck_report_out_of_zone(const dns_record_t *rec, void *ud) {
 }
 
 /* parse_context_t.zone_exists: name が view (ud) のゾーンの頂点か */
+/* program_zone_guard_check()'s lookup of a user (the account database of the host karicheck runs on) */
+#define KC_ID_LOOKUP_BUF_MAX (1024 * 1024)
+static bool kc_ident_lookup(const char *user, uid_t *uid, gid_t *gid, void *arg) {
+    (void)arg;
+    struct passwd pw, *res = NULL;
+    char stackbuf[4096];
+    char *buf = stackbuf;
+    size_t len = sizeof(stackbuf);
+    int rc;
+    /* the same growing buffer as lookup_user_ids() (a long group list does not fit 4096 bytes: ERANGE is not "no such user") */
+    while ((rc = getpwnam_r(user, &pw, buf, len, &res)) == ERANGE && len < KC_ID_LOOKUP_BUF_MAX) {
+        if (buf != stackbuf) free(buf);
+        len *= 2;
+        buf = malloc(len);
+        if (!buf) return false;
+    }
+    bool ok = rc == 0 && res;
+    if (ok) {
+        *uid = pw.pw_uid;
+        *gid = pw.pw_gid;
+    }
+    if (buf != stackbuf) free(buf);
+    return ok;
+}
+
+static bool kc_group_lookup(const char *group, gid_t *gid, void *arg) {
+    (void)arg;
+    struct group gr, *res = NULL;
+    char stackbuf[4096];
+    char *buf = stackbuf;
+    size_t len = sizeof(stackbuf);
+    int rc;
+    while ((rc = getgrnam_r(group, &gr, buf, len, &res)) == ERANGE && len < KC_ID_LOOKUP_BUF_MAX) {
+        if (buf != stackbuf) free(buf);
+        len *= 2;
+        buf = malloc(len);
+        if (!buf) return false;
+    }
+    bool ok = rc == 0 && res;
+    if (ok) *gid = gr.gr_gid;
+    if (buf != stackbuf) free(buf);
+    return ok;
+}
+
+/* The accounts every host has for its own daemons: a program-user that is one of them is shared with whatever else runs as it, and program-zone-mode guarded kills every
+ * process of the program-user when the plugin stops (0.8 A2) */
+static bool kc_shared_account(const char *user) {
+    static const char *const names[] = { "nobody", "www", "www-data", "daemon", "operator", "bin", "sys", "man", "news", "uucp", "games", "mail", "smmsp", "mailnull", "proxy", NULL };
+    for (int i = 0; names[i]; i++)
+        if (strcmp(user, names[i]) == 0) return true;
+    return false;
+}
+
 static bool kc_view_has_zone(const void *ud, const char *name) {
     return view_find_zone_config((const view_config_t *)ud, name) != NULL || view_find_in_view((const view_config_t *)ud, name) != NULL;
 }
@@ -1311,7 +1364,9 @@ KARIDNS_TOOL_FN int check_config(const char *config_path, server_config_t *cfg) 
         if (z->type && strcasecmp(z->type, "program") == 0) {
             program_zone_count++;
             if (zx->program_path) {
-                if (cfg->user && !zx->program_user) {
+                const bool guarded = cfg->program_zone_mode == PROGRAM_ZONE_GUARDED;
+                /* 0.8 A2: only program-zone-mode free takes options { user } for a missing program-user (the parser does it too) */
+                if (!guarded && cfg->user && !zx->program_user) {
                     zone_ext_mut(z)->program_user = strdup(cfg->user);
                     zx = zext(z);
                 }
@@ -1337,7 +1392,41 @@ KARIDNS_TOOL_FN int check_config(const char *config_path, server_config_t *cfg) 
                         return 1;
                     }
                 }
-                if (zx->program_user && cfg->user &&
+                if (guarded && cfg->allow_program_zones) {
+                    /* 0.8 A2: the rules of program-zone-mode guarded, the verdict karidns gives at start and the manager gives at every START of a plugin
+                     * (program_zone_guard_check()).  karicheck cannot know how karidns will be started: that is the note below, not a verdict here */
+                    char why[512];
+                    program_guard_live_t live;
+                    program_guard_live_from_cfg(cfg, kc_ident_lookup, kc_group_lookup, NULL, &live);
+                    if (zx->program_user && kc_shared_account(zx->program_user))
+                        dns_diag(DIAG_WARNING, DC_CONF_ZONE_PROGRAM_USER_SHARED, NULL, 0, "Zone '%s': program-user '%s' is a system account that other programs run as: program-zone-mode guarded "
+                                 "kills every process of that user on the host when the plugin stops, and karidns refuses to start the plugin while anything else runs as it. "
+                                 "Create a dedicated user for the plugin (pw useradd)\n", z->domain, zx->program_user);
+                    switch (program_zone_guard_check(cfg, z, true, kc_ident_lookup, NULL, &live, why, sizeof(why))) {
+                    case PROGRAM_GUARD_NO_USER:
+                        dns_diag(DIAG_ERROR, DC_CONF_ZONE_PROGRAM_USER_UNSET, NULL, 0, "Zone '%s': %s; karidns refuses to start\n", z->domain, why);
+                        free(buf);
+                        return 1;
+                    case PROGRAM_GUARD_UNKNOWN:
+                        dns_diag(DIAG_WARNING, DC_CONF_ZONE_PROGRAM_USER_UNKNOWN, NULL, 0, "Zone '%s': %s on this host: its uid and group cannot be checked here, karidns refuses to start if it is not there\n", z->domain, why);
+                        break;
+                    case PROGRAM_GUARD_ROOT:
+                        dns_diag(DIAG_ERROR, DC_CONF_ZONE_PROGRAM_USER_ROOT, NULL, 0, "Zone '%s': %s; karidns refuses to start\n", z->domain, why);
+                        free(buf);
+                        return 1;
+                    case PROGRAM_GUARD_SAME_UID:
+                        dns_diag(DIAG_ERROR, DC_CONF_ZONE_PROGRAM_USER_SAME, NULL, 0, "Zone '%s': %s; karidns refuses to start\n", z->domain, why);
+                        free(buf);
+                        return 1;
+                    case PROGRAM_GUARD_SAME_GID:
+                        dns_diag(DIAG_ERROR, DC_CONF_ZONE_PROGRAM_USER_GID, NULL, 0, "Zone '%s': %s; karidns refuses to start\n", z->domain, why);
+                        free(buf);
+                        return 1;
+                    default:   /* (PROGRAM_GUARD_OK; PROGRAM_GUARD_NOT_ROOT is not asked for: karicheck passes server_is_root) */
+                        break;
+                    }
+                }
+                if (!guarded && zx->program_user && cfg->user &&
                     strcasecmp(zx->program_user, cfg->user) != 0) {
                     dns_diag(DIAG_WARNING, DC_CONF_ZONE_PROGRAM_USER_DIFFERS, NULL, 0,
                         "Zone '%s': program-user '%s' differs from options.user '%s'. "
@@ -1389,6 +1478,9 @@ KARIDNS_TOOL_FN int check_config(const char *config_path, server_config_t *cfg) 
     }
 
     dns_diag_set_zone(NULL, NULL);
+    if (program_zone_count > 0 && cfg->allow_program_zones && cfg->program_zone_mode == PROGRAM_ZONE_GUARDED && geteuid() != 0)
+        dns_diag(DIAG_INFO|DIAG_STDERR, DC_CONF_PROGRAM_ZONES_NOT_ROOT, NULL, 0, "program-zone-mode guarded needs karidns started as root (each plugin runs as its own user, and uids and groups were checked as seen by user %u); "
+                        "use program-zone-mode free; to run plugins as the server's user\n", (unsigned)geteuid());
     if (program_zone_count > 0 && !cfg->allow_program_zones) {
         dns_diag(DIAG_ERROR, DC_CONF_PROGRAM_ZONES_DISABLED, NULL, 0, "Config contains %d type 'program' zone(s), but 'allow-program-zones' is not enabled in options{}\n",
                 program_zone_count);

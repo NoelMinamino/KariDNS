@@ -190,7 +190,7 @@ PROG_USER=""
 [ "$(id -u)" = "0" ] && PROG_USER="program-user \"nobody\";"
 cp "$ROOT_DIR/tests/plugins/dnstestscript.pl" "$T/plugin.pl" && chmod 755 "$T/plugin.pl"   # (executable, and readable by the program-user)
 cat > "$T/c.conf" <<EOF
-options { port $P3; bind-address { 127.0.0.1; }; pid-file "none"; $USER_OPT allow-program-zones yes; };
+options { port $P3; bind-address { 127.0.0.1; }; pid-file "none"; $USER_OPT allow-program-zones yes; program-zone-mode free; };
 control-channel { socket "$T/c.sock"; algorithm hmac-sha256; secret "$SECRET"; };
 zone "p.test" { type program; program "$T/plugin.pl"; program-args { "192.0.2.7"; }; $PROG_USER program-timeout 3000; };
 EOF

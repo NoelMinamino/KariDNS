@@ -56,7 +56,7 @@ PROGRAM_OPT=""
 HAVE_PERL=0
 if command -v perl >/dev/null 2>&1; then
     HAVE_PERL=1
-    PROGRAM_OPT="allow-program-zones yes;"
+    PROGRAM_OPT="allow-program-zones yes; program-zone-mode free;"
     PROGRAM_ZONES_INTERNAL="zone \"prog.test\" { type program; program \"$PLUGIN_SCRIPT\"; program-args { \"192.0.2.77\"; }; $PROG_USER_OPT };"
     PROGRAM_ZONES_EXTERNAL="zone \"prog.test\" { type program; program \"$PLUGIN_SCRIPT\"; program-args { \"198.51.100.77\"; }; $PROG_USER_OPT };"
 fi

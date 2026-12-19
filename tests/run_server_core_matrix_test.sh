@@ -210,7 +210,7 @@ options {
     pid-file "$TMP/a/a.pid";
     tcp-idle-timeout 2ms;
     tcp-connection-reuse yes;
-    allow-program-zones yes;
+    allow-program-zones yes; program-zone-mode free;
     query-log-buffer-size 1024;
     query-log-max-qps 100000;
 };

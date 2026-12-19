@@ -1211,6 +1211,12 @@ typedef struct program_plugin {
   _Atomic bool dead;        /* (changes) no process (seq 0), program-max-failures reached, or the manager said DOWN: SERVFAIL without
                              * I/O until the manager has started it again (that is a new object) */
   bool resync;             /* (changes, under lock) a query failed: drop what the pipe holds before the next one */
+  /* 0.8 A2 */
+  char user[48];           /* program-user as written (karictl plugins), "" = none; cut to fit */
+  struct program_plugin_stats *stats; /* the entry of this zone in the static array of dns_plugin_sup.c (plug_stats()); NULL: a hand-made object of a test */
+  bool guarded;            /* options { program-zone-mode guarded } when this object was made: every reply is checked against its query (strict), whatever came before */
+  uint32_t max_waiting;    /* program-max-waiting: the queries that may hold or wait for the plugin at once (0 = KARIDNS_PROGRAM_MAX_WAITING_DEFAULT, a hand-made object of a test) */
+  _Atomic uint32_t holders; /* (changes) the pool threads that hold or wait for this plugin now; past max_waiting a query is dropped (dispatch_to_program_zone()) */
   char config_fingerprint[PLUG_FP_MAX]; /* compute_program_zone_fingerprint(): what a reload compares */
 } program_plugin_t;
 
@@ -1222,6 +1228,19 @@ typedef struct program_plugin_table {
 } program_plugin_table_t;
 
 extern _Atomic(program_plugin_table_t *) g_program_plugin_table;
+
+/* 0.8 A2: what the Backend counts for the plugin of one zone (karictl plugins, stats).  A static array of KARIDNS_PROGRAM_ZONES_MAX entries, one per (view, zone) (dns_plugin_sup.c),
+ * so the counts go on through a restart of the plugin and through its replacement by a changed or reloaded one (new objects of the same zone take the same entry); an entry of
+ * a zone that is gone is taken for the next new one and starts at zero.  Relaxed atomics, no lock; plug_stats(p) is the entry of an object. */
+typedef struct program_plugin_stats {
+  _Atomic uint64_t dropped_cap;   /* queries dropped because program-max-waiting were holding or waiting for the plugin */
+  _Atomic uint64_t timeouts;      /* exchanges that ran out of their time (a part of failures) */
+  _Atomic uint64_t failures;      /* exchanges that failed (the plugin did not answer, or not as it must): what program-max-failures counts in a row */
+  _Atomic uint64_t starts;        /* processes of this slot that came up (UP records): restarts = starts - 1 */
+  _Atomic int64_t last_status;    /* the wait status of the last process of the slot that ended; -1 = none yet */
+  _Atomic int64_t warn_ms;        /* dns_mono_ms() + 1 of the last cap WARNING; 0 = none (plug_note_cap_drop()) */
+  _Atomic uint64_t warn_dropped;  /* drops since that WARNING */
+} program_plugin_stats_t;
 
 #define RESP_LOG_RING_SIZE 8192
 
@@ -2119,6 +2138,7 @@ void apply_zone_tcp_opts(int fd, tcp_stream_ctx_t *c, const zone_config_t *zcfg)
 
 #define ASYNC_IO_POOL_SIZE 16
 #define ASYNC_IO_QUEUE_CAPACITY 4096
+_Static_assert(KARIDNS_PROGRAM_MAX_WAITING_MAX <= ASYNC_IO_POOL_SIZE, "program-max-waiting must not exceed the asynchronous threads");
 
 typedef struct {
   bool is_tcp;
@@ -2151,7 +2171,7 @@ typedef struct {
   int16_t tcp_w;                /* TCP: the worker that sends what the client does not take at once (tcp_rest_give()) */
 } async_io_task_t;
 /* 0.7 (#402): why a program / forward query is not run (dns_server_core.c async_io_admit()) */
-enum { ASYNC_ADMIT_OK = 0, ASYNC_ADMIT_LATE, ASYNC_ADMIT_BEHIND, ASYNC_ADMIT_FULL };
+enum { ASYNC_ADMIT_OK = 0, ASYNC_ADMIT_LATE, ASYNC_ADMIT_BEHIND, ASYNC_ADMIT_FULL, ASYNC_ADMIT_CAP };
 #define ASYNC_MIN_CALL_MS 100   /* the least of its budget a program / forward query must have left to be run (why 100: dns_server_core.c) */
 
 typedef struct {
@@ -2215,6 +2235,7 @@ typedef enum {
   IPCD_WADMIT_STALE,    /* worker (0.7, reply admission): queries read and not answered because they waited QUERY_ADMIT_MS (500) or more in the socket while it was not read (admit_stale_drop()) */
   IPCD_WASYNC_LATE,     /* worker (0.7 #402): program / forward zone queries dropped unanswered because their zone's budget (program-timeout / forward-timeout, from when the worker read them) could not be kept: the queue of the asynchronous threads predicted too long a wait, or less than ASYNC_MIN_CALL_MS was left when a thread took the query (async_io_admit()) */
   IPCD_WASYNC_BEHIND,   /* worker (0.7 #402): program / forward zone queries dropped unanswered because the async replies already waiting in the queue to the router were REPLY_ADMIT_MS (200) old (async_io_admit()): more would hold the normal zones' answers behind them */
+  IPCD_WASYNC_CAP,      /* worker (0.8 A2): program zone queries dropped unanswered because program-max-waiting queries were already holding or waiting for that plugin (dispatch_to_program_zone()); the plugin answers one at a time.  Per plugin: karictl plugins */
   IPCD_COUNT
 } ipcd_t;
 typedef struct {
