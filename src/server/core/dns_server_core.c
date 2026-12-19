@@ -4069,11 +4069,16 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
 
             /* E2: the view and the zone are looked up here once; process_dns_query_cap_routed() takes them instead of looking
              * them up again. */
+            query_pre_t pre;                      /* C1-c: the question section check and the folded name, made once here (the engine takes them through route.pre) */
+            query_pre_fill(&pre, req_buf, (size_t)payload_received, qname);
+            const bool no_tsig = query_no_tsig(req_buf, (size_t)payload_received, &pre.qs);   /* C1-d: no TSIG RR is possible (RFC 8945 §5.1): nothing below parses for one */
             query_route_t route;
             tsig_request_t route_tsig;   /* written only when a view with `match-clients { key ...; }` has checked the TSIG (select_view_req()) */
             bool route_tsig_done;
-            route.view = select_view_req(snap, acquire_config_snapshot(), client_ip, &ipc_msg->source_addr, req_buf, (size_t)payload_received, &route_tsig, &route_tsig_done);
+            route.view = select_view_req(snap, acquire_config_snapshot(), client_ip, &ipc_msg->source_addr, req_buf, (size_t)payload_received, no_tsig, &route_tsig, &route_tsig_done);
             route.tsig = route_tsig_done ? &route_tsig : NULL;
+            route.pre = &pre;
+            route.no_tsig = no_tsig;
             zref_t pel;
             bool wa_tried = false;                /* 0.7 fix 7: the worker attached the zone (or tried to) once for this query */
             bool nf_off = false;                  /* 0.7: the name could not be handed off: it is looked up waiting for the disk */
@@ -5648,8 +5653,11 @@ process_tcp_client: ;
            * check of the TSIG against that view's key ring when it was made, so the transfer below does not verify the MAC twice */
           tsig_request_t xfr_tsig;
           bool xfr_tsig_done;
+          query_pre_t pre;                    /* C1-c / C1-d: as udp_one(): the question once, and whether a TSIG RR is possible at all */
+          query_pre_fill(&pre, msg, msg_len, qname);
+          const bool no_tsig = query_no_tsig(msg, msg_len, &pre.qs);
           (void)client_ip_note(&ctx_tcp->client_addr);
-          view_snapshot_t *xfr_view = select_view_req(snap, cfg, ctx_tcp->client_ip, &ctx_tcp->server_addr, msg, msg_len, &xfr_tsig, &xfr_tsig_done);
+          view_snapshot_t *xfr_view = select_view_req(snap, cfg, ctx_tcp->client_ip, &ctx_tcp->server_addr, msg, msg_len, no_tsig, &xfr_tsig, &xfr_tsig_done);
           const zone_config_t *zcfg = xfr_view
               ? find_zone_config_in_view(cfg, xfr_view->name, qname)
               : NULL;
@@ -5977,8 +5985,10 @@ process_tcp_client: ;
             tsig_request_t route_tsig;   /* as in the UDP path above */
             bool route_tsig_done;
             (void)client_ip_note(&ctx_tcp->client_addr);   /* (the text of the connection parses back without inet_pton: dns_cidr.h) */
-            route.view = select_view_req(snap, acquire_config_snapshot(), ctx_tcp->client_ip, &ctx_tcp->server_addr, msg, msg_len, &route_tsig, &route_tsig_done);
+            route.view = select_view_req(snap, acquire_config_snapshot(), ctx_tcp->client_ip, &ctx_tcp->server_addr, msg, msg_len, no_tsig, &route_tsig, &route_tsig_done);
             route.tsig = route_tsig_done ? &route_tsig : NULL;
+            route.pre = &pre;
+            route.no_tsig = no_tsig;
             zref_t pel;
             bool wa_tried = false;                /* 0.7 fix 7: the worker attached the zone (or tried to) once for this query */
             bool nf_off = false;                  /* 0.7: as udp_one() */

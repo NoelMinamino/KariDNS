@@ -13,6 +13,7 @@ Differences from 0.7.1.
 - `dag` reads the `+` options as `dig` 9.20 does: abbreviations and aliases (`+shor`, `+ti=5`, `+co`, `+do`), `+NOshort`, and a value on an option without one (`+short=1`).
   `+http` is `+https` (TLS) as in `dig`; plain HTTP is `+http-plain` (0.7.x: `+http` was plain HTTP).
 - A UDP listener bound to one address (an explicit `listen-on` / `listen-on-v6` address) is answered with `sendto()` and, under the default `udp-receive backend`, read with `recvfrom()`, which costs less CPU per query than the `recvmsg()` / `sendmsg()` of a wildcard listener (0.7.x: both used `recvmsg()` / `sendmsg()`); the replies of the backend to the router are read with `recv()`.
+- The worker query path parses the question section once across transport and engine, defers compression-table registration until a response-cache miss, skips the TSIG scan when a request provably carries no TSIG (no RR after the question or a sole root OPT in the additional section), and settles idle dnstap / error-log / no-cookie checks inline, cutting worker CPU per query with no change to answers.
 
 ## 0.7.1
 

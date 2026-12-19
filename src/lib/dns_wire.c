@@ -5436,6 +5436,28 @@ static bool question_section_walk(const uint8_t *req, size_t req_len, uint16_t *
     if (end) *end = DNS_HEADER_SIZE;
     if (qd == 0) return true;
     if (qd > DNS_MAX_QUESTIONS) return false;   /* KariDNS: no opcode has a use for that many (RFC 9619), so they are not read */
+    if (qd == 1) {
+        /* One question, every ordinary query (C1-c): the same verdict as the general walk below, reached without writing the name as text and without a
+         * second walk for wire_question_name_compressed().  The name must be a run of labels of at most 63 octets ended by the root, 255 octets or less
+         * in all (RFC 1035 §2.3.4, §3.1), inside the message, and not compressed (X-15, RFC 1035 §4.1.4: a pointer, or a 0x40 / 0x80 label type, fails
+         * here as it fails there); no name of 255 octets or less can overflow DNS_NAME_TEXT_SIZE in text form (expand_wire_name_to_buffer()). */
+        size_t p = DNS_HEADER_SIZE, wire_len = 0;
+        for (;;) {
+            if (p >= req_len) return false;
+            const uint8_t l = req[p];
+            if (l > 63) return false;
+            wire_len += 1u + l;
+            if (wire_len > 255) return false;
+            p += 1u + l;
+            if (l == 0) break;
+        }
+        if (p + 4 > req_len) return false;
+        const uint16_t cls = (uint16_t)((req[p + 2] << 8) | req[p + 3]);
+        if ((opcode == 4 || opcode == 5) && (cls == 254 || cls == 255)) return false;   /* getquestions(): NOTIFY and UPDATE ask for no class NONE or ANY */
+        *n_read = 1;
+        if (end) *end = p + 4;
+        return true;
+    }
     if (wire_question_name_compressed(req, req_len)) return false;   /* KariDNS: X-15, RFC 1035 §4.1.4 */
     char first[DNS_NAME_TEXT_SIZE], name[DNS_NAME_TEXT_SIZE];
     uint64_t seen[65536 / 64];                          /* the types asked for the one name (QDCOUNT > 1) */

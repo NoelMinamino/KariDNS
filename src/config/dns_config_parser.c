@@ -3738,12 +3738,9 @@ static int parse_nocookie_udp_size(token_ctx_t *ctx, const char *what, uint16_t 
   return 0;
 }
 
-uint16_t config_nocookie_udp_size(const server_config_t *cfg, const char *view_name) {
-  if (!cfg) return 4096;
-  if (cfg->any_view_nocookie) {
-    const view_config_t *v = config_find_view(cfg, view_name);
-    if (v && v->nocookie_udp_size) return v->nocookie_udp_size;
-  }
+uint16_t config_nocookie_udp_size_view(const server_config_t *cfg, const char *view_name) {
+  const view_config_t *v = config_find_view(cfg, view_name);
+  if (v && v->nocookie_udp_size) return v->nocookie_udp_size;
   return cfg->nocookie_udp_size ? cfg->nocookie_udp_size : 4096;
 }
 
