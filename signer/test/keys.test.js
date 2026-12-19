@@ -83,9 +83,9 @@ test('RFC 4034 appendix B: the key tag sums the RDATA', () => {
   assert.equal(keyTag(0xffff, 0xff, 0xff, big), s & 0xffff);
 });
 
-test('refused: SHA-1 RSA (RFC 8624), unknown algorithms, damaged text', () => {
-  assert.throws(() => parsePrivate('Private-key-format: v1.2\nAlgorithm: 5 (RSASHA1)\n'), /RFC 8624/);
-  assert.throws(() => parsePrivate('Private-key-format: v1.2\nAlgorithm: 7 (NSEC3RSASHA1)\n'), /RFC 8624/);
+test('refused: SHA-1 RSA (RFC 9904 / RFC 9905), unknown algorithms, damaged text', () => {
+  assert.throws(() => parsePrivate('Private-key-format: v1.2\nAlgorithm: 5 (RSASHA1)\n'), /RFC 9904/);
+  assert.throws(() => parsePrivate('Private-key-format: v1.2\nAlgorithm: 7 (NSEC3RSASHA1)\n'), /RFC 9904/);
   assert.throws(() => parsePrivate('Private-key-format: v1.2\nAlgorithm: 12 (ECCGOST)\n'), /algorithm 12 is not supported/);
   assert.throws(() => parsePrivate(''), /no content/);
   assert.throws(() => parsePrivate(null), /no content/);

@@ -172,7 +172,7 @@ X (ZONE_PDNS_TYPES, "zone.pdns-types", 'E', "records the server does not accept:
 X (ZONE_PROGRAM_SKIPPED, "zone.program-skipped", 'I', "a program zone has no zone file to validate")
 
 /* ---- zone: dns_zone_lint.c ---- */
-X (ZONE_DNSSEC_ALGORITHM_DEPRECATED, "zone.dnssec.algorithm-deprecated", 'W', "a DNSSEC algorithm that RFC 8624 forbids or does not recommend")
+X (ZONE_DNSSEC_ALGORITHM_DEPRECATED, "zone.dnssec.algorithm-deprecated", 'W', "a DNSSEC algorithm that RFC 9904 and the IANA registry forbid or do not recommend for signing")
 X (ZONE_DNSSEC_ALGORITHM_UNKNOWN, "zone.dnssec.algorithm-unknown", 'W', "an unknown DNSSEC algorithm number")
 X (ZONE_DNSSEC_KEY_BASE64, "zone.dnssec.key-base64", 'W', "a DNSSEC key or signature is not valid base64")
 X (ZONE_DNSSEC_MLDSA_LENGTH, "zone.dnssec.mldsa-length", 'W', "an ML-DSA key or signature has the wrong length")

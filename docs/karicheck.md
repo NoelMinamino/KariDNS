@@ -42,7 +42,7 @@ karicheck -h | --help
 
 `karicheck` is a static validation and syntax inspection tool for [`karidns(8)`](karidns.md) configuration files and zone files (BIND-style RFC 1035 master files and djbdns/tinydns `data` files). It is the KariDNS counterpart of BIND's `named-checkconf` / `named-checkzone`.
 
-It validates configuration files and zone files for syntax errors, structural constraints, record-level field ranges, DNSSEC algorithm recommendations (RFC 8624), CDS/CDNSKEY delete signals (RFC 8078), and RFC 8976 ZONEMD message digests. The configuration file is parsed with the same parser as `karidns`.
+It validates configuration files and zone files for syntax errors, structural constraints, record-level field ranges, DNSSEC algorithm recommendations (RFC 9904 and the IANA "DNS Security Algorithm Numbers" registry), CDS/CDNSKEY delete signals (RFC 8078), and RFC 8976 ZONEMD message digests. The configuration file is parsed with the same parser as `karidns`.
 
 When `config_path` is omitted, `/usr/local/etc/karidns/karidns.conf` is used (or `/usr/local/etc/karidns.conf` if only that file exists).
 
@@ -137,10 +137,10 @@ When `config_path` is omitted, `/usr/local/etc/karidns/karidns.conf` is used (or
    - NSEC3PARAM at the apex: Flags other than 0 are an error (RFC 5155 §4.1.2: such an NSEC3PARAM MUST be ignored, and the server ignores it); a hash algorithm other than 1 (SHA-1), an iteration count other than 0 (RFC 9276 §3.1: MUST be 0) and a non-empty salt (RFC 9276 §3.1: SHOULD NOT) give warnings; more than 100 iterations are an error, and more than 150 (RFC 9276 §3.2) are refused with `zone.pdns-types` because the server does not load such a zone (a zone file, a transfer and a database or presigned zone are all held to this limit; BIND 9.20 only warns above 50 and loads the zone). A warning is also given when no NSEC3PARAM is usable, or when the one the server uses has no NSEC3 RRs
    - NSEC3 records are checked once per chain (RRs with the same hash algorithm, iterations and salt), not once per RR: hash algorithm, reserved flag bits, opt-out (RFC 9276 §3.1), iterations and salt as above, and a warning for a chain that matches no NSEC3PARAM with Flags 0 (the server does not use it)
    - The NSEC chain of a zone that has NSEC records (warnings): one NSEC per name with authoritative data and per delegation point, none below a delegation or a DNAME or outside the zone, and one per name (RFC 4035 §2.3); in canonical order (RFC 4034 §6.1) each NSEC names the next owner and the last names the apex (RFC 4034 §4.1.1); the type bitmap lists exactly the types at its owner, NSEC and RRSIG included, and at a delegation point only NS, DS, NSEC and RRSIG (RFC 4034 §4.1.2). The RFCs say MUST; these are warnings because the server serves such a zone as it is (its denials are wrong for the names concerned) and `named-checkzone` does not verify the chain (`dnssec-verify` does)
-4. **DNSSEC Algorithm & Digest Verification (RFC 8624 / RFC 8078)**:
-   - Evaluates DNSSEC algorithms in DNSKEY and RRSIG records against RFC 8624 status recommendations (e.g., flagging deprecated SHA-1 or MD5 algorithms)
+4. **DNSSEC Algorithm & Digest Verification (RFC 9904 / RFC 8078)**:
+   - Evaluates DNSSEC algorithms in DNSKEY and RRSIG records against the "Use for DNSSEC Signing" column of the IANA registry, whose canonical status RFC 9904 (obsoleting RFC 8624) established (e.g., flagging MUST NOT algorithms such as MD5, DSA, GOST and SHA-1 RSA, and NOT RECOMMENDED RSASHA512)
    - Validates DS digest types (warning on deprecated digests) and, for the known types, the length of the DS / CDS digest (SHA-1 20, SHA-256 32, GOST 32, SHA-384 48 octets: RFC 4034 §5.1.4, RFC 4509 §2, RFC 6605 §5; an error, as BIND refuses it); SSHFP fingerprints are checked the same way (SHA-1 20, SHA-256 32 octets: RFC 4255 §3.1.2, RFC 6594 §5), in a zone file and in a tinydns `_` line
-   - The algorithm numbers of the IANA registry are known: 17 (SM2SM3), 23 (ECC-GOST12) and the private 252-254 draw no "unknown algorithm" warning; SSHFP algorithm 6 (Ed448, RFC 8709) is assigned; CAA `issuemail` (RFC 9495) and `issuevmc` are known tags
+   - The algorithm numbers of the IANA registry are known: 17 (SM2SM3), 19 (MTLMLDSA44), 23 (ECC-GOST12) and the private 252-254 draw no "unknown algorithm" warning; SSHFP algorithm 6 (Ed448, RFC 8709) is assigned; CAA `issuemail` (RFC 9495) and `issuevmc` are known tags
    - The address records that another delegation of the zone names as an NS target (sibling glue, RFC 9471) are not reported as occluded; BIND does not report them either
    - ML-DSA-44 (algorithm 18, draft-westerbaan-dnssec-mldsa): warns when a DNSKEY/CDNSKEY public key is not 1312 octets or an RRSIG signature is not 2420 octets
    - Recognizes RFC 8078 CDS and CDNSKEY delete signals (Algorithm=0 / DigestType=0) without false-positive warnings
@@ -446,7 +446,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.limits` | error | the zone breaks a size limit of the configuration |
 | `zone.pdns-types` | error | records the server does not accept: bad ALIAS or LUA, a second CNAME / DNAME / RESINFO at a name, NSEC3 iterations above 150 |
 | `zone.program-skipped` | info | a program zone has no zone file to validate |
-| `zone.dnssec.algorithm-deprecated` | warning | a DNSSEC algorithm that RFC 8624 forbids or does not recommend |
+| `zone.dnssec.algorithm-deprecated` | warning | a DNSSEC algorithm that RFC 9904 and the IANA registry forbid or do not recommend for signing |
 | `zone.dnssec.algorithm-unknown` | warning | an unknown DNSSEC algorithm number |
 | `zone.dnssec.key-base64` | warning | a DNSSEC key or signature is not valid base64 |
 | `zone.dnssec.mldsa-length` | warning | an ML-DSA key or signature has the wrong length |

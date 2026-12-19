@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNER 8 "2026-12-17" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNER 8 "2026-12-19" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signer.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signer \- keeps the zones of a KariDNS database (PostgreSQL or SQLite3)
@@ -388,7 +388,8 @@ times.
 \fBalgorithm\fR
 8 (RSASHA256), 10 (RSASHA512), 13 (ECDSAP256SHA256, the default), 14
 (ECDSAP384SHA384), 15 (Ed25519), 16 (Ed448). Algorithms 5 and 7 (SHA-1) are
-refused (RFC 8624).
+refused (MUST NOT for signing in the IANA registry; RFC 9904, which obsoletes
+RFC 8624).
 .TP 8
 \fBbits\fR
 RSA only, 1024 to 8192.
@@ -1194,6 +1195,7 @@ restricted control keys
 Distribution Guide \[u2014] the FreeBSD packages
 .IP \(bu 2
 RFC 4034, RFC 4035 (DNSSEC), RFC 5155 (NSEC3), RFC 6781 and RFC 7583 (key
-rollover), RFC 8624 (algorithms), RFC 9276 (NSEC3 parameters)
+rollover), RFC 9904 and the IANA "DNS Security Algorithm Numbers" registry
+(algorithms), RFC 9276 (NSEC3 parameters)
 .SH AUTHORS
 Copyright (c) 2026 Noel Minamino. Made with AI Assistance(Gemini, Claude)
