@@ -731,10 +731,11 @@ static void test_steal_paused_race(void) {
 /* C1-f: ipc_reply_flush() can sleep up to 50 ms on a full queue to the router, so it must never run inside a read section: every send is looked at, and
  * the section of this thread (t_rcu_own_observed names the slot that rcu_reader_enter() took) must be idle.  Before the batch-level section, udp_one()
  * flushed the 16th reply of a batch before it left its own. */
-static int rcu_probe_calls, rcu_probe_inside;
+static _Atomic int rcu_probe_calls, rcu_probe_inside;
 static ssize_t rcu_probe_sendmsg(int fd, const struct msghdr *m, int flags) {
-    rcu_probe_calls++;
-    if (t_rcu_own_observed && atomic_load_explicit(t_rcu_own_observed, memory_order_relaxed) != RCU_EPOCH_IDLE) rcu_probe_inside++;
+    atomic_fetch_add_explicit(&rcu_probe_calls, 1, memory_order_relaxed);
+    if (t_rcu_own_observed && atomic_load_explicit(t_rcu_own_observed, memory_order_relaxed) != RCU_EPOCH_IDLE)
+        atomic_fetch_add_explicit(&rcu_probe_inside, 1, memory_order_relaxed);
     return sendmsg(fd, m, flags);
 }
 
@@ -1115,7 +1116,8 @@ int main(void) {
                     memcpy(m, &mh, sizeof(mh));
                     CHECK(send(sk[1], m, sizeof(mh) + ql, 0) == (ssize_t)(sizeof(mh) + ql));
                 }
-                const int rp0 = rcu_probe_calls, ri0 = rcu_probe_inside;
+                const int rp0 = atomic_load_explicit(&rcu_probe_calls, memory_order_relaxed);
+                const int ri0 = atomic_load_explicit(&rcu_probe_inside, memory_order_relaxed);
                 worker_ipc_rx(&w, sk[0]);
                 CHECK(atomic_load(&wctx.query_count) == n0 + 2 * UDP_BATCH_SIZE && w.rx_more && w.adm_nwait == 1 && w.adm_ipc[0].waiting);
                 CHECK(worker_admit_resume(&w, sk[0]) == 0 && atomic_load(&wctx.query_count) == n0 + 2 * UDP_BATCH_SIZE);
@@ -1123,7 +1125,9 @@ int main(void) {
                 CHECK(worker_admit_resume(&w, sk[0]) == 0);
                 CHECK(atomic_load(&wctx.query_count) == n0 + 40 && !w.rx_more && w.adm_nwait == 0 && !w.adm_ipc[0].waiting);
                 /* C1-f: 40 queries = two full batches of 16 (the 16th reply fills tx_iov: flushed inside udp_one() before) and one of 8 */
-                CHECK_MSG(rcu_probe_calls >= rp0 + 3 && rcu_probe_inside == ri0, "C1-f: %d flushes for 40 queries, %d of them inside a read section", rcu_probe_calls - rp0, rcu_probe_inside - ri0);
+                const int rp1 = atomic_load_explicit(&rcu_probe_calls, memory_order_relaxed);
+                const int ri1 = atomic_load_explicit(&rcu_probe_inside, memory_order_relaxed);
+                CHECK_MSG(rp1 >= rp0 + 3 && ri1 == ri0, "C1-f: %d sends for 40 queries, %d of them inside a read section", rp1 - rp0, ri1 - ri0);
                 FRAMES(40);
                 g_ipc_fds[0][1][1] = pair0;
                 g_num_frontend_routers = nrt0;
@@ -2466,7 +2470,11 @@ int main(void) {
     park_unregister_worker(0);
     park_free(&table);
     atomic_store(&el->entry, entry);
-    CHECK_MSG(rcu_probe_calls > 0 && rcu_probe_inside == 0, "C1-f: %d reply flushes in all, %d inside a read section", rcu_probe_calls, rcu_probe_inside);
+    {
+        const int calls = atomic_load_explicit(&rcu_probe_calls, memory_order_relaxed);
+        const int inside = atomic_load_explicit(&rcu_probe_inside, memory_order_relaxed);
+        CHECK_MSG(calls > 0 && inside == 0, "C1-f: %d reply sends in all, %d inside a read section", calls, inside);
+    }
     g_ipc_sendmsg_fn = sendmsg;
     unlink(zf);
     rmdir(dir);
