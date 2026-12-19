@@ -16,6 +16,7 @@
 #include <arpa/inet.h>
 #endif
 #include "dns_cidr.h"
+#include "dns_dnssec_alg.h"
 
 // ============================================================================
 // 数値フィールド安全パースヘルパー (0-255, 0-65535 範囲検証付き)
@@ -560,17 +561,12 @@ bool packet_has_tsig(const uint8_t *packet, size_t packet_len);
 
 // SIG(0) & DNSKEY Tag
 uint16_t compute_dnskey_tag(const uint8_t *rdata, size_t rdlen);
-/* ML-DSA-44 (FIPS 204) as DNSSEC algorithm 18 "MLDSA44" (draft-westerbaan-dnssec-mldsa): the DNSKEY/KEY public key
- * field is the bare 1312-octet FIPS 204 public key encoding, the RRSIG/SIG signature field the bare 2420-octet
- * signature (pure ML-DSA with an empty context string). Needs OpenSSL 3.5 or later at run time. */
-#define DNSSEC_ALG_MLDSA44 18
-#define MLDSA44_PUBKEY_LEN 1312
-#define MLDSA44_SIG_LEN 2420
-#define MLDSA44_SEED_LEN 32
-#define MLDSA44_PRIVKEY_LEN 2560
+/* DNSSEC_ALG_MLDSA44 (algorithm 18, draft-westerbaan-dnssec-mldsa) and the MLDSA44_*_LEN sizes: dns_dnssec_alg.h */
 
+/* the algorithms SIG(0) signs with: 8, 13, 14, 15, 18 */
 uint16_t compute_sig0_keytag(const sig0_key_t *key);
 int sig0_sign_packet(uint8_t *packet, size_t *packet_len, size_t max_len, sig0_key_t *key);
+bool sig0_algorithm_supported(uint8_t algorithm);
 
 // ============================================================================
 // 名前の内部表現 (サーバー・karicheck 共通の正規テキスト形式)

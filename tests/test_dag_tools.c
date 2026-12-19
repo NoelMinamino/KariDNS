@@ -22,6 +22,7 @@
 #include "tools/dag_tsig_client.h"
 #include "tools/dag_replay.h"
 #include "tools/dag_transport.h"
+#include "dnssec_kat.h"
 
 zone_arena_t g_dag_arena;
 bool g_dag_suppress_stdout = false;
@@ -218,14 +219,14 @@ static void test_dag_sig0_client_keys(void) {
     const char rsa_content[] =
         "Private-key-format: v1.3\n"
         "Algorithm: 8 (RSASHA256)\n"
-        "Modulus: o3gQjF4y3mS31M4q0y5Q5mS31M4q0y5Q5mS31M4q0y4=\n"
+        "Modulus: " KAT_RSA256_Modulus "\n"
         "PublicExponent: AQAB\n"
-        "PrivateExponent: o3gQjF4y3mS31M4q0y5Q5mS31M4q0y5Q5mS31M4q0y4=\n"
-        "Prime1: o3gQjF4y3mS31M4q0y5Q5w==\n"
-        "Prime2: o3gQjF4y3mS31M4q0y5Q5w==\n"
-        "Exponent1: o3gQjF4y3mS31M4q0y5Q5w==\n"
-        "Exponent2: o3gQjF4y3mS31M4q0y5Q5w==\n"
-        "Coefficient: o3gQjF4y3mS31M4q0y5Q5w==\n";
+        "PrivateExponent: " KAT_RSA256_PrivateExponent "\n"
+        "Prime1: " KAT_RSA256_Prime1 "\n"
+        "Prime2: " KAT_RSA256_Prime2 "\n"
+        "Exponent1: " KAT_RSA256_Exponent1 "\n"
+        "Exponent2: " KAT_RSA256_Exponent2 "\n"
+        "Coefficient: " KAT_RSA256_Coefficient "\n";
     write_all(fd, rsa_content);
     close(fd);
 

@@ -549,6 +549,8 @@ register_test "unit" "bin" "test_zone_image" "S5-B0 zone image: byte parity with
 register_test "unit" "bin" "test_zone_parser_paths" "Zone parser: 91 RR forms, 44 RFC golden RDATA vectors, rejection tables, \$INCLUDE/\$GENERATE/tags"
 register_test "unit" "bin" "test_tinydns_paths" "tinydns parser: 23 valid line forms, over-long FQDN rejection in every position, generic/unknown records, mutations"
 register_test "unit" "bin" "test_sig0_sign" "RFC 2931 SIG(0) signing verified independently with OpenSSL (RSA/ECDSA/Ed25519)"
+register_test "unit" "bin" "test_dnssec_key" "DNSSEC key library (G1): ML-DSA-44 draft-04 section 6, RFC 8080 / 5702 / 6605 / 8032 / 5155 / 4034 vectors, key text reader and writer, sign / verify, DS digest, NSEC3 hash; ML-DSA SKIPs before OpenSSL 3.5"
+register_test "unit" "bin" "test_zone_canon" "Canonical RRs, their order and the ZONEMD SIMPLE digest (RFC 8976 appendix A.1-A.3 digests reproduced), shared by karicheck and the signer"
 register_test "unit" "bin" "test_snapshot_rebuild" "Zone snapshot rebuild across views, zone lookup & reload_master_zone verdicts"
 register_test "unit" "bin" "test_dag_reassembly" "dag pcap L4 extraction (all link types, padding, fragments) & randomized TCP reassembly (reorder, retransmit, seq wraparound)"
 register_test "unit" "bin" "test_dag_format" "dag RDATA display: RFC 1035 decimal escaping, RFC 8777 AMTRELAY, display->parse round trip of every RR type; 0.7: no syslog line for a malformed answer"

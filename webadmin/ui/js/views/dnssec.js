@@ -8,7 +8,7 @@ import { field, select, message, problemNodes } from '../widgets.js';
 import { zonePath, remaining, zoneEditable } from '../zonelib.js';
 import { zoneFrame } from './zoneframe.js';
 
-// DNSSEC algorithm numbers (RFC 8624 section 3.1; RFC 4034 appendix A.1 for RSASHA256's number 8)
+// DNSSEC algorithm numbers and mnemonics (IANA "DNS Security Algorithm Numbers" registry, whose status columns RFC 9904 made canonical; RFC 5702 for 8 and 10, RFC 6605 for 13 and 14, RFC 8080 for 15 and 16)
 export const ALGORITHMS = { 8: 'RSASHA256', 10: 'RSASHA512', 13: 'ECDSAP256SHA256', 14: 'ECDSAP384SHA384', 15: 'ED25519', 16: 'ED448' };
 
 export function dnssecView(ctx, { params }) {

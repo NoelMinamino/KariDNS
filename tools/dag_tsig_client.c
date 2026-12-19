@@ -1,9 +1,5 @@
 #include "dag_tsig_client.h"
-#include <openssl/core_names.h>
-#include <openssl/params.h>
-
-/* OSSL_PKEY_PARAM_ML_DSA_SEED of OpenSSL 3.5; spelled out so that the file still builds against older OpenSSL. */
-#define MLDSA_PARAM_SEED "seed"
+#include "dns_dnssec_key.h"
 
 void parse_tsig_str(char *tsig_str, query_opts_t *qo) {
     qo->want_tsig = true;
@@ -142,75 +138,6 @@ void parse_tsig_keyfile(const char *path, query_opts_t *qo) {
     }
 }
 
-static int b64_char_val(char c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
-}
-
-static size_t b64_decode_clean(const char *in, uint8_t *out, size_t max_out) {
-    size_t out_len = 0;
-    uint32_t buf = 0;
-    int bits = 0;
-    for (; in && *in; in++) {
-        if (*in == '=') break;
-        int val = b64_char_val(*in);
-        if (val < 0) continue;
-        buf = (buf << 6) | (uint32_t)val;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            /* T1-L5: a value longer than the buffer is refused (0), not cut: a cut RSA modulus or exponent is another key */
-            if (out_len >= max_out) return 0;
-            out[out_len++] = (uint8_t)((buf >> bits) & 0xFF);
-        }
-    }
-    return out_len;
-}
-
-static bool extract_bind_field(const char *file_content, const char *field_name, char *out_val, size_t max_out) {
-    if (!file_content || !field_name || !out_val || max_out == 0) return false;
-    out_val[0] = '\0';
-    size_t fn_len = strlen(field_name);
-    const char *p = file_content;
-    while (*p) {
-        while (*p == ' ' || *p == '\t') p++;
-        if (strncmp(p, field_name, fn_len) == 0 && (p[fn_len] == ':' || p[fn_len] == ' ' || p[fn_len] == '\t')) {
-            p += fn_len;
-            while (*p == ' ' || *p == '\t' || *p == ':') p++;
-            size_t out_len = 0;
-            while (*p) {
-                if (*p == '\r' || *p == '\n') {
-                    const char *next_line = p;
-                    while (*next_line == '\r' || *next_line == '\n') next_line++;
-                    if (*next_line == '\0') break;
-                    const char *check = next_line;
-                    while (isalnum((unsigned char)*check) || *check == '-') check++;
-                    if (check > next_line && *check == ':') {
-                        break;
-                    }
-                    p = next_line;
-                    continue;
-                }
-                if (!isspace((unsigned char)*p)) {
-                    if (out_len + 1 < max_out) {
-                        out_val[out_len++] = *p;
-                    }
-                }
-                p++;
-            }
-            out_val[out_len] = '\0';
-            return (out_len > 0);
-        }
-        while (*p && *p != '\n') p++;
-        if (*p == '\n') p++;
-    }
-    return false;
-}
-
 static void extract_bind_key_info_from_filename(const char *path, char *out_name, size_t name_size, uint8_t *out_alg, uint16_t *out_tag) {
     if (!path) return;
     const char *slash = strrchr(path, '/');
@@ -247,171 +174,6 @@ static void extract_bind_key_info_from_filename(const char *path, char *out_name
     }
 }
 
-#if defined(__clang__) || defined(__GNUC__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#endif
-
-static EVP_PKEY *ec_key_from_raw_priv(int alg, const uint8_t *priv_bytes, size_t priv_len) {
-    int nid = (alg == 14) ? NID_secp384r1 : NID_X9_62_prime256v1;
-    EC_KEY *eckey = EC_KEY_new_by_curve_name(nid);
-    if (!eckey) return NULL;
-    BIGNUM *priv_bn = BN_bin2bn(priv_bytes, (int)priv_len, NULL);
-    if (!priv_bn) {
-        EC_KEY_free(eckey);
-        return NULL;
-    }
-    if (EC_KEY_set_private_key(eckey, priv_bn) != 1) {
-        BN_free(priv_bn);
-        EC_KEY_free(eckey);
-        return NULL;
-    }
-    const EC_GROUP *group = EC_KEY_get0_group(eckey);
-    EC_POINT *pub_point = EC_POINT_new(group);
-    BN_CTX *ctx = BN_CTX_new();
-    bool pub_ok = false;
-    if (group && pub_point && ctx) {
-        if (EC_POINT_mul(group, pub_point, priv_bn, NULL, NULL, ctx) == 1) {
-            if (EC_KEY_set_public_key(eckey, pub_point) == 1) {
-                pub_ok = true;
-            }
-        }
-    }
-    if (ctx) BN_CTX_free(ctx);
-    if (pub_point) EC_POINT_free(pub_point);
-    BN_free(priv_bn);
-
-    if (!pub_ok) {
-        EC_KEY_free(eckey);
-        return NULL;
-    }
-    EVP_PKEY *pkey = EVP_PKEY_new();
-    if (!pkey || EVP_PKEY_assign_EC_KEY(pkey, eckey) != 1) {
-        if (pkey) EVP_PKEY_free(pkey);
-        EC_KEY_free(eckey);
-        return NULL;
-    }
-    return pkey;
-}
-
-/* ML-DSA-44 private key from a BIND-style .private file. "PrivateKey:" holds either the 32-octet FIPS 204 seed
- * (xi, from which ML-DSA.KeyGen_internal derives the key pair) or the 2560-octet expanded private key encoding.
- * ML-DSA needs OpenSSL 3.5 or later; older libraries fail here with NULL. */
-static EVP_PKEY *mldsa44_key_from_bind_fields(const char *file_buf) {
-    char b64_priv[4096] = {0};
-    if (!extract_bind_field(file_buf, "PrivateKey", b64_priv, sizeof(b64_priv))) return NULL;
-    uint8_t raw[MLDSA44_PRIVKEY_LEN + 1];
-    size_t raw_len = b64_decode_clean(b64_priv, raw, sizeof(raw));
-    const char *param;
-    if (raw_len == MLDSA44_SEED_LEN) param = MLDSA_PARAM_SEED;
-    else if (raw_len == MLDSA44_PRIVKEY_LEN) param = OSSL_PKEY_PARAM_PRIV_KEY;
-    else return NULL;
-
-    EVP_PKEY *pkey = NULL;
-    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(NULL, "ML-DSA-44", NULL);
-    if (ctx) {
-        OSSL_PARAM params[] = {
-            OSSL_PARAM_construct_octet_string(param, raw, raw_len),
-            OSSL_PARAM_construct_end(),
-        };
-        if (EVP_PKEY_fromdata_init(ctx) != 1 || EVP_PKEY_fromdata(ctx, &pkey, EVP_PKEY_KEYPAIR, params) != 1) {
-            pkey = NULL;
-        }
-        EVP_PKEY_CTX_free(ctx);
-    } else {
-        fprintf(stderr, "error: this OpenSSL has no ML-DSA-44 (OpenSSL 3.5 or later is required for algorithm 18)\n");
-    }
-    OPENSSL_cleanse(raw, sizeof(raw));
-    OPENSSL_cleanse(b64_priv, sizeof(b64_priv));
-    return pkey;
-}
-
-static EVP_PKEY *rsa_key_from_bind_fields(const char *file_buf) {
-    char b64[4096];
-    uint8_t n_buf[512], e_buf[32], d_buf[512];
-    uint8_t p_buf[256], q_buf[256], dp_buf[256], dq_buf[256], qi_buf[256];
-
-    if (!extract_bind_field(file_buf, "Modulus", b64, sizeof(b64))) return NULL;
-    size_t n_len = b64_decode_clean(b64, n_buf, sizeof(n_buf));
-    if (n_len == 0 && b64[0] != '\0') {
-        fprintf(stderr, "error: the RSA modulus is longer than %zu bits (dag reads RSA keys of up to 4096 bits)\n", sizeof(n_buf) * 8);
-        return NULL;
-    }
-
-    if (!extract_bind_field(file_buf, "PublicExponent", b64, sizeof(b64))) return NULL;
-    size_t e_len = b64_decode_clean(b64, e_buf, sizeof(e_buf));
-
-    if (!extract_bind_field(file_buf, "PrivateExponent", b64, sizeof(b64))) return NULL;
-    size_t d_len = b64_decode_clean(b64, d_buf, sizeof(d_buf));
-
-    if (n_len == 0 || e_len == 0 || d_len == 0) return NULL;
-
-    RSA *rsa = RSA_new();
-    if (!rsa) return NULL;
-
-    BIGNUM *n = BN_bin2bn(n_buf, (int)n_len, NULL);
-    BIGNUM *e = BN_bin2bn(e_buf, (int)e_len, NULL);
-    BIGNUM *d = BN_bin2bn(d_buf, (int)d_len, NULL);
-    if (!n || !e || !d || RSA_set0_key(rsa, n, e, d) != 1) {
-        if (n) BN_free(n);
-        if (e) BN_free(e);
-        if (d) BN_free(d);
-        RSA_free(rsa);
-        return NULL;
-    }
-
-    if (extract_bind_field(file_buf, "Prime1", b64, sizeof(b64))) {
-        size_t p_len = b64_decode_clean(b64, p_buf, sizeof(p_buf));
-        if (extract_bind_field(file_buf, "Prime2", b64, sizeof(b64))) {
-            size_t q_len = b64_decode_clean(b64, q_buf, sizeof(q_buf));
-            if (p_len > 0 && q_len > 0) {
-                BIGNUM *p = BN_bin2bn(p_buf, (int)p_len, NULL);
-                BIGNUM *q = BN_bin2bn(q_buf, (int)q_len, NULL);
-                if (p && q) {
-                    RSA_set0_factors(rsa, p, q);
-                } else {
-                    if (p) BN_free(p);
-                    if (q) BN_free(q);
-                }
-            }
-        }
-    }
-
-    if (extract_bind_field(file_buf, "Exponent1", b64, sizeof(b64))) {
-        size_t dp_len = b64_decode_clean(b64, dp_buf, sizeof(dp_buf));
-        if (extract_bind_field(file_buf, "Exponent2", b64, sizeof(b64))) {
-            size_t dq_len = b64_decode_clean(b64, dq_buf, sizeof(dq_buf));
-            if (extract_bind_field(file_buf, "Coefficient", b64, sizeof(b64))) {
-                size_t qi_len = b64_decode_clean(b64, qi_buf, sizeof(qi_buf));
-                if (dp_len > 0 && dq_len > 0 && qi_len > 0) {
-                    BIGNUM *dmp1 = BN_bin2bn(dp_buf, (int)dp_len, NULL);
-                    BIGNUM *dmq1 = BN_bin2bn(dq_buf, (int)dq_len, NULL);
-                    BIGNUM *iqmp = BN_bin2bn(qi_buf, (int)qi_len, NULL);
-                    if (dmp1 && dmq1 && iqmp) {
-                        RSA_set0_crt_params(rsa, dmp1, dmq1, iqmp);
-                    } else {
-                        if (dmp1) BN_free(dmp1);
-                        if (dmq1) BN_free(dmq1);
-                        if (iqmp) BN_free(iqmp);
-                    }
-                }
-            }
-        }
-    }
-
-    EVP_PKEY *pkey = EVP_PKEY_new();
-    if (!pkey || EVP_PKEY_assign_RSA(pkey, rsa) != 1) {
-        if (pkey) EVP_PKEY_free(pkey);
-        RSA_free(rsa);
-        return NULL;
-    }
-    return pkey;
-}
-
-#if defined(__clang__) || defined(__GNUC__)
-#pragma GCC diagnostic pop
-#endif
-
 bool load_bind_sig0_private_key(const char *path, sig0_key_t *key) {
     if (!path || !key) return false;
     FILE *f = fopen(path, "r");
@@ -431,18 +193,6 @@ bool load_bind_sig0_private_key(const char *path, sig0_key_t *key) {
     uint8_t alg_from_fn = 0;
     uint16_t tag_from_fn = 0;
     extract_bind_key_info_from_filename(path, name_from_fn, sizeof(name_from_fn), &alg_from_fn, &tag_from_fn);
-
-    char alg_str[64] = {0};
-    uint8_t alg = alg_from_fn;
-    if (extract_bind_field(file_buf, "Algorithm", alg_str, sizeof(alg_str))) {
-        int a = atoi(alg_str);
-        if (a > 0 && a <= 255) {
-            alg = (uint8_t)a;
-        }
-    }
-    if (key->algorithm != 0) {
-        alg = key->algorithm;
-    }
 
     if (name_from_fn[0] == '\0' && !key->signer_name) {
         char key_path[1024];
@@ -477,39 +227,27 @@ bool load_bind_sig0_private_key(const char *path, sig0_key_t *key) {
         }
     }
 
-    EVP_PKEY *pkey = NULL;
-    if (alg == 15) { // Ed25519
-        char b64_priv[512] = {0};
-        if (extract_bind_field(file_buf, "PrivateKey", b64_priv, sizeof(b64_priv))) {
-            uint8_t raw_priv[64];
-            size_t raw_len = b64_decode_clean(b64_priv, raw_priv, sizeof(raw_priv));
-            if (raw_len == 32) {
-                pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, raw_priv, 32);
-            }
-        }
-    } else if (alg == 13 || alg == 14) { // ECDSA P-256 or P-384
-        char b64_priv[512] = {0};
-        if (extract_bind_field(file_buf, "PrivateKey", b64_priv, sizeof(b64_priv))) {
-            uint8_t raw_priv[128];
-            size_t raw_len = b64_decode_clean(b64_priv, raw_priv, sizeof(raw_priv));
-            size_t expected_len = (alg == 14) ? 48 : 32;
-            if (raw_len == expected_len) {
-                pkey = ec_key_from_raw_priv(alg, raw_priv, raw_len);
-            }
-        }
-    } else if (alg == 8) { // RSASHA256
-        pkey = rsa_key_from_bind_fields(file_buf);
-    } else if (alg == DNSSEC_ALG_MLDSA44) { // ML-DSA-44 (draft-westerbaan-dnssec-mldsa)
-        pkey = mldsa44_key_from_bind_fields(file_buf);
-    } else {
-        fprintf(stderr, "error: unsupported BIND DNSSEC algorithm %d for SIG(0)\n", alg);
-        return false;
-    }
-
-    if (!pkey) {
+    /* The key: the reading is in dns_dnssec_key.c (algorithms 8, 10, 13, 14, 15, 16, 18; the preset key->algorithm, else the
+     * Algorithm: line, else the one of the file name).  SIG(0) uses the legacy-key reading (DNSSEC_KEY_SIG0_COMPAT: no RSA CRT consistency check, no ECDSA scalar range check,
+     * a missing RSA CRT field is fine; the v1.2 / v1.3 format, strict base64 and RSA of 512 bits or more are enforced) and the
+     * algorithms it always signed with. */
+    dns_dnssec_key_opts_t kopts = { DNSSEC_KEY_SIG0_COMPAT, key->algorithm, alg_from_fn };
+    dns_dnssec_key_t parsed;
+    char kerr[DNSSEC_KEY_ERR_LEN];
+    int prc = dns_dnssec_key_parse(file_buf, nread, &kopts, &parsed, kerr, sizeof(kerr));
+    OPENSSL_cleanse(file_buf, sizeof(file_buf));
+    if (prc != 0) {
+        fprintf(stderr, "error: %s\n", kerr);
         fprintf(stderr, "error: failed to reconstruct private key from BIND file '%s'\n", path);
         return false;
     }
+    if (!sig0_algorithm_supported(parsed.algorithm)) {
+        fprintf(stderr, "error: unsupported BIND DNSSEC algorithm %d for SIG(0)\n", parsed.algorithm);
+        dns_dnssec_key_free(&parsed);
+        return false;
+    }
+    EVP_PKEY *pkey = parsed.pkey;
+    const uint8_t alg = parsed.algorithm;
 
     if (key->pkey) {
         EVP_PKEY_free(key->pkey);

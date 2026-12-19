@@ -57,7 +57,8 @@ if ($help) {
 
 # Define Tier membership
 my %tier_a_files = map { $_ => 1 } (
-    "dns_wire.c", "dns_zone_parser.c", "dns_config_parser.c", "dns_tinydns_parser.c",
+    "dns_wire.c", "dns_dnssec_key.c", "dns_dnssec_alg.c",   # G1: DNSSEC keys, sign / verify and the algorithm table (shared by dag SIG(0) and the signer)
+    "dns_zone_parser.c", "dns_config_parser.c", "dns_tinydns_parser.c",
     "dns_utils.c", "dns_cidr.c", "dns_tsig_acl.c", "dns_query_engine.c",
     "dns_axfr_ixfr.c", "dns_dynamic_update.c", "dns_notify.c", "dns_update_apply.c", "dns_catalog_zone.c",
     "dns_rrl.c", "dns_edns_ecs.c", "dns_edns_resp.c"
@@ -77,6 +78,7 @@ my %tier_c_files = map { $_ => 1 } (
     "tools/dnstap_decode.c", "tools/tapstat_core.c",   # 0.6.1 M3: the dnstap decoder shared by dag --replay and karidns-tapstat; the Frame Streams reader and the aggregator
     "tools/karicheck.c", "tools/karictl.c", "tools/karidns_zone.c",
     "dns_zone_lint.c",   # the zone checks of karicheck (moved out of tools/karicheck.c in B12; karidns-dbloader --check runs them too)
+    "dns_zone_canon.c",  # canonical RRs, their order and the ZONEMD digest (moved out of dns_zone_lint.c in G1; shared with the signer)
     "dns_diag.c",        # the diagnostic sink: the text path of the parser and the checks, the JSON document of karicheck --json
     # 0.6.0 ZoneImporter / ZoneExporter: zone file <-> PowerDNS rows <-> zone file text; the database drivers they use are in Tier D
     "dns_zone_rows.c", "dns_zone_text.c", "dns_zone_import.c", "dns_zone_export.c", "dns_zone_msg.c"

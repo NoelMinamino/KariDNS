@@ -40,6 +40,7 @@
 #include <openssl/objects.h>
 #include <openssl/core_names.h>
 #include "dns_utils.h"
+#include "dns_dnssec_key.h"
 #include "dns_zone_parser.h"
 
 
@@ -2485,126 +2486,24 @@ bool packet_has_tsig(const uint8_t *packet, size_t packet_len) {
 // 6.5 SIG(0) (RFC 2931 / RFC 3007) トランザクション署名 & DNSKEY Key Tag
 // ============================================================================
 
+/* RFC 4034 appendix B: the code is in dns_dnssec_key.c (rank 0, shared with the signer) */
 uint16_t compute_dnskey_tag(const uint8_t *rdata, size_t rdlen) {
-    if (!rdata || rdlen < 4) return 0;
-    if (rdata[3] == 1) { // Algorithm 1 (RSAMD5)
-        return (rdata[rdlen - 3] << 8) | rdata[rdlen - 2];
-    }
-    uint32_t ac = 0;
-    for (size_t i = 0; i < rdlen; i++) {
-        ac += (i & 1) ? rdata[i] : (rdata[i] << 8);
-    }
-    ac += (ac >> 16) & 0xFFFF;
-    return (uint16_t)(ac & 0xFFFF);
+    return dns_dnssec_key_tag(rdata, rdlen);
 }
 
-/* RFC 6605 s4: ECDSA P-256 (algorithm 13) coordinates and signature halves are 32 octets, P-384 (algorithm 14) 48 octets.
- * Returns 0 for any other algorithm. Shared by the KEY RDATA builder and the DER -> fixed-width r|s signature conversion. */
-static size_t sig0_ecdsa_coord_len(uint8_t algorithm) {
-    return algorithm == 13 ? 32 : (algorithm == 14 ? 48 : 0);
-}
-
-/* True when `pkey` is an EC key on the curve that ECDSA algorithm 13 (P-256) or 14 (P-384) names (RFC 6605 s1).
- * Compares the curve NID (not bit width), so same-width curves such as secp256k1 or brainpoolP384r1 are refused. */
-static bool sig0_ecdsa_key_matches(EVP_PKEY *pkey, uint8_t algorithm) {
-    const int want = algorithm == 13 ? NID_X9_62_prime256v1
-                   : algorithm == 14 ? NID_secp384r1 : NID_undef;
-    if (want == NID_undef || !pkey || !EVP_PKEY_is_a(pkey, "EC")) return false;
-    char grp[64];
-    size_t glen = 0;
-    if (EVP_PKEY_get_utf8_string_param(pkey, OSSL_PKEY_PARAM_GROUP_NAME, grp, sizeof(grp), &glen) != 1 || glen == 0)
-        return false;
-    int nid = OBJ_sn2nid(grp);
-    if (nid == NID_undef) nid = EC_curve_nist2nid(grp);
-    return nid == want;
-}
-
-static size_t build_key_rdata_from_pkey(EVP_PKEY *pkey, uint8_t algorithm, uint8_t *out, size_t max_out) {
-    if (!pkey || !out || max_out < 4) return 0;
-    size_t pos = 0;
-    out[pos++] = 0; out[pos++] = 0; // Flags = 0x0000
-    out[pos++] = 3;                 // Protocol = 3 (DNSSEC)
-    out[pos++] = algorithm;         // Algorithm
-
-    if (algorithm == 8) { // RSA (RSASHA256) per RFC 3110
-        BIGNUM *n = NULL, *e = NULL;
-        if (EVP_PKEY_get_bn_param(pkey, "n", &n) != 1 ||
-            EVP_PKEY_get_bn_param(pkey, "e", &e) != 1) {
-            if (n) BN_free(n);
-            if (e) BN_free(e);
-            return 0;
-        }
-        int e_len = BN_num_bytes(e);
-        int n_len = BN_num_bytes(n);
-        size_t exp_len_field = (e_len <= 255) ? 1 : 3;
-        if (pos + exp_len_field + (size_t)e_len + (size_t)n_len > max_out) {
-            BN_free(n); BN_free(e);
-            return 0;
-        }
-        if (e_len <= 255) {
-            out[pos++] = (uint8_t)e_len;
-        } else {
-            out[pos++] = 0;
-            out[pos++] = (uint8_t)((e_len >> 8) & 0xFF);
-            out[pos++] = (uint8_t)(e_len & 0xFF);
-        }
-        BN_bn2bin(e, &out[pos]); pos += e_len;
-        BN_bn2bin(n, &out[pos]); pos += n_len;
-        BN_free(n); BN_free(e);
-        return pos;
-    } else if (algorithm == 13 || algorithm == 14) { // ECDSA P-256 / P-384: RFC 6605 s4 key = X | Y, each a fixed-width big-endian integer
-        const size_t cl = sig0_ecdsa_coord_len(algorithm); // 32 (alg 13) or 48 (alg 14)
-        if (!sig0_ecdsa_key_matches(pkey, algorithm) || pos + 2 * cl > max_out) return 0;
-        BIGNUM *qx = NULL, *qy = NULL;
-        if (EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_EC_PUB_X, &qx) == 1 &&
-            EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_EC_PUB_Y, &qy) == 1) {
-            const int nx = BN_bn2binpad(qx, &out[pos], (int)cl);
-            const int ny = BN_bn2binpad(qy, &out[pos + cl], (int)cl);
-            BN_free(qx); BN_free(qy);
-            if (nx == (int)cl && ny == (int)cl) {
-                pos += 2 * cl;
-                return pos;
-            }
-            return 0;
-        }
-        BN_free(qx); BN_free(qy);
-        /* OpenSSL 3.0 legacy EVP_PKEY_assign_EC_KEY keys do not export OSSL_PKEY_PARAM_EC_PUB_X/Y */
-        unsigned char *pub = NULL;
-        size_t pub_len = EVP_PKEY_get1_encoded_public_key(pkey, &pub);
-        if (pub && pub_len == 1 + 2 * cl && pub[0] == 0x04) {
-            memcpy(&out[pos], pub + 1, 2 * cl);
-            pos += 2 * cl;
-            OPENSSL_free(pub);
-            return pos;
-        }
-        if (pub) OPENSSL_free(pub);
-        return 0;
-    } else if (algorithm == 15) { // Ed25519 (RFC 8080)
-        size_t raw_len = 32;
-        if (pos + raw_len > max_out) return 0;
-        if (EVP_PKEY_get_raw_public_key(pkey, &out[pos], &raw_len) != 1 || raw_len != 32) {
-            return 0;
-        }
-        pos += raw_len;
-        return pos;
-    } else if (algorithm == DNSSEC_ALG_MLDSA44) { // ML-DSA-44 (draft-westerbaan-dnssec-mldsa): bare FIPS 204 public key
-        size_t raw_len = MLDSA44_PUBKEY_LEN;
-        if (pos + raw_len > max_out || !EVP_PKEY_is_a(pkey, "ML-DSA-44")) return 0;
-        if (EVP_PKEY_get_raw_public_key(pkey, &out[pos], &raw_len) != 1 || raw_len != MLDSA44_PUBKEY_LEN) {
-            return 0;
-        }
-        pos += raw_len;
-        return pos;
-    }
-    return 0;
+/* SIG(0) signs with the algorithms dag has always had: 8, 13, 14, 15 and 18 (the shared key code also does 10 and 16, which
+ * the SIG(0) paths do not take: no behaviour change) */
+bool sig0_algorithm_supported(uint8_t algorithm) {
+    return algorithm == DNSSEC_ALG_RSASHA256 || algorithm == DNSSEC_ALG_ECDSAP256SHA256 || algorithm == DNSSEC_ALG_ECDSAP384SHA384 ||
+           algorithm == DNSSEC_ALG_ED25519 || algorithm == DNSSEC_ALG_MLDSA44;
 }
 
 uint16_t compute_sig0_keytag(const sig0_key_t *key) {
-    if (!key || !key->pkey) return 0;
-    uint8_t rdata[4 + 2048]; // ML-DSA-44 の公開鍵 (1312 オクテット) も入る大きさ
-    size_t rdlen = build_key_rdata_from_pkey(key->pkey, key->algorithm, rdata, sizeof(rdata));
+    if (!key || !key->pkey || !sig0_algorithm_supported(key->algorithm)) return 0;
+    uint8_t rdata[DNSSEC_DNSKEY_RDATA_MAX]; // ML-DSA-44 の公開鍵 (1312 オクテット) も入る大きさ
+    size_t rdlen = dns_dnssec_dnskey_rdata(key->pkey, key->algorithm, 0, rdata, sizeof(rdata));
     if (rdlen == 0) return 0;
-    return compute_dnskey_tag(rdata, rdlen);
+    return dns_dnssec_key_tag(rdata, rdlen);
 }
 
 int sig0_sign_packet(uint8_t *packet, size_t *packet_len, size_t max_len, sig0_key_t *key) {
@@ -2672,100 +2571,13 @@ int sig0_sign_packet(uint8_t *packet, size_t *packet_len, size_t max_len, sig0_k
     to_sign[p + 10] = (uint8_t)(orig_arcount >> 8);
     to_sign[p + 11] = (uint8_t)(orig_arcount & 0xFF);
 
-    // 4. EVP_DigestSign で署名
-    const EVP_MD *md = NULL;
-    if (key->algorithm == 8) {
-        md = EVP_sha256();
-    } else if ((key->algorithm == 13 || key->algorithm == 14) && sig0_ecdsa_key_matches(key->pkey, key->algorithm)) {
-        // RFC 6605 s4: ECDSAP256SHA256 signs with SHA-256 and ECDSAP384SHA384 with SHA-384; the key must be on that algorithm's curve
-        md = key->algorithm == 13 ? EVP_sha256() : EVP_sha384();
-    } else if (key->algorithm == 15) {
-        md = NULL; // Ed25519 requires md = NULL
-    } else if (key->algorithm == DNSSEC_ALG_MLDSA44 && EVP_PKEY_is_a(key->pkey, "ML-DSA-44")) {
-        md = NULL; // pure ML-DSA (FIPS 204 ML-DSA.Sign) over the data with the default empty context string
-    } else {
-        if (to_sign != stack_to_sign) free(to_sign);
-        packet[10] = (uint8_t)(orig_arcount >> 8);
-        packet[11] = (uint8_t)(orig_arcount & 0xFF);
-        return -1;
-    }
-
-    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
-    if (!mdctx) {
-        if (to_sign != stack_to_sign) free(to_sign);
-        packet[10] = (uint8_t)(orig_arcount >> 8);
-        packet[11] = (uint8_t)(orig_arcount & 0xFF);
-        return -1;
-    }
-
-    unsigned char raw_sig[4096]; // ML-DSA-44 の署名は 2420 オクテット
-    size_t raw_sig_len = sizeof(raw_sig);
-    bool ok = false;
-    if (EVP_DigestSignInit(mdctx, NULL, md, NULL, key->pkey) == 1 &&
-        EVP_DigestSign(mdctx, raw_sig, &raw_sig_len, to_sign, to_sign_len) == 1) {
-        ok = true;
-    }
-    EVP_MD_CTX_free(mdctx);
-    if (to_sign != stack_to_sign) free(to_sign);
-    if (!ok) {
-        packet[10] = (uint8_t)(orig_arcount >> 8);
-        packet[11] = (uint8_t)(orig_arcount & 0xFF);
-        return -1;
-    }
-
-    unsigned char sig[4096];
+    // 4. 署名 (dns_dnssec_key.c: RSA/SHA-256 は PKCS#1 v1.5、ECDSA は RFC 6605 §4 の固定幅 r|s、Ed25519 と ML-DSA-44 は pure)
+    uint8_t sig[DNSSEC_SIG_MAX + 32]; // ML-DSA-44 の署名は 2420 オクテット
     size_t sig_len = 0;
-    if (key->algorithm == 13 || key->algorithm == 14) {
-        const size_t cl = sig0_ecdsa_coord_len(key->algorithm); // r and s each fixed-width (RFC 6605 s4)
-        const unsigned char *der_ptr = raw_sig;
-        ECDSA_SIG *sig_obj = d2i_ECDSA_SIG(NULL, &der_ptr, (long)raw_sig_len);
-        if (!sig_obj) {
-            packet[10] = (uint8_t)(orig_arcount >> 8);
-            packet[11] = (uint8_t)(orig_arcount & 0xFF);
-            return -1;
-        }
-        const BIGNUM *r = NULL, *s = NULL;
-        ECDSA_SIG_get0(sig_obj, &r, &s);
-        if (!r || !s) {
-            ECDSA_SIG_free(sig_obj);
-            packet[10] = (uint8_t)(orig_arcount >> 8);
-            packet[11] = (uint8_t)(orig_arcount & 0xFF);
-            return -1;
-        }
-        memset(sig, 0, 2 * cl);
-        if (BN_bn2binpad(r, sig, (int)cl) != (int)cl || BN_bn2binpad(s, sig + cl, (int)cl) != (int)cl) {
-            ECDSA_SIG_free(sig_obj);
-            packet[10] = (uint8_t)(orig_arcount >> 8);
-            packet[11] = (uint8_t)(orig_arcount & 0xFF);
-            return -1;
-        }
-        ECDSA_SIG_free(sig_obj);
-        sig_len = 2 * cl;
-    } else if (key->algorithm == 15) {
-        if (raw_sig_len != 64) {
-            packet[10] = (uint8_t)(orig_arcount >> 8);
-            packet[11] = (uint8_t)(orig_arcount & 0xFF);
-            return -1;
-        }
-        memcpy(sig, raw_sig, 64);
-        sig_len = 64;
-    } else if (key->algorithm == DNSSEC_ALG_MLDSA44) {
-        if (raw_sig_len != MLDSA44_SIG_LEN) {
-            packet[10] = (uint8_t)(orig_arcount >> 8);
-            packet[11] = (uint8_t)(orig_arcount & 0xFF);
-            return -1;
-        }
-        memcpy(sig, raw_sig, MLDSA44_SIG_LEN);
-        sig_len = MLDSA44_SIG_LEN;
-    } else if (key->algorithm == 8) {
-        if (raw_sig_len > sizeof(sig)) {
-            packet[10] = (uint8_t)(orig_arcount >> 8);
-            packet[11] = (uint8_t)(orig_arcount & 0xFF);
-            return -1;
-        }
-        memcpy(sig, raw_sig, raw_sig_len);
-        sig_len = raw_sig_len;
-    } else {
+    int sign_rc = sig0_algorithm_supported(key->algorithm)
+                      ? dns_dnssec_sign(key->pkey, key->algorithm, 0, to_sign, to_sign_len, sig, sizeof(sig), &sig_len) : -1;
+    if (to_sign != stack_to_sign) free(to_sign);
+    if (sign_rc != 0) {
         packet[10] = (uint8_t)(orig_arcount >> 8);
         packet[11] = (uint8_t)(orig_arcount & 0xFF);
         return -1;
