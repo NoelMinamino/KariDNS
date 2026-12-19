@@ -5882,6 +5882,17 @@ static void build_dns_query(uint8_t *buf, size_t *out_len, uint16_t txid, const 
 }
 
 // ----------------------------------------------------------------------------
+/* the send of ipc_reply_flush() in place of sendmsg(2), for the async UDP reply: it records whether the sending thread is inside an RCU read section
+ * (t_rcu_own_observed names its slot and the slot holds an epoch).  ipc_reply_flush() can wait IPC_REPLY_BUDGET_US on a full queue, and the async I/O
+ * thread's slot is one readers_safe() waits on: a send inside the section holds up every writer's grace period for as long (sibling of C1-f) */
+static _Atomic int g_aio_probe_sends, g_aio_probe_in_rcu;
+static ssize_t aio_probe_sendmsg(int fd, const struct msghdr *m, int flags) {
+    if (t_rcu_own_observed && atomic_load_explicit(t_rcu_own_observed, memory_order_acquire) != RCU_EPOCH_IDLE)
+        atomic_fetch_add(&g_aio_probe_in_rcu, 1);
+    atomic_fetch_add(&g_aio_probe_sends, 1);
+    return sendmsg(fd, m, flags);
+}
+
 // 16. async_io_pool & enqueue_async_io_task Test
 // ----------------------------------------------------------------------------
 static void test_async_io_pool_and_tasks(void) {
@@ -5977,6 +5988,11 @@ static void test_async_io_pool_and_tasks(void) {
     udp_task.qclass = 1;
     udp_task.snap = &snap;
 
+    /* the reply is sent outside the async thread's RCU read section (before: ipc_reply_flush() inside it) */
+    ssize_t (*saved_send)(int, const struct msghdr *, int) = g_ipc_sendmsg_fn;
+    atomic_store(&g_aio_probe_sends, 0);
+    atomic_store(&g_aio_probe_in_rcu, 0);
+    g_ipc_sendmsg_fn = aio_probe_sendmsg;
     bool enq_ok = enqueue_async_io_task(&udp_task) == ASYNC_ADMIT_OK;
     assert(enq_ok == true);
 
@@ -5990,6 +6006,9 @@ static void test_async_io_pool_and_tasks(void) {
     assert(prc > 0);
     ssize_t got_udp = recv(sp_udp[1], rx_resp, sizeof(rx_resp), 0);
     assert(got_udp > (ssize_t)sizeof(udp_ipc_t));
+    g_ipc_sendmsg_fn = saved_send;
+    assert(atomic_load(&g_aio_probe_sends) == 1);
+    assert(atomic_load(&g_aio_probe_in_rcu) == 0);   /* 0 sends inside the read section */
     close(sp_udp[0]);
     close(sp_udp[1]);
 
