@@ -51,7 +51,7 @@ VERSION_ARG="${1:-}"; . packaging/version.sh   # the file VERSION when no number
 OUT_DIR="${2:-./dist}"
 . packaging/freebsd/pkg_files.sh
 
-ARCH=$(pkg config ABI 2>/dev/null || echo "FreeBSD:$(uname -r | cut -d. -f1):$(uname -m)")
+ARCH=$(pkg_abi)
 ABI_SUFFIX=$(echo "$ARCH" | tr ':' '-')
 
 if [ "$BUILD" = yes ]; then
@@ -178,7 +178,7 @@ rm -f "${MANIFEST_DIR}"/deps.txt "${MANIFEST_DIR}"/files.txt "${MANIFEST_DIR}"/d
 echo "==> Creating FreeBSD pkg..."
 pkg create -m "${MANIFEST_DIR}" -r "${STAGE_DIR}" -o "${OUT_DIR}"
 
-# Rename pkg to include ABI suffix (e.g. karidns-1.0.0-FreeBSD-14-amd64.pkg / karidns-1.0.0-FreeBSD-15-amd64.pkg)
+# Rename pkg to include ABI suffix (e.g. karidns-1.0.0-FreeBSD-14-amd64.pkg / karidns-1.0.0-FreeBSD-15-amd64.pkg / karidns-1.0.0-FreeBSD-15-aarch64.pkg)
 PKG_DEFAULT="${OUT_DIR}/${PKG_NAME}-${VERSION}.pkg"
 PKG_TARGET="${OUT_DIR}/${PKG_NAME}-${VERSION}-${ABI_SUFFIX}.pkg"
 if [ -f "$PKG_DEFAULT" ]; then

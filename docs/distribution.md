@@ -12,7 +12,7 @@ Report problems with a package as an issue at <https://github.com/NoelMinamino/K
 
 | OS / Platform | Artifact | Included Binaries / Assets | Installation Method |
 |---|---|---|---|
-| **FreeBSD** 14.x / 15.x (amd64) | `karidns-?.?.?-FreeBSD-14-amd64.pkg`, `karidns-?.?.?-FreeBSD-15-amd64.pkg`; with a database loader: `karidns-sqlite3-?.?.?-FreeBSD-14-amd64.pkg`, `karidns-postgresql-...`, `karidns-db-...`, each for FreeBSD 14 and 15 (see [§2.5](#25-packages-with-the-database-loader)); the daemons on top of a database package: `karidns-signer-...` ([§2.6](#26-the-signer-package)) and `karidns-webadmin-...` ([§2.7](#27-the-webadmin-package)) | `karidns`, `karictl`, `karicheck`, `karidns-tapstat`, `dag`, sample configs, rc.d script, manual pages and manuals (database packages: `karidns-dbloader`, `karidns-zone` and the SQL files) | `pkg add` |
+| **FreeBSD** 14.x / 15.x (amd64), 15.x (aarch64) | `karidns-?.?.?-FreeBSD-14-amd64.pkg`, `karidns-?.?.?-FreeBSD-15-amd64.pkg`, `karidns-?.?.?-FreeBSD-15-aarch64.pkg` (FreeBSD 14 is amd64 only; the aarch64 packages are built by hand on a FreeBSD 15 arm64 host and attached to a release when they are ready, so a release may have none); with a database loader: `karidns-sqlite3-?.?.?-FreeBSD-14-amd64.pkg`, `karidns-postgresql-...`, `karidns-db-...`, each for FreeBSD 14 and 15 amd64 and, when published, FreeBSD 15 aarch64 (see [§2.5](#25-packages-with-the-database-loader)); the daemons on top of a database package: `karidns-signer-...` ([§2.6](#26-the-signer-package)) and `karidns-webadmin-...` ([§2.7](#27-the-webadmin-package)) | `karidns`, `karictl`, `karicheck`, `karidns-tapstat`, `dag`, sample configs, rc.d script, manual pages and manuals (database packages: `karidns-dbloader`, `karidns-zone` and the SQL files) | `pkg add` |
 | **Linux (RPM)** RHEL 9 / Rocky / AlmaLinux / Fedora (x86_64) | `dag-?.?.?-1.el9.x86_64.rpm` | `dag`, `dnsqps`, `dag(1)`, `dnsqps(1)` | `dnf install` / `rpm -ivh` |
 | **Linux (DEB)** Ubuntu / Debian (amd64) | `dag_?.?.?_amd64.deb` | `dag`, `dnsqps`, `dag(1)`, `dnsqps(1)` | `dpkg -i` |
 | **Linux (RPM)** RHEL 9 / Rocky / AlmaLinux / Fedora (aarch64) | `dag-?.?.?-1.el9.aarch64.rpm` | as the x86_64 rpm | `dnf install` / `rpm -ivh` |
@@ -46,6 +46,9 @@ pkg add https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/karidns
 
 # For FreeBSD 15.x
 pkg add https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/karidns-?.?.?-FreeBSD-15-amd64.pkg
+
+# For FreeBSD 15.x on aarch64 (Raspberry Pi 4 and newer, Ampere, Apple Silicon VMs; only when the release has the file)
+pkg add https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/karidns-?.?.?-FreeBSD-15-aarch64.pkg
 ```
 
 Use `pkg add -f` to replace an already installed version in place.
@@ -138,7 +141,7 @@ The release workflow builds and publishes all four packages for each FreeBSD ver
 
 ```sh
 sh packaging/freebsd/build_pkg.sh --db sqlite3 "" ./dist          # the number of the file VERSION
-pkg add ./dist/karidns-sqlite3-0.7.1-FreeBSD-15-amd64.pkg
+pkg add ./dist/karidns-sqlite3-0.7.1-FreeBSD-15-amd64.pkg                   # FreeBSD-15-aarch64.pkg on an arm64 host
 ```
 
 `pkg add` of a downloaded file does not fetch dependencies: install `libidn2` and `sqlite3` (or `postgresqlNN-client`) first, as in §2.1. The packages with a loader also install the SQL files that create the KariDNS tables and triggers (`/usr/local/share/karidns/db/`, for example `sqlite3 /var/db/karidns/zones.sqlite3 < /usr/local/share/karidns/db/karidns_ext.sqlite3.sql`) and the manual. `karidns` refuses a `database { driver x; }` that the installed loader does not have, and `karicheck db` in the plain package says `DB support is not installed`. To go from one package to another, remove the installed one first (`pkg delete karidns`) and install the other; the configuration files you created are not touched.
@@ -257,6 +260,8 @@ Each release has a `SHA256SUMS.txt` file with the SHA-256 checksums of all relea
 ```sh
 # FreeBSD
 sha256 -c "$(grep ' karidns-?.?.?-FreeBSD-15-amd64.pkg$' SHA256SUMS.txt | cut -d' ' -f1)" karidns-?.?.?-FreeBSD-15-amd64.pkg
+# FreeBSD 15 aarch64 (when the release has the file)
+sha256 -c "$(grep ' karidns-?.?.?-FreeBSD-15-aarch64.pkg$' SHA256SUMS.txt | cut -d' ' -f1)" karidns-?.?.?-FreeBSD-15-aarch64.pkg
 
 # Linux
 sha256sum --ignore-missing -c SHA256SUMS.txt

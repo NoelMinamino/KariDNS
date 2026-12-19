@@ -83,6 +83,30 @@ To look at a package without installing it: `pkg info -F <file>`, `pkg info -l -
 3. The release workflow (`.github/workflows/release.yml`, started by the pushed tag only) calls the reusable build `.github/workflows/release-build.yml`, which starts with the job "Check the tag against the file VERSION": it runs `tests/run_version_test.sh` and **refuses a tag that is not `v` + the number of `VERSION`** (the fix is `make set-version`, a new commit, and the tag on that commit). Then it builds and tests the packages of every platform with the number without its `v` (each build runs `./configure --march=none`: the baseline instruction set, not the CPU of the build host), and then `release.yml` publishes a draft release with the files and `SHA256SUMS.txt` and pushes the formula to the Homebrew tap (the only job with `contents: write` and the tap token).
 4. Check the draft release and publish it.
 
+**FreeBSD 15 aarch64 packages** are not built by the release workflow (GitHub has no FreeBSD arm64 runner at hardware speed); they are built by hand on a FreeBSD 15 arm64 host (a Raspberry Pi 4 or newer, or a VM on Apple Silicon) and attached to the draft release. They are **optional**: a release that has only the amd64 packages is complete, and FreeBSD 14 is amd64 only. Release steps 1 to 3 come first (the tag exists and the draft release has the amd64 files and `SHA256SUMS.txt`); then, as an ordinary user on the arm64 host, in a clean checkout of the tag with `node24`, `npm-node24`, `bind-tools`, `sqlite3`, `postgresql17-client` and `libidn2` installed:
+
+```sh
+sh tests/run_install_test.sh; sh tests/run_md2man_test.sh
+sh tests/run_signer_pkg_test.sh; sh tests/run_webadmin_pkg_test.sh     # the checks before the release, as above
+mkdir dist
+sh packaging/freebsd/build_pkg.sh --db none "" ./dist
+sh packaging/freebsd/build_pkg.sh --db sqlite3 "" ./dist
+sh packaging/freebsd/build_pkg.sh --db postgresql "" ./dist
+sh packaging/freebsd/build_pkg.sh --db both "" ./dist
+sh packaging/freebsd/build_signer_pkg.sh "" ./dist
+sh packaging/freebsd/build_webadmin_pkg.sh "" ./dist
+```
+
+The scripts are the ones of the amd64 build; the ABI in the file names comes from `pkg config ABI` (`pkg_abi` in `packaging/freebsd/pkg_files.sh`, which spells the machine `aarch64`, not `arm64`), so the six files are `karidns-X.Y.Z-FreeBSD-15-aarch64.pkg`, `karidns-sqlite3-...`, `karidns-postgresql-...`, `karidns-db-...`, `karidns-signer-...` and `karidns-webadmin-...`. Check that every file name ends in `-FreeBSD-15-aarch64.pkg` and that `pkg info -F FILE` shows `Architecture: FreeBSD:15:aarch64`. Then append their checksums to the release file and attach everything (the draft stays a draft until all are there):
+
+```sh
+(cd dist && sha256 -r *-FreeBSD-15-aarch64.pkg | awk '{ print $1 "  " $2 }') >> SHA256SUMS.txt   # after downloading the draft's SHA256SUMS.txt: "hash  name", two spaces, as sha256sum writes
+gh release upload vX.Y.Z dist/*-FreeBSD-15-aarch64.pkg --clobber
+gh release upload vX.Y.Z SHA256SUMS.txt --clobber
+```
+
+Nothing is installed on the build host (no `pkg add`), and the work goes to a tmpfs or a disk that may be written to.
+
 **A test build of the packages** is the workflow `.github/workflows/release-test.yml` (Actions, "Release test build", Run workflow; or `gh workflow run release-test.yml --ref <branch> -f version=0.0.1`). It calls the same `release-build.yml` with the version typed in, keeps the packages as the artifacts of the run (`freebsd-*-packages`, `freebsd-*-db-packages`, `linux-packages-x86_64`, `linux-packages-aarch64`, `macos-*-packages`, `windows-packages`; download them with `gh run download <run-id>`) and publishes nothing: it has read-only permissions and no secret, so it creates no release and does not touch the Homebrew tap. A number other than `VERSION` only gives a warning. GitHub starts a workflow by hand only when its file is on the default branch: a change to `release-test.yml` or `release-build.yml` is tried right after it was merged, from `main`.
 
 **The zone store's format.** A release that changes the format of the zone store (`STORE_FORMAT_VERSION` in `dns_store.h`) or of `settings.dat` says so in its release notes and its upgrade notes: the first start quarantines the old store, so the secondaries lose their stored copies, their expire clocks and the settings their primaries sent (they start as before 0.7: their file or nothing, then a transfer), and the database zones are read from the database again (karidns(8) "Secondary zones: the copies in the zone store", "The store is the only copy").

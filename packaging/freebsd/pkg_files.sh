@@ -43,3 +43,12 @@ pkg_files() {
     done
     echo
 }
+
+# pkg_abi   print the package ABI string (FreeBSD:15:aarch64): `pkg config ABI` when pkg is there, else built from uname.  uname -m gives arm64
+#           on FreeBSD/arm64, while the pkg ABI says aarch64; other machine names (amd64, ...) are kept as they are.
+pkg_abi() {
+    pkg config ABI 2>/dev/null && return 0
+    _m=$(uname -m)
+    [ "$_m" = arm64 ] && _m=aarch64
+    echo "FreeBSD:$(uname -r | cut -d. -f1):$_m"
+}
