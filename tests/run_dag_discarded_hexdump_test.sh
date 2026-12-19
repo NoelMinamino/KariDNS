@@ -44,7 +44,7 @@ if [ "$(id -u)" = "0" ]; then
     PROG_USER_OPT="program-user \"nobody\";"
 fi
 cat > "$TMP_DIR/k.conf" <<CONF
-options { port $PORT; bind-address { 127.0.0.1; }; pid-file "none"; $USER_OPT allow-program-zones yes; };
+options { port $PORT; bind-address { 127.0.0.1; }; pid-file "none"; $USER_OPT allow-program-zones yes; program-zone-mode free; };
 zone "anomaly.test" { type program; program "$TMP_DIR/mock.pl"; $PROG_USER_OPT
     program-max-failures 500; disable-auto-tc-flag yes; };
 CONF

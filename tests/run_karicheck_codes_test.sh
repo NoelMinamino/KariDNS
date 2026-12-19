@@ -135,12 +135,16 @@ while [ $i -le 130 ]; do
 done
 fx conf.xfr-source.limit conf "$T/xfr.conf"
 # more than 256 program zones (0.6.2: the plugin supervisor has room for 256)
-i=1; printf 'options { allow-program-zones yes; };\n' > "$T/prog.conf"
+i=1; printf 'options { allow-program-zones yes; program-zone-mode free; };\n' > "$T/prog.conf"
 while [ $i -le 257 ]; do
     printf 'zone "p%d.test" { type program; program "/bin/sh"; };\n' $i >> "$T/prog.conf"
     i=$((i + 1))
 done
 fx conf.zone.program-count conf "$T/prog.conf"
+# 0.8 A2: program-zone-mode guarded (the default) needs a user of its own for each plugin: not written, the user of options, an account this host does not have
+cfix conf.zone.program-user-unset 'options { allow-program-zones yes; }; zone "p.test" { type program; program "/bin/sh"; };'
+cfix conf.zone.program-user-same 'options { user "nobody"; allow-program-zones yes; }; zone "p.test" { type program; program "/bin/sh"; program-user "nobody"; };'
+cfix conf.zone.program-user-unknown 'options { allow-program-zones yes; }; zone "p.test" { type program; program "/bin/sh"; program-user "no-such-user-karidns-test"; };'
 # the list of source addresses (karidns.conf.sample used to print it with its notify-source; the sample no longer sets one, review karidns.conf.sample [6])
 cfix conf.xfr-source.list 'options { notify-source 192.0.2.1; transfer-source 192.0.2.2; };'
 
@@ -312,10 +316,12 @@ echo "== every code is printed by some test"
 sort -u "$LOG" > "$T/seen.txt"
 perl tests/check_diag_codes.pl --list | sort -u > "$T/all.txt"
 # no run prints these: out of memory, failing system calls, the machine's host name, a reconfig of a running karidns, and checks that the
-# configuration parser makes unreachable
+# configuration parser makes unreachable; conf.zone.program-user-gid needs two accounts of different uids with one primary group, which a host does not
+# have to offer (program_zone_guard_check() is run against a table of accounts by test_config_directives)
 cat > "$T/exc.txt" <<'EOF'
 conf.database.no-driver
 conf.database.server-id-host
+conf.zone.program-user-gid
 conf.directory.changed
 conf.zone.transfer-key-undefined
 db.settings.combined
@@ -372,7 +378,7 @@ db.identity.root
 db.identity.user
 EOF
 # printed only by a run by another user than root (root can read every file)
-printf 'conf.database.file-unreadable\n' > "$T/nonroot.txt"
+printf 'conf.database.file-unreadable\nconf.program-zones.not-root\n' > "$T/nonroot.txt"
 cp "$T/exc.txt" "$T/skip.txt"
 [ $IS_ROOT = 0 ] || cat "$T/nonroot.txt" >> "$T/skip.txt"
 [ $IS_ROOT = 1 ] || cat "$T/root.txt" >> "$T/skip.txt"

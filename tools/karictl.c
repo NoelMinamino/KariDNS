@@ -402,6 +402,8 @@ static void karictl_usage(FILE *fp, const char *argv0) {
         "                              go on with (--after).  -f here is the format; before the command it is the\n"
         "                              configuration file\n"
         "  ipcstats                    the queries and replies lost between the Frontend routers and the Backend workers, as ipc.<name>=<n> lines\n"
+        "  plugins [zone [view]]       the plugin of each program zone: state, pid, user, starts, queries waiting, dropped past\n"
+        "                              program-max-waiting, timeouts, failures (one line each, key=value)\n"
         "  dbstatus [zone [view]]      the database loader, the last batch, the zones of the database\n"
         "  store [-j | -k] [zone <name> [view]]\n"
         "                              the zone store (database zones kept on disk): state, zones, attaches, cold queries, cache,\n"
@@ -731,6 +733,75 @@ static int ipc_fetch(const char *conf_path, const char *cli_sock, ipc_ctr_t *c, 
     return ipc_parse(text, c, cap);
 }
 
+
+/* 0.8 A2: the program zones' plugins (`plugins`: one line per zone, "zone=... view=... mode=... state=... key=value ...", text, so that a server of another version only has
+ * more or fewer keys).  Best effort for `stats`: a server that does not know the command answers ERROR and nothing is shown. */
+#define PLUGIN_ROWS_MAX 256
+typedef struct {
+    char zone[256], view[64], mode[16], state[16], user[48], last_exit[24], breaker[8];
+    long pid;
+    unsigned long long starts, waiting, max_waiting, dropped_cap, timeouts, failures;
+} plugin_row_t;
+
+/* Parses the reply text into r[]; returns how many rows (0 for an ERROR reply or no program zone). */
+static int plugin_parse(const char *text, plugin_row_t *r, int cap) {
+    int n = 0;
+    for (const char *p = text; *p && n < cap; ) {
+        const char *nl = strchr(p, '\n');
+        if (!nl) break;
+        if (strncmp(p, "zone=", 5) == 0) {
+            plugin_row_t *row = &r[n];
+            memset(row, 0, sizeof(*row));
+            for (const char *t = p; t < nl; ) {
+                const char *sp = memchr(t, ' ', (size_t)(nl - t));
+                const char *te = sp ? sp : nl;
+                const char *eq = memchr(t, '=', (size_t)(te - t));
+                if (eq) {
+                    const size_t kl = (size_t)(eq - t), vl = (size_t)(te - eq - 1);
+                    char v[300];
+                    snprintf(v, sizeof(v), "%.*s", (int)(vl < sizeof(v) - 1 ? vl : sizeof(v) - 1), eq + 1);
+                    if (kl == 4 && strncmp(t, "zone", 4) == 0) snprintf(row->zone, sizeof(row->zone), "%s", v);
+                    else if (kl == 4 && strncmp(t, "view", 4) == 0) snprintf(row->view, sizeof(row->view), "%s", strcmp(v, "-") == 0 ? "" : v);
+                    else if (kl == 4 && strncmp(t, "mode", 4) == 0) snprintf(row->mode, sizeof(row->mode), "%s", v);
+                    else if (kl == 5 && strncmp(t, "state", 5) == 0) snprintf(row->state, sizeof(row->state), "%s", v);
+                    else if (kl == 4 && strncmp(t, "user", 4) == 0) snprintf(row->user, sizeof(row->user), "%s", v);
+                    else if (kl == 9 && strncmp(t, "last_exit", 9) == 0) snprintf(row->last_exit, sizeof(row->last_exit), "%s", v);
+                    else if (kl == 7 && strncmp(t, "breaker", 7) == 0) snprintf(row->breaker, sizeof(row->breaker), "%s", v);
+                    else if (kl == 3 && strncmp(t, "pid", 3) == 0) row->pid = strtol(v, NULL, 10);
+                    else if (kl == 6 && strncmp(t, "starts", 6) == 0) row->starts = strtoull(v, NULL, 10);
+                    else if (kl == 7 && strncmp(t, "waiting", 7) == 0) row->waiting = strtoull(v, NULL, 10);
+                    else if (kl == 11 && strncmp(t, "max_waiting", 11) == 0) row->max_waiting = strtoull(v, NULL, 10);
+                    else if (kl == 11 && strncmp(t, "dropped_cap", 11) == 0) row->dropped_cap = strtoull(v, NULL, 10);
+                    else if (kl == 8 && strncmp(t, "timeouts", 8) == 0) row->timeouts = strtoull(v, NULL, 10);
+                    else if (kl == 8 && strncmp(t, "failures", 8) == 0) row->failures = strtoull(v, NULL, 10);
+                }
+                t = te < nl ? te + 1 : nl;
+            }
+            n++;
+        }
+        p = nl + 1;
+    }
+    return n;
+}
+
+static int plugin_fetch(const char *conf_path, const char *cli_sock, plugin_row_t *r, int cap) {
+    int rc = 0;
+    int sock = karictl_open_session(conf_path, cli_sock, &rc);
+    if (sock < 0) return 0;
+    static const char cmd[] = "plugins\n";
+    send(sock, cmd, sizeof(cmd) - 1, 0);
+    static char text[PLUGIN_ROWS_MAX * 420 + 64];
+    size_t got = 0;
+    while (got < sizeof(text) - 1) {
+        ssize_t n = ctl_recv(sock, text + got, sizeof(text) - 1 - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    text[got] = '\0';
+    close(sock);
+    return plugin_parse(text, r, cap);
+}
+
 static const char *stats_rcode_name(int r) {
     static const char *const n[16] = { "NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED", "YXDOMAIN", "YXRRSET",
                                        "NXRRSET", "NOTAUTH", "NOTZONE", "DSOTYPENI", "RCODE12", "RCODE13", "RCODE14", "RCODE15" };
@@ -766,7 +837,44 @@ static void prom_family(const char *name, const char *type, const char *help) {
     printf("# HELP %s %s\n# TYPE %s %s\n", name, help, name, type);
 }
 
-static void prom_server(const karidns_status_t *st, const karidns_stats_total_t *t, const ipc_ctr_t *ipc, int nipc) {
+static void prom_plugins(const plugin_row_t *pl, int npl) {
+    if (npl <= 0) return;
+    static const struct { const char *name, *type, *help; } fam[] = {
+        { "karidns_plugin_up", "gauge", "1 when the plugin process of a program zone is up, 0 when it is down, refused or being started." },
+        { "karidns_plugin_restarts_total", "counter", "Starts of a program zone's plugin after its first one (it ended, was killed at program-max-failures, or was replaced)." },
+        { "karidns_plugin_waiting", "gauge", "Queries that hold or wait for a program zone's plugin now (program-max-waiting is the cap)." },
+        { "karidns_plugin_dropped_cap_total", "counter", "Queries dropped unanswered because program-max-waiting queries were already waiting for the plugin." },
+        { "karidns_plugin_timeouts_total", "counter", "Exchanges with a program zone's plugin that ran out of program-timeout." },
+        { "karidns_plugin_failures_total", "counter", "Exchanges with a program zone's plugin that failed (a timeout is one); program-max-failures in a row end the plugin." },
+    };
+    for (size_t f = 0; f < sizeof(fam) / sizeof(fam[0]); f++) {
+        prom_family(fam[f].name, fam[f].type, fam[f].help);
+        for (int i = 0; i < npl; i++) {
+            unsigned long long v = f == 0 ? (strcmp(pl[i].state, "up") == 0) : f == 1 ? (pl[i].starts > 0 ? pl[i].starts - 1 : 0) : f == 2 ? pl[i].waiting
+                                 : f == 3 ? pl[i].dropped_cap : f == 4 ? pl[i].timeouts : pl[i].failures;
+            printf("%s{zone=", fam[f].name); prom_lv(pl[i].zone); printf(",view="); prom_lv(pl[i].view); printf("} %llu\n", v);
+        }
+    }
+}
+
+static void json_plugins(const plugin_row_t *pl, int npl) {
+    if (npl <= 0) return;
+    printf(",\"plugins\":[");
+    for (int i = 0; i < npl; i++) {
+        printf("%s{\"zone\":", i ? "," : ""); json_str(pl[i].zone);
+        printf(",\"view\":"); json_str(pl[i].view);
+        printf(",\"mode\":"); json_str(pl[i].mode);
+        printf(",\"state\":"); json_str(pl[i].state);
+        printf(",\"user\":"); json_str(pl[i].user);
+        printf(",\"last_exit\":"); json_str(pl[i].last_exit);
+        printf(",\"pid\":%ld,\"starts\":%llu,\"restarts\":%llu,\"waiting\":%llu,\"max_waiting\":%llu,\"dropped_cap\":%llu,"
+               "\"timeouts\":%llu,\"failures\":%llu,\"breaker_open\":%s}", pl[i].pid, pl[i].starts, pl[i].starts > 0 ? pl[i].starts - 1 : 0, pl[i].waiting, pl[i].max_waiting,
+               pl[i].dropped_cap, pl[i].timeouts, pl[i].failures, strcmp(pl[i].breaker, "open") == 0 ? "true" : "false");
+    }
+    printf("]");
+}
+
+static void prom_server(const karidns_status_t *st, const karidns_stats_total_t *t, const ipc_ctr_t *ipc, int nipc, const plugin_row_t *pl, int npl) {
     uint64_t unzoned = 0;
     for (int r = 0; r < KARIDNS_STATS_RCODES; r++) unzoned += t->unzoned_responses[r];
     prom_family("karidns_build_info", "gauge", "The running KariDNS version (value 1).");
@@ -864,6 +972,7 @@ static void prom_server(const karidns_status_t *st, const karidns_stats_total_t 
         prom_family("karidns_ipc_events_total", "counter", "Queries and replies handled or lost between the Frontend routers and the Backend workers (worker.spilled: taken by another worker because the first one's queue was full; the others with dropped or a bad message are losses, see karictl ipcstats).");
         for (int i = 0; i < nipc; i++) { printf("karidns_ipc_events_total{event="); prom_lv(ipc[i].name); printf("} %llu\n", ipc[i].v); }
     }
+    prom_plugins(pl, npl);
     prom_family("karidns_alerts_active", "gauge", "Threshold alerts (options and zone alerts blocks) that are raised now.");
     printf("karidns_alerts_active %llu\n", ULL(t->alerts_active));
     prom_family("karidns_alerts_zones", "gauge", "Zones with an alerts block that the last check looked at.");
@@ -874,7 +983,7 @@ static void prom_server(const karidns_status_t *st, const karidns_stats_total_t 
     printf("karidns_alerts_build_seconds %.6f\n", (double)t->alerts_build_us / 1e6);
 }
 
-static void json_server(const karidns_status_t *st, const karidns_stats_total_t *t, const ipc_ctr_t *ipc, int nipc) {
+static void json_server(const karidns_status_t *st, const karidns_stats_total_t *t, const ipc_ctr_t *ipc, int nipc, const plugin_row_t *pl, int npl) {
     printf("\"server\":{\"version\":"); json_str(st->version);
     printf(",\"boot_time\":%lld,\"last_configured_time\":%lld,\"zones\":%d,\"worker_threads\":%d,\"transfers_running\":%d,"
            "\"tcp_clients\":%d,\"tcp_clients_high_water\":%d",
@@ -913,6 +1022,7 @@ static void json_server(const karidns_status_t *st, const karidns_stats_total_t 
         for (int i = 0; i < nipc; i++) { printf("%s", i ? "," : ""); json_str(ipc[i].name); printf(":%llu", ipc[i].v); }
         printf("}");
     }
+    json_plugins(pl, npl);
     printf(",\"notify\":{\"sent\":%llu,\"acknowledged\":%llu}", ULL(t->notify_sent), ULL(t->notify_ack));
     printf(",\"transfers_in\":{\"axfr\":%llu,\"ixfr\":%llu,\"failures\":%llu}", ULL(t->axfr_success), ULL(t->ixfr_success), ULL(t->xfer_failed));
     printf(",\"wirecache\":{\"hit\":%llu,\"miss\":%llu},\"reload_failures\":%llu,\"alerts_active\":%llu,\"alerts_zones\":%llu,"
@@ -1186,6 +1296,8 @@ static int karictl_stats(const char *conf_path, const char *cli_sock, const stat
     st.version[sizeof(st.version) - 1] = '\0';
     ipc_ctr_t ipc[IPC_CTR_MAX];
     const int nipc = ipc_fetch(conf_path, cli_sock, ipc, IPC_CTR_MAX);
+    static plugin_row_t plugins[PLUGIN_ROWS_MAX];
+    const int nplugins = plugin_fetch(conf_path, cli_sock, plugins, PLUGIN_ROWS_MAX);
 
     const bool full = !o->zone && !o->pattern && !o->after && o->limit == 0;   /* every zone: the views can be summed */
     stats_view_t views[STATS_VIEWS_MAX];
@@ -1203,7 +1315,7 @@ static int karictl_stats(const char *conf_path, const char *cli_sock, const stat
         nviews = 0;
         views_overflow = false;
         zbuf_free(&zb);
-        if (o->json) { printf("{"); json_server(&st, &tot, ipc, nipc); printf(",\"zones\":["); }
+        if (o->json) { printf("{"); json_server(&st, &tot, ipc, nipc, plugins, nplugins); printf(",\"zones\":["); }
         unsigned long sent = 0;
         bool first_zone = true;
         char cursor[KARIDNS_OBSPAGE_CURSOR_MAX + 8] = "", next[KARIDNS_OBSPAGE_CURSOR_MAX + 8] = "";
@@ -1270,7 +1382,7 @@ static int karictl_stats(const char *conf_path, const char *cli_sock, const stat
                 if (truncated) { printf(",\"more\":true,\"after\":"); json_str(cursor); }
                 printf("}\n");
             } else {
-                prom_server(&st, &tot, ipc, nipc);
+                prom_server(&st, &tot, ipc, nipc, plugins, nplugins);
                 prom_zones(&zb);
                 if (full && !views_overflow) prom_views(views, nviews);
                 if (truncated) printf("# more zones: karictl stats --after %s\n", cursor);
@@ -1557,6 +1669,21 @@ int main(int argc, char **argv) {
             else
                 fprintf(stderr, "Invalid status response (%zu bytes, expected %zu; karictl and karidns versions differ?)\n",
                         total, expected_len);
+            close(sock);
+            return 3;
+        }
+    } else if (strcmp(argv[optind], "plugins") == 0) {
+        /* 0.8 A2: the lines of the server, as they are (the server closes the connection after the reply) */
+        static char pbuf[PLUGIN_ROWS_MAX * 420 + 64];
+        size_t total = 0;
+        while (total < sizeof(pbuf) - 1) {
+            r = ctl_recv(sock, pbuf + total, sizeof(pbuf) - 1 - total);
+            if (r <= 0) break;
+            total += (size_t)r;
+        }
+        pbuf[total] = '\0';
+        printf("%s", pbuf);
+        if (total == 0 || strncmp(pbuf, "ERROR", 5) == 0) {
             close(sock);
             return 3;
         }

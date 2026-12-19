@@ -84,7 +84,7 @@ karicheck_case "D-22 localhost and localnets (built-in names since the ACL batch
 karicheck_case "D-22 acl accepted" conf 0 "is valid" \
     "acl \"xfr\" { 192.0.2.0/24; none; }; zone \"acl.example\" { type master; file \"$TMP_DIR/acl.example.zone\"; allow-transfer { xfr; }; };"
 karicheck_case "D-23 type Master checked" zones 0 "Checked 1 zones (1 skipped)" \
-    "options { allow-program-zones yes; };
+    "options { allow-program-zones yes; program-zone-mode free; };
 zone \"acl.example\" { type Master; file \"$TMP_DIR/acl.example.zone\"; };
 zone \"prog.example\" { type Program; program \"/bin/cat\"; };"
 

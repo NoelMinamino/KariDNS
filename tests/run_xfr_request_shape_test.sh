@@ -89,7 +89,7 @@ CLOSED=$(kari_port 1 $((PORT + 1)))     # nothing listens there: the forwarder o
 # write_conf EXTRA: the configuration, with EXTRA among the options.  sz.test is a secondary whose primary does not answer: a zone without data
 write_conf() {
 cat > "$T/k.conf" <<EOF
-options { port $PORT; bind-address { 127.0.0.1; }; pid-file "none"; allow-program-zones yes; $USER_OPT $1 };
+options { port $PORT; bind-address { 127.0.0.1; }; pid-file "none"; allow-program-zones yes; program-zone-mode free; $USER_OPT $1 };
 key "k1" { algorithm hmac-sha256; secret "$SECRET"; };
 zone "ax.test" { type master; file "$T/ax.zone"; allow-transfer { 127.0.0.1; }; };
 zone "kz.test" { type master; file "$T/kz.zone"; allow-transfer { key "k1"; }; };

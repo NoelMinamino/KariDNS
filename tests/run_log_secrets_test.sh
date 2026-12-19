@@ -119,7 +119,7 @@ include "$T/keys.conf";
 options {
     directory "$T/pdir"; user "nobody"; group "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PP;
     cookie-secret "$COOKIE_HEX";
-    allow-program-zones yes;
+    allow-program-zones yes; program-zone-mode free;
     database { driver sqlite3; database-file "$T/db/z.db"; loader-user "nobody"; loader-path "$T/karidns-dbloader"; memory-limit 64m; acl-ceiling { 127.0.0.1; }; };
 };
 control-channel { socket "$T/p.sock"; algorithm hmac-sha256; secret "$CTL_B64"; };

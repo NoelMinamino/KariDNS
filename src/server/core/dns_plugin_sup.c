@@ -30,16 +30,32 @@
 #include <strings.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #ifdef __FreeBSD__
 #include <sys/capsicum.h>
 #include <sys/procdesc.h>
+#include <sys/procctl.h>
+#include <sys/sysctl.h>
+#include <sys/user.h>
+#endif
+
+/* 0.8 A2: program-zone-mode guarded needs procctl(PROC_NO_NEW_PRIVS_CTL) (FreeBSD 14): a build without it refuses to start a plugin in guarded mode (fail closed) */
+#if defined(__FreeBSD__) && defined(PROC_NO_NEW_PRIVS_CTL) && defined(PROC_NO_NEW_PRIVS_ENABLE)
+#define PLUG_HAVE_NO_NEW_PRIVS 1
 #endif
 
 int g_plug_ctrl_fd = -1;
+
+/* 0.8 A2: the limits of a guarded plugin (the user is its own: NPROC counts that user's processes only).  RLIMIT_CPU is not set: a long-lived plugin would die of
+ * SIGXCPU in the end (cumulative CPU seconds); program-timeout bounds one answer.  Fixed in 0.8 (configurable later). */
+#define PLUG_RLIMIT_NOFILE 64
+#define PLUG_RLIMIT_NPROC 32
+#define PLUG_RLIMIT_AS ((rlim_t)2 << 30)   /* 2 GiB of address space */
 
 
 /* One record, with nfd descriptors (SCM_RIGHTS), on the non-blocking datagram socket of the pair.  A full socket buffer is waited for at most
@@ -169,6 +185,122 @@ static void m_stop_proc(plug_sup_t *s, pid_t pid, int pd) {
   }
 }
 
+/* ---- 0.8 A2: the descendants of a guarded plugin ----
+ * A plugin may fork children, and a child may call setsid() or fork twice and leave its process group, so that nothing of the plugin's own is left to name it.  What the
+ * plugin's user owns is the one thing they all keep: every guarded plugin has a user of its own (program_zone_guard_check()), so "every process of that uid" is exactly
+ * the plugin and what it started.  When a plugin stops, ends or is killed (program-max-failures), the manager kills its process group, and then runs a short helper that
+ * becomes that user and calls kill(-1, SIGKILL).  (The manager does not become a reaper (PROC_REAP_ACQUIRE): its waitpid(-1) loop would take a re-parented child for a
+ * dead plugin.) */
+
+#define PLUG_SWEEP_SLACK_MS 100   /* a process must have started this much before the cut of a sweep to be killed by it (one that started in the last 100 ms before the replacement is left to the sweep that comes when the replacement stops) */
+
+/* CLOCK_REALTIME in ms: what the start time of a process (ki_start) is compared with */
+static int64_t wall_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* The helper's work, in a forked child that is already the plugin's user: every process of the uid, or (older_than_ms != 0) only those that started before that wall
+ * clock time, so that a plugin of the same uid that came up meanwhile (the replacement of `karictl reload <zone>` runs beside the old one until it is up) is spared.
+ * 0: done (nothing left is also done), else the exit status of the helper */
+static int sweep_as_user(int64_t older_than_ms) {
+  if (older_than_ms == 0) {
+    /* kill(-1) reports ESRCH when nothing at all could be found, and EPERM when there are processes (those of other users) and none of them may be signalled
+     * by this user (killpg1() in the kernel keeps the last error unless one was signalled): either way no process of this user is left, the usual case */
+    return kill(-1, SIGKILL) == 0 || errno == ESRCH || errno == EPERM ? 0 : 4;
+  }
+#ifdef __FreeBSD__
+  int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_UID, (int)geteuid() };
+  size_t len = 0;
+  if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0) return 5;
+  len += len / 4 + 64 * sizeof(struct kinfo_proc);        /* (processes come meanwhile) */
+  struct kinfo_proc *kp = malloc(len);
+  if (!kp) return 6;
+  if (sysctl(mib, 4, kp, &len, NULL, 0) != 0) {
+    free(kp);
+    return 5;
+  }
+  for (size_t i = 0; i < len / sizeof(*kp); i++) {
+    if (kp[i].ki_pid == getpid() || kp[i].ki_structsize != sizeof(*kp)) continue;
+    const int64_t st = (int64_t)kp[i].ki_start.tv_sec * 1000 + kp[i].ki_start.tv_usec / 1000;
+    /* (the start time of a process is the boot time and the uptime added: it can differ from CLOCK_REALTIME by a step of the clock since the boot, so the slack keeps the
+     * plugin that the cut belongs to out of reach) */
+    if (st + PLUG_SWEEP_SLACK_MS < older_than_ms) (void)kill(kp[i].ki_pid, SIGKILL);   /* (a process that is gone meanwhile: ESRCH, as good) */
+  }
+  free(kp);
+  return 0;
+#else
+  return 7;   /* no list of the processes of a user: the caller keeps the sweep owed */
+#endif
+}
+
+/* Kill the processes of `uid` (see above).  true: the helper ran and reported success.  Never for root, never when the manager cannot become the user */
+static bool plug_sweep_uid(uid_t uid, gid_t gid, int64_t older_than_ms) {
+  if (uid == 0 || uid == (uid_t)-1 || gid == 0 || geteuid() != 0) return false;
+  gc_snapshot_wait_idle();
+  pid_t h = fork();
+  if (h < 0) return false;
+  if (h == 0) {
+    static const int sigs[] = { SIGPIPE, SIGHUP, SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGCHLD, SIGIO, SIGALRM };
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) signal(sigs[i], SIG_DFL);
+    sigset_t empty;
+    sigemptyset(&empty);
+    sigprocmask(SIG_SETMASK, &empty, NULL);
+    if (setgroups(0, NULL) != 0 || setgid(gid) != 0 || setuid(uid) != 0 || getuid() != uid || geteuid() != uid) _exit(3);
+    _exit(sweep_as_user(older_than_ms));
+  }
+  int st = 0;
+  pid_t w;
+  while ((w = waitpid(h, &st, 0)) < 0 && errno == EINTR) {
+  }
+  return w == h && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+/* The start time of the oldest other running plugin of the same uid (a guarded one, or a free one of a mode that was changed by a reload: it runs beside the plugin that is
+ * being stopped until it is up), 0 = there is none (then a sweep may take every process of the uid) */
+static int64_t m_successor_cut(const plug_sup_t *s, const plug_mslot_t *self) {
+  int64_t cut = 0;
+  for (int i = 0; i < PLUG_SLOTS; i++) {
+    const plug_mslot_t *o = &s->s[i];
+    if (o == self || o->state != PLUG_MS_RUN || o->uid != self->uid) continue;
+    if (cut == 0 || o->started_wall_ms < cut) cut = o->started_wall_ms;
+  }
+  return cut;
+}
+
+static bool m_is_owed(const plug_sup_t *s, uid_t uid) {
+  for (int i = 0; i < s->nowed; i++)
+    if (s->owed_uid[i] == uid) return true;
+  return false;
+}
+
+static void m_owe(plug_sup_t *s, uid_t uid, bool owe) {
+  for (int i = 0; i < s->nowed; i++)
+    if (s->owed_uid[i] == uid) {
+      if (!owe) s->owed_uid[i] = s->owed_uid[--s->nowed];
+      return;
+    }
+  if (owe && s->nowed < (int)(sizeof(s->owed_uid) / sizeof(s->owed_uid[0]))) s->owed_uid[s->nowed++] = uid;
+}
+
+/* The plugin of sl has ended or been killed: its process group, then every process of its user (older than a running plugin of the same user, if there is one).  A
+ * sweep that cannot be run is logged, and no plugin of that user is started until one has (m_try_start()) */
+static void m_clean_up(plug_sup_t *s, const plug_mslot_t *sl) {
+  if (!sl->guarded || sl->uid == 0 || sl->uid == (uid_t)-1) return;
+  if (sl->pid > 0) (void)killpg(sl->pid, SIGKILL);   /* (the plugin made itself the leader of its group: setsid() in the child) */
+  const int64_t cut = m_successor_cut(s, sl);
+  if (plug_sweep_uid(sl->uid, sl->gid, cut)) {
+    if (cut == 0) m_owe(s, sl->uid, false);
+    logev_post(LOGC_GENERAL, 1, NULL, 0, "[Plugin] zone '%s' in view '%s': the processes of uid %u %swere killed", sl->zone, sl->view, (unsigned)sl->uid,
+               cut ? "that are older than the plugin that runs beside it " : "");
+  } else {
+    m_owe(s, sl->uid, true);
+    syslog(LOG_ERR, "[Plugin] zone '%s' in view '%s': cannot sweep the processes of uid %u (%m): a plugin of that user is not started until a sweep has succeeded",
+           sl->zone, sl->view, (unsigned)sl->uid);
+  }
+}
+
 static void m_free_exec(plug_mslot_t *sl) {
   if (sl->argv) {
     for (int i = 1; sl->argv[i]; i++) free(sl->argv[i]);
@@ -182,7 +314,10 @@ static void m_free_exec(plug_mslot_t *sl) {
 
 /* The slot is given up: its process is stopped, everything it held is freed */
 static void m_release(plug_sup_t *s, plug_mslot_t *sl) {
-  if (sl->state == PLUG_MS_RUN) m_stop_proc(s, sl->pid, sl->pd);
+  if (sl->state == PLUG_MS_RUN) {
+    m_stop_proc(s, sl->pid, sl->pd);
+    m_clean_up(s, sl);
+  }
   m_free_exec(sl);
   memset(sl, 0, sizeof(*sl));
   sl->pd = -1;
@@ -197,7 +332,7 @@ static const zone_config_t *m_find_zone(const server_config_t *cfg, const char *
     for (const zone_config_t *z = v->zones; z; z = z->next) {
       if (!z->type || strcasecmp(z->type, "program") != 0 || !z->domain || strcasecmp(z->domain, zone) != 0) continue;
       char zfp[PLUG_FP_MAX];
-      compute_program_zone_fingerprint(z, zfp, sizeof(zfp));
+      compute_program_zone_fingerprint(z, cfg->program_zone_mode == PROGRAM_ZONE_GUARDED, zfp, sizeof(zfp));
       if (strcmp(zfp, fp) == 0) return z;
       *differs = true;
       return NULL;
@@ -257,6 +392,12 @@ static char *dup_or_null(const char *p) {
   return p ? strdup(p) : NULL;
 }
 
+/* program_zone_guard_check()'s lookup of a user: the manager's own (the Backend is never asked) */
+static bool plug_ident_lookup(const char *user, uid_t *uid, gid_t *gid, void *arg) {
+  (void)arg;
+  return lookup_user_ids(user, uid, gid);
+}
+
 static void m_start_request(plug_sup_t *s, const plug_msg_t *m) {
   plug_mslot_t *sl = &s->s[m->slot];
   /* a repeat (the Backend got no answer) is ignored; a refused START is evaluated again when the Backend asks again (its backoff, a reload) */
@@ -293,7 +434,24 @@ static void m_start_request(plug_sup_t *s, const plug_msg_t *m) {
   /* the identity, resolved here (the child calls no getpwnam()); P4: never root, never the root group */
   uid_t uid = (uid_t)-1;
   gid_t gid = (gid_t)-1;
-  if (!x->program_user) {
+  const bool guarded = s->cfg->program_zone_mode == PROGRAM_ZONE_GUARDED;
+  if (guarded) {
+    /* 0.8 A2: the rules of program-zone-mode guarded, the one verdict karidns gives at start and karicheck gives (program_zone_guard_check()); the user is looked up
+     * again here, the manager's own reading of the configuration decides (never the Backend's) */
+    char why[512];
+    if (program_zone_guard_check(s->cfg, z, geteuid() == 0, plug_ident_lookup, NULL, why, sizeof(why)) != PROGRAM_GUARD_OK) {
+      m_refuse(s, m->slot, why);
+      return;
+    }
+#ifndef PLUG_HAVE_NO_NEW_PRIVS
+    m_refuse(s, m->slot, "this build has no procctl(PROC_NO_NEW_PRIVS_CTL), which program-zone-mode guarded needs; use program-zone-mode free;");
+    return;
+#endif
+    if (!lookup_user_ids(x->program_user, &uid, &gid)) {   /* (the check above looked it up: a change in between) */
+      m_refuse(s, m->slot, "program-user not found");
+      return;
+    }
+  } else if (!x->program_user) {
     if (geteuid() == 0) {
       m_refuse(s, m->slot, "program-user is not set and karidns runs as root; refusing to exec the plugin as root");
       return;
@@ -327,6 +485,7 @@ static void m_start_request(plug_sup_t *s, const plug_msg_t *m) {
   }
   sl->uid = uid;
   sl->gid = gid;
+  sl->guarded = guarded;
   sl->state = PLUG_MS_WAIT;
   sl->start_at_ms = dns_mono_ms();
   sl->backoff_s = 1;
@@ -380,6 +539,14 @@ bool plug_spawn_process(const plug_mslot_t *m, plug_proc_t *out, char *err, size
   size_t root_len = lr < 0 ? 0 : (size_t)lr >= sizeof(msg_root) ? sizeof(msg_root) - 1 : (size_t)lr;
   size_t user_len = lu < 0 ? 0 : (size_t)lu >= sizeof(msg_user) ? sizeof(msg_user) - 1 : (size_t)lu;
   size_t exec_len = le < 0 ? 0 : (size_t)le >= sizeof(msg_exec) ? sizeof(msg_exec) - 1 : (size_t)le;
+  /* 0.8 A2: what the child says when a step of the hardening of a guarded plugin fails (the child makes no snprintf() of its own) */
+  static const char *const hard_what[3] = { "setsid()", "procctl(PROC_NO_NEW_PRIVS_CTL)", "setrlimit()" };
+  char msg_hard[3][300];
+  size_t hard_len[3];
+  for (int i = 0; i < 3; i++) {
+    int lh = snprintf(msg_hard[i], sizeof(msg_hard[i]), "[ERROR] Zone '%s': cannot harden the plugin process (%s, program-zone-mode guarded); not executed\n", m->zone, hard_what[i]);
+    hard_len[i] = lh < 0 ? 0 : (size_t)lh >= sizeof(msg_hard[i]) ? sizeof(msg_hard[i]) - 1 : (size_t)lh;
+  }
 
   int in_pipe[2], out_pipe[2];   /* in: karidns -> plugin stdin; out: plugin stdout -> karidns */
   if (pipe2(in_pipe, O_CLOEXEC) != 0) {
@@ -438,6 +605,34 @@ bool plug_spawn_process(const plug_mslot_t *m, plug_proc_t *out, char *err, size
         _exit(126);
       }
     }
+    if (m->guarded) {
+      /* 0.8 A2, in this order, after the switch to the plugin's user: its own session and process group (the manager kills the group when the plugin stops), no privilege
+       * back through a setuid binary it runs (inherited by its children), then the limits (lowering them needs no privilege) */
+      if (setsid() < 0) {
+        (void)!write(STDERR_FILENO, msg_hard[0], hard_len[0]);
+        _exit(126);
+      }
+#ifdef PLUG_HAVE_NO_NEW_PRIVS
+      int nnp = PROC_NO_NEW_PRIVS_ENABLE;
+      if (procctl(P_PID, 0, PROC_NO_NEW_PRIVS_CTL, &nnp) != 0) {
+        (void)!write(STDERR_FILENO, msg_hard[1], hard_len[1]);
+        _exit(126);
+      }
+#else
+      (void)!write(STDERR_FILENO, msg_hard[1], hard_len[1]);   /* (m_start_request() refused it: fail closed) */
+      _exit(126);
+#endif
+      static const struct { int res; rlim_t v; } lim[] = {
+        { RLIMIT_CORE, 0 }, { RLIMIT_NOFILE, PLUG_RLIMIT_NOFILE }, { RLIMIT_NPROC, PLUG_RLIMIT_NPROC }, { RLIMIT_AS, PLUG_RLIMIT_AS },
+      };
+      for (size_t i = 0; i < sizeof(lim) / sizeof(lim[0]); i++) {
+        const struct rlimit rl = { lim[i].v, lim[i].v };
+        if (setrlimit(lim[i].res, &rl) != 0) {
+          (void)!write(STDERR_FILENO, msg_hard[2], hard_len[2]);
+          _exit(126);
+        }
+      }
+    }
     /* the plugin runs in "/": it must not inherit the server's working directory (options { directory }, which program-user may not read) */
     if (chdir("/") != 0) _exit(126);
     execve(m->path, m->argv, envp);
@@ -469,6 +664,18 @@ static void m_try_start(plug_sup_t *s, uint32_t slot, int64_t now) {
   plug_proc_t pr;
   char err[300];
   s->tokens--;
+  /* 0.8 A2: an earlier sweep of this uid could not be run: the processes of the user may still be there, and a new plugin would share them */
+  if (sl->guarded && m_is_owed(s, sl->uid)) {
+    const int64_t cut = m_successor_cut(s, sl);
+    if (!plug_sweep_uid(sl->uid, sl->gid, cut)) {
+      syslog(LOG_ERR, "[Plugin] zone '%s' in view '%s': not started: the processes of uid %u could not be swept yet", sl->zone, sl->view, (unsigned)sl->uid);
+      sl->started_ms = 0;
+      m_schedule(sl, now);
+      return;
+    }
+    if (cut == 0) m_owe(s, sl->uid, false);
+  }
+  sl->started_wall_ms = wall_ms();
   if (!plug_spawn_process(sl, &pr, err, sizeof(err))) {
     syslog(LOG_ERR, "[Plugin] zone '%s' in view '%s': cannot start the plugin: %s", sl->zone, sl->view, err);
     sl->started_ms = 0;
@@ -512,6 +719,7 @@ static void m_ended(plug_sup_t *s, uint32_t slot, int st, int64_t now) {
            WIFEXITED(st) ? WEXITSTATUS(st) : -1);
   if (sl->pd >= 0) close(sl->pd);
   sl->pd = -1;
+  m_clean_up(s, sl);                               /* 0.8 A2: what the plugin left behind (sl->pid is still its pid: its process group) */
   sl->pid = 0;
   plug_msg_t m;
   plug_msg_init(&m, PLUG_MSG_DOWN, slot, sl->gen, sl->seq);
@@ -642,12 +850,25 @@ bool plug_sup_child_exited(plug_sup_t *s, pid_t pid, int status) {
 }
 
 void plug_sup_stop_all(plug_sup_t *s) {
+  /* 0.8 A2: every plugin is killed first, then each guarded uid is swept once, whatever the plugins beside it (they are all going) */
   for (int i = 0; i < PLUG_SLOTS; i++) {
     plug_mslot_t *sl = &s->s[i];
     if (sl->state == PLUG_MS_RUN) {
       m_kill(sl->pid, sl->pd);
-      if (sl->pd >= 0) close(sl->pd);
+      if (sl->guarded && sl->pid > 0) (void)killpg(sl->pid, SIGKILL);
     }
+  }
+  for (int i = 0; i < PLUG_SLOTS; i++) {
+    const plug_mslot_t *sl = &s->s[i];
+    if (sl->state != PLUG_MS_RUN || !sl->guarded) continue;
+    bool again = false;
+    for (int j = 0; j < i && !again; j++) again = s->s[j].state == PLUG_MS_RUN && s->s[j].guarded && s->s[j].uid == sl->uid;
+    if (!again && !plug_sweep_uid(sl->uid, sl->gid, 0))
+      syslog(LOG_ERR, "[Plugin] zone '%s' in view '%s': cannot sweep the processes of uid %u at shutdown (%m)", sl->zone, sl->view, (unsigned)sl->uid);
+  }
+  for (int i = 0; i < PLUG_SLOTS; i++) {
+    plug_mslot_t *sl = &s->s[i];
+    if (sl->state == PLUG_MS_RUN && sl->pd >= 0) close(sl->pd);
     m_free_exec(sl);
     memset(sl, 0, sizeof(*sl));
     sl->pd = -1;
@@ -697,6 +918,138 @@ static uint32_t s_next_gen = 1;
 static retire_t *s_retire;
 static bool s_ctrl_eof;
 
+/* ---- 0.8 A2: the counts of each plugin (karictl plugins, karictl stats), and the WARNING of the cap ---- */
+
+static program_plugin_stats_t s_stats[PLUG_MAX_ZONES];
+static struct { char view[PLUG_VIEW_MAX], zone[PLUG_ZONE_MAX]; bool used; } s_stats_key[PLUG_MAX_ZONES];
+static program_plugin_stats_t s_stats_scratch;
+
+program_plugin_stats_t *plug_stats(const program_plugin_t *p) {
+  return p && p->stats ? p->stats : &s_stats_scratch;
+}
+
+static void stats_reset(program_plugin_stats_t *st) {
+  atomic_store_explicit(&st->dropped_cap, 0, memory_order_relaxed);
+  atomic_store_explicit(&st->timeouts, 0, memory_order_relaxed);
+  atomic_store_explicit(&st->failures, 0, memory_order_relaxed);
+  atomic_store_explicit(&st->starts, 0, memory_order_relaxed);
+  atomic_store_explicit(&st->last_status, -1, memory_order_relaxed);
+  atomic_store_explicit(&st->warn_ms, 0, memory_order_relaxed);
+  atomic_store_explicit(&st->warn_dropped, 0, memory_order_relaxed);
+}
+
+static bool stats_in_use(const program_plugin_stats_t *st) {
+  for (int i = 0; i < PLUG_SLOTS; i++)
+    if (s_bs[i].gen && s_bs[i].obj && s_bs[i].obj->stats == st) return true;
+  return false;
+}
+
+/* The entry of (view, zone): found, else a free one, else one no object of the slot table refers to (the zone it counted is gone).  The control thread only (obj_new()) */
+static program_plugin_stats_t *stats_acquire(const char *view, const char *zone) {
+  int fresh = -1;
+  for (int i = 0; i < PLUG_MAX_ZONES; i++) {
+    if (!s_stats_key[i].used) {
+      if (fresh < 0) fresh = i;
+    } else if (strcasecmp(s_stats_key[i].view, view) == 0 && strcasecmp(s_stats_key[i].zone, zone) == 0) {
+      return &s_stats[i];
+    }
+  }
+  for (int i = 0; fresh < 0 && i < PLUG_MAX_ZONES; i++)
+    if (!stats_in_use(&s_stats[i])) fresh = i;
+  if (fresh < 0) return &s_stats_scratch;   /* (more live zones than PLUG_MAX_ZONES: the parser refuses them) */
+  s_stats_key[fresh].used = true;
+  snprintf(s_stats_key[fresh].view, sizeof(s_stats_key[fresh].view), "%s", view);
+  snprintf(s_stats_key[fresh].zone, sizeof(s_stats_key[fresh].zone), "%s", zone);
+  stats_reset(&s_stats[fresh]);
+  return &s_stats[fresh];
+}
+
+#define PLUG_CAP_WARN_MS 60000   /* the WARNING of a plugin whose queries are dropped for the cap: at most one in this time */
+
+/* One winner among the threads that drop queries of one plugin: the thread that moves the time stamp from the value it read (a compare and swap), so that no more than
+ * one WARNING a minute goes out per plugin however many threads drop (log_rl_t is per thread and would let 16 through).  The stamp is the time + 1, so 0 means "never". */
+bool plug_cap_warn_due(program_plugin_stats_t *st, int64_t now_ms, uint64_t *dropped) {
+  int64_t last = atomic_load_explicit(&st->warn_ms, memory_order_relaxed);
+  const int64_t stamp = now_ms + 1;
+  if (last != 0 && stamp - last < PLUG_CAP_WARN_MS) return false;   /* (a clock that went back is not a reason for a second WARNING) */
+  if (!atomic_compare_exchange_strong_explicit(&st->warn_ms, &last, stamp, memory_order_relaxed, memory_order_relaxed)) return false;
+  *dropped = atomic_exchange_explicit(&st->warn_dropped, 0, memory_order_relaxed);
+  return true;
+}
+
+void plug_note_cap_drop(program_plugin_t *p, uint32_t cap) {
+  program_plugin_stats_t *st = plug_stats(p);
+  atomic_fetch_add_explicit(&st->dropped_cap, 1, memory_order_relaxed);
+  atomic_fetch_add_explicit(&st->warn_dropped, 1, memory_order_relaxed);
+  uint64_t n = 0;
+  if (plug_cap_warn_due(st, dns_mono_ms(), &n))
+    syslog(LOG_WARNING, "[Plugin] zone '%s' (view %s): %llu queries dropped since the last report (at most one a minute): the plugin had %u queries waiting or running "
+           "(program-max-waiting %u); it answers slower than it is asked", p->domain, p->view_name, (unsigned long long)n, (unsigned)cap, (unsigned)cap);
+}
+
+size_t plug_stats_rows(plug_stat_row_t *out, size_t n) {
+  size_t k = 0;
+  for (int i = 0; i < PLUG_SLOTS && k < n; i++) {
+    const bslot_t *b = &s_bs[i];
+    if (!b->gen || !b->obj || b->retiring || b->pending) continue;
+    const program_plugin_t *o = b->obj;
+    const program_plugin_stats_t *st = plug_stats(o);
+    plug_stat_row_t *r = &out[k++];
+    memset(r, 0, sizeof(*r));
+    snprintf(r->zone, sizeof(r->zone), "%s", o->domain);
+    snprintf(r->view, sizeof(r->view), "%s", o->view_name);
+    r->up = o->seq != 0 && !atomic_load_explicit(&o->dead, memory_order_acquire);
+    r->guarded = o->guarded;
+    r->slot = o->slot;
+    r->holders = atomic_load_explicit(&o->holders, memory_order_relaxed);
+    r->max_waiting = o->max_waiting ? o->max_waiting : KARIDNS_PROGRAM_MAX_WAITING_DEFAULT;
+    r->starts = atomic_load_explicit(&st->starts, memory_order_relaxed);
+    r->dropped_cap = atomic_load_explicit(&st->dropped_cap, memory_order_relaxed);
+    r->timeouts = atomic_load_explicit(&st->timeouts, memory_order_relaxed);
+    r->failures = atomic_load_explicit(&st->failures, memory_order_relaxed);
+  }
+  return k;
+}
+
+/* One line per program zone (view / zone filters NULL = all): `zone=... view=... mode=... state=... pid=... user=... starts=... last_exit=... waiting=... max_waiting=...
+ * dropped_cap=... timeouts=... failures=... breaker=...`.  state: up; down (it ended or was killed: the manager starts it again after its backoff); refused (the manager would
+ * not start it, see its log: the Backend asks again with a backoff); starting (the manager has not answered yet).  breaker=open: program-max-failures was reached (it is down
+ * until the manager has started it again).  The control thread only. */
+size_t plug_format_status(char *buf, size_t cap, const char *only_view, const char *only_zone) {
+  size_t len = 0;
+  if (cap == 0) return 0;
+  buf[0] = '\0';
+  for (int i = 0; i < PLUG_SLOTS; i++) {
+    const bslot_t *b = &s_bs[i];
+    if (!b->gen || !b->obj || b->retiring || b->pending) continue;
+    const program_plugin_t *o = b->obj;
+    if ((only_view && strcasecmp(o->view_name, only_view) != 0) || (only_zone && strcasecmp(o->domain, only_zone) != 0)) continue;
+    const program_plugin_stats_t *st = plug_stats(o);
+    const bool dead = atomic_load_explicit(&o->dead, memory_order_acquire);
+    const char *state = o->seq != 0 && !dead ? "up" : o->seq != 0 ? "down" : b->retry_at_ms || (b->answered && dead) ? "refused" : "starting";
+    char last[24] = "-";
+    const int64_t ls = atomic_load_explicit(&st->last_status, memory_order_relaxed);
+    if (ls >= 0) {
+      if (WIFSIGNALED((int)ls)) snprintf(last, sizeof(last), "signal:%d", WTERMSIG((int)ls));
+      else snprintf(last, sizeof(last), "exit:%d", WIFEXITED((int)ls) ? WEXITSTATUS((int)ls) : -1);
+    }
+    const bool open = dead && o->seq != 0 && atomic_load_explicit(&o->consecutive_failures, memory_order_relaxed) >= o->max_failures;
+    int w = snprintf(buf + len, cap - len, "zone=%s view=%s mode=%s state=%s pid=%d user=%s starts=%llu last_exit=%s waiting=%u max_waiting=%u dropped_cap=%llu "
+                     "timeouts=%llu failures=%llu breaker=%s\n", o->domain, o->view_name[0] ? o->view_name : "-", o->guarded ? "guarded" : "free", state,
+                     o->seq != 0 && !dead ? (int)o->pid : 0, o->user[0] ? o->user : "-", (unsigned long long)atomic_load_explicit(&st->starts, memory_order_relaxed), last,
+                     (unsigned)atomic_load_explicit(&o->holders, memory_order_relaxed), (unsigned)(o->max_waiting ? o->max_waiting : KARIDNS_PROGRAM_MAX_WAITING_DEFAULT),
+                     (unsigned long long)atomic_load_explicit(&st->dropped_cap, memory_order_relaxed),
+                     (unsigned long long)atomic_load_explicit(&st->timeouts, memory_order_relaxed),
+                     (unsigned long long)atomic_load_explicit(&st->failures, memory_order_relaxed), open ? "open" : "closed");
+    if (w < 0 || (size_t)w >= cap - len) {        /* (a full buffer: the lines that fit, and a line cut short is taken out again) */
+      buf[len] = '\0';
+      break;
+    }
+    len += (size_t)w;
+  }
+  return len;
+}
+
 static void bk_send_simple(uint32_t type, uint32_t slot, uint32_t gen, uint32_t seq);
 
 static void obj_free(program_plugin_t *p) {
@@ -709,7 +1062,7 @@ static void obj_free(program_plugin_t *p) {
 }
 
 /* An object with the zone's settings and no process (dead) */
-static program_plugin_t *obj_new(const zone_config_t *z, const char *view, uint32_t slot, uint32_t gen, const char *fp) {
+static program_plugin_t *obj_new(const zone_config_t *z, const char *view, uint32_t slot, uint32_t gen, const char *fp, bool guarded) {
   program_plugin_t *p = calloc(1, sizeof(*p));
   if (!p) return NULL;
   const zone_ext_t *x = zext(z);
@@ -724,6 +1077,11 @@ static program_plugin_t *obj_new(const zone_config_t *z, const char *view, uint3
   p->max_failures = x->program_max_failures > 0 ? x->program_max_failures : 5;
   p->disable_auto_tc_flag = x->disable_auto_tc_flag;
   p->reload_line = x->program_reload_line;
+  p->guarded = guarded;
+  if (x->program_user) snprintf(p->user, sizeof(p->user), "%s", x->program_user);
+  p->max_waiting = program_max_waiting_of(x);
+  p->stats = stats_acquire(view, z->domain);
+  atomic_init(&p->holders, 0);
   snprintf(p->config_fingerprint, sizeof(p->config_fingerprint), "%s", fp);
   atomic_init(&p->reload_pending, false);
   atomic_init(&p->kill_owed, false);
@@ -751,6 +1109,11 @@ static program_plugin_t *obj_up(const program_plugin_t *src, uint32_t seq, pid_t
   p->max_failures = src->max_failures;
   p->disable_auto_tc_flag = src->disable_auto_tc_flag;
   p->reload_line = src->reload_line;
+  p->guarded = src->guarded;
+  memcpy(p->user, src->user, sizeof(p->user));
+  p->max_waiting = src->max_waiting;
+  p->stats = src->stats;
+  atomic_init(&p->holders, 0);
   atomic_init(&p->reload_pending, false);
   atomic_init(&p->kill_owed, false);
   atomic_init(&p->consecutive_failures, 0);
@@ -1002,7 +1365,7 @@ static plug_zone_result_t plug_reconfigure(const server_config_t *cfg, const cha
       }
       nzones++;
       char fp[PLUG_FP_MAX];
-      compute_program_zone_fingerprint(z, fp, sizeof(fp));
+      compute_program_zone_fingerprint(z, cfg->program_zone_mode == PROGRAM_ZONE_GUARDED, fp, sizeof(fp));
       int a = find_slot(vn, z->domain, false), p = find_slot(vn, z->domain, true);
       if ((a >= 0 && keep[a]) || (p >= 0 && keep[p])) continue;   /* the same zone twice in one view (the parser refuses it) */
       const bool same_a = a >= 0 && strcmp(s_bs[a].obj->config_fingerprint, fp) == 0;
@@ -1061,7 +1424,7 @@ static plug_zone_result_t plug_reconfigure(const server_config_t *cfg, const cha
     program_plugin_t *o = NULL;
     uint32_t gen = s_next_gen++;
     if (s_next_gen == 0) s_next_gen = 1;
-    if (ns >= 0) o = obj_new(want[w].z, want[w].vn, (uint32_t)ns, gen, want[w].fp);
+    if (ns >= 0) o = obj_new(want[w].z, want[w].vn, (uint32_t)ns, gen, want[w].fp, cfg->program_zone_mode == PROGRAM_ZONE_GUARDED);
     if (!o) {
       syslog(LOG_ERR, "[Plugin] zone '%s' in view '%s': no slot or no memory for its plugin; the next reload tries again", want[w].z->domain,
              want[w].vn);
@@ -1090,7 +1453,29 @@ static plug_zone_result_t plug_reconfigure(const server_config_t *cfg, const cha
   return res;
 }
 
+/* 0.8 A2: what the mode of the program zones is, said once when it begins (the start, or a reload that changes it): guarded is an INFO line, free (every plugin runs
+ * with the authority of the user it runs as, unconfined) a WARNING.  The control thread only (and the main thread before it runs) */
+static void plug_note_mode(const server_config_t *cfg) {
+  static int noted = -1;
+  int count = 0;
+  for (const view_config_t *v = cfg->views; v; v = v->next)
+    for (const zone_config_t *z = v->zones; z; z = z->next)
+      if (z->type && strcasecmp(z->type, "program") == 0) count++;
+  if (count == 0 || !cfg->allow_program_zones) {
+    noted = -1;
+    return;
+  }
+  if (noted == cfg->program_zone_mode) return;
+  noted = cfg->program_zone_mode;
+  if (cfg->program_zone_mode == PROGRAM_ZONE_FREE)
+    syslog(LOG_WARNING, "[Plugin] program-zone-mode free: %d plugin(s) run unconfined with the authority of user '%s' (they can signal the server and read what it reads); "
+           "no new-privileges flag, no resource limits, descendants are not killed, replies are not checked", count, cfg->user ? cfg->user : "the user karidns runs as");
+  else
+    syslog(LOG_INFO, "[Plugin] %d program zone(s) enabled (program-zone-mode guarded)", count);
+}
+
 void plug_backend_reconfigure(const server_config_t *cfg) {
+  plug_note_mode(cfg);
   (void)plug_reconfigure(cfg, NULL, NULL);
 }
 
@@ -1132,7 +1517,6 @@ void plug_backend_start(const server_config_t *cfg) {
     fprintf(stderr, "[FATAL] type \"program\" zones require 'allow-program-zones yes;' in options{}.\n");
     backend_exit(EXIT_FAILURE); /* O-15: the Backend's threads are running */
   }
-  syslog(LOG_WARNING, "[Plugin] %d program zone(s) enabled. This is a TEST-ONLY feature; do not use in production.", count);
   if (g_plug_ctrl_fd < 0) syslog(LOG_ERR, "[Plugin] no channel to the manager: the program zones answer SERVFAIL");
   plug_backend_reconfigure(cfg);
 }
@@ -1167,6 +1551,7 @@ static void bk_up(const plug_msg_t *m, int *fds) {
   b->answered = b->first_answered = true;
   b->start_sent_ms = b->retry_at_ms = 0;
   b->backoff_s = 1;
+  atomic_fetch_add_explicit(&plug_stats(o)->starts, 1, memory_order_relaxed);
   syslog(LOG_INFO, "[Plugin] zone '%s' in view '%s': the plugin is up (pid %d, start %u)", o->domain, o->view_name, (int)o->pid,
          (unsigned)o->seq);
 }
@@ -1183,6 +1568,7 @@ static void bk_down(const plug_msg_t *m) {
     bk_schedule_retry((int)m->slot, "refused");
     return;
   }
+  atomic_store_explicit(&plug_stats(b->obj)->last_status, m->status, memory_order_relaxed);
   if (!b->pending) {
     atomic_store_explicit(&b->obj->dead, true, memory_order_release);
     syslog(LOG_WARNING, "[Plugin] zone '%s' in view '%s': the plugin (pid %d) has ended; SERVFAIL until the manager has started it again",

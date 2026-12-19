@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-17" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-19" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -161,68 +161,69 @@ names the zone asks for its data to be read again, and the plugin is dealt with
 by the first of these that applies: (1) the zone's program settings
 (\fBprogram\fR, \fBprogram\-args\fR, \fBprogram\-user\fR,
 \fBprogram\-timeout\fR, \fBprogram\-max\-failures\fR,
-\fBdisable\-auto\-tc\-flag\fR, \fBprogram\-reload\-line\fR) in the active
-configuration are not those of its running plugin: a new plugin is started, and
-when it is up the old one is stopped, as for a reload; (2) the settings are the
-same and the zone has \fBprogram\-reload\-line yes;\fR: the plugin gets the
-\fBRELOAD\fR line and is not restarted; (3) the settings are the same and the
-zone has no \fBprogram\-reload\-line\fR (or \fBno\fR): a plugin without that
-line can read its data again only by starting again, so a new plugin with the
-same settings is started and replaces the old one in the same way (queries are
-answered throughout). This differs from a full \fBreload\fR (and \fBreconfig\fR,
-\fBSIGHUP\fR), which leaves a plugin whose settings did not change alone, with
-the \fBRELOAD\fR line where configured. The reload of a zone does not read
-\fBkaridns.conf\fR again (run \fBreconfig\fR or a full \fBreload\fR first to
-apply an edit; those already replace the plugins of changed zones, so case 1
-arises when that replacement was refused or has not been answered yet, and the
-reload asks for it again at once). \fBforce\fR has no effect. The replies: \fBOK
-reloaded (program zone: the program settings changed; a new plugin was asked
-for, the old one answers until it is up)\fR (1), \fBOK reloaded (program zone:
-RELOAD line sent to the plugin)\fR (2), \fBOK reloaded (program zone: no
-program\-reload\-line; a new plugin with the same settings was asked for, the
-old one answers until it is up)\fR (3), \fBOK reloaded (program zone: a plugin
-was asked for; the zone answers when it is up)\fR (a plugin that never came up,
-or a refused replacement, is asked for again), \fBOK reloaded (program zone: a
-new plugin with these settings is already on its way)\fR, and \fBERROR no plugin
-runs for this zone: allow\-program\-zones is not yes, or the zone has no
-program\fR. \fBreload \-force\fR (the zone store) is the full reload for which
-the loader lists every zone of its databases again (a manifest pass) instead of
-reading the change log from its cursor. With the zone store the Backend deletes
-the zones of a view that the pass does not list, unless that would delete more
-than 20 percent of the view's zones and more than 1,000: then nothing is
-deleted, \fBERROR\fR is logged, \fBkarictl dbstatus\fR shows \fBMASS\-DELETE
-GUARD HELD\fR and \fBkarictl store\fR has \fBstore.recon.guard.*\fR. \fBThe
-operator's release of that guard is \fBreload \-force\fB\fR: the pass it asks
-for is not held back, the zones the database no longer lists are deleted and the
-guard is let go. It needs the permission \fBreload\fR of a restricted control
-key, like a full \fBreload\fR. A zone that is not in \fBkaridns.conf\fR is
-looked up in the database. For a \fBdatabase zone\fR the loader reads that zone
-only (also a zone just added to the database, which the server does not know
-yet). When several views take database zones and no view is named, the loader is
-asked about every one of them (a mapping in \fBkaridns_domain_views\fR may have
-moved the zone) and the reply is one line, \fB<z>: view <v1>: <result>; view
-<v2>: <result>\fR, \fBOK\fR when at least one view has the zone and \fBERROR\fR
-when it is rejected or failed there or when no view has it (\fBzone not found
-(it is not in the database of any view that takes database zones)\fR); a named
-view gives the single-view replies below, converts it, and sends it when its
-content differs from the version the server serves, whatever its serial;
-\fBforce\fR sends it even when the content is the same (not a zone that is out
-of memory and unchanged; there is nothing in memory to replace, the next query
-reads it from the database, and the reply is \fBunchanged, serial <n> (not in
-memory)\fR). With the zone store a reload of one zone without \fBforce\fR is
-decided by the version stamp of the database (\fBkaridns_zone_state\fR; the
-serial for a source without stamps; a zone without a stamp is always read): a
-zone that did not change is \fBunchanged, serial <n> (not in memory)\fR and is
-not read, one that changed has its body read, and the answer waits for it, and
-so has one whose version was refused before (the answer says why, or
-\fBapplied\fR when it is good now); \fBforce\fR reads the body whatever the
-stamp says, also for a zone that is not in memory (nearly every zone of a big
-server is stored and not in memory). \fBkarictl\fR waits for the loader's
-answer, but the server does not: the connection is parked and answered when the
-result arrives, or after \fBdb\-reload\-timeout\fR seconds (\fBERROR
-timeout: ...\fR; the reload may still be applied). At most 32 clients wait at
-once; the next ones get \fBERROR too many reloads are waiting for the database
-loader; try again later\fR. Replies (all \fBOK\fR unless marked):
+\fBprogram\-max\-waiting\fR, \fBdisable\-auto\-tc\-flag\fR,
+\fBprogram\-reload\-line\fR, or \fBoptions { program\-zone\-mode }\fR) in the
+active configuration are not those of its running plugin: a new plugin is
+started, and when it is up the old one is stopped, as for a reload; (2) the
+settings are the same and the zone has \fBprogram\-reload\-line yes;\fR: the
+plugin gets the \fBRELOAD\fR line and is not restarted; (3) the settings are the
+same and the zone has no \fBprogram\-reload\-line\fR (or \fBno\fR): a plugin
+without that line can read its data again only by starting again, so a new
+plugin with the same settings is started and replaces the old one in the same
+way (queries are answered throughout). This differs from a full \fBreload\fR
+(and \fBreconfig\fR, \fBSIGHUP\fR), which leaves a plugin whose settings did not
+change alone, with the \fBRELOAD\fR line where configured. The reload of a zone
+does not read \fBkaridns.conf\fR again (run \fBreconfig\fR or a full
+\fBreload\fR first to apply an edit; those already replace the plugins of
+changed zones, so case 1 arises when that replacement was refused or has not
+been answered yet, and the reload asks for it again at once). \fBforce\fR has no
+effect. The replies: \fBOK reloaded (program zone: the program settings changed;
+a new plugin was asked for, the old one answers until it is up)\fR (1), \fBOK
+reloaded (program zone: RELOAD line sent to the plugin)\fR (2), \fBOK reloaded
+(program zone: no program\-reload\-line; a new plugin with the same settings was
+asked for, the old one answers until it is up)\fR (3), \fBOK reloaded (program
+zone: a plugin was asked for; the zone answers when it is up)\fR (a plugin that
+never came up, or a refused replacement, is asked for again), \fBOK reloaded
+(program zone: a new plugin with these settings is already on its way)\fR, and
+\fBERROR no plugin runs for this zone: allow\-program\-zones is not yes, or the
+zone has no program\fR. \fBreload \-force\fR (the zone store) is the full reload
+for which the loader lists every zone of its databases again (a manifest pass)
+instead of reading the change log from its cursor. With the zone store the
+Backend deletes the zones of a view that the pass does not list, unless that
+would delete more than 20 percent of the view's zones and more than 1,000: then
+nothing is deleted, \fBERROR\fR is logged, \fBkarictl dbstatus\fR shows
+\fBMASS\-DELETE GUARD HELD\fR and \fBkarictl store\fR has
+\fBstore.recon.guard.*\fR. \fBThe operator's release of that guard is \fBreload
+\-force\fB\fR: the pass it asks for is not held back, the zones the database no
+longer lists are deleted and the guard is let go. It needs the permission
+\fBreload\fR of a restricted control key, like a full \fBreload\fR. A zone that
+is not in \fBkaridns.conf\fR is looked up in the database. For a \fBdatabase
+zone\fR the loader reads that zone only (also a zone just added to the database,
+which the server does not know yet). When several views take database zones and
+no view is named, the loader is asked about every one of them (a mapping in
+\fBkaridns_domain_views\fR may have moved the zone) and the reply is one line,
+\fB<z>: view <v1>: <result>; view <v2>: <result>\fR, \fBOK\fR when at least one
+view has the zone and \fBERROR\fR when it is rejected or failed there or when no
+view has it (\fBzone not found (it is not in the database of any view that takes
+database zones)\fR); a named view gives the single-view replies below, converts
+it, and sends it when its content differs from the version the server serves,
+whatever its serial; \fBforce\fR sends it even when the content is the same (not
+a zone that is out of memory and unchanged; there is nothing in memory to
+replace, the next query reads it from the database, and the reply is
+\fBunchanged, serial <n> (not in memory)\fR). With the zone store a reload of
+one zone without \fBforce\fR is decided by the version stamp of the database
+(\fBkaridns_zone_state\fR; the serial for a source without stamps; a zone
+without a stamp is always read): a zone that did not change is \fBunchanged,
+serial <n> (not in memory)\fR and is not read, one that changed has its body
+read, and the answer waits for it, and so has one whose version was refused
+before (the answer says why, or \fBapplied\fR when it is good now); \fBforce\fR
+reads the body whatever the stamp says, also for a zone that is not in memory
+(nearly every zone of a big server is stored and not in memory). \fBkarictl\fR
+waits for the loader's answer, but the server does not: the connection is parked
+and answered when the result arrives, or after \fBdb\-reload\-timeout\fR seconds
+(\fBERROR timeout: ...\fR; the reload may still be applied). At most 32 clients
+wait at once; the next ones get \fBERROR too many reloads are waiting for the
+database loader; try again later\fR. Replies (all \fBOK\fR unless marked):
 .RS 8
 .IP \(bu 2
 \fBOK zone <z> (view <v>): applied, serial <n>\fR: the new version is served.
@@ -664,6 +665,14 @@ and forward replies already waiting in the worker's queue to its router were 200
 ms old (more would hold the other zones' answers behind them; the router is
 behind). A loss, in \fBipc.dropped.total\fR; logged as above
 .TP 8
+\fBipc.worker.async.dropped_cap\fR
+program zones (0.8): queries dropped without an answer, at once, because
+\fBprogram\-max\-waiting\fR queries were already holding or waiting for that
+zone's plugin (a TCP connection is closed); the plugin answers one at a time, so
+more would only hold more of the asynchronous threads. A loss, in
+\fBipc.dropped.total\fR; per plugin in \fBkarictl plugins\fR
+(\fBdropped_cap\fR), and one WARNING a minute names the zone
+.TP 8
 \fBipc.dropped.total\fR
 the sum of all of them but \fBspilled\fR, \fBcut\fR, the two \fBretried\fR and
 \fBadmit.paused\fR / \fBadmit.paused_ms\fR
@@ -745,6 +754,42 @@ here. Every drop is also logged, once a second at the most
 .nf
 karictl ipcstats
 karictl ipcstats | grep \-v '=0$'
+.fi
+.RE
+.RE
+.TP 8
+\fBplugins [zone [view]]\fR
+The plugins of the program zones (\fBtype program\fR, \fBkaridns(8)\fR "PROGRAM
+ZONE PLUGINS"), one line per zone (only the zone and view named, when given), as
+\fBkey=value\fR words that a \fBkarictl\fR of another version can read:
+\fBzone\fR, \fBview\fR, \fBmode\fR (\fBguarded\fR or \fBfree\fR), \fBstate\fR
+(\fBup\fR; \fBdown\fR: it ended or was killed and the manager starts it again
+after its backoff; \fBrefused\fR: the manager would not start it, see its log,
+and the server asks again with a backoff; \fBstarting\fR: the manager has not
+answered yet), \fBpid\fR (0 unless up), \fBuser\fR (the \fBprogram\-user\fR as
+written; \fB\-\fR when none), \fBstarts\fR (processes of the zone's plugin that
+came up since the server started; the counts of a zone go on through a restart
+or a replacement), \fBlast_exit\fR (\fBexit:N\fR or \fBsignal:N\fR of the last
+process that ended, \fB\-\fR when none), \fBwaiting\fR (the queries that hold or
+wait for the plugin now) and \fBmax_waiting\fR (\fBprogram\-max\-waiting\fR),
+\fBdropped_cap\fR (queries dropped past it), \fBtimeouts\fR (exchanges that ran
+out of \fBprogram\-timeout\fR), \fBfailures\fR (failed exchanges, timeouts
+included) and \fBbreaker\fR (\fBopen\fR when \fBprogram\-max\-failures\fR was
+reached and the plugin is down). A read command: a key restricted to the read
+commands has it. \fBzonestatus <program zone>\fR shows the same line after its
+own, as \fBplugin: ...\fR. With \fBstats\fR the same numbers are
+\fBkaridns_plugin_up\fR, \fBkaridns_plugin_restarts_total\fR (starts after the
+first), \fBkaridns_plugin_waiting\fR, \fBkaridns_plugin_dropped_cap_total\fR,
+\fBkaridns_plugin_timeouts_total\fR and \fBkaridns_plugin_failures_total\fR,
+with the labels \fBzone\fR and \fBview\fR (and \fB"plugins":[...]\fR in the
+JSON).
+.RS 8
+.PP
+.RS 2
+.nf
+karictl plugins
+karictl plugins dyn.example.
+karictl plugins dyn.example. internal
 .fi
 .RE
 .RE

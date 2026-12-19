@@ -29,7 +29,7 @@ KariDNS is an authoritative DNS server designed for FreeBSD, developed in collab
 - **Authoritative Zone Roles & Formats:**
   - **Master (Primary) & Slave (Secondary):** Supports standard BIND-style zone files and djbdns/tinydns-style plain-text `data` files (`file-format tinydns;`). Supports AXFR (RFC 5936) and IXFR (RFC 1995) zone transfers, inbound and outbound NOTIFY (RFC 1996) with TSIG authentication.
   - **Forward Zones (`type forward`):** Transparent query forwarding to multiple upstream nameservers with per-zone timeouts, shared deadline budgeting, automatic failover, transaction ID randomization, and response verification.
-  - **Program Zone Plugins (`type program`):** Test-only dynamic external process-backed zones communicating over stdin/stdout pipes with strict privilege dropping, automatic circuit-breaker failure isolation, and restarts by the manager process (with backoff, and on reload when the settings change). For IPC protocol specifications and multi-language implementation examples (Perl, Python, C, Rust, Go), see **[KariDNS: 'type program' Zone Guide](docs/KariDNS_how_to_use_type_program_zone.md)**.
+  - **Program Zone Plugins (`type program`):** Dynamic external process-backed zones communicating over stdin/stdout pipes. By default (`program-zone-mode guarded;`) each plugin runs as a user of its own, in its own session, with no new privileges and resource limits, and what it started is killed when it stops; a per-plugin cap (`program-max-waiting`) keeps a hung plugin from taking the threads of the other zones; no file system or network confinement. Automatic circuit-breaker failure isolation, restarts by the manager process (with backoff, and on reload when the settings change), `karictl plugins`. For IPC protocol specifications and multi-language implementation examples (Perl, Python, C, Rust, Go), see **[KariDNS: 'type program' Zone Guide](docs/KariDNS_how_to_use_type_program_zone.md)**.
 - **Dynamic DNS Update:** Ephemeral DNS UPDATE handling (RFC 2136 / RFC 3007) with prerequisite evaluation and TSIG verification.
 - **DNSSEC Support (Static):** Serves pre-signed DNSSEC records (DNSKEY, RRSIG, NSEC, NSEC3, DS, CDS, CDNSKEY, CSYNC, etc.), with NSEC and NSEC3 denial-of-existence proofs. ZONEMD (RFC 8976) records are served like any other record; the server does not verify them, neither at load time nor after a zone transfer. `karicheck` verifies ZONEMD digests before a zone is published.
 - **Security & Rate Limiting:**
@@ -54,7 +54,7 @@ KariDNS is an authoritative DNS server designed for FreeBSD, developed in collab
 - **Logging:** BIND 9.20 `logging { channel ...; category ...; }`: the operational messages (transfers, NOTIFY, updates, TSIG errors, configuration, ...) go to the categories of BIND and from there to files, syslog, stderr or nowhere, with severities and `print-time` formats; `querylog` switches the query log. Query and response logs are written through per-worker ring buffers by a separate logger thread (rate-limited with `query-log-max-qps`), with size- and date-based rotation. **dnstap** output (Frame Streams over a UNIX socket) is also available.
 - **Catalog Zones (RFC 9432):** Member zones listed in a catalog zone are served as secondary zones automatically.
 - **Database Zones & the Zone Store:** `options { database { ... }; }` serves zones from a PowerDNS 5.1 database (SQLite3 or PostgreSQL; ALIAS records are expanded through `alias-resolver`) that `karidns-dbloader` reads. The server keeps the zones as images in a zone store on disk (`/var/db/karidns/store`, on by default), so that its memory hardly depends on the number of zones (`memory-limit`), a restart serves at once, and secondary zones keep their last good copy across restarts. A query for data that is still being loaded is dropped, not answered SERVFAIL (`not-ready-answer`). See [karidns(8)](docs/karidns.md), [karidns-dbloader(8)](docs/karidns-dbloader.md) and the first fill of the store in [docs/UPGRADING.md](docs/UPGRADING.md).
-- **Not supported:** the server has no TLS listener: no DoT, DoH or zone transfer over TLS (XoT); only the client `dag` speaks TLS and HTTPS. `type program` zones are for tests only (the plugin runs outside the Capsicum sandbox).
+- **Not supported:** the server has no TLS listener: no DoT, DoH or zone transfer over TLS (XoT); only the client `dag` speaks TLS and HTTPS. A `type program` plugin runs outside the Capsicum sandbox, as a user of its own, without file system or network confinement (see `program-zone-mode`).
 
 ---
 
@@ -419,6 +419,7 @@ options {
     group "bind";
 
     allow-program-zones yes; # Required if using type program zones
+    program-zone-mode guarded; # the default: each plugin needs its own program-user; free = the unconfined 0.7 behaviour
     tcp-connection-reuse yes;
     tcp-idle-timeout 100; # units of 100 ms, as in BIND (10 s); "10000ms" is also accepted
     minimal-any yes;
@@ -493,14 +494,15 @@ zone "corp.example.org" {
     forward-timeout 2000; # total time budget in milliseconds
 };
 
-# Dynamic external program plugin zone (testing/anomaly fuzzing)
+# Dynamic external program plugin zone (guarded: a user of its own, hardened start; free: testing/anomaly fuzzing)
 # For IPC specifications and runnable examples, see docs/KariDNS_how_to_use_type_program_zone.md
 zone "anomaly.test" {
     type program;
     program "/usr/local/bin/mock_dns_server.pl";
     program-args { "--verbose"; };
     program-timeout 2000; # timeout in milliseconds
-    program-user "nobody"; # optional privilege drop
+    program-user "karidns-anomaly"; # required in guarded mode: a user no other plugin, nor the server, uses
+    program-max-waiting 4; # queries that may wait for the plugin at once (default 4)
 };
 ```
 

@@ -71,7 +71,7 @@ conf() {   # conf CHANNEL-FILE
     cat > "$T/k.conf" <<EOF
 options {
     user "nobody"; group "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PORT;
-    allow-program-zones yes;
+    allow-program-zones yes; program-zone-mode free;
     database { driver sqlite3; database-file "$T/db/z.db"; loader-user "nobody"; loader-path "$T/karidns-dbloader"; };
 };
 control-channel { socket "$T/ctl.sock"; algorithm hmac-sha256; secret "$SECRET"; };

@@ -1,15 +1,15 @@
 # KariDNS: Complete Guide to 'type program' Zones (Plugin Zone Architecture & Implementation)
 
-> [!WARNING]
-> **TEST-ONLY FEATURE in 0.7.** Program zones are for testing and anomaly fuzzing, not for production. The plugin is started by the manager process, outside the Capsicum sandbox, and only drops privileges to `program-user`: it is not confined, and it can do whatever that user can. `allow-program-zones yes;` must be set to use them (see [karidns(8)](karidns.md), "PROGRAM ZONE PLUGINS (TEST-ONLY FEATURE)"). A confined ("guarded") mode is planned for 0.8.
+> [!IMPORTANT]
+> **Trust contract (0.8, `program-zone-mode guarded;`, the default).** A plugin is a separate process that the manager starts outside the Capsicum sandbox, under a **user of its own** (`program-user`, required, used by no other plugin, nor by the server or the database loader), in its own session, with **no new privileges**, `RLIMIT_NOFILE` 64, `RLIMIT_NPROC` 32, `RLIMIT_CORE` 0 and `RLIMIT_AS` 2 GiB, an empty environment and `closefrom(3)`; when it stops, ends or is killed, its process group and every process of its user are killed; at most `program-max-waiting` queries hold or wait for it; every reply is checked against its query. It is **not** confined in the file system or the network (no `jail(2)`): it can read what its user can read and open any socket. `allow-program-zones yes;` is the explicit opt-in. `program-zone-mode free;` keeps the unconfined 0.7 behaviour (the plugin runs as `options { user }` by default and can signal the server; replies are passed on as written) for testing and anomaly fuzzing. See [karidns(8)](karidns.md), "PROGRAM ZONE PLUGINS".
 
-The `type program` zone feature in KariDNS delegates authoritative DNS queries for specific zones to an external program or script over standard input and output pipes. This mechanism lets developers **generate dynamic, context-aware DNS wire-format responses** with minimal overhead, in a test setup.
+The `type program` zone feature in KariDNS delegates authoritative DNS queries for specific zones to an external program or script over standard input and output pipes. This mechanism lets developers **generate dynamic, context-aware DNS wire-format responses** with minimal overhead.
 
-What it lets you try out in testing:
-- Generating crafted malformed packets, protocol edge-case testing, and mock servers (the intended use).
-- Prototypes of database-driven name resolution (MySQL, PostgreSQL, Redis).
-- Prototypes of GeoDNS and client-IP-based traffic steering.
-- Prototypes of load balancing and health-check failover.
+What it is used for:
+- Generating crafted malformed packets, protocol edge-case testing, and mock servers (`program-zone-mode free;`).
+- Database-driven name resolution (MySQL, PostgreSQL, Redis).
+- GeoDNS and client-IP-based traffic steering.
+- Load balancing and health-check failover.
 
 ---
 
@@ -45,12 +45,12 @@ Unlike traditional CGI-like designs, KariDNS **does not fork or execute a new pr
 ### Key Architectural Characteristics
 
 1. **Persistent Process Model**
-   - One plugin process runs per program zone. Since 0.6.2 it is started by the **manager process** of KariDNS (the parent of the backend, outside the Capsicum sandbox), which hands the backend the plugin's STDIN, its STDOUT and its process descriptor. The plugin runs as `program-user`, in `/`, with an empty environment (only `TZ` is kept); it inherits standard error, all other descriptors are closed. It is never run as root: a missing `program-user` while KariDNS runs as root, or a `program-user` that is uid 0 or in group 0, is refused.
+   - One plugin process runs per program zone. Since 0.6.2 it is started by the **manager process** of KariDNS (the parent of the backend, outside the Capsicum sandbox), which hands the backend the plugin's STDIN, its STDOUT and its process descriptor. The plugin runs as `program-user`, in `/`, with an empty environment (only `TZ` is kept); it inherits standard error, all other descriptors are closed. It is never run as root: a missing `program-user` while KariDNS runs as root, or a `program-user` that is uid 0 or in group 0, is refused. In `program-zone-mode guarded;` (the default) the plugin also starts in its own session (`setsid(2)`), with no new privileges (`procctl(2)` `PROC_NO_NEW_PRIVS_CTL`) and with `RLIMIT_NOFILE` 64, `RLIMIT_NPROC` 32, `RLIMIT_CORE` 0 and `RLIMIT_AS` 2 GiB (a plugin runtime that needs more address space, or more than 32 processes of its user, has to be run in `free` mode, or its limits raised in a later version); when it stops, ends or is killed (`program-max-failures`, a reload that replaces it) the manager kills its process group and then every other process of its user, so a child that called `setsid()` or forked twice does not outlive it. This is sound because the user is the plugin's own: `program-user` is required, must not be root, the user of `options { user }` or of `database { loader-user }`, nor the `program-user` of another program zone (also not for the same program in two views), and its primary group must not be that of `options { user }`; karidns must be started by root. `karicheck conf`, the start and the manager give the same verdict.
    - The plugin runs as a persistent daemon process that blocks on STDIN and loops over incoming queries, eliminating per-query process instantiation overhead.
    - **Restarts (0.6.2).** A plugin that exits, or that KariDNS kills because it reached `program-max-failures` (below), is started again after 1, 2, 4, ... 60 seconds (the wait doubles at every start and goes back to 1 second once a plugin has run for 10 minutes). The zone answers `SERVFAIL` meanwhile. The manager starts at most 4 plugins per second once a burst of 256 is used, so a plugin that exits at once cannot keep it forking.
    - **Reload (0.6.2)**, with `karictl reload` / `reconfig` / `SIGHUP`:
      - a program zone that the reload adds gets its plugin;
-     - a zone whose `program`, `program-args`, `program-user`, `program-timeout`, `program-max-failures`, `disable-auto-tc-flag` or `program-reload-line` changed gets a new plugin; the old one keeps answering until the new one runs, and is then stopped;
+     - a zone whose `program`, `program-args`, `program-user`, `program-timeout`, `program-max-failures`, `program-max-waiting`, `disable-auto-tc-flag` or `program-reload-line` changed (or a change of `program-zone-mode`) gets a new plugin; the old one keeps answering until the new one runs, and is then stopped;
      - the plugin of a zone that the reload removes is stopped;
      - a plugin whose settings did not change is left as it is (with `program-reload-line yes;` it gets the `RELOAD` line, see the protocol section).
      The manager reads `karidns.conf` again for a zone, or settings, that it has not seen yet, and starts only what that file says: the path, the arguments and the user never come from the sandboxed backend. It reads the file at most once a second. A start the manager refuses (a file that changed again between the reload and that read, a half-written file, a `program-user` it cannot look up, no memory) is asked for again after 1, 2, 4, ... 60 seconds, and at once by the next reload; meanwhile a new zone answers `SERVFAIL`, and a zone whose replacement is refused keeps its running plugin. The old plugin of a changed or removed zone is stopped once no query in progress can still use it.
@@ -59,7 +59,7 @@ Unlike traditional CGI-like designs, KariDNS **does not fork or execute a new pr
 
 2. **Asynchronous I/O Pool with Serialized Plugin Access**
    - The worker thread that receives a query for a `type program` (or `type forward`) zone does not wait for the plugin: it hands the query to KariDNS's asynchronous I/O pool (16 threads, queue of 4096 queries), and a pool thread writes the request to the plugin and waits for the reply. When the queue is full, the query is dropped.
-   - Access to each plugin's STDIN and STDOUT is serialized with a per-plugin mutex, ensuring request and response stream order integrity across concurrent pool threads. A plugin therefore handles one query at a time; a slow plugin ties up pool threads, not the query workers.
+   - Access to each plugin's STDIN and STDOUT is serialized with a per-plugin mutex, ensuring request and response stream order integrity across concurrent pool threads. A plugin therefore handles one query at a time; a slow plugin ties up pool threads, not the query workers. **`program-max-waiting <n>;`** (zone, default 4, 1 to 16, also in `free` mode) caps the pool threads that hold or wait for one plugin: a query that would be one more is dropped at once, unanswered (a TCP connection is closed), so a hung plugin cannot take all 16 threads from the other program and forward zones. The drops are counted (`karictl plugins`, `karidns_plugin_dropped_cap_total`, `ipc.worker.async.dropped_cap`) and logged as one WARNING a minute for the zone.
 
 3. **Fault Tolerance and Deadline Monitoring**
    - Each query is assigned a single deadline based on `program-timeout` (default: 3000 ms was 2000; counted from when KariDNS read the query, so the time the query waited in KariDNS's queue of asynchronous threads comes off the plugin's share, and a query with less than 100 ms of it left is dropped without an answer), shared by all reads and writes of that exchange. If the plugin does not respond within this deadline, KariDNS stops waiting and synthesizes a `SERVFAIL` response to the client.
@@ -160,6 +160,9 @@ After generating the response, the plugin writes to standard output:
 
 To enable `type program` zones, configure the `options` block and define the zone in `karidns.conf`.
 
+### Modes
+`program-zone-mode guarded;` is the default (see the trust contract above): every plugin needs a `program-user` of its own and karidns must be started by root; a configuration that breaks that is refused by `karicheck conf` and at start, with the reason and `program-zone-mode free;` as the way out. `program-zone-mode free;` is the 0.7 behaviour for testing and anomaly fuzzing: `program-user` defaults to `options { user }`, the same user may serve several plugins, a start by another user than root is possible (the plugin runs as that user), nothing is limited or swept, replies are passed on as written, and a WARNING is logged once at start. Both modes are watched with `karictl plugins`.
+
 ### Safety Requirement
 Because executing external binaries involves system-level privileges, `allow-program-zones yes;` must be explicitly declared in the global `options` block. If this option is omitted or set to `no`, KariDNS will refuse to start (a reload that removes it stops the plugins, and the program zones answer `SERVFAIL`).
 
@@ -171,6 +174,7 @@ options {
 
     # Mandatory security guard: enable program zones
     allow-program-zones yes;
+    program-zone-mode guarded;    # the default; free = the unconfined 0.7 behaviour
 
     user "nobody";
     group "nobody";
@@ -182,8 +186,12 @@ zone "dynamic.example.com." {
     # Absolute path to the plugin executable or script
     program "/usr/local/libexec/karidns/my_dns_plugin.py";
 
-    # OS user under which the plugin process runs (optional; defaults to options.user)
-    program-user "nobody";
+    # OS user under which the plugin process runs: required in guarded mode, and a user of its own (not options.user, not the database
+    # loader's, not another plugin's, not root); free mode: optional, defaults to options.user
+    program-user "karidns-plugin1";
+
+    # Queries that may hold or wait for this plugin at once, 1..16 (default: 4); a query past it is dropped at once
+    program-max-waiting 4;
 
     # Plugin response timeout in milliseconds, 1..30000 (default: 3000; 0 or above 30000 is a configuration error)
     program-timeout 1500;
@@ -604,6 +612,9 @@ func main() {
 ### 1. KariDNS Returns `SERVFAIL` / Query Timeouts
 - **Missing Output Flush**: By default, standard libraries buffer stdout when connected to a pipe. Ensure that `flush()` or equivalent unbuffered mode is enabled.
 - **External Network or Database Latency**: If your plugin performs external network requests or database queries synchronously, slow queries can exceed `program-timeout` (default: 3000 ms). Utilize in-memory caching (e.g., Redis or local shared memory) to keep response times under 10 ms.
+- **A Plugin That Is Not Started (guarded mode)**: the log shows `the plugin is not started: <reason>` for the zone, and `karictl plugins <zone>` says `state=refused`: the zone answers `SERVFAIL` (a replacement that is refused leaves the running plugin serving). The reason is one of the rules of `program-zone-mode guarded;`: no `program-user`, a user that is root, the user of `options { user }` or of `database { loader-user }`, a user that another program zone has, or the primary group of `options { user }`; `karicheck conf` reports the same before the start. A start of karidns by a user that is not root is refused with `program-zone-mode free;` as the way out.
+- **Queries Dropped Without an Answer**: `karictl plugins <zone>` shows `dropped_cap` going up and `waiting` at `max_waiting`: more queries than `program-max-waiting` wait for a plugin that answers one at a time (a slow or hung plugin). They are dropped at once so that the other zones keep their threads; make the plugin faster, or raise `program-max-waiting` (at most 16) when it can answer several queries in the time of one.
+- **A Plugin That Fails to Start Under the Limits (guarded mode)**: the plugin runs with `RLIMIT_NOFILE` 64, `RLIMIT_NPROC` 32 and `RLIMIT_AS` 2 GiB. A runtime that reserves more than 2 GiB of address space, or starts more than 32 processes of its user, ends at once (`karictl plugins` shows `last_exit` and a growing `starts`); run such a plugin in `program-zone-mode free;`. The Perl plugin of `tests/plugins/supervised_plugin.pl` and the C probe of `tests/plugins/guard_probe.c` run under these limits.
 - **A Plugin That Keeps Exiting**: the log shows `the plugin (pid N) exited with status S` and `starting the plugin again in N s` for the zone, with growing waits. Run the plugin by hand (see below) to see why it ends; an exit status of 127 means that `program` could not be executed.
 
 ### 2. Standalone CLI Testing (Piping Without KariDNS)

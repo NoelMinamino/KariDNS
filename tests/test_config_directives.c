@@ -1047,10 +1047,107 @@ static void test_zone_types_and_files(void) {
     expect_reject("undefined tsig-key", "zone \"x.test\" { type slave; file \"z\"; tsig-key nokey; };");
 }
 
+
+/* 0.8 A2: the one verdict of program-zone-mode guarded (program_zone_guard_check()), with a table of accounts instead of the host's: every rule, its order, and what it leaves alone */
+static const struct { const char *name; uid_t uid; gid_t gid; } g_guard_users[] = {
+    { "run", 100, 100 }, { "loader", 101, 101 }, { "p1", 200, 200 }, { "p2", 201, 201 }, { "p1alias", 200, 250 },   /* same uid as p1 under another name */
+    { "rungroup", 300, 100 },                                                                                           /* the primary group of "run" */
+    { "gid0", 301, 0 }, { "uid0", 0, 5 },
+};
+static bool guard_lookup(const char *user, uid_t *uid, gid_t *gid, void *arg) {
+    (*(int *)arg)++;
+    for (size_t i = 0; i < sizeof(g_guard_users) / sizeof(g_guard_users[0]); i++)
+        if (strcmp(user, g_guard_users[i].name) == 0) {
+            *uid = g_guard_users[i].uid;
+            *gid = g_guard_users[i].gid;
+            return true;
+        }
+    return false;
+}
+
+static void guard_set_user(const zone_config_t *z, const char *u) {
+    zone_ext_t *x = zone_ext_mut((zone_config_t *)z);
+    free(x->program_user);
+    x->program_user = strdup(u);
+}
+
+static void test_program_zone_guard(void) {
+    printf("[TEST] program-zone-mode guarded: the rules for the user of a plugin (program_zone_guard_check)...\n");
+    server_config_t cfg;
+    char why[400];
+    int lookups = 0;
+    const char *base = "options { user \"run\"; allow-program-zones yes; };";
+    char txt[1200];
+    #define GUARD_CASE(extra, zonebody, want, wanttext) do { \
+        snprintf(txt, sizeof(txt), "%s%s zone \"a.test\" { type program; program \"/bin/true\"; %s };", base, (extra), (zonebody)); \
+        if (parse_ok(txt, &cfg)) { \
+            const zone_config_t *gz = first_zone(&cfg); \
+            program_guard_t gv = gz ? program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, why, sizeof(why)) : PROGRAM_GUARD_ROOT; \
+            CHECK(gv == (want)); \
+            if (gv != (want)) printf("         (%s: verdict %d: %s)\n", (zonebody), (int)gv, why); \
+            if ((wanttext)[0]) CHECK(strstr(why, (wanttext)) != NULL); \
+            else CHECK(why[0] == '\0'); \
+            free_server_config_fields(&cfg); \
+        } } while (0)
+    GUARD_CASE("", "program-user \"p1\";", PROGRAM_GUARD_OK, "");
+    GUARD_CASE("", "", PROGRAM_GUARD_NO_USER, "program-zone-mode free");                     /* options { user } is NOT taken in its place */
+    GUARD_CASE("", "program-user \"nobody-here\";", PROGRAM_GUARD_UNKNOWN, "not found");
+    GUARD_CASE("", "program-user \"uid0\";", PROGRAM_GUARD_ROOT, "uid 0");
+    GUARD_CASE("", "program-user \"gid0\";", PROGRAM_GUARD_ROOT, "group 0");
+    GUARD_CASE("", "program-user \"run\";", PROGRAM_GUARD_SAME_UID, "options { user }");
+    GUARD_CASE("", "program-user \"rungroup\";", PROGRAM_GUARD_SAME_GID, "primary group");   /* another uid, the run user's primary group */
+    /* the database loader's user, only when the database block is on */
+    snprintf(txt, sizeof(txt), "%s zone \"a.test\" { type program; program \"/bin/true\"; program-user \"loader\"; };", base);
+    if (parse_ok(txt, &cfg)) {
+        const zone_config_t *gz = first_zone(&cfg);
+        cfg.database.loader_user = strdup("loader");
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_OK);   /* (no database block: the loader runs nowhere) */
+        cfg.database.enabled = true;
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_SAME_UID && strstr(why, "loader"));
+        free_server_config_fields(&cfg);
+    }
+    /* one uid per plugin: by name, by uid under another name, and the same program in two views; a zone without a plugin to run is not counted */
+    snprintf(txt, sizeof(txt), "%s zone \"a.test\" { type program; program \"/bin/true\"; program-user \"p1\"; };"
+             "zone \"b.test\" { type program; program \"/bin/true\"; program-user \"p1\"; };", base);
+    if (parse_ok(txt, &cfg)) {
+        const zone_config_t *gz = first_zone(&cfg);
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_SAME_UID && strstr(why, "b.test"));
+        CHECK(program_zone_guard_check(&cfg, gz->next, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_SAME_UID && strstr(why, "a.test"));
+        guard_set_user(gz->next, "p2");   /* another user */
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_OK);
+        guard_set_user(gz->next, "p1alias");
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_SAME_UID);   /* the uid, not the name */
+        free(zone_ext_mut((zone_config_t *)gz->next)->program_path);
+        zone_ext_mut((zone_config_t *)gz->next)->program_path = NULL;
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_OK);   /* b.test runs nothing */
+        CHECK(program_zone_guard_check(&cfg, gz->next, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_OK && why[0] == '\0');   /* and has no verdict of its own */
+        free_server_config_fields(&cfg);
+    }
+    /* views: the same program and user in two views is refused too */
+    snprintf(txt, sizeof(txt), "%s view \"v1\" { match-clients { any; }; zone \"a.test\" { type program; program \"/bin/true\"; program-user \"p1\"; }; };"
+             "view \"v2\" { match-clients { any; }; zone \"a.test\" { type program; program \"/bin/true\"; program-user \"p1\"; }; };", base);
+    if (parse_ok(txt, &cfg)) {
+        CHECK(cfg.views && program_zone_guard_check(&cfg, cfg.views->zones, true, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_SAME_UID);
+        free_server_config_fields(&cfg);
+    }
+    /* karidns not started by root: refused first, before anything about the user is looked at */
+    snprintf(txt, sizeof(txt), "%s zone \"a.test\" { type program; program \"/bin/true\"; program-user \"p1\"; };", base);
+    if (parse_ok(txt, &cfg)) {
+        const zone_config_t *gz = first_zone(&cfg);
+        lookups = 0;
+        CHECK(program_zone_guard_check(&cfg, gz, false, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_NOT_ROOT && strstr(why, "program-zone-mode free;") && lookups == 0);
+        CHECK(program_zone_guard_check(&cfg, gz, true, guard_lookup, &lookups, NULL, 0) == PROGRAM_GUARD_OK);   /* (no text asked for) */
+        zone_ext_mut((zone_config_t *)gz)->program_path = NULL;
+        CHECK(program_zone_guard_check(&cfg, gz, false, guard_lookup, &lookups, why, sizeof(why)) == PROGRAM_GUARD_OK);   /* no plugin to run: nothing to refuse */
+        free_server_config_fields(&cfg);
+    }
+    #undef GUARD_CASE
+}
+
 static void test_zone_program_and_forward(void) {
     printf("[TEST] program zones (program-*), forward zones, program-user inheritance...\n");
     server_config_t cfg;
-    if (parse_ok("options { user \"nobody\"; allow-program-zones yes; };"
+    if (parse_ok("options { user \"nobody\"; allow-program-zones yes; program-zone-mode free; };"
                  "zone \"dyn.example\" { type program; program \"/usr/local/bin/backend\"; "
                  "program-args { \"--verbose\"; \"zone=dyn\"; }; program-user \"svc\"; "
                  "program-timeout 750; program-max-failures 3; program-reload-line yes; };"
@@ -1074,12 +1171,36 @@ static void test_zone_program_and_forward(void) {
             CHECK(z2 != NULL);
             if (z2) {
                 CHECK_STR(zext(z2)->program_path, "/bin/true");
-                CHECK_STR(zext(z2)->program_user, "nobody");   /* inherited from options { user } */
+                CHECK_STR(zext(z2)->program_user, "nobody");   /* inherited from options { user } (program-zone-mode free: the 0.7 behaviour) */
+                CHECK(cfg.program_zone_mode == PROGRAM_ZONE_FREE);
+                CHECK(zext(z2)->program_max_waiting == 0 && program_max_waiting_of(zext(z2)) == KARIDNS_PROGRAM_MAX_WAITING_DEFAULT);
                 CHECK(zext(z2)->program_reload_line == false); /* 0.6.2: the RELOAD line is opt-in */
             }
         }
         free_server_config_fields(&cfg);
     }
+    /* 0.8 A2: guarded (the default) does not take options { user } in the place of a missing program-user; program-zone-mode and program-max-waiting */
+    if (parse_ok("options { user \"nobody\"; allow-program-zones yes; };"
+                 "zone \"g1.example\" { type program; program \"/bin/true\"; program-max-waiting 16; };"
+                 "zone \"g2.example\" { type program; program \"/bin/true\"; program-user \"svc\"; program-max-waiting 1; };", &cfg)) {
+        CHECK(cfg.program_zone_mode == PROGRAM_ZONE_GUARDED);
+        const zone_config_t *g1 = first_zone(&cfg);
+        CHECK(g1 && zext(g1)->program_user == NULL);   /* no copy of options { user } */
+        CHECK(g1 && zext(g1)->program_max_waiting == 16 && program_max_waiting_of(zext(g1)) == 16);
+        CHECK(g1 && g1->next && zext(g1->next)->program_max_waiting == 1);
+        free_server_config_fields(&cfg);
+    }
+    if (parse_ok("options { program-zone-mode GUARDED; program-zone-mode Free; program-zone-mode guarded; };", &cfg)) {   /* (a later statement replaces: case does not matter) */
+        CHECK(cfg.program_zone_mode == PROGRAM_ZONE_GUARDED);
+        free_server_config_fields(&cfg);
+    }
+    expect_reject("program-zone-mode value missing", "options { program-zone-mode; };");
+    expect_reject("program-zone-mode ';' missing", "options { program-zone-mode free };");
+    expect_reject("program-zone-mode unknown value", "options { program-zone-mode jailed; };");
+    expect_reject("program-max-waiting 0", "zone \"d.test\" { type program; program-max-waiting 0; };");
+    expect_reject("program-max-waiting above the async threads", "zone \"d.test\" { type program; program-max-waiting 17; };");
+    expect_reject("program-max-waiting not a number", "zone \"d.test\" { type program; program-max-waiting many; };");
+    expect_reject("program-max-waiting value missing", "zone \"d.test\" { type program; program-max-waiting; };");
     expect_reject("program path missing", "zone \"d.test\" { type program; program; };");
     expect_reject("program ';' missing", "zone \"d.test\" { type program; program \"/bin/x\" };");
     expect_reject("program-args without braces", "zone \"d.test\" { type program; program-args foo; };");
@@ -1656,6 +1777,7 @@ static void test_control_keys(void) {
     CHECK(control_command_perm("status", false) == CTLP_READ && control_command_perm("zonestatus", true) == CTLP_READ);
     CHECK(control_command_perm("observatory", false) == CTLP_READ && control_command_perm("dbstatus", false) == CTLP_READ);
     CHECK(control_command_perm("stats", false) == CTLP_READ && control_command_perm("obspage", true) == CTLP_READ);   /* karictl stats (0.6.1) */
+    CHECK(control_command_perm("plugins", false) == CTLP_READ && control_command_perm("plugins", true) == CTLP_READ && control_command_perm("ipcstats", false) == CTLP_READ);   /* 0.8 A2: karictl plugins is read-only */
     CHECK(control_command_perm("evict", true) == CTLP_OTHER && control_command_perm("xfr-fail", true) == CTLP_OTHER);
     CHECK(control_command_perm("", false) == CTLP_OTHER && control_command_perm("bogus", true) == CTLP_OTHER && control_command_perm(NULL, false) == CTLP_OTHER);
     CHECK(control_command_perm("RELOAD", false) == CTLP_OTHER);          /* the server compares the command case-sensitively: so does the permission */
@@ -5970,6 +6092,7 @@ int main(void) {
     test_database_block();
     test_zone_types_and_files();
     test_zone_program_and_forward();
+    test_program_zone_guard();
     test_zone_rate_limit();
     test_alerts_block();
     test_audit_gemini_config();

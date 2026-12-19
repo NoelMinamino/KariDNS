@@ -1132,8 +1132,8 @@ static void test_program_zone_emulated(void) {
     char *args[] = { "a", "b" };
     tzx(&z)->program_path = "/bin/true"; tzx(&z)->program_args = args; tzx(&z)->program_args_count = 2;
     char fp[64];
-    compute_program_zone_fingerprint(&z, fp, sizeof(fp));
-    compute_program_zone_fingerprint(&z, fp, 20);
+    compute_program_zone_fingerprint(&z, true, fp, sizeof(fp));
+    compute_program_zone_fingerprint(&z, true, fp, 20);
     printf("  -> program-zone plugin emulation passed.\n");
 }
 

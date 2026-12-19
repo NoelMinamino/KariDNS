@@ -28,7 +28,16 @@ enum { UDP_RECEIVE_BACKEND = 0, UDP_RECEIVE_FRONTEND = 1 };
  * loaded (a database zone: the first fill, a cold zone, park-timeout, a database that cannot be read; a secondary before its first transfer): drop (the default) sends nothing and counts it,
  * servfail answers SERVFAIL + EDE 14 "Not Ready" (RFC 8914 4.15), as BIND.  Transfers and UPDATE always get SERVFAIL + EDE 14; a zone whose file failed to load is SERVFAIL as before */
 enum { NOT_READY_DROP = 0, NOT_READY_SERVFAIL = 1 };
-#define KARIDNS_NSID_MAX        128                 /* options { nsid }: octets (RFC 5001 §2.3 puts no limit; a long one would not fit a 512-octet response) */
+/* options { program-zone-mode guarded | free; } (0.8 A2, reloadable): guarded (the default) runs every program zone's plugin as a user of its own (program-user is required and
+ * must be used by no other plugin, nor by the server, nor by the database loader), with no new privileges, resource limits, its descendants killed when it stops, and every reply
+ * checked against its query; free keeps the 0.7 behaviour (program-user defaults to options { user }, a reply is passed on as written) for testing and anomaly fuzzing.  The
+ * zeroed value is guarded, so a configuration that was not parsed (a test's) is guarded too */
+enum { PROGRAM_ZONE_GUARDED = 0, PROGRAM_ZONE_FREE = 1 };
+/* zone { program-max-waiting n; } (0.8 A2): the most queries that may hold or wait for one plugin at a time (it answers one at a time); the rest are dropped at once.  1 ..
+ * ASYNC_IO_POOL_SIZE (dns_server_internal.h: _Static_assert); 0 in a zone_ext_t = not written = the default */
+#define KARIDNS_PROGRAM_MAX_WAITING_DEFAULT 4
+#define KARIDNS_PROGRAM_MAX_WAITING_MAX 16
+#define KARIDNS_NSID_MAX       128                 /* options { nsid }: octets (RFC 5001 §2.3 puts no limit; a long one would not fit a 512-octet response) */
 #define KARIDNS_UDP_BUFSIZE_MIN  512                /* RFC 6891 §6.2.3 */
 #define KARIDNS_UDP_BUFSIZE_MAX  4096
 #define KARIDNS_UDP_BUFSIZE_DEFAULT 1232             /* DNS Flag Day 2020 */
@@ -420,6 +429,7 @@ typedef struct zone_ext {
   uint32_t program_timeout_ms; /* 1クエリの応答待ちタイムアウト(既定 KARIDNS_ZONE_ASYNC_TIMEOUT_DEFAULT_MS = 3000、0.7 #402 から。KariDNS 内で待った時間を含む) */
   uint32_t program_max_failures; /* 連続失敗許容回数(既定 5) */
   bool program_reload_line;    /* program-reload-line yes: a reload writes the line "RELOAD" to the plugin (0.6.2; default no) */
+  uint32_t program_max_waiting; /* program-max-waiting (0.8 A2): 1..KARIDNS_PROGRAM_MAX_WAITING_MAX; 0 = not written = KARIDNS_PROGRAM_MAX_WAITING_DEFAULT (program_max_waiting_of()) */
   /* --- ここまで追加 --- */
 
   /* --- type "forward" 用 --- */
@@ -952,6 +962,7 @@ typedef struct server_config_s {
   uint32_t worker_threads;     /* `worker-threads` (restart-only): the Backend workers, 1..KARIDNS_WORKER_THREADS_MAX; 0 = by the CPUs this process may run on */
   uint8_t udp_receive;         /* `udp-receive` (restart-only): UDP_RECEIVE_BACKEND (0, also when not written) or UDP_RECEIVE_FRONTEND */
   uint8_t not_ready_answer;    /* `not-ready-answer` (reloadable): NOT_READY_DROP (0, also when not written) or NOT_READY_SERVFAIL; read only on the not-ready branches of the engine */
+  uint8_t program_zone_mode;   /* `program-zone-mode` (0.8 A2, reloadable): PROGRAM_ZONE_GUARDED (0, also when not written) or PROGRAM_ZONE_FREE */
   size_t response_cache_size;  /* 共有の応答キャッシュの大きさ (オクテット)。0 = 使わない */
   uint64_t generation;         /* 公開した設定ごとに増える (応答キャッシュの鍵) */
   /* 0.7 (NSD gap 5): a number no other parse in this process had (parse_named_conf_ext() sets it when it succeeds; 0 = a configuration that was not parsed: a test's, or a
@@ -1253,5 +1264,27 @@ bool parse_config_bool(const char *s, bool *out);
 int open_via_dir_cache(const char *path, int flags, mode_t mode, bool writable);
 void *safe_realloc_or_die_test_wrapper(void *ptr, size_t size);
 void *safe_calloc_or_die_test_wrapper(size_t nmemb, size_t size);
+
+/* 0.8 A2: the rules of program-zone-mode guarded for the user of one program zone, in one place for the three callers that must agree: karidns at start and reload
+ * (validate_program_zone_users()), the manager at every START of a plugin (m_start_request()) and karicheck.  `id` resolves a user name to its uid and primary gid
+ * (false: no such user); the callers bring their own lookup (the unit test a table), so the verdict is the same everywhere.  server_is_root: karidns is started by root
+ * (the manager can switch the plugin to its user).  The verdict is the first rule broken; `detail` gets the wording (no zone name, no trailing newline).  A zone without a
+ * program path runs no plugin: PROGRAM_GUARD_OK. */
+typedef bool (*program_ident_fn)(const char *user, uid_t *uid, gid_t *gid, void *arg);
+typedef enum {
+  PROGRAM_GUARD_OK = 0,
+  PROGRAM_GUARD_NOT_ROOT,       /* karidns is not started by root: no plugin can run as a user of its own */
+  PROGRAM_GUARD_NO_USER,        /* program-user is not written (guarded does not take options { user } in its place) */
+  PROGRAM_GUARD_UNKNOWN,        /* no such user */
+  PROGRAM_GUARD_ROOT,           /* uid 0, or primary group 0 */
+  PROGRAM_GUARD_SAME_UID,       /* the uid of options { user }, of database { loader-user } or of another program zone (`other` is its zone, or "" for the first two) */
+  PROGRAM_GUARD_SAME_GID        /* the primary group of options { user } */
+} program_guard_t;
+program_guard_t program_zone_guard_check(const server_config_t *cfg, const zone_config_t *z, bool server_is_root, program_ident_fn id, void *arg,
+                                         char *detail, size_t detail_len);
+/* the one definition of the default: zone { program-max-waiting } or KARIDNS_PROGRAM_MAX_WAITING_DEFAULT */
+static inline uint32_t program_max_waiting_of(const zone_ext_t *x) {
+  return x->program_max_waiting ? x->program_max_waiting : KARIDNS_PROGRAM_MAX_WAITING_DEFAULT;
+}
 
 #endif

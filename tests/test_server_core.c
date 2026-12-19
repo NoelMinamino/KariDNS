@@ -4285,10 +4285,15 @@ static void test_async_admit(void) {
     assert(ipcd_total(IPCD_WASYNC_LATE) == l0 + 2 && ipcd_total(IPCD_WASYNC_BEHIND) == b0 + 2 && ipcd_total(IPCD_WASYNC_FULL) == f0 + 1);
     assert(ipcw_get(2, IPCW_ASYNC_DROPPED) == wa2 + 3 && ipcw_get(0, IPCW_ASYNC_DROPPED) == wa0 && ipcw_get(-1, IPCW_ASYNC_DROPPED) == 0);
     assert(ipcd_is_loss(IPCD_WASYNC_LATE) && ipcd_is_loss(IPCD_WASYNC_BEHIND));
+    /* 0.8 A2: a query dropped past program-max-waiting is a loss of its own counter, not per worker (the plugin's counts are in karictl plugins) */
+    const uint64_t c0 = ipcd_total(IPCD_WASYNC_CAP), w2 = ipcw_get(2, IPCW_ASYNC_DROPPED);
+    async_drop_note(ASYNC_ADMIT_CAP, 2);
+    async_drop_note(ASYNC_ADMIT_CAP, -1);
+    assert(ipcd_total(IPCD_WASYNC_CAP) == c0 + 2 && ipcw_get(2, IPCW_ASYNC_DROPPED) == w2 && ipcd_is_loss(IPCD_WASYNC_CAP));
     char out[8192];
     const size_t ol = ipcd_format(out, sizeof(out));
     out[ol < sizeof(out) ? ol : sizeof(out) - 1] = '\0';
-    assert(strstr(out, "ipc.worker.async.dropped_late=") && strstr(out, "ipc.worker.async.dropped_behind="));
+    assert(strstr(out, "ipc.worker.async.dropped_late=") && strstr(out, "ipc.worker.async.dropped_behind=") && strstr(out, "ipc.worker.async.dropped_cap="));
     atomic_store(&g_async_svc_ms, svc0);
     printf("  -> program / forward zone admission passed.\n");
 }
@@ -6417,11 +6422,31 @@ static void nonroot_startup_checks(void) {
     tzx(&zone)->program_user = zuser_other;
     view.zones = &zone;
     cfg.views = &view;
+    cfg.program_zone_mode = PROGRAM_ZONE_FREE;   /* (0.7: program-zone-mode free) */
     assert(!validate_program_zone_users(&cfg));
     tzx(&zone)->program_user = myname;
     assert(validate_program_zone_users(&cfg));
     tzx(&zone)->program_user = NULL;
     assert(validate_program_zone_users(&cfg));
+
+    /* 0.8 A2: program-zone-mode guarded (the default: a zeroed configuration) refuses a start by a user that is not root, whatever the program-user, and says how to get out; a zone
+     * without allow-program-zones is left to the Backend's own refusal, and a zone that runs nothing has no verdict */
+    cfg.program_zone_mode = PROGRAM_ZONE_GUARDED;
+    char zprog[] = "/bin/true";
+    tzx(&zone)->program_path = zprog;
+    tzx(&zone)->program_user = myname;
+    cfg.allow_program_zones = false;
+    assert(validate_program_zone_users(&cfg));
+    cfg.allow_program_zones = true;
+    if (geteuid() != 0) {
+        assert(!validate_program_zone_users(&cfg));
+        tzx(&zone)->program_user = NULL;
+        assert(!validate_program_zone_users(&cfg));
+        tzx(&zone)->program_path = NULL;
+        assert(validate_program_zone_users(&cfg));
+    }
+    tzx(&zone)->program_path = NULL;
+    tzx(&zone)->program_user = NULL;
 
     /* 1024未満のポートは非rootでは bind できず、起動前検証で拒否される */
     memset(&cfg, 0, sizeof(cfg));
@@ -11050,7 +11075,7 @@ static void test_server_core_feature_case_155(void) {
     tzx(&z)->program_timeout_ms = 5000;
 
     char new_fp[512];
-    compute_program_zone_fingerprint(&z, new_fp, sizeof(new_fp));
+    compute_program_zone_fingerprint(&z, true, new_fp, sizeof(new_fp));
     assert(strcmp(plugin.config_fingerprint, new_fp) != 0);
 
     program_plugins_set_for_test(NULL, 0);
@@ -11217,8 +11242,8 @@ static void test_server_core_feature_case_191(void) {
     z.domain = "stable.example.";
     tzx(&z)->program_path = "/bin/ls";
     char fp1[128], fp2[128];
-    compute_program_zone_fingerprint(&z, fp1, sizeof(fp1));
-    compute_program_zone_fingerprint(&z, fp2, sizeof(fp2));
+    compute_program_zone_fingerprint(&z, true, fp1, sizeof(fp1));
+    compute_program_zone_fingerprint(&z, true, fp2, sizeof(fp2));
     assert(strcmp(fp1, fp2) == 0);
 }
 
@@ -11229,8 +11254,8 @@ static void test_server_core_feature_case_192(void) {
     z1.domain = "diff.example."; tzx(&z1)->program_path = "/bin/sh";
     z2.domain = "diff.example."; tzx(&z2)->program_path = "/bin/bash";
     char fp1[128], fp2[128];
-    compute_program_zone_fingerprint(&z1, fp1, sizeof(fp1));
-    compute_program_zone_fingerprint(&z2, fp2, sizeof(fp2));
+    compute_program_zone_fingerprint(&z1, true, fp1, sizeof(fp1));
+    compute_program_zone_fingerprint(&z2, true, fp2, sizeof(fp2));
     assert(strcmp(fp1, fp2) != 0);
 }
 
@@ -11241,8 +11266,8 @@ static void test_server_core_feature_case_193(void) {
     z1.domain = "user.example."; tzx(&z1)->program_user = "user1";
     z2.domain = "user.example."; tzx(&z2)->program_user = "user2";
     char fp1[128], fp2[128];
-    compute_program_zone_fingerprint(&z1, fp1, sizeof(fp1));
-    compute_program_zone_fingerprint(&z2, fp2, sizeof(fp2));
+    compute_program_zone_fingerprint(&z1, true, fp1, sizeof(fp1));
+    compute_program_zone_fingerprint(&z2, true, fp2, sizeof(fp2));
     assert(strcmp(fp1, fp2) != 0);
 }
 
@@ -11358,7 +11383,7 @@ static void test_server_core_program_zone_reload_fingerprint_and_added(void) {
                         already_running = true;
                         /* Build the same fingerprint the server builds. */
                         char new_fingerprint[512];
-                        compute_program_zone_fingerprint(z, new_fingerprint, sizeof(new_fingerprint));
+                        compute_program_zone_fingerprint(z, true, new_fingerprint, sizeof(new_fingerprint));
                         assert(strcmp(running_list[i]->config_fingerprint, new_fingerprint) != 0);
                         break;
                     }

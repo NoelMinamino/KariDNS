@@ -2411,15 +2411,16 @@ static uint64_t fp_mix(uint64_t h, const void *p, size_t n) {
 }
 
 /* A fingerprint of everything that decides how the plugin is started and spoken to (path, user, timeout, max failures, auto-TC flag, the
- * RELOAD line, ALL arguments), as 16 hex
+ * RELOAD line, program-max-waiting, program-zone-mode guarded or not, ALL arguments), as 16 hex
  * digits: a change in a late argument of a long list is noticed at reload (the text it used to be kept was cut at the size of the buffer). */
-void compute_program_zone_fingerprint(const zone_config_t *z, char *out, size_t out_cap) {
+void compute_program_zone_fingerprint(const zone_config_t *z, bool guarded, char *out, size_t out_cap) {
   const zone_ext_t *x = zext(z);
   const char *path = x->program_path ? x->program_path : "", *user = x->program_user ? x->program_user : "";
   uint64_t h = 14695981039346656037ULL;
   h = fp_mix(h, path, strlen(path));
   h = fp_mix(h, user, strlen(user));
-  uint32_t nums[4] = { x->program_timeout_ms, x->program_max_failures, x->disable_auto_tc_flag ? 1u : 0u, x->program_reload_line ? 1u : 0u };
+  uint32_t nums[6] = { x->program_timeout_ms, x->program_max_failures, x->disable_auto_tc_flag ? 1u : 0u, x->program_reload_line ? 1u : 0u,
+                       program_max_waiting_of(x), guarded ? 1u : 0u };
   h = fp_mix(h, nums, sizeof(nums));
   for (int i = 0; i < x->program_args_count; i++)
     h = fp_mix(h, x->program_args[i], strlen(x->program_args[i]));
@@ -2545,6 +2546,8 @@ STATIC_TEST int plugin_write_reload_line(int fd, uint32_t wait_ms) {
   return done == len ? 1 : done == 0 ? 0 : -1;   /* 1: written, 0: nothing written, -1: a fragment */
 }
 
+/* (0.8 A2: the control thread's call is not counted in `holders` (program-max-waiting): it takes the lock with pthread_mutex_trylock() and never waits for an
+ * exchange, and is not a pool thread; the pool thread of an exchange calls it after its unlock while it is still counted as the holder it is) */
 static void plugin_flush_reload(program_plugin_t *p, bool wait) {
   while (atomic_load_explicit(&p->reload_pending, memory_order_seq_cst)) {
     if (pthread_mutex_trylock(&p->lock) != 0) return;   /* an exchange runs: it calls this after its unlock */
@@ -2575,19 +2578,9 @@ void program_plugin_request_reload(program_plugin_t *p) {
   plugin_flush_reload(p, false);
 }
 
-/* max_res_len: 応答の上限 (UDP ではクライアントの上限。超えたら TC=1 に切り詰める)。
- * res_cap: res の容量。disable-auto-tc-flag yes のときは max_res_len を超えてもそのまま返すが、
- * res_cap は超えない (O-01)。res_cap を超える応答は TC=1 に切り詰める。 */
-STATIC_TEST int dispatch_to_program_zone(const char *view_name, const char *domain,
-                                    const uint8_t *req, size_t req_len,
-                                    uint8_t *res, size_t max_res_len, size_t res_cap,
-                                    const char *client_ip, bool is_tcp) {
-  if (max_res_len > res_cap) max_res_len = res_cap;
-  program_plugin_t *plugin = find_program_plugin(view_name, domain);
-  if (!plugin || atomic_load_explicit(&plugin->dead, memory_order_acquire)) {
-    return build_synthetic_servfail(req, req_len, res, max_res_len); // M-1
-  }
-
+/* The exchange with the plugin, under its lock (dispatch_to_program_zone() counts the threads that come here) */
+static int program_exchange(program_plugin_t *plugin, const char *domain, const uint8_t *req, size_t req_len,
+                            uint8_t *res, size_t max_res_len, size_t res_cap, const char *client_ip, bool is_tcp) {
   pthread_mutex_lock(&plugin->lock);
   /* Review query_engine [1]: another worker may have marked the plugin dead while this one waited for the lock */
   if (atomic_load_explicit(&plugin->dead, memory_order_acquire)) {
@@ -2604,8 +2597,9 @@ STATIC_TEST int dispatch_to_program_zone(const char *view_name, const char *doma
   }
   /* after a failure (a timeout) the pipe may hold the rest of a reply that came too late: drop what is there before
    * the query, and check the reply of this query (below) */
-  bool strict = plugin->resync;
-  if (strict) {
+  const bool resync = plugin->resync;
+  const bool strict = resync || plugin->guarded;   /* 0.8 A2: program-zone-mode guarded checks every reply, not only the ones after a failure */
+  if (resync) {
     uint8_t junk[512];
     struct pollfd pfd = { .fd = plugin->stdout_fd, .events = POLLIN, .revents = 0 };
     while (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) && read(plugin->stdout_fd, junk, sizeof(junk)) > 0) {
@@ -2632,8 +2626,9 @@ STATIC_TEST int dispatch_to_program_zone(const char *view_name, const char *doma
   /* Review query_engine [1]: after a failure a reply is taken as the answer to this query only if it carries the
    * query's ID, QR=1 and the same question (RFC 1035 7.3, as dispatch_forward_zone checks).  A reply that came too
    * late for the query that failed is a whole frame: it is dropped and the next frame is read, within the deadline;
-   * more than PLUGIN_STALE_FRAMES of them is a failure.  Otherwise the reply is passed on as the plugin wrote it:
-   * program zones are for testing, and a plugin may send a malformed reply on purpose (docs/karidns.md). */
+   * more than PLUGIN_STALE_FRAMES of them is a failure.  The same check is made on every reply in program-zone-mode guarded (0.8 A2: `strict`).
+   * Otherwise (program-zone-mode free) the reply is passed on as the plugin wrote it: a plugin may send a malformed reply on purpose, to
+   * test how the server and its clients take it (docs/karidns.md). */
   uint16_t qdcount = (uint16_t)((req[4] << 8) | req[5]);
   size_t req_qend = get_question_end_offset(req, req_len, qdcount);
   for (int frame = 0; ok && frame <= PLUGIN_STALE_FRAMES; frame++) {
@@ -2721,6 +2716,9 @@ STATIC_TEST int dispatch_to_program_zone(const char *view_name, const char *doma
   if (!ok) {
     unsigned int f = atomic_fetch_add_explicit(&plugin->consecutive_failures, 1, memory_order_acq_rel) + 1;
     plugin->resync = true;
+    program_plugin_stats_t *st = plug_stats(plugin);   /* 0.8 A2: karictl plugins / stats */
+    atomic_fetch_add_explicit(&st->failures, 1, memory_order_relaxed);
+    if (remaining_ms(deadline) == 0) atomic_fetch_add_explicit(&st->timeouts, 1, memory_order_relaxed);
     syslog(LOG_ERR, "[Plugin] zone '%s' communication failure (%u/%u)", domain, f, plugin->max_failures);
     if (f >= plugin->max_failures) {
       atomic_store_explicit(&plugin->dead, true, memory_order_release);
@@ -2738,6 +2736,36 @@ STATIC_TEST int dispatch_to_program_zone(const char *view_name, const char *doma
   pthread_mutex_unlock(&plugin->lock);
   if (plugin->reload_line) plugin_flush_reload(plugin, true);   /* a RELOAD line asked for during the exchange */
   return result_len;
+}
+
+/* max_res_len: 応答の上限 (UDP ではクライアントの上限。超えたら TC=1 に切り詰める)。
+ * res_cap: res の容量。disable-auto-tc-flag yes のときは max_res_len を超えてもそのまま返すが、
+ * res_cap は超えない (O-01)。res_cap を超える応答は TC=1 に切り詰める。
+ *
+ * 0.8 A2 (program-max-waiting, also in program-zone-mode free): a plugin answers one query at a time, so the threads that hold or wait for its lock
+ * are counted (`holders`, two atomics, nothing allocated), and a query that would be more than the cap is dropped at once, unanswered (0: the async thread
+ * counts it, IPCD_WASYNC_CAP, and closes a TCP connection as for a query dropped late), instead of holding one more of the 16 pool threads for up to
+ * program-timeout: a hung plugin takes at most the cap of them, and the other program and forward zones keep the rest.  Every path after the increment
+ * leaves through the decrement below (program_exchange() returns, it never jumps out), so the count cannot leak. */
+STATIC_TEST int dispatch_to_program_zone(const char *view_name, const char *domain,
+                                    const uint8_t *req, size_t req_len,
+                                    uint8_t *res, size_t max_res_len, size_t res_cap,
+                                    const char *client_ip, bool is_tcp) {
+  if (max_res_len > res_cap) max_res_len = res_cap;
+  program_plugin_t *plugin = find_program_plugin(view_name, domain);
+  if (!plugin || atomic_load_explicit(&plugin->dead, memory_order_acquire)) {
+    return build_synthetic_servfail(req, req_len, res, max_res_len); // M-1
+  }
+  const uint32_t cap = plugin->max_waiting ? plugin->max_waiting : KARIDNS_PROGRAM_MAX_WAITING_DEFAULT;
+  if (atomic_fetch_add_explicit(&plugin->holders, 1, memory_order_acq_rel) >= cap) {
+    atomic_fetch_sub_explicit(&plugin->holders, 1, memory_order_acq_rel);
+    plug_note_cap_drop(plugin, cap);
+    t_async_capped = true;
+    return 0;
+  }
+  const int r = program_exchange(plugin, domain, req, req_len, res, max_res_len, res_cap, client_ip, is_tcp);
+  atomic_fetch_sub_explicit(&plugin->holders, 1, memory_order_acq_rel);
+  return r;
 }
 
 /* reqのQuestion section(ヘッダ12バイトの直後から、QNAME + QTYPE/QCLASSの4バイトを
@@ -2842,6 +2870,7 @@ STATIC_TEST ssize_t forward_via_tcp(const struct sockaddr_storage *ss, size_t ss
 _Thread_local query_rrl_info_t t_query_rrl_info;
 _Thread_local int64_t t_async_deadline_ms;   /* (dns_query_engine.h) */
 _Thread_local bool t_async_late;
+_Thread_local bool t_async_capped;
 /* Server-wide response counters (karictl stats, alerts): every response by RCODE, those of queries no zone answered, and the TCP ones.  The zone
  * observatory counters would need a walk of all zones to be summed.  Each thread adds to its own slot (64-byte aligned, 320 bytes long: no two
  * threads share a cache line unless there are more than SRV_SLOTS of them) and the control thread sums them. */

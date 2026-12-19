@@ -108,7 +108,7 @@ options {
     port $PORT;
     bind-address { 127.0.0.1; };
     $USER_OPT
-    allow-program-zones yes;
+    allow-program-zones yes; program-zone-mode free;
 };
 control-channel {
     socket "$TMP_DIR/ctl.sock";

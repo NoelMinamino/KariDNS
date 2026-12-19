@@ -297,13 +297,13 @@ out=$("$KC" zones "$TMP/cattwo.conf" 2>&1); rc=$?
 check "catalog:two-versions" 1 "has 2 TXT records" "$out" "$rc"
 
 # ---- config lint ---------------------------------------------------------------------------------------
-conf_case prog_nopath   conf 1 "has type 'program' but no 'program' path specified" 'options { allow-program-zones yes; };
+conf_case prog_nopath   conf 1 "has type 'program' but no 'program' path specified" 'options { allow-program-zones yes; program-zone-mode free; };
 zone "p.example" { type program; };'
 conf_case fwd_nofwd     conf 1 "has type 'forward' but no 'forwarders' specified" 'zone "f.example" { type forward; };'
 conf_case prog_denied   conf 1 "'allow-program-zones' is not enabled" 'zone "p.example" { type program; program "/bin/true"; };'
-conf_case prog_notexec  conf 0 "is not executable (access X_OK failed" 'options { allow-program-zones yes; };
+conf_case prog_notexec  conf 0 "is not executable (access X_OK failed" 'options { allow-program-zones yes; program-zone-mode free; };
 zone "p.example" { type program; program "/nonexistent/prog"; };'
-conf_case prog_skipped  zones 0 "Checked 0 zones (1 skipped)" 'options { allow-program-zones yes; };
+conf_case prog_skipped  zones 0 "Checked 0 zones (1 skipped)" 'options { allow-program-zones yes; program-zone-mode free; };
 zone "p.example" { type program; program "/bin/true"; };'
 conf_case ecs_badcidr   conf 1 "Invalid CIDR '999.0.0.0/8' in options.ecs-tags" 'options { ecs-enable yes; ecs-tags { tag "a" { 999.0.0.0/8; }; }; };'
 conf_case loc_badcidr   conf 1 "Invalid CIDR '10.0.0.0/99' in options.location-tags" 'options { location-tags { tag "a" { 10.0.0.0/99; }; }; };'
@@ -364,7 +364,7 @@ conf_case ctl_misspelt  conf 1 "control-channel: unknown option 'secrt'" 'contro
 conf_case ctl_top_level conf 0 "is valid" 'options { port 5300; };
 control-channel { algorithm "hmac-sha256"; secret "dGVzdC1zZWNyZXQ="; };'
 printf '$ORIGIN m.example.\n$TTL 60\n@ SOA ns h 1 7200 1800 1209600 300\n@ NS ns\nns A 192.0.2.1\n' > "$TMP/m.zone"
-printf 'zone "m.example" { type master; file "%s/m.zone"; };\nzone "p.example" { type program; program "/bin/true"; };\noptions { allow-program-zones yes; };\n' "$TMP" > "$TMP/zm.conf"
+printf 'zone "m.example" { type master; file "%s/m.zone"; };\nzone "p.example" { type program; program "/bin/true"; };\noptions { allow-program-zones yes; program-zone-mode free; };\n' "$TMP" > "$TMP/zm.conf"
 out=$("$KC" zone m.example. "$TMP/zm.conf" 2>&1); rc=$?
 check "zone-from-conf" 0 "0 error(s), 0 warning(s)" "$out" "$rc"
 out=$("$KC" zone p.example. "$TMP/zm.conf" 2>&1); rc=$?

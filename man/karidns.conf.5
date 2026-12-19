@@ -896,6 +896,23 @@ BLOCKS).
 .br
 \fIDescription:\fR Must be \fByes\fR for \fBtype program\fR zones to be loaded.
 .TP 8
+\fBprogram\-zone\-mode guarded|free;\fR
+\fIDefault:\fR \fBguarded\fR
+.br
+\fIDescription:\fR How the plugins of \fBtype program\fR zones are run
+(reloadable: a plugin whose effective mode changed is replaced). \fBguarded\fR:
+every plugin needs its own \fBprogram\-user\fR, which must not be root (uid 0 or
+group 0), the user of \fBoptions { user }\fR, the user of \fBdatabase {
+loader\-user }\fR, nor the \fBprogram\-user\fR of any other program zone (also
+not for the same program in two views), and its primary group must not be that
+of \fBoptions { user }\fR; karidns must be started by root; the manager starts
+the plugin in its own session with no new privileges (\fBprocctl(2)\fR
+\fBPROC_NO_NEW_PRIVS_CTL\fR) and with \fBRLIMIT_NOFILE\fR 64, \fBRLIMIT_NPROC\fR
+32, \fBRLIMIT_CORE\fR 0 and \fBRLIMIT_AS\fR 2 GiB, kills its process group and
+every other process of its user when it stops, ends or is killed, and every
+reply is checked against its query. \fBfree\fR: the 0.7 behaviour, for testing
+and anomaly fuzzing. See PROGRAM ZONE PLUGINS.
+.TP 8
 \fBrouter\-threads <n>;\fR \fBworker\-threads <n>;\fR
 \fIDefault:\fR by the CPUs the server may run on
 .br
@@ -8079,12 +8096,13 @@ old, so that they cannot hold the answers of the other zones behind them
 second while such drops go on. When the forwarders do not answer within the rest
 of the budget the answer is SERVFAIL, as before.
 .TP 8
-\fBprogram "<path>";\fR, \fBprogram\-args { "<arg>"; ... };\fR, \fBprogram\-user "<user>";\fR, \fBprogram\-timeout <ms>;\fR, \fBprogram\-max\-failures <n>;\fR, \fBprogram\-reload\-line yes|no;\fR
+\fBprogram "<path>";\fR, \fBprogram\-args { "<arg>"; ... };\fR, \fBprogram\-user "<user>";\fR, \fBprogram\-timeout <ms>;\fR, \fBprogram\-max\-failures <n>;\fR, \fBprogram\-max\-waiting <n>;\fR, \fBprogram\-reload\-line yes|no;\fR
 \fIApplies to:\fR program
 .br
-\fIDescription:\fR See PROGRAM ZONE PLUGINS. \fBprogram\-timeout\fR is 1 to
-30000 ms (0 and larger values are configuration errors; default 3000), counted
-and enforced as \fBforward\-timeout\fR: from when the worker read the query, the
+\fIDescription:\fR See PROGRAM ZONE PLUGINS. \fBprogram\-max\-waiting\fR is 1 to
+16 (the asynchronous threads; default 4). \fBprogram\-timeout\fR is 1 to 30000
+ms (0 and larger values are configuration errors; default 3000), counted and
+enforced as \fBforward\-timeout\fR: from when the worker read the query, the
 time in the server's queue included, with the same drops.
 .SH TRANSPORT TUNING (TCP MSS / WINDOW, UDP PAYLOAD SIZE)
 These directives correspond to \fBdag\fR's \fB+tcp\-mss\fR, \fB+tcp\-window\fR

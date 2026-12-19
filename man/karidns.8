@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-17" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-19" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -284,7 +284,10 @@ credentials, the Backend holds none
 \fBtype program\fR plugins
 \fICapability mode:\fR no
 .br
-\fIConfinement:\fR \fBprogram\-user\fR; TEST-ONLY feature
+\fIConfinement:\fR a user of their own per plugin (\fBprogram\-user\fR), no new
+privileges, resource limits, their descendants killed when they stop
+(\fBprogram\-zone\-mode guarded\fR, the default; see PROGRAM ZONE PLUGINS: no
+filesystem or network confinement)
 .br
 \fITrusted with:\fR the answers of their zones
 .PP
@@ -413,8 +416,12 @@ T}
 .TE
 .PP
 When started as a non-root user, \fBgroup\fR (if set) must be that user's
-current primary group, and \fBprogram\-user\fR of \fBtype program\fR zones
-(which defaults to \fBoptions { user }\fR) must be that user as well.
+current primary group. A non-root start cannot run \fBtype program\fR zones in
+\fBprogram\-zone\-mode guarded\fR (the default: each plugin needs a user of its
+own, which only root can switch to) and is refused with a message that names
+\fBprogram\-zone\-mode free;\fR; in \fBfree\fR mode \fBprogram\-user\fR of the
+zones (which defaults to \fBoptions { user }\fR) must be the user karidns runs
+as.
 .PP
 Everything the process needs must then be usable by that user. \fBkaridns
 refuses to start\fR (non-zero exit status and the reason on stderr and syslog,
@@ -732,23 +739,30 @@ after a short try (0.1 s) unless the readers have left.  The log says so once,
 then at most once a minute while it waits, and once when the reload is
 applied. A zone transfer that waits for its client is not such a reader (see
 "Outbound transfers").
-.SH PROGRAM ZONE PLUGINS (TEST-ONLY FEATURE)
-KariDNS supports dynamic external program-backed zones (\fBtype program;\fR)
-exclusively for testing and anomaly fuzzing.
+.SH PROGRAM ZONE PLUGINS
+KariDNS supports dynamic external program-backed zones (\fBtype program;\fR):
+the answers of a zone come from a plugin, a process of its own that the manager
+starts and that speaks the line protocol of KariDNS: Complete Guide to 'type
+program' Zones over its stdin and stdout. Plugins are confined by default
+(\fBprogram\-zone\-mode guarded;\fR); \fBprogram\-zone\-mode free;\fR keeps the
+unconfined 0.7 behaviour for testing and anomaly fuzzing.
 .PP
 .RS 2
 .nf
 options {
     allow\-program\-zones yes; # Required to enable type program zones
+    program\-zone\-mode guarded; # guarded (default): a user of its own for each plugin, hardened start, descendants killed, replies checked
+                               # free: the 0.7 behaviour, for testing and anomaly fuzzing (program\-user defaults to options { user }; a reply is passed on as written)
 };
 \&
-zone "anomaly.test." {
+zone "dyn.example." {
     type program;
-    program "/usr/local/bin/mock_server.pl";
+    program "/usr/local/bin/dyn_plugin";
     program\-args { "\-\-verbose"; };
     program\-timeout 3000; # timeout in milliseconds (default: 3000, 1 to 30000; counted from when the server read the query)
     program\-max\-failures 5; # consecutive failures before the circuit breaker opens (default: 5)
-    program\-user "nobody"; # optional privilege drop for plugin process (default: options { user })
+    program\-max\-waiting 4; # queries that may hold or wait for this plugin at once (default: 4, 1 to 16); the rest are dropped at once
+    program\-user "karidns\-dyn"; # required in guarded mode: a user of its own (free: default options { user })
     disable\-auto\-tc\-flag no; # yes: send oversized UDP replies as\-is (default: no)
     program\-reload\-line no; # yes: a reload writes the line "RELOAD" to the plugin (default: no)
 };
@@ -783,7 +797,7 @@ whole zone to.
 .IP \(bu 2
 \fBSecurity & Isolation\fR: Plugin processes are started by the manager process
 (outside the Capsicum sandbox, as \fBkaridns\-dbloader\fR is) and drop
-privileges (\fBprogram\-user\fR). The manager hands the backend the plugin's
+privileges to \fBprogram\-user\fR. The manager hands the backend the plugin's
 stdin, its stdout and its process descriptor over a socket pair made before the
 backend was forked; the backend limits each descriptor at once
 (\fBcap_rights_limit()\fR: write, read, \fBpdkill()\fR) and treats every message
@@ -796,6 +810,66 @@ starts with an empty environment (only \fBTZ\fR of the server is kept). A
 refused (by \fBkaricheck conf\fR, at start, and by the manager whenever a reload
 or the start-up asks it for a zone's plugin). At most 256 zones of type
 \fBprogram\fR can be configured.
+.IP \(bu 2
+\fBThe trust contract of \fBprogram\-zone\-mode guarded\fB (the default).\fR
+What is enforced, and tested (\fBtests/run_program_zone_guarded_test.sh\fR): a
+separate process of a user of its own, one uid per plugin (so that no plugin can
+signal or read another, or the server, through the uid; \fBkaricheck conf\fR,
+the start and the manager refuse a configuration that breaks it); a start by
+root only; its own session and process group (\fBsetsid(2)\fR); no new
+privileges (\fBPROC_NO_NEW_PRIVS_CTL\fR: a setuid program it runs gives nothing
+back; a build without it refuses to start plugins in guarded mode);
+\fBRLIMIT_NOFILE\fR 64, \fBRLIMIT_NPROC\fR 32 (the plugin's user only),
+\fBRLIMIT_CORE\fR 0 and \fBRLIMIT_AS\fR 2 GiB (no \fBRLIMIT_CPU\fR: it counts
+the CPU seconds of a long-lived process, \fBprogram\-timeout\fR bounds one
+answer); an empty environment (only \fBTZ\fR) and \fBclosefrom(3)\fR; its
+process group killed, and every other process of its user (a child that called
+\fBsetsid()\fR or forked twice included: the uid is the plugin's own, so this is
+the plugin and what it started), when the plugin stops, ends or is killed at
+\fBprogram\-max\-failures\fR or \fBkarictl reload <zone>\fR replaces it (the
+replacement that runs beside the old one is spared: only the processes that
+started more than 0.1 s before it are killed, the others when the replacement
+stops); when that sweep cannot be run (no \fBfork(2)\fR), a plugin of that user
+is not started until one has; at most \fBprogram\-max\-waiting\fR queries hold
+or wait for one plugin (below); every reply is checked against its query (ID, QR
+bit, question section; a reply that does not answer is dropped, and five in a
+row are a failure). \fBNot enforced\fR: no filesystem or network confinement (a
+plugin can read every file and use every socket its user can, and it can use the
+CPU without limit); \fBjail(2)\fR is not used. Treat a plugin as code you trust
+to run, not as a sandbox.
+.IP \(bu 2
+\fBConcurrency cap (\fBprogram\-max\-waiting\fB, also in \fBfree\fB mode).\fR A
+plugin answers one query at a time. At most \fBprogram\-max\-waiting\fR (default
+4, 1 to 16) queries hold or wait for it; a query past that is dropped at once,
+unanswered (a TCP connection is closed), instead of holding one more of the 16
+asynchronous threads for up to \fBprogram\-timeout\fR: a hung plugin takes at
+most that many threads, and the other program and forward zones keep the
+rest. The drops are counted (\fBipc.worker.async.dropped_cap\fR in \fBkarictl
+ipcstats\fR, a loss in \fBipc.dropped.total\fR; per plugin in \fBkarictl
+plugins\fR and \fBkaridns_plugin_dropped_cap_total\fR), and one WARNING a minute
+names the zone and says how many queries were dropped.
+.IP \(bu 2
+\fB\fBprogram\-zone\-mode free\fB\fR keeps the 0.7 behaviour:
+\fBprogram\-user\fR defaults to \fBoptions { user }\fR (the plugin can then
+signal the server and read what it reads), a plugin of the same user as another
+is accepted, there is no \fBsetsid(2)\fR, no limits and no sweep, and a reply is
+passed on as the plugin wrote it. A WARNING is logged once at start:
+\fBprogram\-zone\-mode free: N plugin(s) run unconfined with the authority of
+user '<u>'\fR. A start by a user that is not root needs it. The cap above
+applies in free mode too.
+.IP \(bu 2
+\fBVisibility\fR: \fBkarictl plugins [zone [view]]\fR shows one line per program
+zone: mode, state (\fBup\fR, \fBdown\fR: ended and waiting for the manager's
+restart, \fBrefused\fR: the manager would not start it, \fBstarting\fR), pid,
+user, starts since the server started, the last exit, the queries that hold or
+wait now, the cap, the drops, the timeouts, the failures, and whether
+\fBprogram\-max\-failures\fR opened the circuit breaker; \fBkarictl zonestatus
+<zone>\fR adds the line; \fBkarictl stats\fR has \fBkaridns_plugin_up\fR,
+\fBkaridns_plugin_restarts_total\fR, \fBkaridns_plugin_waiting\fR,
+\fBkaridns_plugin_dropped_cap_total\fR, \fBkaridns_plugin_timeouts_total\fR and
+\fBkaridns_plugin_failures_total\fR with the labels \fBzone\fR and
+\fBview\fR. The counts of a zone go on through a restart or a replacement of its
+plugin.
 .IP \(bu 2
 \fBRestarts\fR: a plugin that exits, or that is killed at
 \fBprogram\-max\-failures\fR, is started again after 1, 2, 4, ... 60 s (back to
@@ -813,8 +887,9 @@ line as an error, keeps working.
 \fBReload\fR (\fBSIGHUP\fR, \fBkarictl reload\fR / \fBreconfig\fR): a program
 zone the reload adds gets its plugin; a zone whose \fBprogram\fR,
 \fBprogram\-args\fR, \fBprogram\-user\fR, \fBprogram\-timeout\fR,
-\fBprogram\-max\-failures\fR, \fBdisable\-auto\-tc\-flag\fR or
-\fBprogram\-reload\-line\fR changed gets a new plugin, and the old one answers
+\fBprogram\-max\-failures\fR, \fBprogram\-max\-waiting\fR,
+\fBdisable\-auto\-tc\-flag\fR or \fBprogram\-reload\-line\fR changed, or a
+change of \fBprogram\-zone\-mode\fR, gets a new plugin, and the old one answers
 until the new one runs and is then stopped; the plugin of a removed zone is
 stopped; a plugin whose settings did not change is left alone (it gets the
 \fBRELOAD\fR line with \fBprogram\-reload\-line yes;\fR). \fBkarictl reload
