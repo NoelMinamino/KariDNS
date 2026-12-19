@@ -4753,6 +4753,7 @@ static void test_space(int mode) {
     int dr;
     RETRY_NOSPC(dr, store_delete_name(s, 0, nm, strlen(nm)), CHECK_EQ(store_checkpoint(s), 0));     /* (the room comes from the cleaner and the checkpoints that cut the journal: on a loaded host they lag) */
     CHECK_EQ(dr, 0);
+    if (dr) break;
     if (++ndel % 100 == 0) CHECK_EQ(store_checkpoint(s), 0);            /* (0.7: a delete's record needs room on the full disk too, and the journal is checked against the free
                                                                          * space before the record is taken: the checkpoints cut the journal files, as the flusher's would) */
   }
@@ -10015,11 +10016,12 @@ static uint64_t pr_ver(uint32_t i) { return i % 7 == 0 ? 4 : i % 5 == 0 ? 3 : i 
 static uint64_t pr_tab(const store_stats_t *st) { return st->table_private_bytes - st->table_private_index_bytes; }
 /* The bound is kept by a checkpoint that the writers' calls bring due and a background thread makes: between two checkpoints the foreground puts may pass it (by the pages of a few calls, and on a
  * loaded host by more while the thread waits to run).  Wait (bounded) until the figure `get` reads from the stats is within `limit`, the stats read again; the sample is what it settles at. */
-static void priv_settle(store_t *s, store_stats_t *st, uint64_t (*get)(const store_stats_t *), uint64_t limit) {
+static bool priv_settle(store_t *s, store_stats_t *st, uint64_t (*get)(const store_stats_t *), uint64_t limit) {
   for (const uint64_t t0 = now_ms(); get(st) > limit && now_ms() - t0 < LOAD_WAIT_MS;) {
     usleep(1000);
     store_stats(s, st);
   }
+  return get(st) <= limit;
 }
 static uint64_t pr_all(const store_stats_t *st) { return st->table_private_bytes; }
 static void test_priv_release(void) {
@@ -10170,10 +10172,12 @@ static void test_priv_bulk(void) {
     int kr;
     RETRY_NOSPC(kr, known_i(s, 0, i, 1), (void)0);                       /* (-ENOSPC: the memtable of the index delta is full and its spill thread is behind: the next pass would list the zone again; wait for the spill) */
     CHECK_EQ(kr, 0);
+    if (kr) break;
     if (i % 8) continue;
     store_stats(s, &st);
-    priv_settle(s, &st, pr_tab, B + (64u << 10));
+    const bool ok_tab = priv_settle(s, &st, pr_tab, B + (64u << 10));
     if (pr_tab(&st) > mtab) mtab = pr_tab(&st);
+    if (!ok_tab) { CHECK(pr_tab(&st) <= B + (64u << 10)); break; }
   }
   store_stats(s, &st);
   const uint64_t ck_pass = st.bulk_checkpoints, ixb = st.table_private_index_bytes;
@@ -10190,8 +10194,11 @@ static void test_priv_bulk(void) {
     CHECK_EQ(put_i(s, 0, i, 2, NULL), 0);
     if (i % 8) continue;
     store_stats(s, &st);
-    if (i > 0) priv_settle(s, &st, pr_all, B + (64u << 10));
-    if (i > 0 && st.table_private_bytes > mall) mall = st.table_private_bytes;
+    if (i > 0) {
+      const bool ok_all = priv_settle(s, &st, pr_all, B + (64u << 10));
+      if (st.table_private_bytes > mall) mall = st.table_private_bytes;
+      if (!ok_all) { CHECK(st.table_private_bytes <= B + (64u << 10)); break; }
+    }
   }
   store_stats(s, &st);
   printf("  body fill: at most %" PRIu64 " KiB private in all after the first put, %" PRIu64 " KiB in ix / sx now, %" PRIu64 " bulk checkpoints\n", mall >> 10, st.table_private_index_bytes >> 10,

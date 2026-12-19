@@ -342,7 +342,7 @@ if wait_up 127.0.0.1 $PA m.test; then
         q0="$TMP/alog/q.log.0"
         [ -f "$q0" ] || { echo "no q.log.0"; return; }
         [ ! -f "$TMP/alog/q.log.2" ] || { echo "q.log.2 exists (only .0 and .1 are kept)"; return; }
-        sz=$(wc -c < "$q0" 2>/dev/null) || { echo "q.log.0 gone while read"; return; }
+        sz=$({ wc -c < "$q0"; } 2>/dev/null) || { echo "q.log.0 gone while read"; return; }
         [ "${sz:-9999}" -le 1024 ] || { echo "q.log.0 is $sz bytes (over 1024)"; return; }
         grep -q "q[0-9]*\.m\.test" "$q0" "$TMP/alog/q.log" 2>/dev/null || echo "no query of q<N>.m.test in q.log.0 or q.log"
     }

@@ -181,7 +181,7 @@ none "A9: the reload: no line at warning or above" "$W/bad"
 # and its second ($PP) then answers once a slot frees, leaving no Failed-to-connect line from start-up.  Trigger a solo
 # retransfer now that all 17 zones are idle so $DEAD is always tried and fails over to $PP without quota contention.
 n_e=$(wc -l < "$W/s.log")
-ctl s retransfer s07.example.test >/dev/null
+e_ctl=$(ctl s retransfer s07.example.test)
 _ei=0
 while [ $_ei -lt 200 ]; do
     tail -n +$((n_e + 1)) "$W/s.log" > "$W/s.loge"
@@ -189,9 +189,14 @@ while [ $_ei -lt 200 ]; do
         && grep -q "Successfully transferred zone s07.example.test" "$W/s.loge" && break
     sleep 0.1; _ei=$((_ei + 1))
 done
-same "E1: a primary that is down is an info line with its port" \
-    "$(grep -c "^xfer-in: info: \[AXFR\] Failed to connect to 127.0.0.1 port $DEAD for zone s07.example.test" "$W/s.loge" | sed 's/^[1-9][0-9]*$/yes/')" yes
-same "E2: ... and the zone came from the next one" "$(grep -c "Successfully transferred zone s07.example.test" "$W/s.loge" | sed 's/^[1-9][0-9]*$/yes/')" yes
+e1_got=$(grep -c "^xfer-in: info: \[AXFR\] Failed to connect to 127.0.0.1 port $DEAD for zone s07.example.test" "$W/s.loge" | sed 's/^[1-9][0-9]*$/yes/')
+e2_got=$(grep -c "Successfully transferred zone s07.example.test" "$W/s.loge" | sed 's/^[1-9][0-9]*$/yes/')
+same "E1: a primary that is down is an info line with its port" "$e1_got" yes
+same "E2: ... and the zone came from the next one" "$e2_got" yes
+if [ "$e1_got" != yes ] || [ "$e2_got" != yes ]; then
+    echo "  retransfer output: $e_ctl"
+    tail -20 "$W/s.loge"
+fi
 bad_lines "$W/s.loge" > "$W/bad"
 none "E2b: ... with no line at warning or above" "$W/bad"
 stop s

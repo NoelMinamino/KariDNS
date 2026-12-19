@@ -2912,6 +2912,7 @@ int main(void) {
             /* nothing goes out before the next token: checked only while no token can come within the 150 ms of the wait (on a slow run one that did is read first by the reads after the reload,
              * the requests go out in order) */
             if (mono_ms() - t1r + 150 + 50 < 1000) CHECK(!ch_next(&fetch5, &m2, 150));
+            else printf("  (slow run: fetch-rate 1 quiet window skipped, %lld ms elapsed)\n", (long long)(mono_ms() - t1r));
             int64_t t1 = mono_ms();
             gate_cfg("fetch-concurrency 256; park-timeout 5000; memory-limit 1024g;", 256, 0, 0);
             CHECK(req_next(&fetch5, &got[1], 2000) && req_next(&fetch5, &got[2], 2000) && strcmp(got[1].u.fetch_req.name, cz[39]) == 0 && strcmp(got[2].u.fetch_req.name, cz[40]) == 0);
