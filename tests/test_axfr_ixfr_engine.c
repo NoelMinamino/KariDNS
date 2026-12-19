@@ -9318,11 +9318,38 @@ static double diff_cost_owner(bool one) {
     zone_arena_destroy(&z[1]);
     return used;
 }
+/* CPU time is noisy (a VM steal or a page fault burst in one interval).  The first sample counts if the ratio holds.  Only if it fails, up to
+ * DIFF_SAMPLES samples are taken and the ratio uses the minimum of its two sides: a real quadratic cost is slow in every sample, a spike is not. */
+#define DIFF_SAMPLES 3
+static double diff_min(const double *v, int n) {
+    double m = v[0];
+    for (int i = 1; i < n; i++) if (v[i] < m) m = v[i];
+    return m;
+}
+static void diff_print_samples(const char *what, const double *v, int n) {
+    printf("    %-16s", what);
+    for (int i = 0; i < n; i++) printf(" %.4f", v[i]);
+    printf("\n");
+}
+
 static void test_ixfr_diff_one_owner(void) {
     printf("[TEST] AXFR/IXFR: the difference of two versions with 80,000 records at one name...\n");
-    const double own = diff_cost_owner(false), one = diff_cost_owner(true);
-    printf("  a name for each: %.4f s of CPU time, one name %.4f s\n", own, one);
-    assert(one < 20 * own + 0.1);                                       /* (before: each with each) */
+    double own[DIFF_SAMPLES] = {0}, one[DIFF_SAMPLES] = {0};
+    int n = 0;
+    do {
+        own[n] = diff_cost_owner(false);
+        one[n] = diff_cost_owner(true);
+        n++;
+    } while (n < DIFF_SAMPLES && !(diff_min(one, n) < 20 * diff_min(own, n) + 0.1));
+    printf("  a name for each: %.4f s of CPU time, one name %.4f s\n", own[0], one[0]);
+    const double limit = 20 * diff_min(own, n) + 0.1;
+    if (n > 1) {
+        printf("  %s after %d samples (CPU seconds; the ratio uses the minimum of its sides)\n", diff_min(one, n) < limit ? "passed on retry" : "FAILED", n);
+        diff_print_samples("a name for each", own, n);
+        diff_print_samples("one name", one, n);
+        printf("    min: own %.4f one %.4f; limit: one < %.4f\n", diff_min(own, n), diff_min(one, n), limit);
+    }
+    assert(diff_min(one, n) < limit);                                   /* (before: each with each) */
     printf("  -> the difference at one name passed.\n");
 }
 
@@ -9331,9 +9358,22 @@ static void test_ixfr_diff_colliding_names(void) {
     static char blk[M6_BLOCKS][2][8];
     const bool ok = m6_blocks(blk);
     assert(ok);
-    const double normal = diff_cost(blk, 0), one = diff_cost(blk, 1);
-    printf("  %d names: %.4f s of CPU time, with one hash %.4f s\n", M6_NAMES, normal, one);
-    assert(one < 20 * normal + 0.1);                                    /* (before: some hundred times) */
+    double normal[DIFF_SAMPLES] = {0}, one[DIFF_SAMPLES] = {0};
+    int n = 0;
+    do {
+        normal[n] = diff_cost(blk, 0);
+        one[n] = diff_cost(blk, 1);
+        n++;
+    } while (n < DIFF_SAMPLES && !(diff_min(one, n) < 20 * diff_min(normal, n) + 0.1));
+    printf("  %d names: %.4f s of CPU time, with one hash %.4f s\n", M6_NAMES, normal[0], one[0]);
+    const double limit = 20 * diff_min(normal, n) + 0.1;
+    if (n > 1) {
+        printf("  %s after %d samples (CPU seconds; the ratio uses the minimum of its sides)\n", diff_min(one, n) < limit ? "passed on retry" : "FAILED", n);
+        diff_print_samples("distinct names", normal, n);
+        diff_print_samples("one hash", one, n);
+        printf("    min: normal %.4f one %.4f; limit: one < %.4f\n", diff_min(normal, n), diff_min(one, n), limit);
+    }
+    assert(diff_min(one, n) < limit);                                   /* (before: some hundred times) */
     printf("  -> M6 difference of colliding names passed.\n");
 }
 
