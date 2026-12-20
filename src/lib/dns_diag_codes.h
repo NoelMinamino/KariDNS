@@ -187,6 +187,7 @@ X (ZONE_DS_DIGEST_DEPRECATED, "zone.ds.digest-deprecated", 'W', "a DS digest typ
 X (ZONE_DS_DIGEST_UNKNOWN, "zone.ds.digest-unknown", 'W', "an unknown DS digest type")
 X (ZONE_DS_DIGEST_LENGTH, "zone.ds.digest-length", 'E', "a DS or CDS digest whose length does not fit its digest type")
 X (ZONE_CDS_DELETE_CONTENT, "zone.cds.delete-content", 'W', "a CDS or CDNSKEY delete signal whose content is not the one RFC 8078 section 4 gives")
+X (ZONE_CDS_INCONSISTENT, "zone.cds.inconsistent", 'E', "a CDS or CDNSKEY record at the apex has an algorithm that no DNSKEY record has, or the delete signal is not alone in its RRset (BIND 9.20 dns_zone_cdscheck())")
 X (ZONE_DNSKEY_PROTOCOL, "zone.dnskey.protocol", 'W', "a DNSKEY or CDNSKEY whose protocol field is not 3")
 X (ZONE_ZONEMD_SCHEME_INVALID, "zone.zonemd.scheme-invalid", 'W', "the ZONEMD scheme is not a number from 0 to 255")
 X (ZONE_ZONEMD_HASH_INVALID, "zone.zonemd.hash-invalid", 'W', "the ZONEMD hash algorithm is not a number from 0 to 255")

@@ -2130,6 +2130,12 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
         char soa_err[320];
         if (zone_arena_check_soa_set(arena, domain, soa_err, sizeof(soa_err)) < 0)
             kc_error(t, DC_ZONE_SOA_INVALID, "%s (%s)\n", soa_err, in->src);
+        /* BIND 9.20 dns_zone_cdscheck(): named-checkzone and named refuse a primary zone whose CDS / CDNSKEY RRset names an algorithm no DNSKEY
+         * has, or holds the delete signal with other records (every zone this checks is a primary one: karicheck zone / zones, karidns-dbloader
+         * --check, karidns-zone import) */
+        char cds_err[400];
+        int cds_rc = zone_arena_check_cds(arena, domain, NULL, cds_err, sizeof(cds_err));
+        if (cds_rc != 0) kc_error(t, cds_rc == -2 ? DC_INTERNAL_OOM : DC_ZONE_CDS_INCONSISTENT, "%s (%s)\n", cds_err, in->src);
         /* a SOA that no client can see: a location the zone does not define, or a countdown time stamp that is over (tdlookup.c) */
         time_t soa_now = time(NULL);
         for (size_t i = 0; i < arena->count; i++) {

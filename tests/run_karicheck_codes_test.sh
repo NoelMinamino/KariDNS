@@ -229,6 +229,7 @@ fx io.nul-byte zone nul.test "$T/nul.zone"
 # CDS / CDNSKEY delete signals, a DNSKEY with protocol 2, data at a cut, a catalog zone that is broken (RFC 8078 4, RFC 4034 2.1.2, RFC 9432 5.1)
 zfix zone.dnskey.protocol dkp.test '' '@ DNSKEY 257 2 13 mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ=='
 zfix zone.cds.delete-content cdsd.test '' '@ CDS 0 0 0 01'
+zfix zone.cds.inconsistent cdsi.test '' '@ CDS 1234 8 2 CFAD3B8EE0C895A2A06BCC9D4336CE9D3B61FCA9B3470E365EC85C9A1CA94C97'
 zfix zone.cut.data cut.test '' 'sub NS ns1
 sub TXT "x"'
 printf '$ORIGIN cmp.test.\n$TTL 300\n@ IN SOA ns1 h 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\nversion IN TXT "2"\nm1.zones IN PTR a.test.\nm1.zones IN PTR b.test.\nm2.zones IN PTR c.test.\nm3.zones IN PTR c.test.\n' > "$T/cmp.zone"

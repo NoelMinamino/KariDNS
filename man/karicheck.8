@@ -1919,6 +1919,13 @@ do not recommend for signing
 \fIMeaning:\fR a CDS or CDNSKEY delete signal whose content is not the one RFC
 8078 section 4 gives
 .TP 8
+\fBzone.cds.inconsistent\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR a CDS or CDNSKEY record at the apex has an algorithm that no
+DNSKEY record has, or the delete signal is not alone in its RRset (BIND 9.20
+dns_zone_cdscheck())
+.TP 8
 \fBzone.dnskey.protocol\fR
 \fISeverity:\fR warning
 .br

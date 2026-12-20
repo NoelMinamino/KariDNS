@@ -284,6 +284,14 @@ const dns_record_t *zone_arena_reference_soa(const zone_arena_t *arena, const ch
  * per-client SOA RRs): all apex SOA RRs have the same serial, and none is restricted or accompanied by another SOA in a
  * zone that holds DNSSEC records (RRSIG, DNSKEY, NSEC, NSEC3). 0 = ok, -1 = the zone must not be loaded (reason in err). */
 int zone_arena_check_soa_set(const zone_arena_t *arena, const char *zone, char *err, size_t errlen);
+/* The CDS and CDNSKEY RRsets at the apex of a primary zone, as BIND 9.20 dns_zone_cdscheck() judges them when it loads one (named,
+ * named-checkzone): every algorithm of a CDS (CDNSKEY) record that is not the delete signal of RFC 8078 section 4 ("0 0 0 00", "0 3 0 AA==")
+ * is the algorithm of a DNSKEY record of the apex, and a delete signal is alone in its RRset.  The key tag, digest and key are not compared.
+ * 0 = ok, -1 = the zone must not be loaded (reason in err), -2 = out of memory.  *deprecated (may be NULL) gets bit 0 for a CDS of digest
+ * type 1 (SHA-1) and bit 1 for one of type 3 (GOST), which BIND logs as "deprecated CDS digest type".  Allocates: load path only. */
+#define ZONE_CDS_DEPRECATED_SHA1 0x1u
+#define ZONE_CDS_DEPRECATED_GOST 0x2u
+int zone_arena_check_cds(const zone_arena_t *arena, const char *zone, unsigned *deprecated, char *err, size_t errlen);
 /* The size limits of a zone (BIND 9.20 max-records, max-records-per-type, max-types-per-name, max-zone-ttl); 0 = no limit.  max_zone_ttl is for
  * primary zones (a TTL above it fails the load).  zone_arena_check_limits(): 0 = ok, -1 = the zone must not be loaded (reason in err).  The arena
  * must be indexed (build_zone_index()).  Allocates: load path only. */

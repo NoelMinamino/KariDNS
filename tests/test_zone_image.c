@@ -2114,6 +2114,69 @@ static bool soa_mname_is(const zone_image_t *img, uint32_t rr, const char *mname
     return rr != ZONE_IMAGE_NONE && zone_image_soa(img, rr, m, sizeof(m), NULL, 0, NULL) == 0 && strcasecmp(m, mname) == 0;
 }
 
+/* zone_arena_check_cds(): BIND 9.20 dns_zone_cdscheck(), the cases measured with named-checkzone 9.20.31 (rc 0 = loaded, 1 = "CDS/CDNSKEY
+ * consistency checks failed") */
+static void run_cds_check(void) {
+    g_label = "cds check";
+    static const char *HEAD = "$ORIGIN cd.test.\n$TTL 300\n@ SOA ns1 h 1 3600 900 604800 300\n@ NS ns1\nns1 A 192.0.2.1\n";
+    static const char *K1 = "@ DNSKEY 256 3 13 6l3ISPFdmqu3H4cZ/PBeuB/lkLq2Jo1eonvx67UL+FKFPqQjB5T1XTZD uQJrC4t8eC7CbK9aw34ULvdLhnTi1w==\n";
+    static const char *K2 = "@ DNSKEY 257 3 13 8lE8BOM1qqGZ1DuTULKbeCj7PaztBr5/E6dO1tP6TDA8OqhS9UOAWwOG yLb4UUCsoV99SvqtOwT2errgEoxQUQ==\n";
+    static const char *CDS13 = "@ CDS 16616 13 2 CFAD3B8EE0C895A2A06BCC9D4336CE9D3B61FCA9B3470E365EC85C9A1CA94C97\n";
+    static const char *CDS13TAG = "@ CDS 1234 ECDSAP256SHA256 2 0000000000000000000000000000000000000000000000000000000000000000\n";
+    static const char *CDS8 = "@ CDS 1234 8 2 CFAD3B8EE0C895A2A06BCC9D4336CE9D3B61FCA9B3470E365EC85C9A1CA94C97\n";
+    static const char *CDSSHA1 = "@ CDS 16616 13 1 0000000000000000000000000000000000000000\n";
+    static const char *CDSGOST = "@ CDS 16616 13 3 0000000000000000000000000000000000000000000000000000000000000000\n";
+    static const char *CDSDEL = "@ CDS 0 0 0 00\n";
+    static const char *CDSDELG = "@ CDS \\# 5 0000000000\n";
+    static const char *CDSALG0 = "@ CDS 0 0 0 0000\n";
+    static const char *CDN13 = "@ CDNSKEY 257 3 13 AAAABOM1qqGZ1DuTULKbeCj7PaztBr5/E6dO1tP6TDA8OqhS9UOAWwOG yLb4UUCsoV99SvqtOwT2errgEoxQUQ==\n";
+    static const char *CDN8 = "@ CDNSKEY 257 3 8 AwEAAcFcGsaxxdgiuuGmCkVImy4h99CqT7jwY3pexPGcnUFtR2Fh36BponcwtkZ4cAgtvd4Qs8PkxUdp6p/DlUmObdk=\n";
+    static const char *CDNDEL = "@ CDNSKEY 0 3 0 AA==\n";
+    static const char *CDNALG0 = "@ CDNSKEY 0 3 0 AAA=\n";
+    static const char *SUB = "sub CDS 1234 8 2 CFAD3B8EE0C895A2A06BCC9D4336CE9D3B61FCA9B3470E365EC85C9A1CA94C97\n";
+    const struct { const char *name, *a, *b, *c, *d; int rc; const char *why; unsigned dep; } C[] = {
+        { "no CDS", "", "", "", "", 0, NULL, 0 },
+        { "CDS of the key", K1, K2, CDS13, "", 0, NULL, 0 },
+        { "CDS of the algorithm, other key tag and digest", K1, K2, CDS13TAG, "", 0, NULL, 0 },
+        { "CDS of an algorithm without a DNSKEY", K1, K2, CDS8, "", -1, "a CDS record of zone 'cd.test.' has algorithm 8", 0 },
+        { "CDS of 13 and 8", K1, CDS13, CDS8, "", -1, "algorithm 8", 0 },
+        { "CDS SHA-1", K1, K2, CDSSHA1, "", 0, NULL, ZONE_CDS_DEPRECATED_SHA1 },
+        { "CDS GOST", K1, CDSSHA1, CDSGOST, "", 0, NULL, ZONE_CDS_DEPRECATED_SHA1 | ZONE_CDS_DEPRECATED_GOST },
+        { "CDS without DNSKEY", CDS13, "", "", "", -1, "algorithm 13", 0 },
+        { "CDS delete", K1, K2, CDSDEL, "", 0, NULL, 0 },
+        { "CDS delete in \\#", K1, CDSDELG, "", "", 0, NULL, 0 },
+        { "CDS delete without DNSKEY", CDSDEL, "", "", "", 0, NULL, 0 },
+        { "CDS delete and another CDS", K1, K2, CDSDEL, CDS13, -1, "the CDS RRset of zone 'cd.test.' holds the delete signal (\"0 0 0 00\")", 0 },
+        { "CDS 0 0 0 0000", K1, K2, CDSALG0, "", -1, "algorithm 0", 0 },
+        { "CDNSKEY of the algorithm, other key", K1, K2, CDN13, "", 0, NULL, 0 },
+        { "CDNSKEY of an algorithm without a DNSKEY", K1, K2, CDN8, "", -1, "a CDNSKEY record of zone 'cd.test.' has algorithm 8", 0 },
+        { "CDNSKEY without DNSKEY", CDN13, "", "", "", -1, "CDNSKEY", 0 },
+        { "CDNSKEY delete", K1, K2, CDNDEL, "", 0, NULL, 0 },
+        { "CDNSKEY delete without DNSKEY", CDNDEL, "", "", "", 0, NULL, 0 },
+        { "CDNSKEY delete and another CDNSKEY", K1, CDNDEL, CDN13, "", -1, "holds the delete signal (\"0 3 0 AA==\")", 0 },
+        { "CDNSKEY 0 3 0 AAA=", K1, K2, CDNALG0, "", -1, "algorithm 0", 0 },
+        { "CDS below the apex", K1, K2, SUB, "", 0, NULL, 0 },
+        { "CDS and CDNSKEY both bad", K1, CDS8, CDN8, "", -1, "a CDS record", 0 },
+        { "CDS delete and a CDNSKEY", K1, K2, CDSDEL, CDN13, 0, NULL, 0 },
+    };
+    for (size_t i = 0; i < sizeof(C) / sizeof(C[0]); i++) {
+        char text[2048];
+        snprintf(text, sizeof(text), "%s%s%s%s%s", HEAD, C[i].a, C[i].b, C[i].c, C[i].d);
+        zone_t z;
+        CHECK(load_zone(&z, text, "cd.test.", NULL, false));
+        if (!z.ok) { printf("  (case %s did not load)\n", C[i].name); continue; }
+        char err[400] = "";
+        unsigned dep = 99;
+        int rc = zone_arena_check_cds(&z.a, "cd.test.", &dep, err, sizeof(err));
+        bool ok = rc == C[i].rc && dep == C[i].dep && (!C[i].why || (strstr(err, C[i].why) && strstr(err, "CDS/CDNSKEY consistency checks failed")));
+        if (!ok) printf("  case %s: rc %d dep %u err '%s'\n", C[i].name, rc, dep, err);
+        CHECK(ok);
+        free_zone(&z);
+    }
+    char err[8];
+    CHECK(zone_arena_check_cds(NULL, "cd.test.", NULL, err, sizeof(err)) == 0);
+}
+
 static void run_soa_set(void) {
     g_label = "soa set";
     static const char *DATA =
@@ -3073,6 +3136,7 @@ int main(void) {
     run_perm();
     printf("[TEST] several / restricted apex SOA records (B8t-1)\n");
     run_soa_set();
+    run_cds_check();
     printf("[TEST] fixed-size RDATA of another length is refused by the validator\n");
     run_fixed_rdata_len();
     printf("[TEST] zero-length RDATA read from the wire (D15-1)\n");

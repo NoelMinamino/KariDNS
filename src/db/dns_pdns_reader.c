@@ -1813,6 +1813,18 @@ int pdns_zone_finish(pdns_zone_t *z) {
             return -1;
         }
     }
+    {   /* BIND 9.20 dns_zone_cdscheck(): a primary zone whose CDS / CDNSKEY RRset names an algorithm no DNSKEY has, or holds the delete signal with
+         * other records, is not loaded (the rows of a SLAVE / CONSUMER zone never come here) */
+        char cerr[400];
+        unsigned dep = 0;
+        int cr = zone_arena_check_cds(&z->arena, z->name, &dep, cerr, sizeof(cerr));
+        if (cr != 0) {
+            zfail(z, false, 0, "%s", cerr);
+            return -1;
+        }
+        if (dep & ZONE_CDS_DEPRECATED_SHA1) zwarn(z, false, 0, "deprecated CDS digest type 1 (SHA-1)");
+        if (dep & ZONE_CDS_DEPRECATED_GOST) zwarn(z, false, 0, "deprecated CDS digest type 3 (GOST)");
+    }
     if ((z->flags & PDNS_F_PRESIGNED) && apply_presigned(z) != 0) return -1;
     if (z->flags & PDNS_F_PRESIGNED) (void)presigned_upper_hash_owners(&z->arena);   /* open item 1: BIND's spelling */
     if (build_zone_index(&z->arena, false) != 0) {

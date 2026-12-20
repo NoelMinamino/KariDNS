@@ -466,6 +466,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.ds.digest-unknown` | warning | an unknown DS digest type |
 | `zone.ds.digest-length` | error | a DS or CDS digest whose length does not fit its digest type |
 | `zone.cds.delete-content` | warning | a CDS or CDNSKEY delete signal whose content is not the one RFC 8078 section 4 gives |
+| `zone.cds.inconsistent` | error | a CDS or CDNSKEY record at the apex has an algorithm that no DNSKEY record has, or the delete signal is not alone in its RRset (BIND 9.20 dns_zone_cdscheck()) |
 | `zone.dnskey.protocol` | warning | a DNSKEY or CDNSKEY whose protocol field is not 3 |
 | `zone.zonemd.scheme-invalid` | warning | the ZONEMD scheme is not a number from 0 to 255 |
 | `zone.zonemd.hash-invalid` | warning | the ZONEMD hash algorithm is not a number from 0 to 255 |

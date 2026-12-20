@@ -4212,3 +4212,65 @@ int zone_arena_check_soa_set(const zone_arena_t *arena, const char *zone, char *
   }
   return 0;
 }
+
+/* BIND 9.20 dns_zone_cdscheck() (lib/dns/zone.c), on the RDATA in wire form: a CDS delete signal is the 5 zero octets of "0 0 0 00", a CDNSKEY
+ * one the 5 octets 00 00 03 00 00 of "0 3 0 AA==" (RFC 8078 section 4, with erratum 5049); any other record names its algorithm (CDS octet 2,
+ * CDNSKEY octet 3, RFC 7344 section 3.1 / 3.2).  The rules: RFC 8078 section 4 "The contents of the CDS or CDNSKEY RRset MUST contain one RR and
+ * only contain the exact fixed values"; RFC 7344 section 4.1 Continuity "MUST NOT break the current delegation if applied to DS RRset" (a DS of an
+ * algorithm the zone has no DNSKEY of cannot be validated, RFC 4035 section 2.2). */
+int zone_arena_check_cds(const zone_arena_t *arena, const char *zone, unsigned *deprecated, char *err, size_t errlen) {
+  if (deprecated) *deprecated = 0;
+  if (!arena || !arena->records || !zone) return 0;
+  bool any = false;
+  for (size_t i = 0; i < arena->count && !any; i++) {
+    const dns_record_t *r = &arena->records[i];
+    any = (r->type_code == 59 || r->type_code == 60) && r->name && domain_names_match_ci(r->name, zone);
+  }
+  if (!any) return 0;
+  uint8_t *buf = malloc(65535);
+  if (!buf) {
+    snprintf(err, errlen, "out of memory checking the CDS and CDNSKEY records of zone '%s'", zone);
+    return -2;
+  }
+  uint8_t keyalg[32] = { 0 }, alg[2][32] = { { 0 } };   /* bit sets of the 256 algorithms: DNSKEY, CDS, CDNSKEY */
+  bool del[2] = { false, false }, other[2] = { false, false };
+  unsigned dep = 0;
+  static const uint8_t cds_delete[5] = { 0, 0, 0, 0, 0 }, cdnskey_delete[5] = { 0, 0, 3, 0, 0 };
+  for (size_t i = 0; i < arena->count; i++) {
+    const dns_record_t *r = &arena->records[i];
+    if ((r->type_code != 48 && r->type_code != 59 && r->type_code != 60) || !r->name || !domain_names_match_ci(r->name, zone)) continue;
+    long n = dns_record_canonical_rdata(r, buf, 65535);
+    if (n < 4) continue;     /* (RDATA that cannot be written is dropped by zone_arena_drop_unencodable(); the structure check refuses a short one) */
+    if (r->type_code == 48) {
+      keyalg[buf[3] >> 3] |= (uint8_t)(1u << (buf[3] & 7));
+      continue;
+    }
+    const int k = r->type_code == 59 ? 0 : 1;
+    if (n == 5 && memcmp(buf, k == 0 ? cds_delete : cdnskey_delete, 5) == 0) {
+      del[k] = true;
+      continue;
+    }
+    const uint8_t a = buf[k == 0 ? 2 : 3];
+    other[k] = true;
+    alg[k][a >> 3] |= (uint8_t)(1u << (a & 7));
+    if (k == 0 && buf[3] == 1) dep |= ZONE_CDS_DEPRECATED_SHA1;
+    if (k == 0 && buf[3] == 3) dep |= ZONE_CDS_DEPRECATED_GOST;
+  }
+  free(buf);
+  if (deprecated) *deprecated = dep;
+  for (int k = 0; k < 2; k++) {
+    const char *t = k == 0 ? "CDS" : "CDNSKEY";
+    if (del[k] && other[k]) {
+      snprintf(err, errlen, "CDS/CDNSKEY consistency checks failed: the %s RRset of zone '%s' holds the delete signal (\"%s\") and other records; "
+               "the delete signal is the only record of its RRset (RFC 8078 section 4)", t, zone, k == 0 ? "0 0 0 00" : "0 3 0 AA==");
+      return -1;
+    }
+    for (unsigned a = 0; a < 256; a++) {
+      if (!(alg[k][a >> 3] & (1u << (a & 7))) || (keyalg[a >> 3] & (1u << (a & 7)))) continue;
+      snprintf(err, errlen, "CDS/CDNSKEY consistency checks failed: a %s record of zone '%s' has algorithm %u, which no DNSKEY record of the "
+               "zone has; the DS RRset it asks for would break the delegation (RFC 7344 section 4.1)", t, zone, a);
+      return -1;
+    }
+  }
+  return 0;
+}

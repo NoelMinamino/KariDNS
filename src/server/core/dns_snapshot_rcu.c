@@ -2872,6 +2872,22 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
       syslog(LOG_ERR, "[Zone] Missing SOA reloading zone '%s' from '%s'", entry->domain, file);
       return RELOAD_ERR_MISSING_SOA;
   }
+  /* BIND 9.20 zone_postload(): a primary zone whose CDS / CDNSKEY RRset names an algorithm no DNSKEY has, or holds the delete signal with other
+   * records, is not loaded (dns_zone_cdscheck(), "CDS/CDNSKEY consistency checks failed"); a secondary's file is not checked, nor is an UPDATE
+   * (lib/ns/update.c checks only a zone the server signs itself, which KariDNS never does) */
+  if (!entry->is_secondary && !entry->is_catalog_member) {
+      char cds_err[400];
+      unsigned cds_dep = 0;
+      if (zone_arena_check_cds(z_standby, entry->domain, &cds_dep, cds_err, sizeof(cds_err)) != 0) {
+          entry->serial = old_serial; entry->refresh = old_refresh; entry->retry = old_retry; entry->expire = old_expire;
+          zone_arena_destroy(z_standby);
+          pthread_mutex_unlock(&entry->writer_lock);
+          syslog(LOG_ERR, "[Zone] zone '%s' not loaded from '%s': %s", entry->domain, file, cds_err);
+          return RELOAD_ERR_PARSE;
+      }
+      if (cds_dep & ZONE_CDS_DEPRECATED_SHA1) syslog(LOG_WARNING, "[Zone] zone '%s': deprecated CDS digest type 1 (SHA-1)", entry->domain);
+      if (cds_dep & ZONE_CDS_DEPRECATED_GOST) syslog(LOG_WARNING, "[Zone] zone '%s': deprecated CDS digest type 3 (GOST)", entry->domain);
+  }
 
   /* S5 B-1: 応答を作る側が読むイメージ。公開の直前に 1 回だけ作る (クエリの経路では作らない) */
   z_standby->image = zone_image_freeze(z_standby, entry->domain);

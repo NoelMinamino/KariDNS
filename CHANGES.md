@@ -29,6 +29,7 @@ Differences from 0.7.1.
 - A zone line that starts with a blank takes the owner of the line before also when that owner has a quote, a parenthesis, a semicolon, an `@` or a `$` in a label (`q\"x IN A ...` then `<TAB>IN TXT ...`; 0.7.x: `a '"' inside a field`, `karicheck zone` failed the zone).
 - A KEY, DNSKEY, CDNSKEY, RKEY, RRSIG or SIG whose key or signature of algorithm 253 does not start with an uncompressed name or of 254 with a length octet and an OID (RFC 4034 appendix A.1.1) is refused, as BIND 9.20 does: in zone files, `#`, tinydns `:` lines, the database, zone transfers and UPDATE, and so are an empty key or signature, a KEY of no key with a key, an RKEY with flags and an RRSIG signer of more labels than its Labels field (0.7.x: loaded).
 - `dag` writes the key comments as `dig` 9.20 does: the key id of algorithm 1 (RFC 4034 appendix B, 0.7.x: B.1), BIND's algorithm names, the name or OID of algorithms 253 / 254, `revoked KSK`, `+nocrypto` with `+multiline`; a response with such a malformed key or signature is `Got bad packet` / malformed as in `dig` (0.7.x: printed).
+- A primary zone whose apex CDS or CDNSKEY has an algorithm no DNSKEY of the apex has, or whose delete signal (RFC 8078 section 4) is not alone in its RRset, is not loaded, as BIND 9.20 refuses it (`CDS/CDNSKEY consistency checks failed`): zone files, the database (SQLite3, PostgreSQL), `karicheck zone` / `db` (`zone.cds.inconsistent`) and `karidns-zone import`; a secondary and an UPDATE are not checked, as in BIND (0.7.x: loaded).
 
 ## 0.7.1
 
