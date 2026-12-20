@@ -43,6 +43,8 @@ typedef struct {
     bool published;            /* in the DNSKEY RRset (an active key is published too) */
     uint8_t dnskey[DNSSEC_DNSKEY_RDATA_MAX];
     size_t dnskey_len;
+    dns_dnssec_keymeta_t meta;  /* the timing metadata of the key file (meta.major 0: none, a key made from its DNSKEY RR alone); smart signing (-S) reads them */
+    uint32_t ttl;              /* the TTL of the DNSKEY RR in the key's .key file (0: none) */
 } zs_key_t;
 
 /* Fills k: from priv (dnskey RDATA, tag, public key) or, with priv NULL, from the DNSKEY RDATA given (a published key without private part).
@@ -85,6 +87,14 @@ typedef struct {
     zs_dsload_t dsload;
     void *dsload_ud;
     bool add_keys;             /* smart signing (-S): the published keys the DNSKEY RRset does not have are added to it; else the DNSKEY RRset is the input's, whatever the keys are (BIND) */
+    /* Smart signing (BIND 9.20 dnssec-signzone -S): the keys of the zone (keyload), the keys named (keys) and the key files of the key directory (repo: what BIND findmatchingkeys() finds, key
+     * format 1.3 only) are merged by their timing metadata at `now`: a key that is to be published is added to the DNSKEY RRset, one that is to be deleted or revoked is taken out of it, and what
+     * signs is what the metadata say (BIND dns_dnssec_updatekeys()).  CDS and CDNSKEY RRs follow the SyncPublish / SyncDelete times (dns_dnssec_syncupdate()). */
+    bool smart;
+    const zs_key_t *repo;
+    size_t nrepo;
+    bool sync_cdnskey;         /* -G: cdnskey */
+    unsigned sync_digests;     /* -G: cds:<digest>: bit (1 << digest type) for 1 (SHA-1), 2 (SHA-256), 4 (SHA-384) */
     bool dnskey_ttl_set;       /* -T: the TTL of the DNSKEY RRs that are added to a zone without a DNSKEY RRset (else the SOA TTL) */
     uint32_t dnskey_ttl;
     zs_mode_t mode;            /* which keys sign what: see zs_mode_t */
@@ -121,6 +131,8 @@ typedef struct {
      * per key, the DNSKEY RDATA), then a call with rdata NULL; ttl is the TTL BIND gives the DNSKEY RRs of the keyset file (the SOA minimum, not more than the SOA TTL).  Called before any
      * of the zone is written.  NULL: not asked. */
     int (*dskey)(void *ud, const uint8_t *rdata, size_t len, uint32_t ttl);
+    /* A line of what BIND's report() prints while it merges the keys (smart signing: "Fetching example.test/ECDSAP256SHA256/12345 (KSK) from key repository.", "Removing expired key ... from DNSKEY RRset."), no LF.  NULL: not asked. */
+    void (*info)(void *ud, const char *msg);
 } zs_sink_t;
 
 typedef struct {

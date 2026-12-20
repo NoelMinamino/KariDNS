@@ -20,6 +20,7 @@
 #define _GNU_SOURCE
 #endif
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
@@ -247,6 +248,8 @@ static bool b64_decode(const char *in, size_t n, uint8_t *out, size_t cap, size_
 
 /* the first DNSKEY RR of a text: flags, protocol, algorithm, key (the RDATA in wire form), and its owner (in/out: the owner of the line before, RFC 1035 section 5.1, where a line starts with white space; "" before the first owner).  One RR on a line (the key may be split into
  * several words); a line that starts with ';' is a comment.  *next is where the text goes on. */
+static uint32_t g_dnskey_ttl;            /* the TTL of the RR the last dnskey_from_text() found (0: none written) */
+
 static bool dnskey_from_text(const char *text, size_t len, uint8_t *rdata, size_t cap, size_t *rlen, const char **next, char *owner, size_t ocap) {
     const char *p = text, *end = text + len;
     while (p < end) {
@@ -288,6 +291,12 @@ static bool dnskey_from_text(const char *text, size_t len, uint8_t *rdata, size_
         rdata[2] = 3;
         rdata[3] = (uint8_t)av;
         *rlen = 4 + kl;
+        g_dnskey_ttl = 0;
+        for (int i = blank_owner ? 0 : 1; i < k; i++) {                  /* owner [ttl] [class] DNSKEY */
+            char *et;
+            unsigned long tv = strtoul(tok[i], &et, 10);
+            if (*tok[i] && !*et && tv <= 0x7fffffffUL) g_dnskey_ttl = (uint32_t)tv;
+        }
         if (next) *next = p;
         return true;
     }
@@ -1001,6 +1010,7 @@ static bool keyload_dir(void *ud, uint8_t alg, uint16_t tag, const uint8_t *rd, 
     report_key_warnings(k);
     char err[SZ_ERR];
     if (!zs_key_init(out, k->pkey, k->algorithm, (uint16_t)flags, NULL, 0, true, true, err, sizeof(err))) { warnf("%s", err); dns_dnssec_key_free(k); return false; }
+    out->meta = meta;
     out->inactive = !dns_dnssec_keymeta_active(&meta, g_now);
     g_ndirpk++;
     return true;
@@ -1040,6 +1050,126 @@ static bool keyfind_dir(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, siz
     return true;
 }
 
+/* ---- the key repository of smart signing (-S): BIND 9.20 findmatchingkeys() ---- */
+
+static zs_key_t *g_repo;                    /* the key files of the key directory that are the zone's (format 1.3) */
+static dns_dnssec_key_t *g_repopk;
+static size_t g_nrepo;
+
+static int cmp_names(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+/* K<zone>+NNN+NNNNN.private: the zone as the file name text of the zone name (the name is compared without regard to case) */
+static bool repo_name_ok(const char *name, const char *zone, size_t zl) {
+    size_t n = strlen(name);
+    if (name[0] != 'K' || n < zl + 1 + 1 || name[zl + 1] != '+' || strncasecmp(name + 1, zone, zl) != 0) return false;
+    size_t i = zl + 2;
+    for (size_t d = 0; d < 3; d++, i++) if (!isdigit((unsigned char)name[i])) return false;
+    if (name[i++] != '+') return false;
+    for (size_t d = 0; d < 5; d++, i++) if (!isdigit((unsigned char)name[i])) return false;
+    return strcmp(name + i, ".private") == 0;
+}
+
+/* The key files of the zone in the key directory, read before the sandbox (BIND: any order of the directory; here the order of the names).  A key file that cannot be read is a warning and the
+ * key is not used (BIND logs it). */
+static void load_repo(void) {
+    if (g_kdfd < 0) return;
+    int dfd = dup(g_kdfd);
+    DIR *d = dfd >= 0 ? fdopendir(dfd) : NULL;
+    if (!d) { if (dfd >= 0) close(dfd); return; }
+    char **names = NULL;
+    size_t nn = 0, cap = 0, zl = strlen(g_keyzone);
+    const struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (!repo_name_ok(de->d_name, g_keyzone, zl)) continue;
+        if (nn == cap) {
+            cap = cap ? cap * 2 : 16;
+            names = realloc(names, cap * sizeof(*names));
+            if (!names) die("out of memory");
+        }
+        names[nn] = strdup(de->d_name);
+        if (!names[nn++]) die("out of memory");
+    }
+    closedir(d);
+    qsort(names, nn, sizeof(*names), cmp_names);
+    size_t rcap = 0;
+    for (size_t i = 0; i < nn; i++) {
+        const char *name = names[i];
+        char kname[400];
+        snprintf(kname, sizeof(kname), "%.*s.key", (int)(strlen(name) - 8), name);
+        int pf = openat(g_kdfd, name, O_RDONLY | O_CLOEXEC), kf = openat(g_kdfd, kname, O_RDONLY | O_CLOEXEC);
+        size_t pl = 0, kl = 0;
+        char *pt = pf >= 0 ? read_fd_all(pf, SZ_KEYS_MAX, &pl) : NULL, *kt = kf >= 0 ? read_fd_all(kf, SZ_KEYS_MAX, &kl) : NULL;
+        if (pf >= 0) close(pf);
+        if (kf >= 0) close(kf);
+        uint8_t krd[DNSSEC_DNSKEY_RDATA_MAX];
+        size_t krl = 0;
+        char err[SZ_ERR];
+        dns_dnssec_key_t pk;
+        bool ok = pt && kt && dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, NULL, 0);
+        uint32_t kttl = g_dnskey_ttl;
+        if (!ok) { warnf("%s: cannot load the key (%s)", name, !kt ? "no .key file" : !pt ? "no .private file" : "no DNSKEY record"); goto next; }
+        if (g_nrepo == rcap) {
+            rcap = rcap ? rcap * 2 : 16;
+            g_repo = realloc(g_repo, rcap * sizeof(*g_repo));
+            g_repopk = realloc(g_repopk, rcap * sizeof(*g_repopk));
+            if (!g_repo || !g_repopk) die("out of memory");
+        }
+        if (dns_dnssec_key_parse(pt, pl, NULL, &pk, err, sizeof(err)) != 0) { warnf("%s: %s", name, err); goto next; }
+        zs_key_t zk;
+        if (!zs_key_init(&zk, pk.pkey, pk.algorithm, (uint16_t)((unsigned)krd[0] << 8 | krd[1]), NULL, 0, false, false, err, sizeof(err))) { warnf("%s: %s", name, err); dns_dnssec_key_free(&pk); goto next; }
+        if (zk.dnskey_len != krl || memcmp(zk.dnskey, krd, krl) != 0) { warnf("%s: invalid private key", name); zs_key_clear(&zk); dns_dnssec_key_free(&pk); goto next; }
+        dns_dnssec_keymeta_parse(pt, pl, &zk.meta);
+        dns_dnssec_keymeta_t km;
+        dns_dnssec_keymeta_parse(kt, kl, &km);
+        dns_dnssec_keymeta_merge(&zk.meta, &km);
+        zk.ttl = kttl;
+        g_repo[g_nrepo] = zk;
+        g_repopk[g_nrepo] = pk;
+        g_nrepo++;
+    next:
+        if (pt) { OPENSSL_cleanse(pt, pl); free(pt); }
+        free(kt);
+    }
+    for (size_t i = 0; i < nn; i++) free(names[i]);
+    free(names);
+}
+
+/* -G sync-records (BIND add_digest()): "cdnskey" and "cds:<digest>", separated by commas.  SHA-1 is refused (RFC 8624 section 3.3: MUST NOT for a DS; RFC 9904) */
+static int ds_digest_from_text(const char *t) {
+    static const struct { const char *n; int v; } tab[] = { { "SHA-1", 1 }, { "SHA1", 1 }, { "SHA-256", 2 }, { "SHA256", 2 }, { "GOST", 3 }, { "SHA-384", 4 }, { "SHA384", 4 } };
+    for (size_t i = 0; i < sizeof(tab) / sizeof(tab[0]); i++) if (strcasecmp(t, tab[i].n) == 0) return tab[i].v;
+    char *e;
+    unsigned long v = strtoul(t, &e, 10);
+    if (*t && !*e && isdigit((unsigned char)*t) && v <= 255) return (int)v;
+    return -1;
+}
+
+static void parse_sync_records(const char *s, bool *cdnskey, unsigned *digests) {
+    *cdnskey = false;
+    *digests = 0;
+    if (!*s) return;
+    for (const char *d = s;;) {
+        const char *comma = strchr(d, ',');
+        size_t dl = comma ? (size_t)(comma - d) : strlen(d);
+        if (dl == 7 && strncmp(d, "cdnskey", 7) == 0) {
+            *cdnskey = true;
+        } else {
+            if (dl < 5 || strncmp(d, "cds:", 4) != 0) die("digest must specify cds:algorithm ('%.*s')", (int)dl, d);
+            char nm[32];
+            if (dl - 4 >= sizeof(nm)) die("bad digest '%.*s'", (int)dl, d);
+            memcpy(nm, d + 4, dl - 4);
+            nm[dl - 4] = '\0';
+            int v = ds_digest_from_text(nm);
+            if (v < 0) die("bad digest '%.*s'", (int)dl, d);
+            if (v == 1) die("digest '%.*s': SHA-1 must not be used for a DS or CDS (RFC 8624 section 3.3, RFC 9904); use cds:sha-256", (int)dl, d);
+            if (v != 2 && v != 4) die("unsupported digest '%.*s'", (int)dl, d);
+            *digests |= 1u << v;
+        }
+        if (!comma) break;
+        d = comma + 1;
+    }
+}
+
 static void add_private_key(const char *text, size_t tl, unsigned flags, bool active, bool published, const char *what) {
     if (g_nkeys >= ZS_MAX_KEYS) die("more than %d keys", ZS_MAX_KEYS);
     dns_dnssec_keymeta_t meta;
@@ -1048,6 +1178,7 @@ static void add_private_key(const char *text, size_t tl, unsigned flags, bool ac
     if (dns_dnssec_key_parse(text, tl, NULL, &g_pk[g_nkeys], err, sizeof(err)) != 0) die("%s: %s", what, err);
     report_key_warnings(&g_pk[g_nkeys]);
     if (!zs_key_init(&g_keys[g_nkeys], g_pk[g_nkeys].pkey, g_pk[g_nkeys].algorithm, (uint16_t)flags, NULL, 0, active, published, err, sizeof(err))) die("%s: %s", what, err);
+    g_keys[g_nkeys].meta = meta;
     g_keys[g_nkeys].inactive = !dns_dnssec_keymeta_active(&meta, g_now);
     g_nkeys++;
 }
@@ -1114,6 +1245,8 @@ static void sign_cleanup(void) {
     g_nkeys = 0;
     for (size_t i = 0; i < g_ndirpk; i++) dns_dnssec_key_free(&g_dirpk[i]);
     g_ndirpk = 0;
+    for (size_t i = 0; i < g_nrepo; i++) { zs_key_clear(&g_repo[i]); dns_dnssec_key_free(&g_repopk[i]); }
+    g_nrepo = 0;
 }
 
 static int sink_dskey(void *ud, const uint8_t *rd, size_t len, uint32_t ttl) {
@@ -1224,6 +1357,9 @@ static void load_named_key(const char *name, const char *dir, bool ksk, const ch
     size_t krl = 0;
     char owner[512] = "";
     if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, owner, sizeof(owner))) die("cannot load dnskey %s: unexpected end of input", name);
+    uint32_t kttl = g_dnskey_ttl;
+    dns_dnssec_keymeta_t kmeta;
+    dns_dnssec_keymeta_parse(kt, kl, &kmeta);                  /* a .key file has the timing metadata as comments too */
     free(kt);
     if (owner[0] && !name_is(owner, zone)) die("key %s not at origin\n", name);
     char *text = read_path_all(pp, SZ_KEYS_MAX, &tl);
@@ -1243,7 +1379,12 @@ static void load_named_key(const char *name, const char *dir, bool ksk, const ch
             nk = NULL;
             break;
         }
-    if (nk) nk->ksk_forced = ksk;
+    if (nk) {
+        nk->ksk_forced = ksk;
+        nk->ttl = kttl;
+        dns_dnssec_keymeta_merge(&nk->meta, &kmeta);
+        nk->inactive = !dns_dnssec_keymeta_active(&nk->meta, g_now);
+    }
     free(kp);
     free(pp);
 }
@@ -1496,7 +1637,6 @@ static int cmd_sign(int argc, char **argv) {
             exit(1);
         }
     }
-    if (opt_S || syncrecords) die("-S and -G (smart signing) are not implemented yet");
     (void)opt_x; (void)opt_z;
     if (argc - optind < 1) { sign_usage(stderr); exit(1); }
     const char *zonefile = argv[optind++];
@@ -1570,6 +1710,12 @@ static int cmd_sign(int argc, char **argv) {
      * signatures of the input name, whichever keys are named */
     g_kdfd = open(keydir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (g_kdfd < 0 && g_nkeys == 0) die("%s: %s", keydir, strerror(errno));
+    bool sync_cdnskey = true;
+    unsigned sync_digests = 1u << 2;
+    if (opt_S) {
+        parse_sync_records(syncrecords ? syncrecords : "cdnskey,cds:sha-256", &sync_cdnskey, &sync_digests);
+        load_repo();
+    }
     if (dsdir) {
         g_dsfd = open(dsdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (g_dsfd < 0) die("cannot open directory %s: %s", dsdir, strerror(errno));
@@ -1665,6 +1811,11 @@ static int cmd_sign(int argc, char **argv) {
     memset(&p, 0, sizeof(p));
     p.keys = g_keys;
     p.nkeys = g_nkeys;
+    p.smart = opt_S;
+    p.repo = g_repo;
+    p.nrepo = g_nrepo;
+    p.sync_cdnskey = sync_cdnskey;
+    p.sync_digests = sync_digests;
     if (g_kdfd >= 0) { p.keyload = keyload_dir; p.keyfind = keyfind_dir; }
     p.remove_orphans = opt_R;
     p.remove_inactive = opt_Q;
@@ -1697,7 +1848,7 @@ static int cmd_sign(int argc, char **argv) {
     p.threads = nloops;
     p.no_reuse = noreuse;
     sink_ctx_t sc = { out, false, false };
-    zs_sink_t sk = { sink_rrset, sink_line, sink_warn, &sc, sink_dskey };
+    zs_sink_t sk = { sink_rrset, sink_line, sink_warn, &sc, sink_dskey, info_line };
     zs_stats_t st;
     char err[SZ_ERR];
     struct timespec t_sign0, t_sign1;

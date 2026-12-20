@@ -439,6 +439,117 @@ case $rc in
     *) fail "cli (step $rc)" ;;
 esac
 
+# ---- smart signing (BIND 9.20 dnssec-signzone -S, -G, -T): the key repository, publish / delete / revoke by the timing metadata, the lines BIND reports, CDS and CDNSKEY ----
+(
+    d="$TMP/smart"; mkdir "$d"; cd "$d" || exit 1
+    nc=0; fc=0
+    cmpfail() { echo "  FAIL: smart $1"; shift; for f in "$@"; do echo "--- $f"; head -12 "$f"; done; fc=$((fc + 1)); }
+    # smart_cmp NAME INPUT "options" [key files]: both tools in the same second (BIND takes the clock itself); the exit status, standard output (the lines of the key merge as a set:
+    # BIND takes the files of the key directory in the order of the directory), the zones with their signatures and the DS set are compared
+    smart_cmp() {
+        name=$1; in=$2; opts=$3; shift 3
+        rm -rf $name.bd $name.od; mkdir $name.bd $name.od
+        try=0
+        while [ $try -lt 5 ]; do
+            t0=$(date +%s)
+            dnssec-signzone -S -K kd $opts -d $name.bd -o $ZONE -f $name.b -j 0 -n 1 -s $INC -e $EXP -N keep -O full $in "$@" >$name.b.out 2>$name.b.err; brc=$?
+            t1=$(date +%s)
+            [ "$t0" = "$t1" ] && break
+            try=$((try + 1))
+        done
+        "$SZ" sign -S -K kd $opts -d $name.od -o $ZONE -f $name.o -j 0 -n 1 -s $INC -e $EXP -N keep -O full --now $t0 $in "$@" >$name.o.out 2>$name.o.err; orc=$?
+        nc=$((nc + 1))
+        if [ $brc -ne $orc ]; then cmpfail "$name: BIND exit $brc, ours $orc" $name.b.err $name.o.err; return 1; fi
+        [ $brc -eq 0 ] || return 0
+        for s in b o; do
+            sed "s/$name\.$s\$/$name/" $name.$s.out | grep -vE '^(Fetching|Removing|Key )' > $name.$s.rest
+            sed "s/$name\.$s\$/$name/" $name.$s.out | grep -E '^(Fetching|Removing|Key )' | sort > $name.$s.merge
+        done
+        cmp -s $name.b.rest $name.o.rest || { cmpfail "$name: standard output differs" $name.b.rest $name.o.rest; return 1; }
+        cmp -s $name.b.merge $name.o.merge || { cmpfail "$name: the lines of the key merge differ" $name.b.merge $name.o.merge; return 1; }
+        perl "$HERE/signzone_compare.pl" $name.b $name.o >$name.cmp 2>&1 || { cmpfail "$name: the zones differ" $name.cmp; return 1; }
+        if [ -f $name.bd/dsset-$ZONE. ] || [ -f $name.od/dsset-$ZONE. ]; then
+            cmp -s $name.bd/dsset-$ZONE. $name.od/dsset-$ZONE. || { cmpfail "$name: the dsset files differ" $name.bd/dsset-$ZONE. $name.od/dsset-$ZONE.; return 1; }
+        fi
+        return 0
+    }
+    mkdir kd
+    ALG=ECDSAP256SHA256
+    ksk=$(dnssec-keygen -q -a $ALG -f KSK -K kd -P now -A now -P sync now $ZONE 2>/dev/null) || exit 3
+    zsk=$(dnssec-keygen -q -a $ALG -K kd -P now -A now $ZONE 2>/dev/null) || exit 3
+    fut=$(dnssec-keygen -q -a $ALG -K kd -P +1d -A +2d $ZONE 2>/dev/null) || exit 3
+    cp "$ZONE_SRC" in0                                                 # a zone without a DNSKEY RRset
+    smart_cmp s1_fresh in0 "" && cp s1_fresh.b in1 || cp /dev/null in1
+    # the zone with its keys again: nothing changes
+    [ -s in1 ] && smart_cmp s2_again in1 ""
+    # CDS and CDNSKEY: other digests, -G forms
+    for g in "cds:sha-384" "cds:sha-256,cds:sha-384,cdnskey" "cdnskey" "" "cds:sha256"; do
+        smart_cmp s3_g in0 "-G $g"
+    done
+    # -T for a zone without a DNSKEY RRset, a key named on the command line (a file name outside the key directory)
+    mkdir kd2
+    e=$(dnssec-keygen -q -a $ALG -K kd2 -P now -A now $ZONE 2>/dev/null) || exit 3
+    smart_cmp s4_T in0 "-T 7200" "$PWD/kd2/$e"
+    smart_cmp s4_T2 in0 "-T 100" "$PWD/kd2/$e"
+    # a key that is to be deleted, and a new one to take its place
+    dnssec-settime -K kd -D -1h $zsk >/dev/null 2>&1
+    zsk2=$(dnssec-keygen -q -a $ALG -K kd -P now -A now $ZONE 2>/dev/null) || exit 3
+    [ -s in1 ] && smart_cmp s5_delete in1 ""
+    [ -s in1 ] && smart_cmp s5_deleteQ in1 "-Q"
+    [ -s in1 ] && smart_cmp s5_deleteR in1 "-R"
+    # a key that is inactive: it stays in the RRset and does not sign new signatures
+    dnssec-settime -K kd -I -1h $zsk2 >/dev/null 2>&1
+    zsk3=$(dnssec-keygen -q -a $ALG -K kd -P now -A now $ZONE 2>/dev/null) || exit 3
+    smart_cmp s6_inactive in0 ""
+    smart_cmp s6_inactiveQ in0 "-Q"
+    # revoke a key-signing key (the zone has another one)
+    ksk2=$(dnssec-keygen -q -a $ALG -f KSK -K kd -P now -A now $ZONE 2>/dev/null) || exit 3
+    smart_cmp s7_two in0 "" && cp s7_two.b in7
+    dnssec-settime -K kd -R now $ksk2 >/dev/null 2>&1
+    [ -s in7 ] && smart_cmp s7_revoke in7 ""
+    [ -s in7 ] && smart_cmp s7_revoke2 in7 "-R"
+    # SyncDelete has come: the CDS and CDNSKEY RRs go
+    dnssec-settime -K kd -D sync -1h $ksk >/dev/null 2>&1
+    [ -s in1 ] && smart_cmp s8_syncdelete in1 ""
+    # a key that is published and not yet active: the activation is delayed to the TTL of the DNSKEY RRset
+    late=$(dnssec-keygen -q -a $ALG -K kd -P now -A +10mi $ZONE 2>/dev/null) || exit 3
+    smart_cmp s9_delay in0 ""
+    # the other modes and chains, with -S
+    smart_cmp s10_x in0 "-x"
+    smart_cmp s10_z in0 "-z"
+    smart_cmp s10_n3 in0 "-3 -"
+    smart_cmp s10_n3salt in0 "-3 AABB -H 2 -A"
+    # keys of before smart signing (format 1.2) in the zone: always published and signing, whatever the key directory says
+    mkdir kdl; ln0=$(dnssec-keygen -q -a $ALG -f KSK -K kdl $ZONE 2>/dev/null) || exit 3; ln1=$(dnssec-keygen -q -a $ALG -K kdl $ZONE 2>/dev/null) || exit 3
+    for k in $ln0 $ln1; do grep -E '^(Private-key-format|Algorithm|PrivateKey):' kdl/$k.private | sed 's/v1.3/v1.2/' > kdl/$k.p2 && mv kdl/$k.p2 kdl/$k.private; done
+    { cat in0; for k in $ln0 $ln1; do sed "s/ IN DNSKEY/ 3600 IN DNSKEY/" kdl/$k.key | grep -v '^;'; done; } > inl
+    mv kd kd.keep; mv kdl kd
+    smart_cmp s11_legacy inl ""
+    mv kd kdl; mv kd.keep kd
+    # bad -G
+    for g in "cds:gost" "cds:foo" "cds" "cdns" "cdnskey,,cds:sha-256"; do
+        dnssec-signzone -S -G "$g" -K kd -o $ZONE -f bg.b in0 >/dev/null 2>&1; brc=$?
+        "$SZ" sign -S -G "$g" -K kd -o $ZONE -f bg.o in0 >/dev/null 2>&1; orc=$?
+        nc=$((nc + 1)); [ "$brc" = "$orc" ] || cmpfail "bad -G '$g': BIND exit $brc, ours $orc"
+    done
+    # -G without -S does nothing; no key file and no key: the same refusal
+    dnssec-signzone -G cds:foo -K kd -o $ZONE -f ng.b in1 >/dev/null 2>&1; brc=$?
+    "$SZ" sign -G cds:foo -K kd -o $ZONE -f ng.o in1 >/dev/null 2>&1; orc=$?
+    nc=$((nc + 1)); [ "$brc" = "$orc" ] || cmpfail "-G without -S: BIND exit $brc, ours $orc"
+    mkdir empty
+    dnssec-signzone -S -K empty -o $ZONE -f ek.b in0 >ek.b.out 2>ek.b.err; brc=$?
+    "$SZ" sign -S -K empty -o $ZONE -f ek.o in0 >ek.o.out 2>ek.o.err; orc=$?
+    nc=$((nc + 1)); [ "$brc" = "$orc" ] && [ "$brc" = 1 ] && grep -q "No signing keys specified or found" ek.o.err || cmpfail "-S without keys: BIND exit $brc, ours $orc" ek.b.err ek.o.err
+    echo "$nc $fc" > smart.count
+    exit 0
+); rc=$?
+case $rc in
+    0) read nc fc < "$TMP/smart/smart.count"
+       if [ "$fc" -eq 0 ]; then pass "smart: -S, -G, -T: the key repository, publish / delete / revoke / inactive, the DNSKEY TTL, CDS and CDNSKEY equal BIND ($nc checks)"; else fail "smart: $fc of $nc checks differ from BIND"; fi ;;
+    3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen cannot make the keys (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen cannot make the keys" ;;
+    *) fail "smart (step $rc)" ;;
+esac
+
 [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && [ $NCOMPARED -lt 20 ] && fail "only $NCOMPARED cases were compared with BIND (KARIDNS_REQUIRE_BIND_ORACLE is set)"
 [ $FAILED -eq 0 ] && echo "[+] PASS: signzone BIND oracle ($NCOMPARED cases compared)" || echo "[-] FAIL: signzone BIND oracle"
 exit $FAILED

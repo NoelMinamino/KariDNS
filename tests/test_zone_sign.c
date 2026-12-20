@@ -15,6 +15,7 @@
  */
 #include <assert.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -67,6 +68,7 @@ typedef struct {
     uint32_t ds_ttl;
     uint16_t ds_flags[8];
     char allwarn[2048];            /* every warning, one per line */
+    char allinfo[4096];            /* every line of the key merge (smart signing), one per line */
 } sinkc_t;
 
 static int s_rrset(void *ud, const char *owner, const dns_record_t *const *recs, size_t n) {
@@ -108,6 +110,12 @@ static void s_warn(void *ud, const char *m) {
     snprintf(s->lastwarn, sizeof(s->lastwarn), "%s", m);
     size_t l = strlen(s->allwarn);
     snprintf(s->allwarn + l, sizeof(s->allwarn) - l, "%s\n", m);
+}
+
+static void s_info(void *ud, const char *m) {
+    sinkc_t *s = ud;
+    size_t l = strlen(s->allinfo);
+    snprintf(s->allinfo + l, sizeof(s->allinfo) - l, "%s\n", m);
 }
 
 static bool load_arena(const char *text, const char *zone, zone_arena_t *a) {
@@ -163,7 +171,7 @@ static void base_params(zs_params_t *p, size_t first, size_t n) {
 static int do_sign(const char *text, const char *zone, const zs_params_t *p, sinkc_t *sc, zs_stats_t *st, char *err, size_t errlen) {
     zone_arena_t a;
     CHECK(load_arena(text, zone, &a));
-    zs_sink_t sk = { s_rrset, s_line, s_warn, sc, s_dskey };
+    zs_sink_t sk = { s_rrset, s_line, s_warn, sc, s_dskey, s_info };
     int rc = zs_sign_zone(&a, zone, p, &sk, st, err, errlen);
     zone_arena_destroy(&a);
     return rc;
@@ -1608,7 +1616,7 @@ static void test_engine_errors(void) {
     {
         zone_arena_t a;
         CHECK(load_arena(ZSMALL, "example.com.", &a));
-        zs_sink_t sk = { s_rrset, s_line, s_warn, &sc, NULL };
+        zs_sink_t sk = { s_rrset, s_line, s_warn, &sc, NULL, NULL };
         memset(&sc, 0, sizeof(sc));
         CHECK(zs_sign_zone(&a, "a..b", &p, &sk, &st, err, sizeof(err)) == -1 && has(err, "not a domain name"));
         char longname[400];
@@ -1626,7 +1634,7 @@ static void test_engine_errors(void) {
         parse_error_t perr = {0};
         parse_context_t ctx = { .base_dir = ".", .default_origin = "example.com.", .is_standalone_mode = true, .err_out = &perr };
         CHECK(parse_zone_fast(txt, strlen(txt), &a, &ctx) >= 0);
-        zs_sink_t sk = { s_rrset, s_line, s_warn, &sc, NULL };
+        zs_sink_t sk = { s_rrset, s_line, s_warn, &sc, NULL, NULL };
         memset(&sc, 0, sizeof(sc));
         CHECK(zs_sign_zone(&a, "example.com.", &p, &sk, &st, err, sizeof(err)) == -1 && has(err, "outside the zone"));
         free(sc.out.p);
@@ -2500,6 +2508,311 @@ static void test_options6(void) {
     reset_keys();
 }
 
+/* ---------------------------------------------------------------------------------------------- */
+/* smart signing (-S): the key repository, the DNSKEY RRset it changes, CDS and CDNSKEY (BIND 9.20 dnssec_updatekeys(), dnssec_syncupdate())  */
+/* ---------------------------------------------------------------------------------------------- */
+
+#define UNSET LONG_MIN
+/* the timing metadata of key i (offsets from T0; UNSET: not there): Publish, Activate, Revoke, Inactive, Delete, SyncPublish, SyncDelete */
+static void km(size_t i, long pub, long act, long rev, long ina, long del, long sp, long sd) {
+    dns_dnssec_keymeta_t *m = &g_zk[i].meta;
+    memset(m, 0, sizeof(*m));
+    m->major = 1;
+    m->minor = 3;
+#define SETM(has, val, v) if ((v) != UNSET) { m->has = true; m->val = (uint32_t)((long)T0 + (v)); }
+    SETM(has_publish, publish, pub) SETM(has_activate, activate, act) SETM(has_revoke, revoke, rev) SETM(has_inactive, inactive, ina)
+    SETM(has_delete, del, del) SETM(has_syncpublish, syncpublish, sp) SETM(has_syncdelete, syncdelete, sd)
+#undef SETM
+}
+static bool kl_smart(void *ud, uint8_t alg, uint16_t tag, const uint8_t *dnskey, size_t dnskey_len, zs_key_t *out) {
+    (void)ud;
+    for (size_t i = 0; i < g_nk; i++)
+        if (g_zk[i].alg == alg && g_zk[i].tag == tag && g_zk[i].dnskey_len == dnskey_len && memcmp(g_zk[i].dnskey, dnskey, dnskey_len) == 0 && g_zk[i].pkey) {
+            char err[128];
+            if (!zs_key_init(out, g_pk[i].pkey, alg, g_zk[i].flags, NULL, 0, true, true, err, sizeof(err))) return false;
+            out->meta = g_zk[i].meta;
+            return true;
+        }
+    return false;
+}
+static void smart_params(zs_params_t *p, zs_key_t *repo, size_t nrepo) {
+    base_params(p, 0, 0);
+    p->keys = NULL;
+    p->nkeys = 0;
+    p->add_keys = false;
+    p->mode = ZS_MODE_DEFAULT;
+    p->smart = true;
+    p->repo = repo;
+    p->nrepo = nrepo;
+    p->sync_cdnskey = true;
+    p->sync_digests = 1u << 2;
+}
+static char *zone_with_dnskeys(const size_t *idx, size_t n, unsigned ttl) {
+    tbuf_t in = { 0 };
+    tb_add(&in, ZSMALL, strlen(ZSMALL));
+    for (size_t i = 0; i < n; i++) {
+        char line[800], b64[400];
+        zd_b64_encode(g_zk[idx[i]].dnskey + 4, g_zk[idx[i]].dnskey_len - 4, b64);
+        int l = snprintf(line, sizeof(line), "@ %u IN DNSKEY %u 3 %u %s\n", ttl, g_zk[idx[i]].flags, g_zk[idx[i]].alg, b64);
+        tb_add(&in, line, (size_t)l);
+    }
+    return in.p;
+}
+static bool info_has(const sinkc_t *sc, const char *fmt, unsigned tag, const char *role, const char *from) {
+    char want[200];
+    snprintf(want, sizeof(want), fmt, tag, role, from);
+    return has(sc->allinfo, want);
+}
+#define FETCH(sc, tag, role, from) info_has(&(sc), "Fetching example.com/ECDSAP256SHA256/%u (%s) from key %s.\n", tag, role, from)
+
+static void test_smart(void) {
+    printf("[TEST] smart signing: the key repository, publish / delete / revoke by metadata, TTL of new DNSKEYs, CDS and CDNSKEY...\n");
+    reset_keys();
+    size_t k = add_gen(13, 257, false, false), z = add_gen(13, 256, false, false), f = add_gen(13, 256, false, false), w = add_gen(13, 256, false, false), k2 = add_gen(13, 257, false, false);
+    km(k, -10, -10, UNSET, UNSET, UNSET, UNSET, UNSET);
+    km(z, -10, -10, UNSET, UNSET, UNSET, UNSET, UNSET);
+    km(f, 1000, 2000, UNSET, UNSET, UNSET, UNSET, UNSET);                 /* in the future: not published, not signing */
+    zs_key_t rp[8];
+    zs_params_t p;
+    sinkc_t sc;
+    zs_stats_t st;
+    char err[256] = "";
+    zv_stats_t vs;
+
+    /* a zone without a DNSKEY RRset: the repository keys that are to be published join it, the key of the future does not */
+    memcpy(&rp[0], &g_zk[k], sizeof(rp[0])); memcpy(&rp[1], &g_zk[z], sizeof(rp[0])); memcpy(&rp[2], &g_zk[f], sizeof(rp[0]));
+    smart_params(&p, rp, 3);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, "example.com. 3600 IN DNSKEY ") == 2 && count(sc.out.p, " IN DNSKEY ") == 2);
+    CHECK(FETCH(sc, g_zk[k].tag, "KSK", "repository") && FETCH(sc, g_zk[z].tag, "ZSK", "repository") && !has(sc.allinfo, "Delaying"));
+    char fs[80];
+    snprintf(fs, sizeof(fs), "/%u (", g_zk[f].tag);
+    CHECK(!has(sc.allinfo, fs));
+    CHECK(who(sc.out.p, "SOA", &g_zk[z]) == 1 && who(sc.out.p, "SOA", &g_zk[k]) == 0 && who(sc.out.p, "SOA", &g_zk[f]) == 0);
+    CHECK(who(sc.out.p, "DNSKEY", &g_zk[k]) == 1 && who(sc.out.p, "DNSKEY", &g_zk[z]) == 1 && who(sc.out.p, "DNSKEY", &g_zk[f]) == 0);
+    CHECK(sc.nds == 1 && sc.nds_end == 1);                              /* the DS set: every key of the list (a key-signing key is there, so only it) */
+    g_vz = false;
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
+    g_vz = true;
+    free(sc.out.p);
+
+    /* a key that the zone has and the repository says is deleted leaves the DNSKEY RRset and signs nothing */
+    km(w, -1000, -1000, UNSET, UNSET, -1, UNSET, UNSET);
+    memcpy(&rp[2], &g_zk[w], sizeof(rp[0]));
+    size_t in3[3] = { k, z, w };
+    char *zin = zone_with_dnskeys(in3, 3, 3600);
+    smart_params(&p, rp, 3);
+    p.keyload = kl_smart;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(zin, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN DNSKEY ") == 2);
+    char want[200];
+    snprintf(want, sizeof(want), "Removing expired key example.com/%u/ECDSAP256SHA256 from DNSKEY RRset.\n", g_zk[w].tag);
+    CHECK(has(sc.allinfo, want) && !has(sc.allinfo, "Fetching"));
+    CHECK(who(sc.out.p, "SOA", &g_zk[w]) == 0 && who(sc.out.p, "DNSKEY", &g_zk[w]) == 0 && who(sc.out.p, "SOA", &g_zk[z]) == 1);
+    free(sc.out.p);
+
+    /* a key that is in the zone and has no Publish / Activate (the repository says nothing): it stays in the RRset and signs nothing; one with them signs */
+    size_t in2[2] = { k, z };
+    char *zin2 = zone_with_dnskeys(in2, 2, 3600);
+    km(z, UNSET, UNSET, UNSET, UNSET, UNSET, UNSET, UNSET);
+    memcpy(&rp[0], &g_zk[k], sizeof(rp[0])); memcpy(&rp[1], &g_zk[z], sizeof(rp[0]));
+    smart_params(&p, rp, 2);
+    p.keyload = kl_smart;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(zin2, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN DNSKEY ") == 2 && who(sc.out.p, "SOA", &g_zk[z]) == 0);
+    free(sc.out.p);
+    /* Inactive in the past: still published, no longer signing (BIND dns_dnssec_keyactive()) */
+    km(z, -10, -10, UNSET, -1, UNSET, UNSET, UNSET);
+    memcpy(&rp[1], &g_zk[z], sizeof(rp[0]));
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(zin2, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN DNSKEY ") == 2 && who(sc.out.p, "SOA", &g_zk[z]) == 0);
+    free(sc.out.p);
+    km(z, -10, -10, UNSET, UNSET, UNSET, UNSET, UNSET);
+    memcpy(&rp[1], &g_zk[z], sizeof(rp[0]));
+    free(zin2);
+    free(zin);
+
+    /* a revoked key: the DNSKEY RR is replaced by the revoked one, which signs the DNSKEY RRset (RFC 5011 section 2.1) and nothing else */
+    km(k2, -1000, -1000, -1, UNSET, UNSET, UNSET, UNSET);
+    memcpy(&rp[0], &g_zk[k], sizeof(rp[0])); memcpy(&rp[1], &g_zk[z], sizeof(rp[0])); memcpy(&rp[2], &g_zk[k2], sizeof(rp[0]));
+    km(k, -10, -10, UNSET, UNSET, UNSET, UNSET, UNSET);
+    memcpy(&rp[0], &g_zk[k], sizeof(rp[0]));
+    size_t in4[3] = { k, k2, z };
+    char *zin4 = zone_with_dnskeys(in4, 3, 3600);
+    smart_params(&p, rp, 3);
+    p.keyload = kl_smart;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(zin4, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    uint8_t rv[DNSSEC_DNSKEY_RDATA_MAX];
+    memcpy(rv, g_zk[k2].dnskey, g_zk[k2].dnskey_len);
+    rv[0] = (uint8_t)((g_zk[k2].flags | 0x80u) >> 8);
+    rv[1] = (uint8_t)(g_zk[k2].flags | 0x80u);
+    uint16_t rtag = dns_dnssec_key_tag(rv, g_zk[k2].dnskey_len);
+    CHECK(rtag != g_zk[k2].tag);
+    snprintf(want, sizeof(want), "Removing revoked key example.com/%u/ECDSAP256SHA256 from DNSKEY RRset.\nFetching example.com/ECDSAP256SHA256/%u (KSK) from key repository.\n", g_zk[k2].tag, rtag);
+    CHECK(has(sc.allinfo, want));
+    CHECK(count(sc.out.p, " IN DNSKEY ") == 3 && count(sc.out.p, " IN DNSKEY 385 3 13 ") == 1);
+    char rsig[48];
+    snprintf(rsig, sizeof(rsig), " %u example.com. ", rtag);
+    CHECK(count_lines(sc.out.p, "IN RRSIG DNSKEY ", rsig) == 1 && count_lines(sc.out.p, "IN RRSIG SOA ", rsig) == 0);
+    g_vz = false;
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0 && vs.ksk_revoked[13] == 1);
+    g_vz = true;
+    free(sc.out.p);
+    free(zin4);
+
+    /* the TTL of the DNSKEY RRs a zone without DNSKEY RRset gets: the first RR added makes the RRset (a key named: -T; the repository: the shortest TTL of its key files) */
+    g_zk[k].ttl = 300;
+    g_zk[z].ttl = 600;
+    memcpy(&rp[0], &g_zk[k], sizeof(rp[0])); memcpy(&rp[1], &g_zk[z], sizeof(rp[0]));
+    smart_params(&p, rp, 2);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && count(sc.out.p, "example.com. 300 IN DNSKEY ") == 2);
+    free(sc.out.p);
+    p.dnskey_ttl_set = true;
+    p.dnskey_ttl = 7200;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && count(sc.out.p, "example.com. 300 IN DNSKEY ") == 2);       /* -T does not count for the repository keys */
+    free(sc.out.p);
+    size_t e = add_gen(13, 256, true, true);
+    p.keys = &g_zk[e];
+    p.nkeys = 1;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && count(sc.out.p, "example.com. 7200 IN DNSKEY ") == 3);        /* the key named comes first: -T makes the RRset */
+    CHECK(FETCH(sc, g_zk[e].tag, "ZSK", "file") && who(sc.out.p, "SOA", &g_zk[e]) == 1);
+    free(sc.out.p);
+    g_zk[k].ttl = g_zk[z].ttl = 0;
+
+    /* a key that is published and not yet active: its activation is delayed to the DNSKEY TTL */
+    km(z, -10, 100, UNSET, UNSET, UNSET, UNSET, UNSET);
+    memcpy(&rp[0], &g_zk[k], sizeof(rp[0])); memcpy(&rp[1], &g_zk[z], sizeof(rp[0]));
+    smart_params(&p, rp, 2);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    snprintf(want, sizeof(want), "Key example.com/ECDSAP256SHA256/%u: Delaying activation to match the DNSKEY TTL (3600).\n", g_zk[z].tag);
+    CHECK(has(sc.allinfo, want) && who(sc.out.p, "SOA", &g_zk[z]) == 0 && count(sc.out.p, " IN DNSKEY ") == 2);
+    free(sc.out.p);
+    km(z, -10, -10, UNSET, UNSET, UNSET, UNSET, UNSET);
+    memcpy(&rp[1], &g_zk[z], sizeof(rp[0]));
+
+    /* CDS and CDNSKEY: SyncPublish makes them (SHA-256 by default, -G), signed by the keys that sign the DNSKEY RRset */
+    km(k, -10, -10, UNSET, UNSET, UNSET, -1, UNSET);
+    memcpy(&rp[0], &g_zk[k], sizeof(rp[0]));
+    smart_params(&p, rp, 2);
+    p.sync_digests = (1u << 2) | (1u << 4);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, "example.com. 3600 IN CDS ") == 2 && count(sc.out.p, "example.com. 3600 IN CDNSKEY ") == 1);
+    snprintf(want, sizeof(want), " IN CDS %u 13 2 ", g_zk[k].tag);
+    CHECK(has(sc.out.p, want));
+    snprintf(want, sizeof(want), " IN CDS %u 13 4 ", g_zk[k].tag);
+    CHECK(has(sc.out.p, want));
+    CHECK(has_line(sc.out.p, "IN NSEC ", " DNSKEY CDS CDNSKEY") && who(sc.out.p, "CDS", &g_zk[k]) == 1 && who(sc.out.p, "CDS", &g_zk[z]) == 1 && who(sc.out.p, "CDNSKEY", &g_zk[k]) == 1);
+    g_vz = false;
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
+    g_vz = true;
+    char *signed1 = sc.out.p;
+    /* the same zone again: the CDS and CDNSKEY RRs are there (nothing is added twice); -G cds:sha-256 only: the SHA-384 one goes */
+    char *both = signed1;
+    p.keyload = kl_smart;
+    p.sync_digests = 1u << 2;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(both, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN CDS ") == 1 && has(sc.out.p, " IN CDS ") && count(sc.out.p, " IN CDNSKEY ") == 1);
+    snprintf(want, sizeof(want), " IN CDS %u 13 2 ", g_zk[k].tag);
+    CHECK(has(sc.out.p, want));
+    free(sc.out.p);
+    p.sync_cdnskey = false;                                              /* no cdnskey in -G: the CDNSKEY RR goes */
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(both, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && count(sc.out.p, " IN CDNSKEY ") == 0 && count(sc.out.p, " IN CDS ") == 1);
+    free(sc.out.p);
+    p.sync_cdnskey = true;
+    km(k, -10, -10, UNSET, UNSET, UNSET, -100, -1);                      /* SyncDelete has come: both go, and nothing is made */
+    memcpy(&rp[0], &g_zk[k], sizeof(rp[0]));
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(both, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && count(sc.out.p, " IN CDNSKEY ") == 0 && count(sc.out.p, " IN CDS ") == 0);
+    CHECK(!has_line(sc.out.p, "IN NSEC ", " CDS"));
+    free(sc.out.p);
+    km(k, -10, -10, UNSET, UNSET, UNSET, -100, 100);                     /* SyncDelete is ahead: they stay */
+    memcpy(&rp[0], &g_zk[k], sizeof(rp[0]));
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(both, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && count(sc.out.p, " IN CDNSKEY ") == 1 && count(sc.out.p, " IN CDS ") == 1);
+    free(sc.out.p);
+    km(k, -10, -10, UNSET, UNSET, UNSET, UNSET, UNSET);                  /* no SyncPublish: what is there stays while -G asks for it, and goes when it does not */
+    memcpy(&rp[0], &g_zk[k], sizeof(rp[0]));
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(both, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && count(sc.out.p, " IN CDNSKEY ") == 1 && count(sc.out.p, " IN CDS ") == 1);
+    free(sc.out.p);
+    p.sync_digests = 0;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(both, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && count(sc.out.p, " IN CDNSKEY ") == 1 && count(sc.out.p, " IN CDS ") == 0);
+    free(sc.out.p);
+    /* the same key material with other flags is another key; a key file of before smart signing is not looked at (it makes no TTL, no entry); a key that is to be deleted and is
+     * not in the zone is no published key: -R takes its signatures away (BIND ispublishedkey()) */
+    km(k, -10, -10, UNSET, UNSET, UNSET, UNSET, UNSET);
+    km(z, -10, -10, UNSET, UNSET, UNSET, UNSET, UNSET);
+    zs_key_t z257;
+    CHECK(zs_key_init(&z257, g_pk[z].pkey, g_zk[z].alg, 257, NULL, 0, false, false, err, sizeof(err)));
+    z257.meta = g_zk[z].meta;
+    size_t in6[2] = { k, z };
+    char *zin6 = zone_with_dnskeys(in6, 2, 3600);
+    memcpy(&rp[0], &g_zk[k], sizeof(rp[0])); memcpy(&rp[1], &g_zk[z], sizeof(rp[0])); rp[2] = z257;
+    smart_params(&p, rp, 3);
+    p.keyload = kl_smart;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(zin6, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(FETCH(sc, z257.tag, "KSK", "repository") && count(sc.out.p, " IN DNSKEY ") == 3);
+    free(sc.out.p);
+    zs_key_clear(&z257);
+    free(zin6);
+    zs_key_t lg = g_zk[w];
+    lg.meta.major = 1;
+    lg.meta.minor = 2;
+    lg.ttl = 50;
+    g_zk[k].ttl = 300;
+    g_zk[z].ttl = 600;
+    memcpy(&rp[0], &g_zk[k], sizeof(rp[0])); memcpy(&rp[1], &g_zk[z], sizeof(rp[0])); rp[2] = lg;
+    smart_params(&p, rp, 3);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && count(sc.out.p, "example.com. 300 IN DNSKEY ") == 2 && sc.nds == 1);
+    free(sc.out.p);
+    g_zk[k].ttl = g_zk[z].ttl = 0;
+    {   /* signatures of a key that is not in the zone and is to be deleted */
+        zs_params_t q;
+        base_params(&q, k, 3);                                                   /* k, z, w sign (the keys of the array are consecutive: k, z, f, w ... use an own array) */
+        zs_key_t three[3] = { g_zk[k], g_zk[z], g_zk[w] };
+        for (int i = 0; i < 3; i++) three[i].active = three[i].published = true;
+        q.keys = three;
+        q.mode = ZS_MODE_DEFAULT;
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(ZSMALL, "example.com.", &q, &sc, &st, err, sizeof(err)) == 0 && who(sc.out.p, "SOA", &g_zk[w]) == 1);
+        char b64[400], pat[480];
+        zd_b64_encode(g_zk[w].dnskey + 4, g_zk[w].dnskey_len - 4, b64);
+        snprintf(pat, sizeof(pat), " IN DNSKEY 256 3 13 %s", b64);
+        char *without = drop_lines(sc.out.p, pat);
+        free(sc.out.p);
+        CHECK(count(without, " IN DNSKEY ") == 2 && who(without, "SOA", &g_zk[w]) == 1);
+        km(w, -1000, -1000, UNSET, UNSET, -1, UNSET, UNSET);
+        memcpy(&rp[0], &g_zk[k], sizeof(rp[0])); memcpy(&rp[1], &g_zk[z], sizeof(rp[0])); memcpy(&rp[2], &g_zk[w], sizeof(rp[0]));
+        smart_params(&p, rp, 3);
+        p.keyload = kl_smart;
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(without, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && who(sc.out.p, "SOA", &g_zk[w]) == 1);          /* without -R: kept while valid (BIND) */
+        free(sc.out.p);
+        p.remove_orphans = true;
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(without, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && who(sc.out.p, "SOA", &g_zk[w]) == 0);
+        free(sc.out.p);
+        free(without);
+    }
+    free(signed1);
+    reset_keys();
+}
+
 int main(void) {
     OPENSSL_init_crypto(0, NULL);
     {
@@ -2524,6 +2837,7 @@ int main(void) {
     test_roles();
     test_verify_modes();
     test_dnskey_input();
+    test_smart();
     test_chain_rules();
     test_options6();
     test_key_flags();

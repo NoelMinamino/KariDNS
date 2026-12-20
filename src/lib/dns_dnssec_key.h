@@ -133,6 +133,8 @@ void dns_dnssec_keymeta_hints(const dns_dnssec_keymeta_t *m, uint32_t now, dns_d
 /* CDS / CDNSKEY: SyncPublish is in the past and SyncDelete is not set or not before now; SyncDelete is in the past (not in 1.2 and older key files) */
 bool dns_dnssec_keymeta_syncpublish(const dns_dnssec_keymeta_t *m, uint32_t now);
 bool dns_dnssec_keymeta_syncdelete(const dns_dnssec_keymeta_t *m, uint32_t now);
+/* What a key file pair says: the .private file first, then what only the .key file (its comments) says: fills the fields of dst that are not set from src */
+void dns_dnssec_keymeta_merge(dns_dnssec_keymeta_t *dst, const dns_dnssec_keymeta_t *src);
 
 
 #endif /* DNS_DNSSEC_KEY_H */

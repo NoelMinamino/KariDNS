@@ -175,8 +175,15 @@ typedef struct zs_ctx {
     bool in_n3_flags_known;    /* an NSEC3 RR of the chain was found: its flags */
     uint8_t in_n3_flags;
     dns_record_t *ds_recs;     /* the DS records -g put in */
-    zone_canon_rr_t *dk_in;    /* the DNSKEY RRs of the input apex (canonical wire form; the RRset is kept, BIND) */
-    size_t n_dk_in;
+    zone_canon_rr_t *dk_in;    /* the DNSKEY RRs of the input apex (canonical wire form; the RRset is kept, BIND; smart signing changes it) */
+    size_t n_dk_in, dk_cap;
+    zone_canon_rr_t *cds_in, *cdk_in;      /* smart signing: the CDS and CDNSKEY RRs of the input apex (they are made again from the keys) */
+    size_t n_cds_in, n_cdk_in;
+    uint32_t cds_ttl, cdk_ttl;
+    zone_canon_rr_t *fin_cds, *fin_cdk;    /* the CDS and CDNSKEY RRs after the sync update */
+    size_t n_fin_cds, n_fin_cdk;
+    uint32_t fin_cds_ttl, fin_cdk_ttl;
+    zs_key_t *kcopy;           /* smart signing: the key list (shallow copies: the keys belong to p->keys, p->repo and own) */
     zs_key_t own[ZS_MAX_KEYS]; /* the keys that keyload found for the DNSKEYs of the zone */
     size_t nown;
     const zs_key_t *keys;      /* the keys that sign: p->keys, or own */
@@ -194,9 +201,9 @@ typedef struct zs_ctx {
     size_t njobs, jcap;
     const dns_record_t **recs_tmp;
 
-    size_t sign_norm[ZS_MAX_KEYS], n_norm;     /* the keys that sign the RRsets that are neither of the next two */
-    size_t sign_dk[ZS_MAX_KEYS], n_dk;         /* the apex DNSKEY RRset */
-    size_t sign_cds[ZS_MAX_KEYS], n_cds;       /* the apex CDS and CDNSKEY RRsets: the DNSKEY keys that are not revoked */
+    size_t *sign_norm, n_norm;     /* the keys that sign the RRsets that are neither of the next two */
+    size_t *sign_dk, n_dk;         /* the apex DNSKEY RRset */
+    size_t *sign_cds, n_cds;       /* the apex CDS and CDNSKEY RRsets: the DNSKEY keys that are not revoked */
 
     zone_canon_wire_t *zm;     /* the wire form of the output, for a ZONEMD */
     size_t nzm, zm_cap;
@@ -596,6 +603,12 @@ static bool collect(zs_ctx_t *c, zd_zone_t *z) {
     c->cand_rr = calloc(cap, sizeof(*c->cand_rr));
     c->patched = calloc(cap, sizeof(*c->patched));
     c->dk_in = calloc(cap, sizeof(*c->dk_in));
+    c->dk_cap = cap;
+    if (c->p->smart) {
+        c->cds_in = calloc(cap, sizeof(*c->cds_in));
+        c->cdk_in = calloc(cap, sizeof(*c->cdk_in));
+        if (!c->cds_in || !c->cdk_in) { emsg(c->err, c->errlen, "out of memory"); return false; }
+    }
     if (!c->rrs || !c->cand_rr || !c->patched || !c->dk_in) { emsg(c->err, c->errlen, "out of memory"); return false; }
     size_t zonemd_in = 0, chain_in = 0;
     bool have_soa = false;
@@ -608,6 +621,14 @@ static bool collect(zs_ctx_t *c, zd_zone_t *z) {
         bool apex = is_apex_name(c, r);
         if (r->type_code == 47 || r->type_code == 50 || r->type_code == 51) { chain_in++; continue; }
         if (apex && r->type_code == 63) { zonemd_in++; continue; }
+        if (c->p->smart && apex && (r->type_code == 59 || r->type_code == 60)) {       /* smart signing makes the CDS and CDNSKEY RRs of the apex from the keys: the input's are what the sync update starts from */
+            bool cds = r->type_code == 59;
+            zone_canon_rr_t *a1 = cds ? &c->cds_in[c->n_cds_in] : &c->cdk_in[c->n_cdk_in];
+            if (!zone_canon_rr(r, a1)) { emsg(c->err, c->errlen, "%s %s: the record cannot be encoded", r->name, dns_type_to_string(r->type_code)); return false; }
+            uint32_t t = c->p->maxttl_set && r->ttl_value > c->p->maxttl ? c->p->maxttl : r->ttl_value;
+            if (cds) { if (c->n_cds_in++ == 0) c->cds_ttl = t; } else if (c->n_cdk_in++ == 0) c->cdk_ttl = t;
+            continue;
+        }
         if (apex && r->type_code == 48) {
             if (!c->dnskey_ttl_set) { c->dnskey_ttl = r->ttl_value; c->dnskey_ttl_set = true; }
             if (!zone_canon_rr(r, &c->dk_in[c->n_dk_in])) { emsg(c->err, c->errlen, "%s DNSKEY: the record cannot be encoded", r->name); return false; }
@@ -879,12 +900,376 @@ static bool emit_dskeys(zs_ctx_t *c) {
     return ok;
 }
 
+/* ------------------------------------------------------------------------------------------------------------- */
+/* smart signing (-S): BIND 9.20 dnssec-signzone build_final_keylist(), lib/dns/dnssec.c dns_dnssec_updatekeys() and dns_dnssec_syncupdate() */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+enum { SM_ZONE = 0, SM_USER, SM_REPO };         /* where a key of the list came from (BIND dns_keysource_zoneapex, _user, _repository) */
+
+typedef struct {
+    zs_key_t k;                /* a shallow copy: pkey and pub belong to whoever holds the key; flags, dnskey, tag, ksk_forced and meta are the list's own */
+    uint8_t src;
+    bool force_pub, force_sign, hint_pub, hint_sign, hint_remove, dead;
+    uint32_t prepublish;       /* the key is published and its activation is this many seconds away */
+} sm_t;
+
+static void infof(zs_ctx_t *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void infof(zs_ctx_t *c, const char *fmt, ...) {
+    if (!c->sink->info) return;
+    char buf[300];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    c->sink->info(c->sink->ud, buf);
+}
+
+/* the zone name as BIND's dns_name_format() writes it: without the final dot, "." for the root */
+static void sm_zone_name(const zs_ctx_t *c, char *out, size_t cap) {
+    snprintf(out, cap, "%s", c->domain);
+    size_t n = strlen(out);
+    if (n > 1 && out[n - 1] == '.') out[n - 1] = '\0';
+}
+
+static const char *sm_alg(unsigned a, char *buf, size_t cap) {
+    const char *m = dns_dnssec_alg_mnemonic(a);
+    if (m) snprintf(buf, cap, "%s", m);
+    else snprintf(buf, cap, "%u", a);
+    return buf;
+}
+
+/* "KSK", "ZSK" or "CSK": a key-signing key that is no zone-signing key (SEP flag set), a zone-signing key, or both (-k on a key without the SEP flag, a revoked zone-signing key) */
+static const char *sm_role(const zs_key_t *k) {
+    bool ksk = key_is_ksk(k), zsk = !(k->flags & ZD_KEYFLAG_SEP);
+    return ksk ? (zsk ? "CSK" : "KSK") : "ZSK";
+}
+
+static int dk_find(const zs_ctx_t *c, const uint8_t *rd, size_t rl) {
+    for (size_t i = 0; i < c->n_dk_in; i++) {
+        size_t l;
+        const uint8_t *r = zd_rr_rdata(&c->dk_in[i], &l);
+        if (l == rl && memcmp(r, rd, rl) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static bool dk_add(zs_ctx_t *c, const uint8_t *rd, size_t rl, uint32_t ttl) {
+    if (dk_find(c, rd, rl) >= 0) return true;                   /* an RR that is there is added once */
+    if (c->n_dk_in == c->dk_cap) {
+        size_t nc = c->dk_cap ? c->dk_cap * 2 : 8;
+        zone_canon_rr_t *n = realloc(c->dk_in, nc * sizeof(*n));
+        if (!n) { emsg(c->err, c->errlen, "out of memory"); return false; }
+        c->dk_in = n;
+        c->dk_cap = nc;
+    }
+    if (!zd_make_rr(&c->dk_in[c->n_dk_in], c->apex, c->apex_len, 48, ttl, rd, rl)) { emsg(c->err, c->errlen, "out of memory"); return false; }
+    c->n_dk_in++;
+    if (!c->dnskey_ttl_set) { c->dnskey_ttl = ttl; c->dnskey_ttl_set = true; }          /* a new RRset has the TTL of the RR that made it (BIND, measured) */
+    return true;
+}
+
+static void dk_remove(zs_ctx_t *c, const uint8_t *rd, size_t rl) {
+    int i = dk_find(c, rd, rl);
+    if (i < 0) return;
+    free((void *)c->dk_in[i].wire);
+    memmove(&c->dk_in[i], &c->dk_in[i + 1], (c->n_dk_in - (size_t)i - 1) * sizeof(*c->dk_in));
+    c->n_dk_in--;
+}
+
+/* publish_key(): "Fetching" (and the delay of the activation to the DNSKEY TTL), then the DNSKEY RR joins the RRset */
+static bool sm_publish(zs_ctx_t *c, sm_t *s, uint32_t ttl) {
+    char zn[ZD_NAME_TEXT_MAX], an[24];
+    sm_zone_name(c, zn, sizeof(zn));
+    infof(c, "Fetching %s/%s/%u (%s) from key %s.", zn, sm_alg(s->k.alg, an, sizeof(an)), (unsigned)s->k.tag, sm_role(&s->k), s->src == SM_USER ? "file" : "repository");
+    if (s->prepublish && ttl > s->prepublish) {
+        infof(c, "Key %s/%s/%u: Delaying activation to match the DNSKEY TTL (%u).", zn, sm_alg(s->k.alg, an, sizeof(an)), (unsigned)s->k.tag, (unsigned)ttl);
+        s->k.meta.has_activate = true;
+        s->k.meta.activate = c->p->now + ttl;
+    }
+    return dk_add(c, s->k.dnskey, s->k.dnskey_len, ttl);
+}
+
+static void sm_remove(zs_ctx_t *c, const sm_t *s, const char *reason) {
+    char zn[ZD_NAME_TEXT_MAX], an[24];
+    sm_zone_name(c, zn, sizeof(zn));
+    infof(c, "Removing %s key %s/%u/%s from DNSKEY RRset.", reason, zn, (unsigned)s->k.tag, sm_alg(s->k.alg, an, sizeof(an)));
+    dk_remove(c, s->k.dnskey, s->k.dnskey_len);
+}
+
+/* the same key, as dst_key_pubcompare(..., match_revoked = true) and the flags without REVOKE say: algorithm, flags but the REVOKE bit, public key */
+static bool sm_same_key(const zs_key_t *a, const zs_key_t *b) {
+    if (a->dnskey_len != b->dnskey_len || a->alg != b->alg) return false;
+    if ((a->flags & ~(unsigned)ZD_KEYFLAG_REVOKE) != (b->flags & ~(unsigned)ZD_KEYFLAG_REVOKE)) return false;
+    return memcmp(a->dnskey + 4, b->dnskey + 4, a->dnskey_len - 4) == 0;
+}
+
+static void sm_set_flags(zs_key_t *k, uint16_t flags) {
+    k->flags = flags;
+    k->dnskey[0] = (uint8_t)(flags >> 8);
+    k->dnskey[1] = (uint8_t)flags;
+    k->tag = dns_dnssec_key_tag(k->dnskey, k->dnskey_len);              /* RFC 5011 section 2.1: the key tag of a revoked key is not the one it had */
+}
+
+/* The DS (digest 1, 2, 4) of a key as a CDS RDATA: key tag, algorithm, digest type, digest (RFC 4034 section 5.1, RFC 7344 section 3.1).  SHA-1 (RFC 9904: MUST NOT for a new DS) is made
+ * here for one purpose: to find a SHA-1 CDS that an older run made, and take it out. */
+static bool sm_cds_rdata(const zs_ctx_t *c, const zs_key_t *k, int dt, uint8_t *out, size_t *outlen) {
+    uint8_t dg[64];
+    size_t dl = 0;
+    if (dt == 1) {
+        EVP_MD_CTX *md = EVP_MD_CTX_new();
+        unsigned int n = 0;
+        bool ok = md && EVP_DigestInit_ex(md, EVP_sha1(), NULL) == 1 && EVP_DigestUpdate(md, c->apex, c->apex_len) == 1 && EVP_DigestUpdate(md, k->dnskey, k->dnskey_len) == 1 &&
+                  EVP_DigestFinal_ex(md, dg, &n) == 1;
+        EVP_MD_CTX_free(md);
+        if (!ok) return false;
+        dl = n;
+    } else if (dns_dnssec_ds_digest(c->apex, c->apex_len, k->dnskey, k->dnskey_len, dt, dg, sizeof(dg), &dl) != 0) {
+        return false;
+    }
+    out[0] = (uint8_t)(k->tag >> 8);
+    out[1] = (uint8_t)k->tag;
+    out[2] = k->alg;
+    out[3] = (uint8_t)dt;
+    memcpy(out + 4, dg, dl);
+    *outlen = 4 + dl;
+    return true;
+}
+
+typedef struct {
+    uint8_t rd[4 + 64];
+    size_t len;
+    bool dead;
+} sm_rd_t;
+
+typedef struct {
+    sm_rd_t *v;
+    size_t n, cap;
+} sm_set_t;
+
+static bool sm_set_has(const sm_set_t *s, const uint8_t *rd, size_t rl) {
+    for (size_t i = 0; i < s->n; i++)
+        if (!s->v[i].dead && s->v[i].len == rl && memcmp(s->v[i].rd, rd, rl) == 0) return true;
+    return false;
+}
+
+static bool sm_set_add(zs_ctx_t *c, sm_set_t *s, const uint8_t *rd, size_t rl) {
+    if (rl > sizeof(s->v[0].rd)) return true;
+    if (sm_set_has(s, rd, rl)) return true;
+    if (s->n == s->cap) {
+        size_t nc = s->cap ? s->cap * 2 : 8;
+        sm_rd_t *n = realloc(s->v, nc * sizeof(*n));
+        if (!n) { emsg(c->err, c->errlen, "out of memory"); return false; }
+        s->v = n;
+        s->cap = nc;
+    }
+    memcpy(s->v[s->n].rd, rd, rl);
+    s->v[s->n].len = rl;
+    s->v[s->n].dead = false;
+    s->n++;
+    return true;
+}
+
+static void sm_set_del(sm_set_t *s, const uint8_t *rd, size_t rl) {
+    for (size_t i = 0; i < s->n; i++)
+        if (!s->v[i].dead && s->v[i].len == rl && memcmp(s->v[i].rd, rd, rl) == 0) s->v[i].dead = true;
+}
+
+/* the RRs of the CDS or CDNSKEY RRset that came out of the sync update, as RRs of the zone */
+static bool sm_final_set(zs_ctx_t *c, const sm_set_t *s, uint16_t type, uint32_t ttl, zone_canon_rr_t **out, size_t *nout) {
+    size_t n = 0;
+    for (size_t i = 0; i < s->n; i++) if (!s->v[i].dead) n++;
+    *out = calloc(n ? n : 1, sizeof(**out));
+    if (!*out) { emsg(c->err, c->errlen, "out of memory"); return false; }
+    for (size_t i = 0; i < s->n; i++) {
+        if (s->v[i].dead) continue;
+        if (!zd_make_rr(&(*out)[*nout], c->apex, c->apex_len, type, ttl, s->v[i].rd, s->v[i].len)) { emsg(c->err, c->errlen, "out of memory"); return false; }
+        (*nout)++;
+    }
+    return true;
+}
+
+/* dns_dnssec_syncupdate(): CDS and CDNSKEY RRs for the keys whose SyncPublish time has come (and SyncDelete not), taken out for the keys whose SyncDelete time has come, and for the digests and the CDNSKEY
+ * that -G does not ask for.  The RRs of the input are what `exists` looks at (the diff is applied after the whole list was looked at). */
+static bool sm_sync(zs_ctx_t *c, const sm_t *L, size_t nl, uint32_t keyttl) {
+    const zs_params_t *p = c->p;
+    sm_set_t cds = { 0 }, cdk = { 0 };
+    bool ok = false;
+    sm_set_t ocds = { 0 }, ocdk = { 0 };
+    for (size_t i = 0; i < c->n_cds_in; i++) { size_t l; const uint8_t *r = zd_rr_rdata(&c->cds_in[i], &l); if (!sm_set_add(c, &ocds, r, l) || !sm_set_add(c, &cds, r, l)) goto out; }
+    for (size_t i = 0; i < c->n_cdk_in; i++) { size_t l; const uint8_t *r = zd_rr_rdata(&c->cdk_in[i], &l); if (!sm_set_add(c, &ocdk, r, l) || !sm_set_add(c, &cdk, r, l)) goto out; }
+    uint32_t cdsttl = c->n_cds_in ? c->cds_ttl : keyttl, cdkttl = c->n_cdk_in ? c->cdk_ttl : keyttl;
+    for (size_t i = 0; i < nl; i++) {
+        if (L[i].dead) continue;
+        const zs_key_t *k = &L[i].k;
+        bool sp = dns_dnssec_keymeta_syncpublish(&k->meta, p->now), sd = dns_dnssec_keymeta_syncdelete(&k->meta, p->now);
+        if (sp) {
+            for (int dt = 1; dt <= 4; dt++) {
+                if (!(p->sync_digests & (1u << dt))) continue;
+                uint8_t rd[4 + 64];
+                size_t rl;
+                if (!sm_cds_rdata(c, k, dt, rd, &rl)) continue;
+                if (!sm_set_has(&ocds, rd, rl) && !sm_set_add(c, &cds, rd, rl)) goto out;
+            }
+            if (p->sync_cdnskey && !sm_set_has(&ocdk, k->dnskey, k->dnskey_len) && !sm_set_add(c, &cdk, k->dnskey, k->dnskey_len)) goto out;
+        }
+        if (ocds.n)
+            for (int dt = 1; dt <= 4; dt++) {
+                if (!(sd || !(p->sync_digests & (1u << dt)))) continue;
+                uint8_t rd[4 + 64];
+                size_t rl;
+                if (!sm_cds_rdata(c, k, dt, rd, &rl)) continue;
+                if (sm_set_has(&ocds, rd, rl)) sm_set_del(&cds, rd, rl);
+            }
+        if (ocdk.n && sm_set_has(&ocdk, k->dnskey, k->dnskey_len) && (sd || !p->sync_cdnskey)) sm_set_del(&cdk, k->dnskey, k->dnskey_len);
+    }
+    c->fin_cds_ttl = cdsttl;
+    c->fin_cdk_ttl = cdkttl;
+    ok = sm_final_set(c, &cds, 59, cdsttl, &c->fin_cds, &c->n_fin_cds) && sm_final_set(c, &cdk, 60, cdkttl, &c->fin_cdk, &c->n_fin_cdk);
+out:
+    free(cds.v);
+    free(cdk.v);
+    free(ocds.v);
+    free(ocdk.v);
+    return ok;
+}
+
+/* The key list of smart signing, as BIND 9.20 dnssec-signzone main() and build_final_keylist() make it:
+ *   1. the keys of the DNSKEY RRset of the zone that have a private key (loadzonekeys(): the key files of the key directory), then the keys named (loadexplicitkeys(): forced to publish and to sign),
+ *   2. the key files of the key directory: a key that is not in the list is added to it (and to the DNSKEY RRset when its metadata say publish), a key that is in it takes the metadata of the file:
+ *      Delete takes it out of the DNSKEY RRset, a new Revoke time revokes it (the DNSKEY RR is replaced by one with the REVOKE flag), Publish / Activate decide what it does.
+ * The keys of the DNSKEY RRset that have no private key take no part in it: they are in the RRset and the DS set, and count for the key-signing keys of their algorithm. */
+static bool smart_keys(zs_ctx_t *c) {
+    const zs_params_t *p = c->p;
+    uint32_t keyttl = p->dnskey_ttl_set ? p->dnskey_ttl : c->soa_ttl;
+    if (p->maxttl_set && p->dnskey_ttl_set && keyttl > p->maxttl) { warnf(c, "Specified key TTL %u exceeds maxttl %u: using the maxttl", (unsigned)keyttl, (unsigned)p->maxttl); keyttl = p->maxttl; }
+    if (c->dnskey_ttl_set) {
+        if (p->dnskey_ttl_set && keyttl != c->dnskey_ttl) {
+            warnf(c, "User-specified TTL %u conflicts with existing DNSKEY RRset TTL.", (unsigned)keyttl);
+            warnf(c, "Imported keys will use the RRSet TTL %u instead.", (unsigned)c->dnskey_ttl);
+        }
+        keyttl = c->dnskey_ttl;
+    }
+    size_t cap = c->n_dk_in + p->nkeys + p->nrepo + 1, n = 0;
+    sm_t *L = calloc(cap, sizeof(*L));
+    c->kcopy = calloc(cap, sizeof(*c->kcopy));
+    if (!L || !c->kcopy) { free(L); emsg(c->err, c->errlen, "out of memory"); return false; }
+    bool ok = false;
+
+    if (p->keyload)
+        for (size_t i = 0; i < c->n_dk_in; i++) {
+            size_t rl;
+            const uint8_t *rd = zd_rr_rdata(&c->dk_in[i], &rl);
+            if (rl < 5 || rd[2] != 3 || !(((unsigned)rd[0] << 8 | rd[1]) & ZD_KEYFLAG_ZONE)) continue;
+            uint16_t tag = dns_dnssec_key_tag(rd, rl);
+            bool seen = false;
+            for (size_t j = 0; j < c->nown; j++) if (c->own[j].alg == rd[3] && c->own[j].tag == tag) seen = true;
+            if (seen) continue;
+            if (c->nown >= ZS_MAX_KEYS) { emsg(c->err, c->errlen, "more than %d keys in the DNSKEY RRset have a private key", ZS_MAX_KEYS); goto out; }
+            if (!p->keyload(p->keyload_ud, rd[3], tag, rd, rl, &c->own[c->nown])) continue;
+            zs_key_t *k = &c->own[c->nown++];
+            L[n].k = *k;
+            L[n].src = SM_ZONE;
+            if (k->meta.major == 1 && k->meta.minor <= 2) L[n].force_pub = L[n].force_sign = true;           /* a key file of before smart signing: always published and signing */
+            n++;
+        }
+    for (size_t i = 0; i < p->nkeys; i++) {
+        const zs_key_t *e = &p->keys[i];
+        size_t j;
+        for (j = 0; j < n; j++) if (L[j].k.tag == e->tag && L[j].k.alg == e->alg) break;
+        if (j == n) { L[n].src = SM_USER; n++; }
+        bool ksk = L[j].k.ksk_forced;
+        L[j].k = *e;
+        L[j].k.ksk_forced = ksk || e->ksk_forced;
+        L[j].force_pub = L[j].force_sign = true;
+    }
+
+    /* the key files of the key directory, with what their metadata say now */
+    sm_t *R = calloc(p->nrepo ? p->nrepo : 1, sizeof(*R));
+    if (!R) { emsg(c->err, c->errlen, "out of memory"); goto out; }
+    size_t nr = 0;
+    uint32_t shortest = 0;
+    for (size_t i = 0; i < p->nrepo; i++) {
+        if (p->repo[i].meta.major == 1 && p->repo[i].meta.minor <= 2) continue;       /* a key file of before smart signing is not looked for in the key directory (BIND findmatchingkeys()) */
+        sm_t *r = &R[nr++];
+        r->k = p->repo[i];
+        r->src = SM_REPO;
+        dns_dnssec_hints_t h;
+        dns_dnssec_keymeta_hints(&r->k.meta, p->now, &h);
+        r->hint_pub = h.publish; r->hint_sign = h.sign; r->hint_remove = h.remove; r->prepublish = h.prepublish;
+        if (h.revoke_flag && !(r->k.flags & ZD_KEYFLAG_REVOKE)) sm_set_flags(&r->k, (uint16_t)(r->k.flags | ZD_KEYFLAG_REVOKE));
+        if (r->k.ttl && (shortest == 0 || r->k.ttl < shortest)) shortest = r->k.ttl;
+    }
+
+    /* updatekeys() */
+    uint32_t ttl = keyttl;
+    bool found_ttl = false;
+    for (size_t i = 0; i < n; i++) {
+        if (L[i].src == SM_USER && (L[i].hint_pub || L[i].force_pub) && !sm_publish(c, &L[i], ttl)) goto out2;
+        if (L[i].src == SM_ZONE) { ttl = c->dnskey_ttl_set ? c->dnskey_ttl : ttl; found_ttl = true; }
+    }
+    if (!found_ttl && nr && shortest) ttl = shortest;
+    for (size_t i = 0; i < nr; i++) {
+        sm_t *k1 = &R[i];
+        size_t j;
+        for (j = 0; j < n; j++) if (!L[j].dead && sm_same_key(&k1->k, &L[j].k)) break;
+        if (j == n) {                                                  /* not in the list: it joins it, and the DNSKEY RRset when it is to be published */
+            L[n] = *k1;
+            sm_t *s = &L[n++];
+            if (s->hint_pub || s->force_pub) { if (!sm_publish(c, s, ttl)) goto out2; }
+            continue;
+        }
+        sm_t *k2 = &L[j];
+        bool key_revoked = ((k1->k.flags ^ k2->k.flags) & ZD_KEYFLAG_REVOKE) != 0;
+        k2->k.meta = k1->k.meta;                                      /* dst_key_copy_metadata() */
+        if (k1->hint_remove) {
+            sm_remove(c, k2, "expired");
+            k2->dead = true;
+        } else if (key_revoked && (k1->k.flags & ZD_KEYFLAG_REVOKE)) {
+            sm_remove(c, k2, "revoked");
+            k2->dead = true;
+            L[n] = *k1;
+            sm_t *s = &L[n++];
+            if (!sm_publish(c, s, ttl)) goto out2;
+            s->k.ksk_forced = true;                                    /* a revoked key is treated as a key-signing key, whatever it was */
+        } else {
+            k2->hint_sign = k1->hint_sign;
+            k2->hint_pub = k1->hint_pub;
+        }
+    }
+
+    /* the list the rest of the signer works with */
+    size_t m = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (L[i].dead) continue;
+        zs_key_t *k = &c->kcopy[m++];
+        *k = L[i].k;
+        k->active = L[i].force_sign || L[i].hint_sign;
+        k->published = L[i].force_pub || L[i].hint_pub;                  /* (BIND ispublishedkey() also says !hint_remove: a key with hint_remove has no hint_publish, and only a key of the repository has it) */
+        k->inactive = !dns_dnssec_keymeta_active(&k->meta, p->now);
+    }
+    c->keys = c->kcopy;
+    c->nkeys = m;
+    {
+        size_t w = 0;
+        for (size_t i = 0; i < n; i++) if (!L[i].dead) { if (w != i) L[w] = L[i]; w++; }
+        ok = sm_sync(c, L, w, keyttl);
+    }
+out2:
+    free(R);
+out:
+    free(L);
+    return ok;
+}
+
 static bool setup_keys(zs_ctx_t *c) {
     const zs_params_t *p = c->p;
     if (p->nkeys > ZS_MAX_KEYS) { emsg(c->err, c->errlen, "no keys, or more than %d", ZS_MAX_KEYS); return false; }
     c->keys = p->keys;
     c->nkeys = p->nkeys;
-    if (p->nkeys == 0 && p->keyload) {
+    if (p->smart) {
+        if (!find_apex_soa(c)) { emsg(c->err, c->errlen, "the SOA record is not complete"); return false; }
+        if (!smart_keys(c)) return false;
+    } else if (p->nkeys == 0 && p->keyload) {
         /* no keys named: the keys of the DNSKEY RRset of the zone that have a private key (loadzonekeys()) */
         for (size_t i = 0; i < c->n_dk_in && c->nown < ZS_MAX_KEYS; i++) {
             size_t rl;
@@ -903,15 +1288,20 @@ static bool setup_keys(zs_ctx_t *c) {
         if (!p->no_check) { emsg(c->err, c->errlen, "No signing keys specified or found."); return false; }
         warnf(c, "No keys specified or found");
     }
+    c->sign_norm = calloc(c->nkeys + 1, sizeof(*c->sign_norm));
+    c->sign_dk = calloc(c->nkeys + 1, sizeof(*c->sign_dk));
+    c->sign_cds = calloc(c->nkeys + 1, sizeof(*c->sign_cds));
+    if (!c->sign_norm || !c->sign_dk || !c->sign_cds) { emsg(c->err, c->errlen, "out of memory"); return false; }
     bool nonksk_in_zone = false;
     for (size_t i = 0; i < c->nkeys; i++) {
         const zs_key_t *k = &c->keys[i];
-        for (size_t j = i + 1; j < c->nkeys; j++)
+        for (size_t j = i + 1; j < c->nkeys && !p->smart; j++)
             if (c->keys[j].alg == k->alg && c->keys[j].tag == k->tag) {
                 emsg(c->err, c->errlen, "two keys have the algorithm %u and the key tag %u", k->alg, k->tag);
                 return false;
             }
-        if (!k->published) continue;
+        if (p->smart && !(k->flags & ZD_KEYFLAG_REVOKE) && key_is_ksk(k)) c->ksk_of_alg[k->alg] = true;         /* BIND have_ksk: every key of the list, published or not */
+        if (!k->published && !(p->smart && k->active)) continue;
         if (!dns_dnssec_alg_can_sign(k->alg)) { emsg(c->err, c->errlen, "algorithm %u cannot be used for signing", k->alg); return false; }
         if (p->add_keys && !(k->flags & ZD_KEYFLAG_SEP)) nonksk_in_zone = true;
         if (k->published && !(k->flags & ZD_KEYFLAG_REVOKE) && key_is_ksk(k)) c->ksk_of_alg[k->alg] = true;
@@ -971,6 +1361,8 @@ static size_t name_types(const zs_ctx_t *c, const zd_name_t *nm, bool nsec3, uin
         types[n++] = 48;                                               /* DNSKEY */
         if (c->p->nsec3) types[n++] = 51;                              /* NSEC3PARAM */
         if (c->p->zonemd) types[n++] = 63;                             /* ZONEMD */
+        if (c->n_fin_cds) types[n++] = 59;                             /* smart signing: the CDS and CDNSKEY RRs the engine makes */
+        if (c->n_fin_cdk) types[n++] = 60;
     }
     if (!nsec3) {                                                      /* an NSEC is signed, so the name has an RRSIG; NSEC3 is at another owner */
         types[n++] = 47;
@@ -1055,6 +1447,14 @@ static void ctx_free(zs_ctx_t *c) {
     free(c->patched);
     free(c->ds_recs);
     zone_canon_free(c->dk_in, c->n_dk_in);
+    zone_canon_free(c->cds_in, c->n_cds_in);
+    zone_canon_free(c->cdk_in, c->n_cdk_in);
+    zone_canon_free(c->fin_cds, c->n_fin_cds);
+    zone_canon_free(c->fin_cdk, c->n_fin_cdk);
+    free(c->kcopy);
+    free(c->sign_norm);
+    free(c->sign_dk);
+    free(c->sign_cds);
     free(c->kn);
     for (size_t i = 0; i < c->nkn_pub; i++) EVP_PKEY_free(c->kn_pub[i]);
     free(c->kn_pub);
@@ -1113,11 +1513,11 @@ static bool build_kn(zs_ctx_t *c) {
         c->kn_pub[c->nkn_pub++] = pub;
         zs_kn_t *n = &c->kn[c->nkn++];
         n->alg = rd[3]; n->tag = dns_dnssec_key_tag(rd, rl); n->flags = (uint16_t)((unsigned)rd[0] << 8 | rd[1]); n->pub = pub;
-        n->published = true; n->pubonly = true; n->zone_key = (n->flags & ZD_KEYFLAG_ZONE) != 0;
+        n->published = !c->p->smart; n->pubonly = true; n->zone_key = (n->flags & ZD_KEYFLAG_ZONE) != 0;
         /* a key that BIND has from the DNSKEY RRset alone has no timing metadata and is not active (dns_dnssec_keyactive(): -Q drops its signatures); with no key named, its key file was
          * read (loadzonekeys()): the metadata are those of the file */
         n->active_now = false;
-        if (c->keys == c->own && c->p->keyfind) {
+        if ((c->keys == c->own || c->p->smart) && c->p->keyfind) {
             uint8_t kr[DNSSEC_DNSKEY_RDATA_MAX];
             size_t krl = sizeof(kr);
             bool priv = false, act = false;
@@ -1250,6 +1650,20 @@ int zs_sign_zone(const zone_arena_t *arena, const char *domain, const zs_params_
             ndk++;
         }
     qsort(c->gen + dk_first, ndk, sizeof(*c->gen), rr_cmp_sorted);
+    size_t cds_first = c->ngen, cdk_first = 0;
+    for (size_t i = 0; i < c->n_fin_cds; i++) {
+        size_t rl;
+        const uint8_t *rd = zd_rr_rdata(&c->fin_cds[i], &rl);
+        if (!gen_add(c, c->apex, c->apex_len, 59, c->fin_cds_ttl, rd, rl, NULL)) { free(bm); emsg(err, errlen, "out of memory"); goto out; }
+    }
+    qsort(c->gen + cds_first, c->n_fin_cds, sizeof(*c->gen), rr_cmp_sorted);
+    cdk_first = c->ngen;
+    for (size_t i = 0; i < c->n_fin_cdk; i++) {
+        size_t rl;
+        const uint8_t *rd = zd_rr_rdata(&c->fin_cdk[i], &rl);
+        if (!gen_add(c, c->apex, c->apex_len, 60, c->fin_cdk_ttl, rd, rl, NULL)) { free(bm); emsg(err, errlen, "out of memory"); goto out; }
+    }
+    qsort(c->gen + cdk_first, c->n_fin_cdk, sizeof(*c->gen), rr_cmp_sorted);
     size_t n3p_idx = 0, nsec_first = 0, n3_first = 0;
     if (p->nsec3) {
         uint8_t rd[5 + 255];
@@ -1323,6 +1737,16 @@ int zs_sign_zone(const zone_arena_t *arena, const char *domain, const zs_params_
                 zs_job_t *j = add_gen_job(c, (uint32_t)ni, &c->gen[dk_first], (uint32_t)ndk, 48, dk_ttl, apex_labels);
                 if (!j) { emsg(err, errlen, "out of memory"); goto out; }
                 j->flags |= JF_DNSKEY;
+                if (c->n_fin_cds) {
+                    zs_job_t *jc = add_gen_job(c, (uint32_t)ni, &c->gen[cds_first], (uint32_t)c->n_fin_cds, 59, c->fin_cds_ttl, apex_labels);
+                    if (!jc) { emsg(err, errlen, "out of memory"); goto out; }
+                    jc->flags |= JF_DNSKEY;
+                }
+                if (c->n_fin_cdk) {
+                    zs_job_t *jc = add_gen_job(c, (uint32_t)ni, &c->gen[cdk_first], (uint32_t)c->n_fin_cdk, 60, c->fin_cdk_ttl, apex_labels);
+                    if (!jc) { emsg(err, errlen, "out of memory"); goto out; }
+                    jc->flags |= JF_DNSKEY;
+                }
                 if (p->nsec3 && !add_gen_job(c, (uint32_t)ni, &c->gen[n3p_idx], 1, 51, 0, apex_labels)) { emsg(err, errlen, "out of memory"); goto out; }
             }
             if (!p->nsec3) {

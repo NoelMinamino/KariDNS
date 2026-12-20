@@ -540,9 +540,12 @@ void zd_fmt_rrsig(zd_str_t *s, const char *owner, uint32_t ttl, const zd_rrsig_t
 
 void zd_fmt_rr(zd_str_t *s, const char *owner, uint32_t ttl, uint16_t type, const uint8_t *rd, size_t len, const char *next_text) {
     zd_str_printf(s, "%s %u IN %s ", owner, ttl, dns_type_to_string(type));
-    if (type == 48 && len >= 4) {
+    if ((type == 48 || type == 60) && len >= 4) {
         zd_str_printf(s, "%u %u %u ", rd16(rd), rd[2], rd[3]);
         str_b64(s, rd + 4, len - 4);
+    } else if ((type == 43 || type == 59) && len >= 4) {
+        zd_str_printf(s, "%u %u %u ", rd16(rd), rd[2], rd[3]);
+        str_hex(s, rd + 4, len - 4);
     } else if (type == 47 && next_text) {
         size_t nl = zone_canon_wire_name_len(rd, len);
         uint16_t types[ZD_BITMAP_MAX];

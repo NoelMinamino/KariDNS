@@ -1017,6 +1017,14 @@ void dns_dnssec_keymeta_hints(const dns_dnssec_keymeta_t *m, uint32_t now, dns_d
     if (h->remove) { h->publish = false; h->sign = false; }
 }
 
+void dns_dnssec_keymeta_merge(dns_dnssec_keymeta_t *dst, const dns_dnssec_keymeta_t *src) {
+    if (dst->major == 0 && src->major != 0) { dst->major = src->major; dst->minor = src->minor; }
+#define MERGE(has, val) if (!dst->has && src->has) { dst->has = true; dst->val = src->val; }
+    MERGE(has_created, created) MERGE(has_publish, publish) MERGE(has_activate, activate) MERGE(has_revoke, revoke) MERGE(has_inactive, inactive) MERGE(has_delete, del)
+    MERGE(has_syncpublish, syncpublish) MERGE(has_syncdelete, syncdelete)
+#undef MERGE
+}
+
 bool dns_dnssec_keymeta_active(const dns_dnssec_keymeta_t *m, uint32_t now) {
     if (m->major == 1 && m->minor <= 2) return true;                                                     /* before smart signing every key is active */
     bool published = m->has_publish && m->publish <= now;

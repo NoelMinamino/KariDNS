@@ -696,7 +696,7 @@ static void test_rfc8032(void) {
 static bool test_time(const char *s, uint32_t *out) {
     static const struct { const char *s; uint32_t t; } kat[] = {
         { "20000101000000", 946684800u }, { "20260102000000", 1767312000u }, { "20260501000000", 1777593600u }, { "20261201000000", 1796083200u }, { "20270101000000", 1798761600u },
-        { "20260901000000", 1788220800u }, { "20260921000000", 1789948800u },
+        { "20260901000000", 1788220800u }, { "20260921000000", 1789948800u }, { "20260101000000", 1767225600u }, { "20260103000000", 1767398400u }, { "20260104000000", 1767484800u }, { "20260201000000", 1769904000u }, { "20260203000000", 1770076800u },
     };
     for (size_t i = 0; i < sizeof(kat) / sizeof(kat[0]); i++) if (strcmp(s, kat[i].s) == 0) { *out = kat[i].t; return true; }
     return false;
@@ -796,6 +796,35 @@ static void test_keymeta(void) {
     CHECK(!m.has_publish && !m.has_revoke && !m.has_activate && m.has_inactive);
 }
 
+/* a key file pair: the .private file says what it says, the .key file (its comments) what the private file does not (BIND dst_key_fromnamedfile() reads both) */
+static void test_keymeta_merge(void) {
+    printf("[TEST] timing metadata of a .private file and a .key file are merged...\n");
+    const char *priv = "Private-key-format: v1.3\nAlgorithm: 13\nCreated: 20260101000000\nPublish: 20260102000000\n";
+    const char *pubk = "; This is a key-signing key, keyid 1, for example.test.\n; Created: 20250101000000\n; Publish: 20250102000000\n; Activate: 20260103000000\n; SyncPublish: 20260104000000\n";
+    dns_dnssec_keymeta_t a, b;
+    dns_dnssec_keymeta_parse(priv, strlen(priv), &a);
+    dns_dnssec_keymeta_parse(pubk, strlen(pubk), &b);
+    CHECK(b.major == 0 && !b.has_delete);
+    dns_dnssec_keymeta_merge(&a, &b);
+    uint32_t want;
+    CHECK(a.major == 1 && a.minor == 3);
+    CHECK(test_time("20260101000000", &want) && a.has_created && a.created == want);                      /* the private file wins ... */
+    CHECK(test_time("20260102000000", &want) && a.has_publish && a.publish == want);
+    CHECK(test_time("20260103000000", &want) && a.has_activate && a.activate == want);                    /* ... the .key file fills what it lacks */
+    CHECK(test_time("20260104000000", &want) && a.has_syncpublish && a.syncpublish == want);
+    CHECK(!a.has_delete && !a.has_revoke && !a.has_inactive && !a.has_syncdelete);
+    dns_dnssec_keymeta_t c;
+    memset(&c, 0, sizeof(c));
+    dns_dnssec_keymeta_merge(&c, &a);                                                                      /* nothing there: everything comes over, the format too */
+    CHECK(c.major == 1 && c.minor == 3 && c.has_created && c.has_publish && c.has_activate && c.has_syncpublish);
+    dns_dnssec_keymeta_t d;
+    const char *all = "Private-key-format: v1.3\nRevoke: 20260201000000\nInactive: 20260202000000\nDelete: 20260203000000\nSyncDelete: 20260204000000\n";
+    dns_dnssec_keymeta_parse(all, strlen(all), &d);
+    dns_dnssec_keymeta_merge(&c, &d);
+    CHECK(c.has_revoke && c.has_inactive && c.has_delete && c.has_syncdelete && c.has_publish);
+    CHECK(test_time("20260203000000", &want) && c.del == want && test_time("20260201000000", &want) && c.revoke == want);
+}
+
 int main(void) {
     printf("=== dns_dnssec_key tests ===\n");
     g_mldsa = EVP_PKEY_CTX_new_from_name(NULL, "ML-DSA-44", NULL) != NULL;
@@ -809,6 +838,7 @@ int main(void) {
     test_primitives_negative();
     test_nsec3();
     test_keymeta();
+    test_keymeta_merge();
     printf("=== PASSED ===\n");
     return 0;
 }

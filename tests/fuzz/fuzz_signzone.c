@@ -1,7 +1,8 @@
 /*
  * fuzz_signzone.c - libFuzzer harness for the zone signing engine (src/zone/dns_zone_sign.c) and the verifier (dns_zone_dnssec_verify.c).
  *
- * The first octet chooses the run (NSEC or NSEC3, opt-out, ZONEMD, two threads, serial mode, split keys), the rest is zone text for example.com. signed
+ * The first octet chooses the run (NSEC or NSEC3, opt-out, ZONEMD, two threads, serial mode, split keys), the second one smart signing (-S: the keys come from a key
+ * repository with timing metadata, a key may be deleted, CDS and CDNSKEY RRs are made or taken away), the rest is zone text for example.com. signed
  * with fixed keys (the ECDSA P-256 and Ed25519 keys of the RFC 6605 / 8080 examples: no key generation in the loop).  Properties: no crash, no leak,
  * no out-of-bounds access, and the one that matters: when the engine signs a zone, the zone it wrote verifies (the verifier reads the text again:
  * a different path), and signing that signed zone again keeps every signature.  abort() on a zone that was signed and does not verify.
@@ -75,11 +76,11 @@ static bool load(const char *text, size_t len, zone_arena_t *a) {
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
-    if (size < 2 || size > (1u << 16)) return 0;
+    if (size < 3 || size > (1u << 16)) return 0;
     if (!g_ready) setup();
-    const uint8_t o = data[0];
+    const uint8_t o = data[0], o2 = data[1];
     zone_arena_t arena;
-    if (!load((const char *)data + 1, size - 1, &arena)) return 0;
+    if (!load((const char *)data + 2, size - 2, &arena)) return 0;
     zs_params_t p;
     memset(&p, 0, sizeof(p));
     p.keys = g_zk;
@@ -94,9 +95,34 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     p.optout = (o & 0x02) != 0;
     p.zonemd = (o & 0x04) ? 1 + (int)((o >> 6) & 1) : 0;
     p.serial_mode = (zs_serial_mode_t)((o >> 4) & 1 ? ZS_SERIAL_INCREMENT : ZS_SERIAL_KEEP);
+    zs_key_t rp[2];
+    if (o2 & 1) {                                           /* smart signing: both keys are published and active, key 1 may be deleted, key 0 may ask for CDS / CDNSKEY */
+        for (int i = 0; i < 2; i++) {
+            rp[i] = g_zk[i];
+            memset(&rp[i].meta, 0, sizeof(rp[i].meta));
+            rp[i].meta.major = 1;
+            rp[i].meta.minor = 3;
+            rp[i].meta.has_publish = rp[i].meta.has_activate = true;
+            rp[i].meta.publish = rp[i].meta.activate = NOW - 100;
+            rp[i].ttl = (o2 & 0x80) ? 300u * (unsigned)(i + 1) : 0;
+        }
+        if (o2 & 2) { rp[1].meta.has_delete = true; rp[1].meta.del = NOW - 1; }
+        if (o2 & 4) { rp[0].meta.has_syncpublish = true; rp[0].meta.syncpublish = NOW - 1; }
+        if (o2 & 8) { rp[0].meta.has_syncdelete = true; rp[0].meta.syncdelete = NOW + 100; }
+        p.keys = NULL;
+        p.nkeys = 0;
+        p.add_keys = false;
+        p.smart = true;
+        p.repo = rp;
+        p.nrepo = (o2 & 0x10) ? 2 : 1;
+        p.sync_cdnskey = (o2 & 0x20) != 0;
+        p.sync_digests = (o2 & 0x40) ? (1u << 2) | (1u << 4) : 1u << 2;
+        p.dnskey_ttl_set = (o2 & 0x02) != 0;
+        p.dnskey_ttl = 7200;
+    }
     if (p.nsec3 && (o & 0x80)) { p.iterations = (uint16_t)(o & 3); p.salt_len = 2; p.salt[0] = 0xAB; p.salt[1] = 0xCD; }
     buf_t out = { 0 };
-    zs_sink_t sk = { s_rrset, s_line, NULL, &out, NULL };
+    zs_sink_t sk = { s_rrset, s_line, NULL, &out, NULL, NULL };
     zs_stats_t st;
     char err[256];
     int rc = zs_sign_zone(&arena, "example.com.", &p, &sk, &st, err, sizeof(err));

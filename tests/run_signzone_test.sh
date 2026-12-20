@@ -373,6 +373,60 @@ grep -q ' IN NSEC3PARAM 1 0 1 AABB' och4.zone && pass "chain: the NSEC3 paramete
 run ch5 "$SZ" sign -3 CCDD --now $NOW -o example.com -f och5.zone och3.zone kd/$ksk kd/$zsk; expect "chain: another salt is refused" 1 ch5 'An NSEC3 chain exists with a different salt. Use -u to update it.'
 run ch6 "$SZ" sign -u --now $NOW -o example.com -f och6.zone och3.zone kd/$ksk kd/$zsk; expect "chain: -u alone makes it an NSEC zone again" 0 ch6 'Zone fully signed'
 
+echo "[TEST] smart signing: -S, -G, the key repository (BIND dnssec-signzone -S)"
+mkdir sm
+t14() { perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime($ARGV[0] + $ARGV[1]))' $NOW "$1"; }
+# mkkey DIR OPTION METADATA...: a key pair with the timing metadata of key format 1.3 ("Publish:-100": seconds from NOW); the stem is on stdout
+mkkey() {
+    dir=$1; kopt=$2; shift 2
+    stem=$("$SZ" keygen $kopt --dir $dir example.com 2>/dev/null) || return 1
+    meta=""
+    for m in "$@"; do meta="$meta${m%%:*}: $(t14 "${m#*:}")
+"; done
+    META="$meta" perl -0pi -e 's/Private-key-format: v1\.2\n/Private-key-format: v1.3\nCreated: 20200101000000\n/; $_ .= $ENV{META}' $dir/$stem.private
+    echo $stem
+}
+tagof() { echo "$1" | sed 's/.*+0*//'; }
+sk=$(mkkey sm --ksk Publish:-100 Activate:-100 SyncPublish:-100) || fail "smart: no key"
+sz=$(mkkey sm "" Publish:-100 Activate:-100) || fail "smart: no key"
+sz2=$(mkkey sm "" Publish:-100 Activate:-100) || fail "smart: no key"
+sf=$(mkkey sm "" Publish:86400 Activate:172800) || fail "smart: no key"
+skt=$(tagof $sk); szt=$(tagof $sz); sft=$(tagof $sf)
+run sm1 "$SZ" sign -S -K sm --now $NOW -o example.com -f osm1.zone nodk.zone
+expect "sign -S: the keys of the key repository that are to be published join the zone" 0 sm1 "Fetching example.com/ECDSAP256SHA256/$skt \(KSK\) from key repository\." "Fetching example.com/ECDSAP256SHA256/$szt \(ZSK\) from key repository\." 'Zone fully signed'
+grep -q "/$sft " sm1 && fail "sign -S: a key that is to be published tomorrow was fetched" || pass "sign -S: the key of the future is not published"
+[ "$(grep -c ' IN DNSKEY ' osm1.zone)" = 3 ] && [ "$(grep -c ' IN CDS ' osm1.zone)" = 1 ] && [ "$(grep -c ' IN CDNSKEY ' osm1.zone)" = 1 ] && pass "sign -S: three DNSKEYs, one CDS (SHA-256) and one CDNSKEY (the key with a SyncPublish time)" || fail "sign -S: the records: $(grep -c ' IN DNSKEY ' osm1.zone) DNSKEY, $(grep -c ' IN CDS ' osm1.zone) CDS, $(grep -c ' IN CDNSKEY ' osm1.zone) CDNSKEY"
+grep -q " IN CDS $skt 13 2 " osm1.zone && pass "sign -S: the CDS is the DS of the key, digest type 2" || fail "sign -S: CDS"
+run sm2 "$SZ" sign -S -K sm --now $NOW -q -G cdnskey -o example.com -f osm2.zone nodk.zone
+[ "$(cat sm2.rc)" = 0 ] && [ "$(grep -c ' IN CDS ' osm2.zone)" = 0 ] && [ "$(grep -c ' IN CDNSKEY ' osm2.zone)" = 1 ] && pass "sign -S -G cdnskey: no CDS" || fail "sign -S -G cdnskey"
+run sm3 "$SZ" sign -S -K sm --now $NOW -q -G '' -o example.com -f osm3.zone nodk.zone
+[ "$(cat sm3.rc)" = 0 ] && [ "$(grep -c ' IN CDS \| IN CDNSKEY ' osm3.zone)" = 0 ] && pass "sign -S -G '': neither" || fail "sign -S -G ''"
+run sm4 "$SZ" sign -S -K sm --now $NOW -q -G cds:sha-256,cds:SHA384 -o example.com -f osm4.zone nodk.zone
+[ "$(cat sm4.rc)" = 0 ] && [ "$(grep -c ' IN CDS ' osm4.zone)" = 2 ] && [ "$(grep -c ' IN CDNSKEY ' osm4.zone)" = 0 ] && pass "sign -S -G cds:sha-256,cds:SHA384: two CDS, no CDNSKEY" || fail "sign -S -G cds:sha-256,cds:SHA384"
+run sm5 "$SZ" sign -S -K sm --now $NOW -G cds:sha-1 -o example.com -f osm5.zone nodk.zone; expect "sign -S -G cds:sha-1 is refused (RFC 8624 section 3.3, RFC 9904)" 1 sm5 'SHA-1 must not be used'
+run sm6 "$SZ" sign -S -K sm --now $NOW -G cds:foo -o example.com -f osm6.zone nodk.zone;   expect "sign -S -G cds:foo" 1 sm6 "bad digest 'cds:foo'"
+run sm7 "$SZ" sign -S -K sm --now $NOW -G cds:gost -o example.com -f osm7.zone nodk.zone;  expect "sign -S -G cds:gost" 1 sm7 "unsupported digest 'cds:gost'"
+run sm8 "$SZ" sign -S -K sm --now $NOW -G cds -o example.com -f osm8.zone nodk.zone;       expect "sign -S -G cds" 1 sm8 "digest must specify cds:algorithm \('cds'\)"
+run sm9 "$SZ" sign -S -K sm --now $NOW -G cdnskey,,cds:sha-256 -o example.com -f osm9.zone nodk.zone; expect "sign -S -G with an empty word" 1 sm9 "digest must specify cds:algorithm \(''\)"
+run sm10 "$SZ" sign -G cds:foo --now $NOW -o example.com -f osm10.zone in.zone kd/$ksk kd/$zsk; expect "-G without -S is not looked at" 0 sm10 'Zone fully signed'
+# the zone again: a key whose Delete time has come leaves the DNSKEY RRset and signs nothing; a SyncDelete time takes the CDS and the CDNSKEY away
+META="Delete: $(t14 -1)
+" perl -0pi -e '$_ .= $ENV{META}' sm/$sz.private
+run sm11 "$SZ" sign -S -K sm --now $NOW -o example.com -f osm11.zone osm1.zone
+expect "sign -S: a key whose Delete time has come is removed from the DNSKEY RRset" 0 sm11 "Removing expired key example.com/$szt/ECDSAP256SHA256 from DNSKEY RRset\." 'Zone fully signed'
+[ "$(grep -c ' IN DNSKEY ' osm11.zone)" = 2 ] && [ "$(grep -c ' IN DNSKEY 256 3 ' osm11.zone)" = 1 ] && pass "sign -S: the deleted key is not in the DNSKEY RRset (its valid signatures stay, as BIND keeps them)" || fail "sign -S: the deleted key"
+META="SyncDelete: $(t14 -1)
+" perl -0pi -e '$_ .= $ENV{META}' sm/$sk.private
+run sm12 "$SZ" sign -S -K sm --now $NOW -o example.com -f osm12.zone osm11.zone
+[ "$(cat sm12.rc)" = 0 ] && [ "$(grep -c ' IN CDS \| IN CDNSKEY ' osm12.zone)" = 0 ] && pass "sign -S: a SyncDelete time that has come takes the CDS and the CDNSKEY away" || fail "sign -S: SyncDelete"
+mkdir smempty
+run sm13 "$SZ" sign -S -K smempty --now $NOW -o example.com -f osm13.zone nodk.zone; expect "sign -S: no key in the repository and none named" 1 sm13 'No signing keys specified or found\.'
+run sm14 "$SZ" sign -S -K /nonexistent --now $NOW -o example.com -f osm14.zone nodk.zone; expect "sign -S: the key directory does not exist" 1 sm14 'No such file'
+# a key named: it is published ("from key file"), -T gives the TTL of the DNSKEY RRset it makes
+run sm15 "$SZ" sign -S -K smempty -T 7200 --now $NOW -o example.com -f osm15.zone nodk.zone $PWD/kd/$ksk $PWD/kd/$zsk
+expect "sign -S: the keys named are published" 0 sm15 'Fetching example.com/ECDSAP256SHA256/[0-9]+ \(KSK\) from key file\.' 'Fetching example.com/ECDSAP256SHA256/[0-9]+ \(ZSK\) from key file\.'
+[ "$(grep -c '^example.com\. 7200 IN DNSKEY ' osm15.zone)" = 2 ] && pass "sign -S -T 7200: the DNSKEY RRset made of the keys named has that TTL" || fail "sign -S -T"
+
 echo "[TEST] every algorithm"
 # a zone that has the DNSKEY of the key (the DNSKEY RRset is the input's)
 zone_with_key() { grep -v ' IN DNSKEY ' in.zone > "$2"; grep -v '^;' "kd/$1.key" | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/' >> "$2"; }
