@@ -2846,6 +2846,40 @@ static void test_smart(void) {
         free(sc.out.p);
         free(first);
     }
+    {   /* a SHA-1 CDS of the input (an older run, BIND -G cds:sha-1) is taken out when -G does not ask for SHA-1 (RFC 8624 section 3.3); a SHA-256 one stays */
+        reset_keys();
+        size_t sk = add_gen(13, 257, true, true), sz = add_gen(13, 256, true, true);
+        km(sk, -10, -10, UNSET, UNSET, UNSET, -1, UNSET);
+        km(sz, -10, -10, UNSET, UNSET, UNSET, UNSET, UNSET);
+        zs_key_t rq[2];
+        memcpy(&rq[0], &g_zk[sk], sizeof(rq[0])); memcpy(&rq[1], &g_zk[sz], sizeof(rq[0]));
+        zs_params_t q;
+        smart_params(&q, rq, 2);
+        uint8_t ow[256], dg[20];
+        unsigned dl = 0;
+        size_t ol = wire_name("example.com.", ow);
+        EVP_MD_CTX *md = EVP_MD_CTX_new();
+        CHECK(md && EVP_DigestInit_ex(md, EVP_sha1(), NULL) == 1 && EVP_DigestUpdate(md, ow, ol) == 1 && EVP_DigestUpdate(md, g_zk[sk].dnskey, g_zk[sk].dnskey_len) == 1 && EVP_DigestFinal_ex(md, dg, &dl) == 1 && dl == 20);
+        EVP_MD_CTX_free(md);
+        char hex[48], line[200];
+        for (unsigned h = 0; h < 20; h++) snprintf(hex + 2 * h, 3, "%02X", dg[h]);
+        snprintf(line, sizeof(line), "@ 3600 IN CDS %u 13 1 %s\n", g_zk[sk].tag, hex);
+        tbuf_t in = { 0 };
+        tb_add(&in, ZSMALL, strlen(ZSMALL));
+        tb_add(&in, line, strlen(line));
+        sc = (sinkc_t){ 0 };
+        CHECK(do_sign(in.p, "example.com.", &q, &sc, &st, err, sizeof(err)) == 0);
+        snprintf(line, sizeof(line), " IN CDS %u 13 1 ", g_zk[sk].tag);
+        char l2[64];
+        snprintf(l2, sizeof(l2), " IN CDS %u 13 2 ", g_zk[sk].tag);
+        CHECK(!has(sc.out.p, line) && has(sc.out.p, l2));
+        free(sc.out.p);
+        q.sync_digests = (1u << 1) | (1u << 2);                          /* the engine does not refuse SHA-1 (the command line does): it stays */
+        sc = (sinkc_t){ 0 };
+        CHECK(do_sign(in.p, "example.com.", &q, &sc, &st, err, sizeof(err)) == 0 && has(sc.out.p, line) && has(sc.out.p, l2));
+        free(sc.out.p);
+        free(in.p);
+    }
     free(signed1);
     reset_keys();
 }
