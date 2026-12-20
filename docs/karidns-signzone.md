@@ -216,6 +216,8 @@ Where the RFCs leave room, `karidns-signzone` does what BIND 9.20 does. These we
 | NSEC3 and a DNSKEY of RSAMD5, DSA or RSASHA1 | `fatal: NSEC3 generation requested with NSEC-only DNSKEY` (RFC 5155 section 2), before the check of the iterations |
 | A revoked KSK that does not sign the DNSKEY RRset | `revoked KSK is not self signed:` and `<zone> DNSKEY <flags> <protocol> <algorithm> <base64>`: the zone without its final dot, a space after every 56 characters of base64; a text of more than 1024 characters is `dns_rdata_totext: ran out of space` |
 | The comments of the DNSKEY records (`-O text`) | BIND's names of the algorithms (`NSEC3RSASHA1`, `ECCGOST`, the number for one it has no name for, 18 included), for algorithm 253 the name at the start of the key (without its final dot) and for 254 the OID at the start of the key (OpenSSL's name of it, else its numbers; RFC 4034 appendix A.1.1), and its key id (the sum of RFC 4034 appendix B, also for algorithm 1) |
+| Keys named that cannot be read | `fatal: cannot load dnskey K...: file not found` (and BIND's other `loadexplicitkeys()` errors) after the zone is read: a zone that does not load is said first (`fatal: failed loading zone from 'FILE': FILE:LINE: ...`), and with `-S` or without a key argument (`-k` keys only) the keys of the zone are read before it (their warnings, `failed to load the zone keys: ...`). The files are read before the sandbox; only the message waits |
+| `-k` keys only (no key argument) | the keys of the DNSKEY RRset that have a private key in the key directory sign as well (BIND reads them first: no key argument); a key named that is one of them takes its place |
 
 ## INTENDED DIFFERENCES FROM BIND
 

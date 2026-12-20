@@ -99,5 +99,38 @@ cmp -s big.b.t big.o.t && pass "-S -K (8 keys of 2 algorithms): the zone is BIND
 cmp -s big.o.t big.o2.t && pass "-S -K: another order of the files in the key directory, the same zone" || fail "-S -K: the zone depends on the order of the key directory"
 cmp -s dsb/dsset-$ZONE. dso/dsset-$ZONE. && pass "-S -K: the dsset- file is BIND's" || { fail "-S -K: the dsset- file differs from BIND"; diff dsb/dsset-$ZONE. dso/dsset-$ZONE. | head -4 | cut -c1-120; }
 cmp -s dso/dsset-$ZONE. dso2/dsset-$ZONE. && pass "-S -K: the dsset- file does not depend on the order of the key directory" || fail "-S -K: the dsset- file depends on the order of the key directory"
+# Where BIND main() reads the keys (loadzone(), then loadzonekeys() when no key is an argument or with -S, then loadexplicitkeys() of the
+# arguments and of -k): a key named that cannot be read is fatal after the zone is read and after the keys of the zone have been read, so a
+# zone that does not load or a DNSKEY BIND cannot read is what is said first, and with -S the warnings of the zone keys come before it.
+# Every line of the messages is compared (the names of the programs taken away).
+msgs() {        # NAME ZONE OPTIONS KEYS...
+    name=$1; z=$2; opts=$3; shift 3
+    dnssec-signzone -q -o $ZONE -N keep -f $name.b -s $INC -e $EXP -j 0 $opts $z "$@" >$name.blog 2>&1; brc=$?
+    "$SZ" sign -q -o $ZONE -N keep -f $name.o -s $INC -e $EXP --now $NOW $opts $z "$@" >$name.olog 2>&1; orc=$?
+    sed 's/^dnssec-signzone: //' $name.blog > $name.bm; sed 's/^karidns-signzone: //' $name.olog > $name.om
+    if [ $brc -eq $orc ] && cmp -s $name.bm $name.om; then pass "$name: exit $brc, the messages of BIND in its order ($(tail -1 $name.bm))"
+    else fail "$name: BIND exits $brc, we exit $orc"; diff $name.bm $name.om | head -6 | cut -c1-200; fi
+}
+{ zone $KSK $KSK2 $ZSK; printf '@ 3600 IN DNSKEY 256 3 15 AQID\n'; } > z.badkey    # an Ed25519 key of 3 octets: "public key is invalid"
+mkdir kd5; cp kd/$KSK.* kd/$KSK2.* kd5/; cp kd/$ZSK.key kd5/                           # the ZSK of the zone without its private key
+msgs o1_S_zonekey_then_missing z.badkey "-S -K kd" Kmissing
+msgs o2_missing_before_zonekeys z.badkey "-K kd" Kmissing
+msgs o3_k_only_zonekey_then_missing z.badkey "-K kd -k Kmissing"
+msgs o4_S_k_zonekey_then_missing z.badkey "-S -K kd -k Kmissing"
+msgs o5_S_warnings_then_missing z.plain "-S -K kd5" Kmissing $KSK
+msgs o6_missing_second z.plain "-K kd" $KSK Kmissing
+msgs o7_missing_ksk_second z.plain "-K kd -k $KSK -k Kmissing"
+{ zone $KSK $KSK2 $ZSK; printf 'bad IN A 192.0.2\n'; } > z.badzone
+for o in "-S -K kd" "-K kd"; do
+    t=o8_zone_then_missing_$(echo $o | tr -d ' -')
+    dnssec-signzone -q -o $ZONE -f $t.b $o z.badzone Kmissing >$t.blog 2>&1; brc=$?
+    "$SZ" sign -q -o $ZONE -f $t.o $o z.badzone Kmissing >$t.olog 2>&1; orc=$?
+    if [ $brc -eq $orc ] && grep -q "fatal: failed loading zone from 'z.badzone'" $t.blog && grep -q "fatal: failed loading zone from 'z.badzone': z.badzone:9: " $t.olog && ! grep -q Kmissing $t.olog
+    then pass "$t: the zone that does not load is said first, as BIND says it"; else fail "$t: BIND exits $brc ($(tail -1 $t.blog)), we exit $orc ($(tail -1 $t.olog))"; fi
+done
+# -k keys only (no key argument): BIND reads the keys of the DNSKEY RRset that have a private key first, and they sign with the key named
+same k1_ksk_only_zone_keys_sign z.plain "-K kd -k $KSK"
+same k2_ksk_only_named_is_zone_key z.plain "-K kd -k $KSK2"
+same k3_ksk_only_not_in_zone z.revoked "-K kd -k $KSK"
 [ $FAILED -eq 0 ] && echo "[+] PASS: karidns-signzone keys: revoked keys and the order of the keys are BIND's" || echo "[-] FAIL: karidns-signzone keys differ from BIND"
 exit $FAILED

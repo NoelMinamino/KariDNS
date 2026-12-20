@@ -576,6 +576,20 @@ for one it has no name for, 18 included), for algorithm 253 the name at the
 start of the key (without its final dot) and for 254 the OID at the start of the
 key (OpenSSL's name of it, else its numbers; RFC 4034 appendix A.1.1), and its
 key id (the sum of RFC 4034 appendix B, also for algorithm 1)
+.TP 8
+Keys named that cannot be read
+\fBfatal: cannot load dnskey K...: file not found\fR (and BIND's other
+\fBloadexplicitkeys()\fR errors) after the zone is read: a zone that does not
+load is said first (\fBfatal: failed loading zone from 'FILE':
+FILE:LINE: ...\fR), and with \fB\-S\fR or without a key argument (\fB\-k\fR keys
+only) the keys of the zone are read before it (their warnings, \fBfailed to load
+the zone keys: ...\fR). The files are read before the sandbox; only the message
+waits
+.TP 8
+\fB\-k\fR keys only (no key argument)
+the keys of the DNSKEY RRset that have a private key in the key directory sign
+as well (BIND reads them first: no key argument); a key named that is one of
+them takes its place
 .SH INTENDED DIFFERENCES FROM BIND
 .IP \(bu 2
 SHA-1 is not used where BIND allows it: \fBdsfromkey \-1\fR, \fB\-a SHA\-1\fR,

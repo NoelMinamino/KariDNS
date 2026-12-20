@@ -1714,17 +1714,23 @@ static void parse_sync_records(const char *s, bool *cdnskey, unsigned *digests) 
     }
 }
 
-static void add_private_key(const char *text, size_t tl, unsigned flags, bool active, bool published, const char *what) {
-    if (g_nkeys >= ZS_MAX_KEYS) die("more than %d keys", ZS_MAX_KEYS);
+/* a private key into g_keys; false with the reason in eout ("<what>: <why>") */
+static bool add_private_key(const char *text, size_t tl, unsigned flags, bool active, bool published, const char *what, char *eout, size_t ecap) {
+    if (g_nkeys >= ZS_MAX_KEYS) { snprintf(eout, ecap, "more than %d keys", ZS_MAX_KEYS); return false; }
     dns_dnssec_keymeta_t meta;
     dns_dnssec_keymeta_parse(text, tl, &meta);
     char err[SZ_ERR];
-    if (dns_dnssec_key_parse(text, tl, NULL, &g_pk[g_nkeys], err, sizeof(err)) != 0) die("%s: %s", what, err);
+    if (dns_dnssec_key_parse(text, tl, NULL, &g_pk[g_nkeys], err, sizeof(err)) != 0) { snprintf(eout, ecap, "%s: %s", what, err); return false; }
     report_key_warnings(&g_pk[g_nkeys]);
-    if (!zs_key_init(&g_keys[g_nkeys], g_pk[g_nkeys].pkey, g_pk[g_nkeys].algorithm, (uint16_t)flags, NULL, 0, active, published, err, sizeof(err))) die("%s: %s", what, err);
+    if (!zs_key_init(&g_keys[g_nkeys], g_pk[g_nkeys].pkey, g_pk[g_nkeys].algorithm, (uint16_t)flags, NULL, 0, active, published, err, sizeof(err))) {
+        dns_dnssec_key_free(&g_pk[g_nkeys]);
+        snprintf(eout, ecap, "%s: %s", what, err);
+        return false;
+    }
     g_keys[g_nkeys].meta = meta;
     g_keys[g_nkeys].inactive = !dns_dnssec_keymeta_active(&meta, g_now);
     g_nkeys++;
+    return true;
 }
 
 /* the records of --keys-fd: "FLAGS ACTIVE PUBLISHED LENGTH\n" then LENGTH octets of key text, then an optional LF */
@@ -1742,7 +1748,8 @@ static void load_keys_fd(int fd) {
         if (sscanf(b + i, "%u %u %u %zu", &f, &a, &p, &len) != 4 || f > 65535 || a > 1 || p > 1) die("the key descriptor has a bad header line");
         size_t start = (size_t)(eol - b) + 1;
         if (len > n - start) die("the key descriptor is truncated");
-        add_private_key(b + start, len, f, a != 0, p != 0 || a != 0, "the key descriptor");
+        char e[SZ_ERR + 64];
+        if (!add_private_key(b + start, len, f, a != 0, p != 0 || a != 0, "the key descriptor", e, sizeof(e))) die("%s", e);
         i = start + len;
         if (i < n && b[i] == '\n') i++;
     }
@@ -1911,29 +1918,37 @@ static void verify_usage(FILE *f) {
 "\tkaridns extensions: --now T (the time the signatures are checked at), --json, --strict (also the checks of the RFCs that BIND does not make: docs/karidns-signzone.md)\n", f);
 }
 
-/* a key named on the command line (BIND loadexplicitkeys()): Kname+alg+tag, .key and .private below the key directory; the flags come from the .key file */
-static void load_named_key(const char *name, const char *dir, bool ksk, const char *zone) {
+/* a key named on the command line (BIND loadexplicitkeys()): Kname+alg+tag, .key and .private below the key directory; the flags come from the .key file.  The files are read here,
+ * before the sandbox.  A key that cannot be read is BIND's fatal error, which BIND reports after the zone is read (and after the keys of the zone with -S or without key arguments):
+ * false, the message in err (zs_params_t.key_error) */
+static bool load_named_key(const char *name, const char *dir, bool ksk, const char *zone, char *err, size_t errlen) {
+    bool ok = false;
     char *kp = key_file_path(dir, name, ".key"), *pp = key_file_path(dir, name, ".private");
     size_t kl = 0, tl = 0;
     char *kt = read_path_all(kp, SZ_KEYS_MAX, &kl);
-    if (!kt) die("cannot load dnskey %s: %s", name, errno == ENOENT ? "file not found" : strerror(errno));
+    if (!kt) { snprintf(err, errlen, "cannot load dnskey %s: %s", name, errno == ENOENT ? "file not found" : strerror(errno)); goto out; }
     uint8_t krd[DNSSEC_DNSKEY_RDATA_MAX];
     size_t krl = 0;
     char owner[512] = "";
-    if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, owner, sizeof(owner))) die("cannot load dnskey %s: unexpected end of input", name);
+    if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, owner, sizeof(owner))) {
+        free(kt);
+        snprintf(err, errlen, "cannot load dnskey %s: unexpected end of input", name);
+        goto out;
+    }
     uint32_t kttl = g_dnskey_ttl;
     dns_dnssec_keymeta_t kmeta;
     dns_dnssec_keymeta_parse(kt, kl, &kmeta);                  /* a .key file has the timing metadata as comments too */
     free(kt);
-    if (owner[0] && !name_is(owner, zone)) die("key %s not at origin\n", name);
+    if (owner[0] && !name_is(owner, zone)) { snprintf(err, errlen, "key %s not at origin\n", name); goto out; }
     char *text = read_path_all(pp, SZ_KEYS_MAX, &tl);
-    if (!text) die("cannot load dnskey %s: %s", name, errno == ENOENT ? "file not found" : strerror(errno));
+    if (!text) { snprintf(err, errlen, "cannot load dnskey %s: %s", name, errno == ENOENT ? "file not found" : strerror(errno)); goto out; }
     size_t before = g_nkeys;
-    add_private_key(text, tl, (unsigned)((krd[0] << 8) | krd[1]), true, true, name);
+    bool added = add_private_key(text, tl, (unsigned)((krd[0] << 8) | krd[1]), true, true, name, err, errlen);
     OPENSSL_cleanse(text, tl);
     free(text);
+    if (!added) goto out;
     zs_key_t *nk = &g_keys[g_nkeys - 1];
-    if (nk->dnskey_len != krl || memcmp(nk->dnskey, krd, krl) != 0) die("cannot load dnskey %s: invalid private key", name);
+    if (nk->dnskey_len != krl || memcmp(nk->dnskey, krd, krl) != 0) { snprintf(err, errlen, "cannot load dnskey %s: invalid private key", name); goto out; }
     for (size_t i = 0; i < before; i++)                       /* a key that was named already: one key (BIND skips duplicates), a key-signing key when -k says so */
         if (g_keys[i].alg == nk->alg && g_keys[i].tag == nk->tag) {
             g_keys[i].ksk_forced |= ksk;
@@ -1949,8 +1964,11 @@ static void load_named_key(const char *name, const char *dir, bool ksk, const ch
         dns_dnssec_keymeta_merge(&nk->meta, &kmeta);
         nk->inactive = !dns_dnssec_keymeta_active(&nk->meta, g_now);
     }
+    ok = true;
+out:
     free(kp);
     free(pp);
+    return ok;
 }
 
 static void sign_usage(FILE *f) {
@@ -2277,16 +2295,19 @@ static int cmd_sign(int argc, char **argv) {
     process_init();
     atexit(sign_cleanup);                  /* the keys are wiped and the temporary output is removed on every way out, die() included */
 
-    /* the keys named: -k (key-signing keys), then the others (BIND: loadexplicitkeys(argv), loadexplicitkeys(dskeyfile, setksk)) */
-    for (int i = 0; i < nkeyargs; i++) load_named_key(keyargs[i], keydir, false, zone);
-    for (size_t i = 0; i < kskfiles.nfiles; i++) load_named_key(kskfiles.files[i], keydir, true, zone);
+    /* the keys named: the arguments, then -k (key-signing keys) (BIND: loadexplicitkeys(argv), loadexplicitkeys(dskeyfile, setksk)).  The first that cannot be read stops BIND after
+     * the zone is read: its message waits for that (p.key_error) */
+    static char key_error[SZ_ERR + 1024];
+    bool key_failed = false;
+    for (int i = 0; i < nkeyargs && !key_failed; i++) key_failed = !load_named_key(keyargs[i], keydir, false, zone, key_error, sizeof(key_error));
+    for (size_t i = 0; i < kskfiles.nfiles && !key_failed; i++) key_failed = !load_named_key(kskfiles.files[i], keydir, true, zone, key_error, sizeof(key_error));
     kf_free(&kskfiles);
     if (keys_fd >= 0) { load_keys_fd(keys_fd); (void)close(keys_fd); }          /* read, and not an open descriptor in the sandbox */
     warm_up(g_keys, g_nkeys);
     /* the key directory (opened here: in the sandbox it is all that is left of it): with no key named, the keys of the DNSKEY RRset of the zone are looked for in it, and the keys that
      * signatures of the input name, whichever keys are named */
     g_kdfd = open(keydir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (g_kdfd < 0 && g_nkeys == 0) die("%s: %s", keydir, strerror(errno));
+    if (g_kdfd < 0 && g_nkeys == 0 && !key_failed) die("%s: %s", keydir, strerror(errno));
     bool sync_cdnskey = true;
     unsigned sync_digests = 1u << 2;
     if (opt_S) {
@@ -2401,6 +2422,8 @@ static int cmd_sign(int argc, char **argv) {
     memset(&p, 0, sizeof(p));
     p.keys = g_keys;
     p.nkeys = g_nkeys;
+    p.zone_keys_first = opt_S || nkeyargs == 0;                /* BIND main(): loadzonekeys() before the keys named with -S or no key argument (-k keys only) */
+    p.key_error = key_failed ? key_error : NULL;
     p.smart = opt_S;
     p.repo = g_repo;
     p.nrepo = g_nrepo;

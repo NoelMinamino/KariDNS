@@ -73,6 +73,11 @@ typedef size_t (*zs_dsload_t)(void *ud, const char *child, const dns_record_t *c
 typedef struct {
     zs_key_t *keys;            /* the keys named on the command line; none (nkeys 0): the keys of the DNSKEY RRset that keyload finds */
     size_t nkeys;
+    /* BIND 9.20 dnssec-signzone main() reads the keys of the DNSKEY RRset with their private keys (loadzonekeys(), keyload) before the keys named when no key is an argument
+     * (only -k keys) or with -S: then they sign with the keys named (a key named that is one of them takes its place).  nkeys 0 is that too */
+    bool zone_keys_first;
+    /* A key named that could not be read (BIND loadexplicitkeys(): fatal): the error of the run, at the point BIND reports it (after the keys of the DNSKEY RRset when they come first) */
+    const char *key_error;
     zs_keyload_t keyload;
     void *keyload_ud;
     zs_keyfind_t keyfind;

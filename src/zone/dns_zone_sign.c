@@ -1261,7 +1261,7 @@ out:
 /* BIND 9.20 dnssec-signzone loadzonekeys() -> dns_dnssec_keylistfromrdataset(), over the DNSKEY RRset of the zone in BIND's order (canonical, RFC 4034 section 6.3), each RR once:
  *   - a key of an algorithm BIND implements is read (dns_dnssec_dnskey_bind_error()): one that BIND cannot read stops the run, whatever the mode and the keys named are
  *     ("failed to load the zone keys: out of range"); the keys of the other algorithms are skipped
- *   - load (no key named, or -S: the first loadzonekeys() of main()): the private key of each zone key is looked for (keyload; the caller says "error reading ...: file not found" of one
+ *   - load (no key argument, or -S: the first loadzonekeys() of main()): the private key of each zone key is looked for (keyload; the caller says "error reading ...: file not found" of one
  *     that is not there, as BIND does, in this order); c->own gets the keys found
  *   - c->zone_pub: BIND's key list has a key of the RRset (a public one at least: its "No signing keys specified or found." needs the list empty) */
 static bool zone_keys(zs_ctx_t *c, bool load) {
@@ -1417,15 +1417,32 @@ static bool setup_keys(zs_ctx_t *c) {
     if (p->nkeys > ZS_MAX_KEYS) { emsg(c->err, c->errlen, "no keys, or more than %d", ZS_MAX_KEYS); return false; }
     c->keys = p->keys;
     c->nkeys = p->nkeys;
-    /* BIND main(): the keys of the DNSKEY RRset are read before anything is done with them, with their private keys when no key is named or with -S, else after the keys named
-     * (which the caller has read) */
-    if (!zone_keys(c, p->keyload && (p->smart || p->nkeys == 0))) return false;
+    /* BIND main(): the keys of the DNSKEY RRset are read before anything is done with them, with their private keys when no key is an argument or with -S (loadzonekeys()), else
+     * after the keys named (loadexplicitkeys(), which the caller has read); a key named that could not be read is fatal there */
+    const bool zfirst = p->smart || p->zone_keys_first || (p->nkeys == 0 && !p->key_error);
+    if (p->key_error && !zfirst) { emsg(c->err, c->errlen, "%s", p->key_error); return false; }
+    if (!zone_keys(c, p->keyload && zfirst)) return false;
+    if (p->key_error) { emsg(c->err, c->errlen, "%s", p->key_error); return false; }
     if (p->smart) {
         if (!find_apex_soa(c)) { emsg(c->err, c->errlen, "the SOA record is not complete"); return false; }
         if (!smart_keys(c)) return false;
-    } else if (p->nkeys == 0 && p->keyload) {
+    } else if (zfirst && p->keyload && p->nkeys == 0) {
         c->keys = c->own;                                              /* no keys named: the keys of the DNSKEY RRset of the zone that have a private key */
         c->nkeys = c->nown;
+    } else if (zfirst && p->keyload) {
+        /* the keys of the DNSKEY RRset of the zone that have a private key, in their order, then the keys named (-k only): a key named that is one of them replaces it (BIND
+         * loadexplicitkeys(): key->key = newkey, forced to publish and to sign, a key-signing key with -k) */
+        c->kcopy = calloc(c->nown + p->nkeys + 1, sizeof(*c->kcopy));
+        if (!c->kcopy) { emsg(c->err, c->errlen, "out of memory"); return false; }
+        size_t m = 0;
+        for (size_t i = 0; i < c->nown; i++) c->kcopy[m++] = c->own[i];
+        for (size_t i = 0; i < p->nkeys; i++) {
+            size_t j;
+            for (j = 0; j < m; j++) if (c->kcopy[j].alg == p->keys[i].alg && c->kcopy[j].tag == p->keys[i].tag) break;
+            c->kcopy[j == m ? m++ : j] = p->keys[i];
+        }
+        c->keys = c->kcopy;
+        c->nkeys = m;
     }
     /* BIND's key list has the keys of the DNSKEY RRset that have no private key too: with one of them, no key signs and the check after the signing says what is not signed */
     c->nokeys = c->nkeys == 0 && !c->zone_pub;
