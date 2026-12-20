@@ -144,7 +144,7 @@ the NSEC chain (complete, closed, next names, type bitmaps) or the NSEC3 chain
 (NSEC3PARAM, the hashes recomputed, closed ring, bitmaps, one opt-out flag);
 and, when \fB\-\-zonemd\fR made one, the ZONEMD (serial and digest). \fBWhat it
 accepts and what it refuses is what BIND 9.20 does\fR (\fBdnssec\-verify\fR, and
-the check at the end of \fBdnssec\-signzone\fR), measured against 9.20.30 on 60
+the check at the end of \fBdnssec\-signzone\fR), measured against 9.20.30 on 62
 zones that were changed in one place and signed again, so that the one thing
 wrong is the one thing tested
 (\fBtests/run_signzone_verify_bind_test.sh\fR). BIND is more lenient than the
