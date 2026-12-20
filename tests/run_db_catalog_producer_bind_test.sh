@@ -22,7 +22,11 @@ command -v sqlite3 >/dev/null 2>&1 || { echo "SKIP: the sqlite3 command line too
 "$LOADER" --drivers | grep -qx sqlite3 || { echo "SKIP: $LOADER has no SQLite3 driver"; exit 0; }
 id nobody >/dev/null 2>&1 || { echo "SKIP: no user nobody"; exit 0; }
 BU=${KARIDNS_TEST_NAMED_USER:-${SUDO_USER:-$(stat -f %Su "$ROOT" 2>/dev/null || stat -c %U "$ROOT" 2>/dev/null)}}
-[ -n "$BU" ] && [ "$BU" != root ] && id "$BU" >/dev/null 2>&1 || { echo "SKIP: no unprivileged user to run named as (KARIDNS_TEST_NAMED_USER)"; exit 0; }
+MKU=0     # no usable account (CI: root in a VM, a root-owned tree, no SUDO_USER): one of its own is made below (pw useradd) and removed at the end
+if ! { [ -n "$BU" ] && [ "$BU" != root ] && id "$BU" >/dev/null 2>&1; }; then
+    command -v pw >/dev/null 2>&1 || { echo "SKIP: no unprivileged user to run named as (KARIDNS_TEST_NAMED_USER), and no pw to make one"; exit 0; }
+    BU="kdcb$$"; MKU=1
+fi
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_catbind.XXXXXX") || exit 1
 chmod 755 "$T"
@@ -40,9 +44,14 @@ cleanup() {
     [ -n "$BND" ] && { i=0; while [ $i -lt 100 ] && kill -0 "$BND" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kill -KILL "$BND" 2>/dev/null; }
     [ -n "$NPID" ] && { i=0; while [ $i -lt 100 ] && kill -0 "$NPID" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kill -KILL "$NPID" 2>/dev/null; }
     for ip in $ALIASES; do ifconfig lo0 inet "$ip" -alias 2>/dev/null || ifconfig lo inet "$ip" -alias 2>/dev/null || true; done
+    if [ "$MKU" = 2 ]; then pw userdel -n "$BU" >/dev/null 2>&1; pw groupdel -n "$BU" >/dev/null 2>&1; fi
     if [ -n "${KARI_KEEP:-}" ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+if [ "$MKU" = 1 ]; then
+    pw useradd -n "$BU" -s /usr/sbin/nologin -d /nonexistent -c "karidns test" >/dev/null 2>&1 && id -u "$BU" >/dev/null 2>&1 || { echo "SKIP: pw useradd failed (no user to run named as)"; exit 0; }
+    MKU=2
+fi
 PASS=0; FAILS=0
 pass() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }
 fail() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; }

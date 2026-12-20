@@ -565,7 +565,7 @@ expect "(with rows in karidns_domain_views)" 1 export --all --dir "$T/bv" --view
 [ -f "$T/bv/example.test.zone" ] && [ ! -e "$T/bv/mm.test.zone" ] && ok "...the zone of the view is there, the zone of another view is not" || bad "...the view" "$(ls "$T/bv")"
 q "UPDATE domains SET type = 'SLAVE' WHERE name = 'mm.test'"
 expect "export of a SLAVE zone" 1 export mm.test
-errhas "...not a primary zone" "only NATIVE and MASTER"
+errhas "...not a primary zone" "only NATIVE, MASTER and PRODUCER zones"
 
 # ================================================================ 5. json
 echo "== json"
