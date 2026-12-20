@@ -29,6 +29,8 @@
 #include <openssl/params.h>
 #include <openssl/rsa.h>
 
+#include <strings.h>
+
 #include "dns_dnssec_key.h"
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -934,3 +936,104 @@ int dns_dnssec_verify(EVP_PKEY *pubkey, uint8_t alg, const uint8_t *data, size_t
 #if defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* timing metadata of a key file                                                                                   */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+/* YYYYMMDDHHMMSS (RFC 4034 section 3.2) to seconds since the epoch (UTC; days from civil, H. Hinnant) */
+static bool meta_time(const char *v, uint32_t *out) {
+    while (*v == ' ' || *v == '\t') v++;
+    char buf[32];
+    size_t n = 0;
+    while (v[n] && v[n] != '\r' && v[n] != '\n' && n < sizeof(buf) - 1) { buf[n] = v[n]; n++; }
+    while (n > 0 && (buf[n - 1] == ' ' || buf[n - 1] == '\t')) n--;
+    buf[n] = '\0';
+    if (n != 14) return false;
+    for (size_t i = 0; i < 14; i++) if (buf[i] < '0' || buf[i] > '9') return false;
+    #define D2(o) ((buf[o] - '0') * 10 + (buf[o + 1] - '0'))
+    long y = (buf[0] - '0') * 1000 + (buf[1] - '0') * 100 + D2(2), mo = D2(4), d = D2(6), hh = D2(8), mi = D2(10), ss = D2(12);
+    #undef D2
+    if (y < 1970 || mo < 1 || mo > 12 || d < 1 || d > 31 || hh > 23 || mi > 59 || ss > 60) return false;
+    static const int mdays[12] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (d > mdays[mo - 1] || (mo == 2 && d == 29 && !((y % 4 == 0 && y % 100 != 0) || y % 400 == 0))) return false;
+    y -= mo <= 2;
+    long era = y / 400, yoe = y - era * 400, doy = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    long days = era * 146097 + doe - 719468;
+    long long t = (long long)days * 86400 + hh * 3600 + mi * 60 + ss;
+    if (t < 0 || t > 0xFFFFFFFFLL) return false;
+    *out = (uint32_t)t;
+    return true;
+}
+
+void dns_dnssec_keymeta_parse(const char *text, size_t len, dns_dnssec_keymeta_t *m) {
+    memset(m, 0, sizeof(*m));
+    static const struct { const char *name; size_t has_off, val_off; } f[] = {
+        { "Created", offsetof(dns_dnssec_keymeta_t, has_created), offsetof(dns_dnssec_keymeta_t, created) },
+        { "Publish", offsetof(dns_dnssec_keymeta_t, has_publish), offsetof(dns_dnssec_keymeta_t, publish) },
+        { "Activate", offsetof(dns_dnssec_keymeta_t, has_activate), offsetof(dns_dnssec_keymeta_t, activate) },
+        { "Revoke", offsetof(dns_dnssec_keymeta_t, has_revoke), offsetof(dns_dnssec_keymeta_t, revoke) },
+        { "Inactive", offsetof(dns_dnssec_keymeta_t, has_inactive), offsetof(dns_dnssec_keymeta_t, inactive) },
+        { "Delete", offsetof(dns_dnssec_keymeta_t, has_delete), offsetof(dns_dnssec_keymeta_t, del) },
+        { "SyncPublish", offsetof(dns_dnssec_keymeta_t, has_syncpublish), offsetof(dns_dnssec_keymeta_t, syncpublish) },
+        { "SyncDelete", offsetof(dns_dnssec_keymeta_t, has_syncdelete), offsetof(dns_dnssec_keymeta_t, syncdelete) },
+    };
+    for (const char *p = text; p < text + len;) {
+        const char *eol = memchr(p, '\n', (size_t)(text + len - p));
+        size_t ll = eol ? (size_t)(eol - p) : (size_t)(text + len - p);
+        const char *q = p;
+        p += ll + (eol ? 1 : 0);
+        if (ll > 0 && *q == ';') { q++; ll--; }                                    /* a .key file has them as comments */
+        while (ll > 0 && (*q == ' ' || *q == '\t')) { q++; ll--; }
+        if (ll > 22 && strncasecmp(q, "Private-key-format:", 19) == 0) {
+            int ma, mi;
+            if (m->major == 0 && sscanf(q + 19, " v%d.%d", &ma, &mi) == 2) { m->major = ma; m->minor = mi; }
+            continue;
+        }
+        for (size_t i = 0; i < sizeof(f) / sizeof(f[0]); i++) {
+            size_t nl = strlen(f[i].name);
+            if (ll <= nl || strncasecmp(q, f[i].name, nl) != 0 || q[nl] != ':') continue;
+            bool *has = (bool *)((char *)m + f[i].has_off);
+            if (*has) break;                                                       /* the first occurrence wins */
+            char vbuf[40];
+            size_t vl = ll - nl - 1 < sizeof(vbuf) - 1 ? ll - nl - 1 : sizeof(vbuf) - 1;
+            memcpy(vbuf, q + nl + 1, vl);
+            vbuf[vl] = '\0';
+            if (meta_time(vbuf, (uint32_t *)((char *)m + f[i].val_off))) *has = true;
+            break;
+        }
+    }
+}
+
+void dns_dnssec_keymeta_hints(const dns_dnssec_keymeta_t *m, uint32_t now, dns_dnssec_hints_t *h) {
+    memset(h, 0, sizeof(*h));
+    h->publish = m->has_publish && m->publish <= now;                                                    /* dst_key_is_published() */
+    h->sign = m->has_activate && m->activate <= now && !(m->has_inactive && m->inactive <= now);         /* dst_key_is_signing() */
+    h->revoke = m->has_revoke && m->revoke <= now;                                                       /* dst_key_is_revoked() */
+    h->remove = m->has_delete && m->del <= now;                                                          /* dst_key_is_removed() (a key that was never used has no Delete time) */
+    if (h->sign && !m->has_publish) h->publish = true;       /* the activation date is set but not the publication date: publish now, activate when it is due */
+    if (h->publish && m->has_activate && m->activate > now) h->prepublish = m->activate - now;
+    if (h->publish && h->revoke) { h->sign = true; h->revoke_flag = true; }                              /* RFC 5011: a revoked key that is published signs */
+    if (h->remove) { h->publish = false; h->sign = false; }
+}
+
+bool dns_dnssec_keymeta_active(const dns_dnssec_keymeta_t *m, uint32_t now) {
+    if (m->major == 1 && m->minor <= 2) return true;                                                     /* before smart signing every key is active */
+    bool published = m->has_publish && m->publish <= now;
+    bool signing = m->has_activate && m->activate <= now && !(m->has_inactive && m->inactive <= now);
+    if (m->has_delete && m->del <= now) return false;                                                    /* removed */
+    if (published && m->has_revoke && m->revoke <= now) return true;
+    return signing;                                                                                      /* (a zone-signing and a key-signing key are active by the same dates) */
+}
+
+bool dns_dnssec_keymeta_syncpublish(const dns_dnssec_keymeta_t *m, uint32_t now) {
+    if (m->major == 1 && m->minor <= 2) return false;
+    bool publish = m->has_syncpublish && m->syncpublish <= now;
+    if (m->has_syncdelete && m->syncdelete < now) publish = false;
+    return publish;
+}
+
+bool dns_dnssec_keymeta_syncdelete(const dns_dnssec_keymeta_t *m, uint32_t now) {
+    if (m->major == 1 && m->minor <= 2) return false;
+    return m->has_syncdelete && m->syncdelete <= now;
+}

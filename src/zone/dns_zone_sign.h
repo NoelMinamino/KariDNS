@@ -38,6 +38,7 @@ typedef struct {
     uint16_t flags;            /* DNSKEY flags: 256 ZSK, 257 KSK / CSK */
     uint16_t tag;
     bool active;               /* signs */
+    bool inactive;             /* its timing metadata say it is no longer active (BIND dns_dnssec_keyactive() false): -Q drops its signatures */
     bool ksk_forced;           /* named with -k: a key-signing key whatever its flags say (BIND) */
     bool published;            /* in the DNSKEY RRset (an active key is published too) */
     uint8_t dnskey[DNSSEC_DNSKEY_RDATA_MAX];
@@ -59,12 +60,20 @@ typedef enum { ZS_SERIAL_KEEP = 0, ZS_SERIAL_INCREMENT, ZS_SERIAL_UNIXTIME, ZS_S
  * (zs_key_init(), active) and returns true, or returns false when there is none.  dnskey is the RDATA of the DNSKEY RR of the zone.  Called while the zone is read (in the sandbox: the
  * process opened what it needs before). */
 typedef bool (*zs_keyload_t)(void *ud, uint8_t alg, uint16_t tag, const uint8_t *dnskey, size_t dnskey_len, zs_key_t *out);
+/* The key that an RRSIG of the input names by (algorithm, key tag), when it is neither named nor in the DNSKEY RRset: its key file in the key directory (BIND keythatsigned()).  Fills *rdata
+ * (DNSKEY RDATA, at most DNSSEC_DNSKEY_RDATA_MAX), *has_private (the private key file is there too) and *active (its timing metadata do not say it is inactive) and returns true;
+ * false: no such key file. */
+typedef bool (*zs_keyfind_t)(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *active);
 
 typedef struct {
     zs_key_t *keys;            /* the keys named on the command line; none (nkeys 0): the keys of the DNSKEY RRset that keyload finds */
     size_t nkeys;
     zs_keyload_t keyload;
     void *keyload_ud;
+    zs_keyfind_t keyfind;
+    void *keyfind_ud;
+    bool remove_orphans;       /* -R: the signatures of a key that is not in the zone (not published) are removed; else they are kept while they are valid (BIND) */
+    bool remove_inactive;      /* -Q: the signatures of a key that is no longer active are removed */
     bool add_keys;             /* smart signing (-S): the published keys the DNSKEY RRset does not have are added to it; else the DNSKEY RRset is the input's, whatever the keys are (BIND) */
     bool dnskey_ttl_set;       /* -T: the TTL of the DNSKEY RRs that are added to a zone without a DNSKEY RRset (else the SOA TTL) */
     uint32_t dnskey_ttl;

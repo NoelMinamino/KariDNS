@@ -241,6 +241,66 @@ case $rc in
     *) fail "vmodes (step $rc)" ;;
 esac
 
+# ---- the signatures of the input (BIND 9.20 signset(): kept, dropped or made again by the key that made them; -R, -Q, -i; future signatures; keys of the key directory) ----
+# Ed25519, so that the signature octets can be compared too: a zone signed by BIND with three keys is signed again, by BIND and by us, with some of them
+(
+    d="$TMP/retain"; mkdir "$d"; cd "$d" || exit 1
+    k=$(dnssec-keygen -q -a ED25519 -f KSK -K . $ZONE 2>/dev/null) || exit 3
+    z=$(dnssec-keygen -q -a ED25519 -K . $ZONE 2>/dev/null) || exit 3
+    z2=$(dnssec-keygen -q -a ED25519 -K . $ZONE 2>/dev/null) || exit 3
+    nr=0; fr=0
+    withkeys() { out=$1; shift; cp "$ZONE_SRC" $out; for kk in "$@"; do sed "s/ IN DNSKEY/ 3600 IN DNSKEY/" $kk.key | grep -v '^;' >> $out; done; }
+    withkeys in0 $k $z $z2
+    dnssec-signzone -q -O full -N keep -j 0 -n 1 -o $ZONE -f s0 -s $INC -e $EXP in0 $k $z $z2 >s0.log 2>&1 || { echo "  FAIL: retain: BIND did not sign: $(head -2 s0.log)"; exit 4; }
+    # resign NAME INPUT "BIND flags" "our flags" KEYS...: both tools sign INPUT again (-P: the file is written when BIND's check refuses it), the outputs must be equal
+    resign() {
+        name=$1; infile=$2; bf=$3; of=$4; shift 4
+        bk="$*"; ok=""; for kk in "$@"; do ok="$ok --key $kk.private"; done
+        dnssec-signzone -q -P -O full -N keep -j 0 -n 1 -o $ZONE -f b.$name -s $INC -e $EXP $bf $infile $bk >b.$name.log 2>&1; brc=$?
+        "$SZ" sign --quiet -P $of $ok --inception $INC --expiration $EXP --now $NOW --serial keep $ZONE $infile o.$name 2>o.$name.log; orc=$?
+        nr=$((nr + 1))
+        if [ $brc -ne $orc ]; then echo "  FAIL: retain $name: BIND exit $brc, ours $orc"; head -3 b.$name.log o.$name.log; fr=$((fr + 1)); return; fi
+        if [ $brc -eq 0 ]; then
+            out=$(perl "$HERE/signzone_compare.pl" --sigbytes b.$name o.$name 2>&1) || { echo "  FAIL: retain $name: differs from BIND"; echo "$out" | head -6; fr=$((fr + 1)); }
+        fi
+    }
+    resign keep s0 "" "" $k $z                                  # z2 is in the DNSKEY RRset: its signatures stay
+    resign keep_all s0 "" "" $k $z $z2                          # everything is kept: nothing is signed again
+    resign refresh s0 "-i 3000000" "--refresh 3000000" $k $z   # every signature is due (the interval is longer than what is left): all are made again
+    grep -v ' DNSKEY .* 256 3 15 ' s0 > /dev/null
+    # a zone without the DNSKEY of z2, the key files of z2 are in the directory: its signatures are those of a key that is known (BIND keythatsigned()), not published
+    awk -v t="$(sed -n 's/.*DNSKEY \(256 3 15 [^ ]*\).*/\1/p' $z2.key | head -1)" '!(index($0, " DNSKEY ") && index($0, t))' s0 > s0.noz2
+    resign nodk s0.noz2 "" "" $k $z                             # kept: the key file is there and the signatures are good
+    resign nodk_R s0.noz2 "-R" "-R" $k $z                       # -R: removed (the key is not published)
+    mkdir hidden; mv $z2.key $z2.private hidden/
+    resign nofile s0.noz2 "" "" $k $z                           # no key file: "private dnskey not found", dropped
+    mv hidden/$z2.key hidden/$z2.private . 
+    # -Q: a key that is no longer active (Inactive in its key file in the past) loses its signatures
+    dnssec-settime -K . -I now-1h -D now+1d $z2 >/dev/null 2>&1 && resign inactive_Q s0 "-Q" "-Q" $k $z
+    # future signatures are kept (and the zone does not verify now)
+    FUT=$(perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime(time + 40*86400))'); FEND=$(perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime(time + 70*86400))')
+    dnssec-signzone -q -P -O full -N keep -j 0 -n 1 -o $ZONE -f sfut -s $FUT -e $FEND in0 $k $z $z2 >sfut.log 2>&1 || exit 4
+    resign future sfut "" "" $k $z $z2
+    # a change of the RRset after it was signed: made again by a key of ours, kept for a key without a private key (the file is gone: "offline")
+    sed 's/^ns1\.example\.com\. 3600 IN A .*/ns1.example.com. 3600 IN A 192.0.2.99/; s/^ns1\.example\.com\.[[:space:]]*3600[[:space:]]*IN[[:space:]]*A[[:space:]].*/ns1.example.com. 3600 IN A 192.0.2.99/' s0 > s0.chg
+    resign changed s0.chg "" "" $k $z
+    # a validity shorter than the TTLs: the TTL of the RRSIG RRs is the validity
+    SHORT=$(perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime(time - 86400 + 100))')
+    dnssec-signzone -q -P -O full -N keep -j 0 -n 1 -o $ZONE -f b.short -s $INC -e $SHORT in0 $k $z >b.short.log 2>&1; brc=$?
+    "$SZ" sign --quiet -P --key $k.private --key $z.private --inception $INC --expiration $SHORT --now $NOW --serial keep $ZONE in0 o.short 2>o.short.log; orc=$?
+    nr=$((nr + 1))
+    if [ $brc -ne 0 ] || [ $orc -ne 0 ]; then echo "  FAIL: retain short validity: BIND exit $brc, ours $orc"; fr=$((fr + 1));
+    elif ! perl "$HERE/signzone_compare.pl" --sigbytes b.short o.short >short.cmp 2>&1; then echo "  FAIL: retain short validity: differs from BIND"; head -5 short.cmp; fr=$((fr + 1)); fi
+    echo "$nr $fr" > retain.count
+    exit 0
+); rc=$?
+case $rc in
+    0) read nr fr < "$TMP/retain/retain.count"
+       if [ "$fr" -eq 0 ]; then pass "retain: the signatures of the input are kept, dropped or made again as BIND does ($nr cases: -R, -Q, -i, future, key files of the key directory)"; else fail "retain: $fr of $nr cases differ from BIND"; fi ;;
+    3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen cannot make the Ed25519 keys (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen cannot make the Ed25519 keys" ;;
+    *) fail "retain (step $rc)" ;;
+esac
+
 [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && [ $NCOMPARED -lt 20 ] && fail "only $NCOMPARED cases were compared with BIND (KARIDNS_REQUIRE_BIND_ORACLE is set)"
 [ $FAILED -eq 0 ] && echo "[+] PASS: signzone BIND oracle ($NCOMPARED cases compared)" || echo "[-] FAIL: signzone BIND oracle"
 exit $FAILED

@@ -128,6 +128,19 @@ typedef struct {
     const char *fail;
 } zs_job_t;
 
+/* a key as the retention of the signatures of the input knows it (BIND's key list: the keys named, the keys of the DNSKEY RRset, the key files that signatures name) */
+typedef struct {
+    uint8_t alg;
+    uint16_t tag, flags;
+    EVP_PKEY *pub;             /* not owned */
+    bool signing;              /* issigningkey(): signs (a key with its private key that was named or found for the zone) */
+    bool published;            /* ispublishedkey() */
+    bool pubonly;              /* no private key: an "offline" key, its signatures are kept whatever they are */
+    bool zone_key;             /* iszonekey(): the Zone Key bit */
+    bool active_now;           /* dns_dnssec_keyactive() */
+    size_t key_idx;            /* a signing key: its index in keys */
+} zs_kn_t;
+
 typedef struct zs_ctx {
     const zs_params_t *p;
     const zone_arena_t *arena;
@@ -158,6 +171,10 @@ typedef struct zs_ctx {
     const zs_key_t *keys;      /* the keys that sign: p->keys, or own */
     size_t nkeys;
     bool ksk_of_alg[256];      /* a key-signing key (SEP flag, or -k) that is not revoked exists for the algorithm: among the keys, the DNSKEY RRset */
+    zs_kn_t *kn;               /* the keys that signatures of the input may name */
+    size_t nkn;
+    EVP_PKEY **kn_pub;         /* the public keys made for kn (owned) */
+    size_t nkn_pub;
 
     zd_zone_t z;
     zone_canon_rr_t *gen;      /* generated RRs (NSEC3PARAM, DNSKEY, NSEC / NSEC3, ZONEMD) */
@@ -258,18 +275,18 @@ static zs_res_t *res_add(zs_job_t *j, size_t cap_hint, size_t *cap) {
     return &j->res[j->nres++];
 }
 
-/* a candidate that can stay: it is of this key, covers this RRset as it is now, is valid in time and verifies */
-static bool cand_ok(zs_worker_t *w, const zs_job_t *j, const zd_sigent_t *cd, const zs_key_t *k, bool need_refresh, zd_rrsig_t *h) {
+/* The key an RRSIG of the input names (BIND keythatsigned(): the keys that are named or in the zone, else a key file of the key directory) */
+static const zs_kn_t *kn_find(const zs_ctx_t *c, uint8_t alg, uint16_t tag) {
+    for (size_t i = 0; i < c->nkn; i++)
+        if (c->kn[i].alg == alg && c->kn[i].tag == tag) return &c->kn[i];
+    return NULL;
+}
+
+/* does the RRSIG verify over this RRset as it is now (BIND setverifies()): signer, covered type, labels, Original TTL, the signature */
+static bool sig_verifies(zs_worker_t *w, const zs_job_t *j, const zs_kn_t *kn, const zd_rrsig_t *h) {
     const zs_ctx_t *c = w->c;
-    size_t rdl;
-    const uint8_t *rd = zd_rr_rdata(cd->rr, &rdl);
-    if (!zd_rrsig_parse(rd, rdl, h)) return false;
-    if (h->covered != j->type || h->alg != k->alg || h->tag != k->tag || h->labels != j->labels || h->orig_ttl != j->ttl) return false;
+    if (h->covered != j->type || h->labels != j->labels || !kn->pub) return false;
     if (h->signer_len != c->apex_len || zone_canon_name_wire_cmp(h->signer, h->signer_len, c->apex, c->apex_len) != 0) return false;
-    uint32_t now = c->p->now;
-    if (zd_serial_gt(h->inception, now)) return false;                       /* not valid yet */
-    if (!zd_serial_gt(h->expiration, now)) return false;                     /* expired */
-    if (need_refresh && (uint32_t)(h->expiration - now) <= c->p->refresh) return false;   /* due */
     size_t need = zd_signed_data_size(j->set, j->n, h->signer_len);
     if (need > w->bufcap) {
         uint8_t *nb = realloc(w->buf, need);
@@ -278,9 +295,42 @@ static bool cand_ok(zs_worker_t *w, const zs_job_t *j, const zd_sigent_t *cd, co
         w->bufcap = need;
     }
     size_t dl = zd_signed_data(w->buf, h, j->set, j->n);
-    return dns_dnssec_verify(k->pub, k->alg, w->buf, dl, h->sig, h->sig_len) == 1;
+    return dns_dnssec_verify(kn->pub, kn->alg, w->buf, dl, h->sig, h->sig_len) == 1;
 }
 
+/* a new signature of the RRset by the key (BIND signwithkey()): the validity, the jitter; false with j->fail set */
+static bool sign_new(zs_worker_t *w, zs_job_t *j, const zs_key_t *k, size_t *rcap) {
+    zs_ctx_t *c = w->c;
+    zd_rrsig_t nh = { .covered = j->type, .alg = k->alg, .labels = j->labels, .orig_ttl = j->ttl, .inception = c->p->inception, .tag = k->tag,
+                      .signer = c->apex, .signer_len = c->apex_len };
+    uint32_t jit = 0;
+    if (!rnd_below(c->p->jitter, &jit)) { j->fail = "no random number"; return false; }
+    nh.expiration = c->p->expiration - jit;
+    size_t need = zd_signed_data_size(j->set, j->n, c->apex_len);
+    if (need > w->bufcap) {
+        uint8_t *nb = realloc(w->buf, need);
+        if (!nb) { j->fail = "out of memory"; return false; }
+        w->buf = nb;
+        w->bufcap = need;
+    }
+    size_t dl = zd_signed_data(w->buf, &nh, j->set, j->n);
+    size_t sl = 0;
+    if (dns_dnssec_sign(k->pkey, k->alg, c->p->sign_flags, w->buf, dl, w->sig, sizeof(w->sig), &sl) != 0) { j->fail = "signing failed"; return false; }
+    uint8_t *sg = malloc(sl ? sl : 1);
+    zs_res_t *r = sg ? res_add(j, 0, rcap) : NULL;
+    if (!r) { free(sg); j->fail = "out of memory"; return false; }
+    memcpy(sg, w->sig, sl);
+    r->h = nh;
+    r->h.sig = sg;
+    r->h.sig_len = sl;
+    r->sig = sg;
+    r->own = true;
+    return true;
+}
+
+/* BIND 9.20 dnssec-signzone signset(): each RRSIG of the input is kept or dropped by the key that made it (a key of the signing set: kept while it is good and not due, made again
+ * otherwise; a key of the zone that does not sign: kept while it is good and not due, without a private key (offline) kept whatever it is; a key that is not known: kept while it is
+ * not expired unless -R), then every signing key whose role covers the RRset and that has no signature left signs it. */
 static void do_job(zs_worker_t *w, zs_job_t *j) {
     zs_ctx_t *c = w->c;
     if (!(j->flags & JF_SIGN)) return;
@@ -292,73 +342,64 @@ static void do_job(zs_worker_t *w, zs_job_t *j) {
     size_t lo, hi;
     zd_sig_range(c->cand, c->ncand, owner, olen, j->type, &lo, &hi);
     size_t rcap = 0;
-    for (size_t ki = 0; ki < nk; ki++) {
-        const zs_key_t *k = &c->keys[kl[ki]];
-        bool done = false;
-        zd_rrsig_t h;
-        if (!c->p->no_reuse)
-            for (size_t ci = lo; ci < hi && !done; ci++) {
-                zd_sigent_t *cd = &c->cand[ci];
-                if (cd->used) continue;
-                if (!cand_ok(w, j, cd, k, true, &h)) continue;
-                zs_res_t *r = res_add(j, 0, &rcap);
-                if (!r) { j->fail = "out of memory"; return; }
-                r->h = h;
-                r->sig = (uint8_t *)h.sig;
-                r->own = false;
-                cd->used = 1;
-                done = true;
-            }
-        if (done) continue;
-        zd_rrsig_t nh = { .covered = j->type, .alg = k->alg, .labels = j->labels, .orig_ttl = j->ttl, .inception = c->p->inception, .tag = k->tag,
-                          .signer = c->apex, .signer_len = c->apex_len };
-        uint32_t jit = 0;
-        if (!rnd_below(c->p->jitter, &jit)) { j->fail = "no random number"; return; }
-        nh.expiration = c->p->expiration - jit;
-        size_t need = zd_signed_data_size(j->set, j->n, c->apex_len);
-        if (need > w->bufcap) {
-            uint8_t *nb = realloc(w->buf, need);
-            if (!nb) { j->fail = "out of memory"; return; }
-            w->buf = nb;
-            w->bufcap = need;
-        }
-        size_t dl = zd_signed_data(w->buf, &nh, j->set, j->n);
-        size_t sl = 0;
-        if (dns_dnssec_sign(k->pkey, k->alg, c->p->sign_flags, w->buf, dl, w->sig, sizeof(w->sig), &sl) != 0) { j->fail = "signing failed"; return; }
-        uint8_t *sg = malloc(sl ? sl : 1);
-        zs_res_t *r = sg ? res_add(j, 0, &rcap) : NULL;
-        if (!r) { free(sg); j->fail = "out of memory"; return; }
-        memcpy(sg, w->sig, sl);
-        r->h = nh;
-        r->h.sig = sg;
-        r->h.sig_len = sl;
-        r->sig = sg;
-        r->own = true;
-    }
-    /* signatures of keys that are in the DNSKEY RRset but do not sign this RRset (a retired key): kept while they are valid */
-    for (size_t ci = lo; ci < hi && !c->p->no_reuse; ci++) {
+    const uint32_t now = c->p->now;
+    bool *signed_by = calloc(c->nkn ? c->nkn : 1, sizeof(*signed_by));
+    if (!signed_by) { j->fail = "out of memory"; return; }
+    for (size_t ci = lo; ci < hi && !j->fail; ci++) {
         zd_sigent_t *cd = &c->cand[ci];
-        if (cd->used) continue;
         size_t rl;
         const uint8_t *rd = zd_rr_rdata(cd->rr, &rl);
         zd_rrsig_t h;
         if (!zd_rrsig_parse(rd, rl, &h)) continue;
-        const zs_key_t *k = NULL;
-        for (size_t i = 0; i < c->nkeys; i++)
-            if (c->keys[i].alg == h.alg && c->keys[i].tag == h.tag && c->keys[i].published) { k = &c->keys[i]; break; }
-        if (!k) continue;                                       /* a key that is not in the zone: its signatures are removed (BIND -R) */
-        bool required = false;
-        for (size_t ki = 0; ki < nk; ki++)
-            if (&c->keys[kl[ki]] == k) required = true;
-        if (required) continue;
-        if (!cand_ok(w, j, cd, k, false, &h)) continue;
-        zs_res_t *r = res_add(j, 0, &rcap);
-        if (!r) { j->fail = "out of memory"; return; }
-        r->h = h;
-        r->sig = (uint8_t *)h.sig;
-        r->own = false;
-        cd->used = 1;
+        bool future = zd_serial_gt(h.inception, now);
+        bool apex_signer = h.signer_len == c->apex_len && zone_canon_name_wire_cmp(h.signer, h.signer_len, c->apex, c->apex_len) == 0;
+        const zs_kn_t *kn = apex_signer ? kn_find(c, h.alg, h.tag) : NULL;
+        bool expired = zd_serial_gt(now, h.expiration);
+        bool refresh = zd_serial_gt(now + c->p->refresh, h.expiration);
+        bool keep = false, resign = false;
+        if (c->p->no_reuse) {
+            /* everything is signed again (karidns extension): nothing is kept */
+        } else if (zd_serial_gt(h.inception, h.expiration)) {
+            /* dropped and not replaced: the validity period is invalid */
+        } else if (!kn && !future) {
+            /* dropped and not replaced: the private key of the signature is not to be found (BIND expecttofindkey()) */
+        } else if (!kn || future) {
+            keep = !expired && !c->p->remove_orphans;
+        } else if (!kn->active_now && c->p->remove_inactive) {
+            keep = false;
+        } else if (kn->signing) {
+            if (!refresh && h.orig_ttl == j->ttl && sig_verifies(w, j, kn, &h)) keep = true;
+            else if (kn->pubonly) keep = true;
+            else resign = true;
+        } else if (!kn->published && c->p->remove_orphans) {
+            keep = false;
+        } else if (kn->zone_key) {
+            if (!refresh && h.orig_ttl == j->ttl && sig_verifies(w, j, kn, &h)) keep = true;
+            else if (kn->pubonly) keep = true;
+        } else if (!refresh) {
+            keep = true;
+        }
+        if (keep) {
+            zs_res_t *r = res_add(j, 0, &rcap);
+            if (!r) { j->fail = "out of memory"; break; }
+            r->h = h;
+            r->sig = (uint8_t *)h.sig;
+            r->own = false;
+            cd->used = 1;
+            if (kn) signed_by[kn - c->kn] = true;
+        } else if (resign) {
+            const zs_key_t *k = &c->keys[kn->key_idx];
+            if (!sign_new(w, j, k, &rcap)) break;
+            signed_by[kn - c->kn] = true;
+        }
     }
+    for (size_t ki = 0; ki < nk && !j->fail; ki++) {
+        const zs_key_t *k = &c->keys[kl[ki]];
+        const zs_kn_t *kn = kn_find(c, k->alg, k->tag);
+        if (kn && signed_by[kn - c->kn]) continue;
+        sign_new(w, j, k, &rcap);
+    }
+    free(signed_by);
 }
 
 typedef struct {
@@ -470,10 +511,13 @@ static bool emit_job(zs_ctx_t *c, zs_job_t *j, zd_str_t *s) {
         }
     }
     if (j->nres) c->st->rrsets_signed++;
+    /* BIND 9.20 signset(): the TTL of the RRSIG RRs is the TTL of the RRset, but not more than the validity */
+    const uint32_t validity = c->p->expiration - c->p->inception;
+    const uint32_t sig_ttl = j->ttl < validity ? j->ttl : validity;
     for (uint16_t i = 0; i < j->nres; i++) {
         const zs_res_t *r = &j->res[i];
         zd_str_reset(s);
-        zd_fmt_rrsig(s, owner, j->ttl, &r->h, c->signer_text);
+        zd_fmt_rrsig(s, owner, sig_ttl, &r->h, c->signer_text);
         if (s->oom || c->sink->line(c->sink->ud, s->p, s->len) != 0) {
             emsg(c->err, c->errlen, "the output cannot be written");
             return false;
@@ -496,7 +540,7 @@ static bool emit_job(zs_ctx_t *c, zs_job_t *j, zd_str_t *s) {
                 c->zm_own = no;
                 c->zm_own_cap = nc;
             }
-            bool ok = zd_make_rr(&c->zm_own[c->nzm_own], j->set[0].wire, zd_rr_owner_len(&j->set[0]), 46, j->ttl, rd, rdl);
+            bool ok = zd_make_rr(&c->zm_own[c->nzm_own], j->set[0].wire, zd_rr_owner_len(&j->set[0]), 46, sig_ttl, rd, rdl);
             free(rd);
             if (!ok || !zm_push(c, c->zm_own[c->nzm_own].wire, c->zm_own[c->nzm_own].len)) { emsg(c->err, c->errlen, "out of memory"); return false; }
             c->nzm_own++;
@@ -822,6 +866,9 @@ static void ctx_free(zs_ctx_t *c) {
     free(c->cand);
     free(c->patched);
     zone_canon_free(c->dk_in, c->n_dk_in);
+    free(c->kn);
+    for (size_t i = 0; i < c->nkn_pub; i++) EVP_PKEY_free(c->kn_pub[i]);
+    free(c->kn_pub);
     for (size_t i = 0; i < c->nown; i++) zs_key_clear(&c->own[i]);
     zd_zone_free(&c->z);
     for (size_t i = 0; i < c->ngen; i++) free((void *)c->gen[i].wire);
@@ -850,6 +897,67 @@ static bool prepare_names(zs_ctx_t *c) {
         return false;
     }
     c->domain = c->domain_abs;
+    return true;
+}
+
+/* the keys that the RRSIGs of the input may name, as BIND's key list has them: the keys that sign, the keys of the DNSKEY RRset (public keys, if no private key was found for them), and the
+ * key files of the key directory for the other keys that signatures name */
+static bool build_kn(zs_ctx_t *c) {
+    size_t cap = c->nkeys + c->n_dk_in + c->ncand + 1;
+    c->kn = calloc(cap, sizeof(*c->kn));
+    c->kn_pub = calloc(cap, sizeof(*c->kn_pub));
+    if (!c->kn || !c->kn_pub) { emsg(c->err, c->errlen, "out of memory"); return false; }
+    for (size_t i = 0; i < c->nkeys; i++) {
+        const zs_key_t *k = &c->keys[i];
+        zs_kn_t *n = &c->kn[c->nkn++];
+        n->alg = k->alg; n->tag = k->tag; n->flags = k->flags; n->pub = k->pub;
+        n->signing = k->active; n->published = k->published; n->pubonly = !k->pkey;
+        n->zone_key = (k->flags & ZD_KEYFLAG_ZONE) != 0; n->active_now = !k->inactive; n->key_idx = i;
+    }
+    for (size_t i = 0; i < c->n_dk_in; i++) {
+        size_t rl;
+        const uint8_t *rd = zd_rr_rdata(&c->dk_in[i], &rl);
+        if (rl < 5 || rd[2] != 3 || kn_find(c, rd[3], dns_dnssec_key_tag(rd, rl))) continue;
+        char em[160];
+        EVP_PKEY *pub = dns_dnssec_pubkey_from_dnskey(rd, rl, em, sizeof(em));
+        if (!pub) continue;                                      /* a key that is not a key: the signatures that name it are orphans */
+        c->kn_pub[c->nkn_pub++] = pub;
+        zs_kn_t *n = &c->kn[c->nkn++];
+        n->alg = rd[3]; n->tag = dns_dnssec_key_tag(rd, rl); n->flags = (uint16_t)((unsigned)rd[0] << 8 | rd[1]); n->pub = pub;
+        n->published = true; n->pubonly = true; n->zone_key = (n->flags & ZD_KEYFLAG_ZONE) != 0;
+        /* a key that BIND has from the DNSKEY RRset alone has no timing metadata and is not active (dns_dnssec_keyactive(): -Q drops its signatures); with no key named, its key file was
+         * read (loadzonekeys()): the metadata are those of the file */
+        n->active_now = false;
+        if (c->keys == c->own && c->p->keyfind) {
+            uint8_t kr[DNSSEC_DNSKEY_RDATA_MAX];
+            size_t krl = sizeof(kr);
+            bool priv = false, act = false;
+            if (c->p->keyfind(c->p->keyfind_ud, n->alg, n->tag, kr, &krl, &priv, &act)) n->active_now = act;
+        }
+    }
+    if (c->p->keyfind) {
+        uint8_t last_alg = 0;
+        uint16_t last_tag = 0;
+        bool have_last = false;
+        for (size_t i = 0; i < c->ncand; i++) {
+            size_t rl;
+            const uint8_t *rd = zd_rr_rdata(c->cand[i].rr, &rl);
+            zd_rrsig_t h;
+            if (!zd_rrsig_parse(rd, rl, &h) || (have_last && h.alg == last_alg && h.tag == last_tag) || kn_find(c, h.alg, h.tag)) continue;
+            last_alg = h.alg; last_tag = h.tag; have_last = true;       /* (the candidates are sorted by owner: the same key twice in a row is looked for once) */
+            uint8_t kr[DNSSEC_DNSKEY_RDATA_MAX];
+            size_t krl = sizeof(kr);
+            bool priv = false, act = true;
+            if (!c->p->keyfind(c->p->keyfind_ud, h.alg, h.tag, kr, &krl, &priv, &act) || krl < 5 || kr[2] != 3 || kr[3] != h.alg) continue;
+            char em[160];
+            EVP_PKEY *pub = dns_dnssec_pubkey_from_dnskey(kr, krl, em, sizeof(em));
+            if (!pub) continue;
+            c->kn_pub[c->nkn_pub++] = pub;
+            zs_kn_t *n = &c->kn[c->nkn++];
+            n->alg = h.alg; n->tag = h.tag; n->flags = (uint16_t)((unsigned)kr[0] << 8 | kr[1]); n->pub = pub;
+            n->published = false; n->pubonly = !priv; n->zone_key = (n->flags & ZD_KEYFLAG_ZONE) != 0; n->active_now = act;
+        }
+    }
     return true;
 }
 
@@ -918,7 +1026,7 @@ int zs_sign_zone(const zone_arena_t *arena, const char *domain, const zs_params_
     if (!prepare_names(c) || !collect(c, &c->z) || !setup_keys(c)) goto out;
     if (!find_apex_soa(c)) { emsg(err, errlen, "the SOA record is not complete"); goto out; }
     c->nsec_ttl = c->soa_ttl < c->soa_minimum ? c->soa_ttl : c->soa_minimum;     /* RFC 9077 sections 3.1 - 3.3 (BIND 9.20: the same) */
-    if (!build_candidates(c)) goto out;
+    if (!build_candidates(c) || !build_kn(c)) goto out;
     types = malloc(ZS_TYPES_CAP * sizeof(*types));
     uint8_t *bm = malloc(ZD_BITMAP_MAX + 16);
     if (!types || !bm) { free(bm); emsg(err, errlen, "out of memory"); goto out; }

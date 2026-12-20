@@ -745,6 +745,23 @@ static void test_vectors(void) {
 /* signatures of the input: kept, forged, due, retired, removed                                          */
 /* ---------------------------------------------------------------------------------------------- */
 
+static size_t count_lines(const char *text, const char *a, const char *b);
+static uint8_t g_kf_alg;
+static uint16_t g_kf_tag;
+static const uint8_t *g_kf_rd;
+static size_t g_kf_rdlen;
+static bool g_kf_priv;
+static bool g_kf_active = true;
+static bool kf_find(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *active) {
+    (void)ud;
+    if (alg != g_kf_alg || tag != g_kf_tag) return false;
+    memcpy(rdata, g_kf_rd, g_kf_rdlen);
+    *rdlen = g_kf_rdlen;
+    *has_private = g_kf_priv;
+    *active = g_kf_active;
+    return true;
+}
+
 static void test_reuse(void) {
     printf("[TEST] RRSIGs of the input: kept when valid, dropped when forged, due, expired or of a removed key (BIND -i, -R)...\n");
     reset_keys();
@@ -837,12 +854,38 @@ static void test_reuse(void) {
     pr.refresh = 0;
     CHECK(do_sign(again_in, "example.com.", &pr, &sc, &st, err, sizeof(err)) == 0 && st.sigs_new == nsig && st.sigs_kept == 0);
     free(sc.out.p);
-    /* not yet valid: the clock is before the inception of the signatures */
+    {   /* the TTL of an RRSIG is the TTL of the RRset, but not more than the validity (BIND 9.20 signset()) */
+        zs_params_t pv = p;
+        pv.inception = T0 - 50;
+        pv.expiration = T0 + 50;
+        sinkc_t sv = { 0 };
+        zs_stats_t stv;
+        char errv[128];
+        CHECK(do_sign(ZSMALL, "example.com.", &pv, &sv, &stv, errv, sizeof(errv)) == 0);
+        CHECK(has_line(sv.out.p, "example.com. 100 IN RRSIG SOA 13 2 3600", NULL) && !has_line(sv.out.p, "example.com. 3600 IN RRSIG", NULL));
+        free(sv.out.p);
+    }
+    /* the boundary of the refresh window (BIND 9.20: a signature is kept when expiration - now >= the interval; "refresh = now + cycle > expiration") */
+    pr = p;
+    pr.now = T0 + 2592000 - 1000;                                          /* the signatures have 1000 s left */
+    pr.inception = pr.now - 3600;
+    pr.expiration = pr.now + 2592000;
+    pr.refresh = 1000;
     memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(again_in, "example.com.", &pr, &sc, &st, err, sizeof(err)) == 0 && st.sigs_kept == nsig && st.sigs_new == 0);       /* exactly the interval left: kept */
+    free(sc.out.p);
+    pr.refresh = 1001;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(again_in, "example.com.", &pr, &sc, &st, err, sizeof(err)) == 0 && st.sigs_new == nsig && st.sigs_kept == 0);       /* one second less: made again */
+    free(sc.out.p);
+    /* not yet valid: the clock is before the inception of the signatures.  BIND 9.20 keeps them (and, with no signature made, the zone does not verify now: dnssec-signzone -P writes it) */
+    memset(&sc, 0, sizeof(sc));
+    pr = p;
     pr.now = T0 - 7200;
     pr.inception = pr.now - 3600;
     pr.expiration = pr.now + 2592000;
-    CHECK(do_sign(again_in, "example.com.", &pr, &sc, &st, err, sizeof(err)) == 0 && st.sigs_new == nsig && st.sigs_kept == 0);
+    CHECK(do_sign(again_in, "example.com.", &pr, &sc, &st, err, sizeof(err)) == 0 && st.sigs_kept == nsig && st.sigs_new == 0 && st.sigs_dropped == 0);
+    CHECK(do_verify(sc.out.p, "example.com.", pr.now, &(zv_stats_t){0}, NULL) == 1);
     free(sc.out.p);
     /* --no-reuse */
     memset(&sc, 0, sizeof(sc));
@@ -871,13 +914,84 @@ static void test_reuse(void) {
     CHECK(count(sc.out.p, tg) == count(two_keys, tg) - 0);
     CHECK(do_verify(sc.out.p, "example.com.", T0, &(zv_stats_t){0}, NULL) == 0);
     free(sc.out.p);
-    /* the key is removed from the zone: its signatures go (BIND -R) */
+    /* the key is removed from the zone (no DNSKEY, no key file): BIND drops the signatures it cannot find the key of ("private dnskey not found") */
     zs_params_t p4;
     base_params(&p4, k, 1);
+    char *no_k2 = drop_lines(two_in, " IN DNSKEY 256 ");
     memset(&sc, 0, sizeof(sc));
-    CHECK(do_sign(two_in, "example.com.", &p4, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(do_sign(no_k2, "example.com.", &p4, &sc, &st, err, sizeof(err)) == 0);
     CHECK(!has(sc.out.p, tg) && st.sigs_dropped > 0 && do_verify(sc.out.p, "example.com.", T0, &(zv_stats_t){0}, NULL) == 0);
     free(sc.out.p);
+    /* ... but a key file of the key directory makes it a key that is known (BIND keythatsigned()): its good signatures stay, with -R they go, the signatures of a key that has no private
+     * key (offline) stay whatever they are, -Q drops what an inactive key made */
+    g_kf_alg = g_zk[k2].alg; g_kf_tag = g_zk[k2].tag; g_kf_rd = g_zk[k2].dnskey; g_kf_rdlen = g_zk[k2].dnskey_len; g_kf_priv = true;
+    zs_params_t p5 = p4;
+    p5.keyfind = kf_find;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(no_k2, "example.com.", &p5, &sc, &st, err, sizeof(err)) == 0 && count(sc.out.p, tg) == count(two_keys, tg) && st.sigs_dropped <= 2);          /* (the signatures over the DNSKEY RRset, which changed, are made again or dropped) */
+    free(sc.out.p);
+    p5.remove_orphans = true;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(no_k2, "example.com.", &p5, &sc, &st, err, sizeof(err)) == 0 && !has(sc.out.p, tg) && st.sigs_dropped > 0);
+    free(sc.out.p);
+    p5.remove_orphans = false;
+    {   /* a signature that no longer verifies (the RRset changed): with the private key it is dropped, without it it stays (the key is offline) */
+        char *chg = replace_once(no_k2, "ns1.example.com. 3600 A 192.0.2.1\n", "ns1.example.com. 3600 A 192.0.2.77\n");
+        memset(&sc, 0, sizeof(sc));
+        size_t a0 = count_lines(two_keys, "IN RRSIG A ", tg);
+        CHECK(a0 >= 2);
+        CHECK(do_sign(chg, "example.com.", &p5, &sc, &st, err, sizeof(err)) == 0 && count_lines(sc.out.p, "IN RRSIG A ", tg) == a0 - 1 && st.sigs_dropped >= 1);
+        free(sc.out.p);
+        g_kf_priv = false;
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(chg, "example.com.", &p5, &sc, &st, err, sizeof(err)) == 0 && count_lines(sc.out.p, "IN RRSIG A ", tg) == a0 && has(sc.out.p, "192.0.2.77"));
+        free(sc.out.p);
+        g_kf_priv = true;
+        free(chg);
+    }
+    {   /* signatures of a key nobody knows, valid in the future: kept (BIND: "dnskey not found" and not expired), with -R they go; an expired one goes in any case */
+        zs_params_t pf = p4;
+        pf.now = T0 - 7200;
+        pf.inception = pf.now - 3600;
+        pf.expiration = pf.now + 2592000;
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(no_k2, "example.com.", &pf, &sc, &st, err, sizeof(err)) == 0 && has(sc.out.p, tg));
+        free(sc.out.p);
+        pf.remove_orphans = true;
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(no_k2, "example.com.", &pf, &sc, &st, err, sizeof(err)) == 0 && !has(sc.out.p, tg));
+        free(sc.out.p);
+    }
+    free(no_k2);
+    /* -Q: the signatures of a key that is no longer active (its timing metadata) are removed */
+    g_zk[k2].inactive = true;
+    zs_key_t k2copy = g_zk[k2];
+    k2copy.active = false;
+    zs_key_t two_keys_arr[2] = { g_zk[k], k2copy };
+    zs_params_t p6;
+    base_params(&p6, k, 2);
+    p6.keys = two_keys_arr;
+    p6.mode = ZS_MODE_CSK;
+    p6.remove_inactive = true;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(two_in, "example.com.", &p6, &sc, &st, err, sizeof(err)) == 0 && !has(sc.out.p, tg) && st.sigs_dropped > 0);
+    free(sc.out.p);
+    p6.remove_inactive = false;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(two_in, "example.com.", &p6, &sc, &st, err, sizeof(err)) == 0 && has(sc.out.p, tg));
+    free(sc.out.p);
+    /* a key that is only in the DNSKEY RRset (no key named for it, no file) has no timing metadata: BIND takes it for inactive, -Q drops its signatures */
+    zs_params_t p7;
+    base_params(&p7, k, 1);
+    p7.remove_inactive = true;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(two_in, "example.com.", &p7, &sc, &st, err, sizeof(err)) == 0 && !has(sc.out.p, tg) && st.sigs_dropped > 0);
+    free(sc.out.p);
+    p7.remove_inactive = false;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(two_in, "example.com.", &p7, &sc, &st, err, sizeof(err)) == 0 && has(sc.out.p, tg));
+    free(sc.out.p);
+    g_zk[k2].inactive = false;
     free(two_keys); free(two_in); free(again_in); free(signed1); free(line);
 }
 

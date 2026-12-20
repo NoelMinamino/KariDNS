@@ -110,4 +110,29 @@ int dns_dnssec_verify(EVP_PKEY *pubkey, uint8_t alg, const uint8_t *data, size_t
 int dns_nsec3_hash(EVP_MD_CTX *md, const uint8_t *owner_wire, size_t owner_len, const uint8_t *salt, size_t salt_len,
                    uint32_t iterations, uint8_t out[20]);
 
+/* ---- the timing metadata of a key file (BIND 9.20 lib/dns/dst_api.c, dnssec.c: dns_dnssec_keyactive(), dns_dnssec_get_hints(), syncpublish(), syncdelete()) ----
+ * Lines of a .private file ("Publish: 20261220000000") or the comments of a .key file ("; Publish: ...").  The key states of dnssec-policy (.state files) are not read. */
+typedef struct {
+    int major, minor;                  /* "Private-key-format: v1.3" (0, 0: no such line); 1.2 and older keys have no metadata: every key is taken to be active */
+    bool has_created, has_publish, has_activate, has_revoke, has_inactive, has_delete, has_syncpublish, has_syncdelete;
+    uint32_t created, publish, activate, revoke, inactive, del, syncpublish, syncdelete;
+} dns_dnssec_keymeta_t;
+
+typedef struct {
+    bool publish, sign, revoke, remove;
+    uint32_t prepublish;               /* the key is published and its activation is this many seconds away (0: none) */
+    bool revoke_flag;                  /* the key is published and to be revoked: it gets the REVOKE flag and signs the DNSKEY RRset */
+} dns_dnssec_hints_t;
+
+/* Reads the metadata of a key file text; fields that are not there stay unset */
+void dns_dnssec_keymeta_parse(const char *text, size_t len, dns_dnssec_keymeta_t *m);
+/* dns_dnssec_keyactive(): not removed, and (published and revoked, or activated and not inactivated) */
+bool dns_dnssec_keymeta_active(const dns_dnssec_keymeta_t *m, uint32_t now);
+/* dns_dnssec_get_hints() */
+void dns_dnssec_keymeta_hints(const dns_dnssec_keymeta_t *m, uint32_t now, dns_dnssec_hints_t *h);
+/* CDS / CDNSKEY: SyncPublish is in the past and SyncDelete is not set or not before now; SyncDelete is in the past (not in 1.2 and older key files) */
+bool dns_dnssec_keymeta_syncpublish(const dns_dnssec_keymeta_t *m, uint32_t now);
+bool dns_dnssec_keymeta_syncdelete(const dns_dnssec_keymeta_t *m, uint32_t now);
+
+
 #endif /* DNS_DNSSEC_KEY_H */

@@ -338,6 +338,27 @@ run kz5 "$SZ" sign -z -K kd --now $NOW example.com inrvk.zone okz5.zone
 expect "sign: the revoked key is found by the file of the key before it was revoked" 0 kz5 'verified'
 [ "$(grep -c ' IN RRSIG DNSKEY ' okz5.zone)" = 2 ] && pass "the revoked key and the zone-signing key sign the DNSKEY RRset" || fail "revoked key from the key directory"
 
+# the signatures of a key that the zone no longer has: kept while they are good when a key file in the key directory makes the key known (BIND keythatsigned()); -R drops them, so does -Q
+# when the key file says the key is no longer active
+mkdir kd2
+"$SZ" keygen -a 13 --dir kd2 example.com > kd2.stem 2>/dev/null; old=$(cat kd2.stem)
+{ grep -v ' IN DNSKEY ' in.zone; for f in kd/$ksk.key kd/$zsk.key kd2/$old.key; do grep -v '^;' $f | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; done; } > in3.zone
+run rt1 "$SZ" sign -z --key kd/$ksk.private --key kd/$zsk.private --key kd2/$old.private --now $NOW example.com in3.zone ort1.zone; expect "retained: signed with a third key" 0 rt1 'verified'
+oldtag=$(echo $old | sed 's/.*+0*//')
+grep -v " IN DNSKEY 256 3 13 $(grep -v '^;' kd2/$old.key | awk '{print $NF}')\$" ort1.zone > ort1b.zone
+[ "$(grep -c " $oldtag example.com\. " ort1b.zone)" -gt 5 ] && pass "the third key's signatures are in the zone" || fail "no signatures of the third key"
+run rt2 "$SZ" sign -z -K kd2 --key kd/$ksk.private --key kd/$zsk.private --now $NOW example.com ort1b.zone ort2.zone
+grep -q " $oldtag example.com\. " ort2.zone && pass "a key file of the key directory: the signatures of the key are kept" || fail "retained: key file, signatures kept"
+run rt3 "$SZ" sign -z -R -K kd2 --key kd/$ksk.private --key kd/$zsk.private --now $NOW example.com ort1b.zone ort3.zone
+grep -q " $oldtag example.com\. " ort3.zone && fail "-R: the signatures of an unpublished key are kept" || pass "-R: the signatures of a key that is not in the zone are removed"
+run rt4 "$SZ" sign -z -K /nonexistent --key kd/$ksk.private --key kd/$zsk.private --now $NOW example.com ort1b.zone ort4.zone
+grep -q " $oldtag example.com\. " ort4.zone && fail "no key file: the signatures are kept" || pass "no key file for the key: its signatures are dropped (private dnskey not found)"
+sed -i.bak "s/^Private-key-format: v1.2/Private-key-format: v1.3\nCreated: 20200101000000\nPublish: 20200101000000\nActivate: 20200101000000\nInactive: 20210101000000/" kd2/$old.private 2>/dev/null || perl -pi -e 's/^Private-key-format: v1.2/Private-key-format: v1.3\nCreated: 20200101000000\nPublish: 20200101000000\nActivate: 20200101000000\nInactive: 20210101000000/' kd2/$old.private
+run rt5 "$SZ" sign -z -Q -K kd2 --key kd/$ksk.private --key kd/$zsk.private --now $NOW example.com ort1b.zone ort5.zone
+grep -q " $oldtag example.com\. " ort5.zone && fail "-Q: the signatures of an inactive key are kept" || pass "-Q: the signatures of a key whose Inactive time has passed are removed"
+run rt6 "$SZ" sign -z -K kd2 --key kd/$ksk.private --key kd/$zsk.private --now $NOW example.com ort1b.zone ort6.zone
+grep -q " $oldtag example.com\. " ort6.zone && pass "without -Q the signatures of the inactive key stay" || fail "inactive key, no -Q"
+
 echo "[TEST] every algorithm"
 # a zone that has the DNSKEY of the key (the DNSKEY RRset is the input's)
 zone_with_key() { grep -v ' IN DNSKEY ' in.zone > "$2"; grep -v '^;' "kd/$1.key" | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/' >> "$2"; }

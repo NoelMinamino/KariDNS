@@ -813,6 +813,7 @@ static char *key_sibling(const char *path, const char *ext) {
     return r;
 }
 
+static uint32_t g_now;                      /* the clock, for the timing metadata of key files */
 static int g_kdfd = -1;                     /* the key directory (-K) */
 static const char *g_keyzone;               /* the zone name of the key file names */
 static dns_dnssec_key_t g_dirpk[ZS_MAX_KEYS];   /* the keys keyload_dir() found */
@@ -851,7 +852,7 @@ static const char *split_out_path(const char *path, char **dir) {
 
 /* The key directory (-K): the private key of a DNSKEY of the zone is K<zone>+aaa+ttttt.private there (BIND dnssec-signzone without keys on the command line).  The directory was opened
  * before the sandbox; here the file is opened below it. */
-static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t rl, unsigned flags, dns_dnssec_key_t *k) {
+static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t rl, unsigned flags, dns_dnssec_key_t *k, dns_dnssec_keymeta_t *meta) {
     char name[600];
     snprintf(name, sizeof(name), "K%s+%03u+%05u.private", g_keyzone, alg, tag);
     int fd = openat(g_kdfd, name, O_RDONLY | O_CLOEXEC);
@@ -862,6 +863,7 @@ static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t r
     if (!text) return false;
     char err[SZ_ERR];
     bool ok = dns_dnssec_key_parse(text, tl, NULL, k, err, sizeof(err)) == 0;
+    dns_dnssec_keymeta_parse(text, tl, meta);
     OPENSSL_cleanse(text, tl);
     free(text);
     if (!ok) { warnf("%s: %s", name, err); return false; }
@@ -880,29 +882,68 @@ static bool keyload_dir(void *ud, uint8_t alg, uint16_t tag, const uint8_t *rd, 
     if (g_kdfd < 0 || g_ndirpk >= ZS_MAX_KEYS) return false;
     unsigned flags = (unsigned)rd[0] << 8 | rd[1];
     dns_dnssec_key_t *k = &g_dirpk[g_ndirpk];
-    bool found = try_key_file(alg, tag, rd, rl, flags, k);
+    dns_dnssec_keymeta_t meta;
+    bool found = try_key_file(alg, tag, rd, rl, flags, k, &meta);
     if (!found && (flags & ZD_KEYFLAG_REVOKE)) {
         /* BIND: a revoked key whose file is not there may have been revoked by named: the file of the key as it was before (dns_dnssec_keylistfromrdataset) */
         uint8_t un[DNSSEC_DNSKEY_RDATA_MAX];
         memcpy(un, rd, rl);
         un[0] = (uint8_t)((flags & ~(unsigned)ZD_KEYFLAG_REVOKE) >> 8);
         un[1] = (uint8_t)(flags & ~(unsigned)ZD_KEYFLAG_REVOKE);
-        found = try_key_file(alg, dns_dnssec_key_tag(un, rl), rd, rl, flags, k);
+        found = try_key_file(alg, dns_dnssec_key_tag(un, rl), rd, rl, flags, k, &meta);
     }
     if (!found) return false;
     report_key_warnings(k);
     char err[SZ_ERR];
     if (!zs_key_init(out, k->pkey, k->algorithm, (uint16_t)flags, NULL, 0, true, true, err, sizeof(err))) { warnf("%s", err); dns_dnssec_key_free(k); return false; }
+    out->inactive = !dns_dnssec_keymeta_active(&meta, g_now);
     g_ndirpk++;
+    return true;
+}
+
+/* The key file of a key that a signature of the input names (BIND keythatsigned()): K<zone>+aaa+ttttt.key says what the key is, the .private file next to it that it is not only a public key */
+static bool keyfind_dir(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *active) {
+    (void)ud;
+    if (g_kdfd < 0) return false;
+    char name[600];
+    snprintf(name, sizeof(name), "K%s+%03u+%05u.key", g_keyzone, alg, tag);
+    int fd = openat(g_kdfd, name, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    size_t kl = 0;
+    char *kt = read_fd_all(fd, SZ_KEYS_MAX, &kl);
+    close(fd);
+    if (!kt) return false;
+    uint8_t krd[DNSSEC_DNSKEY_RDATA_MAX];
+    size_t krl = 0;
+    bool ok = dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, NULL, 0) && krd[3] == alg && dns_dnssec_key_tag(krd, krl) == tag;
+    dns_dnssec_keymeta_t meta;
+    dns_dnssec_keymeta_parse(kt, kl, &meta);
+    free(kt);
+    if (!ok) return false;
+    memcpy(rdata, krd, krl);
+    *rdlen = krl;
+    snprintf(name, sizeof(name), "K%s+%03u+%05u.private", g_keyzone, alg, tag);
+    int pf = openat(g_kdfd, name, O_RDONLY | O_CLOEXEC);
+    *has_private = pf >= 0;
+    if (pf >= 0) {                                      /* the metadata of the private file win (a .key file has them as comments too) */
+        size_t pl = 0;
+        char *pt = read_fd_all(pf, SZ_KEYS_MAX, &pl);
+        close(pf);
+        if (pt) { dns_dnssec_keymeta_parse(pt, pl, &meta); OPENSSL_cleanse(pt, pl); free(pt); }
+    }
+    *active = dns_dnssec_keymeta_active(&meta, g_now);
     return true;
 }
 
 static void add_private_key(const char *text, size_t tl, unsigned flags, bool active, bool published, const char *what) {
     if (g_nkeys >= ZS_MAX_KEYS) die("more than %d keys", ZS_MAX_KEYS);
+    dns_dnssec_keymeta_t meta;
+    dns_dnssec_keymeta_parse(text, tl, &meta);
     char err[SZ_ERR];
     if (dns_dnssec_key_parse(text, tl, NULL, &g_pk[g_nkeys], err, sizeof(err)) != 0) die("%s: %s", what, err);
     report_key_warnings(&g_pk[g_nkeys]);
     if (!zs_key_init(&g_keys[g_nkeys], g_pk[g_nkeys].pkey, g_pk[g_nkeys].algorithm, (uint16_t)flags, NULL, 0, active, published, err, sizeof(err))) die("%s: %s", what, err);
+    g_keys[g_nkeys].inactive = !dns_dnssec_keymeta_active(&meta, g_now);
     g_nkeys++;
 }
 
@@ -957,8 +998,11 @@ static int cmd_sign(int argc, char **argv) {
     const char *keydir = ".";
     bool have_keyttl = false;
     uint32_t keyttl = 0;
-    while ((c = getopt_long(argc, argv, "hk:xzPK:T:", lo, NULL)) != -1) {
+    bool opt_R = false, opt_Q = false;
+    while ((c = getopt_long(argc, argv, "hk:xzPK:T:RQ", lo, NULL)) != -1) {
         switch (c) {
+        case 'R': opt_R = true; break;
+        case 'Q': opt_Q = true; break;
         case 'K': keydir = optarg; break;
         case 'T': keyttl = (uint32_t)opt_uint("-T", optarg, 0x7FFFFFFFu); have_keyttl = true; break;
         case O_KEY: kf_add(&kf, optarg, false); break;
@@ -1017,6 +1061,7 @@ static int cmd_sign(int argc, char **argv) {
     if (nsec3 && salt_len > 0) warnf("an NSEC3 salt: RFC 9276 section 3.1 says a salt SHOULD NOT be used");
     if (nsec3 && optout) warnf("opt-out: RFC 9276 recommends it only for very large, sparsely signed zones");
     if (!have_now) now = (uint32_t)time(NULL);
+    g_now = now;
     if (!have_inc) inception = now - 3600;                      /* BIND 9.20: now - 1 hour (measured) */
     if (!have_exp) expiration = have_validity ? (uint32_t)(now + validity) : (uint32_t)(inception + 2592000u);   /* BIND 9.20: 30 days after the start */
     if (!have_refresh) refresh = (uint32_t)((uint32_t)(expiration - inception) / 4);     /* BIND 9.20: a quarter of the validity */
@@ -1061,10 +1106,10 @@ static int cmd_sign(int argc, char **argv) {
     kf_free(&kf);
     kf_free(&pubkf);
     warm_up(g_keys, g_nkeys);
-    if (g_nkeys == 0) {                                 /* no key named: the keys of the DNSKEY RRset of the zone are looked for in the key directory (opened here: in the sandbox it is all that is left of it) */
-        g_kdfd = open(keydir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (g_kdfd < 0) die("%s: %s", keydir, strerror(errno));
-    }
+    /* the key directory (opened here: in the sandbox it is all that is left of it): with no key named, the keys of the DNSKEY RRset of the zone are looked for in it, and the keys that
+     * signatures of the input name, whichever keys are named */
+    g_kdfd = open(keydir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (g_kdfd < 0 && g_nkeys == 0) die("%s: %s", keydir, strerror(errno));
 
     /* the output: a new file in the directory of the output path, renamed over it when the zone is signed and verified (rename(2) is atomic: a run that fails
      * leaves what was there; a symbolic link is replaced, never followed).  The directory is opened here: in the sandbox it is all that is left of the file system. */
@@ -1115,7 +1160,9 @@ static int cmd_sign(int argc, char **argv) {
     memset(&p, 0, sizeof(p));
     p.keys = g_keys;
     p.nkeys = g_nkeys;
-    if (g_kdfd >= 0) p.keyload = keyload_dir;
+    if (g_kdfd >= 0) { p.keyload = keyload_dir; p.keyfind = keyfind_dir; }
+    p.remove_orphans = opt_R;
+    p.remove_inactive = opt_Q;
     p.dnskey_ttl_set = have_keyttl;
     p.dnskey_ttl = keyttl;
     p.mode = mode;

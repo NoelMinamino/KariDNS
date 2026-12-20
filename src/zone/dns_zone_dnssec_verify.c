@@ -88,7 +88,7 @@ static bool check_sig(vctx_t *c, const zd_sigent_t *se, const zone_canon_rr_t *s
     if (zone_canon_name_wire_cmp(h.signer, h.signer_len, c->apex, c->apex_len) != 0) { snprintf(why, ZV_WHY, "the signer is not the zone apex"); return false; }
     if (h.labels != labels) { snprintf(why, ZV_WHY, "Labels is %u, the owner has %u (RFC 4034 section 3.1.3)", h.labels, labels); return false; }
     if (zd_serial_gt(h.inception, c->now)) { snprintf(why, ZV_WHY, "(key %u): the inception is in the future", h.tag); return false; }
-    if (!zd_serial_gt(h.expiration, c->now)) { snprintf(why, ZV_WHY, "(key %u): expired", h.tag); return false; }
+    if (zd_serial_gt(c->now, h.expiration)) { snprintf(why, ZV_WHY, "(key %u): expired", h.tag); return false; }
     if (zd_serial_gt(h.inception, h.expiration)) { snprintf(why, ZV_WHY, "(key %u): the expiration is before the inception", h.tag); return false; }
     bool have = false, refused = false;
     for (size_t i = 0; i < c->nkeys; i++) {
