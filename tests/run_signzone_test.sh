@@ -446,6 +446,12 @@ grep -c . ofm3.zone > /dev/null; [ "$(grep -c ' IN SOA' ofm3.zone)" = 1 ] && [ "
 run fm4 "$SZ" sign -O raw -o example.com -f ofm4.zone in.zone kd/$ksk kd/$zsk; expect "-O raw is refused" 1 fm4 'unknown file format: raw'
 "$SZ" sign -x -D --now $NOW -o example.com -f ofm5.zone in.zone kd/$ksk kd/$zsk >/dev/null 2>&1
 [ "$(perl "$HERE/signzone_flat.pl" ofm5.zone | awk '{print $4}' | sort -u | tr '\n' ' ')" = "NSEC RRSIG " ] && pass "-D: only the DNSSEC records (RRSIG, NSEC), not the zone" || fail "-D content"
+# -D with --zonemd: the ZONEMD RR is one the signer makes (as the NSEC RRs), so it is in the output: the zone and the output together (the use of -D, $INCLUDEd) verify with the ZONEMD checked
+grep -v '^www 200' in.zone > in5z.zone                     # (one TTL for the RRset: the signer would set it, and the digest is of the zone it made)
+"$SZ" sign -x -D --zonemd sha384 --now $NOW -o example.com -f ofm5z.zone in5z.zone kd/$ksk kd/$zsk >/dev/null 2>&1
+{ cat in5z.zone; printf '$INCLUDE %s/ofm5z.zone\n' "$PWD"; } > ofm5zc.zone
+grep -q ' ZONEMD ' ofm5z.zone && pass "-D --zonemd: the ZONEMD RR is in the output" || fail "-D --zonemd: no ZONEMD RR in the output"
+run fm5v "$SZ" verify --strict --now $NOW -o example.com ofm5zc.zone; expect "-D --zonemd: the zone and the output together verify --strict (the digest included)" 0 fm5v 'Zone fully signed|The zone is'
 run fm6 "$SZ" sign -D -N increment -o example.com -f ofm6.zone in.zone kd/$ksk kd/$zsk; expect "-D with -N" 1 fm6 'option -D can only be used with "-N keep"'
 run fm7 "$SZ" sign -D -M 1000 -o example.com -f ofm7.zone in.zone kd/$ksk kd/$zsk;       expect "-D with -M" 1 fm7 'option -D cannot be used with -M'
 echo "[TEST] \$INCLUDE: any path, read before the sandbox (BIND dnssec-signzone)"

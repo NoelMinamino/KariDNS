@@ -1308,6 +1308,7 @@ typedef struct {
     zmf_t w;                   /* the zone text in the layout of BIND */
     bool dnssec_only;          /* -D: only the RRSIG, NSEC, NSEC3, NSEC3PARAM RRs (and the DNSKEY RRs of smart signing) */
     bool smart;
+    bool zonemd;               /* --zonemd: the ZONEMD RR is made by the signer, so -D writes it like the NSEC RRs: the RRSIG over it and the type in the NSEC bitmaps are written, and without the RR the zone and the output together do not verify */
     zmf_t wv;                  /* -D: the whole zone, in memory: what the verification reads (BIND verifies its database, not the file) */
     bool have_wv;
 } sink_ctx_t;
@@ -1316,7 +1317,7 @@ typedef struct {
 static int sink_put(sink_ctx_t *s, const char *owner, uint32_t ttl, const char *type, const char *rdata) {
     if (s->have_wv && zmf_rr(&s->wv, owner, ttl, type, rdata) != 0) return -1;
     if (s->dnssec_only && strcmp(type, "RRSIG") != 0 && strcmp(type, "NSEC") != 0 && strcmp(type, "NSEC3") != 0 && strcmp(type, "NSEC3PARAM") != 0 &&
-        !(s->smart && strcmp(type, "DNSKEY") == 0))
+        !(s->smart && strcmp(type, "DNSKEY") == 0) && !(s->zonemd && strcmp(type, "ZONEMD") == 0))
         return 0;
     return zmf_rr(&s->w, owner, ttl, type, rdata);
 }
@@ -2423,7 +2424,7 @@ static int cmd_sign(int argc, char **argv) {
     p.sign_flags = det ? DNSSEC_SIGN_DETERMINISTIC : 0;
     p.threads = nloops;
     p.no_reuse = noreuse;
-    sink_ctx_t sc = { .out = out, .dnssec_only = opt_D, .smart = opt_S };
+    sink_ctx_t sc = { .out = out, .dnssec_only = opt_D, .smart = opt_S, .zonemd = zonemd != 0 };
     zmf_init(&sc.w, out, fmt_full, opt_D);
     char *vbuf = NULL;
     size_t vlen = 0;
