@@ -434,6 +434,8 @@ sub build_scenario_response {
         unclosed-label rdata-short-a rdata-short-aaaa rdata-soa-truncated
         rdata-mx-truncated rdata-txt-len-mismatch rdata-svcb-overflow
         rdata-opt-truncated cookie-badcookie truncated-tc
+        rdata-privdns-label rdata-privdns-ptr rdata-privdns-unterm rdata-privdns-ok rdata-privoid-formerr
+        rdata-dnskey-empty rdata-key-nokey-data rdata-rrsig-nosig rdata-rrsig-signer-ptr rdata-rrsig-signer-ptr-ok rdata-rrsig-labels rdata-sig-nosig
         rcode-noerror rcode-formerr rcode-servfail rcode-nxdomain rcode-notimp
         rcode-refused rcode-yxdomain rcode-yxrrset rcode-nxrrset rcode-notauth
         rcode-notzone rcode-dsotypeni rcode-unassigned-12 rcode-unassigned-13
@@ -571,6 +573,18 @@ sub build_scenario_response {
             "  rdata-txt-len-mismatch.$display_zone    - TXT string length exceeds RDLENGTH",
             "  rdata-svcb-overflow.$display_zone       - SVCB TargetName length exceeds RDLENGTH",
             "  rdata-opt-truncated.$display_zone       - Truncated OPT record option data",
+            "  rdata-privdns-label.$display_zone       - DNSKEY alg 253 whose key starts with an extended label type",
+            "  rdata-privdns-ptr.$display_zone         - DNSKEY alg 253 whose key starts with a compression pointer",
+            "  rdata-privdns-unterm.$display_zone      - DNSKEY alg 253 whose key name does not end",
+            "  rdata-privdns-ok.$display_zone          - DNSKEY alg 253 with a name and a key (valid)",
+            "  rdata-privoid-formerr.$display_zone     - DNSKEY alg 254 whose OID ends in an octet with the high bit set",
+            "  rdata-dnskey-empty.$display_zone        - DNSKEY without a key (4 octets)",
+            "  rdata-key-nokey-data.$display_zone      - KEY with the no-key flags and a key field",
+            "  rdata-rrsig-nosig.$display_zone         - RRSIG without a signature",
+            "  rdata-rrsig-signer-ptr.$display_zone    - RRSIG whose signer is a compression pointer to the 4-label question name (Labels 2)",
+            "  rdata-rrsig-signer-ptr-ok.$display_zone - RRSIG whose signer is a compression pointer to the question name (Labels 3)",
+            "  rdata-rrsig-labels.$display_zone        - RRSIG whose signer has more labels than its Labels field",
+            "  rdata-sig-nosig.$display_zone           - SIG without a signature",
             "",
             "[EDNS0 (RFC 6891) Boundary & Violations]",
             "  multi-opt.$display_zone                 - Multiple (2) OPT pseudo-RRs in Additional section",
@@ -1187,6 +1201,28 @@ sub build_scenario_response {
         my $pkt = $id_raw . pack('n5', 0x8400, 1, 1, 0, 0);
         $pkt .= $question_wire;
         $pkt .= $qname_wire . pack('nnNn', 64, 1, 300, 8) . pack('n', 1) . "\x14target";
+        return $pkt;
+    }
+    # The key and signature types as BIND 9.20 decodes them (key_25.c, rrsig_46.c, sig_24.c, rdata.c check_private(); RFC 4034 appendix A.1.1)
+    my %KEYSIG = (
+        'rdata-privdns-label'    => [48, pack('nCC', 256, 3, 253) . "\x40"],
+        'rdata-privdns-ptr'      => [48, pack('nCC', 256, 3, 253) . "\xc0\x0c"],
+        'rdata-privdns-unterm'   => [48, pack('nCC', 256, 3, 253) . "\x07example"],
+        'rdata-privdns-ok'       => [48, pack('nCC', 256, 3, 253) . "\x07example\x00\x01\x02"],
+        'rdata-privoid-formerr'  => [48, pack('nCC', 256, 3, 254) . "\x05\x06\x03\x2a\x86\x80"],
+        'rdata-dnskey-empty'     => [48, pack('nCC', 256, 3, 13)],
+        'rdata-key-nokey-data'   => [25, pack('nCC', 0xc100, 3, 13) . "\x01\x02"],
+        'rdata-rrsig-nosig'      => [46, pack('nCCNNNn', 1, 13, 2, 300, 0x7259f000, 0x5e0be100, 1) . "\x07example\x00"],
+        'rdata-rrsig-signer-ptr' => [46, pack('nCCNNNn', 1, 13, 2, 300, 0x7259f000, 0x5e0be100, 1) . "\xc0\x0c\x01\x02"],
+        'rdata-rrsig-signer-ptr-ok' => [46, pack('nCCNNNn', 1, 13, 3, 300, 0x7259f000, 0x5e0be100, 1) . "\xc0\x0c\x01\x02"],
+        'rdata-rrsig-labels'     => [46, pack('nCCNNNn', 1, 13, 0, 300, 0x7259f000, 0x5e0be100, 1) . "\x01a\x07example\x00\x01\x02"],
+        'rdata-sig-nosig'        => [24, pack('nCCNNNn', 1, 13, 2, 300, 0x7259f000, 0x5e0be100, 1) . "\x07example\x00"],
+    );
+    if (my $ks = $KEYSIG{$scenario}) {
+        my ($t, $rd) = @$ks;
+        my $pkt = $id_raw . pack('n5', 0x8400, 1, 1, 0, 0);
+        $pkt .= $question_wire;
+        $pkt .= $qname_wire . pack('nnNn', $t, 1, 300, length $rd) . $rd;
         return $pkt;
     }
     if ($scenario eq 'rdata-opt-truncated') {

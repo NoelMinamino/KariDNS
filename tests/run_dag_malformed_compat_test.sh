@@ -122,6 +122,21 @@ done
 for spec in rdata-opt-truncated:8 opt-option-len-overflow:6; do
     run "${spec%%:*}";  has "$MAL" && has ";; WARNING: Message has ${spec##*:} extra bytes at end" && hasnt "OPT PSEUDOSECTION" && ok
 done
+# KEY / DNSKEY / RRSIG / SIG as BIND 9.20 decodes them (key_25.c, rrsig_46.c, sig_24.c, check_private(): RFC 4034 appendix A.1.1; dig 9.20.30):
+# a name error or FORMERR makes the message unusable, running out of data is malformed
+run rdata-privdns-label;    has ";; Got bad packet: bad label type" && hasnt "Got answer" && ok
+run rdata-privdns-ptr;      has ";; Got bad packet: disallowed (by application policy)" && hasnt "Got answer" && ok
+run rdata-privoid-formerr;  has ";; Got bad packet: FORMERR" && hasnt "Got answer" && ok
+run rdata-key-nokey-data;   has ";; Got bad packet: extra input data" && hasnt "Got answer" && ok
+run rdata-rrsig-nosig;      has ";; Got bad packet: FORMERR" && ok
+run rdata-rrsig-signer-ptr; has ";; Got bad packet: FORMERR" && ok     # (the pointer is followed: the question name has more labels than 2)
+run rdata-rrsig-signer-ptr-ok; hasnt "Got bad packet" && hasnt "$MAL" && has " 1 rdata-rrsig-signer-ptr-ok.anomaly.test. AQI=" && ok
+run rdata-rrsig-labels;     has ";; Got bad packet: FORMERR" && ok
+for spec in rdata-privdns-unterm:12 rdata-dnskey-empty:4 rdata-sig-nosig:27; do
+    run "${spec%%:*}";  has "$MAL" && has ";; WARNING: Message has ${spec##*:} extra bytes at end" && hasnt "ANSWER SECTION" && ok
+done
+run rdata-privdns-ok;       has "rdata-privdns-ok.anomaly.test. 300 IN DNSKEY 256 3 253 B2V4YW1wbGUAAQI=" && hasnt "$MAL" && ok
+run rdata-privdns-ok +multiline; has ") ; ZSK; alg = example ; key id = 24730" && ok
 # OPT records that are not the pseudo-RR
 run multi-opt +additional; has "$MAL" && has "OPT PSEUDOSECTION" && has ";; ADDITIONAL SECTION:" && has ". 0 CLASS4096 OPT" && ok
 run opt-in-answer;      has "$MAL" && has ". 0 CLASS4096 OPT" && hasnt "OPT PSEUDOSECTION" && ok

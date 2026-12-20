@@ -101,6 +101,9 @@ size_t dns_dnssec_dnskey_bind_canon(const uint8_t *rdata, size_t len, uint8_t *o
 
 /* RFC 4034 appendix B (algorithm 1: the 2 octets before the last 1); 0 for a RDATA shorter than 4 octets */
 uint16_t dns_dnssec_key_tag(const uint8_t *dnskey_rdata, size_t len);
+/* BIND 9.20 dst_region_computeid(): the sum of RFC 4034 appendix B for every algorithm, 1 included (BIND has no RSAMD5 any more), the
+ * "key id" of the comments of dig and dnssec-signzone; 0 for a RDATA shorter than 4 octets.  Not the key tag of an RSAMD5 key (appendix B.1) */
+uint16_t dns_dnssec_key_id_bind(const uint8_t *dnskey_rdata, size_t len);
 
 /* RFC 4034 section 5.1.4: digest = hash(canonical owner name | DNSKEY RDATA).  owner is the wire form (it is lower-cased here).
  * digest_type 2 (SHA-256, 32 octets) or 4 (SHA-384, 48 octets, RFC 6605 section 5); type 1 (SHA-1) is refused: MUST NOT for a new DS

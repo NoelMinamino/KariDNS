@@ -883,6 +883,11 @@ size_t dns_dnssec_dnskey_bind_canon(const uint8_t *rdata, size_t len, uint8_t *o
 uint16_t dns_dnssec_key_tag(const uint8_t *rdata, size_t rdlen) {
     if (!rdata || rdlen < 4) return 0;
     if (rdata[3] == 1) return (uint16_t)((rdata[rdlen - 3] << 8) | rdata[rdlen - 2]);   /* RFC 4034 appendix B.1: RSAMD5 */
+    return dns_dnssec_key_id_bind(rdata, rdlen);
+}
+
+uint16_t dns_dnssec_key_id_bind(const uint8_t *rdata, size_t rdlen) {
+    if (!rdata || rdlen < 4) return 0;
     uint32_t ac = 0;
     for (size_t i = 0; i < rdlen; i++) ac += (i & 1) ? rdata[i] : (uint32_t)(rdata[i] << 8);
     ac += (ac >> 16) & 0xFFFF;

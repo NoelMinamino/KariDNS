@@ -572,8 +572,10 @@ characters of base64; a text of more than 1024 characters is
 .TP 8
 The comments of the DNSKEY records (\fB\-O text\fR)
 BIND's names of the algorithms (\fBNSEC3RSASHA1\fR, \fBECCGOST\fR, the number
-for one it has no name for, 18 included) and its key id (the sum of RFC 4034
-appendix B, also for algorithm 1)
+for one it has no name for, 18 included), for algorithm 253 the name at the
+start of the key (without its final dot) and for 254 the OID at the start of the
+key (OpenSSL's name of it, else its numbers; RFC 4034 appendix A.1.1), and its
+key id (the sum of RFC 4034 appendix B, also for algorithm 1)
 .SH INTENDED DIFFERENCES FROM BIND
 .IP \(bu 2
 SHA-1 is not used where BIND allows it: \fBdsfromkey \-1\fR, \fB\-a SHA\-1\fR,

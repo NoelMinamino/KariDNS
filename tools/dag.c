@@ -25,6 +25,7 @@
 #include "dag_transport.h"
 #include "dag_plus_opts.h"
 #include "karidns_tool_linkage.h"
+#include "dns_dnssec_key.h"   /* dns_dnssec_key_id_bind(): the key id of the DNSKEY comments */
 #include <stddef.h>   /* offsetof: PLUS_BOOL_OPTS */
 #ifdef _WIN32
 #include <shellapi.h>   /* CommandLineToArgvW: the arguments in UTF-8 (main) */
@@ -669,20 +670,31 @@ KARIDNS_TOOL_FN void sink_multiline_b64_inline(rdata_sink_t *sink, const char *b
     sink_printf(sink, " )");
 }
 
-/* DNSKEY/CDNSKEY/KEY/RKEY. 鍵の注釈は dig と同じ: DNSKEY/CDNSKEY は "; KSK;"/"; ZSK;" を付け、KEY/RKEY は付けない。
- * +multiline では +norrcomments を明示しない限り注釈を出す (dig の +multiline は +rrcomments を含む)。 */
+/* DNSKEY/CDNSKEY/KEY/RKEY. 鍵の注釈は dig (BIND 9.20 generic_totext_key()) と同じ: DNSKEY/CDNSKEY は "; KSK;" / "; revoked KSK;" / "; ZSK;" を付け、
+ * KEY/RKEY は付けない。alg は BIND の名前 (なければ番号)、253 / 254 は鍵の先頭の名前 / OID (dns_dnssec_alg_comment())。key id は
+ * dst_region_computeid() (RFC 4034 付録 B の和: アルゴリズム 1 も B.1 ではない)。+multiline では +norrcomments を明示しない限り注釈を出す
+ * (dig の +multiline は +rrcomments を含む)。+nocrypto は鍵の代わりに "[key id = N]" を同じ位置に置く。 */
 KARIDNS_TOOL_FN void sink_dnskey_like(rdata_sink_t *sink, const uint8_t *rdata, size_t rdlen, const display_opts_t *dopt,
                                       bool zone_key) {
     if (rdlen < 4) { sink_printf(sink, "(malformed)"); return; }
     uint16_t flags = (rdata[0]<<8)|rdata[1];
     uint8_t protocol = rdata[2];
     uint8_t algorithm = rdata[3];
-    uint16_t keytag = compute_dnskey_tag(rdata, rdlen);
-    const char *alg_name = dnssec_algo_name(algorithm);
-    bool is_ksk = (flags & 0x01) != 0;
+    uint16_t keyid = dns_dnssec_key_id_bind(rdata, rdlen);
+    char alg_name[1024];
+    dns_dnssec_alg_comment(algorithm, rdata + 4, rdlen - 4, alg_name, sizeof(alg_name));
+    const char *keyinfo = (flags & 0x01) ? ((flags & 0x80) ? "revoked KSK" : "KSK") : "ZSK";
+    const bool text = dopt && !dopt->yaml;
+    const bool multiline = text && dopt->multiline;
+    const bool comments = text && (multiline ? (dopt->rrcomments_set ? dopt->rrcomments : true) : dopt->rrcomments);
+    char comment[1200];
+    if (zone_key) snprintf(comment, sizeof(comment), " ; %s; alg = %s ; key id = %u", keyinfo, alg_name, keyid);
+    else snprintf(comment, sizeof(comment), "; alg = %s ; key id = %u", alg_name, keyid);
 
-    if (dopt && !dopt->yaml && !dopt->show_crypto) {
-        sink_printf(sink, "%u %u %u [key id = %u]", flags, protocol, algorithm, keytag);
+    if (text && !dopt->show_crypto) {
+        if (multiline) sink_printf(sink, "%u %u %u (\n\t\t\t\t[key id = %u]%s)", flags, protocol, algorithm, keyid, comments ? "\n\t\t\t\t" : " ");
+        else sink_printf(sink, "%u %u %u [key id = %u]%s", flags, protocol, algorithm, keyid, comments ? " " : "");
+        if (comments) sink_printf(sink, "%s", comment);
         return;
     }
 
@@ -690,8 +702,7 @@ KARIDNS_TOOL_FN void sink_dnskey_like(rdata_sink_t *sink, const uint8_t *rdata, 
     char *b64 = base64_encode_alloc(&rdata[4], rdlen - 4, &n);
     if (!b64) { sink_printf(sink, "(oom)"); return; }
 
-    if (dopt && !dopt->yaml && dopt->multiline) {
-        bool comments = dopt->rrcomments_set ? dopt->rrcomments : true;
+    if (multiline) {
         sink_printf(sink, "%u %u %u (\n", flags, protocol, algorithm);
         if (!comments) {
             sink_multiline_b64(sink, b64, n, dopt->split_width);
@@ -702,19 +713,12 @@ KARIDNS_TOOL_FN void sink_dnskey_like(rdata_sink_t *sink, const uint8_t *rdata, 
                 sink_printf(sink, "\t\t\t\t%.*s\n", chunk, b64 + i);
                 i += chunk;
             }
-            if (zone_key) {
-                sink_printf(sink, "\t\t\t\t) ; %s; alg = %s ; key id = %u", is_ksk ? "KSK" : "ZSK", alg_name, keytag);
-            } else {
-                sink_printf(sink, "\t\t\t\t); alg = %s ; key id = %u", alg_name, keytag);
-            }
+            sink_printf(sink, "\t\t\t\t)%s", comment);
         }
     } else {
         sink_printf(sink, "%u %u %u ", flags, protocol, algorithm);
         sink_split_b64(sink, b64, n, (dopt && dopt->split_width > 0) ? dopt->split_width : 0);
-        if (dopt && !dopt->yaml && dopt->rrcomments) {
-            if (zone_key) sink_printf(sink, "  ; %s; alg = %s ; key id = %u", is_ksk ? "KSK" : "ZSK", alg_name, keytag);
-            else sink_printf(sink, " ; alg = %s ; key id = %u", alg_name, keytag);
-        }
+        if (comments) sink_printf(sink, " %s", comment);
     }
     free(b64);
 }
@@ -2576,13 +2580,16 @@ KARIDNS_TOOL_FN void print_sent_query(const uint8_t *pkt, size_t pkt_len, const 
  *   - a second OPT, an OPT outside ADDITIONAL, or a record whose class differs from the question's is malformed but
  *     the parse goes on.
  * ------------------------------------------------------------------------ */
-enum { DAG_NAME_OK = 0, DAG_NAME_BADPTR, DAG_NAME_BADLABEL, DAG_NAME_TOOLONG, DAG_NAME_END };
+enum { DAG_NAME_OK = 0, DAG_NAME_BADPTR, DAG_NAME_BADLABEL, DAG_NAME_TOOLONG, DAG_NAME_END, DAG_NAME_DISALLOWED, DAG_RD_FORMERR, DAG_RD_EXTRADATA };
 
 static const char *dag_name_error_text(int e) {
     switch (e) {
         case DAG_NAME_BADPTR: return "bad compression pointer";
         case DAG_NAME_BADLABEL: return "bad label type";
         case DAG_NAME_TOOLONG: return "name too long";
+        case DAG_NAME_DISALLOWED: return "disallowed (by application policy)";
+        case DAG_RD_FORMERR: return "FORMERR";
+        case DAG_RD_EXTRADATA: return "extra input data";
         default: return "unexpected end of input";
     }
 }
@@ -2666,6 +2673,42 @@ static int dag_check_rdata(const uint8_t *pkt, size_t len, uint16_t type, uint16
                 p += 4 + (size_t)vlen;
             }
             break;
+        }
+        case 24: case 25: case 46: case 48: case 57: case 60: {
+            /* SIG, KEY, RRSIG, DNSKEY, RKEY, CDNSKEY: BIND 9.20 fromwire_sig() / generic_fromwire_key() / fromwire_rrsig() with check_private()
+             * (RFC 4034 appendix A.1.1: the key or signature of algorithm 253 starts with an uncompressed name, of 254 with a length octet
+             * and an OID).  Running out of data is "malformed"; the others are dig's "Got bad packet: <reason>" (measured with dig 9.20.30).
+             * The signer's name of an RRSIG / SIG may be compressed: dns_message_parse() decompresses every name of a message
+             * (DNS_DECOMPRESS_ALWAYS); the private area never (check_private() reads it without a decompression context) */
+            size_t q = p;
+            if (type == 24 || type == 46) {
+                if (rend - p < 18) return -1;
+                q = p + 18;
+                DAG_NAME_AT(q);
+                if (type == 46) {   /* the Labels field does not count the root (RFC 4034 3.1.3; BIND: FORMERR, RFC 4035 5.3.1) */
+                    unsigned labels = 0;
+                    for (size_t s = q, hops = 0; hops < 256; hops++) {
+                        if ((pkt[s] & 0xC0) == 0xC0) { s = ((size_t)(pkt[s] & 0x3F) << 8) | pkt[s + 1]; continue; }
+                        labels++;
+                        if (pkt[s] == 0) break;
+                        s += 1 + (size_t)pkt[s];
+                    }
+                    if ((unsigned)pkt[r + 3] + 1 < labels) return DAG_RD_FORMERR;
+                }
+                q = p;
+                if (q == rend) return type == 46 ? DAG_RD_FORMERR : -1;
+            }
+            dns_bind_wire_t bw = (type == 24 || type == 46) ? dns_dnssec_private_area_check(pkt[r + 2], pkt + q, rend - q)
+                                                            : dns_dnssec_rdata_bind_check(type, pkt + r, rend - r, false, NULL);
+            switch (bw) {
+                case DNS_BW_OK: return DAG_NAME_OK;
+                case DNS_BW_BADLABEL: return DAG_NAME_BADLABEL;
+                case DNS_BW_DISALLOWED: return DAG_NAME_DISALLOWED;
+                case DNS_BW_TOOLONG: return DAG_NAME_TOOLONG;
+                case DNS_BW_FORMERR: return DAG_RD_FORMERR;
+                case DNS_BW_EXTRADATA: return DAG_RD_EXTRADATA;
+                default: return -1;
+            }
         }
         case 41:
             while (p < rend) {

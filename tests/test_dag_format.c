@@ -1414,8 +1414,10 @@ static void test_bind_rdata_wire_matrix(void) {
     };
     static const uint8_t qname[] = { 1, 'q', 0 };
     for (unsigned t = 0; t < 65536; t++) {
-        /* what the other branches of dag_check_rdata() decide themselves: A and AAAA by class and length, TXT-like, SVCB / HTTPS, OPT */
+        /* what the other branches of dag_check_rdata() decide themselves: A and AAAA by class and length, TXT-like, SVCB / HTTPS, OPT, the key and
+         * signature types (test_bind_key_sig_wire()) */
         if (t == 1 || t == 28 || t == 16 || t == 99 || t == 56 || t == 258 || t == 261 || t == 262 || t == 64 || t == 65 || t == 41) continue;
+        if (t == 24 || t == 25 || t == 46 || t == 48 || t == 57 || t == 60) continue;
         size_t ri = 0;
         bool bind = false;
         for (size_t i = 0; i < N(rows); i++) if (rows[i].type == t) { bind = true; ri = i; }
@@ -1455,6 +1457,76 @@ static void test_bind_rdata_wire_matrix(void) {
         }
     }
     printf("  -> BIND RDATA name matrix passed.\n");
+}
+
+/* SIG, KEY, RRSIG, DNSKEY, RKEY, CDNSKEY as BIND 9.20 decodes them (key_25.c, rrsig_46.c, sig_24.c, check_private(): RFC 4034 appendix A.1.1),
+ * with dig 9.20.30's outcome: a name error or FORMERR / extra input data is "Got bad packet: <reason>", running out of data is malformed */
+static void test_bind_key_sig_wire(void) {
+    printf("[TEST] dag: KEY / DNSKEY / RRSIG / SIG RDATA as dig 9.20 reads it (private algorithms, empty keys and signatures)...\n");
+    static const struct { uint16_t type; const char *hex; const char *fatal; bool malformed; } C[] = {
+        { 48, "010003fd076578616d706c65000102", NULL, false },
+        { 48, "010003fd40", "bad label type", false },
+        { 48, "010003fdc00c", "disallowed (by application policy)", false },
+        { 48, "010003fe0506032a8680", "FORMERR", false },
+        { 48, "010003fd076578616d706c65", NULL, true },
+        { 48, "0100030d", NULL, true },
+        { 60, "010003fd40", "bad label type", false },
+        { 25, "c100030d0102", "extra input data", false },
+        { 25, "c100030d", NULL, false },
+        { 57, "010003080102", "FORMERR", false },
+        { 46, "00100d0200000e107259f0005e0be100000102646b047465737400", "FORMERR", false },
+        { 46, "00100d0000000e107259f0005e0be100000102646b04746573740001", "FORMERR", false },
+        { 46, "00100d0200000e107259f0005e0be1000001c00c01", NULL, false },             /* a compressed signer is followed (DNS_DECOMPRESS_ALWAYS) */
+        { 46, "00100d0000000e107259f0005e0be1000001c00c01", "FORMERR", false },        /* ... and its labels counted */
+        { 24, "00100d0200000e107259f0005e0be1000001c00c01", NULL, false },
+        { 46, "00100d0200000e107259f0005e0be100000102646b04746573740001", NULL, false },
+        { 24, "00100d0200000e107259f0005e0be100000102646b047465737400", NULL, true },
+        { 24, "0010fd0200000e107259f0005e0be100000102646b04746573740040", "bad label type", false },
+    };
+    static const uint8_t qname[] = { 1, 'q', 0 };
+    for (size_t i = 0; i < N(C); i++) {
+        uint8_t pkt[512], rd[300];
+        size_t rl = 0;
+        for (const char *h = C[i].hex; h[0] && h[1]; h += 2) { unsigned v; sscanf(h, "%2x", &v); rd[rl++] = (uint8_t)v; }
+        memset(pkt, 0, sizeof(pkt));
+        pkt[2] = 0x84; pkt[5] = 1; pkt[7] = 1;
+        size_t off = 12;
+        memcpy(pkt + off, qname, sizeof(qname)); off += sizeof(qname);
+        pkt[off++] = 0; pkt[off++] = 1; pkt[off++] = 0; pkt[off++] = 1;
+        pkt[off++] = 0;
+        pkt[off++] = (uint8_t)(C[i].type >> 8); pkt[off++] = (uint8_t)C[i].type;
+        pkt[off++] = 0; pkt[off++] = 1;
+        off += 4;
+        pkt[off++] = (uint8_t)(rl >> 8); pkt[off++] = (uint8_t)rl;
+        memcpy(pkt + off, rd, rl); off += rl;
+        dag_parse_t ps;
+        dag_parse_message(pkt, off, &ps);
+        bool ok = C[i].fatal ? (ps.fatal && strcmp(ps.fatal, C[i].fatal) == 0) : !ps.fatal;
+        if (!ok || ps.malformed != C[i].malformed) {
+            printf("  case %zu (type %u): fatal '%s' malformed %d, expected '%s' %d\n", i, C[i].type, ps.fatal ? ps.fatal : "-", (int)ps.malformed,
+                   C[i].fatal ? C[i].fatal : "-", (int)C[i].malformed);
+            assert(0);
+        }
+    }
+    {   /* a name of 4 labels of 63 octets at the start of a key of algorithm 253: "name too long" */
+        uint8_t pkt[400];
+        memset(pkt, 0, sizeof(pkt));
+        pkt[2] = 0x84; pkt[5] = 1; pkt[7] = 1;
+        size_t off = 12;
+        memcpy(pkt + off, qname, sizeof(qname)); off += sizeof(qname);
+        pkt[off++] = 0; pkt[off++] = 1; pkt[off++] = 0; pkt[off++] = 1;
+        pkt[off++] = 0; pkt[off++] = 0; pkt[off++] = 48; pkt[off++] = 0; pkt[off++] = 1;
+        off += 4;
+        const size_t rl = 4 + 4 * 64 + 1;
+        pkt[off++] = (uint8_t)(rl >> 8); pkt[off++] = (uint8_t)rl;
+        pkt[off++] = 1; pkt[off++] = 0; pkt[off++] = 3; pkt[off++] = 253;
+        for (int l = 0; l < 4; l++) { pkt[off++] = 63; memset(pkt + off, 'a', 63); off += 63; }
+        pkt[off++] = 0;
+        dag_parse_t ps;
+        dag_parse_message(pkt, off, &ps);
+        assert(ps.fatal && strcmp(ps.fatal, "name too long") == 0);
+    }
+    printf("  -> key and signature RDATA passed.\n");
 }
 
 /* The limits of BIND 9.20.30 (CVE-2026-19630) on decompression, as dig applies them: 2 pointers in a row that point at
@@ -1566,6 +1638,7 @@ int main(void) {
     test_compression_limits();
     test_txt_like_wire_check();
     test_bind_rdata_wire_matrix();
+    test_bind_key_sig_wire();
     test_amtrelay_layout();
     test_idn_like_dig();
     test_dig_compat_formatting();

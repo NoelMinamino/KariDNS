@@ -45,6 +45,11 @@ my @C = (
     # algorithms BIND does not read (skipped), and those without an NSEC3 form (RFC 5155 section 2)
     [mldsa_10         => 256, 3, 18, "\x07" x 10],
     [unk200           => 256, 3, 200, "\x07" x 20],
+    # the private algorithms (RFC 4034 appendix A.1.1): the comment of -O text names the algorithm by the name / the OID at the start of the key
+    [priv253          => 256, 3, 253, "\x07example\x00\x01\x02"],
+    [priv253_esc      => 257, 3, 253, "\x03a.b\x02\x01\xff\x00\x01\x02"],
+    [priv254          => 256, 3, 254, "\x0b\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x01\x02"],
+    [priv254_num      => 256, 3, 254, "\x0b\x06\x09\x2b\x06\x01\x04\x01\x86\x8d\x1f\x01\x01\x02"],
     [rsamd5           => 256, 3, 1,  rsa($E, 64, "\xC1")],
     [dsa              => 256, 3, 3,  "\x07" x 41],
     [rsasha1_ok       => 256, 3, 5,  rsa($E, 64, "\xC1")],

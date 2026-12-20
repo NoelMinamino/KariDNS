@@ -160,14 +160,13 @@ static void rd_dnskey(zd_str_t *b, const style_t *s, char **t, size_t n, bool co
             unsigned flags = (unsigned)strtoul(t[0], NULL, 10), alg = (unsigned)strtoul(t[2], NULL, 10);
             if (b64_decode(key, kl, rd + 4, sizeof(rd) - 4, &kb) == 0) {
                 rd[0] = (uint8_t)(flags >> 8); rd[1] = (uint8_t)flags; rd[2] = (uint8_t)strtoul(t[1], NULL, 10); rd[3] = (uint8_t)alg;
-                /* BIND 9.20 dns_secalg_format() (its names, else the number) and dst_region_computeid(): the sum of RFC 4034 appendix B for every algorithm, 1 included */
-                const char *am = alg <= 255 ? dns_secalg_mnemonic((uint8_t)alg) : NULL;
-                char an[16];
-                if (!am) { snprintf(an, sizeof(an), "%u", alg); am = an; }
-                uint32_t ac = 0;
-                for (size_t i = 0; i < kb + 4; i++) ac += (i & 1) ? rd[i] : (uint32_t)rd[i] << 8;
-                ac += (ac >> 16) & 0xFFFF;
-                zd_str_printf(b, " ; %s%s; alg = %s ; key id = %u", ((flags & 1) && (flags & 0x80)) ? "revoked " : "", (flags & 1) ? "KSK" : "ZSK", am, (unsigned)(ac & 0xFFFF));
+                /* BIND 9.20 generic_totext_key(): dns_secalg_format() (its names, else the number), the name / OID at the start of the key for
+                 * 253 / 254 (RFC 4034 appendix A.1.1), and dst_region_computeid(): the sum of RFC 4034 appendix B for every algorithm, 1 included */
+                char am[1024];
+                if (alg > 255) snprintf(am, sizeof(am), "%u", alg);              /* (a text that is no algorithm octet: as it was written) */
+                else dns_dnssec_alg_comment((uint8_t)alg, rd + 4, kb, am, sizeof(am));
+                zd_str_printf(b, " ; %s%s; alg = %s ; key id = %u", ((flags & 1) && (flags & 0x80)) ? "revoked " : "", (flags & 1) ? "KSK" : "ZSK", am,
+                              (unsigned)dns_dnssec_key_id_bind(rd, kb + 4));
             }
         }
     }

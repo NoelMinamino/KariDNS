@@ -24,6 +24,7 @@
 #include <fcntl.h>
 
 #include "dns_wire.h"
+#include "dns_dnssec_key.h"
 #include "dns_edns_ecs.h"
 #include "dns_rrl.h"
 #include "dns_siphash.h"
@@ -398,6 +399,11 @@ static void test_rfc4034_key_tag(void) {
     // Algorithm 1 (RSAMD5) uses the special rule of RFC 4034 App. B.1: bits 16..31 counted from the end
     uint8_t md5key[12] = { 0x01, 0x00, 0x03, 0x01, 0xAA, 0xBB, 0xCC, 0xDD, 0x12, 0x34, 0x56, 0x78 };
     assert(compute_dnskey_tag(md5key, sizeof(md5key)) == 0x3456);
+    // The key id of dig / dnssec-signzone comments (BIND 9.20 dst_region_computeid()): the sum of appendix B for algorithm 1 too
+    // (0x0100 + 0x0301 + 0xAABB + 0xCCDD + 0x1234 + 0x5678 = 0x1E445, folded: 0xE445 + 0x1 = 0xE446); the same as the key tag otherwise
+    assert(dns_dnssec_key_id_bind(md5key, sizeof(md5key)) == 0xE446);
+    assert(dns_dnssec_key_id_bind(rdata, sizeof(rdata)) == 60485);
+    assert(dns_dnssec_key_id_bind(NULL, 10) == 0 && dns_dnssec_key_id_bind(rdata, 3) == 0);
     printf("  -> DNSKEY key tag passed.\n");
 }
 
