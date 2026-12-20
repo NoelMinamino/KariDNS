@@ -21,7 +21,7 @@
 #include <strings.h>
 
 #include "../db/xfr_mocks.h"
-#include "../db/pdns_roundtrip.h"
+#include "dns_pdns_reader.h"
 
 void syslog(int priority, const char *format, ...) {
     (void)priority;
