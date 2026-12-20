@@ -1307,10 +1307,33 @@ is \fB;; Got bad packet: bad label type\fR (\fBdisallowed (by application
 policy)\fR for a compression pointer, \fBname too long\fR), of 254 that does not
 start with a length octet and an OID of that length (RFC 4034 appendix A.1.1) is
 \fB;; Got bad packet: FORMERR\fR, and so are an RRSIG without a signature, an
-RRSIG whose signer has more labels than its Labels field or is compressed
-(\fBdisallowed\fR), an RKEY with flags; a KEY of the no-key flags with a key is
-\fBextra input data\fR; a name of such an area that does not end, a DNSKEY / KEY
-without a key and a SIG without a signature are malformed (as above).
+RRSIG whose signer has more labels than its Labels field (a compressed signer is
+followed, as every name of a message), an RKEY with flags; a KEY of the no-key
+flags with a key is \fBextra input data\fR; a name of such an area that does not
+end, a DNSKEY / KEY without a key and a SIG without a signature are malformed
+(as above).
+.IP \(bu 2
+The RDATA of the other types is read as BIND 9.20 \fBdns_rdata_fromwire()\fR
+reads it, with its outcome: running out of data is malformed (a DS, CDS, TA or
+DLV digest shorter than its SHA-1 / SHA-256 / SHA-384 size, a ZONEMD shorter
+than 18 octets or than its SHA-384 / SHA-512 digest, a TLSA shorter than 4
+octets, an IPSECKEY without its key, an empty OPENPGPKEY, DHCID, NSAP, ...);
+octets after what the type reads are \fB;; Got bad packet: extra input data\fR
+(a digest longer than its size, an A of 5 octets, an octet after the name of an
+NS or the numbers of an SOA, a third HINFO string); \fBFORMERR\fR for an SSHFP
+fingerprint of the wrong size, NSEC3 / NSEC3PARAM fields (SHA-1 hash not 20
+octets, another hash not 1-39 octets) and NSEC, NSEC3 and CSYNC type bit maps
+(order, 1-32 octets, no zero last octet, NSEC not empty), CAA, HIP, AMTRELAY,
+A6, X25, ATMA, WKS, EUI48 / EUI64 / NID / L32 / L64 of another size and SVCB /
+HTTPS parameters (key order, \fBmandatory\fR, \fBalpn\fR,
+\fBno\-default\-alpn\fR, \fBport\fR, the hints, \fBdohpath\fR); \fBout of
+range\fR for APL, LOC and A6 values, \fBnot implemented\fR for an IPSECKEY
+gateway type above 3, \fBbad bitmap\fR for NXT, \fBsyntax error\fR for a NAPTR
+regexp that BIND's \fBtxt_valid_regex()\fR refuses, and \fBbad owner name
+(check\-names)\fR for an NSEC3 whose owner does not start with a base32hex
+label. An RRSIG that covers type 0 or a meta type makes the message
+malformed. Names in the RDATA may be compressed (BIND reads every name of a
+message so).
 .IP \(bu 2
 A second OPT record, an OPT outside the ADDITIONAL section, more than one
 question, or a record whose class differs from the question's is reported as

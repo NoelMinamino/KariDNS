@@ -1405,7 +1405,8 @@ static void test_txt_like_wire_check(void) {
 
 /* R5-A: dag_check_rdata() takes the names BIND 9.20 checks from the DNS_RDN_BIND_WIRE rows of the RDATA name table.  Every type is tried with
  * an RDATA that fits its layout, with one octet too many, with the fixed part only, with one name cut off, and with a pointer where the names
- * are: the types of the hand-written list (what dns_rdata_fromwire() of BIND parses) are malformed or not accordingly, every other type is never malformed. */
+ * are, with the outcome of BIND 9.20 dns_rdata_fromwire() (dig 9.20.30): an octet too many is "extra input data", the others are malformed.  The rules
+ * of the other types are compared with dig itself (tests/run_dag_malformed_compat_test.sh, rx-*) and in test_dag_bind_fromwire_rules(). */
 static void test_bind_rdata_wire_matrix(void) {
     printf("[TEST] dag: the RDATA names BIND checks (NS MD MF CNAME MB MG MR PTR DNAME MX AFSDB RT KX MINFO RP SOA SRV) for all 65536 types...\n");
     static const struct { uint16_t type; uint8_t skip, nn, tail; } rows[] = {
@@ -1421,6 +1422,7 @@ static void test_bind_rdata_wire_matrix(void) {
         size_t ri = 0;
         bool bind = false;
         for (size_t i = 0; i < N(rows); i++) if (rows[i].type == t) { bind = true; ri = i; }
+        if (!bind) continue;
         for (int variant = 0; variant < 6; variant++) {
             uint8_t pkt[256], rd[100];
             size_t rl = 0;
@@ -1449,9 +1451,10 @@ static void test_bind_rdata_wire_matrix(void) {
             memcpy(pkt + off, rd, rl); off += rl;
             dag_parse_t ps;
             dag_parse_message(pkt, off, &ps);
-            assert(!ps.fatal);
-            if (ps.malformed != (bind && !good)) {
-                printf("  type %u variant %d: malformed=%d, expected %d\n", t, variant, (int)ps.malformed, (int)(bind && !good));
+            const bool extra = variant == 1, mal = !good && !extra;
+            if (ps.malformed != mal || (extra ? !ps.fatal || strcmp(ps.fatal, "extra input data") != 0 : ps.fatal != NULL)) {
+                printf("  type %u variant %d: malformed=%d fatal '%s', expected %d '%s'\n", t, variant, (int)ps.malformed, ps.fatal ? ps.fatal : "-",
+                       (int)mal, extra ? "extra input data" : "-");
                 assert(0);
             }
         }
@@ -1630,8 +1633,84 @@ static void test_compression_limits(void) {
     printf("  -> decompression limits passed (budget first exceeded with %d owner names).\n", first_bad);
 }
 
+/* The RDATA rules of BIND 9.20 dns_rdata_fromwire() that dag applies (dig 9.20.30 measured, tests/run_dag_malformed_compat_test.sh rx-*): the NAPTR
+ * regexp (txt_valid_regex(), isc_regex_validate()), the NSEC3 owner (checkowner_nsec3()), the type bit maps (typemap_test()) and the SvcParam dohpath */
+static void dbf_case(uint16_t type, const char *owner, const char *hex, const char *fatal, bool malformed) {
+    uint8_t pkt[600], rd[300];
+    size_t rl = 0, off = 12;
+    for (const char *h = hex; h[0] && h[1]; h += 2) { unsigned v; sscanf(h, "%2x", &v); rd[rl++] = (uint8_t)v; }
+    static const uint8_t qname[] = { 2, 'q', 'n', 4, 't', 'e', 's', 't', 0 };
+    memset(pkt, 0, sizeof(pkt));
+    pkt[2] = 0x84; pkt[5] = 1; pkt[7] = 1;
+    memcpy(pkt + off, qname, sizeof(qname)); off += sizeof(qname);
+    pkt[off++] = 0; pkt[off++] = 1; pkt[off++] = 0; pkt[off++] = 1;
+    if (owner) { pkt[off++] = (uint8_t)strlen(owner); memcpy(pkt + off, owner, strlen(owner)); off += strlen(owner); }
+    pkt[off++] = 0;
+    pkt[off++] = (uint8_t)(type >> 8); pkt[off++] = (uint8_t)type;
+    pkt[off++] = 0; pkt[off++] = 1;
+    off += 4;
+    pkt[off++] = (uint8_t)(rl >> 8); pkt[off++] = (uint8_t)rl;
+    memcpy(pkt + off, rd, rl); off += rl;
+    dag_parse_t ps;
+    dag_parse_message(pkt, off, &ps);
+    bool ok = fatal ? (ps.fatal && strcmp(ps.fatal, fatal) == 0) : !ps.fatal;
+    if (!ok || ps.malformed != malformed) {
+        printf("  type %u owner %s rdata %s: fatal '%s' malformed %d, expected '%s' %d\n", type, owner ? owner : ".", hex, ps.fatal ? ps.fatal : "-",
+               (int)ps.malformed, fatal ? fatal : "-", (int)malformed);
+        assert(0);
+    }
+}
+
+static void test_dag_bind_fromwire_rules(void) {
+    printf("[TEST] dag: NAPTR regexp, NSEC3 owner, type bit maps and dohpath as BIND 9.20 reads them...\n");
+    static const struct { const char *rx; bool ok; } R[] = {
+        { "", true }, { "!a!b!", true }, { "!a!b!i", true }, { "!a!b!x", false }, { "1a!1", false }, { "ia!b!", false }, { "!a!b", false },
+        { "!a!b!!", false }, { "!(a)!\\1!", true }, { "!a!\\1!", false }, { "!a!\\0!", false }, { "!a!b\\", false }, { "!(a|b)c+!x!", true },
+        { "![[:alpha:]]!x!", true }, { "![[:foo:]]!x!", false }, { "![[.a.]]!x!", true }, { "![[.]]!x!", false }, { "![[=a=]]!x!", true },
+        { "![[==]]!x!", false }, { "![b-a]!x!", false }, { "![a-b]!x!", true }, { "![^]a]!x!", true }, { "![a-]!x!", true }, { "![a-b-c]!x!", false },
+        { "!a{2,1}!x!", false }, { "!a{1,2}!x!", true }, { "!a{1,}!x!", true }, { "!a{1,2,3}!x!", false }, { "!a{1x}!x!", false }, { "!a{300}!x!", false },
+        { "!a{1}{2}!x!", false }, { "!{1}!x!", false }, { "!a{b}!x!", true }, { "!a}!x!", true }, { "!*a!x!", false }, { "!a**!x!", false }, { "!a|!x!", false },
+        { "!|a!x!", false }, { "!(a!x!", false }, { "!a)!x!", true }, { "!()!x!", true }, { "!(|a)!x!", false }, { "!^a$!x!", true }, { "![a!x!", false },
+        { "!]!x!", true }, { "!a\\.!x!", true }, { "![[=a=]-z]!x!", true },
+    };
+    for (size_t i = 0; i < sizeof(R) / sizeof(R[0]); i++) {
+        char hex[300];
+        size_t n = strlen(R[i].rx), w = 0;
+        w += (size_t)snprintf(hex + w, sizeof(hex) - w, "00010002015500%02zx", n);
+        for (size_t k = 0; k < n; k++) w += (size_t)snprintf(hex + w, sizeof(hex) - w, "%02x", (unsigned char)R[i].rx[k]);
+        snprintf(hex + w, sizeof(hex) - w, "00");
+        dbf_case(35, NULL, hex, R[i].ok ? NULL : "syntax error", false);
+    }
+    /* NSEC3: the first label of the owner is base32hex without padding, of at most 39 octets */
+    static const char *N3 = "0100000000140000000000000000000000000000000000000000";
+    dbf_case(50, "2t7b4g4vsa5smi47k61mv5bv1a22bojr", N3, NULL, false);
+    dbf_case(50, "2T7B4G4VSA5SMI47K61MV5BV1A22BOJR", N3, NULL, false);
+    dbf_case(50, NULL, N3, NULL, false);
+    dbf_case(50, "000000000000000000000000000000000000000000000000000000000000000", N3, NULL, false);   /* 63 digits: 39 octets */
+    static const char *const bad[] = { "zz", "ab", "abc", "a", "abcdef", "a=", "aaab", "aaaab", "aaaaaab" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) dbf_case(50, bad[i], N3, "bad owner name (check-names)", false);
+    dbf_case(50, "a0", N3, NULL, false);
+    dbf_case(50, "aaa0", N3, NULL, false);
+    dbf_case(50, "aaaa0", N3, NULL, false);
+    dbf_case(50, "aaaaaa0", N3, NULL, false);
+    /* type bit maps (NSEC, NSEC3, CSYNC) */
+    dbf_case(47, NULL, "00000140", NULL, false);
+    dbf_case(47, NULL, "00", "FORMERR", false);
+    dbf_case(47, NULL, "00000100", "FORMERR", false);
+    dbf_case(47, NULL, "00000140000140", "FORMERR", false);
+    dbf_case(47, NULL, "00002140", "FORMERR", false);
+    dbf_case(62, NULL, "000000010000", NULL, false);
+    dbf_case(62, NULL, "000000010000000100", "FORMERR", false);
+    dbf_case(62, NULL, "0000000100", NULL, true);
+    /* SvcParam dohpath (RFC 9461 5) */
+    dbf_case(64, NULL, "00010000070008" "2f717b3f646e737d", NULL, false);   /* "/q{?dns}" */
+    dbf_case(64, NULL, "00010000070003616263", "FORMERR", false);              /* "abc" */
+    printf("  -> NAPTR regexp, NSEC3 owner, type bit maps, dohpath passed.\n");
+}
+
 int main(void) {
     printf("=== Starting dag RDATA Display Tests ===\n");
+    test_dag_bind_fromwire_rules();
     test_character_string_escaping();
     test_review3_escapes();
     test_hex_query_opts();
