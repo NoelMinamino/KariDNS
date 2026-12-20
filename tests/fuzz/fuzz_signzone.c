@@ -96,7 +96,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     p.serial_mode = (zs_serial_mode_t)((o >> 4) & 1 ? ZS_SERIAL_INCREMENT : ZS_SERIAL_KEEP);
     if (p.nsec3 && (o & 0x80)) { p.iterations = (uint16_t)(o & 3); p.salt_len = 2; p.salt[0] = 0xAB; p.salt[1] = 0xCD; }
     buf_t out = { 0 };
-    zs_sink_t sk = { s_rrset, s_line, NULL, &out };
+    zs_sink_t sk = { s_rrset, s_line, NULL, &out, NULL };
     zs_stats_t st;
     char err[256];
     int rc = zs_sign_zone(&arena, "example.com.", &p, &sk, &st, err, sizeof(err));

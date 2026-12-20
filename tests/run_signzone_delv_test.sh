@@ -68,14 +68,14 @@ insec IN NS ns.insec
 ns.insec IN A 192.0.2.50
 EOF
     case $chain in
-        nsec) copt="--nsec" ;;
-        nsec3) copt="--nsec3" ;;
-        nsec3salt) copt="--nsec3 --salt AABBCC --iterations 3" ;;
-        optout) copt="--nsec3 --opt-out" ;;
+        nsec) copt="" ;;
+        nsec3) copt="-3 -" ;;
+        nsec3salt) copt="-3 AABBCC -H 3" ;;
+        optout) copt="-3 - -A" ;;
     esac
     { grep -v '^;' "$W/$z.k/$ksk.key"; grep -v '^;' "$W/$z.k/$zsk.key"; } | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/' >> "$W/$z.in"        # the DNSKEY RRset is the input's (BIND)
     # shellcheck disable=SC2086
-    "$SZ" sign --quiet $copt --mode split --key "$W/$z.k/$ksk.private" --key "$W/$z.k/$zsk.private" --now $NOW "$z" "$W/$z.in" "$W/$z.signed" 2>"$W/$z.err" ||
+    "$SZ" sign -q $copt -x --now $NOW -o "$z" -f "$W/$z.signed" "$W/$z.in" "$W/$z.k/$ksk" "$W/$z.k/$zsk" >/dev/null 2>"$W/$z.err" ||
         { bad "$z: karidns-signzone failed: $(head -3 "$W/$z.err")"; continue; }
     awk '$3 == "IN" && $4 == "DNSKEY" && $5 == 257 { printf "trust-anchors { \"'"$z"'.\" static-key %s %s %s \"", $5, $6, $7; for (i = 8; i <= NF; i++) printf "%s", $i; print "\"; };" }' \
         "$W/$z.signed" > "$W/$z.anchor"

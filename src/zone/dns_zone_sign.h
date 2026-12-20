@@ -64,6 +64,9 @@ typedef bool (*zs_keyload_t)(void *ud, uint8_t alg, uint16_t tag, const uint8_t 
  * (DNSKEY RDATA, at most DNSSEC_DNSKEY_RDATA_MAX), *has_private (the private key file is there too) and *active (its timing metadata do not say it is inactive) and returns true;
  * false: no such key file. */
 typedef bool (*zs_keyfind_t)(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *active);
+/* The DS records of a delegation (BIND -g: dsset-<child> of the DS directory, or keyset-<child>): the records are valid until zs_sign_zone() returns.  child is the absolute name of the
+ * delegation as the input writes it.  Returns the number of records (0: none), *recs is an array of records of type DS (their TTL is set by the engine). */
+typedef size_t (*zs_dsload_t)(void *ud, const char *child, const dns_record_t *const **recs);
 
 typedef struct {
     zs_key_t *keys;            /* the keys named on the command line; none (nkeys 0): the keys of the DNSKEY RRset that keyload finds */
@@ -74,6 +77,13 @@ typedef struct {
     void *keyfind_ud;
     bool remove_orphans;       /* -R: the signatures of a key that is not in the zone (not published) are removed; else they are kept while they are valid (BIND) */
     bool remove_inactive;      /* -Q: the signatures of a key that is no longer active are removed */
+    uint32_t dnskey_expiration; /* -X: the end of the signatures of the DNSKEY RRset (0: expiration) */
+    bool maxttl_set;           /* -M: no TTL of the zone is more than maxttl (the DNSKEY RRset, the SOA, the TTL of the NSEC records follow) */
+    uint32_t maxttl;
+    bool verify_new;           /* -a: every signature that is made is verified at once (counted in the statistics) */
+    bool generate_ds;          /* -g: the DS RRset of every delegation is the one dsload gives (BIND: none found: the DS RRset goes) */
+    zs_dsload_t dsload;
+    void *dsload_ud;
     bool add_keys;             /* smart signing (-S): the published keys the DNSKEY RRset does not have are added to it; else the DNSKEY RRset is the input's, whatever the keys are (BIND) */
     bool dnskey_ttl_set;       /* -T: the TTL of the DNSKEY RRs that are added to a zone without a DNSKEY RRset (else the SOA TTL) */
     uint32_t dnskey_ttl;
@@ -107,6 +117,10 @@ typedef struct {
     /* A warning (no LF) */
     void (*warn)(void *ud, const char *msg);
     void *ud;
+    /* The keys whose DS records BIND writes in dsset-<zone> (the keys of the key list that are not revoked, a zone-signing key only when its algorithm has no key-signing key; one call
+     * per key, the DNSKEY RDATA), then a call with rdata NULL; ttl is the TTL BIND gives the DNSKEY RRs of the keyset file (the SOA minimum, not more than the SOA TTL).  Called before any
+     * of the zone is written.  NULL: not asked. */
+    int (*dskey)(void *ud, const uint8_t *rdata, size_t len, uint32_t ttl);
 } zs_sink_t;
 
 typedef struct {
@@ -118,6 +132,7 @@ typedef struct {
     uint32_t serial_old, serial_new;
     uint32_t earliest_expiration;     /* of the signatures of the output, 0 when there are none */
     bool nsec3, optout;               /* the chain the zone got (what was asked for, and what the zone had) */
+    size_t sigs_verified, sigs_verify_failed;     /* -a */
 } zs_stats_t;
 
 /* Signs the zone `domain` held by arena (the data outside the zone is dropped by the caller: zone_arena_drop_out_of_zone()).  0, or -1

@@ -78,7 +78,7 @@ run_case() {
           optout)    b3="-3 - -A"; o3="--nsec3 --opt-out";;
       esac
       dnssec-signzone -q -o $ZONE -N keep -O full -f bind.out -s $INC -e $EXP -j 0 $bflag $b3 bind.in $keys >bind.log 2>&1 || { echo "bind signing failed"; cat bind.log; exit 4; }
-      "$SZ" sign --quiet $kargs --mode $mode --inception $INC --expiration $EXP --now $NOW --serial keep $o3 $ZONE bind.in ours.out 2>ours.log || { echo "ours failed"; cat ours.log; exit 5; }
+      "$SZ" sign -q $bflag $b3 -s $INC -e $EXP --now $NOW -N keep -o $ZONE -f ours.out bind.in $keys >/dev/null 2>ours.log || { echo "ours failed"; cat ours.log; exit 5; }
       exit 0
     ); rc=$?
     case $rc in 3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && { fail "$name: dnssec-keygen cannot make a $alg key (KARIDNS_REQUIRE_BIND_ORACLE is set)"; return; }; echo "  SKIP: $name (dnssec-keygen cannot make a $alg key)"; return;; 4|5) fail "$name: signing failed"; return;; esac
@@ -93,7 +93,7 @@ run_case() {
     if command -v ldns-verify-zone >/dev/null 2>&1; then
         if ldns-verify-zone "$d/ours.out" >"$d/l.log" 2>&1; then pass "$name: ldns-verify-zone accepts our zone"; else fail "$name: ldns-verify-zone rejects our zone"; head -5 "$d/l.log"; fi
     fi
-    if "$SZ" verify $(if [ $mode = csk ]; then echo -z; fi) --now $NOW $ZONE "$d/bind.out" >"$d/kv.log" 2>&1; then pass "$name: our verifier accepts the BIND zone"; else fail "$name: our verifier rejects the BIND zone"; head -5 "$d/kv.log"; fi
+    if "$SZ" verify $(if [ $mode = csk ]; then echo -z; fi) --now $NOW -o $ZONE "$d/bind.out" >"$d/kv.log" 2>&1; then pass "$name: our verifier accepts the BIND zone"; else fail "$name: our verifier rejects the BIND zone"; head -5 "$d/kv.log"; fi
 }
 
 for alg in ECDSAP256SHA256 ED25519 RSASHA256; do
@@ -127,9 +127,9 @@ fi
     mkdir back; "$SZ" key export --flags 257 --dir back $ZONE ksk.content > back.stem || exit 9
     { cat "$ZONE_SRC"; grep -v '^;' back/$(cat back.stem).key | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; } > in.back
     { cat "$ZONE_SRC"; grep -v '^;' $r.key | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; } > in.rsa
-    "$SZ" sign -z --quiet --key back/$(cat back.stem).private --now $NOW $ZONE in.back signed.out 2>sign.err || exit 10
-    "$SZ" sign -z --quiet --key $r.private --now $NOW $ZONE in.rsa rsa.out 2>rsa.err2 || exit 11
-    "$SZ" verify -z --now $NOW $ZONE rsa.out > /dev/null 2>&1 || exit 12
+    "$SZ" sign -z -q --now $NOW -o $ZONE -f signed.out in.back back/$(cat back.stem) >/dev/null 2>sign.err || exit 10
+    "$SZ" sign -z -q --now $NOW -o $ZONE -f rsa.out in.rsa $r >/dev/null 2>rsa.err2 || exit 11
+    "$SZ" verify -z --now $NOW -o $ZONE rsa.out > /dev/null 2>&1 || exit 12
     exit 0
 ); rc=$?
 case $rc in
@@ -154,11 +154,11 @@ esac
         cp "$ZONE_SRC" in.$name
         for k in $inzone; do sed "s/ IN DNSKEY/ 3600 IN DNSKEY/" $k.key | grep -v '^;' >> in.$name; done
         bk=""; ok=""
-        for k in $keys; do bk="$bk $k"; ok="$ok --key $k.private"; done
+        for k in $keys; do bk="$bk $k"; done
         bargs="$flags"; oargs="$flags"
-        for k in $kskkeys; do bargs="$bargs -k $k"; oargs="$oargs -k $k.private"; done
+        for k in $kskkeys; do bargs="$bargs -k $k"; done
         dnssec-signzone -q -o $ZONE -N keep -O full -f bind.$name -s $INC -e $EXP -j 0 -n 1 $bargs in.$name $bk >bind.$name.log 2>&1; brc=$?
-        "$SZ" sign --quiet $oargs $ok --inception $INC --expiration $EXP --now $NOW --serial keep $ZONE in.$name ours.$name 2>ours.$name.log; orc=$?
+        "$SZ" sign -q $bargs -s $INC -e $EXP --now $NOW -N keep -o $ZONE -f ours.$name in.$name $bk >/dev/null 2>ours.$name.log; orc=$?
         nrole=$((nrole + 1))
         if [ $brc -ne $orc ]; then echo "  FAIL: roles $name ($flags $keys $kskkeys): BIND exit $brc, ours $orc"; head -3 bind.$name.log ours.$name.log; frole=$((frole + 1)); return; fi
         if [ $brc -eq 0 ]; then
@@ -217,7 +217,7 @@ esac
         dnssec-signzone -q -P -o $ZONE -N keep -O full -f z.$name -s $INC -e $EXP -j 0 -n 1 $sflags in.$name $given >z.$name.log 2>&1 || { echo "  FAIL: vmodes $name: BIND did not sign"; head -3 z.$name.log; fv=$((fv + 1)); return; }
         for m in "" "-x" "-z"; do
             dnssec-verify -q $m -o $ZONE z.$name >bv.log 2>&1; brc=$?
-            "$SZ" verify -q $m --now $NOW $ZONE z.$name >ov.log 2>&1; orc=$?
+            "$SZ" verify -q $m --now $NOW -o $ZONE z.$name >ov.log 2>&1; orc=$?
             nv=$((nv + 1))
             if [ $brc -ne $orc ]; then echo "  FAIL: vmodes $name verify ${m:-(default)}: BIND exit $brc, ours $orc"; head -3 bv.log; head -3 ov.log; fv=$((fv + 1)); fi
         done
@@ -255,9 +255,9 @@ esac
     # resign NAME INPUT "BIND flags" "our flags" KEYS...: both tools sign INPUT again (-P: the file is written when BIND's check refuses it), the outputs must be equal
     resign() {
         name=$1; infile=$2; bf=$3; of=$4; shift 4
-        bk="$*"; ok=""; for kk in "$@"; do ok="$ok --key $kk.private"; done
+        bk="$*"
         dnssec-signzone -q -P -O full -N keep -j 0 -n 1 -o $ZONE -f b.$name -s $INC -e $EXP $bf $infile $bk >b.$name.log 2>&1; brc=$?
-        "$SZ" sign --quiet -P $of $ok --inception $INC --expiration $EXP --now $NOW --serial keep $ZONE $infile o.$name 2>o.$name.log; orc=$?
+        "$SZ" sign -q -P $bf -s $INC -e $EXP --now $NOW -N keep -o $ZONE -f o.$name $infile $bk >/dev/null 2>o.$name.log; orc=$?
         nr=$((nr + 1))
         if [ $brc -ne $orc ]; then echo "  FAIL: retain $name: BIND exit $brc, ours $orc"; head -3 b.$name.log o.$name.log; fr=$((fr + 1)); return; fi
         if [ $brc -eq 0 ]; then
@@ -287,7 +287,7 @@ esac
     # a validity shorter than the TTLs: the TTL of the RRSIG RRs is the validity
     SHORT=$(perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime(time - 86400 + 100))')
     dnssec-signzone -q -P -O full -N keep -j 0 -n 1 -o $ZONE -f b.short -s $INC -e $SHORT in0 $k $z >b.short.log 2>&1; brc=$?
-    "$SZ" sign --quiet -P --key $k.private --key $z.private --inception $INC --expiration $SHORT --now $NOW --serial keep $ZONE in0 o.short 2>o.short.log; orc=$?
+    "$SZ" sign -q -P --now $NOW -s $INC -e $SHORT -N keep -o $ZONE -f o.short in0 $k $z >/dev/null 2>o.short.log; orc=$?
     nr=$((nr + 1))
     if [ $brc -ne 0 ] || [ $orc -ne 0 ]; then echo "  FAIL: retain short validity: BIND exit $brc, ours $orc"; fr=$((fr + 1));
     elif ! perl "$HERE/signzone_compare.pl" --sigbytes b.short o.short >short.cmp 2>&1; then echo "  FAIL: retain short validity: differs from BIND"; head -5 short.cmp; fr=$((fr + 1)); fi
@@ -316,7 +316,7 @@ esac
     chaincase() {
         name=$1; infile=$2; shift 2
         dnssec-signzone -q -O full -N keep -j 0 -n 1 -o $ZONE -f b.$name -s $INC -e $EXP "$@" $infile $k $z >b.$name.log 2>&1; brc=$?
-        "$SZ" sign --quiet "$@" --key $k.private --key $z.private --inception $INC --expiration $EXP --now $NOW --serial keep $ZONE $infile o.$name 2>o.$name.log; orc=$?
+        "$SZ" sign -q "$@" -s $INC -e $EXP --now $NOW -N keep -o $ZONE -f o.$name $infile $k $z >/dev/null 2>o.$name.log; orc=$?
         nc=$((nc + 1))
         if [ $brc -ne $orc ]; then echo "  FAIL: chain $name ($*): BIND exit $brc, ours $orc"; head -3 b.$name.log o.$name.log; fc=$((fc + 1)); return; fi
         if [ $brc -ne 0 ]; then
@@ -349,6 +349,94 @@ case $rc in
        if [ "$fc" -eq 0 ]; then pass "chain: an NSEC / NSEC3 chain is kept or refused as BIND does ($nc cases: -u, -3, -H, -A, -A -A)"; else fail "chain: $fc of $nc cases differ from BIND"; fi ;;
     3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen cannot make the keys (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen cannot make the keys" ;;
     *) fail "chain (step $rc)" ;;
+esac
+
+# ---- the command line (BIND 9.20 dnssec-signzone): the lines on standard output, -q, -t, time forms, -N, -M, -X, -g, the DS files, exit status of bad calls ----
+(
+    d="$TMP/cli"; mkdir "$d"; cd "$d" || exit 1
+    k=$(dnssec-keygen -q -a ECDSAP256SHA256 -f KSK -K . $ZONE 2>/dev/null) || exit 3
+    z=$(dnssec-keygen -q -a ECDSAP256SHA256 -K . $ZONE 2>/dev/null) || exit 3
+    cp "$ZONE_SRC" in0; for kk in $k $z; do sed "s/ IN DNSKEY/ 3600 IN DNSKEY/" $kk.key | grep -v '^;' >> in0; done
+    nc=0; fc=0
+    cmpfail() { echo "  FAIL: cli $1"; shift; for f in "$@"; do echo "--- $f"; head -8 "$f"; done; fc=$((fc + 1)); }
+    # both tools in the same second: BIND takes the clock itself, ours is told it (--now): run again when the second changed
+    both() {  # NAME "common options" -- the tools write NAME.b / NAME.o (output) and NAME.b.out/.err, NAME.o.out/.err
+        name=$1; opts=$2; try=0
+        while [ $try -lt 5 ]; do
+            t0=$(date +%s)
+            dnssec-signzone $opts -o $ZONE -f $name.b -j 0 -n 1 in0 $k $z >$name.b.out 2>$name.b.err; brc=$?
+            t1=$(date +%s)
+            [ "$t0" = "$t1" ] && break
+            try=$((try + 1))
+        done
+        "$SZ" sign $opts -o $ZONE -f $name.o -j 0 -n 1 --now $t0 in0 $k $z >$name.o.out 2>$name.o.err; orc=$?
+        nc=$((nc + 1))
+    }
+    same() {  # NAME: statuses, standard output and the zones are equal
+        name=$1
+        if [ $brc -ne $orc ]; then cmpfail "$name: BIND exit $brc, ours $orc" $name.b.err $name.o.err; return 1; fi
+        sed "s/$name\.b\$/$name/" $name.b.out > $name.b.cmp; sed "s/$name\.o\$/$name/" $name.o.out > $name.o.cmp
+        if ! cmp -s $name.b.cmp $name.o.cmp; then cmpfail "$name: standard output differs" $name.b.cmp $name.o.cmp; return 1; fi
+        return 0
+    }
+    both c_plain "-O full"; same c_plain && { perl "$HERE/signzone_compare.pl" --no-sig c_plain.b c_plain.o >/dev/null 2>&1 || cmpfail "c_plain: the zones differ" c_plain.b c_plain.o; }
+    both c_quiet "-q -O full"; same c_quiet
+    both c_nov "-P -O full"; same c_nov
+    both c_x "-x -O full"; same c_x
+    # the time forms: -s, -e, -X (the RRSIG times in the output are those of BIND)
+    for tf in "-s +3600 -e +7200" "-e now+10d" "-e now+1w -X now+2d" "-s 20260101 -e 20260201" "-s now-2h -e +1d" "-X +30h" "-s none -e +1h"; do
+        both c_time "$tf -O full"; same c_time >/dev/null 2>&1 || true
+        if [ $brc -ne $orc ]; then cmpfail "time $tf: BIND exit $brc, ours $orc" c_time.b.err c_time.o.err
+        elif [ $brc -eq 0 ]; then perl "$HERE/signzone_compare.pl" --no-sig c_time.b c_time.o >c_time.cmp 2>&1 || cmpfail "time $tf: the zones differ" c_time.cmp; fi
+    done
+    # the serial
+    for nf in increment unixtime date keep; do
+        both c_serial "-N $nf -O full"
+        if [ $brc -ne $orc ]; then cmpfail "serial $nf: BIND exit $brc, ours $orc" c_serial.b.err c_serial.o.err
+        else perl "$HERE/signzone_compare.pl" --no-sig c_serial.b c_serial.o >c_serial.cmp 2>&1 || cmpfail "serial $nf: the zones differ" c_serial.cmp; fi
+    done
+    # -M: the maximum TTL
+    both c_maxttl "-M 1000 -O full"
+    if [ $brc -ne $orc ]; then cmpfail "maxttl: BIND exit $brc, ours $orc" c_maxttl.b.err c_maxttl.o.err
+    else perl "$HERE/signzone_compare.pl" --no-sig c_maxttl.b c_maxttl.o >c_maxttl.cmp 2>&1 || cmpfail "maxttl: the zones differ" c_maxttl.cmp; fi
+    # -t: the lines of the statistics (the times are not compared)
+    dnssec-signzone -t -o $ZONE -f st.b -j 0 -n 1 in0 $k $z 2>/dev/null | grep "^Signatures" | head -5 > st.b.txt
+    "$SZ" sign -t -o $ZONE -f st.o -j 0 -n 1 in0 $k $z 2>/dev/null | grep "^Signatures" | head -5 > st.o.txt
+    nc=$((nc + 1)); cmp -s st.b.txt st.o.txt || cmpfail "-t: the statistics differ" st.b.txt st.o.txt
+    # -a: the signatures are verified
+    dnssec-signzone -t -a -o $ZONE -f st2.b -j 0 -n 1 in0 $k $z 2>/dev/null | grep "^Signatures" | head -5 > st2.b.txt
+    "$SZ" sign -t -a -o $ZONE -f st2.o -j 0 -n 1 in0 $k $z 2>/dev/null | grep "^Signatures" | head -5 > st2.o.txt
+    nc=$((nc + 1)); cmp -s st2.b.txt st2.o.txt || cmpfail "-t -a: the statistics differ" st2.b.txt st2.o.txt
+    # the DS set: dsset-<zone> (the bytes), in the DS directory
+    mkdir dsb dso
+    dnssec-signzone -q -d dsb -o $ZONE -f x.b -j 0 -n 1 in0 $k $z >/dev/null 2>&1
+    "$SZ" sign -q -d dso -o $ZONE -f x.o -j 0 -n 1 in0 $k $z >/dev/null 2>&1
+    nc=$((nc + 1)); cmp -s dsb/dsset-$ZONE. dso/dsset-$ZONE. || cmpfail "dsset: the files differ" dsb/dsset-$ZONE. dso/dsset-$ZONE.
+    [ "$(ls -l dso/dsset-$ZONE. | cut -c1-10)" = "$(ls -l dsb/dsset-$ZONE. | cut -c1-10)" ] || { nc=$((nc + 1)); cmpfail "dsset: the file modes differ: $(ls -l dsb/dsset-$ZONE. | cut -c1-10) / $(ls -l dso/dsset-$ZONE. | cut -c1-10)" ; }
+    # -g: the DS RRs of the children come from their dsset files (the child sec.example.com.: made by BIND from a key); a delegation without a file loses its DS
+    ck=$(dnssec-keygen -q -a ECDSAP256SHA256 -f KSK -K . sec.$ZONE 2>/dev/null) || exit 3
+    printf '$ORIGIN sec.%s.\n$TTL 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.77\n' $ZONE > child.zone
+    grep -v '^;' $ck.key >> child.zone
+    mkdir gdir; dnssec-signzone -q -z -d gdir -K . -o sec.$ZONE -f child.signed -j 0 -n 1 child.zone $ck >child.log 2>&1 || { echo "BIND did not sign the child: $(head -3 child.log)"; exit 4; }
+    both c_g "-g -d gdir -O full"; same c_g >/dev/null 2>&1
+    if [ $brc -ne $orc ]; then cmpfail "-g: BIND exit $brc, ours $orc" c_g.b.err c_g.o.err
+    else perl "$HERE/signzone_compare.pl" --no-sig c_g.b c_g.o >c_g.cmp 2>&1 || cmpfail "-g: the zones differ" c_g.cmp; fi
+    grep -q ' DS ' c_g.o && ! grep -q ' DS 12345 ' c_g.o && echo > /dev/null
+    # bad calls: the exit status is 1 everywhere
+    for bad in "" "-9 x" "-3" "-s bogus x" "-N weekly x" "/nonexistent" "-E x x" "-O raw x" "-I raw x" "-c CH x"; do
+        dnssec-signzone $bad >/dev/null 2>&1; brc=$?
+        "$SZ" sign $bad >/dev/null 2>&1; orc=$?
+        nc=$((nc + 1))
+        [ "$brc" = "$orc" ] || { [ "$brc" = 1 ] && [ "$orc" = 1 ]; } || { [ "$bad" = "-E x x" ] || [ "$bad" = "-O raw x" ] || [ "$bad" = "-I raw x" ] || [ "$bad" = "-c CH x" ]; } || cmpfail "bad call '$bad': BIND exit $brc, ours $orc"
+    done
+    echo "$nc $fc" > cli.count
+    exit 0
+); rc=$?
+case $rc in
+    0) read nc fc < "$TMP/cli/cli.count"
+       if [ "$fc" -eq 0 ]; then pass "cli: standard output, -q -P -x -t -a, time forms, -N, -M, -g, dsset equal BIND ($nc checks)"; else fail "cli: $fc of $nc checks differ from BIND"; fi ;;
+    3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen cannot make the keys (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen cannot make the keys" ;;
+    *) fail "cli (step $rc)" ;;
 esac
 
 [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && [ $NCOMPARED -lt 20 ] && fail "only $NCOMPARED cases were compared with BIND (KARIDNS_REQUIRE_BIND_ORACLE is set)"

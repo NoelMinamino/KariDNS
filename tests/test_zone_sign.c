@@ -63,6 +63,10 @@ typedef struct {
     char lastwarn[256];
     int fail_rrset, fail_line;     /* the Nth call fails (1-based), 0: never */
     int n_rrset, n_line;
+    size_t nds, nds_end;           /* the keys of the DS set the engine reported, and the end marks */
+    uint32_t ds_ttl;
+    uint16_t ds_flags[8];
+    char allwarn[2048];            /* every warning, one per line */
 } sinkc_t;
 
 static int s_rrset(void *ud, const char *owner, const dns_record_t *const *recs, size_t n) {
@@ -89,10 +93,21 @@ static int s_line(void *ud, const char *str, size_t len) {
     tb_add(&s->out, str, len);
     return 0;
 }
+static int s_dskey(void *ud, const uint8_t *rd, size_t len, uint32_t ttl) {
+    sinkc_t *s = ud;
+    s->ds_ttl = ttl;
+    if (!rd) { s->nds_end++; return 0; }
+    CHECK(len >= 5);
+    if (s->nds < 8) s->ds_flags[s->nds] = (uint16_t)(((unsigned)rd[0] << 8) | rd[1]);
+    s->nds++;
+    return 0;
+}
 static void s_warn(void *ud, const char *m) {
     sinkc_t *s = ud;
     s->warns++;
     snprintf(s->lastwarn, sizeof(s->lastwarn), "%s", m);
+    size_t l = strlen(s->allwarn);
+    snprintf(s->allwarn + l, sizeof(s->allwarn) - l, "%s\n", m);
 }
 
 static bool load_arena(const char *text, const char *zone, zone_arena_t *a) {
@@ -148,7 +163,7 @@ static void base_params(zs_params_t *p, size_t first, size_t n) {
 static int do_sign(const char *text, const char *zone, const zs_params_t *p, sinkc_t *sc, zs_stats_t *st, char *err, size_t errlen) {
     zone_arena_t a;
     CHECK(load_arena(text, zone, &a));
-    zs_sink_t sk = { s_rrset, s_line, s_warn, sc };
+    zs_sink_t sk = { s_rrset, s_line, s_warn, sc, s_dskey };
     int rc = zs_sign_zone(&a, zone, p, &sk, st, err, errlen);
     zone_arena_destroy(&a);
     return rc;
@@ -1593,7 +1608,7 @@ static void test_engine_errors(void) {
     {
         zone_arena_t a;
         CHECK(load_arena(ZSMALL, "example.com.", &a));
-        zs_sink_t sk = { s_rrset, s_line, s_warn, &sc };
+        zs_sink_t sk = { s_rrset, s_line, s_warn, &sc, NULL };
         memset(&sc, 0, sizeof(sc));
         CHECK(zs_sign_zone(&a, "a..b", &p, &sk, &st, err, sizeof(err)) == -1 && has(err, "not a domain name"));
         char longname[400];
@@ -1611,7 +1626,7 @@ static void test_engine_errors(void) {
         parse_error_t perr = {0};
         parse_context_t ctx = { .base_dir = ".", .default_origin = "example.com.", .is_standalone_mode = true, .err_out = &perr };
         CHECK(parse_zone_fast(txt, strlen(txt), &a, &ctx) >= 0);
-        zs_sink_t sk = { s_rrset, s_line, s_warn, &sc };
+        zs_sink_t sk = { s_rrset, s_line, s_warn, &sc, NULL };
         memset(&sc, 0, sizeof(sc));
         CHECK(zs_sign_zone(&a, "example.com.", &p, &sk, &st, err, sizeof(err)) == -1 && has(err, "outside the zone"));
         free(sc.out.p);
@@ -2402,6 +2417,89 @@ static void test_chain_rules(void) {
     reset_keys();
 }
 
+/* the engine options of -X, -M, -a, -g and the keys of the DS set (BIND 9.20 dnssec-signzone) */
+static zone_arena_t g_ds_arena;
+static const dns_record_t *g_ds_list[4];
+static size_t kdsload(void *ud, const char *child, const dns_record_t *const **recs) {
+    (void)ud;
+    if (strcmp(child, "sub.example.com.") != 0) return 0;
+    zone_arena_destroy(&g_ds_arena);
+    CHECK(load_arena("sub.example.com. 7 IN DS 4321 13 2 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n", "sub.example.com.", &g_ds_arena));
+    size_t n = 0;
+    for (size_t i = 0; i < g_ds_arena.count; i++) if (g_ds_arena.records[i].type_code == 43) g_ds_list[n++] = &g_ds_arena.records[i];
+    *recs = g_ds_list;
+    return n;
+}
+
+static void test_options6(void) {
+    printf("[TEST] -X, -M, -a, -g, the keys of the DS set, the serial warnings (BIND dnssec-signzone)...\n");
+    reset_keys();
+    size_t k = add_gen(13, 257, true, true), z = add_gen(13, 256, true, true);
+    (void)z;
+    zs_params_t p;
+    base_params(&p, k, 2);
+    p.mode = ZS_MODE_DEFAULT;
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    char err[256] = "";
+    /* -X: the DNSKEY RRset ends later than the others */
+    p.dnskey_expiration = p.expiration + 5000;
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    char te[16], tx[16];
+    zd_time_text(p.expiration, te);
+    zd_time_text(p.dnskey_expiration, tx);
+    char ne[32], nx[32];
+    snprintf(ne, sizeof(ne), " %s ", te);
+    snprintf(nx, sizeof(nx), " %s ", tx);
+    CHECK(count_lines(sc.out.p, "IN RRSIG DNSKEY ", nx) == 2 && count_lines(sc.out.p, "IN RRSIG DNSKEY ", ne) == 0 && count_lines(sc.out.p, "IN RRSIG SOA ", ne) == 1 && count_lines(sc.out.p, "IN RRSIG SOA ", nx) == 0);
+    /* the keys of the DS set: the key-signing key only (the algorithm has a zone-signing key too), once, and the end mark */
+    CHECK(sc.nds == 1 && sc.nds_end == 1 && sc.ds_flags[0] == 257 && sc.ds_ttl == 300);                     /* the SOA minimum (300) is less than the SOA TTL (3600) */
+    free(sc.out.p);
+    p.dnskey_expiration = 0;
+    /* -M: no TTL above the maximum (the DNSKEY RRset, the TTL of the NSEC records, the RRSIGs follow) */
+    p.maxttl_set = true;
+    p.maxttl = 150;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(has(sc.out.p, "ns1.example.com. 150 A 192.0.2.1\n") && has(sc.out.p, "www.example.com. 100 A 192.0.2.10\n") && has_line(sc.out.p, "example.com. 150 IN DNSKEY ", NULL) &&
+          has_line(sc.out.p, "ns1.example.com. 150 IN NSEC ", NULL) && has_line(sc.out.p, "ns1.example.com. 150 IN RRSIG A ", NULL) && !has_line(sc.out.p, " 3600 IN ", NULL));
+    CHECK(sc.ds_ttl == 150);                                                                                  /* min(300, 150) */
+    free(sc.out.p);
+    p.maxttl_set = false;
+    /* -a: every signature that is made is verified */
+    p.verify_new = true;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && st.sigs_verified == st.sigs_new && st.sigs_new > 0 && st.sigs_verify_failed == 0);
+    free(sc.out.p);
+    p.verify_new = false;
+    /* -g: the DS RRset of a delegation is the one the callback has (the DS of the input goes: sec has none then; sub gets its own, with the TTL of its NS RRset) */
+    p.generate_ds = true;
+    p.dsload = kdsload;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(!has(sc.out.p, "sec.example.com. 3600 DS") && has(sc.out.p, "sub.example.com. 3600 DS 4321 13 2 BBBB") && has_line(sc.out.p, "sub.example.com. 3600 IN RRSIG DS ", NULL) && !has_line(sc.out.p, "sec.example.com. 3600 IN RRSIG DS", NULL));
+    free(sc.out.p);
+    zone_arena_destroy(&g_ds_arena);
+    memset(&g_ds_arena, 0, sizeof(g_ds_arena));
+    p.generate_ds = false;
+    p.dsload = NULL;
+    /* the serial: BIND warns when unixtime / date cannot advance the serial and when the serial does not advance */
+    p.serial_mode = ZS_SERIAL_UNIXTIME;
+    p.now = 4;                                                             /* the clock is behind the serial 5: increment instead */
+    p.inception = 1;
+    p.expiration = 2000;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && st.serial_new == 6);
+    CHECK(has(sc.allwarn, "Serial number would not advance, using increment method instead") && !has(sc.allwarn, "Serial number not advanced, zone may not transfer"));
+    free(sc.out.p);
+    p.serial_mode = ZS_SERIAL_INCREMENT;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign("$ORIGIN example.com.\n$TTL 3600\n@ IN SOA ns1 hm 4294967295 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n", "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && st.serial_new == 1);
+    CHECK(!has(sc.allwarn, "zone may not transfer"));                                                   /* 4294967295 + 1 wraps to 1: the serial advances (RFC 1982) */
+    free(sc.out.p);
+    reset_keys();
+}
+
 int main(void) {
     OPENSSL_init_crypto(0, NULL);
     {
@@ -2427,6 +2525,7 @@ int main(void) {
     test_verify_modes();
     test_dnskey_input();
     test_chain_rules();
+    test_options6();
     test_key_flags();
     test_review_misc();
     test_classification();
