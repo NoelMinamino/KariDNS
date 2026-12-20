@@ -784,6 +784,60 @@ case $rc in
     *) fail "keygen (step $rc)" ;;
 esac
 
+# The output path of sign as BIND 9.20 treats it (isc_file_openunique() in the directory of the path, isc_file_rename() over it): a FIFO, a file and a
+# symbolic link (to a file or to nothing) are replaced by the zone, a directory makes the rename fail, a directory where no file can be made (/dev on
+# FreeBSD: devfs) or that does not exist the temporary file; the new file has mode 0666 less the umask; the dsset- file is written before the temporary
+# file is made.  Compared: exit status, the fatal line, what the path is afterwards (type, mode, a signed zone in it), what it pointed to, dsset-.
+# BIND leaves its temporary file when the rename fails, ours removes it (docs/karidns-signzone.md); BIND's extra "errno2result.c" line is not compared.
+mkdir "$TMP/outpath"
+( cd "$TMP/outpath" || exit 1
+  umask 022
+  k=$(dnssec-keygen -q -a ED25519 -f KSK -K . example.test 2>/dev/null) || exit 3
+  { printf '$ORIGIN example.test.\n$TTL 300\n@ SOA ns1 h 1 3600 900 604800 300\n@ NS ns1\nns1 A 192.0.2.1\n'; grep -v '^;' $k.key; } > z.db
+  nc=0; fc=0
+  ofail() { echo "  FAIL: output path: $1"; fc=$((fc + 1)); }
+  st() { # st DIR PATH: the type and mode of PATH in DIR, whether it holds a signed zone, the target file, dsset-
+      ( cd "$1" || exit 1
+        if [ -L "$2" ]; then printf 'link'; elif [ -p "$2" ]; then printf 'fifo'; elif [ -d "$2" ]; then printf 'dir'; elif [ -f "$2" ]; then printf 'file %s' "$(ls -l "$2" | cut -c1-10)"
+            grep -q 'RRSIG' "$2" && printf ' signed'; elif [ -e "$2" ]; then printf 'other'; else printf 'none'; fi
+        [ -f target ] && printf ' target=%s' "$(cat target | head -c 20)"
+        [ -f dsset-example.test. ] && printf ' dsset'
+        echo )
+  }
+  one() { # one LABEL TARGET SETUP
+      for s in b o; do rm -rf $s; mkdir $s; cp z.db $k.key $k.private $s/; ( cd $s && eval "$3" ); done
+      ( cd b && dnssec-signzone -z -o example.test -f "$2" z.db > ../b.out 2> ../b.err ); brc=$?
+      ( cd o && "$SZ" sign -z -o example.test -f "$2" z.db > ../o.out 2> ../o.err ); orc=$?
+      nc=$((nc + 1))
+      bf=$(sed -n 's/^dnssec-signzone: fatal: //p' b.err); of=$(sed -n 's/^karidns-signzone: fatal: //p' o.err)
+      bs=$(st b "$2"); os=$(st o "$2")
+      if [ "$brc" != "$orc" ] || [ "$bf" != "$of" ] || [ "$bs" != "$os" ]; then
+          ofail "$1: BIND exit $brc '$bf' [$bs], ours exit $orc '$of' [$os]"; sed 's/^/      o| /' o.err | head -5
+      fi
+  }
+  one "a new file" new.zone ':'
+  one "a file of mode 0600" old.zone 'echo old > old.zone; chmod 600 old.zone'
+  one "a FIFO" fifo.zone 'mkfifo fifo.zone'
+  one "a link to a file" link.zone 'echo victim > target; ln -s target link.zone'
+  one "a link to nothing" dangling.zone 'ln -s nothing.zone dangling.zone'
+  one "a directory" outdir 'mkdir outdir'
+  one "a directory that does not exist" nodir/x.zone ':'
+  one "a file as the directory" z.db/x.zone ':'
+  if [ "$(uname -s)" = FreeBSD ] || [ "$(id -u)" != 0 ]; then   # (as root on another system /dev may take a file: BIND would replace /dev/null)
+      one "/dev/null" /dev/null ':'
+      one "/dev/stdout" /dev/stdout ':'
+  fi
+  echo "$nc $fc" > ../outpath.count
+  exit 0
+); rc=$?
+case $rc in
+    0) read nc fc < "$TMP/outpath.count"
+       NCOMPARED=$((NCOMPARED + nc))
+       if [ "$fc" -eq 0 ]; then pass "output path: exit status, fatal line and what the path is afterwards equal BIND ($nc cases)"; else fail "output path: $fc of $nc cases differ from BIND"; fi ;;
+    3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen cannot make the key (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen cannot make the key" ;;
+    *) fail "output path (step $rc)" ;;
+esac
+
 [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && [ $NCOMPARED -lt 20 ] && fail "only $NCOMPARED cases were compared with BIND (KARIDNS_REQUIRE_BIND_ORACLE is set)"
 [ $FAILED -eq 0 ] && echo "[+] PASS: signzone BIND oracle ($NCOMPARED cases compared)" || echo "[-] FAIL: signzone BIND oracle"
 exit $FAILED

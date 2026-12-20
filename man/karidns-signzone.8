@@ -427,11 +427,19 @@ that BIND does not make, see "The verifier"), \fB\-\-no\-reuse\fR (sign
 everything again).
 .PP
 The output is written to a \fBnew file beside\fR \fB\-f\fR (a temporary name
-made with \fBO_EXCL | O_NOFOLLOW\fR), read back for the check, flushed, and only
-then \fBrenamed\fR over the name (\fBrename(2)\fR is atomic: a reader sees the
-old zone or the new one). A symbolic link as the output is replaced, not
-followed. When the written zone does \fBnot verify\fR, nothing is written (BIND
-removes the temporary file).
+made with \fBO_EXCL | O_NOFOLLOW\fR, mode 0666 less the umask, as BIND makes
+it), read back for the check, flushed, and only then \fBrenamed\fR over the name
+(\fBrename(2)\fR is atomic: a reader sees the old zone or the new one). As in
+BIND, what the name holds is replaced and never written through: a file of any
+mode, a symbolic link (not followed), a named pipe; a directory makes the rename
+fail (\fBfailed to rename temp file to NAME: not a file\fR), and a directory
+where no file can be made or that does not exist makes the temporary file fail
+(\fBfailed to open temporary output file: ...\fR, with BIND's words for the
+error: \fB\-f /dev/null\fR and \fB\-f /dev/stdout\fR on FreeBSD, where devfs
+takes no file, give \fBunexpected error\fR; standard output is \fB\-f
+\-\fR). That failure is reported where BIND reports it: after the zone and the
+keys are loaded and \fBdsset\-\fR is written. When the written zone does \fBnot
+verify\fR, nothing is written (BIND removes the temporary file).
 .SS verify
 .RS 2
 .nf
@@ -628,6 +636,12 @@ and the same line in \fBdnssec\-verify\fR for each such key);
 \fBkaridns\-signzone\fR prints the message only.
 .IP \(bu 2
 A zone with an \fB$INCLUDE\fR line is parsed twice (once before the sandbox).
+.IP \(bu 2
+When the rename of the output fails (\fB\-f\fR names a directory), the temporary
+file is removed; BIND leaves it (\fBtmp\-XXXXXXXXXX\fR beside the
+output). Before \fBfailed to open temporary output file: unexpected error\fR
+BIND prints a line of its own (\fBerrno2result.c:123:isc___errno2result():
+file.c\fR); ours does not.
 .IP \(bu 2
 The reason of a zone that does not load is the one of the KariDNS zone parser
 (\fBkaricheck zone\fR), after \fBfailed loading zone from 'FILE': FILE:LINE:\fR;

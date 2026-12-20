@@ -309,7 +309,7 @@ run s18b "$SZ" sign -o example.com -f o18b.zone nodk.zone; expect "sign without 
 run s19 "$SZ" sign -z -o example.com -f - in.zone kd/$ksk; expect "sign: -f - writes the zone to standard output, the report goes to standard error" 0 s19 '^example.com.[[:space:]]+[0-9]+ IN SOA' 'Zone fully signed'
 "$SZ" sign -z -o example.com -f - in.zone kd/$ksk 2>/dev/null | grep -q ' IN RRSIG' && pass "-f -: standard output is the zone" || fail "-f -: no zone on standard output"
 run s20 "$SZ" sign -z -o example.com -f o20.zone /nonexistent kd/$ksk; expect "sign: no such input" 1 s20 'No such file'
-run s21 "$SZ" sign -z -o example.com -f /nonexistent/dir/out in.zone kd/$ksk; expect "sign: the output cannot be made" 1 s21 'No such file'
+run s21 "$SZ" sign -z -o example.com -f /nonexistent/dir/out in.zone kd/$ksk; expect "sign: the output cannot be made (BIND: isc_result text)" 1 s21 'fatal: failed to open temporary output file: file not found$'
 run s22 "$SZ" sign -z -o example.com -f o22.zone in.zone /nonexistent; expect "sign: no such key file" 1 s22 'cannot load dnskey /nonexistent: file not found'
 run s23 "$SZ" sign -z -o example.com -f o23.zone in.zone bad; expect "sign: a key that is no key (no .key next to it)" 1 s23 'cannot load dnskey bad: file not found'
 cp bad.private kd/Kexample.com.+013+00099.private; cp kd/$ksk.key kd/Kexample.com.+013+00099.key
@@ -591,18 +591,30 @@ echo victim > victim.txt
 ln -s victim.txt link.zone
 run h5 "$SZ" sign $OKOPT -o example.com -f link.zone in.zone $OKKEYS
 [ "$(cat h5.rc)" = 0 ] && [ ! -L link.zone ] && [ -s link.zone ] && [ "$(cat victim.txt)" = victim ] && pass "a symbolic link as the output is replaced, its target is not written" || fail "symlink output: $(ls -l link.zone victim.txt)"
-# the mode of the file that is replaced is kept; a new file is 0600
-cp in.zone mode.zone; chmod 644 mode.zone
-"$SZ" sign $OKOPT -o example.com -f mode.zone in.zone $OKKEYS >/dev/null 2>&1
-[ "$(ls -l mode.zone | cut -c1-10)" = "-rw-r--r--" ] && pass "the output keeps the mode of the file it replaces" || fail "mode: $(ls -l mode.zone)"
-"$SZ" sign $OKOPT -o example.com -f newmode.zone in.zone $OKKEYS >/dev/null 2>&1
-[ "$(ls -l newmode.zone | cut -c1-10)" = "-rw-------" ] && pass "a new output is mode 0600" || fail "new mode: $(ls -l newmode.zone)"
+# the output has mode 0666 less the umask, as BIND's isc_file_openunique() makes it, also when it replaces a file of another mode
+cp in.zone mode.zone; chmod 600 mode.zone
+( umask 022; "$SZ" sign $OKOPT -o example.com -f mode.zone in.zone $OKKEYS >/dev/null 2>&1 )
+[ "$(ls -l mode.zone | cut -c1-10)" = "-rw-r--r--" ] && pass "the output that replaces a file of mode 0600 is 0666 less the umask" || fail "mode: $(ls -l mode.zone)"
+( umask 027; "$SZ" sign $OKOPT -o example.com -f newmode.zone in.zone $OKKEYS >/dev/null 2>&1 )
+[ "$(ls -l newmode.zone | cut -c1-10)" = "-rw-r-----" ] && pass "a new output is 0666 less the umask" || fail "new mode: $(ls -l newmode.zone)"
+# a directory: the zone is signed, the rename fails as BIND's does (EISDIR: "not a file"); the temporary file is removed
 mkdir outdir
-run h6 "$SZ" sign $OKOPT -o example.com -f outdir in.zone $OKKEYS; expect "sign: a directory as the output" 1 h6 'not a regular file'
+run h6 "$SZ" sign $OKOPT -o example.com -f outdir in.zone $OKKEYS; expect "sign: a directory as the output" 1 h6 'fatal: failed to rename temp file to outdir: not a file$'
+[ -z "$(ls -a | grep kzsign)" ] && [ -d outdir ] && pass "the directory stays and no temporary file is left" || fail "after h6: $(ls -a | grep kzsign) $(ls -ld outdir)"
 run h7 "$SZ" sign $OKOPT -o example.com -f ./ in.zone $OKKEYS; expect "sign: no file name in the output" 1 h7 'no file name'
-# a pipe as the output is not replaced either
+# a named pipe is replaced by the zone (rename(2), as BIND); nothing is written into the pipe
 mkfifo fifo.zone
-run h8 "$SZ" sign $OKOPT -o example.com -f fifo.zone in.zone $OKKEYS; expect "sign: a named pipe as the output is not replaced" 1 h8 'not a regular file'
+run h8 "$SZ" sign $OKOPT -o example.com -f fifo.zone in.zone $OKKEYS
+[ "$(cat h8.rc)" = 0 ] && [ -f fifo.zone ] && [ ! -p fifo.zone ] && grep -q RRSIG fifo.zone && pass "sign: a named pipe as the output is replaced by the zone" || fail "FIFO output: rc $(cat h8.rc) $(ls -l fifo.zone)"
+# a directory where no file can be made (FreeBSD devfs: -f /dev/null) or that does not exist: the temporary file cannot be made; BIND says so after it
+# loaded the zone and wrote dsset- (an input that cannot be read is reported first)
+run h9 "$SZ" sign $OKOPT -o example.com -f nodir/x.zone in.zone $OKKEYS; expect "sign: the directory of the output does not exist" 1 h9 'fatal: failed to open temporary output file: file not found$'
+run h10 "$SZ" sign $OKOPT -o example.com -f nodir/x.zone nosuch.zone $OKKEYS; expect "sign: an input that cannot be read is reported first" 1 h10 "failed loading zone from 'nosuch.zone'"
+if [ "$(uname -s)" = FreeBSD ]; then
+    rm -f dsset-example.com.
+    run h11 "$SZ" sign $OKOPT -o example.com -f /dev/null in.zone $OKKEYS; expect "sign: -f /dev/null (devfs takes no file)" 1 h11 'fatal: failed to open temporary output file: unexpected error$'
+    [ -s dsset-example.com. ] && [ -c /dev/null ] && pass "dsset- is written before the output fails, /dev/null stays" || fail "after h11: $(ls -l dsset-example.com. /dev/null 2>&1)"
+fi
 
 # the numbers of BIND (strtol with base 0: a whole number, no text after it)
 while IFS='|' read -r opt msg; do

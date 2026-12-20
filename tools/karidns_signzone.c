@@ -445,6 +445,41 @@ static mode_t umask_read(void) {
     return m;
 }
 
+/* The text BIND 9.20 prints for an errno of a file operation: isc_errno_toresult() (lib/isc/errno2result.c) and isc_result_totext() (result.c).
+ * An errno it does not map is ISC_R_UNEXPECTED, "unexpected error" (BIND also prints a line of its own about it: "errno2result.c:123:...") */
+static const char *isc_errno_text(int e) {
+    switch (e) {
+    case ENOTDIR: case ELOOP: case EINVAL: case ENAMETOOLONG: case EBADF: return "invalid file";
+    case EISDIR: return "not a file";
+    case ENOENT: return "file not found";
+    case EACCES: case EPERM: case EROFS: return "permission denied";
+    case EEXIST: return "file already exists";
+    case EIO: return "I/O error";
+    case ENOMEM: return "out of memory";
+    case ENFILE: case EMFILE: return "too many open files";
+    case EDQUOT: return "disc quota";
+    case ENOSPC: return "disc full";
+    case EOVERFLOW: return "out of range";
+    case EPIPE: case ECONNRESET: case ECONNABORTED: return "connection reset";
+    case ENOTCONN: return "socket is not connected";
+    case ETIMEDOUT: return "timed out";
+    case ENOBUFS: return "not enough free resources";
+    case EAFNOSUPPORT: return "address family not supported";
+    case ENETDOWN: return "network down";
+    case EHOSTDOWN: return "host down";
+    case ENETUNREACH: return "network unreachable";
+    case EHOSTUNREACH: return "host unreachable";
+    case EADDRINUSE: return "address in use";
+    case EADDRNOTAVAIL: return "address not available";
+    case ECONNREFUSED: return "connection refused";
+    default: return "unexpected error";
+    }
+}
+
+/* The output's temporary file could not be made (it is made before the sandbox): BIND makes it after the zone and the keys are loaded and the
+ * dsset- / keyset- files are written, so the error is reported where the first record would be written (sink_text_line()); 0 = none */
+static int g_out_errno;
+
 /* indent as BIND masterdump.c indent(): at least one blank, tabs to the column, spaces for the rest (tab width 8) */
 static void indent_to(FILE *f, unsigned *col, unsigned to) {
     unsigned from = *col;
@@ -1324,6 +1359,7 @@ static int sink_put(sink_ctx_t *s, const char *owner, uint32_t ttl, const char *
 
 /* "TTL IN TYPE RDATA" (after the owner) */
 static int sink_text_line(sink_ctx_t *s, const char *owner, const char *line, size_t ll) {
+    if (g_out_errno) die("failed to open temporary output file: %s", isc_errno_text(g_out_errno));
     char buf[SZ_ERR + 4096];
     if (ll >= sizeof(buf)) return -1;
     memcpy(buf, line, ll);
@@ -2349,35 +2385,33 @@ static int cmd_sign(int argc, char **argv) {
         }
     }
 
-    /* the output: a new file in the directory of the output path, renamed over it when the zone is signed and verified (rename(2) is atomic: a run that fails
-     * leaves what was there; a symbolic link is replaced, never followed).  The directory is opened here: in the sandbox it is all that is left of the file system. */
+    /* the output: a new file in the directory of the output path, renamed over it when the zone is signed and verified, as BIND does (isc_file_openunique(),
+     * isc_file_rename()): what the path names is replaced, never written through, also a FIFO, a device or a symbolic link; a directory makes the rename fail
+     * ("not a file"), and a directory where no file can be made (/dev for -f /dev/null or /dev/stdout) the temporary file.  The directory is opened here: in
+     * the sandbox it is all that is left of the file system.  A failure is reported where BIND reports it (g_out_errno). */
     char *outdir = NULL;
     const char *outbase = out_stdout ? "-" : split_out_path(outfile, &outdir);
     int dfd = -1, outfd = -1;
-    mode_t omode = 0600;
     if (!out_stdout) {
         size_t basel = strlen(outbase);
         if (basel == 0 || basel > 240 || strcmp(outbase, ".") == 0 || strcmp(outbase, "..") == 0) die("\"%s\" is no file name for the output", outfile);
         dfd = open(outdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dfd < 0) die("failed to open temporary output file: %s", strerror(errno));
-        struct stat osb;
-        if (fstatat(dfd, outbase, &osb, AT_SYMLINK_NOFOLLOW) == 0) {
-            if (S_ISREG(osb.st_mode)) omode = osb.st_mode & 0777;           /* the new file has the permissions of the one it replaces (no set-id bits) */
-            else if (!S_ISLNK(osb.st_mode)) die("%s: not a regular file (it is not replaced)", outfile);
-        } else if (errno != ENOENT) {
-            die("%s: %s", outfile, strerror(errno));
-        }
-        for (int tries = 0; tries < 16 && outfd < 0; tries++) {
+        if (dfd < 0) g_out_errno = errno;
+        for (int tries = 0; dfd >= 0 && tries < 16 && outfd < 0; tries++) {
             uint8_t rb[4] = { 0 };
             (void)RAND_bytes(rb, sizeof(rb));
             snprintf(g_out.tmp, sizeof(g_out.tmp), ".kzsign-%ld-%02x%02x%02x%02x.tmp", (long)getpid(), rb[0], rb[1], rb[2], rb[3]);
             outfd = openat(dfd, g_out.tmp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
             if (outfd < 0 && errno != EEXIST) break;
         }
-        if (outfd < 0) die("failed to open temporary output file: %s", strerror(errno));
-        g_out.dfd = dfd;
-        g_out.pending = true;
-        if (fchmod(outfd, omode) < 0) die("%s: %s", outfile, strerror(errno));
+        if (dfd >= 0 && outfd < 0) g_out_errno = errno;
+        if (outfd >= 0) {
+            g_out.dfd = dfd;
+            g_out.pending = true;
+            /* BIND: mode 0666 less the umask, whatever the path held before (it is replaced) */
+            if (fchmod(outfd, 0666 & ~umask_read()) < 0) die("%s: %s", outfile, strerror(errno));
+        }
+        if (g_out_errno == 0 && outfd < 0) g_out_errno = EIO;
     }
     /* the input is read here */
     size_t inlen = 0;
@@ -2387,8 +2421,8 @@ static int cmd_sign(int argc, char **argv) {
     FILE *out = NULL;
     char *membuf = NULL;
     size_t memlen = 0;
-    if (out_stdout) {
-        out = open_memstream(&membuf, &memlen);
+    if (out_stdout || outfd < 0) {
+        out = open_memstream(&membuf, &memlen);                 /* (outfd < 0: nothing is written to it; the first record ends the run with g_out_errno) */
     } else {
         out = fdopen(outfd, "w+");
         static char outbuf[1 << 16];
@@ -2547,7 +2581,7 @@ static int cmd_sign(int argc, char **argv) {
     } else {
         if (fsync(outfd) < 0) die("%s: %s", outfile, strerror(errno));
         if (fclose(out) != 0) die("%s: %s", outfile, strerror(errno));
-        if (renameat(dfd, g_out.tmp, dfd, outbase) < 0) die("failed to rename temp file to %s: %s", outfile, strerror(errno));
+        if (renameat(dfd, g_out.tmp, dfd, outbase) < 0) die("failed to rename temp file to %s: %s", outfile, isc_errno_text(errno));
         g_out.pending = false;
         if (fsync(dfd) < 0 && errno != EINVAL) warnf("%s: the directory could not be flushed: %s", outdir, strerror(errno));
         if (g_json) {
