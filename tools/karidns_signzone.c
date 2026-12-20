@@ -505,8 +505,12 @@ static const char *enter_sandbox(const int *rw_fds, size_t nrw, const int *w_fds
         cap_rights_init(&r, CAP_WRITE, CAP_FSTAT, CAP_SEEK);
         if (cap_rights_limit(w_fds[i], &r) < 0 && errno != EBADF) die("cap_rights_limit: %s", strerror(errno));
     }
+#ifdef KARIDNS_COVERAGE_LINKAGE
+    return "none";                                      /* a coverage build does not enter capability mode: the counters of what runs after it could not be written out (every other build runs the same tests in it) */
+#else
     if (cap_enter() < 0 && errno != ENOSYS) die("cap_enter: %s", strerror(errno));
     return cap_sandboxed() ? "capsicum" : "none";
+#endif
 #else
     (void)rw_fds; (void)nrw; (void)w_fds; (void)nw; (void)dir_fd; (void)key_dir_fd; (void)ds_dir_fd;
     return "none";
