@@ -4,7 +4,7 @@
 # tests/db/fetch_backend.c (--store: the Backend's state machine checks every message, every entry is logged) starts the real karidns-dbloader on a PostgreSQL
 # database (schema version 3: karidns_zone_state and karidns_changes with the xid column).  Checked:
 #   - first fill: a pass whose pages cover every offered zone once, in ascending id order, with the cursor (the xmin of the snapshot) taken before it
-#   - a restart with that cursor: no pass; the zones changed meanwhile (a serial change, a new zone, a rename, a delete by id, a zone that became a PRODUCER)
+#   - a restart with that cursor: no pass; the zones changed meanwhile (a serial change, a new zone, a rename, a delete by id, a zone that became a WEIRD)
 #     are CHANGES entries; a cursor from another database, or above the server's xmin, is a pass again
 #   - views that share the source (karidns_domain_views); a zone asked for by name and id; a plain schema (no karidns_zone_state)
 #   - memory: the resident size of the loader after a first fill and after a drain of every zone is the same at 100,000 zones as at 10,000
@@ -78,19 +78,19 @@ fresh
 pf db/karidns_ext.pgsql.sql > /dev/null || { fail "cannot apply db/karidns_ext.pgsql.sql"; exit 1; }
 mkzones 1 $NZ || { fail "cannot fill the database"; exit 1; }
 pq "INSERT INTO domains (name, type, master) VALUES ('slave.test', 'SLAVE', '192.0.2.1');
-    INSERT INTO domains (name, type) VALUES ('producer.test', 'PRODUCER')" > /dev/null
+    INSERT INTO domains (name, type) VALUES ('producer.test', 'WEIRD')" > /dev/null
 NLIST=$(pq "SELECT count(*) FROM domains WHERE type IN ('NATIVE','MASTER','SLAVE','CONSUMER')")
 
 echo "== first fill: a pass over every zone"
 run first -- sleep:500
 [ $RC -eq 0 ] && pass "the harness ran to the end (every message went through the Backend's state machine)" || { fail "the harness failed (status $RC)"; head -20 "$T/o/first.out" "$T/o/first.err"; }
 has "the pass starts with a count, a valid cursor, an identity" first.out "^MB view=0 count=$((NZ + 2)) cursor=[0-9]+ valid=1 ident=postgresql:public:[0-9a-f]{16} flags=0$"
-has "the pass ends complete, every entry counted, the ids ascending (ok=1), the PRODUCER zone not offered" first.out "^ME view=0 n=$NLIST seen=$NLIST skipped=1 cursor=[0-9]+ valid=1 complete=1 ident=postgresql:public:[0-9a-f]{16} ok=1$"
+has "the pass ends complete, every entry counted, the ids ascending (ok=1), the WEIRD zone not offered" first.out "^ME view=0 n=$NLIST seen=$NLIST skipped=1 cursor=[0-9]+ valid=1 complete=1 ident=postgresql:public:[0-9a-f]{16} ok=1$"
 is "every offered zone is in the log once" "$(awk '$1 == "M" && $2 == 0 { print $3 }' "$T/o/first.log" | sort -n | uniq | wc -l | tr -d ' ')" "$NLIST"
 is "... and no zone twice" "$(awk '$1 == "M" && $2 == 0 { print $3 }' "$T/o/first.log" | sort -n | uniq -d | wc -l | tr -d ' ')" 0
 has "a zone has its state row (stamped)" first.log '^M 0 3 z3\.test\. 0 1 '
 has "the SLAVE zone is a secondary" first.log '^M 0 301 slave\.test\. 1 '
-hasnt "the PRODUCER zone is not offered" first.log 'producer'
+hasnt "the WEIRD zone is not offered" first.log 'producer'
 grep '^STATE ' "$T/o/first.out" > "$T/st1"
 has "the cursor the Backend keeps" first.out '^STATE view=0 cursor=[0-9]+ valid=1 ident=postgresql:public:[0-9a-f]{16}$'
 
@@ -108,7 +108,7 @@ pq "UPDATE records SET content = 'ns1.example.test. host.example.test. 2 3600 60
     DELETE FROM records WHERE domain_id = 7;
     DELETE FROM domains WHERE id = 7;
     UPDATE domains SET name = 'renamed9.test' WHERE id = 9;
-    UPDATE domains SET type = 'PRODUCER' WHERE id = 11" > /dev/null
+    UPDATE domains SET type = 'WEIRD' WHERE id = 11" > /dev/null
 NEWID=$(pq "SELECT id FROM domains WHERE name = 'new1.test'")
 run chg --cursor=state:"$T/st1" -- sleep:500
 [ $RC -eq 0 ] && pass "the harness ran to the end" || { fail "the harness failed (status $RC)"; head "$T/o/chg.out"; }
@@ -117,7 +117,7 @@ has "the serial change of z5 is an upsert, stamped" chg.log '^C 0 up 5 z5\.test\
 has "the new zone is an upsert" chg.log "^C 0 up $NEWID new1\.test\. 0 1 "
 has "the rename is an upsert with the new name" chg.log '^C 0 up 9 renamed9\.test\. 0 1 '
 has "the deleted zone is a delete by id with no name" chg.log '^C 0 del 7 - '
-has "a zone that became a PRODUCER is a delete with its name" chg.log '^C 0 del 11 z11\.test\. '
+has "a zone that became a WEIRD is a delete with its name" chg.log '^C 0 del 11 z11\.test\. '
 hasnt "a zone that did not change is not mentioned" chg.log '^C 0 up 6 '
 has "the drain ends with last = 1" chg.out '^CH view=0 cursor=[0-9]+ last=1 '
 grep '^STATE ' "$T/o/chg.out" > "$T/st2"

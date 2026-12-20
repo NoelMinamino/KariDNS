@@ -520,6 +520,7 @@ typedef struct zone_db_entry_s zone_db_entry_t;
 typedef struct zone_x_s zone_x_t;
 struct zone_x_s {
   zone_observatory_t obs;                       /* the statistics that are not in the core (zone_obs_read() adds the two parts) */
+  _Atomic uint32_t catalog_produced;            /* 0.8 A10: 0 = not a catalog the loader makes from the database; else the member nodes of the version in force + 1 (dbstatus) */
   _Atomic uint32_t ctr_carry[ZCTR_N];           /* how many times the 32-bit counter of the core passed a multiple of 2^31 (zone_ctr_get()): the counters are 64-bit while this exists */
   /* catalog zones and their members (S5) */
   catalog_member_id_t *catalog_members;

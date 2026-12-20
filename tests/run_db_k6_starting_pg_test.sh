@@ -73,6 +73,11 @@ pq "INSERT INTO domains (name, type) SELECT 'z' || i || '.test', 'NATIVE' FROM g
     INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT d.id, d.name, 'NS', 'ns1.' || d.name || '.', 300, 0, false FROM domains d;
     INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT d.id, 'www.' || d.name, 'A', '192.0.2.80', 300, 0, false FROM domains d;
     ANALYZE domains; ANALYZE records" > /dev/null || { fail "cannot fill the database"; exit 1; }
+# 0.8 A10 with K6: a catalog producer and a member (the catalog is made by the loader of the start that ends the state)
+pq "INSERT INTO domains (name, type) VALUES ('cat.test', 'PRODUCER'), ('k6m.test', 'MASTER');
+    UPDATE domains SET catalog = 'cat.test' WHERE name = 'k6m.test';
+    INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'SOA', 'ns1.' || name || '. host.' || name || '. 1 3600 600 86400 300', 300, 0, false FROM domains WHERE name IN ('cat.test', 'k6m.test');
+    INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'NS', 'invalid.', 300, 0, false FROM domains WHERE name = 'cat.test'" > /dev/null || { fail "cannot add the catalog"; exit 1; }
 
 conf() {   # conf "extra database statements"
     cat > "$T/k.conf" <<EOF
@@ -124,6 +129,7 @@ EN=$(sed -n 's/.*\[DB\] starting ended after .*, \([0-9]*\) queries not answered
 SD=$(prom karidns_db_start_dropped_total)
 [ -n "$EN" ] && [ "$EN" = "$SD" ] && [ "$EN" -ge "$NQ" ] && pass "the end line counts $EN queries = karidns_db_start_dropped_total $SD" || fail "end line says '$EN', karidns_db_start_dropped_total is '$SD'"
 waitfor 30 served && pass "the zones of the database are answered" || fail "www.z3.test is not answered"
+waitfor 20 sh -c "./dag @127.0.0.1 -p $PORT version.cat.test TXT +short +time=1 +tries=1 2>/dev/null | grep -q '\"2\"'" && pass "A10: the catalog zone that the loader makes from the database is served once the state ended" || fail "version.cat.test is not answered"
 dagq nx1.test SOA | status_of | grep -q REFUSED && pass "a name no zone covers is REFUSED again" || fail "nx1.test after the start: $(dagq nx1.test SOA | status_of)"
 stop_srv
 

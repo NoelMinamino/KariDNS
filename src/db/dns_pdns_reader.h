@@ -334,4 +334,80 @@ zone_image_t *pdns_zone_build_image(pdns_zone_t *z, char *err, size_t errlen);
  * Only for a primary zone with rows: a secondary zone and a summary have no data and are encoded by pdns_zone_encode_kdb(). */
 int pdns_zone_encode_image(pdns_zone_t *z, const pdns_kdb_params_t *p, pdns_emit_fn emit, void *ud, char *err, size_t errlen);
 
+/* ------------------------------------------------------------------ catalog zone PRODUCER (0.8 A10, RFC 9432) */
+/* A zone of domains.type PRODUCER is not read from `records` but made from the database: its own SOA and apex NS rows, the synthesized
+ * `version.<P> TXT "2"` (RFC 9432 4.2.1) and one member node per member zone (RFC 9432 4.1: `<unique>.zones.<P> PTR <member>`, with the
+ * properties coo (4.3.1) and group (4.3.2) below it).  The members are the rows of `domains` whose `catalog` names P and whose type is MASTER or
+ * PRODUCER (what PowerDNS 5.1.4 lists), in P's view.  Everything here works on rows in memory: no driver, no I/O.  The options JSON and every
+ * member row are untrusted database content (fuzzed: tests/fuzz/fuzz_pdns_catalog.c).
+ *
+ *   unique label   PowerDNS 5.1.4: base32hex (lower case, no padding) of SHA-1(wire form of the lower-cased member name | the decimal text of domains.id), no
+ *                  iterations (the NSEC3 hash of RFC 5155 5 with the id as the salt), or domains.options {"producer":{"unique":"<one label>"}}.
+ *   properties     domains.options {"producer":{"unique":..,"coo":"<name>","group":["g1",..]}}: group is sorted and de-duplicated (byte order), the
+ *                  member of type PRODUCER gets the group "pdns-member-catalog" besides.  A property that is no value is dropped with a warning (an
+ *                  empty coo is never emitted as `PTR .`); a unique that is no label, or that two members have, leaves the member out.
+ *   own rows       only the enabled SOA and the apex NS rows of P are used; any other row of P is ignored (counted).  No NS: `P. 0 IN NS invalid.`
+ *                  (RFC 9432 4).  The generated records have TTL 0 (RFC 9432 4.1: no meaning).
+ *   digest         SHA-256 of the SOA fields but the serial, the NS rows and the sorted members (name, unique, coo, groups): the same content gives the
+ *                  same digest whatever the serial; the loader gives a new serial when it differs from what the Backend has (pdns_catalog_next_serial()). */
+typedef struct pdns_catalog pdns_catalog_t;
+
+#define PDNS_CATALOG_UNIQUE_MAX 63              /* one DNS label */
+#define PDNS_CATALOG_GROUP_MAX 255              /* one character-string of a TXT RR (RFC 1035 3.3) */
+#define PDNS_CATALOG_GROUPS_MAX 64              /* groups of one member kept (the sorted first ones) */
+#define PDNS_CATALOG_OPTIONS_MAX 65535          /* domains.options longer than this is not read */
+#define PDNS_CATALOG_PRODUCER_GROUP "pdns-member-catalog"   /* the group PowerDNS 5.1.4 gives a member of type PRODUCER */
+
+/* the properties of domains.options; strings are malloc'ed, free with pdns_catalog_props_free() */
+typedef struct {
+    char *unique;                               /* NULL: none (the computed label is used) */
+    char *coo;                                  /* NULL: none */
+    char **group;                               /* sorted, no duplicates */
+    size_t n_group;
+    char warn[160];                             /* "" or the first thing that was dropped (no log text from the database: sanitized) */
+    bool unique_bad;                            /* a unique was given and is no label: the member is left out */
+    bool json_bad;                              /* the text is no JSON object */
+} pdns_catalog_props_t;
+/* Read the properties of one options text.  0, or -1 on out of memory.  Always fills *p (a bad text gives no properties and json_bad). */
+int pdns_catalog_options_parse(const char *json, pdns_catalog_props_t *p);
+void pdns_catalog_props_free(pdns_catalog_props_t *p);
+/* the label PowerDNS 5.1.4 gives member `name` (canonical absolute) with domains.id `id` when options name none; out: 33 bytes.  false: the name has no wire form */
+bool pdns_catalog_default_unique(const char *name, int64_t id, char out[33]);
+/* is s one label the catalog may use (1..63 octets, printable ASCII without dot, blank, quote, parenthesis, semicolon, backslash, '@', '$')? */
+bool pdns_catalog_unique_ok(const char *s);
+
+/* a candidate member row (db_zone_row_t of dns_pdns_reader.h and domains.options) */
+typedef struct { db_zone_row_t zone; const char *options; } db_member_row_t;
+
+pdns_catalog_t *pdns_catalog_new(const char *producer_name);      /* NULL: out of memory or the name is no zone name */
+void pdns_catalog_free(pdns_catalog_t *c);
+/* one row of `records` of the producer itself.  0, -1 out of memory.  Rows that are not the enabled SOA / apex NS are counted, not used. */
+int pdns_catalog_add_own(pdns_catalog_t *c, const db_record_row_t *row);
+/* one row of `domains` that may be a member.  0, -1 out of memory.  A row whose catalog is not this producer, or that is not a member, is counted or skipped
+ * (warnings), not an error. */
+int pdns_catalog_add_member(pdns_catalog_t *c, const db_member_row_t *row);
+/* sort, drop the duplicates, make the digest of the member list (pdns_catalog_member_stamp()): all that the store stamp of the catalog needs, no SOA.  0, -1 out of memory */
+int pdns_catalog_members_done(pdns_catalog_t *c);
+/* members_done, then the SOA and the digest of the whole content.  0, -1 out of memory, -2 the producer has no usable SOA (err says why) */
+int pdns_catalog_finish(pdns_catalog_t *c, char *err, size_t errlen);
+/* the domain ids of the members that are listed, ascending, malloc'ed (*n may be 0 and *ids NULL); after members_done.  0, -1 out of memory */
+int pdns_catalog_member_ids(const pdns_catalog_t *c, int64_t **ids, size_t *n);
+/* after finish */
+size_t pdns_catalog_n_members(const pdns_catalog_t *c);            /* members listed */
+size_t pdns_catalog_n_skipped(const pdns_catalog_t *c);            /* candidates left out (bad unique, duplicate, self, no SOA, bad name) */
+size_t pdns_catalog_n_excluded(const pdns_catalog_t *c);           /* rows with catalog = P of a type PowerDNS does not list (NATIVE, SLAVE, CONSUMER, ...) */
+size_t pdns_catalog_n_ignored(const pdns_catalog_t *c);            /* own rows that are neither the SOA nor an apex NS */
+bool pdns_catalog_db_serial(const pdns_catalog_t *c, uint32_t *serial);        /* the serial of P's own SOA */
+const uint8_t *pdns_catalog_digest(const pdns_catalog_t *c);        /* 32 octets: the content without the serial */
+uint64_t pdns_catalog_member_stamp(const pdns_catalog_t *c);        /* 64 bits of the digest of the member list alone (the store stamp of P moves with it) */
+size_t pdns_catalog_n_warnings(const pdns_catalog_t *c);
+const char *pdns_catalog_warning(const pdns_catalog_t *c, size_t i);
+size_t pdns_catalog_warnings_dropped(const pdns_catalog_t *c);
+/* the rows into z (before pdns_zone_finish()): the SOA with `serial`, the NS rows, version, members.  0, -1 (z failed or out of memory) */
+int pdns_catalog_fill(const pdns_catalog_t *c, pdns_zone_t *z, uint32_t serial);
+/* RFC 1982 3.2 serial arithmetic */
+bool pdns_serial_gt(uint32_t a, uint32_t b);                       /* a > b */
+/* the serial of a changed catalog: max (RFC 1982) of the SOA serial of the database, the serial the Backend has + 1 (have_cur) and the clock */
+uint32_t pdns_catalog_next_serial(uint32_t db_serial, bool have_cur, uint32_t cur_serial, uint32_t now_unix);
+
 #endif

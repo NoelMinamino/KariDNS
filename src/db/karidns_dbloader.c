@@ -266,6 +266,9 @@ typedef struct {
 typedef struct { int64_t domain_id; char *kind; char *content; bool bad; } meta_t;      /* bad: content is why the row is no value */
 typedef struct { meta_t *v; size_t n, cap; bool oom; } mset_t;
 
+/* 0.8 A10: a catalog producer zone (domains.type PRODUCER) read for this load: the catalog made from its rows and its members (pdns_catalog_t), or why it cannot be made */
+typedef struct lprod { int64_t id; pdns_catalog_t *cat; char *err; } lprod_t;
+
 /* ---- B8: the rows of karidns_record_tags / karidns_record_tinydns / karidns_zone_tagdefs (design 3.7) ----
  * Copies, in scan order (domain_id ascending; within a domain the order of the table's scan).  A bulk load keeps the rows of every
  * zone (x->ext, read only while the conversion threads run); a one-zone read fills the worker's own set. */
@@ -478,6 +481,7 @@ typedef struct {
     uint8_t ident[KDB_IDENT_MAX];
     uint8_t ident_len;
     bool st_init, plain_warned;
+    bool prod_primed;                    /* 0.8 A10: the catalog producers of this source are known to this process (producers_prime()) */
     int64_t hold_until;
     db_change_pos_t chpos;               /* the position of the last drain of the change log (st_drain()): its cursor and, PostgreSQL, what it delivered (external audit F-50) */
     /* (the store protocol) the domains that were met with a name that is no value (the first VS_NONAME_MAX).  A manifest entry and an upsert need a name, so such a zone cannot be told to the Backend.
@@ -563,6 +567,8 @@ typedef struct {
     uint64_t pos_m;
     uint64_t fetch_req;
     int64_t fetch_source_id;          /* 0.7 WP7a: the domains.id the Backend asked for (FETCH_REQ tag 8), 0 = any */
+    bool fetch_has_serial;            /* 0.8 A10: FETCH_REQ tag 10, the SOA serial of the version the Backend has (a catalog producer goes on from it) */
+    uint32_t fetch_have_serial;
     struct fbatch *fb;                /* 0.7: several queued requests read together (fetch_batch()); NULL = one request, as fetch_one() */
     bool store_proto, store_full;     /* 0.7 WP7a: the store protocol is on for this load; a full pass was asked for (reload -force) */
     int64_t list_t0;                  /* (CLOCK_MONOTONIC ms) when run_view_once() began to read the zone list: a plain pass of a source without a change log is timed from it (D3) */
@@ -589,6 +595,8 @@ typedef struct {
         bool bad_change;              /* the gap of the drain is a row of the change log that names no zone */
         bool bad_more;                /* said in this load that more zones have bad cells than vstate_t.bad_said holds */
         struct st_pend *pend;         /* the entries put off until the wait set is read again (st_pend_flush()) */
+        struct st_late { int64_t id; bool force; bool prime; } *late;      /* 0.8 A10: the catalog producers whose entries wait until the page that found them is over (their stamp reads the members: st_late_flush()) */
+        size_t nlate, clate;
         size_t npend, cpend;
     } st;
     uint64_t batch_id;
@@ -639,6 +647,11 @@ typedef struct {
     uint8_t chk_pol[ZC_N];            /* --zone-checks: the check-* severities of the configuration (CHK_DEFAULT where nothing is written) */
     uint8_t chk_names;
     bool chk_have_pol;
+    /* 0.8 A10: the catalog producers of the zones being converted (producers_load(), before the conversion threads start; read only while they run) */
+    lprod_t *prods;
+    size_t nprods, cprods;
+    bool catprod_flag;                /* the fetch worker's copy of the configuration: the Backend takes the ZONE_BEGIN flag KDB_ZF_CATALOG_PRODUCED and says which version it has (CONFIG tag 13) */
+    bool snap_open;                   /* 0.8 A10: a snapshot of x->conn is open (run_view_once(), run_check()); the catalog reads open one of their own when none is (PostgreSQL scans need one) */
 } ctx_t;
 
 static int stream_write(ctx_t *x, const uint8_t *msg, size_t len);
@@ -667,6 +680,7 @@ typedef struct {
     bool dir_only;
     bool signer_wait;                        /* database { signer-wait }: a changed zone of the signer waits for the signer */
     bool sigw_mark;                          /* 0.7: the Backend takes the ZONE_BEGIN flag KDB_ZF_SIGNER_WAIT (CONFIG tag 11) */
+    bool catprod;                            /* 0.8 A10: the Backend takes ZONE_BEGIN flag KDB_ZF_CATALOG_PRODUCED and says the serial it has in FETCH_REQ tag 10 (CONFIG tag 13) */
     bool not_read;                           /* 0.7: the Backend takes ZONE_FAILED tag 6 (CONFIG tag 12) */
     int bulk_threshold;
     bool store_proto;                        /* 0.7 WP7a: the store protocol (MANIFEST / CHANGES) instead of INVENTORY */
@@ -677,7 +691,8 @@ typedef struct {
 typedef struct { uint64_t id; bool force; char view[256]; char zone[DNS_NAME_TEXT_SIZE]; } lreq_t;      /* view: its name in the CONFIG that stood before the request ("" = none): a newer one can number the views anew before the request is done */
 
 /* D1a: a FETCH_REQ waiting for the fetch thread (priority 0 = a parked query waits, 1 = warm-up, 2 = background) */
-typedef struct { uint64_t id; uint16_t view; uint8_t prio, mode; bool range; int64_t source_id; int64_t at; char zone[DNS_NAME_TEXT_SIZE]; } freq_t;   /* at: CLOCK_MONOTONIC ms of the enqueue */
+typedef struct { uint64_t id; uint16_t view; uint8_t prio, mode; bool range; int64_t source_id; int64_t at; char zone[DNS_NAME_TEXT_SIZE];
+                 bool has_serial; uint32_t have_serial; } freq_t;   /* at: CLOCK_MONOTONIC ms of the enqueue; have_serial: the serial of the Backend's version (FETCH_REQ tag 10, 0.8 A10) */
 /* more than this is answered "busy" (design 6.1).  0.7 first-fill latency: the Backend keeps up to 1024 bodies of the fill in flight (fill_max_for(), dns_db_ingest.c) beside the
  * requests of queries (fetch-concurrency, at most 256): 1280, so that neither is turned away */
 #ifndef FQ_MAX
@@ -1774,17 +1789,634 @@ static uint8_t zone_sec_kind(const char *type) {
     return KDB_ZK_PRIMARY;
 }
 
-/* no rows of `records` (and no extension rows) are read for this zone: a secondary zone, or a zone that is sent as a summary (D1a milestone 4) */
+/* 0.8 A10: a catalog producer: its zone is made from its own SOA and NS rows and the members (producers_load()), so its other rows are not read as the zone's rows */
+static bool zinfo_is_producer(const zinfo_t *zi) { return zi->type && strcasecmp(zi->type, "PRODUCER") == 0; }
+
+/* no rows of `records` (and no extension rows) are read for this zone: a secondary zone, a catalog producer, or a zone that is sent as a summary (D1a milestone 4) */
 static bool zinfo_no_rows(const zinfo_t *zi) {
-    return zone_sec_kind(zi->type) != KDB_ZK_PRIMARY || zi->summary;
+    return zone_sec_kind(zi->type) != KDB_ZK_PRIMARY || zi->summary || zinfo_is_producer(zi);
 }
 
 static const char *zone_type_reason(const char *type) {
     if (!type) return "domains.type is NULL";
     if (strcasecmp(type, "NATIVE") == 0 || strcasecmp(type, "MASTER") == 0) return NULL;
     if (strcasecmp(type, "SLAVE") == 0 || strcasecmp(type, "CONSUMER") == 0) return NULL;      /* B7b: see zone_sec_kind() */
-    if (strcasecmp(type, "PRODUCER") == 0) return "catalog producer zones (type PRODUCER) are not supported";
+    if (strcasecmp(type, "PRODUCER") == 0) return NULL;                                      /* 0.8 A10: the catalog is made from the database (producers_load(), convert_zone()) */
     return "unsupported domains.type";
+}
+
+/* ---------------------------------------------------------------------------------------------------------------------------------- */
+/* 0.8 A10: catalog zone producers (RFC 9432).  The zone P of type PRODUCER is made from its own SOA and apex NS rows and from the members: the domains whose
+ * `catalog` names P, of type MASTER or PRODUCER (what PowerDNS 5.1.4 lists), that the view serves (pdns_catalog_t, dns_pdns_reader.c).  It goes to the Backend as any
+ * primary zone (a zone image); the Backend checks it as a catalog (KDB_ZF_CATALOG_PRODUCED).
+ *
+ * What the loader keeps of a producer for the life of its process (pcent_t): the digest of the content that was made last (without the serial), the serial it was given, and the
+ * ids of its members.  The serial rule (RFC 1982): the content of the catalog is what it was, the serial is what it was; the content moved (or the database's own serial for the
+ * SOA went ahead): max (database serial, the serial the Backend has + 1, the clock).  A loader that starts again has no digest: the Backend's version (the inventory of the
+ * legacy protocol, FETCH_REQ tag 10 of the store protocol) is the serial to go on from, and the first version it makes is a new one (at most one more change of the serial than
+ * there was a change of the content).  The member ids tell which changes of the change log are the catalog's: a member that left or changed, and, by domains.catalog of the
+ * changed domains, a member that came (producers_affected()).  No change of the schema or the triggers.
+ * ---------------------------------------------------------------------------------------------------------------------------------- */
+static const char *x_vname(const ctx_t *x);     /* the name of the view being read (the key of what the process keeps of a producer) */
+typedef struct pcent {
+    char vname[256];
+    int64_t id;
+    char name[DNS_NAME_TEXT_SIZE];       /* canonical absolute */
+    bool have;                           /* digest and serial are those of a version that was made */
+    uint8_t digest[KDB_DIGEST_LEN];
+    uint32_t serial;
+    int64_t *mids;                       /* the members of the last read, ascending */
+    size_t nmids;
+    int64_t made_ms;                     /* (CLOCK_MONOTONIC) when the content last changed */
+    int64_t scanned_ms;                  /* (CLOCK_MONOTONIC) when the members were last read (producer_stamp(), producer_read()): a record-only churn re-reads them as often as the content moves,
+                                          * so the bound of CAT_REGEN_MS counts from the later of the two (H3) */
+    uint64_t stamp;                      /* the member part of the stamp of that read (stamp_ok), for the entry that producers_prime() asks for (H1) */
+    bool stamp_ok;
+    bool deferred;                       /* a change of the members was put off (producers_affected()): in memory only, so the first drain of a process sends an entry for every catalog (H1) */
+} pcent_t;
+static pthread_mutex_t g_pc_lock = PTHREAD_MUTEX_INITIALIZER;
+static pcent_t *g_pc;
+static size_t g_npc, g_cpc;
+
+/* the entry of (view, producer), made when asked; the caller holds g_pc_lock.  NULL: out of memory */
+static pcent_t *pc_get(const char *vname, int64_t id, const char *name, bool create) {
+    for (size_t i = 0; i < g_npc; i++)
+        if (g_pc[i].id == id && strcmp(g_pc[i].vname, vname) == 0) {
+            if (name && strcmp(g_pc[i].name, name) != 0) {          /* renamed: the digest has the name in it */
+                snprintf(g_pc[i].name, sizeof(g_pc[i].name), "%s", name);
+                g_pc[i].have = false;
+            }
+            return &g_pc[i];
+        }
+    if (!create) return NULL;
+    if (g_npc == g_cpc) {
+        size_t nc = g_cpc ? g_cpc * 2 : 8;
+        pcent_t *n = realloc(g_pc, nc * sizeof(*n));
+        if (!n) return NULL;
+        g_pc = n;
+        g_cpc = nc;
+    }
+    pcent_t *e = &g_pc[g_npc++];
+    memset(e, 0, sizeof(*e));
+    snprintf(e->vname, sizeof(e->vname), "%s", vname);
+    e->id = id;
+    snprintf(e->name, sizeof(e->name), "%s", name ? name : "");
+    return e;
+}
+
+/* what a read of the members found: their ids, for producers_affected() */
+static void pc_note_members(const char *vname, int64_t id, const char *name, const pdns_catalog_t *cat);
+static void pc_note_members(const char *vname, int64_t id, const char *name, const pdns_catalog_t *cat) {
+    int64_t *ids = NULL;
+    size_t n = 0;
+    if (pdns_catalog_member_ids(cat, &ids, &n) != 0) return;                     /* (out of memory: the old ids stay) */
+    pthread_mutex_lock(&g_pc_lock);
+    pcent_t *e = pc_get(vname, id, name, true);
+    if (e) {
+        free(e->mids);
+        e->mids = ids;
+        e->nmids = n;
+        e->scanned_ms = dns_mono_ms();
+        e->stamp_ok = false;
+    } else {
+        free(ids);
+    }
+    pthread_mutex_unlock(&g_pc_lock);
+}
+
+/* a domain that is no catalog producer (any more: deleted, another type, not this view's) is forgotten, so that pc_any() is false once the last producer is gone and the drain stops asking (L3) */
+static void pc_forget(const char *vname, int64_t id) {
+    pthread_mutex_lock(&g_pc_lock);
+    for (size_t i = 0; i < g_npc; i++)
+        if (g_pc[i].id == id && strcmp(g_pc[i].vname, vname) == 0) {
+            free(g_pc[i].mids);
+            memmove(&g_pc[i], &g_pc[i + 1], (g_npc - i - 1) * sizeof(g_pc[0]));
+            g_npc--;
+            break;
+        }
+    pthread_mutex_unlock(&g_pc_lock);
+}
+
+/* The serial of a catalog of this content (see above).  *changed: the content is not the one that was made last (or none was made by this process): the caller says what is wrong with it.
+ * --check does not remember anything (the serial it shows is the database's). */
+static void producer_serial(const ctx_t *x, const zinfo_t *zi, const pdns_catalog_t *cat, uint32_t *serial, bool *changed) {
+    uint32_t dbs = 0;
+    (void)pdns_catalog_db_serial(cat, &dbs);
+    if (x->check) {
+        *serial = dbs;
+        *changed = true;
+        return;
+    }
+    const uint8_t *dg = pdns_catalog_digest(cat);
+    char canon[DNS_NAME_TEXT_SIZE];
+    if (!zi->canon && !pdns_canonical_zone_name(zi->name, canon)) canon[0] = '\0';
+    const char *name = zi->canon ? zi->canon : canon;
+    pthread_mutex_lock(&g_pc_lock);
+    pcent_t *e = pc_get(x_vname(x), zi->id, name, true);
+    if (!e) {                                                       /* (out of memory: the serial of the database and the clock, which a later version moves) */
+        pthread_mutex_unlock(&g_pc_lock);
+        *serial = pdns_catalog_next_serial(dbs, false, 0, (uint32_t)time(NULL));
+        *changed = true;
+        return;
+    }
+    if (e->have && memcmp(e->digest, dg, KDB_DIGEST_LEN) == 0 && !pdns_serial_gt(dbs, e->serial)) {
+        *serial = e->serial;
+        *changed = false;
+    } else {
+        bool have_cur = e->have;
+        uint32_t cur = e->serial;
+        if (zi->g_ok && (!have_cur || pdns_serial_gt(zi->g_serial, cur))) {      /* the Backend has a version: the serial goes on from it */
+            have_cur = true;
+            cur = zi->g_serial;
+        }
+        *serial = pdns_catalog_next_serial(dbs, have_cur, cur, (uint32_t)time(NULL));
+        e->have = true;
+        memcpy(e->digest, dg, KDB_DIGEST_LEN);
+        e->serial = *serial;
+        e->made_ms = dns_mono_ms();
+        e->deferred = false;
+        *changed = true;
+    }
+    pthread_mutex_unlock(&g_pc_lock);
+}
+
+/* the catalogs of this read, by domain id */
+static lprod_t *producer_find(const ctx_t *x, int64_t id) {
+    for (size_t i = 0; i < x->nprods; i++)
+        if (x->prods[i].id == id) return &x->prods[i];
+    return NULL;
+}
+
+static void producers_free(ctx_t *x) {
+    for (size_t i = 0; i < x->nprods; i++) {
+        pdns_catalog_free(x->prods[i].cat);
+        free(x->prods[i].err);
+    }
+    free(x->prods);
+    x->prods = NULL;
+    x->nprods = x->cprods = 0;
+}
+
+static int db_err(ctx_t *x, int rc, const char *what);
+
+static bool pc_any(void) {
+    pthread_mutex_lock(&g_pc_lock);
+    const bool any = g_npc != 0;
+    pthread_mutex_unlock(&g_pc_lock);
+    return any;
+}
+
+typedef struct { pdns_catalog_t *cat; bool oom; char bad[DB_ERRLEN]; } pr_own_t;
+static int pr_rec_cb(void *ud, int64_t did, const db_record_row_t *row) {
+    pr_own_t *o = ud;
+    (void)did;
+    if (row->bad) {
+        if (!o->bad[0]) snprintf(o->bad, sizeof(o->bad), "%s", row->bad);
+        return 0;
+    }
+    if (pdns_catalog_add_own(o->cat, row) != 0) {
+        o->oom = true;
+        return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    pdns_catalog_t *cat;
+    const char *pcanon;                 /* the producer's canonical name */
+    int64_t *ids;                       /* collect: the domains that name the catalog */
+    size_t n, cap;
+    bool collect;
+    const int64_t *excl;                /* not this view's (the mapping), ascending */
+    size_t nexcl;
+    bool oom;
+} pr_mem_t;
+static int pr_mem_cb(void *ud, const db_member_row_t *row) {
+    pr_mem_t *m = ud;
+    if (m->collect) {
+        char cat[DNS_NAME_TEXT_SIZE];
+        if (row->zone.bad || !row->zone.catalog || !pdns_canonical_zone_name(row->zone.catalog, cat) || strcasecmp(cat, m->pcanon) != 0) return 0;
+        if (m->n == m->cap) {
+            size_t nc = m->cap ? m->cap * 2 : 256;
+            int64_t *ni = realloc(m->ids, nc * sizeof(*ni));
+            if (!ni) return m->oom = true;
+            m->ids = ni;
+            m->cap = nc;
+        }
+        m->ids[m->n++] = row->zone.id;
+        return 0;
+    }
+    if (m->nexcl && bsearch(&row->zone.id, m->excl, m->nexcl, sizeof(int64_t), cmp_i64)) return 0;
+    if (pdns_catalog_add_member(m->cat, row) != 0) return m->oom = true;
+    return 0;
+}
+
+typedef struct { const char *view; int64_t *ex; size_t n, cap; int64_t cur; bool has, mine, oom; } pr_map_t;
+static void pr_map_end(pr_map_t *m) {
+    if (m->has && !m->mine) {
+        if (m->n == m->cap) {
+            size_t nc = m->cap ? m->cap * 2 : 256;
+            int64_t *ne = realloc(m->ex, nc * sizeof(*ne));
+            if (!ne) {
+                m->oom = true;
+                return;
+            }
+            m->ex = ne;
+            m->cap = nc;
+        }
+        m->ex[m->n++] = m->cur;
+    }
+    m->has = m->mine = false;
+}
+static int pr_map_cb(void *ud, int64_t did, const char *vn) {
+    pr_map_t *m = ud;
+    if (m->has && did != m->cur) pr_map_end(m);
+    m->cur = did;
+    m->has = true;
+    if (!vn || strcasecmp(vn, m->view) == 0) m->mine = true;       /* (a mapping that is no value keeps the zone: apply_mapping()) */
+    return m->oom ? 1 : 0;
+}
+
+/* The catalog of one producer: its SOA and NS rows, and the members the view serves (the rule of apply_mapping(): a domain without a row of karidns_domain_views, or with a row for this view).
+ * members_only: the member list alone (the stamp of the producer in the store protocol: its own rows are in the stamp of the zone itself).  0 (lp->cat, or lp->err: the catalog cannot be made),
+ * or an EXIT_* status (a database error; x->errtext). */
+static int producer_read_in(ctx_t *x, const zinfo_t *zi, bool members_only, lprod_t *lp) {
+    const int64_t t_start = dns_mono_ms();
+    lp->id = zi->id;
+    lp->cat = NULL;
+    lp->err = NULL;
+    if (!zi->name || !x->drv->scan_catalog_members) {
+        lp->err = strdup(!zi->name ? "domains.name is NULL" : "this database driver cannot make catalog zones");
+        return lp->err ? 0 : (x->oom = true, EXIT_ERROR);
+    }
+    pdns_catalog_t *cat = pdns_catalog_new(zi->name);
+    if (!cat) {
+        char tmp[DNS_NAME_TEXT_SIZE];
+        lp->err = strdup(pdns_canonical_zone_name(zi->name, tmp) ? "out of memory" : "the catalog zone name is not a valid domain name");
+        if (!lp->err) x->oom = true;
+        return lp->err ? 0 : EXIT_ERROR;
+    }
+    int rc = 0, status = 0;
+    if (!members_only) {
+        pr_own_t own = { cat, false, "" };
+        rc = x->drv->scan_records(x->conn, &zi->id, pr_rec_cb, &own);
+        if (own.oom) {
+            x->oom = true;
+            status = EXIT_ERROR;
+            goto fail;
+        }
+        if (rc != 0 && rc != DB_STOPPED) {
+            status = db_err(x, rc, "reading the rows of a catalog producer");
+            goto fail;
+        }
+        if (own.bad[0]) {
+            lp->err = strdup(own.bad);
+            if (!lp->err) {
+                x->oom = true;
+                status = EXIT_ERROR;
+            }
+            goto fail;
+        }
+    }
+    pr_mem_t mm = { cat, NULL, NULL, 0, 0, false, NULL, 0, false };
+    char pcanon[DNS_NAME_TEXT_SIZE];
+    if (!pdns_canonical_zone_name(zi->name, pcanon)) pcanon[0] = '\0';
+    mm.pcanon = pcanon;
+    int64_t *excl = NULL;
+    size_t nexcl = 0;
+    if (x->map_view && x->drv->scan_domain_views_in) {          /* the mapping first: the domains that name the catalog, then which of them another view has */
+        mm.collect = true;
+        rc = x->drv->scan_catalog_members(x->conn, zi->name, pr_mem_cb, &mm);
+        mm.collect = false;
+        if (mm.oom) {
+            x->oom = true;
+            status = EXIT_ERROR;
+            free(mm.ids);
+            goto fail;
+        }
+        if (rc != 0 && rc != DB_STOPPED) {
+            status = db_err(x, rc, "reading the members of a catalog producer");
+            free(mm.ids);
+            goto fail;
+        }
+        pr_map_t pm;
+        memset(&pm, 0, sizeof(pm));
+        pm.view = x->map_view;
+        for (size_t pos = 0; pos < mm.n && rc == 0 && !pm.oom; pos += DB_IN_MAX) {
+            rc = x->drv->scan_domain_views_in(x->conn, mm.ids + pos, mm.n - pos > DB_IN_MAX ? DB_IN_MAX : mm.n - pos, pr_map_cb, &pm);
+            if (rc == DB_ERR_UNAVAILABLE) rc = 0, pos = mm.n;     /* (no karidns_domain_views in this source: every domain is this view's) */
+        }
+        if (pm.has) pr_map_end(&pm);
+        free(mm.ids);
+        mm.ids = NULL;
+        if (pm.oom) {
+            x->oom = true;
+            status = EXIT_ERROR;
+            free(pm.ex);
+            goto fail;
+        }
+        if (rc != 0) {
+            status = db_err(x, rc, "reading karidns_domain_views");
+            free(pm.ex);
+            goto fail;
+        }
+        excl = pm.ex;
+        nexcl = pm.n;
+        if (nexcl > 1) qsort(excl, nexcl, sizeof(int64_t), cmp_i64);
+    }
+    mm.excl = excl;
+    mm.nexcl = nexcl;
+    rc = x->drv->scan_catalog_members(x->conn, zi->name, pr_mem_cb, &mm);
+    free(excl);
+    if (mm.oom) {
+        x->oom = true;
+        status = EXIT_ERROR;
+        goto fail;
+    }
+    if (rc != 0 && rc != DB_STOPPED) {
+        status = db_err(x, rc, "reading the members of a catalog producer");
+        goto fail;
+    }
+    char why[300];
+    why[0] = '\0';
+    int fr = members_only ? pdns_catalog_members_done(cat) : pdns_catalog_finish(cat, why, sizeof(why));
+    if (fr == -1) {
+        x->oom = true;
+        status = EXIT_ERROR;
+        goto fail;
+    }
+    if (fr == -2) {                                              /* (no SOA: the zone is refused, its members are served) */
+        lp->err = strdup(why);
+        if (!lp->err) {
+            x->oom = true;
+            status = EXIT_ERROR;
+        }
+        goto fail;
+    }
+    lp->cat = cat;
+    lgd(1, "catalog producer '%.200s' (domains.id %lld): %s read, %zu member(s), %lld ms", zi->name, (long long)zi->id, members_only ? "the members" : "the rows and the members", pdns_catalog_n_members(cat),
+        (long long)(dns_mono_ms() - t_start));              /* (debug level 1: how often a big catalog is read, and what it costs) */
+    if (x->fetch || x->io) pc_note_members(x_vname(x), zi->id, zi->canon ? zi->canon : pcanon, cat);
+    return 0;
+fail:
+    pdns_catalog_free(cat);
+    return status;
+}
+
+/* a read of the catalog in a snapshot of its own when the caller has none open (the store protocol's drain and pages read outside one) */
+static int snap_enter(ctx_t *x, bool *own) {
+    *own = !x->snap_open;
+    if (!*own) return 0;
+    const int rc = x->drv->begin_snapshot(x->conn);
+    if (rc != 0) return db_err(x, rc, "snapshot");
+    x->snap_open = true;
+    return 0;
+}
+static void snap_leave(ctx_t *x, bool own) {
+    if (!own) return;
+    x->drv->end_snapshot(x->conn);
+    x->snap_open = false;
+}
+
+static int producer_read(ctx_t *x, const zinfo_t *zi, bool members_only, lprod_t *lp) {
+    bool own;
+    int st = snap_enter(x, &own);
+    if (st != 0) {
+        lp->id = zi->id;
+        lp->cat = NULL;
+        lp->err = NULL;
+        return st;
+    }
+    st = producer_read_in(x, zi, members_only, lp);
+    snap_leave(x, own);
+    return st;
+}
+
+/* the serial of the catalog `z` as its body will have it (an entry without stamps carries it: a plain schema, a lookup of such a source).  *serial is left as it is when the catalog cannot be made.  0, or an EXIT_* status */
+static int producer_entry_serial(ctx_t *x, const zinfo_t *z, uint32_t *serial) {
+    lprod_t lp;
+    int st = producer_read(x, z, false, &lp);
+    if (st != 0) return st;
+    if (lp.cat) {
+        bool changed;
+        producer_serial(x, z, lp.cat, serial, &changed);
+    }
+    pdns_catalog_free(lp.cat);
+    free(lp.err);
+    return 0;
+}
+
+/* the member part of the stamp of the producer `id` (named `name` in the database): 64 bits of the digest of what its members are; 0 when it cannot be made.  0, or an EXIT_* status */
+static int producer_stamp(ctx_t *x, int64_t id, const char *name, uint64_t *stamp) {
+    zinfo_t z;
+    memset(&z, 0, sizeof(z));
+    z.id = id;
+    z.name = (char *)name;
+    lprod_t lp;
+    *stamp = 0;
+    int st = producer_read(x, &z, true, &lp);
+    if (st != 0) return st;
+    if (lp.cat) {
+        *stamp = pdns_catalog_member_stamp(lp.cat);
+        pthread_mutex_lock(&g_pc_lock);
+        pcent_t *e = pc_get(x_vname(x), id, NULL, false);
+        if (e) {
+            e->stamp = *stamp;
+            e->stamp_ok = true;
+        }
+        pthread_mutex_unlock(&g_pc_lock);
+    }
+    pdns_catalog_free(lp.cat);
+    free(lp.err);
+    return 0;
+}
+
+/* the producers of the source (domains.type PRODUCER), read once after the loader started, so that the changes of their members are seen: a start that resumes at the cursor of the change log
+ * lists no zone, and the process knows no member of any catalog.  Each is read (its member list and its stamp) and kept.  0, or an EXIT_* status */
+typedef struct { struct { int64_t id; char *name; } *v; size_t n, cap; bool oom; } pprim_t;
+static int pprim_cb(void *ud, const db_zone_row_t *r) {
+    pprim_t *p = ud;
+    if (p->n == p->cap) {
+        size_t nc = p->cap ? p->cap * 2 : 8;
+        void *nv = realloc(p->v, nc * sizeof(*p->v));
+        if (!nv) return p->oom = true;
+        p->v = nv;
+        p->cap = nc;
+    }
+    p->v[p->n].id = r->id;
+    p->v[p->n].name = strdup(r->name);
+    if (!p->v[p->n].name) return p->oom = true;
+    p->n++;
+    return 0;
+}
+static int producers_prime(ctx_t *x) {
+    if (!x->drv->scan_producers) return 0;
+    pprim_t p;
+    memset(&p, 0, sizeof(p));
+    bool own;
+    int st = snap_enter(x, &own);
+    if (st != 0) return st;
+    int rc = x->drv->scan_producers(x->conn, pprim_cb, &p);
+    snap_leave(x, own);
+    if (p.oom) {
+        x->oom = true;
+        st = EXIT_ERROR;
+    } else if (rc != 0 && rc != DB_STOPPED) {
+        st = db_err(x, rc, "reading the catalog producers");
+    }
+    for (size_t i = 0; st == 0 && i < p.n; i++) {
+        uint64_t ms;
+        st = producer_stamp(x, p.v[i].id, p.v[i].name, &ms);          /* (it keeps the member ids of the catalog as a side effect) */
+    }
+    for (size_t i = 0; i < p.n; i++) free(p.v[i].name);
+    free(p.v);
+    return st;
+}
+
+/* the catalogs of the wanted producers of this read, before the conversion (a worker cannot ask the database for them while a scan of its connection is open).  0, or an EXIT_* status */
+static int producers_load(ctx_t *x) {
+    for (size_t i = 0; i < x->nwl; i++) {
+        const zinfo_t *zi = &x->zones[x->wl[i]];
+        if (!zinfo_is_producer(zi) || zi->bad || zone_type_reason(zi->type) || zi->summary) continue;
+        if (x->nprods == x->cprods) {
+            size_t nc = x->cprods ? x->cprods * 2 : 4;
+            lprod_t *np = realloc(x->prods, nc * sizeof(*np));
+            if (!np) {
+                x->oom = true;
+                return EXIT_ERROR;
+            }
+            x->prods = np;
+            x->cprods = nc;
+        }
+        lprod_t *lp = &x->prods[x->nprods++];
+        memset(lp, 0, sizeof(*lp));
+        int st = producer_read(x, zi, false, lp);
+        if (st != 0) return st;
+    }
+    return 0;
+}
+
+/* The producers (of this view, that this process has made) that the changed domains ids[0..n) touch: a changed domain that was a member of the last version, or that names the catalog now
+ * (domains.catalog read for the ids).  *out: their domain ids, ascending, malloc'ed.  0, or an EXIT_* status. */
+typedef struct { size_t np; char (*names)[DNS_NAME_TEXT_SIZE]; bool *hit; } pa_t;
+static int pa_cb(void *ud, int64_t did, const char *catalog) {
+    pa_t *p = ud;
+    char canon[DNS_NAME_TEXT_SIZE];
+    (void)did;
+    if (!catalog || !pdns_canonical_zone_name(catalog, canon)) return 0;
+    for (size_t q = 0; q < p->np; q++)
+        if (strcasecmp(p->names[q], canon) == 0) p->hit[q] = true;
+    return 0;
+}
+
+/* A catalog of CAT_BIG members or more is made at most once in CAT_REGEN_MS because of changes of its members alone (Q13 of the design: a bulk import of 100,000 members, or a steady
+ * stream of changes, gives one catalog every 5 s, not one for each change batch).  A change that comes sooner marks the catalog (pcent_t.deferred) and sets the timer of the auto reload to the
+ * time that is left, so that a drain with no change in the log follows and makes it.  A change of the rows of the catalog itself is never deferred (it is a change of the zone's own stamp). */
+#ifndef CAT_BIG
+#define CAT_BIG 1000
+#endif
+#ifndef CAT_REGEN_MS
+#define CAT_REGEN_MS 5000
+#endif
+
+static int producers_affected(ctx_t *x, const int64_t *ids, size_t n, int64_t **out, size_t *nout) {
+    *out = NULL;
+    *nout = 0;
+    if (!x->drv->scan_catalogs_in) return 0;
+    const int64_t now = dns_mono_ms();
+    /* only an auto batch puts a change off: a reload that was asked for (karictl reload, a reload request, the start) makes the catalog now, and a view without auto reload has no timer that
+     * would bring the put off change back (H2) */
+    const bool can_defer = x->batch_kind == KDB_BATCH_AUTO;
+    pthread_mutex_lock(&g_pc_lock);
+    size_t np = 0;
+    for (size_t i = 0; i < g_npc; i++) np += strcmp(g_pc[i].vname, x_vname(x)) == 0;
+    if (np == 0) {
+        pthread_mutex_unlock(&g_pc_lock);
+        return 0;
+    }
+    int64_t *res = malloc(np * sizeof(*res));
+    char (*names)[DNS_NAME_TEXT_SIZE] = malloc(np * sizeof(*names));
+    int64_t *pid = malloc(np * sizeof(*pid));
+    bool *hit = calloc(np, sizeof(*hit));
+    if (!res || !names || !pid || !hit) {
+        pthread_mutex_unlock(&g_pc_lock);
+        free(res);
+        free(names);
+        free(pid);
+        free(hit);
+        x->oom = true;
+        return EXIT_ERROR;
+    }
+    size_t k = 0;
+    for (size_t i = 0; i < g_npc; i++) {
+        if (strcmp(g_pc[i].vname, x_vname(x)) != 0) continue;
+        pid[k] = g_pc[i].id;
+        snprintf(names[k], sizeof(names[k]), "%s", g_pc[i].name);
+        for (size_t j = 0; j < n && !hit[k]; j++)
+            if (g_pc[i].nmids && bsearch(&ids[j], g_pc[i].mids, g_pc[i].nmids, sizeof(int64_t), cmp_i64)) hit[k] = true;
+        k++;
+    }
+    pthread_mutex_unlock(&g_pc_lock);
+    pa_t u = { np, names, hit };
+    int rc = 0;
+    if (n > 0) {
+        bool own;
+        if ((rc = snap_enter(x, &own)) != 0) {
+            free(res);
+            free(names);
+            free(pid);
+            free(hit);
+            return rc;
+        }
+        for (size_t pos = 0; pos < n && rc == 0; pos += DB_IN_MAX)
+            rc = x->drv->scan_catalogs_in(x->conn, ids + pos, n - pos > DB_IN_MAX ? DB_IN_MAX : n - pos, pa_cb, &u);
+        snap_leave(x, own);
+    }
+    size_t nr = 0;
+    int64_t due = 0;
+    if (rc == 0) {
+        pthread_mutex_lock(&g_pc_lock);
+        for (size_t q = 0; q < np; q++) {
+            pcent_t *e = pc_get(x_vname(x), pid[q], NULL, false);
+            if (e) {
+                /* the later of the last version and the last read of the members (H3: a change of the records of members that leaves the content as it was is read as often as it comes otherwise) */
+                const int64_t lastms = e->made_ms > e->scanned_ms ? e->made_ms : e->scanned_ms;
+                const bool young = lastms != 0 && now - lastms < CAT_REGEN_MS;
+                if (hit[q] && e->nmids >= CAT_BIG && young && can_defer) {   /* too soon after the last version: later */
+                    e->deferred = true;
+                    hit[q] = false;
+                    if (lastms + CAT_REGEN_MS > due) due = lastms + CAT_REGEN_MS;
+                } else if (!hit[q] && e->deferred && (!young || !can_defer)) {   /* it was put off and its time is here (or a load that is not an auto batch is here) */
+                    hit[q] = true;
+                } else if (!hit[q] && e->deferred && lastms + CAT_REGEN_MS > due) {
+                    due = lastms + CAT_REGEN_MS;
+                }
+                if (hit[q]) e->deferred = false;
+            }
+            if (hit[q]) res[nr++] = pid[q];
+        }
+        pthread_mutex_unlock(&g_pc_lock);
+        if (due && x->io && !x->fetch && (size_t)x->vslot < x->io->nvn) {      /* the auto reload comes back when the time is here */
+            vstate_t *vs = &x->io->vst[x->vslot];
+            if (!vs->flush_at || vs->flush_at > due) vs->flush_at = due;
+            if (!vs->pending) vs->pending = 1;
+        }
+    }
+    free(names);
+    free(pid);
+    free(hit);
+    if (rc != 0) {
+        free(res);
+        return db_err(x, rc, "reading domains.catalog");
+    }
+    if (nr > 1) qsort(res, nr, sizeof(*res), cmp_i64);
+    if (nr == 0) {
+        free(res);
+        res = NULL;
+    }
+    *out = res;
+    *nout = nr;
+    return 0;
 }
 
 /* B6b: a zone is converted by a worker (the main thread when loader-threads is 1) into a zres_t, and committed to the
@@ -1805,6 +2437,9 @@ typedef struct {
     char profile[256];                /* ZR_SENT: the profile the zone names ("" = none): commit_zone() sends its PROFILE first */
     char *reason;                     /* ZR_FAILED */
 } zres_t;
+
+/* the Backend takes KDB_ZF_CATALOG_PRODUCED (it checks the catalog zones made here): a dump has no Backend, its readers are the tests of this version */
+static bool catprod_flag(const ctx_t *x);
 
 static void zres_reset(zres_t *r) {
     r->kind = 0;
@@ -2097,7 +2732,10 @@ static void chk_zone_report(ctx_t *x, const zinfo_t *zi, pdns_zone_t *z, const s
  * (fetch_summary()) refuse the same zones (round 3 loader#2: the summary went out for a zone whose body always fails). */
 static const char *zone_refusal(const ctx_t *x, const zinfo_t *zi, pdns_zone_t *z, uint8_t skind, const struct lprof **pf, char *buf, size_t bl) {
     *pf = NULL;
-    if (pdns_zone_finish(z) != 0) return z->error;
+    const int fin = pdns_zone_finish(z);                  /* (the zone is finished whatever the verdict: the checks of --check read it) */
+    if (zinfo_is_producer(zi) && (zone_has_keys(x, zi->id) || (z->flags & PDNS_F_PRESIGNED)))      /* 0.8 A10 (Q3): the catalog is made here and has no signatures: a zone that is to be signed is not served as an unsigned one */
+        return "a catalog producer cannot be signed: the zone has PRESIGNED metadata or cryptokeys, but its catalog is made from the database without signatures (remove them, or serve a signed catalog zone as a MASTER zone)";
+    if (fin != 0) return z->error;
     if (skind == KDB_ZK_PRIMARY && zone_has_keys(x, zi->id) && !(z->flags & PDNS_F_PRESIGNED))
         return "the zone has cryptokeys but no PRESIGNED=1 metadata (online signing is not supported)";      /* design 3.5: PowerDNS would sign the zone online, KariDNS serves pre-signed data only */
     if (!z->profile[0]) return NULL;
@@ -2113,6 +2751,36 @@ static const char *zone_refusal(const ctx_t *x, const zinfo_t *zi, pdns_zone_t *
     return NULL;
 }
 
+/* --check: what the catalog of a producer is (the warnings of the members it could not list, the counts) */
+static void producer_check_report(const pdns_catalog_t *cat, uint32_t serial) {
+    for (size_t i = 0; i < pdns_catalog_n_warnings(cat); i++) chk_line('W', pdns_catalog_warning(cat, i));
+    if (pdns_catalog_warnings_dropped(cat)) chk_linef('W', "%zu more warning(s) about the members were dropped", pdns_catalog_warnings_dropped(cat));
+    if (pdns_catalog_n_ignored(cat))
+        chk_linef('W', "%zu other row(s) of the catalog zone itself are ignored: only its SOA and apex NS records are used, the version and the members are made from the database (as in PowerDNS 5.1)",
+                  pdns_catalog_n_ignored(cat));
+    chk_linef('I', "catalog producer: %zu member(s) listed, %zu not listed, %zu zone(s) with this catalog excluded for their type, SOA serial %u (RFC 9432)", pdns_catalog_n_members(cat),
+              pdns_catalog_n_skipped(cat), pdns_catalog_n_excluded(cat), (unsigned)serial);
+}
+
+/* the zone z of a catalog producer: its rows are the catalog (producers_load() read it) with the serial this content gets.  NULL, or why the zone cannot be made */
+static const char *producer_fill(const wk_t *w, const zinfo_t *zi, pdns_zone_t *z) {
+    ctx_t *x = w->x;
+    const lprod_t *lp = producer_find(x, zi->id);
+    if (!lp) return "internal error: the catalog producer was not read";
+    if (!lp->cat) return lp->err ? lp->err : "the catalog producer could not be read";
+    uint32_t serial;
+    bool changed;
+    producer_serial(x, zi, lp->cat, &serial, &changed);
+    if (x->check) {
+        producer_check_report(lp->cat, serial);
+    } else if (changed) {
+        for (size_t i = 0; i < pdns_catalog_n_warnings(lp->cat); i++) lg(LOG_WARNING, "catalog producer '%s' (domains.id %lld): %s", zi->canon ? zi->canon : zi->name, (long long)zi->id, pdns_catalog_warning(lp->cat, i));
+        lgd(1, "catalog producer '%s' (domains.id %lld): %zu member(s), serial %u", zi->canon ? zi->canon : zi->name, (long long)zi->id, pdns_catalog_n_members(lp->cat), (unsigned)serial);
+    }
+    (void)pdns_catalog_fill(lp->cat, z, serial);                    /* (a failure is z->failed: pdns_zone_finish() says why) */
+    return NULL;
+}
+
 /* Convert the zone zi (its rows were added to w->cur) into w->res.  Never fails: a bad zone is a ZR_FAILED result. */
 static void convert_zone(wk_t *w, const zinfo_t *zi) {
     ctx_t *x = w->x;
@@ -2122,7 +2790,7 @@ static void convert_zone(wk_t *w, const zinfo_t *zi) {
     pdns_zone_t *z = w->cur;
     const char *tr = zone_type_reason(zi->type);
     const uint8_t skind = zone_sec_kind(zi->type);
-    if (x->check) chk_zone_begin(x, zi, tr ? "other" : skind == KDB_ZK_SECONDARY ? "secondary" : skind == KDB_ZK_CATALOG ? "catalog" : "primary");
+    if (x->check) chk_zone_begin(x, zi, tr ? "other" : skind == KDB_ZK_SECONDARY ? "secondary" : skind == KDB_ZK_CATALOG ? "catalog" : zinfo_is_producer(zi) ? "producer" : "primary");
     if (z && skind != KDB_ZK_PRIMARY && pdns_zone_set_secondary(z, skind, zi->master) != 0) w->oom = true;
     if (z && skind == KDB_ZK_PRIMARY && zi->summary) {
         pdns_zone_set_summary(z, zi->serial, zi->has_timers, zi->t_refresh, zi->t_retry, zi->t_expire);
@@ -2154,6 +2822,7 @@ static void convert_zone(wk_t *w, const zinfo_t *zi) {
             pdns_zone_add_meta(z, &row);
         }
         if (!rowbad && skind == KDB_ZK_PRIMARY && !zi->summary && x->has_ext) rowbad = eset_feed(w->bulk_meta ? &x->ext : &w->zext, zi->id, z);      // B8: tags, tinydns attributes, tag definitions
+        if (!rowbad && !z->failed && zinfo_is_producer(zi)) rowbad = producer_fill(w, zi, z);                                                           // 0.8 A10: the catalog
         const struct lprof *pf = NULL;
         char pwhy[200];
         const char *why = rowbad ? rowbad : zone_refusal(x, zi, z, skind, &pf, pwhy, sizeof(pwhy));
@@ -2168,7 +2837,8 @@ static void convert_zone(wk_t *w, const zinfo_t *zi) {
             memset(&g, 0, sizeof(g));
             g.x = x;
             g.zi = zi;
-            pdns_kdb_params_t p = { x->view, zi->id, KDB_ZK_PRIMARY, NULL, gate_cb, &g, pf ? pf->text : NULL, x->fetch ? zreq(x, zi) : 0, zi->sigwait ? KDB_ZF_SIGNER_WAIT : 0u };
+            pdns_kdb_params_t p = { x->view, zi->id, KDB_ZK_PRIMARY, NULL, gate_cb, &g, pf ? pf->text : NULL, x->fetch ? zreq(x, zi) : 0,
+                                    (zi->sigwait ? KDB_ZF_SIGNER_WAIT : 0u) | (zinfo_is_producer(zi) && !x->check && catprod_flag(x) ? KDB_ZF_CATALOG_PRODUCED : 0u) };
             char msg[PDNS_ERR_LEN + 100];
             int er = pdns_zone_encode_kdb(z, &p, zres_emit, r, msg, sizeof(msg));
             if (er == 0) {
@@ -2421,25 +3091,13 @@ static int deliver_inline(wk_t *w, size_t pos, zres_t *r) {
 /* --check: nothing is sent; the zones the production load would refuse are the errors (the converted stream is discarded) */
 static int deliver_check(wk_t *w, size_t pos, zres_t *r) {
     ctx_t *x = w->x;
+    (void)pos;
     x->chk_zones++;
     if (r->kind == ZR_FATAL) {
         x->oom = true;
         return -1;
     }
-    if (r->kind == ZR_FAILED) {
-        const zinfo_t *zi = WZ(w, pos);
-        if (zi->type && zi->name && strcasecmp(zi->type, "PRODUCER") == 0) {
-            /* D9: the production load reports the PRODUCER zone as failed (ZONE_FAILED) and serves its members; for the operator that is
-             * a gap in the catalog service, not a broken zone, so --check says so as a warning (zone_type_reason() is the same fact) */
-            size_t members = 0;
-            for (size_t j = 0; j < x->nz && j < x->chk_ncat; j++)
-                if (x->chk_cat[j] && names_equal(x->chk_cat[j], zi->name)) members++;
-            chk_linef('W', "the catalog zone %.200s is not served (catalog producer zones are not supported yet); its %zu member zones are served; "
-                           "secondaries that take the catalog from KariDNS will not get it", g_chk_zone, members);
-        } else {
-            chk_line('E', chk_strip_zone(r->reason));
-        }
-    }
+    if (r->kind == ZR_FAILED) chk_line('E', chk_strip_zone(r->reason));
     return 0;
 }
 
@@ -2741,7 +3399,7 @@ static int send_hello(ctx_t *x, const char *driver_list, uint32_t pid) {
         kdb_enc_str(&x->enc, 2, KARIDNS_VERSION) != 0 || kdb_enc_str(&x->enc, 3, driver_list) != 0 ||
         kdb_enc_u32(&x->enc, 4, pid) != 0 ||
         /* 0.7 M3: every zone of the database travels as a zone image, in the image version of this build: the Backend takes no other loader (KDB_FEAT_IMAGE, tag 6) */
-        kdb_enc_u32(&x->enc, 5, (x->io ? KDB_FEAT_STORE | KDB_FEAT_LOOKUP | KDB_FEAT_LOOKUP_BODY | KDB_FEAT_BATCH_STATUS | KDB_FEAT_FGP | KDB_FEAT_SIGW_MARK | KDB_FEAT_NOT_READ : 0u) | KDB_FEAT_IMAGE) != 0 || kdb_enc_u32(&x->enc, 6, ZONE_IMAGE_VERSION) != 0 ||
+        kdb_enc_u32(&x->enc, 5, (x->io ? KDB_FEAT_STORE | KDB_FEAT_LOOKUP | KDB_FEAT_LOOKUP_BODY | KDB_FEAT_BATCH_STATUS | KDB_FEAT_FGP | KDB_FEAT_SIGW_MARK | KDB_FEAT_NOT_READ | KDB_FEAT_CATPROD : 0u) | KDB_FEAT_IMAGE) != 0 || kdb_enc_u32(&x->enc, 6, ZONE_IMAGE_VERSION) != 0 ||
         kdb_enc_end(&x->enc) != 0 || send_enc(x) != 0)
         return -1;
     return 0;
@@ -3236,6 +3894,7 @@ static void ctx_view_reset(ctx_t *x) {
     mset_free(&x->meta);
     eset_free(&x->ext);
     x->has_ext = false;
+    producers_free(x);
     free(x->keys);
     x->keys = NULL;
     x->nk = x->kcap = 0;
@@ -3500,6 +4159,16 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
     }
     uint32_t gen = ++io->gen;
     fev_drain(io, false);
+    int64_t *aff = NULL;                     /* 0.8 A10: the catalog producers that the changed domains touch */
+    size_t naff = 0;
+    if (!compare_all && (x->nchg > 0 || pc_any())) {
+        int ar = producers_affected(x, x->chg, x->nchg, &aff, &naff);
+        if (ar != 0) {
+            free(wset.v);
+            x->st.dberr = ar;                 /* (an EXIT_* status; db_err() has said what) */
+            return -4;
+        }
+    }
     int64_t *skip = NULL;                    /* signer-wait: the indexes (in x->zones) of the zones not read because the signer keeps them */
     size_t nskip = 0, cskip = 0;
     for (size_t i = 0; i < x->nz; i++) {
@@ -3522,13 +4191,14 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
             memcpy(z->g_digest, e->digest, KDB_DIGEST_LEN);
         }
         bool changed = chg_has(x, z->id);
+        if (!changed && zinfo_is_producer(z) && naff && bsearch(&z->id, aff, naff, sizeof(int64_t), cmp_i64)) changed = true;      /* 0.8 A10: a member of the catalog came, left or changed */
         if (zone_type_reason(z->type)) {
             z->want = compare_all || changed;      /* not loadable: reported again only when something happened to it */
         } else {
             /* B7b: a secondary zone has no SOA of its own to compare (what the Backend transferred is its business, and its inventory
              * serial is the 0 it was sent with); the change log, the digest and the source id decide */
             bool base = (compare_all && !cold) || !e || !e->known || e->dirty || e->source_id != z->id;
-            bool moved = !base && (changed || sigw_has(vs, z->id) || (!zone_sec_kind(z->type) && (!z->has_serial || z->serial != e->serial)));      /* (e is there when base is false) */
+            bool moved = !base && (changed || sigw_has(vs, z->id) || (!zone_sec_kind(z->type) && !zinfo_is_producer(z) && (!z->has_serial || z->serial != e->serial)));      /* (e is there when base is false; a catalog's serial is made, not the database's: only a change of it or of its members counts) */
             z->want = base || moved;
             /* 0.6.0 item C (signer-wait): a zone the signer keeps signed (metadata X-KARIDNS-SIGNER=1) that changed in the database is not read because of
              * the change log or its serial (an auto batch): the Backend keeps the version it has until the signer has signed the change and asks for a
@@ -3560,9 +4230,10 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
          * has no data of (new to it, or in its directory only) is sent as a summary: settings, serial, SOA timers.  The data comes when a query, a transfer
          * or the warm-up asks for it (the fetch stream).  A zone it has in memory is sent whole, as before. */
         z->summary = x->dir_only && z->want && z->canon && z->has_serial && !zone_type_reason(z->type) && zone_sec_kind(z->type) == KDB_ZK_PRIMARY &&
-                     !(e && e->known && e->resident);
+                     !(e && e->known && e->resident) && !zinfo_is_producer(z);      /* (a catalog's serial is made from its members: it is sent whole) */
     }
     free(wset.v);
+    free(aff);
     if (nskip) {                                         /* the candidates: those that are signed by the signer are not read now (skip keeps only them) */
         bool *yes = malloc(nskip * sizeof(*yes));
         if (!yes) {
@@ -3658,6 +4329,16 @@ static int push_id(int64_t **v, size_t *n, size_t *cap, int64_t id) {
     }
     (*v)[(*n)++] = id;
     return 0;
+}
+
+static bool catprod_flag(const ctx_t *x) {
+    if (x->fetch) return x->catprod_flag;
+    return x->io ? x->io->cfg.catprod : true;
+}
+
+static const char *x_vname(const ctx_t *x) {
+    if (x->fetch) return x->ref_vname ? x->ref_vname : "";
+    return x->io && (size_t)x->vslot < x->io->nvn ? x->io->vnames[x->vslot] : "";
 }
 
 static bool view_uses_shared_source(const struct lio *io, const char *name) {
@@ -3773,6 +4454,21 @@ static int fetch_summary(ctx_t *x, const db_schema_info_t *si) {
         snprintf(x->errtext, sizeof(x->errtext), "the SOA of the zone is missing or has no valid serial");
         x->verdict = true;
         return EXIT_ERROR;
+    }
+    if (zinfo_is_producer(zi)) {                          /* 0.8 A10: the serial the body of the catalog will have */
+        lprod_t lp;
+        int pst = producer_read(x, zi, false, &lp);
+        if (pst != 0) return pst;
+        if (!lp.cat) {
+            snprintf(x->errtext, sizeof(x->errtext), "%s", lp.err ? lp.err : "the catalog cannot be made");
+            x->verdict = true;
+            free(lp.err);
+            return EXIT_ERROR;
+        }
+        bool changed;
+        producer_serial(x, zi, lp.cat, &x->zones[0].serial, &changed);
+        pdns_catalog_free(lp.cat);
+        free(lp.err);
     }
     x->zones[0].summary = true;                           /* (what apex_gather() looks for) */
     int arc = apex_gather(x);
@@ -4304,6 +5000,8 @@ static void st_pass_log(ctx_t *x) {
 static int st_pend_add(ctx_t *x, int64_t id, const char *name, const char *canon, uint8_t kind, bool has_state, uint64_t gen, uint64_t at, bool listed, bool pass);
 static int st_pend_flush(ctx_t *x);
 static void st_pend_clear(ctx_t *x);
+static int st_late_add(ctx_t *x, int64_t id, bool force);
+static int st_late_flush(ctx_t *x, bool pass);
 static bool st_put_off(const ctx_t *x, int64_t id, bool has_state, bool listed);
 static int st_man_cb(void *ud, const db_manifest_row_t *r) {
     ctx_t *x = ud;
@@ -4342,6 +5040,13 @@ static int st_man_cb(void *ud, const db_manifest_row_t *r) {
     }
     if (!pdns_canonical_zone_name(r->name, canon)) {
         st_skip_note(x, r->name, "not a valid domain name");
+        return 0;
+    }
+    if (kind == KDB_ZK_PRIMARY && r->type && strcasecmp(r->type, "PRODUCER") == 0) {      /* 0.8 A10: its entry follows the page (st_late_flush()) */
+        if (st_late_add(x, r->id, false) != 0) {
+            x->st.fail = true;
+            return 1;
+        }
         return 0;
     }
     const bool held = idset_has(x->st.w, r->id);              /* (0.7 signer-wait: a pass of a start or of an auto batch holds the zones that wait for the signer, store_view()) */
@@ -4394,9 +5099,10 @@ static int st_pass(ctx_t *x, uint64_t cursor, bool cursor_valid) {
             status = db_err(x, rc, "reading the zone list");
             break;
         }
-        const int pr = st_pend_flush(x);                   /* (the statement of the page is over: the signer's state is read again for the entries put off) */
+        int pr = st_pend_flush(x);                         /* (the statement of the page is over: the signer's state is read again for the entries put off) */
+        if (pr == 0 && x->st.nlate) pr = st_late_flush(x, true);       /* (0.8 A10: the catalogs) */
         if (pr == -2) {
-            status = db_err(x, x->st.dberr, "reading the signer's state");
+            status = db_err(x, x->st.dberr, "reading the signer's state or the members of a catalog");
             break;
         }
         if (pr != 0 || x->io_error) {
@@ -4435,6 +5141,7 @@ static int st_pass(ctx_t *x, uint64_t cursor, bool cursor_valid) {
     }
     lgd(1, "view '%s': manifest pass: %llu zone(s) in %u page(s), %llu not offered, %llu mapped to other views", x->io->vnames[x->vslot],
         (unsigned long long)x->st.entries, x->st.page, (unsigned long long)x->st.skipped, (unsigned long long)x->st.unmapped);
+    x->io->vst[x->vslot].prod_primed = true;                 /* (0.8 A10: every catalog of the source was listed, and its members read for the stamp) */
     st_pass_log(x);
     return EXIT_OK;
 }
@@ -4545,10 +5252,48 @@ static void st_pend_clear(ctx_t *x) {
         free(x->st.pend[i].canon);
     }
     x->st.npend = 0;
+    x->st.nlate = 0;
+}
+
+/* 0.8 A10: a catalog producer's entry is made after the page (its stamp is read from the members, a read that the page's own statement does not allow on the connection) */
+static int st_late_add(ctx_t *x, int64_t id, bool force) {
+    for (size_t i = 0; i < x->st.nlate; i++)
+        if (x->st.late[i].id == id) {
+            x->st.late[i].force |= force;
+            x->st.late[i].prime = false;                                       /* (a change that comes after st_late_prime() in the same drain: the stamp producers_prime() read is not the members any more, the entry rescans) */
+            return 0;
+        }
+    if (x->st.nlate == x->st.clate) {
+        size_t nc = x->st.clate ? x->st.clate * 2 : 8;
+        struct st_late *nl = realloc(x->st.late, nc * sizeof(*nl));
+        if (!nl) return -1;
+        x->st.late = nl;
+        x->st.clate = nc;
+    }
+    x->st.late[x->st.nlate].id = id;
+    x->st.late[x->st.nlate].force = force;
+    x->st.late[x->st.nlate].prime = false;
+    x->st.nlate++;
+    return 0;
 }
 
 static int st_man_add(ctx_t *x, int64_t id, const char *canon, uint8_t kind, bool stamped, uint64_t gen, uint64_t at, bool has_serial, uint32_t serial, uint8_t eflags);
 static int st_ch_add(ctx_t *x, int64_t id, uint8_t op, const char *name, uint8_t kind, bool stamped, uint64_t gen, uint64_t at, uint8_t eflags, bool has_serial, uint32_t serial);
+
+/* H1: the first drain of a process sends an entry for every catalog of the view, with the stamp that producers_prime() read (a non-force upsert: the Backend ignores one whose stamp it has).  A change that
+ * was put off (pcent_t.deferred is in memory only) when the loader stopped is not in the change log any more, and nothing else would tell the Backend about it.  0, or -1 (out of memory) */
+static int st_late_prime(ctx_t *x) {
+    int ret = 0;
+    pthread_mutex_lock(&g_pc_lock);
+    for (size_t i = 0; ret == 0 && i < g_npc; i++) {
+        if (strcmp(g_pc[i].vname, x_vname(x)) != 0) continue;
+        if ((ret = st_late_add(x, g_pc[i].id, false)) != 0) break;
+        for (size_t k = 0; k < x->st.nlate; k++)
+            if (x->st.late[k].id == g_pc[i].id) x->st.late[k].prime = true;
+    }
+    pthread_mutex_unlock(&g_pc_lock);
+    return ret;
+}
 
 /* the entries put off (above) go out: 0, -1 (out of memory / encoder / stream), -2 (a database error: x->st.dberr) */
 static int st_pend_flush(ctx_t *x) {
@@ -4603,6 +5348,11 @@ static int st_emit_row(ctx_t *x, int64_t id, const st_rowinfo_t *r, bool held, b
     bool have_canon = r->found && pdns_canonical_zone_name(r->name, canon);
     uint8_t kind;
     const char *const type_why = st_type(r->has_type ? r->type : NULL, r->badw, &kind);
+    if (r->found && r->mapped && have_canon && !type_why && kind == KDB_ZK_PRIMARY && r->has_type && r->type && strcasecmp(r->type, "PRODUCER") == 0) {
+        sigw_del(io, vs, id);
+        return st_late_add(x, id, force);                  /* 0.8 A10: the stamp of a catalog is made from its members, after the page (st_late_flush()) */
+    }
+    pc_forget(x_vname(x), id);                             /* (no catalog producer of this view now: L3) */
     if (r->found && r->mapped && have_canon && !type_why) {
         /* (0.7: a load that holds by the wait set and not by the metadata, a start or a diff that keeps the holds: the entry is put off until the signer's state is read again, st_pend_flush();
          * so is the release of a listed zone, st_sigw_release()) */
@@ -4627,6 +5377,59 @@ static int st_entry_for(ctx_t *x, int64_t id, bool held, bool force) {
     }
     st_rowinfo_t ri = { l.found, l.mapped, l.has_type, l.has_state, l.gen, l.at, l.name, l.type, l.badw, l.bad };
     return st_emit_row(x, id, &ri, held, force);
+}
+
+/* 0.8 A10: the entries of the catalog producers that the page (or the pass) left: the row of the zone again, the stamp with the member list in it (the digest of the members XOR the generation, the
+ * RFC 9432 catalog changes when a member does, and no row of the producer itself does: store design 5.2).  pass: a MANIFEST entry, else a CHANGES upsert.  0, -1 (out of memory / encoder),
+ * -2 (a database error: x->st.dberr).
+ *
+ * The stamp is gen ^ ms from two statements: `gen` of the row of the producer (st_lookup()) and the members (producer_stamp()), which are read in different snapshots when the caller has none open.
+ * A member that changes between the two is in the stamp of this entry or of the next one: the change log has its row after the cursor this drain keeps, so the next drain finds the catalog affected
+ * again (producers_affected()) and sends the stamp that includes it; the Backend never keeps a stamp that a later drain does not replace when the content moved (H3/L4).
+ * prime: the entry of the first drain of a process (st_late_prime()): the member stamp is the one producers_prime() has just read, not a second scan. */
+static int st_late_flush(ctx_t *x, bool pass) {
+    int ret = 0;
+    for (size_t i = 0; ret == 0 && i < x->st.nlate; i++) {
+        const int64_t id = x->st.late[i].id;
+        const bool force = x->st.late[i].force;
+        st_look_t l;
+        int rc = st_lookup(x, id, &l);
+        if (rc != 0) {
+            x->st.dberr = rc;
+            ret = -2;
+            break;
+        }
+        char canon[DNS_NAME_TEXT_SIZE];
+        if (!l.found || !l.mapped || !pdns_canonical_zone_name(l.name, canon)) {
+            pc_forget(x_vname(x), id);
+            if (!pass && !x->st.late[i].prime) ret = st_ch_add(x, id, KDB_CH_DELETE, NULL, 0, false, 0, 0, 0, false, 0);      /* (gone, or not this view's any more; the entry of the first drain is for what the view serves: a producer of the source that the view does not read is no entry) */
+            continue;
+        }
+        if (!l.has_type || strcasecmp(l.type, "PRODUCER") != 0) {             /* (it is another kind of zone now: the entry of its own change is its entry) */
+            pc_forget(x_vname(x), id);
+            continue;
+        }
+        uint64_t ms = 0;
+        bool have_ms = false;
+        if (x->st.late[i].prime) {
+            pthread_mutex_lock(&g_pc_lock);
+            const pcent_t *e = pc_get(x_vname(x), id, NULL, false);
+            if (e && e->stamp_ok) {
+                ms = e->stamp;
+                have_ms = true;
+            }
+            pthread_mutex_unlock(&g_pc_lock);
+        }
+        if (!have_ms && (rc = producer_stamp(x, id, l.name, &ms)) != 0) {
+            x->st.dberr = rc;
+            ret = -2;
+            break;
+        }
+        if (pass) ret = st_man_add(x, id, canon, KDB_ZK_PRIMARY, l.has_state, l.has_state ? l.gen ^ ms : 0, l.at, false, 0, 0);
+        else ret = st_ch_add(x, id, KDB_CH_UPSERT, canon, KDB_ZK_PRIMARY, l.has_state, l.has_state ? l.gen ^ ms : 0, l.at, force ? KDB_EF_FORCE : 0, false, 0);
+    }
+    x->st.nlate = 0;
+    return ret;
 }
 
 /* A run of changed domains with ids close together (a zone import, a mass re-signing) is read with one statement: the manifest page from the first id of the
@@ -4696,6 +5499,11 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
     struct lio *io = x->io;
     vstate_t *vs = &io->vst[x->vslot];
     const bool hold = sigw_auto(x);
+    const bool prime_owed = !vs->prod_primed;
+    if (prime_owed) {                                        /* 0.8 A10: the catalogs of this source, once for each start of the process (primed when this drain has ended, H1) */
+        const int pr = producers_prime(x);
+        if (pr != 0) return pr;
+    }
     db_change_pos_t *pos = &vs->chpos;                       /* (the drain before this one left what it delivered there, when it ended at this cursor: PostgreSQL skips those rows) */
     if (pos->cursor != *cursor || pos->seq != 0) db_change_pos_init(pos, *cursor);
     const uint64_t start = *cursor;
@@ -4717,11 +5525,22 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
         x->oom = true;
         goto out;
     }
+    if (prime_owed && st_late_prime(x) != 0) {               /* H1: an entry for every catalog, with the stamp of its members as they are now */
+        status = EXIT_ERROR;
+        lg(LOG_ERR, "out of memory");
+        x->oom = true;
+        goto out;
+    }
     sigw_clean(vs);
     if (vs->nsigw) {                                      /* the zones that waited for the signer: released by a reload, or when they are not the signer's any more */
         int rc = st_sigw_release(x, vs, !hold);
         if (rc == -2) {
             status = db_err(x, x->st.dberr, "reading the zone");
+            goto out;
+        }
+        if (rc == 0 && x->st.nlate) rc = st_late_flush(x, false);
+        if (rc == -2) {
+            status = db_err(x, x->st.dberr, "reading the members of a catalog");
             goto out;
         }
         if (rc != 0) {
@@ -4807,6 +5626,7 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
         for (size_t i = 0; i < it.n;) {
             int rc2 = 0;
             if (it.v[i].op == KDB_CH_DELETE) {
+                pc_forget(x_vname(x), it.v[i].id);
                 sigw_del(io, vs, it.v[i].id);
                 if (vs->n_bad_said) st_bad_gone(vs, it.v[i].id);
                 rc2 = st_ch_add(x, it.v[i].id, KDB_CH_DELETE, NULL, 0, false, 0, 0, 0, false, 0);
@@ -4851,6 +5671,43 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
                 goto out;
             }
         }
+        if (pc_any()) {                       /* 0.8 A10: the catalogs that these changes touch: a member that left or changed, or that names a catalog now (and the ones put off) */
+            for (size_t i = 0; i < it.n; i++) ids[i] = it.v[i].id;
+            int64_t *aff = NULL;
+            size_t naff = 0;
+            const int ar = producers_affected(x, ids, it.n, &aff, &naff);
+            if (ar != 0) {
+                status = ar;
+                goto out;
+            }
+            for (size_t k = 0; k < naff; k++) {
+                st_item_t key = { 0, 0, 0, aff[k], 0 };
+                if (bsearch(&key, it.v, it.n, sizeof(*it.v), cmp_item_id)) continue;      /* (it changed itself: its entry is made with the others) */
+                if (st_late_add(x, aff[k], false) != 0) {
+                    free(aff);
+                    status = EXIT_ERROR;
+                    lg(LOG_ERR, "out of memory");
+                    x->oom = true;
+                    goto out;
+                }
+            }
+            free(aff);
+        }
+        if (x->st.nlate && !more) {                        /* (once, at the last page: a bulk import of members would read the whole member list for each page of the change log, H3) */
+            const int lr = st_late_flush(x, false);
+            if (lr == -2) {
+                status = db_err(x, x->st.dberr, "reading the members of a catalog");
+                goto out;
+            }
+            if (lr != 0 || x->io_error) {
+                status = EXIT_ERROR;
+                if (!x->io_error) {
+                    lg(LOG_ERR, "out of memory");
+                    x->oom = true;
+                }
+                goto out;
+            }
+        }
         {
             const int pr = st_pend_flush(x);
             if (pr == -2) {
@@ -4883,6 +5740,7 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
         }
     }
     *cursor = pos->cursor;
+    if (prime_owed) vs->prod_primed = true;
 out:
     st_pend_clear(x);
     if (status != EXIT_OK || *gap_out) db_change_pos_init(pos, *cursor);    /* (a drain that did not end: the next one reads every row from its cursor) */
@@ -5125,6 +5983,9 @@ out:
     x->st.w = NULL;
     x->st.w_read = false;
     st_pend_clear(x);
+    free(x->st.late);
+    x->st.late = NULL;
+    x->st.clate = 0;
     free(x->st.pend);
     x->st.pend = NULL;
     x->st.cpend = 0;
@@ -5140,6 +6001,13 @@ out:
 /* The zones x->zones[] (a one-zone reload, or a source without karidns_zone_state or without karidns_changes, listed through list_zones() and the mapping) as store protocol messages:
  * a one-zone reload is a CHANGES entry that forces the body (or a ZONE_DELETE by name when the database has no such zone), a whole plain source a pass
  * with serials in place of stamps.  Called inside the snapshot of run_view_once().  0, or an EXIT_* status. */
+/* the serial an entry of the plain pass carries for the zone z: the serial of its SOA, for a catalog the serial its body will have (a database error leaves the serial of the SOA, the body says why) */
+static uint32_t listed_serial(ctx_t *x, const zinfo_t *z) {
+    uint32_t serial = z->serial;
+    if (z->has_serial && zinfo_is_producer(z)) (void)producer_entry_serial(x, z, &serial);
+    return serial;
+}
+
 static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only_zone) {
     struct lio *io = x->io;
     vstate_t *vs = &io->vst[x->vslot];
@@ -5173,7 +6041,15 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
         st_look_t sl;
         const bool stamped = si->has_zone_state && si->has_changes && x->drv->manifest_page && st_lookup(x, z->id, &sl) == 0 && sl.found && sl.has_state;
         x->st.ch_cursor = vs->seq;
-        if (st_ch_add(x, z->id, KDB_CH_UPSERT, z->canon, zone_sec_kind(z->type), stamped, stamped ? sl.gen : 0, stamped ? sl.at : 0, KDB_EF_FORCE, z->has_serial, z->serial) != 0 ||
+        uint64_t zgen = stamped ? sl.gen : 0;
+        uint32_t zserial = z->serial;
+        if (zinfo_is_producer(z)) {                           /* 0.8 A10: the stamp of a catalog has its members in it; without a stamp the entry carries the serial of the catalog */
+            uint64_t ms = 0;
+            const int pr = stamped ? producer_stamp(x, z->id, z->name, &ms) : z->has_serial ? producer_entry_serial(x, z, &zserial) : 0;
+            if (pr != 0) return pr;
+            zgen ^= ms;
+        }
+        if (st_ch_add(x, z->id, KDB_CH_UPSERT, z->canon, zone_sec_kind(z->type), stamped, zgen, stamped ? sl.at : 0, KDB_EF_FORCE, z->has_serial, zserial) != 0 ||
             st_ch_flush(x, vs->seq, false) != 0) {
             if (!x->io_error) {
                 x->io_error = !x->enc.err;
@@ -5263,7 +6139,7 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
         } else if (tr || !z->canon) {
             st_skip_note(x, z->name ? z->name : "?", tr ? "type" : "not a valid domain name");
         } else if ((held && sigw_hold(io, vs, z->id, z->name) != 0) ||
-                   st_man_add(x, z->id, z->canon, kind, false, 0, 0, z->has_serial, z->serial, held ? KDB_EF_HOLD : 0) != 0) {
+                   st_man_add(x, z->id, z->canon, kind, false, 0, 0, z->has_serial, listed_serial(x, z), held ? KDB_EF_HOLD : 0) != 0) {
             if (!x->io_error) {                                /* (else the message st_man_add() ended could not be written) */
                 lg(LOG_ERR, "out of memory");
                 x->oom = true;
@@ -5559,6 +6435,15 @@ static int lookup_pick(ctx_t *x, const db_schema_info_t *si, const char *const *
             pk[q].stamped = s->has_state[j];
             pk[q].gen = s->gen[j];
             pk[q].at = s->at[j];
+            if (pk[q].z && pk[q].stamped && zinfo_is_producer(pk[q].z)) {      /* 0.8 A10: the member list is in the stamp of a catalog */
+                uint64_t ms = 0;
+                const int pr = producer_stamp(x, pk[q].z->id, pk[q].z->name, &ms);
+                if (pr != 0) {
+                    ret = pr;
+                    break;
+                }
+                pk[q].gen ^= ms;
+            }
         }
     }
 out:
@@ -5572,7 +6457,12 @@ out:
 static int lookup_send_pick(ctx_t *x, const lk_pick_t *p) {
     const zinfo_t *z = p->z;
     if (!z) return lookup_send(x, NULL, 0, 0, false, 0, 0, false, 0);
-    return lookup_send(x, z->canon, z->id, zone_sec_kind(z->type), p->stamped, p->gen, p->at, !p->stamped && z->has_serial, z->serial);
+    uint32_t serial = z->serial;
+    if (!p->stamped && z->has_serial && zinfo_is_producer(z)) {            /* 0.8 A10: no stamp: the entry carries the serial of the catalog */
+        const int pr = producer_entry_serial(x, z, &serial);
+        if (pr != 0) return pr;
+    }
+    return lookup_send(x, z->canon, z->id, zone_sec_kind(z->type), p->stamped, p->gen, p->at, !p->stamped && z->has_serial, serial);
 }
 
 static int lookup_run(ctx_t *x, const db_schema_info_t *si, const char *qname) {
@@ -5680,6 +6570,10 @@ static int fetch_resolve(ctx_t *x, const db_schema_info_t *si) {
         }
         z->want = true;
         z->bidx = (uint32_t)i + 1;
+        if (fb->rq[i].has_serial && zinfo_is_producer(z)) {                  /* 0.8 A10 */
+            z->g_ok = true;
+            z->g_serial = fb->rq[i].have_serial;
+        }
     }
     return 0;
 }
@@ -5748,6 +6642,7 @@ static int run_view_once(ctx_t *x, const db_source_t *src, const char *only_zone
         }
     }
     x->has_ext = si.has_ext && x->drv->scan_ext;
+    x->snap_open = true;
     /* the position of the change log in this snapshot, for the pool's workers to compare with (run_pool()); only a driver whose position is exact (SQLite3: the
      * highest seq; a PostgreSQL cursor is the xmin of the snapshot, which says nothing about commits in between) */
     x->pos_valid = x->nthreads > 1 && si.has_changes && x->drv->changes_max && !x->drv->changes_unsettled && x->drv->changes_max(x->conn, &x->pos_m) == 0;
@@ -5802,6 +6697,10 @@ static int run_view_once(ctx_t *x, const db_source_t *src, const char *only_zone
             goto out_snap;
         }
         x->zones[0].want = true;
+        if (x->fetch_has_serial && zinfo_is_producer(&x->zones[0])) {      /* 0.8 A10: the catalog goes on from the serial the Backend has */
+            x->zones[0].g_ok = true;
+            x->zones[0].g_serial = x->fetch_have_serial;
+        }
         if (x->fetch_summary && zone_sec_kind(x->zones[0].type) == KDB_ZK_PRIMARY) {      /* no records: serial, SOA timers, presigned (a secondary has no records anyway) */
             status = fetch_summary(x, &si);
             goto out_snap;
@@ -5819,6 +6718,10 @@ static int run_view_once(ctx_t *x, const db_source_t *src, const char *only_zone
         }
         if (pr == -3) {                                      /* (a one-zone request: not deleted, x->errtext says why) */
             status = EXIT_ERROR;
+            goto out_snap;
+        }
+        if (pr == -4) {                                      /* (0.8 A10: the catalogs the changes touch could not be found out: x->st.dberr is the status) */
+            status = x->st.dberr;
             goto out_snap;
         }
         if (pr != 0) {
@@ -5908,7 +6811,13 @@ have_zones:
         }
         int fatal = 0;
         if (n_want > 0) {
-            int st = run_zones(x, src, bulk, n_want);
+            int st = producers_load(x);                      /* 0.8 A10: the catalogs, read here (the conversion cannot ask the database while a scan of its connection is open) */
+            if (st != 0) {
+                status = st;
+                goto out_snap;
+            }
+            st = run_zones(x, src, bulk, n_want);
+            producers_free(x);
             if (st == TK_FATAL) {
                 fatal = 1;
             } else if (st == TK_AGAIN) {                     /* nothing was committed: run_view() reads the source again */
@@ -5950,6 +6859,7 @@ have_zones:
         memcpy(vs->pepoch, x->plan_epoch, sizeof(vs->pepoch));
     }
 out_snap:
+    x->snap_open = false;
     x->drv->end_snapshot(x->conn);
 out:
     free(gone);
@@ -6104,14 +7014,25 @@ static void chk_driver_sink(void *ud, char level, const char *text) {
     chk_line(level, text);
 }
 
-/* domains.catalog (PowerDNS catalog zones): the column names the PRODUCER zone a member belongs to.  KariDNS does not read it yet
- * (PRODUCER zones are refused above), so a name that is no PRODUCER zone of this database is only worth a warning. */
+/* domains.catalog (PowerDNS catalog zones): the column names the PRODUCER zone a member belongs to (0.8 A10: the catalog is made from it, see the catalog producer above).  A name that is no PRODUCER
+ * zone of this database makes no catalog, so it is only worth a warning. */
 static void chk_catalogs(ctx_t *x) {
     struct { char name[DNS_NAME_TEXT_SIZE]; bool ok; } seen[64];
     size_t nseen = 0;
     for (size_t i = 0; i < x->nz && i < x->chk_ncat; i++) {
         const char *cat = x->chk_cat[i];
         if (!cat || !*cat) continue;
+        bool upper = false;
+        for (const char *p = cat; *p; p++) upper |= *p >= 'A' && *p <= 'Z';
+        if (upper) {                                          /* Q1: the members are found by the lower-case name (the index of `catalog` is used, no lower()) */
+            char canon[DNS_NAME_TEXT_SIZE];
+            snprintf(g_chk_zone, sizeof(g_chk_zone), "%s", x->zones[i].name && pdns_canonical_zone_name(x->zones[i].name, canon) ? canon : (x->zones[i].name ? x->zones[i].name : ""));
+            g_chk_id = x->zones[i].id;
+            char t[400];
+            snprintf(t, sizeof(t), "domains.catalog '%.200s' has upper-case letters: a catalog zone made from the database lists a zone by the lower-case value only, so this zone is not listed (write the value in lower case)", cat);
+            chk_line_coded('W', DC_DB_CATALOG_CASE, t);
+            continue;
+        }
         bool ok = false, known = false;
         for (size_t k = 0; k < nseen && !known; k++)
             if (strcasecmp(seen[k].name, cat) == 0) {
@@ -6130,7 +7051,7 @@ static void chk_catalogs(ctx_t *x) {
         char canon[DNS_NAME_TEXT_SIZE];
         snprintf(g_chk_zone, sizeof(g_chk_zone), "%s", x->zones[i].name && pdns_canonical_zone_name(x->zones[i].name, canon) ? canon : (x->zones[i].name ? x->zones[i].name : ""));
         g_chk_id = x->zones[i].id;
-        chk_linef('W', "domains.catalog names '%.200s', which is not a PRODUCER zone of this database (KariDNS ignores the column; catalog producer zones are not served yet)", cat);
+        chk_linef('W', "domains.catalog names '%.200s', which is not a PRODUCER zone of this database (no catalog zone is made for it; the zone is served as it is)", cat);
     }
     g_chk_zone[0] = '\0';
     g_chk_id = 0;
@@ -6246,6 +7167,7 @@ static int run_check(ctx_t *x, const db_source_t *src) {
         goto out;
     }
     x->has_ext = si.has_ext && x->drv->scan_ext;
+    x->snap_open = true;
     rc = x->drv->list_zones(x->conn, zone_cb, x);
     if (rc != 0) {
         status = x->oom ? EXIT_ERROR : db_err(x, rc, "reading the zone list");
@@ -6287,7 +7209,12 @@ static int run_check(ctx_t *x, const db_source_t *src) {
             goto out_snap;
         }
         chk_case_duplicates(x);
+        if ((rc = producers_load(x)) != 0) {                 /* 0.8 A10: the catalogs of the producers */
+            status = rc;
+            goto out_snap;
+        }
         int st = run_zones(x, src, true, x->nz);
+        producers_free(x);
         if (st == TK_FATAL) {
             if (x->oom) lg(LOG_ERR, "out of memory");
             status = EXIT_ERROR;
@@ -6301,6 +7228,7 @@ static int run_check(ctx_t *x, const db_source_t *src) {
     }
     if (g_chk_errors != e0) status = EXIT_ZONES_FAILED;
 out_snap:
+    x->snap_open = false;
     x->drv->end_snapshot(x->conn);
 out:
     x->drv->close(x->conn);
@@ -6346,6 +7274,7 @@ static int cfg_from_msg(const kdb_msg_t *m, lcfg_t *c) {
     c->bulk_threshold = m->u.config.bulk_threshold;
     c->store_proto = m->u.config.store_proto;
     c->sigw_mark = m->u.config.sigw_mark;
+    c->catprod = m->u.config.catprod;
     c->not_read = m->u.config.not_read;
     c->views = calloc(m->u.config.n_views ? m->u.config.n_views : 1, sizeof(lview_t));
     if (!c->views) return -1;
@@ -6562,6 +7491,8 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
             f->mode = q->mode;
             f->range = q->has_range;
             f->source_id = q->source_id;
+            f->has_serial = q->has_serial;
+            f->have_serial = q->have_serial;
             f->at = dns_mono_ms();
             snprintf(f->zone, sizeof(f->zone), "%s", q->name);
             pthread_cond_broadcast(&io->fq_cond);          /* (broadcast: a worker above fq_allowed would take the wake-up) */
@@ -7196,6 +8127,8 @@ static void fetch_setup(ctx_t *x, const lcfg_t *lc, const db_driver_t *drv, cons
     x->ref_vname = v->name;
     x->fetch_vname = lc->store_proto ? NULL : v->name;     /* (the store protocol keeps no inventory for the fetch thread to tell) */
     x->fetch_source_id = r->source_id;
+    x->fetch_has_serial = r->has_serial;
+    x->fetch_have_serial = r->have_serial;
     x->fetch_summary = r->mode == KDB_FETCH_SUMMARY;
     x->fetch_bg = r->prio >= KDB_FETCH_PRIO_BACKGROUND;
     x->fetch_lookup = is_lookup;
@@ -7239,6 +8172,7 @@ static int fetch_batch(ctx_t *x, const lcfg_t *lc, struct fbatch *fb) {
     const db_driver_t *drv = lc->driver[0] ? driver_find(lc->driver) : NULL;
     x->nr_tag = lc->not_read;
     x->fetch_sigw = lc->store_proto && lc->signer_wait && lc->sigw_mark;      /* (0.7: the bodies of the zones that wait for the signer are marked, run_view(); only for a Backend that takes it) */
+    x->catprod_flag = lc->catprod;                            /* (0.8 A10: the Backend takes KDB_ZF_CATALOG_PRODUCED and says the serial it has) */
     const lview_t *v = NULL;
     for (size_t i = 0; i < lc->nviews; i++)
         if (lc->views[i].index == fb->rq[0].view) v = &lc->views[i];
@@ -7359,6 +8293,7 @@ static int fetch_one(ctx_t *x, const lcfg_t *lc, const freq_t *r) {
     const db_driver_t *drv = lc->driver[0] ? driver_find(lc->driver) : NULL;
     x->nr_tag = lc->not_read;
     x->fetch_sigw = lc->store_proto && lc->signer_wait && lc->sigw_mark;      /* (0.7: the bodies of the zones that wait for the signer are marked, run_view(); only for a Backend that takes it) */
+    x->catprod_flag = lc->catprod;                            /* (0.8 A10: the Backend takes KDB_ZF_CATALOG_PRODUCED and says the serial it has) */
     const lview_t *v = NULL;
     for (size_t i = 0; i < lc->nviews; i++)
         if (lc->views[i].index == r->view) v = &lc->views[i];

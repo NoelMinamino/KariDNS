@@ -111,6 +111,12 @@ say_state() { echo "    status: $($KA status 2>&1 | grep -E '^database:' | head 
 # ------------------------------------------------------------------------------------------------------------------------------------------------------------
 echo "######## A. store none, the database is not there at the start: starting, the engine's gate (Q1), the warning, then ready"
 mkdb "$T/dbA" "$NZ"
+# 0.8 A10 with K6: the database has a catalog producer and a member; the catalog is made by the loader of the start that ended the state, and the producer's reads are no reason for `starting` to last
+sqlite3 "$T/dbA/z.db" "INSERT INTO domains (name, type) VALUES ('cat.test', 'PRODUCER'), ('k6m.test', 'MASTER');
+UPDATE domains SET catalog = 'cat.test' WHERE name = 'k6m.test';
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'SOA', 'ns1.' || name || ' host.' || name || ' 1 3600 600 86400 300', 300, 0, 0 FROM domains WHERE name IN ('cat.test', 'k6m.test');
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'NS', 'invalid.', 300, 0, 0 FROM domains WHERE name = 'cat.test'"
+chown -R nobody "$T/dbA"; chmod 600 "$T/dbA/z.db"*
 mv "$T/dbA" "$T/dbA.gone"
 conf "$T/dbA" "store none;"
 start_srv
@@ -151,6 +157,7 @@ LC=$(grep -n 'initial load complete' "$T/a.log" | head -1 | cut -d: -f1); EL=$(g
 $KA stats -f json 2>/dev/null | grep -q '"db_state":"ready"' && pass 'karictl stats -f json: "db_state":"ready"' || fail "no db_state ready in the JSON"
 db_has '^state: ready (the start took' && pass "karictl dbstatus: $($KA dbstatus 2>&1 | grep '^state:' | head -1 | cut -c1-140)" || fail "dbstatus has no 'state: ready' line"
 waitfor 20 served && pass "the zones of the database are answered" || fail "www.z3.test is not answered"
+waitfor 20 sh -c "./dag @127.0.0.1 -p $PA version.cat.test TXT +short +time=1 +tries=1 2>/dev/null | grep -q '\"2\"'" && pass "A10: the catalog zone that the loader makes from the database is served once the state ended" || fail "version.cat.test is not answered: $(dagq version.cat.test TXT | grep -E 'status:' | head -1)"
 dagq nx1.test SOA | status_of | grep -q REFUSED && pass "a name no zone covers is REFUSED again (EDE 20)" || fail "nx1.test after the start: $(dagq nx1.test SOA | status_of)"
 $KA reload > /dev/null 2>&1
 sleep 1

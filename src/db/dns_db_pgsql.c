@@ -1478,6 +1478,98 @@ static int dl_in_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     return dl_row(c, r, i, ud);
 }
 
+/* 0.8 A10: domains.catalog of the listed domains, and the candidate members of a catalog (dns_db_driver.h) */
+typedef struct { db_catalog_cb cb; void *ud; } cat_l_t;
+static int cat_row(db_conn_t *c, PGresult *r, int i, void *ud) {
+    cat_l_t *l = ud;
+    bool bad = false;
+    int64_t id = cell_i64(c, r, i, 0, &bad);
+    if (bad) return DB_ERR_DATA;
+    const char *cat = cell_text(c, r, i, 1, "domains", id, "catalog", &bad), *why;
+    if (row_ends(c, bad, "domains", id, &why)) return DB_ERR_DATA;
+    if (bad) return 0;                                      /* (a cell that is no value: this domain names no catalog) */
+    return l->cb(l->ud, id, cat) != 0 ? DB_STOPPED : 0;
+}
+
+static int pg_scan_catalogs_in(db_conn_t *c, const int64_t *ids, size_t n, db_catalog_cb cb, void *ud) {
+    char arr[IDS_BUF];
+    if (ids_literal(c, ids, n, arr, sizeof(arr)) != 0) return -1;
+    cat_l_t l = { cb, ud };
+    const char *pv[1] = { arr };
+    return pg_scan(c, "scan_catalogs_in", "SELECT id, catalog FROM domains WHERE id = ANY ($1::bigint[]) ORDER BY id", 1, pv, cat_row, &l);
+}
+
+typedef struct { db_zone_cb cb; void *ud; } cat_p_t;
+static int catp_row(db_conn_t *c, PGresult *r, int i, void *ud) {
+    cat_p_t *p = ud;
+    bool bad = false;
+    int64_t id = cell_i64(c, r, i, 0, &bad);
+    if (bad) return DB_ERR_DATA;
+    db_zone_row_t z;
+    memset(&z, 0, sizeof(z));
+    z.id = id;
+    z.name = cell_text(c, r, i, 1, "domains", id, "name", &bad);
+    z.type = cell_text(c, r, i, 2, "domains", id, "type", &bad);
+    const char *why;
+    if (row_ends(c, bad, "domains", id, &why)) return DB_ERR_DATA;
+    if (bad || !z.name) return 0;
+    return p->cb(p->ud, &z) != 0 ? DB_STOPPED : 0;
+}
+
+/* 0.8 A10: the catalog producer zones (dns_db_driver.h scan_producers) */
+static int pg_scan_producers(db_conn_t *c, db_zone_cb cb, void *ud) {
+    cat_p_t p = { cb, ud };
+    return pg_scan(c, "scan_producers", "SELECT id, name, type FROM domains WHERE upper(type) = 'PRODUCER' ORDER BY id", 0, NULL, catp_row, &p);
+}
+
+typedef struct { db_member_cb cb; void *ud; bool have_prev; int64_t prev; } cat_m_t;
+static int catm_row(db_conn_t *c, PGresult *r, int i, void *ud) {
+    cat_m_t *z = ud;
+    bool bad = false;
+    int64_t id = cell_i64(c, r, i, 0, &bad);
+    if (bad) return DB_ERR_DATA;
+    if (z->have_prev && id == z->prev) return 0;      /* more than one enabled apex SOA: the first is enough here */
+    z->have_prev = true;
+    z->prev = id;
+    db_member_row_t m;
+    memset(&m, 0, sizeof(m));
+    m.zone.id = id;
+    m.zone.name = cell_text(c, r, i, 1, "domains", id, "name", &bad);
+    if (!m.zone.name && !bad) {
+        set_err(c, "table domains id %lld: column name is NULL", (long long)id);
+        bad = true;
+    }
+    m.zone.type = cell_text(c, r, i, 2, "domains", id, "type", &bad);
+    m.zone.master = cell_text(c, r, i, 3, "domains", id, "master", &bad);
+    m.zone.catalog = cell_text(c, r, i, 4, "domains", id, "catalog", &bad);
+    m.zone.soa_content = cell_text(c, r, i, 5, "records", id, "content", &bad);
+    m.options = cell_text(c, r, i, 6, "domains", id, "options", &bad);
+    if (row_ends(c, bad, "domains", id, &m.zone.bad)) return DB_ERR_DATA;
+    return z->cb(z->ud, &m) != 0 ? DB_STOPPED : 0;
+}
+
+/* (the select of PG_ZONE_SELECT with domains.options after the SOA content.  `d.catalog IN (lower, lower + dot)`: the exact spellings, so that the index of `catalog` is used; an upper-case value is not found, karicheck db says so) */
+static int pg_scan_catalog_members(db_conn_t *c, const char *producer, db_member_cb cb, void *ud) {
+    size_t n = strlen(producer);
+    if (n > 1) n = dns_name_len_no_root(producer, n);
+    char a[1100], b[1100];        /* the name in lower case without the dot, and with it */
+    if (n > sizeof(a) - 2) return 0;
+    for (size_t i = 0; i < n; i++) a[i] = (char)((unsigned char)producer[i] >= 'A' && (unsigned char)producer[i] <= 'Z' ? producer[i] + 32 : producer[i]);
+    a[n] = '\0';
+    memcpy(b, a, n);
+    b[n] = '.';
+    b[n + 1] = '\0';
+    const char *pv[2] = { a, b };
+    static const char *const q =
+        "SELECT d.id, d.name, d.type, d.master, d.catalog, "
+        "CASE WHEN r.id IS NULL THEN (SELECT s.content FROM records s WHERE s.domain_id = d.id AND s.type = 'SOA' "
+        "AND s.disabled = false AND lower(s.name) = lower(d.name) ORDER BY s.id LIMIT 1) ELSE r.content END, d.options "
+        "FROM domains d LEFT JOIN records r ON r.domain_id = d.id AND r.type = 'SOA' AND r.name = d.name AND r.disabled = false "
+        "WHERE d.catalog IN ($1, $2) ORDER BY d.id, r.id";
+    cat_m_t m = { cb, ud, false, 0 };
+    return pg_scan(c, "scan_catalog_members", q, 2, pv, catm_row, &m);
+}
+
 static int pg_scan_domain_views_in(db_conn_t *c, const int64_t *ids, size_t n, db_domain_view_cb cb, void *ud) {
     if (!c->has_domain_views) {
         set_err(c, "karidns_domain_views does not exist in this database");
@@ -3011,6 +3103,7 @@ const db_driver_t db_driver_postgresql = {
     .signer_waiting = pg_signer_waiting,        /* 0.7 signer-wait: the zones that wait for the signer (a start, a pass) */
     .signer_state_in = pg_signer_state_in,
     .signer_zones = pg_signer_zones,
+    .scan_catalog_members = pg_scan_catalog_members, .scan_catalogs_in = pg_scan_catalogs_in, .scan_producers = pg_scan_producers,      /* 0.8 A10 */
     .count_domains = pg_count_domains, .manifest_page = pg_manifest_page, .current_cursor = pg_current_cursor, .changes_page = pg_changes_page, .server_epoch = pg_server_epoch,      /* 0.7 store, WP3 */
     /* M2, the ZoneImporter: write access (open_write connections only) */
     .open_write = pg_open_write, .w_begin = pg_w_begin, .w_commit = pg_w_commit, .w_rollback = pg_w_rollback,

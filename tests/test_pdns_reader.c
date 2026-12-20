@@ -2474,6 +2474,370 @@ static void test_image_generated(void) {
     CHECK(made > 200 && with_soa_late > 100);
 }
 
+
+/* ------------------------------------------------------------------ 0.8 A10: catalog zone producer (RFC 9432) */
+static db_member_row_t CM(int64_t id, const char *name, const char *type, const char *catalog, const char *options) {
+    db_member_row_t m;
+    memset(&m, 0, sizeof(m));
+    m.zone.id = id;
+    m.zone.name = name;
+    m.zone.type = type;
+    m.zone.catalog = catalog;
+    m.zone.soa_content = "ns.m.test host.m.test 1 7200 3600 1209600 300";
+    m.options = options;
+    return m;
+}
+
+static db_record_row_t cat_soa(const char *content) {
+    return R(1, "cat.test", "SOA", content, 3600, 0);
+}
+
+/* is there a record of this type (and owner, if given) whose RDATA is what the zone file parser makes of `text`? */
+static bool cat_has(const pdns_zone_t *z, const char *owner, const char *type, const char *text) {
+    char want[4096], got[4096];
+    if (!file_rdata_hex(type, text, want, sizeof(want))) return false;
+    for (size_t i = 0; i < z->arena.count; i++) {
+        const dns_record_t *r = &z->arena.records[i];
+        if (strcasecmp(r->type, type) != 0 || (owner && !domain_names_match_ci(r->name, owner))) continue;
+        rdata_hex(z, i, got, sizeof(got));
+        if (strcmp(got, want) == 0) return true;
+    }
+    return false;
+}
+/* the records of this type whose owner starts with prefix */
+static size_t cat_count(const pdns_zone_t *z, const char *prefix, const char *type) {
+    size_t n = 0;
+    for (size_t i = 0; i < z->arena.count; i++)
+        if ((!type || strcasecmp(z->arena.records[i].type, type) == 0) && strncasecmp(z->arena.records[i].name, prefix, strlen(prefix)) == 0) n++;
+    return n;
+}
+
+/* the generated zone text of a catalog with these members (NULL: it failed); the catalog is kept in *out */
+static pdns_zone_t *cat_zone(pdns_catalog_t *c, uint32_t serial) {
+    pdns_zone_t *z = pdns_zone_new("cat.test", NULL);
+    if (!z) return NULL;
+    if (pdns_catalog_fill(c, z, serial) != 0 || pdns_zone_finish(z) != 0) {
+        printf("  catalog zone failed: %s\n", z->error);
+        pdns_zone_free(z);
+        return NULL;
+    }
+    return z;
+}
+
+static void test_catalog(void) {
+    printf("catalog producer (A10)\n");
+    /* ---- the PowerDNS 5.1.4 unique labels (A10.6: live AXFR of pdns_server 5.1.4, reproduced byte for byte) ---- */
+    static const struct { const char *name; int64_t id; const char *label; } gold[] = {
+        { "m1.test.", 2, "1e0v357tftstvou58hu47pv2plst2nfc" },
+        { "MixedCase.TEST.", 3, "b9bno1u8j288af2jni30njme9uld4qid" },
+        { "m300.test.", 300, "1el7j7h7840fge37o3li6m8dutekd8bq" },
+        { "prodmember.test.", 305, "maaosfefpbg175h2pbk6sn1a7p27eelt" },
+        { "consumerkey.test.", 307, "l2asl7eia8i9qnpv17p00mc9opqq6s6u" },
+        { "coo-trail.test.", 308, "l7v0qv2ohojdhq4koo6up4h7pavo1jle" },
+        { "m70000.test.", 70000, "89ob4n8ku9n897j5k1i2uanl241h8esq" },
+    };
+    for (size_t i = 0; i < sizeof(gold) / sizeof(gold[0]); i++) {
+        char lab[33];
+        CHECK(pdns_catalog_default_unique(gold[i].name, gold[i].id, lab));
+        CHECK_STR(lab, gold[i].label);
+    }
+    char lab[33];
+    CHECK(!pdns_catalog_default_unique(NULL, 1, lab));
+
+    /* ---- the golden catalog: producer cat.test id 1 with the members of the PowerDNS run ---- */
+    pdns_catalog_t *c = pdns_catalog_new("cat.test");
+    CHECK(c != NULL);
+    CHECK(pdns_catalog_new("") == NULL && pdns_catalog_new(NULL) == NULL);
+    db_record_row_t soa = cat_soa("ns1.cat.test host.cat.test 7 7200 3600 1209600 300");
+    db_record_row_t ns = R(2, "cat.test", "NS", "ns1.cat.test", 3600, 0);
+    db_record_row_t junk1 = R(3, "version.cat.test", "TXT", "\"9\"", 60, 0);       /* ignored: the version is synthesized */
+    db_record_row_t junk2 = R(4, "a.cat.test", "A", "192.0.2.1", 60, 0);
+    db_record_row_t off = R(5, "cat.test", "NS", "ns2.cat.test", 3600, 0);
+    off.disabled = true;
+    CHECK(pdns_catalog_add_own(c, &soa) == 0 && pdns_catalog_add_own(c, &ns) == 0 && pdns_catalog_add_own(c, &junk1) == 0 && pdns_catalog_add_own(c, &junk2) == 0 &&
+          pdns_catalog_add_own(c, &off) == 0);
+    db_member_row_t ms[] = {
+        CM(2, "m1.test", "MASTER", "cat.test", NULL),
+        CM(3, "MixedCase.TEST", "MASTER", "CAT.test.", NULL),                                  /* the catalog name matches in any case, with the dot */
+        CM(300, "m300.test", "MASTER", "cat.test", "{\"producer\":{\"coo\":\"other.test\",\"group\":[\"g2\",\"g1\",\"g1\",\"with space\",\"q\\\\x\"]}}"),
+        CM(305, "prodmember.test", "PRODUCER", "cat.test", NULL),
+        CM(307, "consumerkey.test", "MASTER", "cat.test", "{\"consumer\":{\"group\":[\"x\"]},\"other\":1}"),         /* only "producer" counts */
+        CM(308, "coo-trail.test", "MASTER", "cat.test", "{\"producer\":{\"coo\":\"cooz.test.\"}}"),
+        CM(4, "sub.m2.test", "MASTER", "cat.test", "{\"producer\":{\"unique\":\"myunique\"}}"),
+        CM(9, "native.test", "NATIVE", "cat.test", NULL),                                       /* PowerDNS lists MASTER and PRODUCER only */
+        CM(10, "slave.test", "SLAVE", "cat.test", NULL),
+        CM(11, "elsewhere.test", "MASTER", "other.test", NULL),                                 /* another catalog */
+        CM(12, "nocat.test", "MASTER", NULL, NULL),
+    };
+    for (size_t i = 0; i < sizeof(ms) / sizeof(ms[0]); i++) CHECK(pdns_catalog_add_member(c, &ms[i]) == 0);
+    db_member_row_t nosoa = CM(13, "nosoa.test", "MASTER", "cat.test", NULL);
+    nosoa.zone.soa_content = NULL;
+    db_member_row_t self = CM(14, "cat.test", "PRODUCER", "cat.test", NULL);
+    CHECK(pdns_catalog_add_member(c, &nosoa) == 0 && pdns_catalog_add_member(c, &self) == 0);
+    char err[300];
+    CHECK(pdns_catalog_finish(c, err, sizeof(err)) == 0);
+    CHECK_MSG(pdns_catalog_n_members(c) == 7, "members %zu skipped %zu", pdns_catalog_n_members(c), pdns_catalog_n_skipped(c));
+    for (size_t i = 0; i < pdns_catalog_n_warnings(c) && pdns_catalog_n_members(c) != 7; i++) printf("    warning: %s\n", pdns_catalog_warning(c, i));
+    CHECK(pdns_catalog_n_excluded(c) == 2);
+    CHECK(pdns_catalog_n_skipped(c) == 2);                                                      /* no SOA, self */
+    CHECK(pdns_catalog_n_ignored(c) == 2);                                                      /* the version TXT and the A record of P (the disabled row is none) */
+    uint32_t dbs = 0;
+    CHECK(pdns_catalog_db_serial(c, &dbs) && dbs == 7);
+    bool w_native = false, w_self = false, w_nosoa = false;
+    for (size_t i = 0; i < pdns_catalog_n_warnings(c); i++) {
+        const char *w = pdns_catalog_warning(c, i);
+        w_native |= strstr(w, "native.test") && strstr(w, "change the type to MASTER") != NULL;
+        w_self |= strstr(w, "itself") != NULL;
+        w_nosoa |= strstr(w, "no enabled apex SOA") != NULL;
+    }
+    CHECK(w_native && w_self && w_nosoa);
+    pdns_zone_t *z = cat_zone(c, 9);
+    CHECK(z != NULL);
+    if (z) {
+        CHECK(cat_has(z, "cat.test.", "SOA", "ns1.cat.test. host.cat.test. 9 7200 3600 1209600 300"));
+        CHECK(cat_has(z, "cat.test.", "NS", "ns1.cat.test."));
+        CHECK(cat_has(z, "version.cat.test.", "TXT", "\"2\""));
+        CHECK(cat_count(z, "version.", "TXT") == 1 && !cat_has(z, NULL, "TXT", "\"9\"") && cat_count(z, "a.cat.test.", NULL) == 0);        /* the other rows of P are not served */
+        CHECK(cat_has(z, "1e0v357tftstvou58hu47pv2plst2nfc.zones.cat.test.", "PTR", "m1.test."));
+        CHECK(cat_has(z, "b9bno1u8j288af2jni30njme9uld4qid.zones.cat.test.", "PTR", "MixedCase.TEST."));
+        CHECK(cat_has(z, "1el7j7h7840fge37o3li6m8dutekd8bq.zones.cat.test.", "PTR", "m300.test."));
+        CHECK(cat_has(z, "coo.1el7j7h7840fge37o3li6m8dutekd8bq.zones.cat.test.", "PTR", "other.test."));
+        CHECK(cat_has(z, "group.1el7j7h7840fge37o3li6m8dutekd8bq.zones.cat.test.", "TXT", "\"g1\""));
+        CHECK(cat_has(z, "group.1el7j7h7840fge37o3li6m8dutekd8bq.zones.cat.test.", "TXT", "\"g2\""));
+        CHECK(cat_has(z, "group.1el7j7h7840fge37o3li6m8dutekd8bq.zones.cat.test.", "TXT", "\"q\\\\x\""));
+        CHECK(cat_has(z, "group.1el7j7h7840fge37o3li6m8dutekd8bq.zones.cat.test.", "TXT", "\"with space\""));
+        CHECK(cat_count(z, "group.1el7j7h7840fge37o3li6m8dutekd8bq", "TXT") == 4);        /* g1 twice in the options, once in the zone */
+        CHECK(cat_has(z, "maaosfefpbg175h2pbk6sn1a7p27eelt.zones.cat.test.", "PTR", "prodmember.test."));
+        CHECK(cat_has(z, "group.maaosfefpbg175h2pbk6sn1a7p27eelt.zones.cat.test.", "TXT", "\"pdns-member-catalog\""));   /* A10-P2 */
+        CHECK(cat_has(z, "l2asl7eia8i9qnpv17p00mc9opqq6s6u.zones.cat.test.", "PTR", "consumerkey.test."));
+        CHECK(cat_count(z, "group.l2asl7eia8i9qnpv17p00mc9opqq6s6u", NULL) == 0);
+        CHECK(cat_has(z, "coo.l7v0qv2ohojdhq4koo6up4h7pavo1jle.zones.cat.test.", "PTR", "cooz.test."));
+        CHECK(cat_has(z, "myunique.zones.cat.test.", "PTR", "sub.m2.test."));
+        CHECK(!cat_has(z, NULL, "PTR", "native.test.") && !cat_has(z, NULL, "PTR", "slave.test.") && !cat_has(z, NULL, "PTR", "elsewhere.test.") && !cat_has(z, NULL, "PTR", "nosoa.test.") && !cat_has(z, NULL, "PTR", "cat.test."));
+        CHECK(z->serial == 9);
+        pdns_zone_free(z);
+    }
+    /* the digest does not depend on the serial, and moves with the content */
+    uint8_t d0[KDB_DIGEST_LEN];
+    memcpy(d0, pdns_catalog_digest(c), sizeof(d0));
+    const uint64_t st0 = pdns_catalog_member_stamp(c);
+    pdns_catalog_free(c);
+    {
+        pdns_catalog_t *c2 = pdns_catalog_new("cat.test");
+        db_record_row_t soa2 = cat_soa("ns1.cat.test   host.cat.test 99999 7200 3600 1209600 300");      /* another serial and spacing: the same content */
+        pdns_catalog_add_own(c2, &soa2);
+        pdns_catalog_add_own(c2, &ns);
+        for (size_t i = ms[0].zone.id ? 0 : 0; i < sizeof(ms) / sizeof(ms[0]); i++) pdns_catalog_add_member(c2, &ms[sizeof(ms) / sizeof(ms[0]) - 1 - i]);       /* (any order) */
+        pdns_catalog_add_member(c2, &nosoa);
+        pdns_catalog_add_member(c2, &self);
+        CHECK(pdns_catalog_finish(c2, err, sizeof(err)) == 0);
+        CHECK(memcmp(pdns_catalog_digest(c2), d0, sizeof(d0)) == 0);
+        CHECK(pdns_catalog_member_stamp(c2) == st0);
+        db_member_row_t extra = CM(20, "added.test", "MASTER", "cat.test", NULL);
+        pdns_catalog_add_member(c2, &extra);
+        pdns_catalog_t *c3 = c2;
+        CHECK(pdns_catalog_finish(c3, err, sizeof(err)) == 0);                               /* (already finished: nothing changes) */
+        pdns_catalog_free(c2);
+        c2 = pdns_catalog_new("cat.test");
+        pdns_catalog_add_own(c2, &soa);
+        pdns_catalog_add_own(c2, &ns);
+        for (size_t i = 0; i < sizeof(ms) / sizeof(ms[0]); i++) pdns_catalog_add_member(c2, &ms[i]);
+        pdns_catalog_add_member(c2, &extra);
+        CHECK(pdns_catalog_finish(c2, err, sizeof(err)) == 0);
+        CHECK(memcmp(pdns_catalog_digest(c2), d0, sizeof(d0)) != 0 && pdns_catalog_member_stamp(c2) != st0 && pdns_catalog_n_members(c2) == 8);
+        pdns_catalog_free(c2);
+    }
+
+    /* ---- the rules for the odd cases ---- */
+    c = pdns_catalog_new("cat.test");
+    db_member_row_t odd[] = {
+        CM(21, "a.test", "MASTER", "cat.test", "{\"producer\":{\"unique\":\"two.labels\"}}"),                  /* not one label: the member is left out */
+        CM(22, "b.test", "MASTER", "cat.test", "{\"producer\":{\"unique\":\"\"}}"),
+        CM(23, "c.test", "MASTER", "cat.test", "{\"producer\":{\"unique\":7}}"),
+        CM(24, "d.test", "MASTER", "cat.test", "{\"producer\":{\"coo\":\"\",\"group\":\"notarray\"}}"),       /* an empty coo is never PTR . ; a group that is no array is dropped */
+        CM(25, "e.test", "MASTER", "cat.test", "{\"producer\": {\"group\":[1,\"ok\",null]}"),                 /* malformed JSON: no properties */
+        CM(26, "f.test", "MASTER", "cat.test", "[1,2]"),
+        CM(27, "g.test", "MASTER", "cat.test", "{\"producer\":{\"unique\":\"same\"}}"),                       /* the same unique twice: neither is listed */
+        CM(28, "h.test", "MASTER", "cat.test", "{\"producer\":{\"unique\":\"SAME\"}}"),
+        CM(29, "i.test", "MASTER", "cat.test", "{\"producer\":{\"coo\":\"bad name!\"}}"),
+        CM(30, "j.test", "MASTER", "cat.test", "{\"producer\":[1]}"),
+        CM(31, "k.test", "MASTER", "cat.test", "{\"producer\":{\"unique\":\"first\",\"unique\":\"second\"}}"),    /* the last key wins */
+        CM(32, "A.test", "MASTER", "cat.test", NULL),                                                          /* the same name as a.test but for the case: once */
+    };
+    for (size_t i = 0; i < sizeof(odd) / sizeof(odd[0]); i++) CHECK(pdns_catalog_add_member(c, &odd[i]) == 0);
+    CHECK(pdns_catalog_add_own(c, &soa) == 0);
+    CHECK(pdns_catalog_finish(c, err, sizeof(err)) == 0);
+    /* listed: d, e, f, i, j, k, and A.test (a.test was left out for its unique); not: b, c, g, h; the name twice */
+    CHECK_MSG(pdns_catalog_n_members(c) == 7, "members %zu", pdns_catalog_n_members(c));
+    z = cat_zone(c, 5);
+    CHECK(z != NULL);
+    if (z) {
+        CHECK(cat_has(z, NULL, "PTR", "d.test."));
+        CHECK(cat_has(z, NULL, "PTR", "e.test."));
+        CHECK(cat_has(z, NULL, "PTR", "f.test."));
+        CHECK(cat_has(z, NULL, "PTR", "i.test."));
+        CHECK(cat_has(z, NULL, "PTR", "j.test."));
+        CHECK(cat_has(z, "second.zones.cat.test.", "PTR", "k.test."));
+        CHECK(cat_count(z, "first.zones", NULL) == 0);
+        CHECK(!cat_has(z, NULL, "PTR", "b.test.") && !cat_has(z, NULL, "PTR", "c.test.") && !cat_has(z, NULL, "PTR", "g.test.") && !cat_has(z, NULL, "PTR", "h.test."));
+        CHECK(cat_count(z, "coo.", NULL) == 0);          /* no coo at all: the empty and the bad one are dropped */
+        CHECK(cat_count(z, "group.", NULL) == 0);
+        CHECK(cat_has(z, "cat.test.", "NS", "invalid."));                                           /* no NS row: the single NS "invalid." (RFC 9432 4) */
+        pdns_zone_free(z);
+    }
+    CHECK(pdns_catalog_n_skipped(c) >= 5);
+    pdns_catalog_free(c);
+
+    /* the case of a unique id is kept (PowerDNS 5.1.4: `MyU.test` with unique "MyUnique" is listed as MyUnique) */
+    c = pdns_catalog_new("cat.test");
+    {
+        db_member_row_t myu = CM(306, "MyU.test", "MASTER", "cat.test", "{\"producer\":{\"unique\":\"MyUnique\"}}");
+        CHECK(pdns_catalog_add_own(c, &soa) == 0 && pdns_catalog_add_member(c, &myu) == 0 && pdns_catalog_finish(c, err, sizeof(err)) == 0);
+        z = cat_zone(c, 5);
+        CHECK(z != NULL && cat_has(z, "MyUnique.zones.cat.test.", "PTR", "MyU.test."));
+        pdns_zone_free(z);
+    }
+    pdns_catalog_free(c);
+
+    /* the producer needs its SOA */
+    c = pdns_catalog_new("cat.test");
+    CHECK(pdns_catalog_finish(c, err, sizeof(err)) == -2);
+    CHECK_HAS(err, "no enabled apex SOA");
+    pdns_catalog_free(c);
+    c = pdns_catalog_new("cat.test");
+    db_record_row_t badsoa = cat_soa("ns1.cat.test host.cat.test x 7200 3600 1209600 300");
+    pdns_catalog_add_own(c, &badsoa);
+    CHECK(pdns_catalog_finish(c, err, sizeof(err)) == -2);
+    CHECK_HAS(err, "no readable serial");
+    pdns_catalog_free(c);
+
+    /* a member name that cannot be written in a zone file line ('$' first): not listed, said so */
+    c = pdns_catalog_new("cat.test");
+    {
+        db_member_row_t dol = CM(401, "\\$dollar.test", "MASTER", "cat.test", NULL);
+        db_member_row_t okm = CM(402, "ok.test", "MASTER", "cat.test", NULL);
+        CHECK(pdns_catalog_add_own(c, &soa) == 0 && pdns_catalog_add_member(c, &dol) == 0 && pdns_catalog_add_member(c, &okm) == 0);
+        CHECK(pdns_catalog_finish(c, err, sizeof(err)) == 0 && pdns_catalog_n_members(c) == 1 && pdns_catalog_n_skipped(c) == 1);
+        bool wd = false;
+        for (size_t i = 0; i < pdns_catalog_n_warnings(c); i++) wd |= strstr(pdns_catalog_warning(c, i), "starts with '$'") != NULL;
+        CHECK(wd);
+    }
+    pdns_catalog_free(c);
+
+    /* several NS rows of the producer: all of them, in a fixed order whatever the order of the rows */
+    c = pdns_catalog_new("cat.test");
+    {
+        db_record_row_t n1 = soa, n2 = soa;
+        n1.id = 71; n1.type = "NS"; n1.content = "ns2.cat.test"; n1.ttl = 300;
+        n2.id = 72; n2.type = "NS"; n2.content = "ns1.cat.test"; n2.ttl = 300;
+        CHECK(pdns_catalog_add_own(c, &soa) == 0 && pdns_catalog_add_own(c, &n1) == 0 && pdns_catalog_add_own(c, &n2) == 0);
+        CHECK(pdns_catalog_finish(c, err, sizeof(err)) == 0);
+        z = cat_zone(c, 5);
+        CHECK(z != NULL && cat_has(z, "cat.test.", "NS", "ns1.cat.test.") && cat_has(z, "cat.test.", "NS", "ns2.cat.test."));
+        pdns_zone_free(z);
+    }
+    pdns_catalog_free(c);
+
+    /* ---- the options reader on its own ---- */
+    pdns_catalog_props_t p;
+    CHECK(pdns_catalog_options_parse("{\"producer\":{\"unique\":\"a-b_c\",\"coo\":\"New.Test\",\"group\":[\"\\u00e9\",\"b\",\"a\",\"b\"]}}", &p) == 0);
+    CHECK(!p.json_bad && !p.unique_bad && p.unique && strcmp(p.unique, "a-b_c") == 0 && p.coo && strcmp(p.coo, "New.Test.") == 0);
+    CHECK(p.n_group == 3 && strcmp(p.group[0], "a") == 0 && strcmp(p.group[1], "b") == 0 && strcmp(p.group[2], "\xc3\xa9") == 0);
+    pdns_catalog_props_free(&p);
+    CHECK(pdns_catalog_options_parse("", &p) == 0 && !p.json_bad && !p.unique && !p.coo);
+    CHECK(pdns_catalog_options_parse(NULL, &p) == 0 && !p.json_bad);
+    CHECK(pdns_catalog_options_parse("{}", &p) == 0 && !p.json_bad);
+    CHECK(pdns_catalog_options_parse("{\"a\":[1,2,{\"b\":[]}],\"producer\":{}}", &p) == 0 && !p.json_bad);
+    static const char *const bad[] = { "{", "{\"producer\":", "{\"producer\":{\"unique\":\"x\"", "nul", "{\"a\":01}", "{\"a\":\"\\x\"}", "{\"a\":\"\\ud800\"}", "{\"a\":\"\\u0000\"}",
+                                       "{\"a\":\"\t\"}", "{} x", "{\"a\":1.}", "{\"a\":-}", "{\"a\":tru}", "{'a':1}", "{\"a\":[1,]}", "{\"a\" 1}", "\"str\"" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        CHECK_MSG(pdns_catalog_options_parse(bad[i], &p) == 0 && p.json_bad && !p.unique && !p.coo && p.n_group == 0, "bad[%zu] = %s", i, bad[i]);
+        pdns_catalog_props_free(&p);
+    }
+    {   /* deep nesting is refused, not recursed into without bound */
+        char deep[400];
+        size_t o = 0;
+        o += (size_t)snprintf(deep + o, sizeof(deep) - o, "{\"a\":");
+        for (int i = 0; i < 60; i++) deep[o++] = '[';
+        for (int i = 0; i < 60; i++) deep[o++] = ']';
+        deep[o++] = '}';
+        deep[o] = '\0';
+        CHECK(pdns_catalog_options_parse(deep, &p) == 0 && p.json_bad);
+        pdns_catalog_props_free(&p);
+    }
+    {   /* a text above the bound; an overlong group; more groups than are kept */
+        size_t n = PDNS_CATALOG_OPTIONS_MAX + 10;
+        char *big = malloc(n + 1);
+        memset(big, ' ', n);
+        big[n] = '\0';
+        big[0] = '{';
+        big[n - 1] = '}';
+        CHECK(pdns_catalog_options_parse(big, &p) == 0 && p.json_bad);
+        pdns_catalog_props_free(&p);
+        free(big);
+        char lg[1000];
+        size_t o = (size_t)snprintf(lg, sizeof(lg), "{\"producer\":{\"group\":[\"");
+        for (int i = 0; i < 256; i++) lg[o++] = 'x';
+        o += (size_t)snprintf(lg + o, sizeof(lg) - o, "\",\"ok\"]}}");
+        CHECK(pdns_catalog_options_parse(lg, &p) == 0 && !p.json_bad && p.n_group == 1 && strcmp(p.group[0], "ok") == 0 && p.warn[0]);
+        pdns_catalog_props_free(&p);
+        char *many = malloc(20000);
+        size_t m = (size_t)snprintf(many, 20000, "{\"producer\":{\"group\":[");
+        for (int i = 0; i < 100; i++) m += (size_t)snprintf(many + m, 20000 - m, "%s\"g%03d\"", i ? "," : "", i);
+        snprintf(many + m, 20000 - m, "]}}");
+        CHECK(pdns_catalog_options_parse(many, &p) == 0 && p.n_group == PDNS_CATALOG_GROUPS_MAX);
+        pdns_catalog_props_free(&p);
+        free(many);
+    }
+    CHECK(pdns_catalog_unique_ok("abc") && pdns_catalog_unique_ok("A-b_9") && !pdns_catalog_unique_ok("") && !pdns_catalog_unique_ok("a.b") && !pdns_catalog_unique_ok("a b") &&
+          !pdns_catalog_unique_ok("a\\b") && !pdns_catalog_unique_ok("a\"b") && !pdns_catalog_unique_ok("a;b") && !pdns_catalog_unique_ok("a@b") && !pdns_catalog_unique_ok(NULL));
+    /* L1: a `*` would make the node `*.zones.<catalog>`, a wildcard that answers for every name below zones. (RFC 4592) */
+    CHECK(!pdns_catalog_unique_ok("*") && !pdns_catalog_unique_ok("a*b") && !pdns_catalog_unique_ok("*a") && !pdns_catalog_unique_ok("a*") && pdns_catalog_unique_ok("a-b"));
+    CHECK(pdns_catalog_options_parse("{\"producer\":{\"unique\":\"*\"}}", &p) == 0 && p.unique_bad && !p.json_bad);
+    pdns_catalog_props_free(&p);
+    /* L2: an empty group is dropped with a warning, not made a `TXT ""` */
+    CHECK(pdns_catalog_options_parse("{\"producer\":{\"group\":[\"\",\"ok\",\"\"]}}", &p) == 0 && !p.json_bad && p.n_group == 1 && strcmp(p.group[0], "ok") == 0 && strstr(p.warn, "empty group"));
+    pdns_catalog_props_free(&p);
+    CHECK(pdns_catalog_options_parse("{\"producer\":{\"group\":[\"\"]}}", &p) == 0 && p.n_group == 0 && strstr(p.warn, "empty group"));
+    pdns_catalog_props_free(&p);
+    {
+        char l64[65];
+        memset(l64, 'a', 64);
+        l64[64] = '\0';
+        CHECK(!pdns_catalog_unique_ok(l64));
+        l64[63] = '\0';
+        CHECK(pdns_catalog_unique_ok(l64));
+    }
+
+    /* ---- a catalog name that is far too long for the nodes it needs: the member is left out, the catalog stays ---- */
+    {
+        char longp[260];
+        snprintf(longp, sizeof(longp), "%.60s.%.60s.%.60s.%.40s.test", "a123456789a123456789a123456789a123456789a123456789a123456789", "b123456789b123456789b123456789b123456789b123456789b123456789",
+                 "c123456789c123456789c123456789c123456789c123456789c123456789", "d123456789d123456789d123456789d123456789");
+        c = pdns_catalog_new(longp);
+        CHECK(c != NULL);
+        if (c) {
+            db_member_row_t lm = CM(40, "m.test", "MASTER", longp, NULL);
+            CHECK(pdns_catalog_add_member(c, &lm) == 0);
+            CHECK(pdns_catalog_n_skipped(c) == 1 && strstr(pdns_catalog_warning(c, 0), "too long") != NULL);
+            pdns_catalog_free(c);
+        }
+    }
+
+    /* ---- RFC 1982 serial arithmetic (3.2) ---- */
+    CHECK(pdns_serial_gt(2, 1) && !pdns_serial_gt(1, 2) && !pdns_serial_gt(5, 5));
+    CHECK(pdns_serial_gt(0, 0xFFFFFFFFu) && !pdns_serial_gt(0xFFFFFFFFu, 0));               /* the wrap */
+    CHECK(pdns_serial_gt(0x80000000u - 1, 0) && !pdns_serial_gt(0x80000000u, 0) && !pdns_serial_gt(0, 0x80000000u));    /* 2^31 apart: undefined, never "greater" */
+    CHECK(pdns_catalog_next_serial(100, false, 0, 50) == 100);                              /* the database serial is ahead of the clock */
+    CHECK(pdns_catalog_next_serial(100, false, 0, 1700000000u) == 1700000000u);             /* the clock */
+    CHECK(pdns_catalog_next_serial(100, true, 1700000000u, 1700000000u) == 1700000001u);    /* the Backend's serial + 1 when the clock has not moved */
+    CHECK(pdns_catalog_next_serial(2026121901u, true, 2026121901u, 1700000000u) == 2026121902u);  /* the database serial (YYYYMMDDnn) is ahead of the clock: still a new serial */
+    CHECK(pdns_catalog_next_serial(5, true, 0xFFFFFFFFu, 3) == 5);                          /* wrapped: 0xFFFFFFFF + 1 = 0; the database serial 5 is ahead of it and of the clock 3 (RFC 1982) */
+    CHECK(pdns_catalog_next_serial(5, true, 0xFFFFFFFFu, 10) == 10);
+    CHECK(pdns_catalog_next_serial(0xFFFFFFF0u, true, 0xFFFFFFFFu, 3) == 3);                /* the Backend serial wrapped to 0: the clock 3 is ahead of 0 and of 0xFFFFFFF0 */
+    CHECK(pdns_catalog_next_serial(0xFFFFFFF0u, true, 0xFFFFFFF0u, 0x10) == 0x10);          /* the clock has wrapped past the database's serial */
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--gen-corpus") == 0) return gen_corpus(argv[2]);
     if (argc == 2) g_zones_dir = argv[1];
@@ -2496,6 +2860,7 @@ int main(int argc, char **argv) {
     test_secondary();
     test_summary();
     test_summary_apex();
+    test_catalog();
     test_kdb_name_case();
     test_zone2sql();
     test_zone_files();

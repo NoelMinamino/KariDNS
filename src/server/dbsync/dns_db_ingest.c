@@ -134,6 +134,7 @@ typedef struct ing_job {
   size_t img_len, img_cap;
   uint64_t img_size;                     /* ZONE_BEGIN image_size */
   uint32_t zflags;                       /* ZONE_BEGIN flags (KDB_ZF_*) */
+  uint32_t cat_members;                  /* 0.8 A10: KDB_ZF_CATALOG_PRODUCED: the member nodes of the image, once it was checked */
   uint64_t lim_bytes, lim_records;       /* max-zone-bytes and max-zone-records of the stream this zone came on (CONFIG) */
   bool skip;                             /* decided at ZONE_BEGIN: the data is discarded, the zone is rejected */
   bool failed;                           /* a ZONE_IMAGE message could not be kept (out of memory) */
@@ -851,6 +852,7 @@ static bool build_config(ing_t *g, ing_cfg_t *snap) {
     if (store_proto) kdb_enc_u8(&g->enc, 10, 1);            /* 0.7 WP7b: the store protocol (no INVENTORY: the loader lists the zones or the changes, the Backend asks for the bodies) */
     if (store_proto && (g->loader_feat & KDB_FEAT_SIGW_MARK)) kdb_enc_u8(&g->enc, 11, 1);      /* 0.7: the signer-wait mark of a fetched body is taken (only a loader that knows the tag gets it) */
     if (g->loader_feat & KDB_FEAT_NOT_READ) kdb_enc_u8(&g->enc, 12, 1);      /* 0.7: "could not be read" is told apart from "refused" (the same) */
+    if (g->loader_feat & KDB_FEAT_CATPROD) kdb_enc_u8(&g->enc, 13, 1);       /* 0.8 A10: the catalog zones the loader makes are marked and checked here; the serial this side has comes with a fetch */
     ok = kdb_enc_end(&g->enc) == 0 && !too_many && idx <= 0xFFFF &&(snap->nviews == 0 || (g->view_names && g->view_db));
   }
   rcu_aux_read_unlock();
@@ -1692,6 +1694,17 @@ static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held) {
       goto rejected;
     }
   }
+  /* 0.8 A10: a catalog zone that the loader says it made from the database is what a consumer can use (RFC 9432), or the version in force stays: the loader is not trusted to make a good catalog */
+  j->cat_members = 0;
+  if (j->zflags & KDB_ZF_CATALOG_PRODUCED) {
+    char cw[KDB_REASON_LEN];
+    if (catalog_image_check((const zone_image_t *)(const void *)j->img, j->zone, cw, sizeof(cw), &j->cat_members) != 0) {
+      char msg[KDB_REASON_LEN];
+      snprintf(msg, sizeof(msg), "the catalog zone is refused: %s", cw);
+      job_reject(j, msg);
+      goto rejected;
+    }
+  }
   /* A body that nobody waits for (the background fetch of the wanted bodies) of a zone that has no version here goes to the store as it is: no entry is made, nothing is attached; the first query
    * attaches the zone from its record (dbreg_commit_store_only()).  Every other body is installed as the entry's next version and committed as before. */
   if (j->fill && j->fetch_id && dbdir() && dbreg_store_only_candidate(j->view_name, j->zone, j->serial, j->shared)) {
@@ -1772,6 +1785,12 @@ static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held) {
     goto rejected;
   }
   if (new_cfg) db_entry_retire_config(entry, old_cfg, cfg_epoch);
+  if (j->zflags & KDB_ZF_CATALOG_PRODUCED) {             /* 0.8 A10: dbstatus says what the zone is */
+    zone_x_t *zx = zone_x_need(entry);
+    if (zx) atomic_store_explicit(&zx->catalog_produced, j->cat_members + 1u, memory_order_release);
+  } else if (zone_x(entry)) {
+    atomic_store_explicit(&zone_x(entry)->catalog_produced, 0, memory_order_release);
+  }
   j->img = NULL;                                         /* (the entry's version owns the image now) */
   j->img_len = j->img_cap = 0;
   atomic_fetch_add_explicit(&g_fill_resident, 1, memory_order_relaxed);
@@ -3267,6 +3286,10 @@ static ing_job_t *job_from_begin(ing_t *g, const kdb_zone_begin_t *zb, const cha
 }
 
 static void on_zone_begin(ing_t *g, const kdb_msg_t *m) {
+  if ((m->u.zone_begin.flags & KDB_ZF_CATALOG_PRODUCED) && !(g->loader_feat & KDB_FEAT_CATPROD)) {      /* 0.8 A10: a mark only a loader that said it makes catalogs may put */
+    protocol_error(g, "ZONE_BEGIN: the catalog-produced mark from a loader whose HELLO did not say KDB_FEAT_CATPROD");
+    return;
+  }
   ing_job_t *j = job_from_begin(g, &m->u.zone_begin, NULL);
   if (!j) {
     syslog(LOG_ERR, "[DB] out of memory; closing the stream");
@@ -5111,10 +5134,13 @@ static bool fetch_send_req(ing_t *g, const ing_freq_t *r) {
   if (db_ingest_test_fetch_req_hook) db_ingest_test_fetch_req_hook(r->zone);       /* (tests: where the thread was when it made the request) */
 #endif
   kdb_enc_reset(&g->fenc);
+  uint32_t have_serial = 0;
+  const bool send_serial = (g->loader_feat & KDB_FEAT_CATPROD) && r->mode == KDB_FETCH_FULL && dbdir() && db_store_zone_serial(r->view_name, r->zone, &have_serial);      /* 0.8 A10 */
   if (kdb_enc_begin(&g->fenc, KDB_T_FETCH_REQ) != 0 || kdb_enc_u64(&g->fenc, 1, r->id) != 0 || kdb_enc_u16(&g->fenc, 2, r->view) != 0 ||
       kdb_enc_name(&g->fenc, 3, r->zone) != 0 || kdb_enc_u8(&g->fenc, 4, r->prio) != 0 || kdb_enc_u8(&g->fenc, 5, r->mode) != 0 ||
       (g->store_proto && r->sid != 0 && r->mode == KDB_FETCH_FULL && kdb_enc_i64(&g->fenc, 8, r->sid) != 0) ||        /* 0.7 WP7b: the domain id the record holds (the loader answers ZONE_FAILED for another one) */
       ((g->loader_feat & KDB_FEAT_FGP) && kdb_enc_u16(&g->fenc, 9, fgp_wire(g)) != 0) ||                                /* 0.7 plan A: only to a loader that reads it */
+      (send_serial && kdb_enc_u32(&g->fenc, 10, have_serial) != 0) ||                                                   /* 0.8 A10: the serial of the version this side has */
       kdb_enc_end(&g->fenc) != 0)
     g->fenc.err = true;
   return fetch_queue(g);
@@ -7874,6 +7900,15 @@ static void secondary_status(status_ctx_t *c, const zone_db_entry_t *e, const zo
 /* B7a: where the settings of a DB zone come from and what acl-ceiling makes of its ACLs */
 static void settings_status(status_ctx_t *c, const zone_db_entry_t *e) {
   const zone_config_t *dc = atomic_load_explicit(&e->dbcfg, memory_order_acquire);
+  const uint32_t cp = atomic_load_explicit(&zone_xr(e)->catalog_produced, memory_order_acquire);
+  if (cp) {
+    st_append(c, "  catalog producer: %u member(s), serial %u (the catalog zone, RFC 9432, is made by the loader from domains.catalog; the Backend checked it)\n", (unsigned)(cp - 1u),
+              (unsigned)atomic_load_explicit(&e->serial, memory_order_relaxed));
+  }
+  /* No other line is made from the image here (L5).  Lifetime: the walk runs in the aux read section, which holds back the reclamation of a retired version, and an image is frozen, so a read would be
+   * memory-safe.  Lock hold: dbreg_walk() holds g_zone_db_rebuild_lock, which every fetch and install of the ingest thread takes, and the check of a catalog of 100,000 members is a pass over every RR and a
+   * sort of the targets, O(RRs), tens of milliseconds at that size: the walk lets go of the lock every few elements for that reason (DBREG_COUNT_SLICE).  So only a mark is read: catalog_produced is set by the install
+   * of a body that the loader marked.  A catalog that the Backend attached from the zone store (the first query) or restored at a start has no mark, and shows no catalog line until the next version of it is installed. */
   if (dc && e->is_secondary) secondary_status(c, e, dc);
   if (!dc || !dc->ext_shared) {
     st_append(c, "  settings: none (the defaults; no ACLs, so transfers and updates are refused)\n");

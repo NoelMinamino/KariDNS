@@ -9,6 +9,9 @@ tests/run_dnsqps_xdp_test.sh	^SKIP: not Linux
 tests/run_db_alias_lua_test.sh	^\[SKIP\] default mode against PowerDNS: pdns_server
 tests/run_db_alias_lua_test.sh	^\[SKIP\] (expansion against|standard AXFR from) PowerDNS: not available
 tests/run_db_ddl_test.sh	^\[SKIP\] the PowerDNS schema file is not installed
+# run_db_catalog_producer_pdns_test.sh compares the catalog zone with the one of pdns_server and does nothing else: without PowerDNS the whole test is this one SKIP
+# (the catalog of KariDNS itself is checked by run_db_catalog_producer_test.sh and, against BIND, by run_db_catalog_producer_bind_test.sh)
+tests/run_db_catalog_producer_pdns_test.sh	^SKIP: pdns_server is not installed
 # dnsperf is not installed: the NSEC3 answers are checked by run_nsec3_owner_query_test.sh and the DNSSEC tests; the speed is not checked in CI
 tests/run_nsec3_nxdomain_perf_test.sh	^\[SKIP\] dnsperf is not installed
 # an old KariDNS as primary (OLD_KARIDNS): 0.7 need not stay compatible with 0.6

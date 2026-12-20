@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-12-19" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-20" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -833,10 +833,25 @@ warning
 every check of \fBkaricheck zone\fR on the zone (the very same code): missing NS at the apex, CNAME with other data, glue and delegation rules, inconsistent TTLs in an RRset, field ranges of SRV / NAPTR / CAA / SSHFP / HIP / WKS ..., DNSSEC algorithm and digest recommendations, NSEC3 and NSEC3PARAM rules, ZONEMD verification
 as in \fBkaricheck zone\fR
 .TP 8
-a \fBPRODUCER\fR zone: the catalog zone itself is not served (a catalog zone cannot be produced from the database), but its member zones are (\fBits N member zones are served\fR); secondaries that take the catalog from KariDNS will not get it. Migrating from PowerDNS works; only the catalog zone is missing. Exit status 0 when this is the only finding
+a \fBPRODUCER\fR zone (a catalog zone made from the database, RFC 9432) without an enabled apex \fBSOA\fR record: no catalog can be made
+error
+.TP 8
+a \fBPRODUCER\fR zone with \fBPRESIGNED\fR metadata or \fBcryptokeys\fR rows: the catalog is made from the database without signatures, so the zone is refused (not served unsigned): remove them, or serve a signed catalog zone as a \fBMASTER\fR zone
+error
+.TP 8
+a \fBPRODUCER\fR zone that is also consumed by the same server (\fBcatalog\-zones { zone "..."; };\fR names it): a server cannot do both, the members of the two would clash (\fBdb.catalog.consumed\fR)
+error
+.TP 8
+a zone whose \fBdomains.catalog\fR has upper-case letters (\fBCat.Test.\fR): the catalog zone producer finds its members by the lower-case value (with the final dot or without it), so that the index of the column is used, and does not list this zone; write the value in lower case (\fBdb.catalog.case\fR)
 warning
 .TP 8
-\fBdomains.catalog\fR names a zone that is not a \fBPRODUCER\fR zone of the database
+a zone with \fBdomains.catalog\fR set to a \fBPRODUCER\fR zone that is not listed in its catalog: its \fBtype\fR is \fBNATIVE\fR, \fBSLAVE\fR or \fBCONSUMER\fR (PowerDNS lists \fBMASTER\fR and \fBPRODUCER\fR only: change the type to \fBMASTER\fR to list it; the first three are named, then a count), it has no enabled apex \fBSOA\fR, it names itself as its catalog, its name is no domain name, a \fBunique\fR id of \fBdomains.options\fR is no label or is used by two members, or a cell of the row is no value. A catalog is never made broken: the zone is left out
+warning
+.TP 8
+\fBdomains.options\fR that is not a JSON object, or a property of it that is dropped (a \fBcoo\fR that is empty or no name, a \fBgroup\fR that is no array of strings, a group over 255 octets); rows of the catalog zone itself other than its \fBSOA\fR and apex \fBNS\fR (ignored, as in PowerDNS)
+warning
+.TP 8
+\fBdomains.catalog\fR names a zone that is not a \fBPRODUCER\fR zone of the database (no catalog zone is made for it; the zone is served as it is)
 warning
 .TP 8
 two \fBdomains\fR rows of one source whose names are equal ignoring case (\fBExample.test\fR and \fBexample.test\fR; both drivers; the message names both \fBdomains.id\fR): not supported, PowerDNS stores names in lower case, and a full read and a one-zone read (reload request, auto reload) may pick different rows
@@ -2690,6 +2705,18 @@ it
 .br
 \fIMeaning:\fR a program or forward zone of the configuration hides the database
 zone
+.TP 8
+\fBdb.catalog.case\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR domains.catalog has upper-case letters: the catalog zone producer
+does not list the zone
+.TP 8
+\fBdb.catalog.consumed\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR the server makes this catalog zone from the database and also
+consumes it (catalog-zones)
 .TP 8
 \fBdb.settings.ceiling\-entry\fR
 \fISeverity:\fR warning

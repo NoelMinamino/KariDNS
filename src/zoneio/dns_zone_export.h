@@ -9,7 +9,8 @@
  * reader (dns_pdns_reader.c) - every row checked, a presigned zone with the NSEC3PARAM / NSEC3 / NSEC records dns_presigned.c rebuilds, a
  * zone with cryptokeys but without PRESIGNED refused.  What is exported is therefore what the server serves.  The text is written by
  * dns_zone_text.c (canonical order, verified by parsing it again): BIND format, or tinydns format for a zone with X-KARIDNS-FORMAT tinydns.
- * Only primary zones (NATIVE, MASTER) have records the server serves; a SLAVE / CONSUMER / PRODUCER zone is refused.
+ * Only primary zones (NATIVE, MASTER) have records the server serves; a SLAVE / CONSUMER zone is refused.  A PRODUCER zone (0.8 A10) is exported as its rows are: the SOA and NS the catalog is made from,
+ * and whatever else the table holds (the loader ignores that); the version and the member nodes of the catalog are generated and are not exported.
  *
  * Messages go through dns_diag (zmsg_t zero) with the codes db.export.* or to the zmsg_t.
  */

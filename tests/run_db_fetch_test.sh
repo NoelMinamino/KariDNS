@@ -51,6 +51,7 @@ sqlite3 "$DB" "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WH
 INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT d.id, 'h' || x || '.big.test', 'A', '192.0.2.' || (x % 250 + 1), 300, 0, 0 FROM c, domains d WHERE d.name = 'big.test'"
 sqlite3 "$DB" "INSERT INTO domains (name, type, master) VALUES ('slave.test', 'SLAVE', '192.0.2.1')"
 sqlite3 "$DB" "INSERT INTO domains (name, type) VALUES ('producer.test', 'PRODUCER')"
+sqlite3 "$DB" "INSERT INTO domains (name, type) VALUES ('weird.test', 'WEIRD')"
 sqlite3 "$DB" "INSERT INTO domains (name, type) VALUES ('nosoa.test', 'NATIVE')
 "
 sqlite3 "$DB" "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'NS', 'ns1.nosoa.test', 300, 0, 0 FROM domains WHERE name = 'nosoa.test'"
@@ -64,7 +65,7 @@ hasnt() { grep -Eq -- "$2" "$T/out" && { fail "$1"; sed 's/^/         /' "$T/out
 
 echo "== a zone, a summary, a secondary, the refusals"
 run req:1:small.test.:0:0 req:2:small.test.:0:1 req:3:signed.test.:0:1 req:4:slave.test.:0:0 req:5:slave.test.:1:1 req:6:nope.test.:0:0 \
-    req:7:producer.test.:0:0 req:8:nosoa.test.:0:0 range:9:small.test.:a.small.test.:m.small.test. wait:9
+    req:7:producer.test.:0:0 req:8:nosoa.test.:0:0 range:9:small.test.:a.small.test.:m.small.test. req:10:weird.test.:0:0 wait:10
 [ $RC -eq 0 ] && pass "the harness ran to the end" || { fail "the harness failed (status $RC)"; cat "$T/out" "$T/err" | head -20; }
 has "the zone: id 1, records of the database (SOA, NS, www: the RRs of the zone image), serial" '^ANS id=1 zone=small.test. kind=primary summary=0 presigned=0 serial=2024010101 rr=3 data=[1-9]'
 has "the summary: no data, the serial and the SOA timers" '^ANS id=2 zone=small.test. kind=primary summary=1 presigned=0 serial=2024010101 rr=0 data=0 timers=3600,600,86400$'
@@ -72,10 +73,11 @@ has "the summary of a presigned zone carries the flag" '^ANS id=3 zone=signed.te
 has "a SLAVE zone comes as a secondary without data" '^ANS id=4 zone=slave.test. kind=secondary summary=0 .* rr=0 data=0'
 has "the summary request of a SLAVE zone is answered by the same message" '^ANS id=5 zone=slave.test. kind=secondary'
 has "an unknown zone: ZONE_FAILED with the reason" '^FAILED id=6 zone=nope.test. reason=.*not in the database'
-has "a PRODUCER zone: ZONE_FAILED with the reason" '^FAILED id=7 zone=producer.test. reason=.*producer'
+has "a PRODUCER zone without SOA: ZONE_FAILED with the reason" '^FAILED id=7 zone=producer.test. reason=.*no enabled apex SOA'
+has "a zone of a type that is not loaded: ZONE_FAILED with the reason" '^FAILED id=10 zone=weird.test. reason=.*unsupported domains.type'
 has "a zone without SOA: ZONE_FAILED" '^FAILED id=8 zone=nosoa.test. reason=.*SOA'
 has "a range request: ZONE_FAILED, not silence" '^FAILED id=9 zone=small.test. reason=.*range'
-has "the loader ended well when the Backend closed the streams" '^DONE answers=9 loader=0$'
+has "the loader ended well when the Backend closed the streams" '^DONE answers=10 loader=0$'
 # (flake 115: a Backend that closed the first stream while the loader waited for a BATCH_RESULT, or wrote a message on it, made the loader end with an error
 # status, though a close seen at the top of its loop ends it with 0.  A reload whose result never comes is such a batch, every time)
 run reload hold:500

@@ -187,8 +187,13 @@ Every database gets a line `[RESULT] Database ...: N zone(s) read, E error(s), W
 | records with a NULL `ttl` (`default-ttl` is used); a `prio` on a type other than MX / SRV; metadata that is ignored | warning |
 | the SOA serial is 0 | warning |
 | every check of `karicheck zone` on the zone (the very same code): missing NS at the apex, CNAME with other data, glue and delegation rules, inconsistent TTLs in an RRset, field ranges of SRV / NAPTR / CAA / SSHFP / HIP / WKS ..., DNSSEC algorithm and digest recommendations, NSEC3 and NSEC3PARAM rules, ZONEMD verification | as in `karicheck zone` |
-| a `PRODUCER` zone: the catalog zone itself is not served (a catalog zone cannot be produced from the database), but its member zones are (`its N member zones are served`); secondaries that take the catalog from KariDNS will not get it. Migrating from PowerDNS works; only the catalog zone is missing. Exit status 0 when this is the only finding | warning |
-| `domains.catalog` names a zone that is not a `PRODUCER` zone of the database | warning |
+| a `PRODUCER` zone (a catalog zone made from the database, RFC 9432) without an enabled apex `SOA` record: no catalog can be made | error |
+| a `PRODUCER` zone with `PRESIGNED` metadata or `cryptokeys` rows: the catalog is made from the database without signatures, so the zone is refused (not served unsigned): remove them, or serve a signed catalog zone as a `MASTER` zone | error |
+| a `PRODUCER` zone that is also consumed by the same server (`catalog-zones { zone "..."; };` names it): a server cannot do both, the members of the two would clash (`db.catalog.consumed`) | error |
+| a zone whose `domains.catalog` has upper-case letters (`Cat.Test.`): the catalog zone producer finds its members by the lower-case value (with the final dot or without it), so that the index of the column is used, and does not list this zone; write the value in lower case (`db.catalog.case`) | warning |
+| a zone with `domains.catalog` set to a `PRODUCER` zone that is not listed in its catalog: its `type` is `NATIVE`, `SLAVE` or `CONSUMER` (PowerDNS lists `MASTER` and `PRODUCER` only: change the type to `MASTER` to list it; the first three are named, then a count), it has no enabled apex `SOA`, it names itself as its catalog, its name is no domain name, a `unique` id of `domains.options` is no label or is used by two members, or a cell of the row is no value. A catalog is never made broken: the zone is left out | warning |
+| `domains.options` that is not a JSON object, or a property of it that is dropped (a `coo` that is empty or no name, a `group` that is no array of strings, a group over 255 octets); rows of the catalog zone itself other than its `SOA` and apex `NS` (ignored, as in PowerDNS) | warning |
+| `domains.catalog` names a zone that is not a `PRODUCER` zone of the database (no catalog zone is made for it; the zone is served as it is) | warning |
 | two `domains` rows of one source whose names are equal ignoring case (`Example.test` and `example.test`; both drivers; the message names both `domains.id`): not supported, PowerDNS stores names in lower case, and a full read and a one-zone read (reload request, auto reload) may pick different rows | warning |
 | **Keys and presigned zones** | |
 | `cryptokeys` rows without `PRESIGNED=1` (PowerDNS would sign online, KariDNS serves signed data only) | error |
@@ -612,6 +617,8 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `db.view.unserved` | warning | karidns_domain_views maps the zone only to views that do not read it |
 | `db.zone.shadowed` | warning | a zone of the configuration hides the database zone |
 | `db.zone.shadowed-program` | warning | a program or forward zone of the configuration hides the database zone |
+| `db.catalog.case` | warning | domains.catalog has upper-case letters: the catalog zone producer does not list the zone |
+| `db.catalog.consumed` | error | the server makes this catalog zone from the database and also consumes it (catalog-zones) |
 | `db.settings.ceiling-entry` | warning | an ACL entry of the settings is outside acl-ceiling |
 | `db.settings.ceiling-key` | warning | a key of the settings is not listed in acl-ceiling |
 | `db.settings.ceiling-missing` | warning | the settings have ACL entries but acl-ceiling is not configured |

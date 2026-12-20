@@ -18,6 +18,9 @@
 #include "dns_query_engine.h"
 #include "dns_axfr_ixfr.h"
 #include "dns_utils.h"
+#include "dns_db_stream.h"
+#include "dns_zone_image.h"
+#include "db/zimg_msgs.h"
 
 // Internal catalog zone prototypes for testing
 void free_catalog_desired_list(catalog_member_id_t *list, int count);
@@ -407,8 +410,57 @@ static void test_find_catalog_parent_and_valid_properties(void) {
     printf("  -> find_catalog_parent_and_valid_properties passed.\n");
 }
 
+/* 0.8 A10: catalog_image_check(), the rules the Backend applies to a catalog zone that the loader made from the database (the consumer's rules of RFC 9432 4, 5.1 on a zone image) */
+static int cic(const char *body, const char *ns, uint32_t *members, char *why, size_t wl) {
+    char text[4096];
+    snprintf(text, sizeof(text), "@ SOA ns host 5 3600 600 86400 300\n%s%s", ns, body);
+    char z[4200];
+    snprintf(z, sizeof(z), "$ORIGIN cat.test.\n$TTL 300\n%s", text);
+    zone_image_t *img = zi_from_text("cat.test.", z);
+    assert(img != NULL);
+    int rc = catalog_image_check(img, "cat.test.", why, wl, members);
+    zone_image_free(img);
+    return rc;
+}
+
+static void test_catalog_image_check(void) {
+    printf("[TEST] catalog_image_check: the catalog zone the loader makes from the database\n");
+    char why[200];
+    uint32_t n = 99;
+    assert(cic("version TXT \"2\"\nu1.zones PTR m1.test.\nu2.zones PTR m2.test.\ncoo.u1.zones PTR other.test.\ngroup.u1.zones TXT \"g\"\n", "@ NS invalid.\n", &n, why, sizeof(why)) == 0 && n == 2);
+    assert(cic("version TXT \"2\"\n", "@ NS invalid.\n", &n, why, sizeof(why)) == 0 && n == 0);                       /* no member: a catalog all the same */
+    assert(cic("version TXT \"2\"\na.b.zones PTR x.test.\n", "@ NS invalid.\n", &n, why, sizeof(why)) == 0 && n == 0);     /* two labels below zones: no member node */
+    assert(cic("u1.zones PTR m1.test.\n", "@ NS invalid.\n", &n, why, sizeof(why)) != 0 && strstr(why, "0 version") && n == 0);
+    assert(cic("version TXT \"2\"\nversion TXT \"2\"\n", "@ NS invalid.\n", &n, why, sizeof(why)) != 0 && strstr(why, "2 version"));
+    assert(cic("version TXT \"3\"\nu1.zones PTR m1.test.\n", "@ NS invalid.\n", &n, why, sizeof(why)) != 0 && strstr(why, "not \"2\""));
+    assert(cic("version TXT \"2\"\nu1.zones PTR m1.test.\n", "", &n, why, sizeof(why)) != 0 && strstr(why, "no NS"));
+    assert(cic("version TXT \"2\"\nu1.zones PTR m1.test.\nu1.zones PTR m2.test.\n", "@ NS invalid.\n", &n, why, sizeof(why)) != 0 && strstr(why, "more than one PTR"));
+    assert(cic("version TXT \"2\"\nu1.zones PTR m1.test.\nu2.zones PTR M1.TEST.\n", "@ NS invalid.\n", &n, why, sizeof(why)) != 0 && strstr(why, "more than one node"));
+    assert(cic("version TXT \"2\"\nu1.zones PTR m1.test.\ncoo.u1.zones PTR a.test.\ncoo.u1.zones PTR b.test.\n", "@ NS invalid.\n", &n, why, sizeof(why)) != 0 && strstr(why, "coo"));
+    assert(cic("version TXT \"2\"\nu1.zones PTR m1.test.\n", "@ NS invalid.\n", NULL, why, sizeof(why)) == 0);          /* no count asked for */
+    assert(cic("u1.zones PTR m1.test.\n", "@ NS invalid.\n", NULL, why, 0) != 0);                                        /* no room for the reason */
+    /* the consumer's own fixtures (tests/zones): the catalog it takes and the two it calls broken are the same for the validator */
+    static const struct { const char *file; int want; } fx[] = { { "tests/zones/catalog_valid.zone", 0 }, { "tests/zones/catalog_duplicate_ptr.zone", -1 }, { "tests/zones/catalog_duplicate_target.zone", -1 } };
+    for (size_t i = 0; i < sizeof(fx) / sizeof(fx[0]); i++) {
+        FILE *f = fopen(fx[i].file, "rb");
+        if (!f) f = fopen(fx[i].file + 6, "rb");                          /* (run from tests/) */
+        assert(f != NULL);
+        char buf[2048];
+        size_t r = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[r] = '\0';
+        zone_image_t *img = zi_from_text("catalog1.example.com.", buf);
+        assert(img != NULL);
+        const int rc = catalog_image_check(img, "catalog1.example.com.", why, sizeof(why), &n);
+        assert(fx[i].want == 0 ? rc == 0 && n == 2 : rc != 0);
+        zone_image_free(img);
+    }
+    printf("  -> catalog_image_check passed.\n");
+}
+
 int main(void) {
     printf("=== Starting Catalog Zone Engine Unit Tests ===\n");
+    test_catalog_image_check();
     test_catalog_hashing_and_bookkeeping();
     test_catalog_process_membership_rfc9432();
     test_find_catalog_parent_and_valid_properties();

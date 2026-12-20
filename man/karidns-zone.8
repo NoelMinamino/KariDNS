@@ -1,4 +1,4 @@
-.TH KARIDNS\-ZONE 8 "2026-12-17" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-ZONE 8 "2026-12-20" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-zone.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-zone \- writes a zone file into a PowerDNS 5.1 database (\fBimport\fR)
@@ -784,9 +784,11 @@ Print the version and the drivers this build has, and exit with 0.
 .SH EXPORT OUTPUT
 \fBexport <zone>\fR writes to standard output; \fBexport <zone> <file>\fR writes
 the file (\fB\-\fR is standard output). \fB<zone>\fR is a name with or without
-the final dot, in any case. Only primary zones (\fBNATIVE\fR, \fBMASTER\fR) have
-records the server serves; a \fBSLAVE\fR, \fBCONSUMER\fR or \fBPRODUCER\fR zone
-is \fBdb.export.zone\-type\fR. A zone with a row in \fBcryptokeys\fR but without
+the final dot, in any case. Only zones that have rows of their own
+(\fBNATIVE\fR, \fBMASTER\fR, and \fBPRODUCER\fR: a catalog zone made from the
+database exports its SOA, NS and whatever else its rows hold, not the generated
+version and member nodes) are exported; a \fBSLAVE\fR or \fBCONSUMER\fR zone is
+\fBdb.export.zone\-type\fR. A zone with a row in \fBcryptokeys\fR but without
 \fBPRESIGNED\fR is refused (the server does not serve it: online signing is not
 supported).
 .PP

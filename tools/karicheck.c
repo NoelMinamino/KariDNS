@@ -1721,6 +1721,7 @@ KARIDNS_TOOL_FN void kc_db_zone(kc_dbrun_t *r, char **f, int n) {
         r->zmark = dns_diag_mark();
     }
     bool valid = strcmp(f[3], "invalid") != 0;
+    const bool producer = strcmp(f[3], "producer") == 0;                     /* 0.8 A10: a catalog zone made from the database */
     if (!r->vis || !valid) return;
     /* karidns_domain_views: rows that name a view this server does not have, or one that does not read this database through the shared
      * source, are ignored by the server (it logs them); a zone that only such rows map is served by no view (design 7.1) */
@@ -1746,6 +1747,11 @@ KARIDNS_TOOL_FN void kc_db_zone(kc_dbrun_t *r, char **f, int n) {
         if (!zc) zc = view_find_in_view(served[i]->v, name);   /* a zone shared with an earlier view (in-view) hides it as well */
         if (!zc) continue;
         const char *vn = served[i]->v->name ? served[i]->v->name : "";
+        if (producer && zc->is_catalog) {                                    /* 0.8 A10: the catalog is made from the database and consumed from a primary: the members would clash (RFC 9432 5.2) */
+            kc_db_sayf(r, 'E', DC_DB_CATALOG_CONSUMED, "%s consumes this zone as a catalog (catalog-zones) and the database produces it: a server cannot do both, the members of the two would clash (RFC 9432 5.2)",
+                       kc_vdesc(vn));
+            continue;
+        }
         if (zc->type && (strcasecmp(zc->type, "program") == 0 || strcasecmp(zc->type, "forward") == 0))
             kc_db_sayf(r, 'W', DC_DB_ZONE_SHADOWED_PROGRAM, "D-PROG: %s has a zone of type %s with this name in the configuration; it hides the database zone", kc_vdesc(vn),
                        zc->type);
