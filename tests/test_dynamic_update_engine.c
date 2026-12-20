@@ -2587,10 +2587,16 @@ static int nt_drain_ipc(nt_dgram_t *dg, size_t *lens, int max) {
     return n;
 }
 
-/* an earlier test may have left NOTIFYs in the pending table: send them all over TCP with a broker that cannot connect (the threads end at once) */
+/* an earlier test may have left NOTIFYs in the pending table: send them all over TCP with a broker that cannot connect (the threads end at once).
+ * The ticks go on from where the last call left them, never back to time(NULL): a NOTIFY that found the 64 TCP places taken waits for the tick
+ * after the last one of a call (notify_retransmit_due() sets next_time = now + 1), and a call that started again at time(NULL) + 1000 would not
+ * reach it until the wall clock moved a second (pc31: 50 calls in the same second left 192 of 256 slots pending). */
 static void nt_drain_pending(void) {
+    static time_t tick;
+    if (tick < time(NULL)) tick = time(NULL);
     atomic_store(&g_broker_on, 0);
-    for (int k = 1; k <= 20; k++) notify_retransmit_due(time(NULL) + 1000 * k);
+    for (int k = 1; k <= 20; k++) notify_retransmit_due(tick + 1000 * k);
+    tick += 1000 * 20 + 1;
     wait_idle();
     atomic_store(&g_broker_on, 1);
     peers_reset();
