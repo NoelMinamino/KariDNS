@@ -1491,7 +1491,7 @@ static void m3_validate_ex(void) {
             "Zss.test:ns1.in.ss.test.:h.ss.test.:5:7200:3600:1209600:300:300::in\n"
             "Zss.test:ns1.ex.ss.test.:h.ss.test.:5:7200:3600:1209600:300:300::ex\n"
             "Zss.test:ns1.all.ss.test.:h.ss.test.:5:7200:3600:1209600:300:300:\n"
-            "&ss.test::ns1.ss.test:300\n+ns1.ss.test:192.0.2.1:300\n'tx.ss.test:xxxxxxxxxxxxxxxxx\\000:300\n";   /* (19 octets, a root name at octet 18: the shape of an RRSIG once its type is changed below) */
+            "&ss.test::ns1.ss.test:300\n+ns1.ss.test:192.0.2.1:300\n'tx.ss.test:xxxxxxxxxxxxxxxxx\\000s:300\n";   /* (20 octets, a root name at octet 18 and one octet of signature: the shape of an RRSIG once its type is changed below) */
         zone_image_t *s = m3_image_of(SET, "ss.test.", true, false);
         CHECK(s != NULL);
         if (s) {
@@ -2610,7 +2610,7 @@ static void m3_review_rules(void) {
 
     /* 15. ALIAS / LUA RDATA, an ALIAS beside A / AAAA or DNSSEC records, CNAME / DNAME / RESINFO twice: refused as validate_zone_pdns_types() refuses them for every other source.  The zone parser would not make
      *     these images, so TXT RRs with the right bytes are given the type (TXT "x" "" is 01 78 00: a whole name x. and also an ALIAS RDATA; TXT "x" is 01 78: neither) */
-    snprintf(text, sizeof(text), "%swww A 192.0.2.5\nwww TXT \"x\" \"\"\nal TXT \"x\" \"\"\nbad TXT \"x\"\nc TXT \"b\" \"\"\nc TXT \"d\" \"\"\n", HDR);
+    snprintf(text, sizeof(text), "%swww A 192.0.2.5\nwww AAAA 2001:db8::5\nwww TXT \"x\" \"\"\nal TXT \"x\" \"\"\nbad TXT \"x\"\nc TXT \"b\" \"\"\nc TXT \"d\" \"\"\n", HDR);
     img = m3_image_of(text, "rv.test.", false, false);
     CHECK(img != NULL);
     if (img) {
@@ -2631,9 +2631,9 @@ static void m3_review_rules(void) {
             for (uint32_t k = first; k < last; k++) if (R[k].type == 16) R[k].type = to;
             if (to == 65401) { N[id].rr_count_flags |= ZONE_IMAGE_NAME_ALIAS; H->flags |= ZONE_IMAGE_F_ALIAS; }
             if (to == 39) { N[id].rr_count_flags |= ZONE_IMAGE_NAME_DNAME; H->flags |= ZONE_IMAGE_F_DNAME; }
-            if (what == 3) {                                                          /* a DNSKEY RR in the zone (the A of www takes the type: its RDATA is raw) */
+            if (what == 3) {                                                          /* a DNSKEY RR in the zone (the AAAA of www takes the type: its RDATA is raw, 16 octets: flags, protocol, algorithm 184 and a key) */
                 const uint32_t wid = zone_image_find_name(img, "www.rv.test.");
-                for (uint32_t k = N[wid].first_rr; k < N[wid].first_rr + (N[wid].rr_count_flags & ZONE_IMAGE_NAME_COUNT_MASK); k++) if (R[k].type == 1) { R[k].type = 48; R[k].flags |= ZONE_IMAGE_RR_RAW | ZONE_IMAGE_RR_NO_NAMEWIRE; }
+                for (uint32_t k = N[wid].first_rr; k < N[wid].first_rr + (N[wid].rr_count_flags & ZONE_IMAGE_NAME_COUNT_MASK); k++) if (R[k].type == 28) { R[k].type = 48; R[k].flags |= ZONE_IMAGE_RR_RAW | ZONE_IMAGE_RR_NO_NAMEWIRE; }
             }
             if (what == 0) M3_NEG(m, img->total_size, &p, "ALIAS record and an A or AAAA");      /* www has an A and now an ALIAS */
             if (what == 1) M3_POS(m, img->total_size, &p);                                      /* al: an ALIAS alone, with a whole name for its RDATA */

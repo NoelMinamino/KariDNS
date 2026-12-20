@@ -11,6 +11,7 @@
 #include <assert.h>
 #include <math.h>
 #include <ctype.h>
+#include <limits.h>
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -38,6 +39,8 @@
 #include <openssl/ecdsa.h>
 #include <openssl/ec.h>
 #include <openssl/objects.h>
+#include <openssl/asn1.h>
+#include <openssl/err.h>
 #include <openssl/core_names.h>
 #include "dns_utils.h"
 #include "dns_dnssec_key.h"
@@ -966,6 +969,204 @@ static const char *rdata_plain_name(const uint8_t *rd, size_t len, size_t *p) {
     }
 }
 
+const char *dns_bind_wire_text(dns_bind_wire_t r) {
+    switch (r) {
+    case DNS_BW_OK: return "success";
+    case DNS_BW_BADLABEL: return "bad label type";
+    case DNS_BW_DISALLOWED: return "disallowed (by application policy)";
+    case DNS_BW_TOOLONG: return "name too long";
+    case DNS_BW_FORMERR: return "FORMERR";
+    case DNS_BW_EXTRADATA: return "extra input data";
+    default: return "unexpected end of input";
+    }
+}
+
+/* BIND 9.20 dns_name_fromwire() (name.c) with decompression not permitted, in its order: a label of 0-63 octets adds its length and
+ * one to the name, more than 255 is "name too long" (RFC 1035 3.1) before the end of the RDATA is looked at; 64-191 is "bad label
+ * type" (RFC 6891 5: extended labels are gone); 192 and up, a pointer, is "disallowed"; the end of the octets before the root label
+ * is "unexpected end of input".  ptr_ends: a pointer ends the name instead (2 octets; the decoder that follows it checks the rest) */
+dns_bind_wire_t dns_wire_name_bind(const uint8_t *rd, size_t len, size_t *p, unsigned *labels, bool ptr_ends) {
+    size_t cur = *p, name_len = 0;
+    unsigned n = 0;
+    while (cur < len) {
+        uint8_t l = rd[cur++];
+        if (l <= 63) {
+            n++;
+            cur += l;
+            name_len += (size_t)l + 1;
+            if (name_len > 255) return DNS_BW_TOOLONG;
+            if (l == 0) { *p = cur; if (labels) *labels = n; return DNS_BW_OK; }
+        } else if (l < 192) {
+            return DNS_BW_BADLABEL;
+        } else if (!ptr_ends) {
+            return DNS_BW_DISALLOWED;
+        } else {
+            if (cur >= len) return DNS_BW_END;
+            *p = cur + 1;
+            if (labels) *labels = 0;
+            return DNS_BW_OK;
+        }
+    }
+    return DNS_BW_END;
+}
+
+/* RFC 4034 appendix A.1.1, algorithm 254: "an unsigned length byte followed by a BER encoded Object Identifier (ISO OID) of that length".
+ * BIND 9.20 check_private() (rdata.c) passes the octets after the length octet to OpenSSL d2i_ASN1_OBJECT() with that length and
+ * wants it to take all of them.  This is that call of OpenSSL 3.5 (asn1_lib.c ASN1_get_object() and asn1_get_length(), a_object.c
+ * d2i_ASN1_OBJECT() and ossl_c2i_ASN1_OBJECT()) without its allocation, rule for rule: any class, primitive or constructed, the tag
+ * number 6 in the low or the high form; a definite length, short or long (leading zero octets skipped, at most sizeof(long) octets
+ * left), within the length octet; at least one content octet, the last one below 0x80, no subidentifier that starts with 0x80 (X.690
+ * 8.19.2).  An indefinite length takes no content, so it never passes. */
+static bool private_oid_ok(const uint8_t *a, size_t n) {
+    if (n < 1 || (size_t)a[0] + 1 > n) return false;
+    const uint8_t *const start = a + 1, *p = start;
+    const long omax = a[0];
+    long max = omax;
+    if (omax <= 0) return false;
+    const bool constructed = (p[0] & 0x20) != 0;
+    long tag;
+    if ((p[0] & 0x1f) == 0x1f) {                 /* the high tag number form */
+        p++;
+        if (--max == 0) return false;
+        long l = 0;
+        while (*p & 0x80) {
+            l <<= 7;
+            l |= *p++ & 0x7f;
+            if (--max == 0) return false;
+            if (l > (INT_MAX >> 7)) return false;
+        }
+        l <<= 7;
+        l |= *p++ & 0x7f;
+        tag = l;
+        if (--max == 0) return false;
+    } else {
+        tag = p[0] & 0x1f;
+        p++;
+        if (--max == 0) return false;
+    }
+    long plen;
+    bool inf = false;
+    max--;                                       /* (max is at least 1 here: asn1_get_length()'s first test holds) */
+    if (*p == 0x80) {
+        inf = true;
+        p++;
+        plen = 0;
+    } else {
+        int i = *p & 0x7f;
+        if (*p++ & 0x80) {
+            if (max < i) return false;
+            while (i > 0 && *p == 0) { p++; i--; }
+            if (i > (int)sizeof(long)) return false;
+            unsigned long ret = 0;
+            while (i > 0) { ret <<= 8; ret |= *p++; i--; }
+            if (ret > (unsigned long)LONG_MAX) return false;
+            plen = (long)ret;
+        } else {
+            plen = i;
+        }
+    }
+    if (inf && !constructed) return false;
+    if (plen > omax - (long)(p - start)) return false;
+    if (tag != 6) return false;                  /* V_ASN1_OBJECT */
+    if (plen <= 0 || (p[plen - 1] & 0x80)) return false;
+    for (long i = 0; i < plen; i++)
+        if (p[i] == 0x80 && (i == 0 || !(p[i - 1] & 0x80))) return false;
+    p += plen;
+    return p - start == omax;                    /* BIND: (in - sr.base) != (*sr.base + 1) is FORMERR */
+}
+
+/* BIND 9.20 check_private() (rdata.c): the key of a KEY / DNSKEY / CDNSKEY / RKEY and the signature of an RRSIG / SIG of algorithm 253
+ * start with an uncompressed domain name, those of algorithm 254 with a length octet and an OID (RFC 4034 appendix A.1.1) */
+dns_bind_wire_t dns_dnssec_private_area_check(uint8_t alg, const uint8_t *a, size_t n) {
+    if (alg == 253) {   /* PRIVATEDNS: "a wire encoded domain name, which MUST NOT be compressed" (nothing has to follow it) */
+        size_t p = 0;
+        return dns_wire_name_bind(a, n, &p, NULL, false);
+    }
+    if (alg == 254) return private_oid_ok(a, n) ? DNS_BW_OK : DNS_BW_FORMERR;   /* PRIVATEOID */
+    return DNS_BW_OK;
+}
+
+/* BIND 9.20 fromwire of KEY (25), DNSKEY (48), RKEY (57), CDNSKEY (60) (key_25.c generic_fromwire_key()), RRSIG (46, rrsig_46.c) and SIG
+ * (24, sig_24.c), with the "extra input data" of dns_rdata_fromwire() (rdata.c); DNS_BW_OK for another type.  *part says what failed. */
+dns_bind_wire_t dns_dnssec_rdata_bind_check(uint16_t type, const uint8_t *rd, size_t len, bool sig_ptr_ok, dns_bw_part_t *part) {
+    dns_bw_part_t pt = DNS_BWP_FIXED;
+    dns_bind_wire_t r = DNS_BW_OK;
+    switch (type) {
+    case 25: case 48: case 57: case 60: {
+        if (len < 4) { r = DNS_BW_END; break; }
+        const unsigned flags = (unsigned)((rd[0] << 8) | rd[1]);
+        if (type == 57 && flags != 0) { pt = DNS_BWP_FLAGS; r = DNS_BW_FORMERR; break; }   /* RKEY: the flags field is 0 */
+        if (type == 25 && (flags & 0xC000) == 0xC000) {   /* KEY: "no key information" (RFC 2535 3.1.2): the RR stops after the algorithm */
+            if (len > 4) { pt = DNS_BWP_NOKEY; r = DNS_BW_EXTRADATA; }
+            break;
+        }
+        pt = DNS_BWP_AREA;
+        if (len == 4) { r = DNS_BW_END; break; }
+        pt = DNS_BWP_PRIVATE;
+        r = dns_dnssec_private_area_check(rd[3], rd + 4, len - 4);
+        break;
+    }
+    case 24: case 46: {
+        if (len < 18) { r = DNS_BW_END; break; }
+        size_t p = 18;
+        unsigned labels = 0;
+        pt = DNS_BWP_NAME;
+        if ((r = dns_wire_name_bind(rd, len, &p, &labels, type == 24 && sig_ptr_ok)) != DNS_BW_OK) break;
+        /* RRSIG: the Labels field does not count the root (RFC 4034 3.1.3); a signer of more labels than the owner cannot be its zone
+         * (RFC 4035 5.3.1) */
+        if (type == 46 && (unsigned)rd[3] + 1 < labels) { pt = DNS_BWP_LABELS; r = DNS_BW_FORMERR; break; }
+        pt = DNS_BWP_AREA;
+        if (p == len) { r = type == 46 ? DNS_BW_FORMERR : DNS_BW_END; break; }
+        pt = DNS_BWP_PRIVATE;
+        r = dns_dnssec_private_area_check(rd[2], rd + p, len - p);
+        break;
+    }
+    default:
+        break;
+    }
+    if (part) *part = pt;
+    return r;
+}
+
+/* the reason of a fault of dns_dnssec_rdata_bind_check() in the words of the zone checks (static text) */
+static const char *key_sig_fault_text(uint16_t type, dns_bw_part_t pt, dns_bind_wire_t r) {
+    const bool sig = type == 24 || type == 46;
+    switch (pt) {
+    case DNS_BWP_FIXED:
+        return sig ? (type == 46 ? "RRSIG RDATA is shorter than its fixed fields (RFC 4034 3.1)" : "SIG RDATA is shorter than its fixed fields (RFC 2535 4.1)")
+                   : "KEY RDATA is shorter than its flags, protocol and algorithm (RFC 2535 3.1, RFC 4034 2.1)";
+    case DNS_BWP_FLAGS:
+        return "RKEY flags field is not 0 (draft-reid-dnsext-rkey-00 3; BIND: FORMERR)";
+    case DNS_BWP_NOKEY:
+        return "KEY with the no-key flags (RFC 2535 3.1.2: the RR stops after the algorithm octet) has a key field (BIND: extra input data)";
+    case DNS_BWP_NAME:
+        switch (r) {
+        case DNS_BW_BADLABEL: return "signer's name in RDATA has an extended label type (RFC 6891 5; BIND: bad label type)";
+        case DNS_BW_DISALLOWED: return "signer's name in RDATA is compressed (RFC 4034 3.1.7: MUST NOT; BIND: disallowed)";
+        case DNS_BW_TOOLONG: return "signer's name in RDATA is longer than 255 octets (RFC 1035 3.1; BIND: name too long)";
+        default: return "signer's name in RDATA does not end inside it (BIND: unexpected end of input)";
+        }
+    case DNS_BWP_LABELS:
+        return "RRSIG signer has more labels than the Labels field (RFC 4035 5.3.1; BIND: FORMERR)";
+    case DNS_BWP_AREA:
+        return sig ? (type == 46 ? "RRSIG has no signature (RFC 4034 3.1.8; BIND: FORMERR)" : "SIG has no signature (RFC 2535 4.1.8; BIND: unexpected end of input)")
+                   : "public key field is empty (RFC 4034 2.1.4, RFC 2535 3.1; BIND: unexpected end of input)";
+    default:
+        switch (r) {
+        case DNS_BW_FORMERR:
+            return "key or signature of algorithm 254 (PRIVATEOID) does not start with a length octet and a BER encoded OID of that length (RFC 4034 appendix A.1.1; BIND: FORMERR)";
+        case DNS_BW_BADLABEL:
+            return "key or signature of algorithm 253 (PRIVATEDNS) starts with a name with an extended label type (RFC 4034 appendix A.1.1, RFC 6891 5; BIND: bad label type)";
+        case DNS_BW_DISALLOWED:
+            return "key or signature of algorithm 253 (PRIVATEDNS) starts with a compressed name (RFC 4034 appendix A.1.1: MUST NOT be compressed; BIND: disallowed)";
+        case DNS_BW_TOOLONG:
+            return "key or signature of algorithm 253 (PRIVATEDNS) starts with a name longer than 255 octets (RFC 4034 appendix A.1.1, RFC 1035 3.1; BIND: name too long)";
+        default:
+            return "key or signature of algorithm 253 (PRIVATEDNS) does not start with a domain name that ends inside it (RFC 4034 appendix A.1.1; BIND: unexpected end of input)";
+        }
+    }
+}
+
 /* UTF-8 (RFC 3629 4) as BIND 9.20 checks it (isc_utf8_valid): no overlong form, nothing above U+10FFFF; the surrogates pass */
 size_t dns_utf8_seq_len(const uint8_t *v, size_t n) {
     if (v[0] < 0x80) return 1;
@@ -1206,9 +1407,9 @@ const char *dns_svcb_bind_check(const char *owner, const uint8_t *rd, size_t len
 bool dns_rdata_has_structure_rule(uint16_t type) {
     if (dns_rdata_fixed_len(type)) return true;
     switch (type) {   /* the types of the switch of dns_rdata_structure_check() (tests/test_zone_parser_paths.c checks that the two agree) */
-    case 11: case 13: case 16: case 19: case 20: case 25: case 27: case 29: case 37: case 42: case 43: case 44: case 45: case 46: case 47:
-    case 52: case 53: case 55: case 56: case 58: case 59: case 62: case 63: case 64: case 65: case 66: case 99: case 256: case 257: case 258:
-    case 260: case 261: case 262: case 32768: case 32769:
+    case 11: case 13: case 16: case 19: case 20: case 24: case 25: case 27: case 29: case 37: case 42: case 43: case 44: case 45: case 46:
+    case 47: case 48: case 52: case 53: case 55: case 56: case 57: case 58: case 59: case 60: case 62: case 63: case 64: case 65: case 66:
+    case 99: case 256: case 257: case 258: case 260: case 261: case 262: case 32768: case 32769:
         return true;
     default:
         return false;
@@ -1252,13 +1453,18 @@ dns_rdata_fault_t dns_rdata_structure_check(uint16_t type, const uint8_t *rd, si
         if (len < 1) w = "LOC RDATA is empty (RFC 1876 2)";
         else if (rd[0] == 0 && len != 16) w = "LOC version 0 RDATA must be 16 octets (RFC 1876 2)";
         break;
-    case 25:     /* KEY: flags 2, protocol 1, algorithm 1, then the key (RFC 2535 3.1, RFC 3445) */
-        if (len < 4) w = "KEY RDATA is shorter than its flags, protocol and algorithm (RFC 2535 3.1)";
-        break;
-    case 46: {   /* RRSIG: 18 octets of fixed fields, the Signer's Name (MUST NOT be compressed, RFC 4034 3.1.7), the signature */
-        if (len < 18) { w = "RRSIG RDATA is shorter than its fixed fields (RFC 4034 3.1)"; break; }
-        size_t p = 18;
-        w = rdata_plain_name(rd, len, &p);
+    case 25: case 48: case 57: case 60:
+        /* KEY (RFC 2535 3.1, RFC 3445), DNSKEY (RFC 4034 2.1), RKEY, CDNSKEY (RFC 7344 3.2): flags 2, protocol 1, algorithm 1, then the
+         * key (none for a KEY of the no-key flags), whose start is a name or an OID for the private algorithms (RFC 4034 appendix A.1.1),
+         * as BIND 9.20 generic_fromwire_key() and check_private() refuse it: the text form, "\#", a tinydns ':' line, a zone transfer,
+         * an UPDATE and a zone image are all held to it */
+    case 24: case 46: {
+        /* SIG (RFC 2535 4.1), RRSIG (RFC 4034 3.1): 18 octets of fixed fields, the Signer's Name (MUST NOT be compressed, RFC 4034 3.1.7;
+         * a SIG from the wire may be: the decoder decompresses it, RFC 3597 4), the signature, as BIND 9.20 fromwire_sig() /
+         * fromwire_rrsig() and check_private() */
+        dns_bw_part_t pt;
+        dns_bind_wire_t r = dns_dnssec_rdata_bind_check(type, rd, len, true, &pt);
+        if (r != DNS_BW_OK) w = key_sig_fault_text(type, pt, r);
         break;
     }
     case 47: {   /* NSEC: the Next Domain Name (MUST NOT be compressed, RFC 4034 4.1.1) and the type bit maps */
@@ -2023,6 +2229,47 @@ const char *dns_secalg_mnemonic(uint8_t alg) {
     for (const dns_mnemonic_t *t = k_secalgs; t->name; t++)
         if (t->value == alg) return t->name;
     return NULL;
+}
+
+size_t dns_dnssec_alg_comment(uint8_t alg, const uint8_t *key, size_t n, char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    out[0] = '\0';
+    if (alg == 253 && key) {
+        /* dns_name_fromregion() + dns_name_format(): dns_name_totext() without the final dot ("." for the root); '"' '(' ')' '.' ';' '\\' '@' '$'
+         * get a backslash, an octet outside 0x21-0x7E is \DDD */
+        size_t p = 0;
+        if (dns_wire_name_bind(key, n, &p, NULL, false) == DNS_BW_OK) {
+            size_t w = 0, i = 0;
+            char t[1024];
+            if (key[0] == 0) t[w++] = '.';
+            while (key[i] != 0) {
+                size_t l = key[i++];
+                if (w) t[w++] = '.';
+                for (size_t k = 0; k < l; k++, i++) {
+                    uint8_t c = key[i];
+                    if (strchr("\"().;\\@$", c) && c) { t[w++] = '\\'; t[w++] = (char)c; }
+                    else if (c > 0x20 && c < 0x7F) t[w++] = (char)c;
+                    else w += (size_t)snprintf(t + w, sizeof(t) - w, "\\%03u", (unsigned)c);
+                }
+            }
+            t[w] = '\0';
+            return (size_t)snprintf(out, cap, "%s", t);
+        }
+    } else if (alg == 254 && key && private_oid_ok(key, n)) {
+        /* d2i_ASN1_OBJECT() + i2t_ASN1_OBJECT() into a buffer of DNS_NAME_FORMATSIZE (1024): OpenSSL's long name of a known OID, else the
+         * dotted numbers; a text that does not fit is the algorithm's name (BIND generic_totext_key()) */
+        const unsigned char *in = key + 1;
+        ASN1_OBJECT *obj = d2i_ASN1_OBJECT(NULL, &in, key[0]);
+        if (obj) {
+            char t[1024];
+            int r = i2t_ASN1_OBJECT(t, (int)sizeof(t), obj);
+            ASN1_OBJECT_free(obj);
+            if (r != -1 && (size_t)r < sizeof(t)) return (size_t)snprintf(out, cap, "%s", t);
+        }
+        ERR_clear_error();
+    }
+    const char *m = dns_secalg_mnemonic(alg);   /* dns_secalg_format(): BIND's name, else the number */
+    return m ? (size_t)snprintf(out, cap, "%s", m) : (size_t)snprintf(out, cap, "%u", (unsigned)alg);
 }
 
 const char *dns_cert_type_mnemonic(uint16_t type) {

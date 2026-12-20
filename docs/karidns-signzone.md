@@ -228,6 +228,7 @@ Where the RFCs leave room, `karidns-signzone` does what BIND 9.20 does. These we
 - `-v LEVEL` prints no diagnostics; `-U` does nothing.
 - Before some of its messages BIND prints the OpenSSL error with the place in its own source (`warning: EVP_PKEY_fromdata (opensslecdsa_link.c:238) failed (crypto failure)` before `failed to load the zone keys: crypto failure`, and the same line in `dnssec-verify` for each such key); `karidns-signzone` prints the message only.
 - A zone with an `$INCLUDE` line is parsed twice (once before the sandbox).
+- The reason of a zone that does not load is the one of the KariDNS zone parser (`karicheck zone`), after `failed loading zone from 'FILE': FILE:LINE:`; BIND writes `dns_rdata_fromtext: FILE:LINE: near 'TOKEN': REASON` and its own reason. Which zones load is BIND's (the key and signature records of the private algorithms included).
 
 ## EXIT STATUS
 

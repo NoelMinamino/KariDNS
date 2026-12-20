@@ -1941,6 +1941,10 @@ The default format is the master file format of RFC 1035 §5 as BIND reads it.
   LOC version 0 is 16 octets (RFC 1876 §2); WKS, KEY, CERT, URI and CSYNC have their fixed fields (RFC 1035 §3.4.2,
   RFC 2535 §3.1, RFC 4398 §2, RFC 7553 §4.5, RFC 7477 §2.1.1); the names in RRSIG and NSEC are not compressed (RFC 4034 §3.1.7,
   §4.1.1), and RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY, CDNSKEY and DS have their RFC 4034 / RFC 5155 layout.
+  KEY, DNSKEY, CDNSKEY and RKEY have a key (none for a KEY of the no-key flags, RFC 2535 §3.1.2; an RKEY has flags 0), RRSIG
+  and SIG a signature, and an RRSIG signer has no more labels than its Labels field (RFC 4035 §5.3.1); the key or signature of
+  algorithm 253 starts with an uncompressed name and of 254 with a length octet and a BER encoded OID of that length (RFC 4034
+  appendix A.1.1), as BIND 9.20 checks them (`check_private()`).
   APL items fill the RDATA, with a prefix of 0-32 and at most 4 octets for IPv4, 0-128 and 16 for IPv6, and no trailing zero
   octet (RFC 3123 §4); the IPSECKEY gateway has its type's size or is an uncompressed name (RFC 4025 §2); HIP has a HIT and a
   public key, and its rendezvous servers are uncompressed names (RFC 8005 §5); the AMTRELAY relay has its type's size or is

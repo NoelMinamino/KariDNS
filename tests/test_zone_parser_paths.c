@@ -893,6 +893,13 @@ static void test_rfc3597_generic_form(void) {
         { "IN TXT \\# 2 0361",               "runs past the end of the RDATA" },       /* string longer than the RDATA */
         { "IN NAPTR \\# 9 00010001000000C000", "compressed" },                         /* replacement is a pointer */
         { "IN RRSIG \\# 3 000000",           "shorter than its fixed fields" },
+        /* BIND 9.20 key_25.c / rrsig_46.c / check_private() (RFC 4034 appendix A.1.1): the text form and "\#" alike */
+        { "IN DNSKEY 256 3 253 QA==",        "(PRIVATEDNS) starts with a name with an extended label type" },
+        { "IN DNSKEY 256 3 254 BQYDKoaA",    "(PRIVATEOID) does not start with a length octet and a BER encoded OID" },
+        { "IN DNSKEY \\# 4 0100030d",        "public key field is empty" },
+        { "IN KEY \\# 6 c10003fd0102",       "has a key field" },
+        { "IN RKEY 256 3 8 AQI=",            "RKEY flags field is not 0" },
+        { "IN RRSIG \\# 27 00100d0300000e107259f0005e0be100000102646b047465737400", "RRSIG has no signature" },
         { "IN NSEC \\# 0",                   "not terminated" },
     };
     for (size_t i = 0; i < N(bad); i++) {

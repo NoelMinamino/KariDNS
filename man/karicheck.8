@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-12-20" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-21" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -617,11 +617,16 @@ address that is not at least 4 decimal digits (\fBzone.x25.address\fR), a GPOS
 value that is not a decimal number (\fBzone.gpos.coordinate\fR), a type name in
 an RRSIG, NSEC, NSEC3 or CSYNC that is not a mnemonic or \fBTYPEnnn\fR
 (\fBzone.rdata.type\-name\fR), an A6 without its suffix or prefix name
-(\fBzone.a6.fields\fR); a text form with another number of strings (HINFO two,
-X25 one, ISDN one or two, GPOS three) is a syntax error (\fBzone.syntax\fR), as
-in BIND. The same octets as \fB\e#\fR or as a tinydns \fB:\fR line are refused
-by the parser (\fBzone.syntax\fR), and over the wire by the server. As BIND: DS,
-SSHFP, CAA (BIND errors too); KariDNS only: the TLSA / SMIMEA hash sizes
+(\fBzone.a6.fields\fR); a KEY, DNSKEY, CDNSKEY, RKEY, RRSIG or SIG without its
+key or signature, a KEY of the no-key flags with a key, an RKEY with flags, an
+RRSIG signer of more labels than its Labels field and a key or signature of
+algorithm 253 / 254 that does not start with an uncompressed name / a length
+octet and an OID (RFC 4034 appendix A.1.1, as BIND 9.20) are \fBzone.syntax\fR;
+a text form with another number of strings (HINFO two, X25 one, ISDN one or two,
+GPOS three) is a syntax error (\fBzone.syntax\fR), as in BIND. The same octets
+as \fB\e#\fR or as a tinydns \fB:\fR line are refused by the parser
+(\fBzone.syntax\fR), and over the wire by the server. As BIND: DS, SSHFP, CAA
+(BIND errors too); KariDNS only: the TLSA / SMIMEA hash sizes
 .IP \(bu 2
 LP (warning \fBzone.lp.fqdn\-owner\fR): the FQDN is the owner name itself, in
 the text form, as \fB\e#\fR or as a tinydns \fB:\fR line (RFC 6742

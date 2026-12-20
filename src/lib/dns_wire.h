@@ -467,9 +467,10 @@ int parse_resource_record(const uint8_t *packet, size_t packet_len, size_t *offs
 size_t dns_rdata_fixed_len(uint16_t type);
 /* The structure of the RDATA of a known type whose RDATA the wire decoder keeps as octets: the fixed sizes above, the
  * <character-string> counts (HINFO, X25, ISDN, GPOS, the TXT-like types), the digest / fingerprint / hash sizes of the
- * known DS, SSHFP, TLSA and ZONEMD types, the CAA tag, the fixed parts of WKS, LOC, KEY, CERT, URI, CSYNC, and the names
- * of RRSIG and NSEC.  An unknown type, digest type or algorithm is never refused.  DNS_RDF_OK, or the kind of fault with a
- * static reason in *why (karicheck maps the kind to its code).  The one check of RDATA from outside: dns_generic_rdata_check()
+ * known DS, SSHFP, TLSA and ZONEMD types, the CAA tag, the fixed parts of WKS, LOC, CERT, URI, CSYNC, the name of NSEC, and
+ * KEY, DNSKEY, RKEY, CDNSKEY, RRSIG and SIG as BIND 9.20 decodes them (dns_dnssec_rdata_bind_check()).  An unknown
+ * type, digest type or algorithm is never refused.  DNS_RDF_OK, or the kind of fault with a static reason in *why
+ * (karicheck maps the kind to its code).  The one check of RDATA from outside: dns_generic_rdata_check()
  * ("\#", tinydns ':'), parse_resource_record() (AXFR/IXFR, UPDATE, the loader's row check) and validate_zone_rdata() (zone
  * files, text records). */
 typedef enum {
@@ -485,6 +486,30 @@ typedef enum {
     DNS_RDF_OTHER
 } dns_rdata_fault_t;
 dns_rdata_fault_t dns_rdata_structure_check(uint16_t type, const uint8_t *rd, size_t len, const char **why);
+/* The results of BIND 9.20's RDATA decoders that the checks below reproduce; dns_bind_wire_text() is BIND's text of each
+ * (isc_result_totext(): "unexpected end of input", "bad label type", "disallowed (by application policy)", ...) */
+typedef enum {
+    DNS_BW_OK = 0,
+    DNS_BW_END,          /* ISC_R_UNEXPECTEDEND */
+    DNS_BW_BADLABEL,     /* DNS_R_BADLABELTYPE */
+    DNS_BW_DISALLOWED,   /* DNS_R_DISALLOWED: a compression pointer where decompression is not permitted */
+    DNS_BW_TOOLONG,      /* DNS_R_NAMETOOLONG */
+    DNS_BW_FORMERR,      /* DNS_R_FORMERR */
+    DNS_BW_EXTRADATA     /* DNS_R_EXTRADATA */
+} dns_bind_wire_t;
+typedef enum { DNS_BWP_FIXED, DNS_BWP_FLAGS, DNS_BWP_NOKEY, DNS_BWP_NAME, DNS_BWP_LABELS, DNS_BWP_AREA, DNS_BWP_PRIVATE } dns_bw_part_t;
+const char *dns_bind_wire_text(dns_bind_wire_t r);
+/* An uncompressed name at rd[*p] as BIND 9.20 dns_name_fromwire() reads it when decompression is not permitted (ptr_ends: a pointer
+ * ends the name); *p moves past it, *labels is its label count with the root (0 when it ended in a pointer) */
+dns_bind_wire_t dns_wire_name_bind(const uint8_t *rd, size_t len, size_t *p, unsigned *labels, bool ptr_ends);
+/* RFC 4034 appendix A.1.1 as BIND 9.20 check_private(): the key / signature a[0..n) of algorithm 253 starts with an uncompressed
+ * name, of 254 with a length octet and a BER encoded OID of that length (OpenSSL d2i_ASN1_OBJECT()); other algorithms: DNS_BW_OK.
+ * No allocation (the UPDATE and transfer paths of the server use it). */
+dns_bind_wire_t dns_dnssec_private_area_check(uint8_t alg, const uint8_t *a, size_t n);
+/* BIND 9.20's decoder of KEY, DNSKEY, RKEY, CDNSKEY, RRSIG and SIG RDATA (sizes, the RKEY flags, the KEY of no key, the signer's name,
+ * the RRSIG labels, an empty key or signature, the private algorithms); sig_ptr_ok lets a compressed SIG signer end at its pointer.
+ * DNS_BW_OK for another type.  *part (may be NULL) says which part failed. */
+dns_bind_wire_t dns_dnssec_rdata_bind_check(uint16_t type, const uint8_t *rd, size_t len, bool sig_ptr_ok, dns_bw_part_t *part);
 /* true for a type that dns_rdata_structure_check() has a rule for (the other types: any RDATA is DNS_RDF_OK).  The text paths
  * (zone_text_rdata_check(), zone_record_rdata_fault()) skip the other types with it; an empty RDATA is no probe of it: an APL
  * of no items is valid (RFC 3123 4, re-audit L-2) */
@@ -622,6 +647,12 @@ bool dns_dsdigest_from_text(const char *s, uint8_t *out);
 bool dns_cert_type_from_text(const char *s, uint16_t *out);
 /* the name BIND writes, NULL for a value without one */
 const char *dns_secalg_mnemonic(uint8_t alg);
+/* What "; alg = ..." of a KEY / DNSKEY / CDNSKEY / RKEY comment says, as BIND 9.20 generic_totext_key() writes it (dig +rrcomments,
+ * dnssec-signzone): for algorithm 253 the name at the start of the key (RFC 4034 appendix A.1.1) without its final dot, for 254 the
+ * OID at the start of the key as OpenSSL i2t_ASN1_OBJECT() writes it (its name when it has one), else (and for such a key that is
+ * malformed) BIND's name of the algorithm or its number.  key / n: the octets after the algorithm.  Returns strlen(out).  Tools
+ * only (OpenSSL allocates). */
+size_t dns_dnssec_alg_comment(uint8_t alg, const uint8_t *key, size_t n, char *out, size_t cap);
 const char *dns_cert_type_mnemonic(uint16_t type);
 
 /* メッセージ中の TSIG RR (RFC 8945 §4.2) */

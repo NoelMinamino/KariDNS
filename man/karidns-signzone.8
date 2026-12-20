@@ -612,6 +612,12 @@ and the same line in \fBdnssec\-verify\fR for each such key);
 \fBkaridns\-signzone\fR prints the message only.
 .IP \(bu 2
 A zone with an \fB$INCLUDE\fR line is parsed twice (once before the sandbox).
+.IP \(bu 2
+The reason of a zone that does not load is the one of the KariDNS zone parser
+(\fBkaricheck zone\fR), after \fBfailed loading zone from 'FILE': FILE:LINE:\fR;
+BIND writes \fBdns_rdata_fromtext: FILE:LINE: near 'TOKEN': REASON\fR and its
+own reason. Which zones load is BIND's (the key and signature records of the
+private algorithms included).
 .SH EXIT STATUS
 .TP 8
 0

@@ -1435,7 +1435,9 @@ static void preload_includes(const char *text, size_t len, const char *zone) {
 /* the zone file in the sandbox: $INCLUDE gets the files kept before */
 static void load_zone_input(char *text, size_t len, const char *zone, zone_arena_t *arena, const char *what) {
     char apex[512], err[SZ_ERR];
-    if (!zrows_load_zone_text_inc(text, len, "standard input", include_cb, zone, arena, apex, sizeof(apex), err, sizeof(err))) die("%s: %s", what, err);
+    /* BIND: "fatal: failed loading zone from '<file>': <reason>"; the reason says the file and the line ("-": standard input) */
+    const char *shown = strcmp(what, "-") == 0 ? "standard input" : what;
+    if (!zrows_load_zone_text_inc(text, len, shown, include_cb, zone, arena, apex, sizeof(apex), err, sizeof(err))) die("failed loading zone from '%s': %s", what, err);
 }
 
 static void report_cb(void *ud, const char *msg) {

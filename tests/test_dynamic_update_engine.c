@@ -1625,6 +1625,27 @@ static void test_update_prescan_errors(void) {
         }
     }
 
+    /* KEY / DNSKEY as BIND 9.20 decodes them (key_25.c, check_private(): RFC 4034 appendix A.1.1): a key of algorithm 253 that does not start
+     * with an uncompressed name, of 254 without its OID, a DNSKEY without a key, a KEY of no key with a key: FORMERR (the valid add before it
+     * is not applied); the valid private keys are taken */
+    {
+        static const struct { uint16_t type; uint8_t rd[12]; uint16_t len; int rc; } pk[] = {
+            { 48, { 1, 0, 3, 253, 0x40 }, 5, 1 },                     { 48, { 1, 0, 3, 253, 0xc0, 0x0c }, 6, 1 },
+            { 48, { 1, 0, 3, 254, 5, 6, 3, 0x2a, 0x86, 0x80 }, 10, 1 }, { 48, { 1, 0, 3, 13 }, 4, 1 },
+            { 25, { 0xc1, 0, 3, 13, 1, 2 }, 6, 1 },                    { 60, { 1, 0, 3, 253, 0x40 }, 5, 1 },
+            { 48, { 1, 0, 3, 253, 1, 'p', 0, 1, 2 }, 9, 0 },          { 48, { 1, 0, 3, 254, 5, 6, 3, 0x2a, 0x86, 0x48, 1 }, 11, 0 },
+        };
+        for (size_t k = 0; k < sizeof(pk) / sizeof(pk[0]); k++) {
+            upd_begin(&m);
+            upd_a(&m, false, "new." UZ, 1, 300, 20);
+            upd_rr(&m, false, "pk." UZ, pk[k].type, 1, 300, pk[k].rd, pk[k].len);
+            assert(upd_run(&z, &m, &ur) == pk[k].rc);
+            if (pk[k].rc) assert(upd_count(&z, "new." UZ, 1) == 0 && z.count == count);
+            count = z.count;
+        }
+        assert(upd_count(&z, "pk." UZ, 48) == 2);
+    }
+
     /* zone section: ZTYPE != SOA -> FORMERR; ZCLASS != IN -> NOTAUTH (§3.1.1) */
     upd_begin_zone(&m, UZ, 1, 1);
     assert(upd_run(&z, &m, &ur) == 1);

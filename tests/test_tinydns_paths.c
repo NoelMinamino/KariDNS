@@ -419,6 +419,14 @@ static void test_structure_rules_agree(void) {
         { 260, "10 0 0 .", true },                   { 260, "10 0 1 192.0.2.1", true },           { 260, "10 1 3 relay.example.com.", true },
         { 66, "CDS 1 5359 target.example.com.", true },
         { 58, "a.example.com. b.example.com.", true },
+        /* the private algorithms (RFC 4034 appendix A.1.1, BIND 9.20 check_private()): the key / signature of 253 starts with an
+         * uncompressed name, of 254 with a length octet and an OID of that length */
+        { 48, "256 3 253 B2V4YW1wbGUAAQI=", true },  { 48, "256 3 254 BQYDKoZI", true },   { 48, "256 3 253 QA==", false },
+        { 48, "256 3 253 wAw=", false },             { 48, "256 3 254 BQYDKoaA", false },  { 60, "256 3 253 B2V4YW1wbGU=", false },
+        { 25, "256 3 254 BgYDKoZIAA==", false },     { 25, "49408 3 253", true },         { 25, "256 3 253 AAEC", true },
+        { 46, "A 253 2 3600 20300101000000 20200101000000 1 example.com. B2V4YW1wbGUAAQI=", true },
+        { 46, "A 254 2 3600 20300101000000 20200101000000 1 example.com. BQYDKoaA", false },
+        { 24, "A 253 2 3600 20300101000000 20200101000000 1 example.com. QA==", false },
     };
     uint8_t *v = malloc(65536);
     assert(v);
@@ -497,6 +505,18 @@ static void test_structure_rules_agree(void) {
         { 43, "303908010123456789012345678901234567890123456789aa", false }, { 59, "303908020123456789abcdef0123", false },
         { 44, "0101aabb", false }, { 52, "030101aabb", false }, { 257, "00066973732d75656361", false }, { 13, "016101620163", false },
         { 63, "000000010101aabb", false },
+        /* KEY / DNSKEY / RKEY / CDNSKEY / RRSIG / SIG as BIND 9.20 decodes them: no key, no signature, a KEY of no key with a key, an RKEY
+         * with flags, the private algorithms (RFC 4034 appendix A.1.1), an RRSIG signer of more labels than the Labels field */
+        { 48, "0100030d", false }, { 48, "010003fd40", false }, { 48, "010003fdc00c", false }, { 48, "010003fe0506032a8680", false },
+        { 48, "010003fd076578616d706c65000102", true }, { 48, "010003fe0506032a8648", true }, { 60, "010003fd076578616d706c65", false },
+        { 25, "c10003fd0102", false }, { 25, "c10003fd", true }, { 25, "0100030d", false },
+        { 57, "010003080102", false }, { 57, "000003fd40", false }, { 57, "000003080102", true },
+        { 46, "00100d0300000e107259f0005e0be100000102646b047465737400", false },
+        { 46, "00100d0000000e107259f0005e0be100000102646b04746573740001", false },
+        { 46, "0010fd0300000e107259f0005e0be100000102646b047465737400c00c", false },
+        { 46, "00100d0200000e107259f0005e0be100000102646b04746573740001", true },
+        { 24, "00100d0300000e107259f0005e0be100000102646b047465737400", false },
+        { 24, "0010fe0300000e107259f0005e0be100000102646b0474657374000506032a8680", false },
     };
     for (size_t i = 0; i < N(W); i++) {
         size_t n = 0;

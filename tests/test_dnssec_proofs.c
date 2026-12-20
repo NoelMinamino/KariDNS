@@ -1187,7 +1187,8 @@ static void test_dnssec_wire_decode_malformed(void) {
     assert(strcmp(r.rdata[4], "20290718054952") == 0 && strcmp(r.rdata[5], "20210114082536") == 0 && strcmp(r.rdata[8], "qrvM") == 0);
     assert(dw_decode(46, sig, 17, &a, &r) == -1);         /* fixed part truncated */
     assert(dw_decode(46, sig, 22, &a, &r) == -1);         /* signer runs past RDLENGTH */
-    assert(dw_decode(46, sig, 27, &a, &r) == 9);          /* empty signature: well formed */
+    assert(dw_decode(46, sig, 27, &a, &r) == -1);         /* no signature: BIND 9.20 FORMERR (rrsig_46.c fromwire: the signature is at least 1 octet) */
+    assert(dw_decode(46, sig, 28, &a, &r) == 9);          /* one octet of signature */
     uint8_t csig[20];
     memcpy(csig, sig, 18);
     csig[18] = 0xC0; csig[19] = 0x0C;                      /* compressed signer (RFC 4034 §3.1.7) */
