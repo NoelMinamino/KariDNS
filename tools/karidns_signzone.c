@@ -110,8 +110,8 @@ static void usage(FILE *f) {
 "  dsfromkey [-2|-a ALG] [-A] [-C] [-T ttl] [-w] <keyfile>      DS records (SHA-256 by default; -a SHA-384; SHA-1 is refused) of a key file, of the DNSKEY RRs of a zone file (-f file [zone]: the keys with\n"
 "                                                 the SEP flag, -A all), or of keyset-<name> (-s [-K dir] name); -C: CDS records\n"
 "  sign [options] zonefile [key...]               sign a zone as dnssec-signzone does (options of BIND 9.20: -o -f -K -d -s -e -X -i -j -N -3 -H -A -u -x -z -k -P -a -R -Q -g -C -M -T -t -q -n ...;\n"
-"                                                 `sign --help` lists them; keys: Kname+alg+tag; karidns extensions: --keys-fd N, --json, --now T, --deterministic, --zonemd, --no-reuse)\n"
-"  verify [options] zonefile                      check a signed zone as dnssec-verify does (-o -x -z -q; karidns: --now T, --json)\n"
+"                                                 `sign --help` lists them; keys: Kname+alg+tag; karidns extensions: --keys-fd N, --json, --now T, --deterministic, --zonemd, --no-reuse, --strict)\n"
+"  verify [options] zonefile                      check a signed zone as dnssec-verify does (-o -x -z -q; karidns: --now T, --json, --strict)\n"
 "  selftest-sandbox                               on FreeBSD: enter capability mode and check that a file cannot be opened by path (exit 0 when it holds)\n"
 "  --version\n", f);
 }
@@ -1875,7 +1875,7 @@ static void verify_usage(FILE *f) {
 "\t-c class (IN)\n"
 "\t-x:\tDNSKEY record signed with KSKs only, not ZSKs\n"
 "\t-z:\tAll records signed with KSKs\n"
-"\tkaridns extensions: --now T (the time the signatures are checked at), --json\n", f);
+"\tkaridns extensions: --now T (the time the signatures are checked at), --json, --strict (also the checks of the RFCs that BIND does not make: docs/karidns-signzone.md)\n", f);
 }
 
 /* a key named on the command line (BIND loadexplicitkeys()): Kname+alg+tag, .key and .private below the key directory; the flags come from the .key file */
@@ -1958,7 +1958,7 @@ static void sign_usage(FILE *f) {
 "\t-n ncpus (number of cpus present)\n"
 "\t-k key_signing_key\n"
 "\t-3 NSEC3 salt\n\t-H NSEC3 additional iterations (0)\n\t-A NSEC3 optout (-A -A: no optout)\n"
-"\tkaridns extensions: --keys-fd N (keys on a descriptor), --json, --now T, --deterministic, --zonemd sha384|sha512, --no-reuse\n"
+"\tkaridns extensions: --keys-fd N (keys on a descriptor), --json, --now T, --deterministic, --zonemd sha384|sha512, --no-reuse, --strict (the verification also makes the checks of the RFCs that BIND does not make)\n"
 "\n"
 "Signing Keys: (default: all zone keys that have private keys)\n"
 "\tkeyfile (Kname+alg+tag)\n", f);
@@ -2058,14 +2058,14 @@ static size_t dsload_dir(void *ud, const char *child, const dns_record_t *const 
 static void sign_stdout_flush(void) { (void)fflush(stdout); (void)fflush(stderr); }
 
 static int cmd_sign(int argc, char **argv) {
-    enum { O_KEYSFD = 1000, O_NOW, O_ZONEMD, O_NOREUSE, O_JSON, O_DET };
+    enum { O_KEYSFD = 1000, O_NOW, O_ZONEMD, O_NOREUSE, O_JSON, O_DET, O_STRICT };
     static const struct option lo[] = { {"keys-fd", 1, 0, O_KEYSFD}, {"now", 1, 0, O_NOW}, {"zonemd", 1, 0, O_ZONEMD}, {"no-reuse", 0, 0, O_NOREUSE}, {"json", 0, 0, O_JSON},
-                                        {"deterministic", 0, 0, O_DET}, {"help", 0, 0, 'h'}, {0, 0, 0, 0} };
+                                        {"deterministic", 0, 0, O_DET}, {"strict", 0, 0, O_STRICT}, {"help", 0, 0, 'h'}, {0, 0, 0, 0} };
     const char *startstr = NULL, *endstr = NULL, *dnskey_endstr = NULL, *origin_arg = NULL, *classname = NULL, *outfile = NULL, *dsdir = NULL, *keydir = NULL;
     const char *infmt = NULL, *outfmt = NULL, *serialfmt = NULL;
     bool opt_R = false, opt_Q = false, opt_q = false, opt_P = false, opt_t = false, opt_a = false, opt_g = false, opt_C = false, opt_D = false, opt_S = false, opt_u = false;
     bool nsec3 = false, have_iter = false, have_optout = false, optout = false, noreuse = false, det = false, have_now = false, have_keyttl = false, have_maxttl = false;
-    bool opt_x = false, opt_z = false;
+    bool opt_x = false, opt_z = false, strict = false;
     uint32_t keyttl = 0, maxttl = 0, now_arg = 0, jitter = 0;
     long cycle = -1;
     int keys_fd = -1, zonemd = 0;
@@ -2159,6 +2159,7 @@ static int cmd_sign(int argc, char **argv) {
             else usage_error("--zonemd is sha384 or sha512");
             break;
         case O_NOREUSE: noreuse = true; break;
+        case O_STRICT: strict = true; break;
         case O_JSON: g_json = true; break;
         case O_DET: det = true; break;
         case '?':
@@ -2452,7 +2453,7 @@ static int cmd_sign(int argc, char **argv) {
         obuf[olen] = '\0';
         zone_arena_t va;
         load_zone_text(obuf, olen, zone, &va, outfile);
-        zv_params_t vp = { .now = (uint32_t)now, .ignore_kskflag = opt_z, .keyset_kskonly = opt_x, .info = info_line };
+        zv_params_t vp = { .now = (uint32_t)now, .ignore_kskflag = opt_z, .keyset_kskonly = opt_x, .zonemd = zonemd != 0, .strict = strict, .info = info_line };
         int vr = zv_verify_zone(&va, zone, &vp, report_cb, NULL, &vs, err, sizeof(err));
         if (vr < 0) die("%s", err);
         verified = vr == 0 ? 1 : 0;
@@ -2506,8 +2507,8 @@ static int cmd_sign(int argc, char **argv) {
 }
 
 static int cmd_verify(int argc, char **argv) {
-    static const struct option lo[] = { {"now", 1, 0, 'n'}, {"json", 0, 0, 'j'}, {"help", 0, 0, 'h'}, {0, 0, 0, 0} };
-    bool json = false, have_now = false, vx = false, vz = false, vq = false;
+    static const struct option lo[] = { {"now", 1, 0, 'n'}, {"json", 0, 0, 'j'}, {"strict", 0, 0, 's'}, {"help", 0, 0, 'h'}, {0, 0, 0, 0} };
+    bool json = false, have_now = false, vx = false, vz = false, vq = false, vstrict = false;
     uint32_t now = 0;
     const char *origin_arg = NULL, *classname = NULL, *infmt = NULL;
     int c;
@@ -2528,6 +2529,7 @@ static int cmd_verify(int argc, char **argv) {
         case 'z': vz = true; break;
         case 'n': { bool set; now = parse_now(optarg, &set); have_now = true; break; }
         case 'j': json = true; break;
+        case 's': vstrict = true; break;
         case 'h': verify_usage(stdout); return 0;
         case '?':
         default:
@@ -2557,7 +2559,7 @@ static int cmd_verify(int argc, char **argv) {
     zone_arena_t arena;
     load_zone_input(text, len, zone, &arena, file);
     g_infof = (vq || json) ? NULL : stdout;
-    zv_params_t vp = { .now = now, .ignore_kskflag = vz, .keyset_kskonly = vx, .info = info_line };
+    zv_params_t vp = { .now = now, .ignore_kskflag = vz, .keyset_kskonly = vx, .zonemd = vstrict, .strict = vstrict, .info = info_line };
     zv_stats_t vs;
     char err[SZ_ERR];
     int r = zv_verify_zone(&arena, zone, &vp, report_cb, NULL, &vs, err, sizeof(err));

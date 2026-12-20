@@ -632,7 +632,7 @@ static bool collect(zs_ctx_t *c, zd_zone_t *z) {
         }
         bool apex = is_apex_name(c, r);
         if (r->type_code == 47 || r->type_code == 50 || r->type_code == 51) { chain_in++; continue; }
-        if (apex && r->type_code == 63) { zonemd_in++; continue; }
+        if (apex && r->type_code == 63 && c->p->zonemd) { zonemd_in++; continue; }       /* --zonemd makes a new one; without it the ZONEMD of the input is an RRset like any other (BIND signs it as it is) */
         if (c->p->smart && apex && (r->type_code == 59 || r->type_code == 60)) {       /* smart signing makes the CDS and CDNSKEY RRs of the apex from the keys: the input's are what the sync update starts from */
             bool cds = r->type_code == 59;
             zone_canon_rr_t *a1 = cds ? &c->cds_in[c->n_cds_in] : &c->cdk_in[c->n_cdk_in];
@@ -685,7 +685,7 @@ static bool collect(zs_ctx_t *c, zd_zone_t *z) {
         c->rrs[c->nrr++] = rr;
     }
     if (!have_soa) { emsg(c->err, c->errlen, "the zone has no SOA record at the apex"); return false; }
-    if (zonemd_in) warnf(c, "the ZONEMD of the input is %s", c->p->zonemd ? "made again" : "removed (--zonemd makes a new one)");
+    if (zonemd_in) warnf(c, "the ZONEMD of the input is made again (--zonemd)");
     if (chain_in) warnf(c, "%zu NSEC / NSEC3 / NSEC3PARAM records of the input are made again", chain_in);
     zd_sort_rrs(c->rrs, c->nrr);
     zd_sort_rrs(c->cand_rr, c->ncand_rr);

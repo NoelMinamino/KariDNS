@@ -30,6 +30,7 @@ typedef struct {
     size_t apex_len;
     uint32_t now;
     bool ignore_kskflag, keyset_kskonly;     /* dnssec-verify -z, -x */
+    bool strict, zonemd;                    /* the checks that BIND's dnssec-verify does not make (see dns_zone_dnssec_verify.h) */
     unsigned char act[256], bad[256];       /* the algorithms the zone is checked for, and those found not fully signed */
     bool has_sep[256];                      /* the DNSKEY RRset has a zone key with the SEP flag, not revoked, of the algorithm */
     bool goodksk;                           /* a key-signing key signs the DNSKEY RRset */
@@ -41,7 +42,7 @@ typedef struct {
     size_t reported;
 
     zone_canon_rr_t *data, *sigs, *nsec, *n3;
-    size_t ndata, nsigs, nnsec, nn3;
+    size_t ndata, nsigs, nnsec, nn3, datacap;
     zd_zone_t z;
     zd_sigent_t *sidx;
     size_t nsidx;
@@ -68,6 +69,18 @@ static void vfail(vctx_t *c, const char *fmt, ...) {
     c->report(c->ud, buf);
 }
 
+/* a line that is no error (BIND: a warning of the verification) */
+static void vwarn(vctx_t *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void vwarn(vctx_t *c, const char *fmt, ...) {
+    if (!c->report) return;
+    char buf[400];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    c->report(c->ud, buf);
+}
+
 static const char *owner_text(const zone_canon_rr_t *rr) { return rr->rec ? rr->rec->name : "?"; }
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -86,7 +99,9 @@ static bool check_sig(vctx_t *c, const zd_sigent_t *se, const zone_canon_rr_t *s
     if (!zd_rrsig_parse(rd, rl, &h)) { snprintf(why, ZV_WHY, "the RDATA is not an RRSIG"); return false; }
     if (h.orig_ttl != ttl) { snprintf(why, ZV_WHY, "TTL mismatch for keytag %u: Original TTL %u is not the TTL of the RRset (%u)", h.tag, h.orig_ttl, ttl); return false; }
     if (zone_canon_name_wire_cmp(h.signer, h.signer_len, c->apex, c->apex_len) != 0) { snprintf(why, ZV_WHY, "the signer is not the zone apex"); return false; }
-    if (h.labels != labels) { snprintf(why, ZV_WHY, "Labels is %u, the owner has %u (RFC 4034 section 3.1.3)", h.labels, labels); return false; }
+    /* BIND: Labels over the labels of the owner is wrong; less is the expansion of a wildcard (RFC 4034 section 3.1.3), the signed data has the wildcard as the owner (section 3.1.8.3).
+     * KariDNS (strict): a signature in a zone file has the Labels of its owner, the expansion is the resolver's business. */
+    if (h.labels > labels || (c->strict && h.labels != labels)) { snprintf(why, ZV_WHY, "Labels is %u, the owner has %u (RFC 4034 section 3.1.3)", h.labels, labels); return false; }
     if (zd_serial_gt(h.inception, c->now)) { snprintf(why, ZV_WHY, "(key %u): the inception is in the future", h.tag); return false; }
     if (zd_serial_gt(c->now, h.expiration)) { snprintf(why, ZV_WHY, "(key %u): expired", h.tag); return false; }
     if (zd_serial_gt(h.inception, h.expiration)) { snprintf(why, ZV_WHY, "(key %u): the expiration is before the inception", h.tag); return false; }
@@ -97,15 +112,16 @@ static bool check_sig(vctx_t *c, const zd_sigent_t *se, const zone_canon_rr_t *s
         have = true;
         /* RFC 4034 section 2.1.1: a DNSKEY with the Zone Key bit clear MUST NOT verify an RRSIG over an RRset; RFC 5011 section 2.1: a revoked key signs only the
          * DNSKEY RRset (its self-signature), so it is no key for another RRset */
-        if (!(k->flags & ZD_KEYFLAG_ZONE) || ((k->flags & ZD_KEYFLAG_REVOKE) && !dnskey_apex)) { refused = true; continue; }
-        size_t need = zd_signed_data_size(set, n, h.signer_len);
+        if (c->strict && (!(k->flags & ZD_KEYFLAG_ZONE) || ((k->flags & ZD_KEYFLAG_REVOKE) && !dnskey_apex))) { refused = true; continue; }     /* BIND does not look at the flags of the key */
+        bool wild = h.labels < labels;
+        size_t need = wild ? zd_signed_data_wild_size(set, n, h.signer_len, h.labels) : zd_signed_data_size(set, n, h.signer_len);
         if (need > c->bufcap) {
             uint8_t *nb = realloc(c->buf, need);
             if (!nb) { snprintf(why, ZV_WHY, "out of memory"); return false; }
             c->buf = nb;
             c->bufcap = need;
         }
-        size_t dl = zd_signed_data(c->buf, &h, set, n);
+        size_t dl = wild ? zd_signed_data_wild(c->buf, &h, set, n) : zd_signed_data(c->buf, &h, set, n);
         if (dns_dnssec_verify(k->pub, k->alg, c->buf, dl, h.sig, h.sig_len) == 1) {
             *kflags = k->flags;
             return true;
@@ -127,7 +143,7 @@ static const char *alg_name(unsigned a, char *buf, size_t cap) {
 /* an RRset: the RRs set[0 .. n) (one owner and type); required: it must be signed.
  * BIND 9.20 verifyset(): every algorithm the zone is checked for (act) needs one signature that verifies; a signature of another algorithm, or one that is not good next to a good one
  * of its algorithm, is no error.  What is wrong with the signatures that did not verify is reported after the line that says the algorithm is not complete (the text of a problem is ours). */
-static void check_rrset(vctx_t *c, const zone_canon_rr_t *set, size_t n, uint16_t type, uint8_t labels, bool required, bool sep_apex) {
+static void check_rrset(vctx_t *c, const zone_canon_rr_t *set, size_t n, uint16_t type, uint8_t labels, bool required, bool sep_apex, bool deleg_ns) {
     /* sep_apex: an apex RRset that a key-signing key must sign: DNSKEY, and CDS / CDNSKEY.  RFC 7344 section 4.1: the CDS / CDNSKEY RRset "MUST be signed with a key that is
      * represented in both the current DNSKEY and DS RRsets"; the verifier does not know the DS RRset, so a signature of the keys that BIND lets sign the DNSKEY RRset stands in for
      * it (a key with the SEP flag, a key of an algorithm that has none, any key with -z) */
@@ -135,15 +151,16 @@ static void check_rrset(vctx_t *c, const zone_canon_rr_t *set, size_t n, uint16_
     size_t ol = zd_rr_owner_len(&set[0]);
     uint32_t ttl = zd_rr_ttl(&set[0]);
     const char *own = owner_text(&set[0]), *tn = dns_type_to_string(type);
-    for (size_t i = 1; i < n; i++)
-        if (zd_rr_ttl(&set[i]) != ttl) { vfail(c, "%s %s: the RRs of the RRset have different TTLs (RFC 2181 section 5.2)", own, tn); break; }
     c->st->rrsets++;
     size_t lo, hi;
     zd_sig_range(c->sidx, c->nsidx, set[0].wire, ol, type, &lo, &hi);
     if (!required) {
+        /* BIND 9.20 verifynode(): the signatures of a delegation's NS RRset are a warning, those of glue and of occluded data are not looked at.  KariDNS (strict): all of them are errors
+         * (RFC 4035 section 2.2: such RRsets are not signed). */
         for (size_t i = lo; i < hi; i++) {
             c->sidx[i].used = 1;
-            vfail(c, "%s %s: an RRSIG over an RRset that is not signed (a delegation NS RRset, glue or an occluded name: RFC 4035 section 2.2)", own, tn);
+            if (c->strict) vfail(c, "%s %s: an RRSIG over an RRset that is not signed (a delegation NS RRset, glue or an occluded name: RFC 4035 section 2.2)", own, tn);
+            else if (deleg_ns && i == lo) vwarn(c, "Warning: Found unexpected signatures for %.*s/NS", (int)(strlen(own) - (own[strlen(own) - 1] == '.' ? 1 : 0)), own);
         }
         return;
     }
@@ -186,7 +203,7 @@ static void check_rrset(vctx_t *c, const zone_canon_rr_t *set, size_t n, uint16_
             c->bad[a] = 1;
             for (size_t i = lo; i < hi; i++)
                 if (walg[i - lo] == a && why[i - lo][0]) vfail(c, "%s RRSIG %s: %s", own, tn, why[i - lo]);
-        } else if (sep_apex && !keyok[a] && !(dnskey_apex)) {
+        } else if (c->strict && sep_apex && !keyok[a] && !(dnskey_apex)) {
             vfail(c, "%s %s: no valid RRSIG of a key that signs the DNSKEY RRset (a key-signing key) of algorithm %u (RFC 7344 section 4.1)", own, tn, a);
             c->bad[a] = 1;
         }
@@ -357,17 +374,31 @@ static void check_nsec3_chain(vctx_t *c, uint16_t *types, uint8_t *tmp) {
     uint16_t iter = rd16(pr + 2);
     size_t sl = pr[4];
     const uint8_t *salt = pr + 5;
+    /* BIND 9.20 isoptout(): the zone is opt-out when the NSEC3 of the apex (its hash is the first of the expected chain without opt-out) has the flag.  The flags of the other NSEC3 RRs
+     * are not compared (KariDNS, strict: they must equal it). */
     bool optout = false;
-    if (c->nn3 > 0) {
-        size_t rl;
-        const uint8_t *rd = zd_rr_rdata(&c->n3[0], &rl);
-        optout = rl > 1 && (rd[1] & 1);
-    }
-    c->st->optout = optout;
     zd_n3_t *ex = NULL;
     size_t nex = 0;
     char em[200];
-    if (!nsec3_chain_set(c, optout, salt, sl, iter, &ex, &nex, em, sizeof(em))) { vfail(c, "NSEC3: %s", em); return; }
+    if (!zd_nsec3_set(&c->z, false, salt, sl, iter, &ex, &nex, em, sizeof(em))) { vfail(c, "NSEC3: %s", em); return; }
+    for (size_t q = 0; q < nex && c->nn3 > 0; q++) {
+        if (ex[q].name_idx < 0 || !c->z.names[ex[q].name_idx].apex) continue;
+        for (size_t j = 0; j < c->nn3; j++) {
+            uint8_t ah[20];
+            const uint8_t *ow = c->n3[j].wire;
+            size_t ol = zd_rr_owner_len(&c->n3[j]), rl;
+            const uint8_t *rd = zd_rr_rdata(&c->n3[j], &rl);
+            if (ol == 33 + c->apex_len && ow[0] == 32 && b32hex_hash(ow + 1, 32, ah) && memcmp(ah, ex[q].hash, 20) == 0 && rl > 1) { optout = (rd[1] & 1) != 0; break; }
+        }
+        break;
+    }
+    c->st->optout = optout;
+    if (optout) {
+        free(ex);
+        ex = NULL;
+        nex = 0;
+        if (!nsec3_chain_set(c, true, salt, sl, iter, &ex, &nex, em, sizeof(em))) { vfail(c, "NSEC3: %s", em); return; }
+    }
     size_t i = 0, j = 0;
     while (i < nex || j < c->nn3) {
         uint8_t ah[20];
@@ -378,7 +409,7 @@ static void check_nsec3_chain(vctx_t *c, uint16_t *types, uint8_t *tmp) {
             size_t ol = zd_rr_owner_len(&c->n3[j]);
             owner_ok = ol == 33 + c->apex_len && ow[0] == 32 && zone_canon_name_wire_cmp(ow + 33, ol - 33, c->apex, c->apex_len) == 0 && b32hex_hash(ow + 1, 32, ah);
             if (!owner_ok) {
-                vfail(c, "%s NSEC3: the owner is not a hash label of the zone", owner_text(&c->n3[j]));
+                if (c->strict) vfail(c, "%s NSEC3: the owner is not a hash label of the zone", owner_text(&c->n3[j]));       /* BIND does not look at it */
                 j++;
                 continue;
             }
@@ -398,10 +429,18 @@ static void check_nsec3_chain(vctx_t *c, uint16_t *types, uint8_t *tmp) {
         }
         size_t e = j + 1;
         while (e < c->nn3 && zone_canon_name_wire_cmp(c->n3[e].wire, zd_rr_owner_len(&c->n3[e]), c->n3[j].wire, zd_rr_owner_len(&c->n3[j])) == 0) e++;
-        if (e - j > 1) vfail(c, "%s: more than one NSEC3 record", owner_text(&c->n3[j]));
+        /* BIND: of the NSEC3 RRs of a name those with the parameters of the NSEC3PARAM count, and two of them are an error ("Multiple NSEC3 records with the same parameter set"); the others
+         * are not looked at.  KariDNS (strict): one NSEC3 RR per name. */
+        size_t pick = j, same = 0;
+        for (size_t q = j; q < e; q++) {
+            size_t ql;
+            const uint8_t *qd = zd_rr_rdata(&c->n3[q], &ql);
+            if (ql >= 5 + 1 && (size_t)qd[4] + 6 <= ql && qd[0] == 1 && rd16(qd + 2) == iter && qd[4] == sl && memcmp(qd + 5, salt, sl) == 0) { if (same++ == 0) pick = q; }
+        }
+        if (c->strict ? e - j > 1 : same > 1) vfail(c, "%s: %s", owner_text(&c->n3[j]), c->strict ? "more than one NSEC3 record" : "Multiple NSEC3 records with the same parameter set");
         size_t rl;
-        const uint8_t *rd = zd_rr_rdata(&c->n3[j], &rl);
-        const char *own = owner_text(&c->n3[j]);
+        const uint8_t *rd = zd_rr_rdata(&c->n3[pick], &rl);
+        const char *own = owner_text(&c->n3[pick]);
         bool bad = false;
         if (rl < 6 || (size_t)rd[4] + 6 > rl) { vfail(c, "%s NSEC3: the RDATA is malformed", own); bad = true; }
         else {
@@ -410,7 +449,7 @@ static void check_nsec3_chain(vctx_t *c, uint16_t *types, uint8_t *tmp) {
             else {
                 if (rd[0] != 1 || rd16(rd + 2) != iter || ss != sl || memcmp(rd + 5, salt, sl) != 0)
                     vfail(c, "%s NSEC3: the parameters are not those of the NSEC3PARAM", own);
-                if ((rd[1] & 0xFE) != 0 || (rd[1] & 1) != (optout ? 1 : 0)) vfail(c, "%s NSEC3: the Opt-Out flag differs from the first record of the chain", own);
+                if (c->strict && ((rd[1] & 0xFE) != 0 || (rd[1] & 1) != (optout ? 1 : 0))) vfail(c, "%s NSEC3: the flags are not those of the NSEC3 of the apex (RFC 5155 section 3.1.2)", own);
                 const uint8_t *next = rd + 6 + ss;
                 if (memcmp(next, ex[(i + 1) % nex].hash, 20) != 0) vfail(c, "%s NSEC3: the next hashed owner is not the next of the chain", own);
                 size_t nt = ex[i].name_idx >= 0 ? expected_types(c, &c->z.names[ex[i].name_idx], true, types) : 0;
@@ -433,6 +472,7 @@ static void check_nsec3_chain(vctx_t *c, uint16_t *types, uint8_t *tmp) {
 /* ------------------------------------------------------------------------------------------------------------- */
 
 static void check_zonemd(vctx_t *c) {
+    bool chk = c->zonemd || c->strict;          /* BIND's dnssec-verify does not look at a ZONEMD */
     zone_canon_rr_t *set = NULL;
     size_t n = 0;
     bool any = false;
@@ -445,9 +485,10 @@ static void check_zonemd(vctx_t *c) {
             if (zd_rr_type(&c->data[k]) != 63) continue;
             size_t rl;
             const uint8_t *rd = zd_rr_rdata(&c->data[k], &rl);
-            if (rl < 6 + 12) { vfail(c, "ZONEMD: the RDATA is malformed"); continue; }
+            if (rl < 6 + 12) { if (chk) vfail(c, "ZONEMD: the RDATA is malformed"); continue; }
             any = true;
             c->st->zonemd = true;
+            if (!chk) continue;
             if (rd[4] <= 2 && rd[5] <= 2) {
                 if (seen[rd[4]][rd[5]]) vfail(c, "ZONEMD: more than one ZONEMD record with scheme %u and hash algorithm %u (RFC 8976 section 4: each MUST be a unique combination)", rd[4], rd[5]);
                 seen[rd[4]][rd[5]] = true;
@@ -483,9 +524,10 @@ static bool take_keys(vctx_t *c) {
             size_t rl;
             const uint8_t *rd = zd_rr_rdata(&c->data[k], &rl);
             char em[160];
-            if (rl < 5 || rd[2] != 3) { vfail(c, "DNSKEY: the RDATA is malformed or the protocol is not 3"); continue; }
+            /* a key that cannot be read signs nothing; BIND counts it (apex_checks) and goes on, KariDNS (strict) reports it */
+            if (rl < 5 || rd[2] != 3) { if (c->strict) vfail(c, "DNSKEY: the RDATA is malformed or the protocol is not 3"); continue; }
             EVP_PKEY *pub = dns_dnssec_pubkey_from_dnskey(rd, rl, em, sizeof(em));
-            if (!pub) { vfail(c, "DNSKEY (algorithm %u): %s", rd[3], em); continue; }
+            if (!pub) { if (c->strict) vfail(c, "DNSKEY (algorithm %u): %s", rd[3], em); continue; }
             vkey_t *nk = realloc(c->keys, (c->nkeys + 1) * sizeof(*nk));
             if (!nk) { EVP_PKEY_free(pub); return false; }
             c->keys = nk;
@@ -671,6 +713,61 @@ static bool apex_checks(vctx_t *c) {
     return true;
 }
 
+/* The RRs of an RRset have one TTL.  BIND's zone loader gives them the TTL of the first RR of the file ("TTL set to prior TTL"), so a signed zone whose RRs differ is one RRset with
+ * that TTL for dnssec-verify.  KariDNS (strict): different TTLs in a zone text are an error (RFC 2181 section 5.2). */
+static inline void wr32_at(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static void same_ttls(vctx_t *c, zone_canon_rr_t *a, size_t n) {
+    for (size_t i = 0; i < n;) {
+        size_t ol = zd_rr_owner_len(&a[i]);
+        uint16_t t = zd_rr_type(&a[i]);
+        size_t e = i + 1;
+        while (e < n && zd_rr_owner_len(&a[e]) == ol && memcmp(a[e].wire, a[i].wire, ol) == 0 && zd_rr_type(&a[e]) == t) e++;
+        size_t first = i;
+        for (size_t k = i + 1; k < e; k++)
+            if (a[k].rec && a[first].rec && a[k].rec < a[first].rec) first = k;           /* the arena is in the order of the file */
+        uint32_t ttl = zd_rr_ttl(&a[first]);
+        for (size_t k = i; k < e; k++) {
+            if (zd_rr_ttl(&a[k]) == ttl) continue;
+            if (c->strict) { vfail(c, "%s %s: the RRs of the RRset have different TTLs (RFC 2181 section 5.2)", owner_text(&a[i]), dns_type_to_string(t)); break; }
+            wr32_at(a[k].wire + ol + 4, ttl);
+        }
+        i = e;
+    }
+}
+
+/* BIND counts a name that has only an RRSIG as a name of the zone (it needs an NSEC / NSEC3 and gets the bitmap "RRSIG NSEC"): the first RRSIG of such a name goes to the data as a
+ * record of the name.  KariDNS (strict) says the signature has no RRset. */
+static bool orphan_names(vctx_t *c) {
+    size_t d = 0, q = 0;
+    size_t extra = 0;
+    for (size_t i = 0; i < c->nsigs; i++) {
+        size_t ol = zd_rr_owner_len(&c->sigs[i]);
+        if (i > 0 && ol == zd_rr_owner_len(&c->sigs[i - 1]) && memcmp(c->sigs[i].wire, c->sigs[i - 1].wire, ol) == 0) continue;
+        while (d < c->ndata && zone_canon_name_wire_cmp(c->data[d].wire, zd_rr_owner_len(&c->data[d]), c->sigs[i].wire, ol) < 0) d++;
+        if (d < c->ndata && zone_canon_name_wire_cmp(c->data[d].wire, zd_rr_owner_len(&c->data[d]), c->sigs[i].wire, ol) == 0) continue;
+        while (q < c->nn3 && zone_canon_name_wire_cmp(c->n3[q].wire, zd_rr_owner_len(&c->n3[q]), c->sigs[i].wire, ol) < 0) q++;
+        if (q < c->nn3 && zone_canon_name_wire_cmp(c->n3[q].wire, zd_rr_owner_len(&c->n3[q]), c->sigs[i].wire, ol) == 0) continue;      /* the RRSIG of an NSEC3 RRset */
+        if (c->ndata + extra >= c->datacap) break;
+        uint8_t *w = malloc(c->sigs[i].len);
+        if (!w) return false;
+        memcpy(w, c->sigs[i].wire, c->sigs[i].len);
+        c->data[c->ndata + extra] = c->sigs[i];
+        c->data[c->ndata + extra].wire = w;
+        extra++;
+    }
+    if (extra) {
+        c->ndata += extra;
+        zd_sort_rrs(c->data, c->ndata);
+    }
+    return true;
+}
+
 int zv_verify_zone(const zone_arena_t *arena, const char *domain, const zv_params_t *p, zv_report_t report, void *ud, zv_stats_t *st, char *err, size_t errlen) {
     vctx_t *c = calloc(1, sizeof(*c));
     if (!c) { snprintf(err, errlen, "out of memory"); return -1; }
@@ -680,6 +777,8 @@ int zv_verify_zone(const zone_arena_t *arena, const char *domain, const zv_param
     c->now = p->now;
     c->ignore_kskflag = p->ignore_kskflag;
     c->keyset_kskonly = p->keyset_kskonly;
+    c->strict = p->strict;
+    c->zonemd = p->zonemd;
     c->info = p->info;
     c->info_ud = p->info_ud;
     c->report = report;
@@ -692,6 +791,7 @@ int zv_verify_zone(const zone_arena_t *arena, const char *domain, const zv_param
     if (al < 0) { snprintf(err, errlen, "the zone name is not a domain name"); goto out; }
     c->apex_len = (size_t)al;
     size_t cap = arena->count ? arena->count : 1;
+    c->datacap = cap;
     c->data = calloc(cap, sizeof(*c->data));
     c->sigs = calloc(cap, sizeof(*c->sigs));
     c->nsec = calloc(cap, sizeof(*c->nsec));
@@ -713,6 +813,10 @@ int zv_verify_zone(const zone_arena_t *arena, const char *domain, const zv_param
     zd_sort_rrs(c->sigs, c->nsigs);
     zd_sort_rrs(c->nsec, c->nnsec);
     zd_sort_rrs(c->n3, c->nn3);
+    same_ttls(c, c->data, c->ndata);
+    same_ttls(c, c->nsec, c->nnsec);
+    same_ttls(c, c->n3, c->nn3);
+    if (!orphan_names(c)) { snprintf(err, errlen, "out of memory"); goto out; }
     if (!zd_zone_build(&c->z, c->data, c->ndata, c->apex, c->apex_len, err, errlen)) goto out;
     size_t bad = 0;
     c->nsidx = zd_sig_index(c->sigs, c->nsigs, c->sidx, &bad);
@@ -746,8 +850,9 @@ int zv_verify_zone(const zone_arena_t *arena, const char *domain, const zv_param
             uint16_t t = zd_rr_type(&c->data[k]);
             size_t e = k + 1;
             while (e < end && zd_rr_type(&c->data[e]) == t) e++;
+            if (t == 46) { k = e; continue; }                  /* the RRSIG of a name that has nothing else (orphan_names()) */
             bool required = nm->kind == ZD_AUTH || (nm->kind == ZD_DELEG && t == 43);
-            check_rrset(c, &c->data[k], e - k, t, nm->labels, required, nm->apex && (t == 48 || t == 59 || t == 60));
+            check_rrset(c, &c->data[k], e - k, t, nm->labels, required, nm->apex && (t == 48 || t == 59 || t == 60), nm->kind == ZD_DELEG && t == 2);
             k = e;
         }
     }
@@ -757,11 +862,11 @@ int zv_verify_zone(const zone_arena_t *arena, const char *domain, const zv_param
         for (size_t k = 0; k < na;) {
             size_t e = k + 1, ol = zd_rr_owner_len(&arr[k]);
             while (e < na && zd_rr_owner_len(&arr[e]) == ol && memcmp(arr[e].wire, arr[k].wire, ol) == 0) e++;
-            check_rrset(c, &arr[k], e - k, pass ? 50 : 47, zd_rrsig_labels(arr[k].wire, ol), true, false);
+            check_rrset(c, &arr[k], e - k, pass ? 50 : 47, zd_rrsig_labels(arr[k].wire, ol), true, false, false);
             k = e;
         }
     }
-    for (size_t i = 0; i < c->nsidx; i++)
+    for (size_t i = 0; i < c->nsidx && c->strict; i++)          /* BIND does not look for the RRset of a signature */
         if (!c->sidx[i].used) {
             vfail(c, "%s RRSIG %s: there is no such RRset", owner_text(c->sidx[i].rr), dns_type_to_string(c->sidx[i].covered));
         }

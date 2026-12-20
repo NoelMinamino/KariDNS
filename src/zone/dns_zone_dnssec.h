@@ -144,6 +144,10 @@ size_t zd_signed_data_size(const zone_canon_rr_t *set, size_t n, size_t signer_l
 /* the data an RRSIG signs; set is sorted, duplicates are left out.  Returns the length (== zd_signed_data_size()).  The header is built from
  * h (its sig is not used). */
 size_t zd_signed_data(uint8_t *buf, const zd_rrsig_t *h, const zone_canon_rr_t *set, size_t n);
+/* The same for an RRSIG whose Labels is less than the labels of the owner: the RRset was a wildcard's (RFC 4034 section 3.1.3), the owner in the signed data is "*." and the rightmost h->labels labels
+ * (section 3.1.8.3).  BIND dnssec-verify accepts such a signature in a zone file. */
+size_t zd_signed_data_wild_size(const zone_canon_rr_t *set, size_t n, size_t signer_len, uint8_t labels);
+size_t zd_signed_data_wild(uint8_t *buf, const zd_rrsig_t *h, const zone_canon_rr_t *set, size_t n);
 
 /* serial number arithmetic of RFC 1982 / RFC 4034 section 3.1.5 */
 bool zd_serial_gt(uint32_t a, uint32_t b);

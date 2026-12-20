@@ -405,6 +405,41 @@ size_t zd_signed_data(uint8_t *buf, const zd_rrsig_t *h, const zone_canon_rr_t *
     return w;
 }
 
+/* The owner an RRSIG with fewer Labels than its owner has was made over: "*." and the rightmost `labels` labels of the owner (RFC 4034 section 3.1.3: the RRset was
+ * a wildcard's and the owner is its expansion; section 3.1.8.3 builds the signed data from the wildcard).  *wl is the length of that name, w gets it (>= 2 + olen octets). */
+static size_t wild_owner(const uint8_t *owner, size_t olen, uint8_t labels, uint8_t *w) {
+    uint16_t offs[ZD_MAX_LABELS + 1];
+    size_t n = label_offsets(owner, olen, offs);
+    if (labels >= n) { memcpy(w, owner, olen); return olen; }
+    size_t from = offs[n - labels];
+    w[0] = 1;
+    w[1] = '*';
+    memcpy(w + 2, owner + from, olen - from);
+    return 2 + olen - from;
+}
+
+size_t zd_signed_data_wild_size(const zone_canon_rr_t *set, size_t n, size_t signer_len, uint8_t labels) {
+    uint8_t w[258];
+    size_t ol = zd_rr_owner_len(&set[0]), wl = wild_owner(set[0].wire, ol, labels, w), t = 18 + signer_len;
+    for (size_t i = 0; i < n; i++)
+        if (!dup_of_prev(set, i)) t += set[i].len - ol + wl;
+    return t;
+}
+
+size_t zd_signed_data_wild(uint8_t *buf, const zd_rrsig_t *h, const zone_canon_rr_t *set, size_t n) {
+    uint8_t w[258];
+    size_t ol = zd_rr_owner_len(&set[0]), wl = wild_owner(set[0].wire, ol, h->labels, w);
+    size_t o = zd_rrsig_header(h, buf);
+    for (size_t i = 0; i < n; i++) {
+        if (dup_of_prev(set, i)) continue;
+        memcpy(buf + o, w, wl);
+        memcpy(buf + o + wl, set[i].wire + ol, set[i].len - ol);
+        wr32(buf + o + wl + 4, h->orig_ttl);
+        o += set[i].len - ol + wl;
+    }
+    return o;
+}
+
 /* ------------------------------------------------------------------------------------------------------------- */
 /* text                                                                                                            */
 /* ------------------------------------------------------------------------------------------------------------- */

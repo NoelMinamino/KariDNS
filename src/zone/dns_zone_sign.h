@@ -112,7 +112,7 @@ typedef struct {
     uint8_t salt[255];
     uint8_t salt_len;
     uint16_t iterations;
-    int zonemd;                /* 0: none (a ZONEMD of the input is dropped), 1: SHA-384, 2: SHA-512 */
+    int zonemd;                /* 0: none (a ZONEMD of the input is signed as it is, as BIND does), 1: SHA-384, 2: SHA-512 (the ZONEMD of the input is dropped and made again) */
     unsigned sign_flags;       /* DNSSEC_SIGN_DETERMINISTIC for known-answer tests */
     unsigned threads;          /* 0 or 1: one thread */
     bool no_reuse;             /* sign everything again */

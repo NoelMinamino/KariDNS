@@ -68,6 +68,12 @@ run_case() {
           grep -v '^;' $ksk.key | sed 's/ IN DNSKEY/ IN CDNSKEY/' >> cds.zone
           zsrc=cds.zone
       fi
+      if [ "$variant" = zonemd ]; then     # a ZONEMD of the input: BIND keeps it, signs it as it is and puts it in the bitmap of the apex NSEC; so do we (--zonemd would make a new one)
+          cp "$zsrc" zonemd.zone
+          printf '@ 3600 IN ZONEMD 2024010101 1 1 %s
+' $(perl -e 'print "AB" x 48') >> zonemd.zone
+          zsrc=zonemd.zone
+      fi
       cp "$zsrc" bind.in
       dkttl=3600; [ "$variant" = soattl ] && dkttl=100        # (the TTL our tool gives the DNSKEY RRset when the input has none: the SOA TTL)
       for k in $keys; do sed "s/ IN DNSKEY/ $dkttl IN DNSKEY/" $k.key | grep -v '^;' >> bind.in; done
@@ -90,7 +96,8 @@ run_case() {
         vz=""; [ $mode = csk ] && vz="-z"
         if dnssec-verify $vz -o $ZONE "$d/ours.out" >"$d/v.log" 2>&1; then pass "$name: dnssec-verify accepts our zone"; else fail "$name: dnssec-verify rejects our zone"; head -5 "$d/v.log"; fi
     fi
-    if command -v ldns-verify-zone >/dev/null 2>&1; then
+    # ldns-verify-zone checks the digest of a ZONEMD, and the digest the test puts in the input is no digest of the zone
+    if command -v ldns-verify-zone >/dev/null 2>&1 && [ "$variant" != zonemd ]; then
         if ldns-verify-zone "$d/ours.out" >"$d/l.log" 2>&1; then pass "$name: ldns-verify-zone accepts our zone"; else fail "$name: ldns-verify-zone rejects our zone"; head -5 "$d/l.log"; fi
     fi
     if "$SZ" verify $(if [ $mode = csk ]; then echo -z; fi) --now $NOW -o $ZONE "$d/bind.out" >"$d/kv.log" 2>&1; then pass "$name: our verifier accepts the BIND zone"; else fail "$name: our verifier rejects the BIND zone"; head -5 "$d/kv.log"; fi
@@ -100,6 +107,8 @@ for alg in ECDSAP256SHA256 ED25519 RSASHA256; do
     for chain in nsec nsec3 nsec3salt optout; do run_case $alg split $chain; done
 done
 run_case ECDSAP256SHA256 split nsec cds
+run_case ECDSAP256SHA256 split nsec zonemd
+run_case ED25519 csk nsec3 zonemd
 run_case ED25519 split nsec3 cds
 run_case ECDSAP256SHA256 split optout cds
 run_case ECDSAP256SHA256 split nsec soattl

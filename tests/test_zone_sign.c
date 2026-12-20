@@ -179,7 +179,7 @@ static int do_sign(const char *text, const char *zone, const zs_params_t *p, sin
 }
 
 static int do_verify(const char *text, const char *zone, uint32_t now, zv_stats_t *vs, tbuf_t *msgs);
-static bool g_vz = true, g_vx;                  /* the verifier modes of do_verify: -z (the SEP flag is ignored: most of the tests sign with one key), -x */
+static bool g_vz = true, g_vx, g_strict = true;   /* the verifier modes of do_verify: -z (the SEP flag is ignored: most of the tests sign with one key), -x, --strict (the tests of the checks that the RFCs ask for; BIND's default is tested apart) */
 static void v_report(void *ud, const char *m) {
     tbuf_t *b = ud;
     if (b) { tb_add(b, m, strlen(m)); tb_add(b, "\n", 1); }
@@ -187,7 +187,7 @@ static void v_report(void *ud, const char *m) {
 static int do_verify(const char *text, const char *zone, uint32_t now, zv_stats_t *vs, tbuf_t *msgs) {
     zone_arena_t a;
     CHECK(load_arena(text, zone, &a));
-    zv_params_t vp = { .now = now, .ignore_kskflag = g_vz, .keyset_kskonly = g_vx };
+    zv_params_t vp = { .now = now, .ignore_kskflag = g_vz, .keyset_kskonly = g_vx, .strict = g_strict, .zonemd = g_strict };
     char err[256];
     int rc = zv_verify_zone(&a, zone, &vp, msgs ? v_report : NULL, msgs, vs, err, sizeof(err));
     zone_arena_destroy(&a);
@@ -1054,11 +1054,21 @@ static void test_shapes(void) {
     CHECK(!has_line(o, "ns.x.example.com.", " RRSIG") && !has_line(o, "x.example.com. 600 IN RRSIG NS", NULL));
     CHECK(st.duplicates == 2 && count(o, "dup.example.com. 600 A 192.0.2.5\n") + count(o, "DUP.example.com. 600 A 192.0.2.5\n") == 1);        /* three equal RRs: written once */
     CHECK(has(o, "TYPE65280 \\# 4 01020304") && has_line(o, "unk.example.com. 600 IN RRSIG TYPE65280", NULL));
-    CHECK(count(o, " IN NSEC3PARAM ") == 0 && count(o, "ZONEMD") == 0&& count(o, " IN DNSKEY ") == 1);            /* the input's chain parameter and ZONEMD are replaced */
-    CHECK(sc.warns >= 3);
+    CHECK(count(o, " IN NSEC3PARAM ") == 0 && count(o, " IN DNSKEY ") == 1);                                          /* the input's chain parameter is replaced */
+    /* the ZONEMD of the input is an RRset like another one (BIND signs it as it is, and its type is in the bitmap of the apex NSEC): without --zonemd it is neither dropped nor made again */
+    CHECK(count(o, " 600 ZONEMD 1 1 1 AABBCCDDEEFF00112233445566778899") == 1);
+    CHECK(has_line(o, "IN RRSIG ZONEMD", NULL) && has_line(o, "example.com. 300 IN NSEC ", " ZONEMD"));
+    CHECK(sc.warns >= 2);
     CHECK(has(o, "nsec3param-in.example.com. 600 TXT \"kept as data\"\n"));
     zv_stats_t vs;
-    CHECK(do_verify(o, "example.com.", T0, &vs, NULL) == 0);
+    g_strict = false;                                       /* BIND's dnssec-verify does not look at a ZONEMD: the digest of the input is not the zone's */
+    CHECK(do_verify(o, "example.com.", T0, &vs, NULL) == 0 && vs.zonemd);
+    g_strict = true;
+    {
+        tbuf_t m = { 0 };
+        CHECK(do_verify(o, "example.com.", T0, &vs, &m) == 1 && has(m.p, "ZONEMD: the digest is not the digest of the zone"));
+        free(m.p);
+    }
     free(sc.out.p);
 
     /* the same zone, ZONEMD on: SHA-384 and SHA-512; the ZONEMD RRset is signed; the verifier checks the digest */
@@ -2195,6 +2205,93 @@ static void test_verify_modes(void) {
     reset_keys();
 }
 
+/* The default of the verifier is BIND 9.20's (tests/run_signzone_verify_bind_test.sh measures it against dnssec-verify on mutants with good signatures); the checks that the RFCs ask for
+ * and BIND does not make are `strict`.  Here: what text edits that leave the signatures alone show, and the signed data of a wildcard's expansion. */
+static void test_verify_bind_default(void) {
+    printf("[TEST] verifier default = BIND's: TTLs of an RRset, signatures over RRsets that are not signed, wildcard expansion; --strict refuses them...\n");
+    reset_keys();
+    size_t k = add_gen(15, 257, true, true);
+    zs_params_t p;
+    base_params(&p, k, 1);
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    zv_stats_t vs;
+    char err[256] = "";
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    const char *o = sc.out.p;
+    CHECK(has(o, "www.example.com. 100 A 192.0.2.11\n"));
+    char *sig_a = find_line(o, "www.example.com. 100 IN RRSIG A ", NULL);
+    CHECK(sig_a);
+    for (int strict = 0; strict < 2; strict++) {
+        g_strict = strict != 0;
+        tbuf_t m = { 0 };
+        CHECK(do_verify(o, "example.com.", T0, &vs, &m) == 0 && !has(m.p, "Warning"));
+        free(m.p);
+        /* the second RR of an RRset has another TTL: BIND's loader gives it the TTL of the first (the Original TTL of the signature is that one) */
+        char *t = replace_once(o, "www.example.com. 100 A 192.0.2.11\n", "www.example.com. 999 A 192.0.2.11\n");
+        m = (tbuf_t){ 0 };
+        CHECK(do_verify(t, "example.com.", T0, &vs, &m) == (strict ? 1 : 0) && has(m.p, "the RRs of the RRset have different TTLs") == (strict != 0));
+        free(m.p);
+        free(t);
+        /* an RRSIG over the NS RRset of a delegation (a warning in BIND), over glue, over a type that is not there, over an RRSIG: BIND does not look at them */
+        static const struct { const char *owner, *type, *strict_msg; bool warn; } extra[] = {
+            { "sub.example.com.", "NS", "an RRSIG over an RRset that is not signed", true }, { "ns.sub.example.com.", "A", "an RRSIG over an RRset that is not signed", false },
+            { "www.example.com.", "HINFO", "there is no such RRset", false }, { "www.example.com.", "RRSIG", "there is no such RRset", false } };
+        for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); i++) {
+            char *l1 = replace_once(sig_a, "www.example.com.", extra[i].owner);
+            char tpat[40];
+            snprintf(tpat, sizeof(tpat), "IN RRSIG %s ", extra[i].type);
+            char *l2 = replace_once(l1, "IN RRSIG A ", tpat);
+            size_t tl = strlen(o) + strlen(l2) + 4;
+            char *both = malloc(tl);
+            CHECK(both);
+            snprintf(both, tl, "%s%s\n", o, l2);
+            m = (tbuf_t){ 0 };
+            int rc = do_verify(both, "example.com.", T0, &vs, &m);
+            CHECK(rc == (strict ? 1 : 0));
+            CHECK(has(m.p, "Warning: Found unexpected signatures for sub.example.com/NS") == (!strict && extra[i].warn));
+            CHECK(has(m.p, extra[i].strict_msg) == (strict != 0));
+            free(m.p);
+            free(both);
+            free(l2);
+            free(l1);
+        }
+    }
+    g_strict = true;
+    free(sig_a);
+    free(sc.out.p);
+
+    /* the signed data of an RRset that is a wildcard's expansion has the wildcard as the owner (RFC 4034 section 3.1.8.3): a.w.example.com. with Labels 3 signs as *.w.example.com. */
+    zone_arena_t aw, ex;
+    CHECK(load_arena("w.example.com. 600 IN TXT \"x\"\n", "example.com.", &aw));
+    CHECK(load_arena("a.w.example.com. 600 IN A 192.0.2.99\n*.w.example.com. 600 IN A 192.0.2.99\n", "example.com.", &ex));
+    zone_canon_rr_t wild, expd, unrel;
+    CHECK(zone_canon_rr(&ex.records[0], &expd) && zone_canon_rr(&ex.records[1], &wild) && zone_canon_rr(&aw.records[0], &unrel));
+    uint8_t apex[13] = { 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0 };
+    zd_rrsig_t h;
+    memset(&h, 0, sizeof(h));
+    h.covered = 1;
+    h.alg = 15;
+    h.labels = 3;
+    h.orig_ttl = 600;
+    h.signer = apex;
+    h.signer_len = sizeof(apex);
+    uint8_t b1[512], b2[512], b3[512];
+    size_t l1 = zd_signed_data(b1, &h, &wild, 1);
+    size_t l2 = zd_signed_data_wild(b2, &h, &expd, 1);
+    CHECK(l1 == l2 && memcmp(b1, b2, l1) == 0 && zd_signed_data_wild_size(&expd, 1, sizeof(apex), 3) == l1);
+    h.labels = 4;                                                                       /* Labels of the owner: the owner is the owner */
+    size_t l3 = zd_signed_data(b3, &h, &expd, 1);
+    size_t l4 = zd_signed_data_wild(b2, &h, &expd, 1);
+    CHECK(l3 == l4 && memcmp(b3, b2, l3) == 0 && zd_signed_data_wild_size(&expd, 1, sizeof(apex), 4) == l3);
+    free(wild.wire);
+    free(expd.wire);
+    free(unrel.wire);
+    zone_arena_destroy(&aw);
+    zone_arena_destroy(&ex);
+    reset_keys();
+}
+
 /* The DNSKEY RRset of the input is the zone's (BIND 9.20 dnssec-signzone: it is kept as it is, with its TTL; the keys named are not added to it; the keys of a zone with no keys named
  * are the ones the key directory has; a zone without a DNSKEY RRset is refused; -T only for a zone that has none (smart signing)) */
 static bool kl_find(void *ud, uint8_t alg, uint16_t tag, const uint8_t *dnskey, size_t dnskey_len, zs_key_t *out) {
@@ -3066,6 +3163,7 @@ int main(void) {
     test_cds_split();
     test_roles();
     test_verify_modes();
+    test_verify_bind_default();
     test_dnskey_input();
     test_smart();
     test_masterfmt();
