@@ -84,7 +84,11 @@ typedef struct {
     uint32_t jitter;           /* each new signature expires up to jitter seconds before expiration (BIND -j) */
     uint32_t refresh;          /* a kept signature must be valid for more than this many seconds (BIND -i) */
     zs_serial_mode_t serial_mode;
+    /* The chain, as BIND 9.20 dnssec-signzone -3, -H, -A, -u: nsec3 is "-3 salt" (the salt is set too); iterations and optout count only when iter_set / optout_set (-H, -A: -A twice is
+     * optout false and set); what is not set is what the zone's NSEC3PARAM says (and an NSEC chain stays an NSEC chain).  A chain the input has is kept: another kind or other parameters
+     * need update_chain (-u); with -u and none of -3, -H, -A the zone is signed with NSEC. */
     bool nsec3, optout;
+    bool iter_set, optout_set, update_chain;
     uint8_t salt[255];
     uint8_t salt_len;
     uint16_t iterations;
@@ -113,6 +117,7 @@ typedef struct {
     size_t nsec_records;         /* NSEC or NSEC3 records */
     uint32_t serial_old, serial_new;
     uint32_t earliest_expiration;     /* of the signatures of the output, 0 when there are none */
+    bool nsec3, optout;               /* the chain the zone got (what was asked for, and what the zone had) */
 } zs_stats_t;
 
 /* Signs the zone `domain` held by arena (the data outside the zone is dropped by the caller: zone_arena_drop_out_of_zone()).  0, or -1

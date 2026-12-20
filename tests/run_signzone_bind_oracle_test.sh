@@ -166,7 +166,7 @@ esac
             if ! cmp -s bind.$name.m ours.$name.m; then echo "  FAIL: roles $name ($flags): the signing keys differ from BIND"; diff bind.$name.m ours.$name.m | head -8; frole=$((frole + 1)); fi
         else
             want=$(grep -h -o "No non-KSK DNSKEY found; supply a ZSK or use '-z'\.\|SOA is not signed\|No self-signed KSK DNSKEY found\|No self-signed DNSKEY found\|Missing [a-zA-Z-]* for algorithm" bind.$name.log | head -1)
-            if [ -n "$want" ] && ! grep -q "$want" ours.$name.log; then echo "  FAIL: roles $name ($flags): BIND says \"$want\", ours does not"; head -3 ours.$name.log; frole=$((frole + 1)); fi
+            if [ -n "$want" ] && ! grep -q -F "$want" ours.$name.log; then echo "  FAIL: roles $name ($flags): BIND says \"$want\", ours does not"; head -3 ours.$name.log; frole=$((frole + 1)); fi
         fi
     }
     role r1 "" "$k1 $z1"
@@ -299,6 +299,56 @@ case $rc in
        if [ "$fr" -eq 0 ]; then pass "retain: the signatures of the input are kept, dropped or made again as BIND does ($nr cases: -R, -Q, -i, future, key files of the key directory)"; else fail "retain: $fr of $nr cases differ from BIND"; fi ;;
     3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen cannot make the Ed25519 keys (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen cannot make the Ed25519 keys" ;;
     *) fail "retain (step $rc)" ;;
+esac
+
+# ---- the chain of the input (BIND 9.20: an NSEC / NSEC3 chain is kept unless -u; -3 -H -A against the chain that is there; -A -A) ----
+(
+    d="$TMP/chain"; mkdir "$d"; cd "$d" || exit 1
+    k=$(dnssec-keygen -q -a ECDSAP256SHA256 -f KSK -K . $ZONE 2>/dev/null) || exit 3
+    z=$(dnssec-keygen -q -a ECDSAP256SHA256 -K . $ZONE 2>/dev/null) || exit 3
+    cp "$ZONE_SRC" in0; for kk in $k $z; do sed "s/ IN DNSKEY/ 3600 IN DNSKEY/" $kk.key | grep -v '^;' >> in0; done
+    bs() { out=$1; shift; dnssec-signzone -q -O full -N keep -j 0 -n 1 -o $ZONE -f $out -s $INC -e $EXP "$@" >$out.log 2>&1 || { echo "BIND did not sign $out: $(head -2 $out.log)"; exit 4; }; }
+    bs s_nsec in0 $k $z
+    bs s_n3 -3 AABB -H 2 in0 $k $z
+    bs s_oo -3 AABB -H 2 -A in0 $k $z
+    nc=0; fc=0
+    # chaincase NAME INPUT FLAGS...: BIND and we sign INPUT again with the same letters; the status, the message or the zone must be equal
+    chaincase() {
+        name=$1; infile=$2; shift 2
+        dnssec-signzone -q -O full -N keep -j 0 -n 1 -o $ZONE -f b.$name -s $INC -e $EXP "$@" $infile $k $z >b.$name.log 2>&1; brc=$?
+        "$SZ" sign --quiet "$@" --key $k.private --key $z.private --inception $INC --expiration $EXP --now $NOW --serial keep $ZONE $infile o.$name 2>o.$name.log; orc=$?
+        nc=$((nc + 1))
+        if [ $brc -ne $orc ]; then echo "  FAIL: chain $name ($*): BIND exit $brc, ours $orc"; head -3 b.$name.log o.$name.log; fc=$((fc + 1)); return; fi
+        if [ $brc -ne 0 ]; then
+            want=$(grep -h -o -E "Zone contains NSEC3? (records|chains)\.  Use -u to update to NSEC3?\.|An NSEC3 chain exists with[^.]*\. Use -u [^.]*\." b.$name.log | head -1)
+            if [ -z "$want" ] || ! grep -q -F "$want" o.$name.log; then echo "  FAIL: chain $name ($*): BIND says \"$want\""; head -3 b.$name.log o.$name.log; fc=$((fc + 1)); fi
+        else
+            out=$(perl "$HERE/signzone_compare.pl" b.$name o.$name 2>&1) || { echo "  FAIL: chain $name ($*): differs from BIND"; echo "$out" | head -5; fc=$((fc + 1)); }
+        fi
+    }
+    chaincase c1 s_nsec
+    chaincase c2 s_nsec -3 AABB -H 2
+    chaincase c3 s_nsec -u -3 -
+    chaincase c4 s_n3
+    chaincase c5 s_n3 -3 CCDD
+    chaincase c6 s_n3 -3 AABB -H 3
+    chaincase c7 s_n3 -A
+    chaincase c8 s_n3 -u -A
+    chaincase c9 s_oo -A -A
+    chaincase c10 s_oo -u -A -A
+    chaincase c11 s_n3 -u
+    chaincase c12 s_n3 -u -H 5
+    chaincase c13 s_oo
+    chaincase c14 s_n3 -3 -
+    chaincase c15 s_oo -u -3 -
+    echo "$nc $fc" > chain.count
+    exit 0
+); rc=$?
+case $rc in
+    0) read nc fc < "$TMP/chain/chain.count"
+       if [ "$fc" -eq 0 ]; then pass "chain: an NSEC / NSEC3 chain is kept or refused as BIND does ($nc cases: -u, -3, -H, -A, -A -A)"; else fail "chain: $fc of $nc cases differ from BIND"; fi ;;
+    3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen cannot make the keys (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen cannot make the keys" ;;
+    *) fail "chain (step $rc)" ;;
 esac
 
 [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && [ $NCOMPARED -lt 20 ] && fail "only $NCOMPARED cases were compared with BIND (KARIDNS_REQUIRE_BIND_ORACLE is set)"

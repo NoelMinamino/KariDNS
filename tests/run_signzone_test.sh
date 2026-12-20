@@ -226,9 +226,10 @@ run s6 "$SZ" sign --nsec3 --salt AABBCCDD --iterations 5 --opt-out --key kd/$ksk
 expect "sign --nsec3 with salt, iterations, opt-out (warns)" 0 s6 'RFC 9276' 'signed:.*NSEC3 records, verified'
 grep -q ' IN NSEC3PARAM 1 0 5 AABBCCDD' out6.zone && grep -q ' NSEC3 1 1 5 AABBCCDD ' out6.zone && pass "the chain has the parameters and the opt-out flag" || fail "NSEC3 parameters"
 run v8 "$SZ" verify --json example.com out6.zone; expect "verify --json: NSEC3 with opt-out" 0 v8 '"nsec3":true,"opt_out":true'
-run s7 "$SZ" sign --nsec3 --iterations 51 --key kd/$ksk.private --key kd/$zsk.private --mode split example.com in.zone out7.zone; expect "sign: NSEC3 iterations above 50 are refused (BIND 9.20)" 1 s7 'the maximum is 50'
-run s8 "$SZ" sign --iterations 3 --key kd/$ksk.private example.com in.zone out8.zone; expect "sign: --iterations without --nsec3" 2 s8 'need --nsec3'
-run s9 "$SZ" sign --nsec3 --salt XYZ --key kd/$ksk.private example.com in.zone out9.zone; expect "sign: a salt that is not hex" 2 s9 '--salt is hex'
+run s7 "$SZ" sign --nsec3 --iterations 51 --key kd/$ksk.private --key kd/$zsk.private --mode split example.com in.zone out7.zone; expect "sign: NSEC3 iterations above 50 are refused (BIND 9.20)" 1 s7 'Maximum iterations allowed 50'
+run s8 "$SZ" sign -z --iterations 3 --opt-out --key kd/$ksk.private example.com in.zone out8.zone; expect "sign: -H and -A without -3 and without a chain in the zone are ignored (BIND)" 0 s8 'signed'
+grep -q ' IN NSEC3' out8.zone && fail "-H without -3: an NSEC3 chain" || pass "-H, -A without -3: the chain is NSEC"
+run s9 "$SZ" sign --nsec3 --salt XYZ --key kd/$ksk.private example.com in.zone out9.zone; expect "sign: a salt that is not hex" 2 s9 'the salt is hex'
 run s10 "$SZ" sign --nsec3 --salt - --iterations 0 --key kd/$ksk.private --key kd/$zsk.private --mode split example.com in.zone out10.zone; expect "sign: NSEC3 with the RFC 9276 parameters" 0 s10 'verified'
 grep -q ' IN NSEC3PARAM 1 0 0 -' out10.zone && pass "NSEC3PARAM 1 0 0 -" || fail "NSEC3PARAM"
 run s11 "$SZ" sign --zonemd sha384 --serial increment --key kd/$ksk.private --key kd/$zsk.private --mode split example.com in.zone out11.zone; expect "sign --zonemd sha384" 0 s11 'verified'
@@ -358,6 +359,15 @@ run rt5 "$SZ" sign -z -Q -K kd2 --key kd/$ksk.private --key kd/$zsk.private --no
 grep -q " $oldtag example.com\. " ort5.zone && fail "-Q: the signatures of an inactive key are kept" || pass "-Q: the signatures of a key whose Inactive time has passed are removed"
 run rt6 "$SZ" sign -z -K kd2 --key kd/$ksk.private --key kd/$zsk.private --now $NOW example.com ort1b.zone ort6.zone
 grep -q " $oldtag example.com\. " ort6.zone && pass "without -Q the signatures of the inactive key stay" || fail "inactive key, no -Q"
+
+# the chain of the input is kept, another kind needs -u (BIND)
+run ch1 "$SZ" sign --now $NOW --key kd/$ksk.private --key kd/$zsk.private example.com in.zone och1.zone; expect "chain: NSEC" 0 ch1 'NSEC records, verified'
+run ch2 "$SZ" sign -3 - --now $NOW --key kd/$ksk.private --key kd/$zsk.private example.com och1.zone och2.zone; expect "chain: NSEC zone, -3 without -u is refused" 1 ch2 'Zone contains NSEC records.  Use -u to update to NSEC3.'
+run ch3 "$SZ" sign -u -3 AABB -H 1 --now $NOW --key kd/$ksk.private --key kd/$zsk.private example.com och1.zone och3.zone; expect "chain: -u -3 makes an NSEC3 chain" 0 ch3 'NSEC3 records, verified'
+run ch4 "$SZ" sign --now $NOW --key kd/$ksk.private --key kd/$zsk.private example.com och3.zone och4.zone; expect "chain: an NSEC3 chain with nothing named stays" 0 ch4 'NSEC3 records, verified'
+grep -q ' IN NSEC3PARAM 1 0 1 AABB' och4.zone && pass "chain: the NSEC3 parameters are those of the chain" || fail "chain: NSEC3PARAM of the kept chain"
+run ch5 "$SZ" sign -3 CCDD --now $NOW --key kd/$ksk.private --key kd/$zsk.private example.com och3.zone och5.zone; expect "chain: another salt is refused" 1 ch5 'An NSEC3 chain exists with a different salt. Use -u to update it.'
+run ch6 "$SZ" sign -u --now $NOW --key kd/$ksk.private --key kd/$zsk.private example.com och3.zone och6.zone; expect "chain: -u alone makes it an NSEC zone again" 0 ch6 'NSEC records, verified'
 
 echo "[TEST] every algorithm"
 # a zone that has the DNSKEY of the key (the DNSKEY RRset is the input's)

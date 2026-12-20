@@ -164,6 +164,15 @@ typedef struct zs_ctx {
     char soa_serial_text[16];
     uint32_t soa_ttl, soa_minimum, nsec_ttl, dnskey_ttl;
     bool dnskey_ttl_set;       /* the input has a DNSKEY RRset with a TTL (an explicit 0 is a TTL: RFC 2181 section 8) */
+    zs_params_t pc;            /* the parameters with the chain as it is resolved (resolve_chain()) */
+    size_t in_nsec;            /* NSEC RRs of the input */
+    bool in_n3p;               /* the apex has an NSEC3PARAM that BIND uses (SHA-1, flags 0): its parameters */
+    uint8_t in_n3p_salt[255];
+    uint8_t in_n3p_salt_len;
+    uint16_t in_n3p_iter;
+    size_t in_n3p_any;         /* NSEC3PARAM RRs at the apex */
+    bool in_n3_flags_known;    /* an NSEC3 RR of the chain was found: its flags */
+    uint8_t in_n3_flags;
     zone_canon_rr_t *dk_in;    /* the DNSKEY RRs of the input apex (canonical wire form; the RRset is kept, BIND) */
     size_t n_dk_in;
     zs_key_t own[ZS_MAX_KEYS]; /* the keys that keyload found for the DNSKEYs of the zone */
@@ -690,6 +699,80 @@ static bool find_apex_soa(zs_ctx_t *c) {
 static bool key_is_ksk(const zs_key_t *k) { return (k->flags & ZD_KEYFLAG_SEP) || k->ksk_forced; }
 
 /* The keys that sign, the keys the zone has, and the roles (BIND 9.20 dnssec-signzone main(): loadzonekeys(), loadexplicitkeys(), warnifallksk()).  Called when the zone is read. */
+/* The chain the zone will have (BIND 9.20 dnssec-signzone set_nsec3params(), remove_records()): what the input has and what is asked for */
+static bool resolve_chain(zs_ctx_t *c) {
+    zs_params_t *p = &c->pc;
+    const zone_arena_t *a = c->arena;
+    for (size_t i = 0; i < a->count; i++) {
+        const dns_record_t *r = &a->records[i];
+        if (r->type_code == 47) c->in_nsec++;
+        if (r->type_code != 51 || !is_apex_name(c, r)) continue;
+        c->in_n3p_any++;
+        zone_canon_rr_t rr;
+        if (!zone_canon_rr(r, &rr)) continue;
+        size_t rl;
+        const uint8_t *rd = zd_rr_rdata(&rr, &rl);
+        if (!c->in_n3p && rl >= 5 && rd[0] == 1 && rd[1] == 0 && (size_t)rd[4] + 5 == rl) {          /* the first NSEC3PARAM with a supported hash and flags 0 */
+            c->in_n3p = true;
+            c->in_n3p_iter = (uint16_t)((unsigned)rd[2] << 8 | rd[3]);
+            c->in_n3p_salt_len = rd[4];
+            memcpy(c->in_n3p_salt, rd + 5, rd[4]);
+        }
+        free(rr.wire);
+    }
+    if (c->in_n3p)                                    /* the flags of the chain: the NSEC3 RRs that have the parameters */
+        for (size_t i = 0; i < a->count && !c->in_n3_flags_known; i++) {
+            const dns_record_t *r = &a->records[i];
+            if (r->type_code != 50) continue;
+            zone_canon_rr_t rr;
+            if (!zone_canon_rr(r, &rr)) continue;
+            size_t rl;
+            const uint8_t *rd = zd_rr_rdata(&rr, &rl);
+            if (rl >= 6 && rd[0] == 1 && (size_t)rd[4] + 6 <= rl && rd[4] == c->in_n3p_salt_len && memcmp(rd + 5, c->in_n3p_salt, rd[4]) == 0 &&
+                (uint16_t)((unsigned)rd[2] << 8 | rd[3]) == c->in_n3p_iter) {
+                c->in_n3_flags_known = true;
+                c->in_n3_flags = rd[1];
+            }
+            free(rr.wire);
+        }
+    bool set_salt = p->nsec3;                         /* -3 sets the salt, '-' is "no salt" */
+    if (p->update_chain && !p->optout_set && !p->iter_set && !set_salt) {
+        p->nsec3 = false;                             /* -u alone: the zone goes back to NSEC */
+    } else if (c->in_n3p) {
+        p->nsec3 = true;
+        if (!p->update_chain && set_salt) {
+            if (p->salt_len != c->in_n3p_salt_len || memcmp(p->salt, c->in_n3p_salt, p->salt_len) != 0) {
+                emsg(c->err, c->errlen, "An NSEC3 chain exists with a different salt. Use -u to update it.");
+                return false;
+            }
+        } else if (!set_salt) {
+            p->salt_len = c->in_n3p_salt_len;
+            memcpy(p->salt, c->in_n3p_salt, c->in_n3p_salt_len);
+        }
+        if (!p->update_chain && p->iter_set) {
+            if (p->iterations != c->in_n3p_iter) { emsg(c->err, c->errlen, "An NSEC3 chain exists with different iterations. Use -u to update it."); return false; }
+        } else if (!p->iter_set) {
+            p->iterations = c->in_n3p_iter;
+        }
+        if (c->in_n3_flags_known) {
+            if (!p->update_chain && p->optout_set) {
+                if ((p->optout ? 1u : 0u) != c->in_n3_flags) {
+                    bool had = (c->in_n3_flags & 1) != 0;
+                    emsg(c->err, c->errlen, "An NSEC3 chain exists with%s OPTOUT. Use -u -%s to %s it.", had ? "" : "out", had ? "AA" : "A", had ? "clear" : "set");
+                    return false;
+                }
+            } else if (!p->optout_set) {
+                p->optout = (c->in_n3_flags & 1) != 0;
+            }
+        }
+    }
+    if (p->nsec3 && c->in_nsec && !p->update_chain) { emsg(c->err, c->errlen, "Zone contains NSEC records.  Use -u to update to NSEC3."); return false; }
+    if (!p->nsec3 && c->in_n3p_any && !p->update_chain) { emsg(c->err, c->errlen, "Zone contains NSEC3 chains.  Use -u to update to NSEC."); return false; }
+    if (!p->nsec3) { p->optout = false; p->salt_len = 0; p->iterations = 0; }
+    if (p->nsec3 && p->iterations > ZS_NSEC3_MAX_ITERATIONS) { emsg(c->err, c->errlen, "NSEC3 iterations too big.  Maximum iterations allowed %d.", ZS_NSEC3_MAX_ITERATIONS); return false; }
+    return true;
+}
+
 static bool setup_keys(zs_ctx_t *c) {
     const zs_params_t *p = c->p;
     if (p->nkeys > ZS_MAX_KEYS) { emsg(c->err, c->errlen, "no keys, or more than %d", ZS_MAX_KEYS); return false; }
@@ -758,7 +841,6 @@ static bool setup_keys(zs_ctx_t *c) {
         }
     }
     if (!zd_serial_gt(p->expiration, p->inception)) { emsg(c->err, c->errlen, "the expiration is not after the inception"); return false; }
-    if (p->nsec3 && p->iterations > ZS_NSEC3_MAX_ITERATIONS) { emsg(c->err, c->errlen, "NSEC3 iterations %u: the maximum is %d (BIND 9.20; RFC 9276 section 3.1 says 0)", p->iterations, ZS_NSEC3_MAX_ITERATIONS); return false; }
     if (p->jitter >= (uint32_t)(p->expiration - p->inception)) { emsg(c->err, c->errlen, "the jitter is not less than the validity"); return false; }
     return true;
 }
@@ -1007,7 +1089,9 @@ int zs_sign_zone(const zone_arena_t *arena, const char *domain, const zs_params_
     if (!c) { emsg(err, errlen, "out of memory"); return -1; }
     if (errlen) err[0] = '\0';
     memset(st, 0, sizeof(*st));
-    c->p = p;
+    c->pc = *p;
+    c->p = &c->pc;                                                   /* the parameters as resolve_chain() makes them */
+    p = c->p;
     c->arena = arena;
     c->domain = domain;
     c->sink = sink;
@@ -1023,7 +1107,9 @@ int zs_sign_zone(const zone_arena_t *arena, const char *domain, const zs_params_
     size_t nn3 = 0;
 
     if (p->zonemd != 0 && p->zonemd != 1 && p->zonemd != 2) { emsg(err, errlen, "ZONEMD: the hash algorithm is 1 (SHA-384) or 2 (SHA-512)"); goto out; }
-    if (!prepare_names(c) || !collect(c, &c->z) || !setup_keys(c)) goto out;
+    if (!prepare_names(c) || !collect(c, &c->z) || !resolve_chain(c) || !setup_keys(c)) goto out;
+    st->nsec3 = p->nsec3;
+    st->optout = p->optout;
     if (!find_apex_soa(c)) { emsg(err, errlen, "the SOA record is not complete"); goto out; }
     c->nsec_ttl = c->soa_ttl < c->soa_minimum ? c->soa_ttl : c->soa_minimum;     /* RFC 9077 sections 3.1 - 3.3 (BIND 9.20: the same) */
     if (!build_candidates(c) || !build_kn(c)) goto out;

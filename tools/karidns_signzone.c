@@ -988,7 +988,7 @@ static int cmd_sign(int argc, char **argv) {
     uint8_t salt[255];
     size_t salt_len = 0;
     unsigned long iterations = 0;
-    bool have_iter = false;
+    bool have_iter = false, have_optout = false, update_chain = false;
     zs_mode_t mode = ZS_MODE_DEFAULT;
     zs_serial_mode_t smode = ZS_SERIAL_KEEP;
     int zonemd = 0;
@@ -999,7 +999,7 @@ static int cmd_sign(int argc, char **argv) {
     bool have_keyttl = false;
     uint32_t keyttl = 0;
     bool opt_R = false, opt_Q = false;
-    while ((c = getopt_long(argc, argv, "hk:xzPK:T:RQ", lo, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "hk:xzPK:T:RQ3:H:Au", lo, NULL)) != -1) {
         switch (c) {
         case 'R': opt_R = true; break;
         case 'Q': opt_Q = true; break;
@@ -1020,18 +1020,23 @@ static int cmd_sign(int argc, char **argv) {
         case O_NOW: if (!parse_time(optarg, &now)) usage_error("bad time \"%s\"", optarg); have_now = true; break;
         case O_NSEC: nsec3 = false; break;
         case O_NSEC3: nsec3 = true; break;
+        case '3': nsec3 = true;                                    /* -3 salt: '-' is none */
+            __attribute__((fallthrough));
         case O_SALT:
             if (strcmp(optarg, "-") == 0 || optarg[0] == '\0') salt_len = 0;
             else {
                 size_t hl = strlen(optarg);
-                if (hl % 2 || hl > 510) usage_error("--salt is hex, at most 255 octets");
+                if (hl % 2 || hl > 510) usage_error("the salt is hex, at most 255 octets");
                 size_t r = hex_to_bytes(optarg, salt, sizeof(salt));
-                if (r == (size_t)-1) usage_error("--salt is hex");
+                if (r == (size_t)-1) usage_error("the salt is hex");
                 salt_len = r;
             }
             break;
-        case O_ITER: iterations = (unsigned long)opt_uint("--iterations", optarg, 65535); have_iter = true; break;
-        case O_OPTOUT: optout = true; break;
+        case 'H': __attribute__((fallthrough));
+        case O_ITER: iterations = (unsigned long)opt_uint(c == 'H' ? "-H" : "--iterations", optarg, 65535); have_iter = true; break;
+        case 'A': __attribute__((fallthrough));
+        case O_OPTOUT: optout = !optout; have_optout = true; break;          /* BIND: -A toggles, so -A -A clears the flag of a chain that has it */
+        case 'u': update_chain = true; break;
         case O_MODE: if (strcmp(optarg, "csk") == 0) mode = ZS_MODE_CSK; else if (strcmp(optarg, "split") == 0) mode = ZS_MODE_SPLIT; else if (strcmp(optarg, "default") == 0) mode = ZS_MODE_DEFAULT; else usage_error("--mode is default, split or csk"); break;
         case O_SERIAL:
             if (strcmp(optarg, "keep") == 0) smode = ZS_SERIAL_KEEP;
@@ -1056,7 +1061,7 @@ static int cmd_sign(int argc, char **argv) {
         }
     }
     if (argc - optind != 3) usage_error("sign needs the zone, the input file and the output file");
-    if (!nsec3 && (optout || have_iter || salt_len)) usage_error("--salt, --iterations and --opt-out need --nsec3");
+
     if (nsec3 && iterations > 0) warnf("NSEC3 iterations %lu: RFC 9276 section 3.1 says 0 MUST be used", iterations);
     if (nsec3 && salt_len > 0) warnf("an NSEC3 salt: RFC 9276 section 3.1 says a salt SHOULD NOT be used");
     if (nsec3 && optout) warnf("opt-out: RFC 9276 recommends it only for very large, sparsely signed zones");
@@ -1175,6 +1180,9 @@ static int cmd_sign(int argc, char **argv) {
     p.serial_mode = smode;
     p.nsec3 = nsec3;
     p.optout = optout;
+    p.optout_set = have_optout;
+    p.iter_set = have_iter;
+    p.update_chain = update_chain;
     memcpy(p.salt, salt, salt_len);
     p.salt_len = (uint8_t)salt_len;
     p.iterations = (uint16_t)iterations;
@@ -1241,7 +1249,7 @@ static int cmd_sign(int argc, char **argv) {
                st.ttl_mismatches, verified < 0 ? "null" : (verified ? "true" : "false"), sandbox);
     } else if (!quiet) {
         printf("%s: signed: serial %u, %zu RRsets, %zu new / %zu kept / %zu dropped signatures, %zu %s records%s\n", g_prog, st.serial_new, st.rrsets_signed,
-               st.sigs_new, st.sigs_kept, st.sigs_dropped, st.nsec_records, nsec3 ? "NSEC3" : "NSEC", verified == 1 ? ", verified" : "");
+               st.sigs_new, st.sigs_kept, st.sigs_dropped, st.nsec_records, st.nsec3 ? "NSEC3" : "NSEC", verified == 1 ? ", verified" : "");
     }
     sign_cleanup();
     free(zone);

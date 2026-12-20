@@ -1005,6 +1005,7 @@ static void test_shapes(void) {
     size_t k = add_gen(15, 257, true, true);
     zs_params_t p;
     base_params(&p, k, 1);
+    p.update_chain = true;                  /* the input has an NSEC3PARAM: -u alone makes the zone an NSEC zone again */
     static const char Z[] =
         "$ORIGIN example.com.\n$TTL 600\n"
         "@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"
@@ -1558,7 +1559,7 @@ static void test_engine_errors(void) {
     q = p;
     q.nsec3 = true;
     q.iterations = 51;
-    RUN(ZSMALL, &q, "the maximum is 50");
+    RUN(ZSMALL, &q, "Maximum iterations allowed 50");
     /* the zone */
     RUN("$ORIGIN example.com.\n$TTL 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n", &p, "no SOA");
     RUN("$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\n", &p, "more than one SOA");
@@ -2267,6 +2268,140 @@ static void test_dnskey_input(void) {
     reset_keys();
 }
 
+/* The chain of a signed zone is kept unless -u (BIND 9.20 dnssec-signzone set_nsec3params(), remove_records()): NSEC stays NSEC, an NSEC3 chain keeps its parameters,
+ * another kind or other parameters are refused with BIND's messages, -u alone makes an NSEC zone of it, -u with -H / -A / -3 changes what is named and keeps the rest */
+static void test_chain_rules(void) {
+    printf("[TEST] the chain of the input: kept, refused without -u, changed with -u (BIND set_nsec3params)...\n");
+    reset_keys();
+    size_t k = add_gen(13, 257, true, true), z = add_gen(13, 256, true, true);
+    (void)z;
+    zs_params_t p;
+    base_params(&p, k, 2);
+    p.mode = ZS_MODE_DEFAULT;
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    char err[256] = "";
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    char *nsec_zone = sc.out.p;
+    p.add_keys = false;                                     /* the signed zones have the DNSKEY RRset */
+#define SIGN2(Z, P, EXPECT)                                                                                                    \
+    do {                                                                                                                       \
+        memset(&sc, 0, sizeof(sc));                                                                                            \
+        err[0] = '\0';                                                                                                         \
+        int rc_ = do_sign(Z, "example.com.", &(P), &sc, &st, err, sizeof(err));                                                \
+        if ((EXPECT) ? (rc_ != -1 || !has(err, EXPECT)) : rc_ != 0) fprintf(stderr, "chain: rc=%d err=\"%s\" (wanted %s)\n", rc_, err, (EXPECT) ? (EXPECT) : "success"); \
+        CHECK((EXPECT) ? (rc_ == -1 && has(err, EXPECT)) : rc_ == 0);                                                          \
+    } while (0)
+    /* NSEC zone: stays NSEC; NSEC3 asked for: refused without -u, made with it */
+    zs_params_t q = p;
+    SIGN2(nsec_zone, q, NULL);
+    CHECK(count(sc.out.p, " IN NSEC ") > 0 && count(sc.out.p, " IN NSEC3 ") == 0 && st.sigs_new == 0);       /* everything is kept, as signed */
+    free(sc.out.p);
+    q.nsec3 = true;
+    SIGN2(nsec_zone, q, "Zone contains NSEC records.  Use -u to update to NSEC3.");
+    free(sc.out.p);
+    q.update_chain = true;
+    SIGN2(nsec_zone, q, NULL);
+    CHECK(count(sc.out.p, " IN NSEC3 ") > 0 && count(sc.out.p, " IN NSEC ") == 0 && count(sc.out.p, " IN NSEC3PARAM 1 0 0 -") == 1);
+    free(sc.out.p);
+    /* NSEC3 zone with a salt, iterations 2 */
+    zs_params_t n3 = p;
+    n3.nsec3 = true;
+    n3.salt_len = 2;
+    n3.salt[0] = 0xAB; n3.salt[1] = 0xCD;
+    n3.iterations = 2;
+    n3.iter_set = true;
+    zs_params_t mk = n3;
+    mk.update_chain = true;
+    SIGN2(nsec_zone, mk, NULL);
+    char *n3_zone = sc.out.p;
+    CHECK(count(n3_zone, " IN NSEC3PARAM 1 0 2 ABCD") == 1);
+    /* nothing named: the chain is the zone's */
+    q = p;
+    SIGN2(n3_zone, q, NULL);
+    CHECK(count(sc.out.p, " IN NSEC3PARAM 1 0 2 ABCD") == 1 && count(sc.out.p, " IN NSEC ") == 0);
+    free(sc.out.p);
+    /* the same parameters named: fine; another salt, other iterations: refused */
+    q = n3;
+    SIGN2(n3_zone, q, NULL);
+    free(sc.out.p);
+    q.salt[1] = 0xCE;
+    SIGN2(n3_zone, q, "An NSEC3 chain exists with a different salt. Use -u to update it.");
+    free(sc.out.p);
+    q = n3;
+    q.salt_len = 0;                                         /* -3 -: no salt */
+    SIGN2(n3_zone, q, "An NSEC3 chain exists with a different salt. Use -u to update it.");
+    free(sc.out.p);
+    q = p;
+    q.iter_set = true;
+    q.iterations = 3;
+    SIGN2(n3_zone, q, "An NSEC3 chain exists with different iterations. Use -u to update it.");
+    free(sc.out.p);
+    /* opt-out: the chain has none: -A is refused, the message says how */
+    q = p;
+    q.optout_set = true;
+    q.optout = true;
+    SIGN2(n3_zone, q, "An NSEC3 chain exists without OPTOUT. Use -u -A to set it.");
+    free(sc.out.p);
+    q.update_chain = true;                                  /* -u -A: the opt-out flag is set, salt and iterations stay */
+    SIGN2(n3_zone, q, NULL);
+    CHECK(count(sc.out.p, " IN NSEC3PARAM 1 0 2 ABCD") == 1 && st.nsec_records > 0);
+    char *oo_zone = sc.out.p;
+    CHECK(has(oo_zone, " IN NSEC3 1 1 2 ABCD "));
+    /* the chain has opt-out: -A (set again) is the same, clearing it (-A twice = -AA) needs -u */
+    q = p;
+    q.optout_set = true;
+    q.optout = true;
+    SIGN2(oo_zone, q, NULL);
+    CHECK(has(sc.out.p, " IN NSEC3 1 1 2 ABCD "));
+    free(sc.out.p);
+    q.optout = false;
+    SIGN2(oo_zone, q, "An NSEC3 chain exists with OPTOUT. Use -u -AA to clear it.");
+    free(sc.out.p);
+    q.update_chain = true;
+    SIGN2(oo_zone, q, NULL);
+    CHECK(has(sc.out.p, " IN NSEC3 1 0 2 ABCD ") && !has(sc.out.p, " IN NSEC3 1 1 "));
+    free(sc.out.p);
+    /* nothing named, the chain has opt-out: it stays */
+    q = p;
+    SIGN2(oo_zone, q, NULL);
+    CHECK(has(sc.out.p, " IN NSEC3 1 1 2 ABCD "));
+    free(sc.out.p);
+    /* -u alone: back to NSEC; NSEC3 without -u and with "-3 -" of the same chain... */
+    q = p;
+    q.update_chain = true;
+    SIGN2(n3_zone, q, NULL);
+    CHECK(count(sc.out.p, " IN NSEC ") > 0 && count(sc.out.p, " IN NSEC3 ") == 0 && count(sc.out.p, " IN NSEC3PARAM ") == 0);
+    free(sc.out.p);
+    /* -u -H: new iterations, the salt of the chain stays */
+    q = p;
+    q.update_chain = true;
+    q.iter_set = true;
+    q.iterations = 5;
+    SIGN2(n3_zone, q, NULL);
+    CHECK(count(sc.out.p, " IN NSEC3PARAM 1 0 5 ABCD") == 1);
+    free(sc.out.p);
+    /* an NSEC3PARAM BIND does not use (flags 1) is still an NSEC3 chain: NSEC without -u is refused */
+    char *odd = replace_once(n3_zone, " IN NSEC3PARAM 1 0 2 ABCD", " IN NSEC3PARAM 1 1 2 ABCD");
+    q = p;
+    SIGN2(odd, q, "Zone contains NSEC3 chains.  Use -u to update to NSEC.");
+    free(sc.out.p);
+    free(odd);
+    /* iterations above the limit */
+    q = p;
+    q.update_chain = true;
+    q.nsec3 = true;
+    q.iter_set = true;
+    q.iterations = 51;
+    SIGN2(nsec_zone, q, "NSEC3 iterations too big.  Maximum iterations allowed 50.");
+    free(sc.out.p);
+#undef SIGN2
+    free(oo_zone);
+    free(n3_zone);
+    free(nsec_zone);
+    reset_keys();
+}
+
 int main(void) {
     OPENSSL_init_crypto(0, NULL);
     {
@@ -2291,6 +2426,7 @@ int main(void) {
     test_roles();
     test_verify_modes();
     test_dnskey_input();
+    test_chain_rules();
     test_key_flags();
     test_review_misc();
     test_classification();
