@@ -377,7 +377,10 @@ CPUs) it is the order in which the threads finish and differs from run to run
 (measured: five runs, five orders, the same records), and with \fB\-n 1\fR it is
 the order of the headers in its in-memory database, which depends on the types
 of a name and on the size of the zone. The set of records is BIND's
-(\fBtests/run_signzone_bind_oracle_test.sh\fR).
+(\fBtests/run_signzone_bind_oracle_test.sh\fR), and with \fB\-\-zonemd\fR the
+ZONEMD RR the signer makes is one of them (it is a record that is not in the
+zone, as the NSEC records are not; the RRSIG over it and the type in the NSEC
+bitmaps are in the output, and the zone and the output together verify).
 .TP 8
 \-u, \-3 SALT, \-H ITERATIONS, \-A
 the chain: an NSEC or NSEC3 chain of the input is kept; another one needs
@@ -515,6 +518,19 @@ signed by itself does not verify, as in BIND
 .TP 8
 Algorithms
 BIND has no algorithm 18; 5, 7, 12, 17, 19 and 23 are refused here
+.TP 8
+Names in the text
+\fBdns_name_totext()\fR: \fB\e"\fR, \fB\e(\fR, \fB\e)\fR, \fB\e.\fR, \fB\e;\fR,
+\fB\e\e\fR, \fB\e@\fR, \fB\e$\fR for those characters, every other octet outside
+0x21 to 0x7E as \fB\eDDD\fR, the rest as it is (all 256 octets measured,
+\fBtests/signzone_escapes.pl\fR); a name written in several cases
+(\fBA.example.com.\fR, \fBa.example.com.\fR) has the case of the \fBfirst\fR
+record of it in the input, also in the NSEC next names
+.TP 8
+NSEC3 and an apex of more than 222 octets
+the owner of an NSEC3 RR (1 + 32 + the apex octets) cannot be a name: \fBfatal:
+addnsec3: dns_nsec3_hashname(): ran out of space\fR, exit status 1, no zone
+written (NSEC is not affected)
 .SH INTENDED DIFFERENCES FROM BIND
 .IP \(bu 2
 SHA-1 is not used where BIND allows it: \fBdsfromkey \-1\fR, \fB\-a SHA\-1\fR,
