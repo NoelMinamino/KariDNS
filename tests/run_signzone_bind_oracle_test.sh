@@ -404,6 +404,15 @@ esac
         if [ $brc -ne $orc ]; then cmpfail "serial $nf: BIND exit $brc, ours $orc" c_serial.b.err c_serial.o.err
         else perl "$HERE/signzone_compare.pl" --no-sig c_serial.b c_serial.o >c_serial.cmp 2>&1 || cmpfail "serial $nf: the zones differ" c_serial.cmp; fi
     done
+    # -N date is the date in the local time zone (BIND): of a zone a day ahead of UTC and one a day behind, one has another date than UTC at any time
+    for tz in Pacific/Kiritimati Etc/GMT+12; do
+        [ -e /usr/share/zoneinfo/$tz ] || continue
+        TZ=$tz; export TZ
+        both c_serial_tz "-N date -O full"
+        unset TZ
+        if [ $brc -ne $orc ]; then cmpfail "serial date in $tz: BIND exit $brc, ours $orc" c_serial_tz.b.err c_serial_tz.o.err
+        else perl "$HERE/signzone_compare.pl" --no-sig c_serial_tz.b c_serial_tz.o >c_serial_tz.cmp 2>&1 || cmpfail "serial date in $tz: the zones differ" c_serial_tz.cmp; fi
+    done
     # -M: the maximum TTL
     both c_maxttl "-M 1000 -O full"
     if [ $brc -ne $orc ]; then cmpfail "maxttl: BIND exit $brc, ours $orc" c_maxttl.b.err c_maxttl.o.err

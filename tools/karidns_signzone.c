@@ -2380,6 +2380,12 @@ static int cmd_sign(int argc, char **argv) {
         struct tm tmv, *tmp = localtime_r(&tnow, &tmv);
         if (!tmp || strftime(hdr_time, sizeof(hdr_time), "%a %b %e %H:%M:%S %Y", tmp) == 0) hdr_time[0] = '\0';
     }
+    uint32_t date_base = 0;                                    /* -N date: the date of `now` in the local time zone, as BIND takes it (asked here for the same reason) */
+    {
+        time_t tdate = (time_t)now;
+        struct tm tmd;
+        if (localtime_r(&tdate, &tmd)) date_base = (uint32_t)((tmd.tm_year + 1900) * 1000000 + (tmd.tm_mon + 1) * 10000 + tmd.tm_mday * 100);
+    }
     const char *sandbox = enter_sandbox(rwfds, (size_t)nrw, wr, 2, dfd, g_kdfd, g_dsfd);
 
     zone_arena_t arena;
@@ -2416,6 +2422,7 @@ static int cmd_sign(int argc, char **argv) {
     p.salt_len = (uint8_t)salt_len;
     p.iterations = (uint16_t)iterations;
     p.zonemd = zonemd;
+    p.serial_date_base = date_base;
     p.maxttl_set = have_maxttl;
     p.maxttl = maxttl;
     p.verify_new = opt_a;

@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNZONE 8 "2026-12-20" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNZONE 8 "2026-12-21" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signzone.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signzone \- makes DNSSEC keys, signs a zone (RRSIG, NSEC or NSEC3,
@@ -468,8 +468,9 @@ the smaller of the SOA TTL and the SOA MINIMUM (RFC 9077); NSEC3PARAM 0; the
 RRSIGs: the TTL of the RRset, but not more than the validity
 .TP 8
 SOA serial \fB\-N increment\fR
-plus one; 4294967295 plus one is 1; \fBunixtime\fR, \fBdate\fR: the new value
-when later in serial arithmetic, else plus one
+plus one; 4294967295 plus one is 1; \fBunixtime\fR, \fBdate\fR (YYYYMMDD00 of
+the \fBlocal\fR date, as BIND takes it): the new value when later in serial
+arithmetic, else plus one
 .TP 8
 NSEC3 iterations
 at most 50

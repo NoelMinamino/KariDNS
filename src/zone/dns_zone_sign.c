@@ -715,7 +715,7 @@ static bool collect(zs_ctx_t *c, zd_zone_t *z) {
                 time_t tt = (time_t)c->p->now;
                 struct tm tm;
                 gmtime_r(&tt, &tm);
-                uint32_t date = (uint32_t)((tm.tm_year + 1900) * 1000000 + (tm.tm_mon + 1) * 10000 + tm.tm_mday * 100);
+                uint32_t date = c->p->serial_date_base ? c->p->serial_date_base : (uint32_t)((tm.tm_year + 1900) * 1000000 + (tm.tm_mon + 1) * 10000 + tm.tm_mday * 100);
                 nw = zs_next_serial(c->p->serial_mode, old, c->p->now, date);
                 if ((c->p->serial_mode == ZS_SERIAL_UNIXTIME && !zd_serial_gt(c->p->now, old)) || (c->p->serial_mode == ZS_SERIAL_DATE && !zd_serial_gt(date, old)))
                     warnf(c, "Serial number would not advance, using increment method instead");

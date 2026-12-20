@@ -103,6 +103,7 @@ typedef struct {
     uint32_t inception, expiration;      /* of the new signatures; expiration is the latest, a jitter is subtracted */
     uint32_t jitter;           /* each new signature expires up to jitter seconds before expiration (BIND -j) */
     uint32_t refresh;          /* a kept signature must be valid for more than this many seconds (BIND -i) */
+    uint32_t serial_date_base; /* -N date: YYYYMMDD00 of the day of `now` in the local time zone (BIND dnssec-signzone: the local date; the caller asks for it before the sandbox, which cannot read the time zone file); 0: the date in UTC */
     zs_serial_mode_t serial_mode;
     /* The chain, as BIND 9.20 dnssec-signzone -3, -H, -A, -u: nsec3 is "-3 salt" (the salt is set too); iterations and optout count only when iter_set / optout_set (-H, -A: -A twice is
      * optout false and set); what is not set is what the zone's NSEC3PARAM says (and an NSEC chain stays an NSEC chain).  A chain the input has is kept: another kind or other parameters

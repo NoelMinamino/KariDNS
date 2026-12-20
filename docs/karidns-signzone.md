@@ -195,7 +195,7 @@ Where the RFCs leave room, `karidns-signzone` does what BIND 9.20 does. These we
 | RRs of one RRset with different TTLs | the RRset gets the TTL of its **first** RR in the file (a warning) |
 | TTL of the DNSKEY RRset | the TTL of the DNSKEY records of the input; a zone without one: `-T`, else the first TTL a key brings (smart signing) or the SOA TTL |
 | TTL of NSEC, NSEC3 and NSEC3PARAM | the smaller of the SOA TTL and the SOA MINIMUM (RFC 9077); NSEC3PARAM 0; the RRSIGs: the TTL of the RRset, but not more than the validity |
-| SOA serial `-N increment` | plus one; 4294967295 plus one is 1; `unixtime`, `date`: the new value when later in serial arithmetic, else plus one |
+| SOA serial `-N increment` | plus one; 4294967295 plus one is 1; `unixtime`, `date` (YYYYMMDD00 of the **local** date, as BIND takes it): the new value when later in serial arithmetic, else plus one |
 | NSEC3 iterations | at most 50 |
 | A key-signing key only | `No non-KSK DNSKEY found; supply a ZSK or use '-z'.` (exit status 1); the check then says `No self-signed KSK DNSKEY found` for a zone with a zone-signing key only |
 | Signatures of a key that is not in the zone | kept while valid (also when forged: they are not checked), `-R` drops them |
