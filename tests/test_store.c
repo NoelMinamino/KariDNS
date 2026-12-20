@@ -8950,6 +8950,7 @@ static bool wait_stat(store_t *s, uint64_t (*get)(const store_stats_t *), uint64
   return false;
 }
 static uint64_t get_bulk_ck(const store_stats_t *st) { return st->bulk_checkpoints; }
+static uint64_t get_bulk_presyncs(const store_stats_t *st) { return st->bulk_presyncs; }
 
 static uint64_t fsync_probe_ms(void) {
   char p[600];
@@ -9023,11 +9024,10 @@ static void test_bulk_basic(void) {
   CHECK_EQ(store_scrub_run(s, NULL), -EBUSY);
   CHECK_EQ(store_journal_wait(s, 1), 0);
   for (uint32_t i = 0; i < 600; i++) CHECK(verify_i(s, 0, i, 2));
-  for (int w = 0; w < 300; w++) {                                         /* (0.7 first-fill latency: the segments past half the bulk checkpoint bytes are synced early, at a turn of the checkpoint thread) */
-    store_stats(s, &st);
-    if (st.bulk_presyncs > 0) break;
-    usleep(10000);
-  }
+  /* (0.7 first-fill latency: the segments past half the bulk checkpoint bytes are synced early, at a turn of the checkpoint thread.  The count goes up after the fsync() of the segments, which waits for the
+   * disk like the bulk checkpoint's (io_hold=1 in the dump of a failed wait): 3 s was too short on a loaded disk, the presync came 0.2 to 1.8 s later (test_store bulk, pc31 beside kill loops)) */
+  CK_WAIT(s, get_bulk_presyncs, 1);
+  store_stats(s, &st);
   CHECK(st.bulk_presyncs >= 1 && st.checkpoints == ck0);                  /* (a presync is no checkpoint) */
   /* 2. the body fill: a bulk checkpoint at once (the segments are past 256 KiB), the next one at twice the bytes of that one */
   store_set_ck_slow_fn(s, reads_wait_yes);                                /* (0.7 first-fill latency: reads wait: the bulk checkpoint writes its tables at the slow rate) */
