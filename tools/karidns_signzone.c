@@ -1529,6 +1529,7 @@ static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t r
 static bool keyload_dir(void *ud, uint8_t alg, uint16_t tag, const uint8_t *rd, size_t rl, zs_key_t *out) {
     (void)ud;
     if (g_kdfd < 0 || g_ndirpk >= ZS_MAX_KEYS) return false;
+    if (rl < 5 || rl > DNSSEC_DNSKEY_RDATA_MAX) return false;        /* (the RDATA is the zone's: no key of an algorithm has more) */
     unsigned flags = (unsigned)rd[0] << 8 | rd[1];
     dns_dnssec_key_t *k = &g_dirpk[g_ndirpk];
     dns_dnssec_keymeta_t meta;
@@ -1569,7 +1570,7 @@ static bool keyfind_dir(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, siz
     dns_dnssec_keymeta_t meta;
     dns_dnssec_keymeta_parse(kt, kl, &meta);
     free(kt);
-    if (!ok) return false;
+    if (!ok || krl > *rdlen) return false;
     memcpy(rdata, krd, krl);
     *rdlen = krl;
     snprintf(name, sizeof(name), "K%s+%03u+%05u.private", g_keyzone, alg, tag);
@@ -1788,7 +1789,7 @@ static int sink_dskey(void *ud, const uint8_t *rd, size_t len, uint32_t ttl) {
     (void)ud;
     g_ds.keyset_ttl = ttl;
     if (rd) {
-        if (g_ds.nk >= sizeof(g_ds.klen) / sizeof(g_ds.klen[0]) || len > DNSSEC_DNSKEY_RDATA_MAX) return -1;
+        if (g_ds.nk >= sizeof(g_ds.klen) / sizeof(g_ds.klen[0]) || len < 5 || len > DNSSEC_DNSKEY_RDATA_MAX) return -1;
         memcpy(g_ds.keys[g_ds.nk], rd, len);
         g_ds.klen[g_ds.nk++] = len;
         return 0;

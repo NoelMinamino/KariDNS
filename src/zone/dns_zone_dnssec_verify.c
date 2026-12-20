@@ -668,9 +668,11 @@ static bool apex_checks(vctx_t *c) {
         unsigned char *act = ksk ? c->st->ksk_active : c->st->zsk_active, *stb = ksk ? c->st->ksk_standby : c->st->zsk_standby;
         if (rev) {
             if (ksk && !self) {
-                char b64[4 * DNSSEC_DNSKEY_RDATA_MAX / 3 + 8];
-                zd_b64_encode(rd + 4, rl - 4, b64);
-                vfail(c, "revoked KSK is not self signed:\n%s DNSKEY %u 3 %u %s", owner_text(&dk[0]), flags, alg, b64);
+                /* the RDATA comes from the zone: up to 65535 octets, not DNSSEC_DNSKEY_RDATA_MAX */
+                char *b64 = malloc(4 * ((rl - 4 + 2) / 3) + 1);
+                if (b64) zd_b64_encode(rd + 4, rl - 4, b64);
+                vfail(c, "revoked KSK is not self signed:\n%s DNSKEY %u 3 %u %s", owner_text(&dk[0]), flags, alg, b64 ? b64 : "");
+                free(b64);
                 return false;
             }
             unsigned char *rv = ksk ? c->st->ksk_revoked : c->st->zsk_revoked;

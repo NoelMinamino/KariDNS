@@ -1217,7 +1217,7 @@ static bool smart_keys(zs_ctx_t *c) {
         for (size_t i = 0; i < c->n_dk_in; i++) {
             size_t rl;
             const uint8_t *rd = zd_rr_rdata(&c->dk_in[i], &rl);
-            if (rl < 5 || rd[2] != 3 || !(((unsigned)rd[0] << 8 | rd[1]) & ZD_KEYFLAG_ZONE)) continue;
+            if (rl < 5 || rl > DNSSEC_DNSKEY_RDATA_MAX || rd[2] != 3 || !(((unsigned)rd[0] << 8 | rd[1]) & ZD_KEYFLAG_ZONE)) continue;      /* (a longer RDATA is no key of an algorithm) */
             uint16_t tag = dns_dnssec_key_tag(rd, rl);
             bool seen = false;
             for (size_t j = 0; j < c->nown; j++) if (c->own[j].alg == rd[3] && c->own[j].tag == tag) seen = true;
@@ -1332,7 +1332,7 @@ static bool setup_keys(zs_ctx_t *c) {
         for (size_t i = 0; i < c->n_dk_in && c->nown < ZS_MAX_KEYS; i++) {
             size_t rl;
             const uint8_t *rd = zd_rr_rdata(&c->dk_in[i], &rl);
-            if (rl < 5 || rd[2] != 3 || !(((unsigned)rd[0] << 8 | rd[1]) & ZD_KEYFLAG_ZONE)) continue;
+            if (rl < 5 || rl > DNSSEC_DNSKEY_RDATA_MAX || rd[2] != 3 || !(((unsigned)rd[0] << 8 | rd[1]) & ZD_KEYFLAG_ZONE)) continue;
             uint16_t tag = dns_dnssec_key_tag(rd, rl);
             bool seen = false;
             for (size_t j = 0; j < c->nown; j++) if (c->own[j].alg == rd[3] && c->own[j].tag == tag) seen = true;

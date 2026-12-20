@@ -12,6 +12,7 @@
 use strict;
 use warnings;
 use FindBin;
+use MIME::Base64 qw(encode_base64);
 use lib $FindBin::Bin;
 use signzone_mutant qw(read_zone write_zone load_key variant resign find);
 
@@ -81,6 +82,7 @@ mut('rrsig-exp-before-inc', 'nsec', 0, sub { [['mail.example.com.', 'A', { inc =
 mut('ttl-both-differ-signed', 'nsec', 0, sub { my $l = shift; my @a = find($l, 'www.example.com.', 'A'); $a[1]{ttl} = 999; $a[0]{ttl} = 999; [] });
 mut('revoked-ksk-not-selfsigned', 'nsec', 0, sub { my $l = shift; my $v = variant($ksk, 385); push @$l, { o => $A, ttl => 3600, t => 'DNSKEY', d => $v->{d} }; [[$A, 'DNSKEY', undef, [$ksk, $zsk]]] });
 mut('revoked-ksk-selfsigned', 'nsec', 0, sub { my $l = shift; my $v = variant($ksk, 385); push @$l, { o => $A, ttl => 3600, t => 'DNSKEY', d => $v->{d} }; [[$A, 'DNSKEY', undef, [$ksk, $zsk, $v]]] });
+mut('revoked-ksk-big-not-selfsigned', 'nsec', 0, sub { my $l = shift; my $k = ''; $k .= pack('N', 0x9e3779b9 * $_ & 0xffffffff) for 1 .. 750; my $b = encode_base64($k, ''); push @$l, { o => $A, ttl => 3600, t => 'DNSKEY', d => "385 3 8 $b" }; [[$A, 'DNSKEY', undef, [$ksk, $zsk]]] });
 mut('revoked-key-signs-A-and-normal', 'nsec', 0, sub { my $l = shift; my $v = variant($zsk, 384); push @$l, { o => $A, ttl => 3600, t => 'DNSKEY', d => $v->{d} }; [[$A, 'DNSKEY', undef, [$ksk, $zsk, $v]], ['www.example.com.', 'A', undef, [$zsk, $v]]] });
 mut('zonemd-unknown-scheme', 'nsec', 0, sub { my $l = shift; push @$l, { o => $A, ttl => 3600, t => 'ZONEMD', d => soa_serial($l) . ' 9 1 ' . ('AB' x 48) }; [[$A, 'ZONEMD'], apex_type($l, 'ZONEMD')] });
 
@@ -148,6 +150,7 @@ for my $m (@M) {
     my $so = `$sz verify --strict --now $now -o example.com $f 2>&1`;
     my $sr = $? >> 8;
     my @why;
+    push @why, "karidns-signzone verify did not end as a verdict (exit status $kr, or a sanitizer report)" if $kr > 1 || $so =~ /Sanitizer|runtime error/ || $ko =~ /Sanitizer|runtime error/ || $sr > 1;
     push @why, "BIND " . ($br ? 'refuses' : 'accepts') . ", the default of karidns-signzone " . ($kr ? 'refuses' : 'accepts') if ($br != 0) != ($kr != 0);
     push @why, "BIND accepts and verify --strict accepts: the mutant is not what it says" if $m->{strict} && $br == 0 && $sr == 0;
     push @why, "verify --strict " . ($sr ? 'refuses' : 'accepts') . " what BIND " . ($br ? 'refuses' : 'accepts') . " and is not marked strict" if !$m->{strict} && ($br != 0) != ($sr != 0);

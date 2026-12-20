@@ -398,6 +398,10 @@ run kz4 "$SZ" sign -o example.com -f okz4.zone in.zone kd/$xzsk; expect "sign: a
 { grep -v ' IN DNSKEY ' in.zone; sed 's/ IN DNSKEY 257 /  IN DNSKEY 385 /' kd/$ksk.key | grep -v '^;' | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; grep -v '^;' kd/$zsk.key | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; } > inrvk.zone
 run kz5 "$SZ" sign -z -K kd --now $NOW -o example.com -f okz5.zone inrvk.zone
 expect "sign: the revoked key is found by the file of the key before it was revoked" 0 kz5 'Zone fully signed'
+# a revoked zone key with a key of 3000 octets in the zone (more than any algorithm has): its key file is looked for, and the RDATA, which comes from the zone, must not be copied into a buffer the size of a key
+{ cat in.zone; perl -e 'my $k = ""; $k .= pack("N", (0x9e3779b9 * $_) & 0xffffffff) for 1 .. 750; my @c = split //, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; print "example.com. 3600 IN DNSKEY 384 3 8 ", join("", map { $c[ord($_) % 64] } split //, $k), "\n"'; } > injunk.zone
+run kz6 "$SZ" sign -z -K kd --now $NOW -o example.com -f okz6.zone injunk.zone
+rc=$(cat kz6.rc); [ "$rc" -le 1 ] && ! grep -q -i 'Sanitizer\|runtime error' kz6 && pass "sign: a revoked zone key with 3000 octets of key ends in a verdict (exit $rc), no overflow" || { fail "sign: a revoked zone key with 3000 octets of key (exit $rc)"; head -5 kz6; }
 [ "$(grep -c ' IN RRSIG DNSKEY ' okz5.zone)" = 2 ] && pass "the revoked key and the zone-signing key sign the DNSKEY RRset" || fail "revoked key from the key directory"
 
 # the signatures of a key that the zone no longer has: kept while they are good when a key file in the key directory makes the key known (BIND keythatsigned()); -R drops them, so does -Q
