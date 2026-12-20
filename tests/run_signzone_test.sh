@@ -191,6 +191,8 @@ fi
 
 echo "[TEST] sign and verify"
 NOW=$(perl -e 'print time')
+# the DNSKEY RRset is the input's (BIND dnssec-signzone): the keys of the tests are in the zone
+{ grep -v '^;' kd/$ksk.key; grep -v '^;' kd/$zsk.key; } | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/' >> in.zone
 run s1 "$SZ" sign --key kd/$ksk.private --key kd/$zsk.private --mode split --serial increment example.com in.zone out.zone
 expect "sign (split mode, serial increment)" 0 s1 'signed: serial 6, 15 RRsets' 'different TTLs' ', verified'
 run v1 "$SZ" verify example.com out.zone;       expect "verify" 0 v1 'signed correctly'
@@ -241,7 +243,7 @@ run s14 "$SZ" sign --serial weekly --key kd/$ksk.private example.com in.zone o14
 run s15 "$SZ" sign --mode both --key kd/$ksk.private example.com in.zone o15.zone; expect "sign: a mode that does not exist" 2 s15 '--mode is default, split or csk'
 run s16 "$SZ" sign --threads 0 --key kd/$ksk.private example.com in.zone o16.zone; expect "sign: --threads 0" 2 s16 '--threads is 1 to 64'
 run s17 "$SZ" sign --threads 4 --key kd/$ksk.private --key kd/$zsk.private --mode split --now $NOW example.com in.zone o17.zone; expect "sign --threads 4" 0 s17 'verified'
-run s18 "$SZ" sign example.com in.zone o18.zone; expect "sign without keys" 2 s18 'no keys'
+run s18 "$SZ" sign example.com in.zone o18.zone; expect "sign without keys (none named, none found for the DNSKEYs of the zone)" 1 s18 'No signing keys specified or found'
 run s19 "$SZ" sign --key kd/$ksk.private example.com in.zone -; expect "sign: the output cannot be standard output" 2 s19 'the output must be a file'
 run s20 "$SZ" sign -z --key kd/$ksk.private example.com /nonexistent o20.zone; expect "sign: no such input" 1 s20 'No such file'
 run s21 "$SZ" sign -z --key kd/$ksk.private example.com in.zone /nonexistent/dir/out; expect "sign: the output cannot be made" 1 s21 'No such file'
@@ -250,7 +252,7 @@ run s23 "$SZ" sign -z --key bad.private example.com in.zone o23.zone; expect "si
 cp bad.private kd/Kexample.com.+013+00099.private; cp kd/$ksk.key kd/Kexample.com.+013+00099.key
 run s24 "$SZ" sign -z --key kd/Kexample.com.+013+00099.private example.com in.zone o24.zone; expect "sign: a key file of the wrong size" 1 s24 'ECDSA private key'
 run s25 "$SZ" sign --key kd/$zsk.private example.com in.zone o25.zone; expect "sign: a zone-signing key only (the DNSKEY RRset has no self-signature of a key-signing key)" 1 s25 'No self-signed KSK DNSKEY found'
-run s26 "$SZ" sign --key kd/$ksk.private --mode split example.com in.zone o26.zone; expect "sign: -x with only a key-signing key (BIND: No non-KSK DNSKEY found)" 1 s26 'No non-KSK DNSKEY found; supply a ZSK or use'
+run s26 "$SZ" sign --key kd/$ksk.private --mode split example.com in.zone o26.zone; expect "sign: -x with only a key-signing key named: nothing signs the SOA (BIND: SOA is not signed)" 1 s26 'SOA is not signed'
 run s27 "$SZ" sign -z --key kd/$ksk.private --inception 20270101000000 --expiration 20261201000000 --now 1797100000 example.com in.zone o27.zone; expect "sign: expiration before inception" 1 s27 'expiration is not after the inception'
 run s28 "$SZ" sign -z --key kd/$ksk.private --inception bogus example.com in.zone o28.zone; expect "sign: a bad time" 2 s28 'bad time'
 printf '$ORIGIN example.com.\n$TTL 300\n@ IN NS ns1\n' > nosoa.zone
@@ -272,6 +274,7 @@ done
 run s32 "$SZ" sign -z --key kd/$ksk.private --no-verify --now $NOW example.com in.zone o32.zone; expect "sign --no-verify" 0 s32 'signed:'
 ! grep -q ', verified' s32 && pass "no verification message with --no-verify" || fail "--no-verify verified"
 printf '$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 hm 4294967295 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n' > wrap.zone
+grep -v '^;' kd/$ksk.key | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/' >> wrap.zone
 run s33 "$SZ" sign -z --json --serial increment --key kd/$ksk.private example.com wrap.zone o33.zone; expect "sign: serial 4294967295 + 1 is 1 (RFC 1982; never 0)" 0 s33 '"serial":1,"serial_old":4294967295'
 run s34 "$SZ" sign -z --json --serial unixtime --key kd/$ksk.private --now $NOW example.com in.zone o34.zone; expect "sign: serial unixtime" 0 s34 "\"serial\":$NOW,\"serial_old\":5"
 run s35 "$SZ" sign -z --json --serial date --key kd/$ksk.private --now 1797727379 example.com in.zone o35.zone; expect "sign: serial date (YYYYMMDD00)" 0 s35 '"serial":2026122000'
@@ -318,21 +321,40 @@ expect "--published-key: a key that is only published" 0 f8 'verified'
 run f9 "$SZ" sign -z --key kd/$ksk.private --published-key /nonexistent.key example.com in.zone of9.zone; expect "--published-key: no such file" 1 f9 'No such file'
 run f10 "$SZ" sign -z --key kd/$ksk.private --published-key nokey.txt example.com in.zone of10.zone; expect "--published-key: no DNSKEY in the file" 1 f10 'no DNSKEY record'
 
+echo "[TEST] the DNSKEY RRset of the input, the keys of the zone (BIND dnssec-signzone)"
+# no key named: the private keys of the DNSKEY RRset are looked for in the key directory (-K), below its descriptor in the sandbox
+run kz1 "$SZ" sign --json -K kd --now $NOW example.com in.zone okz1.zone
+expect "sign without keys: the keys of the zone's DNSKEY RRset from -K" 0 kz1 '"verified":true' '"sandbox":"(capsicum|none)"'
+[ "$(grep -c ' IN RRSIG DNSKEY ' okz1.zone)" = 2 ] && pass "the DNSKEY RRset is signed by both keys (the default mode)" || fail "keys of the zone: $(grep -c ' IN RRSIG DNSKEY ' okz1.zone) DNSKEY signatures"
+run kz2 "$SZ" sign -K /nonexistent example.com in.zone okz2.zone; expect "sign: the key directory does not exist" 1 kz2 'No such file'
+grep -v ' IN DNSKEY ' in.zone > nodk.zone
+run kz3 "$SZ" sign --key kd/$ksk.private --key kd/$zsk.private example.com nodk.zone okz3.zone; expect "sign: no DNSKEY at the apex (the keys named are not added)" 1 kz3 'failed to find keys at the zone apex: not found'
+# a key that is named but is not in the zone's DNSKEY RRset signs, and then the zone is refused (BIND: the DNSKEY RRset has no self-signed key)
+"$SZ" keygen -a 13 --dir kd example.com > kza 2>&1; xzsk=$(cat kza)
+run kz4 "$SZ" sign --key kd/$xzsk.private example.com in.zone okz4.zone; expect "sign: a key that is not in the DNSKEY RRset" 1 kz4 'No self-signed KSK DNSKEY found|SOA is not signed|No self-signed DNSKEY found'
+# BIND: a revoked key whose file is not there is looked for as the key it was before it was revoked
+{ grep -v ' IN DNSKEY ' in.zone; sed 's/ IN DNSKEY 257 /  IN DNSKEY 385 /' kd/$ksk.key | grep -v '^;' | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; grep -v '^;' kd/$zsk.key | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; } > inrvk.zone
+run kz5 "$SZ" sign -z -K kd --now $NOW example.com inrvk.zone okz5.zone
+expect "sign: the revoked key is found by the file of the key before it was revoked" 0 kz5 'verified'
+[ "$(grep -c ' IN RRSIG DNSKEY ' okz5.zone)" = 2 ] && pass "the revoked key and the zone-signing key sign the DNSKEY RRset" || fail "revoked key from the key directory"
+
 echo "[TEST] every algorithm"
+# a zone that has the DNSKEY of the key (the DNSKEY RRset is the input's)
+zone_with_key() { grep -v ' IN DNSKEY ' in.zone > "$2"; grep -v '^;' "kd/$1.key" | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/' >> "$2"; }
 for a in 8 13 14 15 16; do
-    "$SZ" keygen -a $a --ksk --dir kd example.com > ka 2>&1; k=$(cat ka)
-    run al "$SZ" sign -z --key kd/$k.private --now $NOW example.com in.zone oal.zone
+    "$SZ" keygen -a $a --ksk --dir kd example.com > ka 2>&1; k=$(cat ka); zone_with_key $k inal.zone
+    run al "$SZ" sign -z --key kd/$k.private --now $NOW example.com inal.zone oal.zone
     expect "sign with algorithm $a" 0 al 'verified'
 done
 if [ "${MLDSA:-0}" = 1 ]; then
-    "$SZ" keygen -a 18 --ksk --dir kd example.com > ka 2>&1; k=$(cat ka)
-    run al "$SZ" sign -z --key kd/$k.private --now $NOW example.com in.zone oal18.zone
+    "$SZ" keygen -a 18 --ksk --dir kd example.com > ka 2>&1; k=$(cat ka); zone_with_key $k inal18.zone
+    run al "$SZ" sign -z --key kd/$k.private --now $NOW example.com inal18.zone oal18.zone
     expect "sign with algorithm 18 (ML-DSA-44)" 0 al 'verified'
     grep -q ' IN DNSKEY 257 3 18 ' oal18.zone && pass "the DNSKEY has algorithm 18" || fail "DNSKEY 18"
-    "$SZ" sign -z --key kd/$k.private --now $NOW example.com in.zone oal18b.zone >/dev/null 2>&1
+    "$SZ" sign -z --key kd/$k.private --now $NOW example.com inal18.zone oal18b.zone >/dev/null 2>&1
     # hedged signatures differ from run to run (G1-D9), --deterministic repeats
-    "$SZ" sign -z --deterministic --key kd/$k.private --now $NOW --quiet example.com in.zone d1.zone 2>/dev/null
-    "$SZ" sign -z --deterministic --key kd/$k.private --now $NOW --quiet example.com in.zone d2.zone 2>/dev/null
+    "$SZ" sign -z --deterministic --key kd/$k.private --now $NOW --quiet example.com inal18.zone d1.zone 2>/dev/null
+    "$SZ" sign -z --deterministic --key kd/$k.private --now $NOW --quiet example.com inal18.zone d2.zone 2>/dev/null
     cmp -s d1.zone d2.zone && pass "--deterministic: the same zone twice" || fail "--deterministic differs"
     cmp -s oal18.zone oal18b.zone && fail "hedged ML-DSA signatures were the same twice" || pass "hedged ML-DSA signatures differ between runs"
 else
@@ -400,15 +422,17 @@ mkdir kf
 cp kd/$ksk.private kf/Kz0.private; sed 's/ IN DNSKEY 257 /  IN DNSKEY 1 /' kd/$ksk.key > kf/Kz0.key
 run f1 "$SZ" sign -z --key kf/Kz0.private example.com in.zone nof.zone; expect "sign: a key without the Zone Key bit" 1 f1 'DNSKEY flags 1' 'Zone Key bit'
 cp kd/$ksk.private kf/Krv.private; sed 's/ IN DNSKEY 257 /  IN DNSKEY 385 /' kd/$ksk.key > kf/Krv.key
-run f2 "$SZ" sign --key kf/Krv.private example.com in.zone nof.zone; expect "sign: an active revoked key-signing key alone (BIND: No non-KSK DNSKEY found)" 1 f2 'No non-KSK DNSKEY found'
+run f2 "$SZ" sign --key kf/Krv.private example.com in.zone nof.zone; expect "sign: an active revoked key-signing key alone signs the DNSKEY RRset only (BIND: SOA is not signed)" 1 f2 'SOA is not signed'
 cp kd/$ksk.private kf/Kres.private; sed 's/ IN DNSKEY 257 /  IN DNSKEY 768 /' kd/$ksk.key > kf/Kres.key
 run f3 "$SZ" sign -z --key kf/Kres.private example.com in.zone nof.zone; expect "sign: a key with a reserved flag bit" 1 f3 'reserved'
 "$SZ" keygen --dir kf example.com > kf.stem 2>/dev/null
 sed 's/ IN DNSKEY 256 /  IN DNSKEY 385 /' kf/$(cat kf.stem).key > rev385.key
 sed 's/ IN DNSKEY 256 /  IN DNSKEY 0 /' kf/$(cat kf.stem).key > zero.key
-run f4 "$SZ" sign --key kd/$ksk.private --key kd/$zsk.private --mode split --published-key rev385.key --now $NOW example.com in.zone of4.zone
+{ cat in.zone; grep -v '^;' rev385.key | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; } > inrev4.zone
+run f4 "$SZ" sign --key kd/$ksk.private --key kd/$zsk.private --mode split --now $NOW example.com inrev4.zone of4.zone
 expect "sign: a published revoked key-signing key that nothing signs with (BIND: not self signed)" 1 f4 'revoked KSK is not self signed'
-run f6 "$SZ" sign --key kd/$ksk.private --key kd/$zsk.private --key kf/Krv.private --mode split --now $NOW example.com in.zone of6.zone
+{ cat in.zone; grep -v '^;' kf/Krv.key | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; } > inrev6.zone
+run f6 "$SZ" sign --key kd/$ksk.private --key kd/$zsk.private --key kf/Krv.private --mode split --now $NOW example.com inrev6.zone of6.zone
 expect "sign: an active revoked key signs the DNSKEY RRset (RFC 5011 section 2.1)" 0 f6 'verified'
 [ "$(grep -c ' IN RRSIG DNSKEY ' of6.zone)" = 2 ] && [ "$(grep -c ' IN RRSIG SOA ' of6.zone)" = 1 ] && grep -q ' IN DNSKEY 385 3 13 ' of6.zone && pass "the revoked key is in the DNSKEY RRset and signs it only" || fail "revoked key: roles"
 run f5 "$SZ" sign --key kd/$ksk.private --key kd/$zsk.private --mode split --published-key zero.key --now $NOW example.com in.zone of5.zone

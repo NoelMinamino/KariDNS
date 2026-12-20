@@ -151,6 +151,13 @@ typedef struct zs_ctx {
     char soa_serial_text[16];
     uint32_t soa_ttl, soa_minimum, nsec_ttl, dnskey_ttl;
     bool dnskey_ttl_set;       /* the input has a DNSKEY RRset with a TTL (an explicit 0 is a TTL: RFC 2181 section 8) */
+    zone_canon_rr_t *dk_in;    /* the DNSKEY RRs of the input apex (canonical wire form; the RRset is kept, BIND) */
+    size_t n_dk_in;
+    zs_key_t own[ZS_MAX_KEYS]; /* the keys that keyload found for the DNSKEYs of the zone */
+    size_t nown;
+    const zs_key_t *keys;      /* the keys that sign: p->keys, or own */
+    size_t nkeys;
+    bool ksk_of_alg[256];      /* a key-signing key (SEP flag, or -k) that is not revoked exists for the algorithm: among the keys, the DNSKEY RRset */
 
     zd_zone_t z;
     zone_canon_rr_t *gen;      /* generated RRs (NSEC3PARAM, DNSKEY, NSEC / NSEC3, ZONEMD) */
@@ -286,7 +293,7 @@ static void do_job(zs_worker_t *w, zs_job_t *j) {
     zd_sig_range(c->cand, c->ncand, owner, olen, j->type, &lo, &hi);
     size_t rcap = 0;
     for (size_t ki = 0; ki < nk; ki++) {
-        const zs_key_t *k = &c->p->keys[kl[ki]];
+        const zs_key_t *k = &c->keys[kl[ki]];
         bool done = false;
         zd_rrsig_t h;
         if (!c->p->no_reuse)
@@ -337,12 +344,12 @@ static void do_job(zs_worker_t *w, zs_job_t *j) {
         zd_rrsig_t h;
         if (!zd_rrsig_parse(rd, rl, &h)) continue;
         const zs_key_t *k = NULL;
-        for (size_t i = 0; i < c->p->nkeys; i++)
-            if (c->p->keys[i].alg == h.alg && c->p->keys[i].tag == h.tag && c->p->keys[i].published) { k = &c->p->keys[i]; break; }
+        for (size_t i = 0; i < c->nkeys; i++)
+            if (c->keys[i].alg == h.alg && c->keys[i].tag == h.tag && c->keys[i].published) { k = &c->keys[i]; break; }
         if (!k) continue;                                       /* a key that is not in the zone: its signatures are removed (BIND -R) */
         bool required = false;
         for (size_t ki = 0; ki < nk; ki++)
-            if (&c->p->keys[kl[ki]] == k) required = true;
+            if (&c->keys[kl[ki]] == k) required = true;
         if (required) continue;
         if (!cand_ok(w, j, cd, k, false, &h)) continue;
         zs_res_t *r = res_add(j, 0, &rcap);
@@ -524,8 +531,9 @@ static bool collect(zs_ctx_t *c, zd_zone_t *z) {
     c->rrs = calloc(cap, sizeof(*c->rrs));
     c->cand_rr = calloc(cap, sizeof(*c->cand_rr));
     c->patched = calloc(cap, sizeof(*c->patched));
-    if (!c->rrs || !c->cand_rr || !c->patched) { emsg(c->err, c->errlen, "out of memory"); return false; }
-    size_t dnskey_in = 0, zonemd_in = 0, chain_in = 0;
+    c->dk_in = calloc(cap, sizeof(*c->dk_in));
+    if (!c->rrs || !c->cand_rr || !c->patched || !c->dk_in) { emsg(c->err, c->errlen, "out of memory"); return false; }
+    size_t zonemd_in = 0, chain_in = 0;
     bool have_soa = false;
     for (size_t i = 0; i < a->count; i++) {
         const dns_record_t *r = &a->records[i];
@@ -537,8 +545,9 @@ static bool collect(zs_ctx_t *c, zd_zone_t *z) {
         if (r->type_code == 47 || r->type_code == 50 || r->type_code == 51) { chain_in++; continue; }
         if (apex && r->type_code == 63) { zonemd_in++; continue; }
         if (apex && r->type_code == 48) {
-            dnskey_in++;
             if (!c->dnskey_ttl_set) { c->dnskey_ttl = r->ttl_value; c->dnskey_ttl_set = true; }
+            if (!zone_canon_rr(r, &c->dk_in[c->n_dk_in])) { emsg(c->err, c->errlen, "%s DNSKEY: the record cannot be encoded", r->name); return false; }
+            c->n_dk_in++;
             continue;
         }
         const dns_record_t *use = r;
@@ -576,7 +585,6 @@ static bool collect(zs_ctx_t *c, zd_zone_t *z) {
         c->rrs[c->nrr++] = rr;
     }
     if (!have_soa) { emsg(c->err, c->errlen, "the zone has no SOA record at the apex"); return false; }
-    if (dnskey_in) warnf(c, "%zu DNSKEY records of the input are replaced by the keys", dnskey_in);
     if (zonemd_in) warnf(c, "the ZONEMD of the input is %s", c->p->zonemd ? "made again" : "removed (--zonemd makes a new one)");
     if (chain_in) warnf(c, "%zu NSEC / NSEC3 / NSEC3PARAM records of the input are made again", chain_in);
     zd_sort_rrs(c->rrs, c->nrr);
@@ -637,20 +645,53 @@ static bool find_apex_soa(zs_ctx_t *c) {
 /* a key-signing key as BIND counts it (dnssec-signzone isksk()): the SEP flag, or named with -k */
 static bool key_is_ksk(const zs_key_t *k) { return (k->flags & ZD_KEYFLAG_SEP) || k->ksk_forced; }
 
+/* The keys that sign, the keys the zone has, and the roles (BIND 9.20 dnssec-signzone main(): loadzonekeys(), loadexplicitkeys(), warnifallksk()).  Called when the zone is read. */
 static bool setup_keys(zs_ctx_t *c) {
     const zs_params_t *p = c->p;
-    if (p->nkeys == 0 || p->nkeys > ZS_MAX_KEYS) { emsg(c->err, c->errlen, "no keys, or more than %d", ZS_MAX_KEYS); return false; }
+    if (p->nkeys > ZS_MAX_KEYS) { emsg(c->err, c->errlen, "no keys, or more than %d", ZS_MAX_KEYS); return false; }
+    c->keys = p->keys;
+    c->nkeys = p->nkeys;
+    if (p->nkeys == 0 && p->keyload) {
+        /* no keys named: the keys of the DNSKEY RRset of the zone that have a private key (loadzonekeys()) */
+        for (size_t i = 0; i < c->n_dk_in && c->nown < ZS_MAX_KEYS; i++) {
+            size_t rl;
+            const uint8_t *rd = zd_rr_rdata(&c->dk_in[i], &rl);
+            if (rl < 5 || rd[2] != 3 || !(((unsigned)rd[0] << 8 | rd[1]) & ZD_KEYFLAG_ZONE)) continue;
+            uint16_t tag = dns_dnssec_key_tag(rd, rl);
+            bool seen = false;
+            for (size_t j = 0; j < c->nown; j++) if (c->own[j].alg == rd[3] && c->own[j].tag == tag) seen = true;
+            if (seen) continue;
+            if (c->p->keyload(c->p->keyload_ud, rd[3], tag, rd, rl, &c->own[c->nown])) c->nown++;
+        }
+        c->keys = c->own;
+        c->nkeys = c->nown;
+    }
+    if (c->nkeys == 0) {
+        if (!p->no_check) { emsg(c->err, c->errlen, "No signing keys specified or found."); return false; }
+        warnf(c, "No keys specified or found");
+    }
     bool nonksk_in_zone = false;
-    for (size_t i = 0; i < p->nkeys; i++) {
-        const zs_key_t *k = &p->keys[i];
-        for (size_t j = i + 1; j < p->nkeys; j++)
-            if (p->keys[j].alg == k->alg && p->keys[j].tag == k->tag) {
+    for (size_t i = 0; i < c->nkeys; i++) {
+        const zs_key_t *k = &c->keys[i];
+        for (size_t j = i + 1; j < c->nkeys; j++)
+            if (c->keys[j].alg == k->alg && c->keys[j].tag == k->tag) {
                 emsg(c->err, c->errlen, "two keys have the algorithm %u and the key tag %u", k->alg, k->tag);
                 return false;
             }
         if (!k->published) continue;
         if (!dns_dnssec_alg_can_sign(k->alg)) { emsg(c->err, c->errlen, "algorithm %u cannot be used for signing", k->alg); return false; }
-        if (!(k->flags & ZD_KEYFLAG_SEP)) nonksk_in_zone = true;
+        if (p->add_keys && !(k->flags & ZD_KEYFLAG_SEP)) nonksk_in_zone = true;
+        if (k->published && !(k->flags & ZD_KEYFLAG_REVOKE) && key_is_ksk(k)) c->ksk_of_alg[k->alg] = true;
+    }
+    /* the DNSKEY RRset of the zone: BIND signs the one the input has (the keys named are not added to it) */
+    if (c->n_dk_in == 0 && !(p->add_keys && c->nkeys)) { emsg(c->err, c->errlen, "failed to find keys at the zone apex: not found"); return false; }
+    for (size_t i = 0; i < c->n_dk_in; i++) {
+        size_t rl;
+        const uint8_t *rd = zd_rr_rdata(&c->dk_in[i], &rl);
+        if (rl < 5) continue;
+        unsigned fl = (unsigned)rd[0] << 8 | rd[1];
+        if (!(fl & ZD_KEYFLAG_SEP)) nonksk_in_zone = true;
+        if ((fl & ZD_KEYFLAG_ZONE) && !(fl & ZD_KEYFLAG_REVOKE) && (fl & ZD_KEYFLAG_SEP)) c->ksk_of_alg[rd[3]] = true;
     }
     /* BIND 9.20 dnssec-signzone warnifallksk(): the DNSKEY RRset has a key without the SEP flag, or -z says the flag is to be ignored (-k plays no part here) */
     if (!nonksk_in_zone && p->mode != ZS_MODE_CSK) {
@@ -658,19 +699,15 @@ static bool setup_keys(zs_ctx_t *c) {
         warnf(c, "No non-KSK DNSKEY found; supply a ZSK or use '-z'.");
     }
     /* BIND 9.20 dnssec-signzone signset(): which of the signing keys signs what.  iszsk(): -z, or no key-signing key; isksk(): the SEP flag or -k.  A revoked key signs the DNSKEY RRset only (RFC 5011
-     * section 2.1).  The DNSKEY, CDS and CDNSKEY RRsets of the apex: a key signs when it is a key-signing key, or when no key-signing key of its algorithm (not revoked, active or not) exists,
+     * section 2.1).  The DNSKEY, CDS and CDNSKEY RRsets of the apex: a key signs when it is a key-signing key, or when no key-signing key of its algorithm (not revoked; named, or in the DNSKEY RRset) exists,
      * or when it is a zone-signing key and -x is not set. */
-    for (size_t i = 0; i < p->nkeys; i++) {
-        const zs_key_t *k = &p->keys[i];
+    for (size_t i = 0; i < c->nkeys; i++) {
+        const zs_key_t *k = &c->keys[i];
         if (!k->active) continue;
         if (!k->pkey) { emsg(c->err, c->errlen, "the active key %u has no private key", k->tag); return false; }
         bool ksk = key_is_ksk(k), revoked = (k->flags & ZD_KEYFLAG_REVOKE) != 0, zsk = p->mode == ZS_MODE_CSK || !ksk;
         if (!revoked && zsk) c->sign_norm[c->n_norm++] = i;
-        bool have_ksk = ksk;
-        for (size_t j = 0; j < p->nkeys && !have_ksk; j++) {
-            const zs_key_t *o = &p->keys[j];
-            if ((o->published || o->active) && o->alg == k->alg && !(o->flags & ZD_KEYFLAG_REVOKE) && key_is_ksk(o)) have_ksk = true;
-        }
+        bool have_ksk = ksk || c->ksk_of_alg[k->alg];
         if (ksk || !have_ksk || (zsk && p->mode != ZS_MODE_SPLIT)) {
             c->sign_dk[c->n_dk++] = i;
             if (!revoked) c->sign_cds[c->n_cds++] = i;
@@ -784,6 +821,8 @@ static void ctx_free(zs_ctx_t *c) {
     zone_canon_free(c->cand_rr, c->ncand_rr);
     free(c->cand);
     free(c->patched);
+    zone_canon_free(c->dk_in, c->n_dk_in);
+    for (size_t i = 0; i < c->nown; i++) zs_key_clear(&c->own[i]);
     zd_zone_free(&c->z);
     for (size_t i = 0; i < c->ngen; i++) free((void *)c->gen[i].wire);
     free(c->gen);
@@ -876,7 +915,7 @@ int zs_sign_zone(const zone_arena_t *arena, const char *domain, const zs_params_
     size_t nn3 = 0;
 
     if (p->zonemd != 0 && p->zonemd != 1 && p->zonemd != 2) { emsg(err, errlen, "ZONEMD: the hash algorithm is 1 (SHA-384) or 2 (SHA-512)"); goto out; }
-    if (!prepare_names(c) || !setup_keys(c) || !collect(c, &c->z)) goto out;
+    if (!prepare_names(c) || !collect(c, &c->z) || !setup_keys(c)) goto out;
     if (!find_apex_soa(c)) { emsg(err, errlen, "the SOA record is not complete"); goto out; }
     c->nsec_ttl = c->soa_ttl < c->soa_minimum ? c->soa_ttl : c->soa_minimum;     /* RFC 9077 sections 3.1 - 3.3 (BIND 9.20: the same) */
     if (!build_candidates(c)) goto out;
@@ -885,11 +924,26 @@ int zs_sign_zone(const zone_arena_t *arena, const char *domain, const zs_params_
     if (!types || !bm) { free(bm); emsg(err, errlen, "out of memory"); goto out; }
 
     /* ---- the generated RRs first (the array moves while it grows; the jobs point into it afterwards) ---- */
-    uint32_t dk_ttl = c->dnskey_ttl_set ? c->dnskey_ttl : c->soa_ttl;
+    /* the DNSKEY RRset: the input's (BIND keeps it as it is: the keys named are not added; TTL: the input's), and with smart signing (-S) the published keys it lacks (BIND: -T, else the SOA TTL) */
+    uint32_t dk_ttl = c->dnskey_ttl_set ? c->dnskey_ttl : p->dnskey_ttl_set ? p->dnskey_ttl : c->soa_ttl;
     size_t dk_first = c->ngen, ndk = 0;
-    for (size_t i = 0; i < p->nkeys; i++)
-        if (p->keys[i].published) {
-            if (!gen_add(c, c->apex, c->apex_len, 48, dk_ttl, p->keys[i].dnskey, p->keys[i].dnskey_len, NULL)) { free(bm); emsg(err, errlen, "out of memory"); goto out; }
+    for (size_t i = 0; i < c->n_dk_in; i++) {
+        size_t rl;
+        const uint8_t *rd = zd_rr_rdata(&c->dk_in[i], &rl);
+        if (!gen_add(c, c->apex, c->apex_len, 48, dk_ttl, rd, rl, NULL)) { free(bm); emsg(err, errlen, "out of memory"); goto out; }
+        ndk++;
+    }
+    if (p->add_keys)
+        for (size_t i = 0; i < c->nkeys; i++) {
+            if (!c->keys[i].published) continue;
+            bool have = false;
+            for (size_t j = 0; j < c->n_dk_in && !have; j++) {
+                size_t rl;
+                const uint8_t *rd = zd_rr_rdata(&c->dk_in[j], &rl);
+                have = rl == c->keys[i].dnskey_len && memcmp(rd, c->keys[i].dnskey, rl) == 0;
+            }
+            if (have) continue;
+            if (!gen_add(c, c->apex, c->apex_len, 48, dk_ttl, c->keys[i].dnskey, c->keys[i].dnskey_len, NULL)) { free(bm); emsg(err, errlen, "out of memory"); goto out; }
             ndk++;
         }
     qsort(c->gen + dk_first, ndk, sizeof(*c->gen), rr_cmp_sorted);

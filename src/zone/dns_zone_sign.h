@@ -55,9 +55,19 @@ void zs_key_clear(zs_key_t *k);
 typedef enum { ZS_MODE_DEFAULT = 0, ZS_MODE_SPLIT, ZS_MODE_CSK } zs_mode_t;
 typedef enum { ZS_SERIAL_KEEP = 0, ZS_SERIAL_INCREMENT, ZS_SERIAL_UNIXTIME, ZS_SERIAL_DATE } zs_serial_mode_t;   /* -N */
 
+/* The private key of a DNSKEY of the zone (the keys of the zone that were not named: BIND dnssec-signzone without keys on the command line finds them in the key directory): fills *out
+ * (zs_key_init(), active) and returns true, or returns false when there is none.  dnskey is the RDATA of the DNSKEY RR of the zone.  Called while the zone is read (in the sandbox: the
+ * process opened what it needs before). */
+typedef bool (*zs_keyload_t)(void *ud, uint8_t alg, uint16_t tag, const uint8_t *dnskey, size_t dnskey_len, zs_key_t *out);
+
 typedef struct {
-    zs_key_t *keys;
+    zs_key_t *keys;            /* the keys named on the command line; none (nkeys 0): the keys of the DNSKEY RRset that keyload finds */
     size_t nkeys;
+    zs_keyload_t keyload;
+    void *keyload_ud;
+    bool add_keys;             /* smart signing (-S): the published keys the DNSKEY RRset does not have are added to it; else the DNSKEY RRset is the input's, whatever the keys are (BIND) */
+    bool dnskey_ttl_set;       /* -T: the TTL of the DNSKEY RRs that are added to a zone without a DNSKEY RRset (else the SOA TTL) */
+    uint32_t dnskey_ttl;
     zs_mode_t mode;            /* which keys sign what: see zs_mode_t */
     bool no_check;             /* -P: what BIND checks before signing is a warning (the post-sign check is the caller's) */
     uint32_t now;              /* the clock (the validity of kept signatures, the serial) */

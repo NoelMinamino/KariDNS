@@ -349,7 +349,7 @@ static void warm_up(const zs_key_t *keys, size_t n) {
 }
 
 /* "capsicum" when the process is in capability mode, else "none" */
-static const char *enter_sandbox(const int *rw_fds, size_t nrw, const int *w_fds, size_t nw, int dir_fd) {
+static const char *enter_sandbox(const int *rw_fds, size_t nrw, const int *w_fds, size_t nw, int dir_fd, int key_dir_fd) {
 #ifdef __FreeBSD__
     cap_rights_t r;
     for (size_t i = 0; i < nrw; i++) {
@@ -360,6 +360,10 @@ static const char *enter_sandbox(const int *rw_fds, size_t nrw, const int *w_fds
         cap_rights_init(&r, CAP_LOOKUP, CAP_FSYNC, CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET, CAP_UNLINKAT);
         if (cap_rights_limit(dir_fd, &r) < 0) die("cap_rights_limit: %s", strerror(errno));
     }
+    if (key_dir_fd >= 0) {                             /* the key directory: key files are opened below it, nothing else */
+        cap_rights_init(&r, CAP_LOOKUP, CAP_READ, CAP_FSTAT, CAP_SEEK);
+        if (cap_rights_limit(key_dir_fd, &r) < 0) die("cap_rights_limit: %s", strerror(errno));
+    }
     (void)close(STDIN_FILENO);                         /* what was to be read from it has been read */
     for (size_t i = 0; i < nw; i++) {
         cap_rights_init(&r, CAP_WRITE, CAP_FSTAT, CAP_SEEK);
@@ -368,7 +372,7 @@ static const char *enter_sandbox(const int *rw_fds, size_t nrw, const int *w_fds
     if (cap_enter() < 0 && errno != ENOSYS) die("cap_enter: %s", strerror(errno));
     return cap_sandboxed() ? "capsicum" : "none";
 #else
-    (void)rw_fds; (void)nrw; (void)w_fds; (void)nw; (void)dir_fd;
+    (void)rw_fds; (void)nrw; (void)w_fds; (void)nw; (void)dir_fd; (void)key_dir_fd;
     return "none";
 #endif
 }
@@ -809,6 +813,10 @@ static char *key_sibling(const char *path, const char *ext) {
     return r;
 }
 
+static int g_kdfd = -1;                     /* the key directory (-K) */
+static const char *g_keyzone;               /* the zone name of the key file names */
+static dns_dnssec_key_t g_dirpk[ZS_MAX_KEYS];   /* the keys keyload_dir() found */
+static size_t g_ndirpk;
 static zs_key_t g_keys[ZS_MAX_KEYS];
 static dns_dnssec_key_t g_pk[ZS_MAX_KEYS];
 static size_t g_nkeys;
@@ -827,6 +835,8 @@ static void sign_cleanup(void) {
     }
     for (size_t i = 0; i < g_nkeys; i++) { zs_key_clear(&g_keys[i]); dns_dnssec_key_free(&g_pk[i]); }
     g_nkeys = 0;
+    for (size_t i = 0; i < g_ndirpk; i++) dns_dnssec_key_free(&g_dirpk[i]);
+    g_ndirpk = 0;
 }
 
 /* the base name of the output path; *dir is the directory (malloc'ed; "." for a name without one) */
@@ -837,6 +847,54 @@ static const char *split_out_path(const char *path, char **dir) {
     else { *dir = strndup(path, (size_t)(slash - path)); }
     if (!*dir) die("out of memory");
     return slash ? slash + 1 : path;
+}
+
+/* The key directory (-K): the private key of a DNSKEY of the zone is K<zone>+aaa+ttttt.private there (BIND dnssec-signzone without keys on the command line).  The directory was opened
+ * before the sandbox; here the file is opened below it. */
+static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t rl, unsigned flags, dns_dnssec_key_t *k) {
+    char name[600];
+    snprintf(name, sizeof(name), "K%s+%03u+%05u.private", g_keyzone, alg, tag);
+    int fd = openat(g_kdfd, name, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    size_t tl = 0;
+    char *text = read_fd_all(fd, SZ_KEYS_MAX, &tl);
+    close(fd);
+    if (!text) return false;
+    char err[SZ_ERR];
+    bool ok = dns_dnssec_key_parse(text, tl, NULL, k, err, sizeof(err)) == 0;
+    OPENSSL_cleanse(text, tl);
+    free(text);
+    if (!ok) { warnf("%s: %s", name, err); return false; }
+    uint8_t mine[DNSSEC_DNSKEY_RDATA_MAX];
+    size_t ml = dns_dnssec_dnskey_rdata(k->pkey, k->algorithm, (uint16_t)flags, mine, sizeof(mine));
+    if (k->algorithm != alg || ml != rl || memcmp(mine + 4, rd + 4, rl - 4) != 0) {         /* (the flags may differ: the key is the key by its public part) */
+        warnf("%s: it is not the key of the DNSKEY of the zone", name);
+        dns_dnssec_key_free(k);
+        return false;
+    }
+    return true;
+}
+
+static bool keyload_dir(void *ud, uint8_t alg, uint16_t tag, const uint8_t *rd, size_t rl, zs_key_t *out) {
+    (void)ud;
+    if (g_kdfd < 0 || g_ndirpk >= ZS_MAX_KEYS) return false;
+    unsigned flags = (unsigned)rd[0] << 8 | rd[1];
+    dns_dnssec_key_t *k = &g_dirpk[g_ndirpk];
+    bool found = try_key_file(alg, tag, rd, rl, flags, k);
+    if (!found && (flags & ZD_KEYFLAG_REVOKE)) {
+        /* BIND: a revoked key whose file is not there may have been revoked by named: the file of the key as it was before (dns_dnssec_keylistfromrdataset) */
+        uint8_t un[DNSSEC_DNSKEY_RDATA_MAX];
+        memcpy(un, rd, rl);
+        un[0] = (uint8_t)((flags & ~(unsigned)ZD_KEYFLAG_REVOKE) >> 8);
+        un[1] = (uint8_t)(flags & ~(unsigned)ZD_KEYFLAG_REVOKE);
+        found = try_key_file(alg, dns_dnssec_key_tag(un, rl), rd, rl, flags, k);
+    }
+    if (!found) return false;
+    report_key_warnings(k);
+    char err[SZ_ERR];
+    if (!zs_key_init(out, k->pkey, k->algorithm, (uint16_t)flags, NULL, 0, true, true, err, sizeof(err))) { warnf("%s", err); dns_dnssec_key_free(k); return false; }
+    g_ndirpk++;
+    return true;
 }
 
 static void add_private_key(const char *text, size_t tl, unsigned flags, bool active, bool published, const char *what) {
@@ -896,8 +954,13 @@ static int cmd_sign(int argc, char **argv) {
     unsigned threads = 1;
     int c;
     optind = 1;
-    while ((c = getopt_long(argc, argv, "hk:xzP", lo, NULL)) != -1) {
+    const char *keydir = ".";
+    bool have_keyttl = false;
+    uint32_t keyttl = 0;
+    while ((c = getopt_long(argc, argv, "hk:xzPK:T:", lo, NULL)) != -1) {
         switch (c) {
+        case 'K': keydir = optarg; break;
+        case 'T': keyttl = (uint32_t)opt_uint("-T", optarg, 0x7FFFFFFFu); have_keyttl = true; break;
         case O_KEY: kf_add(&kf, optarg, false); break;
         case 'k': kf_add(&kf, optarg, true); break;
         case 'x': mode = ZS_MODE_SPLIT; break;
@@ -957,8 +1020,8 @@ static int cmd_sign(int argc, char **argv) {
     if (!have_inc) inception = now - 3600;                      /* BIND 9.20: now - 1 hour (measured) */
     if (!have_exp) expiration = have_validity ? (uint32_t)(now + validity) : (uint32_t)(inception + 2592000u);   /* BIND 9.20: 30 days after the start */
     if (!have_refresh) refresh = (uint32_t)((uint32_t)(expiration - inception) / 4);     /* BIND 9.20: a quarter of the validity */
-    if (kf.nfiles == 0 && pubkf.nfiles == 0 && keys_fd < 0) usage_error("no keys: --key, --published-key or --keys-fd");
     char *zone = zone_abs(argv[optind]);
+    g_keyzone = zone;
     const char *inpath = argv[optind + 1], *outpath = argv[optind + 2];
     if (strcmp(outpath, "-") == 0) usage_error("the output must be a file (it is read back and verified)");
 
@@ -998,6 +1061,10 @@ static int cmd_sign(int argc, char **argv) {
     kf_free(&kf);
     kf_free(&pubkf);
     warm_up(g_keys, g_nkeys);
+    if (g_nkeys == 0) {                                 /* no key named: the keys of the DNSKEY RRset of the zone are looked for in the key directory (opened here: in the sandbox it is all that is left of it) */
+        g_kdfd = open(keydir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (g_kdfd < 0) die("%s: %s", keydir, strerror(errno));
+    }
 
     /* the output: a new file in the directory of the output path, renamed over it when the zone is signed and verified (rename(2) is atomic: a run that fails
      * leaves what was there; a symbolic link is replaced, never followed).  The directory is opened here: in the sandbox it is all that is left of the file system. */
@@ -1040,7 +1107,7 @@ static int cmd_sign(int argc, char **argv) {
     setvbuf(out, outbuf, _IOFBF, sizeof(outbuf));
     (void)fflush(stdout);
     const int rw[1] = { outfd }, wr[2] = { 1, 2 };
-    const char *sandbox = enter_sandbox(rw, 1, wr, 2, dfd);
+    const char *sandbox = enter_sandbox(rw, 1, wr, 2, dfd, g_kdfd);
 
     zone_arena_t arena;
     load_zone_text(in, inlen, zone, &arena, inpath);
@@ -1048,6 +1115,9 @@ static int cmd_sign(int argc, char **argv) {
     memset(&p, 0, sizeof(p));
     p.keys = g_keys;
     p.nkeys = g_nkeys;
+    if (g_kdfd >= 0) p.keyload = keyload_dir;
+    p.dnskey_ttl_set = have_keyttl;
+    p.dnskey_ttl = keyttl;
     p.mode = mode;
     p.no_check = noverify;
     p.now = now;
@@ -1167,7 +1237,7 @@ static int cmd_verify(int argc, char **argv) {
     if (!text) die("%s: %s", argv[optind + 1], strerror(errno));
     (void)fflush(stdout);
     const int wr[2] = { 1, 2 };
-    const char *sandbox = enter_sandbox(NULL, 0, wr, 2, -1);
+    const char *sandbox = enter_sandbox(NULL, 0, wr, 2, -1, -1);
     zone_arena_t arena;
     load_zone_text(text, len, zone, &arena, argv[optind + 1]);
     zv_params_t vp = { .now = now, .ignore_kskflag = vz, .keyset_kskonly = vx, .info = (vq || json) ? NULL : info_cb };
@@ -1195,7 +1265,7 @@ static int cmd_selftest_sandbox(void) {
     process_init();
     (void)fflush(stdout);
     const int wr[2] = { 1, 2 };
-    const char *sb = enter_sandbox(NULL, 0, wr, 2, -1);
+    const char *sb = enter_sandbox(NULL, 0, wr, 2, -1, -1);
     int fd = open("/etc/passwd", O_RDONLY);
     int e = errno;
     if (fd >= 0) close(fd);

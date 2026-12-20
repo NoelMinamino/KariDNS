@@ -85,6 +85,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     p.keys = g_zk;
     p.nkeys = (o & 0x20) ? 2 : 1;
     p.mode = ZS_MODE_CSK;
+    p.add_keys = true;                                   /* the zones of the fuzzer have no DNSKEY RRset: the keys make it */
     p.now = NOW;
     p.inception = NOW - 3600;
     p.expiration = NOW + 2592000;

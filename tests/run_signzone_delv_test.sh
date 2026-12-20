@@ -73,6 +73,7 @@ EOF
         nsec3salt) copt="--nsec3 --salt AABBCC --iterations 3" ;;
         optout) copt="--nsec3 --opt-out" ;;
     esac
+    { grep -v '^;' "$W/$z.k/$ksk.key"; grep -v '^;' "$W/$z.k/$zsk.key"; } | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/' >> "$W/$z.in"        # the DNSKEY RRset is the input's (BIND)
     # shellcheck disable=SC2086
     "$SZ" sign --quiet $copt --mode split --key "$W/$z.k/$ksk.private" --key "$W/$z.k/$zsk.private" --now $NOW "$z" "$W/$z.in" "$W/$z.signed" 2>"$W/$z.err" ||
         { bad "$z: karidns-signzone failed: $(head -3 "$W/$z.err")"; continue; }

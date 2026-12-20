@@ -45,9 +45,11 @@ a.b IN TXT "ent"
 MiXed.Case IN A 192.0.2.7
 Z
 NOW=$(perl -e 'print time')
+# the DNSKEY RRset is the input's (BIND dnssec-signzone): the two keys are in the zone
+{ cat in.zone; for k in $KSK $ZSK; do grep -v '^;' $k.key | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; done; } > in.keyed.zone
 one() {    # NAME  sign-options...
     name=$1; shift
-    "$SZ" sign --quiet "$@" --now $NOW example.com in.zone $name.zone 2>$name.err || { fail "$name: signing failed"; cat $name.err; return 1; }
+    "$SZ" sign --quiet "$@" --now $NOW example.com in.keyed.zone $name.zone 2>$name.err || { fail "$name: signing failed"; cat $name.err; return 1; }
     perl "$HERE/signzone_mldsa_oracle.pl" --openssl "$OSSL" --expect-signed 'example.com./SOA,example.com./DNSKEY,sec.example.com./DS,www.example.com./A,*.w.example.com./A' \
         --expect-unsigned 'sub.example.com./NS,sec.example.com./NS,ns.sub.example.com./A' example.com. $name.zone > $name.oracle 2>&1
     rc=$?

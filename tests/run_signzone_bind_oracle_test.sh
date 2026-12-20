@@ -78,7 +78,7 @@ run_case() {
           optout)    b3="-3 - -A"; o3="--nsec3 --opt-out";;
       esac
       dnssec-signzone -q -o $ZONE -N keep -O full -f bind.out -s $INC -e $EXP -j 0 $bflag $b3 bind.in $keys >bind.log 2>&1 || { echo "bind signing failed"; cat bind.log; exit 4; }
-      "$SZ" sign --quiet $kargs --mode $mode --inception $INC --expiration $EXP --now $NOW --serial keep $o3 $ZONE "$zsrc" ours.out 2>ours.log || { echo "ours failed"; cat ours.log; exit 5; }
+      "$SZ" sign --quiet $kargs --mode $mode --inception $INC --expiration $EXP --now $NOW --serial keep $o3 $ZONE bind.in ours.out 2>ours.log || { echo "ours failed"; cat ours.log; exit 5; }
       exit 0
     ); rc=$?
     case $rc in 3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && { fail "$name: dnssec-keygen cannot make a $alg key (KARIDNS_REQUIRE_BIND_ORACLE is set)"; return; }; echo "  SKIP: $name (dnssec-keygen cannot make a $alg key)"; return;; 4|5) fail "$name: signing failed"; return;; esac
@@ -125,8 +125,10 @@ fi
     "$SZ" key import $r.private $r.key > rsa.content 2> rsa.err || exit 7
     grep -q 'fewer than 2048 bits' rsa.err || exit 8
     mkdir back; "$SZ" key export --flags 257 --dir back $ZONE ksk.content > back.stem || exit 9
-    "$SZ" sign -z --quiet --key back/$(cat back.stem).private --now $NOW $ZONE "$ZONE_SRC" signed.out 2>sign.err || exit 10
-    "$SZ" sign -z --quiet --key $r.private --now $NOW $ZONE "$ZONE_SRC" rsa.out 2>rsa.err2 || exit 11
+    { cat "$ZONE_SRC"; grep -v '^;' back/$(cat back.stem).key | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; } > in.back
+    { cat "$ZONE_SRC"; grep -v '^;' $r.key | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; } > in.rsa
+    "$SZ" sign -z --quiet --key back/$(cat back.stem).private --now $NOW $ZONE in.back signed.out 2>sign.err || exit 10
+    "$SZ" sign -z --quiet --key $r.private --now $NOW $ZONE in.rsa rsa.out 2>rsa.err2 || exit 11
     "$SZ" verify -z --now $NOW $ZONE rsa.out > /dev/null 2>&1 || exit 12
     exit 0
 ); rc=$?
@@ -148,9 +150,9 @@ esac
     nrole=0; frole=0
     # role NAME "FLAGS" "KEYS" ["KSKKEYS"]: KEYS are given to both; KSKKEYS are given with -k
     role() {
-        name=$1; flags=$2; keys=$3; kskkeys=${4:-}
+        name=$1; flags=$2; keys=$3; kskkeys=${4:-}; inzone=${5-$keys $kskkeys}
         cp "$ZONE_SRC" in.$name
-        for k in $keys $kskkeys; do sed "s/ IN DNSKEY/ 3600 IN DNSKEY/" $k.key | grep -v '^;' >> in.$name; done
+        for k in $inzone; do sed "s/ IN DNSKEY/ 3600 IN DNSKEY/" $k.key | grep -v '^;' >> in.$name; done
         bk=""; ok=""
         for k in $keys; do bk="$bk $k"; ok="$ok --key $k.private"; done
         bargs="$flags"; oargs="$flags"
@@ -181,6 +183,10 @@ esac
     role r5 "" "$k1 $z1 $z2"             # algorithm 14 without a key-signing key: both modes check
     role r5x "-x" "$k1 $z1 $z2"        # ... with -x the zone-signing key of algorithm 14 signs the DNSKEY RRset
     role r6 "" "$k1" "$z1"               # -k: a zone-signing key named as a key-signing key; nothing signs the SOA
+    role r7 "" "" "" "$k1 $z1"            # no key named: the keys of the DNSKEY RRset, found in the key directory
+    role r7x "-x" "" "" "$k1 $z1 $k2 $z2"
+    role r8 "" "$z1" "" "$k1 $z1"         # a key named, the other key of the zone is a public key only: -x ... default: the key-signing key is not there to sign (BIND: the DNSKEY RRset has no self-signed KSK)
+    role r9 "" "$k1 $z1" "" "$k1"         # the zone's DNSKEY RRset lacks a key that signs: BIND signs anyway and then finds the DNSKEY RRset not signed by a key of it
     echo "$nrole $frole" > roles.count
     exit 0
 ); rc=$?

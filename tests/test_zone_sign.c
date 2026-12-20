@@ -137,6 +137,7 @@ static void base_params(zs_params_t *p, size_t first, size_t n) {
     p->keys = &g_zk[first];
     p->nkeys = n;
     p->mode = ZS_MODE_CSK;
+    p->add_keys = true;                      /* the DNSKEY RRset is made of the keys (as with BIND -S): most of the zones of the tests have no DNSKEY */
     p->now = T0;
     p->inception = T0 - 3600;
     p->expiration = T0 + 2592000;
@@ -900,7 +901,6 @@ static void test_shapes(void) {
         "unk IN TYPE65280 \\# 4 01020304\n"
         "x IN NS ns.elsewhere.net.\nns.x IN A 192.0.2.77\n"
         "nsec3param-in IN TXT \"kept as data\"\n"
-        "@ IN DNSKEY 257 3 15 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
         "@ IN NSEC3PARAM 1 0 0 -\n"
         "@ IN ZONEMD 1 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899\n";
     sinkc_t sc = { 0 };
@@ -915,7 +915,7 @@ static void test_shapes(void) {
     CHECK(!has_line(o, "ns.x.example.com.", " RRSIG") && !has_line(o, "x.example.com. 600 IN RRSIG NS", NULL));
     CHECK(st.duplicates == 2 && count(o, "dup.example.com. 600 A 192.0.2.5\n") + count(o, "DUP.example.com. 600 A 192.0.2.5\n") == 1);        /* three equal RRs: written once */
     CHECK(has(o, "TYPE65280 \\# 4 01020304") && has_line(o, "unk.example.com. 600 IN RRSIG TYPE65280", NULL));
-    CHECK(count(o, " IN NSEC3PARAM ") == 0 && count(o, "ZONEMD") == 0 && count(o, " IN DNSKEY ") == 1);            /* the input's chain parameter, ZONEMD, DNSKEY are replaced */
+    CHECK(count(o, " IN NSEC3PARAM ") == 0 && count(o, "ZONEMD") == 0&& count(o, " IN DNSKEY ") == 1);            /* the input's chain parameter and ZONEMD are replaced */
     CHECK(sc.warns >= 3);
     CHECK(has(o, "nsec3param-in.example.com. 600 TXT \"kept as data\"\n"));
     zv_stats_t vs;
@@ -1363,7 +1363,7 @@ static void test_engine_errors(void) {
     } while (0)
     zs_params_t q = p;
     q.nkeys = 0;
-    RUN(ZSMALL, &q, "no keys");
+    RUN(ZSMALL, &q, "No signing keys specified or found.");
     q = p;
     q.nkeys = ZS_MAX_KEYS + 1;
     RUN(ZSMALL, &q, "no keys, or more than");
@@ -1743,7 +1743,19 @@ static void test_review_misc(void) {
     zv_stats_t vs;
 
     /* L3: an explicit TTL 0 of the DNSKEY RRset of the input is a TTL (RFC 2181 section 8), not "none given" */
-    char *z0 = replace_once(ZSMALL, "ns1 IN A 192.0.2.1\n", "ns1 IN A 192.0.2.1\n@ 0 IN DNSKEY 257 3 13 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\n");
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    char *dkl = find_line(sc.out.p, "example.com. 3600 IN DNSKEY ", NULL);               /* the DNSKEY of the key, as the input has it, with TTL 0 */
+    CHECK(dkl);
+    char *dk0 = replace_once(dkl, "example.com. 3600 IN DNSKEY ", "example.com. 0 IN DNSKEY ");
+    free(sc.out.p);
+    memset(&sc, 0, sizeof(sc));
+    tbuf_t zin = { 0 };
+    tb_add(&zin, ZSMALL, strlen(ZSMALL));
+    tb_add(&zin, dk0, strlen(dk0));
+    tb_add(&zin, "\n", 1);
+    char *z0 = zin.p;
+    free(dkl);
+    free(dk0);
     CHECK(do_sign(z0, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
     CHECK(count(sc.out.p, "example.com. 0 IN DNSKEY ") == 1 && has_line(sc.out.p, "example.com. 0 IN RRSIG DNSKEY ", NULL));
     free(sc.out.p);
@@ -2044,6 +2056,103 @@ static void test_verify_modes(void) {
     reset_keys();
 }
 
+/* The DNSKEY RRset of the input is the zone's (BIND 9.20 dnssec-signzone: it is kept as it is, with its TTL; the keys named are not added to it; the keys of a zone with no keys named
+ * are the ones the key directory has; a zone without a DNSKEY RRset is refused; -T only for a zone that has none (smart signing)) */
+static bool kl_find(void *ud, uint8_t alg, uint16_t tag, const uint8_t *dnskey, size_t dnskey_len, zs_key_t *out) {
+    (void)ud;
+    for (size_t i = 0; i < g_nk; i++)
+        if (g_zk[i].active && g_zk[i].alg == alg && g_zk[i].tag == tag && g_zk[i].dnskey_len == dnskey_len && memcmp(g_zk[i].dnskey, dnskey, dnskey_len) == 0) {      /* (w: no private key) */
+            char err[128];
+            return zs_key_init(out, g_pk[i].pkey, alg, g_zk[i].flags, NULL, 0, true, true, err, sizeof(err));
+        }
+    return false;
+}
+
+static void test_dnskey_input(void) {
+    printf("[TEST] the DNSKEY RRset of the input is kept; the keys named are not added; no DNSKEY RRset is an error; keys from a key directory; -T...\n");
+    reset_keys();
+    size_t k = add_gen(13, 257, true, true), z = add_gen(13, 256, true, true), w = add_gen(13, 256, false, true);
+    zs_params_t p;
+    base_params(&p, k, 2);
+    p.add_keys = false;
+    p.mode = ZS_MODE_DEFAULT;
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    char err[256] = "";
+    /* the input: the zone and a DNSKEY RRset of three keys (TTL 7200), one of which nobody has the private key of */
+    tbuf_t in = { 0 };
+    tb_add(&in, ZSMALL, strlen(ZSMALL));
+    for (size_t i = 0; i < 3; i++) {
+        size_t idx = i == 0 ? k : i == 1 ? z : w;
+        char line[800], b64[400];
+        zd_b64_encode(g_zk[idx].dnskey + 4, g_zk[idx].dnskey_len - 4, b64);
+        int n = snprintf(line, sizeof(line), "@ 7200 IN DNSKEY %u 3 %u %s\n", g_zk[idx].flags, g_zk[idx].alg, b64);
+        tb_add(&in, line, (size_t)n);
+    }
+    CHECK(do_sign(in.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, "example.com. 7200 IN DNSKEY ") == 3 && count(sc.out.p, " IN DNSKEY ") == 3);
+    CHECK(count(sc.out.p, "example.com. 7200 IN RRSIG DNSKEY ") == 2 && who(sc.out.p, "DNSKEY", &g_zk[w]) == 0);          /* the key nobody has the private key of signs nothing */
+    zv_stats_t vs;
+    g_vz = false;
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
+    g_vz = true;
+    char *kept = strdup(sc.out.p);
+    free(sc.out.p);
+    /* no key named: the keys that the callback finds (k and z, not w) are the signing keys */
+    p.keys = NULL;
+    p.nkeys = 0;
+    p.keyload = kl_find;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(in.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, "example.com. 7200 IN RRSIG DNSKEY ") == 2 && who(sc.out.p, "SOA", &g_zk[z]) == 1 && who(sc.out.p, "SOA", &g_zk[k]) == 0);
+    free(sc.out.p);
+    p.keyload = NULL;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(in.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == -1 && has(err, "No signing keys specified or found."));
+    free(sc.out.p);
+    p.no_check = true;                                                  /* -P: the same as a warning, and a zone that is not signed at all */
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(in.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && st.sigs_new == 0);
+    free(sc.out.p);
+    p.no_check = false;
+    /* a zone without a DNSKEY RRset: refused, the keys named are not added */
+    base_params(&p, k, 2);
+    p.add_keys = false;
+    p.mode = ZS_MODE_DEFAULT;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == -1 && has(err, "failed to find keys at the zone apex: not found"));
+    free(sc.out.p);
+    /* a key named that the zone's DNSKEY RRset lacks signs (and the verifier then finds no self-signed key of the RRset) */
+    size_t x = add_gen(13, 256, true, true);
+    p.keys = &g_zk[x];
+    p.nkeys = 1;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(in.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN DNSKEY ") == 3 && who(sc.out.p, "SOA", &g_zk[x]) == 1);                  /* (x is not added to the RRset) */
+    g_vz = false;
+    tbuf_t m = { 0 };
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, &m) == 0 || has(m.p, "No self-signed"));
+    free(m.p);
+    g_vz = true;
+    free(sc.out.p);
+    /* -T and the TTL of the DNSKEY RRs a smart signing adds: the SOA TTL (3600), -T, and the TTL of the RRset that is there (7200) */
+    base_params(&p, k, 2);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && count(sc.out.p, "example.com. 3600 IN DNSKEY ") == 2);
+    free(sc.out.p);
+    p.dnskey_ttl_set = true;
+    p.dnskey_ttl = 777;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && count(sc.out.p, "example.com. 777 IN DNSKEY ") == 2);
+    free(sc.out.p);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(in.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && count(sc.out.p, "example.com. 7200 IN DNSKEY ") == 3);          /* a zone that has the RRset keeps its TTL */
+    free(sc.out.p);
+    free(kept);
+    free(in.p);
+    reset_keys();
+}
+
 int main(void) {
     OPENSSL_init_crypto(0, NULL);
     {
@@ -2067,6 +2176,7 @@ int main(void) {
     test_cds_split();
     test_roles();
     test_verify_modes();
+    test_dnskey_input();
     test_key_flags();
     test_review_misc();
     test_classification();
