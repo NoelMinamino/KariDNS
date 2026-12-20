@@ -181,6 +181,27 @@ fi
 
 echo ""
 echo "=========================================="
+echo "Step 2c: karidns-signzone-asan (the signzone tests on the ASan/UBSan build)"
+echo "=========================================="
+# every test of karidns-signzone on the sanitizer build (it does not enter capability mode: a report must be printed, not hang; see enter_sandbox());
+# the tests that compare with BIND SKIP (or fail with KARIDNS_REQUIRE_BIND_ORACLE=1) as they do on the normal build
+[ -x karidns-signzone-asan ] || kari_make karidns-signzone-asan >/dev/null 2>&1
+if [ -x karidns-signzone-asan ]; then
+    for t in run_signzone_test run_signzone_bind_oracle_test run_signzone_verify_bind_test run_signzone_chain_bind_test run_signzone_keys_bind_test run_signzone_mldsa_oracle_test run_signzone_delv_test; do
+        SIGNZONE=$(pwd)/karidns-signzone-asan sh tests/$t.sh > $OUT/$t.asan.log 2>&1
+        if [ $? -eq 0 ]; then
+            log_ok "karidns-signzone-asan ($t)"
+        else
+            log_fail "karidns-signzone-asan ($t, see $OUT/$t.asan.log)"
+            tail -5 $OUT/$t.asan.log
+        fi
+    done
+else
+    log_fail "karidns-signzone-asan could not be built"
+fi
+
+echo ""
+echo "=========================================="
 echo "Step 3: karidns-asan / karidns-tsan quick start-query-stop"
 echo "=========================================="
 for variant in asan tsan; do

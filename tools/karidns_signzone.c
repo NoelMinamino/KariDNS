@@ -505,8 +505,12 @@ static const char *enter_sandbox(const int *rw_fds, size_t nrw, const int *w_fds
         cap_rights_init(&r, CAP_WRITE, CAP_FSTAT, CAP_SEEK);
         if (cap_rights_limit(w_fds[i], &r) < 0 && errno != EBADF) die("cap_rights_limit: %s", strerror(errno));
     }
-#ifdef KARIDNS_COVERAGE_LINKAGE
-    return "none";                                      /* a coverage build does not enter capability mode: the counters of what runs after it could not be written out (every other build runs the same tests in it) */
+#if defined(KARIDNS_COVERAGE_LINKAGE) || defined(SANITIZER_BUILD)
+    /* A coverage build does not enter capability mode: the counters of what runs after it could not be written out (every other build runs the same tests in it).  Nor does a sanitizer
+     * build (-DSANITIZER_BUILD, make karidns-signzone-asan / -tsan, never the binary that is installed): after cap_enter() a report needs the symbolizer (fork + exec) and the
+     * process maps (sysctl), which capability mode refuses, so it hangs or dies in a CHECK instead of printing the error.  What it checks runs in the same order; the sandbox is
+     * the Capsicum test of the other builds. */
+    return "none";
 #else
     if (cap_enter() < 0 && errno != ENOSYS) die("cap_enter: %s", strerror(errno));
     return cap_sandboxed() ? "capsicum" : "none";
