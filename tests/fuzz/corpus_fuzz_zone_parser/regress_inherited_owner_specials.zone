@@ -1,0 +1,17 @@
+$ORIGIN example.com.
+$TTL 300
+@ IN SOA ns1 hm 1 7200 3600 1209600 300
+@ IN NS ns1
+ns1 IN A 192.0.2.1
+q\"x IN A 192.0.2.2
+	IN TXT "t"
+q\(x IN A 192.0.2.2
+	IN TXT "t"
+q\)x IN A 192.0.2.2
+	IN TXT "t"
+q\;x IN A 192.0.2.2
+	IN TXT "t"
+q\@x IN A 192.0.2.2
+	IN TXT "t"
+q\$x IN A 192.0.2.2
+	IN TXT "t"

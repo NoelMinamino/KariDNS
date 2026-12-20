@@ -2369,7 +2369,8 @@ PROCESS_RECORD:
   if (!pdns_type) {
     const bool svc = rec->type_code == 64 || rec->type_code == 65;
     const int last = txt_wire_from >= 0 ? txt_wire_to : field_idx;   /* (the ALIAS / LUA rewrite has other rdata[] than the fields) */
-    for (int k = 0; k < last; k++) {
+    /* (an inherited owner is the name of the record before, written without the escapes of a zone file: a '"' in it is a label octet, not a quote of this line) */
+    for (int k = owner_inherited ? 1 : 0; k < last; k++) {
       if (!fields[k] || field_quoted[k] || (svc && k >= rdata_first + 2)) continue;
       const char *q = fields[k];
       while (*q && *q != '"') q += (*q == '\\' && q[1]) ? 2 : 1;

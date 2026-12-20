@@ -1970,6 +1970,19 @@ static void test_review_owner_a6_and_error_offset(void) {
     assert(zt_count(&z, NULL, 16) == 2);                          /* both TXT records: the second line is not a directive */
     zt_free(&z);
 
+    /* an owner with a quote, a parenthesis, ';', '@' or '$' in a label (written \" \( \) \; \@ \$) that the next line takes over: the owner kept by the reader has the octet
+     * itself, which is no quote of the line that takes it (BIND dnssec-signzone -O text writes such a zone) */
+    static const char *const specials[] = { "q\\\"x", "q\\(x", "q\\)x", "q\\;x", "q\\@x", "q\\$x" };
+    for (size_t i = 0; i < sizeof(specials) / sizeof(specials[0]); i++) {
+        char sp[512];
+        snprintf(sp, sizeof(sp), "$ORIGIN example.\n$TTL 300\n@ IN SOA ns.example. h.example. 1 7200 3600 1209600 300\n@ IN NS ns.example.\n%s IN A 192.0.2.2\n\tIN TXT \"t\"\n", specials[i]);
+        zt_load(&z, sp);
+        if (z.rc < 0) printf("  owner %s: %s\n", specials[i], z.err.error_message ? z.err.error_message : "?");
+        ASSERT_PARSED(&z);
+        assert(zt_count(&z, NULL, 16) == 1 && zt_count(&z, NULL, 1) == 1);
+        zt_free(&z);
+    }
+
     char a6text[1024];
     snprintf(a6text, sizeof(a6text), "%sh IN A6 128 pfx\nh2 IN A6 64 ::1 pfx\nh3 IN A6 128 a\\.b\nh4 IN A6 0 ::1\n", SOA_HEAD);
     zt_load(&z, a6text);
