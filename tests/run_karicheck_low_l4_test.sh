@@ -127,8 +127,9 @@ K='AwEAAQ=='
 zone_case alg17     0 "!unknown DNSSEC algorithm" "k DNSKEY 257 3 17 $K"
 zone_case alg23     0 "!unknown DNSSEC algorithm" "k DNSKEY 257 3 23 $K"
 zone_case alg252    0 "!unknown DNSSEC algorithm" "k DNSKEY 257 3 252 $K"
-zone_case alg253    0 "!unknown DNSSEC algorithm" "k DNSKEY 257 3 253 $K"
-zone_case alg254    0 "!unknown DNSSEC algorithm" "k DNSKEY 257 3 254 $K"
+# (253 and 254 start their key with a name and with an OID, RFC 4034 appendix A.1.1: BIND 9.20 refuses AwEAAQ== for both)
+zone_case alg253    0 "!unknown DNSSEC algorithm" "k DNSKEY 257 3 253 B2V4YW1wbGUAAQI="
+zone_case alg254    0 "!unknown DNSSEC algorithm" "k DNSKEY 257 3 254 CwYJKoZIhvcNAQELAQI="
 zone_case alg17_ok  0 "!is NOT RECOMMENDED" "k DNSKEY 257 3 17 $K"
 zone_case alg99     0 "unknown DNSSEC algorithm number 99" "k DNSKEY 257 3 99 $K"
 zone_case alg5      0 "DNSSEC algorithm 5 (RSASHA1) is MUST NOT" "k DNSKEY 257 3 5 $K"
