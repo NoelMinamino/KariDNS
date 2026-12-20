@@ -9025,7 +9025,7 @@ static void test_bulk_basic(void) {
   CHECK_EQ(store_journal_wait(s, 1), 0);
   for (uint32_t i = 0; i < 600; i++) CHECK(verify_i(s, 0, i, 2));
   /* (0.7 first-fill latency: the segments past half the bulk checkpoint bytes are synced early, at a turn of the checkpoint thread.  The count goes up after the fsync() of the segments, which waits for the
-   * disk like the bulk checkpoint's (io_hold=1 in the dump of a failed wait): 3 s was too short on a loaded disk, the presync came 0.2 to 1.8 s later (test_store bulk, pc31 beside kill loops)) */
+   * disk like the bulk checkpoint's (io_hold=1 in the dump of a failed wait): 3 s was too short on a loaded disk, the presync came 0.2 to 1.8 s later (test_store bulk, beside kill loops)) */
   CK_WAIT(s, get_bulk_presyncs, 1);
   store_stats(s, &st);
   CHECK(st.bulk_presyncs >= 1 && st.checkpoints == ck0);                  /* (a presync is no checkpoint) */
