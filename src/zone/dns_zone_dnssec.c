@@ -559,12 +559,13 @@ size_t zd_name_text(const uint8_t *wire, size_t wlen, char *out, size_t cap) {
     for (size_t i = 0; wire[i] != 0; i += 1 + (size_t)wire[i]) {
         for (size_t k = 1; k <= wire[i]; k++) {
             uint8_t ch = wire[i + k];
-            bool dec = ch <= 0x20 || ch >= 0x7F || strchr("\";()@$", ch) != NULL;
-            size_t need = dec ? 4 : ((ch == '.' || ch == '\\') ? 2 : 1);
+            /* BIND dns_name_totext(): the special characters " ( ) . ; \ @ $ are written \c, the other printable octets (0x21 to 0x7E) as they are, every other octet as \DDD */
+            bool dec = ch <= 0x20 || ch >= 0x7F, special = !dec && strchr("\"().;\\@$", ch) != NULL;
+            size_t need = dec ? 4 : (special ? 2 : 1);
             if (o + need + 2 > cap) return 0;
             if (dec) o += (size_t)snprintf(out + o, 5, "\\%03u", ch);
             else {
-                if (ch == '.' || ch == '\\') out[o++] = '\\';
+                if (special) out[o++] = '\\';
                 out[o++] = (char)ch;
             }
         }

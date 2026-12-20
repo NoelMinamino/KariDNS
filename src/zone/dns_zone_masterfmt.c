@@ -16,6 +16,7 @@
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include <arpa/inet.h>
 #include <openssl/evp.h>
@@ -300,7 +301,7 @@ int zmf_rr(zmf_t *w, const char *owner, uint32_t ttl, const char *type, const ch
     char covered[32] = "";
     if (sig) { size_t i = 0; while (rdata[i] && rdata[i] != ' ' && i < sizeof(covered) - 1) { covered[i] = rdata[i]; i++; } covered[i] = '\0'; }
     const char *settype = sig ? covered : type;
-    bool new_name = !w->have_owner || strcmp(owner, w->owner) != 0;
+    bool new_name = !w->have_owner || strcasecmp(owner, w->owner) != 0;
     bool new_set = new_name || w->set_sig != sig || strcmp(w->set_type, settype) != 0;
     if (new_set) end_set(w);
     if (new_name || (w->per_rrset && new_set)) w->class_printed = false;

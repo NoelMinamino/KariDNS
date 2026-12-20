@@ -592,7 +592,7 @@ case $rc in
 esac
 
 # ---- the zone text (BIND 9.20 dnssec-signzone -O text, -O full, -D, -f -): the bytes, but for the two lines that say when and by what the file was written ----
-# Ed25519 keys: the signatures are the same octets in both zones.  Zones: tests/signzone/signzone_rich.zone and signzone_types.zone (record types BIND lays out over
+# Ed25519 keys: the signatures are the same octets in both zones.  Zones: tests/signzone/signzone_rich.zone, signzone_types.zone and tests/signzone_escapes.pl (record types BIND lays out over
 # several lines, names with escapes and case, addresses that are not written as they are read, an RFC 3597 record).
 (
     d="$TMP/fmt"; mkdir "$d"; cd "$d" || exit 1
@@ -626,7 +626,8 @@ PL
         fi
         cmp -s $name.b.t $name.o.t || { cmpfail "$name: the bytes differ from BIND" $name.b.t $name.o.t; diff $name.b.t $name.o.t | head -10; return 1; }
     }
-    for zf in "$ZONE_SRC" "$HERE/signzone/signzone_types.zone"; do
+    perl "$HERE/signzone_escapes.pl" > esc.zone               # every octet in a label, and a name written in several cases
+    for zf in "$ZONE_SRC" "$HERE/signzone/signzone_types.zone" "$PWD/esc.zone"; do
         zn=$(basename "$zf" .zone)
         fmt_cmp ${zn}_text "$zf" plain
         fmt_cmp ${zn}_n3 "$zf" plain -3 AABB -H 2 -A

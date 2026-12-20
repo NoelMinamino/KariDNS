@@ -208,6 +208,7 @@ Where the RFCs leave room, `karidns-signzone` does what BIND 9.20 does. These we
 | The RRSIGs of an RRset | in the order of their RDATA, so not in the order of the keys (BIND keeps an RRset sorted) |
 | Revoked keys | the key file given decides the key tag of the RRSIG, also when the zone has the other form of the key (nine states of key files and zones: `tests/run_signzone_keys_bind_test.sh`); a zone whose revoked KSK is not signed by itself does not verify, as in BIND |
 | Algorithms | BIND has no algorithm 18; 5, 7, 12, 17, 19 and 23 are refused here |
+| Names in the text | `dns_name_totext()`: `\"`, `\(`, `\)`, `\.`, `\;`, `\\`, `\@`, `\$` for those characters, every other octet outside 0x21 to 0x7E as `\DDD`, the rest as it is (all 256 octets measured, `tests/signzone_escapes.pl`); a name written in several cases (`A.example.com.`, `a.example.com.`) has the case of the **first** record of it in the input, also in the NSEC next names |
 
 ## INTENDED DIFFERENCES FROM BIND
 

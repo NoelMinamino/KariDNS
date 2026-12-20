@@ -1106,13 +1106,13 @@ static void test_shapes(void) {
             pe.nsec3 = nsec3 != 0;
             pe.zonemd = 1;
             CHECK(do_sign(zs, "example.com.", &pe, &sc, &st, err, sizeof(err)) == 0);
-            CHECK(has(sc.out.p, "a.b.\\040.example.com. 300 IN RRSIG TXT 15 5 300 "));
-            CHECK(has(sc.out.p, "sc\\059x.example.com. 300 TXT \"semi\"\n") && has(sc.out.p, "q\\034uote.example.com. 300 A 192.0.2.5\n"));
+            CHECK(has(sc.out.p, "a.b.\\(.example.com. 300 IN RRSIG TXT 15 5 300 "));      /* BIND dns_name_totext(): \c for the specials " ( ) . ; \ @ $ */
+            CHECK(has(sc.out.p, "sc\\;x.example.com. 300 TXT \"semi\"\n") && has(sc.out.p, "q\\\"uote.example.com. 300 A 192.0.2.5\n"));
             CHECK(has(sc.out.p, "sp\\032ace.example.com. 300 A 192.0.2.6\n") && has(sc.out.p, "dot\\.in.example.com. 300 A 192.0.2.7\n"));
-            CHECK(has(sc.out.p, "back\\\\slash.example.com. 300 A 192.0.2.8\n") && has(sc.out.p, "at\\064sign.example.com. 300 A 192.0.2.9\n"));
-            CHECK(has(sc.out.p, "d\\036ollar.example.com. 300 A 192.0.2.10\n") && has(sc.out.p, "\\001ctl.example.com. 300 A 192.0.2.11\n"));
+            CHECK(has(sc.out.p, "back\\\\slash.example.com. 300 A 192.0.2.8\n") && has(sc.out.p, "at\\@sign.example.com. 300 A 192.0.2.9\n"));
+            CHECK(has(sc.out.p, "d\\$ollar.example.com. 300 A 192.0.2.10\n") && has(sc.out.p, "\\001ctl.example.com. 300 A 192.0.2.11\n"));
             CHECK(has(sc.out.p, "\\200hi.example.com. 300 A 192.0.2.12\n") && has(sc.out.p, "UPPER.Case.example.com. 300 A 192.0.2.13\n"));
-            if (!nsec3) CHECK(has(sc.out.p, "a.b.\\040.example.com. 300 IN NSEC ") && has(sc.out.p, "\\001ctl.example.com. 300 IN NSEC "));
+            if (!nsec3) CHECK(has(sc.out.p, "a.b.\\(.example.com. 300 IN NSEC ") && has(sc.out.p, "\\001ctl.example.com. 300 IN NSEC "));
             CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);       /* the text is read back: owners, NSEC next names, RDATA names */
             free(sc.out.p);
         }
@@ -1123,6 +1123,18 @@ static void test_shapes(void) {
         size_t wl = (size_t)write_uncompressed_name_ext(wire, 0, sizeof(wire), "Ab.cD.", false);       /* the case kept */
         CHECK(zd_name_text(wire, wl, text, sizeof(text)) == 6 && strcmp(text, "Ab.cD.") == 0);
         CHECK(zd_name_text(wire, wl, text, 6) == 0 && zd_name_text(wire, wl - 1, text, sizeof(text)) == 0);
+        /* every octet of a label (BIND 9.20.30 measured, dns_name_totext()): " ( ) . ; \ @ $ as \c, the other octets of 0x21 to 0x7E as they are, the rest \DDD */
+        for (unsigned b = 0; b < 256; b++) {
+            unsigned char w[4] = { 3, 'x', (unsigned char)b, 'y' }, w2[8];
+            char want[16];
+            memcpy(w2, w, 4);
+            w2[4] = 0;
+            if (b < 0x21 || b > 0x7E) snprintf(want, sizeof(want), "x\\%03uy.", b);
+            else if (strchr("\"().;\\@$", (int)b)) snprintf(want, sizeof(want), "x\\%cy.", (int)b);
+            else snprintf(want, sizeof(want), "x%cy.", (int)b);
+            CHECK(zd_name_text(w2, 5, text, sizeof(text)) == strlen(want) && strcmp(text, want) == 0);
+            CHECK(zd_name_text(w2, 5, text, strlen(want)) == 0);                                            /* (no room for the dot and the end) */
+        }
     }
 
     /* an existing chain in the input (a zone that was signed with NSEC3 and is signed with NSEC now): the old chain goes */
@@ -3100,6 +3112,21 @@ static char *fmt_run(bool full, bool per_rrset, const fmtrr_t *rr, size_t n) {
 
 #define KEY_B64 "YFaN759gzj8IbgkeBdkQScg1M0iMSeyIKlCmac8f6UtmnWmplXUhd++2hz5Can7vGRZ40uSnSCWYEj0rtjUGlw=="
 
+/* BIND writes the owner where the name changes, not where its case does: an RRset of the input keeps the case of its own first record, and the RRSIGs and the NSEC RR have the case of the name */
+static void test_masterfmt_owner_case(void) {
+    printf("[TEST] the zone text: the owner is written where the name changes, not its case...\n");
+    static const fmtrr_t rrs[] = {
+        { "Case.example.com.", 300, "A", "192.0.2.1" },
+        { "case.example.com.", 300, "TXT", "\"x\"" },
+        { "CASE.example.com.", 300, "RRSIG", "TXT 13 3 300 20270119073337 20261220073337 8502 example.com. AAAABBBBCCCC" },
+        { "next.example.com.", 300, "A", "192.0.2.2" },
+    };
+    char *t = fmt_run(false, false, rrs, sizeof(rrs) / sizeof(rrs[0]));
+    CHECK(has(t, "Case.example.com.\t300\tIN A\t192.0.2.1\n") && has(t, "\t\t\t300\tTXT\t\"x\"\n") && has(t, "\t\t\t300\tRRSIG\tTXT 13 3 300 ("));
+    CHECK(!has(t, "case.example.com.") && !has(t, "CASE.example.com.") && has(t, "next.example.com.\t300\tIN A\t192.0.2.2\n"));
+    free(t);
+}
+
 static void test_masterfmt(void) {
     printf("[TEST] the zone text of BIND 9.20: the columns of dns_master_style_explicitttl and _full, the multi-line RDATA, the comments, \"; resign=\"...\n");
     static const fmtrr_t rrs[] = {
@@ -3265,6 +3292,7 @@ int main(void) {
     test_dnskey_input();
     test_smart();
     test_masterfmt();
+    test_masterfmt_owner_case();
     test_chain_rules();
     test_options6();
     test_key_flags();

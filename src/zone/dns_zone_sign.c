@@ -151,6 +151,7 @@ typedef struct zs_ctx {
     char signer_text[ZD_NAME_TEXT_MAX];
     char domain_abs[ZD_NAME_TEXT_MAX];
     char otext[ZD_NAME_TEXT_MAX], ntext[ZD_NAME_TEXT_MAX];      /* the owner text and the next-name text of the RRset being written */
+    char rtext[ZD_NAME_TEXT_MAX];                               /* the owner text of the records of an RRset of the input (its own case, see rrset_owner_text()) */
 
     zone_canon_rr_t *rrs;      /* the data RRs, sorted */
     size_t nrr;
@@ -185,6 +186,7 @@ typedef struct zs_ctx {
     size_t n_fin_cds, n_fin_cdk;
     uint32_t fin_cds_ttl, fin_cdk_ttl;
     zs_key_t *kcopy;           /* smart signing: the key list (shallow copies: the keys belong to p->keys, p->repo and own) */
+    const dns_record_t **name_rec;   /* per name of z: the record of the input that came first (BIND keeps the case of the name that created the node: the first one read) */
     zs_key_t own[ZS_MAX_KEYS]; /* the keys that keyload found for the DNSKEYs of the zone */
     size_t nown;
     const zs_key_t *keys;      /* the keys that sign: p->keys, or own */
@@ -497,12 +499,49 @@ static bool zm_push(zs_ctx_t *c, const uint8_t *wire, size_t len) {
     return true;
 }
 
+/* The record whose name is the name of the node: BIND (dns_db_findnode(), the rbtdb) keeps the name of the first record read for a node, so the case is that of the first one in the input
+ * (A.example.com and a.example.com: A.example.com for both).  The RRs are sorted, qsort() does not keep equal names in the order of the input. */
+static bool name_recs(zs_ctx_t *c) {
+    free(c->name_rec);
+    c->name_rec = calloc(c->z.nnames ? c->z.nnames : 1, sizeof(*c->name_rec));
+    if (!c->name_rec) { emsg(c->err, c->errlen, "out of memory"); return false; }
+    for (size_t i = 0; i < c->z.nnames; i++) {
+        const zd_name_t *nm = &c->z.names[i];
+        const dns_record_t *best = NULL;
+        for (size_t k = nm->first; k < nm->first + nm->n; k++) {
+            const dns_record_t *r = c->rrs[k].rec;
+            if (r && r >= c->arena->records && r < c->arena->records + c->arena->count && (!best || r < best)) best = r;
+        }
+        if (!best) best = c->rrs[nm->first].rec;
+        c->name_rec[i] = best;
+    }
+    return true;
+}
+
 /* the presentation text of the name of a record of the input, from its wire form (the text in the record is the lexer's input, not always its output) */
 static bool name_text_of(zs_ctx_t *c, size_t name_idx, char *out) {
-    const dns_record_t *r = c->rrs[c->z.names[name_idx].first].rec;
+    const dns_record_t *r = c->name_rec[name_idx];
     uint8_t w[256];
     long wl = write_uncompressed_name_ext(w, 0, sizeof(w), r->name, false);
     return wl > 0 && zd_name_text(w, (size_t)wl, out, ZD_NAME_TEXT_MAX) > 0;
+}
+
+static const char *job_owner_text(zs_ctx_t *c, const zs_job_t *j);
+
+/* The owner of the records of an RRset of the input: BIND's rbtdb keeps the case of the owner with each RRset (the owner case of the rdataset header, set when the first RR of the type
+ * was added), so a name written A.example.com. for an A RR and a.example.com. for a TXT RR is written so, while the RRSIGs and the NSEC RR of the name have the name of the node (the
+ * first RR of the name).  Measured with 9.20.30 (tests/signzone/signzone_wild.zone: Wild, *.wild, *.WILD).  An RRset that has no record of the input has the name of the node. */
+static const char *rrset_owner_text(zs_ctx_t *c, const zs_job_t *j) {
+    const dns_record_t *best = NULL;
+    for (uint32_t i = 0; i < j->n; i++) {
+        const dns_record_t *r = j->set[i].rec;
+        if (r && r >= c->arena->records && r < c->arena->records + c->arena->count && (!best || r < best)) best = r;
+    }
+    if (!best) return job_owner_text(c, j);
+    uint8_t w[256];
+    long wl = write_uncompressed_name_ext(w, 0, sizeof(w), best->name, false);
+    if (wl <= 0 || zd_name_text(w, (size_t)wl, c->rtext, ZD_NAME_TEXT_MAX) == 0) return job_owner_text(c, j);
+    return c->rtext;
 }
 
 static const char *job_owner_text(zs_ctx_t *c, const zs_job_t *j) {
@@ -541,7 +580,7 @@ static bool emit_job(zs_ctx_t *c, zs_job_t *j, zd_str_t *s) {
             }
             c->recs_tmp[m++] = j->set[i].rec;
         }
-        if (c->sink->rrset(c->sink->ud, owner, c->recs_tmp, m) != 0) {
+        if (c->sink->rrset(c->sink->ud, rrset_owner_text(c, j), c->recs_tmp, m) != 0) {
             emsg(c->err, c->errlen, "the output cannot be written");
             return false;
         }
@@ -1521,6 +1560,7 @@ static void ctx_free(zs_ctx_t *c) {
     free(c->kn_pub);
     for (size_t i = 0; i < c->nown; i++) zs_key_clear(&c->own[i]);
     zd_zone_free(&c->z);
+    free(c->name_rec);
     for (size_t i = 0; i < c->ngen; i++) free((void *)c->gen[i].wire);
     free(c->gen);
     for (size_t i = 0; i < c->njobs; i++) {
@@ -1675,7 +1715,7 @@ int zs_sign_zone(const zone_arena_t *arena, const char *domain, const zs_params_
     size_t nn3 = 0;
 
     if (p->zonemd != 0 && p->zonemd != 1 && p->zonemd != 2) { emsg(err, errlen, "ZONEMD: the hash algorithm is 1 (SHA-384) or 2 (SHA-512)"); goto out; }
-    if (!prepare_names(c) || !collect(c, &c->z) || !resolve_chain(c) || !setup_keys(c)) goto out;
+    if (!prepare_names(c) || !collect(c, &c->z) || !name_recs(c) || !resolve_chain(c) || !setup_keys(c)) goto out;
     st->nsec3 = p->nsec3;
     st->optout = p->optout;
     if (!find_apex_soa(c)) { emsg(err, errlen, "the SOA record is not complete"); goto out; }
@@ -1772,10 +1812,10 @@ int zs_sign_zone(const zone_arena_t *arena, const char *domain, const zs_params_
             if (c->z.names[i].kind != ZD_OCCLUDED) idx[q++] = i;
         for (q = 0; q < cnt; q++) {
             const zd_name_t *nm = &c->z.names[idx[q]];
-            const zd_name_t *nx = &c->z.names[idx[(q + 1) % cnt]];
             uint8_t rdn[256 + ZD_BITMAP_MAX];
-            long nl = write_uncompressed_name_ext(rdn, 0, 256, c->rrs[nx->first].rec->name, false);    /* RFC 6840 section 5.1: the next name keeps its case */
-            if (nl < 0) { free(idx); free(bm); emsg(err, errlen, "%s: the name cannot be written", c->rrs[nx->first].rec->name); goto out; }
+            const dns_record_t *nxr = c->name_rec[idx[(q + 1) % cnt]];
+            long nl = write_uncompressed_name_ext(rdn, 0, 256, nxr->name, false);    /* RFC 6840 section 5.1: the next name keeps its case */
+            if (nl < 0) { free(idx); free(bm); emsg(err, errlen, "%s: the name cannot be written", nxr->name); goto out; }
             size_t nt = name_types(c, nm, false, types);
             size_t bl = zd_bitmap_encode(types, nt, bm);
             memcpy(rdn + nl, bm, bl);
