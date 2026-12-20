@@ -77,8 +77,7 @@ EOF
     # shellcheck disable=SC2086
     "$SZ" sign -q $copt -x --now $NOW -o "$z" -f "$W/$z.signed" "$W/$z.in" "$W/$z.k/$ksk" "$W/$z.k/$zsk" >/dev/null 2>"$W/$z.err" ||
         { bad "$z: karidns-signzone failed: $(head -3 "$W/$z.err")"; continue; }
-    awk '$3 == "IN" && $4 == "DNSKEY" && $5 == 257 { printf "trust-anchors { \"'"$z"'.\" static-key %s %s %s \"", $5, $6, $7; for (i = 8; i <= NF; i++) printf "%s", $i; print "\"; };" }' \
-        "$W/$z.signed" > "$W/$z.anchor"
+    perl "$(dirname "$0")/signzone_flat.pl" "$W/$z.signed" | awk '$3 == "IN" && $4 == "DNSKEY" && $5 == 257 { printf "trust-anchors { \"'"$z"'.\" static-key %s %s %s \"", $5, $6, $7; for (i = 8; i <= NF; i++) printf "%s", $i; print "\"; };" }' > "$W/$z.anchor"
     [ -s "$W/$z.anchor" ] || { bad "$z: no DNSKEY line for the trust anchor"; continue; }
     echo "zone \"$z\" { type master; file \"$W/$z.signed\"; };" >> "$W/zones.conf"
     if command -v dnssec-verify >/dev/null 2>&1 && [ "$chain" = nsec ]; then

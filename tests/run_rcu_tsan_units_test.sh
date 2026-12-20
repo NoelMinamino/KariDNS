@@ -60,17 +60,19 @@ run_unit test_zone_sign-tsan "PASSED"
 echo "--- part 1e: karidns-signzone-tsan sign --threads 8"
 SZ="./karidns-signzone-tsan"
 perl -e 'print "\$ORIGIN example.test.\n\$TTL 300\n@ IN SOA ns1 hostmaster 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"; for my $i (1 .. 3000) { printf "h%d IN A 192.0.2.%d\nh%d IN TXT \"t%d\"\n", $i, $i % 250 + 1, $i, $i }' > "$WORK/z.zone"
-if ! "$SZ" keygen -a 13 --dir "$WORK" --ksk example.test > "$WORK/ksk.stem" 2> "$WORK/keygen.log" || ! "$SZ" keygen -a 13 --dir "$WORK" example.test > "$WORK/zsk.stem" 2>> "$WORK/keygen.log"; then
+if ! "$SZ" keygen -a 13 -f KSK -K "$WORK" example.test > "$WORK/ksk.stem" 2> "$WORK/keygen.log" || ! "$SZ" keygen -a 13 -K "$WORK" example.test > "$WORK/zsk.stem" 2>> "$WORK/keygen.log"; then
     echo "FAIL: keygen of karidns-signzone-tsan"; cat "$WORK/keygen.log"; exit 1
 fi
-for chain in --nsec --nsec3; do
-    if ! TSAN_OPTIONS="halt_on_error=0" "$SZ" sign --threads 8 --mode split $chain --key "$WORK/$(cat "$WORK/ksk.stem").private" --key "$WORK/$(cat "$WORK/zsk.stem").private" example.test "$WORK/z.zone" "$WORK/z$chain.out" > "$WORK/sign$chain.log" 2>&1; then
-        echo "FAIL: karidns-signzone-tsan sign --threads 8 $chain"; cat "$WORK/sign$chain.log"; exit 1
+for k in "$(cat "$WORK/ksk.stem")" "$(cat "$WORK/zsk.stem")"; do grep -v '^;' "$WORK/$k.key" | sed 's/ IN DNSKEY/ 300 IN DNSKEY/' >> "$WORK/z.zone"; done      # the DNSKEY RRset of the zone is the input's
+for chain in "" "-3 -"; do
+    tag=$(echo "$chain" | tr -d ' -'); tag=${tag:-nsec}
+    if ! TSAN_OPTIONS="halt_on_error=0" "$SZ" sign -n 8 -x $chain -K "$WORK" -o example.test -f "$WORK/z.$tag.out" "$WORK/z.zone" "$(cat "$WORK/ksk.stem")" "$(cat "$WORK/zsk.stem")" > "$WORK/sign.$tag.log" 2>&1; then
+        echo "FAIL: karidns-signzone-tsan sign -n 8 $chain"; cat "$WORK/sign.$tag.log"; exit 1
     fi
-    if grep -q "WARNING: ThreadSanitizer" "$WORK/sign$chain.log"; then
-        echo "FAIL: ThreadSanitizer reports in karidns-signzone-tsan $chain"; cat "$WORK/sign$chain.log"; exit 1
+    if grep -q "WARNING: ThreadSanitizer" "$WORK/sign.$tag.log"; then
+        echo "FAIL: ThreadSanitizer reports in karidns-signzone-tsan $chain"; cat "$WORK/sign.$tag.log"; exit 1
     fi
-    grep "verified" "$WORK/sign$chain.log"
+    grep "Zone fully signed" "$WORK/sign.$tag.log"
 done
 
 echo "PASS: no ThreadSanitizer report"
