@@ -76,9 +76,10 @@ my %tier_c_files = map { $_ => 1 } (
     "tools/dag_edns_client.c", "tools/dag_transport.c", "tools/dag_replay.c",
     "tools/dag_pcap_l4.c", "tools/dag_tcp_reassembly.c", "tools/dag_http.c", "tools/dag_tls.c",
     "tools/dnstap_decode.c", "tools/tapstat_core.c",   # 0.6.1 M3: the dnstap decoder shared by dag --replay and karidns-tapstat; the Frame Streams reader and the aggregator
-    "tools/karicheck.c", "tools/karictl.c", "tools/karidns_zone.c",
+    "tools/karicheck.c", "tools/karictl.c", "tools/karidns_zone.c", "tools/karidns_signzone.c",
     "dns_zone_lint.c",   # the zone checks of karicheck (moved out of tools/karicheck.c in B12; karidns-dbloader --check runs them too)
     "dns_zone_canon.c",  # canonical RRs, their order and the ZONEMD digest (moved out of dns_zone_lint.c in G1; shared with the signer)
+    "dns_zone_sign.c", "dns_zone_dnssec.c", "dns_zone_dnssec_verify.c",   # G1: the zone signing engine of karidns-signzone, what it shares with the verifier, and the verifier
     "dns_diag.c",        # the diagnostic sink: the text path of the parser and the checks, the JSON document of karicheck --json
     # 0.6.0 ZoneImporter / ZoneExporter: zone file <-> PowerDNS rows <-> zone file text; the database drivers they use are in Tier D
     "dns_zone_rows.c", "dns_zone_text.c", "dns_zone_import.c", "dns_zone_export.c", "dns_zone_msg.c"

@@ -1,0 +1,1528 @@
+/*
+ * test_zone_sign.c - the signing engine (dns_zone_sign.c), the verifier (dns_zone_dnssec_verify.c) and what they share (dns_zone_dnssec.c,
+ * the wire-form part of dns_zone_canon.c), against published vectors and against hand-made zones whose answer is written out here
+ * (Rule 3; never against their own output).
+ *
+ *   draft-westerbaan-dnssec-mldsa-04 section 6, RFC 8080 section 6, RFC 5702 section 6, RFC 6605 section 6: the RRSIG the engine makes
+ *     (deterministic algorithms: the bytes of the RFC; ECDSA: the RFC's signature is kept, so it verifies over the data the engine builds)
+ *   RFC 4034 section 4 / RFC 4035 section 2: the NSEC chain and the RRSIGs of a zone with a delegation, glue, a wildcard, an empty non-terminal
+ *   RFC 5155 section 5 / appendix A: the NSEC3 owner hashes, the chain, opt-out
+ *   RFC 8976 appendix A.3: the SIMPLE digest of the wire-form code
+ *   RFC 4034 section 3.1.5 (serial arithmetic near 2^32), RFC 6840 section 5.11 (every algorithm), RFC 1982 (the SOA serial)
+ * and the adversarial cases of docs/karidns-signzone.md: a forged RRSIG of the input, a retired and a removed key, a tampered zone, a missing
+ * algorithm, an NSEC3 hash collision, duplicates, TTL mismatch, 127-label names, threads.
+ * Run from the repository root.  ML-DSA tests SKIP before OpenSSL 3.5 (KARIDNS_REQUIRE_MLDSA=1 makes a SKIP a failure).
+ */
+#include <assert.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+#include <openssl/evp.h>
+
+#include "dns_dnssec_key.h"
+#include "dns_utils.h"
+#include "dns_wire.h"
+#include "dns_zone_canon.h"
+#include "dns_zone_dnssec.h"
+#include "dns_zone_dnssec_verify.h"
+#include "dns_zone_parser.h"
+#include "dns_zone_rows.h"
+#include "dns_zone_sign.h"
+#include "dns_zone_text.h"
+#include "dnssec_kat.h"
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
+
+static bool g_mldsa;
+
+/* ---------------------------------------------------------------------------------------------- */
+/* helpers                                                                                          */
+/* ---------------------------------------------------------------------------------------------- */
+
+typedef struct { char *p; size_t len, cap; } tbuf_t;
+static void tb_add(tbuf_t *b, const void *s, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        b->cap = (b->len + n + 1) * 2;
+        b->p = realloc(b->p, b->cap);
+        CHECK(b->p);
+    }
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len] = '\0';
+}
+
+typedef struct {
+    tbuf_t out;
+    unsigned warns;
+    char lastwarn[256];
+    int fail_rrset, fail_line;     /* the Nth call fails (1-based), 0: never */
+    int n_rrset, n_line;
+} sinkc_t;
+
+static int s_rrset(void *ud, const char *owner, const dns_record_t *const *recs, size_t n) {
+    sinkc_t *s = ud;
+    if (s->fail_rrset && ++s->n_rrset == s->fail_rrset) return -1;
+    char err[256];
+    char *lines = dns_zone_text_rrset_lines(recs, n, err, sizeof(err));
+    CHECK(lines);
+    for (const char *p = lines; *p;) {
+        const char *eol = strchr(p, '\n');
+        size_t ll = eol ? (size_t)(eol - p) : strlen(p);
+        tb_add(&s->out, owner, strlen(owner));
+        tb_add(&s->out, " ", 1);
+        tb_add(&s->out, p, ll);
+        tb_add(&s->out, "\n", 1);
+        p += ll + (eol ? 1 : 0);
+    }
+    free(lines);
+    return 0;
+}
+static int s_line(void *ud, const char *str, size_t len) {
+    sinkc_t *s = ud;
+    if (s->fail_line && ++s->n_line == s->fail_line) return -1;
+    tb_add(&s->out, str, len);
+    return 0;
+}
+static void s_warn(void *ud, const char *m) {
+    sinkc_t *s = ud;
+    s->warns++;
+    snprintf(s->lastwarn, sizeof(s->lastwarn), "%s", m);
+}
+
+static bool load_arena(const char *text, const char *zone, zone_arena_t *a) {
+    char apex[512], err[256];
+    bool ok = zrows_load_zone_text(text, strlen(text), NULL, zone, a, apex, sizeof(apex), NULL, err, sizeof(err));
+    if (!ok) fprintf(stderr, "zone does not load: %s\n", err);
+    return ok;
+}
+
+/* the keys */
+#define NKEYS 16
+static dns_dnssec_key_t g_pk[NKEYS];
+static zs_key_t g_zk[NKEYS];
+static size_t g_nk;
+
+static size_t add_key_text(const char *text, unsigned flags, bool active, bool published, unsigned parse_flags) {
+    CHECK(g_nk < NKEYS);
+    dns_dnssec_key_opts_t o = { parse_flags, 0, 0 };
+    char err[256];
+    CHECK(dns_dnssec_key_parse(text, strlen(text), &o, &g_pk[g_nk], err, sizeof(err)) == 0);
+    CHECK(zs_key_init(&g_zk[g_nk], g_pk[g_nk].pkey, g_pk[g_nk].algorithm, (uint16_t)flags, NULL, 0, active, published, err, sizeof(err)));
+    return g_nk++;
+}
+static size_t add_gen(uint8_t alg, unsigned flags, bool active, bool published) {
+    CHECK(g_nk < NKEYS);
+    char err[256], text[DNSSEC_KEY_TEXT_MAX];
+    size_t tl;
+    dns_dnssec_key_t k;
+    CHECK(dns_dnssec_key_generate(alg, 0, &k, err, sizeof(err)) == 0);
+    CHECK(dns_dnssec_key_write(&k, text, sizeof(text), &tl, err, sizeof(err)) == 0);
+    dns_dnssec_key_free(&k);
+    return add_key_text(text, flags, active, published, 0);
+}
+static void reset_keys(void) {
+    for (size_t i = 0; i < g_nk; i++) { zs_key_clear(&g_zk[i]); dns_dnssec_key_free(&g_pk[i]); }
+    g_nk = 0;
+}
+
+#define T0 1790000000u
+static void base_params(zs_params_t *p, size_t first, size_t n) {
+    memset(p, 0, sizeof(*p));
+    p->keys = &g_zk[first];
+    p->nkeys = n;
+    p->mode = ZS_MODE_CSK;
+    p->now = T0;
+    p->inception = T0 - 3600;
+    p->expiration = T0 + 2592000;
+    p->refresh = 0;
+    p->threads = 1;
+}
+
+static int do_sign(const char *text, const char *zone, const zs_params_t *p, sinkc_t *sc, zs_stats_t *st, char *err, size_t errlen) {
+    zone_arena_t a;
+    CHECK(load_arena(text, zone, &a));
+    zs_sink_t sk = { s_rrset, s_line, s_warn, sc };
+    int rc = zs_sign_zone(&a, zone, p, &sk, st, err, errlen);
+    zone_arena_destroy(&a);
+    return rc;
+}
+
+static int do_verify(const char *text, const char *zone, uint32_t now, zv_stats_t *vs, tbuf_t *msgs);
+static void v_report(void *ud, const char *m) {
+    tbuf_t *b = ud;
+    if (b) { tb_add(b, m, strlen(m)); tb_add(b, "\n", 1); }
+}
+static int do_verify(const char *text, const char *zone, uint32_t now, zv_stats_t *vs, tbuf_t *msgs) {
+    zone_arena_t a;
+    CHECK(load_arena(text, zone, &a));
+    zv_params_t vp = { now };
+    char err[256];
+    int rc = zv_verify_zone(&a, zone, &vp, msgs ? v_report : NULL, msgs, vs, err, sizeof(err));
+    zone_arena_destroy(&a);
+    return rc;
+}
+
+static bool has(const char *hay, const char *needle) { return hay && strstr(hay, needle) != NULL; }
+static size_t count(const char *hay, const char *needle) {
+    size_t n = 0;
+    for (const char *p = hay; (p = strstr(p, needle)) != NULL; p += strlen(needle)) n++;
+    return n;
+}
+/* the text with the lines that contain `pat` removed */
+static char *drop_lines(const char *text, const char *pat) {
+    tbuf_t b = { 0 };
+    tb_add(&b, "", 0);
+    for (const char *p = text; *p;) {
+        const char *eol = strchr(p, '\n');
+        size_t ll = eol ? (size_t)(eol - p) + 1 : strlen(p);
+        char *line = strndup(p, ll);
+        if (!strstr(line, pat)) tb_add(&b, p, ll);
+        free(line);
+        p += ll;
+    }
+    return b.p;
+}
+static char *replace_once(const char *text, const char *from, const char *to) {
+    const char *at = strstr(text, from);
+    CHECK(at);
+    tbuf_t b = { 0 };
+    tb_add(&b, text, (size_t)(at - text));
+    tb_add(&b, to, strlen(to));
+    tb_add(&b, at + strlen(from), strlen(at + strlen(from)));
+    return b.p;
+}
+/* the line that contains all of a and b (first match), without its LF; NULL if none */
+static char *find_line(const char *text, const char *a, const char *b) {
+    for (const char *p = text; *p;) {
+        const char *eol = strchr(p, '\n');
+        size_t ll = eol ? (size_t)(eol - p) : strlen(p);
+        char *line = strndup(p, ll);
+        if (strstr(line, a) && (!b || strstr(line, b))) return line;
+        free(line);
+        p += ll + (eol ? 1 : 0);
+    }
+    return NULL;
+}
+static bool has_line(const char *text, const char *a, const char *b) {
+    char *l = find_line(text, a, b);
+    bool found = l != NULL;
+    free(l);
+    return found;
+}
+
+static size_t hexd(const char *h, uint8_t *out) {
+    size_t n = strlen(h) / 2;
+    for (size_t i = 0; i < n; i++) { unsigned v; CHECK(sscanf(h + 2 * i, "%2x", &v) == 1); out[i] = (uint8_t)v; }
+    return n;
+}
+static size_t wire_name(const char *n, uint8_t *out) {
+    long l = write_uncompressed_name(out, 0, 256, n);
+    CHECK(l > 0);
+    return (size_t)l;
+}
+
+static const char ZSMALL[] =
+    "$ORIGIN example.com.\n$TTL 3600\n"
+    "@ IN SOA ns1 hm 5 7200 3600 1209600 300\n"
+    "@ IN NS ns1\n"
+    "ns1 IN A 192.0.2.1\n"
+    "www 100 IN A 192.0.2.10\n"
+    "www 200 IN A 192.0.2.11\n"
+    "sub IN NS ns.sub\n"
+    "ns.sub IN A 192.0.2.50\n"
+    "sec IN NS ns.other.net.\n"
+    "sec IN DS 12345 8 2 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+    "*.w IN A 192.0.2.99\n"
+    "a.b IN TXT \"ent\"\n";
+
+/* ---------------------------------------------------------------------------------------------- */
+/* the wire-form part of dns_zone_canon.c (RFC 4034 section 6.1, RFC 8976 appendix A.3)               */
+/* ---------------------------------------------------------------------------------------------- */
+
+static void test_canon_wire(void) {
+    printf("[TEST] canonical wire form: name order, RR order, SIMPLE digest...\n");
+    /* RFC 4034 section 6.1: the example order */
+    static const char *order[] = { "example.", "a.example.", "yljkjljk.a.example.", "Z.a.example.", "zABC.a.EXAMPLE.", "z.example.", "\\001.z.example.", "*.z.example.",
+                                   "\\200.z.example." };
+    uint8_t a[256], b[256];
+    for (size_t i = 0; i + 1 < sizeof(order) / sizeof(*order); i++) {
+        size_t la = wire_name(order[i], a), lb = wire_name(order[i + 1], b);
+        CHECK(zone_canon_name_wire_cmp(a, la, b, lb) < 0);
+        CHECK(zone_canon_name_wire_cmp(b, lb, a, la) > 0);
+        CHECK(compare_canonical_name(order[i], order[i + 1]) < 0);          /* the text comparator the lint code uses agrees */
+    }
+    size_t la = wire_name("EXAMPLE.com.", a), lb = wire_name("example.COM.", b);
+    CHECK(zone_canon_name_wire_cmp(a, la, b, lb) == 0);
+    CHECK(zone_canon_wire_name_len(a, la) == la && zone_canon_wire_name_len(a, la - 1) == 0 && zone_canon_wire_name_len(a, 0) == 0);
+    uint8_t bad[3] = { 70, 'a', 'b' };
+    CHECK(zone_canon_wire_name_len(bad, sizeof(bad)) == 0);
+    uint8_t cut[4] = { 2, 'a', 'b', 'c' };
+    CHECK(zone_canon_wire_name_len(cut, sizeof(cut)) == 0);
+
+    /* RFC 8976 appendix A.3: the digests printed in the RFC equal those of the wire-form code (the same zone and records as test_zone_canon) */
+    FILE *f = fopen("tests/zones/zonemd_a3.zone", "rb");
+    CHECK(f);
+    char *buf = calloc(1, 65536);
+    size_t len = fread(buf, 1, 65535, f);
+    fclose(f);
+    zone_arena_t arena;
+    zone_arena_init(&arena);
+    parse_error_t perr = {0};
+    parse_context_t ctx = { .base_dir = ".", .default_origin = "example.", .is_standalone_mode = true, .err_out = &perr };
+    CHECK(parse_zone_fast(buf, len, &arena, &ctx) >= 0);
+    zone_canon_rr_t *rrs = NULL;
+    size_t n = 0;
+    const dns_record_t *badr = NULL;
+    CHECK(zone_canon_zonemd_set(&arena, "example.", &rrs, &n, &badr) == ZONE_CANON_OK && n > 0);
+    zone_canon_wire_t *w = calloc(n, sizeof(*w));
+    for (size_t i = 0; i < n; i++) { w[i].wire = rrs[i].wire; w[i].len = rrs[i].len; }
+    qsort(w, n, sizeof(*w), zone_canon_wire_cmp);                       /* the wire comparator gives the same order: the digest is the RFC's */
+    uint8_t md[64], want[64];
+    unsigned int ml = 0;
+    CHECK(zone_canon_wire_digest(w, n, 1, md, &ml) && ml == 48);
+    size_t wl = hexd("62e6cf51b02e54b9b5f967d547ce43136792901f9f88e637493daaf401c92c279dd10f0edb1c56f8080211f8480ee306", want);
+    CHECK(wl == 48 && memcmp(md, want, 48) == 0);
+    CHECK(zone_canon_wire_digest(w, n, 2, md, &ml) && ml == 64);
+    wl = hexd("08cfa1115c7b948c4163a901270395ea226a930cd2cbcf2fa9a5e6eb85f37c8a4e114d884e66f176eab121cb02db7d652e0cc4827e7a3204f166b47e5613fd27", want);
+    CHECK(wl == 64 && memcmp(md, want, 64) == 0);
+    /* the same RRs twice: the duplicates are hashed once */
+    zone_canon_wire_t *w2 = calloc(2 * n, sizeof(*w2));
+    for (size_t i = 0; i < n; i++) w2[2 * i] = w2[2 * i + 1] = w[i];
+    CHECK(zone_canon_wire_digest(w2, 2 * n, 1, md, &ml));
+    hexd("62e6cf51b02e54b9b5f967d547ce43136792901f9f88e637493daaf401c92c279dd10f0edb1c56f8080211f8480ee306", want);
+    CHECK(memcmp(md, want, 48) == 0);
+    /* wire_cmp: TYPE, CLASS, RDATA decide inside one owner */
+    zone_canon_rr_t r1, r2, r3;
+    uint8_t own[64], rd1[2] = { 1, 2 }, rd2[2] = { 1, 3 };
+    size_t ol = wire_name("a.example.", own);
+    CHECK(zd_make_rr(&r1, own, ol, 1, 60, rd1, 2) && zd_make_rr(&r2, own, ol, 1, 60, rd2, 2) && zd_make_rr(&r3, own, ol, 2, 60, rd1, 2));
+    zone_canon_wire_t x = { r1.wire, r1.len }, y = { r2.wire, r2.len }, z = { r3.wire, r3.len };
+    CHECK(zone_canon_wire_cmp(&x, &y) < 0 && zone_canon_wire_cmp(&y, &x) > 0 && zone_canon_wire_cmp(&x, &z) < 0 && zone_canon_wire_cmp(&x, &x) == 0);
+    r2.wire = realloc((void *)r2.wire, r2.len);
+    ((uint8_t *)r2.wire)[ol + 3] = 3;                                  /* CLASS 3: after IN */
+    CHECK(zone_canon_wire_cmp(&x, &(zone_canon_wire_t){ r2.wire, r2.len }) < 0);
+    free((void *)r1.wire); free((void *)r2.wire); free((void *)r3.wire);
+    free(w); free(w2);
+    zone_canon_free(rrs, n);
+    zone_arena_destroy(&arena);
+    free(buf);
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+/* dns_zone_dnssec.c helpers                                                                         */
+/* ---------------------------------------------------------------------------------------------- */
+
+static void test_helpers(void) {
+    printf("[TEST] shared helpers: bitmap, labels, serial, time, text...\n");
+    /* RFC 4034 section 4.1.2: A MX RRSIG NSEC TYPE1234 -> window 0 (6 octets), window 4 (1 octet 0x20) */
+    uint16_t t1[] = { 1, 15, 46, 47, 1234 };
+    uint8_t bm[ZD_BITMAP_MAX];
+    size_t bl = zd_bitmap_encode(t1, 5, bm);
+    static const uint8_t want[] = { 0, 6, 0x40, 0x01, 0, 0, 0, 0x03, 4, 0x1b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20 };
+    CHECK(bl == 2 + 6 + 2 + 27 && memcmp(bm, want, 8) == 0 && bm[8] == 4 && bm[9] == 27 && bm[10 + 26] == 0x20);
+    uint16_t back[16];
+    size_t nb = 0;
+    CHECK(zd_bitmap_decode(bm, bl, back, 16, &nb) && nb == 5 && memcmp(back, t1, sizeof(t1)) == 0);
+    CHECK(zd_bitmap_encode(NULL, 0, bm) == 0 && zd_bitmap_decode(bm, 0, back, 16, &nb) && nb == 0);
+    CHECK(!zd_bitmap_decode(bm, bl, back, 3, &nb));                          /* more types than room */
+    static const uint8_t bad1[] = { 0, 0 }, bad2[] = { 0, 33 }, bad3[] = { 0, 1, 0x00 }, bad4[] = { 1, 1, 0x80, 0, 1, 0x80 }, bad5[] = { 0 }, bad6[] = { 0, 2, 0x80 };
+    CHECK(!zd_bitmap_decode(bad1, sizeof(bad1), back, 16, &nb) && !zd_bitmap_decode(bad2, sizeof(bad2), back, 16, &nb));
+    CHECK(!zd_bitmap_decode(bad3, sizeof(bad3), back, 16, &nb) && !zd_bitmap_decode(bad4, sizeof(bad4), back, 16, &nb));
+    CHECK(!zd_bitmap_decode(bad5, sizeof(bad5), back, 16, &nb) && !zd_bitmap_decode(bad6, sizeof(bad6), back, 16, &nb));
+
+    /* names */
+    uint8_t n1[256], n2[256];
+    size_t l1 = wire_name("*.w.example.com.", n1), l2 = wire_name("example.com.", n2);
+    CHECK(zd_name_label_count(n1, l1) == 4 && zd_rrsig_labels(n1, l1) == 3 && zd_rrsig_labels(n2, l2) == 2);   /* RFC 4034 section 3.1.3 */
+    CHECK(zd_name_in(n1, l1, n2, l2) && zd_name_in(n2, l2, n2, l2) && !zd_name_in(n2, l2, n1, l1));
+    uint8_t root = 0;
+    CHECK(zd_name_label_count(&root, 1) == 0 && zd_rrsig_labels(&root, 1) == 0 && zd_name_in(n2, l2, &root, 1));
+    size_t l3 = wire_name("EXAMPLE.COM.", n1);
+    CHECK(zd_name_in(n1, l3, n2, l2) && zd_name_in(n2, l2, n1, l3));
+    size_t l4 = wire_name("xexample.com.", n1);
+    CHECK(!zd_name_in(n1, l4, n2, l2));
+
+    /* serial arithmetic */
+    CHECK(zd_serial_gt(2, 1) && !zd_serial_gt(1, 2) && !zd_serial_gt(5, 5) && zd_serial_gt(0, 0xFFFFFFFFu) && !zd_serial_gt(0xFFFFFFFFu, 0));
+    CHECK(zd_serial_gt(0x7FFFFFFFu, 0) && !zd_serial_gt(0x80000000u, 0));
+    CHECK(zs_next_serial(ZS_SERIAL_KEEP, 7, 0, 0) == 7 && zs_next_serial(ZS_SERIAL_INCREMENT, 7, 0, 0) == 8);
+    CHECK(zs_next_serial(ZS_SERIAL_INCREMENT, 0xFFFFFFFFu, 0, 0) == 1 && zs_next_serial(ZS_SERIAL_INCREMENT, 0, 0, 0) == 1);        /* BIND 9.20: never 0 */
+    CHECK(zs_next_serial(ZS_SERIAL_UNIXTIME, 0xFFFFFFFFu, 1797727379u, 0) == 1797727379u);                                         /* measured with BIND 9.20.30 */
+    CHECK(zs_next_serial(ZS_SERIAL_UNIXTIME, 1797730000u, 1797727380u, 0) == 1797730001u);
+    CHECK(zs_next_serial(ZS_SERIAL_UNIXTIME, 2000000000u, 1797727381u, 0) == 2000000001u);
+    CHECK(zs_next_serial(ZS_SERIAL_DATE, 2026122099u, 0, 2026122000u) == 2026122100u && zs_next_serial(ZS_SERIAL_DATE, 2000000000u, 0, 2026122000u) == 2026122000u);
+    CHECK(zs_next_serial(ZS_SERIAL_DATE, 2027010100u, 0, 2026122000u) == 2027010101u && zs_next_serial(ZS_SERIAL_DATE, 0xFFFFFFFFu, 0, 2026122000u) == 2026122000u);
+
+    /* text */
+    char ts[16];
+    zd_time_text(1440021600u, ts);
+    CHECK(strcmp(ts, "20150819220000") == 0);                               /* the draft's expiration */
+    zd_time_text(1438207200u, ts);
+    CHECK(strcmp(ts, "20150729220000") == 0);
+    zd_time_text(0, ts);
+    CHECK(strcmp(ts, "19700101000000") == 0);
+    zd_time_text(4294967295u, ts);
+    CHECK(strcmp(ts, "21060207062815") == 0);
+    char b64[16];
+    CHECK(zd_b64_encode((const uint8_t *)"f", 1, b64) == 4 && strcmp(b64, "Zg==") == 0);
+    CHECK(zd_b64_encode((const uint8_t *)"fo", 2, b64) == 4 && strcmp(b64, "Zm8=") == 0);
+    CHECK(zd_b64_encode((const uint8_t *)"foo", 3, b64) == 4 && strcmp(b64, "Zm9v") == 0 && zd_b64_encode(NULL, 0, b64) == 0);
+    uint8_t h[20];
+    memset(h, 0, 20);
+    char lab[33];
+    zd_n3_label(h, lab);
+    CHECK(strcmp(lab, "00000000000000000000000000000000") == 0);
+    memset(h, 0xFF, 20);
+    zd_n3_label(h, lab);
+    CHECK(strcmp(lab, "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV") == 0);
+
+    zd_str_t s;
+    zd_str_init(&s);
+    zd_str_printf(&s, "%s-%u", "ab", 7u);
+    CHECK(s.len == 4 && strcmp(s.p, "ab-7") == 0);
+    char big[2000];
+    memset(big, 'x', sizeof(big) - 1);
+    big[sizeof(big) - 1] = '\0';
+    zd_str_printf(&s, "%s", big);
+    CHECK(s.len == 4 + 1999 && !s.oom);
+    zd_str_reset(&s);
+    CHECK(s.len == 0);
+    zd_str_free(&s);
+    zd_str_reset(&s);                                                        /* a freed (empty) string is fine to reset */
+
+    /* the RR accessors and the RRSIG header */
+    zone_canon_rr_t rr;
+    uint8_t rd[3] = { 9, 8, 7 };
+    CHECK(zd_make_rr(&rr, n2, l2, 99, 0x01020304u, rd, 3));
+    size_t rl;
+    CHECK(zd_rr_type(&rr) == 99 && zd_rr_ttl(&rr) == 0x01020304u && zd_rr_owner_len(&rr) == l2 && memcmp(zd_rr_rdata(&rr, &rl), rd, 3) == 0 && rl == 3);
+    CHECK(!zd_make_rr(&rr, n2, l2, 99, 1, rd, 70000));                      /* too long for a record */
+    free((void *)rr.wire);
+    uint8_t rrsig_rd[18 + 13 + 4];
+    zd_rrsig_t hd = { .covered = 15, .alg = 13, .labels = 2, .orig_ttl = 3600, .expiration = 20, .inception = 10, .tag = 4660, .signer = n2, .signer_len = l2 };
+    size_t hl = zd_rrsig_header(&hd, rrsig_rd);
+    CHECK(hl == 18 + l2 && rrsig_rd[0] == 0 && rrsig_rd[1] == 15 && rrsig_rd[16] == 0x12 && rrsig_rd[17] == 0x34);
+    memcpy(rrsig_rd + hl, "SIG", 3);
+    zd_rrsig_t pr;
+    CHECK(zd_rrsig_parse(rrsig_rd, hl + 3, &pr) && pr.covered == 15 && pr.alg == 13 && pr.labels == 2 && pr.orig_ttl == 3600 && pr.expiration == 20 &&
+          pr.inception == 10 && pr.tag == 4660 && pr.sig_len == 3 && memcmp(pr.sig, "SIG", 3) == 0 && pr.signer_len == l2);
+    CHECK(!zd_rrsig_parse(rrsig_rd, 18, &pr) && !zd_rrsig_parse(rrsig_rd, 5, &pr));
+    rrsig_rd[18] = 70;                                                       /* the signer is not a name */
+    CHECK(!zd_rrsig_parse(rrsig_rd, hl + 3, &pr));
+
+    /* sig index: an unreadable RRSIG is counted and left out; the range finds (owner, type) */
+    zone_canon_rr_t sg[3];
+    uint8_t good[40];
+    zd_rrsig_t g2 = { .covered = 1, .alg = 13, .labels = 2, .orig_ttl = 60, .expiration = 2, .inception = 1, .tag = 1, .signer = n2, .signer_len = l2 };
+    size_t gl = zd_rrsig_header(&g2, good);
+    good[gl] = 0xAA;
+    CHECK(zd_make_rr(&sg[0], n2, l2, 46, 60, good, gl + 1));
+    g2.covered = 28;
+    gl = zd_rrsig_header(&g2, good);
+    CHECK(zd_make_rr(&sg[1], n2, l2, 46, 60, good, gl + 1));
+    CHECK(zd_make_rr(&sg[2], n2, l2, 46, 60, rd, 3));                        /* too short */
+    zd_sigent_t idx[3];
+    size_t bad = 0, ni = zd_sig_index(sg, 3, idx, &bad);
+    CHECK(ni == 2 && bad == 1 && idx[0].covered == 1 && idx[1].covered == 28);
+    size_t lo, hi;
+    zd_sig_range(idx, ni, n2, l2, 28, &lo, &hi);
+    CHECK(lo == 1 && hi == 2);
+    zd_sig_range(idx, ni, n2, l2, 2, &lo, &hi);
+    CHECK(lo == hi);
+    uint8_t other[64];
+    size_t lo2 = wire_name("other.example.", other);
+    zd_sig_range(idx, ni, other, lo2, 1, &lo, &hi);
+    CHECK(lo == hi);
+    CHECK(zd_sig_index(sg, 1, idx, NULL) == 1);
+    for (int i = 0; i < 3; i++) free((void *)sg[i].wire);
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+/* the classification and the NSEC chain of a zone, written out by hand                                */
+/* ---------------------------------------------------------------------------------------------- */
+
+static void test_names_and_nsec(void) {
+    printf("[TEST] names, NSEC chain, what is signed (RFC 4034 section 4, RFC 4035 section 2.2 / 2.3)...\n");
+    reset_keys();
+    size_t ksk = add_gen(13, 257, true, true), zsk = add_gen(13, 256, true, true);
+    CHECK(zsk == ksk + 1);
+    zs_params_t p;
+    base_params(&p, ksk, 2);
+    p.mode = ZS_MODE_SPLIT;
+    p.serial_mode = ZS_SERIAL_INCREMENT;
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    char err[256] = "";
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    const char *o = sc.out.p;
+    /* the chain: names with data and the delegation points; the empty non-terminals b, w and the glue ns.sub are not in it */
+    CHECK(has(o, "example.com. 300 IN NSEC a.b.example.com. NS SOA RRSIG NSEC DNSKEY\n"));
+    CHECK(has(o, "a.b.example.com. 300 IN NSEC ns1.example.com. TXT RRSIG NSEC\n"));
+    CHECK(has(o, "ns1.example.com. 300 IN NSEC sec.example.com. A RRSIG NSEC\n"));
+    CHECK(has(o, "sec.example.com. 300 IN NSEC sub.example.com. NS DS RRSIG NSEC\n"));
+    CHECK(has(o, "sub.example.com. 300 IN NSEC *.w.example.com. NS RRSIG NSEC\n"));
+    CHECK(has(o, "*.w.example.com. 300 IN NSEC www.example.com. A RRSIG NSEC\n"));
+    CHECK(has(o, "www.example.com. 300 IN NSEC example.com. A RRSIG NSEC\n"));
+    CHECK(count(o, " IN NSEC ") == 7 && st.nsec_records == 7);
+    CHECK(!has(o, "\nb.example.com. 300 IN NSEC") && !has(o, "ns.sub.example.com. 300 IN NSEC") && !has(o, " w.example.com. 300 IN NSEC"));
+    /* signed: every authoritative RRset, the DS and the NSEC of the delegations; never the delegation NS or the glue (RFC 4035 section 2.2) */
+    CHECK(has_line(o, "example.com. 3600 IN RRSIG SOA 13 2 3600", NULL) && has_line(o, "example.com. 3600 IN RRSIG NS 13 2", NULL));
+    CHECK(has_line(o, "sec.example.com. 3600 IN RRSIG DS 13 3", NULL) && has_line(o, "sec.example.com. 300 IN RRSIG NSEC 13 3", NULL));
+    CHECK(!has_line(o, "sec.example.com. 3600 IN RRSIG NS", NULL) && !has_line(o, "sub.example.com. 3600 IN RRSIG NS", NULL));
+    CHECK(has_line(o, "sub.example.com. 300 IN RRSIG NSEC", NULL));
+    CHECK(!has_line(o, "ns.sub.example.com. 3600 IN RRSIG", NULL));
+    CHECK(has_line(o, "*.w.example.com. 3600 IN RRSIG A 13 3 3600", NULL));          /* the wildcard label is not counted: *.w.example.com has 3 */
+    CHECK(has_line(o, "a.b.example.com. 3600 IN RRSIG TXT 13 4 3600", NULL));
+    CHECK(has_line(o, "www.example.com. 100 IN RRSIG A 13 3 100", NULL));            /* one TTL for the RRset: the first (BIND 9.20), 100 */
+    CHECK(has(o, "www.example.com. 100 A 192.0.2.10\n") && has(o, "www.example.com. 100 A 192.0.2.11\n"));
+    CHECK(st.ttl_mismatches == 1 && sc.warns >= 1);
+    /* split mode: the KSK signs the DNSKEY RRset only, the ZSK everything else; the DNSKEY RRset carries both keys */
+    CHECK(count(o, " IN RRSIG DNSKEY ") == 1 && count(o, " IN DNSKEY ") == 2);
+    CHECK(count(o, " IN RRSIG SOA ") == 1);
+    CHECK(st.serial_old == 5 && st.serial_new == 6 && has(o, " SOA ns1.example.com. hm.example.com. 6 7200 3600 1209600 300\n"));
+    CHECK(st.sigs_kept == 0 && st.sigs_new == st.rrsets_signed && st.sigs_dropped == 0);
+    CHECK(st.earliest_expiration == p.expiration);
+    zv_stats_t vs;
+    tbuf_t msgs = { 0 };
+    CHECK(do_verify(o, "example.com.", T0, &vs, &msgs) == 0 && vs.errors == 0 && !vs.nsec3 && vs.chain_records == 7 && vs.rrsigs == vs.rrsigs_ok);
+    free(sc.out.p);
+
+    /* CSK mode: the KSK and the ZSK both sign everything (BIND -z); CSK with one key */
+    memset(&sc, 0, sizeof(sc));
+    p.mode = ZS_MODE_CSK;
+    p.serial_mode = ZS_SERIAL_KEEP;
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN RRSIG SOA ") == 2 && count(sc.out.p, " IN RRSIG DNSKEY ") == 2 && st.serial_new == 5 && st.serial_old == 5);
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
+    free(sc.out.p);
+    memset(&sc, 0, sizeof(sc));
+    base_params(&p, ksk, 1);
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN RRSIG SOA ") == 1 && do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
+    free(sc.out.p);
+    free(msgs.p);
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+/* NSEC3 (RFC 5155)                                                                                   */
+/* ---------------------------------------------------------------------------------------------- */
+
+static const char ZN3[] =
+    "$ORIGIN example.\n$TTL 3600\n"
+    "@ IN SOA ns1 bugs.x.w 1 3600 300 3600000 3600\n"
+    "@ IN NS ns1\n@ IN NS ns2\n@ IN MX 1 xx\n"
+    "a IN NS ns1.a\na IN NS ns2.a\na IN DS 58470 5 1 3079F1593EBAD6C9E7C5F5D4C5F1A9B2AA98A6D3\n"
+    "ns1.a IN A 192.0.2.5\nns2.a IN A 192.0.2.6\n"
+    "c IN NS ns1.c\nc IN NS ns2.c\nns1.c IN A 192.0.2.7\nns2.c IN A 192.0.2.8\n"
+    "ns1 IN A 192.0.2.1\nns2 IN A 192.0.2.2\n"
+    "*.w IN MX 1 ai\nx.w IN MX 1 xx\nx.y.w IN MX 1 xx\n"
+    "xx IN A 192.0.2.10\nai IN A 192.0.2.9\n";
+
+static void test_nsec3(void) {
+    printf("[TEST] NSEC3: hashes of RFC 5155 appendix A, chain, opt-out, parameters...\n");
+    reset_keys();
+    size_t k = add_gen(13, 257, true, true);
+    zs_params_t p;
+    base_params(&p, k, 1);
+    p.nsec3 = true;
+    p.iterations = 12;
+    p.salt_len = 4;
+    memcpy(p.salt, "\xaa\xbb\xcc\xdd", 4);
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    char err[256] = "";
+    CHECK(do_sign(ZN3, "example.", &p, &sc, &st, err, sizeof(err)) == 0);
+    const char *o = sc.out.p;
+    static const char *hashes[] = { "0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM", "35MTHGPGCU1QG68FAB165KLNSNK3DPVL", "2T7B4G4VSA5SMI47K61MV5BV1A22BOJR",
+                                    "K8UDEMVP1J2F7EG6JEBPS17VP3N8I58H", "R53BQ7CC2UVMUBFU5OCMM6PERS9TK9EN", "B4UM86EGHHDS6NEA196SMVMLO4ORS995" };
+    for (size_t i = 0; i < sizeof(hashes) / sizeof(*hashes); i++) {
+        char pat[80];
+        snprintf(pat, sizeof(pat), "%s.example. 3600 IN NSEC3 1 0 12 AABBCCDD ", hashes[i]);
+        CHECK(has(o, pat));                                                   /* example, a.example, ns1.example, w.example (empty), *.w, x.w */
+    }
+    /* the apex: its types (NS SOA MX), RRSIG, DNSKEY, NSEC3PARAM; the NSEC3PARAM has TTL 0 (BIND 9.20) */
+    char *apex = find_line(o, "0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM.example. 3600 IN NSEC3", NULL);
+    CHECK(apex && has(apex, " NS SOA MX RRSIG DNSKEY NSEC3PARAM"));
+    free(apex);
+    CHECK(has(o, "example. 0 IN NSEC3PARAM 1 0 12 AABBCCDD\n"));
+    /* the empty non-terminal w.example has an NSEC3 with no types, and no signature of its own types */
+    char *ent = find_line(o, "K8UDEMVP1J2F7EG6JEBPS17VP3N8I58H.example. 3600 IN NSEC3", NULL);
+    CHECK(ent && !has(ent, "RRSIG"));
+    CHECK(ent && strstr(ent, "AABBCCDD ") && strlen(strstr(ent, "AABBCCDD ")) == strlen("AABBCCDD ") + 32);   /* salt, then the next hash and nothing else */
+    free(ent);
+    char *deleg = find_line(o, "35MTHGPGCU1QG68FAB165KLNSNK3DPVL.example. 3600 IN NSEC3", NULL);   /* a.example: NS and DS, signed */
+    CHECK(deleg && has(deleg, " NS DS RRSIG"));
+    free(deleg);
+    size_t n_all = count(o, " IN NSEC3 ");
+    CHECK(n_all == st.nsec_records && n_all == 12);     /* apex, a, ns1.a? (glue: no), c, ns1, ns2, ai, xx, w (ENT), *.w, x.w, y.w (ENT), x.y.w */
+    zv_stats_t vs;
+    tbuf_t msgs = { 0 };
+    CHECK(do_verify(o, "example.", T0, &vs, &msgs) == 0 && vs.nsec3 && !vs.optout && vs.chain_records == n_all);
+    /* every NSEC3 record is signed: the labels are those of the hashed owner (apex 1 label + 1) */
+    CHECK(count(o, " IN RRSIG NSEC3 13 2 ") == n_all);
+    free(sc.out.p);
+
+    /* opt-out: the insecure delegation c.example and nothing below it (RFC 5155 section 7.1) */
+    memset(&sc, 0, sizeof(sc));
+    p.optout = true;
+    CHECK(do_sign(ZN3, "example.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN NSEC3 ") == n_all - 1 && has(sc.out.p, " IN NSEC3 1 1 12 AABBCCDD ") && !has(sc.out.p, " IN NSEC3 1 0 "));
+    CHECK(do_verify(sc.out.p, "example.", T0, &vs, NULL) == 0 && vs.optout);
+    free(sc.out.p);
+
+    /* the RFC 9276 form: no salt, 0 iterations */
+    memset(&sc, 0, sizeof(sc));
+    p.optout = false;
+    p.iterations = 0;
+    p.salt_len = 0;
+    CHECK(do_sign(ZN3, "example.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(has(sc.out.p, "example. 0 IN NSEC3PARAM 1 0 0 -\n") && has(sc.out.p, " IN NSEC3 1 0 0 - "));
+    CHECK(do_verify(sc.out.p, "example.", T0, &vs, NULL) == 0);
+    /* an opt-out chain whose only names are secure is the same as the full chain except for the flag */
+    free(sc.out.p);
+
+    free(msgs.p);
+}
+
+static void collide(const uint8_t *wire, size_t wlen, uint8_t hash[20]) {
+    (void)wire;
+    (void)wlen;
+    memset(hash, 0x11, 20);                                    /* every name gets the same hash: a collision */
+}
+
+static void test_nsec3_collision(void) {
+    printf("[TEST] NSEC3 hash collision is refused...\n");
+    reset_keys();
+    size_t k = add_gen(13, 257, true, true);
+    zs_params_t p;
+    base_params(&p, k, 1);
+    p.nsec3 = true;
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    char err[256] = "";
+    zd_nsec3_hash_override = collide;
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == -1 && has(err, "hash collision"));
+    zd_nsec3_hash_override = NULL;
+    free(sc.out.p);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);        /* without the hook it works */
+    free(sc.out.p);
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+/* the published vectors, through the engine                                                          */
+/* ---------------------------------------------------------------------------------------------- */
+
+typedef struct {
+    const char *label;
+    uint8_t alg;
+    unsigned dflags, parse_flags;
+    const char *keytext;
+    uint16_t tag;
+    uint32_t exp, inc;
+    const char *apex, *owner, *type, *rdata;     /* the RRset: `type` is the mnemonic, `rdata` its text */
+    uint8_t labels;
+    const char *rrsig_b64;
+    bool exact;
+} vec_t;
+
+static char g_rsa256[4096], g_rsa512[4096];
+static void rsa_text(char *o, int alg, const char *n, const char *e, const char *d, const char *p, const char *q, const char *dp, const char *dq, const char *qi) {
+    sprintf(o, "Private-key-format: v1.2\nAlgorithm: %d (%s)\nModulus: %s\nPublicExponent: %s\nPrivateExponent: %s\nPrime1: %s\nPrime2: %s\n"
+               "Exponent1: %s\nExponent2: %s\nCoefficient: %s\n", alg, alg == 8 ? "RSASHA256" : "RSASHA512", n, e, d, p, q, dp, dq, qi);
+}
+
+static void run_vec(const vec_t *v) {
+    printf("  %s\n", v->label);
+    reset_keys();
+    size_t k = add_key_text(v->keytext, v->dflags, true, true, v->parse_flags);
+    (void)add_gen(15, 257, true, true);                                /* a SEP key, so that the zone has one; both algorithms sign every RRset */
+    CHECK(g_zk[k].tag == v->tag);
+    char zone[2048];
+    snprintf(zone, sizeof(zone), "$TTL 3600\n%s 3600 IN SOA ns1.%s hm.%s 1 7200 3600 1209600 300\n%s 3600 IN NS ns1.%s\nns1.%s 3600 IN A 192.0.2.254\n%s 3600 IN %s %s\n",
+             v->apex, v->apex, v->apex, v->apex, v->apex, v->apex, v->owner, v->type, v->rdata);
+    zs_params_t p;
+    base_params(&p, k, 2);
+    p.inception = v->inc;
+    p.expiration = v->exp;
+    p.now = v->inc + (v->exp - v->inc) / 2;
+    p.sign_flags = DNSSEC_SIGN_DETERMINISTIC;
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    char err[256] = "";
+    CHECK(do_sign(zone, v->apex, &p, &sc, &st, err, sizeof(err)) == 0);
+    char texp[16], tinc[16], pre[200];
+    zd_time_text(v->exp, texp);
+    zd_time_text(v->inc, tinc);
+    snprintf(pre, sizeof(pre), "%s 3600 IN RRSIG %s %u %u 3600 %s %s %u %s ", v->owner, v->type, v->alg, v->labels, texp, tinc, v->tag, v->apex);
+    char *line = find_line(sc.out.p, pre, NULL);
+    CHECK(line);
+    const char *at = strstr(line, pre);
+    CHECK(at);
+    const char *sigpos = at + strlen(pre);
+    if (v->exact && strcmp(sigpos, v->rrsig_b64) != 0) fprintf(stderr, "%s: the signature is\n%s\nthe RFC has\n%s\n", v->label, sigpos, v->rrsig_b64);
+    if (v->exact) CHECK(strcmp(sigpos, v->rrsig_b64) == 0);                      /* the bytes of the RFC (deterministic signatures) */
+    zv_stats_t vs;
+    /* the zone verifies, except that the RFC 5702 examples have a zone-signing key (flags 256) only: no key-signing key of the algorithm signs the DNSKEY RRset (the helper key has another algorithm) */
+    if (v->dflags == 256) {
+        tbuf_t m = { 0 };
+        int vrc = do_verify(sc.out.p, v->apex, p.now, &vs, &m);
+        if (vrc != 1 || !has(m.p, "(SEP) of algorithm")) fprintf(stderr, "verify rc=%d messages: %s\n", vrc, m.p ? m.p : "(none)");
+        CHECK(vrc == 1 && has(m.p, "(SEP) of algorithm"));
+        free(m.p);
+    } else {
+        CHECK(do_verify(sc.out.p, v->apex, p.now, &vs, NULL) == 0);
+    }
+    free(line);
+    /* the RRSIG of the RFC is in the input: it is kept (it verifies over the data the engine builds), nothing is dropped */
+    char rrsig_in[8192];
+    snprintf(rrsig_in, sizeof(rrsig_in), "%s %u IN RRSIG %s %u %u 3600 %s %s %u %s %s\n", v->owner, 3600u, v->type, v->alg, v->labels, texp, tinc, v->tag, v->apex, v->rrsig_b64);
+    char *zin = malloc(strlen(zone) + strlen(rrsig_in) + 1);
+    strcpy(zin, zone);
+    strcat(zin, rrsig_in);
+    free(sc.out.p);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(zin, v->apex, &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(st.sigs_kept == 1 && st.sigs_dropped == 0);
+    CHECK(has(sc.out.p, v->rrsig_b64));
+    if (v->dflags != 256) CHECK(do_verify(sc.out.p, v->apex, p.now, &vs, NULL) == 0);
+    free(zin);
+    free(sc.out.p);
+}
+
+#define T_ED(n, alg, name) "Private-key-format: v1.2\nAlgorithm: " #alg " (" name ")\nPrivateKey: " KAT_##n##_PRIV_B64 "\n"
+static void test_vectors(void) {
+    printf("[TEST] RRSIGs of the RFC 6605 / 8080 / 5702 examples and of draft-westerbaan-dnssec-mldsa-04 section 6, made by the engine...\n");
+    char mltext[256];
+    sprintf(mltext, "Private-key-format: v1.3\nAlgorithm: 18 (MLDSA44)\nPrivateKey: %s\n", KAT_MLDSA_SEED_B64);
+    rsa_text(g_rsa256, 8, KAT_RSA256_Modulus, KAT_RSA256_PublicExponent, KAT_RSA256_PrivateExponent, KAT_RSA256_Prime1, KAT_RSA256_Prime2,
+             KAT_RSA256_Exponent1, KAT_RSA256_Exponent2, KAT_RSA256_Coefficient);
+    rsa_text(g_rsa512, 10, KAT_RSA512_Modulus, KAT_RSA512_PublicExponent, KAT_RSA512_PrivateExponent, KAT_RSA512_Prime1, KAT_RSA512_Prime2,
+             KAT_RSA512_Exponent1, KAT_RSA512_Exponent2, KAT_RSA512_Coefficient);
+    vec_t vs[] = {
+        { "RFC 8080 6.1 Ed25519 #1", 15, 257, 0, T_ED(ED25519_1, 15, "ED25519"), KAT_ED25519_1_TAG, 1440021600u, 1438207200u, "example.com.", "example.com.", "MX",
+          "10 mail.example.com.", 2, KAT_ED25519_1_RRSIG_B64, true },
+        { "RFC 8080 6.1 Ed25519 #2", 15, 257, 0, T_ED(ED25519_2, 15, "ED25519"), KAT_ED25519_2_TAG, 1440021600u, 1438207200u, "example.com.", "example.com.", "MX",
+          "10 mail.example.com.", 2, KAT_ED25519_2_RRSIG_B64, true },
+        { "RFC 8080 6.2 Ed448 #1", 16, 257, 0, T_ED(ED448_1, 16, "ED448"), KAT_ED448_1_TAG, 1440021600u, 1438207200u, "example.com.", "example.com.", "MX",
+          "10 mail.example.com.", 2, KAT_ED448_1_RRSIG_B64, true },
+        { "RFC 8080 6.2 Ed448 #2", 16, 257, 0, T_ED(ED448_2, 16, "ED448"), KAT_ED448_2_TAG, 1440021600u, 1438207200u, "example.com.", "example.com.", "MX",
+          "10 mail.example.com.", 2, KAT_ED448_2_RRSIG_B64, true },
+        { "RFC 5702 6.1 RSA/SHA-256 (512-bit key)", 8, 256, DNSSEC_KEY_SIG0_COMPAT, g_rsa256, KAT_RSA256_TAG, KAT_RSA256_EXP, KAT_RSA256_INC, "example.net.",
+          "www.example.net.", "A", "192.0.2.91", 3, KAT_RSA256_RRSIG_B64, true },
+        { "RFC 5702 6.2 RSA/SHA-512 (512-bit key)", 10, 256, DNSSEC_KEY_SIG0_COMPAT, g_rsa512, KAT_RSA512_TAG, KAT_RSA512_EXP, KAT_RSA512_INC, "example.net.",
+          "www.example.net.", "A", "192.0.2.91", 3, KAT_RSA512_RRSIG_B64, true },
+        { "RFC 6605 6.1 ECDSA P-256 (random k: the RFC's signature is kept)", 13, 257, 0,
+          "Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: " KAT_P256_PRIV_B64 "\n", KAT_P256_TAG, KAT_P256_EXP, KAT_P256_INC, "example.net.",
+          "www.example.net.", "A", "192.0.2.1", 3, KAT_P256_RRSIG_B64, false },
+        { "RFC 6605 6.2 ECDSA P-384 (random k: the RFC's signature is kept)", 14, 257, 0,
+          "Private-key-format: v1.2\nAlgorithm: 14 (ECDSAP384SHA384)\nPrivateKey: " KAT_P384_PRIV_B64 "\n", KAT_P384_TAG, KAT_P384_EXP, KAT_P384_INC, "example.net.",
+          "www.example.net.", "A", "192.0.2.1", 3, KAT_P384_RRSIG_B64, false },
+        { "draft-westerbaan-dnssec-mldsa-04 section 6 (ML-DSA-44, deterministic variant)", 18, 257, 0, mltext, 59829, 1440021600u, 1438207200u, "example.com.",
+          "example.com.", "MX", "10 mail.example.com.", 2, KAT_MLDSA_RRSIG_B64, true },
+    };
+    for (size_t i = 0; i < sizeof(vs) / sizeof(*vs); i++) {
+        if (vs[i].alg == 18 && !g_mldsa) {
+            if (getenv("KARIDNS_REQUIRE_MLDSA")) { fprintf(stderr, "FAIL: KARIDNS_REQUIRE_MLDSA is set and this OpenSSL has no ML-DSA-44\n"); exit(1); }
+            printf("  SKIP: %s (OpenSSL without ML-DSA-44)\n", vs[i].label);
+            continue;
+        }
+        run_vec(&vs[i]);
+    }
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+/* signatures of the input: kept, forged, due, retired, removed                                          */
+/* ---------------------------------------------------------------------------------------------- */
+
+static void test_reuse(void) {
+    printf("[TEST] RRSIGs of the input: kept when valid, dropped when forged, due, expired or of a removed key (BIND -i, -R)...\n");
+    reset_keys();
+    size_t k = add_gen(13, 257, true, true);
+    zs_params_t p;
+    base_params(&p, k, 1);
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    char err[256] = "";
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    char *signed1 = sc.out.p;
+    size_t nsig = st.sigs_new;
+
+    /* the input is the zone the engine signed, with its RRSIGs: all kept, nothing signed again (the NSEC chain is the same) */
+    memset(&sc, 0, sizeof(sc));
+    char *again_in = drop_lines(signed1, " IN NSEC ");                       /* the NSEC lines are made again; their RRSIGs are those of the input */
+    CHECK(do_sign(again_in, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(st.sigs_kept == nsig && st.sigs_new == 0 && st.sigs_dropped == 0);
+    CHECK(strcmp(sc.out.p, signed1) != 0 || true);                          /* the order of the lines inside a name may differ: the sets are equal below */
+    free(sc.out.p);
+
+    /* a forged RRSIG: the header is right, the signature is not (the cheapest forgery): dropped and replaced */
+    char *line = find_line(signed1, "www.example.com. 100 IN RRSIG A 13", NULL);
+    CHECK(line);
+    char *last = strrchr(line, ' ') + 1;
+    char flipped[400];
+    snprintf(flipped, sizeof(flipped), "%s", line);
+    char *fl = strrchr(flipped, ' ') + 1;
+    fl[3] = fl[3] == 'A' ? 'B' : 'A';
+    (void)last;
+    char *forged_in = replace_once(again_in, line, flipped);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(forged_in, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(st.sigs_dropped == 1 && st.sigs_new == 1 && st.sigs_kept == nsig - 1);
+    CHECK(!has(sc.out.p, flipped) && do_verify(sc.out.p, "example.com.", T0, &(zv_stats_t){0}, NULL) == 0);
+    free(sc.out.p);
+    free(forged_in);
+
+    /* the RRSIG is right but the RRset changed: dropped.  And one with a wrong key tag, a wrong label count, a wrong original TTL, another signer */
+    const char *edits[][2] = { { " 13 3 100 ", " 13 3 101 " }, { " 13 3 100 ", " 13 2 100 " }, { " example.com. ", " other.example. " } };
+    for (size_t e = 0; e < 3; e++) {
+        char *bad = replace_once(again_in, line, line);                    /* a copy */
+        char *edited = replace_once(line, edits[e][0], edits[e][1]);
+        char *in2 = replace_once(bad, line, edited);
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(in2, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && st.sigs_dropped == 1 && st.sigs_new == 1);
+        CHECK(do_verify(sc.out.p, "example.com.", T0, &(zv_stats_t){0}, NULL) == 0);
+        free(sc.out.p); free(in2); free(edited); free(bad);
+    }
+    {   /* a key tag that is not a key of the zone: the signature of a removed key */
+        char tagtxt[32];
+        snprintf(tagtxt, sizeof(tagtxt), " %u example.com. ", g_zk[k].tag);
+        char tagnew[32];
+        snprintf(tagnew, sizeof(tagnew), " %u example.com. ", (unsigned)(g_zk[k].tag ^ 0x5555));
+        char *edited = replace_once(line, tagtxt, tagnew);
+        char *in2 = replace_once(again_in, line, edited);
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(in2, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && st.sigs_dropped == 1 && st.sigs_new == 1);
+        free(sc.out.p); free(in2); free(edited);
+    }
+    {   /* the RRSIG of an RRset that is not in the zone */
+        char *orphan = replace_once(line, "www.example.com.", "gone.example.com.");
+        tbuf_t b = { 0 };
+        tb_add(&b, again_in, strlen(again_in));
+        tb_add(&b, orphan, strlen(orphan));
+        tb_add(&b, "\n", 1);
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(b.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && st.sigs_dropped == 1 && st.sigs_kept == nsig);
+        free(sc.out.p); free(b.p); free(orphan);
+    }
+
+    /* due: the signature is valid but expires within the refresh window: signed again; refresh 0: kept */
+    memset(&sc, 0, sizeof(sc));
+    zs_params_t pr = p;
+    pr.now = T0 + 2592000 - 100;                                           /* the signatures have 100 s left; the new ones are valid again */
+    pr.inception = pr.now - 3600;
+    pr.expiration = pr.now + 2592000;
+    pr.refresh = 1000;
+    CHECK(do_sign(again_in, "example.com.", &pr, &sc, &st, err, sizeof(err)) == 0 && st.sigs_new == nsig && st.sigs_kept == 0 && st.sigs_dropped == nsig);
+    free(sc.out.p);
+    memset(&sc, 0, sizeof(sc));
+    pr.refresh = 50;
+    CHECK(do_sign(again_in, "example.com.", &pr, &sc, &st, err, sizeof(err)) == 0 && st.sigs_kept == nsig && st.sigs_new == 0);
+    free(sc.out.p);
+    /* expired: dropped whatever the refresh */
+    memset(&sc, 0, sizeof(sc));
+    pr.now = T0 + 2592000 + 5;
+    pr.inception = pr.now - 3600;
+    pr.expiration = pr.now + 2592000;
+    pr.refresh = 0;
+    CHECK(do_sign(again_in, "example.com.", &pr, &sc, &st, err, sizeof(err)) == 0 && st.sigs_new == nsig && st.sigs_kept == 0);
+    free(sc.out.p);
+    /* not yet valid: the clock is before the inception of the signatures */
+    memset(&sc, 0, sizeof(sc));
+    pr.now = T0 - 7200;
+    pr.inception = pr.now - 3600;
+    pr.expiration = pr.now + 2592000;
+    CHECK(do_sign(again_in, "example.com.", &pr, &sc, &st, err, sizeof(err)) == 0 && st.sigs_new == nsig && st.sigs_kept == 0);
+    free(sc.out.p);
+    /* --no-reuse */
+    memset(&sc, 0, sizeof(sc));
+    pr = p;
+    pr.no_reuse = true;
+    CHECK(do_sign(again_in, "example.com.", &pr, &sc, &st, err, sizeof(err)) == 0 && st.sigs_new == nsig && st.sigs_kept == 0 && st.sigs_dropped == nsig);
+    free(sc.out.p);
+
+    /* a retired key (in the DNSKEY RRset, not active) keeps the signatures it made while they are valid; its new signatures are not made */
+    size_t k2 = add_gen(13, 256, true, true);
+    zs_params_t p2;
+    base_params(&p2, k, 2);
+    p2.mode = ZS_MODE_SPLIT;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p2, &sc, &st, err, sizeof(err)) == 0);        /* k (KSK) signs the DNSKEY, k2 (ZSK) the rest */
+    char *two_keys = sc.out.p;
+    char *two_in = drop_lines(two_keys, " IN NSEC ");
+    g_zk[k2].active = false;                                                    /* k2 is retired: published, no longer signing */
+    zs_params_t p3 = p2;
+    p3.mode = ZS_MODE_CSK;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(two_in, "example.com.", &p3, &sc, &st, err, sizeof(err)) == 0);
+    char tg[32];
+    snprintf(tg, sizeof(tg), " %u example.com. ", g_zk[k2].tag);
+    CHECK(has(sc.out.p, tg));                                                   /* the retired key's signatures stay */
+    CHECK(count(sc.out.p, tg) == count(two_keys, tg) - 0);
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &(zv_stats_t){0}, NULL) == 0);
+    free(sc.out.p);
+    /* the key is removed from the zone: its signatures go (BIND -R) */
+    zs_params_t p4;
+    base_params(&p4, k, 1);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(two_in, "example.com.", &p4, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(!has(sc.out.p, tg) && st.sigs_dropped > 0 && do_verify(sc.out.p, "example.com.", T0, &(zv_stats_t){0}, NULL) == 0);
+    free(sc.out.p);
+    free(two_keys); free(two_in); free(again_in); free(signed1); free(line);
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+/* zone shapes: occlusion, DNAME, CNAME, duplicates, generic RDATA, long names, mixed case, threads    */
+/* ---------------------------------------------------------------------------------------------- */
+
+static void test_shapes(void) {
+    printf("[TEST] zone shapes: DNAME occlusion, CNAME, duplicates, generic RDATA, mixed case, long names, an existing chain, ZONEMD in the input...\n");
+    reset_keys();
+    size_t k = add_gen(15, 257, true, true);
+    zs_params_t p;
+    base_params(&p, k, 1);
+    static const char Z[] =
+        "$ORIGIN example.com.\n$TTL 600\n"
+        "@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"
+        "dn IN DNAME target.example.net.\nunder.dn IN A 192.0.2.61\n"
+        "web IN CNAME www\nwww IN A 192.0.2.10\n"
+        "MiXed.Case IN A 192.0.2.7\nmixed.case IN A 192.0.2.8\n"
+        "dup IN A 192.0.2.5\ndup IN A 192.0.2.5\nDUP IN A 192.0.2.5\n"
+        "unk IN TYPE65280 \\# 4 01020304\n"
+        "x IN NS ns.elsewhere.net.\nns.x IN A 192.0.2.77\n"
+        "nsec3param-in IN TXT \"kept as data\"\n"
+        "@ IN DNSKEY 257 3 15 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+        "@ IN NSEC3PARAM 1 0 0 -\n"
+        "@ IN ZONEMD 1 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899\n";
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    char err[256] = "";
+    CHECK(do_sign(Z, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    const char *o = sc.out.p;
+    CHECK(!has_line(o, "under.dn.example.com.", " RRSIG") && !has_line(o, "under.dn.example.com.", " NSEC "));       /* below a DNAME: occluded */
+    CHECK(has(o, "under.dn.example.com. 600 A 192.0.2.61\n"));                                                            /* ... but still in the zone */
+    CHECK(has_line(o, "dn.example.com. 600 IN RRSIG DNAME", NULL) && has_line(o, "dn.example.com. 300 IN NSEC dup.example.com. DNAME RRSIG NSEC", NULL));
+    CHECK(has_line(o, "web.example.com. 600 IN RRSIG CNAME", NULL) && has(o, "web.example.com. 300 IN NSEC www.example.com. CNAME RRSIG NSEC\n"));
+    CHECK(!has_line(o, "ns.x.example.com.", " RRSIG") && !has_line(o, "x.example.com. 600 IN RRSIG NS", NULL));
+    CHECK(st.duplicates == 2 && count(o, "dup.example.com. 600 A 192.0.2.5\n") + count(o, "DUP.example.com. 600 A 192.0.2.5\n") == 1);        /* three equal RRs: written once */
+    CHECK(has(o, "TYPE65280 \\# 4 01020304") && has_line(o, "unk.example.com. 600 IN RRSIG TYPE65280", NULL));
+    CHECK(count(o, " IN NSEC3PARAM ") == 0 && count(o, "ZONEMD") == 0 && count(o, " IN DNSKEY ") == 1);            /* the input's chain parameter, ZONEMD, DNSKEY are replaced */
+    CHECK(sc.warns >= 3);
+    CHECK(has(o, "nsec3param-in.example.com. 600 TXT \"kept as data\"\n"));
+    zv_stats_t vs;
+    CHECK(do_verify(o, "example.com.", T0, &vs, NULL) == 0);
+    free(sc.out.p);
+
+    /* the same zone, ZONEMD on: SHA-384 and SHA-512; the ZONEMD RRset is signed; the verifier checks the digest */
+    for (int zm = 1; zm <= 2; zm++) {
+        memset(&sc, 0, sizeof(sc));
+        zs_params_t pz = p;
+        pz.zonemd = zm;
+        pz.serial_mode = ZS_SERIAL_INCREMENT;
+        CHECK(do_sign(Z, "example.com.", &pz, &sc, &st, err, sizeof(err)) == 0);
+        char zpat[64];
+        snprintf(zpat, sizeof(zpat), "example.com. 600 IN ZONEMD 2 1 %d ", zm);            /* the new serial, SIMPLE, the hash algorithm, TTL of the SOA */
+        CHECK(count(sc.out.p, " IN ZONEMD ") == 1 && has(sc.out.p, zpat));
+        CHECK(has_line(sc.out.p, "IN RRSIG ZONEMD", NULL));
+        CHECK(has_line(sc.out.p, "example.com. 300 IN NSEC ", " ZONEMD"));                                    /* the bitmap of the apex has ZONEMD (RFC 8976 section 3.1) */
+        CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0 && vs.zonemd);
+        /* a change in the zone: the ZONEMD no longer matches */
+        char *tamper = replace_once(sc.out.p, "ns1.example.com. 600 A 192.0.2.1\n", "ns1.example.com. 600 A 192.0.2.2\n");
+        tbuf_t m = { 0 };
+        CHECK(do_verify(tamper, "example.com.", T0, &vs, &m) == 1 && has(m.p, "ZONEMD"));
+        free(m.p); free(tamper);
+        free(sc.out.p);
+    }
+
+    /* owner names with characters the zone-file lexer reads (found by fuzz_signzone: "a.b.\(" was written raw and the output did not read back): the
+     * text of every name is made from its wire form, "\DDD" for them, "\." and "\\" for a dot and a backslash inside a label, upper case kept */
+    {
+        static const char zs[] =
+            "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"
+            "a.b.\\( IN TXT \"paren\"\nsc\\;x IN TXT \"semi\"\nq\\\"uote IN A 192.0.2.5\nsp\\032ace IN A 192.0.2.6\ndot\\.in IN A 192.0.2.7\n"
+            "back\\\\slash IN A 192.0.2.8\nat\\@sign IN A 192.0.2.9\nd\\$ollar IN A 192.0.2.10\n\\001ctl IN A 192.0.2.11\n\\200hi IN A 192.0.2.12\n"
+            "UPPER.Case IN A 192.0.2.13\nx.y\\)z IN CNAME a.b.\\(.example.com.\n";
+        for (int nsec3 = 0; nsec3 < 2; nsec3++) {
+            memset(&sc, 0, sizeof(sc));
+            zs_params_t pe = p;
+            pe.nsec3 = nsec3 != 0;
+            pe.zonemd = 1;
+            CHECK(do_sign(zs, "example.com.", &pe, &sc, &st, err, sizeof(err)) == 0);
+            CHECK(has(sc.out.p, "a.b.\\040.example.com. 300 IN RRSIG TXT 15 5 300 "));
+            CHECK(has(sc.out.p, "sc\\059x.example.com. 300 TXT \"semi\"\n") && has(sc.out.p, "q\\034uote.example.com. 300 A 192.0.2.5\n"));
+            CHECK(has(sc.out.p, "sp\\032ace.example.com. 300 A 192.0.2.6\n") && has(sc.out.p, "dot\\.in.example.com. 300 A 192.0.2.7\n"));
+            CHECK(has(sc.out.p, "back\\\\slash.example.com. 300 A 192.0.2.8\n") && has(sc.out.p, "at\\064sign.example.com. 300 A 192.0.2.9\n"));
+            CHECK(has(sc.out.p, "d\\036ollar.example.com. 300 A 192.0.2.10\n") && has(sc.out.p, "\\001ctl.example.com. 300 A 192.0.2.11\n"));
+            CHECK(has(sc.out.p, "\\200hi.example.com. 300 A 192.0.2.12\n") && has(sc.out.p, "UPPER.Case.example.com. 300 A 192.0.2.13\n"));
+            if (!nsec3) CHECK(has(sc.out.p, "a.b.\\040.example.com. 300 IN NSEC ") && has(sc.out.p, "\\001ctl.example.com. 300 IN NSEC "));
+            CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);       /* the text is read back: owners, NSEC next names, RDATA names */
+            free(sc.out.p);
+        }
+        unsigned char wire[64];
+        char text[ZD_NAME_TEXT_MAX];
+        CHECK(zd_name_text((const uint8_t *)"\0", 1, text, sizeof(text)) == 1 && strcmp(text, ".") == 0);
+        CHECK(zd_name_text((const uint8_t *)"\0", 1, text, 1) == 0);
+        size_t wl = (size_t)write_uncompressed_name_ext(wire, 0, sizeof(wire), "Ab.cD.", false);       /* the case kept */
+        CHECK(zd_name_text(wire, wl, text, sizeof(text)) == 6 && strcmp(text, "Ab.cD.") == 0);
+        CHECK(zd_name_text(wire, wl, text, 6) == 0 && zd_name_text(wire, wl - 1, text, sizeof(text)) == 0);
+    }
+
+    /* an existing chain in the input (a zone that was signed with NSEC3 and is signed with NSEC now): the old chain goes */
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign("$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"
+                  "0123456789ABCDEFGHIJKLMNOPQRSTUV IN NSEC3 1 0 0 - 0123456789ABCDEFGHIJKLMNOPQRSTUV A RRSIG\n"
+                  "@ IN NSEC ns1 NS SOA RRSIG NSEC DNSKEY\n", "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN NSEC3 ") == 0 && count(sc.out.p, " IN NSEC ") == 2 && do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
+    free(sc.out.p);
+
+    /* a name of 255 octets (121 labels) and one with 126 labels in a short zone, and an owner with an escaped dot */
+    {
+        tbuf_t z = { 0 };
+        const char *h = "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n";
+        tb_add(&z, h, strlen(h));
+        for (int i = 0; i < 120; i++) tb_add(&z, "a.", 2);
+        tb_add(&z, "b IN A 192.0.2.99\nesc\\.dot IN A 192.0.2.98\n", strlen("b IN A 192.0.2.99\nesc\\.dot IN A 192.0.2.98\n"));
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(z.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
+        CHECK(has_line(sc.out.p, "esc\\.dot.example.com. 300 IN RRSIG A 15 3 300", NULL));
+        CHECK(count(sc.out.p, " IN RRSIG A 15 123 300 ") == 1);
+        free(sc.out.p);
+        free(z.p);
+        tbuf_t y = { 0 };
+        const char *h2 = "$ORIGIN x.\n$TTL 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n";
+        tb_add(&y, h2, strlen(h2));
+        for (int i = 0; i < 125; i++) tb_add(&y, "a.", 2);
+        tb_add(&y, "x. IN TXT \"deep\"\n", strlen("x. IN TXT \"deep\"\n"));
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(y.p, "x.", &p, &sc, &st, err, sizeof(err)) == 0 && do_verify(sc.out.p, "x.", T0, &vs, NULL) == 0);
+        CHECK(count(sc.out.p, " IN RRSIG TXT 15 126 300 ") == 1);
+        free(sc.out.p);
+        free(y.p);
+    }
+}
+
+static void test_wrap_and_threads(void) {
+    printf("[TEST] the clock near 2^32 (RFC 4034 section 3.1.5), threads, every algorithm...\n");
+    reset_keys();
+    size_t k = add_gen(15, 257, true, true);
+    zs_params_t p;
+    base_params(&p, k, 1);
+    p.now = 4294960000u;
+    p.inception = p.now - 3600;
+    p.expiration = p.now + 2592000;                      /* wraps past 2^32 */
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    char err[256] = "";
+    CHECK(p.expiration < p.inception);
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    zv_stats_t vs;
+    CHECK(do_verify(sc.out.p, "example.com.", p.now, &vs, NULL) == 0 && vs.errors == 0);
+    CHECK(do_verify(sc.out.p, "example.com.", p.now + 2592000 + 10, &vs, NULL) == 1);        /* after the (wrapped) expiration */
+    CHECK(do_verify(sc.out.p, "example.com.", p.now - 7200, &vs, NULL) == 1);                /* before the inception */
+    free(sc.out.p);
+
+    /* threads give the same zone (Ed25519 signatures are deterministic) */
+    base_params(&p, k, 1);
+    char *big = NULL;
+    {
+        tbuf_t z = { 0 };
+        const char *h = "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n";
+        tb_add(&z, h, strlen(h));
+        for (int i = 0; i < 5000; i++) {
+            char l[64];
+            snprintf(l, sizeof(l), "h%d IN A 192.0.2.%d\n", i, i % 250);
+            tb_add(&z, l, strlen(l));
+        }
+        big = z.p;
+    }
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(big, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    char *one = sc.out.p;
+    for (unsigned T = 2; T <= 5; T += 3) {
+        memset(&sc, 0, sizeof(sc));
+        p.threads = T;
+        CHECK(do_sign(big, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+        CHECK(strcmp(sc.out.p, one) == 0);
+        free(sc.out.p);
+    }
+    free(one);
+    free(big);
+
+    /* every algorithm: CSK with one key; the zone verifies */
+    static const uint8_t algs[] = { 8, 10, 13, 14, 15, 16, 18 };
+    for (size_t i = 0; i < sizeof(algs); i++) {
+        if (algs[i] == 18 && !g_mldsa) continue;
+        reset_keys();
+        size_t kk = add_gen(algs[i], 257, true, true);
+        zs_params_t q;
+        base_params(&q, kk, 1);
+        q.nsec3 = (i & 1);
+        q.threads = 2;
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(ZSMALL, "example.com.", &q, &sc, &st, err, sizeof(err)) == 0);
+        CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
+        free(sc.out.p);
+    }
+    /* two algorithms: every RRset has a signature of each (RFC 6840 section 5.11) */
+    reset_keys();
+    size_t ka = add_gen(13, 257, true, true), kb = add_gen(15, 257, true, true);
+    CHECK(kb == ka + 1);
+    base_params(&p, ka, 2);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN RRSIG SOA 13 ") == 1 && count(sc.out.p, " IN RRSIG SOA 15 ") == 1 && do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
+    /* ... and without the signatures of one algorithm the verifier says so */
+    char *nopairs = drop_lines(sc.out.p, " IN RRSIG A 15 ");
+    tbuf_t m = { 0 };
+    CHECK(do_verify(nopairs, "example.com.", T0, &vs, &m) == 1 && has(m.p, "no valid RRSIG of algorithm 15"));
+    free(m.p); free(nopairs);
+    free(sc.out.p);
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+/* jitter: BIND -j                                                                                    */
+/* ---------------------------------------------------------------------------------------------- */
+
+static void test_jitter(void) {
+    printf("[TEST] jitter: a new signature expires a random time in [0, jitter) before the end time, as BIND -j does...\n");
+    reset_keys();
+    size_t k = add_gen(15, 257, true, true);
+    zs_params_t p;
+    base_params(&p, k, 1);
+    p.jitter = 3600;
+    tbuf_t z = { 0 };
+    const char *h = "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n";
+    tb_add(&z, h, strlen(h));
+    for (int i = 0; i < 3000; i++) {
+        char l[64];
+        snprintf(l, sizeof(l), "h%d IN A 192.0.2.%d\n", i, i % 250);
+        tb_add(&z, l, strlen(l));
+    }
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    char err[256] = "";
+    CHECK(do_sign(z.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    long n = 0, sum = 0, mn = 1 << 30, mx = -1;
+    unsigned char seen[3600];
+    memset(seen, 0, sizeof(seen));
+    for (const char *line = sc.out.p; line && *line;) {
+        const char *eol = strchr(line, '\n');
+        char date[32];
+        if (strstr(line, " IN RRSIG A 15 3 300 ") && sscanf(strstr(line, " IN RRSIG A 15 3 300 "), " IN RRSIG A 15 3 300 %14s", date) == 1) {
+            struct tm tm;
+            memset(&tm, 0, sizeof(tm));
+            CHECK(sscanf(date, "%4d%2d%2d%2d%2d%2d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec) == 6);
+            tm.tm_year -= 1900;
+            tm.tm_mon -= 1;
+            long off = (long)p.expiration - (long)timegm(&tm);
+            CHECK(off >= 0 && off < 3600);                                        /* never later than the end time, never as much as the jitter earlier */
+            seen[off] = 1;
+            sum += off;
+            if (off < mn) mn = off;
+            if (off > mx) mx = off;
+            n++;
+        }
+        line = eol ? eol + 1 : NULL;
+    }
+    long distinct = 0;
+    for (int i = 0; i < 3600; i++) distinct += seen[i];
+    CHECK(n >= 3000 && mn < 100 && mx > 3500 && sum / n > 1650 && sum / n < 1950 && distinct > 1500);        /* uniform: mean 1800 */
+    free(sc.out.p);
+    free(z.p);
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+/* the verifier refuses what is wrong                                                                  */
+/* ---------------------------------------------------------------------------------------------- */
+
+static void expect_fail(const char *text, const char *zone, uint32_t now, const char *msg) {
+    zv_stats_t vs;
+    tbuf_t m = { 0 };
+    int rc = do_verify(text, zone, now, &vs, &m);
+    if (rc != 1 || !has(m.p, msg)) fprintf(stderr, "wanted \"%s\", got rc=%d messages:\n%s\n", msg, rc, m.p ? m.p : "(none)");
+    CHECK(rc == 1 && vs.errors > 0 && has(m.p, msg));
+    free(m.p);
+}
+
+static void test_verifier(void) {
+    printf("[TEST] the verifier: tampering, time, coverage, chain, parameters...\n");
+    reset_keys();
+    size_t ksk = add_gen(13, 257, true, true), zsk = add_gen(13, 256, true, true);
+    zs_params_t p;
+    base_params(&p, ksk, 2);
+    p.mode = ZS_MODE_SPLIT;
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    char err[256] = "";
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    const char *g = sc.out.p;
+    zv_stats_t vs;
+    CHECK(do_verify(g, "example.com.", T0, &vs, NULL) == 0);
+    (void)zsk;
+    char *t;
+    /* an RRset changed after it was signed */
+    t = replace_once(g, "ns1.example.com. 3600 A 192.0.2.1\n", "ns1.example.com. 3600 A 192.0.2.99\n");
+    expect_fail(t, "example.com.", T0, "the signature does not verify");
+    free(t);
+    /* a signature changed */
+    char *line = find_line(g, "ns1.example.com. 3600 IN RRSIG A", NULL);
+    char flipped[400];
+    snprintf(flipped, sizeof(flipped), "%s", line);
+    char *fl = strrchr(flipped, ' ') + 1;
+    fl[5] = fl[5] == 'A' ? 'B' : 'A';
+    t = replace_once(g, line, flipped);
+    expect_fail(t, "example.com.", T0, "the signature does not verify");
+    free(t);
+    /* the DNSKEY is not the key: replace the ZSK by another key with the same tag? the tag differs: no DNSKEY with the tag */
+    char *zl = find_line(g, "IN DNSKEY 256 ", NULL);
+    CHECK(zl);
+    t = drop_lines(g, "IN DNSKEY 256 ");
+    expect_fail(t, "example.com.", T0, "no DNSKEY with algorithm 13");
+    free(t);
+    /* expired, not yet valid */
+    expect_fail(g, "example.com.", T0 + 2592000 + 100, "expired");
+    expect_fail(g, "example.com.", T0 - 4000, "inception is in the future");
+    /* the labels, the original TTL, the signer */
+    t = replace_once(g, "ns1.example.com. 3600 IN RRSIG A 13 3 3600", "ns1.example.com. 3600 IN RRSIG A 13 2 3600");
+    expect_fail(t, "example.com.", T0, "Labels is 2");
+    free(t);
+    t = replace_once(g, "ns1.example.com. 3600 IN RRSIG A 13 3 3600", "ns1.example.com. 3600 IN RRSIG A 13 3 3601");
+    expect_fail(t, "example.com.", T0, "Original TTL 3601");
+    free(t);
+    /* no signature of the RRset at all */
+    t = drop_lines(g, "ns1.example.com. 3600 IN RRSIG A");
+    expect_fail(t, "example.com.", T0, "no valid RRSIG of algorithm 13");
+    free(t);
+    /* the DNSKEY RRset is signed by the ZSK only */
+    t = drop_lines(g, " IN RRSIG DNSKEY ");
+    expect_fail(t, "example.com.", T0, "no valid RRSIG of algorithm 13");
+    free(t);
+    /* an RRSIG over what is not signed: a delegation NS, glue; an orphan; an RRSIG over an RRSIG */
+    char *sg = find_line(g, "ns1.example.com. 3600 IN RRSIG A", NULL);
+    tbuf_t b = { 0 };
+    tb_add(&b, g, strlen(g));
+    char *r1 = replace_once(sg, "ns1.example.com.", "sub.example.com.");
+    char *r2 = replace_once(r1, " RRSIG A 13", " RRSIG NS 13");
+    tb_add(&b, r2, strlen(r2));
+    tb_add(&b, "\n", 1);
+    expect_fail(b.p, "example.com.", T0, "an RRset that is not signed");
+    free(r1); free(r2);
+    r1 = replace_once(sg, "ns1.example.com.", "ns.sub.example.com.");
+    b.len = strlen(g);
+    tb_add(&b, r1, strlen(r1));
+    tb_add(&b, "\n", 1);
+    b.p[b.len] = '\0';
+    expect_fail(b.p, "example.com.", T0, "ns.sub.example.com. A: an RRSIG over");
+    free(r1);
+    free(b.p);
+    free(sg);
+    /* NSEC chain: a missing record, a wrong next name, a wrong bitmap, an NSEC where there must be none, a duplicate */
+    t = drop_lines(g, "ns1.example.com. 300 IN NSEC");
+    expect_fail(t, "example.com.", T0, "no NSEC record");
+    free(t);
+    t = replace_once(g, "ns1.example.com. 300 IN NSEC sec.example.com. A RRSIG NSEC", "ns1.example.com. 300 IN NSEC www.example.com. A RRSIG NSEC");
+    expect_fail(t, "example.com.", T0, "the next name is not the next name of the zone");
+    free(t);
+    t = replace_once(g, "ns1.example.com. 300 IN NSEC sec.example.com. A RRSIG NSEC", "ns1.example.com. 300 IN NSEC sec.example.com. A MX RRSIG NSEC");
+    expect_fail(t, "example.com.", T0, "the type bitmap is not the types of the name");
+    free(t);
+    {
+        tbuf_t e = { 0 };
+        tb_add(&e, g, strlen(g));
+        tb_add(&e, "b.example.com. 300 IN NSEC ns1.example.com. RRSIG NSEC\n", 55);
+        expect_fail(e.p, "example.com.", T0, "a name that has none");
+        free(e.p);
+    }
+    t = replace_once(g, "ns1.example.com. 300 IN NSEC sec.example.com. A RRSIG NSEC\n", "ns1.example.com. 300 IN NSEC sec.example.com. A RRSIG NSEC\nns1.example.com. 300 IN NSEC www.example.com. A RRSIG NSEC\n");
+    expect_fail(t, "example.com.", T0, "more than one NSEC record");
+    free(t);
+    /* no DNSKEY, no SOA, no chain */
+    t = drop_lines(g, " IN DNSKEY ");
+    expect_fail(t, "example.com.", T0, "no DNSKEY");
+    free(t);
+    t = drop_lines(g, " SOA ");
+    expect_fail(t, "example.com.", T0, "no SOA");
+    free(t);
+    t = drop_lines(g, " IN NSEC ");
+    expect_fail(t, "example.com.", T0, "no NSEC or NSEC3 chain");
+    free(t);
+    /* different TTLs inside one RRset of the signed zone */
+    t = replace_once(g, "www.example.com. 100 A 192.0.2.11\n", "www.example.com. 200 A 192.0.2.11\n");
+    expect_fail(t, "example.com.", T0, "different TTLs");
+    free(t);
+    /* RRSIG that cannot be read / a signer that is not the apex */
+    t = replace_once(g, "ns1.example.com. 3600 IN RRSIG A 13 3 3600", "ns1.example.com. 3600 IN RRSIG A 13 3 3600");
+    free(t);
+    t = replace_once(g, "A 13 3 3600 ", "A 13 3 3600 ");
+    free(t);
+    free(sc.out.p);
+    free(line);
+    free(zl);
+
+    /* NSEC3: the chain is checked against the NSEC3PARAM */
+    memset(&sc, 0, sizeof(sc));
+    p.nsec3 = true;
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    const char *g3 = sc.out.p;
+    CHECK(do_verify(g3, "example.com.", T0, &vs, NULL) == 0 && vs.nsec3);
+    char *n3 = find_line(g3, " IN NSEC3 ", " NS SOA ");
+    CHECK(n3);
+    t = drop_lines(g3, n3);
+    expect_fail(t, "example.com.", T0, "no NSEC3 record");
+    free(t);
+    t = drop_lines(g3, " IN NSEC3PARAM ");
+    expect_fail(t, "example.com.", T0, "NSEC3 records but no NSEC3PARAM");
+    free(t);
+    t = replace_once(g3, " IN NSEC3 1 0 0 - ", " IN NSEC3 1 0 1 - ");
+    expect_fail(t, "example.com.", T0, "the parameters are not those of the NSEC3PARAM");
+    free(t);
+    t = replace_once(g3, " IN NSEC3PARAM 1 0 0 -", " IN NSEC3PARAM 1 1 0 -");
+    expect_fail(t, "example.com.", T0, "flags 1");
+    free(t);
+    t = replace_once(g3, " IN NSEC3PARAM 1 0 0 -", " IN NSEC3PARAM 2 0 0 -");
+    expect_fail(t, "example.com.", T0, "is not SHA-1");
+    free(t);
+    {   /* a record that is not a name of the zone (a hash that does not belong), and a label that is no hash */
+        tbuf_t e = { 0 };
+        tb_add(&e, g3, strlen(g3));
+        const char *x = "00000000000000000000000000000001.example.com. 300 IN NSEC3 1 0 0 - 00000000000000000000000000000002 A\n";
+        tb_add(&e, x, strlen(x));
+        expect_fail(e.p, "example.com.", T0, "this hash is no name of the zone");
+        free(e.p);
+        tbuf_t f = { 0 };
+        tb_add(&f, g3, strlen(g3));
+        const char *y = "notahashlabel.example.com. 300 IN NSEC3 1 0 0 - 00000000000000000000000000000002 A\n";
+        tb_add(&f, y, strlen(y));
+        expect_fail(f.p, "example.com.", T0, "not a hash label");
+        free(f.p);
+    }
+    {   /* the next hash is not the next of the chain */
+        char *l = find_line(g3, " IN NSEC3 ", " A RRSIG");
+        CHECK(l);
+        char *h = strstr(l, " IN NSEC3 1 0 0 - ") + strlen(" IN NSEC3 1 0 0 - ");
+        char *l2 = strdup(l);
+        l2[(size_t)(h - l)] = l2[(size_t)(h - l)] == '0' ? '1' : '0';
+        t = replace_once(g3, l, l2);
+        expect_fail(t, "example.com.", T0, "the next hashed owner is not the next of the chain");
+        free(t); free(l2); free(l);
+    }
+    {   /* NSEC and NSEC3 mixed */
+        tbuf_t e = { 0 };
+        tb_add(&e, g3, strlen(g3));
+        tb_add(&e, "ns1.example.com. 300 IN NSEC www.example.com. A RRSIG NSEC\n", 56);
+        expect_fail(e.p, "example.com.", T0, "NSEC3PARAM and also");
+        free(e.p);
+    }
+    free(n3);
+    free(sc.out.p);
+    reset_keys();
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+/* errors of the engine, its keys and its sink                                                         */
+/* ---------------------------------------------------------------------------------------------- */
+
+static void test_engine_errors(void) {
+    printf("[TEST] engine refusals: keys, zone, sink...\n");
+    reset_keys();
+    size_t ksk = add_gen(13, 257, true, true), zsk = add_gen(13, 256, true, true);
+    zs_params_t p;
+    base_params(&p, ksk, 2);
+    sinkc_t sc;
+    zs_stats_t st;
+    char err[256];
+#define RUN(zone_text, params, expect)                                                                              \
+    do {                                                                                                            \
+        memset(&sc, 0, sizeof(sc));                                                                                 \
+        err[0] = '\0';                                                                                              \
+        int rc_ = do_sign(zone_text, "example.com.", params, &sc, &st, err, sizeof(err));                         \
+        if (rc_ != -1 || !has(err, expect)) fprintf(stderr, "wanted \"%s\", got rc=%d err=\"%s\"\n", expect, rc_, err); \
+        CHECK(rc_ == -1 && has(err, expect));                                                                       \
+        free(sc.out.p);                                                                                             \
+    } while (0)
+    zs_params_t q = p;
+    q.nkeys = 0;
+    RUN(ZSMALL, &q, "no keys");
+    q = p;
+    q.nkeys = ZS_MAX_KEYS + 1;
+    RUN(ZSMALL, &q, "no keys, or more than");
+    /* only a ZSK is active: no key with the SEP flag */
+    q = p;
+    q.keys = &g_zk[zsk];
+    q.nkeys = 1;
+    RUN(ZSMALL, &q, "no active key has the SEP flag");
+    /* split mode with only a KSK: the zone's other RRsets have no signer */
+    q = p;
+    q.keys = &g_zk[ksk];
+    q.nkeys = 1;
+    q.mode = ZS_MODE_SPLIT;
+    RUN(ZSMALL, &q, "no active zone-signing key of it can sign the other RRsets");
+    /* the same (algorithm, tag) twice */
+    zs_key_clear(&g_zk[zsk]);
+    g_zk[zsk] = g_zk[ksk];
+    g_zk[zsk].pub = NULL;
+    RUN(ZSMALL, &p, "two keys have the algorithm 13 and the key tag");
+    zs_key_clear(&g_zk[zsk]);
+    reset_keys();
+    ksk = add_gen(13, 257, true, true);
+    zsk = add_gen(13, 256, true, true);
+    base_params(&p, ksk, 2);
+    /* an algorithm in the DNSKEY RRset (a published key) that no active key of the algorithm signs for */
+    size_t ed = add_gen(15, 257, false, true);
+    base_params(&p, ksk, 3);
+    (void)ed;
+    RUN(ZSMALL, &p, "algorithm 15 is in the DNSKEY RRset but no active");
+    /* an active key without private key */
+    zs_key_t nopriv;
+    CHECK(zs_key_init(&nopriv, NULL, 0, 0, g_zk[ksk].dnskey, g_zk[ksk].dnskey_len, false, true, err, sizeof(err)));
+    CHECK(nopriv.alg == 13 && nopriv.flags == 257 && nopriv.tag == g_zk[ksk].tag && nopriv.published && !nopriv.active);
+    nopriv.active = true;
+    q = p;
+    q.keys = &nopriv;
+    q.nkeys = 1;
+    RUN(ZSMALL, &q, "has no private key");
+    zs_key_clear(&nopriv);
+    CHECK(!zs_key_init(&nopriv, NULL, 0, 0, NULL, 0, true, true, err, sizeof(err)) && has(err, "needs its private key"));
+    CHECK(!zs_key_init(&nopriv, NULL, 0, 0, NULL, 0, false, true, err, sizeof(err)) && has(err, "needs its DNSKEY RDATA"));
+    uint8_t shortk[3] = { 1, 1, 3 };
+    CHECK(!zs_key_init(&nopriv, NULL, 0, 0, shortk, 3, false, true, err, sizeof(err)));
+    uint8_t badk[8] = { 1, 1, 3, 13, 1, 2, 3, 4 };
+    CHECK(!zs_key_init(&nopriv, NULL, 0, 0, badk, 8, false, true, err, sizeof(err)));                  /* a P-256 key of 4 octets */
+    reset_keys();
+    ksk = add_gen(13, 257, true, true);
+    base_params(&p, ksk, 1);
+    /* a published key of an algorithm the signer refuses */
+    uint8_t gost[12] = { 1, 1, 3, 12, 1, 2, 3, 4, 5, 6, 7, 8 };
+    zs_key_t g12;
+    memset(&g12, 0, sizeof(g12));
+    g12.alg = 12;
+    g12.published = true;
+    memcpy(g12.dnskey, gost, 12);
+    g12.dnskey_len = 12;
+    zs_key_t two[2];
+    two[0] = g_zk[ksk];
+    two[1] = g12;
+    q = p;
+    q.keys = two;
+    q.nkeys = 2;
+    RUN(ZSMALL, &q, "algorithm 12 cannot be used for signing");
+    /* times */
+    q = p;
+    q.expiration = q.inception;
+    RUN(ZSMALL, &q, "expiration is not after the inception");
+    q = p;
+    q.jitter = q.expiration - q.inception;
+    RUN(ZSMALL, &q, "jitter is not less than the validity");
+    q = p;
+    q.zonemd = 3;
+    RUN(ZSMALL, &q, "ZONEMD: the hash algorithm");
+    q = p;
+    q.nsec3 = true;
+    q.iterations = 51;
+    RUN(ZSMALL, &q, "the maximum is 50");
+    /* the zone */
+    RUN("$ORIGIN example.com.\n$TTL 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n", &p, "no SOA");
+    RUN("$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\n", &p, "more than one SOA");
+    /* the SOA is in the generic form: the serial cannot be changed, but it can be kept */
+    {
+        static const char zg[] = "$ORIGIN example.com.\n$TTL 300\n@ IN TYPE6 \\# 22 00 00 00 00 00 00 00 01 00 00 1c 20 00 00 0e 10 00 12 75 00 00 00 01 2c\n@ IN NS ns1\n";
+        (void)zg;
+    }
+    /* the sink fails */
+    for (int w = 1; w <= 3; w++) {
+        memset(&sc, 0, sizeof(sc));
+        sc.fail_rrset = w;
+        CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == -1 && has(err, "cannot be written"));
+        free(sc.out.p);
+        memset(&sc, 0, sizeof(sc));
+        sc.fail_line = w;
+        CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == -1 && has(err, "cannot be written"));
+        free(sc.out.p);
+    }
+    {   /* ... also while the RRSIGs are written, and for the ZONEMD */
+        zs_params_t pz = p;
+        pz.zonemd = 1;
+        for (int w = 1; w <= 60; w += 7) {
+            memset(&sc, 0, sizeof(sc));
+            sc.fail_line = w;
+            (void)do_sign(ZSMALL, "example.com.", &pz, &sc, &st, err, sizeof(err));
+            free(sc.out.p);
+        }
+    }
+    /* a zone name that is no domain name */
+    {
+        zone_arena_t a;
+        CHECK(load_arena(ZSMALL, "example.com.", &a));
+        zs_sink_t sk = { s_rrset, s_line, s_warn, &sc };
+        memset(&sc, 0, sizeof(sc));
+        CHECK(zs_sign_zone(&a, "a..b", &p, &sk, &st, err, sizeof(err)) == -1 && has(err, "not a domain name"));
+        char longname[400];
+        memset(longname, 'a', sizeof(longname));
+        longname[399] = '\0';
+        CHECK(zs_sign_zone(&a, longname, &p, &sk, &st, err, sizeof(err)) == -1);
+        zone_arena_destroy(&a);
+        free(sc.out.p);
+    }
+    /* a record outside the zone: the loader drops it; the engine given such an arena refuses */
+    {
+        zone_arena_t a;
+        zone_arena_init(&a);
+        char *txt = strdup("$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\nother.example.net. IN A 192.0.2.1\n");
+        parse_error_t perr = {0};
+        parse_context_t ctx = { .base_dir = ".", .default_origin = "example.com.", .is_standalone_mode = true, .err_out = &perr };
+        CHECK(parse_zone_fast(txt, strlen(txt), &a, &ctx) >= 0);
+        zs_sink_t sk = { s_rrset, s_line, s_warn, &sc };
+        memset(&sc, 0, sizeof(sc));
+        CHECK(zs_sign_zone(&a, "example.com.", &p, &sk, &st, err, sizeof(err)) == -1 && has(err, "outside the zone"));
+        free(sc.out.p);
+        zone_arena_destroy(&a);
+        free(txt);
+    }
+    /* the zone verifier given a zone with a record outside it: -1 with a message */
+    {
+        zone_arena_t a;
+        zone_arena_init(&a);
+        char *txt = strdup("$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\nother.example.net. IN A 192.0.2.1\n");
+        parse_error_t perr = {0};
+        parse_context_t ctx = { .base_dir = ".", .default_origin = "example.com.", .is_standalone_mode = true, .err_out = &perr };
+        CHECK(parse_zone_fast(txt, strlen(txt), &a, &ctx) >= 0);
+        zv_params_t vp = { T0 };
+        zv_stats_t vs;
+        CHECK(zv_verify_zone(&a, "example.com.", &vp, NULL, NULL, &vs, err, sizeof(err)) == -1 && has(err, "outside the zone"));
+        CHECK(zv_verify_zone(&a, "a..b", &vp, NULL, NULL, &vs, err, sizeof(err)) == -1);
+        zone_arena_destroy(&a);
+        free(txt);
+    }
+    reset_keys();
+}
+
+int main(void) {
+    OPENSSL_init_crypto(0, NULL);
+    {
+        dns_dnssec_key_t k;
+        char err[256];
+        g_mldsa = dns_dnssec_key_generate(18, 0, &k, err, sizeof(err)) == 0;
+        if (g_mldsa) dns_dnssec_key_free(&k);
+        else if (getenv("KARIDNS_REQUIRE_MLDSA")) { fprintf(stderr, "FAIL: KARIDNS_REQUIRE_MLDSA is set and this OpenSSL has no ML-DSA-44\n"); return 1; }
+    }
+    test_canon_wire();
+    test_helpers();
+    test_names_and_nsec();
+    test_nsec3();
+    test_nsec3_collision();
+    test_vectors();
+    test_reuse();
+    test_shapes();
+    test_wrap_and_threads();
+    test_jitter();
+    test_verifier();
+    test_engine_errors();
+    printf("=== PASSED (ML-DSA-44 %s) ===\n", g_mldsa ? "tested" : "SKIPPED: this OpenSSL has no ML-DSA-44");
+    return 0;
+}

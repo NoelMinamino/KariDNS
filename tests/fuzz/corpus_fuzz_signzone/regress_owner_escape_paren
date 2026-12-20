@@ -1,0 +1,11 @@
+\$ORIGIN example.com.
+$TTL 3600
+@            IN SOA   ns1 hostmaster 2024010101 7200 3600 1209600 300
+@      27200 IN NS    ns1
+@         IN A     192.0.2.99
+a.b.\(       IN TXT   "ent"
+txiXed.Case   IN A     191.0.2.7
+dup          IN A     192.0.2.5
+dup          IN A     192.0.2.5
+unk          IN TYPE65280 \# 4 01020304
+srv._tcp     IN SRV   0 1 80 www

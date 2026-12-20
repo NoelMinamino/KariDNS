@@ -1,0 +1,989 @@
+/*
+ * dns_zone_sign.c - the zone signing engine.  See dns_zone_sign.h; the rules it follows are in dns_zone_dnssec.h and docs/karidns-signzone.md.
+ *
+ * Flow: collect the RRs of the arena in canonical wire form (the input's DNSKEY / RRSIG / NSEC / NSEC3 / NSEC3PARAM are set aside), give each
+ * RRset one TTL, classify the names, make the generated RRsets (DNSKEY, NSEC or NSEC3 chain, NSEC3PARAM), list every RRset of the output in
+ * canonical order as a job, sign the jobs in chunks (threads share nothing but the read-only keys and the read-only input), and write each
+ * chunk in order.  A ZONEMD, when asked for, is made last, over the wire form of everything that was written.
+ */
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+
+#include "dns_zone_sign.h"
+#include "dns_zone_dnssec.h"
+#include "dns_utils.h"
+#include "dns_wire.h"
+
+#define ZS_CHUNK 2048
+#define JF_SIGN 0x1
+#define JF_DNSKEY 0x2          /* signed by the DNSKEY signers (the apex DNSKEY RRset) */
+#define JF_GEN 0x4             /* made by the engine: no input records */
+
+static inline uint32_t rd32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+static inline void wr16(uint8_t *p, unsigned v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static inline void wr32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+
+static void emsg(char *err, size_t errlen, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void emsg(char *err, size_t errlen, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err, errlen, fmt, ap);
+    va_end(ap);
+}
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* keys                                                                                                            */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+bool zs_key_init(zs_key_t *k, EVP_PKEY *priv, uint8_t alg, uint16_t flags, const uint8_t *dnskey, size_t dnskey_len, bool active, bool published,
+                 char *err, size_t errlen) {
+    memset(k, 0, sizeof(*k));
+    if (active && !priv) {
+        emsg(err, errlen, "an active key needs its private key");
+        return false;
+    }
+    if (priv) {
+        k->dnskey_len = dns_dnssec_dnskey_rdata(priv, alg, flags, k->dnskey, sizeof(k->dnskey));
+        if (k->dnskey_len == 0) {
+            emsg(err, errlen, "the public key of the algorithm %u key cannot be made", alg);
+            return false;
+        }
+    } else {
+        if (!dnskey || dnskey_len < 5 || dnskey_len > sizeof(k->dnskey)) {
+            emsg(err, errlen, "a published key without a private key needs its DNSKEY RDATA");
+            return false;
+        }
+        memcpy(k->dnskey, dnskey, dnskey_len);
+        k->dnskey_len = dnskey_len;
+        alg = dnskey[3];
+        flags = (uint16_t)(((unsigned)dnskey[0] << 8) | dnskey[1]);
+    }
+    k->pub = dns_dnssec_pubkey_from_dnskey(k->dnskey, k->dnskey_len, err, errlen);
+    if (!k->pub) return false;
+    k->pkey = priv;
+    k->alg = alg;
+    k->flags = flags;
+    k->tag = dns_dnssec_key_tag(k->dnskey, k->dnskey_len);
+    k->active = active;
+    k->published = published || active;
+    return true;
+}
+
+void zs_key_clear(zs_key_t *k) {
+    EVP_PKEY_free(k->pub);
+    memset(k, 0, sizeof(*k));
+}
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* serial                                                                                                          */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+uint32_t zs_next_serial(zs_serial_mode_t mode, uint32_t old, uint32_t now, uint32_t date_base) {
+    uint32_t n;
+    switch (mode) {
+    case ZS_SERIAL_UNIXTIME: n = zd_serial_gt(now, old) ? now : old + 1; break;
+    case ZS_SERIAL_DATE: n = zd_serial_gt(date_base, old) ? date_base : old + 1; break;
+    case ZS_SERIAL_INCREMENT: n = old + 1; break;
+    default: return old;
+    }
+    return n == 0 ? 1 : n;                  /* BIND 9.20: the serial never becomes 0 */
+}
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* the context                                                                                                     */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+typedef struct {
+    zd_rrsig_t h;
+    uint8_t *sig;
+    bool own;
+} zs_res_t;
+
+typedef struct {
+    const zone_canon_rr_t *set;
+    uint32_t n;
+    uint32_t ttl;
+    uint32_t name;             /* index of the name for the owner text, UINT32_MAX when owner_text is set */
+    uint16_t type;
+    uint8_t labels;
+    uint8_t flags;
+    char *owner_text;          /* owned: a generated owner (NSEC3) */
+    uint32_t next_name;        /* NSEC: the index of the next name (its text is made when the NSEC is written) */
+    zs_res_t *res;
+    uint16_t nres;
+    const char *fail;
+} zs_job_t;
+
+typedef struct zs_ctx {
+    const zs_params_t *p;
+    const zone_arena_t *arena;
+    const char *domain;
+    uint8_t apex[256];
+    size_t apex_len;
+    char signer_text[ZD_NAME_TEXT_MAX];
+    char domain_abs[ZD_NAME_TEXT_MAX];
+    char otext[ZD_NAME_TEXT_MAX], ntext[ZD_NAME_TEXT_MAX];      /* the owner text and the next-name text of the RRset being written */
+
+    zone_canon_rr_t *rrs;      /* the data RRs, sorted */
+    size_t nrr;
+    zone_canon_rr_t *cand_rr;  /* the RRSIGs of the input */
+    size_t ncand_rr;
+    zd_sigent_t *cand;           /* sorted by owner and covered type */
+    size_t ncand;
+    dns_record_t *patched;     /* records with the TTL of their RRset */
+    size_t npatched;
+    dns_record_t soa_copy;
+    char *soa_rd[MAX_RDATA];
+    char soa_serial_text[16];
+    uint32_t soa_ttl, soa_minimum, nsec_ttl, dnskey_ttl;
+
+    zd_zone_t z;
+    zone_canon_rr_t *gen;      /* generated RRs (NSEC3PARAM, DNSKEY, NSEC / NSEC3, ZONEMD) */
+    size_t ngen, gen_cap;
+    zs_job_t *jobs;
+    size_t njobs, jcap;
+    const dns_record_t **recs_tmp;
+
+    size_t sign_norm[ZS_MAX_KEYS], n_norm;
+    size_t sign_dk[ZS_MAX_KEYS], n_dk;
+
+    zone_canon_wire_t *zm;     /* the wire form of the output, for a ZONEMD */
+    size_t nzm, zm_cap;
+    zone_canon_rr_t *zm_own;   /* RRSIG RRs made for it */
+    size_t nzm_own, zm_own_cap;
+
+    const zs_sink_t *sink;
+    zs_stats_t *st;
+    char *err;
+    size_t errlen;
+    uint32_t exp_base_diff;
+} zs_ctx_t;
+
+static void warnf(zs_ctx_t *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void warnf(zs_ctx_t *c, const char *fmt, ...) {
+    if (!c->sink->warn) return;
+    char buf[300];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    c->sink->warn(c->sink->ud, buf);
+}
+
+static bool gen_add(zs_ctx_t *c, const uint8_t *owner, size_t olen, uint16_t type, uint32_t ttl, const uint8_t *rd, size_t rdlen, zone_canon_rr_t **out) {
+    if (c->ngen == c->gen_cap) {
+        size_t nc = c->gen_cap ? c->gen_cap * 2 : 64;
+        zone_canon_rr_t *ng = realloc(c->gen, nc * sizeof(*ng));
+        if (!ng) return false;
+        c->gen = ng;
+        c->gen_cap = nc;
+    }
+    if (!zd_make_rr(&c->gen[c->ngen], owner, olen, type, ttl, rd, rdlen)) return false;
+    if (out) *out = &c->gen[c->ngen];
+    c->ngen++;
+    return true;
+}
+
+static zs_job_t *job_add(zs_ctx_t *c) {
+    if (c->njobs == c->jcap) {
+        size_t nc = c->jcap ? c->jcap * 2 : 1024;
+        zs_job_t *nj = realloc(c->jobs, nc * sizeof(*nj));
+        if (!nj) return NULL;
+        c->jobs = nj;
+        c->jcap = nc;
+    }
+    zs_job_t *j = &c->jobs[c->njobs++];
+    memset(j, 0, sizeof(*j));
+    j->name = UINT32_MAX;
+    return j;
+}
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* the candidates (RRSIGs of the input)                                                                            */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* signing a job                                                                                                   */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+typedef struct {
+    zs_ctx_t *c;
+    uint8_t *buf;
+    size_t bufcap;
+    uint8_t sig[DNSSEC_SIG_MAX];
+} zs_worker_t;
+
+static bool rnd_below(uint32_t n, uint32_t *out) {
+    if (n <= 1) { *out = 0; return true; }
+    uint32_t lim = UINT32_MAX - (UINT32_MAX % n), r;
+    do {
+        if (RAND_bytes((unsigned char *)&r, sizeof(r)) != 1) return false;
+    } while (r >= lim);
+    *out = r % n;
+    return true;
+}
+
+static zs_res_t *res_add(zs_job_t *j, size_t cap_hint, size_t *cap) {
+    (void)cap_hint;
+    if (j->nres == *cap) {
+        size_t nc = *cap ? *cap * 2 : 4;
+        zs_res_t *nr = realloc(j->res, nc * sizeof(*nr));
+        if (!nr) return NULL;
+        j->res = nr;
+        *cap = nc;
+    }
+    return &j->res[j->nres++];
+}
+
+/* a candidate that can stay: it is of this key, covers this RRset as it is now, is valid in time and verifies */
+static bool cand_ok(zs_worker_t *w, const zs_job_t *j, const zd_sigent_t *cd, const zs_key_t *k, bool need_refresh, zd_rrsig_t *h) {
+    const zs_ctx_t *c = w->c;
+    size_t rdl;
+    const uint8_t *rd = zd_rr_rdata(cd->rr, &rdl);
+    if (!zd_rrsig_parse(rd, rdl, h)) return false;
+    if (h->covered != j->type || h->alg != k->alg || h->tag != k->tag || h->labels != j->labels || h->orig_ttl != j->ttl) return false;
+    if (h->signer_len != c->apex_len || zone_canon_name_wire_cmp(h->signer, h->signer_len, c->apex, c->apex_len) != 0) return false;
+    uint32_t now = c->p->now;
+    if (zd_serial_gt(h->inception, now)) return false;                       /* not valid yet */
+    if (!zd_serial_gt(h->expiration, now)) return false;                     /* expired */
+    if (need_refresh && (uint32_t)(h->expiration - now) <= c->p->refresh) return false;   /* due */
+    size_t need = zd_signed_data_size(j->set, j->n, h->signer_len);
+    if (need > w->bufcap) {
+        uint8_t *nb = realloc(w->buf, need);
+        if (!nb) return false;
+        w->buf = nb;
+        w->bufcap = need;
+    }
+    size_t dl = zd_signed_data(w->buf, h, j->set, j->n);
+    return dns_dnssec_verify(k->pub, k->alg, w->buf, dl, h->sig, h->sig_len) == 1;
+}
+
+static void do_job(zs_worker_t *w, zs_job_t *j) {
+    zs_ctx_t *c = w->c;
+    if (!(j->flags & JF_SIGN)) return;
+    const size_t *kl = (j->flags & JF_DNSKEY) ? c->sign_dk : c->sign_norm;
+    size_t nk = (j->flags & JF_DNSKEY) ? c->n_dk : c->n_norm;
+    const uint8_t *owner = j->set[0].wire;
+    size_t olen = zd_rr_owner_len(&j->set[0]);
+    size_t lo, hi;
+    zd_sig_range(c->cand, c->ncand, owner, olen, j->type, &lo, &hi);
+    size_t rcap = 0;
+    for (size_t ki = 0; ki < nk; ki++) {
+        const zs_key_t *k = &c->p->keys[kl[ki]];
+        bool done = false;
+        zd_rrsig_t h;
+        if (!c->p->no_reuse)
+            for (size_t ci = lo; ci < hi && !done; ci++) {
+                zd_sigent_t *cd = &c->cand[ci];
+                if (cd->used) continue;
+                if (!cand_ok(w, j, cd, k, true, &h)) continue;
+                zs_res_t *r = res_add(j, 0, &rcap);
+                if (!r) { j->fail = "out of memory"; return; }
+                r->h = h;
+                r->sig = (uint8_t *)h.sig;
+                r->own = false;
+                cd->used = 1;
+                done = true;
+            }
+        if (done) continue;
+        zd_rrsig_t nh = { .covered = j->type, .alg = k->alg, .labels = j->labels, .orig_ttl = j->ttl, .inception = c->p->inception, .tag = k->tag,
+                          .signer = c->apex, .signer_len = c->apex_len };
+        uint32_t jit = 0;
+        if (!rnd_below(c->p->jitter, &jit)) { j->fail = "no random number"; return; }
+        nh.expiration = c->p->expiration - jit;
+        size_t need = zd_signed_data_size(j->set, j->n, c->apex_len);
+        if (need > w->bufcap) {
+            uint8_t *nb = realloc(w->buf, need);
+            if (!nb) { j->fail = "out of memory"; return; }
+            w->buf = nb;
+            w->bufcap = need;
+        }
+        size_t dl = zd_signed_data(w->buf, &nh, j->set, j->n);
+        size_t sl = 0;
+        if (dns_dnssec_sign(k->pkey, k->alg, c->p->sign_flags, w->buf, dl, w->sig, sizeof(w->sig), &sl) != 0) { j->fail = "signing failed"; return; }
+        uint8_t *sg = malloc(sl ? sl : 1);
+        zs_res_t *r = sg ? res_add(j, 0, &rcap) : NULL;
+        if (!r) { free(sg); j->fail = "out of memory"; return; }
+        memcpy(sg, w->sig, sl);
+        r->h = nh;
+        r->h.sig = sg;
+        r->h.sig_len = sl;
+        r->sig = sg;
+        r->own = true;
+    }
+    /* signatures of keys that are in the DNSKEY RRset but do not sign this RRset (a retired key): kept while they are valid */
+    for (size_t ci = lo; ci < hi && !c->p->no_reuse; ci++) {
+        zd_sigent_t *cd = &c->cand[ci];
+        if (cd->used) continue;
+        size_t rl;
+        const uint8_t *rd = zd_rr_rdata(cd->rr, &rl);
+        zd_rrsig_t h;
+        if (!zd_rrsig_parse(rd, rl, &h)) continue;
+        const zs_key_t *k = NULL;
+        for (size_t i = 0; i < c->p->nkeys; i++)
+            if (c->p->keys[i].alg == h.alg && c->p->keys[i].tag == h.tag && c->p->keys[i].published) { k = &c->p->keys[i]; break; }
+        if (!k) continue;                                       /* a key that is not in the zone: its signatures are removed (BIND -R) */
+        bool required = false;
+        for (size_t ki = 0; ki < nk; ki++)
+            if (&c->p->keys[kl[ki]] == k) required = true;
+        if (required) continue;
+        if (!cand_ok(w, j, cd, k, false, &h)) continue;
+        zs_res_t *r = res_add(j, 0, &rcap);
+        if (!r) { j->fail = "out of memory"; return; }
+        r->h = h;
+        r->sig = (uint8_t *)h.sig;
+        r->own = false;
+        cd->used = 1;
+    }
+}
+
+typedef struct {
+    zs_worker_t w;
+    size_t a, b, t, T;
+    pthread_t th;
+} zs_thread_t;
+
+static void *thread_main(void *arg) {
+    zs_thread_t *t = arg;
+    for (size_t i = t->a + t->t; i < t->b; i += t->T) do_job(&t->w, &t->w.c->jobs[i]);
+    return NULL;
+}
+
+static bool run_chunk(zs_ctx_t *c, zs_worker_t *main_w, size_t a, size_t b) {
+    size_t T = c->p->threads > 1 ? c->p->threads : 1;
+    if (T > b - a) T = b - a;
+    if (T <= 1) {
+        for (size_t i = a; i < b; i++) do_job(main_w, &c->jobs[i]);
+        return true;
+    }
+    zs_thread_t *ts = calloc(T, sizeof(*ts));
+    if (!ts) return false;
+    size_t started = 0;
+    for (size_t t = 1; t < T; t++) {
+        ts[t].w.c = c;
+        ts[t].a = a;
+        ts[t].b = b;
+        ts[t].t = t;
+        ts[t].T = T;
+        if (pthread_create(&ts[t].th, NULL, thread_main, &ts[t]) != 0) break;
+        started++;
+    }
+    for (size_t i = a; i < b; i++)                                   /* the main thread takes its share, and the share of a thread that did not start */
+        if ((i - a) % T == 0 || (i - a) % T > started) do_job(main_w, &c->jobs[i]);
+    for (size_t t = 1; t <= started; t++) {
+        pthread_join(ts[t].th, NULL);
+        free(ts[t].w.buf);
+    }
+    free(ts);
+    return true;
+}
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* emitting                                                                                                        */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+static bool zm_push(zs_ctx_t *c, const uint8_t *wire, size_t len) {
+    if (c->nzm == c->zm_cap) {
+        size_t nc = c->zm_cap ? c->zm_cap * 2 : 1024;
+        zone_canon_wire_t *nz = realloc(c->zm, nc * sizeof(*nz));
+        if (!nz) return false;
+        c->zm = nz;
+        c->zm_cap = nc;
+    }
+    c->zm[c->nzm].wire = wire;
+    c->zm[c->nzm].len = len;
+    c->nzm++;
+    return true;
+}
+
+/* the presentation text of the name of a record of the input, from its wire form (the text in the record is the lexer's input, not always its output) */
+static bool name_text_of(zs_ctx_t *c, size_t name_idx, char *out) {
+    const dns_record_t *r = c->rrs[c->z.names[name_idx].first].rec;
+    uint8_t w[256];
+    long wl = write_uncompressed_name_ext(w, 0, sizeof(w), r->name, false);
+    return wl > 0 && zd_name_text(w, (size_t)wl, out, ZD_NAME_TEXT_MAX) > 0;
+}
+
+static const char *job_owner_text(zs_ctx_t *c, const zs_job_t *j) {
+    if (j->owner_text) return j->owner_text;
+    if (!name_text_of(c, j->name, c->otext)) return "?";
+    return c->otext;
+}
+
+static bool emit_job(zs_ctx_t *c, zs_job_t *j, zd_str_t *s) {
+    const char *owner = job_owner_text(c, j);
+    if (j->fail) {
+        emsg(c->err, c->errlen, "%s (%s %s)", j->fail, owner, dns_type_to_string(j->type));
+        return false;
+    }
+    if (!(j->flags & JF_GEN)) {
+        size_t m = 0;
+        for (uint32_t i = 0; i < j->n; i++) {
+            if (i > 0) {
+                zone_canon_wire_t a = { j->set[i - 1].wire, j->set[i - 1].len }, b = { j->set[i].wire, j->set[i].len };
+                if (zone_canon_wire_cmp(&a, &b) == 0) continue;             /* a duplicate RR is written once */
+            }
+            c->recs_tmp[m++] = j->set[i].rec;
+        }
+        if (c->sink->rrset(c->sink->ud, owner, c->recs_tmp, m) != 0) {
+            emsg(c->err, c->errlen, "the output cannot be written");
+            return false;
+        }
+    } else {
+        zd_str_reset(s);
+        for (uint32_t i = 0; i < j->n; i++) {
+            if (i > 0) {
+                zone_canon_wire_t a = { j->set[i - 1].wire, j->set[i - 1].len }, b = { j->set[i].wire, j->set[i].len };
+                if (zone_canon_wire_cmp(&a, &b) == 0) continue;
+            }
+            size_t rl;
+            const uint8_t *rd = zd_rr_rdata(&j->set[i], &rl);
+            zd_fmt_rr(s, owner, j->ttl, j->type, rd, rl, j->type == 47 && name_text_of(c, j->next_name, c->ntext) ? c->ntext : NULL);
+        }
+        if (s->oom || (s->len && c->sink->line(c->sink->ud, s->p, s->len) != 0)) {
+            emsg(c->err, c->errlen, "the output cannot be written");
+            return false;
+        }
+    }
+    if (j->nres) c->st->rrsets_signed++;
+    for (uint16_t i = 0; i < j->nres; i++) {
+        const zs_res_t *r = &j->res[i];
+        zd_str_reset(s);
+        zd_fmt_rrsig(s, owner, j->ttl, &r->h, c->signer_text);
+        if (s->oom || c->sink->line(c->sink->ud, s->p, s->len) != 0) {
+            emsg(c->err, c->errlen, "the output cannot be written");
+            return false;
+        }
+        if (r->own) c->st->sigs_new++;
+        else c->st->sigs_kept++;
+        if (c->st->earliest_expiration == 0 || zd_serial_gt(c->st->earliest_expiration, r->h.expiration)) c->st->earliest_expiration = r->h.expiration;
+        if (c->p->zonemd) {                                          /* the RRSIG RR in wire form for the digest */
+            uint8_t hdr[18 + 256];
+            size_t hl = zd_rrsig_header(&r->h, hdr);
+            size_t rdl = hl + r->h.sig_len;
+            uint8_t *rd = malloc(rdl);
+            if (!rd) { emsg(c->err, c->errlen, "out of memory"); return false; }
+            memcpy(rd, hdr, hl);
+            memcpy(rd + hl, r->h.sig, r->h.sig_len);
+            if (c->nzm_own == c->zm_own_cap) {
+                size_t nc = c->zm_own_cap ? c->zm_own_cap * 2 : 1024;
+                zone_canon_rr_t *no = realloc(c->zm_own, nc * sizeof(*no));
+                if (!no) { free(rd); emsg(c->err, c->errlen, "out of memory"); return false; }
+                c->zm_own = no;
+                c->zm_own_cap = nc;
+            }
+            bool ok = zd_make_rr(&c->zm_own[c->nzm_own], j->set[0].wire, zd_rr_owner_len(&j->set[0]), 46, j->ttl, rd, rdl);
+            free(rd);
+            if (!ok || !zm_push(c, c->zm_own[c->nzm_own].wire, c->zm_own[c->nzm_own].len)) { emsg(c->err, c->errlen, "out of memory"); return false; }
+            c->nzm_own++;
+        }
+    }
+    return true;
+}
+
+static void job_release(zs_job_t *j) {
+    for (uint16_t i = 0; i < j->nres; i++)
+        if (j->res[i].own) free(j->res[i].sig);
+    free(j->res);
+    j->res = NULL;
+    j->nres = 0;
+}
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* the zone                                                                                                        */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+static bool is_apex_name(const zs_ctx_t *c, const dns_record_t *r) { return domain_names_match_ci(r->name, c->domain); }
+
+static size_t rec_index(const zs_ctx_t *c, const dns_record_t *r) {
+    if (r >= c->arena->records && r < c->arena->records + c->arena->count) return (size_t)(r - c->arena->records);
+    return 0;
+}
+
+/* collect the RRs, set the SOA serial, give each RRset one TTL, classify the names */
+static bool collect(zs_ctx_t *c, zd_zone_t *z) {
+    const zone_arena_t *a = c->arena;
+    size_t cap = a->count ? a->count : 1;
+    c->rrs = calloc(cap, sizeof(*c->rrs));
+    c->cand_rr = calloc(cap, sizeof(*c->cand_rr));
+    c->patched = calloc(cap, sizeof(*c->patched));
+    if (!c->rrs || !c->cand_rr || !c->patched) { emsg(c->err, c->errlen, "out of memory"); return false; }
+    size_t dnskey_in = 0, zonemd_in = 0, chain_in = 0;
+    bool have_soa = false, dnskey_ttl_set = false;
+    for (size_t i = 0; i < a->count; i++) {
+        const dns_record_t *r = &a->records[i];
+        if (r->class_val != 0 && r->class_val != 1) {
+            emsg(c->err, c->errlen, "%s %s: only class IN can be signed", r->name, dns_type_to_string(r->type_code));
+            return false;
+        }
+        bool apex = is_apex_name(c, r);
+        if (r->type_code == 47 || r->type_code == 50 || r->type_code == 51) { chain_in++; continue; }
+        if (apex && r->type_code == 63) { zonemd_in++; continue; }
+        if (apex && r->type_code == 48) {
+            dnskey_in++;
+            if (!dnskey_ttl_set) { c->dnskey_ttl = r->ttl_value; dnskey_ttl_set = true; }
+            continue;
+        }
+        const dns_record_t *use = r;
+        if (apex && r->type_code == 6) {
+            if (have_soa) { emsg(c->err, c->errlen, "the zone has more than one SOA record"); return false; }
+            have_soa = true;
+            uint32_t old = 0;
+            if (!dns_record_soa_serial(r, &old)) { emsg(c->err, c->errlen, "the SOA serial cannot be read"); return false; }
+            c->st->serial_old = old;
+            uint32_t nw = old;
+            if (c->p->serial_mode != ZS_SERIAL_KEEP) {
+                time_t tt = (time_t)c->p->now;
+                struct tm tm;
+                gmtime_r(&tt, &tm);
+                uint32_t date = (uint32_t)((tm.tm_year + 1900) * 1000000 + (tm.tm_mon + 1) * 10000 + tm.tm_mday * 100);
+                nw = zs_next_serial(c->p->serial_mode, old, c->p->now, date);
+                if (r->generic_data || r->rdata_count < 7 || !r->rdata) { emsg(c->err, c->errlen, "the SOA is in the generic form: its serial cannot be changed"); return false; }
+                c->soa_copy = *r;
+                for (int k = 0; k < r->rdata_count && k < MAX_RDATA; k++) c->soa_rd[k] = r->rdata[k];
+                snprintf(c->soa_serial_text, sizeof(c->soa_serial_text), "%u", nw);
+                c->soa_rd[2] = c->soa_serial_text;
+                c->soa_copy.rdata = c->soa_rd;
+                c->soa_copy.is_cached = false;
+                use = &c->soa_copy;
+            }
+            c->st->serial_new = nw;
+        }
+        if (r->type_code == 46) {
+            if (!zone_canon_rr(use, &c->cand_rr[c->ncand_rr])) { emsg(c->err, c->errlen, "%s RRSIG: the record cannot be encoded", r->name); return false; }
+            c->ncand_rr++;
+            continue;
+        }
+        zone_canon_rr_t rr;
+        if (!zone_canon_rr(use, &rr)) { emsg(c->err, c->errlen, "%s %s: the record cannot be encoded", r->name, dns_type_to_string(r->type_code)); return false; }
+        c->rrs[c->nrr++] = rr;
+    }
+    if (!have_soa) { emsg(c->err, c->errlen, "the zone has no SOA record at the apex"); return false; }
+    if (dnskey_in) warnf(c, "%zu DNSKEY records of the input are replaced by the keys", dnskey_in);
+    if (zonemd_in) warnf(c, "the ZONEMD of the input is %s", c->p->zonemd ? "made again" : "removed (--zonemd makes a new one)");
+    if (chain_in) warnf(c, "%zu NSEC / NSEC3 / NSEC3PARAM records of the input are made again", chain_in);
+    zd_sort_rrs(c->rrs, c->nrr);
+    zd_sort_rrs(c->cand_rr, c->ncand_rr);
+
+    /* one TTL for an RRset: the TTL of its first RR in the file (BIND 9.20: "TTL set to prior TTL"; RFC 2181 section 5.2 says there is one) */
+    for (size_t i = 0; i < c->nrr;) {
+        size_t ol = zd_rr_owner_len(&c->rrs[i]);
+        uint16_t t = zd_rr_type(&c->rrs[i]);
+        size_t e = i + 1;
+        while (e < c->nrr && zd_rr_owner_len(&c->rrs[e]) == ol && memcmp(c->rrs[e].wire, c->rrs[i].wire, ol) == 0 && zd_rr_type(&c->rrs[e]) == t) e++;
+        size_t first = i;
+        for (size_t k = i + 1; k < e; k++)
+            if (rec_index(c, c->rrs[k].rec) < rec_index(c, c->rrs[first].rec)) first = k;
+        uint32_t ttl = zd_rr_ttl(&c->rrs[first]);
+        bool mismatch = false;
+        for (size_t k = i; k < e; k++)
+            if (zd_rr_ttl(&c->rrs[k]) != ttl) mismatch = true;
+        if (mismatch) {
+            c->st->ttl_mismatches++;
+            warnf(c, "%s %s: the RRs have different TTLs, the TTL of the first (%u) is used", c->rrs[first].rec->name, dns_type_to_string(t), ttl);
+            for (size_t k = i; k < e; k++) {
+                if (zd_rr_ttl(&c->rrs[k]) == ttl) continue;
+                dns_record_t *cp = &c->patched[c->npatched++];
+                *cp = *c->rrs[k].rec;
+                cp->ttl_value = ttl;
+                c->rrs[k].rec = cp;
+                wr32((uint8_t *)c->rrs[k].wire + ol + 4, ttl);
+            }
+        }
+        i = e;
+    }
+    for (size_t i = 1; i < c->nrr; i++) {
+        zone_canon_wire_t x = { c->rrs[i - 1].wire, c->rrs[i - 1].len }, y = { c->rrs[i].wire, c->rrs[i].len };
+        if (zone_canon_wire_cmp(&x, &y) == 0) c->st->duplicates++;
+    }
+    if (c->st->duplicates) warnf(c, "%zu duplicate RRs of the input are written once", c->st->duplicates);
+    return zd_zone_build(z, c->rrs, c->nrr, c->apex, c->apex_len, c->err, c->errlen);
+}
+
+static bool find_apex_soa(zs_ctx_t *c) {
+    for (size_t i = 0; i < c->z.nnames; i++) {
+        const zd_name_t *nm = &c->z.names[i];
+        if (!nm->apex) continue;
+        for (size_t k = nm->first; k < nm->first + nm->n; k++)
+            if (zd_rr_type(&c->rrs[k]) == 6) {
+                size_t rl;
+                const uint8_t *rd = zd_rr_rdata(&c->rrs[k], &rl);
+                if (rl < 22) return false;
+                c->soa_ttl = zd_rr_ttl(&c->rrs[k]);
+                c->soa_minimum = rd32(rd + rl - 4);
+                return true;
+            }
+    }
+    return false;
+}
+
+static bool setup_keys(zs_ctx_t *c) {
+    const zs_params_t *p = c->p;
+    if (p->nkeys == 0 || p->nkeys > ZS_MAX_KEYS) { emsg(c->err, c->errlen, "no keys, or more than %d", ZS_MAX_KEYS); return false; }
+    bool sep = false;
+    for (size_t i = 0; i < p->nkeys; i++) {
+        const zs_key_t *k = &p->keys[i];
+        for (size_t j = i + 1; j < p->nkeys; j++)
+            if (p->keys[j].alg == k->alg && p->keys[j].tag == k->tag) {
+                emsg(c->err, c->errlen, "two keys have the algorithm %u and the key tag %u", k->alg, k->tag);
+                return false;
+            }
+        if (!k->published) continue;
+        if (!dns_dnssec_alg_can_sign(k->alg)) { emsg(c->err, c->errlen, "algorithm %u cannot be used for signing", k->alg); return false; }
+        if (!k->active) continue;
+        if (!k->pkey) { emsg(c->err, c->errlen, "the active key %u has no private key", k->tag); return false; }
+        if (k->flags & 1) sep = true;
+        if (p->mode == ZS_MODE_CSK || !(k->flags & 1)) c->sign_norm[c->n_norm++] = i;
+        if (p->mode == ZS_MODE_CSK || (k->flags & 1)) c->sign_dk[c->n_dk++] = i;
+    }
+    if (!sep) { emsg(c->err, c->errlen, "no active key has the SEP flag (flags 257): the DNSKEY RRset would have no self-signature a validator accepts"); return false; }
+    /* RFC 4035 section 2.2 / RFC 6840 section 5.11: every algorithm of the DNSKEY RRset signs every RRset */
+    for (size_t i = 0; i < p->nkeys; i++) {
+        const zs_key_t *k = &p->keys[i];
+        if (!k->published) continue;
+        bool norm = false, dk = false;
+        for (size_t j = 0; j < c->n_norm; j++) if (p->keys[c->sign_norm[j]].alg == k->alg) norm = true;
+        for (size_t j = 0; j < c->n_dk; j++) if (p->keys[c->sign_dk[j]].alg == k->alg) dk = true;
+        if (!norm || !dk) {
+            emsg(c->err, c->errlen, "algorithm %u is in the DNSKEY RRset but no active %s key of it can sign the %s", k->alg,
+                 !dk ? "key-signing (SEP)" : "zone-signing", !dk ? "DNSKEY RRset" : "other RRsets");
+            return false;
+        }
+    }
+    if (!zd_serial_gt(p->expiration, p->inception)) { emsg(c->err, c->errlen, "the expiration is not after the inception"); return false; }
+    if (p->nsec3 && p->iterations > ZS_NSEC3_MAX_ITERATIONS) { emsg(c->err, c->errlen, "NSEC3 iterations %u: the maximum is %d (BIND 9.20; RFC 9276 section 3.1 says 0)", p->iterations, ZS_NSEC3_MAX_ITERATIONS); return false; }
+    if (p->jitter >= (uint32_t)(p->expiration - p->inception)) { emsg(c->err, c->errlen, "the jitter is not less than the validity"); return false; }
+    return true;
+}
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* building the jobs                                                                                               */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+#define ZS_TYPES_CAP 65600
+
+/* the types of a name for its NSEC / NSEC3 bitmap (RFC 4034 section 4.1.2, RFC 5155 section 3.2.1); the apex has the types the engine adds */
+static size_t name_types(const zs_ctx_t *c, const zd_name_t *nm, bool nsec3, uint16_t *types) {
+    size_t n = 0;
+    for (size_t k = nm->first; k < nm->first + nm->n; k++) {
+        uint16_t t = zd_rr_type(&c->rrs[k]);
+        if (n > 0 && types[n - 1] == t) continue;
+        if (nm->kind == ZD_DELEG && t != 2 && t != 43) continue;           /* the delegation NS and what the parent has: DS (RFC 4034 section 4.1.2) */
+        types[n++] = t;
+    }
+    bool signed_rrset = nm->kind == ZD_AUTH || nm->has_ds;
+    if (nm->apex) {
+        types[n++] = 48;                                               /* DNSKEY */
+        if (c->p->nsec3) types[n++] = 51;                              /* NSEC3PARAM */
+        if (c->p->zonemd) types[n++] = 63;                             /* ZONEMD */
+    }
+    if (!nsec3) {                                                      /* an NSEC is signed, so the name has an RRSIG; NSEC3 is at another owner */
+        types[n++] = 47;
+        signed_rrset = true;
+    }
+    if (signed_rrset) types[n++] = 46;
+    for (size_t i = 1; i < n; i++) {                                   /* a name has few types: insertion sort */
+        uint16_t v = types[i];
+        size_t j = i;
+        while (j > 0 && types[j - 1] > v) { types[j] = types[j - 1]; j--; }
+        types[j] = v;
+    }
+    size_t m = 0;
+    for (size_t i = 0; i < n; i++)
+        if (m == 0 || types[m - 1] != types[i]) types[m++] = types[i];
+    return m;
+}
+
+static bool add_data_jobs(zs_ctx_t *c, size_t ni) {
+    const zd_name_t *nm = &c->z.names[ni];
+    size_t k = nm->first, end = nm->first + nm->n;
+    while (k < end) {
+        uint16_t t = zd_rr_type(&c->rrs[k]);
+        size_t e = k + 1;
+        while (e < end && zd_rr_type(&c->rrs[e]) == t) e++;
+        zs_job_t *j = job_add(c);
+        if (!j) return false;
+        j->set = &c->rrs[k];
+        j->n = (uint32_t)(e - k);
+        j->ttl = zd_rr_ttl(&c->rrs[k]);
+        j->name = (uint32_t)ni;
+        j->type = t;
+        j->labels = nm->labels;
+        if (nm->kind == ZD_AUTH) j->flags |= JF_SIGN;
+        else if (nm->kind == ZD_DELEG && t == 43) j->flags |= JF_SIGN;       /* RFC 4035 section 2.2: the parent signs DS, never the delegation NS */
+        k = e;
+    }
+    return true;
+}
+
+/* the jobs of one name from `from` on, in type order (a name has few RRsets: insertion sort) */
+static void sort_jobs_by_type(zs_ctx_t *c, size_t from) {
+    for (size_t i = from + 1; i < c->njobs; i++) {
+        zs_job_t v = c->jobs[i];
+        size_t j = i;
+        while (j > from && c->jobs[j - 1].type > v.type) { c->jobs[j] = c->jobs[j - 1]; j--; }
+        c->jobs[j] = v;
+    }
+}
+
+static zs_job_t *add_gen_job(zs_ctx_t *c, uint32_t name, const zone_canon_rr_t *set, uint32_t n, uint16_t type, uint32_t ttl, uint8_t labels) {
+    zs_job_t *j = job_add(c);
+    if (!j) return NULL;
+    j->set = set;
+    j->n = n;
+    j->ttl = ttl;
+    j->name = name;
+    j->type = type;
+    j->labels = labels;
+    j->flags = JF_GEN | JF_SIGN;
+    return j;
+}
+
+static int rr_cmp_sorted(const void *a, const void *b) {
+    const zone_canon_rr_t *x = a, *y = b;
+    zone_canon_wire_t wx = { x->wire, x->len }, wy = { y->wire, y->len };
+    return zone_canon_wire_cmp(&wx, &wy);
+}
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* the run                                                                                                         */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+static void ctx_free(zs_ctx_t *c) {
+    zone_canon_free(c->rrs, c->nrr);
+    zone_canon_free(c->cand_rr, c->ncand_rr);
+    free(c->cand);
+    free(c->patched);
+    zd_zone_free(&c->z);
+    for (size_t i = 0; i < c->ngen; i++) free((void *)c->gen[i].wire);
+    free(c->gen);
+    for (size_t i = 0; i < c->njobs; i++) {
+        job_release(&c->jobs[i]);
+        free(c->jobs[i].owner_text);
+    }
+    free(c->jobs);
+    free(c->recs_tmp);
+    free(c->zm);
+    for (size_t i = 0; i < c->nzm_own; i++) free((void *)c->zm_own[i].wire);
+    free(c->zm_own);
+}
+
+static bool prepare_names(zs_ctx_t *c) {
+    long al = write_uncompressed_name(c->apex, 0, sizeof(c->apex), c->domain);
+    if (al < 0) { emsg(c->err, c->errlen, "the zone name is not a domain name"); return false; }
+    c->apex_len = (size_t)al;
+    /* the apex as it is written in the output: the case the caller gave it for the owners, lower case for the signer name of an RRSIG */
+    uint8_t ow[256];
+    long ol = write_uncompressed_name_ext(ow, 0, sizeof(ow), c->domain, false);
+    if (ol < 0 || zd_name_text(ow, (size_t)ol, c->domain_abs, sizeof(c->domain_abs)) == 0 ||
+        zd_name_text(c->apex, c->apex_len, c->signer_text, sizeof(c->signer_text)) == 0) {
+        emsg(c->err, c->errlen, "the zone name cannot be written");
+        return false;
+    }
+    c->domain = c->domain_abs;
+    return true;
+}
+
+static bool build_candidates(zs_ctx_t *c) {
+    c->cand = calloc(c->ncand_rr ? c->ncand_rr : 1, sizeof(*c->cand));
+    c->recs_tmp = calloc(c->nrr ? c->nrr : 1, sizeof(*c->recs_tmp));
+    if (!c->cand || !c->recs_tmp) { emsg(c->err, c->errlen, "out of memory"); return false; }
+    c->ncand = zd_sig_index(c->cand_rr, c->ncand_rr, c->cand, NULL);     /* an RRSIG that cannot be read is dropped */
+    return true;
+}
+
+/* the ZONEMD of the signed zone (RFC 8976 section 3.3.1): the digest of everything written, then the RRset and its signatures */
+static bool finish_zonemd(zs_ctx_t *c, zd_str_t *s, zs_worker_t *w) {
+    for (size_t i = 0; i < c->nrr; i++)
+        if (!zm_push(c, c->rrs[i].wire, c->rrs[i].len)) { emsg(c->err, c->errlen, "out of memory"); return false; }
+    for (size_t i = 0; i < c->ngen; i++)
+        if (zd_rr_type(&c->gen[i]) != 63 && !zm_push(c, c->gen[i].wire, c->gen[i].len)) { emsg(c->err, c->errlen, "out of memory"); return false; }
+    if (c->nzm > 1) qsort(c->zm, c->nzm, sizeof(*c->zm), zone_canon_wire_cmp);
+    uint8_t rd[6 + 64];
+    unsigned int dl = 0;
+    if (!zone_canon_wire_digest(c->zm, c->nzm, (uint8_t)c->p->zonemd, rd + 6, &dl)) { emsg(c->err, c->errlen, "the ZONEMD digest cannot be computed"); return false; }
+    wr32(rd, c->st->serial_new);
+    rd[4] = 1;                                  /* scheme SIMPLE (RFC 8976 section 2.2.2) */
+    rd[5] = (uint8_t)c->p->zonemd;              /* hash algorithm: 1 SHA-384, 2 SHA-512 (section 2.2.3) */
+    zone_canon_rr_t *rr = NULL;
+    if (!gen_add(c, c->apex, c->apex_len, 63, c->soa_ttl, rd, 6 + dl, &rr)) { emsg(c->err, c->errlen, "out of memory"); return false; }
+    zs_job_t j;
+    memset(&j, 0, sizeof(j));
+    j.set = rr;
+    j.n = 1;
+    j.ttl = c->soa_ttl;
+    j.name = UINT32_MAX;
+    j.type = 63;
+    j.labels = zd_rrsig_labels(c->apex, c->apex_len);
+    j.flags = JF_GEN | JF_SIGN;
+    j.owner_text = (char *)c->domain;
+
+    do_job(w, &j);
+    bool ok = emit_job(c, &j, s);
+    j.owner_text = NULL;
+    job_release(&j);
+    return ok;
+}
+
+int zs_sign_zone(const zone_arena_t *arena, const char *domain, const zs_params_t *p, const zs_sink_t *sink, zs_stats_t *st, char *err, size_t errlen) {
+    zs_ctx_t *c = calloc(1, sizeof(*c));
+    if (!c) { emsg(err, errlen, "out of memory"); return -1; }
+    memset(st, 0, sizeof(*st));
+    c->p = p;
+    c->arena = arena;
+    c->domain = domain;
+    c->sink = sink;
+    c->st = st;
+    c->err = err;
+    c->errlen = errlen;
+    int rc = -1;
+    zs_worker_t mw = { .c = c };
+    zd_str_t s;
+    zd_str_init(&s);
+    uint16_t *types = NULL;
+    zd_n3_t *n3 = NULL;
+    size_t nn3 = 0;
+
+    if (p->zonemd != 0 && p->zonemd != 1 && p->zonemd != 2) { emsg(err, errlen, "ZONEMD: the hash algorithm is 1 (SHA-384) or 2 (SHA-512)"); goto out; }
+    if (!prepare_names(c) || !setup_keys(c) || !collect(c, &c->z)) goto out;
+    if (!find_apex_soa(c)) { emsg(err, errlen, "the SOA record is not complete"); goto out; }
+    c->nsec_ttl = c->soa_ttl < c->soa_minimum ? c->soa_ttl : c->soa_minimum;     /* RFC 9077 sections 3.1 - 3.3 (BIND 9.20: the same) */
+    if (!build_candidates(c)) goto out;
+    types = malloc(ZS_TYPES_CAP * sizeof(*types));
+    uint8_t *bm = malloc(ZD_BITMAP_MAX + 16);
+    if (!types || !bm) { free(bm); emsg(err, errlen, "out of memory"); goto out; }
+
+    /* ---- the generated RRs first (the array moves while it grows; the jobs point into it afterwards) ---- */
+    uint32_t dk_ttl = c->dnskey_ttl ? c->dnskey_ttl : c->soa_ttl;
+    size_t dk_first = c->ngen, ndk = 0;
+    for (size_t i = 0; i < p->nkeys; i++)
+        if (p->keys[i].published) {
+            if (!gen_add(c, c->apex, c->apex_len, 48, dk_ttl, p->keys[i].dnskey, p->keys[i].dnskey_len, NULL)) { free(bm); emsg(err, errlen, "out of memory"); goto out; }
+            ndk++;
+        }
+    qsort(c->gen + dk_first, ndk, sizeof(*c->gen), rr_cmp_sorted);
+    size_t n3p_idx = 0, nsec_first = 0, n3_first = 0;
+    if (p->nsec3) {
+        uint8_t rd[5 + 255];
+        rd[0] = 1;
+        rd[1] = 0;                              /* flags 0: RFC 5155 section 4.1.2 */
+        wr16(rd + 2, p->iterations);
+        rd[4] = p->salt_len;
+        memcpy(rd + 5, p->salt, p->salt_len);
+        n3p_idx = c->ngen;
+        if (!gen_add(c, c->apex, c->apex_len, 51, 0, rd, 5 + (size_t)p->salt_len, NULL)) { free(bm); emsg(err, errlen, "out of memory"); goto out; }   /* TTL 0: BIND 9.20 (G1-D10) */
+        if (!zd_nsec3_set(&c->z, p->optout, p->salt, p->salt_len, p->iterations, &n3, &nn3, err, errlen)) { free(bm); goto out; }
+        n3_first = c->ngen;
+        for (size_t i = 0; i < nn3; i++) {
+            uint8_t rdn[5 + 255 + 1 + 20 + ZD_BITMAP_MAX];
+            size_t w = 0;
+            rdn[w++] = 1;
+            rdn[w++] = p->optout ? 1 : 0;
+            wr16(rdn + w, p->iterations);
+            w += 2;
+            rdn[w++] = p->salt_len;
+            memcpy(rdn + w, p->salt, p->salt_len);
+            w += p->salt_len;
+            rdn[w++] = 20;
+            memcpy(rdn + w, n3[(i + 1) % nn3].hash, 20);
+            w += 20;
+            size_t nt = n3[i].name_idx >= 0 ? name_types(c, &c->z.names[n3[i].name_idx], true, types) : 0;
+            w += zd_bitmap_encode(types, nt, rdn + w);
+            char lab[33];
+            zd_n3_label(n3[i].hash, lab);
+            uint8_t ow[1 + 32 + 256];
+            ow[0] = 32;
+            for (int k = 0; k < 32; k++) ow[1 + k] = (uint8_t)((lab[k] >= 'A' && lab[k] <= 'Z') ? lab[k] + 32 : lab[k]);
+            memcpy(ow + 33, c->apex, c->apex_len);
+            if (!gen_add(c, ow, 33 + c->apex_len, 50, c->nsec_ttl, rdn, w, NULL)) { free(bm); emsg(err, errlen, "out of memory"); goto out; }
+        }
+        st->nsec_records = nn3;
+    } else {
+        size_t cnt = 0;
+        for (size_t i = 0; i < c->z.nnames; i++)
+            if (c->z.names[i].kind != ZD_OCCLUDED) cnt++;
+        nsec_first = c->ngen;
+        size_t *idx = malloc((cnt + 1) * sizeof(*idx)), q = 0;
+        if (!idx) { free(bm); emsg(err, errlen, "out of memory"); goto out; }
+        for (size_t i = 0; i < c->z.nnames; i++)
+            if (c->z.names[i].kind != ZD_OCCLUDED) idx[q++] = i;
+        for (q = 0; q < cnt; q++) {
+            const zd_name_t *nm = &c->z.names[idx[q]];
+            const zd_name_t *nx = &c->z.names[idx[(q + 1) % cnt]];
+            uint8_t rdn[256 + ZD_BITMAP_MAX];
+            long nl = write_uncompressed_name_ext(rdn, 0, 256, c->rrs[nx->first].rec->name, false);    /* RFC 6840 section 5.1: the next name keeps its case */
+            if (nl < 0) { free(idx); free(bm); emsg(err, errlen, "%s: the name cannot be written", c->rrs[nx->first].rec->name); goto out; }
+            size_t nt = name_types(c, nm, false, types);
+            size_t bl = zd_bitmap_encode(types, nt, bm);
+            memcpy(rdn + nl, bm, bl);
+            if (!gen_add(c, nm->wire, nm->wlen, 47, c->nsec_ttl, rdn, (size_t)nl + bl, NULL)) { free(idx); free(bm); emsg(err, errlen, "out of memory"); goto out; }
+        }
+        free(idx);
+        st->nsec_records = cnt;
+    }
+    free(bm);
+
+    /* ---- the jobs, in the canonical order of the names ---- */
+    uint8_t apex_labels = zd_rrsig_labels(c->apex, c->apex_len);
+    size_t nq = 0;
+    for (size_t ni = 0; ni < c->z.nnames; ni++) {
+        const zd_name_t *nm = &c->z.names[ni];
+        size_t from = c->njobs;
+        if (!add_data_jobs(c, ni)) { emsg(err, errlen, "out of memory"); goto out; }
+        if (nm->kind != ZD_OCCLUDED) {
+            if (nm->apex) {
+                zs_job_t *j = add_gen_job(c, (uint32_t)ni, &c->gen[dk_first], (uint32_t)ndk, 48, dk_ttl, apex_labels);
+                if (!j) { emsg(err, errlen, "out of memory"); goto out; }
+                j->flags |= JF_DNSKEY;
+                if (p->nsec3 && !add_gen_job(c, (uint32_t)ni, &c->gen[n3p_idx], 1, 51, 0, apex_labels)) { emsg(err, errlen, "out of memory"); goto out; }
+            }
+            if (!p->nsec3) {
+                size_t qi = nq++, nx_name = ni;
+                for (size_t t = (ni + 1) % c->z.nnames, steps = 0; steps < c->z.nnames; t = (t + 1) % c->z.nnames, steps++)
+                    if (c->z.names[t].kind != ZD_OCCLUDED) { nx_name = t; break; }
+                zs_job_t *j = add_gen_job(c, (uint32_t)ni, &c->gen[nsec_first + qi], 1, 47, c->nsec_ttl, nm->labels);
+                if (!j) { emsg(err, errlen, "out of memory"); goto out; }
+                j->next_name = (uint32_t)nx_name;
+            }
+        }
+        sort_jobs_by_type(c, from);
+    }
+    for (size_t i = 0; i < nn3; i++) {
+        zs_job_t *j = add_gen_job(c, UINT32_MAX, &c->gen[n3_first + i], 1, 50, c->nsec_ttl, (uint8_t)(apex_labels + 1));
+        char lab[33];
+        zd_n3_label(n3[i].hash, lab);
+        size_t tl = 32 + 1 + strlen(c->domain_abs) + 1;
+        if (j) j->owner_text = malloc(tl);
+        if (!j || !j->owner_text) { emsg(err, errlen, "out of memory"); goto out; }
+        snprintf(j->owner_text, tl, "%s.%s", lab, c->domain_abs[1] == '\0' ? "" : c->domain_abs);       /* (the root zone: "LABEL.") */
+    }
+
+    /* ---- sign and write, a chunk at a time ---- */
+    for (size_t a = 0; a < c->njobs; a += ZS_CHUNK) {
+        size_t b = a + ZS_CHUNK < c->njobs ? a + ZS_CHUNK : c->njobs;
+        if (!run_chunk(c, &mw, a, b)) { emsg(err, errlen, "out of memory"); goto out; }
+        for (size_t i = a; i < b; i++) {
+            if (!emit_job(c, &c->jobs[i], &s)) goto out;
+            job_release(&c->jobs[i]);
+        }
+    }
+    if (p->zonemd && !finish_zonemd(c, &s, &mw)) goto out;
+    st->sigs_dropped = c->ncand_rr;
+    for (size_t i = 0; i < c->ncand; i++)
+        if (c->cand[i].used && st->sigs_dropped > 0) st->sigs_dropped--;
+    rc = 0;
+out:
+    free(types);
+    free(n3);
+    free(mw.buf);
+    zd_str_free(&s);
+    ctx_free(c);
+    free(c);
+    return rc;
+}

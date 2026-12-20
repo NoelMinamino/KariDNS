@@ -1,0 +1,29 @@
+\$ORIGIN example.com.
+$TTL 3600
+@            IN SOA   ns1 hostmaster 2024010101 7200 3600 1209600 300
+@       7200 IN NS    ns1
+@            IN NS    ns2
+@            IN MX    10 mail
+ns1          IN A     192.0.2.1
+ns2          IN A     192.0.2.2
+mail         IN A     192.0.2.3
+mail         IN AAAA  2001:db8::3
+www     100  IN A     192.0.2.10
+www     200  IN A     192.0.2.11
+web          IN CNAME www
+*.w          IN A     192.0.2.99
+a.b.c        IN TXT   "ent"
+txt          IN TXT   "hello world" "second"
+sec          IN NS    ns.other.net.
+sec          IN DS    12345 8 2 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+insec        IN NS    ns.insec
+ns.insec     IN A     192.0.2.50
+deep.insec   IN A     192.0.2.60
+x.y.insec2   IN NS    ns.other.net.
+dn           IN DNAME target.example.net.
+under.dn     IN A     192.0.2.61
+MiXed.Case   IN A     192.0.2.7
+dup          IN A     192.0.2.5
+dup          IN A     192.0.2.5
+unk          IN TYPE65280 \# 4 01020304
+srv._tcp     IN SRV   0 1 80 www

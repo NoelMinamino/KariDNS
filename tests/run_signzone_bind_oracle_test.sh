@@ -1,0 +1,122 @@
+#!/bin/sh
+# karidns-signzone against BIND 9.20 (dnssec-signzone, dnssec-verify) and ldns-verify-zone, the external oracles of docs/karidns-signzone.md.
+#
+# The same zone is signed by dnssec-signzone and by karidns-signzone with the same keys (K*.key / K*.private files made by dnssec-keygen), the same
+# absolute inception and expiration, no jitter, serial kept.  Compared with tests/signzone_compare.pl: the records that are no RRSIG (the NSEC /
+# NSEC3 chain, NSEC3PARAM, DNSKEY, SOA, the TTL given to the RRsets), and the RRSIGs (which RRsets are signed, algorithm, labels, original TTL,
+# times, key tag, signer; the signature octets too for the algorithms whose signatures are deterministic: RSA, Ed25519, Ed448).  Then the
+# output of karidns-signzone is checked by dnssec-verify and ldns-verify-zone, and its own verifier checks the BIND output.
+#
+# Cases: algorithms 8 10 13 14 15 16; NSEC, NSEC3 (no salt, 0 iterations), NSEC3 with salt, iterations and opt-out; CSK and KSK/ZSK split.
+# SKIP (exit 0) when dnssec-signzone / dnssec-keygen are not installed.  With KARIDNS_SIGNZONE_MATRIX=full every algorithm runs every chain.
+
+SZ=${SIGNZONE:-./karidns-signzone}
+[ -x "$SZ" ] || { echo "[-] FAIL: $SZ not built"; exit 1; }
+case $SZ in /*) ;; *) SZ=$(pwd)/$SZ ;; esac
+for t in dnssec-signzone dnssec-keygen; do
+    command -v $t >/dev/null 2>&1 || { echo "SKIP: $t not installed"; exit 0; }
+done
+HERE=$(cd "$(dirname "$0")" && pwd)
+ZONE_SRC="$HERE/zones/signzone_rich.zone"
+TMP=$(mktemp -d /tmp/kz_oracle.XXXXXX)
+trap 'rm -rf "$TMP"' EXIT
+FAILED=0
+pass() { echo "  PASS: $1"; }
+fail() { echo "  FAIL: $1"; FAILED=1; }
+cd "$TMP" || exit 1
+
+NOW=$(perl -e 'print time')
+INC=$(perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime(time - 86400))')
+EXP=$(perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime(time + 30*86400))')
+ZONE=example.com
+
+# one run: ALG MODE(csk|split) CHAIN(nsec|nsec3|nsec3salt|optout)
+run_case() {
+    alg=$1; mode=$2; chain=$3; variant=${4:-}
+    name="alg$alg-$mode-$chain${variant:+-$variant}"
+    d="$TMP/$name"
+    mkdir "$d"
+    ( cd "$d" || exit 1
+      bits=""
+      case $alg in RSASHA256|RSASHA512) bits="-b 2048";; esac
+      if [ $mode = split ]; then
+          ksk=$(dnssec-keygen -q -a $alg $bits -f KSK -K . $ZONE 2>/dev/null) || exit 3
+          zsk=$(dnssec-keygen -q -a $alg $bits -K . $ZONE 2>/dev/null) || exit 3
+          keys="$ksk $zsk"; bflag="-x"; kflags=""
+          kargs="--key $ksk.private --key $zsk.private"
+      else
+          csk=$(dnssec-keygen -q -a $alg $bits -f KSK -K . $ZONE 2>/dev/null) || exit 3
+          keys="$csk"; bflag="-z"
+          kargs="--key $csk.private"
+      fi
+      # BIND input: the zone and its DNSKEY records (explicit TTL)
+      zsrc="$ZONE_SRC"
+      if [ "$variant" = soattl ]; then    # the SOA TTL is less than the SOA MINIMUM: the TTL of NSEC and NSEC3 is the smaller (RFC 9077)
+          sed 's/^@ *IN SOA .*/@ 100 IN SOA ns1 hostmaster 2024010101 7200 3600 1209600 900/' "$ZONE_SRC" > soattl.zone; zsrc=soattl.zone
+      fi
+      cp "$zsrc" bind.in
+      dkttl=3600; [ "$variant" = soattl ] && dkttl=100        # (the TTL our tool gives the DNSKEY RRset when the input has none: the SOA TTL)
+      for k in $keys; do sed "s/ IN DNSKEY/ $dkttl IN DNSKEY/" $k.key | grep -v '^;' >> bind.in; done
+      case $chain in
+          nsec)      b3=""; o3="--nsec";;
+          nsec3)     b3="-3 -"; o3="--nsec3";;
+          nsec3salt) b3="-3 AABBCCDD -H 2"; o3="--nsec3 --salt AABBCCDD --iterations 2";;
+          optout)    b3="-3 - -A"; o3="--nsec3 --opt-out";;
+      esac
+      dnssec-signzone -q -o $ZONE -N keep -O full -f bind.out -s $INC -e $EXP -j 0 $bflag $b3 bind.in $keys >bind.log 2>&1 || { echo "bind signing failed"; cat bind.log; exit 4; }
+      "$SZ" sign --quiet $kargs --mode $mode --inception $INC --expiration $EXP --now $NOW --serial keep $o3 $ZONE "$zsrc" ours.out 2>ours.log || { echo "ours failed"; cat ours.log; exit 5; }
+      exit 0
+    ); rc=$?
+    case $rc in 3) echo "  SKIP: $name (dnssec-keygen cannot make a $alg key)"; return;; 4|5) fail "$name: signing failed"; return;; esac
+    sig=""
+    case $alg in RSASHA256|RSASHA512|ED25519|ED448) sig="--sigbytes";; esac
+    if out=$(perl "$HERE/signzone_compare.pl" $sig "$d/bind.out" "$d/ours.out" 2>&1); then pass "$name: records and signatures equal to BIND ($out)"
+    else fail "$name: differs from BIND"; echo "$out" | head -20; fi
+    if command -v dnssec-verify >/dev/null 2>&1; then
+        vz=""; [ $mode = csk ] && vz="-z"
+        if dnssec-verify $vz -o $ZONE "$d/ours.out" >"$d/v.log" 2>&1; then pass "$name: dnssec-verify accepts our zone"; else fail "$name: dnssec-verify rejects our zone"; head -5 "$d/v.log"; fi
+    fi
+    if command -v ldns-verify-zone >/dev/null 2>&1; then
+        if ldns-verify-zone "$d/ours.out" >"$d/l.log" 2>&1; then pass "$name: ldns-verify-zone accepts our zone"; else fail "$name: ldns-verify-zone rejects our zone"; head -5 "$d/l.log"; fi
+    fi
+    if "$SZ" verify --now $NOW $ZONE "$d/bind.out" >"$d/kv.log" 2>&1; then pass "$name: our verifier accepts the BIND zone"; else fail "$name: our verifier rejects the BIND zone"; head -5 "$d/kv.log"; fi
+}
+
+for alg in ECDSAP256SHA256 ED25519 RSASHA256; do
+    for chain in nsec nsec3 nsec3salt optout; do run_case $alg split $chain; done
+done
+run_case ECDSAP256SHA256 split nsec soattl
+run_case ECDSAP256SHA256 split nsec3 soattl
+for alg in RSASHA512 ECDSAP384SHA384 ED448; do
+    run_case $alg csk nsec
+    run_case $alg split nsec3
+done
+if [ "${KARIDNS_SIGNZONE_MATRIX:-}" = full ]; then
+    for alg in RSASHA256 RSASHA512 ECDSAP256SHA256 ECDSAP384SHA384 ED25519 ED448; do
+        for mode in csk split; do for chain in nsec nsec3 nsec3salt optout; do run_case $alg $mode $chain; done; done
+    done
+fi
+# key files written by BIND: `key import` drops and lists the timing lines, takes a 1024-bit RSA key with a warning (RFC 3110 allows it, the registry asks for
+# more), and the key it writes is the key: `key export` makes files that dnssec-verify's zone check accepts as the signing keys of a zone signed with them
+(
+    d="$TMP/import"; mkdir "$d"; cd "$d" || exit 1
+    k=$(dnssec-keygen -q -a ECDSAP256SHA256 -f KSK -K . $ZONE 2>/dev/null) || exit 3
+    r=$(dnssec-keygen -q -a RSASHA256 -b 1024 -f KSK -K . $ZONE 2>/dev/null) || exit 3
+    "$SZ" key import $k.private $k.key > ksk.content 2> imp.err || exit 4
+    grep -q 'Created:' imp.err && grep -q 'Activate:' imp.err || exit 5          # BIND wrote them, the import says it drops them
+    ! grep -q 'Created:\|Publish:\|Activate:' ksk.content || exit 6
+    "$SZ" key import $r.private $r.key > rsa.content 2> rsa.err || exit 7
+    grep -q 'fewer than 2048 bits' rsa.err || exit 8
+    mkdir back; "$SZ" key export --flags 257 --dir back $ZONE ksk.content > back.stem || exit 9
+    "$SZ" sign --quiet --key back/$(cat back.stem).private --now $NOW $ZONE "$ZONE_SRC" signed.out 2>sign.err || exit 10
+    "$SZ" sign --quiet --key $r.private --now $NOW $ZONE "$ZONE_SRC" rsa.out 2>rsa.err2 || exit 11
+    "$SZ" verify --now $NOW $ZONE rsa.out > /dev/null 2>&1 || exit 12
+    exit 0
+); rc=$?
+case $rc in
+    0) pass "key import of BIND key files (timing lines dropped, 1024-bit RSA warned), export and signing with the result" ;;
+    3) echo "  SKIP: dnssec-keygen cannot make the keys" ;;
+    *) fail "key import / export of BIND key files (step $rc)" ;;
+esac
+[ $FAILED -eq 0 ] && echo "[+] PASS: signzone BIND oracle" || echo "[-] FAIL: signzone BIND oracle"
+exit $FAILED

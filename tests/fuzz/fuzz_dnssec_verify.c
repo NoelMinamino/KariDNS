@@ -1,0 +1,28 @@
+/*
+ * fuzz_dnssec_verify.c - libFuzzer harness for the zone verifier (src/zone/dns_zone_dnssec_verify.c) and the shared code under it
+ * (dns_zone_dnssec.c, the wire-form part of dns_zone_canon.c): arbitrary zone text for example.com. is read and verified at a fixed time.  The
+ * verifier reads untrusted text (the signed zone of a database, or a zone from anywhere, for `karidns-signzone verify`) and untrusted signatures,
+ * keys and type bitmaps: any answer is fine, but no crash, no leak, no out-of-bounds access, and no hang.  The seeds are signed zones.
+ */
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fcntl.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include "dns_zone_dnssec_verify.h"
+#include "dns_zone_rows.h"
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size < 1 || size > (1u << 18)) return 0;
+    zone_arena_t arena;
+    char apex[512], err[256];
+    if (!zrows_load_zone_text((const char *)data, size, NULL, "example.com.", &arena, apex, sizeof(apex), NULL, err, sizeof(err))) return 0;
+    zv_params_t vp = { 1790000000u };
+    zv_stats_t vs;
+    (void)zv_verify_zone(&arena, "example.com.", &vp, NULL, NULL, &vs, err, sizeof(err));
+    zone_arena_destroy(&arena);
+    return 0;
+}

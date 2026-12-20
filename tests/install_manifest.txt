@@ -8,6 +8,7 @@
 server 0555 ${PREFIX}/sbin/karidns
 server 0555 ${PREFIX}/bin/karictl
 server 0555 ${PREFIX}/bin/karicheck
+server 0555 ${PREFIX}/bin/karidns-signzone
 server 0555 ${PREFIX}/bin/karidns-tapstat
 server 0555 ${PREFIX}/etc/rc.d/karidns packaging/freebsd/rc.d/karidns
 server 0644 ${SYSCONFDIR}/karidns/karidns.conf.sample
@@ -54,6 +55,7 @@ man-server 0444 ${PREFIX}/share/man/man8/karidns.8
 man-server 0444 ${PREFIX}/share/man/man5/karidns.conf.5
 man-server 0444 ${PREFIX}/share/man/man8/karictl.8
 man-server 0444 ${PREFIX}/share/man/man8/karicheck.8
+man-server 0444 ${PREFIX}/share/man/man8/karidns-signzone.8
 man-server 0444 ${PREFIX}/share/man/man1/karidns-tapstat.1
 man-dag 0444 ${PREFIX}/share/man/man1/dag-replay.1
 man-dag 0444 ${PREFIX}/share/man/man1/dag.1
@@ -65,6 +67,7 @@ man-webadmin 0444 ${PREFIX}/share/man/man8/karidns-webadmin.8
 docs-server 0444 ${PREFIX}/share/doc/karidns/karidns.md docs/karidns.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karictl.md docs/karictl.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karicheck.md docs/karicheck.md
+docs-server 0444 ${PREFIX}/share/doc/karidns/karidns-signzone.md docs/karidns-signzone.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karidns-tapstat.md docs/karidns-tapstat.md
 docs-dag 0444 ${PREFIX}/share/doc/karidns/dag.md docs/dag.md
 docs-dag 0444 ${PREFIX}/share/doc/karidns/dag_replay.md docs/dag_replay.md

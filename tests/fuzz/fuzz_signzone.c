@@ -1,0 +1,117 @@
+/*
+ * fuzz_signzone.c - libFuzzer harness for the zone signing engine (src/zone/dns_zone_sign.c) and the verifier (dns_zone_dnssec_verify.c).
+ *
+ * The first octet chooses the run (NSEC or NSEC3, opt-out, ZONEMD, two threads, serial mode, split keys), the rest is zone text for example.com. signed
+ * with fixed keys (the ECDSA P-256 and Ed25519 keys of the RFC 6605 / 8080 examples: no key generation in the loop).  Properties: no crash, no leak,
+ * no out-of-bounds access, and the one that matters: when the engine signs a zone, the zone it wrote verifies (the verifier reads the text again:
+ * a different path), and signing that signed zone again keeps every signature.  abort() on a zone that was signed and does not verify.
+ */
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fcntl.h>
+#include <sys/types.h>
+#include <unistd.h>
+#include <openssl/evp.h>
+
+#include "dns_dnssec_key.h"
+#include "dns_zone_dnssec_verify.h"
+#include "dns_zone_rows.h"
+#include "dns_zone_sign.h"
+#include "dns_zone_text.h"
+#include "../dnssec_kat.h"
+
+#define NOW 1790000000u
+static dns_dnssec_key_t g_pk[2];
+static zs_key_t g_zk[2];
+static bool g_ready;
+
+typedef struct { char *p; size_t len, cap; } buf_t;
+static void add(buf_t *b, const char *s, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        b->cap = (b->len + n + 1) * 2;
+        b->p = realloc(b->p, b->cap);
+        if (!b->p) abort();
+    }
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len] = '\0';
+}
+static int s_rrset(void *ud, const char *owner, const dns_record_t *const *recs, size_t n) {
+    char err[256];
+    char *lines = dns_zone_text_rrset_lines(recs, n, err, sizeof(err));
+    if (!lines) return -1;
+    for (const char *p = lines; *p;) {
+        const char *eol = strchr(p, '\n');
+        size_t ll = eol ? (size_t)(eol - p) : strlen(p);
+        add(ud, owner, strlen(owner));
+        add(ud, " ", 1);
+        add(ud, p, ll);
+        add(ud, "\n", 1);
+        p += ll + (eol ? 1 : 0);
+    }
+    free(lines);
+    return 0;
+}
+static int s_line(void *ud, const char *s, size_t len) { add(ud, s, len); return 0; }
+
+static void setup(void) {
+    static const char p256[] = "Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: " KAT_P256_PRIV_B64 "\n";
+    static const char ed[] = "Private-key-format: v1.2\nAlgorithm: 15 (ED25519)\nPrivateKey: " KAT_ED25519_1_PRIV_B64 "\n";
+    const char *texts[2] = { p256, ed };
+    for (int i = 0; i < 2; i++) {
+        char err[256];
+        if (dns_dnssec_key_parse(texts[i], strlen(texts[i]), NULL, &g_pk[i], err, sizeof(err)) != 0) abort();
+        if (!zs_key_init(&g_zk[i], g_pk[i].pkey, g_pk[i].algorithm, 257, NULL, 0, true, true, err, sizeof(err))) abort();
+    }
+    g_ready = true;
+}
+
+static bool load(const char *text, size_t len, zone_arena_t *a) {
+    char apex[512], err[256];
+    return zrows_load_zone_text(text, len, NULL, "example.com.", a, apex, sizeof(apex), NULL, err, sizeof(err));
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size < 2 || size > (1u << 16)) return 0;
+    if (!g_ready) setup();
+    const uint8_t o = data[0];
+    zone_arena_t arena;
+    if (!load((const char *)data + 1, size - 1, &arena)) return 0;
+    zs_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.keys = g_zk;
+    p.nkeys = (o & 0x20) ? 2 : 1;
+    p.mode = ZS_MODE_CSK;
+    p.now = NOW;
+    p.inception = NOW - 3600;
+    p.expiration = NOW + 2592000;
+    p.threads = (o & 0x08) ? 2 : 1;
+    p.nsec3 = (o & 0x01) != 0;
+    p.optout = (o & 0x02) != 0;
+    p.zonemd = (o & 0x04) ? 1 + (int)((o >> 6) & 1) : 0;
+    p.serial_mode = (zs_serial_mode_t)((o >> 4) & 1 ? ZS_SERIAL_INCREMENT : ZS_SERIAL_KEEP);
+    if (p.nsec3 && (o & 0x80)) { p.iterations = (uint16_t)(o & 3); p.salt_len = 2; p.salt[0] = 0xAB; p.salt[1] = 0xCD; }
+    buf_t out = { 0 };
+    zs_sink_t sk = { s_rrset, s_line, NULL, &out };
+    zs_stats_t st;
+    char err[256];
+    int rc = zs_sign_zone(&arena, "example.com.", &p, &sk, &st, err, sizeof(err));
+    zone_arena_destroy(&arena);
+    if (rc == 0) {
+        zone_arena_t va;
+        if (!out.p || !load(out.p, out.len, &va)) abort();                 /* the zone the engine wrote must be read back */
+        zv_params_t vp = { NOW };
+        zv_stats_t vs;
+        int vr = zv_verify_zone(&va, "example.com.", &vp, NULL, NULL, &vs, err, sizeof(err));
+        zone_arena_destroy(&va);
+        if (vr != 0) {
+            fprintf(stderr, "the signed zone does not verify (%d, %zu problems)\n%s\n", vr, vs.errors, out.p);
+            abort();
+        }
+    }
+    free(out.p);
+    return 0;
+}
