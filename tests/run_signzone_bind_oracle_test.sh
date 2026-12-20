@@ -274,7 +274,7 @@ esac
     resign nodk_R s0.noz2 "-R" "-R" $k $z                       # -R: removed (the key is not published)
     mkdir hidden; mv $z2.key $z2.private hidden/
     resign nofile s0.noz2 "" "" $k $z                           # no key file: "private dnskey not found", dropped
-    mv hidden/$z2.key hidden/$z2.private . 
+    mv hidden/$z2.key hidden/$z2.private .
     # -Q: a key that is no longer active (Inactive in its key file in the past) loses its signatures
     dnssec-settime -K . -I now-1h -D now+1d $z2 >/dev/null 2>&1 && resign inactive_Q s0 "-Q" "-Q" $k $z
     # future signatures are kept (and the zone does not verify now)
