@@ -727,8 +727,8 @@ static bool add_data_jobs(zs_ctx_t *c, size_t ni) {
         j->type = t;
         j->labels = nm->labels;
         if (nm->kind == ZD_AUTH) j->flags |= JF_SIGN;
-        if (nm->apex && (t == 59 || t == 60)) j->flags |= JF_DNSKEY;      /* RFC 7344 section 4.1: CDS and CDNSKEY are signed with a key that signs the DNSKEY RRset (BIND 9.20 -x: the key-signing keys only, measured) */
-        else if (nm->kind == ZD_DELEG && t == 43) j->flags |= JF_SIGN;       /* RFC 4035 section 2.2: the parent signs DS, never the delegation NS */
+        if (nm->apex && (t == 59 || t == 60)) j->flags |= JF_DNSKEY;      /* RFC 7344 section 4.1: signed with a key that is in both the DNSKEY and DS RRsets; the engine does not know the DS RRset: it takes the keys that sign the DNSKEY RRset (BIND 9.20 -x: the key-signing keys only, measured) */
+        if (nm->kind == ZD_DELEG && t == 43) j->flags |= JF_SIGN;       /* RFC 4035 section 2.2: the parent signs DS, never the delegation NS */
         k = e;
     }
     return true;

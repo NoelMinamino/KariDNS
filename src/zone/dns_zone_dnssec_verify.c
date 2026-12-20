@@ -126,7 +126,8 @@ static bool check_sig(vctx_t *c, const zd_sigent_t *se, const zone_canon_rr_t *s
 
 /* an RRset: the RRs set[0 .. n) (one owner and type); required: it must be signed */
 static void check_rrset(vctx_t *c, const zone_canon_rr_t *set, size_t n, uint16_t type, uint8_t labels, bool required, bool sep_apex) {
-    /* sep_apex: an apex RRset that a key-signing key must sign: DNSKEY, and CDS / CDNSKEY (RFC 7344 section 4.1: signed with a key that signs the DNSKEY RRset) */
+    /* sep_apex: an apex RRset that a key-signing key must sign: DNSKEY, and CDS / CDNSKEY.  RFC 7344 section 4.1: the CDS / CDNSKEY RRset "MUST be signed with a key that is
+     * represented in both the current DNSKEY and DS RRsets"; the verifier does not know the DS RRset, so a signature of a SEP key of the DNSKEY RRset stands in for it */
     bool dnskey_apex = sep_apex && type == 48;
     size_t ol = zd_rr_owner_len(&set[0]);
     uint32_t ttl = zd_rr_ttl(&set[0]);
@@ -153,7 +154,8 @@ static void check_rrset(vctx_t *c, const zone_canon_rr_t *set, size_t n, uint16_
         uint16_t kf = 0;
         if (check_sig(c, &c->sidx[i], set, n, labels, ttl, type, dnskey_apex, &kf) && zd_rrsig_parse(rd, rl, &h)) {
             alg_ok[h.alg] = true;
-            if (kf & 1) sep_ok[h.alg] = true;
+            /* RFC 5011 section 2.1: a revoked key is no trust anchor, its self-signature does not make it the key-signing key (CDS / CDNSKEY: check_sig takes no revoked key for them) */
+            if ((kf & ZD_KEYFLAG_SEP) && !(kf & ZD_KEYFLAG_REVOKE)) sep_ok[h.alg] = true;
         }
     }
     for (unsigned a = 0; a < 256; a++) {

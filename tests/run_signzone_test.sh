@@ -170,6 +170,16 @@ run d7 "$SZ" dsfromkey example.com /nonexistent; expect "dsfromkey: no such file
 perl -e 'print "example.com. 3600 IN DNSKEY 257 3 18 ", shift, "\n"' "$(sed -n 's/^#define KAT_MLDSA_DNSKEY_B64 "\(.*\)"$/\1/p' "$HERE/dnssec_kat.h")" > draft.key
 run d8 "$SZ" dsfromkey example.com draft.key
 expect "dsfromkey: the DS of draft-westerbaan-dnssec-mldsa-04 section 6 (key tag 59829, digest type 2)" 0 d8 '^example\.com\. IN DS 59829 18 2 812CB1A22AF04380E2F72D91C06C14EB1A918CF30037A8A9C67497E9264B4BFA$'
+# L-3: a DNSKEY line that starts with white space has the owner of the line before (RFC 1035 section 5.1), as in BIND; it is no wildcard that matches any zone
+KB64=$(perl -ne 'print "$1\n" if /IN DNSKEY 257 3 13 (\S+)/' kd/$ksk.key | head -1)
+printf 'other.example. 3600 IN DNSKEY 257 3 13 %s\n    3600 IN DNSKEY 257 3 13 %s\n' "$KB64" "$KB64" > own1.keys
+run d9 "$SZ" dsfromkey example.com own1.keys; expect "dsfromkey: an indented key line after another zone's record is not ours" 1 d9 'no DNSKEY record for example.com. found'
+printf 'example.com. 3600 IN A 192.0.2.1\n    3600 IN DNSKEY 257 3 13 %s\n' "$KB64" > own2.keys
+run d10 "$SZ" dsfromkey example.com own2.keys; expect "dsfromkey: an indented key line after our apex is ours" 0 d10 '^example\.com\. IN DS [0-9]+ 13 2 [0-9A-F]{64}$'
+printf 'example.com. 3600 IN DNSKEY 257 3 13 %s\nother.example. 3600 IN A 192.0.2.1\n\t3600 IN DNSKEY 257 3 13 %s\n' "$KB64" "$KB64" > own3.keys
+run d11 "$SZ" dsfromkey example.com own3.keys; expect "dsfromkey: the owner moves on with a record that is no key" 0 d11 '^example\.com\. IN DS '
+[ "$(grep -c ' IN DS ' d11)" = 1 ] && pass "dsfromkey: one DS (the indented key after other.example. is not ours)" || { fail "dsfromkey: the indented key of another owner"; cat d11; }
+
 # the same keys as BIND, when BIND is there
 if command -v dnssec-dsfromkey >/dev/null 2>&1; then
     dnssec-dsfromkey -2 kd/$ksk.key 2>/dev/null | tr 'a-f' 'A-F' | sed 's/ IN DS / IN DS /' > bind.ds
@@ -249,6 +259,16 @@ printf '$ORIGIN example.com.\n@ IN SOA\n' > broken.zone
 run s30 "$SZ" sign --key kd/$ksk.private example.com broken.zone o30.zone; expect "sign: a zone that does not parse" 1 s30 'broken.zone|standard input|:2'
 run s31 "$SZ" sign --key kd/$ksk.private --quiet example.com in.zone o31.zone; [ "$(cat s31.rc)" = 0 ] && [ ! -s s31 ] && pass "sign --quiet prints nothing" || fail "sign --quiet"
 [ -s o31.zone ] && pass "quiet run wrote the zone" || fail "quiet run"
+# L-1: a descriptor 0, 1 or 2 that is closed at the start must not become the directory or the output file (the sandbox closes 0 and limits 1 and 2)
+for spec in '0<&-' '1>&-' '2>&-' '0<&- 1>&- 2>&-'; do
+    rm -f .kzsign-*.tmp stdfd.zone
+    eval "\"\$SZ\" sign --quiet --key kd/\$ksk.private --key kd/\$zsk.private --mode split example.com in.zone stdfd.zone $spec" >stdfd.out 2>&1
+    rc=$?
+    "$SZ" verify example.com stdfd.zone >/dev/null 2>&1; vrc=$?
+    left=$(ls -a | grep -c '^\.kzsign-.*\.tmp$')
+    if [ $rc = 0 ] && [ $vrc = 0 ] && [ "$left" = 0 ]; then pass "sign with closed descriptors ($spec): signed, verified, no temporary file left"; else fail "sign with closed descriptors ($spec): rc $rc, verify rc $vrc, $left temporary files"; head -5 stdfd.out; fi
+done
+
 run s32 "$SZ" sign --key kd/$ksk.private --no-verify --now $NOW example.com in.zone o32.zone; expect "sign --no-verify" 0 s32 'signed:'
 ! grep -q ', verified' s32 && pass "no verification message with --no-verify" || fail "--no-verify verified"
 printf '$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 hm 4294967295 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n' > wrap.zone

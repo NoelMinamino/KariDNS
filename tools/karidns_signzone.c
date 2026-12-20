@@ -253,7 +253,7 @@ static bool b64_decode(const char *in, size_t n, uint8_t *out, size_t cap, size_
     return true;
 }
 
-/* the first DNSKEY RR of a text: flags, protocol, algorithm, key (the RDATA in wire form), and its owner as written ("" when the line has none).  One RR on a line (the key may be split into
+/* the first DNSKEY RR of a text: flags, protocol, algorithm, key (the RDATA in wire form), and its owner (in/out: the owner of the line before, RFC 1035 section 5.1, where a line starts with white space; "" before the first owner).  One RR on a line (the key may be split into
  * several words); a line that starts with ';' is a comment.  *next is where the text goes on. */
 static bool dnskey_from_text(const char *text, size_t len, uint8_t *rdata, size_t cap, size_t *rlen, const char **next, char *owner, size_t ocap) {
     const char *p = text, *end = text + len;
@@ -262,7 +262,7 @@ static bool dnskey_from_text(const char *text, size_t len, uint8_t *rdata, size_
         if (!eol) eol = end;
         const char *q = p;
         while (q < eol && isspace((unsigned char)*q)) q++;
-        bool blank_owner = q > p;                       /* the line starts with white space: the owner of the line before (here: no name) */
+        bool blank_owner = q > p;                       /* the line starts with white space: the owner of the line before (RFC 1035 section 5.1) */
         p = eol < end ? eol + 1 : end;
         if (q >= eol || *q == ';') continue;
         char line[8192];
@@ -276,6 +276,7 @@ static bool dnskey_from_text(const char *text, size_t len, uint8_t *rdata, size_
         int k = -1;
         for (int i = 0; i < nt; i++)
             if (strcasecmp(tok[i], "DNSKEY") == 0) { k = i; break; }
+        if (owner && ocap && nt > 0 && !blank_owner && k != 0 && tok[0][0] != '$') snprintf(owner, ocap, "%s", tok[0]);       /* every line sets the owner, not only a DNSKEY */
         if (k < 0 || k + 4 >= nt) continue;
         char *e1, *e2, *e3;
         long fv = strtol(tok[k + 1], &e1, 10), pv = strtol(tok[k + 2], &e2, 10), av = strtol(tok[k + 3], &e3, 10);
@@ -295,7 +296,6 @@ static bool dnskey_from_text(const char *text, size_t len, uint8_t *rdata, size_
         rdata[2] = 3;
         rdata[3] = (uint8_t)av;
         *rlen = 4 + kl;
-        if (owner && ocap) snprintf(owner, ocap, "%s", k > 0 && !blank_owner ? tok[0] : "");
         if (next) *next = p;
         return true;
     }
@@ -681,11 +681,11 @@ static int cmd_dsfromkey(int argc, char **argv) {
     char *text = read_path_all(argc - optind == 2 ? argv[optind + 1] : "-", SZ_KEYS_MAX, &tl);
     if (!text) die("%s", strerror(errno));
     const char *p = text, *end = text + tl;
+    char own[512] = "";
     int found = 0, matched = 0;
     while (p < end) {
         uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX + 8];
         size_t rl = 0;
-        char own[512];
         const char *next = end;
         if (!dnskey_from_text(p, (size_t)(end - p), rd, sizeof(rd), &rl, &next, own, sizeof(own))) break;
         p = next;
@@ -1188,7 +1188,18 @@ static int cmd_selftest_sandbox(void) {
     return strcmp(sb, "capsicum") == 0 && fd < 0 ? 0 : 3;
 }
 
+/* a descriptor 0, 1 or 2 that is closed (`0<&-`, `1>&-`) is filled with /dev/null before anything is opened: otherwise the first open() (the directory of the output, the temporary
+ * file) would get that number, and enter_sandbox() closes 0 and limits 1 and 2 to write-only */
+static void fill_std_fds(void) {
+    for (int fd = 0; fd < 3; fd++) {
+        if (fcntl(fd, F_GETFD) >= 0 || errno != EBADF) continue;
+        int n = open("/dev/null", O_RDWR);
+        if (n >= 0 && n != fd) { (void)dup2(n, fd); (void)close(n); }
+    }
+}
+
 int main(int argc, char **argv) {
+    fill_std_fds();
     if (argc < 2) { usage(stderr); return 2; }
     const char *cmd = argv[1];
     if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0 || strcmp(cmd, "help") == 0) { usage(stdout); return 0; }

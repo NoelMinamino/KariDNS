@@ -1693,6 +1693,20 @@ static void test_key_flags(void) {
     expect_fail(sc.out.p, "example.com.", T0, "the key is no zone key (RFC 4034 section 2.1.1), or it is revoked and signs more than the DNSKEY RRset (RFC 5011 section 2.1)");
     free(sc.out.p);
     reset_keys();
+
+    /* M-1: the only key-signing key is revoked (RFC 5011 section 2.1: no trust anchor): its self-signature of the DNSKEY RRset verifies, but it is no SEP signature, so a zone
+     * whose DNSKEY RRset has only that and the zone-signing key signatures is refused */
+    ksk = add_gen(13, 257, true, true);
+    zsk = add_gen(13, 256, true, true);
+    patch_flags(&g_zk[ksk], 385);
+    base_params(&p, ksk, 2);
+    p.mode = ZS_MODE_SPLIT;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN DNSKEY 385 3 ") == 1 && count(sc.out.p, " IN DNSKEY 256 3 ") == 1);
+    expect_fail(sc.out.p, "example.com.", T0, "example.com. DNSKEY: no valid RRSIG of a key-signing key (SEP) of algorithm 13");
+    free(sc.out.p);
+    reset_keys();
 }
 
 static void test_review_misc(void) {

@@ -84,7 +84,10 @@ RRset, and the signature verifies over the canonical RRset (RFC 4034 section
 every authoritative RRset, every DS of a delegation and every NSEC / NSEC3 RRset
 has a valid RRSIG of every algorithm in the DNSKEY RRset; the DNSKEY RRset, and
 at the apex the CDS and CDNSKEY RRsets (RFC 7344 section 4.1), have one from a
-key with the SEP flag of each algorithm
+key with the SEP flag of each algorithm (a key with the REVOKE bit does not
+count: RFC 5011 section 2.1; for CDS and CDNSKEY the verifier does not know the
+DS RRset, a SEP signature stands in for the key "in both the DNSKEY and DS
+RRsets")
 .IP \(bu 2
 a DNSKEY with the Zone Key bit clear never verifies an RRSIG (RFC 4034 section
 2.1.1), and a revoked key (the REVOKE bit, RFC 5011 section 2.1) is accepted
@@ -134,11 +137,13 @@ signatures. Any other flags are refused with a message.
 With \fB\-\-mode csk\fR (the default) every active key signs everything (BIND
 \fB\-z\fR). With \fB\-\-mode split\fR the keys with the SEP flag (257) sign the
 DNSKEY RRset \fBand the apex CDS and CDNSKEY RRsets\fR (RFC 7344 section 4.1:
-"signed with a key that signs the DNSKEY RRset"; BIND \fB\-x\fR does the same,
-measured) and the others sign the rest (BIND \fB\-x\fR). There must be an active
-key with the SEP flag (a validator trusts the DNSKEY RRset through it), and
-every algorithm of the DNSKEY RRset needs an active key that can sign each kind
-of RRset; otherwise \fBsign\fR stops with a message (BIND stops too).
+the CDS / CDNSKEY RRset "MUST be signed with a key that is represented in both
+the current DNSKEY and DS RRsets"; the signer does not know the DS RRset and
+takes the keys that sign the DNSKEY RRset, as BIND \fB\-x\fR does, measured) and
+the others sign the rest (BIND \fB\-x\fR). There must be an active key with the
+SEP flag (a validator trusts the DNSKEY RRset through it), and every algorithm
+of the DNSKEY RRset needs an active key that can sign each kind of RRset;
+otherwise \fBsign\fR stops with a message (BIND stops too).
 .PP
 Every buffer that held key text is wiped (\fBOPENSSL_cleanse()\fR), a message
 never contains key material, and the process takes no core file.
@@ -230,9 +235,10 @@ writes the DS records of those whose owner is \fB<zone>\fR: digest type 2
 flag, unless \fB\-A\fR (every key of the zone, a zone-signing key too), and
 never for a key with the REVOKE bit or without the Zone Key bit; the DNSKEY
 records of other owners are skipped, and a file with none of the zone's is an
-error. Type 1 (SHA-1) is refused (RFC 9904: MUST NOT for a new DS). For the
-DNSKEY of \fBdraft\-westerbaan\-dnssec\-mldsa\-04\fR section 6 it gives key tag
-59829 and the digest \fB812cb1a2...4bfa\fR of the draft.
+error. A line that starts with white space has the owner of the record before it
+(RFC 1035 section 5.1) Type 1 (SHA-1) is refused (RFC 9904: MUST NOT for a new
+DS). For the DNSKEY of \fBdraft\-westerbaan\-dnssec\-mldsa\-04\fR section 6 it
+gives key tag 59829 and the digest \fB812cb1a2...4bfa\fR of the draft.
 .SS sign
 .RS 2
 .nf
