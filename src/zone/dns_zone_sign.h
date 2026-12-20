@@ -38,6 +38,7 @@ typedef struct {
     uint16_t flags;            /* DNSKEY flags: 256 ZSK, 257 KSK / CSK */
     uint16_t tag;
     bool active;               /* signs */
+    bool ksk_forced;           /* named with -k: a key-signing key whatever its flags say (BIND) */
     bool published;            /* in the DNSKEY RRset (an active key is published too) */
     uint8_t dnskey[DNSSEC_DNSKEY_RDATA_MAX];
     size_t dnskey_len;
@@ -49,13 +50,16 @@ bool zs_key_init(zs_key_t *k, EVP_PKEY *priv, uint8_t alg, uint16_t flags, const
                  char *err, size_t errlen);
 void zs_key_clear(zs_key_t *k);
 
-typedef enum { ZS_MODE_CSK = 0, ZS_MODE_SPLIT } zs_mode_t;                 /* -z / -x of dnssec-signzone */
+/* BIND 9.20 dnssec-signzone: DEFAULT: the zone-signing keys sign every RRset and the key-signing keys sign the DNSKEY, CDS and CDNSKEY RRsets as well (a key-signing key is a key with the SEP flag or one named with -k); SPLIT (-x): the DNSKEY / CDS / CDNSKEY RRsets are signed by the
+ * key-signing keys only (by a zone-signing key when no key-signing key of the algorithm exists); CSK (-z): the SEP flag is ignored, every key signs every RRset */
+typedef enum { ZS_MODE_DEFAULT = 0, ZS_MODE_SPLIT, ZS_MODE_CSK } zs_mode_t;
 typedef enum { ZS_SERIAL_KEEP = 0, ZS_SERIAL_INCREMENT, ZS_SERIAL_UNIXTIME, ZS_SERIAL_DATE } zs_serial_mode_t;   /* -N */
 
 typedef struct {
     zs_key_t *keys;
     size_t nkeys;
-    zs_mode_t mode;            /* CSK: every active key signs everything; SPLIT: KSKs (SEP) sign the DNSKEY RRset, ZSKs the rest */
+    zs_mode_t mode;            /* which keys sign what: see zs_mode_t */
+    bool no_check;             /* -P: what BIND checks before signing is a warning (the post-sign check is the caller's) */
     uint32_t now;              /* the clock (the validity of kept signatures, the serial) */
     uint32_t inception, expiration;      /* of the new signatures; expiration is the latest, a jitter is subtracted */
     uint32_t jitter;           /* each new signature expires up to jitter seconds before expiration (BIND -j) */

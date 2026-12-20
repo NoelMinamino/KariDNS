@@ -54,11 +54,11 @@ one() {    # NAME  sign-options...
     if [ $rc -eq 0 ]; then pass "$name: $(tail -1 $name.oracle)"; else fail "$name: the oracle does not accept the zone"; head -10 $name.oracle; fi
 }
 one nsec-split --key $KSK.private --key $ZSK.private --mode split
-one nsec-csk --key $KSK.private
+one nsec-csk -z --key $KSK.private
 one nsec3-split --key $KSK.private --key $ZSK.private --mode split --nsec3
 one nsec3-salt-optout --key $KSK.private --key $ZSK.private --mode split --nsec3 --salt AABBCCDD --iterations 3 --opt-out
 one nsec-det --key $KSK.private --key $ZSK.private --mode split --deterministic
-one nsec3-csk-zonemd --key $KSK.private --nsec3 --zonemd sha384
+one nsec3-csk-zonemd -z --key $KSK.private --nsec3 --zonemd sha384
 # the oracle notices a change: another RDATA, another TTL, another type's signature
 sed 's/^ns1\.example\.com\. 3600 A 192\.0\.2\.1$/ns1.example.com. 3600 A 192.0.2.2/' nsec-split.zone > tampered.zone
 cmp -s nsec-split.zone tampered.zone && fail "tamper did not change the zone"

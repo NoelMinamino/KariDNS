@@ -65,11 +65,10 @@ bool zs_key_init(zs_key_t *k, EVP_PKEY *priv, uint8_t alg, uint16_t flags, const
         flags = (uint16_t)(((unsigned)dnskey[0] << 8) | dnskey[1]);
     }
     /* RFC 4034 section 2.1.1: a key with the Zone Key bit (bit 7) clear MUST NOT verify an RRSIG over an RRset, so it must not be published as a zone key;
-     * RFC 5011 section 2.1: the REVOKE bit (bit 8) marks a key that is on its way out - a published key may carry it, one that signs may not.  Only the SEP bit (bit 15) is free. */
-    if (!(flags & ZD_KEYFLAG_ZONE) || (flags & ~(unsigned)(ZD_KEYFLAG_ZONE | ZD_KEYFLAG_REVOKE | ZD_KEYFLAG_SEP)) || ((flags & ZD_KEYFLAG_REVOKE) && active)) {
+     * RFC 5011 section 2.1: the REVOKE bit (bit 8) marks a key that is on its way out; BIND lets an active revoked key sign the DNSKEY RRset (and nothing else), so it is no error here.  Only the SEP bit (bit 15) is free. */
+    if (!(flags & ZD_KEYFLAG_ZONE) || (flags & ~(unsigned)(ZD_KEYFLAG_ZONE | ZD_KEYFLAG_REVOKE | ZD_KEYFLAG_SEP))) {
         emsg(err, errlen, "DNSKEY flags %u: %s", (unsigned)flags,
              !(flags & ZD_KEYFLAG_ZONE) ? "the Zone Key bit (bit 7) is 0: RFC 4034 section 2.1.1 says such a key MUST NOT verify an RRSIG" :
-             (flags & ZD_KEYFLAG_REVOKE) && active ? "an active key cannot be revoked (the REVOKE bit, RFC 5011 section 2.1, is for a published key only)" :
                                                    "bits other than Zone Key, REVOKE and SEP are reserved (RFC 4034 section 2.1.1)");
         return false;
     }
@@ -160,8 +159,9 @@ typedef struct zs_ctx {
     size_t njobs, jcap;
     const dns_record_t **recs_tmp;
 
-    size_t sign_norm[ZS_MAX_KEYS], n_norm;
-    size_t sign_dk[ZS_MAX_KEYS], n_dk;
+    size_t sign_norm[ZS_MAX_KEYS], n_norm;     /* the keys that sign the RRsets that are neither of the next two */
+    size_t sign_dk[ZS_MAX_KEYS], n_dk;         /* the apex DNSKEY RRset */
+    size_t sign_cds[ZS_MAX_KEYS], n_cds;       /* the apex CDS and CDNSKEY RRsets: the DNSKEY keys that are not revoked */
 
     zone_canon_wire_t *zm;     /* the wire form of the output, for a ZONEMD */
     size_t nzm, zm_cap;
@@ -277,8 +277,9 @@ static bool cand_ok(zs_worker_t *w, const zs_job_t *j, const zd_sigent_t *cd, co
 static void do_job(zs_worker_t *w, zs_job_t *j) {
     zs_ctx_t *c = w->c;
     if (!(j->flags & JF_SIGN)) return;
-    const size_t *kl = (j->flags & JF_DNSKEY) ? c->sign_dk : c->sign_norm;
-    size_t nk = (j->flags & JF_DNSKEY) ? c->n_dk : c->n_norm;
+    bool dkset = (j->flags & JF_DNSKEY) != 0;
+    const size_t *kl = !dkset ? c->sign_norm : j->type == 48 ? c->sign_dk : c->sign_cds;
+    size_t nk = !dkset ? c->n_norm : j->type == 48 ? c->n_dk : c->n_cds;
     const uint8_t *owner = j->set[0].wire;
     size_t olen = zd_rr_owner_len(&j->set[0]);
     size_t lo, hi;
@@ -633,10 +634,13 @@ static bool find_apex_soa(zs_ctx_t *c) {
     return false;
 }
 
+/* a key-signing key as BIND counts it (dnssec-signzone isksk()): the SEP flag, or named with -k */
+static bool key_is_ksk(const zs_key_t *k) { return (k->flags & ZD_KEYFLAG_SEP) || k->ksk_forced; }
+
 static bool setup_keys(zs_ctx_t *c) {
     const zs_params_t *p = c->p;
     if (p->nkeys == 0 || p->nkeys > ZS_MAX_KEYS) { emsg(c->err, c->errlen, "no keys, or more than %d", ZS_MAX_KEYS); return false; }
-    bool sep = false;
+    bool nonksk_in_zone = false;
     for (size_t i = 0; i < p->nkeys; i++) {
         const zs_key_t *k = &p->keys[i];
         for (size_t j = i + 1; j < p->nkeys; j++)
@@ -646,25 +650,30 @@ static bool setup_keys(zs_ctx_t *c) {
             }
         if (!k->published) continue;
         if (!dns_dnssec_alg_can_sign(k->alg)) { emsg(c->err, c->errlen, "algorithm %u cannot be used for signing", k->alg); return false; }
-        if (!k->active) continue;
-        if (!k->pkey) { emsg(c->err, c->errlen, "the active key %u has no private key", k->tag); return false; }
-        if (k->flags & 1) sep = true;
-        if (p->mode == ZS_MODE_CSK || !(k->flags & 1)) c->sign_norm[c->n_norm++] = i;
-        if (p->mode == ZS_MODE_CSK || (k->flags & 1)) c->sign_dk[c->n_dk++] = i;
+        if (!(k->flags & ZD_KEYFLAG_SEP)) nonksk_in_zone = true;
     }
-    if (!sep) { emsg(c->err, c->errlen, "no active key has the SEP flag (flags 257): the DNSKEY RRset would have no self-signature a validator accepts"); return false; }
-    /* RFC 4035 section 2.2 / RFC 6840 section 5.11: every algorithm of the DNSKEY RRset signs every RRset */
+    /* BIND 9.20 dnssec-signzone warnifallksk(): the DNSKEY RRset has a key without the SEP flag, or -z says the flag is to be ignored (-k plays no part here) */
+    if (!nonksk_in_zone && p->mode != ZS_MODE_CSK) {
+        if (!p->no_check) { emsg(c->err, c->errlen, "No non-KSK DNSKEY found; supply a ZSK or use '-z'."); return false; }
+        warnf(c, "No non-KSK DNSKEY found; supply a ZSK or use '-z'.");
+    }
+    /* BIND 9.20 dnssec-signzone signset(): which of the signing keys signs what.  iszsk(): -z, or no key-signing key; isksk(): the SEP flag or -k.  A revoked key signs the DNSKEY RRset only (RFC 5011
+     * section 2.1).  The DNSKEY, CDS and CDNSKEY RRsets of the apex: a key signs when it is a key-signing key, or when no key-signing key of its algorithm (not revoked, active or not) exists,
+     * or when it is a zone-signing key and -x is not set. */
     for (size_t i = 0; i < p->nkeys; i++) {
         const zs_key_t *k = &p->keys[i];
-        if (!k->published) continue;
-        if (k->flags & ZD_KEYFLAG_REVOKE) continue;                 /* a revoked key (RFC 5011) is published for the resolvers that track it: no signature is asked of its algorithm */
-        bool norm = false, dk = false;
-        for (size_t j = 0; j < c->n_norm; j++) if (p->keys[c->sign_norm[j]].alg == k->alg) norm = true;
-        for (size_t j = 0; j < c->n_dk; j++) if (p->keys[c->sign_dk[j]].alg == k->alg) dk = true;
-        if (!norm || !dk) {
-            emsg(c->err, c->errlen, "algorithm %u is in the DNSKEY RRset but no active %s key of it can sign the %s", k->alg,
-                 !dk ? "key-signing (SEP)" : "zone-signing", !dk ? "DNSKEY RRset" : "other RRsets");
-            return false;
+        if (!k->active) continue;
+        if (!k->pkey) { emsg(c->err, c->errlen, "the active key %u has no private key", k->tag); return false; }
+        bool ksk = key_is_ksk(k), revoked = (k->flags & ZD_KEYFLAG_REVOKE) != 0, zsk = p->mode == ZS_MODE_CSK || !ksk;
+        if (!revoked && zsk) c->sign_norm[c->n_norm++] = i;
+        bool have_ksk = ksk;
+        for (size_t j = 0; j < p->nkeys && !have_ksk; j++) {
+            const zs_key_t *o = &p->keys[j];
+            if ((o->published || o->active) && o->alg == k->alg && !(o->flags & ZD_KEYFLAG_REVOKE) && key_is_ksk(o)) have_ksk = true;
+        }
+        if (ksk || !have_ksk || (zsk && p->mode != ZS_MODE_SPLIT)) {
+            c->sign_dk[c->n_dk++] = i;
+            if (!revoked) c->sign_cds[c->n_cds++] = i;
         }
     }
     if (!zd_serial_gt(p->expiration, p->inception)) { emsg(c->err, c->errlen, "the expiration is not after the inception"); return false; }
@@ -716,6 +725,9 @@ static bool add_data_jobs(zs_ctx_t *c, size_t ni) {
     size_t k = nm->first, end = nm->first + nm->n;
     while (k < end) {
         uint16_t t = zd_rr_type(&c->rrs[k]);
+        /* BIND 9.20 dnssec-signzone signname(): a DS RRset at a name that is no delegation, and a DNSKEY RRset away from the apex, stop the run */
+        if (nm->kind == ZD_AUTH && t == 43) { emsg(c->err, c->errlen, "'%s': found DS RRset without NS RRset", c->rrs[k].rec->name); return false; }
+        if (nm->kind != ZD_OCCLUDED && t == 48 && !nm->apex) { emsg(c->err, c->errlen, "'%s': Non-apex DNSKEY RRset", c->rrs[k].rec->name); return false; }
         size_t e = k + 1;
         while (e < end && zd_rr_type(&c->rrs[e]) == t) e++;
         zs_job_t *j = job_add(c);
@@ -846,6 +858,7 @@ static bool finish_zonemd(zs_ctx_t *c, zd_str_t *s, zs_worker_t *w) {
 int zs_sign_zone(const zone_arena_t *arena, const char *domain, const zs_params_t *p, const zs_sink_t *sink, zs_stats_t *st, char *err, size_t errlen) {
     zs_ctx_t *c = calloc(1, sizeof(*c));
     if (!c) { emsg(err, errlen, "out of memory"); return -1; }
+    if (errlen) err[0] = '\0';
     memset(st, 0, sizeof(*st));
     c->p = p;
     c->arena = arena;
@@ -947,7 +960,7 @@ int zs_sign_zone(const zone_arena_t *arena, const char *domain, const zs_params_
     for (size_t ni = 0; ni < c->z.nnames; ni++) {
         const zd_name_t *nm = &c->z.names[ni];
         size_t from = c->njobs;
-        if (!add_data_jobs(c, ni)) { emsg(err, errlen, "out of memory"); goto out; }
+        if (!add_data_jobs(c, ni)) { if (!err[0]) emsg(err, errlen, "out of memory"); goto out; }
         if (nm->kind != ZD_OCCLUDED) {
             if (nm->apex) {
                 zs_job_t *j = add_gen_job(c, (uint32_t)ni, &c->gen[dk_first], (uint32_t)ndk, 48, dk_ttl, apex_labels);

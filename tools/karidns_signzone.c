@@ -776,21 +776,25 @@ static void report_cb(void *ud, const char *msg) {
 
 typedef struct {
     char **files;           /* private key files; flags from the .key file next to each */
+    bool *ksk;              /* -k: treated as a key-signing key whatever the flags say */
     size_t nfiles, cap;
 } keyfiles_t;
 
-static void kf_add(keyfiles_t *k, const char *path) {
+static void kf_add(keyfiles_t *k, const char *path, bool ksk) {
     if (k->nfiles == k->cap) {
         k->cap = k->cap ? k->cap * 2 : 4;
         k->files = realloc(k->files, k->cap * sizeof(*k->files));
-        if (!k->files) die("out of memory");
+        k->ksk = realloc(k->ksk, k->cap * sizeof(*k->ksk));
+        if (!k->files || !k->ksk) die("out of memory");
     }
+    k->ksk[k->nfiles] = ksk;
     k->files[k->nfiles++] = strdup(path);
 }
 
 static void kf_free(keyfiles_t *k) {
     for (size_t i = 0; i < k->nfiles; i++) free(k->files[i]);
     free(k->files);
+    free(k->ksk);
     memset(k, 0, sizeof(*k));
 }
 
@@ -886,16 +890,20 @@ static int cmd_sign(int argc, char **argv) {
     size_t salt_len = 0;
     unsigned long iterations = 0;
     bool have_iter = false;
-    zs_mode_t mode = ZS_MODE_CSK;
+    zs_mode_t mode = ZS_MODE_DEFAULT;
     zs_serial_mode_t smode = ZS_SERIAL_KEEP;
     int zonemd = 0;
     unsigned threads = 1;
     int c;
     optind = 1;
-    while ((c = getopt_long(argc, argv, "h", lo, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "hk:xzP", lo, NULL)) != -1) {
         switch (c) {
-        case O_KEY: kf_add(&kf, optarg); break;
-        case O_PUBKEY: kf_add(&pubkf, optarg); break;
+        case O_KEY: kf_add(&kf, optarg, false); break;
+        case 'k': kf_add(&kf, optarg, true); break;
+        case 'x': mode = ZS_MODE_SPLIT; break;
+        case 'z': mode = ZS_MODE_CSK; break;
+        case 'P': noverify = true; break;
+        case O_PUBKEY: kf_add(&pubkf, optarg, false); break;
         case O_KEYSFD: { uint64_t v; if (!parse_uint(optarg, INT_MAX, &v) || v < 3) usage_error("--keys-fd needs a descriptor number of 3 or more, not \"%s\"", optarg); keys_fd = (int)v; break; }
         case O_VALIDITY: validity = opt_uint("--validity", optarg, 0x7FFFFFFFu); have_validity = true; break;     /* RFC 4034 section 3.1.5: serial arithmetic, less than 2^31 seconds */
         case O_INCEPTION: if (!parse_time(optarg, &inception)) usage_error("bad time \"%s\"", optarg); have_inc = true; break;
@@ -917,7 +925,7 @@ static int cmd_sign(int argc, char **argv) {
             break;
         case O_ITER: iterations = (unsigned long)opt_uint("--iterations", optarg, 65535); have_iter = true; break;
         case O_OPTOUT: optout = true; break;
-        case O_MODE: if (strcmp(optarg, "csk") == 0) mode = ZS_MODE_CSK; else if (strcmp(optarg, "split") == 0) mode = ZS_MODE_SPLIT; else usage_error("--mode is csk or split"); break;
+        case O_MODE: if (strcmp(optarg, "csk") == 0) mode = ZS_MODE_CSK; else if (strcmp(optarg, "split") == 0) mode = ZS_MODE_SPLIT; else if (strcmp(optarg, "default") == 0) mode = ZS_MODE_DEFAULT; else usage_error("--mode is default, split or csk"); break;
         case O_SERIAL:
             if (strcmp(optarg, "keep") == 0) smode = ZS_SERIAL_KEEP;
             else if (strcmp(optarg, "increment") == 0) smode = ZS_SERIAL_INCREMENT;
@@ -969,6 +977,7 @@ static int cmd_sign(int argc, char **argv) {
         size_t krl = 0;
         if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, NULL, 0)) die("%s: no DNSKEY record", kp);
         add_private_key(text, tl, (unsigned)((krd[0] << 8) | krd[1]), true, true, kf.files[i]);
+        g_keys[g_nkeys - 1].ksk_forced = kf.ksk[i];
         OPENSSL_cleanse(text, tl);
         free(text); free(kt); free(kp);
     }
@@ -1040,6 +1049,7 @@ static int cmd_sign(int argc, char **argv) {
     p.keys = g_keys;
     p.nkeys = g_nkeys;
     p.mode = mode;
+    p.no_check = noverify;
     p.now = now;
     p.inception = inception;
     p.expiration = expiration;

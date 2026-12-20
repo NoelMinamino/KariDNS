@@ -238,26 +238,26 @@ if [ -x "$KC" ]; then
 fi
 run s13 "$SZ" sign --zonemd md5 --key kd/$ksk.private example.com in.zone o13.zone; expect "sign: a ZONEMD hash that is not sha384 / sha512" 2 s13 '--zonemd is sha384 or sha512'
 run s14 "$SZ" sign --serial weekly --key kd/$ksk.private example.com in.zone o14.zone; expect "sign: a serial mode that does not exist" 2 s14 '--serial is keep, increment, unixtime or date'
-run s15 "$SZ" sign --mode both --key kd/$ksk.private example.com in.zone o15.zone; expect "sign: a mode that does not exist" 2 s15 '--mode is csk or split'
+run s15 "$SZ" sign --mode both --key kd/$ksk.private example.com in.zone o15.zone; expect "sign: a mode that does not exist" 2 s15 '--mode is default, split or csk'
 run s16 "$SZ" sign --threads 0 --key kd/$ksk.private example.com in.zone o16.zone; expect "sign: --threads 0" 2 s16 '--threads is 1 to 64'
 run s17 "$SZ" sign --threads 4 --key kd/$ksk.private --key kd/$zsk.private --mode split --now $NOW example.com in.zone o17.zone; expect "sign --threads 4" 0 s17 'verified'
 run s18 "$SZ" sign example.com in.zone o18.zone; expect "sign without keys" 2 s18 'no keys'
 run s19 "$SZ" sign --key kd/$ksk.private example.com in.zone -; expect "sign: the output cannot be standard output" 2 s19 'the output must be a file'
-run s20 "$SZ" sign --key kd/$ksk.private example.com /nonexistent o20.zone; expect "sign: no such input" 1 s20 'No such file'
-run s21 "$SZ" sign --key kd/$ksk.private example.com in.zone /nonexistent/dir/out; expect "sign: the output cannot be made" 1 s21 'No such file'
-run s22 "$SZ" sign --key /nonexistent.private example.com in.zone o22.zone; expect "sign: no such key file" 1 s22 'No such file'
-run s23 "$SZ" sign --key bad.private example.com in.zone o23.zone; expect "sign: a key that is no key (no .key next to it)" 1 s23 'No such file'
+run s20 "$SZ" sign -z --key kd/$ksk.private example.com /nonexistent o20.zone; expect "sign: no such input" 1 s20 'No such file'
+run s21 "$SZ" sign -z --key kd/$ksk.private example.com in.zone /nonexistent/dir/out; expect "sign: the output cannot be made" 1 s21 'No such file'
+run s22 "$SZ" sign -z --key /nonexistent.private example.com in.zone o22.zone; expect "sign: no such key file" 1 s22 'No such file'
+run s23 "$SZ" sign -z --key bad.private example.com in.zone o23.zone; expect "sign: a key that is no key (no .key next to it)" 1 s23 'No such file'
 cp bad.private kd/Kexample.com.+013+00099.private; cp kd/$ksk.key kd/Kexample.com.+013+00099.key
-run s24 "$SZ" sign --key kd/Kexample.com.+013+00099.private example.com in.zone o24.zone; expect "sign: a key file of the wrong size" 1 s24 'ECDSA private key'
-run s25 "$SZ" sign --key kd/$zsk.private example.com in.zone o25.zone; expect "sign: no active key with the SEP flag" 1 s25 'no active key has the SEP flag'
-run s26 "$SZ" sign --key kd/$ksk.private --mode split example.com in.zone o26.zone; expect "sign: split mode needs a zone-signing key" 1 s26 'no active zone-signing key'
-run s27 "$SZ" sign --key kd/$ksk.private --inception 20270101000000 --expiration 20261201000000 --now 1797100000 example.com in.zone o27.zone; expect "sign: expiration before inception" 1 s27 'expiration is not after the inception'
-run s28 "$SZ" sign --key kd/$ksk.private --inception bogus example.com in.zone o28.zone; expect "sign: a bad time" 2 s28 'bad time'
+run s24 "$SZ" sign -z --key kd/Kexample.com.+013+00099.private example.com in.zone o24.zone; expect "sign: a key file of the wrong size" 1 s24 'ECDSA private key'
+run s25 "$SZ" sign --key kd/$zsk.private example.com in.zone o25.zone; expect "sign: a zone-signing key only (the DNSKEY RRset has no self-signature of a key-signing key)" 1 s25 'no valid RRSIG of a key-signing key'
+run s26 "$SZ" sign --key kd/$ksk.private --mode split example.com in.zone o26.zone; expect "sign: -x with only a key-signing key (BIND: No non-KSK DNSKEY found)" 1 s26 'No non-KSK DNSKEY found; supply a ZSK or use'
+run s27 "$SZ" sign -z --key kd/$ksk.private --inception 20270101000000 --expiration 20261201000000 --now 1797100000 example.com in.zone o27.zone; expect "sign: expiration before inception" 1 s27 'expiration is not after the inception'
+run s28 "$SZ" sign -z --key kd/$ksk.private --inception bogus example.com in.zone o28.zone; expect "sign: a bad time" 2 s28 'bad time'
 printf '$ORIGIN example.com.\n$TTL 300\n@ IN NS ns1\n' > nosoa.zone
-run s29 "$SZ" sign --key kd/$ksk.private example.com nosoa.zone o29.zone; expect "sign: a zone without SOA" 1 s29 'no SOA'
+run s29 "$SZ" sign -z --key kd/$ksk.private example.com nosoa.zone o29.zone; expect "sign: a zone without SOA" 1 s29 'no SOA'
 printf '$ORIGIN example.com.\n@ IN SOA\n' > broken.zone
-run s30 "$SZ" sign --key kd/$ksk.private example.com broken.zone o30.zone; expect "sign: a zone that does not parse" 1 s30 'broken.zone|standard input|:2'
-run s31 "$SZ" sign --key kd/$ksk.private --quiet example.com in.zone o31.zone; [ "$(cat s31.rc)" = 0 ] && [ ! -s s31 ] && pass "sign --quiet prints nothing" || fail "sign --quiet"
+run s30 "$SZ" sign -z --key kd/$ksk.private example.com broken.zone o30.zone; expect "sign: a zone that does not parse" 1 s30 'broken.zone|standard input|:2'
+run s31 "$SZ" sign -z --key kd/$ksk.private --quiet example.com in.zone o31.zone; [ "$(cat s31.rc)" = 0 ] && [ ! -s s31 ] && pass "sign --quiet prints nothing" || fail "sign --quiet"
 [ -s o31.zone ] && pass "quiet run wrote the zone" || fail "quiet run"
 # L-1: a descriptor 0, 1 or 2 that is closed at the start must not become the directory or the output file (the sandbox closes 0 and limits 1 and 2)
 for spec in '0<&-' '1>&-' '2>&-' '0<&- 1>&- 2>&-'; do
@@ -269,13 +269,13 @@ for spec in '0<&-' '1>&-' '2>&-' '0<&- 1>&- 2>&-'; do
     if [ $rc = 0 ] && [ $vrc = 0 ] && [ "$left" = 0 ]; then pass "sign with closed descriptors ($spec): signed, verified, no temporary file left"; else fail "sign with closed descriptors ($spec): rc $rc, verify rc $vrc, $left temporary files"; head -5 stdfd.out; fi
 done
 
-run s32 "$SZ" sign --key kd/$ksk.private --no-verify --now $NOW example.com in.zone o32.zone; expect "sign --no-verify" 0 s32 'signed:'
+run s32 "$SZ" sign -z --key kd/$ksk.private --no-verify --now $NOW example.com in.zone o32.zone; expect "sign --no-verify" 0 s32 'signed:'
 ! grep -q ', verified' s32 && pass "no verification message with --no-verify" || fail "--no-verify verified"
 printf '$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 hm 4294967295 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n' > wrap.zone
-run s33 "$SZ" sign --json --serial increment --key kd/$ksk.private example.com wrap.zone o33.zone; expect "sign: serial 4294967295 + 1 is 1 (RFC 1982; never 0)" 0 s33 '"serial":1,"serial_old":4294967295'
-run s34 "$SZ" sign --json --serial unixtime --key kd/$ksk.private --now $NOW example.com in.zone o34.zone; expect "sign: serial unixtime" 0 s34 "\"serial\":$NOW,\"serial_old\":5"
-run s35 "$SZ" sign --json --serial date --key kd/$ksk.private --now 1797727379 example.com in.zone o35.zone; expect "sign: serial date (YYYYMMDD00)" 0 s35 '"serial":2026122000'
-cat in.zone | "$SZ" sign --key kd/$ksk.private example.com - o36.zone > s36 2>&1; echo $? > s36.rc; expect "sign: the input from standard input" 0 s36 'verified'
+run s33 "$SZ" sign -z --json --serial increment --key kd/$ksk.private example.com wrap.zone o33.zone; expect "sign: serial 4294967295 + 1 is 1 (RFC 1982; never 0)" 0 s33 '"serial":1,"serial_old":4294967295'
+run s34 "$SZ" sign -z --json --serial unixtime --key kd/$ksk.private --now $NOW example.com in.zone o34.zone; expect "sign: serial unixtime" 0 s34 "\"serial\":$NOW,\"serial_old\":5"
+run s35 "$SZ" sign -z --json --serial date --key kd/$ksk.private --now 1797727379 example.com in.zone o35.zone; expect "sign: serial date (YYYYMMDD00)" 0 s35 '"serial":2026122000'
+cat in.zone | "$SZ" sign -z --key kd/$ksk.private example.com - o36.zone > s36 2>&1; echo $? > s36.rc; expect "sign: the input from standard input" 0 s36 'verified'
 # a forged signature in the input is dropped and replaced
 perl -pe 'if (!$d && / IN RRSIG A /) { s/(\S+)$/substr($1,0,5).(substr($1,5,1) eq "A" ? "B" : "A").substr($1,6)/e; $d = 1 }' out.zone > forged.zone
 cmp -s out.zone forged.zone && fail "the forgery did not change the zone"
@@ -312,27 +312,27 @@ run f7 "$SZ" sign --json --keys-fd 3 --mode csk --now $NOW example.com out.zone 
 expect "a retired key keeps the signatures it made" 0 f7 '"kept":[0-9]+' '"verified":true'
 grep -q " $(sed -n 's/^key tag \([0-9]*\).*/\1/p' zs) example.com. " of7.zone 2>/dev/null; true
 # a published key without a private key (a .key file): in the DNSKEY RRset, signs nothing
-run f8 "$SZ" sign --key kd/$ksk.private --published-key kd/$zsk.key --now $NOW example.com in.zone of8.zone
+run f8 "$SZ" sign -z --key kd/$ksk.private --published-key kd/$zsk.key --now $NOW example.com in.zone of8.zone
 expect "--published-key: a key that is only published" 0 f8 'verified'
 [ "$(grep -c ' IN DNSKEY [0-9]' of8.zone)" = 2 ] && pass "both keys are in the DNSKEY RRset" || fail "DNSKEY count in of8.zone"
-run f9 "$SZ" sign --key kd/$ksk.private --published-key /nonexistent.key example.com in.zone of9.zone; expect "--published-key: no such file" 1 f9 'No such file'
-run f10 "$SZ" sign --key kd/$ksk.private --published-key nokey.txt example.com in.zone of10.zone; expect "--published-key: no DNSKEY in the file" 1 f10 'no DNSKEY record'
+run f9 "$SZ" sign -z --key kd/$ksk.private --published-key /nonexistent.key example.com in.zone of9.zone; expect "--published-key: no such file" 1 f9 'No such file'
+run f10 "$SZ" sign -z --key kd/$ksk.private --published-key nokey.txt example.com in.zone of10.zone; expect "--published-key: no DNSKEY in the file" 1 f10 'no DNSKEY record'
 
 echo "[TEST] every algorithm"
 for a in 8 13 14 15 16; do
     "$SZ" keygen -a $a --ksk --dir kd example.com > ka 2>&1; k=$(cat ka)
-    run al "$SZ" sign --key kd/$k.private --now $NOW example.com in.zone oal.zone
+    run al "$SZ" sign -z --key kd/$k.private --now $NOW example.com in.zone oal.zone
     expect "sign with algorithm $a" 0 al 'verified'
 done
 if [ "${MLDSA:-0}" = 1 ]; then
     "$SZ" keygen -a 18 --ksk --dir kd example.com > ka 2>&1; k=$(cat ka)
-    run al "$SZ" sign --key kd/$k.private --now $NOW example.com in.zone oal18.zone
+    run al "$SZ" sign -z --key kd/$k.private --now $NOW example.com in.zone oal18.zone
     expect "sign with algorithm 18 (ML-DSA-44)" 0 al 'verified'
     grep -q ' IN DNSKEY 257 3 18 ' oal18.zone && pass "the DNSKEY has algorithm 18" || fail "DNSKEY 18"
-    "$SZ" sign --key kd/$k.private --now $NOW example.com in.zone oal18b.zone >/dev/null 2>&1
+    "$SZ" sign -z --key kd/$k.private --now $NOW example.com in.zone oal18b.zone >/dev/null 2>&1
     # hedged signatures differ from run to run (G1-D9), --deterministic repeats
-    "$SZ" sign --deterministic --key kd/$k.private --now $NOW --quiet example.com in.zone d1.zone 2>/dev/null
-    "$SZ" sign --deterministic --key kd/$k.private --now $NOW --quiet example.com in.zone d2.zone 2>/dev/null
+    "$SZ" sign -z --deterministic --key kd/$k.private --now $NOW --quiet example.com in.zone d1.zone 2>/dev/null
+    "$SZ" sign -z --deterministic --key kd/$k.private --now $NOW --quiet example.com in.zone d2.zone 2>/dev/null
     cmp -s d1.zone d2.zone && pass "--deterministic: the same zone twice" || fail "--deterministic differs"
     cmp -s oal18.zone oal18b.zone && fail "hedged ML-DSA signatures were the same twice" || pass "hedged ML-DSA signatures differ between runs"
 else
@@ -344,15 +344,15 @@ echo "[TEST] the output is replaced atomically, a zone that does not verify is k
 # a run whose verification fails: the signatures start after --now (the verifier says "the inception is in the future")
 BADRUN="--key kd/$ksk.private --key kd/$zsk.private --mode split --now 1000 --inception 5000 --expiration 90000 --refresh 100"
 OKRUN="--key kd/$ksk.private --key kd/$zsk.private --mode split --now $NOW --quiet"
-"$SZ" sign $OKRUN example.com in.zone prev.zone >/dev/null 2>&1
+"$SZ" sign -z $OKRUN example.com in.zone prev.zone >/dev/null 2>&1
 cp prev.zone keep.zone
-run h1 "$SZ" sign $BADRUN example.com in.zone keep.zone
+run h1 "$SZ" sign -z $BADRUN example.com in.zone keep.zone
 expect "sign: a zone that does not verify" 1 h1 'does not verify' 'keep.zone.failed' 'keep.zone is not changed'
 cmp -s keep.zone prev.zone && pass "the output that was there is untouched (H2)" || fail "the old output was changed by a failed run"
 grep -q ' IN RRSIG ' keep.zone.failed && grep -q 'inception' h1 && pass "the failed zone is kept as <output>.failed" || fail ".failed is missing or has no signatures"
 # the same file as input and output: a failed run leaves it as it was, a good run replaces it
 cp in.zone same.zone
-run h2 "$SZ" sign $BADRUN example.com same.zone same.zone
+run h2 "$SZ" sign -z $BADRUN example.com same.zone same.zone
 expect "sign z f f: a zone that does not verify" 1 h2 'same.zone.failed'
 cmp -s same.zone in.zone && pass "input = output: the file is untouched after a failed run" || fail "input = output: the file was changed"
 cp in.zone same2.zone
@@ -361,27 +361,27 @@ expect "sign z f f: a good run" 0 h3 'verified'
 grep -q ' IN RRSIG ' same2.zone && "$SZ" verify --now $NOW example.com same2.zone >/dev/null 2>&1 && pass "input = output: the file is the signed zone" || fail "input = output: not signed"
 # a run that stops before the output is written (no SOA) leaves the output, and no temporary file
 cp prev.zone keep2.zone
-run h4 "$SZ" sign $OKRUN example.com nosoa.zone keep2.zone
+run h4 "$SZ" sign -z $OKRUN example.com nosoa.zone keep2.zone
 expect "sign: a zone without SOA keeps the old output" 1 h4 'no SOA'
 cmp -s keep2.zone prev.zone && pass "the old output is untouched after an engine error" || fail "engine error changed the output"
 [ -z "$(ls -a | grep kzsign)" ] && pass "no temporary file is left behind" || { fail "a temporary file is left: $(ls -a | grep kzsign)"; }
 # a symbolic link as the output is replaced, what it points to is not touched (H2: the temporary file is made with O_NOFOLLOW and renamed over the link)
 echo victim > victim.txt
 ln -s victim.txt link.zone
-run h5 "$SZ" sign $OKRUN example.com in.zone link.zone
+run h5 "$SZ" sign -z $OKRUN example.com in.zone link.zone
 [ "$(cat h5.rc)" = 0 ] && [ ! -L link.zone ] && [ -s link.zone ] && [ "$(cat victim.txt)" = victim ] && pass "a symbolic link as the output is replaced, its target is not written" || fail "symlink output: $(ls -l link.zone victim.txt)"
 # the mode of the file that is replaced is kept; a new file is 0600
 cp in.zone mode.zone; chmod 644 mode.zone
-"$SZ" sign $OKRUN example.com in.zone mode.zone >/dev/null 2>&1
+"$SZ" sign -z $OKRUN example.com in.zone mode.zone >/dev/null 2>&1
 [ "$(ls -l mode.zone | cut -c1-10)" = "-rw-r--r--" ] && pass "the output keeps the mode of the file it replaces" || fail "mode: $(ls -l mode.zone)"
-"$SZ" sign $OKRUN example.com in.zone newmode.zone >/dev/null 2>&1
+"$SZ" sign -z $OKRUN example.com in.zone newmode.zone >/dev/null 2>&1
 [ "$(ls -l newmode.zone | cut -c1-10)" = "-rw-------" ] && pass "a new output is mode 0600" || fail "new mode: $(ls -l newmode.zone)"
 mkdir outdir
-run h6 "$SZ" sign $OKRUN example.com in.zone outdir; expect "sign: a directory as the output" 1 h6 'not a regular file'
-run h7 "$SZ" sign $OKRUN example.com in.zone ./; expect "sign: no file name in the output" 2 h7 'no file name'
+run h6 "$SZ" sign -z $OKRUN example.com in.zone outdir; expect "sign: a directory as the output" 1 h6 'not a regular file'
+run h7 "$SZ" sign -z $OKRUN example.com in.zone ./; expect "sign: no file name in the output" 2 h7 'no file name'
 # a pipe as the output is not replaced either
 mkfifo fifo.zone
-run h8 "$SZ" sign $OKRUN example.com in.zone fifo.zone; expect "sign: a named pipe as the output is not replaced" 1 h8 'not a regular file'
+run h8 "$SZ" sign -z $OKRUN example.com in.zone fifo.zone; expect "sign: a named pipe as the output is not replaced" 1 h8 'not a regular file'
 
 # strict numbers (a whole decimal number, no sign, no space, no overflow)
 for opt in "--validity abc" "--validity ''" "--validity -5" "--validity 99999999999999999999" "--validity 3000000000" "--validity 12x" "--refresh 1x" "--refresh -1" "--jitter ' 5'" "--jitter 4294967296" \
@@ -389,7 +389,7 @@ for opt in "--validity abc" "--validity ''" "--validity -5" "--validity 99999999
     eval "run n1 \"\$SZ\" sign $opt --key kd/$ksk.private example.com in.zone non.zone"
     expect "sign $opt is refused" 2 n1 'whole number|descriptor number'
 done
-run n2 "$SZ" sign --nsec3 --iterations 1x --key kd/$ksk.private example.com in.zone non.zone; expect "sign --iterations 1x" 2 n2 'needs a whole number from 0 to 65535'
+run n2 "$SZ" sign -z --nsec3 --iterations 1x --key kd/$ksk.private example.com in.zone non.zone; expect "sign --iterations 1x" 2 n2 'needs a whole number from 0 to 65535'
 run n3 "$SZ" keygen -b 20x example.com; expect "keygen -b 20x" 2 n3 'needs a whole number'
 run n4 "$SZ" key export --flags 25x --dir kd example.com content.ksk; expect "key export --flags 25x" 2 n4 'needs a whole number'
 run n5 "$SZ" sign --validity 3600 --jitter 60 --refresh 0 --threads 2 --key kd/$ksk.private --key kd/$zsk.private --mode split --now $NOW --quiet example.com in.zone nok.zone
@@ -398,11 +398,11 @@ run n5 "$SZ" sign --validity 3600 --jitter 60 --refresh 0 --threads 2 --key kd/$
 # the flags of a key: the Zone Key bit, REVOKE (RFC 4034 section 2.1.1, RFC 5011 section 2.1)
 mkdir kf
 cp kd/$ksk.private kf/Kz0.private; sed 's/ IN DNSKEY 257 /  IN DNSKEY 1 /' kd/$ksk.key > kf/Kz0.key
-run f1 "$SZ" sign --key kf/Kz0.private example.com in.zone nof.zone; expect "sign: a key without the Zone Key bit" 1 f1 'DNSKEY flags 1' 'Zone Key bit'
+run f1 "$SZ" sign -z --key kf/Kz0.private example.com in.zone nof.zone; expect "sign: a key without the Zone Key bit" 1 f1 'DNSKEY flags 1' 'Zone Key bit'
 cp kd/$ksk.private kf/Krv.private; sed 's/ IN DNSKEY 257 /  IN DNSKEY 385 /' kd/$ksk.key > kf/Krv.key
-run f2 "$SZ" sign --key kf/Krv.private example.com in.zone nof.zone; expect "sign: an active key that is revoked" 1 f2 'cannot be revoked'
+run f2 "$SZ" sign --key kf/Krv.private example.com in.zone nof.zone; expect "sign: an active revoked key-signing key alone (BIND: No non-KSK DNSKEY found)" 1 f2 'No non-KSK DNSKEY found'
 cp kd/$ksk.private kf/Kres.private; sed 's/ IN DNSKEY 257 /  IN DNSKEY 768 /' kd/$ksk.key > kf/Kres.key
-run f3 "$SZ" sign --key kf/Kres.private example.com in.zone nof.zone; expect "sign: a key with a reserved flag bit" 1 f3 'reserved'
+run f3 "$SZ" sign -z --key kf/Kres.private example.com in.zone nof.zone; expect "sign: a key with a reserved flag bit" 1 f3 'reserved'
 "$SZ" keygen --dir kf example.com > kf.stem 2>/dev/null
 sed 's/ IN DNSKEY 256 /  IN DNSKEY 385 /' kf/$(cat kf.stem).key > rev385.key
 sed 's/ IN DNSKEY 256 /  IN DNSKEY 0 /' kf/$(cat kf.stem).key > zero.key

@@ -1356,13 +1356,15 @@ static void test_engine_errors(void) {
     q = p;
     q.keys = &g_zk[zsk];
     q.nkeys = 1;
-    RUN(ZSMALL, &q, "no active key has the SEP flag");
+    CHECK(do_sign(ZSMALL, "example.com.", &q, &sc, &st, err, sizeof(err)) == 0);          /* (the verifier asks for a key-signing key: BIND dnssec-signzone checks after signing) */
+    free(sc.out.p);
+    memset(&sc, 0, sizeof(sc));
     /* split mode with only a KSK: the zone's other RRsets have no signer */
     q = p;
     q.keys = &g_zk[ksk];
     q.nkeys = 1;
     q.mode = ZS_MODE_SPLIT;
-    RUN(ZSMALL, &q, "no active zone-signing key of it can sign the other RRsets");
+    RUN(ZSMALL, &q, "No non-KSK DNSKEY found; supply a ZSK or use '-z'.");
     /* the same (algorithm, tag) twice */
     zs_key_clear(&g_zk[zsk]);
     g_zk[zsk] = g_zk[ksk];
@@ -1373,11 +1375,13 @@ static void test_engine_errors(void) {
     ksk = add_gen(13, 257, true, true);
     zsk = add_gen(13, 256, true, true);
     base_params(&p, ksk, 2);
-    /* an algorithm in the DNSKEY RRset (a published key) that no active key of the algorithm signs for */
+    /* an algorithm in the DNSKEY RRset (a published key) that no active key of the algorithm signs for: BIND 9.20 signs anyway and the check after the signing (the verifier) says so */
     size_t ed = add_gen(15, 257, false, true);
     base_params(&p, ksk, 3);
     (void)ed;
-    RUN(ZSMALL, &p, "algorithm 15 is in the DNSKEY RRset but no active");
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    free(sc.out.p);
+    memset(&sc, 0, sizeof(sc));
     /* an active key without private key */
     zs_key_t nopriv;
     CHECK(zs_key_init(&nopriv, NULL, 0, 0, g_zk[ksk].dnskey, g_zk[ksk].dnskey_len, false, true, err, sizeof(err)));
@@ -1617,7 +1621,7 @@ static void test_key_flags(void) {
     zs_key_t k;
     static const struct { unsigned flags; bool active; const char *msg; } bad[] = {
         { 0, true, "the Zone Key bit (bit 7) is 0" }, { 1, true, "the Zone Key bit (bit 7) is 0" }, { 0x0080, false, "the Zone Key bit (bit 7) is 0" }, { 255, true, "Zone Key bit" },
-        { 385, true, "an active key cannot be revoked" }, { 384, true, "an active key cannot be revoked" }, { 0x0300, true, "reserved" }, { 0x8101, true, "reserved" }, { 0x0102, false, "reserved" },
+        { 0x0300, true, "reserved" }, { 0x8101, true, "reserved" }, { 0x0102, false, "reserved" },
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         memset(err, 0, sizeof(err));
@@ -1625,9 +1629,9 @@ static void test_key_flags(void) {
         if (ok || !has(err, bad[i].msg)) fprintf(stderr, "flags %u: ok=%d err=\"%s\", wanted \"%s\"\n", bad[i].flags, ok, err, bad[i].msg);
         CHECK(!ok && has(err, bad[i].msg));
     }
-    /* what is allowed: 256, 257 for a key that signs; 256, 257, 384, 385 for a key that is only published (RFC 5011 section 2.1) */
-    static const unsigned good_active[] = { 256, 257 }, good_pub[] = { 256, 257, 384, 385 };
-    for (size_t i = 0; i < 2; i++) { CHECK(zs_key_init(&k, pk.pkey, 13, (uint16_t)good_active[i], NULL, 0, true, true, err, sizeof(err))); zs_key_clear(&k); }
+    /* what is allowed: 256, 257, and 384, 385 (RFC 5011 section 2.1: BIND lets an active revoked key sign the DNSKEY RRset) */
+    static const unsigned good_active[] = { 256, 257, 384, 385 }, good_pub[] = { 256, 257, 384, 385 };
+    for (size_t i = 0; i < 4; i++) { CHECK(zs_key_init(&k, pk.pkey, 13, (uint16_t)good_active[i], NULL, 0, true, true, err, sizeof(err))); zs_key_clear(&k); }
     for (size_t i = 0; i < 4; i++) { CHECK(zs_key_init(&k, pk.pkey, 13, (uint16_t)good_pub[i], NULL, 0, false, true, err, sizeof(err))); CHECK(k.flags == good_pub[i]); zs_key_clear(&k); }
     /* a published key given as DNSKEY RDATA: its own flags are checked the same way */
     zs_key_t src;
@@ -1683,14 +1687,13 @@ static void test_key_flags(void) {
     CHECK(count(sc.out.p, " IN RRSIG DNSKEY ") == 2 && count(sc.out.p, " IN DNSKEY 385 3 ") == 1);
     CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
     free(sc.out.p);
-    /* ... and in CSK mode, where the revoked key signs every RRset, it is refused for all but the DNSKEY RRset */
+    /* ... and in CSK mode (-z), where every key signs every RRset, the revoked key still signs the DNSKEY RRset only (BIND 9.20 signset(): a revoked key is skipped for every other type) */
     p.mode = ZS_MODE_CSK;
     memset(&sc, 0, sizeof(sc));
     CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
     char rpat[64];
     snprintf(rpat, sizeof(rpat), " %u example.com. ", g_zk[rv].tag);
-    CHECK(count_lines(sc.out.p, "IN RRSIG DNSKEY ", rpat) == 1 && count_lines(sc.out.p, "IN RRSIG A ", rpat) == 3);
-    expect_fail(sc.out.p, "example.com.", T0, "the key is no zone key (RFC 4034 section 2.1.1), or it is revoked and signs more than the DNSKEY RRset (RFC 5011 section 2.1)");
+    CHECK(count_lines(sc.out.p, "IN RRSIG DNSKEY ", rpat) == 1 && count_lines(sc.out.p, "IN RRSIG A ", rpat) == 0 && count_lines(sc.out.p, "IN RRSIG SOA ", rpat) == 0);
     free(sc.out.p);
     reset_keys();
 
@@ -1861,6 +1864,111 @@ static void test_classification(void) {
     reset_keys();
 }
 
+/* The roles of the keys, as BIND 9.20 dnssec-signzone signset() gives them (measured on 9.20.30 with ECDSAP256SHA256 / ECDSAP384SHA384 keys, one and two algorithms; the
+ * same matrix is compared with BIND in tests/run_signzone_bind_oracle_test.sh).  who(): the number of RRSIGs of one RRset type made by one key. */
+static size_t who(const char *out, const char *type, const zs_key_t *k) {
+    char a[48], b[48];
+    snprintf(a, sizeof(a), "IN RRSIG %s ", type);
+    snprintf(b, sizeof(b), " %u example.com. ", k->tag);
+    return count_lines(out, a, b);
+}
+#define SIGNED_BY(out, type, k) (who(out, type, &g_zk[k]) == 1)
+#define NOT_SIGNED_BY(out, type, k) (who(out, type, &g_zk[k]) == 0)
+
+static void test_roles(void) {
+    printf("[TEST] roles of the keys (BIND 9.20 signset): the default mode, -x, -z, -k, a revoked key, no non-KSK DNSKEY...\n");
+    reset_keys();
+    size_t k1 = add_gen(13, 257, true, true), z1 = add_gen(13, 256, true, true), k2 = add_gen(15, 257, true, true), z2 = add_gen(15, 256, true, true);
+    zs_params_t p;
+    sinkc_t sc;
+    zs_stats_t st;
+    char err[256] = "";
+#define SIGN(P, Z) do { memset(&sc, 0, sizeof(sc)); CHECK(do_sign(Z, "example.com.", &P, &sc, &st, err, sizeof(err)) == 0); } while (0)
+    /* one algorithm, key-signing key and zone-signing key */
+    base_params(&p, k1, 2);                 /* the keys k1, z1 */
+    p.mode = ZS_MODE_DEFAULT;
+    SIGN(p, ZCDS);
+    static const char *const dk3[3] = { "DNSKEY", "CDS", "CDNSKEY" };
+    for (int i = 0; i < 3; i++) CHECK(SIGNED_BY(sc.out.p, dk3[i], k1) && SIGNED_BY(sc.out.p, dk3[i], z1));       /* DNSKEY, CDS, CDNSKEY: both keys */
+    CHECK(NOT_SIGNED_BY(sc.out.p, "SOA", k1) && SIGNED_BY(sc.out.p, "SOA", z1) && NOT_SIGNED_BY(sc.out.p, "NSEC", k1) && who(sc.out.p, "NSEC", &g_zk[z1]) > 0);
+    free(sc.out.p);
+    p.mode = ZS_MODE_SPLIT;                  /* -x: the key-signing key alone signs DNSKEY, CDS, CDNSKEY */
+    SIGN(p, ZCDS);
+    CHECK(SIGNED_BY(sc.out.p, "DNSKEY", k1) && NOT_SIGNED_BY(sc.out.p, "DNSKEY", z1) && SIGNED_BY(sc.out.p, "CDS", k1) && NOT_SIGNED_BY(sc.out.p, "CDS", z1));
+    CHECK(SIGNED_BY(sc.out.p, "SOA", z1) && NOT_SIGNED_BY(sc.out.p, "SOA", k1));
+    free(sc.out.p);
+    p.mode = ZS_MODE_CSK;                    /* -z: every key signs everything */
+    SIGN(p, ZCDS);
+    CHECK(SIGNED_BY(sc.out.p, "SOA", k1) && SIGNED_BY(sc.out.p, "SOA", z1) && SIGNED_BY(sc.out.p, "DNSKEY", k1) && SIGNED_BY(sc.out.p, "DNSKEY", z1));
+    free(sc.out.p);
+    /* a key-signing key alone: -z signs everything with it; the default mode and -x stop (the DNSKEY RRset has no key without the SEP flag) */
+    p.keys = &g_zk[k1];
+    p.nkeys = 1;
+    p.mode = ZS_MODE_CSK;
+    SIGN(p, ZSMALL);
+    CHECK(SIGNED_BY(sc.out.p, "SOA", k1) && SIGNED_BY(sc.out.p, "DNSKEY", k1));
+    free(sc.out.p);
+    for (int m = 0; m < 2; m++) {
+        p.mode = m ? ZS_MODE_SPLIT : ZS_MODE_DEFAULT;
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == -1 && has(err, "No non-KSK DNSKEY found; supply a ZSK or use '-z'."));
+        free(sc.out.p);
+    }
+    p.no_check = true;                        /* -P: a warning, and the zone is signed (only the key-signing key signs the DNSKEY RRset in the default mode: nothing else is signed) */
+    p.mode = ZS_MODE_DEFAULT;
+    SIGN(p, ZSMALL);
+    CHECK(SIGNED_BY(sc.out.p, "DNSKEY", k1) && NOT_SIGNED_BY(sc.out.p, "SOA", k1));
+    free(sc.out.p);
+    p.no_check = false;
+    /* a zone-signing key alone: signs everything, the DNSKEY RRset too (no key-signing key of its algorithm) */
+    p.keys = &g_zk[z1];
+    p.mode = ZS_MODE_DEFAULT;
+    SIGN(p, ZSMALL);
+    CHECK(SIGNED_BY(sc.out.p, "SOA", z1) && SIGNED_BY(sc.out.p, "DNSKEY", z1));
+    free(sc.out.p);
+    /* two algorithms, a key-signing and a zone-signing key each */
+    p.keys = &g_zk[k1];
+    p.nkeys = 4;                              /* k1 z1 k2 z2 */
+    p.mode = ZS_MODE_SPLIT;
+    SIGN(p, ZSMALL);
+    CHECK(SIGNED_BY(sc.out.p, "DNSKEY", k1) && SIGNED_BY(sc.out.p, "DNSKEY", k2) && NOT_SIGNED_BY(sc.out.p, "DNSKEY", z1) && NOT_SIGNED_BY(sc.out.p, "DNSKEY", z2));
+    CHECK(SIGNED_BY(sc.out.p, "SOA", z1) && SIGNED_BY(sc.out.p, "SOA", z2) && NOT_SIGNED_BY(sc.out.p, "SOA", k1) && NOT_SIGNED_BY(sc.out.p, "SOA", k2));
+    free(sc.out.p);
+    /* -x with an algorithm that has no key-signing key (k1 z1 z2): z2 signs the DNSKEY RRset (BIND: a zone-signing key signs it when its algorithm has no key-signing key) */
+    zs_key_t keys3[3] = { g_zk[k1], g_zk[z1], g_zk[z2] };
+    p.keys = keys3;
+    p.nkeys = 3;
+    SIGN(p, ZSMALL);
+    CHECK(SIGNED_BY(sc.out.p, "DNSKEY", k1) && NOT_SIGNED_BY(sc.out.p, "DNSKEY", z1) && SIGNED_BY(sc.out.p, "DNSKEY", z2) && SIGNED_BY(sc.out.p, "SOA", z2));
+    free(sc.out.p);
+    p.mode = ZS_MODE_DEFAULT;                 /* the default mode: the zone-signing keys sign the DNSKEY RRset too */
+    SIGN(p, ZSMALL);
+    CHECK(SIGNED_BY(sc.out.p, "DNSKEY", z1) && SIGNED_BY(sc.out.p, "DNSKEY", z2) && SIGNED_BY(sc.out.p, "DNSKEY", k1));
+    free(sc.out.p);
+    /* -k: a key that is named so is a key-signing key whatever its flags say: it signs the DNSKEY RRset and no more, and then nothing signs the SOA (BIND: "SOA is not signed") */
+    zs_key_t keys2[2] = { g_zk[k1], g_zk[z1] };
+    keys2[1].ksk_forced = true;
+    p.keys = keys2;
+    p.nkeys = 2;
+    p.mode = ZS_MODE_DEFAULT;
+    SIGN(p, ZSMALL);
+    CHECK(SIGNED_BY(sc.out.p, "DNSKEY", z1) && SIGNED_BY(sc.out.p, "DNSKEY", k1) && NOT_SIGNED_BY(sc.out.p, "SOA", z1) && NOT_SIGNED_BY(sc.out.p, "SOA", k1));
+    free(sc.out.p);
+    keys2[1].ksk_forced = false;
+    keys2[0].ksk_forced = false;
+    /* a revoked key (RFC 5011 section 2.1) signs the DNSKEY RRset and nothing else, not CDS or CDNSKEY either */
+    zs_key_t keysr[3] = { g_zk[k1], g_zk[z1], g_zk[k2] };
+    patch_flags(&keysr[2], 385);
+    p.keys = keysr;
+    p.nkeys = 3;
+    SIGN(p, ZCDS);
+    CHECK(who(sc.out.p, "DNSKEY", &keysr[2]) == 1 && who(sc.out.p, "SOA", &keysr[2]) == 0 && who(sc.out.p, "CDS", &keysr[2]) == 0 && who(sc.out.p, "CDNSKEY", &keysr[2]) == 0);
+    CHECK(SIGNED_BY(sc.out.p, "CDS", k1) && SIGNED_BY(sc.out.p, "SOA", z1));
+    free(sc.out.p);
+#undef SIGN
+    reset_keys();
+}
+
 int main(void) {
     OPENSSL_init_crypto(0, NULL);
     {
@@ -1882,6 +1990,7 @@ int main(void) {
     test_jitter();
     test_verifier();
     test_cds_split();
+    test_roles();
     test_key_flags();
     test_review_misc();
     test_classification();

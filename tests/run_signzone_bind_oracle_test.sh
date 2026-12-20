@@ -125,8 +125,8 @@ fi
     "$SZ" key import $r.private $r.key > rsa.content 2> rsa.err || exit 7
     grep -q 'fewer than 2048 bits' rsa.err || exit 8
     mkdir back; "$SZ" key export --flags 257 --dir back $ZONE ksk.content > back.stem || exit 9
-    "$SZ" sign --quiet --key back/$(cat back.stem).private --now $NOW $ZONE "$ZONE_SRC" signed.out 2>sign.err || exit 10
-    "$SZ" sign --quiet --key $r.private --now $NOW $ZONE "$ZONE_SRC" rsa.out 2>rsa.err2 || exit 11
+    "$SZ" sign -z --quiet --key back/$(cat back.stem).private --now $NOW $ZONE "$ZONE_SRC" signed.out 2>sign.err || exit 10
+    "$SZ" sign -z --quiet --key $r.private --now $NOW $ZONE "$ZONE_SRC" rsa.out 2>rsa.err2 || exit 11
     "$SZ" verify --now $NOW $ZONE rsa.out > /dev/null 2>&1 || exit 12
     exit 0
 ); rc=$?
@@ -135,6 +135,57 @@ case $rc in
     3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen cannot make the keys (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen cannot make the keys" ;;
     *) fail "key import / export of BIND key files (step $rc)" ;;
 esac
+
+# ---- the signing roles (BIND 9.20 dnssec-signzone signset(): the default mode, -x, -z, -k; who signs the DNSKEY RRset and who the rest) ----
+# keys of two algorithms, each a key-signing key and a zone-signing key; the same input and keys go to BIND and to us; the matrix of which key tags signed which RRsets
+# (tests/signzone_matrix.pl) and the exit status must be equal, and where both refuse, the message is the same
+(
+    d="$TMP/roles"; mkdir "$d"; cd "$d" || exit 1
+    k1=$(dnssec-keygen -q -a ECDSAP256SHA256 -f KSK -K . $ZONE 2>/dev/null) || exit 3
+    z1=$(dnssec-keygen -q -a ECDSAP256SHA256 -K . $ZONE 2>/dev/null) || exit 3
+    k2=$(dnssec-keygen -q -a ECDSAP384SHA384 -f KSK -K . $ZONE 2>/dev/null) || exit 3
+    z2=$(dnssec-keygen -q -a ECDSAP384SHA384 -K . $ZONE 2>/dev/null) || exit 3
+    nrole=0; frole=0
+    # role NAME "FLAGS" "KEYS" ["KSKKEYS"]: KEYS are given to both; KSKKEYS are given with -k
+    role() {
+        name=$1; flags=$2; keys=$3; kskkeys=${4:-}
+        cp "$ZONE_SRC" in.$name
+        for k in $keys $kskkeys; do sed "s/ IN DNSKEY/ 3600 IN DNSKEY/" $k.key | grep -v '^;' >> in.$name; done
+        bk=""; ok=""
+        for k in $keys; do bk="$bk $k"; ok="$ok --key $k.private"; done
+        bargs="$flags"; oargs="$flags"
+        for k in $kskkeys; do bargs="$bargs -k $k"; oargs="$oargs -k $k.private"; done
+        dnssec-signzone -q -o $ZONE -N keep -O full -f bind.$name -s $INC -e $EXP -j 0 -n 1 $bargs in.$name $bk >bind.$name.log 2>&1; brc=$?
+        "$SZ" sign --quiet $oargs $ok --inception $INC --expiration $EXP --now $NOW --serial keep $ZONE in.$name ours.$name 2>ours.$name.log; orc=$?
+        nrole=$((nrole + 1))
+        if [ $brc -ne $orc ]; then echo "  FAIL: roles $name ($flags $keys $kskkeys): BIND exit $brc, ours $orc"; head -3 bind.$name.log ours.$name.log; frole=$((frole + 1)); return; fi
+        if [ $brc -eq 0 ]; then
+            perl "$HERE/signzone_matrix.pl" bind.$name > bind.$name.m; perl "$HERE/signzone_matrix.pl" ours.$name > ours.$name.m
+            if ! cmp -s bind.$name.m ours.$name.m; then echo "  FAIL: roles $name ($flags): the signing keys differ from BIND"; diff bind.$name.m ours.$name.m | head -8; frole=$((frole + 1)); fi
+        else
+            want=$(grep -h -o "No non-KSK DNSKEY found; supply a ZSK or use '-z'\.\|SOA is not signed\|Missing [a-zA-Z-]* for algorithm" bind.$name.log | head -1)
+            if [ -n "$want" ] && ! grep -q "$want" ours.$name.log; then echo "  FAIL: roles $name ($flags): BIND says \"$want\", ours does not"; head -3 ours.$name.log; frole=$((frole + 1)); fi
+        fi
+    }
+    role r1 "" "$k1 $z1"
+    role r1x "-x" "$k1 $z1"
+    role r1z "-z" "$k1 $z1"
+    role r2 "" "$k1"                      # a key-signing key only: both stop before signing
+    role r2x "-x" "$k1"
+    role r2z "-z" "$k1"                   # ... unless -z
+    role r4 "" "$k1 $z1 $k2 $z2"
+    role r4x "-x" "$k1 $z1 $k2 $z2"
+    role r4z "-z" "$k1 $z1 $k2 $z2"
+    echo "$nrole $frole" > roles.count
+    exit 0
+); rc=$?
+case $rc in
+    0) read nrole frole < "$TMP/roles/roles.count"
+       if [ "$frole" -eq 0 ]; then pass "roles: who signs what equals BIND ($nrole cases: default, -x, -z, one and two algorithms, a lone key)"; else fail "roles: $frole of $nrole cases differ from BIND"; fi ;;
+    3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen cannot make the role keys (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen cannot make the role keys" ;;
+    *) fail "roles (step $rc)" ;;
+esac
+
 [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && [ $NCOMPARED -lt 20 ] && fail "only $NCOMPARED cases were compared with BIND (KARIDNS_REQUIRE_BIND_ORACLE is set)"
 [ $FAILED -eq 0 ] && echo "[+] PASS: signzone BIND oracle ($NCOMPARED cases compared)" || echo "[-] FAIL: signzone BIND oracle"
 exit $FAILED
