@@ -445,6 +445,10 @@ static char *resolve_include_path(const parse_context_t *ctx, const char *path) 
     } else {
         if (snprintf(raw, sizeof(raw), "%s/%s", base, path) >= (int)sizeof(raw)) goto too_long;
     }
+    if (ctx->include_unrestricted) {
+        if (!include_path_normalize(raw, norm, sizeof(norm))) goto too_long;
+        return strdup(norm);
+    }
     if (include_path_normalize(raw, norm, sizeof(norm))) {
         if (ctx->base_dir && include_path_normalize(ctx->base_dir, root1, sizeof(root1)) && include_path_within(norm, root1))
             inside = true;

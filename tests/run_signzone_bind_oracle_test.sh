@@ -526,6 +526,14 @@ esac
     mv kd kd.keep; mv kdl kd
     smart_cmp s11_legacy inl ""
     mv kd kdl; mv kd.keep kd
+    # a key that takes over from a key (dnssec-keygen -S): it does not sign what the key before it signs and the signature is kept
+    mkdir kdp; pz=$(dnssec-keygen -q -a $ALG -K kdp -P now -A now -I +30d -D +40d $ZONE 2>/dev/null) || exit 3; pk=$(dnssec-keygen -q -a $ALG -f KSK -K kdp -P now -A now $ZONE 2>/dev/null) || exit 3
+    mv kd kd.keep2; mv kdp kd
+    smart_cmp s12_pre in0 "" && cp s12_pre.b inp || cp /dev/null inp
+    ps=$(dnssec-keygen -q -a $ALG -K kd -S $pz -i 10d $ZONE 2>/dev/null) || exit 3
+    dnssec-settime -K kd -A -1h -P -1h $ps >/dev/null 2>&1
+    [ -s inp ] && smart_cmp s12_pred inp ""
+    mv kd kdp; mv kd.keep2 kd
     # bad -G
     for g in "cds:gost" "cds:foo" "cds" "cdns" "cdnskey,,cds:sha-256"; do
         dnssec-signzone -S -G "$g" -K kd -o $ZONE -f bg.b in0 >/dev/null 2>&1; brc=$?
@@ -548,6 +556,148 @@ case $rc in
        if [ "$fc" -eq 0 ]; then pass "smart: -S, -G, -T: the key repository, publish / delete / revoke / inactive, the DNSKEY TTL, CDS and CDNSKEY equal BIND ($nc checks)"; else fail "smart: $fc of $nc checks differ from BIND"; fi ;;
     3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen cannot make the keys (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen cannot make the keys" ;;
     *) fail "smart (step $rc)" ;;
+esac
+
+# ---- the zone text (BIND 9.20 dnssec-signzone -O text, -O full, -D, -f -): the bytes, but for the two lines that say when and by what the file was written ----
+# Ed25519 keys: the signatures are the same octets in both zones.  Zones: tests/signzone/signzone_rich.zone and signzone_types.zone (record types BIND lays out over
+# several lines, names with escapes and case, addresses that are not written as they are read, an RFC 3597 record).
+(
+    d="$TMP/fmt"; mkdir "$d"; cd "$d" || exit 1
+    nc=0; fc=0
+    cmpfail() { echo "  FAIL: format $1"; shift; for f in "$@"; do echo "--- $f"; head -12 "$f"; done; fc=$((fc + 1)); }
+    mkdir kd
+    dnssec-keygen -q -a ED25519 -f KSK -K kd -P now -A now $ZONE >/dev/null 2>&1 || exit 3
+    dnssec-keygen -q -a ED25519 -K kd -P now -A now $ZONE >/dev/null 2>&1 || exit 3
+    cat > blocks.pl <<'PL'
+# the records of a zone file in blocks (a block starts at a line that starts with a non-blank), the blocks in sorted order
+local $/; $_ = <STDIN>; my @b = split(/(?=^[^[:space:]])/m, $_); print sort @b;
+PL
+    fmt_cmp() {   # NAME INPUT SORTED options...
+        name=$1; in=$2; sorted=$3; shift 3
+        try=0
+        while [ $try -lt 5 ]; do
+            t0=$(date +%s)
+            dnssec-signzone -S -K kd "$@" -o $ZONE -f $name.b -n 1 -j 0 -s $INC -e $EXP $in >/dev/null 2>&1; brc=$?
+            t1=$(date +%s)
+            [ "$t0" = "$t1" ] && break
+            try=$((try + 1))
+        done
+        "$SZ" sign -S -K kd "$@" -o $ZONE -f $name.o -n 1 -j 0 -s $INC -e $EXP --now $t0 $in >/dev/null 2>$name.err; orc=$?
+        nc=$((nc + 1))
+        if [ $brc -ne 0 ] || [ $orc -ne 0 ]; then cmpfail "$name: BIND exit $brc, ours $orc" $name.err; return 1; fi
+        head -1 $name.o | grep -q -E '^; File written on [A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}$' || { cmpfail "$name: the first line is not the time" $name.o; return 1; }
+        head -2 $name.o | tail -1 | grep -q '^; karidns-signzone version ' || { cmpfail "$name: the second line is not the version" $name.o; return 1; }
+        tail -n +3 $name.b > $name.b.t; tail -n +3 $name.o > $name.o.t
+        if [ "$sorted" = sorted ]; then
+            perl blocks.pl < $name.b.t > $name.b.s; perl blocks.pl < $name.o.t > $name.o.s; mv $name.b.s $name.b.t; mv $name.o.s $name.o.t
+        fi
+        cmp -s $name.b.t $name.o.t || { cmpfail "$name: the bytes differ from BIND" $name.b.t $name.o.t; diff $name.b.t $name.o.t | head -10; return 1; }
+    }
+    for zf in "$ZONE_SRC" "$HERE/signzone/signzone_types.zone"; do
+        zn=$(basename "$zf" .zone)
+        fmt_cmp ${zn}_text "$zf" plain
+        fmt_cmp ${zn}_n3 "$zf" plain -3 AABB -H 2 -A
+        fmt_cmp ${zn}_n3b "$zf" plain -3 -
+        fmt_cmp ${zn}_full "$zf" plain -O full
+        fmt_cmp ${zn}_n3full "$zf" plain -O full -3 AABB
+        fmt_cmp ${zn}_D "$zf" sorted -D
+        fmt_cmp ${zn}_Dn3 "$zf" sorted -D -3 AABB
+    done
+    # $INCLUDE: relative to the working directory, absolute, with "..", with an origin, nested (BIND reads each file where the line is)
+    mkdir -p fi/sub other
+    printf 'inc1 IN A 192.0.2.101\n' > fi/sub/one.zone
+    printf 'abs1 IN A 192.0.2.102\n' > other/abs.zone
+    printf 'dots1 IN A 192.0.2.103\n' > fi/dots.zone
+    printf 'rel IN A 192.0.2.104\n' > fi/sub/origin.zone
+    printf '$INCLUDE fi/sub/one.zone\ndeep IN A 192.0.2.105\n' > fi/nested.zone
+    { cat "$ZONE_SRC"; printf '$INCLUDE fi/sub/one.zone\n$INCLUDE %s/other/abs.zone\n$INCLUDE fi/sub/../dots.zone\n$INCLUDE fi/sub/origin.zone child.example.com.\n$INCLUDE fi/nested.zone\nafter IN A 192.0.2.106\n' "$PWD"; } > withinc.zone
+    fmt_cmp withinc_text withinc.zone plain
+    fmt_cmp withinc_n3 withinc.zone plain -3 AABB
+    # standard output: the full style, the zone only on standard output
+    t0=$(date +%s)
+    dnssec-signzone -S -K kd -o $ZONE -f - -n 1 -j 0 -s $INC -e $EXP "$HERE/signzone/signzone_types.zone" 2>/dev/null | tail -n +3 > so.b
+    "$SZ" sign -S -K kd -o $ZONE -f - -n 1 -j 0 -s $INC -e $EXP --now $t0 "$HERE/signzone/signzone_types.zone" 2>/dev/null | tail -n +3 > so.o
+    nc=$((nc + 1)); cmp -s so.b so.o || cmpfail "-f -: the bytes differ from BIND" so.b so.o
+    echo "$nc $fc" > fmt.count
+    exit 0
+); rc=$?
+case $rc in
+    0) read nc fc < "$TMP/fmt/fmt.count"
+       if [ "$fc" -eq 0 ]; then pass "format: the bytes of -O text, -O full, -D and -f - equal BIND ($nc zones and options)"; else fail "format: $fc of $nc zones differ from BIND"; fi ;;
+    3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen cannot make the keys (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen cannot make the keys" ;;
+    *) fail "format (step $rc)" ;;
+esac
+
+# ---- keygen (BIND 9.20 dnssec-keygen): the files, their modes, the timing metadata, the refusals ----
+(
+    d="$TMP/keygen"; mkdir "$d"; cd "$d" || exit 1
+    nc=0; fc=0
+    cmpfail() { echo "  FAIL: keygen $1"; shift; for f in "$@"; do echo "--- $f"; head -12 "$f"; done; fc=$((fc + 1)); }
+    # the files with what is random in them (the key) taken out: the comments with the times, the numbers, the names of the fields
+    norm() { sed -E -e 's/keyid [0-9]+/keyid N/' -e 's/^(PrivateKey|Modulus|PublicExponent|PrivateExponent|Prime1|Prime2|Exponent1|Exponent2|Coefficient|Bits):.*/\1: X/' -e 's/( IN DNSKEY [0-9]+ 3 [0-9]+ ).*/\1X/' "$1"; }
+    kg() {   # NAME args...: both tools in the same second; the stems differ, the files must not (but for the key)
+        name=$1; shift
+        mkdir $name.b $name.o
+        try=0
+        while [ $try -lt 5 ]; do
+            t0=$(date +%s)
+            dnssec-keygen -q -K $name.b "$@" example.test > $name.b.out 2> $name.b.err; brc=$?
+            t1=$(date +%s)
+            [ "$t0" = "$t1" ] && break
+            try=$((try + 1))
+        done
+        "$SZ" keygen -q -K $name.o --now $t0 "$@" example.test > $name.o.out 2> $name.o.err; orc=$?
+        nc=$((nc + 1))
+        if [ $brc -ne $orc ]; then cmpfail "$name: BIND exit $brc, ours $orc" $name.b.err $name.o.err; return 1; fi
+        [ $brc -eq 0 ] || return 0
+        bs=$(cat $name.b.out); os=$(cat $name.o.out)
+        for sfx in key private; do
+            [ -f $name.b/$bs.$sfx ] && [ -f $name.o/$os.$sfx ] || { cmpfail "$name: no .$sfx file"; return 1; }
+            norm $name.b/$bs.$sfx | sed "s/$bs/STEM/" > $name.b.$sfx; norm $name.o/$os.$sfx | sed "s/$os/STEM/" > $name.o.$sfx
+            cmp -s $name.b.$sfx $name.o.$sfx || { cmpfail "$name: the .$sfx files differ" $name.b.$sfx $name.o.$sfx; return 1; }
+        done
+        [ "$(ls -l $name.b/$bs.key | cut -c1-10)" = "$(ls -l $name.o/$os.key | cut -c1-10)" ] && [ "$(ls -l $name.b/$bs.private | cut -c1-10)" = "$(ls -l $name.o/$os.private | cut -c1-10)" ] || { cmpfail "$name: the file modes differ"; return 1; }
+        # the key of the .key file has the tag the stem says, and the .private file is that key
+        [ "$(echo $os | sed 's/.*+0*//')" = "$(sed -n 's/^; This is a .* keyid \([0-9]*\),.*/\1/p' $name.o/$os.key)" ] || cmpfail "$name: the key id in the .key file is not the one of the stem"
+    }
+    kg g1 -a ED25519
+    kg g2 -a ED25519 -f KSK -L 300 -P +1d -A +2d -R now -I +30d -D +40d -P sync +5d -D sync +6d
+    kg g3 -a ECDSAP256SHA256 -C
+    kg g4 -a ED25519 -G
+    kg g5 -a ED25519 -A +1d -i 2h
+    kg g6 -a ED25519 -f KSK -f REVOKE
+    kg g7 -a ED25519 -P none -A -1h
+    kg g8 -a ECDSAP384SHA384 -f ZSK -A none
+    kg g9 -a ED448 -P 20300101 -A 20300102120000
+    kg g10 -a RSASHA256 -b 2048
+    kg g11 -a ED25519 -3
+    kg g12 -a ED25519 -P dnskey +1d
+    # what both refuse
+    for bad in "-a ED25519 -P now -P +1d" "-a ED25519 -C -P now" "-a ED25519 -G -A now" "-a ED25519 -f X" "-a ED25519 -b -1" "-a ED25519 -M 5:3" "-a NOSUCH" "" "-a ED25519 -i 1d -P now -A +1h" "-a ED25519 -P sync now -P sync +1d" "-a ED25519 -K /nonexistent"; do
+        dnssec-keygen -q -K . $bad example.test >/dev/null 2>&1; brc=$?
+        "$SZ" keygen -q -K . $bad example.test >/dev/null 2>&1; orc=$?
+        nc=$((nc + 1)); [ "$brc" = "$orc" ] && [ "$brc" = 1 ] || cmpfail "bad call '$bad': BIND exit $brc, ours $orc"
+    done
+    rm -f K*
+    # a successor key: the key before names it, it names the key before
+    mkdir sk
+    p0=$(dnssec-keygen -q -a ED25519 -K sk -I +60d -D +70d example.test) || exit 3
+    s0=$("$SZ" keygen -q -K sk -S $p0 -i 20d example.test); rc0=$?
+    nc=$((nc + 1))
+    if [ $rc0 -ne 0 ]; then cmpfail "-S: ours exit $rc0"
+    else
+        grep -q "^Successor: $(echo $s0 | sed 's/.*+0*//')\$" sk/$p0.private && grep -q "^Predecessor: $(echo $p0 | sed 's/.*+0*//')\$" sk/$s0.private && pass_s=1 || cmpfail "-S: the Predecessor and Successor lines"
+        # BIND reads the files of ours and the other way round
+        dnssec-settime -K sk -P -1h -A -1h $s0 >/dev/null 2>&1 || cmpfail "-S: BIND cannot read the successor"
+    fi
+    echo "$nc $fc" > keygen.count
+    exit 0
+); rc=$?
+case $rc in
+    0) read nc fc < "$TMP/keygen/keygen.count"
+       if [ "$fc" -eq 0 ]; then pass "keygen: the files, modes, timing metadata and refusals equal BIND ($nc checks)"; else fail "keygen: $fc of $nc checks differ from BIND"; fi ;;
+    3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen cannot make the keys (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen cannot make the keys" ;;
+    *) fail "keygen (step $rc)" ;;
 esac
 
 [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && [ $NCOMPARED -lt 20 ] && fail "only $NCOMPARED cases were compared with BIND (KARIDNS_REQUIRE_BIND_ORACLE is set)"

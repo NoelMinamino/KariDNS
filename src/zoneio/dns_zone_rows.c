@@ -133,16 +133,29 @@ static void zrows_info_from_ctx(zrows_info_t *info, const parse_context_t *ctx) 
     snprintf(info->first_tinydns_out_of_zone, sizeof(info->first_tinydns_out_of_zone), "%s", ctx->first_out_of_zone ? ctx->first_out_of_zone : "");
 }
 
+static bool zrows_load_impl(const char *text, size_t len, const char *path, const char *shown_name, zrows_include_cb_t include_cb, const char *apex_override,
+                            zone_arena_t *arena, char *apex_out, size_t apex_cap, size_t max_records, zrows_info_t *info, char *err, size_t errlen);
+
 bool zrows_load_zone_text(const char *text, size_t len, const char *path, const char *apex_override, zone_arena_t *arena, char *apex_out,
                           size_t apex_cap, zrows_info_t *info, char *err, size_t errlen) {
     return zrows_load_zone_text_max(text, len, path, apex_override, arena, apex_out, apex_cap, 0, info, err, errlen);
 }
 
+bool zrows_load_zone_text_inc(const char *text, size_t len, const char *shown, zrows_include_cb_t include_cb, const char *apex_override, zone_arena_t *arena, char *apex_out,
+                              size_t apex_cap, char *err, size_t errlen) {
+    return zrows_load_impl(text, len, NULL, shown, include_cb, apex_override, arena, apex_out, apex_cap, 0, NULL, err, errlen);
+}
+
 bool zrows_load_zone_text_max(const char *text, size_t len, const char *path, const char *apex_override, zone_arena_t *arena, char *apex_out,
                               size_t apex_cap, size_t max_records, zrows_info_t *info, char *err, size_t errlen) {
+    return zrows_load_impl(text, len, path, NULL, NULL, apex_override, arena, apex_out, apex_cap, max_records, info, err, errlen);
+}
+
+static bool zrows_load_impl(const char *text, size_t len, const char *path, const char *shown_name, zrows_include_cb_t include_cb, const char *apex_override,
+                            zone_arena_t *arena, char *apex_out, size_t apex_cap, size_t max_records, zrows_info_t *info, char *err, size_t errlen) {
     zone_arena_init(arena);
     if (info) memset(info, 0, sizeof(*info));
-    const char *shown = path ? path : "standard input";
+    const char *shown = shown_name ? shown_name : path ? path : "standard input";
     if (!zrows_arena_text(arena, text, len, shown, err, errlen)) return false;
     /* a file: $INCLUDE is read relative to its directory.  Standard input has none: no loader callback, so the parser refuses $INCLUDE. */
     char dirbuf[PATH_MAX];
@@ -191,7 +204,8 @@ bool zrows_load_zone_text_max(const char *text, size_t len, const char *path, co
     ctx.visited_inos = visited_inos;
     ctx.visited_count = 1;
     ctx.visited_cap = 16;
-    ctx.load_file_cb = path ? zrows_include_cb : NULL;
+    ctx.load_file_cb = include_cb ? include_cb : path ? zrows_include_cb : NULL;
+    ctx.include_unrestricted = include_cb != NULL;
     ctx.shared_ttl_io = &root_ttl;
     ctx.shared_ecs_tag_io = &root_ecs;
     ctx.shared_loc_tag_io = &root_loc;

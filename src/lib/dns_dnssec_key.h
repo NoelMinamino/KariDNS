@@ -116,6 +116,8 @@ typedef struct {
     int major, minor;                  /* "Private-key-format: v1.3" (0, 0: no such line); 1.2 and older keys have no metadata: every key is taken to be active */
     bool has_created, has_publish, has_activate, has_revoke, has_inactive, has_delete, has_syncpublish, has_syncdelete;
     uint32_t created, publish, activate, revoke, inactive, del, syncpublish, syncdelete;
+    bool has_pred, has_succ;           /* "Predecessor: 12345", "Successor: 12345": the key id of the key this one takes over from / that takes over from it (dnssec-keygen -S) */
+    uint32_t pred, succ;
 } dns_dnssec_keymeta_t;
 
 typedef struct {

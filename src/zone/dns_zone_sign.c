@@ -353,6 +353,8 @@ static bool sign_new(zs_worker_t *w, zs_job_t *j, const zs_key_t *k, size_t *rca
 /* BIND 9.20 dnssec-signzone signset(): each RRSIG of the input is kept or dropped by the key that made it (a key of the signing set: kept while it is good and not due, made again
  * otherwise; a key of the zone that does not sign: kept while it is good and not due, without a private key (offline) kept whatever it is; a key that is not known: kept while it is
  * not expired unless -R), then every signing key whose role covers the RRset and that has no signature left signs it. */
+static bool key_is_ksk(const zs_key_t *k);
+
 static void do_job(zs_worker_t *w, zs_job_t *j) {
     zs_ctx_t *c = w->c;
     if (!(j->flags & JF_SIGN)) return;
@@ -420,6 +422,16 @@ static void do_job(zs_worker_t *w, zs_job_t *j) {
         const zs_key_t *k = &c->keys[kl[ki]];
         const zs_kn_t *kn = kn_find(c, k->alg, k->tag);
         if (kn && signed_by[kn - c->kn]) continue;
+        if (!dkset && k->meta.has_pred) {                  /* BIND signset(): a key that takes over from a key that signs this RRset does not sign it yet (dnssec-keygen -S) */
+            bool have_pre_sig = false;
+            for (size_t qi = 0; qi < c->nkeys; qi++) {
+                const zs_key_t *q = &c->keys[qi];
+                if (q->alg != k->alg || q->tag != k->meta.pred || !(c->p->mode == ZS_MODE_CSK || !key_is_ksk(q)) || !q->meta.has_succ || q->meta.succ != k->tag) continue;
+                const zs_kn_t *qn = kn_find(c, q->alg, q->tag);
+                if (qn && signed_by[qn - c->kn]) have_pre_sig = true;
+            }
+            if (have_pre_sig) continue;
+        }
         sign_new(w, j, k, &rcap);
     }
     free(signed_by);
@@ -1407,12 +1419,15 @@ static bool add_data_jobs(zs_ctx_t *c, size_t ni) {
     return true;
 }
 
-/* the jobs of one name from `from` on, in type order (a name has few RRsets: insertion sort) */
+/* BIND lib/dns/masterdump.c dump_order(): the SOA RRset first, the NS RRset next, the others by type (the RRSIG RRs follow the RRset they sign) */
+static int dump_key(uint16_t type) { return type == 6 ? 0 : type == 2 ? 1 : (int)type + 2; }
+
+/* the jobs of one name from `from` on, in the order of the output (a name has few RRsets: insertion sort) */
 static void sort_jobs_by_type(zs_ctx_t *c, size_t from) {
     for (size_t i = from + 1; i < c->njobs; i++) {
         zs_job_t v = c->jobs[i];
         size_t j = i;
-        while (j > from && c->jobs[j - 1].type > v.type) { c->jobs[j] = c->jobs[j - 1]; j--; }
+        while (j > from && dump_key(c->jobs[j - 1].type) > dump_key(v.type)) { c->jobs[j] = c->jobs[j - 1]; j--; }
         c->jobs[j] = v;
     }
 }

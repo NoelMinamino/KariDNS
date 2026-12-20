@@ -823,6 +823,19 @@ static void test_keymeta_merge(void) {
     dns_dnssec_keymeta_merge(&c, &d);
     CHECK(c.has_revoke && c.has_inactive && c.has_delete && c.has_syncdelete && c.has_publish);
     CHECK(test_time("20260203000000", &want) && c.del == want && test_time("20260201000000", &want) && c.revoke == want);
+    /* dnssec-keygen -S: "Predecessor: 42124" / "Successor: 53069" (the first one wins; a number that is no key id is no number) */
+    dns_dnssec_keymeta_t pm, pn, bad;
+    const char *tp = "Private-key-format: v1.3\nAlgorithm: 15 (ED25519)\nSuccessor: 53069\nSuccessor: 7\nCreated: 20260101000000\n";
+    dns_dnssec_keymeta_parse(tp, strlen(tp), &pm);
+    CHECK(pm.has_succ && pm.succ == 53069 && !pm.has_pred && pm.has_created);
+    const char *tq = "Private-key-format: v1.3\nPredecessor: 42124\n";
+    dns_dnssec_keymeta_parse(tq, strlen(tq), &pn);
+    CHECK(pn.has_pred && pn.pred == 42124 && !pn.has_succ);
+    const char *tb = "Private-key-format: v1.3\nPredecessor: x\nSuccessor: 70000\nPredecessor:\n";
+    dns_dnssec_keymeta_parse(tb, strlen(tb), &bad);
+    CHECK(!bad.has_pred && !bad.has_succ);
+    dns_dnssec_keymeta_merge(&pm, &pn);                                                                    /* the one file has what the other lacks */
+    CHECK(pm.has_pred && pm.pred == 42124 && pm.has_succ && pm.succ == 53069);
 }
 
 int main(void) {

@@ -164,7 +164,7 @@ FUZZ_IPC_FRAME_SRCS = tests/fuzz/fuzz_ipc_frame.c
 FUZZ_ZONE_CHANGES_TARGET = tests/fuzz/fuzz_zone_changes
 FUZZ_ZONE_CHANGES_SRCS = tests/fuzz/fuzz_zone_changes.c src/zoneio/dns_zone_changes.c src/zoneio/dns_zone_render.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c src/db/dns_pdns_reader.c src/db/dns_presigned.c src/db/dns_db_stream.c $(PDNS_XFR_DEPS)
 # karidns-signzone: the engine, the verifier and what they read and write (the sources of the tool without tools/karidns_signzone.c)
-SIGNZONE_LIB_SRCS = src/zone/dns_zone_sign.c src/zone/dns_zone_dnssec.c src/zone/dns_zone_dnssec_verify.c src/zone/dns_zone_canon.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c src/db/dns_presigned.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_wire.c src/lib/dns_dnssec_key.c src/lib/dns_dnssec_alg.c src/lib/dns_utils.c src/lib/dns_cidr.c
+SIGNZONE_LIB_SRCS = src/zone/dns_zone_sign.c src/zone/dns_zone_masterfmt.c src/zone/dns_zone_dnssec.c src/zone/dns_zone_dnssec_verify.c src/zone/dns_zone_canon.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c src/db/dns_presigned.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_wire.c src/lib/dns_dnssec_key.c src/lib/dns_dnssec_alg.c src/lib/dns_utils.c src/lib/dns_cidr.c
 FUZZ_DNSSEC_KEY_TARGET = tests/fuzz/fuzz_dnssec_key_text
 FUZZ_DNSSEC_KEY_SRCS = tests/fuzz/fuzz_dnssec_key_text.c src/lib/dns_dnssec_key.c src/lib/dns_dnssec_alg.c
 FUZZ_SIGNZONE_TARGET = tests/fuzz/fuzz_signzone

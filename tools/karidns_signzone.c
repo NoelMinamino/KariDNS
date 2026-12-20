@@ -51,6 +51,7 @@
 #include "dns_wire.h"
 #include "dns_zone_dnssec.h"
 #include "dns_zone_dnssec_verify.h"
+#include "dns_zone_masterfmt.h"
 #include "dns_zone_rows.h"
 #include "dns_zone_sign.h"
 #include "dns_zone_text.h"
@@ -100,12 +101,14 @@ static void warnf(const char *fmt, ...) {
 static void usage(FILE *f) {
     fputs(
 "usage: karidns-signzone <command> [options] ...\n"
-"  keygen [-a ALG] [-b BITS] [--ksk | --zsk] [--avoid ALG+TAG,...|@FILE] [--dir DIR] [--json] <zone>\n"
-"      a new key; the key text on standard output (or K<zone>.+aaa+ttttt.key/.private in DIR).  ALG: a number or an IANA name\n"
-"      (RSASHA256, RSASHA512, ECDSAP256SHA256 (default), ECDSAP384SHA384, ED25519, ED448, MLDSA44)\n"
+"  keygen -a ALG [options] <zone>                 a new key as dnssec-keygen makes it: K<zone>+aaa+ttttt.key and .private in the directory (-K, default .), the stem on standard output\n"
+"      options of BIND 9.20: -a ALG (required: RSASHA256 RSASHA512 ECDSAP256SHA256 ECDSAP384SHA384 ED25519 ED448, MLDSA44 or the numbers) -b BITS -f KSK|ZSK|REVOKE -K DIR -L TTL -M MIN:MAX -C -q\n"
+"      times: -P DATE|sync DATE -A DATE -R DATE -I DATE -D DATE|sync DATE -i INTERVAL -G -S KEY (DATE: YYYYMMDD[HHMMSS], +offset, now, none); karidns: --stdout (the key text on standard output,\n"
+"      no files), --json, --avoid ALG+TAG,...|@FILE, --now T\n"
 "  key import [--json] <K*.private> [<K*.key>]    BIND key file(s) to the key text (timing lines are dropped and listed on standard error)\n"
 "  key export --flags 256|257 [--dir DIR] <zone> <key-text-file|->    the key text to K<zone>.+aaa+ttttt.key and .private\n"
-"  dsfromkey [-2] [-4] [-A] <zone> [<file>|-]     DS records (SHA-256 type 2, default; SHA-384 type 4) of the key-signing (SEP) DNSKEY lines of <zone> in a file; -A: every non-revoked zone key\n"
+"  dsfromkey [-2|-a ALG] [-A] [-C] [-T ttl] [-w] <keyfile>      DS records (SHA-256 by default; -a SHA-384; SHA-1 is refused) of a key file, of the DNSKEY RRs of a zone file (-f file [zone]: the keys with\n"
+"                                                 the SEP flag, -A all), or of keyset-<name> (-s [-K dir] name); -C: CDS records\n"
 "  sign [options] zonefile [key...]               sign a zone as dnssec-signzone does (options of BIND 9.20: -o -f -K -d -s -e -X -i -j -N -3 -H -A -u -x -z -k -P -a -R -Q -g -C -M -T -t -q -n ...;\n"
 "                                                 `sign --help` lists them; keys: Kname+alg+tag; karidns extensions: --keys-fd N, --json, --now T, --deterministic, --zonemd, --no-reuse)\n"
 "  verify [options] zonefile                      check a signed zone as dnssec-verify does (-o -x -z -q; karidns: --now T, --json)\n"
@@ -547,8 +550,47 @@ static int write_file_new(const char *path, const char *data, size_t len, mode_t
     return 0;
 }
 
-/* K<zone>.+aaa+ttttt.key and .private in dir; the stem is returned in stem */
-static void write_bind_files(const char *dir, const char *zone, const dns_dnssec_key_t *k, unsigned flags, const char *text, size_t tlen, char *stem, size_t stemcap) {
+static bool repo_name_ok(const char *name, const char *zone, size_t zl);
+
+/* The key files as BIND 9.20 dnssec-keygen writes them (lib/dns/dst_api.c dst_key_tofile()): K<zone>+aaa+ttttt.private (0600: the key text, in format 1.3 with the numbers Predecessor / Successor and
+ * the timing lines Created, Publish, Activate, Revoke, Inactive, Delete, SyncPublish, SyncDelete, or format 1.2 without them, -C) and .key (0644: the comments that say what the key is and the times,
+ * then the DNSKEY RR with its base64 in words of 56 characters, and the TTL when -L gave one) */
+typedef struct {
+    bool has[8];
+    uint32_t t[8];
+} ktimes_t;
+enum { KT_CREATED, KT_PUBLISH, KT_ACTIVATE, KT_REVOKE, KT_INACTIVE, KT_DELETE, KT_SYNCPUBLISH, KT_SYNCDELETE };
+static const char *const kt_names[8] = { "Created", "Publish", "Activate", "Revoke", "Inactive", "Delete", "SyncPublish", "SyncDelete" };
+
+/* the text of a .private file that has no timing lines yet, in the form of BIND: format 1.3 unless the key says 1.2 is what it is (oldstyle) */
+static void key_private_text(char *out, size_t cap, const char *base, size_t bl, bool oldstyle, const ktimes_t *tm, int pred, int succ) {
+    size_t o = 0;
+    const char *v12 = "Private-key-format: v1.2\n";
+    if (!oldstyle && bl >= strlen(v12) && memcmp(base, v12, strlen(v12)) == 0) {
+        o += (size_t)snprintf(out + o, cap - o, "Private-key-format: v1.3\n");
+        base += strlen(v12);
+        bl -= strlen(v12);
+    }
+    if (o + bl + 1 > cap) die("the key text is too long");
+    memcpy(out + o, base, bl);
+    o += bl;
+    if (o && out[o - 1] != '\n') out[o++] = '\n';
+    if (!oldstyle) {
+        if (pred >= 0) o += (size_t)snprintf(out + o, cap - o, "Predecessor: %d\n", pred);
+        if (succ >= 0) o += (size_t)snprintf(out + o, cap - o, "Successor: %d\n", succ);
+        for (int i = 0; i < 8; i++)
+            if (tm->has[i]) {
+                char tb[16];
+                zd_time_text(tm->t[i], tb);
+                o += (size_t)snprintf(out + o, cap - o, "%s: %s\n", kt_names[i], tb);
+            }
+    }
+    out[o] = '\0';
+}
+
+/* K<zone>+aaa+ttttt.key and .private in dir; the stem is returned in stem */
+static void write_bind_files(const char *dir, const char *zone, const dns_dnssec_key_t *k, unsigned flags, const char *text, size_t tlen, char *stem, size_t stemcap, bool have_ttl, uint32_t ttl,
+                             const ktimes_t *tm, bool oldstyle, int pred, int succ) {
     uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX];
     size_t rl = dns_dnssec_dnskey_rdata(k->pkey, k->algorithm, (uint16_t)flags, rd, sizeof(rd));
     if (rl == 0) die("the public key cannot be made");
@@ -556,60 +598,353 @@ static void write_bind_files(const char *dir, const char *zone, const dns_dnssec
     get_key_name(stem, stemcap, zone, k->algorithm, tag);
     char path[2048], pub[4 * DNSSEC_DNSKEY_RDATA_MAX / 3 + 8];
     zd_b64_encode(rd + 4, rl - 4, pub);
-    char keytext[8192];
-    int kl = snprintf(keytext, sizeof(keytext), "; This is a %s, keyid %u, for %s\n%s IN DNSKEY %u 3 %u %s\n", (flags & 1) ? "key-signing key" : "zone-signing key", tag, zone, zone,
-                      flags, k->algorithm, pub);
+    char keytext[16384];
+    size_t o = (size_t)snprintf(keytext, sizeof(keytext), "; This is a %s%s-signing key, keyid %u, for %s\n", (flags & 0x80) ? "revoked " : "", (flags & 1) ? "key" : "zone", tag, zone);
+    if (!oldstyle)
+        for (int i = 0; i < 8; i++)
+            if (tm->has[i]) {
+                char tb[16], ct[64] = "";
+                time_t tt = (time_t)tm->t[i];
+                struct tm tmv;
+                zd_time_text(tm->t[i], tb);
+                if (localtime_r(&tt, &tmv)) strftime(ct, sizeof(ct), "%a %b %e %H:%M:%S %Y", &tmv);
+                o += (size_t)snprintf(keytext + o, sizeof(keytext) - o, "; %s: %s (%s)\n", kt_names[i], tb, ct);
+            }
+    if (have_ttl) o += (size_t)snprintf(keytext + o, sizeof(keytext) - o, "%s %u IN DNSKEY %u 3 %u ", zone, ttl, flags, k->algorithm);
+    else o += (size_t)snprintf(keytext + o, sizeof(keytext) - o, "%s IN DNSKEY %u 3 %u ", zone, flags, k->algorithm);
+    size_t pl = strlen(pub);
+    for (size_t i = 0; i < pl; i += 56) {
+        size_t n = pl - i < 56 ? pl - i : 56;
+        if (i) keytext[o++] = ' ';
+        if (o + n + 8 > sizeof(keytext)) die("the key is too long");
+        memcpy(keytext + o, pub + i, n);
+        o += n;
+    }
+    keytext[o++] = '\n';
+    char *ptext = malloc(tlen + 1024);
+    if (!ptext) die("out of memory");
+    key_private_text(ptext, tlen + 1024, text, tlen, oldstyle, tm, pred, succ);
     snprintf(path, sizeof(path), "%s/%s.private", dir, stem);
-    if (write_file_new(path, text, tlen, 0600) < 0) die("%s: %s", path, strerror(errno));
+    if (write_file_new(path, ptext, strlen(ptext), 0600) < 0) die("%s: %s", path, strerror(errno));
+    OPENSSL_cleanse(ptext, tlen + 1024);
+    free(ptext);
     snprintf(path, sizeof(path), "%s/%s.key", dir, stem);
-    if (write_file_new(path, keytext, (size_t)kl, 0644) < 0) die("%s: %s", path, strerror(errno));
+    if (write_file_new(path, keytext, o, 0644) < 0) die("%s: %s", path, strerror(errno));
+}
+
+/* dnssec-keygen key_collision(): the key exists, or its tag could collide with the tag of an existing key of the zone that is revoked (RFC 5011 changes the tag), or the tag is outside -M */
+static bool key_collision(const char *dir, const char *zone, unsigned alg, unsigned id, unsigned rid, unsigned tag_min, unsigned tag_max) {
+    if (tag_min != tag_max && (id < tag_min || id > tag_max || rid < tag_min || rid > tag_max)) {
+        fprintf(stderr, "Key ID %u outside of [%u..%u]\n", id < tag_min || id > tag_max ? id : rid, tag_min, tag_max);
+        return true;
+    }
+    DIR *d = dir ? opendir(dir) : NULL;                                 /* (no directory: the key is not written, only the range counts) */
+    if (!d) return false;
+    bool conflict = false;
+    size_t zl = strlen(zone);
+    const struct dirent *de;
+    while (!conflict && (de = readdir(d)) != NULL) {
+        if (!repo_name_ok(de->d_name, zone, zl)) continue;
+        unsigned a = (unsigned)strtoul(de->d_name + zl + 2, NULL, 10), oldid = (unsigned)strtoul(de->d_name + zl + 6, NULL, 10);
+        if (a != alg) continue;
+        char kp[1024], pp[1024];
+        snprintf(pp, sizeof(pp), "%s/%s", dir, de->d_name);
+        snprintf(kp, sizeof(kp), "%s/%.*s.key", dir, (int)(strlen(de->d_name) - 8), de->d_name);
+        size_t pl = 0, kl = 0;
+        char *pt = read_path_all(pp, SZ_KEYS_MAX, &pl), *kt = read_path_all(kp, SZ_KEYS_MAX, &kl);
+        dns_dnssec_keymeta_t m;
+        uint8_t krd[DNSSEC_DNSKEY_RDATA_MAX];
+        size_t krl = 0;
+        if (pt && kt && (dns_dnssec_keymeta_parse(pt, pl, &m), !(m.major == 1 && m.minor <= 2)) && dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, NULL, 0)) {
+            krd[1] ^= 0x80;
+            unsigned roldid = dns_dnssec_key_tag(krd, krl);
+            if (oldid == rid || roldid == id || id == oldid) conflict = true;
+        }
+        if (pt) { OPENSSL_cleanse(pt, pl); free(pt); }
+        free(kt);
+    }
+    closedir(d);
+    return conflict;
+}
+
+/* BIND isoptarg(): "-P sync DATE", "-D sync DATE": the option argument that names what the date is for, the date is the next argument */
+static const char *kg_dated(const char *optarg_, const char *what, int argc, char **argv, bool *is_what) {
+    *is_what = strcasecmp(optarg_, what) == 0;
+    if (!*is_what) return optarg_;
+    if (optind >= argc) usage_error("-%s needs a date", what);
+    return argv[optind++];
 }
 
 static int cmd_keygen(int argc, char **argv) {
-    static const struct option lo[] = { {"avoid", 1, 0, 'A'}, {"ksk", 0, 0, 'K'}, {"zsk", 0, 0, 'Z'}, {"dir", 1, 0, 'd'}, {"json", 0, 0, 'j'}, {"bits", 1, 0, 'b'}, {"help", 0, 0, 'h'}, {0, 0, 0, 0} };
-    int alg = DNSSEC_ALG_DEFAULT, bits = 0, c;
-    unsigned flags = 256;
-    const char *avoid = NULL, *dir = NULL;
-    bool json = false;
+    enum { O_STDOUT = 1000, O_AVOID, O_KSK, O_ZSK, O_DIR, O_JSON, O_BITS, O_NOW };
+    static const struct option lo[] = { { "avoid", 1, 0, O_AVOID }, { "ksk", 0, 0, O_KSK }, { "zsk", 0, 0, O_ZSK }, { "dir", 1, 0, O_DIR }, { "json", 0, 0, O_JSON }, { "bits", 1, 0, O_BITS },
+                                        { "stdout", 0, 0, O_STDOUT }, { "now", 1, 0, O_NOW }, { "help", 0, 0, 'h' }, { 0, 0, 0, 0 } };
+    const char *algname = NULL, *avoid = NULL, *dir = NULL, *pred_name = NULL;
+    long bits = -1;
+    bool wantksk = false, wantzsk = false, wantrev = false, oldstyle = false, genonly = false, json = false, to_stdout = false, quiet = false, setttl = false, use_nsec3 = false;
+    bool set[8] = { false }, unset[8] = { false };
+    uint32_t tval[8] = { 0 };
+    bool setsyncadd = false, setsyncdel = false;
+    uint32_t syncadd = 0, syncdel = 0, ttl = 0;
+    long prepub = -1;
+    unsigned tag_min = 0, tag_max = 0;
+    int64_t now = (int64_t)time(NULL);
+    int c;
     optind = 1;
-    while ((c = getopt_long(argc, argv, "a:b:h", lo, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "+3A:a:b:Cc:D:d:E:Ff:GhI:i:K:k:L:l:M:m:n:P:p:qR:r:S:s:T:t:v:V", lo, NULL)) != -1) {
+        bool sync;
+        const char *arg;
         switch (c) {
-        case 'a': alg = parse_alg(optarg); if (alg < 0) usage_error("unknown algorithm \"%s\"", optarg); break;
-        case 'b': bits = (int)opt_uint("-b", optarg, 65536); break;
-        case 'A': avoid = optarg; break;
-        case 'K': flags = 257; break;
-        case 'Z': flags = 256; break;
-        case 'd': dir = optarg; break;
-        case 'j': json = true; break;
+        case '3': use_nsec3 = true; break;
+        case 'a': algname = optarg; break;
+        case 'b': { char *e; bits = strtol(optarg, &e, 10); if (*e || bits < 0) die("-b requires a non-negative number"); break; }
+        case O_BITS: bits = (long)opt_uint("--bits", optarg, 65536); break;
+        case 'C': oldstyle = true; break;
+        case 'c': if (strcasecmp(optarg, "IN") != 0) die("class %s is not supported: only class IN has keys here", optarg); break;
+        case 'd': { char *e; long v = strtol(optarg, &e, 10); if (*e || v < 0) die("-d requires a non-negative number"); break; }
+        case 'E': die("-E: OpenSSL engines (HSM) are not supported: the keys are files (docs/karidns-signzone.md)");
+        case 'F': die("-F: FIPS mode is not supported by karidns-signzone (use an OpenSSL that runs in FIPS mode)");
+        case 'f':
+            if (toupper((unsigned char)optarg[0]) == 'K') wantksk = true;
+            else if (toupper((unsigned char)optarg[0]) == 'Z') wantzsk = true;
+            else if (toupper((unsigned char)optarg[0]) == 'R') wantrev = true;
+            else die("unknown flag '%s'", optarg);
+            break;
+        case O_KSK: wantksk = true; break;
+        case O_ZSK: wantzsk = true; break;
+        case 'K':
+        case O_DIR: {
+            dir = optarg;
+            struct stat sb;
+            if (stat(dir, &sb) != 0 || !S_ISDIR(sb.st_mode)) die("cannot open directory %s: %s", dir, stat(dir, &sb) != 0 ? strerror(errno) : "not a directory");
+            break;
+        }
+        case 'k': die("-k: dnssec-policy is not supported (docs/karidns-signzone.md): keys are made by the caller's own timing, with -P -A -R -I -D");
+        case 'l': die("-l: the dnssec-policy configuration file is not supported (docs/karidns-signzone.md)");
+        case 'L': ttl = strtottl(optarg); setttl = true; break;
+        case 'M': {
+            char *e;
+            unsigned long ul = strtoul(optarg, &e, 10);
+            tag_min = (unsigned)ul;
+            if (*e != ':' || ul > 0xffff) die("-M range invalid");
+            ul = strtoul(e + 1, &e, 10);
+            tag_max = (unsigned)ul;
+            if (*e != '\0' || ul > 0xffff || tag_max <= tag_min) die("-M range invalid");
+            break;
+        }
+        case 'm': break;
+        case 'n': if (strcasecmp(optarg, "zone") != 0) die("-n %s: only zone keys (DNSKEY) are made; KEY records for SIG(0) are not supported", optarg); break;
+        case 'p': { char *e; long v = strtol(optarg, &e, 10); if (*e || v < 0 || v > 255) die("-p must be followed by a number [0..255]"); if (v != 3) die("invalid DNSKEY protocol: %ld", v); break; }
+        case 'q': quiet = true; break;
+        case 'r': die("The -r option has been deprecated.\nSystem random data is always used.\n");
+        case 's': die("-s: the signatory field of a KEY record is not supported (SIG(0) keys are not made)");
+        case 'T': if (strcasecmp(optarg, "DNSKEY") != 0) die(strcasecmp(optarg, "KEY") == 0 ? "-T KEY: KEY records for SIG(0) are not supported" : "unknown type '%s'", optarg); break;
+        case 't': die("-t: the KEY type is not supported (SIG(0) keys are not made)");
+        case 'v': { char *e; (void)strtol(optarg, &e, 0); if (*e) die("-v must be followed by a number"); break; }
+        case 'V': printf("%s %s\n", g_prog, KARIDNS_VERSION); return 0;
+        case 'G': genonly = true; break;
+        case 'P':
+            arg = kg_dated(optarg, "sync", argc, argv, &sync);
+            if (sync) {
+                if (setsyncadd) die("-P sync specified more than once");
+                syncadd = strtotime(arg, now, now, &setsyncadd);
+                break;
+            }
+            if (strcasecmp(optarg, "dnskey") == 0) arg = kg_dated(optarg, "dnskey", argc, argv, &sync);
+            if (set[KT_PUBLISH] || unset[KT_PUBLISH]) die("-P specified more than once");
+            tval[KT_PUBLISH] = strtotime(arg, now, now, &set[KT_PUBLISH]);
+            unset[KT_PUBLISH] = !set[KT_PUBLISH];
+            break;
+        case 'A':
+            if (set[KT_ACTIVATE] || unset[KT_ACTIVATE]) die("-A specified more than once");
+            tval[KT_ACTIVATE] = strtotime(optarg, now, now, &set[KT_ACTIVATE]);
+            unset[KT_ACTIVATE] = !set[KT_ACTIVATE];
+            break;
+        case 'R':
+            if (set[KT_REVOKE] || unset[KT_REVOKE]) die("-R specified more than once");
+            tval[KT_REVOKE] = strtotime(optarg, now, now, &set[KT_REVOKE]);
+            unset[KT_REVOKE] = !set[KT_REVOKE];
+            break;
+        case 'I':
+            if (set[KT_INACTIVE] || unset[KT_INACTIVE]) die("-I specified more than once");
+            tval[KT_INACTIVE] = strtotime(optarg, now, now, &set[KT_INACTIVE]);
+            unset[KT_INACTIVE] = !set[KT_INACTIVE];
+            break;
+        case 'D':
+            arg = kg_dated(optarg, "sync", argc, argv, &sync);
+            if (sync) {
+                if (setsyncdel) die("-D sync specified more than once");
+                syncdel = strtotime(arg, now, now, &setsyncdel);
+                break;
+            }
+            if (strcasecmp(optarg, "dnskey") == 0) arg = kg_dated(optarg, "dnskey", argc, argv, &sync);
+            if (set[KT_DELETE] || unset[KT_DELETE]) die("-D specified more than once");
+            tval[KT_DELETE] = strtotime(arg, now, now, &set[KT_DELETE]);
+            unset[KT_DELETE] = !set[KT_DELETE];
+            break;
+        case 'S': pred_name = optarg; break;
+        case 'i': prepub = (long)strtottl(optarg); break;
+        case O_AVOID: avoid = optarg; break;
+        case O_JSON: json = true; break;
+        case O_STDOUT: to_stdout = true; break;
+        case O_NOW: { bool s2; now = (int64_t)parse_now(optarg, &s2); break; }
         case 'h': usage(stdout); return 0;
-        default: usage_error("bad option");
+        case '?':
+        default:
+            if (optopt) fprintf(stderr, "%s: invalid argument -%c\n", g_prog, optopt);
+            usage(stderr);
+            exit(1);
         }
     }
-    if (argc - optind != 1) usage_error("keygen needs one argument: the zone");
+    if (argc == 1) { usage(stderr); exit(1); }
+    if (!pred_name) {
+        if (argc - optind < 1) die("the key name was not specified");
+        if (argc - optind > 1) die("extraneous arguments");
+    }
+    bool files = !to_stdout && !(json && !dir);          /* --stdout and --json alone: the key text on standard output (the form the signer reads), no files */
+    if (!dir) dir = ".";
+    ktimes_t tm;
+    memset(&tm, 0, sizeof(tm));
+    int pred = -1, succ = -1;
+    int alg = 0;
+    char *zone = NULL;
+    unsigned flags = 256;
+    dns_dnssec_key_t prevk;
     char *avoid_text = NULL;
+    char prevpath_priv[2048] = "";
+    char *prevtext = NULL;
+    size_t prevlen = 0;
+    dns_dnssec_keymeta_t pm;
+    memset(&pm, 0, sizeof(pm));
+    memset(&prevk, 0, sizeof(prevk));
+    if (!pred_name) {
+        if (!algname) die("no algorithm specified");
+        alg = parse_alg(algname);
+        if (alg < 0) die("unknown algorithm %s", algname);
+        if (prepub == -1) prepub = 0;
+        zone = zone_abs(argv[optind]);
+        if (!oldstyle && prepub > 0) {
+            if (set[KT_PUBLISH] && set[KT_ACTIVATE] && (int64_t)tval[KT_ACTIVATE] - prepub < (int64_t)tval[KT_PUBLISH])
+                die("Activation and publication dates are closer together than the\n\tprepublication interval.");
+            if (!set[KT_PUBLISH] && !set[KT_ACTIVATE]) {
+                set[KT_PUBLISH] = set[KT_ACTIVATE] = true;
+                tval[KT_PUBLISH] = (uint32_t)now;
+                tval[KT_ACTIVATE] = (uint32_t)(now + prepub);
+            } else if (set[KT_PUBLISH] && !set[KT_ACTIVATE]) {
+                set[KT_ACTIVATE] = true;
+                tval[KT_ACTIVATE] = tval[KT_PUBLISH] + (uint32_t)prepub;
+            } else if (set[KT_ACTIVATE] && !set[KT_PUBLISH]) {
+                set[KT_PUBLISH] = true;
+                tval[KT_PUBLISH] = tval[KT_ACTIVATE] - (uint32_t)prepub;
+            }
+            if ((int64_t)tval[KT_ACTIVATE] - prepub < now) die("Time until activation is shorter than the\n\tprepublication interval.");
+        }
+    } else {                                              /* -S: a successor of an existing key */
+        if (prepub == -1) prepub = 30 * 86400;
+        if (algname) die("-S and -a cannot be used together");
+        if (bits >= 0) die("-S and -b cannot be used together");
+        if (set[KT_PUBLISH] || unset[KT_PUBLISH]) die("-S and -P cannot be used together");
+        if (set[KT_ACTIVATE] || unset[KT_ACTIVATE]) die("-S and -A cannot be used together");
+        if (use_nsec3) die("-S and -3 cannot be used together");
+        if (oldstyle) die("-S and -C cannot be used together");
+        if (genonly) die("-S and -G cannot be used together");
+        char *kp = key_file_path(dir, pred_name, ".key"), *pp = key_file_path(dir, pred_name, ".private");
+        size_t kl = 0;
+        char *kt = read_path_all(kp, SZ_KEYS_MAX, &kl);
+        if (!kt) die("Invalid keyfile %s: %s", pred_name, errno == ENOENT ? "file not found" : strerror(errno));
+        uint8_t krd[DNSSEC_DNSKEY_RDATA_MAX];
+        size_t krl = 0;
+        char owner[512] = "";
+        if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, owner, sizeof(owner))) die("Invalid keyfile %s: unexpected end of input", pred_name);
+        dns_dnssec_keymeta_parse(kt, kl, &pm);
+        free(kt);
+        prevtext = read_path_all(pp, SZ_KEYS_MAX, &prevlen);
+        if (!prevtext) die("%s is not a private key", pred_name);
+        char err0[SZ_ERR];
+        if (dns_dnssec_key_parse(prevtext, prevlen, NULL, &prevk, err0, sizeof(err0)) != 0) die("Invalid keyfile %s: %s", pred_name, err0);
+        dns_dnssec_keymeta_t pm2;
+        dns_dnssec_keymeta_parse(prevtext, prevlen, &pm2);
+        dns_dnssec_keymeta_merge(&pm2, &pm);
+        pm = pm2;
+        snprintf(prevpath_priv, sizeof(prevpath_priv), "%s", pp);
+        zone = zone_abs(owner);
+        alg = prevk.algorithm;
+        flags = (unsigned)((krd[0] << 8) | krd[1]);
+        free(kp);
+        free(pp);
+        if (!(pm.major == 1 && pm.minor >= 3)) die("Key %s has incompatible format version %d.%d\n\tIt is not possible to generate a successor key.", pred_name, pm.major, pm.minor);
+        if (!pm.has_activate) die("Key %s has no activation date.\n\tYou must use dnssec-settime -A to set one before generating a successor.", pred_name);
+        if (!pm.has_inactive) die("Key %s has no inactivation date.\n\tYou must use dnssec-settime -I to set one before generating a successor.", pred_name);
+        tval[KT_ACTIVATE] = pm.inactive;
+        tval[KT_PUBLISH] = pm.inactive - (uint32_t)prepub;
+        if ((int64_t)tval[KT_PUBLISH] < now)
+            die("Key %s becomes inactive\n\tsooner than the prepublication period for the new key ends.\n\tEither change the inactivation date with dnssec-settime -I,\n\tor use the -i option to set a shorter prepublication interval.", pred_name);
+        if (!pm.has_delete) warnf("Key %s has no removal date;\n\t it will remain in the zone indefinitely after rollover.\n\t You can use dnssec-settime -D to change this.", pred_name);
+        set[KT_PUBLISH] = set[KT_ACTIVATE] = true;
+    }
+    const dns_dnssec_alg_t *a = dns_dnssec_alg_find((unsigned)alg);
+    if (!a || a->sign == DNSSEC_SIGN_REFUSE) die("algorithm %d cannot be used for new keys (8, 10, 13, 14, 15, 16 and 18 can)", alg);
+    if (a->sign == DNSSEC_SIGN_WARN) warnf("algorithm %d (%s) is NOT RECOMMENDED for DNSSEC signing (IANA registry, RFC 9904)", alg, a->mnemonic);
+    if (!pred_name) {
+        flags = 256;
+        if (wantksk) flags |= 1;
+        if (wantrev) flags |= 0x80;
+    }
     if (avoid && avoid[0] == '@') {                        /* --avoid @FILE: the list is in a file (a zone has many keys of one algorithm and the command line is short) */
         size_t al = 0;
         avoid_text = read_path_all(avoid + 1, SZ_KEYS_MAX, &al);
         if (!avoid_text) die("%s: %s", avoid + 1, strerror(errno));
         avoid = avoid_text;
     }
-    char *zone = zone_abs(argv[optind]);
-    const dns_dnssec_alg_t *a = dns_dnssec_alg_find((unsigned)alg);
-    if (!a || a->sign == DNSSEC_SIGN_REFUSE) die("algorithm %d cannot be used for new keys (8, 10, 13, 14, 15, 16 and 18 can)", alg);
-    if (a->sign == DNSSEC_SIGN_WARN) warnf("algorithm %d (%s) is NOT RECOMMENDED for DNSSEC signing (IANA registry, RFC 9904)", alg, a->mnemonic);
+    (void)wantzsk;
+    (void)quiet;
+    (void)setsyncadd;
     process_init();
+    /* the times (dnssec-keygen keygen(): none with -C) */
+    if (!oldstyle) {
+        tm.has[KT_CREATED] = true;
+        tm.t[KT_CREATED] = (uint32_t)now;
+        if (genonly && (set[KT_PUBLISH] || set[KT_ACTIVATE])) die("cannot use -G together with -P or -A options");
+        if (set[KT_PUBLISH]) { tm.has[KT_PUBLISH] = true; tm.t[KT_PUBLISH] = tval[KT_PUBLISH]; }
+        else if (set[KT_ACTIVATE] && !unset[KT_PUBLISH]) { tm.has[KT_PUBLISH] = true; tm.t[KT_PUBLISH] = tval[KT_ACTIVATE] - (uint32_t)prepub; }
+        else if (!genonly && !unset[KT_PUBLISH]) { tm.has[KT_PUBLISH] = true; tm.t[KT_PUBLISH] = (uint32_t)now; }
+        if (set[KT_ACTIVATE]) { tm.has[KT_ACTIVATE] = true; tm.t[KT_ACTIVATE] = tval[KT_ACTIVATE]; }
+        else if (!genonly && !unset[KT_ACTIVATE]) { tm.has[KT_ACTIVATE] = true; tm.t[KT_ACTIVATE] = (uint32_t)now; }
+        if (set[KT_REVOKE]) {
+            if (!wantksk) warnf("Key is not flagged as a KSK, but -R was used. Revoking a ZSK is legal, but undefined.");
+            tm.has[KT_REVOKE] = true;
+            tm.t[KT_REVOKE] = tval[KT_REVOKE];
+        }
+        if (set[KT_INACTIVE]) { tm.has[KT_INACTIVE] = true; tm.t[KT_INACTIVE] = tval[KT_INACTIVE]; }
+        if (set[KT_DELETE]) {
+            if (set[KT_INACTIVE] && tval[KT_DELETE] < tval[KT_INACTIVE]) warnf("Key is scheduled to be deleted before it is scheduled to be made inactive.");
+            tm.has[KT_DELETE] = true;
+            tm.t[KT_DELETE] = tval[KT_DELETE];
+        }
+        if (setsyncadd) { tm.has[KT_SYNCPUBLISH] = true; tm.t[KT_SYNCPUBLISH] = syncadd; }
+        if (setsyncdel) { tm.has[KT_SYNCDELETE] = true; tm.t[KT_SYNCDELETE] = syncdel; }
+    } else {
+        for (int i = 0; i < 8; i++)
+            if (set[i] || unset[i]) die("cannot use -C together with -P, -A, -R, -I, -D, or -G options");
+        if (genonly || setsyncadd || setsyncdel) die("cannot use -C together with -P, -A, -R, -I, -D, or -G options");
+    }
     char err[SZ_ERR];
     dns_dnssec_key_t k;
     uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX];
     size_t rl = 0;
     unsigned tag = 0;
     for (int tries = 0;; tries++) {
-        if (tries >= 64) die("no key with a key tag outside the --avoid list after 64 tries");
-        if (dns_dnssec_key_generate((uint8_t)alg, (unsigned)bits, &k, err, sizeof(err)) != 0) die("%s", err);
+        if (tries >= (tag_min != tag_max ? 1000000 : 64)) die("no key with a key tag that does not collide with another key, is not on the --avoid list and is inside -M after %d tries", tag_min != tag_max ? 1000000 : 64);
+        int kbits = pred_name ? ((alg == 8 || alg == 10) ? EVP_PKEY_bits(prevk.pkey) : 0) : bits < 0 ? 0 : (int)bits;
+        if (dns_dnssec_key_generate((uint8_t)alg, (unsigned)kbits, &k, err, sizeof(err)) != 0) die("%s", err);
         rl = dns_dnssec_dnskey_rdata(k.pkey, k.algorithm, (uint16_t)flags, rd, sizeof(rd));
         if (rl == 0) die("the public key cannot be made");
         tag = dns_dnssec_key_tag(rd, rl);
-        if (!avoided(avoid, k.algorithm, tag)) break;
+        uint8_t rv[DNSSEC_DNSKEY_RDATA_MAX];
+        memcpy(rv, rd, rl);
+        rv[1] ^= 0x80;
+        unsigned rid = dns_dnssec_key_tag(rv, rl);
+        if (!avoided(avoid, k.algorithm, tag) && !(key_collision(files ? dir : NULL, zone, k.algorithm, tag, rid, tag_min, tag_max))) break;
         dns_dnssec_key_free(&k);
     }
     char *text = malloc(DNSSEC_KEY_TEXT_MAX);
@@ -618,9 +953,31 @@ static int cmd_keygen(int argc, char **argv) {
     if (dns_dnssec_key_write(&k, text, DNSSEC_KEY_TEXT_MAX, &tl, err, sizeof(err)) != 0) die("%s", err);
     char pub[4 * DNSSEC_DNSKEY_RDATA_MAX / 3 + 8];
     zd_b64_encode(rd, rl, pub);
-    if (dir) {
+    if (files) {
         char stem[256];
-        write_bind_files(dir, zone, &k, flags, text, tl, stem, sizeof(stem));
+        if (pred_name) {                                  /* the key before names this one, and this one names the key before */
+            uint8_t prd[DNSSEC_DNSKEY_RDATA_MAX];
+            size_t prl = dns_dnssec_dnskey_rdata(prevk.pkey, prevk.algorithm, (uint16_t)flags, prd, sizeof(prd));
+            pred = (int)dns_dnssec_key_tag(prd, prl);
+            succ = -1;
+            char *np = malloc(prevlen + 64);
+            if (!np) die("out of memory");
+            const char *created = strstr(prevtext, "\nCreated:");
+            size_t head = created ? (size_t)(created - prevtext) + 1 : prevlen;
+            char *pl = strstr(prevtext, "\nSuccessor:");
+            if (pl && (!created || pl < created)) die("Key %s has a successor already", pred_name);
+            size_t o = (size_t)snprintf(np, prevlen + 64, "%.*sSuccessor: %u\n%s", (int)head, prevtext, tag, prevtext + head);
+            OPENSSL_cleanse(prevtext, prevlen);
+            free(prevtext);
+            prevtext = np;
+            prevlen = o;
+        }
+        write_bind_files(dir, zone, &k, flags, text, tl, stem, sizeof(stem), setttl, ttl, &tm, oldstyle, pred, succ);
+        if (pred_name) {
+            int fd = open(prevpath_priv, O_WRONLY | O_TRUNC);
+            if (fd < 0 || write(fd, prevtext, prevlen) != (ssize_t)prevlen) die("failed to update predecessor %s: %s", pred_name, strerror(errno));
+            close(fd);
+        }
         if (json) {
             printf("{\"stem\":");
             jstr(stdout, stem);
@@ -636,6 +993,8 @@ static int cmd_keygen(int argc, char **argv) {
         fwrite(text, 1, tl, stdout);
         fprintf(stderr, "key tag %u, algorithm %u, flags %u\n", tag, k.algorithm, flags);
     }
+    if (prevtext) { OPENSSL_cleanse(prevtext, prevlen); free(prevtext); }
+    if (pred_name) dns_dnssec_key_free(&prevk);
     free(avoid_text);
     OPENSSL_cleanse(text, DNSSEC_KEY_TEXT_MAX);
     free(text);
@@ -765,7 +1124,8 @@ static int cmd_key_export(int argc, char **argv) {
     size_t ol = 0;
     if (dns_dnssec_key_write(&k, out, sizeof(out), &ol, err, sizeof(err)) != 0) die("%s", err);
     char stem[256];
-    write_bind_files(dir, zone, &k, flags, out, ol, stem, sizeof(stem));
+    static const ktimes_t no_times;
+    write_bind_files(dir, zone, &k, flags, out, ol, stem, sizeof(stem), false, 0, &no_times, true, -1, -1);
     if (json) {
         printf("{\"stem\":");
         jstr(stdout, stem);
@@ -794,62 +1154,138 @@ static bool name_is(const char *own, const char *zone) {
     return ol == zl && strncasecmp(own, zone, ol) == 0;
 }
 
+static int ds_digest_from_text(const char *t);
+
+/* dnssec-dsfromkey (BIND 9.20): the DS (or CDS) RRs of a key file (the key file named, a ZSK too), of the DNSKEY RRs of a zone file (-f: the SEP keys, -A: all), or of keyset-<name> (-s).  Never for a
+ * revoked key.  SHA-1 is refused (RFC 8624 section 3.3, RFC 9904). */
+static void ds_emit(const char *zone, const uint8_t *owner, size_t ol, const uint8_t *rd, size_t rl, unsigned digests, bool showall, bool cds, bool emitttl, uint32_t ttl, bool wide, int *printed) {
+    unsigned kfl = (unsigned)((rd[0] << 8) | rd[1]);
+    if (kfl & ZD_KEYFLAG_REVOKE) return;
+    if (!(kfl & ZD_KEYFLAG_SEP) && !showall) return;
+    unsigned tag = dns_dnssec_key_tag(rd, rl);
+    for (int dt = 1; dt <= 4; dt++) {
+        if (!(digests & (1u << dt))) continue;
+        uint8_t dg[DNSSEC_DS_DIGEST_MAX];
+        size_t dl = 0;
+        if (dns_dnssec_ds_digest(owner, ol, rd, rl, dt, dg, sizeof(dg), &dl) != 0) die("can't build record");
+        printf("%s ", zone);
+        if (emitttl) printf("%u ", ttl);
+        printf("IN %s %u %u %d ", cds ? "CDS" : "DS", tag, rd[3], dt);
+        if (wide) {
+            for (size_t i = 0; i < dl; i++) {
+                if (i && i % 28 == 0) putchar(' ');
+                printf("%02X", dg[i]);
+            }
+        } else {
+            print_hex_upper(stdout, dg, dl);
+        }
+        putchar('\n');
+        (*printed)++;
+    }
+}
+
+static int ds_digest_arg(const char *s) {
+    int v = ds_digest_from_text(s);
+    if (v == 1) die("DS digest type 1 (SHA-1) is refused: MUST NOT be used for a new DS (RFC 8624 section 3.3, RFC 9904)");
+    if (v != 2 && v != 4) die("unknown algorithm %s", s);
+    return v;
+}
+
 static int cmd_dsfromkey(int argc, char **argv) {
-    bool d2 = false, d4 = false, all = false;
+    unsigned digests = 0;
+    bool cds = false, emitttl = false, showall = false, usekeyset = false, wide = false;
+    uint32_t ttl = 0;
+    const char *file = NULL, *dir = NULL;
     int c;
+    if (argc == 1) { usage(stderr); exit(1); }
     optind = 1;
-    while ((c = getopt(argc, argv, "12A4h")) != -1) {
+    while ((c = getopt(argc, argv, "+12Aa:Cc:d:Ff:K:l:sT:v:whV")) != -1) {
         switch (c) {
-        case '1': die("DS digest type 1 (SHA-1) is refused: MUST NOT be used for a new DS (RFC 9904 table 3)");
-        case '2': d2 = true; break;
-        case 'A': all = true; break;
-        case '4': d4 = true; break;
+        case '1': die("DS digest type 1 (SHA-1) is refused: MUST NOT be used for a new DS (RFC 8624 section 3.3, RFC 9904)");
+        case '2': digests |= 1u << 2; break;
+        case 'A': showall = true; break;
+        case 'a': digests |= 1u << ds_digest_arg(optarg); break;
+        case 'C': cds = true; break;
+        case 'c': if (strcasecmp(optarg, "IN") != 0) die("class %s is not supported", optarg); break;
+        case 'd': fprintf(stderr, "%s: the -d option is deprecated; use -K\n", g_prog);
+            /* fall through */
+        case 'K': dir = optarg; if (!*dir) die("directory must be non-empty string"); break;
+        case 'f': file = optarg; break;
+        case 'l': die("-l option (DLV lookaside) is obsolete");
+        case 's': usekeyset = true; break;
+        case 'T': emitttl = true; ttl = strtottl(optarg); break;
+        case 'v': { char *e; (void)strtol(optarg, &e, 0); if (*e) die("-v must be followed by a number"); break; }
+        case 'w': wide = true; break;
         case 'h': usage(stdout); return 0;
-        default: usage_error("bad option");
+        case 'V': printf("%s %s\n", g_prog, KARIDNS_VERSION); return 0;
+        case 'F':
+        case '?':
+        default:
+            if (optopt) fprintf(stderr, "%s: invalid argument -%c\n", g_prog, optopt);
+            usage(stderr);
+            exit(1);
         }
     }
-    if (!d2 && !d4) d2 = true;
-    if (argc - optind < 1 || argc - optind > 2) usage_error("dsfromkey needs the zone and, optionally, a file with DNSKEY records");
-    char *zone = zone_abs(argv[optind]);
-    uint8_t owner[256];
-    long ol = write_uncompressed_name(owner, 0, sizeof(owner), zone);
-    if (ol < 0) die("the zone name is not a domain name");
-    size_t tl = 0;
-    char *text = read_path_all(argc - optind == 2 ? argv[optind + 1] : "-", SZ_KEYS_MAX, &tl);
-    if (!text) die("%s", strerror(errno));
-    const char *p = text, *end = text + tl;
-    char own[512] = "";
-    int found = 0, matched = 0;
-    while (p < end) {
+    if (usekeyset && file) die("cannot use both -s and -f");
+    if (!file) showall = true;                                       /* when not using -f, -A is implicit */
+    if (!digests) digests = 1u << 2;
+    const char *arg1 = optind < argc ? argv[optind] : NULL;
+    if (!arg1 && !file) die("the key file name was not specified");
+    if (arg1 && optind + 1 < argc) die("extraneous arguments");
+    int printed = 0;
+    if (usekeyset || file) {
+        const char *namestr = arg1 ? arg1 : file;
+        char *zone = zone_abs(namestr);
+        uint8_t owner[256];
+        long ol = write_uncompressed_name(owner, 0, sizeof(owner), zone);
+        if (ol < 0) die("could not initialize name %s", namestr);
+        char path[2048];
+        const char *src = file;
+        if (usekeyset) {
+            char fn[512];
+            snprintf(fn, sizeof(fn), "keyset-%s", zone);
+            for (char *p = fn + 7; *p; p++) *p = (char)tolower((unsigned char)*p);
+            if (dir) snprintf(path, sizeof(path), "%s%s%s", dir, dir[strlen(dir) - 1] == '/' ? "" : "/", fn);
+            else snprintf(path, sizeof(path), "%s", fn);
+            src = path;
+        }
+        size_t tl = 0;
+        char *text = read_path_all(src, SZ_KEYS_MAX, &tl);
+        if (!text) die("can't load %s: %s", src, errno == ENOENT ? "file not found" : strerror(errno));
+        const char *p = text, *end = text + tl;
+        char own[512] = "";
+        int matched = 0;
+        while (p < end) {
+            uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX + 8];
+            size_t rl = 0;
+            const char *next = end;
+            if (!dnskey_from_text(p, (size_t)(end - p), rd, sizeof(rd), &rl, &next, own, sizeof(own))) break;
+            p = next;
+            if (own[0] && !name_is(own, zone)) continue;            /* only the DNSKEY RRs of the name */
+            matched++;
+            ds_emit(zone, owner, (size_t)ol, rd, rl, digests, showall, cds, emitttl, ttl, wide, &printed);
+        }
+        if (!matched) die("no DNSKEY RR for %s in %s", zone, strcmp(src, "-") == 0 ? "input" : src);
+        free(text);
+        free(zone);
+    } else {
+        char *kp = key_file_path(NULL, arg1, ".key");
+        size_t kl = 0;
+        char *kt = read_path_all(kp, SZ_KEYS_MAX, &kl);
+        if (!kt) die("can't load %s: %s", arg1, errno == ENOENT ? "file not found" : strerror(errno));
         uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX + 8];
         size_t rl = 0;
-        const char *next = end;
-        if (!dnskey_from_text(p, (size_t)(end - p), rd, sizeof(rd), &rl, &next, own, sizeof(own))) break;
-        p = next;
-        /* as BIND 9.20 dnssec-dsfromkey -f (measured): only the DNSKEY RRs of the zone name; no DS for a key with the Zone Key bit clear or the REVOKE bit
-         * set (RFC 4034 section 2.1.1, RFC 5011 section 2.1: such a key is no trust anchor); a key without the SEP flag only with -A */
-        if (own[0] && !name_is(own, zone)) continue;
-        matched++;
-        unsigned kfl = (unsigned)((rd[0] << 8) | rd[1]);
-        if (!(kfl & ZD_KEYFLAG_ZONE) || (kfl & ZD_KEYFLAG_REVOKE)) continue;
-        if (!(kfl & ZD_KEYFLAG_SEP) && !all) continue;
-        found++;
-        unsigned tag = dns_dnssec_key_tag(rd, rl);
-        for (int t = 0; t < 2; t++) {
-            int dt = t == 0 ? 2 : 4;
-            if ((dt == 2 && !d2) || (dt == 4 && !d4)) continue;
-            uint8_t dg[DNSSEC_DS_DIGEST_MAX];
-            size_t dl = 0;
-            if (dns_dnssec_ds_digest(owner, (size_t)ol, rd, rl, dt, dg, sizeof(dg), &dl) != 0) die("the DS digest cannot be computed");
-            printf("%s IN DS %u %u %d ", zone, tag, rd[3], dt);
-            print_hex_upper(stdout, dg, dl);
-            putchar('\n');
-        }
+        char own[512] = "";
+        if (!dnskey_from_text(kt, kl, rd, sizeof(rd), &rl, NULL, own, sizeof(own))) die("can't load %s: unexpected end of input", arg1);
+        char *zone = zone_abs(own[0] ? own : ".");
+        uint8_t owner[256];
+        long ol = write_uncompressed_name(owner, 0, sizeof(owner), zone);
+        if (ol < 0) die("can't print name");
+        ds_emit(zone, owner, (size_t)ol, rd, rl, digests, true, cds, emitttl, ttl, wide, &printed);
+        free(kt);
+        free(kp);
+        free(zone);
     }
-    if (!matched) die("no DNSKEY record for %s found", zone);
-    if (!found) die("no DS made: the DNSKEY records of %s are revoked, are no zone keys or have no SEP flag (-A: keys without the SEP flag too)", zone);
-    free(text);
-    free(zone);
     return fflush(stdout) == 0 ? 0 : 1;
 }
 
@@ -861,7 +1297,39 @@ typedef struct {
     FILE *out;
     bool werr;
     bool quiet;
+    zmf_t w;                   /* the zone text in the layout of BIND */
+    bool dnssec_only;          /* -D: only the RRSIG, NSEC, NSEC3, NSEC3PARAM RRs (and the DNSKEY RRs of smart signing) */
+    bool smart;
+    zmf_t wv;                  /* -D: the whole zone, in memory: what the verification reads (BIND verifies its database, not the file) */
+    bool have_wv;
 } sink_ctx_t;
+
+/* one record: -D keeps what BIND dumpnode() keeps */
+static int sink_put(sink_ctx_t *s, const char *owner, uint32_t ttl, const char *type, const char *rdata) {
+    if (s->have_wv && zmf_rr(&s->wv, owner, ttl, type, rdata) != 0) return -1;
+    if (s->dnssec_only && strcmp(type, "RRSIG") != 0 && strcmp(type, "NSEC") != 0 && strcmp(type, "NSEC3") != 0 && strcmp(type, "NSEC3PARAM") != 0 &&
+        !(s->smart && strcmp(type, "DNSKEY") == 0))
+        return 0;
+    return zmf_rr(&s->w, owner, ttl, type, rdata);
+}
+
+/* "TTL IN TYPE RDATA" (after the owner) */
+static int sink_text_line(sink_ctx_t *s, const char *owner, const char *line, size_t ll) {
+    char buf[SZ_ERR + 4096];
+    if (ll >= sizeof(buf)) return -1;
+    memcpy(buf, line, ll);
+    buf[ll] = '\0';
+    char *p = buf, *e;
+    uint32_t ttl = (uint32_t)strtoul(p, &e, 10);
+    if (*e != ' ') { warnf("%s: the record cannot be laid out: %.200s", owner, line); return -1; }
+    p = e + 1;
+    if (strncmp(p, "IN ", 3) == 0) p += 3;                    /* (the lines of the zone text have no class, those of the engine have) */
+    char *type = p;
+    char *sp = strchr(p, ' ');
+    const char *rdata = "";
+    if (sp) { *sp = '\0'; rdata = sp + 1; }
+    return sink_put(s, owner, ttl, type, rdata);
+}
 
 static int sink_rrset(void *ud, const char *owner, const dns_record_t *const *recs, size_t n) {
     sink_ctx_t *s = ud;
@@ -875,20 +1343,27 @@ static int sink_rrset(void *ud, const char *owner, const dns_record_t *const *re
     for (const char *p = lines; *p;) {
         const char *eol = strchr(p, '\n');
         size_t ll = eol ? (size_t)(eol - p) : strlen(p);
-        fputs(owner, s->out);
-        fputc(' ', s->out);
-        fwrite(p, 1, ll, s->out);
-        fputc('\n', s->out);
+        if (sink_text_line(s, owner, p, ll) != 0) { free(lines); s->werr = true; return -1; }
         p += ll + (eol ? 1 : 0);
     }
     free(lines);
-    return ferror(s->out) ? -1 : 0;
+    return 0;
 }
 
 static int sink_line(void *ud, const char *str, size_t len) {
     sink_ctx_t *s = ud;
-    fwrite(str, 1, len, s->out);
-    return ferror(s->out) ? -1 : 0;
+    for (const char *p = str; p < str + len;) {                 /* "OWNER TTL IN TYPE RDATA\n" for each record */
+        const char *eol = memchr(p, '\n', (size_t)(str + len - p));
+        size_t ll = eol ? (size_t)(eol - p) : (size_t)(str + len - p);
+        const char *sp = memchr(p, ' ', ll);
+        char owner[ZD_NAME_TEXT_MAX];
+        if (!sp || (size_t)(sp - p) >= sizeof(owner)) { s->werr = true; return -1; }
+        memcpy(owner, p, (size_t)(sp - p));
+        owner[sp - p] = '\0';
+        if (sink_text_line(s, owner, sp + 1, ll - (size_t)(sp + 1 - p)) != 0) { s->werr = true; return -1; }
+        p += ll + (eol ? 1 : 0);
+    }
+    return 0;
 }
 
 static void sink_warn(void *ud, const char *msg) {
@@ -900,6 +1375,58 @@ static void sink_warn(void *ud, const char *msg) {
 static void load_zone_text(char *text, size_t len, const char *zone, zone_arena_t *arena, const char *what) {
     char apex[512], err[SZ_ERR];
     if (!zrows_load_zone_text(text, len, NULL, zone, arena, apex, sizeof(apex), NULL, err, sizeof(err))) die("%s: %s", what, err);
+}
+
+/* $INCLUDE (BIND dnssec-signzone: any path, absolute or with "..", relative to the working directory): the files are read before the sandbox, where the
+ * zone is read once with a callback that reads them from the disk and keeps them; in the sandbox the same parse is given the kept files */
+static struct { char *path; char *text; dev_t dev; ino_t ino; } *g_inc;
+static size_t g_ninc;
+static bool g_inc_record;
+
+static char *include_cb(parse_context_t *ctx, const char *path, dev_t *dev, ino_t *ino) {
+    (void)ctx;
+    if (g_inc_record) {
+        char *t = zone_read_include_file(path, ZONE_INCLUDE_MAX_BYTES, dev, ino);
+        if (!t) return NULL;
+        for (size_t i = 0; i < g_ninc; i++) if (strcmp(g_inc[i].path, path) == 0) return t;
+        void *n = realloc(g_inc, (g_ninc + 1) * sizeof(*g_inc));
+        char *p = strdup(path), *c = strdup(t);
+        if (!n || !p || !c) { free(p); free(c); free(t); errno = ENOMEM; return NULL; }
+        g_inc = n;
+        g_inc[g_ninc].path = p;
+        g_inc[g_ninc].text = c;
+        g_inc[g_ninc].dev = *dev;
+        g_inc[g_ninc].ino = *ino;
+        g_ninc++;
+        return t;
+    }
+    for (size_t i = 0; i < g_ninc; i++)
+        if (strcmp(g_inc[i].path, path) == 0) {
+            char *t = strdup(g_inc[i].text);
+            if (t) { *dev = g_inc[i].dev; *ino = g_inc[i].ino; }
+            return t;
+        }
+    errno = ENOENT;
+    return NULL;
+}
+
+/* before the sandbox: the zone is read once so that the files it includes are known and read (a zone without an $INCLUDE line is not) */
+static void preload_includes(const char *text, size_t len, const char *zone) {
+    bool any = false;
+    for (size_t i = 0; i + 8 <= len && !any; i++)
+        if ((i == 0 || text[i - 1] == '\n') && strncasecmp(text + i, "$INCLUDE", 8) == 0) any = true;
+    if (!any) return;
+    zone_arena_t a;
+    char apex[512], err[SZ_ERR];
+    g_inc_record = true;
+    if (zrows_load_zone_text_inc(text, len, "standard input", include_cb, zone, &a, apex, sizeof(apex), err, sizeof(err))) zone_arena_destroy(&a);
+    g_inc_record = false;
+}
+
+/* the zone file in the sandbox: $INCLUDE gets the files kept before */
+static void load_zone_input(char *text, size_t len, const char *zone, zone_arena_t *arena, const char *what) {
+    char apex[512], err[SZ_ERR];
+    if (!zrows_load_zone_text_inc(text, len, "standard input", include_cb, zone, arena, apex, sizeof(apex), err, sizeof(err))) die("%s: %s", what, err);
 }
 
 static void report_cb(void *ud, const char *msg) {
@@ -1679,7 +2206,6 @@ static int cmd_sign(int argc, char **argv) {
         else if (strcasecmp(outfmt, "full") == 0) fmt_full = true;
         else die("unknown file format: %s%s", outfmt, strncasecmp(outfmt, "raw", 3) == 0 ? " (the raw format of BIND is not supported: text and full only)" : "");
     }
-    (void)fmt_full;
     zs_serial_mode_t smode = ZS_SERIAL_KEEP;
     if (serialfmt) {
         if (strcasecmp(serialfmt, "keep") == 0) smode = ZS_SERIAL_KEEP;
@@ -1688,7 +2214,8 @@ static int cmd_sign(int argc, char **argv) {
         else if (strcasecmp(serialfmt, "date") == 0) smode = ZS_SERIAL_DATE;
         else die("unknown soa serial format: %s", serialfmt);
     }
-    if (opt_D) die("-D is not implemented yet");
+    if (opt_D && smode != ZS_SERIAL_KEEP) die("option -D can only be used with \"-N keep\"");
+    if (opt_D && have_maxttl) die("option -D cannot be used with -M");
     if (have_maxttl && have_keyttl && keyttl > maxttl) { warnf("Specified key TTL %u exceeds maximum zone TTL; reducing to %u", keyttl, maxttl); keyttl = maxttl; }
     g_now = (uint32_t)now;
     g_infof = (opt_q || g_json) ? NULL : (out_stdout ? stderr : stdout);
@@ -1785,6 +2312,7 @@ static int cmd_sign(int argc, char **argv) {
     size_t inlen = 0;
     char *in = read_path_all(zonefile, SZ_FILE_MAX, &inlen);
     if (!in) die("failed loading zone from '%s': %s", zonefile, strerror(errno));
+    preload_includes(in, inlen, zone);
     FILE *out = NULL;
     char *membuf = NULL;
     size_t memlen = 0;
@@ -1803,10 +2331,16 @@ static int cmd_sign(int argc, char **argv) {
     const int wr[2] = { 1, 2 };
     struct timespec t_run0;
     clock_gettime(CLOCK_MONOTONIC, &t_run0);
+    char hdr_time[80] = "";                                    /* the local time, asked before the sandbox (it reads the time zone file) */
+    {
+        time_t tnow = time(NULL);
+        struct tm tmv, *tmp = localtime_r(&tnow, &tmv);
+        if (!tmp || strftime(hdr_time, sizeof(hdr_time), "%a %b %e %H:%M:%S %Y", tmp) == 0) hdr_time[0] = '\0';
+    }
     const char *sandbox = enter_sandbox(rwfds, (size_t)nrw, wr, 2, dfd, g_kdfd, g_dsfd);
 
     zone_arena_t arena;
-    load_zone_text(in, inlen, zone, &arena, zonefile);
+    load_zone_input(in, inlen, zone, &arena, zonefile);
     zs_params_t p;
     memset(&p, 0, sizeof(p));
     p.keys = g_keys;
@@ -1847,7 +2381,19 @@ static int cmd_sign(int argc, char **argv) {
     p.sign_flags = det ? DNSSEC_SIGN_DETERMINISTIC : 0;
     p.threads = nloops;
     p.no_reuse = noreuse;
-    sink_ctx_t sc = { out, false, false };
+    sink_ctx_t sc = { .out = out, .dnssec_only = opt_D, .smart = opt_S };
+    zmf_init(&sc.w, out, fmt_full, opt_D);
+    char *vbuf = NULL;
+    size_t vlen = 0;
+    if (opt_D) {
+        FILE *vf = open_memstream(&vbuf, &vlen);
+        if (!vf) die("out of memory");
+        zmf_init(&sc.wv, vf, false, false);
+        sc.have_wv = true;
+    }
+    if (hdr_time[0]) fprintf(out, "; File written on %s\n", hdr_time);        /* the two lines BIND writes first (print_time(), print_version()) */
+    fprintf(out, "; %s version %s\n", g_prog, KARIDNS_VERSION);
+
     zs_sink_t sk = { sink_rrset, sink_line, sink_warn, &sc, sink_dskey, info_line };
     zs_stats_t st;
     char err[SZ_ERR];
@@ -1855,6 +2401,13 @@ static int cmd_sign(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &t_sign0);
     g_ds.keyset_ttl = 0;
     if (zs_sign_zone(&arena, zone, &p, &sk, &st, err, sizeof(err)) != 0) die("%s", err);
+    if (zmf_finish(&sc.w) != 0) die("%s: %s", outfile, strerror(errno));
+    zmf_free(&sc.w);
+    if (sc.have_wv) {
+        if (zmf_finish(&sc.wv) != 0 || fflush(sc.wv.f) != 0) die("out of memory");
+        fclose(sc.wv.f);
+        zmf_free(&sc.wv);
+    }
     clock_gettime(CLOCK_MONOTONIC, &t_sign1);
     if (fflush(out) != 0 || ferror(out)) die("%s: %s", outfile, strerror(errno));
     zone_arena_destroy(&arena);
@@ -1869,7 +2422,12 @@ static int cmd_sign(int argc, char **argv) {
     if (!opt_P) {
         size_t olen;
         char *obuf;
-        if (out_stdout) {
+        if (sc.have_wv) {
+            olen = vlen;
+            obuf = malloc(olen + 1);
+            if (!obuf) die("out of memory");
+            memcpy(obuf, vbuf, olen);
+        } else if (out_stdout) {
             olen = memlen;
             obuf = malloc(olen + 1);
             if (!obuf) die("out of memory");
@@ -1989,10 +2547,11 @@ static int cmd_verify(int argc, char **argv) {
     if (!text) die("failed loading zone from '%s': %s", file, strerror(errno));
     if (!vq && !json) printf("Loading zone '%s' from file '%s'\n\n", origin, file);
     (void)fflush(stdout);
+    preload_includes(text, len, zone);
     const int wr[2] = { 1, 2 };
     const char *sandbox = enter_sandbox(NULL, 0, wr, 2, -1, -1, -1);
     zone_arena_t arena;
-    load_zone_text(text, len, zone, &arena, file);
+    load_zone_input(text, len, zone, &arena, file);
     g_infof = (vq || json) ? NULL : stdout;
     zv_params_t vp = { .now = now, .ignore_kskflag = vz, .keyset_kskonly = vx, .info = info_line };
     zv_stats_t vs;

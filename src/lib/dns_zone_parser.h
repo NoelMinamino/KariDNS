@@ -25,6 +25,7 @@ typedef struct parse_context_s {
      * relative to named's working directory), and the tree below it is one of the two ranges an $INCLUDE may lie in. */
     const char *directory;
     const char *default_origin;
+    bool include_unrestricted; /* a tool that reads every file before it enters its sandbox (karidns-signzone, BIND dnssec-signzone): an $INCLUDE may name any path (absolute, with ".."); the callback decides what it can give */
     bool is_standalone_mode;   /* unused by the $INCLUDE rules: server and karicheck share them (resolve_include_path) */
     parse_error_t *err_out;
     int current_depth;

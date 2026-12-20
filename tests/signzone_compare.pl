@@ -22,14 +22,15 @@ for my $a (@ARGV) {
 }
 @files == 2 or do { print STDERR "usage: signzone_compare.pl [--sigbytes] [--no-sig] BIND.zone OURS.zone\n"; exit 2 };
 
+use FindBin ();
+require "$FindBin::Bin/signzone_flat.pl";
+
 sub load {
     my ($path) = @_;
     open(my $fh, '<', $path) or die "$path: $!\n";
     my (%plain, %sig);
-    while (my $line = <$fh>) {
-        $line =~ s/\r?\n\z//;
-        $line =~ s/;.*\z// unless $line =~ /"/;      # a comment (the zones of the tests have no ";" inside a string)
-        next if $line =~ /^\s*$/ || $line =~ /^\s*\$/;
+    my $text = do { local $/; <$fh> };
+    for my $line (flatten($text)) {
         my @t = split ' ', $line;
         my $owner = lc shift @t;
         my $ttl = shift @t;

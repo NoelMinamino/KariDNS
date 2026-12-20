@@ -990,6 +990,21 @@ void dns_dnssec_keymeta_parse(const char *text, size_t len, dns_dnssec_keymeta_t
             if (m->major == 0 && sscanf(q + 19, " v%d.%d", &ma, &mi) == 2) { m->major = ma; m->minor = mi; }
             continue;
         }
+        if (ll > 12 && (strncasecmp(q, "Predecessor:", 12) == 0 || strncasecmp(q, "Successor:", 10) == 0)) {         /* a number */
+            bool pre = (q[0] | 0x20) == 'p';
+            size_t nl = pre ? 12 : 10;
+            char vbuf[24], *e;
+            size_t vl = ll - nl < sizeof(vbuf) - 1 ? ll - nl : sizeof(vbuf) - 1;
+            memcpy(vbuf, q + nl, vl);
+            vbuf[vl] = '\0';
+            unsigned long v = strtoul(vbuf, &e, 10);
+            while (*e == ' ' || *e == '\t' || *e == '\r') e++;
+            if (e != vbuf && *e == '\0' && v <= 65535) {
+                if (pre && !m->has_pred) { m->has_pred = true; m->pred = (uint32_t)v; }
+                if (!pre && !m->has_succ) { m->has_succ = true; m->succ = (uint32_t)v; }
+            }
+            continue;
+        }
         for (size_t i = 0; i < sizeof(f) / sizeof(f[0]); i++) {
             size_t nl = strlen(f[i].name);
             if (ll <= nl || strncasecmp(q, f[i].name, nl) != 0 || q[nl] != ':') continue;
@@ -1021,7 +1036,7 @@ void dns_dnssec_keymeta_merge(dns_dnssec_keymeta_t *dst, const dns_dnssec_keymet
     if (dst->major == 0 && src->major != 0) { dst->major = src->major; dst->minor = src->minor; }
 #define MERGE(has, val) if (!dst->has && src->has) { dst->has = true; dst->val = src->val; }
     MERGE(has_created, created) MERGE(has_publish, publish) MERGE(has_activate, activate) MERGE(has_revoke, revoke) MERGE(has_inactive, inactive) MERGE(has_delete, del)
-    MERGE(has_syncpublish, syncpublish) MERGE(has_syncdelete, syncdelete)
+    MERGE(has_syncpublish, syncpublish) MERGE(has_syncdelete, syncdelete) MERGE(has_pred, pred) MERGE(has_succ, succ)
 #undef MERGE
 }
 

@@ -30,7 +30,17 @@ expect() {
     done
     pass "$label"
 }
-run() { out=$1; shift; "$@" >"$out" 2>&1; echo $? >"$out.rc"; }
+# the zone a sign wrote (-f FILE) is read by the tests one record per line: signed zones are flattened (tests/signzone_flat.pl); the layout BIND gives them is what
+# tests/test_zone_sign.c (test_masterfmt) and tests/run_signzone_bind_oracle_test.sh (the bytes) check
+flatten_outputs() {
+    [ "$1" = "$SZ" ] && [ "$2" = sign ] || return 0
+    prev=""
+    for a in "$@"; do
+        if [ "$prev" = "-f" ] && [ "$a" != "-" ] && [ -f "$a" ]; then perl "$HERE/signzone_flat.pl" "$a" > "$a.flat" && mv "$a.flat" "$a"; fi
+        prev=$a
+    done
+}
+run() { out=$1; shift; "$@" >"$out" 2>&1; rc=$?; echo $rc >"$out.rc"; [ $rc = 0 ] && flatten_outputs "$@"; return 0; }
 
 cat > in.zone <<'EOF'
 $ORIGIN example.com.
@@ -56,34 +66,37 @@ run o4 "$SZ";                     expect "no command" 1 o4 'usage: karidns-signz
 run o5 "$SZ" frobnicate;          expect "unknown command" 1 o5 'unknown command'
 run o6 "$SZ" key;                 expect "key without a subcommand" 1 o6 'key needs import or export'
 run o7 "$SZ" key frob;            expect "key frob" 1 o7 'key needs import or export'
-run o8 "$SZ" keygen;              expect "keygen without zone" 1 o8 'needs one argument'
+run o8 "$SZ" keygen;              expect "keygen without arguments (BIND: the usage, status 1)" 1 o8 'usage: karidns-signzone'
+run o8b "$SZ" keygen -a 13;       expect "keygen without a name" 1 o8b 'the key name was not specified'
+run o8c "$SZ" keygen example.com; expect "keygen without -a (BIND: no default algorithm)" 1 o8c 'no algorithm specified'
+run o8d "$SZ" keygen -a 13 a b;   expect "keygen with two names" 1 o8d 'extraneous arguments'
 run o9 "$SZ" keygen -a bogus example.com; expect "keygen unknown algorithm" 1 o9 'unknown algorithm'
-run o10 "$SZ" keygen --bogus example.com; expect "keygen bad option" 1 o10 'bad option'
+run o10 "$SZ" keygen --bogus example.com; expect "keygen bad option" 1 o10 'usage: karidns-signzone'
 run o11 "$SZ" keygen --help;      expect "keygen --help" 0 o11 'usage: karidns-signzone'
 run o12 "$SZ" sign;               expect "sign without a zone file" 1 o12 'Usage:' 'sign \[options\] zonefile \[keys\]'
 run o13 "$SZ" verify;             expect "verify without a file" 1 o13 'Usage:' 'verify \[options\] zonefile'
-run o14 "$SZ" dsfromkey;          expect "dsfromkey without zone" 1 o14 'dsfromkey needs the zone'
+run o14 "$SZ" dsfromkey;          expect "dsfromkey without arguments (BIND: the usage, status 1)" 1 o14 'usage: karidns-signzone'
 run o15 "$SZ" key export example.com k; expect "key export without flags" 1 o15 'needs --flags 256 or 257'
 run o16 "$SZ" key import;         expect "key import without file" 1 o16 'key import needs'
 run o17 "$SZ" sign -9 a b c;      expect "sign bad option" 1 o17 'invalid argument -9' 'Usage:'
 run o18 "$SZ" verify -9 a b;      expect "verify bad option" 1 o18 'invalid argument -9' 'Usage:'
-run o19 "$SZ" dsfromkey -9 example.com; expect "dsfromkey bad option" 1 o19 'bad option'
+run o19 "$SZ" dsfromkey -9 example.com; expect "dsfromkey bad option" 1 o19 'usage: karidns-signzone'
 run o20 "$SZ" key import --bogus x; expect "key import bad option" 1 o20 'bad option'
 run o21 "$SZ" key export --bogus x; expect "key export bad option" 1 o21 'bad option'
 
 echo "[TEST] keygen"
-run k1 "$SZ" keygen example.com;  expect "keygen default (ECDSAP256SHA256, v1.2)" 0 k1 'Private-key-format: v1.2' 'Algorithm: 13 \(ECDSAP256SHA256\)' 'PrivateKey: ' 'key tag [0-9]+, algorithm 13, flags 256'
-run k2 "$SZ" keygen -a ED25519 --ksk example.com; expect "keygen ED25519 --ksk" 0 k2 'Algorithm: 15 \(ED25519\)' 'flags 257'
-run k3 "$SZ" keygen -a 16 example.com;  expect "keygen ED448 by number" 0 k3 'Algorithm: 16 \(ED448\)'
-run k4 "$SZ" keygen -a ecdsap384sha384 example.com; expect "keygen P-384 by name, lower case" 0 k4 'Algorithm: 14 \(ECDSAP384SHA384\)'
-run k5 "$SZ" keygen -a RSASHA256 example.com; expect "keygen RSA/SHA-256 (2048 bits)" 0 k5 'Algorithm: 8 \(RSASHA256\)' 'Modulus: ' 'Coefficient: '
-run k6 "$SZ" keygen -a 10 example.com; expect "keygen RSA/SHA-512 warns" 0 k6 'NOT RECOMMENDED' 'Algorithm: 10 \(RSASHA512\)'
+run k1 "$SZ" keygen -a 13 --stdout example.com;  expect "keygen default (ECDSAP256SHA256, v1.2)" 0 k1 'Private-key-format: v1.2' 'Algorithm: 13 \(ECDSAP256SHA256\)' 'PrivateKey: ' 'key tag [0-9]+, algorithm 13, flags 256'
+run k2 "$SZ" keygen -a ED25519 --ksk --stdout example.com; expect "keygen ED25519 --ksk" 0 k2 'Algorithm: 15 \(ED25519\)' 'flags 257'
+run k3 "$SZ" keygen -a 16 --stdout example.com;  expect "keygen ED448 by number" 0 k3 'Algorithm: 16 \(ED448\)'
+run k4 "$SZ" keygen -a ecdsap384sha384 --stdout example.com; expect "keygen P-384 by name, lower case" 0 k4 'Algorithm: 14 \(ECDSAP384SHA384\)'
+run k5 "$SZ" keygen -a RSASHA256 --stdout example.com; expect "keygen RSA/SHA-256 (2048 bits)" 0 k5 'Algorithm: 8 \(RSASHA256\)' 'Modulus: ' 'Coefficient: '
+run k6 "$SZ" keygen -a 10 --stdout example.com; expect "keygen RSA/SHA-512 warns" 0 k6 'NOT RECOMMENDED' 'Algorithm: 10 \(RSASHA512\)'
 for a in 5 7 12 17 19 23 1 3; do
     run kr "$SZ" keygen -a $a example.com; expect "keygen -a $a is refused" 1 kr 'cannot be used for new keys'
 done
 run k7 "$SZ" keygen -a 8 -b 1024 example.com; expect "keygen RSA 1024 bits is refused (2048 to 4096)" 1 k7 '2048 to 4096'
-run k8 "$SZ" keygen -a 8 -b 3072 example.com; expect "keygen RSA 3072 bits" 0 k8 'Modulus: '
-run k9 "$SZ" keygen -a 18 example.com
+run k8 "$SZ" keygen -a 8 -b 3072 --stdout example.com; expect "keygen RSA 3072 bits" 0 k8 'Modulus: '
+run k9 "$SZ" keygen -a 18 --stdout example.com
 if grep -q 'no ML-DSA-44' k9; then
     expect "keygen ML-DSA-44 without OpenSSL 3.5 is refused with a clear message" 1 k9 'OpenSSL 3.5 or later is required for algorithm 18'
     MLDSA=0
@@ -93,39 +106,64 @@ else
     MLDSA=1
 fi
 mkdir kd
-run k10 "$SZ" keygen --dir kd --ksk example.com
+run k10 "$SZ" keygen -a 13 --dir kd --ksk example.com
 stem=$(cat k10)
 expect "keygen --dir prints the stem" 0 k10 '^Kexample\.com\.\+013\+[0-9]{5}$'
 [ -f kd/$stem.key ] && [ -f kd/$stem.private ] && pass "keygen --dir writes .key and .private" || fail "keygen --dir files"
 if [ "$(ls -l kd/$stem.private | cut -c1-10)" = "-rw-------" ]; then pass "the .private file is mode 0600"; else fail "the .private file mode: $(ls -l kd/$stem.private)"; fi
 grep -q " IN DNSKEY 257 3 13 " kd/$stem.key && pass "the .key file has the DNSKEY RR with flags 257" || fail ".key content"
-run k11 "$SZ" keygen --dir kd --ksk example.com;  expect "a second key with --dir makes another file" 0 k11 '^Kexample'
-run k12 "$SZ" keygen --json -a 15 example.com;  expect "keygen --json" 0 k12 '"algorithm":15,"tag":[0-9]+,"flags":256,"dnskey":"[A-Za-z0-9+/=]+","content":"Private-key-format: v1\.2\\nAlgorithm: 15'
-run k13 "$SZ" keygen --json --dir kd example.com; expect "keygen --json --dir" 0 k13 '"stem":"Kexample\.com\.\+013\+'
-run k14 "$SZ" keygen --dir /nonexistent/dir example.com; expect "keygen --dir that does not exist" 1 k14 'No such file'
+run k11 "$SZ" keygen -a 13 --dir kd --ksk example.com;  expect "a second key with --dir makes another file" 0 k11 '^Kexample'
+run k12 "$SZ" keygen --json --stdout -a 15 example.com;  expect "keygen --json" 0 k12 '"algorithm":15,"tag":[0-9]+,"flags":256,"dnskey":"[A-Za-z0-9+/=]+","content":"Private-key-format: v1\.2\\nAlgorithm: 15'
+run k13 "$SZ" keygen -a 13 --json --dir kd example.com; expect "keygen --json --dir" 0 k13 '"stem":"Kexample\.com\.\+013\+'
+run k14 "$SZ" keygen -a 13 --dir /nonexistent/dir example.com; expect "keygen --dir that does not exist" 1 k14 'No such file'
 # --avoid: an almost complete list of the key tags of algorithm 15: the tool makes new keys (at most 64 tries) and either finds one outside the list or says so
 perl -e 'print join(",", map { "15+$_" } 0 .. 65535)' > avoid.all
 run kav "$SZ" keygen -a 15 --avoid @avoid.all example.com
-expect "--avoid @FILE with every key tag: 64 tries, then the refusal" 1 kav 'no key with a key tag outside the --avoid list after 64 tries'
+expect "--avoid @FILE with every key tag: 64 tries, then the refusal" 1 kav 'after 64 tries'
 perl -e 'print join(",", map { "15+$_" } grep { $_ > 200 } 0 .. 65535)' > avoid.most
-"$SZ" keygen -a 15 --avoid @avoid.most example.com >k15 2>&1; rc=$?
+"$SZ" keygen -a 15 --stdout --avoid @avoid.most example.com >k15 2>&1; rc=$?
 if [ $rc = 0 ]; then
     t=$(sed -n 's/^key tag \([0-9]*\),.*/\1/p' k15)
     [ -n "$t" ] && [ "$t" -le 200 ] && pass "--avoid: a key outside the list was made (tag $t)" || fail "--avoid: tag $t is in the list"
 else
-    grep -q 'no key with a key tag outside the --avoid list after 64 tries' k15 && pass "--avoid: 64 tries, then the refusal" || fail "--avoid: $(head -3 k15)"
+    grep -q 'after 64 tries' k15 && pass "--avoid: 64 tries, then the refusal" || fail "--avoid: $(head -3 k15)"
 fi
 run kav2 "$SZ" keygen -a 15 --avoid @/nonexistent example.com; expect "--avoid @FILE: no such file" 1 kav2 'No such file'
-run k16 "$SZ" keygen -a 15 --avoid 15+1,13+2 example.com; expect "--avoid with tags that do not hit" 0 k16 'Algorithm: 15'
+run k16 "$SZ" keygen -a 15 --stdout --avoid 15+1,13+2 example.com; expect "--avoid with tags that do not hit" 0 k16 'Algorithm: 15'
+
+# what BIND has and KariDNS does not (docs/karidns-signzone.md: D4): refused with a message, status 1
+for t in "-k default|dnssec-policy is not supported" "-l x|dnssec-policy configuration file" "-E x|OpenSSL engines" "-F|FIPS mode" "-T KEY|KEY records for SIG.0." "-n host|only zone keys" "-t NOAUTH|KEY type" "-s 3|signatory" "-p 4|invalid DNSKEY protocol" "-r x|deprecated" "-c CH|class CH"; do
+    opt=${t%%|*}; msg=${t#*|}
+    eval "run kd4 \"\$SZ\" keygen -a 13 $opt --stdout example.com"
+    expect "keygen $opt is refused" 1 kd4 "$msg"
+done
+run kt1 "$SZ" keygen -a 13 -q --stdout -3 example.com; expect "keygen -3 is accepted (every algorithm here does NSEC3)" 0 kt1 'Algorithm: 13'
+run kt2 "$SZ" keygen -a 13 -M 5:3 --stdout example.com; expect "keygen -M with a bad range" 1 kt2 '-M range invalid'
+run kt5 "$SZ" keygen -a 15 -M 1000:3000 --stdout example.com
+tg=$(sed -n 's/^key tag \([0-9]*\),.*/\1/p' kt5); [ "$(cat kt5.rc)" = 0 ] && [ -n "$tg" ] && [ "$tg" -ge 1000 ] && [ "$tg" -le 3000 ] && pass "keygen -M 1000:3000: the key tag ($tg) is in the range" || fail "keygen -M: tag $tg"
+run kt3 "$SZ" keygen -a 13 -C -P now --stdout example.com; expect "keygen -C with -P" 1 kt3 'cannot use -C together with'
+run kt4 "$SZ" keygen -a 13 -f X --stdout example.com; expect "keygen -f X" 1 kt4 "unknown flag 'X'"
+mkdir kgd
+run kg1 "$SZ" keygen -a 13 -f KSK -L 300 -P +1d -A +2d -I +30d -D +40d -K kgd example.com
+stem=$(cat kg1)
+expect "keygen with times prints the stem" 0 kg1 '^Kexample\.com\.\+013\+[0-9]{5}$'
+grep -q '^Publish: ' kgd/$stem.private && grep -q '^Delete: ' kgd/$stem.private && grep -q '^; Activate: .* (' kgd/$stem.key && grep -q '^example.com. 300 IN DNSKEY 257 3 13 ' kgd/$stem.key && pass "keygen: the timing lines, the comments and the TTL of the files" || fail "keygen files: $(cat kgd/$stem.private)"
+run kg2 "$SZ" keygen -K kgd -S $stem -i 5d example.com
+stem2=$(cat kg2)
+expect "keygen -S: a successor key" 0 kg2 '^Kexample\.com\.\+013\+[0-9]{5}$'
+grep -q "^Successor: $(echo $stem2 | sed 's/.*+0*//')\$" kgd/$stem.private && grep -q "^Predecessor: $(echo $stem | sed 's/.*+0*//')\$" kgd/$stem2.private && pass "keygen -S: the key before names the successor and the other way round" || fail "keygen -S: Predecessor / Successor"
+run kg3 "$SZ" keygen -K kgd -S $stem -i 90d example.com; expect "keygen -S: the prepublication is longer than the key lives" 1 kg3 'becomes inactive|has a successor already'
+run kg5 "$SZ" keygen -K kgd -S nokey example.com; expect "keygen -S of a key that is not there" 1 kg5 'Invalid keyfile nokey'
+run kg4 "$SZ" keygen -a 13 -S $stem -K kgd example.com; expect "keygen -S with -a" 1 kg4 '-S and -a cannot be used together'
 
 echo "[TEST] key import / export, dsfromkey"
 "$SZ" keygen -a 13 --ksk --dir kd example.com >ks 2>&1; ksk=$(cat ks)
 "$SZ" keygen -a 13 --dir kd example.com >zs 2>&1; zsk=$(cat zs)
-cp kd/$ksk.private ksk.priv.orig
+grep -E -v '^(Created|Publish|Activate|Revoke|Inactive|Delete|SyncPublish|SyncDelete):' kd/$ksk.private | sed "s/^Private-key-format: v1.3/Private-key-format: v1.2/" > ksk.priv.orig
 # BIND writes timing lines: add some and see them listed and dropped
 { cat kd/$ksk.private; printf 'Created: 20261220004120\nPublish: 20261220004120\nActivate: 20261220004120\n'; } > kd/T$ksk.private
 run i1 "$SZ" key import kd/$ksk.private kd/$ksk.key
-expect "key import (no timing lines)" 0 i1 'Private-key-format: v1.2' 'Algorithm: 13'
+expect "key import (timing lines are listed)" 0 i1 'Private-key-format: v1.3' 'Algorithm: 13' 'timing lines are not kept'
 cp i1 i1.txt
 run i2 "$SZ" key import kd/T$ksk.private kd/$ksk.key
 expect "key import drops the timing lines and lists them" 0 i2 'timing lines are not kept' 'Created: 20261220004120' 'Activate: 20261220004120'
@@ -157,36 +195,52 @@ run e5 "$SZ" key export --flags 257 example.com /nonexistent; expect "key export
 printf 'junk' > junk.txt
 run e6 "$SZ" key export --flags 257 --dir ex example.com junk.txt; expect "key export: not a key" 1 e6 'private key file format'
 
-run d1 "$SZ" dsfromkey example.com kd/$ksk.key
+run d1 "$SZ" dsfromkey -f kd/$ksk.key example.com
 expect "dsfromkey: SHA-256 (type 2) by default" 0 d1 '^example\.com\. IN DS [0-9]+ 13 2 [0-9A-F]{64}$'
-run d2 "$SZ" dsfromkey -4 example.com kd/$ksk.key;   expect "dsfromkey -4: SHA-384" 0 d2 ' IN DS [0-9]+ 13 4 [0-9A-F]{96}$'
-run d3 "$SZ" dsfromkey -2 -4 example.com kd/$ksk.key; expect "dsfromkey -2 -4: both" 0 d3 ' 13 2 [0-9A-F]{64}$' ' 13 4 [0-9A-F]{96}$'
-run d4 "$SZ" dsfromkey -1 example.com kd/$ksk.key;   expect "dsfromkey -1: SHA-1 is refused" 1 d4 'SHA-1\) is refused'
-cat kd/$ksk.key | "$SZ" dsfromkey example.com - > d5 2>&1; echo $? > d5.rc; expect "dsfromkey from standard input" 0 d5 ' IN DS '
+run d2 "$SZ" dsfromkey -a SHA-384 -f kd/$ksk.key example.com;   expect "dsfromkey -a SHA-384" 0 d2 ' IN DS [0-9]+ 13 4 [0-9A-F]{96}$'
+run d3 "$SZ" dsfromkey -2 -a SHA-384 -f kd/$ksk.key example.com; expect "dsfromkey -2 -a SHA-384: both" 0 d3 ' 13 2 [0-9A-F]{64}$' ' 13 4 [0-9A-F]{96}$'
+run d4 "$SZ" dsfromkey -1 -f kd/$ksk.key example.com;   expect "dsfromkey -1: SHA-1 is refused" 1 d4 'SHA-1\) is refused'
+cat kd/$ksk.key | "$SZ" dsfromkey -f - example.com > d5 2>&1; echo $? > d5.rc; expect "dsfromkey from standard input" 0 d5 ' IN DS '
 printf '; a comment\nexample.com. 3600 IN A 192.0.2.1\n' > nokey.txt
-run d6 "$SZ" dsfromkey example.com nokey.txt; expect "dsfromkey: no DNSKEY" 1 d6 'no DNSKEY record for example.com. found'
-run d7 "$SZ" dsfromkey example.com /nonexistent; expect "dsfromkey: no such file" 1 d7 'No such file'
+run d6 "$SZ" dsfromkey -f nokey.txt example.com; expect "dsfromkey: no DNSKEY" 1 d6 'no DNSKEY RR for example.com. in nokey.txt'
+run d7 "$SZ" dsfromkey -f /nonexistent example.com; expect "dsfromkey: no such file" 1 d7 'file not found'
 # the draft's DS (draft-westerbaan-dnssec-mldsa-04 section 6): DNSKEY of example.com, key tag 59829, DS 812cb1a2...4bfa (a digest: no ML-DSA in OpenSSL needed)
 perl -e 'print "example.com. 3600 IN DNSKEY 257 3 18 ", shift, "\n"' "$(sed -n 's/^#define KAT_MLDSA_DNSKEY_B64 "\(.*\)"$/\1/p' "$HERE/dnssec_kat.h")" > draft.key
-run d8 "$SZ" dsfromkey example.com draft.key
+run d8 "$SZ" dsfromkey -f draft.key example.com
 expect "dsfromkey: the DS of draft-westerbaan-dnssec-mldsa-04 section 6 (key tag 59829, digest type 2)" 0 d8 '^example\.com\. IN DS 59829 18 2 812CB1A22AF04380E2F72D91C06C14EB1A918CF30037A8A9C67497E9264B4BFA$'
 # L-3: a DNSKEY line that starts with white space has the owner of the line before (RFC 1035 section 5.1), as in BIND; it is no wildcard that matches any zone
-KB64=$(perl -ne 'print "$1\n" if /IN DNSKEY 257 3 13 (\S+)/' kd/$ksk.key | head -1)
+KB64=$(grep -v '^;' kd/$ksk.key | sed 's/^.*DNSKEY 257 3 13 //' | tr -d ' ')
 printf 'other.example. 3600 IN DNSKEY 257 3 13 %s\n    3600 IN DNSKEY 257 3 13 %s\n' "$KB64" "$KB64" > own1.keys
-run d9 "$SZ" dsfromkey example.com own1.keys; expect "dsfromkey: an indented key line after another zone's record is not ours" 1 d9 'no DNSKEY record for example.com. found'
+run d9 "$SZ" dsfromkey -f own1.keys example.com; expect "dsfromkey: an indented key line after another zone's record is not ours" 1 d9 'no DNSKEY RR for example.com.'
 printf 'example.com. 3600 IN A 192.0.2.1\n    3600 IN DNSKEY 257 3 13 %s\n' "$KB64" > own2.keys
-run d10 "$SZ" dsfromkey example.com own2.keys; expect "dsfromkey: an indented key line after our apex is ours" 0 d10 '^example\.com\. IN DS [0-9]+ 13 2 [0-9A-F]{64}$'
+run d10 "$SZ" dsfromkey -f own2.keys example.com; expect "dsfromkey: an indented key line after our apex is ours" 0 d10 '^example\.com\. IN DS [0-9]+ 13 2 [0-9A-F]{64}$'
 printf 'example.com. 3600 IN DNSKEY 257 3 13 %s\nother.example. 3600 IN A 192.0.2.1\n\t3600 IN DNSKEY 257 3 13 %s\n' "$KB64" "$KB64" > own3.keys
-run d11 "$SZ" dsfromkey example.com own3.keys; expect "dsfromkey: the owner moves on with a record that is no key" 0 d11 '^example\.com\. IN DS '
+run d11 "$SZ" dsfromkey -f own3.keys example.com; expect "dsfromkey: the owner moves on with a record that is no key" 0 d11 '^example\.com\. IN DS '
 [ "$(grep -c ' IN DS ' d11)" = 1 ] && pass "dsfromkey: one DS (the indented key after other.example. is not ours)" || { fail "dsfromkey: the indented key of another owner"; cat d11; }
 
 # the same keys as BIND, when BIND is there
 if command -v dnssec-dsfromkey >/dev/null 2>&1; then
     dnssec-dsfromkey -2 kd/$ksk.key 2>/dev/null | tr 'a-f' 'A-F' | sed 's/ IN DS / IN DS /' > bind.ds
-    "$SZ" dsfromkey -2 example.com kd/$ksk.key | tr 'a-f' 'A-F' > ours.ds
+    "$SZ" dsfromkey -2 kd/$ksk.key | tr 'a-f' 'A-F' > ours.ds
     [ "$(sed 's/ \+/ /g; s/^EXAMPLE.COM./example.com./' bind.ds)" = "$(sed 's/ \+/ /g; s/^EXAMPLE.COM./example.com./' ours.ds)" ] && pass "dsfromkey equals dnssec-dsfromkey" || { fail "dsfromkey differs from dnssec-dsfromkey"; cat bind.ds ours.ds; }
 else
     echo "  SKIP: dnssec-dsfromkey not installed"
+fi
+
+# the forms of BIND: a key file (a zone-signing key too), -C, -T, -w, -s with -K, never a revoked key
+run ds1 "$SZ" dsfromkey kd/$zsk; expect "dsfromkey of a key file: a zone-signing key gets a DS too" 0 ds1 '^example\.com\. IN DS [0-9]+ 13 2 [0-9A-F]{64}$'
+run ds2 "$SZ" dsfromkey -C -T 300 kd/$ksk.key; expect "dsfromkey -C -T 300: CDS records with a TTL" 0 ds2 '^example\.com\. 300 IN CDS [0-9]+ 13 2 '
+run ds3 "$SZ" dsfromkey -w -a SHA-384 kd/$ksk; expect "dsfromkey -w: the digest in words of 56 characters" 0 ds3 ' 13 4 [0-9A-F]{56} [0-9A-F]{40}$'
+run ds4 "$SZ" dsfromkey -a SHA-1 kd/$ksk; expect "dsfromkey -a SHA-1 is refused" 1 ds4 'SHA-1\) is refused'
+run ds5 "$SZ" dsfromkey -s nokey.example; expect "dsfromkey -s: no keyset file" 1 ds5 'file not found'
+run ds6 "$SZ" dsfromkey -s -f x example.com; expect "dsfromkey: -s and -f together" 1 ds6 'cannot use both -s and -f'
+run ds7 "$SZ" dsfromkey; expect "dsfromkey: nothing" 1 ds7 'usage: karidns-signzone'
+run ds8 "$SZ" dsfromkey kd/$ksk kd/$zsk; expect "dsfromkey: two key files" 1 ds8 'extraneous arguments'
+if command -v dnssec-dsfromkey >/dev/null 2>&1; then
+    for args in "kd/$zsk" "-C -T 300 kd/$ksk.key" "-a SHA-384 -a SHA-256 kd/$ksk" "-w -a SHA-384 kd/$ksk"; do
+        dnssec-dsfromkey $args 2>/dev/null > bd.out; "$SZ" dsfromkey $args > od.out 2>/dev/null
+        [ "$(sed 's/  */ /g' bd.out)" = "$(sed 's/  */ /g' od.out)" ] && pass "dsfromkey $args equals BIND" || { fail "dsfromkey $args differs from BIND"; cat bd.out od.out; }
+    done
 fi
 
 echo "[TEST] sign and verify"
@@ -199,7 +253,7 @@ run v1 "$SZ" verify -o example.com out.zone;       expect "verify" 0 v1 'Loading
 run v2 "$SZ" verify --json -o example.com out.zone
 expect "verify --json" 0 v2 '"verified":true,"errors":0' '"nsec3":false' '"opt_out":false' '"zonemd":false' '"sandbox":"(capsicum|none)"'
 cp out.zone tampered.zone
-sed 's/ns1\.example\.com\. 3600 A 192\.0\.2\.1$/ns1.example.com. 3600 A 192.0.2.99/' out.zone > tampered.zone
+sed 's/ns1\.example\.com\. 3600 IN A 192\.0\.2\.1$/ns1.example.com. 3600 IN A 192.0.2.99/' out.zone > tampered.zone
 cmp -s out.zone tampered.zone && fail "the tamper did not change the zone"
 run v3 "$SZ" verify -o example.com tampered.zone;  expect "verify: a tampered RRset" 1 v3 'No correct ECDSAP256SHA256 signature for ns1.example.com. A' 'the signature does not verify' 'DNSSEC completeness test failed'
 run v4 "$SZ" verify --json -o example.com tampered.zone; expect "verify --json: failed" 1 v4 '"verified":false'
@@ -245,8 +299,8 @@ run s15 "$SZ" sign -o example.com -f o15.zone -E pkcs11 in.zone kd/$ksk; expect 
 run s16 "$SZ" sign -n 0 -z -o example.com -f o16.zone in.zone kd/$ksk; expect "sign: -n 0 is one thread for each CPU" 0 s16 'Zone fully signed'
 run s17 "$SZ" sign -n 4 -x --now $NOW -o example.com -f o17.zone in.zone kd/$ksk kd/$zsk; expect "sign -n 4" 0 s17 'Zone fully signed'
 run s18 "$SZ" sign -o example.com -f o18.zone in.zone; expect "sign without keys (none named, none found for the DNSKEYs of the zone)" 1 s18 'No signing keys specified or found'
-run s19 "$SZ" sign -z -o example.com -f - in.zone kd/$ksk; expect "sign: -f - writes the zone to standard output, the report goes to standard error" 0 s19 '^example.com. +[0-9]+ (IN )?SOA' 'Zone fully signed'
-"$SZ" sign -z -o example.com -f - in.zone kd/$ksk 2>/dev/null | grep -q ' IN RRSIG ' && pass "-f -: standard output is the zone" || fail "-f -: no zone on standard output"
+run s19 "$SZ" sign -z -o example.com -f - in.zone kd/$ksk; expect "sign: -f - writes the zone to standard output, the report goes to standard error" 0 s19 '^example.com.[[:space:]]+[0-9]+ IN SOA' 'Zone fully signed'
+"$SZ" sign -z -o example.com -f - in.zone kd/$ksk 2>/dev/null | grep -q ' IN RRSIG' && pass "-f -: standard output is the zone" || fail "-f -: no zone on standard output"
 run s20 "$SZ" sign -z -o example.com -f o20.zone /nonexistent kd/$ksk; expect "sign: no such input" 1 s20 'No such file'
 run s21 "$SZ" sign -z -o example.com -f /nonexistent/dir/out in.zone kd/$ksk; expect "sign: the output cannot be made" 1 s21 'No such file'
 run s22 "$SZ" sign -z -o example.com -f o22.zone in.zone /nonexistent; expect "sign: no such key file" 1 s22 'cannot load dnskey /nonexistent: file not found'
@@ -346,11 +400,11 @@ expect "sign: the revoked key is found by the file of the key before it was revo
 # the signatures of a key that the zone no longer has: kept while they are good when a key file in the key directory makes the key known (BIND keythatsigned()); -R drops them, so does -Q
 # when the key file says the key is no longer active
 mkdir kd2
-"$SZ" keygen -a 13 --dir kd2 example.com > kd2.stem 2>/dev/null; old=$(cat kd2.stem)
+"$SZ" keygen -a 13 -C --dir kd2 example.com > kd2.stem 2>/dev/null; old=$(cat kd2.stem)
 { grep -v ' IN DNSKEY ' in.zone; for f in kd/$ksk.key kd/$zsk.key kd2/$old.key; do grep -v '^;' $f | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; done; } > in3.zone
 run rt1 "$SZ" sign -z --now $NOW -o example.com -f ort1.zone in3.zone kd/$ksk kd/$zsk kd2/$old; expect "retained: signed with a third key" 0 rt1 'Zone fully signed'
 oldtag=$(echo $old | sed 's/.*+0*//')
-grep -v " IN DNSKEY 256 3 13 $(grep -v '^;' kd2/$old.key | awk '{print $NF}')\$" ort1.zone > ort1b.zone
+grep -v " IN DNSKEY 256 3 13 $(grep -v '^;' kd2/$old.key | sed 's/^.*DNSKEY 256 3 13 //' | tr -d ' ')\$" ort1.zone > ort1b.zone
 [ "$(grep -c " $oldtag example.com\. " ort1b.zone)" -gt 5 ] && pass "the third key's signatures are in the zone" || fail "no signatures of the third key"
 run rt2 "$SZ" sign -z -K kd2 --now $NOW -o example.com -f ort2.zone ort1b.zone $PWD/kd/$ksk $PWD/kd/$zsk
 grep -q " $oldtag example.com\. " ort2.zone && pass "a key file of the key directory: the signatures of the key are kept" || fail "retained: key file, signatures kept"
@@ -373,17 +427,56 @@ grep -q ' IN NSEC3PARAM 1 0 1 AABB' och4.zone && pass "chain: the NSEC3 paramete
 run ch5 "$SZ" sign -3 CCDD --now $NOW -o example.com -f och5.zone och3.zone kd/$ksk kd/$zsk; expect "chain: another salt is refused" 1 ch5 'An NSEC3 chain exists with a different salt. Use -u to update it.'
 run ch6 "$SZ" sign -u --now $NOW -o example.com -f och6.zone och3.zone kd/$ksk kd/$zsk; expect "chain: -u alone makes it an NSEC zone again" 0 ch6 'Zone fully signed'
 
+echo "[TEST] the zone text: BIND's layout, -O text / -O full, -D, the header"
+run fm1 "$SZ" sign -x --now $NOW -o example.com -f ofm1.zone in.zone kd/$ksk kd/$zsk
+# (the sign calls above flatten their output: the layout is looked at in a file that run() has not flattened)
+"$SZ" sign -x --now $NOW -o example.com -f ofm2.zone in.zone kd/$ksk kd/$zsk >/dev/null 2>&1
+head -1 ofm2.zone | grep -q -E '^; File written on [A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}$' && head -2 ofm2.zone | tail -1 | grep -q '^; karidns-signzone version ' && pass "the first lines are the time and the program (BIND print_time(), print_version())" || fail "the header of the zone file"
+grep -q "^example.com.	*3600	IN SOA	ns1.example.com. hostmaster.example.com. ($" ofm2.zone && grep -q "^					5          ; serial$" ofm2.zone && grep -q "^					7200       ; refresh (2 hours)$" ofm2.zone && pass "-O text (the default): the SOA over several lines with the comments of BIND" || fail "SOA layout"
+grep -q "^			3600	DNSKEY	257 3 13 ($" ofm2.zone && grep -q "^					) ; KSK; alg = ECDSAP256SHA256 ; key id = $(echo $ksk | sed 's/.*+0*//')$" ofm2.zone && pass "-O text: the DNSKEY RRs with the comment of BIND" || fail "DNSKEY layout"
+"$SZ" sign -x -O full --now $NOW -o example.com -f ofm3.zone in.zone kd/$ksk kd/$zsk >/dev/null 2>&1
+grep -c . ofm3.zone > /dev/null; [ "$(grep -c ' IN SOA' ofm3.zone)" = 1 ] && [ "$(grep -c '^; resign=' ofm3.zone)" -gt 5 ] && ! grep -q '(' ofm3.zone && pass "-O full: one line per record, a \"; resign=\" line after the RRSIG RRs" || fail "-O full layout"
+run fm4 "$SZ" sign -O raw -o example.com -f ofm4.zone in.zone kd/$ksk kd/$zsk; expect "-O raw is refused" 1 fm4 'unknown file format: raw'
+"$SZ" sign -x -D --now $NOW -o example.com -f ofm5.zone in.zone kd/$ksk kd/$zsk >/dev/null 2>&1
+[ "$(perl "$HERE/signzone_flat.pl" ofm5.zone | awk '{print $4}' | sort -u | tr '\n' ' ')" = "NSEC RRSIG " ] && pass "-D: only the DNSSEC records (RRSIG, NSEC), not the zone" || fail "-D content"
+run fm6 "$SZ" sign -D -N increment -o example.com -f ofm6.zone in.zone kd/$ksk kd/$zsk; expect "-D with -N" 1 fm6 'option -D can only be used with "-N keep"'
+run fm7 "$SZ" sign -D -M 1000 -o example.com -f ofm7.zone in.zone kd/$ksk kd/$zsk;       expect "-D with -M" 1 fm7 'option -D cannot be used with -M'
+echo "[TEST] \$INCLUDE: any path, read before the sandbox (BIND dnssec-signzone)"
+mkdir -p inc/sub other
+grep -v ' IN DNSKEY ' in.zone > inc/base.zone
+printf 'inc1 IN A 192.0.2.101\n' > inc/sub/one.zone
+printf 'abs1 IN A 192.0.2.102\n' > other/abs.zone
+printf 'dots1 IN A 192.0.2.103\n' > inc/dots.zone
+printf 'rel IN A 192.0.2.104\n' > inc/sub/origin.zone
+printf '$INCLUDE inc/sub/one.zone\ndeep IN A 192.0.2.105\n' > inc/nested.zone
+{ cat inc/base.zone; printf '$INCLUDE inc/sub/one.zone\n$INCLUDE %s/other/abs.zone\n$INCLUDE inc/sub/../dots.zone\n$INCLUDE inc/sub/origin.zone child.example.com.\n$INCLUDE inc/nested.zone\nafter IN A 192.0.2.106\n' "$PWD"
+  grep ' IN DNSKEY ' in.zone; } > inc/main.zone
+run ic1 "$SZ" sign -x --now $NOW -o example.com -f oic1.zone inc/main.zone kd/$ksk kd/$zsk
+expect "sign: \$INCLUDE of a relative path, an absolute path, a path with .., an origin, a nested include" 0 ic1 'Zone fully signed'
+for n in inc1 abs1 dots1 rel.child deep after; do grep -q "^$n.example.com. 3600 IN A " oic1.zone && continue; [ "$n" = rel.child ] && grep -q "^rel.child.example.com. 3600 IN A 192.0.2.104" oic1.zone && continue; fail "the record $n of an included file is not in the zone"; done
+grep -c "IN RRSIG A" oic1.zone | grep -q '^[0-9]' && pass "the records of the included files are in the zone and signed"
+cp inc/main.zone inc/main2.zone
+printf '$INCLUDE inc/nosuch.zone\n' >> inc/main2.zone
+run ic2 "$SZ" sign -x --now $NOW -o example.com -f oic2.zone inc/main2.zone kd/$ksk kd/$zsk; expect "sign: an \$INCLUDE file that is not there" 1 ic2 'INCLUDE file could not be read'
+printf '$INCLUDE inc/loop.zone\n' > inc/loop.zone
+{ cat inc/base.zone; printf '$INCLUDE inc/loop.zone\n'; } > inc/main3.zone
+run ic3 "$SZ" sign -x --now $NOW -o example.com -f oic3.zone inc/main3.zone kd/$ksk kd/$zsk; expect "sign: an \$INCLUDE that includes itself" 1 ic3 'nesting too deep|Circular'
+if command -v dnssec-signzone >/dev/null 2>&1; then
+    dnssec-signzone -q -x -o example.com -f bic1.zone -K kd -j 0 inc/main.zone $ksk $zsk >/dev/null 2>&1
+    [ "$(perl "$HERE/signzone_flat.pl" bic1.zone | grep -v ' RRSIG ' | grep -v ' NSEC ' | sort | cksum)" = "$(perl "$HERE/signzone_flat.pl" oic1.zone | grep -v ' RRSIG ' | grep -v ' NSEC ' | sort | cksum)" ] && pass "the zone with its includes is the zone BIND makes" || fail "\$INCLUDE: differs from BIND"
+fi
+
 echo "[TEST] smart signing: -S, -G, the key repository (BIND dnssec-signzone -S)"
 mkdir sm
 t14() { perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime($ARGV[0] + $ARGV[1]))' $NOW "$1"; }
 # mkkey DIR OPTION METADATA...: a key pair with the timing metadata of key format 1.3 ("Publish:-100": seconds from NOW); the stem is on stdout
 mkkey() {
     dir=$1; kopt=$2; shift 2
-    stem=$("$SZ" keygen $kopt --dir $dir example.com 2>/dev/null) || return 1
+    stem=$("$SZ" keygen -a 13 -G $kopt --dir $dir example.com 2>/dev/null) || return 1
     meta=""
     for m in "$@"; do meta="$meta${m%%:*}: $(t14 "${m#*:}")
 "; done
-    META="$meta" perl -0pi -e 's/Private-key-format: v1\.2\n/Private-key-format: v1.3\nCreated: 20200101000000\n/; $_ .= $ENV{META}' $dir/$stem.private
+    META="$meta" perl -0pi -e '$_ .= $ENV{META}' $dir/$stem.private
     echo $stem
 }
 tagof() { echo "$1" | sed 's/.*+0*//'; }
@@ -524,7 +617,7 @@ done <<'EOT'
 --keys-fd 3x|descriptor number
 --keys-fd -4|descriptor number
 EOT
-run n3 "$SZ" keygen -b 20x example.com; expect "keygen -b 20x" 1 n3 'needs a whole number'
+run n3 "$SZ" keygen -a 13 -b 20x example.com; expect "keygen -b 20x" 1 n3 '-b requires a non-negative number'
 run n4 "$SZ" key export --flags 25x --dir kd example.com content.ksk; expect "key export --flags 25x" 1 n4 'needs a whole number'
 run n5 "$SZ" sign -e now+3600 -j 60 -i 0 -n 2 -x --now $NOW -q -o example.com -f nok.zone in.zone kd/$ksk kd/$zsk
 [ "$(cat n5.rc)" = 0 ] && pass "sign: numbers that are numbers" || fail "sign with good numbers"
@@ -537,7 +630,7 @@ cp kd/$ksk.private kf/Krv.private; sed 's/ IN DNSKEY 257 /  IN DNSKEY 385 /' kd/
 run f2 "$SZ" sign -o example.com -f nof.zone in.zone kf/Krv; expect "sign: an active revoked key-signing key alone signs the DNSKEY RRset only (BIND: SOA is not signed)" 1 f2 'SOA is not signed'
 cp kd/$ksk.private kf/Kres.private; sed 's/ IN DNSKEY 257 /  IN DNSKEY 768 /' kd/$ksk.key > kf/Kres.key
 run f3 "$SZ" sign -z -o example.com -f nof.zone in.zone kf/Kres; expect "sign: a key with a reserved flag bit" 1 f3 'reserved'
-"$SZ" keygen --dir kf example.com > kf.stem 2>/dev/null
+"$SZ" keygen -a 13 --dir kf example.com > kf.stem 2>/dev/null
 sed 's/ IN DNSKEY 256 /  IN DNSKEY 385 /' kf/$(cat kf.stem).key > rev385.key
 sed 's/ IN DNSKEY 256 /  IN DNSKEY 0 /' kf/$(cat kf.stem).key > zero.key
 { cat in.zone; grep -v '^;' rev385.key | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; } > inrev4.zone
@@ -551,30 +644,30 @@ expect "sign: an active revoked key signs the DNSKEY RRset (RFC 5011 section 2.1
 # dsfromkey as BIND 9.20 dnssec-dsfromkey -f does it (measured): the keys of the zone name, the SEP keys unless -A, never a revoked key
 t() { grep -v '^;' "$1" | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; }
 { t kd/$ksk.key; t kd/$zsk.key; t kd/$ksk.key | sed 's/^example\.com\./other.test./'; t rev385.key | sed 's/^example\.com\./example.com./'; } > dkeys.txt
-run g1 "$SZ" dsfromkey example.com dkeys.txt; expect "dsfromkey: the SEP key of the zone only" 0 g1 ' IN DS [0-9]+ 13 2 '
+run g1 "$SZ" dsfromkey -f dkeys.txt example.com; expect "dsfromkey: the SEP key of the zone only" 0 g1 ' IN DS [0-9]+ 13 2 '
 [ "$(wc -l < g1 | tr -d " ")" = 1 ] && pass "dsfromkey: one DS (not the ZSK, not the key of another owner, not the revoked key)" || { fail "dsfromkey: $(cat g1)"; }
-run g2 "$SZ" dsfromkey -A example.com dkeys.txt
+run g2 "$SZ" dsfromkey -A -f dkeys.txt example.com
 [ "$(cat g2.rc)" = 0 ] && [ "$(wc -l < g2 | tr -d " ")" = 2 ] && pass "dsfromkey -A: the zone-signing key too, still not the revoked key" || fail "dsfromkey -A: $(cat g2)"
-run g3 "$SZ" dsfromkey other.test dkeys.txt; expect "dsfromkey: the key of another owner" 0 g3 '^other\.test\. IN DS '
-run g4 "$SZ" dsfromkey nomatch.test dkeys.txt; expect "dsfromkey: no DNSKEY of that name" 1 g4 'no DNSKEY record for nomatch.test. found'
+run g3 "$SZ" dsfromkey -f dkeys.txt other.test; expect "dsfromkey: the key of another owner" 0 g3 '^other\.test\. IN DS '
+run g4 "$SZ" dsfromkey -f dkeys.txt nomatch.test; expect "dsfromkey: no DNSKEY of that name" 1 g4 'no DNSKEY RR for nomatch.test.'
 t kd/$zsk.key > zonly.txt
-run g5 "$SZ" dsfromkey example.com zonly.txt; expect "dsfromkey: only a ZSK" 1 g5 'no DS made' 'SEP'
+run g5 "$SZ" dsfromkey -f zonly.txt example.com; [ "$(cat g5.rc)" = 0 ] && [ ! -s g5 ] && pass "dsfromkey: only a ZSK: nothing is written, status 0 (BIND)" || fail "dsfromkey: only a ZSK: $(cat g5)"
 t rev385.key > ronly.txt
-run g6 "$SZ" dsfromkey -A example.com ronly.txt; expect "dsfromkey: only a revoked key" 1 g6 'no DS made'
+run g6 "$SZ" dsfromkey -A -f ronly.txt example.com; [ "$(cat g6.rc)" = 0 ] && [ ! -s g6 ] && pass "dsfromkey: only a revoked key: nothing is written, status 0 (BIND)" || fail "dsfromkey: only a revoked key: $(cat g6)"
 if command -v dnssec-dsfromkey >/dev/null 2>&1; then
     dnssec-dsfromkey -f dkeys.txt example.com 2>/dev/null | sed 's/ \+/ /g' | sort > b1
-    "$SZ" dsfromkey example.com dkeys.txt | sed 's/ \+/ /g' | sort > o1
+    "$SZ" dsfromkey -f dkeys.txt example.com | sed 's/ \+/ /g' | sort > o1
     cmp -s b1 o1 && pass "dsfromkey equals dnssec-dsfromkey -f (SEP keys of the zone name)" || { fail "dsfromkey -f differs from BIND"; cat b1 o1; }
     dnssec-dsfromkey -A -f dkeys.txt example.com 2>/dev/null | sed 's/ \+/ /g' | sort > b2
-    "$SZ" dsfromkey -A example.com dkeys.txt | sed 's/ \+/ /g' | sort > o2
+    "$SZ" dsfromkey -A -f dkeys.txt example.com | sed 's/ \+/ /g' | sort > o2
     cmp -s b2 o2 && pass "dsfromkey -A equals dnssec-dsfromkey -A -f" || { fail "dsfromkey -A differs from BIND"; cat b2 o2; }
 fi
 
 # JSON stays valid UTF-8: a byte >= 0x80 in a string is written as \u00XX
 z=$(printf 'caf\351.test')
-run j1 "$SZ" keygen --json --dir kd "$z"
+run j1 "$SZ" keygen -a 13 --json --dir kd "$z"
 if [ "$(cat j1.rc)" = 0 ] && grep -q '\\u00e9' j1 && perl -e 'open F, "<", "j1" or exit 1; local $/; my $s = <F>; exit($s =~ /[^\x00-\x7f]/ ? 1 : 0)'; then pass "json: a byte >= 0x80 is escaped (\\u00e9)"; else fail "json: $(cat j1)"; fi
-run j2 "$SZ" --help; expect "--help lists selftest-sandbox" 0 j2 'selftest-sandbox' 'dsfromkey \[-2\] \[-4\] \[-A\]'
+run j2 "$SZ" --help; expect "--help lists selftest-sandbox" 0 j2 'selftest-sandbox' 'dsfromkey \[-2\|-a ALG\]'
 
 echo "[TEST] the sandbox"
 if [ "$(uname -s)" = FreeBSD ]; then

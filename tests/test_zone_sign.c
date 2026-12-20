@@ -32,6 +32,7 @@
 #include "dns_zone_canon.h"
 #include "dns_zone_dnssec.h"
 #include "dns_zone_dnssec_verify.h"
+#include "dns_zone_masterfmt.h"
 #include "dns_zone_parser.h"
 #include "dns_zone_rows.h"
 #include "dns_zone_sign.h"
@@ -1988,7 +1989,7 @@ static void test_classification(void) {
         "a.b.c IN TXT \"ent\"\n";
     /* NSEC: names with a record: the apex, a.b.c, dn, d.e, ns1, sec, sub (b.c, c and e are empty non-terminals, ns.sub and under.dn are occluded) */
     static const char want_nsec[] =
-        "example.com. NS\nexample.com. SOA\nexample.com. NSEC\nexample.com. DNSKEY\n"
+        "example.com. SOA\nexample.com. NS\nexample.com. NSEC\nexample.com. DNSKEY\n"
         "a.b.c.example.com. TXT\na.b.c.example.com. NSEC\n"
         "dn.example.com. DNAME\ndn.example.com. NSEC\n"
         "d.e.example.com. NSEC\n"
@@ -2809,8 +2810,203 @@ static void test_smart(void) {
         free(sc.out.p);
         free(without);
     }
+    {   /* dnssec-keygen -S: a key that takes over from a key whose signature of the RRset is kept does not sign it (BIND signset(); the signatures made in the same run do not count) */
+        reset_keys();
+        size_t pk = add_gen(13, 257, true, true), p1 = add_gen(13, 256, true, true), p2 = add_gen(13, 256, true, true);
+        g_zk[p1].meta.major = g_zk[p2].meta.major = 1;
+        g_zk[p1].meta.minor = g_zk[p2].meta.minor = 3;
+        g_zk[p1].meta.has_succ = true; g_zk[p1].meta.succ = g_zk[p2].tag;
+        g_zk[p2].meta.has_pred = true; g_zk[p2].meta.pred = g_zk[p1].tag;
+        zs_params_t q;
+        base_params(&q, pk, 3);
+        q.mode = ZS_MODE_DEFAULT;
+        sc = (sinkc_t){ 0 };
+        CHECK(do_sign(ZSMALL, "example.com.", &q, &sc, &st, err, sizeof(err)) == 0);
+        CHECK(who(sc.out.p, "SOA", &g_zk[p1]) == 1 && who(sc.out.p, "SOA", &g_zk[p2]) == 1);        /* a new zone: both sign */
+        free(sc.out.p);
+        base_params(&q, pk, 2);                                         /* the keys before the successor */
+        q.mode = ZS_MODE_DEFAULT;
+        sc = (sinkc_t){ 0 };
+        CHECK(do_sign(ZSMALL, "example.com.", &q, &sc, &st, err, sizeof(err)) == 0);
+        char *first = sc.out.p;
+        base_params(&q, pk, 3);
+        q.mode = ZS_MODE_DEFAULT;
+        sc = (sinkc_t){ 0 };
+        CHECK(do_sign(first, "example.com.", &q, &sc, &st, err, sizeof(err)) == 0);
+        CHECK(who(sc.out.p, "SOA", &g_zk[p1]) == 1 && who(sc.out.p, "SOA", &g_zk[p2]) == 0 && who(sc.out.p, "DNSKEY", &g_zk[p2]) == 1);     /* (the DNSKEY RRset: no such rule) */
+        free(sc.out.p);
+        g_zk[p2].meta.pred = (uint32_t)g_zk[p1].tag + 1;                 /* not the key it says: no skipping */
+        sc = (sinkc_t){ 0 };
+        CHECK(do_sign(first, "example.com.", &q, &sc, &st, err, sizeof(err)) == 0 && who(sc.out.p, "SOA", &g_zk[p2]) == 1);
+        free(sc.out.p);
+        g_zk[p2].meta.pred = g_zk[p1].tag;
+        g_zk[p1].meta.succ = g_zk[p2].tag + 1;                           /* the key before does not say it is followed by this key */
+        sc = (sinkc_t){ 0 };
+        CHECK(do_sign(first, "example.com.", &q, &sc, &st, err, sizeof(err)) == 0 && who(sc.out.p, "SOA", &g_zk[p2]) == 1);
+        free(sc.out.p);
+        free(first);
+    }
     free(signed1);
     reset_keys();
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+/* the zone text of BIND (dns_zone_masterfmt.c): the expected text is what BIND 9.20.30 wrote for the same records (measured) */
+/* ---------------------------------------------------------------------------------------------- */
+
+typedef struct { const char *owner; unsigned ttl; const char *type, *rdata; } fmtrr_t;
+
+static char *fmt_run(bool full, bool per_rrset, const fmtrr_t *rr, size_t n) {
+    char *buf = NULL;
+    size_t len = 0;
+    FILE *f = open_memstream(&buf, &len);
+    CHECK(f);
+    zmf_t w;
+    zmf_init(&w, f, full, per_rrset);
+    for (size_t i = 0; i < n; i++) CHECK(zmf_rr(&w, rr[i].owner, rr[i].ttl, rr[i].type, rr[i].rdata) == 0);
+    CHECK(zmf_finish(&w) == 0);
+    zmf_free(&w);
+    CHECK(fclose(f) == 0);
+    return buf;
+}
+
+#define KEY_B64 "YFaN759gzj8IbgkeBdkQScg1M0iMSeyIKlCmac8f6UtmnWmplXUhd++2hz5Can7vGRZ40uSnSCWYEj0rtjUGlw=="
+
+static void test_masterfmt(void) {
+    printf("[TEST] the zone text of BIND 9.20: the columns of dns_master_style_explicitttl and _full, the multi-line RDATA, the comments, \"; resign=\"...\n");
+    static const fmtrr_t rrs[] = {
+        { "example.com.", 3600, "SOA", "ns1.example.com. hostmaster.example.com. 4294967295 30 90 1209600 86401" },
+        { "example.com.", 3600, "NS", "ns1.example.com." },
+        { "example.com.", 3600, "DNSKEY", "256 3 13 " KEY_B64 },
+        { "example.com.", 3600, "DNSKEY", "257 3 13 " KEY_B64 },
+        { "example.com.", 3600, "RRSIG", "DNSKEY 13 2 3600 20270119073337 20261220073337 8502 example.com. AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHHIIIIJJJJKKKKLLLLMMMMNNNNOOOO" },
+        { "example.com.", 0, "NSEC3PARAM", "1 0 0 AABB" },
+        { "www.example.com.", 3600, "A", "192.0.2.10" },
+        { "www.example.com.", 3600, "A", "192.0.2.11" },
+        { "www.example.com.", 3600, "AAAA", "2001:db8:0:0:1:0:0:1" },
+        { "www.example.com.", 3600, "TXT", "\"a b\" \"c\"" },
+        { "ds.example.com.", 3600, "NS", "ns.o." },
+        { "ds.example.com.", 3600, "DS", "12345 13 2 abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789" },
+        { "unk.example.com.", 3600, "TYPE65280", "\\# 40 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728" },
+        { "unk2.example.com.", 3600, "TYPE65281", "\\# 0" },
+        { "0SC7QSHREK878FCMNAG1U0OOENSTF0RP.example.com.", 300, "NSEC3", "1 0 0 AABB 77FPMGRBGLUHUSJ90R2QSMB0913RT8E8 A RRSIG CAA" },
+        { "a.example.com.", 300, "NSEC", "b.example.com. A RRSIG NSEC" },
+    };
+    char *t = fmt_run(false, false, rrs, sizeof(rrs) / sizeof(rrs[0]));
+    const char *want =
+        "example.com.\t\t3600\tIN SOA\tns1.example.com. hostmaster.example.com. (\n"
+        "\t\t\t\t\t4294967295 ; serial\n"
+        "\t\t\t\t\t30         ; refresh (30 seconds)\n"
+        "\t\t\t\t\t90         ; retry (1 minute 30 seconds)\n"
+        "\t\t\t\t\t1209600    ; expire (2 weeks)\n"
+        "\t\t\t\t\t86401      ; minimum (1 day 1 second)\n"
+        "\t\t\t\t\t)\n"
+        "\t\t\t3600\tNS\tns1.example.com.\n"
+        "\t\t\t3600\tDNSKEY\t256 3 13 (\n"
+        "\t\t\t\t\tYFaN759gzj8IbgkeBdkQScg1M0iMSeyIKlCm\n"
+        "\t\t\t\t\tac8f6UtmnWmplXUhd++2hz5Can7vGRZ40uSn\n"
+        "\t\t\t\t\tSCWYEj0rtjUGlw==\n"
+        "\t\t\t\t\t) ; ZSK; alg = ECDSAP256SHA256 ; key id = 38234\n"
+        "\t\t\t3600\tDNSKEY\t257 3 13 (\n"
+        "\t\t\t\t\tYFaN759gzj8IbgkeBdkQScg1M0iMSeyIKlCm\n"
+        "\t\t\t\t\tac8f6UtmnWmplXUhd++2hz5Can7vGRZ40uSn\n"
+        "\t\t\t\t\tSCWYEj0rtjUGlw==\n"
+        "\t\t\t\t\t) ; KSK; alg = ECDSAP256SHA256 ; key id = 38235\n"
+        "\t\t\t3600\tRRSIG\tDNSKEY 13 2 3600 (\n"
+        "\t\t\t\t\t20270119073337 20261220073337 8502 example.com.\n"
+        "\t\t\t\t\tAAAABBBBCCCCDDDDEEEEFFFFGGGGHHHHIIII\n"
+        "\t\t\t\t\tJJJJKKKKLLLLMMMMNNNNOOOO )\n"
+        "\t\t\t0\tNSEC3PARAM 1 0 0 AABB\n"
+        "www.example.com.\t3600\tIN A\t192.0.2.10\n"
+        "\t\t\t3600\tIN A\t192.0.2.11\n"
+        "\t\t\t3600\tAAAA\t2001:db8::1:0:0:1\n"
+        "\t\t\t3600\tTXT\t\"a b\" \"c\"\n"
+        "ds.example.com.\t\t3600\tIN NS\tns.o.\n"
+        "\t\t\t3600\tDS\t12345 13 2 (\n"
+        "\t\t\t\t\tABCDEF0123456789ABCDEF0123456789ABCD\n"
+        "\t\t\t\t\tEF0123456789ABCDEF0123456789 )\n"
+        "unk.example.com.\t3600\tIN TYPE65280 \\# 40 ( 0102030405060708090A0B0C0D0E0F101112\n"
+        "\t\t\t\t\t131415161718191A1B1C1D1E1F2021222324\n"
+        "\t\t\t\t\t25262728 )\n"
+        "unk2.example.com.\t3600\tIN TYPE65281 \\# 0\n"
+        "0SC7QSHREK878FCMNAG1U0OOENSTF0RP.example.com. 300 IN NSEC3 1 0 0 AABB (\n"
+        "\t\t\t\t\t77FPMGRBGLUHUSJ90R2QSMB0913RT8E8\n"
+        "\t\t\t\t\tA RRSIG\n"
+        "\t\t\t\t\tCAA )\n"
+        "a.example.com.\t\t300\tIN NSEC\tb.example.com. A RRSIG NSEC\n";
+    if (strcmp(t, want) != 0) fprintf(stderr, "--- got\n%s--- want\n%s", t, want);
+    CHECK(strcmp(t, want) == 0);
+    free(t);
+    /* the one-line style: the owner and the class on every line, the words of base64 and hex are 56 characters, "; resign=" after the RRSIG RRs */
+    static const fmtrr_t rr2[] = {
+        { "example.com.", 3600, "DNSKEY", "256 3 13 " KEY_B64 },
+        { "example.com.", 3600, "RRSIG", "DNSKEY 13 2 3600 20270119073337 20261220073337 8502 example.com. AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHHIIIIJJJJKKKKLLLLMMMMNNNNOOOOPPPPQQQQRRRRSSSSTTTT" },
+        { "example.com.", 3600, "RRSIG", "DNSKEY 13 2 3600 20270119073300 20261220073337 38234 example.com. AAAA" },
+        { "ds.example.com.", 3600, "DS", "12345 13 2 abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" },
+        { "ds.example.com.", 3600, "RRSIG", "DS 13 3 3600 20270119073337 20261220073337 38234 example.com. AAAA" },
+        { "ds.example.com.", 300, "SOA", "ns1.example.com. hostmaster.example.com. 1 2 3 4 5" },
+        { "1.example.com.", 300, "NSEC3", "1 1 2 - 77FPMGRBGLUHUSJ90R2QSMB0913RT8E8 A RRSIG CAA" },
+        { "unk.example.com.", 3600, "TYPE65280", "\\# 4 01020304" },
+    };
+    t = fmt_run(true, false, rr2, sizeof(rr2) / sizeof(rr2[0]));
+    want =
+        "example.com.\t\t\t\t      3600 IN DNSKEY\t256 3 13 YFaN759gzj8IbgkeBdkQScg1M0iMSeyIKlCmac8f6UtmnWmplXUhd++2 hz5Can7vGRZ40uSnSCWYEj0rtjUGlw==\n"
+        "example.com.\t\t\t\t      3600 IN RRSIG\tDNSKEY 13 2 3600 20270119073337 20261220073337 8502 example.com. AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHHIIIIJJJJKKKKLLLLMMMMNNNN OOOOPPPPQQQQRRRRSSSSTTTT\n"
+        "example.com.\t\t\t\t      3600 IN RRSIG\tDNSKEY 13 2 3600 20270119073300 20261220073337 38234 example.com. AAAA\n"
+        "; resign=20270119073300\n"
+        "ds.example.com.\t\t\t\t      3600 IN DS\t12345 13 2 ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF01 23456789ABCDEF0123456789ABCDEF0123456789ABCDEF\n"
+        "ds.example.com.\t\t\t\t      3600 IN RRSIG\tDS 13 3 3600 20270119073337 20261220073337 38234 example.com. AAAA\n"
+        "; resign=20270119073337\n"
+        "ds.example.com.\t\t\t\t      300 IN SOA\tns1.example.com. hostmaster.example.com. 1 2 3 4 5\n"
+        "1.example.com.\t\t\t\t      300 IN NSEC3\t1 1 2 - 77FPMGRBGLUHUSJ90R2QSMB0913RT8E8 A RRSIG CAA\n"
+        "unk.example.com.\t\t\t      3600 IN TYPE65280\t\\# 4 01020304\n";
+    if (strcmp(t, want) != 0) fprintf(stderr, "--- got\n%s--- want\n%s", t, want);
+    CHECK(strcmp(t, want) == 0);
+    free(t);
+    /* -D (BIND dumpnode()): the name and the class with every RRset */
+    static const fmtrr_t rr3[] = {
+        { "example.com.", 3600, "RRSIG", "SOA 13 2 3600 20270119073337 20261220073337 38234 example.com. AAAA" },
+        { "example.com.", 3600, "RRSIG", "SOA 13 2 3600 20270119073338 20261220073337 38235 example.com. AAAA" },
+        { "example.com.", 300, "NSEC", "a.example.com. A" },
+    };
+    t = fmt_run(false, true, rr3, 3);
+    want =
+        "example.com.\t\t3600\tIN RRSIG SOA 13 2 3600 (\n\t\t\t\t\t20270119073337 20261220073337 38234 example.com.\n\t\t\t\t\tAAAA )\n"
+        "\t\t\t3600\tIN RRSIG SOA 13 2 3600 (\n\t\t\t\t\t20270119073338 20261220073337 38235 example.com.\n\t\t\t\t\tAAAA )\n"
+        "example.com.\t\t300\tIN NSEC\ta.example.com. A\n";
+    if (strcmp(t, want) != 0) fprintf(stderr, "--- got\n%s--- want\n%s", t, want);
+    CHECK(strcmp(t, want) == 0);
+    free(t);
+    /* the odds: a record whose RDATA is not what its type has stays as it is; revoked keys; a failing write; the dump order of BIND */
+    static const fmtrr_t rr4[] = {
+        { "example.com.", 3600, "SOA", "short" },
+        { "example.com.", 3600, "DNSKEY", "385 3 13 " KEY_B64 },
+        { "example.com.", 3600, "DNSKEY", "384 3 13 " KEY_B64 },
+        { "example.com.", 3600, "DNSKEY", "256 3 13" },
+        { "example.com.", 3600, "RRSIG", "SOA 13 2 3600" },
+        { "example.com.", 3600, "DS", "1 2 3" },
+        { "example.com.", 3600, "NSEC3", "1 0 0 -" },
+        { "example.com.", 3600, "AAAA", "not-an-address" },
+        { "example.com.", 3600, "CDS", "1 2" },
+        { "example.com.", 3600, "TYPE65280", "\\# 3 zz" },
+        { "example.com.", 3600, "NSEC3", "1 0 0 - HASH TYPE9 TYPE300 NOSUCHTYPE" },
+        { "example.com.", 3600, "DNSKEY", "256 3 300 AAAA" },
+        { "soa0.example.com.", 3600, "SOA", "ns. hm. 0 86400 3 4 5" },
+    };
+    t = fmt_run(false, false, rr4, sizeof(rr4) / sizeof(rr4[0]));
+    CHECK(has(t, "\t) ; revoked KSK; alg = ECDSAP256SHA256 ; key id = ") && has(t, "\t) ; ZSK; alg = ECDSAP256SHA256 ; key id = ") && has(t, " SOA\tshort\n") && has(t, "86400      ; refresh (1 day)\n") && has(t, "3          ; retry (3 seconds)\n"));
+    CHECK(has(t, "NSEC3\t1 0 0 -\n") && has(t, "AAAA\tnot-an-address\n") && has(t, "TYPE65280 \\# 3 ( ZZ )\n") && has(t, "DNSKEY\t256 3 13\n") && has(t, "; ZSK; alg = ALG300 ;"));
+    free(t);
+    CHECK(zmf_dump_order(6, false) == 0 && zmf_dump_order(6, true) == 1 && zmf_dump_order(2, false) == 2 && zmf_dump_order(1, false) == 6 && zmf_dump_order(46, true) == 97);
+    zmf_t wf;
+    FILE *devfull = fopen("/dev/full", "w");
+    if (devfull) {
+        setvbuf(devfull, NULL, _IONBF, 0);
+        zmf_init(&wf, devfull, false, false);
+        CHECK(zmf_rr(&wf, "example.com.", 1, "A", "192.0.2.1") == -1 && wf.failed);
+        zmf_free(&wf);
+        fclose(devfull);
+    }
 }
 
 int main(void) {
@@ -2838,6 +3034,7 @@ int main(void) {
     test_verify_modes();
     test_dnskey_input();
     test_smart();
+    test_masterfmt();
     test_chain_rules();
     test_options6();
     test_key_flags();

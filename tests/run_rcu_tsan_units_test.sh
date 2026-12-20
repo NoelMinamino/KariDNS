@@ -60,7 +60,7 @@ run_unit test_zone_sign-tsan "PASSED"
 echo "--- part 1e: karidns-signzone-tsan sign --threads 8"
 SZ="./karidns-signzone-tsan"
 perl -e 'print "\$ORIGIN example.test.\n\$TTL 300\n@ IN SOA ns1 hostmaster 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"; for my $i (1 .. 3000) { printf "h%d IN A 192.0.2.%d\nh%d IN TXT \"t%d\"\n", $i, $i % 250 + 1, $i, $i }' > "$WORK/z.zone"
-if ! "$SZ" keygen --dir "$WORK" --ksk example.test > "$WORK/ksk.stem" 2> "$WORK/keygen.log" || ! "$SZ" keygen --dir "$WORK" example.test > "$WORK/zsk.stem" 2>> "$WORK/keygen.log"; then
+if ! "$SZ" keygen -a 13 --dir "$WORK" --ksk example.test > "$WORK/ksk.stem" 2> "$WORK/keygen.log" || ! "$SZ" keygen -a 13 --dir "$WORK" example.test > "$WORK/zsk.stem" 2>> "$WORK/keygen.log"; then
     echo "FAIL: keygen of karidns-signzone-tsan"; cat "$WORK/keygen.log"; exit 1
 fi
 for chain in --nsec --nsec3; do
