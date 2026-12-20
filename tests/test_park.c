@@ -1238,16 +1238,18 @@ static void test_attach_adopt(void) {
   park_attach_req_t q;
   CHECK(!park_attach_next(&q));
   CHECK(park_attach_room(13) && !park_attach_room(-1) && !park_attach_room(PARK_MAX_WORKERS));
+  /* (one request at a time: the order of two requests made with the clock depends on their age, newest first past PARK_ATT_BEHIND_MS, which a slow (instrumented, loaded) run cannot promise) */
   CHECK(park_attach_adopt(13, 7, 424242));
-  CHECK(park_attach_zid(13, 7, 1));
   CHECK(park_attach_next(&q) && q.adopt && !q.by_name && q.sview == 7 && q.zid == 424242 && q.worker == 13);        /* (the flag is not part of the view's id) */
+  CHECK(park_attach_zid(13, 7, 1));
   CHECK(park_attach_next(&q) && !q.adopt && q.sview == 7 && q.zid == 1 && q.worker == 13);
   CHECK(!park_attach_next(&q));
-  /* a full ring has no room, and the adoption is refused like any other request; room is back when a request is taken */
-  for (int i = 0; i < PARK_ATTACH_RING; i++) CHECK(park_attach_zid(13, 7, (uint32_t)i));
+  /* a full ring has no room, and the adoption is refused like any other request; room is back when the oldest request is taken (one time for all, as test_attach_ring(): a slow fill is not "behind",
+   * whose newest-first take leaves the oldest at the tail and the ring full) */
+  for (int i = 0; i < PARK_ATTACH_RING; i++) CHECK(park_attach_zid_at(13, 7, (uint32_t)i, false, 0));
   CHECK(!park_attach_room(13) && !park_attach_adopt(13, 7, 5));
-  CHECK(park_attach_next(&q) && park_attach_room(13) && park_attach_adopt(13, 7, 5));
-  while (park_attach_next(&q)) {}
+  CHECK(park_attach_next_at(&q, 0) && q.zid == 0 && park_attach_room(13) && park_attach_adopt(13, 7, 5));
+  while (park_attach_next_at(&q, 0)) {}
   CHECK(!park_attach_pending());
   /* a request by name and a request of the by_name kind never carry the flag */
   CHECK(park_attach_request_any("v1", "adopt.test.") && park_attach_next(&q) && !q.adopt && q.by_name);
