@@ -191,6 +191,8 @@ typedef struct zs_ctx {
     size_t nown;
     const zs_key_t *keys;      /* the keys that sign: p->keys, or own */
     size_t nkeys;
+    bool zone_pub;             /* the DNSKEY RRset has a zone key of an algorithm BIND reads: it is in BIND's key list, a public key at least (zone_keys()) */
+    bool nokeys;               /* BIND's key list is empty: no key signs, none named, none in the DNSKEY RRset (BIND nokeys: "No signing keys specified or found.", no dsset-) */
     bool ksk_of_alg[256];      /* a key-signing key (SEP flag, or -k) that is not revoked exists for the algorithm: among the keys, the DNSKEY RRset */
     zs_kn_t *kn;               /* the keys that signatures of the input may name */
     size_t nkn;
@@ -850,6 +852,23 @@ static bool find_apex_soa(zs_ctx_t *c) {
 
 /* a key-signing key as BIND counts it (dnssec-signzone isksk()): the SEP flag, or named with -k */
 static bool key_is_ksk(const zs_key_t *k) { return (k->flags & ZD_KEYFLAG_SEP) || k->ksk_forced; }
+/* BIND 9.20 is_zone_key() (dnssec.c): the Zone Key bit and not the bit beside it (DNS_KEYFLAG_OWNERMASK: RFC 2535 section 3.1.2, reserved in RFC 4034 section 2.1.1) */
+static bool zone_key_flags(unsigned fl) { return (fl & 0x0300u) == ZD_KEYFLAG_ZONE; }
+/* RFC 4034 section 6.3 over the RDATA of two DNSKEY RRs (zone_canon_rr_t *const *) */
+static int dk_rdata_cmp(const void *a, const void *b) {
+    size_t al, bl;
+    const uint8_t *ar = zd_rr_rdata(*(const zone_canon_rr_t *const *)a, &al), *br = zd_rr_rdata(*(const zone_canon_rr_t *const *)b, &bl);
+    int r = memcmp(ar, br, al < bl ? al : bl);
+    return r ? r : (al > bl) - (al < bl);
+}
+/* the DNSKEY RRs of the input in BIND's order (canonical), malloc'ed; NULL when memory runs out */
+static const zone_canon_rr_t **dk_sorted(const zs_ctx_t *c) {
+    const zone_canon_rr_t **o = malloc((c->n_dk_in ? c->n_dk_in : 1) * sizeof(*o));
+    if (!o) return NULL;
+    for (size_t i = 0; i < c->n_dk_in; i++) o[i] = &c->dk_in[i];
+    qsort(o, c->n_dk_in, sizeof(*o), dk_rdata_cmp);
+    return o;
+}
 
 /* The keys that sign, the keys the zone has, and the roles (BIND 9.20 dnssec-signzone main(): loadzonekeys(), loadexplicitkeys(), warnifallksk()).  Called when the zone is read. */
 /* The chain the zone will have (BIND 9.20 dnssec-signzone set_nsec3params(), remove_records()): what the input has and what is asked for */
@@ -951,14 +970,13 @@ static bool resolve_chain(zs_ctx_t *c) {
     if (!p->nsec3 && c->in_n3p_any && !p->update_chain) { emsg(c->err, c->errlen, "Zone contains NSEC3 chains.  Use -u to update to NSEC."); return false; }
     if (!p->nsec3) { p->optout = false; p->salt_len = 0; p->iterations = 0; }
     if (!p->nsec3 || p->optout_set || !c->in_n3_flags_known) c->n3_flags = p->optout ? 1 : 0;
-    if (p->nsec3 && p->iterations > ZS_NSEC3_MAX_ITERATIONS) { emsg(c->err, c->errlen, "NSEC3 iterations too big.  Maximum iterations allowed %d.", ZS_NSEC3_MAX_ITERATIONS); return false; }
     return true;
 }
 
 /* BIND 9.20 dnssec-signzone writeset(): the keys of the key list (the keys that sign or are named, the keys of the DNSKEY RRset) that are not revoked; a key that is not a key-signing key only
  * when no key-signing key of its algorithm is there beside a zone-signing key.  The sink gets the DNSKEY RDATA of each, then a call with NULL. */
 static bool emit_dskeys(zs_ctx_t *c) {
-    if (!c->sink->dskey || c->nkeys == 0) return true;
+    if (!c->sink->dskey || c->nokeys) return true;
     uint32_t ttl = c->soa_ttl < c->soa_minimum ? c->soa_ttl : c->soa_minimum;                  /* BIND zone_soa_min_ttl */
     if (c->p->maxttl_set && ttl > c->p->maxttl) ttl = c->p->maxttl;
     size_t cap = c->nkeys + c->n_dk_in + 1, n = 0;
@@ -969,16 +987,24 @@ static bool emit_dskeys(zs_ctx_t *c) {
         l[n].rd = k->dnskey; l[n].len = k->dnskey_len; l[n].alg = k->alg; l[n].tag = k->tag; l[n].ksk = key_is_ksk(k); l[n].revoked = (k->flags & ZD_KEYFLAG_REVOKE) != 0;
         n++;
     }
+    /* then the zone keys of the RRset in its order, of the algorithms BIND reads (zone_keys()), as BIND writes them again (dst_key_todns()) */
+    enum { CANON_MAX = 4 + 3 + 5 + 512 };       /* (the longest RSA key BIND reads; the other keys it reads are shorter) */
+    const zone_canon_rr_t **o = dk_sorted(c);
+    uint8_t *canon = malloc((c->n_dk_in ? c->n_dk_in : 1) * (size_t)CANON_MAX);
+    if (!o || !canon) { free(o); free(canon); free(l); emsg(c->err, c->errlen, "out of memory"); return false; }
     for (size_t i = 0; i < c->n_dk_in; i++) {
         size_t rl;
-        const uint8_t *rd = zd_rr_rdata(&c->dk_in[i], &rl);
+        const uint8_t *rd = zd_rr_rdata(o[i], &rl);
         if (rl < 5 || rd[2] != 3) continue;
         uint16_t tag = dns_dnssec_key_tag(rd, rl);
         bool seen = false;
         for (size_t j = 0; j < n; j++) if (l[j].alg == rd[3] && l[j].tag == tag) seen = true;
-        if (seen || !(((unsigned)rd[0] << 8 | rd[1]) & ZD_KEYFLAG_ZONE)) continue;
         unsigned fl = (unsigned)rd[0] << 8 | rd[1];
-        l[n].rd = rd; l[n].len = rl; l[n].alg = rd[3]; l[n].tag = tag; l[n].ksk = (fl & ZD_KEYFLAG_SEP) != 0; l[n].revoked = (fl & ZD_KEYFLAG_REVOKE) != 0;
+        if (seen || !zone_key_flags(fl) || !dns_dnssec_alg_bind_reads(rd[3])) continue;
+        uint8_t *cr = canon + i * (size_t)CANON_MAX;
+        const size_t cl = dns_dnssec_dnskey_bind_canon(rd, rl, cr, CANON_MAX);
+        if (cl == 0) continue;
+        l[n].rd = cr; l[n].len = cl; l[n].alg = rd[3]; l[n].tag = tag; l[n].ksk = (fl & ZD_KEYFLAG_SEP) != 0; l[n].revoked = (fl & ZD_KEYFLAG_REVOKE) != 0;
         n++;
     }
     bool ok = true;
@@ -993,6 +1019,8 @@ static bool emit_dskeys(zs_ctx_t *c) {
         if (c->sink->dskey(c->sink->ud, l[i].rd, l[i].len, ttl) != 0) { emsg(c->err, c->errlen, "the DS set cannot be written"); ok = false; }
     }
     if (ok && c->sink->dskey(c->sink->ud, NULL, 0, ttl) != 0) { emsg(c->err, c->errlen, "the DS set cannot be written"); ok = false; }
+    free(o);
+    free(canon);
     free(l);
     return ok;
 }
@@ -1230,6 +1258,43 @@ out:
     return ok;
 }
 
+/* BIND 9.20 dnssec-signzone loadzonekeys() -> dns_dnssec_keylistfromrdataset(), over the DNSKEY RRset of the zone in BIND's order (canonical, RFC 4034 section 6.3), each RR once:
+ *   - a key of an algorithm BIND implements is read (dns_dnssec_dnskey_bind_error()): one that BIND cannot read stops the run, whatever the mode and the keys named are
+ *     ("failed to load the zone keys: out of range"); the keys of the other algorithms are skipped
+ *   - load (no key named, or -S: the first loadzonekeys() of main()): the private key of each zone key is looked for (keyload; the caller says "error reading ...: file not found" of one
+ *     that is not there, as BIND does, in this order); c->own gets the keys found
+ *   - c->zone_pub: BIND's key list has a key of the RRset (a public one at least: its "No signing keys specified or found." needs the list empty) */
+static bool zone_keys(zs_ctx_t *c, bool load) {
+    const size_t n = c->n_dk_in;
+    const zone_canon_rr_t **o = dk_sorted(c);
+    if (!o) { emsg(c->err, c->errlen, "out of memory"); return false; }
+    bool ok = true;
+    for (size_t i = 0; i < n && ok; i++) {
+        if (i > 0 && dk_rdata_cmp(&o[i - 1], &o[i]) == 0) continue;
+        size_t rl;
+        const uint8_t *rd = zd_rr_rdata(o[i], &rl);
+        if (rl < 4) continue;                                          /* (BIND does not load such a zone) */
+        const unsigned fl = (unsigned)rd[0] << 8 | rd[1];
+        if (dns_dnssec_alg_bind_reads(rd[3])) {
+            const char *e = dns_dnssec_dnskey_bind_error(rd, rl);
+            if (e) { emsg(c->err, c->errlen, "failed to load the zone keys: %s", e); ok = false; continue; }
+            if (zone_key_flags(fl)) c->zone_pub = true;
+        }
+        if (!load || rl < 5 || rl > DNSSEC_DNSKEY_RDATA_MAX || rd[2] != 3 || !zone_key_flags(fl)) continue;      /* (a longer RDATA is no key of an algorithm) */
+        uint16_t tag = dns_dnssec_key_tag(rd, rl);
+        bool seen = false;
+        for (size_t j = 0; j < c->nown; j++) if (c->own[j].alg == rd[3] && c->own[j].tag == tag) seen = true;
+        if (seen) continue;
+        if (c->nown >= ZS_MAX_KEYS) {
+            if (c->p->smart) { emsg(c->err, c->errlen, "more than %d keys in the DNSKEY RRset have a private key", ZS_MAX_KEYS); ok = false; }
+            continue;
+        }
+        if (c->p->keyload(c->p->keyload_ud, rd[3], tag, rd, rl, &c->own[c->nown])) c->nown++;
+    }
+    free(o);
+    return ok;
+}
+
 /* The key list of smart signing, as BIND 9.20 dnssec-signzone main() and build_final_keylist() make it:
  *   1. the keys of the DNSKEY RRset of the zone that have a private key (loadzonekeys(): the key files of the key directory), then the keys named (loadexplicitkeys(): forced to publish and to sign),
  *   2. the key files of the key directory: a key that is not in the list is added to it (and to the DNSKEY RRset when its metadata say publish), a key that is in it takes the metadata of the file:
@@ -1252,23 +1317,12 @@ static bool smart_keys(zs_ctx_t *c) {
     if (!L || !c->kcopy) { free(L); emsg(c->err, c->errlen, "out of memory"); return false; }
     bool ok = false;
 
-    if (p->keyload)
-        for (size_t i = 0; i < c->n_dk_in; i++) {
-            size_t rl;
-            const uint8_t *rd = zd_rr_rdata(&c->dk_in[i], &rl);
-            if (rl < 5 || rl > DNSSEC_DNSKEY_RDATA_MAX || rd[2] != 3 || !(((unsigned)rd[0] << 8 | rd[1]) & ZD_KEYFLAG_ZONE)) continue;      /* (a longer RDATA is no key of an algorithm) */
-            uint16_t tag = dns_dnssec_key_tag(rd, rl);
-            bool seen = false;
-            for (size_t j = 0; j < c->nown; j++) if (c->own[j].alg == rd[3] && c->own[j].tag == tag) seen = true;
-            if (seen) continue;
-            if (c->nown >= ZS_MAX_KEYS) { emsg(c->err, c->errlen, "more than %d keys in the DNSKEY RRset have a private key", ZS_MAX_KEYS); goto out; }
-            if (!p->keyload(p->keyload_ud, rd[3], tag, rd, rl, &c->own[c->nown])) continue;
-            zs_key_t *k = &c->own[c->nown++];
-            L[n].k = *k;
-            L[n].src = SM_ZONE;
-            if (k->meta.major == 1 && k->meta.minor <= 2) L[n].force_pub = L[n].force_sign = true;           /* a key file of before smart signing: always published and signing */
-            n++;
-        }
+    for (size_t i = 0; i < c->nown; i++) {                             /* the keys of the DNSKEY RRset that have a private key (zone_keys()) */
+        L[n].k = c->own[i];
+        L[n].src = SM_ZONE;
+        if (c->own[i].meta.major == 1 && c->own[i].meta.minor <= 2) L[n].force_pub = L[n].force_sign = true;     /* a key file of before smart signing: always published and signing */
+        n++;
+    }
     for (size_t i = 0; i < p->nkeys; i++) {
         const zs_key_t *e = &p->keys[i];
         size_t j;
@@ -1363,25 +1417,19 @@ static bool setup_keys(zs_ctx_t *c) {
     if (p->nkeys > ZS_MAX_KEYS) { emsg(c->err, c->errlen, "no keys, or more than %d", ZS_MAX_KEYS); return false; }
     c->keys = p->keys;
     c->nkeys = p->nkeys;
+    /* BIND main(): the keys of the DNSKEY RRset are read before anything is done with them, with their private keys when no key is named or with -S, else after the keys named
+     * (which the caller has read) */
+    if (!zone_keys(c, p->keyload && (p->smart || p->nkeys == 0))) return false;
     if (p->smart) {
         if (!find_apex_soa(c)) { emsg(c->err, c->errlen, "the SOA record is not complete"); return false; }
         if (!smart_keys(c)) return false;
     } else if (p->nkeys == 0 && p->keyload) {
-        /* no keys named: the keys of the DNSKEY RRset of the zone that have a private key (loadzonekeys()) */
-        for (size_t i = 0; i < c->n_dk_in && c->nown < ZS_MAX_KEYS; i++) {
-            size_t rl;
-            const uint8_t *rd = zd_rr_rdata(&c->dk_in[i], &rl);
-            if (rl < 5 || rl > DNSSEC_DNSKEY_RDATA_MAX || rd[2] != 3 || !(((unsigned)rd[0] << 8 | rd[1]) & ZD_KEYFLAG_ZONE)) continue;
-            uint16_t tag = dns_dnssec_key_tag(rd, rl);
-            bool seen = false;
-            for (size_t j = 0; j < c->nown; j++) if (c->own[j].alg == rd[3] && c->own[j].tag == tag) seen = true;
-            if (seen) continue;
-            if (c->p->keyload(c->p->keyload_ud, rd[3], tag, rd, rl, &c->own[c->nown])) c->nown++;
-        }
-        c->keys = c->own;
+        c->keys = c->own;                                              /* no keys named: the keys of the DNSKEY RRset of the zone that have a private key */
         c->nkeys = c->nown;
     }
-    if (c->nkeys == 0) {
+    /* BIND's key list has the keys of the DNSKEY RRset that have no private key too: with one of them, no key signs and the check after the signing says what is not signed */
+    c->nokeys = c->nkeys == 0 && !c->zone_pub;
+    if (c->nokeys) {
         if (!p->no_check) { emsg(c->err, c->errlen, "No signing keys specified or found."); return false; }
         warnf(c, "No keys specified or found");
     }
@@ -1417,6 +1465,16 @@ static bool setup_keys(zs_ctx_t *c) {
     if (!nonksk_in_zone && p->mode != ZS_MODE_CSK) {
         if (!p->no_check) { emsg(c->err, c->errlen, "No non-KSK DNSKEY found; supply a ZSK or use '-z'."); return false; }
         warnf(c, "No non-KSK DNSKEY found; supply a ZSK or use '-z'.");
+    }
+    /* BIND 9.20 dnssec-signzone main() after warnifallksk(), with an NSEC3 chain to make: dns_nsec_nseconly() (a DNSKEY of RSAMD5, DSA or RSASHA1, which have no NSEC3 form: RFC 5155
+     * section 2), then the iterations (-H, or the NSEC3PARAM of the zone) */
+    if (c->pc.nsec3) {
+        for (size_t i = 0; i < c->n_dk_in; i++) {
+            size_t rl;
+            const uint8_t *rd = zd_rr_rdata(&c->dk_in[i], &rl);
+            if (rl >= 4 && (rd[3] == 1 || rd[3] == 3 || rd[3] == DNSSEC_ALG_RSASHA1)) { emsg(c->err, c->errlen, "NSEC3 generation requested with NSEC-only DNSKEY"); return false; }
+        }
+        if (c->pc.iterations > ZS_NSEC3_MAX_ITERATIONS) { emsg(c->err, c->errlen, "NSEC3 iterations too big.  Maximum iterations allowed %d.", ZS_NSEC3_MAX_ITERATIONS); return false; }
     }
     /* BIND 9.20 dnssec-signzone signset(): which of the signing keys signs what.  iszsk(): -z, or no key-signing key; isksk(): the SEP flag or -k.  A revoked key signs the DNSKEY RRset only (RFC 5011
      * section 2.1).  The DNSKEY, CDS and CDNSKEY RRsets of the apex: a key signs when it is a key-signing key, or when no key-signing key of its algorithm (not revoked; named, or in the DNSKEY RRset) exists,

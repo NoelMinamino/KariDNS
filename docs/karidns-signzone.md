@@ -210,6 +210,12 @@ Where the RFCs leave room, `karidns-signzone` does what BIND 9.20 does. These we
 | Algorithms | BIND has no algorithm 18; 5, 7, 12, 17, 19 and 23 are refused here |
 | Names in the text | `dns_name_totext()`: `\"`, `\(`, `\)`, `\.`, `\;`, `\\`, `\@`, `\$` for those characters, every other octet outside 0x21 to 0x7E as `\DDD`, the rest as it is (all 256 octets measured, `tests/signzone_escapes.pl`); a name written in several cases (`A.example.com.`, `a.example.com.`) has the case of the **first** record of it in the input, also in the NSEC next names |
 | NSEC3 and an apex of more than 222 octets | the owner of an NSEC3 RR (1 + 32 + the apex octets) cannot be a name: `fatal: addnsec3: dns_nsec3_hashname(): ran out of space`, exit status 1, no zone written (NSEC is not affected) |
+| DNSKEYs of the zone that BIND cannot read | every DNSKEY of an algorithm BIND implements (5, 7, 8, 10, 13 to 16; whatever its flags and protocol) is read first, in every mode, with or without keys named: an RSA key cut short (`public key is invalid`), with an exponent of more than 5 octets, a modulus field of more than 512 octets or outside 512 to 4096 bits (RFC 3110 section 2), an exponent that is even or outside 3 to 2^32 + 1 (`out of range`), an ECDSA or EdDSA key that is not 64 / 96 / 32 / 57 octets (RFC 6605 section 4, RFC 8080 section 3: `public key is invalid`) or an ECDSA point not on the curve (`crypto failure`) stops it: `fatal: failed to load the zone keys: ...`, exit status 1, no zone written; the first such key in the canonical order of the RRset is the one named. Keys of other algorithms (18 included) are skipped. `verify` skips a key BIND cannot read (`--strict` says why). 32 keys in ten ways and the signed zone with each (`tests/run_signzone_dnskey_bind_test.sh`) |
+| A zone key without a private key | with no key named or with `-S`: `warning: dns_dnssec_keylistfromrdataset: error reading K<zone>+aaa+ttttt.private: file not found`, in the order of the RRset; the key is in the key list: a zone whose keys all lack a private key is signed with nothing and fails the check after the signing (`-P`: it is written unsigned, with its `dsset-` file); `No signing keys specified or found.` only when the RRset has no such key |
+| `dsset-` of a key of the zone | the key as BIND writes it again: an RSA key without the leading zero octets of its exponent and modulus (another key tag and digest than the RDATA of the zone) |
+| NSEC3 and a DNSKEY of RSAMD5, DSA or RSASHA1 | `fatal: NSEC3 generation requested with NSEC-only DNSKEY` (RFC 5155 section 2), before the check of the iterations |
+| A revoked KSK that does not sign the DNSKEY RRset | `revoked KSK is not self signed:` and `<zone> DNSKEY <flags> <protocol> <algorithm> <base64>`: the zone without its final dot, a space after every 56 characters of base64; a text of more than 1024 characters is `dns_rdata_totext: ran out of space` |
+| The comments of the DNSKEY records (`-O text`) | BIND's names of the algorithms (`NSEC3RSASHA1`, `ECCGOST`, the number for one it has no name for, 18 included) and its key id (the sum of RFC 4034 appendix B, also for algorithm 1) |
 
 ## INTENDED DIFFERENCES FROM BIND
 
@@ -220,6 +226,7 @@ Where the RFCs leave room, `karidns-signzone` does what BIND 9.20 does. These we
 - `-D` writes the records in the order of the zone (BIND: see `-D`; it is not an order that can be copied).
 - `--zonemd` (BIND has no ZONEMD) removes the ZONEMD of the input and makes a new one; `--strict` is the verifier with the checks that BIND does not make.
 - `-v LEVEL` prints no diagnostics; `-U` does nothing.
+- Before some of its messages BIND prints the OpenSSL error with the place in its own source (`warning: EVP_PKEY_fromdata (opensslecdsa_link.c:238) failed (crypto failure)` before `failed to load the zone keys: crypto failure`, and the same line in `dnssec-verify` for each such key); `karidns-signzone` prints the message only.
 - A zone with an `$INCLUDE` line is parsed twice (once before the sandbox).
 
 ## EXIT STATUS

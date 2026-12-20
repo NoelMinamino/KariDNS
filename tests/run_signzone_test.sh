@@ -301,7 +301,11 @@ run s14 "$SZ" sign -N weekly -o example.com -f o14.zone in.zone kd/$ksk; expect 
 run s15 "$SZ" sign -o example.com -f o15.zone -E pkcs11 in.zone kd/$ksk; expect "sign: -E (an engine, HSM) is refused" 1 s15 'OpenSSL engines'
 run s16 "$SZ" sign -n 0 -z -o example.com -f o16.zone in.zone kd/$ksk; expect "sign: -n 0 is one thread for each CPU" 0 s16 'Zone fully signed'
 run s17 "$SZ" sign -n 4 -x --now $NOW -o example.com -f o17.zone in.zone kd/$ksk kd/$zsk; expect "sign -n 4" 0 s17 'Zone fully signed'
-run s18 "$SZ" sign -o example.com -f o18.zone in.zone; expect "sign without keys (none named, none found for the DNSKEYs of the zone)" 1 s18 'No signing keys specified or found'
+# BIND 9.20: the keys of the DNSKEY RRset are in the key list without their private keys (a warning for each), nothing is signed, the check after the signing fails
+run s18 "$SZ" sign -o example.com -f o18.zone in.zone; expect "sign without keys (none named, none found for the DNSKEYs of the zone)" 1 s18 'error reading Kexample.com..*.private: file not found'
+grep -q 'DNSKEY is not signed (keys offline or inactive?)' s18 && [ ! -s o18.zone ] && pass "sign without private keys: the check after the signing fails, no zone written" || fail "sign without private keys: $(head -3 s18)"
+grep -v DNSKEY in.zone > nodk.zone
+run s18b "$SZ" sign -o example.com -f o18b.zone nodk.zone; expect "sign without keys and without a DNSKEY RRset" 1 s18b 'No signing keys specified or found'
 run s19 "$SZ" sign -z -o example.com -f - in.zone kd/$ksk; expect "sign: -f - writes the zone to standard output, the report goes to standard error" 0 s19 '^example.com.[[:space:]]+[0-9]+ IN SOA' 'Zone fully signed'
 "$SZ" sign -z -o example.com -f - in.zone kd/$ksk 2>/dev/null | grep -q ' IN RRSIG' && pass "-f -: standard output is the zone" || fail "-f -: no zone on standard output"
 run s20 "$SZ" sign -z -o example.com -f o20.zone /nonexistent kd/$ksk; expect "sign: no such input" 1 s20 'No such file'

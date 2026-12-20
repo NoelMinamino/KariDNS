@@ -532,6 +532,48 @@ NSEC3 and an apex of more than 222 octets
 the owner of an NSEC3 RR (1 + 32 + the apex octets) cannot be a name: \fBfatal:
 addnsec3: dns_nsec3_hashname(): ran out of space\fR, exit status 1, no zone
 written (NSEC is not affected)
+.TP 8
+DNSKEYs of the zone that BIND cannot read
+every DNSKEY of an algorithm BIND implements (5, 7, 8, 10, 13 to 16; whatever
+its flags and protocol) is read first, in every mode, with or without keys
+named: an RSA key cut short (\fBpublic key is invalid\fR), with an exponent of
+more than 5 octets, a modulus field of more than 512 octets or outside 512 to
+4096 bits (RFC 3110 section 2), an exponent that is even or outside 3 to 2^32 +
+1 (\fBout of range\fR), an ECDSA or EdDSA key that is not 64 / 96 / 32 / 57
+octets (RFC 6605 section 4, RFC 8080 section 3: \fBpublic key is invalid\fR) or
+an ECDSA point not on the curve (\fBcrypto failure\fR) stops it: \fBfatal:
+failed to load the zone keys: ...\fR, exit status 1, no zone written; the first
+such key in the canonical order of the RRset is the one named. Keys of other
+algorithms (18 included) are skipped. \fBverify\fR skips a key BIND cannot read
+(\fB\-\-strict\fR says why). 32 keys in ten ways and the signed zone with each
+(\fBtests/run_signzone_dnskey_bind_test.sh\fR)
+.TP 8
+A zone key without a private key
+with no key named or with \fB\-S\fR: \fBwarning: dns_dnssec_keylistfromrdataset:
+error reading K<zone>+aaa+ttttt.private: file not found\fR, in the order of the
+RRset; the key is in the key list: a zone whose keys all lack a private key is
+signed with nothing and fails the check after the signing (\fB\-P\fR: it is
+written unsigned, with its \fBdsset\-\fR file); \fBNo signing keys specified or
+found.\fR only when the RRset has no such key
+.TP 8
+\fBdsset\-\fR of a key of the zone
+the key as BIND writes it again: an RSA key without the leading zero octets of
+its exponent and modulus (another key tag and digest than the RDATA of the zone)
+.TP 8
+NSEC3 and a DNSKEY of RSAMD5, DSA or RSASHA1
+\fBfatal: NSEC3 generation requested with NSEC\-only DNSKEY\fR (RFC 5155 section
+2), before the check of the iterations
+.TP 8
+A revoked KSK that does not sign the DNSKEY RRset
+\fBrevoked KSK is not self signed:\fR and \fB<zone> DNSKEY <flags> <protocol>
+<algorithm> <base64>\fR: the zone without its final dot, a space after every 56
+characters of base64; a text of more than 1024 characters is
+\fBdns_rdata_totext: ran out of space\fR
+.TP 8
+The comments of the DNSKEY records (\fB\-O text\fR)
+BIND's names of the algorithms (\fBNSEC3RSASHA1\fR, \fBECCGOST\fR, the number
+for one it has no name for, 18 included) and its key id (the sum of RFC 4034
+appendix B, also for algorithm 1)
 .SH INTENDED DIFFERENCES FROM BIND
 .IP \(bu 2
 SHA-1 is not used where BIND allows it: \fBdsfromkey \-1\fR, \fB\-a SHA\-1\fR,
@@ -562,6 +604,12 @@ a new one; \fB\-\-strict\fR is the verifier with the checks that BIND does not
 make.
 .IP \(bu 2
 \fB\-v LEVEL\fR prints no diagnostics; \fB\-U\fR does nothing.
+.IP \(bu 2
+Before some of its messages BIND prints the OpenSSL error with the place in its
+own source (\fBwarning: EVP_PKEY_fromdata (opensslecdsa_link.c:238) failed
+(crypto failure)\fR before \fBfailed to load the zone keys: crypto failure\fR,
+and the same line in \fBdnssec\-verify\fR for each such key);
+\fBkaridns\-signzone\fR prints the message only.
 .IP \(bu 2
 A zone with an \fB$INCLUDE\fR line is parsed twice (once before the sandbox).
 .SH EXIT STATUS

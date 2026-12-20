@@ -54,3 +54,8 @@ const char *dns_dnssec_alg_mnemonic(unsigned number) {
     const dns_dnssec_alg_t *a = dns_dnssec_alg_find(number);
     return a ? a->mnemonic : NULL;
 }
+
+bool dns_dnssec_alg_bind_reads(unsigned number) {
+    return number == DNSSEC_ALG_RSASHA1 || number == DNSSEC_ALG_RSASHA1_NSEC3 || number == DNSSEC_ALG_RSASHA256 || number == DNSSEC_ALG_RSASHA512 ||
+           (number >= DNSSEC_ALG_ECDSAP256SHA256 && number <= DNSSEC_ALG_ED448);
+}

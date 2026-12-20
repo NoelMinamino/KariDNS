@@ -794,6 +794,92 @@ EVP_PKEY *dns_dnssec_pubkey_from_dnskey(const uint8_t *rdata, size_t len, char *
     return pkey;
 }
 
+/* BIND 9.20.30 lib/dns/dst_api.c dst_key_fromdns_ex() / frombuffer(), opensslrsa_link.c, opensslecdsa_link.c, openssleddsa_link.c opensslxxx_fromdns() */
+const char *dns_dnssec_dnskey_bind_error(const uint8_t *rdata, size_t len) {
+    static const char invalid[] = "public key is invalid", range[] = "out of range", crypto[] = "crypto failure";
+    if (!rdata || len < 4) return invalid;
+    const uint8_t alg = rdata[3];
+    if (!dns_dnssec_alg_bind_reads(alg)) return NULL;
+    const uint8_t *pk = rdata + 4;
+    const size_t pl = len - 4;
+    if (pl == 0) return NULL;
+    switch (alg) {
+    case DNSSEC_ALG_ECDSAP256SHA256:
+    case DNSSEC_ALG_ECDSAP384SHA384: {
+        if (pl != 2 * ec_coord_len(alg)) return invalid;
+        uint8_t rd[4 + 96];                      /* the key with protocol 3, which BIND does not look at */
+        memcpy(rd, rdata, 4 + pl);
+        rd[2] = 3;
+        EVP_PKEY *k = dns_dnssec_pubkey_from_dnskey(rd, 4 + pl, NULL, 0);
+        if (!k) return crypto;
+        EVP_PKEY_free(k);
+        return NULL;
+    }
+    case DNSSEC_ALG_ED25519: return pl == 32 ? NULL : invalid;
+    case DNSSEC_ALG_ED448: return pl == 57 ? NULL : invalid;
+    default: {                                   /* 5, 7, 8, 10: RFC 3110 section 2 */
+        size_t off = 1, el = pk[0];
+        if (el == 0) {
+            if (pl - 1 < 2) return invalid;
+            el = ((size_t)pk[1] << 8) | pk[2];
+            off = 3;
+        }
+        if (pl - off < el) return invalid;
+        if (el > 5 || pl - off - el > 512) return range;
+        uint64_t e = 0;                          /* at most 5 octets: no overflow */
+        for (size_t i = 0; i < el; i++) e = (e << 8) | pk[off + i];
+        const uint8_t *m = pk + off + el;
+        size_t ml = pl - off - el;
+        while (ml > 0 && m[0] == 0) { m++; ml--; }                    /* BN_num_bits(): leading zero octets are no bits */
+        size_t bits = 0;
+        if (ml > 0) {
+            bits = (ml - 1) * 8;
+            for (unsigned v = m[0]; v; v >>= 1) bits++;
+        }
+        if (bits < 512 || bits > DNSSEC_RSA_MAX_BITS) return range;
+        if (!(e & 1) || e < 3 || e > 0x100000001ULL) return range;
+        return NULL;
+    }
+    }
+}
+
+/* BIND 9.20.30 opensslrsa_todns(): BN_num_bytes() of e and n, the length in one octet below 256 */
+size_t dns_dnssec_dnskey_bind_canon(const uint8_t *rdata, size_t len, uint8_t *out, size_t cap) {
+    if (len > cap) return 0;
+    const uint8_t alg = len >= 5 ? rdata[3] : 0;
+    if (alg != DNSSEC_ALG_RSASHA1 && alg != DNSSEC_ALG_RSASHA1_NSEC3 && alg != DNSSEC_ALG_RSASHA256 && alg != DNSSEC_ALG_RSASHA512) {
+        memcpy(out, rdata, len);
+        return len;
+    }
+    const uint8_t *pk = rdata + 4;
+    const size_t pl = len - 4;
+    size_t off = 1, el = pk[0];
+    if (el == 0 && pl >= 3) {
+        el = ((size_t)pk[1] << 8) | pk[2];
+        off = 3;
+    }
+    if (off + el > pl) {                         /* (not a key BIND reads) */
+        memcpy(out, rdata, len);
+        return len;
+    }
+    const uint8_t *e = pk + off, *m = pk + off + el;
+    size_t ml = pl - off - el;
+    while (el > 0 && e[0] == 0) { e++; el--; }
+    while (ml > 0 && m[0] == 0) { m++; ml--; }
+    const size_t head = el < 256 ? 1 : 3;
+    memcpy(out, rdata, 4);
+    if (head == 1) {
+        out[4] = (uint8_t)el;
+    } else {
+        out[4] = 0;
+        out[5] = (uint8_t)(el >> 8);
+        out[6] = (uint8_t)el;
+    }
+    memcpy(out + 4 + head, e, el);
+    memcpy(out + 4 + head + el, m, ml);
+    return 4 + head + el + ml;                   /* (no longer than the RDATA: the long form is used only when it was there) */
+}
+
 uint16_t dns_dnssec_key_tag(const uint8_t *rdata, size_t rdlen) {
     if (!rdata || rdlen < 4) return 0;
     if (rdata[3] == 1) return (uint16_t)((rdata[rdlen - 3] << 8) | rdata[rdlen - 2]);   /* RFC 4034 appendix B.1: RSAMD5 */

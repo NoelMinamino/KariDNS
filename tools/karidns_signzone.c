@@ -1502,10 +1502,11 @@ static const char *split_out_path(const char *path, char **dir) {
 
 /* The key directory (-K): the private key of a DNSKEY of the zone is K<zone>+aaa+ttttt.private there (BIND dnssec-signzone without keys on the command line).  The directory was opened
  * before the sandbox; here the file is opened below it. */
-static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t rl, unsigned flags, dns_dnssec_key_t *k, dns_dnssec_keymeta_t *meta) {
+static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t rl, unsigned flags, dns_dnssec_key_t *k, dns_dnssec_keymeta_t *meta, int *open_errno) {
     char name[600];
     snprintf(name, sizeof(name), "K%s+%03u+%05u.private", g_keyzone, alg, tag);
     int fd = openat(g_kdfd, name, O_RDONLY | O_CLOEXEC);
+    *open_errno = fd < 0 ? errno : 0;
     if (fd < 0) return false;
     size_t tl = 0;
     char *text = read_fd_all(fd, SZ_KEYS_MAX, &tl);
@@ -1534,15 +1535,19 @@ static bool keyload_dir(void *ud, uint8_t alg, uint16_t tag, const uint8_t *rd, 
     unsigned flags = (unsigned)rd[0] << 8 | rd[1];
     dns_dnssec_key_t *k = &g_dirpk[g_ndirpk];
     dns_dnssec_keymeta_t meta;
-    bool found = try_key_file(alg, tag, rd, rl, flags, k, &meta);
-    if (!found && (flags & ZD_KEYFLAG_REVOKE)) {
+    int oe = 0;
+    bool found = try_key_file(alg, tag, rd, rl, flags, k, &meta, &oe);
+    if (!found && oe == ENOENT && (flags & ZD_KEYFLAG_REVOKE)) {
         /* BIND: a revoked key whose file is not there may have been revoked by named: the file of the key as it was before (dns_dnssec_keylistfromrdataset) */
         uint8_t un[DNSSEC_DNSKEY_RDATA_MAX];
         memcpy(un, rd, rl);
         un[0] = (uint8_t)((flags & ~(unsigned)ZD_KEYFLAG_REVOKE) >> 8);
         un[1] = (uint8_t)(flags & ~(unsigned)ZD_KEYFLAG_REVOKE);
-        found = try_key_file(alg, dns_dnssec_key_tag(un, rl), rd, rl, flags, k, &meta);
+        found = try_key_file(alg, dns_dnssec_key_tag(un, rl), rd, rl, flags, k, &meta, &oe);
     }
+    /* BIND 9.20 dns_dnssec_keylistfromrdataset() says so of a key of an algorithm it implements (it goes on: the key is a public key of its key list), with the name of the key in the zone */
+    if (!found && (oe == ENOENT || oe == EACCES) && dns_dnssec_alg_bind_reads(alg))
+        warnf("dns_dnssec_keylistfromrdataset: error reading K%s+%03u+%05u.private: %s", g_keyzone, (unsigned)alg, (unsigned)tag, oe == ENOENT ? "file not found" : "permission denied");
     if (!found) return false;
     report_key_warnings(k);
     char err[SZ_ERR];

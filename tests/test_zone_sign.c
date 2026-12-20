@@ -2451,15 +2451,32 @@ static void test_dnskey_input(void) {
     CHECK(do_sign(in.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
     CHECK(count(sc.out.p, "example.com. 7200 IN RRSIG DNSKEY ") == 2 && who(sc.out.p, "SOA", &g_zk[z]) == 1 && who(sc.out.p, "SOA", &g_zk[k]) == 0);
     free(sc.out.p);
+    /* no private key at all: BIND's key list has the keys of the DNSKEY RRset as public keys, so it is not empty: nothing is signed, no "No keys" message, the DS set has
+     * the keys (the check after the signing, the caller's, says what is not signed) */
     p.keyload = NULL;
     memset(&sc, 0, sizeof(sc));
-    CHECK(do_sign(in.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == -1 && has(err, "No signing keys specified or found."));
+    CHECK(do_sign(in.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && st.sigs_new == 0 && !has(sc.allwarn, "No keys") && sc.nds_end == 1 && sc.nds == 1);
     free(sc.out.p);
-    p.no_check = true;                                                  /* -P: the same as a warning, and a zone that is not signed at all */
+    p.no_check = true;                                                  /* -P: the same */
     memset(&sc, 0, sizeof(sc));
-    CHECK(do_sign(in.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && st.sigs_new == 0);
+    CHECK(do_sign(in.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && st.sigs_new == 0 && !has(sc.allwarn, "No keys"));
     free(sc.out.p);
     p.no_check = false;
+    /* a DNSKEY RRset without a zone key (the Zone Key bit 0, or the bit beside it set: BIND is_zone_key()), or of an algorithm BIND does not read: the key list is empty */
+    {
+        char *nz = replace_once(in.p, "7200 IN DNSKEY 257 ", "7200 IN DNSKEY 0 ");
+        char *nz2 = replace_once(nz, "7200 IN DNSKEY 256 ", "7200 IN DNSKEY 768 ");
+        char *nz3 = replace_once(nz2, "7200 IN DNSKEY 256 ", "7200 IN DNSKEY 256 3 18 AAAA\n@ 7200 IN DNSKEY 0 ");
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(nz3, "example.com.", &p, &sc, &st, err, sizeof(err)) == -1 && has(err, "No signing keys specified or found."));
+        free(sc.out.p);
+        p.no_check = true;                                              /* -P: a warning, a zone that is not signed at all, and no DS set */
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(nz3, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && st.sigs_new == 0 && has(sc.allwarn, "No keys specified or found") && sc.nds_end == 0);
+        free(sc.out.p);
+        p.no_check = false;
+        free(nz); free(nz2); free(nz3);
+    }
     /* a zone without a DNSKEY RRset: refused, the keys named are not added */
     base_params(&p, k, 2);
     p.add_keys = false;
@@ -2494,6 +2511,230 @@ static void test_dnskey_input(void) {
     CHECK(do_sign(in.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && count(sc.out.p, "example.com. 7200 IN DNSKEY ") == 3);          /* a zone that has the RRset keeps its TTL */
     free(sc.out.p);
     free(kept);
+    free(in.p);
+    reset_keys();
+}
+
+/* an RSA DNSKEY RDATA: flags 256, protocol 3, alg, the exponent field (length octets and exponent as given), mlen octets of modulus that begin with mfirst */
+static size_t rsa_rd(uint8_t *rd, uint8_t alg, const char *ehex, size_t mlen, uint8_t mfirst) {
+    rd[0] = 1; rd[1] = 0; rd[2] = 3; rd[3] = alg;
+    size_t el = hexd(ehex, rd + 4);
+    memset(rd + 4 + el, 0xC5, mlen);
+    if (mlen) rd[4 + el] = mfirst;
+    return 4 + el + mlen;
+}
+static const char *bind_err(uint8_t alg, const uint8_t *key, size_t kl, uint8_t proto) {
+    uint8_t rd[1100] = { 1, 0, 3, 0 };
+    rd[2] = proto;
+    rd[3] = alg;
+    memcpy(rd + 4, key, kl);
+    return dns_dnssec_dnskey_bind_error(rd, 4 + kl);
+}
+static bool is(const char *a, const char *b) { return a && b ? strcmp(a, b) == 0 : a == b; }
+
+/* A DNSKEY of the zone that BIND 9.20 cannot read (dst_key_fromdns(), RFC 3110 section 2, RFC 6605 section 4, RFC 8080 section 3) stops dnssec-signzone in every mode
+ * ("failed to load the zone keys: ..."), the first in the canonical order of the RRset; dnssec-verify skips it.  A DNSKEY of RSAMD5, DSA or RSASHA1 stops an NSEC3 signing. */
+static void test_dnskey_bind_load(void) {
+    printf("[TEST] DNSKEYs BIND cannot read: dns_dnssec_dnskey_bind_error(), failed to load the zone keys, NSEC-only DNSKEY, revoked KSK text...\n");
+    static const char INV[] = "public key is invalid", RNG[] = "out of range", CRY[] = "crypto failure";
+    for (unsigned a = 0; a < 256; a++)
+        CHECK(dns_dnssec_alg_bind_reads(a) == (a == 5 || a == 7 || a == 8 || a == 10 || (a >= 13 && a <= 16)));
+    uint8_t rd[1100], k[1100];
+    /* the frame: fewer than 4 octets, an empty key field (read), algorithms BIND does not read (skipped, whatever the key is) */
+    CHECK(is(dns_dnssec_dnskey_bind_error(NULL, 0), INV) && is(dns_dnssec_dnskey_bind_error(rd, 3), INV));
+    memset(k, 0, sizeof(k));
+    CHECK(bind_err(8, k, 0, 3) == NULL && bind_err(13, k, 0, 3) == NULL);
+    CHECK(bind_err(18, k, 10, 3) == NULL && bind_err(1, k, 1, 3) == NULL && bind_err(3, k, 1, 3) == NULL && bind_err(200, k, 20, 3) == NULL);
+    /* RSA: the exponent length field and the exponent cut short */
+    CHECK(is(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "00", 0, 0)), INV));
+    CHECK(is(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "0000", 0, 0)), INV));
+    CHECK(is(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "000003", 0, 0)), INV));
+    CHECK(is(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "01", 0, 0)), INV));
+    CHECK(is(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "10010001", 0, 0)), INV));
+    /* out of range: the sizes, the modulus bits (512..4096), the exponent (odd, 3..2^32+1) */
+    CHECK(is(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "06010000000001", 64, 0xC1)), RNG));
+    CHECK(is(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "03010001", 513, 0x00)), RNG));
+    CHECK(is(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "03010001", 0, 0)), RNG));
+    CHECK(is(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "03010001", 64, 0x7F)), RNG));
+    CHECK(is(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "0102", 64, 0xC1)), RNG));
+    CHECK(is(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "0101", 64, 0xC1)), RNG));
+    CHECK(is(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "000000", 64, 0xC1)), RNG));
+    CHECK(is(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "050100000003", 64, 0xC1)), RNG));
+    CHECK(is(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 5, "03010001", 64, 0x01)), RNG));
+    CHECK(is(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 7, "03010001", 600, 0xC1)), RNG));
+    CHECK(is(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 10, "03010001", 513, 0xC1)), RNG));
+    /* read: 512 and 4096 bits, leading zero octets (not bits), 2^32 + 1, 3, the 3-octet length form */
+    CHECK(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "03010001", 64, 0x80)) == NULL);
+    CHECK(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "03010001", 512, 0xFF)) == NULL);
+    CHECK(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "03010001", 65, 0x00)) == NULL);
+    CHECK(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "050100000001", 64, 0xC1)) == NULL);
+    CHECK(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "0400010001", 64, 0xC1)) == NULL);
+    CHECK(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 8, "0103", 64, 0xC1)) == NULL);
+    CHECK(dns_dnssec_dnskey_bind_error(rd, rsa_rd(rd, 5, "000003010001", 128, 0xC1)) == NULL);
+    /* ECDSA: the length, the point (protocol 2 is read too: BIND does not look at it); EdDSA: the length only */
+    reset_keys();
+    size_t e13 = add_gen(13, 256, true, true), e14 = add_gen(14, 256, true, true);
+    CHECK(is(bind_err(13, k, 63, 3), INV) && is(bind_err(13, k, 65, 3), INV) && is(bind_err(13, k, 64, 3), CRY) && is(bind_err(14, k, 95, 3), INV) && is(bind_err(14, k, 96, 3), CRY));
+    CHECK(bind_err(13, g_zk[e13].dnskey + 4, g_zk[e13].dnskey_len - 4, 3) == NULL && bind_err(13, g_zk[e13].dnskey + 4, g_zk[e13].dnskey_len - 4, 2) == NULL);
+    CHECK(bind_err(14, g_zk[e14].dnskey + 4, g_zk[e14].dnskey_len - 4, 3) == NULL);
+    CHECK(is(bind_err(15, k, 31, 3), INV) && is(bind_err(15, k, 33, 3), INV) && bind_err(15, k, 32, 3) == NULL);
+    CHECK(is(bind_err(16, k, 56, 3), INV) && is(bind_err(16, k, 58, 3), INV) && bind_err(16, k, 57, 3) == NULL);
+
+    /* the signer: every mode, keys named or not, -P */
+    reset_keys();
+    size_t ks = add_gen(15, 257, true, true), zs = add_gen(15, 256, true, true);
+    tbuf_t in = { 0 };
+    tb_add(&in, ZSMALL, strlen(ZSMALL));
+    for (size_t i = 0; i < 2; i++) {
+        size_t idx = i == 0 ? ks : zs;
+        char line[400], b64[200];
+        zd_b64_encode(g_zk[idx].dnskey + 4, g_zk[idx].dnskey_len - 4, b64);
+        int n = snprintf(line, sizeof(line), "@ 3600 IN DNSKEY %u 3 15 %s\n", g_zk[idx].flags, b64);
+        tb_add(&in, line, (size_t)n);
+    }
+    zs_params_t p;
+    sinkc_t sc;
+    zs_stats_t st;
+    char err[256];
+    struct { const char *rr, *msg; } bad[] = {
+        { "@ IN DNSKEY 256 3 8 AwEAAQ==", "failed to load the zone keys: out of range" },              /* RSA: no modulus */
+        { "@ IN DNSKEY 0 2 8 AwEAAQ==", "failed to load the zone keys: out of range" },                /* not a zone key, protocol 2: read all the same */
+        { "@ IN DNSKEY 257 3 13 AAAA", "failed to load the zone keys: public key is invalid" },
+        { "@ IN DNSKEY 385 3 15 AAAA", "failed to load the zone keys: public key is invalid" },
+        { "@ IN DNSKEY 256 3 13 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==", "failed to load the zone keys: crypto failure" },
+        /* two keys BIND cannot read: the first of the canonical order (algorithm 8 before 13), not of the zone text */
+        { "@ IN DNSKEY 256 3 13 AAAA\n@ IN DNSKEY 256 3 8 AwEAAQ==", "failed to load the zone keys: out of range" },
+    };
+    for (size_t b = 0; b < sizeof(bad) / sizeof(bad[0]); b++) {
+        tbuf_t z = { 0 };
+        tb_add(&z, in.p, in.len);
+        tb_add(&z, bad[b].rr, strlen(bad[b].rr));
+        tb_add(&z, "\n", 1);
+        for (int m = 0; m < 7; m++) {
+            base_params(&p, ks, 2);
+            p.add_keys = false;
+            p.mode = m == 1 ? ZS_MODE_SPLIT : m == 2 ? ZS_MODE_CSK : ZS_MODE_DEFAULT;
+            if (m == 3) p.no_check = true;
+            if (m == 4) { p.keys = NULL; p.nkeys = 0; p.keyload = kl_find; }
+            if (m == 5) { p.smart = true; p.keyload = kl_find; }
+            if (m == 6) { p.nsec3 = true; p.iterations = 51; }                 /* before the iterations (BIND main()) */
+            memset(&sc, 0, sizeof(sc));
+            err[0] = '\0';
+            CHECK(do_sign(z.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == -1);
+            if (strcmp(err, bad[b].msg) != 0) { fprintf(stderr, "case %zu mode %d: %s\n", b, m, err); CHECK(0); }
+            free(sc.out.p);
+        }
+        free(z.p);
+    }
+    /* what BIND reads or skips: the zone is signed, the key is in the DNSKEY RRset (and is a key of the DS set as BIND's key list has it) */
+    const char *okk[] = { "@ IN DNSKEY 256 3 18 AAAA", "@ IN DNSKEY 256 3 200 AAAA", "@ IN DNSKEY 256 3 1 AwEAAQ==",
+                          "@ IN DNSKEY 257 3 15 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n@ IN DNSKEY 257 3 15 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" };
+    for (size_t b = 0; b < sizeof(okk) / sizeof(okk[0]); b++) {
+        tbuf_t z = { 0 };
+        tb_add(&z, in.p, in.len);
+        tb_add(&z, okk[b], strlen(okk[b]));
+        tb_add(&z, "\n", 1);
+        base_params(&p, ks, 2);
+        p.add_keys = false;
+        p.mode = ZS_MODE_DEFAULT;
+        p.keys = NULL; p.nkeys = 0; p.keyload = kl_find;
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(z.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0 && count(sc.out.p, " IN DNSKEY ") == 3);
+        free(sc.out.p);
+        free(z.p);
+    }
+    /* NSEC3 and a DNSKEY of an algorithm that has no NSEC3 form (RFC 5155 section 2): RSAMD5, DSA, RSASHA1 (also one BIND does not read, also a valid one); NSEC is signed */
+    const char *nseconly[] = { "@ IN DNSKEY 256 3 1 AwEAAQ==", "@ IN DNSKEY 256 3 3 AAAA", "@ IN DNSKEY 256 3 5 AAAA" };
+    for (size_t b = 0; b < sizeof(nseconly) / sizeof(nseconly[0]); b++) {
+        tbuf_t z = { 0 };
+        tb_add(&z, in.p, in.len);
+        tb_add(&z, nseconly[b], strlen(nseconly[b]));
+        tb_add(&z, "\n", 1);
+        base_params(&p, ks, 2);
+        p.add_keys = false;
+        p.mode = ZS_MODE_DEFAULT;
+        p.nsec3 = true;
+        p.iterations = 51;
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(z.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == -1 && strcmp(err, b == 2 ? "failed to load the zone keys: out of range" : "NSEC3 generation requested with NSEC-only DNSKEY") == 0);
+        free(sc.out.p);
+        p.nsec3 = false;
+        p.iterations = 0;
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(z.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == (b == 2 ? -1 : 0));
+        free(sc.out.p);
+        free(z.p);
+    }
+    base_params(&p, ks, 2);
+    p.add_keys = false;
+    p.nsec3 = true;
+    p.iterations = 51;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(in.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == -1 && strcmp(err, "NSEC3 iterations too big.  Maximum iterations allowed 50.") == 0);
+    free(sc.out.p);
+
+    /* the verifier: a revoked KSK that does not sign the RRset is shown as BIND's dns_rdata_totext() writes it (a space every 56 base64 characters; "ran out of space" past
+     * 1024 characters: 1024 fit), the zone name without its final dot; a key BIND does not read signs nothing (--strict says why) */
+    base_params(&p, ks, 2);
+    p.add_keys = false;
+    p.mode = ZS_MODE_DEFAULT;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(in.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    char *signedz = strdup(sc.out.p);
+    free(sc.out.p);
+    struct { size_t klen; unsigned flags; const char *want; } rv[] = {
+        { 64, 385, "revoked KSK is not self signed:\nexample.com DNSKEY 385 3 15 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\n" },
+        { 747, 33153, "revoked KSK is not self signed:\nexample.com DNSKEY 33153 3 15 " },
+        { 748, 33153, "dns_rdata_totext: ran out of space\n" },
+    };
+    bool sv_vz = g_vz, sv_strict = g_strict;
+    g_vz = false;
+    g_strict = false;
+    for (size_t r = 0; r < sizeof(rv) / sizeof(rv[0]); r++) {
+        char b64[1100], line[1200];
+        memset(k, 0, rv[r].klen);
+        zd_b64_encode(k, rv[r].klen, b64);
+        snprintf(line, sizeof(line), "example.com. 3600 IN DNSKEY %u 3 15 %s\n", rv[r].flags, b64);
+        tbuf_t z = { 0 };
+        tb_add(&z, signedz, strlen(signedz));
+        tb_add(&z, line, strlen(line));
+        tbuf_t m = { 0 };
+        zv_stats_t vs;
+        CHECK(do_verify(z.p, "example.com.", T0, &vs, &m) != 0);
+        if (!has(m.p, rv[r].want)) { fprintf(stderr, "revoked %zu: %s\n", r, m.p ? m.p : "(none)"); CHECK(0); }
+        if (r == 1) {                                                       /* 11 + 996 + 17 spaces = 1024 characters */
+            const char *t = strstr(m.p, "DNSKEY 33153");
+            const char *eol = strchr(t, '\n');
+            CHECK(eol && (size_t)(eol - (t + 7)) == 1024);
+        }
+        free(m.p);
+        free(z.p);
+    }
+    {
+        /* an RSA key OpenSSL takes and BIND does not (an even exponent): not one of the keys of the verifier */
+        rsa_rd(rd, 8, "0102", 64, 0xC1);
+        char b64[200], line[300];
+        zd_b64_encode(rd + 4, 2 + 64, b64);
+        snprintf(line, sizeof(line), "example.com. 3600 IN DNSKEY 256 3 8 %s\n", b64);
+        tbuf_t z = { 0 };
+        tb_add(&z, signedz, strlen(signedz));
+        tb_add(&z, line, strlen(line));
+        tbuf_t m = { 0 };
+        zv_stats_t vs;
+        (void)do_verify(z.p, "example.com.", T0, &vs, &m);
+        CHECK(!has(m.p, "DNSKEY (algorithm 8)"));
+        free(m.p);
+        m.p = NULL; m.len = m.cap = 0;
+        g_strict = true;
+        (void)do_verify(z.p, "example.com.", T0, &vs, &m);
+        CHECK(has(m.p, "DNSKEY (algorithm 8): out of range"));
+        g_strict = false;
+        free(m.p);
+        free(z.p);
+    }
+    g_vz = sv_vz;
+    g_strict = sv_strict;
+    free(signedz);
     free(in.p);
     reset_keys();
 }
@@ -3250,7 +3491,7 @@ static void test_masterfmt(void) {
     };
     t = fmt_run(false, false, rr4, sizeof(rr4) / sizeof(rr4[0]));
     CHECK(has(t, "\t) ; revoked KSK; alg = ECDSAP256SHA256 ; key id = ") && has(t, "\t) ; ZSK; alg = ECDSAP256SHA256 ; key id = ") && has(t, " SOA\tshort\n") && has(t, "86400      ; refresh (1 day)\n") && has(t, "3          ; retry (3 seconds)\n"));
-    CHECK(has(t, "NSEC3\t1 0 0 -\n") && has(t, "AAAA\tnot-an-address\n") && has(t, "TYPE65280 \\# 3 ( ZZ )\n") && has(t, "DNSKEY\t256 3 13\n") && has(t, "; ZSK; alg = ALG300 ;"));
+    CHECK(has(t, "NSEC3\t1 0 0 -\n") && has(t, "AAAA\tnot-an-address\n") && has(t, "TYPE65280 \\# 3 ( ZZ )\n") && has(t, "DNSKEY\t256 3 13\n") && has(t, "; ZSK; alg = 300 ;"));
     free(t);
     CHECK(zmf_dump_order(6, false) == 0 && zmf_dump_order(6, true) == 1 && zmf_dump_order(2, false) == 2 && zmf_dump_order(1, false) == 6 && zmf_dump_order(46, true) == 97);
     zmf_t wf;
@@ -3290,6 +3531,7 @@ int main(void) {
     test_verify_bind_default();
     test_rrsig_order_and_chain_flags();
     test_dnskey_input();
+    test_dnskey_bind_load();
     test_smart();
     test_masterfmt();
     test_masterfmt_owner_case();

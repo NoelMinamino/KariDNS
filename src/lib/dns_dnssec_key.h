@@ -86,6 +86,18 @@ bool dns_dnssec_pkey_matches_alg(EVP_PKEY *pkey, uint8_t alg);
 size_t dns_dnssec_dnskey_rdata(EVP_PKEY *pkey, uint8_t alg, uint16_t flags, uint8_t *out, size_t cap);
 /* The public EVP_PKEY of a DNSKEY RDATA (for verify); NULL with a message in err (a key of the wrong size, a point not on the curve, algorithm 18 without OpenSSL 3.5, ...) */
 EVP_PKEY *dns_dnssec_pubkey_from_dnskey(const uint8_t *rdata, size_t len, char *err, size_t errlen);
+/* What BIND 9.20 dst_key_fromdns() says of a DNSKEY RDATA of the zone (RFC 4034 section 2.1; len is the RDLENGTH, untrusted): NULL when BIND reads the key, an empty key field
+ * included, or skips it (an algorithm dns_dnssec_alg_bind_reads() does not name; the protocol is not looked at); else the isc_result_totext() of its error:
+ *   "public key is invalid"  fewer than 4 octets; RSA (RFC 3110 section 2): the exponent length field or the exponent is cut short; ECDSA: not 64 / 96 octets (RFC 6605
+ *                            section 4); EdDSA: not 32 / 57 octets (RFC 8080 section 3)
+ *   "out of range"           RSA: an exponent of more than 5 octets, a modulus field of more than 512 octets, a modulus outside 512..4096 bits (RFC 3110 section 2 "protocol
+ *                            limits"), an exponent that is even or outside 3..2^32+1 (BIND's own bound, opensslrsa_link.c)
+ *   "crypto failure"         ECDSA: the point is not on the curve */
+const char *dns_dnssec_dnskey_bind_error(const uint8_t *rdata, size_t len);
+/* BIND 9.20 dst_key_todns() of a key that dst_key_fromdns() read (dns_dnssec_dnskey_bind_error() NULL): the RDATA BIND writes again, as in the dsset- and keyset- files of
+ * dnssec-signzone.  An RSA key field loses the leading zero octets of its exponent and modulus (RFC 3110 section 2 prohibits them) and gets the one-octet exponent length; the
+ * others are what they were.  The length (at most len), 0 when cap is too small. */
+size_t dns_dnssec_dnskey_bind_canon(const uint8_t *rdata, size_t len, uint8_t *out, size_t cap);
 
 /* RFC 4034 appendix B (algorithm 1: the 2 octets before the last 1); 0 for a RDATA shorter than 4 octets */
 uint16_t dns_dnssec_key_tag(const uint8_t *dnskey_rdata, size_t len);

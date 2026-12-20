@@ -61,7 +61,7 @@ static void vfail(vctx_t *c, const char *fmt, ...) {
     c->st->errors++;
     if (c->reported >= ZV_REPORT_MAX || !c->report) return;
     c->reported++;
-    char buf[400];
+    char buf[2560];                         /* (the longest: a revoked KSK in BIND's text, 1024 characters and the zone name) */
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -528,6 +528,9 @@ static bool take_keys(vctx_t *c) {
             if (rl < 5 || rd[2] != 3) { if (c->strict) vfail(c, "DNSKEY: the RDATA is malformed or the protocol is not 3"); continue; }
             EVP_PKEY *pub = dns_dnssec_pubkey_from_dnskey(rd, rl, em, sizeof(em));
             if (!pub) { if (c->strict) vfail(c, "DNSKEY (algorithm %u): %s", rd[3], em); continue; }
+            /* a key OpenSSL takes that BIND 9.20 does not read (dst_key_fromdns(): an RSA exponent that is even or above 2^32 + 1, ...): it verifies nothing for BIND either */
+            const char *be = dns_dnssec_dnskey_bind_error(rd, rl);
+            if (be) { if (c->strict) vfail(c, "DNSKEY (algorithm %u): %s", rd[3], be); EVP_PKEY_free(pub); continue; }
             vkey_t *nk = realloc(c->keys, (c->nkeys + 1) * sizeof(*nk));
             if (!nk) { EVP_PKEY_free(pub); return false; }
             c->keys = nk;
@@ -668,11 +671,23 @@ static bool apex_checks(vctx_t *c) {
         unsigned char *act = ksk ? c->st->ksk_active : c->st->zsk_active, *stb = ksk ? c->st->ksk_standby : c->st->zsk_standby;
         if (rev) {
             if (ksk && !self) {
-                /* the RDATA comes from the zone: up to 65535 octets, not DNSSEC_DNSKEY_RDATA_MAX */
-                char *b64 = malloc(4 * ((rl - 4 + 2) / 3) + 1);
-                if (b64) zd_b64_encode(rd + 4, rl - 4, b64);
-                vfail(c, "revoked KSK is not self signed:\n%s DNSKEY %u 3 %u %s", owner_text(&dk[0]), flags, alg, b64 ? b64 : "");
-                free(b64);
+                /* BIND 9.20 check_dnskey(): dns_rdata_totext() of the RDATA into a buffer of 1024 octets: "flags protocol algorithm", a space, and the key in base64 with a space after
+                 * every 56 characters (isc_base64_totext() with the width 60 - 2 of the single-line style); a text that does not fit is "ran out of space".  The RDATA comes from the
+                 * zone (up to 65535 octets): its length is checked before anything is written */
+                const size_t b64len = 4 * ((rl - 4 + 2) / 3), textlen = (size_t)snprintf(NULL, 0, "%u 3 %u ", flags, alg) + b64len + (b64len ? (b64len - 1) / 56 : 0);
+                if (textlen > 1024) { vfail(c, "dns_rdata_totext: ran out of space"); return false; }
+                char b64[1024 + 1], text[1024 + 1];
+                zd_b64_encode(rd + 4, rl - 4, b64);
+                size_t w = (size_t)snprintf(text, sizeof(text), "%u 3 %u ", flags, alg);
+                for (size_t i = 0; i < b64len; i++) {
+                    if (i > 0 && i % 56 == 0) text[w++] = ' ';
+                    text[w++] = b64[i];
+                }
+                text[w] = '\0';
+                const char *own = owner_text(&dk[0]);                  /* dns_name_format(): no final dot, except for the root */
+                size_t ol = strlen(own);
+                if (ol > 1 && own[ol - 1] == '.') ol--;
+                vfail(c, "revoked KSK is not self signed:\n%.*s DNSKEY %s", (int)ol, own, text);
                 return false;
             }
             unsigned char *rv = ksk ? c->st->ksk_revoked : c->st->zsk_revoked;
