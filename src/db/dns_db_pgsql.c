@@ -1548,7 +1548,7 @@ static int catm_row(db_conn_t *c, PGresult *r, int i, void *ud) {
     return z->cb(z->ud, &m) != 0 ? DB_STOPPED : 0;
 }
 
-/* (the select of PG_ZONE_SELECT with domains.options after the SOA content) */
+/* (the select of PG_ZONE_SELECT with domains.options after the SOA content.  `d.catalog IN (lower, lower + dot)`: the exact spellings, so that the index of `catalog` is used; an upper-case value is not found, karicheck db says so) */
 static int pg_scan_catalog_members(db_conn_t *c, const char *producer, db_member_cb cb, void *ud) {
     size_t n = strlen(producer);
     if (n > 1) n = dns_name_len_no_root(producer, n);
@@ -1565,7 +1565,7 @@ static int pg_scan_catalog_members(db_conn_t *c, const char *producer, db_member
         "CASE WHEN r.id IS NULL THEN (SELECT s.content FROM records s WHERE s.domain_id = d.id AND s.type = 'SOA' "
         "AND s.disabled = false AND lower(s.name) = lower(d.name) ORDER BY s.id LIMIT 1) ELSE r.content END, d.options "
         "FROM domains d LEFT JOIN records r ON r.domain_id = d.id AND r.type = 'SOA' AND r.name = d.name AND r.disabled = false "
-        "WHERE lower(d.catalog) IN ($1, $2) ORDER BY d.id, r.id";
+        "WHERE d.catalog IN ($1, $2) ORDER BY d.id, r.id";
     cat_m_t m = { cb, ud, false, 0 };
     return pg_scan(c, "scan_catalog_members", q, 2, pv, catm_row, &m);
 }

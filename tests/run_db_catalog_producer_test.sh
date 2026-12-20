@@ -8,6 +8,10 @@
 #   - a member added in the database (auto reload): the serial is above the old one (RFC 1982), the NOTIFY is sent, IXFR from the old serial is exactly the one PTR that came; a member that left (catalog NULL), a
 #     member that moved to the other catalog (both catalogs change), a property that changed (coo), a member deleted, a member whose type becomes NATIVE (it leaves the list)
 #   - nothing changed (karictl reload, an unrelated zone changing): the serial stays and no NOTIFY is sent
+#   - a domains.catalog with upper-case letters is not found (the members are looked up by the lower-case value, Q1: the index of the column is used); karicheck says so
+#   - a PRODUCER zone with PRESIGNED metadata or cryptokeys is refused, not served unsigned (Q3)
+#   - a catalog of 1000 members or more is put off in an auto batch only (H2): karictl reload and a view with auto-reload no make it at once; a change that was put off when the loader was killed is made after
+#     the loader started again (H1)
 #   - a unique id that is no label leaves the member out, the catalog stays valid (a broken options text too)
 #   - a catalog whose SOA serial in the database is ahead of the clock (2026121901): the serial moves up by one with each change, never goes back
 #   - a restart of the server (and, with the store, of the loader alone): the catalog is the same, the serial does not go back
@@ -127,8 +131,15 @@ INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT
 INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, 'a.' || name, 'A', '192.0.2.77', 300, 0, false FROM domains WHERE name = 'cat.test';
 INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALLOW-AXFR-FROM', '127.0.0.1' FROM domains WHERE type = 'PRODUCER';
 INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALSO-NOTIFY', '127.0.0.2:$PORT' FROM domains WHERE type = 'PRODUCER';"
+sq "INSERT INTO domains (name, type) VALUES ('sig1.test', 'PRODUCER'), ('sig2.test', 'PRODUCER');
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'SOA', 'ns1.' || name || ' host.' || name || ' 1 3600 600 86400 300', 300, 0, false FROM domains WHERE name IN ('sig1.test', 'sig2.test');
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'NS', 'invalid.', 300, 0, false FROM domains WHERE name IN ('sig1.test', 'sig2.test');
+INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALLOW-AXFR-FROM', '127.0.0.1' FROM domains WHERE name IN ('sig1.test', 'sig2.test');
+INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'PRESIGNED', '1' FROM domains WHERE name = 'sig1.test';
+INSERT INTO cryptokeys (domain_id, flags, active, content) SELECT id, 257, '1', 'x' FROM domains WHERE name = 'sig2.test'"
 mem m1.test cat.test MASTER
-mem "$M2N" CAT.test. MASTER '{"producer":{"coo":"New.Test","group":["g2","g1","g1"]}}'
+mem up.test CAT.test MASTER
+mem "$M2N" cat.test. MASTER '{"producer":{"coo":"New.Test","group":["g2","g1","g1"]}}'
 mem n1.test cat.test NATIVE
 mem x1.test cat2.test MASTER
 mem u1.test cat.test MASTER '{"producer":{"unique":"mine"}}'
@@ -166,7 +177,7 @@ echo "== the catalog as the database makes it ($STORE store)"
 ID1=$(id_of m1.test); ID2=$(id_of m2.test); IDU=$(id_of u1.test); IDP=$(id_of pm.test)
 L1=$(label m1.test "$ID1"); L2=$(label m2.test "$ID2"); LP=$(label pm.test "$IDP")
 EXPECT="bad2.test. m1.test. m2.test. pm.test. u1.test. "
-wait_members cat.test "$EXPECT" 30 && pass "the members: MASTER and PRODUCER zones with catalog cat.test (any case, with the dot); not the NATIVE one, the other catalog's, the one without SOA, the bad unique, the bad options text" || { fail "members: $(members cat.test)"; axfr cat.test | head -40; }
+wait_members cat.test "$EXPECT" 30 && pass "the members: MASTER and PRODUCER zones with catalog cat.test (with the dot or without); not the one whose catalog has upper-case letters, the NATIVE one, the other catalog's, the one without SOA, the bad unique, the bad options text" || { fail "members: $(members cat.test)"; axfr cat.test | head -40; }
 # (bad2.test, whose options are no JSON, is listed with its computed name: its properties are dropped)
 members cat.test | grep -q "bad2.test." && pass "a member whose options are no JSON is listed (its properties dropped)" || fail "bad2.test is not listed: $(members cat.test)"
 A=$(axfr cat.test)
@@ -180,11 +191,18 @@ printf '%s\n' "$A" | grep -qi "^coo\.$L2\.zones\.cat\.test\..*PTR[[:space:]]*new
 [ "$(printf '%s\n' "$A" | grep -ci "^group\.$L2\.zones\.cat\.test\..*TXT[[:space:]]*\"g[12]\"$")" = 2 ] && pass "group of domains.options: sorted, once each" || fail "group: $(printf '%s\n' "$A" | grep -i group | head -4)"
 printf '%s\n' "$A" | grep -qi "^group\.$LP\.zones\.cat\.test\..*TXT[[:space:]]*\"pdns-member-catalog\"$" && pass "a PRODUCER member has the group pdns-member-catalog" || fail "pm.test: $(printf '%s\n' "$A" | grep -i "group.$LP" | head -2)"
 printf '%s\n' "$A" | grep -qi "^mine\.zones\.cat\.test\..*PTR[[:space:]]*u1\.test\.$" && pass "unique of domains.options is the node name" || fail "unique: $(printf '%s\n' "$A" | grep -i "mine" | head -2)"
+printf '%s\n' "$A" | grep -qi "up\.test\." && fail "Q1: a zone whose catalog is CAT.test (upper case) is listed" || pass "Q1: domains.catalog 'CAT.test' (upper case) is not found: the members are looked up by the lower-case value"
 printf '%s\n' "$A" | grep -qi "bad1\.test\.\|nosoa\.test\.\|n1\.test\.\|x1\.test\." && fail "a zone that is not a member is listed" || pass "bad1 (unique is no label), nosoa, the NATIVE and the other catalog's zone are not listed"
-$KCTL dbstatus cat.test 2>&1 | grep -Eq "catalog (producer|zone): [0-9]+ member\(s\).*serial [0-9]+" && pass "karictl dbstatus: the catalog, its members, the serial" || { fail "dbstatus"; $KCTL dbstatus cat.test 2>&1 | head -12 | sed 's/^/         /'; }
+if [ "$STORE" = off ]; then   # (with the zone store the zone is attached from its record at the first query, and dbstatus reads the mark of the install only, never the image under the registry lock: no catalog line, L5)
+    $KCTL dbstatus cat.test 2>&1 | grep -Eq "catalog producer: [0-9]+ member\(s\), serial [0-9]+" && pass "karictl dbstatus: the catalog, its members, the serial" || { fail "dbstatus"; $KCTL dbstatus cat.test 2>&1 | head -12 | sed 's/^/         /'; }
+else
+    $KCTL dbstatus cat.test 2>&1 | grep -q "status applied" && pass "karictl dbstatus: the catalog zone is applied (the zone store: no catalog line)" || { fail "dbstatus"; $KCTL dbstatus cat.test 2>&1 | head -12 | sed 's/^/         /'; }
+fi
 S0=$(serial cat.test)
 now=$(date +%s)
 { [ -n "$S0" ] && [ "$S0" -ge $((now - 120)) ] && [ "$S0" -le $((now + 5)) ]; } && pass "the serial is the clock (the SOA row says 1): $S0" || fail "the serial $S0, the clock $now"
+[ -z "$(serial sig1.test)" ] && [ -z "$(serial sig2.test)" ] && pass "Q3: a PRODUCER zone with PRESIGNED metadata, and one with cryptokeys, are not served (no unsigned catalog)" || fail "Q3: sig1.test serial '$(serial sig1.test)', sig2.test '$(serial sig2.test)'"
+$KCTL dbstatus sig1.test 2>&1 | grep -q 'rejected\|no version loaded' && pass "Q3: karictl dbstatus says the zone is not in force" || { fail "Q3: dbstatus sig1.test"; $KCTL dbstatus sig1.test 2>&1 | head -5 | sed 's/^/         /'; }
 members cat2.test | grep -q "x1.test." && pass "the other catalog lists its own member" || fail "cat2.test: $(members cat2.test)"
 N0=$(notifies)
 
@@ -261,7 +279,7 @@ if [ "$STORE" = on ]; then
     members cat.test | grep -q "m5.test." && gt "$S5" "$SX" && pass "a member added after the restart: the serial goes up ($SX -> $S5), the loader went on from the serial the Backend has" || fail "m5.test after a restart: serial $S5, was $SX"
 else
     # (without a store a restart forgets the serial: it is max(the database's, the clock).  Changes faster than 1 a second run the serial ahead of the clock, so the test waits for the clock)
-    while [ "$(date +%s)" -lt "$SX" ]; do sleep 0.5; done
+    i=0; while [ "$(date +%s)" -lt "$SX" ] && [ $i -lt 240 ]; do sleep 0.5; i=$((i + 1)); done      # (bounded: 120 s; a serial that is further ahead is a failure below)
     stop_srv; start_s
     kari_wait_port $PORT 20 || fail "the server does not answer after the restart"
     i=0; while [ $i -lt 100 ] && [ -z "$(serial cat.test)" ]; do sleep 0.1; i=$((i + 1)); done
@@ -291,21 +309,84 @@ sq "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 110
 sq "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'SOA', 'ns1.' || name || ' host.' || name || ' 1 3600 600 86400 300', 300, 0, false FROM domains WHERE catalog = 'big.test'"
 i=0; while [ $i -lt 600 ] && [ "$(members big.test | wc -w | tr -d ' ')" != 1100 ]; do sleep 0.1; i=$((i + 1)); done
 [ "$(members big.test | wc -w | tr -d ' ')" = 1100 ] && pass "a catalog of 1100 members: all listed" || fail "big.test lists $(members big.test | wc -w) members"
+TB0=$(date +%s)                # (the version of 1100 members is visible: the 5 s of the bound count from the version, which is a little earlier)
 SB0=$(serial big.test); NB0=$(grep -c "qname=big.test" "$T/notify.log")
 mem bn1.test big.test MASTER
 sleep 1.5
-BN1=$(members big.test | grep -c "bn1.test.")
-[ "$BN1" = 0 ] && [ "$(serial big.test)" = "$SB0" ] && pass "a member added 1.5 s after the last version: not in the catalog yet (the bound is 5 s)" || fail "bn1.test listed at once (listed=$BN1), serial $(serial big.test) was $SB0"
+BN1=$(members big.test | grep -c "bn1.test."); EL=$(($(date +%s) - TB0))
+if [ "$EL" -gt 3 ]; then
+    echo "  [SKIP] the member was looked for $EL s after the version (more than 3.5 s: the bound of 5 s may be over on a slow host): the negative check is not made"
+elif [ "$BN1" = 0 ] && [ "$(serial big.test)" = "$SB0" ]; then pass "a member added 1.5 s after the last version: not in the catalog yet (the bound is 5 s)"
+else fail "bn1.test listed at once (listed=$BN1, $EL s after the version), serial $(serial big.test) was $SB0"; fi
 i=0; while [ $i -lt 120 ] && ! members big.test | grep -q "bn1.test."; do sleep 0.1; i=$((i + 1)); done
 members big.test | grep -q "bn1.test." && gt "$(serial big.test)" "$SB0" && pass "... and in it within the bound: the serial moved ($SB0 -> $(serial big.test))" || fail "bn1.test did not come within 12 s"
+TB1=$(date +%s)
 mem bn2.test big.test MASTER
 mem bn3.test big.test MASTER
 sleep 2
-! members big.test | grep -q "bn2.test." && pass "two more members within the bound: waiting" || fail "bn2.test listed at once"
+EL=$(($(date +%s) - TB1))
+if [ "$EL" -gt 3 ]; then echo "  [SKIP] the members were looked for $EL s after the version (more than 3 s): the negative check is not made"
+elif ! members big.test | grep -q "bn2.test."; then pass "two more members within the bound: waiting"
+else fail "bn2.test listed at once ($EL s after the version)"; fi
 i=0; while [ $i -lt 120 ] && { ! members big.test | grep -q "bn2.test." || ! members big.test | grep -q "bn3.test."; }; do sleep 0.1; i=$((i + 1)); done
 members big.test | grep -q "bn2.test." && members big.test | grep -q "bn3.test." && pass "... and both come together, in one version" || fail "bn2 / bn3 did not come"
 NB1=$(grep -c "qname=big.test" "$T/notify.log")
 [ "$((NB1 - NB0))" -le 3 ] && pass "three changes of members in about 15 s: at most 3 NOTIFYs ($NB0 -> $NB1)" || fail "NOTIFYs of big.test: $NB0 -> $NB1"
+
+# a hit of the members of the 1100-member catalog, whose version was made just now: how long until it is listed
+wait_listed() {   # wait_listed NAME [SECONDS]: 0 when big.test lists NAME within the time
+    i=0; while [ $i -lt $((${2:-30} * 5)) ]; do members big.test | grep -q "$1\." && return 0; sleep 0.2; i=$((i + 1)); done; return 1
+}
+echo "== H2: a load that was asked for is never put off (karictl reload), an auto batch is"
+sleep 6                          # (the bound is over: the next version is made at once, and starts a new bound)
+mem bx0.test big.test MASTER
+wait_listed bx0.test 20 || fail "bx0.test is not listed"
+TX0=$(date +%s)
+mem bx1.test big.test MASTER
+$KCTL reload > /dev/null 2>&1
+TXI=$(($(date +%s) - TX0))
+if wait_listed bx1.test 20; then
+    TX1=$(($(date +%s) - TX0))
+    if [ "$TXI" -gt 2 ]; then echo "  [SKIP] the reload was asked $TXI s after the version (more than 2 s): the 5 s of the bound may be over"
+    elif [ "$TX1" -le 4 ]; then pass "karictl reload makes the catalog at once, within the 5 s of the bound ($TX1 s after the last version)"
+    else fail "bx1.test was listed $TX1 s after the last version: karictl reload was put off"; fi
+else fail "bx1.test is not listed 20 s after karictl reload"; fi
+
+echo "== H1: a change that was put off when the loader was killed is made after it started again"
+sleep 6
+mem bh0.test big.test MASTER
+wait_listed bh0.test 20 || fail "bh0.test is not listed"
+TH0=$(date +%s)
+mem bh1.test big.test MASTER
+sleep 2                          # (the auto batch has run: the bound of 5 s puts the change off, and the loader keeps that in memory only)
+EL=$(($(date +%s) - TH0))
+HID=$(members big.test | grep -c "bh1\.test\.")
+LP=$(pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | tr '\n' ' ')
+if [ -z "$LP" ]; then fail "no loader process to kill"
+else
+    kill -KILL $LP 2>/dev/null
+    if [ "$HID" != 0 ] || [ "$EL" -gt 3 ]; then echo "  [NOTE] bh1.test was listed ($HID) or the loader was killed $EL s after the version: the change may not have been put off, the check below proves less"; fi
+    if wait_listed bh1.test 60; then pass "after the loader started again the catalog lists bh1.test (put off, loader killed $EL s after the version)"
+    else fail "bh1.test is not listed 60 s after the loader was killed: a change that was put off is lost"; fi
+    NLP=$(pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | tr '\n' ' ')
+    [ -n "$NLP" ] && [ "$NLP" != "$LP" ] && pass "the loader was started again by the server" || fail "loader processes: before '$LP', after '$NLP'"
+fi
+
+echo "== H2: a view with auto-reload no puts nothing off"
+stop_srv
+sed 's/auto-reload yes/auto-reload no/' "$T/k.conf" > "$T/k2.conf"
+grep -q 'auto-reload no' "$T/k2.conf" || fail "the configuration has no auto-reload"
+"$KARIDNS" -c "$T/k2.conf" -f >> "$T/s.log" 2>&1 &
+SRV=$!
+kari_wait_port $PORT 20 || fail "the server does not answer (auto-reload no)"
+i=0; while [ $i -lt 600 ] && ! members big.test | grep -q "bh1\.test\."; do sleep 0.1; i=$((i + 1)); done
+TZ0=$(date +%s)
+mem bz1.test big.test MASTER
+$KCTL reload > /dev/null 2>&1
+if wait_listed bz1.test 20; then
+    TZ1=$(($(date +%s) - TZ0))
+    [ "$TZ1" -le 4 ] && pass "auto-reload no: karictl reload lists the member at once ($TZ1 s)" || fail "auto-reload no: bz1.test listed $TZ1 s after the reload"
+else fail "auto-reload no: bz1.test is not listed 20 s after karictl reload (a change put off is stranded)"; fi
 
 echo "== --check and karicheck say what they leave out"
 CH=$(as_pg_or_plain "${PGLOADER:-$LOADER}" --check $CHECKARGS 2>&1)
@@ -315,6 +396,8 @@ printf '%s\n' "$CH" | grep -q "options: not a JSON object" && pass "--check: opt
 printf '%s\n' "$CH" | grep -q "has no enabled apex SOA record; not listed" && pass "--check: a member without an SOA" || fail "--check: no SOA warning"
 printf '%s\n' "$CH" | grep -q "other row(s) of the catalog zone itself are ignored" && pass "--check: the rows of the catalog zone itself that are ignored" || fail "--check: no ignored rows warning"
 printf '%s\n' "$CH" | grep -q "catalog producer: .* member(s) listed" && pass "--check: the member count of each catalog" || fail "--check: no count"
+printf '%s\n' "$CH" | grep -q "domains.catalog 'CAT.test' has upper-case letters" && pass "--check: a catalog value with upper-case letters (Q1)" || fail "--check: no upper-case warning: $(printf '%s\n' "$CH" | grep -i 'upper' | head -2)"
+printf '%s\n' "$CH" | grep -c "a catalog producer cannot be signed" | grep -qx 2 && pass "--check: a PRODUCER zone with PRESIGNED metadata and one with cryptokeys are errors (Q3)" || fail "--check: signed producers: $(printf '%s\n' "$CH" | grep -c 'cannot be signed')"
 
 echo "== $PASS passed, $FAILS failed"
 [ "$FAILS" -eq 0 ]

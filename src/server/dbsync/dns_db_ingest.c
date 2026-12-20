@@ -7904,14 +7904,11 @@ static void settings_status(status_ctx_t *c, const zone_db_entry_t *e) {
   if (cp) {
     st_append(c, "  catalog producer: %u member(s), serial %u (the catalog zone, RFC 9432, is made by the loader from domains.catalog; the Backend checked it)\n", (unsigned)(cp - 1u),
               (unsigned)atomic_load_explicit(&e->serial, memory_order_relaxed));
-  } else if (!e->is_secondary) {                         /* (a catalog that came out of the zone store, or by a path that did not mark the entry: what the image is says it) */
-    const zone_version_t *cv = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
-    uint32_t nm = 0;
-    char cw[64];
-    if (cv && cv->image && catalog_image_check(cv->image, e->domain, cw, sizeof(cw), &nm) == 0)
-      st_append(c, "  catalog zone: %u member(s) in the version in force, serial %u (RFC 9432; the checks of a consumer pass)\n", (unsigned)nm,
-                (unsigned)atomic_load_explicit(&e->serial, memory_order_relaxed));
   }
+  /* No other line is made from the image here (L5).  Lifetime: the walk runs in the aux read section, which holds back the reclamation of a retired version, and an image is frozen, so a read would be
+   * memory-safe.  Lock hold: dbreg_walk() holds g_zone_db_rebuild_lock, which every fetch and install of the ingest thread takes, and the check of a catalog of 100,000 members is a pass over every RR and a
+   * sort of the targets, O(RRs), tens of milliseconds at that size: the walk lets go of the lock every few elements for that reason (DBREG_COUNT_SLICE).  So only a mark is read: catalog_produced is set by the install
+   * of a body that the loader marked.  A catalog that the Backend attached from the zone store (the first query) or restored at a start has no mark, and shows no catalog line until the next version of it is installed. */
   if (dc && e->is_secondary) secondary_status(c, e, dc);
   if (!dc || !dc->ext_shared) {
     st_append(c, "  settings: none (the defaults; no ACLs, so transfers and updates are refused)\n");

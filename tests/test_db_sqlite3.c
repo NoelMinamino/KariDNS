@@ -7374,7 +7374,9 @@ static void test_catalog_loader(void) {
     add_rec(db, 40, 4, "n1.test", "SOA", "ns1.n1.test h.n1.test 1 7200 3600 1209600 300", 300, -1, 0, NULL);
     add_zone(db, 5, "p2.test", "producer");                                            /* (the type in any case) */
     add_rec(db, 50, 5, "p2.test", "SOA", "ns1.p2.test h.p2.test 1 7200 3600 1209600 300", 300, -1, 0, NULL);
-    sqlf(db, "UPDATE domains SET catalog = 'CAT.test.' WHERE id IN (2, 4, 5); UPDATE domains SET catalog = 'cat.test', options = '{\"producer\":{\"unique\":\"x\"}}' WHERE id = 3");
+    add_zone(db, 9, "up.test", "MASTER");
+    add_rec(db, 90, 9, "up.test", "SOA", "ns1.up.test h.up.test 1 7200 3600 1209600 300", 300, -1, 0, NULL);
+    sqlf(db, "UPDATE domains SET catalog = 'cat.test.' WHERE id IN (2, 4, 5); UPDATE domains SET catalog = 'cat.test', options = '{\"producer\":{\"unique\":\"x\"}}' WHERE id = 3; UPDATE domains SET catalog = 'CAT.test' WHERE id = 9");
     char err[400];
     int rc = 0;
     db_conn_t *c = open_driver(path, 0, err, sizeof(err), &rc);
@@ -7383,7 +7385,8 @@ static void test_catalog_loader(void) {
     const db_driver_t *D = &db_driver_sqlite3;
     db_schema_info_t si;
     CHECK(D->check_schema(c, &si) == 0);
-    /* the driver: the candidates of a catalog (any case and spelling of its name), with the SOA and the options; the callback may stop; a name too long for a domain name has none */
+    /* the driver: the candidates of a catalog (the lower-case value of `catalog`, with the dot or without it: the comparison is exact so that the index of `catalog` is used, Q1; the name asked for may be in
+     * any case), with the SOA and the options; the callback may stop; a name too long for a domain name has none.  up.test (id 9) has `CAT.test`: it is not found. */
     catm_t m;
     memset(&m, 0, sizeof(m));
     CHECK(D->scan_catalog_members(c, "cat.test", catm_cb, &m) == 0 && m.n == 4);
@@ -7402,7 +7405,7 @@ static void test_catalog_loader(void) {
     catc_t catc;
     memset(&catc, 0, sizeof(catc));
     const int64_t ids[3] = { 2, 3, 99 };
-    CHECK(D->scan_catalogs_in(c, ids, 3, catc_cb, &catc) == 0 && catc.n == 2 && catc.id[0] == 2 && strcmp(catc.cat[0], "CAT.test.") == 0 && strcmp(catc.cat[1], "cat.test") == 0);
+    CHECK(D->scan_catalogs_in(c, ids, 3, catc_cb, &catc) == 0 && catc.n == 2 && catc.id[0] == 2 && strcmp(catc.cat[0], "cat.test.") == 0 && strcmp(catc.cat[1], "cat.test") == 0);
     memset(&catc, 0, sizeof(catc));
     catc.stop = true;
     CHECK(D->scan_catalogs_in(c, ids, 3, catc_cb, &catc) == DB_STOPPED && catc.n == 1);
@@ -7490,7 +7493,8 @@ static void test_catalog_loader(void) {
     CHECK(producers_affected(&x, chg2, 1, &aff, &naff) == 0 && naff == 0);
     int64_t chg3[1] = { 99 };
     CHECK(producers_affected(&x, chg3, 1, &aff, &naff) == 0 && naff == 0);
-    /* a catalog of CAT_BIG members is made again at most once in CAT_REGEN_MS */
+    /* a catalog of CAT_BIG members is made again at most once in CAT_REGEN_MS (an auto batch: H2) */
+    x.batch_kind = KDB_BATCH_AUTO;
     add_zone(db, 8, "m4.test", "MASTER");
     add_rec(db, 80, 8, "m4.test", "SOA", "ns1.m4.test h.m4.test 1 7200 3600 1209600 300", 300, -1, 0, NULL);
     sqlf(db, "UPDATE domains SET catalog = 'cat.test' WHERE id = 8");
@@ -7505,6 +7509,82 @@ static void test_catalog_loader(void) {
     CHECK(producers_affected(&x, NULL, 0, &aff, &naff) == 0 && naff == 1 && aff[0] == 1);          /* due: made without a change in the log */
     free(aff);
     CHECK(producers_affected(&x, NULL, 0, &aff, &naff) == 0 && naff == 0);          /* (and once) */
+    {   /* H2: the version is made now; a change comes at once.  An auto batch puts it off; a batch that was asked for does not (and one that waits is released by it) */
+        CHECK(producer_read(&x, &z, false, &lp) == 0 && lp.cat);
+        producer_serial(&x, &z, lp.cat, &s1, &ch);
+        pdns_catalog_free(lp.cat);
+        free(lp.err);
+        sqlf(db, "UPDATE domains SET options = '{}' WHERE id = 2");
+        x.batch_kind = KDB_BATCH_AUTO;
+        CHECK(producers_affected(&x, chg1, 1, &aff, &naff) == 0 && naff == 0);                  /* put off */
+        x.batch_kind = KDB_BATCH_DIFF;
+        CHECK(producers_affected(&x, NULL, 0, &aff, &naff) == 0 && naff == 1 && aff[0] == 1);    /* karictl reload: made now, without waiting for the bound */
+        free(aff);
+        CHECK(producers_affected(&x, NULL, 0, &aff, &naff) == 0 && naff == 0);
+        CHECK(producer_read(&x, &z, false, &lp) == 0 && lp.cat);
+        producer_serial(&x, &z, lp.cat, &s1, &ch);
+        pdns_catalog_free(lp.cat);
+        free(lp.err);
+        x.batch_kind = KDB_BATCH_DIFF;
+        CHECK(producers_affected(&x, chg1, 1, &aff, &naff) == 0 && naff == 1 && aff[0] == 1);   /* a change within the bound, in a load that was asked for: not put off */
+        free(aff);
+        /* H3: a read of the members that left the content as it was counts as the last one (record-only churn): an auto batch puts the next one off, and it comes when the bound is over */
+        usleep(400 * 1000);
+        uint64_t msx = 0;
+        CHECK(producer_stamp(&x, 1, "cat.test", &msx) == 0);
+        x.batch_kind = KDB_BATCH_AUTO;
+        CHECK(producers_affected(&x, chg1, 1, &aff, &naff) == 0 && naff == 0);
+        usleep(400 * 1000);
+        CHECK(producers_affected(&x, NULL, 0, &aff, &naff) == 0 && naff == 1 && aff[0] == 1);
+        free(aff);
+        /* H1: the first drain sends an entry for each catalog of the view: st_late_prime() marks them all */
+        CHECK(producers_prime(&x) == 0 && pc_any());
+        x.st.nlate = 0;
+        CHECK(st_late_prime(&x) == 0 && x.st.nlate == 3);
+        bool allprime = true;
+        for (size_t k = 0; k < x.st.nlate; k++) allprime &= x.st.late[k].prime && !x.st.late[k].force;
+        CHECK(allprime);
+        CHECK(st_late_prime(&x) == 0 && x.st.nlate == 3);                                      /* (once for each: no duplicate) */
+        free(x.st.late);
+        x.st.late = NULL;
+        x.st.nlate = x.st.clate = 0;
+        x.batch_kind = KDB_BATCH_STARTUP;
+    }
+    /* Q3: a catalog producer that is to be signed is refused (PRESIGNED metadata, or cryptokeys), not served unsigned; another zone with PRESIGNED is not refused for it */
+    {
+        pdns_opts_t po;
+        memset(&po, 0, sizeof(po));
+        char pb[200];
+        const struct lprof *pf = NULL;
+        pdns_zone_t *pz = pdns_zone_new("cat.test", &po);
+        CHECK(pz != NULL);
+        const db_meta_row_t mr = { 1, "PRESIGNED", "1", NULL };
+        CHECK(pdns_zone_add_meta(pz, &mr) == 0);
+        const char *why = zone_refusal(&x, &z, pz, KDB_ZK_PRIMARY, &pf, pb, sizeof(pb));
+        CHECK(why && strstr(why, "a catalog producer cannot be signed") && strstr(why, "PRESIGNED"));
+        zinfo_t zm = z;
+        zm.type = (char *)"MASTER";
+        why = zone_refusal(&x, &zm, pz, KDB_ZK_PRIMARY, &pf, pb, sizeof(pb));
+        CHECK(!why || !strstr(why, "cannot be signed"));
+        pdns_zone_free(pz);
+        pz = pdns_zone_new("cat.test", &po);
+        CHECK(pz != NULL);
+        int64_t one = 1;
+        x.keys = malloc(sizeof(one));
+        CHECK(x.keys != NULL);
+        x.keys[0] = one;
+        x.nk = 1;
+        why = zone_refusal(&x, &z, pz, KDB_ZK_PRIMARY, &pf, pb, sizeof(pb));
+        CHECK(why && strstr(why, "a catalog producer cannot be signed") && strstr(why, "cryptokeys"));
+        free(x.keys);
+        x.keys = NULL;
+        x.nk = 0;
+        pdns_zone_free(pz);
+        pz = pdns_zone_new("cat.test", &po);
+        why = zone_refusal(&x, &z, pz, KDB_ZK_PRIMARY, &pf, pb, sizeof(pb));
+        CHECK(!why || !strstr(why, "cannot be signed"));                                        /* (no keys, no PRESIGNED) */
+        pdns_zone_free(pz);
+    }
     /* the mapping of domains to views: the members of the view "va" are the domains without a row (p2) and those with a row for it (m1, m4) */
     sqlf(db, "INSERT INTO karidns_domain_views (domain_id, view_name) VALUES (2, 'vb'), (2, 'VA'), (3, 'vb'), (6, 'vb'), (8, 'va')");
     x.map_view = "va";
@@ -7515,6 +7595,33 @@ static void test_catalog_loader(void) {
     /* the serial an entry without a stamp carries (a plain source in the store protocol) */
     uint32_t es = 0;
     CHECK(producer_entry_serial(&x, &z, &es) == 0 && es != 0);
+    /* M4: the serial of an entry of a plain pass is the serial the body gets (the same producer_serial() state): the first pass makes max(database, clock), and a body made from the same members
+     * after it has no second move; a Backend that is ahead (the serial goes on from it) is the fetch with FETCH_REQ tag 10, so the entry and the body of one read agree */
+    {
+        uint32_t es2 = 0, bs = 0;
+        bool bch = true;
+        CHECK(producer_entry_serial(&x, &z, &es2) == 0 && es2 == es);                          /* (the same content: the same serial) */
+        CHECK(producer_read(&x, &z, false, &lp) == 0 && lp.cat);
+        producer_serial(&x, &z, lp.cat, &bs, &bch);
+        CHECK(!bch && bs == es);                                                                  /* (the body takes the serial the entry carried) */
+        pdns_catalog_free(lp.cat);
+        free(lp.err);
+        sqlf(db, "UPDATE domains SET catalog = NULL WHERE id = 8");                              /* a member leaves: the entry and the body move together, once */
+        CHECK(producer_entry_serial(&x, &z, &es2) == 0 && pdns_serial_gt(es2, es));
+        CHECK(producer_read(&x, &z, false, &lp) == 0 && lp.cat);
+        producer_serial(&x, &z, lp.cat, &bs, &bch);
+        CHECK(!bch && bs == es2);
+        pdns_catalog_free(lp.cat);
+        free(lp.err);
+    }
+    /* L3: the producers that are gone are forgotten, so that pc_any() is false when the last is (the drain stops asking) */
+    CHECK(pc_any());
+    pc_forget("", 99);                                                                           /* (not known: nothing) */
+    CHECK(pc_any());
+    pc_forget("", 1);
+    pc_forget("", 5);
+    pc_forget("", 7);
+    CHECK(!pc_any());
     producers_free(&x);
     D->close(c);
     sqlite3_close(db);

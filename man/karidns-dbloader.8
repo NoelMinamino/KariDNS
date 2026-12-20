@@ -1289,18 +1289,22 @@ generated content is the catalog. \fBkaricheck db\fR says how many rows are
 ignored. The generated records have TTL 0 (RFC 9432 4.1: no meaning).
 .PP
 \fBThe members\fR of \fBP\fR are the rows of \fBdomains\fR whose \fBcatalog\fR
-names \fBP\fR (in any case, with or without the final dot), whose \fBtype\fR is
-\fBMASTER\fR or \fBPRODUCER\fR (the types PowerDNS 5.1.4 lists), that have an
-enabled apex \fBSOA\fR, and that the view serves (\fBkaridns_domain_views\fR: a
-domain without a row, or with a row for this view). A \fBNATIVE\fR, \fBSLAVE\fR
-or \fBCONSUMER\fR zone that has \fBcatalog\fR set is \fBnot listed\fR, as in
-PowerDNS: \fBkaridns\-dbloader \-\-check\fR and \fBkaricheck db\fR say so for
-each (the first three, then a count) and how to list it (change the type to
-\fBMASTER\fR). A member of type \fBPRODUCER\fR gets the group
-\fBpdns\-member\-catalog\fR (as PowerDNS gives it). A zone that names itself as
-its catalog is not listed (PowerDNS fails the transfer of such a catalog;
-KariDNS never makes a broken catalog). Two rows of one name (names that differ
-in case only) are listed once, the lowest id.
+names \fBP\fR (the value \fBin lower case\fR, with or without the final dot: the
+loader asks for \fBcatalog IN ('p.example', 'p.example.')\fR, an exact
+comparison that uses the index of the column, so a value such as \fBP.Example\fR
+is not found and \fBkaridns\-dbloader \-\-check\fR / \fBkaricheck db\fR warn
+about it, \fBdb.catalog.case\fR; PowerDNS stores the value in lower case), whose
+\fBtype\fR is \fBMASTER\fR or \fBPRODUCER\fR (the types PowerDNS 5.1.4 lists),
+that have an enabled apex \fBSOA\fR, and that the view serves
+(\fBkaridns_domain_views\fR: a domain without a row, or with a row for this
+view). A \fBNATIVE\fR, \fBSLAVE\fR or \fBCONSUMER\fR zone that has \fBcatalog\fR
+set is \fBnot listed\fR, as in PowerDNS: \fBkaridns\-dbloader \-\-check\fR and
+\fBkaricheck db\fR say so for each (the first three, then a count) and how to
+list it (change the type to \fBMASTER\fR). A member of type \fBPRODUCER\fR gets
+the group \fBpdns\-member\-catalog\fR (as PowerDNS gives it). A zone that names
+itself as its catalog is not listed (PowerDNS fails the transfer of such a
+catalog; KariDNS never makes a broken catalog). Two rows of one name (names that
+differ in case only) are listed once, the lowest id.
 .PP
 \fBThe node name \fB<unique>\fB\fR is what a consumer recognises a member by
 (RFC 9432 4.1, 5.4: a changed name is the removal of the member, with the
@@ -1320,10 +1324,12 @@ remove and add it (RFC 9432 5.5 says how to move a member without that: put
 \fB{"producer":{"unique":"<label>","coo":"<name>","group":["g1","g2"]}}\fR. Other
 keys (\fBconsumer\fR, ...) are ignored. \fBunique\fR replaces the computed name
 (one label of 1 to 63 printable characters without a dot, a blank, a quote, a
-parenthesis, a semicolon, a backslash, \fB@\fR or \fB$\fR; its case is kept);
+parenthesis, a semicolon, a backslash, \fB@\fR, \fB$\fR or \fB*\fR; its case is
+kept: a \fB*\fR would make the node \fB*.zones.P\fR, a wildcard, RFC 4592);
 \fBcoo\fR is the new catalog of the member (a domain name; an empty one is
 ignored with a warning and never written as \fBPTR .\fR); \fBgroup\fR is a list
-of strings of at most 255 octets, sorted and without duplicates. The text is
+of strings of at most 255 octets, sorted and without duplicates (an empty string
+is dropped with a warning, never written as \fBTXT ""\fR). The text is
 \fBuntrusted\fR: a text that is not a JSON object loses all its properties; a
 property of the wrong type is dropped; a \fBunique\fR that is not a string, is
 no label, or is the one of another member leaves the member out (both members,
@@ -1345,14 +1351,28 @@ request (FETCH_REQ tag 10, \fBKDB_FEAT_CATPROD\fR); a loader that starts again
 has no digest to compare, so it gives the first catalog it makes a new serial
 (one extra change of the serial per restart of the loader, never a serial that
 goes back; a restart of the whole server with the zone store keeps the version
-it has until a member changes). With \fBstore none\fR a restart of the server
-forgets the serial: the catalog starts again at the highest of the SOA row and
-the clock, so keep the serial of the catalog's SOA row \fBbelow the clock\fR (1
-will do): then it is the clock, which never goes back, and a serial in the style
-of \fB2026121901\fR (above the clock) would make a secondary that saw a higher
-one wait until the clock passes it. NOTIFY goes to the secondaries when the
-serial changes (\fBalso\-notify\fR, the zone's settings), and IXFR gives them
-the difference: one \fBPTR\fR for one member that came or left.
+it has until a member changes). \fBUnder \fBstore none\fB a restart of the
+server forgets the serial, and a catalog that changed faster than once a second
+has run ahead of the clock\fR (each change takes the Backend's serial + 1 when
+that is above the clock): after the restart the catalog starts again at the
+highest of the SOA row and the clock, which is \fBbelow\fR the serial the
+secondaries saw, and a secondary does not take a serial that is lower (RFC 1982)
+until the clock has caught up, or the serial is raised by hand in the SOA
+row. This is a limitation of \fBstore none\fR, kept as it is (the serial of a
+zone cannot be both forgotten and continued); the clock only ever goes forward,
+so the catalog catches up in as many seconds as it had run ahead. \fBWith
+\fBstore "<path>";\fB the Backend keeps the version and its serial across a
+restart, and the catalog goes on from it: use the store for a catalog whose
+members change in bursts.\fR Keep the serial of the catalog's SOA row \fBbelow
+the clock\fR (1 will do), or a serial in the style of \fB2026121901\fR (above
+the clock) makes a secondary that saw a higher one wait until the clock passes
+it.  A source without a change log (the plain schema, a pass with serials in
+place of stamps) lists the catalog with the serial its body will have (the same
+state of the loader gives both: the first pass makes the highest of the SOA row
+and the clock, a body made from the same members after it takes that serial and
+does not move it again). NOTIFY goes to the secondaries when the serial changes
+(\fBalso\-notify\fR, the zone's settings), and IXFR gives them the difference:
+one \fBPTR\fR for one member that came or left.
 .PP
 \fBChange detection.\fR The loader remembers the members of the version it made
 last (\fBdomains.id\fR of each). A change of the change log (or of the serial,
@@ -1360,7 +1380,12 @@ for a database without a change log) names a domain: a catalog is made again
 when that domain was a member, or its \fBcatalog\fR names the catalog
 now. Nothing is needed in the schema or in the triggers. A start of the loader,
 \fBkarictl reload\fR and a gap in the change log compare everything: every
-producer is read. With the store protocol the stamp of the producer (the version
+producer is read. \fBWith the store protocol the first drain of each loader
+process sends an entry for every producer\fR of the view (a stamp that the
+Backend already has is ignored, so it costs one small entry for a producer): a
+change of the members that was put off (see below) when the loader stopped is
+not in the change log any more, and the entry is what makes the Backend fetch
+the catalog. With the store protocol the stamp of the producer (the version
 stamp that tells the Backend a body is needed) is its \fBkaridns_zone_state\fR
 generation XOR 64 bits of the digest of its member list, so the Backend fetches
 the catalog when a member changes though no row of the producer did.
@@ -1374,9 +1399,12 @@ node, no two nodes for one member, at most one \fBcoo\fR for a member. A catalog
 that fails is \fBrefused\fR and the zone keeps its last good version (\fBkarictl
 dbstatus <zone>\fR: \fBrejected\fR, with the reason). \fBkarictl dbstatus
 <zone>\fR shows \fBcatalog producer: N member(s), serial S\fR for a catalog that
-was accepted from the loader; a catalog that came out of the zone store (the
-zone is attached on demand) shows \fBcatalog zone: N member(s) ...\fR after the
-same checks of the image.
+was accepted from the loader (the line comes from the mark that the install of a
+body from the loader sets: a catalog that the Backend attached from the zone
+store, or restored at a start, has no mark and shows no line until the next
+version of it is installed; the status never reads the image of the zone,
+because it runs under the lock of the zone registry, which the loader's fetches
+and installs wait for).
 .PP
 \fBWhat is not done.\fR The same server cannot make a catalog from the database
 and take it from a primary (\fBcatalog\-zones { zone "P"; };\fR): \fBkaricheck
@@ -1386,13 +1414,24 @@ member of two catalogs in PowerDNS terms (a column holds one value) is a member
 of one. A catalog is read from the database once for each change batch (the
 loader's \fBauto\-reload\fR coalescing, \fBcoalesce\fR), never once for each
 member, and a catalog of \fB1000 members or more is made at most once in 5
-seconds\fR because of changes of its members: a change that comes sooner waits
-for the rest of the 5 seconds (and the changes that come meanwhile are one
-version); a change of the rows of the catalog itself is not held back. The bound
-is fixed (\fBcatalog\-regen\-interval\fR is not a setting). A catalog costs the
-time of reading its members: the query compares \fBlower(domains.catalog)\fR, so
-the index of the PowerDNS schema on \fBcatalog\fR is not used and the
-\fBdomains\fR table is scanned (the numbers are in "MEASUREMENTS").
+seconds\fR because of changes of its members, \fBin an auto reload batch\fR: a
+change that comes sooner waits for the rest of the 5 seconds (and the changes
+that come meanwhile are one version); the 5 seconds count from the later of the
+last version and the last read of the members (a change of the records of
+members that leaves the catalog as it was is a read too). A change of the rows
+of the catalog itself is not held back. A load that was asked for (\fBkarictl
+reload\fR, a reload request, the start of the loader) is \fBnever\fR put off,
+and a view with \fBauto\-reload no\fR puts nothing off (there is no timer to
+bring the change back): the catalog is made at once. The bound is fixed
+(\fBcatalog\-regen\-interval\fR is not a setting). A catalog costs the time of
+reading its members: the query is \fBcatalog IN (lower\-case name, lower\-case
+name with the dot)\fR, so the index of the PowerDNS schema on \fBcatalog\fR is
+used (the numbers are in "MEASUREMENTS"). A bulk import of members is read for
+the catalog once, at the last page of the change log of the batch, not once for
+each page. \fBA \fBPRODUCER\fB zone that has \fBPRESIGNED\fB metadata or
+\fBcryptokeys\fB rows is refused\fR (its catalog is made without signatures: it
+is not served unsigned); \fBkaridns\-dbloader \-\-check\fR and \fBkaricheck
+db\fR report it as an error.
 .PP
 \fBkaridns\-zone export <catalog>\fR writes the \fBrows\fR of the producer (its
 SOA, its NS, whatever else the table holds), not the generated catalog: the
@@ -3043,6 +3082,51 @@ with one or two cores. \fBingest\-threads\fR is read when the server starts.
 .IP \(bu 2
 For PostgreSQL the same holds; each loader thread opens its own connection, so
 check \fBmax_connections\fR.
+.PP
+\fBA catalog zone made from the database (0.8 A10).\fR The same host (6 vCPU,
+FreeBSD 15.1, SQLite3 3.53; the files in a memory file system), a database of
+100,000 \fBMASTER\fR zones that name one catalog \fBPRODUCER\fR zone in
+\fBdomains.catalog\fR (\fBtests/run_db_catalog_producer_bulk_test.sh\fR with
+\fBBULK_N=100000\fR: one transaction of 100,000 \fBdomains\fR rows and 100,000
+\fBSOA\fR rows; the catalog is 100,004 records). The catalog was made once the
+members were in; the loader's own debug line (\fBkarictl trace 1\fR, with a
+\fBlogging\fR channel of severity \fBdynamic\fR) says what each read of the
+member list cost.
+.TP 8
+One read of the member list and the rows of the catalog (\fBproducer_read()\fR)
+\fIplain (store none):\fR 0.29-0.33 s
+.br
+\fIzone store:\fR 0.31-0.33 s
+.TP 8
+Time from the commit of the 100,000 members to the complete catalog on the AXFR (polled every second)
+\fIplain (store none):\fR 2-3 s
+.br
+\fIzone store:\fR 2-4 s
+.TP 8
+Reads of the member list of the catalog for the whole import
+\fIplain (store none):\fR 1
+.br
+\fIzone store:\fR 2 (the stamp, the body)
+.TP 8
+The same with the code before the fixes of the first review (stamp of the catalog read for every page of 2,048 rows of the change log, the bound of 5 s counted from the last version only)
+\fIplain (store none):\fR 1
+.br
+\fIzone store:\fR 4 (0.3 s each, 1.2 s of reading)
+.IP \(bu 2
+\fBThe query\fR \fBcatalog IN ('p.example', 'p.example.')\fR uses the index of
+the PowerDNS schema on \fBcatalog\fR (\fBSEARCH d USING INDEX
+domains_catalog_idx\fR); with \fBlower(catalog)\fR the plan was \fBSCAN d\fR. On
+300,000 \fBdomains\fR rows with one catalog of 100,000 members both take
+0.05-0.06 s (a third of the table is the answer: an index does not help); a
+catalog with no member is answered in under 0.01 s with the index and about 0.01
+s with the scan, and the scan grows with the table (a source of a million zones
+with a few catalogs is the case it was changed for).
+.IP \(bu 2
+\fBThe member list is read once for the stamp and once for the body\fR, however
+many pages the change log has; a bulk import is one version, not a version for
+each page. A catalog of 1000 members or more is also made at most once in 5
+seconds in an auto reload batch, so a steady stream of changes is one read in 5
+seconds (0.3 s of 5 at this size).
 .SH EXAMPLES
 The examples were run once with the package \fBkaridns\-db\fR installed under a
 scratch root, so \fB/usr/local/...\fR below is a path of that installation

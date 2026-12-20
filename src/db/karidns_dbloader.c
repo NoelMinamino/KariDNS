@@ -595,7 +595,7 @@ typedef struct {
         bool bad_change;              /* the gap of the drain is a row of the change log that names no zone */
         bool bad_more;                /* said in this load that more zones have bad cells than vstate_t.bad_said holds */
         struct st_pend *pend;         /* the entries put off until the wait set is read again (st_pend_flush()) */
-        struct st_late { int64_t id; bool force; } *late;      /* 0.8 A10: the catalog producers whose entries wait until the page that found them is over (their stamp reads the members: st_late_flush()) */
+        struct st_late { int64_t id; bool force; bool prime; } *late;      /* 0.8 A10: the catalog producers whose entries wait until the page that found them is over (their stamp reads the members: st_late_flush()) */
         size_t nlate, clate;
         size_t npend, cpend;
     } st;
@@ -1828,7 +1828,11 @@ typedef struct pcent {
     int64_t *mids;                       /* the members of the last read, ascending */
     size_t nmids;
     int64_t made_ms;                     /* (CLOCK_MONOTONIC) when the content last changed */
-    bool deferred;                       /* a change of the members was put off (producers_affected()) */
+    int64_t scanned_ms;                  /* (CLOCK_MONOTONIC) when the members were last read (producer_stamp(), producer_read()): a record-only churn re-reads them as often as the content moves,
+                                          * so the bound of CAT_REGEN_MS counts from the later of the two (H3) */
+    uint64_t stamp;                      /* the member part of the stamp of that read (stamp_ok), for the entry that producers_prime() asks for (H1) */
+    bool stamp_ok;
+    bool deferred;                       /* a change of the members was put off (producers_affected()): in memory only, so the first drain of a process sends an entry for every catalog (H1) */
 } pcent_t;
 static pthread_mutex_t g_pc_lock = PTHREAD_MUTEX_INITIALIZER;
 static pcent_t *g_pc;
@@ -1872,9 +1876,24 @@ static void pc_note_members(const char *vname, int64_t id, const char *name, con
         free(e->mids);
         e->mids = ids;
         e->nmids = n;
+        e->scanned_ms = dns_mono_ms();
+        e->stamp_ok = false;
     } else {
         free(ids);
     }
+    pthread_mutex_unlock(&g_pc_lock);
+}
+
+/* a domain that is no catalog producer (any more: deleted, another type, not this view's) is forgotten, so that pc_any() is false once the last producer is gone and the drain stops asking (L3) */
+static void pc_forget(const char *vname, int64_t id) {
+    pthread_mutex_lock(&g_pc_lock);
+    for (size_t i = 0; i < g_npc; i++)
+        if (g_pc[i].id == id && strcmp(g_pc[i].vname, vname) == 0) {
+            free(g_pc[i].mids);
+            memmove(&g_pc[i], &g_pc[i + 1], (g_npc - i - 1) * sizeof(g_pc[0]));
+            g_npc--;
+            break;
+        }
     pthread_mutex_unlock(&g_pc_lock);
 }
 
@@ -1915,6 +1934,7 @@ static void producer_serial(const ctx_t *x, const zinfo_t *zi, const pdns_catalo
         memcpy(e->digest, dg, KDB_DIGEST_LEN);
         e->serial = *serial;
         e->made_ms = dns_mono_ms();
+        e->deferred = false;
         *changed = true;
     }
     pthread_mutex_unlock(&g_pc_lock);
@@ -2021,6 +2041,7 @@ static int pr_map_cb(void *ud, int64_t did, const char *vn) {
  * members_only: the member list alone (the stamp of the producer in the store protocol: its own rows are in the stamp of the zone itself).  0 (lp->cat, or lp->err: the catalog cannot be made),
  * or an EXIT_* status (a database error; x->errtext). */
 static int producer_read_in(ctx_t *x, const zinfo_t *zi, bool members_only, lprod_t *lp) {
+    const int64_t t_start = dns_mono_ms();
     lp->id = zi->id;
     lp->cat = NULL;
     lp->err = NULL;
@@ -2133,6 +2154,8 @@ static int producer_read_in(ctx_t *x, const zinfo_t *zi, bool members_only, lpro
         goto fail;
     }
     lp->cat = cat;
+    lgd(1, "catalog producer '%.200s' (domains.id %lld): %s read, %zu member(s), %lld ms", zi->name, (long long)zi->id, members_only ? "the members" : "the rows and the members", pdns_catalog_n_members(cat),
+        (long long)(dns_mono_ms() - t_start));              /* (debug level 1: how often a big catalog is read, and what it costs) */
     if (x->fetch || x->io) pc_note_members(x_vname(x), zi->id, zi->canon ? zi->canon : pcanon, cat);
     return 0;
 fail:
@@ -2193,7 +2216,16 @@ static int producer_stamp(ctx_t *x, int64_t id, const char *name, uint64_t *stam
     *stamp = 0;
     int st = producer_read(x, &z, true, &lp);
     if (st != 0) return st;
-    if (lp.cat) *stamp = pdns_catalog_member_stamp(lp.cat);
+    if (lp.cat) {
+        *stamp = pdns_catalog_member_stamp(lp.cat);
+        pthread_mutex_lock(&g_pc_lock);
+        pcent_t *e = pc_get(x_vname(x), id, NULL, false);
+        if (e) {
+            e->stamp = *stamp;
+            e->stamp_ok = true;
+        }
+        pthread_mutex_unlock(&g_pc_lock);
+    }
     pdns_catalog_free(lp.cat);
     free(lp.err);
     return 0;
@@ -2292,6 +2324,9 @@ static int producers_affected(ctx_t *x, const int64_t *ids, size_t n, int64_t **
     *nout = 0;
     if (!x->drv->scan_catalogs_in) return 0;
     const int64_t now = dns_mono_ms();
+    /* only an auto batch puts a change off: a reload that was asked for (karictl reload, a reload request, the start) makes the catalog now, and a view without auto reload has no timer that
+     * would bring the put off change back (H2) */
+    const bool can_defer = x->batch_kind == KDB_BATCH_AUTO;
     pthread_mutex_lock(&g_pc_lock);
     size_t np = 0;
     for (size_t i = 0; i < g_npc; i++) np += strcmp(g_pc[i].vname, x_vname(x)) == 0;
@@ -2344,15 +2379,17 @@ static int producers_affected(ctx_t *x, const int64_t *ids, size_t n, int64_t **
         for (size_t q = 0; q < np; q++) {
             pcent_t *e = pc_get(x_vname(x), pid[q], NULL, false);
             if (e) {
-                const bool young = e->made_ms != 0 && now - e->made_ms < CAT_REGEN_MS;
-                if (hit[q] && e->nmids >= CAT_BIG && young) {              /* too soon after the last version: later */
+                /* the later of the last version and the last read of the members (H3: a change of the records of members that leaves the content as it was is read as often as it comes otherwise) */
+                const int64_t lastms = e->made_ms > e->scanned_ms ? e->made_ms : e->scanned_ms;
+                const bool young = lastms != 0 && now - lastms < CAT_REGEN_MS;
+                if (hit[q] && e->nmids >= CAT_BIG && young && can_defer) {   /* too soon after the last version: later */
                     e->deferred = true;
                     hit[q] = false;
-                    if (e->made_ms + CAT_REGEN_MS > due) due = e->made_ms + CAT_REGEN_MS;
-                } else if (!hit[q] && e->deferred && !young) {             /* it was put off and its time is here */
+                    if (lastms + CAT_REGEN_MS > due) due = lastms + CAT_REGEN_MS;
+                } else if (!hit[q] && e->deferred && (!young || !can_defer)) {   /* it was put off and its time is here (or a load that is not an auto batch is here) */
                     hit[q] = true;
-                } else if (!hit[q] && e->deferred && e->made_ms + CAT_REGEN_MS > due) {
-                    due = e->made_ms + CAT_REGEN_MS;
+                } else if (!hit[q] && e->deferred && lastms + CAT_REGEN_MS > due) {
+                    due = lastms + CAT_REGEN_MS;
                 }
                 if (hit[q]) e->deferred = false;
             }
@@ -2695,7 +2732,10 @@ static void chk_zone_report(ctx_t *x, const zinfo_t *zi, pdns_zone_t *z, const s
  * (fetch_summary()) refuse the same zones (round 3 loader#2: the summary went out for a zone whose body always fails). */
 static const char *zone_refusal(const ctx_t *x, const zinfo_t *zi, pdns_zone_t *z, uint8_t skind, const struct lprof **pf, char *buf, size_t bl) {
     *pf = NULL;
-    if (pdns_zone_finish(z) != 0) return z->error;
+    const int fin = pdns_zone_finish(z);                  /* (the zone is finished whatever the verdict: the checks of --check read it) */
+    if (zinfo_is_producer(zi) && (zone_has_keys(x, zi->id) || (z->flags & PDNS_F_PRESIGNED)))      /* 0.8 A10 (Q3): the catalog is made here and has no signatures: a zone that is to be signed is not served as an unsigned one */
+        return "a catalog producer cannot be signed: the zone has PRESIGNED metadata or cryptokeys, but its catalog is made from the database without signatures (remove them, or serve a signed catalog zone as a MASTER zone)";
+    if (fin != 0) return z->error;
     if (skind == KDB_ZK_PRIMARY && zone_has_keys(x, zi->id) && !(z->flags & PDNS_F_PRESIGNED))
         return "the zone has cryptokeys but no PRESIGNED=1 metadata (online signing is not supported)";      /* design 3.5: PowerDNS would sign the zone online, KariDNS serves pre-signed data only */
     if (!z->profile[0]) return NULL;
@@ -5231,12 +5271,28 @@ static int st_late_add(ctx_t *x, int64_t id, bool force) {
     }
     x->st.late[x->st.nlate].id = id;
     x->st.late[x->st.nlate].force = force;
+    x->st.late[x->st.nlate].prime = false;
     x->st.nlate++;
     return 0;
 }
 
 static int st_man_add(ctx_t *x, int64_t id, const char *canon, uint8_t kind, bool stamped, uint64_t gen, uint64_t at, bool has_serial, uint32_t serial, uint8_t eflags);
 static int st_ch_add(ctx_t *x, int64_t id, uint8_t op, const char *name, uint8_t kind, bool stamped, uint64_t gen, uint64_t at, uint8_t eflags, bool has_serial, uint32_t serial);
+
+/* H1: the first drain of a process sends an entry for every catalog of the view, with the stamp that producers_prime() read (a non-force upsert: the Backend ignores one whose stamp it has).  A change that
+ * was put off (pcent_t.deferred is in memory only) when the loader stopped is not in the change log any more, and nothing else would tell the Backend about it.  0, or -1 (out of memory) */
+static int st_late_prime(ctx_t *x) {
+    int ret = 0;
+    pthread_mutex_lock(&g_pc_lock);
+    for (size_t i = 0; ret == 0 && i < g_npc; i++) {
+        if (strcmp(g_pc[i].vname, x_vname(x)) != 0) continue;
+        if ((ret = st_late_add(x, g_pc[i].id, false)) != 0) break;
+        for (size_t k = 0; k < x->st.nlate; k++)
+            if (x->st.late[k].id == g_pc[i].id) x->st.late[k].prime = true;
+    }
+    pthread_mutex_unlock(&g_pc_lock);
+    return ret;
+}
 
 /* the entries put off (above) go out: 0, -1 (out of memory / encoder / stream), -2 (a database error: x->st.dberr) */
 static int st_pend_flush(ctx_t *x) {
@@ -5295,6 +5351,7 @@ static int st_emit_row(ctx_t *x, int64_t id, const st_rowinfo_t *r, bool held, b
         sigw_del(io, vs, id);
         return st_late_add(x, id, force);                  /* 0.8 A10: the stamp of a catalog is made from its members, after the page (st_late_flush()) */
     }
+    pc_forget(x_vname(x), id);                             /* (no catalog producer of this view now: L3) */
     if (r->found && r->mapped && have_canon && !type_why) {
         /* (0.7: a load that holds by the wait set and not by the metadata, a start or a diff that keeps the holds: the entry is put off until the signer's state is read again, st_pend_flush();
          * so is the release of a listed zone, st_sigw_release()) */
@@ -5323,7 +5380,12 @@ static int st_entry_for(ctx_t *x, int64_t id, bool held, bool force) {
 
 /* 0.8 A10: the entries of the catalog producers that the page (or the pass) left: the row of the zone again, the stamp with the member list in it (the digest of the members XOR the generation, the
  * RFC 9432 catalog changes when a member does, and no row of the producer itself does: store design 5.2).  pass: a MANIFEST entry, else a CHANGES upsert.  0, -1 (out of memory / encoder),
- * -2 (a database error: x->st.dberr) */
+ * -2 (a database error: x->st.dberr).
+ *
+ * The stamp is gen ^ ms from two statements: `gen` of the row of the producer (st_lookup()) and the members (producer_stamp()), which are read in different snapshots when the caller has none open.
+ * A member that changes between the two is in the stamp of this entry or of the next one: the change log has its row after the cursor this drain keeps, so the next drain finds the catalog affected
+ * again (producers_affected()) and sends the stamp that includes it; the Backend never keeps a stamp that a later drain does not replace when the content moved (H3/L4).
+ * prime: the entry of the first drain of a process (st_late_prime()): the member stamp is the one producers_prime() has just read, not a second scan. */
 static int st_late_flush(ctx_t *x, bool pass) {
     int ret = 0;
     for (size_t i = 0; ret == 0 && i < x->st.nlate; i++) {
@@ -5338,11 +5400,26 @@ static int st_late_flush(ctx_t *x, bool pass) {
         }
         char canon[DNS_NAME_TEXT_SIZE];
         if (!l.found || !l.mapped || !pdns_canonical_zone_name(l.name, canon)) {
-            if (!pass) ret = st_ch_add(x, id, KDB_CH_DELETE, NULL, 0, false, 0, 0, 0, false, 0);      /* (gone, or not this view's any more) */
+            pc_forget(x_vname(x), id);
+            if (!pass && !x->st.late[i].prime) ret = st_ch_add(x, id, KDB_CH_DELETE, NULL, 0, false, 0, 0, 0, false, 0);      /* (gone, or not this view's any more; the entry of the first drain is for what the view serves: a producer of the source that the view does not read is no entry) */
+            continue;
+        }
+        if (!l.has_type || strcasecmp(l.type, "PRODUCER") != 0) {             /* (it is another kind of zone now: the entry of its own change is its entry) */
+            pc_forget(x_vname(x), id);
             continue;
         }
         uint64_t ms = 0;
-        if ((rc = producer_stamp(x, id, l.name, &ms)) != 0) {
+        bool have_ms = false;
+        if (x->st.late[i].prime) {
+            pthread_mutex_lock(&g_pc_lock);
+            const pcent_t *e = pc_get(x_vname(x), id, NULL, false);
+            if (e && e->stamp_ok) {
+                ms = e->stamp;
+                have_ms = true;
+            }
+            pthread_mutex_unlock(&g_pc_lock);
+        }
+        if (!have_ms && (rc = producer_stamp(x, id, l.name, &ms)) != 0) {
             x->st.dberr = rc;
             ret = -2;
             break;
@@ -5421,10 +5498,10 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
     struct lio *io = x->io;
     vstate_t *vs = &io->vst[x->vslot];
     const bool hold = sigw_auto(x);
-    if (!vs->prod_primed) {                                  /* 0.8 A10: the catalogs of this source, once for each start of the process */
+    const bool prime_owed = !vs->prod_primed;
+    if (prime_owed) {                                        /* 0.8 A10: the catalogs of this source, once for each start of the process (primed when this drain has ended, H1) */
         const int pr = producers_prime(x);
         if (pr != 0) return pr;
-        vs->prod_primed = true;
     }
     db_change_pos_t *pos = &vs->chpos;                       /* (the drain before this one left what it delivered there, when it ended at this cursor: PostgreSQL skips those rows) */
     if (pos->cursor != *cursor || pos->seq != 0) db_change_pos_init(pos, *cursor);
@@ -5442,6 +5519,12 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
     x->st.fail = false;
     x->st.dberr = 0;
     if (!it.v || !held || !seen || !ids || !yes) {
+        status = EXIT_ERROR;
+        lg(LOG_ERR, "out of memory");
+        x->oom = true;
+        goto out;
+    }
+    if (prime_owed && st_late_prime(x) != 0) {               /* H1: an entry for every catalog, with the stamp of its members as they are now */
         status = EXIT_ERROR;
         lg(LOG_ERR, "out of memory");
         x->oom = true;
@@ -5542,6 +5625,7 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
         for (size_t i = 0; i < it.n;) {
             int rc2 = 0;
             if (it.v[i].op == KDB_CH_DELETE) {
+                pc_forget(x_vname(x), it.v[i].id);
                 sigw_del(io, vs, it.v[i].id);
                 if (vs->n_bad_said) st_bad_gone(vs, it.v[i].id);
                 rc2 = st_ch_add(x, it.v[i].id, KDB_CH_DELETE, NULL, 0, false, 0, 0, 0, false, 0);
@@ -5608,7 +5692,7 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
             }
             free(aff);
         }
-        if (x->st.nlate) {
+        if (x->st.nlate && !more) {                        /* (once, at the last page: a bulk import of members would read the whole member list for each page of the change log, H3) */
             const int lr = st_late_flush(x, false);
             if (lr == -2) {
                 status = db_err(x, x->st.dberr, "reading the members of a catalog");
@@ -5655,6 +5739,7 @@ static int st_drain(ctx_t *x, const db_schema_info_t *si, uint64_t *cursor, bool
         }
     }
     *cursor = pos->cursor;
+    if (prime_owed) vs->prod_primed = true;
 out:
     st_pend_clear(x);
     if (status != EXIT_OK || *gap_out) db_change_pos_init(pos, *cursor);    /* (a drain that did not end: the next one reads every row from its cursor) */
@@ -6936,6 +7021,17 @@ static void chk_catalogs(ctx_t *x) {
     for (size_t i = 0; i < x->nz && i < x->chk_ncat; i++) {
         const char *cat = x->chk_cat[i];
         if (!cat || !*cat) continue;
+        bool upper = false;
+        for (const char *p = cat; *p; p++) upper |= *p >= 'A' && *p <= 'Z';
+        if (upper) {                                          /* Q1: the members are found by the lower-case name (the index of `catalog` is used, no lower()) */
+            char canon[DNS_NAME_TEXT_SIZE];
+            snprintf(g_chk_zone, sizeof(g_chk_zone), "%s", x->zones[i].name && pdns_canonical_zone_name(x->zones[i].name, canon) ? canon : (x->zones[i].name ? x->zones[i].name : ""));
+            g_chk_id = x->zones[i].id;
+            char t[400];
+            snprintf(t, sizeof(t), "domains.catalog '%.200s' has upper-case letters: a catalog zone made from the database lists a zone by the lower-case value only, so this zone is not listed (write the value in lower case)", cat);
+            chk_line_coded('W', DC_DB_CATALOG_CASE, t);
+            continue;
+        }
         bool ok = false, known = false;
         for (size_t k = 0; k < nseen && !known; k++)
             if (strcasecmp(seen[k].name, cat) == 0) {

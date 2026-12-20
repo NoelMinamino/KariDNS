@@ -340,6 +340,7 @@ X (DB_VIEW_NOT_SHARED, "db.view.not-shared", 'W', "karidns_domain_views names a 
 X (DB_VIEW_UNSERVED, "db.view.unserved", 'W', "karidns_domain_views maps the zone only to views that do not read it")
 X (DB_ZONE_SHADOWED, "db.zone.shadowed", 'W', "a zone of the configuration hides the database zone")
 X (DB_ZONE_SHADOWED_PROGRAM, "db.zone.shadowed-program", 'W', "a program or forward zone of the configuration hides the database zone")
+X (DB_CATALOG_CASE, "db.catalog.case", 'W', "domains.catalog has upper-case letters: the catalog zone producer does not list the zone")
 X (DB_CATALOG_CONSUMED, "db.catalog.consumed", 'E', "the server makes this catalog zone from the database and also consumes it (catalog-zones)")
 X (DB_SETTINGS_CEILING_ENTRY, "db.settings.ceiling-entry", 'W', "an ACL entry of the settings is outside acl-ceiling")
 X (DB_SETTINGS_CEILING_KEY, "db.settings.ceiling-key", 'W', "a key of the settings is not listed in acl-ceiling")

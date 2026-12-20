@@ -2791,6 +2791,15 @@ static void test_catalog(void) {
     }
     CHECK(pdns_catalog_unique_ok("abc") && pdns_catalog_unique_ok("A-b_9") && !pdns_catalog_unique_ok("") && !pdns_catalog_unique_ok("a.b") && !pdns_catalog_unique_ok("a b") &&
           !pdns_catalog_unique_ok("a\\b") && !pdns_catalog_unique_ok("a\"b") && !pdns_catalog_unique_ok("a;b") && !pdns_catalog_unique_ok("a@b") && !pdns_catalog_unique_ok(NULL));
+    /* L1: a `*` would make the node `*.zones.<catalog>`, a wildcard that answers for every name below zones. (RFC 4592) */
+    CHECK(!pdns_catalog_unique_ok("*") && !pdns_catalog_unique_ok("a*b") && !pdns_catalog_unique_ok("*a") && !pdns_catalog_unique_ok("a*") && pdns_catalog_unique_ok("a-b"));
+    CHECK(pdns_catalog_options_parse("{\"producer\":{\"unique\":\"*\"}}", &p) == 0 && p.unique_bad && !p.json_bad);
+    pdns_catalog_props_free(&p);
+    /* L2: an empty group is dropped with a warning, not made a `TXT ""` */
+    CHECK(pdns_catalog_options_parse("{\"producer\":{\"group\":[\"\",\"ok\",\"\"]}}", &p) == 0 && !p.json_bad && p.n_group == 1 && strcmp(p.group[0], "ok") == 0 && strstr(p.warn, "empty group"));
+    pdns_catalog_props_free(&p);
+    CHECK(pdns_catalog_options_parse("{\"producer\":{\"group\":[\"\"]}}", &p) == 0 && p.n_group == 0 && strstr(p.warn, "empty group"));
+    pdns_catalog_props_free(&p);
     {
         char l64[65];
         memset(l64, 'a', 64);

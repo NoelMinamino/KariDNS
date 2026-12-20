@@ -665,7 +665,7 @@ typedef struct db_driver {
     int (*w_analyze)(db_conn_t *c, uint64_t changed, db_analyze_t *res);
 
     /* ---- 0.8 A10: catalog zone producer.  NULL = the driver has none.  Both are reads inside a snapshot, in domain id order. ---- */
-    /* The domains whose `catalog` may name the producer (a name with or without the trailing dot, compared in lower case: the caller decides what belongs to the catalog),
+    /* The domains whose `catalog` may name the producer (the value of `catalog` is the lower-case name with or without the trailing dot, compared exactly so that the index of the column is used: a value with upper-case letters is not found; the caller decides what belongs to the catalog),
      * each with its apex SOA content (NULL: none enabled) and `options` (NULL if NULL).  The caller keeps only the rows it can use (dns_pdns_reader.c pdns_catalog_add_member()). */
     int (*scan_catalog_members)(db_conn_t *c, const char *producer, db_member_cb cb, void *ud);
     /* domains.catalog of the listed domains (1..DB_IN_MAX ids; a domain that is not there gives no row): who is a member now (the loader's change detection for a catalog) */

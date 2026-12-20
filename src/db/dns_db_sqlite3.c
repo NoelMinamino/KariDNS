@@ -1807,7 +1807,7 @@ static int sq_scan_producers(db_conn_t *c, db_zone_cb cb, void *ud) {
     return ret;
 }
 
-/* 0.8 A10: the candidate members of a catalog (dns_db_driver.h scan_catalog_members).  lower(catalog) is ASCII-only in SQLite, which is what a domain name's case is. */
+/* 0.8 A10: the candidate members of a catalog (dns_db_driver.h scan_catalog_members).  the exact lower-case spellings only (no lower(): `catalog` keeps its index); an upper-case value is not found, karicheck db says so (db.catalog.case). */
 static int sq_scan_catalog_members(db_conn_t *c, const char *producer, db_member_cb cb, void *ud) {
     size_t n = strlen(producer);
     if (n > 1) n = dns_name_len_no_root(producer, n);
@@ -1818,7 +1818,7 @@ static int sq_scan_catalog_members(db_conn_t *c, const char *producer, db_member
     int ret = prep(c, &c->st_catm,
                    "SELECT d.id, d.name, d.type, d.master, d.catalog, r.content, r.id, d.options FROM domains d "
                    "LEFT JOIN records r ON r.domain_id = d.id AND r.type = 'SOA' AND r.name = d.name AND r.disabled = 0 "
-                   "WHERE lower(d.catalog) IN (?1, ?2) ORDER BY d.id, r.id");
+                   "WHERE d.catalog IN (?1, ?2) ORDER BY d.id, r.id");
     if (ret != 0) return ret;
     sqlite3_stmt *st = c->st_catm;
     rearm(st);

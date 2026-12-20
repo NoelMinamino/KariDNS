@@ -42,7 +42,7 @@ static void check_props(const pdns_catalog_props_t *p) {
         trap_if(!pdns_apex_name(p->coo, abs) || strcmp(abs, ".") == 0);
     }
     for (size_t i = 0; i < p->n_group; i++) {
-        trap_if(!p->group[i] || strlen(p->group[i]) > PDNS_CATALOG_GROUP_MAX);
+        trap_if(!p->group[i] || !*p->group[i] || strlen(p->group[i]) > PDNS_CATALOG_GROUP_MAX);          /* (an empty group is dropped: it would be `TXT ""`) */
         if (i) trap_if(strcmp(p->group[i - 1], p->group[i]) >= 0);          /* sorted, no duplicate */
     }
     trap_if(p->n_group > PDNS_CATALOG_GROUPS_MAX);

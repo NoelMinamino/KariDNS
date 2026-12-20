@@ -836,8 +836,14 @@ as in \fBkaricheck zone\fR
 a \fBPRODUCER\fR zone (a catalog zone made from the database, RFC 9432) without an enabled apex \fBSOA\fR record: no catalog can be made
 error
 .TP 8
+a \fBPRODUCER\fR zone with \fBPRESIGNED\fR metadata or \fBcryptokeys\fR rows: the catalog is made from the database without signatures, so the zone is refused (not served unsigned): remove them, or serve a signed catalog zone as a \fBMASTER\fR zone
+error
+.TP 8
 a \fBPRODUCER\fR zone that is also consumed by the same server (\fBcatalog\-zones { zone "..."; };\fR names it): a server cannot do both, the members of the two would clash (\fBdb.catalog.consumed\fR)
 error
+.TP 8
+a zone whose \fBdomains.catalog\fR has upper-case letters (\fBCat.Test.\fR): the catalog zone producer finds its members by the lower-case value (with the final dot or without it), so that the index of the column is used, and does not list this zone; write the value in lower case (\fBdb.catalog.case\fR)
+warning
 .TP 8
 a zone with \fBdomains.catalog\fR set to a \fBPRODUCER\fR zone that is not listed in its catalog: its \fBtype\fR is \fBNATIVE\fR, \fBSLAVE\fR or \fBCONSUMER\fR (PowerDNS lists \fBMASTER\fR and \fBPRODUCER\fR only: change the type to \fBMASTER\fR to list it; the first three are named, then a count), it has no enabled apex \fBSOA\fR, it names itself as its catalog, its name is no domain name, a \fBunique\fR id of \fBdomains.options\fR is no label or is used by two members, or a cell of the row is no value. A catalog is never made broken: the zone is left out
 warning
@@ -2699,6 +2705,12 @@ it
 .br
 \fIMeaning:\fR a program or forward zone of the configuration hides the database
 zone
+.TP 8
+\fBdb.catalog.case\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR domains.catalog has upper-case letters: the catalog zone producer
+does not list the zone
 .TP 8
 \fBdb.catalog.consumed\fR
 \fISeverity:\fR error

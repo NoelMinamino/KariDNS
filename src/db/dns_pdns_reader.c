@@ -2138,7 +2138,7 @@ bool pdns_catalog_unique_ok(const char *s) {
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
         if (c <= 0x20 || c >= 0x7F) return false;
-        if (strchr(".\\\"();@$", c)) return false;
+        if (strchr(".\\\"();@$*", c)) return false;               /* ('*': a node `*.zones.<catalog>` would be a wildcard that answers for every name below zones., RFC 4592) */
     }
     return true;
 }
@@ -2352,7 +2352,10 @@ static int cjs_group(cjs_t *j, pdns_catalog_props_t *p, size_t *gcap) {
             char *s;
             rc = cjs_string(j, &s);
             if (rc == 0) {
-                if (strlen(s) > PDNS_CATALOG_GROUP_MAX) {
+                if (s[0] == '\0') {                                    /* (an empty string would be the record `group TXT ""`, which names no group) */
+                    free(s);
+                    props_warn(p, "options: an empty group is dropped");
+                } else if (strlen(s) > PDNS_CATALOG_GROUP_MAX) {
                     free(s);
                     props_warn(p, "options: a group is longer than 255 octets; dropped");
                 } else if (p->n_group >= PDNS_CATALOG_GROUPS_MAX) {

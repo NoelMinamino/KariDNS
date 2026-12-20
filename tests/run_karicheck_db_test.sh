@@ -404,12 +404,33 @@ db_reset
 sql "$(prod 32 cat.test)
 $(zone 34 m1.test)
 $(zone 35 m2.test)
-UPDATE domains SET catalog = 'Cat.Test.', type = 'MASTER' WHERE id IN (34, 35)"
+UPDATE domains SET catalog = 'cat.test.', type = 'MASTER' WHERE id IN (34, 35)"
 conf; run
-clean "a PRODUCER zone with two MASTER members (the catalog name in any case, with the dot): clean"
+clean "a PRODUCER zone with two MASTER members (the catalog name with the dot): clean"
 has "the catalog lists both" "catalog producer: 2 member(s) listed, 0 not listed, 0 zone(s) with this catalog excluded"
 nowarn "the members of a PRODUCER zone have a catalog to name" "domains.catalog names"
 has "the PRODUCER zone and its members are read, no error" "RESULT.*4 zone(s) read, 0 error(s)"
+db_reset
+sql "$(prod 32 cat.test)
+$(zone 34 m1.test)
+UPDATE domains SET catalog = 'Cat.Test.', type = 'MASTER' WHERE id = 34"
+conf; run
+warn "Q1: a domains.catalog with upper-case letters is not found by the catalog zone producer (the members are looked up by the lower-case value so that the index of the column is used): a warning that says to write it in lower case" "m1.test.' (domains.id 34): domains.catalog 'Cat.Test.' has upper-case letters"
+has "... and the catalog lists no member for it" "catalog producer: 0 member(s) listed"
+status "an upper-case catalog: a warning only, exit 0" 0
+db_reset
+sql "$(prod 32 cat.test)
+$(meta 32 PRESIGNED 1)"
+conf; run
+err "Q3: a PRODUCER zone with PRESIGNED metadata is refused (its catalog has no signatures), not served unsigned" "cat.test.' (domains.id 32): a catalog producer cannot be signed: the zone has PRESIGNED metadata or cryptokeys"
+db_reset
+sql "$(prod 32 cat.test)
+INSERT INTO cryptokeys (domain_id, flags, active, content) VALUES (32, 257, '1', 'x')"
+conf; run
+err "Q3: a PRODUCER zone with cryptokeys is refused, with or without PRESIGNED" "cat.test.' (domains.id 32): a catalog producer cannot be signed"
+sql "$(meta 32 PRESIGNED 1)"
+conf; run
+err "Q3: ... with both" "cat.test.' (domains.id 32): a catalog producer cannot be signed"
 db_reset
 sql "$(prod 32 cat.test)
 $(zone 34 m1.test)
