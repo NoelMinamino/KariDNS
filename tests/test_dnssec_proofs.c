@@ -1213,7 +1213,7 @@ static void test_dnssec_wire_decode_malformed(void) {
         memcpy(nsec + nb, bads[i].p, bads[i].n);
         assert(dw_decode(47, nsec, nb + bads[i].n, &a, &r) == -1);   /* RFC 4034 4.1.2: the type bit map rules */
     }
-    nsec[0] = 0xC0; nsec[1] = 0;                           /* compressed next name (RFC 4034 §4.1.1) */
+    nsec[0] = 0xC0; nsec[1] = 0;                           /* a compressed next name (RFC 4034 §4.1.1: the sender MUST NOT; read as BIND 9.20 reads a message) and an empty type bit map: FORMERR (BIND typemap_test()) */
     assert(dw_decode(47, nsec, 2, &a, &r) == -1);
     nsec[0] = 1; nsec[1] = 'b';
     assert(dw_decode(47, nsec, 5, &a, &r) == -1);          /* next name truncated */

@@ -2845,8 +2845,9 @@ static void test_low_l4_wire_encoders(void) {
         refused("NSEC3 1 0 0 - 2t7b4g4vsa5smi47k61mv5bv1a22bo!r A");
         refused("NSEC3 1 0 0 - 2t7b4g4vsa5smi47k61mv5bv1a22bojw A");                            /* w is outside 0-9a-v */
         refused("NSEC3 1 0 0 - 2t7b4g4vsa5smi47k61mv5bv1a22bojr= A");                           /* no padding in NSEC3 */
-        assert(line_rdata_hex("NSEC3 1 0 0 - AAAAAAAAAAAG A") != NULL);                         /* 60 bits: 7 octets and 4 zero padding bits */
-        refused("NSEC3 1 0 0 - AAAAAAAAAAAB A");                                                /* ... non-zero padding bits */
+        assert(line_rdata_hex("NSEC3 2 0 0 - AAAAAAAAAAAG A") != NULL);                         /* 60 bits: 7 octets and 4 zero padding bits (hash algorithm 2) */
+        refused("NSEC3 1 0 0 - AAAAAAAAAAAG A");                                                /* SHA-1 is 20 octets (RFC 5155 3.1.6; BIND: out of range) */
+        refused("NSEC3 2 0 0 - AAAAAAAAAAAB A");                                                /* ... non-zero padding bits */
     }
     /* [11] RFC 9460 2.1: an unknown SvcParamKey name is an error (it was dropped), keyNNN is not */
     refused("SVCB 1 svc.example. alnp=h2");

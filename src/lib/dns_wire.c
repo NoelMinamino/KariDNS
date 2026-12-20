@@ -652,7 +652,123 @@ static int decode_dnssec_rdata(const uint8_t *rd, size_t rdlen, zone_arena_t *ar
     }
 }
 
-static int parse_resource_record_scratch(const uint8_t *packet, size_t packet_len, size_t *offset, zone_arena_t *arena, dns_record_t *rec, uint16_t *type_out) {
+/* The names of the RDATA of rd[0..len) that the decoder below keeps as RDATA octets (generic_data), whose compression pointers are therefore not
+ * expanded by it: where the first one starts (*off) and how many follow (*n; *to_end: names up to the end of the RDATA).  0 when the type has none
+ * there, or when its fixed fields do not lead to one (the structure check then says why the RDATA is wrong).  SIG and NXT are decompressed by the
+ * decoder itself; the types it reads into text fields (NS, SOA, MX, SRV, KX, DNAME, ...) through expand_wire_name(). */
+static int rdata_msg_names(uint16_t type, const uint8_t *rd, size_t len, size_t *off, unsigned *n, bool *to_end) {
+    *n = 1;
+    *to_end = false;
+    switch (type) {
+    case 46: *off = 18; return len > 18;                                    /* RRSIG: Signer's Name (RFC 4034 3.1.7) */
+    case 47: *off = 0; return len > 0;                                      /* NSEC: Next Domain Name (RFC 4034 4.1.1) */
+    case 45: *off = 3; return len > 3 && rd[1] == 3;                        /* IPSECKEY: a gateway of type 3 (RFC 4025 2.5) */
+    case 260: *off = 2; return len > 2 && (rd[1] & 0x7F) == 3;              /* AMTRELAY: a relay of type 3 (RFC 8777 4.2.4) */
+    case 55: {                                                              /* HIP: the rendezvous servers (RFC 8005 5) */
+        if (len < 4) return 0;
+        *off = 4 + (size_t)rd[0] + (size_t)((rd[2] << 8) | rd[3]);
+        *to_end = true;
+        return *off < len;
+    }
+    case 58: *off = 0; *n = 2; return len > 0;                              /* TALINK: previous, next */
+    case 64: case 65: *off = 2; return len > 2;                             /* SVCB, HTTPS: TargetName (RFC 9460 2.2) */
+    case 66: *off = 5; return len > 5;                                      /* DSYNC: Target (RFC 9859 2.1) */
+    case 35: case 38: {                                                     /* NAPTR (kept as octets when a string has a NUL), A6 */
+        const dns_rdata_name_layout_t *row = dns_rdata_name_row(type);
+        size_t o = row ? dns_rdata_names_off(row, rd, len) : (size_t)-1;
+        if (o == (size_t)-1 || o >= len) return 0;
+        *off = o;
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
+/* One name of a message at off, its labels before the first pointer below lim, written out (no pointer) to out[0..cap); the rules of
+ * expand_wire_name_to_buffer(): a pointer inside the message, at most WIRE_NAME_MAX_POINTERS of them, labels of 0-63 octets, 255 octets in all.
+ * The length written, or -1.  *next is the offset after the name in the RDATA. */
+static long rdata_name_copy(const uint8_t *msg, size_t msg_len, size_t off, size_t lim, uint8_t *out, size_t cap, size_t *next) {
+    size_t p = off, w = 0;
+    unsigned hops = 0;
+    bool jumped = false;
+    for (;;) {
+        const size_t end = jumped ? msg_len : lim;
+        if (p >= end) return -1;
+        const uint8_t l = msg[p];
+        if ((l & 0xC0) == 0xC0) {
+            if (p + 1 >= end) return -1;
+            const size_t ptr = ((size_t)(l & 0x3F) << 8) | msg[p + 1];
+            if (ptr >= msg_len || ++hops > WIRE_NAME_MAX_POINTERS) return -1;
+            if (!jumped) *next = p + 2;
+            jumped = true;
+            p = ptr;
+            continue;
+        }
+        if (l > 63 || end - p < 1 + (size_t)l || w + 1 + (size_t)l > 255 || w + 1 + (size_t)l > cap) return -1;
+        memcpy(out + w, msg + p, 1 + (size_t)l);
+        w += 1 + (size_t)l;
+        p += 1 + (size_t)l;
+        if (l == 0) {
+            if (!jumped) *next = p;
+            return (long)w;
+        }
+    }
+}
+
+const uint8_t *dns_rdata_message_form(uint16_t type, const uint8_t *msg, size_t msg_len, size_t rdoff, size_t rdlen, zone_arena_t *arena, size_t *out_len) {
+    const uint8_t *rd = msg + rdoff;
+    *out_len = rdlen;
+    size_t off;
+    unsigned n;
+    bool to_end;
+    if (!rdata_msg_names(type, rd, rdlen, &off, &n, &to_end)) return rd;
+    /* the common case: the names are written out (every sender does it, RFC 3597 4, RFC 4034 3.1.7 / 4.1.1): the RDATA as it is, no copy */
+    bool ptr = false;
+    size_t p = off;
+    for (unsigned k = 0; !ptr && (to_end ? p < rdlen : k < n); k++) {
+        for (;;) {
+            if (p >= rdlen) return rd;                          /* (a name that does not end: the structure check refuses it) */
+            const uint8_t l = rd[p];
+            if ((l & 0xC0) == 0xC0) { ptr = true; break; }
+            if (l > 63) return rd;
+            p += 1 + (size_t)l;
+            if (l == 0) break;
+        }
+    }
+    if (!ptr) return rd;
+    /* two passes: the length, then the copy (the arena holds it as long as the zone that is built) */
+    uint8_t tmp[255];
+    size_t total = off;
+    p = off;
+    for (unsigned k = 0; to_end ? p < rdlen : k < n; k++) {
+        size_t next = 0;
+        long w = rdata_name_copy(msg, msg_len, rdoff + p, rdoff + rdlen, tmp, sizeof(tmp), &next);
+        if (w < 0) return NULL;
+        total += (size_t)w;
+        p = next - rdoff;
+    }
+    const size_t tail = rdlen - p;
+    total += tail;
+    if (total > 65535) return NULL;                             /* BIND: more than DNS_RDATA_MAXLENGTH is FORMERR */
+    uint8_t *out = arena_alloc(arena, total);
+    if (!out) return NULL;
+    memcpy(out, rd, off);
+    size_t w = off;
+    p = off;
+    for (unsigned k = 0; to_end ? p < rdlen : k < n; k++) {
+        size_t next = 0;
+        long l = rdata_name_copy(msg, msg_len, rdoff + p, rdoff + rdlen, out + w, total - w, &next);
+        if (l < 0) return NULL;
+        w += (size_t)l;
+        p = next - rdoff;
+    }
+    memcpy(out + w, rd + p, tail);
+    *out_len = total;
+    return out;
+}
+
+static int parse_resource_record_scratch(const uint8_t *packet, size_t packet_len, size_t *offset, zone_arena_t *arena, dns_record_t *rec, uint16_t *type_out, bool message) {
     char *name; if (expand_wire_name(packet, packet_len, *offset, offset, arena, &name) != 0) { syslog(LOG_ERR, "RR from wire: expand_wire_name failed for owner name"); return -1; }
     rec->name = name; if (*offset + 10 > packet_len) { syslog(LOG_ERR, "RR from wire: packet too short for header"); return -1; }
     uint16_t type = (packet[*offset] << 8) | packet[*offset + 1];
@@ -660,6 +776,29 @@ static int parse_resource_record_scratch(const uint8_t *packet, size_t packet_le
     uint32_t ttl = ((uint32_t)packet[*offset + 4] << 24) | ((uint32_t)packet[*offset + 5] << 16) | ((uint32_t)packet[*offset + 6] << 8) | packet[*offset + 7];
     uint16_t rdlen = (packet[*offset + 8] << 8) | packet[*offset + 9]; *offset += 10;
     if (*offset + rdlen > packet_len) { syslog(LOG_ERR, "RR from wire: rdlen %u goes out of bounds (len=%zu)", rdlen, packet_len); return -1; }
+    if (message) {
+        /* RFC 3597 4: a receiver decompresses; BIND 9.20 dns_message_parse() decompresses every name of the RDATA of a message
+         * (DNS_DECOMPRESS_ALWAYS), also those the sender MUST NOT compress (RRSIG signer, RFC 4034 3.1.7; NSEC next name, 4.1.1; SVCB, HIP, ...).
+         * Such RDATA is read again as a record of its own with the names written out, so that what is kept holds no pointer. */
+        size_t ml;
+        const uint8_t *mrd = dns_rdata_message_form(type, packet, packet_len, *offset, rdlen, arena, &ml);
+        if (!mrd) { syslog(LOG_ERR, "RR from wire: type %u: a compressed name in the RDATA cannot be read", (unsigned)type); return -1; }
+        if (mrd != packet + *offset) {
+            uint8_t wn[256];
+            long wl = write_uncompressed_name(wn, 0, sizeof(wn), rec->name);
+            uint8_t *one = wl > 0 ? arena_alloc(arena, (size_t)wl + 10 + ml) : NULL;
+            if (!one) return -1;
+            memcpy(one, wn, (size_t)wl);
+            memcpy(one + wl, packet + *offset - 10, 8);              /* TYPE, CLASS, TTL */
+            one[wl + 8] = (uint8_t)(ml >> 8);
+            one[wl + 9] = (uint8_t)ml;
+            memcpy(one + wl + 10, mrd, ml);
+            size_t oo = 0;
+            int rc = parse_resource_record_scratch(one, (size_t)wl + 10 + ml, &oo, arena, rec, type_out, false);
+            if (rc == 0) *offset += rdlen;
+            return rc;
+        }
+    }
     {   /* The structure of the RDATA of a known type (dns_rdata_structure_check(): the fixed sizes, the digest and hash sizes
          * of the known DS / SSHFP / TLSA / ZONEMD types, the CAA tag, the <character-string> counts, ...): RDATA that is not
          * that type's RDATA, written as "\#", is text the zone parser refuses (RFC 3597 5, dns_generic_rdata_check()), and
@@ -914,11 +1053,11 @@ static int parse_resource_record_scratch(const uint8_t *packet, size_t packet_le
 
 /* S5: rdata[] は MAX_RDATA 個のスタック上の配列に組み立て、成功したら rdata_count 個ぶんだけ arena に写す
  * (呼び出し側は rec をスタックなどに置いてよい。失敗時は rdata = NULL, rdata_count = 0)。 */
-int parse_resource_record(const uint8_t *packet, size_t packet_len, size_t *offset, zone_arena_t *arena, dns_record_t *rec, uint16_t *type_out) {
+static int parse_rr(const uint8_t *packet, size_t packet_len, size_t *offset, zone_arena_t *arena, dns_record_t *rec, uint16_t *type_out, bool message) {
     char *scratch[MAX_RDATA];
     rec->rdata = scratch;
     rec->rdata_count = 0;
-    int rc = parse_resource_record_scratch(packet, packet_len, offset, arena, rec, type_out);
+    int rc = parse_resource_record_scratch(packet, packet_len, offset, arena, rec, type_out, message);
     char **keep = NULL;
     if (rc == 0 && rec->rdata_count > 0) {
         keep = arena_alloc(arena, (size_t)rec->rdata_count * sizeof(char *));
@@ -928,6 +1067,14 @@ int parse_resource_record(const uint8_t *packet, size_t packet_len, size_t *offs
     rec->rdata = keep;
     if (rc != 0) rec->rdata_count = 0;
     return rc;
+}
+
+int parse_resource_record(const uint8_t *packet, size_t packet_len, size_t *offset, zone_arena_t *arena, dns_record_t *rec, uint16_t *type_out) {
+    return parse_rr(packet, packet_len, offset, arena, rec, type_out, true);
+}
+
+int parse_resource_record_flat(const uint8_t *packet, size_t packet_len, size_t *offset, zone_arena_t *arena, dns_record_t *rec, uint16_t *type_out) {
+    return parse_rr(packet, packet_len, offset, arena, rec, type_out, false);
 }
 
 size_t dns_rdata_fixed_len(uint16_t type) {
@@ -967,6 +1114,26 @@ static const char *rdata_plain_name(const uint8_t *rd, size_t len, size_t *p) {
         *p += l;
         if (*p - start + 1 > 255) return "domain name in RDATA is longer than 255 octets (RFC 1035 3.1)";
     }
+}
+
+/* The type bit maps of NSEC, NSEC3 and CSYNC (RFC 4034 4.1.2, RFC 5155 3.2.1, RFC 7477 2.1.1) as BIND 9.20 typemap_test() (rdata.c) takes them: windows
+ * in increasing order, 1-32 octets each, whose last octet is not 0, filling the rest of the RDATA; an empty map only where allow_empty (NSEC3: an empty
+ * non-terminal, RFC 6840 6.4; CSYNC).  NULL when it holds. */
+static const char *rdata_type_map(const uint8_t *b, size_t len, bool allow_empty) {
+    int last = -1;
+    for (size_t i = 0; i < len;) {
+        if (len - i < 2) return "type bit map window is cut short (RFC 4034 4.1.2)";
+        const unsigned win = b[i], wl = b[i + 1];
+        i += 2;
+        if ((int)win <= last) return "type bit map windows are not in increasing order (RFC 4034 4.1.2)";
+        if (wl < 1 || wl > 32) return "type bit map window is not 1 to 32 octets long (RFC 4034 4.1.2)";
+        if (len - i < wl) return "type bit map window runs past the end of the RDATA (RFC 4034 4.1.2)";
+        if (b[i + wl - 1] == 0) return "type bit map window ends in a zero octet (RFC 4034 4.1.2: trailing zero octets MUST be omitted)";
+        last = (int)win;
+        i += wl;
+    }
+    if (!allow_empty && last < 0) return "NSEC has an empty type bit map (BIND 9.20: FORMERR)";
+    return NULL;
 }
 
 const char *dns_bind_wire_text(dns_bind_wire_t r) {
@@ -1368,6 +1535,8 @@ static bool svcb_dns_owner(const char *owner) {
     return svcb_dns_label(l2, dot2 ? (size_t)(dot2 - l2) : strlen(l2));
 }
 
+bool dns_svcb_dohpath_ok(const uint8_t *v, size_t n) { return svcb_dohpath_check(v, n) == NULL; }
+
 const char *dns_svcb_bind_check(const char *owner, const uint8_t *rd, size_t len, bool *alias) {
     if (alias) *alias = false;
     size_t p = 2;
@@ -1407,8 +1576,8 @@ const char *dns_svcb_bind_check(const char *owner, const uint8_t *rd, size_t len
 bool dns_rdata_has_structure_rule(uint16_t type) {
     if (dns_rdata_fixed_len(type)) return true;
     switch (type) {   /* the types of the switch of dns_rdata_structure_check() (tests/test_zone_parser_paths.c checks that the two agree) */
-    case 11: case 13: case 16: case 19: case 20: case 24: case 25: case 27: case 29: case 37: case 42: case 43: case 44: case 45: case 46:
-    case 47: case 48: case 52: case 53: case 55: case 56: case 57: case 58: case 59: case 60: case 62: case 63: case 64: case 65: case 66:
+    case 11: case 13: case 16: case 19: case 20: case 24: case 25: case 27: case 29: case 37: case 38: case 42: case 43: case 44: case 45: case 46:
+    case 47: case 48: case 50: case 51: case 52: case 53: case 55: case 56: case 57: case 58: case 59: case 60: case 62: case 63: case 64: case 65: case 66:
     case 99: case 256: case 257: case 258: case 260: case 261: case 262: case 32768: case 32769:
         return true;
     default:
@@ -1470,6 +1639,25 @@ dns_rdata_fault_t dns_rdata_structure_check(uint16_t type, const uint8_t *rd, si
     case 47: {   /* NSEC: the Next Domain Name (MUST NOT be compressed, RFC 4034 4.1.1) and the type bit maps */
         size_t p = 0;
         w = rdata_plain_name(rd, len, &p);
+        if (!w) w = rdata_type_map(rd + p, len - p, false);
+        break;
+    }
+    case 50: case 51: {
+        /* NSEC3 (RFC 5155 3.2): hash algorithm 1, flags 1, iterations 2, salt length 1, the salt, hash length 1, the next hashed owner name (SHA-1: 20
+         * octets, RFC 5155 3.1.6; another algorithm 1 to 39, BIND NSEC3_MAX_HASH_LENGTH), the type bit maps (may be empty: an empty non-terminal).
+         * NSEC3PARAM (RFC 5155 4.2): the same 5 octets and the salt, nothing after it.  As BIND 9.20 fromwire_nsec3() / fromwire_nsec3param() (FORMERR) */
+        if (len < 5) { w = "NSEC3 RDATA is shorter than its fixed fields (RFC 5155 3.2, 4.2)"; break; }
+        size_t p = 5 + (size_t)rd[4];
+        if (p > len) { w = "NSEC3 salt runs past the end of the RDATA (RFC 5155 3.2)"; break; }
+        if (type == 51) {
+            if (p != len) w = "NSEC3PARAM has octets after its salt (RFC 5155 4.2)";
+            break;
+        }
+        if (p == len) { w = "NSEC3 has no hash length (RFC 5155 3.2)"; break; }
+        const size_t hl = rd[p++];
+        if ((rd[0] == 1 && hl != 20) || hl < 1 || hl > 39) { w = "NSEC3 next hashed owner name has a length its hash algorithm cannot have (RFC 5155 3.1.6)"; break; }
+        if (len - p < hl) { w = "NSEC3 next hashed owner name runs past the end of the RDATA (RFC 5155 3.2)"; break; }
+        w = rdata_type_map(rd + p + hl, len - p - hl, true);
         break;
     }
     case 43: case 59: case 32768: case 32769: {
@@ -1510,6 +1698,25 @@ dns_rdata_fault_t dns_rdata_structure_check(uint16_t type, const uint8_t *rd, si
         }
         break;
     }
+    case 38: {   /* A6: the prefix length (0-128), the address suffix of 16 - prefix / 8 octets whose bits inside the prefix are 0, then the prefix
+                  * name, uncompressed (none for a prefix of 0): RFC 2874 3.1.1, as BIND 9.20 fromwire_in_a6() refuses it (RANGE, FORMERR) */
+        if (len < 1) { w = "A6 RDATA is empty (RFC 2874 3.1.1)"; break; }
+        if (rd[0] > 128) { w = "A6 prefix length is above 128 (RFC 2874 3.1.1)"; break; }
+        size_t p = 1;
+        if (rd[0] != 128) {
+            const size_t oct = 16 - (size_t)rd[0] / 8;
+            if (len - 1 < oct) { w = "A6 address suffix is cut short (RFC 2874 3.1.1)"; break; }
+            if (rd[1] & (uint8_t)~(0xFFu >> (rd[0] % 8))) { w = "A6 address suffix has bits set inside the prefix (RFC 2874 3.1.1)"; break; }
+            p += oct;
+        }
+        if (rd[0] == 0) {
+            if (p != len) w = "A6 of prefix length 0 has octets after its address (RFC 2874 3.1.1)";
+            break;
+        }
+        w = rdata_plain_name(rd, len, &p);
+        if (!w && p != len) w = "A6 RDATA has octets after its prefix name (RFC 2874 3.1.1)";
+        break;
+    }
     case 37:     /* CERT: type 2, key tag 2, algorithm 1, then the certificate (RFC 4398 2) */
         if (len < 5) w = "CERT RDATA is shorter than its fixed fields (RFC 4398 2)";
         break;
@@ -1518,6 +1725,7 @@ dns_rdata_fault_t dns_rdata_structure_check(uint16_t type, const uint8_t *rd, si
         break;
     case 62:     /* CSYNC: SOA serial 4, flags 2, the type bit map (RFC 7477 2.1.1) */
         if (len < 6) w = "CSYNC RDATA is shorter than its serial and flags (RFC 7477 2.1.1)";
+        else w = rdata_type_map(rd + 6, len - 6, true);
         break;
     case 63: {   /* ZONEMD: serial 4, scheme 1, hash algorithm 1, the digest: at least 12 octets (RFC 8976 2.2.4); SHA384 48,
                   * SHA512 64 (RFC 8976 2.2.3) */
@@ -1648,7 +1856,7 @@ const char *dns_generic_rdata_check(uint16_t type, const uint8_t *rd, size_t len
     memset(&rec, 0, sizeof(rec));
     size_t off = 0;
     uint16_t t;
-    if (parse_resource_record(pkt, 11 + len, &off, &a, &rec, &t) != 0 || off != 11 + len) {
+    if (parse_resource_record_flat(pkt, 11 + len, &off, &a, &rec, &t) != 0 || off != 11 + len) {
         why = "RDATA is not valid for this record type: it is malformed or has trailing octets (RFC 3597 5)";
     } else if (rec.generic_data == NULL) {      /* decoded into text fields: write it back */
         long n = dns_record_canonical_rdata(&rec, back, 65535);
@@ -4858,6 +5066,7 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
                     size_t addr_off = 16 - suffix_bytes;
                     if ((size_t)offset + suffix_bytes > max_res_len) return -1;
                     memcpy(&res[offset], &addr6.s6_addr[addr_off], suffix_bytes);
+                    res[offset] &= (uint8_t)(0xFFu >> (prefix_len % 8));   /* the bits inside the prefix are 0 (RFC 2874 3.1.1; BIND fromtext_in_a6() masks them) */
                     offset += suffix_bytes;
                 }
                 // プレフィックス名 (prefix_len > 0 のとき必須, 非圧縮)

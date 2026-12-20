@@ -3652,6 +3652,126 @@ static void test_edns_info_reset(void) {
 
 /* D16-1 (RFC 1035 3.3.14): a character-string may hold a NUL octet.  AXFR/IXFR-in kept TXT as C strings, which stop
  * at the NUL; such an RR is now kept as its RDATA octets.  Also D16-2: dns_generic_rdata_parse(). */
+/* RFC 3597 4 and BIND 9.20 dns_message_parse() (DNS_DECOMPRESS_ALWAYS): the names of the RDATA of a message are read also when the sender
+ * compressed them though it MUST NOT (RRSIG signer RFC 4034 3.1.7, NSEC next name 4.1.1, SVCB, HIP, ...); the record keeps them written out.
+ * parse_resource_record_flat() (an RR in no message) refuses them, as before. */
+static void test_message_rdata_decompression(void) {
+    printf("[TEST] Wire: compressed names in the RDATA of a message (RRSIG, NSEC, IPSECKEY, AMTRELAY, HIP, TALINK, SVCB, HTTPS, DSYNC, A6, NAPTR)...\n");
+    /* the message: a header, the question "ex.test. A IN" (the name at offset 12), then one RR owned by 0xC00C whose names point at 12 */
+    static const uint8_t qn[] = { 2, 'e', 'x', 4, 't', 'e', 's', 't', 0 };
+    static const uint8_t P[] = { 0xC0, 0x0C };
+    struct { const char *what; uint16_t type; uint8_t head[24]; size_t hl; int names; uint8_t tail[8]; size_t tl; } C[] = {
+        { "RRSIG", 46, { 0, 1, 13, 2, 0, 0, 1, 44, 0x72, 0x59, 0xf0, 0, 0x5e, 0x0b, 0xe1, 0, 0x12, 0x34 }, 18, 1, { 1, 2 }, 2 },
+        { "NSEC", 47, { 0 }, 0, 1, { 0, 1, 0x40 }, 3 },
+        { "IPSECKEY", 45, { 10, 3, 2 }, 3, 1, { 1, 2, 3 }, 3 },
+        { "AMTRELAY", 260, { 10, 3 }, 2, 1, { 0 }, 0 },
+        { "HIP", 55, { 1, 2, 0, 1, 0xAA, 0xBB }, 6, 2, { 0 }, 0 },
+        { "TALINK", 58, { 0 }, 0, 2, { 0 }, 0 },
+        { "SVCB", 64, { 0, 1 }, 2, 1, { 0, 3, 0, 2, 0, 53 }, 6 },
+        { "HTTPS", 65, { 0, 0 }, 2, 1, { 0 }, 0 },
+        { "DSYNC", 66, { 0, 59, 1, 0x14, 0xEB }, 5, 1, { 0 }, 0 },
+        { "A6", 38, { 64, 1, 2, 3, 4, 5, 6, 7, 8 }, 9, 1, { 0 }, 0 },
+        { "NAPTR with a NUL", 35, { 0, 1, 0, 2, 2, 'a', 0, 0, 0 }, 9, 1, { 0 }, 0 },
+    };
+    for (size_t i = 0; i < sizeof(C) / sizeof(C[0]); i++) {
+        uint8_t m[256], want[256];
+        size_t o = 0, wl = 0;
+        static const uint8_t hdr[12] = { 0x12, 0x34, 0x84, 0, 0, 1, 0, 1, 0, 0, 0, 0 };
+        memcpy(m, hdr, 12); o = 12;
+        memcpy(m + o, qn, sizeof(qn)); o += sizeof(qn);
+        m[o++] = 0; m[o++] = 1; m[o++] = 0; m[o++] = 1;
+        const size_t rr = o;
+        m[o++] = 0xC0; m[o++] = 0x0C;
+        m[o++] = (uint8_t)(C[i].type >> 8); m[o++] = (uint8_t)C[i].type; m[o++] = 0; m[o++] = 1; m[o++] = 0; m[o++] = 0; m[o++] = 1; m[o++] = 44;
+        const size_t rdl_at = o;
+        o += 2;
+        memcpy(m + o, C[i].head, C[i].hl); o += C[i].hl;
+        memcpy(want, C[i].head, C[i].hl); wl = C[i].hl;
+        for (int k = 0; k < C[i].names; k++) {
+            memcpy(m + o, P, 2); o += 2;
+            memcpy(want + wl, qn, sizeof(qn)); wl += sizeof(qn);
+        }
+        memcpy(m + o, C[i].tail, C[i].tl); o += C[i].tl;
+        memcpy(want + wl, C[i].tail, C[i].tl); wl += C[i].tl;
+        const size_t rdl = o - rdl_at - 2;
+        m[rdl_at] = (uint8_t)(rdl >> 8); m[rdl_at + 1] = (uint8_t)rdl;
+        zone_arena_t a;
+        zone_arena_init(&a);
+        size_t ml = 0;
+        const uint8_t *mf = dns_rdata_message_form(C[i].type, m, o, rdl_at + 2, rdl, &a, &ml);
+        bool form = mf && mf != m + rdl_at + 2 && ml == wl && memcmp(mf, want, wl) == 0;
+        dns_record_t rec;
+        memset(&rec, 0, sizeof(rec));
+        size_t off = rr;
+        uint16_t t = 0;
+        int rc = parse_resource_record(m, o, &off, &a, &rec, &t);
+        uint8_t back[512];
+        long bl = rc == 0 ? dns_record_canonical_rdata(&rec, back, sizeof(back)) : -1;
+        uint8_t wantc[256];
+        memcpy(wantc, want, wl);
+        dns_canonical_downcase_rdata(C[i].type, wantc, wl);
+        bool ok = rc == 0 && off == o && t == C[i].type && rec.name && strcmp(rec.name, "ex.test.") == 0 && bl == (long)wl && memcmp(back, wantc, wl) == 0;
+        if (!form || !ok) printf("  %s: form %d, rc %d off %zu/%zu, %ld octets back (want %zu)\n", C[i].what, form, rc, off, o, bl, wl);
+        CHECK(form && ok);
+        memset(&rec, 0, sizeof(rec));
+        off = rr;
+        CHECK(parse_resource_record_flat(m, o, &off, &a, &rec, &t) != 0);      /* no message to point into */
+        /* a pointer outside the message, and one that points at itself: refused */
+        uint8_t bad[256];
+        memcpy(bad, m, o);
+        size_t pp = rdl_at + 2 + C[i].hl;
+        bad[pp] = 0xC0 | 0x3F; bad[pp + 1] = 0xFF;
+        memset(&rec, 0, sizeof(rec));
+        off = rr;
+        CHECK(parse_resource_record(bad, o, &off, &a, &rec, &t) != 0);
+        bad[pp] = (uint8_t)(0xC0 | (pp >> 8)); bad[pp + 1] = (uint8_t)pp;
+        memset(&rec, 0, sizeof(rec));
+        off = rr;
+        CHECK(parse_resource_record(bad, o, &off, &a, &rec, &t) != 0);
+        /* written out: the RDATA as it is (no copy) */
+        uint8_t plain[300];
+        size_t po = 0;
+        memcpy(plain, m, rdl_at + 2); po = rdl_at + 2;
+        memcpy(plain + po, want, wl); po += wl;
+        plain[rdl_at] = (uint8_t)(wl >> 8); plain[rdl_at + 1] = (uint8_t)wl;
+        CHECK(dns_rdata_message_form(C[i].type, plain, po, rdl_at + 2, wl, &a, &ml) == plain + rdl_at + 2 && ml == wl);
+        zone_arena_destroy(&a);
+    }
+    /* a type without such names, and RDATA too short to reach one: as it is */
+    zone_arena_t a;
+    zone_arena_init(&a);
+    static const uint8_t ar[] = { 192, 0, 2, 1 };
+    size_t ml = 0;
+    CHECK(dns_rdata_message_form(1, ar, sizeof(ar), 0, 4, &a, &ml) == ar && ml == 4);
+    static const uint8_t ip[] = { 10, 3 };
+    CHECK(dns_rdata_message_form(45, ip, sizeof(ip), 0, 2, &a, &ml) == ip);
+    static const uint8_t hip[] = { 1, 2, 0, 1 };
+    CHECK(dns_rdata_message_form(55, hip, sizeof(hip), 0, 4, &a, &ml) == hip && dns_rdata_message_form(55, hip, 3, 0, 3, &a, &ml) == hip);
+    static const uint8_t a6[] = { 0 };
+    CHECK(dns_rdata_message_form(38, a6, 1, 0, 1, &a, &ml) == a6);
+    zone_arena_destroy(&a);
+    /* A6 as BIND 9.20 fromwire_in_a6() takes it (RFC 2874 3.1.1): prefix 0-128, a suffix of 16 - prefix / 8 octets with no bit inside the prefix,
+     * an uncompressed prefix name for a prefix above 0 */
+    static const struct { uint8_t rd[24]; size_t len; bool ok; } A6[] = {
+        { { 0, 0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, 17, true },     /* prefix 0: the whole address, no name */
+        { { 0, 0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0 }, 18, false }, /* prefix 0 and one octet more */
+        { { 129 }, 1, false },
+        { { 0 }, 0, false },
+        { { 65, 0x7f, 0, 0, 0, 0, 0, 0, 1, 1, 'p', 0 }, 12, true },                     /* 65: 8 octets, the top bit is the prefix's */
+        { { 65, 0x80, 0, 0, 0, 0, 0, 0, 1, 1, 'p', 0 }, 12, false },
+        { { 65, 0x7f, 0, 0, 0, 0, 0, 0, 1, 0xC0, 0 }, 11, false },                      /* a pointer */
+        { { 65, 0x7f, 0, 0, 0, 0, 0, 0 }, 8, false },                                   /* the suffix cut short */
+        { { 128, 1, 'p', 0 }, 4, true },                                                /* 128: no suffix */
+        { { 128, 1, 'p', 0, 9 }, 5, false },
+    };
+    for (size_t i = 0; i < sizeof(A6) / sizeof(A6[0]); i++) {
+        const char *why = NULL;
+        bool ok = dns_rdata_structure_check(38, A6[i].rd, A6[i].len, &why) == DNS_RDF_OK;
+        if (ok != A6[i].ok) printf("  A6 case %zu: %s\n", i, why ? why : "accepted");
+        CHECK(ok == A6[i].ok);
+    }
+}
+
 static void test_char_string_nul(void) {
     printf("[TEST] character-strings with a NUL octet (D16-1) and the generic form parser (D16-2)...\n");
     zone_arena_t a;
@@ -4396,6 +4516,7 @@ int main(void) {
     test_serialize_exact_fit_base64();
     test_serialize_nsec3_hash_length();
     test_edns_info_reset();
+    test_message_rdata_decompression();
     test_char_string_nul();
     test_key_sig_bind_rules();
     printf("[*] Final checks: %d checks, %d failed\n", g_checks, g_failed);

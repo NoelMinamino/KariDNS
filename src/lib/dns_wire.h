@@ -459,7 +459,17 @@ int expand_wire_name(const uint8_t *packet, size_t packet_len, size_t current_of
 
 // レコード型変換・解析
 const char *get_type_str(uint16_t type, zone_arena_t *arena);
+/* One RR of a DNS message (a zone transfer, an UPDATE, a response): the names in its RDATA may be compressed, as BIND 9.20 dns_message_parse()
+ * reads every name of a message (DNS_DECOMPRESS_ALWAYS; RFC 3597 4: the receiver decompresses), and the record keeps them written out.
+ * _flat: an RR that is in no message (the RDATA of "\#", a database row, a record of a zone image): a pointer in its RDATA has nothing to point
+ * to and the types the decoder keeps as RDATA octets refuse it (RFC 3597 4). */
 int parse_resource_record(const uint8_t *packet, size_t packet_len, size_t *offset, zone_arena_t *arena, dns_record_t *rec, uint16_t *type_out);
+int parse_resource_record_flat(const uint8_t *packet, size_t packet_len, size_t *offset, zone_arena_t *arena, dns_record_t *rec, uint16_t *type_out);
+/* The RDATA msg[rdoff .. rdoff + rdlen) of an RR of type `type` in a message, with the names that parse_resource_record() keeps as octets written out
+ * (RRSIG, NSEC, IPSECKEY, AMTRELAY, HIP, TALINK, SVCB, HTTPS, DSYNC, A6, NAPTR): msg + rdoff itself when none is compressed (no copy), else a copy in
+ * the arena (*out_len its length).  NULL when a compressed name cannot be read (a pointer outside the message, a loop, more than 255 octets) or the
+ * RDATA would be longer than 65535 octets, or out of memory. */
+const uint8_t *dns_rdata_message_form(uint16_t type, const uint8_t *msg, size_t msg_len, size_t rdoff, size_t rdlen, zone_arena_t *arena, size_t *out_len);
 /* The RDATA size of a type whose RDATA has a fixed size (A 4, AAAA 16, NID 10, L32 6, L64 10, EUI48 6, EUI64 8: RFC 1035 3.4.1,
  * RFC 3596 2.2, RFC 6742 2.1-2.3, RFC 7043 3.1/4.1), else 0.  The one table for the checks of RDATA from outside:
  * dns_generic_rdata_check() ("\#", tinydns ':'), parse_resource_record() (AXFR/IXFR, UPDATE, the loader's own row check) and
@@ -637,6 +647,8 @@ size_t dns_svcparam_pdns(const char *canon, char *out, size_t cap);
  * RFC 9461 3) has alpn (RFC 9461 4.1), and dohpath when alpn names HTTP (RFC 9461 4.1, 5; h2, h3, h2c, http/1.x as BIND).  Not applied to
  * PowerDNS data (parse_context_t.no_check_svcb).  rd: the RDATA in wire form, owner: the owner in text.  NULL, or why it is refused (*alias: the AliasMode rule) */
 const char *dns_svcb_bind_check(const char *owner, const uint8_t *rd, size_t len, bool *alias);
+/* the value of the SvcParam dohpath (key 7) as BIND 9.20 validate_dohpath() (rdata.c) takes it (RFC 9461 5) */
+bool dns_svcb_dohpath_ok(const uint8_t *v, size_t n);
 
 /* The DNSSEC and CERT fields as BIND 9.20 reads them (dns_wire.c): a decimal number or the mnemonic of RFC 2535 7.1 / RFC 4034 A.1 /
  * A.2 / RFC 4398 2.1; the KEY flags also hexadecimal and mnemonics joined by '|' */
@@ -714,7 +726,8 @@ bool parse_soa_serial_strict(const char *s, uint32_t *out, int *err);
  *                       class-specific or not well-known"; RFC 2782 SRV, RFC 4034 §4.1.1 / §3.1.7 RRSIG / NSEC, RFC 6672 §2.1 DNAME).
  *   DNS_RDN_DECOMPRESS  RFC 3597 §4, what a receiver does: it MUST decompress the names of the well-known types (the set above) and SHOULD
  *                       also decompress RP AFSDB RT SIG PX NXT NAPTR SRV.  KX, DNAME, A6, RRSIG, NSEC are not in RFC 3597 §4's MUST/SHOULD
- *                       list, so receivers do not decompress pointers in their RDATA.
+ *                       list, so shift_ptrs() does not move pointers in their RDATA.  (parse_resource_record() reads a message as BIND 9.20 does:
+ *                       it decompresses the names of every type, dns_rdata_message_form().)
  *   DNS_RDN_DOWNCASE    RFC 4034 §6.2 item 3 (canonical form: the names in the RDATA are lower case) for NS MD MF CNAME SOA MB MG MR PTR
  *                       MINFO MX RP AFSDB RT SIG PX NXT NAPTR KX SRV DNAME A6 RRSIG, as RFC 6840 §5.1 corrects the list: HINFO holds
  *                       no name (it is not here) and NSEC's next domain name is NOT lowered (RRSIG's signer name is).  Types that are

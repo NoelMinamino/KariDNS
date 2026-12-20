@@ -300,7 +300,12 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
         /* RDATA that does not have the structure of its type (dns_rdata_structure_check(): a fixed-size type of another
          * length, a DS digest of the wrong size, a CAA tag that is no tag, ...) is not that type's RDATA: FORMERR here, before
          * anything changes (the decoder below refuses it too, parse_resource_record()) */
-        if (class_val != 255 && dns_rdata_structure_check(type, req + offset - rdlen, rdlen, NULL) != DNS_RDF_OK) return 1;
+        if (class_val != 255) {
+            /* (the names of the RDATA may be compressed, as in any message: BIND 9.20 reads them so, and so does parse_resource_record()) */
+            size_t mlen;
+            const uint8_t *mrd = dns_rdata_message_form(type, req, req_len, offset - rdlen, rdlen, standby, &mlen);
+            if (!mrd || dns_rdata_structure_check(type, mrd, mlen, NULL) != DNS_RDF_OK) return 1;
+        }
         /* update-policy: nothing has been changed yet, so a refusal leaves the zone as it is (lib/ns/update.c: "denied by update-policy" is REFUSED) */
         if (pol) {
             if (class_val == 255 && type == 255) {

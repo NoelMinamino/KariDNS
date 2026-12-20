@@ -19,6 +19,7 @@
 #         drip         the first message and then one more A record a second, never the closing SOA (max-transfer-time-in)
 #         nid          the zone with "h NID 10 0014:4fff:ff20:ee64" (10 octets, RFC 6742 2.1.1) besides www A
 #         badnid       the same NID with RDATA of 9 octets: the secondary refuses the transfer
+#         ptrnames     the zone with RRSIG, NSEC, SVCB, HTTPS, HIP, IPSECKEY, TALINK, DSYNC, AMTRELAY, A6, NAPTR whose RDATA names are compression pointers
 #         hold         the serial is read from the file DIR/serial (--state DIR) at each request; an IXFR request whose serial is not below it gets the one
 #                      SOA; while DIR/hold exists a transfer stops after its first message ("HELD serial=<n>" in the log) and goes on when the file is gone
 #         missing      the zone that is asked for (any name), its serial from DIR/serial as in hold: an IXFR deletes www A 192.0.2.80, gone A and gone2 A, which
@@ -225,6 +226,26 @@ if ($cmd eq 'notify-sink') {
                 $rd = substr($rd, 0, 9) if $m eq 'badnid';
                 $body .= enc_name("h.$o{zone}") . pack('nnNn', 104, 1, 300, length $rd) . $rd;
                 $an = 4;
+            }
+            if ($m eq 'ptrnames') {
+                # every name in the RDATA is a pointer to the question name (offset 12): the sender MUST NOT compress them (RFC 4034 3.1.7, 4.1.1,
+                # RFC 3597 4), BIND 9.20 reads them all the same (dns_message_parse(): DNS_DECOMPRESS_ALWAYS)
+                my ($z, $P) = ($o{zone}, "\xc0\x0c");
+                my @rr = (
+                    ["www.$z", 46, pack('nCCNNNn', 1, 13, 3, 300, 0x7259f000, 0x5e0be100, 4660) . $P . "\x01\x02"],
+                    ["www.$z", 47, $P . "\x00\x01\x40"],
+                    ["svc.$z", 64, pack('n', 1) . $P . pack('nnn', 3, 2, 53)],
+                    ["web.$z", 65, pack('n', 0) . $P],
+                    ["h.$z", 55, pack('CCn', 1, 2, 1) . "\xaa\xbb" . $P],
+                    ["ip.$z", 45, pack('CCC', 10, 3, 2) . $P . "\x01\x02\x03"],
+                    ["tl.$z", 58, $P . $P],
+                    ["d.$z", 66, pack('nCn', 59, 1, 5359) . $P],
+                    ["am.$z", 260, pack('CC', 10, 3) . $P],
+                    ["a6.$z", 38, pack('C', 64) . "\0\0\0\0\0\0\0\x01" . $P],
+                    ["n.$z", 35, pack('nn', 1, 2) . "\x02a\x00" . "\x00" . "\x00" . $P],
+                );
+                $body .= enc_name($_->[0]) . pack('nnNn', $_->[1], 1, 300, length $_->[2]) . $_->[2] for @rr;
+                $an += @rr;
             }
             $body .= soa_rr($o{zone}, $serial);
             send_tcp_msg($c, pack('n6', $rid, $flags, 1, $an, 0, 0) . $qsec . $body);

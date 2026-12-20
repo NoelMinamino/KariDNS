@@ -1321,7 +1321,7 @@ static int thaw_one(const zone_image_t *img, uint32_t k, zone_arena_t *a, uint8_
     const dns_rdata_name_layout_t *rlay = dns_rdata_name_layout(rr->type);
     /* A raw RR keeps its RDATA as it is (never compressed, RDATA of any shape): even for a type whose text form
      * exists, decoding it would make the record compressible (tinydns ":fqdn:4:...:" generic data). */
-    bool decoded = !(raw && rlay && (rlay->flags & DNS_RDN_COMPRESS)) && parse_resource_record(pkt, p, &off, a, &rec, &t) == 0;
+    bool decoded = !(raw && rlay && (rlay->flags & DNS_RDN_COMPRESS)) && parse_resource_record_flat(pkt, p, &off, a, &rec, &t) == 0;
     if (!decoded) {
         if (!raw) {
             syslog(LOG_ERR, "[Image] thaw: RR %u (type %u) cannot be decoded", k, rr->type);

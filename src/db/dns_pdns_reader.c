@@ -1553,7 +1553,7 @@ static int wire_check_all(const pdns_zone_t *z, size_t *bad, const char **why) {
         memset(&back, 0, sizeof(back));
         size_t pos = DNS_HEADER_SIZE;
         uint16_t type = 0;
-        if (parse_resource_record(buf, off, &pos, &tmp, &back, &type) != 0 || pos != off) {
+        if (parse_resource_record_flat(buf, off, &pos, &tmp, &back, &type) != 0 || pos != off) {
             *bad = i;
             *why = "RDATA is not valid wire data for the record type (the Backend would refuse the zone)";
             rc = 1;

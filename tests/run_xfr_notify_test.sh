@@ -36,7 +36,7 @@ PS=15472   # secondary (TSIG key nk)
 PW=15473   # secondary with a wrong secret for nk
 PK=15474   # secondary for the catalog and X-24
 SINK1=15481 SINK2=15482 SINK3=15483 SINK4=15484
-MX1=15491 MX2=15492 MX3=15493 MX4=15494 MX5=15495 MX6=15496
+MX1=15491 MX2=15492 MX3=15493 MX4=15494 MX5=15495 MX6=15496 MX7=15497
 SECRET="cDEwLXhmci1ub3RpZnktdGVzdC1jb250cm9sLWtleQ=="
 NK="bmstdGVzdC1zZWNyZXQtZm9yLXRoZS1ub3RpZnkta2V5IQ=="
 NK_WRONG="d3Jvbmctc2VjcmV0LWZvci10aGUtbm90aWZ5LWtleSEh"
@@ -55,7 +55,7 @@ cleanup() {
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
-for p in $PP $PS $PW $PK $SINK1 $SINK2 $SINK3 $SINK4 $MX1 $MX2 $MX3 $MX4 $MX5 $MX6; do
+for p in $PP $PS $PW $PK $SINK1 $SINK2 $SINK3 $SINK4 $MX1 $MX2 $MX3 $MX4 $MX5 $MX6 $MX7; do
     if sockstat -4 -l -p "$p" 2>/dev/null | grep -q ":$p "; then echo "SKIP: port $p is in use"; exit 0; fi
 done
 
@@ -114,6 +114,7 @@ zone "x3.test" { type slave; masters { 127.0.0.1 port $MX3; }; };
 zone "x4.test" { type slave; masters { 127.0.0.1 port $MX4; }; };
 zone "x5.test" { type slave; file "$W/x5.test.zone"; masters { 127.0.0.1 port $MX5; }; };
 zone "x6.test" { type slave; masters { 127.0.0.1 port $MX6; }; };
+zone "x7.test" { type slave; masters { 127.0.0.1 port $MX7; }; };
 EOF
 cat > "$W/w.conf" <<EOF
 options { port $PW; bind-address { 127.0.0.1; }; pid-file "none"; $USER_OPT };
@@ -143,9 +144,10 @@ $M xfr-primary --port $MX3 --zone x3.test --mode badid --log "$W/mx3.log" & PIDS
 $M xfr-primary --port $MX4 --zone x4.test --mode badq --log "$W/mx4.log" & PIDS="$PIDS $!"
 $M xfr-primary --port $MX5 --zone x5.test --mode badnid --log "$W/mx5.log" & PIDS="$PIDS $!"
 $M xfr-primary --port $MX6 --zone x6.test --mode nid --log "$W/mx6.log" & PIDS="$PIDS $!"
+$M xfr-primary --port $MX7 --zone x7.test --mode ptrnames --log "$W/mx7.log" & PIDS="$PIDS $!"
 # Every step waits for its condition with a bound (no fixed sleep): on a loaded host (the Xeon test server with -j 8, flake row 62) a fixed 2 + 3 s
 # start and a 9 s window from the karictl calls lost NOTIFYs that came later.
-for f in sink1 sink2 sink3 sink4 mx1 mx2 mx3 mx4 mx5 mx6; do
+for f in sink1 sink2 sink3 sink4 mx1 mx2 mx3 mx4 mx5 mx6 mx7; do
     kari_wait_log "$W/$f.log" "READY port=" 15 || { fail "the mock of $f.log did not start"; exit 1; }
 done
 "$KARIDNS" -f "$W/p.conf" > "$W/p.log" 2>&1 & PIDS="$PIDS $!"
@@ -233,6 +235,22 @@ while [ $_i -lt 15 ] && ! "$DAG" @127.0.0.1 -p $PS h.x6.test NID +short +nohexdu
 if "$DAG" @127.0.0.1 -p $PS h.x6.test NID +short +nohexdump | grep -qix '10 14:4fff:ff20:ee64'; then
     pass "R-19: an NID of 10 octets is transferred and served"
 else fail "R-19: the NID of x6.test was not transferred"; "$DAG" @127.0.0.1 -p $PS h.x6.test NID +nohexdump | head -20; fi
+
+# compressed names in the RDATA of a transfer (RFC 4034 3.1.7 / 4.1.1, RFC 3597 4: the sender MUST NOT, the receiver decompresses; BIND 9.20
+# reads them, dns_message_parse() DNS_DECOMPRESS_ALWAYS): x7.test is transferred and every record is served with the name written out
+_i=0
+while [ $_i -lt 15 ] && ! "$DAG" @127.0.0.1 -p $PS svc.x7.test SVCB +short +nohexdump | grep -q .; do sleep 1; _i=$((_i + 1)); done
+x7ok=1
+for spec in "www A| 4660 x7.test. AQI=" "www NSEC|x7.test. A" "svc SVCB|1 x7.test. port=53" "web HTTPS|0 x7.test." "h HIP|2 AA uw== x7.test." \
+            "ip IPSECKEY|10 3 2 x7.test. AQID" "tl TALINK|x7.test. x7.test." "d DSYNC|CDS NOTIFY 5359 x7.test." "am AMTRELAY|10 0 3 x7.test." \
+            "a6 A6|64 ::1 x7.test." "n NAPTR| x7.test."; do
+    q=${spec%%|*}; want=${spec#*|}
+    got=$("$DAG" @127.0.0.1 -p $PS ${q%% *}.x7.test ${q#* } +dnssec +short +nohexdump 2>&1)   # (the RRSIG comes with the A RRset: QTYPE RRSIG is refused, EDE 30)
+    case "$got" in *"$want"*) ;; *) x7ok=0; echo "  ${q}: got '$got', want '...$want...'";; esac
+done
+if [ $x7ok = 1 ]; then pass "compressed RDATA names of RRSIG NSEC SVCB HTTPS HIP IPSECKEY TALINK DSYNC AMTRELAY A6 NAPTR are read from a transfer and served"
+else fail "x7.test: a record with compressed RDATA names was not transferred as BIND reads it"; grep "x7.test" "$W/s.log" | head -5; fi
+
 
 # ---------------------------------------------------------------- R-15, R-16, X-19: transfer responses
 out=$($M probe --port $PP --name n3.test --qtype IXFR --serial 100)
