@@ -1502,6 +1502,351 @@ static void test_engine_errors(void) {
     reset_keys();
 }
 
+/* ---------------------------------------------------------------------------------------------- */
+/* Opus review round 1 (G1 PR 2): CDS / CDNSKEY, the flags of a key, opt-out, ZONEMD copies, TTL 0   */
+/* ---------------------------------------------------------------------------------------------- */
+
+/* the lines of text that have all of a and b, as a count */
+static size_t count_lines(const char *text, const char *a, const char *b) {
+    size_t n = 0;
+    for (const char *p = text; *p;) {
+        const char *eol = strchr(p, '\n');
+        size_t ll = eol ? (size_t)(eol - p) : strlen(p);
+        char *line = strndup(p, ll);
+        if (strstr(line, a) && (!b || strstr(line, b))) n++;
+        free(line);
+        p += ll + (eol ? 1 : 0);
+    }
+    return n;
+}
+
+/* the lines that have a and end with suffix */
+static size_t count_ends(const char *text, const char *a, const char *suffix) {
+    size_t n = 0, sl = strlen(suffix);
+    for (const char *p = text; *p;) {
+        const char *eol = strchr(p, '\n');
+        size_t ll = eol ? (size_t)(eol - p) : strlen(p);
+        char *line = strndup(p, ll);
+        if (strstr(line, a) && ll >= sl && memcmp(line + ll - sl, suffix, sl) == 0) n++;
+        free(line);
+        p += ll + (eol ? 1 : 0);
+    }
+    return n;
+}
+
+/* a text of "owner TYPE" for each RRSIG line of the zone text, in the order they are written */
+static char *sig_list(const char *text) {
+    tbuf_t b = { 0 };
+    tb_add(&b, "", 0);
+    for (const char *p = text; *p;) {
+        const char *eol = strchr(p, '\n');
+        size_t ll = eol ? (size_t)(eol - p) : strlen(p);
+        char *line = strndup(p, ll);
+        char owner[300], type[40];
+        if (strstr(line, " IN RRSIG ") && sscanf(line, "%299s %*s IN RRSIG %39s", owner, type) == 2) {
+            tb_add(&b, owner, strlen(owner));
+            tb_add(&b, " ", 1);
+            tb_add(&b, type, strlen(type));
+            tb_add(&b, "\n", 1);
+        }
+        free(line);
+        p += ll + (eol ? 1 : 0);
+    }
+    return b.p;
+}
+
+/* a key as the engine may be handed it by a caller that did not go through zs_key_init's checks: other flags (the DNSKEY RDATA and the key tag follow) */
+static void patch_flags(zs_key_t *k, uint16_t flags) {
+    k->flags = flags;
+    k->dnskey[0] = (uint8_t)(flags >> 8);
+    k->dnskey[1] = (uint8_t)flags;
+    k->tag = dns_dnssec_key_tag(k->dnskey, k->dnskey_len);
+}
+
+static const char ZCDS[] =
+    "$ORIGIN example.com.\n$TTL 3600\n"
+    "@ IN SOA ns1 hm 5 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"
+    "@ IN CDS 12345 13 2 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+    "@ IN CDNSKEY 257 3 13 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\n";
+
+static void test_cds_split(void) {
+    printf("[TEST] CDS and CDNSKEY are signed with the key-signing key (RFC 7344 section 4.1; BIND 9.20 -x measured), the verifier asks for it...\n");
+    reset_keys();
+    size_t ksk = add_gen(13, 257, true, true), zsk = add_gen(13, 256, true, true);
+    zs_params_t p;
+    base_params(&p, ksk, 2);
+    p.mode = ZS_MODE_SPLIT;
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    char err[256] = "", kpat[64], zpat[64];
+    CHECK(do_sign(ZCDS, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    snprintf(kpat, sizeof(kpat), " %u example.com. ", g_zk[ksk].tag);
+    snprintf(zpat, sizeof(zpat), " %u example.com. ", g_zk[zsk].tag);
+    const char *types[3] = { "IN RRSIG CDS ", "IN RRSIG CDNSKEY ", "IN RRSIG DNSKEY " };
+    for (int i = 0; i < 3; i++)
+        CHECK(count_lines(sc.out.p, types[i], NULL) == 1 && count_lines(sc.out.p, types[i], kpat) == 1 && count_lines(sc.out.p, types[i], zpat) == 0);      /* the KSK, never the ZSK */
+    CHECK(count_lines(sc.out.p, "IN RRSIG SOA ", zpat) == 1 && count_lines(sc.out.p, "IN RRSIG SOA ", kpat) == 0);                                          /* the rest: the ZSK */
+    zv_stats_t vs;
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
+    free(sc.out.p);
+
+    /* CSK: every active key signs CDS and CDNSKEY, as it signs everything */
+    memset(&sc, 0, sizeof(sc));
+    p.mode = ZS_MODE_CSK;
+    CHECK(do_sign(ZCDS, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count_lines(sc.out.p, "IN RRSIG CDS ", NULL) == 2 && count_lines(sc.out.p, "IN RRSIG CDNSKEY ", NULL) == 2);
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
+    /* a CDS and a CDNSKEY that only a zone-signing key signed: the verifier refuses (RFC 7344 section 4.1) */
+    char *k1 = find_line(sc.out.p, "IN RRSIG CDS ", kpat), *k2 = find_line(sc.out.p, "IN RRSIG CDNSKEY ", kpat);
+    CHECK(k1 && k2);
+    char *t = drop_lines(sc.out.p, k1);
+    char *t2 = drop_lines(t, k2);
+    tbuf_t m = { 0 };
+    CHECK(do_verify(t2, "example.com.", T0, &vs, &m) == 1 && has(m.p, "CDS: no valid RRSIG of a key-signing key (SEP) of algorithm 13 (RFC 7344") && has(m.p, "CDNSKEY: no valid RRSIG of a key-signing key (SEP)"));
+    free(m.p); free(t); free(t2); free(k1); free(k2);
+    free(sc.out.p);
+    reset_keys();
+}
+
+static void test_key_flags(void) {
+    printf("[TEST] DNSKEY flags: the Zone Key bit, REVOKE, reserved bits; the verifier's use of such keys...\n");
+    reset_keys();
+    char err[256];
+    dns_dnssec_key_t pk;
+    CHECK(dns_dnssec_key_generate(13, 0, &pk, err, sizeof(err)) == 0);
+    zs_key_t k;
+    static const struct { unsigned flags; bool active; const char *msg; } bad[] = {
+        { 0, true, "the Zone Key bit (bit 7) is 0" }, { 1, true, "the Zone Key bit (bit 7) is 0" }, { 0x0080, false, "the Zone Key bit (bit 7) is 0" }, { 255, true, "Zone Key bit" },
+        { 385, true, "an active key cannot be revoked" }, { 384, true, "an active key cannot be revoked" }, { 0x0300, true, "reserved" }, { 0x8101, true, "reserved" }, { 0x0102, false, "reserved" },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        memset(err, 0, sizeof(err));
+        bool ok = zs_key_init(&k, pk.pkey, 13, (uint16_t)bad[i].flags, NULL, 0, bad[i].active, true, err, sizeof(err));
+        if (ok || !has(err, bad[i].msg)) fprintf(stderr, "flags %u: ok=%d err=\"%s\", wanted \"%s\"\n", bad[i].flags, ok, err, bad[i].msg);
+        CHECK(!ok && has(err, bad[i].msg));
+    }
+    /* what is allowed: 256, 257 for a key that signs; 256, 257, 384, 385 for a key that is only published (RFC 5011 section 2.1) */
+    static const unsigned good_active[] = { 256, 257 }, good_pub[] = { 256, 257, 384, 385 };
+    for (size_t i = 0; i < 2; i++) { CHECK(zs_key_init(&k, pk.pkey, 13, (uint16_t)good_active[i], NULL, 0, true, true, err, sizeof(err))); zs_key_clear(&k); }
+    for (size_t i = 0; i < 4; i++) { CHECK(zs_key_init(&k, pk.pkey, 13, (uint16_t)good_pub[i], NULL, 0, false, true, err, sizeof(err))); CHECK(k.flags == good_pub[i]); zs_key_clear(&k); }
+    /* a published key given as DNSKEY RDATA: its own flags are checked the same way */
+    zs_key_t src;
+    CHECK(zs_key_init(&src, pk.pkey, 13, 257, NULL, 0, true, true, err, sizeof(err)));
+    uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX];
+    memcpy(rd, src.dnskey, src.dnskey_len);
+    rd[0] = 0; rd[1] = 1;
+    CHECK(!zs_key_init(&k, NULL, 0, 0, rd, src.dnskey_len, false, true, err, sizeof(err)) && has(err, "the Zone Key bit (bit 7) is 0"));
+    rd[0] = 1; rd[1] = 0x81;
+    CHECK(zs_key_init(&k, NULL, 0, 0, rd, src.dnskey_len, false, true, err, sizeof(err)) && k.flags == 385);
+    zs_key_clear(&k);
+    zs_key_clear(&src);
+    dns_dnssec_key_free(&pk);
+
+    /* a revoked key that is only published is in the DNSKEY RRset, and its algorithm needs no signatures: a revoked key of algorithm 15 next to the algorithm 13 keys */
+    size_t ksk = add_gen(13, 257, true, true), zsk = add_gen(13, 256, true, true), rev13 = add_gen(13, 385, false, true), rev15 = add_gen(15, 385, false, true);
+    (void)zsk; (void)rev13; (void)rev15;
+    zs_params_t p;
+    base_params(&p, ksk, 4);
+    p.mode = ZS_MODE_SPLIT;
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN DNSKEY 385 3 ") == 2 && count(sc.out.p, " IN DNSKEY 257 3 ") == 1 && count(sc.out.p, " IN RRSIG DNSKEY ") == 1);
+    zv_stats_t vs;
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
+    free(sc.out.p);
+    reset_keys();
+
+    /* the verifier: a key with the Zone Key bit clear MUST NOT verify an RRSIG (RFC 4034 section 2.1.1).  The signer will not make such a zone, so the key is
+     * patched after zs_key_init; the signatures are valid, the key tag is that of the patched DNSKEY */
+    ksk = add_gen(13, 257, true, true);
+    patch_flags(&g_zk[ksk], 1);
+    base_params(&p, ksk, 1);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(has(sc.out.p, " IN DNSKEY 1 3 13 "));
+    tbuf_t m = { 0 };
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, &m) == 1 && has(m.p, "the key is no zone key (RFC 4034 section 2.1.1)") && vs.rrsigs_ok == 0);
+    free(m.p);
+    free(sc.out.p);
+    reset_keys();
+
+    /* a revoked key (RFC 5011 section 2.1) signs the DNSKEY RRset and nothing else: in split mode next to a KSK and a ZSK that is the zone the verifier accepts ... */
+    ksk = add_gen(13, 257, true, true);
+    zsk = add_gen(13, 256, true, true);
+    size_t rv = add_gen(13, 257, true, true);
+    patch_flags(&g_zk[rv], 385);
+    base_params(&p, ksk, 3);
+    p.mode = ZS_MODE_SPLIT;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN RRSIG DNSKEY ") == 2 && count(sc.out.p, " IN DNSKEY 385 3 ") == 1);
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
+    free(sc.out.p);
+    /* ... and in CSK mode, where the revoked key signs every RRset, it is refused for all but the DNSKEY RRset */
+    p.mode = ZS_MODE_CSK;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    char rpat[64];
+    snprintf(rpat, sizeof(rpat), " %u example.com. ", g_zk[rv].tag);
+    CHECK(count_lines(sc.out.p, "IN RRSIG DNSKEY ", rpat) == 1 && count_lines(sc.out.p, "IN RRSIG A ", rpat) == 3);
+    expect_fail(sc.out.p, "example.com.", T0, "the key is no zone key (RFC 4034 section 2.1.1), or it is revoked and signs more than the DNSKEY RRset (RFC 5011 section 2.1)");
+    free(sc.out.p);
+    reset_keys();
+}
+
+static void test_review_misc(void) {
+    printf("[TEST] DNSKEY TTL 0 of the input, a copy of the ZONEMD, NSEC3 iterations, an opt-out chain that has an insecure delegation...\n");
+    reset_keys();
+    size_t ksk = add_gen(13, 257, true, true);
+    zs_params_t p;
+    base_params(&p, ksk, 1);
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    char err[256] = "";
+    zv_stats_t vs;
+
+    /* L3: an explicit TTL 0 of the DNSKEY RRset of the input is a TTL (RFC 2181 section 8), not "none given" */
+    char *z0 = replace_once(ZSMALL, "ns1 IN A 192.0.2.1\n", "ns1 IN A 192.0.2.1\n@ 0 IN DNSKEY 257 3 13 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\n");
+    CHECK(do_sign(z0, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, "example.com. 0 IN DNSKEY ") == 1 && has_line(sc.out.p, "example.com. 0 IN RRSIG DNSKEY ", NULL));
+    free(sc.out.p);
+    free(z0);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, "example.com. 3600 IN DNSKEY ") == 1);                  /* no DNSKEY in the input: the TTL of the SOA */
+    free(sc.out.p);
+
+    /* L4: two ZONEMD records of the same scheme and hash algorithm (RFC 8976 section 4 item 4) */
+    p.zonemd = 1;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0 && vs.warnings == 0);
+    char *zl = find_line(sc.out.p, "IN ZONEMD ", NULL);
+    CHECK(zl);
+    char *dup = strdup(zl);
+    size_t zll = strlen(dup);
+    dup[zll - 1] = dup[zll - 1] == '0' ? '1' : '0';                              /* another digest: not the same RR */
+    char withl[1600];
+    snprintf(withl, sizeof(withl), "%s\n%s", zl, dup);
+    char *t = replace_once(sc.out.p, zl, withl);
+    tbuf_t m = { 0 };
+    CHECK(do_verify(t, "example.com.", T0, &vs, &m) == 1 && has(m.p, "more than one ZONEMD record with scheme 1 and hash algorithm 1 (RFC 8976 section 4"));
+    free(m.p); free(t); free(dup); free(zl);
+    free(sc.out.p);
+    p.zonemd = 0;
+
+    /* L4: the NSEC3 iterations of a zone this verifier is given (the signer stops at 50): a warning, not an error */
+    memset(&sc, 0, sizeof(sc));
+    zs_params_t pn = p;
+    pn.nsec3 = true;
+    pn.iterations = 2;
+    CHECK(do_sign(ZSMALL, "example.com.", &pn, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0 && vs.warnings == 0);
+    t = replace_once(sc.out.p, " IN NSEC3PARAM 1 0 2 -\n", " IN NSEC3PARAM 1 0 100 -\n");
+    m = (tbuf_t){ 0 };
+    CHECK(do_verify(t, "example.com.", T0, &vs, &m) == 1 && vs.warnings == 1 && has(m.p, "warning: NSEC3PARAM: 100 iterations (RFC 9276 section 3.1"));
+    free(m.p); free(t);
+    free(sc.out.p);
+
+    /* M4: in an opt-out chain the NSEC3 of an insecure delegation, and of an empty non-terminal that only it has, MAY be there (RFC 5155 section 7.1: "MAY be excluded").
+     * The full chain (no opt-out) with the flag turned on in each NSEC3 is such a chain.  The signatures of the NSEC3 RRsets no longer match (the flag is signed): only the
+     * chain is looked at */
+    static const char ZOPT[] =
+        "$ORIGIN example.com.\n$TTL 3600\n@ IN SOA ns1 hm 5 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"
+        "sub IN NS ns.sub\nns.sub IN A 192.0.2.50\nd.e IN NS ns.other.net.\nsec IN NS ns.other.net.\n"
+        "sec IN DS 12345 8 2 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n";
+    memset(&sc, 0, sizeof(sc));
+    pn.iterations = 0;
+    CHECK(do_sign(ZOPT, "example.com.", &pn, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN NSEC3 1 0 0 - ") == 6 && st.nsec_records == 6);          /* the apex, ns1, sub, d.e, e (an empty non-terminal), sec */
+    char *flipped = strdup(sc.out.p);
+    for (;;) {
+        char *n = NULL;
+        if (!strstr(flipped, " IN NSEC3 1 0 0 - ")) break;
+        n = replace_once(flipped, " IN NSEC3 1 0 0 - ", " IN NSEC3 1 1 0 - ");
+        free(flipped);
+        flipped = n;
+    }
+    m = (tbuf_t){ 0 };
+    int rc = do_verify(flipped, "example.com.", T0, &vs, &m);
+    CHECK(rc == 1 && vs.optout);                                                        /* the signatures of the NSEC3 RRsets do not verify any more */
+    CHECK(!has(m.p, "this hash is no name") && !has(m.p, "next hashed owner") && !has(m.p, "no NSEC3 record") && !has(m.p, "type bitmap is not") && !has(m.p, "Opt-Out flag differs"));
+    free(m.p); free(flipped);
+    free(sc.out.p);
+    /* and a real opt-out chain has none of them and verifies; an insecure delegation or a name that is not in the zone is not made up */
+    memset(&sc, 0, sizeof(sc));
+    pn.optout = true;
+    CHECK(do_sign(ZOPT, "example.com.", &pn, &sc, &st, err, sizeof(err)) == 0 && st.nsec_records == 3);        /* the apex, ns1, sec */
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0 && vs.optout);
+    free(sc.out.p);
+    reset_keys();
+}
+
+/* the RRsets that are signed and the names that have an NSEC / NSEC3, listed by hand from RFC 4035 sections 2.2 and 2.3 and RFC 5155 section 7.1 (not derived from
+ * the engine's own classification): a delegation point has an NSEC and a signed DS, its NS RRset is not signed; glue and what is below a DNAME have neither; an empty
+ * non-terminal has an NSEC3 and no NSEC; an opt-out chain leaves out the insecure delegations and the empty non-terminals derived only from them */
+static void test_classification(void) {
+    printf("[TEST] what is signed and what has a chain record: DNAME occlusion, glue, empty non-terminals, opt-out (listed by hand)...\n");
+    reset_keys();
+    size_t k = add_gen(13, 257, true, true);
+    zs_params_t p;
+    base_params(&p, k, 1);
+    static const char Z[] =
+        "$ORIGIN example.com.\n$TTL 300\n"
+        "@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"
+        "sub IN NS ns.sub\nns.sub IN A 192.0.2.50\n"
+        "d.e IN NS ns.other.net.\n"
+        "sec IN NS ns.other.net.\nsec IN DS 12345 8 2 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+        "dn IN DNAME target.example.net.\nunder.dn IN A 192.0.2.61\n"
+        "a.b.c IN TXT \"ent\"\n";
+    /* NSEC: names with a record: the apex, a.b.c, dn, d.e, ns1, sec, sub (b.c, c and e are empty non-terminals, ns.sub and under.dn are occluded) */
+    static const char want_nsec[] =
+        "example.com. NS\nexample.com. SOA\nexample.com. NSEC\nexample.com. DNSKEY\n"
+        "a.b.c.example.com. TXT\na.b.c.example.com. NSEC\n"
+        "dn.example.com. DNAME\ndn.example.com. NSEC\n"
+        "d.e.example.com. NSEC\n"
+        "ns1.example.com. A\nns1.example.com. NSEC\n"
+        "sec.example.com. DS\nsec.example.com. NSEC\n"
+        "sub.example.com. NSEC\n";
+    sinkc_t sc = { 0 };
+    zs_stats_t st;
+    char err[256] = "";
+    CHECK(do_sign(Z, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    char *sl = sig_list(sc.out.p);
+    if (strcmp(sl, want_nsec) != 0) fprintf(stderr, "signed RRsets (NSEC):\n%s\nwanted:\n%s\n", sl, want_nsec);
+    CHECK(strcmp(sl, want_nsec) == 0 && st.nsec_records == 7);
+    CHECK(!has_line(sc.out.p, "ns.sub.example.com.", " IN NSEC ") && !has_line(sc.out.p, "under.dn.example.com.", " IN NSEC ")
+          && !has(sc.out.p, "\nc.example.com. ") && !has(sc.out.p, "\nb.c.example.com. ") && !has(sc.out.p, "\ne.example.com. "));
+    /* the bitmaps: a delegation without DS has NS, RRSIG, NSEC; with DS: NS, DS, RRSIG, NSEC */
+    CHECK(count_ends(sc.out.p, "sub.example.com. 300 IN NSEC ", " NS RRSIG NSEC") == 1 && count_ends(sc.out.p, "sec.example.com. 300 IN NSEC ", " NS DS RRSIG NSEC") == 1);
+    free(sl);
+    free(sc.out.p);
+
+    /* NSEC3: the same, the names with an owner hash: apex, a.b.c, b.c, c, dn, d.e, e, ns1, sec, sub (10); the same RRsets signed, and the NSEC3 RRsets (one for each) and NSEC3PARAM */
+    memset(&sc, 0, sizeof(sc));
+    zs_params_t pn = p;
+    pn.nsec3 = true;
+    CHECK(do_sign(Z, "example.com.", &pn, &sc, &st, err, sizeof(err)) == 0 && st.nsec_records == 10);
+    CHECK(count(sc.out.p, " IN NSEC3 ") == 10 && count(sc.out.p, " IN RRSIG NSEC3 ") == 10 && count(sc.out.p, " IN RRSIG NSEC3PARAM ") == 1);
+    CHECK(count(sc.out.p, " IN RRSIG ") == 10 + 1 + 7);                                  /* the NSEC3, NSEC3PARAM, and NS SOA DNSKEY of the apex, TXT, DNAME, A, DS */
+    CHECK(count_ends(sc.out.p, " IN NSEC3 ", " NS") == 2);                             /* the bitmaps that are just NS: sub and d.e */
+    CHECK(count_ends(sc.out.p, " IN NSEC3 ", " NS SOA RRSIG DNSKEY NSEC3PARAM") == 1 && count_ends(sc.out.p, " IN NSEC3 ", " NS DS RRSIG") == 1);
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &(zv_stats_t){ 0 }, NULL) == 0);
+    free(sc.out.p);
+
+    /* opt-out: sub, d.e and e (an empty non-terminal that only the insecure delegation d.e has) are not in the chain: 7 records; sec has a DS and stays */
+    memset(&sc, 0, sizeof(sc));
+    pn.optout = true;
+    CHECK(do_sign(Z, "example.com.", &pn, &sc, &st, err, sizeof(err)) == 0 && st.nsec_records == 7);
+    CHECK(count(sc.out.p, " IN NSEC3 1 1 0 - ") == 7 && count(sc.out.p, " IN RRSIG NSEC3 ") == 7);
+    CHECK(count_ends(sc.out.p, " IN NSEC3 ", " NS") == 0 && count_ends(sc.out.p, " IN NSEC3 ", " NS DS RRSIG") == 1);
+    zv_stats_t vs;
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0 && vs.optout);
+    free(sc.out.p);
+    reset_keys();
+}
+
 int main(void) {
     OPENSSL_init_crypto(0, NULL);
     {
@@ -1522,6 +1867,10 @@ int main(void) {
     test_wrap_and_threads();
     test_jitter();
     test_verifier();
+    test_cds_split();
+    test_key_flags();
+    test_review_misc();
+    test_classification();
     test_engine_errors();
     printf("=== PASSED (ML-DSA-44 %s) ===\n", g_mldsa ? "tested" : "SKIPPED: this OpenSSL has no ML-DSA-44");
     return 0;

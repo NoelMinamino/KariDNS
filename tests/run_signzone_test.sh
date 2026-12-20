@@ -164,7 +164,7 @@ run d3 "$SZ" dsfromkey -2 -4 example.com kd/$ksk.key; expect "dsfromkey -2 -4: b
 run d4 "$SZ" dsfromkey -1 example.com kd/$ksk.key;   expect "dsfromkey -1: SHA-1 is refused" 1 d4 'SHA-1\) is refused'
 cat kd/$ksk.key | "$SZ" dsfromkey example.com - > d5 2>&1; echo $? > d5.rc; expect "dsfromkey from standard input" 0 d5 ' IN DS '
 printf '; a comment\nexample.com. 3600 IN A 192.0.2.1\n' > nokey.txt
-run d6 "$SZ" dsfromkey example.com nokey.txt; expect "dsfromkey: no DNSKEY" 1 d6 'no DNSKEY record found'
+run d6 "$SZ" dsfromkey example.com nokey.txt; expect "dsfromkey: no DNSKEY" 1 d6 'no DNSKEY record for example.com. found'
 run d7 "$SZ" dsfromkey example.com /nonexistent; expect "dsfromkey: no such file" 1 d7 'No such file'
 # the draft's DS (draft-westerbaan-dnssec-mldsa-04 section 6): DNSKEY of example.com, key tag 59829, DS 812cb1a2...4bfa (a digest: no ML-DSA in OpenSSL needed)
 perl -e 'print "example.com. 3600 IN DNSKEY 257 3 18 ", shift, "\n"' "$(sed -n 's/^#define KAT_MLDSA_DNSKEY_B64 "\(.*\)"$/\1/p' "$HERE/dnssec_kat.h")" > draft.key
@@ -319,6 +319,106 @@ else
     echo "  SKIP: algorithm 18 (this OpenSSL has no ML-DSA-44)"
     "$SZ" keygen -a 15 --ksk --dir kd example.com > ka 2>&1; k=$(cat ka)
 fi
+
+echo "[TEST] the output is replaced atomically, a zone that does not verify is kept as .failed, numbers, key flags, dsfromkey, JSON"
+# a run whose verification fails: the signatures start after --now (the verifier says "the inception is in the future")
+BADRUN="--key kd/$ksk.private --key kd/$zsk.private --mode split --now 1000 --inception 5000 --expiration 90000 --refresh 100"
+OKRUN="--key kd/$ksk.private --key kd/$zsk.private --mode split --now $NOW --quiet"
+"$SZ" sign $OKRUN example.com in.zone prev.zone >/dev/null 2>&1
+cp prev.zone keep.zone
+run h1 "$SZ" sign $BADRUN example.com in.zone keep.zone
+expect "sign: a zone that does not verify" 1 h1 'does not verify' 'keep.zone.failed' 'keep.zone is not changed'
+cmp -s keep.zone prev.zone && pass "the output that was there is untouched (H2)" || fail "the old output was changed by a failed run"
+grep -q ' IN RRSIG ' keep.zone.failed && grep -q 'inception' h1 && pass "the failed zone is kept as <output>.failed" || fail ".failed is missing or has no signatures"
+# the same file as input and output: a failed run leaves it as it was, a good run replaces it
+cp in.zone same.zone
+run h2 "$SZ" sign $BADRUN example.com same.zone same.zone
+expect "sign z f f: a zone that does not verify" 1 h2 'same.zone.failed'
+cmp -s same.zone in.zone && pass "input = output: the file is untouched after a failed run" || fail "input = output: the file was changed"
+cp in.zone same2.zone
+run h3 "$SZ" sign --key kd/$ksk.private --key kd/$zsk.private --mode split --now $NOW example.com same2.zone same2.zone
+expect "sign z f f: a good run" 0 h3 'verified'
+grep -q ' IN RRSIG ' same2.zone && "$SZ" verify --now $NOW example.com same2.zone >/dev/null 2>&1 && pass "input = output: the file is the signed zone" || fail "input = output: not signed"
+# a run that stops before the output is written (no SOA) leaves the output, and no temporary file
+cp prev.zone keep2.zone
+run h4 "$SZ" sign $OKRUN example.com nosoa.zone keep2.zone
+expect "sign: a zone without SOA keeps the old output" 1 h4 'no SOA'
+cmp -s keep2.zone prev.zone && pass "the old output is untouched after an engine error" || fail "engine error changed the output"
+[ -z "$(ls -a | grep kzsign)" ] && pass "no temporary file is left behind" || { fail "a temporary file is left: $(ls -a | grep kzsign)"; }
+# a symbolic link as the output is replaced, what it points to is not touched (H2: the temporary file is made with O_NOFOLLOW and renamed over the link)
+echo victim > victim.txt
+ln -s victim.txt link.zone
+run h5 "$SZ" sign $OKRUN example.com in.zone link.zone
+[ "$(cat h5.rc)" = 0 ] && [ ! -L link.zone ] && [ -s link.zone ] && [ "$(cat victim.txt)" = victim ] && pass "a symbolic link as the output is replaced, its target is not written" || fail "symlink output: $(ls -l link.zone victim.txt)"
+# the mode of the file that is replaced is kept; a new file is 0600
+cp in.zone mode.zone; chmod 644 mode.zone
+"$SZ" sign $OKRUN example.com in.zone mode.zone >/dev/null 2>&1
+[ "$(ls -l mode.zone | cut -c1-10)" = "-rw-r--r--" ] && pass "the output keeps the mode of the file it replaces" || fail "mode: $(ls -l mode.zone)"
+"$SZ" sign $OKRUN example.com in.zone newmode.zone >/dev/null 2>&1
+[ "$(ls -l newmode.zone | cut -c1-10)" = "-rw-------" ] && pass "a new output is mode 0600" || fail "new mode: $(ls -l newmode.zone)"
+mkdir outdir
+run h6 "$SZ" sign $OKRUN example.com in.zone outdir; expect "sign: a directory as the output" 1 h6 'not a regular file'
+run h7 "$SZ" sign $OKRUN example.com in.zone ./; expect "sign: no file name in the output" 2 h7 'no file name'
+# a pipe as the output is not replaced either
+mkfifo fifo.zone
+run h8 "$SZ" sign $OKRUN example.com in.zone fifo.zone; expect "sign: a named pipe as the output is not replaced" 1 h8 'not a regular file'
+
+# strict numbers (a whole decimal number, no sign, no space, no overflow)
+for opt in "--validity abc" "--validity ''" "--validity -5" "--validity 99999999999999999999" "--validity 3000000000" "--validity 12x" "--refresh 1x" "--refresh -1" "--jitter ' 5'" "--jitter 4294967296" \
+           "--threads 8x" "--threads abc" "--threads 99999999999999999999" "--iterations 3.5" "--iterations 70000" "--iterations -1" "--keys-fd 3x" "--keys-fd abc" "--keys-fd -4"; do
+    eval "run n1 \"\$SZ\" sign $opt --key kd/$ksk.private example.com in.zone non.zone"
+    expect "sign $opt is refused" 2 n1 'whole number|descriptor number'
+done
+run n2 "$SZ" sign --nsec3 --iterations 1x --key kd/$ksk.private example.com in.zone non.zone; expect "sign --iterations 1x" 2 n2 'needs a whole number from 0 to 65535'
+run n3 "$SZ" keygen -b 20x example.com; expect "keygen -b 20x" 2 n3 'needs a whole number'
+run n4 "$SZ" key export --flags 25x --dir kd example.com content.ksk; expect "key export --flags 25x" 2 n4 'needs a whole number'
+run n5 "$SZ" sign --validity 3600 --jitter 60 --refresh 0 --threads 2 --key kd/$ksk.private --key kd/$zsk.private --mode split --now $NOW --quiet example.com in.zone nok.zone
+[ "$(cat n5.rc)" = 0 ] && pass "sign: numbers that are numbers" || fail "sign with good numbers"
+
+# the flags of a key: the Zone Key bit, REVOKE (RFC 4034 section 2.1.1, RFC 5011 section 2.1)
+mkdir kf
+cp kd/$ksk.private kf/Kz0.private; sed 's/ IN DNSKEY 257 /  IN DNSKEY 1 /' kd/$ksk.key > kf/Kz0.key
+run f1 "$SZ" sign --key kf/Kz0.private example.com in.zone nof.zone; expect "sign: a key without the Zone Key bit" 1 f1 'DNSKEY flags 1' 'Zone Key bit'
+cp kd/$ksk.private kf/Krv.private; sed 's/ IN DNSKEY 257 /  IN DNSKEY 385 /' kd/$ksk.key > kf/Krv.key
+run f2 "$SZ" sign --key kf/Krv.private example.com in.zone nof.zone; expect "sign: an active key that is revoked" 1 f2 'cannot be revoked'
+cp kd/$ksk.private kf/Kres.private; sed 's/ IN DNSKEY 257 /  IN DNSKEY 768 /' kd/$ksk.key > kf/Kres.key
+run f3 "$SZ" sign --key kf/Kres.private example.com in.zone nof.zone; expect "sign: a key with a reserved flag bit" 1 f3 'reserved'
+"$SZ" keygen --dir kf example.com > kf.stem 2>/dev/null
+sed 's/ IN DNSKEY 256 /  IN DNSKEY 385 /' kf/$(cat kf.stem).key > rev385.key
+sed 's/ IN DNSKEY 256 /  IN DNSKEY 0 /' kf/$(cat kf.stem).key > zero.key
+run f4 "$SZ" sign --key kd/$ksk.private --key kd/$zsk.private --mode split --published-key rev385.key --now $NOW example.com in.zone of4.zone
+expect "sign: a published key that is revoked (RFC 5011)" 0 f4 'verified'
+grep -q ' IN DNSKEY 385 3 13 ' of4.zone && pass "the revoked key is in the DNSKEY RRset" || fail "no revoked DNSKEY in the output"
+run f5 "$SZ" sign --key kd/$ksk.private --key kd/$zsk.private --mode split --published-key zero.key --now $NOW example.com in.zone of5.zone
+expect "sign: a published key without the Zone Key bit" 1 f5 'Zone Key bit'
+
+# dsfromkey as BIND 9.20 dnssec-dsfromkey -f does it (measured): the keys of the zone name, the SEP keys unless -A, never a revoked key
+t() { grep -v '^;' "$1" | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; }
+{ t kd/$ksk.key; t kd/$zsk.key; t kd/$ksk.key | sed 's/^example\.com\./other.test./'; t rev385.key | sed 's/^example\.com\./example.com./'; } > dkeys.txt
+run g1 "$SZ" dsfromkey example.com dkeys.txt; expect "dsfromkey: the SEP key of the zone only" 0 g1 ' IN DS [0-9]+ 13 2 '
+[ "$(wc -l < g1 | tr -d " ")" = 1 ] && pass "dsfromkey: one DS (not the ZSK, not the key of another owner, not the revoked key)" || { fail "dsfromkey: $(cat g1)"; }
+run g2 "$SZ" dsfromkey -A example.com dkeys.txt
+[ "$(cat g2.rc)" = 0 ] && [ "$(wc -l < g2 | tr -d " ")" = 2 ] && pass "dsfromkey -A: the zone-signing key too, still not the revoked key" || fail "dsfromkey -A: $(cat g2)"
+run g3 "$SZ" dsfromkey other.test dkeys.txt; expect "dsfromkey: the key of another owner" 0 g3 '^other\.test\. IN DS '
+run g4 "$SZ" dsfromkey nomatch.test dkeys.txt; expect "dsfromkey: no DNSKEY of that name" 1 g4 'no DNSKEY record for nomatch.test. found'
+t kd/$zsk.key > zonly.txt
+run g5 "$SZ" dsfromkey example.com zonly.txt; expect "dsfromkey: only a ZSK" 1 g5 'no DS made' 'SEP'
+t rev385.key > ronly.txt
+run g6 "$SZ" dsfromkey -A example.com ronly.txt; expect "dsfromkey: only a revoked key" 1 g6 'no DS made'
+if command -v dnssec-dsfromkey >/dev/null 2>&1; then
+    dnssec-dsfromkey -f dkeys.txt example.com 2>/dev/null | sed 's/ \+/ /g' | sort > b1
+    "$SZ" dsfromkey example.com dkeys.txt | sed 's/ \+/ /g' | sort > o1
+    cmp -s b1 o1 && pass "dsfromkey equals dnssec-dsfromkey -f (SEP keys of the zone name)" || { fail "dsfromkey -f differs from BIND"; cat b1 o1; }
+    dnssec-dsfromkey -A -f dkeys.txt example.com 2>/dev/null | sed 's/ \+/ /g' | sort > b2
+    "$SZ" dsfromkey -A example.com dkeys.txt | sed 's/ \+/ /g' | sort > o2
+    cmp -s b2 o2 && pass "dsfromkey -A equals dnssec-dsfromkey -A -f" || { fail "dsfromkey -A differs from BIND"; cat b2 o2; }
+fi
+
+# JSON stays valid UTF-8: a byte >= 0x80 in a string is written as \u00XX
+z=$(printf 'caf\351.test')
+run j1 "$SZ" keygen --json --dir kd "$z"
+if [ "$(cat j1.rc)" = 0 ] && grep -q '\\u00e9' j1 && perl -e 'open F, "<", "j1" or exit 1; local $/; my $s = <F>; exit($s =~ /[^\x00-\x7f]/ ? 1 : 0)'; then pass "json: a byte >= 0x80 is escaped (\\u00e9)"; else fail "json: $(cat j1)"; fi
+run j2 "$SZ" --help; expect "--help lists selftest-sandbox" 0 j2 'selftest-sandbox' 'dsfromkey \[-2\] \[-4\] \[-A\]'
 
 echo "[TEST] the sandbox"
 if [ "$(uname -s)" = FreeBSD ]; then

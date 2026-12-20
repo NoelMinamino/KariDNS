@@ -973,7 +973,7 @@ test_epoch_rcu-tsan: $(TEST_EPOCH_RCU_SRCS)
 
 # The unit tests that tests/run_rcu_tsan_units_test.sh runs under ThreadSanitizer, for one parallel make
 # (the test builds them with -j: one cc per binary, about 100 s one after the other on the build host)
-TSAN_TEST_BINS = test_epoch_rcu-tsan test_said_once-tsan test_zone_dir-tsan test_park-tsan test_db_fetch-tsan test_park_worker-tsan test_db_stream-tsan test_pdns_reader-tsan test_db_registry-tsan test_server_core-tsan test_db_store-tsan test_xfr_store-tsan test_store-tsan
+TSAN_TEST_BINS = test_epoch_rcu-tsan test_said_once-tsan test_zone_sign-tsan karidns-signzone-tsan test_zone_dir-tsan test_park-tsan test_db_fetch-tsan test_park_worker-tsan test_db_stream-tsan test_pdns_reader-tsan test_db_registry-tsan test_server_core-tsan test_db_store-tsan test_xfr_store-tsan test_store-tsan
 tsan-test-bins: $(TSAN_TEST_BINS)
 .PHONY: tsan-test-bins
 

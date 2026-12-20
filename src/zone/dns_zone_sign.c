@@ -22,7 +22,7 @@
 
 #define ZS_CHUNK 2048
 #define JF_SIGN 0x1
-#define JF_DNSKEY 0x2          /* signed by the DNSKEY signers (the apex DNSKEY RRset) */
+#define JF_DNSKEY 0x2          /* signed by the DNSKEY signers (the key-signing keys in split mode): the apex DNSKEY, CDS and CDNSKEY RRsets */
 #define JF_GEN 0x4             /* made by the engine: no input records */
 
 static inline uint32_t rd32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
@@ -63,6 +63,15 @@ bool zs_key_init(zs_key_t *k, EVP_PKEY *priv, uint8_t alg, uint16_t flags, const
         k->dnskey_len = dnskey_len;
         alg = dnskey[3];
         flags = (uint16_t)(((unsigned)dnskey[0] << 8) | dnskey[1]);
+    }
+    /* RFC 4034 section 2.1.1: a key with the Zone Key bit (bit 7) clear MUST NOT verify an RRSIG over an RRset, so it must not be published as a zone key;
+     * RFC 5011 section 2.1: the REVOKE bit (bit 8) marks a key that is on its way out - a published key may carry it, one that signs may not.  Only the SEP bit (bit 15) is free. */
+    if (!(flags & ZD_KEYFLAG_ZONE) || (flags & ~(unsigned)(ZD_KEYFLAG_ZONE | ZD_KEYFLAG_REVOKE | ZD_KEYFLAG_SEP)) || ((flags & ZD_KEYFLAG_REVOKE) && active)) {
+        emsg(err, errlen, "DNSKEY flags %u: %s", (unsigned)flags,
+             !(flags & ZD_KEYFLAG_ZONE) ? "the Zone Key bit (bit 7) is 0: RFC 4034 section 2.1.1 says such a key MUST NOT verify an RRSIG" :
+             (flags & ZD_KEYFLAG_REVOKE) && active ? "an active key cannot be revoked (the REVOKE bit, RFC 5011 section 2.1, is for a published key only)" :
+                                                   "bits other than Zone Key, REVOKE and SEP are reserved (RFC 4034 section 2.1.1)");
+        return false;
     }
     k->pub = dns_dnssec_pubkey_from_dnskey(k->dnskey, k->dnskey_len, err, errlen);
     if (!k->pub) return false;
@@ -142,6 +151,7 @@ typedef struct zs_ctx {
     char *soa_rd[MAX_RDATA];
     char soa_serial_text[16];
     uint32_t soa_ttl, soa_minimum, nsec_ttl, dnskey_ttl;
+    bool dnskey_ttl_set;       /* the input has a DNSKEY RRset with a TTL (an explicit 0 is a TTL: RFC 2181 section 8) */
 
     zd_zone_t z;
     zone_canon_rr_t *gen;      /* generated RRs (NSEC3PARAM, DNSKEY, NSEC / NSEC3, ZONEMD) */
@@ -515,7 +525,7 @@ static bool collect(zs_ctx_t *c, zd_zone_t *z) {
     c->patched = calloc(cap, sizeof(*c->patched));
     if (!c->rrs || !c->cand_rr || !c->patched) { emsg(c->err, c->errlen, "out of memory"); return false; }
     size_t dnskey_in = 0, zonemd_in = 0, chain_in = 0;
-    bool have_soa = false, dnskey_ttl_set = false;
+    bool have_soa = false;
     for (size_t i = 0; i < a->count; i++) {
         const dns_record_t *r = &a->records[i];
         if (r->class_val != 0 && r->class_val != 1) {
@@ -527,7 +537,7 @@ static bool collect(zs_ctx_t *c, zd_zone_t *z) {
         if (apex && r->type_code == 63) { zonemd_in++; continue; }
         if (apex && r->type_code == 48) {
             dnskey_in++;
-            if (!dnskey_ttl_set) { c->dnskey_ttl = r->ttl_value; dnskey_ttl_set = true; }
+            if (!c->dnskey_ttl_set) { c->dnskey_ttl = r->ttl_value; c->dnskey_ttl_set = true; }
             continue;
         }
         const dns_record_t *use = r;
@@ -647,6 +657,7 @@ static bool setup_keys(zs_ctx_t *c) {
     for (size_t i = 0; i < p->nkeys; i++) {
         const zs_key_t *k = &p->keys[i];
         if (!k->published) continue;
+        if (k->flags & ZD_KEYFLAG_REVOKE) continue;                 /* a revoked key (RFC 5011) is published for the resolvers that track it: no signature is asked of its algorithm */
         bool norm = false, dk = false;
         for (size_t j = 0; j < c->n_norm; j++) if (p->keys[c->sign_norm[j]].alg == k->alg) norm = true;
         for (size_t j = 0; j < c->n_dk; j++) if (p->keys[c->sign_dk[j]].alg == k->alg) dk = true;
@@ -716,6 +727,7 @@ static bool add_data_jobs(zs_ctx_t *c, size_t ni) {
         j->type = t;
         j->labels = nm->labels;
         if (nm->kind == ZD_AUTH) j->flags |= JF_SIGN;
+        if (nm->apex && (t == 59 || t == 60)) j->flags |= JF_DNSKEY;      /* RFC 7344 section 4.1: CDS and CDNSKEY are signed with a key that signs the DNSKEY RRset (BIND 9.20 -x: the key-signing keys only, measured) */
         else if (nm->kind == ZD_DELEG && t == 43) j->flags |= JF_SIGN;       /* RFC 4035 section 2.2: the parent signs DS, never the delegation NS */
         k = e;
     }
@@ -860,7 +872,7 @@ int zs_sign_zone(const zone_arena_t *arena, const char *domain, const zs_params_
     if (!types || !bm) { free(bm); emsg(err, errlen, "out of memory"); goto out; }
 
     /* ---- the generated RRs first (the array moves while it grows; the jobs point into it afterwards) ---- */
-    uint32_t dk_ttl = c->dnskey_ttl ? c->dnskey_ttl : c->soa_ttl;
+    uint32_t dk_ttl = c->dnskey_ttl_set ? c->dnskey_ttl : c->soa_ttl;
     size_t dk_first = c->ngen, ndk = 0;
     for (size_t i = 0; i < p->nkeys; i++)
         if (p->keys[i].published) {

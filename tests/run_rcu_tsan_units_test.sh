@@ -3,7 +3,9 @@
 #   test_epoch_rcu-tsan (publish order, grace period, reuse stress); test_zone_dir-tsan (the zone directory, D1a);
 #   test_park-tsan, test_db_fetch-tsan, test_park_worker-tsan, test_db_stream-tsan, test_pdns_reader-tsan, test_db_registry-tsan (parked queries,
 #   D1a milestone 2; test_park_worker-tsan also the 0.7 work stealing: an owner and two thieves on one socket); test_server_core-tsan (the logger threads and the control thread);
-#   test_said_once-tsan (dns_said_once.h: one winner an interval).
+#   test_said_once-tsan (dns_said_once.h: one winner an interval);
+#   test_zone_sign-tsan and karidns-signzone-tsan (the signing threads of the zone signer, docs/karidns-signzone.md --threads: the unit test, and a
+#   zone of a few thousand RRsets signed by `karidns-signzone sign --threads 8` and checked by `verify`).
 # A test of its own (0.6.2) so that it runs next to the other tests: the servers half stays "serial" (tests/run_all_suite.sh).
 # Any ThreadSanitizer report fails the test.
 
@@ -50,6 +52,25 @@ run_unit test_zone_dir-tsan "inconsistencies"
 for t in test_park test_db_fetch test_park_worker test_db_stream test_pdns_reader test_db_registry test_server_core test_xfr_store test_said_once; do
     echo "--- part 1c: ${t}-tsan"
     run_unit "${t}-tsan" "checks,"
+done
+
+echo "--- part 1d: test_zone_sign-tsan (the signing threads)"
+run_unit test_zone_sign-tsan "PASSED"
+
+echo "--- part 1e: karidns-signzone-tsan sign --threads 8"
+SZ="./karidns-signzone-tsan"
+perl -e 'print "\$ORIGIN example.test.\n\$TTL 300\n@ IN SOA ns1 hostmaster 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"; for my $i (1 .. 3000) { printf "h%d IN A 192.0.2.%d\nh%d IN TXT \"t%d\"\n", $i, $i % 250 + 1, $i, $i }' > "$WORK/z.zone"
+if ! "$SZ" keygen --dir "$WORK" --ksk example.test > "$WORK/ksk.stem" 2> "$WORK/keygen.log" || ! "$SZ" keygen --dir "$WORK" example.test > "$WORK/zsk.stem" 2>> "$WORK/keygen.log"; then
+    echo "FAIL: keygen of karidns-signzone-tsan"; cat "$WORK/keygen.log"; exit 1
+fi
+for chain in --nsec --nsec3; do
+    if ! TSAN_OPTIONS="halt_on_error=0" "$SZ" sign --threads 8 --mode split $chain --key "$WORK/$(cat "$WORK/ksk.stem").private" --key "$WORK/$(cat "$WORK/zsk.stem").private" example.test "$WORK/z.zone" "$WORK/z$chain.out" > "$WORK/sign$chain.log" 2>&1; then
+        echo "FAIL: karidns-signzone-tsan sign --threads 8 $chain"; cat "$WORK/sign$chain.log"; exit 1
+    fi
+    if grep -q "WARNING: ThreadSanitizer" "$WORK/sign$chain.log"; then
+        echo "FAIL: ThreadSanitizer reports in karidns-signzone-tsan $chain"; cat "$WORK/sign$chain.log"; exit 1
+    fi
+    grep "verified" "$WORK/sign$chain.log"
 done
 
 echo "PASS: no ThreadSanitizer report"

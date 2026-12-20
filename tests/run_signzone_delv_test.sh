@@ -7,7 +7,7 @@
 # be "fully validated".  The zones are also read back by the signer's own verifier and by dnssec-verify when it is there.
 #
 # Algorithms 8, 13, 14, 15 and 16 are checked (BIND 9.20 has no algorithm 18); the matrix is the algorithm with NSEC, and algorithm 13 / 15 with the NSEC3
-# forms.  SKIP (exit 0) without delv or a built karidns / karidns-signzone.
+# forms.  SKIP (exit 0) without delv or a built karidns / karidns-signzone; KARIDNS_REQUIRE_BIND_ORACLE=1 makes the missing delv a failure (CI on FreeBSD).
 set -e
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -18,7 +18,7 @@ BIN=${KARIDNS:-$ROOT/karidns}
 DAG="$ROOT/dag"
 
 echo "=== karidns-signzone: zones served by karidns, validated by delv ==="
-command -v delv >/dev/null 2>&1 || { echo "[SKIP] delv is not installed"; exit 0; }
+command -v delv >/dev/null 2>&1 || { [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && { echo "[FAIL] delv is not installed (KARIDNS_REQUIRE_BIND_ORACLE is set)"; exit 1; }; echo "[SKIP] delv is not installed"; exit 0; }
 [ -x "$SZ" ] || { echo "[SKIP] $SZ is not built"; exit 0; }
 [ -x "$BIN" ] || { echo "[SKIP] $BIN is not built"; exit 0; }
 [ -x "$DAG" ] || { echo "[SKIP] $DAG is not built"; exit 0; }

@@ -8,16 +8,23 @@
 # output of karidns-signzone is checked by dnssec-verify and ldns-verify-zone, and its own verifier checks the BIND output.
 #
 # Cases: algorithms 8 10 13 14 15 16; NSEC, NSEC3 (no salt, 0 iterations), NSEC3 with salt, iterations and opt-out; CSK and KSK/ZSK split.
-# SKIP (exit 0) when dnssec-signzone / dnssec-keygen are not installed.  With KARIDNS_SIGNZONE_MATRIX=full every algorithm runs every chain.
+# SKIP (exit 0) when dnssec-signzone / dnssec-keygen are not installed, or when dnssec-keygen cannot make a key; KARIDNS_REQUIRE_BIND_ORACLE=1 makes every
+# SKIP a failure (CI on FreeBSD, where bind-tools is installed: an oracle that did not run must not read as a pass).  With KARIDNS_SIGNZONE_MATRIX=full every
+# algorithm runs every chain.  Variant "cds": the zone has a CDS and a CDNSKEY RRset at the apex; with BIND -x they are signed by the key-signing key only
+# (measured, BIND 9.20.30), as RFC 7344 section 4.1 asks, and so are ours.
 
 SZ=${SIGNZONE:-./karidns-signzone}
 [ -x "$SZ" ] || { echo "[-] FAIL: $SZ not built"; exit 1; }
 case $SZ in /*) ;; *) SZ=$(pwd)/$SZ ;; esac
+skip() {
+    if [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ]; then echo "[-] FAIL: $1 (KARIDNS_REQUIRE_BIND_ORACLE is set)"; exit 1; fi
+    echo "SKIP: $1"; exit 0
+}
 for t in dnssec-signzone dnssec-keygen; do
-    command -v $t >/dev/null 2>&1 || { echo "SKIP: $t not installed"; exit 0; }
+    command -v $t >/dev/null 2>&1 || skip "$t not installed"
 done
 HERE=$(cd "$(dirname "$0")" && pwd)
-ZONE_SRC="$HERE/zones/signzone_rich.zone"
+ZONE_SRC="$HERE/signzone/signzone_rich.zone"
 TMP=$(mktemp -d /tmp/kz_oracle.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
 FAILED=0
@@ -29,6 +36,7 @@ NOW=$(perl -e 'print time')
 INC=$(perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime(time - 86400))')
 EXP=$(perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime(time + 30*86400))')
 ZONE=example.com
+NCOMPARED=0
 
 # one run: ALG MODE(csk|split) CHAIN(nsec|nsec3|nsec3salt|optout)
 run_case() {
@@ -54,6 +62,12 @@ run_case() {
       if [ "$variant" = soattl ]; then    # the SOA TTL is less than the SOA MINIMUM: the TTL of NSEC and NSEC3 is the smaller (RFC 9077)
           sed 's/^@ *IN SOA .*/@ 100 IN SOA ns1 hostmaster 2024010101 7200 3600 1209600 900/' "$ZONE_SRC" > soattl.zone; zsrc=soattl.zone
       fi
+      if [ "$variant" = cds ]; then        # a CDS and a CDNSKEY at the apex, made from the key-signing key
+          cp "$zsrc" cds.zone
+          dnssec-dsfromkey -a SHA-256 $ksk.key | sed 's/ IN DS / IN CDS /' >> cds.zone
+          grep -v '^;' $ksk.key | sed 's/ IN DNSKEY/ IN CDNSKEY/' >> cds.zone
+          zsrc=cds.zone
+      fi
       cp "$zsrc" bind.in
       dkttl=3600; [ "$variant" = soattl ] && dkttl=100        # (the TTL our tool gives the DNSKEY RRset when the input has none: the SOA TTL)
       for k in $keys; do sed "s/ IN DNSKEY/ $dkttl IN DNSKEY/" $k.key | grep -v '^;' >> bind.in; done
@@ -67,10 +81,10 @@ run_case() {
       "$SZ" sign --quiet $kargs --mode $mode --inception $INC --expiration $EXP --now $NOW --serial keep $o3 $ZONE "$zsrc" ours.out 2>ours.log || { echo "ours failed"; cat ours.log; exit 5; }
       exit 0
     ); rc=$?
-    case $rc in 3) echo "  SKIP: $name (dnssec-keygen cannot make a $alg key)"; return;; 4|5) fail "$name: signing failed"; return;; esac
+    case $rc in 3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && { fail "$name: dnssec-keygen cannot make a $alg key (KARIDNS_REQUIRE_BIND_ORACLE is set)"; return; }; echo "  SKIP: $name (dnssec-keygen cannot make a $alg key)"; return;; 4|5) fail "$name: signing failed"; return;; esac
     sig=""
     case $alg in RSASHA256|RSASHA512|ED25519|ED448) sig="--sigbytes";; esac
-    if out=$(perl "$HERE/signzone_compare.pl" $sig "$d/bind.out" "$d/ours.out" 2>&1); then pass "$name: records and signatures equal to BIND ($out)"
+    if out=$(perl "$HERE/signzone_compare.pl" $sig "$d/bind.out" "$d/ours.out" 2>&1); then pass "$name: records and signatures equal to BIND ($out)"; NCOMPARED=$((NCOMPARED + 1))
     else fail "$name: differs from BIND"; echo "$out" | head -20; fi
     if command -v dnssec-verify >/dev/null 2>&1; then
         vz=""; [ $mode = csk ] && vz="-z"
@@ -85,6 +99,9 @@ run_case() {
 for alg in ECDSAP256SHA256 ED25519 RSASHA256; do
     for chain in nsec nsec3 nsec3salt optout; do run_case $alg split $chain; done
 done
+run_case ECDSAP256SHA256 split nsec cds
+run_case ED25519 split nsec3 cds
+run_case ECDSAP256SHA256 split optout cds
 run_case ECDSAP256SHA256 split nsec soattl
 run_case ECDSAP256SHA256 split nsec3 soattl
 for alg in RSASHA512 ECDSAP384SHA384 ED448; do
@@ -115,8 +132,9 @@ fi
 ); rc=$?
 case $rc in
     0) pass "key import of BIND key files (timing lines dropped, 1024-bit RSA warned), export and signing with the result" ;;
-    3) echo "  SKIP: dnssec-keygen cannot make the keys" ;;
+    3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen cannot make the keys (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen cannot make the keys" ;;
     *) fail "key import / export of BIND key files (step $rc)" ;;
 esac
-[ $FAILED -eq 0 ] && echo "[+] PASS: signzone BIND oracle" || echo "[-] FAIL: signzone BIND oracle"
+[ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && [ $NCOMPARED -lt 20 ] && fail "only $NCOMPARED cases were compared with BIND (KARIDNS_REQUIRE_BIND_ORACLE is set)"
+[ $FAILED -eq 0 ] && echo "[+] PASS: signzone BIND oracle ($NCOMPARED cases compared)" || echo "[-] FAIL: signzone BIND oracle"
 exit $FAILED

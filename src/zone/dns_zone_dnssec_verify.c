@@ -61,6 +61,20 @@ static void vfail(vctx_t *c, const char *fmt, ...) {
     c->report(c->ud, buf);
 }
 
+static void vwarn(vctx_t *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void vwarn(vctx_t *c, const char *fmt, ...) {
+    c->st->warnings++;
+    if (c->reported >= ZV_REPORT_MAX || !c->report) return;
+    c->reported++;
+    char buf[400];
+    int n = snprintf(buf, sizeof(buf), "warning: ");
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf + n, sizeof(buf) - (size_t)n, fmt, ap);
+    va_end(ap);
+    c->report(c->ud, buf);
+}
+
 static const char *owner_text(const zone_canon_rr_t *rr) { return rr->rec ? rr->rec->name : "?"; }
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -68,7 +82,7 @@ static const char *owner_text(const zone_canon_rr_t *rr) { return rr->rec ? rr->
 /* ------------------------------------------------------------------------------------------------------------- */
 
 /* true: the signature is made by the zone and verifies; the flags of its key in *kflags.  false: reported */
-static bool check_sig(vctx_t *c, const zd_sigent_t *se, const zone_canon_rr_t *set, size_t n, uint8_t labels, uint32_t ttl, uint16_t type, uint16_t *kflags) {
+static bool check_sig(vctx_t *c, const zd_sigent_t *se, const zone_canon_rr_t *set, size_t n, uint8_t labels, uint32_t ttl, uint16_t type, bool dnskey_apex, uint16_t *kflags) {
     size_t rl;
     const uint8_t *rd = zd_rr_rdata(se->rr, &rl);
     zd_rrsig_t h;
@@ -82,11 +96,14 @@ static bool check_sig(vctx_t *c, const zd_sigent_t *se, const zone_canon_rr_t *s
     if (zd_serial_gt(h.inception, c->now)) { vfail(c, "%s RRSIG %s (key %u): the inception is in the future", own, tn, h.tag); return false; }
     if (!zd_serial_gt(h.expiration, c->now)) { vfail(c, "%s RRSIG %s (key %u): expired", own, tn, h.tag); return false; }
     if (zd_serial_gt(h.inception, h.expiration)) { vfail(c, "%s RRSIG %s (key %u): the expiration is before the inception", own, tn, h.tag); return false; }
-    bool have = false;
+    bool have = false, refused = false;
     for (size_t i = 0; i < c->nkeys; i++) {
         const vkey_t *k = &c->keys[i];
         if (k->alg != h.alg || k->tag != h.tag) continue;
         have = true;
+        /* RFC 4034 section 2.1.1: a DNSKEY with the Zone Key bit clear MUST NOT verify an RRSIG over an RRset; RFC 5011 section 2.1: a revoked key signs only the
+         * DNSKEY RRset (its self-signature), so it is no key for another RRset */
+        if (!(k->flags & ZD_KEYFLAG_ZONE) || ((k->flags & ZD_KEYFLAG_REVOKE) && !dnskey_apex)) { refused = true; continue; }
         size_t need = zd_signed_data_size(set, n, h.signer_len);
         if (need > c->bufcap) {
             uint8_t *nb = realloc(c->buf, need);
@@ -102,12 +119,15 @@ static bool check_sig(vctx_t *c, const zd_sigent_t *se, const zone_canon_rr_t *s
         }
     }
     if (!have) vfail(c, "%s RRSIG %s: no DNSKEY with algorithm %u and key tag %u", own, tn, h.alg, h.tag);
+    else if (refused) vfail(c, "%s RRSIG %s (algorithm %u, key %u): the key is no zone key (RFC 4034 section 2.1.1), or it is revoked and signs more than the DNSKEY RRset (RFC 5011 section 2.1)", own, tn, h.alg, h.tag);
     else vfail(c, "%s RRSIG %s (algorithm %u, key %u): the signature does not verify", own, tn, h.alg, h.tag);
     return false;
 }
 
 /* an RRset: the RRs set[0 .. n) (one owner and type); required: it must be signed */
-static void check_rrset(vctx_t *c, const zone_canon_rr_t *set, size_t n, uint16_t type, uint8_t labels, bool required, bool dnskey_apex) {
+static void check_rrset(vctx_t *c, const zone_canon_rr_t *set, size_t n, uint16_t type, uint8_t labels, bool required, bool sep_apex) {
+    /* sep_apex: an apex RRset that a key-signing key must sign: DNSKEY, and CDS / CDNSKEY (RFC 7344 section 4.1: signed with a key that signs the DNSKEY RRset) */
+    bool dnskey_apex = sep_apex && type == 48;
     size_t ol = zd_rr_owner_len(&set[0]);
     uint32_t ttl = zd_rr_ttl(&set[0]);
     for (size_t i = 1; i < n; i++)
@@ -131,7 +151,7 @@ static void check_rrset(vctx_t *c, const zone_canon_rr_t *set, size_t n, uint16_
         const uint8_t *rd = zd_rr_rdata(c->sidx[i].rr, &rl);
         zd_rrsig_t h;
         uint16_t kf = 0;
-        if (check_sig(c, &c->sidx[i], set, n, labels, ttl, type, &kf) && zd_rrsig_parse(rd, rl, &h)) {
+        if (check_sig(c, &c->sidx[i], set, n, labels, ttl, type, dnskey_apex, &kf) && zd_rrsig_parse(rd, rl, &h)) {
             alg_ok[h.alg] = true;
             if (kf & 1) sep_ok[h.alg] = true;
         }
@@ -139,7 +159,7 @@ static void check_rrset(vctx_t *c, const zone_canon_rr_t *set, size_t n, uint16_
     for (unsigned a = 0; a < 256; a++) {
         if (!c->algs[a]) continue;
         if (!alg_ok[a]) vfail(c, "%s %s: no valid RRSIG of algorithm %u (RFC 4035 section 2.2, RFC 6840 section 5.11)", owner_text(&set[0]), dns_type_to_string(type), a);
-        else if (dnskey_apex && !sep_ok[a]) vfail(c, "%s DNSKEY: no valid RRSIG of a key-signing key (SEP) of algorithm %u", owner_text(&set[0]), a);
+        else if (sep_apex && !sep_ok[a]) vfail(c, "%s %s: no valid RRSIG of a key-signing key (SEP) of algorithm %u%s", owner_text(&set[0]), dns_type_to_string(type), a, type == 48 ? "" : " (RFC 7344 section 4.1)");
     }
 }
 
@@ -253,6 +273,39 @@ static bool b32hex_hash(const uint8_t *label, size_t len, uint8_t out[20]) {
     return o == 20 && acc == 0;
 }
 
+/* The NSEC3 owners the chain must have, and may have.  Without opt-out: the set of RFC 5155 section 7.1.  With opt-out the insecure delegations (and the empty
+ * non-terminals derived only from them) MAY be left out (RFC 5155 section 7.1: the owner name of an unsigned delegation "MAY be excluded"), they need not be:
+ * such a name that has an NSEC3 record in the zone is part of the chain, one that has none is not.  The result is in hash order. */
+static bool nsec3_chain_set(vctx_t *c, bool optout, const uint8_t *salt, size_t sl, uint16_t iter, zd_n3_t **out, size_t *nout, char *em, size_t emlen) {
+    if (!optout) return zd_nsec3_set(&c->z, false, salt, sl, iter, out, nout, em, emlen);
+    zd_n3_t *strict = NULL, *full = NULL;
+    size_t ns = 0, nf = 0;
+    if (!zd_nsec3_set(&c->z, true, salt, sl, iter, &strict, &ns, em, emlen)) return false;
+    if (!zd_nsec3_set(&c->z, false, salt, sl, iter, &full, &nf, em, emlen)) { free(strict); return false; }
+    uint8_t (*have)[20] = malloc((c->nn3 + 1) * sizeof(*have));
+    zd_n3_t *m = malloc((nf + 1) * sizeof(*m));
+    if (!have || !m) { free(have); free(m); free(strict); free(full); snprintf(em, emlen, "out of memory"); return false; }
+    size_t nh = 0, cnt = 0;
+    for (size_t j = 0; j < c->nn3; j++) {
+        const uint8_t *ow = c->n3[j].wire;
+        if (zd_rr_owner_len(&c->n3[j]) == 33 + c->apex_len && ow[0] == 32 && b32hex_hash(ow + 1, 32, have[nh])) nh++;
+    }
+    size_t si = 0, hi = 0;
+    for (size_t i = 0; i < nf; i++) {
+        while (si < ns && memcmp(strict[si].hash, full[i].hash, 20) < 0) si++;
+        while (hi < nh && memcmp(have[hi], full[i].hash, 20) < 0) hi++;
+        bool in_strict = si < ns && memcmp(strict[si].hash, full[i].hash, 20) == 0;
+        bool present = hi < nh && memcmp(have[hi], full[i].hash, 20) == 0;
+        if (in_strict || present) m[cnt++] = full[i];
+    }
+    free(have);
+    free(strict);
+    free(full);
+    *out = m;
+    *nout = cnt;
+    return true;
+}
+
 static void check_nsec3_chain(vctx_t *c, uint16_t *types, uint8_t *tmp) {
     /* the parameters: the NSEC3PARAM at the apex (RFC 5155 section 4) */
     const zone_canon_rr_t *par = NULL;
@@ -282,7 +335,8 @@ static void check_nsec3_chain(vctx_t *c, uint16_t *types, uint8_t *tmp) {
     zd_n3_t *ex = NULL;
     size_t nex = 0;
     char em[200];
-    if (!zd_nsec3_set(&c->z, optout, salt, sl, iter, &ex, &nex, em, sizeof(em))) { vfail(c, "NSEC3: %s", em); return; }
+    if (iter > 50) vwarn(c, "NSEC3PARAM: %u iterations (RFC 9276 section 3.1 says 0; section 3.2: a resolver may treat the zone as insecure above its limit)", iter);
+    if (!nsec3_chain_set(c, optout, salt, sl, iter, &ex, &nex, em, sizeof(em))) { vfail(c, "NSEC3: %s", em); return; }
     size_t i = 0, j = 0;
     while (i < nex || j < c->nn3) {
         uint8_t ah[20];
@@ -351,6 +405,8 @@ static void check_zonemd(vctx_t *c) {
     zone_canon_rr_t *set = NULL;
     size_t n = 0;
     bool any = false;
+    bool seen[3][3];                  /* [scheme 0..2][hash algorithm 0..2]: the combinations of the ZONEMD RRs met (RFC 8976 section 4 item 4) */
+    memset(seen, 0, sizeof(seen));
     for (size_t i = 0; i < c->z.nnames; i++) {
         const zd_name_t *nm = &c->z.names[i];
         if (!nm->apex) continue;
@@ -361,6 +417,10 @@ static void check_zonemd(vctx_t *c) {
             if (rl < 6 + 12) { vfail(c, "ZONEMD: the RDATA is malformed"); continue; }
             any = true;
             c->st->zonemd = true;
+            if (rd[4] <= 2 && rd[5] <= 2) {
+                if (seen[rd[4]][rd[5]]) vfail(c, "ZONEMD: more than one ZONEMD record with scheme %u and hash algorithm %u (RFC 8976 section 4: each MUST be a unique combination)", rd[4], rd[5]);
+                seen[rd[4]][rd[5]] = true;
+            }
             if (rd32(rd) != c->soa_serial) vfail(c, "ZONEMD: the serial %u is not the SOA serial %u (RFC 8976 section 3.3.2)", rd32(rd), c->soa_serial);
             if (rd[4] != 1 || (rd[5] != 1 && rd[5] != 2)) continue;          /* a scheme or hash algorithm this check does not know: ignored (RFC 8976 section 4) */
             size_t want = rd[5] == 1 ? 48 : 64;
@@ -403,7 +463,7 @@ static bool take_keys(vctx_t *c) {
             c->keys[c->nkeys].flags = rd16(rd);
             c->keys[c->nkeys].pub = pub;
             c->nkeys++;
-            c->algs[rd[3]] = true;
+            if ((rd16(rd) & ZD_KEYFLAG_ZONE) && !(rd16(rd) & ZD_KEYFLAG_REVOKE)) c->algs[rd[3]] = true;     /* an algorithm only a non-zone or revoked key has asks nothing of the signatures */
         }
     }
     return true;
@@ -481,7 +541,7 @@ int zv_verify_zone(const zone_arena_t *arena, const char *domain, const zv_param
             size_t e = k + 1;
             while (e < end && zd_rr_type(&c->data[e]) == t) e++;
             bool required = nm->kind == ZD_AUTH || (nm->kind == ZD_DELEG && t == 43);
-            check_rrset(c, &c->data[k], e - k, t, nm->labels, required, nm->apex && t == 48);
+            check_rrset(c, &c->data[k], e - k, t, nm->labels, required, nm->apex && (t == 48 || t == 59 || t == 60));
             k = e;
         }
     }

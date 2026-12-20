@@ -641,7 +641,7 @@ register_test "core" "sh" "tests/run_karicheck_generic_catalog_nsec_test.sh" "ka
 register_test "core" "sh" "tests/run_karicheck_matrix_test.sh" "karicheck diagnostic matrix: RDATA/DNSSEC/structure/tinydns/catalog/config lint, exit status contract"
 register_test "core" "sh" "tests/run_karicheck_zonemd_ldns_test.sh" "karicheck ZONEMD digests against ldns-signzone (SKIP without ldns)"
 register_test "core" "sh" "tests/run_signzone_test.sh" "karidns-signzone command line: keygen, key import / export, dsfromkey, sign, verify, keys over a descriptor, the Capsicum sandbox, every refusal"
-register_test "core" "sh" "tests/run_signzone_bind_oracle_test.sh" "karidns-signzone against BIND 9.20 dnssec-signzone, dnssec-verify and ldns-verify-zone (SKIP without BIND)"
+register_test "core" "sh" "tests/run_signzone_bind_oracle_test.sh" "karidns-signzone against BIND 9.20 dnssec-signzone, dnssec-verify and ldns-verify-zone (SKIP without BIND; KARIDNS_REQUIRE_BIND_ORACLE=1 makes that a failure)"
 register_test "core" "sh" "tests/run_signzone_mldsa_oracle_test.sh" "karidns-signzone ML-DSA-44 signatures verified by an independent Perl oracle and openssl (SKIP before OpenSSL 3.5)"
 register_test "core" "sh" "tests/run_signzone_delv_test.sh" "Zones signed by karidns-signzone (algorithms 8, 13, 14, 15, 16; NSEC, NSEC3, opt-out) served by karidns and validated by delv: DNSKEY, positive, NXDOMAIN, NODATA, wildcard, CNAME, DS present and absent"
 register_test "core" "sh" "tests/run_phase2_core_audit_test.sh" "Phase 2 Core architecture audit test"

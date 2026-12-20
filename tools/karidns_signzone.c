@@ -23,6 +23,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -103,7 +104,7 @@ static void usage(FILE *f) {
 "      (RSASHA256, RSASHA512, ECDSAP256SHA256 (default), ECDSAP384SHA384, ED25519, ED448, MLDSA44)\n"
 "  key import [--json] <K*.private> [<K*.key>]    BIND key file(s) to the key text (timing lines are dropped and listed on standard error)\n"
 "  key export --flags 256|257 [--dir DIR] <zone> <key-text-file|->    the key text to K<zone>.+aaa+ttttt.key and .private\n"
-"  dsfromkey [-2] [-4] <zone> [<file>|-]          DS records (SHA-256 type 2, default; SHA-384 type 4) of the DNSKEY lines of a file\n"
+"  dsfromkey [-2] [-4] [-A] <zone> [<file>|-]     DS records (SHA-256 type 2, default; SHA-384 type 4) of the key-signing (SEP) DNSKEY lines of <zone> in a file; -A: every non-revoked zone key\n"
 "  sign [options] <zone> <in> <out>               sign the zone text <in> (- is standard input) into <out>\n"
 "      keys:   --key FILE.private (flags from FILE.key)   --published-key FILE.key   --keys-fd N\n"
 "      times:  --validity SECONDS (2592000)  --inception T  --expiration T  --refresh SECONDS  --jitter SECONDS  --now EPOCH\n"
@@ -111,6 +112,7 @@ static void usage(FILE *f) {
 "      other:  --mode csk|split  --serial keep|increment|unixtime|date  --zonemd sha384|sha512  --threads N  --no-reuse\n"
 "              --no-verify  --json  --deterministic\n"
 "  verify [--now EPOCH] [--json] <zone> <file>    check a signed zone (signatures, chain, ZONEMD)\n"
+"  selftest-sandbox                               on FreeBSD: enter capability mode and check that a file cannot be opened by path (exit 0 when it holds)\n"
 "  --version\n", f);
 }
 
@@ -125,7 +127,7 @@ static void jstr(FILE *f, const char *s) {
         if (c == '"' || c == '\\') fprintf(f, "\\%c", c);
         else if (c == '\n') fputs("\\n", f);
         else if (c == '\t') fputs("\\t", f);
-        else if (c < 0x20) fprintf(f, "\\u%04x", c);
+        else if (c < 0x20 || c >= 0x80) fprintf(f, "\\u%04x", c);     /* a byte >= 0x80 is no UTF-8 by itself: the JSON text stays valid UTF-8 */
         else fputc(c, f);
     }
     fputc('"', f);
@@ -196,6 +198,23 @@ static bool parse_time(const char *s, uint32_t *out) {
     return false;
 }
 
+/* A whole decimal number in 0..max: no sign, no space, no trailing text, no overflow.  false when it is not. */
+static bool parse_uint(const char *s, uint64_t max, uint64_t *out) {
+    if (!s || !isdigit((unsigned char)*s)) return false;
+    char *e;
+    errno = 0;
+    unsigned long long v = strtoull(s, &e, 10);
+    if (errno == ERANGE || *e != '\0' || v > max) return false;
+    *out = v;
+    return true;
+}
+
+static uint64_t opt_uint(const char *name, const char *s, uint64_t max) {
+    uint64_t v;
+    if (!parse_uint(s, max, &v)) usage_error("%s needs a whole number from 0 to %llu, not \"%s\"", name, (unsigned long long)max, s);
+    return v;
+}
+
 static void print_hex_upper(FILE *f, const uint8_t *p, size_t n) {
     for (size_t i = 0; i < n; i++) fprintf(f, "%02X", p[i]);
 }
@@ -234,15 +253,16 @@ static bool b64_decode(const char *in, size_t n, uint8_t *out, size_t cap, size_
     return true;
 }
 
-/* the first DNSKEY RR of a text: flags, protocol, algorithm, key (the RDATA in wire form).  One RR on a line (the key may be split into
+/* the first DNSKEY RR of a text: flags, protocol, algorithm, key (the RDATA in wire form), and its owner as written ("" when the line has none).  One RR on a line (the key may be split into
  * several words); a line that starts with ';' is a comment.  *next is where the text goes on. */
-static bool dnskey_from_text(const char *text, size_t len, uint8_t *rdata, size_t cap, size_t *rlen, const char **next) {
+static bool dnskey_from_text(const char *text, size_t len, uint8_t *rdata, size_t cap, size_t *rlen, const char **next, char *owner, size_t ocap) {
     const char *p = text, *end = text + len;
     while (p < end) {
         const char *eol = memchr(p, '\n', (size_t)(end - p));
         if (!eol) eol = end;
         const char *q = p;
         while (q < eol && isspace((unsigned char)*q)) q++;
+        bool blank_owner = q > p;                       /* the line starts with white space: the owner of the line before (here: no name) */
         p = eol < end ? eol + 1 : end;
         if (q >= eol || *q == ';') continue;
         char line[8192];
@@ -275,6 +295,7 @@ static bool dnskey_from_text(const char *text, size_t len, uint8_t *rdata, size_
         rdata[2] = 3;
         rdata[3] = (uint8_t)av;
         *rlen = 4 + kl;
+        if (owner && ocap) snprintf(owner, ocap, "%s", k > 0 && !blank_owner ? tok[0] : "");
         if (next) *next = p;
         return true;
     }
@@ -328,13 +349,18 @@ static void warm_up(const zs_key_t *keys, size_t n) {
 }
 
 /* "capsicum" when the process is in capability mode, else "none" */
-static const char *enter_sandbox(const int *rw_fds, size_t nrw, const int *w_fds, size_t nw) {
+static const char *enter_sandbox(const int *rw_fds, size_t nrw, const int *w_fds, size_t nw, int dir_fd) {
 #ifdef __FreeBSD__
     cap_rights_t r;
     for (size_t i = 0; i < nrw; i++) {
-        cap_rights_init(&r, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_FSTAT, CAP_FTRUNCATE);
+        cap_rights_init(&r, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_FSTAT, CAP_FTRUNCATE, CAP_FSYNC);
         if (cap_rights_limit(rw_fds[i], &r) < 0) die("cap_rights_limit: %s", strerror(errno));
     }
+    if (dir_fd >= 0) {                                 /* the directory of the output: the temporary file is renamed or removed in it, nothing else */
+        cap_rights_init(&r, CAP_LOOKUP, CAP_FSYNC, CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET, CAP_UNLINKAT);
+        if (cap_rights_limit(dir_fd, &r) < 0) die("cap_rights_limit: %s", strerror(errno));
+    }
+    (void)close(STDIN_FILENO);                         /* what was to be read from it has been read */
     for (size_t i = 0; i < nw; i++) {
         cap_rights_init(&r, CAP_WRITE, CAP_FSTAT, CAP_SEEK);
         if (cap_rights_limit(w_fds[i], &r) < 0 && errno != EBADF) die("cap_rights_limit: %s", strerror(errno));
@@ -342,7 +368,7 @@ static const char *enter_sandbox(const int *rw_fds, size_t nrw, const int *w_fds
     if (cap_enter() < 0 && errno != ENOSYS) die("cap_enter: %s", strerror(errno));
     return cap_sandboxed() ? "capsicum" : "none";
 #else
-    (void)rw_fds; (void)nrw; (void)w_fds; (void)nw;
+    (void)rw_fds; (void)nrw; (void)w_fds; (void)nw; (void)dir_fd;
     return "none";
 #endif
 }
@@ -412,7 +438,7 @@ static int cmd_keygen(int argc, char **argv) {
     while ((c = getopt_long(argc, argv, "a:b:h", lo, NULL)) != -1) {
         switch (c) {
         case 'a': alg = parse_alg(optarg); if (alg < 0) usage_error("unknown algorithm \"%s\"", optarg); break;
-        case 'b': bits = atoi(optarg); break;
+        case 'b': bits = (int)opt_uint("-b", optarg, 65536); break;
         case 'A': avoid = optarg; break;
         case 'K': flags = 257; break;
         case 'Z': flags = 256; break;
@@ -513,7 +539,7 @@ static int cmd_key_import(int argc, char **argv) {
         size_t kl = 0;
         char *kt = read_path_all(argv[optind + 1], SZ_KEYS_MAX, &kl);
         if (!kt) die("%s: %s", argv[optind + 1], strerror(errno));
-        if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL)) die("%s: no DNSKEY record", argv[optind + 1]);
+        if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, NULL, 0)) die("%s: no DNSKEY record", argv[optind + 1]);
         free(kt);
         flags = (unsigned)((krd[0] << 8) | krd[1]);
         if (krd[3] != k.algorithm) die("the .key file has algorithm %u, the private key %u", krd[3], k.algorithm);
@@ -580,7 +606,7 @@ static int cmd_key_export(int argc, char **argv) {
     optind = 1;
     while ((c = getopt_long(argc, argv, "h", lo, NULL)) != -1) {
         switch (c) {
-        case 'f': flags = (unsigned)atoi(optarg); break;
+        case 'f': flags = (unsigned)opt_uint("--flags", optarg, 65535); break;
         case 'd': dir = optarg; break;
         case 'j': json = true; break;
         case 'h': usage(stdout); return 0;
@@ -622,14 +648,24 @@ static int cmd_key_export(int argc, char **argv) {
 /* dsfromkey                                                                                                       */
 /* ------------------------------------------------------------------------------------------------------------- */
 
+/* the owner as a file writes it against the zone name: case-insensitive, "@" is the zone, a missing final dot is the same name */
+static bool name_is(const char *own, const char *zone) {
+    if (strcmp(own, "@") == 0) return true;
+    size_t ol = strlen(own), zl = strlen(zone);
+    if (ol > 0 && own[ol - 1] == '.') ol--;
+    if (zl > 0 && zone[zl - 1] == '.') zl--;
+    return ol == zl && strncasecmp(own, zone, ol) == 0;
+}
+
 static int cmd_dsfromkey(int argc, char **argv) {
-    bool d2 = false, d4 = false;
+    bool d2 = false, d4 = false, all = false;
     int c;
     optind = 1;
-    while ((c = getopt(argc, argv, "1246h")) != -1) {
+    while ((c = getopt(argc, argv, "12A4h")) != -1) {
         switch (c) {
         case '1': die("DS digest type 1 (SHA-1) is refused: MUST NOT be used for a new DS (RFC 9904 table 3)");
         case '2': d2 = true; break;
+        case 'A': all = true; break;
         case '4': d4 = true; break;
         case 'h': usage(stdout); return 0;
         default: usage_error("bad option");
@@ -645,13 +681,21 @@ static int cmd_dsfromkey(int argc, char **argv) {
     char *text = read_path_all(argc - optind == 2 ? argv[optind + 1] : "-", SZ_KEYS_MAX, &tl);
     if (!text) die("%s", strerror(errno));
     const char *p = text, *end = text + tl;
-    int found = 0;
+    int found = 0, matched = 0;
     while (p < end) {
         uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX + 8];
         size_t rl = 0;
+        char own[512];
         const char *next = end;
-        if (!dnskey_from_text(p, (size_t)(end - p), rd, sizeof(rd), &rl, &next)) break;
+        if (!dnskey_from_text(p, (size_t)(end - p), rd, sizeof(rd), &rl, &next, own, sizeof(own))) break;
         p = next;
+        /* as BIND 9.20 dnssec-dsfromkey -f (measured): only the DNSKEY RRs of the zone name; no DS for a key with the Zone Key bit clear or the REVOKE bit
+         * set (RFC 4034 section 2.1.1, RFC 5011 section 2.1: such a key is no trust anchor); a key without the SEP flag only with -A */
+        if (own[0] && !name_is(own, zone)) continue;
+        matched++;
+        unsigned kfl = (unsigned)((rd[0] << 8) | rd[1]);
+        if (!(kfl & ZD_KEYFLAG_ZONE) || (kfl & ZD_KEYFLAG_REVOKE)) continue;
+        if (!(kfl & ZD_KEYFLAG_SEP) && !all) continue;
         found++;
         unsigned tag = dns_dnssec_key_tag(rd, rl);
         for (int t = 0; t < 2; t++) {
@@ -665,7 +709,8 @@ static int cmd_dsfromkey(int argc, char **argv) {
             putchar('\n');
         }
     }
-    if (!found) die("no DNSKEY record found");
+    if (!matched) die("no DNSKEY record for %s found", zone);
+    if (!found) die("no DS made: the DNSKEY records of %s are revoked, are no zone keys or have no SEP flag (-A: keys without the SEP flag too)", zone);
     free(text);
     free(zone);
     return fflush(stdout) == 0 ? 0 : 1;
@@ -764,6 +809,32 @@ static zs_key_t g_keys[ZS_MAX_KEYS];
 static dns_dnssec_key_t g_pk[ZS_MAX_KEYS];
 static size_t g_nkeys;
 
+/* What `sign` cleans up when it ends, also when die() ends it: the temporary output file (while it has not been renamed) and the keys (wiped) */
+static struct {
+    int dfd;
+    char tmp[64];
+    bool pending;
+} g_out = { -1, "", false };
+
+static void sign_cleanup(void) {
+    if (g_out.pending) {
+        (void)unlinkat(g_out.dfd, g_out.tmp, 0);
+        g_out.pending = false;
+    }
+    for (size_t i = 0; i < g_nkeys; i++) { zs_key_clear(&g_keys[i]); dns_dnssec_key_free(&g_pk[i]); }
+    g_nkeys = 0;
+}
+
+/* the base name of the output path; *dir is the directory (malloc'ed; "." for a name without one) */
+static const char *split_out_path(const char *path, char **dir) {
+    const char *slash = strrchr(path, '/');
+    if (!slash) { *dir = strdup("."); }
+    else if (slash == path) { *dir = strdup("/"); }
+    else { *dir = strndup(path, (size_t)(slash - path)); }
+    if (!*dir) die("out of memory");
+    return slash ? slash + 1 : path;
+}
+
 static void add_private_key(const char *text, size_t tl, unsigned flags, bool active, bool published, const char *what) {
     if (g_nkeys >= ZS_MAX_KEYS) die("more than %d keys", ZS_MAX_KEYS);
     char err[SZ_ERR];
@@ -825,12 +896,12 @@ static int cmd_sign(int argc, char **argv) {
         switch (c) {
         case O_KEY: kf_add(&kf, optarg); break;
         case O_PUBKEY: kf_add(&pubkf, optarg); break;
-        case O_KEYSFD: keys_fd = atoi(optarg); if (keys_fd < 3) usage_error("--keys-fd needs a descriptor number of 3 or more"); break;
-        case O_VALIDITY: validity = strtoull(optarg, NULL, 10); have_validity = true; break;
+        case O_KEYSFD: { uint64_t v; if (!parse_uint(optarg, INT_MAX, &v) || v < 3) usage_error("--keys-fd needs a descriptor number of 3 or more, not \"%s\"", optarg); keys_fd = (int)v; break; }
+        case O_VALIDITY: validity = opt_uint("--validity", optarg, 0x7FFFFFFFu); have_validity = true; break;     /* RFC 4034 section 3.1.5: serial arithmetic, less than 2^31 seconds */
         case O_INCEPTION: if (!parse_time(optarg, &inception)) usage_error("bad time \"%s\"", optarg); have_inc = true; break;
         case O_EXPIRATION: if (!parse_time(optarg, &expiration)) usage_error("bad time \"%s\"", optarg); have_exp = true; break;
-        case O_REFRESH: refresh = (uint32_t)strtoul(optarg, NULL, 10); have_refresh = true; break;
-        case O_JITTER: jitter = (uint32_t)strtoul(optarg, NULL, 10); break;
+        case O_REFRESH: refresh = (uint32_t)opt_uint("--refresh", optarg, UINT32_MAX); have_refresh = true; break;
+        case O_JITTER: jitter = (uint32_t)opt_uint("--jitter", optarg, UINT32_MAX); break;
         case O_NOW: if (!parse_time(optarg, &now)) usage_error("bad time \"%s\"", optarg); have_now = true; break;
         case O_NSEC: nsec3 = false; break;
         case O_NSEC3: nsec3 = true; break;
@@ -844,7 +915,7 @@ static int cmd_sign(int argc, char **argv) {
                 salt_len = r;
             }
             break;
-        case O_ITER: iterations = strtoul(optarg, NULL, 10); have_iter = true; break;
+        case O_ITER: iterations = (unsigned long)opt_uint("--iterations", optarg, 65535); have_iter = true; break;
         case O_OPTOUT: optout = true; break;
         case O_MODE: if (strcmp(optarg, "csk") == 0) mode = ZS_MODE_CSK; else if (strcmp(optarg, "split") == 0) mode = ZS_MODE_SPLIT; else usage_error("--mode is csk or split"); break;
         case O_SERIAL:
@@ -859,7 +930,7 @@ static int cmd_sign(int argc, char **argv) {
             else if (strcmp(optarg, "sha512") == 0) zonemd = 2;
             else usage_error("--zonemd is sha384 or sha512");
             break;
-        case O_THREADS: threads = (unsigned)strtoul(optarg, NULL, 10); if (threads < 1 || threads > 64) usage_error("--threads is 1 to 64"); break;
+        case O_THREADS: threads = (unsigned)opt_uint("--threads", optarg, 64); if (threads < 1) usage_error("--threads is 1 to 64"); break;
         case O_NOREUSE: noreuse = true; break;
         case O_NOVERIFY: noverify = true; break;
         case O_JSON: json = true; break;
@@ -871,7 +942,6 @@ static int cmd_sign(int argc, char **argv) {
     }
     if (argc - optind != 3) usage_error("sign needs the zone, the input file and the output file");
     if (!nsec3 && (optout || have_iter || salt_len)) usage_error("--salt, --iterations and --opt-out need --nsec3");
-    if (iterations > 65535) usage_error("--iterations is 0 to 65535");
     if (nsec3 && iterations > 0) warnf("NSEC3 iterations %lu: RFC 9276 section 3.1 says 0 MUST be used", iterations);
     if (nsec3 && salt_len > 0) warnf("an NSEC3 salt: RFC 9276 section 3.1 says a salt SHOULD NOT be used");
     if (nsec3 && optout) warnf("opt-out: RFC 9276 recommends it only for very large, sparsely signed zones");
@@ -885,6 +955,7 @@ static int cmd_sign(int argc, char **argv) {
     if (strcmp(outpath, "-") == 0) usage_error("the output must be a file (it is read back and verified)");
 
     process_init();
+    atexit(sign_cleanup);                  /* the keys are wiped and the temporary output is removed on every way out, die() included */
     /* the keys */
     for (size_t i = 0; i < kf.nfiles; i++) {
         size_t tl = 0;
@@ -896,7 +967,7 @@ static int cmd_sign(int argc, char **argv) {
         if (!kt) die("%s: %s (the flags of the key come from it)", kp, strerror(errno));
         uint8_t krd[DNSSEC_DNSKEY_RDATA_MAX];
         size_t krl = 0;
-        if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL)) die("%s: no DNSKEY record", kp);
+        if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, NULL, 0)) die("%s: no DNSKEY record", kp);
         add_private_key(text, tl, (unsigned)((krd[0] << 8) | krd[1]), true, true, kf.files[i]);
         OPENSSL_cleanse(text, tl);
         free(text); free(kt); free(kp);
@@ -908,30 +979,59 @@ static int cmd_sign(int argc, char **argv) {
         uint8_t krd[DNSSEC_DNSKEY_RDATA_MAX];
         size_t krl = 0;
         char err[SZ_ERR];
-        if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL)) die("%s: no DNSKEY record", pubkf.files[i]);
+        if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, NULL, 0)) die("%s: no DNSKEY record", pubkf.files[i]);
         if (g_nkeys >= ZS_MAX_KEYS) die("more than %d keys", ZS_MAX_KEYS);
         if (!zs_key_init(&g_keys[g_nkeys], NULL, 0, 0, krd, krl, false, true, err, sizeof(err))) die("%s: %s", pubkf.files[i], err);
         g_nkeys++;
         free(kt);
     }
-    if (keys_fd >= 0) load_keys_fd(keys_fd);
+    if (keys_fd >= 0) { load_keys_fd(keys_fd); (void)close(keys_fd); }          /* read, and not an open descriptor in the sandbox */
     kf_free(&kf);
     kf_free(&pubkf);
     warm_up(g_keys, g_nkeys);
 
-    /* the files: the input is read here, the output is opened here */
+    /* the output: a new file in the directory of the output path, renamed over it when the zone is signed and verified (rename(2) is atomic: a run that fails
+     * leaves what was there; a symbolic link is replaced, never followed).  The directory is opened here: in the sandbox it is all that is left of the file system. */
+    char *outdir = NULL;
+    const char *outbase = split_out_path(outpath, &outdir);
+    size_t basel = strlen(outbase);
+    if (basel == 0 || basel > 240 || strcmp(outbase, ".") == 0 || strcmp(outbase, "..") == 0) usage_error("\"%s\" is no file name for the output", outpath);
+    char failname[256], failpath[4096];
+    snprintf(failname, sizeof(failname), "%s.failed", outbase);
+    snprintf(failpath, sizeof(failpath), "%s.failed", outpath);
+    int dfd = open(outdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) die("%s: %s", outdir, strerror(errno));
+    mode_t omode = 0600;
+    struct stat osb;
+    if (fstatat(dfd, outbase, &osb, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISREG(osb.st_mode)) omode = osb.st_mode & 0777;           /* the new file has the permissions of the one it replaces (no set-id bits) */
+        else if (!S_ISLNK(osb.st_mode)) die("%s: not a regular file (it is not replaced)", outpath);
+    } else if (errno != ENOENT) {
+        die("%s: %s", outpath, strerror(errno));
+    }
+    int outfd = -1;
+    for (int tries = 0; tries < 16 && outfd < 0; tries++) {
+        uint8_t rb[4] = { 0 };
+        (void)RAND_bytes(rb, sizeof(rb));
+        snprintf(g_out.tmp, sizeof(g_out.tmp), ".kzsign-%ld-%02x%02x%02x%02x.tmp", (long)getpid(), rb[0], rb[1], rb[2], rb[3]);
+        outfd = openat(dfd, g_out.tmp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (outfd < 0 && errno != EEXIST) break;
+    }
+    if (outfd < 0) die("%s: the temporary file cannot be made: %s", outdir, strerror(errno));
+    g_out.dfd = dfd;
+    g_out.pending = true;
+    if (fchmod(outfd, omode) < 0) die("%s: %s", outpath, strerror(errno));
+    /* the input is read here */
     size_t inlen = 0;
     char *in = read_path_all(inpath, SZ_FILE_MAX, &inlen);
     if (!in) die("%s: %s", inpath, strerror(errno));
-    int outfd = open(outpath, O_RDWR | O_CREAT | O_TRUNC, 0600);
-    if (outfd < 0) die("%s: %s", outpath, strerror(errno));
     FILE *out = fdopen(outfd, "w+");
     if (!out) die("%s: %s", outpath, strerror(errno));
     static char outbuf[1 << 16];
     setvbuf(out, outbuf, _IOFBF, sizeof(outbuf));
     (void)fflush(stdout);
     const int rw[1] = { outfd }, wr[2] = { 1, 2 };
-    const char *sandbox = enter_sandbox(rw, 1, wr, 2);
+    const char *sandbox = enter_sandbox(rw, 1, wr, 2, dfd);
 
     zone_arena_t arena;
     load_zone_text(in, inlen, zone, &arena, inpath);
@@ -962,7 +1062,7 @@ static int cmd_sign(int argc, char **argv) {
     if (zs_sign_zone(&arena, zone, &p, &sk, &st, err, sizeof(err)) != 0) {
         die("%s", err);
     }
-    if (fflush(out) != 0) die("%s: %s", outpath, strerror(errno));
+    if (fflush(out) != 0 || ferror(out)) die("%s: %s", outpath, strerror(errno));
     zone_arena_destroy(&arena);
     memset(&arena, 0, sizeof(arena));
     free(in);
@@ -993,10 +1093,20 @@ static int cmd_sign(int argc, char **argv) {
         zone_arena_destroy(&va);
         free(obuf);
         if (vr != 0) {
-            fprintf(stderr, "%s: the signed zone does not verify (%zu problems); %s is written but must not be used\n", g_prog, vs.errors, outpath);
+            /* what was written is kept for a look, as <output>.failed; the output path keeps what it had */
+            (void)fclose(out);
+            if (renameat(dfd, g_out.tmp, dfd, failname) < 0) die("the signed zone does not verify (%zu problems); it could not be kept as %s: %s", vs.errors, failpath, strerror(errno));
+            g_out.pending = false;
+            fprintf(stderr, "%s: the signed zone does not verify (%zu problems); it is kept as %s for inspection, %s is not changed\n", g_prog, vs.errors, failpath, outpath);
+            sign_cleanup();
             return 1;
         }
     }
+    if (fsync(outfd) < 0) die("%s: %s", outpath, strerror(errno));
+    if (fclose(out) != 0) die("%s: %s", outpath, strerror(errno));
+    if (renameat(dfd, g_out.tmp, dfd, outbase) < 0) die("%s: %s", outpath, strerror(errno));
+    g_out.pending = false;
+    if (fsync(dfd) < 0 && errno != EINVAL) warnf("%s: the directory could not be flushed: %s", outdir, strerror(errno));
     if (json) {
         printf("{\"serial\":%u,\"serial_old\":%u,\"min_expire\":%u,\"rrsets_signed\":%zu,\"signatures\":{\"new\":%zu,\"kept\":%zu,\"dropped\":%zu},"
                "\"chain_records\":%zu,\"duplicates\":%zu,\"ttl_mismatches\":%zu,\"verified\":%s,\"sandbox\":\"%s\"}\n",
@@ -1006,9 +1116,9 @@ static int cmd_sign(int argc, char **argv) {
         printf("%s: signed: serial %u, %zu RRsets, %zu new / %zu kept / %zu dropped signatures, %zu %s records%s\n", g_prog, st.serial_new, st.rrsets_signed,
                st.sigs_new, st.sigs_kept, st.sigs_dropped, st.nsec_records, nsec3 ? "NSEC3" : "NSEC", verified == 1 ? ", verified" : "");
     }
-    for (size_t i = 0; i < g_nkeys; i++) { zs_key_clear(&g_keys[i]); dns_dnssec_key_free(&g_pk[i]); }
+    sign_cleanup();
     free(zone);
-    if (fclose(out) != 0) die("%s: %s", outpath, strerror(errno));
+    free(outdir);
     return fflush(stdout) == 0 ? 0 : 1;
 }
 
@@ -1039,7 +1149,7 @@ static int cmd_verify(int argc, char **argv) {
     if (!text) die("%s: %s", argv[optind + 1], strerror(errno));
     (void)fflush(stdout);
     const int wr[2] = { 1, 2 };
-    const char *sandbox = enter_sandbox(NULL, 0, wr, 2);
+    const char *sandbox = enter_sandbox(NULL, 0, wr, 2, -1);
     zone_arena_t arena;
     load_zone_text(text, len, zone, &arena, argv[optind + 1]);
     zv_params_t vp = { now };
@@ -1067,7 +1177,7 @@ static int cmd_selftest_sandbox(void) {
     process_init();
     (void)fflush(stdout);
     const int wr[2] = { 1, 2 };
-    const char *sb = enter_sandbox(NULL, 0, wr, 2);
+    const char *sb = enter_sandbox(NULL, 0, wr, 2, -1);
     int fd = open("/etc/passwd", O_RDONLY);
     int e = errno;
     if (fd >= 0) close(fd);

@@ -9,7 +9,7 @@ optional ZONEMD) and checks a signed zone
 karidns\-signzone keygen [\-a ALG] [\-b BITS] [\-\-ksk | \-\-zsk] [\-\-avoid ALG+TAG,...|@FILE] [\-\-dir DIR] [\-\-json] <zone>
 karidns\-signzone key import [\-\-json] <K*.private> [<K*.key>]
 karidns\-signzone key export \-\-flags 256|257 [\-\-dir DIR] [\-\-json] <zone> <key\-text\-file|\->
-karidns\-signzone dsfromkey [\-2] [\-4] <zone> [<file>|\-]
+karidns\-signzone dsfromkey [\-2] [\-4] [\-A] <zone> [<file>|\-]
 karidns\-signzone sign [options] <zone> <in> <out>
 karidns\-signzone verify [\-\-now T] [\-\-json] <zone> <file>
 karidns\-signzone \-\-version | \-h | \-\-help
@@ -82,15 +82,28 @@ RRset, and the signature verifies over the canonical RRset (RFC 4034 section
 3.1.8.1)
 .IP \(bu 2
 every authoritative RRset, every DS of a delegation and every NSEC / NSEC3 RRset
-has a valid RRSIG of every algorithm in the DNSKEY RRset; the DNSKEY RRset has
-one from a key with the SEP flag of each algorithm
+has a valid RRSIG of every algorithm in the DNSKEY RRset; the DNSKEY RRset, and
+at the apex the CDS and CDNSKEY RRsets (RFC 7344 section 4.1), have one from a
+key with the SEP flag of each algorithm
+.IP \(bu 2
+a DNSKEY with the Zone Key bit clear never verifies an RRSIG (RFC 4034 section
+2.1.1), and a revoked key (the REVOKE bit, RFC 5011 section 2.1) is accepted
+only for the signature over the DNSKEY RRset
 .IP \(bu 2
 no RRSIG over a delegation NS RRset, glue, an occluded name, an RRSIG, or
 nothing
 .IP \(bu 2
 the NSEC chain (complete, closed, next names, type bitmaps) or the NSEC3 chain
 (NSEC3PARAM, the hashes recomputed, closed ring, bitmaps, one opt-out flag), and
-a ZONEMD (serial and digest)
+a ZONEMD (serial and digest; two ZONEMD records of one scheme and hash algorithm
+are an error, RFC 8976 section 4). In an opt-out chain the NSEC3 records of the
+insecure delegations (and of the empty non-terminals only they cause) may be
+there or not: RFC 5155 section 7.1 says they MAY be left out, so the chain has
+the records it has, and each must be right
+.IP \(bu 2
+a \fBwarning\fR (reported as \fBwarning: ...\fR, not counted as an error) for
+more than 50 NSEC3 iterations (RFC 9276 section 3.1 says 0; a resolver may treat
+such a zone as insecure)
 .PP
 It is not a validating resolver: DNSSEC validation is outside the scope of
 KariDNS (\fBkaricheck\fR does not verify signatures). It is the equivalent of
@@ -111,12 +124,21 @@ feed, then LENGTH octets of key text and a line feed. \fBACTIVE\fR and
 \fBPUBLISHED\fR are 0 or 1 (an active key is published). No key file is written
 anywhere.
 .PP
+The flags of a key must be 256 (zone-signing) or 257 (key-signing / CSK): the
+Zone Key bit (bit 7) must be set (RFC 4034 section 2.1.1: a key without it MUST
+NOT verify an RRSIG), and no other bit than the SEP bit (bit 15) is free. A key
+that is \fBonly published\fR may also have the REVOKE bit (bit 8: 384 or 385,
+RFC 5011 section 2.1), which a key that signs may not; its algorithm needs no
+signatures. Any other flags are refused with a message.
+.PP
 With \fB\-\-mode csk\fR (the default) every active key signs everything (BIND
 \fB\-z\fR). With \fB\-\-mode split\fR the keys with the SEP flag (257) sign the
-DNSKEY RRset only and the others sign the rest (BIND \fB\-x\fR). There must be
-an active key with the SEP flag (a validator trusts the DNSKEY RRset through
-it), and every algorithm of the DNSKEY RRset needs an active key that can sign
-each kind of RRset; otherwise \fBsign\fR stops with a message (BIND stops too).
+DNSKEY RRset \fBand the apex CDS and CDNSKEY RRsets\fR (RFC 7344 section 4.1:
+"signed with a key that signs the DNSKEY RRset"; BIND \fB\-x\fR does the same,
+measured) and the others sign the rest (BIND \fB\-x\fR). There must be an active
+key with the SEP flag (a validator trusts the DNSKEY RRset through it), and
+every algorithm of the DNSKEY RRset needs an active key that can sign each kind
+of RRset; otherwise \fBsign\fR stops with a message (BIND stops too).
 .PP
 Every buffer that held key text is wiped (\fBOPENSSL_cleanse()\fR), a message
 never contains key material, and the process takes no core file.
@@ -169,16 +191,18 @@ algorithms (RSA PKCS#1 v1.5, Ed25519 and Ed448 are deterministic by nature;
 ECDSA uses a random k as BIND does).
 .SS Sandbox
 On FreeBSD the program enters \fBcapability mode\fR (\fBcap_enter()\fR) once the
-keys, the input and the output file are open and OpenSSL is warm (the providers
-loaded, the random generator seeded, one signature and one verification made per
-algorithm): the parsing of the zone text, the signing, the check and the writing
-then run in the sandbox, with the descriptors limited by
-\fBcap_rights_limit()\fR. A fault in the parser cannot open a file or a socket
-while the keys are in memory. The JSON result of \fBsign\fR and \fBverify\fR
-says \fB"sandbox":"capsicum"\fR there and \fB"none"\fR elsewhere (Linux and
-macOS have no sandbox here; the program builds there for the unit tests and for
-use on a trusted host). \fBselftest\-sandbox\fR enters the sandbox and tries to
-open a file (it must fail).
+keys are read (a \fB\-\-keys\-fd\fR descriptor is closed, and so is standard
+input), the input is read, the temporary output file and the directory of the
+output are open and OpenSSL is warm (the providers loaded, the random generator
+seeded, one signature and one verification made per algorithm): the parsing of
+the zone text, the signing, the check and the writing then run in the sandbox,
+with the descriptors limited by \fBcap_rights_limit()\fR (the output file: read,
+write, flush; its directory: rename and unlink of the names in it). A fault in
+the parser cannot open a file or a socket while the keys are in memory. The JSON
+result of \fBsign\fR and \fBverify\fR says \fB"sandbox":"capsicum"\fR there and
+\fB"none"\fR elsewhere (Linux and macOS have no sandbox here; the program builds
+there for the unit tests and for use on a trusted host). \fBselftest\-sandbox\fR
+enters the sandbox and tries to open a file (it must fail).
 .SH COMMANDS
 .SS keygen
 \fBkeygen\fR makes a key and writes its text to standard output (the line \fBkey
@@ -200,10 +224,15 @@ cannot be written as v1.3, it has no seed). \fBkey export\fR writes the BIND
 files from the key text, for BIND tools (an oracle, a way back).
 .SS dsfromkey
 \fBdsfromkey\fR reads the DNSKEY records of a file (or standard input) and
-writes their DS records: digest type 2 (SHA-256, the default) and, with
-\fB\-4\fR, type 4 (SHA-384). Type 1 (SHA-1) is refused (RFC 9904: MUST NOT for a
-new DS). For the DNSKEY of \fBdraft\-westerbaan\-dnssec\-mldsa\-04\fR section 6
-it gives key tag 59829 and the digest \fB812cb1a2...4bfa\fR of the draft.
+writes the DS records of those whose owner is \fB<zone>\fR: digest type 2
+(SHA-256, the default) and, with \fB\-4\fR, type 4 (SHA-384). As BIND 9.20
+\fBdnssec\-dsfromkey \-f\fR (measured) it makes a DS only for a key with the SEP
+flag, unless \fB\-A\fR (every key of the zone, a zone-signing key too), and
+never for a key with the REVOKE bit or without the Zone Key bit; the DNSKEY
+records of other owners are skipped, and a file with none of the zone's is an
+error. Type 1 (SHA-1) is refused (RFC 9904: MUST NOT for a new DS). For the
+DNSKEY of \fBdraft\-westerbaan\-dnssec\-mldsa\-04\fR section 6 it gives key tag
+59829 and the digest \fB812cb1a2...4bfa\fR of the draft.
 .SS sign
 .RS 2
 .nf
@@ -211,8 +240,19 @@ karidns\-signzone sign [options] <zone> <in> <out>
 .fi
 .RE
 .PP
-\fB<in>\fR is the zone text (\fB\-\fR is standard input), \fB<out>\fR a file
-that is created (mode 0600) and read back for the check.
+\fB<in>\fR is the zone text (\fB\-\fR is standard input). \fB<out>\fR is a file;
+it may be the same file as \fB<in>\fR. The zone is written to a \fBnew file
+beside it\fR (a temporary name in the directory of \fB<out>\fR, made with
+\fBO_EXCL | O_NOFOLLOW\fR, mode 0600 or the mode of the file it replaces), read
+back for the check, flushed, and only then \fBrenamed over \fB<out>\fB\fR
+(\fBrename(2)\fR is atomic: a reader sees the old zone or the new one, and a run
+that stops for any reason leaves the old file as it was). A symbolic link as
+\fB<out>\fR is replaced, not followed. When the written zone does \fBnot
+verify\fR, it is kept as \fB<out>.failed\fR for inspection (an older
+\fB.failed\fR is replaced) and \fB<out>\fR is not changed. \fB<out>\fR must be a
+regular file or not exist (a directory, a device or a pipe is refused). On
+FreeBSD the sandbox keeps one descriptor of the directory with the rights to
+rename and unlink there, and nothing else.
 .SH OPTIONS
 .TP 8
 \-\-key FILE.private
@@ -228,8 +268,10 @@ Keys from descriptor N (above).
 Which keys sign what (above). Default \fBcsk\fR.
 .TP 8
 \-\-validity SECONDS
-The signatures expire SECONDS after now. Default: 30 days after the inception
-(BIND: 30 days from the start time).
+(Every number option is a whole decimal number: no sign, no space, no trailing
+text, no overflow; anything else is a usage error. \fB\-\-validity\fR is at most
+2147483647, the limit of serial arithmetic.) The signatures expire SECONDS after
+now. Default: 30 days after the inception (BIND: 30 days from the start time).
 .TP 8
 \-\-inception TIME, \-\-expiration TIME
 Absolute times, \fBYYYYMMDDHHmmSS\fR or seconds since 1970. Defaults: inception
@@ -306,84 +348,105 @@ fallback, no change" rule). These were \fBmeasured\fR with
 (\fBtests/run_signzone_bind_oracle_test.sh\fR repeats the comparison: every
 record that is no RRSIG and every RRSIG header, and the signature octets for
 RSA, Ed25519 and Ed448, equal):
-.PP
-.TS
-lbw(22) lbw(23) lbw(23)
-lw(22) lw(23) lw(23).
-\&Question	\&BIND 9.20.30	\&karidns-signzone
-_
-T{
+.TP 8
 RRs of one RRset with different TTLs
-T}	T{
-warns "TTL set to prior TTL": the RRset gets the TTL of its \fBfirst\fR RR in
-the file
-T}	T{
-the same (a warning; \fBttl_mismatches\fR in the result)
-T}
-T{
+\fIBIND 9.20.30:\fR warns "TTL set to prior TTL": the RRset gets the TTL of its
+\fBfirst\fR RR in the file
+.br
+\fIkaridns-signzone:\fR the same (a warning; \fBttl_mismatches\fR in the result)
+.TP 8
 TTL of the DNSKEY RRset
-T}	T{
-the TTL of the DNSKEY records of the input (a record without a TTL takes the one
-before it)
-T}	T{
-the TTL of the DNSKEY records of the input if there are some, else the TTL of
-the SOA
-T}
-\&TTL of NSEC and NSEC3	T{
-the smaller of the SOA TTL and the SOA MINIMUM (RFC 9077)
-T}	\&the same
-T{
+\fIBIND 9.20.30:\fR the TTL of the DNSKEY records of the input (a record without
+a TTL takes the one before it)
+.br
+\fIkaridns-signzone:\fR the TTL of the DNSKEY records of the input if there are
+some, else the TTL of the SOA
+.TP 8
+TTL of NSEC and NSEC3
+\fIBIND 9.20.30:\fR the smaller of the SOA TTL and the SOA MINIMUM (RFC 9077)
+.br
+\fIkaridns-signzone:\fR the same
+.TP 8
 TTL of NSEC3PARAM, and of its RRSIG
-T}	\&\fB0\fR	\&0
-\&inception without \fB\-s\fR	\&now minus 3600 seconds	\&the same
-\&expiration without \fB\-e\fR	T{
-30 days after the inception
-T}	\&the same
-\&\fB\-j N\fR	T{
-each signature expires a random time in [0, N) before the end time
-T}	\&the same
-\&\fB\-i\fR	T{
-resign when less than the interval is left; default a quarter of the validity
-T}	T{
-\fB\-\-refresh\fR, the same default
-T}
-T{
+\fIBIND 9.20.30:\fR \fB0\fR
+.br
+\fIkaridns-signzone:\fR 0
+.TP 8
+inception without \fB\-s\fR
+\fIBIND 9.20.30:\fR now minus 3600 seconds
+.br
+\fIkaridns-signzone:\fR the same
+.TP 8
+expiration without \fB\-e\fR
+\fIBIND 9.20.30:\fR 30 days after the inception
+.br
+\fIkaridns-signzone:\fR the same
+.TP 8
+\fB\-j N\fR
+\fIBIND 9.20.30:\fR each signature expires a random time in [0, N) before the
+end time
+.br
+\fIkaridns-signzone:\fR the same
+.TP 8
+\fB\-i\fR
+\fIBIND 9.20.30:\fR resign when less than the interval is left; default a
+quarter of the validity
+.br
+\fIkaridns-signzone:\fR \fB\-\-refresh\fR, the same default
+.TP 8
 SOA serial \fB\-N increment\fR
-T}	T{
-plus one; 4294967295 plus one is 1
-T}	\&the same
-T{
+\fIBIND 9.20.30:\fR plus one; 4294967295 plus one is 1
+.br
+\fIkaridns-signzone:\fR the same
+.TP 8
 SOA serial \fBunixtime\fR, \fBdate\fR
-T}	T{
-the new value when later in serial arithmetic, else plus one
-T}	\&the same
-\&NSEC3 iterations	T{
-at most 50 ("NSEC3 iterations too big")
-T}	\&at most 50
-\&\fB\-x\fR, \fB\-z\fR	T{
-\fB\-x\fR: KSKs sign the DNSKEY RRset only, ZSKs the rest. \fB\-z\fR: all keys
-sign everything
-T}	T{
-\fB\-\-mode split\fR, \fB\-\-mode csk\fR
-T}
-\&only a key-signing key	T{
-\fB\-z\fR: signs everything with it. \fB\-x\fR (and no option): "SOA is not
-signed (keys offline or inactive?)", stops
-T}	T{
-\fB\-\-mode csk\fR signs everything with it; \fB\-\-mode split\fR stops with the
-reason
-T}
-\&ZONEMD	T{
-\fBnone\fR: \fBdnssec\-signzone\fR 9.20 makes no ZONEMD
-T}	T{
-optional (\fB\-\-zonemd\fR), RFC 8976
-T}
-\&Algorithms	T{
-there is no algorithm 18
-T}	T{
-18 is available (OpenSSL 3.5); 5, 7, 12, 17, 19 and 23 are refused
-T}
-.TE
+\fIBIND 9.20.30:\fR the new value when later in serial arithmetic, else plus one
+.br
+\fIkaridns-signzone:\fR the same
+.TP 8
+NSEC3 iterations
+\fIBIND 9.20.30:\fR at most 50 ("NSEC3 iterations too big")
+.br
+\fIkaridns-signzone:\fR at most 50
+.TP 8
+\fB\-x\fR, \fB\-z\fR
+\fIBIND 9.20.30:\fR \fB\-x\fR: KSKs sign the DNSKEY RRset only, ZSKs the
+rest. \fB\-z\fR: all keys sign everything
+.br
+\fIkaridns-signzone:\fR \fB\-\-mode split\fR, \fB\-\-mode csk\fR
+.TP 8
+\fB\-x\fR and the apex CDS / CDNSKEY
+\fIBIND 9.20.30:\fR signed by the KSKs only, like the DNSKEY RRset (no ZSK
+signature: measured with both keys and a CDS and a CDNSKEY in the zone; without
+\fB\-x\fR or \fB\-z\fR both keys sign them)
+.br
+\fIkaridns-signzone:\fR the same
+.TP 8
+\fBdnssec\-dsfromkey \-f\fR
+\fIBIND 9.20.30:\fR the DNSKEY records of the zone name; no DS for a key without
+the SEP flag unless \fB\-A\fR; none for a revoked key (rc 0, nothing printed);
+another name: "no DNSKEY RR for NAME"
+.br
+\fIkaridns-signzone:\fR \fBdsfromkey\fR, the same (an error exit when nothing is
+made)
+.TP 8
+only a key-signing key
+\fIBIND 9.20.30:\fR \fB\-z\fR: signs everything with it. \fB\-x\fR (and no
+option): "SOA is not signed (keys offline or inactive?)", stops
+.br
+\fIkaridns-signzone:\fR \fB\-\-mode csk\fR signs everything with it; \fB\-\-mode
+split\fR stops with the reason
+.TP 8
+ZONEMD
+\fIBIND 9.20.30:\fR \fBnone\fR: \fBdnssec\-signzone\fR 9.20 makes no ZONEMD
+.br
+\fIkaridns-signzone:\fR optional (\fB\-\-zonemd\fR), RFC 8976
+.TP 8
+Algorithms
+\fIBIND 9.20.30:\fR there is no algorithm 18
+.br
+\fIkaridns-signzone:\fR 18 is available (OpenSSL 3.5); 5, 7, 12, 17, 19 and 23
+are refused
 .PP
 The names that are in the zone are the same as BIND's in every case of the
 oracle test: authoritative names, delegation points (NSEC at a delegation, DS
@@ -400,8 +463,8 @@ for \fBverify\fR the zone is correct.
 .TP 8
 1
 Failed: a key, file or zone cannot be read, the zone cannot be signed,
-\fBverify\fR found problems, or the zone \fBsign\fR wrote does not verify (the
-file is left for inspection and must not be used).
+\fBverify\fR found problems, or the zone \fBsign\fR wrote does not verify (it is
+kept as \fB<out>.failed\fR; \fB<out>\fR is not changed).
 .TP 8
 2
 A usage error.

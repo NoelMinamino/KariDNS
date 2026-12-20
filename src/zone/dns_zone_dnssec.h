@@ -27,6 +27,11 @@
 
 #define ZD_MAX_LABELS 127
 
+/* DNSKEY flags (RFC 4034 section 2.1.1; RFC 5011 section 2.1) */
+#define ZD_KEYFLAG_ZONE 0x0100u        /* bit 7: Zone Key */
+#define ZD_KEYFLAG_REVOKE 0x0080u      /* bit 8: REVOKE */
+#define ZD_KEYFLAG_SEP 0x0001u         /* bit 15: Secure Entry Point */
+
 /* ---- sets of RRs in wire form ---------------------------------------------------------------------------------------------------- */
 
 /* sorts RRs (zone_canon_rr_t: only wire and len are read) in canonical order: owner, TYPE, CLASS, RDATA; equal RRs end up adjacent */

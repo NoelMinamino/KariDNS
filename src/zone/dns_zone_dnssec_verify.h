@@ -35,6 +35,7 @@ typedef struct {
     size_t chain_records;
     bool nsec3, optout, zonemd;      /* what the zone uses */
     size_t errors;                   /* the number of problems found (the report callback gets at most 100 of them) */
+    size_t warnings;                 /* what is allowed but not advised (reported with the prefix "warning: ", not counted in errors) */
 } zv_stats_t;
 
 typedef void (*zv_report_t)(void *ud, const char *msg);

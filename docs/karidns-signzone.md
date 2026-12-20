@@ -10,7 +10,7 @@
 karidns-signzone keygen [-a ALG] [-b BITS] [--ksk | --zsk] [--avoid ALG+TAG,...|@FILE] [--dir DIR] [--json] <zone>
 karidns-signzone key import [--json] <K*.private> [<K*.key>]
 karidns-signzone key export --flags 256|257 [--dir DIR] [--json] <zone> <key-text-file|->
-karidns-signzone dsfromkey [-2] [-4] <zone> [<file>|-]
+karidns-signzone dsfromkey [-2] [-4] [-A] <zone> [<file>|-]
 karidns-signzone sign [options] <zone> <in> <out>
 karidns-signzone verify [--now T] [--json] <zone> <file>
 karidns-signzone --version | -h | --help
@@ -41,9 +41,11 @@ An RRSIG of the input is **kept** when all of these hold: its key is in the zone
 `verify` (and the last step of `sign`) parses a signed zone file and checks:
 
 - every RRSIG: signer is the apex, Labels is the owner's (the root label and a leading `*` are not counted, RFC 4034 section 3.1.3), Original TTL is the RRset's, inception has come and expiration has not (serial number arithmetic, RFC 4034 section 3.1.5), the key (algorithm and key tag) is in the apex DNSKEY RRset, and the signature verifies over the canonical RRset (RFC 4034 section 3.1.8.1)
-- every authoritative RRset, every DS of a delegation and every NSEC / NSEC3 RRset has a valid RRSIG of every algorithm in the DNSKEY RRset; the DNSKEY RRset has one from a key with the SEP flag of each algorithm
+- every authoritative RRset, every DS of a delegation and every NSEC / NSEC3 RRset has a valid RRSIG of every algorithm in the DNSKEY RRset; the DNSKEY RRset, and at the apex the CDS and CDNSKEY RRsets (RFC 7344 section 4.1), have one from a key with the SEP flag of each algorithm
+- a DNSKEY with the Zone Key bit clear never verifies an RRSIG (RFC 4034 section 2.1.1), and a revoked key (the REVOKE bit, RFC 5011 section 2.1) is accepted only for the signature over the DNSKEY RRset
 - no RRSIG over a delegation NS RRset, glue, an occluded name, an RRSIG, or nothing
-- the NSEC chain (complete, closed, next names, type bitmaps) or the NSEC3 chain (NSEC3PARAM, the hashes recomputed, closed ring, bitmaps, one opt-out flag), and a ZONEMD (serial and digest)
+- the NSEC chain (complete, closed, next names, type bitmaps) or the NSEC3 chain (NSEC3PARAM, the hashes recomputed, closed ring, bitmaps, one opt-out flag), and a ZONEMD (serial and digest; two ZONEMD records of one scheme and hash algorithm are an error, RFC 8976 section 4). In an opt-out chain the NSEC3 records of the insecure delegations (and of the empty non-terminals only they cause) may be there or not: RFC 5155 section 7.1 says they MAY be left out, so the chain has the records it has, and each must be right
+- a **warning** (reported as `warning: ...`, not counted as an error) for more than 50 NSEC3 iterations (RFC 9276 section 3.1 says 0; a resolver may treat such a zone as insecure)
 
 It is not a validating resolver: DNSSEC validation is outside the scope of KariDNS (`karicheck` does not verify signatures). It is the equivalent of the verify step of `dnssec-signzone` and of `dnssec-verify`.
 
@@ -54,7 +56,9 @@ A key is the text BIND writes (`Private-key-format: v1.2`, `v1.3` for algorithm 
 - from files: `--key K<zone>.+aaa+ttttt.private` (the flags, 256 or 257, come from the `K<zone>.+aaa+ttttt.key` file next to it; the key signs and is published) and `--published-key K<zone>.+aaa+ttttt.key` (a key that is only published: in the DNSKEY RRset, signs nothing)
 - from an **inherited descriptor**: `--keys-fd N` (N is 3 or more). The descriptor holds records, each `FLAGS ACTIVE PUBLISHED LENGTH` and a line feed, then LENGTH octets of key text and a line feed. `ACTIVE` and `PUBLISHED` are 0 or 1 (an active key is published). No key file is written anywhere.
 
-With `--mode csk` (the default) every active key signs everything (BIND `-z`). With `--mode split` the keys with the SEP flag (257) sign the DNSKEY RRset only and the others sign the rest (BIND `-x`). There must be an active key with the SEP flag (a validator trusts the DNSKEY RRset through it), and every algorithm of the DNSKEY RRset needs an active key that can sign each kind of RRset; otherwise `sign` stops with a message (BIND stops too).
+The flags of a key must be 256 (zone-signing) or 257 (key-signing / CSK): the Zone Key bit (bit 7) must be set (RFC 4034 section 2.1.1: a key without it MUST NOT verify an RRSIG), and no other bit than the SEP bit (bit 15) is free. A key that is **only published** may also have the REVOKE bit (bit 8: 384 or 385, RFC 5011 section 2.1), which a key that signs may not; its algorithm needs no signatures. Any other flags are refused with a message.
+
+With `--mode csk` (the default) every active key signs everything (BIND `-z`). With `--mode split` the keys with the SEP flag (257) sign the DNSKEY RRset **and the apex CDS and CDNSKEY RRsets** (RFC 7344 section 4.1: "signed with a key that signs the DNSKEY RRset"; BIND `-x` does the same, measured) and the others sign the rest (BIND `-x`). There must be an active key with the SEP flag (a validator trusts the DNSKEY RRset through it), and every algorithm of the DNSKEY RRset needs an active key that can sign each kind of RRset; otherwise `sign` stops with a message (BIND stops too).
 
 Every buffer that held key text is wiped (`OPENSSL_cleanse()`), a message never contains key material, and the process takes no core file.
 
@@ -75,7 +79,7 @@ Algorithm 18 needs OpenSSL 3.5 at run time. With an older library `keygen -a 18`
 
 ### Sandbox
 
-On FreeBSD the program enters **capability mode** (`cap_enter()`) once the keys, the input and the output file are open and OpenSSL is warm (the providers loaded, the random generator seeded, one signature and one verification made per algorithm): the parsing of the zone text, the signing, the check and the writing then run in the sandbox, with the descriptors limited by `cap_rights_limit()`. A fault in the parser cannot open a file or a socket while the keys are in memory. The JSON result of `sign` and `verify` says `"sandbox":"capsicum"` there and `"none"` elsewhere (Linux and macOS have no sandbox here; the program builds there for the unit tests and for use on a trusted host). `selftest-sandbox` enters the sandbox and tries to open a file (it must fail).
+On FreeBSD the program enters **capability mode** (`cap_enter()`) once the keys are read (a `--keys-fd` descriptor is closed, and so is standard input), the input is read, the temporary output file and the directory of the output are open and OpenSSL is warm (the providers loaded, the random generator seeded, one signature and one verification made per algorithm): the parsing of the zone text, the signing, the check and the writing then run in the sandbox, with the descriptors limited by `cap_rights_limit()` (the output file: read, write, flush; its directory: rename and unlink of the names in it). A fault in the parser cannot open a file or a socket while the keys are in memory. The JSON result of `sign` and `verify` says `"sandbox":"capsicum"` there and `"none"` elsewhere (Linux and macOS have no sandbox here; the program builds there for the unit tests and for use on a trusted host). `selftest-sandbox` enters the sandbox and tries to open a file (it must fail).
 
 ## COMMANDS
 
@@ -89,7 +93,7 @@ On FreeBSD the program enters **capability mode** (`cap_enter()`) once the keys,
 
 ### dsfromkey
 
-`dsfromkey` reads the DNSKEY records of a file (or standard input) and writes their DS records: digest type 2 (SHA-256, the default) and, with `-4`, type 4 (SHA-384). Type 1 (SHA-1) is refused (RFC 9904: MUST NOT for a new DS). For the DNSKEY of `draft-westerbaan-dnssec-mldsa-04` section 6 it gives key tag 59829 and the digest `812cb1a2...4bfa` of the draft.
+`dsfromkey` reads the DNSKEY records of a file (or standard input) and writes the DS records of those whose owner is `<zone>`: digest type 2 (SHA-256, the default) and, with `-4`, type 4 (SHA-384). As BIND 9.20 `dnssec-dsfromkey -f` (measured) it makes a DS only for a key with the SEP flag, unless `-A` (every key of the zone, a zone-signing key too), and never for a key with the REVOKE bit or without the Zone Key bit; the DNSKEY records of other owners are skipped, and a file with none of the zone's is an error. Type 1 (SHA-1) is refused (RFC 9904: MUST NOT for a new DS). For the DNSKEY of `draft-westerbaan-dnssec-mldsa-04` section 6 it gives key tag 59829 and the digest `812cb1a2...4bfa` of the draft.
 
 ### sign
 
@@ -97,7 +101,7 @@ On FreeBSD the program enters **capability mode** (`cap_enter()`) once the keys,
 karidns-signzone sign [options] <zone> <in> <out>
 ```
 
-`<in>` is the zone text (`-` is standard input), `<out>` a file that is created (mode 0600) and read back for the check.
+`<in>` is the zone text (`-` is standard input). `<out>` is a file; it may be the same file as `<in>`. The zone is written to a **new file beside it** (a temporary name in the directory of `<out>`, made with `O_EXCL | O_NOFOLLOW`, mode 0600 or the mode of the file it replaces), read back for the check, flushed, and only then **renamed over `<out>`** (`rename(2)` is atomic: a reader sees the old zone or the new one, and a run that stops for any reason leaves the old file as it was). A symbolic link as `<out>` is replaced, not followed. When the written zone does **not verify**, it is kept as `<out>.failed` for inspection (an older `.failed` is replaced) and `<out>` is not changed. `<out>` must be a regular file or not exist (a directory, a device or a pipe is refused). On FreeBSD the sandbox keeps one descriptor of the directory with the rights to rename and unlink there, and nothing else.
 
 ## OPTIONS
 
@@ -114,7 +118,7 @@ karidns-signzone sign [options] <zone> <in> <out>
 : Which keys sign what (above). Default `csk`.
 
 --validity SECONDS
-: The signatures expire SECONDS after now. Default: 30 days after the inception (BIND: 30 days from the start time).
+: (Every number option is a whole decimal number: no sign, no space, no trailing text, no overflow; anything else is a usage error. `--validity` is at most 2147483647, the limit of serial arithmetic.) The signatures expire SECONDS after now. Default: 30 days after the inception (BIND: 30 days from the start time).
 
 --inception TIME, --expiration TIME
 : Absolute times, `YYYYMMDDHHmmSS` or seconds since 1970. Defaults: inception is now minus one hour (BIND `-s`); `--expiration` replaces `--validity`.
@@ -178,6 +182,8 @@ Where the RFCs leave room, `karidns-signzone` does what BIND 9.20 does, so that 
 | SOA serial `unixtime`, `date` | the new value when later in serial arithmetic, else plus one | the same |
 | NSEC3 iterations | at most 50 ("NSEC3 iterations too big") | at most 50 |
 | `-x`, `-z` | `-x`: KSKs sign the DNSKEY RRset only, ZSKs the rest. `-z`: all keys sign everything | `--mode split`, `--mode csk` |
+| `-x` and the apex CDS / CDNSKEY | signed by the KSKs only, like the DNSKEY RRset (no ZSK signature: measured with both keys and a CDS and a CDNSKEY in the zone; without `-x` or `-z` both keys sign them) | the same |
+| `dnssec-dsfromkey -f` | the DNSKEY records of the zone name; no DS for a key without the SEP flag unless `-A`; none for a revoked key (rc 0, nothing printed); another name: "no DNSKEY RR for NAME" | `dsfromkey`, the same (an error exit when nothing is made) |
 | only a key-signing key | `-z`: signs everything with it. `-x` (and no option): "SOA is not signed (keys offline or inactive?)", stops | `--mode csk` signs everything with it; `--mode split` stops with the reason |
 | ZONEMD | **none**: `dnssec-signzone` 9.20 makes no ZONEMD | optional (`--zonemd`), RFC 8976 |
 | Algorithms | there is no algorithm 18 | 18 is available (OpenSSL 3.5); 5, 7, 12, 17, 19 and 23 are refused |
@@ -190,7 +196,7 @@ The names that are in the zone are the same as BIND's in every case of the oracl
 : Done. For `sign` the written zone verified (unless `--no-verify`); for `verify` the zone is correct.
 
 1
-: Failed: a key, file or zone cannot be read, the zone cannot be signed, `verify` found problems, or the zone `sign` wrote does not verify (the file is left for inspection and must not be used).
+: Failed: a key, file or zone cannot be read, the zone cannot be signed, `verify` found problems, or the zone `sign` wrote does not verify (it is kept as `<out>.failed`; `<out>` is not changed).
 
 2
 : A usage error.
