@@ -141,11 +141,46 @@ authoritative RRset and every DS; a revoked key-signing key must be self-signed;
 the key tag, algorithm, signer name, labels, original TTL and times of every
 RRSIG, and the signature over the canonical RRset (RFC 4034 section 3.1.8.1);
 the NSEC chain (complete, closed, next names, type bitmaps) or the NSEC3 chain
-(NSEC3PARAM, the hashes recomputed, closed ring, bitmaps, one opt-out flag); CDS
-and CDNSKEY signed by a key that signs the DNSKEY RRset (RFC 7344 section 4.1);
-and a ZONEMD (serial and digest). Warnings (more than 50 NSEC3 iterations: RFC
-9276 section 3.1 says 0) are not errors. It is not a validating resolver: DNSSEC
-validation is outside the scope of KariDNS.
+(NSEC3PARAM, the hashes recomputed, closed ring, bitmaps, one opt-out flag);
+and, when \fB\-\-zonemd\fR made one, the ZONEMD (serial and digest). \fBWhat it
+accepts and what it refuses is what BIND 9.20 does\fR (\fBdnssec\-verify\fR, and
+the check at the end of \fBdnssec\-signzone\fR), measured against 9.20.30 on 60
+zones that were changed in one place and signed again, so that the one thing
+wrong is the one thing tested
+(\fBtests/run_signzone_verify_bind_test.sh\fR). BIND is more lenient than the
+RFCs in some places; the checks it does not make are in \fB\-\-strict\fR, for
+\fBsign\fR and \fBverify\fR:
+.IP \(bu 2
+the RRs of an RRset have different TTLs (RFC 2181 section 5.2; BIND's loader
+gives all of them the TTL of the first)
+.IP \(bu 2
+an RRSIG over the NS RRset of a delegation, over glue, over a name below a
+delegation or a DNAME, over an RRSIG, or over a type the name does not have (RFC
+4035 section 2.2; BIND only warns about the NS of a delegation)
+.IP \(bu 2
+an RRSIG whose Labels is less than the labels of its owner (RFC 4034 section
+3.1.3: BIND takes it for the expansion of a wildcard and checks it against the
+wildcard)
+.IP \(bu 2
+a key without the Zone Key bit, or a revoked key, that signs an RRset (RFC 4034
+section 2.1.1, RFC 5011 section 2.1: a revoked key signs the DNSKEY RRset only);
+CDS and CDNSKEY signed by no key-signing key (RFC 7344 section 4.1)
+.IP \(bu 2
+DNSKEY RRs that cannot be read: another protocol than 3, an unknown algorithm, a
+key of a wrong length (BIND counts such a key and goes on)
+.IP \(bu 2
+NSEC3: an owner that is no hash label, flags other than those of the NSEC3 of
+the apex (RFC 5155 section 3.1.2; BIND takes the opt-out state from the apex
+NSEC3 only), two NSEC3 RRs at a name
+.IP \(bu 2
+a ZONEMD at the apex (RFC 8976 sections 3.3, 4): the serial, the size of the
+digest, the digest of the zone, one RR for each scheme and hash algorithm (BIND
+does not look at a ZONEMD; \fBsign \-\-zonemd\fR checks the one it made, without
+\fB\-\-strict\fR)
+.PP
+A zone that \fBkaridns\-signzone\fR signs passes \fB\-\-strict\fR. It is not a
+validating resolver: DNSSEC validation is outside the scope of KariDNS. Warnings
+(more than 50 NSEC3 iterations: RFC 9276 section 3.1 says 0) are not errors.
 .SS Keys
 A key is the file pair BIND writes: \fBK<zone>+aaa+ttttt.private\fR
 (\fBPrivate\-key\-format: v1.3\fR, with the timing lines, or v1.2 without them
@@ -336,8 +371,13 @@ refused), the SOA serial.
 write only the DNSSEC records (RRSIG, NSEC, NSEC3, NSEC3PARAM, and DNSKEY with
 \fB\-S\fR) to the output, for \fB$INCLUDE\fR into the zone; the whole zone is
 checked in memory. Not with \fB\-N\fR other than \fBkeep\fR, not with
-\fB\-M\fR. BIND's order of these records with \fB\-n\fR above 1 is not
-reproduced.
+\fB\-M\fR. The order of the records is that of the zone. BIND's order is not one
+an operator can rely on: with \fB\-n\fR above 1 (the default is the number of
+CPUs) it is the order in which the threads finish and differs from run to run
+(measured: five runs, five orders, the same records), and with \fB\-n 1\fR it is
+the order of the headers in its in-memory database, which depends on the types
+of a name and on the size of the zone. The set of records is BIND's
+(\fBtests/run_signzone_bind_oracle_test.sh\fR).
 .TP 8
 \-u, \-3 SALT, \-H ITERATIONS, \-A
 the chain: an NSEC or NSEC3 chain of the input is kept; another one needs
@@ -359,11 +399,14 @@ TTL of the zone is more than MAXTTL.
 .TP 8
 \-t, \-q, \-n NCPUS, \-c IN, \-v, \-V
 statistics; only the name of the output file; the number of threads (default the
-number of CPUs); the class; \fB\-v\fR is accepted and prints no debug output;
+number of CPUs); the class; \fB\-v LEVEL\fR is accepted (BIND prints diagnostics
+on standard error with it, nothing of the zone or of standard output changes);
 the version.
 .PP
-Refused with a message: \fB\-E\fR (HSM), \fB\-F\fR (FIPS mode), \fB\-J\fR
-(journals), \fB\-U\fR, \fB\-l\fR, \fB\-O raw\fR, \fB\-I raw\fR, \fB\-c\fR other
+Accepted and without effect: \fB\-v LEVEL\fR, \fB\-L\fR (BIND uses it for the
+raw format only), \fB\-U\fR (an undocumented switch of BIND's own
+tests). Refused with a message: \fB\-E\fR (HSM), \fB\-F\fR (FIPS mode),
+\fB\-J\fR (journals), \fB\-l\fR, \fB\-O raw\fR, \fB\-I raw\fR, \fB\-c\fR other
 than \fBIN\fR.
 .PP
 Karidns extensions: \fB\-\-keys\-fd N\fR (keys from a descriptor),
@@ -372,9 +415,13 @@ Karidns extensions: \fB\-\-keys\-fd N\fR (keys from a descriptor),
 (\fBnew\fR, \fBkept\fR, \fBdropped\fR), \fBchain_records\fR, \fBduplicates\fR,
 \fBttl_mismatches\fR, \fBverified\fR, \fBsandbox\fR), \fB\-\-now T\fR (the
 clock), \fB\-\-deterministic\fR (ML-DSA-44 known-answer tests), \fB\-\-zonemd
-sha384|sha512\fR (add a ZONEMD, RFC 8976, scheme SIMPLE; a ZONEMD of the input
-is removed with a warning when this is not given: it would be stale),
-\fB\-\-no\-reuse\fR (sign everything again).
+sha384|sha512\fR (add a ZONEMD, RFC 8976, scheme SIMPLE, and check it; BIND has
+none. Without it a ZONEMD of the input is an RRset like another one: it is kept,
+signed as it is and in the bitmap of the apex NSEC, as BIND does; with it the
+ZONEMD of the input is removed with a warning and a new one is made),
+\fB\-\-strict\fR (the verification at the end also makes the checks of the RFCs
+that BIND does not make, see "The verifier"), \fB\-\-no\-reuse\fR (sign
+everything again).
 .PP
 The output is written to a \fBnew file beside\fR \fB\-f\fR (a temporary name
 made with \fBO_EXCL | O_NOFOLLOW\fR), read back for the check, flushed, and only
@@ -385,15 +432,15 @@ removes the temporary file).
 .SS verify
 .RS 2
 .nf
-karidns\-signzone verify [\-o ORIGIN] [\-x] [\-z] [\-q] [\-c IN] [\-I text] <zonefile>
+karidns\-signzone verify [\-o ORIGIN] [\-x] [\-z] [\-q] [\-c IN] [\-I text] [\-\-now T] [\-\-json] [\-\-strict] <zonefile>
 .fi
 .RE
 .PP
 As \fBdnssec\-verify\fR (default, \fB\-x\fR and \fB\-z\fR ask what \fBsign\fR
-asks), with \fB\-\-now T\fR (the time the signatures are checked at) and
-\fB\-\-json\fR (\fBverified\fR, \fBerrors\fR, \fBrrsets\fR, \fBsignatures\fR,
-\fBsignatures_ok\fR, \fBchain_records\fR, \fBnsec3\fR, \fBopt_out\fR,
-\fBzonemd\fR, \fBsandbox\fR).
+asks), with \fB\-\-strict\fR (see "The verifier"), \fB\-\-now T\fR (the time the
+signatures are checked at) and \fB\-\-json\fR (\fBverified\fR, \fBerrors\fR,
+\fBrrsets\fR, \fBsignatures\fR, \fBsignatures_ok\fR, \fBchain_records\fR,
+\fBnsec3\fR, \fBopt_out\fR, \fBzonemd\fR, \fBsandbox\fR).
 .SH BIND 9.20 PARITY
 Where the RFCs leave room, \fBkaridns\-signzone\fR does what BIND 9.20
 does. These were \fBmeasured\fR with 9.20.30 on the same zone, keys and times;
@@ -405,56 +452,69 @@ what in every mode; what is kept, dropped or made again; the chain rules; the
 lines on standard output; \fBdsset\-\fR files; smart signing (the lines of the
 key merge, the DNSKEY RRset, CDS and CDNSKEY); the key files \fBkeygen\fR
 writes; the exit status of every refusal.
-.PP
-.TS
-lbw(35) lbw(36)
-lw(35) lw(36).
-\&Question	\&BIND 9.20.30 and karidns-signzone
-_
-T{
+.TP 8
 RRs of one RRset with different TTLs
-T}	T{
 the RRset gets the TTL of its \fBfirst\fR RR in the file (a warning)
-T}
-\&TTL of the DNSKEY RRset	T{
+.TP 8
+TTL of the DNSKEY RRset
 the TTL of the DNSKEY records of the input; a zone without one: \fB\-T\fR, else
 the first TTL a key brings (smart signing) or the SOA TTL
-T}
-\&TTL of NSEC, NSEC3 and NSEC3PARAM	T{
+.TP 8
+TTL of NSEC, NSEC3 and NSEC3PARAM
 the smaller of the SOA TTL and the SOA MINIMUM (RFC 9077); NSEC3PARAM 0; the
 RRSIGs: the TTL of the RRset, but not more than the validity
-T}
-\&SOA serial \fB\-N increment\fR	T{
+.TP 8
+SOA serial \fB\-N increment\fR
 plus one; 4294967295 plus one is 1; \fBunixtime\fR, \fBdate\fR: the new value
 when later in serial arithmetic, else plus one
-T}
-\&NSEC3 iterations	\&at most 50
-\&A key-signing key only	T{
+.TP 8
+NSEC3 iterations
+at most 50
+.TP 8
+A key-signing key only
 \fBNo non\-KSK DNSKEY found; supply a ZSK or use '\-z'.\fR (exit status 1); the
 check then says \fBNo self\-signed KSK DNSKEY found\fR for a zone with a
 zone-signing key only
-T}
-T{
+.TP 8
 Signatures of a key that is not in the zone
-T}	T{
 kept while valid (also when forged: they are not checked), \fB\-R\fR drops them
-T}
-\&An NSEC or NSEC3 chain of the input	T{
+.TP 8
+An NSEC or NSEC3 chain of the input
 kept; another kind or other parameters are refused without \fB\-u\fR
-T}
-\&Exit status	T{
+.TP 8
+Exit status
 0, or 1 for every failure and every usage error
-T}
-\&\fB$INCLUDE\fR	T{
+.TP 8
+\fB$INCLUDE\fR
 any path, absolute or with \fB..\fR, relative to the working directory
-T}
-\&ZONEMD	T{
-\fBnone\fR in BIND; optional here (\fB\-\-zonemd\fR)
-T}
-\&Algorithms	T{
+.TP 8
+ZONEMD of the input
+kept and signed as it is (BIND); \fB\-\-zonemd\fR drops it and makes a new one
+(BIND makes none)
+.TP 8
+What \fBverify\fR accepts
+what \fBdnssec\-verify\fR accepts; \fB\-\-strict\fR adds the checks of the RFCs
+that BIND does not make
+.TP 8
+The chain of the input
+the NSEC3PARAM is the first of the RRset (canonical order of the RDATA) with
+SHA-1 and flags 0; the opt-out state, and the whole flags octet, is that of the
+first NSEC3 at the hash of the apex, whatever its other fields; none there: no
+opt-out and no check against \fB\-A\fR
+(\fBtests/run_signzone_chain_bind_test.sh\fR)
+.TP 8
+The RRSIGs of an RRset
+in the order of their RDATA, so not in the order of the keys (BIND keeps an
+RRset sorted)
+.TP 8
+Revoked keys
+the key file given decides the key tag of the RRSIG, also when the zone has the
+other form of the key (nine states of key files and zones:
+\fBtests/run_signzone_keys_bind_test.sh\fR); a zone whose revoked KSK is not
+signed by itself does not verify, as in BIND
+.TP 8
+Algorithms
 BIND has no algorithm 18; 5, 7, 12, 17, 19 and 23 are refused here
-T}
-.TE
 .SH INTENDED DIFFERENCES FROM BIND
 .IP \(bu 2
 SHA-1 is not used where BIND allows it: \fBdsfromkey \-1\fR, \fB\-a SHA\-1\fR,
@@ -472,23 +532,19 @@ What has no meaning here is refused with a message: raw zone files, journals
 The header says \fB; karidns\-signzone version X\fR where BIND says \fB;
 dnssec\-signzone version 9.20.30\fR.
 .IP \(bu 2
-\fB\-S\fR reads the key files in the order of their names (BIND: the order of
-the directory). \fB\-D\fR with more than one thread writes in the order of the
-zone (BIND: the order the threads finish).
+\fB\-S\fR reads the key files in the order of their names, BIND in the order of
+the directory. Nothing of the output depends on it (the DNSKEY RRset, the RRSIGs
+of an RRset and the \fBdsset\-\fR file are in the order of their RDATA, in BIND
+and here; measured with eight keys of two algorithms in two directory orders).
 .IP \(bu 2
-A ZONEMD record of the input is removed (with a warning): it would be stale
-after the signing.
+\fB\-D\fR writes the records in the order of the zone (BIND: see \fB\-D\fR; it
+is not an order that can be copied).
 .IP \(bu 2
-A revoked DNSKEY of the zone whose key file is the one of the key before it was
-revoked: the signature of the DNSKEY RRset has the key tag of the revoked key
-(BIND's carries the tag of the unrevoked key).
+\fB\-\-zonemd\fR (BIND has no ZONEMD) removes the ZONEMD of the input and makes
+a new one; \fB\-\-strict\fR is the verifier with the checks that BIND does not
+make.
 .IP \(bu 2
-The verifier also refuses a zone in which a revoked key signs something other
-than the DNSKEY RRset, a DNSKEY without the Zone Key bit signs, or an RRSIG
-covers an RRset that is not there (RFC 4034 section 2.1.1, RFC 5011 section
-2.1); BIND accepts some of these.
-.IP \(bu 2
-\fB\-v\fR is accepted and prints nothing; \fB\-L\fR is accepted and ignored.
+\fB\-v LEVEL\fR prints no diagnostics; \fB\-U\fR does nothing.
 .IP \(bu 2
 A zone with an \fB$INCLUDE\fR line is parsed twice (once before the sandbox).
 .SH EXIT STATUS

@@ -53,7 +53,17 @@ Key states of `dnssec-policy` (`.state` files) are not read.
 
 ### The verifier
 
-`verify` (and the last step of `sign`) parses a signed zone file and checks, as `dnssec-verify` does: for every algorithm of the DNSKEY RRset a self-signed key-signing key and the signatures of the zone-signing keys on every authoritative RRset and every DS; a revoked key-signing key must be self-signed; the key tag, algorithm, signer name, labels, original TTL and times of every RRSIG, and the signature over the canonical RRset (RFC 4034 section 3.1.8.1); the NSEC chain (complete, closed, next names, type bitmaps) or the NSEC3 chain (NSEC3PARAM, the hashes recomputed, closed ring, bitmaps, one opt-out flag); CDS and CDNSKEY signed by a key that signs the DNSKEY RRset (RFC 7344 section 4.1); and a ZONEMD (serial and digest). Warnings (more than 50 NSEC3 iterations: RFC 9276 section 3.1 says 0) are not errors. It is not a validating resolver: DNSSEC validation is outside the scope of KariDNS.
+`verify` (and the last step of `sign`) parses a signed zone file and checks, as `dnssec-verify` does: for every algorithm of the DNSKEY RRset a self-signed key-signing key and the signatures of the zone-signing keys on every authoritative RRset and every DS; a revoked key-signing key must be self-signed; the key tag, algorithm, signer name, labels, original TTL and times of every RRSIG, and the signature over the canonical RRset (RFC 4034 section 3.1.8.1); the NSEC chain (complete, closed, next names, type bitmaps) or the NSEC3 chain (NSEC3PARAM, the hashes recomputed, closed ring, bitmaps, one opt-out flag); and, when `--zonemd` made one, the ZONEMD (serial and digest). **What it accepts and what it refuses is what BIND 9.20 does** (`dnssec-verify`, and the check at the end of `dnssec-signzone`), measured against 9.20.30 on 60 zones that were changed in one place and signed again, so that the one thing wrong is the one thing tested (`tests/run_signzone_verify_bind_test.sh`). BIND is more lenient than the RFCs in some places; the checks it does not make are in `--strict`, for `sign` and `verify`:
+
+- the RRs of an RRset have different TTLs (RFC 2181 section 5.2; BIND's loader gives all of them the TTL of the first)
+- an RRSIG over the NS RRset of a delegation, over glue, over a name below a delegation or a DNAME, over an RRSIG, or over a type the name does not have (RFC 4035 section 2.2; BIND only warns about the NS of a delegation)
+- an RRSIG whose Labels is less than the labels of its owner (RFC 4034 section 3.1.3: BIND takes it for the expansion of a wildcard and checks it against the wildcard)
+- a key without the Zone Key bit, or a revoked key, that signs an RRset (RFC 4034 section 2.1.1, RFC 5011 section 2.1: a revoked key signs the DNSKEY RRset only); CDS and CDNSKEY signed by no key-signing key (RFC 7344 section 4.1)
+- DNSKEY RRs that cannot be read: another protocol than 3, an unknown algorithm, a key of a wrong length (BIND counts such a key and goes on)
+- NSEC3: an owner that is no hash label, flags other than those of the NSEC3 of the apex (RFC 5155 section 3.1.2; BIND takes the opt-out state from the apex NSEC3 only), two NSEC3 RRs at a name
+- a ZONEMD at the apex (RFC 8976 sections 3.3, 4): the serial, the size of the digest, the digest of the zone, one RR for each scheme and hash algorithm (BIND does not look at a ZONEMD; `sign --zonemd` checks the one it made, without `--strict`)
+
+A zone that `karidns-signzone` signs passes `--strict`. It is not a validating resolver: DNSSEC validation is outside the scope of KariDNS. Warnings (more than 50 NSEC3 iterations: RFC 9276 section 3.1 says 0) are not errors.
 
 ### Keys
 
@@ -145,7 +155,7 @@ The options are those of `dnssec-signzone` 9.20 (see its manual; `sign --help` l
 : the origin (the name of the zone file), the output (`<zonefile>.signed`; `-` is standard output, in `full` style), the formats (`raw` is refused), the SOA serial.
 
 -D
-: write only the DNSSEC records (RRSIG, NSEC, NSEC3, NSEC3PARAM, and DNSKEY with `-S`) to the output, for `$INCLUDE` into the zone; the whole zone is checked in memory. Not with `-N` other than `keep`, not with `-M`. BIND's order of these records with `-n` above 1 is not reproduced.
+: write only the DNSSEC records (RRSIG, NSEC, NSEC3, NSEC3PARAM, and DNSKEY with `-S`) to the output, for `$INCLUDE` into the zone; the whole zone is checked in memory. Not with `-N` other than `keep`, not with `-M`. The order of the records is that of the zone. BIND's order is not one an operator can rely on: with `-n` above 1 (the default is the number of CPUs) it is the order in which the threads finish and differs from run to run (measured: five runs, five orders, the same records), and with `-n 1` it is the order of the headers in its in-memory database, which depends on the types of a name and on the size of the zone. The set of records is BIND's (`tests/run_signzone_bind_oracle_test.sh`).
 
 -u, -3 SALT, -H ITERATIONS, -A
 : the chain: an NSEC or NSEC3 chain of the input is kept; another one needs `-u` (`Zone contains NSEC records.  Use -u to update to NSEC3.`); `-3 -` is NSEC3 without a salt; `-H` at most 50; `-A` sets the opt-out flag (`-A -A` clears it).
@@ -160,21 +170,21 @@ The options are those of `dnssec-signzone` 9.20 (see its manual; `sign --help` l
 : the TTL of the DNSKEY RRs a zone without a DNSKEY RRset gets (smart signing); no TTL of the zone is more than MAXTTL.
 
 -t, -q, -n NCPUS, -c IN, -v, -V
-: statistics; only the name of the output file; the number of threads (default the number of CPUs); the class; `-v` is accepted and prints no debug output; the version.
+: statistics; only the name of the output file; the number of threads (default the number of CPUs); the class; `-v LEVEL` is accepted (BIND prints diagnostics on standard error with it, nothing of the zone or of standard output changes); the version.
 
-Refused with a message: `-E` (HSM), `-F` (FIPS mode), `-J` (journals), `-U`, `-l`, `-O raw`, `-I raw`, `-c` other than `IN`.
+Accepted and without effect: `-v LEVEL`, `-L` (BIND uses it for the raw format only), `-U` (an undocumented switch of BIND's own tests). Refused with a message: `-E` (HSM), `-F` (FIPS mode), `-J` (journals), `-l`, `-O raw`, `-I raw`, `-c` other than `IN`.
 
-Karidns extensions: `--keys-fd N` (keys from a descriptor), `--json` (one JSON object on standard output: `serial`, `serial_old`, `min_expire`, `rrsets_signed`, `signatures` (`new`, `kept`, `dropped`), `chain_records`, `duplicates`, `ttl_mismatches`, `verified`, `sandbox`), `--now T` (the clock), `--deterministic` (ML-DSA-44 known-answer tests), `--zonemd sha384|sha512` (add a ZONEMD, RFC 8976, scheme SIMPLE; a ZONEMD of the input is removed with a warning when this is not given: it would be stale), `--no-reuse` (sign everything again).
+Karidns extensions: `--keys-fd N` (keys from a descriptor), `--json` (one JSON object on standard output: `serial`, `serial_old`, `min_expire`, `rrsets_signed`, `signatures` (`new`, `kept`, `dropped`), `chain_records`, `duplicates`, `ttl_mismatches`, `verified`, `sandbox`), `--now T` (the clock), `--deterministic` (ML-DSA-44 known-answer tests), `--zonemd sha384|sha512` (add a ZONEMD, RFC 8976, scheme SIMPLE, and check it; BIND has none. Without it a ZONEMD of the input is an RRset like another one: it is kept, signed as it is and in the bitmap of the apex NSEC, as BIND does; with it the ZONEMD of the input is removed with a warning and a new one is made), `--strict` (the verification at the end also makes the checks of the RFCs that BIND does not make, see "The verifier"), `--no-reuse` (sign everything again).
 
 The output is written to a **new file beside** `-f` (a temporary name made with `O_EXCL | O_NOFOLLOW`), read back for the check, flushed, and only then **renamed** over the name (`rename(2)` is atomic: a reader sees the old zone or the new one). A symbolic link as the output is replaced, not followed. When the written zone does **not verify**, nothing is written (BIND removes the temporary file).
 
 ### verify
 
 ```text
-karidns-signzone verify [-o ORIGIN] [-x] [-z] [-q] [-c IN] [-I text] <zonefile>
+karidns-signzone verify [-o ORIGIN] [-x] [-z] [-q] [-c IN] [-I text] [--now T] [--json] [--strict] <zonefile>
 ```
 
-As `dnssec-verify` (default, `-x` and `-z` ask what `sign` asks), with `--now T` (the time the signatures are checked at) and `--json` (`verified`, `errors`, `rrsets`, `signatures`, `signatures_ok`, `chain_records`, `nsec3`, `opt_out`, `zonemd`, `sandbox`).
+As `dnssec-verify` (default, `-x` and `-z` ask what `sign` asks), with `--strict` (see "The verifier"), `--now T` (the time the signatures are checked at) and `--json` (`verified`, `errors`, `rrsets`, `signatures`, `signatures_ok`, `chain_records`, `nsec3`, `opt_out`, `zonemd`, `sandbox`).
 
 ## BIND 9.20 PARITY
 
@@ -192,7 +202,11 @@ Where the RFCs leave room, `karidns-signzone` does what BIND 9.20 does. These we
 | An NSEC or NSEC3 chain of the input | kept; another kind or other parameters are refused without `-u` |
 | Exit status | 0, or 1 for every failure and every usage error |
 | `$INCLUDE` | any path, absolute or with `..`, relative to the working directory |
-| ZONEMD | **none** in BIND; optional here (`--zonemd`) |
+| ZONEMD of the input | kept and signed as it is (BIND); `--zonemd` drops it and makes a new one (BIND makes none) |
+| What `verify` accepts | what `dnssec-verify` accepts; `--strict` adds the checks of the RFCs that BIND does not make |
+| The chain of the input | the NSEC3PARAM is the first of the RRset (canonical order of the RDATA) with SHA-1 and flags 0; the opt-out state, and the whole flags octet, is that of the first NSEC3 at the hash of the apex, whatever its other fields; none there: no opt-out and no check against `-A` (`tests/run_signzone_chain_bind_test.sh`) |
+| The RRSIGs of an RRset | in the order of their RDATA, so not in the order of the keys (BIND keeps an RRset sorted) |
+| Revoked keys | the key file given decides the key tag of the RRSIG, also when the zone has the other form of the key (nine states of key files and zones: `tests/run_signzone_keys_bind_test.sh`); a zone whose revoked KSK is not signed by itself does not verify, as in BIND |
 | Algorithms | BIND has no algorithm 18; 5, 7, 12, 17, 19 and 23 are refused here |
 
 ## INTENDED DIFFERENCES FROM BIND
@@ -200,11 +214,10 @@ Where the RFCs leave room, `karidns-signzone` does what BIND 9.20 does. These we
 - SHA-1 is not used where BIND allows it: `dsfromkey -1`, `-a SHA-1`, `sign -G cds:sha-1` are refused (RFC 8624 section 3.3, RFC 9904); a SHA-1 CDS of the input is taken out. `keygen` refuses the RSA/SHA-1 algorithms 5 and 7 and RSA keys below 2048 bits; `key import` takes 1024-bit keys with a warning.
 - What has no meaning here is refused with a message: raw zone files, journals (`-O raw`, `-I raw`, `-J`), HSMs and FIPS (`-E`, `-F`), `dnssec-policy` (`keygen -k`, `-l`), KEY records for SIG(0) (`keygen -T KEY`, `-n` other than `zone`, `-t`, `-s`). The `.state` files of `dnssec-policy` are not read.
 - The header says `; karidns-signzone version X` where BIND says `; dnssec-signzone version 9.20.30`.
-- `-S` reads the key files in the order of their names (BIND: the order of the directory). `-D` with more than one thread writes in the order of the zone (BIND: the order the threads finish).
-- A ZONEMD record of the input is removed (with a warning): it would be stale after the signing.
-- A revoked DNSKEY of the zone whose key file is the one of the key before it was revoked: the signature of the DNSKEY RRset has the key tag of the revoked key (BIND's carries the tag of the unrevoked key).
-- The verifier also refuses a zone in which a revoked key signs something other than the DNSKEY RRset, a DNSKEY without the Zone Key bit signs, or an RRSIG covers an RRset that is not there (RFC 4034 section 2.1.1, RFC 5011 section 2.1); BIND accepts some of these.
-- `-v` is accepted and prints nothing; `-L` is accepted and ignored.
+- `-S` reads the key files in the order of their names, BIND in the order of the directory. Nothing of the output depends on it (the DNSKEY RRset, the RRSIGs of an RRset and the `dsset-` file are in the order of their RDATA, in BIND and here; measured with eight keys of two algorithms in two directory orders).
+- `-D` writes the records in the order of the zone (BIND: see `-D`; it is not an order that can be copied).
+- `--zonemd` (BIND has no ZONEMD) removes the ZONEMD of the input and makes a new one; `--strict` is the verifier with the checks that BIND does not make.
+- `-v LEVEL` prints no diagnostics; `-U` does nothing.
 - A zone with an `$INCLUDE` line is parsed twice (once before the sandbox).
 
 ## EXIT STATUS

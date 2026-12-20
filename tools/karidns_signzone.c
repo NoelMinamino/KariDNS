@@ -2083,11 +2083,18 @@ static int cmd_sign(int argc, char **argv) {
         case '3':
             nsec3 = true;
             if (strcmp(optarg, "-") != 0 && optarg[0] != '\0') {
-                size_t hl = strlen(optarg);
-                if (hl % 2 || hl > 510) die("isc_hex_decodestring(salt): the salt is hex, at most 255 octets");
-                size_t r = hex_to_bytes(optarg, salt, sizeof(salt));
-                if (r == (size_t)-1) die("isc_hex_decodestring(salt): not hexadecimal");
-                salt_len = r;
+                /* isc_hex_decodestring(): white space is skipped, an odd number of digits or another character is "bad hex encoding", more than 255 octets "ran out of space" */
+                int hi = -1;
+                for (const char *q = optarg; *q; q++) {
+                    if (isspace((unsigned char)*q)) continue;
+                    int v = isdigit((unsigned char)*q) ? *q - '0' : (tolower((unsigned char)*q) >= 'a' && tolower((unsigned char)*q) <= 'f') ? tolower((unsigned char)*q) - 'a' + 10 : -1;
+                    if (v < 0) die("isc_hex_decodestring(salt): bad hex encoding");
+                    if (hi < 0) { hi = v; continue; }
+                    if (salt_len >= sizeof(salt)) die("isc_hex_decodestring(salt): ran out of space");
+                    salt[salt_len++] = (uint8_t)(hi << 4 | v);
+                    hi = -1;
+                }
+                if (hi >= 0) die("isc_hex_decodestring(salt): bad hex encoding");
             }
             break;
         case 'A': optout = !optout; have_optout = true; break;                  /* BIND: -A toggles, -A -A clears */
@@ -2144,7 +2151,7 @@ static int cmd_sign(int argc, char **argv) {
         case 'T': keyttl = strtottl(optarg); have_keyttl = true; break;
         case 't': opt_t = true; break;
         case 'u': opt_u = true; break;
-        case 'U': die("-U: unknown algorithms are not supported");
+        case 'U': break;                                             /* BIND: an undocumented switch of its tests (it lets a key of an unknown algorithm through); nothing here, every DNSKEY of the zone is kept as it is */
         case 'v': (void)strtol(optarg, &endp, 0); if (*endp != '\0') die("verbose level must be numeric"); break;
         case 'V': printf("%s %s\n", g_prog, KARIDNS_VERSION); return 0;
         case 'X': dnskey_endstr = optarg; break;

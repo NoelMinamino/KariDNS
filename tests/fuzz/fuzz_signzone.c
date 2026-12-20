@@ -138,7 +138,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (rc == 0 && !input_dnskey) {
         zone_arena_t va;
         if (!out.p || !load(out.p, out.len, &va)) abort();                 /* the zone the engine wrote must be read back */
-        zv_params_t vp = { .now = NOW, .ignore_kskflag = true };         /* the engine signed with -z: every key signs every RRset */
+        zv_params_t vp = { .now = NOW, .ignore_kskflag = true, .zonemd = p.zonemd != 0 };         /* the engine signed with -z: every key signs every RRset; the ZONEMD it made is checked */
         zv_stats_t vs;
         int vr = zv_verify_zone(&va, "example.com.", &vp, v_report, NULL, &vs, err, sizeof(err));
         zone_arena_destroy(&va);

@@ -222,6 +222,18 @@ void (*zd_nsec3_hash_override)(const uint8_t *wire, size_t wlen, uint8_t hash[20
 
 static int n3_cmp(const void *a, const void *b) { return memcmp(((const zd_n3_t *)a)->hash, ((const zd_n3_t *)b)->hash, 20); }
 
+bool zd_nsec3_hash_name(const uint8_t *wire, size_t wlen, const uint8_t *salt, size_t salt_len, uint16_t iterations, uint8_t hash[20]) {
+    if (zd_nsec3_hash_override) {
+        zd_nsec3_hash_override(wire, wlen, hash);
+        return true;
+    }
+    EVP_MD_CTX *md = EVP_MD_CTX_new();
+    if (!md) return false;
+    bool ok = dns_nsec3_hash(md, wire, wlen, salt, salt_len, iterations, hash) == 0;
+    EVP_MD_CTX_free(md);
+    return ok;
+}
+
 bool zd_nsec3_set(const zd_zone_t *z, bool optout, const uint8_t *salt, size_t salt_len, uint16_t iterations, zd_n3_t **out, size_t *n,
                   char *err, size_t errlen) {
     *out = NULL;

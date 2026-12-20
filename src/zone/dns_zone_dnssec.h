@@ -101,6 +101,9 @@ typedef struct {
 /* test hook: when set, the NSEC3 hash of every owner comes from it (tests/test_zone_sign.c forces a collision with it) */
 extern void (*zd_nsec3_hash_override)(const uint8_t *wire, size_t wlen, uint8_t hash[20]);
 
+/* the NSEC3 hash of one name (RFC 5155 section 5) */
+bool zd_nsec3_hash_name(const uint8_t *wire, size_t wlen, const uint8_t *salt, size_t salt_len, uint16_t iterations, uint8_t hash[20]);
+
 /* The NSEC3 owners of the zone in hash order, with their hashes.  optout: the insecure delegations (NS without DS) and the empty
  * non-terminals derived only from them are left out (RFC 5155 section 7.1).  false: out of memory or a hash collision between two
  * different names (RFC 5155 section 7.1: a new salt would be needed). */

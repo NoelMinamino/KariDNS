@@ -172,8 +172,9 @@ typedef struct zs_ctx {
     uint8_t in_n3p_salt_len;
     uint16_t in_n3p_iter;
     size_t in_n3p_any;         /* NSEC3PARAM RRs at the apex */
-    bool in_n3_flags_known;    /* an NSEC3 RR of the chain was found: its flags */
-    uint8_t in_n3_flags;
+    bool in_n3_flags_known;    /* the zone has an NSEC3 RR at the hash of the apex (BIND set_nsec3params()) */
+    uint8_t in_n3_flags;       /* its flags */
+    uint8_t n3_flags;          /* the flags the NSEC3 RRs get: BIND keeps all the bits the apex NSEC3 had unless -A says otherwise */
     dns_record_t *ds_recs;     /* the DS records -g put in */
     zone_canon_rr_t *dk_in;    /* the DNSKEY RRs of the input apex (canonical wire form; the RRset is kept, BIND; smart signing changes it) */
     size_t n_dk_in, dk_cap;
@@ -510,6 +511,21 @@ static const char *job_owner_text(zs_ctx_t *c, const zs_job_t *j) {
     return c->otext;
 }
 
+/* The RRSIG RRs of an RRset are written in the order of their RDATA (RFC 4034 section 6.3: the algorithm, the times, the key tag, ... as left-justified octets): BIND keeps the
+ * RDATAs of an RRset sorted, so what it writes does not depend on the order of the keys or of the key directory. */
+static int res_cmp(const void *a, const void *b) {
+    const zs_res_t *x = a, *y = b;
+    uint8_t hx[18 + 256], hy[18 + 256];
+    size_t lx = zd_rrsig_header(&x->h, hx), ly = zd_rrsig_header(&y->h, hy);
+    int r = memcmp(hx, hy, lx < ly ? lx : ly);
+    if (r) return r;
+    if (lx != ly) return lx < ly ? -1 : 1;
+    size_t m = x->h.sig_len < y->h.sig_len ? x->h.sig_len : y->h.sig_len;
+    r = memcmp(x->h.sig, y->h.sig, m);
+    if (r) return r;
+    return x->h.sig_len < y->h.sig_len ? -1 : x->h.sig_len > y->h.sig_len ? 1 : 0;
+}
+
 static bool emit_job(zs_ctx_t *c, zs_job_t *j, zd_str_t *s) {
     const char *owner = job_owner_text(c, j);
     if (j->fail) {
@@ -549,6 +565,7 @@ static bool emit_job(zs_ctx_t *c, zs_job_t *j, zd_str_t *s) {
     /* BIND 9.20 signset(): the TTL of the RRSIG RRs is the TTL of the RRset, but not more than the validity */
     const uint32_t validity = c->p->expiration - c->p->inception;
     const uint32_t sig_ttl = j->ttl < validity ? j->ttl : validity;
+    if (j->nres > 1) qsort(j->res, j->nres, sizeof(*j->res), res_cmp);
     for (uint16_t i = 0; i < j->nres; i++) {
         const zs_res_t *r = &j->res[i];
         zd_str_reset(s);
@@ -809,29 +826,56 @@ static bool resolve_chain(zs_ctx_t *c) {
         if (!zone_canon_rr(r, &rr)) continue;
         size_t rl;
         const uint8_t *rd = zd_rr_rdata(&rr, &rl);
-        if (!c->in_n3p && rl >= 5 && rd[0] == 1 && rd[1] == 0 && (size_t)rd[4] + 5 == rl) {          /* the first NSEC3PARAM with a supported hash and flags 0 */
-            c->in_n3p = true;
-            c->in_n3p_iter = (uint16_t)((unsigned)rd[2] << 8 | rd[3]);
-            c->in_n3p_salt_len = rd[4];
-            memcpy(c->in_n3p_salt, rd + 5, rd[4]);
+        /* BIND walks the NSEC3PARAM RRset in its own order, the canonical order of the RDATA (RFC 4034 section 6.3), and takes the first with a supported hash and flags 0 */
+        if (rl >= 5 && rd[0] == 1 && rd[1] == 0 && (size_t)rd[4] + 5 == rl) {
+            bool better = !c->in_n3p;
+            if (c->in_n3p) {
+                size_t bl = 5 + (size_t)c->in_n3p_salt_len, m = rl < bl ? rl : bl;
+                uint8_t cur[5 + 255];
+                cur[0] = 1;
+                cur[1] = 0;
+                wr16(cur + 2, c->in_n3p_iter);
+                cur[4] = c->in_n3p_salt_len;
+                memcpy(cur + 5, c->in_n3p_salt, c->in_n3p_salt_len);
+                int cmp = memcmp(rd, cur, m);
+                better = cmp < 0 || (cmp == 0 && rl < bl);
+            }
+            if (better) {
+                c->in_n3p = true;
+                c->in_n3p_iter = (uint16_t)((unsigned)rd[2] << 8 | rd[3]);
+                c->in_n3p_salt_len = rd[4];
+                memcpy(c->in_n3p_salt, rd + 5, rd[4]);
+            }
         }
         free(rr.wire);
     }
-    if (c->in_n3p)                                    /* the flags of the chain: the NSEC3 RRs that have the parameters */
-        for (size_t i = 0; i < a->count && !c->in_n3_flags_known; i++) {
-            const dns_record_t *r = &a->records[i];
-            if (r->type_code != 50) continue;
-            zone_canon_rr_t rr;
-            if (!zone_canon_rr(r, &rr)) continue;
-            size_t rl;
-            const uint8_t *rd = zd_rr_rdata(&rr, &rl);
-            if (rl >= 6 && rd[0] == 1 && (size_t)rd[4] + 6 <= rl && rd[4] == c->in_n3p_salt_len && memcmp(rd + 5, c->in_n3p_salt, rd[4]) == 0 &&
-                (uint16_t)((unsigned)rd[2] << 8 | rd[3]) == c->in_n3p_iter) {
-                c->in_n3_flags_known = true;
-                c->in_n3_flags = rd[1];
+    if (c->in_n3p) {                                  /* the flags of the chain: those of the first NSEC3 RR (canonical order) at the hash of the apex, whatever its other fields are (BIND set_nsec3params()); none there: nothing is known */
+        uint8_t ah[20];
+        char lab[33];
+        if (zd_nsec3_hash_name(c->apex, c->apex_len, c->in_n3p_salt, c->in_n3p_salt_len, c->in_n3p_iter, ah)) {
+            zd_n3_label(ah, lab);
+            bool found = false;
+            uint8_t fbest[5 + 255 + 1 + 20];
+            size_t fblen = 0;
+            for (size_t i = 0; i < a->count; i++) {
+                const dns_record_t *r = &a->records[i];
+                if (r->type_code != 50) continue;
+                zone_canon_rr_t rr;
+                if (!zone_canon_rr(r, &rr)) continue;
+                size_t rl, ol = zd_rr_owner_len(&rr);
+                const uint8_t *rd = zd_rr_rdata(&rr, &rl);
+                bool at_apex = ol == 33 + c->apex_len && rr.wire[0] == 32 && strncasecmp((const char *)rr.wire + 1, lab, 32) == 0 && memcmp(rr.wire + 33, c->apex, c->apex_len) == 0;
+                if (at_apex && rl >= 2 && (!found || (rl <= sizeof(fbest) && memcmp(rd, fbest, rl < fblen ? rl : fblen) < 0))) {
+                    found = true;
+                    c->in_n3_flags_known = true;
+                    c->in_n3_flags = rd[1];
+                    fblen = rl < sizeof(fbest) ? rl : sizeof(fbest);
+                    memcpy(fbest, rd, fblen);
+                }
+                free(rr.wire);
             }
-            free(rr.wire);
         }
+    }
     bool set_salt = p->nsec3;                         /* -3 sets the salt, '-' is "no salt" */
     if (p->update_chain && !p->optout_set && !p->iter_set && !set_salt) {
         p->nsec3 = false;                             /* -u alone: the zone goes back to NSEC */
@@ -860,12 +904,14 @@ static bool resolve_chain(zs_ctx_t *c) {
                 }
             } else if (!p->optout_set) {
                 p->optout = (c->in_n3_flags & 1) != 0;
+                c->n3_flags = c->in_n3_flags;
             }
         }
     }
     if (p->nsec3 && c->in_nsec && !p->update_chain) { emsg(c->err, c->errlen, "Zone contains NSEC records.  Use -u to update to NSEC3."); return false; }
     if (!p->nsec3 && c->in_n3p_any && !p->update_chain) { emsg(c->err, c->errlen, "Zone contains NSEC3 chains.  Use -u to update to NSEC."); return false; }
     if (!p->nsec3) { p->optout = false; p->salt_len = 0; p->iterations = 0; }
+    if (!p->nsec3 || p->optout_set || !c->in_n3_flags_known) c->n3_flags = p->optout ? 1 : 0;
     if (p->nsec3 && p->iterations > ZS_NSEC3_MAX_ITERATIONS) { emsg(c->err, c->errlen, "NSEC3 iterations too big.  Maximum iterations allowed %d.", ZS_NSEC3_MAX_ITERATIONS); return false; }
     return true;
 }
@@ -1695,7 +1741,7 @@ int zs_sign_zone(const zone_arena_t *arena, const char *domain, const zs_params_
             uint8_t rdn[5 + 255 + 1 + 20 + ZD_BITMAP_MAX];
             size_t w = 0;
             rdn[w++] = 1;
-            rdn[w++] = p->optout ? 1 : 0;
+            rdn[w++] = c->n3_flags;
             wr16(rdn + w, p->iterations);
             w += 2;
             rdn[w++] = p->salt_len;

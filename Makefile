@@ -2207,6 +2207,12 @@ fuzz_karidns_test: fuzz_karidns
 
 fuzz_all: fuzz_karidns fuzz_dag_all
 
+# Every tests/fuzz/fuzz_*.c is in the list of tests/fuzz/targets.sh and every listed harness is built by fuzz_karidns or fuzz_dag_all.  The check is a shell function of
+# targets.sh (tests/run_fuzz_smoke_test.sh and the nightly run call it first); this target runs it alone, the same with BSD make and GNU make.
+.PHONY: fuzz_targets_check
+fuzz_targets_check:
+	@sh -c '. tests/fuzz/targets.sh && fuzz_targets_check && echo "fuzz_targets_check: every harness is listed and built"'
+
 fuzz_test: fuzz_all
 	@sh tests/run_fuzz_smoke_test.sh all
 

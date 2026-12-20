@@ -252,6 +252,9 @@ expect "sign (-x, serial increment)" 0 s1 'different TTLs' 'Verifying the zone u
 run v1 "$SZ" verify -o example.com out.zone;       expect "verify" 0 v1 'Loading zone .example.com. from file .out.zone.' 'Zone fully signed' 'Algorithm: ECDSAP256SHA256: KSKs: 1 active, 0 stand-by, 0 revoked'
 run v2 "$SZ" verify --json -o example.com out.zone
 expect "verify --json" 0 v2 '"verified":true,"errors":0' '"nsec3":false' '"opt_out":false' '"zonemd":false' '"sandbox":"(capsicum|none)"'
+run v2s "$SZ" verify --strict -o example.com out.zone;  expect "verify --strict: the zone the signer wrote" 0 v2s 'Zone fully signed'
+run v2t "$SZ" verify --strict --json -o example.com out.zone; expect "verify --strict --json" 0 v2t '"verified":true,"errors":0'
+run v2u "$SZ" sign --strict -x -o example.com -f out_strict.zone in.zone kd/$ksk kd/$zsk; expect "sign --strict" 0 v2u 'Zone fully signed:'
 cp out.zone tampered.zone
 sed 's/ns1\.example\.com\. 3600 IN A 192\.0\.2\.1$/ns1.example.com. 3600 IN A 192.0.2.99/' out.zone > tampered.zone
 cmp -s out.zone tampered.zone && fail "the tamper did not change the zone"
@@ -283,7 +286,7 @@ run v8 "$SZ" verify --json -o example.com out6.zone; expect "verify --json: NSEC
 run s7 "$SZ" sign -H 51 -x -3 - -o example.com -f out7.zone in.zone kd/$ksk kd/$zsk; expect "sign: NSEC3 iterations above 50 are refused (BIND 9.20)" 1 s7 'Maximum iterations allowed 50'
 run s8 "$SZ" sign -z -H 3 -A -o example.com -f out8.zone in.zone kd/$ksk; expect "sign: -H and -A without -3 and without a chain in the zone are ignored (BIND)" 0 s8 'signed'
 grep -q ' IN NSEC3' out8.zone && fail "-H without -3: an NSEC3 chain" || pass "-H, -A without -3: the chain is NSEC"
-run s9 "$SZ" sign -3 XYZ -o example.com -f out9.zone in.zone kd/$ksk; expect "sign: a salt that is not hex" 1 s9 'the salt is hex'
+run s9 "$SZ" sign -3 XYZ -o example.com -f out9.zone in.zone kd/$ksk; expect "sign: a salt that is not hex" 1 s9 'bad hex encoding'
 run s10 "$SZ" sign -H 0 -x -3 - -o example.com -f out10.zone in.zone kd/$ksk kd/$zsk; expect "sign: NSEC3 with the RFC 9276 parameters" 0 s10 'Zone fully signed'
 grep -q ' IN NSEC3PARAM 1 0 0 -' out10.zone && pass "NSEC3PARAM 1 0 0 -" || fail "NSEC3PARAM"
 run s11 "$SZ" sign --zonemd sha384 -N increment -x -o example.com -f out11.zone in.zone kd/$ksk kd/$zsk; expect "sign --zonemd sha384" 0 s11 'Zone fully signed'

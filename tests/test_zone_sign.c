@@ -2292,6 +2292,103 @@ static void test_verify_bind_default(void) {
     reset_keys();
 }
 
+/* BIND keeps the RDATAs of an RRset sorted: the RRSIGs of an RRset do not depend on the order of the keys.  The chain of a signed zone is signed again as BIND does it: the flags octet
+ * of the first NSEC3 at the hash of the apex says what the chain is (set_nsec3params()), whatever the other fields of that NSEC3 are, and -A is checked against it. */
+static void test_rrsig_order_and_chain_flags(void) {
+    printf("[TEST] the RRSIGs of an RRset in RDATA order whatever the order of the keys; the flags of the apex NSEC3 are the flags of the chain...\n");
+    reset_keys();
+    size_t k0 = add_gen(15, 256, true, true);
+    (void)add_gen(15, 256, true, true);
+    (void)add_gen(15, 256, true, true);
+    CHECK(k0 == 0);
+    zs_params_t p;
+    base_params(&p, 0, 3);
+    sinkc_t s1 = { 0 }, s2 = { 0 };
+    zs_stats_t st;
+    char err[256] = "";
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &s1, &st, err, sizeof(err)) == 0);
+    zs_key_t rot[3] = { g_zk[2], g_zk[0], g_zk[1] };
+    p.keys = rot;
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &s2, &st, err, sizeof(err)) == 0);
+    CHECK(s1.out.p && s2.out.p && strcmp(s1.out.p, s2.out.p) == 0);
+    CHECK(count(s1.out.p, "IN RRSIG SOA 15 ") == 3);
+    {   /* ... and the tags are ascending, as the RDATA are (the times are the same) */
+        unsigned prev = 0, tags[3], nt = 0;
+        for (const char *q = s1.out.p; (q = strstr(q, "IN RRSIG SOA 15 ")) != NULL && nt < 3; q++) {
+            unsigned a, b, c, d, tag;
+            CHECK(sscanf(q, "IN RRSIG SOA 15 %u %u %u %u %u", &a, &b, &c, &d, &tag) == 5);
+            tags[nt++] = tag;
+        }
+        CHECK(nt == 3);
+        for (unsigned i = 0; i < nt; i++) { CHECK(tags[i] > prev); prev = tags[i]; }
+    }
+    free(s1.out.p);
+    free(s2.out.p);
+
+    /* the chain: a zone signed with an NSEC3 chain, signed again with the flags of its apex NSEC3 changed */
+    reset_keys();
+    size_t k = add_gen(15, 257, true, true);
+    base_params(&p, k, 1);
+    p.nsec3 = true;
+    memset(&s1, 0, sizeof(s1));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &s1, &st, err, sizeof(err)) == 0);
+    size_t n3 = count(s1.out.p, " IN NSEC3 1 0 0 - ");
+    CHECK(n3 > 3 && count(s1.out.p, " IN NSEC3 1 1 ") == 0);
+    char *apex3 = find_line(s1.out.p, " IN NSEC3 1 0 0 - ", " NSEC3PARAM");
+    CHECK(apex3);
+    zs_params_t q;
+    base_params(&q, k, 1);
+    q.nsec3 = false;                                      /* no -3: the chain of the zone is the chain */
+    for (int fl = 1; fl <= 2; fl++) {
+        char with[4096], lineout[2048];
+        snprintf(lineout, sizeof(lineout), "%s", apex3);
+        char *at = strstr(lineout, " IN NSEC3 1 0 0 - ");
+        CHECK(at);
+        at[strlen(" IN NSEC3 1 ")] = (char)('0' + fl);
+        snprintf(with, sizeof(with), "%s", lineout);
+        char *z = replace_once(s1.out.p, apex3, with);
+        sinkc_t s3 = { 0 };
+        q.optout_set = false;
+        CHECK(do_sign(z, "example.com.", &q, &s3, &st, err, sizeof(err)) == 0);
+        char flagpat[40];
+        snprintf(flagpat, sizeof(flagpat), " IN NSEC3 1 %d 0 - ", fl);
+        if (fl == 1) CHECK(count(s3.out.p, flagpat) > 0 && count(s3.out.p, flagpat) < n3);              /* the apex NSEC3 says opt-out: the chain is made again as an opt-out chain (no insecure delegation in it) */
+        else CHECK(count(s3.out.p, flagpat) == n3 && count(s3.out.p, " IN NSEC3 1 0 0 - ") == 0);       /* flags 2: the whole chain, every NSEC3 with the octet 2 */
+        free(s3.out.p);
+        /* -A -A (no opt-out) against a chain with these flags: refused as BIND refuses it, unless -u */
+        q.optout_set = true;
+        q.optout = false;
+        memset(&s3, 0, sizeof(s3));
+        int rc = do_sign(z, "example.com.", &q, &s3, &st, err, sizeof(err));
+        CHECK(rc != 0 && has(err, "An NSEC3 chain exists with"));
+        q.update_chain = true;
+        free(s3.out.p);
+        memset(&s3, 0, sizeof(s3));
+        err[0] = '\0';
+        CHECK(do_sign(z, "example.com.", &q, &s3, &st, err, sizeof(err)) == 0 && count(s3.out.p, " IN NSEC3 1 0 0 - ") == n3);
+        q.update_chain = false;
+        q.optout_set = false;
+        free(s3.out.p);
+        free(z);
+    }
+    /* an apex NSEC3 that is not there: no flags are known, nothing is checked against -A and the chain is a plain chain */
+    {
+        char owner3[128];
+        snprintf(owner3, sizeof(owner3), "%s", apex3);
+        *strchr(owner3, ' ') = '\0';
+        char *z = drop_lines(s1.out.p, owner3);                      /* the NSEC3 and its RRSIG */
+        sinkc_t s3 = { 0 };
+        q.optout_set = true;
+        q.optout = true;
+        CHECK(do_sign(z, "example.com.", &q, &s3, &st, err, sizeof(err)) == 0 && count(s3.out.p, " IN NSEC3 1 1 0 - ") > 0);
+        free(s3.out.p);
+        free(z);
+    }
+    free(apex3);
+    free(s1.out.p);
+    reset_keys();
+}
+
 /* The DNSKEY RRset of the input is the zone's (BIND 9.20 dnssec-signzone: it is kept as it is, with its TTL; the keys named are not added to it; the keys of a zone with no keys named
  * are the ones the key directory has; a zone without a DNSKEY RRset is refused; -T only for a zone that has none (smart signing)) */
 static bool kl_find(void *ud, uint8_t alg, uint16_t tag, const uint8_t *dnskey, size_t dnskey_len, zs_key_t *out) {
@@ -3164,6 +3261,7 @@ int main(void) {
     test_roles();
     test_verify_modes();
     test_verify_bind_default();
+    test_rrsig_order_and_chain_flags();
     test_dnskey_input();
     test_smart();
     test_masterfmt();

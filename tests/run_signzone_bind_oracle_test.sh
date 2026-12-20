@@ -611,6 +611,7 @@ PL
         fmt_cmp ${zn}_n3full "$zf" plain -O full -3 AABB
         fmt_cmp ${zn}_D "$zf" sorted -D
         fmt_cmp ${zn}_Dn3 "$zf" sorted -D -3 AABB
+        fmt_cmp ${zn}_D4 "$zf" sorted -D -n 4                  # (BIND writes the records of -D with more than one thread in the order the threads finish: not the same twice; the records are the same)
     done
     # $INCLUDE: relative to the working directory, absolute, with "..", with an origin, nested (BIND reads each file where the line is)
     mkdir -p fi/sub other
@@ -635,6 +636,29 @@ case $rc in
        if [ "$fc" -eq 0 ]; then pass "format: the bytes of -O text, -O full, -D and -f - equal BIND ($nc zones and options)"; else fail "format: $fc of $nc zones differ from BIND"; fi ;;
     3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen cannot make the keys (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen cannot make the keys" ;;
     *) fail "format (step $rc)" ;;
+esac
+
+# ---- options that BIND takes and that change nothing in the zone: -v LEVEL (diagnostics on standard error), -L (only for the raw format), -U (an undocumented switch of its tests) ----
+(
+    d="$TMP/optsno"; mkdir "$d" "$d/b" "$d/o"; cd "$d" || exit 1
+    k1=$(dnssec-keygen -q -a ED25519 -f KSK -K . $ZONE 2>/dev/null) || exit 3
+    k2=$(dnssec-keygen -q -a ED25519 -K . $ZONE 2>/dev/null) || exit 3
+    { cat "$ZONE_SRC"; for k in $k1 $k2; do sed 's/ IN DNSKEY/ 3600 IN DNSKEY/' $k.key | grep -v '^;'; done; } > in.z
+    bad=0
+    for opt in "" "-v 1" "-v 6" "-L 100" "-U" "-v 1 -L 5 -U"; do
+        ( cd b && dnssec-signzone -O full -o $ZONE -N keep -f out.zone -s $INC -e $EXP -j 0 $opt ../in.z ../$k1 ../$k2 >so 2>se; echo $? > rc )
+        ( cd o && "$SZ" sign -O full -o $ZONE -N keep -f out.zone -s $INC -e $EXP --now $NOW $opt ../in.z ../$k1 ../$k2 >so 2>se; echo $? > rc )
+        if [ "$(cat b/rc)" != 0 ] || [ "$(cat o/rc)" != 0 ]; then echo "  FAIL: [$opt] BIND exits $(cat b/rc), we exit $(cat o/rc): $(head -1 o/se)"; bad=1; continue; fi
+        grep -v '^;' b/out.zone > b/z.t; grep -v '^;' o/out.zone > o/z.t
+        cmp -s b/z.t o/z.t && cmp -s b/so o/so || { echo "  FAIL: [$opt] the zone or standard output differs from BIND"; bad=1; }
+    done
+    echo $bad > bad
+    exit 0
+); rc=$?
+case $rc in
+    0) if [ "$(cat "$TMP/optsno/bad")" = 0 ]; then pass "-v LEVEL, -L, -U: the zone and standard output are BIND's"; else fail "-v / -L / -U"; fi ;;
+    3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen cannot make the keys (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen cannot make the keys" ;;
+    *) fail "-v / -L / -U (step $rc)" ;;
 esac
 
 # ---- keygen (BIND 9.20 dnssec-keygen): the files, their modes, the timing metadata, the refusals ----
