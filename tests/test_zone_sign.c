@@ -154,6 +154,7 @@ static int do_sign(const char *text, const char *zone, const zs_params_t *p, sin
 }
 
 static int do_verify(const char *text, const char *zone, uint32_t now, zv_stats_t *vs, tbuf_t *msgs);
+static bool g_vz = true, g_vx;                  /* the verifier modes of do_verify: -z (the SEP flag is ignored: most of the tests sign with one key), -x */
 static void v_report(void *ud, const char *m) {
     tbuf_t *b = ud;
     if (b) { tb_add(b, m, strlen(m)); tb_add(b, "\n", 1); }
@@ -161,7 +162,7 @@ static void v_report(void *ud, const char *m) {
 static int do_verify(const char *text, const char *zone, uint32_t now, zv_stats_t *vs, tbuf_t *msgs) {
     zone_arena_t a;
     CHECK(load_arena(text, zone, &a));
-    zv_params_t vp = { now };
+    zv_params_t vp = { .now = now, .ignore_kskflag = g_vz, .keyset_kskonly = g_vx };
     char err[256];
     int rc = zv_verify_zone(&a, zone, &vp, msgs ? v_report : NULL, msgs, vs, err, sizeof(err));
     zone_arena_destroy(&a);
@@ -672,9 +673,11 @@ static void run_vec(const vec_t *v) {
     /* the zone verifies, except that the RFC 5702 examples have a zone-signing key (flags 256) only: no key-signing key of the algorithm signs the DNSKEY RRset (the helper key has another algorithm) */
     if (v->dflags == 256) {
         tbuf_t m = { 0 };
+        g_vz = false;                                                   /* (BIND dnssec-verify without -z: "Missing self-signed KSK for algorithm") */
         int vrc = do_verify(sc.out.p, v->apex, p.now, &vs, &m);
-        if (vrc != 1 || !has(m.p, "(SEP) of algorithm")) fprintf(stderr, "verify rc=%d messages: %s\n", vrc, m.p ? m.p : "(none)");
-        CHECK(vrc == 1 && has(m.p, "(SEP) of algorithm"));
+        g_vz = true;
+        if (vrc != 1 || !has(m.p, "Missing self-signed KSK for algorithm")) fprintf(stderr, "verify rc=%d messages: %s\n", vrc, m.p ? m.p : "(none)");
+        CHECK(vrc == 1 && has(m.p, "Missing self-signed KSK for algorithm"));
         free(m.p);
     } else {
         CHECK(do_verify(sc.out.p, v->apex, p.now, &vs, NULL) == 0);
@@ -1080,7 +1083,7 @@ static void test_wrap_and_threads(void) {
     /* ... and without the signatures of one algorithm the verifier says so */
     char *nopairs = drop_lines(sc.out.p, " IN RRSIG A 15 ");
     tbuf_t m = { 0 };
-    CHECK(do_verify(nopairs, "example.com.", T0, &vs, &m) == 1 && has(m.p, "no valid RRSIG of algorithm 15"));
+    CHECK(do_verify(nopairs, "example.com.", T0, &vs, &m) == 1 && has(m.p, "No correct ED25519 signature for "));
     free(m.p); free(nopairs);
     free(sc.out.p);
 }
@@ -1183,6 +1186,18 @@ static void test_verifier(void) {
     char *zl = find_line(g, "IN DNSKEY 256 ", NULL);
     CHECK(zl);
     t = drop_lines(g, "IN DNSKEY 256 ");
+    expect_fail(t, "example.com.", T0, "No self-signed DNSKEY found");                  /* the DNSKEY RRset is not the one that was signed */
+    free(t);
+    /* an RRSIG whose key tag is that of no DNSKEY of the zone */
+    char tagged[400];
+    snprintf(tagged, sizeof(tagged), "%s", line);
+    char *sig_at = strstr(tagged, " example.com. ");
+    CHECK(sig_at);
+    char *tag_at = sig_at;
+    while (tag_at > tagged && tag_at[-1] != ' ') tag_at--;
+    CHECK(tag_at > tagged && *tag_at >= '0' && *tag_at <= '9');
+    tag_at[0] = tag_at[0] == '1' ? '2' : '1';                                           /* (the digits after it stay: another tag, 65535 at most is not needed for the test) */
+    t = replace_once(g, line, tagged);
     expect_fail(t, "example.com.", T0, "no DNSKEY with algorithm 13");
     free(t);
     /* expired, not yet valid */
@@ -1197,11 +1212,11 @@ static void test_verifier(void) {
     free(t);
     /* no signature of the RRset at all */
     t = drop_lines(g, "ns1.example.com. 3600 IN RRSIG A");
-    expect_fail(t, "example.com.", T0, "no valid RRSIG of algorithm 13");
+    expect_fail(t, "example.com.", T0, "No signatures for ns1.example.com./A");
     free(t);
     /* the DNSKEY RRset is signed by the ZSK only */
     t = drop_lines(g, " IN RRSIG DNSKEY ");
-    expect_fail(t, "example.com.", T0, "no valid RRSIG of algorithm 13");
+    expect_fail(t, "example.com.", T0, "DNSKEY is not signed (keys offline or inactive?)");
     free(t);
     /* an RRSIG over what is not signed: a delegation NS, glue; an orphan; an RRSIG over an RRSIG */
     char *sg = find_line(g, "ns1.example.com. 3600 IN RRSIG A", NULL);
@@ -1244,13 +1259,13 @@ static void test_verifier(void) {
     free(t);
     /* no DNSKEY, no SOA, no chain */
     t = drop_lines(g, " IN DNSKEY ");
-    expect_fail(t, "example.com.", T0, "no DNSKEY");
+    expect_fail(t, "example.com.", T0, "Zone contains no DNSSEC keys");
     free(t);
     t = drop_lines(g, " SOA ");
-    expect_fail(t, "example.com.", T0, "no SOA");
+    expect_fail(t, "example.com.", T0, "Zone contains no SOA record");
     free(t);
     t = drop_lines(g, " IN NSEC ");
-    expect_fail(t, "example.com.", T0, "no NSEC or NSEC3 chain");
+    expect_fail(t, "example.com.", T0, "No usable NSEC/NSEC3 chain for testing");
     free(t);
     /* different TTLs inside one RRset of the signed zone */
     t = replace_once(g, "www.example.com. 100 A 192.0.2.11\n", "www.example.com. 200 A 192.0.2.11\n");
@@ -1496,7 +1511,7 @@ static void test_engine_errors(void) {
         parse_error_t perr = {0};
         parse_context_t ctx = { .base_dir = ".", .default_origin = "example.com.", .is_standalone_mode = true, .err_out = &perr };
         CHECK(parse_zone_fast(txt, strlen(txt), &a, &ctx) >= 0);
-        zv_params_t vp = { T0 };
+        zv_params_t vp = { .now = T0 };
         zv_stats_t vs;
         CHECK(zv_verify_zone(&a, "example.com.", &vp, NULL, NULL, &vs, err, sizeof(err)) == -1 && has(err, "outside the zone"));
         CHECK(zv_verify_zone(&a, "a..b", &vp, NULL, NULL, &vs, err, sizeof(err)) == -1);
@@ -1606,7 +1621,9 @@ static void test_cds_split(void) {
     char *t = drop_lines(sc.out.p, k1);
     char *t2 = drop_lines(t, k2);
     tbuf_t m = { 0 };
-    CHECK(do_verify(t2, "example.com.", T0, &vs, &m) == 1 && has(m.p, "CDS: no valid RRSIG of a key-signing key (SEP) of algorithm 13 (RFC 7344") && has(m.p, "CDNSKEY: no valid RRSIG of a key-signing key (SEP)"));
+    g_vz = false;                                                      /* (with -z every key may sign them: the check is asked for without it) */
+    CHECK(do_verify(t2, "example.com.", T0, &vs, &m) == 1 && has(m.p, "CDS: no valid RRSIG of a key that signs the DNSKEY RRset (a key-signing key) of algorithm 13 (RFC 7344") && has(m.p, "CDNSKEY: no valid RRSIG of a key that signs the DNSKEY RRset"));
+    g_vz = true;
     free(m.p); free(t); free(t2); free(k1); free(k2);
     free(sc.out.p);
     reset_keys();
@@ -1646,8 +1663,8 @@ static void test_key_flags(void) {
     zs_key_clear(&src);
     dns_dnssec_key_free(&pk);
 
-    /* a revoked key that is only published is in the DNSKEY RRset, and its algorithm needs no signatures: a revoked key of algorithm 15 next to the algorithm 13 keys */
-    size_t ksk = add_gen(13, 257, true, true), zsk = add_gen(13, 256, true, true), rev13 = add_gen(13, 385, false, true), rev15 = add_gen(15, 385, false, true);
+    /* a revoked key that is only published is in the DNSKEY RRset and signs it (BIND: a revoked key-signing key must be self-signed); an algorithm that has only a revoked key needs no signatures: a revoked key of algorithm 15 next to the algorithm 13 keys */
+    size_t ksk = add_gen(13, 257, true, true), zsk = add_gen(13, 256, true, true), rev13 = add_gen(13, 385, true, true), rev15 = add_gen(15, 385, true, true);
     (void)zsk; (void)rev13; (void)rev15;
     zs_params_t p;
     base_params(&p, ksk, 4);
@@ -1655,7 +1672,7 @@ static void test_key_flags(void) {
     sinkc_t sc = { 0 };
     zs_stats_t st;
     CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
-    CHECK(count(sc.out.p, " IN DNSKEY 385 3 ") == 2 && count(sc.out.p, " IN DNSKEY 257 3 ") == 1 && count(sc.out.p, " IN RRSIG DNSKEY ") == 1);
+    CHECK(count(sc.out.p, " IN DNSKEY 385 3 ") == 2 && count(sc.out.p, " IN DNSKEY 257 3 ") == 1 && count(sc.out.p, " IN RRSIG DNSKEY ") == 3);
     zv_stats_t vs;
     CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
     free(sc.out.p);
@@ -1707,7 +1724,9 @@ static void test_key_flags(void) {
     memset(&sc, 0, sizeof(sc));
     CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
     CHECK(count(sc.out.p, " IN DNSKEY 385 3 ") == 1 && count(sc.out.p, " IN DNSKEY 256 3 ") == 1);
-    expect_fail(sc.out.p, "example.com.", T0, "example.com. DNSKEY: no valid RRSIG of a key-signing key (SEP) of algorithm 13");
+    g_vz = false;                                                      /* (BIND dnssec-verify without -z: a self-signed key-signing key is asked for, a revoked one does not count) */
+    expect_fail(sc.out.p, "example.com.", T0, "No self-signed KSK DNSKEY found");
+    g_vz = true;
     free(sc.out.p);
     reset_keys();
 }
@@ -1738,7 +1757,7 @@ static void test_review_misc(void) {
     p.zonemd = 1;
     memset(&sc, 0, sizeof(sc));
     CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
-    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0 && vs.warnings == 0);
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
     char *zl = find_line(sc.out.p, "IN ZONEMD ", NULL);
     CHECK(zl);
     char *dup = strdup(zl);
@@ -1753,16 +1772,16 @@ static void test_review_misc(void) {
     free(sc.out.p);
     p.zonemd = 0;
 
-    /* L4: the NSEC3 iterations of a zone this verifier is given (the signer stops at 50): a warning, not an error */
+    /* L4: the NSEC3 iterations of a zone this verifier is given (the signer stops at 50): BIND 9.20 does not use an NSEC3PARAM with more than 50, so there is no chain to test */
     memset(&sc, 0, sizeof(sc));
     zs_params_t pn = p;
     pn.nsec3 = true;
     pn.iterations = 2;
     CHECK(do_sign(ZSMALL, "example.com.", &pn, &sc, &st, err, sizeof(err)) == 0);
-    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0 && vs.warnings == 0);
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &vs, NULL) == 0);
     t = replace_once(sc.out.p, " IN NSEC3PARAM 1 0 2 -\n", " IN NSEC3PARAM 1 0 100 -\n");
     m = (tbuf_t){ 0 };
-    CHECK(do_verify(t, "example.com.", T0, &vs, &m) == 1 && vs.warnings == 1 && has(m.p, "warning: NSEC3PARAM: 100 iterations (RFC 9276 section 3.1"));
+    CHECK(do_verify(t, "example.com.", T0, &vs, &m) == 1 && has(m.p, "No usable NSEC/NSEC3 chain for testing") && has(m.p, "NSEC3PARAM: 100 iterations: more than 50"));
     free(m.p); free(t);
     free(sc.out.p);
 
@@ -1969,6 +1988,62 @@ static void test_roles(void) {
     reset_keys();
 }
 
+/* The verifier modes of BIND 9.20 dnssec-verify (default, -x, -z): the exit status of zones signed with the engine's modes, as measured with dnssec-verify 9.20.30 on zones made by
+ * dnssec-signzone (tests/run_signzone_bind_oracle_test.sh compares the two programs on the same shapes) */
+static void test_verify_modes(void) {
+    printf("[TEST] verifier modes (BIND dnssec-verify): default, -x, -z on zones signed with both keys, one key, a revoked key...\n");
+    reset_keys();
+    (void)add_gen(13, 257, true, true);
+    (void)add_gen(13, 256, true, true);
+    size_t rv = add_gen(13, 385, true, true);
+    sinkc_t sc;
+    zs_stats_t st;
+    zv_stats_t vs;
+    char err[256] = "";
+    static const struct { const char *name; int mode; size_t first, n; bool drop_revoked_sigs; int want[3]; const char *msg; } zones[] = {
+        { "KSK+ZSK, default", ZS_MODE_DEFAULT, 0, 2, false, { 0, 0, 0 }, NULL },
+        { "KSK+ZSK, -x", ZS_MODE_SPLIT, 0, 2, false, { 0, 0, 0 }, NULL },
+        { "KSK+ZSK, -z", ZS_MODE_CSK, 0, 2, false, { 0, 0, 0 }, NULL },
+        { "KSK only, -z", ZS_MODE_CSK, 0, 1, false, { 1, 0, 0 }, "Missing ZSK for algorithm ECDSAP256SHA256" },
+        { "ZSK only, -z", ZS_MODE_CSK, 1, 1, false, { 1, 1, 0 }, "No self-signed KSK DNSKEY found" },
+        { "revoked KSK that signs", ZS_MODE_DEFAULT, 0, 3, false, { 0, 0, 0 }, NULL },
+        { "revoked KSK that does not sign", ZS_MODE_DEFAULT, 0, 3, true, { 1, 1, 1 }, "revoked KSK is not self signed" },
+    };
+    for (size_t i = 0; i < sizeof(zones) / sizeof(zones[0]); i++) {
+        zs_params_t q;
+        base_params(&q, zones[i].first, zones[i].n);
+        q.mode = (zs_mode_t)zones[i].mode;
+        memset(&sc, 0, sizeof(sc));
+        CHECK(do_sign(ZSMALL, "example.com.", &q, &sc, &st, err, sizeof(err)) == 0);
+        char *text = sc.out.p;
+        char *cut = NULL;
+        if (zones[i].drop_revoked_sigs) {                                 /* the revoked key signed the DNSKEY RRset: take that signature away */
+            char pat[48];
+            snprintf(pat, sizeof(pat), " %u example.com. ", g_zk[rv].tag);
+            char *l = find_line(text, "IN RRSIG DNSKEY ", pat);
+            CHECK(l);
+            cut = drop_lines(text, l);
+            free(l);
+            text = cut;
+        }
+        for (int m = 0; m < 3; m++) {
+            tbuf_t msgs = { 0 };
+            g_vz = m == 2;
+            g_vx = m == 1;
+            int rc = do_verify(text, "example.com.", T0, &vs, &msgs);
+            if (rc != zones[i].want[m] || (rc && zones[i].msg && !has(msgs.p, zones[i].msg) && m == 0)) fprintf(stderr, "%s, mode %d: rc=%d wanted %d; messages:\n%s\n", zones[i].name, m, rc, zones[i].want[m], msgs.p ? msgs.p : "(none)");
+            CHECK(rc == zones[i].want[m]);
+            if (rc && zones[i].msg && m == 0) CHECK(has(msgs.p, zones[i].msg));
+            free(msgs.p);
+        }
+        free(cut);
+        free(sc.out.p);
+    }
+    g_vz = true;
+    g_vx = false;
+    reset_keys();
+}
+
 int main(void) {
     OPENSSL_init_crypto(0, NULL);
     {
@@ -1991,6 +2066,7 @@ int main(void) {
     test_verifier();
     test_cds_split();
     test_roles();
+    test_verify_modes();
     test_key_flags();
     test_review_misc();
     test_classification();

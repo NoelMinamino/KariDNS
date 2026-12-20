@@ -20,7 +20,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     zone_arena_t arena;
     char apex[512], err[256];
     if (!zrows_load_zone_text((const char *)data, size, NULL, "example.com.", &arena, apex, sizeof(apex), NULL, err, sizeof(err))) return 0;
-    zv_params_t vp = { 1790000000u };
+    zv_params_t vp = { .now = 1790000000u };
     zv_stats_t vs;
     (void)zv_verify_zone(&arena, "example.com.", &vp, NULL, NULL, &vs, err, sizeof(err));
     zone_arena_destroy(&arena);

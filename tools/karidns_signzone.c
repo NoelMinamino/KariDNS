@@ -1096,7 +1096,7 @@ static int cmd_sign(int argc, char **argv) {
         obuf[olen] = '\0';
         zone_arena_t va;
         load_zone_text(obuf, olen, zone, &va, outpath);
-        zv_params_t vp = { now };
+        zv_params_t vp = { .now = now, .ignore_kskflag = mode == ZS_MODE_CSK, .keyset_kskonly = mode == ZS_MODE_SPLIT };
         int vr = zv_verify_zone(&va, zone, &vp, report_cb, NULL, &vs, err, sizeof(err));
         if (vr < 0) die("%s", err);
         verified = vr == 0 ? 1 : 0;
@@ -1136,14 +1136,22 @@ static int cmd_sign(int argc, char **argv) {
 /* verify                                                                                                          */
 /* ------------------------------------------------------------------------------------------------------------- */
 
+static void info_cb(void *ud, const char *msg) {
+    (void)ud;
+    printf("%s\n", msg);
+}
+
 static int cmd_verify(int argc, char **argv) {
     static const struct option lo[] = { {"now", 1, 0, 'n'}, {"json", 0, 0, 'j'}, {"help", 0, 0, 'h'}, {0, 0, 0, 0} };
-    bool json = false, have_now = false;
+    bool json = false, have_now = false, vx = false, vz = false, vq = false;
     uint32_t now = 0;
     int c;
     optind = 1;
-    while ((c = getopt_long(argc, argv, "h", lo, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "hxzq", lo, NULL)) != -1) {
         switch (c) {
+        case 'x': vx = true; break;
+        case 'z': vz = true; break;
+        case 'q': vq = true; break;
         case 'n': if (!parse_time(optarg, &now)) usage_error("bad time \"%s\"", optarg); have_now = true; break;
         case 'j': json = true; break;
         case 'h': usage(stdout); return 0;
@@ -1162,7 +1170,7 @@ static int cmd_verify(int argc, char **argv) {
     const char *sandbox = enter_sandbox(NULL, 0, wr, 2, -1);
     zone_arena_t arena;
     load_zone_text(text, len, zone, &arena, argv[optind + 1]);
-    zv_params_t vp = { now };
+    zv_params_t vp = { .now = now, .ignore_kskflag = vz, .keyset_kskonly = vx, .info = (vq || json) ? NULL : info_cb };
     zv_stats_t vs;
     char err[SZ_ERR];
     int r = zv_verify_zone(&arena, zone, &vp, report_cb, NULL, &vs, err, sizeof(err));

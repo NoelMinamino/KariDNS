@@ -249,7 +249,7 @@ run s22 "$SZ" sign -z --key /nonexistent.private example.com in.zone o22.zone; e
 run s23 "$SZ" sign -z --key bad.private example.com in.zone o23.zone; expect "sign: a key that is no key (no .key next to it)" 1 s23 'No such file'
 cp bad.private kd/Kexample.com.+013+00099.private; cp kd/$ksk.key kd/Kexample.com.+013+00099.key
 run s24 "$SZ" sign -z --key kd/Kexample.com.+013+00099.private example.com in.zone o24.zone; expect "sign: a key file of the wrong size" 1 s24 'ECDSA private key'
-run s25 "$SZ" sign --key kd/$zsk.private example.com in.zone o25.zone; expect "sign: a zone-signing key only (the DNSKEY RRset has no self-signature of a key-signing key)" 1 s25 'no valid RRSIG of a key-signing key'
+run s25 "$SZ" sign --key kd/$zsk.private example.com in.zone o25.zone; expect "sign: a zone-signing key only (the DNSKEY RRset has no self-signature of a key-signing key)" 1 s25 'No self-signed KSK DNSKEY found'
 run s26 "$SZ" sign --key kd/$ksk.private --mode split example.com in.zone o26.zone; expect "sign: -x with only a key-signing key (BIND: No non-KSK DNSKEY found)" 1 s26 'No non-KSK DNSKEY found; supply a ZSK or use'
 run s27 "$SZ" sign -z --key kd/$ksk.private --inception 20270101000000 --expiration 20261201000000 --now 1797100000 example.com in.zone o27.zone; expect "sign: expiration before inception" 1 s27 'expiration is not after the inception'
 run s28 "$SZ" sign -z --key kd/$ksk.private --inception bogus example.com in.zone o28.zone; expect "sign: a bad time" 2 s28 'bad time'
@@ -407,8 +407,10 @@ run f3 "$SZ" sign -z --key kf/Kres.private example.com in.zone nof.zone; expect 
 sed 's/ IN DNSKEY 256 /  IN DNSKEY 385 /' kf/$(cat kf.stem).key > rev385.key
 sed 's/ IN DNSKEY 256 /  IN DNSKEY 0 /' kf/$(cat kf.stem).key > zero.key
 run f4 "$SZ" sign --key kd/$ksk.private --key kd/$zsk.private --mode split --published-key rev385.key --now $NOW example.com in.zone of4.zone
-expect "sign: a published key that is revoked (RFC 5011)" 0 f4 'verified'
-grep -q ' IN DNSKEY 385 3 13 ' of4.zone && pass "the revoked key is in the DNSKEY RRset" || fail "no revoked DNSKEY in the output"
+expect "sign: a published revoked key-signing key that nothing signs with (BIND: not self signed)" 1 f4 'revoked KSK is not self signed'
+run f6 "$SZ" sign --key kd/$ksk.private --key kd/$zsk.private --key kf/Krv.private --mode split --now $NOW example.com in.zone of6.zone
+expect "sign: an active revoked key signs the DNSKEY RRset (RFC 5011 section 2.1)" 0 f6 'verified'
+[ "$(grep -c ' IN RRSIG DNSKEY ' of6.zone)" = 2 ] && [ "$(grep -c ' IN RRSIG SOA ' of6.zone)" = 1 ] && grep -q ' IN DNSKEY 385 3 13 ' of6.zone && pass "the revoked key is in the DNSKEY RRset and signs it only" || fail "revoked key: roles"
 run f5 "$SZ" sign --key kd/$ksk.private --key kd/$zsk.private --mode split --published-key zero.key --now $NOW example.com in.zone of5.zone
 expect "sign: a published key without the Zone Key bit" 1 f5 'Zone Key bit'
 

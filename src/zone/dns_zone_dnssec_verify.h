@@ -26,8 +26,15 @@
 
 #include "dns_zone_parser.h"
 
+typedef void (*zv_report_t)(void *ud, const char *msg);
+
 typedef struct {
     uint32_t now;
+    bool ignore_kskflag;             /* -z (dnssec-verify): the SEP flag plays no part: one self-signed key of an algorithm, whatever its flags, makes the algorithm complete */
+    bool keyset_kskonly;             /* -x: the DNSKEY RRset need not be signed by the zone-signing keys */
+    /* Lines that BIND's dnssec-verify / dnssec-signzone print on standard output ("Verifying the zone using the following algorithms:", ...); NULL: none */
+    zv_report_t info;
+    void *info_ud;
 } zv_params_t;
 
 typedef struct {
@@ -35,10 +42,12 @@ typedef struct {
     size_t chain_records;
     bool nsec3, optout, zonemd;      /* what the zone uses */
     size_t errors;                   /* the number of problems found (the report callback gets at most 100 of them) */
-    size_t warnings;                 /* what is allowed but not advised (reported with the prefix "warning: ", not counted in errors) */
+    /* the keys of the apex DNSKEY RRset by algorithm, as BIND's print_summary() counts them: active = signs the DNSKEY RRset (a zone-signing key: or the SOA), standby = does not,
+     * revoked = REVOKE flag */
+    unsigned char ksk_active[256], ksk_standby[256], ksk_revoked[256], zsk_active[256], zsk_standby[256], zsk_revoked[256];
+    unsigned char act_alg[256];      /* the algorithms the zone was checked for */
+    bool complete;                   /* BIND: "Zone fully signed" */
 } zv_stats_t;
-
-typedef void (*zv_report_t)(void *ud, const char *msg);
 
 /* 0: no problem; 1: problems were found (reported); -1: the check could not be done (err says why).  The data outside the zone must have
  * been dropped (zone_arena_drop_out_of_zone()). */

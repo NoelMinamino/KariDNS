@@ -93,7 +93,7 @@ run_case() {
     if command -v ldns-verify-zone >/dev/null 2>&1; then
         if ldns-verify-zone "$d/ours.out" >"$d/l.log" 2>&1; then pass "$name: ldns-verify-zone accepts our zone"; else fail "$name: ldns-verify-zone rejects our zone"; head -5 "$d/l.log"; fi
     fi
-    if "$SZ" verify --now $NOW $ZONE "$d/bind.out" >"$d/kv.log" 2>&1; then pass "$name: our verifier accepts the BIND zone"; else fail "$name: our verifier rejects the BIND zone"; head -5 "$d/kv.log"; fi
+    if "$SZ" verify $(if [ $mode = csk ]; then echo -z; fi) --now $NOW $ZONE "$d/bind.out" >"$d/kv.log" 2>&1; then pass "$name: our verifier accepts the BIND zone"; else fail "$name: our verifier rejects the BIND zone"; head -5 "$d/kv.log"; fi
 }
 
 for alg in ECDSAP256SHA256 ED25519 RSASHA256; do
@@ -127,7 +127,7 @@ fi
     mkdir back; "$SZ" key export --flags 257 --dir back $ZONE ksk.content > back.stem || exit 9
     "$SZ" sign -z --quiet --key back/$(cat back.stem).private --now $NOW $ZONE "$ZONE_SRC" signed.out 2>sign.err || exit 10
     "$SZ" sign -z --quiet --key $r.private --now $NOW $ZONE "$ZONE_SRC" rsa.out 2>rsa.err2 || exit 11
-    "$SZ" verify --now $NOW $ZONE rsa.out > /dev/null 2>&1 || exit 12
+    "$SZ" verify -z --now $NOW $ZONE rsa.out > /dev/null 2>&1 || exit 12
     exit 0
 ); rc=$?
 case $rc in
@@ -163,7 +163,7 @@ esac
             perl "$HERE/signzone_matrix.pl" bind.$name > bind.$name.m; perl "$HERE/signzone_matrix.pl" ours.$name > ours.$name.m
             if ! cmp -s bind.$name.m ours.$name.m; then echo "  FAIL: roles $name ($flags): the signing keys differ from BIND"; diff bind.$name.m ours.$name.m | head -8; frole=$((frole + 1)); fi
         else
-            want=$(grep -h -o "No non-KSK DNSKEY found; supply a ZSK or use '-z'\.\|SOA is not signed\|Missing [a-zA-Z-]* for algorithm" bind.$name.log | head -1)
+            want=$(grep -h -o "No non-KSK DNSKEY found; supply a ZSK or use '-z'\.\|SOA is not signed\|No self-signed KSK DNSKEY found\|No self-signed DNSKEY found\|Missing [a-zA-Z-]* for algorithm" bind.$name.log | head -1)
             if [ -n "$want" ] && ! grep -q "$want" ours.$name.log; then echo "  FAIL: roles $name ($flags): BIND says \"$want\", ours does not"; head -3 ours.$name.log; frole=$((frole + 1)); fi
         fi
     }
@@ -173,9 +173,14 @@ esac
     role r2 "" "$k1"                      # a key-signing key only: both stop before signing
     role r2x "-x" "$k1"
     role r2z "-z" "$k1"                   # ... unless -z
+    role r3z "-z" "$z1"                   # a zone-signing key alone is a zone with -z (and without it BIND says the DNSKEY RRset has no self-signed KSK)
+    role r3 "" "$z1"
     role r4 "" "$k1 $z1 $k2 $z2"
     role r4x "-x" "$k1 $z1 $k2 $z2"
     role r4z "-z" "$k1 $z1 $k2 $z2"
+    role r5 "" "$k1 $z1 $z2"             # algorithm 14 without a key-signing key: both modes check
+    role r5x "-x" "$k1 $z1 $z2"        # ... with -x the zone-signing key of algorithm 14 signs the DNSKEY RRset
+    role r6 "" "$k1" "$z1"               # -k: a zone-signing key named as a key-signing key; nothing signs the SOA
     echo "$nrole $frole" > roles.count
     exit 0
 ); rc=$?
@@ -184,6 +189,50 @@ case $rc in
        if [ "$frole" -eq 0 ]; then pass "roles: who signs what equals BIND ($nrole cases: default, -x, -z, one and two algorithms, a lone key)"; else fail "roles: $frole of $nrole cases differ from BIND"; fi ;;
     3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen cannot make the role keys (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen cannot make the role keys" ;;
     *) fail "roles (step $rc)" ;;
+esac
+
+# ---- the verifier modes (BIND 9.20 dnssec-verify: the default, -x, -z): zones signed by BIND (-P: written even when BIND's own check refuses them) and checked by
+# dnssec-verify and by `karidns-signzone verify`; the exit status of every zone and mode must be equal ----
+(
+    d="$TMP/vmodes"; mkdir "$d"; cd "$d" || exit 1
+    command -v dnssec-verify >/dev/null 2>&1 || exit 2
+    k1=$(dnssec-keygen -q -a ECDSAP256SHA256 -f KSK -K . $ZONE 2>/dev/null) || exit 3
+    z1=$(dnssec-keygen -q -a ECDSAP256SHA256 -K . $ZONE 2>/dev/null) || exit 3
+    r1=$(dnssec-keygen -q -a ECDSAP256SHA256 -f KSK -K . $ZONE 2>/dev/null) || exit 3
+    dnssec-revoke -K . $r1 >/dev/null 2>&1 || exit 3
+    rv=$(ls Kexample.com.+013+*.key | sed 's/\.key$//' | while read f; do grep -q ' 385 3 13 ' $f.key && echo $f; done | head -1)
+    [ -n "$rv" ] || exit 3
+    nv=0; fv=0
+    mkin() { name=$1; shift; cp "$ZONE_SRC" in.$name; for k in "$@"; do sed "s/ IN DNSKEY/ 3600 IN DNSKEY/" $k.key | grep -v '^;' >> in.$name; done; }
+    # zone NAME "signflags" "keys given to BIND" "keys whose DNSKEY is in the input"
+    vzone() {
+        name=$1; sflags=$2; given=$3; inzone=$4
+        mkin $name $inzone
+        dnssec-signzone -q -P -o $ZONE -N keep -O full -f z.$name -s $INC -e $EXP -j 0 -n 1 $sflags in.$name $given >z.$name.log 2>&1 || { echo "  FAIL: vmodes $name: BIND did not sign"; head -3 z.$name.log; fv=$((fv + 1)); return; }
+        for m in "" "-x" "-z"; do
+            dnssec-verify -q $m -o $ZONE z.$name >bv.log 2>&1; brc=$?
+            "$SZ" verify -q $m --now $NOW $ZONE z.$name >ov.log 2>&1; orc=$?
+            nv=$((nv + 1))
+            if [ $brc -ne $orc ]; then echo "  FAIL: vmodes $name verify ${m:-(default)}: BIND exit $brc, ours $orc"; head -3 bv.log; head -3 ov.log; fv=$((fv + 1)); fi
+        done
+    }
+    vzone ksk_zsk "" "$k1 $z1" "$k1 $z1"
+    vzone ksk_zsk_x "-x" "$k1 $z1" "$k1 $z1"
+    vzone ksk_zsk_z "-z" "$k1 $z1" "$k1 $z1"
+    vzone ksk_only_z "-z" "$k1" "$k1"
+    vzone zsk_only_z "-z" "$z1" "$z1"
+    vzone zsk_only "" "$z1" "$z1"
+    vzone unsigned_revoked "" "$k1 $z1" "$k1 $z1 $rv"
+    vzone signed_revoked "" "$k1 $z1 $rv" "$k1 $z1 $rv"
+    echo "$nv $fv" > vmodes.count
+    exit 0
+); rc=$?
+case $rc in
+    0) read nv fv < "$TMP/vmodes/vmodes.count"
+       if [ "$fv" -eq 0 ]; then pass "vmodes: the exit status of verify (default, -x, -z) equals dnssec-verify ($nv checks: both keys, one key, a revoked key that is and is not self-signed)"; else fail "vmodes: $fv of $nv checks differ from BIND"; fi ;;
+    2) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-verify is not installed (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-verify is not installed" ;;
+    3) [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && fail "dnssec-keygen / dnssec-revoke cannot make the keys (KARIDNS_REQUIRE_BIND_ORACLE is set)" || echo "  SKIP: dnssec-keygen / dnssec-revoke cannot make the keys" ;;
+    *) fail "vmodes (step $rc)" ;;
 esac
 
 [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ] && [ $NCOMPARED -lt 20 ] && fail "only $NCOMPARED cases were compared with BIND (KARIDNS_REQUIRE_BIND_ORACLE is set)"

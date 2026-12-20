@@ -103,7 +103,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (rc == 0) {
         zone_arena_t va;
         if (!out.p || !load(out.p, out.len, &va)) abort();                 /* the zone the engine wrote must be read back */
-        zv_params_t vp = { NOW };
+        zv_params_t vp = { .now = NOW };
         zv_stats_t vs;
         int vr = zv_verify_zone(&va, "example.com.", &vp, NULL, NULL, &vs, err, sizeof(err));
         zone_arena_destroy(&va);
