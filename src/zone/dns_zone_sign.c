@@ -777,7 +777,7 @@ static bool replace_ds(zs_ctx_t *c) {
             dns_record_t *cp = &dsrec[nd++];
             *cp = *got[i].recs[d];
             cp->ttl_value = c->p->maxttl_set && got[i].ttl > c->p->maxttl ? c->p->maxttl : got[i].ttl;
-            if (!zone_canon_rr(cp, &nrrs[m])) { emsg(c->err, c->errlen, "%s DS: the record cannot be encoded", cp->name); free(del); free(got); free(dsrec); zd_zone_free(&z0); free(nrrs); return false; }
+            if (!zone_canon_rr(cp, &nrrs[m])) { emsg(c->err, c->errlen, "%s DS: the record cannot be encoded", cp->name ? cp->name : "(no name)"); free(del); free(got); free(dsrec); zd_zone_free(&z0); free(nrrs); return false; }
             m++;
         }
     }

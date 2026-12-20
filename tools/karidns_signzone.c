@@ -1744,10 +1744,16 @@ static void load_keys_fd(int fd) {
 
 /* the DS directory (-d): where dsset-<zone> / keyset-<zone> are written and the dsset-<child> files of -g are read */
 static int g_dsfd = -1;
-static zone_arena_t g_dsarena[64];      /* the arenas of the dsset / keyset files read for -g (their records live until the end of the run) */
-static size_t g_ndsarena;
-static dns_record_t *g_dsmade;          /* DS records made from keyset files */
-static size_t g_ndsmade;
+/* what dsload_dir() gave to the engine, one block per file read for -g: the arena of its records and the DS records made from a keyset file.  The engine keeps the pointers it was given
+ * until it has copied the records, so a block is never moved or freed before sign_cleanup(). */
+typedef struct {
+    zone_arena_t ar;
+    dns_record_t *made;
+    size_t nmade;
+    const dns_record_t **list;
+} dsblock_t;
+static dsblock_t **g_dsblk;
+static size_t g_ndsblk;
 
 /* The output of the DS set: BIND writes dsset-<zone> (and keyset-<zone> with -C) to the DS directory before it signs; the temporary files were made before the sandbox */
 static struct {
@@ -1783,6 +1789,20 @@ static void sign_cleanup(void) {
     g_ndirpk = 0;
     for (size_t i = 0; i < g_nrepo; i++) { zs_key_clear(&g_repo[i]); dns_dnssec_key_free(&g_repopk[i]); }
     g_nrepo = 0;
+    for (size_t i = 0; i < g_ndsblk; i++) {
+        dsblock_t *b = g_dsblk[i];
+        for (size_t k = 0; k < b->nmade; k++) {
+            for (int j = 0; j < 4; j++) free(b->made[k].rdata[j]);
+            free(b->made[k].rdata);
+        }
+        free(b->made);
+        free(b->list);
+        zone_arena_destroy(&b->ar);
+        free(b);
+    }
+    free(g_dsblk);
+    g_dsblk = NULL;
+    g_ndsblk = 0;
 }
 
 static int sink_dskey(void *ud, const uint8_t *rd, size_t len, uint32_t ttl) {
@@ -1990,7 +2010,7 @@ static char *ds_file_name(const char *prefix, const char *child) {
 static size_t dsload_dir(void *ud, const char *child, const dns_record_t *const **recs) {
     (void)ud;
     *recs = NULL;
-    if (g_dsfd < 0 || g_ndsarena >= sizeof(g_dsarena) / sizeof(g_dsarena[0])) return 0;
+    if (g_dsfd < 0) return 0;
     char *child_abs = zone_abs(child);
     for (int pass = 0; pass < 2; pass++) {
         char *fn = ds_file_name(pass == 0 ? "dsset-" : "keyset-", child_abs);
@@ -2001,23 +2021,27 @@ static size_t dsload_dir(void *ud, const char *child, const dns_record_t *const 
         char *text = read_fd_all(fd, SZ_KEYS_MAX, &tl);
         close(fd);
         if (!text) continue;
-        zone_arena_t *ar = &g_dsarena[g_ndsarena];
+        dsblock_t *blk = calloc(1, sizeof(*blk));
+        dsblock_t **nb = blk ? realloc(g_dsblk, (g_ndsblk + 1) * sizeof(*g_dsblk)) : NULL;
+        if (!nb) die("out of memory");
+        g_dsblk = nb;
+        zone_arena_t *ar = &blk->ar;
         char apex[512], err[SZ_ERR];
-        if (!zrows_load_zone_text(text, tl, NULL, child_abs, ar, apex, sizeof(apex), NULL, err, sizeof(err))) { free(text); continue; }
+        if (!zrows_load_zone_text(text, tl, NULL, child_abs, ar, apex, sizeof(apex), NULL, err, sizeof(err))) { free(blk); free(text); continue; }
         free(text);
-        g_ndsarena++;
+        g_dsblk[g_ndsblk++] = blk;
         size_t n = 0;
         const dns_record_t **list = malloc((ar->count + 1) * sizeof(*list));
         if (!list) die("out of memory");
+        blk->list = list;
         for (size_t i = 0; i < ar->count; i++) {
             const dns_record_t *r = &ar->records[i];
             if (pass == 0 && r->type_code == 43 && domain_names_match_ci(r->name, child_abs)) list[n++] = r;
         }
         if (pass == 1) {
             /* keyset: DS records (SHA-256) of its DNSKEY records */
-            dns_record_t *made = realloc(g_dsmade, (g_ndsmade + ar->count + 1) * sizeof(*made));
-            if (!made) die("out of memory");
-            g_dsmade = made;
+            blk->made = calloc(ar->count + 1, sizeof(*blk->made));
+            if (!blk->made) die("out of memory");
             uint8_t owner[256];
             long ol = write_uncompressed_name(owner, 0, sizeof(owner), child_abs);
             for (size_t i = 0; i < ar->count && ol > 0; i++) {
@@ -2031,7 +2055,7 @@ static size_t dsload_dir(void *ud, const char *child, const dns_record_t *const 
                 uint8_t dg[DNSSEC_DS_DIGEST_MAX];
                 size_t dl = 0;
                 if (rl >= 5 && dns_dnssec_ds_digest(owner, (size_t)ol, rd, rl, 2, dg, sizeof(dg), &dl) == 0) {
-                    dns_record_t *d = &g_dsmade[g_ndsmade];
+                    dns_record_t *d = &blk->made[blk->nmade];
                     memset(d, 0, sizeof(*d));
                     *d = *r;
                     d->type_code = 43;
@@ -2048,13 +2072,14 @@ static size_t dsload_dir(void *ud, const char *child, const dns_record_t *const 
                     d->is_cached = false;
                     d->generic_data = NULL;
                     list[n++] = d;
-                    g_ndsmade++;
+                    blk->nmade++;
                 }
                 free(rr.wire);
             }
         }
         if (n > 0) { free(child_abs); *recs = (const dns_record_t *const *)list; return n; }
         free(list);
+        blk->list = NULL;
     }
     free(child_abs);
     return 0;

@@ -431,6 +431,30 @@ esac
     if [ $brc -ne $orc ]; then cmpfail "-g: BIND exit $brc, ours $orc" c_g.b.err c_g.o.err
     else perl "$HERE/signzone_compare.pl" --no-sig c_g.b c_g.o >c_g.cmp 2>&1 || cmpfail "-g: the zones differ" c_g.cmp; fi
     grep -q ' DS ' c_g.o && ! grep -q ' DS 12345 ' c_g.o && echo > /dev/null
+    # -g with many children: dsset-<child> files (c1-c4) and keyset-<child> files (c5-c8: the DS RRs are made from the keys), one delegation with neither (c9, loses its DS)
+    # (the files of the DS directory are read one delegation after the other and all the records are used when the last one has been read)
+    mkdir g2dir
+    printf '$ORIGIN %s.\n$TTL 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n' $ZONE > in_g2
+    for i in 1 2 3 4 5 6 7 8 9; do
+        printf 'c%s IN NS ns.c%s\nns.c%s IN A 192.0.2.%s\n' $i $i $i $((10 + i)) >> in_g2
+        ck=$(dnssec-keygen -q -a ECDSAP256SHA256 -f KSK -K . c$i.$ZONE 2>/dev/null) || exit 3
+        if [ $i -le 4 ]; then
+            printf '$ORIGIN c%s.%s.\n$TTL 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.77\n' $i $ZONE > c$i.zone
+            grep -v '^;' $ck.key >> c$i.zone
+            dnssec-signzone -q -z -d g2dir -K . -o c$i.$ZONE -f c$i.signed -j 0 -n 1 c$i.zone $ck >c$i.log 2>&1 || { echo "BIND did not sign the child c$i: $(head -3 c$i.log)"; exit 4; }
+        elif [ $i -le 8 ]; then
+            sed 's/ IN DNSKEY/ 3600 IN DNSKEY/' $ck.key | grep -v '^;' > g2dir/keyset-c$i.$ZONE.
+        fi
+    done
+    cat in_g2 > in0.keep.g; for kk in $k $z; do sed "s/ IN DNSKEY/ 3600 IN DNSKEY/" $kk.key | grep -v '^;' >> in0.keep.g; done
+    mv in0 in0.keep; cp in0.keep.g in0
+    both c_g2 "-g -d g2dir -O full"
+    if [ $brc -ne $orc ]; then cmpfail "-g with many children: BIND exit $brc, ours $orc" c_g2.b.err c_g2.o.err
+    else
+        perl "$HERE/signzone_compare.pl" --no-sig c_g2.b c_g2.o >c_g2.cmp 2>&1 || cmpfail "-g with many children: the zones differ" c_g2.cmp
+        nds=$(grep -c ' DS ' c_g2.o); [ "$nds" -ge 8 ] || cmpfail "-g with many children: $nds DS records in our zone (BIND: $(grep -c ' DS ' c_g2.b))" c_g2.o.err
+    fi
+    mv in0.keep in0
     # bad calls: the exit status is 1 everywhere
     for bad in "" "-9 x" "-3" "-s bogus x" "-N weekly x" "/nonexistent" "-E x x" "-O raw x" "-I raw x" "-c CH x"; do
         dnssec-signzone $bad >/dev/null 2>&1; brc=$?
