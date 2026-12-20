@@ -7545,6 +7545,14 @@ static void test_catalog_loader(void) {
         for (size_t k = 0; k < x.st.nlate; k++) allprime &= x.st.late[k].prime && !x.st.late[k].force;
         CHECK(allprime);
         CHECK(st_late_prime(&x) == 0 && x.st.nlate == 3);                                      /* (once for each: no duplicate) */
+        /* H1 race: a real change of a catalog after st_late_prime() in the same drain clears prime (the entry rescans the members), the other catalogs keep it */
+        CHECK(st_late_add(&x, 1, false) == 0 && x.st.nlate == 3);
+        bool p1 = true, others = true;
+        for (size_t k = 0; k < x.st.nlate; k++) {
+            if (x.st.late[k].id == 1) p1 = x.st.late[k].prime;
+            else others &= x.st.late[k].prime;
+        }
+        CHECK(!p1 && others);
         free(x.st.late);
         x.st.late = NULL;
         x.st.nlate = x.st.clate = 0;

@@ -78,8 +78,8 @@ i=0; while [ $i -lt 100 ] && ! ./dag @127.0.0.1 -p $PORT cat.test SOA +short +ti
 sleep 6                                       # (the version the catalog was made with at the start is older than the bound of 5 s: nothing is put off before the import)
 R0=$(reads)
 T0=$(date +%s)
-sq "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < $N) INSERT INTO domains (name, type, catalog) SELECT 'bm' || x || '.test', 'MASTER', 'cat.test' FROM c;
-INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'SOA', 'ns1.' || name || ' host.' || name || ' 1 3600 600 86400 300', 300, 0, false FROM domains WHERE catalog = 'cat.test'"
+sq "BEGIN; WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < $N) INSERT INTO domains (name, type, catalog) SELECT 'bm' || x || '.test', 'MASTER', 'cat.test' FROM c;
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'SOA', 'ns1.' || name || ' host.' || name || ' 1 3600 600 86400 300', 300, 0, false FROM domains WHERE catalog = 'cat.test'; COMMIT"
 T1=$(date +%s)
 LIMIT=$((120 + N / 1000))
 i=0; GOT=0

@@ -5260,6 +5260,7 @@ static int st_late_add(ctx_t *x, int64_t id, bool force) {
     for (size_t i = 0; i < x->st.nlate; i++)
         if (x->st.late[i].id == id) {
             x->st.late[i].force |= force;
+            x->st.late[i].prime = false;                                       /* (a change that comes after st_late_prime() in the same drain: the stamp producers_prime() read is not the members any more, the entry rescans) */
             return 0;
         }
     if (x->st.nlate == x->st.clate) {
