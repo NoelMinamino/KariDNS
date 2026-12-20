@@ -696,6 +696,19 @@ else
     run sb2 "$SZ" sign --json -x -o example.com -f osb.zone in.zone kd/$ksk kd/$zsk
     expect "sign reports no sandbox" 0 sb2 '"sandbox":"none"'
 fi
+echo "[TEST] tests/signzone_compare.pl (the comparison of the BIND oracle tests) is exact"
+# the oracle tests are only as good as their comparison: a record that is twice in a zone, a name in other case and a digest in other case are differences
+printf 'a.example.com. 300 IN A 192.0.2.1\nExample.com. 300 IN NS ns1.example.com.\nexample.com. 300 IN DS 1 13 2 ABCDEF\n' > cmp1.zone
+cp cmp1.zone cmp2.zone
+perl "$HERE/signzone_compare.pl" --no-sig cmp1.zone cmp2.zone >cmp.out 2>&1 && pass "signzone_compare: equal zones are equal" || { fail "signzone_compare: equal zones"; cat cmp.out; }
+cp cmp1.zone cmp2.zone; printf 'a.example.com. 300 IN A 192.0.2.1\n' >> cmp2.zone
+perl "$HERE/signzone_compare.pl" --no-sig cmp1.zone cmp2.zone >cmp.out 2>&1 && fail "signzone_compare: a record twice in one zone is no difference" || { grep -q 'times in' cmp.out && pass "signzone_compare: a record twice in one zone is a difference" || fail "signzone_compare: the duplicate is not reported"; }
+sed 's/^a\.example/A.example/' cmp1.zone > cmp2.zone
+perl "$HERE/signzone_compare.pl" --no-sig cmp1.zone cmp2.zone >cmp.out 2>&1 && fail "signzone_compare: the case of an owner is no difference" || pass "signzone_compare: the case of an owner is a difference"
+sed 's/ns1\.example/NS1.example/' cmp1.zone > cmp2.zone
+perl "$HERE/signzone_compare.pl" --no-sig cmp1.zone cmp2.zone >cmp.out 2>&1 && fail "signzone_compare: the case of a name in the RDATA is no difference" || pass "signzone_compare: the case of a name in the RDATA is a difference"
+sed 's/ABCDEF/abcdef/' cmp1.zone > cmp2.zone
+perl "$HERE/signzone_compare.pl" --no-sig cmp1.zone cmp2.zone >cmp.out 2>&1 && fail "signzone_compare: the case of a digest is no difference" || pass "signzone_compare: the case of a digest is a difference"
 # a core file with keys in it: RLIMIT_CORE is 0 (checked by asking the child through the tool is not possible; the code sets it before the keys are read)
 
 [ $FAILED -eq 0 ] && echo "[+] PASS: karidns-signzone command line" || echo "[-] FAIL: karidns-signzone command line"

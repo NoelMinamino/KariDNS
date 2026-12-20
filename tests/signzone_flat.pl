@@ -88,7 +88,7 @@ sub strip_comment {
 }
 
 sub flatten {
-    my ($text) = @_;
+    my ($text, $keep_case) = @_;     # $keep_case: the case of the owners as written (the comparison with BIND), else lower case
     my @out;
     my ($owner, $logical, $depth, $first_blank) = ('', '', 0, 0);
     for my $line (split /\r?\n/, $text) {
@@ -104,7 +104,7 @@ sub flatten {
         $depth = 0;
         my @t = rr_tokens($logical);
         next unless @t;
-        if (!$first_blank) { $owner = lc shift @t }
+        if (!$first_blank) { $owner = shift @t; $owner = lc $owner unless $keep_case }
         my ($ttl, $type);
         while (@t) {
             my $x = shift @t;
