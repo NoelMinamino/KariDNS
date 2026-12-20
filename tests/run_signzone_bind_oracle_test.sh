@@ -455,6 +455,23 @@ esac
         nds=$(grep -c ' DS ' c_g2.o); [ "$nds" -ge 8 ] || cmpfail "-g with many children: $nds DS records in our zone (BIND: $(grep -c ' DS ' c_g2.b))" c_g2.o.err
     fi
     mv in0.keep in0
+    # an apex of 223 octets or more: the owner of an NSEC3 RR (1 + 32 + the apex) is longer than a name can be: BIND stops with a fatal error, ours says the same and writes no zone; 222 octets are fine
+    for al in 222 223; do
+        ap="$(perl -e 'print "b" x ('$al' - 194)').$(perl -e 'print join(".", ("a" x 63) x 3)')."
+        ak=$(dnssec-keygen -q -a ED25519 -f KSK -K . $ap 2>/dev/null) || exit 3
+        printf '$TTL 300\n@ IN SOA ns hm 1 7200 3600 1209600 300\n@ IN NS ns\nns IN A 192.0.2.1\n' > ap$al.zone; grep -v '^;' $ak.key >> ap$al.zone
+        dnssec-signzone -q -z -3 - -o $ap -f ap$al.b -K . ap$al.zone $ak >ap$al.b.out 2>&1; brc=$?
+        "$SZ" sign -q -z -3 - -o $ap -f ap$al.o -K . ap$al.zone $ak >ap$al.o.out 2>&1; orc=$?
+        nc=$((nc + 1))
+        if [ $brc -ne $orc ]; then cmpfail "an apex of $al octets, NSEC3: BIND exit $brc, ours $orc" ap$al.b.out ap$al.o.out
+        elif [ $brc -ne 0 ]; then
+            sed 's/^dnssec-signzone:/P:/' ap$al.b.out > ap$al.b.msg; sed 's/^karidns-signzone:/P:/' ap$al.o.out > ap$al.o.msg
+            cmp -s ap$al.b.msg ap$al.o.msg || cmpfail "an apex of $al octets, NSEC3: the messages differ" ap$al.b.msg ap$al.o.msg
+            [ ! -e ap$al.o ] || cmpfail "an apex of $al octets, NSEC3: a zone was written although the signing failed"
+        else
+            perl "$HERE/signzone_compare.pl" --no-sig ap$al.b ap$al.o >ap$al.cmp 2>&1 || cmpfail "an apex of $al octets, NSEC3: the zones differ" ap$al.cmp
+        fi
+    done
     # bad calls: the exit status is 1 everywhere
     for bad in "" "-9 x" "-3" "-s bogus x" "-N weekly x" "/nonexistent" "-E x x" "-O raw x" "-I raw x" "-c CH x"; do
         dnssec-signzone $bad >/dev/null 2>&1; brc=$?

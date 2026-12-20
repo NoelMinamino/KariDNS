@@ -1773,6 +1773,9 @@ int zs_sign_zone(const zone_arena_t *arena, const char *domain, const zs_params_
         wr16(rd + 2, p->iterations);
         rd[4] = p->salt_len;
         memcpy(rd + 5, p->salt, p->salt_len);
+        /* the owner of an NSEC3 RR is the 32-character hash label and the apex: 1 + 32 + the apex must fit the 255 octets of a name (RFC 1035 section 2.3.4); BIND 9.20.30: fatal at the first
+         * hash of a zone whose apex is longer than 222 octets (dns_nsec3_hashname(): ran out of space) */
+        if (c->apex_len > 255 - 33) { free(bm); emsg(err, errlen, "addnsec3: dns_nsec3_hashname(): ran out of space"); goto out; }
         n3p_idx = c->ngen;
         if (!gen_add(c, c->apex, c->apex_len, 51, 0, rd, 5 + (size_t)p->salt_len, NULL)) { free(bm); emsg(err, errlen, "out of memory"); goto out; }   /* TTL 0: BIND 9.20 (G1-D10) */
         if (!zd_nsec3_set(&c->z, p->optout, p->salt, p->salt_len, p->iterations, &n3, &nn3, err, errlen)) { free(bm); goto out; }
