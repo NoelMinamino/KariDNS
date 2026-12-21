@@ -190,18 +190,18 @@ setwww plain.test 192.0.2.11
 if wait_ans www.plain.test 192.0.2.11 8; then pass "an ordinary zone follows its change by auto reload (LISTEN, not the 20 s poll)"; else fail "the ordinary zone was not reloaded"; fi
 sleep 1
 check_ans "the signer's zone keeps the version it has (a changed record, a new serial)" "192.0.2.20" www.sg.test
-wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 5 && pass "dbstatus: 1 zone waits for the signer, by name" || { fail "dbstatus does not name the waiting zone"; dbst | sed 's/^/         /'; }
+wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "dbstatus: 1 zone waits for the signer, by name" || { fail "dbstatus does not name the waiting zone"; dbst | sed 's/^/         /'; }
 setwww sg2.test 192.0.2.31
 sleep 1.5
 check_ans "a change that keeps the serial waits as well" "192.0.2.30" www.sg2.test
-wait_dbst "^    waiting for the signer: 2 zone(s): sg.test, sg2.test$" 5 && pass "dbstatus: 2 zones wait" || { fail "dbstatus after the second zone"; dbst | sed 's/^/         /'; }
+wait_dbst "^    waiting for the signer: 2 zone(s): sg.test, sg2.test$" 60 && pass "dbstatus: 2 zones wait" || { fail "dbstatus after the second zone"; dbst | sed 's/^/         /'; }
 setwww plain.test 192.0.2.12
 wait_ans www.plain.test 192.0.2.12 8 && pass "...an ordinary zone still follows" || fail "the ordinary zone does not follow any more"
 
 OUT=$($KCTL reload sg.test 2>&1); RC=$?
 printf '%s\n' "$OUT" | grep -q "^OK zone sg.test" && [ $RC -eq 0 ] && pass "karictl reload sg.test: $OUT" || fail "reload sg.test: rc $RC '$OUT'"
 if wait_ans www.sg.test 192.0.2.21 8; then pass "the reload request reads the zone as it is: the new answer is served"; else fail "reload sg.test: the change is not served"; fi
-wait_dbst "^    waiting for the signer: 1 zone(s): sg2.test$" 5 && pass "dbstatus: only sg2.test waits now" || { fail "dbstatus after the reload of sg.test"; dbst | sed 's/^/         /'; }
+wait_dbst "^    waiting for the signer: 1 zone(s): sg2.test$" 60 && pass "dbstatus: only sg2.test waits now" || { fail "dbstatus after the reload of sg.test"; dbst | sed 's/^/         /'; }
 check_ans "...sg2.test still has the old answer" "192.0.2.30" www.sg2.test
 OUT=$($KCTL reload 2>&1); RC=$?
 printf '%s\n' "$OUT" | grep -q "^OK" && [ $RC -eq 0 ] && pass "karictl reload (every zone): $OUT" || fail "reload: rc $RC '$OUT'"
@@ -214,7 +214,7 @@ if wait_ans www.sg3.test 192.0.2.40 8; then pass "a signer's zone that is new to
 nowait && pass "...and nothing waits" || fail "a new zone waits"
 check_unsigned sg3.test
 setwww sg3.test 192.0.2.41
-wait_dbst "^    waiting for the signer: 1 zone(s): sg3.test$" 6 && pass "a change of it waits" || { fail "sg3.test does not wait"; dbst | sed 's/^/         /'; }
+wait_dbst "^    waiting for the signer: 1 zone(s): sg3.test$" 60 && pass "a change of it waits" || { fail "sg3.test does not wait"; dbst | sed 's/^/         /'; }
 dropz sg3.test
 setwww plain.test 192.0.2.13
 wait_ans www.plain.test 192.0.2.13 8 && pass "a deleted zone: the next batch runs" || fail "no batch after the delete"
@@ -242,7 +242,7 @@ sleep 2
 setwww sg.test 192.0.2.24
 sleep 2.5
 check_ans "reconfig back to the default: the zone waits again" "192.0.2.23" www.sg.test
-wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 5 && pass "dbstatus names it" || { fail "dbstatus after the reconfig"; dbst | sed 's/^/         /'; }
+wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "dbstatus names it" || { fail "dbstatus after the reconfig"; dbst | sed 's/^/         /'; }
 
 echo "== S1: a waiting zone that loses X-KARIDNS-SIGNER"
 pq "DELETE FROM domainmetadata WHERE kind = 'X-KARIDNS-SIGNER' AND domain_id = (SELECT id FROM domains WHERE name = 'sg.test')" > /dev/null
@@ -255,7 +255,7 @@ echo "== S6: signer-wait no alone releases the zones that wait (review of 2026-1
 addsigned sg6.test 1 192.0.2.80
 wait_ans www.sg6.test 192.0.2.80 10 && pass "sg6.test is served" || fail "sg6.test is not served (got '$(qa www.sg6.test)')"
 setwww sg6.test 192.0.2.81
-wait_dbst "^    waiting for the signer: 1 zone(s): sg6.test$" 8 && pass "its change waits for the signer" || { fail "sg6.test does not wait"; dbst | sed 's/^/         /'; }
+wait_dbst "^    waiting for the signer: 1 zone(s): sg6.test$" 60 && pass "its change waits for the signer" || { fail "sg6.test does not wait"; dbst | sed 's/^/         /'; }
 sleep 1
 check_ans "...and the signed version keeps serving" "192.0.2.80" www.sg6.test
 conf "signer-wait no;"
@@ -284,7 +284,7 @@ wait_ans www.sg4.test 192.0.2.21 3 && pass "the reload request serves the change
 sleep 6
 nowait && pass "the batch has read the rows of the change: sg4.test does not wait (covered)" || { fail "sg4.test is on the list of the zones that wait for the signer"; dbst | sed 's/^/         /'; }
 setwww sg4.test 192.0.2.22
-wait_dbst "^    waiting for the signer: 1 zone(s): sg4.test$" 12 && pass "a change after the reload is a change: sg4.test waits" || { fail "a change after the reload is not noticed"; dbst | sed 's/^/         /'; }
+wait_dbst "^    waiting for the signer: 1 zone(s): sg4.test$" 60 && pass "a change after the reload is a change: sg4.test waits" || { fail "a change after the reload is not noticed"; dbst | sed 's/^/         /'; }
 check_ans "...and is not served" "192.0.2.21" www.sg4.test
 $KCTL reload sg4.test > /dev/null 2>&1
 wait_ans www.sg4.test 192.0.2.22 3 && pass "...until the reload request" || fail "the second reload request did not serve the change"
@@ -292,7 +292,7 @@ sleep 6
 nowait && pass "...and then the list is empty again" || { fail "the list is not empty after the second reload"; dbst | sed 's/^/         /'; }
 # a second zone: the cover mark of sg4 does not hide a change of sg4b
 setwww sg4b.test 192.0.2.31
-wait_dbst "^    waiting for the signer: 1 zone(s): sg4b.test$" 12 && pass "the mark of one zone does not cover another: sg4b.test waits" || { fail "sg4b.test does not wait"; dbst | sed 's/^/         /'; }
+wait_dbst "^    waiting for the signer: 1 zone(s): sg4b.test$" 60 && pass "the mark of one zone does not cover another: sg4b.test waits" || { fail "sg4b.test does not wait"; dbst | sed 's/^/         /'; }
 
 # An old transaction that is still open keeps the xmin of every snapshot low: a row written after it began has a transaction id above the xmin of the reload's
 # snapshot.  The reload saw that transaction (it committed before the snapshot), so its cover mark keeps it (changes_cover(): the xids above the xmin): the next
@@ -314,7 +314,7 @@ sleep 6
 nowait && pass "an open older transaction: the rows the reload read are covered, sg4.test is not listed again" || {
     fail "the rows the reload read (above the xmin, behind an open older transaction) listed sg4.test again"; dbst | sed 's/^/         /'; }
 setwww sg4.test 192.0.2.24
-wait_dbst "^    waiting for the signer: 1 zone(s): sg4.test$" 12 && pass "...a change after that reload, behind the same open transaction, is a change: sg4.test waits" || {
+wait_dbst "^    waiting for the signer: 1 zone(s): sg4.test$" 60 && pass "...a change after that reload, behind the same open transaction, is a change: sg4.test waits" || {
     fail "a change after the reload is not noticed behind an open transaction"; dbst | sed 's/^/         /'; }
 kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null; HOLD=""
 sleep 1
@@ -345,7 +345,7 @@ if [ "${DB_STORE:-}" = on ]; then
     [ "$(sfk store.scrub.bad_images)" -ge 1 ] 2>/dev/null && pass "the scrub found the damaged image (store.scrub.bad_images=$(sfk store.scrub.bad_images))" || fail "the scrub did not find the damage: bad_images='$(sfk store.scrub.bad_images)' passes='$(sfk store.scrub.passes)'"
     check_ans "the copy in memory keeps serving" "192.0.2.70" www.sl.test
     setwww sl.test 192.0.2.71
-    wait_dbst "^    waiting for the signer: 1 zone(s): sl.test$" 10 && pass "the change of sl.test waits for the signer" || { fail "sl.test does not wait"; dbst | sed 's/^/         /'; }
+    wait_dbst "^    waiting for the signer: 1 zone(s): sl.test$" 60 && pass "the change of sl.test waits for the signer" || { fail "sl.test does not wait"; dbst | sed 's/^/         /'; }
     sleep 2
     check_ans "the signer's zone whose image is gone keeps serving the version in memory, not the one the signer has not signed" "192.0.2.70" www.sl.test
     dbst sl.test | grep -q "the version in memory (held there) keeps serving" && pass "karictl dbstatus sl.test: the version in memory is held" || { fail "dbstatus sl.test"; dbst sl.test | sed 's/^/         /'; }

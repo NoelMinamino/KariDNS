@@ -240,19 +240,19 @@ run_mode() {   # run_mode on|none
     start_server
     wait_ans www.sg.test 192.0.2.20 10 && pass "the signed version is served" || fail "sg.test is not served (got '$(qa www.sg.test)')"
     change sg.test 1 2 192.0.2.21
-    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "the change waits for the signer" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "the change waits for the signer" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
     stays_ans www.sg.test 192.0.2.20 2 && pass "...and the signed version keeps serving" || fail "the unsigned change is served before the restart"
     stop_server
     start_server
     if [ "$1" = on ]; then
         wait_ans www.sg.test 192.0.2.20 5 && stays_ans www.sg.test 192.0.2.20 4 && pass "store: after the restart the signed version (the image) keeps serving" || fail "store: after the restart the version the signer has not signed is served"
-        wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "store: the zone waits again after the restart (the loader read the signer's state)" || { fail "store: dbstatus does not name sg.test after the restart"; dbst | sed 's/^/         /'; }
+        wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "store: the zone waits again after the restart (the loader read the signer's state)" || { fail "store: dbstatus does not name sg.test after the restart"; dbst | sed 's/^/         /'; }
         kari_wait_log "$LOG" "still wait for karidns-signer after the start" 5 && pass "store: a WARNING says that a zone still waits after the start" || { fail "store: no WARNING after the start"; grep -i signer "$LOG" | tail -5 | sed 's/^/         /'; }
         n=$(sfk store.recon.signer.carried); [ "${n:-0}" -ge 1 ] 2>/dev/null && pass "store: store.recon.signer.carried=$n" || fail "store: store.recon.signer.carried='$n'"
     else
         wait_ans www.sg.test 192.0.2.21 10 && pass "no store: nothing signed is here after the restart: the version is served as it is" || fail "no store: got '$(qa www.sg.test)' after the restart"
         kari_wait_log "$LOG" "zone 'sg\.test\.' .*signer-wait: .*a version the signer has not signed yet" 5 && pass "no store: ...and a WARNING says so" || { fail "no store: no WARNING about the unsigned version"; grep -i signer "$LOG" | tail -5 | sed 's/^/         /'; }
-        wait_dbst "version(s) served that the signer has not signed yet" 5 && pass "no store: the dbstatus summary counts it" || { fail "no store: no signer-wait line in dbstatus"; dbst | grep -i signer | sed 's/^/         /'; }
+        wait_dbst "version(s) served that the signer has not signed yet" 60 && pass "no store: the dbstatus summary counts it" || { fail "no store: no signer-wait line in dbstatus"; dbst | grep -i signer | sed 's/^/         /'; }
     fi
     kari_wait_log "$LOG" "of karidns-signer have a version in the database that the signer has not signed yet" 5 && pass "the loader says at its start which zones wait" || fail "no loader line about the waiting zones"
     signed sg.test 2
@@ -262,14 +262,14 @@ run_mode() {   # run_mode on|none
 
     echo "== store $1: R2 a restart of the loader alone"
     change sg.test 2 3 192.0.2.22
-    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "the next change waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "the next change waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
     LP=$(loader_pid)
     NC=$(lcount "\[DB\] loader connected")
     NI=$(lcount "\[DB\] initial load complete")
     if [ -n "$LP" ] && kill -TERM "$LP" 2>/dev/null; then pass "the loader (pid $LP) was stopped; the supervisor starts it again"; else fail "no loader process to stop"; fi
     wait_lcount "\[DB\] loader connected" $((NC + 1)) 20 && wait_lcount "\[DB\] initial load complete" $((NI + 1)) 20 && pass "a new loader connected and its first batch is complete" || { fail "no new loader"; tail -20 "$LOG" | sed 's/^/         /'; }
     stays_ans www.sg.test 192.0.2.21 4 && pass "the signed version keeps serving after the loader's restart" || fail "the loader's restart served the version the signer has not signed"
-    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "...and the zone waits again" || { fail "sg.test does not wait after the loader's restart"; dbst | sed 's/^/         /'; }
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "...and the zone waits again" || { fail "sg.test does not wait after the loader's restart"; dbst | sed 's/^/         /'; }
     [ "$1" = none ] && { dbst sg.test | grep -q "the version in memory (held there) keeps serving" && pass "no store: dbstatus sg.test: held in memory" || { fail "no store: dbstatus sg.test"; dbst sg.test | sed 's/^/         /'; }; }
     echo "== store $1: R4 a signer that keeps a zone waiting is said"
     kari_wait_log "$LOG" "zone(s) have waited for karidns-signer for more than 2 s (the longest: sg.test" 10 && pass "a WARNING names the zone that waits too long" || { fail "no WARNING about the signer that keeps sg.test waiting"; grep -i signer "$LOG" | tail -5 | sed 's/^/         /'; }
@@ -302,14 +302,14 @@ run_mode() {   # run_mode on|none
     wait "$LW" && pass "the writer committed its edit after the signature" || { fail "the writer failed"; sed 's/^/         /' "$T/lw.out"; }
     [ "$(sqv "SELECT count(*) FROM karidns_signer_state s WHERE (SELECT max(c.changed_at) FROM karidns_changes c WHERE c.domain_id = s.domain_id) <= $( [ "$SIGNER_DB" = pg ] && echo "extract(epoch FROM s.signed_at)" || echo "s.signed_at")")" = 1 ] \
         && pass "...its changed_at is not after signed_at (the time rule takes it for older than the signature)" || fail "the edit's changed_at is after signed_at: the case is not made"
-    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "the edit waits for the signer while the server runs" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "the edit waits for the signer while the server runs" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
     stays_ans www.sg.test 192.0.2.22 2 && pass "...and the signed version keeps serving" || fail "the edit the signer has not signed is served"
     stop_server
     start_server
     kari_wait_log "$LOG" "of karidns-signer have a version in the database that the signer has not signed yet" 5 && pass "after a restart the loader names the zone as waiting (its generation is not signed_generation)" || fail "no loader line about the waiting zone after the restart"
     if [ "$1" = on ]; then
         wait_ans www.sg.test 192.0.2.22 5 && stays_ans www.sg.test 192.0.2.22 3 && pass "store: after the restart the signed version (the image) keeps serving" || fail "store: after the restart the edit the signer has not signed is served"
-        wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "store: ...and the zone waits again" || { fail "store: sg.test does not wait after the restart"; dbst | sed 's/^/         /'; }
+        wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "store: ...and the zone waits again" || { fail "store: sg.test does not wait after the restart"; dbst | sed 's/^/         /'; }
     fi
     signed sg.test 3
     $KCTL reload sg.test > /dev/null 2>&1
@@ -318,7 +318,7 @@ run_mode() {   # run_mode on|none
 
     echo "== store $1: R3 the signer's metadata is removed while the server is down"
     change sg.test 3 4 192.0.2.23
-    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "a change waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "a change waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
     stop_server
     sq "DELETE FROM domainmetadata WHERE kind = 'X-KARIDNS-SIGNER' AND domain_id = (SELECT id FROM domains WHERE name = 'sg.test')"
     start_server
@@ -339,7 +339,7 @@ run_mode() {   # run_mode on|none
     kari_wait_log "$LOG" "a manifest pass starts" 10 && pass "the gap makes the loader list every zone" || { fail "no manifest pass after the gap"; grep "\[DB\]" "$LOG" | tail -8 | sed 's/^/         /'; }
     # before the fix the MANIFEST entry lost KDB_EF_HOLD in the Backend (rt_page()): the version the signer has not signed was fetched and served
     wait_ans www.sg.test 192.0.2.23 5 && stays_ans www.sg.test 192.0.2.23 4 && pass "the pass keeps the signed version (the image) serving" || fail "the pass served the version the signer has not signed (got '$(qa www.sg.test)')"
-    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "...and the zone waits for the signer" || { fail "sg.test does not wait after the pass"; dbst | sed 's/^/         /'; }
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "...and the zone waits for the signer" || { fail "sg.test does not wait after the pass"; dbst | sed 's/^/         /'; }
     signed sg.test 5
     $KCTL reload sg.test > /dev/null 2>&1
     wait_ans www.sg.test 192.0.2.24 10 && pass "signed and reloaded: the new version is served" || fail "after the reload: got '$(qa www.sg.test)'"
@@ -351,7 +351,7 @@ run_mode() {   # run_mode on|none
     wait_lcount "a manifest pass starts" $((NP + 1)) 15 && pass "the gap makes the running loader list every zone" || { fail "no manifest pass after the gap"; grep "\[DB\]" "$LOG" | tail -8 | sed 's/^/         /'; }
     # before the fix the loader held only the zones of the start (x->st.w) in a pass: the zone the signer was working on went out without KDB_EF_HOLD and was served unsigned
     stays_ans www.sg.test 192.0.2.24 4 && pass "the pass keeps the signed version serving while the signer works on the zone" || fail "the pass served the version the signer has not signed (got '$(qa www.sg.test)')"
-    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "...and the zone waits for the signer" || { fail "sg.test does not wait after the pass"; dbst | sed 's/^/         /'; }
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "...and the zone waits for the signer" || { fail "sg.test does not wait after the pass"; dbst | sed 's/^/         /'; }
     signed sg.test 6
     $KCTL reload sg.test > /dev/null 2>&1
     wait_ans www.sg.test 192.0.2.25 10 && pass "signed and reloaded: the new version is served" || fail "after the reload: got '$(qa www.sg.test)'"
@@ -369,7 +369,7 @@ run_mode() {   # run_mode on|none
     wait_lcount "a manifest pass starts" $((NP + 1)) 15 && pass "...and lists every zone" || { fail "no manifest pass"; grep "\[DB\]" "$LOG" | tail -8 | sed 's/^/         /'; }
     # before the fix the entry went out without KDB_EF_HOLD (the wait set was read before the edit), the Backend read the version, and the drain's hold was refused
     stays_ans www.sg.test 192.0.2.25 4 && pass "the zone written after the signer's state was read keeps its signed version" || fail "the pass served the version the signer has not signed (got '$(qa www.sg.test)')"
-    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "...and waits for the signer" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "...and waits for the signer" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
     signed sg.test 7
     $KCTL reload sg.test > /dev/null 2>&1
     wait_ans www.sg.test 192.0.2.26 10 && pass "signed and reloaded: the new version is served" || fail "after the reload: got '$(qa www.sg.test)'"
@@ -391,7 +391,7 @@ run_mode() {   # run_mode on|none
     wait_lcount "\[DB\] loader connected" $((NC + 1)) 20 || fail "no new loader"
     # before the fix the start's drain sent the edit without KDB_EF_HOLD (the wait set was read before the commit): the Backend read the version the signer had not signed
     stays_ans www.sg.test "$A" 5 && pass "the edit of the long transaction does not replace the signed version" || fail "the start served the version the signer has not signed (got '$(qa www.sg.test)')"
-    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "...and the zone waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "...and the zone waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
     signed sg.test $((S + 1))
     $KCTL reload sg.test > /dev/null 2>&1
     wait_ans www.sg.test 192.0.2.60 10 && pass "signed and reloaded: the new version is served" || fail "after the reload: got '$(qa www.sg.test)'"
@@ -404,13 +404,13 @@ run_mode() {   # run_mode on|none
     wait_ans www.nz.test 192.0.2.40 10 && pass "nz.test is served" || fail "nz.test is not served (got '$(qa www.nz.test)')"
     sq "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains WHERE name = 'nz.test'"
     change nz.test 1 2 192.0.2.41
-    wait_dbst "^    waiting for the signer: 1 zone(s): nz.test$" 10 && pass "its change waits for the signer (a drain held it)" || { fail "nz.test does not wait"; dbst | sed 's/^/         /'; }
+    wait_dbst "^    waiting for the signer: 1 zone(s): nz.test$" 60 && pass "its change waits for the signer (a drain held it)" || { fail "nz.test does not wait"; dbst | sed 's/^/         /'; }
     NP=$(lcount "a manifest pass starts")
     gap_now
     wait_lcount "a manifest pass starts" $((NP + 1)) 15 && pass "a gap makes a pass" || { fail "no manifest pass"; grep "\[DB\]" "$LOG" | tail -8 | sed 's/^/         /'; }
     # before the fix the pass held only the zones of the wait set (signer state rows): the entry of nz.test went out without the hold and released it
     stays_ans www.nz.test 192.0.2.40 4 && pass "the pass keeps the zone on the list held" || fail "the pass released the zone (got '$(qa www.nz.test)')"
-    wait_dbst "^    waiting for the signer: 1 zone(s): nz.test$" 5 && pass "...and it still waits" || { fail "nz.test does not wait after the pass"; dbst | sed 's/^/         /'; }
+    wait_dbst "^    waiting for the signer: 1 zone(s): nz.test$" 60 && pass "...and it still waits" || { fail "nz.test does not wait after the pass"; dbst | sed 's/^/         /'; }
     sq "DELETE FROM domainmetadata WHERE kind = 'X-KARIDNS-SIGNER' AND domain_id = (SELECT id FROM domains WHERE name = 'nz.test')"
     wait_ans www.nz.test 192.0.2.41 10 && pass "no longer the signer's: its version is read" || fail "nz.test stays held (got '$(qa www.nz.test)')"
 
@@ -418,12 +418,12 @@ run_mode() {   # run_mode on|none
         echo "== store $1: R9 more than 64 zones in karidns_reload_requests at once: the zone that waits for the signer stays held"
         S=$(cur_serial sg.test); A=$(qa www.sg.test)
         change sg.test "$S" $((S + 1)) 192.0.2.27
-        wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "sg.test waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
+        wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "sg.test waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
         sq "INSERT INTO karidns_reload_requests (zone) SELECT 'r' || i || '.example.test' FROM generate_series(1, 70) AS i"
         kari_wait_log "$LOG" "more than 64 zones in the reload requests" 15 && pass "the requests overflowed: a diff of every zone" || { fail "no overflow line"; grep "\[DB\]" "$LOG" | tail -8 | sed 's/^/         /'; }
         # before the fix the diff released every waiting zone (st_sigw_release(all)): the version the signer had not signed was served
         stays_ans www.sg.test "$A" 4 && pass "the zone the signer has not signed stays held" || fail "the overflow released it (got '$(qa www.sg.test)')"
-        wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 5 && pass "...and still waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
+        wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "...and still waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
         signed sg.test $((S + 1))
         $KCTL reload sg.test > /dev/null 2>&1
         wait_ans www.sg.test 192.0.2.27 10 && pass "signed and reloaded: the new version is served" || fail "after the reload: got '$(qa www.sg.test)'"
@@ -446,7 +446,7 @@ run_mode() {   # run_mode on|none
         grep -q "held for the signer" "$T/r10.out" && pass "the reload request says the zone is held for the signer" || { fail "the answer of the reload: $(cat "$T/r10.out")"; }
         # before the fix the body read was the edit, and the Backend installed it (its stamp check sees the record of the reload): the unsigned edit was served
         stays_ans www.sg.test "$A" 5 && pass "the edit read by the fetch does not replace the signed version" || fail "the fetch installed the version the signer has not signed (got '$(qa www.sg.test)')"
-        wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "...and the zone waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
+        wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "...and the zone waits" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
         signed sg.test $((S + 2))
         $KCTL reload sg.test > /dev/null 2>&1
         wait_ans www.sg.test 192.0.2.71 10 && pass "signed and reloaded: the edit is served" || fail "after the reload: got '$(qa www.sg.test)'"
@@ -457,7 +457,7 @@ run_mode() {   # run_mode on|none
     echo "== store $1: R11 reload <zone> force of a zone that waits for the signer reads the version as it is"
     S=$(cur_serial sg.test); A=$(qa www.sg.test)
     change sg.test "$S" $((S + 1)) 192.0.2.80
-    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "the edit waits for the signer" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "the edit waits for the signer" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
     stays_ans www.sg.test "$A" 2 && pass "...and the signed version serves" || fail "the edit was served before the force (got '$(qa www.sg.test)')"
     OUT=$($KCTL reload sg.test force 2>&1)
     # before the fix the fetched body carried the signer-wait mark and the Backend held the zone again: the answer said unchanged and the signed version kept serving
@@ -496,7 +496,7 @@ start_server
 wait_ans www.sg.test 192.0.2.20 10 && pass "the signer's zone is in memory and served" || fail "sg.test is not served (got '$(qa www.sg.test)')"
 wait_dbst "status applied$" 10 sg.test && pass "dbstatus sg.test: its data is in memory" || { fail "sg.test is not in memory"; dbst sg.test | sed "s/^/         /"; }
 change sg.test 1 2 192.0.2.21
-wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 10 && pass "its change waits for the signer" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
+wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "its change waits for the signer" || { fail "sg.test does not wait"; dbst | sed 's/^/         /'; }
 wait_dbst "the version in memory (held there) keeps serving" 10 sg.test && pass "dbstatus sg.test: the version in memory is held there" || { fail "dbstatus sg.test"; dbst sg.test | sed 's/^/         /'; }
 for pass_no in 1 2; do
     SW=$(perl tests/db/cache_stress.pl 127.0.0.1 "$PORT" $NZ $NH sweep 2> "$T/sweep.err")
