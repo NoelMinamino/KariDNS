@@ -289,9 +289,10 @@ static void check_ds_digest_type(kc_tally_t *t, int digest_type, int algorithm, 
                         rec_type, rec_name, digest_type,
                         KNOWN_DS_DIGESTS[i].name, KNOWN_DS_DIGESTS[i].status);
             }
-            /* BIND (ds_43.c) refuses a digest of the wrong length for the digest type */
+            /* BIND (ds_43.c) refuses a digest of the wrong length for the digest types SHA-1, SHA-256 and SHA-384; a GOST digest (type 3) of
+             * another length than 32 octets (RFC 5933 4) it takes, so the zone loads (only its deprecation is warned about above) */
             long got = hex_fields_octets(digest_fields, digest_count);
-            if (got >= 0 && got != KNOWN_DS_DIGESTS[i].octets)
+            if (got >= 0 && digest_type != 3 && got != KNOWN_DS_DIGESTS[i].octets)
                 kc_error(t, DC_ZONE_DS_DIGEST_LENGTH, "%s '%s': a %s digest is %d octets, found %ld (RFC 4034 5.1.4, RFC 4509 2, RFC 6605 5)\n",
                          rec_type, rec_name, KNOWN_DS_DIGESTS[i].name, KNOWN_DS_DIGESTS[i].octets, got);
             return;
@@ -960,6 +961,50 @@ static uint32_t lint_dup_hash(const dns_record_t *r, uint8_t *buf) {
     }
 #undef LINT_MIX
     return h;
+}
+
+/* a decimal number, signed and with a fraction where `sign` (the GPOS fields, RFC 1712 section 3) */
+static bool lint_decimal(const char *s, bool sign) {
+    if (!s) return false;
+    const char *p = s;
+    if (sign && (*p == '+' || *p == '-')) p++;
+    size_t digits = 0;
+    while (*p >= '0' && *p <= '9') { p++; digits++; }
+    if (sign && *p == '.') {
+        p++;
+        while (*p >= '0' && *p <= '9') { p++; digits++; }
+    }
+    return digits > 0 && *p == 0;
+}
+
+/* RDATA that breaks its RFC where BIND 9.20 takes it, so the zone loads (as in BIND) and karicheck warns: the size of a TLSA / SMIMEA hash
+ * (RFC 6698 2.1.3, dns_tlsa_data_size_ok()), the SVCB / HTTPS ohttp and tls-supported-groups values (dns_svcb_registry_check()), a GPOS field that
+ * is not a decimal number (RFC 1712 section 3; text only, as before: the octets of "\#" are not looked at) */
+static void lint_bind_loads(const zone_arena_t *arena, kc_tally_t *t) {
+    uint8_t *buf = NULL;
+    for (size_t i = 0; i < arena->count; i++) {
+        const dns_record_t *r = &arena->records[i];
+        if (!r->name) continue;
+        const uint16_t tc = r->type_code;
+        if (tc == 27) {
+            if (!r->generic_data && r->rdata_count == 3 && (!lint_decimal(r->rdata[0], true) || !lint_decimal(r->rdata[1], true) || !lint_decimal(r->rdata[2], true)))
+                kc_warning(t, DC_ZONE_GPOS_COORDINATE, "GPOS '%s': a longitude, latitude or altitude is not a decimal number (RFC 1712 section 3)\n", r->name);
+            continue;
+        }
+        if (tc != 52 && tc != 53 && tc != 64 && tc != 65) continue;
+        if (!buf && !(buf = malloc(65535))) return;
+        const long n = dns_record_canonical_rdata(r, buf, 65535);
+        if (n < 0) continue;   /* (the parser refused it) */
+        if (tc == 52 || tc == 53) {
+            if (!dns_tlsa_data_size_ok(buf, (size_t)n))
+                kc_warning(t, DC_ZONE_TLSA_DATA_LENGTH, "%s '%s': the data of matching type %u is %ld octets, not %d (RFC 6698 section 2.1.3)\n", r->type ? r->type : "TLSA", r->name,
+                           (unsigned)buf[2], n - 3, buf[2] == 1 ? 32 : 64);
+        } else {
+            const char *why = dns_svcb_registry_check(buf, (size_t)n);
+            if (why) kc_warning(t, DC_ZONE_SVCB_PARAM_VALUE, "%s '%s': %s\n", r->type ? r->type : "SVCB", r->name, why);
+        }
+    }
+    free(buf);
 }
 
 /* the same RR twice in one RRset (BIND check-dup-records: "<name>: <type>/<class> has duplicate rdata" at load).
@@ -1909,7 +1954,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                         kc_error(t, DC_ZONE_NAPTR_PREFERENCE_RANGE, "NAPTR preference '%s' out of range (0-65535) for name '%s' in zone '%s'\n",
                                 rdata[1], arena->records[i].name, domain);
                     }
-                    /* [T5] RFC 3403 §4.1: flags は [A-Za-z0-9] のみ許容 */
+                    /* [T5] RFC 3403 §4.1: flags は [A-Za-z0-9] のみ許容 (BIND 9.20 は検査せずゾーンを読む: 警告) */
                     const char *naptr_flags = rdata[2];
                     size_t naptr_flags_len = strlen(naptr_flags);
                     bool naptr_flags_ok = true;
@@ -1921,15 +1966,15 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                         }
                     }
                     if (!naptr_flags_ok) {
-                        kc_error(t, DC_ZONE_NAPTR_FLAGS, "NAPTR flags '%s' for name '%s' in zone '%s' must contain only "
+                        kc_warning(t, DC_ZONE_NAPTR_FLAGS, "NAPTR flags '%s' for name '%s' in zone '%s' must contain only "
                                 "[A-Za-z0-9] characters (RFC 3403 §4.1)\n",
                                 naptr_flags, arena->records[i].name, domain);
                     }
-                    /* [T5] RFC 3403 §4.1: regexp と replacement は同時に非空であってはならない */
+                    /* [T5] RFC 3403 §4.1: regexp と replacement は同時に非空であってはならない (BIND 9.20 は検査せずゾーンを読む: 警告) */
                     bool naptr_has_regexp = (strlen(rdata[4]) > 0);
                     bool naptr_has_replacement = (strlen(rdata[5]) > 0 && strcmp(rdata[5], ".") != 0);
                     if (naptr_has_regexp && naptr_has_replacement) {
-                        kc_error(t, DC_ZONE_NAPTR_REGEXP_REPLACEMENT, "NAPTR record for '%s' in zone '%s' sets both a regexp and a "
+                        kc_warning(t, DC_ZONE_NAPTR_REGEXP_REPLACEMENT, "NAPTR record for '%s' in zone '%s' sets both a regexp and a "
                                 "non-root replacement field; RFC 3403 section 4.1 requires exactly one of them to be empty\n",
                                 arena->records[i].name, domain);
                     }
@@ -1954,7 +1999,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                     }
                     const char *caa_tag = rdata[1];
                     size_t caa_tag_len = strlen(caa_tag);
-                    bool caa_tag_ok = (caa_tag_len >= 1 && caa_tag_len <= 15);
+                    bool caa_tag_ok = caa_tag_len >= 1;
                     for (size_t ti = 0; caa_tag_ok && ti < caa_tag_len; ti++) {
                         char c = caa_tag[ti];
                         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))
@@ -1962,9 +2007,13 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                     }
                     if (!caa_tag_ok) {
                         kc_error(t, DC_ZONE_CAA_TAG_SYNTAX, "CAA tag '%s' for name '%s' does not match RFC 8659 syntax "
-                                "(1-15 chars, [a-zA-Z0-9] only)\n",
+                                "([a-zA-Z0-9] only, at least one)\n",
                                 caa_tag, arena->records[i].name);
                     } else {
+                        /* RFC 6844 5.1: "SHOULD be no more than 15" (RFC 8659 4.1 sets no limit); BIND 9.20 takes any length up to 255: a warning */
+                        if (caa_tag_len > 15)
+                            kc_warning(t, DC_ZONE_CAA_TAG_LENGTH, "CAA tag '%s' for name '%s' is longer than 15 characters (RFC 6844 section 5.1)\n",
+                                       caa_tag, arena->records[i].name);
                         bool known_tag = (strcasecmp(caa_tag, "issue") == 0 ||
                                           strcasecmp(caa_tag, "issuewild") == 0 ||
                                           strcasecmp(caa_tag, "iodef") == 0 ||
@@ -1975,7 +2024,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                         if (!known_tag) {
                             bool is_critical = ((strtoul(rdata[0], NULL, 10) & 0x80) != 0);
                             if (is_critical) {
-                                kc_error(t, DC_ZONE_CAA_TAG_CRITICAL, "CAA record for '%s' has unknown tag '%s' with the critical flag set; "
+                                kc_warning(t, DC_ZONE_CAA_TAG_CRITICAL, "CAA record for '%s' has unknown tag '%s' with the critical flag set; "
                                         "RFC 8659 requires issuers to refuse issuance\n",
                                         arena->records[i].name, caa_tag);
                             } else {
@@ -2059,7 +2108,8 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
 
         // DSYNC (66, RFC 9859): validate RRtype mnemonic
         if (tcode == 66 && rcount >= 1 && !arena->records[i].generic_data) {
-            if (get_type_code(rdata[0]) == 0) {
+            uint16_t dsync_type;
+            if (!dns_rrtype_from_text(rdata[0], &dsync_type)) {
                 kc_warning(t, DC_ZONE_DSYNC_TYPE_UNKNOWN, "DSYNC record has unknown RRtype mnemonic '%s' for name '%s'\n",
                         rdata[0], arena->records[i].name);
             }
@@ -2226,6 +2276,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
     lint_cname_targets(in, domain, arena, t);
     lint_wildcard(in, arena, t);
     lint_dup_records(in, arena, t);
+    lint_bind_loads(arena, t);
     lint_mx_address(in, arena, t);
     lint_check_names(in, arena, t);
     lint_nsec3(domain, arena, t);

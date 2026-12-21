@@ -2711,6 +2711,9 @@ static void fill_std_fds(void) {
 
 int main(int argc, char **argv) {
     fill_std_fds();
+    /* the zone is read as dnssec-signzone and dnssec-verify read it: BIND's check of the NSEC3 owner is a check-names rule of named and
+     * named-checkzone (master.c DNS_MASTER_CHECKNAMES), which these tools do not turn on (measured: dnssec-verify 9.20.31 takes such an owner) */
+    zrows_nsec3_owner_check = false;
     if (argc < 2) { usage(stderr); return 1; }
     const char *cmd = argv[1];
     if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0 || strcmp(cmd, "help") == 0) { usage(stdout); return 0; }

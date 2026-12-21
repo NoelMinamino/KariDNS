@@ -1322,82 +1322,123 @@ record.
 as \fB\e#\fR, as a tinydns \fB:\fR line, in a transfer (AXFR/IXFR in), in an
 UPDATE and in a database zone; a record of a zone file or a database row that
 breaks it is an error of its line, and the zone is not loaded (the version in
-service stays), a transfer is rejected, an UPDATE gets FORMERR: A 4 octets, AAAA
-16, NID 10, L32 6, L64 10, EUI48 6, EUI64 8 (RFC 1035 \[u00A7]3.4.1, RFC 3596
-\[u00A7]2.2, RFC 6742 \[u00A7]2.1-2.3, RFC 7043 \[u00A7]3.1, \[u00A7]4.1); a DS,
-CDS, TA or DLV digest of type 1 (SHA-1) is 20 octets, of type 2 (SHA-256) 32 and
-of type 4 (SHA-384) 48 (RFC 4034 \[u00A7]5.1.4, RFC 4509 \[u00A7]2, RFC 6605
-\[u00A7]5); an SSHFP fingerprint of type 1 is 20 octets and of type 2 32 (RFC
-4255 \[u00A7]3.1.3, RFC 6594 \[u00A7]5); TLSA and SMIMEA data of matching type 1
-(SHA-256) is 32 octets and of type 2 (SHA-512) 64 (RFC 6698 \[u00A7]2.1.3, RFC
-8162 \[u00A7]2); a ZONEMD digest is at least 12 octets, and with the SIMPLE
-scheme 48 for SHA384 and 64 for SHA512 (RFC 8976 \[u00A7]2.2.3, \[u00A7]2.2.4);
-a CAA tag is 1 to 255 letters and digits (RFC 8659 \[u00A7]4.1); HINFO is two
-\fB<character\-string>\fRs (RFC 1035 \[u00A7]3.3.2), X25 one, ISDN one or two
-(RFC 1183 \[u00A7]3.1, \[u00A7]3.2), GPOS three (RFC 1712 \[u00A7]3), NINFO,
-SPF, AVC, RESINFO and WALLET one or more; LOC version 0 is 16 octets (RFC 1876
-\[u00A7]2); WKS, KEY, CERT, URI and CSYNC have their fixed fields (RFC 1035
-\[u00A7]3.4.2, RFC 2535 \[u00A7]3.1, RFC 4398 \[u00A7]2, RFC 7553 \[u00A7]4.5,
-RFC 7477 \[u00A7]2.1.1); the names in RRSIG and NSEC are not compressed (RFC
-4034 \[u00A7]3.1.7, \[u00A7]4.1.1), and RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY,
-CDNSKEY and DS have their RFC 4034 / RFC 5155 layout. KEY, DNSKEY, CDNSKEY and
-RKEY have a key (none for a KEY of the no-key flags, RFC 2535 \[u00A7]3.1.2; an
-RKEY has flags 0), RRSIG and SIG a signature, and an RRSIG signer has no more
-labels than its Labels field (RFC 4035 \[u00A7]5.3.1); the key or signature of
-algorithm 253 starts with an uncompressed name and of 254 with a length octet
-and a BER encoded OID of that length (RFC 4034 appendix A.1.1), as BIND 9.20
-checks them (\fBcheck_private()\fR). APL items fill the RDATA, with a prefix of
-0-32 and at most 4 octets for IPv4, 0-128 and 16 for IPv6, and no trailing zero
-octet (RFC 3123 \[u00A7]4); the IPSECKEY gateway has its type's size or is an
-uncompressed name (RFC 4025 \[u00A7]2); HIP has a HIT and a public key, and its
-rendezvous servers are uncompressed names (RFC 8005 \[u00A7]5); the AMTRELAY
-relay has its type's size or is an uncompressed name (RFC 8777 \[u00A7]4.2);
-DSYNC is RRtype, scheme, port and one uncompressed target (RFC 9859
-\[u00A7]2.1); TALINK is two uncompressed names
+service stays), a transfer is rejected, an UPDATE gets FORMERR (SERVFAIL for an
+IPSECKEY gateway type above 3, an NXT bit map and an NSEC3 owner, REFUSED for a
+compressed name in a key or signature of algorithm 253: the RCODEs of named
+9.20, which parses the whole request first). The rules are those of BIND 9.20's
+decoders (the \fBfromwire\fR functions of \fBlib/dns/rdata\fR): what BIND
+refuses in a zone, a transfer or an UPDATE is refused, and what it loads is
+loaded. A 4 octets, AAAA 16, NID 10, L32 6, L64 10, EUI48 6, EUI64 8 (RFC 1035
+\[u00A7]3.4.1, RFC 3596 \[u00A7]2.2, RFC 6742 \[u00A7]2.1-2.3, RFC 7043
+\[u00A7]3.1, \[u00A7]4.1); a DS, CDS, TA or DLV digest of type 1 (SHA-1) is 20
+octets, of type 2 (SHA-256) 32 and of type 4 (SHA-384) 48 (RFC 4034
+\[u00A7]5.1.4, RFC 4509 \[u00A7]2, RFC 6605 \[u00A7]5); an SSHFP fingerprint of
+type 1 is 20 octets and of type 2 32 (RFC 4255 \[u00A7]3.1.3, RFC 6594
+\[u00A7]5); TLSA and SMIMEA have their three fields and at least one octet of
+data (RFC 6698 \[u00A7]2.1, RFC 8162 \[u00A7]2); a ZONEMD digest is at least 12
+octets, 48 for SHA384 and 64 for SHA512 whatever the scheme (RFC 8976
+\[u00A7]2.2.3, \[u00A7]2.2.4; as BIND, which refuses the scheme 241 record of
+the example in RFC 8976 appendix A.3); a CAA tag is 1 to 255 letters and digits
+(RFC 8659 \[u00A7]4.1); HINFO is two \fB<character\-string>\fRs (RFC 1035
+\[u00A7]3.3.2), X25 one of at least 4 decimal digits, ISDN one or two (RFC 1183
+\[u00A7]3.1, \[u00A7]3.2), GPOS three (RFC 1712 \[u00A7]3), NINFO, SPF, AVC,
+RESINFO and WALLET one or more; LOC version 0 is 16 octets, its size and
+precisions a mantissa of 1-9 and an exponent of 0-9 (or 0), its latitude and
+longitude within 90 and 180 degrees (RFC 1876 \[u00A7]2); a WKS bit map has no
+trailing zero octet and at most 8192 octets (RFC 1035 \[u00A7]3.4.2); KEY and
+CSYNC have their fixed fields (RFC 2535 \[u00A7]3.1, RFC 7477 \[u00A7]2.1.1),
+CERT at least one octet of certificate (RFC 4398 \[u00A7]2), URI a target of at
+least one octet (RFC 7553 \[u00A7]4.5), SINK its meaning, coding and subcoding,
+DOA its fixed fields and a media type inside the RDATA
+(draft-durand-doa-over-dns-03 \[u00A7]3.1), ATMA its format and an address, of
+decimal digits for E.164 (format 1); NSAP, EID, NIMLOC, DHCID, OPENPGPKEY, HHIT
+and BRID are not empty; an NXT type bit map covers types 1-127 without trailing
+zero octets (RFC 2535 \[u00A7]5.2); a NAPTR regexp is empty or \fBdelim ERE
+delim replacement delim flags\fR with a valid extended regular expression, the
+flag \fBi\fR only and back references the ERE has groups for (RFC 3403
+\[u00A7]4.1, as BIND \fBtxt_valid_regex()\fR); the names in RRSIG and NSEC are
+not compressed (RFC 4034 \[u00A7]3.1.7, \[u00A7]4.1.1), and RRSIG, NSEC, NSEC3,
+NSEC3PARAM, DNSKEY, CDNSKEY and DS have their RFC 4034 / RFC 5155 layout. The
+owner of an NSEC3 starts with a base32hex hash of at most 39 octets (RFC 5155
+\[u00A7]3): named and named-checkzone refuse another one in a zone file ("bad
+owner name (check-names)", an error for \fBcheck\-names warn\fR too) and in a
+message, and so does KariDNS (\fBzone.nsec3.owner\fR; a transfer is rejected, an
+UPDATE gets SERVFAIL as from named). KariDNS does not read \fBcheck\-names\fR:
+with \fBcheck\-names ignore\fR named loads such a zone file, KariDNS does
+not. \fBkaridns\-signzone\fR reads zones as \fBdnssec\-signzone\fR does, without
+this check. KEY, DNSKEY, CDNSKEY and RKEY have a key (none for a KEY of the
+no-key flags, RFC 2535 \[u00A7]3.1.2; an RKEY has flags 0), RRSIG and SIG a
+signature, and an RRSIG signer has no more labels than its Labels field (RFC
+4035 \[u00A7]5.3.1); the key or signature of algorithm 253 starts with an
+uncompressed name and of 254 with a length octet and a BER encoded OID of that
+length (RFC 4034 appendix A.1.1), as BIND 9.20 checks them
+(\fBcheck_private()\fR). APL items fill the RDATA, with a prefix of 0-32 and at
+most 4 octets for IPv4, 0-128 and 16 for IPv6, and no trailing zero octet (RFC
+3123 \[u00A7]4); the IPSECKEY gateway type is 0-3, its gateway has the type's
+size or is an uncompressed name, and a public key of at least one octet follows
+(RFC 4025 \[u00A7]2; BIND: "not implemented", "unexpected end of input"); HIP
+has a HIT and a public key, and its rendezvous servers are uncompressed names
+(RFC 8005 \[u00A7]5); the AMTRELAY relay has its type's size or is an
+uncompressed name (RFC 8777 \[u00A7]4.2); DSYNC is RRtype, scheme, port and one
+uncompressed target (RFC 9859 \[u00A7]2.1); TALINK is two uncompressed names
 (draft-ietf-dnsop-dnssec-trust-history-02 \[u00A7]3, expired); SVCB and HTTPS
 have an uncompressed target and SvcParams in strictly increasing key order,
 \fBmandatory\fR lists keys that are in the record and not itself, \fBalpn\fR
 holds non-empty alpn-ids, \fBno\-default\-alpn\fR is empty and needs \fBalpn\fR,
 \fBport\fR is 2 octets, \fBipv4hint\fR / \fBipv6hint\fR non-empty lists of
 addresses, \fBdohpath\fR a relative URI template containing the variable
-\fBdns\fR (RFC 9461 \[u00A7]5), \fBohttp\fR empty (RFC 9540 \[u00A7]4), and
-\fBtls\-supported\-groups\fR (\fBkey9\fR) a non-empty list of unique 2-octet
-group numbers (draft-ietf-tls-key-share-prediction-05 \[u00A7]3.1; RFC 9460
-\[u00A7]2.2, \[u00A7]7, \[u00A7]8; \fBech\fR and other unknown keys are
-opaque). An IPSECKEY gateway type, an AMTRELAY relay type or an APL address
-family that is not defined takes any octets. A TXT with RDLENGTH 0 in a transfer
-or an UPDATE is not TXT RDATA (one or more strings, RFC 1035 \[u00A7]3.3.14):
-the transfer is rejected and the old zone kept, the UPDATE gets FORMERR, as in
-BIND. SIG and NXT from the wire may have compressed names (RFC 3597 \[u00A7]4: a
-receiver SHOULD decompress them): they are written out in full and kept so; as
-\fB\e#\fR a pointer is an error. A digest type, fingerprint type, matching type,
-hash algorithm or LOC version that is not listed takes any size, and an unknown
-type any octets. BIND 9.20 refuses the DS, SSHFP and CAA cases as well
-(\fBds_43.c\fR, \fBsshfp_44.c\fR, \fBcaa_257.c\fR); it does not check the TLSA /
-SMIMEA hash sizes, which KariDNS does. \fBkaricheck zone\fR reports each
+\fBdns\fR (RFC 9461 \[u00A7]5; RFC 9460 \[u00A7]2.2, \[u00A7]7, \[u00A7]8;
+\fBech\fR and other unknown keys are opaque). \fBohttp\fR (\fBkey8\fR, RFC 9540
+\[u00A7]4) and \fBtls\-supported\-groups\fR (\fBkey9\fR,
+draft-ietf-tls-key-share-prediction-05 \[u00A7]3.1), which BIND 9.20 does not
+know, take any value as in BIND; \fBkaricheck zone\fR warns about an \fBohttp\fR
+that is not empty and a \fBtls\-supported\-groups\fR that is not a non-empty
+list of unique 2-octet groups (\fBzone.svcb.param\-value\fR). A zone file writes
+them \fBkey8\fR and \fBkey9\fR: BIND 9.20 refuses the names (syntax error) and
+so does KariDNS; PowerDNS data keeps the names and their rules (PowerDNS 5.1
+knows the keys: such a value is refused there, by the loader and by
+\fBkaridns\-zone import\fR). \fBkey65535\fR (reserved, RFC 9460 \[u00A7]14.3.2)
+is taken, as in BIND. An AMTRELAY relay type or an APL address family that is
+not defined takes any octets. A TXT with RDLENGTH 0 in a transfer or an UPDATE
+is not TXT RDATA (one or more strings, RFC 1035 \[u00A7]3.3.14): the transfer is
+rejected and the old zone kept, the UPDATE gets FORMERR, as in BIND. SIG and NXT
+from the wire may have compressed names (RFC 3597 \[u00A7]4: a receiver SHOULD
+decompress them): they are written out in full and kept so; as \fB\e#\fR a
+pointer is an error. A digest type, fingerprint type, matching type, hash
+algorithm or LOC version that is not listed takes any size, and an unknown type
+any octets. The size of a TLSA / SMIMEA hash (matching type 1, SHA-256, 32
+octets; 2, SHA-512, 64; RFC 6698 \[u00A7]2.1.3) is not checked at load, as BIND
+9.20 does not check it: \fBkaricheck zone\fR warns
+(\fBzone.tlsa.data\-length\fR). \fBkaricheck zone\fR reports each error
 (\fBzone.ds.digest\-length\fR, \fBzone.sshfp.fingerprint\-length\fR,
-\fBzone.caa.tag\-syntax\fR, \fBzone.zonemd.digest\-length\fR,
-\fBzone.tlsa.data\-length\fR; a text form the parser refuses is
-\fBzone.syntax\fR). A text APL item that is not \fB[!]family:address/prefix\fR
-(family 1 or 2, a prefix in range, RFC 3123 \[u00A7]5) is an error of its line,
-\fBzone.apl.item\fR, as the same RDATA is refused in the other forms; an APL
-with no items is valid. More generally, a text record whose RDATA cannot be
-written in wire form for its type (an MX without a name, a TXT without a string,
-TLSA data that is not hex, a number out of range, ...) is an error of its line,
-\fBzone.rdata.unencodable\fR (BIND refuses such a zone too). At the first start
-the zone is not loaded and answers SERVFAIL until it is reloaded; at a reload
-the version served before stays, \fBkarictl reload\fR says that the zone failed,
-and the log names the zone and \fBfile:line\fR (\fBoffset=\fR is the byte offset
-in that file). tinydns data lines do not pass the text parser and still leave
-such a record out; an UPDATE or a transfer with such an RR is refused as a
-whole. Text RDATA that the encoder used to take although its type does not allow
-it is an error of its line too: an X25 address that is not decimal digits
-(\fBzone.x25.address\fR, RFC 1183 \[u00A7]3.1), a GPOS longitude, latitude or
-altitude that is not a decimal number (\fBzone.gpos.coordinate\fR, RFC 1712
-\[u00A7]3), a type of an RRSIG, NSEC, NSEC3 or CSYNC that is neither a mnemonic
-nor \fBTYPEnnn\fR (\fBzone.rdata.type\-name\fR, RFC 4034 \[u00A7]3.2,
-\[u00A7]4.2, RFC 3597 \[u00A7]5), and an A6 without its address suffix or prefix
-name (\fBzone.a6.fields\fR, RFC 2874 \[u00A7]3.1.1).
+\fBzone.caa.tag\-syntax\fR, \fBzone.zonemd.digest\-length\fR; a text form the
+parser refuses is \fBzone.syntax\fR). A text APL item that is not
+\fB[!]family:address/prefix\fR (family 1 or 2, a prefix in range, RFC 3123
+\[u00A7]5) is an error of its line, \fBzone.apl.item\fR, as the same RDATA is
+refused in the other forms; an APL with no items is valid. More generally, a
+text record whose RDATA cannot be written in wire form for its type (an MX
+without a name, a TXT without a string, TLSA data that is not hex, a number out
+of range, ...) is an error of its line, \fBzone.rdata.unencodable\fR (BIND
+refuses such a zone too). At the first start the zone is not loaded and answers
+SERVFAIL until it is reloaded; at a reload the version served before stays,
+\fBkarictl reload\fR says that the zone failed, and the log names the zone and
+\fBfile:line\fR (\fBoffset=\fR is the byte offset in that file). tinydns data
+lines do not pass the text parser and still leave such a record out; an UPDATE
+or a transfer with such an RR is refused as a whole. Text RDATA that the encoder
+used to take although its type does not allow it is an error of its line too: an
+X25 address that is not decimal digits (\fBzone.x25.address\fR, RFC 1183
+\[u00A7]3.1), a type of an RRSIG, NSEC, NSEC3 or CSYNC that is neither a
+mnemonic nor \fBTYPEnnn\fR (\fBzone.rdata.type\-name\fR, RFC 4034 \[u00A7]3.2,
+\[u00A7]4.2, RFC 3597 \[u00A7]5), an A6 without its address suffix or prefix
+name (\fBzone.a6.fields\fR, RFC 2874 \[u00A7]3.1.1), and, as BIND 9.20 refuses
+them: base64 after the \fB=\fR padding (\fBAQ== AQ==\fR), an EUI48 / EUI64 that
+is not \fBxx\-xx\-...\fR (RFC 7043 \[u00A7]3.2, \[u00A7]4.2), an NSEC3 /
+NSEC3PARAM salt or a HIP HIT of an odd number of hex digits, a URI target that
+is not a quoted string (RFC 7553 \[u00A7]4.4), an NXT type that is unknown, 0 or
+above 127. A DSYNC RRtype may be a mnemonic, \fBTYPEnnn\fR or a decimal number
+(RFC 9859 \[u00A7]2.2, as BIND). A GPOS longitude, latitude or altitude that is
+not a decimal number (RFC 1712 \[u00A7]3) is a warning
+(\fBzone.gpos.coordinate\fR), as BIND loads it.
 .IP \(bu 2
 \fB\fB\e# <length> <hex>\fB\fR (RFC 3597 \[u00A7]5): the hex digits may be split
 over any number of tokens, for every type, as far as the limit of a record line

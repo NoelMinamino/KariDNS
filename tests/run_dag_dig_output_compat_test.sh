@@ -60,7 +60,7 @@ g2 GID \# 4 000003e9
 un UNSPEC \# 2 0102
 nu NULL \# 2 dead
 nk KEY NOKEY|HOST DNSSEC DSA
-sv SVCB 1 . alpn=h2 ohttp tls-supported-groups=29,23
+sv SVCB 1 . alpn=h2 key8 key9="\000\029\000\023"
 EOF
 # the comments of the key types (BIND 9.20 generic_totext_key()): BIND's algorithm names, the name / OID of the private algorithms
 # (RFC 4034 appendix A.1.1), the key id of dst_region_computeid() (appendix B for algorithm 1 too), "revoked KSK"
@@ -200,7 +200,7 @@ run nk.rr9.test KEY +noall +answer;        has "nk.rr9.test. 300 IN KEY 49664 3 
 run nk.rr9.test KEY +multiline +noall +answer; has "nk.rr9.test. 300 IN KEY 49664 3 3" && hasnt "(" && hasnt "key id" && ok
 run nk.rr9.test KEY +short;                lines 1 && has "49664 3 3" && ok
 run nk.rr9.test KEY +nocrypto +noall +answer; has "IN KEY 49664 3 3" && hasnt "key id" && ok
-# ohttp (RFC 9540) and tls-supported-groups (key 9): dig 9.20 has no names for them
+# ohttp (RFC 9540) and tls-supported-groups (key 9): dig 9.20 has no names for them (a zone file writes them key8 / key9, as BIND needs)
 run sv.rr9.test SVCB +noall +answer;       has 'sv.rr9.test. 300 IN SVCB 1 . alpn="h2" key8 key9="\000\029\000\023"' && ok
 
 echo "=== search list (D-14) ==="

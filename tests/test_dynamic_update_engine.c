@@ -1627,10 +1627,11 @@ static void test_update_prescan_errors(void) {
 
     /* KEY / DNSKEY as BIND 9.20 decodes them (key_25.c, check_private(): RFC 4034 appendix A.1.1): a key of algorithm 253 that does not start
      * with an uncompressed name, of 254 without its OID, a DNSKEY without a key, a KEY of no key with a key: FORMERR (the valid add before it
-     * is not applied); the valid private keys are taken */
+     * is not applied); the valid private keys are taken (a compressed name of algorithm 253: BIND's decoder says "disallowed", which named 9.20.31
+     * answers REFUSED, dns_result_torcode()) */
     {
         static const struct { uint16_t type; uint8_t rd[12]; uint16_t len; int rc; } pk[] = {
-            { 48, { 1, 0, 3, 253, 0x40 }, 5, 1 },                     { 48, { 1, 0, 3, 253, 0xc0, 0x0c }, 6, 1 },
+            { 48, { 1, 0, 3, 253, 0x40 }, 5, 1 },                     { 48, { 1, 0, 3, 253, 0xc0, 0x0c }, 6, 5 },
             { 48, { 1, 0, 3, 254, 5, 6, 3, 0x2a, 0x86, 0x80 }, 10, 1 }, { 48, { 1, 0, 3, 13 }, 4, 1 },
             { 25, { 0xc1, 0, 3, 13, 1, 2 }, 6, 1 },                    { 60, { 1, 0, 3, 253, 0x40 }, 5, 1 },
             { 48, { 1, 0, 3, 253, 1, 'p', 0, 1, 2 }, 9, 0 },          { 48, { 1, 0, 3, 254, 5, 6, 3, 0x2a, 0x86, 0x48, 1 }, 11, 0 },

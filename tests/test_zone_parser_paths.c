@@ -133,10 +133,10 @@ static const char *const OK_LINES[] = {
     /* R-22 a/b: type and class mnemonics are case-insensitive (RFC 1035 2.3.3), CLASSnn per RFC 3597 5 */
     "in a 192.0.2.1", "IN a 192.0.2.1", "In A 192.0.2.1", "IN Mx 10 m.example.", "IN txt \"x\"",
     "CLASS1 A 192.0.2.1", "class3 TXT \"chaos\"", "HS TXT \"hesiod\"", "CLASS42 TYPE65280 \\# 2 0102",
-    /* RFC 4025 3.1: gateway type 0 is written as "."; the public key is optional */
+    /* RFC 4025 3.1: gateway type 0 is written as "."; a public key is there (RFC 4025 2.4 lets algorithm 0 have none, BIND 9.20 refuses it:
+     * fromtext_ipseckey() reads one base64 octet at least, test_readme_type_wire()) */
     "IN IPSECKEY 10 0 2 . AQNRU3mG7TVTO2BkR47usntb102uFJtugbo6BSGvgqt4AQ==",
     "IN IPSECKEY 10 0 1 . AQNR",
-    "IN IPSECKEY 10 1 0 192.0.2.38",
     /* D-08: SINK (draft-ietf-dnsind-kitchen-sink-02 3): meaning coding subcoding base64 */
     "IN SINK 1 2 3 AQIDBAUG",
     "IN SINK 1 2 3 AQID BAUG",
@@ -398,7 +398,9 @@ static bool line_has_non_in_class(const char *line) {
 
 static void zt_load_line(zt_t *z, const char *line) {
     char text[4096];
-    snprintf(text, sizeof(text), "%st1 %s\n", line_has_non_in_class(line) ? "$ORIGIN example.\n$TTL 300\n" : SOA_HEAD, line);
+    /* (the owner of an NSEC3 is a base32hex label, RFC 5155 3: "t0", which "t1" is not) */
+    snprintf(text, sizeof(text), "%s%s %s\n", line_has_non_in_class(line) ? "$ORIGIN example.\n$TTL 300\n" : SOA_HEAD,
+             strstr(line, "NSEC3 ") ? "t0" : "t1", line);
     zt_load(z, text);
 }
 
@@ -412,7 +414,7 @@ static void test_all_types_parse_and_serialize(void) {
         zt_load_line(&z, OK_LINES[i]);
         if (z.rc < 0) { fprintf(stderr, "parse failed: %s (%s)\n", OK_LINES[i], z.err.error_message); assert(0); }
         dns_record_t *r = &z.arena.records[z.arena.count - 1];
-        assert(strcasecmp(r->name, "t1.example.") == 0);
+        assert(strcasecmp(r->name, r->type_code == 50 ? "t0.example." : "t1.example.") == 0);
         uint8_t wire[4096];
         const uint8_t *rd;
         size_t rdlen;
@@ -1531,8 +1533,16 @@ static void test_d08_readme_types(void) {
     expect_rdata("IN ATMA 39.246f", aesa, sizeof(aesa));
     static const uint8_t ipsec0[] = { 10, 0, 1, 0x01, 0x03, 0x51 };          /* no gateway octets (RFC 4025 2.3) */
     expect_rdata("IN IPSECKEY 10 0 1 . AQNR", ipsec0, sizeof(ipsec0));
-    static const uint8_t ipsec_nokey[] = { 10, 1, 0, 192, 0, 2, 38 };        /* public key omitted (RFC 4025 3.1) */
-    expect_rdata("IN IPSECKEY 10 1 0 192.0.2.38", ipsec_nokey, sizeof(ipsec_nokey));
+    /* the public key omitted (RFC 4025 2.4: algorithm 0): BIND 9.20 refuses it ("unexpected end of input"), as text and as "\#" */
+    {
+        zt_t zk;
+        zt_load_line(&zk, "IN IPSECKEY 10 1 0 192.0.2.38");
+        assert(zk.rc < 0);
+        zt_free(&zk);
+        zt_load_line(&zk, "IN IPSECKEY \\# 7 0a0100c0000226");
+        assert(zk.rc < 0);
+        zt_free(&zk);
+    }
     printf("  -> README type wire formats passed.\n");
 }
 
@@ -1600,13 +1610,11 @@ static void test_x38_wks_port_names(void) {
 /* re-audit L-2: the text paths ask dns_rdata_has_structure_rule() whether a type has rules, not an empty RDATA (an APL of no items is valid,
  * RFC 3123 4, so APL was skipped).  The predicate and the switch of dns_rdata_structure_check() agree for every type; text APL is checked */
 /* Text RDATA that the encoder took although it is not what the text form of its type allows (X25 with other than digits, GPOS that is no number, a type name that
- * is none, an A6 without its prefix name): an error of the line with the karicheck code of the rule, and the good forms stay good */
+ * is none, an A6 without its prefix name): an error of the line with the karicheck code of the rule, and the good forms stay good (GPOS: BIND 9.20 loads it) */
 static void test_text_rdata_invalid_codes(void) {
     printf("[TEST] Zone parser: text RDATA that is accepted but invalid is refused at its line...\n");
     static const struct { const char *line; int code; } bad[] = {
         { "IN X25 \"31106abc\"", DC_ZONE_X25_ADDRESS }, { "IN X25 \"\"", DC_ZONE_X25_ADDRESS }, { "IN X25 \"123\"", DC_ZONE_X25_ADDRESS },
-        { "IN GPOS x y z", DC_ZONE_GPOS_COORDINATE }, { "IN GPOS 1 2.3.4 0", DC_ZONE_GPOS_COORDINATE }, { "IN GPOS - 0 0", DC_ZONE_GPOS_COORDINATE },
-        { "IN GPOS 1 2 3a", DC_ZONE_GPOS_COORDINATE }, { "IN GPOS 1 2 ''", DC_ZONE_GPOS_COORDINATE },
         { "IN RRSIG BOGUSTYPE 13 2 3600 20300101000000 20200101000000 12345 example. AAAA", DC_ZONE_RDATA_TYPE_NAME },
         { "IN NSEC next.example. A BOGUSTYPE", DC_ZONE_RDATA_TYPE_NAME }, { "IN NSEC next.example. TYPEX", DC_ZONE_RDATA_TYPE_NAME }, { "IN NSEC next.example. TYPE", DC_ZONE_RDATA_TYPE_NAME },
         { "IN NSEC3 1 0 10 aabbccdd 2t7b4g4vsa5smi47k61mv5bv1a22bojr A BOGUSTYPE", DC_ZONE_RDATA_TYPE_NAME },
@@ -1617,7 +1625,7 @@ static void test_text_rdata_invalid_codes(void) {
     zt_t z;
     for (size_t i = 0; i < N(bad); i++) {
         char text[512];
-        snprintf(text, sizeof(text), "%sbad %s\n", SOA_HEAD, bad[i].line);
+        snprintf(text, sizeof(text), "%sb0 %s\n", SOA_HEAD, bad[i].line);   /* (b0: a base32hex label, as the owner of an NSEC3 is) */
         zt_load(&z, text);
         if (z.rc >= 0 || z.err.diag_code != bad[i].code || !z.err.error_message) {
             fprintf(stderr, "'%s': rc %d, code %d (want %d)\n", bad[i].line, z.rc, z.err.diag_code, bad[i].code);
@@ -1629,7 +1637,9 @@ static void test_text_rdata_invalid_codes(void) {
     static const uint8_t a6_128[] = { 0x80, 6, 'p', 'r', 'e', 'f', 'i', 'x', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0 };
     expect_rdata("IN A6 128 prefix.example.", a6_128, sizeof(a6_128));
     const char *const good[] = { "IN X25 \"311061700956\"", "IN GPOS -32.6882 116.8652 10.0", "IN GPOS 0 0 0", "IN GPOS +180 -90.0 -12", "IN NSEC next.example. A TYPE65534 RRSIG", "IN NSEC next.example. A TYPE0",
-                                 "IN CSYNC 66 3 A TYPE99", "IN A6 0 2001:db8::1", "IN A6 64 ::1:2:3:4 prefix.example.", "IN A6 128 ::1", "IN X25 \"1234\"" };
+                                 "IN CSYNC 66 3 A TYPE99", "IN A6 0 2001:db8::1", "IN A6 64 ::1:2:3:4 prefix.example.", "IN A6 128 ::1", "IN X25 \"1234\"",
+                                 /* a GPOS field that is no number loads, as in BIND 9.20 (karicheck warns: zone.gpos.coordinate) */
+                                 "IN GPOS x y z", "IN GPOS 1 2.3.4 0", "IN GPOS - 0 0", "IN GPOS 1 2 3a", "IN GPOS 1 2 ''" };
     for (size_t i = 0; i < N(good); i++) {
         zt_load_line(&z, good[i]);
         ASSERT_PARSED(&z);
@@ -2854,7 +2864,7 @@ static void test_low_l4_wire_encoders(void) {
     refused("SVCB 1 svc.example. alpn=h2 foo");
     refused("SVCB 1 svc.example. key=x");
     refused("SVCB 1 svc.example. key+1=x");
-    refused("SVCB 1 svc.example. key65535=x");
+    assert(line_rdata_hex("SVCB 1 svc.example. key65535=x") != NULL);   /* (reserved, RFC 9460 14.3.2; BIND 9.20 takes it) */
     refused("SVCB 1 svc.example. mandatory=alnp alpn=h2");
     assert(line_rdata_hex("SVCB 1 svc.example. alpn=h2 key667=hello") != NULL);
     assert(line_rdata_hex("SVCB 1 svc.example. mandatory=key667 key667=hello") != NULL);

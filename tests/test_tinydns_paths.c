@@ -299,7 +299,8 @@ static void test_generic_and_unknown(void) {
 }
 
 /* ---------------------------------------------------------------- 3b. generic line == "\#" */
-/* the zone parser's verdict on "x.example.com. 300 IN <type> <rdata text>" (wire_out: the record's RDATA in wire form, if not NULL) */
+/* the zone parser's verdict on "h0.example.com. 300 IN <type> <rdata text>" (wire_out: the record's RDATA in wire form, if not NULL; the owner is a
+ * base32hex label, which an NSEC3 needs, RFC 5155 3) */
 static bool zone_line_ok(const char *rdtext, uint16_t type, uint8_t *wire_out, size_t *wire_len) {
     zone_arena_t a;
     zone_arena_init(&a);
@@ -309,7 +310,7 @@ static bool zone_line_ok(const char *rdtext, uint16_t type, uint8_t *wire_out, s
     size_t cap = strlen(rdtext) + 128;
     char *buf = arena_alloc(&a, cap);
     assert(buf);
-    snprintf(buf, cap, "x.example.com. 300 IN %s %s\n", dns_type_to_string(type), rdtext);
+    snprintf(buf, cap, "h0.example.com. 300 IN %s %s\n", dns_type_to_string(type), rdtext);
     bool ok = parse_zone_fast(buf, strlen(buf), &a, &ctx) >= 0 && a.count == 1 && a.records[0].type_code == type;
     if (ok && wire_out) {
         const dns_record_t *r = &a.records[0];
@@ -351,7 +352,7 @@ static bool wire_accepts(uint16_t type, const uint8_t *rd, size_t len) {
 static bool generic_paths_agree(uint16_t type, const uint8_t *rd, size_t len, bool *accepted) {
     char *td = malloc(len * 4 + 128), *hx = malloc(len * 2 + 32);
     assert(td && hx);
-    int o = snprintf(td, len * 4 + 128, ":x.example.com:%u:", (unsigned)type);
+    int o = snprintf(td, len * 4 + 128, ":h0.example.com:%u:", (unsigned)type);
     for (size_t i = 0; i < len; i++) o += sprintf(td + o, "\\%03o", rd[i]);
     strcpy(td + o, ":300");
     o = snprintf(hx, len * 2 + 32, "\\# %zu ", len);
@@ -387,9 +388,17 @@ static void test_structure_rules_agree(void) {
         { 32769, "1 8 1 aabb", false },      { 32768, "1 8 1 " H20, true },
         { 44, "1 1 " H20, true },            { 44, "1 1 " H32, false },         { 44, "1 2 " H32, true },
         { 44, "1 2 " H20, false },           { 44, "1 9 aabb", true },
-        { 52, "3 1 1 " H32, true },          { 52, "3 1 1 " H20, false },       { 52, "3 1 2 " H32 H32, true },
-        { 52, "3 1 2 " H32, false },         { 52, "3 1 0 aabb", true },        { 52, "3 1 7 aabb", true },
-        { 53, "3 1 1 aabb", false },         { 53, "3 1 1 " H32, true },
+        /* TLSA / SMIMEA: any data of one octet or more, as BIND 9.20 takes it (the hash size of matching type 1 / 2 is a karicheck warning) */
+        { 52, "3 1 1 " H32, true },          { 52, "3 1 1 " H20, true },        { 52, "3 1 2 " H32 H32, true },
+        { 52, "3 1 2 " H32, true },          { 52, "3 1 0 aabb", true },        { 52, "3 1 7 aabb", true },
+        { 53, "3 1 1 aabb", true },          { 53, "3 1 1 " H32, true },
+        /* CERT: one octet of certificate at least; URI: a target of one octet at least; IPSECKEY: a public key (BIND 9.20) */
+        { 37, "1 1 8 AQ==", true },          { 256, "1 1 \"x\"", true },        { 256, "1 1 \"\"", false },
+        { 45, "10 0 2 . AQ==", true },       { 45, "10 0 2 .", false },
+        /* X25 of fewer than 4 digits, NXT of a type above 127, a NAPTR regexp BIND refuses, LOC beyond 90 degrees (fromwire / fromtext of BIND 9.20) */
+        { 19, "123", false },                { 30, "n.example.com. A TYPE128", false },
+        { 35, "100 10 \"u\" \"E2U+sip\" \"!^(.*$!x!\" .", false },     { 35, "100 10 \"u\" \"E2U+sip\" \"!^(.*)$!\\\\1!\" .", true },
+        { 35, "100 10 \"u\" \"E2U+sip\" \"!^.*$!\\\\1!\" .", false },
         { 257, "0 issue \"ca.example\"", true }, { 257, "0 iss-ue \"ca.example\"", false }, { 257, "128 tbs \"x\"", true },
         { 13, "\"cpu\" \"os\"", true },      { 13, "\"cpu\"", false },          { 13, "\"a\" \"b\" \"c\"", false },
         { 19, "311061700956", true },        { 20, "\"150862028003217\" \"004\"", true },
@@ -451,7 +460,7 @@ static void test_structure_rules_agree(void) {
         memset(&err, 0, sizeof(err));
         parse_context_t ctx = { .base_dir = ".", .default_origin = "example.com.", .is_standalone_mode = true, .err_out = &err };
         char line[512];
-        snprintf(line, sizeof(line), "x.example.com. 300 IN %s %s\n", dns_type_to_string(C[i].type), C[i].text);
+        snprintf(line, sizeof(line), "h0.example.com. 300 IN %s %s\n", dns_type_to_string(C[i].type), C[i].text);
         char *buf = arena_strdup(&a, line);
         assert(buf && parse_zone_fast(buf, strlen(buf), &a, &ctx) >= 0 && a.count == 1);
         char why[400];
@@ -474,8 +483,21 @@ static void test_structure_rules_agree(void) {
         /* APL (RFC 3123 4): a trailing zero octet, AFDLENGTH 5 for IPv4, prefix 33, a cut item; another family takes any AFDPART */
         { 42, "00011802c0a8", true }, { 42, "00011002c000", false }, { 42, "000120050102030405", false }, { 42, "0001210101", false },
         { 42, "000118", false }, { 42, "0003080200ff", true },
-        /* IPSECKEY (RFC 4025 2): a compressed gateway name, a short IPv4 gateway; gateway type 9 is taken */
-        { 45, "0a0302c00c", false }, { 45, "0a0102c000", false }, { 45, "0a0902aabbcc", true },
+        /* IPSECKEY (RFC 4025 2): a compressed gateway name, a short IPv4 gateway, no public key; gateway type 9 is "not implemented" in BIND 9.20 */
+        { 45, "0a0302c00c", false }, { 45, "0a0102c000", false }, { 45, "0a0902aabbcc", false }, { 45, "0a000201", true }, { 45, "0a0002", false },
+        { 45, "0a0102c0000226", false }, { 45, "0a030200", false }, { 45, "0a030200aa", true },
+        /* the types BIND 9.20 reads a minimum of: CERT 6, URI 5, SINK 3, DOA 10 with its media type inside, ATMA 2 (E.164 digits), not empty
+         * NSAP / EID / NIMLOC / DHCID / OPENPGPKEY / HHIT / BRID; WKS without a zero last octet; LOC sizes and coordinates; NXT bit maps; X25 digits */
+        { 37, "0001000108", false }, { 37, "000100010801", true }, { 256, "00010001", false }, { 256, "0001000178", true },
+        { 40, "0100", false }, { 40, "010000", true }, { 259, "000000000000000000", false }, { 259, "00000000000000000000", true },
+        { 259, "000000000000000000056161", false }, { 34, "01", false }, { 34, "013161", false }, { 34, "013132", true }, { 34, "02ff", true },
+        { 22, "", false }, { 31, "", false }, { 32, "", false }, { 49, "", false }, { 61, "", false }, { 67, "", false }, { 68, "", false },
+        { 11, "c000020106" "4000", false }, { 11, "c000020106" "4001", true },
+        { 29, "00a3161389170e1070be15f000989a68", false }, { 29, "003316138917 0e1070be15f000989a68", true }, { 29, "003316 13ff170e1070be15f000989a68", false },
+        { 30, "016100c0", false }, { 30, "01610040" "00", false }, { 30, "0161000040", true },
+        { 19, "03313233", false }, { 19, "0431326134", false }, { 19, "0431323334", true },
+        /* ZONEMD: a SHA384 digest of 20 octets is refused whatever the scheme (BIND 9.20) */
+        { 63, "00000001f101" "0123456789abcdef0123456789abcdef01234567", false },
         /* HIP (RFC 8005 5): an empty HIT, a compressed rendezvous server */
         { 55, "000200010aaa", false }, { 55, "010200010aaac00c", false }, { 55, "010200010aaa0372767300", true },
         /* SVCB (RFC 9460 2.2, 7, 8): keys out of order, twice, mandatory with key 0, an empty alpn-id, a 3-octet port,
@@ -500,10 +522,10 @@ static void test_structure_rules_agree(void) {
         /* DSYNC (RFC 9859 2.1): octets after the target, a cut target; TALINK: one name */
         { 66, "003b0114e900ff", false }, { 66, "003b0114e903", false }, { 66, "003b0114e900", true }, { 58, "00", false }, { 58, "0000", true },
         /* the octets of the refused text cases above: a SHA-1 DS digest of 21 octets, a SHA-256 CDS digest of 10 (the fuzz_zone_image
-         * find), an SSHFP SHA-1 fingerprint of 2, TLSA SHA-256 data of 2, a CAA tag with '-', HINFO with three strings, a ZONEMD
+         * find), an SSHFP SHA-1 fingerprint of 2, TLSA SHA-256 data of 2 (taken: BIND 9.20), a CAA tag with '-', HINFO with three strings, a ZONEMD
          * digest of 2 */
         { 43, "303908010123456789012345678901234567890123456789aa", false }, { 59, "303908020123456789abcdef0123", false },
-        { 44, "0101aabb", false }, { 52, "030101aabb", false }, { 257, "00066973732d75656361", false }, { 13, "016101620163", false },
+        { 44, "0101aabb", false }, { 52, "030101aabb", true }, { 257, "00066973732d75656361", false }, { 13, "016101620163", false },
         { 63, "000000010101aabb", false },
         /* KEY / DNSKEY / RKEY / CDNSKEY / RRSIG / SIG as BIND 9.20 decodes them: no key, no signature, a KEY of no key with a key, an RKEY
          * with flags, the private algorithms (RFC 4034 appendix A.1.1), an RRSIG signer of more labels than the Labels field */

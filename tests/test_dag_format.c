@@ -371,7 +371,8 @@ static void test_hex_query_opts(void) {
 /* ---------------------------------------------------------------- 2. round trip */
 static bool parse_line(zone_arena_t *a, const char *line) {
     char text[4096];
-    snprintf(text, sizeof(text), "$ORIGIN example.\n$TTL 300\n@ IN SOA ns.example. h.example. 1 7200 3600 1209600 300\n@ IN NS ns.example.\nt1 %s\n", line);
+    snprintf(text, sizeof(text), "$ORIGIN example.\n$TTL 300\n@ IN SOA ns.example. h.example. 1 7200 3600 1209600 300\n@ IN NS ns.example.\n%s %s\n",
+             strstr(line, "NSEC3 ") ? "t0" : "t1", line);   /* (the owner of an NSEC3 is a base32hex label, RFC 5155 3) */
     zone_arena_init(a);
     parse_error_t err = {0};
     parse_context_t ctx = { .base_dir = ".", .default_origin = "example.", .is_standalone_mode = true, .err_out = &err };
@@ -493,8 +494,9 @@ static void test_dig_names(void) {
         { "IN SVCB 1 . dohpath=/q{?dns} key8", "1 . key7=\"/q{?dns}\" key8" },
         { "IN SVCB 1 . mandatory=dohpath dohpath=/q{?dns}", "1 . mandatory=key7 key7=\"/q{?dns}\"" },
         { "IN CSYNC 1 0", "1 0" },
-        { "IN SVCB 1 . alpn=h2 ohttp tls-supported-groups=29,23", "1 . alpn=\"h2\" key8 key9=\"\\000\\029\\000\\023\"" },   /* (dig 9.20 has no names for them) */
-        { "IN SVCB 1 . mandatory=ohttp ohttp", "1 . mandatory=key8 key8" },
+        /* (dig 9.20 has no names for ohttp and tls-supported-groups; a zone file writes key8 / key9, as BIND needs) */
+        { "IN SVCB 1 . alpn=h2 key8 key9=\"\\000\\029\\000\\023\"", "1 . alpn=\"h2\" key8 key9=\"\\000\\029\\000\\023\"" },
+        { "IN SVCB 1 . mandatory=key8 key8", "1 . mandatory=key8 key8" },
         { "IN KEY 0xC000 3 3", "49152 3 3" },   /* the key type "no key": flags, protocol, algorithm (BIND generic_key_nokey()) */
         { "IN KEY NOKEY|HOST ALL DSA", "49664 255 3" },
     };

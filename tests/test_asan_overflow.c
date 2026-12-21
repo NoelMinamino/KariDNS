@@ -1316,7 +1316,7 @@ int main() {
             return 1;
         }
 
-        // Case 6: key65535 (Invalid key) must be rejected (RFC 9460 §14.3.2)
+        // Case 6: key65535 (RFC 9460 14.3.2: reserved, "Invalid key") is written, as BIND 9.20 svc_keyfromregion() takes it
         dns_record_t invalid_key_rec;
         memset(&invalid_key_rec, 0, sizeof(invalid_key_rec));
         DNS_RECORD_BIND_RDATA(invalid_key_rec);
@@ -1334,8 +1334,8 @@ int main() {
 
         offset = 0;
         ret = serialize_dns_record(res_buf, sizeof(res_buf), &offset, &invalid_key_rec, &comp_ctx, NULL, 0xFFFFFFFF);
-        if (ret >= 0) {
-            printf("FAIL: key65535 should be rejected\n");
+        if (ret < 0) {
+            printf("FAIL: key65535 should be written (BIND 9.20 takes it)\n");
             return 1;
         }
 

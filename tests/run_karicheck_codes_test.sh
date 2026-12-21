@@ -173,6 +173,11 @@ zfix zone.limits lim.test 'max-records 2;' ''
 zfix zone.pdns-types pd.test '' 'www ALIAS target.test.
 www A 192.0.2.5'
 zfix zone.svcb.alias-params sva.test '' 'x SVCB 0 h.example. alpn=h2'
+# the rules of the RFCs that BIND 9.20 does not apply (the zone loads): warnings
+zfix zone.svcb.param-value svv.test '' 'x HTTPS 1 . key8=1'
+zfix zone.caa.tag-length cal.test '' 'x CAA 0 abcdefghijklmnop "v"'
+# an NSEC3 whose owner is no base32hex hash (BIND 9.20 checkowner_nsec3(): bad owner name)
+zfix zone.nsec3.owner n3o.test '' 'zzzz NSEC3 1 0 0 - 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A'
 zfix zone.svcb.dns-params svd.test '' '_dns SVCB 1 h.example. alpn=h2'
 ZM='AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899'
 zfix zone.zonemd.mismatch zm.test '' "@ ZONEMD 1 1 1 $ZM"

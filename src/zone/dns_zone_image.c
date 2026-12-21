@@ -1678,6 +1678,7 @@ int zone_image_validate(const void *buf, size_t len, char *why, size_t whylen) {
                 if (dns_rdata_structure_check(r->type, r->rdata_len ? vs.s + r->rdata_off : (const uint8_t *)"", r->rdata_len, &sw) != DNS_RDF_OK)
                     BAD("RR %u (type %u): %s", k, r->type, sw);
             }
+            if (r->type == 50 && !dns_nsec3_owner_text_ok(text)) BAD("RR %u: NSEC3 owner is not a base32hex hash (RFC 5155 3)", k);   /* (every builder refuses it) */
             if (r->type == 2) has_ns = true;
             else if (r->type == 39) has_dname = true;
             else if (r->type == 47) has_nsec = true;

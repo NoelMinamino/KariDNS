@@ -87,6 +87,12 @@ typedef struct parse_context_s {
      * alpn or dohpath) are not applied, as PowerDNS loads and serves those records; a zone file is held to them as named-checkzone holds it
      * unless the configuration says `check-svcb no;` for the zone (BIND 9.20 zoneconf.c: DNS_ZONEOPT_CHECKSVCB, default yes) */
     bool no_check_svcb;
+    /* PowerDNS data: the SvcParamKeys ohttp and tls-supported-groups, which PowerDNS 5.1 writes by name, are read (as key8 and key9).  A zone file
+     * names them key8 / key9, as BIND 9.20 needs (it does not know the names: syntax error; dns_svcparam_pdns_name()) */
+    bool pdns_svc_names;
+    /* the zone is read as dnssec-signzone / dnssec-verify read it (dns_master_loadfile() without DNS_MASTER_CHECKNAMES): the owner of an NSEC3 is
+     * not held to base32hex (checkowner_nsec3(); named and named-checkzone hold a zone to it: the default) */
+    bool no_nsec3_owner_check;
 } parse_context_t;
 
 typedef struct {

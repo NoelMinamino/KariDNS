@@ -130,6 +130,31 @@ static int update_read_rr_header(const uint8_t *req, size_t req_len, size_t *off
     return *offset > req_len ? -1 : 0;
 }
 
+/* BIND 9.20 parses the whole request before it looks at the zone (ns_client_request(): dns_message_parse(), getsection()): an RR of the
+ * prerequisite or the update section whose RDATA its decoder refuses ends the request with the RCODE of that error (dns_result_torcode():
+ * FORMERR mostly, dns_rdata_bind_rcode()), and so does RDATA where the section takes none (a prerequisite of class ANY / NONE, a delete of
+ * class ANY: FORMERR, RFC 2136 2.4, 2.5.2) and an NSEC3 whose owner is not a base32hex hash (checkowner_nsec3(): "bad owner name", SERVFAIL).
+ * The names of the RDATA may be compressed, as in any message (dns_rdata_message_form()).  0, or the RCODE.  No allocation but the arena. */
+static int update_message_rdata_rcode(const uint8_t *req, size_t req_len, size_t offset, unsigned prcount, unsigned upcount, zone_arena_t *arena) {
+    for (unsigned i = 0; i < prcount + upcount; i++) {
+        char *name;
+        uint16_t type, class_val, rdlen;
+        uint32_t ttl;
+        if (update_read_rr_header(req, req_len, &offset, arena, &name, &type, &class_val, &ttl, &rdlen) != 0) return 1;
+        const bool no_rdata = i < prcount ? (class_val == 255 || class_val == 254) : class_val == 255;   /* (message.c update()) */
+        if (no_rdata) {
+            if (rdlen != 0) return 1;
+        } else {
+            size_t mlen;
+            const uint8_t *mrd = dns_rdata_message_form(type, req, req_len, offset - rdlen, rdlen, arena, &mlen);
+            if (!mrd) return 1;
+            if (dns_rdata_structure_check(type, mrd, mlen, NULL) != DNS_RDF_OK) return dns_rdata_bind_rcode(type, mrd, mlen);
+        }
+        if (type == 50 && !dns_nsec3_owner_text_ok(name)) return 2;
+    }
+    return 0;
+}
+
 /* RFC 2136 §3.2.5 と §3.4.2.7 の疑似コードどおりに処理する。戻り値は RCODE。
  * standby は呼び出し側が active から複製したもので、0 以外を返したときは呼び出し側が捨てる
  * (§3.4.2.1, §3.7: UPDATE 全体を適用するか、何も適用しないか)。*/
@@ -214,6 +239,8 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
     uint16_t ztype = (req[offset] << 8) | req[offset + 1];
     uint16_t zone_class = (req[offset + 2] << 8) | req[offset + 3];
     offset += 4;
+    const int parse_rcode = update_message_rdata_rcode(req, req_len, offset, prcount, upcount, standby);
+    if (parse_rcode) return parse_rcode;
 
     if (ztype != 6) return 1; // SOA
     // ゾーンはすべて IN。ANY/NONE を ZCLASS にすると RR のクラスの区別ができない。
@@ -297,15 +324,7 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
         } else {
             return 1; // FORMERR
         }
-        /* RDATA that does not have the structure of its type (dns_rdata_structure_check(): a fixed-size type of another
-         * length, a DS digest of the wrong size, a CAA tag that is no tag, ...) is not that type's RDATA: FORMERR here, before
-         * anything changes (the decoder below refuses it too, parse_resource_record()) */
-        if (class_val != 255) {
-            /* (the names of the RDATA may be compressed, as in any message: BIND 9.20 reads them so, and so does parse_resource_record()) */
-            size_t mlen;
-            const uint8_t *mrd = dns_rdata_message_form(type, req, req_len, offset - rdlen, rdlen, standby, &mlen);
-            if (!mrd || dns_rdata_structure_check(type, mrd, mlen, NULL) != DNS_RDF_OK) return 1;
-        }
+        /* (RDATA that does not have the structure of its type was refused before anything else, update_message_rdata_rcode()) */
         /* update-policy: nothing has been changed yet, so a refusal leaves the zone as it is (lib/ns/update.c: "denied by update-policy" is REFUSED) */
         if (pol) {
             if (class_val == 255 && type == 255) {

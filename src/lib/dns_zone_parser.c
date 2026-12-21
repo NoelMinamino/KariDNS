@@ -1476,13 +1476,6 @@ static int zone_text_rdata_invalid(const dns_record_t *rec, const char **why) {
         return (int)DC_ZONE_X25_ADDRESS;
       }
       return 0;
-    case 27:   /* GPOS: longitude, latitude, altitude, each a decimal number (RFC 1712 section 3).  No range: the RFC's own example ("-32.6882 116.8652 10.0", Perth) has the
-                * latitude first (RFC 1712 section 3 gives the ranges and this order of fields, the example breaks both), so a range check would refuse the RFC's own example; BIND checks nothing; errata of RFC 1712: not checked */
-      if (rec->rdata_count == 3 && (!zone_text_decimal(rec->rdata[0], true) || !zone_text_decimal(rec->rdata[1], true) || !zone_text_decimal(rec->rdata[2], true))) {
-        *why = "GPOS needs three decimal numbers (RFC 1712 section 3)";
-        return (int)DC_ZONE_GPOS_COORDINATE;
-      }
-      return 0;
     case 24:   /* SIG (RFC 2535 section 7.2), as BIND sig_24.c: an unknown type covered was written as type 0 */
     case 46:   /* RRSIG: the type covered is a mnemonic or TYPEnnn (RFC 4034 section 3.2, RFC 3597 section 5) */
       if (rec->rdata_count >= 1 && !zone_text_type_names(rec->rdata, 1)) {
@@ -1570,6 +1563,18 @@ static int zone_text_rdata_check(const dns_record_t *rec, parse_context_t *ctx, 
   dns_rdata_fault_t kind = DNS_RDF_OK;
   const char *why = NULL;
   bool alias = false;
+  if (rec->type_code == 50 && rec->name && !(ctx && ctx->no_nsec3_owner_check) && !dns_nsec3_owner_text_ok(rec->name)) {
+    /* the owner of an NSEC3 is the hash of a name in base32hex (RFC 5155 3): BIND 9.20 refuses another one, written as text or as "\#" ("bad owner
+     * name (check-names)", master.c: an error for check-names warn too; checkowner_nsec3()); not when read as dnssec-signzone reads it */
+    why = "NSEC3 owner name does not start with a base32hex hash of at most 39 octets (RFC 5155 3; BIND: bad owner name)";
+    if (ctx && ctx->err_out) {
+      ctx->err_out->error_message = why;
+      ctx->err_out->error_offset = err_off;
+      ctx->err_out->token_length = rec->type ? strlen(rec->type) : 0;
+      ctx->err_out->diag_code = (int)DC_ZONE_NSEC3_OWNER;
+    }
+    return -1;
+  }
   if (rec->generic_data) {
     /* the octets of "\#" were checked where they came in; BIND's check-svcb takes them too (named-checkzone 9.20: SVCB \# 9 0000 00 0003 0002 0035
      * is refused) */
@@ -1597,7 +1602,6 @@ static int zone_text_rdata_check(const dns_record_t *rec, parse_context_t *ctx, 
       kind = dns_rdata_structure_check(rec->type_code, sb, (size_t)n, &why);   /* (the hot types of big zones are written at their size: no check) */
       code = kind == DNS_RDF_DS_DIGEST ? (int)DC_ZONE_DS_DIGEST_LENGTH
            : kind == DNS_RDF_SSHFP_FP ? (int)DC_ZONE_SSHFP_FINGERPRINT_LENGTH
-           : kind == DNS_RDF_TLSA_DATA ? (int)DC_ZONE_TLSA_DATA_LENGTH
            : kind == DNS_RDF_CAA_TAG ? (int)DC_ZONE_CAA_TAG_SYNTAX
            : kind == DNS_RDF_ZONEMD_DIGEST ? (int)DC_ZONE_ZONEMD_DIGEST_LENGTH
            : kind == DNS_RDF_SVCB_PARAMS ? (int)DC_ZONE_SVCB_PARAMS
@@ -1605,6 +1609,11 @@ static int zone_text_rdata_check(const dns_record_t *rec, parse_context_t *ctx, 
     }
     if (kind == DNS_RDF_OK && !code && rec->type_code == 64 && rec->name && !(ctx && ctx->no_check_svcb) && (why = dns_svcb_bind_check(rec->name, sb, (size_t)n, &alias)) != NULL)
       code = alias ? (int)DC_ZONE_SVCB_ALIAS_PARAMS : (int)DC_ZONE_SVCB_DNS_PARAMS;   /* BIND check-svcb (SVCB only, not HTTPS) */
+    /* PowerDNS data: PowerDNS 5.1 knows ohttp and tls-supported-groups and reads their values (a list of groups for key9), so a value that
+     * breaks their rule stays an error there; a zone file takes it, as BIND 9.20 does (a karicheck warning, dns_svcb_registry_check()) */
+    if (kind == DNS_RDF_OK && !code && (rec->type_code == 64 || rec->type_code == 65) && ctx && ctx->pdns_svc_names &&
+        (why = dns_svcb_registry_check(sb, (size_t)n)) != NULL)
+      code = (int)DC_ZONE_SVCB_PARAMS;
     free(sb);
     if (kind == DNS_RDF_OK && !code) return 0;
   }
@@ -2578,7 +2587,9 @@ PROCESS_RECORD:
     const char *why = NULL;
     size_t cap = 4 * strlen(rec->rdata[j]) + 4;
     char *canon = (char *)arena_alloc(arena, cap);
-    if (!canon || dns_svcparam_canon(rec->rdata[j], canon, cap, &why) == (size_t)-1) {
+    if (canon && !(ctx && ctx->pdns_svc_names) && dns_svcparam_pdns_name(rec->rdata[j]))
+      why = "SvcParamKey ohttp / tls-supported-groups: a zone file writes key8 / key9 (BIND 9.20 does not know the names: syntax error)";
+    if (!canon || why || dns_svcparam_canon(rec->rdata[j], canon, cap, &why) == (size_t)-1) {
       if (ctx && ctx->err_out) {
         ctx->err_out->error_message = canon ? why : "Out of memory";
         ctx->err_out->error_offset = (size_t)(rdata_src[j] - buf);
@@ -2772,6 +2783,15 @@ PROCESS_RECORD:
         }
         return -1;
       }
+    }
+    /* URI: the target is a quoted string (RFC 7553 4.4: "the Target is ... in double quotes"); BIND 9.20 fromtext_uri() refuses a bare token (syntax error) */
+    if (rec->type_code == 256 && rec->rdata_count == 3 && rdata_first + 2 < field_idx && !field_quoted[rdata_first + 2]) {
+      if (ctx && ctx->err_out) {
+        ctx->err_out->error_message = "URI target is not a quoted string (RFC 7553 4.4; BIND: syntax error)";
+        ctx->err_out->error_offset = (size_t)(rdata_src[2] - buf);
+        ctx->err_out->token_length = strlen(rdata_src[2]);
+      }
+      return -1;
     }
     /* RRSIG: the Signer's Name has at most as many labels as the Labels field counts in the owner (RFC 4035 5.3.1: the signer is the zone
      * of the RRset and "the number of labels in the RRset owner name MUST be greater than or equal to the value in the RRSIG RR's Labels

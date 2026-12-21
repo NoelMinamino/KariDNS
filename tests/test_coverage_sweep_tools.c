@@ -89,11 +89,11 @@ static const char *BIND_ZONES[] = {
                    "ns.other.test. IN A 192.0.2.10\nsub3 IN NS ns.sub3.a.test.\nns.sub3 IN AAAA not:an:ip\n",
     "$ORIGIN a.test.\n$TTL 300\n@ IN SOA mn.a.test. h.a.test. 1 2 3 4 5\n@ IN NS ns1.a.test.\nns1 IN A 192.0.2.1\nmn IN CNAME ns1.a.test.\n",
     HDR("a.test.") "m IN TYPE251 \\# 0\nm2 IN TYPE252 \\# 0\nm3 IN OPT \\# 0\nm4 IN TYPE255 \\# 0\n",
-    HDR("a.test.") "@ IN NSEC3PARAM 1 1 10 AABB\nabc IN NSEC3 1 1 0 - 2t7b4g4vsa5smi47k61mv5bv1a22bojr A\n@ IN NSEC3PARAM 2 0 200 -\n",
+    HDR("a.test.") "@ IN NSEC3PARAM 1 1 10 AABB\na0 IN NSEC3 1 1 0 - 2t7b4g4vsa5smi47k61mv5bv1a22bojr A\n@ IN NSEC3PARAM 2 0 200 -\n",
     HDR("a.test.") "@ IN DNSKEY 257 3 99 AwEAAQ==\n@ IN DS 1 13 0 00\n@ IN DS 1 13 9 AABB\n@ IN CDS 0 0 0 00\n@ IN CDS 1 13 0 AA\n@ IN RRSIG A 200 2 300 20300101000000 20200101000000 1 a.test. AAAA\n",
     HDR("a.test.") "@ IN ZONEMD 1 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899\n"
                    "@ IN ZONEMD 2026092501 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899\n"
-                   "@ IN ZONEMD 2026092501 2 1 AABBCCDDEEFF001122334455\n",   /* (scheme 2: not verified; 12 octets, RFC 8976 2.2.4) */
+                   "@ IN ZONEMD 2026092501 2 240 AABBCCDDEEFF001122334455\n",   /* (scheme 2: not verified; 12 octets, RFC 8976 2.2.4; a private hash: SHA384 is 48 octets whatever the scheme) */
     HDR("a.test.") "@ IN ZONEMD 2026092501 1 2 AABB\n",   /* (a SHA512 digest of 2 octets: an error of the line since 0.7 #338) */
     HDR("a.test.") "a IN A 192.0.2.1\na IN CNAME b.a.test.\nc IN CNAME c.a.test.\n*.w IN CNAME x.test.\nd IN DNAME e.test.\nf.d IN A 192.0.2.1\n",
     HDR("a.test.") "t IN TXT \"" "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345" "\"\nmx IN MX 10 cname.a.test.\ncname IN CNAME www.a.test.\nsrv IN SRV 1 1 1 cname.a.test.\n",
@@ -654,14 +654,14 @@ static void test_lint_messages(void) {
     lint_zone(&o, "@ IN DNSKEY 257 3 18 AwEAAQ==\n", NULL, fix_key_not_base64);
     lint_expect("mldsa base64", &o, "public key is not valid base64");
     /* NSEC3 chains the server does not use or that are unwise (RFC 5155, RFC 9276) */
-    lint_zone(&o, "@ IN NSEC3 2 0 1 AABB 2t7b4g4vsa5smi47k61mv5bv1a22bojr A\n", NULL, NULL);
+    lint_zone(&o, "2t7b4g4vsa5smi47k61mv5bv1a22bojr IN NSEC3 2 0 1 AABB 2t7b4g4vsa5smi47k61mv5bv1a22bojr A\n", NULL, NULL);
     lint_expect("nsec3 algorithm", &o, "only hash algorithm 1 (SHA-1) is defined (RFC 5155 section 3.1.1)");
     lint_expect("nsec3 iterations", &o, "the iteration count MUST be 0 (RFC 9276 section 3.1)");
     lint_expect("nsec3 salt", &o, "operators SHOULD NOT use a salt");
     lint_expect("nsec3 param", &o, "matches no NSEC3PARAM with Flags 0 at the apex");
-    lint_zone(&o, "@ IN NSEC3 1 128 1 AABB 2t7b4g4vsa5smi47k61mv5bv1a22bojr A\n", NULL, NULL);
+    lint_zone(&o, "2t7b4g4vsa5smi47k61mv5bv1a22bojr IN NSEC3 1 128 1 AABB 2t7b4g4vsa5smi47k61mv5bv1a22bojr A\n", NULL, NULL);
     lint_expect("nsec3 flags", &o, "have reserved Flags bits set; only bit 0 (opt-out) is defined (RFC 5155 section 3.1.2)");
-    lint_zone(&o, "@ IN NSEC3 1 0 600 AABB 2t7b4g4vsa5smi47k61mv5bv1a22bojr A\n", NULL, NULL);
+    lint_zone(&o, "2t7b4g4vsa5smi47k61mv5bv1a22bojr IN NSEC3 1 0 600 AABB 2t7b4g4vsa5smi47k61mv5bv1a22bojr A\n", NULL, NULL);
     lint_expect("nsec3 excessive", &o, "E NSEC3 chain (iterations 600, salt AABB; 1 RRs) in zone 'a.test.': iterations value is excessively high");
 
     /* tinydns: locations and the raw lines of the data file */
@@ -1054,7 +1054,8 @@ static void test_r3z1_lint_walks(void) {
               "@ ZONEMD 1 1 1 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001\n"
               "@ ZONEMD 1 1 1 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002\n"
               "@ ZONEMD 1 1 2 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003\n"
-              "@ ZONEMD 1 2 1 000000000000000000000000000000000000000000000004\n", false, &dt);
+              /* (a SHA384 digest is 48 octets whatever the scheme: BIND 9.20 fromtext_zonemd()) */
+              "@ ZONEMD 1 2 1 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004\n", false, &dt);
     {
         static const char WANT[] =
             "W SOA of zone 'a.test.': the retry interval 200 is longer than the refresh interval 100; retry is a fraction of refresh (RFC 1912 section 2.2)\n"

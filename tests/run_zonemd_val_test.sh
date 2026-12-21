@@ -89,8 +89,13 @@ for w in "out-of-zone record 'foo.test.' TXT ignored" "ZONEMD record 'non-apex.e
 done
 check_vector A.3 example. tests/zones/zonemd_a3.zone 2 "0 error(s), 0 warning(s)"
 OUT=$("$KARICHECK" zone example. tests/zones/zonemd_a3.zone 2>&1)
-[ "$(echo "$OUT" | grep -c "^\[INFO\] ZONEMD (Scheme [0-9]*, Hash [0-9]*) for 'example.' is not verified")" -eq 2 ] ||
-    fail "A.3: the two private-range ZONEMD RRs are not reported as not verified"
+[ "$(echo "$OUT" | grep -c "^\[INFO\] ZONEMD (Scheme [0-9]*, Hash [0-9]*) for 'example.' is not verified")" -eq 1 ] ||
+    fail "A.3: the private-range ZONEMD RR is not reported as not verified"
+# The ZONEMD of the example with scheme 241 and a SHA384 digest of 20 octets: BIND 9.20 refuses the zone (fromtext_zonemd(): 48 octets whatever the
+# scheme; named-checkzone 9.20.31: "unexpected end of input"), so does KariDNS (RFC 8976 2.2.3 gives the digest the size of its hash algorithm)
+{ cat tests/zones/zonemd_a3.zone; printf 'example. 86400 IN ZONEMD 2018031900 241 1 e1846540e33a9e4189792d18d5d131f605fc283e\n'; } > "$TMP_DIR/a3_241.zone"
+out=$("$KARICHECK" zone example. "$TMP_DIR/a3_241.zone" 2>&1) && fail "A.3 with its scheme 241 ZONEMD: loaded, BIND refuses it"
+echo "$out" | grep -q "ZONEMD digest does not have the size of its hash algorithm" || fail "A.3 with its scheme 241 ZONEMD: not the digest size error: $out"
 check_vector A.4 uri.arpa. tests/zones/zonemd_a4.zone 1 "0 error(s), 0 warning(s)"
 # (A.5 is the root-servers.net zone of 2018: SOA TTL and minimum 3600000 (41 days) and expire 1209600 (14 days).  The SOA timer checks of 0.7 give
 #  two warnings, both right by their sources: the expire is not greater than the minimum (RFC 1912 2.2) and negative answers would live 41 days

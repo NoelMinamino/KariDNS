@@ -23,6 +23,7 @@
 #include "dns_query_engine.h"
 #include "dns_server_internal.h"
 #include "dns_dynamic_update.h"
+#include "dns_diag.h"
 #include "dns_log.h"   /* logev_set_mask(), LOGC_DNSSEC (the Opt-Out test) */
 #undef syslog         /* this file defines its own syslog() stub */
 
@@ -914,8 +915,21 @@ static void test_nsec3_index_broken_chain(void) {
     size_t off = (size_t)snprintf(text, cap, N3_HDR "@ IN NSEC3PARAM 1 0 0 -\n");
     /* no salt written as "-" in the RRs and matched by an NSEC3PARAM salt "-" */
     off = n3_append_chain(text, off, cap, "-", n, h, 10);
-    /* a record the index ignores: the owner label is not base32hex (RFC 4648 §7) */
-    snprintf(text + off, cap - off, "not-a-hash IN NSEC3 1 0 0 - %s A\n", h[0]);
+    /* an NSEC3 whose owner label is not base32hex (RFC 4648 §7, RFC 5155 3) refuses the zone, as BIND 9.20 refuses it ("bad owner name",
+     * checkowner_nsec3()): the index never sees one */
+    {
+        char *bad = malloc(cap + 128);
+        assert(bad);
+        memcpy(bad, text, off);
+        snprintf(bad + off, cap + 128 - off, "not-a-hash IN NSEC3 1 0 0 - %s A\n", h[0]);
+        zone_arena_t ba;
+        zone_arena_init(&ba);
+        parse_error_t berr = {0};
+        parse_context_t bctx = { .base_dir = ".", .default_origin = "n3.test.", .is_standalone_mode = true, .err_out = &berr };
+        assert(parse_zone_fast(bad, strlen(bad), &ba, &bctx) < 0 && berr.diag_code == (int)DC_ZONE_NSEC3_OWNER);
+        zone_arena_destroy(&ba);
+        free(bad);
+    }
     n3_zone_t z;
     n3_zone_load(&z, text);
     dns_record_t *param = n3_param(&z);
@@ -1145,9 +1159,10 @@ static void test_dnssec_wire_decode_usable(void) {
     printf("  -> NSEC3 chain index and NSEC covering lookups equal the file-loaded zone.\n");
 }
 
-/* One RR "x.dw.test. IN <type> 300" with the given RDATA, in an exactly sized buffer. */
+/* One RR "h0.dw.test. IN <type> 300" with the given RDATA, in an exactly sized buffer (h0: a base32hex label, as the owner of an NSEC3 is,
+ * RFC 5155 3). */
 static uint8_t *dw_make_rr(uint16_t type, const uint8_t *rd, size_t rdlen, size_t *len) {
-    static const uint8_t owner[] = { 1, 'x', 2, 'd', 'w', 4, 't', 'e', 's', 't', 0 };
+    static const uint8_t owner[] = { 2, 'h', '0', 2, 'd', 'w', 4, 't', 'e', 's', 't', 0 };
     *len = sizeof(owner) + 10 + rdlen;
     uint8_t *p = malloc(*len);
     assert(p);

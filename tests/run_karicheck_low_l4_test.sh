@@ -151,7 +151,7 @@ zone_case alg8      0 "!(RFC 9904)" "k DNSKEY 257 3 8 $K"
 zone_case caa_issuemail  0 "!critical flag" "c CAA 128 issuemail \"ca.example\""
 zone_case caa_issuevmc   0 "!critical flag" "c CAA 128 issuevmc \"ca.example\""
 zone_case caa_issuemail2 0 "!unrecognized tag" "c CAA 0 issuemail \"ca.example\""
-zone_case caa_unknown    1 "unknown tag 'foo' with the critical flag set" "c CAA 128 foo \"x\""
+zone_case caa_unknown    0 "unknown tag 'foo' with the critical flag set" "c CAA 128 foo \"x\""
 
 # ---- the glue of a sibling delegation (RFC 9471) ------------------------------------------------------------
 zone_case sibling_glue 0 "!occluded" "c1 NS ns.c2.z.example.

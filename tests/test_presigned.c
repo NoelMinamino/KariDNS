@@ -446,7 +446,9 @@ static void test_nsec3(const char *z, const char *label, bool optout) {
             rs_t m = rs_copy(&f);
             db_record_row_t r;
             memset(&r, 0, sizeof(r));
-            r.name = f.z.zone;
+            char n3o[300];   /* (the owner of an NSEC3 is a base32hex hash, RFC 5155 3: another owner is refused before the mixture is seen) */
+            snprintf(n3o, sizeof(n3o), "4thkqj61sgi4a5cdj8o95m838db7i8k5.%s", f.z.zone);
+            r.name = i == 0 ? n3o : f.z.zone;
             r.type = types[i];
             r.content = i == 0 ? "1 0 3 AABBCCDD 4THKQJ61SGI4A5CDJ8O95M838DB7I8K5 A" : i == 1 ? "1 0 3 AABBCCDD" : "www.x.test A";
             r.ttl = 300;

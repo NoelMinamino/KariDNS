@@ -151,6 +151,8 @@ bool zrows_load_zone_text_max(const char *text, size_t len, const char *path, co
     return zrows_load_impl(text, len, path, NULL, NULL, apex_override, arena, apex_out, apex_cap, max_records, info, err, errlen);
 }
 
+bool zrows_nsec3_owner_check = true;
+
 static bool zrows_load_impl(const char *text, size_t len, const char *path, const char *shown_name, zrows_include_cb_t include_cb, const char *apex_override,
                             zone_arena_t *arena, char *apex_out, size_t apex_cap, size_t max_records, zrows_info_t *info, char *err, size_t errlen) {
     zone_arena_init(arena);
@@ -198,6 +200,7 @@ static bool zrows_load_impl(const char *text, size_t len, const char *path, cons
     /* the rows go into a PowerDNS database, which the server reads without BIND's check-svcb rules (pdns_zone_finish(), as PowerDNS serves such an
      * SVCB): the text made from such rows (karidns-zone export, then apply --zone-text) reads back here too */
     ctx.no_check_svcb = true;
+    ctx.no_nsec3_owner_check = !zrows_nsec3_owner_check;
     ctx.err_out = &perr;
     ctx.visited_paths = visited_paths;
     ctx.visited_devs = visited_devs;

@@ -1475,7 +1475,15 @@ static void test_verifier(void) {
         tb_add(&f, g3, strlen(g3));
         const char *y = "notahashlabel.example.com. 300 IN NSEC3 1 0 0 - 00000000000000000000000000000002 A\n";
         tb_add(&f, y, strlen(y));
+        /* a label that is no hash: the zone is read as dnssec-verify reads it (zrows_nsec3_owner_check false, as karidns-signzone sets it), the
+         * strict verifier refuses it; read as named reads it (the default), the zone does not load (checkowner_nsec3(), "bad owner name") */
+        zrows_nsec3_owner_check = false;
         expect_fail(f.p, "example.com.", T0, "not a hash label");
+        zrows_nsec3_owner_check = true;
+        zone_arena_t fa;
+        char fapex[512], ferr[256];
+        CHECK(!zrows_load_zone_text(f.p, strlen(f.p), NULL, "example.com.", &fa, fapex, sizeof(fapex), NULL, ferr, sizeof(ferr)));
+        CHECK(strstr(ferr, "NSEC3 owner name does not start with a base32hex hash") != NULL);
         free(f.p);
     }
     {   /* the next hash is not the next of the chain */

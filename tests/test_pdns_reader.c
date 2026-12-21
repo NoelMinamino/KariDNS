@@ -103,7 +103,7 @@ static void rdata_hex(const pdns_zone_t *z, size_t idx, char *out, size_t cap) {
 /* RDATA hex the zone file parser makes of "x.z.test. 300 IN <type> <text>" (names absolute in text) */
 static bool file_rdata_hex(const char *type, const char *text, char *out, size_t cap) {
     char line[4096];
-    snprintf(line, sizeof(line), "$ORIGIN .\nx.z.test. 300 IN %s %s\n", type, text);
+    snprintf(line, sizeof(line), "$ORIGIN .\n%s 300 IN %s %s\n", strcmp(type, "NSEC3") == 0 ? "h0.z.test." : "x.z.test.", type, text);   /* (an NSEC3 owner is a hash) */
     zone_arena_t a;
     zone_arena_init(&a);
     parse_context_t ctx;
@@ -400,7 +400,8 @@ static void test_corpus(void) {
     printf("corpus: one row per RR type\n");
     for (size_t i = 0; i < sizeof(k_corpus) / sizeof(k_corpus[0]); i++) {
         const corpus_t *c = &k_corpus[i];
-        db_record_row_t rows[1] = { R(2, "x.z.test", c->type, c->content, 300, c->prio) };
+        const char *own = strcmp(c->type, "NSEC3") == 0 ? "h0.z.test" : "x.z.test";   /* (the owner of an NSEC3 is a base32hex label, RFC 5155 3) */
+        db_record_row_t rows[1] = { R(2, own, c->type, c->content, 300, c->prio) };
         bool is_soa = strcmp(c->type, "SOA") == 0;
         pdns_zone_t *z;
         if (is_soa) {                                  /* the zone own SOA row */
@@ -420,7 +421,7 @@ static void test_corpus(void) {
             rdata_hex(z, idx, got, sizeof(got));
             CHECK_MSG(strcmp(got, want) == 0, "%s '%s': got %s want %s", c->type, c->content, got, want);
             CHECK(z->arena.records[idx].ttl_value == 300);
-            CHECK(domain_names_match_ci(z->arena.records[idx].name, is_soa ? "z.test." : "x.z.test."));
+            CHECK(domain_names_match_ci(z->arena.records[idx].name, is_soa ? "z.test." : strcmp(own, "h0.z.test") == 0 ? "h0.z.test." : "x.z.test."));
             CHECK(z->arena.records[idx].class_val == 1);
             rt_info_t info;
             char why[300];
@@ -587,7 +588,8 @@ static void test_rejections(void) {
     reject("blank content", R(0, "x.z.test", "A", "   ", 300, 0), "empty content");
     reject("NULL content", R(0, "x.z.test", "A", NULL, 300, 0), "empty content");
     /* RFC 5155 3.1.6: Hash Length 1 to 255; "0" decodes to no octet (fuzz_pdns_content: the zone failed at its encoding, not at the row) */
-    reject("NSEC3 next hash of no octet", R(0, "x.z.test", "NSEC3", "1 0 5 AABB 0 A", 300, 0), "cannot be encoded in wire format");
+    reject("NSEC3 next hash of no octet", R(0, "h0.z.test", "NSEC3", "1 0 5 AABB 0 A", 300, 0), "cannot be encoded in wire format");
+    reject("NSEC3 owner that is no hash", R(0, "x.z.test", "NSEC3", "1 0 5 AABB 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A", 300, 0), "NSEC3 owner name does not start with a base32hex hash");
     /* RFC 3123 5: a text APL item that is not [!]family:address/prefix fails the row at the parser (zone.apl.item), as the wire forms do */
     reject("APL prefix of 33", R(0, "x.z.test", "APL", "1:192.0.2.0/33", 300, 0), "APL item is not");
     reject("APL family 3", R(0, "x.z.test", "APL", "3:192.0.2.0/8", 300, 0), "RFC 3123");

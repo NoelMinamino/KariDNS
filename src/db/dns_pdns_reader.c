@@ -1730,6 +1730,7 @@ int pdns_zone_finish(pdns_zone_t *z) {
     ctx.default_origin = ".";
     ctx.err_out = &err;
     ctx.no_check_svcb = true;   /* (PowerDNS serves an SVCB that BIND's check-svcb refuses) */
+    ctx.pdns_svc_names = true;  /* (PowerDNS 5.1 writes ohttp and tls-supported-groups by name) */
     int rc = parse_zone_fast(z->text, z->text_len, &z->arena, &ctx);
     if (rc < 0) {
         size_t r = (size_t)-1;

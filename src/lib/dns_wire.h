@@ -475,10 +475,11 @@ const uint8_t *dns_rdata_message_form(uint16_t type, const uint8_t *msg, size_t 
  * dns_generic_rdata_check() ("\#", tinydns ':'), parse_resource_record() (AXFR/IXFR, UPDATE, the loader's own row check) and
  * zone_image_validate() (zone images from the loader and from the stores). */
 size_t dns_rdata_fixed_len(uint16_t type);
-/* The structure of the RDATA of a known type whose RDATA the wire decoder keeps as octets: the fixed sizes above, the
- * <character-string> counts (HINFO, X25, ISDN, GPOS, the TXT-like types), the digest / fingerprint / hash sizes of the
- * known DS, SSHFP, TLSA and ZONEMD types, the CAA tag, the fixed parts of WKS, LOC, CERT, URI, CSYNC, the name of NSEC, and
- * KEY, DNSKEY, RKEY, CDNSKEY, RRSIG and SIG as BIND 9.20 decodes them (dns_dnssec_rdata_bind_check()).  An unknown
+/* The structure of the RDATA of a known type as BIND 9.20 dns_rdata_fromwire() (the fromwire_*() functions of lib/dns/rdata) takes it: the fixed
+ * sizes above, the <character-string> counts (HINFO, X25, ISDN, GPOS, the TXT-like types), the digest / fingerprint / hash sizes of the known
+ * DS, SSHFP and ZONEMD types, the CAA tag, the fixed parts of WKS, LOC, CERT, URI, CSYNC, SINK, DOA, TLSA, IPSECKEY, the types that may not be
+ * empty, the bit maps of NSEC, NSEC3, CSYNC, NXT, WKS, the NAPTR regexp, and KEY, DNSKEY, RKEY, CDNSKEY, RRSIG and SIG
+ * (dns_dnssec_rdata_bind_check()).  An unknown
  * type, digest type or algorithm is never refused.  DNS_RDF_OK, or the kind of fault with a static reason in *why
  * (karicheck maps the kind to its code).  The one check of RDATA from outside: dns_generic_rdata_check()
  * ("\#", tinydns ':'), parse_resource_record() (AXFR/IXFR, UPDATE, the loader's row check) and validate_zone_rdata() (zone
@@ -488,7 +489,6 @@ typedef enum {
     DNS_RDF_FIXED_SIZE,     /* A, AAAA, NID, L32, L64, EUI48, EUI64 of another size */
     DNS_RDF_DS_DIGEST,      /* DS, CDS, TA, DLV */
     DNS_RDF_SSHFP_FP,
-    DNS_RDF_TLSA_DATA,      /* TLSA, SMIMEA */
     DNS_RDF_CAA_TAG,
     DNS_RDF_HINFO,
     DNS_RDF_ZONEMD_DIGEST,
@@ -642,6 +642,10 @@ bool dns_svcparam_is_canon(const char *s);
  * tls-supported-groups=<numbers> (PowerDNS reads a key9 value as that list, not as the wire form), key8 / key9 in mandatory by name; any other
  * as it is.  Returns strlen(out), or (size_t)-1 (no room, a key9 that is no list of 2-octet numbers).  5 * strlen(canon) + 32 is enough. */
 size_t dns_svcparam_pdns(const char *canon, char *out, size_t cap);
+/* true when the SvcParam token (as written) names ohttp or tls-supported-groups, as its key or in the list of mandatory: the names PowerDNS 5.1
+ * writes and BIND 9.20 does not know (named-checkzone: syntax error).  A zone file must write key8 / key9 (the zone parser refuses the names unless
+ * parse_context_t.pdns_svc_names) */
+bool dns_svcparam_pdns_name(const char *tok);
 /* The SVCB checks of BIND's check-svcb (on by default in named-checkzone 9.20; KariDNS applies them to a zone
  * file, "\#" included, not to the wire): an SVCB (not HTTPS) in AliasMode has no SvcParams (RFC 9460 2.4.2), and an SVCB of a DNS server (owner _dns.<name> or _<port>._dns.<name>,
  * RFC 9461 3) has alpn (RFC 9461 4.1), and dohpath when alpn names HTTP (RFC 9461 4.1, 5; h2, h3, h2c, http/1.x as BIND).  Not applied to
@@ -649,6 +653,27 @@ size_t dns_svcparam_pdns(const char *canon, char *out, size_t cap);
 const char *dns_svcb_bind_check(const char *owner, const uint8_t *rd, size_t len, bool *alias);
 /* the value of the SvcParam dohpath (key 7) as BIND 9.20 validate_dohpath() (rdata.c) takes it (RFC 9461 5) */
 bool dns_svcb_dohpath_ok(const uint8_t *v, size_t n);
+/* The values of the SvcParams that BIND 9.20 does not know and takes as they are (svcb_64.c knows keys 0-7): ohttp (key 8) empty (RFC 9540 4),
+ * tls-supported-groups (key 9) a non-empty list of 2-octet numbers without a repeat (draft-ietf-tls-key-share-prediction-05 3.1).  The zone loads
+ * either way, as in BIND; karicheck warns (zone.svcb.param-value).  NULL, or why it breaks the rule.  rd: the SVCB / HTTPS RDATA in wire form */
+const char *dns_svcb_registry_check(const uint8_t *rd, size_t len);
+/* TLSA / SMIMEA RDATA whose data has the size of its matching type: 1 (SHA-256) 32 octets, 2 (SHA-512) 64 (RFC 6698 2.1.3), any other any.  BIND
+ * 9.20 does not check it (the zone loads); karicheck warns (zone.tlsa.data-length) */
+bool dns_tlsa_data_size_ok(const uint8_t *rd, size_t len);
+/* The RCODE BIND 9.20 answers a request with RDATA its decoder refuses (dns_result_torcode() of the fromwire_*() result): 2 SERVFAIL for an
+ * IPSECKEY gateway type above 3 ("not implemented") and an NXT bit map ("bad bitmap"), 5 REFUSED for a compressed name in the key or signature
+ * of algorithm 253 ("disallowed"), else 1 FORMERR.  For RDATA dns_rdata_structure_check() refuses */
+int dns_rdata_bind_rcode(uint16_t type, const uint8_t *rd, size_t len);
+/* An RR type in text as BIND 9.20 reads the DSYNC RRtype (fromtext_dsync()): a mnemonic, TYPEnnn or a decimal number, 0-65535 */
+bool dns_rrtype_from_text(const char *s, uint16_t *out);
+/* the regexp field of a NAPTR (RFC 3403 4.1) as BIND 9.20 txt_valid_regex() and isc_regex_validate() take it: t is the <character-string>, its
+ * length octet first (all of it inside the RDATA).  Empty, or "delim ERE delim replacement delim flags" with BIND's delimiters, the flag 'i' and
+ * back references the ERE has groups for.  dag, the structure check of NAPTR RDATA (zone files, "\#", the wire) */
+bool dns_naptr_regexp_ok(const uint8_t *t);
+/* BIND 9.20 checkowner_nsec3(): the first label of an NSEC3 owner (c[0..n), without its length octet) is base32hex without padding, of at most
+ * 39 octets decoded (RFC 5155 3: the owner is the hashed name).  _text: the owner as text */
+bool dns_nsec3_owner_label_ok(const uint8_t *c, size_t n);
+bool dns_nsec3_owner_text_ok(const char *owner);
 
 /* The DNSSEC and CERT fields as BIND 9.20 reads them (dns_wire.c): a decimal number or the mnemonic of RFC 2535 7.1 / RFC 4034 A.1 /
  * A.2 / RFC 4398 2.1; the KEY flags also hexadecimal and mnemonics joined by '|' */

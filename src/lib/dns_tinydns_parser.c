@@ -909,6 +909,8 @@ static bool tinydns_process_line(zone_arena_t *arena, parse_context_t *ctx,
                 /* D15-2, as for "\# <len> <hex>" in a master file: the RDATA of a type the server knows must be valid for that type
                  * (dns_generic_rdata_check(); an unknown type is any octets).  Before this, a malformed known-type RDATA was served as it was. */
                 const char *gwhy = dns_generic_rdata_check((uint16_t)type_num, raw_bytes ? raw_bytes : (const uint8_t *)"", raw_len);
+                if (!gwhy && type_num == 50 && !dns_nsec3_owner_text_ok(fqdn))   /* the owner of an NSEC3, as in a zone file (BIND 9.20 checkowner_nsec3()) */
+                    gwhy = "NSEC3 owner name does not start with a base32hex hash of at most 39 octets (RFC 5155 3; BIND: bad owner name)";
                 if (gwhy) {
                     if (ctx && ctx->err_out) {
                         ctx->err_out->error_message = gwhy;
