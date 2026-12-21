@@ -8,7 +8,8 @@
 //   { status: 'failed', error, request }
 //   { status: 'key-added', request }   (a key request of kind add)
 //
-// The work directory of the zone is wiped on every path (finally) and the keys are never logged.  A key generated for an `enable` request is stored in
+// The work directory of the zone is wiped on every path (finally) and the keys are never logged.  0.8: no key is written to it (the keys reach karidns-signzone on
+// descriptor 3, keys.js keyRecords); it holds the zone text (public data) only.  A key generated for an `enable` request is stored in
 // cryptokeys after the signed zone is checked and BEFORE the signed zone (with its DNSKEY) is imported (review W1-L1, 0.7): no DNSKEY is ever served whose
 // private key the database does not hold, whatever stops the run.  The same statement writes the row ids into the request's message (STORED_KEYS, keys.js);
 // a run that stops after that (a crash, the import failing, the zone changing) leaves the keys in cryptokeys and the zone unsigned (the loader refuses that
@@ -24,10 +25,10 @@ import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleepMs } from 'node:timers/promises';
 import { canonicalZone } from '../../node/lib/names.js';
 import { zoneSettings } from './config.js';
-import { keptMessage, loadKey, parseKeyStem, STORED_KEYS } from './keys.js';
-import { makeZoneDir, wipeDir, wipeFile, writeSecret } from './workdir.js';
+import { algorithmText, checkKey, keptMessage, keyRecords, parseKeyInfo, parseNewKey, STORED_KEYS } from './keys.js';
+import { makeZoneDir, wipeDir } from './workdir.js';
 import { clip } from '../../node/lib/run.js';
-import { checkArgv, exportArgv, importArgv, keygenArgv, parseNsec3param, reloadArgv, signzoneArgv } from './argv.js';
+import { checkArgv, dnskeyArgv, exportArgv, importArgv, keygenArgv, parseNsec3param, reloadArgv, signzoneArgv } from './argv.js';
 
 export class PipelineError extends Error {
   constructor(kind, message) {
@@ -41,10 +42,11 @@ const fail = (m) => new PipelineError('failed', m);
 // the SQLSTATE 40001 and 40P01 messages of PostgreSQL
 export const TRANSIENT_DB_ERROR = /could not serialize access|deadlock detected/;
 
-// The longest file name (NAME_MAX of FreeBSD and Linux).  dnssec-keygen and dnssec-signzone name the key files K<zone>.+<alg>+<tag>.private (and .key),
-// so a zone name longer than NAME_MAX - 20 octets cannot be signed with BIND's tools: refused before anything runs.
+// The longest file name (NAME_MAX of FreeBSD and Linux).  karidns-signzone sign writes the DS set of the zone as dsset-<zone>. into the work directory (as
+// dnssec-signzone does), so a zone name longer than NAME_MAX - 7 octets cannot be signed: refused before anything runs.  (0.7, with BIND's key files
+// K<zone>.+<alg>+<tag>.private, the limit was 20 octets shorter.)
 export const NAME_MAX = 255;
-const keyFileName = (zone) => `K${zone}.+000+00000.private`;
+const dsFileName = (zone) => `dsset-${zone}.`;
 
 // seconds between the attempts to INSERT the keys of a zone that is signed already (about ten minutes in all)
 export const KEY_RETRY_DELAYS = [1, 2, 4, 8, 16, 32, 60, 60, 60, 60, 60, 60, 60, 60, 60];
@@ -99,64 +101,74 @@ function jsonOf(text) {
   }
 }
 
-// the message of a failed karidns-zone / karicheck run: the first error of its JSON document, else its standard error
-function toolMessage(name, r) {
+// the message of a failed karidns-zone / karicheck / karidns-signzone run: the first error of its JSON document, else its standard error (else its standard output:
+// never for a run whose standard output may hold a key, secret: karidns-signzone keygen)
+function toolMessage(name, r, secret = false) {
   if (r.spawnError) return `${name} could not be started: ${r.spawnError}`;
   if (r.timedOut) return `${name} timed out`;
   if (r.truncated) return `${name} wrote too much output`;
-  const doc = jsonOf(r.stdout);
+  const doc = secret ? null : jsonOf(r.stdout);
   const m = doc?.messages?.find((x) => x.severity === 'error');
-  const text = m ? `${m.code}: ${m.text}` : (r.stderr.trim() || r.stdout.trim() || `exit status ${r.code}${r.signal ? ` (${r.signal})` : ''}`);
+  const text = m ? `${m.code}: ${m.text}` : (r.stderr.trim() || (secret ? '' : r.stdout.trim()) || `exit status ${r.code}${r.signal ? ` (${r.signal})` : ''}`);
   return `${name}: ${clip(text)}`;
 }
 
-// how many keys dnssec-keygen may make for one new key before the run gives up on finding a key tag that the zone has free
-export const KEYGEN_TRIES = 16;
-
-// "<algorithm>+<key tag>" of every key of the rows that can be read: the file names of BIND (K<zone>.+<alg>+<tag>) and the signer's own check
-// (signRun: "two keys of the zone have the same algorithm and key tag") tell keys apart by these two alone
-export function keyIdsOf(zone, rows) {
-  const out = new Set();
-  for (const r of rows) {
-    try {
-      const k = loadKey(zone, r);
-      out.add(`${k.algorithm}+${k.tag}`);
-    } catch { /* a row the run refuses anyway (signRun names it) */ }
+// The DNSKEY RDATA and the key tag of keys ({ flags, content, ... }), from karidns-signzone key dnskey (the key text on descriptor 3): one entry per key, in their
+// order, { algorithm, tag, flags, rdata } or { error }.  One run of the tool for all of them.
+export async function describeKeys(ctx, dir, keys) {
+  if (keys.length === 0) return [];
+  for (const k of keys) checkKey(k);
+  const r = await ctx.run(ctx.tools.signzone, dnskeyArgv(), { cwd: dir, timeoutMs: 120000, fd3: keyRecords(keys) });
+  if (r.code !== 0) throw fail(toolMessage('karidns-signzone key dnskey', r));
+  try {
+    return parseKeyInfo(r.stdout, keys.length);
+  } catch (e) {
+    throw fail(e.message);
   }
+}
+
+// "<algorithm>+<key tag>" of every key of the rows that can be read: the signer's own check (signRun: "two keys of the zone have the same algorithm and key tag")
+// and karidns-signzone tell keys apart by these two alone (as BIND's file names K<zone>.+<alg>+<tag> did)
+export async function keyIdsOf(ctx, dir, rows) {
+  const ok = rows.filter((r) => { try { checkKey(r); return true; } catch { return false; } });     // (a row the run refuses anyway: signRun names it)
+  const out = new Set();
+  for (const k of await describeKeys(ctx, dir, ok)) if (!k.error) out.add(`${k.algorithm}+${k.tag}`);
   return out;
 }
 
 // ctx: { config (parsed), db, run(file, argv, opts), log, tools, work, clock(), sleep(ms) }
-// avoid: keyIdsOf() the keys the zone has.  dnssec-keygen runs in an empty directory, so it cannot see them: a new key whose algorithm and key tag
-// (RFC 4034 appendix B: 16 bits, not unique) are those of a key of the zone, or of a key made before it in this run, is thrown away and made again.
+// avoid: keyIdsOf() the keys the zone has.  karidns-signzone keygen does not see them (no key directory): a new key whose algorithm and key tag (RFC 4034 appendix B:
+// 16 bits, not unique) are those of a key of the zone, or of a key made before it in this run, is made again by karidns-signzone itself (--avoid).
 export async function generateKeys(ctx, dir, zone, request, avoid = new Set()) {
   const out = [];
   const taken = new Set(avoid);
   for (const ksk of requestedKeys(request)) {
-    let made = null;
-    for (let tries = 0; !made; tries++) {
-      if (tries >= KEYGEN_TRIES) throw fail(`dnssec-keygen made ${KEYGEN_TRIES} keys in a row whose algorithm and key tag a key of the zone has already`);
-      const argv = keygenArgv({ zone, algorithm: request.algorithm, bits: request.bits ?? undefined, ksk, dir });
-      const r = await ctx.run(ctx.tools.keygen, argv, { cwd: dir, timeoutMs: 600000 });
-      if (r.code !== 0) throw fail(toolMessage('dnssec-keygen', r));
-      const stem = parseKeyStem(r.stdout, zone);
-      const flags = ksk ? 257 : 256;
-      const content = fs.readFileSync(path.join(dir, `${stem.stem}.private`), 'utf8');
-      // dnssec-keygen's files (with timing metadata) go; the pipeline writes its own from the key, like for every other key
-      wipeFile(path.join(dir, `${stem.stem}.private`));
-      wipeFile(path.join(dir, `${stem.stem}.key`));
-      const key = loadKey(zone, { flags, content });
-      // the tag we compute from the private key must be the one dnssec-keygen put in the file name (RFC 4034 appendix B)
-      if (key.tag !== stem.tag || key.algorithm !== stem.algorithm) throw fail(`the key tag computed for the new key (${key.tag}) is not the one dnssec-keygen chose (${stem.tag})`);
-      const id = `${key.algorithm}+${key.tag}`;
-      if (taken.has(id)) {
-        ctx.log.info(`${zone}: the new key has the key tag ${key.tag} of another key of the zone (algorithm ${key.algorithm}): making another`);
-        continue;
-      }
-      taken.add(id);
-      made = { flags, content: key.private, key };
+    const flags = ksk ? 257 : 256;
+    let argv;
+    try {
+      argv = keygenArgv({ zone, algorithm: request.algorithm, bits: request.bits ?? undefined, ksk, avoid: [...taken] });
+    } catch (e) {
+      throw fail(e.message);
     }
-    out.push(made);
+    const r = await ctx.run(ctx.tools.signzone, argv, { cwd: dir, timeoutMs: 600000 });
+    if (r.code !== 0) throw fail(toolMessage(`karidns-signzone keygen (algorithm ${algorithmText(request.algorithm)})`, r, true));
+    let key;
+    try {
+      key = parseNewKey(r.stdout, { algorithm: request.algorithm, flags });
+    } catch (e) {
+      throw fail(e.message);
+    }
+    const id = `${key.algorithm}+${key.tag}`;
+    if (taken.has(id)) throw fail(`karidns-signzone keygen made a key with the key tag ${key.tag} of another key of the zone (algorithm ${key.algorithm})`);
+    taken.add(id);
+    out.push({ flags, content: key.content, tag: key.tag, algorithm: key.algorithm });
+  }
+  // the tags keygen gave must be the ones key dnskey computes from the key text that is stored (RFC 4034 appendix B: one implementation, two runs)
+  const info = await describeKeys(ctx, dir, out);
+  for (let i = 0; i < out.length; i++) {
+    if (info[i].error || info[i].tag !== out[i].tag || info[i].algorithm !== out[i].algorithm) {
+      throw fail(`the key tag of the new key (${info[i].error ? clip(info[i].error, 200) : info[i].tag}) is not the one karidns-signzone keygen gave (${out[i].tag})`);
+    }
   }
   return out;
 }
@@ -205,8 +217,8 @@ export async function signZone(ctx, job) {
   let settings;
   try {
     zone = canonicalZone(job.zone);
-    if (keyFileName(zone).length > NAME_MAX) {
-      throw new Error(`zone name of ${zone.length} octets: BIND's key files (K<zone>.+<alg>+<tag>.private) of a zone longer than ${NAME_MAX - keyFileName('').length} octets exceed the file name limit of ${NAME_MAX}, so dnssec-keygen and dnssec-signzone cannot sign it`);
+    if (dsFileName(zone).length > NAME_MAX) {
+      throw new Error(`zone name of ${zone.length} octets: the DS set file of the signature (dsset-<zone>.) of a zone longer than ${NAME_MAX - dsFileName('').length} octets exceeds the file name limit of ${NAME_MAX}, so karidns-signzone cannot sign it`);
     }
     settings = zoneSettings(ctx.config, zone);
   } catch (e) {
@@ -227,7 +239,7 @@ export async function signZone(ctx, job) {
   } finally {
     if (dir) {
       wipeDir(dir);
-      if (fs.existsSync(dir)) ctx.log.error(`cannot remove the work directory ${dir}: key files may be left in it`);
+      if (fs.existsSync(dir)) ctx.log.error(`cannot remove the work directory ${dir}`);
     }
     if (locked) {
       try { await ctx.db.unlock(job.domainId); } catch (e) { ctx.log.warn(`cannot release the lock of ${zone}: ${clip(e.message)}`); }
@@ -270,21 +282,27 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
   const req = job.request ?? null;
   const cfgDb = ctx.config.settings;
 
-  // the keys: the rows that are active or published, and the ones just generated (active and published)
+  // the keys: the rows that are active or published, and the ones just generated (active and published).  karidns-signzone reads each (key dnskey): its DNSKEY RR and
+  // key tag; a key it cannot read (another algorithm, a broken text, algorithm 18 without OpenSSL 3.5) fails the run with the row named
   const keys = [];
   for (const r of rows) {
     if (!r.active && !r.published) continue;
-    let k;
     try {
-      k = loadKey(zone, r);
+      checkKey(r);
     } catch (e) {
       throw fail(`cryptokeys row ${r.id}: ${e.message}`);
     }
-    keys.push({ ...k, active: r.active, published: r.published });
+    keys.push({ id: r.id, flags: r.flags, content: r.content, active: r.active, published: r.published });
   }
-  for (const g of generated) keys.push({ ...g.key, active: true, published: true });
-  const names = new Set(keys.map((k) => k.base));
-  if (names.size !== keys.length) throw fail('two keys of the zone have the same algorithm and key tag');
+  for (const g of generated) keys.push({ id: null, flags: g.flags, content: g.content, active: true, published: true });
+  const info = await describeKeys(ctx, dir, keys);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (info[i].error) throw fail(`${k.id === null ? 'the new key' : `cryptokeys row ${k.id}`}: ${clip(info[i].error, 300)}`);
+    Object.assign(k, { algorithm: info[i].algorithm, tag: info[i].tag, dnskey: `${zone}. IN DNSKEY ${info[i].rdata}\n` });
+  }
+  const ids = new Set(keys.map((k) => `${k.algorithm}+${k.tag}`));
+  if (ids.size !== keys.length) throw fail('two keys of the zone have the same algorithm and key tag');
   const active = keys.filter((k) => k.active);
   const mode = signingMode(active);
 
@@ -301,10 +319,6 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
     nsec3 = req.nsec === 'nsec' ? null : { salt: '-', iterations: 0, optOut: settings['nsec3-opt-out'] };
   }
 
-  for (const k of active) {
-    writeSecret(path.join(dir, `${k.base}.key`), k.dnskey);
-    writeSecret(path.join(dir, `${k.base}.private`), k.private);
-  }
   const timeoutMs = cfgDb.timeout * 1000;
   const exp = path.join(dir, 'export.zone');
   const inp = path.join(dir, 'in.zone');
@@ -316,10 +330,11 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
 
   const signArgv = signzoneArgv({
     zone, dir, inFile: inp, outFile: out, validity: settings.validity, refresh: settings.refresh, jitter: settings.jitter,
-    verify: settings.verify, mode, nsec3, keyStems: active.map((k) => k.base),
+    verify: settings.verify, mode, nsec3, zonemd: settings.zonemd,
   });
-  r = await ctx.run(ctx.tools.signzone, signArgv, { cwd: dir, timeoutMs });
-  if (r.code !== 0) throw fail(toolMessage('dnssec-signzone', r));
+  // the active keys sign; they go on descriptor 3 (no key file, no key in an argv word)
+  r = await ctx.run(ctx.tools.signzone, signArgv, { cwd: dir, timeoutMs, fd3: keyRecords(active) });
+  if (r.code !== 0) throw fail(toolMessage('karidns-signzone sign', r));
 
   r = await ctx.run(ctx.tools.karicheck, checkArgv(zone, out), { cwd: dir, timeoutMs });
   if (r.code !== 0) throw fail(toolMessage('karicheck', r));
@@ -361,7 +376,7 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
   }
 
   let message = 'signing enabled with the zone\'s keys';
-  if (generated.length) message = `signing enabled: ${generated.map((g) => `key ${g.key.tag} (algorithm ${g.key.algorithm}, flags ${g.key.flags})`).join(', ')}`;
+  if (generated.length) message = `signing enabled: ${generated.map((g) => `key ${g.tag} (algorithm ${g.algorithm}, flags ${g.flags})`).join(', ')}`;
   else if (st.kept) message = `signing enabled with the keys an earlier try stored (cryptokeys ${st.kept.join(',')})`;
   else if (meta.signer) message = 'the zone was signed already';
   return { status: 'signed', serial: sg.serial, minExpire, writeId, generation, durationMs: Date.now() - t0, request: req ? { state: 'done', message } : null, warnings };
@@ -384,8 +399,8 @@ async function reloadZone(ctx, zone, dir) {
 async function addKey(ctx, job, zone, dir, meta) {
   const req = job.request;
   if (!meta.signer) throw fail('the zone is not signed by karidns-signer (no X-KARIDNS-SIGNER metadata): request kind enable first');
-  const generated = await generateKeys(ctx, dir, zone, req, keyIdsOf(zone, await ctx.db.getKeys(job.domainId)));
-  const message = `key ${generated[0].key.tag} (algorithm ${generated[0].key.algorithm}, flags ${generated[0].key.flags}) added`;
+  const generated = await generateKeys(ctx, dir, zone, req, await keyIdsOf(ctx, dir, await ctx.db.getKeys(job.domainId)));
+  const message = `key ${generated[0].tag} (algorithm ${generated[0].algorithm}, flags ${generated[0].flags}) added`;
   const { error: err } = await insertKeysWithRetry(ctx, job.domainId, generated, ctx.keyRetryDelays, req.id, message);
   if (err) throw fail(`the new key could not be stored: ${clip(err.message, 200)}`);
   return { status: 'key-added', request: { state: 'done', message } };

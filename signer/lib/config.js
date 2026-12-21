@@ -15,6 +15,13 @@ const ZONE_KEYS = {
   jitter: parseDuration,
   verify: parseBool,
   'nsec3-opt-out': parseBool,
+  // ZONEMD over the signed zone (RFC 8976, scheme SIMPLE): off (the default), sha384 or sha512 (0.8, decision G1-D3: opt-in per zone)
+  zonemd: parseEnum('off', 'sha384', 'sha512'),
+};
+
+// Keys of earlier releases that are read and ignored with a warning (the daemon logs it at the start and at SIGHUP, --check prints it)
+export const OBSOLETE_KEYS = {
+  'bind-tools': 'karidns-signer runs no BIND tool since 0.8 (karidns-signzone makes the keys and the signatures): the setting is ignored, remove it',
 };
 
 const GLOBAL_KEYS = {
@@ -27,7 +34,7 @@ const GLOBAL_KEYS = {
   workers: parseInt1,
   'karidns-zone': parseAbsPath,
   karicheck: parseAbsPath,
-  'bind-tools': parseAbsPath,
+  'karidns-signzone': parseAbsPath,
   karictl: parseAbsPath,
   'karictl-config': parseAbsPath,
   'karictl-socket': parseAbsPath,
@@ -46,7 +53,7 @@ export function defaults() {
     workers: Math.max(1, Math.floor(os.cpus().length / 2)),
     'karidns-zone': '/usr/local/bin/karidns-zone',
     karicheck: '/usr/local/bin/karicheck',
-    'bind-tools': '/usr/local/bin',
+    'karidns-signzone': '/usr/local/bin/karidns-signzone',
     karictl: '/usr/local/bin/karictl',
     'karictl-config': undefined,
     'karictl-socket': undefined,
@@ -55,6 +62,7 @@ export function defaults() {
     jitter: DAY,
     verify: true,
     'nsec3-opt-out': false,
+    zonemd: 'off',
     debounce: 5,
     timeout: 1800,
     log: 'stderr',
@@ -71,13 +79,14 @@ function parseValue(table, key, value, where) {
   }
 }
 
-// text -> { settings (the defaults with the file's global values), zones: Map(zone name -> {key: value}) }; throws Error("line N: ...") on the first
+// text -> { settings (the defaults with the file's global values), zones: Map(zone name -> {key: value}), warnings: [the obsolete keys it sets] }; throws Error("line N: ...") on the first
 // mistake.  Checks the values of the file only; validate() checks what the whole must satisfy.
 export function parseConfig(text) {
   const settings = defaults();
   const zones = new Map();
   let section = null;                // null: global; else the Map of the zone's own values
   const seen = new Set();
+  const warnings = [];
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const where = `line ${i + 1}`;
@@ -101,11 +110,15 @@ export function parseConfig(text) {
     else value = value.replace(/\s+#.*$/, '');
     if (section ? section.has(key) : seen.has(key)) throw new Error(`${where}: '${key}' is set twice`);
     if (!section) seen.add(key);
+    if (!section && Object.hasOwn(OBSOLETE_KEYS, key)) {
+      warnings.push(`${where}: ${key}: ${OBSOLETE_KEYS[key]}`);
+      continue;
+    }
     const v = parseValue(section ? ZONE_KEYS : GLOBAL_KEYS, key, value, where);
     if (section) section.set(key, v);
     else settings[key] = v;
   }
-  return { settings, zones };
+  return { settings, zones, warnings };
 }
 
 // The settings of one zone: the global values with the zone's own on top; checked as a whole (a refresh interval must leave the signatures a life).

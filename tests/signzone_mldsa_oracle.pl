@@ -10,6 +10,8 @@
 # (pure ML-DSA-44, empty context: draft-westerbaan-dnssec-mldsa-04 section 4).  No KariDNS code is used.  Also checked: the key tag of the DNSKEY that made
 # each RRSIG (RFC 4034 appendix B), that the NSEC3 owner names are the SHA-1 hashes of the names (RFC 5155 section 5), and the lists given with
 # --expect-signed / --expect-unsigned (RRsets that must / must not have an RRSIG).
+# The zone text is the full form (karidns-signzone sign -O full: one absolute record per line, with its TTL) or the form karidns-zone export writes ($ORIGIN,
+# $TTL, owners and the names in the RDATA relative to the origin, "@", the TTL left out where it is the $TTL): the names are made absolute here.
 # Exit status 0 when every RRSIG verifies and the expectations hold, 1 otherwise, 2 for a usage error or an input the script cannot read.
 use strict;
 use warnings;
@@ -85,15 +87,25 @@ sub rdata_wire {
 open(my $zf, '<', $zonefile) or do { print STDERR "$zonefile: $!\n"; exit 2 };
 my (%rrs, %sigs, @keys);                # %rrs{owner}{type} = [ [ttl, rdata wire], ... ]; %sigs{owner}{type} = [ rrsig hash ]
 my $nrr = 0;
+my ($origin, $defttl) = ($apex, undef);
+# a name of the text, absolute ("@" is the origin; a name without a final dot is relative to it; RFC 1035 section 5.1)
+sub absname { my $n = shift; return $origin if $n eq '@'; return $n if $n =~ /(?<!\\)\.$/; return $origin eq '.' ? "$n." : "$n.$origin" }
+# the fields of the RDATA that are names, by type (the others are left as they are)
+my %NAMEPOS = (NS => [0], CNAME => [0], DNAME => [0], MX => [1], SOA => [0, 1], NSEC => [0], RRSIG => [7]);
 while (my $line = <$zf>) {
     chomp $line;
     $line =~ s/\r$//;
     next if $line =~ /^\s*(;|$)/;
-    my ($owner, $ttl, @t) = split ' ', $line;
+    if ($line =~ /^\$ORIGIN\s+(\S+)/) { $origin = lc absname($1); next }
+    if ($line =~ /^\$TTL\s+(\d+)/) { $defttl = $1; next }
+    my ($owner, @t) = split ' ', $line;
+    my $ttl = $t[0] =~ /^\d+$/ ? shift @t : $defttl;
     shift @t if $t[0] =~ /^(IN|CH|HS)$/;
+    defined $ttl or do { print STDERR "$zonefile: a record without a TTL and no \$TTL: $line\n"; exit 2 };
     my $type = shift @t;
+    $t[$_] = absname($t[$_]) for grep { $_ < @t } @{ $NAMEPOS{$type} // [] };
     my $rest = join(' ', @t);
-    $owner = lc $owner;
+    $owner = lc absname($owner);
     if ($type eq 'RRSIG') {
         my ($cov, $alg, $labels, $ottl, $exp, $inc, $tag, $signer, @sg) = @t;
         my $ts = sub { my $s = shift; return $s =~ /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)$/ ? timegm($6, $5, $4, $3, $2 - 1, $1) : $s };

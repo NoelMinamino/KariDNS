@@ -1,4 +1,5 @@
-// The work directory: <work>/<zone>.<pid>.<n>/ with mode 0700, files 0600; key files are overwritten before they are unlinked; the left-overs
+// The work directory: <work>/<zone>.<pid>.<n>/ with mode 0700; files that are not zone text are overwritten before they are unlinked (0.8: no key file is written:
+// the keys go to karidns-signzone on descriptor 3; the overwrite stays for whatever else a tool leaves); the left-overs
 // of a process that died (kill -9) are wiped at the next start.  <work> itself must be ours and closed to others.
 
 import fs from 'node:fs';
@@ -37,10 +38,10 @@ export function wipeFile(file) {
   try { fs.unlinkSync(file); } catch { /* gone */ }
 }
 
-// The files of a signing run that hold no key material: the zone files (export.zone, in.zone, out.zone) and the DS sets dnssec-signzone writes (dsset-*).  They are public data,
+// The files of a signing run that hold no key material: the zone files (export.zone, in.zone, out.zone) and the DS sets karidns-signzone sign writes (dsset-*).  They are public data,
 // hundreds of MB for a big zone, and writing zeros over each of them and flushing it cost a signing run more than the signing; on a copy-on-write file system (ZFS) the
 // overwrite does not reach the old blocks of any file anyway.  EVERY other file of a work directory is overwritten before it is unlinked (H7-S1, R3: the first form named the
-// key files by their extension, and a key that dnssec-keygen had begun to write when it was killed by the timeout stays under a name that no extension shows).
+// key files by their extension, and a key that BIND's dnssec-keygen had begun to write when it was killed by the timeout stayed under a name that no extension shows).
 const PUBLIC_FILE = /^(export\.zone|in\.zone|out\.zone|dsset-.*)$/;
 
 // wipe every entry of a directory, then the directory.  Every file but the public ones (PUBLIC_FILE) is overwritten first (wipeFile), those are only unlinked.  Symbolic links
@@ -77,11 +78,6 @@ export function makeZoneDir(work, zone) {
     }
   }
   throw new Error(`cannot make a directory for ${name} in the work-dir`);
-}
-
-// write a file that only we can read (exclusive: never into an existing file or through a link)
-export function writeSecret(file, data) {
-  fs.writeFileSync(file, data, { mode: 0o600, flag: 'wx' });
 }
 
 function pidAlive(pid, kill = process.kill) {

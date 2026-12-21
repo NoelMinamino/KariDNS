@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { setTimeout as sleepMs } from 'node:timers/promises';
 import { loadConfig, validate } from './config.js';
 import { tools } from './argv.js';
+import { keyRecords, parseKeyInfo } from './keys.js';
 import { runChild, clip } from '../../node/lib/run.js';
 import { createLogger } from '../../node/lib/log.js';
 import { checkWorkDir, wipeStale } from './workdir.js';
@@ -22,8 +23,8 @@ export const USAGE = `Usage: karidns-signer [-c config] [--check]
        karidns-signer --version | -h | --help
 
 Keeps the zones of a KariDNS database (PostgreSQL or SQLite3) signed: zones with the metadata X-KARIDNS-SIGNER = 1 are signed again when their
-signatures near their end and when someone changes them, and the key requests in karidns_key_requests are answered.  It runs BIND's
-dnssec-keygen and dnssec-signzone, karidns-zone (export, import --signer) and karicheck; the zone data never goes through this program.
+signatures near their end and when someone changes them, and the key requests in karidns_key_requests are answered.  It runs
+karidns-signzone (keygen, key dnskey, sign), karidns-zone (export, import --signer) and karicheck; the zone data never goes through this program.
 
   -c, --config FILE   the configuration file (default ${DEFAULT_CONFIG})
       --check         read the configuration, check the permissions of the files and the versions of the tools, and exit (0 = fine, 1 = a problem)
@@ -63,12 +64,17 @@ export function sqliteModeProblem(file, stat = fs.statSync) {
   return `sqlite-file ${file} has mode ${mode}: other users can read the signing keys in it; remove their access: chmod o-rwx ${file}`;
 }
 
+// The key of the example of draft-westerbaan-dnssec-mldsa-04 section 6 (the 32-octet seed 0x00..0x1f: a published test vector, no secret) with the key tag the draft gives
+// its DNSKEY (flags 257): --check asks karidns-signzone for it, so the answer says whether algorithm 18 works where the signer runs (OpenSSL 3.5 or later) and is right.
+export const MLDSA44_PROBE = { flags: 257, active: false, published: true, tag: 59829,
+  content: 'Private-key-format: v1.3\nAlgorithm: 18 (MLDSA44)\nPrivateKey: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n' };
+
 // --check: the permissions of the files and the tools' versions.  Returns { problems, notes, warnings }.
 export async function checkSetup(config, { run = runChild, st = {}, nodeVersion = process.versions.node, readPrivate = readPrivateFile } = {}) {
   const s = config.settings;
   const problems = validate(config);
   const notes = [];
-  const warnings = [];
+  const warnings = [...(config.warnings ?? [])];
   if (problems.length) return { problems, notes, warnings };
   const t = tools(s);
   const wd = checkWorkDir(s['work-dir'], st.work);
@@ -98,8 +104,7 @@ export async function checkSetup(config, { run = runChild, st = {}, nodeVersion 
     }
   }
   const probes = [
-    ['dnssec-keygen', t.keygen, ['-V']],
-    ['dnssec-signzone', t.signzone, ['-V']],
+    ['karidns-signzone', t.signzone, ['--version']],
     ['karidns-zone', t.zone, ['--version']],
     ['karicheck', t.karicheck, ['--version']],
     ...(s.database === 'sqlite3' ? [['karictl', t.karictl, ['--version']]] : []),
@@ -113,6 +118,14 @@ export async function checkSetup(config, { run = runChild, st = {}, nodeVersion 
       const want = s.database === 'pg' ? 'postgresql' : 'sqlite3';
       if (!out.includes(want)) problems.push(`karidns-zone has no ${want} driver (${clip(out, 120)})`);
     }
+  }
+  // algorithm 18 (MLDSA44): a key request for it fails where karidns-signzone has no OpenSSL 3.5 (the other algorithms work there): a warning, not a problem
+  if (!problems.some((p) => p.startsWith('karidns-signzone '))) {
+    const r = await run(t.signzone, ['key', 'dnskey', '--keys-fd', '3'], { timeoutMs: 10000, maxOutput: 16384, fd3: keyRecords([MLDSA44_PROBE]) });
+    let k = null;
+    try { k = r.code === 0 ? parseKeyInfo(r.stdout, 1)[0] : null; } catch { /* below */ }
+    if (k && !k.error && k.tag === MLDSA44_PROBE.tag && k.algorithm === 18) notes.push('algorithm 18 (MLDSA44): karidns-signzone can sign with it');
+    else warnings.push(`algorithm 18 (MLDSA44) cannot be used here, key requests for it fail: ${clip(k?.error ?? r.spawnError ?? (r.stderr.trim() || (k ? `key tag ${k.tag}, not ${MLDSA44_PROBE.tag}` : `exit status ${r.code}`)), 200)}`);
   }
   return { problems, notes, warnings };
 }
@@ -176,6 +189,7 @@ export async function main(argv, io = {}) {
     return 1;
   }
   const log = (deps.createLogger ?? createLogger)({ target: s.log, name: 'karidns-signer' });
+  for (const w of config.warnings ?? []) log.warn(w);
   let resolveDone;
   const done = new Promise((resolve) => { resolveDone = resolve; });
   let daemon = null;
@@ -208,6 +222,7 @@ export async function main(argv, io = {}) {
       const next = (deps.loadConfig ?? loadConfig)(opts.config);
       const bad = validate(next);
       if (bad.length) throw new Error(bad.join('; '));
+      for (const w of next.warnings ?? []) log.warn(w);
       daemon.reconfigure(next);
     } catch (e) {
       log.error(`the configuration was not read: ${e.message}`);

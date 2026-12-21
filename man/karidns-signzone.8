@@ -11,6 +11,7 @@ optional ZONEMD) and checks a signed zone, with the options and defaults of BIND
 karidns\-signzone keygen \-a ALG [options] <zone>
 karidns\-signzone key import [\-\-json] <K*.private> [<K*.key>]
 karidns\-signzone key export \-\-flags 256|257 [\-\-dir DIR] [\-\-json] <zone> <key\-text\-file|\->
+karidns\-signzone key dnskey \-\-keys\-fd N
 karidns\-signzone dsfromkey [options] <keyfile>
 karidns\-signzone dsfromkey [options] \-f <zonefile|\-> [<zone>]
 karidns\-signzone dsfromkey [options] \-s [\-K <dir>] <zone>
@@ -195,7 +196,10 @@ say). The named key signs, and is published with \fB\-S\fR.
 from an \fBinherited descriptor\fR: \fB\-\-keys\-fd N\fR (N is 3 or more; a
 karidns extension). The descriptor holds records, each \fBFLAGS ACTIVE PUBLISHED
 LENGTH\fR and a line feed, then LENGTH octets of key text and a line feed. No
-key file is written anywhere.
+key file is written anywhere. The keys of the descriptor are \fBkeys named\fR,
+as key files on the command line are: with no key argument the private keys of
+the zone's other DNSKEYs are not looked for in the key directory (that is what
+\fBkaridns\-signer(8)\fR does: it names every key that signs).
 .PP
 The flags of a key must be 256 or 257 (and 384, 385 when it is revoked): the
 Zone Key bit must be set (RFC 4034 section 2.1.1) and no other bit than the SEP
@@ -305,6 +309,18 @@ file) and writes the key text, as the \fBcontent\fR column of the PowerDNS table
 \fBcryptokeys\fR keeps it: the timing lines are \fBnot kept\fR and are listed on
 standard error. \fBkey export\fR writes the BIND files from the key text, for
 BIND tools (an oracle, a way back).
+.PP
+\fBkey dnskey \-\-keys\-fd N\fR reads the records of a key descriptor (the form
+of \fBsign \-\-keys\-fd\fR) and prints one JSON object per record, in their
+order: \fB{"algorithm":A,"tag":T,"flags":F,"warnings":W,"dnskey":"F 3 A
+BASE64"}\fR (the DNSKEY RDATA in presentation form and the key tag of RFC 4034
+appendix B), or \fB{"error":"..."}\fR for a key that cannot be read (an
+algorithm that is refused, a broken text, algorithm 18 without OpenSSL 3.5,
+flags without the Zone Key bit or with another bit than SEP and REVOKE). The
+message never holds key material. Exit status 0 when every record could be
+framed; a descriptor that is not records is an error. \fBkaridns\-signer\fR uses
+it for the DNSKEY RRset of a zone and the key tags of its keys, so that Node
+does no key arithmetic.
 .SS dsfromkey
 .RS 2
 .nf

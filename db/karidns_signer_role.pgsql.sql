@@ -23,7 +23,7 @@
 --     behind the serial columns; on PostgreSQL 17 and later MAINTAIN on records (0.7: `karidns-zone import --signer` runs ANALYZE records after it wrote or
 --     removed 1000 records or more; the locks MAINTAIN allows are no more than UPDATE and DELETE already allow).  Nothing is written to karidns_changes (the triggers of the data tables write the change log as the owner), nothing on
 --     karidns_auth (no USAGE on the schema).
---   * policies for the role: SELECT of every row; records: INSERT and DELETE of the DNSSEC-managed types only, UPDATE of every row (a trigger decides what
+--   * policies for the role: SELECT of every row; records: INSERT and DELETE of the DNSSEC-managed types and ZONEMD (0.8) only, UPDATE of every row (a trigger decides what
 --     changes: below); domainmetadata: INSERT, UPDATE, DELETE of the kinds PRESIGNED, NSEC3PARAM and X-KARIDNS-SIGNER only; karidns_reload_requests: INSERT (zone, force);
 --     cryptokeys: INSERT; karidns_key_requests: UPDATE; karidns_signer_state: INSERT, UPDATE, DELETE.  The write policies of records and domainmetadata
 --     are given twice, permissive and RESTRICTIVE: the policies of the API (which apply to every role) are OR-ed with the permissive ones, the

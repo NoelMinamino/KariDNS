@@ -271,8 +271,9 @@ if (process.env.IT_SIGNER) {
   const ex = await admin('GET', `${RZ}/export`);
   const file = `${process.env.IT_TMP}/real.test.zone`;
   fs.writeFileSync(file, ex.text);
-  const vf = spawnSync(process.env.IT_VERIFY, ['-z', '-o', 'real.test', file], { encoding: 'utf8' });
-  check('...BIND\'s dnssec-verify accepts the zone as the database exports it after the rollback', vf.status === 0, () => vf.stdout + vf.stderr);
+  // (IT_VERIFY: karidns-signzone, 0.8; `verify` takes the options of BIND's dnssec-verify)
+  const vf = spawnSync(process.env.IT_VERIFY, ['verify', '-z', '-o', 'real.test', file], { encoding: 'utf8' });
+  check('...karidns-signzone verify accepts the zone as the database exports it after the rollback', vf.status === 0, () => vf.stdout + vf.stderr);
   eq('the DNSSEC records are not in any version', (await admin('GET', `${RZ}/versions/3`)).body.rrsets.map((x) => x.type), ['A']);
 }
 

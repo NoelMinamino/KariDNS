@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS karidns_key_requests (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   domain_id    INTEGER NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
   kind         VARCHAR(6) NOT NULL DEFAULT 'enable' CHECK (kind IN ('enable', 'add')),
-  algorithm    INTEGER NOT NULL DEFAULT 13 CHECK (algorithm IN (8, 10, 13, 14, 15, 16)),
+  algorithm    INTEGER NOT NULL DEFAULT 13 CHECK (algorithm IN (8, 10, 13, 14, 15, 16, 18)),
   bits         INTEGER NULL CHECK (bits IS NULL OR (bits BETWEEN 1024 AND 8192 AND algorithm IN (8, 10))),
   key_type     VARCHAR(3) NOT NULL DEFAULT 'csk' CHECK (key_type IN ('csk', 'ksk', 'zsk')),
   nsec         VARCHAR(5) NULL CHECK (nsec IS NULL OR (nsec IN ('nsec3', 'nsec') AND kind = 'enable')),

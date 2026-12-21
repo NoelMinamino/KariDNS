@@ -19,16 +19,17 @@ conninfo-file = /usr/local/etc/karidns/signer.conninfo
 # karictl-socket = /var/run/karidns/control.sock
 
 # --- where it works ------------------------------------------------------------------------------------------------------------------
-# The work directory holds the key files while a zone is signed: its own, mode 0700, on tmpfs (the rc script mounts one).
+# The work directory holds the zone text while a zone is signed (no key file: the keys go to karidns-signzone on a descriptor): its own,
+# mode 0700, on tmpfs (the rc script mounts one).
 # work-dir = /var/db/karidns-signer/work
 # Zones signed at a time (default: half of the CPUs, at least 1).
 # workers = 2
+# karidns-signzone = /usr/local/bin/karidns-signzone
 # karidns-zone = /usr/local/bin/karidns-zone
 # karicheck = /usr/local/bin/karicheck
 # karictl = /usr/local/bin/karictl
-# The directory of dnssec-keygen and dnssec-signzone (bind-tools, BIND 9.20).
-# bind-tools = /usr/local/bin
-# Seconds a child process (dnssec-signzone, karidns-zone, ...) may run (default 1800).
+# (bind-tools, the directory of BIND's dnssec-keygen and dnssec-signzone until 0.7, is obsolete: it is ignored with a warning.)
+# Seconds a child process (karidns-signzone, karidns-zone, ...) may run (default 1800).
 # timeout = 30m
 # Seconds after the last change before a changed zone is signed again (default 5).
 # debounce = 5
@@ -42,10 +43,12 @@ log = daemon
 # refresh = 302400
 # A random part of this is taken off the due time, so that many zones spread out (default 1d).
 # jitter = 1d
-# Check the signed zone with the verification of dnssec-signzone (default yes).
+# Check the signed zone with the verification of karidns-signzone sign (default yes).
 # verify = yes
 # NSEC3 Opt-Out for a zone whose first signing is by key request (default no).
 # nsec3-opt-out = no
+# A ZONEMD (RFC 8976) over the signed zone: off (the default), sha384 or sha512.  Best set per zone.
+# zonemd = off
 
 # --- per zone ------------------------------------------------------------------------------------------------------------------------
 # [zone example.test]
@@ -54,3 +57,4 @@ log = daemon
 # jitter = 2d
 # verify = yes
 # nsec3-opt-out = no
+# zonemd = sha384

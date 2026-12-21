@@ -230,8 +230,14 @@ eq('...and not by anyone else', type(await D('DELETE', '/datasets/main/zones/exa
 console.log('-- metadata, key requests, the audit log');
 const meta = await admin('PUT', '/datasets/main/zones/example.test/metadata/ALLOW-AXFR-FROM', { body: { content: ['192.0.2.0/24'] } });
 eq('metadata: ALLOW-AXFR-FROM', [meta.status, (await D('GET', '/datasets/main/zones/example.test/metadata')).body.metadata.map((m) => m.kind)], [200, ['ALLOW-AXFR-FROM']]);
-const keyreq = await D('POST', '/datasets/main/zones/example.test/dnssec/requests', { body: { kind: 'enable', algorithm: 13 } });
-eq('a domain master asks the signer for keys', [keyreq.status, keyreq.body.request?.state], [201, 'pending']);
+// 0.8: algorithm 18 (MLDSA44) is a request like the others (the database takes it: the CHECK of karidns_key_requests, SQLite3 and PostgreSQL); 5, 7, 17, 19, 23
+// and RSA keys outside 2048 to 4096 bits are refused before the database
+for (const [body, what] of [[{ kind: 'enable', algorithm: 7 }, 'algorithm 7'], [{ kind: 'enable', algorithm: 17 }, 'algorithm 17'], [{ kind: 'enable', algorithm: 19 }, 'algorithm 19'],
+  [{ kind: 'enable', algorithm: 23 }, 'algorithm 23'], [{ kind: 'enable', algorithm: 8, bits: 1024 }, 'a 1024-bit RSA key'], [{ kind: 'enable', algorithm: 8, bits: 8192 }, 'an 8192-bit RSA key']]) {
+  eq(`...${what} is refused`, type(await D('POST', '/datasets/main/zones/example.test/dnssec/requests', { body })), 'bad-request');
+}
+const keyreq = await D('POST', '/datasets/main/zones/example.test/dnssec/requests', { body: { kind: 'enable', algorithm: 18, key_type: 'ksk' } });
+eq('a domain master asks the signer for keys (algorithm 18, MLDSA44)', [keyreq.status, keyreq.body.request?.state, keyreq.body.request?.algorithm, keyreq.body.request?.key_type], [201, 'pending', 18, 'ksk']);
 eq('...one request at a time', type(await D('POST', '/datasets/main/zones/example.test/dnssec/requests', { body: { kind: 'enable' } })), 'request-pending');
 eq('...a subdomain master cannot', type(await U('POST', '/datasets/main/zones/example.test/dnssec/requests', { body: { kind: 'enable' } })), 'forbidden');
 const dn = await D('GET', '/datasets/main/zones/example.test/dnssec');

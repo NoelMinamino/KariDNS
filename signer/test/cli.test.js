@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { parseConfig } from '../lib/config.js';
-import { parseArgs, checkSetup, openDb, main, USAGE, VERSION, DEFAULT_CONFIG, sqliteModeProblem } from '../lib/cli.js';
+import { parseArgs, checkSetup, openDb, main, USAGE, VERSION, DEFAULT_CONFIG, sqliteModeProblem, MLDSA44_PROBE } from '../lib/cli.js';
 import { loadSqlite } from '../../node/lib/sqlite.js';
 import { readPrivateFile } from '../../node/lib/conf.js';
 
@@ -50,14 +50,17 @@ test('a configuration that cannot be read, or has problems, is exit status 1', a
   assert.match(e3.text(), /must be 0700/);
 });
 
-const GOOD = (dir) => `database = sqlite3\nsqlite-file = ${dir}/p.sqlite3\nkarictl-config = /k.conf\nwork-dir = ${dir}\nbind-tools = /bt\nkaridns-zone = /kz\nkaricheck = /kc\nkarictl = /kctl`;
+const GOOD = (dir) => `database = sqlite3\nsqlite-file = ${dir}/p.sqlite3\nkarictl-config = /k.conf\nwork-dir = ${dir}\nkaridns-signzone = /sz\nkaridns-zone = /kz\nkaricheck = /kc\nkarictl = /kctl`;
 
 function fakeRun(over = {}) {
   const calls = [];
-  const run = async (file, args) => {
-    calls.push([file, args]);
-    if (over[file]) return over[file];
-    const text = { '/bt/dnssec-keygen': 'dnssec-keygen 9.20.29', '/bt/dnssec-signzone': 'dnssec-signzone 9.20.29', '/kz': 'karidns-zone 0.6.0 (drivers: sqlite3, postgresql)', '/kc': 'karicheck 0.6.0', '/kctl': 'karictl 0.6.0' }[file];
+  const run = async (file, args, opts) => {
+    calls.push([file, args, opts.fd3]);
+    const key = file === '/sz' && args[0] === 'key' ? '/sz key' : file;
+    if (over[key]) return over[key];
+    // karidns-signzone key dnskey: the answer for the ML-DSA-44 key of the draft (an OpenSSL 3.5 host)
+    if (key === '/sz key') return { code: 0, stdout: '{"algorithm":18,"tag":59829,"flags":257,"warnings":0,"dnskey":"257 3 18 AQID"}\n', stderr: '', spawnError: null };
+    const text = { '/sz': 'karidns-signzone 0.8.0', '/kz': 'karidns-zone 0.6.0 (drivers: sqlite3, postgresql)', '/kc': 'karicheck 0.6.0', '/kctl': 'karictl 0.6.0' }[file];
     return { code: 0, stdout: `${text}\nmore\n`, stderr: '', spawnError: null };
   };
   return { run, calls };
@@ -73,12 +76,17 @@ test('--check: the tools, the files; nothing is changed', async () => {
     const r = await checkSetup(parseConfig(GOOD(dir)), { run: f.run, st: { work: goodStat } });
     assert.deepEqual(r.problems, []);
     assert.deepEqual(r.warnings, []);
-    assert.ok(r.notes.some((n) => /^dnssec-signzone \(\/bt\/dnssec-signzone\): dnssec-signzone 9\.20\.29$/.test(n)));
+    assert.ok(r.notes.some((n) => /^karidns-signzone \(\/sz\): karidns-signzone 0\.8\.0$/.test(n)));
+    assert.ok(r.notes.includes('algorithm 18 (MLDSA44): karidns-signzone can sign with it'));
     assert.ok(r.notes.some((n) => /^karidns-zone .*drivers: sqlite3/.test(n)));
     assert.ok(r.notes.some((n) => /^karictl /.test(n)));
     assert.ok(r.notes.some((n) => /^sqlite-file .*: fine$/.test(n)));
-    assert.deepEqual(f.calls.map((c) => c[0]), ['/bt/dnssec-keygen', '/bt/dnssec-signzone', '/kz', '/kc', '/kctl']);
-    assert.deepEqual(f.calls[1][1], ['-V']);
+    assert.deepEqual(f.calls.map((c) => c[0]), ['/sz', '/kz', '/kc', '/kctl', '/sz']);
+    assert.deepEqual(f.calls[0][1], ['--version']);
+    // the probe of algorithm 18: the published example key of draft-westerbaan-dnssec-mldsa-04, on descriptor 3
+    assert.deepEqual(f.calls[4][1], ['key', 'dnskey', '--keys-fd', '3']);
+    assert.match(f.calls[4][2], /^257 0 1 \d+\nPrivate-key-format: v1\.3\nAlgorithm: 18 \(MLDSA44\)\nPrivateKey: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n\n$/);
+    assert.equal(MLDSA44_PROBE.tag, 59829);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -107,8 +115,7 @@ test('--check: every problem is named', async () => {
     assert.ok((await checkSetup(parseConfig('database = pg'), {})).problems[0].includes('conninfo-file'));
     // work-dir, sqlite-file missing, a tool that does not start, one that exits 1, a karidns-zone without the driver, an old Node
     const f = fakeRun({
-      '/bt/dnssec-keygen': { code: null, stdout: '', stderr: '', spawnError: 'spawn /bt/dnssec-keygen ENOENT' },
-      '/bt/dnssec-signzone': { code: 1, stdout: '', stderr: '', spawnError: null },
+      '/sz': { code: null, stdout: '', stderr: '', spawnError: 'spawn /sz ENOENT' },
       '/kz': { code: 0, stdout: 'karidns-zone 0.6.0 (drivers: postgresql)\n', stderr: '', spawnError: null },
       '/kctl': { code: 1, stdout: '', stderr: 'karictl 0.6.0 usage\n', spawnError: null },
     });
@@ -122,17 +129,44 @@ test('--check: every problem is named', async () => {
       assert.equal(rv.problems.some((p) => /Node 22\.13 or newer/.test(p)), bad, v);
     }
     assert.match(text, /sqlite-file .*p\.sqlite3: ENOENT/);
-    assert.match(text, /dnssec-keygen \(\/bt\/dnssec-keygen\): spawn .* ENOENT/);
-    assert.match(text, /dnssec-signzone \(\/bt\/dnssec-signzone\): exit status 1/);
+    assert.match(text, /karidns-signzone \(\/sz\): spawn .* ENOENT/);
+    assert.ok(!f.calls.some((c) => c[0] === '/sz' && c[1][0] === 'key'), 'no probe of algorithm 18 with a karidns-signzone that does not start');
+    const e1 = await checkSetup(parseConfig(GOOD(dir)), { run: fakeRun({ '/sz': { code: 1, stdout: '', stderr: '', spawnError: null } }).run, st: { work: goodStat } });
+    assert.ok(e1.problems.includes('karidns-signzone (/sz): exit status 1'));
     assert.match(text, /karidns-zone has no sqlite3 driver/);
     assert.ok(!/karictl \(/.test(text), 'karictl prints its usage and exits 1: it is there');
     assert.equal(r.notes.some((n) => /^karictl /.test(n)), true);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('--check: algorithm 18 that cannot be used (OpenSSL older than 3.5, G1-D4) is a warning, not a problem; the obsolete bind-tools a warning', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cli-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'p.sqlite3'), '');
+    fs.chmodSync(path.join(dir, 'p.sqlite3'), 0o660);
+    const w = async (answer, conf = GOOD(dir)) => {
+      const r = await checkSetup(parseConfig(conf), { run: fakeRun({ '/sz key': { code: 0, stdout: '', stderr: '', spawnError: null, ...answer } }).run, st: { work: goodStat } });
+      assert.deepEqual(r.problems, []);
+      assert.ok(!r.notes.some((n) => /^algorithm 18/.test(n)));
+      return r.warnings;
+    };
+    assert.deepEqual(await w({ stdout: '{"error":"this OpenSSL has no ML-DSA-44 (OpenSSL 3.5 or later is required for algorithm 18)"}\n' }),
+      ['algorithm 18 (MLDSA44) cannot be used here, key requests for it fail: this OpenSSL has no ML-DSA-44 (OpenSSL 3.5 or later is required for algorithm 18)']);
+    assert.deepEqual(await w({ stdout: '{"algorithm":18,"tag":1,"flags":257,"dnskey":"257 3 18 AQID"}\n' }), ['algorithm 18 (MLDSA44) cannot be used here, key requests for it fail: key tag 1, not 59829']);
+    assert.deepEqual(await w({ code: 1, stderr: 'karidns-signzone: usage\n' }), ['algorithm 18 (MLDSA44) cannot be used here, key requests for it fail: karidns-signzone: usage']);
+    assert.deepEqual(await w({ code: 1 }), ['algorithm 18 (MLDSA44) cannot be used here, key requests for it fail: exit status 1']);
+    assert.deepEqual(await w({ code: null, spawnError: 'spawn EAGAIN' }), ['algorithm 18 (MLDSA44) cannot be used here, key requests for it fail: spawn EAGAIN']);
+    assert.deepEqual(await w({ stdout: 'garbage\n' }), ['algorithm 18 (MLDSA44) cannot be used here, key requests for it fail: exit status 0']);
+    // 0.8: bind-tools is read and ignored with a warning (karidns-signer runs no BIND tool)
+    const r = await checkSetup(parseConfig(`${GOOD(dir)}\nbind-tools = /usr/local/bin`), { run: fakeRun().run, st: { work: goodStat } });
+    assert.deepEqual(r.problems, []);
+    assert.deepEqual(r.warnings, ['line 9: bind-tools: karidns-signer runs no BIND tool since 0.8 (karidns-signzone makes the keys and the signatures): the setting is ignored, remove it']);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('--check for PostgreSQL: the conninfo file, no karictl', async () => {
   const f = fakeRun({ '/kz': { code: 0, stdout: 'karidns-zone 0.6.0 (drivers: postgresql)\n', stderr: '', spawnError: null } });
-  const pg = parseConfig('database = pg\nconninfo-file = /ci\nwork-dir = /w\nbind-tools = /bt\nkaridns-zone = /kz\nkaricheck = /kc');
+  const pg = parseConfig('database = pg\nconninfo-file = /ci\nwork-dir = /w\nkaridns-signzone = /sz\nkaridns-zone = /kz\nkaricheck = /kc');
   // (the real readPrivateFile over a file in memory: opened once, the checks on the descriptor, read from it)
   const at = (mode, text = 'host=/tmp dbname=k') => (file, o) => readPrivateFile(file, {
     ...o, fsx: { openSync: () => 5, closeSync: () => {}, fstatSync: () => ({ isFile: () => true, uid: process.getuid?.() ?? 0, mode: 0o100000 | mode }), readFileSync: (fd) => { assert.equal(fd, 5); return text; } },
@@ -155,7 +189,7 @@ test('--check for PostgreSQL: the conninfo file, no karictl', async () => {
 
 test('--check and the start: a plain text connection to another host is a warning', async () => {
   const f = fakeRun({ '/kz': { code: 0, stdout: 'karidns-zone 0.6.0 (drivers: postgresql)\n', stderr: '', spawnError: null } });
-  const pg = parseConfig('database = pg\nconninfo-file = /ci\nwork-dir = /w\nbind-tools = /bt\nkaridns-zone = /kz\nkaricheck = /kc');
+  const pg = parseConfig('database = pg\nconninfo-file = /ci\nwork-dir = /w\nkaridns-signzone = /sz\nkaridns-zone = /kz\nkaricheck = /kc');
   const warnings = async (text) => (await checkSetup(pg, { run: f.run, st: { work: goodStat }, readPrivate: (file, o) => { assert.deepEqual([file, o.program], ['/ci', 'karidns-signer']); return text; } })).warnings;
   assert.deepEqual(await warnings('host=/tmp dbname=k'), []);
   assert.deepEqual(await warnings('host=db.example.test sslmode=verify-full'), []);
@@ -287,7 +321,8 @@ test('the daemon: starts, reads the configuration again on SIGHUP, stops on SIGT
         loads++;
         if (loads === 3) throw new Error('syntax error in line 2');
         if (loads === 4) return parseConfig('database = sqlite3');            // parses, but is not a configuration
-        return parseConfig('database = sqlite3\nsqlite-file = /d\nkarictl-config = /k\nworkers = 1');
+        // (0.8: an obsolete key is a warning in the log, at the start and at every SIGHUP)
+        return parseConfig('database = sqlite3\nsqlite-file = /d\nkarictl-config = /k\nworkers = 1\nbind-tools = /usr/local/bin');
       },
       createLogger: () => ({ info: (m) => log.push(`info ${m}`), warn: (m) => log.push(`warn ${m}`), error: (m) => log.push(`error ${m}`), close: () => log.push('log closed') }),
       openDb: async () => fakeDb(log),
@@ -305,6 +340,7 @@ test('the daemon: starts, reads the configuration again on SIGHUP, stops on SIGT
     assert.ok(log.some((l) => /wiped 1 work directory/.test(l)));
     assert.deepEqual(wipeArgs, [['/var/db/karidns-signer/work', { maxAgeMs: (1800 * 2 + 3600) * 1000 }]], 'a directory of a live pid that nothing has written to for twice the timeout and an hour is a dead signer (H7-S4)');
     assert.ok(log.some((l) => /configuration read again/.test(l)));
+    assert.equal(log.filter((l) => /^warn line 5: bind-tools: karidns-signer runs no BIND tool since 0\.8/.test(l)).length, 2, 'at the start and at the SIGHUP that was read');
     assert.ok(log.some((l) => /error the configuration was not read: syntax error in line 2/.test(l)));
     assert.ok(log.some((l) => /error the configuration was not read: .*needs 'sqlite-file'/.test(l)));
     assert.ok(log.some((l) => /stopping: the running zones are finished first/.test(l)));

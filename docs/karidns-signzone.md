@@ -10,6 +10,7 @@
 karidns-signzone keygen -a ALG [options] <zone>
 karidns-signzone key import [--json] <K*.private> [<K*.key>]
 karidns-signzone key export --flags 256|257 [--dir DIR] [--json] <zone> <key-text-file|->
+karidns-signzone key dnskey --keys-fd N
 karidns-signzone dsfromkey [options] <keyfile>
 karidns-signzone dsfromkey [options] -f <zonefile|-> [<zone>]
 karidns-signzone dsfromkey [options] -s [-K <dir>] <zone>
@@ -70,7 +71,7 @@ A zone that `karidns-signzone` signs passes `--strict`. It is not a validating r
 A key is the file pair BIND writes: `K<zone>+aaa+ttttt.private` (`Private-key-format: v1.3`, with the timing lines, or v1.2 without them with `keygen -C`) and `K<zone>+aaa+ttttt.key` (the DNSKEY RR and comments). `sign` takes keys
 
 - as names on the command line (`Kexample.com.+013+12345`, with or without `.key` / `.private`; a name that is not absolute is looked for in `-K`; `-k NAME` names a key as a key-signing key whatever its flags say). The named key signs, and is published with `-S`.
-- from an **inherited descriptor**: `--keys-fd N` (N is 3 or more; a karidns extension). The descriptor holds records, each `FLAGS ACTIVE PUBLISHED LENGTH` and a line feed, then LENGTH octets of key text and a line feed. No key file is written anywhere.
+- from an **inherited descriptor**: `--keys-fd N` (N is 3 or more; a karidns extension). The descriptor holds records, each `FLAGS ACTIVE PUBLISHED LENGTH` and a line feed, then LENGTH octets of key text and a line feed. No key file is written anywhere. The keys of the descriptor are **keys named**, as key files on the command line are: with no key argument the private keys of the zone's other DNSKEYs are not looked for in the key directory (that is what [`karidns-signer(8)`](karidns-signer.md) does: it names every key that signs).
 
 The flags of a key must be 256 or 257 (and 384, 385 when it is revoked): the Zone Key bit must be set (RFC 4034 section 2.1.1) and no other bit than the SEP and REVOKE bits is free.
 
@@ -111,6 +112,8 @@ Karidns extensions: `--stdout` writes the key text to standard output instead of
 ### key import, key export
 
 `key import` reads a BIND key file (and, to learn the flags, the `.key` file) and writes the key text, as the `content` column of the PowerDNS table `cryptokeys` keeps it: the timing lines are **not kept** and are listed on standard error. `key export` writes the BIND files from the key text, for BIND tools (an oracle, a way back).
+
+`key dnskey --keys-fd N` reads the records of a key descriptor (the form of `sign --keys-fd`) and prints one JSON object per record, in their order: `{"algorithm":A,"tag":T,"flags":F,"warnings":W,"dnskey":"F 3 A BASE64"}` (the DNSKEY RDATA in presentation form and the key tag of RFC 4034 appendix B), or `{"error":"..."}` for a key that cannot be read (an algorithm that is refused, a broken text, algorithm 18 without OpenSSL 3.5, flags without the Zone Key bit or with another bit than SEP and REVOKE). The message never holds key material. Exit status 0 when every record could be framed; a descriptor that is not records is an error. `karidns-signer` uses it for the DNSKEY RRset of a zone and the key tags of its keys, so that Node does no key arithmetic.
 
 ### dsfromkey
 

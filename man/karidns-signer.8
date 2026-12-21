@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNER 8 "2026-12-19" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNER 8 "2026-12-21" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signer.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signer \- keeps the zones of a KariDNS database (PostgreSQL or SQLite3)
@@ -16,18 +16,28 @@ karidns\-signer \-\-version | \-h | \-\-help
 \fBkaridns\-signer\fR is a Node.js daemon that \fBorchestrates\fR the signing of
 the zones in a PowerDNS 5.1 database that \fBkaridns(8)\fR serves through
 \fBkaridns\-dbloader(8)\fR. It does no DNSSEC arithmetic and does not touch the
-zone data itself:
+zone data itself. \fBSince 0.8 it runs no BIND tool\fR: KariDNS's own
+\fBkaridns\-signzone(8)\fR makes the keys and the signatures, with the options
+and the behaviour of BIND 9.20 \fBdnssec\-keygen\fR / \fBdnssec\-signzone\fR
+that the signer used until 0.7 (BIND is a test oracle of the project, not a
+dependency):
 .PP
 .TS
 lbw(35) lbw(36)
 lw(35) lw(36).
 \&Task	\&Done by
 _
-\&generate keys	\&BIND 9.20 \fBdnssec\-keygen\fR
+\&generate keys	T{
+\fBkaridns\-signzone keygen \-\-json\fR (the key text on standard output, no
+file)
+T}
 T{
-sign the zone (NSEC / NSEC3 chain, RRSIG, SOA serial)
+the DNSKEY RR and the key tag of a key
+T}	\&\fBkaridns\-signzone key dnskey\fR
+T{
+sign the zone (NSEC / NSEC3 chain, RRSIG, SOA serial, optional ZONEMD)
 T}	T{
-BIND 9.20 \fBdnssec\-signzone\fR (its own verification step is \fBverify\fR)
+\fBkaridns\-signzone sign\fR (its own verification step unless \fBverify no\fR)
 T}
 T{
 read the zone, write the DNSSEC records back
@@ -42,12 +52,12 @@ T}
 .TE
 .PP
 What Node does itself: the schedule (\fBkaridns_signer_state\fR), the key
-requests (\fBkaridns_key_requests\fR), the keys (\fBcryptokeys\fR rows to
-\fBK*.private\fR / \fBK*.key\fR files and back, with \fBnode:crypto\fR for the
-public half of a key), and the child processes. The only npm package is \fBpg\fR
-(exact version, \fBpackage\-lock.json\fR, installed with \fBnpm ci
-\-\-ignore\-scripts\fR); SQLite3 uses the \fBnode:sqlite\fR of Node. Node 22.13
-or newer is needed (the package uses Node 24).
+requests (\fBkaridns_key_requests\fR), the keys (the \fBcryptokeys\fR rows are
+handed to \fBkaridns\-signzone\fR on \fBdescriptor 3\fR, \fB\-\-keys\-fd 3\fR:
+never in an argv word, the environment or a file), and the child processes. The
+only npm package is \fBpg\fR (exact version, \fBpackage\-lock.json\fR, installed
+with \fBnpm ci \-\-ignore\-scripts\fR); SQLite3 uses the \fBnode:sqlite\fR of
+Node. Node 22.13 or newer is needed (the package uses Node 24).
 .PP
 The signer serves the model of the rest of KariDNS: \fBstatic\fR DNSSEC. The
 signed zone is data in the database, the server serves it as it is. There is no
@@ -68,11 +78,16 @@ The configuration file. Default
 \fB\-\-check\fR
 Read the configuration, check the permissions of the work directory and of the
 \fBconninfo\-file\fR, that the SQLite3 file can be opened for writing, the
-versions of \fBdnssec\-keygen\fR, \fBdnssec\-signzone\fR, \fBkaridns\-zone\fR
-(and that it has the driver of \fBdatabase\fR), \fBkaricheck\fR and, with
-SQLite3, \fBkarictl\fR; then exit. Every line is \fBok: ...\fR or
-\fBproblem: ...\fR. Exit status 0 when fine, 1 when there is a problem. It does
-not connect to the database.
+versions of \fBkaridns\-signzone\fR, \fBkaridns\-zone\fR (and that it has the
+driver of \fBdatabase\fR), \fBkaricheck\fR and, with SQLite3, \fBkarictl\fR, and
+whether \fBkaridns\-signzone\fR can use algorithm 18 here (it reads the
+published example key of draft-westerbaan-dnssec-mldsa-04 and wants its key tag
+59829: \fBok: algorithm 18 (MLDSA44): karidns\-signzone can sign with it\fR,
+else \fBwarning: algorithm 18 (MLDSA44) cannot be used here, key requests for it
+fail: <why>\fR, for instance with an OpenSSL older than 3.5); then exit. Every
+line is \fBok: ...\fR, \fBwarning: ...\fR or \fBproblem: ...\fR; an obsolete key
+of the file (\fBbind\-tools\fR) is a warning. Exit status 0 when fine, 1 when
+there is a problem. It does not connect to the database.
 .TP 8
 \fB\-v\fR, \fB\-\-version\fR
 Print the version.
@@ -81,19 +96,20 @@ Print the version.
 Print the usage.
 .PP
 \fBSignals.\fR \fBSIGTERM\fR and \fBSIGINT\fR stop the daemon after the zones
-that are being signed are finished (their key files are wiped), exit status 0; a
-second signal does not interrupt a zone. \fBSIGHUP\fR reads the configuration
-file again: a file with a mistake is refused and the old settings
+that are being signed are finished (their work directories are wiped), exit
+status 0; a second signal does not interrupt a zone. \fBSIGHUP\fR reads the
+configuration file again: a file with a mistake is refused and the old settings
 stay. \fBdatabase\fR, \fBconninfo\-file\fR, \fBsqlite\-file\fR, \fBschema\fR and
 \fBwork\-dir\fR need a restart (SIGHUP logs a warning and keeps the old value;
 when the new file does not fit the kept values, for instance \fBdatabase\fR
 changed from \fBsqlite3\fR to \fBpg\fR and the new file has no
 \fBkarictl\-config\fR, the whole new file is refused and the old settings stay);
-so do \fBlog\fR and the paths of the tools (\fBkaridns\-zone\fR,
-\fBkaricheck\fR, \fBkarictl\fR, \fBbind\-tools\fR), which are read at start
+so do \fBlog\fR and the paths of the tools (\fBkaridns\-signzone\fR,
+\fBkaridns\-zone\fR, \fBkaricheck\fR, \fBkarictl\fR), which are read at start
 only. Everything else (\fBworkers\fR, the signature times, \fBverify\fR,
-\fBnsec3\-opt\-out\fR, the per-zone sections, \fBtimeout\fR, \fBdebounce\fR,
-\fBkarictl\-config\fR, \fBkarictl\-socket\fR) is used from the next zone on.
+\fBnsec3\-opt\-out\fR, \fBzonemd\fR, the per-zone sections, \fBtimeout\fR,
+\fBdebounce\fR, \fBkarictl\-config\fR, \fBkarictl\-socket\fR) is used from the
+next zone on.
 .PP
 \fBExit status.\fR 0 after \fBSIGTERM\fR / \fBSIGINT\fR, or for \fB\-\-help\fR,
 \fB\-\-version\fR and a fine \fB\-\-check\fR; 1 for a configuration or database
@@ -174,10 +190,11 @@ key that asks the server to reload a zone (below). Required for \fBsqlite3\fR.
 \fBwork\-dir\fR
 \fIDefault:\fR \fB/var/db/karidns\-signer/work\fR
 .br
-\fIMeaning:\fR Where the key files and the work files of a zone live while it is
-signed: \fB<work\-dir>/<zone>.<pid>.<n>/\fR, mode \fB0700\fR, files
-\fB0600\fR. It must be a directory of the signer's user with no access for group
-or others (checked at start). Put it on tmpfs (the rc script does).
+\fIMeaning:\fR Where the work files of a zone (the zone text, no key: since 0.8
+the keys go to \fBkaridns\-signzone\fR on a descriptor) live while it is signed:
+\fB<work\-dir>/<zone>.<pid>.<n>/\fR, mode \fB0700\fR, files \fB0600\fR. It must
+be a directory of the signer's user with no access for group or others (checked
+at start). Put it on tmpfs (the rc script does).
 .TP 8
 \fBworkers\fR
 \fIDefault:\fR half of the CPUs, at least 1
@@ -198,16 +215,23 @@ or others (checked at start). Put it on tmpfs (the rc script does).
 .br
 \fIMeaning:\fR \fBsqlite3\fR only.
 .TP 8
-\fBbind\-tools\fR
-\fIDefault:\fR \fB/usr/local/bin\fR
+\fBkaridns\-signzone\fR
+\fIDefault:\fR \fB/usr/local/bin/karidns\-signzone\fR
 .br
-\fIMeaning:\fR The directory of \fBdnssec\-keygen\fR and \fBdnssec\-signzone\fR
-(BIND 9.20, the FreeBSD package \fBbind\-tools\fR).
+\fIMeaning:\fR KariDNS's signer tool (0.8; it comes with \fBkaridns\-zone\fR in
+the database packages).
+.TP 8
+\fBbind\-tools\fR
+\fIMeaning:\fR \fBObsolete since 0.8\fR (it was the directory of BIND's
+\fBdnssec\-keygen\fR and \fBdnssec\-signzone\fR): read and ignored, with a
+warning at the start, at every \fBSIGHUP\fR and in \fB\-\-check\fR (\fBline N:
+bind\-tools: karidns\-signer runs no BIND tool since 0.8 ...: the setting is
+ignored, remove it\fR). Remove the line.
 .TP 8
 \fBvalidity\fR
 \fIDefault:\fR \fB14d\fR
 .br
-\fIMeaning:\fR How long a signature is valid (\fBdnssec\-signzone \-e
+\fIMeaning:\fR How long a signature is valid (\fBkaridns\-signzone sign \-e
 now+validity\fR). At least 60 s.
 .TP 8
 \fBrefresh\fR
@@ -219,13 +243,12 @@ now+validity\fR). At least 60 s.
 \fIDefault:\fR \fB1d\fR
 .br
 \fIMeaning:\fR A random part of it, per run, is taken off the due time (and
-given to \fBdnssec\-signzone \-j\fR), so many zones do not all fall due at the
-same second.
+given to \fBsign \-j\fR), so many zones do not all fall due at the same second.
 .TP 8
 \fBverify\fR
 \fIDefault:\fR \fByes\fR
 .br
-\fIMeaning:\fR \fBno\fR passes \fB\-P\fR to \fBdnssec\-signzone\fR: no
+\fIMeaning:\fR \fBno\fR passes \fB\-P\fR to \fBkaridns\-signzone sign\fR: no
 verification of the signed zone.
 .TP 8
 \fBnsec3\-opt\-out\fR
@@ -233,6 +256,19 @@ verification of the signed zone.
 .br
 \fIMeaning:\fR NSEC3 Opt-Out (RFC 5155 section 6) for the zone's chain;
 \fB\-A\fR. It applies from the next run.
+.TP 8
+\fBzonemd\fR
+\fIDefault:\fR \fBoff\fR
+.br
+\fIMeaning:\fR \fBsha384\fR or \fBsha512\fR: a ZONEMD RR (RFC 8976, scheme 1
+SIMPLE, hash 1 or 2) over the signed zone at the apex, signed, with the new SOA
+serial (\fBsign \-\-zonemd\fR). Off by default (decision G1-D3): set it per
+zone. A ZONEMD of a signer zone is the signer's, like its RRSIGs: \fBexport
+\-\-signer\fR leaves it out, \fBimport \-\-signer\fR writes it or, with
+\fBoff\fR, removes the one an earlier run made; a ZONEMD written into such a
+zone by another import is ignored. SIMPLE digests the whole zone on every run
+(RFC 8976 section 3.3.1: "probably not good for zones that are large and/or
+dynamic").
 .TP 8
 \fBdebounce\fR
 \fIDefault:\fR \fB5\fR
@@ -253,15 +289,15 @@ is killed and the zone fails.
 \fBlocal0\fR ... \fBlocal7\fR, ...): lines go to \fBlogger(1)\fR, tag
 \fBkaridns\-signer\fR, priority \fBnotice\fR.
 .PP
-\fBvalidity\fR, \fBrefresh\fR, \fBjitter\fR, \fBverify\fR and
-\fBnsec3\-opt\-out\fR can also be set per zone, in a \fB[zone <name>]\fR
-section; the zone name is plain LDH (letters, digits, hyphen, underscore; IDNs
-in their punycode form) and written once. A section applies to the zone however
-the database writes its name (\fBdomains.name\fR in upper case or with a final
-dot: the names are compared in lower case, without the dot). The whole must
-satisfy \fBrefresh > 0\fR and \fB\fBrefresh + jitter < validity\fB\fR for the
-global values and for every zone (otherwise every signature would fall due at
-once); \fB\-\-check\fR and \fBSIGHUP\fR say which one does not.
+\fBvalidity\fR, \fBrefresh\fR, \fBjitter\fR, \fBverify\fR, \fBnsec3\-opt\-out\fR
+and \fBzonemd\fR can also be set per zone, in a \fB[zone <name>]\fR section; the
+zone name is plain LDH (letters, digits, hyphen, underscore; IDNs in their
+punycode form) and written once. A section applies to the zone however the
+database writes its name (\fBdomains.name\fR in upper case or with a final dot:
+the names are compared in lower case, without the dot). The whole must satisfy
+\fBrefresh > 0\fR and \fB\fBrefresh + jitter < validity\fB\fR for the global
+values and for every zone (otherwise every signature would fall due at once);
+\fB\-\-check\fR and \fBSIGHUP\fR say which one does not.
 .PP
 .RS 2
 .nf
@@ -280,6 +316,9 @@ jitter = 2d
 \&
 [zone optout.example.test]
 nsec3\-opt\-out = yes
+\&
+[zone digest.example.test]
+zonemd = sha384
 .fi
 .RE
 .SH SETUP
@@ -298,9 +337,10 @@ it needs their \fBkaridns\-zone\fR) installs the program under
 \fB/usr/local/libexec/karidns\-signer\fR with its \fBnode_modules\fR, a wrapper
 \fB/usr/local/sbin/karidns\-signer\fR, the rc script \fBkaridns_signer\fR,
 \fBkaridns\-signer.conf.sample\fR and the user and group \fBkaridns\-signer\fR;
-it depends on \fBnode24\fR and \fBbind\-tools\fR (Distribution Guide, 2.6). The
-signer must \fBnot\fR run as root, as the server's user or as the database
-owner.
+it depends on \fBnode24\fR only (0.8: no \fBbind\-tools\fR;
+\fBkaridns\-signzone\fR comes with the database package) (Distribution Guide,
+2.6). The signer must \fBnot\fR run as root, as the server's user or as the
+database owner.
 .IP 3. 4
 \fBThe configuration file\fR and, for PostgreSQL, the conninfo file (\fBchown
 karidns\-signer\fR, \fBchmod 0600\fR). Check it as the signer's user: \fBservice
@@ -346,6 +386,17 @@ starts it under \fBcpuset \-l\fR.
 .IP 6. 4
 \fBPut a zone under the signer\fR (next section).
 .PP
+\fBUpgrading from 0.7.\fR The signer needs \fBkaridns\-signzone\fR (the 0.8
+database packages install it) and no BIND: \fBpkg delete bind\-tools\fR once
+nothing else uses it, and remove \fBbind\-tools\fR from the configuration file
+(it is ignored with a warning). The keys in \fBcryptokeys\fR stay as they
+are. To ask for algorithm 18, a SQLite3 database made before 0.8 needs
+\fBdb/karidns_ext_key_algorithms.sqlite3.sql\fR once (then
+\fBdb/karidns_audit.sqlite3.sql\fR again); PostgreSQL gets the new constraint
+from \fBdb/karidns_ext.pgsql.sql\fR applied again (UPGRADING.md). Without it the
+\fBINSERT\fR of such a request fails on the table's \fBCHECK\fR constraint;
+nothing else changes.
+.PP
 \fBUpgrading from 0.6.\fR Two files that 0.6 accepted are refused (the start
 stops, \fBservice karidns_signer configtest\fR names the file and the fix): a
 configuration file that is a symbolic link, belongs to another user than root or
@@ -381,18 +432,32 @@ makes a key with the SEP bit, like \fBksk\fR) for a zone the signer signs; the
 zone is signed again with it at once. The statement that stores the key answers
 an \fBadd\fR request, so a crash in between never leaves it pending for a second
 key. A new key never has the algorithm and key tag of a key the zone has (RFC
-4034 appendix B: the tag is 16 bits; \fBdnssec\-keygen\fR runs in an empty
-directory and cannot see the zone's keys): such a key is made again, up to 16
-times.
+4034 appendix B: the tag is 16 bits): the signer gives \fBkaridns\-signzone
+keygen \-\-avoid\fR the pairs of the zone's keys (and of the key made before it
+in the same request), and \fBkaridns\-signzone\fR makes the key again itself (at
+most 64 times).
 .TP 8
 \fBalgorithm\fR
 8 (RSASHA256), 10 (RSASHA512), 13 (ECDSAP256SHA256, the default), 14
-(ECDSAP384SHA384), 15 (Ed25519), 16 (Ed448). Algorithms 5 and 7 (SHA-1) are
-refused (MUST NOT for signing in the IANA registry; RFC 9904, which obsoletes
-RFC 8624).
+(ECDSAP384SHA384), 15 (Ed25519), 16 (Ed448), \fB18 (MLDSA44, 0.8;\fR
+draft-westerbaan-dnssec-mldsa-04: pure ML-DSA-44, the key stored as
+\fBPrivate\-key\-format: v1.3\fR with its 32-octet seed). The table refuses
+every other number: 5 and 7 (SHA-1, MUST NOT for signing in the IANA registry;
+RFC 9904, which obsoletes RFC 8624), 12, 17, 19, 23. \fBAlgorithm 18 needs
+OpenSSL 3.5 or later where the signer runs\fR (FreeBSD 15.1; not the base
+OpenSSL of FreeBSD 14.4, and no \fBopenssl35\fR port is pulled in: decision
+G1-D4): elsewhere such a request fails with \fBkaridns\-signzone keygen
+(algorithm 18 (MLDSA44)): karidns\-signzone: fatal: this OpenSSL has no
+ML\-DSA\-44 (OpenSSL 3.5 or later is required for algorithm 18)\fR, and
+\fB\-\-check\fR warns. An ML-DSA-44 key is 1312 octets and a signature 2420: the
+DNSKEY RRset of a KSK and a ZSK is about 5 KB, so DNSKEY answers go over TCP,
+and few validators know the algorithm yet.
 .TP 8
 \fBbits\fR
-RSA only, 1024 to 8192.
+RSA only: 2048 to 4096 for a new key (0.8, decision G1-D6; default 2048). The
+table still takes 1024 to 8192 (a request of 0.7 can be one), and such a request
+fails with \fBRSA key size must be 2048 to 4096\fR. A 1024-bit key PowerDNS or
+an earlier release made stays usable.
 .TP 8
 \fBkey_type\fR
 \fBcsk\fR (default; one key with the SEP bit signs everything), \fBksk\fR (flags
@@ -415,32 +480,33 @@ metadata \fBPRESIGNED\fR already (for instance a zone PowerDNS signed, keys in
 that are there. A zone with keys but without \fBPRESIGNED\fR is refused, because
 the server does not serve such a zone (no online signing).
 .PP
-\fBWhere the keys go.\fR \fBdnssec\-keygen\fR runs in the work directory; the
-key is read from its \fB.private\fR file (Private-key-format v1.2, the form
-PowerDNS keeps in \fBcryptokeys.content\fR), the files are wiped, the tag
-computed by the signer is compared with the one \fBdnssec\-keygen\fR chose (RFC
-4034 appendix B). The key is stored in \fBcryptokeys\fR (\fBflags\fR 257 or 256,
-\fBactive\fR and \fBpublished\fR true) after the signed zone has passed
-\fBkaricheck\fR and \fBbefore\fR the signed zone is imported (0.6 stored it
-after the import, and a crash in between left a served DNSKEY whose private key
-was lost), so a DNSKEY is never served without its private key in the
-database. If that \fBINSERT\fR fails (database failover, say) the signer tries
-again for about 10 minutes (15 times, from 1 s to 60 s) with the same key; if it
-cannot, nothing is written and the request is \fBfailed\fR (\fBthe new keys
-could not be stored ...: nothing was written, the zone is not signed; file the
-request again\fR). The same write puts \fBstored keys: cryptokeys <ids>\fR into
-the message of the pending request. A run that stops after the \fBINSERT\fR (the
-import fails, the zone changed while it was signed, the process dies) leaves the
-keys in \fBcryptokeys\fR and the zone unsigned; the loader refuses that version
-(keys without \fBPRESIGNED\fR) and the server keeps serving the last one. The
-next try of the request, or a new \fBenable\fR request of the zone, finds the
-rows by that note and signs with exactly those keys (\fBsigning enabled with the
-keys an earlier try stored (cryptokeys <ids>)\fR); a failed request says so in
-its message (\fBthe zone is not signed, the new keys are kept (stored keys:
-cryptokeys <ids>; ...): <the reason>\fR), whatever failed it: a failure recorded
-later (the zone kept changing, a database error before the note was read) keeps
-the note in front of its own reason. Keys the note does not name (a row added or
-removed by hand) make the zone refused as above.
+\fBWhere the keys go.\fR \fBkaridns\-signzone keygen \-\-json\fR prints the new
+key as JSON (no key file is written anywhere): the key text without timing lines
+(Private-key-format v1.2 for 8 to 16, the form PowerDNS keeps in
+\fBcryptokeys.content\fR; v1.3 with the seed for 18), its algorithm, flags and
+key tag; \fBkaridns\-signzone key dnskey\fR reads the text back and must give
+the same key tag (RFC 4034 appendix B). The key is stored in \fBcryptokeys\fR
+(\fBflags\fR 257 or 256, \fBactive\fR and \fBpublished\fR true) after the signed
+zone has passed \fBkaricheck\fR and \fBbefore\fR the signed zone is imported
+(0.6 stored it after the import, and a crash in between left a served DNSKEY
+whose private key was lost), so a DNSKEY is never served without its private key
+in the database. If that \fBINSERT\fR fails (database failover, say) the signer
+tries again for about 10 minutes (15 times, from 1 s to 60 s) with the same key;
+if it cannot, nothing is written and the request is \fBfailed\fR (\fBthe new
+keys could not be stored ...: nothing was written, the zone is not signed; file
+the request again\fR). The same write puts \fBstored keys: cryptokeys <ids>\fR
+into the message of the pending request. A run that stops after the \fBINSERT\fR
+(the import fails, the zone changed while it was signed, the process dies)
+leaves the keys in \fBcryptokeys\fR and the zone unsigned; the loader refuses
+that version (keys without \fBPRESIGNED\fR) and the server keeps serving the
+last one. The next try of the request, or a new \fBenable\fR request of the
+zone, finds the rows by that note and signs with exactly those keys (\fBsigning
+enabled with the keys an earlier try stored (cryptokeys <ids>)\fR); a failed
+request says so in its message (\fBthe zone is not signed, the new keys are kept
+(stored keys: cryptokeys <ids>; ...): <the reason>\fR), whatever failed it: a
+failure recorded later (the zone kept changing, a database error before the note
+was read) keeps the note in front of its own reason. Keys the note does not name
+(a row added or removed by hand) make the zone refused as above.
 .SH HOW A ZONE IS SIGNED
 For each zone, in a work directory of its own (wiped on every path, also after
 an error and at start):
@@ -488,29 +554,39 @@ package upgrade restarts the service). The lock needs \fBfcntl\fR locks that
 work across processes, as on UFS and ZFS; a database on NFS is not supported.
 .IP 2. 4
 \fBKeys.\fR The \fBcryptokeys\fR rows with \fBactive\fR or \fBpublished\fR
-become the DNSKEY RRs of the zone; the \fBactive\fR ones are written as key
-files (\fB0600\fR) and sign. The zone needs an active key with the SEP bit
-(flags 257), because the DS record at the parent is made from one.
+become the DNSKEY RRs of the zone: \fBkaridns\-signzone key dnskey \-\-keys\-fd
+3\fR reads their text from descriptor 3 and gives each one's DNSKEY RR and key
+tag (a row it cannot read, such as algorithm 18 without OpenSSL 3.5, fails the
+run with the row named: \fBcryptokeys row N: <why>\fR). Two keys with the same
+algorithm and key tag are refused. The \fBactive\fR ones sign. The zone needs an
+active key with the SEP bit (flags 257), because the DS record at the parent is
+made from one.
 .IP 3. 4
 \fBExport.\fR \fBkaridns\-zone export \-\-signer\fR: the zone as the input of
-\fBdnssec\-signzone\fR, without the NSEC / NSEC3 records (the database has none,
-and a zone that was changed since it was signed has no complete chain) but with
-all its signatures, those over the chain too (0.6.1), so that the ones that
-still verify are kept. The DNSKEY lines are replaced by the ones of the keys.
+\fBkaridns\-signzone sign\fR, without the NSEC / NSEC3 records (the database has
+none, and a zone that was changed since it was signed has no complete chain) and
+without the ZONEMD (0.8: the signer makes it again), but with all its other
+signatures, those over the chain too (0.6.1), so that the ones that still verify
+are kept. The DNSKEY lines are replaced by the ones of the keys.
 .IP 4. 4
-\fBSign.\fR \fBdnssec\-signzone \-q \-o <zone> \-O full \-e now+<validity> \-i
-<refresh+jitter> \-j <jitter> \-N increment \-R \-u [\-3 \- \-H 0 [\-A]] [\-P]
-(\-z | \-x)\fR with the key files of the \fBactive\fR keys. A CSK or a lone key
-signs everything (\fB\-z\fR); with a KSK and a ZSK only the KSK signs the DNSKEY
-RRset (\fB\-x\fR). The SOA serial is increased by one (\fB\-N
+\fBSign.\fR \fBkaridns\-signzone sign \-q \-o <zone> \-f <out> \-O full \-K
+<dir> \-d <dir> \-e now+<validity> \-i <refresh+jitter> \-j <jitter> \-N
+increment \-R \-u [\-3 \- \-H 0 [\-A]] [\-P] (\-z | \-x) [\-\-zonemd
+sha384|sha512] \-\-keys\-fd 3 <in>\fR, the options of \fBdnssec\-signzone\fR
+9.20 with the same meaning; the \fBactive\fR keys come on descriptor 3 (keys
+named, as key files on the command line were). A CSK or a lone key signs
+everything (\fB\-z\fR); with a KSK and a ZSK only the KSK signs the DNSKEY RRset
+(\fB\-x\fR). The SOA serial is increased by one (\fB\-N
 increment\fR). Signatures that have more than \fBrefresh + jitter\fR left are
-kept (\fB\-i\fR), so a change does not re-sign the whole zone. \fB\-R\fR drops
-the signatures of keys that are no longer in the zone. \fB\-u\fR (0.6.1) builds
-the chain again from the parameters above (a new salt, opt-out or NSEC <-> NSEC3
-takes effect; without \fB\-u\fR \fBdnssec\-signzone\fR refuses a chain with
-another salt) and keeps every signature over it that still
-verifies. \fBdnssec\-signzone\fR verifies the result unless \fB\-P\fR (\fBverify
-no\fR).
+kept (\fB\-i\fR), so a change does not re-sign the whole zone; a kept signature
+must verify (one that does not is made again: the signatures of the export come
+from a database other roles write). \fB\-R\fR drops the signatures of keys that
+are no longer in the zone. \fB\-u\fR (0.6.1) builds the chain again from the
+parameters above (a new salt, opt-out or NSEC <-> NSEC3 takes effect; without
+\fB\-u\fR a chain with another salt is refused) and keeps every signature over
+it that still verifies. With \fBzonemd\fR the digest is made over the signed
+zone (RFC 8976 sections 3.1 to 3.4) and its RRset signed. The written zone is
+read back and verified unless \fB\-P\fR (\fBverify no\fR).
 .IP 5. 4
 \fBCheck.\fR \fBkaricheck zone <zone> <signed file>\fR.
 .IP 6. 4
@@ -538,23 +614,23 @@ above) and the request is answered.
 .PP
 \fBDeviations from a plain \fBdnssec\-signzone\fB run, and why.\fR \fB\-i\fR is
 \fBrefresh + jitter\fR (the run is placed up to \fBjitter\fR before the refresh
-point). No timing metadata is written to the key files (\fB\-S\fR is not used)
-and \fB\-Q\fR is not used (without timing metadata it would sign everything
-again on every run). The DNSKEY RRs of all active and published keys are
-appended to the input, because \fBdnssec\-signzone\fR 9.20 takes the keys from
-the zone's DNSKEY RRset. Since 0.6.1 the NSEC / NSEC3 chain is built again in
-every run, but the signatures over it that still verify are kept (the export
-carries them, \fBdnssec\-signzone \-u\fR), and \fBimport \-\-signer\fR writes
-only the DNSSEC rows that differ. Measured for one changed A record in a zone of
-100,000 records (SQLite3, three runs each, median): the log of changed rows has
-7 rows instead of 400,023, \fBdnssec\-verify\fR accepts the result, and the run
-takes about 29 s instead of 31 s (CPU 37 s against 37 s; the importer needs 6 s
-instead of 12 s, the export 1.3 s and \fBdnssec\-signzone\fR 3.5 s of CPU more,
-and the export 290 MB more memory). So the gain is mostly in what is written and
-what an IXFR and the audit log carry, not in time. A retired key (published, not
-active) keeps the signatures it made over RRsets that did not change until they
-expire; on a changed RRset its old signature (invalid, harmless) stays next to
-the new one.
+point). No timing metadata is used (\fB\-S\fR is not used) and \fB\-Q\fR is not
+used (without timing metadata it would sign everything again on every run). The
+DNSKEY RRs of all active and published keys are appended to the input, because
+\fBsign\fR (as \fBdnssec\-signzone\fR 9.20) takes the zone's DNSKEY RRset from
+the input. Since 0.6.1 the NSEC / NSEC3 chain is built again in every run, but
+the signatures over it that still verify are kept (the export carries them,
+\fB\-u\fR), and \fBimport \-\-signer\fR writes only the DNSSEC rows that
+differ. Measured with BIND's \fBdnssec\-signzone\fR (0.7) for one changed A
+record in a zone of 100,000 records (SQLite3, three runs each, median): the log
+of changed rows has 7 rows instead of 400,023, \fBdnssec\-verify\fR accepts the
+result, and the run takes about 29 s instead of 31 s (CPU 37 s against 37 s; the
+importer needs 6 s instead of 12 s, the export 1.3 s and \fBdnssec\-signzone\fR
+3.5 s of CPU more, and the export 290 MB more memory). So the gain is mostly in
+what is written and what an IXFR and the audit log carry, not in time. A retired
+key (published, not active) keeps the signatures it made over RRsets that did
+not change until they expire; on a changed RRset its old signature (invalid,
+harmless) stays next to the new one.
 .PP
 \fBOn error\fR nothing is written: the zone keeps its last good signed
 data. \fBattempts\fR is increased, \fBlast_error\fR is set (cut to 1 KB, no key
@@ -572,15 +648,15 @@ dropped.
 time, so some of them expire earlier than the new ones.) It is never sooner than
 one hour after a signing (or \fBvalidity\fR \[u2212] \fBrefresh\fR \[u2212]
 \fBjitter\fR, when that is shorter): an earliest expiration that is already
-within \fBrefresh\fR after a successful run (a signature that
-\fBdnssec\-signzone\fR keeps but does not make again, such as one of a key made
-inactive in a rollover, or a wrong clock) is logged as a warning, and signing
-again at once would not change it. An expiration that is not a believable time
-(more than a year after the end of a fresh signature, or not a number) is logged
-and not stored; the zone is then looked at after \fBvalidity\fR \[u2212]
-\fBrefresh\fR \[u2212] \fBjitter\fR. The due zones are read in \fBnext_due\fR
-order with a limit (an index), so a million zones cost no full scan. A signer
-zone without a state row is due at once.
+within \fBrefresh\fR after a successful run (a signature that \fBsign\fR keeps
+but does not make again, such as one of a key made inactive in a rollover, or a
+wrong clock) is logged as a warning, and signing again at once would not change
+it. An expiration that is not a believable time (more than a year after the end
+of a fresh signature, or not a number) is logged and not stored; the zone is
+then looked at after \fBvalidity\fR \[u2212] \fBrefresh\fR \[u2212]
+\fBjitter\fR. The due zones are read in \fBnext_due\fR order with a limit (an
+index), so a million zones cost no full scan. A signer zone without a state row
+is due at once.
 .IP \(bu 2
 \fBOn change.\fR PostgreSQL: \fBLISTEN karidns_changes\fR (and a look at the
 change log every 30 s as a safety net); a look reads only the rows of the log it
@@ -705,14 +781,17 @@ signed or not. Keep it apart from the zones the signer signs.
 \fBPostgreSQL.\fR The signer connects as the role of
 \fBdb/karidns_signer_role.pgsql.sql\fR (row level security on). It reads the
 tables and \fBcryptokeys.content\fR and the change log; inserts and deletes the
-DNSSEC record types; updates \fBordername\fR, \fBauth\fR and the SOA serial (a
-trigger holds it to that); writes the three metadata kinds; \fBinserts\fR keys
-(no update, no delete); answers key requests (\fBstate\fR, \fBmessage\fR,
-\fBdone_at\fR); owns \fBkaridns_signer_state\fR; inserts reload requests. It
-cannot write an A record, change a key or touch the users and grants. The
-WebAdmin's role files key requests and reads the state table; it cannot read
-\fBcryptokeys.content\fR. Details: \fBkaridns\-dbloader(8)\fR, "Roles and row
-level security". PostgreSQL 13 or newer.
+DNSSEC record types and ZONEMD (0.8; after an upgrade apply
+\fBdb/karidns_ext.pgsql.sql\fR and the role script again, or a zone with
+\fBzonemd\fR fails with a row level security error); updates \fBordername\fR,
+\fBauth\fR and the SOA serial (a trigger holds it to that); writes the three
+metadata kinds; \fBinserts\fR keys (no update, no delete); answers key requests
+(\fBstate\fR, \fBmessage\fR, \fBdone_at\fR); owns \fBkaridns_signer_state\fR;
+inserts reload requests. It cannot write an A record, change a key or touch the
+users and grants. The WebAdmin's role files key requests and reads the state
+table; it cannot read \fBcryptokeys.content\fR. Details:
+\fBkaridns\-dbloader(8)\fR, "Roles and row level security". PostgreSQL 13 or
+newer.
 .PP
 \fBSQLite3.\fR There are no roles: the file is opened by the signer's user (and
 by the server's loader and the API), so keep the file and its directory in a
@@ -753,22 +832,25 @@ a coverage build reads), a timeout and a cap of 1 MB on each output stream.
 \fBZone names\fR are checked (canonical, plain LDH, no leading hyphen) before
 they reach a file name or an argv word.
 .IP \(bu 2
-\fBKey material\fR exists only in the database, in the \fB0700\fR work directory
-(on tmpfs) for the time a zone is signed, and in the memory of
-\fBdnssec\-signzone\fR. Every file of the work directory but the zone files
+\fBKey material\fR exists only in the database, in the signer's memory and, for
+the time a key is made or a zone is signed, in the memory of
+\fBkaridns\-signzone\fR, which reads it from a pipe (descriptor 3), wipes every
+buffer that held it (\fBOPENSSL_cleanse()\fR), takes no core file and, on
+FreeBSD, signs in capability mode (Capsicum). \fBNo key file is written\fR (0.8;
+until 0.7 BIND's tools needed \fBK*.private\fR files in the work directory), and
+no key is in an argv word (\fBps\fR shows none) or in the environment. The work
+directory holds the zone text only; every file of it but the zone files
 (\fBexport.zone\fR, \fBin.zone\fR, \fBout.zone\fR) and the DS sets
-(\fBdsset\-*\fR) is overwritten and unlinked after each zone and on every error
-path, so the temporary key file of a \fBdnssec\-keygen\fR that was killed is
-wiped too (the zone files of a run, which are public and can be hundreds of MB,
-are only unlinked; on a copy-on-write file system such as ZFS an overwrite does
-not reach the old blocks anyway, so keep the work directory on tmpfs); leftovers
-of a crash (\fBkill \-9\fR) are wiped at the next start, also those of a pid
-that a live process has now, once nothing in the directory has been written for
-twice \fBtimeout\fR and an hour (and always those of the signer's own pid). The
-key text is not zeroed in memory (JavaScript strings are immutable and small
-buffers share a pool, so a zeroing would give a false assurance). The rc script
-and the wrapper set \fBulimit \-c 0\fR. Keys and key text are never logged;
-messages of the tools are cut to 1 KB.
+(\fBdsset\-*\fR) is still overwritten and unlinked after each zone and on every
+error path (the zone files of a run, which are public and can be hundreds of MB,
+are only unlinked); leftovers of a crash (\fBkill \-9\fR) are wiped at the next
+start, also those of a pid that a live process has now, once nothing in the
+directory has been written for twice \fBtimeout\fR and an hour (and always those
+of the signer's own pid). The key text is not zeroed in the signer's memory
+(JavaScript strings are immutable and small buffers share a pool, so a zeroing
+would give a false assurance). The rc script and the wrapper set \fBulimit \-c
+0\fR. Keys and key text are never logged (a failure of \fBkeygen\fR is reported
+from its standard error only); messages of the tools are cut to 1 KB.
 .IP \(bu 2
 \fBPrivilege.\fR Its own user, no root. The database role cannot write user data
 (above). The conninfo file is checked like the loader's; the configuration file
@@ -780,9 +862,11 @@ refused at the start).
 hash in \fBpackage\-lock.json\fR; install scripts are off
 (\fB\-\-ignore\-scripts\fR), CI runs \fBnpm audit \-\-audit\-level=high\fR.
 .IP \(bu 2
-\fBThe tools.\fR BIND's \fBdnssec\-signzone\fR parses the exported zone, which
-is data from your own database; it runs in the work directory as the signer's
-user.
+\fBThe tools.\fR \fBkaridns\-signzone\fR parses the exported zone, which is data
+from your own database that other roles can write; it holds the keys while it
+does, so on FreeBSD the parsing, the signing and the check run in capability
+mode (\fBkaridns\-signzone(8)\fR, "Sandbox"). It runs in the work directory as
+the signer's user.
 .SH MONITORING
 Look at \fBkaridns_signer_monitor\fR (0.6.1; apply the new
 \fBdb/karidns_ext.*.sql\fR again to get the view). It has one row per zone the
@@ -833,8 +917,8 @@ Also watch: \fBkarictl dbstatus\fR (zones waiting for the signer), the requests
 with \fBstate = 'failed'\fR or \fBpending\fR for a long time, the daemon's log
 (\fBsigned <zone>: serial N, M ms\fR; errors as \fB<zone>: ...\fR), and an
 external check of the served zone (\fBdag @server example.test SOA +dnssec\fR
-and \fBdnssec\-verify\fR on an export). The signing time of the last run is in
-\fBlast_duration_ms\fR.
+and \fBkaridns\-signzone verify\fR on an export). The signing time of the last
+run is in \fBlast_duration_ms\fR.
 .SH KEY ROLLOVER
 The signer does not roll keys by itself; it follows the columns \fBactive\fR and
 \fBpublished\fR of \fBcryptokeys\fR: the DNSKEY RRset is made of the rows with
@@ -848,13 +932,16 @@ owner session; the signer's role cannot update or delete keys.
 \fBZSK, pre-publish (RFC 7583 section 4).\fR The new key is published before it
 signs.
 .IP 1. 4
-Make a key with \fBdnssec\-keygen \-a 13 \-K <dir> example.test\fR (a ZSK; flags
-256). Insert it \fBpublished, not active\fR: \fBINSERT INTO cryptokeys
-(domain_id, flags, active, published, content) VALUES (<id>, 256, false,
-true, '<the text of the .private file>');\fR. The insert is in the change log,
-the signer signs the zone again (the DNSKEY RRset now has the new key and is
-signed). \fIA request of kind \f(BIadd\fI makes a key that is active at once;
-that is a double-signature rollover, also valid, but not this one.\fR
+Make a key with \fBkaridns\-signzone keygen \-a 13 \-\-stdout example.test\fR (a
+ZSK; flags 256; the key text on standard output, no file). Insert it
+\fBpublished, not active\fR: \fBINSERT INTO cryptokeys (domain_id, flags,
+active, published, content) VALUES (<id>, 256, false, true, '<the key
+text>');\fR. A BIND key file is turned into that text by \fBkaridns\-signzone
+key import K<zone>.+013+<tag>.private K<zone>.+013+<tag>.key\fR. The insert is
+in the change log, the signer signs the zone again (the DNSKEY RRset now has the
+new key and is signed). \fIA request of kind \f(BIadd\fI makes a key that is
+active at once; that is a double-signature rollover, also valid, but not this
+one.\fR
 .IP 2. 4
 Wait at least the DNSKEY TTL plus the propagation delay.
 .IP 3. 4
@@ -872,8 +959,9 @@ DNSKEY RR and the signatures of the old key (\fB\-R\fR) and nothing else
 changes.
 .PP
 Every step makes the signer sign the zone again (a few hundred milliseconds for
-a small zone); \fBdnssec\-verify\fR accepts the zone after each of them (checked
-on the build host with a KSK, two ZSKs and a small zone).
+a small zone); the zone verifies after each of them (checked with BIND's
+\fBdnssec\-verify\fR on the build host with a KSK, two ZSKs and a small zone,
+0.7).
 .PP
 \fBKSK, double-DS (RFC 7583 section 4).\fR With a CSK the same applies (a CSK is
 a KSK).
@@ -884,9 +972,9 @@ RRset. (When the old key is a CSK, both keys sign the whole zone until the old
 one is retired, a double signature.)
 .IP 2. 4
 Compute the DS of the new key (\fBdag @server example.test DNSKEY +short\fR,
-then \fBdnssec\-dsfromkey \-f <file> example.test\fR, or from the \fB.key\fR
-text) and add it at the parent. Wait until the parent serves it and its TTL has
-passed.
+then \fBkaridns\-signzone dsfromkey \-f <file> example.test\fR, or from the
+\fB.key\fR text; the WebAdmin's DNSSEC page shows it) and add it at the
+parent. Wait until the parent serves it and its TTL has passed.
 .IP 3. 4
 Remove the old DS at the parent. Wait the DS TTL and the propagation delay.
 .IP 4. 4
@@ -920,12 +1008,14 @@ seen after it. Memory: a run of \fBkaridns\-zone import \-\-signer\fR for
 100,000 records peaks at 640 to 750 MB (see the measurements); with big zones
 keep \fBworkers\fR low.
 .IP \(bu 2
-\fBAlgorithms\fR 8, 10, 13, 14, 15, 16. Algorithm 5 and 7 are refused. A zone
-name must be plain LDH, and at most 235 octets long: BIND names the key files
-\fBK<zone>.+<alg>+<tag>.private\fR, and a longer name exceeds the 255 octets of
-a file name (\fBNAME_MAX\fR); such a zone fails at once with a message (BIND's
-own tools cannot sign it either). The \fBNSEC3PARAM\fR metadata of a signed zone
-must have at most 65535 iterations (RFC 5155: a 16-bit field).
+\fBAlgorithms\fR 8, 10, 13, 14, 15, 16 and 18 (18 with OpenSSL 3.5 or
+later). Algorithms 5 and 7 are refused. A zone name must be plain LDH, and at
+most 248 octets long: \fBsign\fR writes the DS set as \fBdsset\-<zone>.\fR into
+the work directory, and a longer name exceeds the 255 octets of a file name
+(\fBNAME_MAX\fR); such a zone fails at once with a message (0.7, with BIND's key
+files \fBK<zone>.+<alg>+<tag>.private\fR, the limit was 235). The
+\fBNSEC3PARAM\fR metadata of a signed zone must have at most 65535 iterations
+(RFC 5155: a 16-bit field).
 .IP \(bu 2
 \fBZone types.\fR Only primary zones (\fBNATIVE\fR, \fBMASTER\fR) with one SOA
 at the apex.
@@ -941,7 +1031,8 @@ is read at every run). There is no request to change it.
 .SH RUNNING IT ELSEWHERE
 The signer never competes with the server for CPU if you do not let it. Signing
 is CPU heavy for a short time (a big zone, many zones due together),
-\fBdnssec\-signzone\fR is single threaded, and \fBworkers\fR multiplies it.
+\fBkaridns\-signzone sign\fR signs with as many threads as there are CPUs (as
+\fBdnssec\-signzone\fR's default \fB\-n\fR), and \fBworkers\fR multiplies it.
 .IP \(bu 2
 \fBSame host:\fR give the signer CPUs of its own and keep \fBworkers\fR no
 larger than their number, for example \fBkaridns_signer_cpuset="3"\fR in
@@ -953,8 +1044,8 @@ do not matter for a CPU set of its own.
 .IP \(bu 2
 \fBOther host:\fR the signer needs only the database (and, with SQLite3, the
 file and the server's control socket, which is why PostgreSQL is the choice for
-this), \fBkaridns\-zone\fR, \fBkaricheck\fR, \fBbind\-tools\fR and Node. Install
-the same package on a host that runs no server, enable only
+this), \fBkaridns\-zone\fR, \fBkaridns\-signzone\fR, \fBkaricheck\fR and
+Node. Install the same package on a host that runs no server, enable only
 \fBkaridns_signer\fR, and use a conninfo file that names the database host
 (\fBsslmode=verify\-full\fR). The signed data reaches the servers through the
 database; their loaders reload on the reload requests.
@@ -962,13 +1053,14 @@ database; their loaders reload on the reload requests.
 \fBSeveral instances\fR on one PostgreSQL database share the zones (advisory
 locks). They need the same configuration.
 .SH MEASUREMENTS
-Measured on the build host of the project, with the defaults of this manual
-(ECDSA P-256 CSK, NSEC3 without salt and with 0 iterations, \fBvalidity\fR 14d,
-\fBrefresh\fR 3.5 days, \fBjitter\fR 1 day, \fBverify yes\fR), \fBlog =
-stderr\fR, the work directory on the ordinary disk (the jail has no tmpfs), and
-no server: the SQLite3 reload (\fBkarictl reload\fR) fails fast on every zone
-(no socket), so each run includes one failed \fBkarictl\fR. The numbers are the
-host's, not a guarantee.
+Measured with 0.7 (BIND's \fBdnssec\-keygen\fR / \fBdnssec\-signzone\fR; the
+numbers of \fBkaridns\-signzone\fR follow with the 0.8 measurement) on the build
+host of the project, with the defaults of this manual (ECDSA P-256 CSK, NSEC3
+without salt and with 0 iterations, \fBvalidity\fR 14d, \fBrefresh\fR 3.5 days,
+\fBjitter\fR 1 day, \fBverify yes\fR), \fBlog = stderr\fR, the work directory on
+the ordinary disk (the jail has no tmpfs), and no server: the SQLite3 reload
+(\fBkarictl reload\fR) fails fast on every zone (no socket), so each run
+includes one failed \fBkarictl\fR. The numbers are the host's, not a guarantee.
 .PP
 .TS
 lb lbw(63)
@@ -1048,7 +1140,7 @@ for big zones.
 .PP
 \fBMany small zones\fR (6 records each: SOA, 2 NS, 3 A; SQLite3 unless said; the
 run is the whole pipeline of a zone: \fBdnssec\-keygen\fR (first signing only),
-export, \fBdnssec\-signzone\fR, \fBkaricheck\fR, import, reload attempt):
+export, \fBdnssec\-signzone\fR, \fBkaricheck\fR, import, reload attempt; 0.7):
 .PP
 .TS
 lbw(10) lbw(10) lb lbw(11) lbw(11) lbw(11)
@@ -1175,10 +1267,12 @@ Check the signed zone of the database from outside:
 .RS 2
 .nf
 karidns\-zone export \-c /usr/local/etc/karidns/karidns.conf example.test example.test.signed
-dnssec\-verify \-z \-o example.test example.test.signed      # \-z: a CSK (one key with the SEP bit signs everything) is not a "missing ZSK"; leave \-z out for a KSK and a ZSK
+karidns\-signzone verify \-z \-o example.test example.test.signed      # \-z: a CSK (one key with the SEP bit signs everything) is not a "missing ZSK"; leave \-z out for a KSK and a ZSK
 .fi
 .RE
 .SH SEE ALSO
+.IP \(bu 2
+\fBkaridns\-signzone(8)\fR \[u2014] the keys, the signing, the check
 .IP \(bu 2
 \fBkaridns\-zone(8)\fR \[u2014] \fBimport \-\-signer\fR, \fBexport \-\-signer\fR
 .IP \(bu 2
@@ -1195,7 +1289,8 @@ restricted control keys
 Distribution Guide \[u2014] the FreeBSD packages
 .IP \(bu 2
 RFC 4034, RFC 4035 (DNSSEC), RFC 5155 (NSEC3), RFC 6781 and RFC 7583 (key
-rollover), RFC 9904 and the IANA "DNS Security Algorithm Numbers" registry
-(algorithms), RFC 9276 (NSEC3 parameters)
+rollover), RFC 8976 (ZONEMD), RFC 9904 and the IANA "DNS Security Algorithm
+Numbers" registry (algorithms), RFC 9276 (NSEC3 parameters),
+draft-westerbaan-dnssec-mldsa-04 (algorithm 18)
 .SH AUTHORS
 Copyright (c) 2026 Noel Minamino. Made with AI Assistance(Gemini, Claude)

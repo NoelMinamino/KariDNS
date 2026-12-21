@@ -332,10 +332,25 @@ test('S13: a request for a key: enable or add, RSA with bits, a refusal; a zone 
   assert.deepEqual(sent[0], { kind: 'enable', algorithm: 13, key_type: 'csk', nsec: 'nsec3' });
   assert.match(ui.text(), /The request was sent\. The signer answers it\./);
   const form = () => findAll(ui.root, (e) => e.tagName === 'FORM').find((f) => f.querySelector('select[name=kind]'));
-  await chosen(ui, ui.input('algorithm'), '8');
-  typed(ui, ui.input('bits'), '512');
+  // the algorithms: 8, 10, 13 to 16 and 18 (0.8: MLDSA44, with a note on what it needs)
+  assert.deepEqual(findAll(ui.input('algorithm'), (e) => e.tagName === 'OPTION').map((o) => o.textContent), ['8 RSASHA256', '10 RSASHA512', '13 ECDSAP256SHA256', '14 ECDSAP384SHA384', '15 ED25519', '16 ED448', '18 MLDSA44']);
+  const note = () => ui.root.querySelector('#req-mldsa');
+  assert.equal(note().hidden, true);
+  await chosen(ui, ui.input('algorithm'), '18');
+  assert.equal(note().hidden, false);
+  assert.match(note().textContent, /OpenSSL 3\.5 or later where the signer runs/);
   await ui.submit(form());
-  assert.deepEqual(errorsOf(ui.root), ['Enter a size from 1024 to 8192.']);
+  assert.deepEqual(sent[1], { kind: 'enable', algorithm: 18, key_type: 'csk', nsec: 'nsec3' });
+  sent.pop();
+  await chosen(ui, ui.input('algorithm'), '8');
+  assert.equal(note().hidden, true);
+  // new RSA keys: 2048 to 4096 bits (G1-D6)
+  for (const v of ['512', '1024', '2047', '4097', '8192']) {
+    typed(ui, ui.input('bits'), v);
+    await ui.submit(form());
+    assert.deepEqual(errorsOf(ui.root), ['Enter a size from 2048 to 4096.'], v);
+  }
+  assert.equal(sent.length, 1);
   typed(ui, ui.input('bits'), '3072');
   await chosen(ui, ui.input('nsec'), 'nsec');
   await chosen(ui, ui.input('key_type'), 'ksk');

@@ -96,9 +96,10 @@ jobs:
             sh .github/scripts/pkg-install.sh sqlite3
             echo "::endgroup::"
 
-            echo "::group::📦 [Setup] Node.js, BIND tools and the npm dependencies of karidns-signer and karidns-webadmin"
-            # tests/run_install_test.sh builds the signer and WebAdmin packages (npm ci, bind-tools); it SKIPs without these
-            sh .github/scripts/pkg-install.sh node24 npm-node24 bind-tools
+            echo "::group::📦 [Setup] Node.js and the npm dependencies of karidns-signer and karidns-webadmin"
+            # tests/run_install_test.sh builds the signer and WebAdmin packages (npm ci; 0.8: no bind-tools, the signer runs karidns-signzone); it SKIPs without these.
+            # libidn2 (dag, --with-idn2=yes) came with bind-tools before 0.8: named here
+            sh .github/scripts/pkg-install.sh node24 npm-node24 libidn2
             (cd signer && npm ci --ignore-scripts)
             (cd webadmin && npm ci --ignore-scripts)
             node --version
@@ -255,9 +256,10 @@ jobs:
             sh .github/scripts/pkg-install.sh sqlite3
             echo "::endgroup::"
 
-            echo "::group::📦 [Setup] Node.js, BIND tools and the npm dependency of karidns-signer (0.6.0 item C)"
-            # karidns-signer is Node.js orchestration around BIND's dnssec-keygen / dnssec-signzone / dnssec-verify (bind-tools); signer/ has one
-            # npm dependency (pg, exact version in package-lock.json), installed without install scripts.  The signer tests SKIP without these.
+            echo "::group::📦 [Setup] Node.js, BIND tools (oracle) and the npm dependency of karidns-signer (0.6.0 item C)"
+            # karidns-signer is Node.js orchestration around karidns-signzone (0.8; until 0.7 BIND's dnssec-keygen / dnssec-signzone); signer/ has one
+            # npm dependency (pg, exact version in package-lock.json), installed without install scripts.  The signer tests SKIP without these.  bind-tools only as a
+            # test oracle: the signer tests check what the database exports with BIND's dnssec-verify too (tests/lib/signer_lib.sh sg_verify); the signer runs none of it.
             # curl: tests/run_release_roundtrip_test.sh talks to the karidns-webadmin API with it
             sh .github/scripts/pkg-install.sh node24 npm-node24 bind-tools curl
             (cd signer && npm ci --ignore-scripts)
@@ -375,7 +377,7 @@ jobs:
 
             echo "::group::📦 [Setup] perl5, sqlite3 (parts 4 to 7 of run_rcu_tsan_test.sh: database zones on SQLite3), the libraries the build linked"
             # libidn2 (dag, --with-idn2=yes) and libpq (karidns-dbloader and karidns-dbloader-tsan have the PostgreSQL driver): the build job has them
-            # through bind-tools and postgresql17-client
+            # (libidn2 and postgresql17-client)
             sh .github/scripts/pkg-install.sh perl5 sqlite3 libidn2 postgresql17-client
             echo "::endgroup::"
 
@@ -443,9 +445,9 @@ jobs:
             sh .github/scripts/pkg-install.sh sqlite3
             echo "::endgroup::"
 
-            echo "::group::📦 [Setup] Node.js, BIND tools and the npm dependencies of karidns-signer and karidns-webadmin"
+            echo "::group::📦 [Setup] Node.js, BIND tools (oracle) and the npm dependencies of karidns-signer and karidns-webadmin"
             # the signer and WebAdmin tests SKIP without these (and then fail here: --fail-on-skip below).  curl: tests/run_release_roundtrip_test.sh talks to
-            # the karidns-webadmin API with it
+            # the karidns-webadmin API with it.  bind-tools only as a test oracle (dnssec-verify in tests/lib/signer_lib.sh): the signer runs no BIND tool (0.8)
             sh .github/scripts/pkg-install.sh node24 npm-node24 bind-tools curl
             (cd signer && npm ci --ignore-scripts)
             (cd webadmin && npm ci --ignore-scripts)
@@ -495,7 +497,8 @@ jobs:
             echo "::endgroup::"
 
             echo "::group::🔏 [Signer, WebAdmin] karidns-signer and karidns-webadmin: unit tests, SQLite3 and PostgreSQL (root: with a server)"
-            # A SKIP of a whole script must fail here (tests/run_all_suite.sh shows it as a note of a PASS): node24, bind-tools, signer/node_modules and webadmin/node_modules are installed above
+            # A SKIP of a whole script must fail here (tests/run_all_suite.sh shows it as a note of a PASS): node24, signer/node_modules and webadmin/node_modules are installed above
+            # (and bind-tools, an oracle of the signer tests only)
             # The browser tests of the web interface (category gui of the suite) run in the job webadmin-gui; the OpenID Connect test runs here without its browser part
             NODE_TESTS="run_signer_unit_test,run_signer_test,run_signer_pg_test,run_signer_pg_sql_test,run_signer_lock_test,run_webadmin_unit_test,run_webadmin_test,run_webadmin_pg_test,run_webadmin_write_test,run_webadmin_write_pg_test,run_webadmin_versions_test,run_webadmin_versions_pg_test,run_webadmin_oidc_test,run_webadmin_pkg_test,run_signer_pkg_test,run_release_roundtrip_test"
             # 4 at a time through tests/run_all_suite.sh.  --serial-as-par: some of them are registered "serial" there (the others run next to the other tests since 0.6.2); every one of them

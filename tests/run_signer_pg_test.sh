@@ -1,10 +1,10 @@
 #!/bin/sh
 # run_signer_pg_test.sh - karidns-signer (signer/, 0.6.0 item C) on PostgreSQL, as the signer role (db/karidns_signer_role.pgsql.sql, row level security on),
-# with BIND's real dnssec-keygen / dnssec-signzone / dnssec-verify and the npm package `pg`.
+# with the real karidns-signzone (0.8: no BIND tool; sg_no_bind) and the npm package `pg`.
 #
-# The scenarios A to J are those of tests/run_signer_test.sh (tests/lib/signer_lib.sh): first signing by key request for six algorithms, own writes
-# are not changes, a change during signing (exit status 3), a change is served only when signed (root), re-signing before expiry, NSEC3 opt-out and KSK + ZSK
-# and requests of kind add, a key made by PowerDNS, a broken key, SIGHUP / SIGTERM / kill -9, --check.  What PostgreSQL adds, checked here:
+# The scenarios A to K are those of tests/run_signer_test.sh (tests/lib/signer_lib.sh): first signing by key request for seven algorithms (18 where
+# karidns-signzone has ML-DSA-44), own writes are not changes, a change during signing (exit status 3), a change is served only when signed (root), re-signing
+# before expiry, NSEC3 opt-out and KSK + ZSK and requests of kind add, a key made by PowerDNS, a broken key, SIGHUP / SIGTERM / kill -9, ZONEMD, --check.  What PostgreSQL adds, checked here:
 #   P1  the signer's role cannot write an A record (INSERT, UPDATE, DELETE refused or without effect), cannot change or delete a key, cannot touch the
 #       requests it did not answer, and the data of the zones it signs is the data that was there;
 #   P2  one zone is signed by one instance: a pg_try_advisory_lock held by somebody else keeps the signer off the zone (it is signed when the lock is gone);
@@ -13,7 +13,7 @@
 #   P5  the signer's connection string is checked like the loader's (a conninfo file with a wrong mode is refused).
 # With root a karidns server on the same database serves the zones (the loader is PostgreSQL's, reload requests make it read a signer zone).
 # SKIP (exit 0) when PostgreSQL is not reachable (tests/db/pg_lib.sh), the role may not create roles, the password login over 127.0.0.1 is not accepted,
-# node 22 or newer, BIND's dnssec tools, a binary or signer/node_modules (run `npm ci` in signer/) is missing.  About 6 minutes.
+# node 22 or newer, a binary or signer/node_modules (run `npm ci` in signer/) is missing.  About 6 minutes.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/tests/lib_proc.sh"
@@ -23,8 +23,7 @@ NODE=${NODE:-node}
 command -v "$NODE" >/dev/null 2>&1 || { echo "SKIP: node is not installed"; exit 0; }
 "$NODE" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' || { echo "SKIP: node 22 or newer is needed"; exit 0; }
 [ -d signer/node_modules/pg ] || { echo "SKIP: signer/node_modules/pg is missing (run npm ci in signer/)"; exit 0; }
-for t in dnssec-keygen dnssec-signzone dnssec-verify; do command -v "$t" >/dev/null 2>&1 || { echo "SKIP: $t is not installed"; exit 0; }; done
-for b in ./karidns-zone ./karicheck; do [ -x "$b" ] || { echo "SKIP: $b is not built"; exit 0; }; done
+for b in ./karidns-zone ./karicheck ./karidns-signzone; do [ -x "$b" ] || { echo "SKIP: $b is not built"; exit 0; }; done
 ./karidns-zone --version | grep -q postgresql || { echo "SKIP: karidns-zone has no PostgreSQL driver"; exit 0; }
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_signerpg.XXXXXX") || exit 1
@@ -65,10 +64,10 @@ pf tests/db/pdns_schema.pgsql.sql > /dev/null && pf db/karidns_ext.pgsql.sql > /
 if psql -X -q -At -v ON_ERROR_STOP=1 -v role=$ROLE -v schema=public -f db/karidns_signer_role.pgsql.sql "$PGC" > "$T/role.out" 2>&1; then pass "db/karidns_signer_role.pgsql.sql applies (RLS on)"; else fail "the signer role script" "$(head -5 "$T/role.out")"; exit 1; fi
 
 # the programs the signer runs, and the signer itself, where the user it runs as can read them (as root that is the PostgreSQL user)
-cp ./karidns-zone ./karicheck "$T/" && chmod 755 "$T/karidns-zone" "$T/karicheck"
+cp ./karidns-zone ./karicheck ./karidns-signzone "$T/" && chmod 755 "$T/karidns-zone" "$T/karicheck" "$T/karidns-signzone"
 mkdir -p "$T/app/signer" "$T/app/node" && cp -R signer/bin signer/lib signer/package.json signer/node_modules "$T/app/signer/" && cp -R node/lib node/package.json "$T/app/node/" && chmod -R a+rX "$T/app"     # (signer/lib imports ../../node/lib)
-SG_APP="$T/app/signer"; SG_ZONE_BIN="$T/karidns-zone"; SG_KARICHECK="$T/karicheck"; SG_KARICTL="$T/karicheck"
-mkdir "$T/work"; chmod 700 "$T/work"; chmod 777 "$T/out"             # (out: written by the signer, too: the exports, the signals of the slow dnssec-signzone)
+SG_APP="$T/app/signer"; SG_ZONE_BIN="$T/karidns-zone"; SG_KARICHECK="$T/karicheck"; SG_KARICTL="$T/karicheck"; SG_SIGNZONE_BIN="$T/karidns-signzone"
+mkdir "$T/work"; chmod 700 "$T/work"; chmod 777 "$T/out"             # (out: written by the signer, too: the exports, the signals of the slow karidns-signzone sign, the mark of a BIND tool)
 [ -n "$PG_AS" ] && chown "$PG_AS" "$T/work"
 printf '%s\n' "$RCS" > "$T/ci_sg"; [ -n "$PG_AS" ] && chown "$PG_AS" "$T/ci_sg"; chmod 600 "$T/ci_sg"
 # the connection strings name the server (the loader and karidns-zone get no PG* variables from the environment of a daemon)
@@ -89,13 +88,15 @@ SG_CONF="$T/signer.conf"; SG_LOG="$T/signer.log"; : > "$SG_LOG"
 SG_DBCONF="database = pg
 conninfo-file = $T/ci_sg
 schema = public"
-sg_make_bt
+sg_make_tools
 SG_ZONES="[zone fast.test]
 validity = 60
 refresh = 20
 jitter = 5
 [zone opt.test]
-nsec3-opt-out = yes"
+nsec3-opt-out = yes
+[zone zmd.test]
+zonemd = sha384"
 sg_write_conf
 
 # --- the server (root) ----------------------------------------------------------------------------------------------------------------------
@@ -134,6 +135,7 @@ sg_phase_variants
 sg_phase_powerdns_key
 sg_phase_broken_key
 sg_phase_signals
+sg_phase_zonemd
 sg_phase_check
 
 # --- P1: the signer's role -------------------------------------------------------------------------------------------------------------------
@@ -210,6 +212,7 @@ chmod 600 "$T/ci_sg"
 
 echo "== the end"
 sg_stop
+sg_no_bind
 if [ $SERVER = 1 ] && grep -q "killed by signal\|AddressSanitizer\|ThreadSanitizer" "$T/server.log"; then fail "the server or the loader crashed"; fi
 if grep -q "unexpected error\|Unhandled\|TypeError" "$SG_LOG"; then fail "the signer logged an unexpected error" "$(grep 'unexpected error\|Unhandled\|TypeError' "$SG_LOG" | head -5)"; else pass "no unexpected error in the signer's log"; fi
 

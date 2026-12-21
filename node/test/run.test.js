@@ -88,6 +88,19 @@ test('input goes to the standard input of the child, which is closed after it', 
   assert.equal(big.stdout.trim(), String(3 << 20));
 });
 
+test('fd3 goes to the child\'s descriptor 3 (karidns-signzone --keys-fd 3), which is closed after it', async () => {
+  const read3 = 'const fs = require("fs"); let s = ""; const b = Buffer.alloc(65536); let n; while ((n = fs.readSync(3, b)) > 0) s += b.subarray(0, n).toString(); console.log(s.length + ":" + s.slice(0, 5))';
+  const r = await runChild(NODE, ['-e', read3], { fd3: 'héllo keys\n' });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout.trim(), '11:héllo');
+  const big = await runChild(NODE, ['-e', read3], { fd3: Buffer.alloc(1 << 20, 120) });
+  assert.equal(big.stdout.trim().split(':')[0], String(1 << 20));
+  const both = await runChild(NODE, ['-e', `let i = ""; process.stdin.on("data", (d) => { i += d; }); process.stdin.on("end", () => { ${read3.replace('console.log(s.length + ":" + s.slice(0, 5))', 'console.log(i + "/" + s)')} })`], { input: 'in', fd3: 'three' });
+  assert.equal(both.stdout.trim(), 'in/three');
+  // a child that does not read it
+  assert.equal((await runChild(NODE, ['-e', 'process.exit(4)'], { fd3: Buffer.alloc(8 << 20, 120) })).code, 4);
+});
+
 test('a child that does not read its input is not a problem', async () => {
   const r = await runChild(NODE, ['-e', 'process.exit(5)'], { input: Buffer.alloc(8 << 20, 120) });
   assert.equal(r.code, 5);

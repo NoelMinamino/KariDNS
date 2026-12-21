@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-20" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-21" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -1149,6 +1149,16 @@ newer. Apply it in the schema that holds the PowerDNS tables.
 Convert a database from schema version 1 to version 2. The loader reads both
 versions and serves a version 1 database without a change log.
 .TP 8
+\fBdb/karidns_ext_key_algorithms.sqlite3.sql\fR
+SQLite3: lets \fBkaridns_key_requests.algorithm\fR of a database made before 0.8
+be 18 (MLDSA44) (the schema version stays 3). SQLite3 cannot change a
+\fBCHECK\fR in place, so the table is made again in one transaction (rows with
+their ids, the counter, the indexes; a copy that misses a row rolls it all
+back); apply it after \fBdb/karidns_ext.sqlite3.sql\fR and before
+\fBdb/karidns_audit.sqlite3.sql\fR, which makes the audit triggers of the table
+again. It can be applied again. PostgreSQL: \fBdb/karidns_ext.pgsql.sql\fR makes
+the constraint again itself.
+.TP 8
 \fBdb/karidns_ext_signed_generation.sqlite3.sql\fR
 SQLite3: adds the column \fBkaridns_signer_state.signed_generation\fR to a
 database made before 0.7 (the schema version stays 3). Apply it once, after
@@ -1723,9 +1733,10 @@ state would never stop.
 \fBkaridns_key_requests\fR
 \fBid\fR, \fBdomain_id\fR, \fBkind\fR (\fBenable\fR = start signing the zone:
 generate the first key or keys, set the metadata; \fBadd\fR = one more key),
-\fBalgorithm\fR (8, 10, 13, 14, 15, 16; default 13), \fBbits\fR (RSA only,
-1024..8192), \fBkey_type\fR (\fBcsk\fR, \fBksk\fR, \fBzsk\fR; default
-\fBcsk\fR), \fBnsec\fR (\fBnsec3\fR, \fBnsec\fR; \fBenable\fR only), \fBstate\fR
+\fBalgorithm\fR (8, 10, 13, 14, 15, 16, 18; default 13; 18 is MLDSA44, 0.8),
+\fBbits\fR (RSA only, 1024..8192; the signer makes new keys of 2048 to 4096
+bits), \fBkey_type\fR (\fBcsk\fR, \fBksk\fR, \fBzsk\fR; default \fBcsk\fR),
+\fBnsec\fR (\fBnsec3\fR, \fBnsec\fR; \fBenable\fR only), \fBstate\fR
 (\fBpending\fR, \fBdone\fR, \fBfailed\fR), \fBmessage\fR, \fBrequested_by\fR (a
 principal id), \fBcreated_at\fR, \fBdone_at\fR (set when the state is not
 \fBpending\fR). The WebAdmin (a global master or the domain master of the zone)
@@ -1938,12 +1949,13 @@ roles).
 \fBdb/karidns_signer_role.pgsql.sql\fR
 The signer: reads every table including \fBcryptokeys.content\fR and the change
 log \fBkaridns_changes\fR (it follows the log to see which zones changed);
-inserts and deletes the DNSSEC-managed record types; updates records (a trigger
-decides what: below); writes the metadata kinds \fBPRESIGNED\fR,
-\fBNSEC3PARAM\fR and \fBX\-KARIDNS\-SIGNER\fR; inserts reload requests and new
-keys (\fBINSERT\fR on \fBcryptokeys\fR, no \fBUPDATE\fR or \fBDELETE\fR);
-answers the key requests (\fBSELECT\fR, and \fBUPDATE\fR of the columns
-\fBstate\fR, \fBmessage\fR and \fBdone_at\fR only, on
+inserts and deletes the DNSSEC-managed record types and ZONEMD (0.8:
+\fBzonemd\fR of the signer; apply \fBdb/karidns_ext.pgsql.sql\fR and this script
+again); updates records (a trigger decides what: below); writes the metadata
+kinds \fBPRESIGNED\fR, \fBNSEC3PARAM\fR and \fBX\-KARIDNS\-SIGNER\fR; inserts
+reload requests and new keys (\fBINSERT\fR on \fBcryptokeys\fR, no \fBUPDATE\fR
+or \fBDELETE\fR); answers the key requests (\fBSELECT\fR, and \fBUPDATE\fR of
+the columns \fBstate\fR, \fBmessage\fR and \fBdone_at\fR only, on
 \fBkaridns_key_requests\fR); keeps its schedule (\fBSELECT\fR, \fBINSERT\fR,
 \fBUPDATE\fR, \fBDELETE\fR on \fBkaridns_signer_state\fR). On PostgreSQL 17 and
 later \fBMAINTAIN\fR on \fBrecords\fR (\fBkaridns\-zone import \-\-signer\fR

@@ -16,7 +16,8 @@
 -- Items D and E (the API, templates, zone versions) add, in the same way, the tables karidns_zone_state (the zone generation, grown by karidns_log_domains()),
 -- karidns_zone_versions and karidns_zone_version_rrsets (data schema) and the tables sessions, api_tokens, templates and template_records and the functions
 -- of the check role (karidns_auth); a version 3 database made before them gets them when this file is applied again (then run the role scripts again).
--- 0.7 adds the column karidns_signer_state.signed_generation in the same way (the version stays 3).
+-- 0.7 adds the column karidns_signer_state.signed_generation in the same way (the version stays 3); 0.8 lets karidns_key_requests.algorithm be 18 (MLDSA44)
+-- in the same way (the constraint karidns_key_requests_algorithm_check is dropped and made again).
 -- The loader and `karicheck db` use none of these tables.
 --
 -- What it gives karidns-dbloader:
@@ -396,7 +397,8 @@ CREATE TRIGGER karidns_reload_requests_prune AFTER INSERT ON karidns_reload_requ
 --
 --   karidns_key_requests   a request for keys, filed by the WebAdmin (a global master or the domain master of the zone) or by an operator, answered by the
 --                          signer.  kind: 'enable' = start signing the zone (generate the first key or keys, set the metadata, sign), 'add' = one more key.
---                          algorithm: 8, 10 (RSA; bits 1024..8192), 13, 14 (ECDSA), 15, 16 (EdDSA); key_type 'csk' (one key signs everything), 'ksk' or
+--                          algorithm: 8, 10 (RSA; bits 1024..8192 here, 2048..4096 for a new key of karidns-signer), 13, 14 (ECDSA), 15, 16 (EdDSA), 18 (MLDSA44,
+--                          0.8, draft-westerbaan-dnssec-mldsa-04); key_type 'csk' (one key signs everything), 'ksk' or
 --                          'zsk'; nsec 'nsec3' (the default of the signer) or 'nsec' for an 'enable' request.  state: 'pending' -> 'done' or 'failed'
 --                          (message says why); done_at is set with the state.  requested_by: the principal id (karidns_auth.principals) of the requester.
 --   karidns_signer_state   one row per signed zone: when it was signed (signed_at), the SOA serial it wrote, the zone generation it left (signed_generation,
@@ -407,7 +409,7 @@ CREATE TABLE IF NOT EXISTS karidns_key_requests (
   id           BIGSERIAL PRIMARY KEY,
   domain_id    INTEGER NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
   kind         VARCHAR(6) NOT NULL DEFAULT 'enable' CHECK (kind IN ('enable', 'add')),
-  algorithm    SMALLINT NOT NULL DEFAULT 13 CHECK (algorithm IN (8, 10, 13, 14, 15, 16)),
+  algorithm    SMALLINT NOT NULL DEFAULT 13 CONSTRAINT karidns_key_requests_algorithm_check CHECK (algorithm IN (8, 10, 13, 14, 15, 16, 18)),
   bits         INTEGER NULL CHECK (bits IS NULL OR (bits BETWEEN 1024 AND 8192 AND algorithm IN (8, 10))),
   key_type     VARCHAR(3) NOT NULL DEFAULT 'csk' CHECK (key_type IN ('csk', 'ksk', 'zsk')),
   nsec         VARCHAR(5) NULL CHECK (nsec IS NULL OR (nsec IN ('nsec3', 'nsec') AND kind = 'enable')),
@@ -421,6 +423,10 @@ CREATE TABLE IF NOT EXISTS karidns_key_requests (
 CREATE INDEX IF NOT EXISTS karidns_key_requests_domain_idx ON karidns_key_requests (domain_id);
 CREATE INDEX IF NOT EXISTS karidns_key_requests_pending_idx ON karidns_key_requests (id) WHERE state = 'pending';
 CREATE UNIQUE INDEX IF NOT EXISTS karidns_key_requests_one_pending_idx ON karidns_key_requests (domain_id) WHERE state = 'pending';       -- one open request per zone
+-- 0.8: algorithm 18 (MLDSA44).  A table made before 0.8 has the constraint (the name PostgreSQL gives the column's CHECK) without 18: made again here, in one statement
+-- (the rows are checked against it; every row of an older table passes).  Applied again it makes the same constraint.
+ALTER TABLE karidns_key_requests DROP CONSTRAINT IF EXISTS karidns_key_requests_algorithm_check,
+  ADD CONSTRAINT karidns_key_requests_algorithm_check CHECK (algorithm IN (8, 10, 13, 14, 15, 16, 18));
 
 CREATE TABLE IF NOT EXISTS karidns_signer_state (
   domain_id        INTEGER PRIMARY KEY REFERENCES domains(id) ON DELETE CASCADE,
@@ -2197,7 +2203,9 @@ BEGIN
   END LOOP;
   IF to_regclass(format('%I.records', sch)) IS NOT NULL THEN
     rel := format('%I.records', sch)::regclass;
-    pr := 'karidns_auth.is_dnssec_type(records.type)';
+    -- the DNSSEC types, and ZONEMD (RFC 8976; 0.8: the signer makes it with zonemd = sha384 / sha512, and import --signer writes or removes it like the other
+    -- records the signer owns; also written TYPE63)
+    pr := '(karidns_auth.is_dnssec_type(records.type) OR upper(btrim(records.type)) = ''ZONEMD'' OR upper(btrim(records.type)) ~ ''^TYPE0*63$'')';
     pm := 'true';                            -- every row: the trigger signer_soa_fn decides which columns change (ordername and auth of any record, a DNSSEC record as a whole, the serial of the SOA)
     PERFORM karidns_auth.set_policy(rel, 'karidns_signer_insert_' || sfx, 'INSERT', NULL, pr, rol);
     PERFORM karidns_auth.set_policy(rel, 'karidns_signer_update_' || sfx, 'UPDATE', pm, pm, rol);

@@ -787,13 +787,22 @@ test('DNSSEC: the keys and DS records from the DNSKEY RRset, key requests for th
   is(await post(dom, {}), 400, 'bad-request');
   is(await post(dom, { kind: 'rotate' }), 400, 'bad-request');
   is(await post(dom, { kind: 'enable', algorithm: 9 }), 400, 'bad-request');
-  is(await post(dom, { kind: 'enable', algorithm: 12 }), 400, 'bad-request');
+  for (const algorithm of [0, 5, 7, 12, 17, 19, 23, 253, 256]) is(await post(dom, { kind: 'enable', algorithm }), 400, 'bad-request');
+  const a17 = await post(dom, { kind: 'enable', algorithm: 17 });
+  assert.match(a17.body.detail ?? a17.body.title ?? '', /the algorithm must be one of 8, 10, 13, 14, 15, 16, 18/);
   is(await post(dom, { kind: 'enable', algorithm: 13, bits: 2048 }), 400, 'bad-request');
+  is(await post(dom, { kind: 'enable', algorithm: 18, bits: 2048 }), 400, 'bad-request');
   is(await post(dom, { kind: 'enable', bits: 100 }), 400, 'bad-request');
+  // new RSA keys: 2048 to 4096 bits (karidns-signzone keygen; G1-D6)
+  for (const bits of [1024, 2047, 4097, 8192]) is(await post(dom, { kind: 'enable', algorithm: 8, bits }), 400, 'bad-request');
   is(await post(dom, { kind: 'add', nsec: 'nsec' }), 400, 'bad-request');
   is(await post(dom, { kind: 'enable', key_type: 'zzz' }), 400, 'bad-request');
   is(await d.as({})('POST', `${url}/requests`, { body: { kind: 'enable' } }), 401);
-  is(await post(root, { kind: 'enable' }), 201);
+  // algorithm 18 (MLDSA44, 0.8): the API and the table of the database take it
+  const ml = await post(root, { kind: 'enable', algorithm: 18, key_type: 'ksk' });
+  is(ml, 201);
+  assert.deepEqual([ml.body.request.algorithm, ml.body.request.key_type, ml.body.request.bits], [18, 'ksk', null]);
+  assert.equal((await sql(d, 'SELECT algorithm FROM karidns_key_requests WHERE id = ?', [ml.body.request.id]))[0]?.algorithm, 18);
   is(await post(dom, { kind: 'enable' }), 409, 'request-pending');
   is(await dom('POST', '/datasets/main/zones/slave.test/dnssec/requests', { body: { kind: 'enable' } }), 404, 'not-found');
   is(await root('POST', '/datasets/main/zones/slave.test/dnssec/requests', { body: { kind: 'enable' } }), 409, 'zone-not-editable');

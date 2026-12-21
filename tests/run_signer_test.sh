@@ -1,12 +1,15 @@
 #!/bin/sh
-# run_signer_test.sh - karidns-signer (signer/, 0.6.0 item C) on SQLite3 with BIND's real dnssec-keygen / dnssec-signzone / dnssec-verify.
+# run_signer_test.sh - karidns-signer (signer/, 0.6.0 item C) on SQLite3 with the real karidns-signzone (0.8: keygen, key dnskey, sign; no BIND tool).
 #
-# The daemon runs against a SQLite3 database; the zone data goes through karidns-zone (export, import --signer), the keys through dnssec-keygen.
+# The daemon runs against a SQLite3 database; the zone data goes through karidns-zone (export, import --signer), the keys through karidns-signzone keygen and descriptor 3.
+# The configuration names a directory of BIND tool names that only leave a mark as the obsolete bind-tools: none of them may run (sg_no_bind).  BIND's
+# dnssec-verify, where it is installed, and tests/signzone_mldsa_oracle.pl (algorithm 18) are oracles of what the database exports, not tools of the signer.
 # With root a karidns server serves the database (auto-reload, signer-wait yes) and the signer asks it to reload with a restricted control key
 # (control-channel { keys { "signer" read-only yes allow-commands { reload-zone; }; }; }).  The scenarios are in tests/lib/signer_lib.sh (shared with
 # tests/run_signer_pg_test.sh); the numbering is theirs:
-#   A  first signing by key request for the algorithms 13, 8 (NSEC), 10, 14, 15 and 16: signed, the keys stored only afterwards, the metadata,
-#      dnssec-verify and karicheck accept what the database exports;
+#   A  first signing by key request for the algorithms 13, 8 (NSEC), 10, 14, 15, 16 and 18 (where karidns-signzone has ML-DSA-44; else the request fails
+#      with the reason, G1-D4; KARIDNS_REQUIRE_MLDSA=1 makes that a failure): signed, the keys stored only afterwards, the metadata, karidns-signzone verify,
+#      karicheck and the oracles accept what the database exports; a 1024-bit RSA request is refused (G1-D6);
 #   B  the signer's own writes (import --signer, the key INSERT) are not changes (no loop); a record merged in without a serial bump is signed and
 #      the signatures that are still good are kept;
 #   C  a change while a zone is being signed: karidns-zone exits with status 3, the signer signs again at once;
@@ -15,10 +18,11 @@
 #   F  NSEC3 opt-out, KSK + ZSK, requests of kind add, requests that cannot be done are answered failed;
 #   G  a key made by PowerDNS (Private-key-format: v1.2) next to the signer's own, a key that is published only;
 #   H  a broken key: failed, the old data is kept, nothing in the work directory, no key material in the log; an operator fixes it and resets next_due;
-#   I  SIGHUP, SIGTERM while a zone is signed (finished first, exit 0), kill -9 (key files stay, the next start wipes them);
+#   I  SIGHUP, SIGTERM while a zone is signed (finished first, exit 0), kill -9 (the work directory stays, without a key file; the next start wipes it);
+#   K  ZONEMD (RFC 8976) for a zone with zonemd = sha384, taken out again with zonemd = off;
 #   J  karidns-signer --check.
 # Runs as any user; the parts that need a server (D, and the reloads) need root and are SKIPped otherwise.  SKIP (exit 0) when node 22.13 or newer,
-# BIND's dnssec tools, the sqlite3 command line tool or a binary is missing.  About 4 minutes.
+# the sqlite3 command line tool or a binary is missing.  About 4 minutes.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/tests/lib_proc.sh"
@@ -27,8 +31,8 @@ cd "$ROOT" || exit 1
 NODE=${NODE:-node}
 command -v "$NODE" >/dev/null 2>&1 || { echo "SKIP: node is not installed"; exit 0; }
 "$NODE" -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 13) ? 0 : 1)' || { echo "SKIP: node 22.13 or newer is needed (node:sqlite)"; exit 0; }
-for t in dnssec-keygen dnssec-signzone dnssec-verify sqlite3; do command -v "$t" >/dev/null 2>&1 || { echo "SKIP: $t is not installed"; exit 0; }; done
-for b in ./karidns-zone ./karicheck ./karictl; do [ -x "$b" ] || { echo "SKIP: $b is not built"; exit 0; }; done
+command -v sqlite3 >/dev/null 2>&1 || { echo "SKIP: sqlite3 is not installed"; exit 0; }
+for b in ./karidns-zone ./karicheck ./karictl ./karidns-signzone; do [ -x "$b" ] || { echo "SKIP: $b is not built"; exit 0; }; done
 ./karidns-zone --version | grep -q sqlite3 || { echo "SKIP: karidns-zone has no SQLite3 driver"; exit 0; }
 SERVER=0
 if [ "$(id -u)" = "0" ]; then
@@ -78,13 +82,15 @@ printf 'socket "%s";\nkey "karictl" { algorithm hmac-sha256; secret "%s"; };\n' 
 SG_DBCONF="database = sqlite3
 sqlite-file = $DB
 karictl-config = $T/signer-karictl.conf"
-sg_make_bt
+sg_make_tools
 SG_ZONES="[zone fast.test]
 validity = 60
 refresh = 20
 jitter = 5
 [zone opt.test]
-nsec3-opt-out = yes"
+nsec3-opt-out = yes
+[zone zmd.test]
+zonemd = sha384"
 sg_write_conf
 
 # --- the server (root) ----------------------------------------------------------------------------------------------------------------------
@@ -118,6 +124,7 @@ sg_phase_variants
 sg_phase_powerdns_key
 sg_phase_broken_key
 sg_phase_signals
+sg_phase_zonemd
 sg_phase_check
 
 echo "== the signer's reloads"
@@ -130,6 +137,7 @@ else
 fi
 sg_stop
 if [ $SERVER = 1 ] && grep -q "killed by signal\|AddressSanitizer\|ThreadSanitizer" "$T/server.log"; then fail "the server or the loader crashed"; fi
+sg_no_bind
 if grep -q "unexpected error\|Unhandled\|TypeError" "$SG_LOG"; then fail "the signer logged an unexpected error" "$(grep 'unexpected error\|Unhandled\|TypeError' "$SG_LOG" | head -5)"; else pass "no unexpected error in the signer's log"; fi
 
 echo

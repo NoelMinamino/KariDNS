@@ -13,6 +13,17 @@ What changed is in [CHANGES.md](../CHANGES.md) (every entry names its pull reque
 of a database installation **before 0.7 starts** (2); install the packages and start (3); let a first fill of the zone store end (4);
 check (6). Section 6 also has the roll back.
 
+## From 0.7 to 0.8 (the signer)
+
+- **`karidns-signer` runs no BIND tool.** It makes the keys and signs with `karidns-signzone`, which the database packages install with `karidns-zone`; the
+  `karidns-signer` package no longer depends on `bind-tools` (`pkg delete bind-tools` when nothing else needs it). The setting `bind-tools` is ignored with a
+  warning: remove it from `karidns-signer.conf`. The keys in `cryptokeys` and the signed zones stay as they are; the next run signs with `karidns-signzone`.
+- **Algorithm 18 (MLDSA44)** can be requested, and a zone can have a ZONEMD (`zonemd = sha384` in its `[zone]` section). PostgreSQL: apply `db/karidns_ext.pgsql.sql`
+  and `db/karidns_signer_role.pgsql.sql` (for every signer role) again (the signer role may write ZONEMD rows). SQLite3: apply `db/karidns_ext.sqlite3.sql`, then
+  `db/karidns_ext_key_algorithms.sqlite3.sql` (once is enough; again does no harm), then `db/karidns_audit.sqlite3.sql`, with the signer and the WebAdmin
+  stopped. The signer can use 18 only with OpenSSL 3.5 or later (FreeBSD 15.1); `karidns-signer --check` says whether it can.
+- **New RSA keys** have 2048 to 4096 bits: a request for another size fails (the API refuses it).
+
 ## From 0.7.0 to 0.7.1
 
 Install the packages and restart; the configuration, the zone store and the database stay as they are. What an operator notices:

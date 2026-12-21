@@ -2624,6 +2624,69 @@ static void t_signer_canonical(void) {
 }
 
 /* ---- a normal import into a zone the signer signs ---- */
+/* 0.8 (G1 PR 3): ZONEMD (RFC 8976) in a zone the signer signs is the signer's, like its RRSIGs (karidns-signer's zonemd): import --signer writes the ZONEMD of the
+ * file (it is no difference from the zone the file was made from) and removes the one the database has when the file has none; export --signer leaves the ZONEMD
+ * and the RRSIG over it out (the signer makes both again), the read of the plain zone (ZX_PLAIN_DNSSEC) leaves the ZONEMD out, the plain export keeps it; a
+ * normal import into such a zone leaves the ZONEMD alone and ignores one of its input. */
+static void t_signer_zonemd(void) {
+    printf("  ZONEMD in a zone the signer signs (import --signer, export --signer)\n");
+    if (!signer_base()) return;
+    static const char zmd[] = "@ IN ZONEMD 11 1 1 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\n"
+                              "@ IN RRSIG ZONEMD 8 2 3600 20300601000000 20200101000000 12345 example.test. AwEAAcvPyrbeMXE2CxVFJhnpJAWoJJJMiqpbRVvIgN0o\n";
+    char *s11 = signed_text(11, "20300101000000", "20300601000000", K_SOA_TAIL);
+    size_t l = strlen(s11);
+    char *z11 = malloc(l + sizeof(zmd));
+    memcpy(z11, s11, l);
+    memcpy(z11 + l, zmd, sizeof(zmd));
+    free(s11);
+    /* the NSEC of the apex lists ZONEMD (RFC 8976 section 3.1: the placeholder is there before the chain is made) */
+    char *nb = strstr(z11, "NS SOA RRSIG NSEC DNSKEY\n");
+    CHECK(nb != NULL);
+    if (nb) {
+        char *t = malloc(l + sizeof(zmd) + 16);
+        snprintf(t, l + sizeof(zmd) + 16, "%.*sNS SOA RRSIG NSEC DNSKEY ZONEMD\n%s", (int)(nb - z11), z11, nb + strlen("NS SOA RRSIG NSEC DNSKEY\n"));
+        free(z11);
+        z11 = t;
+    }
+    zi_opts_t so = signer_opts();
+    zi_result_t r;
+    log_reset();
+    CHECK_MSG(imp_signed(&so, z11, &r) == ZI_OK, "%s", g_log);
+    free(z11);
+    CHECK(r.committed && serial_of("example.test") == 11);
+    CHECK(qn("SELECT count(*) FROM records WHERE type = 'ZONEMD' AND name = 'example.test'") == 1);
+    CHECK(qn("SELECT count(*) FROM records WHERE type = 'RRSIG' AND content LIKE 'ZONEMD %%'") == 1);
+    char *chainless = do_export_ex("example.test", ZX_PLAIN_CHAIN);
+    CHECK(chainless != NULL);
+    if (chainless) {
+        CHECK_MSG(strstr(chainless, "ZONEMD") == NULL, "%s", chainless);                  /* neither the ZONEMD nor the RRSIG over it */
+        CHECK(strstr(chainless, "RRSIG") != NULL && strstr(chainless, "192.0.2.80") != NULL);
+        free(chainless);
+    }
+    char *plainz = do_export_ex("example.test", ZX_PLAIN_DNSSEC);
+    CHECK(plainz != NULL && strstr(plainz, "ZONEMD") == NULL);
+    free(plainz);
+    char *full = do_export("example.test", NULL, NULL);
+    CHECK(full != NULL && strstr(full, "ZONEMD") != NULL);
+    free(full);
+    /* a normal import (replace) into the signer's zone: its ZONEMD stays, as its other DNSSEC records do (before 0.8 the import took it for data and removed it) */
+    zi_opts_t o = base_opts();
+    char *plain = zone_text("example.test", 12, K_SIGNER_BODY);
+    log_reset();
+    CHECK_MSG(imp(&o, plain, NULL, &r) == ZI_OK, "%s", g_log);
+    free(plain);
+    CHECK(serial_of("example.test") == 12);
+    CHECK(qn("SELECT count(*) FROM records WHERE type = 'ZONEMD'") == 1 && qn("SELECT count(*) FROM records WHERE type = 'RRSIG' AND content LIKE 'ZONEMD %%'") == 1);
+    /* the next signature has no ZONEMD (zonemd = off): the database's goes, with its RRSIG */
+    char *s13 = signed_text(13, "20300101000000", "20300601000000", K_SOA_TAIL);
+    log_reset();
+    int st = imp_signed(&so, s13, &r);
+    free(s13);
+    CHECK_MSG(st == ZI_OK, "%s", g_log);
+    CHECK(qn("SELECT count(*) FROM records WHERE type = 'ZONEMD'") == 0);
+    CHECK(qn("SELECT count(*) FROM records WHERE type = 'RRSIG' AND content LIKE 'ZONEMD %%'") == 0);
+}
+
 static void t_signer_zone_import(void) {
     printf("  a normal import into a zone the signer signs keeps its DNSSEC records\n");
     if (!signer_base()) return;
@@ -3439,6 +3502,7 @@ static void run_scenarios(void) {
     t_signer();
     t_signer_diff();
     t_export_signer();
+    t_signer_zonemd();
     t_signer_canonical();
     t_signer_zone_import();
     t_signer_driver();

@@ -16,7 +16,9 @@
 # What this file provides is prefixed sg_.
 
 NODE=${NODE:-node}
-SG_BT="$T/bt"                      # BIND's tools, with a dnssec-signzone that can be slowed down (a file $T/out/slow, see sg_slow)
+SG_SZDIR="$T/sz"                   # karidns-signzone, with a sign that can be slowed down (a file $T/out/slow, see sg_slow)
+SG_SZ="$SG_SZDIR/karidns-signzone"
+SG_NOBIND="$T/nobind"              # BIND's tool names that only leave a mark: the signer runs none of them (0.8); the configuration names this directory as bind-tools
 SG_PIDFILE="$T/out/sg.pid"           # (in out: the signer writes it, as the PostgreSQL user when the test is root)
 SG_PID=""
 SG_SHELL=""
@@ -68,23 +70,33 @@ sg_quiet_wait() {   # the same without a result line (the caller reports)
 sg_alive() { _s=$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' '); [ -n "$_s" ] && case $_s in Z*) return 1 ;; esac && [ -n "$_s" ]; }
 
 # --- tools ---------------------------------------------------------------------------------------------------------------------------------
-# a directory of BIND's tools where dnssec-signzone waits while the file $T/out/slow exists (so that a test can change a zone, or stop the signer, while
-# the signer is signing); the other tools are links
-sg_make_bt() {
-    _real=$(dirname "$(command -v dnssec-signzone)")
-    mkdir -p "$SG_BT"
-    for t in dnssec-keygen dnssec-verify; do ln -sf "$_real/$t" "$SG_BT/$t"; done
-    cat > "$SG_BT/dnssec-signzone" <<EOF
+# karidns-signzone (SG_SIGNZONE_BIN, default ./karidns-signzone) behind a script whose sign waits while the file $T/out/slow exists (so that a test can change a
+# zone, or stop the signer, while the signer is signing); keygen and key dnskey run at once.  And a directory of BIND's tool names that only leave a mark
+# ($T/out/bind-called): the configuration names it (bind-tools, obsolete since 0.8), and sg_no_bind checks that nothing ran them.
+sg_make_tools() {
+    _real=${SG_SIGNZONE_BIN:-$ROOT/karidns-signzone}
+    mkdir -p "$SG_SZDIR" "$SG_NOBIND"
+    cat > "$SG_SZ" <<EOF
 #!/bin/sh
 z=""; p=""
 for a in "\$@"; do [ "\$p" = -o ] && z=\$a; p=\$a; done
-if [ -e "$T/out/slow" ] && [ "\$(cat "$T/out/slow.zone")" = "\$z" ]; then : > "$T/out/signing.\$z"; sleep \$(cat "$T/out/slow"); fi
-exec "$_real/dnssec-signzone" "\$@"
+if [ "\$1" = sign ] && [ -e "$T/out/slow" ] && [ "\$(cat "$T/out/slow.zone")" = "\$z" ]; then : > "$T/out/signing.\$z"; sleep \$(cat "$T/out/slow"); fi
+exec "$_real" "\$@"
 EOF
-    chmod 755 "$SG_BT/dnssec-signzone"
-    chmod 755 "$SG_BT"
+    for t in dnssec-keygen dnssec-signzone dnssec-verify dnssec-dsfromkey dnssec-settime; do
+        printf '#!/bin/sh\necho "%s $*" >> "%s"\nexit 1\n' "$t" "$T/out/bind-called" > "$SG_NOBIND/$t"
+        chmod 755 "$SG_NOBIND/$t"
+    done
+    chmod 755 "$SG_SZ" "$SG_SZDIR" "$SG_NOBIND"
 }
-# sg_slow SECONDS ZONE: dnssec-signzone waits that long when it signs ZONE (the other zones are signed at the usual speed); $T/out/signing.ZONE says that it waits
+# sg_no_bind: no BIND tool was run (0.8: karidns-signer needs no BIND), and the obsolete setting bind-tools was reported
+sg_no_bind() {
+    if [ -e "$T/out/bind-called" ]; then fail "a BIND tool was run" "$(cat "$T/out/bind-called")"; else pass "no BIND tool was run by the signer (bind-tools names a directory of traps)"; fi
+    sg_has "...and the obsolete setting bind-tools is reported in the log" "$(cat "$SG_LOG")" 'bind-tools: karidns-signer runs no BIND tool since 0.8'
+}
+# sg_has_mldsa: karidns-signzone can make ML-DSA-44 keys here (OpenSSL 3.5 or later)
+sg_has_mldsa() { "${SG_SIGNZONE_BIN:-$ROOT/karidns-signzone}" keygen -a 18 --json probe.test > /dev/null 2>&1; }
+# sg_slow SECONDS ZONE: karidns-signzone sign waits that long when it signs ZONE (the other zones are signed at the usual speed); $T/out/signing.ZONE says that it waits
 sg_slow() { rm -f "$T/out/signing.$2"; echo "$2" > "$T/out/slow.zone"; echo "$1" > "$T/out/slow"; }
 sg_unslow() { rm -f "$T/out/slow" "$T/out/slow.zone" "$T"/out/signing.*; }
 
@@ -98,7 +110,8 @@ workers = ${SG_WORKERS:-2}
 karidns-zone = ${SG_ZONE_BIN:-$ROOT/karidns-zone}
 karicheck = ${SG_KARICHECK:-$ROOT/karicheck}
 karictl = ${SG_KARICTL:-$ROOT/karictl}
-bind-tools = $SG_BT
+karidns-signzone = $SG_SZ
+bind-tools = $SG_NOBIND
 validity = 1h
 refresh = 20m
 jitter = 2m
@@ -203,26 +216,54 @@ sg_ndnskey() { grep -cE '^@ ([0-9]+ )?DNSKEY ' "$T/out/$1.zone"; }
 # every RRSIG row of the zone, as the database holds it (a checksum: the export refuses a zone that was changed and not signed yet)
 sg_sigs() { dbq "SELECT name || ' ' || content FROM records WHERE type = 'RRSIG' AND domain_id = (SELECT id FROM domains WHERE name = '$1') ORDER BY name, content" | cksum; }
 
-# sg_verify ZONE: export the zone as the server serves it and check it with BIND's dnssec-verify and with karicheck
+# sg_verify ZONE [split]: export the zone as the server serves it and check it with karidns-signzone verify --strict and with karicheck; and with the oracles
+# that are not KariDNS code: BIND's dnssec-verify where it is installed (algorithms 8 to 16; BIND 9.20 has no 18), tests/signzone_mldsa_oracle.pl
+# (openssl pkeyutl -verify) for algorithm 18
 sg_verify() {
     sg_export "$1" || return 1
     _vz=-z; [ "${2:-}" = split ] && _vz=""        # a CSK (a key with the KSK flag that signs everything) needs -z; a KSK + ZSK zone is checked strictly
-    if "$SG_BT/dnssec-verify" $_vz -o "$1" "$T/out/$1.zone" > "$T/verify.out" 2>&1; then pass "$1: dnssec-verify accepts the zone as the database exports it"; else fail "$1: dnssec-verify" "$(cat "$T/verify.out")"; fi
+    if "${SG_SIGNZONE_BIN:-$ROOT/karidns-signzone}" verify --strict $_vz -o "$1" "$T/out/$1.zone" > "$T/verify.out" 2>&1; then pass "$1: karidns-signzone verify --strict accepts the zone as the database exports it"; else fail "$1: karidns-signzone verify" "$(cat "$T/verify.out")"; fi
     if "$ROOT/karicheck" zone "$1" "$T/out/$1.zone" > "$T/kc.out" 2>&1; then pass "$1: karicheck accepts it"; else fail "$1: karicheck" "$(cat "$T/kc.out")"; fi
+    if grep -qE 'DNSKEY 25[67] 3 18 ' "$T/out/$1.zone"; then
+        if perl "$ROOT/tests/signzone_mldsa_oracle.pl" "$1" "$T/out/$1.zone" > "$T/oracle.out" 2>&1; then pass "$1: every ML-DSA-44 RRSIG verifies with openssl pkeyutl (tests/signzone_mldsa_oracle.pl)"; else fail "$1: the ML-DSA-44 oracle" "$(tail -5 "$T/oracle.out")"; fi
+    elif command -v dnssec-verify > /dev/null 2>&1; then
+        if dnssec-verify $_vz -o "$1" "$T/out/$1.zone" > "$T/bverify.out" 2>&1; then pass "$1: BIND's dnssec-verify (oracle) accepts it"; else fail "$1: BIND's dnssec-verify" "$(cat "$T/bverify.out")"; fi
+    fi
 }
 
 # --- phase A: first signing by request, for every algorithm ---------------------------------------------------------------------------------
-# alg13 (CSK, NSEC3), alg8 (RSA 2048, NSEC), alg10 (RSA 1024), alg14, alg15, alg16
+# alg13 (CSK, NSEC3), alg8 (RSA 2048, NSEC), alg10 (RSA 2048), alg14, alg15, alg16, alg18 (MLDSA44, KSK + ZSK; 0.8) where karidns-signzone has ML-DSA-44;
+# where it has not, the request for alg18.test fails with the reason (G1-D4).  rsa1024.test: a request for a 1024-bit RSA key (the database takes it: a 0.7 request
+# can be one) fails: new RSA keys are 2048 to 4096 bits (G1-D6)
 sg_phase_algorithms() {
-    echo "== A: first signing by request: algorithms 13 (ex.test), 8 (NSEC), 10, 14, 15, 16"
-    for z in ex.test alg8.test alg10.test alg14.test alg15.test alg16.test; do sg_newzone "$z"; done
+    if sg_has_mldsa; then SG_MLDSA=1; else SG_MLDSA=0; fi
+    if [ "$SG_MLDSA" = 0 ] && [ "${KARIDNS_REQUIRE_MLDSA:-}" = 1 ]; then fail "KARIDNS_REQUIRE_MLDSA=1: karidns-signzone cannot make an ML-DSA-44 key here"; fi
+    echo "== A: first signing by request: algorithms 13 (ex.test), 8 (NSEC), 10, 14, 15, 16, 18 (ML-DSA-44 here: $SG_MLDSA)"
+    for z in ex.test alg8.test alg10.test alg14.test alg15.test alg16.test alg18.test rsa1024.test; do sg_newzone "$z"; done
     sg_request ex.test enable 13 csk nsec3
     sg_request alg8.test enable 8 csk nsec 2048
-    sg_request alg10.test enable 10 csk nsec3 1024
+    sg_request alg10.test enable 10 csk nsec3 2048
     sg_request alg14.test enable 14 csk nsec3
     sg_request alg15.test enable 15 csk nsec3
     sg_request alg16.test enable 16 csk nsec3
+    sg_request alg18.test enable 18 ksk nsec3
+    sg_request rsa1024.test enable 8 csk nsec3 1024
     sg_start
+    for z in alg18.test rsa1024.test; do sg_wait 120 "$z: the request is answered" '[ "$(sg_req_state '"$z"')" != pending ]'; done
+    sg_eq "rsa1024.test: a 1024-bit RSA key is refused (G1-D6)" "$(sg_req_state rsa1024.test)" failed
+    sg_has "...with the reason" "$(sg_req_msg rsa1024.test)" 'RSA key size must be 2048 to 4096'
+    sg_eq "...and no key was made" "$(sg_keys rsa1024.test)" "0 0 0"
+    if [ "$SG_MLDSA" = 1 ]; then
+        sg_eq "alg18.test: the request is done" "$(sg_req_state alg18.test)" done
+        sg_has "alg18.test: ...a KSK and a ZSK of algorithm 18" "$(sg_req_msg alg18.test)" 'signing enabled: key [0-9]* (algorithm 18, flags 257), key [0-9]* (algorithm 18, flags 256)'
+        sg_eq "alg18.test: the keys are stored as Private-key-format v1.3 with the seed (draft-westerbaan-dnssec-mldsa-04)" "$(dbq "SELECT count(*) FROM cryptokeys WHERE domain_id = (SELECT id FROM domains WHERE name = 'alg18.test') AND content LIKE 'Private-key-format: v1.3%Algorithm: 18 (MLDSA44)%'")" 2
+        sg_verify alg18.test split
+        sg_has "alg18.test: the DNSKEYs have algorithm 18" "$(grep -E 'DNSKEY 257 3 ' "$T/out/alg18.test.zone" | head -1)" "DNSKEY 257 3 18 "
+    else
+        sg_eq "alg18.test: without ML-DSA-44 the request fails (G1-D4)" "$(sg_req_state alg18.test)" failed
+        sg_has "...and says why" "$(sg_req_msg alg18.test)" 'OpenSSL 3.5 or later is required for algorithm 18'
+        sg_eq "...and no key was made" "$(sg_keys alg18.test)" "0 0 0"
+    fi
     for z in ex.test alg8.test alg10.test alg14.test alg15.test alg16.test; do
         sg_wait 120 "$z: the request is answered" '[ "$(sg_req_state '"$z"')" != pending ]'
         sg_eq "$z: the request is done" "$(sg_req_state "$z")" done
@@ -238,7 +279,7 @@ sg_phase_algorithms() {
     # 0.7: the zone generation the signature left (karidns-zone import --signer reads it in its transaction); nothing has written the zone since
     sg_eq "ex.test: state: signed_generation is the zone's generation" "$(sg_state ex.test signed_generation)" "$(dbq "SELECT generation FROM karidns_zone_state WHERE domain_id = (SELECT id FROM domains WHERE name = 'ex.test')")"
     for z in ex.test alg8.test alg10.test alg14.test alg15.test alg16.test; do sg_verify "$z"; done
-    sg_has "alg8.test: NSEC records (RSASHA256 key made by dnssec-keygen, public key computed by the signer)" "$(grep -c ' NSEC ' "$T/out/alg8.test.zone")" '^[1-9]'
+    sg_has "alg8.test: NSEC records (RSASHA256 key made by karidns-signzone keygen)" "$(grep -c ' NSEC ' "$T/out/alg8.test.zone")" '^[1-9]'
     sg_has "ex.test: NSEC3 records" "$(grep -c ' NSEC3 ' "$T/out/ex.test.zone")" '^[1-9]'
     for a in 8 10 14 15 16; do
         sg_has "alg$a.test: the DNSKEY has algorithm $a" "$(grep -E 'DNSKEY 257 3 ' "$T/out/alg$a.test.zone" | head -1)" "DNSKEY 257 3 $a "
@@ -262,7 +303,7 @@ sg_phase_own_writes() {
     sg_verify ex.test
     sg_has "ex.test: new.ex.test A has a signature" "$(grep -c '^new RRSIG A ' "$T/out/ex.test.zone")" '^1$'
     sg_eq "ex.test: the serial grew" "$([ "$(sg_serial ex.test)" -gt "$s0" ] && echo yes)" yes
-    # dnssec-signzone -i keeps the signatures that are still good: the RRSIG of www A is the one it was
+    # karidns-signzone sign -i keeps the signatures that are still good: the RRSIG of www A is the one it was
     sg_eq "ex.test: the signature of an unchanged RRset (www A) is kept" "$(grep '^www RRSIG A ' "$T/out/ex.test.zone")" "$(grep '^www RRSIG A ' "$T/out/ex.before")"
     sg_eq "ex.test: ...and the SOA signature is new" "$([ "$(grep '^@ RRSIG SOA ' "$T/out/ex.test.zone")" != "$(grep '^@ RRSIG SOA ' "$T/out/ex.before")" ] && echo new)" new
 }
@@ -275,7 +316,7 @@ sg_phase_changed() {
     printf '$ORIGIN ex.test.\n$TTL 300\nfirst IN A 192.0.2.81\n' > "$T/z/first.part"; chmod 644 "$T/z/first.part"
     sg_import ex.test "$T/z/first.part" --mode merge
     sg_quiet_wait 30 '[ -e "$T/out/signing.ex.test" ]'
-    if [ -e "$T/out/signing.ex.test" ]; then pass "ex.test: dnssec-signzone is running (waiting)"; else fail "the signer did not start signing"; sg_logtail; fi
+    if [ -e "$T/out/signing.ex.test" ]; then pass "ex.test: karidns-signzone sign is running (waiting)"; else fail "the signer did not start signing"; sg_logtail; fi
     printf '$ORIGIN ex.test.\n$TTL 300\nsecond IN A 192.0.2.82\n' > "$T/z/second.part"; chmod 644 "$T/z/second.part"
     sg_import ex.test "$T/z/second.part" --mode merge
     sg_unslow
@@ -389,6 +430,46 @@ sg_phase_variants() {
     dbq "DELETE FROM cryptokeys WHERE domain_id = (SELECT id FROM domains WHERE name = 'plain.test')" > /dev/null
 }
 
+# --- phase K: ZONEMD (RFC 8976), opt-in per zone (0.8, G1-D3) --------------------------------------------------------------------------------
+# zmd.test has `zonemd = sha384` in its [zone] section (the script's SG_ZONES): the signed zone carries a ZONEMD at the apex (scheme 1 SIMPLE, hash 1 SHA-384) whose
+# serial is the SOA serial and whose digest karicheck and karidns-signzone verify --strict check; a change is signed with a new one; zonemd = off takes it out.
+sg_zonemd_rr() { grep -E '^@ ([0-9]+ )?(IN )?ZONEMD ' "$T/out/$1.zone"; }
+sg_phase_zonemd() {
+    echo "== K: ZONEMD (RFC 8976): zmd.test has zonemd = sha384, the other zones have none"
+    sg_newzone zmd.test
+    sg_request zmd.test enable 13 csk nsec3
+    sg_wait 60 "zmd.test: signed" '[ "$(sg_req_state zmd.test)" = done ]'
+    sg_verify zmd.test
+    z=$(sg_zonemd_rr zmd.test)
+    sg_eq "zmd.test: one ZONEMD at the apex" "$(printf '%s\n' "$z" | grep -c ZONEMD)" 1
+    sg_eq "zmd.test: ...for the SOA serial, scheme 1 (SIMPLE), hash 1 (SHA-384)" "$(printf '%s\n' "$z" | sed 's/.*ZONEMD //' | awk '{ print $1, $2, $3 }')" "$(sg_serial zmd.test) 1 1"
+    sg_has "zmd.test: ...and it is signed" "$(grep -c '^@ RRSIG ZONEMD ' "$T/out/zmd.test.zone")" '^1$'
+    sg_eq "ex.test: no ZONEMD (the default is off)" "$(sg_export ex.test && sg_zonemd_rr ex.test | grep -c ZONEMD)" 0
+    s0=$(sg_state zmd.test signed_serial)
+    printf '$ORIGIN zmd.test.\n$TTL 300\nadded IN A 192.0.2.120\n' > "$T/z/zmd.part"; chmod 644 "$T/z/zmd.part"
+    sg_import zmd.test "$T/z/zmd.part" --mode merge
+    sg_wait 60 "zmd.test: the change is signed" '[ "$(sg_state zmd.test signed_serial)" != "'"$s0"'" ]'
+    sg_verify zmd.test
+    sg_eq "zmd.test: the new ZONEMD has the new serial" "$(sg_zonemd_rr zmd.test | sed 's/.*ZONEMD //' | awk '{ print $1 }')" "$(sg_serial zmd.test)"
+    sg_eq "zmd.test: still one ZONEMD" "$(sg_zonemd_rr zmd.test | grep -c ZONEMD)" 1
+    # zonemd = off: the next signature takes the ZONEMD and its RRSIG out
+    _zones=$SG_ZONES
+    SG_ZONES=$(printf '%s\n' "$SG_ZONES" | sed 's/^zonemd = sha384$/zonemd = off/')
+    n0=$(grep -c "configuration read again" "$SG_LOG")
+    sg_write_conf
+    kill -HUP "$SG_PID"
+    sg_wait 10 "SIGHUP: zonemd = off is read" '[ "$(grep -c "configuration read again" "$SG_LOG")" -gt '"$n0"' ]'
+    s1=$(sg_state zmd.test signed_serial)
+    sg_due_now zmd.test
+    sg_wait 60 "zmd.test: signed again" '[ "$(sg_state zmd.test signed_serial)" != "'"$s1"'" ]'
+    sg_verify zmd.test
+    sg_eq "zmd.test: no ZONEMD any more" "$(sg_zonemd_rr zmd.test | grep -c ZONEMD)" 0
+    sg_eq "zmd.test: ...and no RRSIG over one" "$(grep -c 'RRSIG ZONEMD ' "$T/out/zmd.test.zone")" 0
+    SG_ZONES=$_zones
+    sg_write_conf
+    kill -HUP "$SG_PID"
+}
+
 # --- phase G: a key made by PowerDNS, a published-only key -----------------------------------------------------------------------------------
 # the fixture is the output of PowerDNS 5.1 (cryptokeys.content, Private-key-format: v1.2) for an ECDSAP256SHA256 key-signing key (flags 257)
 sg_pdns_key() {   # sg_pdns_key ZONE: prints the INSERT statement, and writes the public key (base64) to $T/pdns.pub
@@ -412,14 +493,14 @@ sg_phase_powerdns_key() {
     sg_eq "ex.test: two DNSKEYs" "$(sg_ndnskey ex.test)" 2
     sg_has "ex.test: the DNSKEY RRset has the PowerDNS key (the public key was computed from the private key text)" "$(grep -E '^@ ([0-9]+ )?DNSKEY ' "$T/out/ex.test.zone" | tr -d ' ')" "$(cat "$T/pdns.pub")"
     sg_eq "ex.test: the SOA is signed by both keys" "$(sg_sig "$T/out/ex.test.zone" '@' SOA tag | sort -u | wc -l | tr -d ' ')" 2
-    # the first key becomes published only: it signs nothing new, its DNSKEY stays in the zone (appended to the input, not passed to dnssec-signzone)
+    # the first key becomes published only: it signs nothing new, its DNSKEY stays in the zone (appended to the input, not passed to karidns-signzone sign)
     dbq "UPDATE cryptokeys SET active = $SG_FALSE WHERE id = (SELECT min(id) FROM cryptokeys WHERE domain_id = (SELECT id FROM domains WHERE name = 'ex.test'))" > /dev/null
     sg_eq "ex.test: one key active, two published" "$(sg_keys ex.test)" "2 2 1"
     s0=$(sg_state ex.test signed_serial)
     sg_due_now ex.test
     sg_wait 60 "ex.test: signed again with the published-only key left out (the new serial)" '[ "$(sg_state ex.test signed_serial)" != "'"$s0"'" ]'
     sg_verify ex.test
-    # (a signature that the retired key made over an RRset that did not change stays until it expires; dnssec-signzone cannot tell it from a good one)
+    # (a signature that the retired key made over an RRset that did not change stays until it expires; karidns-signzone sign keeps it, as dnssec-signzone did)
     sg_has "ex.test: the new SOA is signed by the key that is active (the PowerDNS key, tag $(cat "$T/pdns.tag"))" "$(sg_sig "$T/out/ex.test.zone" '@' SOA tag)" "^$(cat "$T/pdns.tag")\$"
     sg_eq "ex.test: both DNSKEYs are still in the zone" "$(sg_ndnskey ex.test)" 2
     sg_eq "ex.test: no failure" "$(sg_state ex.test "attempts || '|' || coalesce(last_error, '-')")" "0|-"
@@ -482,13 +563,14 @@ sg_phase_signals() {
     sg_eq "SIGTERM: the zone was finished (signed_serial moved)" "$([ "$(sg_state ex.test signed_serial)" != "$s0" ] && echo moved)" moved
     sg_has "...and the log says so, in this order" "$(grep -n 'stopping\|signed ex.test\|stopped' "$SG_LOG" | tail -3 | sed 's/^[0-9]*://' | tr '\n' '|')" 'stopping.*|.*signed ex.test.*|.*stopped'
     if sg_workdir_empty; then pass "the work directory is empty after SIGTERM"; else fail "work directory not empty: $(ls -A "$T/work")"; fi
-    # kill -9 while a zone is signed: the key files stay behind (that is the nature of kill -9), the next start wipes them
+    # kill -9 while a zone is signed: its work directory (zone text only since 0.8: the keys are on descriptor 3) stays behind, the next start wipes it
     sg_start
     sg_slow 20 ex.test
     printf '$ORIGIN ex.test.\n$TTL 300\nkilled IN A 192.0.2.102\n' > "$T/z/killed.part"; chmod 644 "$T/z/killed.part"
     sg_import ex.test "$T/z/killed.part" --mode merge
     sg_quiet_wait 30 '[ -e "$T/out/signing.ex.test" ]'
-    sg_has "kill -9: a zone is being signed, its directory holds the key files" "$(ls "$T/work")" '^ex.test\.'
+    sg_has "kill -9: a zone is being signed, its directory is there" "$(ls "$T/work")" '^ex.test\.'
+    sg_eq "...and holds no key file (the keys are on descriptor 3)" "$(ls "$T/work"/ex.test.* 2>/dev/null | grep -c 'private\|\.key$')" 0
     sg_hard_kill
     sg_unslow
     sleep 1
@@ -505,7 +587,9 @@ sg_phase_check() {
     echo "== J: karidns-signer --check"
     asu "$NODE" "${SG_APP:-$ROOT/signer}/bin/karidns-signer.js" --check -c "$SG_CONF" > "$T/check.out" 2>&1; rc=$?
     sg_eq "--check of the test configuration: exit status 0" "$rc" 0
-    sg_has "...it names the tools and their versions" "$(cat "$T/check.out")" 'dnssec-signzone .*: dnssec-signzone 9\.'
+    sg_has "...it names the tools and their versions" "$(cat "$T/check.out")" "karidns-signzone .*: karidns-signzone $(cat "$ROOT/VERSION")"
+    sg_has "...says whether algorithm 18 can be used" "$(cat "$T/check.out")" 'algorithm 18 (MLDSA44)'
+    sg_has "...and warns about the obsolete bind-tools" "$(cat "$T/check.out")" 'warning: line [0-9]*: bind-tools: karidns-signer runs no BIND tool'
     sg_has "...and says the configuration is fine" "$(cat "$T/check.out")" 'the configuration is fine'
     printf 'database = %s\nwork-dir = %s\nkaridns-zone = /nonexistent/karidns-zone\n' "${SG_DBKIND}" "$T/work" > "$T/bad2.conf"
     asu "$NODE" "${SG_APP:-$ROOT/signer}/bin/karidns-signer.js" --check -c "$T/bad2.conf" > "$T/check2.out" 2>&1; rc=$?

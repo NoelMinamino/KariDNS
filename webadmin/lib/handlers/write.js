@@ -293,7 +293,11 @@ export function metadataDelete(ctx) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- DNSSEC
-const ALGORITHMS = [8, 10, 13, 14, 15, 16];
+// The algorithms of a key request (the CHECK of karidns_key_requests.algorithm; karidns-signer's keys.js ALGORITHMS): 8, 10 (RFC 5702), 13, 14 (RFC 6605),
+// 15, 16 (RFC 8080), 18 (MLDSA44, draft-westerbaan-dnssec-mldsa-04; 0.8).  The signer makes the key: where its karidns-signzone has no OpenSSL 3.5 a request for 18
+// fails with that reason (the request's message), the API cannot know.  New RSA keys have 2048 to 4096 bits (karidns-signzone keygen; decision G1-D6).
+const ALGORITHMS = [8, 10, 13, 14, 15, 16, 18];
+const RSA_BITS = { min: 2048, max: 4096 };
 
 // GET .../dnssec: the keys (from the DNSKEY RRset, with key tags), the DS records for the parent zone, what the signer is doing, and the key requests.  For the
 // masters of the zone.
@@ -328,8 +332,8 @@ export async function dnssecRequest(ctx) {
   if (gs[0].role === 'subdomain_master') throw forbidden('only a global or domain master asks for keys');
   const b = shape(ctx.body, {
     kind: { type: 'string', required: true, values: ['enable', 'add'] },
-    algorithm: { type: 'int', min: 8, max: 16 },
-    bits: { type: 'int', min: 1024, max: 8192 },
+    algorithm: { type: 'int', min: 1, max: 255 },
+    bits: { type: 'int', min: RSA_BITS.min, max: RSA_BITS.max },
     key_type: { type: 'string', values: ['csk', 'ksk', 'zsk'] },
     nsec: { type: 'string', values: ['nsec3', 'nsec'] },
   });

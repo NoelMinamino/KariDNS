@@ -22,13 +22,13 @@
 #      compiled by a stub compiler (CC=, which writes each -o file), so that nothing real is compiled;
 #   7. (FreeBSD with pkg) build_pkg.sh --no-build, for karidns and for the database package of the drivers the built loader has, lists exactly the
 #      files make install stages for its targets, with the same modes and root:wheel, also when the environment sets BINDIR, MANDIR, BINMODE,
-#      ... (pkg_stage passes every one); no `conflicts` (pkg 2.9 cannot register one that names a package which is not installed), provides karicheck (and karidns-zone), creates the user
+#      ... (pkg_stage passes every one); no `conflicts` (pkg 2.9 cannot register one that names a package which is not installed), provides karicheck and karidns-signzone (and karidns-zone), creates the user
 #      karidns before it installs and /var/run/karidns after (not /var/log/named: the rc script makes it for the user of the configuration);
-#      with npm, node24 and bind-tools the signer and WebAdmin packages likewise (their requires); no user is created here: no package is
+#      with npm and node24 the signer and WebAdmin packages likewise (their requires); no user is created here: no package is
 #      installed.
 # SKIP: the server / db / dag components whose binaries are not built (build them first: make all karidns-dbloader karidns-zone); part 7 without
 # pkg, without a database package for the built loader (drivers neither sqlite3, postgresql nor both) and for the Node packages without npm,
-# node24 or bind-tools.  Environment: KEEP=1 keeps the scratch directory.
+# node24.  Environment: KEEP=1 keeps the scratch directory.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
@@ -142,7 +142,7 @@ kept() {
 DRV() { sed -n 's/^DB_DRIVERS = //p' config.mk; }
 db_comps() { _c=""; if [ $HAVE_DB = yes ]; then _c="db man-db docs-db"; for d in $(DRV); do _c="$_c $d"; done; fi; echo "$_c"; }
 # the number of SQL files of the drivers of config.mk
-nsql() { _n=0; for d in $(DRV); do case $d in sqlite3) _n=$((_n + 5)) ;; postgresql) _n=$((_n + 7)) ;; esac; done; echo $_n; }
+nsql() { _n=0; for d in $(DRV); do case $d in sqlite3) _n=$((_n + 6)) ;; postgresql) _n=$((_n + 7)) ;; esac; done; echo $_n; }
 all_comps() {
     _c="$COMPS"
     for x in $COMPS; do _c="$_c man-$x docs-$x"; done
@@ -343,7 +343,7 @@ grep -q '\[ -d .*PKG_ROOTDIR}/var/db/karidns.*\] || install -d -o root -g wheel 
 grep -o '"post-install":"[^"]*"' "$M" | grep -q 'log/named' && bad "post-install makes /var/log/named (the rc script makes it, for the user of the configuration)" || ok "...and leaves /var/log/named to the rc script"
 pkg info -R -F "$P"/out/karidns-9.9.9-*.pkg > "$T/raw" 2> /dev/null
 grep -q "^conflicts" "$T/raw" && bad "the manifest of karidns lists conflicts (pkg 2.9 fails to add a package whose conflicts name one that is not installed)" "$(sed -n '/^conflicts/,/]/p' "$T/raw")" || ok "karidns lists no conflicts (the shared files keep the four packages apart)"
-sed -n '/^provides/,/]/p' "$T/raw" | grep -q '"karicheck"' && ! sed -n '/^provides/,/]/p' "$T/raw" | grep -q karidns-zone && ok "...provides karicheck, not karidns-zone" || bad "provides of karidns" "$(sed -n '/^provides/,/]/p' "$T/raw")"
+sed -n '/^provides/,/]/p' "$T/raw" | grep -q '"karicheck"' && sed -n '/^provides/,/]/p' "$T/raw" | grep -q '"karidns-signzone"' && ! sed -n '/^provides/,/]/p' "$T/raw" | grep -q '"karidns-zone"' && ok "...provides karicheck and karidns-signzone (0.8: karidns-signer requires it), not karidns-zone" || bad "provides of karidns" "$(sed -n '/^provides/,/]/p' "$T/raw")"
 grep -q 'type: "remove"' "$T/raw" && grep -q 'pw userdel karidns' "$T/raw" && ok "...and says on removal that the user karidns is left" || bad "no removal message"
 case $("$ROOT/karidns-dbloader" --drivers 2> /dev/null | tr '\n' ' ') in
     "sqlite3 ") V=sqlite3; N=karidns-sqlite3 ;;
@@ -364,7 +364,7 @@ if [ $HAVE_DB = yes ] && [ -n "$V" ]; then
 else
     note "the built loader has no drivers of a package: the database package"
 fi
-for p in node24 bind-tools; do pkg query '%n' "$p" > /dev/null 2>&1 || { note "$p is not installed: the signer and WebAdmin packages"; done_; }; done
+for p in node24; do pkg query '%n' "$p" > /dev/null 2>&1 || { note "$p is not installed: the signer and WebAdmin packages"; done_; }; done
 command -v npm > /dev/null 2>&1 || { note "npm is not installed: the signer and WebAdmin packages"; done_; }
 export npm_config_prefer_offline=true
 for p in signer webadmin; do
@@ -374,5 +374,9 @@ for p in signer webadmin; do
     pkgcheck "karidns-$p" "$(ls "$P"/out/karidns-$p-9.9.9-*.pkg)" "$P/s-$p"
     pkg info -R -F "$P"/out/karidns-$p-9.9.9-*.pkg > "$T/raw" 2> /dev/null
     sed -n '/^requires/,/]/p' "$T/raw" | grep -q '"karidns-zone"' && ok "karidns-$p requires karidns-zone" || bad "karidns-$p does not require karidns-zone"
+    # 0.8: the signer signs with karidns-signzone (every server package provides it); the WebAdmin does not need it
+    if [ $p = signer ]; then
+        sed -n '/^requires/,/]/p' "$T/raw" | grep -q '"karidns-signzone"' && ok "karidns-signer requires karidns-signzone" || bad "karidns-signer does not require karidns-signzone"
+    fi
 done
 done_

@@ -2,17 +2,17 @@
 # run_signer_pkg_test.sh - the FreeBSD package of karidns-signer (packaging/freebsd/build_signer_pkg.sh, the rc script and the wrapper; 0.6.0 items C and E, M5).
 #
 # 1. the scripts parse (sh -n); the wrapper and the rc script have what the packaging relies on (no `daemon -u`, no ${name}_program variable);
-# 2. the package is built in a temporary copy (npm ci --omit=dev --ignore-scripts) and looked at with pkg: name, version, the dependencies on node24 and
-#    bind-tools, the files and their modes, the sample configuration and the manual, no test and no node_modules/.bin in it, the pre-install script (the group
-#    and the user, the refusal without karidns-zone);
+# 2. the package is built in a temporary copy (npm ci --omit=dev --ignore-scripts) and looked at with pkg: name, version, the dependency on node24 and none on
+#    bind-tools (0.8), the requirement of karidns-signzone, the files and their modes, the sample configuration and the manual, no test and no node_modules/.bin
+#    in it, the pre-install script (the group and the user, the refusal without karidns-zone or karidns-signzone);
 # 3. the package is unpacked into a temporary root and the program in that layout runs: --version, the `pg` module found, --check and a real daemon on a SQLite3
 #    database (it starts, logs to stderr, stops on SIGTERM with status 0);
 # 4. as root: the rc script itself (onestart with another user and a program wrapper of the test, the work directory and the pid directory it makes, the tmpfs
 #    on the work directory, both pid files, the user of the daemon, the lines in syslog, configtest, reload = SIGHUP, onestop, the unmount).
-# SKIP (exit 0, with the reason) for the parts without FreeBSD's pkg, the node24 and bind-tools packages, npm, the sqlite3 tool or the built karidns-zone /
+# SKIP (exit 0, with the reason) for the parts without FreeBSD's pkg, the node24 package, npm, the sqlite3 tool or the built karidns-zone / karidns-signzone /
 # karicheck / karictl; the rc part without root, without the user nobody, or with a service of the host in /var/run/karidns_signer; the tmpfs part when the
 # system refuses the mount (a jail); the syslog part when logger(1) does not reach /var/log/messages.
-# Environment: ZONE (default ./karidns-zone), KARICHECK (default ./karicheck), KARICTL (default ./karictl).  Needs the network or the npm cache for `npm ci`
+# Environment: ZONE (default ./karidns-zone), SIGNZONE (default ./karidns-signzone), KARICHECK (default ./karicheck), KARICTL (default ./karictl).  Needs the network or the npm cache for `npm ci`
 # (npm_config_prefer_offline is set).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -39,7 +39,7 @@ grep -Eq '^[^#]*(^|[^_A-Za-z])karidns_signer_program' packaging/freebsd/rc.d/kar
 grep -q '^pid_super="\${rundir}/supervisor.pid"' packaging/freebsd/rc.d/karidns_signer && grep -q '^rundir="/var/run/\${name}"' packaging/freebsd/rc.d/karidns_signer && ok "the pid files are in /var/run/karidns_signer/" || bad "the pid files are not in /var/run/\${name}/"
 
 command -v pkg > /dev/null 2>&1 || { echo "SKIP: pkg is not installed (this is not FreeBSD): the package parts"; done_; }
-for p in node24 bind-tools; do
+for p in node24; do
     pkg query '%n' "$p" > /dev/null 2>&1 || { echo "SKIP: the $p package is not installed: the package parts"; done_; }
 done
 command -v npm > /dev/null 2>&1 || { echo "SKIP: npm is not installed: the package parts"; done_; }
@@ -47,9 +47,11 @@ NODE=/usr/local/bin/node
 [ -x "$NODE" ] || NODE=$(command -v node)
 ZONE=${ZONE:-$ROOT/karidns-zone}
 KARICHECK=${KARICHECK:-$ROOT/karicheck}
+SIGNZONE=${SIGNZONE:-$ROOT/karidns-signzone}
 KARICTL=${KARICTL:-$ROOT/karictl}
 case $ZONE in /*) ;; *) ZONE=$ROOT/${ZONE#./} ;; esac
 case $KARICHECK in /*) ;; *) KARICHECK=$ROOT/${KARICHECK#./} ;; esac
+case $SIGNZONE in /*) ;; *) SIGNZONE=$ROOT/${SIGNZONE#./} ;; esac
 case $KARICTL in /*) ;; *) KARICTL=$ROOT/${KARICTL#./} ;; esac
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_signer_pkg.XXXXXX") || exit 1
@@ -84,7 +86,7 @@ pkg info -F "$PKG" > "$T/info.out" 2>&1
 grep -q '^Name *: karidns-signer$' "$T/info.out" && grep -q '^Version *: 9.9.9$' "$T/info.out" && ok "name and version" || bad "name / version" "$(head -5 "$T/info.out")"
 grep -q '^Origin *: dns/karidns-signer$' "$T/info.out" && ok "origin dns/karidns-signer" || bad "origin"
 pkg info -d -F "$PKG" 2> /dev/null | grep -q 'node24-' && ok "it depends on node24" || bad "no dependency on node24"
-pkg info -d -F "$PKG" 2> /dev/null | grep -q 'bind-tools-' && ok "...and on bind-tools (dnssec-keygen, dnssec-signzone)" || bad "no dependency on bind-tools"
+pkg info -d -F "$PKG" 2> /dev/null | grep -q 'bind-tools' && bad "it depends on bind-tools (0.8: the signer runs no BIND tool)" || ok "...and not on bind-tools (0.8)"
 pkg info -l -F "$PKG" 2> /dev/null | tail -n +2 | sed 's/^[[:space:]]*//' > "$T/files.txt"
 for f in /usr/local/sbin/karidns-signer /usr/local/etc/rc.d/karidns_signer /usr/local/etc/karidns/karidns-signer.conf.sample /usr/local/share/man/man8/karidns-signer.8.gz /usr/local/share/doc/karidns/karidns-signer.md \
          /usr/local/libexec/karidns-signer/signer/bin/karidns-signer.js /usr/local/libexec/karidns-signer/signer/lib/cli.js /usr/local/libexec/karidns-signer/signer/package.json \
@@ -98,7 +100,9 @@ grep -v '^/usr/local/\(sbin/karidns-signer\|etc/rc.d/karidns_signer\|etc/karidns
 # the scripts and the user
 mkdir "$T/root" && tar -xf "$PKG" -C "$T/root" 2> /dev/null
 grep -q 'pw groupadd karidns-signer' "$T/root/+MANIFEST" && grep -q 'pw useradd karidns-signer .*-d /var/db/karidns-signer -s /usr/sbin/nologin' "$T/root/+MANIFEST" && ok "the pre-install script makes the group and the user (no login shell, no password)" || bad "pre-install script: no groupadd / useradd"
-grep -q 'PKG_ROOTDIR.*/usr/local/bin/karidns-zone' "$T/root/+MANIFEST" && grep -q 'exit 1' "$T/root/+MANIFEST" && ok "...and refuses to install without karidns-zone" || bad "pre-install script: no check of karidns-zone"
+pkg info -R -F "$PKG" 2> /dev/null | sed -n '/^requires/,/]/p' > "$T/requires.txt"
+grep -q '"karidns-signzone"' "$T/requires.txt" && grep -q '"karidns-zone"' "$T/requires.txt" && ok "...it requires karidns-zone and karidns-signzone (pkg'\''s solver)" || bad "it does not require karidns-zone and karidns-signzone" "$(cat "$T/requires.txt")"
+grep -q 'PKG_ROOTDIR.*/usr/local/bin/karidns-zone' "$T/root/+MANIFEST" && grep -q 'PKG_ROOTDIR.*/usr/local/bin/karidns-signzone' "$T/root/+MANIFEST" && grep -q 'exit 1' "$T/root/+MANIFEST" && ok "...and refuses to install without karidns-zone or karidns-signzone" || bad "pre-install script: no check of karidns-zone and karidns-signzone"
 L=$T/root/usr/local/libexec/karidns-signer
 same "the wrapper is mode 0555" "$(stat -f %Lp "$T/root/usr/local/sbin/karidns-signer")" 555
 same "the rc script is mode 0555" "$(stat -f %Lp "$T/root/usr/local/etc/rc.d/karidns_signer")" 555
@@ -113,10 +117,10 @@ echo "-- the program in the installed layout"
 [ "$($NODE "$L/signer/bin/karidns-signer.js" --version 2>&1)" = "karidns-signer $(cat "$ROOT/VERSION")" ] && ok "--version" || bad "--version" "$($NODE "$L/signer/bin/karidns-signer.js" --version 2>&1)"
 (cd "$L/signer" && $NODE -e 'import("pg").then((m) => process.exit(typeof (m.default ?? m).Client === "function" ? 0 : 1), () => process.exit(1))') && ok "the pg module is found from the installed program (node_modules next to signer/ and node/)" || bad "pg is not found in the installed layout"
 command -v sqlite3 > /dev/null 2>&1 || { echo "SKIP: the sqlite3 command line tool is not installed: the installed program on a database"; done_; }
-for b in "$ZONE" "$KARICHECK" "$KARICTL"; do [ -x "$b" ] || { echo "SKIP: $b is not built: the installed program on a database"; done_; }; done
+for b in "$ZONE" "$SIGNZONE" "$KARICHECK" "$KARICTL"; do [ -x "$b" ] || { echo "SKIP: $b is not built: the installed program on a database"; done_; }; done
 "$ZONE" --version | grep -q sqlite3 || { echo "SKIP: $ZONE has no SQLite3 driver: the installed program on a database"; done_; }
 
-cp "$ZONE" "$T/karidns-zone" && cp "$KARICHECK" "$T/karicheck" && cp "$KARICTL" "$T/karictl" && chmod 755 "$T/karidns-zone" "$T/karicheck" "$T/karictl"      # (the rc script part runs the service as another user: the binaries must be where it can enter)
+cp "$ZONE" "$T/karidns-zone" && cp "$SIGNZONE" "$T/karidns-signzone" && cp "$KARICHECK" "$T/karicheck" && cp "$KARICTL" "$T/karictl" && chmod 755 "$T/karidns-zone" "$T/karidns-signzone" "$T/karicheck" "$T/karictl"      # (the rc script part runs the service as another user: the binaries must be where it can enter)
 DB=$T/zones.sqlite3
 sqlite3 "$DB" < tests/db/pdns_schema.sqlite3.sql > /dev/null && sqlite3 "$DB" < db/karidns_ext.sqlite3.sql > /dev/null || { bad "cannot make the zone file"; done_; }
 chmod 600 "$DB"     # the file holds the signing keys: the signer refuses one that other users can read (0.7 review W1-L3)
@@ -129,6 +133,7 @@ database = sqlite3
 sqlite-file = $DB
 karictl-config = $T/karictl.conf
 karidns-zone = $T/karidns-zone
+karidns-signzone = $T/karidns-signzone
 karicheck = $T/karicheck
 karictl = $T/karictl
 work-dir = $WORK
@@ -137,7 +142,7 @@ log = stderr
 EOF
 APP="$NODE $L/signer/bin/karidns-signer.js -c $CONF"
 $APP --check > "$T/check.out" 2> "$T/check.err" && ok "--check is fine" || bad "--check" "$(cat "$T/check.err" "$T/check.out")"
-grep -q "^ok: dnssec-signzone " "$T/check.out" && grep -q "^ok: karidns-zone .*sqlite3" "$T/check.out" && ok "...and it ran the tools of bind-tools and karidns-zone" || bad "--check does not report the tools" "$(cat "$T/check.out")"
+grep -q "^ok: karidns-signzone " "$T/check.out" && grep -q "^ok: karidns-zone .*sqlite3" "$T/check.out" && ok "...and it ran karidns-signzone and karidns-zone" || bad "--check does not report the tools" "$(cat "$T/check.out")"
 $APP > "$T/server.log" 2>&1 &
 SRV=$!
 i=0; while [ $i -lt 100 ] && ! grep -q "started" "$T/server.log" 2> /dev/null; do sleep 0.2; i=$((i + 1)); done
