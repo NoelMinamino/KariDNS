@@ -66,9 +66,9 @@ run sv2.example.test SVCB +short;   has '1 . alpn="h3,h2"' && ok
 run sv3.example.test SVCB +short;   has '1 . key65000="a b,c\"d\\e\001\195\169;"' && ok
 run doa2.example.test DOA +short;   has '1 2 3 "image/png\"" AQI=' && ok
 run caa2.example.test CAA +short;   has '128 issue "ca.example.test"' && ok
-# a tag that is not letters and digits: the generic form, nothing of it raw
-run caa1.example.test CAA +noall +answer; has '\# 21 000F697301733B754065225C20782879297602616C' && noctl && ok
-run caa1.example.test CAA +yaml;    has "IN CAA \\# 21 000F69730173" && noctl && ok
+# a tag that is not letters and digits: BIND 9.20 fromwire_caa() refuses it, dig 9.20 says "Got bad packet: FORMERR" (and +yaml prints nothing)
+run caa1.example.test CAA +noall +answer; has ';; Got bad packet: FORMERR' && noctl && ok
+run caa1.example.test CAA +yaml;    if [ ! -s "$OUT" ]; then ok; else fail "[$CUR]: output for a bad packet, dig prints none"; fi
 
 # EDE EXTRA-TEXT
 run ede1.example.test A;            has '; EDE: 3 (Stale Answer): (a.b.c)' && noctl && ok
@@ -102,7 +102,7 @@ yaml_check() {
               END { exit($bad ? 1 : 0) }' < "$OUT" 2> "$W/yaml.err" || return 1
     [ -z "$YMOD" ] || perl -M$YMOD -0777 -ne "my @d = ${YMOD}::Load(\$_); exit(@d ? 0 : 1)" < "$OUT" 2> "$W/yaml.err"
 }
-for n in ede1 ede2 ede5 ede6 ede7 ede8 ede9 uri1 sv1 doa1 caa1; do
+for n in ede1 ede2 ede5 ede6 ede7 ede8 ede9 uri1 sv1 doa1; do
     t=A; case $n in uri*) t=URI;; sv*) t=SVCB;; doa*) t=DOA;; caa*) t=CAA;; esac
     run $n.example.test $t +yaml
     if yaml_check; then ok; else fail "[$CUR]: not well-formed YAML: $(head -3 "$W/yaml.err")"; sed 's/^/    | /' "$OUT" | head -30; fi

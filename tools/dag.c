@@ -3067,7 +3067,8 @@ static void dig_hexdump(const uint8_t *pkt, size_t len) {
         int col = 0;
         for (size_t j = i; j < i + 16 && j < len; j++) col += snprintf(line + col, sizeof(line) - (size_t)col, "%02x ", pkt[j]);
         col += snprintf(line + col, sizeof(line) - (size_t)col, "%*s", 57 - col, "");
-        for (size_t j = i; j < i + 16 && j < len; j++) line[col++] = (pkt[j] >= 0x20 && pkt[j] < 0x7f) ? (char)pkt[j] : '.';
+        /* (BIND 9.20 dighost.c hex_dump(): '!' to '}' as they are, the others (a space and '~' too) as '.') */
+        for (size_t j = i; j < i + 16 && j < len; j++) line[col++] = (pkt[j] >= '!' && pkt[j] <= '}') ? (char)pkt[j] : '.';
         line[col] = '\0';
         printf("%s\n", line);
     }

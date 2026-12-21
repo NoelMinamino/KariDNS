@@ -86,10 +86,11 @@ else
 fi
 
 echo "Step 4: Verify the malformed APL element is reported, not mis-decoded"
-if grep -q "APL afdlength=127 invalid for AFI=1" "$DAG_LOG"; then
+# (BIND 9.20 fromwire_in_apl(): an AFDLENGTH above 4 for AFI 1 is "out of range"; dig 9.20 prints "Got bad packet: out of range")
+if grep -q "^;; Got bad packet: out of range" "$DAG_LOG"; then
     log_ok "malformed APL element correctly reported as invalid"
 elif [ "$FAILED" -eq 0 ]; then
-    log_fail "expected '[APL afdlength=127 invalid for AFI=1]' in output (see $DAG_LOG); dag may be an unpatched/older build"
+    log_fail "expected ';; Got bad packet: out of range' in output (see $DAG_LOG), as dig 9.20 prints it; dag may be an unpatched/older build"
     tail -n 40 "$DAG_LOG"
 fi
 
