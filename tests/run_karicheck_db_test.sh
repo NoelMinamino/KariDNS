@@ -312,7 +312,12 @@ db_reset
 sql "$(zone 21 glue.test)
 $(rec 21 sub.glue.test NS ns.sub.glue.test)"
 conf; run
-err "an in-bailiwick NS target without an address" "glue.test.' (domains.id 21):"
+warn "a delegation without glue (a warning, as named-checkzone 9.20)" "glue.test.' (domains.id 21): In-bailiwick NS target 'ns.sub.glue.test.' of delegation"
+db_reset
+sql "$(zone 75 apexns.test)
+$(rec 75 apexns.test NS ns2.apexns.test)"
+conf; run
+err "an apex NS target in the zone without an address" "apexns.test.' (domains.id 75): NS target 'ns2.apexns.test.' of the apex"
 db_reset
 sql "$(zone 22 ttlmix.test)
 $(rec 22 www.ttlmix.test A 192.0.2.7 300)

@@ -367,7 +367,6 @@ zone.location.tag-undefined
 zone.meta-type
 zone.nsec3.flags-reserved
 zone.nsec3.hash-algorithm
-zone.nsec3.iterations-high
 zone.soa.mname-cname
 zone.svcb.target-dot
 zone.x25.fields

@@ -9,7 +9,8 @@
 #   * DNSSEC algorithm numbers 17, 23 and the private 252-254 are known (IANA registry)
 #   * CAA issuemail (RFC 9495) and issuevmc are known tags
 #   * the glue of a sibling delegation (RFC 9471) is not "occluded"
-#   * two different CNAMEs / DNAMEs at one name, NSEC3 iterations above 150 (RFC 9276 3.2): the zone is refused
+#   * two different CNAMEs / DNAMEs at one name, apex NSEC3PARAM RRs of no supported hash algorithm: the zone is refused; NSEC3
+#     iterations above 150 (RFC 9276 3.2) load, as in BIND 9.20, with a warning that the server does not use them
 #   * zone file syntax: unknown $ directive, $ORIGIN without a name, a line that starts with a blank before any record,
 #     \DDD above 255, \000 outside TXT, a bad entry in a tag definition
 #   * tinydns: a TTL that is not decimal digits, more than 4096 location lines; 0.6.2: the numeric RDATA fields (MX, SRV, NAPTR, SSHFP,
