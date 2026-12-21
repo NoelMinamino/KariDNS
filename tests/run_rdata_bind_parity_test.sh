@@ -36,6 +36,8 @@ cleanup() {
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 PASS=0; FAILS=0
+USER_OPT=""   # (karidns run by root drops to a user: the zone files are readable by all)
+[ "$(id -u)" -eq 0 ] && USER_OPT='user "nobody"; group "nobody";'
 pass() { PASS=$((PASS + 1)); }
 fail() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; [ -n "${2:-}" ] && sed 's/^/    | /' "$2" | head -12; }
 
@@ -148,7 +150,7 @@ else
     printf '$TTL 300\n@ SOA ns1 h 1 3600 600 86400 60\n@ NS ns1\nns1 A 192.0.2.53\n' > "$T/up.zone"
     cp "$T/up.zone" "$T/bup.zone"
     cat > "$T/k.conf" <<EOF
-options { listen-on { 127.0.0.1; }; port $PORT; pid-file "none"; };
+options { listen-on { 127.0.0.1; }; port $PORT; pid-file "none"; $USER_OPT };
 zone "up.test" { type primary; file "$T/up.zone"; allow-update { 127.0.0.1; }; };
 include "$T/zones.conf";
 EOF
@@ -271,7 +273,8 @@ else
             ./tests/db/zone2sql --dialect pgsql "$T/good.test.zone" > "$T/good.sql" && pf "$T/good.sql" > /dev/null
             for z in cert owner naptr; do bad_sql pgsql $z > "$T/$z.sql" && pf "$T/$z.sql" > /dev/null; done
             pg_conninfo_file "$T/ci"
-            as_pg "$PGLOADER" --dump "$T/pg.kdb" --driver postgresql --conninfo-file "$T/ci" 2> "$T/pg.err"
+            mkdir -p "$T/pgout" && chmod 777 "$T/pgout"   # (as_pg runs the loader as the user of the cluster: it writes its image there)
+            as_pg "$PGLOADER" --dump "$T/pgout/pg.kdb" --driver postgresql --conninfo-file "$T/ci" 2> "$T/pg.err"
             dump_check "PostgreSQL" "$T/pg.err"
         fi
     else

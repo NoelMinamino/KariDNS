@@ -35,6 +35,8 @@ cleanup() {
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 PASS=0; FAILS=0
+USER_OPT=""   # (karidns run by root drops to a user: the zone files are readable by all)
+[ "$(id -u)" -eq 0 ] && USER_OPT='user "nobody"; group "nobody";'
 pass() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }
 fail() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; }
 
@@ -121,7 +123,8 @@ else
             pf tests/db/pdns_schema.pgsql.sql > /dev/null && pf db/karidns_ext.pgsql.sql > /dev/null
             for z in good bad del; do ./tests/db/zone2sql --dialect pgsql "$T/$z.zone" > "$T/$z.sql" && pf "$T/$z.sql" > /dev/null; done
             pg_conninfo_file "$T/ci"
-            as_pg "$PGLOADER" --dump "$T/pg.kdb" --driver postgresql --conninfo-file "$T/ci" 2> "$T/pg.err"
+            mkdir -p "$T/pgout" && chmod 777 "$T/pgout"   # (as_pg runs the loader as the user of the cluster: it writes its image there)
+            as_pg "$PGLOADER" --dump "$T/pgout/pg.kdb" --driver postgresql --conninfo-file "$T/ci" 2> "$T/pg.err"
             dump_check "PostgreSQL" "$T/pg.err"
         fi
     else
@@ -136,7 +139,7 @@ mkzone "$T/p_bad.zone" pbad.test 1 "$K1" "$K2" "$CDS8"
 mkzone "$T/p_del.zone" pdel.test 1 "$K1" "$K2" "$CDSDEL" "$CDS13"
 mkzone "$T/s_bad.zone" sbad.test 7 "$K1" "$K2" "$CDS8"
 cat > "$T/k.conf" <<EOF
-options { listen-on { 127.0.0.1; }; port $PORT; pid-file "none"; };
+options { listen-on { 127.0.0.1; }; port $PORT; pid-file "none"; $USER_OPT };
 zone "pgood.test" { type primary; file "$T/p_good.zone"; };
 zone "pbad.test" { type primary; file "$T/p_bad.zone"; };
 zone "pdel.test" { type primary; file "$T/p_del.zone"; };
