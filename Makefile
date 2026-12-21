@@ -220,7 +220,7 @@ FUZZ_DAG_TCP_REASSEMBLY_SRCS = tests/fuzz/fuzz_dag_tcp_reassembly.c tools/dag_tc
 
 .PHONY: distclean
 .PHONY: dnsqps_test fuzz_dnsqps_resp fuzz_dnsqps_args fuzz_dnsqps_msg fuzz_dnsqps_tcp
-.PHONY: karidns-signzone-asan karidns-signzone-tsan set-version tapstat_test all clean run fuzz zone2kdb dbloader-check-drivers db_sqlite3_test db_pgsql_test fuzz_core fuzz_dnssec_key_text fuzz_signzone fuzz_dnssec_verify fuzz_query_engine fuzz_zone_image fuzz_zone_image_validate fuzz_xfr_packet fuzz_dynamic_update fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_pdns_catalog fuzz_alias_response fuzz_forward_response fuzz_xfr_state fuzz_ipc_frame fuzz_ip_text clean-fuzz asan tsan fuzz_tsig fuzz_dag fuzz_tsig_verify tools response_cache_test \
+.PHONY: set-version tapstat_test all clean run fuzz zone2kdb dbloader-check-drivers db_sqlite3_test db_pgsql_test fuzz_core fuzz_dnssec_key_text fuzz_signzone fuzz_dnssec_verify fuzz_query_engine fuzz_zone_image fuzz_zone_image_validate fuzz_xfr_packet fuzz_dynamic_update fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_pdns_catalog fuzz_alias_response fuzz_forward_response fuzz_xfr_state fuzz_ipc_frame fuzz_ip_text clean-fuzz asan tsan fuzz_tsig fuzz_dag fuzz_tsig_verify tools response_cache_test \
 	fuzz_dag_hash fuzz_dag_iter_classify fuzz_dag_chunked_http fuzz_dag_rdata_yaml fuzz_dag_axfr_stream fuzz_dag_cli_args fuzz_dag_batch_file \
 	fuzz_dag_replay_pcap_reader fuzz_dag_replay_diff fuzz_dag_tcp_reassembly \
 	fuzz_dag_all fuzz_dag_test fuzz_karidns fuzz_karidns_test fuzz_all fuzz_test \
@@ -2273,10 +2273,12 @@ karicheck-asan: $(KARICHECK_ASAN_SRCS)
 	$(CC_DEPS) $(ASAN_CFLAGS) $(KARICHECK_ASAN_SRCS) -o $@ $(LDFLAGS) -lcrypto
 
 DAG_ASAN_SRCS = tools/dag.c $(DAG_MOD_SRCS) src/lib/dns_wire.c src/lib/dns_dnssec_key.c src/lib/dns_dnssec_alg.c src/lib/dns_utils.c src/lib/dns_zone_parser.c src/lib/dns_cidr.c
-karidns-signzone-asan: $(SIGNZONE_SRCS)
+# (files, not .PHONY: a phony one was linked again by every test that names it, and two tests of one tree running at once raced on the file it
+# writes.  The headers come from karidns-signzone-asan.d / -tsan.d, which tools/cc_deps.sh writes and DEP_FILES reads, VERSION as for the others)
+karidns-signzone-asan: VERSION $(SIGNZONE_SRCS)
 	$(CC_DEPS) $(ASAN_CFLAGS) $(SIGNZONE_SRCS) -o $@ $(LDFLAGS) -lcrypto
 
-karidns-signzone-tsan: $(SIGNZONE_SRCS)
+karidns-signzone-tsan: VERSION $(SIGNZONE_SRCS)
 	$(CC_DEPS) $(TSAN_CFLAGS) $(SIGNZONE_SRCS) -o $@ $(TSAN_LDFLAGS) -lcrypto -lpthread
 
 dag-asan: $(DAG_ASAN_SRCS)
@@ -2304,5 +2306,5 @@ tools-asan: karicheck-asan karidns-signzone-asan dag-asan karictl-asan karidns-t
 
 # The header dependencies of the objects and programs (DEPFLAGS, CC_DEPS above).  Read last: the first rule of a .d file must not become the
 # default target.  Only the .d files that exist (the first build has none and needs none).
-DEP_FILES != ls src/*/*.d src/*/*/*.d tools/*.d tests/*.d tests/db/*.d tests/fi/*.d tests/fuzz/*.d $(COV_FUZZ_DIR)/*.d 2>/dev/null || true
+DEP_FILES != ls *.d src/*/*.d src/*/*/*.d tools/*.d tests/*.d tests/db/*.d tests/fi/*.d tests/fuzz/*.d $(COV_FUZZ_DIR)/*.d 2>/dev/null || true
 -include $(DEP_FILES)
