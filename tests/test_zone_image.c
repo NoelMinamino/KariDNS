@@ -2636,8 +2636,8 @@ static void m3_review_rules(void) {
     char why[300];
     static const char HDR[] = "$ORIGIN rv.test.\n$TTL 60\n@ SOA ns h 7 2 3 4 5\n@ NS ns\nns A 192.0.2.1\n";
     char text[2000];
-    /* 14. NSEC3 iterations above 150 (RFC 9276 3.2) are refused in the structure check, so the store's attach has it too: the header, the chain and every NSEC3 / NSEC3PARAM RR carry the number and
-     *     all of them are made to say it, so that nothing but the limit is wrong */
+    /* 14. NSEC3 parameters a query hashes with above 150 iterations (RFC 9276 3.2) are refused in the structure check, so the store's attach has it too: the header, the chain and every NSEC3 /
+     *     NSEC3PARAM RR carry the number and all of them are made to say it, so that nothing but the limit is wrong.  The header is what the engine hashes with (zone_nsec3()). */
     snprintf(text, sizeof(text), "%s@ NSEC3PARAM 1 0 10 aabbccdd\n"
              "0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM NSEC3 1 1 10 aabbccdd 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A RRSIG\n"
              "2T7B4G4VSA5SMI47K61MV5BV1A22BOJR NSEC3 1 1 10 aabbccdd 0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM NS SOA RRSIG NSEC3PARAM\n", HDR);
@@ -2663,9 +2663,60 @@ static void m3_review_rules(void) {
                 zone_image_rr_t *R = (zone_image_rr_t *)(void *)(m2 + H->off_rrs);
                 for (uint32_t k = 0; k < H->n_rrs; k++)
                     if (R[k].type == 50 && R[k].rdata_len >= 4) { uint8_t *rd = m2 + H->off_strings + R[k].rdata_off; rd[2] = (uint8_t)(its[i] >> 8); rd[3] = (uint8_t)its[i]; break; }
-                CHECK(zone_image_validate(m2, img->total_size, why, sizeof(why)) != 0);                                        /* (one NSEC3 RR that says more than the chain: refused, by the cap or by the chain's parameters) */
+                CHECK(zone_image_validate(m2, img->total_size, why, sizeof(why)) != 0);                                        /* (one NSEC3 RR that says more than the chain: refused by the chain's parameters) */
                 free(m2);
             }
+            free(m);
+        }
+        zone_image_free(img);
+    }
+    /* 14b. An NSEC3PARAM and a chain above 150 that the zone does not use load, as in BIND 9.20: the header holds the parameters of the usable NSEC3PARAM (10 iterations), the others are
+     *      stored as they are (select_nsec3_params() does not take them, so no query hashes with them); with no usable NSEC3PARAM the header holds none */
+    snprintf(text, sizeof(text), "%s@ NSEC3PARAM 1 0 200 aabbccdd\n@ NSEC3PARAM 1 0 10 aabbccdd\n"
+             "0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM NSEC3 1 1 10 aabbccdd 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A RRSIG\n"
+             "2T7B4G4VSA5SMI47K61MV5BV1A22BOJR NSEC3 1 1 10 aabbccdd 0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM NS SOA RRSIG NSEC3PARAM\n"
+             "1P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM NSEC3 1 1 200 aabbccdd 1P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM NS SOA RRSIG NSEC3PARAM\n", HDR);
+    img = m3_image_of(text, "rv.test.", false, false);
+    CHECK(img != NULL && img->n_n3chains == 2 && img->n3_param_rr != ZONE_IMAGE_NONE && img->n3_iterations == 10);
+    if (img) {
+        zone_image_policy_t p = m3_pol(img, "rv.test.", 7);
+        M3_POS(img, img->total_size, &p);
+        bool high_rr = false, high_chain = false;
+        for (uint32_t k = 0; k < img->n_rrs; k++)
+            if (zone_image_rr_type(img, k) == 51 && zone_image_rr_rdlen(img, k) >= 4 && ((zone_image_rr_rdata(img, k)[2] << 8) | zone_image_rr_rdata(img, k)[3]) == 200) high_rr = true;
+        for (uint32_t c = 0; c < img->n_n3chains; c++) if (zone_image_n3chains(img)[c].iterations == 200) high_chain = true;
+        CHECK(high_rr && high_chain && img->n3_chain != ZONE_IMAGE_NONE && zone_image_n3chains(img)[img->n3_chain].iterations == 10);
+        zone_image_free(img);
+    }
+    snprintf(text, sizeof(text), "%s@ NSEC3PARAM 1 0 151 -\n", HDR);
+    img = m3_image_of(text, "rv.test.", false, false);
+    CHECK(img != NULL && img->n3_param_rr == ZONE_IMAGE_NONE && img->n3_iterations == 0);
+    if (img) {
+        zone_image_policy_t p = m3_pol(img, "rv.test.", 7);
+        M3_POS(img, img->total_size, &p);
+        zone_image_free(img);
+    }
+    /* 14c. the apex NSEC3PARAM RRs need one of hash algorithm 1 (validate_zone_pdns_types(), BIND 9.20 "no supported nsec3 hash algorithm"): the policy check takes an image of the loader with
+     *      one of algorithm 1 beside one of algorithm 2, and refuses one whose NSEC3PARAM RRs are all of another algorithm (the header then names none of them) */
+    snprintf(text, sizeof(text), "%s@ NSEC3PARAM 1 0 0 -\n@ NSEC3PARAM 1 0 0 aa\n", HDR);
+    img = m3_image_of(text, "rv.test.", false, false);
+    CHECK(img != NULL && img->n3_param_rr != ZONE_IMAGE_NONE);
+    if (img) {
+        zone_image_policy_t p = m3_pol(img, "rv.test.", 7);
+        uint8_t *m = m3_copy(img);
+        CHECK(m != NULL);
+        if (m) {
+            zone_image_t *H = (zone_image_t *)(void *)m;
+            zone_image_rr_t *R = (zone_image_rr_t *)(void *)(m + H->off_rrs);
+            uint32_t n51 = 0;
+            for (uint32_t k = 0; k < H->n_rrs; k++)
+                if (R[k].type == 51 && R[k].rdata_len >= 5 && k != H->n3_param_rr) { m[H->off_strings + R[k].rdata_off] = 2; n51++; }
+            CHECK(n51 == 1);
+            M3_POS(m, img->total_size, &p);
+            m[H->off_strings + R[H->n3_param_rr].rdata_off] = 2;
+            H->n3_param_rr = ZONE_IMAGE_NONE; H->n3_chain = ZONE_IMAGE_NONE; H->n3_salt_off = 0; H->n3_iterations = 0; H->n3_algorithm = 0; H->n3_salt_len = 0;
+            CHECK(zone_image_validate(m, img->total_size, why, sizeof(why)) == 0);
+            M3_NEG(m, img->total_size, &p, "supported hash algorithm");
             free(m);
         }
         zone_image_free(img);

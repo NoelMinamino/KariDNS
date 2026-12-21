@@ -350,8 +350,9 @@ bool zone_record_rdata_fault(const dns_record_t *r, uint8_t *buf, size_t cap, dn
 /* the RDATA rules of PowerDNS ALIAS (one uncompressed domain name filling the RDATA) and LUA (a 16-bit type and character-strings), also checked on a zone image (dns_zone_image.c) */
 bool pdns_alias_rdata_ok(const uint8_t *rd, size_t len);
 bool pdns_lua_rdata_ok(const uint8_t *rd, size_t len);
-/* The largest NSEC3 iteration count a zone may carry (NSEC3PARAM or NSEC3 RR): RFC 9276 s3.2, the same limit for a zone file, a transfer, a
- * database zone and a presigned zone.  validate_zone_pdns_types() refuses a zone above it, so the query-time hashing never sees more. */
+/* The largest NSEC3 iteration count a query hashes with (RFC 9276 s3.2), the same for a zone file, a transfer, a database zone and a presigned
+ * zone.  A zone with NSEC3PARAM or NSEC3 RRs above it loads (as in BIND 9.20); select_nsec3_params() does not use such an NSEC3PARAM, and a zone
+ * image whose NSEC3 parameters are above it is refused (zone_image_validate()), so the query-time hashing never sees more. */
 #define ZONE_MAX_NSEC3_ITERATIONS 150u
 void free_ecs_tags_array(ecs_tag_def_t *tags, int count);
 ecs_tag_def_t *clone_ecs_tags_array(const ecs_tag_def_t *src, int count);

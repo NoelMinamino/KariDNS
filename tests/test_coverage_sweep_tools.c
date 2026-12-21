@@ -662,7 +662,8 @@ static void test_lint_messages(void) {
     lint_zone(&o, "2t7b4g4vsa5smi47k61mv5bv1a22bojr IN NSEC3 1 128 1 AABB 2t7b4g4vsa5smi47k61mv5bv1a22bojr A\n", NULL, NULL);
     lint_expect("nsec3 flags", &o, "have reserved Flags bits set; only bit 0 (opt-out) is defined (RFC 5155 section 3.1.2)");
     lint_zone(&o, "2t7b4g4vsa5smi47k61mv5bv1a22bojr IN NSEC3 1 0 600 AABB 2t7b4g4vsa5smi47k61mv5bv1a22bojr A\n", NULL, NULL);
-    lint_expect("nsec3 excessive", &o, "E NSEC3 chain (iterations 600, salt AABB; 1 RRs) in zone 'a.test.': iterations value is excessively high");
+    lint_expect("nsec3 excessive", &o, "W NSEC3 chain (iterations 600, salt AABB; 1 RRs) in zone 'a.test.': iterations value is excessively high");
+    lint_expect("nsec3 excessive unused", &o, "above 150 (RFC 9276 section 3.2) the server does not use this chain for denial of existence");
 
     /* tinydns: locations and the raw lines of the data file */
     lint_zone(&o, "", "", fix_tinydns);
@@ -1060,8 +1061,8 @@ static void test_r3z1_lint_walks(void) {
         static const char WANT[] =
             "W SOA of zone 'a.test.': the retry interval 200 is longer than the refresh interval 100; retry is a fraction of refresh (RFC 1912 section 2.2)\n"
             "W SOA of zone 'a.test.': the expire time 300 is not greater than the minimum 300 (RFC 1912 section 2.2)\n"
-            "E ZONEMD serial 5 does not match SOA serial 1 in zone 'a.test.'\n"
-            "E ZONEMD (Scheme 1, Hash 2) for 'a.test.' is INVALID.\n"
+            "W ZONEMD serial 5 does not match SOA serial 1 in zone 'a.test.'\n"
+            "W ZONEMD (Scheme 1, Hash 2) for 'a.test.' is INVALID.\n"
             "D        Expected: 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003\n"
             "D        Computed: ac582733552b0be457afdea4dd221003b6acb65f236ce3670363a3fae4dd42fdf57d34e87dca75e41f00b122e76ab94df91311e5e026680dd6bdb132b8ea8c5c\n"
             "I ZONEMD (Scheme 2, Hash 1) for 'a.test.' is not verified: unsupported scheme or hash algorithm (RFC 8976 section 4)\n";
@@ -1076,8 +1077,8 @@ static void test_r3z1_lint_walks(void) {
         static const char WANT[] =
             "W SOA of zone 'a.test.': the retry interval 200 is longer than the refresh interval 100; retry is a fraction of refresh (RFC 1912 section 2.2)\n"
             "W SOA of zone 'a.test.': the expire time 300 is not greater than the minimum 300 (RFC 1912 section 2.2)\n"
-            "E Zone 'a.test.' has more than one ZONEMD with Scheme 1 and Hash 1; none of them can be verified (RFC 8976 section 4, step 4)\n"
-            "E ZONEMD (Scheme 1, Hash 2) for 'a.test.' is INVALID.\n"
+            "W Zone 'a.test.' has more than one ZONEMD with Scheme 1 and Hash 1; none of them can be verified (RFC 8976 section 4, step 4)\n"
+            "W ZONEMD (Scheme 1, Hash 2) for 'a.test.' is INVALID.\n"
             "D        Expected: 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003\n"
             "D        Computed: ac582733552b0be457afdea4dd221003b6acb65f236ce3670363a3fae4dd42fdf57d34e87dca75e41f00b122e76ab94df91311e5e026680dd6bdb132b8ea8c5c\n";
         if (strcmp(o->text, WANT) != 0) fprintf(stderr, "R3-Z1 findings differ:\n%s", o->text);
@@ -1111,7 +1112,7 @@ static void test_r3z1_lint_walks(void) {
     {
         static const char WANT[] =
             "W NSEC3PARAM for 'a.test.' uses salt aabbccdd; operators SHOULD NOT use a salt (RFC 9276 section 3.1)\n"
-            "E NSEC3PARAM for 'a.test.' has Flags 1; the Flags field must be 0 (the opt-out flag is only meaningful in NSEC3 records) and an NSEC3PARAM with other Flags MUST be ignored (RFC 5155 section 4.1.2), so the server ignores it\n"
+            "W NSEC3PARAM for 'a.test.' has Flags 1; the Flags field must be 0 (the opt-out flag is only meaningful in NSEC3 records) and an NSEC3PARAM with other Flags MUST be ignored (RFC 5155 section 4.1.2), so the server ignores it\n"
             "W NSEC3PARAM for 'a.test.' uses salt 11111111; operators SHOULD NOT use a salt (RFC 9276 section 3.1)\n"
             "W NSEC3 chain (iterations 0, salt 11111111; 1 RRs) in zone 'a.test.' uses a salt; operators SHOULD NOT use a salt (RFC 9276 section 3.1)\n"
             "W NSEC3 chain (hash algorithm 1, iterations 0, salt 11111111; 1 RRs) in zone 'a.test.' matches no NSEC3PARAM with Flags 0 at the apex; the server does not use it (RFC 5155 section 4)\n"

@@ -149,7 +149,9 @@ zone_case unserial    1 "SRV port '70000' out of range (0-65535)" '_s._tcp SRV 1
 zone_case caa_bits    0 "sets undefined flag bits (0x01)" 'c CAA 1 issue "x"'
 zone_case caa_unknown 0 "has unrecognized tag 'foo'" 'c CAA 0 foo "x"'
 zone_case n3p_iter    0 "iterations 10; the iteration count MUST be 0 (RFC 9276 section 3.1)" '@ NSEC3PARAM 1 0 10 -'
-zone_case n3p_alg     0 "only 1 (SHA-1) is defined (RFC 5155 section 4.1.1)" '@ NSEC3PARAM 2 0 0 -'
+zone_case n3p_alg     1 "no NSEC3PARAM at 'z.example.' has a supported hash algorithm" '@ NSEC3PARAM 2 0 0 -'   # (BIND 9.20: not loaded)
+zone_case n3p_alg_and1 0 "only 1 (SHA-1) is defined (RFC 5155 section 4.1.1)" '@ NSEC3PARAM 2 0 0 -
+@ NSEC3PARAM 1 0 0 -'
 zone_case n3p_salt    0 "uses salt AABB; operators SHOULD NOT use a salt (RFC 9276 section 3.1)" '@ NSEC3PARAM 1 0 0 AABB'
 zone_case n3p_nochain 0 "has no NSEC3 RRs with the parameters of the NSEC3PARAM the server uses" '@ NSEC3PARAM 1 0 0 -'
 zone_case zonemd_apex 0 "is not at the zone apex" 'zm ZONEMD 1 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899'
@@ -187,10 +189,10 @@ zone_case a6_noname   1 "A6 needs the prefix length" 'a A6 64 ::1:2:3:4'
 zone_case a6_good     0 "0 error(s)" 'a A6 128 prefix.z.example.'
 
 # ---- DNSSEC parameter errors -------------------------------------------------------------------------
-zone_case n3p_optout  1 "MUST be ignored (RFC 5155 section 4.1.2), so the server ignores it" '@ NSEC3PARAM 1 1 0 -'
-zone_case n3p_flags   1 "has Flags 2; the Flags field must be 0" '@ NSEC3PARAM 1 2 0 -'
-zone_case n3p_unusable 1 "None of the 1 NSEC3PARAM RRs of zone 'z.example.' is usable" '@ NSEC3PARAM 1 1 0 -'
-zone_case n3p_high    1 "iterations value is excessively high" '@ NSEC3PARAM 1 0 150 -'   # (above 150 the zone is refused: run_karicheck_low_l4_test.sh)
+zone_case n3p_optout  0 "MUST be ignored (RFC 5155 section 4.1.2), so the server ignores it" '@ NSEC3PARAM 1 1 0 -'
+zone_case n3p_flags   0 "has Flags 2; the Flags field must be 0" '@ NSEC3PARAM 1 2 0 -'
+zone_case n3p_unusable 0 "None of the 1 NSEC3PARAM RRs of zone 'z.example.' is usable" '@ NSEC3PARAM 1 1 0 -'
+zone_case n3p_high    0 "iterations value is excessively high" '@ NSEC3PARAM 1 0 150 -'   # (a warning, as BIND 9.20; above 150: run_karicheck_low_l4_test.sh)
 
 # ---- NSEC3 chains (K-05): checked once per chain, against the NSEC3PARAM the server uses ------------------
 N3A='0p9mhaveqvm6t7vbl5lop2u3t2rp3tom'
@@ -215,12 +217,14 @@ for pat in "the iteration count MUST be 0" "uses a salt; operators SHOULD NOT us
     if [ "$n" -eq 1 ]; then PASS=$((PASS + 1)); else echo "  FAIL [zone:n3_once]: '$pat' printed $n times for the chain"; FAIL=$((FAIL + 1)); fi
 done
 
-# ---- glue (K-02): NS targets need an address, MX/SRV targets only get a warning ---------------------------
-zone_case ns_noaddr   1 "In-bailiwick NS target 'ns2.z.example.' lacks A/AAAA glue record" '@ NS ns2.z.example.'
+# ---- glue (K-02): apex NS targets need an address (an error, as BIND 9.20), a delegation's glue and MX/SRV targets only get a warning ----
+zone_case ns_noaddr   1 "NS target 'ns2.z.example.' of the apex of zone 'z.example.' has no A/AAAA record" '@ NS ns2.z.example.'
 zone_case mx_noaddr   0 "In-bailiwick MX target 'mail.z.example.' has no A/AAAA record in zone 'z.example.'" '@ MX 10 mail.z.example.'
 zone_case srv_noaddr  0 "In-bailiwick SRV target 'sip.z.example.' has no A/AAAA record" '_sip._tcp SRV 10 60 5060 sip.z.example.'
-# the same name as MX target first and NS target later: the NS error is still reported
-zone_case mx_then_ns  1 "In-bailiwick NS target 'x.z.example.' lacks A/AAAA glue record" '@ MX 10 x.z.example.
+# the same name as MX target first and NS target later: the NS finding is still reported (a delegation: a warning)
+zone_case mx_then_ns  0 "In-bailiwick NS target 'x.z.example.' of delegation 'sub.z.example.' lacks A/AAAA glue record" '@ MX 10 x.z.example.
+sub NS x.z.example.'
+zone_case ns_then_deleg 1 "In-bailiwick NS target 'x.z.example.' of delegation 'sub.z.example.' lacks A/AAAA glue record" '@ NS x.z.example.
 sub NS x.z.example.'
 zone_case ns_once     1 "0 warning(s)" '@ NS ns2.z.example.'
 

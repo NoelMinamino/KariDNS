@@ -27,11 +27,11 @@
 #       Logs "REQ qtype=<n>" per request.
 #   xfr-rdata  --port P [--log FILE]
 #       Primary on 127.0.0.1:P, UDP and TCP, for any zone <case>.<rest>: an SOA query is answered with the SOA (UDP or TCP, the refresh of a
-#       secondary), an AXFR / IXFR with SOA, NS, ns1 A, the RR of the RDATA case <case> (rdata-cases; at t.<zone>, or at the case's owner),
+#       secondary), an AXFR / IXFR with SOA, NS, ns1 A, the RR of the RDATA case <case> (rdata-cases; at t.<zone>, or at the case's owner; "@": the apex),
 #       SOA.  Logs "SENT zone=<zone> case=<case>" per transfer.
 #   rdata-cases
-#       Prints the RDATA cases of BIND 9.20's decoders (fromwire_*() of lib/dns/rdata, dig 9.20.30 / named-checkzone 9.20.31 measured), one per
-#       line: "<case> <type> <ok|err> <hex> <owner label>"; tests/run_rdata_bind_parity_test.sh runs them through every path
+#       Prints the RDATA cases of BIND 9.20's decoders (fromwire_*() of lib/dns/rdata, dig 9.20.30 / named-checkzone 9.20.31 measured) and of its NSEC3 zone
+#       rules (zone.c check_nsec3param()), one per line: "<case> <type> <ok|err> <hex> <owner label>"; tests/run_rdata_bind_parity_test.sh runs them through every path
 #   update  --port P --zone Z --name CASE
 #       Sends one UPDATE (RFC 2136) over UDP to 127.0.0.1:P that adds the RR of the RDATA case to zone Z (no prerequisite), and prints
 #       "UPDATE rcode=<n>" (or "UPDATE none")
@@ -80,8 +80,16 @@ my @RDATA_CASES = (
     ['nsec3-owner', 50, 'ok', '01000000' . '00' . '14' . ('00' x 20) . '000140', '2t7b4g4vsa5smi47k61mv5bv1a22bojr'],
     ['nsec3-badowner', 50, 'err', '01000000' . '00' . '14' . ('00' x 20) . '000140', 'zzzz'],
     ['dnskey-253-ptr', 48, 'err', '010003fd' . 'c00c'],
+    # the NSEC3 zone rules of BIND 9.20 (zone.c check_nsec3param(), measured): an apex NSEC3PARAM of no supported hash algorithm (none of
+    # algorithm 1 in the zone) is refused, "bad zone" for a transfer; Flags, iterations and the algorithm of an NSEC3 are taken
+    ['n3p-alg2', 51, 'err', '0200000000', '@'], ['n3p-alg0', 51, 'err', '0000000000', '@'], ['n3p-alg245', 51, 'err', 'f500000000', '@'],
+    ['n3p-flags1', 51, 'ok', '0101000000', '@'], ['n3p-it151', 51, 'ok', '0100009700', '@'], ['n3p-ok', 51, 'ok', '0100000000', '@'],
+    ['n3-alg2', 50, 'ok', '02000000' . '00' . '14' . ('00' x 20) . '000140', '2t7b4g4vsa5smi47k61mv5bv1a22bojr'],
+    ['n3-it151', 50, 'ok', '01000097' . '00' . '14' . ('00' x 20) . '000140', '2t7b4g4vsa5smi47k61mv5bv1a22bojr'],
 );
 my %RDATA_CASE = map { $_->[0] => $_ } @RDATA_CASES;
+# the owner of the RR of a case in zone Z: <label>.Z, or Z itself for the owner label "@" (an apex RR such as NSEC3PARAM)
+sub case_owner { my ($c, $z) = @_; my $l = $c->[4] // 't'; return $l eq '@' ? $z : "$l.$z"; }
 
 sub enc_name {
     my ($n) = @_;
@@ -317,7 +325,7 @@ if ($cmd eq 'notify-sink') {
         my $an = 4;
         if ($rc) {
             my $rd = pack('H*', $rc->[3]);
-            $body .= enc_name(($rc->[4] // 't') . ".$z") . pack('nnNn', $rc->[1], 1, 300, length $rd) . $rd;
+            $body .= enc_name(case_owner($rc, $z)) . pack('nnNn', $rc->[1], 1, 300, length $rd) . $rd;
             $an++;
         }
         logline("SENT zone=$z case=" . ($case // '-'));
@@ -350,7 +358,7 @@ if ($cmd eq 'notify-sink') {
     my $id = int(rand(65535));
     # RFC 2136 2.2: the zone section (ZOCOUNT 1, type SOA), no prerequisite, one RR to add (CLASS IN, RFC 2136 2.5.1)
     my $m = pack('n6', $id, 0x2800, 1, 0, 1, 0) . enc_name($o{zone}) . pack('nn', 6, 1)
-          . enc_name(($c->[4] // 't') . ".$o{zone}") . pack('nnNn', $c->[1], 1, 300, length $rd) . $rd;
+          . enc_name(case_owner($c, $o{zone})) . pack('nnNn', $c->[1], 1, 300, length $rd) . $rd;
     my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $o{port}, Proto => 'udp') or die "udp: $!";
     my $got = 'none';
     for (1 .. $o{timeout}) {

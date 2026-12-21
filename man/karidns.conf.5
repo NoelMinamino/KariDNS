@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-20" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-21" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -4619,26 +4619,28 @@ figures, the thread sweep and the recommended \fBingest\-threads\fR /
 \fBZONE_IMAGE\fR messages; the Backend checks it
 (\fBzone_image_validate_ex()\fR: the apex and the owners (printable text), the
 class, the SOA rules, the extension rules, the rules every source of a zone has
-(NSEC3 iterations above 150 are refused, RFC 9276 section 3.2; ALIAS and LUA
-RDATA; an ALIAS beside A / AAAA or DNSSEC records; one CNAME, DNAME or RESINFO
-RR to a name; the RDATA size of the fixed-size types: A 4 octets, AAAA 16, NID
-10, L32 6, L64 10, EUI48 6, EUI64 8, RFC 1035 section 3.4.1, RFC 3596 section
-2.2, RFC 6742 sections 2.1-2.3, RFC 7043 sections 3.1 and 4.1), the sizes, the
-counts, the hash table's load, \fBmax\-zone\-records\fR as the number of RRs
-with the SOA once, \fBmax\-zone\-bytes\fR as the size of the image, and the
-limits of the zone of \fBkaridns.conf\fR) and uses it as it is. A zone that
-fails is rejected as a zone (the last good version keeps serving, \fBkarictl
-dbstatus <zone>\fR names the reason); an image that does not agree with the
-\fBZONE_BEGIN\fR before it, or comes in more or fewer octets than announced, is
-a protocol error and the loader is restarted. A loader that does not send
-images, or builds another image version, is refused at HELLO (the log says so);
-the loader and the server of one release agree. With the zone store the zones of
-a first fill and of the background fetch go to the store as they are and are
-attached when the first query comes (\fBstore.fill.*\fR of \fBkarictl
-store\fR). The digest of a zone is SHA-256 of the image plus the markers of the
-settings, the profile and a presigned zone: a zone the store holds with the
-digest of the previous release is sent once more at the first start after the
-upgrade (its content is the same).
+(NSEC3 parameters of the zone, those its denial proofs hash with, above 150
+iterations are refused, RFC 9276 section 3.2; apex NSEC3PARAM RRs none of which
+has hash algorithm 1; ALIAS and LUA RDATA; an ALIAS beside A / AAAA or DNSSEC
+records; one CNAME, DNAME or RESINFO RR to a name; the RDATA size of the
+fixed-size types: A 4 octets, AAAA 16, NID 10, L32 6, L64 10, EUI48 6, EUI64 8,
+RFC 1035 section 3.4.1, RFC 3596 section 2.2, RFC 6742 sections 2.1-2.3, RFC
+7043 sections 3.1 and 4.1), the sizes, the counts, the hash table's load,
+\fBmax\-zone\-records\fR as the number of RRs with the SOA once,
+\fBmax\-zone\-bytes\fR as the size of the image, and the limits of the zone of
+\fBkaridns.conf\fR) and uses it as it is. A zone that fails is rejected as a
+zone (the last good version keeps serving, \fBkarictl dbstatus <zone>\fR names
+the reason); an image that does not agree with the \fBZONE_BEGIN\fR before it,
+or comes in more or fewer octets than announced, is a protocol error and the
+loader is restarted. A loader that does not send images, or builds another image
+version, is refused at HELLO (the log says so); the loader and the server of one
+release agree. With the zone store the zones of a first fill and of the
+background fetch go to the store as they are and are attached when the first
+query comes (\fBstore.fill.*\fR of \fBkarictl store\fR). The digest of a zone is
+SHA-256 of the image plus the markers of the settings, the profile and a
+presigned zone: a zone the store holds with the digest of the previous release
+is sent once more at the first start after the upgrade (its content is the
+same).
 .PP
 \fBAuto reload (\fBauto\-reload yes;\fB).\fR Every \fBpoll\-interval\fR seconds
 the loader asks each view's database, on a connection it keeps open for that,

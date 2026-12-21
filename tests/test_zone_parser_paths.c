@@ -2775,7 +2775,7 @@ static int validate_text(const char *body, char *detail, size_t cap) {
 
 /* review low L4 dns_zone_lint.c [B5] and decisions D10-D12: the checks every publish path makes (freeze, database reader, karicheck) */
 static void test_low_l4_zone_validation(void) {
-    printf("[TEST] Zone validation: CNAME / DNAME singletons and the NSEC3 iteration cap...\n");
+    printf("[TEST] Zone validation: CNAME / DNAME singletons and the NSEC3PARAM hash algorithm...\n");
     char d[400];
     /* two different CNAMEs (or DNAMEs) at one name: BIND "multiple RRs of singleton type" */
     assert(validate_text("a CNAME b.example.\na CNAME c.example.\n", d, sizeof(d)) < 0 && strstr(d, "more than one CNAME"));
@@ -2787,15 +2787,21 @@ static void test_low_l4_zone_validation(void) {
     assert(validate_text("$LOCATION-TAG lo 127.0.0.0/8\n$LOCATION lo\nb CNAME x.example.\n$LOCATION\nb CNAME y.example.\n", d, sizeof(d)) == 0);
     /* an UPDATE replaces a CNAME (RFC 2136 3.4.2.2): no second one is ever left in the zone, so the check cannot refuse it */
 
-    /* NSEC3 iterations above 150 (RFC 9276 3.2): NSEC3PARAM and NSEC3, 150 itself passes */
+    /* NSEC3 iterations are not refused, as BIND 9.20 loads such a zone (select_nsec3_params() does not use an NSEC3PARAM above 150, RFC 9276 3.2) */
     assert(validate_text("@ NSEC3PARAM 1 0 150 -\n", d, sizeof(d)) == 0);
-    assert(validate_text("@ NSEC3PARAM 1 0 151 -\n", d, sizeof(d)) < 0 && strstr(d, "151 NSEC3 iterations") && strstr(d, "more than 150"));
-    assert(validate_text("@ NSEC3PARAM 1 0 65535 AABB\n", d, sizeof(d)) < 0);
-    assert(validate_text("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom NSEC3 1 0 150 - 2vptu5timamqttgl4luu9kg21e0aor3s A\n", d, sizeof(d)) == 0);
-    assert(validate_text("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom NSEC3 1 0 500 - 2vptu5timamqttgl4luu9kg21e0aor3s A\n", d, sizeof(d)) < 0 && strstr(d, "NSEC3 at"));
-    assert(validate_text("@ NSEC3PARAM \\# 5 0100009600\n", d, sizeof(d)) == 0);                     /* generic form of 150 */
-    assert(validate_text("@ NSEC3PARAM \\# 5 0100009700\n", d, sizeof(d)) < 0);                      /* generic form of 151 */
-    printf("  -> singleton and NSEC3 iteration validation passed.\n");
+    assert(validate_text("@ NSEC3PARAM 1 0 151 -\n", d, sizeof(d)) == 0);
+    assert(validate_text("@ NSEC3PARAM 1 0 65535 AABB\n", d, sizeof(d)) == 0);
+    assert(validate_text("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom NSEC3 1 0 500 - 2vptu5timamqttgl4luu9kg21e0aor3s A\n", d, sizeof(d)) == 0);
+    assert(validate_text("@ NSEC3PARAM \\# 5 0100009700\n", d, sizeof(d)) == 0);                     /* generic form of 151 */
+    /* the apex NSEC3PARAM RRs need one of hash algorithm 1 (BIND 9.20 zone.c check_nsec3param(): "no supported nsec3 hash algorithm") */
+    assert(validate_text("@ NSEC3PARAM 2 0 0 -\n", d, sizeof(d)) < 0 && strstr(d, "no NSEC3PARAM at") && strstr(d, "hash algorithm 2") && !strstr(d, "and others"));
+    assert(validate_text("@ NSEC3PARAM 0 0 0 -\n@ NSEC3PARAM 255 1 0 -\n", d, sizeof(d)) < 0 && strstr(d, "2 with hash algorithm 0 and others"));
+    assert(validate_text("@ NSEC3PARAM \\# 5 0200000000\n", d, sizeof(d)) < 0 && strstr(d, "supported hash algorithm"));   /* the generic form */
+    assert(validate_text("@ NSEC3PARAM 2 0 0 -\n@ NSEC3PARAM 1 0 0 -\n", d, sizeof(d)) == 0);         /* one of algorithm 1: the zone loads, the other is ignored */
+    assert(validate_text("@ NSEC3PARAM 1 1 0 -\n", d, sizeof(d)) == 0);                               /* Flags are not looked at here (BIND loads it) */
+    assert(validate_text("sub NSEC3PARAM 2 0 0 -\n", d, sizeof(d)) == 0);                             /* not at the apex: not looked at */
+    assert(validate_text("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom NSEC3 2 0 0 - 2vptu5timamqttgl4luu9kg21e0aor3s A\n", d, sizeof(d)) == 0);   /* NSEC3: BIND loads any */
+    printf("  -> singleton and NSEC3PARAM validation passed.\n");
 }
 
 /* review low L4 dns_wire.c [8] [9] [10] [11]: the encoders */

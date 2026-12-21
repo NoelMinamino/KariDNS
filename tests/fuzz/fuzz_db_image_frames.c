@@ -82,17 +82,10 @@ static void check_image(const zone_t *z, const kdb_limits_t *lim, run_t *r) {
     if (img->total_size != z->size || img->n_rrs != z->rr_count || z->size > lim->max_zone_bytes || z->rr_count > lim->max_zone_records || z->rr_count == 0) abort();
     /* and the image is one that every reader takes without a check */
     if (zone_image_validate(z->img, z->have, why, sizeof(why)) != 0) abort();
-    /* RFC 9276 section 3.2: no NSEC3 iteration count above the cap in an image that was accepted (the header, the chains, every NSEC3 / NSEC3PARAM RR), and the hash table is not fuller than three quarters */
+    /* RFC 9276 section 3.2: no NSEC3 iteration count above the cap in the parameters a query hashes with in an image that was accepted (the header, and the chain it names;
+     * other NSEC3 / NSEC3PARAM RRs and chains may have more: no query hashes with them), and the hash table is not fuller than three quarters */
     if (img->n3_iterations > ZONE_MAX_NSEC3_ITERATIONS || (uint64_t)img->hash_size * 3 < (uint64_t)img->n_names * 4) abort();
-    for (uint32_t c = 0; c < img->n_n3chains; c++)
-        if (zone_image_n3chains(img)[c].iterations > ZONE_MAX_NSEC3_ITERATIONS) abort();
-    for (uint32_t k = 0; k < img->n_rrs; k++) {
-        const uint16_t t = zone_image_rr_type(img, k);
-        if ((t == 50 || t == 51) && zone_image_rr_rdlen(img, k) >= 4) {
-            const uint8_t *rd = zone_image_rr_rdata(img, k);
-            if ((unsigned)((rd[2] << 8) | rd[3]) > ZONE_MAX_NSEC3_ITERATIONS) abort();
-        }
-    }
+    if (img->n3_chain != ZONE_IMAGE_NONE && (img->n3_chain >= img->n_n3chains || zone_image_n3chains(img)[img->n3_chain].iterations > ZONE_MAX_NSEC3_ITERATIONS)) abort();
     unsigned bad = 0;
     mix(&r->sum, zimg_walk(img, &bad));
     if (bad) abort();

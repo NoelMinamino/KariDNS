@@ -37,6 +37,8 @@ Differences from 0.7.1.
 - An NSEC3 whose owner is not a base32hex hash is refused, as BIND does (`zone.nsec3.owner`; a transfer is rejected, an UPDATE gets SERVFAIL as from named; 0.7.x: loaded).
 - Zone files: base64 after the `=` padding, an EUI48 / EUI64 written with `:`, an odd number of hex digits in an NSEC3 salt or a HIP HIT, an unquoted URI target, an unknown NXT type or one above 127, and the SvcParamKey names `ohttp` / `tls-supported-groups` (written `key8` / `key9`; PowerDNS data keeps the names) are errors, a DSYNC RRtype may be a number or `TYPEnnn`, as in BIND (0.7.x: the other way round).
 - `karicheck` warns instead of failing for what BIND loads: a GPOS value that is not a number, NAPTR flags that are not alphanumeric, a NAPTR with a regexp and a replacement, an unknown CAA tag with the critical flag, a CAA tag over 15 characters (`zone.caa.tag-length`), a GOST DS digest that is not 32 octets.
+- NSEC3 / NSEC3PARAM RRs of more than 150 iterations load, as in BIND 9.20 (0.7.x: the zone was refused); the server does not use such an NSEC3PARAM for its denial proofs (RFC 9276 §3.2). A zone whose apex NSEC3PARAM RRs have no hash algorithm 1 is not loaded from any source, as BIND 9.20 refuses it (`no supported nsec3 hash algorithm`).
+- `karicheck` warns instead of failing, as named-checkzone 9.20: NSEC3PARAM Flags other than 0, NSEC3 / NSEC3PARAM iterations above 100, a ZONEMD that does not verify (`zone.zonemd.mismatch`, `.duplicate`, `.serial-mismatch`) and a delegation without glue (`zone.glue.missing`); an apex NS target in the zone without an address stays an error, also with `check-integrity no` (`zone.ns.no-address`).
 
 ## 0.7.1
 

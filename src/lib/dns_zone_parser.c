@@ -3446,8 +3446,11 @@ static bool nsec3_chain_complete(const nsec3_chain_t *ch) {
 /* R-31: choose the NSEC3 parameters of the zone once, when the index is built (not per query). The apex is the owner
  * of the SOA. Usable NSEC3PARAM RRs at the apex: Flags 0 (RFC 5155 §4.1.2 "NSEC3PARAM RRs with a Flags field value
  * other than zero MUST be ignored"), hash algorithm 1 (SHA-1, the only one defined, §11; §7.4 for unknown ones), and
- * a salt of 0-255 octets in hex (§3.1.5, §3.2). With several of them the server "must choose one" (§7.3): the first
- * in record order whose chain is complete, else the first whose chain is indexed, else the first usable one. */
+ * a salt of 0-255 octets in hex (§3.1.5, §3.2), and at most ZONE_MAX_NSEC3_ITERATIONS iterations (RFC 9276 §3.2: the
+ * zone loads, as in BIND 9.20, but a query never hashes a name more often than that; without another usable NSEC3PARAM
+ * the zone gets the proofs of a zone whose NSEC3PARAM RRs are all ignored). With several of them the server "must
+ * choose one" (§7.3): the first in record order whose chain is complete, else the first whose chain is indexed, else the
+ * first usable one. */
 static void select_nsec3_params(zone_arena_t *arena) {
   const char *apex = NULL;
   for (size_t i = 0; i < arena->count && !apex; i++)
@@ -3481,6 +3484,12 @@ static void select_nsec3_params(zone_arena_t *arena) {
       salt_len = hex_to_bytes(salt_text, p.salt, sizeof(p.salt));
       if (salt_len == (size_t)-1) continue;
     }
+    if (it > ZONE_MAX_NSEC3_ITERATIONS) {
+      /* log only: the lint reports zone.nsec3param.iterations-high */
+      syslog(LOG_WARNING, "[Zone] %s: NSEC3PARAM 1 0 %u is not used for denial of existence: more than %u iterations "
+             "(RFC 9276 s3.2)", apex, (unsigned)it, ZONE_MAX_NSEC3_ITERATIONS);
+      continue;
+    }
     usable++;
     p.param = rec;
     p.chain = zone_find_nsec3_chain_params(arena, alg, it, salt_text);
@@ -3498,7 +3507,8 @@ static void select_nsec3_params(zone_arena_t *arena) {
   if (!a->param) {
     /* log only: the lint reports zone.nsec3param.unusable */
     syslog(LOG_NOTICE, "[Zone] %s: none of the %zu NSEC3PARAM RRs is usable (Flags 0, algorithm 1, salt of at most "
-           "255 octets; RFC 5155 s4.1.2); NSEC3 is not used for denial of existence", apex, seen);
+           "255 octets, at most %u iterations; RFC 5155 s4.1.2, RFC 9276 s3.2); NSEC3 is not used for denial of existence",
+           apex, seen, ZONE_MAX_NSEC3_ITERATIONS);
   } else if (usable > 1 || best_rank < 3) {
     char sbuf[512];
     nsec3_hex_fmt(a->salt, a->salt_len, sbuf);
@@ -3930,33 +3940,45 @@ fail:
   return -1;
 }
 
+/* true (detail filled) when the apex has NSEC3PARAM RRs and none of them has hash algorithm 1 (SHA-1, RFC 5155 s11): BIND 9.20 then does not
+ * load the zone (zone.c check_nsec3param(): "unsupported nsec3 hash algorithm: N", "no supported nsec3 hash algorithm"), from a zone file or
+ * a transfer.  With one of algorithm 1 beside them it loads the zone and warns; select_nsec3_params() ignores the others (RFC 5155 s7.4).
+ * An apex NSEC3PARAM whose algorithm cannot be read lets the zone pass this check (the RDATA checks report such an RR). */
+static bool zone_apex_nsec3param_unsupported(const zone_arena_t *arena, char *detail, size_t detail_cap) {
+  const char *apex = NULL;
+  for (size_t i = 0; i < arena->count && !apex; i++)
+    if (arena->records[i].name && arena->records[i].type_code == 6) apex = arena->records[i].name;
+  if (!apex) return false;
+  size_t n = 0;
+  int first_alg = -1;
+  for (size_t i = 0; i < arena->count; i++) {
+    const dns_record_t *r = &arena->records[i];
+    if (r->type_code != 51 || !r->name || !domain_names_match_ci(r->name, apex)) continue;
+    uint8_t alg;
+    if (r->generic_data ? r->generic_len < 1 : (r->rdata_count < 1 || !parse_u8(r->rdata[0], &alg))) return false;
+    if (r->generic_data) alg = r->generic_data[0];
+    if (alg == 1) return false;
+    if (n++ == 0) first_alg = alg;
+  }
+  if (n == 0) return false;
+  snprintf(detail, detail_cap, "no NSEC3PARAM at '%.200s' has a supported hash algorithm (%zu with hash algorithm %d%s; only 1, SHA-1, is defined: "
+           "RFC 5155 section 11; BIND 9.20 does not load such a zone either)", apex, n, first_alg, n > 1 ? " and others" : "");
+  return true;
+}
+
 int validate_zone_pdns_types(const zone_arena_t *arena, parse_error_t *err, char *detail, size_t detail_cap) {
   if (!arena || !arena->records || arena->count == 0) return 0;
   size_t n_alias = 0;
   bool dnssec = false;
   const char *dnssec_owner = NULL;
   if (validate_zone_singletons(arena, detail, detail_cap) != 0) goto fail;   /* every publish path calls this function (freeze, database reader, karicheck) */
-  /* NSEC3 iterations above ZONE_MAX_NSEC3_ITERATIONS (RFC 9276 s3.2): refused for every source of a zone, so a query never hashes more than
-   * that many times (D10-D12).  BIND 9.20 (named-checkzone) only warns "excessive NSEC3PARAM iterations N > 50" and loads the zone. */
-  for (size_t i = 0; i < arena->count; i++) {
-    const dns_record_t *r = &arena->records[i];
-    if (r->type_code != 50 && r->type_code != 51) continue;
-    uint8_t n3alg;
-    uint16_t n3it;
-    const char *n3salt;
-    bool have = false;
-    if (r->generic_data && r->generic_len >= 4) {
-      n3it = (uint16_t)((r->generic_data[2] << 8) | r->generic_data[3]);
-      have = true;
-    } else {
-      have = nsec3_rdata_params(r, &n3alg, &n3it, &n3salt);
-    }
-    if (have && n3it > ZONE_MAX_NSEC3_ITERATIONS) {
-      snprintf(detail, detail_cap, "%s at '%.200s' has %u NSEC3 iterations; more than %u is refused (RFC 9276 section 3.2)",
-               r->type_code == 50 ? "NSEC3" : "NSEC3PARAM", r->name ? r->name : "", (unsigned)n3it, ZONE_MAX_NSEC3_ITERATIONS);
-      goto fail;
-    }
-  }
+  /* NSEC3 iterations are not refused: BIND 9.20 loads a zone with any count (named-checkzone and named only warn "excessive NSEC3PARAM
+   * iterations N > 50"), and so does every source of a zone here.  A query never hashes more than ZONE_MAX_NSEC3_ITERATIONS times (RFC 9276
+   * s3.2): select_nsec3_params() does not use an NSEC3PARAM above it, and the zone image holds no NSEC3 parameters above it (dns_zone_image.c).
+   * The apex NSEC3PARAM RRs need one of hash algorithm 1 (SHA-1, RFC 5155 s11), as BIND 9.20 does (zone.c check_nsec3param(): "no supported
+   * nsec3 hash algorithm": neither the zone file nor the transfer is loaded; measured with named-checkzone and named 9.20.31).  An NSEC3PARAM elsewhere is
+   * not looked at (the owner of an NSEC3PARAM is the apex, RFC 5155 s4), nor is the hash algorithm of an NSEC3 RR (BIND loads any). */
+  if (zone_apex_nsec3param_unsupported(arena, detail, detail_cap)) goto fail;
   for (size_t i = 0; i < arena->count; i++) {
     const dns_record_t *r = &arena->records[i];
     if (r->class_val != 1 && r->class_val != 0) continue;

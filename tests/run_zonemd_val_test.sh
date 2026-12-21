@@ -105,25 +105,26 @@ A5W=$("$KARICHECK" zone root-servers.net. tests/zones/zonemd_a5.zone 2>&1 | grep
 echo "$A5W" | grep -q "the expire time 1209600 is not greater than the minimum 3600000" || fail "A.5: no warning for expire <= minimum: $A5W"
 echo "$A5W" | grep -q "the TTL of negative answers is 3600000 (min(SOA TTL 3600000, minimum 3600000)" || fail "A.5: no warning for the negative TTL: $A5W"
 
-# check_fail <label> <file> <message> <expected [RESULT] counts>
+# check_fail <label> <file> <message> <expected [RESULT] counts>: a failed ZONEMD verification is a warning (exit 0), as named-checkzone 9.20
+# does not verify ZONEMD and loads the zone (measured), and so does the server
 check_fail() {
     label=$1; file=$2; msg=$3; counts=$4
     echo "[+] $label..."
     rc=0
     out=$("$KARICHECK" zone example. "$file" 2>&1) || rc=$?
     echo "$out"
-    [ "$rc" -eq 1 ] || fail "$label: exit status $rc, expected 1"
-    echo "$out" | grep "^\[ERROR\]" | grep -qF "$msg" || fail "$label: error '$msg' missing"
+    [ "$rc" -eq 0 ] || fail "$label: exit status $rc, expected 0"
+    echo "$out" | grep "^\[WARNING\]" | grep -qF "$msg" || fail "$label: warning '$msg' missing"
     echo "$out" | grep -q "^\[RESULT\] Zone 'example.': $counts$" || fail "$label: expected [RESULT] '$counts'"
-    echo "$out" | grep -q "^\[FAIL\] Zone 'example.'" || fail "$label: no [FAIL] line"
+    echo "$out" | grep -q "^\[OK\] Zone 'example.'" || fail "$label: no [OK] line"
 }
 
-# A changed RR: both supported digests no longer match; each mismatch is one counted error.
+# A changed RR: both supported digests no longer match; each mismatch is one counted warning.
 sed 's/This example has multiple digests/This example has been modified/' tests/zones/zonemd_a3.zone > "$TMP_DIR/a3_mod.zone"
 check_fail "A.3 with a modified TXT RR" "$TMP_DIR/a3_mod.zone" "ZONEMD (Scheme 1, Hash 1) for 'example.' is INVALID." \
-    "2 error(s), 0 warning(s)"
+    "0 error(s), 2 warning(s)"
 out=$("$KARICHECK" zone example. "$TMP_DIR/a3_mod.zone" 2>&1 || true)
-echo "$out" | grep -q "^\[ERROR\] ZONEMD (Scheme 1, Hash 2) for 'example.' is INVALID\.$" || fail "A.3 modified: SHA-512 not INVALID"
+echo "$out" | grep -q "^\[WARNING\] ZONEMD (Scheme 1, Hash 2) for 'example.' is INVALID\.$" || fail "A.3 modified: SHA-512 not INVALID"
 
 # Only the case of an owner name changed: the digest is the same (canonical form, RFC 4034 section 6.2).
 sed 's/^ns1\.example\./NS1.Example./' tests/zones/zonemd_a3.zone > "$TMP_DIR/a3_case.zone"
@@ -134,7 +135,7 @@ check_vector "A.3 with NS1.Example. in mixed case" example. "$TMP_DIR/a3_case.zo
     "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"; } \
     > "$TMP_DIR/a1_dup.zone"
 check_fail "A.1 with a second SHA-384 ZONEMD" "$TMP_DIR/a1_dup.zone" \
-    "Zone 'example.' has more than one ZONEMD with Scheme 1 and Hash 1" "1 error(s), 0 warning(s)"
+    "Zone 'example.' has more than one ZONEMD with Scheme 1 and Hash 1" "0 error(s), 1 warning(s)"
 out=$("$KARICHECK" zone example. "$TMP_DIR/a1_dup.zone" 2>&1 || true)
 if echo "$out" | grep -q "is VALID"; then fail "A.1 duplicate: a ZONEMD was reported VALID"; fi
 
@@ -154,11 +155,11 @@ echo "$out" | grep -qF "ZONEMD digest does not have the size of its hash algorit
 rc=0
 out=$("$KARICHECK" zone example. "$TMP_DIR/a1_err.zone" 2>&1) || rc=$?
 echo "$out"
-[ "$rc" -eq 1 ] || fail "A.1 + NS without glue: exit status $rc"
-echo "$out" | grep -q "^\[ERROR\] In-bailiwick NS target 'ns3.example.' lacks A/AAAA glue" || fail "A.1 + NS: no glue error"
-echo "$out" | grep -q "^\[ERROR\] ZONEMD (Scheme 1, Hash 1) for 'example.' is INVALID\.$" ||
+[ "$rc" -eq 1 ] || fail "A.1 + NS without address: exit status $rc"
+echo "$out" | grep -q "^\[ERROR\] NS target 'ns3.example.' of the apex of zone 'example.' has no A/AAAA record" || fail "A.1 + NS: no address error"
+echo "$out" | grep -q "^\[WARNING\] ZONEMD (Scheme 1, Hash 1) for 'example.' is INVALID\.$" ||
     fail "A.1 + NS: the ZONEMD was not verified although the zone changed"
-echo "$out" | grep -q "^\[RESULT\] Zone 'example.': 2 error(s), 0 warning(s)$" || fail "A.1 + NS: wrong [RESULT]"
+echo "$out" | grep -q "^\[RESULT\] Zone 'example.': 1 error(s), 1 warning(s)$" || fail "A.1 + NS: wrong [RESULT]"
 
 echo "[+] All ZONEMD validation tests passed successfully."
 exit 0

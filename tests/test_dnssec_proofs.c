@@ -1579,20 +1579,35 @@ static void test_nsec3_params_selection(void) {
     p9_expect_s255_nxdomain("incomplete first chain");
     zone_arena_destroy(&g_gr.arena);
 
+    /* RFC 9276 §3.2: an NSEC3PARAM above 150 iterations listed first is not used (the zone loads, as in BIND 9.20; no query hashes 151 times) */
+    p9_s255_zone(zone, sizeof(zone), "@ NSEC3PARAM 1 0 151 AA11\n@ NSEC3PARAM 1 0 0 %s\n");
+    gr_setup("s255.test.", zone);
+    assert(a->param && a->salt_len == 255 && a->iterations == 0 && a->chain && a->chain->count == 3);
+    p9_expect_s255_nxdomain("151 iterations first");
+    zone_arena_destroy(&g_gr.arena);
+
     /* the incomplete chain is still used when it is the only one (with the parameters of its NSEC3PARAM) */
     p9_s255_zone(zone, sizeof(zone), "@ NSEC3PARAM 1 0 0 AA11\n");
     gr_setup("s255.test.", zone);
     assert(a->param && a->salt_len == 2 && a->salt[0] == 0xAA && a->salt[1] == 0x11 && a->chain->count == 1);
     zone_arena_destroy(&g_gr.arena);
 
-    /* no usable NSEC3PARAM (only Flags 1; a 256-octet salt; an odd-length salt; hash algorithm 2): no NSEC3 proof */
+    /* RFC 5155 §7.4: an NSEC3PARAM of hash algorithm 2 listed first is ignored (with one of algorithm 1 beside it the zone loads, as in BIND 9.20; alone it is
+     * refused, validate_zone_pdns_types(): test_zone_parser_paths, test_zone_image) */
+    p9_s255_zone(zone, sizeof(zone), "@ NSEC3PARAM 2 0 0 AA11\n@ NSEC3PARAM 1 0 0 %s\n");
+    gr_setup("s255.test.", zone);
+    assert(a->param && a->algorithm == 1 && a->salt_len == 255 && a->chain && a->chain->count == 3);
+    p9_expect_s255_nxdomain("algorithm 2 first");
+    zone_arena_destroy(&g_gr.arena);
+
+    /* no usable NSEC3PARAM (only Flags 1; a 256-octet salt; an odd-length salt; 151 and 65535 iterations, RFC 9276 §3.2): no NSEC3 proof */
     /* (a 256-octet and an odd-length salt are no text the parser takes, zone.rdata.unencodable: the records are changed after the parse) */
     char salt256[513];
     for (int i = 0; i < 256; i++) memcpy(salt256 + 2 * i, "CD", 2);
     salt256[512] = '\0';
     const char *const unusable[] = { "@ NSEC3PARAM 1 1 0 %s\n", "@ NSEC3PARAM 1 0 0 AA11\n", "@ NSEC3PARAM 1 0 0 AA11\n",
-                                     "@ NSEC3PARAM 2 0 0 %s\n" };
-    const char *const unusable_salt[] = { NULL, salt256, "ABC", NULL };
+                                     "@ NSEC3PARAM 1 0 151 %s\n", "@ NSEC3PARAM 1 0 65535 AA11\n" };
+    const char *const unusable_salt[] = { NULL, salt256, "ABC", NULL, NULL };
     for (size_t i = 0; i < sizeof(unusable) / sizeof(unusable[0]); i++) {
         p9_s255_zone(zone, sizeof(zone), unusable[i]);
         g_gr_salt_override = unusable_salt[i];

@@ -12,6 +12,11 @@
 #      named installed, a BIND secondary of the same mock gives the same verdicts
 #   5. database: karidns-zone import into SQLite3 takes the zone BIND loads and refuses the other, and karidns-dbloader --dump refuses the rows
 #      written without the checks (tests/db/zone2sql), with SQLite3 and, when PostgreSQL is reachable (tests/db/pg_lib.sh), with PostgreSQL
+# The zone rules BIND 9.20 applies beside the RDATA (named-checkzone / named 9.20.31 measured) are cases of part 1 and of the wire cases: NSEC3 /
+# NSEC3PARAM iterations of any count load (above 150 the server does not use the NSEC3PARAM), NSEC3PARAM Flags other than 0 and the hash
+# algorithm of an NSEC3 load, apex NSEC3PARAM RRs none of which has hash algorithm 1 are refused ("no supported nsec3 hash algorithm"; a
+# transfer: "bad zone"), a failed ZONEMD verification loads (named-checkzone does not verify ZONEMD), an apex NS target in the zone without
+# an address is refused ("has no address records") and a delegation without glue loads ("has no REQUIRED GLUE address records").
 # KARIDNS_REQUIRE_BIND_ORACLE=1: named-checkzone and named 9.20 must be installed (FAIL otherwise).  Parts 2-5 SKIP without their binaries.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -122,6 +127,29 @@ zcase hit-odd         1 t 'HIP 2 200100107B1A74DF365639CC39F1D57 AwEAAQ=='
 zcase caa-critical    0 t 'CAA 128 tbs "x"' 'with the critical flag set'
 zcase caa-tag16       0 t 'CAA 0 aaaaaaaaaaaaaaaa "x"' 'is longer than 15 characters'
 zcase ds-gost-31      0 d "DS 1 8 3 $H31" 'GOST R 34.11-94'
+# NSEC3 parameters: iterations (BIND: "excessive NSEC3PARAM iterations N > 50", loaded), Flags, hash algorithms
+zcase n3p-it151       0 @ 'NSEC3PARAM 1 0 151 -' 'the server does not use this NSEC3PARAM for denial of existence'
+zcase n3p-it65535     0 @ 'NSEC3PARAM 1 0 65535 -' 'iterations value is excessively high (65535)'
+zcase n3-it200        0 2t7b4g4vsa5smi47k61mv5bv1a22bojr 'NSEC3 1 0 200 - 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A' 'the server does not use this chain'
+zcase n3p-flags1      0 @ 'NSEC3PARAM 1 1 0 -' 'has Flags 1; the Flags field must be 0'
+zcase n3p-flags255    0 @ 'NSEC3PARAM 1 255 0 -' 'has Flags 255'
+zcase n3p-alg0        1 @ 'NSEC3PARAM 0 0 0 -' 'has a supported hash algorithm'
+zcase n3p-alg2        1 @ 'NSEC3PARAM 2 0 0 -' 'has a supported hash algorithm'
+zcase n3p-alg255      1 @ 'NSEC3PARAM 255 0 0 -' 'has a supported hash algorithm'
+zcase n3p-alg2-and-1  0 @ 'NSEC3PARAM 2 0 0 -
+@ NSEC3PARAM 1 0 0 -' 'uses hash algorithm 2'
+zcase n3p-alg2-sub    0 sub 'NSEC3PARAM 2 0 0 -' 'is not at the zone apex'
+zcase n3-alg2         0 2t7b4g4vsa5smi47k61mv5bv1a22bojr 'NSEC3 2 0 0 - 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A' 'only hash algorithm 1 (SHA-1) is defined'
+# ZONEMD verification: named-checkzone 9.20 does not verify ZONEMD (exit 0); karicheck warns
+H48=000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+zcase zmd-mismatch    0 @ "ZONEMD 1 1 1 $H48" 'is INVALID'
+zcase zmd-dup         0 @ "ZONEMD 1 1 1 $H48
+@ ZONEMD 1 1 1 1$(printf '%s' "$H48" | cut -c2-)" 'more than one ZONEMD with Scheme 1 and Hash 1'
+zcase zmd-serial      0 @ "ZONEMD 2 1 1 $H48" 'does not match SOA serial 1'
+# NS targets without an address: the apex NS RRset is an error ("has no address records"), a delegation a warning
+zcase ns-apex-noaddr  1 @ 'NS nx.z.example.' 'has no A/AAAA record'
+zcase ns-deleg-noglue 0 e 'NS ns.e.z.example.' 'lacks A/AAAA glue record'
+zcase ns-deleg-inzone 0 e 'NS nx.z.example.' 'lacks A/AAAA glue record'
 # the "\#" forms of the RDATA cases
 while read -r c ty v hx own; do
     [ "$hx" = - ] && hx=""
@@ -163,7 +191,7 @@ EOF
     while read -r c ty v hx own; do
         if [ "$v" = ok ]; then
             [ "$(soa "$PORT" "$c.zf.test")" = 1 ] && pass || fail "zone file $c.zf.test: not served (BIND loads it)" "$T/k.log"
-        elif grep -q "Parse error .*zone '$c\.zf\.test\.'\|zone '$c\.zf\.test\.' not loaded" "$T/k.log" && [ -z "$(soa "$PORT" "$c.zf.test")" ]; then pass
+        elif grep -q "Parse error .*zone '$c\.zf\.test\.'\|zone '$c\.zf\.test\.' not loaded\|zone image .* for '$c\.zf\.test\.'" "$T/k.log" && [ -z "$(soa "$PORT" "$c.zf.test")" ]; then pass
         else fail "zone file $c.zf.test: loaded, BIND refuses it"; grep "$c\.zf" "$T/k.log" | head -3; fi
     done < "$T/cases"
     echo "  parts 1-2: $PASS checks passed"
@@ -183,7 +211,8 @@ EOF
     # refuses by policy (lib/ns/update.c: REFUSED), which is not RDATA and not compared
     want_rcode() {
         case $1 in
-        nxt-ok|nsec3-owner) echo skip ;;
+        nxt-ok|nsec3-owner|n3-*) echo skip ;;
+        n3p-*) echo skip ;;                     # (named turns an NSEC3PARAM UPDATE into a signing request, TYPE65534: online signing, not zone data)
         ipsk-gw4|nxt-bit0|nxt-trail0|nsec3-badowner) echo 2 ;;
         dnskey-253-ptr) echo 5 ;;              # (check_private(): "disallowed", REFUSED)
         *) [ "$2" = ok ] && echo 0 || echo 1 ;;
@@ -238,17 +267,21 @@ else
     mkzone cert.test 'c TYPE37 \# 5 0001000108'
     mkzone owner.test 'zzzz NSEC3 1 0 0 - 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A'
     mkzone naptr.test 'n NAPTR 100 10 "u" "E2U+sip" "!^(.*$!x!" .'
+    mkzone n3alg.test '@ NSEC3PARAM 2 0 0 -'
+    mkzone n3it.test '@ NSEC3PARAM 1 0 151 -' 'x NSEC3PARAM 2 0 0 -'
     sqlite3 "$T/z.db" < tests/db/pdns_schema.sqlite3.sql > /dev/null && sqlite3 "$T/z.db" < db/karidns_ext.sqlite3.sql
     ./karidns-zone import --no-config --sqlite3 "$T/z.db" good.test "$T/good.test.zone" > "$T/kz" 2>&1 && pass ||
         fail "karidns-zone import good.test (BIND loads it)" "$T/kz"
-    for z in cert owner naptr; do
+    ./karidns-zone import --no-config --sqlite3 "$T/z.db" n3it.test "$T/n3it.test.zone" > "$T/kz" 2>&1 && pass ||
+        fail "karidns-zone import n3it.test (BIND loads it: NSEC3PARAM iterations 151)" "$T/kz"
+    for z in cert owner naptr n3alg; do
         if ./karidns-zone import --no-config --sqlite3 "$T/z.db" $z.test "$T/$z.test.zone" > "$T/kz" 2>&1; then fail "karidns-zone imported $z.test (BIND refuses it)"
         else pass; fi
     done
     # the rows written without the checks (as an editor of the database may): the zone without the record (tests/db/zone2sql refuses the record
     # itself), then the record in the PowerDNS content form; the loader's reader refuses the zones
     printf '%s\n' "cert|c.cert.test|CERT|1 1 8" "owner|zzzz.owner.test|NSEC3|1 0 0 - 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A" \
-        'naptr|n.naptr.test|NAPTR|100 10 "u" "E2U+sip" "!^(.*$!x!" .' > "$T/bad.rows"
+        'naptr|n.naptr.test|NAPTR|100 10 "u" "E2U+sip" "!^(.*$!x!" .' "n3alg|n3alg.test|NSEC3PARAM|2 0 0 -" > "$T/bad.rows"
     bad_sql() { # bad_sql DIALECT ZONE: the SQL of the zone without its bad record, and the bad record
         sed '$d' "$T/$2.test.zone" > "$T/$2.head.zone"
         ./tests/db/zone2sql --dialect "$1" "$T/$2.head.zone"
@@ -257,12 +290,15 @@ else
             printf "INSERT INTO records (domain_id, name, type, content, ttl, prio) SELECT id, '%s', '%s', '%s', 300, 0 FROM domains WHERE name = '%s.test';\n" "$_n" "$_t" "$_c" "$_z"
         done
     }
-    for z in cert owner naptr; do bad_sql sqlite3 $z | sqlite3 "$T/z.db"; done
+    for z in cert owner naptr n3alg; do bad_sql sqlite3 $z | sqlite3 "$T/z.db"; done
     dump_check() { # dump_check WHAT LOG
-        for z in cert owner naptr; do
-            grep -q "zone '$z\.test' (domains\.id" "$2" && pass || { fail "$1: $z.test not refused by the reader"; tail -20 "$2"; }
+        for z in cert owner naptr n3alg; do
+            _why=""; [ $z = n3alg ] && _why=".*supported hash algorithm"   # (the reason too: no other fault of its rows counts)
+            grep -q "zone '$z\.test' (domains\.id$_why" "$2" && pass || { fail "$1: $z.test not refused by the reader"; tail -20 "$2"; }
         done
-        grep -q "zone 'good\.test'" "$2" && { fail "$1: good.test refused"; grep "good\.test" "$2" | head -3; } || pass
+        for z in good n3it; do
+            grep -q "zone '$z\.test'" "$2" && { fail "$1: $z.test refused"; grep "$z\.test" "$2" | head -3; } || pass
+        done
     }
     "$LOADER" --dump "$T/sq.kdb" --driver sqlite3 --database-file "$T/z.db" 2> "$T/sq.err"
     dump_check "SQLite3" "$T/sq.err"
@@ -271,7 +307,8 @@ else
         if pg_setup rdatabind; then
             pf tests/db/pdns_schema.pgsql.sql > /dev/null && pf db/karidns_ext.pgsql.sql > /dev/null
             ./tests/db/zone2sql --dialect pgsql "$T/good.test.zone" > "$T/good.sql" && pf "$T/good.sql" > /dev/null
-            for z in cert owner naptr; do bad_sql pgsql $z > "$T/$z.sql" && pf "$T/$z.sql" > /dev/null; done
+            ./tests/db/zone2sql --dialect pgsql "$T/n3it.test.zone" > "$T/n3it.sql" && pf "$T/n3it.sql" > /dev/null
+            for z in cert owner naptr n3alg; do bad_sql pgsql $z > "$T/$z.sql" && pf "$T/$z.sql" > /dev/null; done
             pg_conninfo_file "$T/ci"
             mkdir -p "$T/pgout" && chmod 777 "$T/pgout"   # (as_pg runs the loader as the user of the cluster: it writes its image there)
             as_pg "$PGLOADER" --dump "$T/pgout/pg.kdb" --driver postgresql --conninfo-file "$T/ci" 2> "$T/pg.err"

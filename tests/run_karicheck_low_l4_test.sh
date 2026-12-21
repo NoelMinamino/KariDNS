@@ -161,10 +161,10 @@ zone_case sibling_glue6 0 "!occluded" "c1 NS ns.c2.z.example.
 c2 NS ns.other.example.net.
 ns.c2 AAAA 2001:db8::9"
 # ... but an address that no delegation uses as a target, and any other type below the cut, still is occluded
-zone_case sibling_other 1 "Record 'x.c2.z.example. A' is occluded by delegation at 'c2.z.example.'" "c1 NS ns.c2.z.example.
+zone_case sibling_other 0 "Record 'x.c2.z.example. A' is occluded by delegation at 'c2.z.example.'" "c1 NS ns.c2.z.example.
 c2 NS ns.other.example.net.
 x.c2 A 192.0.2.9"
-zone_case sibling_txt   1 "Record 'ns.c2.z.example. TXT' is occluded by delegation at 'c2.z.example.'" "c1 NS ns.c2.z.example.
+zone_case sibling_txt   0 "Record 'ns.c2.z.example. TXT' is occluded by delegation at 'c2.z.example.'" "c1 NS ns.c2.z.example.
 c2 NS ns.other.example.net.
 ns.c2 TXT \"x\""
 zone_case own_glue      0 "!occluded" "c2 NS ns.c2.z.example.
@@ -178,12 +178,18 @@ a CNAME b.z.example."
 zone_case dname_two     1 "more than one DNAME record (RFC 6672 section 2.4)" "d DNAME b.z.example.
 d DNAME c.z.example."
 
-# ---- NSEC3 iterations: above 150 the server does not load the zone (RFC 9276 3.2) ---------------------------------
-zone_case n3p_151       1 "has 151 NSEC3 iterations; more than 150 is refused" '@ NSEC3PARAM 1 0 151 -'
-zone_case n3p_5000      1 "has 5000 NSEC3 iterations; more than 150 is refused" '@ NSEC3PARAM 1 0 5000 -'
-zone_case n3_151        1 "NSEC3 at '0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.z.example.' has 151 NSEC3 iterations" '0p9mhaveqvm6t7vbl5lop2u3t2rp3tom NSEC3 1 0 151 - 2vptu5timamqttgl4luu9kg21e0aor3s A'
-zone_case n3p_150       1 "iterations value is excessively high" '@ NSEC3PARAM 1 0 150 -'
-zone_case n3p_150_load  1 "!more than 150 is refused" '@ NSEC3PARAM 1 0 150 -'
+# ---- NSEC3 iterations: the zone loads, as in BIND 9.20; above 150 the server does not use the NSEC3PARAM (RFC 9276 3.2) ----------
+zone_case n3p_151       0 "above 150 (RFC 9276 section 3.2) the server does not use this NSEC3PARAM for denial of existence" '@ NSEC3PARAM 1 0 151 -'
+zone_case n3p_151_none  0 "None of the 1 NSEC3PARAM RRs of zone 'z.example.' is usable" '@ NSEC3PARAM 1 0 151 -'
+zone_case n3p_5000      0 "iterations value is excessively high (5000)" '@ NSEC3PARAM 1 0 5000 -'
+zone_case n3_151        0 "above 150 (RFC 9276 section 3.2) the server does not use this chain" '0p9mhaveqvm6t7vbl5lop2u3t2rp3tom NSEC3 1 0 151 - 2vptu5timamqttgl4luu9kg21e0aor3s A'
+zone_case n3p_150       0 "iterations value is excessively high (150)" '@ NSEC3PARAM 1 0 150 -'
+zone_case n3p_150_used  0 "!the server does not use this NSEC3PARAM" '@ NSEC3PARAM 1 0 150 -'
+# ---- the apex NSEC3PARAM RRs need one of hash algorithm 1 (BIND 9.20: "no supported nsec3 hash algorithm", the zone is not loaded) ----
+zone_case n3p_alg2      1 "no NSEC3PARAM at 'z.example.' has a supported hash algorithm (1 with hash algorithm 2;" '@ NSEC3PARAM 2 0 0 -'
+zone_case n3p_alg2_and1 0 "uses hash algorithm 2; only 1 (SHA-1) is defined" '@ NSEC3PARAM 2 0 0 -
+@ NSEC3PARAM 1 0 0 -'
+zone_case n3p_alg2_sub  0 "is not at the zone apex" 'sub NSEC3PARAM 2 0 0 -'
 
 # ---- zone file syntax ---------------------------------------------------------------------------------------
 raw_zone dir_unknown 1 "unknown directive '\$foo'" '$ORIGIN z.example.

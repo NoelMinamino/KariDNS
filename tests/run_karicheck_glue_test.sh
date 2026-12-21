@@ -10,17 +10,17 @@ if [ ! -f ./karicheck ]; then
     [ -x karicheck ] || kari_make karicheck
 fi
 
-# Test 1: missing_glue.zone: one counted [ERROR] for the NS target without A/AAAA (K-02, K-04: no second,
-# uncounted [WARNING] for the same NS), exit status 1
+# Test 1: missing_glue.zone: one counted [ERROR] for the apex NS target without A/AAAA (K-02, K-04: no second,
+# uncounted [WARNING] for the same NS), exit status 1, as named-checkzone 9.20 ("has no address records")
 echo "[+] Test 1: Testing missing in-bailiwick glue record..."
 set +e
 OUT1=$(./karicheck zone missing-glue.example. tests/zones/missing_glue.zone 2>&1)
 EXIT1=$?
 set -e
-if [ $EXIT1 -eq 1 ] && echo "$OUT1" | grep -q "^\[ERROR\] In-bailiwick NS target 'ns1.missing-glue.example.' lacks A/AAAA glue record" \
+if [ $EXIT1 -eq 1 ] && echo "$OUT1" | grep -q "^\[ERROR\] NS target 'ns1.missing-glue.example.' of the apex of zone 'missing-glue.example.' has no A/AAAA record" \
    && ! echo "$OUT1" | grep -q "^\[WARNING\]" \
    && echo "$OUT1" | grep -q "1 error(s), 0 warning(s)"; then
-    echo "  PASS: Missing in-bailiwick glue error detected successfully."
+    echo "  PASS: Missing address of the apex NS target detected successfully."
 else
     echo "  FAIL: Expected exactly one missing glue error (exit=$EXIT1):"
     echo "$OUT1"
@@ -49,7 +49,7 @@ if echo "$OUT3" | grep -q "No NS record found at zone apex"; then
     echo "  FAIL: Unexpected apex NS error on valid zone."
     exit 1
 fi
-if echo "$OUT3" | grep -q "lacks A/AAAA glue"; then
+if echo "$OUT3" | grep -q "lacks A/AAAA glue\|of the apex of zone .* has no A/AAAA"; then
     echo "  FAIL: Unexpected missing glue error on valid zone."
     exit 1
 fi
@@ -62,7 +62,7 @@ if echo "$OUT4" | grep -q "No NS record found at zone apex"; then
     echo "  FAIL: Unexpected apex NS error on example.com.zone."
     exit 1
 fi
-if echo "$OUT4" | grep -q "lacks A/AAAA glue"; then
+if echo "$OUT4" | grep -q "lacks A/AAAA glue\|of the apex of zone .* has no A/AAAA"; then
     echo "  FAIL: Unexpected missing glue error on example.com.zone."
     exit 1
 fi

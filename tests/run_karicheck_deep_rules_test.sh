@@ -89,14 +89,24 @@ run_check_zone_ok() {
 
 echo "=== 1. Testing Delegation & Glue Mismatches ==="
 
-# 1. In-bailiwick NS target missing glue
+# 1. In-bailiwick NS target missing its address: an error for the apex NS RRset, a warning for a delegation (named-checkzone 9.20: "has no
+#    address records", the zone is not loaded; "has no REQUIRED GLUE address records", the zone loads)
 cat <<'EOF' > "$TMP_DIR/missing_ns_glue.zone"
 $ORIGIN example.com.
 $TTL 3600
 @       IN SOA   ns1.example.com. hostmaster.example.com. 2026092401 7200 3600 1209600 3600
 @       IN NS    ns-inbailiwick.example.com.
 EOF
-run_check_zone_fail "Reject in-bailiwick NS lacking A/AAAA glue" "example.com" "$TMP_DIR/missing_ns_glue.zone" "lacks A/AAAA glue"
+run_check_zone_fail "Reject an apex NS target lacking A/AAAA" "example.com" "$TMP_DIR/missing_ns_glue.zone" "of the apex of zone 'example.com.' has no A/AAAA record"
+cat <<'EOF' > "$TMP_DIR/missing_deleg_glue.zone"
+$ORIGIN example.com.
+$TTL 3600
+@       IN SOA   ns1.example.com. hostmaster.example.com. 2026092401 7200 3600 1209600 3600
+@       IN NS    ns1.example.com.
+ns1     IN A     192.0.2.1
+sub     IN NS    ns.sub.example.com.
+EOF
+run_check_zone_warn "Warn on a delegation lacking A/AAAA glue" "example.com" "$TMP_DIR/missing_deleg_glue.zone" "^\[WARNING\] In-bailiwick NS target 'ns.sub.example.com.' of delegation 'sub.example.com.' lacks A/AAAA glue record"
 
 # 2. In-bailiwick MX target without A/AAAA: only a warning, no RFC requires an address for an MX target (K-02)
 cat <<'EOF' > "$TMP_DIR/missing_mx_glue.zone"
@@ -238,7 +248,7 @@ ns1     IN A     192.0.2.1
 @       IN ZONEMD 1999010101 1 1 aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899
 EOF
 # (48 octets: a SIMPLE / SHA384 digest, RFC 8976 2.2.3; the case is about the serial only)
-run_check_zone_fail "Reject ZONEMD serial mismatch with SOA serial" "example.com" "$TMP_DIR/zonemd_serial_mismatch.zone" "does not match SOA serial"
+run_check_zone_warn "Warn on a ZONEMD serial mismatch with the SOA serial (named-checkzone 9.20 does not verify ZONEMD)" "example.com" "$TMP_DIR/zonemd_serial_mismatch.zone" "^\[WARNING\] ZONEMD serial .* does not match SOA serial"
 
 echo "=== 4. Testing DNSSEC Algorithm & Digest Deprecation Lints ==="
 
@@ -401,9 +411,9 @@ cat <<EOF > "$TMP_DIR/zonemd_generic_serial.zone"
 ns1     IN A     192.0.2.1
 @       IN TYPE63 \\# 54 $(printf '%08x' 1999010101)0101$ZM_DIGEST
 EOF
-run_check_zone_fail "Reject a generic-form ZONEMD with another serial than the SOA" "example.com" "$TMP_DIR/zonemd_generic_serial.zone" "does not match SOA serial"
+run_check_zone_warn "Warn on a generic-form ZONEMD with another serial than the SOA" "example.com" "$TMP_DIR/zonemd_generic_serial.zone" "^\[WARNING\] ZONEMD serial .* does not match SOA serial"
 sed "s/^@       IN TYPE63 .*/@       IN TYPE63 \\\\# 54 $(printf '%08x' 2026092401)0101$ZM_DIGEST/" "$TMP_DIR/zonemd_generic_serial.zone" > "$TMP_DIR/zonemd_generic_digest.zone"
-run_check_zone_fail "Reject a generic-form ZONEMD with a wrong digest" "example.com" "$TMP_DIR/zonemd_generic_digest.zone" "INVALID"
+run_check_zone_warn "Warn on a generic-form ZONEMD with a wrong digest" "example.com" "$TMP_DIR/zonemd_generic_digest.zone" "^\[WARNING\] ZONEMD (Scheme 1, Hash 1) for 'example.com.' is INVALID"
 
 # F-26: karicheck zone / zones on a zone that has no file (forward, or a master without file) do not open a file named (null)
 cat <<'EOF' > "$TMP_DIR/nofile.conf"

@@ -1366,7 +1366,29 @@ message, and so does KariDNS (\fBzone.nsec3.owner\fR; a transfer is rejected, an
 UPDATE gets SERVFAIL as from named). KariDNS does not read \fBcheck\-names\fR:
 with \fBcheck\-names ignore\fR named loads such a zone file, KariDNS does
 not. \fBkaridns\-signzone\fR reads zones as \fBdnssec\-signzone\fR does, without
-this check. KEY, DNSKEY, CDNSKEY and RKEY have a key (none for a KEY of the
+this check.
+.IP \(bu 2
+\fBNSEC3 parameters.\fR As BIND 9.20 (named-checkzone and named 9.20.31,
+measured), a zone loads whatever the NSEC3 / NSEC3PARAM iterations (BIND warns
+"excessive NSEC3PARAM iterations N > 50"), whatever the Flags of an NSEC3PARAM
+and whatever the hash algorithm of an NSEC3. A zone whose apex has NSEC3PARAM
+RRs none of which has hash algorithm 1 (SHA-1, RFC 5155 \[u00A7]11) is not
+loaded, from a zone file, a transfer or a database (BIND: "no supported nsec3
+hash algorithm"; a transfer: "bad zone"); with one of algorithm 1 beside them
+the others are ignored (RFC 5155 \[u00A7]7.4). The server answers with the NSEC3
+parameters of a usable apex NSEC3PARAM (Flags 0, RFC 5155 \[u00A7]4.1.2;
+algorithm 1; at most 150 iterations, RFC 9276 \[u00A7]3.2), so a query never
+hashes a name more than 150 times: an NSEC3PARAM above 150 is not used
+(\fB[Zone] ... is not used for denial of existence\fR in the log), and without
+another usable one the zone gives the proofs of a zone without
+NSEC3PARAM. \fBkaricheck\fR warns about each of these. Unlike BIND, KariDNS does
+not refuse an unsupported NSEC3PARAM hash algorithm in a zone that takes updates
+(BIND: "unsupported nsec3 hash algorithm in dynamic zone"). An UPDATE that adds
+an NSEC3PARAM changes the zone data (BIND turns it into a signing request:
+KariDNS does no online signing): one above 150 iterations is added and not used
+(BIND: REFUSED, "too many NSEC3 iterations"), and one that would leave the apex
+NSEC3PARAM RRs without one of algorithm 1 gets SERVFAIL, the zone
+unchanged. KEY, DNSKEY, CDNSKEY and RKEY have a key (none for a KEY of the
 no-key flags, RFC 2535 \[u00A7]3.1.2; an RKEY has flags 0), RRSIG and SIG a
 signature, and an RRSIG signer has no more labels than its Labels field (RFC
 4035 \[u00A7]5.3.1); the key or signature of algorithm 253 starts with an
