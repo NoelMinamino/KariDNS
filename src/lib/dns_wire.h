@@ -459,17 +459,29 @@ int expand_wire_name(const uint8_t *packet, size_t packet_len, size_t current_of
 
 // レコード型変換・解析
 const char *get_type_str(uint16_t type, zone_arena_t *arena);
+/* One RR of a DNS message (a zone transfer, an UPDATE, a response): the names in its RDATA may be compressed, as BIND 9.20 dns_message_parse()
+ * reads every name of a message (DNS_DECOMPRESS_ALWAYS; RFC 3597 4: the receiver decompresses), and the record keeps them written out.
+ * _flat: an RR that is in no message (the RDATA of "\#", a database row, a record of a zone image): a pointer in its RDATA has nothing to point
+ * to and the types the decoder keeps as RDATA octets refuse it (RFC 3597 4). */
 int parse_resource_record(const uint8_t *packet, size_t packet_len, size_t *offset, zone_arena_t *arena, dns_record_t *rec, uint16_t *type_out);
+int parse_resource_record_flat(const uint8_t *packet, size_t packet_len, size_t *offset, zone_arena_t *arena, dns_record_t *rec, uint16_t *type_out);
+/* The RDATA msg[rdoff .. rdoff + rdlen) of an RR of type `type` in a message, with the names that parse_resource_record() keeps as octets written out
+ * (RRSIG, NSEC, IPSECKEY, AMTRELAY, HIP, TALINK, SVCB, HTTPS, DSYNC, A6, NAPTR): msg + rdoff itself when none is compressed (no copy), else a copy in
+ * the arena (*out_len its length).  NULL when a compressed name cannot be read (a pointer outside the message, a loop, more than 255 octets) or the
+ * RDATA would be longer than 65535 octets, or out of memory. */
+const uint8_t *dns_rdata_message_form(uint16_t type, const uint8_t *msg, size_t msg_len, size_t rdoff, size_t rdlen, zone_arena_t *arena, size_t *out_len);
 /* The RDATA size of a type whose RDATA has a fixed size (A 4, AAAA 16, NID 10, L32 6, L64 10, EUI48 6, EUI64 8: RFC 1035 3.4.1,
  * RFC 3596 2.2, RFC 6742 2.1-2.3, RFC 7043 3.1/4.1), else 0.  The one table for the checks of RDATA from outside:
  * dns_generic_rdata_check() ("\#", tinydns ':'), parse_resource_record() (AXFR/IXFR, UPDATE, the loader's own row check) and
  * zone_image_validate() (zone images from the loader and from the stores). */
 size_t dns_rdata_fixed_len(uint16_t type);
-/* The structure of the RDATA of a known type whose RDATA the wire decoder keeps as octets: the fixed sizes above, the
- * <character-string> counts (HINFO, X25, ISDN, GPOS, the TXT-like types), the digest / fingerprint / hash sizes of the
- * known DS, SSHFP, TLSA and ZONEMD types, the CAA tag, the fixed parts of WKS, LOC, KEY, CERT, URI, CSYNC, and the names
- * of RRSIG and NSEC.  An unknown type, digest type or algorithm is never refused.  DNS_RDF_OK, or the kind of fault with a
- * static reason in *why (karicheck maps the kind to its code).  The one check of RDATA from outside: dns_generic_rdata_check()
+/* The structure of the RDATA of a known type as BIND 9.20 dns_rdata_fromwire() (the fromwire_*() functions of lib/dns/rdata) takes it: the fixed
+ * sizes above, the <character-string> counts (HINFO, X25, ISDN, GPOS, the TXT-like types), the digest / fingerprint / hash sizes of the known
+ * DS, SSHFP and ZONEMD types, the CAA tag, the fixed parts of WKS, LOC, CERT, URI, CSYNC, SINK, DOA, TLSA, IPSECKEY, the types that may not be
+ * empty, the bit maps of NSEC, NSEC3, CSYNC, NXT, WKS, the NAPTR regexp, and KEY, DNSKEY, RKEY, CDNSKEY, RRSIG and SIG
+ * (dns_dnssec_rdata_bind_check()).  An unknown
+ * type, digest type or algorithm is never refused.  DNS_RDF_OK, or the kind of fault with a static reason in *why
+ * (karicheck maps the kind to its code).  The one check of RDATA from outside: dns_generic_rdata_check()
  * ("\#", tinydns ':'), parse_resource_record() (AXFR/IXFR, UPDATE, the loader's row check) and validate_zone_rdata() (zone
  * files, text records). */
 typedef enum {
@@ -477,7 +489,6 @@ typedef enum {
     DNS_RDF_FIXED_SIZE,     /* A, AAAA, NID, L32, L64, EUI48, EUI64 of another size */
     DNS_RDF_DS_DIGEST,      /* DS, CDS, TA, DLV */
     DNS_RDF_SSHFP_FP,
-    DNS_RDF_TLSA_DATA,      /* TLSA, SMIMEA */
     DNS_RDF_CAA_TAG,
     DNS_RDF_HINFO,
     DNS_RDF_ZONEMD_DIGEST,
@@ -485,6 +496,30 @@ typedef enum {
     DNS_RDF_OTHER
 } dns_rdata_fault_t;
 dns_rdata_fault_t dns_rdata_structure_check(uint16_t type, const uint8_t *rd, size_t len, const char **why);
+/* The results of BIND 9.20's RDATA decoders that the checks below reproduce; dns_bind_wire_text() is BIND's text of each
+ * (isc_result_totext(): "unexpected end of input", "bad label type", "disallowed (by application policy)", ...) */
+typedef enum {
+    DNS_BW_OK = 0,
+    DNS_BW_END,          /* ISC_R_UNEXPECTEDEND */
+    DNS_BW_BADLABEL,     /* DNS_R_BADLABELTYPE */
+    DNS_BW_DISALLOWED,   /* DNS_R_DISALLOWED: a compression pointer where decompression is not permitted */
+    DNS_BW_TOOLONG,      /* DNS_R_NAMETOOLONG */
+    DNS_BW_FORMERR,      /* DNS_R_FORMERR */
+    DNS_BW_EXTRADATA     /* DNS_R_EXTRADATA */
+} dns_bind_wire_t;
+typedef enum { DNS_BWP_FIXED, DNS_BWP_FLAGS, DNS_BWP_NOKEY, DNS_BWP_NAME, DNS_BWP_LABELS, DNS_BWP_AREA, DNS_BWP_PRIVATE } dns_bw_part_t;
+const char *dns_bind_wire_text(dns_bind_wire_t r);
+/* An uncompressed name at rd[*p] as BIND 9.20 dns_name_fromwire() reads it when decompression is not permitted (ptr_ends: a pointer
+ * ends the name); *p moves past it, *labels is its label count with the root (0 when it ended in a pointer) */
+dns_bind_wire_t dns_wire_name_bind(const uint8_t *rd, size_t len, size_t *p, unsigned *labels, bool ptr_ends);
+/* RFC 4034 appendix A.1.1 as BIND 9.20 check_private(): the key / signature a[0..n) of algorithm 253 starts with an uncompressed
+ * name, of 254 with a length octet and a BER encoded OID of that length (OpenSSL d2i_ASN1_OBJECT()); other algorithms: DNS_BW_OK.
+ * No allocation (the UPDATE and transfer paths of the server use it). */
+dns_bind_wire_t dns_dnssec_private_area_check(uint8_t alg, const uint8_t *a, size_t n);
+/* BIND 9.20's decoder of KEY, DNSKEY, RKEY, CDNSKEY, RRSIG and SIG RDATA (sizes, the RKEY flags, the KEY of no key, the signer's name,
+ * the RRSIG labels, an empty key or signature, the private algorithms); sig_ptr_ok lets a compressed SIG signer end at its pointer.
+ * DNS_BW_OK for another type.  *part (may be NULL) says which part failed. */
+dns_bind_wire_t dns_dnssec_rdata_bind_check(uint16_t type, const uint8_t *rd, size_t len, bool sig_ptr_ok, dns_bw_part_t *part);
 /* true for a type that dns_rdata_structure_check() has a rule for (the other types: any RDATA is DNS_RDF_OK).  The text paths
  * (zone_text_rdata_check(), zone_record_rdata_fault()) skip the other types with it; an empty RDATA is no probe of it: an APL
  * of no items is valid (RFC 3123 4, re-audit L-2) */
@@ -607,11 +642,38 @@ bool dns_svcparam_is_canon(const char *s);
  * tls-supported-groups=<numbers> (PowerDNS reads a key9 value as that list, not as the wire form), key8 / key9 in mandatory by name; any other
  * as it is.  Returns strlen(out), or (size_t)-1 (no room, a key9 that is no list of 2-octet numbers).  5 * strlen(canon) + 32 is enough. */
 size_t dns_svcparam_pdns(const char *canon, char *out, size_t cap);
+/* true when the SvcParam token (as written) names ohttp or tls-supported-groups, as its key or in the list of mandatory: the names PowerDNS 5.1
+ * writes and BIND 9.20 does not know (named-checkzone: syntax error).  A zone file must write key8 / key9 (the zone parser refuses the names unless
+ * parse_context_t.pdns_svc_names) */
+bool dns_svcparam_pdns_name(const char *tok);
 /* The SVCB checks of BIND's check-svcb (on by default in named-checkzone 9.20; KariDNS applies them to a zone
  * file, "\#" included, not to the wire): an SVCB (not HTTPS) in AliasMode has no SvcParams (RFC 9460 2.4.2), and an SVCB of a DNS server (owner _dns.<name> or _<port>._dns.<name>,
  * RFC 9461 3) has alpn (RFC 9461 4.1), and dohpath when alpn names HTTP (RFC 9461 4.1, 5; h2, h3, h2c, http/1.x as BIND).  Not applied to
  * PowerDNS data (parse_context_t.no_check_svcb).  rd: the RDATA in wire form, owner: the owner in text.  NULL, or why it is refused (*alias: the AliasMode rule) */
 const char *dns_svcb_bind_check(const char *owner, const uint8_t *rd, size_t len, bool *alias);
+/* the value of the SvcParam dohpath (key 7) as BIND 9.20 validate_dohpath() (rdata.c) takes it (RFC 9461 5) */
+bool dns_svcb_dohpath_ok(const uint8_t *v, size_t n);
+/* The values of the SvcParams that BIND 9.20 does not know and takes as they are (svcb_64.c knows keys 0-7): ohttp (key 8) empty (RFC 9540 4),
+ * tls-supported-groups (key 9) a non-empty list of 2-octet numbers without a repeat (draft-ietf-tls-key-share-prediction-05 3.1).  The zone loads
+ * either way, as in BIND; karicheck warns (zone.svcb.param-value).  NULL, or why it breaks the rule.  rd: the SVCB / HTTPS RDATA in wire form */
+const char *dns_svcb_registry_check(const uint8_t *rd, size_t len);
+/* TLSA / SMIMEA RDATA whose data has the size of its matching type: 1 (SHA-256) 32 octets, 2 (SHA-512) 64 (RFC 6698 2.1.3), any other any.  BIND
+ * 9.20 does not check it (the zone loads); karicheck warns (zone.tlsa.data-length) */
+bool dns_tlsa_data_size_ok(const uint8_t *rd, size_t len);
+/* The RCODE BIND 9.20 answers a request with RDATA its decoder refuses (dns_result_torcode() of the fromwire_*() result): 2 SERVFAIL for an
+ * IPSECKEY gateway type above 3 ("not implemented") and an NXT bit map ("bad bitmap"), 5 REFUSED for a compressed name in the key or signature
+ * of algorithm 253 ("disallowed"), else 1 FORMERR.  For RDATA dns_rdata_structure_check() refuses */
+int dns_rdata_bind_rcode(uint16_t type, const uint8_t *rd, size_t len);
+/* An RR type in text as BIND 9.20 reads the DSYNC RRtype (fromtext_dsync()): a mnemonic, TYPEnnn or a decimal number, 0-65535 */
+bool dns_rrtype_from_text(const char *s, uint16_t *out);
+/* the regexp field of a NAPTR (RFC 3403 4.1) as BIND 9.20 txt_valid_regex() and isc_regex_validate() take it: t is the <character-string>, its
+ * length octet first (all of it inside the RDATA).  Empty, or "delim ERE delim replacement delim flags" with BIND's delimiters, the flag 'i' and
+ * back references the ERE has groups for.  dag, the structure check of NAPTR RDATA (zone files, "\#", the wire) */
+bool dns_naptr_regexp_ok(const uint8_t *t);
+/* BIND 9.20 checkowner_nsec3(): the first label of an NSEC3 owner (c[0..n), without its length octet) is base32hex without padding, of at most
+ * 39 octets decoded (RFC 5155 3: the owner is the hashed name).  _text: the owner as text */
+bool dns_nsec3_owner_label_ok(const uint8_t *c, size_t n);
+bool dns_nsec3_owner_text_ok(const char *owner);
 
 /* The DNSSEC and CERT fields as BIND 9.20 reads them (dns_wire.c): a decimal number or the mnemonic of RFC 2535 7.1 / RFC 4034 A.1 /
  * A.2 / RFC 4398 2.1; the KEY flags also hexadecimal and mnemonics joined by '|' */
@@ -622,6 +684,12 @@ bool dns_dsdigest_from_text(const char *s, uint8_t *out);
 bool dns_cert_type_from_text(const char *s, uint16_t *out);
 /* the name BIND writes, NULL for a value without one */
 const char *dns_secalg_mnemonic(uint8_t alg);
+/* What "; alg = ..." of a KEY / DNSKEY / CDNSKEY / RKEY comment says, as BIND 9.20 generic_totext_key() writes it (dig +rrcomments,
+ * dnssec-signzone): for algorithm 253 the name at the start of the key (RFC 4034 appendix A.1.1) without its final dot, for 254 the
+ * OID at the start of the key as OpenSSL i2t_ASN1_OBJECT() writes it (its name when it has one), else (and for such a key that is
+ * malformed) BIND's name of the algorithm or its number.  key / n: the octets after the algorithm.  Returns strlen(out).  Tools
+ * only (OpenSSL allocates). */
+size_t dns_dnssec_alg_comment(uint8_t alg, const uint8_t *key, size_t n, char *out, size_t cap);
 const char *dns_cert_type_mnemonic(uint16_t type);
 
 /* メッセージ中の TSIG RR (RFC 8945 §4.2) */
@@ -683,7 +751,8 @@ bool parse_soa_serial_strict(const char *s, uint32_t *out, int *err);
  *                       class-specific or not well-known"; RFC 2782 SRV, RFC 4034 §4.1.1 / §3.1.7 RRSIG / NSEC, RFC 6672 §2.1 DNAME).
  *   DNS_RDN_DECOMPRESS  RFC 3597 §4, what a receiver does: it MUST decompress the names of the well-known types (the set above) and SHOULD
  *                       also decompress RP AFSDB RT SIG PX NXT NAPTR SRV.  KX, DNAME, A6, RRSIG, NSEC are not in RFC 3597 §4's MUST/SHOULD
- *                       list, so receivers do not decompress pointers in their RDATA.
+ *                       list, so shift_ptrs() does not move pointers in their RDATA.  (parse_resource_record() reads a message as BIND 9.20 does:
+ *                       it decompresses the names of every type, dns_rdata_message_form().)
  *   DNS_RDN_DOWNCASE    RFC 4034 §6.2 item 3 (canonical form: the names in the RDATA are lower case) for NS MD MF CNAME SOA MB MG MR PTR
  *                       MINFO MX RP AFSDB RT SIG PX NXT NAPTR KX SRV DNAME A6 RRSIG, as RFC 6840 §5.1 corrects the list: HINFO holds
  *                       no name (it is not here) and NSEC's next domain name is NOT lowered (RRSIG's signer name is).  Types that are

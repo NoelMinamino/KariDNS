@@ -1049,7 +1049,7 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
         uint16_t parsed_t;
         dns_record_t unwrapped;
         memset(&unwrapped, 0, sizeof(unwrapped));
-        if (parse_resource_record(fake_wire, fake_len, &fake_off, standby, &unwrapped, &parsed_t) != 0 || fake_off != fake_len) {
+        if (parse_resource_record_flat(fake_wire, fake_len, &fake_off, standby, &unwrapped, &parsed_t) != 0 || fake_off != fake_len) {
           syslog(LOG_WARNING, "[AXFR] zone '%s': rejecting transfer: the RR of type %u in the TINYDNS_WRAP record of '%s' cannot be parsed",
                  domain, (unsigned)orig_type, rec->name ? rec->name : "");
           return -1;

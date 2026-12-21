@@ -1491,7 +1491,7 @@ static void m3_validate_ex(void) {
             "Zss.test:ns1.in.ss.test.:h.ss.test.:5:7200:3600:1209600:300:300::in\n"
             "Zss.test:ns1.ex.ss.test.:h.ss.test.:5:7200:3600:1209600:300:300::ex\n"
             "Zss.test:ns1.all.ss.test.:h.ss.test.:5:7200:3600:1209600:300:300:\n"
-            "&ss.test::ns1.ss.test:300\n+ns1.ss.test:192.0.2.1:300\n'tx.ss.test:xxxxxxxxxxxxxxxxx\\000:300\n";   /* (19 octets, a root name at octet 18: the shape of an RRSIG once its type is changed below) */
+            "&ss.test::ns1.ss.test:300\n+ns1.ss.test:192.0.2.1:300\n'tx.ss.test:xxxxxxxxxxxxxxxxx\\000s:300\n";   /* (20 octets, a root name at octet 18 and one octet of signature: the shape of an RRSIG once its type is changed below) */
         zone_image_t *s = m3_image_of(SET, "ss.test.", true, false);
         CHECK(s != NULL);
         if (s) {
@@ -2114,6 +2114,69 @@ static bool soa_mname_is(const zone_image_t *img, uint32_t rr, const char *mname
     return rr != ZONE_IMAGE_NONE && zone_image_soa(img, rr, m, sizeof(m), NULL, 0, NULL) == 0 && strcasecmp(m, mname) == 0;
 }
 
+/* zone_arena_check_cds(): BIND 9.20 dns_zone_cdscheck(), the cases measured with named-checkzone 9.20.31 (rc 0 = loaded, 1 = "CDS/CDNSKEY
+ * consistency checks failed") */
+static void run_cds_check(void) {
+    g_label = "cds check";
+    static const char *HEAD = "$ORIGIN cd.test.\n$TTL 300\n@ SOA ns1 h 1 3600 900 604800 300\n@ NS ns1\nns1 A 192.0.2.1\n";
+    static const char *K1 = "@ DNSKEY 256 3 13 6l3ISPFdmqu3H4cZ/PBeuB/lkLq2Jo1eonvx67UL+FKFPqQjB5T1XTZD uQJrC4t8eC7CbK9aw34ULvdLhnTi1w==\n";
+    static const char *K2 = "@ DNSKEY 257 3 13 8lE8BOM1qqGZ1DuTULKbeCj7PaztBr5/E6dO1tP6TDA8OqhS9UOAWwOG yLb4UUCsoV99SvqtOwT2errgEoxQUQ==\n";
+    static const char *CDS13 = "@ CDS 16616 13 2 CFAD3B8EE0C895A2A06BCC9D4336CE9D3B61FCA9B3470E365EC85C9A1CA94C97\n";
+    static const char *CDS13TAG = "@ CDS 1234 ECDSAP256SHA256 2 0000000000000000000000000000000000000000000000000000000000000000\n";
+    static const char *CDS8 = "@ CDS 1234 8 2 CFAD3B8EE0C895A2A06BCC9D4336CE9D3B61FCA9B3470E365EC85C9A1CA94C97\n";
+    static const char *CDSSHA1 = "@ CDS 16616 13 1 0000000000000000000000000000000000000000\n";
+    static const char *CDSGOST = "@ CDS 16616 13 3 0000000000000000000000000000000000000000000000000000000000000000\n";
+    static const char *CDSDEL = "@ CDS 0 0 0 00\n";
+    static const char *CDSDELG = "@ CDS \\# 5 0000000000\n";
+    static const char *CDSALG0 = "@ CDS 0 0 0 0000\n";
+    static const char *CDN13 = "@ CDNSKEY 257 3 13 AAAABOM1qqGZ1DuTULKbeCj7PaztBr5/E6dO1tP6TDA8OqhS9UOAWwOG yLb4UUCsoV99SvqtOwT2errgEoxQUQ==\n";
+    static const char *CDN8 = "@ CDNSKEY 257 3 8 AwEAAcFcGsaxxdgiuuGmCkVImy4h99CqT7jwY3pexPGcnUFtR2Fh36BponcwtkZ4cAgtvd4Qs8PkxUdp6p/DlUmObdk=\n";
+    static const char *CDNDEL = "@ CDNSKEY 0 3 0 AA==\n";
+    static const char *CDNALG0 = "@ CDNSKEY 0 3 0 AAA=\n";
+    static const char *SUB = "sub CDS 1234 8 2 CFAD3B8EE0C895A2A06BCC9D4336CE9D3B61FCA9B3470E365EC85C9A1CA94C97\n";
+    const struct { const char *name, *a, *b, *c, *d; int rc; const char *why; unsigned dep; } C[] = {
+        { "no CDS", "", "", "", "", 0, NULL, 0 },
+        { "CDS of the key", K1, K2, CDS13, "", 0, NULL, 0 },
+        { "CDS of the algorithm, other key tag and digest", K1, K2, CDS13TAG, "", 0, NULL, 0 },
+        { "CDS of an algorithm without a DNSKEY", K1, K2, CDS8, "", -1, "a CDS record of zone 'cd.test.' has algorithm 8", 0 },
+        { "CDS of 13 and 8", K1, CDS13, CDS8, "", -1, "algorithm 8", 0 },
+        { "CDS SHA-1", K1, K2, CDSSHA1, "", 0, NULL, ZONE_CDS_DEPRECATED_SHA1 },
+        { "CDS GOST", K1, CDSSHA1, CDSGOST, "", 0, NULL, ZONE_CDS_DEPRECATED_SHA1 | ZONE_CDS_DEPRECATED_GOST },
+        { "CDS without DNSKEY", CDS13, "", "", "", -1, "algorithm 13", 0 },
+        { "CDS delete", K1, K2, CDSDEL, "", 0, NULL, 0 },
+        { "CDS delete in \\#", K1, CDSDELG, "", "", 0, NULL, 0 },
+        { "CDS delete without DNSKEY", CDSDEL, "", "", "", 0, NULL, 0 },
+        { "CDS delete and another CDS", K1, K2, CDSDEL, CDS13, -1, "the CDS RRset of zone 'cd.test.' holds the delete signal (\"0 0 0 00\")", 0 },
+        { "CDS 0 0 0 0000", K1, K2, CDSALG0, "", -1, "algorithm 0", 0 },
+        { "CDNSKEY of the algorithm, other key", K1, K2, CDN13, "", 0, NULL, 0 },
+        { "CDNSKEY of an algorithm without a DNSKEY", K1, K2, CDN8, "", -1, "a CDNSKEY record of zone 'cd.test.' has algorithm 8", 0 },
+        { "CDNSKEY without DNSKEY", CDN13, "", "", "", -1, "CDNSKEY", 0 },
+        { "CDNSKEY delete", K1, K2, CDNDEL, "", 0, NULL, 0 },
+        { "CDNSKEY delete without DNSKEY", CDNDEL, "", "", "", 0, NULL, 0 },
+        { "CDNSKEY delete and another CDNSKEY", K1, CDNDEL, CDN13, "", -1, "holds the delete signal (\"0 3 0 AA==\")", 0 },
+        { "CDNSKEY 0 3 0 AAA=", K1, K2, CDNALG0, "", -1, "algorithm 0", 0 },
+        { "CDS below the apex", K1, K2, SUB, "", 0, NULL, 0 },
+        { "CDS and CDNSKEY both bad", K1, CDS8, CDN8, "", -1, "a CDS record", 0 },
+        { "CDS delete and a CDNSKEY", K1, K2, CDSDEL, CDN13, 0, NULL, 0 },
+    };
+    for (size_t i = 0; i < sizeof(C) / sizeof(C[0]); i++) {
+        char text[2048];
+        snprintf(text, sizeof(text), "%s%s%s%s%s", HEAD, C[i].a, C[i].b, C[i].c, C[i].d);
+        zone_t z;
+        CHECK(load_zone(&z, text, "cd.test.", NULL, false));
+        if (!z.ok) { printf("  (case %s did not load)\n", C[i].name); continue; }
+        char err[400] = "";
+        unsigned dep = 99;
+        int rc = zone_arena_check_cds(&z.a, "cd.test.", &dep, err, sizeof(err));
+        bool ok = rc == C[i].rc && dep == C[i].dep && (!C[i].why || (strstr(err, C[i].why) && strstr(err, "CDS/CDNSKEY consistency checks failed")));
+        if (!ok) printf("  case %s: rc %d dep %u err '%s'\n", C[i].name, rc, dep, err);
+        CHECK(ok);
+        free_zone(&z);
+    }
+    char err[8];
+    CHECK(zone_arena_check_cds(NULL, "cd.test.", NULL, err, sizeof(err)) == 0);
+}
+
 static void run_soa_set(void) {
     g_label = "soa set";
     static const char *DATA =
@@ -2573,8 +2636,8 @@ static void m3_review_rules(void) {
     char why[300];
     static const char HDR[] = "$ORIGIN rv.test.\n$TTL 60\n@ SOA ns h 7 2 3 4 5\n@ NS ns\nns A 192.0.2.1\n";
     char text[2000];
-    /* 14. NSEC3 iterations above 150 (RFC 9276 3.2) are refused in the structure check, so the store's attach has it too: the header, the chain and every NSEC3 / NSEC3PARAM RR carry the number and
-     *     all of them are made to say it, so that nothing but the limit is wrong */
+    /* 14. NSEC3 parameters a query hashes with above 150 iterations (RFC 9276 3.2) are refused in the structure check, so the store's attach has it too: the header, the chain and every NSEC3 /
+     *     NSEC3PARAM RR carry the number and all of them are made to say it, so that nothing but the limit is wrong.  The header is what the engine hashes with (zone_nsec3()). */
     snprintf(text, sizeof(text), "%s@ NSEC3PARAM 1 0 10 aabbccdd\n"
              "0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM NSEC3 1 1 10 aabbccdd 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A RRSIG\n"
              "2T7B4G4VSA5SMI47K61MV5BV1A22BOJR NSEC3 1 1 10 aabbccdd 0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM NS SOA RRSIG NSEC3PARAM\n", HDR);
@@ -2600,9 +2663,60 @@ static void m3_review_rules(void) {
                 zone_image_rr_t *R = (zone_image_rr_t *)(void *)(m2 + H->off_rrs);
                 for (uint32_t k = 0; k < H->n_rrs; k++)
                     if (R[k].type == 50 && R[k].rdata_len >= 4) { uint8_t *rd = m2 + H->off_strings + R[k].rdata_off; rd[2] = (uint8_t)(its[i] >> 8); rd[3] = (uint8_t)its[i]; break; }
-                CHECK(zone_image_validate(m2, img->total_size, why, sizeof(why)) != 0);                                        /* (one NSEC3 RR that says more than the chain: refused, by the cap or by the chain's parameters) */
+                CHECK(zone_image_validate(m2, img->total_size, why, sizeof(why)) != 0);                                        /* (one NSEC3 RR that says more than the chain: refused by the chain's parameters) */
                 free(m2);
             }
+            free(m);
+        }
+        zone_image_free(img);
+    }
+    /* 14b. An NSEC3PARAM and a chain above 150 that the zone does not use load, as in BIND 9.20: the header holds the parameters of the usable NSEC3PARAM (10 iterations), the others are
+     *      stored as they are (select_nsec3_params() does not take them, so no query hashes with them); with no usable NSEC3PARAM the header holds none */
+    snprintf(text, sizeof(text), "%s@ NSEC3PARAM 1 0 200 aabbccdd\n@ NSEC3PARAM 1 0 10 aabbccdd\n"
+             "0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM NSEC3 1 1 10 aabbccdd 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A RRSIG\n"
+             "2T7B4G4VSA5SMI47K61MV5BV1A22BOJR NSEC3 1 1 10 aabbccdd 0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM NS SOA RRSIG NSEC3PARAM\n"
+             "1P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM NSEC3 1 1 200 aabbccdd 1P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM NS SOA RRSIG NSEC3PARAM\n", HDR);
+    img = m3_image_of(text, "rv.test.", false, false);
+    CHECK(img != NULL && img->n_n3chains == 2 && img->n3_param_rr != ZONE_IMAGE_NONE && img->n3_iterations == 10);
+    if (img) {
+        zone_image_policy_t p = m3_pol(img, "rv.test.", 7);
+        M3_POS(img, img->total_size, &p);
+        bool high_rr = false, high_chain = false;
+        for (uint32_t k = 0; k < img->n_rrs; k++)
+            if (zone_image_rr_type(img, k) == 51 && zone_image_rr_rdlen(img, k) >= 4 && ((zone_image_rr_rdata(img, k)[2] << 8) | zone_image_rr_rdata(img, k)[3]) == 200) high_rr = true;
+        for (uint32_t c = 0; c < img->n_n3chains; c++) if (zone_image_n3chains(img)[c].iterations == 200) high_chain = true;
+        CHECK(high_rr && high_chain && img->n3_chain != ZONE_IMAGE_NONE && zone_image_n3chains(img)[img->n3_chain].iterations == 10);
+        zone_image_free(img);
+    }
+    snprintf(text, sizeof(text), "%s@ NSEC3PARAM 1 0 151 -\n", HDR);
+    img = m3_image_of(text, "rv.test.", false, false);
+    CHECK(img != NULL && img->n3_param_rr == ZONE_IMAGE_NONE && img->n3_iterations == 0);
+    if (img) {
+        zone_image_policy_t p = m3_pol(img, "rv.test.", 7);
+        M3_POS(img, img->total_size, &p);
+        zone_image_free(img);
+    }
+    /* 14c. the apex NSEC3PARAM RRs need one of hash algorithm 1 (validate_zone_pdns_types(), BIND 9.20 "no supported nsec3 hash algorithm"): the policy check takes an image of the loader with
+     *      one of algorithm 1 beside one of algorithm 2, and refuses one whose NSEC3PARAM RRs are all of another algorithm (the header then names none of them) */
+    snprintf(text, sizeof(text), "%s@ NSEC3PARAM 1 0 0 -\n@ NSEC3PARAM 1 0 0 aa\n", HDR);
+    img = m3_image_of(text, "rv.test.", false, false);
+    CHECK(img != NULL && img->n3_param_rr != ZONE_IMAGE_NONE);
+    if (img) {
+        zone_image_policy_t p = m3_pol(img, "rv.test.", 7);
+        uint8_t *m = m3_copy(img);
+        CHECK(m != NULL);
+        if (m) {
+            zone_image_t *H = (zone_image_t *)(void *)m;
+            zone_image_rr_t *R = (zone_image_rr_t *)(void *)(m + H->off_rrs);
+            uint32_t n51 = 0;
+            for (uint32_t k = 0; k < H->n_rrs; k++)
+                if (R[k].type == 51 && R[k].rdata_len >= 5 && k != H->n3_param_rr) { m[H->off_strings + R[k].rdata_off] = 2; n51++; }
+            CHECK(n51 == 1);
+            M3_POS(m, img->total_size, &p);
+            m[H->off_strings + R[H->n3_param_rr].rdata_off] = 2;
+            H->n3_param_rr = ZONE_IMAGE_NONE; H->n3_chain = ZONE_IMAGE_NONE; H->n3_salt_off = 0; H->n3_iterations = 0; H->n3_algorithm = 0; H->n3_salt_len = 0;
+            CHECK(zone_image_validate(m, img->total_size, why, sizeof(why)) == 0);
+            M3_NEG(m, img->total_size, &p, "supported hash algorithm");
             free(m);
         }
         zone_image_free(img);
@@ -2610,7 +2724,7 @@ static void m3_review_rules(void) {
 
     /* 15. ALIAS / LUA RDATA, an ALIAS beside A / AAAA or DNSSEC records, CNAME / DNAME / RESINFO twice: refused as validate_zone_pdns_types() refuses them for every other source.  The zone parser would not make
      *     these images, so TXT RRs with the right bytes are given the type (TXT "x" "" is 01 78 00: a whole name x. and also an ALIAS RDATA; TXT "x" is 01 78: neither) */
-    snprintf(text, sizeof(text), "%swww A 192.0.2.5\nwww TXT \"x\" \"\"\nal TXT \"x\" \"\"\nbad TXT \"x\"\nc TXT \"b\" \"\"\nc TXT \"d\" \"\"\n", HDR);
+    snprintf(text, sizeof(text), "%swww A 192.0.2.5\nwww AAAA 2001:db8::5\nwww TXT \"x\" \"\"\nal TXT \"x\" \"\"\nbad TXT \"x\"\nc TXT \"b\" \"\"\nc TXT \"d\" \"\"\n", HDR);
     img = m3_image_of(text, "rv.test.", false, false);
     CHECK(img != NULL);
     if (img) {
@@ -2631,9 +2745,9 @@ static void m3_review_rules(void) {
             for (uint32_t k = first; k < last; k++) if (R[k].type == 16) R[k].type = to;
             if (to == 65401) { N[id].rr_count_flags |= ZONE_IMAGE_NAME_ALIAS; H->flags |= ZONE_IMAGE_F_ALIAS; }
             if (to == 39) { N[id].rr_count_flags |= ZONE_IMAGE_NAME_DNAME; H->flags |= ZONE_IMAGE_F_DNAME; }
-            if (what == 3) {                                                          /* a DNSKEY RR in the zone (the A of www takes the type: its RDATA is raw) */
+            if (what == 3) {                                                          /* a DNSKEY RR in the zone (the AAAA of www takes the type: its RDATA is raw, 16 octets: flags, protocol, algorithm 184 and a key) */
                 const uint32_t wid = zone_image_find_name(img, "www.rv.test.");
-                for (uint32_t k = N[wid].first_rr; k < N[wid].first_rr + (N[wid].rr_count_flags & ZONE_IMAGE_NAME_COUNT_MASK); k++) if (R[k].type == 1) { R[k].type = 48; R[k].flags |= ZONE_IMAGE_RR_RAW | ZONE_IMAGE_RR_NO_NAMEWIRE; }
+                for (uint32_t k = N[wid].first_rr; k < N[wid].first_rr + (N[wid].rr_count_flags & ZONE_IMAGE_NAME_COUNT_MASK); k++) if (R[k].type == 28) { R[k].type = 48; R[k].flags |= ZONE_IMAGE_RR_RAW | ZONE_IMAGE_RR_NO_NAMEWIRE; }
             }
             if (what == 0) M3_NEG(m, img->total_size, &p, "ALIAS record and an A or AAAA");      /* www has an A and now an ALIAS */
             if (what == 1) M3_POS(m, img->total_size, &p);                                      /* al: an ALIAS alone, with a whole name for its RDATA */
@@ -3073,6 +3187,7 @@ int main(void) {
     run_perm();
     printf("[TEST] several / restricted apex SOA records (B8t-1)\n");
     run_soa_set();
+    run_cds_check();
     printf("[TEST] fixed-size RDATA of another length is refused by the validator\n");
     run_fixed_rdata_len();
     printf("[TEST] zero-length RDATA read from the wire (D15-1)\n");

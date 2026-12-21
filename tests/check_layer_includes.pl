@@ -13,7 +13,7 @@
 #   2. two headers of src/ and tools/ with the same base name (the sources include by base name, with one -I for each directory);
 #   3. a .c or .h file directly in the top directory (sources go to src/<layer>/, tools/ or tests/);
 #   4. the ceilings of tools/: dag*, dnsqps*, dnstap_decode, tapstat*, karidns_tapstat, karictl reach rank 0 only; karicheck rank 3;
-#      karidns_zone rank 4; any other file of tools/ stays below rank 5.  No tool includes a server header.  A tools/ header gets the lowest
+#      karidns_zone and karidns_signzone rank 4; any other file of tools/ stays below rank 5.  No tool includes a server header.  A tools/ header gets the lowest
 #      ceiling of the tools/ files that include it (transitively), so dag -> tools/x.h -> a config header is reported.
 #
 # The files checked are the tracked ones (git ls-files) when DIR is a git work tree, so untracked scratch files do not count; in a tree
@@ -48,6 +48,7 @@ my @tool_ceiling = (
     [qr/^(?:dnstap_decode|karidns_tapstat|karictl)\./, 0],
     [qr/^karicheck\./,                           3],
     [qr/^karidns_zone\./,                        4],
+    [qr/^karidns_signzone\./,                    4],
 );
 my $tool_default_ceiling = 4;   # any other file in tools/: nothing of the server
 

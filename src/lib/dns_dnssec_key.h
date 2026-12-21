@@ -86,9 +86,24 @@ bool dns_dnssec_pkey_matches_alg(EVP_PKEY *pkey, uint8_t alg);
 size_t dns_dnssec_dnskey_rdata(EVP_PKEY *pkey, uint8_t alg, uint16_t flags, uint8_t *out, size_t cap);
 /* The public EVP_PKEY of a DNSKEY RDATA (for verify); NULL with a message in err (a key of the wrong size, a point not on the curve, algorithm 18 without OpenSSL 3.5, ...) */
 EVP_PKEY *dns_dnssec_pubkey_from_dnskey(const uint8_t *rdata, size_t len, char *err, size_t errlen);
+/* What BIND 9.20 dst_key_fromdns() says of a DNSKEY RDATA of the zone (RFC 4034 section 2.1; len is the RDLENGTH, untrusted): NULL when BIND reads the key, an empty key field
+ * included, or skips it (an algorithm dns_dnssec_alg_bind_reads() does not name; the protocol is not looked at); else the isc_result_totext() of its error:
+ *   "public key is invalid"  fewer than 4 octets; RSA (RFC 3110 section 2): the exponent length field or the exponent is cut short; ECDSA: not 64 / 96 octets (RFC 6605
+ *                            section 4); EdDSA: not 32 / 57 octets (RFC 8080 section 3)
+ *   "out of range"           RSA: an exponent of more than 5 octets, a modulus field of more than 512 octets, a modulus outside 512..4096 bits (RFC 3110 section 2 "protocol
+ *                            limits"), an exponent that is even or outside 3..2^32+1 (BIND's own bound, opensslrsa_link.c)
+ *   "crypto failure"         ECDSA: the point is not on the curve */
+const char *dns_dnssec_dnskey_bind_error(const uint8_t *rdata, size_t len);
+/* BIND 9.20 dst_key_todns() of a key that dst_key_fromdns() read (dns_dnssec_dnskey_bind_error() NULL): the RDATA BIND writes again, as in the dsset- and keyset- files of
+ * dnssec-signzone.  An RSA key field loses the leading zero octets of its exponent and modulus (RFC 3110 section 2 prohibits them) and gets the one-octet exponent length; the
+ * others are what they were.  The length (at most len), 0 when cap is too small. */
+size_t dns_dnssec_dnskey_bind_canon(const uint8_t *rdata, size_t len, uint8_t *out, size_t cap);
 
 /* RFC 4034 appendix B (algorithm 1: the 2 octets before the last 1); 0 for a RDATA shorter than 4 octets */
 uint16_t dns_dnssec_key_tag(const uint8_t *dnskey_rdata, size_t len);
+/* BIND 9.20 dst_region_computeid(): the sum of RFC 4034 appendix B for every algorithm, 1 included (BIND has no RSAMD5 any more), the
+ * "key id" of the comments of dig and dnssec-signzone; 0 for a RDATA shorter than 4 octets.  Not the key tag of an RSAMD5 key (appendix B.1) */
+uint16_t dns_dnssec_key_id_bind(const uint8_t *dnskey_rdata, size_t len);
 
 /* RFC 4034 section 5.1.4: digest = hash(canonical owner name | DNSKEY RDATA).  owner is the wire form (it is lower-cased here).
  * digest_type 2 (SHA-256, 32 octets) or 4 (SHA-384, 48 octets, RFC 6605 section 5); type 1 (SHA-1) is refused: MUST NOT for a new DS
@@ -109,5 +124,34 @@ int dns_dnssec_verify(EVP_PKEY *pubkey, uint8_t alg, const uint8_t *data, size_t
  * (lower-case, uncompressed) owner name.  md: a context to reuse for many hashes (NULL: one is made for the call).  0 and out[20], or -1. */
 int dns_nsec3_hash(EVP_MD_CTX *md, const uint8_t *owner_wire, size_t owner_len, const uint8_t *salt, size_t salt_len,
                    uint32_t iterations, uint8_t out[20]);
+
+/* ---- the timing metadata of a key file (BIND 9.20 lib/dns/dst_api.c, dnssec.c: dns_dnssec_keyactive(), dns_dnssec_get_hints(), syncpublish(), syncdelete()) ----
+ * Lines of a .private file ("Publish: 20261220000000") or the comments of a .key file ("; Publish: ...").  The key states of dnssec-policy (.state files) are not read. */
+typedef struct {
+    int major, minor;                  /* "Private-key-format: v1.3" (0, 0: no such line); 1.2 and older keys have no metadata: every key is taken to be active */
+    bool has_created, has_publish, has_activate, has_revoke, has_inactive, has_delete, has_syncpublish, has_syncdelete;
+    uint32_t created, publish, activate, revoke, inactive, del, syncpublish, syncdelete;
+    bool has_pred, has_succ;           /* "Predecessor: 12345", "Successor: 12345": the key id of the key this one takes over from / that takes over from it (dnssec-keygen -S) */
+    uint32_t pred, succ;
+} dns_dnssec_keymeta_t;
+
+typedef struct {
+    bool publish, sign, revoke, remove;
+    uint32_t prepublish;               /* the key is published and its activation is this many seconds away (0: none) */
+    bool revoke_flag;                  /* the key is published and to be revoked: it gets the REVOKE flag and signs the DNSKEY RRset */
+} dns_dnssec_hints_t;
+
+/* Reads the metadata of a key file text; fields that are not there stay unset */
+void dns_dnssec_keymeta_parse(const char *text, size_t len, dns_dnssec_keymeta_t *m);
+/* dns_dnssec_keyactive(): not removed, and (published and revoked, or activated and not inactivated) */
+bool dns_dnssec_keymeta_active(const dns_dnssec_keymeta_t *m, uint32_t now);
+/* dns_dnssec_get_hints() */
+void dns_dnssec_keymeta_hints(const dns_dnssec_keymeta_t *m, uint32_t now, dns_dnssec_hints_t *h);
+/* CDS / CDNSKEY: SyncPublish is in the past and SyncDelete is not set or not before now; SyncDelete is in the past (not in 1.2 and older key files) */
+bool dns_dnssec_keymeta_syncpublish(const dns_dnssec_keymeta_t *m, uint32_t now);
+bool dns_dnssec_keymeta_syncdelete(const dns_dnssec_keymeta_t *m, uint32_t now);
+/* What a key file pair says: the .private file first, then what only the .key file (its comments) says: fills the fields of dst that are not set from src */
+void dns_dnssec_keymeta_merge(dns_dnssec_keymeta_t *dst, const dns_dnssec_keymeta_t *src);
+
 
 #endif /* DNS_DNSSEC_KEY_H */

@@ -1625,6 +1625,28 @@ static void test_update_prescan_errors(void) {
         }
     }
 
+    /* KEY / DNSKEY as BIND 9.20 decodes them (key_25.c, check_private(): RFC 4034 appendix A.1.1): a key of algorithm 253 that does not start
+     * with an uncompressed name, of 254 without its OID, a DNSKEY without a key, a KEY of no key with a key: FORMERR (the valid add before it
+     * is not applied); the valid private keys are taken (a compressed name of algorithm 253: BIND's decoder says "disallowed", which named 9.20.31
+     * answers REFUSED, dns_result_torcode()) */
+    {
+        static const struct { uint16_t type; uint8_t rd[12]; uint16_t len; int rc; } pk[] = {
+            { 48, { 1, 0, 3, 253, 0x40 }, 5, 1 },                     { 48, { 1, 0, 3, 253, 0xc0, 0x0c }, 6, 5 },
+            { 48, { 1, 0, 3, 254, 5, 6, 3, 0x2a, 0x86, 0x80 }, 10, 1 }, { 48, { 1, 0, 3, 13 }, 4, 1 },
+            { 25, { 0xc1, 0, 3, 13, 1, 2 }, 6, 1 },                    { 60, { 1, 0, 3, 253, 0x40 }, 5, 1 },
+            { 48, { 1, 0, 3, 253, 1, 'p', 0, 1, 2 }, 9, 0 },          { 48, { 1, 0, 3, 254, 5, 6, 3, 0x2a, 0x86, 0x48, 1 }, 11, 0 },
+        };
+        for (size_t k = 0; k < sizeof(pk) / sizeof(pk[0]); k++) {
+            upd_begin(&m);
+            upd_a(&m, false, "new." UZ, 1, 300, 20);
+            upd_rr(&m, false, "pk." UZ, pk[k].type, 1, 300, pk[k].rd, pk[k].len);
+            assert(upd_run(&z, &m, &ur) == pk[k].rc);
+            if (pk[k].rc) assert(upd_count(&z, "new." UZ, 1) == 0 && z.count == count);
+            count = z.count;
+        }
+        assert(upd_count(&z, "pk." UZ, 48) == 2);
+    }
+
     /* zone section: ZTYPE != SOA -> FORMERR; ZCLASS != IN -> NOTAUTH (§3.1.1) */
     upd_begin_zone(&m, UZ, 1, 1);
     assert(upd_run(&z, &m, &ur) == 1);
@@ -2566,10 +2588,16 @@ static int nt_drain_ipc(nt_dgram_t *dg, size_t *lens, int max) {
     return n;
 }
 
-/* an earlier test may have left NOTIFYs in the pending table: send them all over TCP with a broker that cannot connect (the threads end at once) */
+/* an earlier test may have left NOTIFYs in the pending table: send them all over TCP with a broker that cannot connect (the threads end at once).
+ * The ticks go on from where the last call left them, never back to time(NULL): a NOTIFY that found the 64 TCP places taken waits for the tick
+ * after the last one of a call (notify_retransmit_due() sets next_time = now + 1), and a call that started again at time(NULL) + 1000 would not
+ * reach it until the wall clock moved a second (on a fast host 50 calls in the same second left 192 of 256 slots pending). */
 static void nt_drain_pending(void) {
+    static time_t tick;
+    if (tick < time(NULL)) tick = time(NULL);
     atomic_store(&g_broker_on, 0);
-    for (int k = 1; k <= 20; k++) notify_retransmit_due(time(NULL) + 1000 * k);
+    for (int k = 1; k <= 20; k++) notify_retransmit_due(tick + 1000 * k);
+    tick += 1000 * 20 + 1;
     wait_idle();
     atomic_store(&g_broker_on, 1);
     peers_reset();

@@ -95,6 +95,15 @@ bool zrows_load_zone_text(const char *text, size_t len, const char *path, const 
  * records out of the zone are dropped (zone_arena_check_limits()), as the server counts. */
 bool zrows_load_zone_text_max(const char *text, size_t len, const char *path, const char *apex_override, zone_arena_t *arena, char *apex_out,
                               size_t apex_cap, size_t max_records, zrows_info_t *info, char *err, size_t errlen);
+/* The same for a tool that reads a zone, and every file its $INCLUDE lines name, before it enters its sandbox (karidns-signzone: BIND dnssec-signzone takes any path, absolute or
+ * with "..", relative to the working directory).  The text is the zone file (shown is its name in messages); include_cb gives the text of an $INCLUDE file by its normalized
+ * path (what the parser asks for), and may only answer from what the caller read before. */
+typedef char *(*zrows_include_cb_t)(parse_context_t *ctx, const char *path, dev_t *out_dev, ino_t *out_ino);
+/* false: the zone texts this process reads are read as dnssec-signzone and dnssec-verify read them, without BIND's check of the NSEC3 owner
+ * (parse_context_t.no_nsec3_owner_check; karidns-signzone).  true (the default): as named-checkzone and named read them */
+extern bool zrows_nsec3_owner_check;
+bool zrows_load_zone_text_inc(const char *text, size_t len, const char *shown, zrows_include_cb_t include_cb, const char *apex_override, zone_arena_t *arena, char *apex_out,
+                              size_t apex_cap, char *err, size_t errlen);
 /* mtime: the SOA serial of a . line (the file's mtime; 0 = the time of the load) */
 bool zrows_load_tinydns_text(const char *text, size_t len, const char *path, time_t mtime, const char *apex_override, const char *const *zones, int nzones,
                              zone_arena_t *arena, char *apex_out, size_t apex_cap, zrows_info_t *info, char *err, size_t errlen);

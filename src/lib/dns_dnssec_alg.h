@@ -70,5 +70,8 @@ const dns_dnssec_alg_t *dns_dnssec_alg_find(unsigned number);
 bool dns_dnssec_alg_can_sign(unsigned number);
 /* the IANA mnemonic, NULL for a number that is not in the table */
 const char *dns_dnssec_alg_mnemonic(unsigned number);
+/* BIND 9.20 implements it (dst_algorithm_supported() with OpenSSL 3): 5, 7, 8, 10, 13, 14, 15, 16.  dnssec-signzone and dnssec-verify read the DNSKEYs of these
+ * algorithms (dst_key_fromdns()) and skip the others, algorithm 18 included */
+bool dns_dnssec_alg_bind_reads(unsigned number);
 
 #endif /* DNS_DNSSEC_ALG_H */

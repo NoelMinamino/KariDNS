@@ -25,6 +25,7 @@ typedef struct parse_context_s {
      * relative to named's working directory), and the tree below it is one of the two ranges an $INCLUDE may lie in. */
     const char *directory;
     const char *default_origin;
+    bool include_unrestricted; /* a tool that reads every file before it enters its sandbox (karidns-signzone, BIND dnssec-signzone): an $INCLUDE may name any path (absolute, with ".."); the callback decides what it can give */
     bool is_standalone_mode;   /* unused by the $INCLUDE rules: server and karicheck share them (resolve_include_path) */
     parse_error_t *err_out;
     int current_depth;
@@ -86,6 +87,12 @@ typedef struct parse_context_s {
      * alpn or dohpath) are not applied, as PowerDNS loads and serves those records; a zone file is held to them as named-checkzone holds it
      * unless the configuration says `check-svcb no;` for the zone (BIND 9.20 zoneconf.c: DNS_ZONEOPT_CHECKSVCB, default yes) */
     bool no_check_svcb;
+    /* PowerDNS data: the SvcParamKeys ohttp and tls-supported-groups, which PowerDNS 5.1 writes by name, are read (as key8 and key9).  A zone file
+     * names them key8 / key9, as BIND 9.20 needs (it does not know the names: syntax error; dns_svcparam_pdns_name()) */
+    bool pdns_svc_names;
+    /* the zone is read as dnssec-signzone / dnssec-verify read it (dns_master_loadfile() without DNS_MASTER_CHECKNAMES): the owner of an NSEC3 is
+     * not held to base32hex (checkowner_nsec3(); named and named-checkzone hold a zone to it: the default) */
+    bool no_nsec3_owner_check;
 } parse_context_t;
 
 typedef struct {
@@ -283,6 +290,14 @@ const dns_record_t *zone_arena_reference_soa(const zone_arena_t *arena, const ch
  * per-client SOA RRs): all apex SOA RRs have the same serial, and none is restricted or accompanied by another SOA in a
  * zone that holds DNSSEC records (RRSIG, DNSKEY, NSEC, NSEC3). 0 = ok, -1 = the zone must not be loaded (reason in err). */
 int zone_arena_check_soa_set(const zone_arena_t *arena, const char *zone, char *err, size_t errlen);
+/* The CDS and CDNSKEY RRsets at the apex of a primary zone, as BIND 9.20 dns_zone_cdscheck() judges them when it loads one (named,
+ * named-checkzone): every algorithm of a CDS (CDNSKEY) record that is not the delete signal of RFC 8078 section 4 ("0 0 0 00", "0 3 0 AA==")
+ * is the algorithm of a DNSKEY record of the apex, and a delete signal is alone in its RRset.  The key tag, digest and key are not compared.
+ * 0 = ok, -1 = the zone must not be loaded (reason in err), -2 = out of memory.  *deprecated (may be NULL) gets bit 0 for a CDS of digest
+ * type 1 (SHA-1) and bit 1 for one of type 3 (GOST), which BIND logs as "deprecated CDS digest type".  Allocates: load path only. */
+#define ZONE_CDS_DEPRECATED_SHA1 0x1u
+#define ZONE_CDS_DEPRECATED_GOST 0x2u
+int zone_arena_check_cds(const zone_arena_t *arena, const char *zone, unsigned *deprecated, char *err, size_t errlen);
 /* The size limits of a zone (BIND 9.20 max-records, max-records-per-type, max-types-per-name, max-zone-ttl); 0 = no limit.  max_zone_ttl is for
  * primary zones (a TTL above it fails the load).  zone_arena_check_limits(): 0 = ok, -1 = the zone must not be loaded (reason in err).  The arena
  * must be indexed (build_zone_index()).  Allocates: load path only. */
@@ -335,8 +350,9 @@ bool zone_record_rdata_fault(const dns_record_t *r, uint8_t *buf, size_t cap, dn
 /* the RDATA rules of PowerDNS ALIAS (one uncompressed domain name filling the RDATA) and LUA (a 16-bit type and character-strings), also checked on a zone image (dns_zone_image.c) */
 bool pdns_alias_rdata_ok(const uint8_t *rd, size_t len);
 bool pdns_lua_rdata_ok(const uint8_t *rd, size_t len);
-/* The largest NSEC3 iteration count a zone may carry (NSEC3PARAM or NSEC3 RR): RFC 9276 s3.2, the same limit for a zone file, a transfer, a
- * database zone and a presigned zone.  validate_zone_pdns_types() refuses a zone above it, so the query-time hashing never sees more. */
+/* The largest NSEC3 iteration count a query hashes with (RFC 9276 s3.2), the same for a zone file, a transfer, a database zone and a presigned
+ * zone.  A zone with NSEC3PARAM or NSEC3 RRs above it loads (as in BIND 9.20); select_nsec3_params() does not use such an NSEC3PARAM, and a zone
+ * image whose NSEC3 parameters are above it is refused (zone_image_validate()), so the query-time hashing never sees more. */
 #define ZONE_MAX_NSEC3_ITERATIONS 150u
 void free_ecs_tags_array(ecs_tag_def_t *tags, int count);
 ecs_tag_def_t *clone_ecs_tags_array(const ecs_tag_def_t *src, int count);

@@ -1321,7 +1321,7 @@ static int thaw_one(const zone_image_t *img, uint32_t k, zone_arena_t *a, uint8_
     const dns_rdata_name_layout_t *rlay = dns_rdata_name_layout(rr->type);
     /* A raw RR keeps its RDATA as it is (never compressed, RDATA of any shape): even for a type whose text form
      * exists, decoding it would make the record compressible (tinydns ":fqdn:4:...:" generic data). */
-    bool decoded = !(raw && rlay && (rlay->flags & DNS_RDN_COMPRESS)) && parse_resource_record(pkt, p, &off, a, &rec, &t) == 0;
+    bool decoded = !(raw && rlay && (rlay->flags & DNS_RDN_COMPRESS)) && parse_resource_record_flat(pkt, p, &off, a, &rec, &t) == 0;
     if (!decoded) {
         if (!raw) {
             syslog(LOG_ERR, "[Image] thaw: RR %u (type %u) cannot be decoded", k, rr->type);
@@ -1678,6 +1678,7 @@ int zone_image_validate(const void *buf, size_t len, char *why, size_t whylen) {
                 if (dns_rdata_structure_check(r->type, r->rdata_len ? vs.s + r->rdata_off : (const uint8_t *)"", r->rdata_len, &sw) != DNS_RDF_OK)
                     BAD("RR %u (type %u): %s", k, r->type, sw);
             }
+            if (r->type == 50 && !dns_nsec3_owner_text_ok(text)) BAD("RR %u: NSEC3 owner is not a base32hex hash (RFC 5155 3)", k);   /* (every builder refuses it) */
             if (r->type == 2) has_ns = true;
             else if (r->type == 39) has_dname = true;
             else if (r->type == 47) has_nsec = true;
@@ -1831,17 +1832,10 @@ int zone_image_validate(const void *buf, size_t len, char *why, size_t whylen) {
         if (first != img->n_n3entries) BAD("the NSEC3 chains hold %llu of %u entries", (unsigned long long)first, img->n_n3entries);
     }
 
-    /* NSEC3 iterations above ZONE_MAX_NSEC3_ITERATIONS (RFC 9276 §3.2) are refused for every source of a zone (validate_zone_pdns_types(), the parser): a query never hashes more than that.  The header, the chains and every NSEC3 /
-     * NSEC3PARAM RR are looked at, whatever they say about each other (the RDATA is what the engine reads: iterations are the 16 bits after algorithm and flags). */
+    /* The NSEC3 parameters a query hashes with are those of the header (zone_nsec3() in the engine): above ZONE_MAX_NSEC3_ITERATIONS (RFC 9276 §3.2) they are refused, so a query
+     * never hashes more than that, also with an image that select_nsec3_params() did not write.  The header must be those of n3_param_rr and of n3_chain (below).  An NSEC3 /
+     * NSEC3PARAM RR or a chain the header does not name may have more (the zone loads, as in BIND 9.20): no query hashes with them. */
     if (img->n3_iterations > ZONE_MAX_NSEC3_ITERATIONS) BAD("NSEC3 iterations %u in the header, more than %u (RFC 9276 section 3.2)", (unsigned)img->n3_iterations, ZONE_MAX_NSEC3_ITERATIONS);
-    for (uint32_t c = 0; c < img->n_n3chains; c++)
-        if (zone_image_n3chains(img)[c].iterations > ZONE_MAX_NSEC3_ITERATIONS) BAD("NSEC3 chain %u has %u iterations, more than %u (RFC 9276 section 3.2)", c, (unsigned)zone_image_n3chains(img)[c].iterations, ZONE_MAX_NSEC3_ITERATIONS);
-    for (uint32_t k = 0; k < n_rrs; k++) {
-        if ((rrs[k].type != 50 && rrs[k].type != 51) || rrs[k].rdata_len < 4) continue;
-        const uint8_t *rd = vs.s + rrs[k].rdata_off;
-        const unsigned it = (unsigned)((rd[2] << 8) | rd[3]);
-        if (it > ZONE_MAX_NSEC3_ITERATIONS) BAD("RR %u (%s) has %u NSEC3 iterations, more than %u (RFC 9276 section 3.2)", k, rrs[k].type == 50 ? "NSEC3" : "NSEC3PARAM", it, ZONE_MAX_NSEC3_ITERATIONS);
-    }
 
     /* the NSEC3 parameters of the zone (zone_nsec3() in the engine hands salt / chain to the lookups) */
     if (img->n3_param_rr == ZONE_IMAGE_NONE) {
@@ -1999,7 +1993,8 @@ int zone_image_check_policy(const void *buf, size_t len, const zone_image_policy
 
     /* RRs: class IN, no meta type, SOA only at the apex; what the zone is made of (DNSSEC RRs) and what restricts an RR */
     bool signed_zone = false, dnssec_rr = false;
-    uint32_t nsoa = 0, n_alias = 0;
+    uint32_t nsoa = 0, n_alias = 0, n_apex_n3p = 0;
+    bool apex_n3p_sha1 = false;
     for (uint32_t k = 0; k < n_rrs; k++) {
         const zone_image_rr_t *r = &rrs[k];
         if (r->class_val != 1) PBAD("RR %u: class %u, a zone holds class IN only", k, (unsigned)r->class_val);
@@ -2017,12 +2012,17 @@ int zone_image_check_policy(const void *buf, size_t len, const zone_image_policy
             if (r->name_id != apex) PBAD("RR %u: an SOA outside the apex", k);
             nsoa++;
         }
+        if (r->type == 51 && r->name_id == apex) {   /* validate_zone_pdns_types(): one apex NSEC3PARAM of hash algorithm 1 (SHA-1, RFC 5155 §11) */
+            n_apex_n3p++;
+            if (r->rdata_len == 0 || vs.s[r->rdata_off] == 1) apex_n3p_sha1 = true;
+        }
         if (r->ext_idx && !pol->extended && (ext_restricts(&exts[r->ext_idx - 1]) || (exts[r->ext_idx - 1].flags & ZONE_IMAGE_EXT_COUNTDOWN)))
             PBAD("RR %u: tinydns or tag attributes in a zone that did not announce the extended encoding", k);
     }
     if (nsoa == 0) PBAD("the apex has no SOA");
     if (nsoa > KARIDNS_SOA_SET_MAX) PBAD("more than %u SOA records", (unsigned)KARIDNS_SOA_SET_MAX);
     if (nsoa > 1 && !pol->extended) PBAD("several SOA records in a zone that did not announce the extended encoding");
+    if (n_apex_n3p && !apex_n3p_sha1) PBAD("no NSEC3PARAM at the apex has a supported hash algorithm (%u NSEC3PARAM RRs; only 1, SHA-1, is defined)", n_apex_n3p);
 
     /* what validate_zone_pdns_types() refuses in a zone of any source (the zone file, a transfer, the database): an ALIAS beside DNSSEC records, an ALIAS and an
      * A or AAAA RRset at one owner (the ALIAS stands for those RRsets), and an owner with two different CNAME, DNAME or RESINFO RRs (singleton types: RFC 1034 §3.6.2,

@@ -289,9 +289,10 @@ static void check_ds_digest_type(kc_tally_t *t, int digest_type, int algorithm, 
                         rec_type, rec_name, digest_type,
                         KNOWN_DS_DIGESTS[i].name, KNOWN_DS_DIGESTS[i].status);
             }
-            /* BIND (ds_43.c) refuses a digest of the wrong length for the digest type */
+            /* BIND (ds_43.c) refuses a digest of the wrong length for the digest types SHA-1, SHA-256 and SHA-384; a GOST digest (type 3) of
+             * another length than 32 octets (RFC 5933 4) it takes, so the zone loads (only its deprecation is warned about above) */
             long got = hex_fields_octets(digest_fields, digest_count);
-            if (got >= 0 && got != KNOWN_DS_DIGESTS[i].octets)
+            if (got >= 0 && digest_type != 3 && got != KNOWN_DS_DIGESTS[i].octets)
                 kc_error(t, DC_ZONE_DS_DIGEST_LENGTH, "%s '%s': a %s digest is %d octets, found %ld (RFC 4034 5.1.4, RFC 4509 2, RFC 6605 5)\n",
                          rec_type, rec_name, KNOWN_DS_DIGESTS[i].name, KNOWN_DS_DIGESTS[i].octets, got);
             return;
@@ -419,7 +420,7 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
         char hex[2048];
         bool hex_overflow = !zonemd_serial_digest(zm, &zm_serial, hex, sizeof(hex));
         if (soa && zm_serial != soa_serial) {
-            kc_error(t, DC_ZONE_ZONEMD_SERIAL_MISMATCH, "ZONEMD serial %u does not match SOA serial %u in zone '%s'\n", zm_serial, soa_serial, domain);
+            kc_warning(t, DC_ZONE_ZONEMD_SERIAL_MISMATCH, "ZONEMD serial %u does not match SOA serial %u in zone '%s'\n", zm_serial, soa_serial, domain);
             all_valid = false;
             continue;
         }
@@ -433,8 +434,8 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
         const bool dup_before = zm_first[halg] != i, dup_after = zm_first[halg] == i && zm_n[halg] > 1;
         if (dup_before) continue; // 最初の 1 件で報告済み
         if (dup_after) {
-            kc_error(t, DC_ZONE_ZONEMD_DUPLICATE, "Zone '%s' has more than one ZONEMD with Scheme %d and Hash %d; none of them can be "
-                        "verified (RFC 8976 section 4, step 4)\n", domain, scheme, halg);
+            kc_warning(t, DC_ZONE_ZONEMD_DUPLICATE, "Zone '%s' has more than one ZONEMD with Scheme %d and Hash %d; none of them can be "
+                          "verified (RFC 8976 section 4, step 4)\n", domain, scheme, halg);
             all_valid = false;
             continue;
         }
@@ -459,7 +460,7 @@ static bool verify_zonemd(const char *domain, const zone_arena_t *arena, kc_tall
         if (md_len[halg] == exp_len && memcmp(md[halg], expected, exp_len) == 0) {
             kc_ok(t, "ZONEMD (Scheme %d, Hash %d) for '%s' is VALID.\n", scheme, halg, domain);
         } else {
-            kc_error(t, DC_ZONE_ZONEMD_MISMATCH, "ZONEMD (Scheme %d, Hash %d) for '%s' is INVALID.\n", scheme, halg, domain);
+            kc_warning(t, DC_ZONE_ZONEMD_MISMATCH, "ZONEMD (Scheme %d, Hash %d) for '%s' is INVALID.\n", scheme, halg, domain);
             char got[2 * EVP_MAX_MD_SIZE + 1];
             for (unsigned int j = 0; j < md_len[halg]; j++) snprintf(got + 2 * j, sizeof(got) - 2 * j, "%02x", md[halg][j]);
             kc_detail(t, "       Expected: %s\n", hex);
@@ -628,17 +629,19 @@ static bool lint_not_cname_dnssec(const dns_record_t *r, const void *ctx) {
 }
 
 static void lint_glue_consistency(const zone_lint_in_t *in, const char *domain, const zone_arena_t *arena, kc_tally_t *t) {
-    if (lint_sev(in, ZC_INTEGRITY) == CHK_IGNORE) return;   /* check-integrity no: neither the NS glue nor the MX / SRV addresses are looked for */
+    const bool integrity_ignored = lint_sev(in, ZC_INTEGRITY) == CHK_IGNORE;   /* check-integrity no: neither the glue of a delegation nor the MX / SRV addresses are looked for */
     /* review dns_zone_lint.c [B9]: the targets that were checked, per kind (NS, MX / SRV), in an open-addressing table of the name pointers
      * (the old list held 64 names of 256 bytes on the stack, and after the 64th the same error was repeated) */
     size_t set_cap = 16;
     while (set_cap < arena->count * 2) set_cap <<= 1;
-    const char **checked[2];
+    const char **checked[3];
     checked[0] = calloc(set_cap, sizeof(char *));
     checked[1] = calloc(set_cap, sizeof(char *));
-    if (!checked[0] || !checked[1]) {
+    checked[2] = calloc(set_cap, sizeof(char *));
+    if (!checked[0] || !checked[1] || !checked[2]) {
         free(checked[0]);
         free(checked[1]);
+        free(checked[2]);
         kc_error(t, DC_INTERNAL_OOM, "out of memory while checking the glue of zone '%s'\n", domain);
         return;
     }
@@ -658,7 +661,10 @@ static void lint_glue_consistency(const zone_lint_in_t *in, const char *domain, 
             type_str = "SRV";
         }
         if (!target || !is_subdomain_of(target, domain)) continue;
-        int kind = rec->type_code == 2 ? 0 : 1;
+        /* 0: a delegation NS, 1: MX / SRV, 2: the apex NS RRset (BIND 9.20 zone_check_ns(): "has no address records", the zone is not loaded,
+         * also with check-integrity no; a delegation is a warning of check-integrity: "has no REQUIRED GLUE address records") */
+        int kind = rec->type_code == 2 ? (domain_names_match_ci(rec->name, domain) ? 2 : 0) : 1;
+        if (kind != 2 && integrity_ignored) continue;
 
         bool already_checked = false;
         size_t hs = dns_name_hash_ci(target) & (set_cap - 1);
@@ -674,14 +680,17 @@ static void lint_glue_consistency(const zone_lint_in_t *in, const char *domain, 
         // If target points to a CNAME, it will be flagged as ERROR by lint_cname_targets (RFC 2181 §10.3).
         if (lint_first_at(arena, target, SIZE_MAX, lint_is_cname, NULL) >= 0) continue;
         if (lint_first_at(arena, target, SIZE_MAX, lint_is_address, NULL) >= 0) continue;
-        if (kind == 0) {
-            kc_error(t, DC_ZONE_GLUE_MISSING, "In-bailiwick NS target '%s' lacks A/AAAA glue record in zone '%s'\n", target, domain);
+        if (kind == 2) {
+            kc_error(t, DC_ZONE_NS_NO_ADDRESS, "NS target '%s' of the apex of zone '%s' has no A/AAAA record\n", target, domain);
+        } else if (kind == 0) {
+            kc_warning(t, DC_ZONE_GLUE_MISSING, "In-bailiwick NS target '%s' of delegation '%s' lacks A/AAAA glue record in zone '%s'\n", target, rec->name, domain);
         } else {
             kc_warning(t, DC_ZONE_TARGET_NO_ADDRESS, "In-bailiwick %s target '%s' has no A/AAAA record in zone '%s'\n", type_str, target, domain);
         }
     }
     free(checked[0]);
     free(checked[1]);
+    free(checked[2]);
     /* グルーのアドレスの書式はゾーンパーサが検査済み。ゾーン外のアドレス (ゾーン外のターゲットのグルー) は
      * check_zone() の zone_arena_drop_out_of_zone() で報告して除いてある (R-27)。 */
 }
@@ -962,6 +971,50 @@ static uint32_t lint_dup_hash(const dns_record_t *r, uint8_t *buf) {
     return h;
 }
 
+/* a decimal number, signed and with a fraction where `sign` (the GPOS fields, RFC 1712 section 3) */
+static bool lint_decimal(const char *s, bool sign) {
+    if (!s) return false;
+    const char *p = s;
+    if (sign && (*p == '+' || *p == '-')) p++;
+    size_t digits = 0;
+    while (*p >= '0' && *p <= '9') { p++; digits++; }
+    if (sign && *p == '.') {
+        p++;
+        while (*p >= '0' && *p <= '9') { p++; digits++; }
+    }
+    return digits > 0 && *p == 0;
+}
+
+/* RDATA that breaks its RFC where BIND 9.20 takes it, so the zone loads (as in BIND) and karicheck warns: the size of a TLSA / SMIMEA hash
+ * (RFC 6698 2.1.3, dns_tlsa_data_size_ok()), the SVCB / HTTPS ohttp and tls-supported-groups values (dns_svcb_registry_check()), a GPOS field that
+ * is not a decimal number (RFC 1712 section 3; text only, as before: the octets of "\#" are not looked at) */
+static void lint_bind_loads(const zone_arena_t *arena, kc_tally_t *t) {
+    uint8_t *buf = NULL;
+    for (size_t i = 0; i < arena->count; i++) {
+        const dns_record_t *r = &arena->records[i];
+        if (!r->name) continue;
+        const uint16_t tc = r->type_code;
+        if (tc == 27) {
+            if (!r->generic_data && r->rdata_count == 3 && (!lint_decimal(r->rdata[0], true) || !lint_decimal(r->rdata[1], true) || !lint_decimal(r->rdata[2], true)))
+                kc_warning(t, DC_ZONE_GPOS_COORDINATE, "GPOS '%s': a longitude, latitude or altitude is not a decimal number (RFC 1712 section 3)\n", r->name);
+            continue;
+        }
+        if (tc != 52 && tc != 53 && tc != 64 && tc != 65) continue;
+        if (!buf && !(buf = malloc(65535))) return;
+        const long n = dns_record_canonical_rdata(r, buf, 65535);
+        if (n < 0) continue;   /* (the parser refused it) */
+        if (tc == 52 || tc == 53) {
+            if (!dns_tlsa_data_size_ok(buf, (size_t)n))
+                kc_warning(t, DC_ZONE_TLSA_DATA_LENGTH, "%s '%s': the data of matching type %u is %ld octets, not %d (RFC 6698 section 2.1.3)\n", r->type ? r->type : "TLSA", r->name,
+                           (unsigned)buf[2], n - 3, buf[2] == 1 ? 32 : 64);
+        } else {
+            const char *why = dns_svcb_registry_check(buf, (size_t)n);
+            if (why) kc_warning(t, DC_ZONE_SVCB_PARAM_VALUE, "%s '%s': %s\n", r->type ? r->type : "SVCB", r->name, why);
+        }
+    }
+    free(buf);
+}
+
 /* the same RR twice in one RRset (BIND check-dup-records: "<name>: <type>/<class> has duplicate rdata" at load).
  * R3-Z1 (review of 2026-12-11): a record has a later twin when one is in the table of the records after it, which is filled from the last record to
  * the first; comparing each record with the rest of its owner's chain cost N^2 / 2 compare_records() for the N records of one owner and type
@@ -1113,14 +1166,16 @@ static void lint_nsec3(const char *domain, const zone_arena_t *arena, kc_tally_t
             kc_warning(t, DC_ZONE_NSEC3PARAM_HASH_ALGORITHM, "NSEC3PARAM for '%s' uses hash algorithm %ld; only 1 (SHA-1) is defined "
                           "(RFC 5155 section 4.1.1), so the server ignores this NSEC3PARAM\n", r->name, algo);
         }
-        if (flags != 0) {
-            kc_error(t, DC_ZONE_NSEC3PARAM_FLAGS, "NSEC3PARAM for '%s' has Flags %ld; the Flags field must be 0 (the opt-out flag is only "
+        if (flags != 0) {   /* a warning: named-checkzone / named 9.20 load the zone (measured) */
+            kc_warning(t, DC_ZONE_NSEC3PARAM_FLAGS, "NSEC3PARAM for '%s' has Flags %ld; the Flags field must be 0 (the opt-out flag is only "
                         "meaningful in NSEC3 records) and an NSEC3PARAM with other Flags MUST be ignored "
                         "(RFC 5155 section 4.1.2), so the server ignores it\n", r->name, flags);
         }
-        if (iterations > 100) {
-            kc_error(t, DC_ZONE_NSEC3PARAM_ITERATIONS_HIGH, "NSEC3PARAM for '%s': iterations value is excessively high (%ld) and may cause severe "
-                        "performance/DoS issues\n", r->name, iterations);
+        if (iterations > 100) {   /* a warning: BIND 9.20 loads the zone ("excessive NSEC3PARAM iterations"); the server does not use it above 150 */
+            kc_warning(t, DC_ZONE_NSEC3PARAM_ITERATIONS_HIGH, "NSEC3PARAM for '%s': iterations value is excessively high (%ld) and may cause severe "
+                          "performance/DoS issues%s\n", r->name, iterations,
+                       iterations > (long)ZONE_MAX_NSEC3_ITERATIONS ? "; above 150 (RFC 9276 section 3.2) the server does not use this NSEC3PARAM "
+                                                                    "for denial of existence" : "");
         } else if (iterations != 0) {
             kc_warning(t, DC_ZONE_NSEC3PARAM_ITERATIONS, "NSEC3PARAM for '%s': iterations %ld; the iteration count MUST be 0 (RFC 9276 section 3.1)\n",
                        r->name, iterations);
@@ -1129,10 +1184,10 @@ static void lint_nsec3(const char *domain, const zone_arena_t *arena, kc_tally_t
             kc_warning(t, DC_ZONE_NSEC3PARAM_SALT, "NSEC3PARAM for '%s' uses salt %s; operators SHOULD NOT use a salt (RFC 9276 section 3.1)\n",
                        r->name, r->rdata[3]);
         }
-        if (algo == 1 && flags == 0 && salt_ok) usable++;
+        if (algo == 1 && flags == 0 && salt_ok && iterations <= (long)ZONE_MAX_NSEC3_ITERATIONS) usable++;   /* select_nsec3_params() */
     }
     if (params > 0 && usable == 0) {
-        kc_warning(t, DC_ZONE_NSEC3PARAM_UNUSABLE, "None of the %zu NSEC3PARAM RRs of zone '%s' is usable (Flags 0, hash algorithm 1); the server "
+        kc_warning(t, DC_ZONE_NSEC3PARAM_UNUSABLE, "None of the %zu NSEC3PARAM RRs of zone '%s' is usable (Flags 0, hash algorithm 1, at most 150 iterations); the server "
                       "does not use NSEC3 for denial of existence\n", params, domain);
     }
     const nsec3_params_t *active = &arena->nsec3_active;
@@ -1199,9 +1254,11 @@ static void lint_nsec3(const char *domain, const zone_arena_t *arena, kc_tally_t
                           "RFC 9276 section 3.1 recommends opt-out only for very large, sparsely signed zones\n",
                        optout, ch->iterations, salt, domain);
         }
-        if (ch->iterations > 100) {
-            kc_error(t, DC_ZONE_NSEC3_ITERATIONS_HIGH, "NSEC3 chain (iterations %u, salt %s; %zu RRs) in zone '%s': iterations value is excessively "
-                        "high and may cause severe performance/DoS issues\n", ch->iterations, salt, ch->count, domain);
+        if (ch->iterations > 100) {   /* a warning: BIND 9.20 loads the zone */
+            kc_warning(t, DC_ZONE_NSEC3_ITERATIONS_HIGH, "NSEC3 chain (iterations %u, salt %s; %zu RRs) in zone '%s': iterations value is excessively "
+                          "high and may cause severe performance/DoS issues%s\n", ch->iterations, salt, ch->count, domain,
+                       ch->iterations > ZONE_MAX_NSEC3_ITERATIONS ? "; above 150 (RFC 9276 section 3.2) the server does not use this chain for "
+                                                                   "denial of existence" : "");
         } else if (ch->iterations != 0) {
             kc_warning(t, DC_ZONE_NSEC3_ITERATIONS, "NSEC3 chain (iterations %u, salt %s; %zu RRs) in zone '%s': the iteration count MUST be 0 "
                           "(RFC 9276 section 3.1)\n", ch->iterations, salt, ch->count, domain);
@@ -1909,7 +1966,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                         kc_error(t, DC_ZONE_NAPTR_PREFERENCE_RANGE, "NAPTR preference '%s' out of range (0-65535) for name '%s' in zone '%s'\n",
                                 rdata[1], arena->records[i].name, domain);
                     }
-                    /* [T5] RFC 3403 §4.1: flags は [A-Za-z0-9] のみ許容 */
+                    /* [T5] RFC 3403 §4.1: flags は [A-Za-z0-9] のみ許容 (BIND 9.20 は検査せずゾーンを読む: 警告) */
                     const char *naptr_flags = rdata[2];
                     size_t naptr_flags_len = strlen(naptr_flags);
                     bool naptr_flags_ok = true;
@@ -1921,15 +1978,15 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                         }
                     }
                     if (!naptr_flags_ok) {
-                        kc_error(t, DC_ZONE_NAPTR_FLAGS, "NAPTR flags '%s' for name '%s' in zone '%s' must contain only "
+                        kc_warning(t, DC_ZONE_NAPTR_FLAGS, "NAPTR flags '%s' for name '%s' in zone '%s' must contain only "
                                 "[A-Za-z0-9] characters (RFC 3403 §4.1)\n",
                                 naptr_flags, arena->records[i].name, domain);
                     }
-                    /* [T5] RFC 3403 §4.1: regexp と replacement は同時に非空であってはならない */
+                    /* [T5] RFC 3403 §4.1: regexp と replacement は同時に非空であってはならない (BIND 9.20 は検査せずゾーンを読む: 警告) */
                     bool naptr_has_regexp = (strlen(rdata[4]) > 0);
                     bool naptr_has_replacement = (strlen(rdata[5]) > 0 && strcmp(rdata[5], ".") != 0);
                     if (naptr_has_regexp && naptr_has_replacement) {
-                        kc_error(t, DC_ZONE_NAPTR_REGEXP_REPLACEMENT, "NAPTR record for '%s' in zone '%s' sets both a regexp and a "
+                        kc_warning(t, DC_ZONE_NAPTR_REGEXP_REPLACEMENT, "NAPTR record for '%s' in zone '%s' sets both a regexp and a "
                                 "non-root replacement field; RFC 3403 section 4.1 requires exactly one of them to be empty\n",
                                 arena->records[i].name, domain);
                     }
@@ -1954,7 +2011,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                     }
                     const char *caa_tag = rdata[1];
                     size_t caa_tag_len = strlen(caa_tag);
-                    bool caa_tag_ok = (caa_tag_len >= 1 && caa_tag_len <= 15);
+                    bool caa_tag_ok = caa_tag_len >= 1;
                     for (size_t ti = 0; caa_tag_ok && ti < caa_tag_len; ti++) {
                         char c = caa_tag[ti];
                         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))
@@ -1962,9 +2019,13 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                     }
                     if (!caa_tag_ok) {
                         kc_error(t, DC_ZONE_CAA_TAG_SYNTAX, "CAA tag '%s' for name '%s' does not match RFC 8659 syntax "
-                                "(1-15 chars, [a-zA-Z0-9] only)\n",
+                                "([a-zA-Z0-9] only, at least one)\n",
                                 caa_tag, arena->records[i].name);
                     } else {
+                        /* RFC 6844 5.1: "SHOULD be no more than 15" (RFC 8659 4.1 sets no limit); BIND 9.20 takes any length up to 255: a warning */
+                        if (caa_tag_len > 15)
+                            kc_warning(t, DC_ZONE_CAA_TAG_LENGTH, "CAA tag '%s' for name '%s' is longer than 15 characters (RFC 6844 section 5.1)\n",
+                                       caa_tag, arena->records[i].name);
                         bool known_tag = (strcasecmp(caa_tag, "issue") == 0 ||
                                           strcasecmp(caa_tag, "issuewild") == 0 ||
                                           strcasecmp(caa_tag, "iodef") == 0 ||
@@ -1975,7 +2036,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
                         if (!known_tag) {
                             bool is_critical = ((strtoul(rdata[0], NULL, 10) & 0x80) != 0);
                             if (is_critical) {
-                                kc_error(t, DC_ZONE_CAA_TAG_CRITICAL, "CAA record for '%s' has unknown tag '%s' with the critical flag set; "
+                                kc_warning(t, DC_ZONE_CAA_TAG_CRITICAL, "CAA record for '%s' has unknown tag '%s' with the critical flag set; "
                                         "RFC 8659 requires issuers to refuse issuance\n",
                                         arena->records[i].name, caa_tag);
                             } else {
@@ -2059,7 +2120,8 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
 
         // DSYNC (66, RFC 9859): validate RRtype mnemonic
         if (tcode == 66 && rcount >= 1 && !arena->records[i].generic_data) {
-            if (get_type_code(rdata[0]) == 0) {
+            uint16_t dsync_type;
+            if (!dns_rrtype_from_text(rdata[0], &dsync_type)) {
                 kc_warning(t, DC_ZONE_DSYNC_TYPE_UNKNOWN, "DSYNC record has unknown RRtype mnemonic '%s' for name '%s'\n",
                         rdata[0], arena->records[i].name);
             }
@@ -2130,6 +2192,12 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
         char soa_err[320];
         if (zone_arena_check_soa_set(arena, domain, soa_err, sizeof(soa_err)) < 0)
             kc_error(t, DC_ZONE_SOA_INVALID, "%s (%s)\n", soa_err, in->src);
+        /* BIND 9.20 dns_zone_cdscheck(): named-checkzone and named refuse a primary zone whose CDS / CDNSKEY RRset names an algorithm no DNSKEY
+         * has, or holds the delete signal with other records (every zone this checks is a primary one: karicheck zone / zones, karidns-dbloader
+         * --check, karidns-zone import) */
+        char cds_err[400];
+        int cds_rc = zone_arena_check_cds(arena, domain, NULL, cds_err, sizeof(cds_err));
+        if (cds_rc != 0) kc_error(t, cds_rc == -2 ? DC_INTERNAL_OOM : DC_ZONE_CDS_INCONSISTENT, "%s (%s)\n", cds_err, in->src);
         /* a SOA that no client can see: a location the zone does not define, or a countdown time stamp that is over (tdlookup.c) */
         time_t soa_now = time(NULL);
         for (size_t i = 0; i < arena->count; i++) {
@@ -2220,6 +2288,7 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
     lint_cname_targets(in, domain, arena, t);
     lint_wildcard(in, arena, t);
     lint_dup_records(in, arena, t);
+    lint_bind_loads(arena, t);
     lint_mx_address(in, arena, t);
     lint_check_names(in, arena, t);
     lint_nsec3(domain, arena, t);

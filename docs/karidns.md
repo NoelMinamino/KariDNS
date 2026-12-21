@@ -1121,7 +1121,7 @@ In a `view`: `database-file "<path>";` (sqlite3) or `database-schema "<name>";` 
 
 **Sizes and times.** Measured on 4 vCPU with SQLite3: 10,000 zones of 1,000 records (10^7 records) are served 24 s after the start (13 s with `ingest-threads 2; loader-threads 2;`) and use about 1.1 GB in the Backend; 1,000,000 zones of 11 records take 33 s (19 s) and about 3 GB. A restart reads the whole database again (there are no persisted images in this release), and so does a restarted loader before it reports its first batch, while the Backend keeps answering. `karictl reload <zone>` of one zone takes about 20-30 ms at 10,000 zones and 76 ms at 100,000 zones (`tests/run_db_zoneadd_perf_test.sh`) and 5-11 ms at 1,000,000 zones (the loader looks the zone up by name). At 1,000,000 zones a one-zone change is served 15-25 ms after the command (100 changes); auto reload follows a commit within about `poll-interval` plus `coalesce` (1.0-1.3 s with 1 s and 200 ms). If the loader dies it is restarted after 1 s, 2 s, 4 s ... 60 s. All figures, the thread sweep and the recommended `ingest-threads` / `loader-threads` are in [`karidns-dbloader(8)`](karidns-dbloader.md), "Measurements".
 
-**Zone images.** The loader builds each zone as a zone image and sends it in `ZONE_IMAGE` messages; the Backend checks it (`zone_image_validate_ex()`: the apex and the owners (printable text), the class, the SOA rules, the extension rules, the rules every source of a zone has (NSEC3 iterations above 150 are refused, RFC 9276 section 3.2; ALIAS and LUA RDATA; an ALIAS beside A / AAAA or DNSSEC records; one CNAME, DNAME or RESINFO RR to a name; the RDATA size of the fixed-size types: A 4 octets, AAAA 16, NID 10, L32 6, L64 10, EUI48 6, EUI64 8, RFC 1035 section 3.4.1, RFC 3596 section 2.2, RFC 6742 sections 2.1-2.3, RFC 7043 sections 3.1 and 4.1), the sizes, the counts, the hash table's load, `max-zone-records` as the number of RRs with the SOA once, `max-zone-bytes` as the size of the image, and the limits of the zone of `karidns.conf`) and uses it as it is. A zone that fails is rejected as a zone (the last good version keeps serving, `karictl dbstatus <zone>` names the reason); an image that does not agree with the `ZONE_BEGIN` before it, or comes in more or fewer octets than announced, is a protocol error and the loader is restarted. A loader that does not send images, or builds another image version, is refused at HELLO (the log says so); the loader and the server of one release agree. With the zone store the zones of a first fill and of the background fetch go to the store as they are and are attached when the first query comes (`store.fill.*` of `karictl store`). The digest of a zone is SHA-256 of the image plus the markers of the settings, the profile and a presigned zone: a zone the store holds with the digest of the previous release is sent once more at the first start after the upgrade (its content is the same).
+**Zone images.** The loader builds each zone as a zone image and sends it in `ZONE_IMAGE` messages; the Backend checks it (`zone_image_validate_ex()`: the apex and the owners (printable text), the class, the SOA rules, the extension rules, the rules every source of a zone has (NSEC3 parameters of the zone, those its denial proofs hash with, above 150 iterations are refused, RFC 9276 section 3.2; apex NSEC3PARAM RRs none of which has hash algorithm 1; ALIAS and LUA RDATA; an ALIAS beside A / AAAA or DNSSEC records; one CNAME, DNAME or RESINFO RR to a name; the RDATA size of the fixed-size types: A 4 octets, AAAA 16, NID 10, L32 6, L64 10, EUI48 6, EUI64 8, RFC 1035 section 3.4.1, RFC 3596 section 2.2, RFC 6742 sections 2.1-2.3, RFC 7043 sections 3.1 and 4.1), the sizes, the counts, the hash table's load, `max-zone-records` as the number of RRs with the SOA once, `max-zone-bytes` as the size of the image, and the limits of the zone of `karidns.conf`) and uses it as it is. A zone that fails is rejected as a zone (the last good version keeps serving, `karictl dbstatus <zone>` names the reason); an image that does not agree with the `ZONE_BEGIN` before it, or comes in more or fewer octets than announced, is a protocol error and the loader is restarted. A loader that does not send images, or builds another image version, is refused at HELLO (the log says so); the loader and the server of one release agree. With the zone store the zones of a first fill and of the background fetch go to the store as they are and are attached when the first query comes (`store.fill.*` of `karictl store`). The digest of a zone is SHA-256 of the image plus the markers of the settings, the profile and a presigned zone: a zone the store holds with the digest of the previous release is sent once more at the first start after the upgrade (its content is the same).
 
 **Auto reload (`auto-reload yes;`).** Every `poll-interval` seconds the loader asks each view's database, on a connection it keeps open for that, for `PRAGMA data_version` (a change made by any other connection; one pragma, whatever the size of the database). Only when it changed does it look at the end of the change log `karidns_changes`: no new rows, nothing to do. The first change starts a coalescing window of `coalesce` milliseconds (later changes do not extend it); when it ends the loader makes one **batch of kind `auto`** for that view: the same comparison as `karictl reload` (the zones the change log lists since the last load, zones whose serial differs, zones the Backend refused, `ZONE_DELETE` for zones that left the database, and the digest gate: a zone whose data did not change is not sent). The serial need not change. A change is visible after at most `poll-interval` + `coalesce` + the time to read and build the zones (about 3 to 4 s with the defaults, measured in `tests/run_db_autoreload_test.sh`).
 
@@ -1930,36 +1930,73 @@ The default format is the master file format of RFC 1035 §5 as BIND reads it.
 - **The structure of the RDATA.** One rule holds for a record in its text form, as `\#`, as a tinydns `:` line, in a
   transfer (AXFR/IXFR in), in an UPDATE and in a database zone; a record of a zone file or a database row that breaks it is
   an error of its line, and the zone is not loaded (the version in service stays), a transfer is rejected, an UPDATE gets
-  FORMERR:
+  FORMERR (SERVFAIL for an IPSECKEY gateway type above 3, an NXT bit map and an NSEC3 owner, REFUSED for a compressed name in a key
+  or signature of algorithm 253: the RCODEs of named 9.20, which parses the whole request first). The rules are those of BIND 9.20's decoders (the `fromwire` functions of `lib/dns/rdata`): what BIND refuses in a zone,
+  a transfer or an UPDATE is refused, and what it loads is loaded.
   A 4 octets, AAAA 16, NID 10, L32 6, L64 10, EUI48 6, EUI64 8 (RFC 1035 §3.4.1, RFC 3596 §2.2, RFC 6742 §2.1-2.3, RFC 7043 §3.1, §4.1);
   a DS, CDS, TA or DLV digest of type 1 (SHA-1) is 20 octets, of type 2 (SHA-256) 32 and of type 4 (SHA-384) 48 (RFC 4034 §5.1.4, RFC 4509 §2, RFC 6605 §5);
   an SSHFP fingerprint of type 1 is 20 octets and of type 2 32 (RFC 4255 §3.1.3, RFC 6594 §5);
-  TLSA and SMIMEA data of matching type 1 (SHA-256) is 32 octets and of type 2 (SHA-512) 64 (RFC 6698 §2.1.3, RFC 8162 §2);
-  a ZONEMD digest is at least 12 octets, and with the SIMPLE scheme 48 for SHA384 and 64 for SHA512 (RFC 8976 §2.2.3, §2.2.4);
-  a CAA tag is 1 to 255 letters and digits (RFC 8659 §4.1); HINFO is two `<character-string>`s (RFC 1035 §3.3.2), X25 one,
-  ISDN one or two (RFC 1183 §3.1, §3.2), GPOS three (RFC 1712 §3), NINFO, SPF, AVC, RESINFO and WALLET one or more;
-  LOC version 0 is 16 octets (RFC 1876 §2); WKS, KEY, CERT, URI and CSYNC have their fixed fields (RFC 1035 §3.4.2,
-  RFC 2535 §3.1, RFC 4398 §2, RFC 7553 §4.5, RFC 7477 §2.1.1); the names in RRSIG and NSEC are not compressed (RFC 4034 §3.1.7,
+  TLSA and SMIMEA have their three fields and at least one octet of data (RFC 6698 §2.1, RFC 8162 §2);
+  a ZONEMD digest is at least 12 octets, 48 for SHA384 and 64 for SHA512 whatever the scheme (RFC 8976 §2.2.3, §2.2.4; as BIND, which
+  refuses the scheme 241 record of the example in RFC 8976 appendix A.3);
+  a CAA tag is 1 to 255 letters and digits (RFC 8659 §4.1); HINFO is two `<character-string>`s (RFC 1035 §3.3.2), X25 one of at least
+  4 decimal digits, ISDN one or two (RFC 1183 §3.1, §3.2), GPOS three (RFC 1712 §3), NINFO, SPF, AVC, RESINFO and WALLET one or more;
+  LOC version 0 is 16 octets, its size and precisions a mantissa of 1-9 and an exponent of 0-9 (or 0), its latitude and longitude
+  within 90 and 180 degrees (RFC 1876 §2); a WKS bit map has no trailing zero octet and at most 8192 octets (RFC 1035 §3.4.2);
+  KEY and CSYNC have their fixed fields (RFC 2535 §3.1, RFC 7477 §2.1.1), CERT at least one octet of certificate (RFC 4398 §2), URI
+  a target of at least one octet (RFC 7553 §4.5), SINK its meaning, coding and subcoding, DOA its fixed fields and a media type
+  inside the RDATA (draft-durand-doa-over-dns-03 §3.1), ATMA its format and an address, of decimal digits for E.164 (format 1);
+  NSAP, EID, NIMLOC, DHCID, OPENPGPKEY, HHIT and BRID are not empty; an NXT type bit map covers types 1-127 without trailing zero
+  octets (RFC 2535 §5.2); a NAPTR regexp is empty or `delim ERE delim replacement delim flags` with a valid extended regular
+  expression, the flag `i` only and back references the ERE has groups for (RFC 3403 §4.1, as BIND `txt_valid_regex()`);
+  the names in RRSIG and NSEC are not compressed (RFC 4034 §3.1.7,
   §4.1.1), and RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY, CDNSKEY and DS have their RFC 4034 / RFC 5155 layout.
+  The owner of an NSEC3 starts with a base32hex hash of at most 39 octets (RFC 5155 §3): named and named-checkzone refuse another one
+  in a zone file ("bad owner name (check-names)", an error for `check-names warn` too) and in a message, and so does KariDNS
+  (`zone.nsec3.owner`; a transfer is rejected, an UPDATE gets SERVFAIL as from named). KariDNS does not read `check-names`: with
+  `check-names ignore` named loads such a zone file, KariDNS does not. `karidns-signzone` reads zones as `dnssec-signzone` does,
+  without this check.
+- **NSEC3 parameters.** As BIND 9.20 (named-checkzone and named 9.20.31, measured), a zone loads whatever the NSEC3 /
+  NSEC3PARAM iterations (BIND warns "excessive NSEC3PARAM iterations N > 50"), whatever the Flags of an NSEC3PARAM and whatever
+  the hash algorithm of an NSEC3. A zone whose apex has NSEC3PARAM RRs none of which has hash algorithm 1 (SHA-1, RFC 5155 §11)
+  is not loaded, from a zone file, a transfer or a database (BIND: "no supported nsec3 hash algorithm"; a transfer: "bad zone");
+  with one of algorithm 1 beside them the others are ignored (RFC 5155 §7.4). The server answers with the NSEC3 parameters of a
+  usable apex NSEC3PARAM (Flags 0, RFC 5155 §4.1.2; algorithm 1; at most 150 iterations, RFC 9276 §3.2), so a query never hashes
+  a name more than 150 times: an NSEC3PARAM above 150 is not used (`[Zone] ... is not used for denial of existence` in the log),
+  and without another usable one the zone gives the proofs of a zone without NSEC3PARAM. `karicheck` warns about each of these.
+  Unlike BIND, KariDNS does not refuse an unsupported NSEC3PARAM hash algorithm in a zone that takes updates (BIND: "unsupported
+  nsec3 hash algorithm in dynamic zone"). An UPDATE that adds an NSEC3PARAM changes the zone data (BIND turns it into a signing
+  request: KariDNS does no online signing): one above 150 iterations is added and not used (BIND: REFUSED, "too many NSEC3
+  iterations"), and one that would leave the apex NSEC3PARAM RRs without one of algorithm 1 gets SERVFAIL, the zone unchanged.
+  KEY, DNSKEY, CDNSKEY and RKEY have a key (none for a KEY of the no-key flags, RFC 2535 §3.1.2; an RKEY has flags 0), RRSIG
+  and SIG a signature, and an RRSIG signer has no more labels than its Labels field (RFC 4035 §5.3.1); the key or signature of
+  algorithm 253 starts with an uncompressed name and of 254 with a length octet and a BER encoded OID of that length (RFC 4034
+  appendix A.1.1), as BIND 9.20 checks them (`check_private()`).
   APL items fill the RDATA, with a prefix of 0-32 and at most 4 octets for IPv4, 0-128 and 16 for IPv6, and no trailing zero
-  octet (RFC 3123 §4); the IPSECKEY gateway has its type's size or is an uncompressed name (RFC 4025 §2); HIP has a HIT and a
+  octet (RFC 3123 §4); the IPSECKEY gateway type is 0-3, its gateway has the type's size or is an uncompressed name, and a public key
+  of at least one octet follows (RFC 4025 §2; BIND: "not implemented", "unexpected end of input"); HIP has a HIT and a
   public key, and its rendezvous servers are uncompressed names (RFC 8005 §5); the AMTRELAY relay has its type's size or is
   an uncompressed name (RFC 8777 §4.2); DSYNC is RRtype, scheme, port and one uncompressed target (RFC 9859 §2.1); TALINK is
   two uncompressed names (draft-ietf-dnsop-dnssec-trust-history-02 §3, expired); SVCB and HTTPS have an uncompressed target and
   SvcParams in strictly increasing key order, `mandatory` lists keys that are in the record and not itself, `alpn` holds
   non-empty alpn-ids, `no-default-alpn` is empty and needs `alpn`, `port` is 2 octets, `ipv4hint` / `ipv6hint` non-empty lists
-  of addresses, `dohpath` a relative URI template containing the variable `dns` (RFC 9461 §5), `ohttp` empty
-  (RFC 9540 §4), and `tls-supported-groups` (`key9`) a non-empty list of unique 2-octet group numbers
-  (draft-ietf-tls-key-share-prediction-05 §3.1; RFC 9460 §2.2, §7, §8; `ech` and other unknown keys are opaque). An IPSECKEY
-  gateway type, an AMTRELAY relay type or an APL address family that is not defined takes any octets.
+  of addresses, `dohpath` a relative URI template containing the variable `dns` (RFC 9461 §5; RFC 9460 §2.2, §7, §8; `ech` and
+  other unknown keys are opaque). `ohttp` (`key8`, RFC 9540 §4) and `tls-supported-groups` (`key9`,
+  draft-ietf-tls-key-share-prediction-05 §3.1), which BIND 9.20 does not know, take any value as in BIND; `karicheck zone` warns
+  about an `ohttp` that is not empty and a `tls-supported-groups` that is not a non-empty list of unique 2-octet groups
+  (`zone.svcb.param-value`). A zone file writes them `key8` and `key9`: BIND 9.20 refuses the names (syntax error) and so does
+  KariDNS; PowerDNS data keeps the names and their rules (PowerDNS 5.1 knows the keys: such a value is refused there, by the loader and
+  by `karidns-zone import`). `key65535` (reserved, RFC 9460 §14.3.2) is taken, as in BIND.
+  An AMTRELAY relay type or an APL address family that is not defined takes any octets.
   A TXT with RDLENGTH 0 in a transfer or an UPDATE is not TXT RDATA (one or more strings, RFC 1035 §3.3.14): the transfer is
   rejected and the old zone kept, the UPDATE gets FORMERR, as in BIND.
   SIG and NXT from the wire may have compressed names (RFC 3597 §4: a receiver SHOULD decompress them): they are written out in
   full and kept so; as `\#` a pointer is an error.
   A digest type, fingerprint type, matching type, hash algorithm or LOC version that is not listed takes any size, and an
-  unknown type any octets. BIND 9.20 refuses the DS, SSHFP and CAA cases as well (`ds_43.c`, `sshfp_44.c`, `caa_257.c`);
-  it does not check the TLSA / SMIMEA hash sizes, which KariDNS does. `karicheck zone` reports each (`zone.ds.digest-length`, `zone.sshfp.fingerprint-length`,
-  `zone.caa.tag-syntax`, `zone.zonemd.digest-length`, `zone.tlsa.data-length`; a text form the parser refuses is `zone.syntax`).
+  unknown type any octets. The size of a TLSA / SMIMEA hash (matching type 1, SHA-256, 32 octets; 2, SHA-512, 64; RFC 6698 §2.1.3)
+  is not checked at load, as BIND 9.20 does not check it: `karicheck zone` warns (`zone.tlsa.data-length`). `karicheck zone` reports
+  each error (`zone.ds.digest-length`, `zone.sshfp.fingerprint-length`, `zone.caa.tag-syntax`, `zone.zonemd.digest-length`; a text
+  form the parser refuses is `zone.syntax`).
   A text APL item that is not `[!]family:address/prefix` (family 1 or 2, a prefix in range, RFC 3123 §5) is an error of its line, `zone.apl.item`, as the same RDATA is
   refused in the other forms; an APL with no items is valid.
   More generally, a text record whose RDATA cannot be written in wire form for its type (an MX without a name, a TXT without a string, TLSA data that is not hex, a number
@@ -1968,9 +2005,12 @@ The default format is the master file format of RFC 1035 §5 as BIND reads it.
   (`offset=` is the byte offset in that file). tinydns data lines do not pass
   the text parser and still leave such a record out; an UPDATE or a transfer with such an RR is refused as a whole.
   Text RDATA that the encoder used to take although its type does not allow it is an error of its line too: an X25 address that is not decimal digits
-  (`zone.x25.address`, RFC 1183 §3.1), a GPOS longitude, latitude or altitude that is not a decimal number (`zone.gpos.coordinate`,
-  RFC 1712 §3), a type of an RRSIG, NSEC, NSEC3 or CSYNC that is neither a mnemonic nor `TYPEnnn` (`zone.rdata.type-name`, RFC 4034 §3.2, §4.2,
-  RFC 3597 §5), and an A6 without its address suffix or prefix name (`zone.a6.fields`, RFC 2874 §3.1.1).
+  (`zone.x25.address`, RFC 1183 §3.1), a type of an RRSIG, NSEC, NSEC3 or CSYNC that is neither a mnemonic nor `TYPEnnn` (`zone.rdata.type-name`, RFC 4034 §3.2, §4.2,
+  RFC 3597 §5), an A6 without its address suffix or prefix name (`zone.a6.fields`, RFC 2874 §3.1.1), and, as BIND 9.20 refuses them: base64 after
+  the `=` padding (`AQ== AQ==`), an EUI48 / EUI64 that is not `xx-xx-...` (RFC 7043 §3.2, §4.2), an NSEC3 / NSEC3PARAM salt or a HIP HIT of an odd
+  number of hex digits, a URI target that is not a quoted string (RFC 7553 §4.4), an NXT type that is unknown, 0 or above 127. A DSYNC RRtype may
+  be a mnemonic, `TYPEnnn` or a decimal number (RFC 9859 §2.2, as BIND). A GPOS longitude, latitude or altitude that is not a decimal number
+  (RFC 1712 §3) is a warning (`zone.gpos.coordinate`), as BIND loads it.
 - **`\# <length> <hex>`** (RFC 3597 §5): the hex digits may be split over any number of tokens, for every type, as far as the
   limit of a record line allows (512 fields; a line with more is a zone file error, use `( )` and fewer, longer tokens).
   The tokens are the RDATA octets whatever the type's own text form is, so the same record with 3 tokens or with 100 is

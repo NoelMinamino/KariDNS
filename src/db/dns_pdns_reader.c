@@ -1553,7 +1553,7 @@ static int wire_check_all(const pdns_zone_t *z, size_t *bad, const char **why) {
         memset(&back, 0, sizeof(back));
         size_t pos = DNS_HEADER_SIZE;
         uint16_t type = 0;
-        if (parse_resource_record(buf, off, &pos, &tmp, &back, &type) != 0 || pos != off) {
+        if (parse_resource_record_flat(buf, off, &pos, &tmp, &back, &type) != 0 || pos != off) {
             *bad = i;
             *why = "RDATA is not valid wire data for the record type (the Backend would refuse the zone)";
             rc = 1;
@@ -1730,6 +1730,7 @@ int pdns_zone_finish(pdns_zone_t *z) {
     ctx.default_origin = ".";
     ctx.err_out = &err;
     ctx.no_check_svcb = true;   /* (PowerDNS serves an SVCB that BIND's check-svcb refuses) */
+    ctx.pdns_svc_names = true;  /* (PowerDNS 5.1 writes ohttp and tls-supported-groups by name) */
     int rc = parse_zone_fast(z->text, z->text_len, &z->arena, &ctx);
     if (rc < 0) {
         size_t r = (size_t)-1;
@@ -1812,6 +1813,18 @@ int pdns_zone_finish(pdns_zone_t *z) {
             zfail(z, true, z->soa_row_id, "SOA serial is not a decimal number up to 4294967295");
             return -1;
         }
+    }
+    {   /* BIND 9.20 dns_zone_cdscheck(): a primary zone whose CDS / CDNSKEY RRset names an algorithm no DNSKEY has, or holds the delete signal with
+         * other records, is not loaded (the rows of a SLAVE / CONSUMER zone never come here) */
+        char cerr[400];
+        unsigned dep = 0;
+        int cr = zone_arena_check_cds(&z->arena, z->name, &dep, cerr, sizeof(cerr));
+        if (cr != 0) {
+            zfail(z, false, 0, "%s", cerr);
+            return -1;
+        }
+        if (dep & ZONE_CDS_DEPRECATED_SHA1) zwarn(z, false, 0, "deprecated CDS digest type 1 (SHA-1)");
+        if (dep & ZONE_CDS_DEPRECATED_GOST) zwarn(z, false, 0, "deprecated CDS digest type 3 (GOST)");
     }
     if ((z->flags & PDNS_F_PRESIGNED) && apply_presigned(z) != 0) return -1;
     if (z->flags & PDNS_F_PRESIGNED) (void)presigned_upper_hash_owners(&z->arena);   /* open item 1: BIND's spelling */

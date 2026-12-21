@@ -25,6 +25,7 @@
 #include "dag_transport.h"
 #include "dag_plus_opts.h"
 #include "karidns_tool_linkage.h"
+#include "dns_dnssec_key.h"   /* dns_dnssec_key_id_bind(): the key id of the DNSKEY comments */
 #include <stddef.h>   /* offsetof: PLUS_BOOL_OPTS */
 #ifdef _WIN32
 #include <shellapi.h>   /* CommandLineToArgvW: the arguments in UTF-8 (main) */
@@ -669,20 +670,31 @@ KARIDNS_TOOL_FN void sink_multiline_b64_inline(rdata_sink_t *sink, const char *b
     sink_printf(sink, " )");
 }
 
-/* DNSKEY/CDNSKEY/KEY/RKEY. 鍵の注釈は dig と同じ: DNSKEY/CDNSKEY は "; KSK;"/"; ZSK;" を付け、KEY/RKEY は付けない。
- * +multiline では +norrcomments を明示しない限り注釈を出す (dig の +multiline は +rrcomments を含む)。 */
+/* DNSKEY/CDNSKEY/KEY/RKEY. 鍵の注釈は dig (BIND 9.20 generic_totext_key()) と同じ: DNSKEY/CDNSKEY は "; KSK;" / "; revoked KSK;" / "; ZSK;" を付け、
+ * KEY/RKEY は付けない。alg は BIND の名前 (なければ番号)、253 / 254 は鍵の先頭の名前 / OID (dns_dnssec_alg_comment())。key id は
+ * dst_region_computeid() (RFC 4034 付録 B の和: アルゴリズム 1 も B.1 ではない)。+multiline では +norrcomments を明示しない限り注釈を出す
+ * (dig の +multiline は +rrcomments を含む)。+nocrypto は鍵の代わりに "[key id = N]" を同じ位置に置く。 */
 KARIDNS_TOOL_FN void sink_dnskey_like(rdata_sink_t *sink, const uint8_t *rdata, size_t rdlen, const display_opts_t *dopt,
                                       bool zone_key) {
     if (rdlen < 4) { sink_printf(sink, "(malformed)"); return; }
     uint16_t flags = (rdata[0]<<8)|rdata[1];
     uint8_t protocol = rdata[2];
     uint8_t algorithm = rdata[3];
-    uint16_t keytag = compute_dnskey_tag(rdata, rdlen);
-    const char *alg_name = dnssec_algo_name(algorithm);
-    bool is_ksk = (flags & 0x01) != 0;
+    uint16_t keyid = dns_dnssec_key_id_bind(rdata, rdlen);
+    char alg_name[1024];
+    dns_dnssec_alg_comment(algorithm, rdata + 4, rdlen - 4, alg_name, sizeof(alg_name));
+    const char *keyinfo = (flags & 0x01) ? ((flags & 0x80) ? "revoked KSK" : "KSK") : "ZSK";
+    const bool text = dopt && !dopt->yaml;
+    const bool multiline = text && dopt->multiline;
+    const bool comments = text && (multiline ? (dopt->rrcomments_set ? dopt->rrcomments : true) : dopt->rrcomments);
+    char comment[1200];
+    if (zone_key) snprintf(comment, sizeof(comment), " ; %s; alg = %s ; key id = %u", keyinfo, alg_name, keyid);
+    else snprintf(comment, sizeof(comment), "; alg = %s ; key id = %u", alg_name, keyid);
 
-    if (dopt && !dopt->yaml && !dopt->show_crypto) {
-        sink_printf(sink, "%u %u %u [key id = %u]", flags, protocol, algorithm, keytag);
+    if (text && !dopt->show_crypto) {
+        if (multiline) sink_printf(sink, "%u %u %u (\n\t\t\t\t[key id = %u]%s)", flags, protocol, algorithm, keyid, comments ? "\n\t\t\t\t" : " ");
+        else sink_printf(sink, "%u %u %u [key id = %u]%s", flags, protocol, algorithm, keyid, comments ? " " : "");
+        if (comments) sink_printf(sink, "%s", comment);
         return;
     }
 
@@ -690,8 +702,7 @@ KARIDNS_TOOL_FN void sink_dnskey_like(rdata_sink_t *sink, const uint8_t *rdata, 
     char *b64 = base64_encode_alloc(&rdata[4], rdlen - 4, &n);
     if (!b64) { sink_printf(sink, "(oom)"); return; }
 
-    if (dopt && !dopt->yaml && dopt->multiline) {
-        bool comments = dopt->rrcomments_set ? dopt->rrcomments : true;
+    if (multiline) {
         sink_printf(sink, "%u %u %u (\n", flags, protocol, algorithm);
         if (!comments) {
             sink_multiline_b64(sink, b64, n, dopt->split_width);
@@ -702,19 +713,12 @@ KARIDNS_TOOL_FN void sink_dnskey_like(rdata_sink_t *sink, const uint8_t *rdata, 
                 sink_printf(sink, "\t\t\t\t%.*s\n", chunk, b64 + i);
                 i += chunk;
             }
-            if (zone_key) {
-                sink_printf(sink, "\t\t\t\t) ; %s; alg = %s ; key id = %u", is_ksk ? "KSK" : "ZSK", alg_name, keytag);
-            } else {
-                sink_printf(sink, "\t\t\t\t); alg = %s ; key id = %u", alg_name, keytag);
-            }
+            sink_printf(sink, "\t\t\t\t)%s", comment);
         }
     } else {
         sink_printf(sink, "%u %u %u ", flags, protocol, algorithm);
         sink_split_b64(sink, b64, n, (dopt && dopt->split_width > 0) ? dopt->split_width : 0);
-        if (dopt && !dopt->yaml && dopt->rrcomments) {
-            if (zone_key) sink_printf(sink, "  ; %s; alg = %s ; key id = %u", is_ksk ? "KSK" : "ZSK", alg_name, keytag);
-            else sink_printf(sink, " ; alg = %s ; key id = %u", alg_name, keytag);
-        }
+        if (comments) sink_printf(sink, " %s", comment);
     }
     free(b64);
 }
@@ -875,11 +879,15 @@ KARIDNS_TOOL_FN void sink_svcparams(rdata_sink_t *sink, const uint8_t *rdata, si
                 break;
             }
             case 4: sink_svcparam_ipvXhint(sink, value, vlen, false); break;
-            case 5: { // ech
+            case 5: { // ech: BIND generic_totext_in_svcb() writes base64 without quotes, and a key without a value as its name alone
+                if (vlen == 0) {
+                    sink_printf(sink, "ech");
+                    break;
+                }
                 int n = 0;
                 char *b64 = base64_encode_alloc(value, vlen, &n);
                 if (b64) {
-                    sink_printf(sink, "ech=\"%.*s\"", n, b64);
+                    sink_printf(sink, "ech=%.*s", n, b64);
                     free(b64);
                 }
                 break;
@@ -1583,7 +1591,11 @@ KARIDNS_TOOL_FN void format_rdata_common(const uint8_t *pkt, size_t pkt_len, uin
                 if (dag_expand_name(pkt, pkt_len, abs_offset + 18, &next, &g_dag_arena, &signer) == 0 &&
                     next <= abs_offset + rdlen) {
                     char cov_buf[32];
-                    const char *cov_str = (cov == 0) ? "0" : format_type_name(cov, cov_buf, sizeof(cov_buf));
+                    const char *cov_str = format_type_name(cov, cov_buf, sizeof(cov_buf));
+                    if (cov == 0 || strncmp(cov_str, "TYPE", 4) == 0) {   /* a type without a name: BIND totext_rrsig() "TYPE%u", totext_sig() "%u" */
+                        snprintf(cov_buf, sizeof(cov_buf), type == 46 ? "TYPE%u" : "%u", (unsigned)cov);
+                        cov_str = cov_buf;
+                    }
                     char exp_buf[32], incep_buf[32];
                     format_rrsig_time(exp, exp_buf, sizeof(exp_buf));
                     format_rrsig_time(incep, incep_buf, sizeof(incep_buf));
@@ -1821,6 +1833,7 @@ KARIDNS_TOOL_FN void format_rdata_common(const uint8_t *pkt, size_t pkt_len, uin
                 }
                 uint8_t d_opt = (pkt[abs_offset + 1] & 0x80) != 0;
                 uint8_t relay_type = pkt[abs_offset + 1] & 0x7F;
+                if (relay_type > 3) break;               /* BIND totext_amtrelay(): not implemented, the RDATA is written as "\#" (dig 9.20.30) */
                 const uint8_t *p = &pkt[abs_offset + 2];
                 const uint8_t *end = &pkt[abs_offset + rdlen];
                 sink_printf(sink, "%u %u %u ", prec, d_opt, relay_type);
@@ -2576,13 +2589,22 @@ KARIDNS_TOOL_FN void print_sent_query(const uint8_t *pkt, size_t pkt_len, const 
  *   - a second OPT, an OPT outside ADDITIONAL, or a record whose class differs from the question's is malformed but
  *     the parse goes on.
  * ------------------------------------------------------------------------ */
-enum { DAG_NAME_OK = 0, DAG_NAME_BADPTR, DAG_NAME_BADLABEL, DAG_NAME_TOOLONG, DAG_NAME_END };
+enum { DAG_NAME_OK = 0, DAG_NAME_BADPTR, DAG_NAME_BADLABEL, DAG_NAME_TOOLONG, DAG_NAME_END, DAG_NAME_DISALLOWED, DAG_RD_FORMERR, DAG_RD_EXTRADATA,
+       DAG_RD_RANGE, DAG_RD_NOTIMPL, DAG_RD_BADBITMAP, DAG_RD_SYNTAX, DAG_RD_BADOWNER };
 
 static const char *dag_name_error_text(int e) {
     switch (e) {
         case DAG_NAME_BADPTR: return "bad compression pointer";
         case DAG_NAME_BADLABEL: return "bad label type";
         case DAG_NAME_TOOLONG: return "name too long";
+        case DAG_NAME_DISALLOWED: return "disallowed (by application policy)";
+        case DAG_RD_FORMERR: return "FORMERR";
+        case DAG_RD_EXTRADATA: return "extra input data";
+        case DAG_RD_RANGE: return "out of range";
+        case DAG_RD_NOTIMPL: return "not implemented";
+        case DAG_RD_BADBITMAP: return "bad bitmap";
+        case DAG_RD_SYNTAX: return "syntax error";
+        case DAG_RD_BADOWNER: return "bad owner name (check-names)";
         default: return "unexpected end of input";
     }
 }
@@ -2634,61 +2656,351 @@ static int dag_check_name(const uint8_t *pkt, size_t len, size_t off, size_t lim
     }
 }
 
-/* RDATA check for the types whose layout dig enforces. Returns DAG_NAME_OK, a fatal name error, or -1 (malformed). */
+/* BIND 9.20 typemap_test() (rdata.c): the type bit maps of NSEC, NSEC3, CSYNC; DAG_NAME_OK or DAG_RD_FORMERR */
+static int dag_typemap(const uint8_t *b, size_t n, bool allow_empty) {
+    int last = -1;
+    for (size_t i = 0; i < n;) {
+        if (n - i < 2) return DAG_RD_FORMERR;
+        const unsigned win = b[i], wl = b[i + 1];
+        i += 2;
+        if ((int)win <= last || wl < 1 || wl > 32 || n - i < wl || b[i + wl - 1] == 0) return DAG_RD_FORMERR;
+        last = (int)win;
+        i += wl;
+    }
+    return (!allow_empty && last < 0) ? DAG_RD_FORMERR : DAG_NAME_OK;
+}
+
+/* RDATA as BIND 9.20 dns_rdata_fromwire() reads it (the fromwire_*() functions of lib/dns/rdata; dig 9.20.30 measured: tests/run_dag_malformed_compat_test.sh):
+ * DAG_NAME_OK, -1 for "unexpected end of input" (the message is malformed from there on), or the error that makes dig say "Got bad packet": a name
+ * error, FORMERR, "extra input data" (octets after what the type reads), "out of range", "not implemented", "bad bitmap", "syntax error".  A type
+ * BIND does not know, or a class-specific type in another class, is opaque. */
 static int dag_check_rdata(const uint8_t *pkt, size_t len, uint16_t type, uint16_t klass, size_t r, size_t rend, size_t *budget) {
     size_t p = r, next = 0;
+    const size_t n = rend - r;
+    const uint8_t *d = pkt + r;
     int e;
 #define DAG_NAME_AT(pos_) do { e = dag_check_name(pkt, len, (pos_), rend, &next, budget); \
         if (e == DAG_NAME_END) return -1; \
         if (e != DAG_NAME_OK) return e; \
         p = next; } while (0)
+#define DAG_TXT() do { if (p >= rend || rend - p < 1 + (size_t)pkt[p]) return -1; p += 1 + (size_t)pkt[p]; } while (0)
+#define DAG_NEED(k_) do { if (rend - p < (size_t)(k_)) return -1; p += (size_t)(k_); } while (0)
+    /* the types of lib/dns/rdata/in_1 (and ch_3 / hs_4 A) exist in their class only */
     switch (type) {
-        case 1:
-            if (klass == 3) { DAG_NAME_AT(p); return (p + 2 == rend) ? DAG_NAME_OK : -1; } /* CH A: name + address */
-            return (klass != 1 || rend - r == 4) ? DAG_NAME_OK : -1;
-        case 28: return (klass != 1 || rend - r == 16) ? DAG_NAME_OK : -1;
-        case 16: case 99: case 56: case 258: case 261: case 262: /* TXT-like: BIND generic_fromwire_txt() (txt_fromwire) */
-            if (p == rend) return -1;
-            while (p < rend) {
-                if (p + 1 + pkt[p] > rend) return -1;
-                p += 1 + (size_t)pkt[p];
-            }
-            break;
-        case 64: case 65: {
+    case 11: case 22: case 23: case 26: case 28: case 31: case 32: case 33: case 34: case 36: case 38: case 42: case 49: case 64: case 65:
+        if (klass != 1) return DAG_NAME_OK;
+        break;
+    case 1:
+        if (klass == 3) { DAG_NAME_AT(p); DAG_NEED(2); goto done; }   /* CH A: a name and a 16-bit address */
+        if (klass != 1 && klass != 4) return DAG_NAME_OK;
+        break;
+    default:
+        break;
+    }
+    switch (type) {
+    case 1: DAG_NEED(4); break;
+    case 28: DAG_NEED(16); break;
+    case 104: case 105: case 106: case 108: case 109:       /* NID L32 L64 EUI48 EUI64: FORMERR for another length */
+        return n == dns_rdata_fixed_len(type) ? DAG_NAME_OK : DAG_RD_FORMERR;
+    case 16: case 99: case 56: case 258: case 261: case 262: /* TXT-like: generic_fromwire_txt() */
+        do DAG_TXT(); while (p < rend);
+        break;
+    case 13: DAG_TXT(); DAG_TXT(); break;                    /* HINFO */
+    case 20: DAG_TXT(); if (p < rend) DAG_TXT(); break;      /* ISDN */
+    case 27: DAG_TXT(); DAG_TXT(); DAG_TXT(); break;         /* GPOS */
+    case 19:                                                 /* X25: one string of 4 digits or more */
+        if (n < 5 || d[0] != n - 1) return DAG_RD_FORMERR;
+        for (size_t i = 1; i < n; i++)
+            if (d[i] < '0' || d[i] > '9') return DAG_RD_FORMERR;
+        p = rend;
+        break;
+    case 35: {                                               /* NAPTR */
+        DAG_NEED(4);
+        DAG_TXT(); DAG_TXT();
+        const size_t rx = p;
+        DAG_TXT();
+        if (!dns_naptr_regexp_ok(pkt + rx)) return DAG_RD_SYNTAX;
+        DAG_NAME_AT(p);
+        break;
+    }
+    case 64: case 65: {                                      /* SVCB, HTTPS: generic_fromwire_in_svcb() and svcb_validate() */
+        DAG_NEED(2);
+        DAG_NAME_AT(p);
+        long last = -1;
+        bool have_alpn = false;
+        size_t mo = 0, ml = 0;                               /* the keys of mandatory still to be seen */
+        unsigned mankey = 0;
+        while (p < rend) {
             if (rend - p < 2) return -1;
-            DAG_NAME_AT(p + 2);
-            long prev_key = -1;
-            while (p < rend) {
-                if (rend - p < 4) return -1;
-                uint16_t key = (pkt[p] << 8) | pkt[p + 1], vlen = (pkt[p + 2] << 8) | pkt[p + 3];
-                if ((long)key <= prev_key || rend - p - 4 < vlen) return -1;
-                prev_key = key;
-                p += 4 + (size_t)vlen;
+            const unsigned key = (unsigned)((pkt[p] << 8) | pkt[p + 1]);
+            p += 2;
+            if ((long)key <= last) return DAG_RD_FORMERR;
+            if (mankey != 0) {
+                if (key > mankey) return DAG_RD_FORMERR;
+                if (key == mankey) {
+                    if (ml >= 2) { mankey = (unsigned)((pkt[mo] << 8) | pkt[mo + 1]); mo += 2; ml -= 2; }
+                    else mankey = 0;
+                }
             }
-            break;
+            if (key == 1) have_alpn = true;
+            else if (key == 2 && !have_alpn) return DAG_RD_FORMERR;
+            last = (long)key;
+            if (rend - p < 2) return -1;
+            const size_t vl = (size_t)((pkt[p] << 8) | pkt[p + 1]);
+            p += 2;
+            if (rend - p < vl) return -1;
+            const uint8_t *v = pkt + p;
+            if (key == 0) {                                  /* mandatory */
+                if (vl < 2) return DAG_RD_FORMERR;
+                mankey = (unsigned)((v[0] << 8) | v[1]);
+                if (mankey == 0) return DAG_RD_FORMERR;
+                mo = p + 2;
+                ml = vl - 2;
+            }
+            switch (key) {
+            case 0:                                          /* keylist: increasing */
+                if (vl % 2 != 0) return DAG_RD_FORMERR;
+                for (size_t i = 0; i + 4 <= vl; i += 2)
+                    if (v[i] > v[i + 2] || (v[i] == v[i + 2] && v[i + 1] >= v[i + 3])) return DAG_RD_FORMERR;
+                break;
+            case 1:                                          /* alpn: one or more non-empty strings */
+                if (vl == 0) return DAG_RD_FORMERR;
+                for (size_t i = 0; i < vl;) {
+                    const size_t l = (size_t)v[i] + 1;
+                    if (l == 1 || l > vl - i) return DAG_RD_FORMERR;
+                    i += l;
+                }
+                break;
+            case 2: if (vl != 0) return DAG_RD_FORMERR; break;                         /* no-default-alpn: empty */
+            case 3: if (vl != 2) return DAG_RD_FORMERR; break;                         /* port */
+            case 4: if (vl == 0 || vl % 4 != 0) return DAG_RD_FORMERR; break;          /* ipv4hint */
+            case 6: if (vl == 0 || vl % 16 != 0) return DAG_RD_FORMERR; break;         /* ipv6hint */
+            case 7: if (!dns_svcb_dohpath_ok(v, vl)) return DAG_RD_FORMERR; break;     /* dohpath (RFC 9461 5) */
+            default: break;                                  /* ech (5), ohttp, tls-supported-groups, unknown keys: as they are */
+            }
+            p += vl;
         }
-        case 41:
-            while (p < rend) {
-                if (rend - p < 4) return -1;
-                uint16_t olen = (pkt[p + 2] << 8) | pkt[p + 3];
-                if (rend - p - 4 < olen) return -1;
-                p += 4 + (size_t)olen;
+        if (mankey != 0) return DAG_RD_FORMERR;              /* a mandatory key that is not there */
+        break;
+    }
+    case 24: case 25: case 46: case 48: case 57: case 60: {
+        /* SIG, KEY, RRSIG, DNSKEY, RKEY, CDNSKEY: BIND 9.20 fromwire_sig() / generic_fromwire_key() / fromwire_rrsig() with check_private()
+         * (RFC 4034 appendix A.1.1: the key or signature of algorithm 253 starts with an uncompressed name, of 254 with a length octet
+         * and an OID).  Running out of data is "malformed"; the others are dig's "Got bad packet: <reason>" (measured with dig 9.20.30).
+         * The signer's name of an RRSIG / SIG may be compressed: dns_message_parse() decompresses every name of a message
+         * (DNS_DECOMPRESS_ALWAYS); the private area never (check_private() reads it without a decompression context) */
+        size_t q = p;
+        if (type == 24 || type == 46) {
+            if (rend - p < 18) return -1;
+            q = p + 18;
+            DAG_NAME_AT(q);
+            if (type == 46) {   /* the Labels field does not count the root (RFC 4034 3.1.3; BIND: FORMERR, RFC 4035 5.3.1) */
+                unsigned labels = 0;
+                for (size_t s = q, hops = 0; hops < 256; hops++) {
+                    if ((pkt[s] & 0xC0) == 0xC0) { s = ((size_t)(pkt[s] & 0x3F) << 8) | pkt[s + 1]; continue; }
+                    labels++;
+                    if (pkt[s] == 0) break;
+                    s += 1 + (size_t)pkt[s];
+                }
+                if ((unsigned)pkt[r + 3] + 1 < labels) return DAG_RD_FORMERR;
             }
-            break;
-        default: {
-            /* NS MD MF CNAME MB MG MR PTR DNAME / MX AFSDB RT KX / MINFO RP / SOA / SRV: the names BIND checks, DNS_RDN_BIND_WIRE rows of dns_rdata_name_row() */
-            const dns_rdata_name_layout_t *row = dns_rdata_name_row(type);
-            if (!row || !(row->flags & DNS_RDN_BIND_WIRE)) return DAG_NAME_OK;
-            if (rend - p < row->skip) return -1;
-            p += row->skip;
-            for (unsigned k = 0; k < row->nnames; k++) DAG_NAME_AT(p);
-            if (rend - p < row->tail) return -1;   /* SOA: serial, refresh, retry, expire, minimum */
-            p += row->tail;
-            break;
+            q = p;
+            if (q == rend) return type == 46 ? DAG_RD_FORMERR : -1;
+        }
+        dns_bind_wire_t bw = (type == 24 || type == 46) ? dns_dnssec_private_area_check(pkt[r + 2], pkt + q, rend - q)
+                                                        : dns_dnssec_rdata_bind_check(type, pkt + r, rend - r, false, NULL);
+        switch (bw) {
+            case DNS_BW_OK: return DAG_NAME_OK;
+            case DNS_BW_BADLABEL: return DAG_NAME_BADLABEL;
+            case DNS_BW_DISALLOWED: return DAG_NAME_DISALLOWED;
+            case DNS_BW_TOOLONG: return DAG_NAME_TOOLONG;
+            case DNS_BW_FORMERR: return DAG_RD_FORMERR;
+            case DNS_BW_EXTRADATA: return DAG_RD_EXTRADATA;
+            default: return -1;
         }
     }
+    case 43: case 59: case 32768: case 32769: {               /* DS CDS TA DLV: generic_fromwire_ds() */
+        const size_t want = n >= 4 ? (d[3] == 1 ? 24 : d[3] == 2 ? 36 : d[3] == 4 ? 52 : 0) : 0;
+        if (n < 5 || n < want) return -1;
+        p = want ? r + want : rend;
+        break;
+    }
+    case 44:                                                 /* SSHFP */
+        if (n < 2) return -1;
+        if ((d[1] == 1 && n != 22) || (d[1] == 2 && n != 34)) return DAG_RD_FORMERR;
+        p = rend;
+        break;
+    case 52: case 53: if (n < 4) return -1; p = rend; break; /* TLSA SMIMEA: no size by matching type */
+    case 63: {                                               /* ZONEMD */
+        if (n < 18) return -1;
+        const size_t want = d[5] == 1 ? 6 + 48 : d[5] == 2 ? 6 + 64 : 0;
+        if (want && n < want) return -1;
+        p = want ? r + want : rend;
+        break;
+    }
+    case 50: {                                               /* NSEC3: every fault is FORMERR */
+        if (n < 5 || n - 5 < d[4] || n - 5 - d[4] < 1) return DAG_RD_FORMERR;
+        const size_t h = 5 + (size_t)d[4], hl = d[h];
+        if ((d[0] == 1 && hl != 20) || hl < 1 || hl > 39 || n - h - 1 < hl) return DAG_RD_FORMERR;
+        e = dag_typemap(d + h + 1 + hl, n - h - 1 - hl, true);
+        if (e != DAG_NAME_OK) return e;
+        p = rend;
+        break;
+    }
+    case 51:                                                 /* NSEC3PARAM */
+        if (n < 5 || n - 5 != d[4]) return DAG_RD_FORMERR;
+        p = rend;
+        break;
+    case 47:                                                 /* NSEC: the next name, a bit map that is not empty */
+        DAG_NAME_AT(p);
+        e = dag_typemap(pkt + p, rend - p, false);
+        if (e != DAG_NAME_OK) return e;
+        p = rend;
+        break;
+    case 30:                                                 /* NXT: the next name, the bit map (RFC 2535 5.2) */
+        DAG_NAME_AT(p);
+        if (p < rend && ((pkt[p] & 0x80) || rend - p > 16 || pkt[rend - 1] == 0)) return DAG_RD_BADBITMAP;
+        p = rend;
+        break;
+    case 62:                                                 /* CSYNC */
+        if (n < 6) return -1;
+        e = dag_typemap(d + 6, n - 6, true);
+        if (e != DAG_NAME_OK) return e;
+        p = rend;
+        break;
+    case 257:                                                /* CAA */
+        if (n < 2) return -1;
+        if (d[1] == 0 || n - 2 < d[1]) return DAG_RD_FORMERR;
+        for (size_t i = 0; i < d[1]; i++) {
+            const uint8_t c = d[2 + i];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return DAG_RD_FORMERR;
+        }
+        p = rend;
+        break;
+    case 55: {                                               /* HIP */
+        if (n < 4 || d[0] == 0) return DAG_RD_FORMERR;
+        const size_t kl = (size_t)((d[2] << 8) | d[3]);
+        if (kl == 0 || n - 4 < (size_t)d[0] + kl) return DAG_RD_FORMERR;
+        p = r + 4 + d[0] + kl;
+        while (p < rend) DAG_NAME_AT(p);
+        break;
+    }
+    case 45:                                                 /* IPSECKEY */
+        if (n < 3) return -1;
+        switch (d[1]) {
+        case 0: if (n < 4) return -1; p = rend; break;
+        case 1: if (n < 8) return -1; p = rend; break;
+        case 2: if (n < 20) return -1; p = rend; break;
+        case 3: DAG_NEED(3); DAG_NAME_AT(p); if (p >= rend) return -1; p = rend; break;
+        default: return DAG_RD_NOTIMPL;
+        }
+        break;
+    case 260:                                                /* AMTRELAY */
+        if (n < 2) return -1;
+        switch (d[1] & 0x7F) {
+        case 0: if (n != 2) return DAG_RD_FORMERR; p = rend; break;
+        case 1: if (n != 6) return DAG_RD_FORMERR; p = rend; break;
+        case 2: if (n != 18) return DAG_RD_FORMERR; p = rend; break;
+        case 3: DAG_NEED(2); DAG_NAME_AT(p); break;
+        default: p = rend; break;
+        }
+        break;
+    case 42:                                                 /* APL */
+        while (p < rend) {
+            if (rend - p < 4) return -1;
+            const unsigned afi = (unsigned)((pkt[p] << 8) | pkt[p + 1]), prefix = pkt[p + 2], al = pkt[p + 3] & 0x7F;
+            p += 4;
+            if (rend - p < al) return -1;
+            if ((afi == 1 && (prefix > 32 || al > 4)) || (afi == 2 && (prefix > 128 || al > 16))) return DAG_RD_RANGE;
+            if (al > 0 && pkt[p + al - 1] == 0) return DAG_RD_FORMERR;
+            p += al;
+        }
+        break;
+    case 29:                                                 /* LOC */
+        if (n < 1) return -1;
+        if (d[0] != 0) { p = rend; break; }
+        if (n < 16) return -1;
+        for (int i = 1; i <= 3; i++)
+            if (d[i] != 0 && ((d[i] & 0xF) > 9 || (d[i] >> 4) > 9 || (d[i] >> 4) == 0)) return DAG_RD_RANGE;
+        {
+            const uint32_t lat = (uint32_t)d[4] << 24 | (uint32_t)d[5] << 16 | (uint32_t)d[6] << 8 | d[7];
+            const uint32_t lon = (uint32_t)d[8] << 24 | (uint32_t)d[9] << 16 | (uint32_t)d[10] << 8 | d[11];
+            if (lat < 0x80000000UL - 90UL * 3600000 || lat > 0x80000000UL + 90UL * 3600000) return DAG_RD_RANGE;
+            if (lon < 0x80000000UL - 180UL * 3600000 || lon > 0x80000000UL + 180UL * 3600000) return DAG_RD_RANGE;
+        }
+        p = r + 16;
+        break;
+    case 11:                                                 /* WKS */
+        if (n < 5) return -1;
+        if (n > 8 * 1024 + 5) return DAG_RD_EXTRADATA;
+        if (n > 5 && d[n - 1] == 0) return DAG_RD_FORMERR;
+        p = rend;
+        break;
+    case 34:                                                 /* ATMA */
+        if (n < 2) return -1;
+        if (d[0] == 1)
+            for (size_t i = 1; i < n; i++)
+                if (d[i] < '0' || d[i] > '9') return DAG_RD_FORMERR;
+        p = rend;
+        break;
+    case 38: {                                               /* A6 */
+        if (n < 1) return -1;
+        if (d[0] > 128) return DAG_RD_RANGE;
+        p++;
+        if (d[0] != 128) {
+            const size_t oct = 16 - (size_t)d[0] / 8;
+            if (rend - p < oct) return -1;
+            if (pkt[p] & (uint8_t)~(0xFFu >> (d[0] % 8))) return DAG_RD_FORMERR;
+            p += oct;
+        }
+        if (d[0] != 0) DAG_NAME_AT(p);
+        break;
+    }
+    case 66: DAG_NEED(5); DAG_NAME_AT(p); break;             /* DSYNC */
+    case 58: DAG_NAME_AT(p); DAG_NAME_AT(p); break;          /* TALINK */
+    case 37: if (n < 6) return -1; p = rend; break;          /* CERT */
+    case 256: if (n < 5) return -1; p = rend; break;         /* URI */
+    case 40: if (n < 3) return -1; p = rend; break;          /* SINK */
+    case 259:                                                /* DOA */
+        if (n < 10 || d[9] > n - 10) return -1;
+        p = rend;
+        break;
+    case 22: case 31: case 32: case 49: case 61: case 67: case 68:   /* NSAP EID NIMLOC DHCID OPENPGPKEY HHIT BRID: not empty */
+        if (n < 1) return -1;
+        p = rend;
+        break;
+    case 41:
+        while (p < rend) {
+            if (rend - p < 4) return -1;
+            uint16_t olen = (pkt[p + 2] << 8) | pkt[p + 3];
+            if (rend - p - 4 < olen) return -1;
+            p += 4 + (size_t)olen;
+        }
+        break;
+    default: {
+        /* NS MD MF CNAME MB MG MR PTR DNAME / MX AFSDB RT KX LP / MINFO RP / SOA / SRV / PX / NSAP-PTR: the names BIND reads, the rows of dns_rdata_name_row() */
+        const dns_rdata_name_layout_t *row = dns_rdata_name_row(type);
+        if (!row || (row->flags & DNS_RDN_VARIABLE)) return DAG_NAME_OK;
+        DAG_NEED(row->skip);
+        for (unsigned k = 0; k < row->nnames; k++) DAG_NAME_AT(p);
+        DAG_NEED(row->tail);                                 /* SOA: serial, refresh, retry, expire, minimum */
+        break;
+    }
+    }
+done:
 #undef DAG_NAME_AT
-    return (p == rend) ? DAG_NAME_OK : -1;
+#undef DAG_TXT
+#undef DAG_NEED
+    return (p == rend) ? DAG_NAME_OK : DAG_RD_EXTRADATA;    /* dns_rdata_fromwire(): what the type does not read is "extra input data" */
+}
+
+/* BIND 9.20 checkowner_nsec3() (nsec3_50.c), which getsection() applies to every NSEC3 RR of a message: the first label of the owner (at off, the name
+ * was checked) decodes as base32hex without padding (isc_base32hexnp_decoderegion(): the bits after the last octet are 0) into at most 39 octets
+ * (NSEC3_MAX_HASH_LENGTH); else "bad owner name (check-names)" */
+static bool dag_nsec3_owner_ok(const uint8_t *pkt, size_t len, size_t off) {
+    for (int hops = 0; off + 1 < len && (pkt[off] & 0xC0) == 0xC0 && hops < 128; hops++) off = ((size_t)(pkt[off] & 0x3F) << 8) | pkt[off + 1];
+    if (off >= len || (pkt[off] & 0xC0) || len - off - 1 < pkt[off]) return false;
+    return dns_nsec3_owner_label_ok(pkt + off + 1, pkt[off]);
 }
 
 void dag_parse_message(const uint8_t *pkt, size_t len, dag_parse_t *out) {
@@ -2732,9 +3044,15 @@ void dag_parse_message(const uint8_t *pkt, size_t len, dag_parse_t *out) {
                 /* RFC 6891 §6.1.1: one OPT, in ADDITIONAL, owned by the root */
                 if (s == 3 && out->opt_off == SIZE_MAX && pkt[start] == 0) out->opt_off = start;
                 else out->malformed = true;
-            } else if (type != 250 && type != 24 && qclass != 0 && klass != qclass && klass != 255 && klass != 254) {
-                out->malformed = true;
+            } else if (type != 250 && type != 24 && type != 249 && qclass != 0 && klass != qclass && klass != 255 && klass != 254) {
+                out->malformed = true;   /* (BIND getsection(): TSIG, SIG(0) and TKEY may be of another class) */
             }
+            if (type == 46 && rdlen >= 2) {
+                /* BIND getsection(): "A signature can only cover a real rdata type": type 0 or a meta type (OPT, 128-255) is FORMERR, a malformed message */
+                const unsigned cov = (unsigned)((pkt[r] << 8) | pkt[r + 1]);
+                if (cov == 0 || cov == 41 || (cov >= 128 && cov <= 255)) out->malformed = true;
+            }
+            if (type == 50 && !dag_nsec3_owner_ok(pkt, len, start)) { out->fatal = dag_name_error_text(DAG_RD_BADOWNER); return; }
             pos = r + rdlen;
             out->count[s]++;
         }
@@ -2749,7 +3067,8 @@ static void dig_hexdump(const uint8_t *pkt, size_t len) {
         int col = 0;
         for (size_t j = i; j < i + 16 && j < len; j++) col += snprintf(line + col, sizeof(line) - (size_t)col, "%02x ", pkt[j]);
         col += snprintf(line + col, sizeof(line) - (size_t)col, "%*s", 57 - col, "");
-        for (size_t j = i; j < i + 16 && j < len; j++) line[col++] = (pkt[j] >= 0x20 && pkt[j] < 0x7f) ? (char)pkt[j] : '.';
+        /* (BIND 9.20 dighost.c hex_dump(): '!' to '}' as they are, the others (a space and '~' too) as '.') */
+        for (size_t j = i; j < i + 16 && j < len; j++) line[col++] = (pkt[j] >= '!' && pkt[j] <= '}') ? (char)pkt[j] : '.';
         line[col] = '\0';
         printf("%s\n", line);
     }

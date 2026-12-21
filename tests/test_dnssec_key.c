@@ -692,6 +692,152 @@ static void test_rfc8032(void) {
     dns_dnssec_key_free(&k);
 }
 
+/* YYYYMMDDHHMMSS to the epoch, written down for the test (the key text carries it so; 20000101000000 is 946684800) */
+static bool test_time(const char *s, uint32_t *out) {
+    static const struct { const char *s; uint32_t t; } kat[] = {
+        { "20000101000000", 946684800u }, { "20260102000000", 1767312000u }, { "20260501000000", 1777593600u }, { "20261201000000", 1796083200u }, { "20270101000000", 1798761600u },
+        { "20260901000000", 1788220800u }, { "20260921000000", 1789948800u }, { "20260101000000", 1767225600u }, { "20260103000000", 1767398400u }, { "20260104000000", 1767484800u }, { "20260201000000", 1769904000u }, { "20260203000000", 1770076800u },
+    };
+    for (size_t i = 0; i < sizeof(kat) / sizeof(kat[0]); i++) if (strcmp(s, kat[i].s) == 0) { *out = kat[i].t; return true; }
+    return false;
+}
+
+/* the timing metadata of key files and the rules of BIND 9.20 (dst_api.c dst_key_is_*(), dnssec.c dns_dnssec_keyactive(), dns_dnssec_get_hints(), syncpublish(), syncdelete()) */
+static void test_keymeta(void) {
+    printf("[TEST] timing metadata of a key file...\n");
+    dns_dnssec_keymeta_t m;
+    dns_dnssec_hints_t h;
+    const uint32_t NOW = 1790000000u;                          /* 2026-09-21 */
+    /* a .private file: the 1.3 format with the lines; "Name: value" in a .key file is a comment */
+    const char *t = "Private-key-format: v1.3\nAlgorithm: 13 (ECDSAP256SHA256)\nCreated: 20260101000000\nPublish: 20260102000000\nActivate: 20260103000000\n"
+                    "Inactive: 20260901000000\nDelete: 20261201000000\nRevoke: 20270101000000\nSyncPublish: 20260110000000\nSyncDelete: 20260915000000\nPublish: 20300101000000\n";
+    dns_dnssec_keymeta_parse(t, strlen(t), &m);
+    CHECK(m.major == 1 && m.minor == 3 && m.has_created && m.has_publish && m.has_activate && m.has_inactive && m.has_delete && m.has_revoke && m.has_syncpublish && m.has_syncdelete);
+    uint32_t want;
+    CHECK(test_time("20260102000000", &want) && m.publish == want);                       /* the first occurrence wins */
+    /* inactive: the key was active until 2026-09-01; deleted on 2026-12-01 (in the future) */
+    CHECK(!dns_dnssec_keymeta_active(&m, NOW));
+    dns_dnssec_keymeta_hints(&m, NOW, &h);
+    CHECK(h.publish && !h.sign && !h.revoke && !h.remove && h.prepublish == 0 && !h.revoke_flag);
+    uint32_t t_mid;
+    CHECK(test_time("20260501000000", &t_mid));
+    CHECK(dns_dnssec_keymeta_active(&m, t_mid));
+    dns_dnssec_keymeta_hints(&m, t_mid, &h);
+    CHECK(h.publish && h.sign);
+    uint32_t t_del;
+    CHECK(test_time("20261201000000", &t_del));
+    dns_dnssec_keymeta_hints(&m, t_del, &h);
+    CHECK(h.remove && !h.publish && !h.sign);                                                              /* the delete time (not before): neither published nor signing */
+    CHECK(!dns_dnssec_keymeta_active(&m, t_del));
+    uint32_t t_rev;
+    CHECK(test_time("20270101000000", &t_rev));
+    /* a revoked key that is published signs (RFC 5011), but not when it is also to be removed */
+    dns_dnssec_keymeta_t r;
+    const char *tr = "Private-key-format: v1.3\nAlgorithm: 13\nPublish: 20260102000000\nRevoke: 20260201000000\n";
+    dns_dnssec_keymeta_parse(tr, strlen(tr), &r);
+    dns_dnssec_keymeta_hints(&r, NOW, &h);
+    CHECK(h.publish && h.revoke && h.sign && h.revoke_flag && dns_dnssec_keymeta_active(&r, NOW));
+    /* the activation date is set, the publication date is not: published now; activation in the future: prepublish */
+    const char *tf = "Private-key-format: v1.3\nAlgorithm: 13\nActivate: 20260922000000\n";
+    dns_dnssec_keymeta_t f;
+    dns_dnssec_keymeta_parse(tf, strlen(tf), &f);
+    dns_dnssec_keymeta_hints(&f, NOW, &h);
+    CHECK(!h.sign && !h.publish && h.prepublish == 0 && !dns_dnssec_keymeta_active(&f, NOW));
+    const char *tg = "Private-key-format: v1.3\nAlgorithm: 13\nPublish: 20260101000000\nActivate: 20260922000000\n";
+    dns_dnssec_keymeta_t g;
+    dns_dnssec_keymeta_parse(tg, strlen(tg), &g);
+    dns_dnssec_keymeta_hints(&g, NOW, &h);
+    CHECK(h.publish && !h.sign && h.prepublish > 0 && h.prepublish < 86400 * 2);
+    /* the activation date is past and there is no publication date: published (BIND: "publish now, activate later" and "activated, so published") */
+    const char *th = "Private-key-format: v1.3\nAlgorithm: 13\nActivate: 20260101000000\n";
+    dns_dnssec_keymeta_t hh;
+    dns_dnssec_keymeta_parse(th, strlen(th), &hh);
+    dns_dnssec_keymeta_hints(&hh, NOW, &h);
+    CHECK(h.publish && h.sign);
+    /* 1.2 keys (and a text without a format line): every key is active, no sync records; no metadata at all (1.3): not active */
+    dns_dnssec_keymeta_t o;
+    const char *to = "Private-key-format: v1.2\nAlgorithm: 13\nCreated: 20260101000000\nDelete: 20260101000000\nSyncPublish: 20260101000000\n";
+    dns_dnssec_keymeta_parse(to, strlen(to), &o);
+    CHECK(o.major == 1 && o.minor == 2 && dns_dnssec_keymeta_active(&o, NOW) && !dns_dnssec_keymeta_syncpublish(&o, NOW) && !dns_dnssec_keymeta_syncdelete(&o, NOW));
+    dns_dnssec_keymeta_t none;
+    dns_dnssec_keymeta_parse("", 0, &none);
+    CHECK(none.major == 0 && !dns_dnssec_keymeta_active(&none, NOW));                                      /* a key made from the DNSKEY RDATA alone (BIND: not active) */
+    /* Delete in the past: removed (a key with only a Created time has none) */
+    const char *tu = "Private-key-format: v1.3\nAlgorithm: 13\nCreated: 20260101000000\nDelete: 20260101000000\n";
+    dns_dnssec_keymeta_t u;
+    dns_dnssec_keymeta_parse(tu, strlen(tu), &u);
+    dns_dnssec_keymeta_hints(&u, NOW, &h);
+    CHECK(h.remove && !dns_dnssec_keymeta_active(&u, NOW));
+    const char *tc = "Private-key-format: v1.3\nAlgorithm: 13\nCreated: 20260101000000\n";
+    dns_dnssec_keymeta_parse(tc, strlen(tc), &u);
+    dns_dnssec_keymeta_hints(&u, NOW, &h);
+    CHECK(!h.remove && !h.publish && !h.sign);
+    /* sync records: SyncPublish in the past and SyncDelete not before now: publish; SyncDelete is strictly before now for the first, not after for the second (BIND quirk) */
+    dns_dnssec_keymeta_t s;
+    const char *ts = "Private-key-format: v1.3\nAlgorithm: 13\nSyncPublish: 20260901000000\n";
+    dns_dnssec_keymeta_parse(ts, strlen(ts), &s);
+    CHECK(dns_dnssec_keymeta_syncpublish(&s, NOW) && !dns_dnssec_keymeta_syncdelete(&s, NOW));
+    char ts2[200];
+    uint32_t tn = 1790000000u;
+    char timebuf[16];
+    (void)tn;
+    snprintf(timebuf, sizeof(timebuf), "%s", "20260921000000");
+    snprintf(ts2, sizeof(ts2), "Private-key-format: v1.3\nAlgorithm: 13\nSyncPublish: 20260901000000\nSyncDelete: %s\n", timebuf);
+    dns_dnssec_keymeta_parse(ts2, strlen(ts2), &s);
+    uint32_t sd;
+    CHECK(test_time(timebuf, &sd));
+    CHECK(!dns_dnssec_keymeta_syncpublish(&s, sd + 1) && dns_dnssec_keymeta_syncpublish(&s, sd) && dns_dnssec_keymeta_syncdelete(&s, sd) && dns_dnssec_keymeta_syncdelete(&s, sd + 1) && !dns_dnssec_keymeta_syncdelete(&s, sd - 1));
+    /* .key comments, bad times, long lines, text without a trailing newline */
+    const char *tk = "; This is a key-signing key, keyid 1, for example.test.\n; Created: 20260101000000\n; Publish: 20260101000000\n;Activate:   20260101000000\nexample.test. IN DNSKEY 257 3 13 AA==\n";
+    dns_dnssec_keymeta_parse(tk, strlen(tk), &m);
+    CHECK(m.has_created && m.has_publish && m.has_activate && !m.has_inactive && m.major == 0);
+    const char *tb = "Publish: 2026\nActivate: 20261301000000\nRevoke: x\nInactive: 20260101000000";
+    dns_dnssec_keymeta_parse(tb, strlen(tb), &m);
+    CHECK(!m.has_publish && !m.has_revoke && !m.has_activate && m.has_inactive);
+}
+
+/* a key file pair: the .private file says what it says, the .key file (its comments) what the private file does not (BIND dst_key_fromnamedfile() reads both) */
+static void test_keymeta_merge(void) {
+    printf("[TEST] timing metadata of a .private file and a .key file are merged...\n");
+    const char *priv = "Private-key-format: v1.3\nAlgorithm: 13\nCreated: 20260101000000\nPublish: 20260102000000\n";
+    const char *pubk = "; This is a key-signing key, keyid 1, for example.test.\n; Created: 20250101000000\n; Publish: 20250102000000\n; Activate: 20260103000000\n; SyncPublish: 20260104000000\n";
+    dns_dnssec_keymeta_t a, b;
+    dns_dnssec_keymeta_parse(priv, strlen(priv), &a);
+    dns_dnssec_keymeta_parse(pubk, strlen(pubk), &b);
+    CHECK(b.major == 0 && !b.has_delete);
+    dns_dnssec_keymeta_merge(&a, &b);
+    uint32_t want;
+    CHECK(a.major == 1 && a.minor == 3);
+    CHECK(test_time("20260101000000", &want) && a.has_created && a.created == want);                      /* the private file wins ... */
+    CHECK(test_time("20260102000000", &want) && a.has_publish && a.publish == want);
+    CHECK(test_time("20260103000000", &want) && a.has_activate && a.activate == want);                    /* ... the .key file fills what it lacks */
+    CHECK(test_time("20260104000000", &want) && a.has_syncpublish && a.syncpublish == want);
+    CHECK(!a.has_delete && !a.has_revoke && !a.has_inactive && !a.has_syncdelete);
+    dns_dnssec_keymeta_t c;
+    memset(&c, 0, sizeof(c));
+    dns_dnssec_keymeta_merge(&c, &a);                                                                      /* nothing there: everything comes over, the format too */
+    CHECK(c.major == 1 && c.minor == 3 && c.has_created && c.has_publish && c.has_activate && c.has_syncpublish);
+    dns_dnssec_keymeta_t d;
+    const char *all = "Private-key-format: v1.3\nRevoke: 20260201000000\nInactive: 20260202000000\nDelete: 20260203000000\nSyncDelete: 20260204000000\n";
+    dns_dnssec_keymeta_parse(all, strlen(all), &d);
+    dns_dnssec_keymeta_merge(&c, &d);
+    CHECK(c.has_revoke && c.has_inactive && c.has_delete && c.has_syncdelete && c.has_publish);
+    CHECK(test_time("20260203000000", &want) && c.del == want && test_time("20260201000000", &want) && c.revoke == want);
+    /* dnssec-keygen -S: "Predecessor: 42124" / "Successor: 53069" (the first one wins; a number that is no key id is no number) */
+    dns_dnssec_keymeta_t pm, pn, bad;
+    const char *tp = "Private-key-format: v1.3\nAlgorithm: 15 (ED25519)\nSuccessor: 53069\nSuccessor: 7\nCreated: 20260101000000\n";
+    dns_dnssec_keymeta_parse(tp, strlen(tp), &pm);
+    CHECK(pm.has_succ && pm.succ == 53069 && !pm.has_pred && pm.has_created);
+    const char *tq = "Private-key-format: v1.3\nPredecessor: 42124\n";
+    dns_dnssec_keymeta_parse(tq, strlen(tq), &pn);
+    CHECK(pn.has_pred && pn.pred == 42124 && !pn.has_succ);
+    const char *tb = "Private-key-format: v1.3\nPredecessor: x\nSuccessor: 70000\nPredecessor:\n";
+    dns_dnssec_keymeta_parse(tb, strlen(tb), &bad);
+    CHECK(!bad.has_pred && !bad.has_succ);
+    dns_dnssec_keymeta_merge(&pm, &pn);                                                                    /* the one file has what the other lacks */
+    CHECK(pm.has_pred && pm.pred == 42124 && pm.has_succ && pm.succ == 53069);
+}
+
 int main(void) {
     printf("=== dns_dnssec_key tests ===\n");
     g_mldsa = EVP_PKEY_CTX_new_from_name(NULL, "ML-DSA-44", NULL) != NULL;
@@ -704,6 +850,8 @@ int main(void) {
     test_generate_write();
     test_primitives_negative();
     test_nsec3();
+    test_keymeta();
+    test_keymeta_merge();
     printf("=== PASSED ===\n");
     return 0;
 }

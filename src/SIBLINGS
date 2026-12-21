@@ -274,6 +274,9 @@ db/karidns_ext.pgsql.sql
 db/karidns_audit.sqlite3.sql
 docs/karidns-api.md
 tests/test_dnssec_key.c
+tools/karidns_signzone.c
+src/zone/dns_zone_sign.c
+docs/karidns-signzone.md
 
 [dnssec-key-code]
 note: key text, DNSKEY RDATA, key tag, DS digest, sign / verify and the NSEC3 hash live in src/lib/dns_dnssec_key.c; dag's SIG(0) loader (tools/dag_tsig_client.c) and sig0_sign_packet() (dns_wire.c) are callers, not copies.  A change of what a key file may contain or how a signature is formed reaches all of them and the signer.
@@ -285,11 +288,14 @@ tests/test_dnssec_key.c
 tests/test_sig0_sign.c
 tests/test_dag_tools.c
 tests/fuzz/fuzz_dnssec_key_text.c
+tools/karidns_signzone.c
+src/zone/dns_zone_sign.c
 
 [nsec3-hash]
 note: the NSEC3 hash (RFC 5155 section 5) is dns_nsec3_hash() (src/lib/dns_dnssec_key.c); dns_presigned.c uses it.  OPEN SIBLING: compute_nsec3_hash() in src/server/query/dns_query_engine.c still has its own SHA1_* copy; it is query-path code, so merging it needs the NIC matrix (the project gate for hot-path changes) and was left out of G1 on purpose.
 src/lib/dns_dnssec_key.c
 src/db/dns_presigned.c
+src/zone/dns_zone_dnssec.c
 src/server/query/dns_query_engine.c
 
 [zone-canonical-form]
@@ -297,5 +303,22 @@ note: canonical RRs, their order, duplicate removal and the ZONEMD SIMPLE digest
 src/zone/dns_zone_canon.c
 src/zone/dns_zone_canon.h
 src/zone/dns_zone_lint.c
+src/zone/dns_zone_sign.c
+src/zone/dns_zone_dnssec_verify.c
 src/lib/dns_wire.c
 tests/test_zone_canon.c
+tests/test_zone_sign.c
+
+[zone-signing-rules]
+note: what a signer signs and the denial chain it makes (RFC 4035 section 2.2 - 2.3, RFC 4034 section 4, RFC 5155 sections 7.1 and 12, RFC 6840 section 5.11, RFC 9077) are applied in four places that must agree: the signer and the verifier of karidns-signzone share src/zone/dns_zone_dnssec.c (name classification, bitmaps, the NSEC3 owner set); dns_presigned.c rebuilds the same chain from PowerDNS rows; dns_zone_lint.c checks the chain of a loaded zone (karicheck); the query engine builds the denial proofs from it.  The BIND 9.20 behaviour copied where the RFCs leave room (one TTL per RRset, NSEC3PARAM TTL 0, inception, jitter, serial modes) is in docs/karidns-signzone.md and tests/run_signzone_bind_oracle_test.sh.
+src/zone/dns_zone_dnssec.c
+src/zone/dns_zone_dnssec.h
+src/zone/dns_zone_sign.c
+src/zone/dns_zone_dnssec_verify.c
+src/db/dns_presigned.c
+src/zone/dns_zone_lint.c
+src/server/query/dns_query_engine.c
+docs/karidns-signzone.md
+tests/test_zone_sign.c
+tests/run_signzone_bind_oracle_test.sh
+tests/run_signzone_mldsa_oracle_test.sh

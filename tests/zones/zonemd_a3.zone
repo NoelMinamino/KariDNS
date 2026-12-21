@@ -1,5 +1,8 @@
-; RFC 8976 Appendix A.3 (EXAMPLE Zone with Multiple Digests): SHA-384, SHA-512 and two private-range
-; ZONEMD RRs that cannot be verified; NS2.EXAMPLE. is written in upper case.
+; RFC 8976 Appendix A.3 (EXAMPLE Zone with Multiple Digests): SHA-384, SHA-512 and one private-range
+; ZONEMD RR that cannot be verified; NS2.EXAMPLE. is written in upper case.  The example's ZONEMD of scheme 241
+; and hash algorithm 1 has a digest of 20 octets: BIND 9.20 refuses it (a SHA384 digest is 48 octets whatever the
+; scheme, fromtext_zonemd()) and so does KariDNS, so it is left out here (tests/run_zonemd_val_test.sh puts it back
+; and checks the refusal).  The apex ZONEMD RRset is not part of the digest (RFC 8976 3.3.1.3): the digests hold.
 $ORIGIN example.
 example.      86400  IN  SOA     ns1 admin 2018031900 (
                                  1800 900 604800 86400 )
@@ -24,10 +27,6 @@ example.      86400  IN  ZONEMD  2018031900 1 2 (
 example.      86400  IN  ZONEMD  2018031900 1 240 (
                                  e2d523f654b9422a
                                  96c5a8f44607bbee )
-example.      86400  IN  ZONEMD  2018031900 241 1 (
-                                 e1846540e33a9e41
-                                 89792d18d5d131f6
-                                 05fc283e )
 ns1.example.  3600   IN  A       203.0.113.63
 ns2.example.  86400  IN  TXT     "This example has multiple digests"
 NS2.EXAMPLE.  3600   IN  AAAA    2001:db8::63

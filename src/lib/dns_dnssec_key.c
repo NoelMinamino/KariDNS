@@ -29,6 +29,8 @@
 #include <openssl/params.h>
 #include <openssl/rsa.h>
 
+#include <strings.h>
+
 #include "dns_dnssec_key.h"
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -792,9 +794,100 @@ EVP_PKEY *dns_dnssec_pubkey_from_dnskey(const uint8_t *rdata, size_t len, char *
     return pkey;
 }
 
+/* BIND 9.20.30 lib/dns/dst_api.c dst_key_fromdns_ex() / frombuffer(), opensslrsa_link.c, opensslecdsa_link.c, openssleddsa_link.c opensslxxx_fromdns() */
+const char *dns_dnssec_dnskey_bind_error(const uint8_t *rdata, size_t len) {
+    static const char invalid[] = "public key is invalid", range[] = "out of range", crypto[] = "crypto failure";
+    if (!rdata || len < 4) return invalid;
+    const uint8_t alg = rdata[3];
+    if (!dns_dnssec_alg_bind_reads(alg)) return NULL;
+    const uint8_t *pk = rdata + 4;
+    const size_t pl = len - 4;
+    if (pl == 0) return NULL;
+    switch (alg) {
+    case DNSSEC_ALG_ECDSAP256SHA256:
+    case DNSSEC_ALG_ECDSAP384SHA384: {
+        if (pl != 2 * ec_coord_len(alg)) return invalid;
+        uint8_t rd[4 + 96];                      /* the key with protocol 3, which BIND does not look at */
+        memcpy(rd, rdata, 4 + pl);
+        rd[2] = 3;
+        EVP_PKEY *k = dns_dnssec_pubkey_from_dnskey(rd, 4 + pl, NULL, 0);
+        if (!k) return crypto;
+        EVP_PKEY_free(k);
+        return NULL;
+    }
+    case DNSSEC_ALG_ED25519: return pl == 32 ? NULL : invalid;
+    case DNSSEC_ALG_ED448: return pl == 57 ? NULL : invalid;
+    default: {                                   /* 5, 7, 8, 10: RFC 3110 section 2 */
+        size_t off = 1, el = pk[0];
+        if (el == 0) {
+            if (pl - 1 < 2) return invalid;
+            el = ((size_t)pk[1] << 8) | pk[2];
+            off = 3;
+        }
+        if (pl - off < el) return invalid;
+        if (el > 5 || pl - off - el > 512) return range;
+        uint64_t e = 0;                          /* at most 5 octets: no overflow */
+        for (size_t i = 0; i < el; i++) e = (e << 8) | pk[off + i];
+        const uint8_t *m = pk + off + el;
+        size_t ml = pl - off - el;
+        while (ml > 0 && m[0] == 0) { m++; ml--; }                    /* BN_num_bits(): leading zero octets are no bits */
+        size_t bits = 0;
+        if (ml > 0) {
+            bits = (ml - 1) * 8;
+            for (unsigned v = m[0]; v; v >>= 1) bits++;
+        }
+        if (bits < 512 || bits > DNSSEC_RSA_MAX_BITS) return range;
+        if (!(e & 1) || e < 3 || e > 0x100000001ULL) return range;
+        return NULL;
+    }
+    }
+}
+
+/* BIND 9.20.30 opensslrsa_todns(): BN_num_bytes() of e and n, the length in one octet below 256 */
+size_t dns_dnssec_dnskey_bind_canon(const uint8_t *rdata, size_t len, uint8_t *out, size_t cap) {
+    if (len > cap) return 0;
+    const uint8_t alg = len >= 5 ? rdata[3] : 0;
+    if (alg != DNSSEC_ALG_RSASHA1 && alg != DNSSEC_ALG_RSASHA1_NSEC3 && alg != DNSSEC_ALG_RSASHA256 && alg != DNSSEC_ALG_RSASHA512) {
+        memcpy(out, rdata, len);
+        return len;
+    }
+    const uint8_t *pk = rdata + 4;
+    const size_t pl = len - 4;
+    size_t off = 1, el = pk[0];
+    if (el == 0 && pl >= 3) {
+        el = ((size_t)pk[1] << 8) | pk[2];
+        off = 3;
+    }
+    if (off + el > pl) {                         /* (not a key BIND reads) */
+        memcpy(out, rdata, len);
+        return len;
+    }
+    const uint8_t *e = pk + off, *m = pk + off + el;
+    size_t ml = pl - off - el;
+    while (el > 0 && e[0] == 0) { e++; el--; }
+    while (ml > 0 && m[0] == 0) { m++; ml--; }
+    const size_t head = el < 256 ? 1 : 3;
+    memcpy(out, rdata, 4);
+    if (head == 1) {
+        out[4] = (uint8_t)el;
+    } else {
+        out[4] = 0;
+        out[5] = (uint8_t)(el >> 8);
+        out[6] = (uint8_t)el;
+    }
+    memcpy(out + 4 + head, e, el);
+    memcpy(out + 4 + head + el, m, ml);
+    return 4 + head + el + ml;                   /* (no longer than the RDATA: the long form is used only when it was there) */
+}
+
 uint16_t dns_dnssec_key_tag(const uint8_t *rdata, size_t rdlen) {
     if (!rdata || rdlen < 4) return 0;
     if (rdata[3] == 1) return (uint16_t)((rdata[rdlen - 3] << 8) | rdata[rdlen - 2]);   /* RFC 4034 appendix B.1: RSAMD5 */
+    return dns_dnssec_key_id_bind(rdata, rdlen);
+}
+
+uint16_t dns_dnssec_key_id_bind(const uint8_t *rdata, size_t rdlen) {
+    if (!rdata || rdlen < 4) return 0;
     uint32_t ac = 0;
     for (size_t i = 0; i < rdlen; i++) ac += (i & 1) ? rdata[i] : (uint32_t)(rdata[i] << 8);
     ac += (ac >> 16) & 0xFFFF;
@@ -934,3 +1027,127 @@ int dns_dnssec_verify(EVP_PKEY *pubkey, uint8_t alg, const uint8_t *data, size_t
 #if defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* timing metadata of a key file                                                                                   */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+/* YYYYMMDDHHMMSS (RFC 4034 section 3.2) to seconds since the epoch (UTC; days from civil, H. Hinnant) */
+static bool meta_time(const char *v, uint32_t *out) {
+    while (*v == ' ' || *v == '\t') v++;
+    char buf[32];
+    size_t n = 0;
+    while (v[n] && v[n] != '\r' && v[n] != '\n' && n < sizeof(buf) - 1) { buf[n] = v[n]; n++; }
+    while (n > 0 && (buf[n - 1] == ' ' || buf[n - 1] == '\t')) n--;
+    buf[n] = '\0';
+    if (n != 14) return false;
+    for (size_t i = 0; i < 14; i++) if (buf[i] < '0' || buf[i] > '9') return false;
+    #define D2(o) ((buf[o] - '0') * 10 + (buf[o + 1] - '0'))
+    long y = (buf[0] - '0') * 1000 + (buf[1] - '0') * 100 + D2(2), mo = D2(4), d = D2(6), hh = D2(8), mi = D2(10), ss = D2(12);
+    #undef D2
+    if (y < 1970 || mo < 1 || mo > 12 || d < 1 || d > 31 || hh > 23 || mi > 59 || ss > 60) return false;
+    static const int mdays[12] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (d > mdays[mo - 1] || (mo == 2 && d == 29 && !((y % 4 == 0 && y % 100 != 0) || y % 400 == 0))) return false;
+    y -= mo <= 2;
+    long era = y / 400, yoe = y - era * 400, doy = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    long days = era * 146097 + doe - 719468;
+    long long t = (long long)days * 86400 + hh * 3600 + mi * 60 + ss;
+    if (t < 0 || t > 0xFFFFFFFFLL) return false;
+    *out = (uint32_t)t;
+    return true;
+}
+
+void dns_dnssec_keymeta_parse(const char *text, size_t len, dns_dnssec_keymeta_t *m) {
+    memset(m, 0, sizeof(*m));
+    static const struct { const char *name; size_t has_off, val_off; } f[] = {
+        { "Created", offsetof(dns_dnssec_keymeta_t, has_created), offsetof(dns_dnssec_keymeta_t, created) },
+        { "Publish", offsetof(dns_dnssec_keymeta_t, has_publish), offsetof(dns_dnssec_keymeta_t, publish) },
+        { "Activate", offsetof(dns_dnssec_keymeta_t, has_activate), offsetof(dns_dnssec_keymeta_t, activate) },
+        { "Revoke", offsetof(dns_dnssec_keymeta_t, has_revoke), offsetof(dns_dnssec_keymeta_t, revoke) },
+        { "Inactive", offsetof(dns_dnssec_keymeta_t, has_inactive), offsetof(dns_dnssec_keymeta_t, inactive) },
+        { "Delete", offsetof(dns_dnssec_keymeta_t, has_delete), offsetof(dns_dnssec_keymeta_t, del) },
+        { "SyncPublish", offsetof(dns_dnssec_keymeta_t, has_syncpublish), offsetof(dns_dnssec_keymeta_t, syncpublish) },
+        { "SyncDelete", offsetof(dns_dnssec_keymeta_t, has_syncdelete), offsetof(dns_dnssec_keymeta_t, syncdelete) },
+    };
+    for (const char *p = text; p < text + len;) {
+        const char *eol = memchr(p, '\n', (size_t)(text + len - p));
+        size_t ll = eol ? (size_t)(eol - p) : (size_t)(text + len - p);
+        const char *q = p;
+        p += ll + (eol ? 1 : 0);
+        if (ll > 0 && *q == ';') { q++; ll--; }                                    /* a .key file has them as comments */
+        while (ll > 0 && (*q == ' ' || *q == '\t')) { q++; ll--; }
+        if (ll > 22 && strncasecmp(q, "Private-key-format:", 19) == 0) {
+            int ma, mi;
+            if (m->major == 0 && sscanf(q + 19, " v%d.%d", &ma, &mi) == 2) { m->major = ma; m->minor = mi; }
+            continue;
+        }
+        if (ll > 12 && (strncasecmp(q, "Predecessor:", 12) == 0 || strncasecmp(q, "Successor:", 10) == 0)) {         /* a number */
+            bool pre = (q[0] | 0x20) == 'p';
+            size_t nl = pre ? 12 : 10;
+            char vbuf[24], *e;
+            size_t vl = ll - nl < sizeof(vbuf) - 1 ? ll - nl : sizeof(vbuf) - 1;
+            memcpy(vbuf, q + nl, vl);
+            vbuf[vl] = '\0';
+            unsigned long v = strtoul(vbuf, &e, 10);
+            while (*e == ' ' || *e == '\t' || *e == '\r') e++;
+            if (e != vbuf && *e == '\0' && v <= 65535) {
+                if (pre && !m->has_pred) { m->has_pred = true; m->pred = (uint32_t)v; }
+                if (!pre && !m->has_succ) { m->has_succ = true; m->succ = (uint32_t)v; }
+            }
+            continue;
+        }
+        for (size_t i = 0; i < sizeof(f) / sizeof(f[0]); i++) {
+            size_t nl = strlen(f[i].name);
+            if (ll <= nl || strncasecmp(q, f[i].name, nl) != 0 || q[nl] != ':') continue;
+            bool *has = (bool *)((char *)m + f[i].has_off);
+            if (*has) break;                                                       /* the first occurrence wins */
+            char vbuf[40];
+            size_t vl = ll - nl - 1 < sizeof(vbuf) - 1 ? ll - nl - 1 : sizeof(vbuf) - 1;
+            memcpy(vbuf, q + nl + 1, vl);
+            vbuf[vl] = '\0';
+            if (meta_time(vbuf, (uint32_t *)((char *)m + f[i].val_off))) *has = true;
+            break;
+        }
+    }
+}
+
+void dns_dnssec_keymeta_hints(const dns_dnssec_keymeta_t *m, uint32_t now, dns_dnssec_hints_t *h) {
+    memset(h, 0, sizeof(*h));
+    h->publish = m->has_publish && m->publish <= now;                                                    /* dst_key_is_published() */
+    h->sign = m->has_activate && m->activate <= now && !(m->has_inactive && m->inactive <= now);         /* dst_key_is_signing() */
+    h->revoke = m->has_revoke && m->revoke <= now;                                                       /* dst_key_is_revoked() */
+    h->remove = m->has_delete && m->del <= now;                                                          /* dst_key_is_removed() (a key that was never used has no Delete time) */
+    if (h->sign && !m->has_publish) h->publish = true;       /* the activation date is set but not the publication date: publish now, activate when it is due */
+    if (h->publish && m->has_activate && m->activate > now) h->prepublish = m->activate - now;
+    if (h->publish && h->revoke) { h->sign = true; h->revoke_flag = true; }                              /* RFC 5011: a revoked key that is published signs */
+    if (h->remove) { h->publish = false; h->sign = false; }
+}
+
+void dns_dnssec_keymeta_merge(dns_dnssec_keymeta_t *dst, const dns_dnssec_keymeta_t *src) {
+    if (dst->major == 0 && src->major != 0) { dst->major = src->major; dst->minor = src->minor; }
+#define MERGE(has, val) if (!dst->has && src->has) { dst->has = true; dst->val = src->val; }
+    MERGE(has_created, created) MERGE(has_publish, publish) MERGE(has_activate, activate) MERGE(has_revoke, revoke) MERGE(has_inactive, inactive) MERGE(has_delete, del)
+    MERGE(has_syncpublish, syncpublish) MERGE(has_syncdelete, syncdelete) MERGE(has_pred, pred) MERGE(has_succ, succ)
+#undef MERGE
+}
+
+bool dns_dnssec_keymeta_active(const dns_dnssec_keymeta_t *m, uint32_t now) {
+    if (m->major == 1 && m->minor <= 2) return true;                                                     /* before smart signing every key is active */
+    bool published = m->has_publish && m->publish <= now;
+    bool signing = m->has_activate && m->activate <= now && !(m->has_inactive && m->inactive <= now);
+    if (m->has_delete && m->del <= now) return false;                                                    /* removed */
+    if (published && m->has_revoke && m->revoke <= now) return true;
+    return signing;                                                                                      /* (a zone-signing and a key-signing key are active by the same dates) */
+}
+
+bool dns_dnssec_keymeta_syncpublish(const dns_dnssec_keymeta_t *m, uint32_t now) {
+    if (m->major == 1 && m->minor <= 2) return false;
+    bool publish = m->has_syncpublish && m->syncpublish <= now;
+    if (m->has_syncdelete && m->syncdelete < now) publish = false;
+    return publish;
+}
+
+bool dns_dnssec_keymeta_syncdelete(const dns_dnssec_keymeta_t *m, uint32_t now) {
+    if (m->major == 1 && m->minor <= 2) return false;
+    return m->has_syncdelete && m->syncdelete <= now;
+}

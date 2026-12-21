@@ -118,23 +118,23 @@ When `config_path` is omitted, `/usr/local/etc/karidns/karidns.conf` is used (or
    - Exactly one SOA record at the zone apex that every client sees, and at least one NS record at the apex. A tinydns zone (one `Z` line per location) and a zone with `$LOCATION` / `$ECS-SUBNET` tags may hold more SOA records when each of the others has a location, a time stamp or a tag; every SOA record of the zone must have the same serial (error, RFC 2181 §6.1), none may be restricted (or accompanied by another SOA) in a zone that holds DNSSEC records (RRSIG, DNSKEY, NSEC, NSEC3: error, the signature of the SOA RRset would not hold for every client), and a SOA restricted to a tinydns location the zone does not define, or whose countdown time stamp is over, is seen by nobody (warning). Several SOA records that every client sees are an error as before. See karidns(8) "Several SOA records".
    - CNAME exclusivity (CNAME must not co-exist with other record types at the same owner name, except DNSSEC RRs), CNAME loops, CNAME chains (warning), NS/MX targets that point to a CNAME (error, RFC 2181 §10.3) and SRV targets that point to a CNAME (warning, RFC 2782 "the name MUST NOT be an alias"; BIND's `check-srv-cname` default is also a warning)
    - Out-of-zone records (owner not at or below the zone name, e.g. address records for name servers outside the zone) give a warning and are left out of all further checks, because the server does not load them (RFC 1034 §4.2); the exit status is not affected
-   - In-bailiwick NS targets (apex and delegations) must have an A/AAAA record in the zone (error); in-bailiwick MX and SRV targets without A/AAAA give a warning only, because no RFC requires an address for them. Records occluded by a delegation give warnings
+   - An in-zone target of the apex NS RRset must have an A/AAAA record in the zone (error `zone.ns.no-address`, also with `check-integrity no`, as named-checkzone 9.20: "has no address records", the zone is not loaded); an in-bailiwick NS target of a delegation without A/AAAA glue gives a warning (`zone.glue.missing`; named-checkzone 9.20 warns "has no REQUIRED GLUE address records" and loads the zone); in-bailiwick MX and SRV targets without A/AAAA give a warning only, because no RFC requires an address for them. Records occluded by a delegation give warnings
    - Inconsistent TTLs within one RRset (warning); RRs with a location, time stamp or tag are not harmonized with RRs that every client sees, and an unrestricted and a restricted RR of one name and type with different TTLs are reported as such (a client that sees both gets an RRset with differing TTLs; the TTLs are kept)
    - SOA MNAME pointing to a CNAME (warning)
    - SOA timers (warnings): a retry interval longer than the refresh interval (RFC 1912 §2.2: retry is a fraction of refresh), an expire time shorter than refresh + retry (a secondary that misses one refresh would expire the zone before it retries) or not greater than the minimum (RFC 1912 §2.2: expire "must be greater than the minimum and retry intervals"), and a TTL of negative answers, min(SOA TTL, minimum) (RFC 2308 §5), above 7 days (BIND truncates max-ncache-ttl to 7 days; RFC 1912 §2.2 calls a minimum of 1-5 days typical)
    - Meta-types (e.g. `OPT`, `TSIG`, `AXFR`) must not appear in zone data
    - PowerDNS ALIAS and LUA records (TYPE65401 / TYPE65402 of CLASS IN, see karidns(8) "POWERDNS ALIAS AND LUA RECORDS"): an ALIAS name that also owns an A or AAAA RRset, an ALIAS in a zone with DNSKEY, RRSIG, NSEC, NSEC3 or NSEC3PARAM records, and malformed ALIAS / LUA RDATA are errors (the server does not load such a zone); an `[INFO]` line counts the ALIAS records (A and AAAA at those names are NODATA unless an `alias-resolver` is configured), and a warning says that LUA records are kept for transfers and never answered
-   - The `check-*` options of the zone's configuration set the severity of some of the findings above and add checks that report nothing without them (karidns(8) "BIND option values"): `check-integrity` (the NS glue and the MX / SRV addresses; `no` skips them), `check-mx-cname` (an MX target that is a CNAME: error without the option), `check-srv-cname` (warning without the option), `check-wildcard` (a `*` label that is not the first), `check-dup-records` (the same RR twice), `check-mx` (an MX target that is an IP address) and `check-names` (host names of A, AAAA and MX owners and of NS, MX, SRV and SOA MNAME targets). The size limits `max-records`, `max-records-per-type`, `max-types-per-name` and `max-zone-ttl` (primary zones) are errors here because the server does not load such a zone. `karicheck db` passes the options-level severities to `karidns-dbloader --check --zone-checks`.
+   - The `check-*` options of the zone's configuration set the severity of some of the findings above and add checks that report nothing without them (karidns(8) "BIND option values"): `check-integrity` (the glue of delegations and the MX / SRV addresses; `no` skips them), `check-mx-cname` (an MX target that is a CNAME: error without the option), `check-srv-cname` (warning without the option), `check-wildcard` (a `*` label that is not the first), `check-dup-records` (the same RR twice), `check-mx` (an MX target that is an IP address) and `check-names` (host names of A, AAAA and MX owners and of NS, MX, SRV and SOA MNAME targets). The size limits `max-records`, `max-records-per-type`, `max-types-per-name` and `max-zone-ttl` (primary zones) are errors here because the server does not load such a zone. `karicheck db` passes the options-level severities to `karidns-dbloader --check --zone-checks`.
    - Every record must be serializable to wire format
    - A name with two different CNAME records, or two different DNAME records, is an error (`zone.pdns-types`; BIND: "multiple RRs of singleton type"); the same RR twice, and records that tinydns locations or `$LOCATION-TAG` / `$ECS-SUBNET-TAG` tags keep apart, are not
    - Zone file syntax that BIND also refuses: a `$` word that is not a directive, `$ORIGIN` without a name, a record line that starts with a blank before any record ("no current owner name"), a `\DDD` escape above 255, `\000` in a field that is not a TXT string, an entry of a `$LOCATION-TAG` / `$ECS-SUBNET-TAG` definition that is not an address or CIDR, a `\` before the end of a line outside quotes (it does not continue the entry: RFC 1035 §5.1), fields after the last one of a type with a fixed number of fields (`x MX 10 a b`: `extra input text`) or after the value of `$TTL` / `$ORIGIN` / `$INCLUDE`, a quoted string where a name, a number or an address is (`x CNAME "a"`), an AMTRELAY of type 0 without the relay `.`, an RRSIG signer with more labels than the Labels field; in tinydns data a TTL that is not decimal digits and more than 4096 `%` location lines
    - Catalog zones (named in `catalog-zones`): `version.<zone> TXT "2"` is required, exactly once, and group TXT records without a member PTR record give warnings
 3. **Record Field Validation**:
    - A/AAAA addresses; SRV, NAPTR, CAA (RFC 8659 tags and flags), SSHFP, HIP, WKS, GPOS, X25, ISDN, EUI48/EUI64, CSYNC, DSYNC and SVCB/HTTPS target fields
-   - The structure of the RDATA (errors of the record's line, as the parser reports them: the server does not load such a zone; karidns(8) "The structure of the RDATA"): DS / CDS digest sizes of the SHA-1, SHA-256 and SHA-384 types (`zone.ds.digest-length`), SSHFP fingerprint sizes (`zone.sshfp.fingerprint-length`), the CAA tag (`zone.caa.tag-syntax`), ZONEMD digest sizes (`zone.zonemd.digest-length`), TLSA / SMIMEA data of matching type 1 and 2 (`zone.tlsa.data-length`), the SVCB / HTTPS SvcParams (`zone.svcb.params`; also a `dohpath` that is not a relative URI template with the variable `dns`, RFC 9461 5), BIND's check-svcb rules (an SVCB in AliasMode with SvcParams, `zone.svcb.alias-params`; a `_dns` SVCB without `alpn`, or without `dohpath` when its alpn names HTTP, `zone.svcb.dns-params`; turned off by `check-svcb no;` in `options`, `view` or `zone`, not applied to HTTPS or `karicheck db`, as PowerDNS serves them), a text APL item that is not `[!]family:address/prefix` with family 1 or 2 and a prefix in range (RFC 3123 §5, `zone.apl.item`; an APL with no items is valid), an X25 address that is not at least 4 decimal digits (`zone.x25.address`), a GPOS value that is not a decimal number (`zone.gpos.coordinate`), a type name in an RRSIG, NSEC, NSEC3 or CSYNC that is not a mnemonic or `TYPEnnn` (`zone.rdata.type-name`), an A6 without its suffix or prefix name (`zone.a6.fields`); a text form with another number of strings (HINFO two, X25 one, ISDN one or two, GPOS three) is a syntax error (`zone.syntax`), as in BIND. The same octets as `\#` or as a tinydns `:` line are refused by the parser (`zone.syntax`), and over the wire by the server. As BIND: DS, SSHFP, CAA (BIND errors too); KariDNS only: the TLSA / SMIMEA hash sizes
+   - The structure of the RDATA, as BIND 9.20 decodes it (errors of the record's line, as the parser reports them: the server does not load such a zone; karidns(8) "The structure of the RDATA"): DS / CDS digest sizes of the SHA-1, SHA-256 and SHA-384 types (`zone.ds.digest-length`), SSHFP fingerprint sizes (`zone.sshfp.fingerprint-length`), the CAA tag (`zone.caa.tag-syntax`), ZONEMD digest sizes (`zone.zonemd.digest-length`), the owner of an NSEC3, a base32hex hash (`zone.nsec3.owner`), the SVCB / HTTPS SvcParams (`zone.svcb.params`; also a `dohpath` that is not a relative URI template with the variable `dns`, RFC 9461 5), BIND's check-svcb rules (an SVCB in AliasMode with SvcParams, `zone.svcb.alias-params`; a `_dns` SVCB without `alpn`, or without `dohpath` when its alpn names HTTP, `zone.svcb.dns-params`; turned off by `check-svcb no;` in `options`, `view` or `zone`, not applied to HTTPS or `karicheck db`, as PowerDNS serves them), a text APL item that is not `[!]family:address/prefix` with family 1 or 2 and a prefix in range (RFC 3123 §5, `zone.apl.item`; an APL with no items is valid), an X25 address that is not at least 4 decimal digits (`zone.x25.address`), a type name in an RRSIG, NSEC, NSEC3 or CSYNC that is not a mnemonic or `TYPEnnn` (`zone.rdata.type-name`), an A6 without its suffix or prefix name (`zone.a6.fields`); a KEY, DNSKEY, CDNSKEY, RKEY, RRSIG or SIG without its key or signature, a KEY of the no-key flags with a key, an RKEY with flags, an RRSIG signer of more labels than its Labels field and a key or signature of algorithm 253 / 254 that does not start with an uncompressed name / a length octet and an OID (RFC 4034 appendix A.1.1, as BIND 9.20) are `zone.syntax`; a text form with another number of strings (HINFO two, X25 one, ISDN one or two, GPOS three) is a syntax error (`zone.syntax`), as in BIND. The same octets as `\#` or as a tinydns `:` line are refused by the parser (`zone.syntax`), and over the wire by the server. Warnings only, as BIND 9.20 loads the zone: TLSA / SMIMEA data of matching type 1 and 2 that does not have the hash size (`zone.tlsa.data-length`), a GPOS value that is not a decimal number (`zone.gpos.coordinate`), an SVCB / HTTPS `ohttp` (key8) that is not empty or `tls-supported-groups` (key9) that is not a non-empty list of unique groups (`zone.svcb.param-value`), NAPTR flags that are not alphanumeric (`zone.naptr.flags`) and a NAPTR with both a regexp and a replacement (`zone.naptr.regexp-replacement`), a CAA tag of more than 15 characters (`zone.caa.tag-length`) and an unknown CAA tag with the critical flag (`zone.caa.tag-critical`)
    - LP (warning `zone.lp.fqdn-owner`): the FQDN is the owner name itself, in the text form, as `\#` or as a tinydns `:` line (RFC 6742 §2.4.1.2: it "MUST NOT have the same value as the owner name"). A warning, not an error: the RFC sets no rule for a server that receives such an LP, so the server serves it and takes it in a transfer or an UPDATE as it is
    - WKS: the protocol is a number (0-255) or `TCP` / `UDP` (any case), as the server reads it; a port is a number (0-65535) or a service name from the server's built-in table (RFC 1035 §3.4.2; the IANA names of the common ports, e.g. `smtp`, `http`, `domain`); any other port gives a warning, and the record is reported as an error because the server cannot load it
-   - NSEC3PARAM at the apex: Flags other than 0 are an error (RFC 5155 §4.1.2: such an NSEC3PARAM MUST be ignored, and the server ignores it); a hash algorithm other than 1 (SHA-1), an iteration count other than 0 (RFC 9276 §3.1: MUST be 0) and a non-empty salt (RFC 9276 §3.1: SHOULD NOT) give warnings; more than 100 iterations are an error, and more than 150 (RFC 9276 §3.2) are refused with `zone.pdns-types` because the server does not load such a zone (a zone file, a transfer and a database or presigned zone are all held to this limit; BIND 9.20 only warns above 50 and loads the zone). A warning is also given when no NSEC3PARAM is usable, or when the one the server uses has no NSEC3 RRs
+   - NSEC3PARAM at the apex: Flags other than 0 (RFC 5155 §4.1.2: such an NSEC3PARAM MUST be ignored, and the server ignores it), a hash algorithm other than 1 (SHA-1), an iteration count other than 0 (RFC 9276 §3.1: MUST be 0), a non-empty salt (RFC 9276 §3.1: SHOULD NOT) and more than 100 iterations give warnings, as BIND 9.20 loads such a zone; above 150 iterations (RFC 9276 §3.2) the zone loads but the server does not use that NSEC3PARAM for denial of existence. When the apex has NSEC3PARAM RRs and none of them has hash algorithm 1, the zone is refused with `zone.pdns-types`, because the server does not load it from any source (a zone file, a transfer, a database), as BIND 9.20 does not ("no supported nsec3 hash algorithm"). A warning is also given when no NSEC3PARAM is usable, or when the one the server uses has no NSEC3 RRs
    - NSEC3 records are checked once per chain (RRs with the same hash algorithm, iterations and salt), not once per RR: hash algorithm, reserved flag bits, opt-out (RFC 9276 §3.1), iterations and salt as above, and a warning for a chain that matches no NSEC3PARAM with Flags 0 (the server does not use it)
    - The NSEC chain of a zone that has NSEC records (warnings): one NSEC per name with authoritative data and per delegation point, none below a delegation or a DNAME or outside the zone, and one per name (RFC 4035 §2.3); in canonical order (RFC 4034 §6.1) each NSEC names the next owner and the last names the apex (RFC 4034 §4.1.1); the type bitmap lists exactly the types at its owner, NSEC and RRSIG included, and at a delegation point only NS, DS, NSEC and RRSIG (RFC 4034 §4.1.2). The RFCs say MUST; these are warnings because the server serves such a zone as it is (its denials are wrong for the names concerned) and `named-checkzone` does not verify the chain (`dnssec-verify` does)
 4. **DNSSEC Algorithm & Digest Verification (RFC 9904 / RFC 8078)**:
@@ -145,9 +145,9 @@ When `config_path` is omitted, `/usr/local/etc/karidns/karidns.conf` is used (or
    - ML-DSA-44 (algorithm 18, draft-westerbaan-dnssec-mldsa): warns when a DNSKEY/CDNSKEY public key is not 1312 octets or an RRSIG signature is not 2420 octets
    - Recognizes RFC 8078 CDS and CDNSKEY delete signals (Algorithm=0 / DigestType=0) without false-positive warnings
 5. **RFC 8976 ZONEMD Message Digest Verification**:
-   - The ZONEMD serial must match the SOA serial, and ZONEMD should be at the zone apex.
+   - The ZONEMD serial must match the SOA serial, and ZONEMD should be at the zone apex. A failed verification (serial, duplicate, digest mismatch) is a warning: the server loads the zone, and named-checkzone 9.20 does not verify ZONEMD (exit 0).
    - ZONEMD records with scheme 1 (SIMPLE) and hash algorithm 1 (SHA-384) or 2 (SHA-512) are verified by computing the zone digest of RFC 8976 §3.3: RRs in DNSSEC canonical form and order (RFC 4034 §6.2 and §6.3, with RFC 6840 §5.1: owner names and the domain names in the RDATA of the types listed there in lower case), duplicates digested once, occluded data and non-apex ZONEMD RRs included, the apex ZONEMD RRs and their RRSIG left out. Out-of-zone records are not part of the zone and therefore not part of the digest.
-   - Other schemes and hash algorithms are reported as not verified (`[INFO]`). Two ZONEMD RRs with the same scheme and hash algorithm, and a digest whose length does not match the hash algorithm, are errors (RFC 8976 §4).
+   - Other schemes and hash algorithms are reported as not verified (`[INFO]`). Two ZONEMD RRs with the same scheme and hash algorithm give a warning (RFC 8976 §4); a digest whose length does not match the hash algorithm is an error of the RDATA (BIND 9.20 does not load it either).
    - Every ZONEMD with a supported scheme and hash algorithm must match. This is stricter than the RFC 8976 §4 verifier rule (one matching ZONEMD is enough): karicheck checks the zone before it is published, and a recipient may support only one of the hash algorithms.
    - The digest is verified even when the zone has other errors.
 
@@ -455,7 +455,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.ttl.missing` | warning | records have no TTL and no $TTL |
 | `zone.string.long` | warning | a character-string of more than 255 octets |
 | `zone.limits` | error | the zone breaks a size limit of the configuration |
-| `zone.pdns-types` | error | records the server does not accept: bad ALIAS or LUA, a second CNAME / DNAME / RESINFO at a name, NSEC3 iterations above 150 |
+| `zone.pdns-types` | error | records the server does not accept: bad ALIAS or LUA, a second CNAME / DNAME / RESINFO at a name, apex NSEC3PARAM RRs none of which has hash algorithm 1 |
 | `zone.program-skipped` | info | a program zone has no zone file to validate |
 | `zone.dnssec.algorithm-deprecated` | warning | a DNSSEC algorithm that RFC 9904 and the IANA registry forbid or do not recommend for signing |
 | `zone.dnssec.algorithm-unknown` | warning | an unknown DNSSEC algorithm number |
@@ -466,19 +466,21 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.ds.digest-unknown` | warning | an unknown DS digest type |
 | `zone.ds.digest-length` | error | a DS or CDS digest whose length does not fit its digest type |
 | `zone.cds.delete-content` | warning | a CDS or CDNSKEY delete signal whose content is not the one RFC 8078 section 4 gives |
+| `zone.cds.inconsistent` | error | a CDS or CDNSKEY record at the apex has an algorithm that no DNSKEY record has, or the delete signal is not alone in its RRset (BIND 9.20 dns_zone_cdscheck()) |
 | `zone.dnskey.protocol` | warning | a DNSKEY or CDNSKEY whose protocol field is not 3 |
 | `zone.zonemd.scheme-invalid` | warning | the ZONEMD scheme is not a number from 0 to 255 |
 | `zone.zonemd.hash-invalid` | warning | the ZONEMD hash algorithm is not a number from 0 to 255 |
 | `zone.zonemd.canonical` | error | a record cannot be put in canonical form, so the ZONEMD digest is not computed |
-| `zone.zonemd.serial-mismatch` | error | the ZONEMD serial differs from the SOA serial |
+| `zone.zonemd.serial-mismatch` | warning | the ZONEMD serial differs from the SOA serial |
 | `zone.zonemd.unsupported` | info | a ZONEMD with an unsupported scheme or hash algorithm is not verified |
-| `zone.zonemd.duplicate` | error | more than one ZONEMD with the same scheme and hash algorithm |
+| `zone.zonemd.duplicate` | warning | more than one ZONEMD with the same scheme and hash algorithm |
 | `zone.zonemd.digest-length` | error | the ZONEMD digest has the wrong length |
 | `zone.zonemd.compute-failed` | error | the ZONEMD digest could not be computed |
-| `zone.zonemd.mismatch` | error | the ZONEMD digest does not match the zone |
+| `zone.zonemd.mismatch` | warning | the ZONEMD digest does not match the zone |
 | `zone.zonemd.not-apex` | warning | a ZONEMD record is not at the zone apex |
 | `zone.zonemd.fields` | warning | a ZONEMD record has fewer than four fields |
-| `zone.glue.missing` | error | an in-bailiwick NS target has no A or AAAA record |
+| `zone.glue.missing` | warning | an in-bailiwick NS target of a delegation has no A or AAAA record (glue) |
+| `zone.ns.no-address` | error | an in-zone target of the apex NS RRset has no A or AAAA record |
 | `zone.target.no-address` | warning | an in-bailiwick MX, SRV or similar target has no A or AAAA record |
 | `zone.cname.coexists` | error | a CNAME shares its name with other record types |
 | `zone.cname.coexists-other` | warning | a CNAME co-exists with other records (RFC 1912) |
@@ -495,16 +497,17 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.names.target` | error | a name in record data is not a valid host name (check-names) |
 | `zone.nsec3param.not-apex` | warning | an NSEC3PARAM is not at the zone apex |
 | `zone.nsec3param.hash-algorithm` | warning | an NSEC3PARAM with a hash algorithm other than 1 |
-| `zone.nsec3param.flags` | error | an NSEC3PARAM with Flags other than 0 |
-| `zone.nsec3param.iterations-high` | error | NSEC3PARAM iterations that are excessively high |
+| `zone.nsec3param.flags` | warning | an NSEC3PARAM with Flags other than 0 |
+| `zone.nsec3param.iterations-high` | warning | NSEC3PARAM iterations that are excessively high (above 150 the server does not use the NSEC3PARAM) |
 | `zone.nsec3param.iterations` | warning | NSEC3PARAM iterations other than 0 (RFC 9276) |
 | `zone.nsec3param.salt` | warning | an NSEC3PARAM that uses a salt (RFC 9276) |
 | `zone.nsec3param.unusable` | warning | no NSEC3PARAM of the zone is usable |
 | `zone.nsec3.chain-missing` | warning | no NSEC3 records with the parameters of the NSEC3PARAM |
 | `zone.nsec3.hash-algorithm` | warning | an NSEC3 chain with a hash algorithm other than 1 |
 | `zone.nsec3.flags-reserved` | warning | NSEC3 records with reserved Flags bits set |
+| `zone.nsec3.owner` | error | the owner of an NSEC3 record does not start with a base32hex hash of at most 39 octets (RFC 5155 section 3; BIND: bad owner name) |
 | `zone.nsec3.opt-out` | warning | NSEC3 opt-out is set |
-| `zone.nsec3.iterations-high` | error | NSEC3 iterations that are excessively high |
+| `zone.nsec3.iterations-high` | warning | NSEC3 iterations that are excessively high (above 150 the server does not use the chain) |
 | `zone.nsec3.iterations` | warning | NSEC3 iterations other than 0 (RFC 9276) |
 | `zone.nsec3.salt` | warning | an NSEC3 chain that uses a salt (RFC 9276) |
 | `zone.nsec3.chain-orphan` | warning | an NSEC3 chain that matches no usable NSEC3PARAM |
@@ -546,13 +549,14 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.naptr.fields` | error | a NAPTR record without six fields |
 | `zone.naptr.order-range` | error | the order of a NAPTR record is out of range |
 | `zone.naptr.preference-range` | error | the preference of a NAPTR record is out of range |
-| `zone.naptr.flags` | error | the flags of a NAPTR record are not alphanumeric |
-| `zone.naptr.regexp-replacement` | error | a NAPTR record sets both a regexp and a replacement |
+| `zone.naptr.flags` | warning | the flags of a NAPTR record are not alphanumeric (RFC 3403 section 4.1; the zone loads, as in BIND) |
+| `zone.naptr.regexp-replacement` | warning | a NAPTR record sets both a regexp and a replacement (RFC 3403 section 4.1; the zone loads, as in BIND) |
 | `zone.caa.fields` | error | a CAA record without three fields |
 | `zone.caa.flags-range` | error | the flags of a CAA record are out of range |
 | `zone.caa.flags-undefined` | warning | a CAA record sets undefined flag bits |
 | `zone.caa.tag-syntax` | error | a CAA tag does not match the RFC 8659 syntax |
-| `zone.caa.tag-critical` | error | an unknown CAA tag with the critical flag set |
+| `zone.caa.tag-length` | warning | a CAA tag of more than 15 characters (RFC 6844 section 5.1; the zone loads, as in BIND) |
+| `zone.caa.tag-critical` | warning | an unknown CAA tag with the critical flag set (issuers refuse issuance, RFC 8659 section 4.1; the zone loads, as in BIND) |
 | `zone.caa.tag-unknown` | warning | an unrecognized CAA tag |
 | `zone.sshfp.fields` | error | an SSHFP record without its algorithm and fingerprint type |
 | `zone.sshfp.algorithm-range` | error | the algorithm of an SSHFP record is out of range |
@@ -565,15 +569,16 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.meta-type` | error | a meta-type appears as a standalone RRset |
 | `zone.dsync.type-unknown` | warning | a DSYNC record names an unknown RR type |
 | `zone.svcb.params` | error | the SvcParams of an SVCB or HTTPS record break RFC 9460 (order, mandatory, a value of a known key) |
+| `zone.svcb.param-value` | warning | an SVCB / HTTPS ohttp (key8) that is not empty, or tls-supported-groups (key9) that is no list of unique groups (the zone loads, as in BIND) |
 | `zone.svcb.alias-params` | error | an SVCB record in AliasMode (SvcPriority 0) has SvcParams (RFC 9460 section 2.4.2; BIND check-svcb) |
 | `zone.svcb.dns-params` | error | an SVCB record of a DNS server (_dns) has no alpn, or no dohpath with an alpn that names HTTP (RFC 9461 sections 4.1 and 5; BIND check-svcb) |
 | `zone.rdata.unencodable` | error | the RDATA of a record in its text form cannot be written in wire format (a field is missing, out of range or not of the form its type needs) |
 | `zone.x25.address` | error | the address of an X25 record is not a string of at least 4 decimal digits (RFC 1183 section 3.1, BIND) |
-| `zone.gpos.coordinate` | error | a GPOS longitude, latitude or altitude is not a decimal number (RFC 1712 section 3) |
+| `zone.gpos.coordinate` | warning | a GPOS longitude, latitude or altitude is not a decimal number (RFC 1712 section 3; the zone loads, as in BIND) |
 | `zone.rdata.type-name` | error | a type of an RRSIG, NSEC, NSEC3 or CSYNC record is not a type mnemonic or TYPEnnn (RFC 4034 sections 3.2 and 4.2, RFC 3597 section 5) |
 | `zone.a6.fields` | error | an A6 record lacks its address suffix or its prefix name, or has more fields (RFC 2874 section 3.1.1) |
 | `zone.apl.item` | error | an item of an APL record is not [!]family:address/prefix with family 1 or 2 and a prefix in range (RFC 3123 section 5) |
-| `zone.tlsa.data-length` | error | the data of a TLSA or SMIMEA record does not have the size of its matching type (RFC 6698 section 2.1.3) |
+| `zone.tlsa.data-length` | warning | the data of a TLSA or SMIMEA record does not have the size of its matching type (RFC 6698 section 2.1.3; the zone loads, as in BIND) |
 | `zone.lp.fqdn-owner` | warning | the FQDN of an LP record is its owner name (RFC 6742 section 2.4.1.2) |
 | `zone.record.wire` | error | a record cannot be serialized to wire format |
 | `zone.soa.missing` | error | the zone has no SOA record at the apex |
@@ -680,7 +685,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 : All checked configuration files and zone files are valid. Warnings do not change the exit status. `-h` and `--help` print the usage text to standard output and also exit with 0 (as `karictl` and `karidns-dbloader` do).
 
 `1`
-: Problems found: unreadable file, syntax error, validation error, or ZONEMD digest mismatch detected. `db`: an error in the database or its data, a database that cannot be read with the rights of the loader, or a loader that is not installed (`DB support is not installed`).
+: Problems found: unreadable file, syntax error or validation error (a ZONEMD digest mismatch is a warning). `db`: an error in the database or its data, a database that cannot be read with the rights of the loader, or a loader that is not installed (`DB support is not installed`).
 
 `2`
 : Usage error (a missing or unknown command, missing or too many arguments; the usage text goes to standard error). Nothing was checked. Before this release a usage error exited with 1. With `--json` the document holds the usage error (`usage.*`) and nothing is written to standard error.

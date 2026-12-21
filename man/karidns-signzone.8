@@ -1,0 +1,730 @@
+.TH KARIDNS\-SIGNZONE 8 "2026-12-21" "KariDNS" "KariDNS Manual"
+.\" Generated from docs/karidns-signzone.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
+.SH NAME
+karidns\-signzone \- makes DNSSEC keys, signs a zone (RRSIG, NSEC or NSEC3,
+optional ZONEMD) and checks a signed zone, with the options and defaults of BIND
+9.20 \fBdnssec\-keygen\fR, \fBdnssec\-signzone\fR, \fBdnssec\-verify\fR and
+\fBdnssec\-dsfromkey\fR
+.SH SYNOPSIS
+.RS 2
+.nf
+karidns\-signzone keygen \-a ALG [options] <zone>
+karidns\-signzone key import [\-\-json] <K*.private> [<K*.key>]
+karidns\-signzone key export \-\-flags 256|257 [\-\-dir DIR] [\-\-json] <zone> <key\-text\-file|\->
+karidns\-signzone dsfromkey [options] <keyfile>
+karidns\-signzone dsfromkey [options] \-f <zonefile|\-> [<zone>]
+karidns\-signzone dsfromkey [options] \-s [\-K <dir>] <zone>
+karidns\-signzone sign [options] <zonefile> [<keyfile>...]
+karidns\-signzone verify [\-o origin] [\-x] [\-z] [\-q] <zonefile>
+karidns\-signzone \-\-version | \-h | \-\-help
+.fi
+.RE
+.SH DESCRIPTION
+\fBkaridns\-signzone\fR is KariDNS's own DNSSEC signer. It does what the BIND
+tools \fBdnssec\-keygen\fR, \fBdnssec\-signzone\fR, \fBdnssec\-verify\fR and
+\fBdnssec\-dsfromkey\fR do, in one program that needs no BIND, for
+\fBkaridns\-signer(8)\fR and for anyone who signs a zone file. \fBIts options
+and its defaults are those of BIND 9.20\fR: an operator who knows
+\fBdnssec\-signzone \-S \-K keys \-o example.com zone\fR types the same words,
+and gets the same signed zone (the same records and, for the algorithms whose
+signatures are deterministic, the same bytes), the same \fBdsset\-\fR file, the
+same lines on standard output and the same exit status. The differences are on
+purpose and are listed in \fBINTENDED DIFFERENCES FROM BIND\fR. It makes the
+keys (algorithms 8, 10, 13, 14, 15, 16 and 18), signs a zone given as zone-file
+text, and checks the result. The server never signs (KariDNS serves pre-signed
+zones) and never sees a private key: this program runs beside the zone, in an
+ordinary process, and its output is what is imported into the database or served
+from a file.
+.PP
+\fBkaridns\-signzone\fR reads and writes the zone text as BIND does: the output
+is \fB\-O text\fR (the default: the columns of
+\fBdns_master_style_explicitttl\fR, RDATA over several lines with BIND's
+comments, RRsets in BIND's order) or \fB\-O full\fR (one record per line; the
+default when the zone goes to standard output). A signed zone made here is byte
+for byte the zone BIND makes, but for the two header lines (\fB; File written
+on ...\fR and \fB; karidns\-signzone version ...\fR).
+.PP
+What \fBsign\fR does, in order:
+.IP 1. 4
+Reads the zone (with its \fB$INCLUDE\fR files: they are read before the sandbox)
+and the keys. The keys are the ones named on the command line, or, when none is
+named, the private keys of the DNSKEY RRset of the zone in the key directory
+(\fB\-K\fR, default \fB.\fR), or, with \fB\-S\fR, the key files of the key
+directory by their timing metadata (below).
+.IP 2. 4
+Gives each RRset \fBone TTL\fR, the TTL of its first record in the file (BIND
+does the same and warns; RFC 2181 section 5.2 says there is one).
+.IP 3. 4
+Sets the SOA serial (\fB\-N\fR).
+.IP 4. 4
+Makes the NSEC chain or the NSEC3 chain and NSEC3PARAM (RFC 4034 section 4, RFC
+5155 section 7.1; an existing chain is kept unless \fB\-u\fR). The DNSKEY RRset
+of the zone is the one the input has; the keys named are not added to it (BIND),
+unless \fB\-S\fR.
+.IP 5. 4
+Signs every authoritative RRset with every algorithm of the DNSKEY RRset (RFC
+4035 section 2.2, RFC 6840 section 5.11), except what a signature of the input
+already covers (below). Delegation NS RRsets, glue, and names below a delegation
+point or a DNAME are never signed and have no NSEC (RFC 4035 section 2.2). A
+delegation point has an NSEC and its DS RRset is signed.
+.IP 6. 4
+With \fB\-\-zonemd\fR, makes the digest over the signed zone (RFC 8976 section
+3.3, SIMPLE scheme, SHA-384 or SHA-512) and signs the ZONEMD RRset.
+.IP 7. 4
+\fBReads the written text again\fR and checks it with the verifier, unless
+\fB\-P\fR. The check parses the output, so a fault in the memory of the signer
+does not hide itself. A zone that does not verify is not written (BIND removes
+the temporary file).
+.IP 8. 4
+Writes \fBdsset\-<zone>.\fR (and with \fB\-C\fR \fBkeyset\-<zone>.\fR) to the DS
+directory (\fB\-d\fR, default \fB.\fR), and prints what \fBdnssec\-signzone\fR
+prints: the algorithms and the keys the zone has, \fBZone fully signed:\fR and
+the name of the output file.
+.SS Which key signs what
+As BIND 9.20: with no option the \fBzone-signing keys\fR (keys without the SEP
+flag) sign every RRset, and the \fBkey-signing keys\fR (the SEP flag, or named
+with \fB\-k\fR) sign the DNSKEY, CDS and CDNSKEY RRsets of the apex as
+well. With \fB\-x\fR the DNSKEY, CDS and CDNSKEY RRsets are signed by the
+key-signing keys only (by a zone-signing key when no key-signing key of the
+algorithm exists). With \fB\-z\fR the SEP flag is ignored: every key signs every
+RRset (a zone with a zone-signing key only is signed). A key that is revoked
+(the REVOKE bit, RFC 5011 section 2.1) signs the DNSKEY RRset and nothing
+else. A zone whose DNSKEY RRset has only key-signing keys is refused before it
+is signed (\fBNo non\-KSK DNSKEY found; supply a ZSK or use '\-z'.\fR; with
+\fB\-P\fR it is a warning). After the signing the check wants, for every
+algorithm, a self-signed key-signing key and a zone-signing key
+(\fBdnssec\-verify\fR default), or what \fB\-x\fR / \fB\-z\fR say.
+.SS Signatures of the input
+As BIND: a signature of the input is \fBkept\fR when it verifies, is not due
+(\fB\-i\fR: it expires at least the interval from now) and its Original TTL is
+the RRset's; a signature that fails the check is dropped and made again (the
+signatures of the input may come from a database other roles write: a forged one
+is never published). A signature of a key that is not in the zone is kept while
+it is valid and no key file of the key directory says the key was given up
+(\fB\-R\fR drops it, \fB\-Q\fR drops the signatures of a key that is no longer
+active: its \fBInactive\fR or \fBDelete\fR time has come); a signature whose
+inception is in the future is kept (BIND: such a zone then fails the check).
+.SS Smart signing (\-S, \-K, \-G, \-T)
+With \fB\-S\fR the key files of the key directory
+(\fBK<zone>+aaa+ttttt.private\fR, key format 1.3) are merged with the keys of
+the zone and the keys named, by their timing metadata at the clock
+(\fBPublish\fR, \fBActivate\fR, \fBRevoke\fR, \fBInactive\fR, \fBDelete\fR,
+\fBSyncPublish\fR, \fBSyncDelete\fR, as \fBdnssec\-keygen \-P \-A \-R \-I \-D\fR
+writes them): a key whose \fBPublish\fR time has come is added to the DNSKEY
+RRset (\fBFetching example.com/ECDSAP256SHA256/12345 (KSK) from key
+repository.\fR; a key named on the command line is published too, \fBfrom key
+file\fR), one whose \fBDelete\fR time has come is taken out (\fBRemoving expired
+key ...\fR), one whose \fBRevoke\fR time has come is replaced by its revoked
+form (\fBRemoving revoked key ...\fR), a key whose \fBActivate\fR time has not
+come is published and does not sign, and when a published key's activation is
+nearer than the TTL of the DNSKEY RRset, its activation is delayed to that TTL
+(\fBDelaying activation to match the DNSKEY TTL\fR). The TTL of the DNSKEY RRs a
+zone without a DNSKEY RRset gets is that of the first RR added: \fB\-T\fR for a
+key named, else the shortest TTL (\fB\-L\fR) of the key files, else the SOA
+TTL. A key that takes over from another (\fBdnssec\-keygen \-S\fR:
+\fBPredecessor\fR / \fBSuccessor\fR) does not sign an RRset whose signature by
+the key before it is kept.
+.PP
+CDS and CDNSKEY RRs follow \fBSyncPublish\fR and \fBSyncDelete\fR: \fB\-G
+cdnskey,cds:sha\-256\fR (the default) publishes a CDNSKEY and a SHA-256 CDS of
+every key whose \fBSyncPublish\fR time has come and whose \fBSyncDelete\fR time
+has not; a CDS of a digest \fB\-G\fR does not name, and the CDS and CDNSKEY of a
+key whose \fBSyncDelete\fR time has come, are taken out. \fB\-G\fR takes
+\fBcdnskey\fR and \fBcds:sha\-256\fR, \fBcds:sha\-384\fR (SHA-1 is refused).
+.PP
+Key states of \fBdnssec\-policy\fR (\fB.state\fR files) are not read.
+.SS The verifier
+\fBverify\fR (and the last step of \fBsign\fR) parses a signed zone file and
+checks, as \fBdnssec\-verify\fR does: for every algorithm of the DNSKEY RRset a
+self-signed key-signing key and the signatures of the zone-signing keys on every
+authoritative RRset and every DS; a revoked key-signing key must be self-signed;
+the key tag, algorithm, signer name, labels, original TTL and times of every
+RRSIG, and the signature over the canonical RRset (RFC 4034 section 3.1.8.1);
+the NSEC chain (complete, closed, next names, type bitmaps) or the NSEC3 chain
+(NSEC3PARAM, the hashes recomputed, closed ring, bitmaps, one opt-out flag);
+and, when \fB\-\-zonemd\fR made one, the ZONEMD (serial and digest). \fBWhat it
+accepts and what it refuses is what BIND 9.20 does\fR (\fBdnssec\-verify\fR, and
+the check at the end of \fBdnssec\-signzone\fR), measured against 9.20.30 on 62
+zones that were changed in one place and signed again, so that the one thing
+wrong is the one thing tested
+(\fBtests/run_signzone_verify_bind_test.sh\fR). BIND is more lenient than the
+RFCs in some places; the checks it does not make are in \fB\-\-strict\fR, for
+\fBsign\fR and \fBverify\fR:
+.IP \(bu 2
+the RRs of an RRset have different TTLs (RFC 2181 section 5.2; BIND's loader
+gives all of them the TTL of the first)
+.IP \(bu 2
+an RRSIG over the NS RRset of a delegation, over glue, over a name below a
+delegation or a DNAME, over an RRSIG, or over a type the name does not have (RFC
+4035 section 2.2; BIND only warns about the NS of a delegation)
+.IP \(bu 2
+an RRSIG whose Labels is less than the labels of its owner (RFC 4034 section
+3.1.3: BIND takes it for the expansion of a wildcard and checks it against the
+wildcard)
+.IP \(bu 2
+a key without the Zone Key bit, or a revoked key, that signs an RRset (RFC 4034
+section 2.1.1, RFC 5011 section 2.1: a revoked key signs the DNSKEY RRset only);
+CDS and CDNSKEY signed by no key-signing key (RFC 7344 section 4.1)
+.IP \(bu 2
+DNSKEY RRs that cannot be read: another protocol than 3, an unknown algorithm, a
+key of a wrong length (BIND counts such a key and goes on)
+.IP \(bu 2
+NSEC3: an owner that is no hash label, flags other than those of the NSEC3 of
+the apex (RFC 5155 section 3.1.2; BIND takes the opt-out state from the apex
+NSEC3 only), two NSEC3 RRs at a name
+.IP \(bu 2
+a ZONEMD at the apex (RFC 8976 sections 3.3, 4): the serial, the size of the
+digest, the digest of the zone, one RR for each scheme and hash algorithm (BIND
+does not look at a ZONEMD; \fBsign \-\-zonemd\fR checks the one it made, without
+\fB\-\-strict\fR)
+.PP
+A zone that \fBkaridns\-signzone\fR signs passes \fB\-\-strict\fR. It is not a
+validating resolver: DNSSEC validation is outside the scope of KariDNS. Warnings
+(more than 50 NSEC3 iterations: RFC 9276 section 3.1 says 0) are not errors.
+.SS Keys
+A key is the file pair BIND writes: \fBK<zone>+aaa+ttttt.private\fR
+(\fBPrivate\-key\-format: v1.3\fR, with the timing lines, or v1.2 without them
+with \fBkeygen \-C\fR) and \fBK<zone>+aaa+ttttt.key\fR (the DNSKEY RR and
+comments). \fBsign\fR takes keys
+.IP \(bu 2
+as names on the command line (\fBKexample.com.+013+12345\fR, with or without
+\fB.key\fR / \fB.private\fR; a name that is not absolute is looked for in
+\fB\-K\fR; \fB\-k NAME\fR names a key as a key-signing key whatever its flags
+say). The named key signs, and is published with \fB\-S\fR.
+.IP \(bu 2
+from an \fBinherited descriptor\fR: \fB\-\-keys\-fd N\fR (N is 3 or more; a
+karidns extension). The descriptor holds records, each \fBFLAGS ACTIVE PUBLISHED
+LENGTH\fR and a line feed, then LENGTH octets of key text and a line feed. No
+key file is written anywhere.
+.PP
+The flags of a key must be 256 or 257 (and 384, 385 when it is revoked): the
+Zone Key bit must be set (RFC 4034 section 2.1.1) and no other bit than the SEP
+and REVOKE bits is free.
+.PP
+Every buffer that held key text is wiped (\fBOPENSSL_cleanse()\fR), a message
+never contains key material, and the process takes no core file.
+.SS Algorithms
+.TS
+lbw(9) lb lbw(8) lbw(33)
+lw(9) l lw(8) lw(33).
+\&Algorithm	\&Name	\&New keys	\&Notes
+_
+\&8	\&RSASHA256	T{
+yes, 2048 to 4096 bits (default 2048)
+T}	T{
+RFC 5702. \fBkey import\fR accepts 1024 to 4096 bits and warns below 2048
+T}
+\&10	\&RSASHA512	T{
+yes, warns
+T}	T{
+"NOT RECOMMENDED" in the IANA registry (RFC 9904)
+T}
+\&13	\&ECDSAP256SHA256	\&yes	T{
+RFC 6605; the recommended algorithm for new deployments
+T}
+\&14	\&ECDSAP384SHA384	\&yes	\&RFC 6605
+\&15	\&ED25519	\&yes	\&RFC 8080
+\&16	\&ED448	\&yes	\&RFC 8080
+\&18	\&MLDSA44	T{
+yes, OpenSSL 3.5 or later
+T}	T{
+draft-westerbaan-dnssec-mldsa-04: pure ML-DSA-44, empty context, key text v1.3
+with the 32-octet seed
+T}
+T{
+5, 7, 12, 17, 19, 23
+T}	\&	\&\fBrefused\fR	T{
+MUST NOT (SHA-1 and GOST: RFC 9904 and the IANA registry), or not implemented
+T}
+.TE
+.PP
+Algorithm 18 needs OpenSSL 3.5 at run time. With an older library \fBkeygen \-a
+18\fR and every use of an algorithm 18 key stop with "this OpenSSL has no
+ML-DSA-44 (OpenSSL 3.5 or later is required for algorithm 18)"; the other
+algorithms work. An ML-DSA-44 signature is 2420 octets and the public key 1312
+octets, so a DNSKEY RRset with two such keys is about 5 KB: answers go over
+TCP. ML-DSA signatures are \fBhedged\fR (FIPS 204 section 3.4, the OpenSSL
+default); \fB\-\-deterministic\fR gives the deterministic variant for
+known-answer tests. \fB\-\-deterministic\fR has no effect on the other
+algorithms (RSA PKCS#1 v1.5, Ed25519 and Ed448 are deterministic by nature;
+ECDSA uses a random k as BIND does).
+.SS Sandbox
+On FreeBSD the program enters \fBcapability mode\fR (\fBcap_enter()\fR) once
+everything it must read is read: the keys, the zone and the files its
+\fB$INCLUDE\fR lines name, the key repository of \fB\-S\fR; and the descriptors
+it will write are open: the temporary output file, the directory of the output,
+the key directory (to open key files below it), the DS directory (\fBdsset\-\fR
+files are made as temporary files first and renamed). The parsing of the zone
+text, the signing, the check and the writing then run in the sandbox, with the
+descriptors limited by \fBcap_rights_limit()\fR. A fault in the parser cannot
+open a file or a socket while the keys are in memory. The JSON result of
+\fBsign\fR and \fBverify\fR says \fB"sandbox":"capsicum"\fR there and
+\fB"none"\fR elsewhere (Linux and macOS have no sandbox here; the program builds
+there for the unit tests and for use on a trusted host). \fBselftest\-sandbox\fR
+enters the sandbox and tries to open a file (it must fail). A zone that has an
+\fB$INCLUDE\fR line is parsed twice, once before the sandbox, to know which
+files to read.
+.SH COMMANDS
+.SS keygen
+.RS 2
+.nf
+karidns\-signzone keygen \-a ALG [\-b BITS] [\-f KSK|ZSK|REVOKE] [\-K DIR] [\-L TTL] [\-M MIN:MAX] [\-C] [\-3] [\-q]
+                        [\-P DATE|sync DATE] [\-A DATE] [\-R DATE] [\-I DATE] [\-D DATE|sync DATE] [\-i INTERVAL] [\-G] [\-S KEY] <zone>
+.fi
+.RE
+.PP
+As \fBdnssec\-keygen\fR: \fB\-a\fR is required (there is no default
+algorithm). It writes \fBK<zone>+aaa+ttttt.key\fR (mode 0644) and \fB.private\fR
+(mode 0600, never over an existing file) to \fB\-K\fR (default \fB.\fR) and
+prints the stem. Key format 1.3 with \fBCreated\fR, \fBPublish\fR and
+\fBActivate\fR (all now unless \fB\-P\fR, \fB\-A\fR say otherwise; \fB\-G\fR
+sets neither, \fBnone\fR unsets one), \fB\-R\fR, \fB\-I\fR, \fB\-D\fR and \fB\-P
+sync\fR / \fB\-D sync\fR (\fBSyncPublish\fR, \fBSyncDelete\fR); \fB\-C\fR writes
+format 1.2 without times. \fB\-i\fR is the prepublication interval
+(\fBPublish\fR is \fBActivate\fR minus it). \fB\-S KEY\fR makes the successor of
+a key: it is published 30 days (\fB\-i\fR) before the other becomes inactive and
+active when it does, and the two files name each other (\fBSuccessor\fR,
+\fBPredecessor\fR). \fB\-f KSK\fR sets the SEP flag, \fB\-f REVOKE\fR the REVOKE
+bit. \fB\-L TTL\fR is the TTL of the DNSKEY RR in the \fB.key\fR file. \fB\-M
+MIN:MAX\fR keeps the key tag in the range, as does a collision check against the
+keys of the zone in the directory (a key tag that could collide with the tag of
+a revoked key is made again). Dates are \fBYYYYMMDD[HHMMSS]\fR, \fBnow\fR,
+\fB+offset\fR (\fB30d\fR, \fB1y\fR, \fB2h\fR, \fBmi\fR minutes, \fBmo\fR
+months), \fBnone\fR.
+.PP
+Karidns extensions: \fB\-\-stdout\fR writes the key text to standard output
+instead of files (the line \fBkey tag N, algorithm A, flags F\fR goes to
+standard error); \fB\-\-json\fR prints one JSON object (with files when
+\fB\-K\fR / \fB\-\-dir\fR is given, else the key text); \fB\-\-avoid
+ALG+TAG,...|@FILE\fR makes a key again when its pair is on the list (at most 64
+times); \fB\-\-ksk\fR, \fB\-\-zsk\fR, \fB\-\-bits\fR, \fB\-\-dir\fR, \fB\-\-now
+T\fR (the clock).
+.SS key import, key export
+\fBkey import\fR reads a BIND key file (and, to learn the flags, the \fB.key\fR
+file) and writes the key text, as the \fBcontent\fR column of the PowerDNS table
+\fBcryptokeys\fR keeps it: the timing lines are \fBnot kept\fR and are listed on
+standard error. \fBkey export\fR writes the BIND files from the key text, for
+BIND tools (an oracle, a way back).
+.SS dsfromkey
+.RS 2
+.nf
+karidns\-signzone dsfromkey [\-2|\-a ALG]... [\-A] [\-C] [\-T TTL] [\-w] [\-K DIR] <keyfile>
+karidns\-signzone dsfromkey [...] \-f <zonefile|\-> [<zone>]
+karidns\-signzone dsfromkey [...] \-s [\-K DIR] <zone>
+.fi
+.RE
+.PP
+As \fBdnssec\-dsfromkey\fR: the DS (with \fB\-C\fR CDS) records of a key file (a
+zone-signing key too), of the DNSKEY records of a zone file (\fB\-f\fR: the keys
+with the SEP flag, \fB\-A\fR every key of the zone) or of \fBkeyset\-<zone>\fR
+in \fB\-K\fR (\fB\-s\fR, the file \fBsign \-C\fR writes). Digest type 2
+(SHA-256) by default; \fB\-a SHA\-384\fR (repeatable). Never for a key with the
+REVOKE bit; nothing is printed and the status is 0 when no key qualifies. \fB\-T
+TTL\fR puts a TTL in the records, \fB\-w\fR splits the digest in words of 56
+characters. SHA-1 (\fB\-1\fR, \fB\-a SHA\-1\fR) is refused.
+.SS sign
+.RS 2
+.nf
+karidns\-signzone sign [options] <zonefile> [<keyfile>...]
+.fi
+.RE
+.PP
+The options are those of \fBdnssec\-signzone\fR 9.20 (see its manual; \fBsign
+\-\-help\fR lists them):
+.TP 8
+\-S
+smart signing (above).
+.TP 8
+\-K DIR
+the directory of the key files (\fB.\fR). A key name that is not absolute is
+looked for there.
+.TP 8
+\-d DIR
+where \fBdsset\-<zone>.\fR and \fBkeyset\-<zone>.\fR are written and the
+\fBdsset\-<child>.\fR files of \fB\-g\fR are read (\fB.\fR).
+.TP 8
+\-g, \-C
+\fB\-g\fR: the DS RRset of a delegation is made from \fBdsset\-<child>.\fR (or
+\fBkeyset\-<child>.\fR) in the DS directory; a delegation without a file loses
+its DS RRset. \fB\-C\fR: also write \fBkeyset\-<zone>.\fR.
+.TP 8
+\-G sync-records
+what CDS / CDNSKEY \fB\-S\fR publishes (above).
+.TP 8
+\-s, \-e, \-X
+the start and the end of the signatures, \fBYYYYMMDD[HHMMSS]\fR, \fB+offset\fR
+(from the start for \fB\-e\fR, from now for \fB\-s\fR), \fBnow+offset\fR;
+\fB\-X\fR the end for the DNSKEY RRset. Defaults: now minus one hour, 30 days
+after the start, \fB\-e\fR.
+.TP 8
+\-i INTERVAL, \-j JITTER
+a signature is kept when it expires more than the interval (default a quarter of
+the validity) from now; each new signature expires up to JITTER seconds before
+the end.
+.TP 8
+\-o ORIGIN, \-f FILE, \-I text, \-O text|full, \-N keep|increment|unixtime|date
+the origin (the name of the zone file), the output (\fB<zonefile>.signed\fR;
+\fB\-\fR is standard output, in \fBfull\fR style), the formats (\fBraw\fR is
+refused), the SOA serial.
+.TP 8
+\-D
+write only the DNSSEC records (RRSIG, NSEC, NSEC3, NSEC3PARAM, and DNSKEY with
+\fB\-S\fR) to the output, for \fB$INCLUDE\fR into the zone; the whole zone is
+checked in memory. Not with \fB\-N\fR other than \fBkeep\fR, not with
+\fB\-M\fR. The order of the records is that of the zone. BIND's order is not one
+an operator can rely on: with \fB\-n\fR above 1 (the default is the number of
+CPUs) it is the order in which the threads finish and differs from run to run
+(measured: five runs, five orders, the same records), and with \fB\-n 1\fR it is
+the order of the headers in its in-memory database, which depends on the types
+of a name and on the size of the zone. The set of records is BIND's
+(\fBtests/run_signzone_bind_oracle_test.sh\fR), and with \fB\-\-zonemd\fR the
+ZONEMD RR the signer makes is one of them (it is a record that is not in the
+zone, as the NSEC records are not; the RRSIG over it and the type in the NSEC
+bitmaps are in the output, and the zone and the output together verify).
+.TP 8
+\-u, \-3 SALT, \-H ITERATIONS, \-A
+the chain: an NSEC or NSEC3 chain of the input is kept; another one needs
+\fB\-u\fR (\fBZone contains NSEC records.  Use \-u to update to NSEC3.\fR);
+\fB\-3 \-\fR is NSEC3 without a salt; \fB\-H\fR at most 50; \fB\-A\fR sets the
+opt-out flag (\fB\-A \-A\fR clears it).
+.TP 8
+\-x, \-z, \-k KEY
+which keys sign what (above).
+.TP 8
+\-P, \-a, \-Q, \-R
+\fB\-P\fR no check of the zone before and after signing (warnings instead);
+\fB\-a\fR verify every signature made; \fB\-Q\fR, \fB\-R\fR drop signatures
+(above).
+.TP 8
+\-T TTL, \-M MAXTTL
+the TTL of the DNSKEY RRs a zone without a DNSKEY RRset gets (smart signing); no
+TTL of the zone is more than MAXTTL.
+.TP 8
+\-t, \-q, \-n NCPUS, \-c IN, \-v, \-V
+statistics; only the name of the output file; the number of threads (default the
+number of CPUs); the class; \fB\-v LEVEL\fR is accepted (BIND prints diagnostics
+on standard error with it, nothing of the zone or of standard output changes);
+the version.
+.PP
+Accepted and without effect: \fB\-v LEVEL\fR, \fB\-L\fR (BIND uses it for the
+raw format only), \fB\-U\fR (an undocumented switch of BIND's own
+tests). Refused with a message: \fB\-E\fR (HSM), \fB\-F\fR (FIPS mode),
+\fB\-J\fR (journals), \fB\-l\fR, \fB\-O raw\fR, \fB\-I raw\fR, \fB\-c\fR other
+than \fBIN\fR.
+.PP
+Karidns extensions: \fB\-\-keys\-fd N\fR (keys from a descriptor),
+\fB\-\-json\fR (one JSON object on standard output: \fBserial\fR,
+\fBserial_old\fR, \fBmin_expire\fR, \fBrrsets_signed\fR, \fBsignatures\fR
+(\fBnew\fR, \fBkept\fR, \fBdropped\fR), \fBchain_records\fR, \fBduplicates\fR,
+\fBttl_mismatches\fR, \fBverified\fR, \fBsandbox\fR), \fB\-\-now T\fR (the
+clock), \fB\-\-deterministic\fR (ML-DSA-44 known-answer tests), \fB\-\-zonemd
+sha384|sha512\fR (add a ZONEMD, RFC 8976, scheme SIMPLE, and check it; BIND has
+none. Without it a ZONEMD of the input is an RRset like another one: it is kept,
+signed as it is and in the bitmap of the apex NSEC, as BIND does; with it the
+ZONEMD of the input is removed with a warning and a new one is made),
+\fB\-\-strict\fR (the verification at the end also makes the checks of the RFCs
+that BIND does not make, see "The verifier"), \fB\-\-no\-reuse\fR (sign
+everything again).
+.PP
+The output is written to a \fBnew file beside\fR \fB\-f\fR (a temporary name
+made with \fBO_EXCL | O_NOFOLLOW\fR, mode 0666 less the umask, as BIND makes
+it), read back for the check, flushed, and only then \fBrenamed\fR over the name
+(\fBrename(2)\fR is atomic: a reader sees the old zone or the new one). As in
+BIND, what the name holds is replaced and never written through: a file of any
+mode, a symbolic link (not followed, also one to a device), a named pipe; a
+character or block device is never replaced: it fails as \fB\-f /dev/null\fR
+fails in BIND 9.20 on FreeBSD (\fBfailed to open temporary output file:
+unexpected error\fR, exit status 1, after \fBdsset\-\fR is written), on every
+system; a directory makes the rename fail (\fBfailed to rename temp file to
+NAME: not a file\fR), and a directory where no file can be made or that does not
+exist makes the temporary file fail (\fBfailed to open temporary output
+file: ...\fR, with BIND's words for the error: \fB\-f /dev/null\fR and \fB\-f
+/dev/stdout\fR on FreeBSD, where devfs takes no file, give \fBunexpected
+error\fR; standard output is \fB\-f \-\fR). That failure is reported where BIND
+reports it: after the zone and the keys are loaded and \fBdsset\-\fR is
+written. When the written zone does \fBnot verify\fR, nothing is written (BIND
+removes the temporary file).
+.SS verify
+.RS 2
+.nf
+karidns\-signzone verify [\-o ORIGIN] [\-x] [\-z] [\-q] [\-c IN] [\-I text] [\-\-now T] [\-\-json] [\-\-strict] <zonefile>
+.fi
+.RE
+.PP
+As \fBdnssec\-verify\fR (default, \fB\-x\fR and \fB\-z\fR ask what \fBsign\fR
+asks), with \fB\-\-strict\fR (see "The verifier"), \fB\-\-now T\fR (the time the
+signatures are checked at) and \fB\-\-json\fR (\fBverified\fR, \fBerrors\fR,
+\fBrrsets\fR, \fBsignatures\fR, \fBsignatures_ok\fR, \fBchain_records\fR,
+\fBnsec3\fR, \fBopt_out\fR, \fBzonemd\fR, \fBsandbox\fR).
+.SH BIND 9.20 PARITY
+Where the RFCs leave room, \fBkaridns\-signzone\fR does what BIND 9.20
+does. These were \fBmeasured\fR with 9.20.30 on the same zone, keys and times;
+\fBtests/run_signzone_bind_oracle_test.sh\fR repeats the comparisons (it SKIPs
+where BIND is not installed): the signed zone (every record and every RRSIG
+header, the signature octets for RSA, Ed25519 and Ed448) and the bytes of the
+file for \fB\-O text\fR, \fB\-O full\fR, \fB\-D\fR and \fB\-f \-\fR; who signs
+what in every mode; what is kept, dropped or made again; the chain rules; the
+lines on standard output; \fBdsset\-\fR files; smart signing (the lines of the
+key merge, the DNSKEY RRset, CDS and CDNSKEY); the key files \fBkeygen\fR
+writes; the exit status of every refusal.
+.TP 8
+RRs of one RRset with different TTLs
+the RRset gets the TTL of its \fBfirst\fR RR in the file (a warning)
+.TP 8
+TTL of the DNSKEY RRset
+the TTL of the DNSKEY records of the input; a zone without one: \fB\-T\fR, else
+the first TTL a key brings (smart signing) or the SOA TTL
+.TP 8
+TTL of NSEC, NSEC3 and NSEC3PARAM
+the smaller of the SOA TTL and the SOA MINIMUM (RFC 9077); NSEC3PARAM 0; the
+RRSIGs: the TTL of the RRset, but not more than the validity
+.TP 8
+SOA serial \fB\-N increment\fR
+plus one; 4294967295 plus one is 1; \fBunixtime\fR, \fBdate\fR (YYYYMMDD00 of
+the \fBlocal\fR date, as BIND takes it): the new value when later in serial
+arithmetic, else plus one
+.TP 8
+NSEC3 iterations
+at most 50
+.TP 8
+A key-signing key only
+\fBNo non\-KSK DNSKEY found; supply a ZSK or use '\-z'.\fR (exit status 1); the
+check then says \fBNo self\-signed KSK DNSKEY found\fR for a zone with a
+zone-signing key only
+.TP 8
+Signatures of a key that is not in the zone
+kept while valid (also when forged: they are not checked), \fB\-R\fR drops them
+.TP 8
+An NSEC or NSEC3 chain of the input
+kept; another kind or other parameters are refused without \fB\-u\fR
+.TP 8
+Exit status
+0, or 1 for every failure and every usage error
+.TP 8
+\fB$INCLUDE\fR
+any path, absolute or with \fB..\fR, relative to the working directory
+.TP 8
+ZONEMD of the input
+kept and signed as it is (BIND); \fB\-\-zonemd\fR drops it and makes a new one
+(BIND makes none)
+.TP 8
+What \fBverify\fR accepts
+what \fBdnssec\-verify\fR accepts; \fB\-\-strict\fR adds the checks of the RFCs
+that BIND does not make
+.TP 8
+The chain of the input
+the NSEC3PARAM is the first of the RRset (canonical order of the RDATA) with
+SHA-1 and flags 0; the opt-out state, and the whole flags octet, is that of the
+first NSEC3 at the hash of the apex, whatever its other fields; none there: no
+opt-out and no check against \fB\-A\fR
+(\fBtests/run_signzone_chain_bind_test.sh\fR)
+.TP 8
+The RRSIGs of an RRset
+in the order of their RDATA, so not in the order of the keys (BIND keeps an
+RRset sorted)
+.TP 8
+Revoked keys
+the key file given decides the key tag of the RRSIG, also when the zone has the
+other form of the key (nine states of key files and zones:
+\fBtests/run_signzone_keys_bind_test.sh\fR); a zone whose revoked KSK is not
+signed by itself does not verify, as in BIND
+.TP 8
+Algorithms
+BIND has no algorithm 18; 5, 7, 12, 17, 19 and 23 are refused here
+.TP 8
+Names in the text
+\fBdns_name_totext()\fR: \fB\e"\fR, \fB\e(\fR, \fB\e)\fR, \fB\e.\fR, \fB\e;\fR,
+\fB\e\e\fR, \fB\e@\fR, \fB\e$\fR for those characters, every other octet outside
+0x21 to 0x7E as \fB\eDDD\fR, the rest as it is (all 256 octets measured,
+\fBtests/signzone_escapes.pl\fR); a name written in several cases
+(\fBA.example.com.\fR, \fBa.example.com.\fR) has the case of the \fBfirst\fR
+record of it in the input, also in the NSEC next names
+.TP 8
+NSEC3 and an apex of more than 222 octets
+the owner of an NSEC3 RR (1 + 32 + the apex octets) cannot be a name: \fBfatal:
+addnsec3: dns_nsec3_hashname(): ran out of space\fR, exit status 1, no zone
+written (NSEC is not affected)
+.TP 8
+DNSKEYs of the zone that BIND cannot read
+every DNSKEY of an algorithm BIND implements (5, 7, 8, 10, 13 to 16; whatever
+its flags and protocol) is read first, in every mode, with or without keys
+named: an RSA key cut short (\fBpublic key is invalid\fR), with an exponent of
+more than 5 octets, a modulus field of more than 512 octets or outside 512 to
+4096 bits (RFC 3110 section 2), an exponent that is even or outside 3 to 2^32 +
+1 (\fBout of range\fR), an ECDSA or EdDSA key that is not 64 / 96 / 32 / 57
+octets (RFC 6605 section 4, RFC 8080 section 3: \fBpublic key is invalid\fR) or
+an ECDSA point not on the curve (\fBcrypto failure\fR) stops it: \fBfatal:
+failed to load the zone keys: ...\fR, exit status 1, no zone written; the first
+such key in the canonical order of the RRset is the one named. Keys of other
+algorithms (18 included) are skipped. \fBverify\fR skips a key BIND cannot read
+(\fB\-\-strict\fR says why). 32 keys in ten ways and the signed zone with each
+(\fBtests/run_signzone_dnskey_bind_test.sh\fR)
+.TP 8
+A zone key without a private key
+with no key named or with \fB\-S\fR: \fBwarning: dns_dnssec_keylistfromrdataset:
+error reading K<zone>+aaa+ttttt.private: file not found\fR, in the order of the
+RRset; the key is in the key list: a zone whose keys all lack a private key is
+signed with nothing and fails the check after the signing (\fB\-P\fR: it is
+written unsigned, with its \fBdsset\-\fR file); \fBNo signing keys specified or
+found.\fR only when the RRset has no such key
+.TP 8
+\fBdsset\-\fR of a key of the zone
+the key as BIND writes it again: an RSA key without the leading zero octets of
+its exponent and modulus (another key tag and digest than the RDATA of the zone)
+.TP 8
+NSEC3 and a DNSKEY of RSAMD5, DSA or RSASHA1
+\fBfatal: NSEC3 generation requested with NSEC\-only DNSKEY\fR (RFC 5155 section
+2), before the check of the iterations
+.TP 8
+A revoked KSK that does not sign the DNSKEY RRset
+\fBrevoked KSK is not self signed:\fR and \fB<zone> DNSKEY <flags> <protocol>
+<algorithm> <base64>\fR: the zone without its final dot, a space after every 56
+characters of base64; a text of more than 1024 characters is
+\fBdns_rdata_totext: ran out of space\fR
+.TP 8
+The comments of the DNSKEY records (\fB\-O text\fR)
+BIND's names of the algorithms (\fBNSEC3RSASHA1\fR, \fBECCGOST\fR, the number
+for one it has no name for, 18 included), for algorithm 253 the name at the
+start of the key (without its final dot) and for 254 the OID at the start of the
+key (OpenSSL's name of it, else its numbers; RFC 4034 appendix A.1.1), and its
+key id (the sum of RFC 4034 appendix B, also for algorithm 1)
+.TP 8
+Keys named that cannot be read
+\fBfatal: cannot load dnskey K...: file not found\fR (and BIND's other
+\fBloadexplicitkeys()\fR errors) after the zone is read: a zone that does not
+load is said first (\fBfatal: failed loading zone from 'FILE':
+FILE:LINE: ...\fR), and with \fB\-S\fR or without a key argument (\fB\-k\fR keys
+only) the keys of the zone are read before it (their warnings, \fBfailed to load
+the zone keys: ...\fR). The files are read before the sandbox; only the message
+waits
+.TP 8
+\fB\-k\fR keys only (no key argument)
+the keys of the DNSKEY RRset that have a private key in the key directory sign
+as well (BIND reads them first: no key argument); a key named that is one of
+them takes its place
+.SH INTENDED DIFFERENCES FROM BIND
+.IP \(bu 2
+SHA-1 is not used where BIND allows it: \fBdsfromkey \-1\fR, \fB\-a SHA\-1\fR,
+\fBsign \-G cds:sha\-1\fR are refused (RFC 8624 section 3.3, RFC 9904); a SHA-1
+CDS of the input is taken out. \fBkeygen\fR refuses the RSA/SHA-1 algorithms 5
+and 7 and RSA keys below 2048 bits; \fBkey import\fR takes 1024-bit keys with a
+warning.
+.IP \(bu 2
+What has no meaning here is refused with a message: raw zone files, journals
+(\fB\-O raw\fR, \fB\-I raw\fR, \fB\-J\fR), HSMs and FIPS (\fB\-E\fR, \fB\-F\fR),
+\fBdnssec\-policy\fR (\fBkeygen \-k\fR, \fB\-l\fR), KEY records for SIG(0)
+(\fBkeygen \-T KEY\fR, \fB\-n\fR other than \fBzone\fR, \fB\-t\fR,
+\fB\-s\fR). The \fB.state\fR files of \fBdnssec\-policy\fR are not read.
+.IP \(bu 2
+The header says \fB; karidns\-signzone version X\fR where BIND says \fB;
+dnssec\-signzone version 9.20.30\fR.
+.IP \(bu 2
+\fB\-S\fR reads the key files in the order of their names, BIND in the order of
+the directory. Nothing of the output depends on it (the DNSKEY RRset, the RRSIGs
+of an RRset and the \fBdsset\-\fR file are in the order of their RDATA, in BIND
+and here; measured with eight keys of two algorithms in two directory orders).
+.IP \(bu 2
+\fB\-D\fR writes the records in the order of the zone (BIND: see \fB\-D\fR; it
+is not an order that can be copied).
+.IP \(bu 2
+\fB\-\-zonemd\fR (BIND has no ZONEMD) removes the ZONEMD of the input and makes
+a new one; \fB\-\-strict\fR is the verifier with the checks that BIND does not
+make.
+.IP \(bu 2
+\fB\-v LEVEL\fR prints no diagnostics; \fB\-U\fR does nothing.
+.IP \(bu 2
+Before some of its messages BIND prints the OpenSSL error with the place in its
+own source (\fBwarning: EVP_PKEY_fromdata (opensslecdsa_link.c:238) failed
+(crypto failure)\fR before \fBfailed to load the zone keys: crypto failure\fR,
+and the same line in \fBdnssec\-verify\fR for each such key);
+\fBkaridns\-signzone\fR prints the message only.
+.IP \(bu 2
+A zone with an \fB$INCLUDE\fR line is parsed twice (once before the sandbox).
+.IP \(bu 2
+When the rename of the output fails (\fB\-f\fR names a directory), the temporary
+file is removed; BIND leaves it (\fBtmp\-XXXXXXXXXX\fR beside the
+output). Before \fBfailed to open temporary output file: unexpected error\fR
+BIND prints a line of its own (\fBerrno2result.c:123:isc___errno2result():
+file.c\fR); ours does not.
+.IP \(bu 2
+A character or block device as \fB\-f\fR (\fB/dev/null\fR, a device made with
+\fBmknod\fR) is never replaced, on every system: \fBfailed to open temporary
+output file: unexpected error\fR, as BIND 9.20 on FreeBSD, where devfs takes no
+temporary file. BIND on a system whose \fB/dev\fR takes files (Linux) renames
+its zone over the device.
+.IP \(bu 2
+The reason of a zone that does not load is the one of the KariDNS zone parser
+(\fBkaricheck zone\fR), after \fBfailed loading zone from 'FILE': FILE:LINE:\fR;
+BIND writes \fBdns_rdata_fromtext: FILE:LINE: near 'TOKEN': REASON\fR and its
+own reason. Which zones load is BIND's (the key and signature records of the
+private algorithms included).
+.SH EXIT STATUS
+.TP 8
+0
+Done. For \fBsign\fR the written zone verified (unless \fB\-P\fR); for
+\fBverify\fR the zone is correct.
+.TP 8
+1
+Failed: a key, file or zone cannot be read, the zone cannot be signed,
+\fBverify\fR found problems, the zone \fBsign\fR wrote does not verify, or the
+call was wrong (every usage error).
+.SH EXAMPLES
+A key-signing key and a zone-signing key, a zone signed with NSEC, checked:
+.PP
+.RS 2
+.nf
+karidns\-signzone keygen \-a ECDSAP256SHA256 \-f KSK \-K /var/keys example.com
+karidns\-signzone keygen \-a ECDSAP256SHA256 \-K /var/keys example.com
+karidns\-signzone sign \-S \-K /var/keys \-N increment \-o example.com example.com.zone
+karidns\-signzone verify \-o example.com example.com.zone.signed
+.fi
+.RE
+.PP
+NSEC3 as RFC 9276 asks (no salt, 0 iterations) with a ZONEMD:
+.PP
+.RS 2
+.nf
+karidns\-signzone sign \-S \-K /var/keys \-3 \- \-\-zonemd sha384 \-o example.com example.com.zone
+.fi
+.RE
+.PP
+The DS record for the parent, from the \fBdsset\-\fR file the signing wrote or
+from the key:
+.PP
+.RS 2
+.nf
+karidns\-signzone dsfromkey /var/keys/Kexample.com.+013+17512
+.fi
+.RE
+.PP
+A zone signed ahead of a rollover: the next key is made with its times and is
+published and activated when they come:
+.PP
+.RS 2
+.nf
+karidns\-signzone keygen \-a ECDSAP256SHA256 \-K /var/keys \-P +30d \-A +37d example.com
+karidns\-signzone sign \-S \-K /var/keys \-o example.com example.com.zone
+.fi
+.RE
+.PP
+Keys over a descriptor (from a script; no key file is written):
+.PP
+.RS 2
+.nf
+karidns\-signzone sign \-\-keys\-fd 3 \-x \-o example.com example.com.zone 3< keys.bundle
+.fi
+.RE
+.SH FILES
+.TP 8
+\fBK<zone>+aaa+ttttt.key\fR, \fBK<zone>+aaa+ttttt.private\fR
+The BIND key files (algorithm 3 digits, key tag 5 digits).
+.TP 8
+\fBdsset\-<zone>.\fR, \fBkeyset\-<zone>.\fR
+The DS records and the DNSKEY RRset of the keys of the zone, written by
+\fBsign\fR to the DS directory.
+.SH SEE ALSO
+\fBkaridns\-signer(8)\fR, \fBkaridns\-zone(8)\fR, \fBkaricheck(8)\fR, RFC 4034,
+RFC 4035, RFC 5155, RFC 5702, RFC 6605, RFC 6840, RFC 7344, RFC 8080, RFC 8624,
+RFC 8976, RFC 9077, RFC 9276, RFC 9904, draft-westerbaan-dnssec-mldsa-04.
+.SH AUTHORS
+The KariDNS authors.

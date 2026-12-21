@@ -1,0 +1,23 @@
+$ORIGIN example.com.
+$TTL 3600
+@            IN SOA   ns1 hostmaster 2024010101 7200 3600 1209600 300
+@            IN NS    ns1
+ns1          IN A     192.0.2.1
+*            IN A     192.0.2.9
+*.w          IN A     192.0.2.99
+*.*.x        IN A     192.0.2.98
+*.a.b.c      IN TXT   "deep"
+*foo         IN A     192.0.2.97
+f*o          IN A     192.0.2.96
+sec          IN NS    ns.other.net.
+sec          IN DS    12345 8 2 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+*.sec        IN A     192.0.2.60
+insec        IN NS    ns.other.net.
+*.insec      IN A     192.0.2.61
+dn           IN DNAME target.example.net.
+*.dn         IN A     192.0.2.62
+Wild         IN A     192.0.2.63
+*.wild       IN A     192.0.2.64
+*.WILD       IN TXT   "again"
+e.*.y        IN A     192.0.2.65
+z            IN CNAME *.w

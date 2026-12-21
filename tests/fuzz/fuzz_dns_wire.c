@@ -30,7 +30,8 @@ static void check_dnssec_text_fields(const dns_record_t *rec, zone_arena_t *aren
     text.class_val = 1;
     uint8_t wire[65535];
     uint16_t off = 0;
-    if (serialize_dns_record(wire, sizeof(wire), &off, &text, NULL, "fuzz.test.", 0xFFFFFFFF) != 0) return;
+    const char *owner = (rec->name && rec->name[0]) ? rec->name : "fuzz.test.";
+    if (serialize_dns_record(wire, sizeof(wire), &off, &text, NULL, owner, 0xFFFFFFFF) != 0) return;
     dns_record_t again;
     memset(&again, 0, sizeof(again));
     size_t pos = 0;

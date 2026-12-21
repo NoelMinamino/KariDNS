@@ -23,6 +23,7 @@
 #include "dns_query_engine.h"
 #include "dns_server_internal.h"
 #include "dns_dynamic_update.h"
+#include "dns_diag.h"
 #include "dns_log.h"   /* logev_set_mask(), LOGC_DNSSEC (the Opt-Out test) */
 #undef syslog         /* this file defines its own syslog() stub */
 
@@ -914,8 +915,21 @@ static void test_nsec3_index_broken_chain(void) {
     size_t off = (size_t)snprintf(text, cap, N3_HDR "@ IN NSEC3PARAM 1 0 0 -\n");
     /* no salt written as "-" in the RRs and matched by an NSEC3PARAM salt "-" */
     off = n3_append_chain(text, off, cap, "-", n, h, 10);
-    /* a record the index ignores: the owner label is not base32hex (RFC 4648 §7) */
-    snprintf(text + off, cap - off, "not-a-hash IN NSEC3 1 0 0 - %s A\n", h[0]);
+    /* an NSEC3 whose owner label is not base32hex (RFC 4648 §7, RFC 5155 3) refuses the zone, as BIND 9.20 refuses it ("bad owner name",
+     * checkowner_nsec3()): the index never sees one */
+    {
+        char *bad = malloc(cap + 128);
+        assert(bad);
+        memcpy(bad, text, off);
+        snprintf(bad + off, cap + 128 - off, "not-a-hash IN NSEC3 1 0 0 - %s A\n", h[0]);
+        zone_arena_t ba;
+        zone_arena_init(&ba);
+        parse_error_t berr = {0};
+        parse_context_t bctx = { .base_dir = ".", .default_origin = "n3.test.", .is_standalone_mode = true, .err_out = &berr };
+        assert(parse_zone_fast(bad, strlen(bad), &ba, &bctx) < 0 && berr.diag_code == (int)DC_ZONE_NSEC3_OWNER);
+        zone_arena_destroy(&ba);
+        free(bad);
+    }
     n3_zone_t z;
     n3_zone_load(&z, text);
     dns_record_t *param = n3_param(&z);
@@ -1145,9 +1159,10 @@ static void test_dnssec_wire_decode_usable(void) {
     printf("  -> NSEC3 chain index and NSEC covering lookups equal the file-loaded zone.\n");
 }
 
-/* One RR "x.dw.test. IN <type> 300" with the given RDATA, in an exactly sized buffer. */
+/* One RR "h0.dw.test. IN <type> 300" with the given RDATA, in an exactly sized buffer (h0: a base32hex label, as the owner of an NSEC3 is,
+ * RFC 5155 3). */
 static uint8_t *dw_make_rr(uint16_t type, const uint8_t *rd, size_t rdlen, size_t *len) {
-    static const uint8_t owner[] = { 1, 'x', 2, 'd', 'w', 4, 't', 'e', 's', 't', 0 };
+    static const uint8_t owner[] = { 2, 'h', '0', 2, 'd', 'w', 4, 't', 'e', 's', 't', 0 };
     *len = sizeof(owner) + 10 + rdlen;
     uint8_t *p = malloc(*len);
     assert(p);
@@ -1187,7 +1202,8 @@ static void test_dnssec_wire_decode_malformed(void) {
     assert(strcmp(r.rdata[4], "20290718054952") == 0 && strcmp(r.rdata[5], "20210114082536") == 0 && strcmp(r.rdata[8], "qrvM") == 0);
     assert(dw_decode(46, sig, 17, &a, &r) == -1);         /* fixed part truncated */
     assert(dw_decode(46, sig, 22, &a, &r) == -1);         /* signer runs past RDLENGTH */
-    assert(dw_decode(46, sig, 27, &a, &r) == 9);          /* empty signature: well formed */
+    assert(dw_decode(46, sig, 27, &a, &r) == -1);         /* no signature: BIND 9.20 FORMERR (rrsig_46.c fromwire: the signature is at least 1 octet) */
+    assert(dw_decode(46, sig, 28, &a, &r) == 9);          /* one octet of signature */
     uint8_t csig[20];
     memcpy(csig, sig, 18);
     csig[18] = 0xC0; csig[19] = 0x0C;                      /* compressed signer (RFC 4034 §3.1.7) */
@@ -1212,7 +1228,7 @@ static void test_dnssec_wire_decode_malformed(void) {
         memcpy(nsec + nb, bads[i].p, bads[i].n);
         assert(dw_decode(47, nsec, nb + bads[i].n, &a, &r) == -1);   /* RFC 4034 4.1.2: the type bit map rules */
     }
-    nsec[0] = 0xC0; nsec[1] = 0;                           /* compressed next name (RFC 4034 §4.1.1) */
+    nsec[0] = 0xC0; nsec[1] = 0;                           /* a compressed next name (RFC 4034 §4.1.1: the sender MUST NOT; read as BIND 9.20 reads a message) and an empty type bit map: FORMERR (BIND typemap_test()) */
     assert(dw_decode(47, nsec, 2, &a, &r) == -1);
     nsec[0] = 1; nsec[1] = 'b';
     assert(dw_decode(47, nsec, 5, &a, &r) == -1);          /* next name truncated */
@@ -1563,20 +1579,35 @@ static void test_nsec3_params_selection(void) {
     p9_expect_s255_nxdomain("incomplete first chain");
     zone_arena_destroy(&g_gr.arena);
 
+    /* RFC 9276 §3.2: an NSEC3PARAM above 150 iterations listed first is not used (the zone loads, as in BIND 9.20; no query hashes 151 times) */
+    p9_s255_zone(zone, sizeof(zone), "@ NSEC3PARAM 1 0 151 AA11\n@ NSEC3PARAM 1 0 0 %s\n");
+    gr_setup("s255.test.", zone);
+    assert(a->param && a->salt_len == 255 && a->iterations == 0 && a->chain && a->chain->count == 3);
+    p9_expect_s255_nxdomain("151 iterations first");
+    zone_arena_destroy(&g_gr.arena);
+
     /* the incomplete chain is still used when it is the only one (with the parameters of its NSEC3PARAM) */
     p9_s255_zone(zone, sizeof(zone), "@ NSEC3PARAM 1 0 0 AA11\n");
     gr_setup("s255.test.", zone);
     assert(a->param && a->salt_len == 2 && a->salt[0] == 0xAA && a->salt[1] == 0x11 && a->chain->count == 1);
     zone_arena_destroy(&g_gr.arena);
 
-    /* no usable NSEC3PARAM (only Flags 1; a 256-octet salt; an odd-length salt; hash algorithm 2): no NSEC3 proof */
+    /* RFC 5155 §7.4: an NSEC3PARAM of hash algorithm 2 listed first is ignored (with one of algorithm 1 beside it the zone loads, as in BIND 9.20; alone it is
+     * refused, validate_zone_pdns_types(): test_zone_parser_paths, test_zone_image) */
+    p9_s255_zone(zone, sizeof(zone), "@ NSEC3PARAM 2 0 0 AA11\n@ NSEC3PARAM 1 0 0 %s\n");
+    gr_setup("s255.test.", zone);
+    assert(a->param && a->algorithm == 1 && a->salt_len == 255 && a->chain && a->chain->count == 3);
+    p9_expect_s255_nxdomain("algorithm 2 first");
+    zone_arena_destroy(&g_gr.arena);
+
+    /* no usable NSEC3PARAM (only Flags 1; a 256-octet salt; an odd-length salt; 151 and 65535 iterations, RFC 9276 §3.2): no NSEC3 proof */
     /* (a 256-octet and an odd-length salt are no text the parser takes, zone.rdata.unencodable: the records are changed after the parse) */
     char salt256[513];
     for (int i = 0; i < 256; i++) memcpy(salt256 + 2 * i, "CD", 2);
     salt256[512] = '\0';
     const char *const unusable[] = { "@ NSEC3PARAM 1 1 0 %s\n", "@ NSEC3PARAM 1 0 0 AA11\n", "@ NSEC3PARAM 1 0 0 AA11\n",
-                                     "@ NSEC3PARAM 2 0 0 %s\n" };
-    const char *const unusable_salt[] = { NULL, salt256, "ABC", NULL };
+                                     "@ NSEC3PARAM 1 0 151 %s\n", "@ NSEC3PARAM 1 0 65535 AA11\n" };
+    const char *const unusable_salt[] = { NULL, salt256, "ABC", NULL, NULL };
     for (size_t i = 0; i < sizeof(unusable) / sizeof(unusable[0]); i++) {
         p9_s255_zone(zone, sizeof(zone), unusable[i]);
         g_gr_salt_override = unusable_salt[i];

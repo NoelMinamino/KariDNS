@@ -60,7 +60,34 @@ g2 GID \# 4 000003e9
 un UNSPEC \# 2 0102
 nu NULL \# 2 dead
 nk KEY NOKEY|HOST DNSSEC DSA
-sv SVCB 1 . alpn=h2 ohttp tls-supported-groups=29,23
+sv SVCB 1 . alpn=h2 key8 key9="\000\029\000\023"
+EOF
+# the comments of the key types (BIND 9.20 generic_totext_key()): BIND's algorithm names, the name / OID of the private algorithms
+# (RFC 4034 appendix A.1.1), the key id of dst_region_computeid() (appendix B for algorithm 1 too), "revoked KSK"
+cat > "$TMP_DIR/dk.zone" <<'EOF'
+$TTL 300
+@ SOA ns1 h 1 2 3 4 5
+@ NS ns1
+ns1 A 192.0.2.1
+@ DNSKEY 256 3 1 AwEAAQswVXqfxOkOM1h9osfsETZbgKXK7xQ5XoOozfIXPGGGq9D1Gj9kia7T+B1CZ4yx1vsgRWqPtNn+I0htkrfcASY=
+@ DNSKEY 257 3 1 AQMLMFV6n8TpDjNYfaLH7BE2W4Clyu8UOV6DqM3yFzxhhqvQ9Ro/ZImu0/gdQmeMsdb7IEVqj7TZ/iNIbZK33AEm
+@ DNSKEY 256 3 6 AQIDBAUGBwhg
+@ DNSKEY 256 3 7 AQIDBAUGBwhw
+@ DNSKEY 256 3 12 AQIDBAUGBwgS
+@ DNSKEY 256 3 18 AQIDBAUGBwgY
+@ DNSKEY 256 3 200 AQIDBAUGBwggAA==
+@ DNSKEY 256 3 252 AQIDBAUGBwglIA==
+@ DNSKEY 256 3 253 B2V4YW1wbGUAAQI=
+@ DNSKEY 256 3 253 AAEC
+@ DNSKEY 256 3 253 A2EuYgIB/wABAg==
+@ DNSKEY 256 3 254 CwYJKoZIhvcNAQELAQI=
+@ DNSKEY 256 3 254 CwYJKwYBBAGGjR8BAQI=
+@ DNSKEY 256 3 254 BSYDKoZIAQI=
+@ DNSKEY 385 3 13 AQIDBAUGBwgN
+k1 KEY 256 3 1 AwEAAQswVXqfxOkOM1h9osfsETZbgKXK7xQ5XoOozfIXPGGGq9D1Gj9kia7T+B1CZ4yx1vsgRWqPtNn+I0htkrfcASY=
+k2 KEY 256 3 253 B2V4YW1wbGUAAQI=
+k3 KEY 256 3 254 CwYJKoZIhvcNAQELAQI=
+@ CDNSKEY 256 3 253 B2V4YW1wbGUAAQI=
 EOF
 cp "$SCRIPT_DIR/zones/example.com.zone" "$SCRIPT_DIR/zones/example.com.dnskey" "$SCRIPT_DIR/zones/example.com.hosts" "$TMP_DIR/"
 SECRET="cGhhc2UxNS14MzYtdGVzdC1rZXktMDEyMzQ1Njc4OQ=="
@@ -74,6 +101,7 @@ key "k1" { algorithm hmac-sha256; secret "$SECRET"; };
 zone "esc.test" { type master; file "$TMP_DIR/esc.zone"; };
 zone "ax.test" { type master; file "$TMP_DIR/ax.zone"; allow-transfer { key "k1"; }; };
 zone "rr9.test" { type master; file "$TMP_DIR/rr9.zone"; };
+zone "dk.test" { type master; file "$TMP_DIR/dk.zone"; };
 zone "example.com" { type master; file "$TMP_DIR/example.com.zone"; };
 EOF
 "$KARIDNS" -f "$TMP_DIR/k.conf" > "$TMP_DIR/karidns.log" 2>&1 &
@@ -102,6 +130,10 @@ lines() { # exact number of output lines
     echo "FAIL [$CUR]: expected $1 line(s)"; sed 's/^/    | /' "$OUT"; FAILED=$((FAILED + 1)); return 1
 }
 ok() { PASSED=$((PASSED + 1)); echo "PASS [$CUR]"; }
+has_joined() { # the output on one line (a +multiline record)
+    if tr '\n' ' ' < "$OUT" | sed -E 's/[[:space:]]+/ /g' | grep -qF -- "$1"; then return 0; fi
+    echo "FAIL [$CUR]: expected '$1'"; sed 's/^/    | /' "$OUT" | head -60; FAILED=$((FAILED + 1)); return 1
+}
 
 echo "=== EDNS options (T-01, T-03, D-15, RFC 7314, RFC 7828, RFC 7830) ==="
 run esc.test SOA +expire +norec;           has "; EXPIRE: 90061 (1 day 1 hour 1 minute 1 second)" && ok
@@ -168,7 +200,7 @@ run nk.rr9.test KEY +noall +answer;        has "nk.rr9.test. 300 IN KEY 49664 3 
 run nk.rr9.test KEY +multiline +noall +answer; has "nk.rr9.test. 300 IN KEY 49664 3 3" && hasnt "(" && hasnt "key id" && ok
 run nk.rr9.test KEY +short;                lines 1 && has "49664 3 3" && ok
 run nk.rr9.test KEY +nocrypto +noall +answer; has "IN KEY 49664 3 3" && hasnt "key id" && ok
-# ohttp (RFC 9540) and tls-supported-groups (key 9): dig 9.20 has no names for them
+# ohttp (RFC 9540) and tls-supported-groups (key 9): dig 9.20 has no names for them (a zone file writes them key8 / key9, as BIND needs)
 run sv.rr9.test SVCB +noall +answer;       has 'sv.rr9.test. 300 IN SVCB 1 . alpn="h2" key8 key9="\000\029\000\023"' && ok
 
 echo "=== search list (D-14) ==="
@@ -185,6 +217,17 @@ run generic-rr.example.com TYPE65280 +multiline +noall +answer; has '\# 4 ( C000
 run sig-node.example.com SIG +multiline +noall +answer; has "SIG A 13 4 86400 20300101000000 (" && ok
 run sink-node.example.com SINK +multiline +noall +answer; has "SINK 1 2 3 (" && ok
 run example.com SOA +multiline +norrcomments +noall +answer; has "86400)" && hasnt "; serial" && ok
+# the key comments as dig 9.20.30 writes them (BIND generic_totext_key(), dst_region_computeid(): RFC 4034 appendix B, also for algorithm 1)
+run dk.test DNSKEY +multiline +noall +answer
+has ") ; ZSK; alg = RSAMD5 ; key id = 55154" && has ") ; KSK; alg = RSAMD5 ; key id = 54644" && has "alg = NSEC3DSA ; key id = 29722" &&
+    has "alg = NSEC3RSASHA1 ;" && has "alg = ECCGOST ;" && has "alg = 18 ; key id = 11302" && has "alg = 200 ;" && has "alg = INDIRECT ;" &&
+    has "alg = example ; key id = 24730" && has "alg = . ; key id = 1790" && has 'alg = a\.b.\001\255 ; key id = 14532' &&
+    has "alg = sha256WithRSAEncryption ; key id = 13692" && has "alg = 1.3.6.1.4.1.99999.1 ; key id = 51649" && has "; revoked KSK; alg = ECDSAP256SHA256 ;" && ok
+run dk.test DNSKEY +rrcomments +noall +answer;  has "AwEAAQswVXqfxOkOM1h9osfsETZbgKXK7xQ5XoOozfIXPGGGq9D1Gj9k ia7T+B1CZ4yx1vsgRWqPtNn+I0htkrfcASY= ; ZSK; alg = RSAMD5 ; key id = 55154" && ok
+run dk.test DNSKEY +nocrypto +noall +answer;   has "DNSKEY 256 3 1 [key id = 55154]" && hasnt "alg =" && ok
+run dk.test DNSKEY +nocrypto +multiline +noall +answer; has_joined "DNSKEY 256 3 1 ( [key id = 55154] ) ; ZSK; alg = RSAMD5 ; key id = 55154" && ok
+run k2.dk.test KEY +multiline +noall +answer;  has "); alg = example ; key id = 24730" && ok
+run k1.dk.test KEY +nocrypto +noall +answer;   has "KEY 256 3 1 [key id = 55154]" && ok
 
 echo "=== batch file and several queries (X-46) ==="
 # dig applies the options given on the command line to every -f line (it clones its default lookup), prints the
@@ -295,6 +338,22 @@ nk.rr9.test KEY +yaml
 nk.rr9.test KEY +nocrypto
 sv.rr9.test SVCB
 sv.rr9.test SVCB +multiline
+dk.test DNSKEY
+dk.test DNSKEY +multiline
+dk.test DNSKEY +rrcomments
+dk.test DNSKEY +short
+dk.test DNSKEY +short +rrcomments
+dk.test DNSKEY +yaml
+dk.test DNSKEY +nocrypto
+dk.test DNSKEY +nocrypto +rrcomments
+dk.test DNSKEY +multiline +nocrypto
+dk.test DNSKEY +multiline +nocrypto +norrcomments
+dk.test DNSKEY +multiline +norrcomments
+k1.dk.test KEY +multiline
+k2.dk.test KEY +multiline
+k3.dk.test KEY +rrcomments
+k1.dk.test KEY +nocrypto
+dk.test CDNSKEY +multiline
 EOF
     # several queries on the command line: +nohexdump must precede the first query to be global for dag
     c="esc.test SOA ns1.esc.test A ax.test SOA +tcp"

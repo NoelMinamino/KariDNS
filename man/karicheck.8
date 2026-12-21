@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-12-20" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-21" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -519,10 +519,14 @@ for name servers outside the zone) give a warning and are left out of all
 further checks, because the server does not load them (RFC 1034 \[u00A7]4.2);
 the exit status is not affected
 .IP \(bu 2
-In-bailiwick NS targets (apex and delegations) must have an A/AAAA record in the
-zone (error); in-bailiwick MX and SRV targets without A/AAAA give a warning
-only, because no RFC requires an address for them. Records occluded by a
-delegation give warnings
+An in-zone target of the apex NS RRset must have an A/AAAA record in the zone
+(error \fBzone.ns.no\-address\fR, also with \fBcheck\-integrity no\fR, as
+named-checkzone 9.20: "has no address records", the zone is not loaded); an
+in-bailiwick NS target of a delegation without A/AAAA glue gives a warning
+(\fBzone.glue.missing\fR; named-checkzone 9.20 warns "has no REQUIRED GLUE
+address records" and loads the zone); in-bailiwick MX and SRV targets without
+A/AAAA give a warning only, because no RFC requires an address for them. Records
+occluded by a delegation give warnings
 .IP \(bu 2
 Inconsistent TTLs within one RRset (warning); RRs with a location, time stamp or
 tag are not harmonized with RRs that every client sees, and an unrestricted and
@@ -552,16 +556,17 @@ says that LUA records are kept for transfers and never answered
 .IP \(bu 2
 The \fBcheck\-*\fR options of the zone's configuration set the severity of some
 of the findings above and add checks that report nothing without them
-(karidns(8) "BIND option values"): \fBcheck\-integrity\fR (the NS glue and the
-MX / SRV addresses; \fBno\fR skips them), \fBcheck\-mx\-cname\fR (an MX target
-that is a CNAME: error without the option), \fBcheck\-srv\-cname\fR (warning
-without the option), \fBcheck\-wildcard\fR (a \fB*\fR label that is not the
-first), \fBcheck\-dup\-records\fR (the same RR twice), \fBcheck\-mx\fR (an MX
-target that is an IP address) and \fBcheck\-names\fR (host names of A, AAAA and
-MX owners and of NS, MX, SRV and SOA MNAME targets). The size limits
-\fBmax\-records\fR, \fBmax\-records\-per\-type\fR, \fBmax\-types\-per\-name\fR
-and \fBmax\-zone\-ttl\fR (primary zones) are errors here because the server does
-not load such a zone. \fBkaricheck db\fR passes the options-level severities to
+(karidns(8) "BIND option values"): \fBcheck\-integrity\fR (the glue of
+delegations and the MX / SRV addresses; \fBno\fR skips them),
+\fBcheck\-mx\-cname\fR (an MX target that is a CNAME: error without the option),
+\fBcheck\-srv\-cname\fR (warning without the option), \fBcheck\-wildcard\fR (a
+\fB*\fR label that is not the first), \fBcheck\-dup\-records\fR (the same RR
+twice), \fBcheck\-mx\fR (an MX target that is an IP address) and
+\fBcheck\-names\fR (host names of A, AAAA and MX owners and of NS, MX, SRV and
+SOA MNAME targets). The size limits \fBmax\-records\fR,
+\fBmax\-records\-per\-type\fR, \fBmax\-types\-per\-name\fR and
+\fBmax\-zone\-ttl\fR (primary zones) are errors here because the server does not
+load such a zone. \fBkaricheck db\fR passes the options-level severities to
 \fBkaridns\-dbloader \-\-check \-\-zone\-checks\fR.
 .IP \(bu 2
 Every record must be serializable to wire format
@@ -596,32 +601,43 @@ warnings
 A/AAAA addresses; SRV, NAPTR, CAA (RFC 8659 tags and flags), SSHFP, HIP, WKS,
 GPOS, X25, ISDN, EUI48/EUI64, CSYNC, DSYNC and SVCB/HTTPS target fields
 .IP \(bu 2
-The structure of the RDATA (errors of the record's line, as the parser reports
-them: the server does not load such a zone; karidns(8) "The structure of the
-RDATA"): DS / CDS digest sizes of the SHA-1, SHA-256 and SHA-384 types
-(\fBzone.ds.digest\-length\fR), SSHFP fingerprint sizes
-(\fBzone.sshfp.fingerprint\-length\fR), the CAA tag
+The structure of the RDATA, as BIND 9.20 decodes it (errors of the record's
+line, as the parser reports them: the server does not load such a zone;
+karidns(8) "The structure of the RDATA"): DS / CDS digest sizes of the SHA-1,
+SHA-256 and SHA-384 types (\fBzone.ds.digest\-length\fR), SSHFP fingerprint
+sizes (\fBzone.sshfp.fingerprint\-length\fR), the CAA tag
 (\fBzone.caa.tag\-syntax\fR), ZONEMD digest sizes
-(\fBzone.zonemd.digest\-length\fR), TLSA / SMIMEA data of matching type 1 and 2
-(\fBzone.tlsa.data\-length\fR), the SVCB / HTTPS SvcParams
-(\fBzone.svcb.params\fR; also a \fBdohpath\fR that is not a relative URI
-template with the variable \fBdns\fR, RFC 9461 5), BIND's check-svcb rules (an
-SVCB in AliasMode with SvcParams, \fBzone.svcb.alias\-params\fR; a \fB_dns\fR
-SVCB without \fBalpn\fR, or without \fBdohpath\fR when its alpn names HTTP,
-\fBzone.svcb.dns\-params\fR; turned off by \fBcheck\-svcb no;\fR in
-\fBoptions\fR, \fBview\fR or \fBzone\fR, not applied to HTTPS or \fBkaricheck
-db\fR, as PowerDNS serves them), a text APL item that is not
-\fB[!]family:address/prefix\fR with family 1 or 2 and a prefix in range (RFC
-3123 \[u00A7]5, \fBzone.apl.item\fR; an APL with no items is valid), an X25
-address that is not at least 4 decimal digits (\fBzone.x25.address\fR), a GPOS
-value that is not a decimal number (\fBzone.gpos.coordinate\fR), a type name in
-an RRSIG, NSEC, NSEC3 or CSYNC that is not a mnemonic or \fBTYPEnnn\fR
-(\fBzone.rdata.type\-name\fR), an A6 without its suffix or prefix name
-(\fBzone.a6.fields\fR); a text form with another number of strings (HINFO two,
-X25 one, ISDN one or two, GPOS three) is a syntax error (\fBzone.syntax\fR), as
-in BIND. The same octets as \fB\e#\fR or as a tinydns \fB:\fR line are refused
-by the parser (\fBzone.syntax\fR), and over the wire by the server. As BIND: DS,
-SSHFP, CAA (BIND errors too); KariDNS only: the TLSA / SMIMEA hash sizes
+(\fBzone.zonemd.digest\-length\fR), the owner of an NSEC3, a base32hex hash
+(\fBzone.nsec3.owner\fR), the SVCB / HTTPS SvcParams (\fBzone.svcb.params\fR;
+also a \fBdohpath\fR that is not a relative URI template with the variable
+\fBdns\fR, RFC 9461 5), BIND's check-svcb rules (an SVCB in AliasMode with
+SvcParams, \fBzone.svcb.alias\-params\fR; a \fB_dns\fR SVCB without \fBalpn\fR,
+or without \fBdohpath\fR when its alpn names HTTP, \fBzone.svcb.dns\-params\fR;
+turned off by \fBcheck\-svcb no;\fR in \fBoptions\fR, \fBview\fR or \fBzone\fR,
+not applied to HTTPS or \fBkaricheck db\fR, as PowerDNS serves them), a text APL
+item that is not \fB[!]family:address/prefix\fR with family 1 or 2 and a prefix
+in range (RFC 3123 \[u00A7]5, \fBzone.apl.item\fR; an APL with no items is
+valid), an X25 address that is not at least 4 decimal digits
+(\fBzone.x25.address\fR), a type name in an RRSIG, NSEC, NSEC3 or CSYNC that is
+not a mnemonic or \fBTYPEnnn\fR (\fBzone.rdata.type\-name\fR), an A6 without its
+suffix or prefix name (\fBzone.a6.fields\fR); a KEY, DNSKEY, CDNSKEY, RKEY,
+RRSIG or SIG without its key or signature, a KEY of the no-key flags with a key,
+an RKEY with flags, an RRSIG signer of more labels than its Labels field and a
+key or signature of algorithm 253 / 254 that does not start with an uncompressed
+name / a length octet and an OID (RFC 4034 appendix A.1.1, as BIND 9.20) are
+\fBzone.syntax\fR; a text form with another number of strings (HINFO two, X25
+one, ISDN one or two, GPOS three) is a syntax error (\fBzone.syntax\fR), as in
+BIND. The same octets as \fB\e#\fR or as a tinydns \fB:\fR line are refused by
+the parser (\fBzone.syntax\fR), and over the wire by the server. Warnings only,
+as BIND 9.20 loads the zone: TLSA / SMIMEA data of matching type 1 and 2 that
+does not have the hash size (\fBzone.tlsa.data\-length\fR), a GPOS value that is
+not a decimal number (\fBzone.gpos.coordinate\fR), an SVCB / HTTPS \fBohttp\fR
+(key8) that is not empty or \fBtls\-supported\-groups\fR (key9) that is not a
+non-empty list of unique groups (\fBzone.svcb.param\-value\fR), NAPTR flags that
+are not alphanumeric (\fBzone.naptr.flags\fR) and a NAPTR with both a regexp and
+a replacement (\fBzone.naptr.regexp\-replacement\fR), a CAA tag of more than 15
+characters (\fBzone.caa.tag\-length\fR) and an unknown CAA tag with the critical
+flag (\fBzone.caa.tag\-critical\fR)
 .IP \(bu 2
 LP (warning \fBzone.lp.fqdn\-owner\fR): the FQDN is the owner name itself, in
 the text form, as \fB\e#\fR or as a tinydns \fB:\fR line (RFC 6742
@@ -636,14 +652,16 @@ ports, e.g. \fBsmtp\fR, \fBhttp\fR, \fBdomain\fR); any other port gives a
 warning, and the record is reported as an error because the server cannot load
 it
 .IP \(bu 2
-NSEC3PARAM at the apex: Flags other than 0 are an error (RFC 5155 \[u00A7]4.1.2:
-such an NSEC3PARAM MUST be ignored, and the server ignores it); a hash algorithm
-other than 1 (SHA-1), an iteration count other than 0 (RFC 9276 \[u00A7]3.1:
-MUST be 0) and a non-empty salt (RFC 9276 \[u00A7]3.1: SHOULD NOT) give
-warnings; more than 100 iterations are an error, and more than 150 (RFC 9276
-\[u00A7]3.2) are refused with \fBzone.pdns\-types\fR because the server does not
-load such a zone (a zone file, a transfer and a database or presigned zone are
-all held to this limit; BIND 9.20 only warns above 50 and loads the zone). A
+NSEC3PARAM at the apex: Flags other than 0 (RFC 5155 \[u00A7]4.1.2: such an
+NSEC3PARAM MUST be ignored, and the server ignores it), a hash algorithm other
+than 1 (SHA-1), an iteration count other than 0 (RFC 9276 \[u00A7]3.1: MUST be
+0), a non-empty salt (RFC 9276 \[u00A7]3.1: SHOULD NOT) and more than 100
+iterations give warnings, as BIND 9.20 loads such a zone; above 150 iterations
+(RFC 9276 \[u00A7]3.2) the zone loads but the server does not use that
+NSEC3PARAM for denial of existence. When the apex has NSEC3PARAM RRs and none of
+them has hash algorithm 1, the zone is refused with \fBzone.pdns\-types\fR,
+because the server does not load it from any source (a zone file, a transfer, a
+database), as BIND 9.20 does not ("no supported nsec3 hash algorithm"). A
 warning is also given when no NSEC3PARAM is usable, or when the one the server
 uses has no NSEC3 RRs
 .IP \(bu 2
@@ -700,7 +718,9 @@ without false-positive warnings
 .RS 4
 .IP \(bu 2
 The ZONEMD serial must match the SOA serial, and ZONEMD should be at the zone
-apex.
+apex. A failed verification (serial, duplicate, digest mismatch) is a warning:
+the server loads the zone, and named-checkzone 9.20 does not verify ZONEMD (exit
+0).
 .IP \(bu 2
 ZONEMD records with scheme 1 (SIMPLE) and hash algorithm 1 (SHA-384) or 2
 (SHA-512) are verified by computing the zone digest of RFC 8976 \[u00A7]3.3: RRs
@@ -712,9 +732,9 @@ out. Out-of-zone records are not part of the zone and therefore not part of the
 digest.
 .IP \(bu 2
 Other schemes and hash algorithms are reported as not verified
-(\fB[INFO]\fR). Two ZONEMD RRs with the same scheme and hash algorithm, and a
-digest whose length does not match the hash algorithm, are errors (RFC 8976
-\[u00A7]4).
+(\fB[INFO]\fR). Two ZONEMD RRs with the same scheme and hash algorithm give a
+warning (RFC 8976 \[u00A7]4); a digest whose length does not match the hash
+algorithm is an error of the RDATA (BIND 9.20 does not load it either).
 .IP \(bu 2
 Every ZONEMD with a supported scheme and hash algorithm must match. This is
 stricter than the RFC 8976 \[u00A7]4 verifier rule (one matching ZONEMD is
@@ -1860,7 +1880,8 @@ such a line is a zone.syntax error) (retired: no longer printed)
 \fISeverity:\fR error
 .br
 \fIMeaning:\fR records the server does not accept: bad ALIAS or LUA, a second
-CNAME / DNAME / RESINFO at a name, NSEC3 iterations above 150
+CNAME / DNAME / RESINFO at a name, apex NSEC3PARAM RRs none of which has hash
+algorithm 1
 .TP 8
 \fBzone.program\-skipped\fR
 \fISeverity:\fR info
@@ -1914,6 +1935,13 @@ do not recommend for signing
 \fIMeaning:\fR a CDS or CDNSKEY delete signal whose content is not the one RFC
 8078 section 4 gives
 .TP 8
+\fBzone.cds.inconsistent\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR a CDS or CDNSKEY record at the apex has an algorithm that no
+DNSKEY record has, or the delete signal is not alone in its RRset (BIND 9.20
+dns_zone_cdscheck())
+.TP 8
 \fBzone.dnskey.protocol\fR
 \fISeverity:\fR warning
 .br
@@ -1936,7 +1964,7 @@ do not recommend for signing
 not computed
 .TP 8
 \fBzone.zonemd.serial\-mismatch\fR
-\fISeverity:\fR error
+\fISeverity:\fR warning
 .br
 \fIMeaning:\fR the ZONEMD serial differs from the SOA serial
 .TP 8
@@ -1947,7 +1975,7 @@ not computed
 verified
 .TP 8
 \fBzone.zonemd.duplicate\fR
-\fISeverity:\fR error
+\fISeverity:\fR warning
 .br
 \fIMeaning:\fR more than one ZONEMD with the same scheme and hash algorithm
 .TP 8
@@ -1962,7 +1990,7 @@ verified
 \fIMeaning:\fR the ZONEMD digest could not be computed
 .TP 8
 \fBzone.zonemd.mismatch\fR
-\fISeverity:\fR error
+\fISeverity:\fR warning
 .br
 \fIMeaning:\fR the ZONEMD digest does not match the zone
 .TP 8
@@ -1977,9 +2005,15 @@ verified
 \fIMeaning:\fR a ZONEMD record has fewer than four fields
 .TP 8
 \fBzone.glue.missing\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR an in-bailiwick NS target of a delegation has no A or AAAA record
+(glue)
+.TP 8
+\fBzone.ns.no\-address\fR
 \fISeverity:\fR error
 .br
-\fIMeaning:\fR an in-bailiwick NS target has no A or AAAA record
+\fIMeaning:\fR an in-zone target of the apex NS RRset has no A or AAAA record
 .TP 8
 \fBzone.target.no\-address\fR
 \fISeverity:\fR warning
@@ -2063,14 +2097,15 @@ delegation point
 \fIMeaning:\fR an NSEC3PARAM with a hash algorithm other than 1
 .TP 8
 \fBzone.nsec3param.flags\fR
-\fISeverity:\fR error
+\fISeverity:\fR warning
 .br
 \fIMeaning:\fR an NSEC3PARAM with Flags other than 0
 .TP 8
 \fBzone.nsec3param.iterations\-high\fR
-\fISeverity:\fR error
+\fISeverity:\fR warning
 .br
-\fIMeaning:\fR NSEC3PARAM iterations that are excessively high
+\fIMeaning:\fR NSEC3PARAM iterations that are excessively high (above 150 the
+server does not use the NSEC3PARAM)
 .TP 8
 \fBzone.nsec3param.iterations\fR
 \fISeverity:\fR warning
@@ -2102,15 +2137,22 @@ delegation point
 .br
 \fIMeaning:\fR NSEC3 records with reserved Flags bits set
 .TP 8
+\fBzone.nsec3.owner\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR the owner of an NSEC3 record does not start with a base32hex hash
+of at most 39 octets (RFC 5155 section 3; BIND: bad owner name)
+.TP 8
 \fBzone.nsec3.opt\-out\fR
 \fISeverity:\fR warning
 .br
 \fIMeaning:\fR NSEC3 opt-out is set
 .TP 8
 \fBzone.nsec3.iterations\-high\fR
-\fISeverity:\fR error
+\fISeverity:\fR warning
 .br
-\fIMeaning:\fR NSEC3 iterations that are excessively high
+\fIMeaning:\fR NSEC3 iterations that are excessively high (above 150 the server
+does not use the chain)
 .TP 8
 \fBzone.nsec3.iterations\fR
 \fISeverity:\fR warning
@@ -2325,14 +2367,16 @@ digits (the parser refuses the line)
 \fIMeaning:\fR the preference of a NAPTR record is out of range
 .TP 8
 \fBzone.naptr.flags\fR
-\fISeverity:\fR error
+\fISeverity:\fR warning
 .br
-\fIMeaning:\fR the flags of a NAPTR record are not alphanumeric
+\fIMeaning:\fR the flags of a NAPTR record are not alphanumeric (RFC 3403
+section 4.1; the zone loads, as in BIND)
 .TP 8
 \fBzone.naptr.regexp\-replacement\fR
-\fISeverity:\fR error
+\fISeverity:\fR warning
 .br
-\fIMeaning:\fR a NAPTR record sets both a regexp and a replacement
+\fIMeaning:\fR a NAPTR record sets both a regexp and a replacement (RFC 3403
+section 4.1; the zone loads, as in BIND)
 .TP 8
 \fBzone.caa.fields\fR
 \fISeverity:\fR error
@@ -2354,10 +2398,17 @@ digits (the parser refuses the line)
 .br
 \fIMeaning:\fR a CAA tag does not match the RFC 8659 syntax
 .TP 8
-\fBzone.caa.tag\-critical\fR
-\fISeverity:\fR error
+\fBzone.caa.tag\-length\fR
+\fISeverity:\fR warning
 .br
-\fIMeaning:\fR an unknown CAA tag with the critical flag set
+\fIMeaning:\fR a CAA tag of more than 15 characters (RFC 6844 section 5.1; the
+zone loads, as in BIND)
+.TP 8
+\fBzone.caa.tag\-critical\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR an unknown CAA tag with the critical flag set (issuers refuse
+issuance, RFC 8659 section 4.1; the zone loads, as in BIND)
 .TP 8
 \fBzone.caa.tag\-unknown\fR
 \fISeverity:\fR warning
@@ -2421,6 +2472,13 @@ its fingerprint type
 \fIMeaning:\fR the SvcParams of an SVCB or HTTPS record break RFC 9460 (order,
 mandatory, a value of a known key)
 .TP 8
+\fBzone.svcb.param\-value\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR an SVCB / HTTPS ohttp (key8) that is not empty, or
+tls-supported-groups (key9) that is no list of unique groups (the zone loads, as
+in BIND)
+.TP 8
 \fBzone.svcb.alias\-params\fR
 \fISeverity:\fR error
 .br
@@ -2446,10 +2504,10 @@ format (a field is missing, out of range or not of the form its type needs)
 decimal digits (RFC 1183 section 3.1, BIND)
 .TP 8
 \fBzone.gpos.coordinate\fR
-\fISeverity:\fR error
+\fISeverity:\fR warning
 .br
 \fIMeaning:\fR a GPOS longitude, latitude or altitude is not a decimal number
-(RFC 1712 section 3)
+(RFC 1712 section 3; the zone loads, as in BIND)
 .TP 8
 \fBzone.rdata.type\-name\fR
 \fISeverity:\fR error
@@ -2470,10 +2528,10 @@ more fields (RFC 2874 section 3.1.1)
 family 1 or 2 and a prefix in range (RFC 3123 section 5)
 .TP 8
 \fBzone.tlsa.data\-length\fR
-\fISeverity:\fR error
+\fISeverity:\fR warning
 .br
 \fIMeaning:\fR the data of a TLSA or SMIMEA record does not have the size of its
-matching type (RFC 6698 section 2.1.3)
+matching type (RFC 6698 section 2.1.3; the zone loads, as in BIND)
 .TP 8
 \fBzone.lp.fqdn\-owner\fR
 \fISeverity:\fR warning
@@ -3009,8 +3067,8 @@ the exit status. \fB\-h\fR and \fB\-\-help\fR print the usage text to standard
 output and also exit with 0 (as \fBkarictl\fR and \fBkaridns\-dbloader\fR do).
 .TP 8
 \fB1\fR
-Problems found: unreadable file, syntax error, validation error, or ZONEMD
-digest mismatch detected. \fBdb\fR: an error in the database or its data, a
+Problems found: unreadable file, syntax error or validation error (a ZONEMD
+digest mismatch is a warning). \fBdb\fR: an error in the database or its data, a
 database that cannot be read with the rights of the loader, or a loader that is
 not installed (\fBDB support is not installed\fR).
 .TP 8

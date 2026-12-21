@@ -445,6 +445,10 @@ static char *resolve_include_path(const parse_context_t *ctx, const char *path) 
     } else {
         if (snprintf(raw, sizeof(raw), "%s/%s", base, path) >= (int)sizeof(raw)) goto too_long;
     }
+    if (ctx->include_unrestricted) {
+        if (!include_path_normalize(raw, norm, sizeof(norm))) goto too_long;
+        return strdup(norm);
+    }
     if (include_path_normalize(raw, norm, sizeof(norm))) {
         if (ctx->base_dir && include_path_normalize(ctx->base_dir, root1, sizeof(root1)) && include_path_within(norm, root1))
             inside = true;
@@ -1472,13 +1476,6 @@ static int zone_text_rdata_invalid(const dns_record_t *rec, const char **why) {
         return (int)DC_ZONE_X25_ADDRESS;
       }
       return 0;
-    case 27:   /* GPOS: longitude, latitude, altitude, each a decimal number (RFC 1712 section 3).  No range: the RFC's own example ("-32.6882 116.8652 10.0", Perth) has the
-                * latitude first (RFC 1712 section 3 gives the ranges and this order of fields, the example breaks both), so a range check would refuse the RFC's own example; BIND checks nothing; errata of RFC 1712: not checked */
-      if (rec->rdata_count == 3 && (!zone_text_decimal(rec->rdata[0], true) || !zone_text_decimal(rec->rdata[1], true) || !zone_text_decimal(rec->rdata[2], true))) {
-        *why = "GPOS needs three decimal numbers (RFC 1712 section 3)";
-        return (int)DC_ZONE_GPOS_COORDINATE;
-      }
-      return 0;
     case 24:   /* SIG (RFC 2535 section 7.2), as BIND sig_24.c: an unknown type covered was written as type 0 */
     case 46:   /* RRSIG: the type covered is a mnemonic or TYPEnnn (RFC 4034 section 3.2, RFC 3597 section 5) */
       if (rec->rdata_count >= 1 && !zone_text_type_names(rec->rdata, 1)) {
@@ -1566,6 +1563,18 @@ static int zone_text_rdata_check(const dns_record_t *rec, parse_context_t *ctx, 
   dns_rdata_fault_t kind = DNS_RDF_OK;
   const char *why = NULL;
   bool alias = false;
+  if (rec->type_code == 50 && rec->name && !(ctx && ctx->no_nsec3_owner_check) && !dns_nsec3_owner_text_ok(rec->name)) {
+    /* the owner of an NSEC3 is the hash of a name in base32hex (RFC 5155 3): BIND 9.20 refuses another one, written as text or as "\#" ("bad owner
+     * name (check-names)", master.c: an error for check-names warn too; checkowner_nsec3()); not when read as dnssec-signzone reads it */
+    why = "NSEC3 owner name does not start with a base32hex hash of at most 39 octets (RFC 5155 3; BIND: bad owner name)";
+    if (ctx && ctx->err_out) {
+      ctx->err_out->error_message = why;
+      ctx->err_out->error_offset = err_off;
+      ctx->err_out->token_length = rec->type ? strlen(rec->type) : 0;
+      ctx->err_out->diag_code = (int)DC_ZONE_NSEC3_OWNER;
+    }
+    return -1;
+  }
   if (rec->generic_data) {
     /* the octets of "\#" were checked where they came in; BIND's check-svcb takes them too (named-checkzone 9.20: SVCB \# 9 0000 00 0003 0002 0035
      * is refused) */
@@ -1593,7 +1602,6 @@ static int zone_text_rdata_check(const dns_record_t *rec, parse_context_t *ctx, 
       kind = dns_rdata_structure_check(rec->type_code, sb, (size_t)n, &why);   /* (the hot types of big zones are written at their size: no check) */
       code = kind == DNS_RDF_DS_DIGEST ? (int)DC_ZONE_DS_DIGEST_LENGTH
            : kind == DNS_RDF_SSHFP_FP ? (int)DC_ZONE_SSHFP_FINGERPRINT_LENGTH
-           : kind == DNS_RDF_TLSA_DATA ? (int)DC_ZONE_TLSA_DATA_LENGTH
            : kind == DNS_RDF_CAA_TAG ? (int)DC_ZONE_CAA_TAG_SYNTAX
            : kind == DNS_RDF_ZONEMD_DIGEST ? (int)DC_ZONE_ZONEMD_DIGEST_LENGTH
            : kind == DNS_RDF_SVCB_PARAMS ? (int)DC_ZONE_SVCB_PARAMS
@@ -1601,6 +1609,11 @@ static int zone_text_rdata_check(const dns_record_t *rec, parse_context_t *ctx, 
     }
     if (kind == DNS_RDF_OK && !code && rec->type_code == 64 && rec->name && !(ctx && ctx->no_check_svcb) && (why = dns_svcb_bind_check(rec->name, sb, (size_t)n, &alias)) != NULL)
       code = alias ? (int)DC_ZONE_SVCB_ALIAS_PARAMS : (int)DC_ZONE_SVCB_DNS_PARAMS;   /* BIND check-svcb (SVCB only, not HTTPS) */
+    /* PowerDNS data: PowerDNS 5.1 knows ohttp and tls-supported-groups and reads their values (a list of groups for key9), so a value that
+     * breaks their rule stays an error there; a zone file takes it, as BIND 9.20 does (a karicheck warning, dns_svcb_registry_check()) */
+    if (kind == DNS_RDF_OK && !code && (rec->type_code == 64 || rec->type_code == 65) && ctx && ctx->pdns_svc_names &&
+        (why = dns_svcb_registry_check(sb, (size_t)n)) != NULL)
+      code = (int)DC_ZONE_SVCB_PARAMS;
     free(sb);
     if (kind == DNS_RDF_OK && !code) return 0;
   }
@@ -2365,7 +2378,8 @@ PROCESS_RECORD:
   if (!pdns_type) {
     const bool svc = rec->type_code == 64 || rec->type_code == 65;
     const int last = txt_wire_from >= 0 ? txt_wire_to : field_idx;   /* (the ALIAS / LUA rewrite has other rdata[] than the fields) */
-    for (int k = 0; k < last; k++) {
+    /* (an inherited owner is the name of the record before, written without the escapes of a zone file: a '"' in it is a label octet, not a quote of this line) */
+    for (int k = owner_inherited ? 1 : 0; k < last; k++) {
       if (!fields[k] || field_quoted[k] || (svc && k >= rdata_first + 2)) continue;
       const char *q = fields[k];
       while (*q && *q != '"') q += (*q == '\\' && q[1]) ? 2 : 1;
@@ -2573,7 +2587,9 @@ PROCESS_RECORD:
     const char *why = NULL;
     size_t cap = 4 * strlen(rec->rdata[j]) + 4;
     char *canon = (char *)arena_alloc(arena, cap);
-    if (!canon || dns_svcparam_canon(rec->rdata[j], canon, cap, &why) == (size_t)-1) {
+    if (canon && !(ctx && ctx->pdns_svc_names) && dns_svcparam_pdns_name(rec->rdata[j]))
+      why = "SvcParamKey ohttp / tls-supported-groups: a zone file writes key8 / key9 (BIND 9.20 does not know the names: syntax error)";
+    if (!canon || why || dns_svcparam_canon(rec->rdata[j], canon, cap, &why) == (size_t)-1) {
       if (ctx && ctx->err_out) {
         ctx->err_out->error_message = canon ? why : "Out of memory";
         ctx->err_out->error_offset = (size_t)(rdata_src[j] - buf);
@@ -2767,6 +2783,15 @@ PROCESS_RECORD:
         }
         return -1;
       }
+    }
+    /* URI: the target is a quoted string (RFC 7553 4.4: "the Target is ... in double quotes"); BIND 9.20 fromtext_uri() refuses a bare token (syntax error) */
+    if (rec->type_code == 256 && rec->rdata_count == 3 && rdata_first + 2 < field_idx && !field_quoted[rdata_first + 2]) {
+      if (ctx && ctx->err_out) {
+        ctx->err_out->error_message = "URI target is not a quoted string (RFC 7553 4.4; BIND: syntax error)";
+        ctx->err_out->error_offset = (size_t)(rdata_src[2] - buf);
+        ctx->err_out->token_length = strlen(rdata_src[2]);
+      }
+      return -1;
     }
     /* RRSIG: the Signer's Name has at most as many labels as the Labels field counts in the owner (RFC 4035 5.3.1: the signer is the zone
      * of the RRset and "the number of labels in the RRset owner name MUST be greater than or equal to the value in the RRSIG RR's Labels
@@ -3421,8 +3446,11 @@ static bool nsec3_chain_complete(const nsec3_chain_t *ch) {
 /* R-31: choose the NSEC3 parameters of the zone once, when the index is built (not per query). The apex is the owner
  * of the SOA. Usable NSEC3PARAM RRs at the apex: Flags 0 (RFC 5155 §4.1.2 "NSEC3PARAM RRs with a Flags field value
  * other than zero MUST be ignored"), hash algorithm 1 (SHA-1, the only one defined, §11; §7.4 for unknown ones), and
- * a salt of 0-255 octets in hex (§3.1.5, §3.2). With several of them the server "must choose one" (§7.3): the first
- * in record order whose chain is complete, else the first whose chain is indexed, else the first usable one. */
+ * a salt of 0-255 octets in hex (§3.1.5, §3.2), and at most ZONE_MAX_NSEC3_ITERATIONS iterations (RFC 9276 §3.2: the
+ * zone loads, as in BIND 9.20, but a query never hashes a name more often than that; without another usable NSEC3PARAM
+ * the zone gets the proofs of a zone whose NSEC3PARAM RRs are all ignored). With several of them the server "must
+ * choose one" (§7.3): the first in record order whose chain is complete, else the first whose chain is indexed, else the
+ * first usable one. */
 static void select_nsec3_params(zone_arena_t *arena) {
   const char *apex = NULL;
   for (size_t i = 0; i < arena->count && !apex; i++)
@@ -3456,6 +3484,12 @@ static void select_nsec3_params(zone_arena_t *arena) {
       salt_len = hex_to_bytes(salt_text, p.salt, sizeof(p.salt));
       if (salt_len == (size_t)-1) continue;
     }
+    if (it > ZONE_MAX_NSEC3_ITERATIONS) {
+      /* log only: the lint reports zone.nsec3param.iterations-high */
+      syslog(LOG_WARNING, "[Zone] %s: NSEC3PARAM 1 0 %u is not used for denial of existence: more than %u iterations "
+             "(RFC 9276 s3.2)", apex, (unsigned)it, ZONE_MAX_NSEC3_ITERATIONS);
+      continue;
+    }
     usable++;
     p.param = rec;
     p.chain = zone_find_nsec3_chain_params(arena, alg, it, salt_text);
@@ -3473,7 +3507,8 @@ static void select_nsec3_params(zone_arena_t *arena) {
   if (!a->param) {
     /* log only: the lint reports zone.nsec3param.unusable */
     syslog(LOG_NOTICE, "[Zone] %s: none of the %zu NSEC3PARAM RRs is usable (Flags 0, algorithm 1, salt of at most "
-           "255 octets; RFC 5155 s4.1.2); NSEC3 is not used for denial of existence", apex, seen);
+           "255 octets, at most %u iterations; RFC 5155 s4.1.2, RFC 9276 s3.2); NSEC3 is not used for denial of existence",
+           apex, seen, ZONE_MAX_NSEC3_ITERATIONS);
   } else if (usable > 1 || best_rank < 3) {
     char sbuf[512];
     nsec3_hex_fmt(a->salt, a->salt_len, sbuf);
@@ -3905,33 +3940,45 @@ fail:
   return -1;
 }
 
+/* true (detail filled) when the apex has NSEC3PARAM RRs and none of them has hash algorithm 1 (SHA-1, RFC 5155 s11): BIND 9.20 then does not
+ * load the zone (zone.c check_nsec3param(): "unsupported nsec3 hash algorithm: N", "no supported nsec3 hash algorithm"), from a zone file or
+ * a transfer.  With one of algorithm 1 beside them it loads the zone and warns; select_nsec3_params() ignores the others (RFC 5155 s7.4).
+ * An apex NSEC3PARAM whose algorithm cannot be read lets the zone pass this check (the RDATA checks report such an RR). */
+static bool zone_apex_nsec3param_unsupported(const zone_arena_t *arena, char *detail, size_t detail_cap) {
+  const char *apex = NULL;
+  for (size_t i = 0; i < arena->count && !apex; i++)
+    if (arena->records[i].name && arena->records[i].type_code == 6) apex = arena->records[i].name;
+  if (!apex) return false;
+  size_t n = 0;
+  int first_alg = -1;
+  for (size_t i = 0; i < arena->count; i++) {
+    const dns_record_t *r = &arena->records[i];
+    if (r->type_code != 51 || !r->name || !domain_names_match_ci(r->name, apex)) continue;
+    uint8_t alg;
+    if (r->generic_data ? r->generic_len < 1 : (r->rdata_count < 1 || !parse_u8(r->rdata[0], &alg))) return false;
+    if (r->generic_data) alg = r->generic_data[0];
+    if (alg == 1) return false;
+    if (n++ == 0) first_alg = alg;
+  }
+  if (n == 0) return false;
+  snprintf(detail, detail_cap, "no NSEC3PARAM at '%.200s' has a supported hash algorithm (%zu with hash algorithm %d%s; only 1, SHA-1, is defined: "
+           "RFC 5155 section 11; BIND 9.20 does not load such a zone either)", apex, n, first_alg, n > 1 ? " and others" : "");
+  return true;
+}
+
 int validate_zone_pdns_types(const zone_arena_t *arena, parse_error_t *err, char *detail, size_t detail_cap) {
   if (!arena || !arena->records || arena->count == 0) return 0;
   size_t n_alias = 0;
   bool dnssec = false;
   const char *dnssec_owner = NULL;
   if (validate_zone_singletons(arena, detail, detail_cap) != 0) goto fail;   /* every publish path calls this function (freeze, database reader, karicheck) */
-  /* NSEC3 iterations above ZONE_MAX_NSEC3_ITERATIONS (RFC 9276 s3.2): refused for every source of a zone, so a query never hashes more than
-   * that many times (D10-D12).  BIND 9.20 (named-checkzone) only warns "excessive NSEC3PARAM iterations N > 50" and loads the zone. */
-  for (size_t i = 0; i < arena->count; i++) {
-    const dns_record_t *r = &arena->records[i];
-    if (r->type_code != 50 && r->type_code != 51) continue;
-    uint8_t n3alg;
-    uint16_t n3it;
-    const char *n3salt;
-    bool have = false;
-    if (r->generic_data && r->generic_len >= 4) {
-      n3it = (uint16_t)((r->generic_data[2] << 8) | r->generic_data[3]);
-      have = true;
-    } else {
-      have = nsec3_rdata_params(r, &n3alg, &n3it, &n3salt);
-    }
-    if (have && n3it > ZONE_MAX_NSEC3_ITERATIONS) {
-      snprintf(detail, detail_cap, "%s at '%.200s' has %u NSEC3 iterations; more than %u is refused (RFC 9276 section 3.2)",
-               r->type_code == 50 ? "NSEC3" : "NSEC3PARAM", r->name ? r->name : "", (unsigned)n3it, ZONE_MAX_NSEC3_ITERATIONS);
-      goto fail;
-    }
-  }
+  /* NSEC3 iterations are not refused: BIND 9.20 loads a zone with any count (named-checkzone and named only warn "excessive NSEC3PARAM
+   * iterations N > 50"), and so does every source of a zone here.  A query never hashes more than ZONE_MAX_NSEC3_ITERATIONS times (RFC 9276
+   * s3.2): select_nsec3_params() does not use an NSEC3PARAM above it, and the zone image holds no NSEC3 parameters above it (dns_zone_image.c).
+   * The apex NSEC3PARAM RRs need one of hash algorithm 1 (SHA-1, RFC 5155 s11), as BIND 9.20 does (zone.c check_nsec3param(): "no supported
+   * nsec3 hash algorithm": neither the zone file nor the transfer is loaded; measured with named-checkzone and named 9.20.31).  An NSEC3PARAM elsewhere is
+   * not looked at (the owner of an NSEC3PARAM is the apex, RFC 5155 s4), nor is the hash algorithm of an NSEC3 RR (BIND loads any). */
+  if (zone_apex_nsec3param_unsupported(arena, detail, detail_cap)) goto fail;
   for (size_t i = 0; i < arena->count; i++) {
     const dns_record_t *r = &arena->records[i];
     if (r->class_val != 1 && r->class_val != 0) continue;
@@ -4204,6 +4251,68 @@ int zone_arena_check_soa_set(const zone_arena_t *arena, const char *zone, char *
     snprintf(err, errlen, "zone '%s' holds DNSSEC records and several or restricted SOA records (location, time stamp, tag); "
              "the signature of the SOA RRset would not hold for every client", zone);
     return -1;
+  }
+  return 0;
+}
+
+/* BIND 9.20 dns_zone_cdscheck() (lib/dns/zone.c), on the RDATA in wire form: a CDS delete signal is the 5 zero octets of "0 0 0 00", a CDNSKEY
+ * one the 5 octets 00 00 03 00 00 of "0 3 0 AA==" (RFC 8078 section 4, with erratum 5049); any other record names its algorithm (CDS octet 2,
+ * CDNSKEY octet 3, RFC 7344 section 3.1 / 3.2).  The rules: RFC 8078 section 4 "The contents of the CDS or CDNSKEY RRset MUST contain one RR and
+ * only contain the exact fixed values"; RFC 7344 section 4.1 Continuity "MUST NOT break the current delegation if applied to DS RRset" (a DS of an
+ * algorithm the zone has no DNSKEY of cannot be validated, RFC 4035 section 2.2). */
+int zone_arena_check_cds(const zone_arena_t *arena, const char *zone, unsigned *deprecated, char *err, size_t errlen) {
+  if (deprecated) *deprecated = 0;
+  if (!arena || !arena->records || !zone) return 0;
+  bool any = false;
+  for (size_t i = 0; i < arena->count && !any; i++) {
+    const dns_record_t *r = &arena->records[i];
+    any = (r->type_code == 59 || r->type_code == 60) && r->name && domain_names_match_ci(r->name, zone);
+  }
+  if (!any) return 0;
+  uint8_t *buf = malloc(65535);
+  if (!buf) {
+    snprintf(err, errlen, "out of memory checking the CDS and CDNSKEY records of zone '%s'", zone);
+    return -2;
+  }
+  uint8_t keyalg[32] = { 0 }, alg[2][32] = { { 0 } };   /* bit sets of the 256 algorithms: DNSKEY, CDS, CDNSKEY */
+  bool del[2] = { false, false }, other[2] = { false, false };
+  unsigned dep = 0;
+  static const uint8_t cds_delete[5] = { 0, 0, 0, 0, 0 }, cdnskey_delete[5] = { 0, 0, 3, 0, 0 };
+  for (size_t i = 0; i < arena->count; i++) {
+    const dns_record_t *r = &arena->records[i];
+    if ((r->type_code != 48 && r->type_code != 59 && r->type_code != 60) || !r->name || !domain_names_match_ci(r->name, zone)) continue;
+    long n = dns_record_canonical_rdata(r, buf, 65535);
+    if (n < 4) continue;     /* (RDATA that cannot be written is dropped by zone_arena_drop_unencodable(); the structure check refuses a short one) */
+    if (r->type_code == 48) {
+      keyalg[buf[3] >> 3] |= (uint8_t)(1u << (buf[3] & 7));
+      continue;
+    }
+    const int k = r->type_code == 59 ? 0 : 1;
+    if (n == 5 && memcmp(buf, k == 0 ? cds_delete : cdnskey_delete, 5) == 0) {
+      del[k] = true;
+      continue;
+    }
+    const uint8_t a = buf[k == 0 ? 2 : 3];
+    other[k] = true;
+    alg[k][a >> 3] |= (uint8_t)(1u << (a & 7));
+    if (k == 0 && buf[3] == 1) dep |= ZONE_CDS_DEPRECATED_SHA1;
+    if (k == 0 && buf[3] == 3) dep |= ZONE_CDS_DEPRECATED_GOST;
+  }
+  free(buf);
+  if (deprecated) *deprecated = dep;
+  for (int k = 0; k < 2; k++) {
+    const char *t = k == 0 ? "CDS" : "CDNSKEY";
+    if (del[k] && other[k]) {
+      snprintf(err, errlen, "CDS/CDNSKEY consistency checks failed: the %s RRset of zone '%s' holds the delete signal (\"%s\") and other records; "
+               "the delete signal is the only record of its RRset (RFC 8078 section 4)", t, zone, k == 0 ? "0 0 0 00" : "0 3 0 AA==");
+      return -1;
+    }
+    for (unsigned a = 0; a < 256; a++) {
+      if (!(alg[k][a >> 3] & (1u << (a & 7))) || (keyalg[a >> 3] & (1u << (a & 7)))) continue;
+      snprintf(err, errlen, "CDS/CDNSKEY consistency checks failed: a %s record of zone '%s' has algorithm %u, which no DNSKEY record of the "
+               "zone has; the DS RRset it asks for would break the delegation (RFC 7344 section 4.1)", t, zone, a);
+      return -1;
+    }
   }
   return 0;
 }

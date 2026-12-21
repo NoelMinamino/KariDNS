@@ -634,6 +634,9 @@ jobs:
             # --skip-allow tests/ci_skip_allow.txt: a SKIP line that the list does not name fails its test (what this suite checks is fixed there);
             # KARIDNS_TEST_REQUIRE=1: the tests that know it fail instead of SKIPping (libidn2, mandoc)
             export KARIDNS_TEST_REQUIRE=1
+            # bind-tools is installed above: the oracle tests of karidns-signzone (tests/run_signzone_bind_oracle_test.sh: dnssec-signzone / dnssec-keygen,
+            # tests/run_signzone_delv_test.sh: delv) must run, not SKIP, here
+            export KARIDNS_REQUIRE_BIND_ORACLE=1
             # the ZFS ARC of the 6 GB VM at most 2 GB: by default it grows to the RAM less 1 GB, wired, and was 5 GB of 6 when the first fill of
             # tests/run_db_firstfill_latency_test.sh started (CI flake row 103b: the fill ran into page reclaim; the test now fails such a host at once)
             sysctl vfs.zfs.arc.max=2147483648 || true

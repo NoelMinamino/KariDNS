@@ -25,6 +25,8 @@
 #include <unistd.h>
 #include <sys/types.h>
 #include <openssl/rand.h>
+#include <openssl/asn1.h>
+#include <openssl/err.h>
 
 #include "dns_wire.h"
 #include "dns_edns_resp.h"
@@ -3650,6 +3652,126 @@ static void test_edns_info_reset(void) {
 
 /* D16-1 (RFC 1035 3.3.14): a character-string may hold a NUL octet.  AXFR/IXFR-in kept TXT as C strings, which stop
  * at the NUL; such an RR is now kept as its RDATA octets.  Also D16-2: dns_generic_rdata_parse(). */
+/* RFC 3597 4 and BIND 9.20 dns_message_parse() (DNS_DECOMPRESS_ALWAYS): the names of the RDATA of a message are read also when the sender
+ * compressed them though it MUST NOT (RRSIG signer RFC 4034 3.1.7, NSEC next name 4.1.1, SVCB, HIP, ...); the record keeps them written out.
+ * parse_resource_record_flat() (an RR in no message) refuses them, as before. */
+static void test_message_rdata_decompression(void) {
+    printf("[TEST] Wire: compressed names in the RDATA of a message (RRSIG, NSEC, IPSECKEY, AMTRELAY, HIP, TALINK, SVCB, HTTPS, DSYNC, A6, NAPTR)...\n");
+    /* the message: a header, the question "ex.test. A IN" (the name at offset 12), then one RR owned by 0xC00C whose names point at 12 */
+    static const uint8_t qn[] = { 2, 'e', 'x', 4, 't', 'e', 's', 't', 0 };
+    static const uint8_t P[] = { 0xC0, 0x0C };
+    struct { const char *what; uint16_t type; uint8_t head[24]; size_t hl; int names; uint8_t tail[8]; size_t tl; } C[] = {
+        { "RRSIG", 46, { 0, 1, 13, 2, 0, 0, 1, 44, 0x72, 0x59, 0xf0, 0, 0x5e, 0x0b, 0xe1, 0, 0x12, 0x34 }, 18, 1, { 1, 2 }, 2 },
+        { "NSEC", 47, { 0 }, 0, 1, { 0, 1, 0x40 }, 3 },
+        { "IPSECKEY", 45, { 10, 3, 2 }, 3, 1, { 1, 2, 3 }, 3 },
+        { "AMTRELAY", 260, { 10, 3 }, 2, 1, { 0 }, 0 },
+        { "HIP", 55, { 1, 2, 0, 1, 0xAA, 0xBB }, 6, 2, { 0 }, 0 },
+        { "TALINK", 58, { 0 }, 0, 2, { 0 }, 0 },
+        { "SVCB", 64, { 0, 1 }, 2, 1, { 0, 3, 0, 2, 0, 53 }, 6 },
+        { "HTTPS", 65, { 0, 0 }, 2, 1, { 0 }, 0 },
+        { "DSYNC", 66, { 0, 59, 1, 0x14, 0xEB }, 5, 1, { 0 }, 0 },
+        { "A6", 38, { 64, 1, 2, 3, 4, 5, 6, 7, 8 }, 9, 1, { 0 }, 0 },
+        { "NAPTR with a NUL", 35, { 0, 1, 0, 2, 2, 'a', 0, 0, 0 }, 9, 1, { 0 }, 0 },
+    };
+    for (size_t i = 0; i < sizeof(C) / sizeof(C[0]); i++) {
+        uint8_t m[256], want[256];
+        size_t o = 0, wl = 0;
+        static const uint8_t hdr[12] = { 0x12, 0x34, 0x84, 0, 0, 1, 0, 1, 0, 0, 0, 0 };
+        memcpy(m, hdr, 12); o = 12;
+        memcpy(m + o, qn, sizeof(qn)); o += sizeof(qn);
+        m[o++] = 0; m[o++] = 1; m[o++] = 0; m[o++] = 1;
+        const size_t rr = o;
+        m[o++] = 0xC0; m[o++] = 0x0C;
+        m[o++] = (uint8_t)(C[i].type >> 8); m[o++] = (uint8_t)C[i].type; m[o++] = 0; m[o++] = 1; m[o++] = 0; m[o++] = 0; m[o++] = 1; m[o++] = 44;
+        const size_t rdl_at = o;
+        o += 2;
+        memcpy(m + o, C[i].head, C[i].hl); o += C[i].hl;
+        memcpy(want, C[i].head, C[i].hl); wl = C[i].hl;
+        for (int k = 0; k < C[i].names; k++) {
+            memcpy(m + o, P, 2); o += 2;
+            memcpy(want + wl, qn, sizeof(qn)); wl += sizeof(qn);
+        }
+        memcpy(m + o, C[i].tail, C[i].tl); o += C[i].tl;
+        memcpy(want + wl, C[i].tail, C[i].tl); wl += C[i].tl;
+        const size_t rdl = o - rdl_at - 2;
+        m[rdl_at] = (uint8_t)(rdl >> 8); m[rdl_at + 1] = (uint8_t)rdl;
+        zone_arena_t a;
+        zone_arena_init(&a);
+        size_t ml = 0;
+        const uint8_t *mf = dns_rdata_message_form(C[i].type, m, o, rdl_at + 2, rdl, &a, &ml);
+        bool form = mf && mf != m + rdl_at + 2 && ml == wl && memcmp(mf, want, wl) == 0;
+        dns_record_t rec;
+        memset(&rec, 0, sizeof(rec));
+        size_t off = rr;
+        uint16_t t = 0;
+        int rc = parse_resource_record(m, o, &off, &a, &rec, &t);
+        uint8_t back[512];
+        long bl = rc == 0 ? dns_record_canonical_rdata(&rec, back, sizeof(back)) : -1;
+        uint8_t wantc[256];
+        memcpy(wantc, want, wl);
+        dns_canonical_downcase_rdata(C[i].type, wantc, wl);
+        bool ok = rc == 0 && off == o && t == C[i].type && rec.name && strcmp(rec.name, "ex.test.") == 0 && bl == (long)wl && memcmp(back, wantc, wl) == 0;
+        if (!form || !ok) printf("  %s: form %d, rc %d off %zu/%zu, %ld octets back (want %zu)\n", C[i].what, form, rc, off, o, bl, wl);
+        CHECK(form && ok);
+        memset(&rec, 0, sizeof(rec));
+        off = rr;
+        CHECK(parse_resource_record_flat(m, o, &off, &a, &rec, &t) != 0);      /* no message to point into */
+        /* a pointer outside the message, and one that points at itself: refused */
+        uint8_t bad[256];
+        memcpy(bad, m, o);
+        size_t pp = rdl_at + 2 + C[i].hl;
+        bad[pp] = 0xC0 | 0x3F; bad[pp + 1] = 0xFF;
+        memset(&rec, 0, sizeof(rec));
+        off = rr;
+        CHECK(parse_resource_record(bad, o, &off, &a, &rec, &t) != 0);
+        bad[pp] = (uint8_t)(0xC0 | (pp >> 8)); bad[pp + 1] = (uint8_t)pp;
+        memset(&rec, 0, sizeof(rec));
+        off = rr;
+        CHECK(parse_resource_record(bad, o, &off, &a, &rec, &t) != 0);
+        /* written out: the RDATA as it is (no copy) */
+        uint8_t plain[300];
+        size_t po = 0;
+        memcpy(plain, m, rdl_at + 2); po = rdl_at + 2;
+        memcpy(plain + po, want, wl); po += wl;
+        plain[rdl_at] = (uint8_t)(wl >> 8); plain[rdl_at + 1] = (uint8_t)wl;
+        CHECK(dns_rdata_message_form(C[i].type, plain, po, rdl_at + 2, wl, &a, &ml) == plain + rdl_at + 2 && ml == wl);
+        zone_arena_destroy(&a);
+    }
+    /* a type without such names, and RDATA too short to reach one: as it is */
+    zone_arena_t a;
+    zone_arena_init(&a);
+    static const uint8_t ar[] = { 192, 0, 2, 1 };
+    size_t ml = 0;
+    CHECK(dns_rdata_message_form(1, ar, sizeof(ar), 0, 4, &a, &ml) == ar && ml == 4);
+    static const uint8_t ip[] = { 10, 3 };
+    CHECK(dns_rdata_message_form(45, ip, sizeof(ip), 0, 2, &a, &ml) == ip);
+    static const uint8_t hip[] = { 1, 2, 0, 1 };
+    CHECK(dns_rdata_message_form(55, hip, sizeof(hip), 0, 4, &a, &ml) == hip && dns_rdata_message_form(55, hip, 3, 0, 3, &a, &ml) == hip);
+    static const uint8_t a6[] = { 0 };
+    CHECK(dns_rdata_message_form(38, a6, 1, 0, 1, &a, &ml) == a6);
+    zone_arena_destroy(&a);
+    /* A6 as BIND 9.20 fromwire_in_a6() takes it (RFC 2874 3.1.1): prefix 0-128, a suffix of 16 - prefix / 8 octets with no bit inside the prefix,
+     * an uncompressed prefix name for a prefix above 0 */
+    static const struct { uint8_t rd[24]; size_t len; bool ok; } A6[] = {
+        { { 0, 0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, 17, true },     /* prefix 0: the whole address, no name */
+        { { 0, 0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0 }, 18, false }, /* prefix 0 and one octet more */
+        { { 129 }, 1, false },
+        { { 0 }, 0, false },
+        { { 65, 0x7f, 0, 0, 0, 0, 0, 0, 1, 1, 'p', 0 }, 12, true },                     /* 65: 8 octets, the top bit is the prefix's */
+        { { 65, 0x80, 0, 0, 0, 0, 0, 0, 1, 1, 'p', 0 }, 12, false },
+        { { 65, 0x7f, 0, 0, 0, 0, 0, 0, 1, 0xC0, 0 }, 11, false },                      /* a pointer */
+        { { 65, 0x7f, 0, 0, 0, 0, 0, 0 }, 8, false },                                   /* the suffix cut short */
+        { { 128, 1, 'p', 0 }, 4, true },                                                /* 128: no suffix */
+        { { 128, 1, 'p', 0, 9 }, 5, false },
+    };
+    for (size_t i = 0; i < sizeof(A6) / sizeof(A6[0]); i++) {
+        const char *why = NULL;
+        bool ok = dns_rdata_structure_check(38, A6[i].rd, A6[i].len, &why) == DNS_RDF_OK;
+        if (ok != A6[i].ok) printf("  A6 case %zu: %s\n", i, why ? why : "accepted");
+        CHECK(ok == A6[i].ok);
+    }
+}
+
 static void test_char_string_nul(void) {
     printf("[TEST] character-strings with a NUL octet (D16-1) and the generic form parser (D16-2)...\n");
     zone_arena_t a;
@@ -3988,6 +4110,213 @@ static void test_strict_hex_and_rrsig_times(void) {
     CHECK(ser_rdata(46, leap, 9, b1, sizeof(b1), &r1, &l1) == 0 && r1[12] == 0xFF && r1[15] == 0xFF);
 }
 
+/* ------------------------------------------------------------------ KEY / DNSKEY / RKEY / CDNSKEY / RRSIG / SIG as BIND 9.20 decodes them */
+/* RFC 4034 appendix A.1.1 and BIND 9.20.30 key_25.c / rrsig_46.c / sig_24.c / rdata.c check_private(); every expected result was measured
+ * with named-checkzone 9.20 and dig 9.20.30 (bad label type, disallowed, name too long, FORMERR, unexpected end, extra input data) */
+static int kt_hex(const char *h, uint8_t *out) {
+    int n = 0;
+    for (; h[0] && h[1]; h += 2) { unsigned v; sscanf(h, "%2x", &v); out[n++] = (uint8_t)v; }
+    return n;
+}
+
+/* OpenSSL's own answer for check_private() of algorithm 254: d2i_ASN1_OBJECT() takes exactly a[0] octets after the length octet */
+static bool kt_openssl_oid(const uint8_t *a, size_t n) {
+    if (n < 1 || (size_t)a[0] + 1 > n) return false;
+    const unsigned char *in = a + 1;
+    ASN1_OBJECT *o = d2i_ASN1_OBJECT(NULL, &in, a[0]);
+    ERR_clear_error();
+    if (!o) return false;
+    ASN1_OBJECT_free(o);
+    return in - a == (long)a[0] + 1;
+}
+
+static void test_key_sig_bind_rules(void) {
+    printf("[TEST] KEY / DNSKEY / RRSIG / SIG RDATA as BIND 9.20 decodes them (RFC 4034 appendix A.1.1)...\n");
+    static const struct { const char *area; dns_bind_wire_t r253, r254; } priv[] = {
+        { "00", DNS_BW_OK, DNS_BW_FORMERR },                                   /* root name; OID of length 0 */
+        { "076578616d706c65000102", DNS_BW_OK, DNS_BW_FORMERR },
+        { "076578616d706c65", DNS_BW_END, DNS_BW_FORMERR },                    /* the name does not end */
+        { "c00c", DNS_BW_DISALLOWED, DNS_BW_FORMERR },                         /* RFC 4034 A.1.1: MUST NOT be compressed */
+        { "40", DNS_BW_BADLABEL, DNS_BW_FORMERR },
+        { "80", DNS_BW_BADLABEL, DNS_BW_FORMERR },
+        { "05616263", DNS_BW_END, DNS_BW_FORMERR },
+        { "0506032a8648", DNS_BW_END, DNS_BW_OK },                             /* 1.2.840 */
+        { "0506032a8648abcd", DNS_BW_BADLABEL, DNS_BW_OK },                         /* the key after the OID */
+        { "0606032a864800", DNS_BW_END, DNS_BW_FORMERR },                      /* the length octet says more than the OID */
+        { "0506032a8680", DNS_BW_END, DNS_BW_FORMERR },                        /* last octet with the high bit */
+        { "040602802a", DNS_BW_END, DNS_BW_FORMERR },                          /* a subidentifier starting with 0x80 */
+        { "03050100", DNS_BW_END, DNS_BW_FORMERR },                            /* tag 5 (NULL) */
+        { "0526032a8648", DNS_BW_END, DNS_BW_OK },                             /* constructed: OpenSSL takes it */
+        { "0546032a8648", DNS_BW_END, DNS_BW_OK },                             /* application class: OpenSSL takes it */
+        { "061f06032a8648", DNS_BW_END, DNS_BW_OK },                           /* tag 6 in the high form */
+        { "071f8006032a8648", DNS_BW_END, DNS_BW_OK },
+        { "0606810 32a8648", DNS_BW_END, DNS_BW_OK },                          /* long form length (the space is skipped below) */
+        { "0706820003" "2a8648", DNS_BW_END, DNS_BW_OK },
+        { "0506802a8648", DNS_BW_END, DNS_BW_FORMERR },                        /* indefinite, primitive */
+        { "0726802a86480000", DNS_BW_END, DNS_BW_FORMERR },                    /* indefinite, constructed: no content */
+        { "0906032a8648", DNS_BW_END, DNS_BW_FORMERR },
+        { "020600", DNS_BW_END, DNS_BW_FORMERR },
+        { "01", DNS_BW_END, DNS_BW_FORMERR },
+        { "0106", DNS_BW_END, DNS_BW_FORMERR },
+        { "050603818048", DNS_BW_END, DNS_BW_OK },
+        { "0506032a8000", DNS_BW_END, DNS_BW_FORMERR },
+    };
+    for (size_t i = 0; i < sizeof(priv) / sizeof(priv[0]); i++) {
+        char h[64];
+        size_t w = 0;
+        for (const char *s = priv[i].area; *s && w + 1 < sizeof(h); s++) if (*s != ' ') h[w++] = *s;
+        h[w] = '\0';
+        uint8_t a[64];
+        int n = kt_hex(h, a);
+        CHECK(dns_dnssec_private_area_check(253, a, (size_t)n) == priv[i].r253);
+        CHECK(dns_dnssec_private_area_check(254, a, (size_t)n) == priv[i].r254);
+        CHECK(kt_openssl_oid(a, (size_t)n) == (priv[i].r254 == DNS_BW_OK));
+        CHECK(dns_dnssec_private_area_check(13, a, (size_t)n) == DNS_BW_OK);
+    }
+    /* a name of 255 octets passes, of 256 is "name too long" before the end of the octets is looked at (BIND name.c) */
+    {
+        uint8_t a[300];
+        size_t p = 0;
+        for (int l = 0; l < 3; l++) { a[p++] = 63; memset(a + p, 'a', 63); p += 63; }
+        a[p++] = 61; memset(a + p, 'a', 61); p += 61; a[p++] = 0;
+        CHECK(p == 255 && dns_dnssec_private_area_check(253, a, p) == DNS_BW_OK);
+        a[192] = 62; a[255] = 0;                                   /* 256 octets with the root */
+        CHECK(dns_dnssec_private_area_check(253, a, 256) == DNS_BW_TOOLONG);
+        CHECK(dns_dnssec_private_area_check(253, a, 255) == DNS_BW_END);
+        a[192] = 63;                                               /* too long at that label: before the end of the octets is looked at */
+        CHECK(dns_dnssec_private_area_check(253, a, 200) == DNS_BW_TOOLONG);
+    }
+    /* the OID rule is OpenSSL's: compared over every area of 1 and 2 octets, the areas of 3 octets with a short length octet, and
+     * areas made of DER-like pieces (tags, lengths, contents) */
+    {
+        uint8_t a[16];
+        size_t mism = 0, cases = 0;
+        for (unsigned x = 0; x < 256; x++) {
+            a[0] = (uint8_t)x;
+            cases++; mism += (dns_dnssec_private_area_check(254, a, 1) == DNS_BW_OK) != kt_openssl_oid(a, 1);
+            for (unsigned y = 0; y < 256; y++) {
+                a[1] = (uint8_t)y;
+                cases++; mism += (dns_dnssec_private_area_check(254, a, 2) == DNS_BW_OK) != kt_openssl_oid(a, 2);
+            }
+        }
+        for (unsigned x = 0; x < 3; x++)
+            for (unsigned y = 0; y < 65536; y++) {
+                a[0] = (uint8_t)x; a[1] = (uint8_t)(y >> 8); a[2] = (uint8_t)y;
+                cases++; mism += (dns_dnssec_private_area_check(254, a, 3) == DNS_BW_OK) != kt_openssl_oid(a, 3);
+            }
+        static const uint8_t tags[] = { 0x06, 0x26, 0x46, 0x86, 0xc6, 0x1f, 0x3f, 0x05, 0x00, 0x07, 0x16 };
+        static const uint8_t lens[] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x80, 0x81, 0x82, 0x84, 0x88, 0x89, 0xff, 0x7f };
+        static const uint8_t body[] = { 0x00, 0x01, 0x2a, 0x7f, 0x80, 0x81, 0x86, 0xff, 0x06, 0x03 };
+        uint32_t seed = 0x9e3779b9u;
+        for (int it = 0; it < 400000; it++) {
+            seed = seed * 1664525u + 1013904223u;
+            size_t n = 2 + (seed >> 28) % 11;
+            a[0] = (uint8_t)((seed >> 8) % 3 == 0 ? (seed >> 12) % 16 : n - 1);
+            a[1] = tags[(seed >> 4) % sizeof(tags)];
+            size_t k = 2;
+            if (a[1] == 0x1f || a[1] == 0x3f) { seed = seed * 1664525u + 1013904223u; a[k++] = (seed & 1) ? 0x06 : (uint8_t)(0x80 | (seed >> 9 & 0x7f)); }
+            seed = seed * 1664525u + 1013904223u;
+            if (k < n) a[k++] = lens[(seed >> 5) % sizeof(lens)];
+            while (k < n) { seed = seed * 1664525u + 1013904223u; a[k++] = body[(seed >> 7) % sizeof(body)]; }
+            cases++; mism += (dns_dnssec_private_area_check(254, a, n) == DNS_BW_OK) != kt_openssl_oid(a, n);
+        }
+        CHECK(mism == 0);
+        if (mism) printf("  OID rule and OpenSSL differ in %zu of %zu cases\n", mism, cases);
+    }
+    /* the whole RDATA of each type, from the wire */
+    static const struct { uint16_t type; const char *rd; dns_bind_wire_t r; dns_bw_part_t pt; } rr[] = {
+        { 48, "0100030d", DNS_BW_END, DNS_BWP_AREA },                          /* DNSKEY without a key */
+        { 48, "010003", DNS_BW_END, DNS_BWP_FIXED },
+        { 48, "010003fd40", DNS_BW_BADLABEL, DNS_BWP_PRIVATE },
+        { 48, "010003fdc00c", DNS_BW_DISALLOWED, DNS_BWP_PRIVATE },
+        { 48, "010003fe0506032a8680", DNS_BW_FORMERR, DNS_BWP_PRIVATE },
+        { 48, "010003fd076578616d706c65000102", DNS_BW_OK, DNS_BWP_PRIVATE },
+        { 48, "c10003fd", DNS_BW_END, DNS_BWP_AREA },                          /* no "no key" for DNSKEY */
+        { 60, "010003fd40", DNS_BW_BADLABEL, DNS_BWP_PRIVATE },
+        { 25, "c10003fd", DNS_BW_OK, DNS_BWP_FIXED },                          /* KEY of no key */
+        { 25, "c10003fd0102", DNS_BW_EXTRADATA, DNS_BWP_NOKEY },
+        { 25, "0100030d", DNS_BW_END, DNS_BWP_AREA },
+        { 25, "010003fe0506032a8680", DNS_BW_FORMERR, DNS_BWP_PRIVATE },
+        { 57, "000003fd40", DNS_BW_BADLABEL, DNS_BWP_PRIVATE },                /* RKEY */
+        { 57, "010003080102", DNS_BW_FORMERR, DNS_BWP_FLAGS },
+        { 57, "000003080102", DNS_BW_OK, DNS_BWP_PRIVATE },
+        { 46, "00100d0300000e107259f0005e0be100000102646b047465737400", DNS_BW_FORMERR, DNS_BWP_AREA },   /* RRSIG without a signature */
+        { 46, "00100d0300000e107259f0005e0be100000102646b04746573740001", DNS_BW_OK, DNS_BWP_PRIVATE },
+        { 46, "00100d0000000e107259f0005e0be100000102646b04746573740001", DNS_BW_FORMERR, DNS_BWP_LABELS }, /* 3 labels, Labels 0 */
+        { 46, "00100d0200000e107259f0005e0be100000102646b04746573740001", DNS_BW_OK, DNS_BWP_PRIVATE },  /* Labels + 1 = 3 */
+        { 46, "00100d0300000e107259f0005e0be1000001c00c01", DNS_BW_DISALLOWED, DNS_BWP_NAME },
+        { 46, "00100d0300000e107259f0005e0be100000102646b",  DNS_BW_END, DNS_BWP_NAME },
+        { 46, "00100d0300000e107259f0005e0be10000", DNS_BW_END, DNS_BWP_FIXED },
+        { 46, "0010fd0300000e107259f0005e0be100000102646b047465737400" "40", DNS_BW_BADLABEL, DNS_BWP_PRIVATE },
+        { 46, "0010fe0300000e107259f0005e0be100000102646b047465737400" "0506032a8680", DNS_BW_FORMERR, DNS_BWP_PRIVATE },
+        { 24, "00100d0300000e107259f0005e0be100000102646b047465737400", DNS_BW_END, DNS_BWP_AREA },       /* SIG without a signature */
+        { 24, "0010fd0300000e107259f0005e0be100000102646b047465737400" "40", DNS_BW_BADLABEL, DNS_BWP_PRIVATE },
+        { 24, "00100d0300000e107259f0005e0be1000001c00c01", DNS_BW_DISALLOWED, DNS_BWP_NAME },
+        { 16, "00", DNS_BW_OK, DNS_BWP_FIXED },
+    };
+    for (size_t i = 0; i < sizeof(rr) / sizeof(rr[0]); i++) {
+        uint8_t rd[128];
+        int n = kt_hex(rr[i].rd, rd);
+        dns_bw_part_t pt = (dns_bw_part_t)-1;
+        dns_bind_wire_t r = dns_dnssec_rdata_bind_check(rr[i].type, rd, (size_t)n, false, &pt);
+        if (r != rr[i].r || pt != rr[i].pt) printf("  case %zu (type %u %s): result %d part %d\n", i, rr[i].type, rr[i].rd, (int)r, (int)pt);
+        CHECK(r == rr[i].r && pt == rr[i].pt);
+        const char *why = NULL;
+        CHECK((dns_rdata_structure_check(rr[i].type, rd, (size_t)n, &why) == DNS_RDF_OK) == (rr[i].r == DNS_BW_OK || rr[i].type == 24 && rr[i].pt == DNS_BWP_NAME));
+        CHECK((dns_generic_rdata_check(rr[i].type, rd, (size_t)n) == NULL) == (rr[i].r == DNS_BW_OK));
+    }
+    /* a SIG from the wire may have a compressed signer (the decoder decompresses it, RFC 3597 4): the structure check lets it end at its pointer */
+    {
+        uint8_t rd[64];
+        int n = kt_hex("00100d0300000e107259f0005e0be1000001c00c01", rd);
+        CHECK(dns_dnssec_rdata_bind_check(24, rd, (size_t)n, true, NULL) == DNS_BW_OK);
+        n = kt_hex("00100d0300000e107259f0005e0be1000001c00c", rd);
+        CHECK(dns_dnssec_rdata_bind_check(24, rd, (size_t)n, true, NULL) == DNS_BW_END);
+        n = kt_hex("00100d0300000e107259f0005e0be1000001c0", rd);
+        CHECK(dns_dnssec_rdata_bind_check(24, rd, (size_t)n, true, NULL) == DNS_BW_END);
+    }
+    /* the texts (BIND isc_result_totext()) */
+    CHECK_STR(dns_bind_wire_text(DNS_BW_OK), "success");
+    CHECK_STR(dns_bind_wire_text(DNS_BW_END), "unexpected end of input");
+    CHECK_STR(dns_bind_wire_text(DNS_BW_BADLABEL), "bad label type");
+    CHECK_STR(dns_bind_wire_text(DNS_BW_DISALLOWED), "disallowed (by application policy)");
+    CHECK_STR(dns_bind_wire_text(DNS_BW_TOOLONG), "name too long");
+    CHECK_STR(dns_bind_wire_text(DNS_BW_FORMERR), "FORMERR");
+    CHECK_STR(dns_bind_wire_text(DNS_BW_EXTRADATA), "extra input data");
+    /* "; alg = ..." as dig 9.20.30 writes it (generic_totext_key()) */
+    {
+        static const struct { uint8_t alg; const char *key; const char *want; } cm[] = {
+            { 253, "076578616d706c65000102", "example" }, { 253, "000102", "." }, { 253, "03612e620201ff000102", "a\\.b.\\001\\255" },
+            { 253, "05222829403b000102", "\\\"\\(\\)\\@\\;" }, { 253, "0124000102", "\\$" }, { 253, "015c00", "\\\\" },
+            { 253, "40", "PRIVATEDNS" },                                               /* (malformed: the name of the algorithm) */
+            { 254, "0b06092a864886f70d01010b0102", "sha256WithRSAEncryption" }, { 254, "0b06092b06010401868d1f010102", "1.3.6.1.4.1.99999.1" },
+            { 254, "0506032a8680", "PRIVATEOID" },
+            { 1, "0102", "RSAMD5" }, { 6, "", "NSEC3DSA" }, { 7, "", "NSEC3RSASHA1" }, { 12, "", "ECCGOST" }, { 18, "", "18" }, { 200, "", "200" },
+            { 252, "", "INDIRECT" }, { 13, "", "ECDSAP256SHA256" },
+        };
+        for (size_t i = 0; i < sizeof(cm) / sizeof(cm[0]); i++) {
+            uint8_t k[64];
+            int n = kt_hex(cm[i].key, k);
+            char out[1024];
+            size_t l = dns_dnssec_alg_comment(cm[i].alg, k, (size_t)n, out, sizeof(out));
+            CHECK_STR(out, cm[i].want);
+            CHECK(l == strlen(cm[i].want));
+        }
+        char tiny[4];
+        uint8_t k[16];
+        int n = kt_hex("076578616d706c6500", k);
+        CHECK(dns_dnssec_alg_comment(253, k, (size_t)n, tiny, sizeof(tiny)) == 7 && strcmp(tiny, "exa") == 0);   /* cut off, the length it needs */
+        CHECK(dns_dnssec_alg_comment(253, k, (size_t)n, NULL, 0) == 0);
+        /* the longest name: every octet as \DDD (4 * 250 characters and the dots) */
+        uint8_t big[256];
+        size_t p = 0;
+        for (int l = 0; l < 3; l++) { big[p++] = 63; memset(big + p, 0x01, 63); p += 63; }
+        big[p++] = 61; memset(big + p, 0x01, 61); p += 61; big[p++] = 0;
+        char out[1024];
+        CHECK(dns_dnssec_alg_comment(253, big, p, out, sizeof(out)) == 4 * 250 + 3);
+    }
+}
+
 int main(void) {
     printf("=== Starting Wire / Utility Helper Tests ===\n");
     test_strict_hex_and_rrsig_times();
@@ -4187,7 +4516,9 @@ int main(void) {
     test_serialize_exact_fit_base64();
     test_serialize_nsec3_hash_length();
     test_edns_info_reset();
+    test_message_rdata_decompression();
     test_char_string_nul();
+    test_key_sig_bind_rules();
     printf("[*] Final checks: %d checks, %d failed\n", g_checks, g_failed);
     if (g_failed) {
         printf("=== Wire / Utility Helper Tests FAILED ===\n");

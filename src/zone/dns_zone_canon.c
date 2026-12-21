@@ -97,3 +97,77 @@ zone_canon_status_t zone_canon_zonemd_set(const zone_arena_t *arena, const char 
     *n_out = n;
     return ZONE_CANON_OK;
 }
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* wire form                                                                                                       */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+size_t zone_canon_wire_name_len(const uint8_t *buf, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        uint8_t l = buf[i];
+        if (l == 0) return i + 1;
+        if (l > 63 || i + 1 + (size_t)l > len || i + 1 + (size_t)l > 254) return 0;
+        i += 1 + (size_t)l;
+    }
+    return 0;
+}
+
+static size_t wire_label_offsets(const uint8_t *n, size_t len, uint16_t *offs) {
+    size_t cnt = 0, i = 0;
+    while (i < len && n[i] != 0 && cnt < 128) {
+        offs[cnt++] = (uint16_t)i;
+        i += 1 + (size_t)n[i];
+    }
+    return cnt;
+}
+
+static inline uint8_t lc(uint8_t c) { return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c; }
+
+/* RFC 4034 section 6.1: the labels from the last one; an absent label (the shorter name) sorts first */
+int zone_canon_name_wire_cmp(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen) {
+    uint16_t ao[128], bo[128];
+    size_t na = wire_label_offsets(a, alen, ao), nb = wire_label_offsets(b, blen, bo);
+    size_t i = na, j = nb;
+    while (i > 0 && j > 0) {
+        const uint8_t *la = a + ao[i - 1], *lb = b + bo[j - 1];
+        size_t x = la[0], y = lb[0], m = x < y ? x : y;
+        for (size_t k = 0; k < m; k++) {
+            uint8_t ca = lc(la[1 + k]), cb = lc(lb[1 + k]);
+            if (ca != cb) return ca < cb ? -1 : 1;
+        }
+        if (x != y) return x < y ? -1 : 1;
+        i--;
+        j--;
+    }
+    if (i == j) return 0;
+    return i < j ? -1 : 1;
+}
+
+int zone_canon_wire_cmp(const void *pa, const void *pb) {
+    const zone_canon_wire_t *x = pa, *y = pb;
+    size_t xo = zone_canon_wire_name_len(x->wire, x->len), yo = zone_canon_wire_name_len(y->wire, y->len);
+    int c = zone_canon_name_wire_cmp(x->wire, xo, y->wire, yo);
+    if (c != 0) return c;
+    uint16_t xt = (uint16_t)(((unsigned)x->wire[xo] << 8) | x->wire[xo + 1]), yt = (uint16_t)(((unsigned)y->wire[yo] << 8) | y->wire[yo + 1]);
+    if (xt != yt) return xt < yt ? -1 : 1;
+    uint16_t xc = (uint16_t)(((unsigned)x->wire[xo + 2] << 8) | x->wire[xo + 3]), yc = (uint16_t)(((unsigned)y->wire[yo + 2] << 8) | y->wire[yo + 3]);
+    if (xc != yc) return xc < yc ? -1 : 1;
+    size_t lx = x->len - (xo + 10), ly = y->len - (yo + 10);
+    int m = memcmp(x->wire + xo + 10, y->wire + yo + 10, lx < ly ? lx : ly);
+    if (m != 0) return m;
+    return lx < ly ? -1 : (lx > ly ? 1 : 0);
+}
+
+bool zone_canon_wire_digest(const zone_canon_wire_t *rrs, size_t n, uint8_t halg, uint8_t *md, unsigned int *md_len) {
+    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
+    if (!mdctx) return false;
+    bool ok = EVP_DigestInit_ex(mdctx, halg == 1 ? EVP_sha384() : EVP_sha512(), NULL) == 1;
+    for (size_t i = 0; ok && i < n; i++) {
+        if (i > 0 && zone_canon_wire_cmp(&rrs[i - 1], &rrs[i]) == 0) continue;   /* RFC 8976 section 3.3.1.1: a duplicate is included once */
+        ok = EVP_DigestUpdate(mdctx, rrs[i].wire, rrs[i].len) == 1;
+    }
+    if (ok) ok = EVP_DigestFinal_ex(mdctx, md, md_len) == 1;
+    EVP_MD_CTX_free(mdctx);
+    return ok;
+}

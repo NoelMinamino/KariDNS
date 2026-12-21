@@ -121,12 +121,12 @@ zone_case srv_port    1 "SRV port '70000' out of range (0-65535)" '_s._tcp SRV 1
 zone_case naptr_short 1 "NAPTR record requires 6 fields" 'n NAPTR 1 2 "u" "E2U+sip"'
 zone_case naptr_order 1 "NAPTR order '70000' out of range (0-65535)" 'n NAPTR 70000 1 "u" "E2U+sip" "!^.*$!sip:a@b!" .'
 zone_case naptr_pref  1 "NAPTR preference '70000' out of range (0-65535)" 'n NAPTR 1 70000 "u" "E2U+sip" "!^.*$!sip:a@b!" .'
-zone_case naptr_flags 1 "must contain only [A-Za-z0-9] characters" 'n NAPTR 1 1 "X!" "E2U+sip" "!^.*$!sip:a@b!" .'
-zone_case naptr_both  1 "sets both a regexp and a non-root replacement" 'n NAPTR 1 1 "u" "E2U+sip" "!^.*$!sip:a@b!" x.z.example.'
+zone_case naptr_flags 0 "must contain only [A-Za-z0-9] characters" 'n NAPTR 1 1 "X!" "E2U+sip" "!^.*$!sip:a@b!" .'
+zone_case naptr_both  0 "sets both a regexp and a non-root replacement" 'n NAPTR 1 1 "u" "E2U+sip" "!^.*$!sip:a@b!" x.z.example.'
 zone_case caa_short   1 "CAA record requires 3 fields" 'c CAA 0 issue'
 zone_case caa_flags   1 "CAA flags '300' out of range (0-255)" 'c CAA 300 issue "x"'
 zone_case caa_tag     1 "CAA tag has a character other than a letter or a digit" 'c CAA 0 bad-tag! "x"'   # (the tag is a plain token: a quoted one is refused before, as in BIND)
-zone_case caa_crit    1 "unknown tag 'foo' with the critical flag set" 'c CAA 128 foo "x"'
+zone_case caa_crit    0 "unknown tag 'foo' with the critical flag set" 'c CAA 128 foo "x"'
 zone_case sshfp_short 1 "SSHFP fingerprint does not have the size of its type" 's SSHFP 1 1'   # (no fingerprint: BIND takes that only for fp_type 0 and unknown types)
 zone_case sshfp_empty 0 "uses fp_type '0'" 's SSHFP 1 0'
 zone_case sshfp_one   1 "" 's SSHFP 1'
@@ -149,7 +149,9 @@ zone_case unserial    1 "SRV port '70000' out of range (0-65535)" '_s._tcp SRV 1
 zone_case caa_bits    0 "sets undefined flag bits (0x01)" 'c CAA 1 issue "x"'
 zone_case caa_unknown 0 "has unrecognized tag 'foo'" 'c CAA 0 foo "x"'
 zone_case n3p_iter    0 "iterations 10; the iteration count MUST be 0 (RFC 9276 section 3.1)" '@ NSEC3PARAM 1 0 10 -'
-zone_case n3p_alg     0 "only 1 (SHA-1) is defined (RFC 5155 section 4.1.1)" '@ NSEC3PARAM 2 0 0 -'
+zone_case n3p_alg     1 "no NSEC3PARAM at 'z.example.' has a supported hash algorithm" '@ NSEC3PARAM 2 0 0 -'   # (BIND 9.20: not loaded)
+zone_case n3p_alg_and1 0 "only 1 (SHA-1) is defined (RFC 5155 section 4.1.1)" '@ NSEC3PARAM 2 0 0 -
+@ NSEC3PARAM 1 0 0 -'
 zone_case n3p_salt    0 "uses salt AABB; operators SHOULD NOT use a salt (RFC 9276 section 3.1)" '@ NSEC3PARAM 1 0 0 AABB'
 zone_case n3p_nochain 0 "has no NSEC3 RRs with the parameters of the NSEC3PARAM the server uses" '@ NSEC3PARAM 1 0 0 -'
 zone_case zonemd_apex 0 "is not at the zone apex" 'zm ZONEMD 1 1 1 AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899'
@@ -160,7 +162,7 @@ zone_case lp_owner_abs 0 "LP record 'l.z.example.': the FQDN is the owner name i
 zone_case lp_owner_gen 0 "LP record 'l.z.example.': the FQDN is the owner name itself" 'l LP \# 15 000a 016c 017a 076578616d706c65 00'
 zone_case lp_other    0 "0 error(s), 0 warning(s)" 'l LP 10 l64.z.example.'
 # 0.7: the structure of the RDATA (the server does not load such a zone)
-zone_case tlsa_len    1 "TLSA data does not have the size of its matching type" 't TLSA 3 1 1 AABB'
+zone_case tlsa_len    0 "the data of matching type 1 is 2 octets, not 32" 't TLSA 3 1 1 AABB'
 zone_case hinfo_three 1 "HINFO requires exactly 2 parameters" 'h HINFO "a" "b" "c"'
 zone_case svcb_nda    1 "no-default-alpn without alpn (RFC 9460 7.1.1)" 's SVCB 1 . no-default-alpn'
 # BIND's check-svcb (RFC 9460 2.4.2, RFC 9461 4.1 / 5) and dohpath (RFC 9461 5): errors of the line, with a message that says the rule
@@ -178,7 +180,7 @@ zone_case apl_good    0 "0 error(s), 0 warning(s)" 'a APL 1:192.0.2.0/24 !2:2001
 zone_case apl_empty   0 "0 error(s), 0 warning(s)" 'a APL'
 # invalid data that the text form used to take (RFC 1183 3.1, RFC 1712 3, RFC 4034 3.2 / 4.2, RFC 7477 2.1.1, RFC 2874 3.1.1)
 zone_case x25_alpha   1 "X25 needs one address of at least 4 decimal digits" 'a X25 "31106abc"'
-zone_case gpos_text   1 "GPOS needs three decimal numbers" 'a GPOS x y z'
+zone_case gpos_text   0 "is not a decimal number" 'a GPOS x y z'
 zone_case gpos_range  0 "0 error(s)" 'a GPOS -32.6882 116.8652 10.0'   # (the example of RFC 1712 has no range to refuse)
 zone_case nsec_type   1 "NSEC type bit map names a type" 'a NSEC next.z.example. A BOGUSTYPE'
 zone_case rrsig_type  1 "RRSIG / SIG type covered is not a type mnemonic" 'a RRSIG BOGUSTYPE 13 2 3600 20300101000000 20200101000000 12345 z.example. AAAA'
@@ -187,10 +189,10 @@ zone_case a6_noname   1 "A6 needs the prefix length" 'a A6 64 ::1:2:3:4'
 zone_case a6_good     0 "0 error(s)" 'a A6 128 prefix.z.example.'
 
 # ---- DNSSEC parameter errors -------------------------------------------------------------------------
-zone_case n3p_optout  1 "MUST be ignored (RFC 5155 section 4.1.2), so the server ignores it" '@ NSEC3PARAM 1 1 0 -'
-zone_case n3p_flags   1 "has Flags 2; the Flags field must be 0" '@ NSEC3PARAM 1 2 0 -'
-zone_case n3p_unusable 1 "None of the 1 NSEC3PARAM RRs of zone 'z.example.' is usable" '@ NSEC3PARAM 1 1 0 -'
-zone_case n3p_high    1 "iterations value is excessively high" '@ NSEC3PARAM 1 0 150 -'   # (above 150 the zone is refused: run_karicheck_low_l4_test.sh)
+zone_case n3p_optout  0 "MUST be ignored (RFC 5155 section 4.1.2), so the server ignores it" '@ NSEC3PARAM 1 1 0 -'
+zone_case n3p_flags   0 "has Flags 2; the Flags field must be 0" '@ NSEC3PARAM 1 2 0 -'
+zone_case n3p_unusable 0 "None of the 1 NSEC3PARAM RRs of zone 'z.example.' is usable" '@ NSEC3PARAM 1 1 0 -'
+zone_case n3p_high    0 "iterations value is excessively high" '@ NSEC3PARAM 1 0 150 -'   # (a warning, as BIND 9.20; above 150: run_karicheck_low_l4_test.sh)
 
 # ---- NSEC3 chains (K-05): checked once per chain, against the NSEC3PARAM the server uses ------------------
 N3A='0p9mhaveqvm6t7vbl5lop2u3t2rp3tom'
@@ -215,12 +217,14 @@ for pat in "the iteration count MUST be 0" "uses a salt; operators SHOULD NOT us
     if [ "$n" -eq 1 ]; then PASS=$((PASS + 1)); else echo "  FAIL [zone:n3_once]: '$pat' printed $n times for the chain"; FAIL=$((FAIL + 1)); fi
 done
 
-# ---- glue (K-02): NS targets need an address, MX/SRV targets only get a warning ---------------------------
-zone_case ns_noaddr   1 "In-bailiwick NS target 'ns2.z.example.' lacks A/AAAA glue record" '@ NS ns2.z.example.'
+# ---- glue (K-02): apex NS targets need an address (an error, as BIND 9.20), a delegation's glue and MX/SRV targets only get a warning ----
+zone_case ns_noaddr   1 "NS target 'ns2.z.example.' of the apex of zone 'z.example.' has no A/AAAA record" '@ NS ns2.z.example.'
 zone_case mx_noaddr   0 "In-bailiwick MX target 'mail.z.example.' has no A/AAAA record in zone 'z.example.'" '@ MX 10 mail.z.example.'
 zone_case srv_noaddr  0 "In-bailiwick SRV target 'sip.z.example.' has no A/AAAA record" '_sip._tcp SRV 10 60 5060 sip.z.example.'
-# the same name as MX target first and NS target later: the NS error is still reported
-zone_case mx_then_ns  1 "In-bailiwick NS target 'x.z.example.' lacks A/AAAA glue record" '@ MX 10 x.z.example.
+# the same name as MX target first and NS target later: the NS finding is still reported (a delegation: a warning)
+zone_case mx_then_ns  0 "In-bailiwick NS target 'x.z.example.' of delegation 'sub.z.example.' lacks A/AAAA glue record" '@ MX 10 x.z.example.
+sub NS x.z.example.'
+zone_case ns_then_deleg 1 "In-bailiwick NS target 'x.z.example.' of delegation 'sub.z.example.' lacks A/AAAA glue record" '@ NS x.z.example.
 sub NS x.z.example.'
 zone_case ns_once     1 "0 warning(s)" '@ NS ns2.z.example.'
 

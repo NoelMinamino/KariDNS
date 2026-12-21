@@ -43,6 +43,7 @@ page karidns-tapstat.md 1 karidns-tapstat
 page karidns-dbloader.md 8 karidns-dbloader
 page karidns-zone.md 8 karidns-zone
 page karidns-signer.md 8 karidns-signer
+page karidns-signzone.md 8 karidns-signzone
 page karidns-webadmin.md 8 karidns-webadmin --synopsis 'karidns-webadmin [-c config] [--check]' \
     --synopsis 'karidns-webadmin [-c config] --create-admin NAME [--bootstrap-conninfo-file FILE]' \
     --synopsis 'karidns-webadmin [-c config] --rotate-totp-key [--bootstrap-conninfo-file FILE]' --synopsis 'karidns-webadmin --version | -h | --help'

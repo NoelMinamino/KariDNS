@@ -152,14 +152,26 @@ view v { match-clients { any; }; check-names primary ignore;
 EOF
 expect_zones "a view's check-names replaces options'" 1 "$W/c4.conf" "points to CNAME target"
 expect_absent "view check-names ignore" "not a valid host name"
-printf '$TTL 300\n$ORIGIN ig.test.\n@ IN SOA ns1 hostmaster 1 3600 600 86400 60\n@ IN NS ns1.ig.test.\n@ IN MX 10 mail.ig.test.\n@ IN MX 20 mail2\n' > "$W/ig.zone"
+# BIND 9.20 (named-checkzone and named 9.20.31, measured): an apex NS target in the zone without an address is an error, also with
+# check-integrity no ("has no address records", the zone is not loaded); a delegation without glue is a warning of check-integrity
+printf '$TTL 300\n$ORIGIN ig.test.\n@ IN SOA ns1 hostmaster 1 3600 600 86400 60\n@ IN NS ns1.ig.test.\n@ IN MX 10 mail.ig.test.\n@ IN MX 20 mail2\nsub IN NS ns.sub.ig.test.\n' > "$W/ig.zone"
 cat > "$W/c5.conf" <<EOF
 options { not-ready-answer servfail; directory "$W"; };
 zone "ig.test" { type master; file "$W/ig.zone"; };
 EOF
-expect_zones "an NS with no glue is an error by default" 1 "$W/c5.conf" "In-bailiwick NS target 'ns1\.ig\.test\.' lacks A/AAAA glue"
+expect_zones "an apex NS with no address is an error, a delegation without glue and an MX without address are warnings" 1 "$W/c5.conf" \
+    "^\[ERROR\] NS target 'ns1\.ig\.test\.' of the apex of zone 'ig\.test\.' has no A/AAAA record" \
+    "^\[WARNING\] In-bailiwick NS target 'ns\.sub\.ig\.test\.' of delegation 'sub\.ig\.test\.' lacks A/AAAA glue" "^\[WARNING\] In-bailiwick MX target"
 sed 's/options { not-ready-answer servfail; directory "\(.*\)"; };/options { not-ready-answer servfail; directory "\1"; check-integrity no; };/' "$W/c5.conf" > "$W/c6.conf"
-expect_zones "check-integrity no: the missing glue and MX addresses are not looked for" 0 "$W/c6.conf" "\[OK\] Zone .* is valid\."
+expect_zones "check-integrity no: the glue of the delegation and the MX addresses are not looked for, the apex NS target still is" 1 "$W/c6.conf" \
+    "^\[ERROR\] NS target 'ns1\.ig\.test\.' of the apex"
+expect_absent "check-integrity no: no glue or MX finding" "In-bailiwick"
+printf '$TTL 300\n$ORIGIN igd.test.\n@ IN SOA ns1 hostmaster 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\nsub IN NS ns.sub.igd.test.\n' > "$W/igd.zone"
+cat > "$W/c5d.conf" <<EOF
+options { not-ready-answer servfail; directory "$W"; };
+zone "igd.test" { type master; file "$W/igd.zone"; };
+EOF
+expect_zones "a delegation without glue alone: exit 0, as named-checkzone 9.20" 0 "$W/c5d.conf" "^\[WARNING\] In-bailiwick NS target 'ns\.sub\.igd\.test\.' of delegation"
 mkconf "$W/c7.conf" "check-sibling no; check-svcb no; check-spf ignore;"
 expect_check "check-sibling and check-spf: read, with a note that they have no effect (check-svcb has effect)" 0 "$W/c7.conf" \
     "check-sibling is accepted, no effect in KariDNS" "check-spf is accepted"

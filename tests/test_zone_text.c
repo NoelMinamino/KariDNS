@@ -95,7 +95,7 @@ static char *write_text(const zone_arena_t *a, const char *apex, dzt_format_t fm
     return s.p;
 }
 
-static bool parse_bind(const char *text, zone_arena_t *a, char *err, size_t errlen) {
+static bool parse_bind_ctx(const char *text, zone_arena_t *a, char *err, size_t errlen, bool pdns_svc_names) {
     zone_arena_init(a);
     char *buf = strdup(text);
     if (!buf || zone_arena_add_file(a, buf, strdup(text), strdup("test")) != 0) {
@@ -108,10 +108,14 @@ static bool parse_bind(const char *text, zone_arena_t *a, char *err, size_t errl
     memset(&ctx, 0, sizeof(ctx));
     ctx.default_origin = ".";
     ctx.err_out = &perr;
+    ctx.pdns_svc_names = pdns_svc_names;
     int rc = parse_zone_fast(buf, strlen(buf), a, &ctx);
     if (rc < 0) snprintf(err, errlen, "%s", perr.error_message ? perr.error_message : "parse error");
     return rc >= 0;
 }
+static bool parse_bind(const char *text, zone_arena_t *a, char *err, size_t errlen) { return parse_bind_ctx(text, a, err, errlen, false); }
+/* PowerDNS content: the SvcParamKey names ohttp and tls-supported-groups are read (parse_context_t.pdns_svc_names) */
+static bool parse_pdns_text(const char *text, zone_arena_t *a, char *err, size_t errlen) { return parse_bind_ctx(text, a, err, errlen, true); }
 
 static bool parse_tdns(const char *text, const char *apex, zone_arena_t *a, char *err, size_t errlen) {
     zone_arena_init(a);
@@ -302,12 +306,13 @@ static void test_every_type(void) {
         char zone[4096], label[100];
         snprintf(label, sizeof(label), "%s %.40s", s->type, s->rdata);
         if (strcmp(s->type, "SOA") == 0) snprintf(zone, sizeof(zone), "$ORIGIN example.test.\n$TTL 300\n@ SOA %s\n@ NS ns1\n", s->rdata);
-        else snprintf(zone, sizeof(zone), "%st 7200 IN %s %s\n", k_head, s->type, s->rdata);
+        const char *own = strcmp(s->type, "NSEC3") == 0 ? "t0" : "t";   /* (the owner of an NSEC3 is a base32hex label, RFC 5155 3) */
+        if (strcmp(s->type, "SOA") != 0) snprintf(zone, sizeof(zone), "%s%s 7200 IN %s %s\n", k_head, own, s->type, s->rdata);
         char *w = roundtrip(label, zone, "example.test.", DZT_AUTO);
         if (!w) continue;
         if (strcmp(s->type, "SOA") != 0) {
             char want[200];
-            snprintf(want, sizeof(want), "\nt 7200 %s ", strcmp(s->type, "ALIAS") == 0 ? "TYPE65401" : strcmp(s->type, "LUA") == 0 ? "TYPE65402" : s->type);
+            snprintf(want, sizeof(want), "\n%s 7200 %s ", own, strcmp(s->type, "ALIAS") == 0 ? "TYPE65401" : strcmp(s->type, "LUA") == 0 ? "TYPE65402" : s->type);
             if (strcasecmp(s->type, "EID") != 0 && strcasecmp(s->type, "NIMLOC") != 0) CHECK_HAS(w, want);
         }
         /* NSAP is written with its "0x" (RFC 1706 section 5; BIND refuses the bare digits), 0.6.2 */
@@ -1884,7 +1889,10 @@ static void test_pdns_svc_keys(void) {
     char err[512], text[2048];
     static const char head[] = "$ORIGIN example.test.\n@ SOA ns h 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\n";
     snprintf(text, sizeof(text), "%sx HTTPS 1 . mandatory=ohttp alpn=h2 ohttp tls-supported-groups=29,23\n", head);
-    CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s", err);
+    /* a zone file names them key8 / key9: BIND 9.20 does not know the names (syntax error) */
+    CHECK_MSG(!parse_bind(text, &b, err, sizeof(err)) && strstr(err, "key8 / key9") != NULL, "%s", err);
+    zone_arena_destroy(&b);
+    CHECK_MSG(parse_pdns_text(text, &b, err, sizeof(err)), "%s", err);
     const dns_record_t *r = rec_x(&b);
     CHECK(r && r->rdata_count == 6 && strcmp(r->rdata[2], "mandatory=key8") == 0 && strcmp(r->rdata[4], "key8") == 0 &&
           strcmp(r->rdata[5], "key9=\"\\000\\029\\000\\023\"") == 0);
@@ -1904,6 +1912,7 @@ static void test_pdns_svc_keys(void) {
     CHECK_MSG(row && strcmp(row->content, "1 . mandatory=ohttp alpn=h2 ohttp tls-supported-groups=29,23") == 0, "%s", row ? row->content : "(none)");
     zrows_free(&rows);
     zone_arena_destroy(&b);
+    /* PowerDNS content: PowerDNS 5.1 knows ohttp and tls-supported-groups, so a value that breaks their rule is refused there */
     static const struct { const char *line, *needle; } bad[] = {
         { "x HTTPS 1 . tls-supported-groups=29,29\n", "twice" }, { "x HTTPS 1 . key9\n", "non-empty" }, { "x HTTPS 1 . key9=\\000\n", "non-empty" },
         { "x HTTPS 1 . tls-supported-groups\n", "non-empty" }, { "x HTTPS 1 . ohttp=1\n", "ohttp" }, { "x HTTPS 1 . key8=1\n", "ohttp" },
@@ -1912,9 +1921,24 @@ static void test_pdns_svc_keys(void) {
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         snprintf(text, sizeof(text), "%s%s", head, bad[i].line);
-        bool ok2 = parse_bind(text, &b, err, sizeof(err));
+        bool ok2 = parse_pdns_text(text, &b, err, sizeof(err));
         CHECK_MSG(!ok2, "%s was taken", bad[i].line);
         if (!ok2 && bad[i].needle[0]) CHECK_MSG(strstr(err, bad[i].needle) != NULL, "%s: %s", bad[i].line, err);
+        zone_arena_destroy(&b);
+    }
+    /* a zone file: BIND 9.20 does not know keys 8 and 9 and takes any value, so the zone loads; the rule of the drafts is a karicheck warning
+     * (dns_svcb_registry_check()) */
+    static const struct { const char *line, *needle; } warn[] = {
+        { "x HTTPS 1 . key9=\"\\000\\029\\000\\029\"\n", "twice" }, { "x HTTPS 1 . key9\n", "non-empty" }, { "x HTTPS 1 . key9=\\000\n", "non-empty" },
+        { "x HTTPS 1 . key8=1\n", "ohttp" },
+    };
+    for (size_t i = 0; i < sizeof(warn) / sizeof(warn[0]); i++) {
+        snprintf(text, sizeof(text), "%s%s", head, warn[i].line);
+        CHECK_MSG(parse_bind(text, &b, err, sizeof(err)), "%s was refused: %s", warn[i].line, err);
+        const dns_record_t *wr = rec_x(&b);
+        long wn = wr ? dns_record_canonical_rdata(wr, wire, sizeof(wire)) : -1;
+        const char *why = wn > 0 ? dns_svcb_registry_check(wire, (size_t)wn) : NULL;
+        CHECK_MSG(why && strstr(why, warn[i].needle) != NULL, "%s: %s", warn[i].line, why ? why : "(no warning)");
         zone_arena_destroy(&b);
     }
 
@@ -1924,10 +1948,10 @@ static void test_pdns_svc_keys(void) {
         size_t pos = (size_t)snprintf(big, sizeof(big), "%sx HTTPS 1 . tls-supported-groups=", head);
         for (int g = 1; g <= 34; g++) pos += (size_t)snprintf(big + pos, sizeof(big) - pos, "%s%d", g == 1 ? "" : ",", g);
         snprintf(big + pos, sizeof(big) - pos, "\n");
-        CHECK_MSG(parse_bind(big, &b, err, sizeof(err)), "34 unique groups: %s", err);
+        CHECK_MSG(parse_pdns_text(big, &b, err, sizeof(err)), "34 unique groups: %s", err);
         zone_arena_destroy(&b);
         snprintf(big + pos, sizeof(big) - pos, ",17\n");
-        CHECK_MSG(!parse_bind(big, &b, err, sizeof(err)) && strstr(err, "twice") != NULL, "34+dup groups: %s", err);
+        CHECK_MSG(!parse_pdns_text(big, &b, err, sizeof(err)) && strstr(err, "twice") != NULL, "34+dup groups: %s", err);
         zone_arena_destroy(&b);
     }
 

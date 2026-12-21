@@ -141,7 +141,7 @@ if jrun "zones" 1 zones "$T/zones.conf"; then
     has "zones: a skipped zone" zone.skipped
     has "zones: the summary" zone.summary
     has "zones: a CNAME chain" zone.cname.chain
-    has "zones: a missing glue record" zone.glue.missing
+    has "zones: an apex NS target without an address" zone.ns.no-address
     has "zones: a syntax error" zone.syntax
     want "zones: four entries" zones.3.zone bad.test.
     want "zones: ex.test ok" zones.0.result ok
@@ -187,7 +187,7 @@ if jrun "zone, a file with warnings" 0 zone warn.test "$T/warn.zone"; then
     want "standalone: result ok" result ok
 fi
 if jrun "zone, a lint error" 1 zone lint.test "$T/lint.zone"; then
-    has "standalone: missing glue" zone.glue.missing
+    has "standalone: an apex NS target without an address" zone.ns.no-address
     want "standalone: error count" counts.error 1
     want "standalone: failed zone" zones.0.result fail
 fi

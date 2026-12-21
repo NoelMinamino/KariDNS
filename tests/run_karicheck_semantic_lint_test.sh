@@ -7,7 +7,7 @@
 # 2. CNAME coexistence error
 # 3. Delegation occlusion warning
 # 4. CNAME loops (error) and CNAME chains (warning)
-# 5. ZONEMD SOA serial consistency error
+# 5. ZONEMD SOA serial consistency warning
 # 6. [RESULT] summary line and exit status
 # ==============================================================================
 
@@ -26,13 +26,13 @@ echo "[+] Building karicheck..."
 
 FAILED=0
 
-# Test 1: In-bailiwick Glue Consistency (ERROR)
+# Test 1: an apex NS target in the zone without A/AAAA (ERROR, as named-checkzone 9.20)
 echo "[+] Test 1: In-bailiwick glue check (missing_glue.zone)..."
 set +e
 OUT1=$(./karicheck zone missing-glue.example. tests/zones/missing_glue.zone 2>&1)
 EXIT1=$?
 set -e
-if [ $EXIT1 -ne 0 ] && echo "$OUT1" | grep -q "lacks A/AAAA glue record" && echo "$OUT1" | grep -q "\[ERROR\]"; then
+if [ $EXIT1 -ne 0 ] && echo "$OUT1" | grep -q "^\[ERROR\] NS target .* of the apex of zone .* has no A/AAAA record"; then
     echo "  PASS: Missing in-bailiwick glue error correctly detected (exit=$EXIT1)."
 else
     echo "  FAIL: Expected glue error missing (exit=$EXIT1):"
@@ -151,10 +151,10 @@ set +e
 OUT5=$(./karicheck zone example.com. tests/zones/test_lint_zonemd_serial.zone 2>&1)
 EXIT5=$?
 set -e
-if [ $EXIT5 -ne 0 ] && echo "$OUT5" | grep -q "ZONEMD serial 2026091100 does not match SOA serial 2026091101"; then
-    echo "  PASS: ZONEMD serial mismatch error detected."
+if [ $EXIT5 -eq 0 ] && echo "$OUT5" | grep -q "^\[WARNING\] ZONEMD serial 2026091100 does not match SOA serial 2026091101"; then
+    echo "  PASS: ZONEMD serial mismatch warning detected (exit 0, as named-checkzone 9.20)."
 else
-    echo "  FAIL: Expected ZONEMD serial mismatch error missing (exit=$EXIT5):"
+    echo "  FAIL: Expected ZONEMD serial mismatch warning missing (exit=$EXIT5):"
     echo "$OUT5"
     FAILED=1
 fi

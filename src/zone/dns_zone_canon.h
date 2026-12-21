@@ -52,4 +52,22 @@ typedef enum {
 zone_canon_status_t zone_canon_zonemd_set(const zone_arena_t *arena, const char *domain, zone_canon_rr_t **rrs, size_t *n,
                                           const dns_record_t **bad);
 
+/* ---- wire form: the signer and the verifier work on RRs that are only octets (a generated NSEC / NSEC3 / RRSIG has no dns_record_t) ----
+ * An RR in canonical wire form (the layout of zone_canon_rr(): owner uncompressed and lower case, TYPE, CLASS, TTL, RDLENGTH, RDATA). */
+typedef struct {
+    const uint8_t *wire;
+    size_t len;
+} zone_canon_wire_t;
+
+/* RFC 4034 section 6.1 on two uncompressed names: the labels from the last one, each as lower-case octets, a shorter label first, a name
+ * before its sub-names.  alen / blen are the lengths of the names. */
+int zone_canon_name_wire_cmp(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen);
+/* the length of the uncompressed name at the start of buf (inside len octets, at most 255), 0 if there is none */
+size_t zone_canon_wire_name_len(const uint8_t *buf, size_t len);
+/* qsort() comparator over zone_canon_wire_t: owner (section 6.1), TYPE (RFC 8976 section 3.3.1), CLASS, RDATA (section 6.3); TTL is not compared */
+int zone_canon_wire_cmp(const void *a, const void *b);
+/* the SIMPLE digest (RFC 8976 section 3.3.1) of RRs sorted with zone_canon_wire_cmp(); an RR equal to the one before is hashed once
+ * (section 3.3.1.1).  halg 1 = SHA-384, 2 = SHA-512. */
+bool zone_canon_wire_digest(const zone_canon_wire_t *rrs, size_t n, uint8_t halg, uint8_t *md, unsigned int *md_len);
+
 #endif /* DNS_ZONE_CANON_H */
