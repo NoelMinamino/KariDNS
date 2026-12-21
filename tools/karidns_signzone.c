@@ -2397,6 +2397,15 @@ static int cmd_sign(int argc, char **argv) {
         if (basel == 0 || basel > 240 || strcmp(outbase, ".") == 0 || strcmp(outbase, "..") == 0) die("\"%s\" is no file name for the output", outfile);
         dfd = open(outdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (dfd < 0) g_out_errno = errno;
+        /* A character or block device is never replaced (an intended difference: BIND on Linux renames its zone over /dev/null when /dev takes a file;
+         * on FreeBSD devfs takes none).  It fails as it fails in BIND 9.20 on FreeBSD, with the error devfs gives the temporary file there
+         * (EOPNOTSUPP, BIND: "unexpected error"), on every system.  The path itself is looked at: a symbolic link to a device is replaced, as in BIND */
+        struct stat ost;
+        if (dfd >= 0 && fstatat(dfd, outbase, &ost, AT_SYMLINK_NOFOLLOW) == 0 && (S_ISCHR(ost.st_mode) || S_ISBLK(ost.st_mode))) {
+            g_out_errno = EOPNOTSUPP;
+            close(dfd);
+            dfd = -1;
+        }
         for (int tries = 0; dfd >= 0 && tries < 16 && outfd < 0; tries++) {
             uint8_t rb[4] = { 0 };
             (void)RAND_bytes(rb, sizeof(rb));

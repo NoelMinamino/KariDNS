@@ -610,11 +610,18 @@ run h8 "$SZ" sign $OKOPT -o example.com -f fifo.zone in.zone $OKKEYS
 # loaded the zone and wrote dsset- (an input that cannot be read is reported first)
 run h9 "$SZ" sign $OKOPT -o example.com -f nodir/x.zone in.zone $OKKEYS; expect "sign: the directory of the output does not exist" 1 h9 'fatal: failed to open temporary output file: file not found$'
 run h10 "$SZ" sign $OKOPT -o example.com -f nodir/x.zone nosuch.zone $OKKEYS; expect "sign: an input that cannot be read is reported first" 1 h10 "failed loading zone from 'nosuch.zone'"
-if [ "$(uname -s)" = FreeBSD ]; then
-    rm -f dsset-example.com.
-    run h11 "$SZ" sign $OKOPT -o example.com -f /dev/null in.zone $OKKEYS; expect "sign: -f /dev/null (devfs takes no file)" 1 h11 'fatal: failed to open temporary output file: unexpected error$'
-    [ -s dsset-example.com. ] && [ -c /dev/null ] && pass "dsset- is written before the output fails, /dev/null stays" || fail "after h11: $(ls -l dsset-example.com. /dev/null 2>&1)"
-fi
+# a character device is never replaced, on every system (FreeBSD's devfs takes no temporary file; KariDNS does not try, also where /dev takes one:
+# BIND on Linux would rename its zone over /dev/null): BIND 9.20 on FreeBSD's message, after dsset- is written
+rm -f dsset-example.com.
+run h11 "$SZ" sign $OKOPT -o example.com -f /dev/null in.zone $OKKEYS; expect "sign: -f /dev/null is not replaced" 1 h11 'fatal: failed to open temporary output file: unexpected error$'
+[ -s dsset-example.com. ] && [ -c /dev/null ] && pass "dsset- is written before the output fails, /dev/null stays" || fail "after h11: $(ls -l dsset-example.com. /dev/null 2>&1)"
+run h11z "$SZ" sign $OKOPT -o example.com -f /dev/zero in.zone $OKKEYS; expect "sign: -f /dev/zero is not replaced" 1 h11z 'fatal: failed to open temporary output file: unexpected error$'
+[ -c /dev/zero ] && [ -z "$(ls -a /dev 2>/dev/null | grep kzsign)" ] && pass "/dev/zero stays, no temporary file in /dev" || fail "after h11z: $(ls -l /dev/zero 2>&1)"
+# a symbolic link to a device is replaced (rename(2) replaces the link, as BIND does; the device is not touched)
+ln -s /dev/null devlink.zone
+run h11l "$SZ" sign $OKOPT -o example.com -f devlink.zone in.zone $OKKEYS
+[ "$(cat h11l.rc)" = 0 ] && [ -f devlink.zone ] && [ ! -L devlink.zone ] && grep -q RRSIG devlink.zone && [ -c /dev/null ] &&
+    pass "sign: a symbolic link to /dev/null as the output is replaced by the zone" || fail "link to a device: rc $(cat h11l.rc) $(ls -l devlink.zone /dev/null)"
 
 # the numbers of BIND (strtol with base 0: a whole number, no text after it)
 while IFS='|' read -r opt msg; do
