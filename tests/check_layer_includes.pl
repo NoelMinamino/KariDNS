@@ -53,7 +53,7 @@ sub layer_of { return $_[0] =~ m{^src/([^/]+)/} ? $1 : ''; }
 my %tool_dir_ceiling = (dag => 0, dnsqps => 0, tapstat => 0, common => 0, admin => 4);
 # a file of tools/admin/ with a ceiling under that of the directory (a regexp over the base name)
 my @tool_ceiling = (
-    [qr/^karictl\./,   0],
+    [qr/^karictl[._]/, 0],
     [qr/^karicheck\./, 3],
 );
 sub tool_dir { return $_[0] =~ m{^tools/([^/]+)/} ? $1 : ''; }

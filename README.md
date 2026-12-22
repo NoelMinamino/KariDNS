@@ -508,6 +508,14 @@ zone "anomaly.test" {
 
 ---
 
+## Reporting Problems
+
+- **Bugs**: open an [issue](https://github.com/NoelMinamino/KariDNS/issues/new/choose). `karictl support-report` writes a local file for it, with secrets redacted and names replaced ([karictl(8)](docs/karictl.md)).
+- **Vulnerabilities**: only through the private form named in [SECURITY.md](SECURITY.md), never in a public issue.
+- KariDNS sends no telemetry.
+
+---
+
 ## License
 
 This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.

@@ -19,6 +19,7 @@ karictl [-c config_path | -f config_path] [-s socket_path] [-t seconds] <command
 karictl -v | --version
 karictl -h | --help
 karictl tsig-keygen [keyname]
+karictl [-c karictl_conf] [-s socket_path] [-t seconds] support-report [-o file] [-c karidns_conf] [--names]
 ```
 
 ---
@@ -413,6 +414,31 @@ Commands that take a zone name accept an optional view name as the next argument
   karictl tsig-keygen transfer-key
   ```
 
+### `support-report [-o file] [-c karidns_conf] [--names]`
+
+Writes one text file for a bug report: the versions and the system, the replies of `status`, `stats --limit 20`, `ipcstats`, `store -k`, `dbstatus` and `plugins`, the configuration, and the names of the crash records. **Nothing is sent anywhere**: it is a local file, and what happens to it is your decision. Read it before you give it to anyone.
+
+```sh
+karictl support-report
+karictl support-report -o report.txt
+karictl support-report -o report.txt -c karidns.conf
+karictl support-report --names -o report-with-names.txt
+```
+
+`-o file`
+: The file to write (default: `karidns-support-report-YYYYmmdd-HHMMSS.txt`, UTC, in the current directory). It is created new with mode 0600; a file or a symbolic link that is already there is refused, and standard output (`-o -`) is not accepted.
+
+`-c karidns_conf`
+: The server's configuration file (default: the one the running server names in `status`; without a server, `/usr/local/etc/karidns/karidns.conf`). Before the command `-c` is the `karictl.conf`, here it is the `karidns.conf`. Files it names with `include` are not read.
+
+`--names`
+: Keep the real names, addresses and paths. Secrets are redacted all the same.
+
+- **Secrets are always replaced by `[REDACTED]`**, with every combination of options: `secret`, `cookie-secret`, passwords and connection strings, credentials in URLs, private keys, `Authorization` headers and bearer tokens, key material, and every argument of `program-args`. The value of a secret statement (`secret`, `cookie-secret`, `password`, ...) is also redacted wherever it appears again in the report **when it is 8 characters or longer**; a shorter one is redacted only where it is set, because it could be a part of ordinary words. All comments of the configuration are left out.
+- **Names are pseudonyms unless `--names` is given**: zones and hosts (`zone-001.example`, `host-001.zone-001.example`), views, keys, ACLs, users (`view-001`, `key-001`, ...), addresses (`192.0.2.1`, `2001:db8::1`; the prefix length is kept, loopback addresses are real) and paths (`/usr/local/etc/path-001.conf`). A name that was cut off in a message becomes `[text removed]`, the start of an address `[address]`, and a word of more than 4096 characters is left out. One name has one pseudonym in the whole report. In the configuration every word that is not one of KariDNS's own is replaced. In the replies of the server, a name that is in neither the configuration nor a known place of the text could stay: look before you share it.
+- **Crash records** (`karidns.crash`, `karidns.crash.1` ... `.9`, `karidns.core` in the `directory` of `options`, else in the directory of the PID file) are named with their size and time. Their content is not copied. A core file holds the memory of the server, secrets included: never attach one.
+- **When the server does not answer**, the report is written without its replies and the exit status is 0. When the server's own configuration file cannot be read, the report says so.
+
 ---
 
 ## CONFIGURATION FILE (`karictl.conf`)
@@ -444,7 +470,7 @@ The file is not parsed as a full configuration file: `karictl` takes the quoted 
 : Command executed successfully (including `tsig-keygen` and `-v`).
 
 `1`
-: Socket path too long, connection failure to the control socket, or failure to receive the challenge.
+: Socket path too long, connection failure to the control socket, or failure to receive the challenge. For `support-report`: the file named with `-c` cannot be read, or the report cannot be created or written.
 
 `2`
 : Usage error (no command, an unknown option, `notify` / `retransfer` / `zonestatus` / `rollback` without a zone name; the usage text goes to standard error and nothing is sent to the server), or the secret could not be read or decoded from the configuration file, the challenge was invalid, or authentication failed. A command the server does not know is not a usage error for `karictl`: the server answers `ERROR unknown command` and the exit status is 3. `-h` and `--help` print the usage text to standard output and exit with 0.
@@ -461,6 +487,9 @@ The file is not parsed as a full configuration file: `karictl` takes the quoted 
 
 `/var/run/karidns/control.sock`
 : Default UNIX domain socket endpoint monitored by the `karidns` daemon.
+
+`karidns-support-report-YYYYmmdd-HHMMSS.txt`
+: What `support-report` writes in the current directory (mode 0600).
 
 ---
 

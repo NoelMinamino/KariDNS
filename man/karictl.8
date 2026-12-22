@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-19" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-23" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -9,6 +9,7 @@ karictl [\-c config_path | \-f config_path] [\-s socket_path] [\-t seconds] <com
 karictl \-v | \-\-version
 karictl \-h | \-\-help
 karictl tsig\-keygen [keyname]
+karictl [\-c karictl_conf] [\-s socket_path] [\-t seconds] support\-report [\-o file] [\-c karidns_conf] [\-\-names]
 .fi
 .RE
 .SH DESCRIPTION
@@ -2204,6 +2205,68 @@ karictl tsig\-keygen transfer\-key
 .fi
 .RE
 .RE
+.SS support-report [\-o file] [\-c karidns_conf] [\-\-names]
+Writes one text file for a bug report: the versions and the system, the replies
+of \fBstatus\fR, \fBstats \-\-limit 20\fR, \fBipcstats\fR, \fBstore \-k\fR,
+\fBdbstatus\fR and \fBplugins\fR, the configuration, and the names of the crash
+records. \fBNothing is sent anywhere\fR: it is a local file, and what happens to
+it is your decision. Read it before you give it to anyone.
+.PP
+.RS 2
+.nf
+karictl support\-report
+karictl support\-report \-o report.txt
+karictl support\-report \-o report.txt \-c karidns.conf
+karictl support\-report \-\-names \-o report\-with\-names.txt
+.fi
+.RE
+.TP 8
+\fB\-o file\fR
+The file to write (default:
+\fBkaridns\-support\-report\-YYYYmmdd\-HHMMSS.txt\fR, UTC, in the current
+directory). It is created new with mode 0600; a file or a symbolic link that is
+already there is refused, and standard output (\fB\-o \-\fR) is not accepted.
+.TP 8
+\fB\-c karidns_conf\fR
+The server's configuration file (default: the one the running server names in
+\fBstatus\fR; without a server,
+\fB/usr/local/etc/karidns/karidns.conf\fR). Before the command \fB\-c\fR is the
+\fBkarictl.conf\fR, here it is the \fBkaridns.conf\fR. Files it names with
+\fBinclude\fR are not read.
+.TP 8
+\fB\-\-names\fR
+Keep the real names, addresses and paths. Secrets are redacted all the same.
+.IP \(bu 2
+\fBSecrets are always replaced by \fB[REDACTED]\fB\fR, with every combination of
+options: \fBsecret\fR, \fBcookie\-secret\fR, passwords and connection strings,
+credentials in URLs, private keys, \fBAuthorization\fR headers and bearer
+tokens, key material, and every argument of \fBprogram\-args\fR. The value of a
+secret statement (\fBsecret\fR, \fBcookie\-secret\fR, \fBpassword\fR, ...) is
+also redacted wherever it appears again in the report \fBwhen it is 8 characters
+or longer\fR; a shorter one is redacted only where it is set, because it could
+be a part of ordinary words. All comments of the configuration are left out.
+.IP \(bu 2
+\fBNames are pseudonyms unless \fB\-\-names\fB is given\fR: zones and hosts
+(\fBzone\-001.example\fR, \fBhost\-001.zone\-001.example\fR), views, keys, ACLs,
+users (\fBview\-001\fR, \fBkey\-001\fR, ...), addresses (\fB192.0.2.1\fR,
+\fB2001:db8::1\fR; the prefix length is kept, loopback addresses are real) and
+paths (\fB/usr/local/etc/path\-001.conf\fR). A name that was cut off in a
+message becomes \fB[text removed]\fR, the start of an address \fB[address]\fR,
+and a word of more than 4096 characters is left out. One name has one pseudonym
+in the whole report. In the configuration every word that is not one of
+KariDNS's own is replaced. In the replies of the server, a name that is in
+neither the configuration nor a known place of the text could stay: look before
+you share it.
+.IP \(bu 2
+\fBCrash records\fR (\fBkaridns.crash\fR, \fBkaridns.crash.1\fR ... \fB.9\fR,
+\fBkaridns.core\fR in the \fBdirectory\fR of \fBoptions\fR, else in the
+directory of the PID file) are named with their size and time. Their content is
+not copied. A core file holds the memory of the server, secrets included: never
+attach one.
+.IP \(bu 2
+\fBWhen the server does not answer\fR, the report is written without its replies
+and the exit status is 0. When the server's own configuration file cannot be
+read, the report says so.
 .SH CONFIGURATION FILE (karictl.conf)
 By default, \fBkarictl\fR reads the shared secret from
 \fB/usr/local/etc/karidns/karictl.conf\fR. The package installs
@@ -2263,7 +2326,8 @@ Command executed successfully (including \fBtsig\-keygen\fR and \fB\-v\fR).
 .TP 8
 \fB1\fR
 Socket path too long, connection failure to the control socket, or failure to
-receive the challenge.
+receive the challenge. For \fBsupport\-report\fR: the file named with \fB\-c\fR
+cannot be read, or the report cannot be created or written.
 .TP 8
 \fB2\fR
 Usage error (no command, an unknown option, \fBnotify\fR / \fBretransfer\fR /
@@ -2288,6 +2352,9 @@ Default control channel client configuration file.
 .TP 8
 \fB/var/run/karidns/control.sock\fR
 Default UNIX domain socket endpoint monitored by the \fBkaridns\fR daemon.
+.TP 8
+\fBkaridns\-support\-report\-YYYYmmdd\-HHMMSS.txt\fR
+What \fBsupport\-report\fR writes in the current directory (mode 0600).
 .SH SEE ALSO
 .IP \(bu 2
 \fBkaridns(8)\fR \[u2014] KariDNS authoritative DNS server daemon
