@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 # tests/check_log_twins.pl - the syslog() lines of the parsers that karicheck runs, and their dns_diag() twins (0.7).
 #
-# karicheck drops every syslog line of the shared code (tools/karicheck.c karicheck_klog_drop()): its messages are the dns_diag() ones only,
+# karicheck drops every syslog line of the shared code (tools/admin/karicheck.c karicheck_klog_drop()): its messages are the dns_diag() ones only,
 # so nothing is printed twice whatever the texts are.  What a syslog line tells the user must therefore reach dns_diag() at the same place:
 # every syslog() call of these files is either followed by its twin (the next statement is a cfg_diag() / dns_diag() / dns_diag_at() /
 # dns_vdiag_at() call) or marked as the server's log only with a comment "log only: <why>" on its first line or the line above it.

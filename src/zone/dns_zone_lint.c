@@ -1,7 +1,7 @@
 /*
  * dns_zone_lint.c - the zone checks of karicheck that work on a parsed zone (see dns_zone_lint.h).
  *
- * Moved out of tools/karicheck.c in B12 so that `karidns-dbloader --check` can run them on a zone built from database rows.
+ * Moved out of tools/admin/karicheck.c in B12 so that `karidns-dbloader --check` can run them on a zone built from database rows.
  * Behaviour and message texts are those of `karicheck zone`.
  */
 #include <stdio.h>

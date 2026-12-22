@@ -21,7 +21,7 @@
 #include <unistd.h>
 
 #define main dag_main
-#include "../tools/dag.c"
+#include "../tools/dag/dag.c"
 #include "sweep_watchdog.h"
 #include <fcntl.h>
 #undef main

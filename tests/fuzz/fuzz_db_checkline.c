@@ -20,7 +20,7 @@ void syslog(int priority, const char *format, ...) {
 }
 
 #define main karicheck_main
-#include "../../tools/karicheck.c"
+#include "../../tools/admin/karicheck.c"
 #undef main
 
 /* the findings go nowhere (libFuzzer's own messages use stderr, which must stay open) */

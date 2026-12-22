@@ -82,7 +82,7 @@ X (CONF_VIEW_NAME_LENGTH, "conf.view.name-length", 'E', "a view name is too long
 X (CONF_VIEW_NAME_RESERVED, "conf.view.name-reserved", 'E', "a view has the name the zone store keeps the secondaries' copies under (_karidns-xfr)")
 X (CONF_VIEW_DUPLICATE, "conf.view.duplicate", 'E', "a view is defined twice")
 
-/* ---- conf: the checks of karicheck on a parsed configuration (tools/karicheck.c) ---- */
+/* ---- conf: the checks of karicheck on a parsed configuration (tools/admin/karicheck.c) ---- */
 X (CONF_LOADING, "conf.loading", 'I', "the configuration file that is being checked")
 X (CONF_PARSE_FAILED, "conf.parse-failed", 'E', "the configuration file could not be parsed (the reason is in the messages before it)")
 X (CONF_LISTEN, "conf.listen", 'I', "the addresses the server listens on")
@@ -161,7 +161,7 @@ X (CONF_ALERTS_RANGE, "conf.alerts.range", 'E', "an alerts { } value is not a nu
 X (CONF_ALERTS_EMPTY, "conf.alerts.empty", 'W', "an alerts { } block sets no limit, so nothing is checked")
 X (CONF_DATABASE_ALIAS_RESOLVER, "conf.database.alias-resolver", 'W', "an alias-resolver with server-id: servers sharing a database can answer ALIAS names differently")
 
-/* ---- zone: the zone file (tools/karicheck.c) ---- */
+/* ---- zone: the zone file (tools/admin/karicheck.c) ---- */
 X (ZONE_NOT_FOUND, "zone.not-found", 'E', "the zone is not in the configuration")
 X (ZONE_SKIPPED, "zone.skipped", 'I', "a zone without a zone file is not checked")
 X (ZONE_SUMMARY, "zone.summary", 'I', "the number of zones checked and skipped, and the errors")
@@ -396,7 +396,7 @@ X (DB_EXPORT_WRITE, "db.export.write", 'E', "the zone could not be written as te
 X (DB_EXPORT_WARNING, "db.export.warning", 'W', "the reader of the database zone printed a warning about the rows it exports")
 X (DB_EXPORT_DONE, "db.export.done", 'I', "a zone was exported to a file, or every zone to a directory")
 
-/* ---- db: the command line tool karidns-zone (tools/karidns_zone.c) ---- */
+/* ---- db: the command line tool karidns-zone (tools/admin/karidns_zone.c) ---- */
 X (DB_ZONE_NO_SOURCE, "db.zone.no-source", 'E', "no database was named: no --sqlite3 or --conninfo-file, and no configuration with options { database { } }")
 X (DB_ZONE_DRIVER, "db.zone.driver", 'E', "the database driver is not one this build of karidns-zone has")
 X (DB_ZONE_OUTPUT, "db.zone.output", 'E', "an output file or directory could not be used, created, written or renamed")

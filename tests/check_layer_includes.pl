@@ -11,10 +11,13 @@
 # Checks (every failure is printed as file:line, the exit status is 1 if there is any):
 #   1. a `#include "x.h"` (or `<x.h>`) under src/ whose x.h lives in a higher rank, or any include of a tools/ header from src/;
 #   2. two headers of src/ and tools/ with the same base name (the sources include by base name, with one -I for each directory);
-#   3. a .c or .h file directly in the top directory (sources go to src/<layer>/, tools/ or tests/);
-#   4. the ceilings of tools/: dag*, dnsqps*, dnstap_decode, tapstat*, karidns_tapstat, karictl reach rank 0 only; karicheck rank 3;
-#      karidns_zone and karidns_signzone rank 4; any other file of tools/ stays below rank 5.  No tool includes a server header.  A tools/ header gets the lowest
-#      ceiling of the tools/ files that include it (transitively), so dag -> tools/x.h -> a config header is reported.
+#   3. a .c or .h file directly in the top directory (sources go to src/<layer>/, tools/<dir>/ or tests/), directly in tools/, or in a
+#      directory of tools/ that is not one of tools/{dag,dnsqps,tapstat,admin,common}/;
+#   4. no include across tools: a file of tools/X/ includes headers (and .c files) of tools/X/ and tools/common/ only; tools/common/ includes
+#      only itself;
+#   5. the ceilings of tools/, per directory: dag, dnsqps, tapstat and common reach rank 0 only; admin rank 4, and in it karictl rank 0
+#      and karicheck rank 3.  No tool includes a server header.  A tools/ header gets the lowest ceiling of the tools/ files that include
+#      it (transitively), so dag -> tools/common/x.h -> a config header is reported.
 #
 # The files checked are the tracked ones (git ls-files) when DIR is a git work tree, so untracked scratch files do not count; in a tree
 # without git (a tarball, a git archive export) every .c / .h on disk is checked.  --all-files forces the second way.
@@ -42,15 +45,15 @@ $root = abs_path(File::Spec->catdir(dirname($0), File::Spec->updir)) unless defi
 my @src_layers = (['src/lib', 0], ['src/config', 1], ['src/zone', 2], ['src/db', 3], ['src/zoneio', 4], ['src/server', 5]);
 my %layer_name = (0 => 'lib', 1 => 'config', 2 => 'zone', 3 => 'db', 4 => 'zoneio', 5 => 'server');
 
-# tools/ ceilings: first match wins (a regexp over the base name)
+# the directories of tools/ and their ceilings; tools/common/ is what the tools share
+my %tool_dir_ceiling = (dag => 0, dnsqps => 0, tapstat => 0, common => 0, admin => 4);
+# a file of tools/admin/ with a ceiling under that of the directory (a regexp over the base name)
 my @tool_ceiling = (
-    [qr/^(?:dag|dnsqps|tapstat)/,                0],
-    [qr/^(?:dnstap_decode|karidns_tapstat|karictl)\./, 0],
-    [qr/^karicheck\./,                           3],
-    [qr/^karidns_zone\./,                        4],
-    [qr/^karidns_signzone\./,                    4],
+    [qr/^karictl\./,   0],
+    [qr/^karicheck\./, 3],
 );
-my $tool_default_ceiling = 4;   # any other file in tools/: nothing of the server
+sub tool_dir { return $_[0] =~ m{^tools/([^/]+)/} ? $1 : ''; }
+sub tool_default_ceiling { return $tool_dir_ceiling{ tool_dir($_[0]) } // 0; }
 
 my @fail;
 sub fail { push @fail, join('', @_); }
@@ -103,7 +106,14 @@ sub rank_of_src {
 }
 
 # 3. nothing but the layers under src/, and no source in the top directory
-fail("$_: a .c / .h file in the top directory (put it in src/<layer>/, tools/ or tests/)") for sort @top;
+fail("$_: a .c / .h file in the top directory (put it in src/<layer>/, tools/<dir>/ or tests/)") for sort @top;
+
+for my $rel (grep { m{^tools/} } @files) {
+    my @part = split m{/}, $rel;
+    my $dirs = join(', ', map { "tools/$_" } sort keys %tool_dir_ceiling);
+    if (@part == 2) { fail("$rel: a .c / .h file directly in tools/ (put it in one of $dirs)"); }
+    elsif (@part != 3 || !exists $tool_dir_ceiling{ $part[1] }) { fail("$rel: not in a known tool directory ($dirs)"); }
+}
 
 # the header table: base name -> [path, rank or undef (tools/)]
 my (%hdr, %rank_of);
@@ -119,45 +129,64 @@ for my $rel (@files) {
 
 # 1. and 4. the includes: read every file once (the project headers it includes), then check
 my %edges;      # file => [[line, base name of an included project header], ...]
+my %tool_c;     # base name of a .c file of tools/ -> its paths
+push @{ $tool_c{ basename($_) } }, $_ for grep { m{^tools/.*\.c$} } @files;
+my @c_edges;    # [file, line, included .c file of tools/]
 for my $rel (@files) {
     open(my $fh, '<', "$root/$rel") or die "$rel: $!\n";
     while (my $line = <$fh>) {
         next unless $line =~ /^\s*#\s*include\s*([<"])([^">]+)[">]/;   # "x.h" and <x.h> (the sources are built with -I src/<layer>)
         my $target = basename($2);
+        if (my $c = $tool_c{$target}) { push @c_edges, [$rel, $., $c->[0]]; next; }
         next unless $hdr{$target};          # a system header or a generated file
         push @{ $edges{$rel} }, [$., $target];
     }
     close $fh;
 }
 
-# the ceiling of every file of tools/: by name; a tools/ header also takes the lowest ceiling of the tools/ files that include it
-# (a fixed point over the include edges of tools/); one nobody includes and no name rule covers gets the default
+# 4. no include across tools
+sub cross_tool {
+    my ($from, $ln, $path) = @_;
+    my ($x, $y) = (tool_dir($from), tool_dir($path));
+    return 0 if $x eq '' || $y eq '' || $x eq $y || $y eq 'common';
+    fail("$from:$ln: includes $path: tools/$x/ includes only its own directory, tools/common/ and src/ (no include across tools)");
+    return 1;
+}
+for my $e (@c_edges) {
+    my ($rel, $ln, $path) = @$e;
+    if ($rel =~ m{^src/}) { fail("$rel:$ln: includes $path: src/ does not include a file of tools/"); }
+    else { cross_tool($rel, $ln, $path); }
+}
+
+# 5. the ceiling of every file of tools/: by directory and name; a tools/ header also takes the lowest ceiling of the tools/ files that
+# include it (a fixed point over the include edges of tools/)
 my %ceil;
 for my $rel (grep { m{^tools/} } @files) {
     my $b = basename($rel);
+    $ceil{$rel} = tool_default_ceiling($rel);
     for my $c (@tool_ceiling) { if ($b =~ $c->[0]) { $ceil{$rel} = $c->[1]; last; } }
 }
 for (my $changed = 1; $changed;) {
     $changed = 0;
     for my $rel (grep { m{^tools/} } @files) {
-        my $c = $ceil{$rel} // $tool_default_ceiling;
         for my $e (@{ $edges{$rel} || [] }) {
             my $to = $hdr{$e->[1]}[0];
-            next unless $to =~ m{^tools/};
-            if (!defined $ceil{$to} || $c < $ceil{$to}) { $ceil{$to} = $c; $changed = 1; }
+            next unless $to =~ m{^tools/} && defined $ceil{$to};
+            if ($ceil{$rel} < $ceil{$to}) { $ceil{$to} = $ceil{$rel}; $changed = 1; }
         }
     }
 }
 
 for my $rel (@files) {
     my $from = $rank_of{$rel};
-    my $ceil = $rel =~ m{^tools/} ? ($ceil{$rel} // $tool_default_ceiling) : undef;
+    my $ceil = $ceil{$rel};
     my $ceil_why = defined $ceil ? "tools/ file, ceiling rank $ceil ($layer_name{$ceil})" : '';
     for my $e (@{ $edges{$rel} || [] }) {
         my ($ln, $target) = @$e;
         my ($path, $to) = @{ $hdr{$target} };
         if (!defined $to) {                 # a header of tools/
-            fail("$rel:$ln: includes $target ($path): src/ does not include a header of tools/") if defined $from;
+            if (defined $from) { fail("$rel:$ln: includes $target ($path): src/ does not include a header of tools/"); }
+            else { cross_tool($rel, $ln, $path); }
             next;
         }
         if (defined $from && $to > $from) {

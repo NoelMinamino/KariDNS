@@ -36,7 +36,7 @@
 #include <openssl/bn.h>
 
 #define main dag_main
-#include "../tools/dag.c"
+#include "../tools/dag/dag.c"
 #include "sweep_watchdog.h"
 #include "test_tmpdir.h"
 #undef main

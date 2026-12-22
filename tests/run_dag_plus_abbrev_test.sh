@@ -1,6 +1,6 @@
 #!/bin/sh
 # ==============================================================================
-# run_dag_plus_abbrev_test.sh - dag reads the +options as dig 9.20 does (tools/dag_plus_opts.c)
+# run_dag_plus_abbrev_test.sh - dag reads the +options as dig 9.20 does (tools/dag/dag_plus_opts.c)
 #
 # Abbreviations and aliases (+shor, +ti=5, +co, +do, +v), "no" in any case (+NOshort), "=value" on an option without one
 # (+short=1, +nocmd=1), and +http as an abbreviation of +https.  Part 1 runs everywhere: the options are parsed (dag -r OPT -f

@@ -3636,7 +3636,7 @@ int main(int argc, char **argv) {
 #endif
     /* every code of the importer and the exporter was printed by some scenario (run_karicheck_codes_test.sh lists them as printed here, not by
      *karicheck).  db.import.rows is the one no input reaches: the rows of a parsed zone are always writable; db.import.summary, db.import.change and
-     * db.export.done are printed by tools/karidns_zone.c (tests/run_karidns_zone_test.sh), not by the library. */
+     * db.export.done are printed by tools/admin/karidns_zone.c (tests/run_karidns_zone_test.sh), not by the library. */
     if (ran_sqlite)
         for (int c = 1; c < DC__COUNT; c++) {
             const char *n = dns_diag_code_name((dns_diag_code_t)c);

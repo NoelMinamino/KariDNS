@@ -20,7 +20,7 @@
 #include <unistd.h>
 
 #define main dag_main
-#include "../tools/dag.c"
+#include "../tools/dag/dag.c"
 #undef main
 
 #include "dns_zone_parser.h"
@@ -1132,7 +1132,7 @@ static void test_dag_format_case_23(void) {
     free_query_opts(&spec.qo);
 }
 
-/* dig 9.20 spelling of the +options (tools/dag_plus_opts.c): every row was measured with dig 9.20.31 (accepted or "Invalid option"). */
+/* dig 9.20 spelling of the +options (tools/dag/dag_plus_opts.c): every row was measured with dig 9.20.31 (accepted or "Invalid option"). */
 static void check_plus_canon(const char *in, const char *want) {
     char out[128];
     size_t need = dag_plus_canon(in, out, sizeof(out));

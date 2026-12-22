@@ -33,7 +33,7 @@ trap '[ -n "${KEEP:-}" ] || rm -rf "$WORK"' EXIT; trap 'exit 130' INT; trap 'exi
 # with the log (for a hang it holds the thread backtraces the watchdog printed).  A "CHECK failed" of the sanitizer runtime is named: in capability
 # mode (cap_enter()) the runtime cannot read the process maps (sysctl) that it symbolizes a report with, even one that a suppression then hides,
 # and after the CHECK it deadlocks on the symbolizer's lock.  The sanitizer builds therefore do not enter the sandbox (enter_sandbox() of
-# tools/karidns_signzone.c).
+# tools/admin/karidns_signzone.c).
 tsan_run() {
     _lim=$1; _log=$2; shift 2
     TSAN_OPTIONS="halt_on_error=0" sh tests/run_unit_with_watchdog.sh "$_lim" "$@" >"$_log" 2>&1

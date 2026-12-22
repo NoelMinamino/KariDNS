@@ -66,9 +66,9 @@ src/lib/dns_utils.h
 src/config/dns_tsig_acl.c
 src/server/xfr/dns_axfr_ixfr.c
 src/server/xfr/dns_notify.c
-tools/dag.c
-tools/dag_trace_common.c
-tools/dag_tsig_client.c
+tools/dag/dag.c
+tools/dag/dag_trace_common.c
+tools/dag/dag_tsig_client.c
 tests/run_tsig_error_matrix_test.sh
 tests/run_axfr_multikey_tsig_test.sh
 tests/run_dag_axfr_tsig_unsigned_intermediate_test.sh
@@ -81,7 +81,7 @@ src/zone/dns_zone_image.c
 src/zone/dns_zone_lint.c
 src/server/query/dns_cookie_client.c
 src/server/xfr/dns_axfr_ixfr.c
-tools/dag.c
+tools/dag/dag.c
 tests/test_wire_helpers.c
 tests/test_zone_image.c
 tests/test_dag_format.c
@@ -102,9 +102,9 @@ src/zoneio/dns_zone_import.c
 src/zoneio/dns_zone_export.c
 src/zoneio/dns_zone_changes.c
 src/db/dns_pdns_reader.c
-tools/karicheck.c
-tools/karidns_zone.c
-tools/dag.c
+tools/admin/karicheck.c
+tools/admin/karidns_zone.c
+tools/dag/dag.c
 tests/test_zone_text.c
 tests/test_zone_import.c
 tests/test_tinydns_parser.c
@@ -186,22 +186,22 @@ tests/run_capsicum_enosys_test.sh
 
 [dag-output-modes]
 note: dag prints the same answer in the normal, +short, +yaml and +multiline formats; a change of one output is checked in the others and against dig.
-tools/dag.c
-tools/dag_output_yaml.c
-tools/dag_trace.c
-tools/dag_edns_client.c
-tools/dag_iter.c
+tools/dag/dag.c
+tools/dag/dag_output_yaml.c
+tools/dag/dag_trace.c
+tools/dag/dag_edns_client.c
+tools/dag/dag_iter.c
 tests/run_dag_dig_output_compat_test.sh
 tests/run_dag_multiline_ds_single_line_test.sh
 tests/run_dag_yaml_edns_options_test.sh
 docs/dag.md
 
 [dag-plus-options]
-note: the +keyword spelling of dig 9.20 (abbreviations, aliases, case, =value) is canonicalized by tools/dag_plus_opts.c before the parser reads an argument: on the command line and in ~/.digrc (main), on a batch line (-f), and in the options of --replay; a new +option goes into the parser, the table (or the dag-only list) of dag_plus_opts.c, the help text, docs/dag.md, the fuzz harnesses and tests/run_dag_plus_abbrev_test.sh together (dnsqps keeps its own +option parser, tools/dnsqps_opts.c).
-tools/dag.c
-tools/dag_plus_opts.c
-tools/dag_batch.c
-tools/dag_replay.c
+note: the +keyword spelling of dig 9.20 (abbreviations, aliases, case, =value) is canonicalized by tools/dag/dag_plus_opts.c before the parser reads an argument: on the command line and in ~/.digrc (main), on a batch line (-f), and in the options of --replay; a new +option goes into the parser, the table (or the dag-only list) of dag_plus_opts.c, the help text, docs/dag.md, the fuzz harnesses and tests/run_dag_plus_abbrev_test.sh together (dnsqps keeps its own +option parser, tools/dnsqps/dnsqps_opts.c).
+tools/dag/dag.c
+tools/dag/dag_plus_opts.c
+tools/dag/dag_batch.c
+tools/dag/dag_replay.c
 tests/test_dag_format.c
 tests/fuzz/fuzz_dag_cli_args.c
 tests/fuzz/fuzz_dag_batch_file.c
@@ -235,7 +235,7 @@ webadmin/lib/db.js
 webadmin/lib/pipeline.js
 webadmin/lib/store.js
 node/lib/
-tools/karidns_zone.c
+tools/admin/karidns_zone.c
 tests/run_signer_test.sh
 tests/run_signer_pg_test.sh
 tests/run_webadmin_test.sh
@@ -265,7 +265,7 @@ src/lib/dns_dnssec_alg.h
 src/lib/dns_dnssec_key.c
 src/zone/dns_zone_lint.c
 src/lib/dns_wire.c
-tools/dag_edns_client.c
+tools/dag/dag_edns_client.c
 signer/lib/keys.js
 webadmin/ui/js/views/dnssec.js
 webadmin/lib/handlers/write.js
@@ -276,7 +276,7 @@ db/karidns_ext_key_algorithms.sqlite3.sql
 docs/karidns-api.md
 docs/karidns-signer.md
 tests/test_dnssec_key.c
-tools/karidns_signzone.c
+tools/admin/karidns_signzone.c
 src/zone/dns_zone_sign.c
 docs/karidns-signzone.md
 tests/run_db_key_algorithms_migrate_test.sh
@@ -307,16 +307,16 @@ tests/run_signer_pg_test.sh
 webadmin/test/it_write.mjs
 
 [dnssec-key-code]
-note: key text, DNSKEY RDATA, key tag, DS digest, sign / verify and the NSEC3 hash live in src/lib/dns_dnssec_key.c; dag's SIG(0) loader (tools/dag_tsig_client.c) and sig0_sign_packet() (dns_wire.c) are callers, not copies.  A change of what a key file may contain or how a signature is formed reaches all of them and the signer.
+note: key text, DNSKEY RDATA, key tag, DS digest, sign / verify and the NSEC3 hash live in src/lib/dns_dnssec_key.c; dag's SIG(0) loader (tools/dag/dag_tsig_client.c) and sig0_sign_packet() (dns_wire.c) are callers, not copies.  A change of what a key file may contain or how a signature is formed reaches all of them and the signer.
 src/lib/dns_dnssec_key.c
 src/lib/dns_dnssec_key.h
 src/lib/dns_wire.c
-tools/dag_tsig_client.c
+tools/dag/dag_tsig_client.c
 tests/test_dnssec_key.c
 tests/test_sig0_sign.c
 tests/test_dag_tools.c
 tests/fuzz/fuzz_dnssec_key_text.c
-tools/karidns_signzone.c
+tools/admin/karidns_signzone.c
 src/zone/dns_zone_sign.c
 
 [nsec3-hash]

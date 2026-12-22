@@ -16,8 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "tools/dag_pcap_l4.h"
-#include "tools/dag_tcp_reassembly.h"
+#include "tools/dag/dag_pcap_l4.h"
+#include "tools/dag/dag_tcp_reassembly.h"
 
 #define N(a) (sizeof(a) / sizeof((a)[0]))
 

@@ -1,9 +1,11 @@
 #!/bin/sh
 # run_layer_lint_test.sh - the layer rule of the C sources and the sibling map (0.8 R3).
 #   1. tests/check_layer_includes.pl passes on this tree: no #include goes to a higher layer (lib < config < zone < db < zoneio < server),
-#      no header base name is used twice, no source sits in the top directory, the tools stay under their ceilings (docs: the script's header);
+#      no header base name is used twice, no source sits in the top directory or loose in tools/, no tool includes another tool,
+#      the tools stay under their ceilings (docs: the script's header);
 #   2. the check fails when it should: on a scratch tree each rule is broken once and the script must exit 1 and name the file
-#      (an upward include, a tool over its ceiling, a collision, a .c in the top directory, a file outside the layers);
+#      (an upward include, a tool over its ceiling, a collision, a .c in the top directory, a file outside the layers, a cross-tool include,
+#      a loose file in tools/);
 #   3. tests/check_siblings.pl --check-paths passes on this tree (every path of src/SIBLINGS exists), fails on a stale path, and
 #      --diff stays advisory (exit 0);
 #   4. tests/check_makefile_lists.pl passes on this tree (the lists of the Makefile agree) and fails when one is broken on a scratch copy.
@@ -29,16 +31,21 @@ OUT=$($LINT 2>&1) && ok "this tree: $OUT" || bad "this tree has a layer violatio
 # 2. a scratch tree, then one rule broken at a time
 mk() {  # mk DIR: a clean tree with one file in each layer, each including the layer below
     d=$1
-    mkdir -p "$d/src/lib" "$d/src/config" "$d/src/zone" "$d/src/db" "$d/src/zoneio" "$d/src/server/core" "$d/tools" "$d/tests"
+    mkdir -p "$d/src/lib" "$d/src/config" "$d/src/zone" "$d/src/db" "$d/src/zoneio" "$d/src/server/core" "$d/tools/dag" "$d/tools/dnsqps" "$d/tools/tapstat" "$d/tools/admin" "$d/tools/common" "$d/tests"
     echo '/* lib */'                                      > "$d/src/lib/dns_a.h"
     printf '#include "dns_a.h"\n'                         > "$d/src/config/dns_b.h"
     printf '#include "dns_b.h"\n'                         > "$d/src/zone/dns_c.h"
     printf '#include "dns_c.h"\n'                         > "$d/src/db/dns_d.h"
     printf '#include "dns_d.h"\n'                         > "$d/src/zoneio/dns_e.h"
     printf '#include "dns_e.h"\n#include "dns_a.h"\n'     > "$d/src/server/core/dns_f.h"
-    printf '#include "dns_a.h"\n#include <stdio.h>\n'     > "$d/tools/dag_x.c"
-    printf '#include "dns_d.h"\n'                         > "$d/tools/karicheck.c"
-    printf '#include "dns_e.h"\n'                         > "$d/tools/karidns_zone.c"
+    printf '#include "dns_a.h"\n#include <stdio.h>\n'     > "$d/tools/dag/dag_x.c"
+    printf '#include "dns_d.h"\n'                         > "$d/tools/admin/karicheck.c"
+    printf '#include "dns_e.h"\n'                         > "$d/tools/admin/karidns_zone.c"
+    echo '/* dag */'                                      > "$d/tools/dag/dag_h.h"
+    echo '/* dnsqps */'                                   > "$d/tools/dnsqps/dnsqps_h.h"
+    echo '/* admin */'                                    > "$d/tools/admin/admin_h.h"
+    echo '/* common */'                                   > "$d/tools/common/common_h.h"
+    printf '#include "common_h.h"\n'                      > "$d/tools/dnsqps/dnsqps_x.c"
     mkdir -p "$d/src"; printf '[f]\nnote: n\nsrc/lib/dns_a.h\n' > "$d/src/SIBLINGS"
 }
 expect_fail() {  # expect_fail "what" DIR PATTERN
@@ -55,13 +62,13 @@ mk "$T/up2";   echo '#include "dns_f.h"' >> "$T/up2/src/zoneio/dns_e.h"
 expect_fail "an include from zoneio to server" "$T/up2" 'src/zoneio/dns_e.h:2: includes dns_f.h'
 mk "$T/up3";   echo '#include "../../src/config/dns_b.h"' >> "$T/up3/src/lib/dns_a.h"
 expect_fail "an include by a path (base name decides)" "$T/up3" 'src/lib/dns_a.h:2: includes dns_b.h'
-mk "$T/tool";  echo '#include "dns_f.h"' >> "$T/tool/tools/karidns_zone.c"
-expect_fail "a tool that includes a server header" "$T/tool" 'tools/karidns_zone.c:2: includes dns_f.h'
-mk "$T/tool2"; echo '#include "dns_c.h"' >> "$T/tool2/tools/dag_x.c"
-expect_fail "dag over its ceiling (lib only)" "$T/tool2" 'tools/dag_x.c:3: includes dns_c.h'
-mk "$T/tool3"; echo '#include "dns_e.h"' >> "$T/tool3/tools/karicheck.c"
-expect_fail "karicheck over its ceiling (db)" "$T/tool3" 'tools/karicheck.c:2: includes dns_e.h'
-mk "$T/coll";  echo '/* twin */' > "$T/coll/tools/dns_a.h"
+mk "$T/tool";  echo '#include "dns_f.h"' >> "$T/tool/tools/admin/karidns_zone.c"
+expect_fail "a tool that includes a server header" "$T/tool" 'tools/admin/karidns_zone.c:2: includes dns_f.h'
+mk "$T/tool2"; echo '#include "dns_c.h"' >> "$T/tool2/tools/dag/dag_x.c"
+expect_fail "dag over its ceiling (lib only)" "$T/tool2" 'tools/dag/dag_x.c:3: includes dns_c.h'
+mk "$T/tool3"; echo '#include "dns_e.h"' >> "$T/tool3/tools/admin/karicheck.c"
+expect_fail "karicheck over its ceiling (db)" "$T/tool3" 'tools/admin/karicheck.c:2: includes dns_e.h'
+mk "$T/coll";  echo '/* twin */' > "$T/coll/tools/common/dns_a.h"
 expect_fail "a header base name used twice" "$T/coll" 'collides with'
 mk "$T/top";   echo 'int x;' > "$T/top/stray.c"
 expect_fail "a .c in the top directory" "$T/top" 'stray.c: a .c / .h file in the top directory'
@@ -72,12 +79,32 @@ mk "$T/anglenos"; echo '#include"dns_b.h"' >> "$T/anglenos/src/lib/dns_a.h"
 expect_fail "an include without a space after #include" "$T/anglenos" 'src/lib/dns_a.h:2: includes dns_b.h'
 mk "$T/angle"; echo '#include <dns_b.h>' >> "$T/angle/src/lib/dns_a.h"
 expect_fail "an include in angle brackets" "$T/angle" 'src/lib/dns_a.h:2: includes dns_b.h'
-mk "$T/toolh"; printf '#include "shared_x.h"\n' >> "$T/toolh/tools/dag_x.c"; printf '#include "dns_b.h"\n' > "$T/toolh/tools/shared_x.h"
-expect_fail "dag -> tools/ header -> config header (the ceiling is transitive)" "$T/toolh" 'tools/shared_x.h:1: includes dns_b.h'
-mk "$T/toolh2"; echo '#include "dag_t.h"' >> "$T/toolh2/src/lib/dns_a.h"; echo '/* tool */' > "$T/toolh2/tools/dag_t.h"
+mk "$T/toolh"; printf '#include "shared_x.h"\n' >> "$T/toolh/tools/dag/dag_x.c"; printf '#include "dns_b.h"\n' > "$T/toolh/tools/common/shared_x.h"
+expect_fail "dag -> tools/ header -> config header (the ceiling is transitive)" "$T/toolh" 'tools/common/shared_x.h:1: includes dns_b.h'
+mk "$T/toolh2"; echo '#include "dag_t.h"' >> "$T/toolh2/src/lib/dns_a.h"; echo '/* tool */' > "$T/toolh2/tools/dag/dag_t.h"
 expect_fail "src/ including a tools/ header" "$T/toolh2" 'src/lib/dns_a.h:2: includes dag_t.h'
-mk "$T/toolh3"; printf '#include "shared_y.h"\n' >> "$T/toolh3/tools/karicheck.c"; printf '#include "dns_d.h"\n' > "$T/toolh3/tools/shared_y.h"
+mk "$T/toolh3"; printf '#include "shared_y.h"\n' >> "$T/toolh3/tools/admin/karicheck.c"; printf '#include "dns_d.h"\n' > "$T/toolh3/tools/admin/shared_y.h"
 OUT=$($LINT --root "$T/toolh3" 2>&1) && ok "a tools/ header under the ceiling of its includer is quiet" || bad "a tools/ header under its ceiling was refused: $OUT"
+
+# the per-directory rules of tools/
+mk "$T/ctl";   echo '#include "dns_b.h"' > "$T/ctl/tools/admin/karictl.c"
+expect_fail "karictl over its ceiling (lib only)" "$T/ctl" 'tools/admin/karictl.c:1: includes dns_b.h'
+mk "$T/x1";    echo '#include "dnsqps_h.h"' >> "$T/x1/tools/dag/dag_x.c"
+expect_fail "dag including a dnsqps header" "$T/x1" 'tools/dag/dag_x.c:3: includes tools/dnsqps/dnsqps_h.h'
+mk "$T/x2";    echo '#include "admin_h.h"' >> "$T/x2/tools/dag/dag_x.c"
+expect_fail "dag including an admin header" "$T/x2" 'tools/dag/dag_x.c:3: includes tools/admin/admin_h.h'
+mk "$T/x3";    echo '#include "../dag/dag_h.h"' >> "$T/x3/tools/admin/karidns_zone.c"
+expect_fail "admin including a dag header by a path" "$T/x3" 'tools/admin/karidns_zone.c:2: includes tools/dag/dag_h.h'
+mk "$T/x4";    echo '#include "dag_h.h"' >> "$T/x4/tools/common/common_h.h"
+expect_fail "tools/common including a tool header" "$T/x4" 'tools/common/common_h.h:2: includes tools/dag/dag_h.h'
+mk "$T/x5";    echo '#include "../dag/dag_x.c"' >> "$T/x5/tools/dnsqps/dnsqps_x.c"
+expect_fail "dnsqps including a .c of dag" "$T/x5" 'tools/dnsqps/dnsqps_x.c:2: includes tools/dag/dag_x.c'
+mk "$T/loose";  echo 'int x;' > "$T/loose/tools/stray.c"
+expect_fail "a .c directly in tools/" "$T/loose" 'tools/stray.c: a .c / .h file directly in tools/'
+mk "$T/looseh"; echo '/* h */' > "$T/looseh/tools/stray.h"
+expect_fail "a .h directly in tools/" "$T/looseh" 'tools/stray.h: a .c / .h file directly in tools/'
+mk "$T/tdir";   mkdir "$T/tdir/tools/other"; echo 'int y;' > "$T/tdir/tools/other/x.c"
+expect_fail "a file in an unknown tool directory" "$T/tdir" 'tools/other/x.c: not in a known tool directory'
 
 # only the tracked files count where git is there: an untracked scratch file passes, the same file added fails
 mk "$T/git_untracked"
@@ -108,7 +135,8 @@ EOF
     if [ $RC -eq 1 ] && printf '%s\n' "$OUT" | grep -q -- 'scratch.c: a .c / .h file in the top directory'; then ok "a tracked scratch.c in the top directory is caught (stub git)"; else bad "a tracked scratch.c not caught (rc=$RC): $OUT"; fi
 fi
 
-# a downward include and a tool inside its ceiling stay quiet (done by the clean tree: karicheck -> db, karidns_zone -> zoneio, dag -> lib)
+# a downward include and a tool inside its ceiling stay quiet (done by the clean tree: karicheck -> db, karidns_zone -> zoneio, dag -> lib,
+# dnsqps -> tools/common)
 
 # 3. the sibling map
 OUT=$($SIB --check-paths 2>&1) && ok "src/SIBLINGS: $OUT" || bad "src/SIBLINGS has a stale path: $OUT"

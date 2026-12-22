@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../tools/dnsqps.h"
+#include "../../tools/dnsqps/dnsqps.h"
 
 void syslog(int priority, const char *format, ...) {
     (void)priority;

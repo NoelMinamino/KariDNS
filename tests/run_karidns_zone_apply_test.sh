@@ -1,5 +1,5 @@
 #!/bin/sh
-# run_karidns_zone_apply_test.sh - karidns-zone apply (tools/karidns_zone.c, dns_zone_changes.c; docs/karidns-zone.md "apply" and "The change file") and the
+# run_karidns_zone_apply_test.sh - karidns-zone apply (tools/admin/karidns_zone.c, dns_zone_changes.c; docs/karidns-zone.md "apply" and "The change file") and the
 # schema it relies on (0.6.0 items D and E, milestone M1: the C and SQL foundation of the API with permission checks, templates and zone versions).
 #
 #  1. SQLite3: usage errors, --types-list, the change file (stdin, comments, CRLF; every hostile line is refused and nothing is written), a dry run (the JSON

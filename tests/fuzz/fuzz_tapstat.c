@@ -6,8 +6,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../../tools/tapstat_core.h"
-#include "../../tools/dnstap_decode.h"
+#include "../../tools/tapstat/tapstat_core.h"
+#include "../../tools/common/dnstap_decode.h"
 
 static void frame_cb(void *ctx, const uint8_t *frame, size_t len) { tapstat_frame((tapstat_t *)ctx, frame, len); }
 

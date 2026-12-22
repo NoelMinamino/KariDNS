@@ -1,7 +1,7 @@
-/* Compiles tools/karictl.c into test_coverage_sweep_tools with main() renamed,
+/* Compiles tools/admin/karictl.c into test_coverage_sweep_tools with main() renamed,
  * so the sweep can drive karictl's real command-line flow. */
 #define main karictl_main
-#include "../tools/karictl.c"
+#include "../tools/admin/karictl.c"
 
 /* external audit 2026-12 (F-29): the text of a line the server did not finish ends with a NUL (karictl prints it) */
 int karictl_test_read_line_ends(void) {

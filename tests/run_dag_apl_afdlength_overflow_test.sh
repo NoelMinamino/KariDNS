@@ -2,7 +2,7 @@
 # run_dag_apl_afdlength_overflow_test.sh
 #
 # Regression test for a stack-buffer-overflow (CWE-121/CWE-787) found in
-# tools/dag.c: format_rdata_for_display(), case 42 (APL / RFC 3123).
+# tools/dag/dag.c: format_rdata_for_display(), case 42 (APL / RFC 3123).
 #
 # afdlength (the address-family-dependent length field of an APL element)
 # can be attacker-controlled up to 127 (0x7F), but was memcpy()'d directly

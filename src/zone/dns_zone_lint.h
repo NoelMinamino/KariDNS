@@ -4,7 +4,7 @@
 /*
  * dns_zone_lint.h - the checks of `karicheck zone` that look at a parsed zone (zone_arena_t).
  *
- * They used to be part of tools/karicheck.c.  `karidns-dbloader --check` (B12, beta design 7.2) runs the very same code on the zone
+ * They used to be part of tools/admin/karicheck.c.  `karidns-dbloader --check` (B12, beta design 7.2) runs the very same code on the zone
  * the PowerDNS reader built from the rows of a database, so a zone file and a database zone are judged by one implementation.
  * Ordinary process code (malloc allowed, the server's no-allocation and sandbox rules do not apply).
  *

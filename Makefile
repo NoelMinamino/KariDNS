@@ -43,8 +43,8 @@ VERSION ?= $(VERSION_FILE)
 VERSION_DEF = -DKARIDNS_VERSION=\"$(VERSION)\"
 
 CC ?= cc
-# the sources live in src/<layer>/: every compile line passes it, and an include is a bare "dns_x.h"
-SRC_INC_FLAGS = -Isrc/lib -Isrc/config -Isrc/zone -Isrc/db -Isrc/zoneio -Isrc/server/core -Isrc/server/query -Isrc/server/xfr -Isrc/server/store -Isrc/server/dbsync
+# the sources live in src/<layer>/ and tools/<dir>/: every compile line passes it, and an include is a bare "dns_x.h" (tools/common is what the tools share)
+SRC_INC_FLAGS = -Isrc/lib -Isrc/config -Isrc/zone -Isrc/db -Isrc/zoneio -Isrc/server/core -Isrc/server/query -Isrc/server/xfr -Isrc/server/store -Isrc/server/dbsync -Itools/common
 # CPU tuning. -march=native suits binaries built and run on the same machine;
 # distributable packages must be built with MARCH_FLAGS= (baseline ISA), or they
 # die with SIGILL on CPUs lacking the build host's extensions (e.g. AVX-512).
@@ -94,7 +94,7 @@ SERVER_LIB_SRCS = $(SERVER_STATE_SRCS) src/server/dbsync/dns_db_supervisor.c $(S
 # DNS_LIB_SRCS and the configuration parser, for the dag tests
 DAG_TEST_LIB_SRCS = $(DNS_LIB_SRCS) src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/config/dns_tsig_acl.c
 # dag --replay
-DAG_REPLAY_SRCS = tools/dag_replay.c tools/dag_plus_opts.c tools/dnstap_decode.c tools/dag_http.c tools/dag_tls.c
+DAG_REPLAY_SRCS = tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_http.c tools/dag/dag_tls.c
 # the PowerDNS-schema reader and the loader stream
 PDNS_DB_SRCS = src/db/dns_pdns_reader.c src/db/dns_presigned.c src/db/dns_db_stream.c
 
@@ -103,40 +103,40 @@ SRCS = src/server/core/dns_server_core.c $(SERVER_LIB_SRCS)
 OBJS = $(SRCS:.c=.o)
 
 # dag を構成するモジュール (dag.c 以外)。fuzz / unit test / asan ビルドでも共有する
-DAG_MOD_SRCS = tools/dag_output_yaml.c tools/dag_batch.c tools/dag_plus_opts.c tools/dag_axfr_client.c tools/dag_trace.c tools/dag_trace_common.c tools/dag_iter.c tools/dag_roothints.c tools/dag_idn.c tools/dag_tsig_client.c tools/dag_edns_client.c tools/dag_transport.c tools/dag_http.c tools/dag_tls.c tools/dag_replay.c tools/dnstap_decode.c tools/dag_pcap_l4.c tools/dag_tcp_reassembly.c
+DAG_MOD_SRCS = tools/dag/dag_output_yaml.c tools/dag/dag_batch.c tools/dag/dag_plus_opts.c tools/dag/dag_axfr_client.c tools/dag/dag_trace.c tools/dag/dag_trace_common.c tools/dag/dag_iter.c tools/dag/dag_roothints.c tools/common/dag_idn.c tools/dag/dag_tsig_client.c tools/dag/dag_edns_client.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_replay.c tools/common/dnstap_decode.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c
 DAG_TARGET = dag
-DAG_SRCS = tools/dag.c $(DAG_MOD_SRCS) $(DNS_LIB_SRCS)
+DAG_SRCS = tools/dag/dag.c $(DAG_MOD_SRCS) $(DNS_LIB_SRCS)
 
 DAG_OBJS = $(DAG_SRCS:.c=.o)
 
-# dnsqps: the DNS query load generator (docs/dnsqps.md).  tools/dnsqps_xdp.c is the AF_XDP path: built when pkg-config finds libxdp and libbpf (Linux),
+# dnsqps: the DNS query load generator (docs/dnsqps.md).  tools/dnsqps/dnsqps_xdp.c is the AF_XDP path: built when pkg-config finds libxdp and libbpf (Linux),
 # without them dnsqps says so at run time and falls back (--io=xdp is an error, --io=auto uses sockets).  Windows and macOS build the sendto path.
 DQ_XDP_CFLAGS_PROBE != (pkg-config --exists libxdp libbpf 2>/dev/null && echo "-DHAVE_XDP `pkg-config --cflags libxdp libbpf 2>/dev/null`") || true
 DQ_XDP_CFLAGS ?= $(DQ_XDP_CFLAGS_PROBE)
 DQ_XDP_LIBS_PROBE != [ -z "$(DQ_XDP_CFLAGS)" ] || pkg-config --libs libxdp libbpf 2>/dev/null || true
 DQ_XDP_LIBS ?= $(DQ_XDP_LIBS_PROBE)
 DNSQPS_TARGET = dnsqps
-DNSQPS_MOD_SRCS = tools/dnsqps_opts.c tools/dnsqps_query.c tools/dnsqps_resp.c tools/dnsqps_stats.c tools/dnsqps_frame.c tools/dnsqps_io.c tools/dnsqps_xdp.c tools/dnsqps_netmap.c tools/dnsqps_tcp.c tools/dnsqps_agent.c tools/dnsqps_plat.c
+DNSQPS_MOD_SRCS = tools/dnsqps/dnsqps_opts.c tools/dnsqps/dnsqps_query.c tools/dnsqps/dnsqps_resp.c tools/dnsqps/dnsqps_stats.c tools/dnsqps/dnsqps_frame.c tools/dnsqps/dnsqps_io.c tools/dnsqps/dnsqps_xdp.c tools/dnsqps/dnsqps_netmap.c tools/dnsqps/dnsqps_tcp.c tools/dnsqps/dnsqps_agent.c tools/dnsqps/dnsqps_plat.c
 DNSQPS_LIB_SRCS = $(DNS_LIB_SRCS)
-DNSQPS_SRCS = tools/dnsqps.c $(DNSQPS_MOD_SRCS) $(DNSQPS_LIB_SRCS)
+DNSQPS_SRCS = tools/dnsqps/dnsqps.c $(DNSQPS_MOD_SRCS) $(DNSQPS_LIB_SRCS)
 DNSQPS_OBJS = $(DNSQPS_SRCS:.c=.o)
 TEST_DNSQPS_SRCS = tests/test_dnsqps.c $(DNSQPS_MOD_SRCS) $(DNSQPS_LIB_SRCS)
 FUZZ_DNSQPS_RESP_TARGET = tests/fuzz/fuzz_dnsqps_resp
-FUZZ_DNSQPS_RESP_SRCS = tests/fuzz/fuzz_dnsqps_resp.c tools/dnsqps_resp.c tools/dnsqps_frame.c tools/dnsqps_plat.c
+FUZZ_DNSQPS_RESP_SRCS = tests/fuzz/fuzz_dnsqps_resp.c tools/dnsqps/dnsqps_resp.c tools/dnsqps/dnsqps_frame.c tools/dnsqps/dnsqps_plat.c
 FUZZ_DNSQPS_ARGS_TARGET = tests/fuzz/fuzz_dnsqps_args
-FUZZ_DNSQPS_ARGS_SRCS = tests/fuzz/fuzz_dnsqps_args.c tools/dnsqps_opts.c tools/dnsqps_query.c tools/dnsqps_frame.c tools/dnsqps_plat.c $(DNSQPS_LIB_SRCS)
+FUZZ_DNSQPS_ARGS_SRCS = tests/fuzz/fuzz_dnsqps_args.c tools/dnsqps/dnsqps_opts.c tools/dnsqps/dnsqps_query.c tools/dnsqps/dnsqps_frame.c tools/dnsqps/dnsqps_plat.c $(DNSQPS_LIB_SRCS)
 FUZZ_DNSQPS_TCP_TARGET = tests/fuzz/fuzz_dnsqps_tcp
-FUZZ_DNSQPS_TCP_SRCS = tests/fuzz/fuzz_dnsqps_tcp.c tools/dnsqps_resp.c tools/dnsqps_frame.c tools/dnsqps_plat.c
+FUZZ_DNSQPS_TCP_SRCS = tests/fuzz/fuzz_dnsqps_tcp.c tools/dnsqps/dnsqps_resp.c tools/dnsqps/dnsqps_frame.c tools/dnsqps/dnsqps_plat.c
 FUZZ_DNSQPS_MSG_TARGET = tests/fuzz/fuzz_dnsqps_msg
-FUZZ_DNSQPS_MSG_SRCS = tests/fuzz/fuzz_dnsqps_msg.c tools/dnsqps_agent.c tools/dnsqps_stats.c tools/dnsqps_opts.c tools/dnsqps_query.c tools/dnsqps_frame.c tools/dnsqps_plat.c $(DNSQPS_LIB_SRCS)
+FUZZ_DNSQPS_MSG_SRCS = tests/fuzz/fuzz_dnsqps_msg.c tools/dnsqps/dnsqps_agent.c tools/dnsqps/dnsqps_stats.c tools/dnsqps/dnsqps_opts.c tools/dnsqps/dnsqps_query.c tools/dnsqps/dnsqps_frame.c tools/dnsqps/dnsqps_plat.c $(DNSQPS_LIB_SRCS)
 
 KARICTL_TARGET = karictl
-KARICTL_SRCS = tools/karictl.c src/lib/dns_mem_advice.c
+KARICTL_SRCS = tools/admin/karictl.c src/lib/dns_mem_advice.c
 KARICTL_OBJS = $(KARICTL_SRCS:.c=.o)
 
 # karidns-tapstat: aggregates the dnstap stream (POSIX only; not part of the Windows build of dag)
 TAPSTAT_TARGET = karidns-tapstat
-TAPSTAT_SRCS = tools/karidns_tapstat.c tools/tapstat_core.c tools/dnstap_decode.c
+TAPSTAT_SRCS = tools/tapstat/karidns_tapstat.c tools/tapstat/tapstat_core.c tools/common/dnstap_decode.c
 TAPSTAT_OBJS = $(TAPSTAT_SRCS:.c=.o)
 
 FUZZ_TARGET = tests/fuzz/fuzz_dns_wire
@@ -207,7 +207,7 @@ FUZZ_IPC_FRAME_SRCS = tests/fuzz/fuzz_ipc_frame.c
 
 FUZZ_ZONE_CHANGES_TARGET = tests/fuzz/fuzz_zone_changes
 FUZZ_ZONE_CHANGES_SRCS = tests/fuzz/fuzz_zone_changes.c src/zoneio/dns_zone_changes.c src/zoneio/dns_zone_render.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) $(PDNS_XFR_DEPS)
-# karidns-signzone: the engine, the verifier and what they read and write (the sources of the tool without tools/karidns_signzone.c)
+# karidns-signzone: the engine, the verifier and what they read and write (the sources of the tool without tools/admin/karidns_signzone.c)
 SIGNZONE_LIB_SRCS = src/zone/dns_zone_sign.c src/zone/dns_zone_masterfmt.c src/zone/dns_zone_dnssec.c src/zone/dns_zone_dnssec_verify.c src/zone/dns_zone_canon.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c src/db/dns_presigned.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_cidr.c
 FUZZ_DNSSEC_KEY_TARGET = tests/fuzz/fuzz_dnssec_key_text
 FUZZ_DNSSEC_KEY_SRCS = tests/fuzz/fuzz_dnssec_key_text.c src/lib/dns_dnssec_key.c src/lib/dns_dnssec_alg.c
@@ -251,16 +251,16 @@ FUZZ_DAG_BATCH_FILE_TARGET = tests/fuzz/fuzz_dag_batch_file
 FUZZ_DAG_BATCH_FILE_SRCS = tests/fuzz/fuzz_dag_batch_file.c $(DAG_MOD_SRCS) $(DNS_LIB_SRCS)
 
 FUZZ_DAG_REPLAY_PCAP_READER_TARGET = tests/fuzz/fuzz_dag_replay_pcap_reader
-FUZZ_DAG_REPLAY_PCAP_READER_SRCS = tests/fuzz/fuzz_dag_replay_pcap_reader.c $(DAG_REPLAY_SRCS) tools/dag_pcap_l4.c tools/dag_tcp_reassembly.c $(DNS_LIB_SRCS)
+FUZZ_DAG_REPLAY_PCAP_READER_SRCS = tests/fuzz/fuzz_dag_replay_pcap_reader.c $(DAG_REPLAY_SRCS) tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c $(DNS_LIB_SRCS)
 
 FUZZ_DAG_REPLAY_DIFF_TARGET = tests/fuzz/fuzz_dag_replay_diff
-FUZZ_DAG_REPLAY_DIFF_SRCS = tests/fuzz/fuzz_dag_replay_diff.c $(DAG_REPLAY_SRCS) tools/dag_pcap_l4.c tools/dag_tcp_reassembly.c $(DNS_LIB_SRCS)
+FUZZ_DAG_REPLAY_DIFF_SRCS = tests/fuzz/fuzz_dag_replay_diff.c $(DAG_REPLAY_SRCS) tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c $(DNS_LIB_SRCS)
 
 FUZZ_TAPSTAT_TARGET = tests/fuzz/fuzz_tapstat
-FUZZ_TAPSTAT_SRCS = tests/fuzz/fuzz_tapstat.c tools/tapstat_core.c tools/dnstap_decode.c
+FUZZ_TAPSTAT_SRCS = tests/fuzz/fuzz_tapstat.c tools/tapstat/tapstat_core.c tools/common/dnstap_decode.c
 
 FUZZ_DAG_TCP_REASSEMBLY_TARGET = tests/fuzz/fuzz_dag_tcp_reassembly
-FUZZ_DAG_TCP_REASSEMBLY_SRCS = tests/fuzz/fuzz_dag_tcp_reassembly.c tools/dag_tcp_reassembly.c tools/dag_pcap_l4.c $(DAG_REPLAY_SRCS) $(DNS_LIB_SRCS)
+FUZZ_DAG_TCP_REASSEMBLY_SRCS = tests/fuzz/fuzz_dag_tcp_reassembly.c tools/dag/dag_tcp_reassembly.c tools/dag/dag_pcap_l4.c $(DAG_REPLAY_SRCS) $(DNS_LIB_SRCS)
 
 .PHONY: distclean
 .PHONY: dnsqps_test fuzz_dnsqps_resp fuzz_dnsqps_args fuzz_dnsqps_msg fuzz_dnsqps_tcp
@@ -290,26 +290,26 @@ $(DNSQPS_TARGET): $(DNSQPS_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lssl -lcrypto -lz $(DQ_XDP_LIBS) $(WIN_LDFLAGS)
 
 # the two files that see HAVE_XDP; the other objects do not need the flags of libxdp
-tools/dnsqps_io.o: tools/dnsqps_io.c
-	$(CC) $(CFLAGS) $(DQ_XDP_CFLAGS) $(DEPFLAGS) -c tools/dnsqps_io.c -o $@
+tools/dnsqps/dnsqps_io.o: tools/dnsqps/dnsqps_io.c
+	$(CC) $(CFLAGS) $(DQ_XDP_CFLAGS) $(DEPFLAGS) -c tools/dnsqps/dnsqps_io.c -o $@
 
-tools/dnsqps_xdp.o: tools/dnsqps_xdp.c
-	$(CC) $(CFLAGS) $(DQ_XDP_CFLAGS) $(DEPFLAGS) -c tools/dnsqps_xdp.c -o $@
+tools/dnsqps/dnsqps_xdp.o: tools/dnsqps/dnsqps_xdp.c
+	$(CC) $(CFLAGS) $(DQ_XDP_CFLAGS) $(DEPFLAGS) -c tools/dnsqps/dnsqps_xdp.c -o $@
 
 KARICHECK_OBJS = $(KARICHECK_LIB_SRCS:.c=.o)
-karicheck: VERSION tools/karicheck.c $(KARICHECK_OBJS)
-	$(CC_DEPS) $(CFLAGS) tools/karicheck.c $(KARICHECK_OBJS) -o karicheck $(LDFLAGS) -lcrypto
+karicheck: VERSION tools/admin/karicheck.c $(KARICHECK_OBJS)
+	$(CC_DEPS) $(CFLAGS) tools/admin/karicheck.c $(KARICHECK_OBJS) -o karicheck $(LDFLAGS) -lcrypto
 
 # The test build of karicheck that logs the code of every message (KARICHECK_CODE_LOG, tests/run_karicheck_codes_test.sh).  The shipped
 # karicheck has no such code: this one is compiled from the sources with -DKARIDNS_DIAG_CODELOG, not from the shared objects.
-KARICHECK_CODELOG_SRCS = tools/karicheck.c $(KARICHECK_LIB_SRCS)
+KARICHECK_CODELOG_SRCS = tools/admin/karicheck.c $(KARICHECK_LIB_SRCS)
 karicheck-codelog: $(KARICHECK_CODELOG_SRCS)
 	$(CC_DEPS) $(CFLAGS) -DKARIDNS_DIAG_CODELOG $(KARICHECK_CODELOG_SRCS) -o karicheck-codelog $(LDFLAGS) -lcrypto
 
 # karidns-signzone (docs/karidns-signzone.md): KariDNS's own DNSSEC zone signer.  The engine and the verifier are src/zone/dns_zone_sign.c and
 # dns_zone_dnssec_verify.c (what they share: dns_zone_dnssec.c), the keys src/lib/dns_dnssec_key.c; the zone text goes through src/zoneio.
 SIGNZONE_TARGET = karidns-signzone
-SIGNZONE_SRCS = tools/karidns_signzone.c $(SIGNZONE_LIB_SRCS)
+SIGNZONE_SRCS = tools/admin/karidns_signzone.c $(SIGNZONE_LIB_SRCS)
 karidns-signzone: VERSION $(SIGNZONE_SRCS)
 	$(CC_DEPS) $(CFLAGS) $(SIGNZONE_SRCS) -o $(SIGNZONE_TARGET) $(LDFLAGS) -lcrypto
 
@@ -323,7 +323,7 @@ karidns-signzone: VERSION $(SIGNZONE_SRCS)
 DEPFLAGS ?= -MMD -MP
 CC_DEPS = sh tools/cc_deps.sh $(CC)
 # VERSION: -DKARIDNS_VERSION comes from it, and a new number must not leave objects that print the old one.
-ALL_C != ls src/*/*.c src/*/*/*.c tools/*.c tests/*.c tests/fuzz/*.c 2>/dev/null
+ALL_C != ls src/*/*.c src/*/*/*.c tools/*/*.c tests/*.c tests/fuzz/*.c 2>/dev/null
 $(ALL_C:.c=.o) $(ALL_C:.c=.uta.o) $(ALL_C:.c=.utn.o) $(ALL_C:.c=.fz.o) $(ALL_C:.c=.asan.o) $(ALL_C:.c=.tsan.o) $(ALL_C:.c=.ev.o): VERSION
 
 .SUFFIXES: .c .o
@@ -334,26 +334,26 @@ $(ALL_C:.c=.o) $(ALL_C:.c=.uta.o) $(ALL_C:.c=.utn.o) $(ALL_C:.c=.fz.o) $(ALL_C:.
 %.o: %.c
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-# The objects are built by the suffix rule above.  The main tools/ headers of dag's objects are listed for a make that does not read the .d files
+# The objects are built by the suffix rule above.  The main tools/dag/ headers of dag's objects are listed for a make that does not read the .d files
 # (GNU make 3.81 of macOS, see DEPFLAGS above); run make clean after other header changes.
-tools/dag.o: tools/dag.c tools/dag_internal.h tools/dag_plus_opts.h tools/dag_output_yaml.h tools/dag_batch.h tools/dag_axfr_client.h tools/dag_trace.h tools/dag_iter.h tools/dag_tsig_client.h tools/dag_edns_client.h tools/dag_transport.h
-tools/dag_output_yaml.o: tools/dag_output_yaml.c tools/dag_output_yaml.h tools/dag_internal.h
-tools/dag_batch.o: tools/dag_batch.c tools/dag_batch.h tools/dag_internal.h tools/dag_plus_opts.h
-tools/dag_axfr_client.o: tools/dag_axfr_client.c tools/dag_axfr_client.h tools/dag_internal.h
-tools/dag_trace.o: tools/dag_trace.c tools/dag_trace.h tools/dag_trace_common.h tools/dag_internal.h tools/dag_output_yaml.h tools/dag_axfr_client.h
-tools/dag_trace_common.o: tools/dag_trace_common.c tools/dag_trace_common.h tools/dag_internal.h
-tools/dag_iter.o: tools/dag_iter.c tools/dag_iter.h tools/dag_roothints.h tools/dag_trace_common.h tools/dag_internal.h tools/dag_output_yaml.h tools/dag_axfr_client.h
-tools/dag_roothints.o: tools/dag_roothints.c tools/dag_roothints.h tools/dag_internal.h
-tools/dag_idn.o: tools/dag_idn.c tools/dag_idn.h
-tools/dag_plus_opts.o: tools/dag_plus_opts.c tools/dag_plus_opts.h
-tools/dag_tsig_client.o: tools/dag_tsig_client.c tools/dag_tsig_client.h tools/dag_internal.h
-tools/dag_edns_client.o: tools/dag_edns_client.c tools/dag_edns_client.h tools/dag_internal.h
-tools/dag_transport.o: tools/dag_transport.c tools/dag_transport.h tools/dag_internal.h tools/dag_http.h tools/dag_tls.h
-tools/dag_pcap_l4.o: tools/dag_pcap_l4.c tools/dag_pcap_l4.h
-tools/dag_tcp_reassembly.o: tools/dag_tcp_reassembly.c tools/dag_tcp_reassembly.h tools/dag_pcap_l4.h
-tools/dag_tls.o: tools/dag_tls.c tools/dag_tls.h tools/dag_internal.h
-tools/dag_http.o: tools/dag_http.c tools/dag_http.h tools/dag_internal.h
-tools/dag_replay.o: tools/dag_replay.c tools/dag_replay.h tools/dag_plus_opts.h tools/dag_pcap_l4.h tools/dag_tcp_reassembly.h tools/dag_http.h tools/dag_tls.h
+tools/dag/dag.o: tools/dag/dag.c tools/dag/dag_internal.h tools/dag/dag_plus_opts.h tools/dag/dag_output_yaml.h tools/dag/dag_batch.h tools/dag/dag_axfr_client.h tools/dag/dag_trace.h tools/dag/dag_iter.h tools/dag/dag_tsig_client.h tools/dag/dag_edns_client.h tools/dag/dag_transport.h
+tools/dag/dag_output_yaml.o: tools/dag/dag_output_yaml.c tools/dag/dag_output_yaml.h tools/dag/dag_internal.h
+tools/dag/dag_batch.o: tools/dag/dag_batch.c tools/dag/dag_batch.h tools/dag/dag_internal.h tools/dag/dag_plus_opts.h
+tools/dag/dag_axfr_client.o: tools/dag/dag_axfr_client.c tools/dag/dag_axfr_client.h tools/dag/dag_internal.h
+tools/dag/dag_trace.o: tools/dag/dag_trace.c tools/dag/dag_trace.h tools/dag/dag_trace_common.h tools/dag/dag_internal.h tools/dag/dag_output_yaml.h tools/dag/dag_axfr_client.h
+tools/dag/dag_trace_common.o: tools/dag/dag_trace_common.c tools/dag/dag_trace_common.h tools/dag/dag_internal.h
+tools/dag/dag_iter.o: tools/dag/dag_iter.c tools/dag/dag_iter.h tools/dag/dag_roothints.h tools/dag/dag_trace_common.h tools/dag/dag_internal.h tools/dag/dag_output_yaml.h tools/dag/dag_axfr_client.h
+tools/dag/dag_roothints.o: tools/dag/dag_roothints.c tools/dag/dag_roothints.h tools/dag/dag_internal.h
+tools/common/dag_idn.o: tools/common/dag_idn.c tools/common/dag_idn.h
+tools/dag/dag_plus_opts.o: tools/dag/dag_plus_opts.c tools/dag/dag_plus_opts.h
+tools/dag/dag_tsig_client.o: tools/dag/dag_tsig_client.c tools/dag/dag_tsig_client.h tools/dag/dag_internal.h
+tools/dag/dag_edns_client.o: tools/dag/dag_edns_client.c tools/dag/dag_edns_client.h tools/dag/dag_internal.h
+tools/dag/dag_transport.o: tools/dag/dag_transport.c tools/dag/dag_transport.h tools/dag/dag_internal.h tools/dag/dag_http.h tools/dag/dag_tls.h
+tools/dag/dag_pcap_l4.o: tools/dag/dag_pcap_l4.c tools/dag/dag_pcap_l4.h
+tools/dag/dag_tcp_reassembly.o: tools/dag/dag_tcp_reassembly.c tools/dag/dag_tcp_reassembly.h tools/dag/dag_pcap_l4.h
+tools/dag/dag_tls.o: tools/dag/dag_tls.c tools/dag/dag_tls.h tools/dag/dag_internal.h
+tools/dag/dag_http.o: tools/dag/dag_http.c tools/dag/dag_http.h tools/dag/dag_internal.h
+tools/dag/dag_replay.o: tools/dag/dag_replay.c tools/dag/dag_replay.h tools/dag/dag_plus_opts.h tools/dag/dag_pcap_l4.h tools/dag/dag_tcp_reassembly.h tools/dag/dag_http.h tools/dag/dag_tls.h
 
 # 0.6.2: the quiet syslog() of the unit tests (tests/test_syslog_quiet.c): their error paths do not fill the system log
 TEST_SYSLOG_QUIET = tests/test_syslog_quiet.c
@@ -403,8 +403,8 @@ TEST_COV_SWEEP_SRCS = tests/test_coverage_sweep.c $(ENGINE_TEST_SRCS) $(TEST_SYS
 TEST_COV_SWEEP_NET_SRCS = tests/test_coverage_sweep_net.c $(DAG_MOD_SRCS) $(DAG_TEST_LIB_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_COV_SWEEP_TOOLS_SRCS = tests/test_coverage_sweep_tools.c tests/test_coverage_sweep_karictl_main.c $(CONF_ZFIRST_SRCS) $(CHECK_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_COV_SWEEP_DAG_SRCS = tests/test_coverage_sweep_dag.c $(DAG_MOD_SRCS) $(DAG_TEST_LIB_SRCS) $(TEST_SYSLOG_QUIET)
-TEST_DAGREASM_SRCS = tests/test_dag_reassembly.c tools/dag_pcap_l4.c tools/dag_tcp_reassembly.c $(TEST_SYSLOG_QUIET)
-TEST_DAG_TOOLS_SRCS = tests/test_dag_tools.c tools/dag_tcp_reassembly.c tools/dag_pcap_l4.c tools/dag_tsig_client.c tools/dag_replay.c tools/dag_plus_opts.c tools/dnstap_decode.c tools/dag_transport.c tools/dag_http.c tools/dag_tls.c src/lib/dns_zone_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(WIRE_SRCS) src/lib/dns_utils.c $(TEST_SYSLOG_QUIET)
+TEST_DAGREASM_SRCS = tests/test_dag_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c $(TEST_SYSLOG_QUIET)
+TEST_DAG_TOOLS_SRCS = tests/test_dag_tools.c tools/dag/dag_tcp_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tsig_client.c tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c src/lib/dns_zone_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(WIRE_SRCS) src/lib/dns_utils.c $(TEST_SYSLOG_QUIET)
 TEST_SERVER_CORE_SRCS = tests/test_server_core.c src/server/core/dns_server_core.c $(SERVER_STATE_SRCS) $(ENGINE_SNAPSHOT_SRCS) $(TEST_SYSLOG_QUIET)
 
 FI_WRAP_LDFLAGS  = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=strdup -Wl,--wrap=strndup -Wl,--wrap=posix_memalign
@@ -684,8 +684,8 @@ karidns-dbloader-evict: $(DBLOADER_DRV_STAMP) $(DBLOADER_SRCS)
 # 0.6.0 karidns-zone (docs/karidns-zone.md): the command line of the ZoneImporter / ZoneExporter.  It links the DB drivers of DB_DRIVERS like
 # karidns-dbloader and runs as an ordinary user.  make karidns-zone DB_DRIVERS="sqlite3 postgresql"
 KARIDNS_ZONE_TARGET = karidns-zone
-KARIDNS_ZONE_SRCS = tools/karidns_zone.c tools/dag_idn.c src/zoneio/dns_zone_import.c src/zoneio/dns_zone_changes.c src/zoneio/dns_zone_render.c src/zoneio/dns_zone_export.c src/zoneio/dns_zone_msg.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) src/zone/dns_zone_lint.c src/zone/dns_zone_canon.c src/config/dns_config_parser.c src/config/dns_tsig_acl.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_cidr.c src/zone/dns_zone_image.c $(DBLOADER_DRV_SRCS)
-KARIDNS_ZONE_HDRS = tools/dag_idn.h src/db/dns_db_driver.h src/zoneio/dns_zone_import.h src/zoneio/dns_zone_changes.h src/zoneio/dns_zone_render.h src/zoneio/dns_zone_export.h src/zoneio/dns_zone_msg.h src/zoneio/dns_zone_text.h src/zoneio/dns_zone_rows.h src/zone/dns_zone_lint.h src/lib/dns_diag.h src/lib/dns_diag_codes.h
+KARIDNS_ZONE_SRCS = tools/admin/karidns_zone.c tools/common/dag_idn.c src/zoneio/dns_zone_import.c src/zoneio/dns_zone_changes.c src/zoneio/dns_zone_render.c src/zoneio/dns_zone_export.c src/zoneio/dns_zone_msg.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) src/zone/dns_zone_lint.c src/zone/dns_zone_canon.c src/config/dns_config_parser.c src/config/dns_tsig_acl.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_cidr.c src/zone/dns_zone_image.c $(DBLOADER_DRV_SRCS)
+KARIDNS_ZONE_HDRS = tools/common/dag_idn.h src/db/dns_db_driver.h src/zoneio/dns_zone_import.h src/zoneio/dns_zone_changes.h src/zoneio/dns_zone_render.h src/zoneio/dns_zone_export.h src/zoneio/dns_zone_msg.h src/zoneio/dns_zone_text.h src/zoneio/dns_zone_rows.h src/zone/dns_zone_lint.h src/lib/dns_diag.h src/lib/dns_diag_codes.h
 
 karidns-zone: $(DBLOADER_DRV_STAMP) $(KARIDNS_ZONE_SRCS) $(KARIDNS_ZONE_HDRS)
 	$(CC_DEPS) $(CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(KARIDNS_ZONE_SRCS) -o $(KARIDNS_ZONE_TARGET) $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS) $(IDN_LDFLAGS)
@@ -914,7 +914,7 @@ TSAN_TEST_BINS = test_epoch_rcu-tsan test_said_once-tsan test_zone_sign-tsan kar
 tsan-test-bins: $(TSAN_TEST_BINS)
 .PHONY: tsan-test-bins
 
-TEST_TAPSTAT_SRCS = tests/test_tapstat.c tools/tapstat_core.c tools/dnstap_decode.c $(TEST_SYSLOG_QUIET)
+TEST_TAPSTAT_SRCS = tests/test_tapstat.c tools/tapstat/tapstat_core.c tools/common/dnstap_decode.c $(TEST_SYSLOG_QUIET)
 test_tapstat: $(TEST_TAPSTAT_SRCS)
 	$(CC_DEPS) $(CFLAGS) -I. $(TEST_TAPSTAT_SRCS) -o test_tapstat $(LDFLAGS)
 
@@ -1029,11 +1029,11 @@ test_coverage_sweep_net: $(TEST_COV_SWEEP_NET_SRCS)
 coverage_sweep_net_test: test_coverage_sweep_net
 	./test_coverage_sweep_net
 
-test_coverage_sweep_tools: $(TEST_COV_SWEEP_TOOLS_SRCS) tools/karicheck.c tools/karictl.c
+test_coverage_sweep_tools: $(TEST_COV_SWEEP_TOOLS_SRCS) tools/admin/karicheck.c tools/admin/karictl.c
 	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_COV_SWEEP_TOOLS_SRCS) -o test_coverage_sweep_tools $(LDFLAGS) -lcrypto -lpthread -lm
 
 # the same with the code log, for tests/run_karicheck_codes_test.sh
-test_coverage_sweep_tools-codelog: $(TEST_COV_SWEEP_TOOLS_SRCS) tools/karicheck.c tools/karictl.c
+test_coverage_sweep_tools-codelog: $(TEST_COV_SWEEP_TOOLS_SRCS) tools/admin/karicheck.c tools/admin/karictl.c
 	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -DKARIDNS_DIAG_CODELOG -I. $(TEST_COV_SWEEP_TOOLS_SRCS) -o test_coverage_sweep_tools-codelog $(LDFLAGS) -lcrypto -lpthread -lm
 
 coverage_sweep_tools_test: test_coverage_sweep_tools
@@ -1135,9 +1135,9 @@ UT_ASAN_LDFLAGS = -fsanitize=address,undefined -pthread -lm $(BREW_LDFLAGS) $(DA
 .c.utn.o:
 	$(CC) $(UT_ASAN_CFLAGS) -I. $(DEPFLAGS) -c $< -o $@
 # test sources that #include a tool's .c file
-tests/test_dag_format.uta.o tests/test_dag_iter.uta.o tests/test_coverage_sweep_dag.uta.o tests/test_coverage_sweep_net.uta.o: tools/dag.c
-tests/test_coverage_sweep_tools.uta.o: tools/karicheck.c tools/karictl.c
-tests/test_coverage_sweep_karictl_main.uta.o: tools/karictl.c
+tests/test_dag_format.uta.o tests/test_dag_iter.uta.o tests/test_coverage_sweep_dag.uta.o tests/test_coverage_sweep_net.uta.o: tools/dag/dag.c
+tests/test_coverage_sweep_tools.uta.o: tools/admin/karicheck.c tools/admin/karictl.c
+tests/test_coverage_sweep_karictl_main.uta.o: tools/admin/karictl.c
 tests/test_db_sqlite3.uta.o: src/db/karidns_dbloader.c src/db/dns_db_driver.h
 
 test_db_stream-asan: $(TEST_DBSTREAM_SRCS:.c=.uta.o)
@@ -1644,7 +1644,7 @@ COV_PG_OBJ != [ -n "$(DBPG_HAVE)" ] && printf -- '-object=test_db_pgsql' || true
 COV_BIN_OBJS += $(COV_PG_OBJ)
 # B11c: the loader itself (src/db/karidns_dbloader.c, with the drivers the build host has) and the SQLite3 driver / loader unit test
 COV_BIN_OBJS += -object=karidns-dbloader -object=test_db_sqlite3
-# 0.6.0: karidns-zone (tools/karidns_zone.c), run by tests/run_karidns_zone_test.sh and run_karidns_zone_pg_test.sh
+# 0.6.0: karidns-zone (tools/admin/karidns_zone.c), run by tests/run_karidns_zone_test.sh and run_karidns_zone_pg_test.sh
 COV_BIN_OBJS += -object=karidns-zone
 COV_DB_DRIVERS != if [ -n "$(DBPG_HAVE)" ]; then echo "sqlite3 postgresql"; else echo sqlite3; fi
 COV_BIN_OBJS += $(COV_FUZZ_OBJS)
@@ -1932,8 +1932,9 @@ clean: clean-fuzz coverage-clean
 	rm -f *.uta.o *.utn.o tests/*.uta.o tests/*.utn.o tools/*.uta.o tools/*.utn.o
 	rm -f tests/fi/kari_fi_preload.so
 	@# the header dependencies of the objects and programs (DEPFLAGS, CC_DEPS)
-	rm -f *.d tools/*.d tests/*.d tests/db/*.d tests/fi/*.d tests/fuzz/*.d
+	rm -f *.d tools/*.d tools/*/*.d tests/*.d tests/db/*.d tests/fi/*.d tests/fuzz/*.d
 	rm -f src/*/*.o src/*/*/*.o src/*/*.d src/*/*/*.d
+	rm -f tools/*/*.o
 	rm -f dbloader-drivers-*.stamp
 
 # clean and the files ./configure wrote (docs/building.md)
@@ -2163,7 +2164,7 @@ fuzz_test: fuzz_all
 	@sh tests/run_fuzz_smoke_test.sh all
 
 clean-fuzz:
-	rm -f *.fz.o tests/fuzz/*.fz.o tools/*.fz.o src/*/*.fz.o src/*/*/*.fz.o
+	rm -f *.fz.o tests/fuzz/*.fz.o tools/*.fz.o tools/*/*.fz.o src/*/*.fz.o src/*/*/*.fz.o
 	rm -f $(FUZZ_XFR_STATE_TARGET) $(FUZZ_IPC_FRAME_TARGET) $(FUZZ_IP_TEXT_TARGET) $(FUZZ_ALIAS_RESPONSE_TARGET) $(FUZZ_FORWARD_RESPONSE_TARGET)
 	rm -f $(FUZZ_TARGET) $(FUZZ_DNSSEC_KEY_TARGET) $(FUZZ_SIGNZONE_TARGET) $(FUZZ_DNSSEC_VERIFY_TARGET) $(FUZZ_CORE_TARGET) $(FUZZ_ZONE_TARGET) $(FUZZ_ZONE_IMAGE_TARGET) $(FUZZ_ZONE_IMAGE_VALIDATE_TARGET) tests/fuzz/generate_zone_image_corpus $(FUZZ_CONF_TARGET) $(FUZZ_JSON_ESCAPE_TARGET) $(FUZZ_ZONE_TEXT_TARGET) $(FUZZ_ZONE_CHANGES_TARGET) $(FUZZ_TSIG_TARGET) $(FUZZ_DAG_TARGET) $(FUZZ_TSIG_VERIFY_TARGET) $(FUZZ_DB_STREAM_TARGET) $(FUZZ_PDNS_CONTENT_TARGET) $(FUZZ_PDNS_METADATA_TARGET) $(FUZZ_DB_CHECKLINE_TARGET)
 	rm -f $(FUZZ_DAG_HASH_TARGET) $(FUZZ_DAG_CHUNKED_HTTP_TARGET) $(FUZZ_DAG_RDATA_YAML_TARGET) $(FUZZ_DAG_AXFR_STREAM_TARGET) $(FUZZ_DAG_CLI_ARGS_TARGET) $(FUZZ_DAG_BATCH_FILE_TARGET)
@@ -2214,11 +2215,11 @@ $(EVICT_TARGET): $(EVICT_OBJS)
 	$(CC) $(EVICT_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 # --- ASan版ツール群 ---
-KARICHECK_ASAN_SRCS = tools/karicheck.c $(CONF_ZFIRST_SRCS) $(CHECK_SRCS)
+KARICHECK_ASAN_SRCS = tools/admin/karicheck.c $(CONF_ZFIRST_SRCS) $(CHECK_SRCS)
 karicheck-asan: $(KARICHECK_ASAN_SRCS)
 	$(CC_DEPS) $(ASAN_CFLAGS) $(KARICHECK_ASAN_SRCS) -o $@ $(LDFLAGS) -lcrypto
 
-DAG_ASAN_SRCS = tools/dag.c $(DAG_MOD_SRCS) $(DNS_LIB_SRCS)
+DAG_ASAN_SRCS = tools/dag/dag.c $(DAG_MOD_SRCS) $(DNS_LIB_SRCS)
 # (files, not .PHONY: a phony one was linked again by every test that names it, and two tests of one tree running at once raced on the file it
 # writes.  The headers come from karidns-signzone-asan.d / -tsan.d, which tools/cc_deps.sh writes and DEP_FILES reads, VERSION as for the others)
 karidns-signzone-asan: VERSION $(SIGNZONE_SRCS)
@@ -2236,7 +2237,7 @@ dnsqps-asan: $(DNSQPS_SRCS)
 dnsqps-tsan: $(DNSQPS_SRCS)
 	$(CC_DEPS) $(TSAN_CFLAGS) $(DQ_XDP_CFLAGS) $(DNSQPS_SRCS) -o $@ $(TSAN_LDFLAGS) -lssl -lcrypto -lz -lpthread -lm $(DQ_XDP_LIBS)
 
-KARICTL_ASAN_SRCS = tools/karictl.c src/lib/dns_mem_advice.c
+KARICTL_ASAN_SRCS = tools/admin/karictl.c src/lib/dns_mem_advice.c
 karictl-asan: $(KARICTL_ASAN_SRCS)
 	$(CC_DEPS) $(ASAN_CFLAGS) $(KARICTL_ASAN_SRCS) -o $@ $(LDFLAGS) -lcrypto -fsanitize=address,undefined
 
@@ -2252,5 +2253,5 @@ tools-asan: karicheck-asan karidns-signzone-asan dag-asan karictl-asan karidns-t
 
 # The header dependencies of the objects and programs (DEPFLAGS, CC_DEPS above).  Read last: the first rule of a .d file must not become the
 # default target.  Only the .d files that exist (the first build has none and needs none).
-DEP_FILES != ls *.d src/*/*.d src/*/*/*.d tools/*.d tests/*.d tests/db/*.d tests/fi/*.d tests/fuzz/*.d $(COV_FUZZ_DIR)/*.d 2>/dev/null || true
+DEP_FILES != ls *.d src/*/*.d src/*/*/*.d tools/*/*.d tests/*.d tests/db/*.d tests/fi/*.d tests/fuzz/*.d $(COV_FUZZ_DIR)/*.d 2>/dev/null || true
 -include $(DEP_FILES)

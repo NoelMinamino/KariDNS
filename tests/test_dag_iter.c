@@ -17,12 +17,12 @@
 #include <string.h>
 
 #define main dag_main
-#include "../tools/dag.c"
+#include "../tools/dag/dag.c"
 #undef main
 
-#include "../tools/dag_iter.h"
-#include "../tools/dag_roothints.h"
-#include "../tools/dag_trace_common.h"
+#include "../tools/dag/dag_iter.h"
+#include "../tools/dag/dag_roothints.h"
+#include "../tools/dag/dag_trace_common.h"
 
 static int g_fail = 0;
 

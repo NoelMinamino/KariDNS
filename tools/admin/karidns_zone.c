@@ -38,7 +38,7 @@
 #include <unistd.h>
 #ifdef HAVE_LIBIDN2
 #include <idn2.h>
-#include "tools/dag_idn.h"
+#include "dag_idn.h"
 #endif
 
 #include "dns_config_parser.h"
@@ -57,7 +57,7 @@
 #define KARIDNS_VERSION "dev"
 #endif
 
-/* Stub for open_via_dir_cache used by dns_config_parser.c (as in tools/karicheck.c: an ordinary process opens files the plain way) */
+/* Stub for open_via_dir_cache used by dns_config_parser.c (as in tools/admin/karicheck.c: an ordinary process opens files the plain way) */
 int open_via_dir_cache(const char *path, int flags, mode_t mode, bool writable) {
     (void)mode;
     (void)writable;
@@ -1126,7 +1126,7 @@ static int kz_cmd_idn(void) {
             for (const unsigned char *c = (const unsigned char *)name; *c; c++) if (*c >= 0x80) ascii = false;
             char *out = NULL;
             bool trans = false;
-            /* the name dig 9.20 sends for +idnin (tools/dag_idn.c); any problem: dig sends the octets, so the error is the one of the first attempt */
+            /* the name dig 9.20 sends for +idnin (tools/common/dag_idn.c); any problem: dig sends the octets, so the error is the one of the first attempt */
             int first_rc = IDN2_OK;
             int rc = dag_idn_lookup(name, false, &out, &first_rc, &trans);
             if (rc != IDN2_OK) rc = first_rc;

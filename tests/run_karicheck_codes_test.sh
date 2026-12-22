@@ -55,7 +55,7 @@ fx() {
     if [ $JSONOK = 0 ]; then "$KC" "$@" > /dev/null 2>&1 < /dev/null; return; fi
     "$KC" --json "$@" > "$OUT" 2> /dev/null < /dev/null
     if $JC "$OUT" has "$code"; then ok "$code"; else bad "$code: not in the document of: karicheck --json $*" "$($JC "$OUT" get 'messages.*.code' | tr '\n' ' ')"; fi
-    # 0.7: each message once, and no syslog line of the parsers (tools/karicheck.c drops them; tests/check_log_twins.pl)
+    # 0.7: each message once, and no syslog line of the parsers (tools/admin/karicheck.c drops them; tests/check_log_twins.pl)
     if ! perl -MJSON::PP -e 'local $/; my $d = JSON::PP->new->decode(<STDIN>); my %s;
             for my $m (@{$d->{messages}}) { my $t = $m->{text} // ""; exit 1 if $t =~ /^\[[A-Za-z0-9]+\] / || $s{$t}++ } exit 0' < "$OUT"; then
         bad "$code: a message is in the document twice, or a syslog line is: karicheck --json $*" "$($JC "$OUT" get 'messages.*.text')"
@@ -389,7 +389,7 @@ cp "$T/exc.txt" "$T/skip.txt"
 [ $IS_ROOT = 0 ] || cat "$T/nonroot.txt" >> "$T/skip.txt"
 [ $IS_ROOT = 1 ] || cat "$T/root.txt" >> "$T/skip.txt"
 [ $SWEEP = 1 ] || cat "$T/sweep.txt" >> "$T/skip.txt"
-# printed by the ZoneImporter / ZoneExporter (dns_zone_import.c, dns_zone_export.c) and by tools/karidns_zone.c, never by karicheck: tests/test_zone_import.c
+# printed by the ZoneImporter / ZoneExporter (dns_zone_import.c, dns_zone_export.c) and by tools/admin/karidns_zone.c, never by karicheck: tests/test_zone_import.c
 # checks that it printed each db.import.* and db.export.* of the library (all but db.import.rows, the rows of a parsed zone that cannot be written as
 # PowerDNS rows, and the three the tool prints), tests/run_karidns_zone_test.sh the codes of the tool; db.apply.* are printed by karidns-zone apply (tests/test_zone_import.c, tests/run_karidns_zone_apply_test.sh)
 cat > "$T/zonetool.txt" <<'EOF'

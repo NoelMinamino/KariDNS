@@ -9,7 +9,7 @@ void syslog(int priority, const char *format, ...) {
     (void)format;
 }
 
-// Mock main so we can include tools/dag.c directly and test its internal
+// Mock main so we can include tools/dag/dag.c directly and test its internal
 // static functions. Unlike fuzz_dag_response.c (which only exercises
 // print_response() / print_rdata()), this harness targets
 // calculate_packet_hashes() -> format_rdata_for_display(), the code path
@@ -23,7 +23,7 @@ void syslog(int priority, const char *format, ...) {
 // without clamping in format_rdata_for_display(), while the equivalent
 // code in print_rdata() already clamped it correctly).
 #define main dag_main
-#include "../../tools/dag.c"
+#include "../../tools/dag/dag.c"
 #undef main
 
 // Deterministic regression test for the APL (TYPE 42) afdlength overflow.
