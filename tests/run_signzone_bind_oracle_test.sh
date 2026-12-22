@@ -290,6 +290,44 @@ esac
     FUT=$(perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime(time + 40*86400))'); FEND=$(perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime(time + 70*86400))')
     dnssec-signzone -q -P -O full -N keep -j 0 -n 1 -o $ZONE -f sfut -s $FUT -e $FEND in0 $k $z $z2 >sfut.log 2>&1 || exit 4
     resign future sfut "" "" $k $z $z2
+    # ... whoever the signer is: the RRSIG that is written has the signer of the input (RFC 4034 section 3.1.7), here the root and another zone; and an RRSIG that
+    # is in the input more than once, kept or made again, is written once
+    perl - s0 "$FUT" "$FEND" > sfsig <<'EOP' || exit 4
+use strict; use warnings;
+my ($f, $inc, $exp) = @ARGV;
+open(my $h, '<', $f) or die "$f: $!\n";
+my @l = <$h>;
+print @l;
+my $soa = 0;
+for (@l) { $soa++ if /^\S+\s+\d+\s+IN\s+SOA\s/ }
+$soa == 1 or die "no SOA line in $f\n";
+my ($ttl) = map { /^example\.com\.\s+(\d+)\s+IN\s+SOA\s/ ? $1 : () } @l;
+for my $s ('.', 'other.example.') { print "example.com. $ttl IN RRSIG SOA 15 2 $ttl $exp $inc 4711 $s ", 'QUJD' x 21, "QQ==\n" }
+EOP
+    resign future_signer sfsig "" "" $k $z $z2
+    { cat sfsig; grep ' 4711 ' sfsig; grep ' 4711 ' sfsig; } > sfsig2
+    resign future_signer_dup sfsig2 "" "" $k $z $z2
+    resign future_signer_dup_R sfsig2 "-R" "-R" $k $z $z2
+    for f in future_signer future_signer_dup; do
+        for s in "\." "other\.example\."; do                       # (regular expressions)
+            nr=$((nr + 1))
+            n=$(grep -c -E " 4711 $s( |\$)" o.$f 2>/dev/null)
+            [ "$n" = 1 ] || { echo "  FAIL: retain $f: ${n:-no} RRSIGs of the signer $s in our zone (1 expected)"; fr=$((fr + 1)); }
+        done
+    done
+    { cat s0; grep -E '[[:space:]]RRSIG[[:space:]]' s0; } > s0.dup
+    resign dup s0.dup "" "" $k $z $z2
+    resign dup_refresh s0.dup "-i 3000000" "--refresh 3000000" $k $z $z2
+    # with --zonemd (BIND has none) the digest is that of the zone that is written
+    nr=$((nr + 1))
+    if ! "$SZ" sign -q -P --zonemd sha384 -s $INC -e $EXP --now $NOW -N keep -o $ZONE -f o.zmd sfsig2 $k $z $z2 >/dev/null 2>o.zmd.log ||
+       ! "$SZ" verify --strict --now $NOW -o $ZONE o.zmd >o.zmd.v 2>&1; then
+        echo "  FAIL: retain future_signer with --zonemd: the zone does not verify"; head -5 o.zmd.log o.zmd.v; fr=$((fr + 1))
+    fi
+    if command -v ldns-verify-zone >/dev/null 2>&1; then
+        nr=$((nr + 1))
+        ldns-verify-zone -Z o.zmd > o.zmd.l 2>&1; if grep -q -i zonemd o.zmd.l; then echo "  FAIL: retain future_signer with --zonemd: ldns-verify-zone does not accept the digest"; head -5 o.zmd.l; fr=$((fr + 1)); fi
+    fi
     # a change of the RRset after it was signed: made again by a key of ours, kept for a key without a private key (the file is gone: "offline")
     sed 's/^ns1\.example\.com\. 3600 IN A .*/ns1.example.com. 3600 IN A 192.0.2.99/; s/^ns1\.example\.com\.[[:space:]]*3600[[:space:]]*IN[[:space:]]*A[[:space:]].*/ns1.example.com. 3600 IN A 192.0.2.99/' s0 > s0.chg
     resign changed s0.chg "" "" $k $z

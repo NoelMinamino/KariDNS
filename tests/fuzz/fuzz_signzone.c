@@ -8,6 +8,8 @@
  * a different path), and signing that signed zone again keeps every signature.  abort() on a zone that was signed and does not verify.  Two texts of the zone are read
  * back: the one of the engine's own lines (dns_zone_text, "full") and the one the tool writes by default (dns_zone_masterfmt, BIND's -O text: the owner only where the name
  * changes, records over several lines).
+ * One input is not verified, only read back: it has an RRSIG that is not valid yet and that names a key of the run (algorithm, key tag, the apex as signer).  Such a signature is kept
+ * and its key does not sign the RRset again (BIND 9.20 does the same), so the zone does not verify now.  An RRSIG of another signer is no reason: the keys sign beside it.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -21,6 +23,9 @@
 #include <openssl/evp.h>
 
 #include "dns_dnssec_key.h"
+#include "dns_utils.h"
+#include "dns_zone_canon.h"
+#include "dns_zone_dnssec.h"
 #include "dns_zone_dnssec_verify.h"
 #include "dns_zone_masterfmt.h"
 #include "dns_zone_rows.h"
@@ -124,6 +129,26 @@ static bool load(const char *text, size_t len, zone_arena_t *a) {
     return zrows_load_zone_text(text, len, NULL, "example.com.", a, apex, sizeof(apex), NULL, err, sizeof(err));
 }
 
+/* does the input have an RRSIG that the engine keeps before its inception in place of a signature of one of these keys (do_job() of dns_zone_sign.c)? */
+static bool future_own_sig(const zone_arena_t *a, const zs_key_t *keys, size_t nkeys) {
+    uint8_t apex[256];
+    long al = write_uncompressed_name(apex, 0, sizeof(apex), "example.com.");
+    if (al <= 0) abort();
+    bool found = false;
+    for (size_t i = 0; i < a->count && !found; i++) {
+        zone_canon_rr_t rr;
+        if (a->records[i].type_code != 46 || !zone_canon_rr(&a->records[i], &rr)) continue;
+        size_t rl;
+        const uint8_t *rd = zd_rr_rdata(&rr, &rl);
+        zd_rrsig_t h;
+        if (zd_rrsig_parse(rd, rl, &h) && zd_serial_gt(h.inception, NOW) && !zd_serial_gt(NOW, h.expiration) && !zd_serial_gt(h.inception, h.expiration) &&
+            zone_canon_name_wire_cmp(h.signer, h.signer_len, apex, (size_t)al) == 0)
+            for (size_t k = 0; k < nkeys && !found; k++) found = keys[k].alg == h.alg && keys[k].tag == h.tag;
+        free(rr.wire);
+    }
+    return found;
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size < 3 || size > (1u << 16)) return 0;
     if (!g_ready) setup();
@@ -175,6 +200,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         p.dnskey_ttl = 7200;
     }
     if (p.nsec3 && (o & 0x80)) { p.iterations = (uint16_t)(o & 3); p.salt_len = 2; p.salt[0] = 0xAB; p.salt[1] = 0xCD; }
+    const bool no_verify = future_own_sig(&arena, p.smart ? p.repo : p.keys, p.smart ? p.nrepo : p.nkeys);
     out_t ot;
     memset(&ot, 0, sizeof(ot));
     ot.mem = open_memstream(&ot.memp, &ot.memlen);
@@ -195,7 +221,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         if (!out.p || !load(out.p, out.len, &va)) abort();                 /* the zone the engine wrote must be read back */
         zv_params_t vp = { .now = NOW, .ignore_kskflag = true, .zonemd = p.zonemd != 0 };         /* the engine signed with -z: every key signs every RRset; the ZONEMD it made is checked */
         zv_stats_t vs;
-        int vr = zv_verify_zone(&va, "example.com.", &vp, v_report, NULL, &vs, err, sizeof(err));
+        int vr = no_verify ? 0 : zv_verify_zone(&va, "example.com.", &vp, v_report, NULL, &vs, err, sizeof(err));
         zone_arena_destroy(&va);
         if (vr != 0) {
             fprintf(stderr, "the signed zone does not verify (%d, %zu problems)\n%s\n", vr, vs.errors, out.p);
@@ -208,7 +234,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             fprintf(stderr, "the zone in the default layout cannot be read back\n%s\n", ot.memp);
             abort();
         }
-        vr = zv_verify_zone(&va, "example.com.", &vp, v_report, NULL, &vs, err, sizeof(err));
+        vr = no_verify ? 0 : zv_verify_zone(&va, "example.com.", &vp, v_report, NULL, &vs, err, sizeof(err));
         zone_arena_destroy(&va);
         if (vr != 0) {
             fprintf(stderr, "the signed zone in the default layout does not verify (%d, %zu problems)\n%s\n", vr, vs.errors, ot.memp);

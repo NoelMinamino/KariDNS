@@ -1019,6 +1019,105 @@ static void test_reuse(void) {
     free(two_keys); free(two_in); free(again_in); free(signed1); free(line);
 }
 
+/* A signature of the input that is not valid yet is kept whoever its signer is (BIND 9.20): the RRSIG that is written has the signer of the input, not the apex (RFC 4034 section 3.1.7),
+ * and the digest of the ZONEMD (RFC 8976 section 3.3.1) is that of the zone that is written.  Found by fuzz_signzone.  And an RRSIG is in the output once. */
+static void test_kept_signer_and_duplicates(void) {
+    printf("[TEST] kept RRSIGs: the signer name of the input in the text and in the ZONEMD digest, equal RRSIGs are written once...\n");
+    reset_keys();
+    size_t k = add_gen(15, 257, true, true), ke = add_gen(13, 257, true, true);
+    zs_params_t p;
+    base_params(&p, k, 1);
+    zs_stats_t st;
+    char err[256] = "";
+    sinkc_t sc = { 0 };
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    char *signed1 = sc.out.p;
+    const size_t nsig = st.sigs_new;
+
+#define FUT(owner, type, labels, ttl, signer) owner " IN RRSIG " type " 13 " labels " " ttl " 20300101000000 20270101000000 4711 " signer " "
+    static const struct { const char *in, *out; } rr[] = {
+        { FUT("www.example.com. 100", "A", "3", "100", ".") "AQIDBA==\n", FUT("www.example.com. 100", "A", "3", "100", ".") "AQIDBA==\n" },
+        { FUT("example.com. 3600", "SOA", "2", "3600", "other.example.") "BQYHCA==\n", FUT("example.com. 3600", "SOA", "2", "3600", "other.example.") "BQYHCA==\n" },
+        { FUT("a.b.example.com. 3600", "TXT", "4", "3600", "Sub.Example.COM.") "CQoLDA==\n", FUT("a.b.example.com. 3600", "TXT", "4", "3600", "sub.example.com.") "CQoLDA==\n" },
+        { FUT("ns1.example.com. 3600", "A", "3", "3600", "a\\.b\\032c.example.") "DQ4PEA==\n", FUT("ns1.example.com. 3600", "A", "3", "3600", "a\\.b\\032c.example.") "DQ4PEA==\n" },
+    };
+    const size_t nrr = sizeof(rr) / sizeof(*rr);
+    for (int zmd = 0; zmd <= 2; zmd++)
+        for (unsigned copies = 1; copies <= 3; copies++) {
+            tbuf_t b = { 0 };
+            tb_add(&b, ZSMALL, strlen(ZSMALL));
+            for (unsigned c = 0; c < copies; c++)
+                for (size_t i = 0; i < nrr; i++) tb_add(&b, rr[i].in, strlen(rr[i].in));
+            zs_params_t pz = p;
+            pz.zonemd = zmd;
+            memset(&sc, 0, sizeof(sc));
+            CHECK(do_sign(b.p, "example.com.", &pz, &sc, &st, err, sizeof(err)) == 0);
+            for (size_t i = 0; i < nrr; i++) CHECK(count(sc.out.p, rr[i].out) == 1);
+            CHECK(count(sc.out.p, " 4711 example.com. ") == 0);
+            CHECK(st.sigs_kept == nrr && st.sigs_new == nsig + (zmd ? 1 : 0) && st.sigs_dropped == 0 && st.duplicates == (copies - 1) * nrr);
+            CHECK(count(sc.out.p, " IN RRSIG ") == st.sigs_kept + st.sigs_new);
+            /* the keys of the zone sign beside them: the zone verifies, the digest included */
+            tbuf_t msgs = { 0 };
+            int vr = do_verify(sc.out.p, "example.com.", T0, &(zv_stats_t){0}, &msgs);
+            if (vr != 0) fprintf(stderr, "verify: %s\n%s\n", msgs.p ? msgs.p : "", sc.out.p);
+            CHECK(vr == 0 && count(sc.out.p, " IN ZONEMD ") == (zmd ? 1u : 0u));
+            if (zmd) {                                                   /* (the digest is looked at: another signer name in the text is found) */
+                char *other = replace_once(sc.out.p, " 4711 . ", " 4711 example.com. ");
+                CHECK(do_verify(other, "example.com.", T0, &(zv_stats_t){0}, NULL) == 1);
+                free(other);
+            }
+            free(msgs.p); free(sc.out.p); free(b.p);
+        }
+#undef FUT
+
+    /* a good signature of a key and a bad one of the same key: the good one is kept, the bad one is made again (BIND signset()), and with a deterministic algorithm and the same times that
+     * is the signature that was kept: written once, counted as kept */
+    char *line = find_line(signed1, "www.example.com. 100 IN RRSIG A 15", NULL);
+    CHECK(line);
+    char *base = drop_lines(signed1, " IN NSEC ");
+    for (unsigned at = 0; at < 2; at++) {                                /* the bad one sorts before and after the good one */
+        char *bad = strdup(line), *sg = strrchr(bad, ' ') + 1;
+        sg[0] = at ? '/' : 'A';
+        if (strcmp(bad, line) == 0) sg[1] = sg[1] == 'A' ? 'B' : 'A';
+        tbuf_t b = { 0 };
+        tb_add(&b, base, strlen(base));
+        tb_add(&b, bad, strlen(bad));
+        tb_add(&b, "\n", 1);
+        memset(&sc, 0, sizeof(sc));
+        zs_params_t pz = p;
+        pz.zonemd = 1;
+        CHECK(do_sign(b.p, "example.com.", &pz, &sc, &st, err, sizeof(err)) == 0);
+        CHECK(count(sc.out.p, line) == 1 && !has(sc.out.p, bad) && count_lines(sc.out.p, "www.example.com. 100 IN RRSIG A ", NULL) == 1);
+        CHECK(count(sc.out.p, " IN RRSIG ") == st.sigs_kept + st.sigs_new && st.sigs_dropped == 2 && st.duplicates == 0);      /* dropped: the bad one, and that of the apex NSEC (its bitmap has ZONEMD now) */
+        CHECK(st.sigs_kept == nsig - 1 && st.sigs_new == 2);              /* new: the apex NSEC and the ZONEMD */
+        CHECK(do_verify(sc.out.p, "example.com.", T0, &(zv_stats_t){0}, NULL) == 0);
+        free(sc.out.p); free(b.p); free(bad);
+    }
+    free(line); free(base); free(signed1);
+
+    /* a bad signature that is in the input twice is one RR and is made again once, with ECDSA too (two signatures of one key would differ) */
+    base_params(&p, ke, 1);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    signed1 = sc.out.p;
+    line = find_line(signed1, "www.example.com. 100 IN RRSIG A 13", NULL);
+    CHECK(line);
+    char *bad = strdup(line), *sg = strrchr(bad, ' ') + 1;
+    sg[3] = sg[3] == 'A' ? 'B' : 'A';
+    base = drop_lines(signed1, " IN NSEC ");
+    char *one = replace_once(base, line, bad);
+    tbuf_t b = { 0 };
+    tb_add(&b, one, strlen(one));
+    tb_add(&b, bad, strlen(bad));
+    tb_add(&b, "\n", 1);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(b.p, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count_lines(sc.out.p, "www.example.com. 100 IN RRSIG A ", NULL) == 1 && !has(sc.out.p, bad));
+    CHECK(st.sigs_new == 1 && st.sigs_kept == nsig - 1 && st.sigs_dropped == 1 && st.duplicates == 1);
+    CHECK(do_verify(sc.out.p, "example.com.", T0, &(zv_stats_t){0}, NULL) == 0);
+    free(sc.out.p); free(b.p); free(one); free(base); free(bad); free(line); free(signed1);
+}
+
 /* ---------------------------------------------------------------------------------------------- */
 /* zone shapes: occlusion, DNAME, CNAME, duplicates, generic RDATA, long names, mixed case, threads    */
 /* ---------------------------------------------------------------------------------------------- */
@@ -3529,6 +3628,7 @@ int main(void) {
     test_nsec3_collision();
     test_vectors();
     test_reuse();
+    test_kept_signer_and_duplicates();
     test_shapes();
     test_wrap_and_threads();
     test_jitter();

@@ -5,7 +5,9 @@ name: KariDNS Continuous Fuzzing & Stress Test
 # well inside the 6 h job limit.  (Until 2026-11 one job ran 41 targets x 1800 s, 2 at a time: 10.5 h, cancelled at
 # 6 h every night, 17 targets never started, and a cancelled job saved neither the corpus nor the crash input.)
 # A failing target fails its shard; its log, its crash / oom input and a rerun of that input with the output open
-# are uploaded as the artifact fuzz-shard-<n>.
+# are uploaded as the artifact fuzz-shard-<n>.  The VM step itself ends in success and leaves the exit status of the
+# run in fuzz_out/exit_code: the action copies nothing back from a VM whose script failed, and the crash inputs and
+# the grown corpus would be lost.  The last step, "Verdict", fails the job on that status.
 
 on:
   schedule:
@@ -64,9 +66,13 @@ jobs:
             ./configure
             make -j"$NCPU" fuzz_all
             echo "::endgroup::"
+            mkdir -p fuzz_out
+            FUZZ_RC=0
+            # stdin is the rest of this script (the VM action pipes it to sh): the run must not read it
             FUZZ_SHARD='${{ matrix.shard }}' FUZZ_SHARDS=4 FUZZ_JOBS=4 \
               FUZZ_SECONDS='${{ inputs.fuzz_seconds || '2700' }}' FUZZ_RUNS='${{ inputs.runs_target || '' }}' \
-              FUZZ_OUT=fuzz_out sh tests/run_fuzz_nightly.sh
+              FUZZ_OUT=fuzz_out sh tests/run_fuzz_nightly.sh < /dev/null || FUZZ_RC=$?
+            echo "$FUZZ_RC" > fuzz_out/exit_code
 
       - name: Upload logs and crash inputs
         if: always()
@@ -83,3 +89,12 @@ jobs:
         with:
           path: tests/fuzz/corpus_*
           key: fuzzer-corpus-freebsd-15-shard${{ matrix.shard }}-${{ github.run_id }}
+
+      # after the uploads: a failed target, or a VM step that did not get to its end, fails the shard
+      - name: Verdict
+        if: always()
+        run: |
+          [ -s fuzz_out/exit_code ] || { echo "::error title=Nightly fuzzing::the VM step did not finish (no fuzz_out/exit_code)"; exit 1; }
+          rc=$(cat fuzz_out/exit_code)
+          echo "exit status of tests/run_fuzz_nightly.sh: $rc"
+          [ "$rc" = 0 ] || { echo "::error title=Nightly fuzzing::a fuzz target of shard ${{ matrix.shard }} failed: see the artifact fuzz-shard-${{ matrix.shard }}"; exit 1; }

@@ -243,7 +243,7 @@ sed "s|^conninfo-file *=.*|conninfo-file = $T/ci_sg8|" "$SG_CONF" > "$T/sg8.conf
 for p in insert delete r_insert r_delete; do dbq "DROP POLICY karidns_signer_${p}_$ROLE ON records" > /dev/null; done
 sg_eq "--check of a role without the signer's policies: exit status 0, not called fine" "$(chk8)" "0 0"
 sg_has "...row level security binds it: a warning with the fix" "$(cat "$T/check8.out")" "warning: row level security binds the signer's role on records, but no policy of karidns-signer applies to it: apply db/karidns_signer_role.pgsql.sql"
-printf '%s\n' "$PGC" > "$T/ci_sg8"
+mkci "$T/ci_sg8"
 sg_eq "--check as the owner of the tables: exit status 0, not called fine" "$(chk8)" "0 0"
 sg_has "...row level security does not bind it: nothing to check" "$(cat "$T/check8.out")" "ok: the policies of the signer's role on records: none to check, row level security does not bind this role"
 sed -e "s|^conninfo-file *=.*|conninfo-file = $T/ci_sg8|" -e "s|^schema *=.*|schema = no_such_schema|" "$SG_CONF" > "$T/sg8.conf"
