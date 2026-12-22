@@ -1934,7 +1934,7 @@ clean: clean-fuzz coverage-clean
 	@# the header dependencies of the objects and programs (DEPFLAGS, CC_DEPS)
 	rm -f *.d tools/*.d tools/*/*.d tests/*.d tests/db/*.d tests/fi/*.d tests/fuzz/*.d
 	rm -f src/*/*.o src/*/*/*.o src/*/*.d src/*/*/*.d
-	rm -f tools/*/*.o
+	rm -f tools/*.o tools/*/*.o
 	rm -f dbloader-drivers-*.stamp
 
 # clean and the files ./configure wrote (docs/building.md)

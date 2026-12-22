@@ -165,7 +165,7 @@ for my $f (@$files) {
     my $filename = $f->{filename} || "";
     # Normalize filename relative to repo root
     my $relname = $filename;
-    $relname =~ s{^.*?/(tools/(?:[^/]+/)?[^/]+)$}{$1} or $relname =~ s{^.*?/([^/]+)$}{$1};
+    $relname =~ s{^(?:.*?/)?(tools/(?:[^/]+/)?[^/]+)$}{$1} or $relname =~ s{^.*?/([^/]+)$}{$1};
     
     my $tier = "Other";
     if ($tier_a_files{$relname} || $tier_a_files{basename($relname)}) {
@@ -248,7 +248,7 @@ sub never_executed_functions {
     open my $fh, '-|', $cmd or return ("(llvm-cov export -format=lcov failed: $!)");
     while (my $l = <$fh>) {
         if ($l =~ /^SF:(.*)/) {
-            ($file = $1) =~ s{^.*?/(tools/(?:[^/]+/)?[^/]+)$}{$1} or $file =~ s{^.*/}{};
+            ($file = $1) =~ s{^(?:.*?/)?(tools/(?:[^/]+/)?[^/]+)$}{$1} or $file =~ s{^.*/}{};
             %line_of = ();
         } elsif ($l =~ /^FN:(\d+),(.*)/) {
             $line_of{$2} = $1;

@@ -89,6 +89,8 @@ OUT=$($LINT --root "$T/toolh3" 2>&1) && ok "a tools/ header under the ceiling of
 # the per-directory rules of tools/
 mk "$T/ctl";   echo '#include "dns_b.h"' > "$T/ctl/tools/admin/karictl.c"
 expect_fail "karictl over its ceiling (lib only)" "$T/ctl" 'tools/admin/karictl.c:1: includes dns_b.h'
+mk "$T/ctlc";  printf '#include "helper.c"\n' > "$T/ctlc/tools/admin/karictl.c"; printf '#include "dns_b.h"\n' > "$T/ctlc/tools/admin/helper.c"
+expect_fail "karictl -> same-dir .c -> config header (the ceiling propagates across .c includes)" "$T/ctlc" 'tools/admin/helper.c:1: includes dns_b.h'
 mk "$T/x1";    echo '#include "dnsqps_h.h"' >> "$T/x1/tools/dag/dag_x.c"
 expect_fail "dag including a dnsqps header" "$T/x1" 'tools/dag/dag_x.c:3: includes tools/dnsqps/dnsqps_h.h'
 mk "$T/x2";    echo '#include "admin_h.h"' >> "$T/x2/tools/dag/dag_x.c"

@@ -158,8 +158,8 @@ for my $e (@c_edges) {
     else { cross_tool($rel, $ln, $path); }
 }
 
-# 5. the ceiling of every file of tools/: by directory and name; a tools/ header also takes the lowest ceiling of the tools/ files that
-# include it (a fixed point over the include edges of tools/)
+# 5. the ceiling of every file of tools/: by directory and name; a tools/ file also takes the lowest ceiling of the tools/ files that
+# include it (a fixed point over both header and .c include edges of tools/)
 my %ceil;
 for my $rel (grep { m{^tools/} } @files) {
     my $b = basename($rel);
@@ -174,6 +174,11 @@ for (my $changed = 1; $changed;) {
             next unless $to =~ m{^tools/} && defined $ceil{$to};
             if ($ceil{$rel} < $ceil{$to}) { $ceil{$to} = $ceil{$rel}; $changed = 1; }
         }
+    }
+    for my $e (@c_edges) {
+        my ($rel, undef, $to) = @$e;
+        next unless defined $ceil{$rel} && defined $ceil{$to};
+        if ($ceil{$rel} < $ceil{$to}) { $ceil{$to} = $ceil{$rel}; $changed = 1; }
     }
 }
 
