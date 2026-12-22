@@ -1,7 +1,7 @@
 #!/bin/sh
 # run_layer_lint_test.sh - the layer rule of the C sources and the sibling map (0.8 R3).
 #   1. tests/check_layer_includes.pl passes on this tree: no #include goes to a higher layer (lib < config < zone < db < zoneio < server),
-#      no header base name is used twice, no source sits in the top directory or loose in tools/, no tool includes another tool,
+#      src/ctl includes only itself and lib and is included only by the server, no header base name is used twice, no source sits in the top directory or loose in tools/, no tool includes another tool,
 #      the tools stay under their ceilings (docs: the script's header);
 #   2. the check fails when it should: on a scratch tree each rule is broken once and the script must exit 1 and name the file
 #      (an upward include, a tool over its ceiling, a collision, a .c in the top directory, a file outside the layers, a cross-tool include,
@@ -31,13 +31,15 @@ OUT=$($LINT 2>&1) && ok "this tree: $OUT" || bad "this tree has a layer violatio
 # 2. a scratch tree, then one rule broken at a time
 mk() {  # mk DIR: a clean tree with one file in each layer, each including the layer below
     d=$1
-    mkdir -p "$d/src/lib" "$d/src/config" "$d/src/zone" "$d/src/db" "$d/src/zoneio" "$d/src/server/core" "$d/tools/dag" "$d/tools/dnsqps" "$d/tools/tapstat" "$d/tools/admin" "$d/tools/common" "$d/tests"
+    mkdir -p "$d/src/lib" "$d/src/config" "$d/src/ctl" "$d/src/zone" "$d/src/db" "$d/src/zoneio" "$d/src/server/core" "$d/tools/dag" "$d/tools/dnsqps" "$d/tools/tapstat" "$d/tools/admin" "$d/tools/common" "$d/tests"
     echo '/* lib */'                                      > "$d/src/lib/dns_a.h"
     printf '#include "dns_a.h"\n'                         > "$d/src/config/dns_b.h"
     printf '#include "dns_b.h"\n'                         > "$d/src/zone/dns_c.h"
     printf '#include "dns_c.h"\n'                         > "$d/src/db/dns_d.h"
     printf '#include "dns_d.h"\n'                         > "$d/src/zoneio/dns_e.h"
+    printf '#include "dns_a.h"\n'                         > "$d/src/ctl/ctl_g.h"
     printf '#include "dns_e.h"\n#include "dns_a.h"\n'     > "$d/src/server/core/dns_f.h"
+    printf '#include "ctl_g.h"\n'                         > "$d/src/server/core/dns_g.c"
     printf '#include "dns_a.h"\n#include <stdio.h>\n'     > "$d/tools/dag/dag_x.c"
     printf '#include "dns_d.h"\n'                         > "$d/tools/admin/karicheck.c"
     printf '#include "dns_e.h"\n'                         > "$d/tools/admin/karidns_zone.c"
@@ -85,6 +87,18 @@ mk "$T/toolh2"; echo '#include "dag_t.h"' >> "$T/toolh2/src/lib/dns_a.h"; echo '
 expect_fail "src/ including a tools/ header" "$T/toolh2" 'src/lib/dns_a.h:2: includes dag_t.h'
 mk "$T/toolh3"; printf '#include "shared_y.h"\n' >> "$T/toolh3/tools/admin/karicheck.c"; printf '#include "dns_d.h"\n' > "$T/toolh3/tools/admin/shared_y.h"
 OUT=$($LINT --root "$T/toolh3" 2>&1) && ok "a tools/ header under the ceiling of its includer is quiet" || bad "a tools/ header under its ceiling was refused: $OUT"
+
+# src/ctl is an island: only lib below it, only the server above it
+mk "$T/ctlup"; echo '#include "dns_f.h"' >> "$T/ctlup/src/ctl/ctl_g.h"
+expect_fail "an include from ctl to server" "$T/ctlup" 'src/ctl/ctl_g.h:2: includes dns_f.h (src/server, rank 5) from rank 1 (ctl)'
+mk "$T/ctlcf"; echo '#include "dns_b.h"' >> "$T/ctlcf/src/ctl/ctl_g.h"
+expect_fail "an include from ctl to config (the same rank)" "$T/ctlcf" 'src/ctl/ctl_g.h:2: includes dns_b.h (src/config): src/ctl/ includes only'
+for l in lib/dns_a config/dns_b zone/dns_c zoneio/dns_e; do
+    n=ctlin_${l%%/*}; mk "$T/$n"; echo '#include "ctl_g.h"' >> "$T/$n/src/$l.h"
+    expect_fail "an include from ${l%%/*} to ctl" "$T/$n" "src/$l.h:[0-9]*: includes ctl_g.h"
+done
+mk "$T/ctldag"; echo '#include "ctl_g.h"' >> "$T/ctldag/tools/dag/dag_x.c"
+expect_fail "dag including ctl" "$T/ctldag" 'tools/dag/dag_x.c:3: includes ctl_g.h (src/ctl, rank 1): over the'
 
 # the per-directory rules of tools/
 mk "$T/ctl";   echo '#include "dns_b.h"' > "$T/ctl/tools/admin/karictl.c"
