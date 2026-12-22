@@ -8,7 +8,7 @@
 #include <time.h>
 
 #ifndef KARIDNS_VERSION
-#define KARIDNS_VERSION "unknown"
+#define KARIDNS_VERSION "dev"
 #endif
 
 static atomic_bool g_stop, g_quit;   /* stop the run; leave (an agent stops a run when its controller goes, and stays) */
