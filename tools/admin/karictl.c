@@ -1,3 +1,4 @@
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1436,10 +1437,26 @@ int main(int argc, char **argv);
 #define SR_CONF_MAX (16u << 20)        /* of the configuration */
 #define SR_ZONES "20"                  /* zones listed by stats */
 
-/* Runs `karictl <cmd...>` (up to NULL) and puts its output, standard error included, in out.  Returns its exit status, -1 when it did not run
- * or was killed. */
-static int sr_run(const char *conf_path, const char *cli_sock, const char *const *cmd, kr_buf_t *out) {
+/* Reads fd to its end and keeps the first SR_SECTION_MAX bytes, whole lines; true: there was more. */
+static bool sr_read_reply(int fd, kr_buf_t *out) {
+    char buf[8192];
+    ssize_t r;
+    bool cut = false;
+    while ((r = read(fd, buf, sizeof(buf))) > 0 || (r < 0 && errno == EINTR)) {
+        if (r <= 0) continue;
+        const size_t room = SR_SECTION_MAX - out->len, n = (size_t)r < room ? (size_t)r : room;
+        if (!cut) kr_put(out, buf, n);
+        cut = cut || n < (size_t)r;
+    }
+    while (cut && out->len > 0 && out->p[out->len - 1] != '\n') out->len--;      /* (no half name) */
+    return cut;
+}
+
+/* Runs `karictl <cmd...>` (up to NULL) and puts its output, standard error included, in out (*cut: not all of it).  Returns its exit status, -1
+ * when it did not run or was killed. */
+static int sr_run(const char *conf_path, const char *cli_sock, const char *const *cmd, kr_buf_t *out, bool *cut) {
     int fds[2];
+    *cut = false;
     if (pipe(fds) != 0) return -1;
     fflush(NULL);
     const pid_t pid = fork();
@@ -1459,10 +1476,7 @@ static int sr_run(const char *conf_path, const char *cli_sock, const char *const
         exit(main(ac, (char **)(uintptr_t)av));
     }
     close(fds[1]);
-    char buf[8192];
-    ssize_t r = 0;
-    while (pid > 0 && ((r = read(fds[0], buf, sizeof(buf))) > 0 || (r < 0 && errno == EINTR)))
-        if (r > 0 && out->len < SR_SECTION_MAX) kr_put(out, buf, (size_t)r);
+    if (pid > 0) *cut = sr_read_reply(fds[0], out);
     close(fds[0]);
     int st = 0;
     if (pid < 0) return -1;
@@ -1574,6 +1588,50 @@ static bool sr_write_all(int fd, const char *p, size_t n) {
     return true;
 }
 
+/* A signal while the report is written: no half report stays. */
+static const char *volatile g_sr_path;       /* the file that is being written, or NULL */
+static void sr_on_signal(int sig) {
+    if (g_sr_path) unlink(g_sr_path);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+/* Creates the file, writes the report and closes it.  Only now: an interrupt while the server is asked leaves no empty file behind. */
+static bool sr_write_file(const char *path, const kr_buf_t *rep) {
+    static const int sigs[] = { SIGINT, SIGTERM, SIGHUP };
+    struct sigaction old[3], sa;
+    char err[1200];
+    sigset_t set, before;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sr_on_signal;
+    sigemptyset(&set);
+    for (size_t i = 0; i < 3; i++) sigaddset(&set, sigs[i]);
+    sa.sa_mask = set;
+    sigprocmask(SIG_BLOCK, &set, &before);
+    const int fd = kr_open_output(path, err, sizeof(err));
+    if (fd < 0) {
+        sigprocmask(SIG_SETMASK, &before, NULL);
+        fprintf(stderr, "karictl: support-report: %s\n", err);
+        return false;
+    }
+    g_sr_path = path;
+    for (size_t i = 0; i < 3; i++) {
+        sigaction(sigs[i], NULL, &old[i]);
+        if (old[i].sa_handler != SIG_IGN) sigaction(sigs[i], &sa, NULL);      /* (nohup) */
+    }
+    sigprocmask(SIG_SETMASK, &before, NULL);
+    bool ok = sr_write_all(fd, rep->p, rep->len);
+    int e = errno;
+    if (close(fd) != 0 && ok) { ok = false; e = errno; }
+    if (!ok) {
+        unlink(path);
+        fprintf(stderr, "karictl: support-report: %s: %s\n", path, strerror(e));
+    }
+    g_sr_path = NULL;
+    for (size_t i = 0; i < 3; i++) sigaction(sigs[i], &old[i], NULL);
+    return ok;
+}
+
 static int karictl_support_report(const char *argv0, const char *conf_path, const char *cli_sock, int argc, char **argv) {
     static const struct { const char *title; const char *cmd[6]; } sect[] = {
         { "karictl status", { "status", NULL } },
@@ -1608,21 +1666,20 @@ static int karictl_support_report(const char *argv0, const char *conf_path, cons
     if (!out_path) out_path = def;
 
     kr_buf_t rep = { 0 }, status = { 0 }, text = { 0 };
-    bool cut = false, have_conf = false;
+    bool cut = false, have_conf = false, status_cut = false;
     if (conf && !sr_read_conf(conf, &text, &cut)) {      /* (the one the operator named: no report without it) */
         fprintf(stderr, "karictl: support-report: cannot read %s: %s\n", conf, strerror(errno));
         kr_buf_free(&text);
         return 1;
     }
     have_conf = conf != NULL;
-    const int fd = kr_open_output(out_path, err, sizeof(err));
-    if (fd < 0) {
+    if (!kr_check_output(out_path, err, sizeof(err))) {      /* (told at once; the file is created when there is something to write) */
         fprintf(stderr, "karictl: support-report: %s\n", err);
         kr_buf_free(&text);
         return 1;
     }
     kr_anon_t *a = kr_anon_new(names);
-    const int srv_rc = sr_run(conf_path, cli_sock, sect[0].cmd, &status);
+    const int srv_rc = sr_run(conf_path, cli_sock, sect[0].cmd, &status, &status_cut);
     if (!conf) {                                         /* the file the server runs with, else the default one */
         const char *p = srv_rc == 0 && status.p ? strstr(status.p, "\nconfiguration file: /") : NULL;
         if (p) snprintf(srv_conf, sizeof(srv_conf), "%.*s", (int)strcspn(p + 21, "\n"), p + 21);
@@ -1646,17 +1703,18 @@ static int karictl_support_report(const char *argv0, const char *conf_path, cons
             kr_buf_t b = { 0 };
             char line[96];
             int rc = srv_rc;
+            bool more = status_cut;                      /* (known before the comment lines are dropped) */
             sr_head(&rep, sect[i].title);
             if (i > 0 && srv_rc != 0) kr_puts(&rep, "not asked: karictl status failed\n");
             else {
-                if (i > 0) rc = sr_run(conf_path, cli_sock, sect[i].cmd, &b);
+                if (i > 0) rc = sr_run(conf_path, cli_sock, sect[i].cmd, &b, &more);
                 kr_buf_t *s = i > 0 ? &b : &status;
                 if (strcmp(sect[i].cmd[0], "stats") == 0) sr_drop_comments(s);
                 if (s->len) kr_text(a, s->p, s->len, &rep);
                 if (s->oom) rep.oom = true;
                 if (s->len == 0) kr_puts(&rep, "(no output)\n");
                 else if (s->p[s->len - 1] != '\n') kr_puts(&rep, "\n");
-                if (s->len >= SR_SECTION_MAX) kr_puts(&rep, "(the rest is left out)\n");
+                if (more) kr_puts(&rep, "(the rest is left out)\n");
                 if (rc != 0) { snprintf(line, sizeof(line), "(exit status %d)\n", rc); kr_puts(&rep, line); }
             }
             kr_buf_free(&b);
@@ -1674,9 +1732,7 @@ static int karictl_support_report(const char *argv0, const char *conf_path, cons
 
     int ret = 0;
     if (!a || kr_anon_failed(a) || rep.oom || text.oom || status.oom) { fprintf(stderr, "karictl: support-report: out of memory\n"); ret = 1; }
-    else if (!sr_write_all(fd, rep.p, rep.len)) { fprintf(stderr, "karictl: support-report: %s: %s\n", out_path, strerror(errno)); ret = 1; }
-    if (close(fd) != 0 && ret == 0) { fprintf(stderr, "karictl: support-report: %s: %s\n", out_path, strerror(errno)); ret = 1; }
-    if (ret != 0) unlink(out_path);
+    else if (!sr_write_file(out_path, &rep)) ret = 1;
     else {
         printf("The report is in %s (mode 0600). Nothing was sent anywhere. Read it before you give it to anyone.\n", out_path);
         if (srv_rc != 0) printf("The server did not answer: the report has no figures of it.\n");

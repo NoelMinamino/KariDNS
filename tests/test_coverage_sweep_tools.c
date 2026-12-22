@@ -32,6 +32,7 @@
 
 int karictl_main(int argc, char **argv);
 int karictl_test_read_line_ends(void);
+int karictl_test_support_report(void);
 
 #define N(a) (sizeof(a) / sizeof((a)[0]))
 static char g_tmp[256];
@@ -381,6 +382,7 @@ static void test_karictl(void) {
     g_ctl_mode = 0;
     /* external audit 2026-12: F-29 a line the server cut ends with a NUL; F-30 a zone or view with a newline, a tab or a control character is refused */
     assert(karictl_test_read_line_ends());
+    assert(karictl_test_support_report());
     const char *bad_stats[][4] = { { "a.test\nstatus", NULL, NULL, NULL }, { "a.test", "v\tx", NULL, NULL }, { "a\001", NULL, NULL, NULL },
                                    { "-f", "xml", NULL, NULL }, { "--limit", "0", NULL, NULL }, { "--limit", "x", NULL, NULL }, { "--limit", "-3", NULL, NULL },
                                    { "--zones", NULL, NULL, NULL }, { "--zones", "a b", NULL, NULL }, { "--bogus", NULL, NULL, NULL },

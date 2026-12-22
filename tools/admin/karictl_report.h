@@ -34,6 +34,8 @@ void kr_text(kr_anon_t *a, const char *text, size_t len, kr_buf_t *out);
 /* One file path. */
 void kr_path(kr_anon_t *a, const char *path, kr_buf_t *out);
 
+/* Could the report file be created?  false with the reason in err: to tell it before the report is collected.  Creates nothing. */
+bool kr_check_output(const char *path, char *err, size_t errlen);
 /* Create the report file: a new file of mode 0600.  Anything that exists under the name (a file, a symbolic link, also a dangling one) is
  * refused.  Returns the descriptor or -1 with the reason in err. */
 int kr_open_output(const char *path, char *err, size_t errlen);

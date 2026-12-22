@@ -2239,19 +2239,24 @@ Keep the real names, addresses and paths. Secrets are redacted all the same.
 .IP \(bu 2
 \fBSecrets are always replaced by \fB[REDACTED]\fB\fR, with every combination of
 options: \fBsecret\fR, \fBcookie\-secret\fR, passwords and connection strings,
-credentials in URLs, private keys, every argument of \fBprogram\-args\fR, and
-the same text wherever it appears again in the report. All comments of the
-configuration are left out.
+credentials in URLs, private keys, \fBAuthorization\fR headers and bearer
+tokens, key material, and every argument of \fBprogram\-args\fR. The value of a
+secret statement (\fBsecret\fR, \fBcookie\-secret\fR, \fBpassword\fR, ...) is
+also redacted wherever it appears again in the report \fBwhen it is 8 characters
+or longer\fR; a shorter one is redacted only where it is set, because it could
+be a part of ordinary words. All comments of the configuration are left out.
 .IP \(bu 2
 \fBNames are pseudonyms unless \fB\-\-names\fB is given\fR: zones and hosts
 (\fBzone\-001.example\fR, \fBhost\-001.zone\-001.example\fR), views, keys, ACLs,
 users (\fBview\-001\fR, \fBkey\-001\fR, ...), addresses (\fB192.0.2.1\fR,
 \fB2001:db8::1\fR; the prefix length is kept, loopback addresses are real) and
-paths (\fB/usr/local/etc/path\-001.conf\fR). One name has one pseudonym in the
-whole report. In the configuration every word that is not one of KariDNS's own
-is replaced. In the replies of the server, a name that is in neither the
-configuration nor a known place of the text could stay: look before you share
-it.
+paths (\fB/usr/local/etc/path\-001.conf\fR). A name that was cut off in a
+message becomes \fB[text removed]\fR, the start of an address \fB[address]\fR,
+and a word of more than 4096 characters is left out. One name has one pseudonym
+in the whole report. In the configuration every word that is not one of
+KariDNS's own is replaced. In the replies of the server, a name that is in
+neither the configuration nor a known place of the text could stay: look before
+you share it.
 .IP \(bu 2
 \fBCrash records\fR (\fBkaridns.crash\fR, \fBkaridns.crash.1\fR ... \fB.9\fR,
 \fBkaridns.core\fR in the \fBdirectory\fR of \fBoptions\fR, else in the

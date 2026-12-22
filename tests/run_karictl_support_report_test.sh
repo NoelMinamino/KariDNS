@@ -140,6 +140,25 @@ rep -c "$T/rich.conf" -o "$T/no/such/dir.txt" > "$T/b.out" 2>&1; st=$?
 (trap '' XFSZ; ulimit -f 1; export LLVM_PROFILE_FILE=/dev/null; rep -c "$T/rich.conf" -o "$T/full.txt") > "$T/b.out" 2>&1; st=$?
 [ "$st" = 1 ] && [ ! -e "$T/full.txt" ] && ok "a failed write: exit 1 and no file stays" || bad "failed write: exit $st" "$(cat "$T/b.out"; ls -l "$T/full.txt")"
 
+# a server that never answers, and a signal while karictl waits for it: no empty file stays
+if command -v nc > /dev/null 2>&1; then
+    mkfifo "$T/hold"
+    nc -lU "$T/mute.sock" < "$T/hold" > /dev/null 2>&1 & NC_PID=$!
+    exec 9> "$T/hold"
+    i=0; while [ $i -lt 50 ] && ! [ -S "$T/mute.sock" ]; do sleep 0.1; i=$((i + 1)); done
+    "$KARICTL" -c "$T/karictl.conf" -s "$T/mute.sock" -t 10 support-report -c "$T/rich.conf" -o "$T/sig.txt" > "$T/b.out" 2>&1 & REP_PID=$!
+    # (karictl is there when its child, which asks the server, is)
+    i=0; while [ $i -lt 100 ] && ! ps -axo ppid= | grep -q -w "$REP_PID"; do sleep 0.1; i=$((i + 1)); done
+    there=no; [ -e "$T/sig.txt" ] && there=yes
+    kill -TERM "$REP_PID"; wait "$REP_PID"; st=$?
+    exec 9>&-
+    kill "$NC_PID" 2>/dev/null; wait "$NC_PID" 2>/dev/null
+    [ $i -lt 100 ] && [ "$st" = 143 ] && [ "$there" = no ] && [ ! -e "$T/sig.txt" ] && ok "a signal while the server is asked: no file is left" \
+        || bad "a signal while the server is asked: exit $st, waited $i, the file was there: $there" "$(cat "$T/b.out"; ls -l "$T/sig.txt" 2>&1)"
+else
+    echo "  (no nc: the signal test is not run)"
+fi
+
 # ---------------------------------------------------------------- C
 echo "== C. usage, -c, crash records"
 usage() { rep "$@" > "$T/c.out" 2>&1; st=$?; [ "$st" = 2 ] && ok "support-report $*: exit 2" || bad "support-report $*: exit $st" "$(cat "$T/c.out")"; }
@@ -221,6 +240,7 @@ EOF
             && ok "--names: the names, no secret" || bad "--names: exit $st, SECRETS: $l" "$(cat "$T/d.out")"
         "$KARICTL" -s "$T/control.sock" -f "$T/karictl.conf" support-report -o "$T/d3.txt" > /dev/null 2>&1 && grep -q '^version: KariDNS' "$T/d3.txt" \
             && ok "-s before the command is used" || bad "-s"
+        [ -z "$(find "$T" -name 'd*.txt' -size 0)" ] || bad "an empty report"
         # a configuration this user may not read
         if [ "$(id -u)" != 0 ]; then
             chmod 000 "$T/live.conf"

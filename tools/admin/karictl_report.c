@@ -18,6 +18,11 @@
 #include <unistd.h>
 
 #define REDACTED "[REDACTED]"
+#define REMOVED "[text removed]"
+#define TOKEN_MAX 4096u          /* a longer word is no name, address or path: it is not looked at, but left out */
+#define SEC_MIN 8u               /* a shorter secret is not looked for in the rest of the report */
+#define SEC_BUCKETS 65536u
+#define PATH_STOP "\"'()<>,;:="  /* ends a path in a text */
 
 /* The words of karidns.conf that are KariDNS's own (statements, values, categories, record types, algorithms, usual account names): the only
  * words that are written as they are.  A new option belongs here (src/SIBLINGS [config-vocabulary]); tests/run_karictl_support_report_test.sh
@@ -134,14 +139,15 @@ void kr_buf_free(kr_buf_t *b) {
 
 typedef struct { char *key, *val; } ent_t;
 typedef struct { const char *cat; size_t n; } cat_t;
+typedef struct { char *s; size_t n, next; } sec_t;      /* next: the index + 1 of the next one of its bucket */
 struct kr_anon {
     bool names, oom;
     ent_t *tab;
     size_t cap, used;                                /* cap: a power of two */
     cat_t cats[24];
     size_t zones, hosts, v4, v6;
-    char **sec;                                      /* the secrets seen in the configuration (8 characters or more) */
-    size_t nsec;
+    sec_t *sec;                                      /* the secrets seen in the configuration (SEC_MIN characters or more) */
+    size_t nsec, sec_cap, *head;                     /* head: SEC_BUCKETS, the index + 1 of the last one */
 };
 
 static size_t hash_key(const char *k, size_t cap) {
@@ -229,8 +235,9 @@ void kr_anon_free(kr_anon_t *a) {
     if (!a) return;
     for (size_t i = 0; i < a->cap; i++) { free(a->tab[i].key); free(a->tab[i].val); }
     free(a->tab);
-    for (size_t i = 0; i < a->nsec; i++) { wipe(a->sec[i], strlen(a->sec[i])); free(a->sec[i]); }
+    for (size_t i = 0; i < a->nsec; i++) { wipe(a->sec[i].s, a->sec[i].n); free(a->sec[i].s); }
     free(a->sec);
+    free(a->head);
     free(a);
 }
 
@@ -273,7 +280,7 @@ static void map_domain(kr_anon_t *a, const char *s, size_t n, bool zone, kr_buf_
     if (v) free(k);
     else {
         char t[128] = "";
-        for (size_t i = 0; !zone && i < n; i++) {
+        for (size_t i = n > 256 ? n - 256 : 0; !zone && i < n; i++) {      /* (a known name is no longer than that) */
             if (s[i] != '.') continue;
             const char *up = look(a, 'd', s + i + 1, n - i - 1);
             if (up && strncmp(up, "zone-", 5) == 0) { snprintf(t, sizeof(t), "host-%03zu.%s", ++a->hosts, up); break; }
@@ -327,19 +334,15 @@ static size_t take_ip(kr_anon_t *a, const char *s, size_t n, kr_buf_t *out) {
     size_t m = 0, colons = 0;
     while (m < n && (isxdigit((unsigned char)s[m]) || s[m] == ':' || s[m] == '.')) { if (s[m] == ':') colons++; m++; }
     if (colons >= 2) {
-        for (size_t e = m; e > 0; e--) {
+        for (size_t e = m < sizeof(t) ? m : sizeof(t) - 1; e >= 2; e--) {      /* the longest address at s: 2a00::5.53 and 2a00::5g start with one */
             struct in6_addr ad;
-            if (e < sizeof(t)) {
-                memcpy(t, s, e);
-                t[e] = '\0';
-                if (inet_pton(AF_INET6, t, &ad) == 1) {
-                    if (e < n && (isalnum((unsigned char)s[e]) || s[e] == '_')) return 0;
-                    if (IN6_IS_ADDR_LOOPBACK(&ad) || IN6_IS_ADDR_UNSPECIFIED(&ad)) kr_put(out, s, e);
-                    else map_v6(a, &ad, out);
-                    return e;
-                }
-            }
-            if (s[e - 1] != ':' && s[e - 1] != '.') break;           /* (only punctuation after the address is taken off) */
+            memcpy(t, s, e);
+            t[e] = '\0';
+            if (inet_pton(AF_INET6, t, &ad) != 1) continue;
+            if (IN6_IS_ADDR_LOOPBACK(&ad) || IN6_IS_ADDR_UNSPECIFIED(&ad)) kr_put(out, s, e);
+            else map_v6(a, &ad, out);
+            while (e < m && isxdigit((unsigned char)s[e])) e++;                 /* (digits too many: a part of the address all the same) */
+            return e;
         }
         return 0;
     }
@@ -447,7 +450,7 @@ static void map_word(kr_anon_t *a, const char *s, size_t n, ctx_t ctx, const cha
     }
     const bool blank = memchr(s, ' ', n) || memchr(s, ':', n);
     if (ctx == CTX_PATH || (memchr(s, '/', n) && !blank)) { map_path(a, s, n, out); return; }
-    if (blank || memchr(s, '=', n)) { kr_puts(out, "[text removed]"); return; }
+    if (blank || memchr(s, '=', n)) { kr_puts(out, REMOVED); return; }
     if (looks_domain(s, n)) {
         size_t e = n;
         while (e > 0 && s[e - 1] != '.') e--;
@@ -460,16 +463,30 @@ static void map_word(kr_anon_t *a, const char *s, size_t n, ctx_t ctx, const cha
 
 /* ---- secrets ---- */
 
+/* the bucket of a text of SEC_MIN characters or more: its first 8 */
+static size_t sec_hash(const char *s) {
+    uint64_t v;
+    memcpy(&v, s, sizeof(v));
+    return (size_t)((v * 0x9E3779B97F4A7C15ull) >> 48);
+}
+
 static void secret_add(kr_anon_t *a, const char *s, size_t n) {
-    if (n < 8) return;                               /* (a short one would also be a part of ordinary words: it is redacted where it stands) */
-    for (size_t i = 0; i < a->nsec; i++) if (strlen(a->sec[i]) == n && memcmp(a->sec[i], s, n) == 0) return;
-    char *c = malloc(n + 1);
-    char **ns = realloc(a->sec, (a->nsec + 1) * sizeof(*ns));
-    if (ns) a->sec = ns;
-    if (!ns || !c) { a->oom = true; free(c); return; }
+    if (n < SEC_MIN) return;                         /* (a short one would also be a part of ordinary words: it is redacted where it stands) */
+    if (!a->head && !(a->head = calloc(SEC_BUCKETS, sizeof(*a->head)))) { a->oom = true; return; }
+    const size_t h = sec_hash(s);
+    for (size_t k = a->head[h]; k; k = a->sec[k - 1].next) if (a->sec[k - 1].n == n && memcmp(a->sec[k - 1].s, s, n) == 0) return;
+    if (a->nsec == a->sec_cap) {
+        const size_t nc = a->sec_cap ? a->sec_cap * 2 : 64;
+        sec_t *ns = realloc(a->sec, nc * sizeof(*ns));
+        if (!ns) { a->oom = true; return; }
+        a->sec = ns;
+        a->sec_cap = nc;
+    }
+    char *c = malloc(n);
+    if (!c) { a->oom = true; return; }
     memcpy(c, s, n);
-    c[n] = '\0';
-    a->sec[a->nsec++] = c;
+    a->sec[a->nsec] = (sec_t){ .s = c, .n = n, .next = a->head[h] };
+    a->head[h] = ++a->nsec;
 }
 
 static bool has_ci(const char *s, size_t n, const char *w) {
@@ -481,7 +498,7 @@ static bool has_ci(const char *s, size_t n, const char *w) {
 /* is this the name of something secret (password=, client_secret:, --token)? */
 static bool secret_key(const char *s, size_t n) {
     static const char *const in[] = { "password", "passwd", "passphrase", "secret", "apikey", "api_key", "api-key", "credential", "privatekey", "private_key", "private-key" };
-    static const char *const end[] = { "token", "pwd", "psk", "hmac", "totp" };
+    static const char *const end[] = { "token", "pwd", "psk", "hmac", "totp", "authorization", "bearer" };
     if (ends_ci(s, n, "file") || ends_ci(s, n, "path")) return false;
     for (size_t i = 0; i < sizeof(in) / sizeof(in[0]); i++) if (has_ci(s, n, in[i])) return true;
     for (size_t i = 0; i < sizeof(end) / sizeof(end[0]); i++) if (ends_ci(s, n, end[i])) return true;
@@ -490,74 +507,158 @@ static bool secret_key(const char *s, size_t n) {
 
 /* 32 characters or more of base64 with upper case, lower case and digits, or of hexadecimal: key material wherever it stands */
 static bool looks_key(const char *s, size_t n) {
-    size_t up = 0, lo = 0, di = 0, sl = 0, hex = 0;
+    size_t up = 0, lo = 0, di = 0, sep = 0, hex = 0;
     for (size_t i = 0; i < n; i++) {
         const unsigned char c = (unsigned char)s[i];
-        up += isupper(c) != 0; lo += islower(c) != 0; di += isdigit(c) != 0; sl += c == '/'; hex += isxdigit(c) != 0;
+        up += isupper(c) != 0; lo += islower(c) != 0; di += isdigit(c) != 0; sep += c == '/' || c == '-' || c == '_'; hex += isxdigit(c) != 0 || c == '=';
     }
-    return n >= 32 && (hex == n || (up && lo && di && sl <= n / 8));
+    return n >= 32 && (hex == n || (up && lo && di && sep <= n / 8));
 }
 
-static bool b64ch(char c) { return isalnum((unsigned char)c) || c == '+' || c == '/' || c == '='; }
 static bool keych(char c) { return isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.'; }
+static bool runch(char c) { return keych(c) || c == '+' || c == '/' || c == '='; }
 
-/* Everything in a text that looks like a secret: the known ones, password=..., scheme://user:pass@host, PEM blocks, key material. */
-static void scrub(const kr_anon_t *a, const char *s, size_t n, kr_buf_t *out) {
+/* A text with a mark on every character that is a part of a secret.  All rules look at the text itself, none at what another one replaced. */
+typedef struct { const char *s; size_t n; unsigned char *m; } mask_t;
+static void mark(mask_t *t, size_t from, size_t to) { if (to > from) memset(t->m + from, 1, to - from); }
+
+/* the known secrets, also inside a word */
+static void mark_known(const kr_anon_t *a, mask_t *t) {
+    size_t done = 0;
+    for (size_t i = 0; a->nsec && i + SEC_MIN <= t->n; i++)
+        for (size_t k = a->head[sec_hash(t->s + i)]; k; k = a->sec[k - 1].next) {
+            const sec_t *c = &a->sec[k - 1];
+            if (c->n > t->n - i || i + c->n <= done || memcmp(t->s + i, c->s, c->n) != 0) continue;
+            mark(t, i > done ? i : done, i + c->n);
+            done = i + c->n;
+        }
+}
+
+/* the key material in t[b..e): words of letters, digits and the two characters more, with their '=' */
+static void mark_keys(mask_t *t, size_t b, size_t e, char x, char y) {
+    for (size_t p = b; p < e; ) {
+        size_t q = p;
+        while (q < e && (isalnum((unsigned char)t->s[q]) || t->s[q] == x || t->s[q] == y)) q++;
+        while (q < e && t->s[q] == '=') q++;
+        if (looks_key(t->s + p, q - p)) mark(t, p, q);
+        p = q > p ? q : p + 1;
+    }
+}
+
+/* base64 (key-BASE64 and x.BASE64 too), base64url, JSON web tokens */
+static void mark_run(mask_t *t, size_t b, size_t e) {
+    mark_keys(t, b, e, '+', '/');
+    mark_keys(t, b, e, '-', '_');
+    for (size_t p = b; p + 10 < e; p++) {
+        if (memcmp(t->s + p, "eyJ", 3) != 0 || (p > b && isalnum((unsigned char)t->s[p - 1]))) continue;
+        if (memchr(t->s + p, '.', e - p)) mark(t, p, e);
+        return;
+    }
+}
+
+/* the last '@' of s[i..), up to a blank or (line) up to the end of the line; 0 = none.  Kept for the next question about the same text. */
+typedef struct { size_t end, at; } at_t;
+static size_t last_at(const mask_t *t, size_t i, bool line, at_t *c) {
+    if (i >= c->end) {
+        c->at = 0;
+        for (c->end = i; c->end < t->n && (line ? t->s[c->end] != '\n' : !isspace((unsigned char)t->s[c->end])); c->end++) if (t->s[c->end] == '@') c->at = c->end;
+    }
+    return c->at > i ? c->at : 0;
+}
+
+/* scheme://user:password@host, i behind the "://": the password, or all before the '@' when there is no ':'.  A password may hold any character, also
+ * quotes and '/', so the last '@' counts.  Without one: host:port, or a password that is cut off or has a blank in it. */
+static void mark_url(mask_t *t, size_t i, at_t *word, at_t *line, size_t *done) {
+    if (i < *done) return;
+    size_t at = last_at(t, i, false, word), c = i;
+    if (at) {
+        const char *p = memchr(t->s + i, ':', at - i);
+        if (p) c = (size_t)(p - t->s) + 1;
+    } else {
+        const size_t e = word->end;
+        if (c < e && t->s[c] == '[') while (c < e && t->s[c] != ']') c++;
+        while (c < e && !strchr(":/?#\"'<>,;()", t->s[c])) c++;
+        if (c >= e || t->s[c] != ':') return;
+        size_t p = ++c;
+        while (p < e && isdigit((unsigned char)t->s[p])) p++;
+        if (p - c <= 5 && (p == e || strchr("/?#\"'<>,;:.)]", t->s[p]))) return;
+        at = last_at(t, e, true, line);
+        if (!at) at = e;
+    }
+    mark(t, c, at);
+    *done = at;
+}
+
+/* What looks like a secret: password=..., Authorization: ..., scheme://user:pass@host, PEM blocks, key material. */
+static void mark_patterns(mask_t *t) {
+    const char *s = t->s;
+    const size_t n = t->n;
+    size_t run = 0, url = 0;                         /* the text up to here has been looked at for key material, for a URL */
+    at_t word = { 0, 0 }, line = { 0, 0 };
     for (size_t i = 0; i < n; ) {
-        size_t k = 0;
-        while (k < a->nsec && !(s[i] == a->sec[k][0] && strlen(a->sec[k]) <= n - i && memcmp(s + i, a->sec[k], strlen(a->sec[k])) == 0)) k++;
-        if (k < a->nsec) { kr_puts(out, REDACTED); i += strlen(a->sec[k]); continue; }
         if (n - i >= 11 && memcmp(s + i, "-----BEGIN ", 11) == 0) {
             size_t e = i + 11;
             while (e < n && !(n - e >= 9 && memcmp(s + e, "-----END ", 9) == 0)) e++;
             while (e < n && s[e] != '\n' && s[e] != '"') e++;
-            kr_puts(out, REDACTED);
+            mark(t, i, e);
             i = e;
             continue;
         }
-        if (n - i >= 3 && memcmp(s + i, "://", 3) == 0) {
-            size_t e = i + 3, at = 0;
-            while (e < n && !isspace((unsigned char)s[e]) && !strchr("\"'<>", s[e])) { if (s[e] == '@') at = e; e++; }
-            kr_put(out, "://", 3);
-            i += 3;
-            if (at) {
-                const char *c = memchr(s + i, ':', at - i);
-                if (c) kr_put(out, s + i, (size_t)(c - s) + 1 - i);
-                kr_puts(out, REDACTED);
-                i = at;
-            }
-            continue;
-        }
-        if (!isalnum((unsigned char)s[i])) { kr_put(out, s + i, 1); i++; continue; }
+        if (n - i >= 3 && memcmp(s + i, "://", 3) == 0) { i += 3; mark_url(t, i, &word, &line, &url); continue; }
+        if (!isalnum((unsigned char)s[i])) { i++; continue; }
         /* the start of a word */
         size_t e = i;
-        while (e < n && b64ch(s[e])) e++;
-        if (looks_key(s + i, e - i)) { kr_puts(out, REDACTED); i = e; continue; }
-        for (e = i; e < n && keych(s[e]); e++) {}
+        if (i >= run) {
+            for (run = i; run < n && runch(s[run]); run++) {}
+            mark_run(t, i, run);
+        }
+        while (e < n && keych(s[e])) e++;
         size_t v = e;
         bool sec = secret_key(s + i, e - i);
         if (sec) {
             if (v < n && (s[v] == '"' || s[v] == '\'')) v++;           /* "password": VALUE */
             const size_t v0 = v;
             while (v < n && (s[v] == ' ' || s[v] == '\t')) v++;
-            sec = (v < n && (s[v] == '=' || (s[v] == ':' && e - i > 4))) || (i > 0 && s[i - 1] == '-' && v > v0);      /* password=VALUE, --password VALUE; "first pass: ..." is none */
+            /* password=VALUE, --password VALUE, Bearer VALUE; "first pass: ..." is none */
+            sec = (v < n && (s[v] == '=' || (s[v] == ':' && e - i > 4))) || (v > v0 && ((i > 0 && s[i - 1] == '-') || ends_ci(s + i, e - i, "bearer")));
         }
-        if (!sec) { kr_put(out, s + i, e - i); i = e; continue; }
+        if (!sec) { i = e; continue; }
         while (v < n && (s[v] == ' ' || s[v] == '\t' || s[v] == '=' || s[v] == ':')) v++;
-        kr_put(out, s + i, v - i);
         size_t w = v;
         if (v < n && (s[v] == '"' || s[v] == '\'')) {
-            for (w = v + 1; w < n && s[w] != s[v]; ) w += (s[w] == '\\' && w + 1 < n) ? 2 : 1;
-            kr_put(out, s + v, 1);
-            kr_puts(out, REDACTED);
-            kr_put(out, s + v, 1);
+            bool lines = false;
+            for (w = v + 1; w < n && s[w] != s[v]; ) { lines = lines || s[w] == '\n'; w += (s[w] == '\\' && w + 1 < n) ? 2 : 1; }
+            if (w < n && !lines) mark(t, v + 1, w);
+            else {                                   /* cut off: the next quote may be the start of another text */
+                while (w < n && s[w] != '\n') w++;
+                mark(t, v, w);
+            }
             w = w < n ? w + 1 : n;
+        } else if (ends_ci(s + i, e - i, "authorization")) {      /* Authorization: Bearer VALUE, Digest a=VALUE, b=VALUE: the line, or the quoted text it is in */
+            const char q = i > 0 && (s[i - 1] == '"' || s[i - 1] == '\'') ? s[i - 1] : '\n';
+            while (w < n && s[w] != '\n' && s[w] != q) w++;
+            mark(t, v, w);
         } else {
             while (w < n && !isspace((unsigned char)s[w])) w++;
-            if (w > v) kr_puts(out, REDACTED);
+            mark(t, v, w);
         }
         i = w;
     }
+}
+
+/* A text without the secrets in it: the known ones and (patterns) everything that looks like one. */
+static void scrub(const kr_anon_t *a, const char *s, size_t n, bool patterns, kr_buf_t *out) {
+    if (n == 0) return;
+    mask_t t = { s, n, calloc(n, 1) };
+    if (!t.m) { out->oom = true; return; }
+    mark_known(a, &t);
+    if (patterns) mark_patterns(&t);
+    for (size_t i = 0, e; i < n; i = e) {
+        for (e = i; e < n && t.m[e] == t.m[i]; e++) {}
+        if (t.m[i]) kr_puts(out, REDACTED);
+        else kr_put(out, s + i, e - i);
+    }
+    free(t.m);
 }
 
 /* ---- the configuration ---- */
@@ -599,10 +700,11 @@ static void put_newline(kr_buf_t *out) {
 /* the text of one word of a configuration, as the report shows it */
 static void conf_word(kr_anon_t *a, const char *s, size_t n, ctx_t ctx, const char *cat, kr_buf_t *out) {
     kr_buf_t x = { 0 };
-    scrub(a, s, n, &x);
+    scrub(a, s, n, true, &x);
     if (x.oom) a->oom = true;
     else if (x.p && a->names) kr_put(out, x.p, x.len);
     else if (x.p && strstr(x.p, REDACTED)) kr_puts(out, REDACTED);
+    else if (n > TOKEN_MAX) kr_puts(out, REMOVED);
     else map_word(a, s, n, ctx, cat, out);
     kr_buf_free(&x);
 }
@@ -671,7 +773,11 @@ void kr_learn_config(kr_anon_t *a, const char *text, size_t len) { conf_walk(a, 
 
 void kr_config(kr_anon_t *a, const char *text, size_t len, kr_buf_t *out) {
     kr_learn_config(a, text, len);                   /* (a name may be used before it is declared) */
-    conf_walk(a, text, len, out);
+    kr_buf_t raw = { 0 };
+    conf_walk(a, text, len, &raw);
+    if (raw.oom) a->oom = true;
+    else if (raw.p) scrub(a, raw.p, raw.len, false, out);      /* (a secret that goes over several words, or that a word and what was left out made) */
+    kr_buf_free(&raw);
 }
 
 void kr_learn_host(kr_anon_t *a, const char *name) {
@@ -741,23 +847,95 @@ static void text_word(kr_anon_t *a, const char *s, size_t n, kr_buf_t *out) {
     kr_put(out, s + e, n - e);
 }
 
+/* 10.20.30 is the version of what stands before it: "KariDNS 0.8.0", "OpenSSL: 3.0.16", "server version 17.2.1" */
+static bool version_before(const char *s, size_t i) {
+    static const char *const t[] = { "version", "release", "karidns", "karictl", "freebsd", "linux", "kernel", "openssl", "libressl", "postgresql", "libpq", "sqlite", "sqlite3", "zfs" };
+    while (i > 0 && (s[i - 1] == ' ' || s[i - 1] == '\t' || s[i - 1] == ':' || s[i - 1] == '=' || s[i - 1] == '/')) i--;
+    size_t b = i;
+    while (b > 0 && i - b < 64 && keych(s[b - 1])) b--;
+    for (size_t k = 0; k < sizeof(t) / sizeof(t[0]); k++) if (ends_ci(s + b, i - b, t[k])) return true;
+    return (i - b == 1 && tolower((unsigned char)s[b]) == 'v') || (i - b == 3 && strncasecmp(s + b, "ver", 3) == 0);
+}
+
+/* The start of an address at s[i] whose end was cut off (the server keeps 119 characters of an error of the loader): 10.20.30, 2a00:1450:40, and
+ * whatever stands between a '(' and the end of the line.  Returns its length; 0 = none.  Versions and times are none. */
+static size_t cut_ip(const char *s, size_t i, size_t n) {
+    size_t e = i, colons = 0, m = i, dots = 0, digits = 0;
+    unsigned v = 0;
+    bool dec = true;
+    for (; e < n && (isxdigit((unsigned char)s[e]) || s[e] == ':' || s[e] == '.'); e++) {
+        if (s[e] == ':') { colons++; digits = 0; continue; }
+        digits++;
+        if (!isdigit((unsigned char)s[e]) && s[e] != '.') dec = false;
+        else if (colons < 2 && digits > (colons ? 2 : 3)) dec = false;      /* (no 12:34:56) */
+    }
+    if (e == i) return 0;
+    if (i > 0 && s[i - 1] == '(' && (e == n || s[e] == '\n')) return e - i;
+    if (colons >= 2) return (e < n && wordch(s[e])) || (colons == 2 && dec) ? 0 : e - i;
+    for (digits = 0; m < n && (isdigit((unsigned char)s[m]) || s[m] == '.'); m++) {
+        if (s[m] == '.') { if (digits == 0) break; dots++; digits = 0; v = 0; continue; }
+        v = v * 10 + (unsigned)(s[m] - '0');
+        if (++digits > 3 || v > 255) return 0;
+    }
+    if (digits == 0 && m > i) {                      /* 10.20.30. and 10.20.30... */
+        if (m < n && wordch(s[m]) && s[m] != '.') return 0;
+        m--;
+        dots--;
+    }
+    return dots == 2 && !version_before(s, i) ? m - i : 0;
+}
+
+/* The end of a path with blanks in it, e its end up to the first one: "/home/a/Acme Corp/x.conf" goes on while one of the next words has a '/' inside. */
+static size_t path_more(const char *s, size_t e, size_t n) {
+    size_t p = e;
+    for (int k = 0; k < 4 && p + 1 < n && s[p] == ' ' && s[p + 1] != '/'; k++) {
+        size_t q = p + 1;
+        bool slash = false;
+        for (; q < n && !isspace((unsigned char)s[q]) && !strchr(PATH_STOP, s[q]); q++) slash = slash || s[q] == '/';
+        if (q == p + 1) break;
+        if (slash) { e = q; k = -1; }
+        p = q;
+    }
+    return e;
+}
+
+/* The end of the path after "configuration file: " or "state-file: ": the line, or the first " key=" */
+static size_t path_line(const char *s, size_t i, size_t n) {
+    size_t e = i;
+    for (; e < n && s[e] != '\n'; e++) {
+        if (s[e] != ' ') continue;
+        size_t k = e + 1;
+        while (k < n && (isalnum((unsigned char)s[k]) || s[k] == '_')) k++;
+        if (k > e + 1 && k < n && s[k] == '=') break;
+        if (k > e + 1) e = k - 1;
+    }
+    while (e > i && s[e - 1] == ' ') e--;
+    return e;
+}
+
 static void anon_text(kr_anon_t *a, const char *s, size_t n, kr_buf_t *out) {
     const char *cat = NULL;                          /* the kind of name that comes next */
     ctx_t ctx = CTX_NONE;
     bool list = false, own = false;                  /* a list of them; a label value that stays */
+    size_t run = 0;                                  /* the end of the text without blanks around i */
     for (size_t i = 0; i < n; ) {
         const char c = s[i], prev = i ? s[i - 1] : ' ';
         size_t e = i;
         if (c == '\n') { list = false; cat = NULL; }
         if (!cat) cat = text_ctx(s, i, &list, &ctx);
-        if ((c == '"' || c == '\'') && !isalnum((unsigned char)prev)) {     /* a quoted text on one line (an apostrophe after a letter opens none) */
+        if (i >= run && !isspace((unsigned char)c)) {
+            for (run = i; run < n && !isspace((unsigned char)s[run]); run++) {}
+            if (run - i > TOKEN_MAX) { kr_puts(out, REMOVED); i = run; own = false; if (!list) cat = NULL; continue; }
+        }
+        if (c == '"' || (c == '\'' && !isalnum((unsigned char)prev))) {      /* a quoted text on one line (an apostrophe after a letter opens none) */
             for (e = i + 1; e < n && s[e] != c && s[e] != '\n'; e++) {}
             if (e < n && s[e] == c) {
                 const char *t = s + i + 1;
                 const size_t l = e - i - 1;
                 kr_put(out, &c, 1);
                 if (own) kr_put(out, t, l);
-                else if (memchr(t, ' ', l)) anon_text(a, t, l, out);
+                else if (l > 0 && t[0] == '/') map_path(a, t, l, out);
+                else if (!cat && memchr(t, ' ', l)) anon_text(a, t, l, out);
                 else map_word(a, t, l, cat ? ctx : CTX_NONE, cat, out);
                 kr_put(out, &c, 1);
                 i = e + 1;
@@ -765,11 +943,24 @@ static void anon_text(kr_anon_t *a, const char *s, size_t n, kr_buf_t *out) {
                 if (!list) cat = NULL;
                 continue;
             }
+            kr_puts(out, REMOVED);                   /* no end: the text was cut off inside a name */
+            i = e;
+            own = false;
+            continue;
         }
         own = false;
         if (c == '/' && prev == ':' && i + 1 < n && s[i + 1] == '/') { kr_puts(out, "//"); i += 2; cat = NULL; continue; }      /* scheme:// */
+        for (e = i; e < n && wordch(s[e]); e++) {}
+        if (cat && ctx == CTX_PATH && (c == '/' || (e > i && !word_is(s + i, e - i, "none")))) {
+            e = path_line(s, i, n);
+            map_path(a, s + i, e - i, out);
+            i = e;
+            cat = NULL;
+            continue;
+        }
         if (c == '/' && !wordch(prev)) {             /* an absolute path */
-            for (e = i; e < n && !isspace((unsigned char)s[e]) && !strchr("\"'()<>,;:=", s[e]); e++) {}
+            for (e = i; e < n && !isspace((unsigned char)s[e]) && !strchr(PATH_STOP, s[e]); e++) {}
+            e = path_more(s, e, n);
             while (e > i + 1 && s[e - 1] == '.') e--;
             map_path(a, s + i, e - i, out);
             i = e;
@@ -778,7 +969,9 @@ static void anon_text(kr_anon_t *a, const char *s, size_t n, kr_buf_t *out) {
         }
         if (!wordch(prev)) {
             const size_t t = take_ip(a, s + i, n - i, out);
-            if (t) { i += t; if (!list) cat = NULL; continue; }
+            const size_t half = t || cat ? 0 : cut_ip(s, i, n);
+            if (half) kr_puts(out, "[address]");
+            if (t || half) { i += t + half; if (!list) cat = NULL; continue; }
         }
         if (!wordch(c)) { kr_put(out, &c, 1); i++; if (!list) cat = NULL; continue; }
         for (e = i; e < n && wordch(s[e]); e++) {}
@@ -795,10 +988,7 @@ static void anon_text(kr_anon_t *a, const char *s, size_t n, kr_buf_t *out) {
             continue;
         }
         const bool plain = word_is(w, l, "none") || word_is(w, l, "...") || is_number(w, l) || (l == 1 && !isalnum((unsigned char)w[0]));
-        if (cat && ctx == CTX_PATH && !plain) {
-            while (e < n && !isspace((unsigned char)s[e])) e++;
-            map_path(a, w, e - i, out);
-        } else if (cat && !plain) {
+        if (cat && !plain) {
             map_word(a, w, l, look(a, 'v', w, l) ? CTX_NONE : ctx, cat, out);
         } else if (word_is(w, l, "zone") && e < n && s[e] == ' ') {      /* "zone lan view x": a zone of one label */
             size_t y = e + 1;
@@ -819,7 +1009,7 @@ static void anon_text(kr_anon_t *a, const char *s, size_t n, kr_buf_t *out) {
 
 void kr_text(kr_anon_t *a, const char *text, size_t len, kr_buf_t *out) {
     kr_buf_t x = { 0 };
-    scrub(a, text, len, &x);
+    scrub(a, text, len, true, &x);
     if (x.oom) a->oom = true;
     else if (x.p && a->names) kr_put(out, x.p, x.len);
     else if (x.p) anon_text(a, x.p, x.len, out);
@@ -828,11 +1018,28 @@ void kr_text(kr_anon_t *a, const char *text, size_t len, kr_buf_t *out) {
 
 /* ---- the file ---- */
 
+static void output_error(const char *path, int e, char *err, size_t errlen) {
+    snprintf(err, errlen, "%s: %s", path, e == EEXIST ? "exists already (a file or a symbolic link); nothing was overwritten" : strerror(e));
+}
+
+bool kr_check_output(const char *path, char *err, size_t errlen) {
+    struct stat st;
+    int e = lstat(path, &st) == 0 ? EEXIST : errno;
+    if (e == ENOENT) {                               /* as it should be: what about its directory? */
+        const char *sl = strrchr(path, '/');
+        char *dir = !sl ? strdup(".") : sl == path ? strdup("/") : strndup(path, (size_t)(sl - path));
+        e = !dir ? ENOMEM : access(dir, W_OK | X_OK) != 0 ? errno : 0;
+        free(dir);
+    }
+    if (e) output_error(path, e, err, errlen);
+    return e == 0;
+}
+
 int kr_open_output(const char *path, char *err, size_t errlen) {
     const int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd >= 0 && fchmod(fd, 0600) == 0) return fd;  /* (fchmod: whatever the umask took away) */
     const int e = errno;
     if (fd >= 0) { close(fd); unlink(path); }
-    snprintf(err, errlen, "%s: %s", path, e == EEXIST ? "exists already (a file or a symbolic link); nothing was overwritten" : strerror(e));
+    output_error(path, e, err, errlen);
     return -1;
 }
