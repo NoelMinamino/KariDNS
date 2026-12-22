@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-12-21" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-23" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -140,22 +140,23 @@ left a zone open or closed. Options that BIND 9 documents for a \fBzone\fR or
 option that KariDNS does not implement; it is ignored\fR) and are skipped; those
 whose missing effect changes neither the answers nor who may do what
 (\fBmax\-journal\-size\fR, \fBzone\-statistics\fR, ...) are skipped without a
-message (see below). An unknown key inside \fBcontrol\-channel { }\fR is an
-error too (\fB[ERROR] control\-channel: unknown option 'port' (supported:
-socket, secret, algorithm, allow\-group, keys)\fR): \fBkaridns\fR refuses to
-start with it, so \fBkaricheck conf\fR does not call such a file valid. The same
-holds for \fBoptions { }\fR and \fBkey { }\fR, with the file and line
-(\fB[ERROR] karidns.conf:12: options: unknown option 'lisen\-on' ...\fR); BIND
-options of \fBoptions { }\fR that KariDNS does not implement
-(\fBresponse\-policy\fR, \fBallow\-new\-zones\fR, ...) give a warning, and a
-\fBkey\fR without \fBsecret\fR or \fBalgorithm\fR is an error. \fBlogging { }\fR
-and \fBcontrols { }\fR are strict as well (an unknown statement or option, a
-channel with no or two destinations, an unknown category, an undefined channel,
-an invalid size or severity, a \fBunix\fR control, an unknown key or a duplicate
-address in \fBcontrols\fR are errors with the file and line); what KariDNS
-accepts but does not do (\fBbuffered yes\fR, a \fBsize\fR without
-\fBversions\fR, an \fBinet\fR control, \fBstatistics\-channels\fR) gives a
-warning.
+message (see below). BIND's \fBplugin\fR, \fBdlz\fR and \fBdyndb\fR statements
+(top level and \fBview\fR) are skipped with a warning that names the module. An
+unknown key inside \fBcontrol\-channel { }\fR is an error too (\fB[ERROR]
+control\-channel: unknown option 'port' (supported: socket, secret, algorithm,
+allow\-group, keys)\fR): \fBkaridns\fR refuses to start with it, so \fBkaricheck
+conf\fR does not call such a file valid. The same holds for \fBoptions { }\fR
+and \fBkey { }\fR, with the file and line (\fB[ERROR] karidns.conf:12: options:
+unknown option 'lisen\-on' ...\fR); BIND options of \fBoptions { }\fR that
+KariDNS does not implement (\fBresponse\-policy\fR,
+\fBallow\-new\-zones\fR, ...) give a warning, and a \fBkey\fR without
+\fBsecret\fR or \fBalgorithm\fR is an error. \fBlogging { }\fR and \fBcontrols {
+}\fR are strict as well (an unknown statement or option, a channel with no or
+two destinations, an unknown category, an undefined channel, an invalid size or
+severity, a \fBunix\fR control, an unknown key or a duplicate address in
+\fBcontrols\fR are errors with the file and line); what KariDNS accepts but does
+not do (\fBbuffered yes\fR, a \fBsize\fR without \fBversions\fR, an \fBinet\fR
+control, \fBstatistics\-channels\fR) gives a warning.
 .IP \(bu 2
 Address match lists (BIND 9.20 ARM "Address Match Lists"): \fBallow\-query\fR,
 \fBallow\-query\-on\fR, \fBallow\-transfer\fR, \fBallow\-update\fR and

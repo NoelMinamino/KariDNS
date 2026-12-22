@@ -10504,7 +10504,8 @@ static const char *g_kr_pre;                                             /* ever
 static uint32_t g_kr_serial;
 static int kr_pump(int ms) {
     int n = 0;
-    (void)zone_retire_process(true);                                     /* (the control thread's tick in the server: what was replaced or taken out is given back) */
+    dbreg_sold_reap();                                                   /* (the control thread's tick in the server: what was replaced or taken out is given back) */
+    (void)zone_retire_process(true);
     kc_poll(ms);
     for (int i = 0; i < g_nkr; i++)
         if (!g_kr[i].done && strncmp(g_kr[i].name, g_kr_pre, strlen(g_kr_pre)) == 0) {
@@ -10784,6 +10785,7 @@ static void kr_cases(void) {
 static void ks_same(const char *what, uint64_t r0, uint64_t s0) {
     dbreg_cache_stats_t cs;
     for (int i = 0; i < 200; i++) {                                      /* (what was replaced leaves the total when nobody can read it any more) */
+        dbreg_sold_reap();                                               /* (a primary whose element of the store a secondary replaced waits there until its queries are gone) */
         (void)zone_retire_process(true);
         dbreg_cache_stats(&cs);
         if (cs.resident - r0 == cs.sec_bytes - s0) break;

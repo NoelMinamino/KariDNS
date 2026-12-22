@@ -35,6 +35,7 @@
 #include "dns_query_engine.h"
 #include "dns_siphash.h"
 #include "dns_alias.h"
+#include "dns_rrl.h"
 #include "dns_server_internal.h"
 #include "dns_update_apply.h"
 #include "tst_entry.h"
@@ -84,8 +85,14 @@ void submit_response_log(log_action_t action, const char *client_ip, int client_
 void dec_tcp_clients(void) {}
 void inc_tcp_clients(void) {}
 
+static bool g_resolve_ipv4;   /* set by the test of the early-drop, which needs the client's address */
 size_t resolve_ip_port_to_sockaddr(const char *ip, int port, struct sockaddr_storage *out) {
-    (void)ip; (void)port; (void)out; return 0;
+    struct sockaddr_in *sin = (struct sockaddr_in *)out;
+    if (!g_resolve_ipv4) return 0;
+    memset(out, 0, sizeof(*out));
+    sin->sin_family = AF_INET;
+    sin->sin_port = htons((uint16_t)port);
+    return inet_pton(AF_INET, ip, &sin->sin_addr) == 1 ? sizeof(*sin) : 0;
 }
 
 static void build_dns_query(uint8_t *buf, size_t *out_len, uint16_t txid, const char *qname, uint16_t qtype, bool dnssec_ok) {
@@ -13213,11 +13220,103 @@ static void test_plugin_manager_guarded(void) {
     printf("  -> the manager in guarded mode passed.\n");
 }
 
+/* the rate-limit that applies to a query and the accounts it counts in: zone > view > options, one set of accounts per view */
+static void test_view_rate_limit(void) {
+    printf("[TEST] Query Engine: rate-limit of a view...\n");
+    static char ztext[] =
+        "$ORIGIN ck.example.\n@ 3600 IN SOA ns1 admin 1 3600 1800 604800 86400\n@ 3600 IN NS ns1\nns1 300 IN A 192.0.2.1\nwww 300 IN A 192.0.2.10\n";
+    zone_arena_t arena;
+    zone_arena_init(&arena);
+    parse_error_t err = {0};
+    parse_context_t pc = { .base_dir = ".", .default_origin = "ck.example.", .is_standalone_mode = true, .err_out = &err };
+    assert(parse_zone_fast(ztext, strlen(ztext), &arena, &pc) >= 0);
+    assert(test_build_index(&arena, true) == 0);
+    zone_db_entry_t entry[2], *entries[2][1] = { { &entry[0] }, { &entry[1] } };
+    memset(entry, 0, sizeof(entry));
+    char *acl_a[1] = { (char *)"192.0.2.1" }, *acl_b[1] = { (char *)"192.0.2.2" };
+    view_snapshot_t views[2];
+    memset(views, 0, sizeof(views));
+    for (int i = 0; i < 2; i++) {
+        views[i].name = (char *)(i ? "b" : "a");
+        views[i].rrl_scope = rrl_view_scope(views[i].name);
+        entry[i].domain = "ck.example.";
+        entry[i].view_name = views[i].name;
+        atomic_store_explicit(&entry[i].rcu.active, &arena.ver, memory_order_release);
+        view_set_entries(&views[i], entries[i], 1);
+        views[i].match_clients = i ? acl_b : acl_a;
+        views[i].match_clients_count = 1;
+    }
+    zone_db_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.views = views;
+    snap.view_count = 2;
+    static const struct { const char *conf; uint32_t a, b; } cases[] = {
+        { "options { rate-limit { responses-per-second 50; }; }; view a { match-clients { 192.0.2.1; }; }; view b { match-clients { 192.0.2.2; }; };", 50, 50 },
+        { "options { rate-limit { responses-per-second 50; }; }; view a { match-clients { 192.0.2.1; }; rate-limit { responses-per-second 5; }; }; view b { match-clients { 192.0.2.2; }; };", 5, 50 },
+        { "options { rate-limit { responses-per-second 50; }; }; view a { match-clients { 192.0.2.1; }; rate-limit { }; }; view B { match-clients { 192.0.2.2; }; rate-limit { responses-per-second 7; }; };", 0, 7 },
+        { "view a { match-clients { 192.0.2.1; }; rate-limit { responses-per-second 5; }; zone \"ck.example\" { type primary; file \"z\"; rate-limit { responses-per-second 9; }; }; };"
+          " view b { match-clients { 192.0.2.2; }; };", 9, 0 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        server_config_t cfg;
+        assert(parse_named_conf(cases[i].conf, &cfg) == 0);
+        for (int v = 0; v < 3; v++) {      /* v == 2: a client that no view takes: REFUSED, counted with options' limits outside every view */
+            static const char *const ip[3] = { "192.0.2.1", "192.0.2.2", "192.0.2.3" };
+            uint8_t req[512], res[1024];
+            size_t req_len = 0;
+            compress_ctx_t cc;
+            memset(&cc, 0, sizeof(cc));
+            build_dns_query(req, &req_len, 0x7001, "www.ck.example.", 1, true);
+            compress_ctx_init_packet(&cc);
+            const rate_limit_config_t *rrl = NULL;
+            zone_db_entry_t *m = NULL;
+            assert(process_dns_query_impl(req, req_len, res, sizeof(res), "www.ck.example.", 1, ip[v], &cc, false, &rrl, &snap, &cfg, &m) > 12);
+            assert(rrl && rrl->responses_per_second == (v == 0 ? cases[i].a : v == 1 ? cases[i].b : cfg.rrl.responses_per_second));
+            assert(t_query_rrl_info.scope == (v < 2 ? views[v].rrl_scope : 0));
+            assert((res[3] & 0x0F) == (v < 2 ? 0 : 5));
+        }
+        free_server_config_fields(&cfg);
+    }
+
+    /* early-drop of a program zone: the plugin is not asked when the account of the client's own view is empty; the other view's account does not count */
+    server_config_t cfg;
+    assert(parse_named_conf("options { allow-program-zones yes; program-zone-mode free; };"
+                            "view a { match-clients { 192.0.2.1; }; rate-limit { responses-per-second 1; early-drop yes; ipv4-prefix-length 24; };"
+                            " zone \"ck.example\" { type program; program \"/bin/cat\"; program-user \"nobody\"; }; };"
+                            "view b { match-clients { 192.0.2.2; }; rate-limit { responses-per-second 1; early-drop yes; };"
+                            " zone \"ck.example\" { type program; program \"/bin/cat\"; program-user \"nobody\"; }; };", &cfg) == 0);
+    struct sockaddr_in cl = { .sin_family = AF_INET };
+    assert(inet_pton(AF_INET, "192.0.2.1", &cl.sin_addr) == 1);
+    rrl_key_t key = { .cls = RRL_RESP_NOERROR, .name = "www.ck.example.", .qtype = 1, .qclass = 1, .scope = views[0].rrl_scope };
+    for (int i = 0; i < 5; i++) {
+        bool slip;
+        (void)rrl_check_key(&cl, &key, &config_find_view(&cfg, "a")->rrl, &slip);
+    }
+    g_resolve_ipv4 = true;
+    for (int v = 0; v < 2; v++) {
+        uint8_t req[512], res[1024];
+        size_t req_len = 0;
+        compress_ctx_t cc;
+        memset(&cc, 0, sizeof(cc));
+        build_dns_query(req, &req_len, 0x7001, "www.ck.example.", 1, true);
+        compress_ctx_init_packet(&cc);
+        const rate_limit_config_t *rrl = NULL;
+        zone_db_entry_t *m = NULL;
+        int n = process_dns_query_impl(req, req_len, res, sizeof(res), "www.ck.example.", 1, v ? "192.0.2.2" : "192.0.2.1", &cc, false, &rrl, &snap, &cfg, &m);
+        assert(v ? n > 12 : n == 0);
+    }
+    g_resolve_ipv4 = false;
+    free_server_config_fields(&cfg);
+    zone_arena_destroy(&arena);
+    printf("  -> rate-limit of a view passed.\n");
+}
+
 int main(void) {
     printf("=== Starting Expanded Query Engine Unit Tests ===\n");
     test_chaos_builtin_zones();
     test_minimal_responses_modes();
     test_require_server_cookie_and_view_udp_size();
+    test_view_rate_limit();
     test_query_engine_dname_cname_wildcard_truncation();
     test_query_engine_program_zone_plugin_pipe_timeout_and_dead_mark();
     test_query_engine_program_zone_reply_bounded_by_buffer();

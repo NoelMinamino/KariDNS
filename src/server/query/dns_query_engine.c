@@ -4080,6 +4080,7 @@ int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_
                                       const zref_t *not_ready_zone) {
   t_query_rrl_info.zone = NULL; /* D-05: 早い段階で返す応答 (エラー) のために先に消す */
   t_query_rrl_info.wildcard = false;
+  t_query_rrl_info.scope = 0;
   t_qerr_why = NULL;
   t_qerr_ede[0] = '\0';
   if (req_len < DNS_HEADER_SIZE) {
@@ -4160,6 +4161,19 @@ int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_
   return tsig_finish_response(res, (size_t)ret, limit, &tsig);
 }
 
+/* The rate-limit that applies: the zone's, else the one of the client's view (BIND: client->view->rrl), else options'.  Each replaces the next as a whole.  The view is
+ * only looked up when some view writes one, by the hash of its name (config_find_view() compares names: 4 % fewer answers per second). */
+static const rate_limit_config_t *qe_rate_limit(const server_config_t *cfg, const zone_config_t *zcfg, const view_snapshot_t *view) {
+  if (zcfg && zext(zcfg)->rrl.configured) return &zext(zcfg)->rrl;
+  if (!cfg) return NULL;
+  if (__builtin_expect(cfg->any_view_rrl, 0) && view) {
+    const view_config_t *v = cfg->views;
+    while (v && v->rrl_scope != view->rrl_scope) v = v->next;
+    if (v && v->rrl.configured) return &v->rrl;
+  }
+  return &cfg->rrl;
+}
+
 static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
                               size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype,
                               const char *client_ip, compress_ctx_t *comp_ctx,
@@ -4197,12 +4211,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   /* D-05: RRL のキー (NXDOMAIN はゾーン名、ワイルドカードの答えは "*.<ゾーン>") */
   t_query_rrl_info.zone = db_entry ? db_entry->domain : NULL;
   t_query_rrl_info.wildcard = false;
-  if (out_rrl_cfg) {
-    *out_rrl_cfg = cfg ? &cfg->rrl : NULL;
-    if (matched_zcfg && zext(matched_zcfg)->rrl.configured) {
-      *out_rrl_cfg = &zext(matched_zcfg)->rrl;
-    }
-  }
+  t_query_rrl_info.scope = view ? view->rrl_scope : 0;
+  if (out_rrl_cfg) *out_rrl_cfg = qe_rate_limit(cfg, matched_zcfg, view);
   uint16_t qdcount = (req[4] << 8) | req[5],
            ancount_req = (req[6] << 8) | req[7],
            nscount_req = (req[8] << 8) | req[9],
@@ -4969,12 +4979,12 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       }
     }
     if (prog_zone) {
-      const rate_limit_config_t *rrl = zext(zcfg)->rrl.configured ? &zext(zcfg)->rrl : (cfg ? &cfg->rrl : NULL);
+      const rate_limit_config_t *rrl = qe_rate_limit(cfg, zcfg, view);
       if (!is_tcp && rrl && rrl->configured && rrl->early_drop) {
         struct sockaddr_storage ss;
         if (resolve_ip_port_to_sockaddr(client_ip, 0, &ss) > 0) {
           /* D-05: 応答を作る前なので、この名前・型への NOERROR のバケット (と all-per-second) を見る */
-          rrl_key_t key = { .cls = RRL_RESP_NOERROR, .name = qname, .qtype = qtype, .qclass = qclass };
+          rrl_key_t key = { .cls = RRL_RESP_NOERROR, .name = qname, .qtype = qtype, .qclass = qclass, .scope = t_query_rrl_info.scope };
           if (rrl_key_exhausted(&ss, &key, rrl)) {
             return 0; // スクリプトを叩かずにドロップ
           }

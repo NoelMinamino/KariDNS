@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-21" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-23" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -234,6 +234,19 @@ BIND's rndc channel: read, checked and ignored (see \fBcontrols\fR).
 T}
 \&\fBstatistics\-channels { ... };\fR	T{
 BIND's HTTP statistics server: not implemented, skipped with a warning.
+T}
+T{
+\fBplugin query "<library>" [ { ... } ];\fR, \fBdlz "<name>" { ... };\fR,
+\fBdyndb "<name>" "<library>" { ... };\fR
+T}	T{
+BIND's loadable modules, at the top level or in \fBview\fR: read, skipped with a
+warning (see "Loadable modules of BIND" below).
+T}
+T{
+\fBtrust\-anchors\fR, \fBmanaged\-keys\fR, \fBtrusted\-keys { ... };\fR
+T}	T{
+Trust anchors of a validating resolver: skipped; the last two, which BIND 9.20
+calls deprecated, with a warning.
 T}
 \&\fBacl "<name>" { ... };\fR	T{
 A named address match list (see Address match lists).
@@ -1195,6 +1208,17 @@ AUTH_QUERY and AUTH_RESPONSE; \fBclient\fR, \fBresolver\fR, \fBforwarder\fR and
 (the Backend would open a file; use a UNIX socket). BIND requires
 \fBdnstap\-output\fR with \fBdnstap\fR, and so does this form.
 .PP
+\fBLoadable modules of BIND (\fBplugin\fB, \fBdlz\fB, \fBdyndb\fB).\fR KariDNS
+loads no code of others into the server, so these statements are skipped, each
+with a warning that names the module (\fBkaridns.conf:12: view 'v': plugin
+"filter\-aaaa.so" is ignored: ...\fR): the server starts, but \fBwhat the module
+did to the answers does not happen\fR (\fBfilter\-aaaa\fR filters nothing, the
+zones of a \fBdlz\fR or \fBdyndb\fR driver are not served). They are taken where
+BIND 9.20 takes them, at the top level and in \fBview\fR; in \fBoptions\fR they
+are errors, as in BIND. Of the text between the braces only braces, quotes and
+comments are looked at (an \fBinclude\fR in it opens no file). A missing name, a
+block that is not closed and more than 64 levels of braces are errors.
+.PP
 \fBWhat stays different from BIND.\fR \fBmax\-records\-per\-type\fR and
 \fBmax\-types\-per\-name\fR default to no limit here (BIND: 100; a value above
 100 is applied as written, with a warning that it is above BIND's default);
@@ -1489,9 +1513,16 @@ larger one is truncated (TC=1). See the options table.
 UDP is relayed, RRSIG and NXNAME questions are relayed, and
 \fBnocookie\-udp\-size\fR does not limit their answers. BIND's refusal of
 recursive ANY queries (REFUSED with EDE 21) is not followed.
-.SS rate-limit { ... } (in options or zone)
-A \fBrate\-limit\fR block in a zone replaces the server-wide block for that
-zone. \fB0\fR means no limit for that class. Only UDP responses are limited.
+.SS rate-limit { ... } (in options, view or zone)
+A \fBrate\-limit\fR block in a view replaces the one of \fBoptions\fR for the
+clients of that view, and a block in a zone replaces both for that zone; a block
+replaces the other as a whole, nothing is merged. \fBrate\-limit { };\fR in a
+view means no limit there. \fBEvery view counts apart\fR, as in BIND
+(\fBbin/named/server.c\fR: one table per view), also when it uses the block of
+\fBoptions\fR or of a zone: a flood that reaches one view does not use up the
+budget of the same client prefix in another. A reload keeps the counts of a view
+as long as its name stays the same. \fB0\fR means no limit for that class. Only
+UDP responses are limited.
 .PP
 Responses are counted like BIND (\fBlib/dns/rrl.c\fR): clients are grouped by
 address prefix (\fBipv4\-prefix\-length\fR, \fBipv6\-prefix\-length\fR), and
@@ -1519,10 +1550,10 @@ the client prefix only, all responses
 T}
 .TE
 .PP
-Differences from BIND: the table has a fixed size of 131072 entries
-(\fBmin\-table\-size\fR / \fBmax\-table\-size\fR are accepted and ignored); when
-the four slots a key can use are taken by other keys, the one used least
-recently is taken over (BIND reuses the oldest entry of its table);
+Differences from BIND: the table has a fixed size of 131072 entries, shared by
+all views (\fBmin\-table\-size\fR / \fBmax\-table\-size\fR are accepted and
+ignored); when the four slots a key can use are taken by other keys, the one
+used least recently is taken over (BIND reuses the oldest entry of its table);
 \fBqps\-scale\fR is accepted and ignored; \fBnxdomains\-per\-second\fR and
 \fBerrors\-per\-second\fR default to \fB0\fR (no limit) instead of
 \fBresponses\-per\-second\fR; responses that carry a valid server cookie are
@@ -2585,8 +2616,13 @@ Extended AXFR version 3, a socket buffer smaller than asked for, the record size
 advice for ZFS. \fBkaricheck\fR does not print them. \fBrecursion yes\fR,
 options whose missing effect an operator can notice (\fBdnssec\-policy\fR,
 \fBinline\-signing\fR, \fBresponse\-policy\fR, \fBrrset\-order\fR,
-\fBallow\-new\-zones\fR, ...) and options that BIND 9.20 itself warns about or
-refuses are warnings. To see the debug lines of the configuration:
+\fBallow\-new\-zones\fR, \fBno\-case\-compress\fR, \fBnotify\-defer\fR,
+\fBcheckds\fR, \fBauth\-nxdomain yes\fR, \fBresponselog yes\fR, ...) and options
+that BIND 9.20 itself warns about or refuses (\fBdnssec\-must\-be\-secure\fR,
+\fBmanaged\-keys\fR, \fBtrusted\-keys\fR, \fBmax\-validations\-per\-fetch\fR,
+\fBmax\-validation\-failures\-per\-fetch\fR, \fBdialup\fR,
+\fBdnskey\-sig\-validity\fR, ...; the warning says what BIND calls them) are
+warnings. To see the debug lines of the configuration:
 .PP
 .RS 2
 .nf
@@ -3198,6 +3234,10 @@ in the \fBoptions\fR table.
 .TP 8
 \fBkey "<name>" { ... };\fR
 A TSIG key of this view only (see \fBkey\fR).
+.TP 8
+\fBrate\-limit { ... };\fR
+Replaces the \fBoptions\fR block for the clients of this view; a zone's own
+block replaces both. Every view counts apart. See \fBrate\-limit\fR above.
 .TP 8
 \fBminimal\-responses yes|no|no\-auth|no\-auth\-recursive;\fR
 Replaces the \fBoptions\fR value for the clients of this view. BIND makes the

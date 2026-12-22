@@ -501,6 +501,68 @@ static void test_rrl_bind_balance(void) {
     printf("  -> BIND balance model, LRU eviction and early-drop refill passed.\n");
 }
 
+/* ---------------------------------------------------------------------------
+ * rate-limit of a view: each view counts apart (BIND has one table per view), with its own limits
+ * ------------------------------------------------------------------------- */
+static bool scope_ok(const char *ip, uint64_t scope, const char *name, const rate_limit_config_t *cfg) {
+    struct sockaddr_in c = { .sin_family = AF_INET };
+    assert(inet_pton(AF_INET, ip, &c.sin_addr) == 1);
+    rrl_key_t k = { .cls = RRL_RESP_NOERROR, .name = name, .qtype = 1, .qclass = 1, .scope = scope };
+    bool slip;
+    return rrl_check_key(&c, &k, cfg, &slip);
+}
+
+static int scope_burst(const char *ip, uint64_t scope, const char *name, const rate_limit_config_t *cfg, int n) {
+    int ok = 0;
+    for (int i = 0; i < n; i++) ok += scope_ok(ip, scope, name, cfg);
+    return ok;
+}
+
+static void test_rrl_view_scope(void) {
+    printf("[TEST] RRL: every view counts apart...\n");
+    /* the scope: of the name, as config_find_view() compares it; so a reload that moves or adds views keeps the accounts */
+    const uint64_t a = rrl_view_scope("inside"), b = rrl_view_scope("outside");
+    assert(a && b && a != b && a == rrl_view_scope("INSIDE") && a != rrl_view_scope("inside2"));
+    assert(rrl_view_scope(NULL) == 0 && rrl_view_scope("") == 0 && rrl_view_scope("__default__") == 0);
+
+    rate_limit_config_t five = { .configured = true, .responses_per_second = 5, .window_seconds = 600 };
+    rate_limit_config_t two = five, off = { .configured = true, .window_seconds = 15 };
+    two.responses_per_second = 2;
+    const char *ip = "198.51.100.9", *q = "scope.example.test";
+    /* a flood in one view leaves the same client, name and type of the other view, and of no view, untouched */
+    assert(scope_burst(ip, a, q, &five, 100) == 5);
+    assert(scope_burst(ip, a, q, &five, 10) == 0);
+    assert(scope_burst(ip, b, q, &two, 100) == 2);            /* with this view's own limits */
+    assert(scope_burst(ip, 0, q, &five, 100) == 5);
+    assert(scope_burst(ip, a, q, &off, 100) == 100);          /* rate-limit { } without a number: no limit */
+    /* a new configuration for the view (a reload): the account goes on under the new limits, the name has it, not the position */
+    assert(scope_burst(ip, rrl_view_scope("Inside"), q, &two, 10) == 0);
+
+    /* all-per-second and the early-drop look at the account of the view too */
+    rate_limit_config_t all = { .configured = true, .all_per_second = 3, .window_seconds = 600 };
+    ip = "198.51.101.9";
+    int ok = 0;
+    char name[32];
+    for (int i = 0; i < 20; i++) { snprintf(name, sizeof(name), "n%d.all.test", i); ok += scope_ok(ip, a, name, &all); }
+    assert(ok == 3);
+    struct sockaddr_in c = { .sin_family = AF_INET };
+    assert(inet_pton(AF_INET, ip, &c.sin_addr) == 1);
+    rrl_key_t ka = { .cls = RRL_RESP_NOERROR, .name = "x.all.test", .qtype = 1, .qclass = 1, .scope = a }, kb = ka;
+    kb.scope = b;
+    assert(rrl_key_exhausted(&c, &ka, &all) && !rrl_key_exhausted(&c, &kb, &all));
+    assert(scope_ok(ip, b, "x.all.test", &all));
+
+    /* a full table: a flood of one view (more keys than buckets) may evict the accounts of another (one fixed table: no memory is asked for), and a key that
+     * was evicted starts again; both views still limit afterwards */
+    ip = "198.51.102.9";
+    assert(scope_burst(ip, b, "keep.test", &two, 10) == 2);
+    for (int i = 0; i < 400000; i++) { snprintf(name, sizeof(name), "f%d.test", i); (void)scope_ok(ip, a, name, &five); }
+    assert(scope_burst(ip, b, "keep.test", &two, 10) <= 2);
+    assert(scope_burst(ip, b, "keep.test", &two, 10) == 0);
+    assert(scope_burst(ip, a, "f399999.test", &five, 20) == 4);
+    printf("  -> per-view accounts passed.\n");
+}
+
 int main(void) {
     printf("=== Starting RRL Engine Unit Tests ===\n");
     test_siphash_and_init();
@@ -509,6 +571,7 @@ int main(void) {
     test_rrl_client_exhaustion_and_shutdown();
     test_rrl_bind_keys();
     test_rrl_bind_balance();
+    test_rrl_view_scope();
     printf("=== All RRL Engine Unit Tests PASSED ===\n");
     return 0;
 }

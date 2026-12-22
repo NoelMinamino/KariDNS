@@ -139,6 +139,7 @@ static bool rrl_is_exempt(const struct sockaddr *client_addr, const rate_limit_c
  *   クライアント: ipv4-prefix-length / ipv6-prefix-length でまとめたアドレス
  *   NOERROR: 名前 + QTYPE + QCLASS、NODATA / referral: 名前 + QCLASS、NXDOMAIN: ゾーン名、
  *   エラーと all-per-second: クライアントだけ
+ * どれも view ごとに別に数える (key->scope。BIND は view ごとに表を持つ)。
  * 名前は大文字小文字を区別しない。0 は空きバケットの印なので使わない。 */
 static uint64_t rrl_key_hash(const struct sockaddr *client_addr, const rrl_key_t *key,
                              const rate_limit_config_t *cfg) {
@@ -187,7 +188,7 @@ static uint64_t rrl_key_hash(const struct sockaddr *client_addr, const rrl_key_t
       buf[n++] = (uint8_t)((c >= 'A' && c <= 'Z') ? (c | 0x20) : c);
     }
   }
-  uint64_t h = dns_siphash24(buf, n, g_rrl_hash_key);
+  uint64_t h = dns_siphash24(buf, n, g_rrl_hash_key) ^ key->scope;   /* the client's view counts apart (rrl_view_scope()) */
   return h ? h : 1;
 }
 
@@ -337,7 +338,7 @@ bool rrl_check_key(const void *client_addr_ptr, const rrl_key_t *key, const rate
   if (cfg->all_per_second > 0) {
     /* all-per-second: 名前を問わずクライアント (プレフィックス) ごとの全応答。両方の制限に
      * かかったら all-per-second の結果を使う (BIND dns_rrl())。 */
-    rrl_key_t all = { .cls = RRL_RESP_ALL };
+    rrl_key_t all = { .cls = RRL_RESP_ALL, .scope = key->scope };
     bool slip = false;
     if (rrl_debit(rrl_key_hash(client_addr, &all, cfg), cfg->all_per_second, window_sec, cfg->slip,
                   now_ms, &slip) == 0) {
@@ -416,7 +417,7 @@ bool rrl_key_exhausted(const void *client_addr_ptr, const rrl_key_t *key, const 
   uint32_t window_sec = rrl_window(cfg);
   if (rate > 0 && rrl_bucket_empty(rrl_key_hash(client_addr, key, cfg), rate, window_sec, now_ms)) return true;
   if (cfg->all_per_second > 0) {
-    rrl_key_t all = { .cls = RRL_RESP_ALL };
+    rrl_key_t all = { .cls = RRL_RESP_ALL, .scope = key->scope };
     if (rrl_bucket_empty(rrl_key_hash(client_addr, &all, cfg), cfg->all_per_second, window_sec, now_ms)) return true;
   }
   return false;
