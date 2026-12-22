@@ -5,7 +5,8 @@
 #   2. the check fails when it should: on a scratch tree each rule is broken once and the script must exit 1 and name the file
 #      (an upward include, a tool over its ceiling, a collision, a .c in the top directory, a file outside the layers);
 #   3. tests/check_siblings.pl --check-paths passes on this tree (every path of src/SIBLINGS exists), fails on a stale path, and
-#      --diff stays advisory (exit 0).
+#      --diff stays advisory (exit 0);
+#   4. tests/check_makefile_lists.pl passes on this tree (the lists of the Makefile agree) and fails when one is broken on a scratch copy.
 # Needs sh and perl only.  Run from anywhere.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -122,6 +123,22 @@ OUT=$($SIB --root "$T/clean" src/lib/dns_a.h tests/unrelated.c 2>&1); RC=$?
 if [ $RC -eq 0 ] && printf '%s\n' "$OUT" | grep -q '^\[f\] touched: src/lib/dns_a.h'; then ok "FILE names the family (advisory, exit 0)"; else bad "FILE listing failed (rc=$RC): $OUT"; fi
 OUT=$($SIB --root "$T/clean" --diff no-such-base 2>&1); RC=$?
 [ $RC -eq 0 ] && ok "--diff with a base that does not exist still exits 0" || bad "--diff exited $RC: $OUT"
+
+# 4. the lists of the Makefile (0.8): a scratch copy of the Makefile and the sources it names, one list broken at a time
+LISTS="perl $ROOT/tests/check_makefile_lists.pl"
+OUT=$($LISTS 2>&1) && ok "this tree: $OUT" || bad "the Makefile lists of this tree disagree: $OUT"
+mkdir "$T/lists"
+{ find src tools tests -name '*.c'; echo tests/run_all_suite.sh; echo Makefile; } | tar -cf - -T - | tar -xf - -C "$T/lists"
+expect_list_fail() {  # expect_list_fail "what" PERL-SUBSTITUTION PATTERN
+    perl -pe "$2" Makefile > "$T/lists/Makefile"
+    OUT=$($LISTS --root "$T/lists" 2>&1); RC=$?
+    if [ $RC -eq 1 ] && printf '%s\n' "$OUT" | grep -q -- "$3"; then ok "$1 is caught"; else bad "$1 not caught (rc=$RC): $OUT"; fi
+}
+expect_list_fail "a unit test missing from UT_BINS" 's/^(UT_BINS = .*) test_cidr /$1 /' 'test_cidr: not in UT_BINS'
+expect_list_fail "a unit test that coverage-build leaves out" 's/^(\t.*) test_park_worker /$1 / if /MAKE.*test_dns_diag /' 'test_park_worker: coverage-build does not build it'
+expect_list_fail "a unit test that clean leaves" 's/^(\trm -f .*) test_cidr /$1 /' 'test_cidr: clean does not remove it'
+expect_list_fail "a name listed twice" 's/^(UT_BINS = .*)/$1 test_cidr/' 'UT_BINS: test_cidr is listed 2 times'
+expect_list_fail "a source that does not exist" 's/^(WIRE_SRCS = .*)/$1 src\/lib\/no_such.c/' 'src/lib/no_such.c does not exist'
 
 [ $FAIL -eq 0 ] && echo "run_layer_lint_test: PASS" || echo "run_layer_lint_test: FAIL"
 exit $FAIL
