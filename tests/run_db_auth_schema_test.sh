@@ -293,7 +293,25 @@ else
     pq "TRUNCATE karidns_auth.audit_log" > /dev/null
     pq "INSERT INTO domains (name, type) VALUES ('nolog.test', 'NATIVE'); DELETE FROM domains WHERE name = 'nolog.test'" > /dev/null
     eq "so a change of the PowerDNS tables is not logged" "0" "SELECT count(*) FROM karidns_auth.audit_log"
-    eq "the audit of the karidns_auth tables is attached (10 tables, preferences included)" "10" "SELECT count(*) FROM pg_trigger WHERE tgname = 'karidns_audit_row' AND tgrelid::regclass::text LIKE 'karidns_auth.%'"
+    # 0.8: a version 3 database made before 0.8 has no webhooks: the file applied again makes the three tables, with the audit of the destinations; the version stays 3
+    pq "DROP TABLE karidns_auth.webhook_cursor, karidns_auth.webhook_deliveries, karidns_auth.webhooks; DROP INDEX karidns_auth.audit_log_xid_idx" > /dev/null
+    pf db/karidns_ext.pgsql.sql > "$T/wh_up.out" 2>&1 && pass "a database made before 0.8 (no webhooks) takes the file again" || fail "the file applied to a database without webhooks: $(tail -3 "$T/wh_up.out")"
+    eq "...it has the three tables, the index and version 3" "3 1 3" "SELECT (SELECT count(*) FROM pg_tables WHERE schemaname = 'karidns_auth' AND tablename LIKE 'webhook%') || ' ' || (SELECT count(*) FROM pg_indexes WHERE schemaname = 'karidns_auth' AND indexname = 'audit_log_xid_idx') || ' ' || (SELECT max(version) FROM karidns_auth.schema_version)"
+    pq "INSERT INTO karidns_auth.webhooks (name, url, secret, events) VALUES ('w', 'https://h.test/', 'v1.a.b.c', 'zone.created,zone.deleted')" > /dev/null
+    pf db/karidns_ext.pgsql.sql > "$T/wh_up.out" 2>&1
+    eq "...a second application keeps the rows; the defaults: 8 attempts, 30 s, 7 days, enabled, no signer" "w 8 30 7 true false" "SELECT name || ' ' || max_attempts || ' ' || retry_seconds || ' ' || retention_days || ' ' || enabled || ' ' || include_signer FROM karidns_auth.webhooks"
+    pq "UPDATE karidns_auth.webhooks SET secret = 'v1.d.e.f'" > /dev/null
+    eq "...the audit log has the insert and the update with the secret as <redacted>" "I:<redacted> U:<redacted>" "SELECT string_agg(op || ':' || (after ->> 'secret'), ' ' ORDER BY id) FROM karidns_auth.audit_log WHERE table_name = 'webhooks'"
+    eq "...and nowhere else" "0" "SELECT count(*) FROM karidns_auth.audit_log WHERE before::text || coalesce(after::text, '') LIKE '%v1.%'"
+    for c in "url = 'ftp://x/'" "events = 'zone.created;drop'" "events = ''" "max_attempts = 0" "max_attempts = 21" "retry_seconds = 3601" "retention_days = 91" "name = ''"; do
+        pe "...the table refuses $c" "check constraint" "UPDATE karidns_auth.webhooks SET $c"
+    done
+    pq "INSERT INTO karidns_auth.webhook_deliveries (webhook_id, event_id, type, body, next_at, created_at) SELECT id, 'e1', 'zone.created', '{}', now(), now() FROM karidns_auth.webhooks" > /dev/null
+    pe "...an event is queued once per destination" "duplicate key" "INSERT INTO karidns_auth.webhook_deliveries (webhook_id, event_id, type, body, next_at, created_at) SELECT id, 'e1', 'zone.created', '{}', now(), now() FROM karidns_auth.webhooks"
+    pe "...a delivery that waits has no end" "webhook_deliveries_done_chk" "UPDATE karidns_auth.webhook_deliveries SET finished_at = now()"
+    pq "DELETE FROM karidns_auth.webhooks; TRUNCATE karidns_auth.audit_log" > /dev/null
+    eq "...the deliveries go with their destination" "0" "SELECT count(*) FROM karidns_auth.webhook_deliveries"
+    eq "the audit of the karidns_auth tables is attached (11 tables, preferences and webhooks included)" "11" "SELECT count(*) FROM pg_trigger WHERE tgname = 'karidns_audit_row' AND tgrelid::regclass::text LIKE 'karidns_auth.%'"
     eq "enable_audit('public') attaches 10 tables (cryptokeys, the key requests and the signer state included)" "10" "SELECT karidns_auth.enable_audit('public')"
     eq "enable_audit is idempotent" "10" "SELECT karidns_auth.enable_audit('public')"
     eq "...with one row trigger, three statement triggers and the zone trigger on domains" "5" "SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'karidns_audit%' AND tgrelid = 'domains'::regclass"
@@ -677,6 +695,22 @@ else
     sqlite3 "$AUTHDB" "DROP TRIGGER karidns_audit_preferences_ins; DROP TRIGGER karidns_audit_preferences_upd; DROP TRIGGER karidns_audit_preferences_del; DROP TABLE preferences"
     sqlite3 "$AUTHDB" < db/karidns_auth.sqlite3.sql && [ "$(sqlite3 "$AUTHDB" "SELECT count(*) FROM sqlite_master WHERE name IN ('preferences', 'karidns_audit_preferences_ins', 'karidns_audit_preferences_upd', 'karidns_audit_preferences_del')")|$(sqlite3 "$AUTHDB" "SELECT max(version) FROM schema_version")" = "4|3" ] &&
         pass "a version 3 file made before 0.7 (no preferences) gets the table and its triggers when the file is applied again; the version stays 3" || fail "the auth file applied again to a file without preferences"
+    sqlite3 "$AUTHDB" "DELETE FROM karidns_auth_audit"
+
+    # ---- webhooks (0.8): audited with the secret as <redacted>; a file made before 0.8 gets the tables when the file is applied again
+    echo "-- webhooks (the auth file)"
+    X_OK "INSERT INTO webhooks (name, url, secret, events) VALUES ('w', 'https://h.test/', 'v1.a.b.c', 'zone.created'); UPDATE webhooks SET secret = 'v1.d.e.f'" && pass "a webhook is made and changed" || fail "a webhook row"
+    [ "$(sqlite3 "$AUTHDB" "SELECT group_concat(op || ':' || coalesce(json_extract(before, '\$.secret'), '-') || '>' || json_extract(after, '\$.secret'), ',') FROM (SELECT * FROM karidns_auth_audit WHERE table_name = 'webhooks' ORDER BY id)")" = "I:-><redacted>,U:<redacted>><redacted>" ] &&
+        pass "...the audit has both with the secret as <redacted>" || fail "the audit of webhooks"
+    [ "$(sqlite3 "$AUTHDB" "SELECT name || ' ' || max_attempts || ' ' || retry_seconds || ' ' || retention_days || ' ' || enabled || ' ' || include_signer FROM webhooks")" = "w 8 30 7 1 0" ] && pass "...the defaults: 8 attempts, 30 s, 7 days, enabled, no signer" || fail "the defaults of webhooks"
+    for c in "url = 'ftp://x/'" "events = ''" "max_attempts = 21" "retry_seconds = 0" "retention_days = 91" "enabled = 2" "name = ''"; do X_ERR "...the table refuses $c" "CHECK" "UPDATE webhooks SET $c"; done
+    X_OK "INSERT INTO webhook_deliveries (webhook_id, event_id, type, body, next_at, created_at) SELECT id, 'e1', 'zone.created', '{}', 'x', 'x' FROM webhooks" && pass "a delivery is queued" || fail "a delivery"
+    X_ERR "...once per event and destination" "UNIQUE" "INSERT INTO webhook_deliveries (webhook_id, event_id, type, body, next_at, created_at) SELECT id, 'e1', 'zone.created', '{}', 'x', 'x' FROM webhooks"
+    X_ERR "...one that waits has no end" "CHECK" "UPDATE webhook_deliveries SET finished_at = 'x'"
+    X_OK "DELETE FROM webhooks" && [ "$(sqlite3 "$AUTHDB" "SELECT count(*) FROM webhook_deliveries")" = "0" ] && pass "...it goes with its destination" || fail "deliveries of a deleted webhook"
+    sqlite3 "$AUTHDB" "DROP TABLE webhook_cursor; DROP TABLE webhook_deliveries; DROP TABLE webhooks"
+    sqlite3 "$AUTHDB" < db/karidns_auth.sqlite3.sql && [ "$(sqlite3 "$AUTHDB" "SELECT count(*) FROM sqlite_master WHERE name IN ('webhooks', 'webhook_deliveries', 'webhook_cursor', 'webhook_deliveries_pending_idx', 'karidns_audit_webhooks_ins', 'karidns_audit_webhooks_upd', 'karidns_audit_webhooks_del')")|$(sqlite3 "$AUTHDB" "SELECT max(version) FROM schema_version")" = "7|3" ] &&
+        pass "a version 3 file made before 0.8 (no webhooks) gets the tables and the triggers when the file is applied again; the version stays 3" || fail "the auth file applied again to a file without webhooks"
     sqlite3 "$AUTHDB" "DELETE FROM karidns_auth_audit"
 
     # ---- the zone file: audit tables, audit triggers, the actor

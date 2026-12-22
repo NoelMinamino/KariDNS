@@ -225,6 +225,30 @@ webadmin/test/it.mjs
 webadmin/test/e2e/gui.mjs
 tests/run_webadmin_gui_test.sh
 
+[webadmin-wrapped-secrets]
+note: a secret stored encrypted with totp-key-file (credentials.totp_secret, webhooks.secret): wrapped with its own kind in the associated data (crypto.js), wrapped again by --rotate-totp-key and looked at before .old or .new is replaced (storedSecrets() in setup.js), and written as "<redacted>" by the audit of both databases.  A new kind of secret needs all of them.
+webadmin/lib/crypto.js
+webadmin/lib/setup.js
+webadmin/lib/store.js
+webadmin/lib/webhooks.js
+webadmin/lib/handlers/auth.js
+webadmin/lib/handlers/webhooks.js
+db/karidns_ext.pgsql.sql
+db/karidns_auth.sqlite3.sql
+webadmin/test/cli.test.js
+webadmin/test/webhooks.test.js
+
+[webadmin-webhook-events]
+note: what the audit log says is turned into webhook events twice: karidns_auth.webhook_poll() on PostgreSQL and webhookNews() / Groups (webadmin/lib/store.js) on SQLite3.  Which tables count, the bookkeeping columns of PowerDNS, the rename of a zone and what a re-sign of the signer is must agree; the cursor of PostgreSQL follows the rule of the signer's change log (signer/lib/db_pg.js: only transactions below the xmin of the snapshot).
+db/karidns_ext.pgsql.sql
+db/karidns_audit.sqlite3.sql
+webadmin/lib/store.js
+webadmin/lib/webhooks.js
+signer/lib/db_pg.js
+docs/karidns-api.md
+webadmin/test/webhooks.test.js
+webadmin/test/it_webhooks.mjs
+
 [signer-and-webadmin-db]
 note: the signer and the WebAdmin both read and write the karidns_* tables, through SQLite3 and PostgreSQL, and both call karidns-zone; a schema, query or locking change reaches both and both drivers.
 db/

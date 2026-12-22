@@ -165,22 +165,24 @@ export function totpVerify(secret, code, nowSec, { lastStep = -1, window = 1, di
 
 export const otpauthUri = (issuer, account, secretB32) => `otpauth://totp/${encodeURIComponent(issuer)}:${encodeURIComponent(account)}?secret=${secretB32}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
 
-// ---- the TOTP secret at rest: AES-256-GCM under the API's key; the principal id is the associated data, so a secret copied to another row does not open
-export function wrapSecret(key, principalId, plaintext) {
+// ---- a secret at rest: AES-256-GCM under the API's key (totp-key-file).  What it is and whose is the associated data (`totp:<principal id>`, the default; 0.8
+// `webhook:<webhook id>`), so a secret copied to another row, or to the other table, does not open.  A new kind of secret is also one more in setup.js storedSecrets
+// (--rotate-totp-key) and in the redaction of the audit triggers (db/): src/SIBLINGS [webadmin-wrapped-secrets].
+export function wrapSecret(key, id, plaintext, kind = 'totp') {
   const iv = crypto.randomBytes(12);
   const c = crypto.createCipheriv('aes-256-gcm', key, iv);
-  c.setAAD(Buffer.from(`totp:${principalId}`));
+  c.setAAD(Buffer.from(`${kind}:${id}`));
   const ct = Buffer.concat([c.update(plaintext, 'utf8'), c.final()]);
   return `v1.${iv.toString('base64url')}.${ct.toString('base64url')}.${c.getAuthTag().toString('base64url')}`;
 }
 
-// -> the plaintext, or null when the text is not ours, was changed or belongs to another principal
-export function unwrapSecret(key, principalId, text) {
+// -> the plaintext, or null when the text is not ours, was changed or belongs to another row
+export function unwrapSecret(key, id, text, kind = 'totp') {
   const f = String(text).split('.');
   if (f.length !== 4 || f[0] !== 'v1') return null;
   try {
     const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(f[1], 'base64url'));
-    d.setAAD(Buffer.from(`totp:${principalId}`));
+    d.setAAD(Buffer.from(`${kind}:${id}`));
     d.setAuthTag(Buffer.from(f[3], 'base64url'));
     return Buffer.concat([d.update(Buffer.from(f[2], 'base64url')), d.final()]).toString('utf8');
   } catch {

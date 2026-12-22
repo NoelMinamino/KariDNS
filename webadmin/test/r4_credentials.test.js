@@ -17,6 +17,8 @@ const ROOT_PW = 'correct horse battery';
 const SESSION_ONLY = new Set([
   'POST /auth/logout', 'POST /auth/totp', 'POST /auth/password', 'PUT /auth/idle-timeout', 'POST /tokens',
   'POST /principals', 'PUT /principals/:id/password', 'POST /principals/:id/credentials', 'PUT /principals/:id/oidc', 'DELETE /principals/:id/oidc',
+  // 0.8: a stolen token must not send the changes of the zones elsewhere, nor make the service connect anywhere
+  'GET /webhooks', 'POST /webhooks', 'GET /webhooks/:id', 'PATCH /webhooks/:id', 'DELETE /webhooks/:id', 'POST /webhooks/:id/secret', 'GET /webhooks/:id/deliveries', 'POST /webhooks/:id/test',
 ]);
 // a token is refused for some bodies only (in the handler): a grant of global_master, a member of a group that holds one, enabling again a principal that holds one
 const SESSION_ONLY_FOR = new Set(['POST /grants', 'POST /principals/:id/members', 'PATCH /principals/:id']);
@@ -51,7 +53,7 @@ test('R4-2: every route of the table is classified; a token gets 403 session-onl
       if (!SESSION_ONLY.has(key)) continue;
       assert.equal(r.sessionOnly, true, `${key} must be marked sessionOnly in routes.js`);
       const p = fill(r.path, { id: c.dom });
-      const byToken = await d.request(r.method, p, { token, body: {} });
+      const byToken = await d.request(r.method, p, { token, body: r.method === 'GET' ? undefined : {} });
       assert.deepEqual([byToken.status, type(byToken)], [403, 'session-only'], `${key} with a token`);
       assert.match(byToken.body.detail, /login session/);
     }
@@ -59,7 +61,7 @@ test('R4-2: every route of the table is classified; a token gets 403 session-onl
     for (const key of SESSION_ONLY) {
       if (key === 'POST /auth/logout') continue;
       const [m, path] = key.split(' ');
-      const r = await d.as(s)(m, fill(path, { id: c.dom }), { body: {} });
+      const r = await d.as(s)(m, fill(path, { id: c.dom }), { body: m === 'GET' ? undefined : {} });
       assert.notEqual(type(r), 'session-only', key);
     }
   } finally {

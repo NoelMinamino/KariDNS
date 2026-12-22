@@ -136,6 +136,18 @@ test('the TOTP secret at rest: AES-256-GCM, bound to the principal', () => {
   assert.equal(unwrapSecret(key, 7, flipped), null);
   for (const bad of ['', 'v2.a.b.c', 'v1.a.b', 'garbage', 'v1.!!.!!.!!']) assert.equal(unwrapSecret(key, 7, bad), null, bad);
   assert.notEqual(wrapSecret(key, 7, 'x'), wrapSecret(key, 7, 'x'));
+  // the kind is part of the associated data (0.8): the default is the TOTP secret of the releases before, and the secret of webhook 7 is not that of principal 7
+  assert.equal(unwrapSecret(key, 7, w, 'totp'), '{"s":"00ff","u":-1}');
+  assert.equal(unwrapSecret(key, 7, w, 'webhook'), null);
+  const h = wrapSecret(key, 7, 'whsec_x', 'webhook');
+  assert.equal(unwrapSecret(key, 7, h, 'webhook'), 'whsec_x');
+  assert.equal(unwrapSecret(key, 7, h), null);
+  // a secret stored by 0.7 (AES-256-GCM, associated data totp:7) still opens
+  const iv = Buffer.alloc(12, 1);
+  const c = crypto.createCipheriv('aes-256-gcm', key, iv);
+  c.setAAD(Buffer.from('totp:7'));
+  const ct = Buffer.concat([c.update('old', 'utf8'), c.final()]);
+  assert.equal(unwrapSecret(key, 7, ['v1', ...[iv, ct, c.getAuthTag()].map((b) => b.toString('base64url'))].join('.')), 'old');
 });
 
 // (the key file is opened once and looked at through the descriptor: openSync, fstatSync, readFileSync(fd), closeSync)

@@ -950,6 +950,54 @@ CREATE TABLE IF NOT EXISTS karidns_auth.template_records (
   PRIMARY KEY (template_id, ordinal)
 );
 
+-- webhooks, webhook_deliveries, webhook_cursor (0.8): the webhooks of the WebAdmin (docs/karidns-api.md, "WEBHOOKS").  A version 3 database made before 0.8 gets the
+-- tables when this file is applied again (then run db/karidns_api_role.pgsql.sql again).
+--   webhooks            the destinations.  secret: the HMAC secret, encrypted by the API with its key file (as credentials.totp_secret is); the audit writes "<redacted>".
+--                       events: the event types it gets, separated by commas.  Read and written by global masters only (the policies).
+--   webhook_deliveries  the queue and the history: one row per event and destination.  state pending: to be sent at next_at; lease_until: an attempt is running (or the
+--                       process died in it: it is sent again after that time).  Not audited.  Read by global masters; written by the functions webhook_* below only.
+--   webhook_cursor      one row: every transaction below xid has been read from the audit log; rows with an id up to floor_id are not looked at (the log as it was when the
+--                       cursor was made, or made again after the database was restored into another cluster, whose transaction numbers start over).
+CREATE TABLE IF NOT EXISTS karidns_auth.webhooks (
+  id             BIGSERIAL PRIMARY KEY,
+  name           VARCHAR(255) NOT NULL UNIQUE CHECK (name <> ''),
+  url            TEXT NOT NULL CHECK (length(url) <= 2048 AND url ~ '^https?://'),
+  secret         TEXT NOT NULL,
+  enabled        BOOLEAN NOT NULL DEFAULT true,
+  events         TEXT NOT NULL CHECK (events ~ '^zone[.][a-z_]+(,zone[.][a-z_]+)*$'),
+  include_signer BOOLEAN NOT NULL DEFAULT false,
+  max_attempts   INTEGER NOT NULL DEFAULT 8 CHECK (max_attempts BETWEEN 1 AND 20),
+  retry_seconds  INTEGER NOT NULL DEFAULT 30 CHECK (retry_seconds BETWEEN 1 AND 3600),
+  retention_days INTEGER NOT NULL DEFAULT 7 CHECK (retention_days BETWEEN 1 AND 90),
+  created_by     BIGINT NULL,                   -- a principal id; NULL = a database role
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS karidns_auth.webhook_deliveries (
+  id          BIGSERIAL PRIMARY KEY,
+  webhook_id  BIGINT NOT NULL REFERENCES karidns_auth.webhooks (id) ON DELETE CASCADE,
+  event_id    VARCHAR(64) NOT NULL,
+  type        VARCHAR(32) NOT NULL,
+  zone        TEXT NULL,
+  body        TEXT NOT NULL,
+  state       VARCHAR(9) NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'delivered', 'failed')),
+  attempts    INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  next_at     TIMESTAMPTZ NOT NULL,
+  lease_until TIMESTAMPTZ NULL,
+  status      INTEGER NULL,                     -- the HTTP status of the last attempt; NULL = there was no answer
+  error       VARCHAR(500) NULL,
+  created_at  TIMESTAMPTZ NOT NULL,
+  finished_at TIMESTAMPTZ NULL,
+  UNIQUE (webhook_id, event_id),
+  CONSTRAINT webhook_deliveries_done_chk CHECK ((state = 'pending') = (finished_at IS NULL))
+);
+CREATE INDEX IF NOT EXISTS webhook_deliveries_pending_idx ON karidns_auth.webhook_deliveries (webhook_id, next_at) WHERE state = 'pending';
+CREATE TABLE IF NOT EXISTS karidns_auth.webhook_cursor (
+  id       INTEGER PRIMARY KEY CHECK (id = 1),
+  xid      xid8 NOT NULL,
+  floor_id BIGINT NOT NULL
+);
+
 -- revision: grows by one with every change of a template and of its records.  A statement that sets revision itself (the records trigger below) is
 -- not counted twice.
 CREATE OR REPLACE FUNCTION karidns_auth.templates_revision_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, karidns_auth, pg_temp AS $$
@@ -1078,6 +1126,7 @@ CREATE TABLE IF NOT EXISTS karidns_auth.audit_log (
 CREATE INDEX IF NOT EXISTS audit_log_zone_idx ON karidns_auth.audit_log (zone_name, at);
 CREATE INDEX IF NOT EXISTS audit_log_principal_idx ON karidns_auth.audit_log (principal_id, at);
 CREATE INDEX IF NOT EXISTS audit_log_change_set_idx ON karidns_auth.audit_log (change_set);
+CREATE INDEX IF NOT EXISTS audit_log_xid_idx ON karidns_auth.audit_log (xid);                     -- (0.8) webhook_poll() reads the log by transaction
 REVOKE ALL ON karidns_auth.audit_log FROM PUBLIC;
 REVOKE ALL ON SEQUENCE karidns_auth.audit_log_id_seq FROM PUBLIC;
 
@@ -1172,6 +1221,10 @@ BEGIN
     IF tbl = 'api_tokens' THEN
       jo := karidns_auth.audit_redact(jo, ARRAY['secret_hash']);
       jn := karidns_auth.audit_redact(jn, ARRAY['secret_hash']);
+    END IF;
+    IF tbl = 'webhooks' THEN
+      jo := karidns_auth.audit_redact(jo, ARRAY['secret']);
+      jn := karidns_auth.audit_redact(jn, ARRAY['secret']);
     END IF;
   ELSE
     IF tbl = 'cryptokeys' THEN
@@ -1321,7 +1374,7 @@ DECLARE
   t   text;
   cnt integer := 0;
 BEGIN
-  FOREACH t IN ARRAY (CASE WHEN sch = 'karidns_auth' THEN ARRAY['principals', 'credentials', 'memberships', 'rr_policies', 'grants', 'sessions', 'api_tokens', 'preferences', 'templates', 'template_records']
+  FOREACH t IN ARRAY (CASE WHEN sch = 'karidns_auth' THEN ARRAY['principals', 'credentials', 'memberships', 'rr_policies', 'grants', 'sessions', 'api_tokens', 'preferences', 'templates', 'template_records', 'webhooks']
                            ELSE ARRAY['domains', 'records', 'domainmetadata', 'cryptokeys', 'karidns_record_tags', 'karidns_record_tinydns',
                                       'karidns_zone_tagdefs', 'karidns_domain_views', 'karidns_key_requests', 'karidns_signer_state'] END) LOOP
     IF to_regclass(format('%I.%I', sch, t)) IS NULL THEN CONTINUE; END IF;
@@ -1350,7 +1403,7 @@ DECLARE
   tg  text;
   cnt integer := 0;
 BEGIN
-  FOREACH t IN ARRAY (CASE WHEN sch = 'karidns_auth' THEN ARRAY['principals', 'credentials', 'memberships', 'rr_policies', 'grants', 'sessions', 'api_tokens', 'preferences', 'templates', 'template_records']
+  FOREACH t IN ARRAY (CASE WHEN sch = 'karidns_auth' THEN ARRAY['principals', 'credentials', 'memberships', 'rr_policies', 'grants', 'sessions', 'api_tokens', 'preferences', 'templates', 'template_records', 'webhooks']
                            ELSE ARRAY['domains', 'records', 'domainmetadata', 'cryptokeys', 'karidns_record_tags', 'karidns_record_tinydns',
                                       'karidns_zone_tagdefs', 'karidns_domain_views', 'karidns_key_requests', 'karidns_signer_state'] END) LOOP
     IF to_regclass(format('%I.%I', sch, t)) IS NULL THEN CONTINUE; END IF;
@@ -1360,6 +1413,173 @@ BEGIN
     cnt := cnt + 1;
   END LOOP;
   RETURN cnt;
+END $$;
+
+-- ---------------------------------------------------------------------------------------------------------------------------------
+-- The webhooks of the WebAdmin (0.8): what its delivery worker does.  The worker acts for no principal, so no policy could show it a row: these SECURITY DEFINER functions
+-- (EXECUTE for the API role, by its script) are all it can do with the audit log, the queue and the cursor.  The API role has no other write right on the last two.
+--
+-- webhook_poll(max_tx): what the audit log says happened to the zones since the last call, and the cursor moved past it, in the caller's transaction (which writes the
+-- deliveries too: both or neither).  One row {zone, data_schema, at, db_role, principal_id, principal_name, change_set, first, last, signer, version} per transaction and
+-- zone, oldest first; {"more": true} as the last row when more than max_tx transactions were waiting.
+--   * Only transactions below the xmin of the snapshot are read: all of them have ended and are visible, so no row can appear behind the cursor (the rule of
+--     signer/lib/db_pg.js for the change log).  A transaction that stays open holds the events of the later ones back until it ends.
+--   * first / last: the first and the last thing that happened to the row of the zone in domains, I or D (a rename is a D of the old name and an I of the new one); both
+--     NULL: only its data changed.  An update of last_check / notified_serial alone (PowerDNS writes them) is no change; karidns_key_requests and karidns_signer_state are
+--     not zone data; a row that names no zone (a statement over several zones in summary mode, the tags of a record that is gone) belongs to no event.
+--   * signer: the database role is a signer role or a member of one.  version: the row of karidns_zone_versions of this change, when it has one that is still there.
+--   * No cursor yet (the first call), or one ahead of the cluster (the database was restored into another one): it is set to now, nothing is returned.  While no
+--     destination is enabled the cursor moves on and nothing is returned.
+CREATE OR REPLACE FUNCTION karidns_auth.webhook_poll(max_tx integer) RETURNS SETOF jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, karidns_auth, pg_temp AS $$
+DECLARE
+  cur   xid8;
+  flo   bigint;
+  xm    xid8;
+  upto  xid8;
+  nxt   xid8;
+  g     record;
+  ver   jsonb;
+  good  text[] := '{}';
+  poor  text[] := '{}';
+  v16   constant boolean := current_setting('server_version_num')::integer >= 160000;
+BEGIN
+  xm := pg_snapshot_xmin(pg_current_snapshot());
+  SELECT c.xid, c.floor_id INTO cur, flo FROM karidns_auth.webhook_cursor c WHERE c.id = 1;
+  IF cur IS NULL THEN
+    INSERT INTO karidns_auth.webhook_cursor (id, xid, floor_id) SELECT 1, xm, coalesce(max(a.id), 0) FROM karidns_auth.audit_log a ON CONFLICT (id) DO NOTHING;
+    RETURN;
+  END IF;
+  -- nothing new: nothing is locked or written (this runs every two seconds)
+  IF cur <= xm AND NOT EXISTS (SELECT 1 FROM karidns_auth.audit_log a WHERE a.xid >= cur AND a.xid < xm) THEN RETURN; END IF;
+  SELECT c.xid, c.floor_id INTO cur, flo FROM karidns_auth.webhook_cursor c WHERE c.id = 1 FOR UPDATE;      -- (another process of the service may have moved it)
+  xm := pg_snapshot_xmin(pg_current_snapshot());
+  IF cur > xm THEN
+    UPDATE karidns_auth.webhook_cursor c SET xid = xm, floor_id = (SELECT coalesce(max(a.id), 0) FROM karidns_auth.audit_log a) WHERE c.id = 1;
+    RETURN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM karidns_auth.webhooks w WHERE w.enabled) THEN
+    UPDATE karidns_auth.webhook_cursor c SET xid = xm WHERE c.id = 1;
+    RETURN;
+  END IF;
+  SELECT t.xid INTO upto FROM (SELECT DISTINCT a.xid FROM karidns_auth.audit_log a WHERE a.xid >= cur AND a.xid < xm ORDER BY a.xid LIMIT max_tx) t ORDER BY t.xid DESC LIMIT 1;
+  IF upto IS NULL THEN RETURN; END IF;
+  SELECT a.xid INTO nxt FROM karidns_auth.audit_log a WHERE a.xid > upto AND a.xid < xm ORDER BY a.xid LIMIT 1;
+  FOR g IN
+    WITH r AS (
+      SELECT a.id, a.xid, a.at, a.db_role, a.principal_id, a.principal_name, a.change_set, a.data_schema, a.table_name, a.op, lower(rtrim(a.zone_name, '.')) AS zone,
+             CASE WHEN a.table_name = 'domains' AND a.op = 'U' THEN lower(rtrim(a.before ->> 'name', '.')) END AS old_name
+        FROM karidns_auth.audit_log a
+       WHERE a.xid >= cur AND a.xid <= upto AND a.id > flo AND a.zone_name IS NOT NULL AND a.data_schema <> 'karidns_auth'
+         AND a.table_name IN ('domains', 'records', 'domainmetadata', 'cryptokeys', 'karidns_record_tags', 'karidns_record_tinydns', 'karidns_zone_tagdefs', 'karidns_domain_views')
+         AND CASE WHEN a.table_name = 'domains' AND a.op = 'U'
+                  THEN coalesce(a.before ->> 'summary', '') = 'true' OR (a.before - 'last_check' - 'notified_serial') IS DISTINCT FROM (a.after - 'last_check' - 'notified_serial')
+                  ELSE true END),
+    z AS (
+      SELECT r.*, CASE WHEN r.table_name = 'domains' AND (r.op <> 'U' OR r.old_name <> r.zone) THEN CASE WHEN r.op = 'U' THEN 'I' ELSE r.op::text END END AS life FROM r
+      UNION ALL
+      SELECT r.id, r.xid, r.at, r.db_role, r.principal_id, r.principal_name, r.change_set, r.data_schema, r.table_name, r.op, r.old_name, r.old_name, 'D' FROM r WHERE r.old_name <> r.zone)
+    SELECT z.data_schema, z.zone, min(z.id) AS id, max(z.at) AS at, max(z.db_role) AS db_role, max(z.principal_id) AS principal_id, max(z.principal_name) AS principal_name,
+           max(z.change_set) AS change_set, (array_agg(z.life ORDER BY z.id) FILTER (WHERE z.life IS NOT NULL))[1] AS first,
+           (array_agg(z.life ORDER BY z.id DESC) FILTER (WHERE z.life IS NOT NULL))[1] AS last
+      FROM z GROUP BY z.xid, z.data_schema, z.zone ORDER BY min(z.id), first NULLS LAST
+  LOOP
+    ver := NULL;
+    IF g.last IS DISTINCT FROM 'D' THEN
+      -- (the name of the schema comes from the log: only a schema bump_serial() would accept is named in a statement)
+      IF NOT g.data_schema = ANY (good || poor) THEN
+        BEGIN
+          PERFORM karidns_auth.check_data_schema(g.data_schema);
+          good := good || g.data_schema;
+        EXCEPTION WHEN OTHERS THEN
+          poor := poor || g.data_schema;
+        END;
+      END IF;
+      IF g.data_schema = ANY (good) THEN
+        -- a version without a change set (karidns-zone run by an operator) has the time of its transaction, as the rows of the log have
+        EXECUTE format('SELECT jsonb_build_object(''version'', v.version, ''kind'', v.kind, ''comment'', v.comment, ''serial_before'', v.serial_before, ''serial_after'', v.serial_after,
+                          ''generation_before'', v.generation_before, ''generation_after'', v.generation_after)
+                          FROM %1$I.karidns_zone_versions v JOIN %1$I.domains d ON d.id = v.domain_id
+                         WHERE d.name IN ($1, $1 || ''.'') AND CASE WHEN $2 IS NULL THEN v.change_set IS NULL AND v.at = $3 ELSE v.change_set = $2 END
+                         ORDER BY v.id DESC LIMIT 1', g.data_schema) INTO ver USING g.zone, g.change_set, g.at;
+      END IF;
+    END IF;
+    RETURN NEXT jsonb_build_object('data_schema', g.data_schema, 'zone', g.zone, 'at', g.at, 'db_role', g.db_role, 'principal_id', g.principal_id, 'principal_name', g.principal_name,
+      'change_set', g.change_set, 'first', g.first, 'last', g.last, 'version', ver,
+      'signer', EXISTS (SELECT 1 FROM karidns_auth.signer_roles s JOIN pg_roles o ON o.rolname = s.role_name JOIN pg_roles m ON m.rolname = g.db_role AND NOT m.rolsuper
+                         WHERE CASE WHEN v16 THEN pg_has_role(m.oid, o.oid, 'USAGE') OR pg_has_role(m.oid, o.oid, 'SET') ELSE pg_has_role(m.oid, o.oid, 'MEMBER') END));
+  END LOOP;
+  UPDATE karidns_auth.webhook_cursor c SET xid = coalesce(nxt, xm) WHERE c.id = 1;
+  IF nxt IS NOT NULL THEN RETURN NEXT jsonb_build_object('more', true); END IF;
+END $$;
+
+-- the enabled destinations as the worker needs them to queue an event (no URL, no secret), with the number of deliveries that wait
+CREATE OR REPLACE FUNCTION karidns_auth.webhook_targets() RETURNS TABLE (id bigint, events text, include_signer boolean, pending bigint)
+  LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, karidns_auth, pg_temp AS $$
+BEGIN
+  RETURN QUERY SELECT w.id, w.events, w.include_signer, (SELECT count(*) FROM karidns_auth.webhook_deliveries d WHERE d.webhook_id = w.id AND d.state = 'pending')
+                 FROM karidns_auth.webhooks w WHERE w.enabled ORDER BY w.id;
+END $$;
+
+-- items: [{webhook_id, event_id, type, zone, body, state, error, at}], state pending or failed (the queue of the destination was full).  A destination that was deleted
+-- meanwhile is skipped.  Returns the number of rows written.
+CREATE OR REPLACE FUNCTION karidns_auth.webhook_enqueue(items jsonb) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, karidns_auth, pg_temp AS $$
+DECLARE n bigint;
+BEGIN
+  INSERT INTO karidns_auth.webhook_deliveries (webhook_id, event_id, type, zone, body, state, error, next_at, created_at, finished_at)
+    SELECT w.id, x.event_id, x.type, x.zone, x.body, x.state, x.error, x.at, x.at, CASE WHEN x.state <> 'pending' THEN x.at END
+      FROM ROWS FROM (jsonb_to_recordset(items) AS (webhook_id bigint, event_id text, type text, zone text, body text, state text, error text, at timestamptz))
+             WITH ORDINALITY AS x (webhook_id, event_id, type, zone, body, state, error, at, ord)
+      JOIN karidns_auth.webhooks w ON w.id = x.webhook_id
+     ORDER BY x.ord
+    ON CONFLICT (webhook_id, event_id) DO NOTHING;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RETURN n;
+END $$;
+
+-- Takes up to max_n deliveries that are due, at most one per destination and none of a destination that has one running, and counts the attempt.  The time is the caller's
+-- (as everywhere in the queue).  Two processes of the service take turns (the lock of the cursor row), so a delivery is taken by one of them.
+CREATE OR REPLACE FUNCTION karidns_auth.webhook_claim(ts timestamptz, lease timestamptz, max_n integer)
+  RETURNS TABLE (id bigint, webhook_id bigint, event_id text, type text, body text, attempts integer, url text, secret text, max_attempts integer, retry_seconds integer)
+  LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, karidns_auth, pg_temp AS $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM karidns_auth.webhook_deliveries d WHERE d.state = 'pending' AND d.next_at <= ts) THEN RETURN; END IF;
+  PERFORM 1 FROM karidns_auth.webhook_cursor c WHERE c.id = 1 FOR UPDATE;
+  RETURN QUERY
+    WITH due AS (
+      SELECT n.id FROM karidns_auth.webhooks w
+        CROSS JOIN LATERAL (SELECT d.id, d.next_at FROM karidns_auth.webhook_deliveries d WHERE d.webhook_id = w.id AND d.state = 'pending' AND d.next_at <= ts
+                             ORDER BY d.next_at, d.id LIMIT 1) n
+       WHERE w.enabled AND NOT EXISTS (SELECT 1 FROM karidns_auth.webhook_deliveries b WHERE b.webhook_id = w.id AND b.state = 'pending' AND b.lease_until > ts)
+       ORDER BY n.next_at, n.id LIMIT max_n),
+    u AS (UPDATE karidns_auth.webhook_deliveries d SET lease_until = lease, attempts = d.attempts + 1 FROM due WHERE d.id = due.id RETURNING d.*)
+    SELECT u.id, u.webhook_id, u.event_id::text, u.type::text, u.body, u.attempts, w.url, w.secret, w.max_attempts, w.retry_seconds
+      FROM u JOIN karidns_auth.webhooks w ON w.id = u.webhook_id ORDER BY u.id;
+END $$;
+
+-- the end of attempt `att` of a delivery: st pending (again at nxt), delivered or failed (nothing when another attempt has started since)
+CREATE OR REPLACE FUNCTION karidns_auth.webhook_result(did bigint, att integer, st text, code integer, err text, nxt timestamptz, ts timestamptz) RETURNS bigint
+  LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, karidns_auth, pg_temp AS $$
+DECLARE n bigint;
+BEGIN
+  UPDATE karidns_auth.webhook_deliveries d
+     SET state = st, status = code, error = left(err, 500), lease_until = NULL, next_at = nxt, finished_at = CASE WHEN st <> 'pending' THEN ts END
+   WHERE d.id = did AND d.attempts = att AND d.state = 'pending';
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RETURN n;
+END $$;
+
+-- the history: deletes the deliveries older than the retention_days of their destination, and of the finished ones all but the newest `keep` of each destination
+CREATE OR REPLACE FUNCTION karidns_auth.webhook_prune(ts timestamptz, keep integer) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, karidns_auth, pg_temp AS $$
+DECLARE
+  n bigint;
+  m bigint;
+BEGIN
+  DELETE FROM karidns_auth.webhook_deliveries d USING karidns_auth.webhooks w WHERE w.id = d.webhook_id AND d.created_at < ts - make_interval(days => w.retention_days);
+  GET DIAGNOSTICS n = ROW_COUNT;
+  DELETE FROM karidns_auth.webhook_deliveries d USING (SELECT x.id, row_number() OVER (PARTITION BY x.webhook_id ORDER BY x.id DESC) AS rn
+                                                         FROM karidns_auth.webhook_deliveries x WHERE x.state <> 'pending') o WHERE d.id = o.id AND o.rn > keep;
+  GET DIAGNOSTICS m = ROW_COUNT;
+  RETURN n + m;
 END $$;
 
 -- the tables of karidns_auth are audited from the start (they only change when the WebAdmin is in use)
@@ -2035,7 +2255,13 @@ BEGIN
       PERFORM karidns_auth.set_policy(rel, 'karidns_rls_update', 'UPDATE', 'karidns_auth.is_global()', 'karidns_auth.is_global()');
       PERFORM karidns_auth.set_policy(rel, 'karidns_rls_delete', 'DELETE', 'karidns_auth.is_global()', NULL);
     END LOOP;
-    RETURN 12;
+    -- webhooks and their deliveries: a global master's; the deliveries are read only (the functions webhook_* write them), webhook_cursor has no policy
+    PERFORM karidns_auth.set_policy('karidns_auth.webhooks', 'karidns_rls_select', 'SELECT', 'karidns_auth.is_global()', NULL);
+    PERFORM karidns_auth.set_policy('karidns_auth.webhooks', 'karidns_rls_insert', 'INSERT', NULL, 'karidns_auth.is_global()');
+    PERFORM karidns_auth.set_policy('karidns_auth.webhooks', 'karidns_rls_update', 'UPDATE', 'karidns_auth.is_global()', 'karidns_auth.is_global()');
+    PERFORM karidns_auth.set_policy('karidns_auth.webhooks', 'karidns_rls_delete', 'DELETE', 'karidns_auth.is_global()', NULL);
+    PERFORM karidns_auth.set_policy('karidns_auth.webhook_deliveries', 'karidns_rls_select', 'SELECT', 'karidns_auth.is_global()', NULL);
+    RETURN 14;
   END IF;
 
   -- ---- a data schema
@@ -2274,7 +2500,7 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'karidns_rls_trusted') THEN
     RAISE EXCEPTION 'karidns_auth.enable_rls: the role karidns_rls_trusted does not exist (the role scripts create it)';
   END IF;
-  FOREACH t IN ARRAY (CASE WHEN sch = 'karidns_auth' THEN ARRAY['principals', 'credentials', 'memberships', 'rr_policies', 'grants', 'audit_log', 'sessions', 'api_tokens', 'preferences', 'oidc_states', 'templates', 'template_records']
+  FOREACH t IN ARRAY (CASE WHEN sch = 'karidns_auth' THEN ARRAY['principals', 'credentials', 'memberships', 'rr_policies', 'grants', 'audit_log', 'sessions', 'api_tokens', 'preferences', 'oidc_states', 'templates', 'template_records', 'webhooks', 'webhook_deliveries', 'webhook_cursor']
                            ELSE ARRAY['domains', 'records', 'domainmetadata', 'cryptokeys', 'karidns_record_tags', 'karidns_record_tinydns',
                                       'karidns_zone_tagdefs', 'karidns_domain_views', 'karidns_reload_requests', 'karidns_key_requests', 'karidns_signer_state', 'karidns_zone_state', 'karidns_zone_versions', 'karidns_zone_version_rrsets'] END) LOOP
     IF to_regclass(format('%I.%I', sch, t)) IS NULL THEN CONTINUE; END IF;
@@ -2291,7 +2517,7 @@ DECLARE
   t   text;
   cnt integer := 0;
 BEGIN
-  FOREACH t IN ARRAY (CASE WHEN sch = 'karidns_auth' THEN ARRAY['principals', 'credentials', 'memberships', 'rr_policies', 'grants', 'audit_log', 'sessions', 'api_tokens', 'preferences', 'oidc_states', 'templates', 'template_records']
+  FOREACH t IN ARRAY (CASE WHEN sch = 'karidns_auth' THEN ARRAY['principals', 'credentials', 'memberships', 'rr_policies', 'grants', 'audit_log', 'sessions', 'api_tokens', 'preferences', 'oidc_states', 'templates', 'template_records', 'webhooks', 'webhook_deliveries', 'webhook_cursor']
                            ELSE ARRAY['domains', 'records', 'domainmetadata', 'cryptokeys', 'karidns_record_tags', 'karidns_record_tinydns',
                                       'karidns_zone_tagdefs', 'karidns_domain_views', 'karidns_reload_requests', 'karidns_key_requests', 'karidns_signer_state', 'karidns_zone_state', 'karidns_zone_versions', 'karidns_zone_version_rrsets'] END) LOOP
     IF to_regclass(format('%I.%I', sch, t)) IS NULL THEN CONTINUE; END IF;
@@ -2482,7 +2708,9 @@ REVOKE EXECUTE ON FUNCTION karidns_auth.current_principal(), karidns_auth.my_gro
   karidns_auth.may_grant(text, text, text, bigint), karidns_auth.grants_escalation_fn(), karidns_auth.signer_soa_fn(), karidns_auth.assert_service_role(text, text),
   karidns_auth.set_policy(regclass, text, text, text, text, text, boolean), karidns_auth.create_policies(text),
   karidns_auth.create_signer_policies(text, text), karidns_auth.enable_rls(text), karidns_auth.disable_rls(text), karidns_auth.session_lookup(bytea),
-  karidns_auth.api_token_lookup(bigint, bytea), karidns_auth.group_tokens(), karidns_auth.sweep_expired(), karidns_auth.prune_audit(integer), karidns_auth.oidc_state_put(bytea, bytea, text, text, text, text, integer),
+  karidns_auth.api_token_lookup(bigint, bytea), karidns_auth.group_tokens(), karidns_auth.sweep_expired(), karidns_auth.prune_audit(integer),
+  karidns_auth.webhook_poll(integer), karidns_auth.webhook_targets(), karidns_auth.webhook_enqueue(jsonb), karidns_auth.webhook_claim(timestamptz, timestamptz, integer),
+  karidns_auth.webhook_result(bigint, integer, text, integer, text, timestamptz, timestamptz), karidns_auth.webhook_prune(timestamptz, integer), karidns_auth.oidc_state_put(bytea, bytea, text, text, text, text, integer),
   karidns_auth.oidc_state_take(bytea), karidns_auth.oidc_lookup(text, text), karidns_auth.enable_never_commit(text), karidns_auth.disable_never_commit(text),
   karidns_auth.assert_check_role(text, text), karidns_auth.session_member_of(name[]), karidns_auth.drop_owner_membership(text) FROM PUBLIC;
 

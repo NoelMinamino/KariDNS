@@ -13,6 +13,7 @@ import * as zones from './handlers/zones.js';
 import * as write from './handlers/write.js';
 import * as versions from './handlers/versions.js';
 import * as templates from './handlers/templates.js';
+import * as webhooks from './handlers/webhooks.js';
 import { IMPORT_MS } from './http.js';
 import { dataset, zoneParam, zoneGrants, requireGlobal } from './handlers/common.js';
 import { ZONE_TEXT_LIMIT as ZIP } from './changes.js';           // a zone text travels in a JSON string: 16 MiB, received within 5 minutes
@@ -93,6 +94,16 @@ export const ROUTES = [
   { method: 'PATCH', path: '/templates/:id', idn: { body: ['records.*.owner'], warnings: true }, preIdn: requireGlobal, handler: templates.update },
   { method: 'DELETE', path: '/templates/:id', handler: templates.remove },
   { method: 'POST', path: '/templates/:id/validate', handler: templates.validate },
+
+  // 0.8: a session for all of them: a stolen token must not send the changes of the zones elsewhere, nor learn where they go
+  { method: 'GET', path: '/webhooks', sessionOnly: true, handler: webhooks.list },
+  { method: 'POST', path: '/webhooks', sessionOnly: true, handler: webhooks.create },
+  { method: 'GET', path: '/webhooks/:id', sessionOnly: true, handler: webhooks.get },
+  { method: 'PATCH', path: '/webhooks/:id', sessionOnly: true, handler: webhooks.update },
+  { method: 'DELETE', path: '/webhooks/:id', sessionOnly: true, handler: webhooks.remove },
+  { method: 'POST', path: '/webhooks/:id/secret', sessionOnly: true, handler: webhooks.rotateSecret },
+  { method: 'GET', path: '/webhooks/:id/deliveries', sessionOnly: true, handler: webhooks.deliveries },
+  { method: 'POST', path: '/webhooks/:id/test', sessionOnly: true, handler: webhooks.test },
 
   { method: 'GET', path: '/audit', idn: { query: ['zone'] }, handler: zones.auditList },
   { method: 'GET', path: '/servers', handler: zones.serversList },

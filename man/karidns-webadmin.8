@@ -1,4 +1,4 @@
-.TH KARIDNS\-WEBADMIN 8 "2026-12-21" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-WEBADMIN 8 "2026-12-22" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-webadmin.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-webadmin \- the service that gives people and programs an HTTP API for
@@ -127,14 +127,14 @@ start, served under \fB/\fR and \fB/ui/\fR
 \fB/var/db/karidns\-webadmin/totp.key\fR
 \fIOwner, mode:\fR karidns-webadmin, \fB0600\fR
 .br
-\fIHolds:\fR the AES-256 key that wraps the TOTP secrets in the database; made
-at the first start; the directory is made by the rc script at the start (0700)
-when it is missing and its parent exists; an existing directory is never
-changed, and a \fB.\fR or \fB..\fR component or a symbolic link in its path is
-refused; a missing one is made only when every directory above it belongs to
-root and is closed to others (\fBinstall \-d\fR follows a symbolic link and
-gives what it finds to the user; a sticky directory such as \fB/tmp\fR only with
-an entry of root below it)
+\fIHolds:\fR the AES-256 key that wraps the TOTP secrets and the webhook secrets
+in the database; made at the first start; the directory is made by the rc script
+at the start (0700) when it is missing and its parent exists; an existing
+directory is never changed, and a \fB.\fR or \fB..\fR component or a symbolic
+link in its path is refused; a missing one is made only when every directory
+above it belongs to root and is closed to others (\fBinstall \-d\fR follows a
+symbolic link and gives what it finds to the user; a sticky directory such as
+\fB/tmp\fR only with an entry of root below it)
 .TP 8
 the auth file, \fBauth.sqlite3\fR (SQLite3)
 \fIOwner, mode:\fR karidns-webadmin, \fB0600\fR
@@ -396,20 +396,20 @@ CSRF header, can be read-only, and expires (90 days by default, 365 at
 most). \fBWhat a token cannot do\fR: make tokens, change a password or TOTP,
 make users or groups, set a password, reset TOTP, unlock, link an identity, make
 a \fBglobal_master\fR grant, add a member to a group that holds one or enable
-again a disabled user or group that holds one: those need a login session of a
-global master (403 \fBsession\-only\fR), so a stolen token cannot make a login
-of its own or give global power. A token is revoked when its user changes the
-password (unless \fBtokens: false\fR is sent), when an administrator sets the
-password or disables the user, and when the user becomes a global master (a
-token made with less power does not get global power). On PostgreSQL such a
-promotion (a \fBglobal_master\fR grant to a group, a member added to a group
-that holds one, such a group enabled again) holds a transaction advisory lock
-for the group and for every member, directly or through groups, until it
-commits; each is an entry of the server's lock table, so for a group of very
-many members the server's \fBmax_locks_per_transaction\fR (times
-\fBmax_connections\fR) must leave room for them, else the change fails with "out
-of shared memory" and changes nothing (raise the setting, or grant to smaller
-groups).
+again a disabled user or group that holds one, or see or change the webhooks
+(0.8): those need a login session of a global master (403 \fBsession\-only\fR),
+so a stolen token cannot make a login of its own or give global power. A token
+is revoked when its user changes the password (unless \fBtokens: false\fR is
+sent), when an administrator sets the password or disables the user, and when
+the user becomes a global master (a token made with less power does not get
+global power). On PostgreSQL such a promotion (a \fBglobal_master\fR grant to a
+group, a member added to a group that holds one, such a group enabled again)
+holds a transaction advisory lock for the group and for every member, directly
+or through groups, until it commits; each is an entry of the server's lock
+table, so for a group of very many members the server's
+\fBmax_locks_per_transaction\fR (times \fBmax_connections\fR) must leave room
+for them, else the change fails with "out of shared memory" and changes nothing
+(raise the setting, or grant to smaller groups).
 .PP
 Then make the real users and grants (API reference, "Permissions"): groups for
 the tenants, users in them, record policies (\fBPOST /api/v1/rr\-policies\fR),
@@ -999,6 +999,42 @@ functions the role calls; \fBrun it again\fR (and
 \fBdb/karidns_api_role.pgsql.sql\fR, which grants \fBEXECUTE\fR) when you
 upgrade from a build made before the sign-in with a provider. On SQLite3 run
 \fBdb/karidns_auth.sqlite3.sql\fR again; \fB\-\-check\fR names a missing table.
+.SH WEBHOOKS
+The service can tell other programs that a zone was made, changed, deleted, or
+changed outside the API (0.8). The events, the body, the signature and the rules
+of delivery are in the API reference, "WEBHOOKS". There is no screen for it yet:
+a global master uses the API with a login session (the cookie in \fBjar\fR,
+\fB$O\fR and the CSRF token as in "TOTP: the first login" above), not a token.
+.PP
+.RS 2
+.nf
+curl \-s \-b jar \-H "X\-KariDNS\-CSRF: $CSRF" \-H "Origin: $O" \-H 'Content\-Type: application/json' \e
+     \-d '{"name":"ops","url":"https://hooks.example.test/karidns"}' $O/api/v1/webhooks
+#  \-> {"webhook":{"id":1,...},"secret":"whsec_..."}      the secret is shown once: give it to the receiver
+curl \-s \-b jar \-H "X\-KariDNS\-CSRF: $CSRF" \-H "Origin: $O" \-H 'Content\-Type: application/json' \-d '{}' $O/api/v1/webhooks/1/test
+curl \-s \-b jar "$O/api/v1/webhooks/1/deliveries?limit=5"
+.fi
+.RE
+.IP \(bu 2
+\fBThe firewall\fR: the service makes outbound HTTPS requests to the receivers
+and needs a resolver.
+.IP \(bu 2
+\fBA receiver of your own network\fR has a private address and is refused until
+the configuration file names it: \fBwebhook\-allow = hook.internal.example\fR
+(or an address, or a network), and \fBwebhook\-allow\-http = yes\fR when it has
+no TLS; then \fBservice karidns_webadmin reload\fR. The API cannot change
+this. Keep the list short: every global master can make the service connect to
+what is in it.
+.IP \(bu 2
+\fBA private CA\fR: set \fBNODE_EXTRA_CA_CERTS\fR to its certificate file in the
+environment of the service.
+.IP \(bu 2
+\fB\fBwebhook\-queue\fB\fR (default 1000) bounds what waits for one receiver
+that does not answer; what comes after that is recorded as \fBfailed\fR and not
+sent.
+.IP \(bu 2
+\fBSQLite3\fR needs the audit triggers (\fBdb/karidns_audit.sqlite3.sql\fR on
+the zone file).
 .SH RUNNING IT
 .RS 2
 .nf
@@ -1039,14 +1075,14 @@ start it first (add its service name to \fBREQUIRE\fR in the rc script or to the
 .PP
 SIGHUP changes the rate limits, the session times, \fBrequire\-totp\fR,
 \fBpublic\-origin\fR, \fBtrusted\-proxy\fR, \fBscrypt\-ln\fR,
-\fBaudit\-retention\fR and \fBmax\-input\-records\fR, and reads the TLS
-certificate and key again (the built-in TLS only); the database, the datasets,
-\fBworkers\fR, the paths of the tools and of the key file, the GUI files, the
-log, the listen address and switching TLS on or off need a restart. SIGHUP keeps
-those as they run (TLS on or off too) and warns (\fBthe configuration changes
-karidns\-zone, ...: that needs a restart, the running values stay until
-then\fR). A configuration with a mistake is refused and the old settings stay
-(the log says why).
+\fBaudit\-retention\fR, \fBmax\-input\-records\fR and the \fBwebhook\-*\fR keys,
+and reads the TLS certificate and key again (the built-in TLS only); the
+database, the datasets, \fBworkers\fR, the paths of the tools and of the key
+file, the GUI files, the log, the listen address and switching TLS on or off
+need a restart. SIGHUP keeps those as they run (TLS on or off too) and warns
+(\fBthe configuration changes karidns\-zone, ...: that needs a restart, the
+running values stay until then\fR). A configuration with a mistake is refused
+and the old settings stay (the log says why).
 .SS The log
 One line per request, to syslog (\fBlogger(1)\fR, tag \fBkaridns\-webadmin\fR,
 \fBnotice\fR): \fB<client address> <request id> <user or \-> <METHOD> <route
@@ -1080,6 +1116,13 @@ a tool broke or is not the version the service expects
 .TP 8
 \fB<id>: karictl reload <zone> failed: ...\fR
 SQLite3: the reload did not happen; the change is in the database
+.TP 8
+\fBwebhooks: <event> <id> was not delivered to destination N after M attempt(s): ...\fR
+the receiver did not answer with a 2xx status in time; the delivery is
+\fBfailed\fR
+.TP 8
+\fBwebhooks: N event(s) were not sent, the queue of their destination was full ...\fR
+a receiver has been away for long; \fBwebhook\-queue\fR
 .SS What to watch
 .IP \(bu 2
 \fBGET /api/v1/health\fR (no login): 200, or 503 when the database does not
@@ -1152,49 +1195,52 @@ service karidns_webadmin start
 .PP
 It reads the old key, writes a new one to \fBtotp.key.new\fR (mode 0600, made
 with \fBO_EXCL\fR: a file or link that is there already is never written
-through), wraps every stored TOTP secret again with the new key in one
-transaction, keeps the old key as \fBtotp.key.old\fR (mode 0600; an \fB.old\fR
-of an earlier rotation is replaced, a link or another kind of file there is
-refused before anything is written, and so is an \fB.old\fR that still opens a
-stored secret: \fBN stored TOTP secret(s) still need the old key in FILE.old (a
-database restored from a backup made before the last rotation?)\fR. Those
-secrets have no other key; move \fBtotp.key.old\fR aside only when you are sure
-they are not needed, and run again \[u2014] the same rule holds for a rerun that
-finishes an earlier one), and renames \fBtotp.key.new\fR over \fBtotp.key\fR,
-syncing the directory after each step where the system allows it; it prints how
-many secrets it wrapped (\fBthe TOTP key is new: N secret(s) wrapped again with
-it in FILE\fR) and where the old key is. \fBDelete \fBtotp.key.old\fB once the
-TOTP logins work\fR (and back up the new key): it opens the secrets of the
-backups made before the rotation, so it is as secret as the key itself. On
-PostgreSQL it needs the connection of the table owner, like
+through), wraps every stored TOTP secret and every webhook secret (0.8) again
+with the new key in one transaction, keeps the old key as \fBtotp.key.old\fR
+(mode 0600; an \fB.old\fR of an earlier rotation is replaced, a link or another
+kind of file there is refused before anything is written, and so is an
+\fB.old\fR that still opens a stored secret: \fBN stored secret(s) still need
+the old key in FILE.old (a database restored from a backup made before the last
+rotation?)\fR. Those secrets have no other key; move \fBtotp.key.old\fR aside
+only when you are sure they are not needed, and run again \[u2014] the same rule
+holds for a rerun that finishes an earlier one), and renames \fBtotp.key.new\fR
+over \fBtotp.key\fR, syncing the directory after each step where the system
+allows it; it prints how many secrets it wrapped (\fBthe TOTP key is new: N
+secret(s) wrapped again with it in FILE\fR) and where the old key is. \fBDelete
+\fBtotp.key.old\fB once the TOTP logins work\fR (and back up the new key): it
+opens the secrets of the backups made before the rotation, so it is as secret as
+the key itself. On PostgreSQL it needs the connection of the table owner, like
 \fB\-\-create\-admin\fR: row level security shows the API role the credentials
 of its own principal only. Before it writes anything it checks the connection: a
-role that row level security binds on \fBkaridns_auth.credentials\fR (the API
-role's connection given by mistake), a role that may not read and change that
-table, or a database without the auth tables is refused with a message naming
-the table owner's connection, and the key files stay as they were. The users
-keep their TOTP apps; nobody enrols again. A run that stopped half-way is
-repeated with the same command. Until it is finished \fBtotp.key.new\fR is
-there, and the service does not start (\fBcannot start: a TOTP key rotation is
-unfinished: run \-\-rotate\-totp\-key\fR; \fB\-\-check\fR reports the same
-problem): the secrets may open with that key only. When \fBtotp.key.new\fR is
-there and some secret opens with it (the transaction was committed, the rename
-was not done), the second run adopts it: the secrets that still open with the
-old key (written by a service that ran meanwhile) are wrapped again with it in
-one transaction, the old key is kept as \fB.old\fR, and \fB.new\fR is renamed
-(\fBthe TOTP key of an earlier run is now FILE: N secret(s) that still opened
-with the old key wrapped again with it\fR); when no secret opens with it (the
-run stopped before its commit), it throws \fBtotp.key.new\fR away and rotates
-again. A \fBtotp.key.new\fR that is not the service user's regular file of mode
-0600 is refused: look at it, remove it, and run again. A secret that opens with
-neither key (the key was lost before) is left as it is and counted; reset the
-TOTP of those users (\fBPOST /api/v1/principals/{id}/credentials
-{"action":"reset\-totp"}\fR). Back up the new key file with the database. If the
-key itself is lost, there is nothing to rotate: remove \fBtotp.key\fR (a new one
-is made at the next start) and switch TOTP off for every user as the database
-owner (\fBUPDATE karidns_auth.credentials SET totp_enabled = false, totp_secret
-= NULL;\fR, or the same on the \fBcredentials\fR table of the auth file); the
-users enrol again, a global master at its next login.
+role that row level security binds on \fBkaridns_auth.credentials\fR or
+\fBkaridns_auth.webhooks\fR (the API role's connection given by mistake), a role
+that may not read and change those tables, or a database without the auth tables
+is refused with a message naming the table owner's connection, and the key files
+stay as they were. The users keep their TOTP apps; nobody enrols again. A run
+that stopped half-way is repeated with the same command. Until it is finished
+\fBtotp.key.new\fR is there, and the service does not start (\fBcannot start: a
+TOTP key rotation is unfinished: run \-\-rotate\-totp\-key\fR; \fB\-\-check\fR
+reports the same problem): the secrets may open with that key only. When
+\fBtotp.key.new\fR is there and some secret opens with it (the transaction was
+committed, the rename was not done), the second run adopts it: the secrets that
+still open with the old key (written by a service that ran meanwhile) are
+wrapped again with it in one transaction, the old key is kept as \fB.old\fR, and
+\fB.new\fR is renamed (\fBthe TOTP key of an earlier run is now FILE: N
+secret(s) that still opened with the old key wrapped again with it\fR); when no
+secret opens with it (the run stopped before its commit), it throws
+\fBtotp.key.new\fR away and rotates again. A \fBtotp.key.new\fR that is not the
+service user's regular file of mode 0600 is refused: look at it, remove it, and
+run again. A secret that opens with neither key (the key was lost before) is
+left as it is and counted; reset the TOTP of those users (\fBPOST
+/api/v1/principals/{id}/credentials {"action":"reset\-totp"}\fR), and make a new
+secret for those webhooks (\fBPOST /api/v1/webhooks/{id}/secret\fR). Back up the
+new key file with the database. If the key itself is lost, there is nothing to
+rotate: remove \fBtotp.key\fR (a new one is made at the next start) and switch
+TOTP off for every user as the database owner (\fBUPDATE
+karidns_auth.credentials SET totp_enabled = false, totp_secret = NULL;\fR, or
+the same on the \fBcredentials\fR table of the auth file); the users enrol
+again, a global master at its next login; every webhook needs a new secret
+(\fBPOST /api/v1/webhooks/{id}/secret\fR).
 .SS When someone is locked out
 .TP 8
 a user forgot the password
@@ -1273,6 +1319,12 @@ use and tied to the browser that began it. The provider can sign in as the users
 linked to it and do nothing else; its documents are read with size and time
 limits, without redirects, and only from https names. The details are in the API
 reference, "OpenID Connect".
+.IP \(bu 2
+\fBWebhooks\fR: the service connects to URLs a global master typed. Only public
+addresses are allowed, checked on the address of the connection itself (a DNS
+answer that changes does not help), redirects are not followed, and exceptions
+are in the configuration file only; an API token cannot reach the routes. The
+API reference, "WEBHOOKS", has the rules.
 .IP \(bu 2
 \fBThe web interface\fR: its files are read once at the start and served from
 memory (no path to traverse, no directory to list, GET and HEAD only); the
@@ -1601,6 +1653,22 @@ process; a write that has its lock but waits at COMMIT for a reader of another
 process is held for at most the same 5 s)
 .br
 \fIDo:\fR retry; raise \fBworkers\fR
+.TP 8
+a webhook delivery: \fB... has the address ..., which is not a public one and not in webhook\-allow ...\fR
+\fIBecause:\fR the receiver is in a private network
+.br
+\fIDo:\fR name it in \fBwebhook\-allow\fR and reload (WEBHOOKS above)
+.TP 8
+a webhook delivery: \fBunable to verify the first certificate\fR, \fBself\-signed certificate\fR
+\fIBecause:\fR the receiver's certificate is not of a CA the service trusts, or
+its chain is not complete
+.br
+\fIDo:\fR complete the chain; a private CA: \fBNODE_EXTRA_CA_CERTS\fR
+.TP 8
+no webhook event at all on SQLite3; the log says \fBno audit triggers\fR
+\fIBecause:\fR the zone file has no audit log
+.br
+\fIDo:\fR apply \fBdb/karidns_audit.sqlite3.sql\fR
 .TP 8
 409 \fBchanged\fR
 \fIBecause:\fR the zone kept changing under the request (another writer, the

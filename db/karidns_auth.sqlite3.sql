@@ -14,8 +14,9 @@
 -- cannot follow the zone it names (the zones are in another file): the API removes the grants of a zone it deletes or renames.
 --
 --   principals, credentials, memberships, principal_closure, rr_policies, rr_policy_types, grants, sessions, api_tokens, preferences, templates, template_records, oidc_states,
+--   webhooks, webhook_deliveries, webhook_cursor (0.8),
 --   schema_version (3)
---   karidns_auth_audit   who changed what in this file, before / after as JSON; password_hash and totp_secret are written as "<redacted>"
+--   karidns_auth_audit   who changed what in this file, before / after as JSON; password_hash, totp_secret and the secret of a webhook are written as "<redacted>"
 --   karidns_auth_actor   at most one row (id 1): who is writing; the API writes it first in its transaction and deletes it last
 --
 -- Checks without the API: the CHECK constraints (kind, canonical zone and suffix names, the suffix under the zone, role and scope, no DNSSEC
@@ -200,6 +201,47 @@ CREATE TABLE IF NOT EXISTS oidc_states (
   CONSTRAINT oidc_states_life CHECK (expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ', created_at, '+1 hour'))
 );
 CREATE INDEX IF NOT EXISTS oidc_states_expires_idx ON oidc_states (expires_at);
+
+-- webhooks, webhook_deliveries, webhook_cursor (0.8; the same as in db/karidns_ext.pgsql.sql, where the columns are described; docs/karidns-api.md, "WEBHOOKS").  A version 3
+-- file made before 0.8 gets them when this file is applied again.  webhook_cursor: every row of karidns_audit_log of the zone file up to last_id has been read.
+CREATE TABLE IF NOT EXISTS webhooks (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  name           TEXT NOT NULL UNIQUE CHECK (length(name) BETWEEN 1 AND 255),
+  url            TEXT NOT NULL CHECK (length(url) <= 2048 AND (url GLOB 'https://*' OR url GLOB 'http://*')),
+  secret         TEXT NOT NULL,                  -- encrypted by the API with its key file, as credentials.totp_secret
+  enabled        INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  events         TEXT NOT NULL CHECK (events GLOB 'zone.*'),
+  include_signer INTEGER NOT NULL DEFAULT 0 CHECK (include_signer IN (0, 1)),
+  max_attempts   INTEGER NOT NULL DEFAULT 8 CHECK (max_attempts BETWEEN 1 AND 20),
+  retry_seconds  INTEGER NOT NULL DEFAULT 30 CHECK (retry_seconds BETWEEN 1 AND 3600),
+  retention_days INTEGER NOT NULL DEFAULT 7 CHECK (retention_days BETWEEN 1 AND 90),
+  created_by     INTEGER NULL,
+  created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+  updated_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  webhook_id  INTEGER NOT NULL REFERENCES webhooks (id) ON DELETE CASCADE,
+  event_id    TEXT NOT NULL,
+  type        TEXT NOT NULL,
+  zone        TEXT NULL,
+  body        TEXT NOT NULL,
+  state       TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'delivered', 'failed')),
+  attempts    INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  next_at     TEXT NOT NULL,
+  lease_until TEXT NULL,
+  status      INTEGER NULL,
+  error       TEXT NULL CHECK (error IS NULL OR length(error) <= 500),
+  created_at  TEXT NOT NULL,
+  finished_at TEXT NULL,
+  UNIQUE (webhook_id, event_id),
+  CHECK ((state = 'pending') = (finished_at IS NULL))
+);
+CREATE INDEX IF NOT EXISTS webhook_deliveries_pending_idx ON webhook_deliveries (webhook_id, next_at) WHERE state = 'pending';
+CREATE TABLE IF NOT EXISTS webhook_cursor (
+  id      INTEGER PRIMARY KEY CHECK (id = 1),
+  last_id INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS templates (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -721,6 +763,35 @@ BEGIN
   VALUES ((SELECT db_role FROM karidns_auth_actor), (SELECT principal_id FROM karidns_auth_actor), (SELECT principal_name FROM karidns_auth_actor),
           (SELECT change_set FROM karidns_auth_actor), 'template_records', 'D', NULL, OLD.template_id,
           json_object('template_id', OLD.template_id, 'ordinal', OLD.ordinal, 'owner', OLD.owner, 'type', OLD.type, 'ttl', OLD.ttl, 'content', OLD.content),
+          NULL);
+END;
+
+-- webhooks (0.8; the queue and the cursor are not audited)
+DROP TRIGGER IF EXISTS karidns_audit_webhooks_ins;
+CREATE TRIGGER karidns_audit_webhooks_ins AFTER INSERT ON webhooks
+BEGIN
+  INSERT INTO karidns_auth_audit (db_role, principal_id, principal_name, change_set, table_name, op, zone_name, row_id, before, after)
+  VALUES ((SELECT db_role FROM karidns_auth_actor), (SELECT principal_id FROM karidns_auth_actor), (SELECT principal_name FROM karidns_auth_actor),
+          (SELECT change_set FROM karidns_auth_actor), 'webhooks', 'I', NULL, NEW.id,
+          NULL,
+          json_object('id', NEW.id, 'name', NEW.name, 'url', NEW.url, 'secret', '<redacted>', 'enabled', NEW.enabled, 'events', NEW.events, 'include_signer', NEW.include_signer, 'max_attempts', NEW.max_attempts, 'retry_seconds', NEW.retry_seconds, 'retention_days', NEW.retention_days, 'created_by', NEW.created_by, 'created_at', NEW.created_at, 'updated_at', NEW.updated_at));
+END;
+DROP TRIGGER IF EXISTS karidns_audit_webhooks_upd;
+CREATE TRIGGER karidns_audit_webhooks_upd AFTER UPDATE ON webhooks
+BEGIN
+  INSERT INTO karidns_auth_audit (db_role, principal_id, principal_name, change_set, table_name, op, zone_name, row_id, before, after)
+  VALUES ((SELECT db_role FROM karidns_auth_actor), (SELECT principal_id FROM karidns_auth_actor), (SELECT principal_name FROM karidns_auth_actor),
+          (SELECT change_set FROM karidns_auth_actor), 'webhooks', 'U', NULL, NEW.id,
+          json_object('id', OLD.id, 'name', OLD.name, 'url', OLD.url, 'secret', '<redacted>', 'enabled', OLD.enabled, 'events', OLD.events, 'include_signer', OLD.include_signer, 'max_attempts', OLD.max_attempts, 'retry_seconds', OLD.retry_seconds, 'retention_days', OLD.retention_days, 'created_by', OLD.created_by, 'created_at', OLD.created_at, 'updated_at', OLD.updated_at),
+          json_object('id', NEW.id, 'name', NEW.name, 'url', NEW.url, 'secret', '<redacted>', 'enabled', NEW.enabled, 'events', NEW.events, 'include_signer', NEW.include_signer, 'max_attempts', NEW.max_attempts, 'retry_seconds', NEW.retry_seconds, 'retention_days', NEW.retention_days, 'created_by', NEW.created_by, 'created_at', NEW.created_at, 'updated_at', NEW.updated_at));
+END;
+DROP TRIGGER IF EXISTS karidns_audit_webhooks_del;
+CREATE TRIGGER karidns_audit_webhooks_del AFTER DELETE ON webhooks
+BEGIN
+  INSERT INTO karidns_auth_audit (db_role, principal_id, principal_name, change_set, table_name, op, zone_name, row_id, before, after)
+  VALUES ((SELECT db_role FROM karidns_auth_actor), (SELECT principal_id FROM karidns_auth_actor), (SELECT principal_name FROM karidns_auth_actor),
+          (SELECT change_set FROM karidns_auth_actor), 'webhooks', 'D', NULL, OLD.id,
+          json_object('id', OLD.id, 'name', OLD.name, 'url', OLD.url, 'secret', '<redacted>', 'enabled', OLD.enabled, 'events', OLD.events, 'include_signer', OLD.include_signer, 'max_attempts', OLD.max_attempts, 'retry_seconds', OLD.retry_seconds, 'retention_days', OLD.retention_days, 'created_by', OLD.created_by, 'created_at', OLD.created_at, 'updated_at', OLD.updated_at),
           NULL);
 END;
 

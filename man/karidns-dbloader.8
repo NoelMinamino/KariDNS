@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-21" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-22" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -2354,6 +2354,30 @@ deletes it) and \fBoidc_lookup(issuer, subject)\fR (the id of the user, not
 disabled, whom the identity \fBcredentials.oidc_issuer\fR, \fBoidc_subject\fR is
 linked to), and \fBsweep_expired()\fR deletes the states that are over.
 .TP 8
+\fBwebhooks\fR
+\fIWhere:\fR \fBkaridns_auth\fR / the auth file
+.br
+\fIWhat it holds:\fR The webhooks of the WebAdmin (0.8; \fBkaridns\-webadmin\fR,
+"WEBHOOKS"): \fBname\fR, \fBurl\fR, \fBsecret\fR (encrypted by the API with its
+key file), \fBenabled\fR, \fBevents\fR, \fBinclude_signer\fR,
+\fBmax_attempts\fR, \fBretry_seconds\fR, \fBretention_days\fR. Audited, the
+secret as \fB<redacted>\fR.
+.TP 8
+\fBwebhook_deliveries\fR, \fBwebhook_cursor\fR
+\fIWhere:\fR \fBkaridns_auth\fR / the auth file
+.br
+\fIWhat it holds:\fR The queue and the history of the deliveries (0.8), one row
+per event and webhook, and the place in the audit log up to which the events
+were read (PostgreSQL: a transaction number, so that no transaction that commits
+late is missed; SQLite3: the id of a row). Both change in one transaction. Not
+audited. \fBPostgreSQL: the API role can only read the deliveries (a global
+master's session)\fR; the service calls the SECURITY DEFINER functions
+\fBwebhook_poll\fR, \fBwebhook_targets\fR, \fBwebhook_enqueue\fR,
+\fBwebhook_claim\fR, \fBwebhook_result\fR and \fBwebhook_prune\fR. A version 3
+database or auth file made before 0.8 gets the three tables when
+\fBdb/karidns_ext.pgsql.sql\fR (then \fBdb/karidns_api_role.pgsql.sql\fR) or
+\fBdb/karidns_auth.sqlite3.sql\fR is applied again.
+.TP 8
 \fBtemplates\fR, \fBtemplate_records\fR
 \fIWhere:\fR \fBkaridns_auth\fR / the auth file
 .br
@@ -2367,8 +2391,10 @@ master, read by every principal; audited.
 .PP
 \fBRow level security (PostgreSQL).\fR \fBsessions\fR, \fBapi_tokens\fR and
 \fBpreferences\fR: the principal's own rows, a global master all of
-them. \fBtemplates\fR and \fBtemplate_records\fR: everybody reads, a global
-master writes. \fBkaridns_zone_state\fR: readable with a grant on the
+them. \fBwebhooks\fR: a global master only; \fBwebhook_deliveries\fR: read by a
+global master, written by the functions only. \fBtemplates\fR and
+\fBtemplate_records\fR: everybody reads, a global master
+writes. \fBkaridns_zone_state\fR: readable with a grant on the
 zone. \fBkaridns_zone_versions\fR: readable with a grant on the zone, insertable
 by the principal itself (\fBprincipal_id = karidns.principal\fR);
 \fBkaridns_zone_version_rrsets\fR: readable and insertable by the rule of
