@@ -1774,10 +1774,14 @@ static bool add_private_key(const char *text, size_t tl, unsigned flags, bool ac
 /* The records of a key descriptor (sign --keys-fd, key dnskey --keys-fd): "FLAGS ACTIVE PUBLISHED LENGTH\n" then LENGTH octets of key text, then an optional LF.  Each record is
  * given to fn; a framing error stops the program.  The buffer is wiped. */
 typedef void (*keyrec_fn_t)(void *ud, const char *text, size_t len, unsigned flags, bool active, bool published);
-static void keys_fd_each(int fd, keyrec_fn_t fn, void *ud) {
-    size_t n = 0;
-    char *b = read_fd_all(fd, SZ_KEYS_MAX, &n);
+static char *keys_fd_read(int fd, size_t *n) {
+    char *b = read_fd_all(fd, SZ_KEYS_MAX, n);
     if (!b) die("the key descriptor %d cannot be read: %s", fd, strerror(errno));
+    return b;
+}
+
+/* the records of b (n octets, read by keys_fd_read()), each given to fn; b is wiped and freed */
+static void keys_buf_each(char *b, size_t n, keyrec_fn_t fn, void *ud) {
     size_t i = 0;
     while (i < n) {
         char *eol = memchr(b + i, '\n', n - i);
@@ -1802,38 +1806,52 @@ static void keyrec_add(void *ud, const char *text, size_t len, unsigned flags, b
     if (!add_private_key(text, len, flags, active, published, "the key descriptor", e, sizeof(e))) die("%s", e);
 }
 
-static void load_keys_fd(int fd) { keys_fd_each(fd, keyrec_add, NULL); }
+static void load_keys_fd(int fd) {
+    size_t n = 0;
+    char *b = keys_fd_read(fd, &n);
+    keys_buf_each(b, n, keyrec_add, NULL);
+}
 
 /* key dnskey: one JSON line per record of the descriptor, in its order: the DNSKEY RDATA (presentation form), the key tag (RFC 4034 appendix B) and the algorithm,
  * or {"error": why} for a record whose key cannot be read (karidns-signer: the DNSKEY RRset of a zone and the key tags of its keys, with no key arithmetic in Node).
- * The flags must have the Zone Key bit and no other bit than SEP and REVOKE (RFC 4034 section 2.1.1, RFC 5011 section 2.1). */
+ * The flags must have the Zone Key bit and no other bit than SEP and REVOKE (RFC 4034 section 2.1.1, RFC 5011 section 2.1).  ud: "capsicum" or "none", what enter_sandbox() said
+ * (every line has it: the key text, which the database gives, is read in the sandbox). */
 static void keyrec_dnskey(void *ud, const char *text, size_t len, unsigned flags, bool active, bool published) {
-    (void)ud; (void)active; (void)published;
+    (void)active; (void)published;
+    const char *sandbox = ud;
     char err[SZ_ERR];
-    if (!(flags & ZD_KEYFLAG_ZONE) || (flags & ~(unsigned)(ZD_KEYFLAG_ZONE | ZD_KEYFLAG_SEP | ZD_KEYFLAG_REVOKE))) {
-        snprintf(err, sizeof(err), "the key has flags %u: 256 or 257 (384 or 385 when revoked) is expected", flags);
-        printf("{\"error\":");
-        jstr(stdout, err);
-        printf("}\n");
-        return;
-    }
     dns_dnssec_key_t k;
-    if (dns_dnssec_key_parse(text, len, NULL, &k, err, sizeof(err)) != 0) {
+    if (!(flags & ZD_KEYFLAG_ZONE) || (flags & ~(unsigned)(ZD_KEYFLAG_ZONE | ZD_KEYFLAG_SEP | ZD_KEYFLAG_REVOKE)))
+        snprintf(err, sizeof(err), "the key has flags %u: 256 or 257 (384 or 385 when revoked) is expected", flags);
+    else if (dns_dnssec_key_parse(text, len, NULL, &k, err, sizeof(err)) == 0)
+        err[0] = '\0';
+    if (err[0]) {
         printf("{\"error\":");
         jstr(stdout, err);
-        printf("}\n");
+        printf(",\"sandbox\":\"%s\"}\n", sandbox);
         return;
     }
     uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX];
     size_t rl = dns_dnssec_dnskey_rdata(k.pkey, k.algorithm, (uint16_t)flags, rd, sizeof(rd));
     if (rl < 4) {
-        printf("{\"error\":\"the public key cannot be made\"}\n");
+        printf("{\"error\":\"the public key cannot be made\",\"sandbox\":\"%s\"}\n", sandbox);
     } else {
         char pub[4 * DNSSEC_DNSKEY_RDATA_MAX / 3 + 8];
         zd_b64_encode(rd + 4, rl - 4, pub);
-        printf("{\"algorithm\":%u,\"tag\":%u,\"flags\":%u,\"warnings\":%u,\"dnskey\":\"%u 3 %u %s\"}\n", k.algorithm, dns_dnssec_key_tag(rd, rl), flags, k.warnings, flags, k.algorithm, pub);
+        printf("{\"algorithm\":%u,\"tag\":%u,\"flags\":%u,\"warnings\":%u,\"dnskey\":\"%u 3 %u %s\",\"sandbox\":\"%s\"}\n", k.algorithm, dns_dnssec_key_tag(rd, rl), flags, k.warnings, flags,
+               k.algorithm, pub, sandbox);
     }
     dns_dnssec_key_free(&k);
+}
+
+/* key dnskey reads the keys in the sandbox: the key types of every algorithm it signs with are fetched before it (the providers loaded, the configuration read), so that
+ * nothing is opened after cap_enter() (RFC 5702, RFC 6605, RFC 8080, draft-westerbaan-dnssec-mldsa-04).  A type this OpenSSL does not have (ML-DSA-44 before 3.5) is
+ * not fetched: the key of it then says why, as it does outside the sandbox. */
+static void warm_up_key_types(void) {
+    static const unsigned algs[] = { DNSSEC_ALG_RSASHA256, DNSSEC_ALG_ECDSAP256SHA256, DNSSEC_ALG_ED25519, DNSSEC_ALG_ED448, DNSSEC_ALG_MLDSA44 };
+    for (size_t i = 0; i < sizeof(algs) / sizeof(algs[0]); i++)
+        EVP_KEYMGMT_free(EVP_KEYMGMT_fetch(NULL, dns_dnssec_alg_find(algs[i])->evp_type, NULL));
+    ERR_clear_error();
 }
 
 static int cmd_key_dnskey(int argc, char **argv) {
@@ -1854,8 +1872,13 @@ static int cmd_key_dnskey(int argc, char **argv) {
     }
     if (fd < 0 || argc != optind) usage_error("key dnskey needs --keys-fd N and no other argument");
     process_init();
-    keys_fd_each(fd, keyrec_dnskey, NULL);
+    size_t n = 0;
+    char *b = keys_fd_read(fd, &n);
     (void)close(fd);
+    warm_up_key_types();
+    /* the key text comes from the database (cryptokeys.content): it is read in capability mode, with no descriptor but stdout and stderr (write only) */
+    const int wr[2] = { 1, 2 };
+    keys_buf_each(b, n, keyrec_dnskey, (void *)enter_sandbox(NULL, 0, wr, 2, -1, -1, -1));
     return fflush(stdout) == 0 ? 0 : 1;
 }
 

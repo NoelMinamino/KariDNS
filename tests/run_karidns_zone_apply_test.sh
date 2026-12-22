@@ -118,7 +118,7 @@ newdb "$DB"
 echo "-- --types-list"
 run "--types-list" 0 --types-list
 for t in A AAAA MX TXT CAA SRV CNAME NS PTR SOA; do grep -qx "$t" "$OUT" && ok "...$t" || bad "...no $t" "$(head -5 "$OUT")"; done
-for t in RRSIG NSEC NSEC3 DNSKEY ANY AXFR OPT TSIG; do grep -qx "$t" "$OUT" && bad "...$t must not be listed" || ok "...no $t"; done
+for t in RRSIG NSEC NSEC3 DNSKEY ZONEMD ANY AXFR OPT TSIG; do grep -qx "$t" "$OUT" && bad "...$t must not be listed" || ok "...no $t"; done
 run "--types-list --json" 0 --types-list --json
 jvalid "--types-list --json"
 jget "...the command" command types

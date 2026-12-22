@@ -10,7 +10,8 @@
 #   P2  one zone is signed by one instance: a pg_try_advisory_lock held by somebody else keeps the signer off the zone (it is signed when the lock is gone);
 #   P3  the reload goes through karidns_reload_requests (written by import --reload in the transaction of the signature);
 #   P4  the change log is read through LISTEN karidns_changes: a change is signed within seconds, not after the 30 s poll;
-#   P5  the signer's connection string is checked like the loader's (a conninfo file with a wrong mode is refused).
+#   P5  the signer's connection string is checked like the loader's (a conninfo file with a wrong mode is refused);
+#   P6  (0.8) a signer role with the policies of 0.7 (no ZONEMD): --check reports them, karidns_ext.pgsql.sql applied again makes them again (ZONEMD).
 # With root a karidns server on the same database serves the zones (the loader is PostgreSQL's, reload requests make it read a signer zone).
 # SKIP (exit 0) when PostgreSQL is not reachable (tests/db/pg_lib.sh), the role may not create roles, the password login over 127.0.0.1 is not accepted,
 # node 22 or newer, a binary or signer/node_modules (run `npm ci` in signer/) is missing.  About 6 minutes.
@@ -212,6 +213,29 @@ chmod 600 "$T/ci_sg"
 
 echo "== the end"
 sg_stop
+
+# --- P6 (0.8): the policies of a signer role made before 0.8 (records: the DNSSEC types only, no ZONEMD) ------------------------------------------
+echo "== P6: a signer role with the policies of 0.7: --check reports them, karidns_ext.pgsql.sql applied again brings them up to date"
+OLDPR="karidns_auth.is_dnssec_type(records.type)"
+dbq "SELECT karidns_auth.set_policy('records'::regclass, 'karidns_signer_insert_$ROLE', 'INSERT', NULL, '$OLDPR', '$ROLE');
+     SELECT karidns_auth.set_policy('records'::regclass, 'karidns_signer_delete_$ROLE', 'DELETE', '$OLDPR', NULL, '$ROLE');
+     SELECT karidns_auth.set_policy('records'::regclass, 'karidns_signer_r_insert_$ROLE', 'INSERT', NULL, '$OLDPR', '$ROLE', true);
+     SELECT karidns_auth.set_policy('records'::regclass, 'karidns_signer_r_delete_$ROLE', 'DELETE', '$OLDPR', NULL, '$ROLE', true)" > /dev/null
+ZMDROW="INSERT INTO records (domain_id, name, type, content, ttl) VALUES ($exid, 'ex.test', 'ZONEMD', '1 1 1 $(printf 'ab%.0s' $(seq 48))', 300)"
+sg_has "the role of a 0.7 policy cannot insert a ZONEMD row (fail-before)" "$(sgpsql "$ZMDROW")" 'row-level security'
+asu "$NODE" "$SG_APP/bin/karidns-signer.js" --check -c "$SG_CONF" > "$T/check6.out" 2>&1; rc=$?
+sg_eq "--check of a signer role with 0.7 policies: exit status 1" "$rc" 1
+sg_has "...it names the policies and the fix" "$(cat "$T/check6.out")" "problem: the row level security policies of the signer's role on records do not let it write ZONEMD (karidns_signer_delete_$ROLE, karidns_signer_insert_$ROLE, karidns_signer_r_delete_$ROLE, karidns_signer_r_insert_$ROLE; made before 0.8): apply db/karidns_ext.pgsql.sql again"
+pf db/karidns_ext.pgsql.sql > "$T/ext6.out" 2>&1 || fail "karidns_ext.pgsql.sql applied again" "$(head -5 "$T/ext6.out")"
+sg_eq "karidns_ext.pgsql.sql applied again: the four policies of the role name ZONEMD" "$(dbq "SELECT count(*) FROM pg_policy WHERE polrelid = 'records'::regclass AND polname ~ '^karidns_signer_(r_)?(insert|delete)_$ROLE\$' AND pg_get_expr(CASE WHEN polcmd = 'd' THEN polqual ELSE polwithcheck END, polrelid) LIKE '%ZONEMD%'")" 4
+sg_eq "...and no other role got policies (the signer_roles row of a role without policies in the schema)" "$(dbq "SELECT count(*) FROM pg_policy p WHERE p.polname LIKE 'karidns\\_signer\\_%' AND NOT p.polroles = ARRAY(SELECT oid FROM pg_roles WHERE rolname = '$ROLE')")" 0
+asu "$NODE" "$SG_APP/bin/karidns-signer.js" --check -c "$SG_CONF" > "$T/check7.out" 2>&1; rc=$?
+sg_eq "--check after the upgrade: exit status 0" "$rc" 0
+sg_has "...the policies are fine" "$(cat "$T/check7.out")" "ok: the policies of the signer's role on records: fine (ZONEMD included)"
+sg_eq "the signer role inserts a ZONEMD row now" "$(sgpsql "$ZMDROW" | grep -c 'ERROR')" 0
+sg_eq "...and deletes it" "$(sgpsql "DELETE FROM records WHERE domain_id = $exid AND type = 'ZONEMD' AND name = 'ex.test'" | grep -c 'ERROR') $(dbq "SELECT count(*) FROM records WHERE domain_id = $exid AND type = 'ZONEMD'")" "0 0"
+sg_has "...an A record it still cannot insert" "$(sgpsql "INSERT INTO records (domain_id, name, type, content, ttl) VALUES ($exid, 'evil6.ex.test', 'A', '192.0.2.66', 60)")" 'row-level security\|permission denied\|violates'
+
 sg_no_bind
 if [ $SERVER = 1 ] && grep -q "killed by signal\|AddressSanitizer\|ThreadSanitizer" "$T/server.log"; then fail "the server or the loader crashed"; fi
 if grep -q "unexpected error\|Unhandled\|TypeError" "$SG_LOG"; then fail "the signer logged an unexpected error" "$(grep 'unexpected error\|Unhandled\|TypeError' "$SG_LOG" | head -5)"; else pass "no unexpected error in the signer's log"; fi

@@ -152,7 +152,7 @@ test('policies: create, normalise, validate, change, delete', withCast(async (d,
   is(await root('POST', '/rr-policies', { body: { name: 'x' } }), 400, 'bad-request');
   is(await root('POST', '/rr-policies', { body: { name: 'x', allowed_types: ['A'], ttl_min: 10, ttl_max: 5 } }), 400, 'bad-request');
   is(await root('POST', '/rr-policies', { body: { name: 'x', allowed_types: ['A b'] } }), 400, 'bad-request');
-  for (const bad of ['RRSIG', 'dnskey', 'NSEC3PARAM', 'TYPE46', 'type0048', 'TYPE2', 'TYPE6', 'TYPE39', 'ANY', 'AXFR', 'OPT', 'TSIG']) {
+  for (const bad of ['RRSIG', 'dnskey', 'NSEC3PARAM', 'TYPE46', 'type0048', 'TYPE2', 'TYPE6', 'TYPE39', 'ANY', 'AXFR', 'OPT', 'TSIG', 'ZONEMD', 'zonemd', 'TYPE63', 'TYPE063']) {
     const r = await root('POST', '/rr-policies', { body: { name: 'x', allowed_types: ['A', bad] } });
     is(r, 400, 'bad-request');
     assert.equal(r.body.errors[0].pointer, '/allowed_types/1', bad);

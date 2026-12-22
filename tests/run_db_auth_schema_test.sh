@@ -8,7 +8,8 @@
 #   - principal_closure follows every insert and delete of memberships and principals (compared with a recursive query after each change; a diamond, a
 #     deleted middle group), a membership that makes a cycle (also a group in itself) or nests groups more than 8 levels deep is refused (also by joining
 #     two chains), a user has no members, a membership cannot be updated, the kind of a principal in a membership (or with credentials) cannot change;
-#   - credentials are for users only and a password hash must be a $argon2id$ or $scrypt$ string; an rr_policy takes no DNSSEC-managed type (each of the
+#   - credentials are for users only and a password hash must be a $argon2id$ or $scrypt$ string; an rr_policy takes no DNSSEC-managed type and no ZONEMD (0.8; also TYPE63, TYPE063; a
+#     SQLite3 auth file made before 0.8 too, by the triggers the 0.8 file adds) (each of the
 #     seven), no lower case type, a TTL range that makes sense; grants: the scope of each role, canonical zone and suffix names (lower case, no trailing dot,
 #     no empty label, 253 octets), a suffix that is the zone or ends in '.<zone>' (xexample.test is not under example.test), the foreign keys.
 # PostgreSQL only: the trigger on domains (DELETE removes the grants of the zone, a rename renames them, another schema's zone of the same name is not
@@ -147,10 +148,10 @@ shared_cases() {
     # ---- rr_policies
     if [ "$P" = "karidns_auth." ]; then
         ok "a policy with ordinary types (DS included)" "INSERT INTO karidns_auth.rr_policies (name, allowed_types, allow_wildcard) VALUES ('web', ARRAY['A', 'AAAA', 'CNAME', 'TXT', 'DS', 'MX'], true)"
-        for t in RRSIG NSEC NSEC3 NSEC3PARAM DNSKEY CDS CDNSKEY; do
+        for t in RRSIG NSEC NSEC3 NSEC3PARAM DNSKEY CDS CDNSKEY ZONEMD; do
             X_ERR "the DNSSEC-managed type $t is refused in allowed_types" "check constraint" "INSERT INTO karidns_auth.rr_policies (name, allowed_types) VALUES ('bad-$t', ARRAY['A', '$t'])"
         done
-        for t in TYPE46 TYPE0047 TYPE48 TYPE00050 TYPE51 TYPE59 TYPE060 ANY AXFR IXFR OPT TSIG TKEY MAILA MAILB; do
+        for t in TYPE46 TYPE0047 TYPE48 TYPE00050 TYPE51 TYPE59 TYPE060 TYPE63 TYPE063 ANY AXFR IXFR OPT TSIG TKEY MAILA MAILB; do
             X_ERR "the type $t is refused in allowed_types" "check constraint" "INSERT INTO karidns_auth.rr_policies (name, allowed_types) VALUES ('bad-$t', ARRAY['A', '$t'])"
         done
         ok "TYPE49 and TYPE257 are ordinary types" "INSERT INTO karidns_auth.rr_policies (name, allowed_types) VALUES ('generic', ARRAY['TYPE49', 'TYPE257', 'TYPE460'])"
@@ -162,10 +163,10 @@ shared_cases() {
         X_ERR "an update to a DNSSEC type is refused" "check constraint" "UPDATE karidns_auth.rr_policies SET allowed_types = ARRAY['DNSKEY'] WHERE name = 'web'"
     else
         ok "a policy with ordinary types (DS included)" "INSERT INTO rr_policies (name, allow_wildcard) VALUES ('web', 1); INSERT INTO rr_policy_types (policy_id, type) SELECT id, t FROM rr_policies, (SELECT 'A' AS t UNION ALL SELECT 'AAAA' UNION ALL SELECT 'CNAME' UNION ALL SELECT 'TXT' UNION ALL SELECT 'DS' UNION ALL SELECT 'MX') x WHERE name = 'web'"
-        for t in RRSIG NSEC NSEC3 NSEC3PARAM DNSKEY CDS CDNSKEY; do
+        for t in RRSIG NSEC NSEC3 NSEC3PARAM DNSKEY CDS CDNSKEY ZONEMD; do
             X_ERR "the DNSSEC-managed type $t is refused in rr_policy_types" "check constraint" "INSERT INTO rr_policy_types (policy_id, type) SELECT id, '$t' FROM rr_policies WHERE name = 'web'"
         done
-        for t in TYPE46 TYPE0047 TYPE48 TYPE00050 TYPE51 TYPE59 TYPE060 ANY AXFR IXFR OPT TSIG TKEY MAILA MAILB; do
+        for t in TYPE46 TYPE0047 TYPE48 TYPE00050 TYPE51 TYPE59 TYPE060 TYPE63 TYPE063 ANY AXFR IXFR OPT TSIG TKEY MAILA MAILB; do
             X_ERR "the type $t is refused in rr_policy_types" "check constraint" "INSERT INTO rr_policy_types (policy_id, type) SELECT id, '$t' FROM rr_policies WHERE name = 'web'"
         done
         ok "TYPE49 and TYPE257 are ordinary types" "INSERT INTO rr_policies (name) VALUES ('generic'); INSERT INTO rr_policy_types (policy_id, type) SELECT id, t FROM rr_policies, (SELECT 'TYPE49' AS t UNION ALL SELECT 'TYPE257' UNION ALL SELECT 'TYPE460') x WHERE name = 'generic'"
@@ -617,6 +618,25 @@ else
     X_Q() { sqlite3 "$AUTHDB" "PRAGMA foreign_keys = ON;" "$1" 2>&1; }
     P=""; DS="NULL"
     shared_cases
+    # 0.8: an auth file made before 0.8 (its rr_policy_types CHECK without ZONEMD and 63, made here from the 0.8 file) takes ZONEMD (fail-before); the 0.8 file
+    # applied over it (CREATE TABLE IF NOT EXISTS keeps the old CHECK) refuses it by its triggers, as TYPE63 and TYPE063, also by an UPDATE; MX is still taken
+    echo "-- ZONEMD in a policy of an auth file made before 0.8"
+    OLDA=$T/auth07.db
+    perl -pe "s/'CDNSKEY', 'ZONEMD',/'CDNSKEY',/; s/, 59, 60, 63\)\)\),/, 59, 60))),/; \$_ = '' if /^(DROP|CREATE) TRIGGER (IF EXISTS )?rr_policy_types_zonemd_/ .. /^END;/; \$_ = '' if /^DELETE FROM rr_policy_types WHERE type = 'ZONEMD'/" db/karidns_auth.sqlite3.sql > "$T/auth07.sql"
+    grep -v '^ *--' "$T/auth07.sql" | grep -q "ZONEMD" && fail "the 0.7 form of the auth file still names ZONEMD"
+    sqlite3 "$OLDA" < "$T/auth07.sql" > "$T/a7.out" 2>&1 || fail "the 0.7 form of the auth file" "$(head -3 "$T/a7.out")"
+    pol7() { sqlite3 "$OLDA" "INSERT INTO rr_policy_types (policy_id, type) SELECT id, '$1' FROM rr_policies WHERE name = 'p7'" 2>&1; }
+    sqlite3 "$OLDA" "INSERT INTO rr_policies (name) VALUES ('p7')"
+    case $(pol7 ZONEMD) in "") pass "0.7: a policy takes ZONEMD (fail-before)" ;; *) fail "the 0.7 form refused ZONEMD" ;; esac
+    pol7 TYPE063 > /dev/null; pol7 A > /dev/null
+    sqlite3 "$OLDA" < db/karidns_auth.sqlite3.sql > "$T/a8.out" 2>&1 && pass "the 0.8 auth file applies over it" || fail "the 0.8 auth file over a 0.7 one" "$(head -3 "$T/a8.out")"
+    g=$(sqlite3 "$OLDA" "SELECT group_concat(type, ',') FROM rr_policy_types")
+    [ "$g" = A ] && pass "...and takes ZONEMD and TYPE063 out of the policy that listed them (as all-types of 0.7 did), A stays" || fail "the types of the upgraded policy: '$g', wanted 'A'"
+    for t in ZONEMD TYPE63 TYPE063; do
+        case $(pol7 $t) in *"CHECK constraint failed"*) pass "...then $t is refused (the trigger)" ;; *) fail "an upgraded auth file took $t in a policy" ;; esac
+    done
+    case $(pol7 MX) in "") pass "...MX is still taken" ;; *) fail "MX refused after the upgrade" ;; esac
+    case $(sqlite3 "$OLDA" "UPDATE rr_policy_types SET type = 'TYPE0063' WHERE type = 'MX'" 2>&1) in *"CHECK constraint failed"*) pass "...and an update to TYPE0063 is refused" ;; *) fail "an update to TYPE0063 was taken" ;; esac
     # the actor and the audit of the auth file
     echo "-- the audit of the auth file"
     sqlite3 "$AUTHDB" "DELETE FROM karidns_auth_audit"

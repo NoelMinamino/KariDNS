@@ -9,11 +9,14 @@
 # the one 0.7 would have given, the three indexes are there (one open request per zone still refused), the audit triggers are back and are the ones they were and
 # they log, the foreign key to domains holds, 18 is taken and 5, 7, 12, 17, 19 and 23 refused, the bits rule holds; the migration applied again changes nothing;
 # the table is the table of a fresh 0.8 database (the same CREATE text); a database without the audit triggers gets none.  A copy that cannot take every row
-# (a row of algorithm 5 put in with the CHECK switched off) rolls the whole migration back: the table, its rows and triggers are as they were, also when the
-# sqlite3 shell goes on after the error.  Without the migration, a 0.7 file refuses 18 (fail-before).
+# (a row of algorithm 5 put in with the CHECK switched off) rolls the whole migration back: the table, its rows and triggers are as they were.  A database that
+# another connection holds (a RESERVED lock, BEGIN IMMEDIATE) longer than the 5 s of .timeout: the migration stops at its BEGIN IMMEDIATE (.bail on) and nothing
+# of it runs after the lock is gone, outside a transaction (the table, its rows, its triggers as they were).  Without the migration, a 0.7 file refuses 18
+# (fail-before).  The migrated table has the CREATE text of a fresh one but for the quotes SQLite puts around the name it renamed.
 # PostgreSQL (psql and a reachable server, tests/db/pg_lib.sh; SKIP otherwise, with the reason): a 0.7 database (the constraint PostgreSQL named
 # karidns_key_requests_algorithm_check) refuses 18; karidns_ext.pgsql.sql applied again takes it, keeps the rows, refuses 5, 7, 12, 17, 19, 23; a second time
-# changes nothing; the constraint is CHECK (algorithm IN (8, 10, 13, 14, 15, 16, 18)), as a fresh 0.8 table has it (the CREATE of the file names it so).
+# changes nothing; the constraint is CHECK (algorithm IN (8, 10, 13, 14, 15, 16, 18)), as a fresh 0.8 table has it (the CREATE of the file names it so); a CHECK of algorithm under
+# another name is found in pg_constraint and dropped too (18 taken), the CHECK of bits stays.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
@@ -35,7 +38,7 @@ NEW='CHECK (algorithm IN (8, 10, 13, 14, 15, 16, 18))'
 # the 0.7 files
 sed "s/$NEW/$OLD/" db/karidns_ext.sqlite3.sql > "$T/ext07.sqlite3.sql"
 sed "s/$NEW/$OLD/" db/karidns_audit.sqlite3.sql > "$T/audit07.sqlite3.sql"
-perl -ne 'if (/^ALTER TABLE karidns_key_requests DROP CONSTRAINT IF EXISTS karidns_key_requests_algorithm_check,$/) { <>; next } s/ CONSTRAINT karidns_key_requests_algorithm_check CHECK \(algorithm IN \(8, 10, 13, 14, 15, 16, 18\)\)/ CHECK (algorithm IN (8, 10, 13, 14, 15, 16))/; print' db/karidns_ext.pgsql.sql > "$T/ext07.pgsql.sql"
+perl -ne 'if (/^DO \$\$ +-- 0\.8: the CHECK of karidns_key_requests\.algorithm$/) { while (<>) { last if /^END \$\$;$/ } next } s/ CONSTRAINT karidns_key_requests_algorithm_check CHECK \(algorithm IN \(8, 10, 13, 14, 15, 16, 18\)\)/ CHECK (algorithm IN (8, 10, 13, 14, 15, 16))/; print' db/karidns_ext.pgsql.sql > "$T/ext07.pgsql.sql"
 for f in ext07.sqlite3.sql audit07.sqlite3.sql ext07.pgsql.sql; do
     if grep -q '13, 14, 15, 16, 18' "$T/$f" || ! grep -q "$OLD" "$T/$f"; then fail "the 0.7 form of $f was not made"; fi
 done
@@ -81,12 +84,54 @@ else
     grep -q 'CHECK constraint failed' "$T/bad.out" && pass "a row the new table refuses: the copy fails" || fail "the copy did not fail" "$(cat "$T/bad.out")"
     eq "...and the table is the old one (its CREATE text)" "$(sqlite3 "$T/bad.db" "SELECT sql FROM sqlite_master WHERE name = 'karidns_key_requests'")" "$(cat "$T/bad.schema.before")"
     eq "...with every row" "$(sqlite3 "$T/bad.db" "$ROWS" | cksum)" "$(cksum < "$T/bad.rows.before")"
-    eq "...its triggers, its three indexes, and no table left over" "$(sqlite3 "$T/bad.db" "SELECT count(*) FROM sqlite_master WHERE tbl_name = 'karidns_key_requests' AND type IN ('trigger', 'index')") $(sqlite3 "$T/bad.db" "SELECT count(*) FROM sqlite_master WHERE name LIKE 'karidns_key_requests_old%' OR name LIKE 'karidns_mig%'")" "6 0"
+    eq "...its triggers, its three indexes, and no table left over" "$(sqlite3 "$T/bad.db" "SELECT count(*) FROM sqlite_master WHERE tbl_name = 'karidns_key_requests' AND type IN ('trigger', 'index')") $(sqlite3 "$T/bad.db" "SELECT count(*) FROM sqlite_master WHERE name LIKE 'karidns_key_requests_new%' OR name LIKE 'karidns_mig%'")" "6 0"
     eq "...integrity_check says what it said before (the row of algorithm 5 breaks the CHECK, and nothing else)" "$(sqlite3 "$T/bad.db" "PRAGMA integrity_check")" "$(cat "$T/bad.integrity.before")"
+
+    # a database another connection holds: a RESERVED lock (BEGIN IMMEDIATE of a second sqlite3, fed through a FIFO) held until the migration has said that its
+    # BEGIN IMMEDIATE failed (after the 5 s of .timeout), then given back.  .bail on: the migration has stopped there, so nothing of it runs once the lock is gone
+    # (without it the next statements would run one by one outside a transaction: the table made again without the guard).  The migration runs with an init
+    # file that has .timeout 3000, as an operator's ~/.sqliterc may: with it a file without .bail waits for the lock in each statement after the failed BEGIN
+    # and runs the rest once the lock is gone (fail-before of the 0.8 file before .bail on)
+    L=$T/lock.db
+    cp "$DB" "$L"
+    sqlite3 "$L" "SELECT sql FROM sqlite_master WHERE name = 'karidns_key_requests'" > "$T/lock.schema.before"
+    sqlite3 "$L" "$ROWS" > "$T/lock.rows.before"
+    locked() { sqlite3 "$L" "BEGIN IMMEDIATE; ROLLBACK;" 2>&1 | grep -q 'locked'; }
+    mkfifo "$T/lock.fifo"
+    sqlite3 "$L" < "$T/lock.fifo" > "$T/lock.holder" 2>&1 &
+    LK=$!
+    exec 7> "$T/lock.fifo"
+    (echo "BEGIN IMMEDIATE; INSERT INTO domains (id, name, type) VALUES (9, 'lock.test', 'NATIVE');" >&7) 2>/dev/null       # (a subshell: a holder that died is no SIGPIPE of the test)
+    i=0; while [ $i -lt 100 ] && ! locked; do sleep 0.1; i=$((i + 1)); done
+    if locked; then
+        echo ".timeout 3000" > "$T/lock.rc"
+        sqlite3 -init "$T/lock.rc" "$L" < db/karidns_ext_key_algorithms.sqlite3.sql > "$T/lock.out" 2>&1 &
+        MG=$!
+        i=0; while [ $i -lt 300 ] && ! grep -q 'locked' "$T/lock.out"; do sleep 0.1; i=$((i + 1)); done
+        grep -q 'locked' "$T/lock.out" && pass "a database another connection holds: the migration says it is locked" || fail "the migration did not report the lock in 30 s" "$(cat "$T/lock.out")"
+        (echo "ROLLBACK;" >&7) 2>/dev/null
+        exec 7>&-
+        i=0; while [ $i -lt 300 ] && kill -0 "$MG" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+        if kill -0 "$MG" 2>/dev/null; then fail "the migration did not end within 30 s after the lock was given back" "$(cat "$T/lock.out")"; kill "$MG" 2>/dev/null; fi
+        wait "$MG"; rc=$?
+        [ "$rc" -ne 0 ] && pass "...it stops with an error (exit status $rc)" || fail "the migration of a locked database exited 0" "$(cat "$T/lock.out")"
+        eq "...the table is the old one (its CREATE text), also after the lock was given back" "$(sqlite3 "$L" "SELECT sql FROM sqlite_master WHERE name = 'karidns_key_requests'")" "$(cat "$T/lock.schema.before")"
+        eq "...with every row" "$(sqlite3 "$L" "$ROWS" | cksum)" "$(cksum < "$T/lock.rows.before")"
+        eq "...its triggers, its three indexes, no table left over, and the holder's row rolled back" "$(sqlite3 "$L" "SELECT count(*) FROM sqlite_master WHERE tbl_name = 'karidns_key_requests' AND type IN ('trigger', 'index')") $(sqlite3 "$L" "SELECT count(*) FROM sqlite_master WHERE name LIKE 'karidns_key_requests_new%' OR name LIKE 'karidns_mig%'") $(sqlite3 "$L" "SELECT count(*) FROM domains WHERE id = 9")" "6 0 0"
+        case $(sqlite3 "$L" "INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type, state, done_at) VALUES (3, 'enable', 18, 'csk', 'done', 1)" 2>&1) in
+            *"CHECK constraint failed"*) pass "...and it still refuses algorithm 18 (nothing of the migration ran)" ;;
+            *) fail "a part of the migration ran after the lock was gone (algorithm 18 is taken)" ;;
+        esac
+    else
+        exec 7>&-
+        fail "the second connection did not get its lock in 10 s" "$(cat "$T/lock.holder")"
+    fi
+    i=0; while [ $i -lt 100 ] && kill -0 "$LK" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    kill "$LK" 2>/dev/null; wait "$LK" 2>/dev/null
 
     # the migration, then the audit file (the order of docs/UPGRADING.md)
     sq < db/karidns_ext_key_algorithms.sqlite3.sql > "$T/m1.out" 2>&1 && [ ! -s "$T/m1.out" ] && pass "db/karidns_ext_key_algorithms.sqlite3.sql applies (no error, no row without its zone)" || fail "the migration" "$(cat "$T/m1.out")"
-    eq "...and leaves no table behind" "$(sq "SELECT count(*) FROM sqlite_master WHERE name LIKE 'karidns_key_requests_old%' OR name LIKE 'karidns_mig%'")" 0
+    eq "...and leaves no table behind" "$(sq "SELECT count(*) FROM sqlite_master WHERE name LIKE 'karidns_key_requests_new%' OR name LIKE 'karidns_mig%'")" 0
     eq "...the triggers went with the old table (karidns_audit.sqlite3.sql makes them again)" "$(sq "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'karidns_key_requests'")" 0
     sq < db/karidns_audit.sqlite3.sql > /dev/null 2> "$T/e.err" || fail "the audit file" "$(cat "$T/e.err")"
     eq "the rows are the same (every column, every id)" "$(sq "$ROWS" | cksum)" "$(cksum < "$T/rows.before")"
@@ -109,12 +154,14 @@ else
     sq < db/karidns_ext_key_algorithms.sqlite3.sql > "$T/m2.out" 2>&1 && [ ! -s "$T/m2.out" ] && pass "the migration applies a second time" || fail "the second migration" "$(cat "$T/m2.out")"
     sq < db/karidns_audit.sqlite3.sql > /dev/null 2>&1
     sq "SELECT type || '|' || name || '|' || sql FROM sqlite_master WHERE tbl_name = 'karidns_key_requests' ORDER BY type, name" > "$T/schema.2"
+    # (ALTER TABLE ... RENAME writes the new name quoted: CREATE TABLE "karidns_key_requests" (...); a fresh table has it as written)
+    sed 's/^table|karidns_key_requests|CREATE TABLE "karidns_key_requests" (/table|karidns_key_requests|CREATE TABLE karidns_key_requests (/' "$T/schema.2" > "$T/schema.2n"
     eq "...and changes nothing (schema, rows, counter)" "$(cksum < "$T/schema.2") $(sq "$ROWS" | cksum) $(sq "SELECT seq FROM sqlite_sequence WHERE name = 'karidns_key_requests'")" "$(cksum < "$T/schema.1") $(cksum < "$T/rows.1") $s1"
     # a fresh 0.8 database has the same table
     F=$T/fresh.db
     sqlite3 "$F" < tests/db/pdns_schema.sqlite3.sql > /dev/null; sqlite3 "$F" < db/karidns_ext.sqlite3.sql > /dev/null; sqlite3 "$F" < db/karidns_audit.sqlite3.sql > /dev/null
     sqlite3 "$F" "SELECT type || '|' || name || '|' || sql FROM sqlite_master WHERE tbl_name = 'karidns_key_requests' ORDER BY type, name" > "$T/schema.fresh"
-    if cmp -s "$T/schema.fresh" "$T/schema.2"; then pass "the migrated table is the table of a fresh 0.8 database (CREATE text, indexes, triggers)"; else fail "the migrated table differs from a fresh one" "$(diff "$T/schema.fresh" "$T/schema.2")"; fi
+    if cmp -s "$T/schema.fresh" "$T/schema.2n"; then pass "the migrated table is the table of a fresh 0.8 database (CREATE text, indexes, triggers)"; else fail "the migrated table differs from a fresh one" "$(diff "$T/schema.fresh" "$T/schema.2n")"; fi
     sqlite3 "$F" "INSERT INTO domains (id, name, type) VALUES (1, 'a.test', 'NATIVE')"
     DB=$F
     case $(try18 18 1) in "") pass "a fresh 0.8 database takes algorithm 18" ;; *) fail "a fresh database refused 18" ;; esac
@@ -152,6 +199,14 @@ else
     pf db/karidns_ext.pgsql.sql > /dev/null 2>&1
     eq "a second time changes nothing (the constraints)" "$(pq "$CONDEF" | cksum)" "$(cksum < "$T/con.1")"
     grep -q '^karidns_key_requests_algorithm_check CHECK ((algorithm = ANY (ARRAY\[8, 10, 13, 14, 15, 16, 18\])))$' "$T/con.1" && pass "the constraint is CHECK (algorithm IN (8, 10, 13, 14, 15, 16, 18))" || fail "the constraint" "$(cat "$T/con.1")"
+    # a CHECK of the column under another name (renamed since it was made, or made by hand): found in pg_constraint and dropped too, so 18 is taken; the
+    # CHECK of bits (on bits and algorithm) stays.  NOT VALID: the rows of algorithm 18 above are kept, new rows are checked (fail-before: 18 refused)
+    pq "ALTER TABLE karidns_key_requests ADD CONSTRAINT karidns_keyreq_alg_renamed CHECK (algorithm IN (8, 10, 13, 14, 15, 16)) NOT VALID" > /dev/null
+    case $(pin 18) in *"karidns_keyreq_alg_renamed"*) pass "a CHECK of algorithm under another name refuses 18 (fail-before)" ;; *) fail "the renamed CHECK did not refuse 18" ;; esac
+    pf db/karidns_ext.pgsql.sql > "$T/pg08r.out" 2>&1 || fail "karidns_ext.pgsql.sql over the renamed CHECK" "$(head -3 "$T/pg08r.out")"
+    eq "...karidns_ext.pgsql.sql drops it (whatever its name) and makes the one constraint" "$(pq "SELECT count(*) FROM pg_constraint WHERE conrelid = 'karidns_key_requests'::regclass AND conname = 'karidns_keyreq_alg_renamed'") $(pq "$CONDEF" | cksum)" "0 $(cksum < "$T/con.1")"
+    case $(pin 18) in *ERROR*) fail "algorithm 18 refused after the renamed CHECK was dropped" ;; *) pass "...and 18 is taken" ;; esac
+    case $(pq "INSERT INTO karidns_key_requests (domain_id, kind, algorithm, bits, key_type, state, done_at) VALUES (3, 'enable', 18, 2048, 'csk', 'done', now())" 2>&1) in *"violates check constraint"*) pass "...the CHECK of bits is still there (bits only for RSA)" ;; *) fail "bits with algorithm 18 was taken" ;; esac
 fi
 
 echo

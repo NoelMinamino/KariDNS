@@ -54,7 +54,7 @@ export const KEY_RETRY_DELAYS = [1, 2, 4, 8, 16, 32, 60, 60, 60, 60, 60, 60, 60,
 // the apex DNSKEY lines of an export: `@ [ttl] [IN] DNSKEY ...` (the exporter writes one record per line, the apex as @)
 const APEX_DNSKEY = /^@\s+(?:[0-9]+\s+)?(?:IN\s+)?DNSKEY\s/i;
 
-// The export without its DNSKEY records, followed by the DNSKEY line of every key the zone has (active or published): dnssec-signzone 9.20 reads the
+// The export without its DNSKEY records, followed by the DNSKEY line of every key the zone has (active or published): karidns-signzone sign (as dnssec-signzone 9.20) reads the
 // keys of the zone from the DNSKEY RRset of the input, and a key that was removed from cryptokeys must not stay in the zone.  Returns the number of
 // DNSKEY lines dropped.
 export async function prepareInput(src, dst, dnskeyLines) {
@@ -80,7 +80,7 @@ export async function prepareInput(src, dst, dnskeyLines) {
   return dropped;
 }
 
-// what to pass to dnssec-signzone for the active keys: KSK and ZSK -> -x (only the KSKs sign the DNSKEY RRset); a CSK or a ZSK alone -> -z
+// what to pass to karidns-signzone sign for the active keys: KSK and ZSK -> -x (only the KSKs sign the DNSKEY RRset); a CSK or a ZSK alone -> -z
 export function signingMode(active) {
   if (active.length === 0) throw fail('the zone has no active key');
   if (!active.some((k) => k.flags === 257)) throw fail('the zone has no active key-signing key (flags 257): the DS record at the parent needs one');

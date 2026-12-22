@@ -401,7 +401,7 @@ echo "[TEST] key dnskey (the DNSKEY RR and key tag of the keys of a descriptor: 
 KTAG=$(echo "$ksk" | sed 's/.*+0*\([0-9][0-9]*\)$/\1/')
 bundle ksk.content:257:1-1 zsk.content:256:0-1 > kd1.bundle
 run k1 "$SZ" key dnskey --keys-fd 3 3< kd1.bundle
-expect "key dnskey: one JSON line per key, in their order" 0 k1 "^\\{\"algorithm\":13,\"tag\":$KTAG,\"flags\":257,\"warnings\":0,\"dnskey\":\"257 3 13 [A-Za-z0-9+/]+=*\"\\}\$" "^\\{\"algorithm\":13,\"tag\":$ZTAG,\"flags\":256,"
+expect "key dnskey: one JSON line per key, in their order" 0 k1 "^\\{\"algorithm\":13,\"tag\":$KTAG,\"flags\":257,\"warnings\":0,\"dnskey\":\"257 3 13 [A-Za-z0-9+/]+=*\",\"sandbox\":\"(capsicum|none)\"\\}\$" "^\\{\"algorithm\":13,\"tag\":$ZTAG,\"flags\":256,"
 [ "$(wc -l < k1 | tr -d ' ')" = 2 ] && pass "...two lines for two keys" || fail "key dnskey: $(wc -l < k1) lines"
 [ "$(sed -n 1p k1 | sed 's/.*"dnskey":"257 3 13 \([^"]*\)".*/\1/')" = "$(grep -v '^;' kd/$ksk.key | sed 's/^.*DNSKEY 257 3 13 //' | tr -d ' ')" ] && pass "...the DNSKEY RDATA is the one of the .key file" || fail "key dnskey: the DNSKEY of the KSK differs from kd/$ksk.key"
 printf 'Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: SECRET-NOT-BASE64!\n' > secret.private
@@ -748,11 +748,26 @@ if [ "$(uname -s)" = FreeBSD ] && "$SZ" selftest-sandbox >/dev/null 2>&1; then  
     expect "sign runs in capability mode (parse, sign, verify, write)" 0 sb2 '"sandbox":"capsicum"' '"verified":true'
     run sb3 "$SZ" verify --json -o example.com osb.zone
     expect "verify runs in capability mode" 0 sb3 '"sandbox":"capsicum"'
+    # key dnskey reads the key text (cryptokeys.content, from the database) in capability mode, for every algorithm the signer uses (the key types fetched before it)
+    for a in 8 10 13 14 15 16 $([ "${MLDSA:-0}" = 1 ] && echo 18); do
+        kf=$(ls kd/Kexample.com.+$(printf %03d $a)+*.private 2>/dev/null | head -1)
+        if [ -z "$kf" ]; then "$SZ" keygen -a $a --ksk --dir kd example.com > ka 2>/dev/null; kf=kd/$(cat ka).private; fi
+        bundle "$kf:257:1-1" "$kf:256:1-1" > sbk.bundle
+        run sbk "$SZ" key dnskey --keys-fd 3 3< sbk.bundle
+        expect "key dnskey with algorithm $a runs in capability mode" 0 sbk "^\\{\"algorithm\":$a,\"tag\":[0-9]+,\"flags\":257,.*\"sandbox\":\"capsicum\"\\}\$" "^\\{\"algorithm\":$a,\"tag\":[0-9]+,\"flags\":256,.*\"sandbox\":\"capsicum\"\\}\$"
+    done
+    [ "${MLDSA:-0}" = 1 ] || echo "  SKIP: key dnskey with algorithm 18 in capability mode (this OpenSSL has no ML-DSA-44)"
+    printf '257 1 1 5\nnokey\n' > sbe.bundle
+    run sbe "$SZ" key dnskey --keys-fd 3 3< sbe.bundle
+    expect "key dnskey: a key that cannot be read is answered in capability mode too" 0 sbe '^\{"error":".*","sandbox":"capsicum"\}$'
 else
     run sb1 "$SZ" selftest-sandbox
     [ "$(cat sb1.rc)" = 3 ] && grep -q 'sandbox=none' sb1 && pass "no sandbox on this OS: selftest-sandbox says so (exit 3)" || fail "selftest-sandbox on a non-FreeBSD host"
     run sb2 "$SZ" sign --json -x -o example.com -f osb.zone in.zone kd/$ksk kd/$zsk
     expect "sign reports no sandbox" 0 sb2 '"sandbox":"none"'
+    bundle kd/$ksk.private:257:1-1 > sbk.bundle
+    run sbk "$SZ" key dnskey --keys-fd 3 3< sbk.bundle
+    expect "key dnskey reports no sandbox" 0 sbk '"sandbox":"none"\}$'
 fi
 echo "[TEST] tests/signzone_compare.pl (the comparison of the BIND oracle tests) is exact"
 # the oracle tests are only as good as their comparison: a record that is twice in a zone, a name in other case and a digest in other case are differences

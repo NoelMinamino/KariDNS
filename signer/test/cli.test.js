@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { parseConfig } from '../lib/config.js';
-import { parseArgs, checkSetup, openDb, main, USAGE, VERSION, DEFAULT_CONFIG, sqliteModeProblem, MLDSA44_PROBE } from '../lib/cli.js';
+import { parseArgs, checkSetup, openDb, main, USAGE, VERSION, DEFAULT_CONFIG, sqliteModeProblem, MLDSA44_PROBE, signerPolicyProblem, SIGNER_POLICIES_SQL } from '../lib/cli.js';
 import { loadSqlite } from '../../node/lib/sqlite.js';
 import { readPrivateFile } from '../../node/lib/conf.js';
 
@@ -139,7 +139,7 @@ test('--check: every problem is named', async () => {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('--check: algorithm 18 that cannot be used (OpenSSL older than 3.5, G1-D4) is a warning, not a problem; the obsolete bind-tools a warning', async () => {
+test('--check: algorithm 18 that cannot be used (OpenSSL older than 3.5, G1-D4) is a warning, not a problem; a karidns-signzone without key dnskey a problem; the obsolete bind-tools a warning', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cli-'));
   try {
     fs.writeFileSync(path.join(dir, 'p.sqlite3'), '');
@@ -153,10 +153,22 @@ test('--check: algorithm 18 that cannot be used (OpenSSL older than 3.5, G1-D4) 
     assert.deepEqual(await w({ stdout: '{"error":"this OpenSSL has no ML-DSA-44 (OpenSSL 3.5 or later is required for algorithm 18)"}\n' }),
       ['algorithm 18 (MLDSA44) cannot be used here, key requests for it fail: this OpenSSL has no ML-DSA-44 (OpenSSL 3.5 or later is required for algorithm 18)']);
     assert.deepEqual(await w({ stdout: '{"algorithm":18,"tag":1,"flags":257,"dnskey":"257 3 18 AQID"}\n' }), ['algorithm 18 (MLDSA44) cannot be used here, key requests for it fail: key tag 1, not 59829']);
-    assert.deepEqual(await w({ code: 1, stderr: 'karidns-signzone: usage\n' }), ['algorithm 18 (MLDSA44) cannot be used here, key requests for it fail: karidns-signzone: usage']);
-    assert.deepEqual(await w({ code: 1 }), ['algorithm 18 (MLDSA44) cannot be used here, key requests for it fail: exit status 1']);
-    assert.deepEqual(await w({ code: null, spawnError: 'spawn EAGAIN' }), ['algorithm 18 (MLDSA44) cannot be used here, key requests for it fail: spawn EAGAIN']);
-    assert.deepEqual(await w({ stdout: 'garbage\n' }), ['algorithm 18 (MLDSA44) cannot be used here, key requests for it fail: exit status 0']);
+    // L2 (0.8): a karidns-signzone that refuses `key dnskey` (made before 0.8: a usage error) or does not answer it is a problem: the signer could read no key
+    const p = async (answer) => {
+      const r = await checkSetup(parseConfig(GOOD(dir)), { run: fakeRun({ '/sz key': { code: 0, stdout: '', stderr: '', spawnError: null, ...answer } }).run, st: { work: goodStat } });
+      assert.ok(!r.warnings.some((x) => /^algorithm 18/.test(x)) && !r.notes.some((n) => /^algorithm 18/.test(n)));
+      return r.problems;
+    };
+    const tail = ': the signer needs the karidns-signzone of its release (0.8 or later)';
+    assert.deepEqual(await p({ code: 1, stderr: "karidns-signzone: key needs import or export\nTry 'karidns-signzone --help'.\n" }),
+      [`karidns-signzone (/sz) does not answer "key dnskey" (karidns-signzone: key needs import or export\nTry 'karidns-signzone --help'.)${tail}`]);
+    assert.deepEqual(await p({ code: 1 }), [`karidns-signzone (/sz) does not answer "key dnskey" (exit status 1)${tail}`]);
+    assert.deepEqual(await p({ code: null, spawnError: 'spawn EAGAIN' }), [`karidns-signzone (/sz) does not answer "key dnskey" (spawn EAGAIN)${tail}`]);
+    assert.deepEqual(await p({ stdout: 'garbage\n' }), [`karidns-signzone (/sz) does not answer "key dnskey" (exit status 0)${tail}`]);
+    assert.deepEqual(await p({ stdout: '' }), [`karidns-signzone (/sz) does not answer "key dnskey" (exit status 0)${tail}`]);
+    // the answer of karidns-signzone 0.8 has the sandbox it read the key in (a field parseKeyInfo does not need)
+    assert.deepEqual(await w({ stdout: '{"error":"this OpenSSL has no ML-DSA-44 (OpenSSL 3.5 or later is required for algorithm 18)","sandbox":"capsicum"}\n' }),
+      ['algorithm 18 (MLDSA44) cannot be used here, key requests for it fail: this OpenSSL has no ML-DSA-44 (OpenSSL 3.5 or later is required for algorithm 18)']);
     // 0.8: bind-tools is read and ignored with a warning (karidns-signer runs no BIND tool)
     const r = await checkSetup(parseConfig(`${GOOD(dir)}\nbind-tools = /usr/local/bin`), { run: fakeRun().run, st: { work: goodStat } });
     assert.deepEqual(r.problems, []);
@@ -171,26 +183,69 @@ test('--check for PostgreSQL: the conninfo file, no karictl', async () => {
   const at = (mode, text = 'host=/tmp dbname=k') => (file, o) => readPrivateFile(file, {
     ...o, fsx: { openSync: () => 5, closeSync: () => {}, fstatSync: () => ({ isFile: () => true, uid: process.getuid?.() ?? 0, mode: 0o100000 | mode }), readFileSync: (fd) => { assert.equal(fd, 5); return text; } },
   });
-  const r = await checkSetup(pg, { run: f.run, st: { work: goodStat }, readPrivate: at(0o600) });
+  const r = await checkSetup(pg, { run: f.run, st: { work: goodStat }, pgPolicy: async () => null, readPrivate: at(0o600) });
   assert.deepEqual(r.problems, []);
   assert.ok(r.notes.some((n) => /^conninfo-file \/ci: fine$/.test(n)));
   assert.ok(!f.calls.some((c) => c[0] === '/kctl'));
-  const bad = await checkSetup(pg, { run: f.run, st: { work: goodStat }, readPrivate: at(0o644) });
+  const bad = await checkSetup(pg, { run: f.run, st: { work: goodStat }, pgPolicy: async () => null, readPrivate: at(0o644) });
   assert.deepEqual(bad.problems, ['/ci has mode 0644, it must be 0600 or 0400']);
   assert.ok(!bad.notes.some((n) => /conninfo-file/.test(n)));
   // a text that does not parse is a problem of --check now (the start refuses it); so is sslmode allow / prefer to another host (decision S-1, 0.7)
-  const unparsed = await checkSetup(pg, { run: f.run, st: { work: goodStat }, readPrivate: at(0o600, 'host=db.example.test nonsense') });
+  const unparsed = await checkSetup(pg, { run: f.run, st: { work: goodStat }, pgPolicy: async () => null, readPrivate: at(0o600, 'host=db.example.test nonsense') });
   assert.deepEqual(unparsed.problems, ["conninfo-file /ci: conninfo: '=' is expected after nonsense"]);
-  const prefer = await checkSetup(pg, { run: f.run, st: { work: goodStat }, readPrivate: at(0o400, 'host=db.example.test sslmode=prefer') });
+  const prefer = await checkSetup(pg, { run: f.run, st: { work: goodStat }, pgPolicy: async () => null, readPrivate: at(0o400, 'host=db.example.test sslmode=prefer') });
   assert.deepEqual(prefer.problems, ['conninfo-file /ci: conninfo: sslmode=prefer to db.example.test would be plain text (karidns-signer does not negotiate TLS): use sslmode=disable for plain text on purpose, or require / verify-full']);
   assert.deepEqual(prefer.warnings, []);
-  assert.deepEqual((await checkSetup(pg, { run: f.run, st: { work: goodStat }, readPrivate: at(0o600, 'host=localhost sslmode=prefer') })).problems, [], 'local: still plain text, no refusal');
+  assert.deepEqual((await checkSetup(pg, { run: f.run, st: { work: goodStat }, pgPolicy: async () => null, readPrivate: at(0o600, 'host=localhost sslmode=prefer') })).problems, [], 'local: still plain text, no refusal');
+});
+
+test('--check for PostgreSQL: the policies of the signer role must let it write ZONEMD (M2, 0.8)', async () => {
+  const f = fakeRun({ '/kz': { code: 0, stdout: 'karidns-zone 0.6.0 (drivers: postgresql)\n', stderr: '', spawnError: null } });
+  const pg = parseConfig('database = pg\nconninfo-file = /ci\nwork-dir = /w\nkaridns-signzone = /sz\nkaridns-zone = /kz\nkaricheck = /kc\nschema = zones');
+  const seen = [];
+  const chk = (answer) => checkSetup(pg, { run: f.run, st: { work: goodStat }, readPrivate: () => 'host=/tmp dbname=k', pgPolicy: async (s, conn) => { seen.push([s.schema, conn.database]); return answer; } });
+  const fine = await chk(null);
+  assert.deepEqual([fine.problems, seen[0]], [[], ['zones', 'k']]);
+  assert.ok(fine.notes.includes('the policies of the signer\'s role on records: fine (ZONEMD included)'));
+  assert.deepEqual((await chk({ problem: 'p' })).problems, ['p']);
+  const w = await chk({ warning: 'w' });
+  assert.deepEqual([w.problems, w.warnings], [[], ['w']]);
+  // a conninfo that does not parse: no connection is tried
+  seen.length = 0;
+  await checkSetup(pg, { run: f.run, st: { work: goodStat }, readPrivate: () => 'nonsense', pgPolicy: async () => { seen.push(1); return null; } });
+  assert.deepEqual(seen, []);
+
+  // signerPolicyProblem with a fake pg: the query, the schema, the answer
+  const fake = (rows, { failConnect = false, failQuery = false } = {}) => {
+    const log = [];
+    class Client {
+      constructor(o) { log.push(['new', o.host, o.connectionTimeoutMillis]); }
+      on(ev, fn) { if (ev === 'error') fn(new Error('a late error of the socket: ignored, not thrown')); }
+      async connect() { if (failConnect) throw new Error('connect ECONNREFUSED'); log.push(['connect']); }
+      async query(q) { log.push(['query', q.slice(0, 40)]); if (failQuery && /pg_policy/.test(q)) throw new Error('permission denied'); return { rows }; }
+      async end() { log.push(['end']); if (failConnect) throw new Error('not connected'); }
+    }
+    return { log, importPg: async () => ({ default: { Client } }) };
+  };
+  const ok = fake([{ name: 'karidns_signer_delete_s', expr: "(is_dnssec_type(type) OR (upper(btrim(type)) = 'ZONEMD'::text))" }]);
+  assert.equal(await signerPolicyProblem({ schema: 'zones' }, { host: '/tmp' }, { importPg: ok.importPg }), null);
+  assert.deepEqual(ok.log, [['new', '/tmp', 10000], ['connect'], ['query', 'SET search_path TO "zones"'], ['query', SIGNER_POLICIES_SQL.slice(0, 40)], ['end']]);
+  const old = fake([{ name: 'karidns_signer_delete_s', expr: 'karidns_auth.is_dnssec_type(type)' }, { name: 'karidns_signer_insert_s', expr: null }, { name: 'karidns_signer_r_insert_s', expr: "x = 'ZONEMD'" }]);
+  assert.deepEqual(await signerPolicyProblem({}, { host: '/tmp' }, { importPg: old.importPg }),
+    { problem: "the row level security policies of the signer's role on records do not let it write ZONEMD (karidns_signer_delete_s, karidns_signer_insert_s; made before 0.8): apply db/karidns_ext.pgsql.sql again" });
+  assert.ok(!old.log.some((l) => /search_path/.test(l[1] ?? '')), 'no schema: the search_path of the role');
+  assert.deepEqual(await signerPolicyProblem({}, {}, { importPg: fake([], { failConnect: true }).importPg }), { warning: "the policies of the signer's role could not be read from the database: connect ECONNREFUSED" });
+  assert.deepEqual(await signerPolicyProblem({}, {}, { importPg: fake([], { failQuery: true }).importPg }), { warning: "the policies of the signer's role could not be read from the database: permission denied" });
+  assert.equal(await signerPolicyProblem({}, {}, { importPg: async () => ({ Client: class { on() {} async connect() {} async query() { return { rows: [] }; } async end() {} } }) }), null, 'pg.Client (not pg.default.Client)');
+  assert.match(SIGNER_POLICIES_SQL, /karidns_signer_\(r_\)\?\(insert\|delete\)_/);
+  // the npm package pg itself (the default), against a port nobody listens on: a warning, not a problem
+  assert.match((await signerPolicyProblem({}, { host: '127.0.0.1', port: 1, connectionTimeoutMillis: 5000 })).warning, /^the policies of the signer's role could not be read from the database: /);
 });
 
 test('--check and the start: a plain text connection to another host is a warning', async () => {
   const f = fakeRun({ '/kz': { code: 0, stdout: 'karidns-zone 0.6.0 (drivers: postgresql)\n', stderr: '', spawnError: null } });
   const pg = parseConfig('database = pg\nconninfo-file = /ci\nwork-dir = /w\nkaridns-signzone = /sz\nkaridns-zone = /kz\nkaricheck = /kc');
-  const warnings = async (text) => (await checkSetup(pg, { run: f.run, st: { work: goodStat }, readPrivate: (file, o) => { assert.deepEqual([file, o.program], ['/ci', 'karidns-signer']); return text; } })).warnings;
+  const warnings = async (text) => (await checkSetup(pg, { run: f.run, st: { work: goodStat }, pgPolicy: async () => null, readPrivate: (file, o) => { assert.deepEqual([file, o.program], ['/ci', 'karidns-signer']); return text; } })).warnings;
   assert.deepEqual(await warnings('host=/tmp dbname=k'), []);
   assert.deepEqual(await warnings('host=db.example.test sslmode=verify-full'), []);
   assert.deepEqual(await warnings('host=db.example.test sslmode=disable'), ['the connection to the database at db.example.test is not encrypted (sslmode=disable); use sslmode=verify-full (require encrypts but does not check the server)']);

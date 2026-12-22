@@ -146,6 +146,8 @@ test('a template: owners relative to the zone, types upper case, no SOA and no D
   bad(() => parseTemplate(rec({ type: 'SOA' })), '/records/0/type', /soa fields/);
   bad(() => parseTemplate(rec({ type: 'rrsig' })), '/records/0/type', /signer/);
   bad(() => parseTemplate(rec({ type: 'type48' })), '/records/0/type', /signer/);
+  // ZONEMD (0.8): the signer makes it or a zone file brings it, never a template (the zone it makes would get it through the API)
+  for (const type of ['zonemd', 'TYPE63', 'type063']) bad(() => parseTemplate(rec({ type })), '/records/0/type', /ZONEMD is made by the signer/);
   bad(() => parseTemplate(rec({ type: 'WKS' }), { types }), '/records/0/type', /not a record type/);
   bad(() => parseTemplate(rec({ content: 'a;b' })), '/records/0/content');
   bad(() => parseTemplate(rec({ content: '$INCLUDE x' })), '/records/0/content');

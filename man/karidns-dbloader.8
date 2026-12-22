@@ -1950,19 +1950,20 @@ roles).
 The signer: reads every table including \fBcryptokeys.content\fR and the change
 log \fBkaridns_changes\fR (it follows the log to see which zones changed);
 inserts and deletes the DNSSEC-managed record types and ZONEMD (0.8:
-\fBzonemd\fR of the signer; apply \fBdb/karidns_ext.pgsql.sql\fR and this script
-again); updates records (a trigger decides what: below); writes the metadata
-kinds \fBPRESIGNED\fR, \fBNSEC3PARAM\fR and \fBX\-KARIDNS\-SIGNER\fR; inserts
-reload requests and new keys (\fBINSERT\fR on \fBcryptokeys\fR, no \fBUPDATE\fR
-or \fBDELETE\fR); answers the key requests (\fBSELECT\fR, and \fBUPDATE\fR of
-the columns \fBstate\fR, \fBmessage\fR and \fBdone_at\fR only, on
-\fBkaridns_key_requests\fR); keeps its schedule (\fBSELECT\fR, \fBINSERT\fR,
-\fBUPDATE\fR, \fBDELETE\fR on \fBkaridns_signer_state\fR). On PostgreSQL 17 and
-later \fBMAINTAIN\fR on \fBrecords\fR (\fBkaridns\-zone import \-\-signer\fR
-runs \fBANALYZE records\fR after it wrote or removed 1000 records or
-more). Nothing on \fBkaridns_auth\fR, nothing written to
-\fBkaridns_changes\fR. It is a trusted daemon held to its types by RLS and a
-trigger, not bound by grants, and its role is \fBnot\fR in
+\fBzonemd\fR of the signer; \fBdb/karidns_ext.pgsql.sql\fR of 0.8 applied again
+makes the policies of every signer role that has them in the schema again, so
+this script need not run again); updates records (a trigger decides what:
+below); writes the metadata kinds \fBPRESIGNED\fR, \fBNSEC3PARAM\fR and
+\fBX\-KARIDNS\-SIGNER\fR; inserts reload requests and new keys (\fBINSERT\fR on
+\fBcryptokeys\fR, no \fBUPDATE\fR or \fBDELETE\fR); answers the key requests
+(\fBSELECT\fR, and \fBUPDATE\fR of the columns \fBstate\fR, \fBmessage\fR and
+\fBdone_at\fR only, on \fBkaridns_key_requests\fR); keeps its schedule
+(\fBSELECT\fR, \fBINSERT\fR, \fBUPDATE\fR, \fBDELETE\fR on
+\fBkaridns_signer_state\fR). On PostgreSQL 17 and later \fBMAINTAIN\fR on
+\fBrecords\fR (\fBkaridns\-zone import \-\-signer\fR runs \fBANALYZE records\fR
+after it wrote or removed 1000 records or more). Nothing on \fBkaridns_auth\fR,
+nothing written to \fBkaridns_changes\fR. It is a trusted daemon held to its
+types by RLS and a trigger, not bound by grants, and its role is \fBnot\fR in
 \fBkaridns_auth.audit_restricted_roles\fR (\fBkaridns\-zone import \-\-signer\fR
 writes the audit in summary mode: a re-sign replaces every signature, and a row
 per signature is a log that nobody reads). Its write policies of \fBrecords\fR

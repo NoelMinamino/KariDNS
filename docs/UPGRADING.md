@@ -15,13 +15,18 @@ check (6). Section 6 also has the roll back.
 
 ## From 0.7 to 0.8 (the signer)
 
-- **`karidns-signer` runs no BIND tool.** It makes the keys and signs with `karidns-signzone`, which the database packages install with `karidns-zone`; the
-  `karidns-signer` package no longer depends on `bind-tools` (`pkg delete bind-tools` when nothing else needs it). The setting `bind-tools` is ignored with a
-  warning: remove it from `karidns-signer.conf`. The keys in `cryptokeys` and the signed zones stay as they are; the next run signs with `karidns-signzone`.
+- **`karidns-signer` runs no BIND tool.** It makes the keys and signs with `karidns-signzone`, which every server package installs (`karidns` too; `karidns-zone`,
+  which the signer needs as well, comes with the database packages); the `karidns-signer` package no longer depends on `bind-tools` (`pkg delete bind-tools` when
+  nothing else needs it). The setting `bind-tools` is ignored with a warning: remove it from `karidns-signer.conf`. The keys in `cryptokeys` and the signed zones
+  stay as they are; the next run signs with `karidns-signzone`.
 - **Algorithm 18 (MLDSA44)** can be requested, and a zone can have a ZONEMD (`zonemd = sha384` in its `[zone]` section). PostgreSQL: apply `db/karidns_ext.pgsql.sql`
-  and `db/karidns_signer_role.pgsql.sql` (for every signer role) again (the signer role may write ZONEMD rows). SQLite3: apply `db/karidns_ext.sqlite3.sql`, then
-  `db/karidns_ext_key_algorithms.sqlite3.sql` (once is enough; again does no harm), then `db/karidns_audit.sqlite3.sql`, with the signer and the WebAdmin
-  stopped. The signer can use 18 only with OpenSSL 3.5 or later (FreeBSD 15.1); `karidns-signer --check` says whether it can.
+  again (it makes the policies of every signer role that has them again, so that the signer may write ZONEMD rows; `karidns-signer --check` reports policies of
+  0.7). SQLite3: apply `db/karidns_ext.sqlite3.sql`, then `db/karidns_ext_key_algorithms.sqlite3.sql` with the `sqlite3` shell (once is enough; again does no
+  harm; it stops at its first error, so a database another program holds is left as it was: stop the signer and the WebAdmin first), then
+  `db/karidns_audit.sqlite3.sql`. The signer can use 18 only with OpenSSL 3.5 or later (FreeBSD 15.1); `karidns-signer --check` says whether it can.
+- **ZONEMD is not written through the API** (WebAdmin, any zone, signed or not): a change set, an import, a new zone or a template with a ZONEMD (also `TYPE63`) is
+  refused, and no policy lists it. Applying `db/karidns_ext.pgsql.sql` / `db/karidns_auth.sqlite3.sql` of 0.8 takes ZONEMD out of the policies that list it (the
+  policy `all-types` of `karidns-webadmin --create-admin` does). A ZONEMD comes from `karidns-signer` (`zonemd`) or from a zone file (`karidns-zone import`).
 - **New RSA keys** have 2048 to 4096 bits: a request for another size fails (the API refuses it).
 
 ## From 0.7.0 to 0.7.1

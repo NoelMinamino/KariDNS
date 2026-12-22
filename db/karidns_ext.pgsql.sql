@@ -17,7 +17,8 @@
 -- karidns_zone_versions and karidns_zone_version_rrsets (data schema) and the tables sessions, api_tokens, templates and template_records and the functions
 -- of the check role (karidns_auth); a version 3 database made before them gets them when this file is applied again (then run the role scripts again).
 -- 0.7 adds the column karidns_signer_state.signed_generation in the same way (the version stays 3); 0.8 lets karidns_key_requests.algorithm be 18 (MLDSA44)
--- in the same way (the constraint karidns_key_requests_algorithm_check is dropped and made again).
+-- in the same way (every CHECK of the column is dropped and karidns_key_requests_algorithm_check made again); the signer roles that have their policies in
+-- the schema get them again (karidns_auth.create_signer_policies: the signer may write ZONEMD), so no role script needs to run again for 0.8.
 -- The loader and `karicheck db` use none of these tables.
 --
 -- What it gives karidns-dbloader:
@@ -423,10 +424,22 @@ CREATE TABLE IF NOT EXISTS karidns_key_requests (
 CREATE INDEX IF NOT EXISTS karidns_key_requests_domain_idx ON karidns_key_requests (domain_id);
 CREATE INDEX IF NOT EXISTS karidns_key_requests_pending_idx ON karidns_key_requests (id) WHERE state = 'pending';
 CREATE UNIQUE INDEX IF NOT EXISTS karidns_key_requests_one_pending_idx ON karidns_key_requests (domain_id) WHERE state = 'pending';       -- one open request per zone
--- 0.8: algorithm 18 (MLDSA44).  A table made before 0.8 has the constraint (the name PostgreSQL gives the column's CHECK) without 18: made again here, in one statement
--- (the rows are checked against it; every row of an older table passes).  Applied again it makes the same constraint.
-ALTER TABLE karidns_key_requests DROP CONSTRAINT IF EXISTS karidns_key_requests_algorithm_check,
-  ADD CONSTRAINT karidns_key_requests_algorithm_check CHECK (algorithm IN (8, 10, 13, 14, 15, 16, 18));
+-- 0.8: algorithm 18 (MLDSA44).  A table made before 0.8 has a CHECK of the column without 18 (named karidns_key_requests_algorithm_check by PostgreSQL, or
+-- renamed since): every CHECK constraint on algorithm alone is found in pg_constraint and dropped, whatever its name, and the constraint is made again, in
+-- one statement (the rows are checked against it; every row of an older table passes).  The CHECK of bits (on bits and algorithm) stays.  Applied again it
+-- makes the same constraint.
+DO $$                    -- 0.8: the CHECK of karidns_key_requests.algorithm
+DECLARE
+  c name;
+BEGIN
+  FOR c IN SELECT x.conname FROM pg_constraint x
+            WHERE x.conrelid = 'karidns_key_requests'::regclass AND x.contype = 'c'
+              AND x.conkey = ARRAY[(SELECT a.attnum FROM pg_attribute a WHERE a.attrelid = 'karidns_key_requests'::regclass AND a.attname = 'algorithm')]
+  LOOP
+    EXECUTE format('ALTER TABLE karidns_key_requests DROP CONSTRAINT %I', c);
+  END LOOP;
+  ALTER TABLE karidns_key_requests ADD CONSTRAINT karidns_key_requests_algorithm_check CHECK (algorithm IN (8, 10, 13, 14, 15, 16, 18));
+END $$;
 
 CREATE TABLE IF NOT EXISTS karidns_signer_state (
   domain_id        INTEGER PRIMARY KEY REFERENCES domains(id) ON DELETE CASCADE,
@@ -605,13 +618,13 @@ CREATE OR REPLACE FUNCTION karidns_auth.is_canonical_name(n text) RETURNS boolea
 $$;
 
 -- the types of an rr_policy: upper case; none of the types the signer owns (also written TYPE46, TYPE0047, ...: RRSIG 46, NSEC 47, DNSKEY 48,
--- NSEC3 50, NSEC3PARAM 51, CDS 59, CDNSKEY 60) and none of the meta types that are not data (ANY AXFR IXFR OPT TSIG TKEY MAILA MAILB)
+-- NSEC3 50, NSEC3PARAM 51, CDS 59, CDNSKEY 60; 0.8: ZONEMD 63) and none of the meta types that are not data (ANY AXFR IXFR OPT TSIG TKEY MAILA MAILB)
 CREATE OR REPLACE FUNCTION karidns_auth.rr_types_ok(t text[]) RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path = pg_catalog, pg_temp AS $$
   SELECT t IS NOT NULL AND NOT EXISTS (SELECT 1 FROM unnest(t) AS x
                                         WHERE x IS NULL OR x !~ '^[A-Z][A-Z0-9]*$'
-                                           OR x IN ('RRSIG', 'NSEC', 'NSEC3', 'NSEC3PARAM', 'DNSKEY', 'CDS', 'CDNSKEY',
+                                           OR x IN ('RRSIG', 'NSEC', 'NSEC3', 'NSEC3PARAM', 'DNSKEY', 'CDS', 'CDNSKEY', 'ZONEMD',
                                                     'ANY', 'AXFR', 'IXFR', 'OPT', 'TSIG', 'TKEY', 'MAILA', 'MAILB')
-                                           OR x ~ '^TYPE0*(46|47|48|50|51|59|60)$')
+                                           OR x ~ '^TYPE0*(46|47|48|50|51|59|60|63)$')
 $$;
 
 CREATE TABLE IF NOT EXISTS karidns_auth.principals (
@@ -1374,6 +1387,7 @@ DO $$ BEGIN PERFORM karidns_auth.enable_audit('karidns_auth'); END $$;
 --
 -- Type names.  The special record types are compared through karidns_auth.canon_type(): upper case, trimmed, and the generic forms TYPE2, TYPE06,
 -- TYPE0039 ... of NS (2), SOA (6), DNAME (39) and the DNSSEC-managed types (46 RRSIG, 47 NSEC, 48 DNSKEY, 50 NSEC3, 51 NSEC3PARAM, 59 CDS, 60 CDNSKEY)
+-- and ZONEMD (63; 0.8)
 -- are read as the named type, so an alias gets exactly the rules of the name.  Any other TYPEnn is its own type (a policy may list it, as TYPE65280;
 -- an rr_policy may not list the aliases of the special types: rr_types_ok).
 
@@ -1386,12 +1400,12 @@ CREATE TABLE IF NOT EXISTS karidns_auth.signer_roles (role_name name PRIMARY KEY
 INSERT INTO karidns_auth.signer_roles (role_name) VALUES ('karidns_signer') ON CONFLICT DO NOTHING;
 REVOKE ALL ON karidns_auth.signer_roles FROM PUBLIC;
 
--- the type, upper case and trimmed, with the generic form of NS, SOA, DNAME and the DNSSEC-managed types read as the name; NULL stays NULL
+-- the type, upper case and trimmed, with the generic form of NS, SOA, DNAME and the DNSSEC-managed types and ZONEMD read as the name; NULL stays NULL
 CREATE OR REPLACE FUNCTION karidns_auth.canon_type(t text) RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path = pg_catalog, pg_temp AS $$
   SELECT CASE WHEN u ~ '^TYPE0*[0-9]{1,5}$' THEN
            CASE substring(u from '^TYPE0*([0-9]{1,5})$')::integer
              WHEN 2 THEN 'NS' WHEN 6 THEN 'SOA' WHEN 39 THEN 'DNAME' WHEN 46 THEN 'RRSIG' WHEN 47 THEN 'NSEC' WHEN 48 THEN 'DNSKEY'
-             WHEN 50 THEN 'NSEC3' WHEN 51 THEN 'NSEC3PARAM' WHEN 59 THEN 'CDS' WHEN 60 THEN 'CDNSKEY' ELSE u END
+             WHEN 50 THEN 'NSEC3' WHEN 51 THEN 'NSEC3PARAM' WHEN 59 THEN 'CDS' WHEN 60 THEN 'CDNSKEY' WHEN 63 THEN 'ZONEMD' ELSE u END
          ELSE u END
     FROM (SELECT upper(btrim(t)) AS u) x
 $$;
@@ -1407,10 +1421,16 @@ $$;
 CREATE OR REPLACE FUNCTION karidns_auth.rr_types_ok(t text[]) RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path = pg_catalog, pg_temp AS $$
   SELECT t IS NOT NULL AND NOT EXISTS (SELECT 1 FROM unnest(t) AS x
                                         WHERE x IS NULL OR x !~ '^[A-Z][A-Z0-9]*$'
-                                           OR x IN ('RRSIG', 'NSEC', 'NSEC3', 'NSEC3PARAM', 'DNSKEY', 'CDS', 'CDNSKEY',
+                                           OR x IN ('RRSIG', 'NSEC', 'NSEC3', 'NSEC3PARAM', 'DNSKEY', 'CDS', 'CDNSKEY', 'ZONEMD',
                                                     'ANY', 'AXFR', 'IXFR', 'OPT', 'TSIG', 'TKEY', 'MAILA', 'MAILB')
-                                           OR x ~ '^TYPE0*(2|6|39|46|47|48|50|51|59|60)$')
+                                           OR x ~ '^TYPE0*(2|6|39|46|47|48|50|51|59|60|63)$')
 $$;
+-- 0.8: ZONEMD is no type of a policy any more (the API writes it into no zone; rr_ok refuses it whatever a policy lists).  A policy made before 0.8 that lists it
+-- (the policy all-types of `karidns-webadmin --create-admin` does: every type of `karidns-zone --types-list`, which named ZONEMD) loses it here, in its order
+-- otherwise, so that it can be saved again as it is shown.  Applied again it finds none.
+UPDATE karidns_auth.rr_policies
+   SET allowed_types = ARRAY(SELECT u.x FROM unnest(allowed_types) WITH ORDINALITY AS u(x, o) WHERE NOT (upper(u.x) = 'ZONEMD' OR upper(u.x) ~ '^TYPE0*63$') ORDER BY u.o)
+ WHERE EXISTS (SELECT 1 FROM unnest(allowed_types) AS x WHERE upper(x) = 'ZONEMD' OR upper(x) ~ '^TYPE0*63$');
 
 -- karidns.principal as a number: NULL for no setting, '' and anything that is not 1 to 18 digits (a non-numeric setting is "no principal", never an error)
 CREATE OR REPLACE FUNCTION karidns_auth.setting_principal() RETURNS bigint LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
@@ -1451,7 +1471,7 @@ $$;
 -- May the principal WRITE this record?  True when ONE effective grant covers it (4.4 of the design):
 --   scope        the name is the zone or ends in '.<zone>' (for every grant); a subdomain master: the name is the suffix or ends in '.<suffix>' (label
 --                boundary: evilsub.example.com is not under sub.example.com); a global master: any zone, a domain master: its (schema, zone)
---   rr_policy    the type (canon_type: TYPE2 is NS, TYPE6 is SOA, ...) is allowed and not DNSSEC-managed; the TTL (NULL counts as 0) is in range; a
+--   rr_policy    the type (canon_type: TYPE2 is NS, TYPE6 is SOA, ...) is allowed and not DNSSEC-managed nor ZONEMD; the TTL (NULL counts as 0) is in range; a
 --                wildcard label (*) needs allow_wildcard; NS below the apex is a delegation (allow_delegation); DNAME needs allow_dname; the apex needs
 --                apex_editable and a role other than subdomain master; SOA only for a global master whose policy allows SOA and apex_editable
 --                (everybody else: bump_serial())
@@ -1474,6 +1494,7 @@ CREATE OR REPLACE FUNCTION karidns_auth.rr_ok(sch text, zone text, nm text, typ 
        AND CASE WHEN x.t IS NULL THEN x.n <> x.z
                 ELSE x.t = ANY (p.allowed_types)
                      AND NOT karidns_auth.is_dnssec_type(x.t)
+                     AND x.t <> 'ZONEMD'                  -- 0.8: the signer's (zonemd) or a zone file's (import), never the API's (RFC 8976)
                      AND coalesce(p_ttl, 0) BETWEEN p.ttl_min AND p.ttl_max
                      AND (x.t <> 'NS' OR x.n = x.z OR p.allow_delegation)
                      AND (x.t <> 'DNAME' OR p.allow_dname)
@@ -2282,6 +2303,21 @@ END $$;
 
 -- the policies of the auth tables and of the schema this file is applied in (inactive while RLS is off)
 DO $$ BEGIN PERFORM karidns_auth.create_policies('karidns_auth'); PERFORM karidns_auth.create_policies(current_schema()); END $$;
+-- The policies of the signer roles (karidns_auth.signer_roles) that db/karidns_signer_role.pgsql.sql gave policies in this schema are made again, so that this
+-- file alone brings them up to date: 0.8 lets the signer insert and delete ZONEMD rows (RFC 8976, its option zonemd), which a policy made by 0.7 refuses (and
+-- `karidns-signer --check` reports).  A role without policies in this schema gets none here.
+DO $$
+DECLARE
+  r name;
+BEGIN
+  FOR r IN SELECT s.role_name FROM karidns_auth.signer_roles s JOIN pg_roles o ON o.rolname = s.role_name
+            WHERE EXISTS (SELECT 1 FROM pg_policy x JOIN pg_class c ON c.oid = x.polrelid
+                           WHERE c.relnamespace = (SELECT n.oid FROM pg_namespace n WHERE n.nspname = current_schema()) AND x.polname LIKE 'karidns\_signer\_%' AND x.polroles = ARRAY[o.oid])
+            ORDER BY s.role_name
+  LOOP
+    PERFORM karidns_auth.create_signer_policies(current_schema(), r);
+  END LOOP;
+END $$;
 
 -- The maintenance triggers of the data tables (the change log, its prune, the reload requests: all of the version 2 part of this file) run as the owner,
 -- not as the role that writes: the roles of the API and the signer need no right to write karidns_changes (the signer may read it, to see which zones

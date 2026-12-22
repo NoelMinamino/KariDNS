@@ -84,10 +84,20 @@ whether \fBkaridns\-signzone\fR can use algorithm 18 here (it reads the
 published example key of draft-westerbaan-dnssec-mldsa-04 and wants its key tag
 59829: \fBok: algorithm 18 (MLDSA44): karidns\-signzone can sign with it\fR,
 else \fBwarning: algorithm 18 (MLDSA44) cannot be used here, key requests for it
-fail: <why>\fR, for instance with an OpenSSL older than 3.5); then exit. Every
-line is \fBok: ...\fR, \fBwarning: ...\fR or \fBproblem: ...\fR; an obsolete key
-of the file (\fBbind\-tools\fR) is a warning. Exit status 0 when fine, 1 when
-there is a problem. It does not connect to the database.
+fail: <why>\fR, for instance with an OpenSSL older than 3.5; a
+\fBkaridns\-signzone\fR that refuses \fBkey dnskey\fR or does not answer it,
+such as one made before 0.8, is \fBproblem: karidns\-signzone (<file>) does not
+answer "key dnskey" (<why>): ...\fR, since the signer could read no key with
+it). With PostgreSQL it connects to the database (the \fBconninfo\-file\fR, as
+the daemon does) and reads the row level security policies of the signer's role
+on \fBrecords\fR from \fBpg_policy\fR: an insert or delete policy of the signer
+that does not let it write ZONEMD (made before 0.8) is \fBproblem: the row level
+security policies of the signer's role on records do not let it write ZONEMD
+(<names>; made before 0.8): apply db/karidns_ext.pgsql.sql again\fR; a database
+that cannot be asked is a warning. Then it exits. Every line is \fBok: ...\fR,
+\fBwarning: ...\fR or \fBproblem: ...\fR; an obsolete key of the file
+(\fBbind\-tools\fR) is a warning. Exit status 0 when fine, 1 when there is a
+problem. It changes nothing; with SQLite3 it does not open the database.
 .TP 8
 \fB\-v\fR, \fB\-\-version\fR
 Print the version.
@@ -338,7 +348,8 @@ it needs their \fBkaridns\-zone\fR) installs the program under
 \fB/usr/local/sbin/karidns\-signer\fR, the rc script \fBkaridns_signer\fR,
 \fBkaridns\-signer.conf.sample\fR and the user and group \fBkaridns\-signer\fR;
 it depends on \fBnode24\fR only (0.8: no \fBbind\-tools\fR;
-\fBkaridns\-signzone\fR comes with the database package) (Distribution Guide,
+\fBkaridns\-signzone\fR comes with every server package, \fBkaridns\fR too, and
+\fBkaridns\-zone\fR with the database packages only) (Distribution Guide,
 2.6). The signer must \fBnot\fR run as root, as the server's user or as the
 database owner.
 .IP 3. 4
@@ -386,11 +397,13 @@ starts it under \fBcpuset \-l\fR.
 .IP 6. 4
 \fBPut a zone under the signer\fR (next section).
 .PP
-\fBUpgrading from 0.7.\fR The signer needs \fBkaridns\-signzone\fR (the 0.8
-database packages install it) and no BIND: \fBpkg delete bind\-tools\fR once
-nothing else uses it, and remove \fBbind\-tools\fR from the configuration file
-(it is ignored with a warning). The keys in \fBcryptokeys\fR stay as they
-are. To ask for algorithm 18, a SQLite3 database made before 0.8 needs
+\fBUpgrading from 0.7.\fR The signer needs \fBkaridns\-signzone\fR (every 0.8
+server package installs it: \fBkaridns\fR, \fBkaridns\-sqlite3\fR,
+\fBkaridns\-postgresql\fR and \fBkaridns\-db\fR; \fBkaridns\-zone\fR is in the
+database packages only) and no BIND: \fBpkg delete bind\-tools\fR once nothing
+else uses it, and remove \fBbind\-tools\fR from the configuration file (it is
+ignored with a warning). The keys in \fBcryptokeys\fR stay as they are. To ask
+for algorithm 18, a SQLite3 database made before 0.8 needs
 \fBdb/karidns_ext_key_algorithms.sqlite3.sql\fR once (then
 \fBdb/karidns_audit.sqlite3.sql\fR again); PostgreSQL gets the new constraint
 from \fBdb/karidns_ext.pgsql.sql\fR applied again (UPGRADING.md). Without it the
@@ -782,8 +795,9 @@ signed or not. Keep it apart from the zones the signer signs.
 \fBdb/karidns_signer_role.pgsql.sql\fR (row level security on). It reads the
 tables and \fBcryptokeys.content\fR and the change log; inserts and deletes the
 DNSSEC record types and ZONEMD (0.8; after an upgrade apply
-\fBdb/karidns_ext.pgsql.sql\fR and the role script again, or a zone with
-\fBzonemd\fR fails with a row level security error); updates \fBordername\fR,
+\fBdb/karidns_ext.pgsql.sql\fR again: it makes the policies of the signer roles
+again; until then a zone with \fBzonemd\fR fails with a row level security
+error, and \fB\-\-check\fR reports the policies); updates \fBordername\fR,
 \fBauth\fR and the SOA serial (a trigger holds it to that); writes the three
 metadata kinds; \fBinserts\fR keys (no update, no delete); answers key requests
 (\fBstate\fR, \fBmessage\fR, \fBdone_at\fR); owns \fBkaridns_signer_state\fR;

@@ -282,15 +282,28 @@ docs/karidns-signzone.md
 tests/run_db_key_algorithms_migrate_test.sh
 
 [signer-owned-types]
-note: the record types of a zone that karidns-signer owns (RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY and, since 0.8, ZONEMD): import --signer writes and deletes them (zi_managed_type), a normal import into a signer zone keeps them (zi_signer_kept), export --signer and the plain read leave them out (zx_skip_row, ZX_PLAIN_*), and the PostgreSQL signer role may insert and delete them (the records policy of karidns_ext.pgsql.sql).  OPEN SIBLING: ZONEMD is not in karidns_auth.is_dnssec_type / canon_type / rr_types_ok, the SQLite3 rr_policy_types CHECK, dns_zone_changes.c zc_type_refused() or the WebAdmin's DNSSEC-type list, so the API may still write a ZONEMD into a signer zone; the next signature removes it (left so: a user decision).
+note: the record types of a zone that karidns-signer owns (RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY and, since 0.8, ZONEMD): import --signer writes and deletes them (zi_managed_type), a normal import into a signer zone keeps them (zi_signer_kept), export --signer and the plain read leave them out (zx_skip_row, ZX_PLAIN_*), and the PostgreSQL signer role may insert and delete them (the records policy of karidns_ext.pgsql.sql, made again for every signer role when the file is applied again).  ZONEMD (also TYPE63, TYPE063: zc_type_is_zonemd, canon_type, perm.js canonType) is written by no API call in any zone, signed or not (a user decision of 0.8): zc_type_refused() and zi_text_plain() (karidns-zone apply, --types-list), karidns_auth.canon_type / rr_types_ok / rr_ok, the SQLite3 rr_policy_types CHECK and its triggers (a file made before 0.8), perm.js grantAllows / isZonemdType, templates.js, admin.js policyTypes and the UI's zonelib.js isZonemd.  It is not a DNSSEC type (is_dnssec_type, isDnssecType): the signer's own trigger and the versions leave it to the rules above.  A valid ZONEMD comes from karidns-signer (zonemd) or from a zone file (karidns-zone import).
 src/zoneio/dns_zone_import.c
 src/zoneio/dns_zone_export.c
 src/zoneio/dns_zone_changes.c
+src/zoneio/dns_zone_changes.h
 db/karidns_ext.pgsql.sql
 db/karidns_auth.sqlite3.sql
 db/karidns_signer_role.pgsql.sql
+webadmin/lib/perm.js
+webadmin/lib/templates.js
+webadmin/lib/handlers/admin.js
+webadmin/ui/js/zonelib.js
+signer/lib/cli.js
+docs/karidns-api.md
+docs/karidns-zone.md
 tests/test_zone_import.c
 tests/lib/signer_lib.sh
+tests/auth_vectors.json
+tests/run_db_auth_schema_test.sh
+tests/run_db_auth_rls_test.sh
+tests/run_signer_pg_test.sh
+webadmin/test/it_write.mjs
 
 [dnssec-key-code]
 note: key text, DNSKEY RDATA, key tag, DS digest, sign / verify and the NSEC3 hash live in src/lib/dns_dnssec_key.c; dag's SIG(0) loader (tools/dag_tsig_client.c) and sig0_sign_packet() (dns_wire.c) are callers, not copies.  A change of what a key file may contain or how a signature is formed reaches all of them and the signer.

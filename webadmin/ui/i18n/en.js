@@ -295,6 +295,7 @@ export default {
   'reason.zone-kind': 'Read only: this is not a primary zone.',
   'reason.presigned': 'Read only: the zone is signed elsewhere.',
   'reason.dnssec': 'Read only: the signer makes the DNSSEC records.',
+  'reason.zonemd': 'Read only: ZONEMD is made by the signer (zonemd) or comes with a zone file (import); the API does not write it.',
   'reason.cut': 'Read only: it has too many records to edit here (import a zone file, or use karidns-zone).',
   'reason.tagged': 'Read only: it has location or ECS tags (use karidns-zone).',
   'reason.soa': 'The SOA: the service writes the serial.',

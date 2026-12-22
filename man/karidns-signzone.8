@@ -261,13 +261,14 @@ the key directory (to open key files below it), the DS directory (\fBdsset\-\fR
 files are made as temporary files first and renamed). The parsing of the zone
 text, the signing, the check and the writing then run in the sandbox, with the
 descriptors limited by \fBcap_rights_limit()\fR. A fault in the parser cannot
-open a file or a socket while the keys are in memory. The JSON result of
-\fBsign\fR and \fBverify\fR says \fB"sandbox":"capsicum"\fR there and
-\fB"none"\fR elsewhere (Linux and macOS have no sandbox here; the program builds
-there for the unit tests and for use on a trusted host). \fBselftest\-sandbox\fR
-enters the sandbox and tries to open a file (it must fail). A zone that has an
-\fB$INCLUDE\fR line is parsed twice, once before the sandbox, to know which
-files to read.
+open a file or a socket while the keys are in memory. \fBkey dnskey\fR (0.8)
+reads its descriptor whole, then parses the key texts in the sandbox too. The
+JSON result of \fBsign\fR and \fBverify\fR, and every line of \fBkey dnskey\fR,
+says \fB"sandbox":"capsicum"\fR there and \fB"none"\fR elsewhere (Linux and
+macOS have no sandbox here; the program builds there for the unit tests and for
+use on a trusted host). \fBselftest\-sandbox\fR enters the sandbox and tries to
+open a file (it must fail). A zone that has an \fB$INCLUDE\fR line is parsed
+twice, once before the sandbox, to know which files to read.
 .SH COMMANDS
 .SS keygen
 .RS 2
@@ -313,14 +314,19 @@ BIND tools (an oracle, a way back).
 \fBkey dnskey \-\-keys\-fd N\fR reads the records of a key descriptor (the form
 of \fBsign \-\-keys\-fd\fR) and prints one JSON object per record, in their
 order: \fB{"algorithm":A,"tag":T,"flags":F,"warnings":W,"dnskey":"F 3 A
-BASE64"}\fR (the DNSKEY RDATA in presentation form and the key tag of RFC 4034
-appendix B), or \fB{"error":"..."}\fR for a key that cannot be read (an
-algorithm that is refused, a broken text, algorithm 18 without OpenSSL 3.5,
-flags without the Zone Key bit or with another bit than SEP and REVOKE). The
-message never holds key material. Exit status 0 when every record could be
-framed; a descriptor that is not records is an error. \fBkaridns\-signer\fR uses
-it for the DNSKEY RRset of a zone and the key tags of its keys, so that Node
-does no key arithmetic.
+BASE64","sandbox":S}\fR (the DNSKEY RDATA in presentation form and the key tag
+of RFC 4034 appendix B), or \fB{"error":"...","sandbox":S}\fR for a key that
+cannot be read (an algorithm that is refused, a broken text, algorithm 18
+without OpenSSL 3.5, flags without the Zone Key bit or with another bit than SEP
+and REVOKE). The message never holds key material. Exit status 0 when every
+record could be framed; a descriptor that is not records is an
+error. \fBkaridns\-signer\fR uses it for the DNSKEY RRset of a zone and the key
+tags of its keys, so that Node does no key arithmetic. The key text comes from
+the database (\fBcryptokeys.content\fR): the descriptor is read whole, the key
+types of every algorithm are fetched from OpenSSL, and the records are parsed in
+capability mode, as \fBsign\fR parses the zone (FreeBSD; \fBS\fR is
+\fB"capsicum"\fR, elsewhere and in the coverage and sanitizer builds
+\fB"none"\fR).
 .SS dsfromkey
 .RS 2
 .nf

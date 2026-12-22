@@ -1,4 +1,4 @@
-.TH KARIDNS\-ZONE 8 "2026-12-20" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-ZONE 8 "2026-12-21" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-zone.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-zone \- writes a zone file into a PowerDNS 5.1 database (\fBimport\fR)
@@ -169,7 +169,9 @@ records and nothing else, so it works with the rights of the signer role alone
 (below) and cannot change the data of the zone. In ONE transaction:
 .IP 1. 4
 The \fBRRSIG\fR, \fBNSEC\fR, \fBNSEC3\fR, \fBNSEC3PARAM\fR and \fBDNSKEY\fR
-records of the database are replaced by the file's, in the layout PowerDNS
+records of the database, and since 0.8 the \fBZONEMD\fR (RFC 8976;
+\fBkaridns\-signer\fR makes it with its option \fBzonemd\fR; also written
+\fBTYPE63\fR, \fBTYPE063\fR), are replaced by the file's, in the layout PowerDNS
 stores a presigned zone in (no \fBNSEC\fR, \fBNSEC3\fR or \fBNSEC3PARAM\fR rows,
 the chain is rebuilt by the reader; \fBordername\fR is the NSEC3 hash, or the
 reversed relative name of an NSEC zone). \fBCDS\fR and \fBCDNSKEY\fR are not
@@ -247,14 +249,14 @@ after that.
 \fBA normal import into a zone the signer signs.\fR A zone with the metadata
 \fBX\-KARIDNS\-SIGNER\fR = 1 keeps its DNSSEC records when an operator imports
 into it with a plain \fBkaridns\-zone import\fR (replace or merge): the
-\fBRRSIG\fR, \fBNSEC\fR, \fBNSEC3\fR, \fBNSEC3PARAM\fR, \fBDNSKEY\fR, \fBCDS\fR
-and \fBCDNSKEY\fR rows and the metadata \fBPRESIGNED\fR and \fBNSEC3PARAM\fR
-stay as they are, and only the other data is replaced (or merged); a file with
-DNSSEC records of its own is taken without them (the message
-\fBdb.import.signer\-zone\fR says how many were ignored). The read-back checks
-the zone without its DNSSEC records. The loader does not serve the new data
-before the signer has signed it (\fBsigner\-wait\fR); the signer notices the
-change in the change log and signs the zone again.
+\fBRRSIG\fR, \fBNSEC\fR, \fBNSEC3\fR, \fBNSEC3PARAM\fR, \fBDNSKEY\fR, \fBCDS\fR,
+\fBCDNSKEY\fR and (0.8) \fBZONEMD\fR rows and the metadata \fBPRESIGNED\fR and
+\fBNSEC3PARAM\fR stay as they are, and only the other data is replaced (or
+merged); a file with DNSSEC records of its own is taken without them (the
+message \fBdb.import.signer\-zone\fR says how many were ignored). The read-back
+checks the zone without its DNSSEC records. The loader does not serve the new
+data before the signer has signed it (\fBsigner\-wait\fR); the signer notices
+the change in the change log and signs the zone again.
 .PP
 \fBResult.\fR The text output ends with \fBZone 'x' signed: SOA serial A \-> B,
 N DNSSEC record(s) written, M removed, K record(s) updated (ordername, auth);
@@ -437,10 +439,13 @@ an error (it is not dropped as a zone file's would be).
 .IP \(bu 2
 \fBttl\fR is decimal, 0 to 2147483647 (RFC 2181 section 8). \fBtype\fR is a
 record type name or \fBTYPEnnn\fR, any case, letters, digits and \fB\-\fR. The
-types the signer owns (\fBRRSIG NSEC NSEC3 NSEC3PARAM DNSKEY CDS CDNSKEY\fR) and
-the meta types (\fBANY AXFR IXFR OPT TSIG TKEY MAILA MAILB\fR) are refused, also
-in their \fBTYPEnnn\fR spelling. \fBkaridns\-zone \-\-types\-list\fR prints the
-names a change file may use.
+types the signer owns (\fBRRSIG NSEC NSEC3 NSEC3PARAM DNSKEY CDS CDNSKEY\fR),
+\fBZONEMD\fR (0.8: no change file writes it into any zone, signed or not;
+\fBkaridns\-signer\fR makes it, \fBimport\fR takes it from a zone file) and the
+meta types (\fBANY AXFR IXFR OPT TSIG TKEY MAILA MAILB\fR) are refused, also in
+their \fBTYPEnnn\fR spelling (\fBTYPE63\fR, \fBTYPE063\fR, ...); so is a zone
+text given to \fBapply\fR that has one. \fBkaridns\-zone \-\-types\-list\fR
+prints the names a change file may use.
 .IP \(bu 2
 \fBrdata\fR is the rest of the line in the presentation format of the zone
 parser (names in it that are not absolute are relative to the zone), not empty,

@@ -34,10 +34,11 @@ void zc_free(zc_changes_t *c) {
     memset(c, 0, sizeof(*c));
 }
 
-/* the types of the signer (RFC 4034 sections 3, 4 and 5, RFC 5155, RFC 7344: the codes 46 47 48 50 51 59 60) and the meta types (RFC 6895 section 3.1: OPT 41, TKEY 249,
- * TSIG 250, IXFR 251, AXFR 252, MAILB 253, MAILA 254, ANY 255) */
+/* the types of the signer (RFC 4034 sections 3, 4 and 5, RFC 5155, RFC 7344: the codes 46 47 48 50 51 59 60), ZONEMD (RFC 8976 section 2: 63; 0.8, a user decision: the API
+ * writes it into no zone, signed or not: karidns-signer makes it with its option zonemd, a zone file brings it with import) and the meta types (RFC 6895 section 3.1: OPT 41,
+ * TKEY 249, TSIG 250, IXFR 251, AXFR 252, MAILB 253, MAILA 254, ANY 255) */
 bool zc_type_refused(const char *type) {
-    static const char *const names[] = { "RRSIG", "NSEC", "NSEC3", "NSEC3PARAM", "DNSKEY", "CDS", "CDNSKEY", "ANY", "AXFR", "IXFR", "OPT", "TSIG", "TKEY", "MAILA", "MAILB" };
+    static const char *const names[] = { "RRSIG", "NSEC", "NSEC3", "NSEC3PARAM", "DNSKEY", "CDS", "CDNSKEY", "ZONEMD", "ANY", "AXFR", "IXFR", "OPT", "TSIG", "TKEY", "MAILA", "MAILB" };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
         if (strcmp(type, names[i]) == 0) return true;
     if (strncmp(type, "TYPE", 4) == 0 && type[4]) {
@@ -48,11 +49,20 @@ bool zc_type_refused(const char *type) {
             if (v > 65535) return false;
         }
         switch (v) {
-        case 41: case 46: case 47: case 48: case 50: case 51: case 59: case 60: case 249: case 250: case 251: case 252: case 253: case 254: case 255: return true;
+        case 41: case 46: case 47: case 48: case 50: case 51: case 59: case 60: case 63: case 249: case 250: case 251: case 252: case 253: case 254: case 255: return true;
         default: return false;
         }
     }
     return false;
+}
+
+bool zc_type_is_zonemd(const char *t) {
+    if (!t) return false;
+    if (strcasecmp(t, "ZONEMD") == 0) return true;
+    if (strncasecmp(t, "TYPE", 4) != 0) return false;
+    const char *p = t + 4;
+    while (*p == '0') p++;
+    return strcmp(p, "63") == 0;
 }
 
 /* an owner: see dns_zone_changes.h.  out gets it in lower case (256 bytes).  NULL: fine, else why not */
@@ -86,7 +96,7 @@ static const char *zc_type(const char *s, size_t n, char out[33]) {
         out[i] = (char)toupper((unsigned char)s[i]);
     }
     out[n] = '\0';
-    if (zc_type_refused(out)) return "a change file does not write this type (DNSSEC types are the signer's, meta types are no data)";
+    if (zc_type_refused(out)) return "a change file does not write this type (DNSSEC types and ZONEMD are the signer's, meta types are no data)";
     return NULL;
 }
 

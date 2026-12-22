@@ -295,6 +295,7 @@ export default {
   'reason.zone-kind': '読み取り専用: プライマリゾーンではありません。',
   'reason.presigned': '読み取り専用: ゾーンは外部で署名されています。',
   'reason.dnssec': '読み取り専用: DNSSEC のレコードは signer が作ります。',
+  'reason.zonemd': '読み取り専用: ZONEMD は signer（zonemd）が作るか、ゾーンファイルの取り込み（import）で入ります。API では書けません。',
   'reason.cut': '読み取り専用: レコードが多すぎるため、ここでは編集できません (ゾーンファイルをインポートするか、karidns-zone を使ってください)。',
   'reason.tagged': '読み取り専用: ロケーションまたは ECS のタグがあります (karidns-zone を使ってください)。',
   'reason.soa': 'SOA: シリアルはサービスが書き込みます。',

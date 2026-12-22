@@ -2910,6 +2910,10 @@ static void t_changes_parser(void) {
         { "delete\n", "owner is missing" },
         { "delete www.example.test. A\nrr www.example.test. 300 A 192.0.2.1\n", "deleted here" },
         { "rr www.example.test. 300 A 192.0.2.1\ndelete www.example.test. a\n", "deleted here" },
+        /* 0.8: ZONEMD (RFC 8976), also TYPE63 / TYPE063, in a change file of any zone: the signer's or a zone file's (an rr line and a delete line) */
+        { "rr example.test. 300 ZONEMD 1 1 1 ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\n", "ZONEMD are the signer" },
+        { "rr example.test. 300 type063 \\# 6 000000010101\n", "ZONEMD are the signer" },
+        { "delete example.test. TYPE63\n", "ZONEMD are the signer" },
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         bool ok = zc_parse(bad[i].text, strlen(bad[i].text), Z, &c, err, sizeof(err));
@@ -2924,6 +2928,10 @@ static void t_changes_parser(void) {
     CHECK(!zc_parse(big, strlen(big), Z, &c, err, sizeof(err)) && strstr(err, "longer than"));
     free(big);
     CHECK(zc_type_refused("NSEC3PARAM") && zc_type_refused("TYPE250") && !zc_type_refused("TYPE65400") && !zc_type_refused("TYPE12x") && !zc_type_refused("A"));
+    /* 0.8: ZONEMD (RFC 8976) is written by no change file, in any zone; also as TYPE63, TYPE063 (zc_type_is_zonemd: the one test of import, export and apply) */
+    CHECK(zc_type_refused("ZONEMD") && zc_type_refused("TYPE63") && zc_type_refused("TYPE063") && !zc_type_refused("TYPE630") && !zc_type_refused("TYPE6"));
+    CHECK(zc_type_is_zonemd("ZONEMD") && zc_type_is_zonemd("zonemd") && zc_type_is_zonemd("TYPE63") && zc_type_is_zonemd("type0063") && !zc_type_is_zonemd("TYPE630") &&
+          !zc_type_is_zonemd("TYPE") && !zc_type_is_zonemd("TYPE6") && !zc_type_is_zonemd("ZONEMDX") && !zc_type_is_zonemd("A") && !zc_type_is_zonemd(NULL));
 }
 
 /* apply with a connection of its own: ZI_OK / ZI_FAIL / ZI_BUSY / ZI_CHANGED, -2 when the change file is refused, -1 when the options were */
@@ -3194,6 +3202,9 @@ static void t_apply_text(void) {
         "$ORIGIN example.test.\n$TTL 60\n@ IN DNSKEY 257 3 8 AwEAAcvPyrbeMXE2CxVFJhnpJAWoJJJMiqpbRVvIgN0o\n",
         "$ORIGIN example.test.\n$TTL 60\n$LOCATION-TAG office 10.0.0.0/8\nx IN A 192.0.2.1\n",
         "$ORIGIN example.test.\n$TTL 60\n@ IN CDS 1 8 2 49FD46E6C4B45C55D4AC49FD46E6C4B45C55D4AC49FD46E6C4B45C55D4AC49FD\n",
+        /* 0.8: ZONEMD, also in the generic form (the zone text of an API import or a new zone) */
+        "$ORIGIN example.test.\n$TTL 60\n@ IN ZONEMD 1 1 1 ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\n",
+        "$ORIGIN example.test.\n$TTL 60\n@ IN TYPE63 \\# 54 000000010101ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\n",
     };
     for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
         log_reset();
@@ -3207,7 +3218,13 @@ static void t_apply_text(void) {
     zi_result_free(&r);
     CHECK(apptext(&o, Z, "", NULL, &r) == ZI_FAIL);
     zi_result_free(&r);
-    CHECK(serial_of("example.test") == 14 && qn("SELECT count(*) FROM records WHERE type IN ('RRSIG', 'DNSKEY', 'CDS')") == 0);
+    CHECK(serial_of("example.test") == 14 && qn("SELECT count(*) FROM records WHERE type IN ('RRSIG', 'DNSKEY', 'CDS', 'ZONEMD', 'TYPE63')") == 0);
+    /* ...while a zone file brings a ZONEMD with import (a zone the signer does not sign: it is data there, served as it is; RFC 8976) */
+    log_reset();
+    CHECK(imp_zone(&o, "zmdplain.test", 3, "@ IN ZONEMD 3 1 1 ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\n", NULL) == ZI_OK);
+    CHECK(qn("SELECT count(*) FROM records r JOIN domains d ON d.id = r.domain_id WHERE d.name = 'zmdplain.test' AND r.type = 'ZONEMD'") == 1);
+    be_exec("DELETE FROM records WHERE domain_id = (SELECT id FROM domains WHERE name = 'zmdplain.test')");
+    be_exec("DELETE FROM domains WHERE name = 'zmdplain.test'");
 
     /* a signer zone: its DNSSEC records stay when the text replaces the rest */
     be_exec("INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains WHERE name = 'example.test'");

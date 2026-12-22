@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   relName, absName, recordLines, recordsText, parseRecordLine, rdataOf, expectOf, policyReason, editReason, zoneEditable, ttlRange, addableTypes, remaining, zonePath, datasetPath,
-  DNSSEC_TYPES, PRIMARY_KINDS, kindLabel,
+  DNSSEC_TYPES, isZonemd, PRIMARY_KINDS, kindLabel,
 } from '../ui/js/zonelib.js';
 import { createDrafts, replaceEntry, addEntry, deleteEntry, soaEntry, entryKey, rrsetOf } from '../ui/js/draft.js';
 import { segments, entryOf, placeOnEntries, placeOnFields } from '../ui/js/pointer.js';
@@ -82,6 +82,10 @@ test('why an RRset is shown but not edited', () => {
   assert.equal(editReason(rr(), zone({ presigned: true }), types), 'presigned');
   assert.equal(editReason(rr(), zone({ presigned: true, signer: true }), types), null, 'a zone the signer keeps is edited');
   assert.equal(editReason(rr({ type: 'rrsig' }), zone(), types), 'dnssec');
+  // ZONEMD (0.8): no change set takes it, in a signed zone or not
+  for (const type of ['ZONEMD', 'zonemd', 'TYPE63', 'TYPE063']) assert.equal(editReason(rr({ type }), zone(), types), 'zonemd', type);
+  assert.equal(editReason(rr({ type: 'ZONEMD' }), zone({ signer: true, presigned: true }), types), 'zonemd');
+  assert.equal(isZonemd('TYPE630'), false);
   assert.equal(editReason(rr({ tagged: true }), zone(), types), 'tagged');
   assert.equal(editReason(rr({ cut: true, record_count: 20000 }), zone(), types), 'cut');
   assert.equal(editReason(rr({ type: 'SOA' }), zone(), types), 'soa');
@@ -109,6 +113,7 @@ test('policyReason: the rules of the policy as a hint, with the first reason tha
   assert.equal(policyReason([dom], z, 'x.example.test.', 'A', 4000), 'policy', 'a TTL above the range');
   assert.equal(policyReason([dom], z, 'sub.example.test.', 'NS', 300), 'policy', 'a delegation');
   assert.equal(policyReason([{ ...dom, policy: { ...dom.policy, allowed_types: ['DNAME'] } }], z, 'x.example.test.', 'DNAME', 300), 'policy', 'a DNAME');
+  assert.equal(policyReason([{ role: 'global_master', policy: { ...POLICY, allowed_types: ['ZONEMD'] } }], z, 'example.test.', 'ZONEMD', 300), 'policy', 'ZONEMD, also where a policy lists it (0.8)');
   assert.equal(policyReason([{ role: 'domain_master', policy: { ...POLICY, apex_editable: true } }], z, 'example.test.', 'SOA', 300), 'policy', 'the SOA is for a global master');
   assert.equal(policyReason([{ role: 'global_master', policy: POLICY }], z, 'example.test.', 'SOA', 300), null);
   assert.equal(policyReason([], z, 'x.example.test.', 'A', 300), null, 'no grants known: no hint');
@@ -124,6 +129,8 @@ test('zoneEditable, ttlRange, addableTypes', () => {
   assert.equal(ttlRange([{ role: 'x' }]), null);
   assert.equal(ttlRange(undefined), null);
   assert.deepEqual(addableTypes(['A', 'SOA', 'RRSIG', 'MX', 'TXT'], [{ policy: { allowed_types: ['A', 'TXT', 'SOA'] } }]), ['A', 'TXT']);
+  assert.deepEqual(addableTypes(['A', 'ZONEMD', 'MX'], [{ policy: { allowed_types: ['A', 'ZONEMD'] } }]), ['A'], 'ZONEMD is never offered (0.8)');
+  assert.deepEqual(addableTypes(['A', 'ZONEMD', 'MX'], [{ role: 'x' }]), ['A', 'MX']);
   assert.deepEqual(addableTypes(['A', 'MX'], [{ role: 'x' }]), ['A', 'MX'], 'no policy known: the service\'s list');
   assert.deepEqual(addableTypes(null, []), []);
 });
