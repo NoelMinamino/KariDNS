@@ -9,8 +9,8 @@
 #   - tests/test_*.c that no rule or list of the Makefile names (%helper: sources that are no test of their own);
 #   - COV_BIN_OBJS against coverage-build (everything listed is built) and clean (everything listed is removed);
 #   - COV_FUZZ_BINS against COV_FUZZ_OBJS and the rules under $(COV_FUZZ_DIR);
-#   - UT_PORTABLE_ASAN_BINS is part of UT_ASAN_BINS; every FUZZ_*_TARGET and TSAN_TEST_BINS entry is removed by clean or clean-fuzz;
-#   - a name twice in one list, and a .c file that a list or rule names but that does not exist.
+#   - UT_PORTABLE_ASAN_BINS is part of UT_ASAN_BINS (UT_PORTABLE_TESTS is not checked here); every FUZZ_*_TARGET and TSAN_TEST_BINS entry is removed by clean or clean-fuzz;
+#   - a name twice in one list, and a .c file that a list or prerequisite names but that does not exist.
 #
 # Usage: perl tests/check_makefile_lists.pl [--root DIR]     (DIR: the top of a checkout; default: the one this script is in)
 # The Makefile is read as text: =, +=, ?= and $(NAME), $(NAME:old=new) are expanded; a != line has no value here.
@@ -133,7 +133,7 @@ fail('Makefile: no test_* rule found') unless @tests;
 my @ut_bins   = list('UT_BINS');
 my @asan_bins = list('UT_ASAN_BINS');
 my @cov_objs  = list('COV_BIN_OBJS');
-push @cov_objs, '-object=test_db_pgsql';    # COV_PG_OBJ (a != line): there when libpq is
+push @cov_objs, '-object=test_db_pgsql' if defined $var{COV_BIN_OBJS} && $var{COV_BIN_OBJS} =~ /\$\(COV_PG_OBJ\)/;    # COV_PG_OBJ (a != line): there when libpq is
 my %ut   = map { $_ => 1 } @ut_bins;
 my %asan = map { $_ => 1 } @asan_bins;
 my %cov  = map { /^-object=(.*)/ ? ($1 => 1) : () } @cov_objs;

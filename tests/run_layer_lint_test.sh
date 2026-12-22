@@ -129,6 +129,7 @@ LISTS="perl $ROOT/tests/check_makefile_lists.pl"
 OUT=$($LISTS 2>&1) && ok "this tree: $OUT" || bad "the Makefile lists of this tree disagree: $OUT"
 mkdir "$T/lists"
 { find src tools tests -name '*.c'; echo tests/run_all_suite.sh; echo Makefile; } | tar -cf - -T - | tar -xf - -C "$T/lists"
+OUT=$($LISTS --root "$T/lists" 2>&1) && ok "the scratch copy passes before a mutation" || bad "the scratch copy failed before a mutation: $OUT"
 expect_list_fail() {  # expect_list_fail "what" PERL-SUBSTITUTION PATTERN
     perl -pe "$2" Makefile > "$T/lists/Makefile"
     OUT=$($LISTS --root "$T/lists" 2>&1); RC=$?

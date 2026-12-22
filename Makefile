@@ -334,8 +334,8 @@ $(ALL_C:.c=.o) $(ALL_C:.c=.uta.o) $(ALL_C:.c=.utn.o) $(ALL_C:.c=.fz.o) $(ALL_C:.
 %.o: %.c
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-# The objects are built by the suffix rule above.  The headers of dag's objects are listed for a make that does not read the .d files
-# (GNU make 3.81 of macOS, see DEPFLAGS above).
+# The objects are built by the suffix rule above.  The main tools/ headers of dag's objects are listed for a make that does not read the .d files
+# (GNU make 3.81 of macOS, see DEPFLAGS above); run make clean after other header changes.
 tools/dag.o: tools/dag.c tools/dag_internal.h tools/dag_plus_opts.h tools/dag_output_yaml.h tools/dag_batch.h tools/dag_axfr_client.h tools/dag_trace.h tools/dag_iter.h tools/dag_tsig_client.h tools/dag_edns_client.h tools/dag_transport.h
 tools/dag_output_yaml.o: tools/dag_output_yaml.c tools/dag_output_yaml.h tools/dag_internal.h
 tools/dag_batch.o: tools/dag_batch.c tools/dag_batch.h tools/dag_internal.h tools/dag_plus_opts.h
