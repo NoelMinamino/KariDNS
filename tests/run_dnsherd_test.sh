@@ -221,8 +221,8 @@ run -s "$S1" -n www.example.test -N 50 -Q 200 -c 10 --tcp
 want "--tcp" ok=50 udp=0 tcp=50
 run -s "127.0.0.1:$PX" -n www.example.test -N 3 -c 3 --tcp -Q 50
 [ "$RC" -eq 1 ] && [ "$(j net_errors)" = 9 ] || fail "TCP to a closed port: exit $RC $(cat "$OUT")"
-# the broadcast address: the system refuses the socket, as this host's error (Linux) or the network's (FreeBSD); nothing is sent
-run -s 255.255.255.255:53 -n www.example.test -N 2 -c 2 -Q 50
+# loopback source to a non-loopback destination (RFC 1122): the kernel refuses connect() (Linux EINVAL) or send() (FreeBSD EADDRNOTAVAIL); nothing is sent
+run --bind-addrs 127.0.0.1 -s 192.0.2.1:53 -n www.example.test -N 2 -c 2 -Q 50
 [ "$RC" -eq 1 ] && [ $(($(j local_errors) + $(j net_errors))) -ge 2 ] && [ "$(j failed)" = 2 ] && [ "$(j queries)" = 0 ] || fail "a send that this host refuses: exit $RC $(cat "$OUT")"
 echo "ok: TC goes to TCP at the same server, --tcp, a refused connection"
 
