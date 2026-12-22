@@ -360,7 +360,7 @@ enrollment: ftk_* = KL(PRK_E, "frag i2r" / "frag r2i", eid, 48)
 - The input is public-key material that both sides store already. No new secret is created, stored or distributed, so there is still no long-term PSK (R2).
 - **What it gives:** an attacker who does not know *both* public keys cannot **forge** a datagram, that is, make one with contents, timestamp, `hs_id` or index of its own choice that passes the check.
 - **What it does not give:**
-  - **Protection against copies.** An observer can copy genuine datagrams as they pass and send them from other source addresses. Their tags are valid. Until `last_ts` advances (S10), such copies occupy slots, and a complete copied HS1 that arrives first is verified and answered (L2). The check is stateless and cannot know the source address in advance.
+  - **Protection against copies.** An observer can copy genuine datagrams as they pass and send them from other source addresses. Their tags are valid. Until `last_ts` advances (S10), such copies occupy slots, and a complete copied HS1 that arrives first is verified and answered (L2). For EN1 specifically (Appendix B #12), copies whose timestamp stays within `W` still pass S4 into S5–S9 so a legitimate client cannot be silenced by an attacker advancing `last_ts`, which means an on-path observer can spend the enrollment window's tag/verify budget (bounded by section 8.3; fail-closed). The check is stateless and cannot know the source address in advance.
   - **Authentication.** A party that once held both keys (for example a WebAdmin backup thief) can compute the tag. The budgets in section 8 are set for that attacker.
 
 ### 6.7 Randomness
@@ -494,7 +494,7 @@ The endpoint never sends an error, a version hint, a cookie, a reset or an ICMP 
 | Attacker | Gets as far as | Cost per datagram |
 |---|---|---|
 | A0 off-path, knows nothing | S1 or S2 (a locator is 128 random bits) | one `recvmsg`, ~1.5 us |
-| A1 on-path observer, knows a locator, no public keys | with invented datagrams: S5 (tag fails). **With copies of genuine datagrams that it sees before `last_ts` advances: S6 to S15, once per genuine HS1** (L2) | + ~5 us; one handshake that the peer has signed |
+| A1 on-path observer, knows a locator, no public keys | with invented datagrams: S5 (tag fails). **With copies of genuine datagrams that it sees before `last_ts` advances: S6 to S15, once per genuine HS1** (L2); for EN1 within `W`, copies also reach S5–S9 up to the window's tag/verify budget (Appendix B #12) | + ~5 us; one handshake that the peer has signed |
 | A2 knows both public keys of a pair (old backup, stolen client files without the seed) | S9 (signature fails) | + 322 us per **six** datagrams |
 | A3 a real peer with its key | everything, within its rights and the budgets per peer of 8.3 | ~2.2 ms per handshake |
 

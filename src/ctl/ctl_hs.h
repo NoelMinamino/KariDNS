@@ -93,6 +93,9 @@ enum { CTL_LOG_CRIT = 0, CTL_LOG_ERROR = 1, CTL_LOG_WARNING = 2, CTL_LOG_NOTICE 
 typedef struct {
     ctl_send_fn send;
     bool (*allowed)(void *arg, const ctl_addr_t *src);           /* allow-from (S3); NULL: everyone */
+    /* save_peers / save_server MUST write to a temp file + fsync + atomic rename (and fsync dir):
+     * returning an error MUST mean the previous on-disk file is still intact (never report failure
+     * after the new file has already replaced the old one, e.g. on post-rename dir fsync). */
     int (*save_peers)(void *arg);                                /* writes r->peer, r->loc, r->revoked, durably */
     int (*save_server)(void *arg, const uint8_t *seed, const uint8_t *next);      /* server.key; next NULL: none */
     ctl_replay_write_fn write_replay;
