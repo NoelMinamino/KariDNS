@@ -24,6 +24,14 @@
 #define DIFF_DNSSEC_NSEC     (1U << 11)
 #define DIFF_CNAME_CHAIN     (1U << 12)
 
+/* Differences that the defaults of BIND 9.20 and KariDNS make (docs/dag_replay.md "Known BIND differences").  They say what a difference is; the
+ * DIFF_* flags stay set. */
+#define KNOWN_BIND_AUTHORITY  (1U << 0)   /* minimal-responses: NS records of the authority section on one side only */
+#define KNOWN_BIND_ADDITIONAL (1U << 1)   /* minimal-responses: addresses of the additional section on one side only */
+#define KNOWN_BIND_ANY        (1U << 2)   /* minimal-any: the RFC 8482 answer on one side only */
+#define KNOWN_BIND_EDNS       (1U << 3)   /* the EDNS payload size, an EDE option (RFC 8914), a COOKIE on one side only */
+#define KNOWN_BIND_COUNT 4
+
 typedef struct {
     bool match;
     uint32_t diff_flags; // Bitmask of DIFF_*
@@ -36,6 +44,12 @@ typedef struct {
     bool dnssec_rrsig_diff;
     bool dnssec_nsec_diff;
     bool cname_chain_diff;
+    bool incomparable;    // no answer or an unreadable one: neither a match nor a mismatch
+    bool form_only;       // match, but the bytes differ (record order, compression, case of names)
+    uint32_t known_flags; // Bitmask of KNOWN_BIND_*
+    bool known_only;      // known_flags explain every difference
+    bool ttl_diff;        // the same record with another TTL
+    bool ttl_only;        // nothing but TTLs differs
     char diff_desc[512];
 } diff_result_t;
 

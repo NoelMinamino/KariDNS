@@ -11,7 +11,7 @@
 . "$(dirname "$0")/lib_proc.sh"
 set -e
 
-# Comparison mode exit status: 1 when a mismatch was found, 0 otherwise.
+# Comparison mode exit status: 1 when a mismatch or a pair that could not be compared was found, 0 otherwise.
 check_replay_rc() {
     _name="$1"; _out="$2"; _rc="$3"
     _mm=$(printf '%s\n' "$_out" | sed -n -e 's/.*"mismatched_queries": \([0-9]*\).*/\1/p' \
@@ -20,12 +20,18 @@ check_replay_rc() {
         echo "FAIL: $_name: no mismatch count in the report"
         exit 1
     fi
-    if [ "$_mm" -gt 0 ]; then _want=1; else _want=0; fi
-    if [ "$_rc" -ne "$_want" ]; then
-        echo "FAIL: $_name: exit status $_rc, expected $_want (mismatched=$_mm)"
+    _ic=$(printf '%s\n' "$_out" | sed -n -e 's/.*"incomparable": { "total": \([0-9]*\).*/\1/p' \
+                                      -e 's/.*Incomparable pairs: \([0-9]*\).*/\1/p' | head -n 1)
+    if [ -z "$_ic" ]; then
+        echo "FAIL: $_name: no incomparable count in the report"
         exit 1
     fi
-    echo "  PASS: $_name exit status $_rc (mismatched=$_mm)"
+    if [ "$_mm" -gt 0 ] || [ "$_ic" -gt 0 ]; then _want=1; else _want=0; fi
+    if [ "$_rc" -ne "$_want" ]; then
+        echo "FAIL: $_name: exit status $_rc, expected $_want (mismatched=$_mm incomparable=$_ic)"
+        exit 1
+    fi
+    echo "  PASS: $_name exit status $_rc (mismatched=$_mm incomparable=$_ic)"
 }
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -463,6 +469,20 @@ if echo "$OUT11_DNSTAP" | grep -q '"total_queries": 2' && echo "$OUT11_DNSTAP" |
     echo "  PASS: dnstap Frame Streams replay preserved and reproduced UDP and TCP transports."
 else
     echo "FAIL: dnstap Frame Streams replay protocol reproduction failed."
+    exit 1
+fi
+
+# 16. Test 12: two servers that do not answer are not "identical" (the slow mock servers of test 10b are gone: nothing listens there)
+echo "[+] Test 12: no answer from either server..."
+wait "$SLOW_PID1" "$SLOW_PID2" 2>/dev/null || true
+echo "sec.example.com A" > "$TMP_DIR/q_silent.txt"
+RC_OUT12=0
+OUT12=$(./dag --replay "$TMP_DIR/q_silent.txt" --server1 "127.0.0.1:$PORT3" --server2 "127.0.0.1:$PORT4" --timeout-ms 500 --output json) || RC_OUT12=$?
+check_replay_rc "OUT12" "$OUT12" "$RC_OUT12"
+if [ "$RC_OUT12" -eq 1 ] && echo "$OUT12" | grep -q '"compared": 0,' && echo "$OUT12" | grep -q '"no_answer": 1,'; then
+    echo "  PASS: the pair is incomparable, exit status 1."
+else
+    echo "FAIL: no answer from either server: exit $RC_OUT12: $OUT12"
     exit 1
 fi
 

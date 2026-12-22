@@ -11,7 +11,7 @@
 . "$(dirname "$0")/lib_proc.sh"
 set -e
 
-# Comparison mode exit status: 1 when a mismatch was found, 0 otherwise.
+# Comparison mode exit status: 1 when a mismatch or a pair that could not be compared was found, 0 otherwise.
 check_replay_rc() {
     _name="$1"; _out="$2"; _rc="$3"
     _mm=$(printf '%s\n' "$_out" | sed -n -e 's/.*"mismatched_queries": \([0-9]*\).*/\1/p' \
@@ -20,12 +20,18 @@ check_replay_rc() {
         echo "FAIL: $_name: no mismatch count in the report"
         exit 1
     fi
-    if [ "$_mm" -gt 0 ]; then _want=1; else _want=0; fi
-    if [ "$_rc" -ne "$_want" ]; then
-        echo "FAIL: $_name: exit status $_rc, expected $_want (mismatched=$_mm)"
+    _ic=$(printf '%s\n' "$_out" | sed -n -e 's/.*"incomparable": { "total": \([0-9]*\).*/\1/p' \
+                                      -e 's/.*Incomparable pairs: \([0-9]*\).*/\1/p' | head -n 1)
+    if [ -z "$_ic" ]; then
+        echo "FAIL: $_name: no incomparable count in the report"
         exit 1
     fi
-    echo "  PASS: $_name exit status $_rc (mismatched=$_mm)"
+    if [ "$_mm" -gt 0 ] || [ "$_ic" -gt 0 ]; then _want=1; else _want=0; fi
+    if [ "$_rc" -ne "$_want" ]; then
+        echo "FAIL: $_name: exit status $_rc, expected $_want (mismatched=$_mm incomparable=$_ic)"
+        exit 1
+    fi
+    echo "  PASS: $_name exit status $_rc (mismatched=$_mm incomparable=$_ic)"
 }
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
