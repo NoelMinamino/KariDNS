@@ -48,6 +48,58 @@ static void test_fi_dag_replay_mode_stub(void) {
     assert(rc == 1);
 }
 
+/* --replay --compare-recorded that cannot get its buffers ends with 1 (every message was dropped and the status was 0) */
+static void test_fi_dag_replay_no_memory(void) {
+    static const uint8_t pcap[] = {
+        0xa1, 0xb2, 0xc3, 0xd4, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0, 101,   /* LINKTYPE_RAW, one query without a response */
+        0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 47, 0, 0, 0, 47,
+        0x45, 0, 0, 47, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2, 0x30, 0x39, 0, 53, 0, 27, 0, 0,
+        0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'x', 0, 0, 1, 0, 1,
+    };
+    const char *tmp = getenv("TMPDIR");
+    char path[128];
+    snprintf(path, sizeof(path), "%.90s/fi_dag_replay.XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    ssize_t w = write(fd, pcap, sizeof(pcap));
+    assert(w == (ssize_t)sizeof(pcap));
+    close(fd);
+    char *argv[] = { (char*)"dag", (char*)"--replay", path, (char*)"--server1", (char*)"127.0.0.1:9", (char*)"--compare-recorded", NULL };
+    fi_reset();
+    int rc = run_replay_mode(6, argv);
+    unsigned total = fi_count(FI_ALLOC);
+    assert(rc == 0 && total >= 5);   /* the arguments, the queue, the I/O buffer, the pair table, the TCP streams */
+    for (unsigned n = 1; n <= total; n++) {
+        fi_reset();
+        fi_arm_nth(FI_ALLOC, n);
+        rc = run_replay_mode(6, argv);
+        if (rc != 1) printf("allocation %u of %u failed: exit status %d\n", n, total, rc);
+        assert(rc == 1);
+    }
+    fi_reset();
+    unlink(path);
+}
+
+/* a comparison without memory is incomparable for that reason, also for the same octets, and never malformed */
+static void test_fi_dag_replay_diff_no_memory(void) {
+    static const uint8_t m[] = {
+        0, 1, 0x84, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 'x', 0, 0, 2, 0, 1,
+        0xC0, 12, 0, 2, 0, 1, 0, 0, 1, 0x2C, 0, 4, 1, 'n', 0xC0, 12,
+    };
+    diff_result_t d;
+    fi_reset();
+    diff_dns_responses(m, sizeof(m), m, sizeof(m), false, &d);
+    unsigned total = fi_count(FI_ALLOC);
+    assert(d.match && !d.out_of_memory && total == 4);
+    for (unsigned n = 1; n <= total; n++) {
+        fi_reset();
+        fi_arm_nth(FI_ALLOC, n);
+        diff_dns_responses(m, sizeof(m), m, sizeof(m), false, &d);
+        assert(!d.match && d.incomparable && d.out_of_memory && !strstr(d.diff_desc, "Malformed"));
+    }
+    fi_reset();
+}
+
 static void test_fi_dag_ldnsz_payload(void) {
     uint8_t dummy[64];
     memset(dummy, 0xAB, sizeof(dummy));
@@ -193,6 +245,8 @@ static void test_fi_dag_formatters_and_helpers(void) {
 int main(void) {
     printf("[*] Running test_fi_dag...\n");
     test_fi_dag_replay_mode_stub();
+    test_fi_dag_replay_no_memory();
+    test_fi_dag_replay_diff_no_memory();
     test_fi_dag_ldnsz_payload();
     test_fi_dag_formatters_and_helpers();
     test_fi_dag_build_packet();

@@ -23,6 +23,7 @@
 #define DIFF_DNSSEC_RRSIG    (1U << 10)
 #define DIFF_DNSSEC_NSEC     (1U << 11)
 #define DIFF_CNAME_CHAIN     (1U << 12)
+#define DIFF_QUESTION        (1U << 13)
 
 /* Differences that the defaults of BIND 9.20 and KariDNS make (docs/dag_replay.md "Known BIND differences").  They say what a difference is; the
  * DIFF_* flags stay set. */
@@ -45,6 +46,7 @@ typedef struct {
     bool dnssec_nsec_diff;
     bool cname_chain_diff;
     bool incomparable;    // no answer or an unreadable one: neither a match nor a mismatch
+    bool out_of_memory;   // incomparable for want of memory, not for what the answers are
     bool form_only;       // match, but the bytes differ (record order, compression, case of names)
     uint32_t known_flags; // Bitmask of KNOWN_BIND_*
     bool known_only;      // known_flags explain every difference

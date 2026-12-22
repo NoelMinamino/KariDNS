@@ -124,10 +124,10 @@ bool parse_dnstap_data_frame_ex(const uint8_t *data, size_t len, uint8_t *out_dn
 
     if (!m.query_msg || m.query_msg_len < 12 || m.query_msg_len > DNSTAP_REPLAY_WIRE_MAX) return false;
 
-    // Must be a query (QR == 0) and have at least 1 question
+    // Must be a request (QR == 0); an ordinary query (opcode 0) must have at least 1 question. Another opcode may have none
+    // (a DSO message, RFC 8490 section 5.4): the caller tells them apart
     if ((m.query_msg[2] & 0x80) != 0) return false;
-    uint16_t qdcount = ((uint16_t)m.query_msg[4] << 8) | m.query_msg[5];
-    if (qdcount == 0) return false;
+    if ((m.query_msg[2] & 0x78) == 0 && m.query_msg[4] == 0 && m.query_msg[5] == 0) return false;
 
     memcpy(out_dns, m.query_msg, m.query_msg_len);
     *out_dns_len = m.query_msg_len;

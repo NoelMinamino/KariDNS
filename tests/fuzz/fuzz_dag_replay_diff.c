@@ -32,7 +32,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     // Test identical responses (reflexivity test)
     diff_dns_responses(data, size, data, size, ignore_ttl, &diff);
-    if (diff.match == diff.incomparable) abort();
+    if (diff.match == diff.incomparable || diff.form_only) abort();
 
     // Test degenerate/NULL inputs
     diff_dns_responses(NULL, 0, data, size, ignore_ttl, &diff);

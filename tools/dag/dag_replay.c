@@ -89,6 +89,7 @@ typedef struct {
 typedef struct {
     uint64_t total_compared;
     uint64_t identical;
+    uint64_t question_mismatches;
     uint64_t rcode_mismatches;
     uint64_t flags_mismatches;
     uint64_t ancount_mismatches;
@@ -108,6 +109,7 @@ typedef struct {
     /* pairs that were not compared; not in total_compared */
     uint64_t incomparable_silent;    /* neither side answered */
     uint64_t incomparable_malformed; /* an answer that cannot be read */
+    uint64_t incomparable_nomem;     /* the comparison ran out of memory: says nothing about the answers */
 } diff_stats_t;
 
 typedef struct {
@@ -209,8 +211,9 @@ bool parse_pcap_packet_ex(const uint8_t *data, size_t len, uint32_t linktype,
 
     if (dns_len < 12 || dns_len > MAX_REPLAY_PACKET_LEN) return false;
     if ((dns_data[2] & 0x80) != 0) return false; // QR=0 only
-    uint16_t qdcount = ((uint16_t)dns_data[4] << 8) | dns_data[5];
-    if (qdcount == 0) return false;
+    /* a query without a question has nothing to compare; another opcode is passed on whatever its QDCOUNT (0 in a DSO message, RFC 8490 5.4):
+     * the caller counts it (replay_skip_opcode()) */
+    if ((dns_data[2] & 0x78) == 0 && dns_data[4] == 0 && dns_data[5] == 0) return false;
 
     memcpy(out_dns, dns_data, dns_len);
     *out_dns_len = dns_len;
@@ -222,8 +225,8 @@ bool parse_pcap_packet(const uint8_t *data, size_t len, uint32_t linktype, uint8
 }
 
 /* A record in the form the comparison uses: the owner in wire format, uncompressed and in lower case (RFC 4343), and the whole RDATA.  rdata points
- * into the message, or to `owned` when the RDATA holds names: those are written out in lower case as well, so that two messages that differ in
- * compression (RFC 1035 4.1.4) or in the case of a name compare equal. */
+ * into the message, or to `owned` when the RDATA holds names: those are written out too, so that two messages that differ in compression (RFC 1035
+ * 4.1.4) compare equal, and in lower case for the types whose canonical form has them so (RFC 4034 6.2 as corrected by RFC 6840 5.1: not NSEC). */
 typedef enum { RR_SAME = 0, RR_TTL, RR_ONLY } rr_mark_t;   /* in both messages / in both with another TTL / in this message only */
 
 typedef struct {
@@ -260,8 +263,11 @@ typedef struct {
 enum { SEC_ANSWER = 0, SEC_AUTHORITY, SEC_ADDITIONAL, SEC_COUNT };
 
 typedef struct {
-    uint16_t qtype;                      /* of the only question, else 0 */
+    uint16_t qtype, qclass;              /* of the only question, else 0 */
+    size_t qname_len;                    /* the same */
+    uint8_t qname[255];
     replay_section_t sec[SEC_COUNT];
+    unsigned opt_count;                  /* OPT records in all sections */
     replay_edns_t edns;
 } replay_msg_t;
 
@@ -269,40 +275,42 @@ typedef enum { PARSE_OK = 0, PARSE_MALFORMED, PARSE_NOMEM } parse_status_t;
 
 static inline uint16_t rd_u16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
 
-/* The name at offset, uncompressed and in lower case, to out[0..cap); read by expand_wire_name_to_buffer() (dns_wire.c: at most 128 compression
- * pointers and 255 octets per name).  Its length, 0: not a name.  *next_offset (may be NULL): after it. */
-static size_t replay_name(const uint8_t *pkt, size_t pkt_len, size_t offset, size_t *next_offset, uint8_t *out, size_t cap) {
+/* The name at offset, uncompressed and (downcase) in lower case, to out[0..cap); read by expand_wire_name_to_buffer() (dns_wire.c: at most 128
+ * compression pointers and 255 octets per name).  Its length, 0: not a name.  *next_offset: after it. */
+static size_t replay_name(const uint8_t *pkt, size_t pkt_len, size_t offset, size_t *next_offset, uint8_t *out, size_t cap, bool downcase) {
     char text[DNS_NAME_TEXT_SIZE];
     size_t next = 0;
     if (expand_wire_name_to_buffer(pkt, pkt_len, offset, &next, text, sizeof(text)) < 0) return 0;
-    long n = write_uncompressed_name_ext(out, 0, cap, text, true);
+    long n = write_uncompressed_name_ext(out, 0, cap, text, downcase);
     if (n <= 0) return 0;
-    if (next_offset) *next_offset = next;
+    *next_offset = next;
     return (size_t)n;
 }
 
-/* The RDATA pkt[off .. off + rdlen) of rr: as it is, or a copy with its names (dns_rdata_name_row()) written out in lower case.  RDATA whose names
- * cannot be read is compared as it is.  false: out of memory. */
-static bool replay_rdata(const uint8_t *pkt, size_t off, size_t rdlen, replay_rr_t *rr) {
+/* The RDATA pkt[off .. off + rdlen) of rr: as it is, or a copy with its names (dns_rdata_name_row()) written out, in lower case only for the types
+ * with DNS_RDN_DOWNCASE.  A name that is missing or cannot be read makes the message malformed. */
+static parse_status_t replay_rdata(const uint8_t *pkt, size_t off, size_t rdlen, replay_rr_t *rr) {
     const size_t end = off + rdlen;
     rr->rdata = pkt + off;
     rr->rdlen = rdlen;
     const dns_rdata_name_layout_t *row = dns_rdata_name_row(rr->type);
-    size_t lead = row ? dns_rdata_names_off(row, pkt + off, rdlen) : (size_t)-1;
-    if (lead == (size_t)-1 || lead >= rdlen) return true;
+    if (!row) return PARSE_OK;
+    const size_t lead = dns_rdata_names_off(row, pkt + off, rdlen);
+    if (lead == (size_t)-1 && rr->type == 38 && rdlen > 0 && pkt[off] == 0) return PARSE_OK;   /* A6 with prefix length 0: no name (RFC 2874 3.1.1) */
+    if (lead == (size_t)-1 || lead >= rdlen) return PARSE_MALFORMED;
 
     const size_t cap = rdlen + (size_t)row->nnames * 255;
     uint8_t *buf = malloc(cap);
-    if (!buf) return false;
+    if (!buf) return PARSE_NOMEM;
     memcpy(buf, pkt + off, lead);
     size_t w = lead, p = off + lead;
     for (unsigned k = 0; k < row->nnames; k++) {
         size_t next = 0;
         /* (a pointer may lead anywhere before the end of the RDATA: the names of a message are compressed to what comes before them) */
-        size_t n = p < end ? replay_name(pkt, end, p, &next, buf + w, cap - w) : 0;
+        size_t n = replay_name(pkt, end, p, &next, buf + w, cap - w, (row->flags & DNS_RDN_DOWNCASE) != 0);
         if (n == 0) {
             free(buf);
-            return true;
+            return PARSE_MALFORMED;
         }
         w += n;
         p = next;
@@ -311,10 +319,11 @@ static bool replay_rdata(const uint8_t *pkt, size_t off, size_t rdlen, replay_rr
     rr->owned = buf;
     rr->rdata = buf;
     rr->rdlen = w + (end - p);
-    return true;
+    return PARSE_OK;
 }
 
-static void parse_opt_record(const uint8_t *rd, size_t rdlen, uint16_t class_code, uint32_t ttl, replay_edns_t *e) {
+/* false: the options do not fill the RDATA exactly (RFC 6891 6.1.2) */
+static bool parse_opt_record(const uint8_t *rd, size_t rdlen, uint16_t class_code, uint32_t ttl, replay_edns_t *e) {
     memset(e, 0, sizeof(*e));
     e->present = true;
     e->udp_payload_size = class_code;
@@ -323,11 +332,12 @@ static void parse_opt_record(const uint8_t *rd, size_t rdlen, uint16_t class_cod
     e->do_bit = (ttl & 0x8000) != 0;
     e->opts = rd;
     e->opts_len = rdlen;
-    for (size_t o = 0; o + 4 <= rdlen; ) {
+    size_t o = 0;
+    while (o + 4 <= rdlen) {
         uint16_t code = rd_u16(rd + o);
         size_t len = rd_u16(rd + o + 2);
         o += 4;
-        if (o + len > rdlen) break;
+        if (o + len > rdlen) return false;
         if (code == 10 /* COOKIE */) {
             e->has_cookie = true;
         } else if (code == 8 /* ECS */) {
@@ -337,11 +347,14 @@ static void parse_opt_record(const uint8_t *rd, size_t rdlen, uint16_t class_cod
         }
         o += len;
     }
+    return o == rdlen;
 }
 
-/* The records of one section, *offset moved past them.  The OPT record of the additional section goes to edns, not into the section. */
-static parse_status_t parse_section_rrs(const uint8_t *pkt, size_t pkt_len, size_t *offset, uint16_t count,
-                                        replay_section_t *sec, replay_edns_t *edns) {
+/* The records of section s of the message, *offset moved past them.  The OPT record of the additional section goes to m->edns, not into the
+ * section; a second one anywhere in the message, or one whose owner is not the root, is malformed (RFC 6891 6.1.1, 6.1.2). */
+static parse_status_t parse_section_rrs(const uint8_t *pkt, size_t pkt_len, size_t *offset, int s, replay_msg_t *m) {
+    const uint16_t count = rd_u16(pkt + 6 + 2 * s);
+    replay_section_t *sec = &m->sec[s];
     size_t cur = *offset;
     if (count == 0) return PARSE_OK;
     if (count > (pkt_len - cur) / 11) return PARSE_MALFORMED;   /* (a record has 11 octets at the least: this bounds the allocation too) */
@@ -350,7 +363,7 @@ static parse_status_t parse_section_rrs(const uint8_t *pkt, size_t pkt_len, size
 
     for (uint16_t i = 0; i < count; i++) {
         replay_rr_t *rr = &sec->rr[sec->n];
-        rr->name_len = replay_name(pkt, pkt_len, cur, &cur, rr->name, sizeof(rr->name));
+        rr->name_len = replay_name(pkt, pkt_len, cur, &cur, rr->name, sizeof(rr->name), true);
         if (rr->name_len == 0 || cur + 10 > pkt_len) return PARSE_MALFORMED;
         rr->type = rd_u16(pkt + cur);
         rr->class_code = rd_u16(pkt + cur + 2);
@@ -358,10 +371,12 @@ static parse_status_t parse_section_rrs(const uint8_t *pkt, size_t pkt_len, size
         size_t rdlen = rd_u16(pkt + cur + 8);
         cur += 10;
         if (cur + rdlen > pkt_len) return PARSE_MALFORMED;
-        if (edns && rr->type == 41 /* OPT */) {
-            parse_opt_record(pkt + cur, rdlen, rr->class_code, rr->ttl, edns);
+        if (rr->type == 41 /* OPT */ && (++m->opt_count > 1 || rr->name_len != 1)) return PARSE_MALFORMED;
+        if (rr->type == 41 && s == SEC_ADDITIONAL) {
+            if (!parse_opt_record(pkt + cur, rdlen, rr->class_code, rr->ttl, &m->edns)) return PARSE_MALFORMED;
         } else {
-            if (!replay_rdata(pkt, cur, rdlen, rr)) return PARSE_NOMEM;
+            parse_status_t p = replay_rdata(pkt, cur, rdlen, rr);
+            if (p != PARSE_OK) return p;
             sec->n++;
         }
         cur += rdlen;
@@ -377,17 +392,38 @@ static void replay_msg_free(replay_msg_t *m) {
     }
 }
 
-/* The offset after the question section, 0 when it cannot be read. */
-static size_t parse_questions(const uint8_t *pkt, size_t pkt_len, uint16_t *qtype) {
-    uint16_t qd = rd_u16(pkt + 4);
+/* The offset after the question section, 0 when it cannot be read or ends before its last question. */
+static size_t parse_questions(const uint8_t *pkt, size_t pkt_len, replay_msg_t *m) {
+    const uint16_t qd = rd_u16(pkt + 4);
     size_t off = 12;
-    for (uint16_t i = 0; i < qd && off < pkt_len; i++) {
+    for (uint16_t i = 0; i < qd; i++) {
         uint8_t name[255];
-        if (replay_name(pkt, pkt_len, off, &off, name, sizeof(name)) == 0 || off + 4 > pkt_len) return 0;
-        if (qd == 1) *qtype = rd_u16(pkt + off);
+        const size_t n = replay_name(pkt, pkt_len, off, &off, name, sizeof(name), true);
+        if (n == 0 || off + 4 > pkt_len) return 0;
+        if (qd == 1) {
+            memcpy(m->qname, name, n);
+            m->qname_len = n;
+            m->qtype = rd_u16(pkt + off);
+            m->qclass = rd_u16(pkt + off + 2);
+        }
         off += 4;
     }
     return off;
+}
+
+/* The same questions (count, name without case, type, class) in the same order?  parse_questions() read both sections before. */
+static bool questions_equal(const uint8_t *p1, size_t l1, const uint8_t *p2, size_t l2) {
+    const uint16_t qd = rd_u16(p1 + 4);
+    if (qd != rd_u16(p2 + 4)) return false;
+    size_t o1 = 12, o2 = 12;
+    for (uint16_t i = 0; i < qd; i++) {
+        uint8_t n1[255], n2[255];
+        const size_t n = replay_name(p1, l1, o1, &o1, n1, sizeof(n1), true);
+        if (n != replay_name(p2, l2, o2, &o2, n2, sizeof(n2), true) || memcmp(n1, n2, n) != 0 || memcmp(p1 + o1, p2 + o2, 4) != 0) return false;
+        o1 += 4;
+        o2 += 4;
+    }
+    return true;
 }
 
 /* The length of the valid UTF-8 sequence (RFC 3629: shortest form, no surrogates, nothing above U+10FFFF) at p, 0 when there is none. */
@@ -478,11 +514,21 @@ static uint16_t data_type(const replay_rr_t *rr) {
     return rr->type == 46 && rr->rdlen >= 2 ? rd_u16(rr->rdata) : rr->type;
 }
 
-/* Is the owner of rr the target of an NS record of the authority section? */
-static bool is_ns_target(const replay_rr_t *rr, const replay_section_t *auth) {
+/* Is the owner of rr the target of an NS record of the authority section (only_here: of one that the other message does not have)? */
+static bool is_ns_target(const replay_rr_t *rr, const replay_section_t *auth, bool only_here) {
     for (size_t i = 0; i < auth->n; i++) {
         const replay_rr_t *ns = &auth->rr[i];
-        if (ns->type == 2 && ns->rdlen == rr->name_len && memcmp(ns->rdata, rr->name, rr->name_len) == 0) return true;
+        if (ns->type == 2 && (!only_here || ns->mark == RR_ONLY) && ns->rdlen == rr->name_len && memcmp(ns->rdata, rr->name, rr->name_len) == 0) return true;
+    }
+    return false;
+}
+
+/* Has the section an address record (A, AAAA, or an RRSIG of one), of the owner of `of` unless that is NULL? */
+static bool is_address(const replay_rr_t *rr) { return data_type(rr) == 1 || data_type(rr) == 28; }
+static bool has_address(const replay_section_t *s, const replay_rr_t *of) {
+    for (size_t i = 0; i < s->n; i++) {
+        const replay_rr_t *rr = &s->rr[i];
+        if (is_address(rr) && (!of || (rr->name_len == of->name_len && memcmp(rr->name, of->name, of->name_len) == 0))) return true;
     }
     return false;
 }
@@ -496,7 +542,7 @@ static uint32_t marked_record_flags(const replay_msg_t *m, const replay_msg_t *o
         if (rr->type == 46 /* RRSIG */) flags |= DIFF_DNSSEC_RRSIG;
         else if (rr->type == 47 /* NSEC */ || rr->type == 50 /* NSEC3 */) flags |= DIFF_DNSSEC_NSEC;
         else if (sec == SEC_ADDITIONAL && !(flags & DIFF_GLUE_MISSING) && (rr->type == 1 /* A */ || rr->type == 28 /* AAAA */) &&
-                 (is_ns_target(rr, &m->sec[SEC_AUTHORITY]) || is_ns_target(rr, &o->sec[SEC_AUTHORITY]))) flags |= DIFF_GLUE_MISSING;
+                 (is_ns_target(rr, &m->sec[SEC_AUTHORITY], false) || is_ns_target(rr, &o->sec[SEC_AUTHORITY], false))) flags |= DIFF_GLUE_MISSING;
     }
     return flags;
 }
@@ -506,8 +552,7 @@ static const uint8_t *edns_next_other(const replay_edns_t *e, size_t *off, bool 
     while (*off + 4 <= e->opts_len) {
         const uint8_t *opt = e->opts + *off;
         uint16_t code = rd_u16(opt);
-        *len = 4 + (size_t)rd_u16(opt + 2);
-        if (*off + *len > e->opts_len) break;
+        *len = 4 + (size_t)rd_u16(opt + 2);   /* (within the RDATA: parse_opt_record()) */
         *off += *len;
         if (code != 10 && code != 8 && !(skip_ede && code == 15)) return opt;
     }
@@ -544,14 +589,22 @@ static bool is_subset(const replay_section_t *s) {
     return count_marks(s, RR_ONLY) == 0 && count_marks(s, RR_TTL) == 0;
 }
 
-/* Is m a minimal answer to an ANY question that the records of o answer in full?  RFC 8482: the one record HINFO "RFC8482" "" (4.2), nothing with
- * TC=1 (4.4), or one RRset of the name and its RRSIGs (4.1): then o has all of that RRset the same, and other types besides. */
-static bool is_minimal_any(const replay_msg_t *m, uint8_t flags, const replay_msg_t *o) {
+/* Is the answer the one record HINFO "RFC8482" "" of RFC 8482 4.2, of the name and the class of the question? */
+static bool is_rfc8482_hinfo(const replay_msg_t *m) {
     static const uint8_t hinfo[] = { 7, 'R', 'F', 'C', '8', '4', '8', '2', 0 };
+    const replay_section_t *a = &m->sec[SEC_ANSWER];
+    const replay_rr_t *rr = a->rr;
+    return a->n == 1 && rr->type == 13 && rr->class_code == m->qclass && rr->name_len == m->qname_len && memcmp(rr->name, m->qname, m->qname_len) == 0 &&
+           rr->rdlen == sizeof(hinfo) && memcmp(rr->rdata, hinfo, sizeof(hinfo)) == 0;
+}
+
+/* Is m a minimal answer to an ANY question that the records of o answer in full?  RFC 8482: the HINFO record (4.2), nothing with TC=1 (4.4), or one
+ * RRset of the name and its RRSIGs (4.1): then o has all of that RRset the same, and other types besides. */
+static bool is_minimal_any(const replay_msg_t *m, uint8_t flags, const replay_msg_t *o) {
     const replay_section_t *a = &m->sec[SEC_ANSWER], *full = &o->sec[SEC_ANSWER];
     if (full->n == 0) return false;
     if (a->n == 0) return (flags & 0x02) != 0;
-    if (a->n == 1 && a->rr[0].type == 13 && a->rr[0].rdlen == sizeof(hinfo) && memcmp(a->rr[0].rdata, hinfo, sizeof(hinfo)) == 0) return true;
+    if (is_rfc8482_hinfo(m)) return true;
     const uint16_t type = data_type(&a->rr[0]);
     if (!is_subset(a)) return false;
     for (size_t i = 0; i < a->n; i++) if (data_type(&a->rr[i]) != type) return false;
@@ -567,16 +620,28 @@ static bool is_minimal_authority(const replay_section_t *a, const replay_section
     return true;
 }
 
-/* One message has all records of the other and, besides, only addresses (and their RRSIGs) */
-static bool is_minimal_additional(const replay_section_t *a, const replay_section_t *b) {
+/* One message has all additional records of the other and, besides, only addresses (and their RRSIGs): all there are (the other has none), or all of
+ * name servers whose NS record the other left out as well.  Some addresses of a name without the rest (A without AAAA) are no minimal response. */
+static bool is_minimal_additional(const replay_msg_t *m1, const replay_msg_t *m2) {
+    const replay_section_t *a = &m1->sec[SEC_ADDITIONAL], *b = &m2->sec[SEC_ADDITIONAL];
     size_t only_a = count_marks(a, RR_ONLY), only_b = count_marks(b, RR_ONLY);
     if (count_marks(a, RR_TTL) != 0 || (only_a == 0) == (only_b == 0)) return false;
-    const replay_section_t *more = only_a ? a : b;
+    const replay_section_t *more = only_a ? a : b, *less = only_a ? b : a;
+    const replay_section_t *auth = &(only_a ? m1 : m2)->sec[SEC_AUTHORITY];
+    const bool none = !has_address(less, NULL);
     for (size_t i = 0; i < more->n; i++) {
-        uint16_t t = data_type(&more->rr[i]);
-        if (more->rr[i].mark == RR_ONLY && t != 1 && t != 28) return false;
+        const replay_rr_t *rr = &more->rr[i];
+        if (rr->mark != RR_ONLY) continue;
+        if (!is_address(rr) || (!none && (!is_ns_target(rr, auth, true) || has_address(less, rr)))) return false;
     }
     return true;
+}
+
+/* Does the answer end in a CNAME without a record of the type asked for?  The rest of the message then says where to go on (a delegation, RFC 1034
+ * 4.3.2 step 3): its NS records and glue are part of the answer, no extra that minimal-responses leaves out. */
+static bool is_open_cname(const replay_msg_t *m) {
+    const replay_section_t *a = &m->sec[SEC_ANSWER];
+    return m->qtype != 5 && m->qtype != 255 && has_type(a, 5) && !has_type(a, m->qtype);
 }
 
 /* The names of the set bits of `flags`, "[A] [B] " */
@@ -594,6 +659,7 @@ static const flag_name_t k_known_flags[] = {
     {KNOWN_BIND_EDNS, "EDNS_DEFAULTS"},
 };
 
+/* nothing is said about the answers: neither a match nor a mismatch */
 static void diff_incomparable(diff_result_t *d, uint32_t flags, const char *what) {
     d->match = false;
     d->incomparable = true;
@@ -610,26 +676,32 @@ static void diff_sections(const uint8_t *resp1, size_t len1, const uint8_t *resp
         { DIFF_AUTH_RRSET, DIFF_NSCOUNT, "Malformed authority section" },
         { DIFF_ADD_RRSET, DIFF_ARCOUNT, "Malformed additional section" },
     };
-    size_t off1 = parse_questions(resp1, len1, &m1->qtype);
-    size_t off2 = parse_questions(resp2, len2, &m2->qtype);
+    size_t off1 = parse_questions(resp1, len1, m1);
+    size_t off2 = parse_questions(resp2, len2, m2);
     if (off1 == 0 || off2 == 0) {
         diff_incomparable(d, DIFF_ANSWER_RRSET, "Malformed question section");
         return;
     }
     for (int s = 0; s < SEC_COUNT; s++) {
-        parse_status_t p1 = parse_section_rrs(resp1, len1, &off1, rd_u16(resp1 + 6 + 2 * s), &m1->sec[s], s == SEC_ADDITIONAL ? &m1->edns : NULL);
-        parse_status_t p2 = parse_section_rrs(resp2, len2, &off2, rd_u16(resp2 + 6 + 2 * s), &m2->sec[s], s == SEC_ADDITIONAL ? &m2->edns : NULL);
-        if (p1 == PARSE_NOMEM || p2 == PARSE_NOMEM) {
-            diff_incomparable(d, 0, "Memory allocation failed");
-            return;
-        }
-        if (p1 != PARSE_OK || p2 != PARSE_OK) {
+        parse_status_t p1 = parse_section_rrs(resp1, len1, &off1, s, m1);
+        parse_status_t p2 = parse_section_rrs(resp2, len2, &off2, s, m2);
+        if (p1 == PARSE_MALFORMED || p2 == PARSE_MALFORMED) {
             diff_incomparable(d, k_sec[s].rrset, k_sec[s].malformed);
             return;
         }
+        if (p1 == PARSE_NOMEM || p2 == PARSE_NOMEM) {
+            diff_incomparable(d, 0, "Memory allocation failed");
+            d->out_of_memory = true;
+            return;
+        }
+    }
+    if (off1 != len1 || off2 != len2) {
+        diff_incomparable(d, 0, "Malformed message: octets after the last record");
+        return;
     }
 
-    uint32_t header = d->diff_flags & (DIFF_RCODE | DIFF_FLAGS);
+    if (!questions_equal(resp1, len1, resp2, len2)) d->diff_flags |= DIFF_QUESTION;
+    uint32_t header = d->diff_flags & (DIFF_RCODE | DIFF_FLAGS | DIFF_QUESTION);
     bool edns_benign = false;
     uint32_t edns = compare_edns(&m1->edns, &m2->edns, &edns_benign);
     uint32_t sec_flags[SEC_COUNT];
@@ -648,7 +720,6 @@ static void diff_sections(const uint8_t *resp1, size_t len1, const uint8_t *resp
         d->diff_flags |= DIFF_CNAME_CHAIN;
     }
     d->diff_flags |= edns;
-    if (!sec_flags[SEC_ADDITIONAL]) header |= d->diff_flags & DIFF_ARCOUNT;   /* (an OPT record too many: no known difference) */
 
     /* What the different defaults of BIND 9.20 and KariDNS explain (docs/dag_replay.md).  This never takes a difference out of diff_flags. */
     uint32_t rest = header | edns | sec_flags[SEC_ANSWER] | sec_flags[SEC_AUTHORITY] | sec_flags[SEC_ADDITIONAL];
@@ -664,17 +735,21 @@ static void diff_sections(const uint8_t *resp1, size_t len1, const uint8_t *resp
             const bool min1 = is_minimal_any(m1, f1, m2), min2 = is_minimal_any(m2, f2, m1);
             any = min1 != min2;
             const replay_msg_t *min = min1 ? m1 : m2;
-            /* the empty minimal answer has TC=1 and, in KariDNS, AA=0 */
-            if (any && min->sec[SEC_ANSWER].n == 0 && !((min1 ? f2 : f1) & 0x02)) header &= ~DIFF_FLAGS;
+            if (any && !((min1 ? f2 : f1) & 0x02)) {
+                /* the empty minimal answer has TC=1; it and the HINFO record may have AA=0 (KariDNS), the full answer may not */
+                const bool empty = min->sec[SEC_ANSWER].n == 0;
+                const uint8_t may = (empty ? 0x02 : 0) | ((empty || is_rfc8482_hinfo(min)) && !((min1 ? f1 : f2) & 0x04) ? 0x04 : 0);
+                if (!((f1 ^ f2) & ~may)) header &= ~DIFF_FLAGS;
+            }
             authority = any && is_subset(&min->sec[SEC_AUTHORITY]);
             additional = any && is_subset(&min->sec[SEC_ADDITIONAL]);
         }
-        if (any || (ans1->n > 0 && ans2->n > 0)) {
+        if (any || (ans1->n > 0 && ans2->n > 0 && !is_open_cname(m1) && !is_open_cname(m2))) {
             if (is_minimal_authority(&m1->sec[SEC_AUTHORITY], &m2->sec[SEC_AUTHORITY])) {
                 d->known_flags |= KNOWN_BIND_AUTHORITY;
                 authority = true;
             }
-            if (is_minimal_additional(&m1->sec[SEC_ADDITIONAL], &m2->sec[SEC_ADDITIONAL])) {
+            if (is_minimal_additional(m1, m2)) {
                 d->known_flags |= KNOWN_BIND_ADDITIONAL;
                 additional = true;
             }
@@ -695,10 +770,7 @@ void diff_dns_responses(const uint8_t *resp1, size_t len1, const uint8_t *resp2,
     if (!resp1 || !resp2 || len1 < 12 || len2 < 12) {
         /* nothing to compare with, also when both are missing: never a match */
         diff_incomparable(out_diff, DIFF_RCODE, "Length mismatch (truncated < 12 bytes or NULL)");
-    } else if (len1 == len2 && memcmp(resp1, resp2, len1) == 0) {
-        out_diff->match = true;
-        snprintf(out_diff->diff_desc, sizeof(out_diff->diff_desc), "Identical");
-    } else {
+    } else {   /* (the same octets on both sides too: when they cannot be read they agree on nothing) */
         if ((resp1[3] & 0x0F) != (resp2[3] & 0x0F)) out_diff->diff_flags |= DIFF_RCODE;
         if ((resp1[2] & 0x06) != (resp2[2] & 0x06)) out_diff->diff_flags |= DIFF_FLAGS;   /* AA (0x04) | TC (0x02) */
         if (rd_u16(resp1 + 6) != rd_u16(resp2 + 6)) out_diff->diff_flags |= DIFF_ANCOUNT;
@@ -714,7 +786,7 @@ void diff_dns_responses(const uint8_t *resp1, size_t len1, const uint8_t *resp2,
 
         if (!out_diff->incomparable) {
             out_diff->match = out_diff->diff_flags == 0;
-            out_diff->form_only = out_diff->match;
+            out_diff->form_only = out_diff->match && (len1 != len2 || memcmp(resp1, resp2, len1) != 0);
             if (out_diff->match) {
                 snprintf(out_diff->diff_desc, sizeof(out_diff->diff_desc), "Identical");
             } else {
@@ -723,7 +795,7 @@ void diff_dns_responses(const uint8_t *resp1, size_t len1, const uint8_t *resp2,
                     {DIFF_NSCOUNT, "NSCOUNT"}, {DIFF_ARCOUNT, "ARCOUNT"}, {DIFF_ANSWER_RRSET, "ANSWER"},
                     {DIFF_AUTH_RRSET, "AUTH"}, {DIFF_ADD_RRSET, "ADDITIONAL"}, {DIFF_GLUE_MISSING, "GLUE_MISSING"},
                     {DIFF_EDNS, "EDNS"}, {DIFF_DNSSEC_RRSIG, "DNSSEC_RRSIG"}, {DIFF_DNSSEC_NSEC, "DNSSEC_NSEC"},
-                    {DIFF_CNAME_CHAIN, "CNAME_CHAIN"},
+                    {DIFF_CNAME_CHAIN, "CNAME_CHAIN"}, {DIFF_QUESTION, "QUESTION"},
                 };
                 char names[256];
                 flag_names(k_diff_flags, sizeof(k_diff_flags) / sizeof(k_diff_flags[0]), out_diff->diff_flags, names, sizeof(names));
@@ -1210,9 +1282,10 @@ static void *replay_worker_func(void *arg) {
 
             diff_stats_t *ds = &ws->diff_stats;
             const bool to_stderr = !opts->diff_fp && !opts->output_json &&
-                                   ds->total_compared + ds->incomparable_silent + ds->incomparable_malformed < 10;
+                                   ds->total_compared + ds->incomparable_silent + ds->incomparable_malformed + ds->incomparable_nomem < 10;
             if (diff.incomparable) {
                 if (r1 <= 0) ds->incomparable_silent++;
+                else if (diff.out_of_memory) ds->incomparable_nomem++;
                 else ds->incomparable_malformed++;
                 if (opts->diff_fp) {
                     fprintf(opts->diff_fp, "[INCOMPARABLE #%lu] %s\n", (unsigned long)task.seq, diff.diff_desc);
@@ -1231,6 +1304,7 @@ static void *replay_worker_func(void *arg) {
                 if (diff.ttl_only) ds->ttl_only++;
                 if (diff.ttl_diff) ds->ttl_diffs++;
                 for (int k = 0; k < KNOWN_BIND_COUNT; k++) if (diff.known_flags & (1U << k)) ds->known[k]++;
+                if (diff.diff_flags & DIFF_QUESTION) ds->question_mismatches++;
                 if (diff.diff_flags & DIFF_RCODE) ws->diff_stats.rcode_mismatches++;
                 if (diff.diff_flags & DIFF_FLAGS) ws->diff_stats.flags_mismatches++;
                 if (diff.diff_flags & (DIFF_ANCOUNT | DIFF_NSCOUNT | DIFF_ARCOUNT)) ws->diff_stats.ancount_mismatches++;
@@ -1456,6 +1530,7 @@ static bool dns_pair_table_feed_wire(dns_pair_table_t *table,
                 fprintf(stderr, ";; Warning: --compare-recorded pair table full (%d unmatched entries); evicting entries round-robin\n", PAIR_TABLE_SIZE);
             }
             table->evicted++;
+            if (slot->has_query) ws->no_recorded_response++;   /* (a slot in use never has both: the pair leaves the table) */
             memset(slot, 0, sizeof(*slot));
         } else {
             slot = empty_slot;
@@ -1530,19 +1605,17 @@ static bool dns_pair_table_feed_wire(dns_pair_table_t *table,
     return true;
 }
 
-static void dns_pair_table_flush_incomplete(dns_pair_table_t *table, uint64_t *out_missing_count) {
-    if (!table) return;
-    uint64_t missing = 0;
+/* The queries still in the table have no response: added to *missing_count, which has the evicted ones. */
+static void dns_pair_table_flush_incomplete(dns_pair_table_t *table, uint64_t *missing_count) {
     for (size_t i = 0; i < PAIR_TABLE_SIZE; i++) {
         dns_pair_slot_t *s = &table->slots[i];
         if (s->in_use) {
             if (s->has_query && !s->has_response) {
-                missing++;
+                (*missing_count)++;
             }
             memset(s, 0, sizeof(*s));
         }
     }
-    if (out_missing_count) *out_missing_count = missing;
 }
 
 typedef struct {
@@ -1827,8 +1900,14 @@ static int run_replay_mode_args(int argc, char **argv) {
     pthread_mutex_init(&ws.stats_lock, NULL);
 
     uint8_t *io_buf = malloc(65536);
-    if (!io_buf) {
-        fprintf(stderr, "[ERROR] Failed to allocate replay I/O buffer\n");
+    /* --compare-recorded: the queries that wait for their response, the TCP streams of a pcap.  Without them every message would be dropped */
+    dns_pair_table_t *pairs = opts.compare_recorded ? calloc(1, sizeof(*pairs)) : NULL;
+    tcp_reasm_table_t *tcp_reasm = opts.compare_recorded ? tcp_reasm_create(4096, 256 * 1024) : NULL;
+    if (!io_buf || (opts.compare_recorded && (!pairs || !tcp_reasm))) {
+        fprintf(stderr, "[ERROR] Failed to allocate the replay buffers\n");
+        free(io_buf);
+        free(pairs);
+        tcp_reasm_destroy(tcp_reasm);
         pthread_mutex_destroy(&queue->lock);
         pthread_cond_destroy(&queue->not_empty);
         pthread_cond_destroy(&queue->not_full);
@@ -1867,9 +1946,6 @@ static int run_replay_mode_args(int argc, char **argv) {
             uint32_t linktype = pcap_read_u32(pcap_hdr + 20, is_le);
 
             if (opts.compare_recorded) {
-                dns_pair_table_t *pairs = calloc(1, sizeof(dns_pair_table_t));
-                tcp_reasm_table_t *tcp_reasm = tcp_reasm_create(4096, 256 * 1024);
-
                 tcp_reasm_cb_ctx_t cbctx;
                 memset(&cbctx, 0, sizeof(cbctx));
                 cbctx.pairs = pairs;
@@ -1929,8 +2005,6 @@ static int run_replay_mode_args(int argc, char **argv) {
                                     "Messages in them are not compared.\n",
                             (unsigned long)rs.short_frames, (unsigned long)rs.ooo_dropped, (unsigned long)rs.overflow_evicted);
                 }
-                tcp_reasm_destroy(tcp_reasm);
-                free(pairs);
             } else {
                 uint8_t rec_hdr[16];
                 uint8_t dns_wire[MAX_REPLAY_PACKET_LEN];
@@ -1975,7 +2049,6 @@ static int run_replay_mode_args(int argc, char **argv) {
                    strcasecmp(strrchr(opts.input_path, '.'), ".fstrm") == 0)))) {
         // dnstap Frame Streams
         if (opts.compare_recorded) {
-            dns_pair_table_t *pairs = calloc(1, sizeof(dns_pair_table_t));
             uint8_t frame_hdr[8];
 
             while (fread(frame_hdr, 1, 4, fp) == 4) {
@@ -2010,7 +2083,6 @@ static int run_replay_mode_args(int argc, char **argv) {
             }
 
             dns_pair_table_flush_incomplete(pairs, &ws.no_recorded_response);
-            free(pairs);
         } else {
             uint8_t frame_hdr[8];
             uint8_t dns_wire[MAX_REPLAY_PACKET_LEN];
@@ -2077,6 +2149,8 @@ static int run_replay_mode_args(int argc, char **argv) {
             pthread_mutex_destroy(&ws.stats_lock);
             free(queue);
             free(io_buf);
+            free(pairs);
+            tcp_reasm_destroy(tcp_reasm);
             return 1;
         }
 
@@ -2139,6 +2213,8 @@ static int run_replay_mode_args(int argc, char **argv) {
         }
     }
     fclose(fp);
+    free(pairs);
+    tcp_reasm_destroy(tcp_reasm);
 
     if (ws.no_recorded_response > 0) {
         fprintf(stderr, "[WARNING] %lu query(ies) had no recorded response in capture "
@@ -2169,9 +2245,16 @@ static int run_replay_mode_args(int argc, char **argv) {
                       (ws.s2_stats.total_rtt_ms / ws.s2_stats.responses_received) : 0.0;
 
     const diff_stats_t *ds = &ws.diff_stats;
-    const uint64_t incomparable = ds->incomparable_silent + ds->incomparable_malformed;
+    const uint64_t incomparable = ds->incomparable_silent + ds->incomparable_malformed + ds->incomparable_nomem;
     const uint64_t mismatched = ds->total_compared - ds->identical;
     const uint64_t unexplained = mismatched - ds->known_only - ds->ttl_only;
+    const bool compared = opts.has_server2 || opts.compare_recorded;
+    if (ds->incomparable_nomem > 0) {
+        fprintf(stderr, "[ERROR] Out of memory: %lu pair(s) of answers were not compared.\n", (unsigned long)ds->incomparable_nomem);
+    }
+    if (compared && ds->total_compared == 0) {
+        fprintf(stderr, "[WARNING] No pair of answers was compared: this run does not show that they agree.\n");
+    }
 
     unsigned long total_queries_count = (unsigned long)seq;
     if (opts.stop_after > 0 && (opts.has_server2 || opts.compare_recorded)) {
@@ -2217,6 +2300,7 @@ static int run_replay_mode_args(int argc, char **argv) {
             printf("    \"identical\": %lu,\n", (unsigned long)ws.diff_stats.identical);
             printf("    \"identical_queries\": %lu,\n", (unsigned long)ws.diff_stats.identical);
             printf("    \"mismatched_queries\": %lu,\n", (unsigned long)(ws.diff_stats.total_compared - ws.diff_stats.identical));
+            printf("    \"question_mismatches\": %lu,\n", (unsigned long)ds->question_mismatches);
             printf("    \"rcode_mismatches\": %lu,\n", (unsigned long)ws.diff_stats.rcode_mismatches);
             printf("    \"flags_mismatches\": %lu,\n", (unsigned long)ws.diff_stats.flags_mismatches);
             printf("    \"ancount_mismatches\": %lu,\n", (unsigned long)ws.diff_stats.ancount_mismatches);
@@ -2228,8 +2312,9 @@ static int run_replay_mode_args(int argc, char **argv) {
             printf("    \"cname_chain_diffs\": %lu,\n", (unsigned long)ws.diff_stats.cname_chain_diffs);
             printf("    \"one_side_no_answer\": %lu,\n", (unsigned long)ds->one_side_silent);
             printf("    \"identical_other_form\": %lu,\n", (unsigned long)ds->form_only);
-            printf("    \"incomparable\": { \"total\": %lu, \"no_answer\": %lu, \"malformed\": %lu },\n",
-                   (unsigned long)incomparable, (unsigned long)ds->incomparable_silent, (unsigned long)ds->incomparable_malformed);
+            printf("    \"incomparable\": { \"total\": %lu, \"no_answer\": %lu, \"malformed\": %lu, \"out_of_memory\": %lu },\n",
+                   (unsigned long)incomparable, (unsigned long)ds->incomparable_silent, (unsigned long)ds->incomparable_malformed,
+                   (unsigned long)ds->incomparable_nomem);
             printf("    \"classification\": {\n");
             printf("      \"known_bind_only\": %lu,\n", (unsigned long)ds->known_only);
             printf("      \"ttl_only\": %lu,\n", (unsigned long)ds->ttl_only);
@@ -2286,6 +2371,7 @@ static int run_replay_mode_args(int argc, char **argv) {
             printf("  Identical responses: %lu (%.1f%%)\n", (unsigned long)ws.diff_stats.identical,
                    ws.diff_stats.total_compared > 0 ? (100.0 * ws.diff_stats.identical / ws.diff_stats.total_compared) : 0.0);
             printf("  Mismatched responses: %lu\n", (unsigned long)(ws.diff_stats.total_compared - ws.diff_stats.identical));
+            printf("  Question Mismatches: %lu\n", (unsigned long)ds->question_mismatches);
             printf("  RCODE Mismatches:   %lu\n", (unsigned long)ws.diff_stats.rcode_mismatches);
             printf("  Flags Mismatches:   %lu\n", (unsigned long)ws.diff_stats.flags_mismatches);
             printf("  ANCOUNT Mismatches: %lu\n", (unsigned long)ws.diff_stats.ancount_mismatches);
@@ -2296,8 +2382,9 @@ static int run_replay_mode_args(int argc, char **argv) {
             printf("  DNSSEC NSEC Diffs:  %lu\n", (unsigned long)ws.diff_stats.dnssec_nsec_diffs);
             printf("  CNAME Chain Diffs:  %lu\n", (unsigned long)ws.diff_stats.cname_chain_diffs);
             printf("  One Side Silent:    %lu\n", (unsigned long)ds->one_side_silent);
-            printf("  Incomparable pairs: %lu (no answer from either side=%lu, malformed answer=%lu)\n",
-                   (unsigned long)incomparable, (unsigned long)ds->incomparable_silent, (unsigned long)ds->incomparable_malformed);
+            printf("  Incomparable pairs: %lu (no answer from either side=%lu, malformed answer=%lu, out of memory=%lu)\n",
+                   (unsigned long)incomparable, (unsigned long)ds->incomparable_silent, (unsigned long)ds->incomparable_malformed,
+                   (unsigned long)ds->incomparable_nomem);
             printf("\n--- Classification of the mismatches (all of them are counted above) ---\n");
             printf("  Known BIND/KariDNS default differences only: %lu\n", (unsigned long)ds->known_only);
             printf("  TTL only:           %lu\n", (unsigned long)ds->ttl_only);
@@ -2319,7 +2406,6 @@ static int run_replay_mode_args(int argc, char **argv) {
     pthread_cond_destroy(&queue->not_empty);
     pthread_cond_destroy(&queue->not_full);
     pthread_mutex_destroy(&ws.stats_lock);
-    bool compared = opts.has_server2 || opts.compare_recorded;
     free(queue);
     free(io_buf);
     if (g_replay_ssl_ctx) {
