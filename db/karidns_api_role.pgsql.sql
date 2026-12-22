@@ -24,8 +24,8 @@
 --     (the signer's schedule and last error of the zones it has a grant on; the signer writes it); SELECT on karidns_schema_version; on cryptokeys only the COLUMN privilege SELECT (id, domain_id, flags, active, published), never `content`; USAGE on the
 --     sequences behind the serial columns.  Nothing on karidns_changes: the change log and the prune of the reload requests are written by the
 --     triggers of the data tables, which run as the owner.  karidns_auth: SELECT, INSERT, UPDATE, DELETE on principals, memberships, rr_policies, grants and
---     credentials (the only role that reads them); SELECT, INSERT, UPDATE, DELETE on sessions, api_tokens, preferences (0.7), templates and template_records;
---     SELECT on principal_closure, audit_log and schema_version; EXECUTE on the RLS functions, bump_serial, session_lookup, api_token_lookup, group_tokens, sweep_expired, oidc_state_put, oidc_state_take and oidc_lookup (no privilege on oidc_states itself).  Data schema, besides:
+--     credentials (the only role that reads them); SELECT, INSERT, UPDATE, DELETE on sessions, api_tokens, preferences (0.7), templates, template_records and webhooks (0.8);
+--     SELECT on principal_closure, audit_log, webhook_deliveries and schema_version; EXECUTE on the functions webhook_* (0.8: the queue and the cursor are written by them only); EXECUTE on the RLS functions, bump_serial, session_lookup, api_token_lookup, group_tokens, sweep_expired, oidc_state_put, oidc_state_take and oidc_lookup (no privilege on oidc_states itself).  Data schema, besides:
 --     SELECT on karidns_server_status and karidns_zone_state, SELECT on karidns_zone_versions and karidns_zone_version_rrsets, INSERT on the RRsets and INSERT of every column but id and at on the versions (item E; a trigger of karidns_ext.pgsql.sql numbers a version and sets principal_name and db_role).
 --     PostgreSQL 17 and later: MAINTAIN on records (0.7: karidns-zone, which the WebAdmin's imports run as this role, runs ANALYZE records after an import
 --     that wrote or removed 1000 records or more; the locks MAINTAIN allows are no more than UPDATE and DELETE already allow).
@@ -110,8 +110,10 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON karidns_auth.principals, karidns_auth.me
 GRANT SELECT ON karidns_auth.principal_closure, karidns_auth.audit_log, karidns_auth.schema_version TO :"role";
 GRANT SELECT, INSERT, UPDATE, DELETE ON karidns_auth.sessions, karidns_auth.api_tokens, karidns_auth.templates, karidns_auth.template_records TO :"role";
 GRANT SELECT, INSERT, UPDATE, DELETE ON karidns_auth.preferences TO :"role";      -- 0.7: the idle time a user chose (the policies: its own row only)
+GRANT SELECT, INSERT, UPDATE, DELETE ON karidns_auth.webhooks TO :"role";         -- 0.8: the destinations of the webhooks (the policies: a global master's)
+GRANT SELECT ON karidns_auth.webhook_deliveries TO :"role";                       -- 0.8: their queue and history; nothing on webhook_cursor
 GRANT USAGE ON SEQUENCE karidns_auth.principals_id_seq, karidns_auth.rr_policies_id_seq, karidns_auth.grants_id_seq, karidns_auth.api_tokens_id_seq,
-  karidns_auth.templates_id_seq TO :"role";
+  karidns_auth.templates_id_seq, karidns_auth.webhooks_id_seq TO :"role";
 
 -- the functions the policies call run as the role that runs the statement
 GRANT EXECUTE ON FUNCTION karidns_auth.current_principal(), karidns_auth.my_groups(), karidns_auth.zone_grant(text, text), karidns_auth.is_global(),
@@ -130,6 +132,10 @@ GRANT EXECUTE ON FUNCTION karidns_auth.group_tokens() TO :"role";
 GRANT EXECUTE ON FUNCTION karidns_auth.sweep_expired() TO :"role";
 -- the pruning of the audit log (option audit-retention of the service, 0.6.1): deletes rows older than the given days, at least 7; no role has a right on audit_log itself
 GRANT EXECUTE ON FUNCTION karidns_auth.prune_audit(integer) TO :"role";
+-- the delivery worker of the webhooks (0.8): it acts for no principal, so it reads the audit log and writes the queue and the cursor through these functions only
+GRANT EXECUTE ON FUNCTION karidns_auth.webhook_poll(integer), karidns_auth.webhook_targets(), karidns_auth.webhook_enqueue(jsonb),
+  karidns_auth.webhook_claim(timestamptz, timestamptz, integer), karidns_auth.webhook_result(bigint, integer, text, integer, text, timestamptz, timestamptz),
+  karidns_auth.webhook_prune(timestamptz, integer) TO :"role";
 -- the sign-in with an OpenID Connect provider (item F, milestone M5): the table oidc_states has no privilege at all, the role calls these
 GRANT EXECUTE ON FUNCTION karidns_auth.oidc_state_put(bytea, bytea, text, text, text, text, integer), karidns_auth.oidc_state_take(bytea), karidns_auth.oidc_lookup(text, text) TO :"role";
 

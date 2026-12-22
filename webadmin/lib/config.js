@@ -3,6 +3,7 @@
 
 import os from 'node:os';
 import { canonicalIp } from './ip.js';
+import { parseAllow } from './ssrf.js';
 import { parseBool, parseDuration, parseInt1, parseEnum, parseAbsPath, parseSchema, parseLog, readConfigFile } from '../../node/lib/conf.js';
 
 const parseListen = (v) => {
@@ -80,6 +81,13 @@ const parseMaxInputRecords = (v) => {
   return n;
 };
 
+// deliveries that may wait for one webhook (0.8): events beyond them are dropped with one webhook.overflow failed row per poll
+const parseWebhookQueue = (v) => {
+  const n = parseInt1(v);
+  if (n < 1 || n > 100000) throw new Error('expected 1 to 100000 (deliveries that may wait for one webhook)');
+  return n;
+};
+
 const GLOBAL_KEYS = {
   listen: parseListen,
   'tls-cert': parseAbsPath,
@@ -109,6 +117,9 @@ const GLOBAL_KEYS = {
   'scrypt-ln': parseScryptLn,
   'audit-retention': parseRetention,
   'max-input-records': parseMaxInputRecords,
+  'webhook-allow': parseAllow,
+  'webhook-allow-http': parseBool,
+  'webhook-queue': parseWebhookQueue,
   ui: parseBool,
   'ldns-link': parseBool,
   'ldns-resolver': parseEnum('google', 'cloudflare', 'iij', 'alidns'),
@@ -173,6 +184,9 @@ export function defaults() {
     'scrypt-ln': 17,
     'audit-retention': 0,
     'max-input-records': 20000,
+    'webhook-allow': [],
+    'webhook-allow-http': false,
+    'webhook-queue': 1000,
     ui: true,
     'ldns-link': true,
     'ldns-resolver': 'google',

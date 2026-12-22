@@ -177,9 +177,9 @@ echo "-- the role scripts"
 if rs karidns_api_role.pgsql.sql $API public; then pass "db/karidns_api_role.pgsql.sql applies (the role is created)"; else fail "the API role script"; head -5 "$T/rs.err"; fi
 if rs karidns_api_role.pgsql.sql $API public; then pass "...and can be applied again"; else fail "second application of the API role script"; head -5 "$T/rs.err"; fi
 if rs karidns_signer_role.pgsql.sql $SIG public && rs karidns_signer_role.pgsql.sql $SIG public; then pass "db/karidns_signer_role.pgsql.sql applies, twice"; else fail "the signer role script"; head -5 "$T/rs.err"; fi
-oeq "the policies exist: 39 for the API on the schema's tables, 41 on karidns_auth (preferences: 4, 0.7), 1 for the trusted role on each of the 26 tables, 32 for the signer (3 + 3 permissive and restrictive on records and domainmetadata, 14 SELECT, 1 INSERT on reload requests, 1 on cryptokeys, 1 UPDATE on key requests, 3 on the signer state)" \
-    "39 41 26 32" "SELECT (SELECT count(*) FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid WHERE c.relnamespace = 'public'::regnamespace AND p.polname LIKE 'karidns\_rls\_%' AND p.polname <> 'karidns_rls_trusted' AND p.polroles = '{0}')::text || ' ' || (SELECT count(*) FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid WHERE c.relnamespace = 'karidns_auth'::regnamespace AND p.polname LIKE 'karidns\_rls\_%' AND p.polname <> 'karidns_rls_trusted' AND p.polroles = '{0}')::text || ' ' || (SELECT count(*) FROM pg_policy WHERE polname = 'karidns_rls_trusted')::text || ' ' || (SELECT count(*) FROM pg_policy WHERE polname LIKE 'karidns\_signer\_%')::text"
-oeq "RLS is on for the 14 tables of the schema and the 12 of karidns_auth (with oidc_states and preferences), and for nothing else" "26" "SELECT count(*) FROM pg_class WHERE relrowsecurity AND relnamespace IN ('public'::regnamespace, 'karidns_auth'::regnamespace)"
+oeq "the policies exist: 39 for the API on the schema's tables, 46 on karidns_auth (preferences: 4, 0.7; webhooks: 4 and their deliveries: 1, 0.8), 1 for the trusted role on each of the 29 tables, 32 for the signer (3 + 3 permissive and restrictive on records and domainmetadata, 14 SELECT, 1 INSERT on reload requests, 1 on cryptokeys, 1 UPDATE on key requests, 3 on the signer state)" \
+    "39 46 29 32" "SELECT (SELECT count(*) FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid WHERE c.relnamespace = 'public'::regnamespace AND p.polname LIKE 'karidns\_rls\_%' AND p.polname <> 'karidns_rls_trusted' AND p.polroles = '{0}')::text || ' ' || (SELECT count(*) FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid WHERE c.relnamespace = 'karidns_auth'::regnamespace AND p.polname LIKE 'karidns\_rls\_%' AND p.polname <> 'karidns_rls_trusted' AND p.polroles = '{0}')::text || ' ' || (SELECT count(*) FROM pg_policy WHERE polname = 'karidns_rls_trusted')::text || ' ' || (SELECT count(*) FROM pg_policy WHERE polname LIKE 'karidns\_signer\_%')::text"
+oeq "RLS is on for the 14 tables of the schema and the 15 of karidns_auth (with oidc_states, preferences and the 3 of the webhooks), and for nothing else" "29" "SELECT count(*) FROM pg_class WHERE relrowsecurity AND relnamespace IN ('public'::regnamespace, 'karidns_auth'::regnamespace)"
 oeq "...and not forced (the owner is exempt)" "0" "SELECT count(*) FROM pg_class WHERE relforcerowsecurity"
 oeq "the audit triggers are attached to the schema (the eight PowerDNS and KariDNS data tables and the two tables of the signer)" "10" "SELECT count(DISTINCT tgrelid) FROM pg_trigger WHERE tgname = 'karidns_audit_row' AND tgrelid::regclass::text IN ('domains','records','domainmetadata','cryptokeys','karidns_record_tags','karidns_record_tinydns','karidns_zone_tagdefs','karidns_domain_views','karidns_key_requests','karidns_signer_state')"
 oeq "only the API role is in audit_restricted_roles (the signer is a trusted daemon that asks for summary mode); the API role is in api_roles (the signer is not)" "true|false|true|false" \
@@ -580,6 +580,82 @@ PGONE=$(pid prefgone)
 oeq "a preferences row of a new principal" 1 "SELECT count(*) FROM karidns_auth.preferences WHERE principal_id = $PGONE"
 oq "DELETE FROM karidns_auth.principals WHERE id = $PGONE" > /dev/null
 oeq "...goes with the principal (ON DELETE CASCADE)" 0 "SELECT count(*) FROM karidns_auth.preferences WHERE principal_id = $PGONE"
+# webhooks (0.8): the destinations are a global master's, the deliveries are read only, the cursor is nobody's; the worker acts for no principal and has the functions
+WHI="INSERT INTO karidns_auth.webhooks (name, url, secret, events) VALUES"
+a_ok "webhooks: a global master makes one" $API $GM "$WHI ('w1', 'https://h.test/', 'v1.x', 'zone.created,zone.changed_outside')"
+for p in $DM $SM $NOG NONE; do
+    a_err "...principal $p does not" "$RLSERR" $API $p "$WHI ('w2', 'https://h.test/', 'v1.x', 'zone.created')"
+    a_eq "...sees none" 0 $API $p "SELECT count(*) FROM karidns_auth.webhooks"
+    a_n "...changes none" 0 $API $p "UPDATE karidns_auth.webhooks SET url = 'https://evil.test/'"
+    a_n "...deletes none" 0 $API $p "DELETE FROM karidns_auth.webhooks"
+done
+a_n "...a global master changes it" 1 $API $GM "UPDATE karidns_auth.webhooks SET retry_seconds = 10"
+a_err "webhook_deliveries: a global master writes no row" "permission denied" $API $GM "INSERT INTO karidns_auth.webhook_deliveries (webhook_id, event_id, type, body, next_at, created_at) VALUES (1, 'x', 'x', 'x', now(), now())"
+a_err "...changes none" "permission denied" $API $GM "UPDATE karidns_auth.webhook_deliveries SET state = 'pending'"
+a_err "...deletes none" "permission denied" $API $GM "DELETE FROM karidns_auth.webhook_deliveries"
+a_err "webhook_cursor: the API role has nothing on it" "permission denied" $API $GM "SELECT count(*) FROM karidns_auth.webhook_cursor"
+a_eq "webhook_poll() without a cursor makes one and returns nothing" 0 $API NONE "SELECT count(*) FROM karidns_auth.webhook_poll(100)"
+oeq "...the cursor is there" 1 "SELECT count(*) FROM karidns_auth.webhook_cursor"
+a_eq "...nothing has happened since" 0 $API NONE "SELECT count(*) FROM karidns_auth.webhook_poll(100)"
+oq "INSERT INTO domains (name, type) VALUES ('hook.test', 'NATIVE')" > /dev/null
+oq "UPDATE domains SET last_check = 7 WHERE name = 'other.test'" > /dev/null
+oq "UPDATE records SET ttl = ttl + 1 WHERE domain_id = $OTHER AND type = 'NS'" > /dev/null
+oq "BEGIN; UPDATE domains SET name = 'hook2.test' WHERE name = 'hook.test'; COMMIT" > /dev/null
+oq "DELETE FROM domains WHERE name = 'hook2.test'" > /dev/null
+WHE="coalesce(string_agg((e ->> 'zone') || ':' || coalesce(e ->> 'first', '-') || coalesce(e ->> 'last', '-'), ' ' ORDER BY ord, e ->> 'zone'), 'none')"
+a_eq "...a zone made, a change (PowerDNS's last_check alone is none), a rename (two zones) and a deletion, without a principal, although the log is not readable" "hook.test:II other.test:-- hook.test:DD hook2.test:II hook2.test:DD" $API NONE "SELECT $WHE FROM karidns_auth.webhook_poll(100) WITH ORDINALITY AS p (e, ord)"
+a_eq "...the audit log itself shows such a session nothing" 0 $API NONE "SELECT count(*) FROM karidns_auth.audit_log"
+oq "UPDATE records SET ttl = ttl + 1 WHERE domain_id = $OTHER AND type = 'NS'; " > /dev/null
+oq "UPDATE records SET ttl = ttl + 1 WHERE domain_id = $EX AND type = 'NS'" > /dev/null
+a_eq "webhook_poll(1) returns one transaction and says that there is more" "other.test more" $API NONE "SELECT string_agg(coalesce(e ->> 'zone', 'more'), ' ' ORDER BY ord) FROM karidns_auth.webhook_poll(1) WITH ORDINALITY AS p (e, ord)"
+# a transaction that is open holds the later ones back; none is lost
+oq "BEGIN; UPDATE records SET ttl = ttl + 1 WHERE domain_id = $THIRD AND type = 'SOA'; SELECT pg_sleep(4); COMMIT" > /dev/null &
+WHBG=$!
+sleep 1
+oq "UPDATE records SET ttl = ttl + 1 WHERE domain_id = $OTHER AND type = 'NS'" > /dev/null
+a_eq "...while a transaction is open only what is older than it is returned" "example.com" $API NONE "SELECT string_agg(e ->> 'zone', ' ' ORDER BY ord) FROM karidns_auth.webhook_poll(100) WITH ORDINALITY AS p (e, ord)"
+wait $WHBG
+a_eq "...when it has ended, it and the later one" "third.test other.test" $API NONE "SELECT string_agg(e ->> 'zone', ' ' ORDER BY (e ->> 'zone') DESC) FROM karidns_auth.webhook_poll(100) AS p (e)"
+WHID=$(oq "SELECT id FROM karidns_auth.webhooks")
+a_eq "webhook_targets(): the enabled destinations, no URL, no secret" "$WHID zone.created,zone.changed_outside false 0" $API NONE "SELECT concat_ws(' ', id, events, include_signer::text, pending) FROM karidns_auth.webhook_targets()"
+WHT="'2026-01-01T00:00:00Z'::timestamptz"
+a_eq "webhook_enqueue(): a row per item, none for a destination that is gone, one per event" 2 $API NONE "SELECT karidns_auth.webhook_enqueue(jsonb_build_array(jsonb_build_object('webhook_id', $WHID, 'event_id', 'e1', 'type', 'zone.created', 'zone', 'a.test', 'body', '{}', 'state', 'pending', 'at', $WHT), jsonb_build_object('webhook_id', $WHID, 'event_id', 'e1', 'type', 'zone.created', 'body', '{}', 'state', 'pending', 'at', $WHT), jsonb_build_object('webhook_id', $WHID, 'event_id', 'e2', 'type', 'zone.created', 'body', '{}', 'state', 'pending', 'at', $WHT), jsonb_build_object('webhook_id', -1, 'event_id', 'e3', 'type', 'zone.created', 'body', '{}', 'state', 'pending', 'at', $WHT)))"
+a_eq "webhook_claim(): one per destination, the attempt is counted" "e1 1 https://h.test/" $API NONE "SELECT string_agg(concat_ws(' ', event_id, attempts, url), ',') FROM karidns_auth.webhook_claim($WHT, $WHT + interval '1 minute', 4)"
+a_eq "...none while it runs" 0 $API NONE "SELECT count(*) FROM karidns_auth.webhook_claim($WHT + interval '59 seconds', $WHT + interval '2 minutes', 4)"
+a_eq "...the same again when its lease is over" "e1 2" $API NONE "SELECT string_agg(concat_ws(' ', event_id, attempts), ',') FROM karidns_auth.webhook_claim($WHT + interval '61 seconds', $WHT + interval '2 minutes', 4)"
+WHD=$(oq "SELECT id FROM karidns_auth.webhook_deliveries WHERE event_id = 'e1'")
+a_eq "webhook_result() of an attempt that was given up changes nothing" 0 $API NONE "SELECT karidns_auth.webhook_result($WHD, 1, 'delivered', 200, NULL, $WHT, $WHT)"
+a_eq "...of the one that runs, it does" 1 $API NONE "SELECT karidns_auth.webhook_result($WHD, 2, 'delivered', 200, NULL, $WHT, $WHT)"
+a_eq "a global master reads the deliveries" "e1:delivered:200 e2:pending:" $API $GM "SELECT string_agg(event_id || ':' || state || ':' || coalesce(status::text, ''), ' ' ORDER BY id) FROM karidns_auth.webhook_deliveries"
+a_eq "...a domain master none" 0 $API $DM "SELECT count(*) FROM karidns_auth.webhook_deliveries"
+a_eq "webhook_prune(): the finished rows over the number kept" 1 $API NONE "SELECT karidns_auth.webhook_prune($WHT, 0)"
+a_eq "...a row that waits stays, however old" 0 $API NONE "SELECT karidns_auth.webhook_prune($WHT + interval '80 days', 100)"
+oq "UPDATE karidns_auth.webhook_deliveries SET state = 'delivered', finished_at = $WHT + interval '5 days' WHERE event_id = 'e2'" > /dev/null
+a_eq "...retention_days are counted from the end of a delivery" 0 $API NONE "SELECT karidns_auth.webhook_prune($WHT + interval '8 days', 100)"
+a_eq "...and then it goes" 1 $API NONE "SELECT karidns_auth.webhook_prune($WHT + interval '13 days', 100)"
+# the destinations take turns: four that do not answer, with a backlog older than what the fifth has
+oq "INSERT INTO karidns_auth.webhooks (name, url, secret, events) SELECT 'turn' || i, 'https://t' || i || '.test/', 'v1.x', 'zone.created' FROM generate_series(1, 5) i" > /dev/null
+oq "INSERT INTO karidns_auth.webhook_deliveries (webhook_id, event_id, type, body, next_at, created_at) SELECT w.id, 't' || n, 'zone.created', '{}', $WHT - CASE WHEN w.name = 'turn5' THEN interval '0' ELSE interval '1 day' END, $WHT FROM karidns_auth.webhooks w, generate_series(1, 9) n WHERE w.name LIKE 'turn%'" > /dev/null
+WHTURN() { a_eq "$1" "$2" $API NONE "SELECT string_agg(substr(url, 9, 2), ' ' ORDER BY o) FROM karidns_auth.webhook_claim($WHT + interval '$3', $WHT + interval '$4', $5) WITH ORDINALITY AS c (id, webhook_id, event_id, type, body, attempts, url, secret, max_attempts, retry_seconds, o)"; }
+WHTURN "webhook_claim(): the destinations in turn, four places" "t1 t2 t3 t4" "0 seconds" "60 seconds" 4
+WHTURN "...a place is free: the fifth, although all it has is newer than the backlog of the others" "t5" "61 seconds" "120 seconds" 1
+WHTURN "...then the first again" "t1 t2" "62 seconds" "120 seconds" 2
+WHTURN "...the next two, and none that has an attempt running" "t3 t4" "63 seconds" "120 seconds" 9
+WHTURN "...the turn goes on after the last one that had it, round the end" "t5 t1 t2" "121 seconds" "180 seconds" 3
+oq "DELETE FROM karidns_auth.webhooks WHERE name LIKE 'turn%'" > /dev/null
+for f in "webhook_poll(1)" "webhook_targets()" "webhook_enqueue('[]')" "webhook_claim(now(), now(), 1)" "webhook_result(1, 1, 'failed', 1, '', now(), now())" "webhook_prune(now(), 1)"; do
+    a_err "the signer role cannot call $f" "permission denied" $SIG NONE "SELECT count(*) FROM karidns_auth.$f"
+done
+oq "UPDATE karidns_auth.webhook_cursor SET xid = '9000000000000000000'" > /dev/null
+a_eq "a cursor ahead of the cluster (a restore into another one) starts again from now" 0 $API NONE "SELECT count(*) FROM karidns_auth.webhook_poll(100)"
+oeq "...and is not ahead any more" t "SELECT xid < pg_snapshot_xmax(pg_current_snapshot()) FROM karidns_auth.webhook_cursor"
+oq "UPDATE karidns_auth.webhooks SET enabled = false" > /dev/null
+oq "UPDATE records SET ttl = ttl + 1 WHERE domain_id = $OTHER AND type = 'NS'" > /dev/null
+a_eq "no enabled destination: nothing is returned" 0 $API NONE "SELECT count(*) FROM karidns_auth.webhook_poll(100)"
+oq "UPDATE karidns_auth.webhooks SET enabled = true" > /dev/null
+a_eq "...nor later, when there is one again" 0 $API NONE "SELECT count(*) FROM karidns_auth.webhook_poll(100)"
+a_n "a global master deletes the destination" 1 $API $GM "DELETE FROM karidns_auth.webhooks"
+oeq "the secret of a webhook is <redacted> in the audit log" 0 "SELECT count(*) FROM karidns_auth.audit_log WHERE table_name = 'webhooks' AND (coalesce(before ->> 'secret', '<redacted>') <> '<redacted>' OR coalesce(after ->> 'secret', '<redacted>') <> '<redacted>')"
 # the sign-in with an OpenID Connect provider (item F, M5): no principal exists yet when it starts, so the API role has no right on the table and calls functions
 H32="decode(repeat('ab', 32), 'hex')"
 a_err "oidc_states: the API role cannot read the table" "permission denied" $API $GM "SELECT count(*) FROM karidns_auth.oidc_states"
@@ -825,6 +901,8 @@ a_err "...cannot change a key (it only adds new ones)" "permission denied" $SIG 
 a_err "...has nothing on grants" "permission denied" $SIG NONE "SELECT count(*) FROM karidns_auth.grants"
 a_err "...nothing on credentials" "permission denied" $SIG NONE "SELECT count(*) FROM karidns_auth.credentials"
 a_err "...nothing on preferences" "permission denied" $SIG NONE "SELECT count(*) FROM karidns_auth.preferences"
+a_err "...nothing on the webhooks" "permission denied" $SIG NONE "SELECT count(*) FROM karidns_auth.webhooks"
+a_err "...nothing on their deliveries" "permission denied" $SIG NONE "SELECT count(*) FROM karidns_auth.webhook_deliveries"
 a_err "...nothing on principals" "permission denied" $SIG NONE "SELECT count(*) FROM karidns_auth.principals"
 a_err "...cannot call the RLS functions' bump_serial" "permission denied" $SIG NONE "SELECT karidns_auth.bump_serial('public', $EX)"
 a_ok "the signer, with a principal set, is still the signer (the API policies say no, its own say yes)" $SIG $GM "UPDATE records SET ttl = 302 WHERE name = 's-rrsig.example.com'"
@@ -1217,10 +1295,10 @@ if grep -q "WARNING.*policy karidns_signer_select_${LC}b on public.domains belon
 oeq "...and the policy is this role's now" "1" "SELECT count(*) FROM pg_policy WHERE polrelid = 'domains'::regclass AND polname = 'karidns_signer_select_${LC}b' AND polroles = ARRAY[(SELECT oid FROM pg_roles WHERE rolname = '${LC}b')]"
 
 echo "-- switching RLS off and on again"
-oeq "disable_rls('public') and ('karidns_auth') turn it off on 14 + 12 tables" "14 12" "SELECT karidns_auth.disable_rls('public') || ' ' || karidns_auth.disable_rls('karidns_auth')"
+oeq "disable_rls('public') and ('karidns_auth') turn it off on 14 + 15 tables" "14 15" "SELECT karidns_auth.disable_rls('public') || ' ' || karidns_auth.disable_rls('karidns_auth')"
 oq "GRANT SELECT ON domains, records TO $BARE" > /dev/null
 a_eq "...a role that is not trusted sees the rows again" "$(sg_cnt records)" $BARE NONE "SELECT count(*) FROM records"
-oeq "enable_rls() switches it on again" "14 12" "SELECT karidns_auth.enable_rls('public') || ' ' || karidns_auth.enable_rls('karidns_auth')"
+oeq "enable_rls() switches it on again" "14 15" "SELECT karidns_auth.enable_rls('public') || ' ' || karidns_auth.enable_rls('karidns_auth')"
 a_err "...and the bare role is refused again" "permission denied for function|row-level security" $BARE NONE "SELECT count(*) FROM records"
 
 echo

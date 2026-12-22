@@ -143,7 +143,7 @@ test('--rotate-totp-key: the command line (SQLite3 directly, PostgreSQL with the
   const pg = () => parseConfig('listen = 127.0.0.1:8053\npublic-origin = http://127.0.0.1:8053\ndatabase = pg\napi-conninfo-file = /a\ncheck-conninfo-file = /b\n');
   r = await run(['--rotate-totp-key'], { ...deps, loadConfig: pg });
   assert.equal(r.status, 1);
-  assert.match(r.err, /^karidns-webadmin: on PostgreSQL --rotate-totp-key needs --bootstrap-conninfo-file: the API role sees the credentials of its own principal only/);
+  assert.match(r.err, /^karidns-webadmin: on PostgreSQL --rotate-totp-key needs --bootstrap-conninfo-file: the API role does not see every stored secret \(row level security\)/);
   made.length = 0;
   answer = { rewrapped: 1, unreadable: 0, finished: false, old: '/k.old' };
   r = await run(['--rotate-totp-key', '--bootstrap-conninfo-file', '/owner.conninfo'], { ...deps, loadConfig: pg });
@@ -341,7 +341,7 @@ test('rotateTotpKey does not replace a .old that still opens a stored secret (a 
     await put(ids[0], kCur);
     await put(ids[1], kPrev);                                                    // (restored from a backup made before the last rotation)
     const f = keyFs({ [file]: { text: hex(kCur) }, [kept]: { text: hex(kPrev) } });
-    const refusal = /^Error: 1 stored TOTP secret\(s\) still need the old key in .*totp\.key\.old \(a database restored from a backup made before the last rotation\?\), so it is not replaced: move .*totp\.key\.old aside only when you are sure those secrets are not needed, and run again$/;
+    const refusal = /^Error: 1 stored secret\(s\) still need the old key in .*totp\.key\.old \(a database restored from a backup made before the last rotation\?\), so it is not replaced: move .*totp\.key\.old aside only when you are sure those secrets are not needed, and run again$/;
     await assert.rejects(rotateTotpKey(d.config, d.backend, { fsx: f }), refusal);
     assert.deepEqual(f.ops, [], 'nothing written');
     // the same on a rerun that would adopt a .new (some secret opens with it): nothing written, .new left
@@ -367,6 +367,7 @@ test('rotateTotpKey on PostgreSQL: the role is checked first (row level security
   const cfg = parseConfig('listen = 127.0.0.1:8053\npublic-origin = http://127.0.0.1:8053\ndatabase = pg\napi-conninfo-file = /a\ncheck-conninfo-file = /b\ntotp-key-file = /k\n');
   const oldKey = Buffer.alloc(32, 1);
   const rows = [{ principal_id: '12', totp_secret: wrapSecret(oldKey, '12', 'x') }];          // (bigint ids come back as text from pg)
+  const hooks = [{ id: 3, secret: wrapSecret(oldKey, 3, 'whsec_x', 'webhook') }];
   const sql = [];
   let access = { there: true, rls: false, may: true };
   const backend = {
@@ -374,18 +375,24 @@ test('rotateTotpKey on PostgreSQL: the role is checked first (row level security
       sql.push(['tx', Boolean(o.write)]);
       return fn({
         dialect: 'pg', A: 'karidns_auth.',
-        get: async (q, p) => { sql.push([q, ...(p ?? [])]); return /to_regclass/.test(q) ? { ok: access.there } : { rls: access.rls, may: access.may }; },
-        all: async (q) => { sql.push([q]); return rows; },
-        run: async (q, p) => { sql.push([q, p[0], p[1] === rows[0].totp_secret]); return { changes: 1 }; },
+        get: async (q, p) => {
+          sql.push([q, ...(p ?? [])]);
+          if (/to_regclass/.test(q)) return { ok: p[0].endsWith('webhooks') ? access.hooks !== false : access.there };
+          return /webhooks/.test(q) ? { rls: access.hookRls === true, may: true } : { rls: access.rls, may: access.may };
+        },
+        all: async (q) => { sql.push([q]); return /webhooks/.test(q) ? hooks : rows; },
+        run: async (q, p) => { sql.push([q, p[0], p[1] === (/webhooks/.test(q) ? hooks[0].secret : rows[0].totp_secret)]); return { changes: 1 }; },
       });
     },
   };
   const f = keyFs({ '/k': { text: `${oldKey.toString('hex')}\n` } });
-  const check = [['tx', false], ['SELECT to_regclass($1) IS NOT NULL AS ok', 'karidns_auth.credentials'],
-    ["SELECT row_security_active('karidns_auth.credentials') AS rls, has_table_privilege('karidns_auth.credentials', 'SELECT') AND has_table_privilege('karidns_auth.credentials', 'UPDATE') AS may"]];
+  const may = (t) => [`SELECT row_security_active('karidns_auth.${t}') AS rls, has_table_privilege('karidns_auth.${t}', 'SELECT') AND has_table_privilege('karidns_auth.${t}', 'UPDATE') AS may`];
+  const there = (t) => ['SELECT to_regclass($1) IS NOT NULL AS ok', `karidns_auth.${t}`];
+  const check = [['tx', false], there('credentials'), there('webhooks'), may('credentials'), may('webhooks')];
   // a role that row level security binds (the API role), one that may not change the table, a database without the auth tables: refused before anything is written
   for (const [a, want] of [[{ there: true, rls: true, may: true }, /^Error: row level security binds the role of this connection on karidns_auth\.credentials, it would not see every TOTP secret: give --bootstrap-conninfo-file the connection of the table owner$/],
     [{ there: true, rls: false, may: false }, /^Error: the role of this connection may not read and change karidns_auth\.credentials: give --bootstrap-conninfo-file the connection of the table owner$/],
+    [{ there: true, rls: false, may: true, hookRls: true }, /^Error: row level security binds the role of this connection on karidns_auth\.webhooks, it would not see every secret of a webhook: give/],
     [{ there: false }, /^Error: the auth tables are not in this database \(karidns_auth\.credentials is missing\): is it the database of the service\?$/]]) {
     access = a;
     await assert.rejects(rotateTotpKey(cfg, backend, { fsx: f }), want);
@@ -396,17 +403,55 @@ test('rotateTotpKey on PostgreSQL: the role is checked first (row level security
   const prev = Buffer.alloc(32, 2);
   rows.push({ principal_id: '13', totp_secret: wrapSecret(prev, '13', 'y') });
   f.files['/k.old'] = { text: `${prev.toString('hex')}\n` };
-  await assert.rejects(rotateTotpKey(cfg, backend, { fsx: f }), /^Error: 1 stored TOTP secret\(s\) still need the old key in \/k\.old \(a database restored/);
+  await assert.rejects(rotateTotpKey(cfg, backend, { fsx: f }), /^Error: 1 stored secret\(s\) still need the old key in \/k\.old \(a database restored/);
   assert.deepEqual(f.ops, []);
   rows.pop();
   delete f.files['/k.old'];
   sql.length = 0;
-  assert.deepEqual(await rotateTotpKey(cfg, backend, { fsx: f }), { rewrapped: 1, unreadable: 0, finished: false, old: '/k.old' });
+  assert.deepEqual(await rotateTotpKey(cfg, backend, { fsx: f }), { rewrapped: 2, unreadable: 0, finished: false, old: '/k.old' });
   assert.deepEqual(sql, [...check, ['tx', true], ['SELECT principal_id, totp_secret FROM karidns_auth.credentials WHERE totp_secret IS NOT NULL ORDER BY principal_id'],
-    ['UPDATE karidns_auth.credentials SET totp_secret = $3 WHERE principal_id = $1 AND totp_secret = $2', '12', true]]);
+    there('webhooks'), ['SELECT id, secret FROM karidns_auth.webhooks ORDER BY id'],
+    ['UPDATE karidns_auth.credentials SET totp_secret = $3 WHERE principal_id = $1 AND totp_secret = $2', '12', true],
+    ['UPDATE karidns_auth.webhooks SET secret = $3 WHERE id = $1 AND secret = $2', 3, true]]);
   assert.deepEqual(Object.keys(f.files).sort(), ['/k', '/k.old'], 'renamed over the old key, which is kept');
   assert.ok(!Buffer.from(f.files['/k'].text.trim(), 'hex').equals(oldKey));
   assert.ok(Buffer.from(f.files['/k.old'].text.trim(), 'hex').equals(oldKey));
+});
+
+test('rotateTotpKey on SQLite3: the secrets of the webhooks are wrapped again too, decide about .new and .old like the TOTP secrets, and a file without the table still rotates', async () => {
+  const d = await deploy();
+  try {
+    const file = d.config.settings['totp-key-file'];
+    const hex = (k) => `${k.toString('hex')}\n`;
+    const [kPrev, kCur, kNew] = [3, 4, 6].map((b) => Buffer.alloc(32, b));
+    const make = (name, key) => d.backend.tx({ write: true }, (tx) => S.createWebhook(tx, { name, url: 'https://hook.example.test/', events: ['zone.changed'] }, (id) => wrapSecret(key, id, `whsec_${name}`, 'webhook'), null, 0));
+    const a = await make('a', kCur);
+    const opened = async (key) => (await d.backend.tx({}, (tx) => S.webhookSecrets(tx))).map((r) => unwrapSecret(key, r.id, r.secret, 'webhook'));
+    const f = keyFs({ [file]: { text: hex(kCur) } });
+    const keyOf = () => Buffer.from(f.files[file].text.trim(), 'hex');
+    assert.deepEqual(await rotateTotpKey(d.config, d.backend, { fsx: f }), { rewrapped: 1, unreadable: 0, finished: false, old: `${file}.old` });
+    assert.deepEqual(await opened(keyOf()), ['whsec_a']);
+    assert.deepEqual(await opened(kCur), [null]);
+    // the only secret that opens with .new is a webhook's: .new is adopted, not thrown away
+    f.files[`${file}.new`] = { text: hex(kNew) };
+    await d.backend.tx({ write: true }, (tx) => S.updateWebhook(tx, a, { secret: wrapSecret(kNew, a, 'whsec_a', 'webhook') }, 0));
+    assert.deepEqual(await rotateTotpKey(d.config, d.backend, { fsx: f }), { rewrapped: 0, unreadable: 0, finished: true, old: `${file}.old` });
+    assert.ok(keyOf().equals(kNew));
+    // the only secret that still needs .old is a webhook's: refused
+    f.files[`${file}.old`] = { text: hex(kPrev) };
+    await d.backend.tx({ write: true }, (tx) => S.updateWebhook(tx, a, { secret: wrapSecret(kPrev, a, 'whsec_a', 'webhook') }, 0));
+    await assert.rejects(rotateTotpKey(d.config, d.backend, { fsx: f }), /^Error: 1 stored secret\(s\) still need the old key in /);
+    // it changes under the rotation
+    delete f.files[`${file}.old`];
+    await d.backend.tx({ write: true }, (tx) => S.updateWebhook(tx, a, { secret: wrapSecret(kNew, a, 'whsec_a', 'webhook') }, 0));
+    const racing = { tx: (o, fn) => d.backend.tx(o, (tx) => fn({ A: tx.A, dialect: tx.dialect, all: tx.all.bind(tx), get: tx.get.bind(tx), run: async () => ({ changes: 0 }) })) };
+    await assert.rejects(rotateTotpKey(d.config, racing, { fsx: f }), new RegExp(`^Error: the secret of webhook ${a} changed meanwhile: stop the service and run again$`));
+    // an auth file made before 0.8
+    d.backend.db.exec('DROP TABLE auth.webhook_deliveries; DROP TABLE auth.webhooks');
+    assert.equal((await rotateTotpKey(d.config, d.backend, { fsx: f })).rewrapped, 0);
+  } finally {
+    await d.close();
+  }
 });
 
 test('rotationPending and syncDir on the real file system', () => {
@@ -447,6 +492,7 @@ function fakes(over = {}) {
     openBackend: async (c, o) => { captured.onError = o?.onError; captured.warn = o?.warn; return backend; },
     inspect: async () => ({ problems: [], notes: [], versions: { karicheck: 'karicheck 0.6.0' } }),
     listen: async (app) => { events.push(['listen', app.versions.karicheck]); return server; },
+    webhooks: () => ({ start: () => events.push(['webhooks started']), stop: async () => { events.push(['webhooks stopped']); } }),
     ...over,
   };
   return { events, log, proc, deps, captured };
@@ -466,7 +512,7 @@ test('the server: starts, sweeps the sessions, reads the configuration on SIGHUP
   assert.equal(await p, 0);
   assert.ok(f.log.lines.includes('error database connection: connection lost'));
   assert.ok(f.log.lines.includes('warn the connection to the database at db.example.test is not encrypted'));
-  assert.deepEqual(f.events.filter((e) => e[0] !== 'tx'), [['listen', 'karicheck 0.6.0'], ['server closed'], ['backend closed']]);
+  assert.deepEqual(f.events.filter((e) => e[0] !== 'tx'), [['listen', 'karicheck 0.6.0'], ['webhooks started'], ['server closed'], ['webhooks stopped'], ['backend closed']]);
   assert.ok(f.events.some((e) => e[0] === 'tx' && e[1] === true), 'the expired sessions of the SQLite3 file are deleted at the start');
   assert.ok(f.log.lines.some((l) => l.includes(`karidns-webadmin ${VERSION} started (sqlite3, listening on 127.0.0.1:8053)`)));
   assert.ok(f.log.lines.includes('info the configuration was read again'));

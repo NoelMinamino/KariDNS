@@ -8,6 +8,7 @@ import { loadSqlite } from '../../node/lib/sqlite.js';
 import { clip } from '../../node/lib/run.js';
 import { SqliteBackend, PgBackend } from './db.js';
 import * as S from './store.js';
+import { SECRET_KIND } from './webhooks.js';
 import crypto from 'node:crypto';
 import { hashPassword, randomToken, readKeyFile, writeKeyFile, wrapSecret, unwrapSecret } from './crypto.js';
 import { typesArgv, renderArgv } from './tools.js';
@@ -15,9 +16,9 @@ import { loadStatic, defaultUiDir } from './static.js';
 
 const PROGRAM = 'karidns-webadmin';
 
-// the tables the API relies on: the auth tables (schema version 3, with the tables of items D and E and the preferences of 0.7) and the zone data tables of a dataset
+// the tables the API relies on: the auth tables (schema version 3, with the tables of items D and E, the preferences of 0.7 and the webhooks of 0.8) and the zone data tables of a dataset
 export const AUTH_TABLES = ['auth.principals', 'auth.credentials', 'auth.memberships', 'auth.principal_closure', 'auth.rr_policies', 'auth.grants', 'auth.sessions',
-  'auth.api_tokens', 'auth.preferences', 'auth.templates', 'auth.template_records', 'auth.oidc_states', 'auth.schema_version'];
+  'auth.api_tokens', 'auth.preferences', 'auth.templates', 'auth.template_records', 'auth.oidc_states', 'auth.webhooks', 'auth.webhook_deliveries', 'auth.webhook_cursor', 'auth.schema_version'];
 export const DATA_TABLES = ['domains', 'records', 'domainmetadata', 'cryptokeys', 'karidns_schema_version', 'karidns_zone_state', 'karidns_zone_versions', 'karidns_zone_version_rrsets',
   'karidns_domain_views', 'karidns_signer_state', 'karidns_key_requests', 'karidns_record_tags', 'karidns_record_tinydns', 'karidns_zone_tagdefs'];
 
@@ -239,8 +240,8 @@ export function syncDir(dir, fsx = fs) {
   }
 }
 
-// Before a rotation writes anything: the connection sees every row of the credentials (PostgreSQL: row level security does not bind its role, and it may read and change
-// the table), and the auth tables are there at all (the database of the service).  A role that RLS binds would see none of the secrets, wrap none, and the rename would
+// Before a rotation writes anything: the connection sees every row of the credentials and of the webhooks (PostgreSQL: row level security does not bind its role, and it may
+// read and change the tables), and the auth tables are there at all (the database of the service).  A role that RLS binds would see none of the secrets, wrap none, and the rename would
 // leave every stored secret under a key that is gone.
 async function checkRotationAccess(backend) {
   await backend.tx({}, async (tx) => {
@@ -248,11 +249,29 @@ async function checkRotationAccess(backend) {
       throw new Error(`the auth tables are not in this database (${tx.dialect === 'pg' ? 'karidns_auth.credentials' : `the table credentials of the auth file`} is missing): is it the database of the service?`);
     }
     if (tx.dialect !== 'pg') return;
-    const r = await tx.get(`SELECT row_security_active('karidns_auth.credentials') AS rls, has_table_privilege('karidns_auth.credentials', 'SELECT') AND has_table_privilege('karidns_auth.credentials', 'UPDATE') AS may`);
-    if (r.rls) throw new Error('row level security binds the role of this connection on karidns_auth.credentials, it would not see every TOTP secret: give --bootstrap-conninfo-file the connection of the table owner');
-    if (!r.may) throw new Error('the role of this connection may not read and change karidns_auth.credentials: give --bootstrap-conninfo-file the connection of the table owner');
+    for (const [t, what] of [['credentials', 'TOTP secret'], ...((await hasWebhooks(tx)) ? [['webhooks', 'secret of a webhook']] : [])]) {
+      const r = await tx.get(`SELECT row_security_active('karidns_auth.${t}') AS rls, has_table_privilege('karidns_auth.${t}', 'SELECT') AND has_table_privilege('karidns_auth.${t}', 'UPDATE') AS may`);
+      if (r.rls) throw new Error(`row level security binds the role of this connection on karidns_auth.${t}, it would not see every ${what}: give --bootstrap-conninfo-file the connection of the table owner`);
+      if (!r.may) throw new Error(`the role of this connection may not read and change karidns_auth.${t}: give --bootstrap-conninfo-file the connection of the table owner`);
+    }
   });
 }
+
+// (a database made before 0.8, whose schema files were not applied again yet, has no webhooks and so no secrets of them)
+const hasWebhooks = async (tx) => (await S.missingTables(tx, '', ['auth.webhooks'])).length === 0;
+
+// Everything that is wrapped with the key: every place of a rotation looks at this list, so that no kind of secret is left under a key that goes away.
+// -> [{ kind (the associated data of crypto.js wrapSecret), id, secret, what (for a message), replace(tx, new) -> { changes } }]
+async function storedSecrets(tx) {
+  const totp = (await S.totpSecrets(tx)).map((r) => ({
+    kind: 'totp', id: r.principal_id, secret: r.totp_secret, what: `the TOTP secret of principal ${r.principal_id}`, replace: (t, w) => S.replaceTotp(t, r.principal_id, r.totp_secret, w),
+  }));
+  if (!(await hasWebhooks(tx))) return totp;
+  return [...totp, ...(await S.webhookSecrets(tx)).map((r) => ({
+    kind: SECRET_KIND, id: r.id, secret: r.secret, what: `the secret of webhook ${r.id}`, replace: (t, w) => S.replaceWebhookSecret(t, r.id, r.secret, w),
+  }))];
+}
+const opens = (key, r) => unwrapSecret(key, r.id, r.secret, r.kind);
 
 // Every stored secret that opens with `from` wrapped again with `to`, in one transaction, each with a compare-and-swap update.  A secret that opens with `to` already is
 // left (an earlier run wrapped it); one that opens with neither is left and counted.  -> { rewrapped, unreadable }
@@ -260,24 +279,25 @@ async function rewrapAll(backend, from, to) {
   let rewrapped = 0;
   let unreadable = 0;
   await backend.tx({ write: true }, async (tx) => {
-    for (const r of await S.totpSecrets(tx)) {
-      if (unwrapSecret(to, r.principal_id, r.totp_secret) !== null) continue;
-      const plain = unwrapSecret(from, r.principal_id, r.totp_secret);
+    for (const r of await storedSecrets(tx)) {
+      if (opens(to, r) !== null) continue;
+      const plain = opens(from, r);
       if (plain === null) { unreadable++; continue; }
-      const done = await S.replaceTotp(tx, r.principal_id, r.totp_secret, wrapSecret(to, r.principal_id, plain));
-      if (done.changes !== 1) throw new Error(`the TOTP secret of principal ${r.principal_id} changed meanwhile: stop the service and run again`);
+      const done = await r.replace(tx, wrapSecret(to, r.id, plain, r.kind));
+      if (done.changes !== 1) throw new Error(`${r.what} changed meanwhile: stop the service and run again`);
       rewrapped++;
     }
   });
   return { rewrapped, unreadable };
 }
 
-// karidns-webadmin --rotate-totp-key (decision S-2, 0.7; the service is stopped): a new key in <totp-key-file>.new (0600, O_EXCL), every stored TOTP secret wrapped again
-// with it in one transaction, the old key kept as <totp-key-file>.old (0600; an older .old is replaced), then the new file renamed over the old and the directory synced.
+// karidns-webadmin --rotate-totp-key (decision S-2, 0.7; the service is stopped): a new key in <totp-key-file>.new (0600, O_EXCL), every stored secret (TOTP, and 0.8 the
+// webhooks': storedSecrets) wrapped again with it in one transaction, the old key kept as <totp-key-file>.old (0600; an older .old is replaced), then the new file renamed over the old and the directory synced.
 // A run that died after its commit left .new with secrets wrapped by it, and a service started meanwhile may have written secrets under the old key (the start refuses
 // while .new is there, but an older release or a service that was never stopped does not): a second run that finds some secret opening with .new adopts .new, wraps
 // the secrets that still open with the old key again with it, keeps .old and renames.  A .new that no secret opens with (a run that died before its commit) or that is
-// not a key is discarded and the rotation done again.  A secret that opens with neither key (a key lost before) is left as it is and counted: its user enrols again.
+// not a key is discarded and the rotation done again.  A secret that opens with neither key (a key lost before) is left as it is and counted: its user enrols again,
+// or the webhook gets a new one.
 // The old key file is never destroyed: it stays as .old for the operator to delete once the logins work, and an .old that still opens a stored secret is not replaced
 // (refused before anything is written, on a new rotation and on an adopting rerun alike).
 // -> { rewrapped, unreadable, finished, old } (finished: an earlier run's key was adopted; old: the path of the kept key).
@@ -310,8 +330,8 @@ export async function rotateTotpKey(config, backend, { fsx = fs, uid } = {}) {
       if (!e.badKey) throw new Error(`${e.message} (look at it, move it aside, and run again)`);
     }
     if (prev && !prev.equals(old)) {
-      const n = (await backend.tx({}, (tx) => S.totpSecrets(tx))).filter((r) => unwrapSecret(prev, r.principal_id, r.totp_secret) !== null).length;
-      if (n) throw new Error(`${n} stored TOTP secret(s) still need the old key in ${kept} (a database restored from a backup made before the last rotation?), so it is not replaced: move ${kept} aside only when you are sure those secrets are not needed, and run again`);
+      const n = (await backend.tx({}, storedSecrets)).filter((r) => opens(prev, r) !== null).length;
+      if (n) throw new Error(`${n} stored secret(s) still need the old key in ${kept} (a database restored from a backup made before the last rotation?), so it is not replaced: move ${kept} aside only when you are sure those secrets are not needed, and run again`);
     }
   }
   let pending = null;
@@ -322,8 +342,8 @@ export async function rotateTotpKey(config, backend, { fsx = fs, uid } = {}) {
     if (e.badKey) fsx.unlinkSync(next);
   }
   if (pending) {
-    const rows = await backend.tx({}, (tx) => S.totpSecrets(tx));
-    if (rows.some((r) => unwrapSecret(pending, r.principal_id, r.totp_secret) !== null)) {
+    const rows = await backend.tx({}, storedSecrets);
+    if (rows.some((r) => opens(pending, r) !== null)) {
       const r = await rewrapAll(backend, old, pending);
       finish();
       return { ...r, finished: true, old: kept };

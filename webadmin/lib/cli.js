@@ -9,6 +9,7 @@ import { Router, listen, closeServer, reloadTls } from './http.js';
 import { ROUTES } from './routes.js';
 import { openBackend, inspect, createAdmin, readOidcProviders, rotateTotpKey, rotationPending, rotationPendingProblem } from './setup.js';
 import { loadKeyFile } from './crypto.js';
+import { WebhookWorker } from './webhooks.js';
 import * as S from './store.js';
 
 export { VERSION };
@@ -25,8 +26,8 @@ Zone data is read from the database and exported by karidns-zone; who may see an
   -c, --config FILE                 the configuration file (default ${DEFAULT_CONFIG})
       --check                       read the configuration, check the files and their modes, the tools and the database schema, and exit (0 = fine, 1 = a problem)
       --create-admin NAME           make a user NAME with a global master grant and print its one-time password (run it once, as the service user)
-      --rotate-totp-key             a new totp-key-file, every stored TOTP secret wrapped again with it, the old key kept as <totp-key-file>.old (delete it once
-                                    the TOTP logins work).  Stop the service first and run as the service user; a run that stopped half-way is finished by
+      --rotate-totp-key             a new totp-key-file, every stored TOTP and webhook secret wrapped again with it, the old key kept as <totp-key-file>.old
+                                    (delete it once the TOTP logins work).  Stop the service first and run as the service user; a run that stopped half-way is finished by
                                     running it again, and the service does not start while <totp-key-file>.new is there
       --bootstrap-conninfo-file F   PostgreSQL only: the connection of a role that row level security does not bind (the table owner), for --create-admin and
                                     --rotate-totp-key (which refuses a role that row level security binds)
@@ -67,7 +68,7 @@ export function parseArgs(argv) {
 // The server.  io: { stdout, stderr, proc (signals), deps }.  Resolves with the exit status after SIGTERM / SIGINT.
 export async function main(argv, io = {}) {
   const { stdout = process.stdout, stderr = process.stderr, proc = process, deps = {} } = io;
-  const d = { loadConfig, openBackend, inspect, createAdmin, rotateTotpKey, rotationPending, readOidc: readOidcProviders, createLogger, loadKeyFile: (f) => loadKeyFile(f, fs), listen, run: runChild, ...deps };
+  const d = { loadConfig, openBackend, inspect, createAdmin, rotateTotpKey, rotationPending, readOidc: readOidcProviders, createLogger, loadKeyFile: (f) => loadKeyFile(f, fs), listen, run: runChild, webhooks: (app) => new WebhookWorker(app), ...deps };
   let opts;
   try {
     opts = parseArgs(argv);
@@ -90,7 +91,7 @@ export async function main(argv, io = {}) {
     if (bad.length) { for (const p of bad) stderr.write(`karidns-webadmin: ${p}\n`); return 1; }
     if (config.settings.database === 'pg' && !opts.bootstrap) {
       stderr.write(opts.rotate
-        ? 'karidns-webadmin: on PostgreSQL --rotate-totp-key needs --bootstrap-conninfo-file: the API role sees the credentials of its own principal only (row level security); use the connection of the table owner\n'
+        ? 'karidns-webadmin: on PostgreSQL --rotate-totp-key needs --bootstrap-conninfo-file: the API role does not see every stored secret (row level security); use the connection of the table owner\n'
         : 'karidns-webadmin: on PostgreSQL --create-admin needs --bootstrap-conninfo-file: the API role cannot make the first user (row level security); use the connection of the table owner\n');
       return 1;
     }
@@ -102,7 +103,7 @@ export async function main(argv, io = {}) {
         stdout.write(r.finished
           ? `the TOTP key of an earlier run is now ${config.settings['totp-key-file']}: ${r.rewrapped} secret(s) that still opened with the old key wrapped again with it\n`
           : `the TOTP key is new: ${r.rewrapped} secret(s) wrapped again with it in ${config.settings['totp-key-file']}\n`);
-        if (r.unreadable) stdout.write(`${r.unreadable} secret(s) open with no key and were left as they are: reset the TOTP of those users (POST /api/v1/principals/{id}/credentials {"action":"reset-totp"})\n`);
+        if (r.unreadable) stdout.write(`${r.unreadable} secret(s) open with no key and were left as they are: reset the TOTP of those users (POST /api/v1/principals/{id}/credentials {"action":"reset-totp"}), make a new secret for those webhooks (POST /api/v1/webhooks/{id}/secret)\n`);
         stdout.write(`the old key is kept in ${r.old}: delete it once the TOTP logins work\n`);
         return 0;
       }
@@ -209,6 +210,8 @@ export async function main(argv, io = {}) {
   sweep();
   const timer = setInterval(sweep, 3600000);
   timer.unref();
+  const webhooks = d.webhooks(app);
+  webhooks.start();
   const onTerm = () => { log.info('stopping'); stopping = true; resolveDone(0); };
   const onHup = () => {
     try {
@@ -238,6 +241,7 @@ export async function main(argv, io = {}) {
   const status = await done;
   clearInterval(timer);
   await closeServer(server);
+  await webhooks.stop();
   await app.drain();
   await backend.close();
   proc.off('SIGTERM', onTerm);
