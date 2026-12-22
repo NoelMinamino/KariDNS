@@ -61,7 +61,9 @@ my %tier_a_files = map { $_ => 1 } (
     "dns_zone_parser.c", "dns_config_parser.c", "dns_tinydns_parser.c",
     "dns_utils.c", "dns_log_front.c", "dns_cidr.c", "dns_tsig_acl.c", "dns_query_engine.c",
     "dns_axfr_ixfr.c", "dns_dynamic_update.c", "dns_notify.c", "dns_update_apply.c", "dns_catalog_zone.c",
-    "dns_rrl.c", "dns_edns_ecs.c", "dns_edns_resp.c"
+    "dns_rrl.c", "dns_edns_ecs.c", "dns_edns_resp.c",
+    # the control channel protocol (docs/kdctl1-spec.md): network input before and after authentication
+    "ctl_wire.c", "ctl_keys.c", "ctl_selftest.c", "ctl_budget.c", "ctl_reasm.c", "ctl_replay.c", "ctl_hs.c", "ctl_session.c", "ctl_stream.c", "ctl_cc.c", "ctl_rpc.c", "ctl_bulk.c"
 );
 
 my %tier_b_files = map { $_ => 1 } (

@@ -3,6 +3,7 @@
 #
 #   rank 0  src/lib/       portable core: wire format, utils, zone text parser, CIDR, diagnostics (dag, dnsqps and dnsherd link only this)
 #   rank 1  src/config/    named.conf parser, TSIG / ACL
+#   rank 1  src/ctl/       the KDCTL/1 protocol library of the control channel: an island, see 6.
 #   rank 2  src/zone/      compiled zone image, zone lint
 #   rank 3  src/db/        database loader, drivers, KDB1 stream, PowerDNS reader
 #   rank 4  src/zoneio/    zone text / rows / render / changes / import / export (karidns-zone)
@@ -17,7 +18,9 @@
 #      only itself;
 #   5. the ceilings of tools/, per directory: dag, dnsqps, dnsherd, tapstat and common reach rank 0 only; admin rank 4, and in it karictl rank 0
 #      and karicheck rank 3.  No tool includes a server header.  A tools/ header gets the lowest ceiling of the tools/ files that include
-#      it (transitively), so dag -> tools/common/x.h -> a config header is reported.
+#      it (transitively), so dag -> tools/common/x.h -> a config header is reported;
+#   6. src/ctl/ stands beside the other layers: it includes only src/ctl/ and src/lib/ (never the server or the configuration), and under src/ only
+#      src/server/ includes it.  The server and the control client link the same protocol code, and neither drags the other in.
 #
 # The files checked are the tracked ones (git ls-files) when DIR is a git work tree, so untracked scratch files do not count; in a tree
 # without git (a tarball, a git archive export) every .c / .h on disk is checked.  --all-files forces the second way.
@@ -42,8 +45,9 @@ while (@ARGV) {
 $root = abs_path(File::Spec->catdir(dirname($0), File::Spec->updir)) unless defined $root;
 -d "$root/src" or die "$root/src: no such directory\n";
 
-my @src_layers = (['src/lib', 0], ['src/config', 1], ['src/zone', 2], ['src/db', 3], ['src/zoneio', 4], ['src/server', 5]);
-my %layer_name = (0 => 'lib', 1 => 'config', 2 => 'zone', 3 => 'db', 4 => 'zoneio', 5 => 'server');
+my @src_layers = (['src/lib', 0], ['src/config', 1], ['src/ctl', 1], ['src/zone', 2], ['src/db', 3], ['src/zoneio', 4], ['src/server', 5]);
+my %layer_name = (0 => 'lib', 1 => 'config', 2 => 'zone', 3 => 'db', 4 => 'zoneio', 5 => 'server');     # of a ceiling
+sub layer_of { return $_[0] =~ m{^src/([^/]+)/} ? $1 : ''; }
 
 # the directories of tools/ and their ceilings; tools/common/ is what the tools share
 my %tool_dir_ceiling = (dag => 0, dnsqps => 0, dnsherd => 0, tapstat => 0, common => 0, admin => 4);
@@ -194,10 +198,15 @@ for my $rel (@files) {
             else { cross_tool($rel, $ln, $path); }
             next;
         }
+        my ($from_layer, $to_layer) = (layer_of($rel), layer_of($path));
         if (defined $from && $to > $from) {
-            fail("$rel:$ln: includes $target (src/$layer_name{$to}, rank $to) from rank $from ($layer_name{$from}): an upward include");
+            fail("$rel:$ln: includes $target (src/$to_layer, rank $to) from rank $from ($from_layer): an upward include");
+        } elsif ($from_layer eq 'ctl' && $to_layer ne 'ctl' && $to_layer ne 'lib') {
+            fail("$rel:$ln: includes $target (src/$to_layer): src/ctl/ includes only src/ctl/ and src/lib/");
+        } elsif ($to_layer eq 'ctl' && defined $from && $from_layer ne 'ctl' && $from_layer ne 'server') {
+            fail("$rel:$ln: includes $target (src/ctl): under src/ only src/server/ includes src/ctl/");
         } elsif (defined $ceil && $to > $ceil) {
-            fail("$rel:$ln: includes $target (src/$layer_name{$to}, rank $to): over the $ceil_why");
+            fail("$rel:$ln: includes $target (src/$to_layer, rank $to): over the $ceil_why");
         }
     }
 }
