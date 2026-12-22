@@ -16,3 +16,5 @@ packaging/freebsd/rc.d/* text eol=lf
 packaging/freebsd/karidns-signer text eol=lf
 packaging/freebsd/karidns-webadmin text eol=lf
 tests/suite_durations.tsv text eol=lf
+# the vectors of the control channel, compared byte for byte with what the C code writes (test_ctl_crypto)
+tests/vectors/* text eol=lf
