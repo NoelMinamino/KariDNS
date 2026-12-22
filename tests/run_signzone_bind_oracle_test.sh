@@ -327,6 +327,11 @@ EOP
     if command -v ldns-verify-zone >/dev/null 2>&1; then
         nr=$((nr + 1))
         ldns-verify-zone -Z o.zmd > o.zmd.l 2>&1; if grep -q -i zonemd o.zmd.l; then echo "  FAIL: retain future_signer with --zonemd: ldns-verify-zone does not accept the digest"; head -5 o.zmd.l; fr=$((fr + 1)); fi
+        # ... and that check can fail: one digit of the digest changed must be reported (the message of the digest itself: the RRSIG over the ZONEMD breaks too)
+        nr=$((nr + 1))
+        perl -pe 'if ($f) { $f = 0; s/^(\s+)([0-9A-F])/$1 . ($2 eq q(0) ? q(1) : q(0))/e } $f = 1 if /\sIN\s+ZONEMD\s+\d+\s+1\s+1\s+\($/' o.zmd > o.zmd.bad
+        ldns-verify-zone -Z o.zmd.bad > o.zmd.b 2>&1
+        if cmp -s o.zmd o.zmd.bad || ! grep -q "Could not validate zone digest" o.zmd.b; then echo "  FAIL: retain future_signer with --zonemd: ldns-verify-zone does not report a changed digest"; head -5 o.zmd.b; fr=$((fr + 1)); fi
     fi
     # a change of the RRset after it was signed: made again by a key of ours, kept for a key without a private key (the file is gone: "offline")
     sed 's/^ns1\.example\.com\. 3600 IN A .*/ns1.example.com. 3600 IN A 192.0.2.99/; s/^ns1\.example\.com\.[[:space:]]*3600[[:space:]]*IN[[:space:]]*A[[:space:]].*/ns1.example.com. 3600 IN A 192.0.2.99/' s0 > s0.chg

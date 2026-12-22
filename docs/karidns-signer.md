@@ -265,10 +265,10 @@ Algorithm rollovers (RFC 6781) follow the same steps with the two algorithms' ke
 
 ## LIMITS
 
-* **The first signing of a zone is also the longest**; the NSEC / NSEC3 chain is rebuilt on every run (above), so a re-sign of a big zone costs nearly as much CPU as the first signing (the measurements show the factor), while the signatures that are still good are kept.
+* **Signing a big zone again is not always cheaper than the first time**; the NSEC / NSEC3 chain is rebuilt on every run (above), and the signatures that are still good are checked and kept: with ECDSA and Ed25519 that costs more than making new ones, with RSA and ML-DSA-44 it is cheaper (see the measurements).
 * **Catch-up limit.** A change by someone else without a serial bump within about 1 to 2 seconds of the last signature is found only at the next change of the zone or at expiry, not by the change log (it cannot be told from the signer's own rows by time). The hourly scan compares the SOA serial and finds the usual cases.
 * **Retired keys** keep their old signatures until they expire (above).
-* **SQLite3: a row per changed row.** Its triggers write one change-log row per changed row (PostgreSQL: a few per write), and the signer reads 20,000 rows at a time (a full batch is followed by the next read at once, 0.6.1; before that, one batch per 2-s poll). The rows of its own write for a zone of 100,000 records are skipped over in a few seconds; a change made by someone else in that time is seen after it. Memory: a run of `karidns-zone import --signer` for 100,000 records peaks at 640 to 750 MB (see the measurements); with big zones keep `workers` low.
+* **SQLite3: a row per changed row.** Its triggers write one change-log row per changed row (PostgreSQL: a few per write), and the signer reads 20,000 rows at a time (a full batch is followed by the next read at once, 0.6.1; before that, one batch per 2-s poll). The rows of its own write for a zone of 100,000 records are skipped over in a few seconds; a change made by someone else in that time is seen after it. Memory: a run of `karidns-zone import --signer` for 100,000 records peaks at about 650 to 690 MiB (see the measurements); with big zones keep `workers` low.
 * **Algorithms** 8, 10, 13, 14, 15, 16 and 18 (18 with OpenSSL 3.5 or later). Algorithms 5 and 7 are refused. A zone name must be plain LDH, and at most 248 octets long: `sign` writes the DS set as `dsset-<zone>.` into the work directory, and a longer name exceeds the 255 octets of a file name (`NAME_MAX`); such a zone fails at once with a message (0.7, with BIND's key files `K<zone>.+<alg>+<tag>.private`, the limit was 235). The `NSEC3PARAM` metadata of a signed zone must have at most 65535 iterations (RFC 5155: a 16-bit field).
 * **Zone types.** Only primary zones (`NATIVE`, `MASTER`) with one SOA at the apex.
 * **One signer per SQLite3 file**; several on PostgreSQL (advisory locks).
@@ -285,37 +285,62 @@ The signer never competes with the server for CPU if you do not let it. Signing 
 
 ## MEASUREMENTS
 
-Measured with 0.7 (BIND's `dnssec-keygen` / `dnssec-signzone`; the numbers of `karidns-signzone` follow with the 0.8 measurement) on the build host of the project, with the defaults of this manual (ECDSA P-256 CSK, NSEC3 without salt and with 0 iterations, `validity` 14d, `refresh` 3.5 days, `jitter` 1 day, `verify yes`), `log = stderr`, the work directory on the ordinary disk (the jail has no tmpfs), and no server: the SQLite3 reload (`karictl reload`) fails fast on every zone (no socket), so each run includes one failed `karictl`. The numbers are the host's, not a guarantee.
+Measured with 0.8 (`karidns-signzone`; no BIND tool in the signer) on FreeBSD 15.1-RELEASE-p7 amd64, bare metal, Intel Xeon E3-1225 v3 (8 CPUs as FreeBSD reports them), 16 GiB, ZFS (compression on) on a SATA SSD, OpenSSL 3.5.9, Node.js 24.22.1, SQLite 3.54.1; BIND 9.20.30 `dnssec-signzone` only as a comparison. Memory is the peak resident set size (`/usr/bin/time -l`). The numbers are the host's, not a guarantee.
 
-| | |
-|---|---|
-| Host | FreeBSD 15.1-RELEASE-p4 amd64, a jail on a shared host, 4 vCPUs (QEMU Virtual CPU version 2.5+), 10 GiB RAM |
-| Software | Node.js 24.19.0, BIND 9.20.29 (`bind-tools`), SQLite 3.53.3, PostgreSQL 18.6 (a private local cluster, TCP over 127.0.0.1, `fsync` off, `shared_buffers` 128 MB), `pg` 8.23.1 |
-| Signer | `workers` = 2 (the default for 4 CPUs) unless said otherwise; one signer process |
+**The signed zone file must not be larger than 256 MiB.** `karicheck` and `karidns-zone import --signer` refuse a larger one, so the signer cannot sign such a zone. With the record mix below (SOA, 2 NS, A records, NSEC3) that is about 440,000 records with ECDSA P-256 or Ed25519, 230,000 with RSA-2048 and 38,000 with ML-DSA-44.
 
-**One zone of 100,000 records** (SOA, 2 NS, 99,997 A; SQLite3, 93 MB database file after signing; `workers` 2, one zone):
+**`karidns-signzone sign` alone**, a zone of 100,000 records (SOA, 2 NS, 99,997 A), one combined signing key, NSEC3 without salt and with 0 iterations, the options the signer uses, the check of the written zone included. Wall-clock seconds with `-n 1` / `-n 2` / `-n 4` threads:
+
+| Algorithm | First signing | `dnssec-signzone` | Signing again (one new A record) | `dnssec-signzone` |
+|---|---|---|---|---|
+| 13 ECDSAP256SHA256 | 30.9 / 27.2 / 25.6 | 33.4 / 28.4 / 26.1 | 45.0 / 35.4 / 31.4 | 47.2 / 36.2 / 32.9 |
+| 15 ED25519 | 37.6 / 33.1 / 31.4 | 39.1 / 33.9 / 31.4 | 54.9 / 43.2 / 39.2 | 56.5 / 44.3 / 39.0 |
+| 8 RSASHA256 2048 | 142 / 82 / 54 | 143 / 86 / 55 | 19.3 / 16.6 / 15.8 | 23.4 / 19.4 / 18.0 |
+| 18 MLDSA44 | 182 / 113 / 84 | (not in BIND 9.20) | 77 / 63 / 58 | |
+
+Peak memory at 100,000 records: about 470 to 560 MiB for ECDSA and Ed25519 (`dnssec-signzone`: 160 to 175 MiB), 730 to 770 MiB for RSA-2048, 3.2 to 3.9 GiB for ML-DSA-44.
+
+The check of the written zone runs in one thread and is most of the time for the fast algorithms: with `-P` (no check) the first signing of the ECDSA zone takes 8.9 s with one thread and 3.6 s with four (120 MiB), and `karidns-signzone verify` alone takes 22 s. For ECDSA and Ed25519, keeping the signatures that are still good costs more than making new ones (`--no-reuse`: 27.4 s with four threads against 31.4 s).
+
+**1,000,000 records** (algorithm 13, NSEC3; `sign` alone, one run each; the signed file is 608 MB, so the signer itself cannot import it):
+
+| | `karidns-signzone` | `dnssec-signzone` |
+|---|---|---|
+| First signing, 4 threads | 260 s, 4.2 GiB | 271 s, 1.4 GiB |
+| Signing again, 4 threads | 323 s, 5.0 GiB | 326 s, 1.5 GiB |
+| First signing without the check (`-P`), 1 / 4 threads | 89 / 35 s, 1.0 GiB | 134 / 59 s, 1.3 GiB |
+
+**One zone of 100,000 records through `karidns-signer`** (algorithm 13, NSEC3; SQLite3; `validity` 14d, `refresh` 3.5 days, `jitter` 1 day, `verify yes`; the work directory on disk; no server, so the `karictl reload` of each run fails; median of three runs):
 
 | | First signing (key request) | Signing again after one new A record |
 |---|---|---|
-| The run of the signer (log: `signed <zone>: ... ms`) | 27.2 s (27.1 to 27.3 in three runs) | 31.7 s (31.7 to 31.8) |
-| `karidns-zone export --signer` | 0.7 s, 131 MB peak RSS | 2.2 s, 340 MB |
-| `dnssec-signzone` | 14.9 s (18.4 s CPU), 168 MB | 16.3 s (22.7 s CPU), 162 MB |
-| `karidns-zone import --signer` | 9.7 s, 638 MB (994 MB before the memory work below) | 11.4 s, 747 MB (1,085 MB before) |
-| Peak RSS of the signer (Node) | 160 to 200 MB over the runs (it holds no zone data) | |
-| From the request, or the change, to the new serial in the database | 28 s | 39 s (2 s poll of the change log + 5 s `debounce` + the run) |
+| The run of the signer (log: `signed <zone>: ... ms`) | 53.9 s | 51.0 s |
+| `karidns-zone export --signer` | 1.2 s, 129 MiB | 4.6 s, 366 MiB |
+| `karidns-signzone sign` (check included) | 25.5 s, 471 MiB | 30.5 s, 591 MiB |
+| `karicheck` | 3.4 s, 355 MiB | 3.4 s, 355 MiB |
+| `karidns-zone import --signer` | 23.5 s, 646 MiB | 11.9 s, 689 MiB |
+| Peak RSS of the signer (Node) | 180 to 270 MiB | |
 
-The signing again is not faster than the first signing: the NSEC3 chain and its signatures are made new in every run (see "How a zone is signed"), and the importer writes the chain again. The exported signed zone is 46 MB; `dnssec-verify -z` takes 13 s on it. `karidns-zone import --signer` is the largest of the three: it holds the parsed signed file (400,000 records for this zone, about 320 MB), the rows made from it and the zone read back from the database to check it. It frees the file's text and arena as soon as they are compared and the rows before it reads the written zone back, so the peak is that read-back (PostgreSQL: 997 MB before, 628 MB now, 10.5 s). Two such zones at once would use about 1.3 GB together for these programs: keep `workers` low for big zones.
+The database is 90 MB and the exported signed zone 45 MB.
 
-**Many small zones** (6 records each: SOA, 2 NS, 3 A; SQLite3 unless said; the run is the whole pipeline of a zone: `dnssec-keygen` (first signing only), export, `dnssec-signzone`, `karicheck`, import, reload attempt; 0.7):
+**ML-DSA-44 and large zones.** A 100,000-record zone signed with algorithm 18 is 700 MB, above the limit: the run fails at `karicheck`. The largest size tried that passes, 35,000 records (245 MB), needs:
 
-| | `workers` | zones | First signing (key requests) | Signing again (every zone due at once) | Peak RSS of Node |
-|---|---|---|---|---|---|
-| SQLite3 | 1 | 2,000 | 286 s = 7.0 zones/s (136 ms per run) | 265 s = 7.5 zones/s (127 ms) | 281 MB |
-| SQLite3 | 2 (default) | 2,000 | 160 s = 12.5 zones/s (150 ms) | 145 s = 13.8 zones/s (137 ms) | 284 MB |
-| SQLite3 | 2 (default) | 10,000 | 840 s = 11.9 zones/s (162 ms) | 696 s = 14.4 zones/s (134 ms) | 276 MB |
-| PostgreSQL (signer role, RLS on) | 2 (default) | 2,000 | 166 s = 12.0 zones/s (154 ms) | 155 s = 12.9 zones/s (147 ms) | 199 MB |
+| | First signing | Signing again |
+|---|---|---|
+| `export --signer` | 0.4 s, 61 MiB | 6.5 s, 1.0 GiB |
+| `sign` | 27.0 s, 1.1 GiB | 19.3 s, 1.2 GiB |
+| `karicheck` | 3.7 s, 716 MiB | 3.7 s, 716 MiB |
+| `import --signer` | 18.1 s, 1.3 GiB | 12.2 s, 1.5 GiB |
 
-Two workers give 1.8 times the throughput of one on 4 CPUs. At 14 zones a second (1.2 million a day) and a zone signed again about every 10 days (`validity` 14d, `refresh` 3.5d, `jitter` 1d), the re-signing of about 12 million small zones would use the two workers fully, with the CPUs to themselves (arithmetic from the table, not measured; the changes of the zones and the load of the database come on top). The CI runs PostgreSQL 17; the numbers above are PostgreSQL 18.
+**Many small zones** (6 records each: SOA, 2 NS, 3 A; SQLite3; algorithm 13; the run is the whole pipeline of a zone):
+
+| `workers` | zones | First signing (key requests) | Signing again (every zone due at once) | Peak RSS of Node |
+|---|---|---|---|---|
+| 1 | 2,000 | 216 s = 9.3 zones/s (104 ms per run) | 192 s = 10.4 zones/s (94 ms) | 258 MiB |
+| 2 | 2,000 | 150 s = 13.3 zones/s (146 ms) | 135 s = 14.8 zones/s (133 ms) | 251 MiB |
+| 4 (default here) | 2,000 | 152 s = 13.1 zones/s (301 ms) | 132 s = 15.2 zones/s (260 ms) | 246 MiB |
+
+More than two workers did not add throughput on this host. PostgreSQL and 10,000 zones were not measured with 0.8.
 
 ## FILES
 
