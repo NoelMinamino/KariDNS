@@ -166,7 +166,7 @@ t "malformed request with OPT, the TSIG is good"            '^rcode=1 tc=0 aa=0 
 t "malformed request, the TSIG key is wrong: NOTAUTH"       '^rcode=9 ' --name kz.test --type AXFR --opcode 4 --key "k1:$BADSECRET"
 t "octets after a good TSIG: FORMERR"                       '^rcode=1 ' --name kz.test --type AXFR --trailing 16 --key "k1:$SECRET"
 
-sleep 1   # (the xfer-out lines are limited to 50 a second, dns_utils.c logev_rate_limit(): the log checks below want every one)
+sleep 1   # (the xfer-out lines are limited to 50 a second, dns_log_front.c logev_rate_limit(): the log checks below want every one)
 echo "== QCLASS other than IN (RFC 5936 §2.1.2: the class of the zone): no such zone, REFUSED without a transfer"
 NA='^rcode=5 tc=0 aa=0 qd=1 an=0 ns=0 '
 t "AXFR of class CH"                            "$NA" --name ax.test --type AXFR --class 3

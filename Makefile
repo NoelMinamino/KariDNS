@@ -56,21 +56,21 @@ LDFLAGS += -flto -pthread -lm $(BREW_LDFLAGS) $(DARWIN_LDFLAGS) $(HARDEN_LDFLAGS
 # --- Source groups ---------------------------------------------------------------------------------------------------------
 # The sets of sources that several programs, tests and fuzzers link; a list below names a group instead of repeating its files.  The order
 # of a group is the link order of everything that uses it.  BSD make and GNU make 3.81 alike: plain `=`, nothing else.
-# the wire format; dns_wire.c needs the DNSSEC key code (key tag, TSIG / SIG(0))
-WIRE_SRCS = src/lib/dns_wire.c src/lib/dns_dnssec_key.c src/lib/dns_dnssec_alg.c
+# the wire format; dns_wire.c and dns_tsig.c need the DNSSEC key code (key tag, SIG(0))
+WIRE_SRCS = src/lib/dns_wire.c src/lib/dns_tsig.c src/lib/dns_dnssec_key.c src/lib/dns_dnssec_alg.c
 # the portable core that dag, dnsqps and the small fuzzers link
-DNS_LIB_SRCS = $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_zone_parser.c src/lib/dns_cidr.c
+DNS_LIB_SRCS = $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_zone_parser.c src/lib/dns_cidr.c
 # the zone parsers and what they need
-ZONE_WIRE_SRCS = src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c
+ZONE_WIRE_SRCS = src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c
 # the configuration parser and what it needs
-CONF_SRCS = src/config/dns_config_parser.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c
+CONF_SRCS = src/config/dns_config_parser.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c
 # the same set, zone parsers first
 CONF_ZFIRST_SRCS = src/config/dns_config_parser.c src/lib/dns_diag.c $(ZONE_WIRE_SRCS)
 # what karicheck adds to the configuration parser
 CHECK_SRCS = src/zone/dns_zone_lint.c src/zone/dns_zone_canon.c src/db/dns_db_checkproto.c src/lib/dns_mem_advice.c
 # the objects of karicheck, in their link order
 KARICHECK_LIB_SRCS = src/config/dns_config_parser.c $(ZONE_WIRE_SRCS) $(CHECK_SRCS) src/lib/dns_diag.c
-RESP_CONF_SRCS = $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_utils.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c
+RESP_CONF_SRCS = $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_utils.c src/lib/dns_log_front.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c
 RCU_SRCS = src/server/core/dns_snapshot_rcu.c src/server/core/dns_epoch_rcu.c
 QUERY_ENGINE_SRCS = src/server/query/dns_query_engine.c src/server/core/dns_plugin_sup.c src/server/core/dns_plugin_msg.c src/server/query/dns_alias.c src/server/query/dns_cookie_client.c
 UPDATE_SRCS = src/server/xfr/dns_dynamic_update.c src/server/xfr/dns_notify.c src/server/xfr/dns_update_apply.c
@@ -84,11 +84,11 @@ ENGINE_SNAPSHOT_SRCS = $(RCU_SRCS) $(RESP_CONF_SRCS) $(QE_POLICY_SRCS) src/serve
 # the same, sandbox first
 ENGINE_SANDBOX_SRCS = src/server/core/dns_priv_sandbox.c $(RCU_SRCS) $(RESP_CONF_SRCS) $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c $(SERVER_EXT_SRCS) $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c src/zone/dns_zone_image.c
 # the query engine tests
-ENGINE_TEST_SRCS = $(QUERY_ENGINE_SRCS) $(RCU_SRCS) $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/lib/dns_utils.c src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c $(SERVER_EXT_SRCS) $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c src/zone/dns_zone_image.c
+ENGINE_TEST_SRCS = $(QUERY_ENGINE_SRCS) $(RCU_SRCS) $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/lib/dns_utils.c src/lib/dns_log_front.c src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c $(SERVER_EXT_SRCS) $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c src/zone/dns_zone_image.c
 # the server core: control, logs, database sync, zone store
 SERVER_STATE_SRCS = src/server/core/dns_control.c src/server/core/dns_log.c src/server/core/dns_log_state.c src/db/dns_db_stream.c src/server/dbsync/dns_db_ingest.c src/server/dbsync/dns_db_recon.c src/server/store/dns_db_store.c src/server/store/dns_xfr_store.c src/server/store/dns_xfr_state.c src/server/core/dns_park.c src/lib/dns_mem_advice.c src/server/store/dns_store_status.c src/server/store/dns_store.c src/server/dbsync/dns_db_install.c
 # the server below it: queries, transfers, snapshots, libraries
-SERVER_ENGINE_SRCS = $(SERVER_EXT_SRCS) src/server/query/dns_rrl.c src/config/dns_tsig_acl.c src/server/core/dns_priv_sandbox.c $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c $(QUERY_ENGINE_SRCS) $(RCU_SRCS) $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_cidr.c src/zone/dns_zone_image.c
+SERVER_ENGINE_SRCS = $(SERVER_EXT_SRCS) src/server/query/dns_rrl.c src/config/dns_tsig_acl.c src/server/core/dns_priv_sandbox.c $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c $(QUERY_ENGINE_SRCS) $(RCU_SRCS) $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/zone/dns_zone_image.c
 # karidns without dns_server_core.c (its main())
 SERVER_LIB_SRCS = $(SERVER_STATE_SRCS) src/server/dbsync/dns_db_supervisor.c $(SERVER_ENGINE_SRCS)
 # DNS_LIB_SRCS and the configuration parser, for the dag tests
@@ -140,7 +140,7 @@ TAPSTAT_SRCS = tools/tapstat/karidns_tapstat.c tools/tapstat/tapstat_core.c tool
 TAPSTAT_OBJS = $(TAPSTAT_SRCS:.c=.o)
 
 FUZZ_TARGET = tests/fuzz/fuzz_dns_wire
-FUZZ_SRCS = tests/fuzz/fuzz_dns_wire.c $(WIRE_SRCS) src/server/xfr/dns_update_apply.c src/lib/dns_utils.c src/lib/dns_zone_parser.c src/lib/dns_cidr.c
+FUZZ_SRCS = tests/fuzz/fuzz_dns_wire.c $(WIRE_SRCS) src/server/xfr/dns_update_apply.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_zone_parser.c src/lib/dns_cidr.c
 
 FUZZ_CORE_TARGET = tests/fuzz/fuzz_dns_server_core
 FUZZ_CORE_SRCS = tests/fuzz/fuzz_dns_server_core.c $(SERVER_LIB_SRCS)
@@ -156,7 +156,7 @@ FUZZ_DB_STREAM_SRCS = tests/fuzz/fuzz_db_stream.c src/db/dns_db_stream.c src/ser
 
 # 0.7 M3: the zone image frames: framer, state machine, reassembly, zone_image_validate_ex(), the limits of a zone, on a stream or on the image the harness wraps in one
 FUZZ_DB_IMAGE_FRAMES_TARGET = tests/fuzz/fuzz_db_image_frames
-FUZZ_DB_IMAGE_FRAMES_SRCS = tests/fuzz/fuzz_db_image_frames.c src/db/dns_db_stream.c src/zone/dns_zone_image.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c $(WIRE_SRCS) src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c
+FUZZ_DB_IMAGE_FRAMES_SRCS = tests/fuzz/fuzz_db_image_frames.c src/db/dns_db_stream.c src/zone/dns_zone_image.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c $(WIRE_SRCS) src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c
 
 
 FUZZ_PDNS_CONTENT_TARGET = tests/fuzz/fuzz_pdns_content
@@ -176,7 +176,7 @@ FUZZ_PDNS_METADATA_TARGET = tests/fuzz/fuzz_pdns_metadata
 FUZZ_PDNS_METADATA_SRCS = tests/fuzz/fuzz_pdns_metadata.c $(PDNS_DB_SRCS) $(CONF_SRCS) src/zone/dns_zone_image.c
 
 FUZZ_DB_LOGLINE_TARGET = tests/fuzz/fuzz_db_logline
-FUZZ_DB_LOGLINE_SRCS = tests/fuzz/fuzz_db_logline.c src/server/dbsync/dns_db_supervisor.c src/server/core/dns_priv_sandbox.c src/lib/dns_utils.c
+FUZZ_DB_LOGLINE_SRCS = tests/fuzz/fuzz_db_logline.c src/server/dbsync/dns_db_supervisor.c src/server/core/dns_priv_sandbox.c src/lib/dns_utils.c src/lib/dns_log_front.c
 
 FUZZ_PLUGIN_MSG_TARGET = tests/fuzz/fuzz_plugin_msg
 FUZZ_PLUGIN_MSG_SRCS = tests/fuzz/fuzz_plugin_msg.c src/server/core/dns_plugin_msg.c src/server/core/dns_log_state.c
@@ -188,10 +188,10 @@ FUZZ_DYNAMIC_UPDATE_TARGET = tests/fuzz/fuzz_dynamic_update
 FUZZ_DYNAMIC_UPDATE_SRCS = tests/fuzz/fuzz_dynamic_update.c $(UPDATE_SRCS) $(RESP_CONF_SRCS) $(RCU_SRCS) $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c $(SERVER_EXT_SRCS) src/server/xfr/dns_axfr_ixfr.c src/zone/dns_zone_image.c
 
 FUZZ_ZONE_TARGET = tests/fuzz/fuzz_zone_parser
-FUZZ_ZONE_SRCS = tests/fuzz/fuzz_zone_parser.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c $(WIRE_SRCS) src/lib/dns_cidr.c
+FUZZ_ZONE_SRCS = tests/fuzz/fuzz_zone_parser.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c $(WIRE_SRCS) src/lib/dns_cidr.c
 
 FUZZ_ZONE_IMAGE_TARGET = tests/fuzz/fuzz_zone_image
-FUZZ_ZONE_IMAGE_SRCS = tests/fuzz/fuzz_zone_image.c src/zone/dns_zone_image.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c $(WIRE_SRCS) src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c
+FUZZ_ZONE_IMAGE_SRCS = tests/fuzz/fuzz_zone_image.c src/zone/dns_zone_image.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c $(WIRE_SRCS) src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c
 
 FUZZ_ZONE_IMAGE_VALIDATE_TARGET = tests/fuzz/fuzz_zone_image_validate
 FUZZ_ZONE_IMAGE_VALIDATE_SRCS = tests/fuzz/fuzz_zone_image_validate.c $(SERVER_ENGINE_SRCS)
@@ -199,7 +199,7 @@ FUZZ_ZONE_IMAGE_VALIDATE_SRCS = tests/fuzz/fuzz_zone_image_validate.c $(SERVER_E
 FUZZ_JSON_ESCAPE_TARGET = tests/fuzz/fuzz_json_escape
 FUZZ_JSON_ESCAPE_SRCS = tests/fuzz/fuzz_json_escape.c src/lib/dns_diag.c
 FUZZ_IP_TEXT_TARGET = tests/fuzz/fuzz_ip_text
-FUZZ_IP_TEXT_SRCS = tests/fuzz/fuzz_ip_text.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c
+FUZZ_IP_TEXT_SRCS = tests/fuzz/fuzz_ip_text.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c
 FUZZ_XFR_STATE_TARGET = tests/fuzz/fuzz_xfr_state
 FUZZ_XFR_STATE_SRCS = tests/fuzz/fuzz_xfr_state.c src/server/store/dns_xfr_state.c
 FUZZ_IPC_FRAME_TARGET = tests/fuzz/fuzz_ipc_frame
@@ -208,7 +208,7 @@ FUZZ_IPC_FRAME_SRCS = tests/fuzz/fuzz_ipc_frame.c
 FUZZ_ZONE_CHANGES_TARGET = tests/fuzz/fuzz_zone_changes
 FUZZ_ZONE_CHANGES_SRCS = tests/fuzz/fuzz_zone_changes.c src/zoneio/dns_zone_changes.c src/zoneio/dns_zone_render.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) $(PDNS_XFR_DEPS)
 # karidns-signzone: the engine, the verifier and what they read and write (the sources of the tool without tools/admin/karidns_signzone.c)
-SIGNZONE_LIB_SRCS = src/zone/dns_zone_sign.c src/zone/dns_zone_masterfmt.c src/zone/dns_zone_dnssec.c src/zone/dns_zone_dnssec_verify.c src/zone/dns_zone_canon.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c src/db/dns_presigned.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_cidr.c
+SIGNZONE_LIB_SRCS = src/zone/dns_zone_sign.c src/zone/dns_zone_masterfmt.c src/zone/dns_zone_dnssec.c src/zone/dns_zone_dnssec_verify.c src/zone/dns_zone_canon.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c src/db/dns_presigned.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c
 FUZZ_DNSSEC_KEY_TARGET = tests/fuzz/fuzz_dnssec_key_text
 FUZZ_DNSSEC_KEY_SRCS = tests/fuzz/fuzz_dnssec_key_text.c src/lib/dns_dnssec_key.c src/lib/dns_dnssec_alg.c
 FUZZ_SIGNZONE_TARGET = tests/fuzz/fuzz_signzone
@@ -216,7 +216,7 @@ FUZZ_SIGNZONE_SRCS = tests/fuzz/fuzz_signzone.c $(SIGNZONE_LIB_SRCS)
 FUZZ_DNSSEC_VERIFY_TARGET = tests/fuzz/fuzz_dnssec_verify
 FUZZ_DNSSEC_VERIFY_SRCS = tests/fuzz/fuzz_dnssec_verify.c $(SIGNZONE_LIB_SRCS)
 FUZZ_ZONE_TEXT_TARGET = tests/fuzz/fuzz_zone_text
-FUZZ_ZONE_TEXT_SRCS = tests/fuzz/fuzz_zone_text.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c src/db/dns_presigned.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c $(WIRE_SRCS) src/lib/dns_cidr.c
+FUZZ_ZONE_TEXT_SRCS = tests/fuzz/fuzz_zone_text.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c src/db/dns_presigned.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c $(WIRE_SRCS) src/lib/dns_cidr.c
 FUZZ_CONF_TARGET = tests/fuzz/fuzz_conf_parser
 FUZZ_CONF_SRCS = tests/fuzz/fuzz_conf_parser.c $(CONF_SRCS)
 
@@ -357,25 +357,25 @@ tools/dag/dag_replay.o: tools/dag/dag_replay.c tools/dag/dag_replay.h tools/dag/
 
 # 0.6.2: the quiet syslog() of the unit tests (tests/test_syslog_quiet.c): their error paths do not fill the system log
 TEST_SYSLOG_QUIET = tests/test_syslog_quiet.c
-TEST_CIDR_SRCS = tests/test_cidr.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c $(WIRE_SRCS) src/lib/dns_utils.c $(TEST_SYSLOG_QUIET)
+TEST_CIDR_SRCS = tests/test_cidr.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c $(TEST_SYSLOG_QUIET)
 TEST_DBSTREAM_SRCS = tests/test_db_stream.c src/db/dns_db_stream.c src/db/dns_db_checkproto.c $(DNS_LIB_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_DB_REGISTRY_SRCS = tests/test_db_registry.c src/server/dbsync/dns_db_install.c src/db/dns_db_stream.c $(PDNS_XFR_DEPS) $(TEST_SYSLOG_QUIET)
 TEST_ZONE_DIR_SRCS = tests/test_zone_dir.c $(PDNS_XFR_DEPS) $(TEST_SYSLOG_QUIET)
 TEST_PRESIGNED_SRCS = tests/test_presigned.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) $(PDNS_XFR_DEPS) $(TEST_SYSLOG_QUIET)
 TEST_ZONE_TEXT_SRCS = tests/test_zone_text.c src/zoneio/dns_zone_render.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) $(CONF_SRCS) src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
-TEST_ZONE_IMPORT_BASE = tests/test_zone_import.c src/zoneio/dns_zone_import.c src/zoneio/dns_zone_changes.c src/zoneio/dns_zone_export.c src/zoneio/dns_zone_msg.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) src/zone/dns_zone_lint.c src/zone/dns_zone_canon.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_cidr.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
-TEST_DB_SUPERVISOR_SRCS = tests/test_db_supervisor.c src/server/dbsync/dns_db_supervisor.c src/server/core/dns_priv_sandbox.c src/lib/dns_utils.c $(TEST_SYSLOG_QUIET)
+TEST_ZONE_IMPORT_BASE = tests/test_zone_import.c src/zoneio/dns_zone_import.c src/zoneio/dns_zone_changes.c src/zoneio/dns_zone_export.c src/zoneio/dns_zone_msg.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) src/zone/dns_zone_lint.c src/zone/dns_zone_canon.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
+TEST_DB_SUPERVISOR_SRCS = tests/test_db_supervisor.c src/server/dbsync/dns_db_supervisor.c src/server/core/dns_priv_sandbox.c src/lib/dns_utils.c src/lib/dns_log_front.c $(TEST_SYSLOG_QUIET)
 TEST_PDNS_READER_SRCS = tests/test_pdns_reader.c tests/db/zone2sql_lib.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) $(PDNS_XFR_DEPS) $(TEST_SYSLOG_QUIET)
 TEST_TINYDNS_SRCS = tests/test_tinydns_parser.c $(CONF_ZFIRST_SRCS) $(TEST_SYSLOG_QUIET)
-TEST_ASAN_SRCS = tests/test_asan_overflow.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c $(WIRE_SRCS) src/server/xfr/dns_update_apply.c src/server/query/dns_edns_resp.c src/lib/dns_utils.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
+TEST_ASAN_SRCS = tests/test_asan_overflow.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c $(WIRE_SRCS) src/server/xfr/dns_update_apply.c src/server/query/dns_edns_resp.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
 TEST_CONF_SRCS = tests/test_conf_include.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_DNSDIAG_SRCS = tests/test_dns_diag.c $(TEST_SYSLOG_QUIET)
-TEST_CONFDIR_SRCS = tests/test_config_directives.c src/config/dns_config_parser.c src/lib/dns_diag.c $(WIRE_SRCS) src/server/xfr/dns_update_apply.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
+TEST_CONFDIR_SRCS = tests/test_config_directives.c src/config/dns_config_parser.c src/lib/dns_diag.c $(WIRE_SRCS) src/server/xfr/dns_update_apply.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
 TEST_ACLM_SRCS = tests/test_acl_match.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_LISTEN_SRCS = tests/test_listen_on.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_XFROPTS_SRCS = tests/test_xfr_opts.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_SRVSTMT_SRCS = tests/test_server_stmt.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
-TEST_WIREHELP_SRCS = tests/test_wire_helpers.c src/config/dns_config_parser.c src/lib/dns_diag.c $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
+TEST_WIREHELP_SRCS = tests/test_wire_helpers.c src/config/dns_config_parser.c src/lib/dns_diag.c $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
 TEST_ZONEIMAGE_SRCS = tests/test_zone_image.c src/zone/dns_zone_image.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_ZONEPATHS_SRCS = tests/test_zone_parser_paths.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_TINYPATHS_SRCS = tests/test_tinydns_paths.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
@@ -383,9 +383,9 @@ TEST_SIG0_SRCS = tests/test_sig0_sign.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_SNAPREBUILD_SRCS = tests/test_snapshot_rebuild.c $(ENGINE_SANDBOX_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_HASH_SRCS = tests/test_hash_table.c $(ENGINE_SNAPSHOT_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_EPOCH_RCU_SRCS = tests/test_epoch_rcu.c src/server/core/dns_epoch_rcu.c $(TEST_SYSLOG_QUIET)
-TEST_DNSTAP_SRCS = tests/test_dnstap_engine.c src/server/core/dns_dnstap.c $(WIRE_SRCS) src/lib/dns_utils.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
-TEST_EDNS_ECS_SRCS = tests/test_edns_ecs_engine.c src/server/query/dns_edns_ecs.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
-TEST_RFC_VECTORS_SRCS = tests/test_rfc_vectors.c src/server/query/dns_edns_ecs.c src/server/query/dns_rrl.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
+TEST_DNSTAP_SRCS = tests/test_dnstap_engine.c src/server/core/dns_dnstap.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
+TEST_EDNS_ECS_SRCS = tests/test_edns_ecs_engine.c src/server/query/dns_edns_ecs.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
+TEST_RFC_VECTORS_SRCS = tests/test_rfc_vectors.c src/server/query/dns_edns_ecs.c src/server/query/dns_rrl.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
 TEST_DYN_UPDATE_SRCS = tests/test_dynamic_update_engine.c $(UPDATE_SRCS) $(RESP_CONF_SRCS) $(RCU_SRCS) $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c $(SERVER_EXT_SRCS) src/server/xfr/dns_axfr_ixfr.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
 TEST_AXFR_IXFR_SRCS = tests/test_axfr_ixfr_engine.c $(PDNS_XFR_DEPS) $(TEST_SYSLOG_QUIET)
 TEST_RRL_SRCS = tests/test_rrl_engine.c src/server/query/dns_rrl.c $(CONF_ZFIRST_SRCS) $(TEST_SYSLOG_QUIET)
@@ -395,7 +395,7 @@ TEST_QEPROTO_SRCS = tests/test_query_engine_protocol.c $(ENGINE_TEST_SRCS) $(TES
 RESPONSE_CACHE_TEST_SRCS = tests/test_response_cache.c $(ENGINE_TEST_SRCS)
 VULN_TEST_SRCS = tests/test_vulnerability_fixes.c $(ENGINE_TEST_SRCS)
 
-TEST_CATALOG_SRCS = tests/test_catalog_zone_engine.c src/server/xfr/dns_catalog_zone.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_utils.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(RCU_SRCS) $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c src/server/core/dns_dnstap.c src/server/query/dns_edns_ecs.c $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
+TEST_CATALOG_SRCS = tests/test_catalog_zone_engine.c src/server/xfr/dns_catalog_zone.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(RCU_SRCS) $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c src/server/core/dns_dnstap.c src/server/query/dns_edns_ecs.c $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
 TEST_SANDBOX_SRCS = tests/test_snapshot_sandbox_engine.c $(ENGINE_SANDBOX_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_DAG_ITER_SRCS = tests/test_dag_iter.c $(DAG_MOD_SRCS) $(DNS_LIB_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_DAGFORMAT_SRCS = tests/test_dag_format.c $(DAG_MOD_SRCS) $(DAG_TEST_LIB_SRCS) $(TEST_SYSLOG_QUIET)
@@ -404,7 +404,7 @@ TEST_COV_SWEEP_NET_SRCS = tests/test_coverage_sweep_net.c $(DAG_MOD_SRCS) $(DAG_
 TEST_COV_SWEEP_TOOLS_SRCS = tests/test_coverage_sweep_tools.c tests/test_coverage_sweep_karictl_main.c $(CONF_ZFIRST_SRCS) $(CHECK_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_COV_SWEEP_DAG_SRCS = tests/test_coverage_sweep_dag.c $(DAG_MOD_SRCS) $(DAG_TEST_LIB_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_DAGREASM_SRCS = tests/test_dag_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c $(TEST_SYSLOG_QUIET)
-TEST_DAG_TOOLS_SRCS = tests/test_dag_tools.c tools/dag/dag_tcp_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tsig_client.c tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c src/lib/dns_zone_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(WIRE_SRCS) src/lib/dns_utils.c $(TEST_SYSLOG_QUIET)
+TEST_DAG_TOOLS_SRCS = tests/test_dag_tools.c tools/dag/dag_tcp_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tsig_client.c tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c src/lib/dns_zone_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c $(TEST_SYSLOG_QUIET)
 TEST_SERVER_CORE_SRCS = tests/test_server_core.c src/server/core/dns_server_core.c $(SERVER_STATE_SRCS) $(ENGINE_SNAPSHOT_SRCS) $(TEST_SYSLOG_QUIET)
 
 FI_WRAP_LDFLAGS  = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=strdup -Wl,--wrap=strndup -Wl,--wrap=posix_memalign
@@ -419,7 +419,7 @@ FI_WRAP_SSL_LDFLAGS = -Wl,--wrap=SSL_CTX_new -Wl,--wrap=SSL_connect -Wl,--wrap=S
 FI_COMMON_SRCS = tests/fi/kari_fi.c
 
 TEST_FI_PARSERS_SRCS = tests/test_fi_parsers.c $(FI_COMMON_SRCS) $(CONF_ZFIRST_SRCS) $(TEST_SYSLOG_QUIET)
-TEST_FI_WIRE_SRCS = tests/test_fi_wire.c $(FI_COMMON_SRCS) $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
+TEST_FI_WIRE_SRCS = tests/test_fi_wire.c $(FI_COMMON_SRCS) $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
 TEST_FI_SNAPSHOT_SRCS = tests/test_fi_snapshot.c $(FI_COMMON_SRCS) $(ENGINE_SANDBOX_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_FI_XFR_SRCS = tests/test_fi_xfr.c $(FI_COMMON_SRCS) $(PDNS_XFR_DEPS) $(TEST_SYSLOG_QUIET)
 TEST_FI_MISC_SRCS = tests/test_fi_misc.c $(FI_COMMON_SRCS) $(UPDATE_SRCS) $(SERVER_EXT_SRCS) $(RESP_CONF_SRCS) $(RCU_SRCS) $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c src/server/xfr/dns_axfr_ixfr.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
@@ -494,7 +494,7 @@ fetch_backend: $(FETCH_BACKEND_SRCS)
 
 # a loader that sends bad zone images and bad streams (tests/run_db_hostile_loader_test.sh, tests/run_db_loader_lifecycle_test.sh); 0.7 M3: the images are made with the zone parser and
 # zone_image_freeze() (tests/db/zimg_msgs.h), the framing is written by hand
-FAKE_DBLOADER_SRCS = tests/db/fake_dbloader.c src/db/dns_db_stream.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/zone/dns_zone_image.c
+FAKE_DBLOADER_SRCS = tests/db/fake_dbloader.c src/db/dns_db_stream.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/zone/dns_zone_image.c
 
 fake_dbloader: $(FAKE_DBLOADER_SRCS)
 	$(CC_DEPS) $(CFLAGS) -I. $(FAKE_DBLOADER_SRCS) -o fake_dbloader $(LDFLAGS) -lcrypto -lpthread -lm
@@ -598,7 +598,7 @@ plugin_msg_test: test_plugin_msg
 
 # test importer: zone file -> SQL for the PowerDNS 5.1 schema (beta design 8.2); built for tests, not installed
 ZONE2SQL_TARGET = tests/db/zone2sql
-ZONE2SQL_SRCS = tests/db/zone2sql.c tests/db/zone2sql_lib.c src/zoneio/dns_zone_rows.c src/db/dns_presigned.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_cidr.c
+ZONE2SQL_SRCS = tests/db/zone2sql.c tests/db/zone2sql_lib.c src/zoneio/dns_zone_rows.c src/db/dns_presigned.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c
 
 zone2sql: $(ZONE2SQL_TARGET)
 
@@ -607,7 +607,7 @@ $(ZONE2SQL_TARGET): $(ZONE2SQL_SRCS)
 
 # reference stream for tests/run_db_dump_test.sh: zone files -> KDB1 exactly as the dump of the imported database must be
 ZONE2KDB_TARGET = tests/db/zone2kdb
-ZONE2KDB_SRCS = tests/db/zone2kdb.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_cidr.c src/zone/dns_zone_image.c
+ZONE2KDB_SRCS = tests/db/zone2kdb.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/zone/dns_zone_image.c
 
 zone2kdb: $(ZONE2KDB_TARGET)
 
@@ -639,7 +639,7 @@ DBLOADER_DRV_LIBS != for d in $(DB_DRIVERS); do case $$d in sqlite3) printf -- '
 DBSQ_CFLAGS != case " $(DB_DRIVERS) " in *" sqlite3 "*) printf -- '-DKARIDNS_DB_SQLITE3' ;; esac
 DBSQ_LIBS != case " $(DB_DRIVERS) " in *" sqlite3 "*) printf -- '-lsqlite3' ;; esac
 DBLOADER_TARGET = karidns-dbloader
-DBLOADER_SRCS = src/db/karidns_dbloader.c $(PDNS_DB_SRCS) src/db/dns_db_checkproto.c src/zone/dns_zone_lint.c src/zone/dns_zone_canon.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_cidr.c src/zone/dns_zone_image.c $(DBLOADER_DRV_SRCS)
+DBLOADER_SRCS = src/db/karidns_dbloader.c $(PDNS_DB_SRCS) src/db/dns_db_checkproto.c src/zone/dns_zone_lint.c src/zone/dns_zone_canon.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/zone/dns_zone_image.c $(DBLOADER_DRV_SRCS)
 
 # The drivers a loader is built with are part of what it is made from: a stamp file named after DB_DRIVERS and the flags it gives (cksum of
 # them) is a prerequisite of every program that links a driver.  Its rule runs the check of the driver list (an unknown or empty list, libpq
@@ -684,7 +684,7 @@ karidns-dbloader-evict: $(DBLOADER_DRV_STAMP) $(DBLOADER_SRCS)
 # 0.6.0 karidns-zone (docs/karidns-zone.md): the command line of the ZoneImporter / ZoneExporter.  It links the DB drivers of DB_DRIVERS like
 # karidns-dbloader and runs as an ordinary user.  make karidns-zone DB_DRIVERS="sqlite3 postgresql"
 KARIDNS_ZONE_TARGET = karidns-zone
-KARIDNS_ZONE_SRCS = tools/admin/karidns_zone.c tools/common/dag_idn.c src/zoneio/dns_zone_import.c src/zoneio/dns_zone_changes.c src/zoneio/dns_zone_render.c src/zoneio/dns_zone_export.c src/zoneio/dns_zone_msg.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) src/zone/dns_zone_lint.c src/zone/dns_zone_canon.c src/config/dns_config_parser.c src/config/dns_tsig_acl.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_cidr.c src/zone/dns_zone_image.c $(DBLOADER_DRV_SRCS)
+KARIDNS_ZONE_SRCS = tools/admin/karidns_zone.c tools/common/dag_idn.c src/zoneio/dns_zone_import.c src/zoneio/dns_zone_changes.c src/zoneio/dns_zone_render.c src/zoneio/dns_zone_export.c src/zoneio/dns_zone_msg.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) src/zone/dns_zone_lint.c src/zone/dns_zone_canon.c src/config/dns_config_parser.c src/config/dns_tsig_acl.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/zone/dns_zone_image.c $(DBLOADER_DRV_SRCS)
 KARIDNS_ZONE_HDRS = tools/common/dag_idn.h src/db/dns_db_driver.h src/zoneio/dns_zone_import.h src/zoneio/dns_zone_changes.h src/zoneio/dns_zone_render.h src/zoneio/dns_zone_export.h src/zoneio/dns_zone_msg.h src/zoneio/dns_zone_text.h src/zoneio/dns_zone_rows.h src/zone/dns_zone_lint.h src/lib/dns_diag.h src/lib/dns_diag_codes.h
 
 karidns-zone: $(DBLOADER_DRV_STAMP) $(KARIDNS_ZONE_SRCS) $(KARIDNS_ZONE_HDRS)
@@ -694,7 +694,7 @@ karidns-zone: $(DBLOADER_DRV_STAMP) $(KARIDNS_ZONE_SRCS) $(KARIDNS_ZONE_HDRS)
 karidns-zone-asan: $(DBLOADER_DRV_STAMP) $(KARIDNS_ZONE_SRCS) $(KARIDNS_ZONE_HDRS)
 	$(CC_DEPS) $(ASAN_CFLAGS) $(IDN_CFLAGS) $(DBLOADER_DRV_CFLAGS) -I. $(KARIDNS_ZONE_SRCS) -o karidns-zone-asan $(LDFLAGS) -pthread -lcrypto $(DBLOADER_DRV_LIBS) $(IDN_LDFLAGS)
 
-TEST_DB_SQLITE3_SRCS = tests/test_db_sqlite3.c src/db/dns_db_sqlite3.c $(PDNS_DB_SRCS) src/db/dns_db_checkproto.c src/zone/dns_zone_lint.c src/zone/dns_zone_canon.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_cidr.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
+TEST_DB_SQLITE3_SRCS = tests/test_db_sqlite3.c src/db/dns_db_sqlite3.c $(PDNS_DB_SRCS) src/db/dns_db_checkproto.c src/zone/dns_zone_lint.c src/zone/dns_zone_canon.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
 
 test_db_sqlite3: $(TEST_DB_SQLITE3_SRCS) src/db/karidns_dbloader.c src/db/dns_db_driver.h
 	$(CC_DEPS) $(CFLAGS) $(DBSQ_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_SQLITE3_SRCS) -o test_db_sqlite3 $(LDFLAGS) -lcrypto -lpthread -lm $(DBSQ_LIBS)
@@ -1738,7 +1738,7 @@ coverage:
 	$(MAKE) coverage-report
 	$(MAKE) coverage-suite-check
 
-BENCH_SERIALIZE_SRCS = $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c
+BENCH_SERIALIZE_SRCS = $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c
 BENCH_SERIALIZE_OBJS = $(BENCH_SERIALIZE_SRCS:.c=.o)
 bench_serialize: tests/bench_serialize.c $(BENCH_SERIALIZE_OBJS)
 	$(CC_DEPS) $(CFLAGS) tests/bench_serialize.c $(BENCH_SERIALIZE_OBJS) -o bench_serialize $(LDFLAGS) -lssl -lcrypto -lz

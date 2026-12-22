@@ -24,7 +24,7 @@
 
 #include "dns_epoch_rcu.h"
 
-/* dns_epoch_rcu.c logs through kdns_syslog() (dns_log.h, defined in dns_utils.c, which this test does not link): the messages are not
+/* dns_epoch_rcu.c logs through kdns_syslog() (dns_log.h, defined in dns_log_front.c, which this test does not link): the messages are not
  * what is tested here. */
 static char g_stall_log[512];   /* the last stall line (R1: it names the slots; written by the test's own thread only) */
 void kdns_syslog(int prio, const char *fmt, ...) {
