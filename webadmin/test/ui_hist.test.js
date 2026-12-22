@@ -195,6 +195,10 @@ test('S9: the difference of two versions and of a version against the zone: the 
   assert.equal(now.q('h2').textContent, 'Version 1 against the zone as it is now');
   assert.match(now.last('GET', '/diff').url, /to=current&limit=200&cursor=Z/);
   assert.match(now.text(), /No difference\./);
+  assert.doesNotMatch(now.text(), /ZONEMD/);
+  const zmd = await bootApp({ routes: histRoutes({ [`GET ${V}/1/diff`]: () => reply(200, { from: 1, to: 'current', rrsets: DELTA.rrsets, skipped: [{ name: 'example.test.', type: 'ZONEMD', reason: 'x' }], next_cursor: null }) }), hash: `${ZONE}/versions/1/diff?to=current` });
+  assert.match(zmd.text(), /ZONEMD ZONEMD is not compared or restored/);
+  assert.equal(zmd.qa('table.diff-table tbody tr').length, 2);
   assert.ok(now.link(/^First page$/) === null || true);
 
   const dflt = await bootApp({ routes: histRoutes({ [`GET ${V}/1/diff`]: () => reply(200, { from: 1, to: 'current', rrsets: [], next_cursor: null }) }), hash: `${ZONE}/versions/1/diff` });
@@ -213,7 +217,7 @@ test('S9: the difference of two versions and of a version against the zone: the 
 // ---------------------------------------------------------------------------------------------------------------------------------- the rollback
 const rb = (over = {}) => ({
   dry_run: true, allowed: true, committed: false, changed: true, change_set: 'x', version: 4, serial: { before: 13, after: 14 }, records: { before: 5, after: 4 }, rollback_of: 2, restored: 2, versions_undone: 1,
-  skipped: [{ name: 'example.test.', type: 'SOA', reason: 'the SOA record is not restored' }, { name: 'x.example.test.', type: 'A', reason: 'a <b>reason</b>' }],
+  skipped: [{ name: 'example.test.', type: 'SOA', reason: 'the SOA record is not restored' }, { name: 'x.example.test.', type: 'A', reason: 'a <b>reason</b>' }, { name: 'example.test.', type: 'ZONEMD', reason: 'the API does not write ZONEMD' }],
   diff: [{ name: 'www.example.test.', type: 'A', change: 'replace', before: [line(300, '192.0.2.51')], after: [line(300, '192.0.2.50')] }], messages: [], ...over,
 });
 const CONFLICT = (name, type, expected, current) => ({ code: 'version-conflict', severity: 'error', text: `${type} ${name} is not as the newest version left it`, name, type, expected, current });
@@ -229,6 +233,7 @@ test('S9: rollback: a preview, the SOA that is left alone, the commit with the c
   assert.match(ui.text(), /2 record sets would be restored, undoing 1 versions\./);
   assert.match(ui.text(), /The SOA record is not restored: its serial only grows/);
   assert.match(ui.text(), /x A a <b>reason<\/b>/, 'the reason is text');
+  assert.match(ui.text(), /ZONEMD ZONEMD is not compared or restored: the API does not write it\./);
   assert.equal(findAll(ui.root, (e) => e.tagName === 'B').length, 0);
   assert.equal(ui.button(/^Roll back$/).disabled, false);
   // a change of the comment is no reason to preview again; the commit sends the same request without dry_run

@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNER 8 "2026-12-21" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNER 8 "2026-12-22" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signer.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signer \- keeps the zones of a KariDNS database (PostgreSQL or SQLite3)
@@ -93,11 +93,16 @@ the daemon does) and reads the row level security policies of the signer's role
 on \fBrecords\fR from \fBpg_policy\fR: an insert or delete policy of the signer
 that does not let it write ZONEMD (made before 0.8) is \fBproblem: the row level
 security policies of the signer's role on records do not let it write ZONEMD
-(<names>; made before 0.8): apply db/karidns_ext.pgsql.sql again\fR; a database
-that cannot be asked is a warning. Then it exits. Every line is \fBok: ...\fR,
-\fBwarning: ...\fR or \fBproblem: ...\fR; an obsolete key of the file
-(\fBbind\-tools\fR) is a warning. Exit status 0 when fine, 1 when there is a
-problem. It changes nothing; with SQLite3 it does not open the database.
+(<names>; made before 0.8): apply db/karidns_ext.pgsql.sql again\fR; when no
+policy of the signer applies to the role there is nothing to check, and the line
+says so: \fBok: ...: none to check, row level security does not bind this
+role\fR (the owner of the tables, for instance), or a warning when row level
+security does bind it or there is no table \fBrecords\fR on its search path
+(\fBdb/karidns_signer_role.pgsql.sql\fR was not applied, or \fBschema\fR is
+wrong); a database that cannot be asked is a warning. Then it exits. Every line
+is \fBok: ...\fR, \fBwarning: ...\fR or \fBproblem: ...\fR; an obsolete key of
+the file (\fBbind\-tools\fR) is a warning. Exit status 0 when fine, 1 when there
+is a problem. It changes nothing; with SQLite3 it does not open the database.
 .TP 8
 \fB\-v\fR, \fB\-\-version\fR
 Print the version.

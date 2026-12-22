@@ -610,6 +610,7 @@ export default {
   'rollback.commit': 'ロールバックする',
   'rollback.summary': '{restored} 件のレコードセットが元に戻ります (取り消すバージョン: {versions})。',
   'rollback.skipped-soa': 'SOA レコードは元に戻しません。シリアルは増える一方だからです。変更が必要なときは、通常の変更で行ってください。',
+  'rollback.skipped-zonemd': 'ZONEMD は比較も復元もしません。API では書けないためです。signer かゾーンファイルの取り込み（karidns-zone import）で作られます。',
   'rollback.conflicts-title': '{count} 件のレコードセットがバージョンを経由せずに変更されています',
   'rollback.conflicts-text': 'これらのレコードセットは、最新のバージョンが残した状態と違います。他の手段 (データベースへ直接書き込むツールなど) で変更されています。ロールバックするとその変更を上書きします。表を確認してから決めてください。',
   'rollback.h-name': '名前',

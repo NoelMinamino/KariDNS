@@ -5,12 +5,19 @@
 import { h, fill } from '../dom.js';
 import { render, plain } from '../format.js';
 import { confirmButton } from '../widgets.js';
-import { relName } from '../zonelib.js';
+import { relName, isZonemd } from '../zonelib.js';
 import { lineText } from '../diffmodel.js';
 import { versionPath, conflictsOf } from '../histlib.js';
 import { changeFlow } from './change.js';
 
 const linesOf = (recs) => recs.map((r) => h('div', { class: 'line' }, render(lineText(r))));
+
+// what a rollback, or a difference against the zone, leaves out (`skipped` of the answer): a list, or null when there is nothing
+export function skippedList(t, zone, skipped) {
+  if (!Array.isArray(skipped) || skipped.length === 0) return null;
+  const why = (s) => (s.type === 'SOA' ? t('rollback.skipped-soa') : isZonemd(s.type) ? t('rollback.skipped-zonemd') : render(s.reason ?? ''));
+  return h('ul', { class: 'messages' }, skipped.map((s) => h('li', null, h('code', null, render(`${relName(String(s.name), zone)} ${s.type}`)), ' ', why(s))));
+}
 
 // -> { node, dispose() }.  frame: the zone frame (its header is read again after a commit)
 export function rollbackPanel(ctx, { ds, zone, info, n, frame }) {
@@ -22,11 +29,9 @@ export function rollbackPanel(ctx, { ds, zone, info, n, frame }) {
   let head;                                 // the newest version of the zone that the preview saw: the commit goes with it (H7-1), or is refused when a version came since
 
   function showNotes(r) {
-    const skipped = Array.isArray(r.skipped) ? r.skipped : [];
     fill(notes,
       Number.isInteger(r.restored) ? h('p', null, t('rollback.summary', { restored: r.restored, versions: r.versions_undone ?? 0 })) : null,
-      skipped.length === 0 ? null : h('ul', { class: 'messages' }, skipped.map((s) => h('li', null,
-        h('code', null, render(`${relName(String(s.name), zone)} ${s.type}`)), ' ', s.type === 'SOA' ? t('rollback.skipped-soa') : render(s.reason ?? '')))));
+      skippedList(t, zone, r.skipped));
   }
 
   function showConflicts(list) {

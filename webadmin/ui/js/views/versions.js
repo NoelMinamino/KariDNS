@@ -10,7 +10,7 @@ import { relName } from '../zonelib.js';
 import { versionsPath, versionPath, outsideOf, parseCompare, isVersionNo } from '../histlib.js';
 import { zoneFrame } from './zoneframe.js';
 import { diffView } from './change.js';
-import { rollbackPanel } from './rollback.js';
+import { rollbackPanel, skippedList } from './rollback.js';
 
 const KINDS = new Set(['create', 'edit', 'template', 'import', 'rollback']);
 const PAGE = 200;
@@ -176,6 +176,7 @@ export function versionDiffView(ctx, { params, query }) {
       const first = query.cursor ? router.href('zone-diff', params, { ...query, cursor: undefined }) : null;
       fill(body,
         h('p', null, t('versions.diff-text', { from: cmp.from, to: toText })),
+        skippedList(t, zname, r.skipped),
         diffView(ctx, r.rrsets, zname),
         next || first ? h('p', { class: 'actions pager' }, first ? link(first, null, t('versions.first')) : null, next ? link(next, { class: 'button' }, t('versions.next')) : null) : null,
         h('p', null, back, ' ', link(router.href('zone-version', { ds, zone: zname, n: String(cmp.from) }), null, t('versions.rollback-link', { n: cmp.from }))));

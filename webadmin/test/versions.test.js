@@ -83,6 +83,24 @@ test('rollback: every RRset touched goes back to the state before the first vers
   assert.equal(rollbackRRsets(fold([row(2, 'x.example.test', 'TXT', null, '300 TXT "a ; b"')]), 'example.test', { force: true }).rrsets.length, 1, 'a semicolon inside quotes is data');
 });
 
+test('rollback: a ZONEMD of the history (an operator\'s import) is left out whatever was done to it, with force or without; the rest is restored (R2-M1)', () => {
+  const zmd = (serial) => `300 ZONEMD ${serial} 1 1 ${'ab'.repeat(48)}`;
+  const www = row(3, 'www.example.test', 'A', A('192.0.2.10'), A('192.0.2.11'));
+  for (const [first, last] of [[null, zmd(2)], [zmd(1), null], [zmd(1), zmd(2)]]) {
+    for (const type of ['ZONEMD', 'TYPE63']) {
+      for (const force of [false, true]) {
+        const { rrsets, skipped } = rollbackRRsets(fold([row(3, 'example.test', type, first, last), www]), 'example.test', { force });
+        assert.deepEqual(rrsets.map((r) => [r.name, r.type, r.records]), [['www.example.test', 'A', ['192.0.2.10']]]);
+        assert.deepEqual(skipped.map((s) => [s.name, s.type]), [['example.test.', 'ZONEMD']]);
+        assert.match(skipped[0].reason, /does not write ZONEMD/);
+        assert.doesNotMatch(renderChangeFile(rrsets).text, /ZONEMD|TYPE63/);
+      }
+    }
+  }
+  // nothing but the ZONEMD changed: nothing to restore
+  assert.deepEqual(rollbackRRsets(fold([row(3, 'example.test', 'ZONEMD', null, zmd(2))]), 'example.test', { force: false }).rrsets, []);
+});
+
 test('changes outside the versions: not the DNSSEC types, not the serial of the SOA', () => {
   const rec = (type, content, extra = {}) => ({ name: 'x.example.test', type, content, ttl: 300, prio: 0, disabled: 0, ...extra });
   const soa = (serial) => rec('SOA', `ns1.example.test hostmaster.example.test ${serial} 7200 3600 1209600 300`, { name: 'example.test' });

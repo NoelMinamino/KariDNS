@@ -72,13 +72,16 @@ export const MLDSA44_PROBE = { flags: 257, active: false, published: true, tag: 
 // PostgreSQL (0.8): the row level security policies of the signer's role on records must let it insert and delete ZONEMD rows (RFC 8976; zonemd = sha384 / sha512):
 // db/karidns_ext.pgsql.sql 0.8 makes them so (karidns_auth.create_signer_policies), a policy made by 0.7 does not, and a signature with ZONEMD then fails.  The insert
 // and delete policies of the signer (karidns_signer_[r_]insert_* / _delete_*) that apply to the connected role are read from pg_policy; one whose expression does not
-// name ZONEMD is a problem.  None apply: nothing binds the role (RLS is not in use), fine.
+// name ZONEMD is a problem.  None apply: nothing was checked, and the answer says why (SIGNER_RLS_SQL): row level security does not bind the role (off, the owner of the
+// table, BYPASSRLS), a note; it binds the role, or there is no table records on the search path, a warning (the signer cannot write there).
 export const SIGNER_POLICIES_SQL = `SELECT p.polname AS name, pg_get_expr(CASE WHEN p.polcmd = 'd' THEN p.polqual ELSE p.polwithcheck END, p.polrelid) AS expr
   FROM pg_policy p
  WHERE p.polrelid = to_regclass('records') AND p.polname ~ '^karidns_signer_(r_)?(insert|delete)_'
    AND EXISTS (SELECT 1 FROM unnest(p.polroles) o WHERE o <> 0 AND pg_has_role(current_user, o, 'USAGE'))
  ORDER BY 1`;
-// -> { problem } | { warning } (the database cannot be asked: --check says so and goes on) | null (fine)
+export const SIGNER_RLS_SQL = "SELECT to_regclass('records') IS NOT NULL AS found, coalesce(row_security_active(to_regclass('records')::oid), false) AS active";
+// -> { problem } | { warning } (no policy of the signer where one is needed, or the database cannot be asked: --check says so and goes on) | { note } (no policy to check) |
+// null (the policies are there and fine)
 export async function signerPolicyProblem(settings, conn, { importPg = () => import('pg') } = {}) {
   const pg = await importPg();
   const Client = pg.Client ?? pg.default.Client;
@@ -87,7 +90,14 @@ export async function signerPolicyProblem(settings, conn, { importPg = () => imp
   try {
     await c.connect();
     if (settings.schema) await c.query(`SET search_path TO "${settings.schema}"`);           // (the schema name was checked: config.js)
-    const bad = (await c.query(SIGNER_POLICIES_SQL)).rows.filter((r) => !String(r.expr ?? '').includes('ZONEMD')).map((r) => r.name);
+    const policies = (await c.query(SIGNER_POLICIES_SQL)).rows;
+    if (policies.length === 0) {
+      const { found, active } = (await c.query(SIGNER_RLS_SQL)).rows[0];
+      if (!found) return { warning: 'there is no table records on the search path of the signer\'s role: its policies were not checked (the setting schema, or db/karidns_signer_role.pgsql.sql was not applied)' };
+      if (active) return { warning: 'row level security binds the signer\'s role on records, but no policy of karidns-signer applies to it: apply db/karidns_signer_role.pgsql.sql for this role' };
+      return { note: 'the policies of the signer\'s role on records: none to check, row level security does not bind this role' };
+    }
+    const bad = policies.filter((r) => !String(r.expr ?? '').includes('ZONEMD')).map((r) => r.name);
     if (bad.length) {
       return { problem: `the row level security policies of the signer's role on records do not let it write ZONEMD (${clip(bad.join(', '), 200)}; made before 0.8): apply db/karidns_ext.pgsql.sql again` };
     }
@@ -126,7 +136,7 @@ export async function checkSetup(config, { run = runChild, st = {}, nodeVersion 
         const r = await pgPolicy(s, conn);
         if (r?.problem) problems.push(r.problem);
         else if (r?.warning) warnings.push(r.warning);
-        else notes.push('the policies of the signer\'s role on records: fine (ZONEMD included)');
+        else notes.push(r?.note ?? 'the policies of the signer\'s role on records: fine (ZONEMD included)');
       }
     }
   } else {

@@ -11,7 +11,7 @@
 #   P3  the reload goes through karidns_reload_requests (written by import --reload in the transaction of the signature);
 #   P4  the change log is read through LISTEN karidns_changes: a change is signed within seconds, not after the 30 s poll;
 #   P5  the signer's connection string is checked like the loader's (a conninfo file with a wrong mode is refused);
-#   P6  (0.8) a signer role with the policies of 0.7 (no ZONEMD): --check reports them, karidns_ext.pgsql.sql applied again makes them again (ZONEMD).
+#   P6  (0.8) a signer role with the policies of 0.7 (no ZONEMD): --check reports them, karidns_ext.pgsql.sql applied again makes them again (ZONEMD); a role with no policy of the signer is not called fine.
 # With root a karidns server on the same database serves the zones (the loader is PostgreSQL's, reload requests make it read a signer zone).
 # SKIP (exit 0) when PostgreSQL is not reachable (tests/db/pg_lib.sh), the role may not create roles, the password login over 127.0.0.1 is not accepted,
 # node 22 or newer, a binary or signer/node_modules (run `npm ci` in signer/) is missing.  About 6 minutes.
@@ -235,6 +235,20 @@ sg_has "...the policies are fine" "$(cat "$T/check7.out")" "ok: the policies of 
 sg_eq "the signer role inserts a ZONEMD row now" "$(sgpsql "$ZMDROW" | grep -c 'ERROR')" 0
 sg_eq "...and deletes it" "$(sgpsql "DELETE FROM records WHERE domain_id = $exid AND type = 'ZONEMD' AND name = 'ex.test'" | grep -c 'ERROR') $(dbq "SELECT count(*) FROM records WHERE domain_id = $exid AND type = 'ZONEMD'")" "0 0"
 sg_has "...an A record it still cannot insert" "$(sgpsql "INSERT INTO records (domain_id, name, type, content, ttl) VALUES ($exid, 'evil6.ex.test', 'A', '192.0.2.66', 60)")" 'row-level security\|permission denied\|violates'
+
+# (R2-N1) no policy of the signer applies: --check does not call the policies fine, it says why there was nothing to check
+chk8() { asu "$NODE" "$SG_APP/bin/karidns-signer.js" --check -c "$T/sg8.conf" > "$T/check8.out" 2>&1; echo "$? $(grep -c 'ZONEMD included' "$T/check8.out")"; }
+cp "$T/ci_sg" "$T/ci_sg8"; chown "${PG_AS:-$(id -un)}" "$T/ci_sg8"; chmod 600 "$T/ci_sg8"
+sed "s|^conninfo-file *=.*|conninfo-file = $T/ci_sg8|" "$SG_CONF" > "$T/sg8.conf"; chmod 644 "$T/sg8.conf"
+for p in insert delete r_insert r_delete; do dbq "DROP POLICY karidns_signer_${p}_$ROLE ON records" > /dev/null; done
+sg_eq "--check of a role without the signer's policies: exit status 0, not called fine" "$(chk8)" "0 0"
+sg_has "...row level security binds it: a warning with the fix" "$(cat "$T/check8.out")" "warning: row level security binds the signer's role on records, but no policy of karidns-signer applies to it: apply db/karidns_signer_role.pgsql.sql"
+printf '%s\n' "$PGC" > "$T/ci_sg8"
+sg_eq "--check as the owner of the tables: exit status 0, not called fine" "$(chk8)" "0 0"
+sg_has "...row level security does not bind it: nothing to check" "$(cat "$T/check8.out")" "ok: the policies of the signer's role on records: none to check, row level security does not bind this role"
+sed -e "s|^conninfo-file *=.*|conninfo-file = $T/ci_sg8|" -e "s|^schema *=.*|schema = no_such_schema|" "$SG_CONF" > "$T/sg8.conf"
+sg_eq "--check with a schema that has no table records: exit status 0, not called fine" "$(chk8)" "0 0"
+sg_has "...a warning says so" "$(cat "$T/check8.out")" "warning: there is no table records on the search path of the signer's role"
 
 sg_no_bind
 if [ $SERVER = 1 ] && grep -q "killed by signal\|AddressSanitizer\|ThreadSanitizer" "$T/server.log"; then fail "the server or the loader crashed"; fi

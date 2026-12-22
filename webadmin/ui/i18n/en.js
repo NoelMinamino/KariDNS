@@ -610,6 +610,7 @@ export default {
   'rollback.commit': 'Roll back',
   'rollback.summary': '{restored} record sets would be restored, undoing {versions} versions.',
   'rollback.skipped-soa': 'The SOA record is not restored: its serial only grows. Change it with a change if you need to.',
+  'rollback.skipped-zonemd': 'ZONEMD is not compared or restored: the API does not write it. It comes from the signer or from a zone file (karidns-zone import).',
   'rollback.conflicts-title': '{count} record sets were changed outside the versions',
   'rollback.conflicts-text': 'These record sets are not as the newest version left them: something else changed them (a tool that writes the database directly). Rolling back overwrites that change. Look at the table, then decide.',
   'rollback.h-name': 'Name',

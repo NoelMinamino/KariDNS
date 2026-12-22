@@ -8,7 +8,7 @@
 import { conflict } from './errors.js';
 import { parseLine, contentProblem } from './changes.js';
 import { absolute, canonicalOwner } from './names.js';
-import { canonType, isDnssecType } from './perm.js';
+import { canonType, isDnssecType, isZonemdType } from './perm.js';
 
 export const MAX_FOLD_ROWS = 50000;                    // RRset rows a fold reads at most (50 versions of 1000 RRsets); more is refused before it is read
 export const MAX_FOLD_TEXT = 64 << 20;                 // ... and the characters of their records (R4-21): what the output of one tool run may hold (pipeline.js)
@@ -63,13 +63,18 @@ export function showEntry(owner, type, before, after) {
 // What a rollback has to do: every RRset the versions after the target touched goes back to the state before the first of them.  The RRsets are those of a change set
 // (changes.js parseChangeSet: op replace / delete, ttl, ttls, records as RDATA text), with the expectation (A-5) that each is now as the last version left it, unless
 // `force`.  The apex SOA is left out: its serial is monotonic and raised by every change, and its other fields are the zone's parameters, changed on purpose (PATCH);
-// `skipped` names what was left out.  zone: canonical.
+// `skipped` names what was left out.  A ZONEMD is left out too, whatever the versions did to it (made, replaced, deleted): an operator's import puts it into the history,
+// but no change file takes one (0.8, zc_type_refused), so one of them would make karidns-zone refuse the whole file.  zone: canonical.
 export function rollbackRRsets(entries, zone, { force }) {
   const rrsets = [];
   const skipped = [];
   for (const e of entries) {
     if (e.type === 'SOA' && e.owner === zone) {
       skipped.push({ name: absolute(e.owner), type: 'SOA', reason: 'the SOA record is not restored by a rollback (its serial only grows); change it with a change set' });
+      continue;
+    }
+    if (isZonemdType(e.type)) {
+      skipped.push({ name: absolute(e.owner), type: 'ZONEMD', reason: 'the API does not write ZONEMD: it stays as it is in the zone; karidns-signer or an import with karidns-zone makes it' });
       continue;
     }
     const target = side(e.first);

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { parseConfig } from '../lib/config.js';
-import { parseArgs, checkSetup, openDb, main, USAGE, VERSION, DEFAULT_CONFIG, sqliteModeProblem, MLDSA44_PROBE, signerPolicyProblem, SIGNER_POLICIES_SQL } from '../lib/cli.js';
+import { parseArgs, checkSetup, openDb, main, USAGE, VERSION, DEFAULT_CONFIG, sqliteModeProblem, MLDSA44_PROBE, signerPolicyProblem, SIGNER_POLICIES_SQL, SIGNER_RLS_SQL } from '../lib/cli.js';
 import { loadSqlite } from '../../node/lib/sqlite.js';
 import { readPrivateFile } from '../../node/lib/conf.js';
 
@@ -208,6 +208,8 @@ test('--check for PostgreSQL: the policies of the signer role must let it write 
   assert.deepEqual([fine.problems, seen[0]], [[], ['zones', 'k']]);
   assert.ok(fine.notes.includes('the policies of the signer\'s role on records: fine (ZONEMD included)'));
   assert.deepEqual((await chk({ problem: 'p' })).problems, ['p']);
+  const none = await chk({ note: 'none to check' });
+  assert.deepEqual([none.problems, none.warnings, none.notes.includes('none to check'), none.notes.some((n) => /ZONEMD included/.test(n))], [[], [], true, false]);
   const w = await chk({ warning: 'w' });
   assert.deepEqual([w.problems, w.warnings], [[], ['w']]);
   // a conninfo that does not parse: no connection is tried
@@ -236,7 +238,12 @@ test('--check for PostgreSQL: the policies of the signer role must let it write 
   assert.ok(!old.log.some((l) => /search_path/.test(l[1] ?? '')), 'no schema: the search_path of the role');
   assert.deepEqual(await signerPolicyProblem({}, {}, { importPg: fake([], { failConnect: true }).importPg }), { warning: "the policies of the signer's role could not be read from the database: connect ECONNREFUSED" });
   assert.deepEqual(await signerPolicyProblem({}, {}, { importPg: fake([], { failQuery: true }).importPg }), { warning: "the policies of the signer's role could not be read from the database: permission denied" });
-  assert.equal(await signerPolicyProblem({}, {}, { importPg: async () => ({ Client: class { on() {} async connect() {} async query() { return { rows: [] }; } async end() {} } }) }), null, 'pg.Client (not pg.default.Client)');
+  assert.equal(await signerPolicyProblem({}, {}, { importPg: async () => ({ Client: class { on() {} async connect() {} async query() { return { rows: [{ name: 'p', expr: 'ZONEMD' }] }; } async end() {} } }) }), null, 'pg.Client (not pg.default.Client)');
+  // no policy of the signer applies: nothing was checked, so it is never "fine (ZONEMD included)" (R2-N1); why there is none decides between a note and a warning
+  const nopol = (rls) => signerPolicyProblem({}, {}, { importPg: async () => ({ Client: class { async connect() {} async query(q) { return { rows: q === SIGNER_RLS_SQL ? [rls] : [] }; } async end() {} } }) });
+  assert.deepEqual(await nopol({ found: true, active: false }), { note: "the policies of the signer's role on records: none to check, row level security does not bind this role" });
+  assert.match((await nopol({ found: true, active: true })).warning, /^row level security binds the signer's role on records, but no policy of karidns-signer applies to it: apply db\/karidns_signer_role\.pgsql\.sql/);
+  assert.match((await nopol({ found: false, active: false })).warning, /^there is no table records on the search path of the signer's role: /);
   assert.match(SIGNER_POLICIES_SQL, /karidns_signer_\(r_\)\?\(insert\|delete\)_/);
   // the npm package pg itself (the default), against a port nobody listens on: a warning, not a problem
   assert.match((await signerPolicyProblem({}, { host: '127.0.0.1', port: 1, connectionTimeoutMillis: 5000 })).warning, /^the policies of the signer's role could not be read from the database: /);
