@@ -344,7 +344,6 @@ static size_t take_ip(kr_anon_t *a, const char *s, size_t n, kr_buf_t *out) {
             while (e < m && isxdigit((unsigned char)s[e])) e++;                 /* (digits too many: a part of the address all the same) */
             return e;
         }
-        return 0;
     }
     for (m = 0; m < n && (isdigit((unsigned char)s[m]) || s[m] == '.'); m++) {}
     while (m > 0 && s[m - 1] == '.') m--;
@@ -581,7 +580,7 @@ static void mark_url(mask_t *t, size_t i, at_t *word, at_t *line, size_t *done) 
         if (c >= e || t->s[c] != ':') return;
         size_t p = ++c;
         while (p < e && isdigit((unsigned char)t->s[p])) p++;
-        if (p - c <= 5 && (p == e || strchr("/?#\"'<>,;:.)]", t->s[p]))) return;
+        if (p - c <= 5 && (p == e || (p > c && strchr("/?#\"'<>,;:.)]", t->s[p])))) return;
         at = last_at(t, e, true, line);
         if (!at) at = e;
     }
@@ -697,14 +696,21 @@ static void put_newline(kr_buf_t *out) {
     kr_put(out, "\n", 1);
 }
 
+/* true if REDACTED appears anywhere in p[0..n), even after an embedded NUL */
+static bool has_redacted(const char *p, size_t n) {
+    const size_t r = sizeof(REDACTED) - 1;
+    for (size_t i = 0; i + r <= n; i++) if (p[i] == REDACTED[0] && memcmp(p + i, REDACTED, r) == 0) return true;
+    return false;
+}
+
 /* the text of one word of a configuration, as the report shows it */
 static void conf_word(kr_anon_t *a, const char *s, size_t n, ctx_t ctx, const char *cat, kr_buf_t *out) {
     kr_buf_t x = { 0 };
     scrub(a, s, n, true, &x);
     if (x.oom) a->oom = true;
     else if (x.p && a->names) kr_put(out, x.p, x.len);
-    else if (x.p && strstr(x.p, REDACTED)) kr_puts(out, REDACTED);
-    else if (n > TOKEN_MAX) kr_puts(out, REMOVED);
+    else if (x.p && has_redacted(x.p, x.len)) kr_puts(out, REDACTED);
+    else if (n > TOKEN_MAX || memchr(s, '\0', n) != NULL) kr_puts(out, REMOVED);
     else map_word(a, s, n, ctx, cat, out);
     kr_buf_free(&x);
 }

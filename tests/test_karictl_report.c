@@ -201,6 +201,7 @@ static void test_secrets(void) {
         "-----BEGIN RSA PRIVATE KEY-----\nHUNTER\n-----END RSA PRIVATE KEY-----\nrest", "key " B64, "/" B64, HEX32,
         "to postgres://joe:pa'HUNTER@h/db failed", "to postgres://joe:pa\"HUNTER@h/db failed", "to postgres://joe:<HUNTER@h/db failed", "to postgres://joe:pa>HUNTER@h/db failed",
         "\"postgres://joe:pa'HUNTER@h/db\" failed", "to 'postgres://joe:p@/HUNTER@h/db'", "to postgres://joe:HUNTER", "to postgres://joe:pa HUNTER@h/db",
+        "to postgres://joe:#HUNTER", "to postgres://joe:'HUNTER", "to postgres://joe:#HUN TER@h/db",
         "key-" B64, "x." B64, "x=" B64, "x=" HEX32, "key-" HEX32, "(" URL64 ")", "key_" URL64 " x", "x." URL64, "eyJhbGciOiJ9.eyJzdWIiOiJ9.HUNTER",
         "Authorization: Bearer HUNTER", "authorization: bearer HUNTER x", "Authorization: Digest a=HUNTER, b=\"HUNTER\"", "{\"Authorization\":\"Basic HUNTER\"}", "-H 'Authorization: Token HUNTER' x",
         "sent bearer HUNTER", "Bearer\tHUNTER", "password=\"HUNTER\nHUNTER\"", "password=\"a\nHUNTER \"HUNTER\"",
@@ -298,6 +299,16 @@ static void test_syntax(void) {
     kr_anon_t *a = kr_anon_new(false);
     kr_config(a, "port 53;\0port 54;", 17, &b);
     EQ(text_of(&b), "port 53;port 54;");
+    b.len = 0;
+    kr_config(a, "\"port\0password=hunter2\"", 23, &b);
+    EQ(text_of(&b), "\"[REDACTED]\"");
+    b.len = 0;
+    kr_config(a, "\"port\0foo\"", 10, &b);
+    EQ(text_of(&b), "\"[text removed]\"");
+    b.len = 0;
+    kr_text(a, "10.1.2.3:53: refused, 127.0.0.1:53: ok", 38, &b);
+    EQ(text_of(&b), "192.0.2.1:53: refused, 127.0.0.1:53: ok");
+    b.len = 0;
     /* 20000 zones: the table grows, the numbers stay in order, a second look gives the same names */
     for (int pass = 0; pass < 2; pass++)
         for (int i = 0; i < 20000; i++) {
