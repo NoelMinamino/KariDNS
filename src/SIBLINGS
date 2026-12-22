@@ -400,3 +400,20 @@ docs/karidns-signzone.md
 tests/test_zone_sign.c
 tests/run_signzone_bind_oracle_test.sh
 tests/run_signzone_mldsa_oracle_test.sh
+
+[control-channel]
+note: KDCTL/1 is docs/kdctl1-spec.md; a change of a wire format, a label or a limit goes to the specification, the writer and the reader in ctl_wire.c, both roles in ctl_hs.c (initiator and responder, handshake and enrollment), the self-test, the vector file and the Perl script that computes it again.  Every place that takes a budget, checks a tag or writes a state file exists once for the handshake and once for the enrollment.
+docs/kdctl1-spec.md
+src/ctl/
+tests/ctl_fake_pq.h
+tests/ctl_world.h
+tests/test_ctl_wire.c
+tests/test_ctl_crypto.c
+tests/test_ctl_proto.c
+tests/test_ctl_transport.c
+tests/vectors/kdctl1.txt
+tests/ctl_vectors_check.pl
+tests/check_ctl_crypto_lint.pl
+tests/fuzz/fuzz_ctl_wire.c
+tests/fuzz/fuzz_ctl_hs.c
+tests/fuzz/fuzz_ctl_data.c

@@ -87,6 +87,7 @@ tests/run_capsicum_enosys_test.sh	1
 tests/run_catalog_zone_test.sh	12
 tests/run_ci_dag_smoke.sh	2
 tests/run_ci_pkg_install_test.sh	0
+tests/run_ctl_crypto_lint_test.sh	10
 tests/run_cname_child_zone_test.sh	0
 tests/run_compressed_qname_test.sh	1
 tests/run_config_acl_bool_test.sh	2
