@@ -103,7 +103,6 @@ jobs:
             (cd signer && npm ci --ignore-scripts)
             (cd webadmin && npm ci --ignore-scripts)
             node --version
-            dnssec-signzone -V
             echo "::endgroup::"
 
             echo "::group::📦 [Setup] libpq (PostgreSQL driver of karidns-dbloader, B10)"
