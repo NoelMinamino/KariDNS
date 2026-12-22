@@ -3,9 +3,10 @@
  *
  * Covered here (previously reached only through server / dag integration runs, or not at all):
  *   dns_utils.c : dns_type_to_string, strchr_unescaped, split_path_for_openat, domain_names_match_ci
- *   dns_wire.c  : parse_query_question_fast, packet_has_tsig (RFC 8945 §5.1), skip_wire_name
+ *   dns_wire.c  : parse_query_question_fast, skip_wire_name
  *                 (RFC 1035 §4.1.4 pointers, loop / reserved-label rejection),
  *                 compress_ctx_init / compress_name / register_wire_name_for_compression
+ *   dns_tsig.c  : packet_has_tsig (RFC 8945 §5.1)
  *
  * Expected values come from the RFCs (wire layouts computed by hand from RFC 1035 / IANA registry
  * names), never from running the code under test and pasting its output.

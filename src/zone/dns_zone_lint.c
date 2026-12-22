@@ -558,6 +558,95 @@ static long lint_first_at(const zone_arena_t *a, const char *name, size_t skip, 
     return lint_at_from(a, name, 0, skip, pred, ctx);
 }
 
+#ifdef KARIDNS_UNIT_TEST
+int zone_lint_test_nomem;                       /* tests: the n-th buffer of the checks that ask LINT_TEST_NOMEM() cannot be allocated (0: off) */
+#define LINT_TEST_NOMEM() (zone_lint_test_nomem > 0 && --zone_lint_test_nomem == 0)
+#else
+#define LINT_TEST_NOMEM() false
+#endif
+
+/* ---- records in the RFC 3597 form ("\#", a tinydns ':' line).  Their RDATA is in generic_data; the text fields are only the tokens "\#", the
+ * length and the hex digits, which are neither a name nor an address ---- */
+
+/* the address of an A or AAAA record in either form: its length (4 or 16), 0 when the record holds none */
+static size_t lint_address_octets(const dns_record_t *r, uint8_t out[16]) {
+    const size_t want = r->type_code == 1 ? 4 : 16;
+    if (r->generic_data) {
+        if (r->generic_len != want) return 0;
+        memcpy(out, r->generic_data, want);
+        return want;
+    }
+    return r->rdata_count >= 1 && r->rdata[0] && inet_pton(want == 4 ? AF_INET : AF_INET6, r->rdata[0], out) == 1 ? want : 0;
+}
+
+/* the text field that holds the target of a record; -1 for the types without one */
+static int lint_target_field(uint16_t type) {
+    switch (type) {
+    case 2: case 5: return 0;            /* NS, CNAME */
+    case 15: return 1;                   /* MX */
+    case 33: return 3;                   /* SRV */
+    default: return -1;
+    }
+}
+
+/* the target in the octets of such a record as text; false when they hold no name there (RFC 3597 section 4: a compressed one is none) */
+static bool lint_wire_target(const dns_record_t *r, char out[DNS_NAME_TEXT_SIZE]) {
+    const size_t off = dns_rdata_name_row(r->type_code)->skip, len = r->generic_len;
+    size_t next;
+    return off < len && zone_canon_wire_name_len(r->generic_data + off, len - off) != 0 &&
+           expand_wire_name_to_buffer(r->generic_data, len, off, &next, out, DNS_NAME_TEXT_SIZE) >= 0;
+}
+
+/* The zone with its NS, CNAME, MX and SRV records all in text form, for the checks that follow targets: a record in the RFC 3597 form has its target in
+ * the field of the target ("" in the fields before it), or no field at all when its octets hold no name.  Everything else is the zone's own; without
+ * such a record it is just the zone. */
+typedef struct lint_text_s { struct lint_text_s *next; char *rdata[4]; char text[]; } lint_text_t;
+typedef struct { zone_arena_t arena; dns_record_t *records; lint_text_t *text; } lint_view_t;
+
+static void lint_view_free(lint_view_t *v) {
+    while (v->text) {
+        lint_text_t *next = v->text->next;
+        free(v->text);
+        v->text = next;
+    }
+    free(v->records);
+    v->records = NULL;
+}
+
+/* false: out of memory */
+static bool lint_view_init(lint_view_t *v, const zone_arena_t *arena) {
+    memset(v, 0, sizeof(*v));
+    v->arena = *arena;
+    for (size_t i = 0; i < arena->count; i++) {
+        const dns_record_t *r = &arena->records[i];
+        const int field = r->generic_data ? lint_target_field(r->type_code) : -1;
+        if (field < 0) continue;
+        if (!v->records) {
+            v->records = LINT_TEST_NOMEM() ? NULL : malloc(arena->count * sizeof(*v->records));
+            if (!v->records) return false;
+            memcpy(v->records, arena->records, arena->count * sizeof(*v->records));
+            v->arena.records = v->records;
+        }
+        dns_record_t *w = &v->records[i];
+        w->generic_data = NULL;
+        w->generic_len = 0;
+        w->rdata_count = 0;
+        char target[DNS_NAME_TEXT_SIZE];
+        if (!lint_wire_target(r, target)) continue;
+        const size_t l = strlen(target);
+        lint_text_t *x = LINT_TEST_NOMEM() ? NULL : malloc(sizeof(*x) + l + 1);
+        if (!x) return false;
+        x->next = v->text;
+        v->text = x;
+        memcpy(x->text, target, l + 1);
+        for (int k = 0; k < field; k++) x->rdata[k] = x->text + l;
+        x->rdata[field] = x->text;
+        w->rdata = x->rdata;
+        w->rdata_count = field + 1;
+    }
+    return true;
+}
+
 static bool lint_is_cname(const dns_record_t *r, const void *ctx) { (void)ctx; return r->type_code == 5; }
 static bool lint_is_ns(const dns_record_t *r, const void *ctx) { (void)ctx; return r->type_code == 2; }
 static bool lint_is_ptr(const dns_record_t *r, const void *ctx) { (void)ctx; return r->type_code == 12; }
@@ -628,8 +717,15 @@ static bool lint_not_cname_dnssec(const dns_record_t *r, const void *ctx) {
     return r->type_code != 5 && r->type_code != 46 && r->type_code != 47 && r->type_code != 50;
 }
 
+/* lint_checkzone_integrity() examines the targets of this type (NS, MX, SRV) */
+static bool lint_checkzone_has(const zone_lint_in_t *in, uint16_t type) {
+    const zone_lint_checkzone_t *cz = in ? in->cz : NULL;
+    return cz && (type == 2 ? cz->ns_targets : type == 15 ? cz->mx_targets : cz->srv_targets);
+}
+
 static void lint_glue_consistency(const zone_lint_in_t *in, const char *domain, const zone_arena_t *arena, kc_tally_t *t) {
     const bool integrity_ignored = lint_sev(in, ZC_INTEGRITY) == CHK_IGNORE;   /* check-integrity no: neither the glue of a delegation nor the MX / SRV addresses are looked for */
+    if (lint_checkzone_has(in, 2) && lint_checkzone_has(in, 15) && lint_checkzone_has(in, 33)) return;      /* (nothing is left to look at) */
     /* review dns_zone_lint.c [B9]: the targets that were checked, per kind (NS, MX / SRV), in an open-addressing table of the name pointers
      * (the old list held 64 names of 256 bytes on the stack, and after the 64th the same error was repeated) */
     size_t set_cap = 16;
@@ -660,7 +756,7 @@ static void lint_glue_consistency(const zone_lint_in_t *in, const char *domain, 
             target = rec->rdata[3];
             type_str = "SRV";
         }
-        if (!target || !is_subdomain_of(target, domain)) continue;
+        if (!target || lint_checkzone_has(in, rec->type_code) || !is_subdomain_of(target, domain)) continue;
         /* 0: a delegation NS, 1: MX / SRV, 2: the apex NS RRset (BIND 9.20 zone_check_ns(): "has no address records", the zone is not loaded,
          * also with check-integrity no; a delegation is a warning of check-integrity: "has no REQUIRED GLUE address records") */
         int kind = rec->type_code == 2 ? (domain_names_match_ci(rec->name, domain) ? 2 : 0) : 1;
@@ -769,7 +865,7 @@ static void lint_delegation_occlusion(const char *domain, const zone_arena_t *ar
                     for (size_t k = 0; k < pair_cap; k++) pair_tab[k] = -1;
                     for (size_t k = 0; k < arena->count; k++) {
                         const dns_record_t *ns = &arena->records[k];
-                        if (ns->type_code != 2 || !ns->name || ns->generic_data || ns->rdata_count < 1 || !ns->rdata[0]) continue;
+                        if (ns->type_code != 2 || !ns->name || ns->rdata_count < 1 || !ns->rdata[0]) continue;
                         size_t h = lint_pair_hash(ns->name, ns->rdata[0]) & (pair_cap - 1);
                         while (pair_tab[h] >= 0) h = (h + 1) & (pair_cap - 1);
                         pair_tab[h] = (int)k;
@@ -851,6 +947,7 @@ static void lint_cut_data(const char *domain, const zone_arena_t *arena, kc_tall
 
 static void lint_cname_targets(const zone_lint_in_t *in, const char *domain, const zone_arena_t *arena, kc_tally_t *t) {
     (void)domain;
+    const bool mx = !lint_checkzone_has(in, 15), srv = !lint_checkzone_has(in, 33);
     lint_memo_t cm = {0};      /* (is the target a CNAME: asked once per target name, not for each record that points to it) */
     // 1. RFC 2181 section 10.3: NS and MX targets must not point to CNAME (ERROR)
     for (size_t i = 0; i < arena->count; i++) {
@@ -860,7 +957,7 @@ static void lint_cname_targets(const zone_lint_in_t *in, const char *domain, con
         if (rec->type_code == 2 && rec->rdata_count >= 1) {
             target = rec->rdata[0];
             type_name = "NS";
-        } else if (rec->type_code == 15 && rec->rdata_count >= 2) {
+        } else if (rec->type_code == 15 && rec->rdata_count >= 2 && mx) {
             target = rec->rdata[1];
             type_name = "MX";
         }
@@ -875,7 +972,7 @@ static void lint_cname_targets(const zone_lint_in_t *in, const char *domain, con
 
     /* X-39: RFC 2782 "Target": the name "MUST NOT be an alias". BIND の check-srv-cname の既定 (warn) に合わせて
      * 警告にする。"." はサービスが無いことを表す (同じ節) ので調べない。 */
-    for (size_t i = 0; i < arena->count; i++) {
+    for (size_t i = 0; i < arena->count && srv; i++) {
         const dns_record_t *rec = &arena->records[i];
         if (rec->type_code != 33 || rec->rdata_count < 4 || !rec->rdata[3] || strcmp(rec->rdata[3], ".") == 0) continue;
         if (lint_memo_first(&cm, arena, rec->rdata[3], lint_is_cname) >= 0)
@@ -1074,21 +1171,42 @@ static void lint_dup_records(const zone_lint_in_t *in, const zone_arena_t *arena
     }
 }
 
-/* an MX whose target is an IP address: the target must be a host name (RFC 1035 §3.3.9, RFC 5321 §5.1; BIND check-mx: "MX is an address") */
+/* the first `len` octets of a name as an address: true, and the text in out */
+static bool lint_is_ip(const char *name, size_t len, char out[64]) {
+    uint8_t b[16];
+    if (len == 0 || len >= 64) return false;
+    memcpy(out, name, len);
+    out[len] = '\0';
+    return inet_pton(AF_INET, out, b) == 1 || inet_pton(AF_INET6, out, b) == 1;
+}
+
+/* a target that is an address.  origin: also one that was written without the final dot, so that the parser appended $ORIGIN (a name at or below the
+ * zone): the address is then the first label (IPv6) or the first four (IPv4, and IPv6 with an IPv4 tail). */
+static bool lint_target_is_ip(const char *target, const char *origin, char out[64]) {
+    if (lint_is_ip(target, dns_name_len_no_root(target, strlen(target)), out)) return true;
+    int labels = 0;
+    for (const char *p = origin ? strchr_unescaped(target, '.') : NULL; p && p[1] && labels < 4; p = strchr_unescaped(p + 1, '.')) {
+        labels++;
+        if ((labels != 1 && labels != 4) || !is_subdomain_of(p + 1, origin) || !lint_is_ip(target, (size_t)(p - target), out)) continue;
+        if (domain_names_match_ci(p + 1, origin) || strspn(p + 1, "0123456789") != strcspn(p + 1, ".")) return true;      /* (1.2.3.4.5 is a name) */
+    }
+    return false;
+}
+
+/* an MX whose target is an IP address: the target must be a host name (RFC 1035 §3.3.9, RFC 5321 §5.1; BIND check-mx: "MX is an address"); an NS
+ * with one (named-checkzone -n: "appears to be an address") */
 static void lint_mx_address(const zone_lint_in_t *in, const zone_arena_t *arena, kc_tally_t *t) {
-    uint8_t sev = lint_sev(in, ZC_MX);
-    if (sev == CHK_DEFAULT || sev == CHK_IGNORE) return;
+    const uint8_t mx = lint_sev(in, ZC_MX), ns = in && in->cz ? in->cz->ns_address : (uint8_t)CHK_IGNORE;
+    const char *mx_origin = in && in->cz && in->cz->mx_address ? in->domain : NULL;
+    if ((mx == CHK_DEFAULT || mx == CHK_IGNORE) && ns == CHK_IGNORE) return;
     for (size_t i = 0; i < arena->count; i++) {
         const dns_record_t *r = &arena->records[i];
-        if (r->type_code != 15 || r->generic_data || r->rdata_count < 2 || !r->rdata[1]) continue;
-        uint8_t b[16];
-        size_t tl = dns_name_len_no_root(r->rdata[1], strlen(r->rdata[1]));
-        char tmp[64];
-        if (tl == 0 || tl >= sizeof(tmp)) continue;
-        memcpy(tmp, r->rdata[1], tl);
-        tmp[tl] = '\0';
-        if (inet_pton(AF_INET, tmp, b) == 1 || inet_pton(AF_INET6, tmp, b) == 1)
-            kc_finding(t, sev, 'W', DC_ZONE_MX_ADDRESS, "MX record '%s' has the IP address '%s' as its target (check-mx)\n", r->name, tmp);
+        char ip[64];
+        if (r->generic_data) continue;     /* (BIND finds these while it reads the text: a target in the RFC 3597 form is not looked at) */
+        if (r->type_code == 15 && mx != CHK_DEFAULT && r->rdata_count >= 2 && r->rdata[1] && lint_target_is_ip(r->rdata[1], mx_origin, ip))
+            kc_finding(t, mx, 'W', DC_ZONE_MX_ADDRESS, "MX record '%s' has the IP address '%s' as its target (check-mx)\n", r->name, ip);
+        if (r->type_code == 2 && ns != CHK_IGNORE && r->rdata_count >= 1 && r->rdata[0] && lint_target_is_ip(r->rdata[0], in->domain, ip))
+            kc_finding(t, ns, 'W', DC_ZONE_NS_ADDRESS, "NS record '%s' has the IP address '%s' as its target (-n)\n", r->name, ip);
     }
 }
 
@@ -1113,12 +1231,84 @@ static bool lint_is_hostname(const char *name, bool wildcard_ok) {
     return true;
 }
 
+/* a mailbox in the form of a domain name (BIND dns_name_ismailbox()): the first label is any printable text, a host name follows */
+static bool lint_is_mailbox(const char *name) {
+    if (dns_name_len_no_root(name, strlen(name)) == 0) return true;
+    const char *dot = strchr_unescaped(name, '.');
+    if (!dot || !dot[1]) return false;
+    for (const char *p = name; p < dot; p++)
+        if (*p == '\\' && *++p >= '0' && *p <= '9') return false;      /* \DDD: an octet that is not printable (the names are normalized) */
+    return lint_is_hostname(dot + 1, false);
+}
+
+/* the next label of a name whose text starts at p; NULL when p is the last one */
+static const char *lint_next_label(const char *p) {
+    const char *dot = strchr_unescaped(p, '.');
+    return dot && dot[1] ? dot + 1 : NULL;
+}
+
+/* the owner of an A or AAAA record as BIND checks it (checkowner_in_a(), checkowner_in_aaaa()): a host name, gc._msdcs.<host name> (Active
+ * Directory), or for A a name with a label _spf, _spf_verify or _spf_rate (RFC 7208 section 5.7 and appendix D.1) other than the last one */
+static bool lint_is_address_owner(const char *name, uint16_t type) {
+    if (lint_is_hostname(name, true)) return true;
+    if (strncasecmp(name, "gc._msdcs.", 10) == 0 && lint_is_hostname(name + 10, false)) return true;
+    const char *next;
+    for (const char *p = name; type == 1 && (next = lint_next_label(p)) != NULL; p = next) {
+        const size_t n = (size_t)(next - p) - 1;
+        if ((n == 4 && strncasecmp(p, "_spf", 4) == 0) || (n == 11 && strncasecmp(p, "_spf_verify", 11) == 0) || (n == 9 && strncasecmp(p, "_spf_rate", 9) == 0)) return true;
+    }
+    return false;
+}
+
+/* a PTR record whose target BIND checks: one of the reverse trees, and no DNS-SD browsing name (RFC 6763 section 11) */
+static bool lint_is_host_ptr(const char *owner) {
+    static const char *const sd[] = { "b._dns-sd._udp.", "db._dns-sd._udp.", "r._dns-sd._udp.", "dr._dns-sd._udp.", "lb._dns-sd._udp." };
+    for (size_t i = 0; i < sizeof(sd) / sizeof(sd[0]); i++)
+        if (strncasecmp(owner, sd[i], strlen(sd[i])) == 0) return false;
+    return is_subdomain_of(owner, "in-addr.arpa.") || is_subdomain_of(owner, "ip6.arpa.") || is_subdomain_of(owner, "ip6.int.");
+}
+
+/* the names of a record that BIND's check-names looks at: the owner (dns_rdata_checkowner()) and the names in the RDATA (dns_rdata_checknames()), the
+ * latter of text RDATA only (dns_rdata_fromtext(): not of the RFC 3597 form) */
+static void lint_checkzone_names(const dns_record_t *r, uint8_t sev, kc_tally_t *t) {
+    const char *host = NULL, *mbox[2] = { NULL, NULL };
+    const int n = r->generic_data ? 0 : r->rdata_count;
+    bool owner_ok = true;
+    switch (r->type_code) {
+    case 1: case 28: owner_ok = lint_is_address_owner(r->name, r->type_code); break;
+    case 11: case 15: case 38: owner_ok = lint_is_hostname(r->name, true); break;                    /* WKS, MX, A6 */
+    case 7: case 8: owner_ok = lint_is_mailbox(r->name); break;                                       /* MB, MG */
+    }
+    switch (r->type_code) {
+    case 2: if (n >= 1) host = r->rdata[0]; break;
+    case 6: if (n >= 2) { host = r->rdata[0]; mbox[0] = r->rdata[1]; } break;
+    case 12: if (n >= 1 && lint_is_host_ptr(r->name)) host = r->rdata[0]; break;
+    case 14: if (n >= 2) { mbox[0] = r->rdata[0]; mbox[1] = r->rdata[1]; } break;                    /* MINFO */
+    case 15: case 18: case 21: if (n >= 2) host = r->rdata[1]; break;                                 /* MX, AFSDB, RT */
+    case 17: if (n >= 1) mbox[0] = r->rdata[0]; break;                                                /* RP */
+    case 33: case 66: if (n >= 4) host = r->rdata[3]; break;                                          /* SRV, DSYNC */
+    case 38: if (n >= 3) host = r->rdata[2]; break;                                                   /* A6 with a prefix name */
+    case 64: case 65: if (n >= 2 && r->rdata[0] && strtoul(r->rdata[0], NULL, 10) != 0) host = r->rdata[1]; break;   /* SVCB, HTTPS: not AliasMode */
+    }
+    const char *type = r->type ? r->type : "?";
+    if (!owner_ok) kc_finding(t, sev, 'E', DC_ZONE_NAMES_OWNER, "%s record owner '%s' is not a valid host name (check-names)\n", type, r->name);
+    if (host && !lint_is_hostname(host, false))
+        kc_finding(t, sev, 'E', DC_ZONE_NAMES_TARGET, "%s record '%s': the name '%s' is not a valid host name (check-names)\n", type, r->name, host);
+    for (int k = 0; k < 2; k++)
+        if (mbox[k] && !lint_is_mailbox(mbox[k]))
+            kc_finding(t, sev, 'E', DC_ZONE_NAMES_TARGET, "%s record '%s': the name '%s' is not a valid mailbox name (check-names)\n", type, r->name, mbox[k]);
+}
+
 static void lint_check_names(const zone_lint_in_t *in, const zone_arena_t *arena, kc_tally_t *t) {
     uint8_t sev = (in && in->chk) ? in->chk_names : (uint8_t)CHK_DEFAULT;   /* a caller without a policy (chk == NULL) leaves chk_names at 0, which is fail */
     if (sev == CHK_DEFAULT || sev == CHK_IGNORE) return;
     for (size_t i = 0; i < arena->count; i++) {
         const dns_record_t *r = &arena->records[i];
         if (!r->name) continue;
+        if (in->cz && in->cz->names) {
+            lint_checkzone_names(r, sev, t);
+            continue;
+        }
         const char *target = NULL;
         bool owner = r->type_code == 1 || r->type_code == 28 || r->type_code == 15;   /* A, AAAA, MX: the owner is a host */
         if (!r->generic_data) {
@@ -1504,12 +1694,6 @@ static void lint_soa_timers(const char *domain, const zone_arena_t *arena, kc_ta
 /* checks on a whole parsed zone (called by karicheck zone and karidns-dbloader --check)                          */
 /* ------------------------------------------------------------------------------------------------------------- */
 
-#ifdef KARIDNS_UNIT_TEST
-int zone_lint_test_nomem;                       /* tests: the n-th sort buffer of zone_lint_ttl() / lint_catalog_members() cannot be allocated (0: off) */
-#define LINT_TEST_NOMEM() (zone_lint_test_nomem > 0 && --zone_lint_test_nomem == 0)
-#else
-#define LINT_TEST_NOMEM() false
-#endif
 
 void zone_lint_ttl(const zone_arena_t *arena_in, const char *what, kc_tally_t *t) {
     const zone_arena_t *arena = arena_in;
@@ -1574,6 +1758,52 @@ void zone_lint_ttl(const zone_arena_t *arena_in, const char *what, kc_tally_t *t
             free(sorted);
         }
     }
+}
+
+/* a record and the type its signature covers (RRSIG, SIG; 0 for the other types): BIND keeps the RRSIG records of one owner as an RRset for each covered
+ * type (lib/dns/master.c; RFC 2181 section 5.2 and RFC 4034 section 3) */
+typedef struct { const dns_record_t *r; uint16_t covers; } lint_rrset_ref_t;
+
+static uint16_t lint_covered_type(const dns_record_t *r) {
+    if (r->type_code != 46 && r->type_code != 24) return 0;
+    if (r->generic_data) return r->generic_len >= 2 ? (uint16_t)((r->generic_data[0] << 8) | r->generic_data[1]) : 0;
+    return r->rdata_count >= 1 && r->rdata[0] ? get_type_code(r->rdata[0]) : 0;
+}
+
+static int lint_rrset_cmp(const lint_rrset_ref_t *a, const lint_rrset_ref_t *b) {
+    const dns_record_t *ra = a->r, *rb = b->r;
+    const int c = cmp_rec_by_name_type(&ra, &rb);
+    return c != 0 ? c : (a->covers > b->covers) - (a->covers < b->covers);
+}
+
+/* by RRset, then by place in the file (the records are in one array) */
+static int lint_rrset_place_cmp(const void *pa, const void *pb) {
+    const lint_rrset_ref_t *a = pa, *b = pb;
+    const int c = lint_rrset_cmp(a, b);
+    return c != 0 ? c : (a->r > b->r) - (a->r < b->r);
+}
+
+long zone_lint_max_ttl(const zone_arena_t *arena, uint32_t max) {
+    size_t above = 0;
+    for (size_t i = 0; i < arena->count; i++) above += arena->records[i].name && arena->records[i].ttl_value > max;
+    if (above == 0) return -1;
+    lint_rrset_ref_t *sorted = LINT_TEST_NOMEM() ? NULL : calloc(arena->count, sizeof(*sorted));
+    if (!sorted) return -2;
+    size_t n = 0;
+    for (size_t i = 0; i < arena->count; i++) {
+        if (!arena->records[i].name) continue;
+        sorted[n].r = &arena->records[i];
+        sorted[n++].covers = lint_covered_type(&arena->records[i]);
+    }
+    qsort(sorted, n, sizeof(*sorted), lint_rrset_place_cmp);
+    long found = -1;
+    for (size_t k = 0; k < n; k++) {
+        if (k > 0 && lint_rrset_cmp(&sorted[k - 1], &sorted[k]) == 0) continue;   /* (not the first of its RRset) */
+        const long i = (long)(sorted[k].r - arena->records);
+        if (sorted[k].r->ttl_value > max && (found < 0 || i < found)) found = i;
+    }
+    free(sorted);
+    return found;
 }
 
 /* B9a (design 3.6b): the notes about PowerDNS ALIAS and LUA records of a zone */
@@ -1649,6 +1879,323 @@ static void lint_catalog_members(const char *domain, const zone_arena_t *arena, 
     }
     lint_memo_free(&pm);
     free(tab);
+}
+
+/* ---- the checks of BIND 9.20 named-checkzone (zone_lint_in_t.cz; lib/dns/zone.c integrity_checks(), zone_check_mx(), zone_check_srv(),
+ * zone_check_glue(), zone_check_ns(), zone_check_dup(); bin/check/check-tool.c checkmx(), checksrv(), checkns()) ---- */
+
+/* what a query for the address of a name finds */
+typedef enum { LF_OUTSIDE, LF_DELEGATED, LF_DNAME, LF_CNAME, LF_ADDRESS, LF_NOTHING } lint_found_t;
+
+typedef struct {
+    const zone_arena_t *a;
+    const char *domain;
+    lint_kind_t kind;
+    lint_memo_t any, cname, addr;          /* (own: the wildcard names are made in a buffer) */
+    lint_memo_t spf_txt;
+    const char **seen;                     /* what was reported or looked up: the name of a slot, and what for */
+    uint8_t *seen_what;
+    size_t seen_cap;
+} lint_find_t;
+
+/* the name owns a record or is an empty non-terminal */
+static bool lint_name_exists(lint_find_t *f, const char *name) {
+    if (lint_memo_first(&f->any, f->a, name, NULL) >= 0) return true;
+    const size_t n = f->a->sorted_unique_names ? f->a->sorted_unique_count : 0;
+    size_t lo = 0, hi = n;
+    while (lo < hi) {                      /* the first name after this one in canonical order is below it when any is */
+        const size_t mid = lo + (hi - lo) / 2;
+        if (compare_canonical_name(f->a->sorted_unique_names[mid], name) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < n && is_subdomain_of(f->a->sorted_unique_names[lo], name);
+}
+
+/* *direct: the records are the name's own, not a wildcard's; *at: the DNAME or the delegation */
+static lint_found_t lint_find(lint_find_t *f, const char *name, bool *direct, const char **at) {
+    *direct = true;
+    *at = NULL;
+    if (!is_subdomain_of(name, f->domain)) return LF_OUTSIDE;
+    lint_found_t above = LF_NOTHING;
+    for (const char *p = name; p; p = lint_next_label(p)) {            /* the cut nearest to the apex is the one a query meets first */
+        const bool apex = domain_names_match_ci(p, f->domain);
+        if (p != name && lint_memo_first(&f->kind.dname, f->a, p, lint_is_dname) >= 0) { above = LF_DNAME; *at = p; }
+        if (!apex && lint_memo_first(&f->kind.ns, f->a, p, lint_is_ns) >= 0) { above = LF_DELEGATED; *at = p; }
+        if (apex) break;
+    }
+    if (above != LF_NOTHING) return above;
+    char wild[1100];
+    const char *own = name;
+    if (!lint_name_exists(f, name)) {
+        *direct = false;
+        const char *enc = lint_next_label(name);                       /* the closest encloser (RFC 4592 section 3.3.1); the apex is one */
+        while (enc && !domain_names_match_ci(enc, f->domain) && !lint_name_exists(f, enc)) enc = lint_next_label(enc);
+        if (!enc || (size_t)snprintf(wild, sizeof(wild), "*.%s", enc) >= sizeof(wild)) return LF_NOTHING;
+        own = wild;
+    }
+    if (lint_memo_first(&f->cname, f->a, own, lint_is_cname) >= 0) return LF_CNAME;
+    return lint_memo_first(&f->addr, f->a, own, lint_is_address) >= 0 ? LF_ADDRESS : LF_NOTHING;
+}
+
+/* true the first time that `name` comes with `what`.  (The table has four slots for each record, and a record brings two names at most.) */
+static bool lint_first_time(lint_find_t *f, const char *name, uint8_t what) {
+    size_t s = (dns_name_hash_ci(name) * 31u + what) & (f->seen_cap - 1);
+    for (; f->seen[s]; s = (s + 1) & (f->seen_cap - 1))
+        if (f->seen_what[s] == what && domain_names_match_ci(f->seen[s], name)) return false;
+    f->seen[s] = name;
+    f->seen_what[s] = what;
+    return true;
+}
+
+/* a TXT record of the form BIND takes for an SPF record (isspf()): the joined strings are "v=spf1", or start with it and a space */
+static bool lint_is_spf_txt(const dns_record_t *r, const void *ctx) {
+    (void)ctx;
+    uint8_t rd[65535];
+    const long len = r->type_code == 16 ? dns_record_canonical_rdata(r, rd, sizeof(rd)) : -1;
+    char head[8] = "";
+    size_t n = 0;
+    for (long p = 0; p < len && n < 7; p += 1 + rd[p])
+        for (long k = 1; k <= rd[p] && p + k < len && n < 7; k++) head[n++] = (char)rd[p + k];
+    return n >= 6 && memcmp(head, "v=spf1", 6) == 0 && (n == 6 || head[6] == ' ');
+}
+
+/* the canonical name the resolver gave is another one than the name asked for */
+static bool lint_is_alias(const zone_lint_addrs_t *ad, const char *name) {
+    return ad->status == ZLA_FOUND && ad->canon[0] && !domain_names_match_ci(ad->canon, name);
+}
+
+/* checkmx(), checksrv(): the target of an MX or SRV record that the zone does not answer for.  Only an alias can be an error. */
+static void lint_lookup_target(const zone_lint_in_t *in, const char *type, const char *owner, const char *target, uint8_t alias_sev, dns_diag_code_t alias_code, kc_tally_t *t) {
+    zone_lint_addrs_t ad;
+    memset(&ad, 0, sizeof(ad));
+    in->cz->lookup(in->cz->lookup_ud, target, &ad);
+    if (ad.status == ZLA_FAILED)
+        kc_warning(t, DC_ZONE_LOOKUP_FAILED, "%s record '%s': the look-up of the target '%s' failed: %s\n", type, owner, target, ad.why);
+    else if (ad.status == ZLA_NONE)
+        kc_warning(t, DC_ZONE_TARGET_NO_ADDRESS, "%s record '%s': the target '%s' (outside the zone) has no A/AAAA record\n", type, owner, target);
+    else if (lint_is_alias(&ad, target))
+        kc_finding(t, alias_sev, 'W', alias_code, "%s record '%s' points to '%s' (outside the zone), which is an alias of '%s'\n", type, owner, target, ad.canon);
+}
+
+/* checkns(): the glue in the zone against the addresses that the resolver gives for the name server.  Warnings only, as in BIND. */
+static void lint_lookup_glue(const zone_lint_in_t *in, const zone_arena_t *a, const char *owner, const char *target, kc_tally_t *t) {
+    zone_lint_addrs_t ad;
+    memset(&ad, 0, sizeof(ad));
+    in->cz->lookup(in->cz->lookup_ud, target, &ad);
+    if (ad.status == ZLA_FAILED) {
+        kc_warning(t, DC_ZONE_LOOKUP_FAILED, "NS record '%s': the look-up of '%s' failed: %s\n", owner, target, ad.why);
+        return;
+    }
+    if (ad.status == ZLA_NONE) {
+        kc_warning(t, DC_ZONE_TARGET_NO_ADDRESS, "NS record '%s': '%s' has no A/AAAA record in the child zone\n", owner, target);
+        return;
+    }
+    if (lint_is_alias(&ad, target)) kc_warning(t, DC_ZONE_CNAME_TARGET, "NS record '%s' points to '%s', which is an alias of '%s' in the child zone\n", owner, target, ad.canon);
+    if (ad.more) return;                   /* (the list is not complete) */
+    bool in_zone[ZONE_LINT_ADDRS_MAX] = { false };
+    lint_iter_t it;
+    lint_iter_init(&it, a, target);
+    for (long j; (j = lint_iter_next(&it)) >= 0;) {
+        const dns_record_t *g = &a->records[j];
+        uint8_t b[16];
+        char text[INET6_ADDRSTRLEN];
+        if (!lint_is_address(g, NULL) || lint_address_octets(g, b) == 0 || !inet_ntop(g->type_code == 1 ? AF_INET : AF_INET6, b, text, sizeof(text))) continue;
+        bool match = false;
+        for (size_t k = 0; k < ad.n; k++) {
+            if (ad.addr[k].v6 != (g->type_code == 28) || memcmp(ad.addr[k].a, b, ad.addr[k].v6 ? 16 : 4) != 0) continue;
+            in_zone[k] = match = true;
+        }
+        if (!match) kc_warning(t, DC_ZONE_GLUE_MISMATCH, "NS record '%s': the glue %s %s of '%s' is not an address of it in the child zone\n", owner, g->type_code == 1 ? "A" : "AAAA", text, target);
+    }
+    for (size_t k = 0; k < ad.n; k++) {
+        char text[INET6_ADDRSTRLEN];
+        if (in_zone[k] || !inet_ntop(ad.addr[k].v6 ? AF_INET6 : AF_INET, ad.addr[k].a, text, sizeof(text))) continue;
+        kc_warning(t, DC_ZONE_GLUE_MISMATCH, "NS record '%s': '%s' has the address %s in the child zone, which is not in the glue\n", owner, target, text);
+    }
+}
+
+enum { LS_APEX_NS = 1, LS_GLUE, LS_ADDRESS, LS_LOOKUP_MX, LS_LOOKUP_SRV, LS_LOOKUP_NS, LS_SPF, LS_DS };
+
+/* an NS record of the apex (its target needs an address, also with -i none) or of a delegation (glue; skip: -i none) */
+static void lint_checkzone_ns(const zone_lint_in_t *in, lint_find_t *f, const dns_record_t *r, bool skip, kc_tally_t *t) {
+    const char *target = r->rdata[0], *at;
+    bool direct;
+    const bool apex = domain_names_match_ci(r->name, in->domain);
+    if (!is_subdomain_of(target, in->domain) || (skip && !apex)) return;
+    if (lint_memo_first(&f->cname, f->a, target, lint_is_cname) >= 0) return;          /* (lint_cname_targets() reports it) */
+    const lint_found_t found = lint_find(f, target, &direct, &at);
+    const bool glue = lint_memo_first(&f->addr, f->a, target, lint_is_address) >= 0;
+    if (apex) {
+        if (!glue && found != LF_ADDRESS && lint_first_time(f, target, LS_APEX_NS))
+            kc_error(t, DC_ZONE_NS_NO_ADDRESS, "NS target '%s' of the apex of zone '%s' has no A/AAAA record\n", target, in->domain);
+        return;
+    }
+    if (found == LF_ADDRESS) return;
+    if (found == LF_CNAME || found == LF_DNAME) {
+        if (lint_first_time(f, target, LS_GLUE))
+            kc_warning(t, DC_ZONE_CNAME_TARGET, "NS record '%s' points to '%s', which is an alias (%s%s)\n", r->name, target, at ? "below the DNAME " : "of a wildcard CNAME", at ? at : "");
+        return;
+    }
+    if (!glue) {
+        if (found == LF_DELEGATED && in->cz->no_sibling && !is_subdomain_of(target, r->name)) return;
+        if (lint_first_time(f, target, LS_GLUE))
+            kc_warning(t, DC_ZONE_GLUE_MISSING, "In-bailiwick NS target '%s' of delegation '%s' lacks A/AAAA glue record in zone '%s'\n", target, r->name, in->domain);
+    }
+    if (found == LF_DELEGATED && in->cz->lookup && lint_first_time(f, target, LS_LOOKUP_NS)) lint_lookup_glue(in, f->a, r->name, target, t);
+}
+
+/* the target of an MX or SRV record (skip: check-integrity no in karidns.conf, which leaves the addresses out but not the aliases) */
+static void lint_checkzone_target(const zone_lint_in_t *in, lint_find_t *f, const dns_record_t *r, bool skip, kc_tally_t *t) {
+    const bool mx = r->type_code == 15;
+    const char *target = r->rdata[mx ? 1 : 3], *type = mx ? "MX" : "SRV", *rfc = mx ? "RFC 2181 section 10.3" : "RFC 2782", *at;
+    const uint8_t alias_sev = lint_sev(in, mx ? ZC_MX_CNAME : ZC_SRV_CNAME);
+    const dns_diag_code_t alias_code = mx ? DC_ZONE_CNAME_TARGET : DC_ZONE_SRV_CNAME;
+    bool direct;
+    if (strcmp(target, ".") == 0) return;                                              /* no service (RFC 7505, RFC 2782) */
+    switch (lint_find(f, target, &direct, &at)) {
+    case LF_OUTSIDE: case LF_DELEGATED:
+        if (!skip && in->cz->lookup && lint_first_time(f, target, mx ? LS_LOOKUP_MX : LS_LOOKUP_SRV)) lint_lookup_target(in, type, r->name, target, alias_sev, alias_code, t);
+        break;
+    case LF_CNAME:   /* (without -M an MX target that is a CNAME is an error, as with karidns.conf; what only this look-up finds is a warning) */
+        kc_finding(t, alias_sev, mx && direct ? 'E' : 'W', alias_code, "%s record '%s' points to CNAME target '%s' (%s)\n", type, r->name, target, rfc);
+        break;
+    case LF_DNAME:
+        kc_finding(t, alias_sev, 'W', alias_code, "%s record '%s' points to '%s', which is below the DNAME '%s' (%s)\n", type, r->name, target, at, rfc);
+        break;
+    case LF_NOTHING:
+        if (!skip && lint_first_time(f, target, LS_ADDRESS))
+            kc_finding(t, mx && in->cz->mx_address && lint_sev(in, ZC_MX) == CHK_FAIL ? CHK_FAIL : CHK_WARN, 'W', DC_ZONE_TARGET_NO_ADDRESS, "In-bailiwick %s target '%s' has no A/AAAA record in zone '%s'\n", type, target,
+                       in->domain);
+        break;
+    case LF_ADDRESS: break;
+    }
+}
+
+/* the integrity checks (-i), and -M, -S and -T, which are part of them in BIND: those that zone_lint_in_t.cz asks for */
+static void lint_checkzone_integrity(const zone_lint_in_t *in, const zone_arena_t *arena, kc_tally_t *t) {
+    const zone_lint_checkzone_t *cz = in->cz;
+    if (!cz->ns_targets && !cz->mx_targets && !cz->srv_targets && cz->ds == CHK_IGNORE && cz->spf == CHK_IGNORE) return;
+    const bool skip = lint_sev(in, ZC_INTEGRITY) == CHK_IGNORE;
+    lint_find_t f;
+    memset(&f, 0, sizeof(f));
+    f.a = arena;
+    f.domain = in->domain;
+    f.any.own = f.cname.own = f.addr.own = true;
+    f.seen_cap = 64;
+    while (f.seen_cap < arena->count * 4) f.seen_cap <<= 1;
+    f.seen = LINT_TEST_NOMEM() ? NULL : calloc(f.seen_cap, sizeof(*f.seen));
+    f.seen_what = f.seen ? calloc(f.seen_cap, 1) : NULL;
+    if (!f.seen_what) kc_error(t, DC_INTERNAL_OOM, "out of memory while checking the glue of zone '%s'\n", in->domain);
+    for (size_t i = 0; f.seen_what && i < arena->count; i++) {
+        const dns_record_t *r = &arena->records[i];
+        const uint16_t tc = r->type_code;
+        if (!r->name || (tc != 2 && tc != 15 && tc != 33 && tc != 43 && tc != 99)) continue;
+        const int kind = lint_nsec_name_kind(arena, in->domain, r->name, &f.kind);
+        if (tc == 2 && cz->ns_targets && kind <= 1 && r->rdata_count >= 1 && r->rdata[0]) lint_checkzone_ns(in, &f, r, skip, t);
+        if (kind != 0 || cz->no_integrity) continue;                                    /* (only NS and DS belong at a delegation, nothing below it) */
+        if ((tc == 15 && cz->mx_targets && r->rdata_count >= 2 && r->rdata[1]) || (tc == 33 && cz->srv_targets && r->rdata_count >= 4 && r->rdata[3])) lint_checkzone_target(in, &f, r, skip, t);
+        if (tc == 43 && cz->ds != CHK_IGNORE && lint_first_time(&f, r->name, LS_DS))
+            kc_finding(t, cz->ds, 'W', DC_ZONE_CUT_DATA, "DS record '%s' is not at a delegation point\n", r->name);
+        if (tc == 99 && cz->spf != CHK_IGNORE && lint_first_time(&f, r->name, LS_SPF) && lint_memo_first(&f.spf_txt, arena, r->name, lint_is_spf_txt) < 0)
+            kc_finding(t, cz->spf, 'W', DC_ZONE_SPF_NO_TXT, "'%s' has an SPF record (type 99) but no TXT record that starts with v=spf1; only the TXT record is used (RFC 7208 section 3.1)\n", r->name);
+    }
+    lint_memo_free(&f.kind.ns);
+    lint_memo_free(&f.kind.dname);
+    lint_memo_free(&f.any);
+    lint_memo_free(&f.cname);
+    lint_memo_free(&f.addr);
+    lint_memo_free(&f.spf_txt);
+    free(f.seen);
+    free(f.seen_what);
+}
+
+/* the wire form of the RDATA of a type with a name whose case DNSSEC keeps (RFC 6840 section 5.1, and the types that RFC 4034 section 6.2 does not
+ * list): *from = where the first name starts, *names = how many there are at most.  Records of other types that differ in case only are equal in both. */
+static bool lint_cased_names(uint16_t type, const uint8_t *rd, size_t len, size_t *from, size_t *names) {
+    *names = 1;
+    *from = len;
+    switch (type) {
+    case 47: *from = 0; break;                                                          /* NSEC */
+    case 107: *from = 2; break;                                                         /* LP */
+    case 45: if (len > 3 && rd[1] == 3) *from = 3; break;                               /* IPSECKEY with a name as its gateway */
+    case 260: if (len > 2 && (rd[1] & 0x7f) == 3) *from = 2; break;                     /* AMTRELAY with a name */
+    case 55:                                                                            /* HIP: the rendezvous servers */
+        if (len > 4) *from = 4 + (size_t)rd[0] + (((size_t)rd[2] << 8) | rd[3]);
+        *names = SIZE_MAX;
+        break;
+    }
+    return *from < len;
+}
+
+/* one record of such a type: the RDATA as written, and with its names in lower case */
+typedef struct { const dns_record_t *r; size_t len; uint8_t *raw, *folded; } lint_cased_t;
+
+static int lint_cased_cmp_folded(const lint_cased_t *a, const lint_cased_t *b) {
+    const dns_record_t *ra = a->r, *rb = b->r;
+    const int c = cmp_rec_by_name_type(&ra, &rb);
+    if (c != 0) return c;
+    if (a->len != b->len) return a->len < b->len ? -1 : 1;
+    return memcmp(a->folded, b->folded, a->len);
+}
+
+static int lint_cased_cmp(const void *pa, const void *pb) {
+    const lint_cased_t *a = pa, *b = pb;
+    const int c = lint_cased_cmp_folded(a, b);
+    return c != 0 ? c : memcmp(a->raw, b->raw, a->len);
+}
+
+/* -r (zone_check_dup()): records of an RRset that are different for DNSSEC and the same for plain DNS.  Records that are the same in both are one record
+ * (BIND drops the second when it loads the zone and says nothing).  One finding for each RRset. */
+static void lint_identical_records(const zone_lint_in_t *in, const zone_arena_t *arena, kc_tally_t *t) {
+    const uint8_t sev = in->cz->identical;
+    if (sev == CHK_IGNORE) return;
+    lint_cased_t *v = NULL;
+    size_t n = 0, cap = 0;
+    bool oom = LINT_TEST_NOMEM();
+    for (size_t i = 0; i < arena->count && !oom; i++) {
+        const dns_record_t *r = &arena->records[i];
+        if (!r->name || (r->type_code != 45 && r->type_code != 47 && r->type_code != 55 && r->type_code != 107 && r->type_code != 260) || dns_record_is_restricted(r)) continue;
+        uint8_t rd[65535];
+        size_t from, names;
+        const long len = dns_record_canonical_rdata(r, rd, sizeof(rd));
+        if (len <= 0 || !lint_cased_names(r->type_code, rd, (size_t)len, &from, &names)) continue;
+        if (n == cap) {
+            const size_t nc = cap ? cap * 2 : 64;
+            lint_cased_t *nv = realloc(v, nc * sizeof(*v));
+            if (!nv) { oom = true; break; }
+            v = nv;
+            cap = nc;
+        }
+        lint_cased_t *e = &v[n];
+        e->r = r;
+        e->len = (size_t)len;
+        e->raw = malloc((size_t)len * 2);
+        if (!e->raw) { oom = true; break; }
+        n++;
+        e->folded = e->raw + len;
+        memcpy(e->raw, rd, (size_t)len);
+        for (size_t p = from; names > 0 && p < (size_t)len; names--) {
+            while (p < (size_t)len && rd[p] != 0) {
+                const size_t end = p + 1 + rd[p];
+                for (size_t k = p + 1; k < end && k < (size_t)len; k++)
+                    if (rd[k] >= 'A' && rd[k] <= 'Z') rd[k] = (uint8_t)(rd[k] + ('a' - 'A'));
+                p = end;
+            }
+            p++;
+        }
+        memcpy(e->folded, rd, (size_t)len);
+    }
+    if (oom) kc_error(t, DC_INTERNAL_OOM, "out of memory while looking for identical records in zone '%s'\n", in->domain);
+    if (n > 1) qsort(v, n, sizeof(*v), lint_cased_cmp);
+    const dns_record_t *last = NULL;
+    for (size_t k = 1; k < n && !oom; k++) {
+        if (lint_cased_cmp_folded(&v[k - 1], &v[k]) != 0 || memcmp(v[k - 1].raw, v[k].raw, v[k].len) == 0) continue;
+        if (last && cmp_rec_by_name_type(&last, &v[k].r) == 0) continue;
+        last = v[k].r;
+        kc_finding(t, sev, 'W', DC_ZONE_DUP_RECORDS, "'%s' %s has semantically identical records (-r): they differ only in the case of a name\n", last->name, last->type ? last->type : "(type)");
+    }
+    for (size_t k = 0; k < n; k++) free(v[k].raw);
+    free(v);
 }
 
 void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_tally_t *t);
@@ -2281,14 +2828,22 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
         lint_memo_free(&ptr_memo);
     }
 
-    lint_glue_consistency(in, domain, arena, t);
+    lint_view_t view;                  /* (for the checks that follow targets) */
+    const bool viewed = lint_view_init(&view, arena);
+    if (!viewed) kc_error(t, DC_INTERNAL_OOM, "out of memory while reading the targets of zone '%s': they were not checked\n", domain);
+    if (viewed) {
+        if (in->cz) lint_checkzone_integrity(in, &view.arena, t);
+        lint_glue_consistency(in, domain, &view.arena, t);
+    }
     lint_cname_coexistence(domain, arena, t);
-    lint_delegation_occlusion(domain, arena, t);
+    if (viewed) lint_delegation_occlusion(domain, &view.arena, t);
     lint_cut_data(domain, arena, t);
-    lint_cname_targets(in, domain, arena, t);
+    if (viewed) lint_cname_targets(in, domain, &view.arena, t);
     lint_wildcard(in, arena, t);
     lint_dup_records(in, arena, t);
+    if (in->cz) lint_identical_records(in, arena, t);
     lint_bind_loads(arena, t);
+    lint_view_free(&view);
     lint_mx_address(in, arena, t);
     lint_check_names(in, arena, t);
     lint_nsec3(domain, arena, t);

@@ -60,7 +60,7 @@ tests/run_xfr_request_shape_test.sh
 
 [tsig-verify]
 note: RFC 8945 verification and its error mapping (BADSIG / BADKEY / BADTIME, the cases with omitted fields) are repeated by the ACL, the transfers, NOTIFY answers and dag; the error names come from dns_tsig_error_name() (dns_utils.c), each caller keeps its own words for a code that has no name.
-src/lib/dns_wire.c
+src/lib/dns_tsig.c
 src/lib/dns_utils.c
 src/lib/dns_utils.h
 src/config/dns_tsig_acl.c
@@ -112,6 +112,18 @@ tests/test_pdns_reader.c
 tests/test_zone_image.c
 tests/run_karicheck_codes_test.sh
 
+[named-checkzone-options]
+note: karicheck zone / zones take the options of named-checkzone 9.20 (kc_zone_options()) over the check-* options of karidns.conf (zone_vopts_effective()); the checks are in dns_zone_lint.c (zone_lint_checkzone_t). A new option or default goes to the usage text, the table of docs/karicheck.md and the comparison with named-checkzone.
+tools/admin/karicheck.c
+src/zone/dns_zone_lint.c
+src/zone/dns_zone_lint.h
+src/config/dns_config_parser.c
+docs/karicheck.md
+man/karicheck.8
+tests/run_karicheck_checkzone_flags_test.sh
+tests/run_bind_option_values_test.sh
+tests/test_coverage_sweep_tools.c
+
 [db-drivers]
 note: SQLite3 and PostgreSQL behind db_driver_t: a driver function is added or changed in both, and the _pg tests mirror the SQLite3 tests.
 src/db/dns_db_driver.h
@@ -155,9 +167,9 @@ tests/test_snapshot_rebuild.c
 tests/run_rcu_tsan_units_test.sh
 
 [logging-and-diag]
-note: the library front end (dns_log.h, dns_utils.c) and the server channel runtime (dns_log.c, dns_log_state.c) share the klog_ names; diagnostic codes (dns_diag_codes.h) are used by the parser, karicheck and the loader.
+note: the library front end (dns_log.h, dns_log_front.c) and the server channel runtime (dns_log.c, dns_log_state.c) share the klog_ names; diagnostic codes (dns_diag_codes.h) are used by the parser, karicheck and the loader.
 src/lib/dns_log.h
-src/lib/dns_utils.c
+src/lib/dns_log_front.c
 src/lib/dns_diag.c
 src/lib/dns_diag.h
 src/lib/dns_diag_codes.h
@@ -289,6 +301,7 @@ src/lib/dns_dnssec_alg.h
 src/lib/dns_dnssec_key.c
 src/zone/dns_zone_lint.c
 src/lib/dns_wire.c
+src/lib/dns_tsig.c
 tools/dag/dag_edns_client.c
 signer/lib/keys.js
 webadmin/ui/js/views/dnssec.js
@@ -331,10 +344,10 @@ tests/run_signer_pg_test.sh
 webadmin/test/it_write.mjs
 
 [dnssec-key-code]
-note: key text, DNSKEY RDATA, key tag, DS digest, sign / verify and the NSEC3 hash live in src/lib/dns_dnssec_key.c; dag's SIG(0) loader (tools/dag/dag_tsig_client.c) and sig0_sign_packet() (dns_wire.c) are callers, not copies.  A change of what a key file may contain or how a signature is formed reaches all of them and the signer.
+note: key text, DNSKEY RDATA, key tag, DS digest, sign / verify and the NSEC3 hash live in src/lib/dns_dnssec_key.c; dag's SIG(0) loader (tools/dag/dag_tsig_client.c) and sig0_sign_packet() (dns_tsig.c) are callers, not copies.  A change of what a key file may contain or how a signature is formed reaches all of them and the signer.
 src/lib/dns_dnssec_key.c
 src/lib/dns_dnssec_key.h
-src/lib/dns_wire.c
+src/lib/dns_tsig.c
 tools/dag/dag_tsig_client.c
 tests/test_dnssec_key.c
 tests/test_sig0_sign.c
