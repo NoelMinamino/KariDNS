@@ -99,14 +99,24 @@ static int request_hash(ctl_rpc_t *r, uint16_t op, const uint8_t *body, size_t l
     return ctl_hash(r->c, v, 3, out);
 }
 
-size_t ctl_rpc_shorten(const uint8_t *tlv, size_t len, uint8_t out[CTL_IDEM_RESULT]) {
-    size_t off = 0, others = 0, o = 0;
+/* bytes of the TLVs that are kept whole: all but TEXT, or only the two that 12.5 promises */
+static size_t whole_len(const uint8_t *tlv, size_t len, bool two) {
+    size_t off = 0, n = 0;
     ctl_tlv_t t;
-    while (ctl_tlv_next(tlv, len, &off, &t) == 1) if (t.tag != CTL_T_TEXT) others += CTL_TLV_HDR + t.len;
-    if (others > CTL_IDEM_RESULT) return 0;                              /* no operation of 12.3 has that much */
-    off = 0;
+    while (ctl_tlv_next(tlv, len, &off, &t) == 1) if (two ? t.tag == CTL_T_DETAIL_CODE || t.tag == CTL_T_NEW_LOCATOR : t.tag != CTL_T_TEXT) n += CTL_TLV_HDR + t.len;
+    return n;
+}
+
+size_t ctl_rpc_shorten(const uint8_t *tlv, size_t len, uint8_t out[CTL_IDEM_RESULT]) {
+    size_t off = 0, o = 0, others = whole_len(tlv, len, false);
+    ctl_tlv_t t;
+    /* No operation of 12.3 has more than an entry holds.  If one had, a half TLV would be worse than none, so whole ones go. */
+    const bool two = others > CTL_IDEM_RESULT;
+    if (two) others = whole_len(tlv, len, true);
+    if (others > CTL_IDEM_RESULT) return 0;
     while (ctl_tlv_next(tlv, len, &off, &t) == 1) {
         size_t n = t.len;
+        if (two && t.tag != CTL_T_TEXT && t.tag != CTL_T_DETAIL_CODE && t.tag != CTL_T_NEW_LOCATOR) continue;
         if (t.tag == CTL_T_TEXT) {
             if (CTL_IDEM_RESULT - others < CTL_TLV_HDR) continue;
             const size_t most = CTL_IDEM_RESULT - others - CTL_TLV_HDR;
@@ -456,6 +466,10 @@ int ctl_rpc_recv(ctl_conn_t *c, uint32_t stream, ctl_env_t *e, const uint8_t **b
     const uint8_t *m = ctl_stream_data(st);
     if (ctl_env_get(m, e) != CTL_OK || e->kind != CTL_RPC_RESPONSE) return CTL_ERR;
     if (st->rx_ready < CTL_ENV_LEN + e->body_len) return ctl_stream_ended(st) ? CTL_ERR : 0;
+    if (!(e->flags & CTL_RPC_MORE)) {                                    /* the last answer: the FIN comes right after it (12.2) */
+        if (st->rx_ready > CTL_ENV_LEN + e->body_len) return CTL_ERR;
+        if (!ctl_stream_ended(st)) return 0;
+    }
     *body = m + CTL_ENV_LEN;
     *status = e->status;
     return ctl_tlv_check(*body, e->body_len) == CTL_OK ? 1 : CTL_ERR;

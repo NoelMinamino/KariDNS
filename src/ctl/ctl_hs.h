@@ -204,14 +204,17 @@ uint64_t ctl_resp_tick(ctl_resp_t *r, ctl_now_t now);
 /* --- what root asks for on the local socket (9, 10).  Names that do not exist: CTL_ERR_NOT_FOUND ----------------------------------------------- */
 /* CTL_ERR_BUSY: a window is open.  CTL_ERR: the name is taken or not valid, or no place is left. */
 int ctl_resp_enroll(ctl_resp_t *r, ctl_now_t now, const char *name, uint32_t rights, unsigned minutes, const uint8_t *expect_fpr, const uint8_t *expect_pk, char code[CTL_CODE_TEXT]);
+/* CTL_ERR_NOT_FOUND: no window waits for this name and fingerprint.  CTL_ERR_IO: it could not be stored, and the window stays open.  CTL_ERR: another
+ * peer has the key by now, or it was revoked; the window is closed. */
 int ctl_resp_approve(ctl_resp_t *r, ctl_now_t now, const char *name, const uint8_t fpr[CTL_FPR_LEN]);
 int ctl_resp_cancel(ctl_resp_t *r, ctl_now_t now);
 /* CTL_ERR_IO: the peer is gone from memory, but a restart would bring it back */
 int ctl_resp_revoke(ctl_resp_t *r, const char *name);
 int ctl_resp_reset_clock(ctl_resp_t *r, ctl_now_t now, const char *name, uint64_t *locked_until);
-int ctl_resp_rotate_server(ctl_resp_t *r, bool drop_pending);              /* CTL_ERR_BUSY: a peer has a PENDING key */
+/* CTL_ERR_BUSY: a peer has a PENDING key.  CTL_ERR_IO: `peers` or server.key could not be written, and there is no NEXT. */
+int ctl_resp_rotate_server(ctl_resp_t *r, bool drop_pending);
 /* CTL_ERR_BUSY: an enrollment window is open.  CTL_ERR_LIMIT: *unconfirmed peers have not confirmed NEXT, and force is not set. */
-int ctl_resp_rotate_finish(ctl_resp_t *r, bool force, unsigned *unconfirmed);
+int ctl_resp_rotate_finish(ctl_resp_t *r, ctl_now_t now, bool force, unsigned *unconfirmed);
 int ctl_resp_find_peer(const ctl_resp_t *r, const char *name);
 
 #endif

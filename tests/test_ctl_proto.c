@@ -1025,6 +1025,66 @@ static void enroll_two_keys(void) {
     w_end();
 }
 
+/* Whoever enrolls first with an early timestamp, or first at all, cannot hide the second use of the code (9.3): the genuine client comes later, and its
+ * timestamp is not above the one that was accepted. */
+static void enroll_late_second_key(void) {
+    static w_dgram_t g[8];
+    w_begin();
+    w_client_t *k = w_client(0), *thief = w_client(1);
+    CHECK(ctl_resp_enroll(W.r, W.now, "p", CTL_R_READ, 10, NULL, NULL, g_code) == CTL_OK);
+    thief->last_sent = W.now.wall + 100 * CTL_SEC;
+    enroll_with(thief);
+    CHECK(w_handshake(thief) && W.r->win.bound && W.r->win.last_ts > W.now.wall + 99 * CTL_SEC);
+    const uint64_t last = W.r->win.last_ts;
+    w_run_step(10 * CTL_SEC, 100 * CTL_MSEC);
+    /* the same key with a timestamp that is not new: silence, and nothing changes */
+    thief->last_sent = 0;
+    enroll_with(thief);
+    const uint64_t sent = W.to_client, time = drops(CTL_D_TIME);
+    hs1_take(thief, g);
+    for (int i = 0; i < 8; i++) give(&g[i]);
+    CHECK(W.to_client == sent && W.r->win.open && W.r->win.bound && W.r->win.last_ts == last && drops(CTL_D_TIME) == time + 1 && W.logs[CTL_LOG_CRIT] == 0);
+    /* a late one that is not genuine: the same */
+    w_run_step(10 * CTL_SEC, 100 * CTL_MSEC);
+    enroll_with(k);
+    hs1_take(k, g);
+    const uint64_t bad = drops(CTL_D_SIGNATURE), quiet = W.to_client;
+    g[4].d[500] ^= 1;
+    retag(&g[4], W.r->win.keys.ftk.i2r);
+    for (int i = 0; i < 8; i++) give(&g[i]);
+    CHECK(W.to_client == quiet && W.r->win.open && W.r->win.last_ts == last && drops(CTL_D_SIGNATURE) == bad + 1 && W.logs[CTL_LOG_CRIT] == 0);
+    /* the genuine client */
+    w_run_step(10 * CTL_SEC, 100 * CTL_MSEC);
+    enroll_with(k);
+    CHECK(!w_handshake(k) && k->last_sent < last && W.to[0] == 0 && !W.r->win.open && W.logs[CTL_LOG_CRIT] == 1 && W.disk.npeers == 0);
+    CHECK(ctl_resp_approve(W.r, W.now, "p", thief->key.h) == CTL_ERR_NOT_FOUND);
+    /* one outside the window of 120 s does not come so far */
+    CHECK(ctl_resp_enroll(W.r, W.now, "p", CTL_R_READ, 10, NULL, NULL, g_code) == CTL_OK);
+    enroll_with(thief);
+    CHECK(w_handshake(thief));
+    w_run_step(10 * CTL_SEC, 100 * CTL_MSEC);
+    enroll_with(k);
+    hs1_take(k, g);
+    w_advance(CTL_CLOCK_WINDOW + CTL_SEC);
+    for (int i = 0; i < 8; i++) give(&g[i]);
+    CHECK(W.r->win.open && W.logs[CTL_LOG_CRIT] == 1);
+    w_end();
+    /* the thief's message is answered while the genuine one is half there */
+    w_begin();
+    k = w_client(0);
+    thief = w_client(1);
+    CHECK(ctl_resp_enroll(W.r, W.now, "p", CTL_R_READ, 10, NULL, NULL, g_code) == CTL_OK);
+    enroll_with(k);
+    hs1_take(k, g);
+    for (int i = 0; i < 5; i++) give(&g[i]);
+    w_advance(1000);
+    enroll_with(thief);
+    CHECK(w_handshake(thief) && W.r->win.bound);
+    for (int i = 5; i < 8; i++) give(&g[i]);
+    CHECK(W.to[0] == 0 && !W.r->win.open && W.logs[CTL_LOG_CRIT] == 1);
+    w_end();
+}
+
 static void enroll_expected(void) {
     for (int whole = 0; whole < 2; whole++) {
         w_begin();
@@ -1121,6 +1181,90 @@ static ctl_sigkey_t new_key(void) {
     return k;
 }
 
+/* a key belongs to one peer, also when it gets to a second place while a window waits for root */
+static void enroll_key_taken(void) {
+    bool more;
+    uint8_t l[16];
+    for (int revoked = 0; revoked < 2; revoked++) {
+        w_begin();
+        w_client_t *k = w_client(0);
+        CHECK(ctl_resp_enroll(W.r, W.now, "p", CTL_R_READ, 10, NULL, NULL, g_code) == CTL_OK);
+        enroll_with(k);
+        CHECK(w_handshake(k));
+        const uint32_t st = confirm(k);
+        CHECK(answer_of(k, st, &more) == CTL_ST_IN_PROGRESS);
+        t_fill(l, sizeof(l));
+        const ctl_peer_load_t in = { .name = "q", .rights = CTL_R_ALL, .key[0] = { .state = CTL_KEY_ACTIVE, .pk = k->key.pk }, .loc[0] = { .used = true, .locator = l } };
+        if (revoked) CHECK(ctl_resp_load_revoked(W.r, k->key.h) == CTL_OK);
+        else CHECK(ctl_resp_load_peer(W.r, &in, W.now) >= 0);
+        CHECK(ctl_resp_approve(W.r, W.now, "p", k->key.h) == CTL_ERR && !W.r->win.open && W.logs[CTL_LOG_WARNING] == 1 && ctl_resp_find_peer(W.r, "p") < 0 && W.disk.npeers == 0);
+        w_run(50 * CTL_MSEC);
+        CHECK(answer_of(k, st, &more) == CTL_ST_DENIED && !more);
+        w_end();
+    }
+    w_begin();
+    w_client_t *a = w_peer(0, "a", CTL_R_READ), *k = w_client(1);
+    CHECK(w_handshake(a) && ctl_resp_enroll(W.r, W.now, "p", CTL_R_READ, 10, NULL, NULL, g_code) == CTL_OK);
+    enroll_with(k);
+    CHECK(w_handshake(k));
+    confirm(k);
+    CHECK(rotate(a, &a->key, &k->key, l) == CTL_ST_PRECONDITION && W.r->peer[0].state[1] == CTL_KEY_NONE && W.r->win.open);
+    ctl_sigkey_t other = new_key();
+    CHECK(rotate(a, &a->key, &other, l) == CTL_ST_OK);                   /* another key may */
+    CHECK(ctl_resp_approve(W.r, W.now, "p", k->key.h) == CTL_OK && rotate(a, &a->key, &k->key, l) == CTL_ST_PRECONDITION);
+    ctl_sig_free(&other);
+    w_end();
+}
+
+static unsigned sessions_of(unsigned peer, ctl_state_t st) { return ctl_sesstab_count(&W.r->sess, (int)peer, st); }
+
+/* a new session while transfers hold all the memory that they can get (11.5) */
+static void rekey_without_credit(void) {
+    static w_dgram_t g[8];
+    uint8_t l[16];
+    w_begin();
+    w_client_t *k = w_peer(0, "a", CTL_R_READ);
+    memcpy(l, W.disk.peer[0].locator[0], 16);
+    CHECK(w_handshake(k));
+    uint32_t taken = 0;
+    while (ctl_pool_recv(&W.r->pool, 0, 4096)) taken += 4096;
+    CHECK(taken == 1224 * 1024);
+    for (unsigned i = 2; i < 8; i++) {                                   /* more than the 4 sessions that stay */
+        w_connect_with(k, &k->key, W.r->server[0].pk, l);
+        w_advance(20 * CTL_SEC);
+        CHECK(w_handshake(k) && sessions_of(0, CTL_S_CONFIRMED) == (i < 4 ? i : 4));
+    }
+    CHECK(!ctl_pool_recv(&W.r->pool, 0, 1));
+    /* no credit at all: nothing is signed, stored or replaced */
+    for (int i = 0; i < 2; i++) {
+        w_connect_with(k, &k->key, W.r->server[0].pk, l);
+        w_advance(20 * CTL_SEC);
+        hs1_take(k, g);
+        for (int j = 0; j < 6; j++) give(&g[j]);
+        CHECK(W.qn > 0);
+        W.qn = 0;
+    }
+    const uint32_t had = W.r->pool.recv_peer[0];
+    const unsigned writes = W.replay_writes;
+    const uint64_t sent = W.to_client, lim = drops(CTL_D_LIMIT);
+    ctl_session_t *u[CTL_SESSIONS];
+    memcpy(u, W.r->sess.s, sizeof(u));
+    CHECK(sessions_of(0, CTL_S_UNCONFIRMED) == 2);
+    for (int i = 0; i < 2; i++) {
+        W.r->pool.recv_peer[0] = i ? had : CTL_POOL_RECV_PEER;
+        w_connect_with(k, &k->key, W.r->server[0].pk, l);
+        w_advance(20 * CTL_SEC);
+        hs1_take(k, g);
+        for (int j = 0; j < 6; j++) give(&g[j]);
+        CHECK(sessions_of(0, CTL_S_UNCONFIRMED) == 2 && (memcmp(u, W.r->sess.s, sizeof(u)) == 0) == (i == 0));
+        if (i == 0) CHECK(W.to_client == sent && W.replay_writes == writes && drops(CTL_D_LIMIT) == lim + 1);
+        else CHECK(W.to_client > sent && W.replay_writes == writes + 1);
+        W.qn = 0;
+    }
+    ctl_pool_recv_free(&W.r->pool, 0, taken);
+    w_end();
+}
+
 static void rotate_peer(void) {
     uint8_t l1[16], l2[16], l0[16];
     w_begin();
@@ -1194,7 +1338,7 @@ static void rotate_server(void) {
     w_begin();
     w_client_t *k = w_peer(0, "a", CTL_R_READ), *b = w_peer(1, "b", CTL_R_READ);
     CHECK(w_handshake(k) && w_handshake(b));
-    CHECK(w_call(k, CTL_OP_KEY_NEXT_ACK, NULL, 0) == CTL_ST_PRECONDITION && ctl_resp_rotate_finish(W.r, true, &left) == CTL_ERR_NOT_FOUND);
+    CHECK(w_call(k, CTL_OP_KEY_NEXT_ACK, NULL, 0) == CTL_ST_PRECONDITION && ctl_resp_rotate_finish(W.r, W.now, true, &left) == CTL_ERR_NOT_FOUND);
     ctl_sigkey_t n1 = new_key();
     CHECK(rotate(k, &k->key, &n1, nl) == CTL_ST_OK && ctl_resp_rotate_server(W.r, false) == CTL_ERR_BUSY);
     W.peers_fail = 1;
@@ -1237,15 +1381,15 @@ static void rotate_server(void) {
     w_advance(2 * CTL_SEC);
     CHECK(w_handshake(k));
     /* finish: not while a window is open, not without --force while b has not confirmed */
-    CHECK(ctl_resp_enroll(W.r, W.now, "c", CTL_R_READ, 1, NULL, NULL, g_code) == CTL_OK && ctl_resp_rotate_finish(W.r, true, &left) == CTL_ERR_BUSY && ctl_resp_cancel(W.r, W.now) == CTL_OK);
-    CHECK(ctl_resp_rotate_finish(W.r, false, &left) == CTL_ERR_LIMIT && left == 1);
+    CHECK(ctl_resp_enroll(W.r, W.now, "c", CTL_R_READ, 1, NULL, NULL, g_code) == CTL_OK && ctl_resp_rotate_finish(W.r, W.now, true, &left) == CTL_ERR_BUSY && ctl_resp_cancel(W.r, W.now) == CTL_OK);
+    CHECK(ctl_resp_rotate_finish(W.r, W.now, false, &left) == CTL_ERR_LIMIT && left == 1);
     W.peers_fail = 1;
-    CHECK(ctl_resp_rotate_finish(W.r, true, &left) == CTL_ERR_IO && W.r->have_next && W.r->peer[1].used);
+    CHECK(ctl_resp_rotate_finish(W.r, W.now, true, &left) == CTL_ERR_IO && W.r->have_next && W.r->peer[1].used);
     W.server_fail = 1;                                                   /* `peers` is written, server.key is not: the command is repeated */
-    CHECK(ctl_resp_rotate_finish(W.r, true, &left) == CTL_ERR_IO && W.r->have_next && !W.r->peer[1].used);
+    CHECK(ctl_resp_rotate_finish(W.r, W.now, true, &left) == CTL_ERR_IO && W.r->have_next && !W.r->peer[1].used);
     w_stop();
     CHECK(w_start() == 0 && W.r->have_next);
-    CHECK(ctl_resp_rotate_finish(W.r, false, &left) == CTL_OK && !W.r->have_next && !W.disk.have_next && memcmp(W.r->server[0].h, next.h, 48) == 0);
+    CHECK(ctl_resp_rotate_finish(W.r, W.now, false, &left) == CTL_OK && !W.r->have_next && !W.disk.have_next && memcmp(W.r->server[0].h, next.h, 48) == 0);
     w_connect_with(k, &k->key, next.pk, nl);
     w_advance(2 * CTL_SEC);
     CHECK(w_handshake(k));
@@ -1256,6 +1400,60 @@ static void rotate_server(void) {
     CHECK(w_handshake(k));
     ctl_sig_free(&next);
     ctl_sig_free(&n1);
+    w_end();
+}
+
+static bool disk_says_next(void) {                                       /* `peers` speaks of a NEXT server key */
+    for (unsigned i = 0; i < W.disk.npeers; i++) {
+        const ctl_peer_load_t *p = &W.disk.peer[i].load;
+        if (p->next_acked || (p->loc[0].used && p->loc[0].server) || (p->loc[1].used && p->loc[1].server)) return true;
+    }
+    return false;
+}
+
+/* The second rotation of the server's key.  After the first one `peers` still says that the peer has confirmed NEXT and that its locator is NEXT's; with
+ * another NEXT beside it that would lock the peer out at the next start. */
+static void rotate_server_again(void) {
+    uint8_t nl[16], nl2[16];
+    ctl_sigkey_t next, next2;
+    unsigned left;
+    w_begin();
+    w_client_t *k = w_peer(0, "a", CTL_R_READ);
+    CHECK(w_handshake(k) && ctl_resp_rotate_server(W.r, false) == CTL_OK);
+    CHECK(w_call(k, CTL_OP_HELLO, NULL, 0) == CTL_ST_OK && ctl_next_key_check(W.c, &k->s, &k->in.server, k->key.h, k->body, k->body_len, &next, nl) == 1);
+    CHECK(w_call(k, CTL_OP_KEY_NEXT_ACK, NULL, 0) == CTL_ST_OK);
+    /* an enrollment window that is over does not hold --finish up, also when no tick has come since */
+    CHECK(ctl_resp_enroll(W.r, W.now, "c", CTL_R_READ, 1, NULL, NULL, g_code) == CTL_OK);
+    w_advance(60 * CTL_SEC - 1);
+    CHECK(ctl_resp_rotate_finish(W.r, W.now, false, &left) == CTL_ERR_BUSY && W.r->win.open);
+    w_advance(1);
+    CHECK(W.r->win.open && ctl_resp_rotate_finish(W.r, W.now, false, &left) == CTL_OK && left == 0 && !W.r->win.open);
+    CHECK(disk_says_next() && !W.disk.have_next);
+    w_stop();
+    CHECK(w_start() == 0 && !W.r->have_next && !W.r->peer[0].next_acked);
+    for (int l = 0; l < CTL_LOCATORS; l++) CHECK(!W.r->loc[l].used || W.r->loc[l].server == 0);
+    /* neither file can be written: server.key keeps its one key */
+    W.peers_fail = 1;
+    CHECK(ctl_resp_rotate_server(W.r, false) == CTL_ERR_IO && !W.r->have_next && !W.disk.have_next);
+    W.server_fail = 1;
+    CHECK(ctl_resp_rotate_server(W.r, false) == CTL_ERR_IO && !W.r->have_next && !W.disk.have_next && !disk_says_next());
+    for (int i = 0; i < 2; i++) {
+        if (i) CHECK(ctl_resp_rotate_server(W.r, false) == CTL_OK && W.disk.have_next && !disk_says_next());
+        w_stop();
+        CHECK(w_start() == 0 && W.r->have_next == (i == 1) && !W.r->peer[0].next_acked);
+        w_connect_with(k, &k->key, next.pk, nl);                         /* the key that the peer knows is the current one */
+        w_advance(20 * CTL_SEC);
+        CHECK(w_handshake(k));
+    }
+    CHECK(ctl_resp_rotate_finish(W.r, W.now, false, &left) == CTL_ERR_LIMIT && left == 1);     /* it has not seen the second NEXT */
+    CHECK(w_call(k, CTL_OP_HELLO, NULL, 0) == CTL_ST_OK && ctl_next_key_check(W.c, &k->s, &k->in.server, k->key.h, k->body, k->body_len, &next2, nl2) == 1);
+    CHECK(ctl_resp_rotate_finish(W.r, W.now, false, &left) == CTL_ERR_LIMIT && w_call(k, CTL_OP_KEY_NEXT_ACK, NULL, 0) == CTL_ST_OK);
+    CHECK(ctl_resp_rotate_finish(W.r, W.now, false, &left) == CTL_OK && memcmp(W.r->server[0].h, next2.h, 48) == 0);
+    w_connect_with(k, &k->key, next2.pk, nl2);
+    w_advance(20 * CTL_SEC);
+    CHECK(w_handshake(k));
+    ctl_sig_free(&next);
+    ctl_sig_free(&next2);
     w_end();
 }
 
@@ -1336,10 +1534,14 @@ static void state_machines(void) {
     RUN(enroll_approved);
     RUN(enroll_rejected);
     RUN(enroll_two_keys);
+    RUN(enroll_late_second_key);
     RUN(enroll_expected);
     RUN(enroll_key_rules);
+    RUN(enroll_key_taken);
+    RUN(rekey_without_credit);
     RUN(rotate_peer);
     RUN(rotate_server);
+    RUN(rotate_server_again);
     RUN(revoke_and_reset);
     RUN(load_checks);
 }

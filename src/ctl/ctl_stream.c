@@ -23,7 +23,8 @@ void ctl_pool_init(ctl_pool_t *p, uint64_t bulk_bits_per_s, uint64_t mono) {
 
 bool ctl_pool_recv(ctl_pool_t *p, unsigned peer, uint32_t bytes) {
     if (!p) return true;
-    if (bytes > CTL_POOL_RECV_BULK - p->recv_bulk || bytes > CTL_POOL_RECV_PEER - p->recv_peer[peer]) return false;
+    const uint32_t left = CTL_POOL_RECV_PEER - p->recv_peer[peer], kept = p->sessions[peer] < CTL_POOL_PEER_SESSIONS ? (CTL_POOL_PEER_SESSIONS - p->sessions[peer]) * CTL_BULK_WIN0 * KIB : 0;
+    if (bytes > CTL_POOL_RECV_BULK - p->recv_bulk || left < kept || bytes > left - kept) return false;
     p->recv_bulk += bytes;
     p->recv_peer[peer] += bytes;
     return true;
@@ -38,10 +39,14 @@ void ctl_pool_recv_free(ctl_pool_t *p, unsigned peer, uint32_t bytes) {
 bool ctl_pool_session(ctl_pool_t *p, unsigned peer) {
     if (CTL_BULK_WIN0 * KIB > CTL_POOL_RECV_PEER - p->recv_peer[peer]) return false;
     p->recv_peer[peer] += CTL_BULK_WIN0 * KIB;
+    p->sessions[peer]++;
     return true;
 }
 
-void ctl_pool_session_free(ctl_pool_t *p, unsigned peer) { p->recv_peer[peer] -= CTL_BULK_WIN0 * KIB; }
+void ctl_pool_session_free(ctl_pool_t *p, unsigned peer) {
+    p->recv_peer[peer] -= CTL_BULK_WIN0 * KIB;
+    p->sessions[peer]--;
+}
 
 /* --- spans ---------------------------------------------------------------------------------------------------------------------------------- */
 
@@ -249,6 +254,13 @@ int ctl_stream_window(ctl_conn_t *c, ctl_stream_t *s, uint32_t bytes) {
     s->rx_win = bytes;
     ctl_stream_announce(c, s, true);
     return CTL_OK;
+}
+
+/* The memory behind it: all streams together stay below the limit of the class, which is reserved and does not change here.  With one call per
+ * CTL_BULK_ALIVE a session of CTL_MAX_AGE comes to 360 bytes. */
+void ctl_stream_alive(ctl_conn_t *c, ctl_stream_t *s) {
+    s->rx_win++;
+    ctl_stream_announce(c, s, true);
 }
 
 /* everything up to rx_high leaves the memory and counts as consumed */
@@ -468,7 +480,10 @@ static int rx_max(ctl_conn_t *c, uint64_t mono, const ctl_frame_t *f) {
     }
     int r;
     ctl_stream_t *s = stream_of(c, mono, f->u.max_stream.id, &r);
-    if (s && f->u.max_stream.limit > s->tx_limit) s->tx_limit = f->u.max_stream.limit;
+    if (s && f->u.max_stream.limit > s->tx_limit) {                      /* a repeated limit says nothing: a PING alone brings it (11.5) */
+        s->tx_limit = f->u.max_stream.limit;
+        if (ctl_stream_is_bulk(s->id)) s->progress = mono;
+    }
     return r;
 }
 
@@ -755,6 +770,7 @@ uint64_t ctl_conn_deadline(const ctl_conn_t *c, uint64_t mono) {
     if (c->bulk_wait > mono && c->bulk_wait < t) t = c->bulk_wait;
     for (int i = 0; i < CTL_STREAMS; i++) {
         const ctl_stream_t *s = &c->st[i];
+        if (s->used && s->work && !s->reset && !s->discard) return mono;
         if (s->used && (tx_waits(s) || ctl_stream_is_bulk(s->id) || !ctl_stream_ended(s)) && s->progress + CTL_STREAM_STALL > mono && s->progress + CTL_STREAM_STALL < t) t = s->progress + CTL_STREAM_STALL;
     }
     return t;

@@ -75,7 +75,8 @@ typedef struct {
     uint8_t id[CTL_REQID_LEN];
 } ctl_call_t;
 
-/* body: the TLVs, checked with ctl_tlv_check(); valid until the callback returns */
+/* body: the TLVs, checked with ctl_tlv_check(); valid until the callback returns.  The callback MUST NOT free or drop call->s (nor revoke its peer): the
+ * caller goes on with the session and its stream.  To end a session from here, let it end later, for example with ctl_session_t.die_at. */
 typedef void (*ctl_exec_fn)(void *arg, ctl_call_t *call, ctl_now_t now, const uint8_t *body, size_t len);
 
 typedef struct {
@@ -104,14 +105,18 @@ void ctl_rpc_finish(ctl_rpc_t *r, ctl_call_t *call, uint64_t mono, uint16_t stat
 void ctl_rpc_progress(ctl_rpc_t *r, ctl_call_t *call, uint64_t mono);
 void ctl_rpc_forget_peer(ctl_rpc_t *r, unsigned peer);                     /* its table goes (revocation, end of an enrollment) */
 unsigned ctl_rpc_in_progress(const ctl_rpc_t *r, unsigned peer);
-/* only TEXT is cut, between two UTF-8 characters, so that the TLVs fit into the 176 bytes of an entry; the new length (12.5) */
+/* Makes the TLVs fit into the 176 bytes of an entry; the new length (12.5).  Only TEXT is cut, between two UTF-8 characters.  If the others alone are too
+ * long, DETAIL_CODE and NEW_LOCATOR are kept whole and the rest is left out; 0 if even these two do not fit, which takes a code of more than 148 bytes. */
 size_t ctl_rpc_shorten(const uint8_t *tlv, size_t len, uint8_t out[CTL_IDEM_RESULT]);
 
 /* --- initiator --------------------------------------------------------------------------------------------------------------------------------- */
 /* a request on a new stream; CTL_ERR_BUSY: all streams are in use, or no memory */
 int ctl_rpc_send(ctl_conn_t *c, uint64_t mono, uint16_t op, const uint8_t id[CTL_REQID_LEN], uint32_t deadline_ms, const uint8_t *tlv, size_t len, uint32_t *stream);
 /* 1: a whole answer in *e and *body (e->body_len bytes), until ctl_rpc_recv_done(); 0: not yet; CTL_ERR: the stream was reset (*status, a code
- * of 12.6, given once) or the answer is not valid (BAD_REQUEST) */
+ * of 12.6, given once) or the answer is not valid (BAD_REQUEST).
+ * Checked here: the envelope, the TLVs, and that nothing but FIN follows an answer without MORE.  Left to the caller, which knows what it asked: that e->op
+ * and e->request_id are those of the request, and e->status.  An answer to something else, like CTL_ERR with BAD_REQUEST, means a broken server: the
+ * caller uses nothing of it and ends the stream with ctl_stream_reset() and ctl_stream_stop(), or the session. */
 int ctl_rpc_recv(ctl_conn_t *c, uint32_t stream, ctl_env_t *e, const uint8_t **body, uint16_t *status);
 void ctl_rpc_recv_done(ctl_conn_t *c, uint32_t stream, const ctl_env_t *e);
 

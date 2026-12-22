@@ -16,6 +16,7 @@
 #define CTL_BULK_REPEATED 1024                   /* different chunks in one transfer */
 #define CTL_BULK_VERIFY_EXTRA 64
 #define CTL_BULK_SEND_MEM (128u * 1024)
+#define CTL_BULK_ALIVE (10 * CTL_SEC)            /* how often a receiver that reads back kept chunks shows that it goes on */
 
 /* n bytes at this offset of the object; CTL_OK or an error, which ends the transfer */
 typedef int (*ctl_bulk_read_fn)(void *arg, uint64_t off, uint8_t *p, size_t n);
@@ -70,6 +71,7 @@ typedef struct {
     uint8_t *buf;                                /* chunk_size + 64 */
     uint32_t buf_cap, buf_need, buf_got;         /* buf_need 0: between two messages */
     uint64_t hashed;                             /* chunks in the two running hashes */
+    uint64_t alive_at;                           /* the next ctl_stream_alive() */
     ctl_hasher_t *h_object, *h_root;
 } ctl_bulk_t;
 
@@ -92,7 +94,8 @@ int ctl_bulk_take(ctl_bulk_t *b, ctl_crypto_t *c, ctl_conn_t *conn, ctl_stream_t
 /* where a PUT resumes: `have` chunks if everything is the same as in the kept transfer, else 0 (13.4) */
 uint64_t ctl_bulk_resume_at(const ctl_bulk_desc_t *put, const ctl_bulk_desc_t *kept, uint64_t have);
 
-/* moves the transfer on; after each packet in, each packet out and each timer */
+/* Moves the transfer on; after each packet in, each packet out and each timer.  A receiver that has kept chunks left to read back does a few of them per
+ * call; until they are done ctl_conn_deadline() is `now`, so the timer brings the next call. */
 ctl_bulk_result_t ctl_bulk_pump(ctl_bulk_t *b, uint64_t mono);
 void ctl_bulk_free(ctl_bulk_t *b);
 

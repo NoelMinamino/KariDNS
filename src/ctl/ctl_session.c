@@ -28,6 +28,14 @@ void ctl_window_mark(ctl_window_t *w, uint64_t pn) {
 
 /* --- one session ----------------------------------------------------------------------------------------------------------------------------- */
 
+void ctl_session_keys(ctl_session_t *s, const ctl_traffic_t *t) {
+    memcpy(s->tx_key, s->initiator ? t->i2r_key : t->r2i_key, CTL_KEY_LEN);
+    memcpy(s->tx_iv, s->initiator ? t->i2r_iv : t->r2i_iv, CTL_IV_LEN);
+    memcpy(s->rx_key, s->initiator ? t->r2i_key : t->i2r_key, CTL_KEY_LEN);
+    memcpy(s->rx_iv, s->initiator ? t->r2i_iv : t->i2r_iv, CTL_IV_LEN);
+    memcpy(s->exp, t->exp, CTL_HASH_LEN);
+}
+
 int ctl_session_init(ctl_session_t *s, bool initiator, unsigned peer, ctl_pool_t *pool, const ctl_traffic_t *t, const ctl_params_t *mine, const ctl_params_t *theirs, uint64_t mono, uint64_t rtt, uint64_t granularity) {
     memset(s, 0, sizeof(*s));
     if (pool && !ctl_pool_session(pool, peer)) return CTL_ERR_LIMIT;
@@ -42,11 +50,7 @@ int ctl_session_init(ctl_session_t *s, bool initiator, unsigned peer, ctl_pool_t
     s->locator = -1;
     s->my_index = mine->receiver_index;
     s->peer_index = theirs->receiver_index;
-    memcpy(s->tx_key, initiator ? t->i2r_key : t->r2i_key, CTL_KEY_LEN);
-    memcpy(s->tx_iv, initiator ? t->i2r_iv : t->r2i_iv, CTL_IV_LEN);
-    memcpy(s->rx_key, initiator ? t->r2i_key : t->i2r_key, CTL_KEY_LEN);
-    memcpy(s->rx_iv, initiator ? t->r2i_iv : t->i2r_iv, CTL_IV_LEN);
-    memcpy(s->exp, t->exp, CTL_HASH_LEN);
+    if (t) ctl_session_keys(s, t);
     s->created = s->last_rx = s->last_used = mono;
     ctl_fail_budget_init(&s->fail, mono);
     return CTL_OK;

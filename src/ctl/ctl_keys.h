@@ -9,7 +9,7 @@
  * compiles against OpenSSL 3.0 and later.
  *
  * Functions return CTL_OK or a negative CTL_ERR_*.  Secrets on the stack are cleansed before return; a secret handed out is the caller's
- * to cleanse (6.8).  One ctl_crypto_t belongs to one thread.
+ * to cleanse (6.8).  No key stays in the OpenSSL contexts that are used again and again.  One ctl_crypto_t belongs to one thread.
  */
 
 #include <openssl/types.h>

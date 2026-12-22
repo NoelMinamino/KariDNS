@@ -401,6 +401,7 @@ typedef struct {
     ctl_now_t now;
     const ctl_addr_t *src, *dst;
     bool enroll;
+    bool late;                                   /* EN1 with a timestamp that is not new: it can only close the window (9.3) */
     uint64_t ts;
     uint8_t locator[CTL_LOCATOR_LEN], hs_id[CTL_HSID_LEN], hdr[CTL_HDR_LEN];
     const uint8_t *body, *sig_i;
@@ -408,7 +409,7 @@ typedef struct {
     unsigned peer, server;
     ctl_params_t params_i;
     uint8_t th1[CTL_HASH_LEN];
-    uint8_t plain[CTL_E1_PLAIN_LEN];             /* EN1 */
+    uint8_t *plain;                              /* EN1: CTL_E1_PLAIN_LEN bytes */
 } hs_in_t;
 
 static void drop(ctl_resp_t *r, int why, uint64_t mono) {
@@ -443,7 +444,8 @@ static void window_close(ctl_resp_t *r, uint64_t mono, uint16_t status) {
     OPENSSL_cleanse(&r->win, sizeof(r->win));
 }
 
-/* S9 for EN1: opens sealed_E1, then params, name, the key rules, the signature, and what the window says about the key */
+/* S9 for EN1: opens sealed_E1, then params, name, the key rules, the signature, and what the window says about the key.  A late one never binds the
+ * window, but a second valid key closes it whatever its timestamp: who enrolled first may have used one ahead of the clock. */
 static bool en1_genuine(ctl_resp_t *r, hs_in_t *h) {
     ctl_window_enroll_t *w = &r->win;
     uint8_t ctx[CTL_HASH_LEN], key[CTL_KEY_LEN], iv[CTL_IV_LEN];
@@ -466,7 +468,7 @@ static bool en1_genuine(ctl_resp_t *r, hs_in_t *h) {
         window_close(r, h->now.mono, CTL_ST_DENIED);                     /* and 0 bytes to whoever sent this */
         return false;
     }
-    if (w->bound) {
+    if (w->bound || h->late) {
         ctl_sig_free(&k);
         return true;
     }
@@ -532,7 +534,7 @@ static void answer(ctl_resp_t *r, hs_in_t *h) {
     int replaces;
     if (l) ctl_replay_note(&r->replay, l->replay, h->ts);
     else r->win.last_ts = h->ts;
-    ctl_reasm_drop(&r->reasm, h->locator, h->ts);
+    if (l) ctl_reasm_drop(&r->reasm, h->locator, h->ts);                 /* an older EN1 still counts: it can carry a second key (9.3) */
     if (!ctl_budget_handshake(&r->budget, l ? &r->peer[h->peer].budget : NULL, mono)) {
         drop(r, CTL_D_LIMIT, mono);
         return;
@@ -548,7 +550,16 @@ static void answer(ctl_resp_t *r, hs_in_t *h) {
     ctl_traffic_t t;
     uint8_t body[CTL_BODY_MAX];
     ctl_params_default(&mine, true, index);
+    /* memory and credit come first: without them nothing expensive runs, and the session that this one replaces stays */
+    ctl_session_t *s = malloc(sizeof(*s));
+    if (!s || ctl_session_init(s, false, h->peer, &r->pool, NULL, &mine, &h->params_i, mono, 0, r->granularity) != CTL_OK) {
+        free(s);
+        drop(r, CTL_D_LIMIT, mono);
+        return;
+    }
     if (answer_make(r, h, &mine, body, &t) != CTL_OK) {
+        ctl_session_free(s);
+        free(s);
         drop(r, CTL_D_SHARE, mono);
         return;
     }
@@ -558,24 +569,19 @@ static void answer(ctl_resp_t *r, hs_in_t *h) {
             r->storage_logged = mono ? mono : 1;
         }
         OPENSSL_cleanse(&t, sizeof(t));
+        ctl_session_free(s);
+        free(s);
         drop(r, CTL_D_STORAGE, mono);
         return;
     }
-    if (replaces >= 0) ctl_sesstab_drop(&r->sess, replaces);
-    ctl_session_t *s = malloc(sizeof(*s));
-    const int rc = s ? ctl_session_init(s, false, h->peer, &r->pool, &t, &mine, &h->params_i, mono, 0, r->granularity) : CTL_ERR;
+    ctl_session_keys(s, &t);
     OPENSSL_cleanse(&t, sizeof(t));
-    if (rc != CTL_OK) {
-        free(s);
-        drop(r, CTL_D_LIMIT, mono);
-        return;
-    }
     s->enroll = h->enroll;
     s->locator = h->loc;
     s->remote = *h->src;
     s->local = *h->dst;
     ctl_rpc_attach(&r->rpc, s);
-    ctl_sesstab_put(&r->sess, place, -1, s);
+    ctl_sesstab_put(&r->sess, place, replaces, s);
     r->handshakes++;
     const uint8_t type = h->enroll ? CTL_EN2 : CTL_HS2;
     const uint8_t *ftk = h->enroll ? r->win.keys.ftk.r2i : l->ftk.r2i;
@@ -603,10 +609,10 @@ static void handshake(ctl_resp_t *r, ctl_now_t now, const ctl_addr_t *src, const
         drop(r, CTL_D_FORMAT, now.mono);
         return;
     }
-    hs_in_t h = { .now = now, .src = src, .dst = dst, .enroll = f.type == CTL_EN1, .ts = f.timestamp, .loc = -1, .peer = CTL_PEER_ENROLL };
+    const bool enroll = f.type == CTL_EN1;
     ctl_window_enroll_t *w = &r->win;
-    if (!h.enroll) h.loc = loc_find(r, f.locator);
-    if (h.enroll ? !w->open || memcmp(w->keys.eid, f.locator, CTL_LOCATOR_LEN) != 0 : h.loc < 0) {          /* S2 */
+    const int loc = enroll ? -1 : loc_find(r, f.locator);
+    if (enroll ? !w->open || memcmp(w->keys.eid, f.locator, CTL_LOCATOR_LEN) != 0 : loc < 0) {              /* S2 */
         drop(r, CTL_D_LOCATOR, now.mono);
         return;
     }
@@ -614,8 +620,8 @@ static void handshake(ctl_resp_t *r, ctl_now_t now, const ctl_addr_t *src, const
         drop(r, CTL_D_ADDRESS, now.mono);
         return;
     }
-    ctl_loc_t *l = h.enroll ? NULL : &r->loc[h.loc];
-    if (l ? !ctl_replay_ok(&r->replay, l->replay, h.ts, now) : !ctl_replay_in_window(h.ts, now.wall) || h.ts <= w->last_ts) {       /* S4 */
+    ctl_loc_t *l = enroll ? NULL : &r->loc[loc];
+    if (l ? !ctl_replay_ok(&r->replay, l->replay, f.timestamp, now) : !ctl_replay_in_window(f.timestamp, now.wall)) {               /* S4 */
         if (l) clock_hint(r, l, d, &f, now);
         drop(r, CTL_D_TIME, now.mono);
         return;
@@ -629,9 +635,13 @@ static void handshake(ctl_resp_t *r, ctl_now_t now, const ctl_addr_t *src, const
         drop(r, CTL_D_TAG, now.mono);
         return;
     }
-    const int got = ctl_reasm_add(&r->reasm, now.mono, src, dst, &f, &h.body);                              /* S6 */
+    const uint8_t *msg;
+    const int got = ctl_reasm_add(&r->reasm, now.mono, src, dst, &f, &msg);                                 /* S6 */
     if (got < 0) drop(r, CTL_D_SLOT, now.mono);
     if (got != 1) return;
+    uint8_t plain[CTL_E1_PLAIN_LEN];                                     /* not cleared, and not before a whole message is here: a flood does not pay for it */
+    hs_in_t h = { .now = now, .src = src, .dst = dst, .enroll = enroll, .late = enroll && f.timestamp <= w->last_ts, .ts = f.timestamp, .body = msg, .loc = loc,
+                  .peer = CTL_PEER_ENROLL, .plain = plain };
     const bool body_ok = h.enroll ? ctl_is_zero(h.body + CTL_EN1_OFF_PAD, CTL_EN1_LEN - CTL_EN1_OFF_PAD)
                                   : ctl_is_zero(h.body + CTL_HS1_OFF_PAD, CTL_HS1_LEN - CTL_HS1_OFF_PAD) && ctl_params_get(h.body + CTL_OFF_REST, false, &h.params_i) == CTL_OK;
     if (!body_ok) {                                                                                         /* S7 */
@@ -651,6 +661,10 @@ static void handshake(ctl_resp_t *r, ctl_now_t now, const ctl_addr_t *src, const
     ctl_hdr(h.hdr, f.type, h.ts, h.locator, h.hs_id);
     if (!(h.enroll ? en1_genuine(r, &h) : hs1_genuine(r, &h))) {                                            /* S9 */
         drop(r, CTL_D_SIGNATURE, now.mono);
+        return;
+    }
+    if (h.late) {                                                        /* the same key again: a replay, or a copy that came twice */
+        drop(r, CTL_D_TIME, now.mono);
         return;
     }
     if (h.enroll) w->from = *src;
@@ -862,7 +876,8 @@ static uint16_t op_rotate(ctl_resp_t *r, ctl_session_t *s, ctl_now_t now, const 
     if (r->have_next || !ctl_budget_rotate(&p->budget, now.mono)) return CTL_ST_BUSY;
     if (rotation_check(r->c, s->exp, CTL_ROLE_PEER, &p->key[cur], r->server[l->server].h, body, len, &k) != CTL_OK) return CTL_ST_BAD_REQUEST;
     const bool again = p->state[other] == CTL_KEY_PENDING && memcmp(k.h, p->key[other].h, CTL_HASH_LEN) == 0;
-    if (!again && key_refused(r, k.h)) {
+    const bool enrolling = r->win.open && r->win.bound && memcmp(k.h, r->win.key.h, CTL_HASH_LEN) == 0;       /* about to be another peer's */
+    if (enrolling || (!again && key_refused(r, k.h))) {
         ctl_sig_free(&k);
         return CTL_ST_PRECONDITION;
     }
@@ -901,6 +916,11 @@ static uint16_t op_next_ack(ctl_resp_t *r, unsigned peer) {
 static int window_approve(ctl_resp_t *r, ctl_now_t now) {
     ctl_window_enroll_t *w = &r->win;
     char t[200], fpr[CTL_FPR_TEXT];
+    if (key_refused(r, w->key.h)) {                                      /* S9 looked at this when EN1 came, which may be minutes ago */
+        say(r, CTL_LOG_WARNING, "enrollment: the key belongs to a peer or was revoked meanwhile; the window is closed", NULL);
+        window_close(r, now.mono, CTL_ST_DENIED);
+        return CTL_ERR;
+    }
     const int i = peer_place(r), rec = i < 0 ? -1 : ctl_replay_create(&r->replay, w->locator);
     if (rec < 0) return CTL_ERR_IO;
     ctl_peer_t *p = &r->peer[i];
@@ -1051,6 +1071,13 @@ int ctl_resp_reset_clock(ctl_resp_t *r, ctl_now_t now, const char *name, uint64_
     return CTL_OK;
 }
 
+static void server_state_clear(ctl_resp_t *r) {                          /* there is one server key, and nothing to confirm */
+    for (int l = 0; l < CTL_LOCATORS; l++) r->loc[l].server = 0;
+    for (int i = 0; i < CTL_PEERS; i++) r->peer[i].next_acked = false;
+}
+
+/* `peers` first, then server.key with NEXT.  After an earlier --finish the file can still say that the locators belong to NEXT and that the peers have
+ * confirmed it (see below).  That is right for the key that has become the current one, and wrong as soon as there is another NEXT. */
 int ctl_resp_rotate_server(ctl_resp_t *r, bool drop_pending) {
     if (r->have_next) return CTL_ERR;
     for (unsigned i = 0; i < CTL_PEERS; i++) {
@@ -1064,21 +1091,23 @@ int ctl_resp_rotate_server(ctl_resp_t *r, bool drop_pending) {
     int rc = ctl_rand(r->seed[1], CTL_SIGSEED_LEN);
     if (rc == CTL_OK) rc = ctl_sig_from_seed(r->c, r->seed[1], &r->server[1]);
     if (rc != CTL_OK) return rc;
-    if (r->cb.save_server(r->cb.arg, r->seed[0], r->seed[1]) != CTL_OK) {
+    server_state_clear(r);
+    if (r->cb.save_peers(r->cb.arg) != CTL_OK || r->cb.save_server(r->cb.arg, r->seed[0], r->seed[1]) != CTL_OK) {
         ctl_sig_free(&r->server[1]);
         OPENSSL_cleanse(r->seed[1], CTL_SIGSEED_LEN);
         return CTL_ERR_IO;
     }
-    for (int i = 0; i < CTL_PEERS; i++) r->peer[i].next_acked = false;
     r->have_next = true;
     return CTL_OK;
 }
 
 /* `peers` first, with the locators of NEXT only, then server.key.  A crash in between leaves both keys and the locators of NEXT, which work;
- * the command is repeated. */
-int ctl_resp_rotate_finish(ctl_resp_t *r, bool force, unsigned *unconfirmed) {
+ * the command is repeated.  After server.key the file still calls these locators NEXT's.  The loader takes them as the current key's when there is no
+ * NEXT, every later write of `peers` puts it right, and ctl_resp_rotate_server() writes it before there is a NEXT again; so no third write is needed. */
+int ctl_resp_rotate_finish(ctl_resp_t *r, ctl_now_t now, bool force, unsigned *unconfirmed) {
     *unconfirmed = 0;
-    if (r->win.open) return CTL_ERR_BUSY;                                /* the code and EN2 name the key that would go */
+    if (r->win.open && now.mono < r->win.until) return CTL_ERR_BUSY;     /* the code and EN2 name the key that would go */
+    window_close(r, now.mono, CTL_ST_DENIED);                            /* over, only no tick has come since */
     if (!r->have_next) return CTL_ERR_NOT_FOUND;
     for (int i = 0; i < CTL_PEERS; i++) *unconfirmed += r->peer[i].used && !r->peer[i].next_acked;
     if (*unconfirmed && !force) return CTL_ERR_LIMIT;
@@ -1109,8 +1138,7 @@ int ctl_resp_rotate_finish(ctl_resp_t *r, bool force, unsigned *unconfirmed) {
     memcpy(r->seed[0], r->seed[1], CTL_SIGSEED_LEN);
     OPENSSL_cleanse(r->seed[1], CTL_SIGSEED_LEN);
     r->have_next = false;
-    for (int l = 0; l < CTL_LOCATORS; l++) r->loc[l].server = 0;
-    for (int i = 0; i < CTL_PEERS; i++) r->peer[i].next_acked = false;
+    server_state_clear(r);
     return CTL_OK;
 }
 
@@ -1177,7 +1205,7 @@ int ctl_resp_load_peer(ctl_resp_t *r, const ctl_peer_load_t *in, ctl_now_t now) 
     p->used = true;
     memcpy(p->name, in->name, strlen(in->name));
     p->rights = in->rights;
-    p->next_acked = in->next_acked;
+    p->next_acked = r->have_next && in->next_acked;                      /* without NEXT it speaks of a rotation that is over */
     ctl_peer_budget_init(&p->budget, now.mono);
     for (int l = 0; ok && l < CTL_LOCATORS_PER_PEER; l++) {
         if (!in->loc[l].used) continue;

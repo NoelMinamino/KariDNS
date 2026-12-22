@@ -2,7 +2,7 @@
 
 This document defines KDCTL/1, the remote control protocol of KariDNS, and the processes that will speak it. The protocol library is `src/ctl/`: wire formats, key schedule, handshake, enrollment, rotation, sessions, streams, RPC and bulk transfer, without a process or a socket. **No daemon and no command use it yet.** What sections 9.1, 12.7, 14 and 15 say about `karidns-ctrl`, `karidns-ctrl-tx`, `karictl remote` and the configuration describes the design they will follow.
 
-The byte layouts, the transcript, the key schedule, the state machines and the limits are normative. Appendix B lists the points where the text leaves room and says what `src/ctl/` does; appendix A holds the constants.
+The byte layouts, the transcript, the key schedule, the state machines and the limits are normative. Appendix B lists the points where the text leaves room and says what `src/ctl/` does; appendix A holds the constants. Sections 17, 19 and 20 of the design draft are not part of this document. The other sections keep their numbers, because the source code and the tests cite them.
 
 Times and CPU shares are guidance, not requirements. They were measured on one core of a 3.4 GHz x86-64 machine (2013) with FreeBSD 15.1 and OpenSSL 3.5.6, or calculated from such measurements ("the reference machine" below). Names in parentheses such as `ecp_oct.c` are the source files of OpenSSL 3.5 or FreeBSD 15.1 in which a behaviour was read.
 
@@ -375,7 +375,7 @@ enrollment: ftk_* = KL(PRK_E, "frag i2r" / "frag r2i", eid, 48)
 
 ### 6.8 Erasure
 
-Ephemeral private keys, K_pq, K_ec, PRK and hs2 keys MUST be cleansed (`OPENSSL_cleanse`, `EVP_PKEY_free`) as soon as the traffic keys exist or the attempt ends. Session keys are cleansed when the session ends, the enrollment secret when its window ends.
+Ephemeral private keys, K_pq, K_ec, PRK and hs2 keys MUST be cleansed (`OPENSSL_cleanse`, `EVP_PKEY_free`) as soon as the traffic keys exist or the attempt ends. Session keys are cleansed when the session ends, the enrollment secret when its window ends. This includes the copies that a crypto library keeps in contexts that are used again: a context MUST NOT hold a key after the operation for which it was set. `src/ctl/` overwrites it with a key of zeros after each AEAD and HMAC operation, which needs no memory allocation for the AEAD.
 
 ## 7. Handshake processing
 
@@ -417,13 +417,13 @@ The order is normative. Each step runs only if all earlier steps passed. Every f
 | S1 | Length is 1,200; type is 1 or 4; version, suite, `frag_count`, `msg_len`, `reserved` are the constants; `frag_index < frag_count` | ns | none |
 | S2 | Locator known and not revoked (keyed hash table). Type 4: equals the id of the open enrollment window | ns | none |
 | S3 | Source address allowed by `allow-from`, if configured | ns | none |
-| S4 | `abs(timestamp - now) <= W` (W = 120 s), `timestamp > last_ts[locator]`, not in a blocked interval of the locator (10.4), and the locator is not in recovery (7.3) | ns | none |
+| S4 | `abs(timestamp - now) <= W` (W = 120 s), `timestamp > last_ts[locator]`, not in a blocked interval of the locator (10.4), and the locator is not in recovery (7.3). EN1: only the first condition; `timestamp > last_ts` is checked after S9 (9.3) | ns | none |
 | S5 | MAC budget (8.3), then the datagram tag in constant time | ~5 us | budget |
 | S6 | Reassembly slot: find, or allocate within the caps (8.2) | ns | slot |
 | S7 | Message complete; padding is zero; HS1: params valid | <1 us | slot |
 | S8 | Verification budgets (8.3) | ns | budget |
 | S9 | HS1: **ML-DSA-87 verify** of sig_I. EN1: open `sealed_E1`, check params and `name_I`, the key rules of 9.3, then verify | **322 us** | slot freed |
-| S10 | `last_ts[locator] = timestamp` in memory; other slots of this locator with a timestamp not above it are freed; handshake budgets (8.3); room in the session table (7.4) | ns | replay state |
+| S10 | `last_ts[locator] = timestamp` in memory; HS1: other slots of this locator with a timestamp not above it are freed; handshake budgets (8.3); room in the session table (7.4); memory and the starting credit of the session (11.5) are taken | ns | replay state |
 | S11 | Import ek_I (FIPS 203 §7.2 check); check and import x_I (3.4) | 33 us + import, which S12 includes | - |
 | S12 | P-384 keygen (165 us) and import + derive (365 us); encapsulate (48 us); key schedule | **~600 us** | - |
 | S13 | ML-DSA-87 sign of sig_R | 1,009 us median, 1,200 mean, 3,982 p99 | - |
@@ -432,7 +432,8 @@ The order is normative. Each step runs only if all earlier steps passed. Every f
 
 - Before S9 no asymmetric operation runs. Before S5 nothing is allocated.
 - Work after S9 is about 1.8 ms, the whole handshake about 2.2 ms at the responder.
-- S1 to S15 run to the end for one datagram before the next is read, and S4 runs for every datagram, also the one that completes a message. Two slots with the same HS1 can therefore not both be answered.
+- S1 to S15 run to the end for one datagram before the next is read, and S4 runs for every datagram, also the one that completes a message. Two slots with the same HS1 can therefore not both be answered. For EN1 the datagram that completes the message decides in the same way whether its timestamp is new.
+- A handshake that fails after S9 leaves the sessions of the peer as they are. The UNCONFIRMED session that a new one replaces goes at S15, not before.
 - If S14 fails, no answer is sent (fail closed), the session is not created, and an ERROR is logged at most once a minute.
 - A datagram whose timestamp is outside W is the usual sign of a wrong clock. To help the operator, the responder MAY check the tag of such a datagram and log, at most once a minute per peer: `peer NAME: handshake refused, its clock seems to differ by N s (possibly unverified: an old datagram sent again looks the same)`. This check has its own small budget (8.3) and never uses that of S5. Nothing is sent.
 
@@ -444,7 +445,7 @@ The order is normative. Each step runs only if all earlier steps passed. Every f
 - **After a restart or crash, both copies of the record valid:** the persisted value is at least the timestamp of every HS1 that was ever answered. A replay fails S4, whatever the clock says.
 - **State missing or damaged:** recovery, below.
 - **New locator** (enrollment, rotation): `last_ts` starts at 0. No HS1 with this locator can have been recorded before. Both copies of its record are written before the locator is stored in `peers`.
-- **Enrollment:** windows exist in memory only. After a restart no window is open, so a replayed EN1 fails S2. Within a window, `last_ts` applies as above.
+- **Enrollment:** windows exist in memory only. After a restart no window is open, so a replayed EN1 fails S2. Within a window, an EN1 whose timestamp is not above `last_ts` is never answered; it is still verified, because it can carry a second key (9.3).
 
 **Recovery.** The record of each locator exists twice (14.5). If **either** copy is invalid or missing at start, the newer value may be the lost one. The remaining copy is then only a lower bound, and MUST NOT be used as if it were current. For each affected locator:
 
@@ -649,14 +650,14 @@ If the terminal of step 7 is lost, the window stays open for the rest of its tim
 - Entropy of C is **160 bits**, above the required 128. No PAKE is used: at this entropy guessing is not possible, online or offline.
 - One window at a time. Opening a second one requires closing the first. The window lasts 10 minutes at most (`--minutes`, 1 to 10), measured on the monotonic clock, **and includes the wait for approval**.
 - **There is no option that switches the approval off.** `--no-approve`, `--auto-approve` or anything with that effect MUST NOT be added: it would end up in scripts and undo the default. Automation uses 9.4, which loses no security.
-- The window stays open until the decision, not only until ENROLL_CONFIRM. Before the binding any valid EN1 is accepted. After it, only EN1 with the same pk_I and a larger timestamp (EN2 may have been lost). A valid EN1 with **another** key means that two parties know the code: the window closes at once, a PENDING peer is discarded, nothing is enrolled, and CRIT is logged.
+- The window stays open until the decision, not only until ENROLL_CONFIRM. Before the binding any valid EN1 is accepted. After it, only EN1 with the same pk_I and a larger timestamp (EN2 may have been lost). A valid EN1 with **another** key means that two parties know the code: the window closes at once, a PENDING peer is discarded, nothing is enrolled, and CRIT is logged. **This holds for every valid EN1 within W, also when its timestamp is not above `last_ts`.** Otherwise a thief who enrolls first with a timestamp ahead of the clock would keep the genuine client's EN1 from being looked at. Such an EN1 passes the budgets of S5 and S8 and the checks of S9 like any other. With the bound key, or if it is not valid, it is dropped silently and changes neither `last_ts` nor the window.
 - Invalid EN1 datagrams do not close the window. Otherwise an observer, who sees the enrollment id, could cancel every enrollment.
-- Key rules, for pk_I here and for pk_new in 10.1. Refused are: a key whose hash is in the revoked list; **the server's own key, current or NEXT (self-enrollment, pk_I = pk_R)**; a key that another peer already has. The client in turn refuses an EN2 whose pk_R is its own key.
+- Key rules, for pk_I here and for pk_new in 10.1. Refused are: a key whose hash is in the revoked list; **the server's own key, current or NEXT (self-enrollment, pk_I = pk_R)**; a key that another peer already has. They are checked again when the peer is approved, because another peer can have got the key meanwhile; then the window closes and nothing is enrolled. KEY_ROTATE also refuses the key to which an open window is bound. The client in turn refuses an EN2 whose pk_R is its own key.
 - The window and a PENDING peer are never written to disk. A restart discards both.
 - While a window is open, `rotate --server-key --finish` is refused with BUSY (10.2): the code and EN2 name the server key that `--finish` would delete.
 - After expiry, cancellation, rejection or success, EN1 is an unknown locator: 0 bytes.
 
-**What a stolen code is worth.** Someone who has the code and is faster than the genuine client gets EN2 (the server's public key, its name, a locator that is discarded) and a PENDING entry without rights. Root sees a fingerprint that is not the client's, and the genuine client's own EN1 closes the window with CRIT. With 9.4 the thief gets 0 bytes. Approving without comparing gives this up; no protocol can prevent that.
+**What a stolen code is worth.** Someone who has the code and is faster than the genuine client gets EN2 (the server's public key, its name, a locator that is discarded) and a PENDING entry without rights. Root sees a fingerprint that is not the client's, and the genuine client's own EN1 closes the window with CRIT. This alarm is a second line, not the protection: the thief can keep the genuine client's datagrams away, or use up the budgets of the window (8.3) with EN1 of its own. **Comparing the fingerprint over another path, or giving it in advance (`--expect-fingerprint`, `--pubkey`), is always required.** With 9.4 the thief gets 0 bytes. Approving without comparing gives this up; no protocol can prevent that.
 
 ### 9.4 Enrollment without a person: a fingerprint given in advance
 
@@ -682,10 +683,10 @@ A peer has at most two keys. KEY_ROTATE while one is PENDING replaces the PENDIN
 
 ### 10.2 Rotation of the server key
 
-1. `karictl remote rotate --server-key` creates a new seed as NEXT, durably. The current key stays in use. **The command is refused with BUSY, and lists the peers, while any peer has a PENDING key.** With `--drop-pending` root deletes those PENDING keys first; the peers' old keys keep working (10.1 step 4), so no one is locked out and no peer can hold up the rotation.
+1. `karictl remote rotate --server-key` creates a new seed as NEXT, durably. The current key stays in use. **The command is refused with BUSY, and lists the peers, while any peer has a PENDING key.** With `--drop-pending` root deletes those PENDING keys first; the peers' old keys keep working (10.1 step 4), so no one is locked out and no peer can hold up the rotation. `peers` is written first, with every locator on the current key and without confirmations, then `server.key` with NEXT: what an earlier `--finish` left in `peers` must not be read as a statement about the new NEXT. If either write fails, there is no NEXT.
 2. In each following session the server answers the first HELLO with NEXT_KEY: pk_next, a new locator, and signatures by both server keys as in 10.1 with role 0x02. The message contains EXP, so it is valid for this session only. **It is signed once per session and kept with the session; every further HELLO gets the same bytes.** Signing has its own budget (8.3); when it is empty, HELLO is answered without NEXT_KEY and a later HELLO tries again. The locator is chosen once per peer, not per session, and is stored durably before it is first sent. The peer stores the key and confirms with KEY_NEXT_ACK.
 3. The locator decides which server key signs. Peers that have confirmed use the new one.
-4. `karictl remote show` lists peers without confirmation. `rotate --server-key --finish` deletes the old key, its locators, and **the sessions that it authenticated**. Peers that have not confirmed must be enrolled again; the command names them and requires `--force`. **While an enrollment window is open, `--finish` is refused with BUSY, also with `--force`**, and changes nothing. Root waits for the window to end or closes it with `karictl remote cancel`; the message says so.
+4. `karictl remote show` lists peers without confirmation. `rotate --server-key --finish` deletes the old key, its locators, and **the sessions that it authenticated**. Peers that have not confirmed must be enrolled again; the command names them and requires `--force`. **While an enrollment window is open, `--finish` is refused with BUSY, also with `--force`**, and changes nothing. Root waits for the window to end or closes it with `karictl remote cancel`; the message says so. A window whose time is over does not count as open.
 
 **One side at a time.** Locators belong to pairs of keys. With both sides in rotation a peer would need four. The two guards (10.1 step 5, 10.2 step 1) are checked in the same single-threaded process, so they cannot miss each other. A peer therefore has **at most two locators**, and 512 `replay` records are enough for 256 peers. A peer enrolled while NEXT exists gets a locator for the current key first, and NEXT_KEY in its first session.
 
@@ -804,14 +805,16 @@ The upper limit exists to protect DNS on the same interface. A sender MUST have 
 | Bulk window of an accepted transfer | 128 KiB, may grow to 1 MiB | when the transfer is accepted, or when the window grows |
 | Verification buffer of an accepted incoming transfer | chunk_size + 64 bytes (13.3) | when the transfer is accepted |
 | **All bulk memory of one peer** | **at most 1,280 KiB**, over all its sessions | |
+| of this, kept free for the starting credit of its sessions | 7 x 8 KiB: 4 CONFIRMED, 2 UNCONFIRMED, and one that replaces another. Transfers get at most 1,224 KiB | always |
 
-- The first two rows are 72 KiB x 64 sessions = 4,608 KiB, set aside for good. The other 3,584 KiB of the 8 MiB receive pool are for transfers. One transfer with the largest chunk needs 1,024 KiB + 64 bytes + 128 KiB and fits the cap per peer.
+- The first two rows are 72 KiB x 64 sessions = 4,608 KiB, set aside for good. The other 3,584 KiB of the 8 MiB receive pool are for transfers. One transfer with the largest chunk needs 1,024 KiB + 64 bytes + 128 KiB and fits the part of one peer that transfers may use. Transfers can therefore never keep their own peer from a rekey.
 - A transfer for which the reservation fails is refused with BUSY. A window that cannot grow stays as it is. Nothing that was granted is ever withdrawn.
 - **Complete messages.** The size of an RPC message is known before it is sent. A sender MUST NOT start one unless the free RPC credit of session and stream covers all of it. Two half-sent requests can therefore not block each other. A receiver MUST offer at least the largest message it accepts: 64 KiB at the responder, 1 MiB at the initiator (5.6).
 - **Consumed** means: the bytes have left the receive memory. A request that waits for its turn keeps its bytes there until it has been passed on or answered; `deadline_ms` limits that time.
 - **New limits, RPC.** A receiver announces `consumed + window` for the session **after every consumed RPC message**, whatever its size, and for the stream as well when the message had the flag MORE. Waiting for half of the window would block for ever: after a request of 100 bytes the sender would have 65,436 bytes of credit, a following request of 64 KiB may not start (rule above), and nothing more would be consumed. The same holds for a small response before one of 1 MiB. With this rule the full window is free again as soon as all earlier messages have been consumed, so every permitted message can start. The frame travels with the ACK or the answer.
 - **New limits, bulk.** When half of the window is consumed, and after every control message of 13.2.
 - MAX_* frames are retransmitted when lost. **A receiver answers a PING with its limits computed anew at that moment (`consumed + window`, for the session and for each open stream), not with a repetition of the last values it sent.** For bulk, `window` is the part for which memory is reserved. A blocked sender with nothing in flight sends a PING per PTO, so a lost limit cannot stall a session for ever.
+- **On a bulk stream, a MAX_STREAM_DATA with a higher limit than before is progress** for the 30 s limit of its sender (11.2). A repeated limit is not: it can be the answer to a PING, which says nothing about the user of the stream.
 
 **Send side at the responder.** The send pool is 4 MiB:
 
@@ -837,7 +840,7 @@ CLOSE ends the session. The receiver answers nothing. Codes: 0 done, 1 FRAME_ERR
 
 ### 12.1 What it replaces
 
- Today's local protocol, `src/server/core/dns_control.c` and `tools/karictl.c`:
+Today's local protocol, `src/server/core/dns_control.c` and `tools/karictl.c`:
 - Commands are text lines in a 1,024-byte buffer (`dns_control.c:146`). Rights are the `CTLP_*` bits (`dns_config_parser.h:641-651`, mapping in `control_command_perm()`, `dns_config_parser.c:8446`).
 - `status`, `stats`, `observatory` and `obspage` answer `OK ` plus the raw memory of `karidns_status_t`, `karidns_stats_total_t` or `zone_observatory_snapshot_t` (`dns_wire.h:78-141`, `:875-906`): native integer sizes, padding and byte order, `time_t`, `bool`. karictl compares the size (`karictl.c:1594`), so different builds refuse each other.
 - `ctl_send_all()` waits up to 3 s per step and 10 s per answer **on the control thread** (`dns_control.c:732-758`), which also runs the per-second zone work.
@@ -847,7 +850,7 @@ None of this is suitable for a remote peer. Local `karictl` keeps its protocol. 
 
 ### 12.2 Envelope
 
-One RPC stream carries one request and one response. Each is a 40-byte envelope followed by `body_len` bytes of TLVs, then FIN.
+One RPC stream carries one request and one response. Each is a 40-byte envelope followed by `body_len` bytes of TLVs, then FIN. Bytes after the last message make it invalid.
 
 ```
  0  1  kind          1 request, 2 response
@@ -947,7 +950,7 @@ A right says what a peer may do, not how often. Per peer, over all its sessions:
 ### 12.5 Idempotence
 
 - **Table.** Per peer the responder has 64 entries of 256 bytes for state-changing requests, in memory of their own, apart from the send pool (11.5): request_id (16), H(request) (48), op, state, status, times and flags (16), result (up to 176). An entry lives for 10 minutes after its operation ended.
-- **Small results only.** The response to a state-changing operation is its status and at most 176 bytes of TLVs (`DETAIL_CODE`, a short `TEXT`, `NEW_LOCATOR` of `KEY_ROTATE`). **Only `TEXT` is ever truncated** (at a UTF-8 character boundary, *before the first response is sent*, so that a repeated response equals the first one); `NEW_LOCATOR` (22 bytes with TLV header) and `DETAIL_CODE` are never truncated. The full text is in the server's log. Large answers exist only for reading operations, which are simply executed again.
+- **Small results only.** The response to a state-changing operation is its status and at most 176 bytes of TLVs (`DETAIL_CODE`, a short `TEXT`, `NEW_LOCATOR` of `KEY_ROTATE`). **Only `TEXT` is ever truncated** (at a UTF-8 character boundary, *before the first response is sent*, so that a repeated response equals the first one); `NEW_LOCATOR` (22 bytes with TLV header) and `DETAIL_CODE` are never truncated. If the TLVs other than `TEXT` alone were longer than 176 bytes, which no operation of version 1 produces, those two are kept and the others are left out whole. The full text is in the server's log. Large answers exist only for reading operations, which are simply executed again.
 - **Repeats.** A repeated request_id returns the stored response, or status IN_PROGRESS while the operation runs. The same id with another body is BAD_REQUEST.
 - **Full table.** A new request takes the place of the oldest entry whose response **has been acknowledged**: the client has it and does not ask again. An entry that still runs, or whose response was not acknowledged, is never displaced before its 10 minutes are over. If all 64 are of that kind, the new request gets BUSY and is not executed.
 - **What is guaranteed.** *A state-changing request whose response did not reach the client runs at most once within 10 minutes, in one instance of `karidns-ctrl`.* Not guaranteed: a repeat after 10 minutes, after an acknowledged response, or in another instance (IF_INSTANCE, below). A client MUST NOT repeat a request with the same id more than 10 minutes after it first sent it; it looks at the state first. RESULT for an id that is not in the table gives NOT_FOUND, which means "unknown", not "was not executed".
@@ -1032,7 +1035,7 @@ After a lost session, a rekey or a restart:
 - **Get:** the receiver sends BULK_GET with the same object_id and `start_chunk` = its first missing chunk.
 - **Put:** the sender sends the same BULK_PUT again. The receiver compares object_id, object_hash, chunk_root, chunk_size and total_len with what it has kept, and puts its first missing chunk into BULK_ACCEPT, or 0 if anything differs or nothing was kept.
 
-The BULK_HEADER of a resumed transfer MUST have the same object_hash, chunk_root, chunk_size and total_len; else the receiver discards what it has and the transfer starts at chunk 0. Chunk hashes of the kept part are kept as well, or computed again from the stored data, because chunk_root covers all of them. Before a planned rekey the sender ends at a chunk boundary with BULK_END (PARTIAL).
+The BULK_HEADER of a resumed transfer MUST have the same object_hash, chunk_root, chunk_size and total_len; else the receiver discards what it has and the transfer starts at chunk 0. Chunk hashes of the kept part are kept as well, or computed again from the stored data, because chunk_root covers all of them. **Reading a large kept part back can take longer than the 30 s of 11.2.** Every chunk that the receiver has read back is progress on its own side. For the sender, the receiver raises the limit of the stream by one byte with MAX_STREAM_DATA about every 10 s while this work lasts (11.5); the limit of the session, which the memory stands for, stays as it is. Before a planned rekey the sender ends at a chunk boundary with BULK_END (PARTIAL).
 
 ### 13.5 Reserved for later object types
 
@@ -1421,7 +1424,7 @@ Sizes, ratios and probabilities in sections 5, 7.1, 8.2 and 8.4, and the sums in
 | PEERS, KEYS_PER_PEER, LOCATORS_PER_PEER, REPLAY_RECORDS | 256, 2, 2, 512 (twice) |
 | ENROLL_WINDOW, PENDING_KEY_TTL | 600 s, 7 days |
 | RPC_CREDIT per session; BULK_CREDIT at the start; bulk window | 64 KiB; 8 KiB; 128 KiB to 1 MiB |
-| RECV_POOL, bulk part, bulk per peer | 8 MiB, 3,584 KiB, 1,280 KiB |
+| RECV_POOL, bulk part, bulk per peer | 8 MiB, 3,584 KiB, 1,280 KiB (transfers together at most 1,224 KiB, the rest is kept for new sessions) |
 | SEND_POOL, small part, large part per peer | 4 MiB, 1 MiB, 1 MiB |
 | Small answers per peer | 16 pieces of 4 KiB |
 | STREAMS per session at the responder: RPC, bulk; at the initiator | 16, 2; 0, 0. Session closed above twice the number |
@@ -1442,15 +1445,15 @@ Both sides of a connection have to agree on the first group; the second is local
 1. ACK (11.1): `first_len`, every gap and every range length are at least 1, and `first_len` counts the packet `largest` itself. A `largest` of 2^64 - 1 is refused.
 2. Bits and flag bytes without a meaning in 11.1, 12.2 and 13.2 are treated like reserved bytes (3.2): sent as zero, refused otherwise.
 3. The associated data of `sealed_E1` is `HDR(EN1)`, that of `sealed_E2` is `HDR(EN2)`, as for `sealed_R` with `HDR(HS2)`.
-4. A TLV whose value cannot have the length it has (a number with 3 bytes, a name that is empty or too long) makes the request a BAD_REQUEST, whether or not the operation needs the TLV.
+4. A TLV whose value cannot have the length it has (a number with 3 bytes, a name that is empty or too long) makes the request a BAD_REQUEST, whether or not the operation needs the TLV. The same holds for a NAMED_BOOL whose value is not 0 or 1.
 
 **Local**
 
 5. Budgets per locator (8.3): of the shared part of a locator's cap, the source of the last good handshake has its own share, so that spoofed sources cannot use up the cap before it. The last good source is set when a session is confirmed, not when its HS1 verifies: a copied HS1 does not move it.
 6. Clock steps during a recovery (7.3) are measured against the difference of wall clock and monotonic clock at the last step (at first: at the start), so that small corrections in one direction add up and count as a step once they exceed 5 s together.
-7. Idempotence (12.5): the hash of a request covers the operation and all TLVs except IF_INSTANCE, so that a retry after a restart of the server is the same request. ENROLL_CONFIRM is not entered in the table; repeating it gives the state of the window.
+7. Idempotence (12.5): the hash of a request covers the operation and all TLVs except IF_INSTANCE. A client adds this TLV when it repeats a request (12.5), so the repeat has it and the first request may not; in the same instance both have to match the same entry. After a restart of the server the table is empty and nothing can match: there IF_INSTANCE itself stops the repeat with INSTANCE_CHANGED. ENROLL_CONFIRM is not entered in the table; repeating it gives the state of the window.
 8. `rotate --server-key --finish --force` (10.2) removes the peers that have not confirmed the new key. They are not put on the revoked list and can enroll again. `peers` is written before `server.key`.
 9. `approve` (9.2) is refused until ENROLL_CONFIRM has arrived on the enrollment session.
 10. A stream that the other side has reset stays in the table until its owner has read the code, so that a request ends with the status of the server and not with a general failure.
-11. A bulk receiver that resumes (13.4) hashes the chunks it already holds a few at a time, so that a large object does not stop the event loop.
-12. The enrollment window has one `last_ts` for all keys (S4 comes before S9). If somebody who stole the code enrolls first with a timestamp ahead of the clock (at most W), the EN1 of the genuine client is dropped as old until its own clock has passed that value; only then does the second key close the window (9.3). Until then the fingerprint that root compares is the protection.
+11. A bulk receiver that resumes (13.4) hashes the chunks it already holds a few at a time, so that a large object does not stop the event loop. Until it is done, the time of the next call is `now`.
+12. The enrollment window has one `last_ts` for all keys. An EN1 within W whose timestamp is not above it goes through the tag and verification budgets of the window and through S9 like a new one. If it proves a second valid key, the window closes with CRIT (9.3), so a thief who enrolled first with a timestamp ahead of the clock does not hide the genuine client. If it has the bound key, or is not valid, it is dropped silently and `last_ts` stays. For the same reason an answered EN1 does not free the other EN1 slots. This detection can fail when datagrams are lost or the budgets of the window are used up, so comparing the fingerprint over another path, or `--expect-fingerprint`, remains required.

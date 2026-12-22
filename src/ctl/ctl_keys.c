@@ -129,12 +129,24 @@ int ctl_hasher_final(ctl_hasher_t *h, uint8_t *out) {
     return done(ok);
 }
 
+/* The contexts live as long as the process and keep the last key: raw, as a key schedule, or as hash states.  A new key of zeros takes the place of all
+ * that inside the memory they have (6.8).  Should OpenSSL refuse it, the context is emptied, which frees and cleanses the memory. */
+static const uint8_t NO_KEY[CTL_HASH_LEN];
+
+static void mac_wipe(ctl_crypto_t *c) {
+    if (!c->mac_ctx || EVP_MAC_init(c->mac_ctx, NO_KEY, sizeof(NO_KEY), NULL) == 1) return;
+    EVP_MAC_CTX_free(c->mac_ctx);
+    c->mac_ctx = EVP_MAC_CTX_new(c->mac);
+}
+
 int ctl_hmac(ctl_crypto_t *c, const uint8_t *key, size_t key_len, const void *p, size_t n, uint8_t out[CTL_HASH_LEN]) {
     char digest[] = "SHA2-384";
     OSSL_PARAM params[] = { OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, digest, 0), OSSL_PARAM_construct_end() };
     size_t len = 0;
-    return done(EVP_MAC_init(c->mac_ctx, key, key_len, params) == 1 && EVP_MAC_update(c->mac_ctx, p, n) == 1
-                && EVP_MAC_final(c->mac_ctx, out, &len, CTL_HASH_LEN) == 1 && len == CTL_HASH_LEN);
+    const bool ok = c->mac_ctx && EVP_MAC_init(c->mac_ctx, key, key_len, params) == 1 && EVP_MAC_update(c->mac_ctx, p, n) == 1
+                    && EVP_MAC_final(c->mac_ctx, out, &len, CTL_HASH_LEN) == 1 && len == CTL_HASH_LEN;
+    mac_wipe(c);
+    return done(ok);
 }
 
 static int hkdf(ctl_crypto_t *c, int mode, const void *key, size_t key_len, const char *aux_name, const void *aux, size_t aux_len, uint8_t *out, size_t len) {
@@ -175,12 +187,21 @@ int ctl_kl(ctl_crypto_t *c, const uint8_t secret[CTL_HASH_LEN], const char *labe
 
 /* --- AEAD ----------------------------------------------------------------------------------------------------------------------------------- */
 
+/* An init that names the cipher again would free the context's memory and allocate it anew for every packet, so it is named only while the context has none. */
+static const EVP_CIPHER *gcm_once(const ctl_crypto_t *c) { return EVP_CIPHER_CTX_get0_cipher(c->gcm_ctx) ? NULL : c->gcm; }
+
+static void gcm_wipe(ctl_crypto_t *c) {                                  /* see mac_wipe() */
+    if (EVP_EncryptInit_ex2(c->gcm_ctx, gcm_once(c), NO_KEY, NO_KEY, NULL) != 1) EVP_CIPHER_CTX_reset(c->gcm_ctx);
+}
+
 int ctl_seal(ctl_crypto_t *c, const uint8_t key[CTL_KEY_LEN], const uint8_t iv[CTL_IV_LEN], const uint8_t *aad, size_t aad_len, const uint8_t *in, size_t in_len, uint8_t *out) {
     int n = 0, last = 0;
     EVP_CIPHER_CTX *x = c->gcm_ctx;
-    return done(EVP_EncryptInit_ex2(x, c->gcm, key, iv, NULL) == 1 && EVP_EncryptUpdate(x, NULL, &n, aad, (int)aad_len) == 1
-                && EVP_EncryptUpdate(x, out, &n, in, (int)in_len) == 1 && (size_t)n == in_len && EVP_EncryptFinal_ex(x, out + n, &last) == 1 && last == 0
-                && EVP_CIPHER_CTX_ctrl(x, EVP_CTRL_AEAD_GET_TAG, CTL_AEAD_TAG, out + in_len) == 1);
+    const bool ok = EVP_EncryptInit_ex2(x, gcm_once(c), key, iv, NULL) == 1 && EVP_EncryptUpdate(x, NULL, &n, aad, (int)aad_len) == 1
+                    && EVP_EncryptUpdate(x, out, &n, in, (int)in_len) == 1 && (size_t)n == in_len && EVP_EncryptFinal_ex(x, out + n, &last) == 1 && last == 0
+                    && EVP_CIPHER_CTX_ctrl(x, EVP_CTRL_AEAD_GET_TAG, CTL_AEAD_TAG, out + in_len) == 1;
+    gcm_wipe(c);
+    return done(ok);
 }
 
 int ctl_open(ctl_crypto_t *c, const uint8_t key[CTL_KEY_LEN], const uint8_t iv[CTL_IV_LEN], const uint8_t *aad, size_t aad_len, const uint8_t *in, size_t in_len, uint8_t *out) {
@@ -190,9 +211,10 @@ int ctl_open(ctl_crypto_t *c, const uint8_t key[CTL_KEY_LEN], const uint8_t iv[C
     memcpy(tag, in + len, sizeof(tag));
     int n = 0, last = 0;
     EVP_CIPHER_CTX *x = c->gcm_ctx;
-    const bool ok = EVP_DecryptInit_ex2(x, c->gcm, key, iv, NULL) == 1 && EVP_DecryptUpdate(x, NULL, &n, aad, (int)aad_len) == 1
+    const bool ok = EVP_DecryptInit_ex2(x, gcm_once(c), key, iv, NULL) == 1 && EVP_DecryptUpdate(x, NULL, &n, aad, (int)aad_len) == 1
                     && EVP_DecryptUpdate(x, out, &n, in, (int)len) == 1 && (size_t)n == len
                     && EVP_CIPHER_CTX_ctrl(x, EVP_CTRL_AEAD_SET_TAG, CTL_AEAD_TAG, tag) == 1 && EVP_DecryptFinal_ex(x, out + n, &last) == 1;
+    gcm_wipe(c);
     if (!ok) OPENSSL_cleanse(out, len);                                  /* nobody sees bytes that were not authenticated */
     return done(ok);
 }
@@ -462,6 +484,7 @@ int ctl_code_put(ctl_crypto_t *c, const uint8_t secret[CTL_CODE_SECRET], const u
     memcpy(raw + 1, secret, CTL_CODE_SECRET);
     memcpy(raw + 1 + CTL_CODE_SECRET, fpr_r, CTL_FPR_LEN);
     const int r = ctl_hash1(c, raw, CODE_RAW - 3, h);
+    EVP_MD_CTX_reset(c->md_ctx);                                         /* the last block stays in it, and that is the whole code */
     memcpy(raw + CODE_RAW - 3, h, 3);
     size_t o = 0;
     for (size_t g = 0; g < CODE_RAW / 5; g++) {                          /* 5 bytes are one group of 8 characters */
@@ -497,6 +520,7 @@ int ctl_code_get(ctl_crypto_t *c, const char *text, uint8_t secret[CTL_CODE_SECR
         n++;
     }
     ok = ok && n == CODE_RAW * 8 / 5 && raw[0] == 1 && ctl_hash1(c, raw, CODE_RAW - 3, h) == CTL_OK && memcmp(h, raw + CODE_RAW - 3, 3) == 0;
+    EVP_MD_CTX_reset(c->md_ctx);
     if (ok) {
         memcpy(secret, raw + 1, CTL_CODE_SECRET);
         memcpy(fpr_r, raw + 1 + CTL_CODE_SECRET, CTL_FPR_LEN);

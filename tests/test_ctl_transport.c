@@ -251,6 +251,7 @@ static int in_data(uint32_t id, uint64_t off, const void *p, size_t len, bool fi
 }
 static int in_reset(uint32_t id, uint16_t code, uint64_t final) { return g_len = ctl_put_reset(g_frame, sizeof(g_frame), id, code, final), in(); }
 static int in_stop(uint32_t id, uint16_t code) { return g_len = ctl_put_stop(g_frame, sizeof(g_frame), id, code), in(); }
+static int in_max(uint32_t id, uint64_t limit) { return g_len = ctl_put_max_stream(g_frame, sizeof(g_frame), id, limit), in(); }
 static int in_ping(void) { return g_len = ctl_put_ping(g_frame, sizeof(g_frame)), in(); }
 
 /* everything the connection wants to send now; the last frame of each type is kept */
@@ -587,6 +588,15 @@ static void stream_memory(void) {
     while (n--) ctl_pool_session_free(&P, 7);
     CHECK(P.recv_peer[7] == 0 && ctl_pool_recv(NULL, 0, UINT32_MAX));
     ctl_pool_recv_free(NULL, 0, 1);
+    /* transfers leave room for the sessions of a rekey: 7 x 8 KiB, less those that exist */
+    CHECK(!ctl_pool_recv(&P, 9, 1224 * 1024 + 1) && ctl_pool_recv(&P, 9, 1224 * 1024) && !ctl_pool_recv(&P, 9, 1));
+    for (n = 0; n < CTL_POOL_PEER_SESSIONS; n++) CHECK(ctl_pool_session(&P, 9) && !ctl_pool_recv(&P, 9, 1));
+    CHECK(P.recv_peer[9] == CTL_POOL_RECV_PEER && !ctl_pool_session(&P, 9));
+    ctl_pool_session_free(&P, 9);
+    CHECK(!ctl_pool_recv(&P, 9, 1) && ctl_pool_session(&P, 9));
+    while (n--) ctl_pool_session_free(&P, 9);
+    ctl_pool_recv_free(&P, 9, 1224 * 1024);
+    CHECK(P.recv_peer[9] == 0 && P.recv_bulk == 0);
     for (unsigned i = 0; i < 3; i++) CHECK(ctl_pool_recv(&P, i, 1024 * 1024));
     CHECK(!ctl_pool_recv(&P, 4, 1024 * 1024) && ctl_pool_recv(&P, 4, 512 * 1024) && !ctl_pool_recv(&P, 5, 1));
     /* the rate of bulk data */
@@ -631,7 +641,44 @@ static void stream_stall(void) {
     ctl_conn_tick(&K, g_now);
     out(true);
     CHECK(O.resets[2] == CTL_ST_TIMEOUT + 1);
+    /* a higher limit from the other side is progress of a bulk stream, the same one again is not (13.4) */
+    CHECK(in_data(6, 0, NULL, 100, false) == CTL_OK);
+    const uint64_t limit = ctl_stream_find(&K, 6)->tx_limit;
+    for (uint64_t i = 1; i <= 3; i++) {
+        g_now += 20 * CTL_SEC;
+        ctl_conn_tick(&K, g_now);
+        CHECK(!ctl_stream_find(&K, 6)->reset && in_max(6, limit + i) == CTL_OK);
+    }
+    g_now += 20 * CTL_SEC;
+    CHECK(in_max(6, limit + 3) == CTL_OK && in_max(6, limit) == CTL_OK && in_ping() == CTL_OK);
+    g_now += 10 * CTL_SEC;
+    ctl_conn_tick(&K, g_now);
+    CHECK(ctl_stream_find(&K, 6)->reset && ctl_stream_find(&K, 6)->reset_code == CTL_ST_TIMEOUT);
+    out(true);
+    CHECK(O.resets[6] == CTL_ST_TIMEOUT + 1);
+    /* for a request it is none */
+    CHECK(in_data(8, 0, NULL, 100, false) == CTL_OK);
+    g_now += 20 * CTL_SEC;
+    CHECK(in_max(8, 1 << 20) == CTL_OK);
+    g_now += 10 * CTL_SEC;
+    ctl_conn_tick(&K, g_now);
+    CHECK(ctl_stream_find(&K, 8)->reset);
+    out(true);
+    conn_end();
+    /* work that waits for nobody: the next call is due now, until the stream is over */
+    conn_new(false, true);
+    CHECK(in_data(2, 0, NULL, 100, false) == CTL_OK);
+    out(true);
+    ctl_stream_t *b = ctl_stream_find(&K, 2);
+    CHECK(ctl_conn_deadline(&K, g_now) > g_now);
+    b->work = true;
+    CHECK(ctl_conn_deadline(&K, g_now) == g_now);
+    ctl_stream_reset(&K, b, CTL_ST_TIMEOUT);
+    out(true);
+    CHECK(ctl_conn_deadline(&K, g_now) > g_now);
+    conn_end();
     /* a whole request that is being worked on has no such limit */
+    conn_new(false, true);
     CHECK(in_data(4, 0, NULL, 100, true) == CTL_OK);
     g_now += 100 * CTL_SEC;
     ctl_conn_tick(&K, g_now);
@@ -1005,6 +1052,52 @@ static void rpc_tables(void) {
     CHECK(ctl_tlv_put(in, sizeof(in), &n, CTL_T_DETAIL_CODE, text, 171) == CTL_OK && ctl_rpc_shorten(in, n, o) == 0);
     n = 0;
     CHECK(ctl_tlv_put(in, sizeof(in), &n, CTL_T_DETAIL_CODE, text, 168) == CTL_OK && ctl_tlv_put(in, sizeof(in), &n, CTL_T_TEXT, "abc", 3) == CTL_OK && ctl_rpc_shorten(in, n, o) == 174);
+    /* more than an entry holds without any TEXT: DETAIL_CODE and NEW_LOCATOR stay whole, TEXT gets the rest */
+    size_t off = 0;
+    ctl_tlv_t t;
+    n = 0;
+    CHECK(ctl_tlv_put(in, sizeof(in), &n, CTL_T_NAMED_TEXT, text, 150) == CTL_OK && ctl_tlv_put(in, sizeof(in), &n, CTL_T_TEXT, text + 1, 300) == CTL_OK
+          && ctl_tlv_put(in, sizeof(in), &n, CTL_T_DETAIL_CODE, text, 40) == CTL_OK && ctl_tlv_put(in, sizeof(in), &n, CTL_T_NEW_LOCATOR, text, 16) == CTL_OK);
+    const size_t m = ctl_rpc_shorten(in, n, o);
+    CHECK(m == 176 && ctl_tlv_next(o, m, &off, &t) == 1 && t.tag == CTL_T_TEXT && t.len == 102 && memcmp(t.val, text + 1, 102) == 0);
+    CHECK(ctl_tlv_next(o, m, &off, &t) == 1 && t.tag == CTL_T_DETAIL_CODE && t.len == 40 && ctl_tlv_next(o, m, &off, &t) == 1 && t.tag == CTL_T_NEW_LOCATOR && t.len == 16 && off == m);
+}
+
+/* what a client accepts as the last answer of a stream (12.2) */
+static void rpc_answer_end(void) {
+    static const uint8_t ID[CTL_REQID_LEN] = { 1 };
+    uint8_t m[3 * CTL_ENV_LEN + 1] = { 0 };
+    ctl_env_t e = { .kind = CTL_RPC_RESPONSE, .op = CTL_OP_STATUS }, got;
+    const uint8_t *b;
+    uint16_t code;
+    uint32_t st;
+    memcpy(e.request_id, ID, sizeof(ID));
+    conn_new(true, false);
+    for (int k = 0; k < 5; k++) {
+        CHECK(ctl_rpc_send(&K, g_now, CTL_OP_STATUS, ID, 5000, NULL, 0, &st) == CTL_OK);
+        out(true);
+        e.flags = k == 4 ? CTL_RPC_MORE : 0;
+        ctl_env_put(m, &e);
+        if (k == 0) {                                                    /* a byte behind it, with the FIN and before it */
+            CHECK(in_data(st, 0, m, CTL_ENV_LEN + 1, true) == CTL_OK && ctl_rpc_recv(&K, st, &got, &b, &code) == CTL_ERR && code == CTL_ST_BAD_REQUEST);
+        } else if (k == 1) {
+            CHECK(in_data(st, 0, m, CTL_ENV_LEN + 1, false) == CTL_OK && ctl_rpc_recv(&K, st, &got, &b, &code) == CTL_ERR && code == CTL_ST_BAD_REQUEST);
+        } else if (k == 2) {                                             /* a second answer */
+            memcpy(m + CTL_ENV_LEN, m, CTL_ENV_LEN);
+            CHECK(in_data(st, 0, m, 2 * CTL_ENV_LEN, true) == CTL_OK && ctl_rpc_recv(&K, st, &got, &b, &code) == CTL_ERR);
+        } else if (k == 3) {                                             /* the FIN comes later: not before it */
+            CHECK(in_data(st, 0, m, CTL_ENV_LEN, false) == CTL_OK && ctl_rpc_recv(&K, st, &got, &b, &code) == 0 && ctl_rpc_recv(&K, st, &got, &b, &code) == 0);
+            CHECK(in_data(st, CTL_ENV_LEN, NULL, 0, true) == CTL_OK && ctl_rpc_recv(&K, st, &got, &b, &code) == 1 && code == CTL_ST_OK);
+        } else {                                                         /* after one with MORE there is another */
+            e.flags = 0;
+            ctl_env_put(m + CTL_ENV_LEN, &e);
+            CHECK(in_data(st, 0, m, 2 * CTL_ENV_LEN, true) == CTL_OK && ctl_rpc_recv(&K, st, &got, &b, &code) == 1 && (got.flags & CTL_RPC_MORE));
+            ctl_rpc_recv_done(&K, st, &got);
+            CHECK(ctl_rpc_recv(&K, st, &got, &b, &code) == 1 && !(got.flags & CTL_RPC_MORE));
+            ctl_rpc_recv_done(&K, st, &got);
+        }
+    }
+    conn_end();
 }
 
 static void rpc_answers(void) {
@@ -1256,6 +1349,7 @@ typedef struct {
     bool read_fails, write_fails;
     bool hash_read;
     unsigned skip;
+    uint64_t cost;                               /* a read takes this long per KiB: the clock moves */
 } obj_t;
 static obj_t S, D;                               /* the source and the destination */
 static bool g_sender_is_a;
@@ -1269,6 +1363,7 @@ static int obj_read(void *arg, uint64_t off, uint8_t *p, size_t n) {
     obj_t *o = arg;
     CHECK(off + n <= o->len);
     o->reads++;
+    N.now += o->cost * n / 1024;
     if (o->read_fails) return CTL_ERR;
     memcpy(p, o->data + off, n);
     if (o->bad_n && o->bad_off >= off && o->bad_off < off + n && !(o->skip && o->skip--)) {
@@ -1453,6 +1548,43 @@ static void bulk_resume(void) {
     CHECK(ctl_bulk_resume_at(&a, &b, 7) == 7 && ctl_bulk_resume_at(&a, &b, 8) == 0);
     b.object_id[1] = 1;
     CHECK(ctl_bulk_resume_at(&a, &b, 7) == 0);
+}
+
+/* One chunk is missing at the end of a large object.  The process that has the kept chunks sleeps until a deadline of ctl_conn_deadline() or a packet, as
+ * the daemon will; a loop that comes round every millisecond would hide that nobody asks for the next call. */
+static void bulk_resume_by_timer(void) {
+    enum { CHUNK = 16384, KEPT = 1200 };
+    for (int slow = 0; slow < 3; slow++) for (int put = 0; put < 2; put++) {                            /* 2: slow, and packets are lost */
+        bulk_begin((size_t)KEPT * CHUNK + 5, 1000000000, slow == 2 ? 100 : 0);
+        memcpy(D.data, S.data, (size_t)KEPT * CHUNK);
+        ctl_bulk_desc_t d = { .object_type = CTL_BULK_TYPE_TEST, .chunk_size = CHUNK, .total_len = S.len };
+        CHECK(ctl_bulk_describe(C, &S_IO, &d) == CTL_OK);
+        if (slow) D.cost = 75 * CTL_SEC / (KEPT * (CHUNK / 1024));
+        if (put) {
+            g_kept = d;
+            g_have = KEPT;
+            CHECK(ctl_bulk_put(&S.b, C, &N.a.conn, N.now, &d, &S_IO) == CTL_OK);
+            S.used = true;
+        } else {
+            const ctl_bulk_desc_t kept = d;
+            d.start_chunk = KEPT;
+            CHECK(ctl_bulk_get(&D.b, C, &N.a.conn, N.now, &d, &kept, g_total_max, &D_IO) == CTL_OK);
+            D.used = true;
+        }
+        const uint64_t t0 = N.now;
+        while (N.now < t0 + 300 * CTL_SEC && !(S.used && S.b.result && D.used && D.b.result)) {
+            net_step();
+            N.now -= CTL_MSEC;                                           /* it is this loop that says when the next call comes */
+            const uint64_t a = ctl_conn_deadline(&N.a.conn, N.now), b = ctl_conn_deadline(&N.b.conn, N.now);
+            uint64_t t = a < b ? a : b;
+            for (unsigned i = 0; i < N.nq; i++) if (N.q[i].at < t) t = N.q[i].at;
+            N.now = t > N.now ? t : N.now + 1;
+        }
+        const uint64_t took = N.now - t0;
+        CHECK(S.b.result == CTL_BULK_COMPLETE && D.b.result == CTL_BULK_COMPLETE && memcmp(S.data, D.data, S.len) == 0 && D.writes == 1);
+        CHECK(slow ? took > 2 * CTL_STREAM_STALL && took < 90 * CTL_SEC : took < 5 * CTL_SEC);
+        bulk_end();
+    }
 }
 
 static void bulk_errors(void) {
@@ -1796,6 +1928,7 @@ int main(void) {
     RUN(sessions);
     RUN(session_table);
     RUN(rpc_tables);
+    RUN(rpc_answer_end);
     RUN(rpc_answers);
     RUN(rpc_idempotence);
     RUN(rpc_deadlines);
@@ -1803,6 +1936,7 @@ int main(void) {
     RUN(bulk_whole);
     RUN(bulk_loss);
     RUN(bulk_resume);
+    RUN(bulk_resume_by_timer);
     RUN(bulk_errors);
     RUN(bulk_refusals);
     RUN(bulk_repeat_limits);

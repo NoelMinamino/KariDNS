@@ -51,7 +51,7 @@ static void root(in_t *in, w_client_t *k) {
     case 3: if (u8(in) % 4 == 0) (void)ctl_resp_revoke(W.r, name); break;
     case 4: (void)ctl_resp_reset_clock(W.r, W.now, name, &locked); break;
     case 5: (void)ctl_resp_rotate_server(W.r, u8(in) & 1); break;
-    case 6: (void)ctl_resp_rotate_finish(W.r, u8(in) & 1, &left); break;
+    case 6: (void)ctl_resp_rotate_finish(W.r, W.now, u8(in) & 1, &left); break;
     case 7: W.peers_fail = (int)(u8(in) % 3); break;
     default: W.replay_fail = (int)(u8(in) % 3); break;
     }

@@ -311,6 +311,19 @@ static int hash_on(ctl_bulk_t *b, const uint8_t *fresh, const uint8_t *fresh_has
     return CTL_OK;
 }
 
+/* kept chunks (13.4): a few per call, and neither side takes the time for a stall */
+static int hash_kept(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
+    const uint64_t before = b->hashed;
+    if (hash_on(b, NULL, NULL) != CTL_OK) return CTL_ERR;
+    s->work = b->hashed < first_missing(b);
+    if (b->hashed > before) s->progress = mono;
+    if (s->work && mono >= b->alive_at) {
+        ctl_stream_alive(b->conn, s);
+        b->alive_at = mono + CTL_BULK_ALIVE;
+    }
+    return CTL_OK;
+}
+
 static void check_object(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
     uint8_t o[CTL_HASH_LEN], r[CTL_HASH_LEN];
     if (ctl_stream_room(s) < CTL_BULK_MSG_HDR + 50) return;              /* earlier NACKs are not acknowledged yet */
@@ -474,6 +487,7 @@ ctl_bulk_result_t ctl_bulk_pump(ctl_bulk_t *b, uint64_t mono) {
             b->result = CTL_BULK_ABORTED;
         }
         if (s) {
+            s->work = false;
             s->rx_told = true;
             ctl_stream_reset(b->conn, s, b->status);
             ctl_stream_sweep(b->conn, s);
@@ -486,12 +500,13 @@ ctl_bulk_result_t ctl_bulk_pump(ctl_bulk_t *b, uint64_t mono) {
     } else {
         receiver_input(b, s, mono);
         if (b->result == CTL_BULK_RUNNING && b->started) {
-            if (hash_on(b, NULL, NULL) != CTL_OK) send_done(b, s, mono, CTL_ST_FAILED, NULL);
+            if (hash_kept(b, s, mono) != CTL_OK) send_done(b, s, mono, CTL_ST_FAILED, NULL);
             else if (b->nagain) ask_again(b, s, mono);
             else if (b->complete && b->hashed == b->chunks) check_object(b, s, mono);
         }
     }
     if (b->result == CTL_BULK_RUNNING) return b->result;
+    s->work = false;
     s->rx_told = true;
     if (b->fin_pending) {
         b->fin_pending = false;
@@ -596,7 +611,11 @@ int ctl_bulk_take(ctl_bulk_t *b, ctl_crypto_t *c, ctl_conn_t *conn, ctl_stream_t
 }
 
 void ctl_bulk_free(ctl_bulk_t *b) {
-    if (b->buf_cap) ctl_pool_recv_free(b->conn->pool, b->conn->peer, b->buf_cap);
+    if (b->buf_cap) {
+        ctl_stream_t *s = b->stream ? ctl_stream_find(b->conn, b->stream) : NULL;
+        if (s) s->work = false;                                          /* nobody is left to do it */
+        ctl_pool_recv_free(b->conn->pool, b->conn->peer, b->buf_cap);
+    }
     free(b->buf);
     free(b->again);
     ctl_hasher_final(b->h_object, NULL);

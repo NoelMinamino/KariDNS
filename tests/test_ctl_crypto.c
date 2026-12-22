@@ -8,6 +8,7 @@
  * The parts that need ML-KEM or ML-DSA are skipped before OpenSSL 3.5 (KARIDNS_REQUIRE_MLDSA=1 makes that a failure).
  */
 #include <openssl/core_names.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/params.h>
 
@@ -18,6 +19,66 @@
 
 static ctl_crypto_t *C;
 static bool g_pq;
+
+/* --- every block that libcrypto holds, to look for keys in it (6.8).  The links are stored inverted, so that they hide no leak from LeakSanitizer. --- */
+
+typedef struct {
+    size_t n;
+    uintptr_t next, prev, pad;
+} blk_t;
+static uintptr_t g_blocks = ~(uintptr_t)0;
+static uint64_t g_allocs;
+
+static blk_t *blk(uintptr_t link) { return (blk_t *)~link; }
+
+static void *mem_get(size_t n, const char *file, int line) {
+    (void)file;
+    (void)line;
+    blk_t *b = n ? malloc(sizeof(*b) + n) : NULL;
+    if (!b) return NULL;
+    g_allocs++;
+    b->n = n;
+    b->prev = ~(uintptr_t)0;
+    b->next = g_blocks;
+    if (blk(g_blocks)) blk(g_blocks)->prev = ~(uintptr_t)b;
+    g_blocks = ~(uintptr_t)b;
+    return b + 1;
+}
+
+static void mem_put(void *p, const char *file, int line) {
+    (void)file;
+    (void)line;
+    if (!p) return;
+    blk_t *b = (blk_t *)p - 1;
+    if (blk(b->next)) blk(b->next)->prev = b->prev;
+    if (blk(b->prev)) blk(b->prev)->next = b->next;
+    else g_blocks = b->next;
+    free(b);
+}
+
+static void *mem_again(void *p, size_t n, const char *file, int line) {
+    void *q = mem_get(n, file, line);
+    if (n && !q) return NULL;
+    if (p && q) memcpy(q, p, ((blk_t *)p - 1)->n < n ? ((blk_t *)p - 1)->n : n);
+    mem_put(p, file, line);
+    return q;
+}
+
+/* is a piece of 16 bytes from the start or the end of the secret in a live block: as it is, or with the bytes of each 32-bit word turned (AES code does that) */
+static bool in_memory(const uint8_t *s, size_t n) {
+    uint8_t want[4][16];
+    for (int i = 0; i < 16; i++) {
+        want[0][i] = s[i];
+        want[1][i] = s[n - 16 + (size_t)i];
+        want[2][i] = s[i ^ 3];
+        want[3][i] = s[n - 16 + (size_t)(i ^ 3)];
+    }
+    for (const blk_t *b = blk(g_blocks); b; b = blk(b->next)) {
+        const uint8_t *p = (const uint8_t *)(b + 1);
+        for (size_t k = 0; k + 16 <= b->n; k++) for (int w = 0; w < 4; w++) if (p[k] == want[w][0] && memcmp(p + k, want[w], 16) == 0) return true;
+    }
+    return false;
+}
 
 static size_t hexd(const char *h, uint8_t *out) {
     const size_t n = strlen(h) / 2;
@@ -77,6 +138,48 @@ static void aead(void) {
     memset(iv, 0xf0, 12);
     ctl_data_nonce(iv, 0x0102030405060708ULL, n);
     CHECK(is_hex(n, "f0f0f0f0f1f2f3f4f5f6f7f8"));
+}
+
+/* no key stays in the contexts that are used again (6.8), and the path of a DATA packet allocates nothing */
+static void contexts_wiped(void) {
+    uint8_t key[32], iv[12], p[600], c[616], h[48], s[CTL_CODE_SECRET], s2[CTL_CODE_SECRET], f[CTL_FPR_LEN], f2[CTL_FPR_LEN];
+    char t[CTL_CODE_TEXT];
+    t_fill(iv, sizeof(iv));
+    t_fill(p, sizeof(p));
+    /* the search finds what a context holds that is not wiped */
+    t_fill(key, sizeof(key));
+    EVP_CIPHER *g = EVP_CIPHER_fetch(NULL, "AES-256-GCM", NULL);
+    EVP_CIPHER_CTX *x = EVP_CIPHER_CTX_new();
+    CHECK(g && x && !in_memory(key, 32) && EVP_EncryptInit_ex2(x, g, key, iv, NULL) == 1 && in_memory(key, 32));
+    EVP_CIPHER_CTX_free(x);
+    EVP_CIPHER_free(g);
+    CHECK(!in_memory(key, 32));
+    EVP_MD_CTX *m = EVP_MD_CTX_new();
+    CHECK(m && EVP_DigestInit_ex(m, EVP_sha384(), NULL) == 1 && EVP_DigestUpdate(m, key, 32) == 1 && in_memory(key, 32));
+    EVP_MD_CTX_free(m);
+    for (int i = 0; i < 3; i++) {
+        t_fill(key, sizeof(key));
+        CHECK(ctl_seal(C, key, iv, p, 16, p, sizeof(p), c) == CTL_OK && !in_memory(key, 32));
+        CHECK(ctl_open(C, key, iv, p, 16, c, sizeof(c), c) == CTL_OK && !in_memory(key, 32));
+        CHECK(ctl_open(C, key, iv, p, 16, c, sizeof(c), c) != CTL_OK && !in_memory(key, 32));             /* c is not sealed now */
+        t_fill(key, sizeof(key));
+        CHECK(ctl_hmac(C, key, 32, p, sizeof(p), h) == CTL_OK && !in_memory(key, 32));
+        t_fill(h, sizeof(h));
+        CHECK(ctl_tag_put(C, h, p, 100) == CTL_OK && !in_memory(h, 48) && ctl_tag_ok(C, h, p, 100) && !in_memory(h, 48));
+        CHECK(ctl_kl(C, h, "x", NULL, 0, key, 32) == CTL_OK && !in_memory(h, 48) && !in_memory(key, 32));
+        t_fill(s, sizeof(s));
+        t_fill(f, sizeof(f));
+        CHECK(ctl_code_put(C, s, f, t) == CTL_OK && !in_memory(s, sizeof(s)) && ctl_code_get(C, t, s2, f2) == CTL_OK && !in_memory(s, sizeof(s)));
+        t[70] = t[70] == 'A' ? 'B' : 'A';
+        CHECK(ctl_code_get(C, t, s2, f2) != CTL_OK && !in_memory(s, sizeof(s)));
+    }
+    const uint64_t before = g_allocs;
+    for (int i = 0; i < 100; i++) {
+        t_fill(key, sizeof(key));
+        CHECK(ctl_seal(C, key, iv, p, 16, p, sizeof(p), c) == CTL_OK && ctl_open(C, key, iv, p, 16, c, sizeof(c), c) == CTL_OK && memcmp(c, p, sizeof(p)) == 0);
+        CHECK(ctl_open(C, key, iv, p, 16, c, sizeof(c), c) != CTL_OK);
+    }
+    CHECK(g_allocs == before);
 }
 
 static void random_bytes(void) {
@@ -407,6 +510,7 @@ static void vectors(void) {
 }
 
 int main(int argc, char **argv) {
+    CHECK(CRYPTO_set_mem_functions(mem_get, mem_again, mem_put) == 1);
     const int r = ctl_crypto_new(&C);
     CHECK(C && (r == CTL_OK || r == CTL_ERR_NO_PQ));
     g_pq = ctl_crypto_has_pq(C);
@@ -420,6 +524,7 @@ int main(int argc, char **argv) {
     printf("test_ctl_crypto\n");
     RUN(hashes);
     RUN(aead);
+    RUN(contexts_wiped);
     RUN(random_bytes);
     RUN(p384);
     RUN(codes);

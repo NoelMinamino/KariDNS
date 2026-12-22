@@ -12,6 +12,7 @@
 #define CTL_SESSIONS_KEPT 16                     /* the last places, for peers without a session */
 #define CTL_UNCONFIRMED_PEER 2
 #define CTL_CONFIRMED_PEER 4
+_Static_assert(CTL_POOL_PEER_SESSIONS > CTL_UNCONFIRMED_PEER + CTL_CONFIRMED_PEER, "credit is kept for all sessions of a peer and one more that replaces one");
 #define CTL_WINDOW 4096                          /* packets */
 #define CTL_WINDOW_WORDS 128
 
@@ -47,8 +48,10 @@ typedef struct {
     ctl_conn_t conn;
 } ctl_session_t;
 
-/* takes over the keys of its role from t */
+/* Takes over the keys of its role from t.  t NULL: ctl_session_keys() brings them before the first packet; until then the session only holds its memory
+ * and its credit. */
 int ctl_session_init(ctl_session_t *s, bool initiator, unsigned peer, ctl_pool_t *pool, const ctl_traffic_t *t, const ctl_params_t *mine, const ctl_params_t *theirs, uint64_t mono, uint64_t rtt, uint64_t granularity);
+void ctl_session_keys(ctl_session_t *s, const ctl_traffic_t *t);
 void ctl_session_free(ctl_session_t *s);         /* cleanses the keys */
 
 typedef enum {

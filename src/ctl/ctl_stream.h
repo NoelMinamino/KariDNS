@@ -13,6 +13,7 @@
 
 #define CTL_POOL_RECV_BULK (3584u * 1024)        /* of the receive pool, for transfers; the other 4,608 KiB are 72 KiB for each session */
 #define CTL_POOL_RECV_PEER (1280u * 1024)        /* bulk memory of one peer, its sessions' starting credit included */
+#define CTL_POOL_PEER_SESSIONS 7                 /* starting credits that transfers leave free in it, so that a peer can always rekey */
 #define CTL_POOL_SMALL 4096u
 #define CTL_POOL_SMALLS 256
 #define CTL_POOL_SMALL_PEER 16
@@ -24,6 +25,7 @@
 typedef struct {
     uint32_t recv_bulk, large;
     uint32_t recv_peer[CTL_PEERS + 1], large_peer[CTL_PEERS + 1];
+    uint8_t sessions[CTL_PEERS + 1];             /* whose starting credit is part of recv_peer */
     uint16_t small;
     uint8_t small_peer[CTL_PEERS + 1];
     ctl_rate_t bulk_rate;                        /* bytes per second over all sessions; burst 10 packets */
@@ -31,7 +33,7 @@ typedef struct {
 } ctl_pool_t;
 void ctl_pool_init(ctl_pool_t *p, uint64_t bulk_bits_per_s, uint64_t mono);
 void ctl_pool_set_rate(ctl_pool_t *p, uint64_t bulk_bits_per_s, uint64_t mono);
-bool ctl_pool_recv(ctl_pool_t *p, unsigned peer, uint32_t bytes);          /* p NULL: always true */
+bool ctl_pool_recv(ctl_pool_t *p, unsigned peer, uint32_t bytes);          /* for a transfer; p NULL: always true */
 void ctl_pool_recv_free(ctl_pool_t *p, unsigned peer, uint32_t bytes);
 bool ctl_pool_session(ctl_pool_t *p, unsigned peer);                       /* the starting credit of a session, counted for the peer only */
 void ctl_pool_session_free(ctl_pool_t *p, unsigned peer);
@@ -61,6 +63,7 @@ typedef struct {
     bool rx_reset;                               /* ended by the other side with RESET_STREAM */
     bool rx_told;                                /* the user of an own stream knows about it; the record stays until then */
     bool rx_max;                                 /* MAX_STREAM_DATA is to be sent */
+    bool work;                                   /* its user has work that waits for no packet: ctl_conn_deadline() is now */
     uint16_t rx_code;                            /* of RESET_STREAM */
     uint8_t *rx;
     uint32_t rx_cap, rx_head;
@@ -142,6 +145,7 @@ static inline bool ctl_stream_ended(const ctl_stream_t *s) { return s->rx_final 
 void ctl_stream_consume(ctl_conn_t *c, ctl_stream_t *s, uint32_t n);
 void ctl_stream_announce(ctl_conn_t *c, ctl_stream_t *s, bool stream_too);  /* new limits, computed when they are sent */
 int ctl_stream_window(ctl_conn_t *c, ctl_stream_t *s, uint32_t bytes);      /* bulk: grows the window; CTL_ERR_BUSY: it stays as it is */
+void ctl_stream_alive(ctl_conn_t *c, ctl_stream_t *s);                      /* bulk: a limit that is one byte higher, which is progress for the other side */
 void ctl_stream_reset(ctl_conn_t *c, ctl_stream_t *s, uint16_t code);
 void ctl_stream_stop(ctl_conn_t *c, ctl_stream_t *s, uint16_t code);
 void ctl_stream_sweep(ctl_conn_t *c, ctl_stream_t *s);                      /* frees the record when both directions have ended */
