@@ -33,6 +33,7 @@
 
 int karictl_main(int argc, char **argv);
 int karictl_test_read_line_ends(void);
+int karictl_test_support_report(void);
 
 #define N(a) (sizeof(a) / sizeof((a)[0]))
 static char g_tmp[256];
@@ -314,6 +315,14 @@ static void *ctl_server(void *arg) {
             const char *hdr = first ? "OK 2 0.2.abc\n" : "OK 1 -\n";
             send(c, hdr, strlen(hdr), 0);
             send(c, z, first ? 2 * sizeof(z[0]) : sizeof(z[0]), 0);
+        } else if (mode == 11 && !strncmp(b, "store", 5)) {    /* a store on ZFS: karictl adds the figures of the ARC */
+            static const char *const rep[3] = {
+                "OK\nmemory:\n  copy_mode = 1\n  limit_bytes = 0\n  backend_all_bytes = 1073741824\n  loader_all_bytes = 1048576\ncache:\n  kind = arc\n",
+                ("{\"schema\":1,\"store.memory.copy_mode\":1,\"store.memory.limit_bytes\":0,\"store.memory.backend_all_bytes\":1073741824,"
+                "\"store.memory.loader_all_bytes\":1048576,\"store.cache.kind\":\"arc\"}\n"),
+                "schema=1\nstore.memory.copy_mode=1\nstore.memory.limit_bytes=0\nstore.memory.backend_all_bytes=1073741824\nstore.memory.loader_all_bytes=1048576\nstore.cache.kind=arc\n" };
+            const char *resp = rep[strstr(b, " -j") ? 1 : strstr(b, " -k") ? 2 : 0];
+            send(c, resp, strlen(resp), 0);
         } else if (mode == 8) {
             send(c, "ERR unknown zone\n", 17, 0);
         } else {
@@ -366,8 +375,15 @@ static void test_karictl(void) {
     run_tool(karictl_main, "karictl", "-c", cp, "stats", "--limit", "3", "--after", "stale", NULL);
     run_tool(karictl_main, "karictl", "-c", cp, "stats", "a.test", NULL);
     run_tool(karictl_main, "karictl", "-c", cp, "stats", "a.test", "v1", "-f", "json", NULL);
+    /* store on ZFS, the three formats (the figures of the ARC are added only where ZFS is loaded) */
+    g_ctl_mode = 11;
+    assert(run_tool(karictl_main, "karictl", "-c", cp, "store", NULL) == 0);
+    assert(run_tool(karictl_main, "karictl", "-c", cp, "store", "-j", NULL) == 0);
+    assert(run_tool(karictl_main, "karictl", "-c", cp, "store", "-k", NULL) == 0);
+    g_ctl_mode = 0;
     /* external audit 2026-12: F-29 a line the server cut ends with a NUL; F-30 a zone or view with a newline, a tab or a control character is refused */
     assert(karictl_test_read_line_ends());
+    assert(karictl_test_support_report());
     const char *bad_stats[][4] = { { "a.test\nstatus", NULL, NULL, NULL }, { "a.test", "v\tx", NULL, NULL }, { "a\001", NULL, NULL, NULL },
                                    { "-f", "xml", NULL, NULL }, { "--limit", "0", NULL, NULL }, { "--limit", "x", NULL, NULL }, { "--limit", "-3", NULL, NULL },
                                    { "--zones", NULL, NULL, NULL }, { "--zones", "a b", NULL, NULL }, { "--bogus", NULL, NULL, NULL },

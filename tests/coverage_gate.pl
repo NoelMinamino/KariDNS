@@ -81,7 +81,7 @@ my %tier_c_files = map { $_ => 1 } (
     "tools/dnsherd/dnsherd.c", "tools/dnsherd/dnsherd_opts.c", "tools/dnsherd/dnsherd_client.c", "tools/dnsherd/dnsherd_cache.c", "tools/dnsherd/dnsherd_msg.c", "tools/dnsherd/dnsherd_load.c",
     "tools/dnsherd/dnsherd_loop.c", "tools/dnsherd/dnsherd_io.c", "tools/dnsherd/dnsherd_report.c", "tools/dnsherd/dnsherd_agent.c",
     "tools/common/dnstap_decode.c", "tools/tapstat/tapstat_core.c",   # 0.6.1 M3: the dnstap decoder shared by dag --replay and karidns-tapstat; the Frame Streams reader and the aggregator
-    "tools/admin/karicheck.c", "tools/admin/karictl.c", "tools/admin/karidns_zone.c", "tools/admin/karidns_signzone.c",
+    "tools/admin/karicheck.c", "tools/admin/karictl.c", "tools/admin/karictl_report.c", "tools/admin/karidns_zone.c", "tools/admin/karidns_signzone.c",
     "dns_zone_lint.c",   # the zone checks of karicheck (moved out of tools/admin/karicheck.c in B12; karidns-dbloader --check runs them too)
     "dns_zone_canon.c",  # canonical RRs, their order and the ZONEMD digest (moved out of dns_zone_lint.c in G1; shared with the signer)
     "dns_zone_sign.c", "dns_zone_masterfmt.c", "dns_zone_dnssec.c", "dns_zone_dnssec_verify.c",   # G1: the zone signing engine of karidns-signzone, what it shares with the verifier, and the verifier
