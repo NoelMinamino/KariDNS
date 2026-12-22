@@ -374,3 +374,11 @@ docs/karidns-signzone.md
 tests/test_zone_sign.c
 tests/run_signzone_bind_oracle_test.sh
 tests/run_signzone_mldsa_oracle_test.sh
+
+[config-vocabulary]
+note: a new word of karidns.conf (statement, value, category) goes to the parser and to k_vocab in karictl_report.c (karictl support-report replaces every word it does not know); a new statement that holds a secret goes to the secret words there as well.  Part F of the functional test compares the vocabulary with the parser.
+src/config/dns_config_parser.c
+tools/admin/karictl_report.c
+tests/fuzz/conf.dict
+tests/test_karictl_report.c
+tests/run_karictl_support_report_test.sh

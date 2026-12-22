@@ -49,7 +49,7 @@ my %layer_name = (0 => 'lib', 1 => 'config', 2 => 'zone', 3 => 'db', 4 => 'zonei
 my %tool_dir_ceiling = (dag => 0, dnsqps => 0, tapstat => 0, common => 0, admin => 4);
 # a file of tools/admin/ with a ceiling under that of the directory (a regexp over the base name)
 my @tool_ceiling = (
-    [qr/^karictl\./,   0],
+    [qr/^karictl[._]/, 0],
     [qr/^karicheck\./, 3],
 );
 sub tool_dir { return $_[0] =~ m{^tools/([^/]+)/} ? $1 : ''; }
