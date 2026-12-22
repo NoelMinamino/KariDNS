@@ -618,6 +618,7 @@ register_test "edns" "sh" "tests/run_response_header_test.sh" "RFC 1035 §4.1.1 
 
 # 6. Response Rate Limiting (RRL) & Anti-DoS
 register_test "rrl" "sh" "tests/run_rrl_window_test.sh" "RRL sliding window rate limit & SLIP truncated responses"
+register_test "rrl" "sh" "tests/run_rrl_view_test.sh" "rate-limit of a view (0.8): one client address in two views (by TSIG key): a flood in one does not limit the other, also after reloads; a view's own limits, and none"
 register_test "rrl" "sh" "tests/run_query_log_rate_limit_test.sh" "Query log ring buffer rate limiting" "serial"   # fixed ports 10055/10056 and fixed log files in /tmp, qps timing
 register_test "rrl" "sh" "tests/run_glue_truncation_test.sh" "Additional section glue truncation & TC bit"
 
@@ -998,6 +999,7 @@ register_test "core" "sh" "tests/run_worker_kqueue_test.sh" "A worker, the contr
 register_test "core" "sh" "tests/run_db_ingest_kqueue_test.sh" "The ingest thread whose kevent() fails (0.7, test switch KARIDNS_TEST_INGEST_KEVENT_FAIL), real karidns + loader + SQLite3: one failure: logged, a new kqueue; a zone evicted after it is fetched and answered, karictl reload of a DB zone answers OK and a database edit reaches the server (root; SKIP without the test build)"
 register_test "core" "sh" "tests/run_udp_client_stray_test.sh" "The UDP load clients (udp_router_split_client.pl, ipc_drops_client.pl) count a datagram from another port as foreign, never as an answer: a mock server sends two strays from a second port (an id no query has, the id of a real query) and every query is answered once, nothing bad, foreign=2 (CI flake row 98; SKIP without perl)"
 register_test "core" "sh" "tests/run_config_messages_test.sh" "Messages about the configuration (0.7.1): an ordinary secondary and an ordinary BIND named.conf start, reload and pass karicheck without a warning and without a message twice; the same facts once at debug 1; a real mistake once; a refused start shows its reason on the terminal; a dead primary is info, all dead one error"
+register_test "core" "sh" "tests/run_bind920_ignored_test.sh" "Options and statements of BIND 9.20 that are read and ignored (0.8), all in one configuration: plugin, dlz, dyndb and the options an operator can notice are one warning each, the others one line at debug 1; karicheck, start and reload"
 register_test "core" "sh" "tests/run_suite_build_failure_test.sh" "The suite runner and a build that fails: a unit test binary that does not compile is a FAIL with its build log (it was SKIP \"binary not found\" and the suite passed), a target that builds nothing (test_db_pgsql without libpq) stays a SKIP, the unit tests are those of the plan (test_dnsqps and the test_fi_* were not in the list of binaries), a helper of the DB tests that does not build stops the run (a scratch tree with stubs and a Makefile of its own; no server, no root)"
 
 # If -l or --list, print tests and exit

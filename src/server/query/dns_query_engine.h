@@ -20,6 +20,7 @@
 typedef struct {
   const char *zone;
   bool wildcard;
+  uint64_t scope;    /* the RRL accounts of the client's view (rrl_key_t.scope), 0 without a view */
   char zone_buf[256];
 } query_rrl_info_t;
 extern _Thread_local query_rrl_info_t t_query_rrl_info;

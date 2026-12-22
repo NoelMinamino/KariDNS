@@ -32,6 +32,7 @@
 #include "dns_tsig_acl.h"
 #include "dns_utils.h"
 #include "dns_catalog_zone.h"
+#include "dns_rrl.h"
 #include "sweep_watchdog.h"
 #include "test_zone_slots.h"
 
@@ -1926,6 +1927,7 @@ static void test_snapshot_view_match_destinations(void) {
         }
         assert(snap && snap->view_count == 9 && snap->match_dst);
         assert(snap->match_dst[0] && !snap->views[0].match_aml && !snap->match_dst[8]);      /* `any` first: as not written */
+        for (int i = 0; i < 9; i++) assert(snap->views[i].rrl_scope == rrl_view_scope(snap->views[i].name) && snap->views[i].rrl_scope);   /* rate-limit: each view its accounts */
         bool done;
         MD_IS("127.0.0.1", "192.0.2.53", NULL, "vf");                  /* the acl */
         MD_IS("2001:db8::7", "2001:db8::53", NULL, "vf");

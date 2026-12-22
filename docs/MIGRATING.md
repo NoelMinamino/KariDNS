@@ -45,7 +45,7 @@ Read this first: if one point is a must for you, stop here.
 | `also-notify { 192.0.2.53 key k; }`, `notify yes\|no\|explicit` | the same |
 | `allow-notify`, `allow-query`, `allow-update`, `update-policy` | the same |
 | `view "v" { match-clients { office; }; match-destinations { 192.0.2.53; }; zone ...; };`, `in-view` | the same |
-| `rate-limit { responses-per-second 20; slip 2; exempt-clients { office; }; }` | the same; `nxdomains-per-second` and `errors-per-second` have no limit unless they are written (BIND: that of `responses-per-second`); not in a `view` (ignored with a warning) |
+| `rate-limit { responses-per-second 20; slip 2; exempt-clients { office; }; }` | the same; `nxdomains-per-second` and `errors-per-second` have no limit unless they are written (BIND: that of `responses-per-second`); also in a `view`, and each view counts apart, as in BIND |
 | `catalog-zones { zone "c.example" default-primaries {...}; };` | the same, in `options` or `view`; `default-primaries` is accepted and has no effect: the members come from the primaries of the catalog zone |
 | `logging { channel ...; category ...; }` | the same |
 | `rndc reload` / `reload zone` / `reconfig` | `karictl reload` / `karictl reload <zone>` / `karictl reconfig` |
@@ -60,7 +60,7 @@ Read this first: if one point is a must for you, stop here.
 - ANY: BIND answers all RRsets; KariDNS (`minimal-any yes`) answers `HINFO "RFC8482" ""` over TCP and an empty TC=1 over UDP without a valid server cookie. `minimal-any no;` gives the RRsets back over TCP.
 - A type RRSIG or NXNAME question is FORMERR with EDE 30 (as BIND 9.20.31 does).
 - `allow-transfer` has the same default in both: nobody. `dnssec-policy` and the rest of section 1.
-- Not implemented, ignored with a warning: `ixfr-from-differences`, `dnssec-policy`, `inline-signing`, `sortlist`, `rrset-order`, `allow-new-zones`, `allow-update-forwarding`, `statistics-channels`, and the options BIND 9.20 itself warns about or no longer has. Without an effect and without a warning: `transfer-format`, `max-journal-size`, `zone-statistics`, `tcp-clients`, `interface-interval`, `empty-zones-enable` and the options of a resolver.
+- Not implemented, ignored with a warning: `ixfr-from-differences`, `dnssec-policy`, `inline-signing`, `sortlist`, `rrset-order`, `allow-new-zones`, `allow-update-forwarding`, `statistics-channels`, `plugin`, `dlz` and `dyndb` (what the module did to the answers does not happen), and the options BIND 9.20 itself warns about or no longer has. Without an effect and without a warning: `transfer-format`, `max-journal-size`, `zone-statistics`, `tcp-clients`, `interface-interval`, `empty-zones-enable` and the options of a resolver.
 
 Before (`named.conf`) and after (`karidns.conf`); the zone files are not changed:
 

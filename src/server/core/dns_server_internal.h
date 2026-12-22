@@ -1002,6 +1002,7 @@ typedef struct view_snapshot {
   /* "database none;": the view takes no zone of the database.  Its elements of the registry are hidden (DBREG_SH_VIEW) and the lookup does not ask the store, which may have the zones of a
    * time when the view took them (zref_view_sid()) */
   bool db_none;
+  uint64_t rrl_scope;            /* rrl_view_scope(name): the rate-limit accounts of this view */
 } view_snapshot_t;
 
 /* ---- 0.7 store S3: the zone store is the directory of the database zones (design 2.2) ----

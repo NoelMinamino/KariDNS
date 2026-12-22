@@ -128,9 +128,9 @@ if grep -Fq -e "$ADMIN_PW" "$T/server.log" || grep -Eq 'Sunrise-Harbor|Maple-Anc
 grep -q "kdt_" "$T/server.log" && bad "the log holds a token" || ok "...and no token"
 grep -q "auth: admin logged in" "$T/server.log" && ok "logins are logged (user and address)" || bad "no login line in the log"
 grep -Eq '^.* error ' "$T/server.log" && bad "the server logged an error" "$(grep ' error ' "$T/server.log" | head -3)" || ok "the server logged no error"
-same "the actor row of the auth file is gone (nobody is writing)" "$(sqlite3 "$AUTH" 'SELECT count(*) FROM karidns_auth_actor')" 0
-[ "$(sqlite3 "$AUTH" "SELECT count(*) FROM karidns_auth_audit WHERE principal_name = 'admin'")" -gt 0 ] && ok "the changes of the administrator are in the audit of the auth file under its name" || bad "no audit row names the administrator"
-same "no password hash in the audit of the auth file" "$(sqlite3 "$AUTH" "SELECT count(*) FROM karidns_auth_audit WHERE before LIKE '%scrypt%' OR after LIKE '%scrypt%'")" 0
+same "the actor row of the auth file is gone (nobody is writing)" "$(sqlite3 -cmd ".timeout 10000" "$AUTH" 'SELECT count(*) FROM karidns_auth_actor')" 0
+[ "$(sqlite3 -cmd ".timeout 10000" "$AUTH" "SELECT count(*) FROM karidns_auth_audit WHERE principal_name = 'admin'")" -gt 0 ] && ok "the changes of the administrator are in the audit of the auth file under its name" || bad "no audit row names the administrator"
+same "no password hash in the audit of the auth file" "$(sqlite3 -cmd ".timeout 10000" "$AUTH" "SELECT count(*) FROM karidns_auth_audit WHERE before LIKE '%scrypt%' OR after LIKE '%scrypt%'")" 0
 
 echo
 echo "=== run_webadmin_test: $FAILS failed, $PASS passed ==="

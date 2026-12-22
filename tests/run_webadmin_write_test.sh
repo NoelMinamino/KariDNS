@@ -83,7 +83,7 @@ done
 for z in example other signed; do
     "$ZONE" import --no-config --sqlite3 "$DB" "$z.test" "$T/$z.test.zone" > "$T/import.out" 2>&1 && ok "$z.test is imported" || bad "import of $z" "$(cat "$T/import.out")"
 done
-sqlite3 "$DB" "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains WHERE name = 'signed.test'"
+sqlite3 -cmd ".timeout 10000" "$DB" "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains WHERE name = 'signed.test'"
 # the zone of the round trip (the text form of the records, item F): every kind of RDATA whose text is not its stored form
 "$ZONE" import --no-config --sqlite3 "$DB" rt.test "$ROOT/webadmin/test/rt.test.zone" > "$T/import.out" 2>&1 && ok "rt.test (the round trip zone) is imported" || bad "import of rt.test" "$(cat "$T/import.out")"
 chmod 666 "$DB"*
@@ -175,7 +175,7 @@ if [ "$BIG" -gt 0 ]; then
 fi
 # many zones, for the cost of the search in the zone list (zones with no records: the server was told nothing about them); ZONES=10000 for the measurement
 if [ "$ZONES" -gt 0 ]; then
-    awk -v n="$ZONES" 'BEGIN { print "BEGIN;"; for (i = 0; i < n; i++) printf "INSERT INTO domains (name, type) VALUES (\x27z%04d.bulk.test\x27, \x27NATIVE\x27);\n", i; print "COMMIT;" }' | sqlite3 "$DB" && ok "$ZONES empty zones are in the database" || bad "the empty zones"
+    awk -v n="$ZONES" 'BEGIN { print "BEGIN;"; for (i = 0; i < n; i++) printf "INSERT INTO domains (name, type) VALUES (\x27z%04d.bulk.test\x27, \x27NATIVE\x27);\n", i; print "COMMIT;" }' | sqlite3 -cmd ".timeout 10000" "$DB" && ok "$ZONES empty zones are in the database" || bad "the empty zones"
     chmod 666 "$DB"*
 fi
 
@@ -194,8 +194,8 @@ WEB=""
 grep -q "(a bug)" "$T/server.log" && bad "row level security refused what the API had allowed" "$(grep '(a bug)' "$T/server.log" | head -3)" || ok "the API never logged a disagreement with the database"
 grep -Eq '^[^ ]+ error ' "$T/server.log" && bad "the API logged an error" "$(grep ' error ' "$T/server.log" | head -3)" || ok "the API logged no error"
 if grep -Eq 'Sunrise-Harbor|Maple-Anchor|Granite-Pine|karidns_session=|\$scrypt\$|kdt_|zone_text|192\.0\.2\.77' "$T/server.log"; then bad "the log holds a password, cookie, hash, token or request data"; else ok "the log holds no password, cookie, hash, token or record data"; fi
-[ "$(sqlite3 "$DB" 'SELECT count(*) FROM karidns_audit_actor')" = 0 ] && [ "$(sqlite3 "$AUTH" 'SELECT count(*) FROM karidns_auth_actor')" = 0 ] && ok "no actor row is left in either file" || bad "an actor row is left"
-[ "$(sqlite3 "$DB" "SELECT count(*) FROM karidns_audit_log WHERE principal_name = 'dom' AND change_set IS NOT NULL")" -gt 0 ] && ok "the changes of the domain master are in the audit log under its name and a change set" || bad "no audit row names the domain master"
+[ "$(sqlite3 -cmd ".timeout 10000" "$DB" 'SELECT count(*) FROM karidns_audit_actor')" = 0 ] && [ "$(sqlite3 -cmd ".timeout 10000" "$AUTH" 'SELECT count(*) FROM karidns_auth_actor')" = 0 ] && ok "no actor row is left in either file" || bad "an actor row is left"
+[ "$(sqlite3 -cmd ".timeout 10000" "$DB" "SELECT count(*) FROM karidns_audit_log WHERE principal_name = 'dom' AND change_set IS NOT NULL")" -gt 0 ] && ok "the changes of the domain master are in the audit log under its name and a change set" || bad "no audit row names the domain master"
 grep -q "ERROR\|assertion\|Assertion" "$T/karidns.log" && bad "karidns logged an error" "$(grep 'ERROR\|ssertion' "$T/karidns.log" | head -3)" || ok "karidns logged no error"
 
 echo

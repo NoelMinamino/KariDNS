@@ -195,7 +195,7 @@ else
 fi
 
 # SQL behind the API's back: what the signer, a script or an operator with sqlite3 does
-printf '#!/bin/sh\nexec sqlite3 "%s"\n' "$DB" > "$T/sql.sh"
+printf '#!/bin/sh\nexec sqlite3 -cmd ".timeout 10000" "%s"\n' "$DB" > "$T/sql.sh"
 chmod 755 "$T/sql.sh"
 
 echo "-- the scenarios (webadmin/test/it_versions.mjs)"
@@ -220,8 +220,8 @@ WEB=""
 grep -q "(a bug)" "$T/server.log" && bad "row level security refused what the API had allowed" "$(grep '(a bug)' "$T/server.log" | head -3)" || ok "the API never logged a disagreement with the database"
 grep -Eq '^[^ ]+ error ' "$T/server.log" && bad "the API logged an error" "$(grep ' error ' "$T/server.log" | head -3)" || ok "the API logged no error"
 if grep -Eq 'Sunrise-Harbor|Maple-Anchor|karidns_session=|\$scrypt\$|kdt_|zone_text|192\.0\.2\.250' "$T/server.log"; then bad "the log holds a password, cookie, hash, token or request data"; else ok "the log holds no password, cookie, hash, token or record data"; fi
-[ "$(sqlite3 "$DB" 'SELECT count(*) FROM karidns_audit_actor')" = 0 ] && [ "$(sqlite3 "$AUTH" 'SELECT count(*) FROM karidns_auth_actor')" = 0 ] && ok "no actor row is left in either file" || bad "an actor row is left"
-[ "$(sqlite3 "$DB" "SELECT count(*) FROM karidns_zone_versions v JOIN domains d ON d.id = v.domain_id WHERE d.name = 'example.test' AND v.kind = 'rollback' AND v.rollback_of IS NOT NULL")" -ge 3 ] && ok "the rollbacks are versions of kind rollback with the version they restore" || bad "the rollback versions are not in the database"
+[ "$(sqlite3 -cmd ".timeout 10000" "$DB" 'SELECT count(*) FROM karidns_audit_actor')" = 0 ] && [ "$(sqlite3 -cmd ".timeout 10000" "$AUTH" 'SELECT count(*) FROM karidns_auth_actor')" = 0 ] && ok "no actor row is left in either file" || bad "an actor row is left"
+[ "$(sqlite3 -cmd ".timeout 10000" "$DB" "SELECT count(*) FROM karidns_zone_versions v JOIN domains d ON d.id = v.domain_id WHERE d.name = 'example.test' AND v.kind = 'rollback' AND v.rollback_of IS NOT NULL")" -ge 3 ] && ok "the rollbacks are versions of kind rollback with the version they restore" || bad "the rollback versions are not in the database"
 grep -q "ERROR\|assertion\|Assertion" "$T/karidns.log" && bad "karidns logged an error" "$(grep 'ERROR\|ssertion' "$T/karidns.log" | head -3)" || ok "karidns logged no error"
 
 echo
