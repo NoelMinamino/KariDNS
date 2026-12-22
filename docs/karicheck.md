@@ -17,13 +17,13 @@ KARICHECK(8)                   KariDNS Manual                   KARICHECK(8)
 ```sh
 karicheck conf [config_path]
 
-karicheck zones [config_path]
+karicheck zones [check options] [config_path]
 
-karicheck zone <domain> [config_path]
+karicheck zone [check options] <domain> [config_path]
 
-karicheck zone <domain> <zone_file_path>
+karicheck zone [check options] <domain> <zone_file_path>
 
-karicheck zone <domain> -
+karicheck zone [check options] <domain> -
 
 karicheck db [view] [config_path]
 
@@ -35,6 +35,8 @@ karicheck -v | --version
 
 karicheck -h | --help
 ```
+
+Check options: `-k` `-m` `-M` `-n` `-r` `-S` *fail*|*warn*|*ignore*, `-T` `-W` *warn*|*ignore*, `-i` *mode*, `-l` *ttl*, `-q` (see [ZONE CHECK OPTIONS](#zone-check-options)).
 
 ---
 
@@ -73,6 +75,61 @@ When `config_path` is omitted, `/usr/local/etc/karidns/karidns.conf` is used (or
 
 `-v`, `--version`
 : Print the version and exit.
+
+---
+
+## ZONE CHECK OPTIONS
+
+`zone` and `zones` take these options of BIND's `named-checkzone`, with its letters, values and meaning (compared with 9.20.31). They come after the command and before its other arguments; letters can be joined (`-qk fail`), a value can follow its letter directly (`-kfail`), `--` ends the options (for a domain that starts with `-`), and the last option of a kind counts. An option takes the place of the `check-*` option (or `max-zone-ttl`) of the configuration for this run, and changes its own check only: every other check stays as the configuration has it (except that `-m` also turns on the `named-checkzone` MX target traversal used by `-M`, so wildcard-CNAME / DNAME MX aliases are detected and MX records at or below a delegation are skipped).
+
+*fail* reports an error (exit status 1), *warn* a warning, *ignore* nothing.
+
+`-k` *fail*|*warn*|*ignore*
+: `check-names`: the owners of A, AAAA, A6, MX and WKS records and the names in NS, MX, SRV, SVCB / HTTPS, AFSDB, RT, A6, DSYNC, SOA and reverse-tree PTR records must be host names; the owners of MB and MG records and the names in SOA (RNAME), RP and MINFO records must be mailbox names. (`check-names` of the configuration without `-k` looks at fewer: see [VALIDATION CHECKS](#validation-checks).)
+
+`-m` *fail*|*warn*|*ignore*
+: `check-mx`: an MX target that is an IP address, with or without the final dot. With *fail* an MX target of the zone that has no address is an error too.
+
+`-M` *fail*|*warn*|*ignore*
+: `check-mx-cname`: an MX target that is a CNAME (also of a wildcard) or below a DNAME. With `-M`, `-m` or `-i` the MX target traversal matches `named-checkzone`: wildcard-CNAME and DNAME aliases are also checked, and MX records of names at or below a delegation are not looked at.
+
+`-n` *fail*|*warn*|*ignore*
+: An NS target that is an IP address, with or without the final dot.
+
+`-r` *fail*|*warn*|*ignore*
+: Records of an RRset that are different for DNSSEC but the same for plain DNS: AMTRELAY, HIP, IPSECKEY, LP or NSEC records that differ only in the case of a name. The same record twice is one record and is not reported. The option also turns `check-dup-records` of the configuration off, which reports the same record twice.
+
+`-S` *fail*|*warn*|*ignore*
+: `check-srv-cname`: an SRV target that is a CNAME (also of a wildcard) or below a DNAME. With `-S` or `-i` the SRV records of names at or below a delegation are not looked at, as in `named-checkzone`.
+
+`-T` *warn*|*ignore*
+: A name with SPF records (type 99) but no TXT record that starts with `v=spf1` (`zone.spf.no-txt`).
+
+`-W` *warn*|*ignore*
+: `check-wildcard`: an owner name with a `*` label that is not the first one.
+
+`-i` *full*|*full-sibling*|*local*|*local-sibling*|*none*
+: The integrity checks: the glue of delegations, the addresses of MX and SRV targets, and DS records at a name that is no delegation (error). *local* looks at the zone only. *full* also asks the resolver of the host (`getaddrinfo(3)`) for the MX and SRV targets the zone does not answer for (an alias is reported as `-M` / `-S` say, no address is a warning) and compares the glue with the addresses it gives (warnings; `zone.glue.mismatch`, and `zone.lookup.failed` when a look-up fails); an NS target outside the zone is not asked for, as in the source of `named-checkzone` (`checkns()`). Each name is asked for once in a run, one after the other, so the time a run takes grows with the number of different names whose servers do not answer (each costs the time-out of the resolver), as with `named-checkzone`. *full-sibling* and *local-sibling* do not ask for glue that lies below another delegation of the zone. *none* leaves all of it out, and with it `-M`, `-S` and `-T`; a target of the apex NS records in the zone needs an address with every mode.
+
+`-l` *ttl*
+: The highest TTL allowed, in seconds: a zone with a higher one is refused (exit status 1). The TTL of an RRset is the one of its first record. `0` means no limit. As in `named-checkzone` the value is a plain number without units (`0x` hexadecimal, a leading `0` octal).
+
+`-q`
+: No output, only the exit status. A usage error is still reported. Not together with `--json`.
+
+Defaults:
+
+| Option | `named-checkzone` | `karicheck zone <domain> <file>` | `karicheck zones`, `zone <domain> [config_path]` |
+|---|---|---|---|
+| `-k` `-m` `-n` `-r` `-T` `-W` | warn | warn | the `check-*` option of the configuration; no finding without one |
+| `-S` | warn | warn | `check-srv-cname`; warn without it |
+| `-M` | warn | an MX target that is itself a CNAME: fail; an alias through a wildcard or a DNAME: warn | `check-mx-cname`; fail without it |
+| `-i` | full | local, but a DS record at a name that is no delegation is not reported | the same, or `check-integrity` |
+| `-l` | none | none | `max-zone-ttl` |
+
+Differences from `named-checkzone`: `karicheck` asks the DNS only with `-i full` or `-i full-sibling`; a usage error exits with 2 (`named-checkzone`: 1); a value that `-W` does not have, and a negative, empty or too large `-l`, are usage errors (`named-checkzone` ignores them); an NS target that is a CNAME is an error with every mode of `-i`. An address written without the final dot (`-m`, `-n`) is recognized in the expanded name, not in the text of the file: `192.0.2.1.ex.test.` written in full in the zone `ex.test` is reported too, and `192.0.2.1` after `$ORIGIN 10.ex.test.` is not (the name is then `192.0.2.1.10.ex.test.`).
+
+A target in the RFC 3597 form (`MX \# ...`, a tinydns `:` line) is followed as the same record in text form (`-M`, `-S`, `-i`); as in `named-checkzone`, `-k`, `-m` (the address) and `-n` do not look at the names in such RDATA.
 
 ---
 
@@ -124,7 +181,7 @@ When `config_path` is omitted, `/usr/local/etc/karidns/karidns.conf` is used (or
    - SOA timers (warnings): a retry interval longer than the refresh interval (RFC 1912 §2.2: retry is a fraction of refresh), an expire time shorter than refresh + retry (a secondary that misses one refresh would expire the zone before it retries) or not greater than the minimum (RFC 1912 §2.2: expire "must be greater than the minimum and retry intervals"), and a TTL of negative answers, min(SOA TTL, minimum) (RFC 2308 §5), above 7 days (BIND truncates max-ncache-ttl to 7 days; RFC 1912 §2.2 calls a minimum of 1-5 days typical)
    - Meta-types (e.g. `OPT`, `TSIG`, `AXFR`) must not appear in zone data
    - PowerDNS ALIAS and LUA records (TYPE65401 / TYPE65402 of CLASS IN, see karidns(8) "POWERDNS ALIAS AND LUA RECORDS"): an ALIAS name that also owns an A or AAAA RRset, an ALIAS in a zone with DNSKEY, RRSIG, NSEC, NSEC3 or NSEC3PARAM records, and malformed ALIAS / LUA RDATA are errors (the server does not load such a zone); an `[INFO]` line counts the ALIAS records (A and AAAA at those names are NODATA unless an `alias-resolver` is configured), and a warning says that LUA records are kept for transfers and never answered
-   - The `check-*` options of the zone's configuration set the severity of some of the findings above and add checks that report nothing without them (karidns(8) "BIND option values"): `check-integrity` (the glue of delegations and the MX / SRV addresses; `no` skips them), `check-mx-cname` (an MX target that is a CNAME: error without the option), `check-srv-cname` (warning without the option), `check-wildcard` (a `*` label that is not the first), `check-dup-records` (the same RR twice), `check-mx` (an MX target that is an IP address) and `check-names` (host names of A, AAAA and MX owners and of NS, MX, SRV and SOA MNAME targets). The size limits `max-records`, `max-records-per-type`, `max-types-per-name` and `max-zone-ttl` (primary zones) are errors here because the server does not load such a zone. `karicheck db` passes the options-level severities to `karidns-dbloader --check --zone-checks`.
+   - The `check-*` options of the zone's configuration set the severity of some of the findings above and add checks that report nothing without them (karidns(8) "BIND option values"; the options of [ZONE CHECK OPTIONS](#zone-check-options) replace them, and a zone file checked without a configuration has the defaults given there): `check-integrity` (the glue of delegations and the MX / SRV addresses; `no` skips them), `check-mx-cname` (an MX target that is a CNAME: error without the option), `check-srv-cname` (warning without the option), `check-wildcard` (a `*` label that is not the first), `check-dup-records` (the same RR twice), `check-mx` (an MX target that is an IP address) and `check-names` (host names of A, AAAA and MX owners and of NS, MX, SRV and SOA MNAME targets). The size limits `max-records`, `max-records-per-type`, `max-types-per-name` and `max-zone-ttl` (primary zones) are errors here because the server does not load such a zone. `karicheck db` passes the options-level severities to `karidns-dbloader --check --zone-checks`.
    - Every record must be serializable to wire format
    - A name with two different CNAME records, or two different DNAME records, is an error (`zone.pdns-types`; BIND: "multiple RRs of singleton type"); the same RR twice, and records that tinydns locations or `$LOCATION-TAG` / `$ECS-SUBNET-TAG` tags keep apart, are not
    - Zone file syntax that BIND also refuses: a `$` word that is not a directive, `$ORIGIN` without a name, a record line that starts with a blank before any record ("no current owner name"), a `\DDD` escape above 255, `\000` in a field that is not a TXT string, an entry of a `$LOCATION-TAG` / `$ECS-SUBNET-TAG` definition that is not an address or CIDR, a `\` before the end of a line outside quotes (it does not continue the entry: RFC 1035 §5.1), fields after the last one of a type with a fixed number of fields (`x MX 10 a b`: `extra input text`) or after the value of `$TTL` / `$ORIGIN` / `$INCLUDE`, a quoted string where a name, a number or an address is (`x CNAME "a"`), an AMTRELAY of type 0 without the relay `.`, an RRSIG signer with more labels than the Labels field; in tinydns data a TTL that is not decimal digits and more than 4096 `%` location lines
@@ -480,6 +537,9 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.zonemd.not-apex` | warning | a ZONEMD record is not at the zone apex |
 | `zone.zonemd.fields` | warning | a ZONEMD record has fewer than four fields |
 | `zone.glue.missing` | warning | an in-bailiwick NS target of a delegation has no A or AAAA record (glue) |
+| `zone.glue.mismatch` | warning | the glue of a delegation and the addresses the DNS gives for the name server differ (-i full, full-sibling) |
+| `zone.lookup.failed` | warning | the DNS look-up of an NS, MX or SRV target failed, so the target was not checked (-i full, full-sibling) |
+| `zone.ns.address` | warning | an NS target is an IP address |
 | `zone.ns.no-address` | error | an in-zone target of the apex NS RRset has no A or AAAA record |
 | `zone.target.no-address` | warning | an in-bailiwick MX, SRV or similar target has no A or AAAA record |
 | `zone.cname.coexists` | error | a CNAME shares its name with other record types |
@@ -493,6 +553,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.wildcard.non-terminal` | warning | an owner name contains a wildcard that is not the leftmost label |
 | `zone.dup-records` | warning | an RRset has duplicate records |
 | `zone.mx.address` | warning | an MX target is an IP address |
+| `zone.spf.no-txt` | warning | a name has SPF records (type 99) but no TXT record that starts with v=spf1 |
 | `zone.names.owner` | error | an owner name is not a valid host name (check-names) |
 | `zone.names.target` | error | a name in record data is not a valid host name (check-names) |
 | `zone.nsec3param.not-apex` | warning | an NSEC3PARAM is not at the zone apex |
@@ -688,7 +749,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 : Problems found: unreadable file, syntax error or validation error (a ZONEMD digest mismatch is a warning). `db`: an error in the database or its data, a database that cannot be read with the rights of the loader, or a loader that is not installed (`DB support is not installed`).
 
 `2`
-: Usage error (a missing or unknown command, missing or too many arguments; the usage text goes to standard error). Nothing was checked. Before this release a usage error exited with 1. With `--json` the document holds the usage error (`usage.*`) and nothing is written to standard error.
+: Usage error (a missing or unknown command, missing or too many arguments, an unknown option or a bad value of one; the usage text goes to standard error). Nothing was checked. Before this release a usage error exited with 1. With `--json` the document holds the usage error (`usage.*`) and nothing is written to standard error.
 
 ---
 
@@ -712,6 +773,14 @@ karicheck zone example.com /usr/local/etc/karidns/karidns.conf
 ### Validate a Specific Master Zone Standalone
 ```sh
 karicheck zone example.com master/example.com.zone
+```
+
+### Check a Zone as `named-checkzone` Does
+```sh
+karicheck zone -M warn -i full example.com master/example.com.zone
+karicheck zone -k fail -m fail -n fail -i local -l 86400 example.com master/example.com.zone
+karicheck zone -q example.com master/example.com.zone && echo valid
+karicheck zones -k warn -r fail /usr/local/etc/karidns/karidns.conf
 ```
 
 ### Check the Zones of a Database
