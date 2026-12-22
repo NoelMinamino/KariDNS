@@ -116,7 +116,10 @@ fail\fR), a value can follow its letter directly (\fB\-kfail\fR), \fB\-\-\fR
 ends the options (for a domain that starts with \fB\-\fR), and the last option
 of a kind counts. An option takes the place of the \fBcheck\-*\fR option (or
 \fBmax\-zone\-ttl\fR) of the configuration for this run, and changes its own
-check only: every other check stays as the configuration has it.
+check only: every other check stays as the configuration has it (except that
+\fB\-m\fR also turns on the \fBnamed\-checkzone\fR MX target traversal used by
+\fB\-M\fR, so wildcard-CNAME / DNAME MX aliases are detected and MX records at
+or below a delegation are skipped).
 .PP
 \fIfail\fR reports an error (exit status 1), \fIwarn\fR a warning, \fIignore\fR
 nothing.
@@ -135,8 +138,9 @@ too.
 .TP 8
 \fB\-M\fR \fIfail\fR|\fIwarn\fR|\fIignore\fR
 \fBcheck\-mx\-cname\fR: an MX target that is a CNAME (also of a wildcard) or
-below a DNAME. With \fB\-M\fR, \fB\-m\fR or \fB\-i\fR the MX records of names at
-or below a delegation are not looked at, as in \fBnamed\-checkzone\fR.
+below a DNAME. With \fB\-M\fR, \fB\-m\fR or \fB\-i\fR the MX target traversal
+matches \fBnamed\-checkzone\fR: wildcard-CNAME and DNAME aliases are also
+checked, and MX records of names at or below a delegation are not looked at.
 .TP 8
 \fB\-n\fR \fIfail\fR|\fIwarn\fR|\fIignore\fR
 An NS target that is an IP address, with or without the final dot.
@@ -149,8 +153,9 @@ turns \fBcheck\-dup\-records\fR of the configuration off, which reports the same
 record twice.
 .TP 8
 \fB\-S\fR \fIfail\fR|\fIwarn\fR|\fIignore\fR
-\fBcheck\-srv\-cname\fR: as \fB\-M\fR, for SRV targets and records (with
-\fB\-S\fR or \fB\-i\fR).
+\fBcheck\-srv\-cname\fR: an SRV target that is a CNAME (also of a wildcard) or
+below a DNAME. With \fB\-S\fR or \fB\-i\fR the SRV records of names at or below
+a delegation are not looked at, as in \fBnamed\-checkzone\fR.
 .TP 8
 \fB\-T\fR \fIwarn\fR|\fIignore\fR
 A name with SPF records (type 99) but no TXT record that starts with

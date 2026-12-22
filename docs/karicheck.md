@@ -80,7 +80,7 @@ When `config_path` is omitted, `/usr/local/etc/karidns/karidns.conf` is used (or
 
 ## ZONE CHECK OPTIONS
 
-`zone` and `zones` take these options of BIND's `named-checkzone`, with its letters, values and meaning (compared with 9.20.31). They come after the command and before its other arguments; letters can be joined (`-qk fail`), a value can follow its letter directly (`-kfail`), `--` ends the options (for a domain that starts with `-`), and the last option of a kind counts. An option takes the place of the `check-*` option (or `max-zone-ttl`) of the configuration for this run, and changes its own check only: every other check stays as the configuration has it.
+`zone` and `zones` take these options of BIND's `named-checkzone`, with its letters, values and meaning (compared with 9.20.31). They come after the command and before its other arguments; letters can be joined (`-qk fail`), a value can follow its letter directly (`-kfail`), `--` ends the options (for a domain that starts with `-`), and the last option of a kind counts. An option takes the place of the `check-*` option (or `max-zone-ttl`) of the configuration for this run, and changes its own check only: every other check stays as the configuration has it (except that `-m` also turns on the `named-checkzone` MX target traversal used by `-M`, so wildcard-CNAME / DNAME MX aliases are detected and MX records at or below a delegation are skipped).
 
 *fail* reports an error (exit status 1), *warn* a warning, *ignore* nothing.
 
@@ -91,7 +91,7 @@ When `config_path` is omitted, `/usr/local/etc/karidns/karidns.conf` is used (or
 : `check-mx`: an MX target that is an IP address, with or without the final dot. With *fail* an MX target of the zone that has no address is an error too.
 
 `-M` *fail*|*warn*|*ignore*
-: `check-mx-cname`: an MX target that is a CNAME (also of a wildcard) or below a DNAME. With `-M`, `-m` or `-i` the MX records of names at or below a delegation are not looked at, as in `named-checkzone`.
+: `check-mx-cname`: an MX target that is a CNAME (also of a wildcard) or below a DNAME. With `-M`, `-m` or `-i` the MX target traversal matches `named-checkzone`: wildcard-CNAME and DNAME aliases are also checked, and MX records of names at or below a delegation are not looked at.
 
 `-n` *fail*|*warn*|*ignore*
 : An NS target that is an IP address, with or without the final dot.
@@ -100,7 +100,7 @@ When `config_path` is omitted, `/usr/local/etc/karidns/karidns.conf` is used (or
 : Records of an RRset that are different for DNSSEC but the same for plain DNS: AMTRELAY, HIP, IPSECKEY, LP or NSEC records that differ only in the case of a name. The same record twice is one record and is not reported. The option also turns `check-dup-records` of the configuration off, which reports the same record twice.
 
 `-S` *fail*|*warn*|*ignore*
-: `check-srv-cname`: as `-M`, for SRV targets and records (with `-S` or `-i`).
+: `check-srv-cname`: an SRV target that is a CNAME (also of a wildcard) or below a DNAME. With `-S` or `-i` the SRV records of names at or below a delegation are not looked at, as in `named-checkzone`.
 
 `-T` *warn*|*ignore*
 : A name with SPF records (type 99) but no TXT record that starts with `v=spf1` (`zone.spf.no-txt`).
