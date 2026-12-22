@@ -9,7 +9,7 @@ import { badRequest } from './errors.js';
 import { shape } from './validate.js';
 import { contentProblem, recordType, hostName } from './changes.js';
 import { canonicalOwner } from './names.js';
-import { isDnssecType, canonType } from './perm.js';
+import { isDnssecType, isZonemdType, canonType } from './perm.js';
 
 export const MAX_TEMPLATE_RECORDS = 1000;
 export const TEMPLATE_NAME = /^[A-Za-z0-9][A-Za-z0-9._+:-]*$/;
@@ -50,6 +50,7 @@ function recordOf(r, i, types) {
   // (TYPE6 is the SOA too: canonType, gemini audit F-70)
   if (canonType(type) === 'SOA') throw badRequest('the SOA of a zone made from a template comes from the soa fields', `${at}/type`);
   if (isDnssecType(type)) throw badRequest('DNSSEC records are the signer\'s: they are not in a template', `${at}/type`);
+  if (isZonemdType(type)) throw badRequest('ZONEMD is made by the signer or comes with a zone file: it is not in a template', `${at}/type`);
   const why = contentProblem(r.content);
   if (why) throw badRequest(why, `${at}/content`);
   return { owner, type, ttl: r.ttl ?? null, content: r.content };

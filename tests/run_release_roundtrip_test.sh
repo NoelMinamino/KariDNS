@@ -9,7 +9,7 @@
 #      export of the zone equals the zone file that was imported (SOA aside);
 #   5. the AXFR of `karidns` (dag) is the same set of records as `karidns-zone export` of the database, both brought into one canonical form (absolute
 #      lower-case names, TTL, class, type, RDATA; sorted), after the change and after the rollback;
-#   6. (SQLite3) `karidns-signer` signs another zone of the database by a key request (BIND's dnssec-keygen / dnssec-signzone): the database holds the
+#   6. (SQLite3) `karidns-signer` signs another zone of the database by a key request (karidns-signzone, 0.8: no BIND tool): the database holds the
 #      RRSIGs and the metadata PRESIGNED, and the server answers with RRSIG records when asked with +dnssec.
 # SQLite3: the API runs with the restricted control key (allow-commands { reload-zone; }) and reloads through karictl.  PostgreSQL: the API role with row
 # level security, the check role, the reload requests of the commit runs (as tests/run_webadmin_write_pg_test.sh); no signer part there (tests/run_signer_pg_test.sh).
@@ -24,6 +24,7 @@ cd "$ROOT" || exit 1
 NODE=${NODE:-node}
 ZONE=${ZONE:-$ROOT/karidns-zone}
 KARICHECK=${KARICHECK:-$ROOT/karicheck}
+SIGNZONE=${SIGNZONE:-$ROOT/karidns-signzone}
 KARIDNS=${KARIDNS:-$ROOT/karidns}
 LOADER=${LOADER:-$ROOT/karidns-dbloader}
 for v in ZONE KARICHECK KARIDNS LOADER; do eval "p=\$$v"; case $p in /*) ;; *) eval "$v=$ROOT/\${p#./}" ;; esac; done
@@ -310,10 +311,10 @@ EOF
     stop_all
 }
 
-# the signer on the SQLite3 database: another zone of the same database, a key request, BIND's tools
+# the signer on the SQLite3 database: another zone of the same database, a key request, karidns-signzone
 phase_signer() {
     echo "-- SQLite3: karidns-signer"
-    for t in dnssec-keygen dnssec-signzone dnssec-verify; do command -v $t >/dev/null 2>&1 || { echo "SKIP: $t is not installed (the signer part)"; return 0; }; done
+    [ -x "$SIGNZONE" ] || { echo "SKIP: $SIGNZONE is not built (the signer part)"; return 0; }
     cat > "$P/signer.conf" <<EOF
 database = sqlite3
 sqlite-file = $DB
@@ -323,7 +324,7 @@ workers = 1
 karidns-zone = $ZONE
 karicheck = $KARICHECK
 karictl = $ROOT/karictl
-bind-tools = $(dirname "$(command -v dnssec-signzone)")
+karidns-signzone = $SIGNZONE
 validity = 1h
 refresh = 20m
 jitter = 2m

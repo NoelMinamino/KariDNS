@@ -11,6 +11,7 @@ optional ZONEMD) and checks a signed zone, with the options and defaults of BIND
 karidns\-signzone keygen \-a ALG [options] <zone>
 karidns\-signzone key import [\-\-json] <K*.private> [<K*.key>]
 karidns\-signzone key export \-\-flags 256|257 [\-\-dir DIR] [\-\-json] <zone> <key\-text\-file|\->
+karidns\-signzone key dnskey \-\-keys\-fd N
 karidns\-signzone dsfromkey [options] <keyfile>
 karidns\-signzone dsfromkey [options] \-f <zonefile|\-> [<zone>]
 karidns\-signzone dsfromkey [options] \-s [\-K <dir>] <zone>
@@ -195,7 +196,10 @@ say). The named key signs, and is published with \fB\-S\fR.
 from an \fBinherited descriptor\fR: \fB\-\-keys\-fd N\fR (N is 3 or more; a
 karidns extension). The descriptor holds records, each \fBFLAGS ACTIVE PUBLISHED
 LENGTH\fR and a line feed, then LENGTH octets of key text and a line feed. No
-key file is written anywhere.
+key file is written anywhere. The keys of the descriptor are \fBkeys named\fR,
+as key files on the command line are: with no key argument the private keys of
+the zone's other DNSKEYs are not looked for in the key directory (that is what
+\fBkaridns\-signer(8)\fR does: it names every key that signs).
 .PP
 The flags of a key must be 256 or 257 (and 384, 385 when it is revoked): the
 Zone Key bit must be set (RFC 4034 section 2.1.1) and no other bit than the SEP
@@ -257,13 +261,14 @@ the key directory (to open key files below it), the DS directory (\fBdsset\-\fR
 files are made as temporary files first and renamed). The parsing of the zone
 text, the signing, the check and the writing then run in the sandbox, with the
 descriptors limited by \fBcap_rights_limit()\fR. A fault in the parser cannot
-open a file or a socket while the keys are in memory. The JSON result of
-\fBsign\fR and \fBverify\fR says \fB"sandbox":"capsicum"\fR there and
-\fB"none"\fR elsewhere (Linux and macOS have no sandbox here; the program builds
-there for the unit tests and for use on a trusted host). \fBselftest\-sandbox\fR
-enters the sandbox and tries to open a file (it must fail). A zone that has an
-\fB$INCLUDE\fR line is parsed twice, once before the sandbox, to know which
-files to read.
+open a file or a socket while the keys are in memory. \fBkey dnskey\fR (0.8)
+reads its descriptor whole, then parses the key texts in the sandbox too. The
+JSON result of \fBsign\fR and \fBverify\fR, and every line of \fBkey dnskey\fR,
+says \fB"sandbox":"capsicum"\fR there and \fB"none"\fR elsewhere (Linux and
+macOS have no sandbox here; the program builds there for the unit tests and for
+use on a trusted host). \fBselftest\-sandbox\fR enters the sandbox and tries to
+open a file (it must fail). A zone that has an \fB$INCLUDE\fR line is parsed
+twice, once before the sandbox, to know which files to read.
 .SH COMMANDS
 .SS keygen
 .RS 2
@@ -305,6 +310,23 @@ file) and writes the key text, as the \fBcontent\fR column of the PowerDNS table
 \fBcryptokeys\fR keeps it: the timing lines are \fBnot kept\fR and are listed on
 standard error. \fBkey export\fR writes the BIND files from the key text, for
 BIND tools (an oracle, a way back).
+.PP
+\fBkey dnskey \-\-keys\-fd N\fR reads the records of a key descriptor (the form
+of \fBsign \-\-keys\-fd\fR) and prints one JSON object per record, in their
+order: \fB{"algorithm":A,"tag":T,"flags":F,"warnings":W,"dnskey":"F 3 A
+BASE64","sandbox":S}\fR (the DNSKEY RDATA in presentation form and the key tag
+of RFC 4034 appendix B), or \fB{"error":"...","sandbox":S}\fR for a key that
+cannot be read (an algorithm that is refused, a broken text, algorithm 18
+without OpenSSL 3.5, flags without the Zone Key bit or with another bit than SEP
+and REVOKE). The message never holds key material. Exit status 0 when every
+record could be framed; a descriptor that is not records is an
+error. \fBkaridns\-signer\fR uses it for the DNSKEY RRset of a zone and the key
+tags of its keys, so that Node does no key arithmetic. The key text comes from
+the database (\fBcryptokeys.content\fR): the descriptor is read whole, the key
+types of every algorithm are fetched from OpenSSL, and the records are parsed in
+capability mode, as \fBsign\fR parses the zone (FreeBSD; \fBS\fR is
+\fB"capsicum"\fR, elsewhere and in the coverage and sanitizer builds
+\fB"none"\fR).
 .SS dsfromkey
 .RS 2
 .nf

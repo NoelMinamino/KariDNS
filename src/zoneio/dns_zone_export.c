@@ -11,6 +11,7 @@
 #include "dns_zone_export.h"
 #include "dns_pdns_reader.h"
 #include "dns_zone_rows.h"
+#include "dns_zone_changes.h"
 
 struct zx_s {
     const db_driver_t *drv;
@@ -313,14 +314,19 @@ static void zx_add_sig_line(zx_text_t *b, const db_record_row_t *r) {
     zx_text_add(b, "\n", 1);
 }
 
+/* ZONEMD (RFC 8976): in a zone the signer signs, it is the signer's (karidns-signer's option zonemd makes it after the signature, from the whole signed zone; one the signer did
+ * not make is wrong after its next signature).  ZX_PLAIN_CHAIN leaves it and the RRSIG over it out (the signer makes both again), ZX_PLAIN_DNSSEC leaves it out.  Also written
+ * TYPE63, TYPE063, ... (zc_type_is_zonemd). */
+
 static bool zx_skip_row(const zx_feed_t *f, const db_record_row_t *r) {
     const char *t = r->type;
     unsigned plain = f->plain;
     if (!plain || !t) return false;
+    if (zc_type_is_zonemd(t)) return true;
     if (plain == ZX_PLAIN_CHAIN) {
         char w[16];
         if (strcasecmp(t, "RRSIG") != 0) return zx_chain_type(t);
-        if (!zx_covers_chain(r, w, sizeof(w))) return false;
+        if (!zx_covers_chain(r, w, sizeof(w))) return zc_type_is_zonemd(w);
         /* review Z-6: the line is written from the row as it is, and "(int)ttl" made a TTL above 2^31 - 1 negative.  Such a row goes to the
          * reader instead, which refuses the zone with its reason (PDNS_MAX_TTL), as it does for any other row */
         if (!r->ttl_null && (r->ttl < 0 || r->ttl > (int64_t)PDNS_MAX_TTL)) return false;

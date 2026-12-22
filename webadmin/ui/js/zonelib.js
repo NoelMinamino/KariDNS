@@ -5,6 +5,8 @@ import { enc } from './api.js';
 
 // the types a zone's signer makes; a change set never takes them (D-SIGNER).  The list of lib/perm.js.
 export const DNSSEC_TYPES = new Set(['RRSIG', 'NSEC', 'NSEC3', 'NSEC3PARAM', 'DNSKEY', 'CDS', 'CDNSKEY']);
+// ZONEMD (RFC 8976), also as TYPE63: no change set takes it in any zone (0.8; lib/perm.js isZonemdType): the signer makes it, a zone file brings it
+export const isZonemd = (t) => /^(ZONEMD|TYPE0*63)$/i.test(String(t));
 
 // T-2: the two kinds of a primary zone, whose names (PowerDNS's) do not say what they are.  KariDNS serves both the same way (the records table); for PowerDNS on
 // the same database NATIVE is copied by the database's replication, MASTER is sent with NOTIFY and AXFR.  -> the label of a kind (its value is the name).
@@ -84,7 +86,7 @@ function grantAllows(g, z, n, t, ttl) {
   const sfx = g.suffix ? lower(stripDot(g.suffix)) : null;
   if (g.role === 'subdomain_master' && sfx !== null && !(n === sfx || n.endsWith(`.${sfx}`))) return false;
   if (WILDCARD.test(n) && !p.allow_wildcard) return false;
-  if (!p.allowed_types.includes(t) || DNSSEC_TYPES.has(t)) return false;
+  if (!p.allowed_types.includes(t) || DNSSEC_TYPES.has(t) || isZonemd(t)) return false;
   if (ttl < p.ttl_min || ttl > p.ttl_max) return false;
   if (t === 'NS' && n !== z && !p.allow_delegation) return false;
   if (t === 'DNAME' && !p.allow_dname) return false;
@@ -107,7 +109,7 @@ export function policyReason(grants, zone, name, type, ttl) {
   return 'policy';
 }
 
-// Why this RRset of a page is shown but not edited, or null when it can be: 'zone-kind', 'presigned', 'dnssec', 'cut' (the service gave only its first records), 'tagged', 'soa' (edited in its own form), 'no-text' (a
+// Why this RRset of a page is shown but not edited, or null when it can be: 'zone-kind', 'presigned', 'dnssec', 'zonemd', 'cut' (the service gave only its first records), 'tagged', 'soa' (edited in its own form), 'no-text' (a
 // record has no text form, G2), 'disabled' (a record is switched off), 'unknown-type', or what policyReason says.  zone: the document of GET .../zones/{zone}; types:
 // the list of GET /version (null when the service did not say).
 export function editReason(rr, zone, types) {
@@ -115,6 +117,7 @@ export function editReason(rr, zone, types) {
   if (zone.presigned && !zone.signer) return 'presigned';
   const type = String(rr.type).toUpperCase();
   if (DNSSEC_TYPES.has(type)) return 'dnssec';
+  if (isZonemd(type)) return 'zonemd';
   if (rr.cut === true) return 'cut';
   if (rr.tagged === true) return 'tagged';
   if (type === 'SOA') return 'soa';
@@ -138,9 +141,9 @@ export function ttlRange(grants) {
   return ps.length === 0 ? null : [Math.min(...ps.map((p) => p.ttl_min)), Math.max(...ps.map((p) => p.ttl_max))];
 }
 
-// the types a person may choose for a new RRset: the service's list without the DNSSEC types and the SOA, narrowed to the policy of the grants when there is one
+// the types a person may choose for a new RRset: the service's list without the DNSSEC types, ZONEMD and the SOA, narrowed to the policy of the grants when there is one
 export function addableTypes(types, grants) {
-  const base = Array.isArray(types) ? types.filter((t) => !DNSSEC_TYPES.has(t) && t !== 'SOA') : [];
+  const base = Array.isArray(types) ? types.filter((t) => !DNSSEC_TYPES.has(t) && !isZonemd(t) && t !== 'SOA') : [];
   const allowed = new Set((grants ?? []).flatMap((g) => g.policy?.allowed_types ?? []));
   return allowed.size === 0 ? base : base.filter((t) => allowed.has(t));
 }

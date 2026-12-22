@@ -335,7 +335,7 @@ export async function memberRemove(ctx) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- policies
-const META_TYPES = new Set(['RRSIG', 'NSEC', 'NSEC3', 'NSEC3PARAM', 'DNSKEY', 'CDS', 'CDNSKEY', 'ANY', 'AXFR', 'IXFR', 'OPT', 'TSIG', 'TKEY', 'MAILA', 'MAILB']);
+const META_TYPES = new Set(['RRSIG', 'NSEC', 'NSEC3', 'NSEC3PARAM', 'DNSKEY', 'CDS', 'CDNSKEY', 'ZONEMD', 'ANY', 'AXFR', 'IXFR', 'OPT', 'TSIG', 'TKEY', 'MAILA', 'MAILB']);
 const TTL = { type: 'int', min: 0, max: 2147483647 };
 const POLICY = {
   name: { type: 'string', min: 1, max: 255 },
@@ -349,12 +349,12 @@ const POLICY = {
   max_rr: { type: 'int', min: 0, max: 1000000000, nullable: true },
 };
 
-// the types of a policy: upper case, once each, none of the DNSSEC types (the signer owns them) and none of the meta types, also not as TYPEnnn (the database checks again)
+// the types of a policy: upper case, once each, none of the DNSSEC types and no ZONEMD (the signer owns them; 0.8) and none of the meta types, also not as TYPEnnn (the database checks again)
 function policyTypes(list) {
   const out = [...new Set(list.map((t) => t.toUpperCase()))].sort();
   out.forEach((t, i) => {
-    if (META_TYPES.has(t) || /^TYPE0*(2|6|39|46|47|48|50|51|59|60)$/.test(t)) {
-      throw new ApiError(400, 'bad-request', `${t} cannot be in a policy: the DNSSEC types belong to the signer and the meta types are no data`, { errors: [{ code: 'bad-request', severity: 'error', text: `${t} cannot be in a policy`, pointer: `/allowed_types/${i}` }] });
+    if (META_TYPES.has(t) || /^TYPE0*(2|6|39|46|47|48|50|51|59|60|63)$/.test(t)) {
+      throw new ApiError(400, 'bad-request', `${t} cannot be in a policy: the DNSSEC types and ZONEMD belong to the signer and the meta types are no data`, { errors: [{ code: 'bad-request', severity: 'error', text: `${t} cannot be in a policy`, pointer: `/allowed_types/${i}` }] });
     }
   });
   return out;

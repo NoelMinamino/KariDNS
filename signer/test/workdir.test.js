@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { checkWorkDir, wipeFile, wipeDir, makeZoneDir, writeSecret, wipeStale } from '../lib/workdir.js';
+import { checkWorkDir, wipeFile, wipeDir, makeZoneDir, wipeStale } from '../lib/workdir.js';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ks-wd-'));
 const rm = (d) => fs.rmSync(d, { recursive: true, force: true });
@@ -110,16 +110,6 @@ test('a name that exists is skipped', () => {
     fs.mkdirSync(path.join(d, `x.test.${process.pid}.${n + 1}`));
     const b = makeZoneDir(d, 'x.test');
     assert.equal(path.basename(b), `x.test.${process.pid}.${n + 2}`);
-  } finally { rm(d); }
-});
-
-test('secrets are written exclusively with mode 0600', () => {
-  const d = tmp();
-  try {
-    const f = path.join(d, 'k');
-    writeSecret(f, 'data');
-    if (process.platform !== 'win32') assert.equal(fs.statSync(f).mode & 0o777, 0o600);
-    assert.throws(() => writeSecret(f, 'again'), /EEXIST/);
   } finally { rm(d); }
 });
 

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { setTimeout as sleepMs } from 'node:timers/promises';
 import { loadConfig, validate } from './config.js';
 import { tools } from './argv.js';
+import { keyRecords, parseKeyInfo } from './keys.js';
 import { runChild, clip } from '../../node/lib/run.js';
 import { createLogger } from '../../node/lib/log.js';
 import { checkWorkDir, wipeStale } from './workdir.js';
@@ -22,8 +23,8 @@ export const USAGE = `Usage: karidns-signer [-c config] [--check]
        karidns-signer --version | -h | --help
 
 Keeps the zones of a KariDNS database (PostgreSQL or SQLite3) signed: zones with the metadata X-KARIDNS-SIGNER = 1 are signed again when their
-signatures near their end and when someone changes them, and the key requests in karidns_key_requests are answered.  It runs BIND's
-dnssec-keygen and dnssec-signzone, karidns-zone (export, import --signer) and karicheck; the zone data never goes through this program.
+signatures near their end and when someone changes them, and the key requests in karidns_key_requests are answered.  It runs
+karidns-signzone (keygen, key dnskey, sign), karidns-zone (export, import --signer) and karicheck; the zone data never goes through this program.
 
   -c, --config FILE   the configuration file (default ${DEFAULT_CONFIG})
       --check         read the configuration, check the permissions of the files and the versions of the tools, and exit (0 = fine, 1 = a problem)
@@ -63,12 +64,57 @@ export function sqliteModeProblem(file, stat = fs.statSync) {
   return `sqlite-file ${file} has mode ${mode}: other users can read the signing keys in it; remove their access: chmod o-rwx ${file}`;
 }
 
-// --check: the permissions of the files and the tools' versions.  Returns { problems, notes, warnings }.
-export async function checkSetup(config, { run = runChild, st = {}, nodeVersion = process.versions.node, readPrivate = readPrivateFile } = {}) {
+// The key of the example of draft-westerbaan-dnssec-mldsa-04 section 6 (the 32-octet seed 0x00..0x1f: a published test vector, no secret) with the key tag the draft gives
+// its DNSKEY (flags 257): --check asks karidns-signzone for it, so the answer says whether algorithm 18 works where the signer runs (OpenSSL 3.5 or later) and is right.
+export const MLDSA44_PROBE = { flags: 257, active: false, published: true, tag: 59829,
+  content: 'Private-key-format: v1.3\nAlgorithm: 18 (MLDSA44)\nPrivateKey: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n' };
+
+// PostgreSQL (0.8): the row level security policies of the signer's role on records must let it insert and delete ZONEMD rows (RFC 8976; zonemd = sha384 / sha512):
+// db/karidns_ext.pgsql.sql 0.8 makes them so (karidns_auth.create_signer_policies), a policy made by 0.7 does not, and a signature with ZONEMD then fails.  The insert
+// and delete policies of the signer (karidns_signer_[r_]insert_* / _delete_*) that apply to the connected role are read from pg_policy; one whose expression does not
+// name ZONEMD is a problem.  None apply: nothing was checked, and the answer says why (SIGNER_RLS_SQL): row level security does not bind the role (off, the owner of the
+// table, BYPASSRLS), a note; it binds the role, or there is no table records on the search path, a warning (the signer cannot write there).
+export const SIGNER_POLICIES_SQL = `SELECT p.polname AS name, pg_get_expr(CASE WHEN p.polcmd = 'd' THEN p.polqual ELSE p.polwithcheck END, p.polrelid) AS expr
+  FROM pg_policy p
+ WHERE p.polrelid = to_regclass('records') AND p.polname ~ '^karidns_signer_(r_)?(insert|delete)_'
+   AND EXISTS (SELECT 1 FROM unnest(p.polroles) o WHERE o <> 0 AND pg_has_role(current_user, o, 'USAGE'))
+ ORDER BY 1`;
+export const SIGNER_RLS_SQL = "SELECT to_regclass('records') IS NOT NULL AS found, coalesce(row_security_active(to_regclass('records')::oid), false) AS active";
+// -> { problem } | { warning } (no policy of the signer where one is needed, or the database cannot be asked: --check says so and goes on) | { note } (no policy to check) |
+// null (the policies are there and fine)
+export async function signerPolicyProblem(settings, conn, { importPg = () => import('pg') } = {}) {
+  const pg = await importPg();
+  const Client = pg.Client ?? pg.default.Client;
+  const c = new Client({ connectionTimeoutMillis: 10000, query_timeout: 30000, ...conn });
+  c.on?.('error', () => {});
+  try {
+    await c.connect();
+    if (settings.schema) await c.query(`SET search_path TO "${settings.schema}"`);           // (the schema name was checked: config.js)
+    const policies = (await c.query(SIGNER_POLICIES_SQL)).rows;
+    if (policies.length === 0) {
+      const { found, active } = (await c.query(SIGNER_RLS_SQL)).rows[0];
+      if (!found) return { warning: 'there is no table records on the search path of the signer\'s role: its policies were not checked (the setting schema, or db/karidns_signer_role.pgsql.sql was not applied)' };
+      if (active) return { warning: 'row level security binds the signer\'s role on records, but no policy of karidns-signer applies to it: apply db/karidns_signer_role.pgsql.sql for this role' };
+      return { note: 'the policies of the signer\'s role on records: none to check, row level security does not bind this role' };
+    }
+    const bad = policies.filter((r) => !String(r.expr ?? '').includes('ZONEMD')).map((r) => r.name);
+    if (bad.length) {
+      return { problem: `the row level security policies of the signer's role on records do not let it write ZONEMD (${clip(bad.join(', '), 200)}; made before 0.8): apply db/karidns_ext.pgsql.sql again` };
+    }
+    return null;
+  } catch (e) {
+    return { warning: `the policies of the signer's role could not be read from the database: ${clip(e.message, 200)}` };
+  } finally {
+    await c.end().catch(() => {});
+  }
+}
+
+// --check: the permissions of the files and the tools' versions, and (PostgreSQL) the policies of the signer's role.  Returns { problems, notes, warnings }.
+export async function checkSetup(config, { run = runChild, st = {}, nodeVersion = process.versions.node, readPrivate = readPrivateFile, pgPolicy = signerPolicyProblem } = {}) {
   const s = config.settings;
   const problems = validate(config);
   const notes = [];
-  const warnings = [];
+  const warnings = [...(config.warnings ?? [])];
   if (problems.length) return { problems, notes, warnings };
   const t = tools(s);
   const wd = checkWorkDir(s['work-dir'], st.work);
@@ -80,10 +126,18 @@ export async function checkSetup(config, { run = runChild, st = {}, nodeVersion 
     try { text = readPrivate(s['conninfo-file'], { program: 'karidns-signer' }); } catch (e) { problems.push(e.message); }
     if (text !== undefined) {
       notes.push(`conninfo-file ${s['conninfo-file']}: fine`);
+      let conn = null;
       try {
-        const w = plaintextWarning(parseConninfo(text, 'karidns-signer'));
+        conn = parseConninfo(text, 'karidns-signer');
+        const w = plaintextWarning(conn);
         if (w) warnings.push(w);
       } catch (e) { problems.push(`conninfo-file ${s['conninfo-file']}: ${e.message}`); }
+      if (conn) {
+        const r = await pgPolicy(s, conn);
+        if (r?.problem) problems.push(r.problem);
+        else if (r?.warning) warnings.push(r.warning);
+        else notes.push(r?.note ?? 'the policies of the signer\'s role on records: fine (ZONEMD included)');
+      }
     }
   } else {
     const [major = 0, minor = 0] = nodeVersion.split('.').map(Number);
@@ -98,8 +152,7 @@ export async function checkSetup(config, { run = runChild, st = {}, nodeVersion 
     }
   }
   const probes = [
-    ['dnssec-keygen', t.keygen, ['-V']],
-    ['dnssec-signzone', t.signzone, ['-V']],
+    ['karidns-signzone', t.signzone, ['--version']],
     ['karidns-zone', t.zone, ['--version']],
     ['karicheck', t.karicheck, ['--version']],
     ...(s.database === 'sqlite3' ? [['karictl', t.karictl, ['--version']]] : []),
@@ -113,6 +166,18 @@ export async function checkSetup(config, { run = runChild, st = {}, nodeVersion 
       const want = s.database === 'pg' ? 'postgresql' : 'sqlite3';
       if (!out.includes(want)) problems.push(`karidns-zone has no ${want} driver (${clip(out, 120)})`);
     }
+  }
+  // `key dnskey` (0.8) with the key of the draft.  A karidns-signzone that refuses the command or does not answer it (one made before 0.8: "key needs import or export",
+  // a usage error) gives the signer no key of any zone: a problem.  One that answers that it cannot use algorithm 18 (no OpenSSL 3.5, G1-D4; the other algorithms work
+  // there): a warning, not a problem
+  if (!problems.some((p) => p.startsWith('karidns-signzone '))) {
+    const r = await run(t.signzone, ['key', 'dnskey', '--keys-fd', '3'], { timeoutMs: 10000, maxOutput: 16384, fd3: keyRecords([MLDSA44_PROBE]) });
+    let k = null;
+    try { k = r.code === 0 ? parseKeyInfo(r.stdout, 1)[0] : null; } catch { /* below */ }
+    if (!k) {
+      problems.push(`karidns-signzone (${t.signzone}) does not answer "key dnskey" (${clip(r.spawnError ?? (r.stderr.trim() || `exit status ${r.code}`), 200)}): the signer needs the karidns-signzone of its release (0.8 or later)`);
+    } else if (!k.error && k.tag === MLDSA44_PROBE.tag && k.algorithm === 18) notes.push('algorithm 18 (MLDSA44): karidns-signzone can sign with it');
+    else warnings.push(`algorithm 18 (MLDSA44) cannot be used here, key requests for it fail: ${clip(k.error ?? `key tag ${k.tag}, not ${MLDSA44_PROBE.tag}`, 200)}`);
   }
   return { problems, notes, warnings };
 }
@@ -176,6 +241,7 @@ export async function main(argv, io = {}) {
     return 1;
   }
   const log = (deps.createLogger ?? createLogger)({ target: s.log, name: 'karidns-signer' });
+  for (const w of config.warnings ?? []) log.warn(w);
   let resolveDone;
   const done = new Promise((resolve) => { resolveDone = resolve; });
   let daemon = null;
@@ -208,6 +274,7 @@ export async function main(argv, io = {}) {
       const next = (deps.loadConfig ?? loadConfig)(opts.config);
       const bad = validate(next);
       if (bad.length) throw new Error(bad.join('; '));
+      for (const w of next.warnings ?? []) log.warn(w);
       daemon.reconfigure(next);
     } catch (e) {
       log.error(`the configuration was not read: ${e.message}`);

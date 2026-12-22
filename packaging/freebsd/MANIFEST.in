@@ -43,8 +43,8 @@ karidns runs as the user karidns, which this package created: copy /usr/local/et
 /usr/local/etc/karidns/karidns.conf (its user and group are karidns) and edit it. A configuration of an earlier version that names the
 user bind or named keeps running as that user. An existing /var/log/named is left as it is; when it is missing, the rc script creates
 it for the user and group of the configuration (or karidns_log_owner of rc.conf) and refuses to start when it cannot tell them
-(docs/distribution.md "The user karidns"). karidns-signer and karidns-webadmin 0.7 require karidns-zone and karicheck, which the
-server packages provide since 0.7: with pkg add, upgrade this package before them (docs/distribution.md 2.6).
+(docs/distribution.md "The user karidns"). karidns-signer and karidns-webadmin 0.7 require karidns-zone and karicheck (0.8: the signer also karidns-signzone),
+which the server packages provide: with pkg add, upgrade this package before them (docs/distribution.md 2.6).
 EOD
     },
     {

@@ -1,5 +1,5 @@
 // Child processes: spawn(file, argv) only, never a shell; a fixed environment; a timeout; a cap on the output.  The tools we run
-// (dnssec-keygen, dnssec-signzone, karidns-zone, karicheck, karictl) take every value as an argv word, so nothing here quotes or interprets anything.
+// (karidns-signzone, karidns-zone, karicheck, karictl) take every value as an argv word, so nothing here quotes or interprets anything.
 
 import { spawn } from 'node:child_process';
 
@@ -20,13 +20,14 @@ export function childEnv(home = process.env.HOME, profile = process.env.LLVM_PRO
 
 // -> Promise<{ code, signal, stdout, stderr, truncated, timedOut, spawnError }>; never rejects.  The output is kept up to maxOutput octets per stream;
 // a child that writes more is killed (truncated: true).  After timeoutMs the child gets SIGKILL (timedOut: true).  input (a string or a Buffer) is written to the
-// child's standard input, which is then closed; without it the child has no standard input.
-export function runChild(file, argv, { cwd, timeoutMs = 60000, maxOutput = 1 << 20, spawnFn = spawn, env = childEnv(), input } = {}) {
+// child's standard input, which is then closed; without it the child has no standard input.  fd3 (a string or a Buffer) is written the same way to a pipe that is the
+// child's descriptor 3 (karidns-signzone --keys-fd 3: the private keys go to the child through it, never through its argv, its environment or a file).
+export function runChild(file, argv, { cwd, timeoutMs = 60000, maxOutput = 1 << 20, spawnFn = spawn, env = childEnv(), input, fd3 } = {}) {
   return new Promise((resolve) => {
     const res = { code: null, signal: null, stdout: '', stderr: '', truncated: false, timedOut: false, spawnError: null };
     let child;
     try {
-      child = spawnFn(file, argv, { cwd, env, shell: false, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], windowsHide: true });
+      child = spawnFn(file, argv, { cwd, env, shell: false, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe', ...(fd3 === undefined ? [] : ['pipe'])], windowsHide: true });
     } catch (e) {
       res.spawnError = e.message;
       resolve(res);
@@ -35,6 +36,10 @@ export function runChild(file, argv, { cwd, timeoutMs = 60000, maxOutput = 1 << 
     if (input !== undefined) {
       child.stdin.on('error', () => {});                  // the child may exit without reading it all (EPIPE): its status says what happened
       child.stdin.end(input);
+    }
+    if (fd3 !== undefined) {
+      child.stdio[3].on('error', () => {});              // (EPIPE as above)
+      child.stdio[3].end(fd3);
     }
     const out = [[], []];
     const size = [0, 0];

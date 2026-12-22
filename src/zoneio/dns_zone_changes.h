@@ -54,7 +54,12 @@ void zc_free(zc_changes_t *c);
  * the order of the file.  malloc'd (NUL terminated, *len bytes); NULL on out of memory.  The parser has checked every field, so each operation is exactly one line. */
 char *zc_zone_text(const zc_changes_t *c, const char *zone, size_t *len);
 
-/* Is this a type a change file may not name (the signer's DNSSEC types and the meta types)?  type is upper case. */
+/* Is this a type a change file may not name (the signer's DNSSEC types, ZONEMD and the meta types)?  type is upper case. */
 bool zc_type_refused(const char *type);
+
+/* ZONEMD (RFC 8976), also in the generic form TYPE63, TYPE063, ... (RFC 3597 section 5), in any case; false for NULL.  The one test of import --signer
+ * (zi_managed_type) and the export (zx_skip_row); zc_type_refused, db/karidns_ext.pgsql.sql (canon_type, rr_types_ok, the signer's records policy) and the
+ * WebAdmin (perm.js canonType) read the generic forms alike. */
+bool zc_type_is_zonemd(const char *t);
 
 #endif

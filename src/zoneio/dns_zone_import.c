@@ -1575,13 +1575,14 @@ out:
 /* import --signer                                                                                                */
 /* ------------------------------------------------------------------------------------------------------------- */
 
-/* the types the signer replaces (RFC 4034 3, RFC 5155 3 and 4; CDS and CDNSKEY, RFC 7344, are not the signer's here) */
+/* the types the signer replaces (RFC 4034 3, RFC 5155 3 and 4; CDS and CDNSKEY, RFC 7344, are not the signer's here).  0.8: ZONEMD (RFC 8976) too: karidns-signer makes
+ * the digest of the signed zone (its option zonemd), and a ZONEMD it did not make is wrong after the next signature (the SOA serial and the digest change) */
 static bool zi_managed_type(const char *t) {
     static const char *const k[] = { "RRSIG", "NSEC", "NSEC3", "NSEC3PARAM", "DNSKEY" };
     if (!t) return false;
     for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++)
         if (strcasecmp(t, k[i]) == 0) return true;
-    return false;
+    return zc_type_is_zonemd(t);
 }
 
 /* The Signature Expiration field of the content of an RRSIG row ("covered alg labels ttl expiration inception tag signer signature", RFC 4034 3.2):
@@ -1655,7 +1656,7 @@ static void zi_crrs_free(crrs_t *s) {
     memset(s, 0, sizeof(*s));
 }
 
-/* The RRs of a zone arena that the signer leaves alone, sorted and made a set: every type but RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY and the SOA (which is
+/* The RRs of a zone arena that the signer leaves alone, sorted and made a set: every type but RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY, ZONEMD and the SOA (which is
  * returned in ->soa); identical RRs are one; the TTL of each is the lowest of its RRset.  false: *why says why (out of memory, or an RDATA that has no
  * canonical form). */
 static bool zi_crrs_from_arena(const zone_arena_t *a, crrs_t *out, char *why, size_t whylen) {
@@ -1671,7 +1672,7 @@ static bool zi_crrs_from_arena(const zone_arena_t *a, crrs_t *out, char *why, si
     size_t bcap = 0, bn = 0;
     for (size_t i = 0; i < a->count; i++) {
         const dns_record_t *r = &a->records[i];
-        if (!r->name || r->type_code == 46 || r->type_code == 47 || r->type_code == 48 || r->type_code == 50 || r->type_code == 51) continue;
+        if (!r->name || r->type_code == 46 || r->type_code == 47 || r->type_code == 48 || r->type_code == 50 || r->type_code == 51 || r->type_code == 63) continue;
         if (r->type_code == 6) {
             if (!out->soa) out->soa = r;
             continue;
@@ -2381,7 +2382,7 @@ static bool zi_text_plain(zi_t *z, const zrows_t *rows, const char *shown) {
         for (; ty[k] && k + 1 < sizeof(t); k++) t[k] = (char)toupper((unsigned char)ty[k]);
         t[k] = '\0';
         if (zc_type_refused(t)) {
-            ZI_ERR(z, DC_DB_APPLY_CHANGES, shown, "the zone text has a record of type %.32s (%.100s): the DNSSEC types and the meta types are not written by apply", t,
+            ZI_ERR(z, DC_DB_APPLY_CHANGES, shown, "the zone text has a record of type %.32s (%.100s): the DNSSEC types, ZONEMD and the meta types are not written by apply", t,
                    rows->rows[i].name ? rows->rows[i].name : "?");
             return false;
         }

@@ -2,11 +2,11 @@
 # run_pkg_rootdir_test.sh - the install scripts of the FreeBSD packages (packaging/freebsd/MANIFEST.in, MANIFEST.signer.in, MANIFEST.webadmin.in) with
 # PKG_ROOTDIR, the directory of `pkg -r DIR` (Review 3, 0.7.x; docs/distribution.md "Created by the package").  pkg runs the scripts of a package that is
 # installed into DIR on the host, with PKG_ROOTDIR=DIR: they must make the user and the group in DIR (pw -R DIR), the directories below DIR and look
-# for karidns-zone and karicheck below DIR, never on the host.  /var/db/karidns is made only when it does not exist: an existing one belongs to the
+# for karidns-zone, karicheck and karidns-signzone below DIR, never on the host.  /var/db/karidns is made only when it does not exist: an existing one belongs to the
 # operator (its owner and mode are not reset by an install or an upgrade).  The scripts run with stubs of pw(8) and install(1) that record their
 # arguments, so nothing of the host is used or changed; this test runs on every system with a POSIX sh.
 #   pre-install of karidns, karidns-signer, karidns-webadmin: every pw call has -R DIR (none without PKG_ROOTDIR), the refusal of the two
-#   Node.js packages looks at DIR/usr/local/bin (karidns-zone, karicheck);
+#   Node.js packages looks at DIR/usr/local/bin (karidns-zone, karicheck, karidns-signzone);
 #   post-install of karidns: /var/run/karidns and /var/db/karidns below DIR, the second one only when it is not there.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -55,7 +55,8 @@ for pkg in MANIFEST.in:karidns MANIFEST.signer.in:karidns-signer MANIFEST.webadm
     pre=$(script_of "$f" pre-install)
     [ -n "$pre" ] || { bad "$f has no pre-install script"; continue; }
     echo "-- $f: pre-install"
-    mkdir -p "$R/usr/local/bin"; : > "$R/usr/local/bin/karidns-zone"; : > "$R/usr/local/bin/karicheck"; chmod 755 "$R/usr/local/bin/karidns-zone" "$R/usr/local/bin/karicheck"
+    mkdir -p "$R/usr/local/bin"; : > "$R/usr/local/bin/karidns-zone"; : > "$R/usr/local/bin/karicheck"; : > "$R/usr/local/bin/karidns-signzone"
+    chmod 755 "$R/usr/local/bin/karidns-zone" "$R/usr/local/bin/karicheck" "$R/usr/local/bin/karidns-signzone"
     run "$pre" "$R"
     if [ "$st" = 0 ]; then ok "$n: the script runs with PKG_ROOTDIR (the programs it needs are below it)"; else bad "$n: pre-install failed ($st)" "$(cat "$T/out")"; fi
     total=$(count '^pw '); inroot=$(count "^pw -R $R ")
@@ -73,6 +74,12 @@ for pkg in MANIFEST.in:karidns MANIFEST.signer.in:karidns-signer MANIFEST.webadm
         run "$pre" "$R"
         if [ "$st" = 1 ] && grep -q "needs karidns-zone" "$T/out" && [ ! -s "$LOG" ]; then ok "$n: karidns-zone missing below the root directory: refused, no user made (the host's copy does not count)"; else bad "$n: karidns-zone missing below the root" "status $st: $(cat "$T/out" "$LOG")"; fi
         : > "$R/usr/local/bin/karidns-zone"; chmod 755 "$R/usr/local/bin/karidns-zone"
+    fi
+    if [ "$f" = MANIFEST.signer.in ]; then
+        rm -f "$R/usr/local/bin/karidns-signzone"
+        run "$pre" "$R"
+        if [ "$st" = 1 ] && grep -q "needs karidns-zone and karidns-signzone" "$T/out" && [ ! -s "$LOG" ]; then ok "$n: karidns-signzone missing below the root directory: refused"; else bad "$n: karidns-signzone missing below the root" "status $st: $(cat "$T/out" "$LOG")"; fi
+        : > "$R/usr/local/bin/karidns-signzone"; chmod 755 "$R/usr/local/bin/karidns-signzone"
     fi
     if [ "$f" = MANIFEST.webadmin.in ]; then
         rm -f "$R/usr/local/bin/karicheck"

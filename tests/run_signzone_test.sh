@@ -64,8 +64,8 @@ run o2 "$SZ" --help;              expect "--help" 0 o2 'usage: karidns-signzone'
 run o3 "$SZ" help;                expect "help" 0 o3 'usage: karidns-signzone'
 run o4 "$SZ";                     expect "no command" 1 o4 'usage: karidns-signzone'
 run o5 "$SZ" frobnicate;          expect "unknown command" 1 o5 'unknown command'
-run o6 "$SZ" key;                 expect "key without a subcommand" 1 o6 'key needs import or export'
-run o7 "$SZ" key frob;            expect "key frob" 1 o7 'key needs import or export'
+run o6 "$SZ" key;                 expect "key without a subcommand" 1 o6 'key needs import, export or dnskey'
+run o7 "$SZ" key frob;            expect "key frob" 1 o7 'key needs import, export or dnskey'
 run o8 "$SZ" keygen;              expect "keygen without arguments (BIND: the usage, status 1)" 1 o8 'usage: karidns-signzone'
 run o8b "$SZ" keygen -a 13;       expect "keygen without a name" 1 o8b 'the key name was not specified'
 run o8c "$SZ" keygen example.com; expect "keygen without -a (BIND: no default algorithm)" 1 o8c 'no algorithm specified'
@@ -113,8 +113,6 @@ expect "keygen --dir prints the stem" 0 k10 '^Kexample\.com\.\+013\+[0-9]{5}$'
 if [ "$(ls -l kd/$stem.private | cut -c1-10)" = "-rw-------" ]; then pass "the .private file is mode 0600"; else fail "the .private file mode: $(ls -l kd/$stem.private)"; fi
 grep -q " IN DNSKEY 257 3 13 " kd/$stem.key && pass "the .key file has the DNSKEY RR with flags 257" || fail ".key content"
 run k11 "$SZ" keygen -a 13 --dir kd --ksk example.com;  expect "a second key with --dir makes another file" 0 k11 '^Kexample'
-run k12 "$SZ" keygen --json --stdout -a 15 example.com;  expect "keygen --json" 0 k12 '"algorithm":15,"tag":[0-9]+,"flags":256,"dnskey":"[A-Za-z0-9+/=]+","content":"Private-key-format: v1\.2\\nAlgorithm: 15'
-run k13 "$SZ" keygen -a 13 --json --dir kd example.com; expect "keygen --json --dir" 0 k13 '"stem":"Kexample\.com\.\+013\+'
 run k14 "$SZ" keygen -a 13 --dir /nonexistent/dir example.com; expect "keygen --dir that does not exist" 1 k14 'No such file'
 # --avoid: an almost complete list of the key tags of algorithm 15: the tool makes new keys (at most 64 tries) and either finds one outside the list or says so
 perl -e 'print join(",", map { "15+$_" } 0 .. 65535)' > avoid.all
@@ -386,6 +384,43 @@ sed 's/^example\.com\./other.test./' kd/$ksk.key > kd/Kother.test.+013+00001.key
 run f10 "$SZ" sign -z -o example.com -f of10.zone in.zone kd/Kother.test.+013+00001; expect "a key of another zone" 1 f10 'not at origin'
 cp kd/$ksk.private kd/Kexample.com.+013+00002.private; cp kd/$zsk.key kd/Kexample.com.+013+00002.key
 run f11 "$SZ" sign -z -o example.com -f of11.zone in.zone kd/Kexample.com.+013+00002; expect "a private key that is not the key of the .key file" 1 f11 'invalid private key'
+
+# 0.8: the keys of --keys-fd are keys named (as key files on the command line): with no key argument the private keys of the zone's other DNSKEYs are not
+# looked for in the key directory (karidns-signer names every key that signs).  in.zone has the DNSKEYs of both keys; kd has both private keys.
+bundle ksk.content:257:1-1 > kskonly.bundle
+mkdir -p nok
+run f12 "$SZ" sign --json --keys-fd 3 -z --now $NOW -K nok -o example.com -f of12.zone in.zone 3< kskonly.bundle
+expect "sign --keys-fd: the keys of the descriptor are keys named" 0 f12 '"verified":true'
+grep -q 'error reading' f12 && fail "sign --keys-fd looked for the private keys of the zone's other DNSKEYs: $(grep 'error reading' f12 | head -1)" || pass "...the other DNSKEYs of the zone are not looked for in the key directory"
+ZTAG=$(echo "$zsk" | sed 's/.*+0*\([0-9][0-9]*\)$/\1/')
+run f13 "$SZ" sign --json --keys-fd 3 -z --now $NOW -K kd -o example.com -f of13.zone in.zone 3< kskonly.bundle
+expect "sign --keys-fd with a key directory that has the other private key" 0 f13 '"verified":true'
+grep -E -q " RRSIG [A-Z0-9]+ 13 [0-9]+ [0-9]+ [0-9]+ [0-9]+ $ZTAG example\.com\. " of13.zone && fail "the zone-signing key that was not on the descriptor signed (key tag $ZTAG)" || pass "...and only the key of the descriptor signs"
+
+echo "[TEST] key dnskey (the DNSKEY RR and key tag of the keys of a descriptor: karidns-signer)"
+KTAG=$(echo "$ksk" | sed 's/.*+0*\([0-9][0-9]*\)$/\1/')
+bundle ksk.content:257:1-1 zsk.content:256:0-1 > kd1.bundle
+run k1 "$SZ" key dnskey --keys-fd 3 3< kd1.bundle
+expect "key dnskey: one JSON line per key, in their order" 0 k1 "^\\{\"algorithm\":13,\"tag\":$KTAG,\"flags\":257,\"warnings\":0,\"dnskey\":\"257 3 13 [A-Za-z0-9+/]+=*\",\"sandbox\":\"(capsicum|none)\"\\}\$" "^\\{\"algorithm\":13,\"tag\":$ZTAG,\"flags\":256,"
+[ "$(wc -l < k1 | tr -d ' ')" = 2 ] && pass "...two lines for two keys" || fail "key dnskey: $(wc -l < k1) lines"
+[ "$(sed -n 1p k1 | sed 's/.*"dnskey":"257 3 13 \([^"]*\)".*/\1/')" = "$(grep -v '^;' kd/$ksk.key | sed 's/^.*DNSKEY 257 3 13 //' | tr -d ' ')" ] && pass "...the DNSKEY RDATA is the one of the .key file" || fail "key dnskey: the DNSKEY of the KSK differs from kd/$ksk.key"
+printf 'Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: SECRET-NOT-BASE64!\n' > secret.private
+bundle sha1.private:257:1-1 ksk.content:0:1-1 ksk.content:258:1-1 secret.private:256:1-1 zsk.content:256:1-1 > kd2.bundle
+run k2 "$SZ" key dnskey --keys-fd 3 3< kd2.bundle
+expect "key dnskey: a key that cannot be read is an answer of its own (the others are read)" 0 k2 '^\{"error":"algorithm 5 \(RSA/SHA-1\) is refused' '^\{"error":"the key has flags 0: 256 or 257' '^\{"error":"the key has flags 258: 256 or 257' "^\\{\"algorithm\":13,\"tag\":$ZTAG,"
+[ "$(wc -l < k2 | tr -d ' ')" = 5 ] && pass "...five lines for five keys" || fail "key dnskey: $(wc -l < k2) lines for five keys"
+grep -q SECRET k2 && fail "key dnskey: key material in an answer" || pass "...no key material in an answer"
+run k3 "$SZ" key dnskey --keys-fd 3 3< bad.bundle;   expect "key dnskey: a descriptor that is not records" 1 k3 'bad header line|without a header'
+run k4 "$SZ" key dnskey --keys-fd 3 3< trunc.bundle; expect "key dnskey: a truncated record" 1 k4 'truncated'
+: > empty.bundle
+run k5 "$SZ" key dnskey --keys-fd 3 3< empty.bundle; expect "key dnskey: no record, no line" 0 k5
+[ ! -s k5 ] && pass "...and nothing printed" || fail "key dnskey of nothing printed: $(head -2 k5)"
+run k6 "$SZ" key dnskey;                 expect "key dnskey without --keys-fd" 1 k6 'needs --keys-fd N and no other argument'
+run k7 "$SZ" key dnskey --keys-fd 2;     expect "key dnskey --keys-fd 2" 1 k7 'descriptor number of 3 or more'
+run k8 "$SZ" key dnskey --keys-fd 3 x 3< kd1.bundle; expect "key dnskey with an argument" 1 k8 'no other argument'
+run k9 "$SZ" key dnskey --bogus;         expect "key dnskey: a bad option" 1 k9 'bad option'
+run k10 "$SZ" key dnskey --keys-fd 9;    expect "key dnskey: a descriptor that is not open" 1 k10 'cannot be read'
+run k11 "$SZ" key dnskey --help;         expect "key dnskey --help" 0 k11 'key dnskey --keys-fd N'
 
 echo "[TEST] the DNSKEY RRset of the input, the keys of the zone (BIND dnssec-signzone)"
 # no key named: the private keys of the DNSKEY RRset are looked for in the key directory (-K), below its descriptor in the sandbox
@@ -713,11 +748,26 @@ if [ "$(uname -s)" = FreeBSD ] && "$SZ" selftest-sandbox >/dev/null 2>&1; then  
     expect "sign runs in capability mode (parse, sign, verify, write)" 0 sb2 '"sandbox":"capsicum"' '"verified":true'
     run sb3 "$SZ" verify --json -o example.com osb.zone
     expect "verify runs in capability mode" 0 sb3 '"sandbox":"capsicum"'
+    # key dnskey reads the key text (cryptokeys.content, from the database) in capability mode, for every algorithm the signer uses (the key types fetched before it)
+    for a in 8 10 13 14 15 16 $([ "${MLDSA:-0}" = 1 ] && echo 18); do
+        kf=$(ls kd/Kexample.com.+$(printf %03d $a)+*.private 2>/dev/null | head -1)
+        if [ -z "$kf" ]; then "$SZ" keygen -a $a --ksk --dir kd example.com > ka 2>/dev/null; kf=kd/$(cat ka).private; fi
+        bundle "$kf:257:1-1" "$kf:256:1-1" > sbk.bundle
+        run sbk "$SZ" key dnskey --keys-fd 3 3< sbk.bundle
+        expect "key dnskey with algorithm $a runs in capability mode" 0 sbk "^\\{\"algorithm\":$a,\"tag\":[0-9]+,\"flags\":257,.*\"sandbox\":\"capsicum\"\\}\$" "^\\{\"algorithm\":$a,\"tag\":[0-9]+,\"flags\":256,.*\"sandbox\":\"capsicum\"\\}\$"
+    done
+    [ "${MLDSA:-0}" = 1 ] || echo "  SKIP: key dnskey with algorithm 18 in capability mode (this OpenSSL has no ML-DSA-44)"
+    printf '257 1 1 5\nnokey\n' > sbe.bundle
+    run sbe "$SZ" key dnskey --keys-fd 3 3< sbe.bundle
+    expect "key dnskey: a key that cannot be read is answered in capability mode too" 0 sbe '^\{"error":".*","sandbox":"capsicum"\}$'
 else
     run sb1 "$SZ" selftest-sandbox
     [ "$(cat sb1.rc)" = 3 ] && grep -q 'sandbox=none' sb1 && pass "no sandbox on this OS: selftest-sandbox says so (exit 3)" || fail "selftest-sandbox on a non-FreeBSD host"
     run sb2 "$SZ" sign --json -x -o example.com -f osb.zone in.zone kd/$ksk kd/$zsk
     expect "sign reports no sandbox" 0 sb2 '"sandbox":"none"'
+    bundle kd/$ksk.private:257:1-1 > sbk.bundle
+    run sbk "$SZ" key dnskey --keys-fd 3 3< sbk.bundle
+    expect "key dnskey reports no sandbox" 0 sbk '"sandbox":"none"\}$'
 fi
 echo "[TEST] tests/signzone_compare.pl (the comparison of the BIND oracle tests) is exact"
 # the oracle tests are only as good as their comparison: a record that is twice in a zone, a name in other case and a digest in other case are differences

@@ -10,6 +10,7 @@
 karidns-signzone keygen -a ALG [options] <zone>
 karidns-signzone key import [--json] <K*.private> [<K*.key>]
 karidns-signzone key export --flags 256|257 [--dir DIR] [--json] <zone> <key-text-file|->
+karidns-signzone key dnskey --keys-fd N
 karidns-signzone dsfromkey [options] <keyfile>
 karidns-signzone dsfromkey [options] -f <zonefile|-> [<zone>]
 karidns-signzone dsfromkey [options] -s [-K <dir>] <zone>
@@ -70,7 +71,7 @@ A zone that `karidns-signzone` signs passes `--strict`. It is not a validating r
 A key is the file pair BIND writes: `K<zone>+aaa+ttttt.private` (`Private-key-format: v1.3`, with the timing lines, or v1.2 without them with `keygen -C`) and `K<zone>+aaa+ttttt.key` (the DNSKEY RR and comments). `sign` takes keys
 
 - as names on the command line (`Kexample.com.+013+12345`, with or without `.key` / `.private`; a name that is not absolute is looked for in `-K`; `-k NAME` names a key as a key-signing key whatever its flags say). The named key signs, and is published with `-S`.
-- from an **inherited descriptor**: `--keys-fd N` (N is 3 or more; a karidns extension). The descriptor holds records, each `FLAGS ACTIVE PUBLISHED LENGTH` and a line feed, then LENGTH octets of key text and a line feed. No key file is written anywhere.
+- from an **inherited descriptor**: `--keys-fd N` (N is 3 or more; a karidns extension). The descriptor holds records, each `FLAGS ACTIVE PUBLISHED LENGTH` and a line feed, then LENGTH octets of key text and a line feed. No key file is written anywhere. The keys of the descriptor are **keys named**, as key files on the command line are: with no key argument the private keys of the zone's other DNSKEYs are not looked for in the key directory (that is what [`karidns-signer(8)`](karidns-signer.md) does: it names every key that signs).
 
 The flags of a key must be 256 or 257 (and 384, 385 when it is revoked): the Zone Key bit must be set (RFC 4034 section 2.1.1) and no other bit than the SEP and REVOKE bits is free.
 
@@ -93,7 +94,7 @@ Algorithm 18 needs OpenSSL 3.5 at run time. With an older library `keygen -a 18`
 
 ### Sandbox
 
-On FreeBSD the program enters **capability mode** (`cap_enter()`) once everything it must read is read: the keys, the zone and the files its `$INCLUDE` lines name, the key repository of `-S`; and the descriptors it will write are open: the temporary output file, the directory of the output, the key directory (to open key files below it), the DS directory (`dsset-` files are made as temporary files first and renamed). The parsing of the zone text, the signing, the check and the writing then run in the sandbox, with the descriptors limited by `cap_rights_limit()`. A fault in the parser cannot open a file or a socket while the keys are in memory. The JSON result of `sign` and `verify` says `"sandbox":"capsicum"` there and `"none"` elsewhere (Linux and macOS have no sandbox here; the program builds there for the unit tests and for use on a trusted host). `selftest-sandbox` enters the sandbox and tries to open a file (it must fail). A zone that has an `$INCLUDE` line is parsed twice, once before the sandbox, to know which files to read.
+On FreeBSD the program enters **capability mode** (`cap_enter()`) once everything it must read is read: the keys, the zone and the files its `$INCLUDE` lines name, the key repository of `-S`; and the descriptors it will write are open: the temporary output file, the directory of the output, the key directory (to open key files below it), the DS directory (`dsset-` files are made as temporary files first and renamed). The parsing of the zone text, the signing, the check and the writing then run in the sandbox, with the descriptors limited by `cap_rights_limit()`. A fault in the parser cannot open a file or a socket while the keys are in memory. `key dnskey` (0.8) reads its descriptor whole, then parses the key texts in the sandbox too. The JSON result of `sign` and `verify`, and every line of `key dnskey`, says `"sandbox":"capsicum"` there and `"none"` elsewhere (Linux and macOS have no sandbox here; the program builds there for the unit tests and for use on a trusted host). `selftest-sandbox` enters the sandbox and tries to open a file (it must fail). A zone that has an `$INCLUDE` line is parsed twice, once before the sandbox, to know which files to read.
 
 ## COMMANDS
 
@@ -111,6 +112,8 @@ Karidns extensions: `--stdout` writes the key text to standard output instead of
 ### key import, key export
 
 `key import` reads a BIND key file (and, to learn the flags, the `.key` file) and writes the key text, as the `content` column of the PowerDNS table `cryptokeys` keeps it: the timing lines are **not kept** and are listed on standard error. `key export` writes the BIND files from the key text, for BIND tools (an oracle, a way back).
+
+`key dnskey --keys-fd N` reads the records of a key descriptor (the form of `sign --keys-fd`) and prints one JSON object per record, in their order: `{"algorithm":A,"tag":T,"flags":F,"warnings":W,"dnskey":"F 3 A BASE64","sandbox":S}` (the DNSKEY RDATA in presentation form and the key tag of RFC 4034 appendix B), or `{"error":"...","sandbox":S}` for a key that cannot be read (an algorithm that is refused, a broken text, algorithm 18 without OpenSSL 3.5, flags without the Zone Key bit or with another bit than SEP and REVOKE). The message never holds key material. Exit status 0 when every record could be framed; a descriptor that is not records is an error. `karidns-signer` uses it for the DNSKEY RRset of a zone and the key tags of its keys, so that Node does no key arithmetic. The key text comes from the database (`cryptokeys.content`): the descriptor is read whole, the key types of every algorithm are fetched from OpenSSL, and the records are parsed in capability mode, as `sign` parses the zone (FreeBSD; `S` is `"capsicum"`, elsewhere and in the coverage and sanitizer builds `"none"`).
 
 ### dsfromkey
 

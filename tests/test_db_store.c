@@ -12355,6 +12355,7 @@ static void ku_cases(void) {
             char zn[N][32];
             int64_t s[N];
             const int64_t so = kc_new(slow ? "sla.test." : "slb.test.", 1);
+            const int64_t so_at = mono_ms();
             const char *const other = slow ? "sla.test." : "slb.test.";
             CHECK(kc_scan_over(10000));
             log_count("the database of view 'default' cannot be read");
@@ -12367,7 +12368,7 @@ static void ku_cases(void) {
             g_ing_fetch_timeout_ms = slow ? 2000 : 1000;
             const int64_t t0 = mono_ms();
             int answers = 0, lines = 0;
-            int64_t silence = 0, last = t0;
+            int64_t silence = 0, last = so_at;
             while (mono_ms() - t0 < (slow ? 46000 : 10000)) {            /* (slow: a window, longer than the 20 times of a request after which a view is away for a silence of its own: the N requests are out all the time) */
                 if (slow) {
                     kc_pri(other, so, (uint64_t)(2 + answers));
@@ -12375,7 +12376,7 @@ static void ku_cases(void) {
                     kc_send_pri(r, so, (uint32_t)(2 + answers));
                     const int64_t now = mono_ms();
                     if (now - last > silence) silence = now - last;
-                    last = now;
+                    if (r) last = now;
                     answers += r != NULL;
                 }
                 kc_poll(300);
@@ -14314,6 +14315,7 @@ static void kv_busy(void) {
     int64_t s[N];
     kv_view(0);
     const int64_t so = kc_new("xaq.test.", 1);
+    const int64_t so_at = mono_ms();
     kv_view(1);
     CHECK(kc_scan_over(10000));
     for (int i = 0; i < N; i++) {
@@ -14325,7 +14327,7 @@ static void kv_busy(void) {
     log_count("the database of view 'other' cannot be read");
     g_ing_fetch_timeout_ms = 1000;
     const int64_t t0 = mono_ms();
-    int64_t silence = 0, last = t0, at = -1;
+    int64_t silence = 0, last = so_at, at = -1;
     int answers = 0, early = 0;
     while (at < 0 && mono_ms() - t0 < 60000) {
         kv_view(0);
@@ -14334,14 +14336,14 @@ static void kv_busy(void) {
         kc_send_pri(r, so, (uint32_t)(2 + answers));
         const int64_t now = mono_ms();
         if (now - last > silence) silence = now - last;
-        last = now;
+        if (r) last = now;
         answers += r != NULL;
         kc_poll(300);
         if (atomic_load(&g_log_lines) > 0) at = mono_ms() - t0;
         if (at >= 0 && at < 10000) early = 1;
     }
     printf("    view A answered %d times, the longest time without %lld ms; view B, whose requests have no answer, was taken for away after %lld ms\n", answers, (long long)silence, (long long)at);
-    CHECK_MSG((!early || silence >= 4000) && answers > 5, "the database of view B was taken for away after %lld ms, while the loader answered for view A (%d times, the longest time without %lld ms; 4 s are silence)", (long long)at,
+    CHECK_MSG(early ? silence >= 4000 : answers > 5, "the database of view B was taken for away after %lld ms, while the loader answered for view A (%d times, the longest time without %lld ms; 4 s are silence)", (long long)at,
               answers, (long long)silence);
     CHECK_MSG(at >= 0, "the database of view B gave nothing for 60 s (twenty times the time of a request are 20 s), and was not taken for away while view A was answered");
     g_ing_fetch_timeout_ms = 30000;

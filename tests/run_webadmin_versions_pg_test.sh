@@ -112,6 +112,17 @@ chmod 644 "$T"/*.zone
 for z in example signed; do
     as_pg "$T/karidns-zone-real" import --no-config --conninfo-file "$T/ci_owner" "$z.test" "$T/$z.test.zone" > "$T/import.out" 2>&1 && ok "$z.test is imported (as the owner; version 1)" || bad "import of $z" "$(cat "$T/import.out")"
 done
+# zmd.test: an unsigned zone whose history has a ZONEMD (RFC 8976; the operator's imports only: the API writes none).  Version 1 has none, 2 adds one, 3 replaces it and
+# changes www and the MX.  (The digest is not the zone's: a warning of the zone checks, as for any stale one.)
+zmdzone() {     # serial, address, MX preference, digest octet (empty: no ZONEMD)
+    printf '$ORIGIN zmd.test.\n$TTL 300\n@ IN SOA ns1 hostmaster %s 7200 3600 1209600 300\n@ IN NS ns1\n@ IN MX %s ns1\nns1 IN A 198.51.100.1\nwww IN A %s\n' "$1" "$3" "$2"
+    [ -z "$4" ] || printf '@ IN ZONEMD %s 1 1 %s\n' "$1" "$(printf "$4%.0s" $(seq 48))"
+}
+zmdzone 1 192.0.2.10 10 "" > "$T/zmd1.zone"; zmdzone 2 192.0.2.10 10 ab > "$T/zmd2.zone"; zmdzone 3 192.0.2.11 20 cd > "$T/zmd3.zone"
+chmod 644 "$T"/zmd?.zone
+for n in 1 2 3; do
+    as_pg "$T/karidns-zone-real" import --no-config --conninfo-file "$T/ci_owner" zmd.test "$T/zmd$n.zone" > "$T/import.out" 2>&1 && ok "zmd.test is imported (as the owner; version $n)" || bad "import $n of zmd.test" "$(cat "$T/import.out")"
+done
 pq "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains WHERE name = 'signed.test'" > /dev/null
 
 # ---------------------------------------------------------------- karidns and its loader (the loader reads as the owner: row level security does not bind it)

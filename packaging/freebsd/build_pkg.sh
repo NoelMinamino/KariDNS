@@ -151,8 +151,8 @@ TARGETS="install-server install-dag install-man-server install-man-dag install-d
 # shellcheck disable=SC2086
 pkg_stage "${STAGE_DIR}" DB_DRIVERS="${DRIVERS}" $TARGETS
 
-# metadata: no `conflicts` (pkg 2.9 fails to register one that names a package which is not installed, "NOT NULL constraint failed: pkg_conflicts.conflict_id"; the shared files keep the four packages apart); the database packages provide karidns-zone (karidns-signer and karidns-webadmin require it)
-PROVIDES="\"karicheck\""
+# metadata: no `conflicts` (pkg 2.9 fails to register one that names a package which is not installed, "NOT NULL constraint failed: pkg_conflicts.conflict_id"; the shared files keep the four packages apart); the database packages provide karidns-zone (karidns-signer and karidns-webadmin require it); every package provides karicheck and karidns-signzone (0.8: karidns-signer requires it)
+PROVIDES="\"karicheck\", \"karidns-signzone\""
 DB_DESC=""
 if [ -n "$DRIVERS" ]; then
     PROVIDES="${PROVIDES}, \"karidns-zone\""

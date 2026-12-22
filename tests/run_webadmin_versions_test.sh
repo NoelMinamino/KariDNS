@@ -18,6 +18,7 @@ cd "$ROOT" || exit 1
 NODE=${NODE:-node}
 ZONE=${ZONE:-$ROOT/karidns-zone}
 KARICHECK=${KARICHECK:-$ROOT/karicheck}
+SIGNZONE=${SIGNZONE:-$ROOT/karidns-signzone}
 KARIDNS=${KARIDNS:-$ROOT/karidns}
 LOADER=${LOADER:-$ROOT/karidns-dbloader}
 for v in ZONE KARICHECK KARIDNS LOADER; do eval "p=\$$v"; case $p in /*) ;; *) eval "$v=$ROOT/\${p#./}" ;; esac; done
@@ -89,6 +90,17 @@ EOF
 for z in example signed real; do
     "$ZONE" import --no-config --sqlite3 "$DB" "$z.test" "$T/$z.test.zone" > "$T/import.out" 2>&1 && ok "$z.test is imported (version 1)" || bad "import of $z" "$(cat "$T/import.out")"
 done
+# zmd.test: an unsigned zone whose history has a ZONEMD (RFC 8976; the operator's imports only: the API writes none).  Version 1 has none, 2 adds one, 3 replaces it and
+# changes www and the MX.  (The digest is not the zone's: a warning of the zone checks, as for any stale one.)
+zmdzone() {     # serial, address, MX preference, digest octet (empty: no ZONEMD)
+    printf '$ORIGIN zmd.test.\n$TTL 300\n@ IN SOA ns1 hostmaster %s 7200 3600 1209600 300\n@ IN NS ns1\n@ IN MX %s ns1\nns1 IN A 198.51.100.1\nwww IN A %s\n' "$1" "$3" "$2"
+    [ -z "$4" ] || printf '@ IN ZONEMD %s 1 1 %s\n' "$1" "$(printf "$4%.0s" $(seq 48))"
+}
+zmdzone 1 192.0.2.10 10 "" > "$T/zmd1.zone"; zmdzone 2 192.0.2.10 10 ab > "$T/zmd2.zone"; zmdzone 3 192.0.2.11 20 cd > "$T/zmd3.zone"
+chmod 644 "$T"/zmd?.zone
+for n in 1 2 3; do
+    "$ZONE" import --no-config --sqlite3 "$DB" zmd.test "$T/zmd$n.zone" > "$T/import.out" 2>&1 && ok "zmd.test is imported (version $n)" || bad "import $n of zmd.test" "$(cat "$T/import.out")"
+done
 sqlite3 "$DB" "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains WHERE name = 'signed.test'"
 kari_share_sqlite "$DB"*
 
@@ -152,12 +164,11 @@ i=0
 while [ $i -lt 100 ] && ! grep -q "karidns-webadmin [^ ]* started" "$T/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
 if grep -q "karidns-webadmin [^ ]* started" "$T/server.log"; then ok "the API started (pid $WEB)"; else bad "the API did not start" "$(cat "$T/server.log")"; exit 1; fi
 
-# the real karidns-signer (BIND's dnssec tools): it signs real.test when the API files the key request, and asks karidns to reload with the restricted key
+# the real karidns-signer (karidns-signzone, 0.8): it signs real.test when the API files the key request, and asks karidns to reload with the restricted key
 SG_ENV=""
 SG=""
-if command -v dnssec-keygen >/dev/null 2>&1 && command -v dnssec-signzone >/dev/null 2>&1 && command -v dnssec-verify >/dev/null 2>&1 && [ -f signer/bin/karidns-signer.js ]; then
-    mkdir -p "$T/bt" "$T/work" "$T/tmp"; chmod 700 "$T/work"
-    for t in dnssec-keygen dnssec-signzone dnssec-verify; do ln -sf "$(command -v $t)" "$T/bt/$t"; done
+if [ -x "$SIGNZONE" ] && [ -f signer/bin/karidns-signer.js ]; then
+    mkdir -p "$T/work" "$T/tmp"; chmod 700 "$T/work"
     cat > "$T/signer.conf" <<EOF
 database = sqlite3
 sqlite-file = $DB
@@ -166,7 +177,7 @@ work-dir = $T/work
 karidns-zone = $ZONE
 karicheck = $KARICHECK
 karictl = $ROOT/karictl
-bind-tools = $T/bt
+karidns-signzone = $SIGNZONE
 validity = 1h
 refresh = 20m
 jitter = 2m
@@ -180,7 +191,7 @@ EOF
     while [ $i -lt 100 ] && ! grep -q "karidns-signer [^ ]* started" "$T/signer.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
     if grep -q "karidns-signer [^ ]* started" "$T/signer.log"; then ok "karidns-signer started (pid $SG)"; SG_ENV=1; else bad "karidns-signer did not start" "$(cat "$T/signer.log")"; fi
 else
-    echo "  (no real signer: BIND's dnssec-keygen, dnssec-signzone and dnssec-verify and signer/ are needed; the signer's writes are only simulated with SQL)"
+    echo "  (no real signer: karidns-signzone and signer/ are needed; the signer's writes are only simulated with SQL)"
 fi
 
 # SQL behind the API's back: what the signer, a script or an operator with sqlite3 does
@@ -188,7 +199,7 @@ printf '#!/bin/sh\nexec sqlite3 "%s"\n' "$DB" > "$T/sql.sh"
 chmod 755 "$T/sql.sh"
 
 echo "-- the scenarios (webadmin/test/it_versions.mjs)"
-IT_BASE="http://127.0.0.1:$WPORT/api/v1" IT_LOST_DIAG="$T/noanswer.sh" IT_ORIGIN="http://127.0.0.1:$WPORT" IT_ADMIN_PASSWORD="$ADMIN_PW" IT_DNS_PORT=$PORT IT_DAG="$ROOT/dag" IT_SQL="$T/sql.sh" IT_DB=sqlite IT_SIGNER="$SG_ENV" IT_VERIFY="$T/bt/dnssec-verify" IT_TMP="$T/tmp" \
+IT_BASE="http://127.0.0.1:$WPORT/api/v1" IT_LOST_DIAG="$T/noanswer.sh" IT_ORIGIN="http://127.0.0.1:$WPORT" IT_ADMIN_PASSWORD="$ADMIN_PW" IT_DNS_PORT=$PORT IT_DAG="$ROOT/dag" IT_SQL="$T/sql.sh" IT_DB=sqlite IT_SIGNER="$SG_ENV" IT_VERIFY="$SIGNZONE" IT_TMP="$T/tmp" \
     "$NODE" webadmin/test/it_versions.mjs > "$T/it.out" 2>&1
 IT_RC=$?
 cat "$T/it.out"

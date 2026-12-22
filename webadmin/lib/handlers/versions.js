@@ -117,7 +117,7 @@ async function foldRange(ctx, ds, zone, gs, facts, from, to) {
 
 // GET .../versions/{a}/diff?to={b}|current: what changed between version a (the zone as it was after it) and version b, or the zone as it is now.  For every RRset
 // the versions after a touched: its records at the first end and at the second; the RRsets that are the same at both are not listed.  `to=current` asks the zone
-// (a check run of karidns-zone), so it also shows what was changed outside the versions.
+// (a check run of karidns-zone), so it also shows what was changed outside the versions; `skipped` names the ZONEMD RRsets it cannot ask about (lib/versions.js).
 export async function diff(ctx) {
   const ds = dataset(ctx);
   const zone = zoneParam(ctx);
@@ -131,12 +131,14 @@ export async function diff(ctx) {
   const facts = await loadFacts(ctx, ds, zone);
   const { entries } = await foldRange(ctx, ds, zone, gs, facts, a, to === 'current' ? undefined : to);
   let out;
+  let skipped = [];
   if (to !== 'current') {
     out = diffEntries(entries);
   } else {
     // the state at a of every RRset touched since, written as a change: the check run says what that would change in the zone as it is; seen from a, the zone is
     // the "after" of the difference and the state at a its "before"
     const plan = rollbackRRsets(entries.filter((e) => !(e.type === 'SOA' && e.owner === zone)), zone, { force: true });
+    skipped = plan.skipped;
     out = [];
     if (plan.rrsets.length > 0) {
       const maps = renderChangeFile(plan.rrsets, () => ({}));
@@ -149,7 +151,7 @@ export async function diff(ctx) {
   out.sort((x, y) => (x.owner < y.owner ? -1 : x.owner > y.owner ? 1 : x.type < y.type ? -1 : x.type > y.type ? 1 : 0));
   const rest = cur ? out.filter((x) => x.owner > cur.n || (x.owner === cur.n && x.type > cur.t)) : out;
   const p = page(rest.slice(0, limit + 1), limit, (x) => ({ n: x.owner, t: x.type }));
-  return { from: a, to, rrsets: p.items.map((x) => showEntry(x.owner, x.type, x.before, x.after)), next_cursor: p.next_cursor };
+  return { from: a, to, rrsets: p.items.map((x) => showEntry(x.owner, x.type, x.before, x.after)), skipped, next_cursor: p.next_cursor };
 }
 
 // the conflict of a rollback: an RRset that is not as the newest version of it left it - something else changed it, so restoring it would

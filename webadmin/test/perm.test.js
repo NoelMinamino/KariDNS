@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { canonType, isDnssecType, rrOk, rrVisible, zoneGrant, isGlobal, grantsOn, policySubset, mayGrant, maySetGrant, auditVisible } from '../lib/perm.js';
+import { canonType, isDnssecType, isZonemdType, rrOk, rrVisible, zoneGrant, isGlobal, grantsOn, policySubset, mayGrant, maySetGrant, auditVisible } from '../lib/perm.js';
 
 const vectors = JSON.parse(fs.readFileSync(new URL('../../tests/auth_vectors.json', import.meta.url), 'utf8'));
 
@@ -40,7 +40,7 @@ for (const c of vectors.cases) {
   });
 }
 
-test('types: the generic forms of NS, SOA, DNAME and the DNSSEC types read as the name', () => {
+test('types: the generic forms of NS, SOA, DNAME, the DNSSEC types and ZONEMD read as the name', () => {
   assert.equal(canonType(' a '), 'A');
   assert.equal(canonType('type0002'), 'NS');
   assert.equal(canonType('TYPE6'), 'SOA');
@@ -52,6 +52,17 @@ test('types: the generic forms of NS, SOA, DNAME and the DNSSEC types read as th
   assert.equal(canonType(undefined), null);
   for (const t of ['RRSIG', 'nsec', 'NSEC3', 'NSEC3PARAM', 'DNSKEY', 'CDS', 'CDNSKEY', 'TYPE50', 'type0059']) assert.equal(isDnssecType(t), true, t);
   for (const t of ['A', 'DS', 'TYPE65', null, '']) assert.equal(isDnssecType(t), false, String(t));
+  // ZONEMD (0.8): TYPE63 / TYPE063 are ZONEMD (canon_type); it is no DNSSEC type, but the API writes it into no zone, also where a policy lists it (made before 0.8)
+  assert.equal(canonType('type063'), 'ZONEMD');
+  for (const t of ['ZONEMD', 'zonemd', ' TYPE63 ', 'TYPE063', 'type0063']) assert.equal(isZonemdType(t), true, t);
+  for (const t of ['TYPE630', 'TYPE6', 'ZONEMDX', null, '']) assert.equal(isZonemdType(t), false, String(t));
+  assert.equal(isDnssecType('ZONEMD'), false);
+  const old = { ...vectors.policies.all, allowed_types: [...vectors.policies.all.allowed_types, 'ZONEMD', 'TYPE63'] };
+  for (const role of ['global_master', 'domain_master']) {
+    const g = [{ role, data_schema: role === 'global_master' ? null : 's', zone_name: role === 'global_master' ? null : 'z.test', name_suffix: null, policy: old }];
+    for (const type of ['ZONEMD', 'TYPE63', 'TYPE063', 'zonemd']) assert.equal(rrOk(g, { schema: 's', zone: 'z.test', name: 'z.test', type, ttl: 300 }), null, `${role} ${type}`);
+    assert.notEqual(rrOk(g, { schema: 's', zone: 'z.test', name: 'z.test', type: 'MX', ttl: 300 }), null, `${role} MX`);
+  }
 });
 
 test('zoneGrant ranks the roles; grantsOn lists the grants of a zone strongest first', () => {

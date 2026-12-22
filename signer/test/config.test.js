@@ -49,9 +49,30 @@ test('the configuration defaults', () => {
   assert.equal(d.jitter, 86400);
   assert.equal(d.verify, true);
   assert.equal(d['nsec3-opt-out'], false);
+  assert.equal(d.zonemd, 'off');                                  // G1-D3: opt-in per zone
+  assert.equal(d['karidns-signzone'], '/usr/local/bin/karidns-signzone');
+  assert.ok(!('bind-tools' in d));
   assert.equal(d.debounce, 5);
   assert.equal(d.log, 'stderr');
   assert.ok(d.workers >= 1);
+});
+
+test('zonemd (RFC 8976): off, sha384 or sha512, globally or per zone; bind-tools (0.7) is read and ignored with a warning', () => {
+  const c = parseConfig(`${PG}\nzonemd = SHA384\n[zone a.test]\nzonemd = off\n[zone b.test]\nzonemd = sha512`);
+  assert.equal(zoneSettings(c, 'x.test').zonemd, 'sha384');
+  assert.equal(zoneSettings(c, 'a.test').zonemd, 'off');
+  assert.equal(zoneSettings(c, 'b.test').zonemd, 'sha512');
+  assert.deepEqual(c.warnings, []);
+  assert.throws(() => parseConfig('zonemd = sha1'), /line 1: zonemd: expected one of off, sha384, sha512/);
+  assert.throws(() => parseConfig('[zone a.test]\nzonemd = yes'), /line 2: zonemd: expected one of off, sha384, sha512/);
+  const old = parseConfig(`${PG}\nbind-tools = /usr/local/bin`);
+  assert.equal(old.warnings.length, 1);
+  assert.match(old.warnings[0], /^line \d+: bind-tools: karidns-signer runs no BIND tool since 0\.8 .*: the setting is ignored, remove it$/);
+  assert.ok(!('bind-tools' in old.settings));
+  assert.deepEqual(validate(old), []);
+  // twice is still a mistake, and it is no per-zone key
+  assert.throws(() => parseConfig('bind-tools = /a\nbind-tools = /b'), /line 2: 'bind-tools' is set twice/);
+  assert.throws(() => parseConfig('[zone a.test]\nbind-tools = /a'), /line 2: unknown option 'bind-tools'/);
 });
 
 test('per-zone sections override the global values', () => {

@@ -268,6 +268,34 @@ test('the diff between two versions, and against the zone as it is', async () =>
   })();
 });
 
+test('a ZONEMD in the history is in no change file: the diff against the zone and the rollback name it in skipped (R2-M1)', async () => {
+  const zmd = (serial) => `300 ZONEMD ${serial} 1 1 ${'ab'.repeat(48)}`;
+  // karidns-zone refuses a change file or an expectation with a ZONEMD (zc_parse)
+  const tools = (c) => {
+    if (/ZONEMD/.test(c.input)) return exit(1, { stdout: JSON.stringify(applyDoc({ messages: [{ severity: 'error', code: 'zone.syntax', text: 'standard input:1: ZONEMD is not written here' }] })) });
+    if (c.input === 'rr www.example.test. 300 A 192.0.2.51\n') return ok(applyDoc({ apply: { dry_run: true, generation: 7, diff: [] } }));
+    const dry = c.argv.includes('--dry-run');
+    return ok(applyDoc({ apply: { dry_run: dry, ...(dry ? {} : { committed: true, version: 4, generation_after: 8 }), generation: 7, diff: [entry('www.example.test.', 'A', ['300 A 192.0.2.51'], ['300 A 192.0.2.50'])] } }));
+  };
+  await withTools(tools, async (d, { root }, t) => {
+    await addVersion(d, 1, { generation_before: 0, generation_after: 1 }, [['example.test', 'ZONEMD', null, zmd(1)]]);
+    await addVersion(d, 2, { generation_before: 1, generation_after: 2 }, [['www.example.test', 'A', A('192.0.2.50'), A('192.0.2.51')], ['example.test', 'ZONEMD', zmd(1), zmd(2)]]);
+    const c = await root('GET', `${V}/1/diff?to=current`);
+    is(c, 200);
+    assert.deepEqual(c.body.rrsets.map((x) => [x.name, x.type]), [['www.example.test.', 'A']]);
+    assert.deepEqual(c.body.skipped.map((s) => [s.name, s.type]), [['example.test.', 'ZONEMD']]);
+    // two versions: the history itself, nothing left out
+    const h = await root('GET', `${V}/1/diff?to=2`);
+    assert.deepEqual([h.body.rrsets.map((x) => x.type), h.body.skipped], [['ZONEMD', 'A'], []]);
+    for (const force of [false, true]) {
+      const r = await root('POST', `${V}/1/rollback`, { body: { force } });
+      is(r, 200);
+      assert.deepEqual([r.body.committed, r.body.restored, r.body.skipped.map((s) => [s.name, s.type])], [true, 1, [['example.test.', 'ZONEMD']]]);
+    }
+    assert.ok(t.calls.length > 0 && t.calls.every((x) => !/ZONEMD/.test(x.input)));
+  })();
+});
+
 test('a range that touches too many RRsets is refused before it is read', withTools(() => exit(0), async (d, { root }) => {
   await addVersion(d, 1, { generation_before: 0, generation_after: 1 }, [['www.example.test', 'A', null, A('192.0.2.1')]]);
   await addVersion(d, 2, { generation_before: 1, generation_after: 2 });

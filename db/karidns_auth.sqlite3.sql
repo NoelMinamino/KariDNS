@@ -83,15 +83,34 @@ CREATE TABLE IF NOT EXISTS rr_policies (
 );
 
 -- the record types of a policy (PostgreSQL: rr_policies.allowed_types); upper case; none of the types the signer owns (also written TYPE46,
--- TYPE0047, ...: and NS 2, SOA 6, DNAME 39 written that way: RRSIG 46, NSEC 47, DNSKEY 48, NSEC3 50, NSEC3PARAM 51, CDS 59, CDNSKEY 60) and none of the meta types that are not data
+-- TYPE0047, ...: and NS 2, SOA 6, DNAME 39 written that way: RRSIG 46, NSEC 47, DNSKEY 48, NSEC3 50, NSEC3PARAM 51, CDS 59, CDNSKEY 60; 0.8: ZONEMD 63) and none of the
+-- meta types that are not data
 CREATE TABLE IF NOT EXISTS rr_policy_types (
   policy_id INTEGER NOT NULL REFERENCES rr_policies (id) ON DELETE CASCADE,
   type      TEXT NOT NULL CHECK (type GLOB '[A-Z]*' AND type NOT GLOB '*[^A-Z0-9]*'
-                                 AND type NOT IN ('RRSIG', 'NSEC', 'NSEC3', 'NSEC3PARAM', 'DNSKEY', 'CDS', 'CDNSKEY',
+                                 AND type NOT IN ('RRSIG', 'NSEC', 'NSEC3', 'NSEC3PARAM', 'DNSKEY', 'CDS', 'CDNSKEY', 'ZONEMD',
                                                   'ANY', 'AXFR', 'IXFR', 'OPT', 'TSIG', 'TKEY', 'MAILA', 'MAILB')
-                                 AND NOT (type GLOB 'TYPE[0-9]*' AND type NOT GLOB 'TYPE*[^0-9]*' AND CAST(substr(type, 5) AS INTEGER) IN (2, 6, 39, 46, 47, 48, 50, 51, 59, 60))),
+                                 AND NOT (type GLOB 'TYPE[0-9]*' AND type NOT GLOB 'TYPE*[^0-9]*' AND CAST(substr(type, 5) AS INTEGER) IN (2, 6, 39, 46, 47, 48, 50, 51, 59, 60, 63))),
   PRIMARY KEY (policy_id, type)
 );
+-- 0.8: ZONEMD (RFC 8976; the API writes it into no zone).  A file made before 0.8 keeps the CHECK above as it was made (CREATE TABLE IF NOT EXISTS, and SQLite3
+-- cannot change a CHECK in place): these triggers refuse ZONEMD, TYPE63, TYPE063, ... there too, with the error of the CHECK (in a 0.8 file the CHECK refuses
+-- it first).
+DROP TRIGGER IF EXISTS rr_policy_types_zonemd_ins;
+CREATE TRIGGER rr_policy_types_zonemd_ins BEFORE INSERT ON rr_policy_types
+WHEN NEW.type = 'ZONEMD' OR (NEW.type GLOB 'TYPE[0-9]*' AND NEW.type NOT GLOB 'TYPE*[^0-9]*' AND CAST(substr(NEW.type, 5) AS INTEGER) = 63)
+BEGIN
+  SELECT RAISE(ABORT, 'CHECK constraint failed: rr_policy_types: ZONEMD is not a type of a policy');
+END;
+DROP TRIGGER IF EXISTS rr_policy_types_zonemd_upd;
+CREATE TRIGGER rr_policy_types_zonemd_upd BEFORE UPDATE OF type ON rr_policy_types
+WHEN NEW.type = 'ZONEMD' OR (NEW.type GLOB 'TYPE[0-9]*' AND NEW.type NOT GLOB 'TYPE*[^0-9]*' AND CAST(substr(NEW.type, 5) AS INTEGER) = 63)
+BEGIN
+  SELECT RAISE(ABORT, 'CHECK constraint failed: rr_policy_types: ZONEMD is not a type of a policy');
+END;
+-- ... and a policy made before 0.8 that lists it (the policy all-types of `karidns-webadmin --create-admin` does: every type of `karidns-zone --types-list`, which
+-- named ZONEMD) loses it here, so that it can be saved again as it is shown.  Applied again it finds none.
+DELETE FROM rr_policy_types WHERE type = 'ZONEMD' OR (type GLOB 'TYPE[0-9]*' AND type NOT GLOB 'TYPE*[^0-9]*' AND CAST(substr(type, 5) AS INTEGER) = 63);
 
 CREATE TABLE IF NOT EXISTS grants (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -29,7 +29,8 @@
 -- karidns_signer_state; items D and E (the API, zone versions) add karidns_zone_state (the zone generation, grown by the trigger karidns_changes_generation),
 -- karidns_zone_versions and karidns_zone_version_rrsets (apply this file again to a version 3 file that lacks them).  The loader reads versions 1 to 3 and
 -- uses nothing of version 3.  0.7 adds the column karidns_signer_state.signed_generation (the version stays 3): a file made before 0.7 gets it from
--- db/karidns_ext_signed_generation.sqlite3.sql, applied once.
+-- db/karidns_ext_signed_generation.sqlite3.sql, applied once.  0.8 lets karidns_key_requests.algorithm be 18 (MLDSA44): a file made before 0.8 gets the new
+-- constraint from db/karidns_ext_key_algorithms.sqlite3.sql (SQLite3 cannot change a CHECK in place: that file makes the table again).
 --
 -- The retention is the number 1000000 in karidns_changes_prune below; tests/run_db_ddl_test.sh replaces it by 5 to test
 -- the pruning on a small scale.
@@ -269,8 +270,8 @@ END;
 -- SQLite3 has no roles: the WebAdmin API does the checks of who may file a request.  Times are unix seconds (INTEGER), like karidns_changes.changed_at.
 --
 --   karidns_key_requests   a request for keys, filed by the WebAdmin or an operator, answered by the signer.  kind: 'enable' = start signing the zone
---                          (generate the first key or keys, set the metadata, sign), 'add' = one more key.  algorithm: 8, 10 (RSA; bits 1024..8192), 13,
---                          14 (ECDSA), 15, 16 (EdDSA); key_type 'csk' (one key signs everything), 'ksk' or 'zsk'; nsec 'nsec3' (the default of the
+--                          (generate the first key or keys, set the metadata, sign), 'add' = one more key.  algorithm: 8, 10 (RSA; bits 1024..8192 here,
+--                          2048..4096 for a new key of karidns-signer), 13, 14 (ECDSA), 15, 16 (EdDSA), 18 (MLDSA44, 0.8); key_type 'csk' (one key signs everything), 'ksk' or 'zsk'; nsec 'nsec3' (the default of the
 --                          signer) or 'nsec' for an 'enable' request.  state: 'pending' -> 'done' or 'failed' (message says why); done_at is set with the
 --                          state.  requested_by: the principal id of the requester.
 --   karidns_signer_state   one row per signed zone: when it was signed, the SOA serial it wrote, the zone generation it left (signed_generation, below), the
@@ -281,7 +282,7 @@ CREATE TABLE IF NOT EXISTS karidns_key_requests (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   domain_id    INTEGER NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
   kind         VARCHAR(6) NOT NULL DEFAULT 'enable' CHECK (kind IN ('enable', 'add')),
-  algorithm    INTEGER NOT NULL DEFAULT 13 CHECK (algorithm IN (8, 10, 13, 14, 15, 16)),
+  algorithm    INTEGER NOT NULL DEFAULT 13 CHECK (algorithm IN (8, 10, 13, 14, 15, 16, 18)),
   bits         INTEGER NULL CHECK (bits IS NULL OR (bits BETWEEN 1024 AND 8192 AND algorithm IN (8, 10))),
   key_type     VARCHAR(3) NOT NULL DEFAULT 'csk' CHECK (key_type IN ('csk', 'ksk', 'zsk')),
   nsec         VARCHAR(5) NULL CHECK (nsec IS NULL OR (nsec IN ('nsec3', 'nsec') AND kind = 'enable')),

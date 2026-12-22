@@ -4,6 +4,7 @@
  *   karidns-signzone keygen [options] <zone>             a new key (BIND "Private-key-format" text, the form cryptokeys.content has)
  *   karidns-signzone key import [options] <K*.private> [<K*.key>]    a BIND key file -> the content text
  *   karidns-signzone key export [options] <zone> <content-file|->    the content text -> K<zone>.+aaa+ttttt.key / .private
+ *   karidns-signzone key dnskey --keys-fd N                          the DNSKEY RDATA and key tag of each key on a descriptor (karidns-signer)
  *   karidns-signzone dsfromkey [-2] [-4] <zone> [<file>|-]           DS records of DNSKEY records
  *   karidns-signzone sign [options] <zone> <in> <out>    the zone text in, the signed zone text out (and checked: the verifier below)
  *   karidns-signzone verify [options] <zone> <file>      check a signed zone
@@ -107,6 +108,7 @@ static void usage(FILE *f) {
 "      no files), --json, --avoid ALG+TAG,...|@FILE, --now T\n"
 "  key import [--json] <K*.private> [<K*.key>]    BIND key file(s) to the key text (timing lines are dropped and listed on standard error)\n"
 "  key export --flags 256|257 [--dir DIR] <zone> <key-text-file|->    the key text to K<zone>.+aaa+ttttt.key and .private\n"
+"  key dnskey --keys-fd N                         the DNSKEY RDATA and key tag of each key of a key descriptor (the records of sign --keys-fd), one JSON line each\n"
 "  dsfromkey [-2|-a ALG] [-A] [-C] [-T ttl] [-w] <keyfile>      DS records (SHA-256 by default; -a SHA-384; SHA-1 is refused) of a key file, of the DNSKEY RRs of a zone file (-f file [zone]: the keys with\n"
 "                                                 the SEP flag, -A all), or of keyset-<name> (-s [-K dir] name); -C: CDS records\n"
 "  sign [options] zonefile [key...]               sign a zone as dnssec-signzone does (options of BIND 9.20: -o -f -K -d -s -e -X -i -j -N -3 -H -A -u -x -z -k -P -a -R -Q -g -C -M -T -t -q -n ...;\n"
@@ -1769,11 +1771,17 @@ static bool add_private_key(const char *text, size_t tl, unsigned flags, bool ac
     return true;
 }
 
-/* the records of --keys-fd: "FLAGS ACTIVE PUBLISHED LENGTH\n" then LENGTH octets of key text, then an optional LF */
-static void load_keys_fd(int fd) {
-    size_t n = 0;
-    char *b = read_fd_all(fd, SZ_KEYS_MAX, &n);
+/* The records of a key descriptor (sign --keys-fd, key dnskey --keys-fd): "FLAGS ACTIVE PUBLISHED LENGTH\n" then LENGTH octets of key text, then an optional LF.  Each record is
+ * given to fn; a framing error stops the program.  The buffer is wiped. */
+typedef void (*keyrec_fn_t)(void *ud, const char *text, size_t len, unsigned flags, bool active, bool published);
+static char *keys_fd_read(int fd, size_t *n) {
+    char *b = read_fd_all(fd, SZ_KEYS_MAX, n);
     if (!b) die("the key descriptor %d cannot be read: %s", fd, strerror(errno));
+    return b;
+}
+
+/* the records of b (n octets, read by keys_fd_read()), each given to fn; b is wiped and freed */
+static void keys_buf_each(char *b, size_t n, keyrec_fn_t fn, void *ud) {
     size_t i = 0;
     while (i < n) {
         char *eol = memchr(b + i, '\n', n - i);
@@ -1784,13 +1792,94 @@ static void load_keys_fd(int fd) {
         if (sscanf(b + i, "%u %u %u %zu", &f, &a, &p, &len) != 4 || f > 65535 || a > 1 || p > 1) die("the key descriptor has a bad header line");
         size_t start = (size_t)(eol - b) + 1;
         if (len > n - start) die("the key descriptor is truncated");
-        char e[SZ_ERR + 64];
-        if (!add_private_key(b + start, len, f, a != 0, p != 0 || a != 0, "the key descriptor", e, sizeof(e))) die("%s", e);
+        fn(ud, b + start, len, f, a != 0, p != 0 || a != 0);
         i = start + len;
         if (i < n && b[i] == '\n') i++;
     }
     OPENSSL_cleanse(b, n);
     free(b);
+}
+
+static void keyrec_add(void *ud, const char *text, size_t len, unsigned flags, bool active, bool published) {
+    (void)ud;
+    char e[SZ_ERR + 64];
+    if (!add_private_key(text, len, flags, active, published, "the key descriptor", e, sizeof(e))) die("%s", e);
+}
+
+static void load_keys_fd(int fd) {
+    size_t n = 0;
+    char *b = keys_fd_read(fd, &n);
+    keys_buf_each(b, n, keyrec_add, NULL);
+}
+
+/* key dnskey: one JSON line per record of the descriptor, in its order: the DNSKEY RDATA (presentation form), the key tag (RFC 4034 appendix B) and the algorithm,
+ * or {"error": why} for a record whose key cannot be read (karidns-signer: the DNSKEY RRset of a zone and the key tags of its keys, with no key arithmetic in Node).
+ * The flags must have the Zone Key bit and no other bit than SEP and REVOKE (RFC 4034 section 2.1.1, RFC 5011 section 2.1).  ud: "capsicum" or "none", what enter_sandbox() said
+ * (every line has it: the key text, which the database gives, is read in the sandbox). */
+static void keyrec_dnskey(void *ud, const char *text, size_t len, unsigned flags, bool active, bool published) {
+    (void)active; (void)published;
+    const char *sandbox = ud;
+    char err[SZ_ERR];
+    dns_dnssec_key_t k;
+    if (!(flags & ZD_KEYFLAG_ZONE) || (flags & ~(unsigned)(ZD_KEYFLAG_ZONE | ZD_KEYFLAG_SEP | ZD_KEYFLAG_REVOKE)))
+        snprintf(err, sizeof(err), "the key has flags %u: 256 or 257 (384 or 385 when revoked) is expected", flags);
+    else if (dns_dnssec_key_parse(text, len, NULL, &k, err, sizeof(err)) == 0)
+        err[0] = '\0';
+    if (err[0]) {
+        printf("{\"error\":");
+        jstr(stdout, err);
+        printf(",\"sandbox\":\"%s\"}\n", sandbox);
+        return;
+    }
+    uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX];
+    size_t rl = dns_dnssec_dnskey_rdata(k.pkey, k.algorithm, (uint16_t)flags, rd, sizeof(rd));
+    if (rl < 4) {
+        printf("{\"error\":\"the public key cannot be made\",\"sandbox\":\"%s\"}\n", sandbox);
+    } else {
+        char pub[4 * DNSSEC_DNSKEY_RDATA_MAX / 3 + 8];
+        zd_b64_encode(rd + 4, rl - 4, pub);
+        printf("{\"algorithm\":%u,\"tag\":%u,\"flags\":%u,\"warnings\":%u,\"dnskey\":\"%u 3 %u %s\",\"sandbox\":\"%s\"}\n", k.algorithm, dns_dnssec_key_tag(rd, rl), flags, k.warnings, flags,
+               k.algorithm, pub, sandbox);
+    }
+    dns_dnssec_key_free(&k);
+}
+
+/* key dnskey reads the keys in the sandbox: the key types of every algorithm it signs with are fetched before it (the providers loaded, the configuration read), so that
+ * nothing is opened after cap_enter() (RFC 5702, RFC 6605, RFC 8080, draft-westerbaan-dnssec-mldsa-04).  A type this OpenSSL does not have (ML-DSA-44 before 3.5) is
+ * not fetched: the key of it then says why, as it does outside the sandbox. */
+static void warm_up_key_types(void) {
+    static const unsigned algs[] = { DNSSEC_ALG_RSASHA256, DNSSEC_ALG_ECDSAP256SHA256, DNSSEC_ALG_ED25519, DNSSEC_ALG_ED448, DNSSEC_ALG_MLDSA44 };
+    for (size_t i = 0; i < sizeof(algs) / sizeof(algs[0]); i++)
+        EVP_KEYMGMT_free(EVP_KEYMGMT_fetch(NULL, dns_dnssec_alg_find(algs[i])->evp_type, NULL));
+    ERR_clear_error();
+}
+
+static int cmd_key_dnskey(int argc, char **argv) {
+    static const struct option lo[] = { {"keys-fd", 1, 0, 'k'}, {"help", 0, 0, 'h'}, {0, 0, 0, 0} };
+    int c, fd = -1;
+    optind = 1;
+    while ((c = getopt_long(argc, argv, "h", lo, NULL)) != -1) {
+        if (c == 'k') {
+            uint64_t v;
+            if (!parse_uint(optarg, INT_MAX, &v) || v < 3) usage_error("--keys-fd needs a descriptor number of 3 or more, not \"%s\"", optarg);
+            fd = (int)v;
+        } else if (c == 'h') {
+            usage(stdout);
+            return 0;
+        } else {
+            usage_error("bad option");
+        }
+    }
+    if (fd < 0 || argc != optind) usage_error("key dnskey needs --keys-fd N and no other argument");
+    process_init();
+    size_t n = 0;
+    char *b = keys_fd_read(fd, &n);
+    (void)close(fd);
+    warm_up_key_types();
+    /* the key text comes from the database (cryptokeys.content): it is read in capability mode, with no descriptor but stdout and stderr (write only) */
+    const int wr[2] = { 1, 2 };
+    keys_buf_each(b, n, keyrec_dnskey, (void *)enter_sandbox(NULL, 0, wr, 2, -1, -1, -1));
+    return fflush(stdout) == 0 ? 0 : 1;
 }
 
 /* the DS directory (-d): where dsset-<zone> / keyset-<zone> are written and the dsset-<child> files of -g are read */
@@ -2465,7 +2554,9 @@ static int cmd_sign(int argc, char **argv) {
     memset(&p, 0, sizeof(p));
     p.keys = g_keys;
     p.nkeys = g_nkeys;
-    p.zone_keys_first = opt_S || nkeyargs == 0;                /* BIND main(): loadzonekeys() before the keys named with -S or no key argument (-k keys only) */
+    /* BIND main(): loadzonekeys() before the keys named with -S or no key argument (-k keys only).  The keys of --keys-fd are keys named, as key arguments are: the
+     * signer names its keys so, and the private keys of the other DNSKEYs of the zone are not looked for in the key directory */
+    p.zone_keys_first = opt_S || (nkeyargs == 0 && keys_fd < 0);
     p.key_error = key_failed ? key_error : NULL;
     p.smart = opt_S;
     p.repo = g_repo;
@@ -2733,10 +2824,11 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "verify") == 0) return cmd_verify(argc - 1, argv + 1);
     if (strcmp(cmd, "selftest-sandbox") == 0) return cmd_selftest_sandbox();
     if (strcmp(cmd, "key") == 0) {
-        if (argc < 3) usage_error("key needs import or export");
+        if (argc < 3) usage_error("key needs import, export or dnskey");
         if (strcmp(argv[2], "import") == 0) return cmd_key_import(argc - 2, argv + 2);
         if (strcmp(argv[2], "export") == 0) return cmd_key_export(argc - 2, argv + 2);
-        usage_error("key needs import or export");
+        if (strcmp(argv[2], "dnskey") == 0) return cmd_key_dnskey(argc - 2, argv + 2);
+        usage_error("key needs import, export or dnskey");
     }
     usage_error("unknown command \"%s\"", cmd);
 }

@@ -1,5 +1,5 @@
-// One zone through the pipeline with fake tools: what is run, in which order, with which argv, which files exist at that moment, what is written to
-// the database, and that nothing is left in the work directory on any path.  The real tools are tests/run_signer_test.sh.
+// One zone through the pipeline with fake tools: what is run, in which order, with which argv, what goes on descriptor 3, which files exist at that moment, what is
+// written to the database, and that nothing is left in the work directory on any path.  The real tools are tests/run_signer_test.sh.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -8,24 +8,53 @@ import path from 'node:path';
 import { parseConfig } from '../lib/config.js';
 import { tools } from '../lib/argv.js';
 import { OwnWrites } from '../lib/scheduler.js';
-import { loadKey } from '../lib/keys.js';
-import { signZone, prepareInput, signingMode, requestedKeys, generateKeys, insertKeysWithRetry, storedKeyIds, PipelineError, KEY_RETRY_DELAYS, defaultSleep, KEYGEN_TRIES, keyIdsOf, NAME_MAX } from '../lib/pipeline.js';
+import { signZone, prepareInput, signingMode, requestedKeys, generateKeys, insertKeysWithRetry, storedKeyIds, PipelineError, KEY_RETRY_DELAYS, defaultSleep, keyIdsOf, describeKeys, NAME_MAX } from '../lib/pipeline.js';
 
 const FX = JSON.parse(fs.readFileSync(new URL('./fixtures/keys.json', import.meta.url), 'utf8'));
-const POOL = (alg) => FX.bind.filter((k) => k.algorithm === alg);
+// "257 3 13 base64" of a .key file (the base64 in groups of 56 characters)
+const keyRR = (text) => { const w = text.split('\n').find((l) => / DNSKEY /.test(l) && !l.startsWith(';')).trim().split(/\s+/).slice(3); return [w[0], w[1], w[2], w.slice(3).join('')]; };
+// RFC 4034 appendix B, for the fake karidns-signzone (the real one: keys.test.js against the fixtures)
+const tagOf = (flags, alg, b64) => {
+  const rd = Buffer.concat([Buffer.from([flags >> 8, flags & 0xff, 3, alg]), Buffer.from(b64, 'base64')]);
+  let ac = 0;
+  for (let i = 0; i < rd.length; i++) ac += (i & 1) ? rd[i] : rd[i] << 8;
+  return (ac + ((ac >>> 16) & 0xffff)) & 0xffff;
+};
+// the keys the fake knows: the dnssec-keygen fixtures (their key text without the timing lines, as keygen --json gives it) and made-up ML-DSA-44 keys (algorithm 18)
+const strip = (t) => t.split('\n').filter((l) => !/^(Created|Publish|Activate):/.test(l)).join('\n').replace('Private-key-format: v1.3', 'Private-key-format: v1.2');
+const KNOWN = [
+  ...FX.bind.map((k) => ({ alg: k.algorithm, content: strip(k.private), pub: keyRR(k.key)[3] })),
+  ...[1, 2].map((i) => ({ alg: 18, content: `Private-key-format: v1.3\nAlgorithm: 18 (MLDSA44)\nPrivateKey: ${Buffer.alloc(32, i).toString('base64')}\n`, pub: Buffer.alloc(1312, i).toString('base64') })),
+];
+const POOL = (alg) => KNOWN.filter((k) => k.alg === alg);
 const KSK = POOL(13)[0];                     // any private key will do; flags are the row's
 const ZSK = POOL(13)[1];
-const SECRETS = FX.bind.map((k) => /PrivateKey: (\S+)/.exec(k.private)?.[1]).filter(Boolean);
+const SECRETS = KNOWN.map((k) => /PrivateKey: (\S+)/.exec(k.content)?.[1]).filter(Boolean);
+const tagFor = (k, flags) => tagOf(flags, k.alg, k.pub);
 
 const SQLITE_CONF = 'database = sqlite3\nsqlite-file = /db/p.sqlite3\nkarictl-config = /etc/k.conf\nvalidity = 14d\nrefresh = 3d\njitter = 1d';
 const PG_CONF = 'database = pg\nconninfo-file = /etc/c.conninfo\nschema = karidns\n';
 
-const EXIT0 = { export: 0, signzone: 0, karicheck: 0, import: 0, karictl: 0, keygen: 0 };
+const EXIT0 = { export: 0, sign: 0, karicheck: 0, import: 0, karictl: 0, keygen: 0, dnskey: 0 };
 const NS3 = '1 0 0 -';
 const EXPORT_UNSIGNED = '$ORIGIN example.test.\n$TTL 300\n@ NS ns1\n@ SOA ns1 hostmaster 1 7200 3600 1209600 300\nns1 A 192.0.2.1\n';
 const EXPORT_SIGNED = `${EXPORT_UNSIGNED}@ DNSKEY 256 3 13 OLDKEYOLDKEYOLDKEY\n@ 0 DNSKEY 257 3 13 OLDKEY2\nsub DNSKEY 257 3 13 BELOWAPEX\n@ RRSIG DNSKEY 13 2 300 20300101000000 20200101000000 1 example.test. AAAA\n`;
 
 const importJson = (o = {}) => JSON.stringify({ 'karidns-zone': 1, signer: { zone: 'example.test', changed: false, committed: true, serial: 2, old_serial: 1, earliest_expire_epoch: 1795141752, write_id: { xid: null, seq_first: 11, seq_last: 42 }, generation: 57, ...o } });
+
+// the records of a key descriptor (keys.js keyRecords), read back as karidns-signzone reads them
+const readRecords = (text) => {
+  const out = [];
+  const b = Buffer.from(text ?? '');
+  let i = 0;
+  while (i < b.length) {
+    const eol = b.indexOf(10, i);
+    const [flags, active, published, len] = b.subarray(i, eol).toString().split(' ').map(Number);
+    out.push({ flags, active: active === 1, published: published === 1, content: b.subarray(eol + 1, eol + 1 + len).toString() });
+    i = eol + 1 + len + 1;
+  }
+  return out;
+};
 
 function setup(conf = SQLITE_CONF, over = {}) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-pl-'));
@@ -45,7 +74,7 @@ function setup(conf = SQLITE_CONF, over = {}) {
     importOut: importJson(),
     stderr: {},
     seen: [],
-    keygenCount: 0,
+    given: new Set(),
     ...over,
   };
   const t = tools(config.settings);
@@ -66,22 +95,35 @@ function setup(conf = SQLITE_CONF, over = {}) {
     async storedKeysNote() { return state.note ?? null; },
   };
   const run = async (file, argv, opts) => {
-    const name = Object.entries(t).find(([, v]) => v === file)?.[0];
-    calls.push({ name, argv, opts, files: fs.existsSync(opts.cwd) ? fs.readdirSync(opts.cwd).sort() : [] });
+    let name = Object.entries(t).find(([, v]) => v === file)?.[0];
+    if (name === 'signzone') name = argv[0] === 'key' ? 'dnskey' : argv[0];          // keygen, key dnskey, sign
+    calls.push({ name, argv, opts, fd3: opts.fd3, files: fs.existsSync(opts.cwd) ? fs.readdirSync(opts.cwd).sort() : [] });
     const res = (code, stdout = '', stderr = '') => ({ code, signal: null, stdout, stderr, truncated: false, timedOut: false, spawnError: null });
     if (state.spawnError === name) return { ...res(null), spawnError: 'spawn ENOENT' };
     const code = state.exit[name] ?? 0;
     switch (name) {
       case 'keygen': {
-        if (code) return res(code, '', 'dnssec-keygen: fatal: bad algorithm');
-        const alg = Object.entries({ RSASHA256: 8, ECDSAP256SHA256: 13, ED25519: 15 }).find(([n]) => n === argv[argv.indexOf('-a') + 1])[1];
-        const pool = POOL(alg);
-        const f = pool[state.keygenCount++ % pool.length];
-        const zone = argv[argv.length - 1];
-        const tag = state.badTag ? 1 : loadKey(zone, { flags: argv.includes('-f') ? 257 : 256, content: f.private }).tag;
-        const stem = `K${zone}.+${String(alg).padStart(3, '0')}+${String(tag).padStart(5, '0')}`;
-        fs.writeFileSync(path.join(argv[argv.indexOf('-K') + 1], `${stem}.private`), f.private);
-        return res(0, `${stem}\n`);
+        if (code) return res(code, '', 'karidns-signzone: fatal: bad algorithm');
+        const alg = Number(argv[argv.indexOf('-a') + 1]);
+        if (alg === 18 && state.noMldsa) return res(1, '', 'karidns-signzone: fatal: this OpenSSL has no ML-DSA-44 (OpenSSL 3.5 or later is required for algorithm 18)');
+        const flags = argv.includes('-f') ? 257 : 256;
+        const avoid = argv.includes('--avoid') ? argv[argv.indexOf('--avoid') + 1].split(',') : [];
+        const k = POOL(alg).find((x) => !avoid.includes(`${alg}+${tagFor(x, flags)}`) && !state.given.has(x.content));
+        if (!k) return res(1, '', 'karidns-signzone: fatal: no key with a key tag that does not collide with another key, is not on the --avoid list and is inside -M after 64 tries');
+        state.given.add(k.content);                                    // (a real keygen makes a new key every time)
+        const tag = state.badTag ? 1 : tagFor(k, flags);
+        return res(0, `${JSON.stringify({ algorithm: alg, tag, flags, dnskey: 'AQID', content: k.content })}\n`);
+      }
+      case 'dnskey': {
+        if (code) return res(code, '', 'karidns-signzone: fatal: the key descriptor has a bad header line');
+        const lines = readRecords(opts.fd3).map((r) => {
+          const k = KNOWN.find((x) => x.content === r.content);
+          if (/Algorithm: 18\b/.test(r.content) && state.noMldsa) return JSON.stringify({ error: 'this OpenSSL has no ML-DSA-44 (OpenSSL 3.5 or later is required for algorithm 18)' });
+          if (k) return JSON.stringify({ algorithm: k.alg, tag: tagFor(k, r.flags), flags: r.flags, warnings: 0, dnskey: `${r.flags} 3 ${k.alg} ${k.pub}` });
+          if (/Algorithm: 5\b/.test(r.content)) return JSON.stringify({ error: 'algorithm 5 (RSA/SHA-1) is refused: MUST NOT sign with it (RFC 9904 / RFC 9905)' });
+          return JSON.stringify({ error: '"PrivateKey:" is not base64' });
+        });
+        return res(0, state.dnskeyOut ?? lines.map((l) => `${l}\n`).join(''));
       }
       case 'zone':
         if (argv[0] === 'export') {
@@ -91,10 +133,9 @@ function setup(conf = SQLITE_CONF, over = {}) {
         }
         state.seen.push(['import', argv, fs.readFileSync(argv[argv.length - 1], 'utf8')]);
         return state.exit.import ? res(state.exit.import, state.importErr ?? '', 'import failed') : res(0, state.importOut);
-      case 'signzone': {
-        if (code) return res(code, '', state.stderr.signzone ?? 'dnssec-signzone: fatal: boom');
-        const stems = argv.filter((a) => /^K.+\+\d{3}\+\d{5}$/.test(a));
-        state.seen.push(['sign', argv, fs.readFileSync(argv[argv.length - 1 - stems.length], 'utf8')]);
+      case 'sign': {
+        if (code) return res(code, '', state.stderr.sign ?? 'karidns-signzone: fatal: boom');
+        state.seen.push(['sign', argv, fs.readFileSync(argv[argv.length - 1], 'utf8'), readRecords(opts.fd3)]);
         fs.writeFileSync(argv[argv.indexOf('-f') + 1], '; signed zone\n');
         return res(0);
       }
@@ -118,12 +159,14 @@ function setup(conf = SQLITE_CONF, over = {}) {
 
 const JOB = { domainId: 7, zone: 'example.test', request: null };
 const ENABLE = { id: 5, kind: 'enable', algorithm: 13, bits: null, keyType: 'csk', nsec: null };
-const row = (k, flags, active = true, published = true) => ({ id: 1, flags, active, published, content: k.private });
+const row = (k, flags, active = true, published = true) => ({ id: 1, flags, active, published, content: k.content });
 const names = (calls) => calls.map((c) => c.name);
 const empty = (work) => assert.deepEqual(fs.readdirSync(work), [], 'the work directory is empty');
-const noSecrets = (...texts) => { for (const t of texts) for (const s of SECRETS) assert.ok(!String(t).includes(s), 'key material in a message'); };
+const noSecrets = (...texts) => { for (const t of texts) for (const x of SECRETS) assert.ok(!String(t).includes(x), 'key material in a message'); };
+const noKeyInArgv = (calls) => { for (const c of calls) noSecrets(...c.argv); };
+const dnskeyLine = (k, flags) => `example.test. IN DNSKEY ${flags} 3 ${k.alg} ${k.pub}\n`;
 
-test('a zone that is signed already: export, sign, check, import; the keys are in files only while it runs', async () => {
+test('a zone that is signed already: key dnskey, export, sign, check, import; the keys go on descriptor 3, never to a file or an argv', async () => {
   const s = setup(SQLITE_CONF, { keys: [row(KSK, 257), row(ZSK, 256)] });
   try {
     const out = await signZone(s.ctx, JOB);
@@ -133,14 +176,17 @@ test('a zone that is signed already: export, sign, check, import; the keys are i
     assert.deepEqual(out.writeId, { xid: null, seq_first: 11, seq_last: 42 });
     assert.equal(out.generation, 57);                            // 0.7: the zone generation the import left (signed_generation)
     assert.equal(out.request, null);
-    assert.deepEqual(names(s.calls), ['zone', 'signzone', 'karicheck', 'zone', 'karictl']);
-    const [exp, sign, check, imp, reload] = s.calls;
+    assert.deepEqual(names(s.calls), ['dnskey', 'zone', 'sign', 'karicheck', 'zone', 'karictl']);
+    const [dk, exp, sign, check, imp, reload] = s.calls;
+    assert.deepEqual(dk.argv, ['key', 'dnskey', '--keys-fd', '3']);
+    assert.deepEqual(readRecords(dk.fd3).map((r) => [r.flags, r.active, r.content]), [[257, true, KSK.content], [256, true, ZSK.content]]);
     assert.deepEqual(exp.argv.slice(0, 5), ['export', '--signer', '--no-config', '--sqlite3', '/db/p.sqlite3']);
     assert.equal(exp.opts.timeoutMs, 1800000);
-    // the key files exist when dnssec-signzone runs
-    assert.ok(sign.files.includes(`${loadKey('example.test', { flags: 257, content: KSK.private }).base}.private`));
-    assert.ok(sign.files.some((f) => f.endsWith('.key')) && sign.files.includes('in.zone') && sign.files.includes('export.zone'));
-    assert.ok(sign.argv.includes('-x') && sign.argv.includes('-3') && !sign.argv.includes('-P'));
+    // no key file: the work directory has the zone text only; the active keys are on descriptor 3
+    assert.deepEqual(sign.files, ['export.zone', 'in.zone']);
+    assert.deepEqual(readRecords(sign.fd3).map((r) => r.content), [KSK.content, ZSK.content]);
+    assert.deepEqual(sign.argv.slice(-3), ['--keys-fd', '3', sign.argv[sign.argv.length - 1]]);
+    assert.ok(sign.argv.includes('-x') && sign.argv.includes('-3') && !sign.argv.includes('-P') && !sign.argv.includes('--zonemd'));
     assert.equal(sign.argv[sign.argv.indexOf('-i') + 1], String(3 * 86400 + 86400));
     assert.equal(sign.argv[sign.argv.indexOf('-e') + 1], 'now+1209600');
     assert.deepEqual(check.argv, ['zone', 'example.test', check.argv[2]]);
@@ -148,17 +194,19 @@ test('a zone that is signed already: export, sign, check, import; the keys are i
     assert.deepEqual(imp.argv.slice(0, 3), ['import', '--signer', '--json']);
     assert.ok(!imp.argv.includes('--reload'));
     assert.deepEqual(reload.argv, ['-c', '/etc/k.conf', 'reload', 'example.test']);
-    // the input of dnssec-signzone: the export without its apex DNSKEYs, then the DNSKEY of every key
+    // the input of karidns-signzone sign: the export without its apex DNSKEYs, then the DNSKEY of every key (as karidns-signzone key dnskey gave it)
     const inText = s.state.seen.find((x) => x[0] === 'sign')[2];
     assert.ok(inText.includes('sub DNSKEY 257 3 13 BELOWAPEX'), 'a DNSKEY below the apex stays');
     assert.ok(!inText.includes('OLDKEY'));
     assert.ok(inText.includes('@ RRSIG DNSKEY'));
     assert.equal(inText.split('\n').filter((l) => /^example\.test\. IN DNSKEY /.test(l)).length, 2);
+    assert.ok(inText.includes(dnskeyLine(KSK, 257)) && inText.includes(dnskeyLine(ZSK, 256)));
     // our own writes are known
     assert.ok(s.ctx.ownWrites.isOwn({ seq: 20, xid: null }));
     assert.equal(s.state.unlocked, 1);
     empty(s.work);
     noSecrets(...s.logs, JSON.stringify(out));
+    noKeyInArgv(s.calls);
   } finally { s.done(); }
 });
 
@@ -167,28 +215,28 @@ test('PostgreSQL: --reload in the import, no karictl', async () => {
   try {
     const out = await signZone(s.ctx, JOB);
     assert.equal(out.status, 'signed', out.error);
-    assert.deepEqual(names(s.calls), ['zone', 'signzone', 'karicheck', 'zone']);
-    const imp = s.calls[3].argv;
+    assert.deepEqual(names(s.calls), ['dnskey', 'zone', 'sign', 'karicheck', 'zone']);
+    const imp = s.calls[4].argv;
     assert.ok(imp.includes('--reload') && imp.includes('--conninfo-file') && imp.includes('--schema'));
-    assert.ok(s.calls[1].argv.includes('-z'), 'one key with the KSK flag: a CSK');
+    assert.ok(s.calls[2].argv.includes('-z'), 'one key with the KSK flag: a CSK');
     empty(s.work);
   } finally { s.done(); }
 });
 
-test('keys: published only -> its DNSKEY in the zone, no file, not passed; neither active nor published -> ignored (even broken)', async () => {
+test('keys: published only -> its DNSKEY in the zone, not passed to sign; neither active nor published -> ignored (even broken)', async () => {
   const s = setup(SQLITE_CONF, {
     keys: [row(KSK, 257), row(ZSK, 256, false, true), { id: 3, flags: 256, active: false, published: false, content: 'rubbish that must not be parsed' }],
   });
   try {
     const out = await signZone(s.ctx, JOB);
     assert.equal(out.status, 'signed', out.error);
-    const sign = s.calls.find((c) => c.name === 'signzone');
-    const stems = sign.argv.filter((a) => /^K.+\+\d{3}\+\d{5}$/.test(a));
-    assert.deepEqual(stems, [loadKey('example.test', { flags: 257, content: KSK.private }).base]);
+    const sign = s.calls.find((c) => c.name === 'sign');
+    assert.deepEqual(readRecords(sign.fd3).map((r) => [r.flags, r.content]), [[257, KSK.content]], 'only the active key signs');
     assert.ok(sign.argv.includes('-z'));
-    assert.equal(sign.files.filter((f) => f.endsWith('.private')).length, 1);
+    // key dnskey reads the published key too (its DNSKEY), not the one that is neither
+    assert.deepEqual(readRecords(s.calls[0].fd3).map((r) => [r.flags, r.active, r.published]), [[257, true, true], [256, false, true]]);
     const inText = s.state.seen.find((x) => x[0] === 'sign')[2];
-    assert.ok(inText.includes(loadKey('example.test', { flags: 256, content: ZSK.private }).dnskey), 'the published key is in the zone');
+    assert.ok(inText.includes(dnskeyLine(ZSK, 256)), 'the published key is in the zone');
     empty(s.work);
   } finally { s.done(); }
 });
@@ -198,26 +246,30 @@ test('first signing (request enable, no keys, a CSK): keys generated, signed, ch
   try {
     const out = await signZone(s.ctx, { ...JOB, request: ENABLE });
     assert.equal(out.status, 'signed', out.error);
-    assert.deepEqual(names(s.calls), ['keygen', 'zone', 'signzone', 'karicheck', 'zone', 'karictl']);   // one reload: the INSERT was before the import
-    assert.deepEqual(s.calls[0].argv.slice(0, 5), ['-q', '-a', 'ECDSAP256SHA256', '-f', 'KSK']);
-    const sign = s.calls[2].argv;
+    // keygen; key dnskey of the new key (its tag checked); key dnskey of the zone's keys; export; sign; check; import; one reload: the INSERT was before the import
+    assert.deepEqual(names(s.calls), ['keygen', 'dnskey', 'dnskey', 'zone', 'sign', 'karicheck', 'zone', 'karictl']);
+    assert.deepEqual(s.calls[0].argv, ['keygen', '-a', '13', '-f', 'KSK', '--json', 'example.test']);
+    assert.equal(s.calls[0].fd3, undefined);
+    const sign = s.calls[4].argv;
     assert.deepEqual(sign.slice(sign.indexOf('-3'), sign.indexOf('-3') + 4), ['-3', '-', '-H', '0']);
     assert.ok(sign.includes('-z'));
     // review W1-L1 (0.7): the key is in cryptokeys before the import makes its DNSKEY servable (it used to be stored after the import: a crash in between lost it),
     // the request named in the same write; what is stored is the sanitized private key
-    assert.deepEqual(s.state.insertedAfter, ['keygen', 'zone', 'signzone', 'karicheck']);
+    assert.deepEqual(s.state.insertedAfter, ['keygen', 'dnskey', 'dnskey', 'zone', 'sign', 'karicheck']);
     assert.equal(s.state.insertedFor, 5);
     assert.equal(s.state.inserted.length, 1);
     assert.equal(s.state.inserted[0].flags, 257);
-    assert.match(s.state.inserted[0].content, /^Private-key-format: v1\.3\nAlgorithm: 13 \(ECDSAP256SHA256\)\nPrivateKey: \S+\n$/);
+    assert.match(s.state.inserted[0].content, /^Private-key-format: v1\.2\nAlgorithm: 13 \(ECDSAP256SHA256\)\nPrivateKey: \S+\n$/);
     assert.ok(!/Created|Publish|Activate/.test(s.state.inserted[0].content));
     assert.equal(out.request.state, 'done');
-    assert.match(out.request.message, /signing enabled: key \d+ \(algorithm 13, flags 257\)/);
+    assert.equal(out.request.message, `signing enabled: key ${tagFor(KSK, 257)} (algorithm 13, flags 257)`);
     assert.ok(s.ctx.ownWrites.isOwn({ seq: 5, xid: 'X1' }), 'the change log rows of the key INSERT are ours');
     const inText = s.state.seen.find((x) => x[0] === 'sign')[2];
     assert.equal(inText.split('\n').filter((l) => / IN DNSKEY 257 3 13 /.test(l)).length, 1);
+    assert.deepEqual(s.state.seen.find((x) => x[0] === 'sign')[3].map((r) => r.content), [s.state.inserted[0].content], 'the new key signs');
     empty(s.work);
     noSecrets(...s.logs, JSON.stringify(out));
+    noKeyInArgv(s.calls);
   } finally { s.done(); }
 });
 
@@ -227,9 +279,10 @@ test('first signing with a KSK and a ZSK, and NSEC when asked for', async () => 
     const out = await signZone(s.ctx, { ...JOB, request: { ...ENABLE, keyType: 'ksk', nsec: 'nsec', algorithm: 8, bits: 2048 } });
     assert.equal(out.status, 'signed', out.error);
     assert.deepEqual(names(s.calls).slice(0, 2), ['keygen', 'keygen']);
-    assert.deepEqual(s.calls[0].argv.slice(0, 7), ['-q', '-a', 'RSASHA256', '-b', '2048', '-f', 'KSK']);
-    assert.ok(!s.calls[1].argv.includes('-f'));
-    const sign = s.calls.find((c) => c.name === 'signzone').argv;
+    assert.deepEqual(s.calls[0].argv, ['keygen', '-a', '8', '-b', '2048', '-f', 'KSK', '--json', 'example.test']);
+    // the ZSK avoids the key tag of the KSK made before it
+    assert.deepEqual(s.calls[1].argv, ['keygen', '-a', '8', '-b', '2048', '--json', '--avoid', `8+${tagFor(POOL(8)[0], 257)}`, 'example.test']);
+    const sign = s.calls.find((c) => c.name === 'sign').argv;
     assert.ok(sign.includes('-x') && !sign.includes('-3'));
     assert.deepEqual(s.state.inserted.map((k) => k.flags), [257, 256]);
     empty(s.work);
@@ -240,7 +293,7 @@ test('first signing with an opt-out setting', async () => {
   const s = setup(`${SQLITE_CONF}\nnsec3-opt-out = yes`, { meta: { signer: false, presigned: false, nsec3param: null }, exportText: EXPORT_UNSIGNED });
   try {
     await signZone(s.ctx, { ...JOB, request: ENABLE });
-    assert.ok(s.calls.find((c) => c.name === 'signzone').argv.includes('-A'));
+    assert.ok(s.calls.find((c) => c.name === 'sign').argv.includes('-A'));
   } finally { s.done(); }
 });
 
@@ -263,7 +316,7 @@ test('request enable for a presigned zone that has keys: they are used, none are
     assert.equal(out.status, 'signed', out.error);
     assert.ok(!names(s.calls).includes('keygen'));
     assert.equal(out.request.message, "signing enabled with the zone's keys");
-    assert.ok(!s.calls.find((c) => c.name === 'signzone').argv.includes('-3'), 'NSEC: the zone has no NSEC3PARAM');
+    assert.ok(!s.calls.find((c) => c.name === 'sign').argv.includes('-3'), 'NSEC: the zone has no NSEC3PARAM');
     assert.deepEqual(s.state.inserted, []);
   } finally { s.done(); }
 });
@@ -310,33 +363,36 @@ test('a zone name that is not plain: refused before any directory or process', a
   } finally { s.done(); }
 });
 
-test('a broken key: failed, nothing exported, nothing written, directory empty, no key material in the message', async () => {
+test('a broken key: failed with the row named, nothing exported, nothing written, directory empty, no key material in the message', async () => {
   const s = setup(SQLITE_CONF, { keys: [row(KSK, 257), { id: 2, flags: 256, active: true, published: true, content: `Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: ${'SECRETSECRET'}!\n` }] });
   try {
     const out = await signZone(s.ctx, JOB);
     assert.equal(out.status, 'failed');
-    assert.match(out.error, /not base64/);
+    assert.equal(out.error, 'cryptokeys row 2: "PrivateKey:" is not base64');
     assert.ok(!out.error.includes('SECRETSECRET'));
-    assert.deepEqual(s.calls, []);
+    assert.deepEqual(names(s.calls), ['dnskey']);
     assert.equal(s.state.unlocked, 1);
     empty(s.work);
   } finally { s.done(); }
 });
 
-test('keys that cannot sign: none active, no KSK, the same key twice, a SHA-1 key', async () => {
-  for (const [keys, re] of [
-    [[], /no active key/],
-    [[row(KSK, 257, false, true)], /no active key/],
-    [[row(ZSK, 256)], /no active key-signing key/],
-    [[row(KSK, 257), { ...row(KSK, 257), id: 9 }], /same algorithm and key tag/],
-    [[{ id: 1, flags: 257, active: true, published: true, content: 'Private-key-format: v1.2\nAlgorithm: 5 (RSASHA1)\n' }], /RFC 9904/],
+test('keys that cannot sign: none active, no KSK, the same key twice, a SHA-1 key, flags that are not 256 or 257, no text; algorithm 18 without OpenSSL 3.5', async () => {
+  for (const [keys, re, ran, over = {}] of [
+    [[], /no active key/, []],
+    [[row(KSK, 257, false, true)], /no active key/, ['dnskey']],
+    [[row(ZSK, 256)], /no active key-signing key/, ['dnskey']],
+    [[row(KSK, 257), { ...row(KSK, 257), id: 9 }], /same algorithm and key tag/, ['dnskey']],
+    [[{ id: 1, flags: 257, active: true, published: true, content: 'Private-key-format: v1.2\nAlgorithm: 5 (RSASHA1)\n' }], /^cryptokeys row 1: algorithm 5 .*RFC 9904/, ['dnskey']],
+    [[{ ...row(KSK, 257), flags: 385 }], /^cryptokeys row 1: the key has flags 385, 256 or 257 is expected$/, []],
+    [[{ ...row(KSK, 257), content: '' }], /^cryptokeys row 1: the key has no content$/, []],
+    [[row(POOL(18)[0], 257)], /^cryptokeys row 1: this OpenSSL has no ML-DSA-44 \(OpenSSL 3\.5 or later is required for algorithm 18\)$/, ['dnskey'], { noMldsa: true }],
   ]) {
-    const s = setup(SQLITE_CONF, { keys });
+    const s = setup(SQLITE_CONF, { keys, ...over });
     try {
       const out = await signZone(s.ctx, JOB);
       assert.equal(out.status, 'failed');
       assert.match(out.error, re);
-      assert.deepEqual(s.calls, []);
+      assert.deepEqual(names(s.calls), ran);
       empty(s.work);
     } finally { s.done(); }
   }
@@ -356,28 +412,36 @@ test('NSEC3PARAM metadata with salt and iterations is kept', async () => {
   const s = setup(SQLITE_CONF, { keys: [row(KSK, 257)], meta: { signer: true, presigned: true, nsec3param: '1 0 5 AABB' } });
   try {
     await signZone(s.ctx, JOB);
-    const a = s.calls.find((c) => c.name === 'signzone').argv;
+    const a = s.calls.find((c) => c.name === 'sign').argv;
     assert.deepEqual(a.slice(a.indexOf('-3'), a.indexOf('-3') + 4), ['-3', 'AABB', '-H', '5']);
   } finally { s.done(); }
 });
 
-test('a zone with settings of its own, verify off', async () => {
-  const s = setup(`${SQLITE_CONF}\n[zone example.test]\nvalidity = 2h\nrefresh = 20m\njitter = 5m\nverify = no`, { keys: [row(KSK, 257)] });
+test('a zone with settings of its own, verify off, a ZONEMD (RFC 8976: zonemd = sha384, G1-D3)', async () => {
+  const s = setup(`${SQLITE_CONF}\n[zone example.test]\nvalidity = 2h\nrefresh = 20m\njitter = 5m\nverify = no\nzonemd = sha384`, { keys: [row(KSK, 257)] });
   try {
     await signZone(s.ctx, JOB);
-    const a = s.calls.find((c) => c.name === 'signzone').argv;
+    const a = s.calls.find((c) => c.name === 'sign').argv;
     assert.equal(a[a.indexOf('-e') + 1], 'now+7200');
     assert.equal(a[a.indexOf('-i') + 1], '1500');
     assert.ok(a.includes('-P'));
+    assert.equal(a[a.indexOf('--zonemd') + 1], 'sha384');
   } finally { s.done(); }
+  // another zone keeps the default: no ZONEMD
+  const o = setup(`${SQLITE_CONF}\n[zone other.test]\nzonemd = sha512`, { keys: [row(KSK, 257)] });
+  try {
+    await signZone(o.ctx, JOB);
+    assert.ok(!o.calls.find((c) => c.name === 'sign').argv.includes('--zonemd'));
+  } finally { o.done(); }
 });
 
 test('every tool that fails fails the zone, with its message, and nothing after it runs', async () => {
   const cases = [
-    ['export', { export: 1 }, /karidns-zone export: export failed: cryptokeys/, ['zone']],
-    ['signzone', { signzone: 1 }, /dnssec-signzone: dnssec-signzone: fatal: boom/, ['zone', 'signzone']],
-    ['karicheck', { karicheck: 1 }, /karicheck: .*zone\.dnssec\.thing: error/, ['zone', 'signzone', 'karicheck']],
-    ['import', { import: 1 }, /karidns-zone import: import failed/, ['zone', 'signzone', 'karicheck', 'zone']],
+    ['dnskey', { dnskey: 1 }, /karidns-signzone key dnskey: karidns-signzone: fatal: the key descriptor has a bad header line/, ['dnskey']],
+    ['export', { export: 1 }, /karidns-zone export: export failed: cryptokeys/, ['dnskey', 'zone']],
+    ['sign', { sign: 1 }, /karidns-signzone sign: karidns-signzone: fatal: boom/, ['dnskey', 'zone', 'sign']],
+    ['karicheck', { karicheck: 1 }, /karicheck: .*zone\.dnssec\.thing: error/, ['dnskey', 'zone', 'sign', 'karicheck']],
+    ['import', { import: 1 }, /karidns-zone import: import failed/, ['dnskey', 'zone', 'sign', 'karicheck', 'zone']],
   ];
   for (const [name, exit, re, ran] of cases) {
     const s = setup(SQLITE_CONF, { keys: [row(KSK, 257)], exit: { ...EXIT0, ...exit } });
@@ -393,8 +457,8 @@ test('every tool that fails fails the zone, with its message, and nothing after 
   }
 });
 
-test('dnssec-signzone: its message is cut to 1 KB, control characters removed', async () => {
-  const s = setup(SQLITE_CONF, { keys: [row(KSK, 257)], exit: { signzone: 1 }, stderr: { signzone: `bad\u0000\u0007 ${'x'.repeat(5000)}` } });
+test('karidns-signzone sign: its message is cut to 1 KB, control characters removed', async () => {
+  const s = setup(SQLITE_CONF, { keys: [row(KSK, 257)], exit: { sign: 1 }, stderr: { sign: `bad\u0000\u0007 ${'x'.repeat(5000)}` } });
   try {
     const out = await signZone(s.ctx, JOB);
     assert.equal(out.status, 'failed');
@@ -404,10 +468,10 @@ test('dnssec-signzone: its message is cut to 1 KB, control characters removed', 
 });
 
 test('a tool that cannot be started', async () => {
-  const s = setup(SQLITE_CONF, { keys: [row(KSK, 257)], spawnError: 'signzone' });
+  const s = setup(SQLITE_CONF, { keys: [row(KSK, 257)], spawnError: 'dnskey' });
   try {
     const out = await signZone(s.ctx, JOB);
-    assert.match(out.error, /dnssec-signzone could not be started: spawn ENOENT/);
+    assert.match(out.error, /karidns-signzone key dnskey could not be started: spawn ENOENT/);
   } finally { s.done(); }
   const s2 = setup(SQLITE_CONF, { keys: [row(KSK, 257)], spawnError: 'zone' });
   try {
@@ -461,7 +525,7 @@ test('exit status 3 of the first signing: the new keys stay stored, and the next
     assert.ok(!names(again.calls).includes('keygen'));
     assert.deepEqual(again.state.inserted, []);
     assert.deepEqual(out.request, { state: 'done', message: 'signing enabled with the keys an earlier try stored (cryptokeys 40)' });
-    const sign = again.calls.find((c) => c.name === 'signzone').argv;
+    const sign = again.calls.find((c) => c.name === 'sign').argv;
     assert.ok(sign.includes('-3'), 'the request decides the chain (NSEC3), as for a first signing');
     empty(again.work);
   } finally { again.done(); }
@@ -561,14 +625,15 @@ test('the message of a failed import is the first error of its JSON document', a
 
 test('tool failures with no output at all, a timeout, too much output', async () => {
   const bare = (o) => ({ code: 5, signal: null, stdout: '', stderr: '', truncated: false, timedOut: false, spawnError: null, ...o });
-  const run = (o) => async (file, argv, opts) => {
+  const run = (o, orig) => async (file, argv, opts) => {
     if (file === tools(parseConfig(SQLITE_CONF).settings).zone && argv[0] === 'export') return bare(o);
+    if (argv[0] === 'key') return orig(file, argv, opts);
     throw new Error('not reached');
   };
   for (const [o, re] of [[{}, /exit status 5/], [{ signal: 'SIGSEGV' }, /exit status 5 \(SIGSEGV\)/], [{ timedOut: true }, /timed out/], [{ truncated: true }, /wrote too much/]]) {
     const s = setup(SQLITE_CONF, { keys: [row(KSK, 257)] });
     try {
-      s.ctx.run = run(o);
+      s.ctx.run = run(o, s.ctx.run);
       const r = await signZone(s.ctx, JOB);
       assert.match(r.error, re);
     } finally { s.done(); }
@@ -606,7 +671,7 @@ test('the keys cannot be stored at all: nothing is written, the zone is not sign
     assert.equal(out.status, 'failed');
     assert.equal(out.request.state, 'failed');
     assert.match(out.request.message, /^the new keys could not be stored \(connection reset\): nothing was written, the zone is not signed; file the request again$/);
-    assert.deepEqual(names(s.calls), ['keygen', 'zone', 'signzone', 'karicheck'], 'no import');
+    assert.deepEqual(names(s.calls), ['keygen', 'dnskey', 'dnskey', 'zone', 'sign', 'karicheck'], 'no import');
     assert.deepEqual(s.state.slept, [1000, 2000, 4000]);
     empty(s.work);
     noSecrets(...s.logs, JSON.stringify(out));
@@ -620,8 +685,9 @@ test('a key request of kind add: a key is made and stored, the zone is signed by
     assert.equal(out.status, 'key-added');
     assert.equal(out.request.state, 'done');
     assert.match(out.request.message, /^key \d+ \(algorithm 13, flags 256\) added$/);
-    assert.deepEqual(names(s.calls), ['keygen']);
-    assert.ok(!s.calls[0].argv.includes('-f'));
+    // the keys of the zone (their tags, to avoid), the new key, its tag checked
+    assert.deepEqual(names(s.calls), ['dnskey', 'keygen', 'dnskey']);
+    assert.deepEqual(s.calls[1].argv, ['keygen', '-a', '13', '--json', '--avoid', `13+${tagFor(KSK, 257)}`, 'example.test']);
     assert.deepEqual(s.state.inserted.map((k) => k.flags), [256]);
     // 0.7 (external audit F-49): the statement that stores the key answers the request (no second key after a crash between two statements)
     assert.equal(s.state.insertedFor, 8);
@@ -632,50 +698,82 @@ test('a key request of kind add: a key is made and stored, the zone is signed by
     try {
       const o2 = await signZone(s2.ctx, { ...JOB, request: { id: 9, kind: 'add', algorithm: 15, bits: null, keyType: 'ksk', nsec: null } });
       assert.equal(o2.status, 'key-added');
-      assert.deepEqual(s2.calls[0].argv.slice(0, 5), ['-q', '-a', 'ED25519', '-f', 'KSK']);
+      assert.deepEqual(s2.calls[0].argv, ['keygen', '-a', '15', '-f', 'KSK', '--json', 'example.test']);
     } finally { s2.done(); }
   } finally { s.done(); }
 });
 
-test('a new key whose algorithm and key tag a key of the zone has is made again (0.7, external audit F-49)', async () => {
-  // the fake dnssec-keygen hands out the keys of the pool in turn: the first is the zone's ZSK already (same algorithm, flags and so key tag)
+test('a new key avoids the algorithm and key tag of every key of the zone (0.7, external audit F-49; 0.8: karidns-signzone keygen --avoid)', async () => {
+  // the fake keygen hands out the first key of the pool whose tag is not on the list: the first is the zone's ZSK already (same algorithm, flags and so key tag)
   const s = setup(SQLITE_CONF, { keys: [row(KSK, 257), { ...row(POOL(13)[0], 256), id: 2 }] });
   try {
     const out = await signZone(s.ctx, { ...JOB, request: { id: 8, kind: 'add', algorithm: 13, bits: null, keyType: 'zsk', nsec: null } });
     assert.equal(out.status, 'key-added', out.error);
-    assert.deepEqual(names(s.calls), ['keygen', 'keygen'], 'made again once');
-    const had = loadKey('example.test', { flags: 256, content: POOL(13)[0].private });
-    const made = loadKey('example.test', { flags: 256, content: s.state.inserted[0].content });
-    assert.notEqual(made.tag, had.tag);
-    assert.ok(s.logs.some((l) => new RegExp(`the new key has the key tag ${had.tag} of another key of the zone`).test(l)));
+    const kg = s.calls.find((c) => c.name === 'keygen').argv;
+    assert.deepEqual(kg.slice(kg.indexOf('--avoid'), kg.indexOf('--avoid') + 2), ['--avoid', `13+${tagFor(KSK, 257)},13+${tagFor(POOL(13)[0], 256)}`]);
+    assert.equal(s.state.inserted[0].content, POOL(13)[1].content);
     empty(s.work);
   } finally { s.done(); }
-  // a key tag that never comes free: the request fails after KEYGEN_TRIES keys, nothing is stored
+  // a key tag that never comes free: karidns-signzone gives up, the request fails, nothing is stored
   const s2 = setup(SQLITE_CONF, { keys: POOL(13).map((k, i) => ({ ...row(k, 256), id: i + 1 })).concat([{ ...row(KSK, 257), id: 99 }]) });
   try {
     const out = await signZone(s2.ctx, { ...JOB, request: { id: 8, kind: 'add', algorithm: 13, bits: null, keyType: 'zsk', nsec: null } });
     assert.equal(out.status, 'failed');
-    assert.match(out.error, new RegExp(`dnssec-keygen made ${KEYGEN_TRIES} keys in a row whose algorithm and key tag a key of the zone has already`));
-    assert.equal(names(s2.calls).length, KEYGEN_TRIES);
+    assert.match(out.error, /karidns-signzone keygen \(algorithm 13 \(ECDSAP256SHA256\)\): karidns-signzone: fatal: no key with a key tag that does not collide/);
     assert.deepEqual(s2.state.inserted, []);
     empty(s2.work);
   } finally { s2.done(); }
-  // the KSK and the ZSK of one enable request avoid each other as well (keyIdsOf: the rows that can be read)
-  assert.deepEqual([...keyIdsOf('example.test', [row(KSK, 257), { flags: 256, content: 'broken' }])], [`13+${loadKey('example.test', { flags: 257, content: KSK.private }).tag}`]);
+  // keyIdsOf: the rows that can be read (a broken one, or one with bad flags, is left out: the run that signs names it)
+  const k = setup(SQLITE_CONF);
+  try {
+    const dir = fs.mkdtempSync(path.join(k.work, 'i-'));
+    assert.deepEqual([...await keyIdsOf(k.ctx, dir, [row(KSK, 257), { flags: 256, content: 'broken' }, { flags: 3, content: 'x' }])], [`13+${tagFor(KSK, 257)}`]);
+    assert.deepEqual([...await keyIdsOf(k.ctx, dir, [])], []);
+    // key dnskey that does not answer each key is an error
+    k.state.dnskeyOut = '';
+    await assert.rejects(describeKeys(k.ctx, dir, [row(KSK, 257)]), /gave 0 answer\(s\) for 1 key\(s\)/);
+  } finally { k.done(); }
 });
 
-test('a zone name too long for the key file names of BIND is refused before anything runs (0.7, external audit F-72)', async () => {
+test('algorithm 18 (MLDSA44, draft-westerbaan-dnssec-mldsa-04): a first signing; without OpenSSL 3.5 the request fails with the reason (G1-D4)', async () => {
+  const s = setup(SQLITE_CONF, { meta: { signer: false, presigned: false, nsec3param: null }, exportText: EXPORT_UNSIGNED });
+  try {
+    const out = await signZone(s.ctx, { ...JOB, request: { ...ENABLE, algorithm: 18, keyType: 'ksk' } });
+    assert.equal(out.status, 'signed', out.error);
+    assert.deepEqual(s.calls.filter((c) => c.name === 'keygen').map((c) => c.argv.slice(0, 3)), [['keygen', '-a', '18'], ['keygen', '-a', '18']]);
+    assert.deepEqual(s.state.inserted.map((k) => [k.flags, /^Private-key-format: v1\.3\nAlgorithm: 18 \(MLDSA44\)\n/.test(k.content)]), [[257, true], [256, true]]);
+    assert.ok(s.calls.find((c) => c.name === 'sign').argv.includes('-x'));
+    const inText = s.state.seen.find((x) => x[0] === 'sign')[2];
+    assert.equal(inText.split('\n').filter((l) => / IN DNSKEY 25[67] 3 18 /.test(l)).length, 2);
+    assert.match(out.request.message, /^signing enabled: key \d+ \(algorithm 18, flags 257\), key \d+ \(algorithm 18, flags 256\)$/);
+    noSecrets(...s.logs, JSON.stringify(out));
+    noKeyInArgv(s.calls);
+    empty(s.work);
+  } finally { s.done(); }
+  const n = setup(SQLITE_CONF, { meta: { signer: false, presigned: false, nsec3param: null }, exportText: EXPORT_UNSIGNED, noMldsa: true });
+  try {
+    const out = await signZone(n.ctx, { ...JOB, request: { ...ENABLE, algorithm: 18 } });
+    assert.equal(out.status, 'failed');
+    assert.equal(out.request.state, 'failed');
+    assert.equal(out.request.message, 'karidns-signzone keygen (algorithm 18 (MLDSA44)): karidns-signzone: fatal: this OpenSSL has no ML-DSA-44 (OpenSSL 3.5 or later is required for algorithm 18)');
+    assert.deepEqual(names(n.calls), ['keygen']);
+    assert.deepEqual(n.state.inserted, []);
+    empty(n.work);
+  } finally { n.done(); }
+});
+
+test('a zone name too long for the DS set file (dsset-<zone>.) is refused before anything runs', async () => {
   const l63 = 'a'.repeat(63);
   const at = (n) => `${l63}.${l63}.${l63}.${'b'.repeat(n - 3 * 64)}`;
-  assert.equal(at(236).length, 236);
+  assert.equal(at(249).length, 249);
   const s = setup(SQLITE_CONF, { keys: [row(KSK, 257)] });
   try {
-    const out = await signZone(s.ctx, { ...JOB, zone: at(236) });
+    const out = await signZone(s.ctx, { ...JOB, zone: at(249) });
     assert.equal(out.status, 'failed');
-    assert.match(out.error, new RegExp(`zone name of 236 octets: BIND's key files .* of a zone longer than ${NAME_MAX - 20} octets exceed the file name limit of 255`));
+    assert.match(out.error, new RegExp(`zone name of 249 octets: the DS set file of the signature \\(dsset-<zone>\\.\\) of a zone longer than ${NAME_MAX - 7} octets exceeds the file name limit of 255`));
     assert.deepEqual(s.calls, []);
     empty(s.work);
-    const ok = await signZone(s.ctx, { ...JOB, zone: at(235) });
+    const ok = await signZone(s.ctx, { ...JOB, zone: at(248) });
     assert.notEqual(ok.status, 'failed', ok.error);
   } finally { s.done(); }
 });
@@ -699,12 +797,40 @@ test('add for a zone that is not the signer\'s, a key that cannot be stored, key
   s = setup(SQLITE_CONF, { exit: { ...EXIT0, keygen: 1 } });
   try {
     const out = await signZone(s.ctx, { ...JOB, request: add });
-    assert.match(out.error, /dnssec-keygen: dnssec-keygen: fatal: bad algorithm/);
+    assert.match(out.error, /karidns-signzone keygen \(algorithm 13 \(ECDSAP256SHA256\)\): karidns-signzone: fatal: bad algorithm/);
+  } finally { s.done(); }
+  // a key size keygenArgv refuses (G1-D6), a key text keygen gave that key dnskey cannot read, an answer that is not the key asked for
+  s = setup(SQLITE_CONF);
+  try {
+    const out = await signZone(s.ctx, { ...JOB, request: { ...add, algorithm: 8, bits: 1024 } });
+    assert.match(out.error, /^RSA key size must be 2048 to 4096$/);
+    assert.deepEqual(s.calls, []);
+  } finally { s.done(); }
+  // (keygen answers stdout instead of its own)
+  const keygenSays = (x, stdout) => { const orig = x.ctx.run; x.ctx.run = async (file, argv, opts) => (argv[0] === 'keygen' ? { ...(await orig(file, argv, opts)), stdout } : orig(file, argv, opts)); };
+  s = setup(SQLITE_CONF);
+  keygenSays(s, JSON.stringify({ algorithm: 13, tag: 1, flags: 257, content: 'broken' }));
+  try {
+    const out = await signZone(s.ctx, { ...JOB, request: add });
+    assert.match(out.error, /^the key tag of the new key \("PrivateKey:" is not base64\) is not the one karidns-signzone keygen gave \(1\)$/);
+  } finally { s.done(); }
+  s = setup(SQLITE_CONF);
+  keygenSays(s, JSON.stringify({ algorithm: 15, tag: 1, flags: 257, content: 'x' }));
+  try {
+    const out = await signZone(s.ctx, { ...JOB, request: add });
+    assert.match(out.error, /made a key of algorithm 15 with flags 257, not 13 with 257/);
+  } finally { s.done(); }
+  // a keygen that gave a tag another key has (it was on --avoid): refused
+  s = setup(SQLITE_CONF, { keys: [row(KSK, 257)] });
+  keygenSays(s, JSON.stringify({ algorithm: 13, tag: tagFor(KSK, 257), flags: 257, content: 'x' }));
+  try {
+    const out = await signZone(s.ctx, { ...JOB, request: add });
+    assert.match(out.error, new RegExp(`made a key with the key tag ${tagFor(KSK, 257)} of another key of the zone`));
   } finally { s.done(); }
   s = setup(SQLITE_CONF, { badTag: true });
   try {
     const out = await signZone(s.ctx, { ...JOB, request: add });
-    assert.match(out.error, /key tag computed for the new key \(\d+\) is not the one dnssec-keygen chose \(1\)/);
+    assert.match(out.error, /the key tag of the new key \(\d+\) is not the one karidns-signzone keygen gave \(1\)/);
     assert.deepEqual(s.state.inserted, []);
     empty(s.work);
   } finally { s.done(); }
@@ -788,7 +914,8 @@ test('insertKeysWithRetry and generateKeys directly', async () => {
     const dir = fs.mkdtempSync(path.join(s.work, 'g-'));
     const keys = await generateKeys(s.ctx, dir, 'example.test', { kind: 'enable', keyType: 'ksk', algorithm: 13, bits: null });
     assert.deepEqual(keys.map((k) => k.flags), [257, 256]);
-    assert.equal(keys[0].key.algorithm, 13);
+    assert.equal(keys[0].algorithm, 13);
+    assert.equal(keys[0].tag, tagFor(POOL(13)[0], 257));
     fs.rmSync(dir, { recursive: true });
   } finally { s.done(); }
 });
@@ -800,8 +927,8 @@ test('a first signing reloads the zone once: the INSERT of the keys was before t
   try {
     const out = await signZone(pg.ctx, { ...JOB, request: ENABLE });
     assert.equal(out.status, 'signed', out.error);
-    assert.deepEqual(names(pg.calls), ['keygen', 'zone', 'signzone', 'karicheck', 'zone']);
-    assert.ok(pg.calls[4].argv.includes('--reload'));
+    assert.deepEqual(names(pg.calls), ['keygen', 'dnskey', 'dnskey', 'zone', 'sign', 'karicheck', 'zone']);
+    assert.ok(pg.calls[6].argv.includes('--reload'));
     assert.deepEqual(out.warnings, []);
   } finally { pg.done(); }
   // SQLite3: karictl once; a failure is a warning, and a karictl that cannot be run at all as well

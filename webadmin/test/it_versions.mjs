@@ -7,7 +7,7 @@
 //   node webadmin/test/it_versions.mjs
 //
 // The zones: example.test (a domain master `dom`, a subdomain master `sub` on sub.example.test), signed.test (kept by the signer: the metadata X-KARIDNS-SIGNER; the
-// signer's own writes are made here with SQL), tpl.test (made from a template).  Prints "  [ OK ] ..." / "  [FAIL] ..." lines; exits 1 when anything failed.
+// signer's own writes are made here with SQL), zmd.test (three imports of an operator, a ZONEMD from the second on), tpl.test (made from a template).  Prints "  [ OK ] ..." / "  [FAIL] ..." lines; exits 1 when anything failed.
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -203,6 +203,39 @@ eq('a commit that expects an older head is a 409 version-changed and writes noth
 const hok = await admin('POST', `${V}/9/rollback`, { body: { expect_version: 10, dry_run: true } });
 eq('...with the head of the preview it is accepted (a dry run, so that the history stays as the next checks expect)', [hok.status, hok.body.allowed, hok.body.head_version], [200, true, 10]);
 
+// ---------------------------------------------------------------------------------------------------------------------------------- a ZONEMD in the history (R2-M1)
+console.log('-- a zone with a ZONEMD in its history (an operator\'s imports): the diff against the zone and the rollback leave it out');
+const ZM = '/datasets/main/zones/zmd.test';
+const zmdNow = () => sql("SELECT count(*), min(substr(r.content, 1, 12)) FROM records r JOIN domains d ON d.id = r.domain_id WHERE d.name = 'zmd.test' AND r.type = 'ZONEMD'");
+const names = (list) => (list ?? []).map((x) => [x.name, x.type]);
+const skippedZmd = [['zmd.test.', 'ZONEMD']];
+const zmd3 = zmdNow();
+eq('the ZONEMD of the third import is in the zone, and the history has it', [zmd3, names((await admin('GET', `${ZM}/versions/3`)).body.rrsets)], ['1|3 1 1 cdcdcd', [['www.zmd.test.', 'A'], ['zmd.test.', 'MX'], ['zmd.test.', 'ZONEMD']]]);
+for (const [from, what] of [[1, 'made'], [2, 'replaced']]) {
+  const d = await admin('GET', `${ZM}/versions/${from}/diff?to=current`);
+  eq(`the diff of version ${from} against the zone (the ZONEMD was ${what} since)`, [d.status, names(d.body.rrsets), names(d.body.skipped)], [200, [['www.zmd.test.', 'A'], ['zmd.test.', 'MX']], skippedZmd]);
+}
+eq('the diff of versions 2 and 3 shows it (the history itself)', names((await admin('GET', `${ZM}/versions/2/diff?to=3`)).body.rrsets), [['www.zmd.test.', 'A'], ['zmd.test.', 'MX'], ['zmd.test.', 'ZONEMD']]);
+const zdry = await admin('POST', `${ZM}/versions/1/rollback`, { body: { dry_run: true } });
+eq('a dry run of the rollback to version 1 (no ZONEMD then)', [zdry.status, zdry.body.allowed, zdry.body.restored, names(zdry.body.skipped).filter(([, t]) => t !== 'SOA')], [200, true, 2, skippedZmd]);
+const zrb = await admin('POST', `${ZM}/versions/2/rollback`, { body: {} });
+eq('the rollback to version 2 is committed: www and the MX are back', [zrb.status, zrb.body.committed, zrb.body.restored, names(zrb.body.skipped).filter(([, t]) => t !== 'SOA'), contents(await rrsetOf('www.zmd.test', 'A', ZM)), contents(await rrsetOf('zmd.test', 'MX', ZM))],
+  [200, true, 2, skippedZmd, ['192.0.2.10'], ['10 ns1.zmd.test']]);
+const zf = await admin('POST', `${ZM}/versions/3/rollback`, { body: { force: true } });
+eq('...and with force: true to version 3', [zf.status, zf.body.committed, contents(await rrsetOf('www.zmd.test', 'A', ZM))], [200, true, ['192.0.2.11']]);
+const zf1 = await admin('POST', `${ZM}/versions/1/rollback`, { body: { force: true } });
+eq('...and to version 1', [zf1.status, zf1.body.committed, names(zf1.body.skipped).filter(([, t]) => t !== 'SOA')], [200, true, skippedZmd]);
+eq('...the ZONEMD in the zone was never touched', zmdNow(), zmd3);
+// docs/karidns-api.md "ZONEMD": what an import through the API does to such a zone
+const ztext = (extra) => `$ORIGIN zmd.test.\n$TTL 300\n@ IN SOA ns1 hostmaster 3 7200 3600 1209600 300\n@ IN NS ns1\n@ IN MX 10 ns1\nns1 IN A 198.51.100.1\nwww IN A 192.0.2.12\n${extra}`;
+const zimp = (extra, mode) => admin('POST', `${ZM}/import`, { body: { zone_text: ztext(extra), ...(mode ? { mode } : {}) } });
+const zi1 = await zimp('');
+eq('an import (replace) without the ZONEMD would delete it: 403', [zi1.status, type(zi1)], [403, 'forbidden']);
+const zi2 = await zimp(`@ IN ZONEMD 3 1 1 ${'cd'.repeat(48)}\n`);
+eq('...with it, it would write it: 422', [zi2.status, type(zi2)], [422, 'zone-checks-failed']);
+const zi3 = await zimp('', 'merge');
+eq('...mode merge without it works, and the ZONEMD stays (stale)', [zi3.status, zi3.body.committed, contents(await rrsetOf('www.zmd.test', 'A', ZM)), zmdNow()], [200, true, ['192.0.2.12'], zmd3]);
+
 // ---------------------------------------------------------------------------------------------------------------------------------- the signer
 console.log('-- the signer re-signs: its writes are no change outside the versions');
 await tick();
@@ -271,8 +304,9 @@ if (process.env.IT_SIGNER) {
   const ex = await admin('GET', `${RZ}/export`);
   const file = `${process.env.IT_TMP}/real.test.zone`;
   fs.writeFileSync(file, ex.text);
-  const vf = spawnSync(process.env.IT_VERIFY, ['-z', '-o', 'real.test', file], { encoding: 'utf8' });
-  check('...BIND\'s dnssec-verify accepts the zone as the database exports it after the rollback', vf.status === 0, () => vf.stdout + vf.stderr);
+  // (IT_VERIFY: karidns-signzone, 0.8; `verify` takes the options of BIND's dnssec-verify)
+  const vf = spawnSync(process.env.IT_VERIFY, ['verify', '-z', '-o', 'real.test', file], { encoding: 'utf8' });
+  check('...karidns-signzone verify accepts the zone as the database exports it after the rollback', vf.status === 0, () => vf.stdout + vf.stderr);
   eq('the DNSSEC records are not in any version', (await admin('GET', `${RZ}/versions/3`)).body.rrsets.map((x) => x.type), ['A']);
 }
 

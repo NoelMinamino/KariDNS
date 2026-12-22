@@ -620,13 +620,18 @@ try {
     must(t.includes('could not sign <b>x</b>'), 'the last error of the signer is shown as text');
     eq(await b.exec(() => document.querySelectorAll('main b').length), 0, 'markup from the signer became an element');
     await labelsOk('DNSSEC');
-    // the request: enable on example.test
+    // the request: enable on example.test, with algorithm 18 (MLDSA44, 0.8): the form says what it needs before it is sent
     await open('#/zones/main/example.test./dnssec', /./);
     await b.waitText('h2', /DNSSEC/);
     await b.waitCss('select[name=kind]');
+    must(await b.exec(() => document.getElementById('req-mldsa').hidden), 'the ML-DSA-44 note is shown for algorithm 13');
+    must(await b.exec(() => [...document.querySelectorAll('select[name=algorithm] option')].some((o) => o.value === '18' && o.textContent === '18 MLDSA44')), 'no algorithm 18 in the list');
+    await setSelect('algorithm', '18');
+    await b.waitText('#req-mldsa', /OpenSSL 3\.5 or later/);
     await click('Send the request', 'form:has(select[name=kind])');
     await b.waitText('main', /The request was sent\./);
     await b.waitText('main', /pending/);
+    await b.waitText('main', /18 csk nsec3/);
     await click('Send the request', 'form:has(select[name=kind])');
     await waitErr(/A request for this zone is waiting already\./);
   });

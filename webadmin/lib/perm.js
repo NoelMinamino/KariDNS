@@ -9,11 +9,14 @@
 // On SQLite3 data_schema is '' (one zone file per API instance) for every grant; a global master's grant has no schema.
 
 const DNSSEC = new Set(['RRSIG', 'NSEC', 'NSEC3', 'NSEC3PARAM', 'DNSKEY', 'CDS', 'CDNSKEY']);
-const GENERIC = { 2: 'NS', 6: 'SOA', 39: 'DNAME', 46: 'RRSIG', 47: 'NSEC', 48: 'DNSKEY', 50: 'NSEC3', 51: 'NSEC3PARAM', 59: 'CDS', 60: 'CDNSKEY' };
+const GENERIC = { 2: 'NS', 6: 'SOA', 39: 'DNAME', 46: 'RRSIG', 47: 'NSEC', 48: 'DNSKEY', 50: 'NSEC3', 51: 'NSEC3PARAM', 59: 'CDS', 60: 'CDNSKEY', 63: 'ZONEMD' };
+// ZONEMD (RFC 8976; 0.8, a user decision): the API writes it into no zone, signed or not.  karidns-signer makes it (its option zonemd), a zone file brings it
+// (karidns-zone import); karidns-zone apply refuses it too (zc_type_refused), and so does rr_ok on PostgreSQL.
+export const isZonemdType = (t) => canonType(t) === 'ZONEMD';
 const WILDCARD = /(^|[.])[*]([.]|$)/;
 const RANK = { global_master: 0, domain_master: 1, subdomain_master: 2 };
 
-// the type upper case and trimmed, with the generic form of NS, SOA, DNAME and the DNSSEC types read as the name; null stays null (canon_type)
+// the type upper case and trimmed, with the generic form of NS, SOA, DNAME, the DNSSEC types and ZONEMD read as the name; null stays null (canon_type)
 export function canonType(t) {
   if (t === null || t === undefined) return null;
   const u = String(t).trim().toUpperCase();
@@ -46,7 +49,7 @@ export function grantAllows(g, schema, z, n, t, ttl) {
   const p = g.policy;
   if (WILDCARD.test(n) && !p.allow_wildcard) return false;
   if (t === null) return n !== z;
-  if (!p.allowed_types.includes(t) || DNSSEC.has(t)) return false;
+  if (!p.allowed_types.includes(t) || DNSSEC.has(t) || t === 'ZONEMD') return false;
   const ttlv = ttl ?? 0;
   if (ttlv < p.ttl_min || ttlv > p.ttl_max) return false;
   if (t === 'NS' && n !== z && !p.allow_delegation) return false;

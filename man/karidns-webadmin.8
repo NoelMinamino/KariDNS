@@ -1,4 +1,4 @@
-.TH KARIDNS\-WEBADMIN 8 "2026-12-19" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-WEBADMIN 8 "2026-12-21" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-webadmin.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-webadmin \- the service that gives people and programs an HTTP API for
@@ -623,8 +623,10 @@ the serial, when it is due, the time left until the first signature expires, the
 last error as text), the keys with their key tags, the DS records for the parent
 zone with copy buttons (digest types 2 and 4, computed by the service), the key
 requests with their state, and a form for \fBenable\fR (not signed yet) or
-\fBadd\fR (kept by the signer). Keys and signatures are the signer's: this only
-asks.
+\fBadd\fR (kept by the signer): the algorithms 8, 10, 13 to 16 and 18 (MLDSA44,
+0.8: the form says that it needs OpenSSL 3.5 where the signer runs and that its
+keys and signatures are large), RSA key sizes 2048 to 4096. Keys and signatures
+are the signer's: this only asks.
 .PP
 The history, the templates, the administration and the audit log are the
 screens:

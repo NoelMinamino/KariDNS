@@ -5,7 +5,7 @@ const DAY = 86400;
 // The shortest time between two signings of a zone the schedule makes (review W1-L5, 0.7), or validity - refresh - jitter when that is shorter.
 export const MIN_RESIGN_INTERVAL = 3600;
 
-// next_due = the earliest RRSIG expiration in the zone - refresh - a random part of the jitter (so a million zones spread out).  dnssec-signzone runs with
+// next_due = the earliest RRSIG expiration in the zone - refresh - a random part of the jitter (so a million zones spread out).  karidns-signzone sign runs with
 // -i refresh+jitter (argv.js), so every signature it makes has more than refresh+jitter left and the result is after `now` for any random part.  An expiration
 // that is earlier (a signature that signzone keeps but does not make again, such as one of a key that was made inactive in a rollover, docs/karidns-signer.md;
 // or a clock that went backwards) is not cured by signing again at once, and the run that just ended was a success, so no error backoff applies: the floor is
@@ -19,7 +19,7 @@ export function nextDue({ minExpire, refresh, jitter, validity, now, rand = Math
 }
 
 // The earliest expiration karidns-zone import reported, if it is a time the schedule can use: an integer that is not more than a year after the end of a fresh
-// signature (signatures that are kept from an earlier signer may be longer than our validity; years are not a value dnssec-signzone gives).  Else null.
+// signature (signatures that are kept from an earlier signer may be longer than our validity; years are not a value karidns-signzone sign gives).  Else null.
 export function plausibleExpire(minExpire, now, validity) {
   if (!Number.isSafeInteger(minExpire) || minExpire < 0) return null;
   return minExpire > now + validity + 366 * DAY ? null : minExpire;
@@ -31,7 +31,7 @@ export function expireProblem({ raw, now, refresh, validity }) {
   if (plausibleExpire(raw, now, validity) == null) return `karidns-zone reported the earliest signature expiration ${JSON.stringify(raw).slice(0, 40)}, which is not a time to plan by: the zone is looked at again after validity - refresh - jitter`;
   if (raw - refresh > now) return null;
   const when = new Date(raw * 1000).toISOString().replace(/\.000Z$/, 'Z');
-  return `the earliest signature of the zone expires at ${when}, within refresh of now, although the zone was just signed: a signature that dnssec-signzone keeps (of a key that is not active any more?) or a wrong clock; the zone is not signed again before ${MIN_RESIGN_INTERVAL} s (at most validity - refresh - jitter)`;
+  return `the earliest signature of the zone expires at ${when}, within refresh of now, although the zone was just signed: a signature that karidns-signzone sign keeps (of a key that is not active any more?) or a wrong clock; the zone is not signed again before ${MIN_RESIGN_INTERVAL} s (at most validity - refresh - jitter)`;
 }
 
 // 1 minute doubling to 1 hour: attempts is the number of failures so far, at least 1

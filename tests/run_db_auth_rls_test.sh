@@ -752,6 +752,20 @@ a_n "...DELETE changes nothing" 0 $API $GINA "DELETE FROM records WHERE name = '
 a_err "...and a reload request is refused" "$RLSERR" $API $GINA "INSERT INTO karidns_reload_requests (zone) VALUES ('third.test')"
 oq "UPDATE karidns_auth.principals SET disabled = false WHERE name = 'org'" > /dev/null
 a_n "...the group enabled again, the DELETE works" 1 $API $GINA "DELETE FROM records WHERE name = 'dg1.third.test'"
+# 0.8, a user decision: ZONEMD (RFC 8976; TYPE63, TYPE063 are ZONEMD: canon_type) is written by no principal, in any zone, also where a policy lists it (a policy
+# made before 0.8, when rr_types_ok took it: the CHECK is put back NOT VALID here, as an older row keeps it).  Fail-before: the 0.7 rr_ok says t.
+oeq "canon_type: TYPE63 and TYPE063 are ZONEMD" "ZONEMD|ZONEMD|ZONEMD|TYPE630" "SELECT karidns_auth.canon_type('TYPE63') || '|' || karidns_auth.canon_type(' type063 ') || '|' || karidns_auth.canon_type('zonemd') || '|' || karidns_auth.canon_type('TYPE630')"
+oq "ALTER TABLE karidns_auth.rr_policies DROP CONSTRAINT rr_policies_allowed_types_check; UPDATE karidns_auth.rr_policies SET allowed_types = allowed_types || ARRAY['ZONEMD', 'TYPE63'] WHERE name = 'all'; ALTER TABLE karidns_auth.rr_policies ADD CONSTRAINT rr_policies_allowed_types_check CHECK (karidns_auth.rr_types_ok(allowed_types)) NOT VALID" > /dev/null
+for tp in ZONEMD zonemd TYPE63 TYPE063; do
+    a_eq "rr_ok: a global master whose (old) policy lists ZONEMD may not write $tp" f $API $GM "SELECT karidns_auth.rr_ok('public', 'example.com', 'example.com', '$tp', 300)"
+done
+a_eq "...MX at the apex it may" t $API $GM "SELECT karidns_auth.rr_ok('public', 'example.com', 'example.com', 'MX', 300)"
+a_err "...an INSERT of a ZONEMD row is refused (row level security)" "$RLSERR" $API $GM "$(ri $EX example.com ZONEMD "1 1 1 $(printf 'ab%.0s' $(seq 48))" 300)"
+a_err "...and an rr_policy that lists ZONEMD, TYPE63 or TYPE063 is refused (rr_types_ok)" "check constraint" $API $GM "INSERT INTO karidns_auth.rr_policies (name, allowed_types) VALUES ('tp_zmd', ARRAY['A', 'TYPE063'])"
+# karidns_ext.pgsql.sql applied again (the upgrade) takes ZONEMD out of a policy that lists it (the policy all-types of karidns-webadmin --create-admin did, 0.7)
+pf db/karidns_ext.pgsql.sql > "$T/zmdext.out" 2>&1 || fail "karidns_ext.pgsql.sql applied again" "$(head -3 "$T/zmdext.out")"
+oeq "...karidns_ext.pgsql.sql applied again takes ZONEMD and TYPE63 out of the policy that listed them, the other types stay in their order" "A,AAAA,CNAME,MX,TXT,SRV,NS,DNAME,DS,SOA" "SELECT array_to_string(allowed_types, ',') FROM karidns_auth.rr_policies WHERE name = 'all'"
+oq "ALTER TABLE karidns_auth.rr_policies VALIDATE CONSTRAINT rr_policies_allowed_types_check" > /dev/null
 # case and trailing dots
 a_eq "rr_ok folds the case of the zone, the name and the type" t $API $DM "SELECT karidns_auth.rr_ok('public', 'EXAMPLE.com', 'WWW.Example.COM', 'a', 300)"
 a_eq "rr_visible folds the case too" t $API $DM "SELECT karidns_auth.rr_visible('public', 'Example.COM', 'Www.EXAMPLE.com', 'A')"

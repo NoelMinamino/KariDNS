@@ -8,8 +8,11 @@ import { field, select, message, problemNodes } from '../widgets.js';
 import { zonePath, remaining, zoneEditable } from '../zonelib.js';
 import { zoneFrame } from './zoneframe.js';
 
-// DNSSEC algorithm numbers and mnemonics (IANA "DNS Security Algorithm Numbers" registry, whose status columns RFC 9904 made canonical; RFC 5702 for 8 and 10, RFC 6605 for 13 and 14, RFC 8080 for 15 and 16)
-export const ALGORITHMS = { 8: 'RSASHA256', 10: 'RSASHA512', 13: 'ECDSAP256SHA256', 14: 'ECDSAP384SHA384', 15: 'ED25519', 16: 'ED448' };
+// The DNSSEC algorithms a key request may ask for, with their mnemonics (IANA "DNS Security Algorithm Numbers" registry, whose status columns RFC 9904 made canonical;
+// RFC 5702 for 8 and 10, RFC 6605 for 13 and 14, RFC 8080 for 15 and 16, draft-westerbaan-dnssec-mldsa-04 for 18, which needs OpenSSL 3.5 where the signer runs)
+export const ALGORITHMS = { 8: 'RSASHA256', 10: 'RSASHA512', 13: 'ECDSAP256SHA256', 14: 'ECDSAP384SHA384', 15: 'ED25519', 16: 'ED448', 18: 'MLDSA44' };
+// new RSA keys (karidns-signzone keygen, decision G1-D6)
+const RSA_BITS = { min: 2048, max: 4096 };
 
 export function dnssecView(ctx, { params }) {
   const { api, i18n, now } = ctx;
@@ -97,9 +100,11 @@ export function dnssecView(ctx, { params }) {
       const err = message('error');
       const go = h('button', { type: 'submit', class: 'primary' }, t('dnssec.r-send'));
       const bitsRow = h('div', { hidden: true }, bits.node);
+      // algorithm 18: what it needs and what it costs, before the request is sent (the signer refuses it without OpenSSL 3.5, decision G1-D4)
+      const mldsaNote = h('p', { class: 'hint', id: 'req-mldsa', hidden: true }, t('dnssec.r-mldsa'));
       const rsa = () => ['8', '10'].includes(alg.input.value);
-      alg.input.addEventListener('change', () => { bitsRow.hidden = !rsa(); });
-      const form = h('form', { class: 'stack', novalidate: true }, h('p', null, t('dnssec.r-intro')), kind.node, alg.node, bitsRow, type.node, nsec?.node, err.node, h('div', { class: 'actions' }, go));
+      alg.input.addEventListener('change', () => { bitsRow.hidden = !rsa(); mldsaNote.hidden = alg.input.value !== '18'; });
+      const form = h('form', { class: 'stack', novalidate: true }, h('p', null, t('dnssec.r-intro')), kind.node, alg.node, mldsaNote, bitsRow, type.node, nsec?.node, err.node, h('div', { class: 'actions' }, go));
       form.addEventListener('submit', async (ev) => {
         ev.preventDefault();
         err.set(null);
@@ -109,7 +114,7 @@ export function dnssecView(ctx, { params }) {
         if (nsec) body.nsec = nsec.input.value;
         if (rsa() && bits.input.value.trim() !== '') {
           const n = Number(bits.input.value.trim());
-          if (!/^\d{4}$/.test(bits.input.value.trim()) || n < 1024 || n > 8192) { bits.setError(t('dnssec.r-bad-bits')); bits.focus(); return; }
+          if (!/^\d{4}$/.test(bits.input.value.trim()) || n < RSA_BITS.min || n > RSA_BITS.max) { bits.setError(t('dnssec.r-bad-bits')); bits.focus(); return; }
           body.bits = n;
         }
         go.disabled = true;

@@ -181,6 +181,21 @@ const kr = spawnSync(process.env.IT_KARICTL, ['-c', process.env.IT_KARICTL_CONF,
 check('the operator\'s karictl reload reads it as it is', kr.status === 0, () => kr.stdout + kr.stderr);
 await waitAnswer('...and now the server serves it', 'www.signed.test', '192.0.2.21');
 eq('a change of the DNSSEC types is not for the API', type(await admin('PATCH', '/datasets/main/zones/signed.test/rrsets', { body: { rrsets: [rr('signed.test', 'DNSKEY', 300, '257 3 8 AAAA')] } })), 'bad-request');
+// 0.8, a user decision: ZONEMD (RFC 8976; also written TYPE63, TYPE063) is written by no API call, in a zone the signer keeps signed or in any other (the signer
+// makes it with its option zonemd, a zone file brings it with karidns-zone import): a change set, an import and a new zone are refused, nothing is written
+const ZMD = `1 1 1 ${'ab'.repeat(48)}`;
+for (const z of ['signed.test', 'example.test']) {
+  for (const t of ['ZONEMD', 'TYPE63', 'TYPE063']) {
+    const r = await admin('PATCH', `/datasets/main/zones/${z}/rrsets`, { body: { rrsets: [rr(z, t, 300, t === 'ZONEMD' ? ZMD : `\\# 54 000000010101${'ab'.repeat(48)}`)] } });
+    check(`ZONEMD as ${t}: a change set of ${z} is refused`, [400, 403].includes(r.status) && ['bad-request', 'forbidden'].includes(type(r)), () => `${r.status} ${r.text.slice(0, 300)}`);
+  }
+  const imp = await admin('POST', `/datasets/main/zones/${z}/import`, { body: { zone_text: `$ORIGIN ${z}.\n$TTL 300\n@ IN ZONEMD ${ZMD}\n`, mode: 'merge', dry_run: true } });
+  check(`...an import of ${z} with a ZONEMD is refused`, imp.status >= 400 && imp.status < 500 && imp.body.allowed !== true, () => `${imp.status} ${imp.text.slice(0, 300)}`);
+  const zr = await admin('GET', `/datasets/main/zones/${z}/rrsets?name=${z}&type=ZONEMD`);
+  eq(`...${z} has no ZONEMD`, [zr.status, zr.body.rrsets], [200, []]);
+}
+const zmdZone = await admin('POST', '/datasets/main/zones', { body: { name: 'zmd.test', zone_text: `$ORIGIN zmd.test.\n$TTL 300\n@ IN SOA ns1 h 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n@ IN ZONEMD ${ZMD}\n`, dry_run: true } });
+check('...a new zone whose text has a ZONEMD is refused', zmdZone.status >= 400 && zmdZone.status < 500 && zmdZone.body.allowed !== true, () => `${zmdZone.status} ${zmdZone.text.slice(0, 300)}`);
 
 // ---------------------------------------------------------------------------------------------------------------------------------- import
 console.log('-- an import replaces the zone\'s RRsets');
@@ -230,8 +245,14 @@ eq('...and not by anyone else', type(await D('DELETE', '/datasets/main/zones/exa
 console.log('-- metadata, key requests, the audit log');
 const meta = await admin('PUT', '/datasets/main/zones/example.test/metadata/ALLOW-AXFR-FROM', { body: { content: ['192.0.2.0/24'] } });
 eq('metadata: ALLOW-AXFR-FROM', [meta.status, (await D('GET', '/datasets/main/zones/example.test/metadata')).body.metadata.map((m) => m.kind)], [200, ['ALLOW-AXFR-FROM']]);
-const keyreq = await D('POST', '/datasets/main/zones/example.test/dnssec/requests', { body: { kind: 'enable', algorithm: 13 } });
-eq('a domain master asks the signer for keys', [keyreq.status, keyreq.body.request?.state], [201, 'pending']);
+// 0.8: algorithm 18 (MLDSA44) is a request like the others (the database takes it: the CHECK of karidns_key_requests, SQLite3 and PostgreSQL); 5, 7, 17, 19, 23
+// and RSA keys outside 2048 to 4096 bits are refused before the database
+for (const [body, what] of [[{ kind: 'enable', algorithm: 7 }, 'algorithm 7'], [{ kind: 'enable', algorithm: 17 }, 'algorithm 17'], [{ kind: 'enable', algorithm: 19 }, 'algorithm 19'],
+  [{ kind: 'enable', algorithm: 23 }, 'algorithm 23'], [{ kind: 'enable', algorithm: 8, bits: 1024 }, 'a 1024-bit RSA key'], [{ kind: 'enable', algorithm: 8, bits: 8192 }, 'an 8192-bit RSA key']]) {
+  eq(`...${what} is refused`, type(await D('POST', '/datasets/main/zones/example.test/dnssec/requests', { body })), 'bad-request');
+}
+const keyreq = await D('POST', '/datasets/main/zones/example.test/dnssec/requests', { body: { kind: 'enable', algorithm: 18, key_type: 'ksk' } });
+eq('a domain master asks the signer for keys (algorithm 18, MLDSA44)', [keyreq.status, keyreq.body.request?.state, keyreq.body.request?.algorithm, keyreq.body.request?.key_type], [201, 'pending', 18, 'ksk']);
 eq('...one request at a time', type(await D('POST', '/datasets/main/zones/example.test/dnssec/requests', { body: { kind: 'enable' } })), 'request-pending');
 eq('...a subdomain master cannot', type(await U('POST', '/datasets/main/zones/example.test/dnssec/requests', { body: { kind: 'enable' } })), 'forbidden');
 const dn = await D('GET', '/datasets/main/zones/example.test/dnssec');

@@ -148,7 +148,6 @@ typedef struct zs_ctx {
     const char *domain;
     uint8_t apex[256];
     size_t apex_len;
-    char signer_text[ZD_NAME_TEXT_MAX];
     char domain_abs[ZD_NAME_TEXT_MAX];
     char otext[ZD_NAME_TEXT_MAX], ntext[ZD_NAME_TEXT_MAX];      /* the owner text and the next-name text of the RRset being written */
     char rtext[ZD_NAME_TEXT_MAX];                               /* the owner text of the records of an RRset of the input (its own case, see rrset_owner_text()) */
@@ -554,8 +553,7 @@ static const char *job_owner_text(zs_ctx_t *c, const zs_job_t *j) {
 
 /* The RRSIG RRs of an RRset are written in the order of their RDATA (RFC 4034 section 6.3: the algorithm, the times, the key tag, ... as left-justified octets): BIND keeps the
  * RDATAs of an RRset sorted, so what it writes does not depend on the order of the keys or of the key directory. */
-static int res_cmp(const void *a, const void *b) {
-    const zs_res_t *x = a, *y = b;
+static int res_rdata_cmp(const zs_res_t *x, const zs_res_t *y) {
     uint8_t hx[18 + 256], hy[18 + 256];
     size_t lx = zd_rrsig_header(&x->h, hx), ly = zd_rrsig_header(&y->h, hy);
     int r = memcmp(hx, hy, lx < ly ? lx : ly);
@@ -565,6 +563,13 @@ static int res_cmp(const void *a, const void *b) {
     r = memcmp(x->h.sig, y->h.sig, m);
     if (r) return r;
     return x->h.sig_len < y->h.sig_len ? -1 : x->h.sig_len > y->h.sig_len ? 1 : 0;
+}
+
+/* qsort(): by RDATA, of two equal ones the signature of the input first (emit_job() writes and counts the first) */
+static int res_cmp(const void *a, const void *b) {
+    const zs_res_t *x = a, *y = b;
+    int r = res_rdata_cmp(x, y);
+    return r ? r : (int)x->own - (int)y->own;
 }
 
 static bool emit_job(zs_ctx_t *c, zs_job_t *j, zd_str_t *s) {
@@ -609,8 +614,17 @@ static bool emit_job(zs_ctx_t *c, zs_job_t *j, zd_str_t *s) {
     if (j->nres > 1) qsort(j->res, j->nres, sizeof(*j->res), res_cmp);
     for (uint16_t i = 0; i < j->nres; i++) {
         const zs_res_t *r = &j->res[i];
+        /* an RRset has no two RRs with equal RDATA (RFC 2181 section 5; BIND keeps one): a deterministic algorithm makes the signature that was kept, or made, once more */
+        if (i > 0 && res_rdata_cmp(r - 1, r) == 0) continue;
+        /* the signer name of this RRSIG (RFC 4034 section 3.1.7): not always the apex, a signature that is not valid yet is kept whoever made it (do_job()).  The digest of a ZONEMD
+         * covers the RDATA of the RRSIGs (RFC 8976 section 3.3.1), so the text must have the same name. */
+        char signer[ZD_NAME_TEXT_MAX];
+        if (zd_name_text(r->h.signer, r->h.signer_len, signer, sizeof(signer)) == 0) {
+            emsg(c->err, c->errlen, "the signer name of an RRSIG cannot be written (%s %s)", owner, dns_type_to_string(j->type));
+            return false;
+        }
         zd_str_reset(s);
-        zd_fmt_rrsig(s, owner, sig_ttl, &r->h, c->signer_text);
+        zd_fmt_rrsig(s, owner, sig_ttl, &r->h, signer);
         if (s->oom || c->sink->line(c->sink->ud, s->p, s->len) != 0) {
             emsg(c->err, c->errlen, "the output cannot be written");
             return false;
@@ -747,6 +761,16 @@ static bool collect(zs_ctx_t *c, zd_zone_t *z) {
     if (chain_in) warnf(c, "%zu NSEC / NSEC3 / NSEC3PARAM records of the input are made again", chain_in);
     zd_sort_rrs(c->rrs, c->nrr);
     zd_sort_rrs(c->cand_rr, c->ncand_rr);
+    /* an RRSIG that is in the input twice is one RR (BIND: the load of the zone drops the second), also when it is made again: ECDSA would make two different ones of it */
+    size_t ncand = 0;
+    for (size_t i = 0; i < c->ncand_rr; i++) {
+        if (ncand > 0) {
+            zone_canon_wire_t x = { c->cand_rr[ncand - 1].wire, c->cand_rr[ncand - 1].len }, y = { c->cand_rr[i].wire, c->cand_rr[i].len };
+            if (zone_canon_wire_cmp(&x, &y) == 0) { free(c->cand_rr[i].wire); c->st->duplicates++; continue; }
+        }
+        c->cand_rr[ncand++] = c->cand_rr[i];
+    }
+    c->ncand_rr = ncand;
 
     /* one TTL for an RRset: the TTL of its first RR in the file (BIND 9.20: "TTL set to prior TTL"; RFC 2181 section 5.2 says there is one) */
     for (size_t i = 0; i < c->nrr;) {
@@ -1653,11 +1677,10 @@ static bool prepare_names(zs_ctx_t *c) {
     long al = write_uncompressed_name(c->apex, 0, sizeof(c->apex), c->domain);
     if (al < 0) { emsg(c->err, c->errlen, "the zone name is not a domain name"); return false; }
     c->apex_len = (size_t)al;
-    /* the apex as it is written in the output: the case the caller gave it for the owners, lower case for the signer name of an RRSIG */
+    /* the apex as it is written in the output for the owners: the case the caller gave it */
     uint8_t ow[256];
     long ol = write_uncompressed_name_ext(ow, 0, sizeof(ow), c->domain, false);
-    if (ol < 0 || zd_name_text(ow, (size_t)ol, c->domain_abs, sizeof(c->domain_abs)) == 0 ||
-        zd_name_text(c->apex, c->apex_len, c->signer_text, sizeof(c->signer_text)) == 0) {
+    if (ol < 0 || zd_name_text(ow, (size_t)ol, c->domain_abs, sizeof(c->domain_abs)) == 0) {
         emsg(c->err, c->errlen, "the zone name cannot be written");
         return false;
     }
