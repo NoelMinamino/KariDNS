@@ -9,7 +9,7 @@ void syslog(int priority, const char *format, ...) {
     (void)format;
 }
 
-// +trace2 (tools/dag_iter.c) parses every response it receives from an
+// +trace2 (tools/dag/dag_iter.c) parses every response it receives from an
 // arbitrary nameserver on the Internet with dag_iter_classify(): CNAME/DNAME
 // chain walking, referral / glue extraction with bailiwick checks, SOA
 // detection. This harness feeds it untrusted packets, using the packet's own
@@ -18,11 +18,11 @@ void syslog(int priority, const char *format, ...) {
 // Mode byte bit 0 = 1 instead feeds the input to the named.root parser
 // used by +roothints=FILE.
 #define main dag_main
-#include "../../tools/dag.c"
+#include "../../tools/dag/dag.c"
 #undef main
 
-#include "../../tools/dag_iter.h"
-#include "../../tools/dag_roothints.h"
+#include "../../tools/dag/dag_iter.h"
+#include "../../tools/dag/dag_roothints.h"
 
 static void fuzz_classify(uint8_t mode, const uint8_t *pkt, size_t len) {
     char qname[256] = "www.example.test.";

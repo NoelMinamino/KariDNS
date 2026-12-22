@@ -27,7 +27,7 @@
 #include "test_tmpdir.h"
 
 #define main karicheck_main
-#include "../tools/karicheck.c"
+#include "../tools/admin/karicheck.c"
 #undef main
 
 int karictl_main(int argc, char **argv);
@@ -233,7 +233,7 @@ static void test_karicheck(void) {
 }
 
 /* ---------------------------------------------------------------- karictl */
-/* karictl.conf readers of tools/karictl.c (the sweep compiles karictl.c as another unit) */
+/* karictl.conf readers of tools/admin/karictl.c (the sweep compiles karictl.c as another unit) */
 char *extract_secret_from_config(const char *path);
 char *extract_socket_from_config(const char *path);
 char *extract_algorithm_from_config(const char *path);

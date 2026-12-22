@@ -7,14 +7,14 @@
 #include <assert.h>
 #include <fcntl.h>
 #include "fi/kari_fi.h"
-#include "../tools/dag_internal.h"
-#include "../tools/dag_output_yaml.h"
-#include "../tools/dag_edns_client.h"
-#include "../tools/dag_tsig_client.h"
+#include "../tools/dag/dag_internal.h"
+#include "../tools/dag/dag_output_yaml.h"
+#include "../tools/dag/dag_edns_client.h"
+#include "../tools/dag/dag_tsig_client.h"
 #include "dns_wire.h"
 
 #define main dag_main
-#include "../tools/dag.c"
+#include "../tools/dag/dag.c"
 #undef main
 
 int open_via_dir_cache(const char *path, int flags, mode_t mode, bool writable) {

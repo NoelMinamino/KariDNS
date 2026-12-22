@@ -1,6 +1,6 @@
 /* libFuzzer harness: what dnsqps reads from the network: the answer parser, and the frame readers of the kernel-bypass paths (UDP over IPv4 and IPv6,
  * ARP reply, neighbor advertisement, the raw reflector).  Every input is a packet from an untrusted peer; the checks are the sanitizers. */
-#include "../../tools/dnsqps.h"
+#include "../../tools/dnsqps/dnsqps.h"
 #include <string.h>
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {

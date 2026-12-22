@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 # dag_plus_abbrev_compare.pl DAG DIG [FULL]
 #
-# Does dag accept the same +options as dig 9.20 (tools/dag_plus_opts.c)?  Every prefix of every dig keyword is tried, each as +x, +nox,
+# Does dag accept the same +options as dig 9.20 (tools/dag/dag_plus_opts.c)?  Every prefix of every dig keyword is tried, each as +x, +nox,
 # +x=1 and +nox=1, then +NOx and the keyword with each letter in upper case, then every name of one or two characters ([a-z0-9-]); with
 # FULL (or DAG_PLUS_FULL=1) every name of three characters too.  Both programs run the option followed by -f /dev/null: the options are
 # parsed, no query is sent.  An option is rejected when dig says "Invalid option:" (or that it is no longer supported, or wants a

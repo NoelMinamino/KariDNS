@@ -743,7 +743,7 @@ bool parse_soa_serial_strict(const char *s, uint32_t *out, int *err);
  *   dns_canonical_downcase_rdata()      DNS_RDN_DOWNCASE
  *   serialize_dns_record() / the zone image (dns_zone_image.c)   DNS_RDN_COMPRESS
  *   shift_ptrs() (dns_cookie_client.c)  DNS_RDN_DECOMPRESS
- *   dag_check_rdata() (tools/dag.c)     DNS_RDN_BIND_WIRE
+ *   dag_check_rdata() (tools/dag/dag.c)     DNS_RDN_BIND_WIRE
  * The four sets are different on purpose, each one has its own RFC text (a type is not "in" or "out" of a single list):
  *   DNS_RDN_COMPRESS    the names serialize_dns_record() compresses (RFC 1035 §4.1.4): only the "well-known" types of RFC 3597 §4, those
  *                       defined in RFC 1035 that hold names: NS MD MF CNAME MB MG MR PTR MX SOA MINFO.  Every other type is written
@@ -758,7 +758,7 @@ bool parse_soa_serial_strict(const char *s, uint32_t *out, int *err);
  *                       no name (it is not here) and NSEC's next domain name is NOT lowered (RRSIG's signer name is).  Types that are
  *                       not in the list keep their case (RFC 3597 §7): NSAP-PTR, LP (RFC 6742), TALINK, ...
  *   DNS_RDN_BIND_WIRE   the types whose RDATA layout BIND 9.20 (dns_rdata_fromwire()) enforces and dag reports as "malformed" like dig:
- *                       tools/dag.c, T-12.  It is a fact about dig, not an RFC list (DNAME and KX are there, SIG PX NXT NSEC are not).
+ *                       tools/dag/dag.c, T-12.  It is a fact about dig, not an RFC list (DNAME and KX are there, SIG PX NXT NSEC are not).
  *   DNS_RDN_VARIABLE    where the first name starts depends on the RDATA (NAPTR RFC 3403 §4.1: three <character-string>s; A6 RFC 2874
  *                       §3.1.1: prefix length, then a suffix of ceil((128 - prefix) / 8) octets): `skip` is 0 and dns_rdata_names_off() says
  *                       where.  dns_rdata_name_layout() leaves these rows out (its callers know only a fixed `skip`); dns_rdata_name_row()

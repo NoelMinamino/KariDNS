@@ -1,9 +1,9 @@
-/* libFuzzer harness: what an agent and a controller of dnsqps read from the control connection (tools/dnsqps_agent.c): the message parser, the numbers, the
+/* libFuzzer harness: what an agent and a controller of dnsqps read from the control connection (tools/dnsqps/dnsqps_agent.c): the message parser, the numbers, the
  * result of an agent with its histogram, the options a controller sends, and the source prefix.  Every input is untrusted; the checks are the sanitizers. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../tools/dnsqps.h"
+#include "../../tools/dnsqps/dnsqps.h"
 
 void syslog(int priority, const char *format, ...) {
     (void)priority;

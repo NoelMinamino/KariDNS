@@ -1,5 +1,5 @@
 #!/bin/sh
-# run_karidns_zone_test.sh - karidns-zone (tools/karidns_zone.c, docs/karidns-zone.md): the command line of the ZoneImporter and the ZoneExporter
+# run_karidns_zone_test.sh - karidns-zone (tools/admin/karidns_zone.c, docs/karidns-zone.md): the command line of the ZoneImporter and the ZoneExporter
 # on a SQLite3 database (0.6.0 milestone M3; the PostgreSQL variant is run_karidns_zone_pg_test.sh).
 #
 #  1. usage: every wrong command line exits 2 (also with --json, which then gives one document with a usage.* code), -h and --version exit 0, and

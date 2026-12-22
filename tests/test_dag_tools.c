@@ -16,12 +16,12 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 
-#include "tools/dag_internal.h"
-#include "tools/dag_pcap_l4.h"
-#include "tools/dag_tcp_reassembly.h"
-#include "tools/dag_tsig_client.h"
-#include "tools/dag_replay.h"
-#include "tools/dag_transport.h"
+#include "tools/dag/dag_internal.h"
+#include "tools/dag/dag_pcap_l4.h"
+#include "tools/dag/dag_tcp_reassembly.h"
+#include "tools/dag/dag_tsig_client.h"
+#include "tools/dag/dag_replay.h"
+#include "tools/dag/dag_transport.h"
 #include "dnssec_kat.h"
 
 zone_arena_t g_dag_arena;

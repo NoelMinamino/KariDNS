@@ -1,4 +1,4 @@
-/* Unit test of karidns-tapstat's core (tools/tapstat_core.c) and of the shared dnstap decoder (tools/dnstap_decode.c):
+/* Unit test of karidns-tapstat's core (tools/tapstat/tapstat_core.c) and of the shared dnstap decoder (tools/common/dnstap_decode.c):
  * the Frame Streams reader (handshake, every protocol error, frames split at every byte), the aggregator (zones, the
  * dimensions, prefixes, the full-table counter, malformed input) and the three output formats. */
 #include <assert.h>
@@ -6,8 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../tools/tapstat_core.h"
-#include "../tools/dnstap_decode.h"
+#include "../tools/tapstat/tapstat_core.h"
+#include "../tools/common/dnstap_decode.h"
 
 /* ---- builders ---- */
 

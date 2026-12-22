@@ -330,7 +330,7 @@ static void zi_lint_policy(const zi_t *z, zone_lint_in_t *lin) {
     lin->loc_tag_count = z->o.n_loc_tags;
 }
 
-/* `karicheck zone` on the parsed zone, in its order (tools/karicheck.c check_zone_run), without the options of a server configuration (every
+/* `karicheck zone` on the parsed zone, in its order (tools/admin/karicheck.c check_zone_run), without the options of a server configuration (every
  * check has the severity it has by default).  Fills rows from the raw arena first: the TTL harmonization of build_zone_index(true) must not
  * reach the rows (zone2sql and the loader's reader store the TTLs as written).  false: errors (or warnings with strict). */
 static bool zi_check_zone(zi_t *z, zone_arena_t *arena, const char *apex, const char *shown, const char *raw_text, bool tinydns, const zrows_info_t *info,

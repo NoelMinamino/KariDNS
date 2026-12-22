@@ -1,5 +1,5 @@
 #!/bin/sh
-# run_karidns_zone_pg_test.sh - karidns-zone (tools/karidns_zone.c) on PostgreSQL with the writer role (db/karidns_writer_role.pgsql.sql;
+# run_karidns_zone_pg_test.sh - karidns-zone (tools/admin/karidns_zone.c) on PostgreSQL with the writer role (db/karidns_writer_role.pgsql.sql;
 # 0.6.0 milestone M3).  The SQLite3 part of the tool is run_karidns_zone_test.sh; this test is about what PostgreSQL adds: a role that may write the
 # zone tables but cannot read cryptokeys.content, a conninfo-file, the schema, reload requests, advisory locks and transactions that really roll back.
 #

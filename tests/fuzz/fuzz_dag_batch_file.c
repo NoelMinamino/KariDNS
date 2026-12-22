@@ -10,7 +10,7 @@ void syslog(int priority, const char *format, ...) {
 }
 
 #define main dag_main
-#include "../../tools/dag.c"
+#include "../../tools/dag/dag.c"
 #undef main
 
 static bool is_exit_arg(const char *arg) {

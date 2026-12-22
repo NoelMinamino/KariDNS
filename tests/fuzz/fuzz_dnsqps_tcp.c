@@ -4,7 +4,7 @@
  *      server sends, and read by tcp_recv() with a small -B, so that the read, the delivery, the backlog of messages that did not fit a call, the compaction of the
  *      buffer, the server's close with answers still buffered, and the accounting of the outstanding queries are all reached with pending messages
  * The first octets of the input choose the chunk size, the mode and -B; the checks are the sanitizers and the invariants below. */
-#include "../../tools/dnsqps_tcp.c"
+#include "../../tools/dnsqps/dnsqps_tcp.c"
 #include <sys/socket.h>
 
 static void drop_noop(void *ctx, unsigned chan) { (void)chan; (*(unsigned *)ctx)++; }

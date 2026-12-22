@@ -1,7 +1,7 @@
-/* Unit tests of dnsqps (tools/dnsqps_*.c): the encoder, the options, the query table and the generator, the answer parser, the histogram, the frames of
+/* Unit tests of dnsqps (tools/dnsqps/dnsqps_*.c): the encoder, the options, the query table and the generator, the answer parser, the histogram, the frames of
  * the kernel-bypass paths (checksums, parse, ARP, neighbor discovery, reflector), and the socket paths against the loopback reflector.  No server needed;
- * portable (Linux, FreeBSD, macOS).  Built with the sources of the modules (tools/dnsqps.c, the engine, has its own tests in run_dnsqps_test.sh). */
-#include "../tools/dnsqps.h"
+ * portable (Linux, FreeBSD, macOS).  Built with the sources of the modules (tools/dnsqps/dnsqps.c, the engine, has its own tests in run_dnsqps_test.sh). */
+#include "../tools/dnsqps/dnsqps.h"
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/socket.h>

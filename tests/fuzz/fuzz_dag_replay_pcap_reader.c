@@ -4,8 +4,8 @@
 #include <string.h>
 #include <stdlib.h>
 
-#include "../../tools/dag_replay.h"
-#include "../../tools/dag_pcap_l4.h"
+#include "../../tools/dag/dag_replay.h"
+#include "../../tools/dag/dag_pcap_l4.h"
 
 void syslog(int priority, const char *format, ...) {
     (void)priority;

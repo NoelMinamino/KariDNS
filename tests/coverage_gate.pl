@@ -70,14 +70,14 @@ my %tier_b_files = map { $_ => 1 } (
 );
 
 my %tier_c_files = map { $_ => 1 } (
-    "tools/dag.c", "tools/dag_output_yaml.c", "tools/dag_batch.c", "tools/dag_plus_opts.c",
-    "tools/dag_axfr_client.c", "tools/dag_trace.c", "tools/dag_trace_common.c",
-    "tools/dag_iter.c", "tools/dag_roothints.c", "tools/dag_idn.c", "tools/dag_tsig_client.c",
-    "tools/dag_edns_client.c", "tools/dag_transport.c", "tools/dag_replay.c",
-    "tools/dag_pcap_l4.c", "tools/dag_tcp_reassembly.c", "tools/dag_http.c", "tools/dag_tls.c",
-    "tools/dnstap_decode.c", "tools/tapstat_core.c",   # 0.6.1 M3: the dnstap decoder shared by dag --replay and karidns-tapstat; the Frame Streams reader and the aggregator
-    "tools/karicheck.c", "tools/karictl.c", "tools/karidns_zone.c", "tools/karidns_signzone.c",
-    "dns_zone_lint.c",   # the zone checks of karicheck (moved out of tools/karicheck.c in B12; karidns-dbloader --check runs them too)
+    "tools/dag/dag.c", "tools/dag/dag_output_yaml.c", "tools/dag/dag_batch.c", "tools/dag/dag_plus_opts.c",
+    "tools/dag/dag_axfr_client.c", "tools/dag/dag_trace.c", "tools/dag/dag_trace_common.c",
+    "tools/dag/dag_iter.c", "tools/dag/dag_roothints.c", "tools/common/dag_idn.c", "tools/dag/dag_tsig_client.c",
+    "tools/dag/dag_edns_client.c", "tools/dag/dag_transport.c", "tools/dag/dag_replay.c",
+    "tools/dag/dag_pcap_l4.c", "tools/dag/dag_tcp_reassembly.c", "tools/dag/dag_http.c", "tools/dag/dag_tls.c",
+    "tools/common/dnstap_decode.c", "tools/tapstat/tapstat_core.c",   # 0.6.1 M3: the dnstap decoder shared by dag --replay and karidns-tapstat; the Frame Streams reader and the aggregator
+    "tools/admin/karicheck.c", "tools/admin/karictl.c", "tools/admin/karidns_zone.c", "tools/admin/karidns_signzone.c",
+    "dns_zone_lint.c",   # the zone checks of karicheck (moved out of tools/admin/karicheck.c in B12; karidns-dbloader --check runs them too)
     "dns_zone_canon.c",  # canonical RRs, their order and the ZONEMD digest (moved out of dns_zone_lint.c in G1; shared with the signer)
     "dns_zone_sign.c", "dns_zone_masterfmt.c", "dns_zone_dnssec.c", "dns_zone_dnssec_verify.c",   # G1: the zone signing engine of karidns-signzone, what it shares with the verifier, and the verifier
     "dns_diag.c",        # the diagnostic sink: the text path of the parser and the checks, the JSON document of karicheck --json
@@ -165,7 +165,7 @@ for my $f (@$files) {
     my $filename = $f->{filename} || "";
     # Normalize filename relative to repo root
     my $relname = $filename;
-    $relname =~ s{^.*?/(tools/[^/]+)$}{$1} or $relname =~ s{^.*?/([^/]+)$}{$1};
+    $relname =~ s{^(?:.*?/)?(tools/(?:[^/]+/)?[^/]+)$}{$1} or $relname =~ s{^.*?/([^/]+)$}{$1};
     
     my $tier = "Other";
     if ($tier_a_files{$relname} || $tier_a_files{basename($relname)}) {
@@ -248,7 +248,7 @@ sub never_executed_functions {
     open my $fh, '-|', $cmd or return ("(llvm-cov export -format=lcov failed: $!)");
     while (my $l = <$fh>) {
         if ($l =~ /^SF:(.*)/) {
-            ($file = $1) =~ s{^.*?/(tools/[^/]+)$}{$1} or $file =~ s{^.*/}{};
+            ($file = $1) =~ s{^(?:.*?/)?(tools/(?:[^/]+/)?[^/]+)$}{$1} or $file =~ s{^.*/}{};
             %line_of = ();
         } elsif ($l =~ /^FN:(\d+),(.*)/) {
             $line_of{$2} = $1;

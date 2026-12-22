@@ -4,11 +4,11 @@
 /*
  * karidns-tapstat core: the Frame Streams reader and the bounded-memory aggregator.
  *
- * Kept apart from the command line and the sockets (tools/karidns_tapstat.c) so that the unit test and the
+ * Kept apart from the command line and the sockets (tools/tapstat/karidns_tapstat.c) so that the unit test and the
  * libFuzzer harness run the same code.  POSIX only (inet_ntop); not part of the Windows build of dag.
  *
  * Everything that arrives is untrusted: the Frame Streams lengths are capped before any buffer is sized from
- * them, the dnstap protobuf is walked by tools/dnstap_decode.c, and the DNS message inside is read only as far
+ * them, the dnstap protobuf is walked by tools/common/dnstap_decode.c, and the DNS message inside is read only as far
  * as its header and question, with every length checked.
  */
 
@@ -105,7 +105,7 @@ bool tapstat_name_to_wire(const char *name, uint8_t *out, size_t *out_len);
 const char *tapstat_qtype_name(uint16_t t, char *buf, size_t cap);
 const char *tapstat_rcode_name(unsigned rc, char *buf, size_t cap);
 
-/* ---- T4-L5 (-l): the byte buckets of the senders (tools/karidns_tapstat.c) ----
+/* ---- T4-L5 (-l): the byte buckets of the senders (tools/tapstat/karidns_tapstat.c) ----
  * One bucket per sender: a uid (the peer's credentials), shared by all its connections and kept when they close, so that neither more connections
  * nor a reconnect give a uid more than the rate; refilled at the rate up to one second's worth.  Without peer credentials (keyed false) a connection
  * has a bucket of its own.  The table has TAPSTAT_BUCKETS entries, more than the connections (16): an idle bucket is given to another sender only

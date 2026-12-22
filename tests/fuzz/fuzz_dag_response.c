@@ -9,11 +9,11 @@ void syslog(int priority, const char *format, ...) {
     (void)format;
 }
 
-// Mock main so we can include tools/dag.c directly
+// Mock main so we can include tools/dag/dag.c directly
 // and test its internal static functions (print_response, print_one_rr,
 // print_rdata, check_axfr_soa, base32hex_encode, parse_hex_string, etc.)
 #define main dag_main
-#include "../../tools/dag.c"
+#include "../../tools/dag/dag.c"
 #undef main
 
 static void test_malformed_svcb_rdlen(void) {

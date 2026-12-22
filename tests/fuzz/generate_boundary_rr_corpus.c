@@ -4,7 +4,7 @@
  * Generates a small, hand-crafted seed corpus of raw DNS response packets,
  * each stressing the "attacker-controlled length field copied into a
  * fixed-size local stack buffer" pattern that caused the APL (TYPE 42)
- * stack-buffer-overflow in tools/dag.c's format_rdata_for_display().
+ * stack-buffer-overflow in tools/dag/dag.c's format_rdata_for_display().
  *
  * These are not meant to replace fuzzing; they are deterministic,
  * human-auditable regression seeds for:
@@ -19,7 +19,7 @@
  *   (writes files into tests/fuzz/corpus/boundary_*.bin)
  *
  * Each scenario targets a specific RR type / code path known (from manual
- * source review of tools/dag.c) to parse a variable-length subfield taken
+ * source review of tools/dag/dag.c) to parse a variable-length subfield taken
  * from untrusted wire data. Where a fixed-size scratch buffer exists,
  * the length field is deliberately set beyond that buffer's size.
  */

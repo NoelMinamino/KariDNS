@@ -8,7 +8,7 @@ void syslog(int priority, const char *format, ...) {
 }
 
 #define main dag_main
-#include "../../tools/dag.c"
+#include "../../tools/dag/dag.c"
 #undef main
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {

@@ -14,7 +14,7 @@ LOG="$LOGDIR/dnsqps_build.log"
 trap 'rm -rf "$LOGDIR" 2>/dev/null || true' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 build() { # make target...: the sources of dnsqps are rebuilt, and a warning in them is a failure
-    rm -f tools/dnsqps*.o tests/test_dnsqps*.o
+    rm -f tools/dnsqps/dnsqps*.o tests/test_dnsqps*.o
     make "$@" > "$LOG" 2>&1 || { cat "$LOG"; echo "FAIL: make $*"; exit 1; }
     cat "$LOG"
     if grep -E '(dnsqps|test_dnsqps)[a-z_]*\.c:[0-9]+(:[0-9]+)?: (warning|error)' "$LOG"; then

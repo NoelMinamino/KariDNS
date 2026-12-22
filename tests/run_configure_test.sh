@@ -26,10 +26,8 @@ trap 'rm -rf "$T"' EXIT
 trap 'exit 1' HUP INT TERM
 
 # the scratch tree: the sources and the headers (make -n needs them), no objects
-mkdir -p "$T/tools"
 cp "$ROOT/Makefile" "$ROOT/VERSION" "$ROOT/configure" "$T/"
-(cd "$ROOT" && tar -cf - $(find src -name '*.[ch]')) | tar -xf - -C "$T"
-cp "$ROOT"/tools/*.c "$ROOT"/tools/*.h "$T/tools/"
+(cd "$ROOT" && tar -cf - $(find src tools -name '*.[ch]')) | tar -xf - -C "$T"
 cd "$T" || exit 1
 
 REALCC=
@@ -264,7 +262,7 @@ if [ "${KARI_CONFIGURE_NOBUILD:-0}" = 1 ]; then
 else
     for dir in /usr/local/etc /etc/kdtest; do
         cfg --with-db-drivers=none --march=none --sysconfdir=$dir
-        rm -f karictl tools/karictl.o
+        rm -f karictl tools/admin/karictl.o
         if make karictl > "$T/build.log" 2>&1; then
             # no configuration file in that place: the error names the path it tried
             out=$(HOME=/nonexistent ./karictl status 2>&1 < /dev/null)
@@ -302,12 +300,12 @@ P=$(probe --prefix=/opt/kd --sysconfdir=/etc/kdt --libexecdir=/opt/lx); R="/opt/
 [ "$P" = "$R" ] && ok "--prefix, --sysconfdir, --libexecdir reach KARIDNS_DB_DEFAULT_LOADER_PATH and the CA bundle names" || bad "options: '$P' $(head -3 "$T/probe.err")"
 P=$(probe --prefix=/opt/kd); R="/opt/kd/libexec/karidns-dbloader /opt/kd/etc/ssl/cert.pem /opt/kd/share/certs/ca-root-nss.crt "
 [ "$P" = "$R" ] && ok "--prefix alone moves libexecdir and sysconfdir with it" || bad "prefix: '$P' $(head -3 "$T/probe.err")"
-if grep -q 'KARIDNS_SYSCONFDIR "/ssl/cert.pem"' tools/dag_tls.c && grep -q 'KARIDNS_PREFIX "/share/certs/ca-root-nss.crt"' tools/dag_tls.c; then
+if grep -q 'KARIDNS_SYSCONFDIR "/ssl/cert.pem"' tools/dag/dag_tls.c && grep -q 'KARIDNS_PREFIX "/share/certs/ca-root-nss.crt"' tools/dag/dag_tls.c; then
     ok "dag_tls.c builds its two /usr/local CA bundle names from these macros"
 else
     bad "dag_tls.c has a fixed /usr/local CA bundle name"
 fi
-if grep -n '"/usr/local/' tools/dag_transport.c tools/dag_tls.c tools/dag_http.c src/config/dns_config_parser.h > "$T/fixed" 2>&1; then
+if grep -n '"/usr/local/' tools/dag/dag_transport.c tools/dag/dag_tls.c tools/dag/dag_http.c src/config/dns_config_parser.h > "$T/fixed" 2>&1; then
     bad "a fixed /usr/local path in dag's TLS code or in the loader default: $(cat "$T/fixed")"
 else
     ok "no fixed /usr/local path in dag's TLS code or in the loader default"
