@@ -26,6 +26,7 @@ typedef struct {
   bool wildcard;     /* name はゾーン名で、"*.<ゾーン>" のバケットに数える */
   uint16_t qtype;    /* NOERROR だけがキーに含める */
   uint16_t qclass;   /* NOERROR / NODATA / referral がキーに含める */
+  uint64_t scope;    /* rrl_view_scope() of the client's view: every view counts apart (0: no view statement, or no view matched) */
 } rrl_key_t;
 
 extern _Atomic uint64_t g_rrl_dropped_total;

@@ -469,6 +469,7 @@ static uint64_t settled_versions(void) {
     db_store_counters_t c;
     uint64_t prev = UINT64_MAX;
     for (int i = 0, same = 0; i < 1000; i++) {
+        dbreg_sold_reap();                                               /* (as the control thread's tick: a primary that was replaced waits there until its queries are gone, then its version is retired) */
         zone_retire_process(true);
         db_store_counters(&c);
         if (c.versions_live == prev) {
@@ -488,6 +489,7 @@ static uint64_t versions_at_most(uint64_t want) {
     uint64_t v = settled_versions();
     for (int i = 0; i < 1000 && v > want; i++) {
         usleep(5000);
+        dbreg_sold_reap();
         zone_retire_process(true);
         db_store_counters_t c;
         db_store_counters(&c);
@@ -10504,7 +10506,8 @@ static const char *g_kr_pre;                                             /* ever
 static uint32_t g_kr_serial;
 static int kr_pump(int ms) {
     int n = 0;
-    (void)zone_retire_process(true);                                     /* (the control thread's tick in the server: what was replaced or taken out is given back) */
+    dbreg_sold_reap();                                                   /* (the control thread's tick in the server: what was replaced or taken out is given back) */
+    (void)zone_retire_process(true);
     kc_poll(ms);
     for (int i = 0; i < g_nkr; i++)
         if (!g_kr[i].done && strncmp(g_kr[i].name, g_kr_pre, strlen(g_kr_pre)) == 0) {
@@ -10784,6 +10787,7 @@ static void kr_cases(void) {
 static void ks_same(const char *what, uint64_t r0, uint64_t s0) {
     dbreg_cache_stats_t cs;
     for (int i = 0; i < 200; i++) {                                      /* (what was replaced leaves the total when nobody can read it any more) */
+        dbreg_sold_reap();                                               /* (a primary whose element of the store a secondary replaced waits there until its queries are gone) */
         (void)zone_retire_process(true);
         dbreg_cache_stats(&cs);
         if (cs.resident - r0 == cs.sec_bytes - s0) break;
@@ -10815,6 +10819,7 @@ static void ks_sec_cases(void) {
         char zn[32];
         int64_t sid[M];
         dbreg_cache_stats_t cs;
+        dbreg_sold_reap();                                               /* (what earlier cases sold must not leave the total after r0 was taken) */
         (void)zone_retire_process(true);
         dbreg_cache_stats(&cs);
         const uint64_t r0 = cs.resident, s0 = cs.sec_bytes;
@@ -10881,6 +10886,7 @@ static void ks_sec_cases(void) {
         snapshot_apply_db_delta();
         ks_same("deleted", r0, s0);
         for (int i = 0; i < 400; i++) {
+            dbreg_sold_reap();
             (void)zone_retire_process(true);
             dbreg_cache_stats(&cs);
             if (cs.sec_bytes == s0) break;

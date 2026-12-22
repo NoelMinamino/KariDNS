@@ -297,7 +297,7 @@ conf_token_t get_next_token(token_ctx_t *ctx) {
       return tok;
     }
 
-    if (tok.type == TOKEN_STRING && tok.value && !tok.is_quoted && strcmp(tok.value, "include") == 0) {
+    if (tok.type == TOKEN_STRING && tok.value && !tok.is_quoted && !ctx->raw_text && strcmp(tok.value, "include") == 0) {
       free_token(&tok);
       if (ctx->no_include) { /* B7a: settings text of a DB zone: no file is ever opened for it */
         snprintf(ctx->restricted_err, sizeof(ctx->restricted_err), "'include' is not allowed in the settings of a database zone");
@@ -764,6 +764,7 @@ static void free_partial_view(view_config_t *view) {
   catz_names_free(view->catz_names, view->catz_count);
   if (view->name) free(view->name);
   acl_set_free(&view->acl);
+  free_rate_limit_config(&view->rrl);
   xo_free_fields(&view->xo);
   tsig_keys_free(view->keys);
   server_stmts_free(view->servers);
@@ -1182,7 +1183,7 @@ static int in_view_resolve(token_ctx_t *ctx, server_config_t *cfg) {
   return 0;
 }
 
-/* rate-limit { exempt-clients } of options or a zone.  As in BIND 9.20 (lib/dns/rrl.c dns_rrl()) the list is matched with the client's address alone: a
+/* rate-limit { exempt-clients } of options, a view or a zone.  As in BIND 9.20 (lib/dns/rrl.c dns_rrl()) the list is matched with the client's address alone: a
  * `key` element is accepted and never matches. */
 static int rrl_exempt_resolve(token_ctx_t *ctx, server_config_t *cfg, rate_limit_config_t *rrl, const char *label) {
   if (!rrl->exempt_clients) return 0;
@@ -1203,7 +1204,7 @@ static int resolve_all_acl_lists(token_ctx_t *ctx, server_config_t *cfg) {
     char label[KARIDNS_VIEW_NAME_MAX + 16];
     snprintf(label, sizeof(label), "view '%s'", v->name);
     ctx->scope_keys = v->keys;
-    if (acl_set_resolve(ctx, cfg, &v->acl, label) != 0) return -1;
+    if (acl_set_resolve(ctx, cfg, &v->acl, label) != 0 || rrl_exempt_resolve(ctx, cfg, &v->rrl, label) != 0) return -1;
     ctx->scope_keys = NULL;
     if (v->acl.query || v->acl.query_on) cfg->acl_query_active = true;
   }
@@ -1325,6 +1326,7 @@ void free_server_config_fields(server_config_t *cfg) {
     catz_names_free(v->catz_names, v->catz_count);
     if (v->name) free(v->name);
     acl_set_free(&v->acl);
+    free_rate_limit_config(&v->rrl);
     xo_free_fields(&v->xo);
     tsig_keys_free(v->keys);
     server_stmts_free(v->servers);
@@ -2384,11 +2386,13 @@ static int chaos_finish(token_ctx_t *ctx, server_config_t *cfg) {
     conf_error(ctx, "dnstap", "'socket' must be set if 'dnstap' is set (socket \"/path/to/socket\";)");
     return -1;
   }
-  for (const view_config_t *v = cfg->views; v; v = v->next) {
+  for (view_config_t *v = cfg->views; v; v = v->next) {
     if (v->max_udp_size) cfg->any_view_max_udp = true;
     if (v->nocookie_udp_size) cfg->any_view_nocookie = true;
     if (v->require_cookie_set) cfg->any_view_cookie = true;
     if (v->minimal_set) cfg->any_view_minimal = true;
+    if (v->rrl.configured) cfg->any_view_rrl = true;
+    v->rrl_scope = rrl_view_scope(v->name);
   }
   return 0;
 }
@@ -5108,12 +5112,12 @@ static int servers_check_keys(token_ctx_t *ctx, server_config_t *cfg) {
 static const char *const k_bind_zone_options[] = {
   "allow-notify", "allow-query", "allow-query-on", "allow-update-forwarding", "auto-dnssec", "check-dup-records",
   "check-integrity", "check-mx", "check-mx-cname", "check-names", "check-sibling", "check-spf", "check-srv-cname",
-  "check-wildcard", "database", "delegation-only", "dialup", "dlz", "dnssec-dnskey-kskonly", "dnssec-loadkeys-interval",
+  "check-wildcard", "checkds", "database", "delegation-only", "dialup", "dlz", "dnskey-sig-validity", "dnssec-dnskey-kskonly", "dnssec-loadkeys-interval",
   "dnssec-policy", "dnssec-secure-to-insecure", "dnssec-update-mode", "forward", "inline-signing",
   "ixfr-from-differences", "journal", "key-directory", "masterfile-format", "masterfile-style", "max-ixfr-ratio",
   "max-journal-size", "max-records", "max-refresh-time", "max-retry-time", "max-transfer-idle-in", "max-transfer-idle-out",
   "max-transfer-time-in", "max-transfer-time-out", "max-zone-ttl", "min-refresh-time", "min-retry-time", "min-transfer-rate-in", "multi-master",
-  "notify-delay", "notify-source-v6", "notify-to-soa", "nta-lifetime", "nta-recheck", "parental-agents",
+  "notify-defer", "notify-delay", "notify-source-v6", "notify-to-soa", "nsec3-test-zone", "nta-lifetime", "nta-recheck", "parental-agents",
   "parental-source", "parental-source-v6", "request-expire", "request-ixfr", "request-nsid",
   "require-server-cookie", "send-report-channel", "serial-update-method", "server-addresses", "server-names",
   "sig-signing-nodes", "sig-signing-signatures", "sig-signing-type", "sig-validity-interval", "transfer-source",
@@ -5122,49 +5126,48 @@ static const char *const k_bind_zone_options[] = {
 };
 
 static const char *const k_bind_view_options[] = {
-  "allow-notify", "allow-query", "allow-query-cache", "allow-query-cache-on", "allow-query-on", "allow-recursion",
+  "allow-new-zones", "allow-notify", "allow-proxy", "allow-proxy-on", "allow-query", "allow-query-cache", "allow-query-cache-on", "allow-query-on", "allow-recursion",
   "allow-recursion-on", "allow-transfer", "allow-update", "allow-update-forwarding", "also-notify", "attach-cache",
-  "auto-dnssec", "cache-file", "check-dup-records", "check-integrity", "check-mx", "check-mx-cname", "check-names",
+  "auth-nxdomain", "auto-dnssec", "cache-file", "check-dup-records", "check-integrity", "check-mx", "check-mx-cname", "check-names",
   "check-sibling", "check-spf", "check-srv-cname", "check-wildcard", "clients-per-query", "deny-answer-addresses",
-  "deny-answer-aliases", "disable-algorithms", "disable-ds-digests", "disable-empty-zone", "dns64", "dns64-contact",
-  "dns64-server", "dnssec-accept-expired", "dnssec-enable", "dnssec-lookaside", "dnssec-must-be-secure",
-  "dnssec-policy", "dnssec-validation", "dnstap", "dual-stack-servers", "edns-udp-size", "empty-contact", "empty-server",
+  "deny-answer-aliases", "dialup", "disable-algorithms", "disable-ds-digests", "disable-empty-zone", "dns64", "dns64-contact",
+  "dns64-server", "dnskey-sig-validity", "dnsrps-enable", "dnsrps-options", "dnssec-accept-expired", "dnssec-dnskey-kskonly", "dnssec-enable", "dnssec-loadkeys-interval", "dnssec-lookaside", "dnssec-must-be-secure",
+  "dnssec-policy", "dnssec-secure-to-insecure", "dnssec-update-mode", "dnssec-validation", "dnstap", "dual-stack-servers", "edns-udp-size", "empty-contact", "empty-server",
   "empty-zones-enable", "fetch-quota-params", "fetches-per-server", "fetches-per-zone", "forward", "forwarders",
-  "glue-cache", "inline-signing", "ixfr-from-differences", "key", "key-directory", "lame-ttl", "lmdb-mapsize",
-  "managed-keys", "match-destinations", "match-recursive-only", "max-cache-size", "max-cache-ttl", "max-clients-per-query",
-  "max-ixfr-ratio", "max-journal-size", "max-ncache-ttl", "max-records", "max-recursion-depth", "max-recursion-queries",
-  "max-refresh-time", "max-retry-time", "max-stale-ttl", "max-udp-size", "max-zone-ttl", "message-compression",
-  "min-cache-ttl", "min-ncache-ttl", "min-refresh-time", "min-retry-time", "min-transfer-rate-in", "minimal-any", "minimal-responses",
-  "notify-delay", "notify-source", "notify-source-v6", "notify-to-soa", "nosit-udp-size",
+  "glue-cache", "inline-signing", "ipv4only-contact", "ipv4only-enable", "ipv4only-server", "ixfr-from-differences", "key", "key-directory", "lame-ttl", "lmdb-mapsize",
+  "managed-keys", "masterfile-style", "match-destinations", "match-recursive-only", "max-cache-size", "max-cache-ttl", "max-clients-per-query",
+  "max-ixfr-ratio", "max-journal-size", "max-ncache-ttl", "max-query-count", "max-query-restarts", "max-records", "max-recursion-depth", "max-recursion-queries",
+  "max-refresh-time", "max-retry-time", "max-stale-ttl", "max-udp-size", "max-validation-failures-per-fetch", "max-validations-per-fetch", "max-zone-ttl", "message-compression",
+  "min-cache-ttl", "min-ncache-ttl", "min-refresh-time", "min-retry-time", "min-transfer-rate-in", "minimal-any", "minimal-responses", "new-zones-directory",
+  "no-case-compress", "notify-defer", "notify-delay", "notify-source", "notify-source-v6", "notify-to-soa", "nosit-udp-size", "nsec3-test-zone",
   "nta-lifetime", "nta-recheck", "nxdomain-redirect", "parental-source", "parental-source-v6", "preferred-glue",
-  "prefetch", "provide-ixfr", "qname-minimization", "query-source", "query-source-v6", "rate-limit", "recursion",
+  "prefetch", "provide-ixfr", "qname-minimization", "query-source", "query-source-v6", "recursion",
   "request-expire", "request-ixfr", "request-nsid", "require-server-cookie", "resolver-nonbackoff-tries",
-  "resolver-query-timeout", "resolver-retry-interval", "response-padding", "response-policy", "root-delegation-only",
+  "resolver-query-timeout", "resolver-retry-interval", "resolver-use-dns64", "response-padding", "response-policy", "root-delegation-only", "root-key-sentinel",
   "rrset-order", "send-cookie", "serial-update-method", "servfail-ttl", "sig-signing-nodes", "sig-signing-signatures",
-  "sig-signing-type", "sig-validity-interval", "sortlist", "stale-answer-client-timeout", "stale-answer-enable",
+  "sig-signing-type", "sig-validity-interval", "sig0key-checks-limit", "sig0message-checks-limit", "sortlist", "stale-answer-client-timeout", "stale-answer-enable",
   "stale-answer-ttl", "stale-cache-enable", "stale-refresh-time", "synth-from-dnssec", "transfer-format",
   "transfer-source", "transfer-source-v6", "trust-anchor-telemetry", "trust-anchors", "trusted-keys", "try-tcp-refresh",
-  "update-check-ksk", "v6-bias", "validate-except", "zero-no-soa-ttl", "zone-statistics", NULL
+  "update-check-ksk", "v6-bias", "validate-except", "zero-no-soa-ttl", "zero-no-soa-ttl-cache", "zone-statistics", NULL
 };
 
 /* 0.7.1: the options of these lists that an ordinary configuration may have, that BIND 9.20 takes without a message, and whose missing effect changes neither
- * the answers nor who may do what (checked against the 9.20 ARM and lib/isccfg/namedconf.c of 9.20.31).  They are named at debug 1 (conf_debug_loc()).
+ * the answers nor who may do what (checked against the 9.20 ARM and lib/isccfg/namedconf.c of 9.20.32).  They are named at debug 1 (conf_debug_loc()).
  * Not here, so still a warning: what changes answers, safety or what the operator gets (allow-new-zones, dnssec-policy, response-policy, sortlist,
- * rrset-order, ...), and what BIND 9.20 itself warns about (deprecated, obsolete, experimental) or no longer takes.  `recursion` is here for `recursion no`,
- * `answer-cookie` for `yes` (bind_option_skip()).  trust-anchors, managed-keys and trusted-keys are top-level statements too. */
+ * rrset-order, no-case-compress, notify-defer, checkds, max-query-restarts: the length of a CNAME chain, ...), and what BIND 9.20 itself warns about (deprecated, obsolete, experimental: bind_stance()) or no
+ * longer takes.  Four are here for one of their values only (k_bind_loud_values).  trust-anchors is a top-level statement too. */
 static const char *const k_bind_quiet_options[] = {
   /* resolving, its cache, DNSSEC validation, the empty zones of a resolver, the files it writes at run time */
   "allow-query-cache", "allow-query-cache-on", "allow-recursion", "allow-recursion-on", "attach-cache", "auth-nxdomain", "bindkeys-file",
   "clients-per-query", "deny-answer-addresses", "deny-answer-aliases", "disable-algorithms", "disable-ds-digests", "disable-empty-zone",
-  "dnssec-accept-expired", "dnssec-must-be-secure", "dnssec-validation", "dual-stack-servers", "dump-file", "edns-udp-size", "empty-contact", "empty-server",
+  "dnssec-accept-expired", "dnssec-validation", "dual-stack-servers", "dump-file", "edns-udp-size", "empty-contact", "empty-server",
   "empty-zones-enable", "fetch-quota-params", "fetches-per-server", "fetches-per-zone", "forward", "forwarders", "ipv4only-contact", "ipv4only-enable",
-  "ipv4only-server", "lame-ttl", "managed-keys", "managed-keys-directory", "max-cache-size", "max-cache-ttl", "max-clients-per-query", "max-ncache-ttl",
-  "max-recursion-depth", "max-recursion-queries", "max-rsa-exponent-size", "max-stale-ttl", "max-validation-failures-per-fetch",
-  "max-validations-per-fetch", "memstatistics", "memstatistics-file", "min-cache-ttl", "min-ncache-ttl", "nta-lifetime", "nta-recheck", "prefetch",
+  "ipv4only-server", "lame-ttl", "managed-keys-directory", "max-cache-size", "max-cache-ttl", "max-clients-per-query", "max-ncache-ttl",
+  "max-query-count", "max-recursion-depth", "max-recursion-queries", "max-rsa-exponent-size", "max-stale-ttl", "memstatistics", "memstatistics-file", "min-cache-ttl", "min-ncache-ttl", "nta-lifetime", "nta-recheck", "prefetch",
   "qname-minimization", "query-source", "query-source-v6", "recursing-file", "recursion", "recursive-clients", "request-nsid",
   "resolver-query-timeout", "resolver-use-dns64", "root-key-sentinel", "secroots-file", "send-cookie", "servfail-ttl", "session-keyalg",
   "session-keyfile", "session-keyname", "stale-answer-client-timeout", "stale-answer-enable", "stale-answer-ttl", "stale-cache-enable",
-  "stale-refresh-time", "statistics-file", "synth-from-dnssec", "trust-anchor-telemetry", "trust-anchors", "trusted-keys", "v6-bias",
+  "stale-refresh-time", "statistics-file", "synth-from-dnssec", "tcp-reuse-timeout", "trust-anchor-telemetry", "trust-anchors", "v6-bias",
   "validate-except", "zero-no-soa-ttl-cache",
   /* limits, sockets and statistics of BIND's own making */
   "automatic-interface-scan", "http-listener-clients", "http-port", "http-streams-per-connection", "https-port", "interface-interval", "reuseport",
@@ -5173,8 +5176,9 @@ static const char *const k_bind_quiet_options[] = {
   "journal", "masterfile-style", "max-ixfr-ratio", "max-journal-size", "message-compression", "min-transfer-rate-in", "preferred-glue",
   "response-padding", "transfer-format", "transfer-message-size",
   /* parameters of something this server does not have (what would switch it on is a warning or an error of its own) */
-  "answer-cookie", "geoip-directory", "lmdb-mapsize", "new-zones-directory", "nsec3-test-zone", "parental-agents", "parental-source",
-  "parental-source-v6", "sig-signing-nodes", "sig-signing-signatures", "sig-signing-type", "tkey-gssapi-keytab", NULL
+  "answer-cookie", "dnsrps-enable", "dnsrps-library", "dnsrps-options", "geoip-directory", "lmdb-mapsize", "new-zones-directory", "nsec3-test-zone", "parental-agents", "parental-source",
+  "parental-source-v6", "responselog", "sig-signing-nodes", "sig-signing-signatures", "sig-signing-type", "sig0key-checks-limit", "sig0message-checks-limit",
+  "tkey-gssapi-keytab", NULL
 };
 
 static bool name_in_list(const char *const *list, const char *key) {
@@ -5183,18 +5187,39 @@ static bool name_in_list(const char *const *list, const char *key) {
   return false;
 }
 
+/* The boolean options of k_bind_quiet_options that ask for something this server does not do when they have this value: a warning then.  `recursion yes`: no
+ * resolver here; `answer-cookie no`: answers without the option it sends; `auth-nxdomain yes`: AA on an NXDOMAIN that is not authoritative (this server makes
+ * none); `responselog yes`: a line per response in BIND's category `responses`. */
+static const struct { const char *name; bool loud; } k_bind_loud_values[] = {
+  { "recursion", true }, { "answer-cookie", false }, { "auth-nxdomain", true }, { "responselog", true },
+};
+
+/* What BIND 9.20 (named-checkconf 9.20.32) says itself about an option it still reads: the end of our warning, "" for the others.  The lists are the clauses of
+ * lib/isccfg/namedconf.c 9.20.32 with CFG_CLAUSEFLAG_DEPRECATED, _OBSOLETE and _EXPERIMENTAL, without max-zone-ttl, which this server has. */
+static const char *bind_stance(const char *key) {
+  static const char *const k_deprecated[] = { "avoid-v4-udp-ports", "avoid-v6-udp-ports", "dialup", "dnssec-must-be-secure", "heartbeat-interval", "managed-keys",
+    "nxdomain-redirect", "sortlist", "tkey-gssapi-credential", "trusted-keys", "use-v4-udp-ports", "use-v6-udp-ports", NULL };
+  static const char *const k_obsolete[] = { "dnskey-sig-validity", "dnssec-dnskey-kskonly", "dnssec-secure-to-insecure", "dnssec-update-mode", "keep-response-order",
+    "sig-validity-interval", "tkey-domain", "update-check-ksk", NULL };
+  static const char *const k_experimental[] = { "allow-proxy", "allow-proxy-on", "max-validation-failures-per-fetch", "max-validations-per-fetch",
+    "sig0checks-quota", "sig0checks-quota-exempt", NULL };
+  return name_in_list(k_deprecated, key) ? " (BIND 9.20 calls it deprecated)" : name_in_list(k_obsolete, key) ? " (BIND 9.20 calls it obsolete)"
+         : name_in_list(k_experimental, key) ? " (BIND 9.20 calls it experimental)" : "";
+}
+
 /* Skips the rest of the statement `key`, an option of BIND that KariDNS does not implement.  true: an operator loses nothing by it (said at debug 1); false:
- * the caller warns.  `recursion yes` asks for something this server does not do, `answer-cookie no` for answers without the option it sends. */
+ * the caller warns (also for a value of k_bind_loud_values). */
 static bool bind_option_skip(token_ctx_t *ctx, const char *loc, const char *what, const char *key) {
   bool quiet = name_in_list(k_bind_quiet_options, key);
   bool ended = false;
-  const bool is_rec = strcmp(key, "recursion") == 0;
-  if (is_rec || strcmp(key, "answer-cookie") == 0) {
+  for (size_t i = 0; i < sizeof(k_bind_loud_values) / sizeof(k_bind_loud_values[0]); i++) {
+    if (strcmp(key, k_bind_loud_values[i].name) != 0) continue;
     conf_token_t tok = get_next_token(ctx);
     bool on = false;
-    if (tok.type == TOKEN_STRING && parse_config_bool(tok.value, &on) && on == is_rec) quiet = false;
+    if (tok.type == TOKEN_STRING && parse_config_bool(tok.value, &on) && on == k_bind_loud_values[i].loud) quiet = false;
     ended = tok.type == TOKEN_SEMICOLON || tok.type == TOKEN_EOF;
     free_token(&tok);
+    break;
   }
   if (quiet) conf_debug_loc(loc, "%s: '%.64s' is a BIND option without an effect in KariDNS; it is ignored", what, key);
   if (!ended) skip_unknown_block(ctx);
@@ -5211,10 +5236,10 @@ static int unknown_statement(token_ctx_t *ctx, const char *kind, const char *nam
     snprintf(what, sizeof(what), "%s '%s'", kind, name);
     if (strcmp(key, "forward") == 0 && !in_view) skip_unknown_block(ctx);   /* `forward first` asks this server to resolve when the forwarders fail */
     else if (bind_option_skip(ctx, loc, what, key)) return 0;
-    syslog(LOG_WARNING, "[Config] %s '%s': option '%s' is a BIND option that KariDNS does not implement; it is ignored", kind,
-           name, key);
-    dns_diag_at(DIAG_WARNING, DC_CONF_OPTION_BIND_UNIMPLEMENTED, loc, "%s '%s': option '%s' is a BIND option that KariDNS does not implement; it is ignored\n", kind,
-            name, key);
+    syslog(LOG_WARNING, "[Config] %s '%s': option '%s' is a BIND option that KariDNS does not implement; it is ignored%s", kind,
+           name, key, bind_stance(key));
+    dns_diag_at(DIAG_WARNING, DC_CONF_OPTION_BIND_UNIMPLEMENTED, loc, "%s '%s': option '%s' is a BIND option that KariDNS does not implement; it is ignored%s\n", kind,
+            name, key, bind_stance(key));
     return 0;
   }
   syslog(LOG_ERR, "[Config] %s '%s': unknown option '%.64s' (neither a KariDNS option nor a BIND option for this statement; check the spelling)", kind, name,
@@ -5231,7 +5256,8 @@ static int unknown_statement(token_ctx_t *ctx, const char *kind, const char *nam
  * configuration error with file:line.
  * k_bind_options_options: the union of the "options Statement Grammar" of the BIND 9.18.28 ARM and of the 9.20.0 ARM
  * (fetched from bind9.readthedocs.io; 9.20 added allow-proxy, allow-proxy-on, check-svcb, dnsrps-library,
- * max-validation-failures-per-fetch, max-validations-per-fetch, resolver-use-dns64, sig0checks-quota[-exempt];
+ * max-validation-failures-per-fetch, max-validations-per-fetch, resolver-use-dns64, sig0checks-quota[-exempt]; later 9.20 releases added
+ * max-query-count, max-query-restarts, notify-defer, responselog, sig0key-checks-limit, sig0message-checks-limit, tcp-reuse-timeout: named-checkconf 9.20.32);
  * 9.18-only ones kept: alt-transfer-source[-v6], auto-dnssec, coresize, datasize, dscp, files, glue-cache, lock-file,
  * random-device, reserved-sockets, resolver-nonbackoff-tries, resolver-retry-interval, root-delegation-only,
  * stacksize, suppress-initial-notify, tkey-dhkey, use-alt-transfer-source), plus options of BIND 9.16 and older that
@@ -5262,26 +5288,26 @@ static const char *const k_bind_options_options[] = {
   "ipv4only-server", "ixfr-from-differences", "keep-response-order", "key-directory", "lame-ttl", "listen-on",
   "listen-on-v6", "lmdb-mapsize", "lock-file", "maintain-ixfr-base", "managed-keys-directory", "masterfile-format",
   "masterfile-style", "match-mapped-addresses", "max-acache-size", "max-cache-size", "max-cache-ttl", "max-clients-per-query",
-  "max-ixfr-log-size", "max-ixfr-ratio", "max-journal-size", "max-ncache-ttl", "max-records", "max-records-per-type",
+  "max-ixfr-log-size", "max-ixfr-ratio", "max-journal-size", "max-ncache-ttl", "max-query-count", "max-query-restarts", "max-records", "max-records-per-type",
   "max-recursion-depth", "max-recursion-queries", "max-refresh-time", "max-retry-time", "max-rsa-exponent-size",
   "max-stale-ttl", "max-transfer-idle-in", "max-transfer-idle-out", "max-transfer-time-in", "max-transfer-time-out",
   "max-types-per-name", "max-udp-size", "max-validation-failures-per-fetch", "max-validations-per-fetch",
   "max-zone-ttl", "memstatistics", "memstatistics-file", "message-compression", "min-cache-ttl", "min-ncache-ttl",
   "min-refresh-time", "min-retry-time", "min-transfer-rate-in", "multi-master", "named-xfer", "new-zones-directory", "no-case-compress",
-  "nosit-udp-size", "notify-delay", "notify-rate", "notify-source", "notify-source-v6",
+  "nosit-udp-size", "notify-defer", "notify-delay", "notify-rate", "notify-source", "notify-source-v6",
   "notify-to-soa", "nsec3-test-zone", "nta-lifetime", "nta-recheck", "nxdomain-redirect", "parental-source",
   "parental-source-v6", "preferred-glue", "prefetch", "provide-ixfr", "qname-minimization", "query-source",
   "query-source-v6", "queryport-pool-ports", "queryport-pool-updateinterval", "random-device",
   "recursing-file", "recursion", "recursive-clients", "request-expire", "request-ixfr", "request-nsid",
   "require-server-cookie", "reserved-sockets", "resolver-nonbackoff-tries", "resolver-query-timeout", "resolver-retry-interval",
-  "resolver-use-dns64", "response-padding", "response-policy", "reuseport", "rfc2308-type1", "root-delegation-only",
+  "resolver-use-dns64", "response-padding", "response-policy", "responselog", "reuseport", "rfc2308-type1", "root-delegation-only",
   "root-key-sentinel", "rrset-order", "secroots-file", "send-cookie", "serial-query-rate", "serial-update-method",
   "server-id", "servfail-ttl", "session-keyalg", "session-keyfile", "session-keyname", "sig-signing-nodes",
-  "sig-signing-signatures", "sig-signing-type", "sig-validity-interval", "sig0checks-quota", "sig0checks-quota-exempt",
+  "sig-signing-signatures", "sig-signing-type", "sig-validity-interval", "sig0checks-quota", "sig0checks-quota-exempt", "sig0key-checks-limit", "sig0message-checks-limit",
   "sit-secret", "sortlist", "stacksize", "stale-answer-client-timeout", "stale-answer-enable", "stale-answer-ttl",
   "stale-cache-enable", "stale-refresh-time", "startup-notify-rate", "statistics-file", "suppress-initial-notify",
   "synth-from-dnssec", "tcp-advertised-timeout", "tcp-clients", "tcp-keepalive-timeout", "tcp-listen-queue",
-  "tcp-receive-buffer", "tcp-send-buffer", "tkey-dhkey", "tkey-domain", "tkey-gssapi-credential", "tkey-gssapi-keytab",
+  "tcp-receive-buffer", "tcp-reuse-timeout", "tcp-send-buffer", "tkey-dhkey", "tkey-domain", "tkey-gssapi-credential", "tkey-gssapi-keytab",
   "tls-port", "topology", "transfer-format", "transfer-message-size", "transfer-source", "transfer-source-v6",
   "transfers-in", "transfers-out", "transfers-per-ns", "treat-cr-as-space", "trust-anchor-telemetry", "try-tcp-refresh",
   "udp-receive-buffer", "udp-send-buffer", "update-check-ksk", "update-quota", "use-alt-transfer-source",
@@ -5302,12 +5328,98 @@ static int unknown_block_statement(token_ctx_t *ctx, const char *what, const cha
     char loc[300];
     ctx_location(ctx, loc, sizeof(loc));
     if (bind_option_skip(ctx, loc, what, key)) return 0;
-    syslog(LOG_WARNING, "[Config] %s: %s: '%.64s' is a BIND option that KariDNS does not implement; it is ignored", loc, what, key);
-    dns_diag_at(DIAG_WARNING, DC_CONF_OPTION_BIND_UNIMPLEMENTED, loc, "%s: %s: '%.64s' is a BIND option that KariDNS does not implement; it is ignored\n", loc, what, key);
+    syslog(LOG_WARNING, "[Config] %s: %s: '%.64s' is a BIND option that KariDNS does not implement; it is ignored%s", loc, what, key, bind_stance(key));
+    dns_diag_at(DIAG_WARNING, DC_CONF_OPTION_BIND_UNIMPLEMENTED, loc, "%s: %s: '%.64s' is a BIND option that KariDNS does not implement; it is ignored%s\n", loc, what, key, bind_stance(key));
     return 0;
   }
   conf_error(ctx, what, "unknown option '%.64s' (neither a KariDNS option nor a BIND option for this statement; check the spelling)", key);
   return -1;
+}
+
+/* `plugin query "<library>" [ { <text> } ];`, `dlz "<name>" { ... };` and `dyndb "<name>" "<library>" { <text> };` (BIND 9.20, lib/isccfg/namedconf.c: at the top
+ * level and in view { }; BIND refuses them in options { } and zone { }, where `dlz "<name>";` is another statement).  KariDNS loads no code of others into the
+ * server, so the statement is read as BIND reads it, skipped and named in a warning: what the module did to the answers does not happen.  The text in the braces is
+ * the module's, and an `include` in it opens nothing.  0, or -1 after an error was reported (a statement
+ * that BIND would refuse too: a missing name, a block that does not end; and more than MODULE_TEXT_DEPTH_MAX levels of braces). */
+#define MODULE_TEXT_DEPTH_MAX 64
+static bool is_module_statement(const char *key) {
+  return strcmp(key, "plugin") == 0 || strcmp(key, "dlz") == 0 || strcmp(key, "dyndb") == 0;
+}
+/* The text of plugin and dyndb, after the '{': bytes, not tokens (BIND: cfg_type_bracketed_text, lib/isc/lex.c lexstate_btext).  A brace counts unless a backslash
+ * stands before it (`\\` is a backslash); quotes, #, // and the C comment mean nothing here, so `uri "ldap://host";` is no comment and a brace in quotes counts. */
+static int skip_module_bytes(token_ctx_t *ctx, const char *what) {
+  config_file_frame_t *f = &ctx->stack[ctx->depth];
+  int depth = 1;
+  bool escaped = false;
+  for (; f->pos < f->len && f->src[f->pos] != '\0'; f->pos++) {
+    const char c = f->src[f->pos];
+    if (c == '}' && !escaped && --depth == 0) {
+      f->pos++;
+      return 0;
+    }
+    if (c == '{' && !escaped && ++depth > MODULE_TEXT_DEPTH_MAX) {
+      conf_error(ctx, what, "more than %d levels of braces", MODULE_TEXT_DEPTH_MAX);
+      return -1;
+    }
+    escaped = c == '\\' && !escaped;
+  }
+  conf_error(ctx, what, "the block is not closed (end of file)");
+  return -1;
+}
+/* The block of dlz, after the '{': statements of BIND itself (`database "...";`, `search no;`), read as tokens. */
+static int skip_module_tokens(token_ctx_t *ctx, const char *what) {
+  int depth = 1;
+  while (depth > 0) {
+    conf_token_t tok = get_next_token(ctx);
+    const token_type_t type = tok.type;
+    free_token(&tok);
+    if (type == TOKEN_EOF) {
+      if (!ctx->error_occurred) conf_error(ctx, what, "the block is not closed (end of file)");   /* (a lexer error has been reported already) */
+      return -1;
+    }
+    if (type == TOKEN_RBRACE) depth--;
+    else if (type == TOKEN_LBRACE && ++depth > MODULE_TEXT_DEPTH_MAX) {
+      conf_error(ctx, what, "more than %d levels of braces", MODULE_TEXT_DEPTH_MAX);
+      return -1;
+    }
+  }
+  return 0;
+}
+static int parse_module_statement(token_ctx_t *ctx, const char *where, const char *key) {
+  char loc[300], db[96], what[KARIDNS_VIEW_NAME_MAX + 32], name[200] = "";
+  const bool plugin = strcmp(key, "plugin") == 0;
+  ctx_location(ctx, loc, sizeof(loc));
+  snprintf(what, sizeof(what), "%s: %s", where, key);
+  const bool dlz = strcmp(key, "dlz") == 0;
+  const int nargs = dlz ? 1 : 2;
+  for (int i = 0; i < nargs; i++) {
+    conf_token_t tok = get_next_token(ctx);
+    if (tok.type != TOKEN_STRING || !tok.value || (plugin && i == 0 && strcasecmp(tok.value, "query") != 0)) {
+      conf_error(ctx, what, "expected %s but found %s", plugin && i == 0 ? "'query'" : plugin || i == 1 ? "the path of a library" : "a name", tok_desc(&tok, db, sizeof(db)));
+      free_token(&tok);
+      return -1;
+    }
+    if (!plugin || i == 1) snprintf(name + strlen(name), sizeof(name) - strlen(name), "%s\"%.90s\"", name[0] ? " " : "", tok.value);
+    free_token(&tok);
+  }
+  conf_token_t tok = get_next_token(ctx);
+  if (tok.type == TOKEN_LBRACE) {
+    free_token(&tok);
+    ctx->raw_text = true;
+    const int rc = dlz ? skip_module_tokens(ctx, what) : skip_module_bytes(ctx, what);
+    ctx->raw_text = false;
+    if (rc != 0 || cfg_expect_semi(ctx, what, "'}'") != 0) return -1;
+  } else if (!plugin || tok.type != TOKEN_SEMICOLON) {
+    conf_error(ctx, what, "expected '{'%s but found %s", plugin ? " or ';'" : "", tok_desc(&tok, db, sizeof(db)));
+    free_token(&tok);
+    return -1;
+  } else {
+    free_token(&tok);
+  }
+  syslog(LOG_WARNING, "[Config] %s: %s %s is ignored: KariDNS loads no plugins, DLZ drivers or dyndb modules of BIND; answers are made without it", loc, what, name);
+  dns_diag_at(DIAG_WARNING, DC_CONF_OPTION_BIND_UNIMPLEMENTED, loc,
+              "%s: %s %s is ignored: KariDNS loads no plugins, DLZ drivers or dyndb modules of BIND; answers are made without it\n", loc, what, name);
+  return 0;
 }
 
 /* key <name> { algorithm <string>; secret <string>; };  after the word `key` has been read (BIND 9.20 ARM "key Block Definition and Usage"):
@@ -9687,6 +9799,16 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           int vrc = parse_view_database_option(ctx, view, vkey);
           free(vkey);
           if (vrc != 0) { free_partial_view(view); return -1; }
+        } else if (strcmp(tok.value, "rate-limit") == 0) {
+          /* BIND 9.20: replaces options' for the clients of this view as a whole (bin/named/server.c configure_rrl()) */
+          free_token(&tok);
+          if (parse_rate_limit_config(ctx, &view->rrl) != 0) { free_partial_view(view); return -1; }
+        } else if (is_module_statement(tok.value)) {
+          char mvwhat[KARIDNS_VIEW_NAME_MAX + 16], mkey[8];
+          snprintf(mvwhat, sizeof(mvwhat), "view '%s'", view->name);
+          snprintf(mkey, sizeof(mkey), "%s", tok.value);
+          free_token(&tok);
+          if (parse_module_statement(ctx, mvwhat, mkey) != 0) { free_partial_view(view); return -1; }
         } else {
           char *ukey = tok.value;
           tok.value = NULL;
@@ -9985,9 +10107,15 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
     } else if (name_in_list(k_bind_anchor_statements, tok.value)) {
       char loc[300];
       ctx_location(ctx, loc, sizeof(loc));
-      conf_debug_loc(loc, "'%s' is for a resolver that validates; it is ignored", tok.value);
+      if (name_in_list(k_bind_quiet_options, tok.value)) conf_debug_loc(loc, "'%s' is for a resolver that validates; it is ignored", tok.value);
+      else conf_warn_loc(loc, "configuration", "'%s' is for a resolver that validates; it is ignored%s", tok.value, bind_stance(tok.value));
       free_token(&tok);
       skip_unknown_block(ctx);
+    } else if (is_module_statement(tok.value)) {
+      char mkey[8];
+      snprintf(mkey, sizeof(mkey), "%s", tok.value);
+      free_token(&tok);
+      if (parse_module_statement(ctx, "configuration", mkey) != 0) return -1;
     } else {
       /* BIND refuses an unknown statement; this server skips it (a BIND statement it does not implement), but a misspelt `zonee` must not go unnoticed */
       char loc[300];

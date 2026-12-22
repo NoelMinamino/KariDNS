@@ -3969,7 +3969,7 @@ static void test_strict_options_and_key(void) {
     expect_debug("in a view", "view \"v\" {\n match-clients { any; };\n recursion no;\n zone \"x\" { type primary; file \"x.db\"; };\n};", "line 3: view 'v': 'recursion'");
     expect_debug("server statement options of a resolver", "server 192.0.2.1 { bogus yes; padding 128; send-cookie no; query-source 192.0.2.9; };",
                  "server '192.0.2.1': bogus has|padding has no effect|send-cookie has no effect|query-source has no effect");
-    expect_debug("trust anchors", "trust-anchors { . initial-key 257 3 8 \"AwEAAQ==\"; };\nmanaged-keys { };\n", "line 1: 'trust-anchors' is for a resolver|line 2: 'managed-keys'");
+    expect_debug("trust anchors", "trust-anchors { . initial-key 257 3 8 \"AwEAAQ==\"; };\n", "line 1: 'trust-anchors' is for a resolver");
     expect_debug("edns-udp-size", "options { edns-udp-size 1232; };", "options edns-udp-size: no effect");
     expect_debug("edns-udp-size in a view", "view \"v\" { match-clients { any; }; edns-udp-size 1232; };", "view 'v': 'edns-udp-size' is a BIND option without an effect");
 
@@ -6117,8 +6117,168 @@ static void test_r3_pr3_config(void) {
         free_server_config_fields(&cfg);
     }
 }
+/* 0.8 carryovers: one statement in one place; the text must parse and hold `want` once on standard error with "[WARNING]", and nothing at debug 1 about it */
+static void expect_bind_warning(const char *txt, const char *want) {
+    server_config_t cfg;
+    char msg[4096];
+    g_dbg_lines[0] = '\0';
+    klog_set_hook(dbg_hook);
+    int rc = parse_capture(txt, &cfg, msg, sizeof(msg));
+    klog_set_hook(NULL);
+    g_checks += 3;
+    if (rc != 0) { g_failed++; printf("  [FAIL] rejected: %s\n         %s\n", txt, msg); return; }
+    free_server_config_fields(&cfg);
+    const char *at = strstr(msg, want), *w = strstr(msg, "[WARNING]");
+    if (!at || strstr(at + 1, want) || !w || strstr(w + 1, "[WARNING]")) { g_failed++; printf("  [FAIL] not one warning with '%s' for: %s\n         %s\n", want, txt, msg); }
+    if (g_dbg_lines[0]) { g_failed++; printf("  [FAIL] a debug line too: %s\n", g_dbg_lines); }
+}
+
+/* The options of BIND 9.20 that were "unknown option" (an error) or silent although BIND itself warns, in each place where BIND 9.20.32 takes them */
+static void test_bind_920_options(void) {
+    printf("[TEST] BIND 9.20 options: a warning, or a line at debug 1, by place...\n");
+    enum { O = 1, V = 2, Z = 4 };
+    static const struct { int places; const char *key, *rest, *stance; } loud[] = {
+        { O | V, "dnssec-must-be-secure", "\"x.test\" yes", " (BIND 9.20 calls it deprecated)" }, { V, "managed-keys", "{ }", " (BIND 9.20 calls it deprecated)" },
+        { V, "trusted-keys", "{ }", " (BIND 9.20 calls it deprecated)" }, { O | V, "max-validations-per-fetch", "16", " (BIND 9.20 calls it experimental)" },
+        { O | V, "max-validation-failures-per-fetch", "1", " (BIND 9.20 calls it experimental)" }, { O | V | Z, "dialup", "no", " (BIND 9.20 calls it deprecated)" },
+        { O | V | Z, "dnskey-sig-validity", "14", " (BIND 9.20 calls it obsolete)" }, { O | V, "allow-new-zones", "yes", "" }, { O | V, "auth-nxdomain", "yes", "" },
+        { O | V, "no-case-compress", "{ any; }", "" }, { O | V | Z, "dnssec-loadkeys-interval", "60", "" }, { O | V | Z, "notify-defer", "5", "" }, { Z, "checkds", "yes", "" },
+        { O, "responselog", "yes", "" }, { O, "heartbeat-interval", "60", " (BIND 9.20 calls it deprecated)" }, { O | V, "max-query-restarts", "11", "" },
+        /* every other option that BIND 9.20.32 calls deprecated, obsolete or experimental (lib/isccfg/namedconf.c, the flags of the clauses) */
+        { O | V, "sortlist", "{ { any; }; }", " (BIND 9.20 calls it deprecated)" }, { O | V, "nxdomain-redirect", "\"r.test\"", " (BIND 9.20 calls it deprecated)" },
+        { O, "tkey-gssapi-credential", "\"c\"", " (BIND 9.20 calls it deprecated)" }, { O, "avoid-v4-udp-ports", "{ 1024; }", " (BIND 9.20 calls it deprecated)" },
+        { O, "avoid-v6-udp-ports", "{ 1024; }", " (BIND 9.20 calls it deprecated)" }, { O, "use-v4-udp-ports", "{ range 1024 65535; }", " (BIND 9.20 calls it deprecated)" },
+        { O, "use-v6-udp-ports", "{ range 1024 65535; }", " (BIND 9.20 calls it deprecated)" }, { O | V | Z, "sig-validity-interval", "30", " (BIND 9.20 calls it obsolete)" },
+        { O | V | Z, "update-check-ksk", "yes", " (BIND 9.20 calls it obsolete)" }, { O | V | Z, "dnssec-dnskey-kskonly", "yes", " (BIND 9.20 calls it obsolete)" },
+        { O | V | Z, "dnssec-secure-to-insecure", "no", " (BIND 9.20 calls it obsolete)" }, { O | V | Z, "dnssec-update-mode", "maintain", " (BIND 9.20 calls it obsolete)" },
+        { O, "keep-response-order", "{ none; }", " (BIND 9.20 calls it obsolete)" }, { O, "tkey-domain", "\"t.test\"", " (BIND 9.20 calls it obsolete)" },
+        { O | V, "allow-proxy", "{ any; }", " (BIND 9.20 calls it experimental)" }, { O | V, "allow-proxy-on", "{ any; }", " (BIND 9.20 calls it experimental)" },
+        { O, "sig0checks-quota", "1", " (BIND 9.20 calls it experimental)" }, { O, "sig0checks-quota-exempt", "{ none; }", " (BIND 9.20 calls it experimental)" },
+    };
+    static const struct { int places; const char *key, *rest; } quiet[] = {
+        { O | V, "auth-nxdomain", "no" }, { O | V, "max-query-count", "200" }, { O, "tcp-reuse-timeout", "50" },
+        { O | V, "sig0key-checks-limit", "16" }, { O | V, "sig0message-checks-limit", "2" }, { O | V, "ipv4only-enable", "yes" }, { O | V, "ipv4only-contact", "\"c.test\"" },
+        { O | V, "ipv4only-server", "\"s.test\"" }, { O | V, "resolver-use-dns64", "no" }, { O | V, "zero-no-soa-ttl-cache", "no" }, { O | V, "root-key-sentinel", "yes" },
+        { O | V, "dnsrps-enable", "no" }, { O | V, "dnsrps-options", "{ a b; }" }, { O, "dnsrps-library", "\"/l.so\"" }, { O | V, "new-zones-directory", "\"d\"" },
+        { O | V | Z, "masterfile-style", "full" }, { O | V | Z, "nsec3-test-zone", "no" }, { O, "responselog", "no" },
+    };
+    static const char *const fmt[3] = { "options { %s %s; };", "view \"v\" { match-clients { any; }; %s %s; };", "zone \"z.test\" { type primary; file \"z\"; %s %s; };" };
+    char txt[512], want[256];
+    for (int p = 0; p < 3; p++) {
+        for (size_t i = 0; i < sizeof(loud) / sizeof(loud[0]); i++) {
+            if (!(loud[i].places & (1 << p))) continue;
+            snprintf(txt, sizeof(txt), fmt[p], loud[i].key, loud[i].rest);
+            snprintf(want, sizeof(want), "'%s' is a BIND option that KariDNS does not implement; it is ignored%s\n", loud[i].key, loud[i].stance);
+            expect_bind_warning(txt, want);
+        }
+        for (size_t i = 0; i < sizeof(quiet) / sizeof(quiet[0]); i++) {
+            if (!(quiet[i].places & (1 << p))) continue;
+            snprintf(txt, sizeof(txt), fmt[p], quiet[i].key, quiet[i].rest);
+            snprintf(want, sizeof(want), "'%s' is a BIND option without an effect", quiet[i].key);
+            expect_debug(quiet[i].key, txt, want);
+        }
+    }
+    /* at the top level too, as BIND */
+    expect_bind_warning("managed-keys { . initial-key 257 3 8 \"AwEAAQ==\"; };", "line 1: configuration: 'managed-keys' is for a resolver that validates; it is ignored (BIND 9.20 calls it deprecated)");
+    expect_bind_warning("trusted-keys { . 257 3 8 \"AwEAAQ==\"; };", "line 1: configuration: 'trusted-keys' is for a resolver that validates; it is ignored (BIND 9.20 calls it deprecated)");
+    /* where BIND refuses one, it stays an error */
+    expect_an_error("responselog in a view", "view \"v\" { responselog yes; };", "unknown option 'responselog'");
+    expect_an_error("tcp-reuse-timeout in a view", "view \"v\" { tcp-reuse-timeout 5; };", "unknown option 'tcp-reuse-timeout'");
+    expect_an_error("no-case-compress in a zone", "zone \"z.test\" { type primary; file \"z\"; no-case-compress { any; }; };", "unknown option 'no-case-compress'");
+    expect_an_error("managed-keys in options", "options { managed-keys { }; };", "unknown option 'managed-keys'");
+}
+
+/* plugin, dlz and dyndb: read as BIND reads them, skipped with one warning; what follows still applies */
+static void test_bind_modules(void) {
+    printf("[TEST] plugin / dlz / dyndb statements of BIND...\n");
+    static const char *const good[][2] = {
+        { "plugin query \"filter-aaaa.so\";", "plugin \"filter-aaaa.so\" is ignored" },
+        { "plugin query \"/l/filter-aaaa.so\" { filter-aaaa-on-v4 yes; filter-aaaa { 192.0.2.0/24; }; };", "plugin \"/l/filter-aaaa.so\" is ignored" },
+        { "plugin query \"p\" { };", "plugin \"p\" is ignored" },
+        { "dlz \"ex\" { database \"dlopen /l/dlz.so a } b\"; // }\n # }\n /* } */ search no; };", "dlz \"ex\" is ignored" },      /* tokens, as the rest of the file */
+        /* the text of plugin and dyndb is bytes (lib/isc/lex.c lexstate_btext): no comments, no quotes, a backslash before a brace */
+        { "dyndb \"ipa\" \"/usr/lib/bind/ldap.so\" { uri \"ldap://host.example\"; };", "dyndb \"ipa\" \"/usr/lib/bind/ldap.so\" is ignored" },
+        { "dyndb \"s\" \"/l/s.so\" { uri ldap://h; };", "dyndb \"s\" \"/l/s.so\" is ignored" },
+        { "dyndb \"s\" \"/l/s.so\" { a { b { c; }; }; # {no} // {no} /* {no} \"open; };", "dyndb \"s\" \"/l/s.so\" is ignored" },
+        { "dyndb \"s\" \"/l/s.so\" { a \\} \\{ \\\\{ b; }; };", "dyndb \"s\" \"/l/s.so\" is ignored" },
+        { "plugin query \"p\" { uri http://h/*; \"open; };", "plugin \"p\" is ignored" },
+        { "plugin query \"p\" /* } */ // {\n { a; } # {\n ;", "plugin \"p\" is ignored" },      /* (outside the braces a comment is one) */
+        { "dyndb s \"/l/s.so\" { include \"/nonexistent/file\"; };", "dyndb \"s\" \"/l/s.so\" is ignored" },      /* the module's text: opens nothing */
+    };
+    char txt[2048], msg[4096];
+    server_config_t cfg;
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        expect_bind_warning(good[i][0], good[i][1]);
+        for (int in_view = 0; in_view < 2; in_view++) {
+            snprintf(txt, sizeof(txt), in_view ? "view \"v\" { match-clients { any; };\n %s\n zone \"a.test\" { type primary; file \"a\"; }; };" : "%s\nzone \"a.test\" { type primary; file \"a\"; };", good[i][0]);
+            int rc = parse_capture(txt, &cfg, msg, sizeof(msg));
+            CHECK(rc == 0 && strstr(msg, good[i][1]) && strstr(msg, in_view ? "line 2: view 'v': " : "line 1: configuration: "));
+            if (rc != 0) continue;
+            CHECK(first_zone(&cfg) != NULL && strncmp(first_zone(&cfg)->domain, "a.test", 6) == 0);
+            free_server_config_fields(&cfg);
+        }
+    }
+    /* what BIND refuses too; nothing is swallowed up to the end of the file without a word */
+    static const char *const bad[][2] = {
+        { "plugin;", "plugin: expected 'query'" }, { "plugin update \"p\";", "expected 'query'" }, { "plugin query;", "expected the path of a library" },
+        { "plugin query \"p\" yes;", "expected '{' or ';'" }, { "plugin query \"p\" { a; }", "expected" }, { "plugin query \"p\"", "expected '{' or ';'" },
+        { "dlz { };", "expected a name" }, { "dlz \"d\";", "expected '{'" }, { "dlz \"d\" { a;", "the block is not closed" },
+        { "dyndb \"s\" { };", "expected the path of a library" }, { "dyndb \"s\" \"l\";", "expected '{'" }, { "dyndb \"s\" \"l\" { a { b; };", "the block is not closed" },
+        { "dlz \"d\" { \"open };", "" }, { "dlz \"d\" { /* open };", "" }, { "dyndb \"s\" \"l\" { a \\};", "the block is not closed" }, { "dyndb \"s\" \"l\" { a \\\\{ b; };", "the block is not closed" },
+        { "dyndb \"s\" \"l\" { a \"}\"; };", "" },      /* the brace in quotes ends the text, as in BIND */
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        expect_an_error("module, top level", bad[i][0], bad[i][1]);
+        snprintf(txt, sizeof(txt), "view \"v\" { %s", bad[i][0]);
+        expect_an_error("module, view", txt, bad[i][1]);
+    }
+    for (int i = 0; i < 4; i++) {      /* 64 levels of braces are read, 65 are not */
+        const int depth = 64 + (i & 1);
+        const bool dlz = i >= 2;
+        size_t n = (size_t)snprintf(txt, sizeof(txt), dlz ? "dlz s " : "dyndb s l ");
+        for (int k = 0; k < depth; k++) txt[n++] = '{';
+        for (int k = 0; k < depth; k++) { txt[n++] = '}'; txt[n++] = ';'; }
+        txt[n] = '\0';
+        if (depth == 64) expect_bind_warning(txt, dlz ? "dlz \"s\" is ignored" : "dyndb \"s\" \"l\" is ignored");
+        else expect_an_error("65 levels", txt, "more than 64 levels of braces");
+    }
+    expect_an_error("plugin in options", "options { plugin query \"p\"; };", "unknown option 'plugin'");
+    expect_an_error("plugin in a zone", "zone \"z.test\" { type primary; file \"z\"; plugin query \"p\"; };", "unknown option 'plugin'");
+    expect_bind_warning("zone \"z.test\" { type primary; file \"z\"; dlz \"d\"; };", "option 'dlz' is a BIND option");
+}
+
+/* view { rate-limit { } } */
+static void test_view_rate_limit(void) {
+    printf("[TEST] rate-limit block (per view)...\n");
+    server_config_t cfg;
+    if (parse_ok("acl \"lan\" { 192.0.2.0/24; };\noptions { rate-limit { responses-per-second 50; }; };\n"
+                 "view \"a\" { match-clients { 192.0.2.1; }; rate-limit { responses-per-second 5; slip 3; exempt-clients { lan; }; }; };\n"
+                 "view \"b\" { match-clients { 192.0.2.2; }; rate-limit { }; };\nview \"c\" { match-clients { any; }; };", &cfg)) {
+        const view_config_t *a = config_find_view(&cfg, "a"), *b = config_find_view(&cfg, "b"), *c = config_find_view(&cfg, "c");
+        CHECK(a && b && c && cfg.any_view_rrl && cfg.rrl.responses_per_second == 50);
+        if (a && b && c) {
+            CHECK(a->rrl.configured && a->rrl.responses_per_second == 5 && a->rrl.nodata_per_second == 5 && a->rrl.slip == 3);
+            CHECK(a->rrl.exempt_clients && a->rrl.exempt_clients->count == 1);
+            CHECK(b->rrl.configured && b->rrl.responses_per_second == 0 && b->rrl.all_per_second == 0);      /* no limit in this view */
+            CHECK(!c->rrl.configured);                                                                     /* options' */
+        }
+        free_server_config_fields(&cfg);
+    }
+    if (parse_ok("options { rate-limit { responses-per-second 50; }; }; view \"v\" { match-clients { any; }; };", &cfg)) {
+        CHECK(!cfg.any_view_rrl);
+        free_server_config_fields(&cfg);
+    }
+    expect_an_error("bad number in a view", "view \"v\" { rate-limit { responses-per-second x; exempt-clients { any; }; }; };", "responses-per-second");
+    expect_an_error("after the list", "view \"v\" { rate-limit { exempt-clients { any; }; window 0; }; };", "window");
+    expect_an_error("unknown acl", "view \"v\" { match-clients { any; }; rate-limit { exempt-clients { nolist; }; }; };", "nolist");
+    expect_reject("view rate-limit without ;", "view \"v\" { rate-limit { responses-per-second 5; } };");
+}
+
 int main(void) {
     printf("=== Starting Config Directive Tests ===\n");
+    test_bind_920_options();
+    test_bind_modules();
+    test_view_rate_limit();
     test_r3_pr3_config();
     test_review_lows_g4();
     test_in_view();

@@ -50,6 +50,7 @@ enum { PROGRAM_ZONE_GUARDED = 0, PROGRAM_ZONE_FREE = 1 };
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 #include <stdatomic.h>
 #include <pthread.h>
 #include <sys/types.h>
@@ -717,6 +718,8 @@ typedef struct view_config {
   int also_notify_count;
   bool also_notify_set;
   acl_set_t acl;                /* view { allow-query ... }: overrides options' for the zones of this view that have none of their own */
+  uint64_t rrl_scope;           /* rrl_view_scope(name), set at the end of the parse: how the query path finds the view of a snapshot here */
+  rate_limit_config_t rrl;      /* view { rate-limit }: replaces options' for the clients of this view when .configured (a zone's own replaces both) */
   uint8_t notify_mode;          /* view { notify }: notify_mode_t, 0 = inherit options' */
   xfr_opts_t xo;                /* view { notify-source, transfer-source, min-refresh-time, ... }: replaces options' for the zones of this view that have none of their own */
   zone_vopts_t zv;              /* view { max-records, max-zone-ttl, check-*, ... }: replaces options' for the zones of this view that have none of their own */
@@ -737,6 +740,20 @@ typedef struct view_config {
   bool database_none;          /* "database none;": this view takes no DB zones */
   struct view_config *next;
 } view_config_t;
+
+/* The accounts of a view (BIND: every view has its own table, bin/named/server.c configure_rrl(), also when it takes the rate-limit of options).  Here
+ * they share the one fixed table, and the scope is XORed into the keyed hash of a bucket, so the query path neither hashes nor allocates for it: made once when
+ * a view of a snapshot is made.  A hash of the name, not an index: a reload that adds or moves views leaves the accounts of the others as they are.  0 for the
+ * implicit view of a configuration without view { }. */
+static inline uint64_t rrl_view_scope(const char *view_name) {
+  if (!view_name || !view_name[0] || strcmp(view_name, "__default__") == 0) return 0;
+  uint64_t h = 14695981039346656037ULL;              /* FNV-1a, letter case folded as config_find_view() does */
+  for (const char *p = view_name; *p; p++) {
+    const uint8_t c = (uint8_t)*p;
+    h = (h ^ (uint8_t)(c >= 'A' && c <= 'Z' ? c | 0x20 : c)) * 1099511628211ULL;
+  }
+  return h;
+}
 
 /* options { database { ... }; }  (beta design 7.1). enabled == false: the block is absent and the rest is zero.
  * Paths and schema names are UTF-8 strings kept byte for byte (dns_path_is_valid_utf8()). */
@@ -1005,6 +1022,7 @@ typedef struct server_config_s {
   bool require_server_cookie;   /* options { require-server-cookie }: a UDP query with a client cookie but no valid server cookie gets BADCOOKIE (RFC 7873 §5.2.3) */
   char **catz_names; int catz_count;   /* options { catalog-zones { zone "name"; } }: names of zones (of every view) that are catalog zones */
   bool any_view_max_udp, any_view_cookie;   /* some view writes max-udp-size / require-server-cookie (set when the parse ends): the query path then looks the view up */
+  bool any_view_rrl;            /* some view writes rate-limit (set when the parse ends): the query path then looks the view up */
   bool any_view_nocookie;        /* some view writes nocookie-udp-size (set when the parse ends) */
   int tcp_mss;              /* TCP_MAXSEG。accept 直後に各接続へ設定 (送信 MSS を下げる方向のみ) */
   int tcp_window;           /* SO_RCVBUF と SO_SNDBUF。listen() 前に設定し accept 済みソケットへ
@@ -1135,6 +1153,7 @@ typedef struct {
   char *dir_written;    // the directory statement as the configuration writes it (owned by parse_named_conf_ext), NULL = none
   const tsig_key_t *scope_keys; // the keys of the view whose statements are being checked after the parse (a name is defined when it is global or in this list)
   bool aml_port_ok;     // an address of the list being read may be followed by `port <n>` (rate-limit exempt-clients), which has no effect
+  bool raw_text;        // the tokens are the block of BIND's dlz (parse_module_statement()): the word `include` in it is not a statement
 } token_ctx_t;
 
 /* options { directory } (BIND 9.20 ARM: "the working directory of the server"; every relative path is relative to it) is read once, when

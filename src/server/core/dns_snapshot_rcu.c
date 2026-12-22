@@ -7521,6 +7521,7 @@ static zone_db_snapshot_t *snap_clone_locked(const zone_db_snapshot_t *old) {
         view_snapshot_t *vs = &ns->views[v];
         vs->name = strdup(ov->name ? ov->name : "");
         vs->db_none = ov->db_none;
+        vs->rrl_scope = ov->rrl_scope;
         ok = ok && vs->name != NULL && view_set_match_lists(ns, vs, ov->match_clients, ov->match_clients_count, ov->match_aml, old->match_dst ? old->match_dst[v] : NULL);
         if (ov->dir) {
             zdir_ref(ov->dir);
@@ -8523,6 +8524,7 @@ static bool view_copy_from_old(zone_db_snapshot_t *snap, view_snapshot_t *vs, co
     vs->name = strdup(v->name ? v->name : "");
     if (!vs->name || !view_set_match_lists(snap, vs, v->match_clients, v->match_clients_count, v->acl.match, v->acl.match_dst)) return false;
     vs->db_none = v->database_none;
+    vs->rrl_scope = rrl_view_scope(v->name);
     zdir_ref(ov->dir);
     vs->dir = ov->dir;
     burst_yield_t by = BURST_YIELD_INIT;
@@ -8947,6 +8949,7 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
         for (view_config_t *v = active_config->views; v; v = v->next, vidx++) {
             view_snapshot_t *vs = &new_snap->views[vidx];
             vs->name = v->name ? strdup(v->name) : strdup("");
+            vs->rrl_scope = rrl_view_scope(v->name);
             if (!vs->name) {
                 { free(valid_members); free(vm_ht); free(vm_chain); }
                 abort_rebuild_snapshot(new_snap, "vs->name");

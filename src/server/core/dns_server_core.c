@@ -3337,6 +3337,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
         char rrl_name[DNS_NAME_TEXT_SIZE];
         rrl_make_key(&rrl_key, res_buf, (size_t)res_len, task.qname, task.qtype, task.qclass,
                      t_query_rrl_info.zone, t_query_rrl_info.wildcard, rrl_name, sizeof(rrl_name));
+        rrl_key.scope = t_query_rrl_info.scope;               /* the view counts apart */
         if (rrl_check_key(&task.ipc_hdr.client_addr, &rrl_key, rrl_cfg, &slip_triggered)) {
           submit_response_log(LOG_ACT_SENT, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype,
                               res_buf[3] & 0x0F, task.has_edns, task.dnssec_ok);
@@ -4250,6 +4251,7 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
                 char rrl_name[DNS_NAME_TEXT_SIZE];
                 rrl_make_key(&rrl_key, res_buf, (size_t)res_len, qname, qtype, qclass, t_query_rrl_info.zone,
                              t_query_rrl_info.wildcard, rrl_name, sizeof(rrl_name));
+                rrl_key.scope = t_query_rrl_info.scope;       /* the view counts apart */
                 if (!rrl_check_key(&ipc_msg->client_addr, &rrl_key, rrl_cfg, &slip_triggered)) {
                   if (slip_triggered) {
                     tc_packet = true;

@@ -236,7 +236,7 @@ EOF
     ZSRV=$!
     if kari_wait_log "$Z/karidns.log" "\[DB\] initial load complete" 30; then ok "karidns is up, the startup batch is complete"; else bad "karidns did not load the zones" "$(tail -20 "$Z/karidns.log")"; fi
     # zones the servers are not told about: a secondary zone and a zone signed elsewhere (the API only reads them)
-    sqlite3 "$ZDB" "INSERT INTO domains (name, type, master) VALUES ('slave.test', 'SLAVE', '192.0.2.99'); INSERT INTO domains (name, type) VALUES ('pre.test', 'NATIVE');
+    sqlite3 -cmd ".timeout 10000" "$ZDB" "INSERT INTO domains (name, type, master) VALUES ('slave.test', 'SLAVE', '192.0.2.99'); INSERT INTO domains (name, type) VALUES ('pre.test', 'NATIVE');
         INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'SOA', 'ns1.' || name || ' hostmaster.' || name || ' 1 7200 3600 1209600 300', 300, 0, 0 FROM domains WHERE name IN ('slave.test', 'pre.test');
         INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'PRESIGNED', '1' FROM domains WHERE name = 'pre.test'"
     chmod 666 "$ZDB"*
@@ -269,7 +269,7 @@ EOF
     i=0
     while [ $i -lt 100 ] && ! grep -q "karidns-webadmin [^ ]* started" "$Z/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
     if grep -q "karidns-webadmin [^ ]* started" "$Z/server.log"; then ok "the service started (pid $ZWEB)"; else bad "the service did not start" "$(cat "$Z/server.log")"; fi
-    printf '#!/bin/sh\nexec sqlite3 "%s" "$1"\n' "$ZDB" > "$Z/sql.sh"; chmod 755 "$Z/sql.sh"
+    printf '#!/bin/sh\nexec sqlite3 -cmd ".timeout 10000" "%s" "$1"\n' "$ZDB" > "$Z/sql.sh"; chmod 755 "$Z/sql.sh"
 
     gui_run_driver "zone screens, SQLite3" "$Z/browser" webadmin/test/e2e/gui_zones.mjs GUI_BASE="http://127.0.0.1:$ZWPORT" GUI_ADMIN_PASSWORD="$ZADMIN_PW" GUI_DNS_PORT="$ZPORT" \
         GUI_DAG="$DAG" GUI_DB=sqlite GUI_SQL="$Z/sql.sh"
