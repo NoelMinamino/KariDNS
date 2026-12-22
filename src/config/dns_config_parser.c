@@ -5152,7 +5152,7 @@ static const char *const k_bind_view_options[] = {
 };
 
 /* 0.7.1: the options of these lists that an ordinary configuration may have, that BIND 9.20 takes without a message, and whose missing effect changes neither
- * the answers nor who may do what (checked against the 9.20 ARM and lib/isccfg/namedconf.c of 9.20.31).  They are named at debug 1 (conf_debug_loc()).
+ * the answers nor who may do what (checked against the 9.20 ARM and lib/isccfg/namedconf.c of 9.20.32).  They are named at debug 1 (conf_debug_loc()).
  * Not here, so still a warning: what changes answers, safety or what the operator gets (allow-new-zones, dnssec-policy, response-policy, sortlist,
  * rrset-order, no-case-compress, notify-defer, checkds, max-query-restarts: the length of a CNAME chain, ...), and what BIND 9.20 itself warns about (deprecated, obsolete, experimental: bind_stance()) or no
  * longer takes.  Four are here for one of their values only (k_bind_loud_values).  trust-anchors is a top-level statement too. */

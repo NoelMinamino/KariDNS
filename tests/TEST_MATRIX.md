@@ -21,15 +21,15 @@ The KariDNS automated test suite is managed via the unified runner script [`test
 | `dnssec` | **DNSSEC & Digest** | RFC 4034/4035 DNSSEC serving (answer sections, DS from the parent, NSEC3 parameters), RFC 8976 ZONEMD, SIG(0) | 8 | Shell script + `karicheck` / `dag` |
 | `update` | **Dynamic Update** | RFC 2136 DNS UPDATE prerequisites & updates | 4 | Shell script + `dag` UPDATE |
 | `edns` | **EDNS & Extensions** | RFC 7871 ECS split-horizon, RFC 10029 Multi-QTYPE, RFC 9619 | 3 | Shell script + `dag` |
-| `rrl` | **Anti-DoS & RRL** | Response Rate Limiting (RRL), SLIP truncation, log throttling | 3 | Shell script + high-rate UDP client |
+| `rrl` | **Anti-DoS & RRL** | Response Rate Limiting (RRL), SLIP truncation, log throttling | 4 | Shell script + high-rate UDP client |
 | `catalog` | **Catalog Zones** | RFC 9432 DNS Catalog Zones, Change of Ownership (CoO) | 2 | Shell script + multi-zone provisioning |
 | `dnstap` | **dnstap Logging** | Frame Streams / Protobuf logging | 2 | Shell script + receiver |
 | `tinydns` | **tinydns Format** | djbdns data format, %location split-horizon, TAI64 timestamps | 3 | Shell script + `karidns` |
-| `core` | **Server Core Engine** | RFC 1034/1035 resolution, forward & program zones, glue, RCU reload, lifecycle, adversarial inputs, `karicheck` / `karictl` | 279 | Shell script + `karidns` / `karictl` / `karicheck` |
+| `core` | **Server Core Engine** | RFC 1034/1035 resolution, forward & program zones, glue, RCU reload, lifecycle, adversarial inputs, `karicheck` / `karictl` | 280 | Shell script + `karidns` / `karictl` / `karicheck` |
 | `dag` | **Diagnostic Tool** | `run_dag_ci_test.sh` (Part 1-19 + Part 20-21 parallel sub-suites) and the individual dag test scripts | 69 | Shell scripts (included by default; skip with `--no-dag`) |
 | `regression` | **Regression & Fuzz** | ASan/UBSan smoke, concurrency stress, libFuzzer harnesses, coverage tooling, BIND differential | 8 | Shell script + libFuzzer / ASan binaries |
 | `gui` | **Browser tests (web interface)** | Firefox headless through geckodriver driving `webadmin/ui/` (`webadmin/test/e2e/*.mjs`, `tests/lib_webadmin_gui.sh`): `run_webadmin_gui_test.sh`, `run_webadmin_gui_pg_test.sh`, `run_webadmin_oidc_gui_test.sh` | 3 | Left out of a plain run and of its result (0.7); `--with-gui` / `--only-gui` / `-c gui` / `-t` run them; CI job `webadmin-gui-freebsd` |
-| **Total** | | | **476** | *(407 without the `dag` category)* |
+| **Total** | | | **478** | *(409 without the `dag` category)* |
 
 ---
 
