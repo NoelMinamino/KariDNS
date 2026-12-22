@@ -220,7 +220,7 @@ static char *karictl_read_conf_checked(const char *path) {
     return buf;
 }
 
-/* 制御チャネルの HMAC。karidns 側 (dns_wire.c の TSIG アルゴリズム表) と同じ名前を受け付ける。 */
+/* 制御チャネルの HMAC。karidns 側 (dns_tsig.c の TSIG アルゴリズム表) と同じ名前を受け付ける。 */
 const EVP_MD *karictl_hmac_md(const char *alg) {
     if (!alg) return EVP_sha256();
     size_t len = strlen(alg);

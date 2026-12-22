@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -524,15 +525,20 @@ static void test_karictl(void) {
  * (the runs above only execute them: here a zone is fed to the checks and the findings are compared) */
 typedef struct { char text[16384]; } lint_out_t;
 
+static bool g_lint_codes;                       /* the code goes before the text: "W [zone.spf.no-txt] ..." */
+
 static void lint_sink(void *ud, char level, dns_diag_code_t code, const char *text) {
-    (void)code;
     lint_out_t *o = ud;
     size_t l = strlen(o->text);
-    snprintf(o->text + l, sizeof(o->text) - l, "%c %s\n", level, text);
+    if (g_lint_codes) snprintf(o->text + l, sizeof(o->text) - l, "%c [%s] %s\n", level, dns_diag_code_name(code), text);
+    else snprintf(o->text + l, sizeof(o->text) - l, "%c %s\n", level, text);
 }
 
 extern int zone_lint_test_nomem;                /* dns_zone_lint.c (unit tests): the n-th sort buffer of the TTL / catalog checks is not allocated */
 static bool g_lint_catalog;                     /* lint_zone(): the zone is a catalog zone */
+static const zone_lint_checkzone_t *g_lint_cz;  /* lint_zone(), r3z1_lint(): zone_lint_in_t.cz, and with it chk / chk_names */
+static const uint8_t *g_lint_chk;
+static uint8_t g_lint_names = CHK_DEFAULT;
 
 /* Parse `body` (after a plain header) as a BIND zone of a.test. and run the checks; fix lets a test change the arena first.  Returns the
  * findings, one per line ("E ..." / "W ..."). */
@@ -565,6 +571,7 @@ static void lint_zone(lint_out_t *o, const char *body, const char *raw, void (*f
     in.src = "lint.zone";
     in.raw_text = raw;
     in.is_catalog = g_lint_catalog;
+    in.cz = g_lint_cz;
     zone_lint_records(&a, &in, &t);
     zone_arena_destroy(&a);
 }
@@ -804,6 +811,11 @@ static void r3z1_lint(lint_out_t *o, const char *body, bool dup_on, double *secs
     in.src = "lint.zone";
     in.chk = chk;
     in.is_catalog = g_lint_catalog;
+    if (g_lint_cz) {
+        in.cz = g_lint_cz;
+        in.chk_names = g_lint_names;
+        if (g_lint_chk) in.chk = g_lint_chk;
+    }
     double t0 = r3z1_now();
     zone_lint_records(&a, &in, &t);
     *secs = r3z1_now() - t0;
@@ -1205,6 +1217,324 @@ static void test_r3z1_lint_walks(void) {
     free(o);
 }
 
+/* ---------------------------------------------------------------- the checks of named-checkzone (karicheck zone -k -m -M -n -r -S -T -W -i -l) */
+/* a resolver that knows these names; everything else does not exist.  It counts the questions. */
+static int g_lookups;
+static void fake_lookup(void *ud, const char *name, zone_lint_addrs_t *out) {
+    assert(ud == &g_lookups);
+    assert(name[0] && name[strlen(name) - 1] == '.');       /* (a name of a record, never the length or the hex digits of an RFC 3597 form) */
+    g_lookups++;
+    memset(out, 0, sizeof(*out));
+    out->status = ZLA_FOUND;
+    if (strcmp(name, "alias.test.") == 0) snprintf(out->canon, sizeof(out->canon), "real.test");
+    else if (strcmp(name, "plain.test.") == 0) snprintf(out->canon, sizeof(out->canon), "PLAIN.test");
+    else if (strcmp(name, "fail.test.") == 0 || strcmp(name, "ns.failing.a.test.") == 0) {
+        out->status = ZLA_FAILED;
+        snprintf(out->why, sizeof(out->why), "try again");
+    } else if (strcmp(name, "ns.child.a.test.") == 0 || strcmp(name, "ns.many.a.test.") == 0) {      /* the child has 192.0.2.1, 192.0.2.3 and 2001:db8::1 */
+        snprintf(out->canon, sizeof(out->canon), "%s", name[3] == 'c' ? "other.child.a.test." : name);
+        inet_pton(AF_INET, "192.0.2.1", out->addr[0].a);
+        inet_pton(AF_INET, "192.0.2.3", out->addr[1].a);
+        out->addr[2].v6 = true;
+        inet_pton(AF_INET6, "2001:db8::1", out->addr[2].a);
+        out->n = 3;
+        out->more = name[3] == 'm';
+    } else out->status = ZLA_NONE;
+}
+
+static void fake_ask(const char *name, zone_lint_addrs_t *out) { fake_lookup(&g_lookups, name, out); }
+
+/* octets that are no name where the RFC 3597 form of an MX record has its exchange: a compression pointer, a label that does not end, nothing */
+static int g_bad_name;
+static void fix_generic_mx(zone_arena_t *a) {
+    static uint8_t bad[3][4] = { { 0, 10, 0xc0, 0x00 }, { 0, 10, 5, 'c' }, { 0, 10, 0, 0 } };
+    static const uint16_t len[3] = { 4, 4, 2 };
+    for (size_t i = 0; i < a->count; i++)
+        if (a->records[i].type_code == 15) {
+            assert(a->records[i].generic_data);
+            a->records[i].generic_data = bad[g_bad_name];
+            a->records[i].generic_len = len[g_bad_name];
+        }
+}
+
+static void fix_generic_srv(zone_arena_t *a) {
+    static uint8_t bad[8] = { 3, 'x', 'y', 'z', 0, 0, 0xc0, 0x00 };
+    for (size_t i = 0; i < a->count; i++)
+        if (a->records[i].type_code == 33) {
+            assert(a->records[i].generic_data);
+            a->records[i].generic_data = bad;
+            a->records[i].generic_len = sizeof(bad);
+        }
+}
+
+/* karicheck_main() with no descriptor left to open /dev/null with; what it prints on stderr goes to g_err_path */
+static const char *g_err_path;
+static int karicheck_no_fd(int argc, char **argv) {
+    const int fd = open(g_err_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    struct rlimit old, none;
+    assert(fd > 2 && dup2(fd, 2) == 2 && getrlimit(RLIMIT_NOFILE, &old) == 0);
+    close(fd);
+    none = old;
+    none.rlim_cur = 3;
+    assert(setrlimit(RLIMIT_NOFILE, &none) == 0);
+    const int rc = karicheck_main(argc, argv);
+    setrlimit(RLIMIT_NOFILE, &old);
+    return rc;
+}
+
+static size_t lint_count(const lint_out_t *o, const char *needle) {
+    size_t n = 0;
+    for (const char *p = o->text; (p = strstr(p, needle)); p++) n++;
+    return n;
+}
+
+static void lint_absent(const char *label, const lint_out_t *o, const char *needle) {
+    if (strstr(o->text, needle)) {
+        fprintf(stderr, "lint: %s: \"%s\" in\n%s", label, needle, o->text);
+        assert(0);
+    }
+}
+
+static void test_checkzone_options(void) {
+    printf("[TEST] tools: the checks of named-checkzone (look-ups with a resolver of the test, no memory, the TTL limit, the walks)...\n");
+    static lint_out_t o;
+    uint8_t chk[ZC_N];
+    memset(chk, CHK_DEFAULT, sizeof(chk));
+    chk[ZC_MX_CNAME] = CHK_FAIL;
+    zone_lint_checkzone_t cz = { .names = true, .mx_address = true, .ns_targets = true, .mx_targets = true, .srv_targets = true, .ns_address = CHK_WARN, .identical = CHK_WARN, .spf = CHK_WARN, .ds = CHK_FAIL, .lookup = fake_lookup, .lookup_ud = &g_lookups };
+    g_lint_cz = &cz;
+    g_lint_chk = chk;
+    double dt;
+
+    /* -i full: the MX and SRV targets the zone does not answer for, each asked for once */
+    r3z1_lint(&o, "@ MX 1 alias.test.\n@ MX 2 plain.test.\n@ MX 3 gone.test.\n@ MX 4 fail.test.\nm MX 1 alias.test.\n@ MX 5 .\n@ MX 6 ns1\n"
+                  "_a._tcp SRV 0 0 1 alias.test.\n_b._tcp SRV 0 0 1 gone.test.\ncut NS ns1\n@ MX 7 host.cut\n", false, &dt);
+    lint_expect("MX alias", &o, "E MX record 'a.test.' points to 'alias.test.' (outside the zone), which is an alias of 'real.test'");
+    lint_expect("SRV alias", &o, "W SRV record '_a._tcp.a.test.' points to 'alias.test.' (outside the zone), which is an alias of 'real.test'");
+    lint_expect("MX without address", &o, "W MX record 'a.test.': the target 'gone.test.' (outside the zone) has no A/AAAA record");
+    lint_expect("MX below a delegation", &o, "W MX record 'a.test.': the target 'host.cut.a.test.' (outside the zone) has no A/AAAA record");
+    lint_expect("SRV without address", &o, "W SRV record '_b._tcp.a.test.': the target 'gone.test.' (outside the zone) has no A/AAAA record");
+    lint_expect("MX look-up failed", &o, "W MX record 'a.test.': the look-up of the target 'fail.test.' failed: try again");
+    lint_absent("MX that is fine", &o, "plain.test");
+    if (g_lookups != 7) { fprintf(stderr, "lint: %d look-ups, expected 7\n", g_lookups); assert(0); }
+
+    /* -i full: the glue against the addresses of the child zone */
+    r3z1_lint(&o, "child NS ns.child\nns.child A 192.0.2.1\nns.child A 192.0.2.2\nns.child AAAA 2001:db8::2\nmany NS ns.many\nns.many A 192.0.2.9\n"
+                  "failing NS ns.failing\nns.failing A 192.0.2.1\nnone NS ns.none\nother NS ns.child\n", false, &dt);
+    lint_expect("child alias", &o, "W NS record 'child.a.test.' points to 'ns.child.a.test.', which is an alias of 'other.child.a.test.' in the child zone");
+    lint_expect("extra A", &o, "W NS record 'child.a.test.': the glue A 192.0.2.2 of 'ns.child.a.test.' is not an address of it in the child zone");
+    lint_expect("extra AAAA", &o, "W NS record 'child.a.test.': the glue AAAA 2001:db8::2 of 'ns.child.a.test.' is not an address of it in the child zone");
+    lint_expect("missing A", &o, "W NS record 'child.a.test.': 'ns.child.a.test.' has the address 192.0.2.3 in the child zone, which is not in the glue");
+    lint_expect("missing AAAA", &o, "W NS record 'child.a.test.': 'ns.child.a.test.' has the address 2001:db8::1 in the child zone, which is not in the glue");
+    lint_absent("the address in both", &o, "192.0.2.1 ");
+    lint_expect("child look-up failed", &o, "W NS record 'failing.a.test.': the look-up of 'ns.failing.a.test.' failed: try again");
+    lint_expect("no glue", &o, "W In-bailiwick NS target 'ns.none.a.test.' of delegation 'none.a.test.' lacks A/AAAA glue record");
+    lint_expect("child without address", &o, "W NS record 'none.a.test.': 'ns.none.a.test.' has no A/AAAA record in the child zone");
+    lint_absent("an incomplete list is not compared", &o, "192.0.2.9");
+    lint_absent("one look-up for a name server", &o, "'other.a.test.'");
+
+    /* -i full and RDATA in the RFC 3597 form (alias.test. as MX, as SRV in several tokens, the glue of child): the names are asked for, not the tokens */
+    g_lookups = 0;
+    r3z1_lint(&o, "@ MX \\# 14 000a05616c6961730474657374 00\n_a._tcp SRV \\# 18 0000 0000 0001 05616c696173 0474657374 00\n"
+                  "child NS \\# 17 026e73 056368696c64 0161 0474657374 00\nns.child A \\# 4 C0000201\nns.child A \\# 4 C0000202\n"
+                  "ns.child AAAA \\# 16 20010db8000000000000000000000001\n", false, &dt);
+    lint_expect("MX \\# alias", &o, "E MX record 'a.test.' points to 'alias.test.' (outside the zone), which is an alias of 'real.test'");
+    lint_expect("SRV \\# alias", &o, "W SRV record '_a._tcp.a.test.' points to 'alias.test.' (outside the zone), which is an alias of 'real.test'");
+    lint_expect("extra A \\#", &o, "W NS record 'child.a.test.': the glue A 192.0.2.2 of 'ns.child.a.test.' is not an address of it in the child zone");
+    lint_expect("missing A beside A \\#", &o, "W NS record 'child.a.test.': 'ns.child.a.test.' has the address 192.0.2.3 in the child zone, which is not in the glue");
+    lint_absent("A \\# in both", &o, "192.0.2.1 ");
+    lint_absent("AAAA \\# in both", &o, "2001:db8::1");
+    lint_absent("the glue of NS \\#", &o, "occluded");
+    if (g_lookups != 3) { fprintf(stderr, "lint: %d look-ups, expected 3\n", g_lookups); assert(0); }
+
+    /* the codes of the findings */
+    g_lint_codes = true;
+    r3z1_lint(&o, "@ MX 4 fail.test.\nfailing NS ns.failing\nns.failing A 192.0.2.1\nchild NS ns.child\nns.child A 192.0.2.2\nnone NS ns.none\n"
+                  "ip NS 192.0.2.1.\ns SPF \"v=spf1\"\n", false, &dt);
+    lint_expect("code: MX look-up failed", &o, "W [zone.lookup.failed] MX record 'a.test.'");
+    lint_expect("code: NS look-up failed", &o, "W [zone.lookup.failed] NS record 'failing.a.test.'");
+    lint_expect("code: extra glue", &o, "W [zone.glue.mismatch] NS record 'child.a.test.': the glue A 192.0.2.2");
+    lint_expect("code: glue that is not there", &o, "W [zone.glue.mismatch] NS record 'child.a.test.': 'ns.child.a.test.' has the address 192.0.2.3");
+    lint_expect("code: no glue", &o, "W [zone.glue.missing] In-bailiwick NS target 'ns.none.a.test.'");
+    lint_expect("code: no address in the child", &o, "W [zone.target.no-address] NS record 'none.a.test.'");
+    lint_expect("code: NS address", &o, "W [zone.ns.address] NS record 'ip.a.test.'");
+    lint_expect("code: SPF", &o, "W [zone.spf.no-txt] 's.a.test.'");
+    g_lint_codes = false;
+
+    /* one question for a name in a run: from an NS, an MX and an SRV record, from two zones, and in the other case of its letters */
+    {
+        kc_answers_t c = { fake_ask, NULL, 0, 0 };
+        cz.lookup = kc_lookup;
+        cz.lookup_ud = &c;
+        g_lookups = 0;
+        for (int k = 0; k < 2; k++) {
+            r3z1_lint(&o, "child NS ns.child\nns.child A 192.0.2.1\n@ MX 1 ns.child\n@ MX 2 NS.child\n_a._tcp SRV 0 0 1 ns.child\n", false, &dt);
+            lint_expect("the kept answer: NS", &o, "W NS record 'child.a.test.' points to 'ns.child.a.test.', which is an alias");
+            lint_expect("the kept answer: MX", &o, "E MX record 'a.test.' points to 'ns.child.a.test.' (outside the zone), which is an alias");
+            lint_expect("the kept answer: SRV", &o, "W SRV record '_a._tcp.a.test.' points to 'ns.child.a.test.' (outside the zone), which is an alias");
+        }
+        if (g_lookups != 1) { fprintf(stderr, "lint: %d look-ups of one name\n", g_lookups); assert(0); }
+        zone_lint_addrs_t ad;
+        for (int k = 0; k < 400; k++) {
+            char name[32];
+            snprintf(name, sizeof(name), "h%d.test.", k % 200);
+            kc_lookup(&c, name, &ad);
+            assert(ad.status == ZLA_NONE);
+        }
+        kc_lookup(&c, "FAIL.test.", &ad);
+        kc_lookup(&c, "NS.child.A.test.", &ad);
+        assert(ad.status == ZLA_FOUND && ad.n == 3 && g_lookups == 202 && c.n == 202);
+        for (size_t k = 0; k < c.cap; k++)
+            if (c.slot[k]) {
+                free(c.slot[k]->name);
+                free(c.slot[k]);
+            }
+        free(c.slot);
+        cz.lookup_ud = &g_lookups;
+    }
+    cz.lookup = NULL;
+
+    /* NS targets that are aliases without a CNAME of their own */
+    r3z1_lint(&o, "dn DNAME x.test.\n*.w CNAME ns1\ns1 NS a.dn\ns2 NS a.w\n", false, &dt);
+    lint_expect("NS below a DNAME", &o, "W NS record 's1.a.test.' points to 'a.dn.a.test.', which is an alias (below the DNAME dn.a.test.)");
+    lint_expect("NS at a wildcard CNAME", &o, "W NS record 's2.a.test.' points to 'a.w.a.test.', which is an alias (of a wildcard CNAME)");
+
+    /* check-names: records only some of the types have */
+    g_lint_names = CHK_WARN;
+    r3z1_lint(&o, "x WKS 192.0.2.1 6 25\nx_1 WKS 192.0.2.1 6 25\nx_2 MG m.test.\nmb. MB m.test.\na6 A6 64 ::1 p_1.test.\na6 A6 0 2001:db8::1\n"
+                  "ds DSYNC CDS NOTIFY 5300 d_1.test.\nmi MINFO . one.\ns SVCB 1 .\n", false, &dt);
+    lint_expect("WKS owner", &o, "W WKS record owner 'x_1.a.test.' is not a valid host name");
+    lint_expect("A6 prefix name", &o, "W A6 record 'a6.a.test.': the name 'p_1.test.' is not a valid host name");
+    lint_expect("DSYNC target", &o, "W DSYNC record 'ds.a.test.': the name 'd_1.test.' is not a valid host name");
+    lint_expect("a mailbox of one label", &o, "W MINFO record 'mi.a.test.': the name 'one.' is not a valid mailbox name");
+    lint_expect("MB owner of one label", &o, "W MB record owner 'mb.' is not a valid host name");
+    if (lint_count(&o, "check-names") != 5) { fprintf(stderr, "lint: names:\n%s", o.text); assert(0); }
+    g_lint_names = CHK_DEFAULT;
+
+    /* no memory: said, not silently left out */
+    zone_lint_test_nomem = 1;
+    r3z1_lint(&o, "s NS ns.s\n", false, &dt);
+    lint_expect("integrity without memory", &o, "E out of memory while checking the glue of zone 'a.test.'");
+    zone_lint_test_nomem = 2;
+    r3z1_lint(&o, "d LP 10 NS1\nd LP 10 ns1\n", false, &dt);
+    lint_expect("-r without memory", &o, "E out of memory while looking for identical records in zone 'a.test.'");
+    assert(zone_lint_test_nomem == 0);
+    for (int k = 1; k <= 2; k++) {        /* the copy of the records, the text of one */
+        zone_lint_test_nomem = k;
+        r3z1_lint(&o, "c CNAME ns1\n@ MX \\# 12 000a 0163 0161 0474657374 00\n", false, &dt);
+        lint_expect("targets without memory", &o, "E out of memory while reading the targets of zone 'a.test.'");
+        lint_absent("targets without memory", &o, "points to");
+        assert(zone_lint_test_nomem == 0);
+    }
+
+    /* the walks are linear: N MX with one target at a wildcard that owns N records, N SPF beside N TXT, N LP of one owner */
+    {
+        char *b1 = r3z1_body(R3Z1_LINT_N / 2, "*.w TXT \"t%zu\"\n", ""), *b2 = r3z1_body(R3Z1_LINT_N / 2, "@ MX %zu q.w\n", "");
+        char *b = malloc(strlen(b1) + strlen(b2) + 1);
+        assert(b);
+        strcpy(b, b1);
+        strcat(b, b2);
+        free(b1);
+        free(b2);
+        r3z1_lint(&o, b, false, &dt);
+        free(b);
+        printf("  -> %d MX of one wildcard name with %d records: %.4f s (parse and index %.4f s)\n", R3Z1_LINT_N / 2, R3Z1_LINT_N / 2, dt, g_r3z1_prep);
+        assert(R3Z1_FAST(dt) && lint_count(&o, "In-bailiwick MX target 'q.w.a.test.' has no A/AAAA record") == 1);
+        b = r3z1_body(R3Z1_LINT_N / 2, "s SPF \"v=spf1 %zu\"\ns TXT \"t\"\n", "");
+        r3z1_lint(&o, b, false, &dt);
+        free(b);
+        printf("  -> %d SPF beside as many TXT: %.4f s (parse and index %.4f s)\n", R3Z1_LINT_N / 2, dt, g_r3z1_prep);
+        assert(R3Z1_FAST(dt) && lint_count(&o, "has an SPF record") == 1);
+        b = r3z1_body(R3Z1_LINT_DUP_N, "l LP %zu NS1.a.test.\n", "l LP 7 ns1.a.test.\n");
+        r3z1_lint(&o, b, false, &dt);
+        free(b);
+        printf("  -> %d LP of one owner: %.4f s (parse and index %.4f s)\n", R3Z1_LINT_DUP_N, dt, g_r3z1_prep);
+        assert(R3Z1_FAST(dt) && lint_count(&o, "'l.a.test.' LP has semantically identical records") == 1);
+    }
+    g_lint_cz = NULL;
+    g_lint_chk = NULL;
+
+    /* the RFC 3597 form with the checks of karidns.conf, and with octets that no parser lets through */
+    lint_zone(&o, "c CNAME ns1\n@ MX \\# 12 000a 0163 0161 0474657374 00\n", NULL, NULL);
+    lint_expect("MX \\# to a CNAME", &o, "E MX record 'a.test.' points to CNAME target 'c.a.test.'");
+    for (g_bad_name = 0; g_bad_name < 3; g_bad_name++) {
+        lint_zone(&o, "c CNAME ns1\n@ MX \\# 12 000a 0163 0161 0474657374 00\n", NULL, fix_generic_mx);
+        lint_absent("MX \\# without a name", &o, "MX");
+    }
+    g_lint_cz = &cz;                          /* (-i full: a pointer to the first octets of the RDATA, which read as the name "xyz.") */
+    cz.lookup = fake_lookup;
+    g_lookups = 0;
+    lint_zone(&o, "_a._tcp SRV \\# 18 0000 0000 0001 05616c696173 0474657374 00\n", NULL, NULL);
+    lint_expect("SRV \\# under -i full", &o, "SRV record '_a._tcp.a.test.' points to 'alias.test.'");
+    assert(g_lookups == 1);
+    lint_zone(&o, "_a._tcp SRV \\# 18 0000 0000 0001 05616c696173 0474657374 00\n", NULL, fix_generic_srv);
+    lint_absent("SRV \\# with a compressed target", &o, "SRV");
+    assert(g_lookups == 1);
+    cz.lookup = NULL;
+    g_lint_cz = NULL;
+
+    /* -l without memory; the rest of it is in tests/run_karicheck_checkzone_flags_test.sh */
+    dns_record_t rec[2];
+    memset(rec, 0, sizeof(rec));
+    rec[0].name = rec[1].name = (char *)"x.a.test.";
+    rec[0].type_code = rec[1].type_code = 1;
+    rec[0].ttl_value = 60;
+    rec[1].ttl_value = 600;
+    zone_arena_t a;
+    memset(&a, 0, sizeof(a));
+    a.records = rec;
+    a.count = 2;
+    assert(zone_lint_max_ttl(&a, 600) == -1 && zone_lint_max_ttl(&a, 300) == -1 && zone_lint_max_ttl(&a, 59) == 0);
+    zone_lint_test_nomem = 1;
+    assert(zone_lint_max_ttl(&a, 300) == -2);
+    rec[0].name = NULL;                                                      /* a record without an owner does not hide the others */
+    assert(zone_lint_max_ttl(&a, 300) == 1);
+    rec[0].name = rec[1].name;
+    char *covers[2] = { (char *)"A", (char *)"AAAA" };                       /* RRSIG: an RRset for each covered type, in text and as octets */
+    uint8_t octets[2] = { 0, 1 };
+    rec[0].type_code = rec[1].type_code = 46;
+    rec[0].rdata = &covers[0];
+    rec[1].rdata = &covers[1];
+    rec[0].rdata_count = rec[1].rdata_count = 1;
+    assert(zone_lint_max_ttl(&a, 300) == 1);
+    rec[1].generic_data = octets;
+    rec[1].generic_len = 2;
+    assert(zone_lint_max_ttl(&a, 300) == -1);
+    octets[1] = 28;
+    assert(zone_lint_max_ttl(&a, 300) == 1);
+
+    /* the resolver of the host: addresses and a name that cannot be asked for (no question leaves the host) */
+    zone_lint_addrs_t ad;
+    uint8_t want[16];
+    kc_getaddrs("192.0.2.1", &ad);
+    assert(inet_pton(AF_INET, "192.0.2.1", want) == 1);
+    assert(ad.status == ZLA_FOUND && ad.n == 1 && !ad.more && !ad.addr[0].v6 && memcmp(ad.addr[0].a, want, 4) == 0);
+    kc_getaddrs("2001:db8::1", &ad);
+    assert(inet_pton(AF_INET6, "2001:db8::1", want) == 1);
+    assert(ad.status == ZLA_FOUND && ad.n == 1 && !ad.more && ad.addr[0].v6 && memcmp(ad.addr[0].a, want, 16) == 0);
+    kc_getaddrs("a..b.", &ad);
+    assert(ad.status != ZLA_FOUND && ad.why[0]);
+
+    /* the command line, in the program */
+    const char *z = wfile("cz.zone", HDR("a.test.") "b_1 IN A 192.0.2.2\nm IN MX 10 ns1.a.test.\nt 900 IN A 192.0.2.3\n");
+    assert(run_tool(karicheck_main, "karicheck", "zone", "a.test.", z, NULL) == 0);
+    assert(run_tool(karicheck_main, "karicheck", "zone", "-k", "fail", "a.test.", z, NULL) == 1);
+    assert(run_tool(karicheck_main, "karicheck", "zone", "-qkignore", "-M", "warn", "-S", "warn", "-i", "full", "--", "a.test.", z, NULL) == 0);
+    assert(run_tool(karicheck_main, "karicheck", "zone", "-l", "300", "a.test.", z, NULL) == 1);
+    assert(run_tool(karicheck_main, "karicheck", "zone", "-l", "900", "-i", "none", "a.test.", z, NULL) == 0);
+    assert(run_tool(karicheck_main, "karicheck", "zone", "-W", "fail", "a.test.", z, NULL) == 2);
+    assert(run_tool(karicheck_main, "karicheck", "--json", "zone", "-q", "a.test.", z, NULL) == 2);
+    char errf[300], line[256] = "";
+    snprintf(errf, sizeof(errf), "%s/no_fd.err", g_tmp);
+    g_err_path = errf;
+    assert(run_tool(karicheck_no_fd, "karicheck", "zone", "-q", "a.test.", z, NULL) == 1);
+    FILE *ef = fopen(errf, "r");
+    assert(ef && fgets(line, sizeof(line), ef));
+    fclose(ef);
+    if (!strstr(line, "karicheck: -q: cannot send the output to /dev/null: ")) { fprintf(stderr, "-q without a descriptor: %s\n", line); assert(0); }
+    printf("  -> the checks of named-checkzone compared.\n");
+}
+
 int main(void) {
     wd_start("test_coverage_sweep_tools", 300);
     printf("=== Tools Coverage Sweep Tests ===\n");
@@ -1217,6 +1547,7 @@ int main(void) {
     WD_PHASE("test_karicheck"); test_karicheck();
     WD_PHASE("test_lint_messages"); test_lint_messages();
     WD_PHASE("test_r3z1_lint_walks"); test_r3z1_lint_walks();
+    WD_PHASE("test_checkzone_options"); test_checkzone_options();
     WD_PHASE("test_karictl"); test_karictl();
     tmpdir_remove(g_tmp);
     printf("=== All Tools Coverage Sweep Tests PASSED (%d runs) ===\n", g_runs);

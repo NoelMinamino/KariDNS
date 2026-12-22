@@ -63,7 +63,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         static_assert(sizeof(mac_out) >= 64, "mac_out must be >= EVP_MAX_MD_SIZE (64)");
         size_t mac_len_out = 0;
         // 修正前のコードではここでASanがheap-buffer-overflowを検出する
-        // (dns_wire.c内、Time Signed/Fudgeをpre_macへmemcpyする箇所)。
+        // (dns_tsig.c内、Time Signed/Fudgeをpre_macへmemcpyする箇所)。
         // 修正後は安全に完走する。
         tsig_verify_packet(pkt, off, &key, NULL, 0, NULL, 0, false, mac_out, &mac_len_out);
     }

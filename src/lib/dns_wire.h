@@ -718,6 +718,10 @@ int extract_wire_name_to_buffer(const uint8_t *packet, size_t packet_len, size_t
 long write_uncompressed_name(uint8_t *buf, size_t offset, size_t max_len, const char *name);
 // downcase=true なら RFC 4034 §6.2 の正規ワイヤ形式 (英字を小文字化)
 long write_uncompressed_name_ext(uint8_t *buf, size_t offset, size_t max_len, const char *name, bool downcase);
+/* the wire length of a name in text form, (size_t)-1 if it is not a name (also used by dns_tsig.c) */
+size_t wire_name_length(const char *name);
+/* step over a name of a message, -1 if it is cut or bad (defined in dns_wire.c, also used by dns_tsig.c) */
+int skip_name_inplace(const uint8_t *packet, size_t packet_len, size_t *offset);
 int write_dns_name_str(uint8_t *packet_buf, uint16_t *offset, const char *name, compress_ctx_t *ctx, size_t max_len);
 int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr, const dns_record_t *rec, compress_ctx_t *comp_ctx, const char *owner_name, uint32_t override_ttl);
 /* RFC 4034 §3.2: an RRSIG expiration / inception time, YYYYMMDDHHmmSS in UTC (a real date: no February 30) or 1-10 digits of seconds since

@@ -33,6 +33,7 @@
 #include <sys/sysctl.h>
 #endif
 #include <sys/socket.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <openssl/evp.h>
@@ -133,6 +134,18 @@ KARIDNS_TOOL_FN char *read_file_or_die(const char *path, bool *out_failed) {
  * key files and the zone files, which are often root's alone, mode 0600), and the parsers open those by path while they parse, so there is
  * no set of files to open first.  With -u they too run as that user, from the start (a file that user cannot read is then an error). */
 static const char *g_kc_user;
+
+/* The options of `zone` and `zones`, those of BIND's named-checkzone (docs/karicheck.md, ZONE CHECK OPTIONS): a severity is CHK_DEFAULT when the
+ * option was not given */
+typedef struct {
+    uint8_t names, mx, mx_cname, ns, identical, srv_cname, spf, wildcard;      /* -k -m -M -n -r -S -T -W */
+    enum { KI_NOT_GIVEN, KI_FULL, KI_FULL_SIBLING, KI_LOCAL, KI_LOCAL_SIBLING, KI_NONE } integrity;   /* -i */
+    bool max_ttl_given;                                                       /* -l; 0: no limit */
+    uint32_t max_ttl;
+    bool quiet;                                                               /* -q */
+} kc_zone_opts_t;
+#define KC_ZONE_OPTS_NONE { CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, KI_NOT_GIVEN, false, 0, false }
+static kc_zone_opts_t g_kc_zopt = KC_ZONE_OPTS_NONE;
 KARIDNS_TOOL_FN const char *kc_pr(const char *s);
 
 /* Drop root for good (setgroups, setgid, setuid, then a check that it held) to `user`; nothing when karicheck is not root or the user is
@@ -412,6 +425,119 @@ static bool kc_view_has_zone(const void *ud, const char *name) {
     return view_find_zone_config((const view_config_t *)ud, name) != NULL || view_find_in_view((const view_config_t *)ud, name) != NULL;
 }
 
+/* the addresses of a name from the resolver of the host, asked for as named-checkzone does (check-tool.c) */
+KARIDNS_TOOL_FN void kc_getaddrs(const char *name, zone_lint_addrs_t *out) {
+    struct addrinfo hints, *ai = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_flags = AI_CANONNAME;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    memset(out, 0, sizeof(*out));
+    const int rc = getaddrinfo(name, NULL, &hints, &ai);      /* (the final dot of the name turns the search list off) */
+    bool none = rc == EAI_NONAME;
+#ifdef EAI_NODATA
+    none = none || rc == EAI_NODATA;
+#endif
+    if (rc != 0) {
+        out->status = none ? ZLA_NONE : ZLA_FAILED;
+        snprintf(out->why, sizeof(out->why), "%s", gai_strerror(rc));
+        return;
+    }
+    out->status = ZLA_FOUND;
+    for (const struct addrinfo *p = ai; p; p = p->ai_next) {
+        if (p->ai_canonname && !out->canon[0]) snprintf(out->canon, sizeof(out->canon), "%s", p->ai_canonname);
+        if (p->ai_family != AF_INET && p->ai_family != AF_INET6) continue;
+        if (out->n == ZONE_LINT_ADDRS_MAX) { out->more = true; break; }
+        const bool v6 = p->ai_family == AF_INET6;
+        out->addr[out->n].v6 = v6;
+        if (v6) memcpy(out->addr[out->n].a, &((const struct sockaddr_in6 *)(const void *)p->ai_addr)->sin6_addr, 16);
+        else memcpy(out->addr[out->n].a, &((const struct sockaddr_in *)(const void *)p->ai_addr)->sin_addr, 4);
+        out->n++;
+    }
+    freeaddrinfo(ai);
+}
+
+/* What was asked for, and the answer: one question for a name in a run, however many NS, MX and SRV records of however many zones name it (one that
+ * does not answer costs the time-out of the resolver) */
+typedef struct { char *name; zone_lint_addrs_t ad; } kc_answer_t;
+typedef struct {
+    void (*ask)(const char *name, zone_lint_addrs_t *out);
+    kc_answer_t **slot;         /* open addressing; cap is a power of two */
+    size_t cap, n;
+} kc_answers_t;
+static kc_answers_t g_kc_answers = { kc_getaddrs, NULL, 0, 0 };
+
+/* the slot of a name: its answer, or the empty one it goes to */
+KARIDNS_TOOL_FN kc_answer_t **kc_answer_slot(kc_answer_t **slot, size_t cap, const char *name) {
+    size_t s = dns_name_hash_ci(name) & (cap - 1);
+    while (slot[s] && !domain_names_match_ci(slot[s]->name, name)) s = (s + 1) & (cap - 1);
+    return &slot[s];
+}
+
+/* zone_lint_checkzone_t.lookup; ud: the kc_answers_t.  Without memory the answer is not kept. */
+KARIDNS_TOOL_FN void kc_lookup(void *ud, const char *name, zone_lint_addrs_t *out) {
+    kc_answers_t *c = ud;
+    const kc_answer_t *known = c->cap ? *kc_answer_slot(c->slot, c->cap, name) : NULL;
+    if (known) {
+        *out = known->ad;
+        return;
+    }
+    c->ask(name, out);
+    if ((c->n + 1) * 2 > c->cap) {
+        const size_t cap = c->cap ? c->cap * 2 : 64;
+        kc_answer_t **slot = calloc(cap, sizeof(*slot));
+        if (!slot) return;
+        for (size_t k = 0; k < c->cap; k++)
+            if (c->slot[k]) *kc_answer_slot(slot, cap, c->slot[k]->name) = c->slot[k];
+        free(c->slot);
+        c->slot = slot;
+        c->cap = cap;
+    }
+    kc_answer_t *a = malloc(sizeof(*a));
+    if (!a || !(a->name = strdup(name))) {
+        free(a);
+        return;
+    }
+    a->ad = *out;
+    *kc_answer_slot(c->slot, c->cap, name) = a;
+    c->n++;
+}
+
+/* The options of `zone` / `zones` over the check-* options of the configuration (`veff`), and the checks of named-checkzone they turn on (*cz): each
+ * option its own, and all of them for a standalone zone file, whose defaults are those of named-checkzone (warn). */
+KARIDNS_TOOL_FN void kc_apply_zone_opts(const kc_zone_opts_t *o, bool standalone, zone_veff_t *veff, zone_lint_checkzone_t *cz) {
+    const uint8_t dflt = standalone ? CHK_WARN : CHK_DEFAULT, off = standalone ? CHK_WARN : CHK_IGNORE;
+#define KC_SET(field, opt, d) do { if ((opt) != CHK_DEFAULT) (field) = (opt); else if ((d) != CHK_DEFAULT) (field) = (d); } while (0)
+    KC_SET(veff->check_names, o->names, dflt);
+    KC_SET(veff->chk[ZC_MX], o->mx, dflt);
+    KC_SET(veff->chk[ZC_WILDCARD], o->wildcard, dflt);
+    KC_SET(veff->chk[ZC_MX_CNAME], o->mx_cname, CHK_DEFAULT);
+    KC_SET(veff->chk[ZC_SRV_CNAME], o->srv_cname, CHK_DEFAULT);
+    KC_SET(cz->ns_address, o->ns, off);
+    KC_SET(cz->identical, o->identical, off);
+    KC_SET(cz->spf, o->spf, off);
+#undef KC_SET
+    const bool all = standalone || o->integrity != KI_NOT_GIVEN;
+    cz->names = standalone || o->names != CHK_DEFAULT;
+    cz->mx_address = standalone || o->mx != CHK_DEFAULT;
+    cz->ns_targets = all;
+    cz->mx_targets = all || o->mx != CHK_DEFAULT || o->mx_cname != CHK_DEFAULT;
+    cz->srv_targets = all || o->srv_cname != CHK_DEFAULT;
+    if (o->identical != CHK_DEFAULT) veff->chk[ZC_DUP_RECORDS] = CHK_IGNORE;      /* (-r takes the place of check-dup-records) */
+    cz->ds = CHK_IGNORE;      /* (an error with -i only: a zone with a misplaced DS record passed before) */
+    if (o->integrity != KI_NOT_GIVEN) {
+        cz->no_integrity = o->integrity == KI_NONE;
+        cz->no_sibling = o->integrity == KI_FULL_SIBLING || o->integrity == KI_LOCAL_SIBLING;
+        cz->ds = CHK_FAIL;
+        if (o->integrity == KI_FULL || o->integrity == KI_FULL_SIBLING) {
+            cz->lookup = kc_lookup;
+            cz->lookup_ud = &g_kc_answers;
+        }
+        veff->chk[ZC_INTEGRITY] = cz->no_integrity ? CHK_IGNORE : CHK_DEFAULT;
+    }
+}
+
 KARIDNS_TOOL_FN int check_zone_run(const char *domain_raw, const char *file_arg, bool is_standalone, bool is_catalog, const char *file_format, const zone_config_t *zcfg, const server_config_t *cfg, const view_config_t *view) {
     // Normalize domain to FQDN: append trailing dot if missing.
     // Without this, "example.com" wouldn't match records expanded to "example.com."
@@ -595,6 +721,19 @@ KARIDNS_TOOL_FN int check_zone_run(const char *domain_raw, const char *file_arg,
                 ctx.first_long_txt_owner ? ctx.first_long_txt_owner : "", ctx.long_txt_count);
     }
 
+    if (g_kc_zopt.max_ttl_given && g_kc_zopt.max_ttl > 0) {      /* -l: the TTLs as the file has them, before those of an RRset are made equal */
+        const long k = zone_lint_max_ttl(&arena, g_kc_zopt.max_ttl);
+        if (k != -1) {
+            if (k < 0) kc_error(&tally, DC_INTERNAL_OOM, "out of memory while checking the TTLs of zone '%s'\n", domain);
+            else kc_error(&tally, DC_ZONE_LIMITS, "Zone '%s': '%s' %s has TTL %u, which exceeds the maximum TTL %u (-l)\n", domain, arena.records[k].name,
+                          arena.records[k].type ? arena.records[k].type : "", arena.records[k].ttl_value, g_kc_zopt.max_ttl);
+            free((void*)ctx.base_dir);
+            zone_arena_destroy(&arena);
+            free(root_path);
+            return 1;
+        }
+    }
+
     if (build_zone_index(&arena, true) != 0) {
         kc_error(&tally, DC_INTERNAL_OOM, "Memory allocation failed during index build for '%s'\n", domain);
         free((void*)ctx.base_dir);
@@ -623,6 +762,7 @@ KARIDNS_TOOL_FN int check_zone_run(const char *domain_raw, const char *file_arg,
     {
         zone_limits_t lim;
         zone_limits_effective(cfg, zcfg, view ? view->name : NULL, &lim);
+        if (g_kc_zopt.max_ttl_given) lim.max_zone_ttl = 0;      /* (-l takes the place of max-zone-ttl) */
         char lim_err[320];
         if (zone_arena_check_limits(&arena, &lim, lim_err, sizeof(lim_err)) < 0) {
             kc_error(&tally, DC_ZONE_LIMITS, "Zone '%s': %s (the server does not load this zone)\n", domain, lim_err);
@@ -647,6 +787,8 @@ KARIDNS_TOOL_FN int check_zone_run(const char *domain_raw, const char *file_arg,
     zone_lint_pdns_types(&arena, domain, &tally);
     {
         /* the library of zone checks (dns_zone_lint.c) is shared with karidns-dbloader --check, which runs it on database zones */
+        zone_lint_checkzone_t cz = {0};
+        kc_apply_zone_opts(&g_kc_zopt, is_standalone, &veff, &cz);
         zone_lint_in_t lin = {0};
         lin.domain = domain;
         lin.src = file_path;
@@ -658,6 +800,7 @@ KARIDNS_TOOL_FN int check_zone_run(const char *domain_raw, const char *file_arg,
         lin.loc_tag_count = (zcfg && zext(zcfg)->location_tags) ? zext(zcfg)->location_tag_count : (cfg ? cfg->location_tag_count : 0);
         lin.chk = veff.chk;
         lin.chk_names = veff.check_names;
+        lin.cz = &cz;
         zone_lint_records(&arena, &lin, &tally);
     }
 
@@ -2424,13 +2567,27 @@ KARIDNS_TOOL_FN void print_usage(FILE *fp, const char *prog) {
     fprintf(fp, "Usage:\n");
     fprintf(fp, "  %s [-v | --version]\n", prog);
     fprintf(fp, "  %s conf [config_path]\n", prog);
-    fprintf(fp, "  %s zones [config_path]\n", prog);
-    fprintf(fp, "  %s zone <domain> [config_path]\n", prog);
-    fprintf(fp, "  %s zone <domain> <zone_file_path>\n", prog);
+    fprintf(fp, "  %s zones [check options] [config_path]\n", prog);
+    fprintf(fp, "  %s zone [check options] <domain> [config_path]\n", prog);
+    fprintf(fp, "  %s zone [check options] <domain> <zone_file_path>\n", prog);
     fprintf(fp, "  %s db [view] [config_path]\n", prog);
-    fprintf(fp, "  %s zone <domain> -\n", prog);
+    fprintf(fp, "  %s zone [check options] <domain> -\n", prog);
     fprintf(fp, "  %s --json <command> ...\n", prog);
     fprintf(fp, "  %s [--json] -u <user> <command> ...\n", prog);
+    fprintf(fp, "\n");
+    fprintf(fp, "Check options (those of BIND's named-checkzone; before the domain; they replace the check-* options of the configuration):\n");
+    fprintf(fp, "  -k fail|warn|ignore   host names (check-names)\n");
+    fprintf(fp, "  -m fail|warn|ignore   MX records whose target is an address\n");
+    fprintf(fp, "  -M fail|warn|ignore   MX records whose target is a CNAME\n");
+    fprintf(fp, "  -n fail|warn|ignore   NS records whose target is an address\n");
+    fprintf(fp, "  -r fail|warn|ignore   records that differ for DNSSEC but are the same for plain DNS\n");
+    fprintf(fp, "  -S fail|warn|ignore   SRV records whose target is a CNAME\n");
+    fprintf(fp, "  -T warn|ignore        SPF (type 99) records without the TXT record\n");
+    fprintf(fp, "  -W warn|ignore        wildcards that are not the first label\n");
+    fprintf(fp, "  -i full|full-sibling|local|local-sibling|none\n");
+    fprintf(fp, "                        the addresses of NS, MX and SRV targets; full also asks the DNS\n");
+    fprintf(fp, "  -l ttl                the highest TTL allowed, in seconds (0: any)\n");
+    fprintf(fp, "  -q                    no output, only the exit status\n");
     fprintf(fp, "\n");
     fprintf(fp, "Run by root, zone <domain> <zone_file_path | -> reads the file as root and parses it as the user nobody (-u <user>: as that user;\n");
     fprintf(fp, "-u root keeps root).  The commands that read karidns.conf keep root unless -u names a user: karidns reads those files as root.\n");
@@ -2443,6 +2600,7 @@ KARIDNS_TOOL_FN void print_usage(FILE *fp, const char *prog) {
     fprintf(fp, "root it drops to loader-user / loader-group first; run by another user it checks with that user's rights.  Exit status 0: no\n");
     fprintf(fp, "error, 1: errors (or the check could not be run).  A single argument is a view unless it contains a '/' or ends in .conf.\n");
     fprintf(fp, "Examples:\n");
+    fprintf(fp, "  %s zone -k fail -i local example.test db.example.test\n", prog);
     fprintf(fp, "  %s db\n", prog);
     fprintf(fp, "  %s db internal " KARIDNS_CONFDIR "/karidns.conf\n", prog);
 }
@@ -2455,18 +2613,98 @@ int karicheck_main(int argc, char **argv);
 int main(int argc, char **argv) { return karicheck_main(argc, argv); }
 #define main karicheck_main
 #endif
-/* A usage error: the usage text on stderr, or with --json one message of the document (nothing is printed on stderr).  Exit status 2. */
+/* A usage error: the usage text on stderr (and, for an option, what is wrong with it), or with --json one message of the document (nothing is printed on stderr).  Exit status 2. */
 KARIDNS_TOOL_FN int kc_usage(const char *prog, dns_diag_code_t code, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 KARIDNS_TOOL_FN int kc_usage(const char *prog, dns_diag_code_t code, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
     if (dns_diag_json_enabled()) {
-        va_list ap;
-        va_start(ap, fmt);
         dns_vdiag(DIAG_ERROR, code, NULL, 0, fmt, ap);
-        va_end(ap);
     } else {
         print_usage(stderr, prog);
+        if (code == DC_USAGE_OPTION) {
+            fputs("\nkaricheck: ", stderr);
+            vfprintf(stderr, fmt, ap);
+            fputc('\n', stderr);
+        }
     }
+    va_end(ap);
     return 2;
+}
+
+/* The check options of `zone` and `zones` (argv[1]), as named-checkzone takes them: before the operands, one letter each, the letters can be joined
+ * (-qk fail) and so can the value (-kfail), `--` ends them, the last one of a kind counts.  They are kept in g_kc_zopt and taken off: *argvp is then
+ * the same command without them.  Returns 0, or 2 after a usage error. */
+KARIDNS_TOOL_FN int kc_zone_options(int *argcp, char ***argvp) {
+    static const kc_zone_opts_t none = KC_ZONE_OPTS_NONE;
+    kc_zone_opts_t *o = &g_kc_zopt;
+    *o = none;
+    char **argv = *argvp;
+    const int argc = *argcp;
+    int i = 2;
+    bool ended = false;
+    for (; i < argc && !ended && argv[i][0] == '-' && argv[i][1]; i++) {
+        if (strcmp(argv[i], "--") == 0) { ended = true; continue; }
+        for (const char *p = argv[i] + 1; *p;) {
+            const char opt = *p++;
+            if (opt == 'q') { o->quiet = true; continue; }
+            if (!strchr("kmMnrSTWil", opt)) return kc_usage(argv[0], DC_USAGE_OPTION, "unknown option '-%c' of %s", opt >= 0x21 && opt < 0x7f ? opt : '?', argv[1]);
+            const char *v = *p ? p : i + 1 < argc ? argv[++i] : NULL;
+            if (!v) return kc_usage(argv[0], DC_USAGE_OPTION, "-%c needs a value", opt);
+            if (opt == 'l') {
+                char *end;
+                errno = 0;
+                const long long n = strtoll(v, &end, 0);            /* (0x and 0 prefixes as in named-checkzone) */
+                if (end == v || *end || errno || n < 0 || n > (long long)UINT32_MAX)
+                    return kc_usage(argv[0], DC_USAGE_OPTION, "invalid argument to -l: '%.64s' (a number of seconds, 0 to 4294967295)", v);
+                o->max_ttl_given = true;
+                o->max_ttl = (uint32_t)n;
+            } else if (opt == 'i') {
+                static const char *const modes[] = { "full", "full-sibling", "local", "local-sibling", "none" };
+                int m = 0;
+                while (m < 5 && strcmp(v, modes[m]) != 0) m++;
+                if (m == 5) return kc_usage(argv[0], DC_USAGE_OPTION, "invalid argument to -i: '%.64s' (full, full-sibling, local, local-sibling or none)", v);
+                o->integrity = KI_FULL + m;
+            } else {
+                const bool no_fail = opt == 'T' || opt == 'W';
+                uint8_t sev;
+                if (strcmp(v, "fail") == 0 && !no_fail) sev = CHK_FAIL;
+                else if (strcmp(v, "warn") == 0) sev = CHK_WARN;
+                else if (strcmp(v, "ignore") == 0) sev = CHK_IGNORE;
+                else return kc_usage(argv[0], DC_USAGE_OPTION, "invalid argument to -%c: '%.64s' (%swarn or ignore)", opt, v, no_fail ? "" : "fail, ");
+                switch (opt) {
+                case 'k': o->names = sev; break;
+                case 'm': o->mx = sev; break;
+                case 'M': o->mx_cname = sev; break;
+                case 'n': o->ns = sev; break;
+                case 'r': o->identical = sev; break;
+                case 'S': o->srv_cname = sev; break;
+                case 'T': o->spf = sev; break;
+                default: o->wildcard = sev; break;
+                }
+            }
+            break;
+        }
+    }
+    for (int k = i; k < argc && !ended; k++)      /* (an option there would be read as a file name, or not at all) */
+        if (argv[k][0] == '-' && argv[k][1]) return kc_usage(argv[0], DC_USAGE_OPTION, "'%.64s': the options of %s come before its other arguments", argv[k], argv[1]);
+    if (o->quiet && dns_diag_json_enabled()) return kc_usage(argv[0], DC_USAGE_OPTION, "-q cannot be used with --json");
+    argv[i - 1] = argv[1];
+    argv[i - 2] = argv[0];
+    *argvp = argv + (i - 2);
+    *argcp = argc - (i - 2);
+    return 0;
+}
+
+/* -q: nothing is printed from here on (named-checkzone -q); false when /dev/null cannot be opened */
+KARIDNS_TOOL_FN bool kc_be_quiet(void) {
+    fflush(stdout);
+    fflush(stderr);
+    const int fd = open("/dev/null", O_WRONLY);
+    if (fd < 0) return false;
+    const bool ok = dup2(fd, 1) == 1 && dup2(fd, 2) == 2;
+    if (fd > 2) close(fd);
+    return ok;
 }
 
 /* The run, with argv as the user wrote it after a leading --json has been taken off */
@@ -2496,6 +2734,14 @@ KARIDNS_TOOL_FN int kc_run(int argc, char **argv) {
         if (argc < 2) return kc_usage(argv[0], DC_USAGE_COMMAND_MISSING, "no command given");
     }
 
+    if (strcmp(argv[1], "zone") == 0 || strcmp(argv[1], "zones") == 0) {
+        if (kc_zone_options(&argc, &argv) != 0) return 2;
+        if (strcmp(argv[1], "zone") == 0 && argc < 3) return kc_usage(argv[0], DC_USAGE_ARGS, "zone needs a domain name (zone <domain> [config_path | zone_file | -])");
+        if (g_kc_zopt.quiet && !kc_be_quiet()) {
+            fprintf(stderr, "karicheck: -q: cannot send the output to /dev/null: %s\n", strerror(errno));
+            return 1;
+        }
+    }
     const char *cmd = argv[1];
     /* the commands that read the server's configuration keep root unless -u names a user (g_kc_user above says why); the standalone zone
      * mode drops in check_zone_run(), after its file is read */
@@ -2545,7 +2791,6 @@ KARIDNS_TOOL_FN int kc_run(int argc, char **argv) {
         dns_diag(DIAG_INFO, DC_ZONE_SUMMARY, NULL, 0, "Checked %d zones (%d skipped). Errors: %d\n", checked, skipped, error_count);
         return (error_count > 0) ? 1 : 0;
     } else if (strcmp(cmd, "zone") == 0) {
-        if (argc < 3) return kc_usage(argv[0], DC_USAGE_ARGS, "zone needs a domain name (zone <domain> [config_path | zone_file | -])");
         const char *domain = argv[2];
         if (argc >= 4 && strstr(argv[3], ".conf") == NULL) {
             // Standalone mode: karicheck zone <domain> <zone_file_path>
