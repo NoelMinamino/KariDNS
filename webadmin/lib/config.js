@@ -81,7 +81,7 @@ const parseMaxInputRecords = (v) => {
   return n;
 };
 
-// deliveries that may wait for one webhook (0.8): an event beyond them is recorded as failed and not sent
+// deliveries that may wait for one webhook (0.8): events beyond them are dropped with one webhook.overflow failed row per poll
 const parseWebhookQueue = (v) => {
   const n = parseInt1(v);
   if (n < 1 || n > 100000) throw new Error('expected 1 to 100000 (deliveries that may wait for one webhook)');
