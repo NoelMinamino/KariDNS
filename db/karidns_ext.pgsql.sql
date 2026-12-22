@@ -957,7 +957,8 @@ CREATE TABLE IF NOT EXISTS karidns_auth.template_records (
 --   webhook_deliveries  the queue and the history: one row per event and destination.  state pending: to be sent at next_at; lease_until: an attempt is running (or the
 --                       process died in it: it is sent again after that time).  Not audited.  Read by global masters; written by the functions webhook_* below only.
 --   webhook_cursor      one row: every transaction below xid has been read from the audit log; rows with an id up to floor_id are not looked at (the log as it was when the
---                       cursor was made, or made again after the database was restored into another cluster, whose transaction numbers start over).
+--                       cursor was made, or made again after the database was restored into another cluster, whose transaction numbers start over).  last_webhook: the
+--                       destination that had the last turn (webhook_claim).
 CREATE TABLE IF NOT EXISTS karidns_auth.webhooks (
   id             BIGSERIAL PRIMARY KEY,
   name           VARCHAR(255) NOT NULL UNIQUE CHECK (name <> ''),
@@ -992,10 +993,12 @@ CREATE TABLE IF NOT EXISTS karidns_auth.webhook_deliveries (
   CONSTRAINT webhook_deliveries_done_chk CHECK ((state = 'pending') = (finished_at IS NULL))
 );
 CREATE INDEX IF NOT EXISTS webhook_deliveries_pending_idx ON karidns_auth.webhook_deliveries (webhook_id, next_at) WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS webhook_deliveries_lease_idx ON karidns_auth.webhook_deliveries (webhook_id, lease_until) WHERE lease_until IS NOT NULL;     -- the attempts that run: a claim looks for them
 CREATE TABLE IF NOT EXISTS karidns_auth.webhook_cursor (
   id       INTEGER PRIMARY KEY CHECK (id = 1),
   xid      xid8 NOT NULL,
-  floor_id BIGINT NOT NULL
+  floor_id BIGINT NOT NULL,
+  last_webhook BIGINT NOT NULL DEFAULT 0
 );
 
 -- revision: grows by one with every change of a template and of its records.  A statement that sets revision itself (the records trigger below) is
@@ -1520,7 +1523,7 @@ BEGIN
                  FROM karidns_auth.webhooks w WHERE w.enabled ORDER BY w.id;
 END $$;
 
--- items: [{webhook_id, event_id, type, zone, body, state, error, at}], state pending or failed (the queue of the destination was full).  A destination that was deleted
+-- items: [{webhook_id, event_id, type, zone, body, state, error, at}], state pending or failed (webhook.overflow: what a full queue did not take, one row for all of it).  A destination that was deleted
 -- meanwhile is skipped.  Returns the number of rows written.
 CREATE OR REPLACE FUNCTION karidns_auth.webhook_enqueue(items jsonb) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, karidns_auth, pg_temp AS $$
 DECLARE n bigint;
@@ -1537,23 +1540,28 @@ BEGIN
 END $$;
 
 -- Takes up to max_n deliveries that are due, at most one per destination and none of a destination that has one running, and counts the attempt.  The time is the caller's
--- (as everywhere in the queue).  Two processes of the service take turns (the lock of the cursor row), so a delivery is taken by one of them.
+-- (as everywhere in the queue).  The destinations take turns in the order of their ids, from the one after last_webhook: between two turns of a destination that has something
+-- due every other has one at the most, so those that do not answer cannot keep the others waiting, however much is queued for them.  Two processes of the service take turns
+-- too (the lock of the cursor row), so a delivery is taken by one of them.
 CREATE OR REPLACE FUNCTION karidns_auth.webhook_claim(ts timestamptz, lease timestamptz, max_n integer)
   RETURNS TABLE (id bigint, webhook_id bigint, event_id text, type text, body text, attempts integer, url text, secret text, max_attempts integer, retry_seconds integer)
   LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, karidns_auth, pg_temp AS $$
+DECLARE prev bigint;
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM karidns_auth.webhook_deliveries d WHERE d.state = 'pending' AND d.next_at <= ts) THEN RETURN; END IF;
-  PERFORM 1 FROM karidns_auth.webhook_cursor c WHERE c.id = 1 FOR UPDATE;
+  SELECT c.last_webhook INTO prev FROM karidns_auth.webhook_cursor c WHERE c.id = 1 FOR UPDATE;
+  prev := coalesce(prev, 0);
   RETURN QUERY
     WITH due AS (
-      SELECT n.id FROM karidns_auth.webhooks w
-        CROSS JOIN LATERAL (SELECT d.id, d.next_at FROM karidns_auth.webhook_deliveries d WHERE d.webhook_id = w.id AND d.state = 'pending' AND d.next_at <= ts
+      SELECT n.id, w.id AS wid FROM karidns_auth.webhooks w
+        CROSS JOIN LATERAL (SELECT d.id FROM karidns_auth.webhook_deliveries d WHERE d.webhook_id = w.id AND d.state = 'pending' AND d.next_at <= ts
                              ORDER BY d.next_at, d.id LIMIT 1) n
        WHERE w.enabled AND NOT EXISTS (SELECT 1 FROM karidns_auth.webhook_deliveries b WHERE b.webhook_id = w.id AND b.state = 'pending' AND b.lease_until > ts)
-       ORDER BY n.next_at, n.id LIMIT max_n),
+       ORDER BY w.id <= prev, w.id LIMIT max_n),
+    t AS (UPDATE karidns_auth.webhook_cursor c SET last_webhook = l.wid FROM (SELECT due.wid FROM due ORDER BY due.wid <= prev DESC, due.wid DESC LIMIT 1) l WHERE c.id = 1),
     u AS (UPDATE karidns_auth.webhook_deliveries d SET lease_until = lease, attempts = d.attempts + 1 FROM due WHERE d.id = due.id RETURNING d.*)
     SELECT u.id, u.webhook_id, u.event_id::text, u.type::text, u.body, u.attempts, w.url, w.secret, w.max_attempts, w.retry_seconds
-      FROM u JOIN karidns_auth.webhooks w ON w.id = u.webhook_id ORDER BY u.id;
+      FROM u JOIN karidns_auth.webhooks w ON w.id = u.webhook_id ORDER BY w.id <= prev, w.id;
 END $$;
 
 -- the end of attempt `att` of a delivery: st pending (again at nxt), delivered or failed (nothing when another attempt has started since)
@@ -1568,13 +1576,14 @@ BEGIN
   RETURN n;
 END $$;
 
--- the history: deletes the deliveries older than the retention_days of their destination, and of the finished ones all but the newest `keep` of each destination
+-- the history: deletes the finished deliveries that ended more than retention_days of their destination ago, and all but the newest `keep` of each destination.  What waits
+-- stays, however old it is (the queue of a destination that is disabled).
 CREATE OR REPLACE FUNCTION karidns_auth.webhook_prune(ts timestamptz, keep integer) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, karidns_auth, pg_temp AS $$
 DECLARE
   n bigint;
   m bigint;
 BEGIN
-  DELETE FROM karidns_auth.webhook_deliveries d USING karidns_auth.webhooks w WHERE w.id = d.webhook_id AND d.created_at < ts - make_interval(days => w.retention_days);
+  DELETE FROM karidns_auth.webhook_deliveries d USING karidns_auth.webhooks w WHERE w.id = d.webhook_id AND d.state <> 'pending' AND d.finished_at < ts - make_interval(days => w.retention_days);
   GET DIAGNOSTICS n = ROW_COUNT;
   DELETE FROM karidns_auth.webhook_deliveries d USING (SELECT x.id, row_number() OVER (PARTITION BY x.webhook_id ORDER BY x.id DESC) AS rn
                                                          FROM karidns_auth.webhook_deliveries x WHERE x.state <> 'pending') o WHERE d.id = o.id AND o.rn > keep;

@@ -629,7 +629,20 @@ a_eq "...of the one that runs, it does" 1 $API NONE "SELECT karidns_auth.webhook
 a_eq "a global master reads the deliveries" "e1:delivered:200 e2:pending:" $API $GM "SELECT string_agg(event_id || ':' || state || ':' || coalesce(status::text, ''), ' ' ORDER BY id) FROM karidns_auth.webhook_deliveries"
 a_eq "...a domain master none" 0 $API $DM "SELECT count(*) FROM karidns_auth.webhook_deliveries"
 a_eq "webhook_prune(): the finished rows over the number kept" 1 $API NONE "SELECT karidns_auth.webhook_prune($WHT, 0)"
-a_eq "...and every row older than retention_days" 1 $API NONE "SELECT karidns_auth.webhook_prune($WHT + interval '8 days', 100)"
+a_eq "...a row that waits stays, however old" 0 $API NONE "SELECT karidns_auth.webhook_prune($WHT + interval '80 days', 100)"
+oq "UPDATE karidns_auth.webhook_deliveries SET state = 'delivered', finished_at = $WHT + interval '5 days' WHERE event_id = 'e2'" > /dev/null
+a_eq "...retention_days are counted from the end of a delivery" 0 $API NONE "SELECT karidns_auth.webhook_prune($WHT + interval '8 days', 100)"
+a_eq "...and then it goes" 1 $API NONE "SELECT karidns_auth.webhook_prune($WHT + interval '13 days', 100)"
+# the destinations take turns: four that do not answer, with a backlog older than what the fifth has
+oq "INSERT INTO karidns_auth.webhooks (name, url, secret, events) SELECT 'turn' || i, 'https://t' || i || '.test/', 'v1.x', 'zone.created' FROM generate_series(1, 5) i" > /dev/null
+oq "INSERT INTO karidns_auth.webhook_deliveries (webhook_id, event_id, type, body, next_at, created_at) SELECT w.id, 't' || n, 'zone.created', '{}', $WHT - CASE WHEN w.name = 'turn5' THEN interval '0' ELSE interval '1 day' END, $WHT FROM karidns_auth.webhooks w, generate_series(1, 9) n WHERE w.name LIKE 'turn%'" > /dev/null
+WHTURN() { a_eq "$1" "$2" $API NONE "SELECT string_agg(substr(url, 9, 2), ' ' ORDER BY o) FROM karidns_auth.webhook_claim($WHT + interval '$3', $WHT + interval '$4', $5) WITH ORDINALITY AS c (id, webhook_id, event_id, type, body, attempts, url, secret, max_attempts, retry_seconds, o)"; }
+WHTURN "webhook_claim(): the destinations in turn, four places" "t1 t2 t3 t4" "0 seconds" "60 seconds" 4
+WHTURN "...a place is free: the fifth, although all it has is newer than the backlog of the others" "t5" "61 seconds" "120 seconds" 1
+WHTURN "...then the first again" "t1 t2" "62 seconds" "120 seconds" 2
+WHTURN "...the next two, and none that has an attempt running" "t3 t4" "63 seconds" "120 seconds" 9
+WHTURN "...the turn goes on after the last one that had it, round the end" "t5 t1 t2" "121 seconds" "180 seconds" 3
+oq "DELETE FROM karidns_auth.webhooks WHERE name LIKE 'turn%'" > /dev/null
 for f in "webhook_poll(1)" "webhook_targets()" "webhook_enqueue('[]')" "webhook_claim(now(), now(), 1)" "webhook_result(1, 1, 'failed', 1, '', now(), now())" "webhook_prune(now(), 1)"; do
     a_err "the signer role cannot call $f" "permission denied" $SIG NONE "SELECT count(*) FROM karidns_auth.$f"
 done

@@ -10,27 +10,30 @@ import dns from 'node:dns';
 import net from 'node:net';
 import { canonicalIp } from './ip.js';
 
-const blockList = (nets) => {
-  const b = new net.BlockList();
-  for (const n of nets) {
-    const [a, p] = n.split('/');
-    b.addSubnet(a, Number(p), net.isIPv6(a) ? 'ipv6' : 'ipv4');
+const familyOf = (a) => (net.isIPv6(a) ? 'ipv6' : 'ipv4');
+
+// A set of networks, one BlockList per family: a BlockList compares an IPv4 address with its IPv6 networks too, as ::ffff:a.b.c.d, so in one list ::/0 would hold 127.0.0.1.
+class Nets {
+  constructor(list) {                                   // [[address, bits]]
+    this.ipv4 = new net.BlockList();
+    this.ipv6 = new net.BlockList();
+    for (const [a, bits] of list) this[familyOf(a)].addSubnet(a, bits, familyOf(a));
   }
-  return b;
-};
+
+  has(a) { return this[familyOf(a)].check(a, familyOf(a)); }
+}
+const netsOf = (texts) => new Nets(texts.map((t) => t.split('/')).map(([a, bits]) => [a, Number(bits)]));
 
 // IPv4: the special-purpose networks of RFC 6890 and its registry that are not globally reachable, and multicast
-const V4_BAD = blockList(['0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.0.0.0/24', '192.0.2.0/24', '192.31.196.0/24',
+const V4_BAD = netsOf(['0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.0.0.0/24', '192.0.2.0/24', '192.31.196.0/24',
   '192.52.193.0/24', '192.88.99.0/24', '192.168.0.0/16', '192.175.48.0/24', '198.18.0.0/15', '198.51.100.0/24', '203.0.113.0/24', '224.0.0.0/4', '240.0.0.0/4']);
 // IPv6: only the global unicast space is public (so ::, ::1, fc00::/7, fe80::/10, fec0::/10, ff00::/8, 100::/64, 64:ff9b:1::/48 and what is not assigned are not), without
 // the networks in it that are special: the IETF protocol assignments (Teredo is one), documentation, and 6to4, which carries an IPv4 address
-const V6_GOOD = blockList(['2000::/3']);
-const V6_BAD = blockList(['2001::/23', '2001:db8::/32', '2002::/16', '3fff::/20']);
-const NAT64 = blockList(['64:ff9b::/96']);
+const V6_GOOD = netsOf(['2000::/3']);
+const V6_BAD = netsOf(['2001::/23', '2001:db8::/32', '2002::/16', '3fff::/20']);
+const NAT64 = netsOf(['64:ff9b::/96']);
 // no destination of a TCP connection, whatever the configuration allows: "this host", multicast, the reserved space and broadcast
-const NEVER = blockList(['0.0.0.0/8', '224.0.0.0/4', '240.0.0.0/4', '::/128', 'ff00::/8']);
-
-const familyOf = (a) => (net.isIPv6(a) ? 'ipv6' : 'ipv4');
+const NEVER = netsOf(['0.0.0.0/8', '224.0.0.0/4', '240.0.0.0/4', '::/128', 'ff00::/8']);
 
 // the IPv4 address in the last 32 bits of a canonical IPv6 text of 64:ff9b::/96 (RFC 6052: the well-known prefix of a NAT64)
 function nat64Address(a) {
@@ -42,9 +45,9 @@ function nat64Address(a) {
 
 // a: the canonical text of an address (canonicalIp: an IPv4-mapped IPv6 address is the IPv4 one)
 export function isPublic(a) {
-  if (net.isIPv4(a)) return !V4_BAD.check(a, 'ipv4');
-  if (NAT64.check(a, 'ipv6')) return !V4_BAD.check(nat64Address(a), 'ipv4');
-  return V6_GOOD.check(a, 'ipv6') && !V6_BAD.check(a, 'ipv6');
+  if (net.isIPv4(a)) return !V4_BAD.has(a);
+  if (NAT64.has(a)) return !V4_BAD.has(nat64Address(a));
+  return V6_GOOD.has(a) && !V6_BAD.has(a);
 }
 
 const HOST = /^(?=.{1,253}$)[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?)*$/;
@@ -81,16 +84,15 @@ export class Guard {
   // allow: the list of parseAllow(); http: may an entry of it be reached with plain http; lookup: dns.lookup (the tests give their own)
   constructor({ allow = [], http = false, lookup = dns.lookup } = {}) {
     this.hosts = new Set(allow.filter((e) => e.host).map((e) => e.host));
-    this.nets = new net.BlockList();
-    for (const e of allow) if (e.net) this.nets.addSubnet(e.net, e.bits, familyOf(e.net));
+    this.nets = new Nets(allow.filter((e) => e.net).map((e) => [e.net, e.bits]));
     this.http = http;
     this.lookup = lookup;
   }
 
   // may this address be connected to?  named: the URL has a host name that is in the list
   addressAllowed(a, named = false) {
-    if (NEVER.check(a, familyOf(a))) return false;
-    return named || this.nets.check(a, familyOf(a)) || isPublic(a);
+    if (NEVER.has(a)) return false;
+    return named || this.nets.has(a) || isPublic(a);
   }
 
   // What can be said about a URL without asking the DNS: -> the reason it is refused, or null.  Asked when a destination is saved and again before every connection (the
@@ -106,7 +108,7 @@ export class Guard {
     if (u.protocol === 'http:') {
       if (!this.http) return 'only https URLs are allowed (webhook-allow-http is off)';
       // plain http is for the destinations the configuration names, not for the Internet: by name, or by the network (the address of a name is looked at in resolve())
-      if (h.address && !this.nets.check(h.address, familyOf(h.address))) return 'plain http is allowed to the entries of webhook-allow only';
+      if (h.address && !this.nets.has(h.address)) return 'plain http is allowed to the entries of webhook-allow only';
     }
     if (h.address && !this.addressAllowed(h.address)) return `the address ${h.address} is not a public one and not in webhook-allow of the configuration file`;
     return null;
@@ -122,7 +124,7 @@ export class Guard {
       this.lookup(hostname, { ...options, all: true }, (err, list) => {
         if (err) { cb(err); return; }
         const found = list.map((e) => canonicalIp(e.address));
-        const bad = found.find((a) => !a || !this.addressAllowed(a, named) || (plain && !named && !this.nets.check(a, familyOf(a))));
+        const bad = found.find((a) => !a || !this.addressAllowed(a, named) || (plain && !named && !this.nets.has(a)));
         if (bad !== undefined || found.length === 0) {
           cb(Object.assign(new Error(found.length === 0 ? `${name} has no address`
             : `${name} has the address ${bad}, which is not ${plain ? '' : 'a public one and not '}in webhook-allow of the configuration file`), { code: 'EWEBHOOKADDRESS' }));

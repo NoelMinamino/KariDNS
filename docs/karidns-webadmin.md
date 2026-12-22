@@ -356,7 +356,7 @@ curl -s -b jar "$O/api/v1/webhooks/1/deliveries?limit=5"
 - **The firewall**: the service makes outbound HTTPS requests to the receivers and needs a resolver.
 - **A receiver of your own network** has a private address and is refused until the configuration file names it: `webhook-allow = hook.internal.example` (or an address, or a network), and `webhook-allow-http = yes` when it has no TLS; then `service karidns_webadmin reload`. The API cannot change this. Keep the list short: every global master can make the service connect to what is in it.
 - **A private CA**: set `NODE_EXTRA_CA_CERTS` to its certificate file in the environment of the service.
-- **`webhook-queue`** (default 1000) bounds what waits for one receiver that does not answer; what comes after that is recorded as `failed` and not sent.
+- **`webhook-queue`** (default 1000) bounds what waits for one receiver that does not answer; what comes after that is not sent, and one `failed` row of the type `webhook.overflow` in its deliveries says how many events that were.
 - **SQLite3** needs the audit triggers (`db/karidns_audit.sqlite3.sql` on the zone file).
 
 ## RUNNING IT
@@ -384,7 +384,7 @@ One line per request, to syslog (`logger(1)`, tag `karidns-webadmin`, `notice`):
 | `<id>: karidns-zone apply failed (exit status N): ...` | a tool broke or is not the version the service expects |
 | `<id>: karictl reload <zone> failed: ...` | SQLite3: the reload did not happen; the change is in the database |
 | `webhooks: <event> <id> was not delivered to destination N after M attempt(s): ...` | the receiver did not answer with a 2xx status in time; the delivery is `failed` |
-| `webhooks: N event(s) were not sent, the queue of their destination was full ...` | a receiver has been away for long; `webhook-queue` |
+| `webhooks: N event(s) were not sent, the queue of their destination was full ...` | a receiver has been away for long, or many zones changed at once; the line has the number for each destination; `webhook-queue` |
 
 ### What to watch
 

@@ -239,7 +239,7 @@ webadmin/test/cli.test.js
 webadmin/test/webhooks.test.js
 
 [webadmin-webhook-events]
-note: what the audit log says is turned into webhook events twice: karidns_auth.webhook_poll() on PostgreSQL and webhookNews() / Groups (webadmin/lib/store.js) on SQLite3.  Which tables count, the bookkeeping columns of PowerDNS, the rename of a zone and what a re-sign of the signer is must agree; the cursor of PostgreSQL follows the rule of the signer's change log (signer/lib/db_pg.js: only transactions below the xmin of the snapshot).
+note: what the audit log says is turned into webhook events twice: karidns_auth.webhook_poll() on PostgreSQL and webhookNews() / Groups (webadmin/lib/store.js) on SQLite3.  Which tables count, the bookkeeping columns of PowerDNS, the rename of a zone and what a re-sign of the signer is must agree; the cursor of PostgreSQL follows the rule of the signer's change log (signer/lib/db_pg.js: only transactions below the xmin of the snapshot).  The queue is written twice as well: whose turn it is (webhook_claim / webhookClaim) and what the history loses (webhook_prune / webhookPrune) must agree.
 db/karidns_ext.pgsql.sql
 db/karidns_audit.sqlite3.sql
 webadmin/lib/store.js

@@ -12,6 +12,7 @@ import { parseConfig } from '../lib/config.js';
 import { Guard, hostOf, isPublic, parseAllow } from '../lib/ssrf.js';
 import { WebhookWorker, backoff, eventsOf, makeEvent, newSecret, send, signature, testEvent } from '../lib/webhooks.js';
 import { unwrapSecret } from '../lib/crypto.js';
+import { iso } from '../lib/db.js';
 import * as S from '../lib/store.js';
 
 const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
@@ -72,6 +73,19 @@ test('ssrf: the lookup of the connection answers with checked addresses only', a
   assert.match(await ask('https://other.test/', ['10.0.0.1'], { allow: 'h.test' }), /which is not/);
   assert.deepEqual(await ask('https://h.test/', ['10.0.0.1'], { allow: '10.0.0.0/8' }), [{ address: '10.0.0.1', family: 4 }]);
   assert.equal(await ask('http://h.test/', ['1.1.1.1'], { allow: '10.0.0.0/8', http: true }), 'h.test has the address 1.1.1.1, which is not in webhook-allow of the configuration file', 'plain http does not go to the Internet');
+});
+
+test('ssrf: a network of one family allows nothing of the other (::/0 is not 127.0.0.1)', async () => {
+  const v6 = new Guard({ allow: parseAllow('::/0'), http: true, lookup: (h, o, cb) => cb(null, [{ address: '10.0.0.1', family: 4 }]) });
+  for (const a of ['127.0.0.1', '10.0.0.1', '192.168.1.1', '169.254.169.254']) {
+    assert.equal(v6.addressAllowed(a), false, a);
+    for (const h of [a, `[::ffff:${a}]`]) assert.match(v6.checkUrl(`https://${h}/`) ?? 'null', /not a public one/, h);
+  }
+  assert.match(v6.checkUrl('http://1.1.1.1/') ?? 'null', /plain http is allowed to the entries/);
+  assert.match(await new Promise((r) => { v6.resolver(new URL('https://h.test/'))('h.test', { all: true }, (e) => r(e?.message ?? 'null')); }), /has the address 10\.0\.0\.1/);
+  assert.deepEqual([v6.addressAllowed('::1'), v6.addressAllowed('fd00::1'), v6.addressAllowed('1.1.1.1')], [true, true, true]);
+  const v4 = new Guard({ allow: parseAllow('0.0.0.0/0') });
+  assert.deepEqual([v4.addressAllowed('127.0.0.1'), v4.addressAllowed('::1'), v4.addressAllowed('fd00::1')], [true, false, false]);
 });
 
 // ---------------------------------------------------------------- the request
@@ -307,14 +321,15 @@ test('the queue: headers and signature, the retries and their times, the last at
     await r.settle();
     assert.equal((await r.rows(id))[0].state, 'delivered');
 
-    // the bound: two wait, the others are recorded and never sent
+    // the bound: two wait, the others are never sent: one row says how many
     reply = { status: 503 };
     r.other.exec("INSERT INTO domains (name, type) VALUES ('b1.test', 'NATIVE'), ('b2.test', 'NATIVE'), ('b3.test', 'NATIVE'), ('b4.test', 'NATIVE')");
     await r.settle();
     const rows = await r.rows(id);
-    assert.deepEqual(rows.slice(0, 4).map((x) => [x.zone, x.state, x.attempts > 0]).sort(), [['b1.test', 'pending', true], ['b2.test', 'pending', true], ['b3.test', 'failed', false], ['b4.test', 'failed', false]]);
-    assert.equal(rows.find((x) => x.zone === 'b4.test').error, 'not sent: the queue of this destination was full (webhook-queue)');
-    assert.ok(r.d.log.lines.some((l) => /^warn webhooks: 2 event\(s\) were not sent, the queue of their destination was full \(webhook-queue = 2\)/.test(l)));
+    assert.deepEqual(rows.slice(0, 3).map((x) => [x.type, x.zone, x.state, x.attempts > 0]), [['webhook.overflow', null, 'failed', false], ['zone.created', 'b2.test', 'pending', true], ['zone.created', 'b1.test', 'pending', true]]);
+    assert.deepEqual([rows.length, rows[0].error], [5, 'not sent: the queue of this destination was full (webhook-queue): 2 event(s)']);
+    assert.deepEqual(rows[0].event, { api: 1, id: rows[0].event_id, type: 'webhook.overflow', time: iso(r.d.app.now()), webhook: { id }, dropped: 2 });
+    assert.ok(r.d.log.lines.includes(`warn webhooks: 2 event(s) were not sent, the queue of their destination was full (webhook-queue = 2): 2 to destination ${id}`));
 
     // the history: the number of finished rows, then the age
     await r.d.backend.tx({ write: true }, (tx) => S.webhookPrune(tx, r.d.app.now(), 1));
@@ -322,7 +337,130 @@ test('the queue: headers and signature, the retries and their times, the last at
     r.advance(7 * 86400000 + 1000);
     await r.d.backend.tx({ write: true }, (tx) => tx.run('UPDATE auth.webhooks SET enabled = 0'));
     await r.settle();
+    assert.deepEqual((await r.rows(id)).map((x) => [x.zone, x.state]), [['b2.test', 'pending'], ['b1.test', 'pending']], 'the finished one is gone; what waits for a disabled destination stays, however old');
+    // the age of a delivery is counted from its end, not from the day it was queued
+    reply = { status: 200 };
+    await r.d.backend.tx({ write: true }, (tx) => tx.run('UPDATE auth.webhooks SET enabled = 1'));
+    await r.settle();
+    await r.d.backend.tx({ write: true }, (tx) => S.webhookPrune(tx, r.d.app.now(), 100));
+    assert.deepEqual((await r.rows(id)).map((x) => x.state), ['delivered', 'delivered']);
+    r.advance(7 * 86400000 + 1000);
+    await r.d.backend.tx({ write: true }, (tx) => S.webhookPrune(tx, r.d.app.now(), 100));
     assert.deepEqual(await r.rows(id), []);
+  } finally {
+    await r.close();
+  }
+});
+
+test('the destinations take turns: four that do not answer, with a long backlog, do not keep a fifth waiting', async () => {
+  const gates = [];
+  const r = await rig({ answer: (e) => (e.url === 'https://healthy.test/' ? { status: 200 } : new Promise((go) => { gates.push(() => go({ error: 'no answer within 10 s' })); })) });
+  try {
+    const now = r.d.app.now();
+    const put = (id, n, at) => r.d.backend.tx({ write: true }, (tx) => S.webhookEnqueue(tx, Array.from({ length: n }, (_, i) => ({ webhook_id: id, event_id: `${id}-${i}`, type: 'zone.changed', zone: 'a.test', body: '{}', state: 'pending', error: null, at }))));
+    for (let i = 0; i < 4; i++) await put(await r.ready({ url: `https://dead${i}.test/` }), 20, now - 3600000);
+    await put(await r.ready({ url: 'https://healthy.test/' }), 5, now);
+    await r.worker.tick();
+    assert.deepEqual(r.sent.map((s) => new URL(s.url).hostname), ['dead0.test', 'dead1.test', 'dead2.test', 'dead3.test'], 'every place is taken');
+    // one attempt after the other ends (its time is over); before each, what the free place started has settled
+    for (let ended = 0; ended < 40; ended++) {
+      const n = r.sent.length;
+      gates.shift()();
+      while (r.sent.length === n || gates.length < 4) await sleep(1);
+    }
+    const order = r.sent.map((s) => new URL(s.url).hostname);
+    const at = order.flatMap((h, i) => (h === 'healthy.test' ? [i] : []));
+    assert.equal(at.length, 5, 'all of its five were sent');
+    assert.equal(at[0], 4, 'the first place that is free is its');
+    for (let i = 1; i < 5; i++) assert.ok(at[i] - at[i - 1] <= 5, `at most one of each other destination between two of its own: ${order.join(' ')}`);
+    for (let i = 0; i < 4; i++) assert.ok(order.filter((h) => h === `dead${i}.test`).length >= 10, 'the others have their turns too');
+    r.worker.stopped = true;
+    while (r.worker.busy.size) { gates.splice(0).forEach((g) => g()); await sleep(1); }
+  } finally {
+    await r.close();
+  }
+});
+
+test('SQLite3: a bulk import is read in bounded batches, with the event loop free between them; what a full queue does not take is one row', async () => {
+  const r = await rig({ settings: { 'webhook-queue': 300 } });
+  try {
+    const ids = [await r.ready(), await r.ready({ events: ['zone.created'] }), await r.ready({ events: ['zone.deleted'] })];
+    const cursor = async () => (await r.d.backend.tx({}, (tx) => tx.get('SELECT last_id FROM auth.webhook_cursor'))).last_id;
+    const pending = async (id) => (await r.d.backend.tx({}, (tx) => S.getWebhook(tx, id))).pending;
+    const bulk = (p, n) => r.other.exec(`WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${n}) INSERT INTO domains (name, type) SELECT '${p}' || i || '.test', 'NATIVE' FROM n`);
+    const from = await cursor();
+    bulk('z', 450);
+    const seen = [];
+    let turns = 0;
+    let on = true;
+    const count = () => { turns++; if (on) setImmediate(count); };
+    setImmediate(count);
+    for (let more = true; more;) {
+      const t = turns;
+      more = await r.worker.poll();
+      seen.push([more, await cursor() - from, await pending(ids[0]), turns > t]);
+    }
+    on = false;
+    assert.deepEqual(seen, [[true, 200, 200, true], [true, 400, 300, true], [false, 450, 300, true]]);
+    const zones = (await r.rows(ids[0])).map((x) => x.zone);
+    assert.equal(new Set(zones).size, 300, 'no event twice, none lost before the queue was full');
+    await r.worker.recordDropped();
+    for (const id of ids.slice(0, 2)) {
+      const failed = (await r.rows(id)).filter((x) => x.state === 'failed');
+      assert.deepEqual(failed.map((x) => [x.type, x.event.dropped]), [['webhook.overflow', 150]]);
+    }
+    assert.equal((await r.rows(ids[2])).length, 0);
+    assert.equal(r.d.log.lines.filter((l) => /queue of their destination was full/.test(l)).length, 1);
+    assert.ok(r.d.log.lines.includes(`warn webhooks: 300 event(s) were not sent, the queue of their destination was full (webhook-queue = 300): 150 to destination ${ids[0]}, 150 to destination ${ids[1]}`));
+
+    // tick(): the whole import, sent while it is read; still one row a destination, however many batches it took
+    r.sent.length = 0;
+    r.worker.dispatch = async () => {};
+    bulk('y', 1000);
+    await r.worker.tick();
+    delete r.worker.dispatch;
+    assert.deepEqual((await r.rows(ids[0])).filter((x) => x.state === 'failed').map((x) => x.event.dropped), [1000, 150]);
+    // the database is away when the numbers are written: they are kept for the next time
+    const { tx } = r.d.backend;
+    r.worker.dropped.set(ids[0], 7);
+    r.d.backend.tx = async () => { throw new Error('the database is away'); };
+    await r.worker.tick();
+    r.d.backend.tx = tx;
+    await r.worker.recordDropped();
+    assert.equal((await r.rows(ids[0]))[0].event.dropped, 7);
+    assert.equal(r.worker.dropped.size, 0);
+    await r.d.backend.tx({ write: true }, (t) => t.run("DELETE FROM auth.webhook_deliveries"));
+
+    // a batch ends before the row that begins the next group, and a rename (two groups) is never cut in two; rows of a group that is there go on to it
+    r.other.exec("BEGIN; UPDATE domains SET type = 'MASTER' WHERE name GLOB 'z*' AND CAST(substr(name, 2) AS INTEGER) <= 199; UPDATE domains SET name = 'renamed.test' WHERE name = 'z300.test'; UPDATE domains SET master = 'x' WHERE name = 'z1.test'; UPDATE domains SET name = 'again.test' WHERE name = 'z301.test'; COMMIT");
+    const one = await S.webhookNews(r.d.backend);
+    assert.deepEqual([one.groups.length, one.more, one.groups.slice(-2).map((g) => [g.zone, g.first])], [201, true, [['z300.test', 'D'], ['renamed.test', 'I']]]);
+    await r.d.backend.tx({ write: true }, (t) => S.webhookPoll(t, one));
+    const two = await S.webhookNews(r.d.backend);
+    assert.deepEqual([two.groups.map((g) => [g.zone, g.first]), two.more], [[['z301.test', 'D'], ['again.test', 'I']], false]);
+  } finally {
+    await r.close();
+  }
+});
+
+test('attempts that end without a connection (no secret opens) do not hold the event loop, nor start more than there are places', async () => {
+  const r = await rig();
+  try {
+    const now = r.d.app.now();
+    for (let i = 0; i < 6; i++) {
+      const id = await r.hook({ max_attempts: 1 });
+      await r.d.backend.tx({ write: true }, (tx) => S.webhookEnqueue(tx, Array.from({ length: 50 }, (_, k) => ({ webhook_id: id, event_id: `${k}`, type: 'zone.changed', zone: 'a.test', body: '{}', state: 'pending', error: null, at: now }))));
+    }
+    let turns = 0;
+    let most = 0;
+    let on = true;
+    const count = () => { turns++; most = Math.max(most, r.worker.busy.size); if (on) setImmediate(count); };
+    setImmediate(count);
+    await r.settle();
+    on = false;
+    assert.equal((await r.d.backend.tx({}, (tx) => tx.get("SELECT count(*) AS n FROM auth.webhook_deliveries WHERE state = 'failed'"))).n, 300);
+    assert.ok(turns >= 300 / 4, `the event loop went round ${turns} times in 300 attempts`);
+    assert.ok(most <= 8, `${most} attempts were busy at once`);                         // (four that run, and those that have ended and look for the next)
   } finally {
     await r.close();
   }

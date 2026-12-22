@@ -238,9 +238,11 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
   CHECK ((state = 'pending') = (finished_at IS NULL))
 );
 CREATE INDEX IF NOT EXISTS webhook_deliveries_pending_idx ON webhook_deliveries (webhook_id, next_at) WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS webhook_deliveries_lease_idx ON webhook_deliveries (webhook_id, lease_until) WHERE lease_until IS NOT NULL;     -- the attempts that run: a claim looks for them
 CREATE TABLE IF NOT EXISTS webhook_cursor (
   id      INTEGER PRIMARY KEY CHECK (id = 1),
-  last_id INTEGER NOT NULL
+  last_id INTEGER NOT NULL,
+  last_webhook INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS templates (

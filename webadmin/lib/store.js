@@ -1088,9 +1088,9 @@ export const replaceWebhookSecret = (tx, id, before, after) => tx.run(`UPDATE ${
 // and the last thing that happened to its row in domains, I or D; null: only its data changed), signer, version }
 
 const ZONE_DATA = "'domains', 'records', 'domainmetadata', 'cryptokeys', 'karidns_record_tags', 'karidns_record_tinydns', 'karidns_zone_tagdefs', 'karidns_domain_views'";
-const SCAN_ROWS = 5000;
+const SCAN_ROWS = 1000;                                 // SQLite3: rows of the log in one read
 const SCAN_GAP_MS = 5000;
-const POLL_TX = 200;
+const POLL_TX = 200;                                    // PostgreSQL: transactions in one poll; SQLite3: groups in one poll
 
 // SQLite3: the rows of the audit log after an id.  `what`: 'none' is no change (PowerDNS's bookkeeping in domains); for a writer the log has no principal of, 'dnssec' and
 // 'neutral' are what `karidns-zone import --signer` writes (records of the DNSSEC types and ZONEMD; the SOA, ordername / auth, empty non-terminals and its metadata)
@@ -1113,18 +1113,28 @@ const SCAN_SQL = `SELECT a.id, a.at, a.db_role, a.principal_id, a.principal_name
 class Groups {
   constructor() { this.list = []; this.open = new Map(); }
 
+  // -> false, and nothing is done, when the row would begin a group and there are POLL_TX already: it is for the next poll
   add(r) {
-    if (r.what === 'none') return;
+    if (r.what === 'none') return true;
     const renamed = r.old_name !== null && noDot(r.old_name) !== noDot(r.zone);
-    if (renamed) this.put(r, noDot(r.old_name), 'D');
-    this.put(r, noDot(r.zone), renamed ? 'I' : r.table_name === 'domains' && r.op !== 'U' ? r.op : null);
+    const what = [[noDot(r.zone), renamed ? 'I' : r.table_name === 'domains' && r.op !== 'U' ? r.op : null]];
+    if (renamed) what.unshift([noDot(r.old_name), 'D']);
+    if (this.list.length >= POLL_TX && what.some(([zone]) => !this.find(r, zone).g)) return false;
+    for (const [zone, life] of what) this.put(r, zone, life);
+    return true;
+  }
+
+  // the group the row belongs to, when it is there: { key, g }
+  find(r, zone) {
+    const key = JSON.stringify([zone, r.change_set, r.principal_id, r.db_role]);
+    const g = this.open.get(key);
+    return { key, g: g && (r.change_set !== null || toMs(r.at) - g.at <= SCAN_GAP_MS) ? g : undefined };
   }
 
   put(r, zone, life) {
     const at = toMs(r.at);
-    const key = JSON.stringify([zone, r.change_set, r.principal_id, r.db_role]);
-    let g = this.open.get(key);
-    if (!g || (r.change_set === null && at - g.at > SCAN_GAP_MS)) {
+    let { key, g } = this.find(r, zone);
+    if (!g) {
       g = { data_schema: '', zone, since: at, at, db_role: r.db_role, principal_id: r.principal_id, principal_name: r.principal_name, change_set: r.change_set, first: null, last: null, dnssec: false, data: false };
       this.open.set(key, g);
       this.list.push(g);
@@ -1137,7 +1147,10 @@ class Groups {
 }
 
 // Is there something to read?  -> { any, unaudited, ... for webhookPoll }.  SQLite3: what is new is read here, in short reads with the event loop free between them (an
-// import of a million records is as many rows), and up to an id at which every transaction has ended (one writer at a time).  PostgreSQL: webhook_poll() finds out itself.
+// import of a million records is as many rows), and up to an id at which every transaction has ended (one writer at a time).  It ends before the row that would begin group
+// POLL_TX + 1 (an import of a million zones is as many groups, and webhookPoll writes all it gets in one synchronous transaction): the rest is for the next poll (more).
+// Rows of one of these groups behind that place, which a writer that goes back and forth between more zones than that leaves there, make a second event for the zone.
+// PostgreSQL: webhook_poll() finds out itself.
 export async function webhookNews(backend) {
   if (backend.dialect === 'pg') return { any: true, unaudited: false };
   const s = await backend.tx({}, async (tx) => {
@@ -1149,14 +1162,15 @@ export async function webhookNews(backend) {
       from: (await tx.get(`SELECT last_id FROM ${tx.A}webhook_cursor WHERE id = 1`))?.last_id ?? null, upto: (await tx.get('SELECT max(id) AS m FROM main.karidns_audit_log')).m ?? 0,
     };
   });
-  const news = { any: s.from !== s.upto, unaudited: s.unaudited, from: s.from, upto: s.upto, groups: [] };
+  const news = { any: s.from !== s.upto, unaudited: s.unaudited, from: s.from, upto: s.upto, groups: [], more: false };
   // no cursor yet, a zone file older than the cursor (restored from a backup), or nobody to tell: the cursor goes to the end of the log
   if (!s.on || s.from === null || s.upto < s.from) return news;
   const groups = new Groups();
-  for (let last = s.from; last < s.upto;) {
+  for (let last = s.from; last < news.upto;) {
     const rows = await backend.tx({}, (tx) => tx.all(SCAN_SQL, [last, s.upto]));
-    for (const r of rows) groups.add(r);
-    last = rows.length < SCAN_ROWS ? s.upto : rows.at(-1).id;
+    const next = rows.find((r) => !groups.add(r));
+    if (next) Object.assign(news, { upto: next.id - 1, more: true });
+    last = next || rows.length < SCAN_ROWS ? news.upto : rows.at(-1).id;
     await new Promise(setImmediate);
   }
   news.groups = groups.list;
@@ -1182,7 +1196,7 @@ export async function webhookPoll(tx, news) {
         FROM karidns_zone_versions v JOIN domains d ON d.id = v.domain_id WHERE d.name IN ($1, $2) AND ${cond} ORDER BY v.id DESC LIMIT 1`, [...zoneNames(g.zone), ...params]);
     groups.push({ ...g, version: v ?? null, signer: g.dnssec && !g.data && !v });
   }
-  return { groups, more: false };
+  return { groups, more: news.more };
 }
 
 // the enabled destinations: [{ id, events: [type], include_signer, pending }]
@@ -1207,19 +1221,22 @@ export async function webhookEnqueue(tx, items) {
   }
 }
 
-// takes up to `n` deliveries that are due, one per destination that has none running; the attempt is counted.
+// takes up to `n` deliveries that are due, one per destination that has none running; the attempt is counted.  The destinations take turns in the order of their ids, from
+// the one after webhook_cursor.last_webhook, the last that had a turn: between two turns of a destination that has something due every other has one at the most, however
+// much waits for it and however long it takes.
 // -> [{ id, webhook_id, event_id, type, body, attempts, url, secret, max_attempts, retry_seconds }]
 export async function webhookClaim(backend, nowMs, leaseMs, n) {
   if (backend.dialect === 'pg') return backend.tx({ write: true }, (tx) => tx.all(`SELECT * FROM ${tx.A}webhook_claim($1, $2, $3::integer)`, [tx.ts(nowMs), tx.ts(leaseMs), n]));
-  const due = (tx) => tx.all(`SELECT d.id, d.webhook_id, d.event_id, d.type, d.body, d.attempts + 1 AS attempts, w.url, w.secret, w.max_attempts, w.retry_seconds
+  const due = async (tx) => tx.all(`SELECT d.id, d.webhook_id, d.event_id, d.type, d.body, d.attempts + 1 AS attempts, w.url, w.secret, w.max_attempts, w.retry_seconds
       FROM ${tx.A}webhooks w JOIN ${tx.A}webhook_deliveries d
         ON d.id = (SELECT x.id FROM ${tx.A}webhook_deliveries x WHERE x.webhook_id = w.id AND x.state = 'pending' AND x.next_at <= $1 ORDER BY x.next_at, x.id LIMIT 1)
      WHERE w.enabled = 1 AND NOT EXISTS (SELECT 1 FROM ${tx.A}webhook_deliveries b WHERE b.webhook_id = w.id AND b.state = 'pending' AND b.lease_until > $1)
-     ORDER BY d.next_at, d.id LIMIT $2`, [tx.ts(nowMs), n]);
+     ORDER BY w.id <= $3, w.id LIMIT $2`, [tx.ts(nowMs), n, (await tx.get(`SELECT last_webhook FROM ${tx.A}webhook_cursor WHERE id = 1`))?.last_webhook ?? 0]);
   if ((await backend.tx({}, due)).length === 0) return [];                            // (no write transaction every two seconds for nothing)
   return backend.tx({ write: true }, async (tx) => {
     const rows = await due(tx);
     for (const r of rows) await tx.run(`UPDATE ${tx.A}webhook_deliveries SET lease_until = $2, attempts = $3 WHERE id = $1`, [r.id, tx.ts(leaseMs), r.attempts]);
+    if (rows.length) await tx.run(`UPDATE ${tx.A}webhook_cursor SET last_webhook = $1 WHERE id = 1`, [rows.at(-1).webhook_id]);
     return rows;
   });
 }
@@ -1234,11 +1251,12 @@ export async function webhookResult(tx, r) {
                   WHERE id = $1 AND attempts = $2 AND state = 'pending'`, p);
 }
 
-// the history: what is older than the retention of its destination goes, and of the finished ones all but the newest `keep` of each destination
+// the history: the finished deliveries that ended longer ago than the retention of their destination go, and all but the newest `keep` of each destination.  What waits stays,
+// however old it is (the queue of a destination that is disabled).
 export async function webhookPrune(tx, nowMs, keep) {
   if (tx.dialect === 'pg') { await tx.get(`SELECT ${tx.A}webhook_prune($1, $2::integer) AS n`, [tx.ts(nowMs), keep]); return; }
   for (const w of await tx.all(`SELECT id, retention_days FROM ${tx.A}webhooks`)) {
-    await tx.run(`DELETE FROM ${tx.A}webhook_deliveries WHERE webhook_id = $1 AND created_at < $2`, [w.id, tx.ts(nowMs - w.retention_days * 86400000)]);
+    await tx.run(`DELETE FROM ${tx.A}webhook_deliveries WHERE webhook_id = $1 AND state <> 'pending' AND finished_at < $2`, [w.id, tx.ts(nowMs - w.retention_days * 86400000)]);
     await tx.run(`DELETE FROM ${tx.A}webhook_deliveries WHERE id IN (SELECT id FROM ${tx.A}webhook_deliveries WHERE webhook_id = $1 AND state <> 'pending' ORDER BY id DESC LIMIT -1 OFFSET $2)`, [w.id, keep]);
   }
 }

@@ -28,7 +28,10 @@ check (6). Section 6 also has the roll back.
   refused, and no policy lists it. Applying `db/karidns_ext.pgsql.sql` / `db/karidns_auth.sqlite3.sql` of 0.8 takes ZONEMD out of the policies that list it (the
   policy `all-types` of `karidns-webadmin --create-admin` does). A ZONEMD comes from `karidns-signer` (`zonemd`) or from a zone file (`karidns-zone import`).
 - **The WebAdmin** has three new tables (webhooks): apply `db/karidns_ext.pgsql.sql` and `db/karidns_api_role.pgsql.sql`, or `db/karidns_auth.sqlite3.sql` on the auth file,
-  before the new version starts; `karidns-webadmin --check` names a missing table.
+  before the new version starts; `karidns-webadmin --check` names a missing table. PostgreSQL: the file also makes the index `audit_log_xid_idx` on
+  `karidns_auth.audit_log`, and while it is made, writes to that table wait, and with them every audited change of a zone: a moment, but longer with an audit log of
+  many millions of rows. To avoid the wait, make it before, with `psql` as the owner:
+  `CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_log_xid_idx ON karidns_auth.audit_log (xid)`.
 - **New RSA keys** have 2048 to 4096 bits: a request for another size fails (the API refuses it).
 
 ## From 0.7.0 to 0.7.1

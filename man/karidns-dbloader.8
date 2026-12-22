@@ -2367,11 +2367,13 @@ secret as \fB<redacted>\fR.
 \fIWhere:\fR \fBkaridns_auth\fR / the auth file
 .br
 \fIWhat it holds:\fR The queue and the history of the deliveries (0.8), one row
-per event and webhook, and the place in the audit log up to which the events
-were read (PostgreSQL: a transaction number, so that no transaction that commits
-late is missed; SQLite3: the id of a row). Both change in one transaction. Not
-audited. \fBPostgreSQL: the API role can only read the deliveries (a global
-master's session)\fR; the service calls the SECURITY DEFINER functions
+per event and webhook (what a full queue did not take: one row for all of it),
+and the place in the audit log up to which the events were read (PostgreSQL: a
+transaction number, so that no transaction that commits late is missed; SQLite3:
+the id of a row), with the webhook that had the last turn
+(\fBlast_webhook\fR). An event is queued in the transaction that moves the
+place. Not audited. \fBPostgreSQL: the API role can only read the deliveries (a
+global master's session)\fR; the service calls the SECURITY DEFINER functions
 \fBwebhook_poll\fR, \fBwebhook_targets\fR, \fBwebhook_enqueue\fR,
 \fBwebhook_claim\fR, \fBwebhook_result\fR and \fBwebhook_prune\fR. A version 3
 database or auth file made before 0.8 gets the three tables when

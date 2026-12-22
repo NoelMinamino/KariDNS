@@ -53,7 +53,7 @@ check-conninfo-file = /usr/local/etc/karidns/check.conninfo
 # A session ends after session-idle without a request (each user may choose a shorter time on its account screen; this stays the longest), and after session-max.
 # session-idle = 30m
 # session-max = 12h
-# The AES key that wraps the TOTP secrets in the database (64 hex digits, mode 0600); made at the first start.  Keep it with the backups.  A new key, with the
+# The AES key that wraps the TOTP secrets and the webhook secrets in the database (64 hex digits, mode 0600); made at the first start.  Keep it with the backups.  A new key, with the
 # secrets wrapped again: karidns-webadmin --rotate-totp-key (the service stopped; the old key stays in totp.key.old until you delete it).
 # totp-key-file = /var/db/karidns-webadmin/totp.key
 # Login attempts a minute (per address and per user name); requests a second and writes a second (per principal).
@@ -72,6 +72,15 @@ check-conninfo-file = /usr/local/etc/karidns/check.conninfo
 # The records a zone text or a change set of one request may hold (1 to 10000000; karidns-zone apply --max-records refuses more before it parses them;
 # a dry run costs some kilobytes of memory a record).
 # max-input-records = 20000
+
+# --- webhooks ----------------------------------------------------------------------------------------------------------------------------
+# Global masters make them through the API (docs/karidns-api.md, WEBHOOKS).  They are sent to public addresses only; the exceptions are here: host names, addresses
+# and networks, separated by commas.  Keep the list short: every global master can make the service connect to what is in it.
+# webhook-allow = hook.internal.example, 10.1.0.0/16
+# Plain http to the entries of webhook-allow (never to others).
+# webhook-allow-http = no
+# Deliveries that may wait for one webhook (1 to 100000); events beyond them are not sent, only counted.
+# webhook-queue = 1000
 
 # --- the web interface -------------------------------------------------------------------------------------------------------------------
 # The files of the web interface are read once at the start and served under / and /ui/ (no login is needed for them).  `no` serves only /api/v1/.

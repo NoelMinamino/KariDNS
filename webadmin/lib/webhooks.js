@@ -2,7 +2,7 @@
 //
 //   poll()      reads what the audit log has since the cursor, makes the events, writes one delivery per event and destination and moves the cursor: one transaction, so an
 //               event is neither lost nor queued twice when the process dies.
-//   dispatch()  takes the deliveries that are due (at most 4 at a time, one per destination) and sends them.  An attempt is counted when it is taken; when the process dies in
+//   dispatch()  takes the deliveries that are due (at most 4 at a time, one per destination, the destinations in turn) and sends them.  An attempt is counted when it is taken; when the process dies in
 //               it, the lease ends and it is made again: at least once, so a receiver compares the event id (X-KariDNS-Delivery).
 //
 // The database decides who takes what (store.js webhook*), so two processes on one PostgreSQL database share the work.
@@ -17,6 +17,7 @@ import * as S from './store.js';
 
 export const EVENT_TYPES = ['zone.created', 'zone.changed', 'zone.deleted', 'zone.changed_outside'];
 export const TEST_TYPE = 'webhook.test';
+export const OVERFLOW_TYPE = 'webhook.overflow';         // never sent: the row of the history that says how many events a full queue did not take
 export const SECRET_KIND = 'webhook';                   // the associated data of the wrapped secret (crypto.js wrapSecret)
 
 const POLL_MS = 2000;
@@ -61,6 +62,8 @@ export function makeEvent(type, group, dataset, id = crypto.randomUUID()) {
 }
 
 export const testEvent = (webhook, nowMs, id = crypto.randomUUID()) => ({ id, type: TEST_TYPE, zone: null, body: JSON.stringify({ api: 1, id, type: TEST_TYPE, time: iso(nowMs), webhook: { id: webhook.id, name: webhook.name } }) });
+
+const overflowEvent = (webhookId, dropped, nowMs, id = crypto.randomUUID()) => ({ id, type: OVERFLOW_TYPE, body: JSON.stringify({ api: 1, id, type: OVERFLOW_TYPE, time: iso(nowMs), webhook: { id: webhookId }, dropped }) });
 
 // One POST.  -> { status } when there was an answer (whatever it says), or { error }.  A redirect is an answer like any other: it is never followed.  Nothing of the answer
 // but its status is kept (a destination must not become a way to read what a server inside says).
@@ -113,6 +116,7 @@ export class WebhookWorker {
     this.pruned = -Infinity;
     this.said = null;
     this.unaudited = false;
+    this.dropped = new Map();                           // destination -> events its full queue did not take, not recorded yet
   }
 
   guard() {
@@ -138,7 +142,14 @@ export class WebhookWorker {
   async tick() {
     const { app } = this;
     try {
-      while (await this.poll()) if (this.stopped) return;
+      try {
+        while (await this.poll()) {
+          if (this.stopped) return;
+          await this.dispatch();                        // (a long log must not fill the queues while nothing is sent)
+        }
+      } finally {
+        await this.recordDropped();
+      }
       if (app.now() - this.pruned >= PRUNE_MS) {
         await app.backend.tx({ write: true }, (tx) => S.webhookPrune(tx, app.now(), HISTORY_MAX));
         this.pruned = app.now();
@@ -158,7 +169,7 @@ export class WebhookWorker {
     if (news.unaudited && !this.unaudited) app.log.warn('webhooks: the zone file has no audit triggers, so no change of a zone is seen: apply db/karidns_audit.sqlite3.sql to it');
     this.unaudited = news.unaudited;
     if (!news.any) return false;
-    let full = 0;
+    const dropped = new Map();
     const more = await app.backend.tx({ write: true }, async (tx) => {
       const r = await S.webhookPoll(tx, news);
       const items = [];
@@ -167,23 +178,35 @@ export class WebhookWorker {
         const ds = app.datasetOfSchema(g.data_schema);
         if (!ds) continue;                              // a schema of the database this service does not serve
         for (const type of eventsOf(g)) {
-          const ev = makeEvent(type, g, ds.name);
+          let ev;
           for (const t of targets) {
             if (!t.events.includes(type) || (g.signer && !t.include_signer)) continue;
-            const room = t.pending < app.settings['webhook-queue'];
-            if (room) t.pending++; else full++;
-            items.push({ webhook_id: t.id, event_id: ev.id, type, zone: ev.zone, body: ev.body, state: room ? 'pending' : 'failed', error: room ? null : 'not sent: the queue of this destination was full (webhook-queue)', at: app.now() });
+            if (t.pending >= app.settings['webhook-queue']) { dropped.set(t.id, (dropped.get(t.id) ?? 0) + 1); continue; }
+            t.pending++;
+            ev ??= makeEvent(type, g, ds.name);
+            items.push({ webhook_id: t.id, event_id: ev.id, type, zone: ev.zone, body: ev.body, state: 'pending', error: null, at: app.now() });
           }
         }
       }
       await S.webhookEnqueue(tx, items);
       return r.more;
     });
-    if (full) {
-      app.log.warn(`webhooks: ${full} event(s) were not sent, the queue of their destination was full (webhook-queue = ${app.settings['webhook-queue']}); they are in its history as failed`);
-      this.pruned = -Infinity;                          // (the history has its own bound: now, not in ten minutes)
-    }
+    for (const [id, n] of dropped) this.dropped.set(id, (this.dropped.get(id) ?? 0) + n);
     return more;
+  }
+
+  // What the full queues did not take since the last call: one failed row for each destination and one line in the log, with the numbers.  Not a row per event: an import of a
+  // million zones would write as many for each destination.  (Kept for the next tick when the database is away.)
+  async recordDropped() {
+    const { app, dropped } = this;
+    if (dropped.size === 0) return;
+    const now = app.now();
+    await app.backend.tx({ write: true }, (tx) => S.webhookEnqueue(tx, [...dropped].map(([id, n]) => {
+      const ev = overflowEvent(id, n, now);
+      return { webhook_id: id, event_id: ev.id, type: ev.type, zone: null, body: ev.body, state: 'failed', error: `not sent: the queue of this destination was full (webhook-queue): ${n} event(s)`, at: now };
+    })));
+    app.log.warn(`webhooks: ${[...dropped.values()].reduce((a, n) => a + n)} event(s) were not sent, the queue of their destination was full (webhook-queue = ${app.settings['webhook-queue']}): ${[...dropped].map(([id, n]) => `${n} to destination ${id}`).join(', ')}`);
+    dropped.clear();
   }
 
   // (one claim at a time: two at once would both count the same free places)
@@ -205,8 +228,9 @@ export class WebhookWorker {
 
   launch(d) {
     this.running++;
-    // (the next delivery of this destination, and whoever waits for the free place, need not wait for the timer)
-    const p = this.deliver(d).finally(() => { this.running--; }).then(() => this.dispatch())
+    // (the next delivery of this destination, and whoever waits for the free place, need not wait for the timer.  The event loop has its turn before the place is free: attempts
+    // that fail without a connection, as when no secret opens, would hold it until the queues are empty)
+    const p = this.deliver(d).finally(async () => { await new Promise(setImmediate); this.running--; }).then(() => this.dispatch())
       .catch((e) => this.app.log.warn(`webhooks: delivery ${d.event_id}: ${e.message}`)).then(() => { this.busy.delete(p); });
     this.busy.add(p);
   }

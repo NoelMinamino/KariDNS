@@ -68,6 +68,7 @@ const handler = (tls) => (req, res) => {
     const n = got.filter((g) => g.path === req.url).length;
     got.push({ path: req.url, tls, h: req.headers, body, event: JSON.parse(body), at: Date.now() });
     const [status, headers] = (answers.get(req.url) ?? (() => [200]))(n);
+    if (!status) return;                                // (a receiver that hangs)
     res.writeHead(status, headers);
     res.end('thank you');
   });
@@ -183,9 +184,25 @@ UPDATE records SET content = 'ns1.example.test hostmaster.example.test 200000000
   const full = await hook('full', `${H}/full`, { retry_seconds: 3600, events: ['zone.created'] });
   answers.set('/full', () => [500]);
   sql(`INSERT INTO domains (name, type) VALUES ${[1, 2, 3, 4, 5].map((i) => `('q${i}.test', 'NATIVE')`).join(', ')};`);
-  const q = await waitFor('five events are in the queue or the history', async () => { const d = await deliveries(full.id); return d.length === 5 ? d : null; });
-  eq('three wait, two are failed without an attempt', [q?.filter((d) => d.state === 'pending').length, q?.filter((d) => d.state === 'failed' && d.attempts === 0 && /queue of this destination was full/.test(d.error)).length], [3, 2]);
+  const q = await waitFor('the queue is full', async () => { const d = await deliveries(full.id); return d.length >= 4 ? d : null; });
+  const over = q?.filter((d) => d.state === 'failed');
+  eq('three wait; one failed row, without an attempt, says that two were not sent', [q?.filter((d) => d.state === 'pending').length, over?.map((d) => [d.type, d.zone, d.attempts, d.event.dropped, /queue of this destination was full/.test(d.error)])],
+    [3, [['webhook.overflow', null, 0, 2, true]]]);
   eq('the webhook is deleted, and its deliveries with it', [(await admin('DELETE', `/webhooks/${full.id}`)).status, sql(`SELECT count(*) FROM ${A}webhook_deliveries WHERE webhook_id = ${full.id};`, env.IT_AUTH_SQL)], [204, '0']);
+
+  console.log('-- four receivers that hang, each with a full queue, and one that answers');
+  const hang = [];
+  for (const i of [1, 2, 3, 4]) { hang.push(await hook(`hang${i}`, `${H}/hang${i}`, { retry_seconds: 3600, events: ['zone.created'] })); answers.set(`/hang${i}`, () => [0]); }
+  const hung = () => got.filter((g) => g.path.startsWith('/hang'));
+  sql(`INSERT INTO domains (name, type) VALUES ${[1, 2, 3].map((i) => `('s${i}.test', 'NATIVE')`).join(', ')};`);
+  await waitFor('every place is taken by one that hangs', () => hung().length >= 4);
+  const well = await hook('well', `${H}/well`, { events: ['zone.changed_outside'] });
+  outside(79);
+  await waitFor('the one that answers has its event', () => at('/well').length > 0, 60);
+  const before = got.slice(0, got.findIndex((g) => g.path === '/well')).filter((g) => g.path.startsWith('/hang')).length;
+  // (four run, and three of the next turn may be started together with it; without turns all twelve come first)
+  check('...in the next turn, not after everything that waited longer', before >= 4 && before <= 7, () => `${before} requests to the others came before it`);
+  for (const h of [...hang, well]) eq(`the webhook ${h.id} is deleted`, (await admin('DELETE', `/webhooks/${h.id}`)).status, 204);
 
   console.log('-- the secrets at rest and in the audit log');
   const log = PG ? "karidns_auth.audit_log WHERE table_name = 'webhooks'" : "karidns_auth_audit WHERE table_name = 'webhooks'";

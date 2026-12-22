@@ -1030,8 +1030,9 @@ what is in it.
 environment of the service.
 .IP \(bu 2
 \fB\fBwebhook\-queue\fB\fR (default 1000) bounds what waits for one receiver
-that does not answer; what comes after that is recorded as \fBfailed\fR and not
-sent.
+that does not answer; what comes after that is not sent, and one \fBfailed\fR
+row of the type \fBwebhook.overflow\fR in its deliveries says how many events
+that were.
 .IP \(bu 2
 \fBSQLite3\fR needs the audit triggers (\fBdb/karidns_audit.sqlite3.sql\fR on
 the zone file).
@@ -1122,7 +1123,8 @@ the receiver did not answer with a 2xx status in time; the delivery is
 \fBfailed\fR
 .TP 8
 \fBwebhooks: N event(s) were not sent, the queue of their destination was full ...\fR
-a receiver has been away for long; \fBwebhook\-queue\fR
+a receiver has been away for long, or many zones changed at once; the line has
+the number for each destination; \fBwebhook\-queue\fR
 .SS What to watch
 .IP \(bu 2
 \fBGET /api/v1/health\fR (no login): 200, or 503 when the database does not
