@@ -83,7 +83,7 @@ done
 for z in example other signed; do
     "$ZONE" import --no-config --sqlite3 "$DB" "$z.test" "$T/$z.test.zone" > "$T/import.out" 2>&1 && ok "$z.test is imported" || bad "import of $z" "$(cat "$T/import.out")"
 done
-sqlite3 "$DB" "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains WHERE name = 'signed.test'"
+sqlite3 -cmd ".timeout 10000" "$DB" "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains WHERE name = 'signed.test'"
 # the zone of the round trip (the text form of the records, item F): every kind of RDATA whose text is not its stored form
 "$ZONE" import --no-config --sqlite3 "$DB" rt.test "$ROOT/webadmin/test/rt.test.zone" > "$T/import.out" 2>&1 && ok "rt.test (the round trip zone) is imported" || bad "import of rt.test" "$(cat "$T/import.out")"
 chmod 666 "$DB"*
@@ -175,7 +175,7 @@ if [ "$BIG" -gt 0 ]; then
 fi
 # many zones, for the cost of the search in the zone list (zones with no records: the server was told nothing about them); ZONES=10000 for the measurement
 if [ "$ZONES" -gt 0 ]; then
-    awk -v n="$ZONES" 'BEGIN { print "BEGIN;"; for (i = 0; i < n; i++) printf "INSERT INTO domains (name, type) VALUES (\x27z%04d.bulk.test\x27, \x27NATIVE\x27);\n", i; print "COMMIT;" }' | sqlite3 "$DB" && ok "$ZONES empty zones are in the database" || bad "the empty zones"
+    awk -v n="$ZONES" 'BEGIN { print "BEGIN;"; for (i = 0; i < n; i++) printf "INSERT INTO domains (name, type) VALUES (\x27z%04d.bulk.test\x27, \x27NATIVE\x27);\n", i; print "COMMIT;" }' | sqlite3 -cmd ".timeout 10000" "$DB" && ok "$ZONES empty zones are in the database" || bad "the empty zones"
     chmod 666 "$DB"*
 fi
 

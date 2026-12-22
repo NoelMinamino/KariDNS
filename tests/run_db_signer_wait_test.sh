@@ -83,11 +83,11 @@ www A $3
 EOF
 }
 DB="$T/db/s.db"
-sq() { sqlite3 "$DB" "$@"; chmod 666 "$DB"* 2>/dev/null; }
+sq() { sqlite3 -cmd ".timeout 10000" "$DB" "$@"; chmod 666 "$DB"* 2>/dev/null; }
 newdb() { rm -f "$DB" "$DB-wal" "$DB-shm"; sqlite3 "$DB" < tests/db/pdns_schema.sqlite3.sql > /dev/null; sqlite3 "$DB" < db/karidns_ext.sqlite3.sql; chmod 666 "$DB"; }
 addz() {   # addz NAME SERIAL ADDRESS
     mkzone "$1" "$2" "$3"
-    ./tests/db/zone2sql --dialect sqlite3 "$T/z/$1.zone" 2>/dev/null | sqlite3 "$DB"
+    ./tests/db/zone2sql --dialect sqlite3 "$T/z/$1.zone" 2>/dev/null | sqlite3 -cmd ".timeout 10000" "$DB"
     chmod 666 "$DB"*
 }
 # a signed zone (an NSEC chain, fake signatures) in the presigned layout, with the signer's metadata
@@ -113,8 +113,8 @@ ns1 IN RRSIG NSEC 8 3 300 20350101000000 20250101000000 12345 $zn. AwEAAcvPyrbeM
 www IN RRSIG A 8 3 300 20350101000000 20250101000000 12345 $zn. AwEAAcvPyrbeMXE2CxVFJhnpJAWoJJJMiqpbRVvIgN0o
 www IN RRSIG NSEC 8 3 300 20350101000000 20250101000000 12345 $zn. AwEAAcvPyrbeMXE2CxVFJhnpJAWoJJJMiqpbRVvIgN0o
 EOF
-    ./tests/db/zone2sql --dialect sqlite3 "$T/z/$zn.zone" 2>/dev/null | sqlite3 "$DB"
-    sqlite3 "$DB" "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains WHERE name = '$zn'"
+    ./tests/db/zone2sql --dialect sqlite3 "$T/z/$zn.zone" 2>/dev/null | sqlite3 -cmd ".timeout 10000" "$DB"
+    sqlite3 -cmd ".timeout 10000" "$DB" "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains WHERE name = '$zn'"
     chmod 666 "$DB"*
 }
 bump() {   # bump NAME OLD NEW: the serial of the SOA, and the address of www, are changed
@@ -300,7 +300,7 @@ stop_server
 newdb
 addz plain.test 10 192.0.2.10
 addsigned sg7.test 1 192.0.2.90
-sq "SELECT 'DROP TRIGGER ' || name || ';' FROM sqlite_master WHERE type = 'trigger' AND (name LIKE 'karidns_trg_%' OR name LIKE 'karidns_changes_%')" | sqlite3 "$DB"
+sq "SELECT 'DROP TRIGGER ' || name || ';' FROM sqlite_master WHERE type = 'trigger' AND (name LIKE 'karidns_trg_%' OR name LIKE 'karidns_changes_%')" | sqlite3 -cmd ".timeout 10000" "$DB"
 sq "DROP TABLE karidns_changes"
 conf ""
 start_server

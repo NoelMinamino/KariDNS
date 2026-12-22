@@ -47,13 +47,13 @@ names() {
 lists() { # lists TEXT GOT WANTED
     if cmp -s "$2" "$3"; then pass "$1 ($(wc -l < "$3" | tr -d ' '))"; else fail "$1:"; diff "$3" "$2" | head -20; fi
 }
-[ "$(wc -l < "$W/expected.W")" -ge 35 ] && [ "$(wc -l < "$W/expected.D")" -ge 30 ] || fail "the configuration was not read as expected"
+[ "$(wc -l < "$W/expected.W")" -ge 70 ] && [ "$(wc -l < "$W/expected.D")" -ge 30 ] || fail "the configuration was not read as expected"
 
 "$KARICHECK" conf "$W/n.conf" > "$W/kc.out" 2>&1; same "karicheck conf accepts the configuration" $? 0
 names "$W/kc.out" > "$W/got"
 lists "karicheck: one warning for each W line, none for a D line" "$W/got" "$W/expected.W"
 same "karicheck: no other warning" "$(grep -c 'WARNING' "$W/kc.out")" "$(wc -l < "$W/expected.W" | tr -d ' ')"
-same "karicheck says what BIND itself calls deprecated, obsolete or experimental" "$(grep -c 'BIND 9.20 calls it' "$W/kc.out")" 16
+same "karicheck says what BIND itself calls deprecated, obsolete or experimental" "$(grep -c 'BIND 9.20 calls it' "$W/kc.out")" 49
 
 "$KARIDNS" -f "$W/n.conf" > "$W/term" 2>&1 < /dev/null &
 PID=$!

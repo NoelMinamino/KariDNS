@@ -4444,7 +4444,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   if (not_ready_zone && qdcount == 1) {
     /* D1a: the zone is in the directory and its data is not in memory, and the caller cannot wait for it (or has waited in vain).  After the
      * checks of the message above (a malformed request is still a FORMERR), before any work on the zone.  The answer is an error answer of that
-     * zone for rate limiting (the global limits), and goes through the TSIG handling of the caller like every other answer: signed with the
+     * zone for rate limiting (the limits of the client's view, else those of options { }), and goes through the TSIG handling of the caller like every other answer: signed with the
      * key of a verified request, RFC 8945 5.3 (the request given here has the TSIG record taken off, 5.2). */
     const char *nr_name = zref_name(not_ready_zone);
     if (!not_ready_zone->el && nr_name) {

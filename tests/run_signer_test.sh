@@ -68,7 +68,7 @@ mkdir "$T/db" "$T/work"; chmod 700 "$T/work"
 DB="$T/db/p.sqlite3"
 sqlite3 "$DB" < tests/db/pdns_schema.sqlite3.sql > /dev/null && sqlite3 "$DB" < db/karidns_ext.sqlite3.sql || { echo "  [FAIL] cannot create the schema"; exit 1; }
 kari_share_sqlite "$DB"
-dbq() { sqlite3 "$DB" "$1"; _rc=$?; kari_share_sqlite "$DB"*; return $_rc; }
+dbq() { sqlite3 -cmd ".timeout 10000" "$DB" "$1"; _rc=$?; kari_share_sqlite "$DB"*; return $_rc; }
 asu() { "$@"; }
 ZONE_BIN="$ROOT/karidns-zone"
 ZI="$ZONE_BIN"

@@ -105,10 +105,10 @@ if [ "$SIGNER_DB" = pg ]; then
     pg_conninfo_file "$T/ci"
     DBSTMT() { printf 'driver postgresql; conninfo-file "%s"; loader-user "%s";' "$T/ci" "$PG_AS"; }
 else
-    sq() { sqlite3 "$DB" "$1"; chmod 666 "$DB"* 2>/dev/null; }
-    sqv() { sqlite3 "$DB" "$1"; }
+    sq() { sqlite3 -cmd ".timeout 10000" "$DB" "$1"; chmod 666 "$DB"* 2>/dev/null; }
+    sqv() { sqlite3 -cmd ".timeout 10000" "$DB" "$1"; }
     newdb() { rm -f "$DB" "$DB-wal" "$DB-shm"; sqlite3 "$DB" < tests/db/pdns_schema.sqlite3.sql > /dev/null; sqlite3 "$DB" < db/karidns_ext.sqlite3.sql; chmod 666 "$DB"; }
-    loadz() { ./tests/db/zone2sql --dialect sqlite3 "$T/z/$1.zone" 2>/dev/null | sqlite3 "$DB"; chmod 666 "$DB"*; }
+    loadz() { ./tests/db/zone2sql --dialect sqlite3 "$T/z/$1.zone" 2>/dev/null | sqlite3 -cmd ".timeout 10000" "$DB"; chmod 666 "$DB"*; }
     NOW="CAST(strftime('%s','now') AS INTEGER)"
     TS() { printf '%s' "$1"; }
     SERIES() { printf 'WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < %s) SELECT i FROM n' "$(($1 - 1))"; }
@@ -146,7 +146,7 @@ long_writer() {
     if [ "$SIGNER_DB" = pg ]; then
         { echo "BEGIN;"; echo "$1"; while [ ! -e "$T/go" ]; do sleep 0.1; done; echo "COMMIT;"; } | psql -X -q -v ON_ERROR_STOP=1 "$PGC" -f - > "$T/lw.out" 2>&1 &
     else
-        { echo "BEGIN;"; echo "$1"; while [ ! -e "$T/go" ]; do sleep 0.1; done; echo "COMMIT;"; } | sqlite3 "$DB" > "$T/lw.out" 2>&1 &
+        { echo "BEGIN;"; echo "$1"; while [ ! -e "$T/go" ]; do sleep 0.1; done; echo "COMMIT;"; } | sqlite3 -cmd ".timeout 10000" "$DB" > "$T/lw.out" 2>&1 &
     fi
     LW=$!
 }

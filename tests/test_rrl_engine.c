@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 
 #include "dns_wire.h"
+#include "dns_utils.h"
 #include "dns_rrl.h"
 #include "dns_siphash.h"
 #include "dns_cidr.h"
@@ -518,6 +519,15 @@ static int scope_burst(const char *ip, uint64_t scope, const char *name, const r
     return ok;
 }
 
+/* OK answers passed since T0 (dns_mono_ms(), the clock rrl_check_key() reads) from accounts that had WANT left: exactly WANT, and only when the host held this process
+ * up may what came back in that time (RATE a second) have passed too */
+static bool passed(int ok, int want, uint32_t rate, int64_t t0) {
+    const int64_t back = (dns_mono_ms() - t0) * (int64_t)rate / 1000;
+    if (ok >= want && ok <= want + back) return true;
+    printf("  %d answers passed, want %d (and at most %lld that came back)\n", ok, want, (long long)back);
+    return false;
+}
+
 static void test_rrl_view_scope(void) {
     printf("[TEST] RRL: every view counts apart...\n");
     /* the scope: of the name, as config_find_view() compares it; so a reload that moves or adds views keeps the accounts */
@@ -530,10 +540,13 @@ static void test_rrl_view_scope(void) {
     two.responses_per_second = 2;
     const char *ip = "198.51.100.9", *q = "scope.example.test";
     /* a flood in one view leaves the same client, name and type of the other view, and of no view, untouched */
-    assert(scope_burst(ip, a, q, &five, 100) == 5);
-    assert(scope_burst(ip, a, q, &five, 10) == 0);
-    assert(scope_burst(ip, b, q, &two, 100) == 2);            /* with this view's own limits */
-    assert(scope_burst(ip, 0, q, &five, 100) == 5);
+    int64_t t0 = dns_mono_ms();
+    assert(passed(scope_burst(ip, a, q, &five, 200), 5, 5, t0));
+    assert(scope_burst(ip, a, q, &five, 10) == 0);            /* (195 below zero: for 39 s) */
+    t0 = dns_mono_ms();
+    assert(passed(scope_burst(ip, b, q, &two, 100), 2, 2, t0));      /* with this view's own limits */
+    t0 = dns_mono_ms();
+    assert(passed(scope_burst(ip, 0, q, &five, 100), 5, 5, t0));
     assert(scope_burst(ip, a, q, &off, 100) == 100);          /* rate-limit { } without a number: no limit */
     /* a new configuration for the view (a reload): the account goes on under the new limits, the name has it, not the position */
     assert(scope_burst(ip, rrl_view_scope("Inside"), q, &two, 10) == 0);
@@ -543,8 +556,9 @@ static void test_rrl_view_scope(void) {
     ip = "198.51.101.9";
     int ok = 0;
     char name[32];
-    for (int i = 0; i < 20; i++) { snprintf(name, sizeof(name), "n%d.all.test", i); ok += scope_ok(ip, a, name, &all); }
-    assert(ok == 3);
+    t0 = dns_mono_ms();
+    for (int i = 0; i < 200; i++) { snprintf(name, sizeof(name), "n%d.all.test", i); ok += scope_ok(ip, a, name, &all); }      /* (197 below zero: for 65 s) */
+    assert(passed(ok, 3, 3, t0));
     struct sockaddr_in c = { .sin_family = AF_INET };
     assert(inet_pton(AF_INET, ip, &c.sin_addr) == 1);
     rrl_key_t ka = { .cls = RRL_RESP_NOERROR, .name = "x.all.test", .qtype = 1, .qclass = 1, .scope = a }, kb = ka;
@@ -555,11 +569,16 @@ static void test_rrl_view_scope(void) {
     /* a full table: a flood of one view (more keys than buckets) may evict the accounts of another (one fixed table: no memory is asked for), and a key that
      * was evicted starts again; both views still limit afterwards */
     ip = "198.51.102.9";
-    assert(scope_burst(ip, b, "keep.test", &two, 10) == 2);
+    t0 = dns_mono_ms();
+    assert(passed(scope_burst(ip, b, "keep.test", &two, 200), 2, 2, t0));
     for (int i = 0; i < 400000; i++) { snprintf(name, sizeof(name), "f%d.test", i); (void)scope_ok(ip, a, name, &five); }
-    assert(scope_burst(ip, b, "keep.test", &two, 10) <= 2);
+    t0 = dns_mono_ms();
+    ok = scope_burst(ip, b, "keep.test", &two, 200);          /* the account is still there, or was evicted and starts again */
+    assert(ok == 0 || passed(ok, 2, 2, t0));
     assert(scope_burst(ip, b, "keep.test", &two, 10) == 0);
-    assert(scope_burst(ip, a, "f399999.test", &five, 20) == 4);
+    t0 = dns_mono_ms();
+    ok = scope_ok(ip, a, "last.test", &five);
+    assert(passed(ok + scope_burst(ip, a, "last.test", &five, 20), 5, 5, t0));
     printf("  -> per-view accounts passed.\n");
 }
 

@@ -5126,13 +5126,13 @@ static const char *const k_bind_zone_options[] = {
 };
 
 static const char *const k_bind_view_options[] = {
-  "allow-new-zones", "allow-notify", "allow-query", "allow-query-cache", "allow-query-cache-on", "allow-query-on", "allow-recursion",
+  "allow-new-zones", "allow-notify", "allow-proxy", "allow-proxy-on", "allow-query", "allow-query-cache", "allow-query-cache-on", "allow-query-on", "allow-recursion",
   "allow-recursion-on", "allow-transfer", "allow-update", "allow-update-forwarding", "also-notify", "attach-cache",
   "auth-nxdomain", "auto-dnssec", "cache-file", "check-dup-records", "check-integrity", "check-mx", "check-mx-cname", "check-names",
   "check-sibling", "check-spf", "check-srv-cname", "check-wildcard", "clients-per-query", "deny-answer-addresses",
   "deny-answer-aliases", "dialup", "disable-algorithms", "disable-ds-digests", "disable-empty-zone", "dns64", "dns64-contact",
-  "dns64-server", "dnskey-sig-validity", "dnsrps-enable", "dnsrps-options", "dnssec-accept-expired", "dnssec-enable", "dnssec-loadkeys-interval", "dnssec-lookaside", "dnssec-must-be-secure",
-  "dnssec-policy", "dnssec-validation", "dnstap", "dual-stack-servers", "edns-udp-size", "empty-contact", "empty-server",
+  "dns64-server", "dnskey-sig-validity", "dnsrps-enable", "dnsrps-options", "dnssec-accept-expired", "dnssec-dnskey-kskonly", "dnssec-enable", "dnssec-loadkeys-interval", "dnssec-lookaside", "dnssec-must-be-secure",
+  "dnssec-policy", "dnssec-secure-to-insecure", "dnssec-update-mode", "dnssec-validation", "dnstap", "dual-stack-servers", "edns-udp-size", "empty-contact", "empty-server",
   "empty-zones-enable", "fetch-quota-params", "fetches-per-server", "fetches-per-zone", "forward", "forwarders",
   "glue-cache", "inline-signing", "ipv4only-contact", "ipv4only-enable", "ipv4only-server", "ixfr-from-differences", "key", "key-directory", "lame-ttl", "lmdb-mapsize",
   "managed-keys", "masterfile-style", "match-destinations", "match-recursive-only", "max-cache-size", "max-cache-ttl", "max-clients-per-query",
@@ -5154,7 +5154,7 @@ static const char *const k_bind_view_options[] = {
 /* 0.7.1: the options of these lists that an ordinary configuration may have, that BIND 9.20 takes without a message, and whose missing effect changes neither
  * the answers nor who may do what (checked against the 9.20 ARM and lib/isccfg/namedconf.c of 9.20.31).  They are named at debug 1 (conf_debug_loc()).
  * Not here, so still a warning: what changes answers, safety or what the operator gets (allow-new-zones, dnssec-policy, response-policy, sortlist,
- * rrset-order, no-case-compress, notify-defer, checkds, ...), and what BIND 9.20 itself warns about (deprecated, obsolete, experimental: bind_stance()) or no
+ * rrset-order, no-case-compress, notify-defer, checkds, max-query-restarts: the length of a CNAME chain, ...), and what BIND 9.20 itself warns about (deprecated, obsolete, experimental: bind_stance()) or no
  * longer takes.  Four are here for one of their values only (k_bind_loud_values).  trust-anchors is a top-level statement too. */
 static const char *const k_bind_quiet_options[] = {
   /* resolving, its cache, DNSSEC validation, the empty zones of a resolver, the files it writes at run time */
@@ -5163,7 +5163,7 @@ static const char *const k_bind_quiet_options[] = {
   "dnssec-accept-expired", "dnssec-validation", "dual-stack-servers", "dump-file", "edns-udp-size", "empty-contact", "empty-server",
   "empty-zones-enable", "fetch-quota-params", "fetches-per-server", "fetches-per-zone", "forward", "forwarders", "ipv4only-contact", "ipv4only-enable",
   "ipv4only-server", "lame-ttl", "managed-keys-directory", "max-cache-size", "max-cache-ttl", "max-clients-per-query", "max-ncache-ttl",
-  "max-query-count", "max-query-restarts", "max-recursion-depth", "max-recursion-queries", "max-rsa-exponent-size", "max-stale-ttl", "memstatistics", "memstatistics-file", "min-cache-ttl", "min-ncache-ttl", "nta-lifetime", "nta-recheck", "prefetch",
+  "max-query-count", "max-recursion-depth", "max-recursion-queries", "max-rsa-exponent-size", "max-stale-ttl", "memstatistics", "memstatistics-file", "min-cache-ttl", "min-ncache-ttl", "nta-lifetime", "nta-recheck", "prefetch",
   "qname-minimization", "query-source", "query-source-v6", "recursing-file", "recursion", "recursive-clients", "request-nsid",
   "resolver-query-timeout", "resolver-use-dns64", "root-key-sentinel", "secroots-file", "send-cookie", "servfail-ttl", "session-keyalg",
   "session-keyfile", "session-keyname", "stale-answer-client-timeout", "stale-answer-enable", "stale-answer-ttl", "stale-cache-enable",
@@ -5194,12 +5194,17 @@ static const struct { const char *name; bool loud; } k_bind_loud_values[] = {
   { "recursion", true }, { "answer-cookie", false }, { "auth-nxdomain", true }, { "responselog", true },
 };
 
-/* What BIND 9.20 (named-checkconf 9.20.32) says itself about an option it still reads: the end of our warning, "" for the others. */
+/* What BIND 9.20 (named-checkconf 9.20.32) says itself about an option it still reads: the end of our warning, "" for the others.  The lists are the clauses of
+ * lib/isccfg/namedconf.c 9.20.32 with CFG_CLAUSEFLAG_DEPRECATED, _OBSOLETE and _EXPERIMENTAL, without max-zone-ttl, which this server has. */
 static const char *bind_stance(const char *key) {
-  static const char *const k_deprecated[] = { "dialup", "dnssec-must-be-secure", "heartbeat-interval", "managed-keys", "trusted-keys", NULL };
-  static const char *const k_experimental[] = { "max-validation-failures-per-fetch", "max-validations-per-fetch", NULL };
-  if (strcmp(key, "dnskey-sig-validity") == 0) return " (BIND 9.20 calls it obsolete)";
-  return name_in_list(k_deprecated, key) ? " (BIND 9.20 calls it deprecated)" : name_in_list(k_experimental, key) ? " (BIND 9.20 calls it experimental)" : "";
+  static const char *const k_deprecated[] = { "avoid-v4-udp-ports", "avoid-v6-udp-ports", "dialup", "dnssec-must-be-secure", "heartbeat-interval", "managed-keys",
+    "nxdomain-redirect", "sortlist", "tkey-gssapi-credential", "trusted-keys", "use-v4-udp-ports", "use-v6-udp-ports", NULL };
+  static const char *const k_obsolete[] = { "dnskey-sig-validity", "dnssec-dnskey-kskonly", "dnssec-secure-to-insecure", "dnssec-update-mode", "keep-response-order",
+    "sig-validity-interval", "tkey-domain", "update-check-ksk", NULL };
+  static const char *const k_experimental[] = { "allow-proxy", "allow-proxy-on", "max-validation-failures-per-fetch", "max-validations-per-fetch",
+    "sig0checks-quota", "sig0checks-quota-exempt", NULL };
+  return name_in_list(k_deprecated, key) ? " (BIND 9.20 calls it deprecated)" : name_in_list(k_obsolete, key) ? " (BIND 9.20 calls it obsolete)"
+         : name_in_list(k_experimental, key) ? " (BIND 9.20 calls it experimental)" : "";
 }
 
 /* Skips the rest of the statement `key`, an option of BIND that KariDNS does not implement.  true: an operator loses nothing by it (said at debug 1); false:
@@ -5334,13 +5339,35 @@ static int unknown_block_statement(token_ctx_t *ctx, const char *what, const cha
 /* `plugin query "<library>" [ { <text> } ];`, `dlz "<name>" { ... };` and `dyndb "<name>" "<library>" { <text> };` (BIND 9.20, lib/isccfg/namedconf.c: at the top
  * level and in view { }; BIND refuses them in options { } and zone { }, where `dlz "<name>";` is another statement).  KariDNS loads no code of others into the
  * server, so the statement is read as BIND reads it, skipped and named in a warning: what the module did to the answers does not happen.  The text in the braces is
- * the module's: only its braces, quotes and comments are looked at (an `include` in it opens nothing).  0, or -1 after an error was reported (a statement
+ * the module's, and an `include` in it opens nothing.  0, or -1 after an error was reported (a statement
  * that BIND would refuse too: a missing name, a block that does not end; and more than MODULE_TEXT_DEPTH_MAX levels of braces). */
 #define MODULE_TEXT_DEPTH_MAX 64
 static bool is_module_statement(const char *key) {
   return strcmp(key, "plugin") == 0 || strcmp(key, "dlz") == 0 || strcmp(key, "dyndb") == 0;
 }
-static int skip_module_text(token_ctx_t *ctx, const char *what) {   /* after the '{' */
+/* The text of plugin and dyndb, after the '{': bytes, not tokens (BIND: cfg_type_bracketed_text, lib/isc/lex.c lexstate_btext).  A brace counts unless a backslash
+ * stands before it (`\\` is a backslash); quotes, #, // and the C comment mean nothing here, so `uri "ldap://host";` is no comment and a brace in quotes counts. */
+static int skip_module_bytes(token_ctx_t *ctx, const char *what) {
+  config_file_frame_t *f = &ctx->stack[ctx->depth];
+  int depth = 1;
+  bool escaped = false;
+  for (; f->pos < f->len && f->src[f->pos] != '\0'; f->pos++) {
+    const char c = f->src[f->pos];
+    if (c == '}' && !escaped && --depth == 0) {
+      f->pos++;
+      return 0;
+    }
+    if (c == '{' && !escaped && ++depth > MODULE_TEXT_DEPTH_MAX) {
+      conf_error(ctx, what, "more than %d levels of braces", MODULE_TEXT_DEPTH_MAX);
+      return -1;
+    }
+    escaped = c == '\\' && !escaped;
+  }
+  conf_error(ctx, what, "the block is not closed (end of file)");
+  return -1;
+}
+/* The block of dlz, after the '{': statements of BIND itself (`database "...";`, `search no;`), read as tokens. */
+static int skip_module_tokens(token_ctx_t *ctx, const char *what) {
   int depth = 1;
   while (depth > 0) {
     conf_token_t tok = get_next_token(ctx);
@@ -5363,7 +5390,8 @@ static int parse_module_statement(token_ctx_t *ctx, const char *where, const cha
   const bool plugin = strcmp(key, "plugin") == 0;
   ctx_location(ctx, loc, sizeof(loc));
   snprintf(what, sizeof(what), "%s: %s", where, key);
-  const int nargs = strcmp(key, "dlz") == 0 ? 1 : 2;
+  const bool dlz = strcmp(key, "dlz") == 0;
+  const int nargs = dlz ? 1 : 2;
   for (int i = 0; i < nargs; i++) {
     conf_token_t tok = get_next_token(ctx);
     if (tok.type != TOKEN_STRING || !tok.value || (plugin && i == 0 && strcasecmp(tok.value, "query") != 0)) {
@@ -5378,7 +5406,7 @@ static int parse_module_statement(token_ctx_t *ctx, const char *where, const cha
   if (tok.type == TOKEN_LBRACE) {
     free_token(&tok);
     ctx->raw_text = true;
-    const int rc = skip_module_text(ctx, what);
+    const int rc = dlz ? skip_module_tokens(ctx, what) : skip_module_bytes(ctx, what);
     ctx->raw_text = false;
     if (rc != 0 || cfg_expect_semi(ctx, what, "'}'") != 0) return -1;
   } else if (!plugin || tok.type != TOKEN_SEMICOLON) {

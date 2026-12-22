@@ -1153,7 +1153,7 @@ typedef struct {
   char *dir_written;    // the directory statement as the configuration writes it (owned by parse_named_conf_ext), NULL = none
   const tsig_key_t *scope_keys; // the keys of the view whose statements are being checked after the parse (a name is defined when it is global or in this list)
   bool aml_port_ok;     // an address of the list being read may be followed by `port <n>` (rate-limit exempt-clients), which has no effect
-  bool raw_text;        // the tokens are the text of a BIND module's block (parse_module_statement()): the word `include` in it is not a statement
+  bool raw_text;        // the tokens are the block of BIND's dlz (parse_module_statement()): the word `include` in it is not a statement
 } token_ctx_t;
 
 /* options { directory } (BIND 9.20 ARM: "the working directory of the server"; every relative path is relative to it) is read once, when

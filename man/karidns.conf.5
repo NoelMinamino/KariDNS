@@ -1215,9 +1215,13 @@ with a warning that names the module (\fBkaridns.conf:12: view 'v': plugin
 did to the answers does not happen\fR (\fBfilter\-aaaa\fR filters nothing, the
 zones of a \fBdlz\fR or \fBdyndb\fR driver are not served). They are taken where
 BIND 9.20 takes them, at the top level and in \fBview\fR; in \fBoptions\fR they
-are errors, as in BIND. Of the text between the braces only braces, quotes and
-comments are looked at (an \fBinclude\fR in it opens no file). A missing name, a
-block that is not closed and more than 64 levels of braces are errors.
+are errors, as in BIND. The text between the braces of \fBplugin\fR and
+\fBdyndb\fR is read as BIND reads it: only braces count, also in quotes, unless
+a backslash stands before them, and \fB#\fR, \fB//\fR and \fB/*\fR begin no
+comment (\fBuri "ldap://ldap.example";\fR needs no care). The block of \fBdlz\fR
+has quotes and comments like the rest of the file. An \fBinclude\fR in either
+opens no file. A missing name, a block that is not closed and more than 64
+levels of braces are errors.
 .PP
 \fBWhat stays different from BIND.\fR \fBmax\-records\-per\-type\fR and
 \fBmax\-types\-per\-name\fR default to no limit here (BIND: 100; a value above
@@ -2617,11 +2621,13 @@ advice for ZFS. \fBkaricheck\fR does not print them. \fBrecursion yes\fR,
 options whose missing effect an operator can notice (\fBdnssec\-policy\fR,
 \fBinline\-signing\fR, \fBresponse\-policy\fR, \fBrrset\-order\fR,
 \fBallow\-new\-zones\fR, \fBno\-case\-compress\fR, \fBnotify\-defer\fR,
-\fBcheckds\fR, \fBauth\-nxdomain yes\fR, \fBresponselog yes\fR, ...) and options
-that BIND 9.20 itself warns about or refuses (\fBdnssec\-must\-be\-secure\fR,
-\fBmanaged\-keys\fR, \fBtrusted\-keys\fR, \fBmax\-validations\-per\-fetch\fR,
-\fBmax\-validation\-failures\-per\-fetch\fR, \fBdialup\fR,
-\fBdnskey\-sig\-validity\fR, ...; the warning says what BIND calls them) are
+\fBcheckds\fR, \fBmax\-query\-restarts\fR, \fBauth\-nxdomain yes\fR,
+\fBresponselog yes\fR, ...) and options that BIND 9.20 itself warns about or
+refuses (\fBdnssec\-must\-be\-secure\fR, \fBmanaged\-keys\fR,
+\fBtrusted\-keys\fR, \fBmax\-validations\-per\-fetch\fR,
+\fBmax\-validation\-failures\-per\-fetch\fR, \fBdialup\fR, \fBsortlist\fR,
+\fBdnskey\-sig\-validity\fR, ...; for an option that BIND 9.20 still reads, the
+warning says what BIND calls it: deprecated, obsolete or experimental) are
 warnings. To see the debug lines of the configuration:
 .PP
 .RS 2
@@ -8125,7 +8131,8 @@ without changing the serial or sending NOTIFY.
 \fBrate\-limit { ... };\fR
 \fIApplies to:\fR all
 .br
-\fIDescription:\fR Per-zone RRL block (replaces the server-wide one).
+\fIDescription:\fR Per-zone RRL block (replaces the \fBrate\-limit\fR of the
+\fBview\fR and of \fBoptions\fR for this zone).
 .TP 8
 \fBalerts { ... };\fR
 \fIApplies to:\fR all (not database zones)

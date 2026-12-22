@@ -6143,10 +6143,20 @@ static void test_bind_920_options(void) {
         { O | V, "max-validation-failures-per-fetch", "1", " (BIND 9.20 calls it experimental)" }, { O | V | Z, "dialup", "no", " (BIND 9.20 calls it deprecated)" },
         { O | V | Z, "dnskey-sig-validity", "14", " (BIND 9.20 calls it obsolete)" }, { O | V, "allow-new-zones", "yes", "" }, { O | V, "auth-nxdomain", "yes", "" },
         { O | V, "no-case-compress", "{ any; }", "" }, { O | V | Z, "dnssec-loadkeys-interval", "60", "" }, { O | V | Z, "notify-defer", "5", "" }, { Z, "checkds", "yes", "" },
-        { O, "responselog", "yes", "" }, { O, "heartbeat-interval", "60", " (BIND 9.20 calls it deprecated)" },
+        { O, "responselog", "yes", "" }, { O, "heartbeat-interval", "60", " (BIND 9.20 calls it deprecated)" }, { O | V, "max-query-restarts", "11", "" },
+        /* every other option that BIND 9.20.32 calls deprecated, obsolete or experimental (lib/isccfg/namedconf.c, the flags of the clauses) */
+        { O | V, "sortlist", "{ { any; }; }", " (BIND 9.20 calls it deprecated)" }, { O | V, "nxdomain-redirect", "\"r.test\"", " (BIND 9.20 calls it deprecated)" },
+        { O, "tkey-gssapi-credential", "\"c\"", " (BIND 9.20 calls it deprecated)" }, { O, "avoid-v4-udp-ports", "{ 1024; }", " (BIND 9.20 calls it deprecated)" },
+        { O, "avoid-v6-udp-ports", "{ 1024; }", " (BIND 9.20 calls it deprecated)" }, { O, "use-v4-udp-ports", "{ range 1024 65535; }", " (BIND 9.20 calls it deprecated)" },
+        { O, "use-v6-udp-ports", "{ range 1024 65535; }", " (BIND 9.20 calls it deprecated)" }, { O | V | Z, "sig-validity-interval", "30", " (BIND 9.20 calls it obsolete)" },
+        { O | V | Z, "update-check-ksk", "yes", " (BIND 9.20 calls it obsolete)" }, { O | V | Z, "dnssec-dnskey-kskonly", "yes", " (BIND 9.20 calls it obsolete)" },
+        { O | V | Z, "dnssec-secure-to-insecure", "no", " (BIND 9.20 calls it obsolete)" }, { O | V | Z, "dnssec-update-mode", "maintain", " (BIND 9.20 calls it obsolete)" },
+        { O, "keep-response-order", "{ none; }", " (BIND 9.20 calls it obsolete)" }, { O, "tkey-domain", "\"t.test\"", " (BIND 9.20 calls it obsolete)" },
+        { O | V, "allow-proxy", "{ any; }", " (BIND 9.20 calls it experimental)" }, { O | V, "allow-proxy-on", "{ any; }", " (BIND 9.20 calls it experimental)" },
+        { O, "sig0checks-quota", "1", " (BIND 9.20 calls it experimental)" }, { O, "sig0checks-quota-exempt", "{ none; }", " (BIND 9.20 calls it experimental)" },
     };
     static const struct { int places; const char *key, *rest; } quiet[] = {
-        { O | V, "auth-nxdomain", "no" }, { O | V, "max-query-count", "200" }, { O | V, "max-query-restarts", "11" }, { O, "tcp-reuse-timeout", "50" },
+        { O | V, "auth-nxdomain", "no" }, { O | V, "max-query-count", "200" }, { O, "tcp-reuse-timeout", "50" },
         { O | V, "sig0key-checks-limit", "16" }, { O | V, "sig0message-checks-limit", "2" }, { O | V, "ipv4only-enable", "yes" }, { O | V, "ipv4only-contact", "\"c.test\"" },
         { O | V, "ipv4only-server", "\"s.test\"" }, { O | V, "resolver-use-dns64", "no" }, { O | V, "zero-no-soa-ttl-cache", "no" }, { O | V, "root-key-sentinel", "yes" },
         { O | V, "dnsrps-enable", "no" }, { O | V, "dnsrps-options", "{ a b; }" }, { O, "dnsrps-library", "\"/l.so\"" }, { O | V, "new-zones-directory", "\"d\"" },
@@ -6185,8 +6195,14 @@ static void test_bind_modules(void) {
         { "plugin query \"filter-aaaa.so\";", "plugin \"filter-aaaa.so\" is ignored" },
         { "plugin query \"/l/filter-aaaa.so\" { filter-aaaa-on-v4 yes; filter-aaaa { 192.0.2.0/24; }; };", "plugin \"/l/filter-aaaa.so\" is ignored" },
         { "plugin query \"p\" { };", "plugin \"p\" is ignored" },
-        { "dlz \"ex\" { database \"dlopen /l/dlz.so a } b\"; search no; };", "dlz \"ex\" is ignored" },
-        { "dyndb \"s\" \"/l/s.so\" { a { b { c; }; }; // }\n # }\n /* } */ \"} }\"; };", "dyndb \"s\" \"/l/s.so\" is ignored" },
+        { "dlz \"ex\" { database \"dlopen /l/dlz.so a } b\"; // }\n # }\n /* } */ search no; };", "dlz \"ex\" is ignored" },      /* tokens, as the rest of the file */
+        /* the text of plugin and dyndb is bytes (lib/isc/lex.c lexstate_btext): no comments, no quotes, a backslash before a brace */
+        { "dyndb \"ipa\" \"/usr/lib/bind/ldap.so\" { uri \"ldap://host.example\"; };", "dyndb \"ipa\" \"/usr/lib/bind/ldap.so\" is ignored" },
+        { "dyndb \"s\" \"/l/s.so\" { uri ldap://h; };", "dyndb \"s\" \"/l/s.so\" is ignored" },
+        { "dyndb \"s\" \"/l/s.so\" { a { b { c; }; }; # {no} // {no} /* {no} \"open; };", "dyndb \"s\" \"/l/s.so\" is ignored" },
+        { "dyndb \"s\" \"/l/s.so\" { a \\} \\{ \\\\{ b; }; };", "dyndb \"s\" \"/l/s.so\" is ignored" },
+        { "plugin query \"p\" { uri http://h/*; \"open; };", "plugin \"p\" is ignored" },
+        { "plugin query \"p\" /* } */ // {\n { a; } # {\n ;", "plugin \"p\" is ignored" },      /* (outside the braces a comment is one) */
         { "dyndb s \"/l/s.so\" { include \"/nonexistent/file\"; };", "dyndb \"s\" \"/l/s.so\" is ignored" },      /* the module's text: opens nothing */
     };
     char txt[2048], msg[4096];
@@ -6208,19 +6224,22 @@ static void test_bind_modules(void) {
         { "plugin query \"p\" yes;", "expected '{' or ';'" }, { "plugin query \"p\" { a; }", "expected" }, { "plugin query \"p\"", "expected '{' or ';'" },
         { "dlz { };", "expected a name" }, { "dlz \"d\";", "expected '{'" }, { "dlz \"d\" { a;", "the block is not closed" },
         { "dyndb \"s\" { };", "expected the path of a library" }, { "dyndb \"s\" \"l\";", "expected '{'" }, { "dyndb \"s\" \"l\" { a { b; };", "the block is not closed" },
-        { "dyndb \"s\" \"l\" { \"open };", "" }, { "dyndb \"s\" \"l\" { /* open };", "" },
+        { "dlz \"d\" { \"open };", "" }, { "dlz \"d\" { /* open };", "" }, { "dyndb \"s\" \"l\" { a \\};", "the block is not closed" }, { "dyndb \"s\" \"l\" { a \\\\{ b; };", "the block is not closed" },
+        { "dyndb \"s\" \"l\" { a \"}\"; };", "" },      /* the brace in quotes ends the text, as in BIND */
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         expect_an_error("module, top level", bad[i][0], bad[i][1]);
         snprintf(txt, sizeof(txt), "view \"v\" { %s", bad[i][0]);
         expect_an_error("module, view", txt, bad[i][1]);
     }
-    for (int depth = 64; depth <= 65; depth++) {      /* 64 levels of braces are read, 65 are not */
-        size_t n = (size_t)snprintf(txt, sizeof(txt), "dyndb s l ");
-        for (int i = 0; i < depth; i++) txt[n++] = '{';
-        for (int i = 0; i < depth; i++) { txt[n++] = '}'; txt[n++] = ';'; }
+    for (int i = 0; i < 4; i++) {      /* 64 levels of braces are read, 65 are not */
+        const int depth = 64 + (i & 1);
+        const bool dlz = i >= 2;
+        size_t n = (size_t)snprintf(txt, sizeof(txt), dlz ? "dlz s " : "dyndb s l ");
+        for (int k = 0; k < depth; k++) txt[n++] = '{';
+        for (int k = 0; k < depth; k++) { txt[n++] = '}'; txt[n++] = ';'; }
         txt[n] = '\0';
-        if (depth == 64) expect_bind_warning(txt, "dyndb \"s\" \"l\" is ignored");
+        if (depth == 64) expect_bind_warning(txt, dlz ? "dlz \"s\" is ignored" : "dyndb \"s\" \"l\" is ignored");
         else expect_an_error("65 levels", txt, "more than 64 levels of braces");
     }
     expect_an_error("plugin in options", "options { plugin query \"p\"; };", "unknown option 'plugin'");

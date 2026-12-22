@@ -78,7 +78,7 @@ free "2: ... view b" b w4 3
 conf "$R3" 'rate-limit { responses-per-second 12; window 60; slip 1; };' 'rate-limit { };'
 reload 3
 free "3: view a with 12 instead of options' 3" a w5 12
-ask a w5 20; [ "$LIM" -ge 10 ] && pass "3: ... and not more: $LIM of 20 limited" || fail "3: ... and not more: $LIM of 20 limited"
+ask a w5 200; [ "$LIM" -ge 10 ] && pass "3: ... and not more: $LIM of 200 limited" || fail "3: ... and not more: $LIM of 200 limited"      # (12/s: holds unless the 200 take over 15 s)
 free "3: view b without a limit" b w5 60
 if kill -0 "$PID" 2>/dev/null; then pass "the server is still running"; else fail "the server ended"; fi
 

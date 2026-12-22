@@ -469,6 +469,7 @@ static uint64_t settled_versions(void) {
     db_store_counters_t c;
     uint64_t prev = UINT64_MAX;
     for (int i = 0, same = 0; i < 1000; i++) {
+        dbreg_sold_reap();                                               /* (as the control thread's tick: a primary that was replaced waits there until its queries are gone, then its version is retired) */
         zone_retire_process(true);
         db_store_counters(&c);
         if (c.versions_live == prev) {
@@ -488,6 +489,7 @@ static uint64_t versions_at_most(uint64_t want) {
     uint64_t v = settled_versions();
     for (int i = 0; i < 1000 && v > want; i++) {
         usleep(5000);
+        dbreg_sold_reap();
         zone_retire_process(true);
         db_store_counters_t c;
         db_store_counters(&c);
@@ -10817,6 +10819,7 @@ static void ks_sec_cases(void) {
         char zn[32];
         int64_t sid[M];
         dbreg_cache_stats_t cs;
+        dbreg_sold_reap();                                               /* (what earlier cases sold must not leave the total after r0 was taken) */
         (void)zone_retire_process(true);
         dbreg_cache_stats(&cs);
         const uint64_t r0 = cs.resident, s0 = cs.sec_bytes;
@@ -10883,6 +10886,7 @@ static void ks_sec_cases(void) {
         snapshot_apply_db_delta();
         ks_same("deleted", r0, s0);
         for (int i = 0; i < 400; i++) {
+            dbreg_sold_reap();
             (void)zone_retire_process(true);
             dbreg_cache_stats(&cs);
             if (cs.sec_bytes == s0) break;
