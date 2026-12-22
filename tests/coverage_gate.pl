@@ -57,9 +57,9 @@ if ($help) {
 
 # Define Tier membership
 my %tier_a_files = map { $_ => 1 } (
-    "dns_wire.c", "dns_dnssec_key.c", "dns_dnssec_alg.c",   # G1: DNSSEC keys, sign / verify and the algorithm table (shared by dag SIG(0) and the signer)
+    "dns_wire.c", "dns_tsig.c", "dns_dnssec_key.c", "dns_dnssec_alg.c",   # G1: DNSSEC keys, sign / verify and the algorithm table (shared by dag SIG(0) and the signer)
     "dns_zone_parser.c", "dns_config_parser.c", "dns_tinydns_parser.c",
-    "dns_utils.c", "dns_cidr.c", "dns_tsig_acl.c", "dns_query_engine.c",
+    "dns_utils.c", "dns_log_front.c", "dns_cidr.c", "dns_tsig_acl.c", "dns_query_engine.c",
     "dns_axfr_ixfr.c", "dns_dynamic_update.c", "dns_notify.c", "dns_update_apply.c", "dns_catalog_zone.c",
     "dns_rrl.c", "dns_edns_ecs.c", "dns_edns_resp.c",
     # the control channel protocol (docs/kdctl1-spec.md): network input before and after authentication
