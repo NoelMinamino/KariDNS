@@ -50,6 +50,43 @@ void kc_finding(kc_tally_t *t, uint8_t sev, char dflt, dns_diag_code_t code, con
  * before build_zone_index(arena, true); a zone the reader built (build_zone_index(false)) has its TTLs as written) */
 void zone_lint_ttl(const zone_arena_t *arena, const char *what, kc_tally_t *t);
 
+/* What getaddrinfo() says about a name (the look-ups of karicheck -i full, below) */
+#define ZONE_LINT_ADDRS_MAX 64
+typedef struct {
+    enum { ZLA_FOUND, ZLA_NONE, ZLA_FAILED } status;   /* addresses; no such name or no address; the look-up itself failed (why) */
+    char why[128];
+    char canon[1025];                                  /* ZLA_FOUND: the canonical name, "" when not known */
+    struct { bool v6; uint8_t a[16]; } addr[ZONE_LINT_ADDRS_MAX];
+    size_t n;
+    bool more;                                         /* there were more than ZONE_LINT_ADDRS_MAX */
+} zone_lint_addrs_t;
+
+/* The checks as BIND 9.20 named-checkzone makes them: the options of `karicheck zone` / `zones` (-k -m -M -n -r -S -T -W -i) and the
+ * standalone zone file, whose defaults are those of named-checkzone.  The severities of -k -m -M -S -W are in zone_lint_in_t.chk / chk_names as for
+ * the check-* options.  Each member turns one check on, so that an option changes no other check: what is false here is checked as karidns.conf says
+ * (a zone file without a configuration has all of them).
+ * Severities are CHK_FAIL / CHK_WARN / CHK_IGNORE. */
+typedef struct {
+    bool names;                 /* -k: check-names covers all the owners and names BIND checks, not only the ones of the option of karidns.conf */
+    bool mx_address;            /* -m: check-mx also finds an address that was written without the final dot (the origin follows it), and with fail an MX
+                                 * target of the zone without an address is an error */
+    /* -i (all three), -m and -M (MX), -S (SRV): the target is looked up as a query would find it (wildcards, DNAME, delegations), and the MX and SRV
+     * records of names at or below a delegation are not examined */
+    bool ns_targets, mx_targets, srv_targets;
+    uint8_t ns_address;         /* -n: an NS target that is an address */
+    uint8_t identical;          /* -r: RRs that differ for DNSSEC only (the case of a name in the RDATA) */
+    uint8_t spf;                /* -T: SPF (type 99) records without a TXT record that starts with v=spf1 */
+    uint8_t ds;                 /* -i: DS records at a name that is no delegation */
+    bool no_integrity;          /* -i none (the caller also sets ZC_INTEGRITY to CHK_IGNORE): no alias, SPF or DS check either */
+    bool no_sibling;            /* -i full-sibling, local-sibling: glue that is below another delegation is not asked for */
+    void (*lookup)(void *ud, const char *name, zone_lint_addrs_t *out);   /* -i full, full-sibling: asks the resolver of the host; NULL: no look-ups */
+    void *lookup_ud;
+} zone_lint_checkzone_t;
+
+/* -l: the TTLs as written (call before the TTLs are harmonized, build_zone_index(arena, true)): the first record, in the order of the file, that
+ * decides the TTL of its RRset (the first one of the RRset, as in BIND) and has a TTL above max.  -1: none, -2: out of memory */
+long zone_lint_max_ttl(const zone_arena_t *arena, uint32_t max);
+
 typedef struct {
     const char *domain;         /* the zone name, absolute with the final dot */
     const char *src;            /* where the zone comes from, for messages: a file path, or "domains.id 12" */
@@ -66,6 +103,7 @@ typedef struct {
      * NULL = every check keeps the severity it had before check-* existed (CHK_DEFAULT) */
     const uint8_t *chk;
     uint8_t chk_names;
+    const zone_lint_checkzone_t *cz;   /* NULL: the checks of karidns.conf only (karidns-dbloader, karidns-zone) */
 } zone_lint_in_t;
 
 /* Everything `karicheck zone` checks on a parsed and indexed zone after the parser and the zone-level validations (name lengths, DNAME,
