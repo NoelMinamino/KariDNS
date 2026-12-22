@@ -961,6 +961,7 @@ typedef struct server_config_s {
   uint32_t router_threads;     /* `router-threads` (restart-only): the Frontend routers, 1..KARIDNS_ROUTER_THREADS_MAX; 0 = by the CPUs this process may run on */
   uint32_t worker_threads;     /* `worker-threads` (restart-only): the Backend workers, 1..KARIDNS_WORKER_THREADS_MAX; 0 = by the CPUs this process may run on */
   uint8_t udp_receive;         /* `udp-receive` (restart-only): UDP_RECEIVE_BACKEND (0, also when not written) or UDP_RECEIVE_FRONTEND */
+  bool restart_on_crash;       /* `restart-on-crash` (0.8 A4, restart-only): the manager runs itself again after a crash of the Backend, a router or the broker; default no */
   uint8_t not_ready_answer;    /* `not-ready-answer` (reloadable): NOT_READY_DROP (0, also when not written) or NOT_READY_SERVFAIL; read only on the not-ready branches of the engine */
   uint8_t program_zone_mode;   /* `program-zone-mode` (0.8 A2, reloadable): PROGRAM_ZONE_GUARDED (0, also when not written) or PROGRAM_ZONE_FREE */
   size_t response_cache_size;  /* 共有の応答キャッシュの大きさ (オクテット)。0 = 使わない */

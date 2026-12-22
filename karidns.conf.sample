@@ -38,6 +38,12 @@ options {
     // 一般ユーザーで起動する場合は書き込み可能なディレクトリを指定する
     // pid-file "/var/run/karidns/karidns.pid";
 
+    // クラッシュしたときに自動で起動し直すか (既定 no、変更の反映には再起動が必要)。yes なら同じ PID のまま
+    // 1・2・4・8・16 秒待って起動し直す (10 分間に 5 回まで。kill -9 と通常の停止では起動し直さない)。
+    // 設定ファイルは読み直され、動的更新 (UPDATE) の変更は失われる。
+    // どちらの値でも、クラッシュの記録 karidns.crash (0600) が directory (無ければ PIDファイルのディレクトリ) に残る
+    // restart-on-crash yes;
+
     // アクセス制御 (BIND の address match list。先頭から最初に一致した要素で決まる。
     // 詳細は docs/karidns.md の "Address match lists")。view / zone の同名の文が優先される
     // allow-query { localhost; localnets; };   // 問い合わせを受け付けるクライアント (未指定は全員)

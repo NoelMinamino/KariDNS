@@ -517,6 +517,23 @@ static void test_thread_options(void) {
     expect_an_error("udp-receive without a semicolon", "options { udp-receive backend };", "udp-receive: missing ';'");
     expect_an_error("udp-receive with a number", "options { udp-receive 1; };", "udp-receive: invalid value '1'");
 
+    /* 0.8 A4: restart-on-crash (restart-only); not written = no; the last statement wins */
+    if (parse_ok("options { };", &cfg)) {
+        CHECK(!cfg.restart_on_crash);
+        free_server_config_fields(&cfg);
+    }
+    if (parse_ok("options { restart-on-crash yes; };", &cfg)) {
+        CHECK(cfg.restart_on_crash);
+        free_server_config_fields(&cfg);
+    }
+    if (parse_ok("options { restart-on-crash yes; restart-on-crash no; };", &cfg)) {
+        CHECK(!cfg.restart_on_crash);
+        free_server_config_fields(&cfg);
+    }
+    expect_an_error("restart-on-crash with another word", "options { restart-on-crash always; };", "restart-on-crash|always|yes or no");
+    expect_an_error("restart-on-crash without a value", "options { restart-on-crash; };", "restart-on-crash");
+    expect_an_error("restart-on-crash without a semicolon", "options { restart-on-crash yes };", "restart-on-crash");
+
     /* 0.7 W6: not-ready-answer drop | servfail (reloadable); not written = drop; any letter case; the last statement wins */
     if (parse_ok("options { };", &cfg)) {
         CHECK(cfg.not_ready_answer == NOT_READY_DROP);

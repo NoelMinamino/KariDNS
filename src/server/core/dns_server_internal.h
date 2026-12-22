@@ -61,6 +61,7 @@ struct mmsghdr {
 #include "dns_rrl.h"
 #include "dns_tsig_acl.h"
 #include "dns_priv_sandbox.h"
+#include "dns_crash_record.h"
 
 extern int g_cwd_fd;
 extern _Atomic int g_control_kq;
@@ -2336,6 +2337,9 @@ void setup_udp_socket_buffers(int fd, int desired_rcv, int desired_snd);
 void backend_sig_handler(int sig);
 void supervisor_sig_handler(int sig);
 void cleanup_pid_file(void);
+int manager_child_slot(pid_t pid, pid_t backend_pid, const pid_t *router_pids, int nrouters, char *kid, size_t cap);
+void crash_record_dir(const char *directory, const char *pid_file, char *buf, size_t cap);
+void save_crash_record(const crash_slot_t *rec, crec_state_t st, const char *kid, int status, int dirfd, const char *dir);
 bool control_socket_in_use(const char *path);
 bool ctl_bound_set(int dir_fd, const char *name);
 void ctl_bound_unlink(void);
@@ -2400,6 +2404,7 @@ extern _Atomic bool g_frontend_alive;
 extern _Atomic bool g_privilege_drop_complete;
 /* Backend の通常の終了 (dnstap の STOP/FINISH の後に _exit)。O-03 / O-15 */
 __attribute__((noreturn)) void backend_shutdown(int code);
+void backend_note_stop(void);
 extern _Atomic bool g_qlog_circuit_broken;
 extern resp_log_entry_t g_resp_log_ring[RESP_LOG_RING_SIZE];
 extern _Atomic uint64_t g_resp_log_tail;

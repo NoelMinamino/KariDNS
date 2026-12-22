@@ -184,6 +184,19 @@ src/server/store/dns_db_store.c
 tests/run_capsicum_axfr_test.sh
 tests/run_capsicum_enosys_test.sh
 
+[manager-children]
+note: the children of the manager (the Backend, the routers, the connect broker, karidns-dbloader, the zone plugins): one whose end ends the server has a slot for its crash record and counts for restart-on-crash, one that is restarted alone (the loader, the plugins) has neither; a new child is put in one of the two.
+src/server/core/dns_server_core.c
+src/server/core/dns_crash_record.c
+src/server/core/dns_crash_record.h
+src/server/core/dns_restart.c
+src/server/core/dns_restart.h
+src/server/core/dns_plugin_sup.c
+src/server/dbsync/dns_db_supervisor.c
+src/lib/dns_thread_name.h
+tests/test_crash_record.c
+tests/run_restart_crash_record_test.sh
+
 [dag-output-modes]
 note: dag prints the same answer in the normal, +short, +yaml and +multiline formats; a change of one output is checked in the others and against dig.
 tools/dag/dag.c
