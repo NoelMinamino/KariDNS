@@ -1,3 +1,4 @@
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,8 @@
 #include <time.h>
 #include <sys/types.h>
 #include <sys/sysctl.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
 #include <stdint.h>
 #include <openssl/hmac.h>
 #include <openssl/evp.h>
@@ -23,6 +26,7 @@
 #include "dns_wire.h"
 #include "dns_utils.h"
 #include "dns_mem_advice.h"
+#include "karictl_report.h"
 
 #ifndef explicit_bzero
 #if defined(OPENSSL_VERSION_NUMBER)
@@ -280,11 +284,11 @@ static bool karictl_reply_num(const char *buf, int fmt, const char *label, uint6
  * from the server's memory figures and the host's.  Appends `store.memory.arc.*` (nothing when the server has no memory figures). */
 static void karictl_store_add_arc_sum(char *buf, size_t cap, size_t *len, int fmt) {
     uint64_t arc_max = 0, ram = 0, lim = 0, be = 0, ld = 0;
+    uint64_t copy = 1;
+    if (karictl_reply_num(buf, fmt, "copy_mode", &copy) && !copy) return;       /* (MAP mode: the images are file pages of the page cache, not heap and not the ARC: nothing to sum) */
     size_t l = sizeof(arc_max);
     if (sysctlbyname("vfs.zfs.arc.max", &arc_max, &l, NULL, 0) != 0 || (l != 4 && l != 8)) return;
     ram = ma_host_ram();
-    uint64_t copy = 1;
-    if (karictl_reply_num(buf, fmt, "copy_mode", &copy) && !copy) return;       /* (MAP mode: the images are file pages of the page cache, not heap and not the ARC: nothing to sum) */
     if (!karictl_reply_num(buf, fmt, "limit_bytes", &lim)) lim = 0;
     bool have = lim > 0 && karictl_reply_num(buf, fmt, "backend_limit_bytes", &be) && karictl_reply_num(buf, fmt, "loader_limit_bytes", &ld);
     if (!have) have = karictl_reply_num(buf, fmt, "backend_all_bytes", &be) && karictl_reply_num(buf, fmt, "loader_all_bytes", &ld);
@@ -416,6 +420,12 @@ static void karictl_usage(FILE *fp, const char *argv0) {
         "                              severity dynamic, and karidns.run in options { directory }, follow it\n"
         "  notrace                     set the debug level to 0\n"
         "  tsig-keygen [keyname]       print a TSIG key\n"
+        "  support-report [-o FILE] [-c CONFIG] [--names]\n"
+        "                              write one local file for a bug report: versions, system, the configuration (CONFIG, default\n"
+        "                              the running server's, else karidns.conf) and the replies of status, stats, ipcstats, store,\n"
+        "                              dbstatus and plugins.  Nothing is sent anywhere.  Zone names, addresses, paths and other names\n"
+        "                              are replaced by pseudonyms (--names keeps them); secrets are redacted always.  FILE is made\n"
+        "                              new, mode 0600; works without a running server too\n"
         "Examples:\n"
         "  karictl reload example.test\n"
         "  karictl reload example.test force\n"
@@ -425,6 +435,8 @@ static void karictl_usage(FILE *fp, const char *argv0) {
         "  karictl stats -f json example.test\n"
         "  karictl stats --zones '*.example.test' --limit 100\n"
         "  karictl trace 3\n"
+        "  karictl support-report\n"
+        "  karictl support-report -o report.txt -c karidns.conf\n"
         "A zone name that exists in several views needs the view name after it: reload <zone> <view> [force]\n");
 }
 
@@ -1415,6 +1427,328 @@ int karictl_main(int argc, char **argv);
 int main(int argc, char **argv) { return karictl_main(argc, argv); }
 #define main karictl_main
 #endif
+
+/* ---- karictl support-report (0.8 B4): one local file for a bug report.  Nothing is sent anywhere.  The anonymizer and the redactor are in
+ * karictl_report.c; here is what is collected.  The replies come from karictl itself, run in a child process with its output in a pipe, so
+ * that the report shows what the commands show and a damaged reply cannot take the report down. ---- */
+int main(int argc, char **argv);
+
+#define SR_SECTION_MAX (1u << 20)      /* of one reply */
+#define SR_CONF_MAX (16u << 20)        /* of the configuration */
+#define SR_ZONES "20"                  /* zones listed by stats */
+
+/* Reads fd to its end and keeps the first SR_SECTION_MAX bytes, whole lines; true: there was more. */
+static bool sr_read_reply(int fd, kr_buf_t *out) {
+    char buf[8192];
+    ssize_t r;
+    bool cut = false;
+    while ((r = read(fd, buf, sizeof(buf))) > 0 || (r < 0 && errno == EINTR)) {
+        if (r <= 0) continue;
+        const size_t room = SR_SECTION_MAX - out->len, n = (size_t)r < room ? (size_t)r : room;
+        if (!cut) kr_put(out, buf, n);
+        cut = cut || n < (size_t)r;
+    }
+    while (cut && out->len > 0 && out->p[out->len - 1] != '\n') out->len--;      /* (no half name) */
+    return cut;
+}
+
+/* Runs `karictl <cmd...>` (up to NULL) and puts its output, standard error included, in out (*cut: not all of it).  Returns its exit status, -1
+ * when it did not run or was killed. */
+static int sr_run(const char *conf_path, const char *cli_sock, const char *const *cmd, kr_buf_t *out, bool *cut) {
+    int fds[2];
+    *cut = false;
+    if (pipe(fds) != 0) return -1;
+    fflush(NULL);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        dup2(fds[1], STDOUT_FILENO);
+        dup2(fds[1], STDERR_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        char tmo[16];
+        snprintf(tmo, sizeof(tmo), "%d", g_reply_timeout);
+        const char *av[16] = { "karictl", "-t", tmo, "-c", conf_path };
+        int ac = 5;
+        if (cli_sock) { av[ac++] = "-s"; av[ac++] = cli_sock; }
+        for (; *cmd && ac < 15; cmd++) av[ac++] = *cmd;
+        optind = 1;
+        optreset = 1;
+        exit(main(ac, (char **)(uintptr_t)av));
+    }
+    close(fds[1]);
+    if (pid > 0) *cut = sr_read_reply(fds[0], out);
+    close(fds[0]);
+    int st = 0;
+    if (pid < 0) return -1;
+    while (waitpid(pid, &st, 0) < 0) if (errno != EINTR) return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+/* the lines of a reply without those that start with '#' (HELP and TYPE of the Prometheus text, the cursor of the next page) */
+static void sr_drop_comments(kr_buf_t *b) {
+    size_t o = 0;
+    for (size_t i = 0; i < b->len; ) {
+        const char *nl = memchr(b->p + i, '\n', b->len - i);
+        const size_t l = nl ? (size_t)(nl - (b->p + i)) + 1 : b->len - i;
+        if (b->p[i] != '#') { memmove(b->p + o, b->p + i, l); o += l; }
+        i += l;
+    }
+    b->len = o;
+}
+
+/* the first SR_CONF_MAX bytes of a regular file; false with errno */
+static bool sr_read_conf(const char *path, kr_buf_t *out, bool *cut) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); errno = EINVAL; return false; }
+    char buf[16384];
+    ssize_t r = 0;
+    while (out->len < SR_CONF_MAX && ((r = read(fd, buf, sizeof(buf))) > 0 || (r < 0 && errno == EINTR))) if (r > 0) kr_put(out, buf, (size_t)r);
+    const int e = errno;
+    explicit_bzero(buf, sizeof(buf));
+    close(fd);
+    errno = e;
+    *cut = out->len >= SR_CONF_MAX;
+    return r >= 0;
+}
+
+/* the value of the first statement `word` of a configuration, quoted or not; false: there is none */
+static bool sr_conf_value(char *conf, const char *word, char *val, size_t cap) {
+    char *p = conf ? karictl_find_word(conf, word) : NULL;
+    if (!p) return false;
+    p += strspn(p, " \t\r\n");
+    const bool q = *p == '"';
+    const size_t n = strcspn(p + q, q ? "\"" : " \t\r\n;{}");
+    return n > 0 && n < cap && snprintf(val, cap, "%.*s", (int)n, p + q) > 0;
+}
+
+static void sr_head(kr_buf_t *rep, const char *title) {
+    kr_puts(rep, "\n==== ");
+    kr_puts(rep, title);
+    kr_puts(rep, " ====\n");
+}
+
+static void sr_system(kr_anon_t *a, kr_buf_t *rep) {
+    struct utsname u;
+    char ident[128] = "", line[1024];
+    size_t l = sizeof(ident) - 1;
+    int osrel = 0, ncpu = 0, vfree = 0;
+    uint64_t swap = 0;
+    memset(&u, 0, sizeof(u));
+    (void)uname(&u);
+    if (sysctlbyname("kern.ident", ident, &l, NULL, 0) != 0) ident[0] = '\0';
+    l = sizeof(osrel); if (sysctlbyname("kern.osreldate", &osrel, &l, NULL, 0) != 0) osrel = 0;
+    l = sizeof(ncpu); if (sysctlbyname("hw.ncpu", &ncpu, &l, NULL, 0) != 0) ncpu = 0;
+    l = sizeof(vfree); if (sysctlbyname("vm.stats.vm.v_free_count", &vfree, &l, NULL, 0) != 0) vfree = 0;
+    l = sizeof(swap); if (sysctlbyname("vm.swap_total", &swap, &l, NULL, 0) != 0) swap = 0;
+    kr_learn_host(a, u.nodename);
+    sr_head(rep, "versions and system");
+    snprintf(line, sizeof(line), "karictl: %s\nOpenSSL: %s\nsystem: %s %s %s (osreldate %d, %s kernel)\nhost: ",
+             KARIDNS_VERSION, OpenSSL_version(OPENSSL_VERSION), u.sysname, u.release, u.machine, osrel, strcmp(ident, "GENERIC") == 0 ? "GENERIC" : "custom");
+    kr_puts(rep, line);
+    kr_text(a, u.nodename, strlen(u.nodename), rep);
+    snprintf(line, sizeof(line), "\nCPUs: %d\nmemory: %llu bytes, %llu free; swap %llu bytes\n",
+             ncpu, (unsigned long long)ma_host_ram(), (unsigned long long)vfree * (unsigned long long)getpagesize(), (unsigned long long)swap);
+    kr_puts(rep, line);
+}
+
+/* The records and core files a crash left: named with size and time, never read.  They are where karidns writes them: options { directory }, else
+ * the directory of the PID file. */
+static void sr_crash(kr_anon_t *a, char *conf, kr_buf_t *rep) {
+    char dir[1024] = "", path[1200];
+    int found = 0;
+    if (!sr_conf_value(conf, "directory", dir, sizeof(dir))) {
+        if (!sr_conf_value(conf, "pid-file", dir, sizeof(dir)) || !strchr(dir, '/')) snprintf(dir, sizeof(dir), "/var/run/karidns/");
+        *strrchr(dir, '/') = '\0';
+    }
+    sr_head(rep, "crash records");
+    for (int i = -1; i <= 9; i++) {      /* karidns.core, karidns.crash, karidns.crash.1 ... .9 */
+        struct stat st;
+        char line[160], when[32] = "?";
+        struct tm tm;
+        const int n = i < 0 ? snprintf(path, sizeof(path), "%s/karidns.core", dir) : i == 0 ? snprintf(path, sizeof(path), "%s/karidns.crash", dir)
+                                                                                           : snprintf(path, sizeof(path), "%s/karidns.crash.%d", dir, i);
+        if (n < 0 || (size_t)n >= sizeof(path) || lstat(path, &st) != 0) continue;
+        if (gmtime_r(&st.st_mtime, &tm)) strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S UTC", &tm);
+        kr_path(a, path, rep);
+        snprintf(line, sizeof(line), ": %lld bytes, written %s\n", (long long)st.st_size, when);
+        kr_puts(rep, line);
+        found++;
+    }
+    kr_puts(rep, found ? "The files are not part of this report. Look at a crash record before you attach it; a core file holds the memory of the server: never attach one.\n"
+                       : "none found\n");
+}
+
+static bool sr_write_all(int fd, const char *p, size_t n) {
+    while (n > 0) {
+        const ssize_t w = write(fd, p, n);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return false;
+        p += w;
+        n -= (size_t)w;
+    }
+    return true;
+}
+
+/* A signal while the report is written: no half report stays. */
+static const char *volatile g_sr_path;       /* the file that is being written, or NULL */
+static void sr_on_signal(int sig) {
+    if (g_sr_path) unlink(g_sr_path);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+/* Creates the file, writes the report and closes it.  Only now: an interrupt while the server is asked leaves no empty file behind. */
+static bool sr_write_file(const char *path, const kr_buf_t *rep) {
+    static const int sigs[] = { SIGINT, SIGTERM, SIGHUP };
+    struct sigaction old[3], sa;
+    char err[1200];
+    sigset_t set, before;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sr_on_signal;
+    sigemptyset(&set);
+    for (size_t i = 0; i < 3; i++) sigaddset(&set, sigs[i]);
+    sa.sa_mask = set;
+    sigprocmask(SIG_BLOCK, &set, &before);
+    const int fd = kr_open_output(path, err, sizeof(err));
+    if (fd < 0) {
+        sigprocmask(SIG_SETMASK, &before, NULL);
+        fprintf(stderr, "karictl: support-report: %s\n", err);
+        return false;
+    }
+    g_sr_path = path;
+    for (size_t i = 0; i < 3; i++) {
+        sigaction(sigs[i], NULL, &old[i]);
+        if (old[i].sa_handler != SIG_IGN) sigaction(sigs[i], &sa, NULL);      /* (nohup) */
+    }
+    sigprocmask(SIG_SETMASK, &before, NULL);
+    bool ok = sr_write_all(fd, rep->p, rep->len);
+    int e = errno;
+    if (close(fd) != 0 && ok) { ok = false; e = errno; }
+    if (!ok) {
+        unlink(path);
+        fprintf(stderr, "karictl: support-report: %s: %s\n", path, strerror(e));
+    }
+    g_sr_path = NULL;
+    for (size_t i = 0; i < 3; i++) sigaction(sigs[i], &old[i], NULL);
+    return ok;
+}
+
+static int karictl_support_report(const char *argv0, const char *conf_path, const char *cli_sock, int argc, char **argv) {
+    static const struct { const char *title; const char *cmd[6]; } sect[] = {
+        { "karictl status", { "status", NULL } },
+        { "karictl stats --limit " SR_ZONES " (without the comment lines)", { "stats", "--limit", SR_ZONES, NULL } },
+        { "karictl ipcstats", { "ipcstats", NULL } },
+        { "karictl store -k", { "store", "-k", NULL } },
+        { "karictl dbstatus", { "dbstatus", NULL } },
+        { "karictl plugins", { "plugins", NULL } },
+    };
+    const char *out_path = NULL, *conf = NULL;
+    bool names = false;
+    for (int i = 0; i < argc; i++) {
+        const char **val = strcmp(argv[i], "-o") == 0 ? &out_path : strcmp(argv[i], "-c") == 0 ? &conf : NULL;
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { karictl_usage(stdout, argv0); return 0; }
+        if (strcmp(argv[i], "--names") == 0) { names = true; continue; }
+        if (!val) {
+            fprintf(stderr, "karictl: support-report: unknown argument %s\n", argv[i]);
+            karictl_usage(stderr, argv0);
+            return 2;
+        }
+        if (i + 1 >= argc || argv[i + 1][0] == '\0') { fprintf(stderr, "karictl: support-report: %s needs a value\n", argv[i]); return 2; }
+        *val = argv[++i];
+    }
+    if (out_path && strcmp(out_path, "-") == 0) { fprintf(stderr, "karictl: support-report: the report goes to a file, not to standard output\n"); return 2; }
+
+    const time_t now = time(NULL);
+    struct tm tm;
+    char def[64], when[64], err[1200], srv_conf[1024] = "", conf_err[128] = "";
+    gmtime_r(&now, &tm);
+    strftime(def, sizeof(def), "karidns-support-report-%Y%m%d-%H%M%S.txt", &tm);
+    strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S UTC", &tm);
+    if (!out_path) out_path = def;
+
+    kr_buf_t rep = { 0 }, status = { 0 }, text = { 0 };
+    bool cut = false, have_conf = false, status_cut = false;
+    if (conf && !sr_read_conf(conf, &text, &cut)) {      /* (the one the operator named: no report without it) */
+        fprintf(stderr, "karictl: support-report: cannot read %s: %s\n", conf, strerror(errno));
+        kr_buf_free(&text);
+        return 1;
+    }
+    have_conf = conf != NULL;
+    if (!kr_check_output(out_path, err, sizeof(err))) {      /* (told at once; the file is created when there is something to write) */
+        fprintf(stderr, "karictl: support-report: %s\n", err);
+        kr_buf_free(&text);
+        return 1;
+    }
+    kr_anon_t *a = kr_anon_new(names);
+    const int srv_rc = sr_run(conf_path, cli_sock, sect[0].cmd, &status, &status_cut);
+    if (!conf) {                                         /* the file the server runs with, else the default one */
+        const char *p = srv_rc == 0 && status.p ? strstr(status.p, "\nconfiguration file: /") : NULL;
+        if (p) snprintf(srv_conf, sizeof(srv_conf), "%.*s", (int)strcspn(p + 21, "\n"), p + 21);
+        conf = srv_conf[0] ? srv_conf : access(KARIDNS_CONFDIR "/karidns.conf", F_OK) != 0 && access(KARIDNS_SYSCONFDIR "/karidns.conf", F_OK) == 0
+                                            ? KARIDNS_SYSCONFDIR "/karidns.conf" : KARIDNS_CONFDIR "/karidns.conf";
+        have_conf = sr_read_conf(conf, &text, &cut);
+        if (!have_conf) snprintf(conf_err, sizeof(conf_err), "not readable: %s", strerror(errno));
+    }
+
+    if (a) {
+        if (text.p) kr_learn_config(a, text.p, text.len);          /* (before anything is written: the names and the secrets are known then) */
+        kr_puts(&rep, "KariDNS support report, ");
+        kr_puts(&rep, when);
+        kr_puts(&rep, "\nMade by karictl support-report on this host; nothing was sent anywhere. Read it before you give it to anyone.\n"
+                      "Secrets are replaced by [REDACTED]. The comments of the configuration are left out.\n");
+        kr_puts(&rep, names ? "NAMES: real zone names, addresses and paths are in this report (--names).\n"
+                            : "Names, addresses and paths are pseudonyms: the same one stands for the same name everywhere in this report (zone-001.example, host-001.zone-001.example,\n"
+                              "view-001, 192.0.2.1, 2001:db8::1). An address keeps its prefix length, not its place in the network. Loopback addresses are real.\n");
+        sr_system(a, &rep);
+        for (size_t i = 0; i < sizeof(sect) / sizeof(sect[0]); i++) {
+            kr_buf_t b = { 0 };
+            char line[96];
+            int rc = srv_rc;
+            bool more = status_cut;                      /* (known before the comment lines are dropped) */
+            sr_head(&rep, sect[i].title);
+            if (i > 0 && srv_rc != 0) kr_puts(&rep, "not asked: karictl status failed\n");
+            else {
+                if (i > 0) rc = sr_run(conf_path, cli_sock, sect[i].cmd, &b, &more);
+                kr_buf_t *s = i > 0 ? &b : &status;
+                if (strcmp(sect[i].cmd[0], "stats") == 0) sr_drop_comments(s);
+                if (s->len) kr_text(a, s->p, s->len, &rep);
+                if (s->oom) rep.oom = true;
+                if (s->len == 0) kr_puts(&rep, "(no output)\n");
+                else if (s->p[s->len - 1] != '\n') kr_puts(&rep, "\n");
+                if (more) kr_puts(&rep, "(the rest is left out)\n");
+                if (rc != 0) { snprintf(line, sizeof(line), "(exit status %d)\n", rc); kr_puts(&rep, line); }
+            }
+            kr_buf_free(&b);
+        }
+        sr_head(&rep, "configuration (without the files it includes)");
+        kr_puts(&rep, "file: ");
+        kr_path(a, conf, &rep);
+        kr_puts(&rep, "\n");
+        if (have_conf) kr_config(a, text.p ? text.p : "", text.len, &rep);
+        else { kr_puts(&rep, conf_err); kr_puts(&rep, "\n"); }
+        if (cut) kr_puts(&rep, "\n(the rest is left out: the file is larger than 16 MiB)\n");
+        sr_crash(a, text.p, &rep);
+        kr_puts(&rep, "\n==== end of the report ====\n");
+    }
+
+    int ret = 0;
+    if (!a || kr_anon_failed(a) || rep.oom || text.oom || status.oom) { fprintf(stderr, "karictl: support-report: out of memory\n"); ret = 1; }
+    else if (!sr_write_file(out_path, &rep)) ret = 1;
+    else {
+        printf("The report is in %s (mode 0600). Nothing was sent anywhere. Read it before you give it to anyone.\n", out_path);
+        if (srv_rc != 0) printf("The server did not answer: the report has no figures of it.\n");
+        if (!have_conf) printf("The configuration %s is not in it (%s): run as a user that may read it, or name it with -c.\n", conf, conf_err);
+        if (names) printf("It has the real names, addresses and paths (--names).\n");
+    }
+    kr_anon_free(a);
+    kr_buf_free(&rep);
+    kr_buf_free(&status);
+    kr_buf_free(&text);
+    return ret;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && (strcmp(argv[1], "-v") == 0 || strcmp(argv[1], "--version") == 0)) {
         printf("karictl %s\n", KARIDNS_VERSION);
@@ -1492,6 +1826,9 @@ int main(int argc, char **argv) {
     if (!conf_path_explicit && access(conf_path, F_OK) != 0 && access(KARIDNS_SYSCONFDIR "/karictl.conf", F_OK) == 0) {
         conf_path = KARIDNS_SYSCONFDIR "/karictl.conf";
     }
+
+    if (strcmp(argv[optind], "support-report") == 0)     /* [-o FILE] [-c CONFIG] [--names]  (-c here is karidns.conf; the -c before the command is karictl.conf) */
+        return karictl_support_report(argv[0], conf_path, cli_sock_path, argc - optind - 1, argv + optind + 1);
 
     if (strcmp(argv[optind], "stats") == 0) {
         /* karictl stats [-f prometheus|json] [zone [view]] [--zones PATTERN] [--limit N] [--after CURSOR]  (-f here is the

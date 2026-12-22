@@ -31,6 +31,7 @@ for my $c (qw(
     corpus_fuzz_dag_batch_file
     corpus_fuzz_dag_replay_pcap_reader
     corpus_fuzz_tapstat
+    corpus_fuzz_karictl_report
     corpus_fuzz_dag_replay_diff
     corpus_fuzz_dag_tcp_reassembly
 )) {
@@ -161,6 +162,25 @@ my $batch_corpus = "$fuzz_dir/corpus_fuzz_dag_batch_file";
         seed_frame   => chr(0) . $frames[2],
         seed_nocontenttype => chr(1) . $ctl->(4, 0) . $ctl->(2, 0) . $data->($frames[0]),
         seed_oversize => chr(3) . $ctl->(2, 1) . pack('N', 0x7fffffff),
+    );
+    for my $n (sort keys %seeds) {
+        open my $fh, '>:raw', "$dir/$n" or die $!;
+        print $fh $seeds{$n};
+        close $fh;
+    }
+}
+
+# 8. karictl support-report: byte 0 picks the form of the planted secret, byte 1 its length, then the secret, then the text; \x01 in the text is the secret
+{
+    my $dir = "$fuzz_dir/corpus_fuzz_karictl_report";
+    my $s8 = "abcdef";
+    my %seeds = (
+        seed_conf => "\0\0$s8" . "zone \"corp.test\" { type primary; file \"/home/a/Acme Corp/corp.test.zone\"; also-notify { 10.1.2.3 key k1; 2001:db8:9::1/64; }; };\n# \x01\nkey k1 { secret \"\x01\"; };\n",
+        seed_url => "\1\0$s8" . "conninfo \"postgres://joe:pa'ss\x01\@10.1.2.3:5432/db\"; dsn 'postgres://joe:\x01<>\"\@h/db';\nhttps://[2a00::5]:443/ http://h:80 postgres://joe:\x01",
+        seed_error => "\2\0$s8" . "last error: connection to server at \"db.corp.test\" (10.20.30.40), port 5432 failed: FATAL:  role \"acmecorp_prod\nlast error: at (10.20.30\nKariDNS 0.8.0 \x01\n",
+        seed_header => "\3\4$s8" . "wxyzAuthorization: Bearer \x01\nbearer \x01\npassword = '\x01' x --token \x01 key-\x01 x.\x01\n{\"authorization\":\"Basic \x01\"}\n",
+        seed_status => "\4\0$s8" . "configuration file: /home/a/Acme Corp/x.conf\nstate-file: /var/db/acme/hot.list at_start=loaded\nzone=lan view=x user=joe\nzone(s): a, b.test, ...\nm{zone=\"lan\",version=\"0.8.0\"} 1\n",
+        seed_pem => "\5\0$s8" . "x \"-----BEGIN PRIVATE KEY-----\n\x01\n-----END PRIVATE KEY-----\"; secret { \"\x01\"; { a; }; }; \"open",
     );
     for my $n (sort keys %seeds) {
         open my $fh, '>:raw', "$dir/$n" or die $!;

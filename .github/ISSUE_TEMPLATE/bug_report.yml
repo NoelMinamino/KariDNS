@@ -1,0 +1,75 @@
+name: Bug report
+description: KariDNS or one of its tools does something wrong.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **A vulnerability is not reported here**: use the [private form](https://github.com/NoelMinamino/KariDNS/security/advisories/new).
+
+        This issue is public. KariDNS sends no telemetry: we know only what you write here. Leave out secrets (TSIG keys, passwords, private keys), and real names and addresses you do not want to publish.
+  - type: input
+    id: version
+    attributes:
+      label: KariDNS version
+      description: The output of `karidns -V`. For a build from source, add the commit.
+      placeholder: KariDNS 0.7.1
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: "FreeBSD: the output of `freebsd-version -ku; uname -m`. For the tools on another system: its name and version."
+      placeholder: 15.1-RELEASE, amd64
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - karidns (the server)
+        - karictl / karicheck
+        - Database loader (karidns-dbloader, karidns-zone)
+        - DNSSEC signer (karidns-signer, karidns-signzone)
+        - WebAdmin / API
+        - dag, dnsqps or another client tool
+        - Packages or installation
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what should happen
+      description: For an answer that is wrong, the query and the answer (`dag` or `dig` output); if another server or an RFC says otherwise, name it.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce it
+      description: The smallest configuration, zone and commands that show it, with example names (`example.com`, `192.0.2.1`).
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Support report
+      description: |
+        For a problem of the server: run `karictl support-report` and attach the file it writes. It is a local file; secrets are redacted, and names, addresses and paths are replaced (do not use `--names` here). Read it before you attach it. KariDNS up to 0.7.1 does not have the command: give the output of `karictl status` and the part of `karidns.conf` that matters, without secrets.
+        After a crash, add the text of the crash record. Never attach a core file: it holds the memory of the server.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log lines
+      description: The lines around the problem, without names you do not want to publish.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you send it
+      options:
+        - label: This is not a security vulnerability, and I have read what I attach - there are no secrets in it.
+          required: true
