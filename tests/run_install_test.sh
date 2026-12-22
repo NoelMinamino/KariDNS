@@ -25,10 +25,15 @@
 #      ... (pkg_stage passes every one); no `conflicts` (pkg 2.9 cannot register one that names a package which is not installed), provides karicheck and karidns-signzone (and karidns-zone), creates the user
 #      karidns before it installs and /var/run/karidns after (not /var/log/named: the rc script makes it for the user of the configuration);
 #      with npm and node24 the signer and WebAdmin packages likewise (their requires); no user is created here: no package is
-#      installed.
+#      installed;
+#   8. (with part 7; 0.8 B5) no server package (karidns, karidns-sqlite3, karidns-postgresql, karidns-db) depends on or requires node, npm, the
+#      WebAdmin or the signer (pkg info -d / -R) or ships a file of them: a name with webadmin, signer or node_modules, or a *.js, *.mjs, *.cjs file
+#      (pkg info -l; the one exception is the SQL of the signer's database role, db/karidns_signer_role.pgsql.sql).  The check is first run on a
+#      probe package that breaks every rule.  A loader with both drivers gives karidns and karidns-db; the loader and karidns-zone are compiled
+#      again for sqlite3 alone and postgresql alone (the only real compiling of this test), so that all four flavours are built and checked.
 # SKIP: the server / db / dag components whose binaries are not built (build them first: make all karidns-dbloader karidns-zone); part 7 without
 # pkg, without a database package for the built loader (drivers neither sqlite3, postgresql nor both) and for the Node packages without npm,
-# node24.  Environment: KEEP=1 keeps the scratch directory.
+# node24; with a loader of one driver, the database flavours of the other driver.  Environment: KEEP=1 keeps the scratch directory.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
@@ -324,6 +329,55 @@ pkgcheck() {
     staged "$3" | awk '{ s = "-"; for (i = 2; i <= 4; i++) { d = substr($1, i, 1) + 0; s = s ((d >= 4) ? "r" : "-") ((d % 4 >= 2) ? "w" : "-") ((d % 2) ? "x" : "-") } print s, "root", "wheel", $2 }' | LC_ALL=C sort -k4 > "$T/st"
     cmp -s "$T/pt" "$T/st" && ok "$1: every file has the mode of the stage and root:wheel" || bad "$1: modes or owners differ (< package, > stage)" "$(diff "$T/pt" "$T/st")"
 }
+# iso_hits PKGFILE: what a server package must not have (0.8 B5), one line each, nothing for a clean one; status 1 when pkg cannot read the file
+# or it lists no file.  The dependencies stay in $T/iso.d.  karidns_signer_role.pgsql.sql is the SQL of a database role, not the signer.
+iso_hits() {
+    pkg info -d -F "$1" > "$T/iso.d" 2> /dev/null || return 1
+    pkg info -l -F "$1" > "$T/iso.l" 2> /dev/null || return 1
+    pkg info -R -F "$1" > "$T/iso.r" 2> /dev/null || return 1
+    [ "$(wc -l < "$T/iso.l")" -gt 1 ] || return 1
+    tail -n +2 "$T/iso.d" | sed 's/^[[:space:]]*//' | grep -Ei '^node[0-9]*-|^npm-|webadmin|signer' | sed 's/^/dependency /'
+    sed -n '/^requires/,/]/p' "$T/iso.r" | grep -Eio '"(node[0-9]*|npm(-node[0-9]+)?|karidns-webadmin|karidns-signer)"' | sed 's/^/requires /'
+    tail -n +2 "$T/iso.l" | sed 's/^[[:space:]]*//' | grep -v '^/usr/local/share/karidns/db/karidns_signer_role\.pgsql\.sql$' \
+        | grep -Ei 'webadmin|signer|node_modules|\.(js|mjs|cjs)$' | sed 's/^/file /'
+    return 0
+}
+# isolation LABEL PKGFILE
+isolation() {
+    if _h=$(iso_hits "$2"); then
+        [ -z "$_h" ] && ok "$1: no dependency on and no file of node, npm, the WebAdmin or the signer" || bad "$1: a server package pulls in or ships WebAdmin / signer parts" "$_h"
+    else
+        bad "$1: pkg cannot read the package, or it lists no file"
+    fi
+}
+# the check catches what it is for: a probe package with such dependencies and files (and the SQL file that is allowed)
+PR=$T/probe
+mkdir -p "$PR/stage/usr/local/sbin" "$PR/stage/usr/local/libexec/x/node_modules" "$PR/stage/usr/local/share/karidns/db" "$PR/meta" "$PR/out"
+for f in sbin/karidns-signer sbin/karidns-webadmin libexec/x/a.js libexec/x/node_modules/b share/karidns/db/karidns_signer_role.pgsql.sql; do echo x > "$PR/stage/usr/local/$f"; done
+{
+    printf 'name: "karidns-isoprobe"\nversion: "1"\norigin: "dns/karidns-isoprobe"\ncomment: "probe"\ndesc: "probe"\n'
+    printf 'maintainer: "nobody@example.org"\nwww: "https://example.org"\nprefix: "/usr/local"\narch: "%s"\n' "$(pkg config ABI)"
+    printf 'requires: [ "karidns-webadmin" ]\n'
+    printf 'deps: {\n    node24: { origin: "www/node24", version: "24" },\n    npm-node24: { origin: "www/npm", version: "11" }\n}\nfiles: {\n'
+    (. "$ROOT/packaging/freebsd/pkg_files.sh"; pkg_files "$PR/stage")
+    printf '}\n'
+} > "$PR/meta/+MANIFEST"
+cat > "$PR/want" <<'EOF'
+dependency node24-24
+dependency npm-node24-11
+file /usr/local/libexec/x/a.js
+file /usr/local/libexec/x/node_modules/b
+file /usr/local/sbin/karidns-signer
+file /usr/local/sbin/karidns-webadmin
+requires "karidns-webadmin"
+EOF
+if pkg create -m "$PR/meta" -r "$PR/stage" -o "$PR/out" > "$T/b.out" 2>&1 && iso_hits "$(ls "$PR"/out/karidns-isoprobe-1*.pkg)" > "$PR/hits"; then
+    LC_ALL=C sort "$PR/hits" > "$PR/got"
+    cmp -s "$PR/got" "$PR/want" && ok "the isolation check reports the node, npm, WebAdmin and signer parts of a probe package, not the role SQL" \
+        || bad "the isolation check on the probe package (< reported, > wanted)" "$(diff "$PR/got" "$PR/want")"
+else
+    bad "the probe package of the isolation check" "$(tail -10 "$T/b.out")"
+fi
 # the variables the Makefile takes from the environment (?=): pkg_stage must not let them change a package
 HOSTILE_ENV="PREFIX=/x SYSCONFDIR=/x/etc LIBEXECDIR=/x/libexec BINDIR=/x/bin SBINDIR=/x/sbin MANDIR=/x/man DOCDIR=/x/doc DATADIR=/x/data RCDIR=/x/rc BINMODE=0777 MANCOMPRESS=no"
 P=$T/pkg
@@ -335,6 +389,7 @@ rm -rf signer/node_modules webadmin/node_modules
 if (env $HOSTILE_ENV ALLOW_PORTS_OPENSSL=1 sh packaging/freebsd/build_pkg.sh --no-build 9.9.9 "$P/out") > "$T/b.out" 2>&1; then ok "build_pkg.sh --no-build builds karidns (with BINDIR, MANDIR, BINMODE, ... set in the environment)"; else bad "build_pkg.sh --no-build failed" "$(tail -10 "$T/b.out")"; done_; fi
 make install-server install-dag install-man-server install-man-dag install-docs-server install-docs-dag DESTDIR="$P/s1" PREFIX=/usr/local MANCOMPRESS=yes > /dev/null 2>&1
 pkgcheck karidns "$(ls "$P"/out/karidns-9.9.9-*.pkg)" "$P/s1"
+isolation karidns "$(ls "$P"/out/karidns-9.9.9-*.pkg)"
 mkdir -p "$P/m1" && tar -xf "$P"/out/karidns-9.9.9-*.pkg -C "$P/m1" +MANIFEST
 M=$P/m1/+MANIFEST
 grep -q 'pw groupshow karidns >/dev/null 2>&1 || pw groupadd karidns' "$M" && grep -q 'pw useradd karidns -g karidns -h - -d /nonexistent -s /usr/sbin/nologin' "$M" && ok "pre-install creates the group and the user karidns (no login, no home)" || bad "pre-install: no user karidns"
@@ -345,24 +400,53 @@ pkg info -R -F "$P"/out/karidns-9.9.9-*.pkg > "$T/raw" 2> /dev/null
 grep -q "^conflicts" "$T/raw" && bad "the manifest of karidns lists conflicts (pkg 2.9 fails to add a package whose conflicts name one that is not installed)" "$(sed -n '/^conflicts/,/]/p' "$T/raw")" || ok "karidns lists no conflicts (the shared files keep the four packages apart)"
 sed -n '/^provides/,/]/p' "$T/raw" | grep -q '"karicheck"' && sed -n '/^provides/,/]/p' "$T/raw" | grep -q '"karidns-signzone"' && ! sed -n '/^provides/,/]/p' "$T/raw" | grep -q '"karidns-zone"' && ok "...provides karicheck and karidns-signzone (0.8: karidns-signer requires it), not karidns-zone" || bad "provides of karidns" "$(sed -n '/^provides/,/]/p' "$T/raw")"
 grep -q 'type: "remove"' "$T/raw" && grep -q 'pw userdel karidns' "$T/raw" && ok "...and says on removal that the user karidns is left" || bad "no removal message"
+# dbpkg DRIVERS(sqlite3|postgresql|both): in the current directory, whose karidns-dbloader and karidns-zone have these drivers, build the
+# database package and check it
+dbpkg() {
+    case $1 in
+        sqlite3) _n=karidns-sqlite3; _drv=sqlite3 ;;
+        postgresql) _n=karidns-postgresql; _drv=postgresql ;;
+        both) _n=karidns-db; _drv="sqlite3 postgresql" ;;
+    esac
+    # shellcheck disable=SC2086
+    if (env $HOSTILE_ENV ALLOW_PORTS_OPENSSL=1 sh packaging/freebsd/build_pkg.sh --db "$1" --no-build 9.9.9 "$P/out") > "$T/b.out" 2>&1; then ok "build_pkg.sh --db $1 --no-build builds $_n"; else bad "build_pkg.sh --db $1 failed" "$(tail -10 "$T/b.out")"; return; fi
+    make install-server install-dag install-man-server install-man-dag install-docs-server install-docs-dag install-db install-man-db install-docs-db \
+        DB_DRIVERS="$_drv" DESTDIR="$P/s2-$1" PREFIX=/usr/local MANCOMPRESS=yes > /dev/null 2>&1
+    _f=$(ls "$P"/out/$_n-9.9.9-*.pkg)
+    pkgcheck "$_n" "$_f" "$P/s2-$1"
+    pkg info -R -F "$_f" > "$T/raw" 2> /dev/null
+    sed -n '/^provides/,/]/p' "$T/raw" | grep -q '"karidns-zone"' && ok "$_n provides karidns-zone" || bad "$_n does not provide karidns-zone"
+    grep -q "^conflicts" "$T/raw" && bad "the manifest of $_n lists conflicts" "$(sed -n '/^conflicts/,/]/p' "$T/raw")" || ok "$_n lists no conflicts"
+    isolation "$_n" "$_f"
+    # the dependencies the check has read hold those of the drivers, so it did not pass on an empty list
+    for _d in $_drv; do
+        case $_d in sqlite3) _re='sqlite3-' ;; postgresql) _re='postgresql[0-9]*-client-' ;; esac
+        grep -q "$_re" "$T/iso.d" && ok "$_n depends on the library of $_d" || bad "$_n: no dependency of $_d" "$(cat "$T/iso.d")"
+    done
+}
 case $("$ROOT/karidns-dbloader" --drivers 2> /dev/null | tr '\n' ' ') in
-    "sqlite3 ") V=sqlite3; N=karidns-sqlite3 ;;
-    "postgresql ") V=postgresql; N=karidns-postgresql ;;
-    "sqlite3 postgresql ") V=both; N=karidns-db ;;
+    "sqlite3 ") V=sqlite3 ;;
+    "postgresql ") V=postgresql ;;
+    "sqlite3 postgresql ") V=both ;;
     *) V="" ;;
 esac
 if [ $HAVE_DB = yes ] && [ -n "$V" ]; then
-    DRVS=$("$ROOT/karidns-dbloader" --drivers | tr '\n' ' ' | sed 's/ $//')
-    # shellcheck disable=SC2086
-    if (env $HOSTILE_ENV ALLOW_PORTS_OPENSSL=1 sh packaging/freebsd/build_pkg.sh --db $V --no-build 9.9.9 "$P/out") > "$T/b.out" 2>&1; then ok "build_pkg.sh --db $V --no-build builds $N"; else bad "build_pkg.sh --db $V failed" "$(tail -10 "$T/b.out")"; fi
-    make install-server install-dag install-man-server install-man-dag install-docs-server install-docs-dag install-db install-man-db install-docs-db \
-        DB_DRIVERS="$DRVS" DESTDIR="$P/s2" PREFIX=/usr/local MANCOMPRESS=yes > /dev/null 2>&1
-    pkgcheck "$N" "$(ls "$P"/out/$N-9.9.9-*.pkg)" "$P/s2"
-    pkg info -R -F "$P"/out/$N-9.9.9-*.pkg > "$T/raw" 2> /dev/null
-    sed -n '/^provides/,/]/p' "$T/raw" | grep -q '"karidns-zone"' && ok "$N provides karidns-zone" || bad "$N does not provide karidns-zone"
-    grep -q "^conflicts" "$T/raw" && bad "the manifest of $N lists conflicts" "$(sed -n '/^conflicts/,/]/p' "$T/raw")" || ok "$N lists no conflicts"
+    dbpkg $V
+    if [ $V = both ]; then
+        # build_pkg.sh takes only a loader with exactly the drivers of the package: compile one for each single driver, in a copy
+        for one in sqlite3 postgresql; do
+            C=$P/one-$one
+            { mkdir -p "$C" && cp -Rp "$P/src/." "$C/" && cp -R "$ROOT/tools" "$C/" && (cd "$ROOT" && tar -cf - $(find src -name '*.[ch]')) | tar -xf - -C "$C"; } || { bad "copying the sources for $one"; continue; }
+            cd "$C" || exit 1
+            rm -f karidns-dbloader karidns-zone config.mk dbloader-drivers-*.stamp
+            if sh ./configure --with-db-drivers=$one > "$T/b.out" 2>&1 && make -j2 karidns-dbloader karidns-zone >> "$T/b.out" 2>&1; then dbpkg $one; else bad "compiling karidns-dbloader and karidns-zone for $one" "$(tail -10 "$T/b.out")"; fi
+            cd "$P/src" || exit 1
+        done
+    else
+        note "the built loader has $V only: the database package of the other driver and of both"
+    fi
 else
-    note "the built loader has no drivers of a package: the database package"
+    note "the built loader has no drivers of a package: the database packages"
 fi
 for p in node24; do pkg query '%n' "$p" > /dev/null 2>&1 || { note "$p is not installed: the signer and WebAdmin packages"; done_; }; done
 command -v npm > /dev/null 2>&1 || { note "npm is not installed: the signer and WebAdmin packages"; done_; }
