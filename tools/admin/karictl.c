@@ -1544,10 +1544,13 @@ static void sr_system(kr_anon_t *a, kr_buf_t *rep) {
     l = sizeof(swap); if (sysctlbyname("vm.swap_total", &swap, &l, NULL, 0) != 0) swap = 0;
     kr_learn_host(a, u.nodename);
     sr_head(rep, "versions and system");
-    snprintf(line, sizeof(line), "karictl: %s\nOpenSSL: %s\nsystem: %s %s %s (osreldate %d, %s kernel)\nhost: %s\nCPUs: %d\nmemory: %llu bytes, %llu free; swap %llu bytes\n",
-             KARIDNS_VERSION, OpenSSL_version(OPENSSL_VERSION), u.sysname, u.release, u.machine, osrel, strcmp(ident, "GENERIC") == 0 ? "GENERIC" : "custom",
-             u.nodename, ncpu, (unsigned long long)ma_host_ram(), (unsigned long long)vfree * (unsigned long long)getpagesize(), (unsigned long long)swap);
-    kr_text(a, line, strlen(line), rep);
+    snprintf(line, sizeof(line), "karictl: %s\nOpenSSL: %s\nsystem: %s %s %s (osreldate %d, %s kernel)\nhost: ",
+             KARIDNS_VERSION, OpenSSL_version(OPENSSL_VERSION), u.sysname, u.release, u.machine, osrel, strcmp(ident, "GENERIC") == 0 ? "GENERIC" : "custom");
+    kr_puts(rep, line);
+    kr_text(a, u.nodename, strlen(u.nodename), rep);
+    snprintf(line, sizeof(line), "\nCPUs: %d\nmemory: %llu bytes, %llu free; swap %llu bytes\n",
+             ncpu, (unsigned long long)ma_host_ram(), (unsigned long long)vfree * (unsigned long long)getpagesize(), (unsigned long long)swap);
+    kr_puts(rep, line);
 }
 
 /* The records and core files a crash left: named with size and time, never read.  They are where karidns writes them: options { directory }, else

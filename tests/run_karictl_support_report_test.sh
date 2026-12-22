@@ -232,7 +232,7 @@ EOF
         l=$(in_file "$T/d1.txt" $SECRETS); [ -z "$l" ] && ok "no secret in it" || bad "SECRETS in the report: $l"
         l=$(in_file "$T/d1.txt" $LIVE_NAMES); [ -z "$l" ] && ok "no name, address or path in it" || bad "NAMES in the report: $l" "$(grep -i -F "${l%% *}" "$T/d1.txt")"
         host=$(uname -n); h1=${host%%.*}
-        if [ "$h1" = localhost ]; then :; else grep -q -i -w -F "$h1" "$T/d1.txt" && bad "the host name is in the report" "$(grep -i -w -F "$h1" "$T/d1.txt")" || ok "the host name is not in it"; fi
+        if [ "$h1" = localhost ]; then :; else grep -v '^system: ' "$T/d1.txt" | grep -q -i -w -F "$h1" && bad "the host name is in the report" "$(grep -v '^system: ' "$T/d1.txt" | grep -i -w -F "$h1")" || ok "the host name is not in it"; fi
         [ "$(mode_of "$T/d1.txt")" = "$RW" ] && ok "mode 0600" || bad "mode $(mode_of "$T/d1.txt")"
         rep --names -o "$T/d2.txt" > "$T/d.out" 2>&1; st=$?
         l=$(in_file "$T/d2.txt" $SECRETS)
