@@ -192,6 +192,11 @@ a.*.w A 192.0.2.8
 fx zone.dup-records zone ck.test "$T/ck.test.conf"
 fx zone.mx.address zone ck.test "$T/ck.test.conf"
 fx zone.names.target zone ck.test "$T/ck.test.conf"
+zfix zone.mx.address chk.test 'check-mx warn;' '@ MX 10 192.0.2.9.
+sub NS 192.0.2.9
+spf SPF "v=spf1 -all"'
+fx zone.ns.address zone -n warn chk.test "$T/chk.test.conf"
+fx zone.spf.no-txt zone -T warn chk.test "$T/chk.test.conf"
 # a tinydns file with a record that no zone of the view owns
 printf '=host.other.test:192.0.2.9:300\n' > "$T/tiny.data"
 printf 'zone "tiny.test" { type master; file "%s/tiny.data"; file-format tinydns; };\n' "$T" > "$T/tiny.conf"
@@ -250,6 +255,7 @@ mkdir "$T/adir"; fx io.not-regular conf "$T/adir"
 fx usage.command.missing
 fx usage.command.unknown frobnicate
 fx usage.args zone
+fx usage.option zone -k bogus x.test
 fx usage.args db a b c
 
 # the check protocol: lines of a loader that has things to say about the settings
@@ -343,9 +349,11 @@ io.stdin.read
 zone.zonemd.compute-failed
 EOF
 # printed only when the zone checks get records no zone file can hold (tests/test_coverage_sweep_tools.c, built as test_coverage_sweep_tools-codelog);
-# internal.oom: its allocation failures of the zone checks (zone_lint_test_nomem)
+# internal.oom: its allocation failures of the zone checks (zone_lint_test_nomem); zone.glue.mismatch, zone.lookup.failed: its resolver for -i full
 cat > "$T/sweep.txt" <<'EOF'
 internal.oom
+zone.glue.mismatch
+zone.lookup.failed
 zone.zonemd.hash-invalid
 zone.zonemd.scheme-invalid
 zone.csync.type-unknown
@@ -436,7 +444,6 @@ db.zone.driver
 db.zone.no-source
 db.zone.output
 db.zone.output-exists
-usage.option
 EOF
 cat "$T/zonetool.txt" >> "$T/skip.txt"
 sort -u "$T/skip.txt" -o "$T/skip.txt"

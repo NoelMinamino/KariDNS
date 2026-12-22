@@ -331,7 +331,7 @@ On aarch64 use the files with `aarch64` (`dag-?.?.?-1.el9.aarch64.rpm`, `dag_?.?
 Download `dag-?.?.?-windows-x86_64.zip` from [GitHub Releases](https://github.com/NoelMinamino/KariDNS/releases).
 
 1. Extract the ZIP archive.
-2. Keep the programs together with the DLLs next to it, and add that folder to your `%PATH%` (or copy them all into a directory that is already in `%PATH%`).
+2. Keep the programs together with the DLLs next to them, and add that folder to your `%PATH%` (or copy them all into a directory that is already in `%PATH%`).
 3. Open Command Prompt or PowerShell:
    ```cmd
    dag.exe example.com A @192.0.2.53

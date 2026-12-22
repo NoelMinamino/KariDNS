@@ -1,6 +1,6 @@
 /* libFuzzer harness: what dnsherd reads from its command line and from the names file (tools/dnsherd/dnsherd_opts.c, tools/dnsherd/dnsherd_load.c): the input is
- * the words of a command line, then the tokens a controller sends to an agent, then a file of names.  The checks are the sanitizers, and that an agent takes
- * the options a controller of the same version makes of a command line it accepted. */
+ * the words of a command line, then the tokens a controller sends to an agent, then a file of names.  The checks are the sanitizers, and that
+ * `hd_agent_check_tokens()` accepts the tokens a controller of the same version makes from a command line it accepted. */
 #include "../../tools/dnsherd/dnsherd.h"
 #include <stdlib.h>
 #include <string.h>
