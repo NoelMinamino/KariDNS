@@ -112,6 +112,18 @@ tests/test_pdns_reader.c
 tests/test_zone_image.c
 tests/run_karicheck_codes_test.sh
 
+[named-checkzone-options]
+note: karicheck zone / zones take the options of named-checkzone 9.20 (kc_zone_options()) over the check-* options of karidns.conf (zone_vopts_effective()); the checks are in dns_zone_lint.c (zone_lint_checkzone_t). A new option or default goes to the usage text, the table of docs/karicheck.md and the comparison with named-checkzone.
+tools/admin/karicheck.c
+src/zone/dns_zone_lint.c
+src/zone/dns_zone_lint.h
+src/config/dns_config_parser.c
+docs/karicheck.md
+man/karicheck.8
+tests/run_karicheck_checkzone_flags_test.sh
+tests/run_bind_option_values_test.sh
+tests/test_coverage_sweep_tools.c
+
 [db-drivers]
 note: SQLite3 and PostgreSQL behind db_driver_t: a driver function is added or changed in both, and the _pg tests mirror the SQLite3 tests.
 src/db/dns_db_driver.h

@@ -250,6 +250,7 @@ mkdir "$T/adir"; fx io.not-regular conf "$T/adir"
 fx usage.command.missing
 fx usage.command.unknown frobnicate
 fx usage.args zone
+fx usage.option zone -k bogus x.test
 fx usage.args db a b c
 
 # the check protocol: lines of a loader that has things to say about the settings
@@ -436,7 +437,6 @@ db.zone.driver
 db.zone.no-source
 db.zone.output
 db.zone.output-exists
-usage.option
 EOF
 cat "$T/zonetool.txt" >> "$T/skip.txt"
 sort -u "$T/skip.txt" -o "$T/skip.txt"

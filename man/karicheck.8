@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-12-21" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-23" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -7,13 +7,13 @@ karicheck \- Configuration and Zone File Validation Utility for KariDNS
 .nf
 karicheck conf [config_path]
 \&
-karicheck zones [config_path]
+karicheck zones [check options] [config_path]
 \&
-karicheck zone <domain> [config_path]
+karicheck zone [check options] <domain> [config_path]
 \&
-karicheck zone <domain> <zone_file_path>
+karicheck zone [check options] <domain> <zone_file_path>
 \&
-karicheck zone <domain> \-
+karicheck zone [check options] <domain> \-
 \&
 karicheck db [view] [config_path]
 \&
@@ -26,6 +26,10 @@ karicheck \-v | \-\-version
 karicheck \-h | \-\-help
 .fi
 .RE
+.PP
+Check options: \fB\-k\fR \fB\-m\fR \fB\-M\fR \fB\-n\fR \fB\-r\fR \fB\-S\fR
+\fIfail\fR|\fIwarn\fR|\fIignore\fR, \fB\-T\fR \fB\-W\fR \fIwarn\fR|\fIignore\fR,
+\fB\-i\fR \fImode\fR, \fB\-l\fR \fIttl\fR, \fB\-q\fR (see ZONE CHECK OPTIONS).
 .SH DESCRIPTION
 \fBkaricheck\fR is a static validation and syntax inspection tool for
 \fBkaridns(8)\fR configuration files and zone files (BIND-style RFC 1035 master
@@ -104,6 +108,116 @@ or ends in \fB.conf\fR. See Database checks.
 .TP 8
 \fB\-v\fR, \fB\-\-version\fR
 Print the version and exit.
+.SH ZONE CHECK OPTIONS
+\fBzone\fR and \fBzones\fR take these options of BIND's \fBnamed\-checkzone\fR,
+with its letters, values and meaning (compared with 9.20.31). They come after
+the command and before its other arguments; letters can be joined (\fB\-qk
+fail\fR), a value can follow its letter directly (\fB\-kfail\fR), \fB\-\-\fR
+ends the options (for a domain that starts with \fB\-\fR), and the last option
+of a kind counts. An option takes the place of the \fBcheck\-*\fR option (or
+\fBmax\-zone\-ttl\fR) of the configuration for this run.
+.PP
+\fIfail\fR reports an error (exit status 1), \fIwarn\fR a warning, \fIignore\fR
+nothing.
+.TP 8
+\fB\-k\fR \fIfail\fR|\fIwarn\fR|\fIignore\fR
+\fBcheck\-names\fR: the owners of A, AAAA, A6, MX and WKS records and the names
+in NS, MX, SRV, SVCB / HTTPS, AFSDB, RT, A6, DSYNC, SOA and reverse-tree PTR
+records must be host names; the owners of MB and MG records and the names in SOA
+(RNAME), RP and MINFO records must be mailbox names.
+.TP 8
+\fB\-m\fR \fIfail\fR|\fIwarn\fR|\fIignore\fR
+\fBcheck\-mx\fR: an MX target that is an IP address, with or without the final
+dot. With \fIfail\fR an MX target of the zone that has no address is an error
+too.
+.TP 8
+\fB\-M\fR \fIfail\fR|\fIwarn\fR|\fIignore\fR
+\fBcheck\-mx\-cname\fR: an MX target that is a CNAME (also of a wildcard) or
+below a DNAME.
+.TP 8
+\fB\-n\fR \fIfail\fR|\fIwarn\fR|\fIignore\fR
+An NS target that is an IP address, with or without the final dot.
+.TP 8
+\fB\-r\fR \fIfail\fR|\fIwarn\fR|\fIignore\fR
+Records of an RRset that are different for DNSSEC but the same for plain DNS:
+AMTRELAY, HIP, IPSECKEY, LP or NSEC records that differ only in the case of a
+name. The same record twice is one record and is not reported. The option also
+turns \fBcheck\-dup\-records\fR of the configuration off, which reports the same
+record twice.
+.TP 8
+\fB\-S\fR \fIfail\fR|\fIwarn\fR|\fIignore\fR
+\fBcheck\-srv\-cname\fR: as \fB\-M\fR, for SRV targets.
+.TP 8
+\fB\-T\fR \fIwarn\fR|\fIignore\fR
+A name with SPF records (type 99) but no TXT record that starts with
+\fBv=spf1\fR. (The JSON document has it as \fBzone.syntax\fR with severity
+\fBwarning\fR.)
+.TP 8
+\fB\-W\fR \fIwarn\fR|\fIignore\fR
+\fBcheck\-wildcard\fR: an owner name with a \fB*\fR label that is not the first
+one.
+.TP 8
+\fB\-i\fR \fIfull\fR|\fIfull-sibling\fR|\fIlocal\fR|\fIlocal-sibling\fR|\fInone\fR
+The integrity checks: the glue of delegations, the addresses of MX and SRV
+targets, and DS records at a name that is no delegation (error). \fIlocal\fR
+looks at the zone only. \fIfull\fR also asks the resolver of the host
+(\fBgetaddrinfo(3)\fR) for the MX and SRV targets the zone does not answer for
+(an alias is reported as \fB\-M\fR / \fB\-S\fR say, no address is a warning) and
+compares the glue with the addresses it gives (warnings). \fIfull-sibling\fR and
+\fIlocal-sibling\fR do not ask for glue that lies below another delegation of
+the zone. \fInone\fR leaves all of it out, and with it \fB\-M\fR, \fB\-S\fR and
+\fB\-T\fR; a target of the apex NS records in the zone needs an address with
+every mode.
+.TP 8
+\fB\-l\fR \fIttl\fR
+The highest TTL allowed, in seconds: a zone with a higher one is refused (exit
+status 1). The TTL of an RRset is the one of its first record. \fB0\fR means no
+limit. As in \fBnamed\-checkzone\fR the value is a plain number without units
+(\fB0x\fR hexadecimal, a leading \fB0\fR octal).
+.TP 8
+\fB\-q\fR
+No output, only the exit status. A usage error is still reported. Not together
+with \fB\-\-json\fR.
+.PP
+Defaults:
+.PP
+.TS
+lbw(16) lb lbw(17) lbw(17)
+lw(16) l lw(17) lw(17).
+\&Option	\&\fBnamed\-checkzone\fR	T{
+\fBkaricheck zone <domain> <file>\fR
+T}	T{
+\fBkaricheck zones\fR, \fBzone <domain> [config_path]\fR
+T}
+_
+T{
+\fB\-k\fR \fB\-m\fR \fB\-n\fR \fB\-r\fR \fB\-T\fR \fB\-W\fR
+T}	\&warn	\&warn	T{
+the \fBcheck\-*\fR option of the configuration; no finding without one
+T}
+\&\fB\-S\fR	\&warn	\&warn	T{
+\fBcheck\-srv\-cname\fR; warn without it
+T}
+\&\fB\-M\fR	\&warn	T{
+an MX target that is itself a CNAME: fail; an alias through a wildcard or a
+DNAME: warn
+T}	T{
+\fBcheck\-mx\-cname\fR; fail without it
+T}
+\&\fB\-i\fR	\&full	T{
+local, but a DS record at a name that is no delegation is not reported
+T}	T{
+the same, or \fBcheck\-integrity\fR
+T}
+\&\fB\-l\fR	\&none	\&none	\&\fBmax\-zone\-ttl\fR
+.TE
+.PP
+Differences from \fBnamed\-checkzone\fR: \fBkaricheck\fR asks the DNS only with
+\fB\-i full\fR or \fB\-i full\-sibling\fR; a usage error exits with 2
+(\fBnamed\-checkzone\fR: 1); a value that \fB\-W\fR does not have, and a
+negative, empty or too large \fB\-l\fR, are usage errors (\fBnamed\-checkzone\fR
+ignores them); an NS target that is a CNAME is an error with every mode of
+\fB\-i\fR.
 .SH VALIDATION CHECKS
 .SS Configuration checks
 .IP \(bu 2
@@ -556,17 +670,18 @@ says that LUA records are kept for transfers and never answered
 .IP \(bu 2
 The \fBcheck\-*\fR options of the zone's configuration set the severity of some
 of the findings above and add checks that report nothing without them
-(karidns(8) "BIND option values"): \fBcheck\-integrity\fR (the glue of
-delegations and the MX / SRV addresses; \fBno\fR skips them),
-\fBcheck\-mx\-cname\fR (an MX target that is a CNAME: error without the option),
-\fBcheck\-srv\-cname\fR (warning without the option), \fBcheck\-wildcard\fR (a
-\fB*\fR label that is not the first), \fBcheck\-dup\-records\fR (the same RR
-twice), \fBcheck\-mx\fR (an MX target that is an IP address) and
-\fBcheck\-names\fR (host names of A, AAAA and MX owners and of NS, MX, SRV and
-SOA MNAME targets). The size limits \fBmax\-records\fR,
-\fBmax\-records\-per\-type\fR, \fBmax\-types\-per\-name\fR and
-\fBmax\-zone\-ttl\fR (primary zones) are errors here because the server does not
-load such a zone. \fBkaricheck db\fR passes the options-level severities to
+(karidns(8) "BIND option values"; the options of ZONE CHECK OPTIONS replace
+them, and a zone file checked without a configuration has the defaults given
+there): \fBcheck\-integrity\fR (the glue of delegations and the MX / SRV
+addresses; \fBno\fR skips them), \fBcheck\-mx\-cname\fR (an MX target that is a
+CNAME: error without the option), \fBcheck\-srv\-cname\fR (warning without the
+option), \fBcheck\-wildcard\fR (a \fB*\fR label that is not the first),
+\fBcheck\-dup\-records\fR (the same RR twice), \fBcheck\-mx\fR (an MX target
+that is an IP address) and \fBcheck\-names\fR (host names of A, AAAA and MX
+owners and of NS, MX, SRV and SOA MNAME targets). The size limits
+\fBmax\-records\fR, \fBmax\-records\-per\-type\fR, \fBmax\-types\-per\-name\fR
+and \fBmax\-zone\-ttl\fR (primary zones) are errors here because the server does
+not load such a zone. \fBkaricheck db\fR passes the options-level severities to
 \fBkaridns\-dbloader \-\-check \-\-zone\-checks\fR.
 .IP \(bu 2
 Every record must be serializable to wire format
@@ -3073,10 +3188,11 @@ database that cannot be read with the rights of the loader, or a loader that is
 not installed (\fBDB support is not installed\fR).
 .TP 8
 \fB2\fR
-Usage error (a missing or unknown command, missing or too many arguments; the
-usage text goes to standard error). Nothing was checked. Before this release a
-usage error exited with 1. With \fB\-\-json\fR the document holds the usage
-error (\fBusage.*\fR) and nothing is written to standard error.
+Usage error (a missing or unknown command, missing or too many arguments, an
+unknown option or a bad value of one; the usage text goes to standard
+error). Nothing was checked. Before this release a usage error exited with
+1. With \fB\-\-json\fR the document holds the usage error (\fBusage.*\fR) and
+nothing is written to standard error.
 .SH EXAMPLES
 .SS Check Configuration File Syntax
 .RS 2
@@ -3100,6 +3216,15 @@ karicheck zone example.com /usr/local/etc/karidns/karidns.conf
 .RS 2
 .nf
 karicheck zone example.com master/example.com.zone
+.fi
+.RE
+.SS Check a Zone as named-checkzone Does
+.RS 2
+.nf
+karicheck zone \-M warn \-i full example.com master/example.com.zone
+karicheck zone \-k fail \-m fail \-n fail \-i local \-l 86400 example.com master/example.com.zone
+karicheck zone \-q example.com master/example.com.zone && echo valid
+karicheck zones \-k warn \-r fail /usr/local/etc/karidns/karidns.conf
 .fi
 .RE
 .SS Check the Zones of a Database
