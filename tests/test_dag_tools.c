@@ -4768,10 +4768,10 @@ static void rpsrv_stop(rpsrv_t *s) {
     close(s->fd);
 }
 
-static char g_rp_dir[64], g_rp_out[16384], g_rp_diff[16384], g_rp_err[16384];
+static char g_rp_dir[512], g_rp_out[16384], g_rp_diff[16384], g_rp_err[16384];
 
 static void rp_slurp(const char *name, char *buf, size_t cap) {
-    char path[96];
+    char path[576];
     snprintf(path, sizeof(path), "%s/%s", g_rp_dir, name);
     FILE *f = fopen(path, "r");
     size_t n = f ? fread(buf, 1, cap - 1, f) : 0;
@@ -4782,7 +4782,7 @@ static void rp_slurp(const char *name, char *buf, size_t cap) {
 
 /* the descriptor `fd` now writes to the file `name`; what it was before */
 static int rp_redirect(int fd, const char *name) {
-    char path[96];
+    char path[576];
     snprintf(path, sizeof(path), "%s/%s", g_rp_dir, name);
     int save = dup(fd), to = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     assert(save >= 0 && to >= 0);
@@ -4793,7 +4793,7 @@ static int rp_redirect(int fd, const char *name) {
 
 /* dag --replay FILE ARGS...: the exit status; the report in g_rp_out, stderr in g_rp_err, the lines of --output-diff in g_rp_diff (diff_file) */
 static int rp_run(const char *file, const rpsrv_t *s1, const rpsrv_t *s2, bool diff_file, const char *const *more) {
-    char dif[96], t1[32], t2[32];
+    char dif[576], t1[32], t2[32];
     snprintf(dif, sizeof(dif), "%s/diff", g_rp_dir);
     snprintf(t1, sizeof(t1), "127.0.0.1:%d", s1->port);
     char *av[32] = { "dag", "--replay", (char *)file, "--server1", t1, "--timeout-ms", "400" };
@@ -4837,7 +4837,7 @@ static void rp_eq(const char *from, const char *key, long want) {
 }
 
 static const char *rp_file(const void *data, size_t len, const char *suffix) {
-    static char p[96];
+    static char p[576];
     snprintf(p, sizeof(p), "%s/in.%s", g_rp_dir, suffix);
     FILE *f = fopen(p, "wb");
     assert(f);
@@ -5064,7 +5064,7 @@ static void test_dag_replay_recorded(void) {
     rp_eq(NULL, "Queries without a recorded response: ", 0);
 
     /* the name of the capture in the JSON report: UTF-8 of 2, 3 and 4 octets as it is, a quote escaped */
-    char from[96], to[96];
+    char from[576], to[576];
     snprintf(from, sizeof(from), "%s/in.pcap", g_rp_dir);
     snprintf(to, sizeof(to), "%s/\xC3\xA9\xE3\x81\x82\xF0\x9F\x90\xA1\"q.pcap", g_rp_dir);
     int moved = rename(from, to);
@@ -5107,7 +5107,10 @@ static void test_dag_replay_c5(void) {
     test_dag_replay_known_any_differences();
     test_dag_replay_known_edns_differences();
     const char *tmp = getenv("TMPDIR");
-    snprintf(g_rp_dir, sizeof(g_rp_dir), "%.40s/dag_rp.XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    const char *base = (tmp && *tmp && strlen(tmp) < sizeof(g_rp_dir) - 32) ? tmp : "/tmp";
+    size_t bl = strlen(base);
+    while (bl > 1 && base[bl - 1] == '/') bl--;
+    snprintf(g_rp_dir, sizeof(g_rp_dir), "%.*s/dag_rp.XXXXXX", (int)bl, base);
     char *made = mkdtemp(g_rp_dir);
     assert(made);
     test_dag_replay_two_servers();
@@ -5115,7 +5118,7 @@ static void test_dag_replay_c5(void) {
     test_dag_replay_recorded();
     static const char *const left[] = { "in.txt", "in.pcap", "in.dnstap" };
     for (size_t i = 0; i < sizeof(left) / sizeof(left[0]); i++) {
-        char p[96];
+        char p[576];
         snprintf(p, sizeof(p), "%s/%s", g_rp_dir, left[i]);
         unlink(p);
     }
