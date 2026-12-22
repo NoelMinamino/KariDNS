@@ -425,9 +425,8 @@ static bool kc_view_has_zone(const void *ud, const char *name) {
     return view_find_zone_config((const view_config_t *)ud, name) != NULL || view_find_in_view((const view_config_t *)ud, name) != NULL;
 }
 
-/* zone_lint_checkzone_t.lookup: the addresses of a name from the resolver of the host, asked for as named-checkzone does (check-tool.c) */
-KARIDNS_TOOL_FN void kc_lookup(void *ud, const char *name, zone_lint_addrs_t *out) {
-    (void)ud;
+/* the addresses of a name from the resolver of the host, asked for as named-checkzone does (check-tool.c) */
+KARIDNS_TOOL_FN void kc_getaddrs(const char *name, zone_lint_addrs_t *out) {
     struct addrinfo hints, *ai = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_flags = AI_CANONNAME;
@@ -459,9 +458,55 @@ KARIDNS_TOOL_FN void kc_lookup(void *ud, const char *name, zone_lint_addrs_t *ou
     freeaddrinfo(ai);
 }
 
-/* The options of `zone` / `zones` over the check-* options of the configuration (`veff`).  true: *cz applies (an option was given, or this is a
- * standalone zone file, whose defaults are those of named-checkzone: warn). */
-KARIDNS_TOOL_FN bool kc_apply_zone_opts(const kc_zone_opts_t *o, bool standalone, zone_veff_t *veff, zone_lint_checkzone_t *cz) {
+/* What was asked for, and the answer: one question for a name in a run, however many NS, MX and SRV records of however many zones name it (one that
+ * does not answer costs the time-out of the resolver) */
+typedef struct { char *name; zone_lint_addrs_t ad; } kc_answer_t;
+typedef struct {
+    void (*ask)(const char *name, zone_lint_addrs_t *out);
+    kc_answer_t **slot;         /* open addressing; cap is a power of two */
+    size_t cap, n;
+} kc_answers_t;
+static kc_answers_t g_kc_answers = { kc_getaddrs, NULL, 0, 0 };
+
+/* the slot of a name: its answer, or the empty one it goes to */
+KARIDNS_TOOL_FN kc_answer_t **kc_answer_slot(kc_answer_t **slot, size_t cap, const char *name) {
+    size_t s = dns_name_hash_ci(name) & (cap - 1);
+    while (slot[s] && !domain_names_match_ci(slot[s]->name, name)) s = (s + 1) & (cap - 1);
+    return &slot[s];
+}
+
+/* zone_lint_checkzone_t.lookup; ud: the kc_answers_t.  Without memory the answer is not kept. */
+KARIDNS_TOOL_FN void kc_lookup(void *ud, const char *name, zone_lint_addrs_t *out) {
+    kc_answers_t *c = ud;
+    const kc_answer_t *known = c->cap ? *kc_answer_slot(c->slot, c->cap, name) : NULL;
+    if (known) {
+        *out = known->ad;
+        return;
+    }
+    c->ask(name, out);
+    if ((c->n + 1) * 2 > c->cap) {
+        const size_t cap = c->cap ? c->cap * 2 : 64;
+        kc_answer_t **slot = calloc(cap, sizeof(*slot));
+        if (!slot) return;
+        for (size_t k = 0; k < c->cap; k++)
+            if (c->slot[k]) *kc_answer_slot(slot, cap, c->slot[k]->name) = c->slot[k];
+        free(c->slot);
+        c->slot = slot;
+        c->cap = cap;
+    }
+    kc_answer_t *a = malloc(sizeof(*a));
+    if (!a || !(a->name = strdup(name))) {
+        free(a);
+        return;
+    }
+    a->ad = *out;
+    *kc_answer_slot(c->slot, c->cap, name) = a;
+    c->n++;
+}
+
+/* The options of `zone` / `zones` over the check-* options of the configuration (`veff`), and the checks of named-checkzone they turn on (*cz): each
+ * option its own, and all of them for a standalone zone file, whose defaults are those of named-checkzone (warn). */
+KARIDNS_TOOL_FN void kc_apply_zone_opts(const kc_zone_opts_t *o, bool standalone, zone_veff_t *veff, zone_lint_checkzone_t *cz) {
     const uint8_t dflt = standalone ? CHK_WARN : CHK_DEFAULT, off = standalone ? CHK_WARN : CHK_IGNORE;
 #define KC_SET(field, opt, d) do { if ((opt) != CHK_DEFAULT) (field) = (opt); else if ((d) != CHK_DEFAULT) (field) = (d); } while (0)
     KC_SET(veff->check_names, o->names, dflt);
@@ -473,17 +518,24 @@ KARIDNS_TOOL_FN bool kc_apply_zone_opts(const kc_zone_opts_t *o, bool standalone
     KC_SET(cz->identical, o->identical, off);
     KC_SET(cz->spf, o->spf, off);
 #undef KC_SET
+    const bool all = standalone || o->integrity != KI_NOT_GIVEN;
+    cz->names = standalone || o->names != CHK_DEFAULT;
+    cz->mx_address = standalone || o->mx != CHK_DEFAULT;
+    cz->ns_targets = all;
+    cz->mx_targets = all || o->mx != CHK_DEFAULT || o->mx_cname != CHK_DEFAULT;
+    cz->srv_targets = all || o->srv_cname != CHK_DEFAULT;
     if (o->identical != CHK_DEFAULT) veff->chk[ZC_DUP_RECORDS] = CHK_IGNORE;      /* (-r takes the place of check-dup-records) */
     cz->ds = CHK_IGNORE;      /* (an error with -i only: a zone with a misplaced DS record passed before) */
     if (o->integrity != KI_NOT_GIVEN) {
         cz->no_integrity = o->integrity == KI_NONE;
         cz->no_sibling = o->integrity == KI_FULL_SIBLING || o->integrity == KI_LOCAL_SIBLING;
         cz->ds = CHK_FAIL;
-        if (o->integrity == KI_FULL || o->integrity == KI_FULL_SIBLING) cz->lookup = kc_lookup;
+        if (o->integrity == KI_FULL || o->integrity == KI_FULL_SIBLING) {
+            cz->lookup = kc_lookup;
+            cz->lookup_ud = &g_kc_answers;
+        }
         veff->chk[ZC_INTEGRITY] = cz->no_integrity ? CHK_IGNORE : CHK_DEFAULT;
     }
-    return standalone || o->integrity != KI_NOT_GIVEN || o->names != CHK_DEFAULT || o->mx != CHK_DEFAULT || o->mx_cname != CHK_DEFAULT || o->ns != CHK_DEFAULT ||
-           o->identical != CHK_DEFAULT || o->srv_cname != CHK_DEFAULT || o->spf != CHK_DEFAULT || o->wildcard != CHK_DEFAULT;
 }
 
 KARIDNS_TOOL_FN int check_zone_run(const char *domain_raw, const char *file_arg, bool is_standalone, bool is_catalog, const char *file_format, const zone_config_t *zcfg, const server_config_t *cfg, const view_config_t *view) {
@@ -736,7 +788,7 @@ KARIDNS_TOOL_FN int check_zone_run(const char *domain_raw, const char *file_arg,
     {
         /* the library of zone checks (dns_zone_lint.c) is shared with karidns-dbloader --check, which runs it on database zones */
         zone_lint_checkzone_t cz = {0};
-        const bool use_cz = kc_apply_zone_opts(&g_kc_zopt, is_standalone, &veff, &cz);
+        kc_apply_zone_opts(&g_kc_zopt, is_standalone, &veff, &cz);
         zone_lint_in_t lin = {0};
         lin.domain = domain;
         lin.src = file_path;
@@ -748,7 +800,7 @@ KARIDNS_TOOL_FN int check_zone_run(const char *domain_raw, const char *file_arg,
         lin.loc_tag_count = (zcfg && zext(zcfg)->location_tags) ? zext(zcfg)->location_tag_count : (cfg ? cfg->location_tag_count : 0);
         lin.chk = veff.chk;
         lin.chk_names = veff.check_names;
-        lin.cz = use_cz ? &cz : NULL;
+        lin.cz = &cz;
         zone_lint_records(&arena, &lin, &tally);
     }
 
@@ -2685,7 +2737,10 @@ KARIDNS_TOOL_FN int kc_run(int argc, char **argv) {
     if (strcmp(argv[1], "zone") == 0 || strcmp(argv[1], "zones") == 0) {
         if (kc_zone_options(&argc, &argv) != 0) return 2;
         if (strcmp(argv[1], "zone") == 0 && argc < 3) return kc_usage(argv[0], DC_USAGE_ARGS, "zone needs a domain name (zone <domain> [config_path | zone_file | -])");
-        if (g_kc_zopt.quiet && !kc_be_quiet()) return 1;
+        if (g_kc_zopt.quiet && !kc_be_quiet()) {
+            fprintf(stderr, "karicheck: -q: cannot send the output to /dev/null: %s\n", strerror(errno));
+            return 1;
+        }
     }
     const char *cmd = argv[1];
     /* the commands that read the server's configuration keep root unless -u names a user (g_kc_user above says why); the standalone zone

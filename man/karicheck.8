@@ -115,7 +115,8 @@ the command and before its other arguments; letters can be joined (\fB\-qk
 fail\fR), a value can follow its letter directly (\fB\-kfail\fR), \fB\-\-\fR
 ends the options (for a domain that starts with \fB\-\fR), and the last option
 of a kind counts. An option takes the place of the \fBcheck\-*\fR option (or
-\fBmax\-zone\-ttl\fR) of the configuration for this run.
+\fBmax\-zone\-ttl\fR) of the configuration for this run, and changes its own
+check only: every other check stays as the configuration has it.
 .PP
 \fIfail\fR reports an error (exit status 1), \fIwarn\fR a warning, \fIignore\fR
 nothing.
@@ -124,7 +125,8 @@ nothing.
 \fBcheck\-names\fR: the owners of A, AAAA, A6, MX and WKS records and the names
 in NS, MX, SRV, SVCB / HTTPS, AFSDB, RT, A6, DSYNC, SOA and reverse-tree PTR
 records must be host names; the owners of MB and MG records and the names in SOA
-(RNAME), RP and MINFO records must be mailbox names.
+(RNAME), RP and MINFO records must be mailbox names. (\fBcheck\-names\fR of the
+configuration without \fB\-k\fR looks at fewer: see VALIDATION CHECKS.)
 .TP 8
 \fB\-m\fR \fIfail\fR|\fIwarn\fR|\fIignore\fR
 \fBcheck\-mx\fR: an MX target that is an IP address, with or without the final
@@ -133,7 +135,8 @@ too.
 .TP 8
 \fB\-M\fR \fIfail\fR|\fIwarn\fR|\fIignore\fR
 \fBcheck\-mx\-cname\fR: an MX target that is a CNAME (also of a wildcard) or
-below a DNAME.
+below a DNAME. With \fB\-M\fR, \fB\-m\fR or \fB\-i\fR the MX records of names at
+or below a delegation are not looked at, as in \fBnamed\-checkzone\fR.
 .TP 8
 \fB\-n\fR \fIfail\fR|\fIwarn\fR|\fIignore\fR
 An NS target that is an IP address, with or without the final dot.
@@ -146,12 +149,12 @@ turns \fBcheck\-dup\-records\fR of the configuration off, which reports the same
 record twice.
 .TP 8
 \fB\-S\fR \fIfail\fR|\fIwarn\fR|\fIignore\fR
-\fBcheck\-srv\-cname\fR: as \fB\-M\fR, for SRV targets.
+\fBcheck\-srv\-cname\fR: as \fB\-M\fR, for SRV targets and records (with
+\fB\-S\fR or \fB\-i\fR).
 .TP 8
 \fB\-T\fR \fIwarn\fR|\fIignore\fR
 A name with SPF records (type 99) but no TXT record that starts with
-\fBv=spf1\fR. (The JSON document has it as \fBzone.syntax\fR with severity
-\fBwarning\fR.)
+\fBv=spf1\fR (\fBzone.spf.no\-txt\fR).
 .TP 8
 \fB\-W\fR \fIwarn\fR|\fIignore\fR
 \fBcheck\-wildcard\fR: an owner name with a \fB*\fR label that is not the first
@@ -163,11 +166,16 @@ targets, and DS records at a name that is no delegation (error). \fIlocal\fR
 looks at the zone only. \fIfull\fR also asks the resolver of the host
 (\fBgetaddrinfo(3)\fR) for the MX and SRV targets the zone does not answer for
 (an alias is reported as \fB\-M\fR / \fB\-S\fR say, no address is a warning) and
-compares the glue with the addresses it gives (warnings). \fIfull-sibling\fR and
-\fIlocal-sibling\fR do not ask for glue that lies below another delegation of
-the zone. \fInone\fR leaves all of it out, and with it \fB\-M\fR, \fB\-S\fR and
-\fB\-T\fR; a target of the apex NS records in the zone needs an address with
-every mode.
+compares the glue with the addresses it gives (warnings;
+\fBzone.glue.mismatch\fR, and \fBzone.lookup.failed\fR when a look-up fails); an
+NS target outside the zone is not asked for, as in the source of
+\fBnamed\-checkzone\fR (\fBcheckns()\fR). Each name is asked for once in a run,
+one after the other, so the time a run takes grows with the number of different
+names whose servers do not answer (each costs the time-out of the resolver), as
+with \fBnamed\-checkzone\fR. \fIfull-sibling\fR and \fIlocal-sibling\fR do not
+ask for glue that lies below another delegation of the zone. \fInone\fR leaves
+all of it out, and with it \fB\-M\fR, \fB\-S\fR and \fB\-T\fR; a target of the
+apex NS records in the zone needs an address with every mode.
 .TP 8
 \fB\-l\fR \fIttl\fR
 The highest TTL allowed, in seconds: a zone with a higher one is refused (exit
@@ -217,7 +225,16 @@ Differences from \fBnamed\-checkzone\fR: \fBkaricheck\fR asks the DNS only with
 (\fBnamed\-checkzone\fR: 1); a value that \fB\-W\fR does not have, and a
 negative, empty or too large \fB\-l\fR, are usage errors (\fBnamed\-checkzone\fR
 ignores them); an NS target that is a CNAME is an error with every mode of
-\fB\-i\fR.
+\fB\-i\fR. An address written without the final dot (\fB\-m\fR, \fB\-n\fR) is
+recognized in the expanded name, not in the text of the file:
+\fB192.0.2.1.ex.test.\fR written in full in the zone \fBex.test\fR is reported
+too, and \fB192.0.2.1\fR after \fB$ORIGIN 10.ex.test.\fR is not (the name is
+then \fB192.0.2.1.10.ex.test.\fR).
+.PP
+A target in the RFC 3597 form (\fBMX \e# ...\fR, a tinydns \fB:\fR line) is
+followed as the same record in text form (\fB\-M\fR, \fB\-S\fR, \fB\-i\fR); as
+in \fBnamed\-checkzone\fR, \fB\-k\fR, \fB\-m\fR (the address) and \fB\-n\fR do
+not look at the names in such RDATA.
 .SH VALIDATION CHECKS
 .SS Configuration checks
 .IP \(bu 2
@@ -2125,6 +2142,23 @@ verified
 \fIMeaning:\fR an in-bailiwick NS target of a delegation has no A or AAAA record
 (glue)
 .TP 8
+\fBzone.glue.mismatch\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR the glue of a delegation and the addresses the DNS gives for the
+name server differ (\-i full, full-sibling)
+.TP 8
+\fBzone.lookup.failed\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR the DNS look-up of an NS, MX or SRV target failed, so the target
+was not checked (\-i full, full-sibling)
+.TP 8
+\fBzone.ns.address\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR an NS target is an IP address
+.TP 8
 \fBzone.ns.no\-address\fR
 \fISeverity:\fR error
 .br
@@ -2190,6 +2224,12 @@ delegation point
 \fISeverity:\fR warning
 .br
 \fIMeaning:\fR an MX target is an IP address
+.TP 8
+\fBzone.spf.no\-txt\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR a name has SPF records (type 99) but no TXT record that starts
+with v=spf1
 .TP 8
 \fBzone.names.owner\fR
 \fISeverity:\fR error

@@ -80,18 +80,18 @@ When `config_path` is omitted, `/usr/local/etc/karidns/karidns.conf` is used (or
 
 ## ZONE CHECK OPTIONS
 
-`zone` and `zones` take these options of BIND's `named-checkzone`, with its letters, values and meaning (compared with 9.20.31). They come after the command and before its other arguments; letters can be joined (`-qk fail`), a value can follow its letter directly (`-kfail`), `--` ends the options (for a domain that starts with `-`), and the last option of a kind counts. An option takes the place of the `check-*` option (or `max-zone-ttl`) of the configuration for this run.
+`zone` and `zones` take these options of BIND's `named-checkzone`, with its letters, values and meaning (compared with 9.20.31). They come after the command and before its other arguments; letters can be joined (`-qk fail`), a value can follow its letter directly (`-kfail`), `--` ends the options (for a domain that starts with `-`), and the last option of a kind counts. An option takes the place of the `check-*` option (or `max-zone-ttl`) of the configuration for this run, and changes its own check only: every other check stays as the configuration has it.
 
 *fail* reports an error (exit status 1), *warn* a warning, *ignore* nothing.
 
 `-k` *fail*|*warn*|*ignore*
-: `check-names`: the owners of A, AAAA, A6, MX and WKS records and the names in NS, MX, SRV, SVCB / HTTPS, AFSDB, RT, A6, DSYNC, SOA and reverse-tree PTR records must be host names; the owners of MB and MG records and the names in SOA (RNAME), RP and MINFO records must be mailbox names.
+: `check-names`: the owners of A, AAAA, A6, MX and WKS records and the names in NS, MX, SRV, SVCB / HTTPS, AFSDB, RT, A6, DSYNC, SOA and reverse-tree PTR records must be host names; the owners of MB and MG records and the names in SOA (RNAME), RP and MINFO records must be mailbox names. (`check-names` of the configuration without `-k` looks at fewer: see [VALIDATION CHECKS](#validation-checks).)
 
 `-m` *fail*|*warn*|*ignore*
 : `check-mx`: an MX target that is an IP address, with or without the final dot. With *fail* an MX target of the zone that has no address is an error too.
 
 `-M` *fail*|*warn*|*ignore*
-: `check-mx-cname`: an MX target that is a CNAME (also of a wildcard) or below a DNAME.
+: `check-mx-cname`: an MX target that is a CNAME (also of a wildcard) or below a DNAME. With `-M`, `-m` or `-i` the MX records of names at or below a delegation are not looked at, as in `named-checkzone`.
 
 `-n` *fail*|*warn*|*ignore*
 : An NS target that is an IP address, with or without the final dot.
@@ -100,16 +100,16 @@ When `config_path` is omitted, `/usr/local/etc/karidns/karidns.conf` is used (or
 : Records of an RRset that are different for DNSSEC but the same for plain DNS: AMTRELAY, HIP, IPSECKEY, LP or NSEC records that differ only in the case of a name. The same record twice is one record and is not reported. The option also turns `check-dup-records` of the configuration off, which reports the same record twice.
 
 `-S` *fail*|*warn*|*ignore*
-: `check-srv-cname`: as `-M`, for SRV targets.
+: `check-srv-cname`: as `-M`, for SRV targets and records (with `-S` or `-i`).
 
 `-T` *warn*|*ignore*
-: A name with SPF records (type 99) but no TXT record that starts with `v=spf1`. (The JSON document has it as `zone.syntax` with severity `warning`.)
+: A name with SPF records (type 99) but no TXT record that starts with `v=spf1` (`zone.spf.no-txt`).
 
 `-W` *warn*|*ignore*
 : `check-wildcard`: an owner name with a `*` label that is not the first one.
 
 `-i` *full*|*full-sibling*|*local*|*local-sibling*|*none*
-: The integrity checks: the glue of delegations, the addresses of MX and SRV targets, and DS records at a name that is no delegation (error). *local* looks at the zone only. *full* also asks the resolver of the host (`getaddrinfo(3)`) for the MX and SRV targets the zone does not answer for (an alias is reported as `-M` / `-S` say, no address is a warning) and compares the glue with the addresses it gives (warnings). *full-sibling* and *local-sibling* do not ask for glue that lies below another delegation of the zone. *none* leaves all of it out, and with it `-M`, `-S` and `-T`; a target of the apex NS records in the zone needs an address with every mode.
+: The integrity checks: the glue of delegations, the addresses of MX and SRV targets, and DS records at a name that is no delegation (error). *local* looks at the zone only. *full* also asks the resolver of the host (`getaddrinfo(3)`) for the MX and SRV targets the zone does not answer for (an alias is reported as `-M` / `-S` say, no address is a warning) and compares the glue with the addresses it gives (warnings; `zone.glue.mismatch`, and `zone.lookup.failed` when a look-up fails); an NS target outside the zone is not asked for, as in the source of `named-checkzone` (`checkns()`). Each name is asked for once in a run, one after the other, so the time a run takes grows with the number of different names whose servers do not answer (each costs the time-out of the resolver), as with `named-checkzone`. *full-sibling* and *local-sibling* do not ask for glue that lies below another delegation of the zone. *none* leaves all of it out, and with it `-M`, `-S` and `-T`; a target of the apex NS records in the zone needs an address with every mode.
 
 `-l` *ttl*
 : The highest TTL allowed, in seconds: a zone with a higher one is refused (exit status 1). The TTL of an RRset is the one of its first record. `0` means no limit. As in `named-checkzone` the value is a plain number without units (`0x` hexadecimal, a leading `0` octal).
@@ -127,7 +127,9 @@ Defaults:
 | `-i` | full | local, but a DS record at a name that is no delegation is not reported | the same, or `check-integrity` |
 | `-l` | none | none | `max-zone-ttl` |
 
-Differences from `named-checkzone`: `karicheck` asks the DNS only with `-i full` or `-i full-sibling`; a usage error exits with 2 (`named-checkzone`: 1); a value that `-W` does not have, and a negative, empty or too large `-l`, are usage errors (`named-checkzone` ignores them); an NS target that is a CNAME is an error with every mode of `-i`.
+Differences from `named-checkzone`: `karicheck` asks the DNS only with `-i full` or `-i full-sibling`; a usage error exits with 2 (`named-checkzone`: 1); a value that `-W` does not have, and a negative, empty or too large `-l`, are usage errors (`named-checkzone` ignores them); an NS target that is a CNAME is an error with every mode of `-i`. An address written without the final dot (`-m`, `-n`) is recognized in the expanded name, not in the text of the file: `192.0.2.1.ex.test.` written in full in the zone `ex.test` is reported too, and `192.0.2.1` after `$ORIGIN 10.ex.test.` is not (the name is then `192.0.2.1.10.ex.test.`).
+
+A target in the RFC 3597 form (`MX \# ...`, a tinydns `:` line) is followed as the same record in text form (`-M`, `-S`, `-i`); as in `named-checkzone`, `-k`, `-m` (the address) and `-n` do not look at the names in such RDATA.
 
 ---
 
@@ -535,6 +537,9 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.zonemd.not-apex` | warning | a ZONEMD record is not at the zone apex |
 | `zone.zonemd.fields` | warning | a ZONEMD record has fewer than four fields |
 | `zone.glue.missing` | warning | an in-bailiwick NS target of a delegation has no A or AAAA record (glue) |
+| `zone.glue.mismatch` | warning | the glue of a delegation and the addresses the DNS gives for the name server differ (-i full, full-sibling) |
+| `zone.lookup.failed` | warning | the DNS look-up of an NS, MX or SRV target failed, so the target was not checked (-i full, full-sibling) |
+| `zone.ns.address` | warning | an NS target is an IP address |
 | `zone.ns.no-address` | error | an in-zone target of the apex NS RRset has no A or AAAA record |
 | `zone.target.no-address` | warning | an in-bailiwick MX, SRV or similar target has no A or AAAA record |
 | `zone.cname.coexists` | error | a CNAME shares its name with other record types |
@@ -548,6 +553,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.wildcard.non-terminal` | warning | an owner name contains a wildcard that is not the leftmost label |
 | `zone.dup-records` | warning | an RRset has duplicate records |
 | `zone.mx.address` | warning | an MX target is an IP address |
+| `zone.spf.no-txt` | warning | a name has SPF records (type 99) but no TXT record that starts with v=spf1 |
 | `zone.names.owner` | error | an owner name is not a valid host name (check-names) |
 | `zone.names.target` | error | a name in record data is not a valid host name (check-names) |
 | `zone.nsec3param.not-apex` | warning | an NSEC3PARAM is not at the zone apex |

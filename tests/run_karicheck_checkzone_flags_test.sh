@@ -2,7 +2,8 @@
 # karicheck zone / zones: the options of BIND's named-checkzone (-k -m -M -n -r -S -T -W -i -l -q).
 #   1. the command line: values, joined letters, `--`, the errors (exit status 2, a message, nothing checked), --json
 #   2. what each option does, on karicheck alone
-#   3. the options over the check-* options and max-zone-ttl of a configuration
+#   3. the options over the check-* options and max-zone-ttl of a configuration, for `zones <conf>` and `zone <domain> <conf>`; an option changes its
+#      own check only: with any other option the output and the exit status stay the same
 #   4. the same command lines given to named-checkzone 9.20 (SKIP without it): the exit status and the set of findings are the same.  Both tools
 #      run with `-i local` or stricter there, so that no DNS question is asked; -i full is tested in tests/test_coverage_sweep_tools.c.
 # Usage: sh tests/run_karicheck_checkzone_flags_test.sh      KC=./karicheck-asan runs it with another binary
@@ -178,6 +179,73 @@ cut NS ns1
 cut DS 1 8 2 0000000000000000000000000000000000000000000000000000000000000002
 x.cut DS 1 8 2 0000000000000000000000000000000000000000000000000000000000000003'
 zone apexns '@ NS nowhere'
+# gen "OCTETS" NAME...: RDATA in the RFC 3597 form: the octets (hex), then the names in wire form; the hex digits in tokens of four octets
+gen() {
+    perl -e 'my $h = lc shift; for my $n (@ARGV) { $h .= unpack("H*", pack("C/a*", $_)) for split /\./, $n; $h .= "00" }
+        printf "\\# %d %s", length($h) / 2, join(" ", $h =~ /(.{1,8})/g)' "$@"
+}
+zone gmx "c CNAME ns1
+@ MX $(gen 000a c.ex.test)
+*.w CNAME ns1
+@ MX $(gen 0014 x.w.ex.test)
+@ MX $(gen 001e nosuch.ex.test)
+@ MX $(gen 0028 mail.other)
+@ MX $(gen 0032 '')
+cut NS ns1
+mx.cut MX $(gen 000a c.ex.test)"
+zone gmxalias "c CNAME ns1
+@ MX $(gen 000a c.ex.test)"
+zone gsrv "c CNAME ns1
+_a._tcp SRV $(gen 000000000001 c.ex.test)
+_b._tcp SRV $(gen 000000000001 nosuch.ex.test)
+_c._tcp SRV $(gen 000000000001 '')"
+# (named-checkzone reads no name in this form for -k, -m and -n: section 4 compares)
+zone gip "a MX $(gen 000a 192.0.2.1)
+b MX $(gen 000a mail.other)
+s NS $(gen '' 192.0.2.2)"
+zone gglue "s1 NS $(gen '' ns.s1.ex.test)
+ns.s1 A $(gen C0000207)
+s2 NS $(gen '' ns.s2.ex.test)
+ns.s2 AAAA $(gen 20010db8000000000000000000000007)
+s3 NS ns.s3
+ns.s3 A $(gen C0000208)
+s4 NS $(gen '' ns.s4.ex.test)
+s5 NS $(gen '' ns.other)
+@ MX $(gen 000a ns1.ex.test)"
+zone gnames "p PTR a_b.other.
+ns NS $(gen '' n_s.other)
+mx MX $(gen 000a m_x.other)
+sr SRV $(gen 000000000001 s_r.other)
+af AFSDB $(gen 0001 a_f.other)
+rt RT $(gen 0001 r_t.other)
+rp RP $(gen '' a_b.c_d.other '')
+mi MINFO $(gen '' x_1.y_1.other x_2.y.z.other)
+sv HTTPS $(gen 0001 s_v.other)
+sv0 HTTPS $(gen 0000 s_0.other)
+ok MX $(gen 000a mail.other)"
+# the signatures of one name are an RRset for each type they cover (the first one here has a low TTL)
+SIGOF='8 3 300 20380101000000 20200101000000 1 ex.test. AAAA'
+zone ttlsig "a 300 A 192.0.2.1
+a 300 AAAA 2001:db8::1
+a 60 RRSIG A $SIGOF
+a 3600 RRSIG AAAA $SIGOF"
+zone ttlsigsame "a 300 A 192.0.2.1
+a 60 RRSIG A $SIGOF
+a 3600 RRSIG A 8 3 300 20380101000000 20200101000000 2 ex.test. AAAA"
+# data at and below a delegation, targets without an address, aliases by a wildcard: what the options look at in another way than karidns.conf
+zone cut 'c CNAME ns1
+*.w CNAME ns1
+cut NS ns1
+cut MX 10 c
+mx.cut MX 20 c
+_s.cut SRV 0 0 1 c
+_t._tcp SRV 0 0 1 x.w
+@ MX 30 x.w
+g NS y.w'
+zone cutmx 'c CNAME ns1
+cut NS ns1
+mx.cut MX 20 c'
+zone mxundotted 'a MX 10 192.0.2.1'
 zone ttl 'a 3600 A 192.0.2.1
 b 60 A 192.0.2.1
 b 7200 A 192.0.2.2
@@ -239,12 +307,20 @@ expect "-i local: it is an error (named-checkzone)" 1 "^\[ERROR\] DS record 'ds\
 expect "-i none: the apex NS target still needs an address" 1 "^\[ERROR\] NS target 'nowhere\.ex\.test\.' of the apex" zone -i none ex.test "$W/apexns.zone"
 expect "-l 300 names the first record above it" 1 "^\[ERROR\] Zone 'ex\.test\.': 'a\.ex\.test\.' A has TTL 3600, which exceeds the maximum TTL 300 \(-l\)" zone -l 300 ex.test "$W/ttl.zone"
 expect "-l: the first TTL of an RRset counts" 0 "is valid" zone -l 3600 ex.test "$W/ttl.zone"
+expect "-l: the signatures of another type are an RRset of their own" 1 "'a\.ex\.test\.' RRSIG has TTL 3600, which exceeds the maximum TTL 300" zone -l 300 ex.test "$W/ttlsig.zone"
+expect "-l: two signatures of one type are one RRset" 0 "!\(-l\)" zone -l 300 ex.test "$W/ttlsigsame.zone"
 expect "-l 0: no limit" 0 "is valid" zone -l 0 ex.test "$W/ttl.zone"
 expect "-l 0x12c is 300" 1 "maximum TTL 300 " zone -l 0x12c ex.test "$W/ttl.zone"
 
 echo "[3] the options over a configuration"
 conf() { # conf FILE ZONE OPTIONS
     printf 'options { %s };\nzone "ex.test" { type master; file "%s/%s.zone"; };\n' "$3" "$W" "$2" > "$W/$1.conf"
+}
+# both LABEL STATUS PATTERN CONF OPTIONS...: `zones` and `zone <domain>` over the configuration
+both() {
+    _bl=$1 _bs=$2 _bp=$3 _bc=$4; shift 4
+    expect "zones: $_bl" "$_bs" "$_bp" zones "$@" "$W/$_bc.conf"
+    expect "zone <domain> <conf>: $_bl" "$_bs" "$_bp" zone "$@" ex.test "$W/$_bc.conf"
 }
 conf plain names ''
 expect "zones, no option: check-names is off as before" 0 "!check-names" zones "$W/plain.conf"
@@ -266,7 +342,81 @@ expect "check-integrity no: an MX target that is a CNAME is an error" 1 "^\[ERRO
 expect "... and another option does not change that" 1 "^\[ERROR\] MX record 'ex\.test\.' points to CNAME target 'c\.ex\.test\.'" zones -k ignore "$W/noint.conf"
 expect "... nor bring the addresses back" 1 "!In-bailiwick" zones -k ignore "$W/noint.conf"
 expect "-i local over check-integrity no" 0 "In-bailiwick NS target 'ns\.s1\.ex\.test\.'" zones -i local "$W/glue.conf"
-expect "-n over the configuration" 1 "^\[ERROR\] NS record 'sub\.ex\.test\.' has the IP address '192\.0\.2\.1'" zone -n fail ex.test "$W/ns.zone"
+conf ns ns ''
+both "no option: an NS target that is an address is not reported" 0 "!has the IP address" ns
+both "-n fail" 1 "^\[ERROR\] NS record 'sub\.ex\.test\.' has the IP address '192\.0\.2\.1'" ns -n fail
+both "-n warn, without the final dot" 0 "^\[WARNING\] NS record 'sub2\.ex\.test\.' has the IP address '192\.0\.2\.2'" ns -n warn
+conf mxc mxalias 'check-mx-cname fail;'
+both "check-mx-cname fail" 1 "^\[ERROR\] MX record 'ex\.test\.' points to CNAME target" mxc
+both "-M warn over check-mx-cname fail" 0 "^\[WARNING\] MX record 'ex\.test\.' points to CNAME target" mxc -M warn
+both "-M ignore over check-mx-cname fail" 0 "!CNAME" mxc -M ignore
+conf mxi mxalias 'check-mx-cname ignore;'
+both "-M fail over check-mx-cname ignore" 1 "^\[ERROR\] MX record 'ex\.test\.' points to CNAME target" mxi -M fail
+conf srvc srvalias 'check-srv-cname ignore;'
+both "check-srv-cname ignore" 0 "!CNAME" srvc
+both "-S fail over check-srv-cname ignore" 1 "^\[ERROR\] SRV record '_a\._tcp\.ex\.test\.' points to CNAME target" srvc -S fail
+conf srvf srvalias 'check-srv-cname fail;'
+both "-S warn over check-srv-cname fail" 0 "^\[WARNING\] SRV record '_a\._tcp\.ex\.test\.' points to CNAME target" srvf -S warn
+conf spf spf ''
+both "no option: no SPF check" 0 "!has an SPF record" spf
+both "-T warn" 0 "^\[WARNING\] 'a\.ex\.test\.' has an SPF record" spf -T warn
+conf wild wild 'check-wildcard yes;'
+both "check-wildcard yes" 0 "^\[WARNING\] ownername 'x\.\*\.ex\.test\.' contains a non-terminal wildcard" wild
+both "-W ignore over check-wildcard yes" 0 "!non-terminal" wild -W ignore
+conf nowild wild ''
+both "-W warn without check-wildcard" 0 "^\[WARNING\] ownername 'x\.\*\.ex\.test\.' contains a non-terminal wildcard" nowild -W warn
+conf mxf mxnone 'check-mx warn;'
+both "-m fail: an MX target of the zone without an address is an error" 1 "^\[ERROR\] In-bailiwick MX target 'mail\.ex\.test\.' has no A/AAAA" mxf -m fail
+expect "--json: -T is zone.spf.no-txt" 0 '"severity": "warning", "code": "zone.spf.no-txt"' --json zones -T warn "$W/spf.conf"
+expect "--json: -n is zone.ns.address" 1 '"severity": "error", "code": "zone.ns.address"' --json zones -n fail "$W/ns.conf"
+
+# isolated CONF STATUS "OPTION VALUE"...: with each of these options, which find nothing in the zone, everything is as without an option
+isolated() {
+    _c=$1 _x=$2; shift 2
+    for _w in zones zone; do
+        _dom=; [ $_w = zones ] || _dom=ex.test
+        # shellcheck disable=SC2086
+        run "$_w" $_dom "$W/$_c.conf"; _plain=$OUT
+        if [ "$RC" -ne "$_x" ]; then bad "$_c.conf, $_w: exit status $RC, expected $_x" "$OUT"; continue; fi
+        for _o in "$@"; do
+            # shellcheck disable=SC2086
+            run "$_w" $_o $_dom "$W/$_c.conf"
+            if [ "$RC" -eq "$_x" ] && [ "$OUT" = "$_plain" ]; then ok "$_c.conf, $_w: $_o changes nothing (exit status $RC)"
+            else printf '%s\n' "$_plain" > "$W/plain.txt"; bad "$_c.conf, $_w: $_o: exit status $RC, $_x without it" "$(printf '%s\n' "$OUT" | diff "$W/plain.txt" -)"; fi
+        done
+    done
+}
+conf isoname soa 'check-names primary fail;'
+isolated isoname 0 "-m warn" "-m fail" "-M warn" "-n warn" "-n fail" "-r warn" "-S warn" "-T warn" "-W warn" "-i local" "-i none"
+conf isonames names 'check-names primary fail;'
+isolated isonames 1 "-m warn" "-M warn" "-n warn" "-r warn" "-S warn" "-T warn" "-W warn" "-i local"
+conf isomx mxnone 'check-mx fail;'
+isolated isomx 0 "-k warn" "-k fail" "-M warn" "-M fail" "-n warn" "-r warn" "-S warn" "-T warn" "-W warn" "-i local"
+conf isocutmx cutmx ''
+isolated isocutmx 1 "-k warn" "-n warn" "-r warn" "-S warn" "-S fail" "-T warn" "-W warn"
+conf isocut cut 'check-srv-cname fail; check-mx-cname fail;'
+isolated isocut 1 "-k ignore" "-n warn" "-r warn" "-T warn" "-W warn"
+conf isoundotted mxundotted 'check-mx fail;'
+isolated isoundotted 0 "-k warn" "-M warn" "-n fail" "-r warn" "-S warn" "-T warn" "-W warn" "-i local"
+expect "-M leaves the SRV records below a delegation to check-srv-cname" 1 "^\[ERROR\] SRV record '_s\.cut\.ex\.test\.' points to CNAME target" zones -M warn "$W/isocut.conf"
+expect "-S leaves the MX records below a delegation to check-mx-cname" 1 "^\[ERROR\] MX record 'mx\.cut\.ex\.test\.' points to CNAME target" zones -S warn "$W/isocut.conf"
+
+# the target of a record in the RFC 3597 form is followed as that of a text record (not its length or its hex digits)
+conf gmx gmxalias ''
+both "MX \\#: a target that is a CNAME" 1 "^\[ERROR\] MX record 'ex\.test\.' points to CNAME target 'c\.ex\.test\.'" gmx
+both "MX \\#, -M fail" 1 "^\[ERROR\] MX record 'ex\.test\.' points to CNAME target 'c\.ex\.test\.'" gmx -M fail
+both "MX \\#, -M ignore" 0 "!CNAME" gmx -M ignore
+conf gsrv gsrv ''
+both "SRV \\#, -S fail" 1 "^\[ERROR\] SRV record '_a\._tcp\.ex\.test\.' points to CNAME target 'c\.ex\.test\.'" gsrv -S fail
+both "SRV \\#: a target without an address" 0 "^\[WARNING\] In-bailiwick SRV target 'nosuch\.ex\.test\.' has no A/AAAA" gsrv
+conf gglue gglue ''
+both "A, AAAA and NS \\#: glue is not occluded" 0 "!occluded|'ns\.s[123]\." gglue
+both "NS \\#: a delegation without glue" 0 "^\[WARNING\] In-bailiwick NS target 'ns\.s4\.ex\.test\.' of delegation 's4\.ex\.test\.' lacks" gglue -i local
+
+printf 'Zex.test:ns1.ex.test.:h.ex.test.:1:7200:3600:1209600:300:300\n&ex.test::ns1.ex.test.:300\n+ns1.ex.test:192.0.2.1:300\nCc.ex.test:ns1.ex.test.:300\n:_a._tcp.ex.test:33:\\000\\000\\000\\000\\000\\001\\001c\\002ex\\004test\\000:300\n' > "$W/tiny.data"
+printf 'zone "ex.test" { type master; file "%s/tiny.data"; file-format tinydns; };\n' "$W" > "$W/tiny.conf"
+both "an SRV record of a tinydns ':' line" 0 "^\[WARNING\] SRV record '_a\._tcp\.ex\.test\.' points to CNAME target 'c\.ex\.test\.'" tiny
+both "... with -S fail" 1 "^\[ERROR\] SRV record '_a\._tcp\.ex\.test\.' points to CNAME target 'c\.ex\.test\.'" tiny -S fail
 conf ttl ttl 'max-zone-ttl 300;'
 expect "max-zone-ttl 300" 1 "max-zone-ttl 300" zones "$W/ttl.conf"
 expect "-l 0 over max-zone-ttl" 0 "is valid" zones -l 0 "$W/ttl.conf"
@@ -347,6 +497,13 @@ EOF
         same same -i local -r $m
         same samensec -i local -r $m
         same mxnone -i local -k $m -m $m -M $m -n $m -r $m -S $m
+        same gmx -i local -M $m -S warn
+        same gmx -i local -M warn -m $m
+        same gmxalias -i local -M $m
+        same gsrv -i local -S $m
+        same gip -i local -k ignore -m $m
+        same gip -i local -k ignore -n $m
+        same gnames -i local -k $m
     done
     same names -i local
     same ns -i local
@@ -358,6 +515,7 @@ EOF
     same spf -i none
     for m in local local-sibling none; do
         same glue -i $m
+        same gglue -i $m
         same sibling -i $m
         same ds -i $m
         same apexns -i $m
@@ -368,6 +526,10 @@ EOF
             "$NCZ" -l 1h ex.test "$W/ttl.zone" > /dev/null 2>&1; b=$?; run zone -l 1h ex.test "$W/ttl.zone"
             if [ $b -eq 1 ] && [ "$RC" -eq 2 ]; then ok "-l 1h: both refuse a TTL with a unit"; else bad "-l 1h: $RC, named-checkzone $b" "$OUT"; fi
         else same ttl -i local -l $v; fi
+    done
+    for v in 59 60 300 3599 3600; do
+        same ttlsig -i local -l $v
+        same ttlsigsame -i local -l $v
     done
     for a in "-q -k warn" "-q -k fail" "-qk fail" "-qkfail"; do
         # shellcheck disable=SC2086
