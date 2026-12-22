@@ -1,5 +1,7 @@
 /* the platform glue of the client tools (dq_plat.h) */
 #include "dq_plat.h"
+#include <stdio.h>
+#include <string.h>
 #include <time.h>
 #include <pthread.h>
 #ifdef _WIN32
@@ -154,6 +156,13 @@ int dq_sock_nonblock(dq_sock_t s) { u_long on = 1; return ioctlsocket(s, FIONBIO
 void dq_sock_close(dq_sock_t s) { closesocket(s); }
 bool dq_sock_would_block(void) { return WSAGetLastError() == WSAEWOULDBLOCK; }
 bool dq_sock_in_progress(void) { return WSAGetLastError() == WSAEWOULDBLOCK; }
+int dq_sock_errno(void) { return WSAGetLastError(); }
+const char *dq_sock_strerror(int e, char *buf, size_t n) {
+    if (!FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, (DWORD)e, 0, buf, (DWORD)n, NULL)) snprintf(buf, n, "error %d", e);
+    size_t l = strlen(buf);
+    while (l && (buf[l - 1] == '\r' || buf[l - 1] == '\n' || buf[l - 1] == ' ')) buf[--l] = '\0';
+    return buf;
+}
 #else
 int dq_sock_nonblock(dq_sock_t s) {
     int fl = fcntl(s, F_GETFL, 0);
@@ -162,4 +171,6 @@ int dq_sock_nonblock(dq_sock_t s) {
 void dq_sock_close(dq_sock_t s) { close(s); }
 bool dq_sock_would_block(void) { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
 bool dq_sock_in_progress(void) { return errno == EINPROGRESS || errno == EINTR; }
+int dq_sock_errno(void) { return errno; }
+const char *dq_sock_strerror(int e, char *buf, size_t n) { (void)buf; (void)n; return strerror(e); }
 #endif

@@ -46,12 +46,16 @@ others. The addresses and names below are the documentation ones (RFC 5737, RFC
 .RE
 .PP
 \fBdnsherd\fR does not recurse: a client asks the servers it was given and takes
-their answers as they are. It runs on FreeBSD, Linux and macOS, over UDP and TCP
-sockets; it needs no root except for \fB\-b\fR on FreeBSD.
+their answers as they are. It runs on FreeBSD, Linux, macOS and Windows, over
+UDP and TCP sockets; it needs no root except for \fB\-b\fR on FreeBSD.
 .SH BUILDING
 \fBmake dnsherd\fR (also part of \fBmake all\fR). \fBdnsherd \-\-version\fR
-names the version and the event loop of the build (\fBkqueue\fR, \fBepoll\fR or
-\fBpoll\fR).
+names the version and the event loop of the build: \fBkqueue\fR (FreeBSD,
+macOS), \fBepoll\fR (Linux) or \fBpoll\fR (\fBWSAPoll\fR on Windows). On Windows
+it is built as \fBdnsherd.exe\fR with MSYS2 (MinGW-w64 UCRT64), and the Windows
+zip of the releases holds it. There every wait looks at all the sockets, so use
+a \fB\-\-max\-outstanding\fR of a few thousand per thread and more threads
+(\fB\-T\fR).
 .SH WHAT IS ASKED
 .TS
 lb lbw(48)
@@ -192,21 +196,26 @@ _
 \&\fB\-\-bind\-addr A\fR	\&a source address; may be given again
 \&\fB\-\-bind\-addrs A,B,...\fR	\&several
 \&\fB\-\-bind\-iface IF\fR	T{
-all addresses of an interface (link-local ones excepted)
+all addresses of an interface (link-local ones excepted); not on Windows
 T}
 .TE
 .PP
 On FreeBSD an alias is made with \fBifconfig em0 inet 198.18.0.2/32 alias\fR, on
-Linux with \fBip address add 198.18.0.2/32 dev eth0\fR. On FreeBSD each address
-of 127.0.0.0/8 other than 127.0.0.1 needs an alias of its own on \fBlo0\fR; on
+Linux with \fBip address add 198.18.0.2/32 dev eth0\fR, on macOS with
+\fBifconfig en0 alias 198.18.0.2/32\fR, on Windows (as administrator) with
+\fBnetsh interface ipv4 add address "Ethernet" 198.18.0.2
+255.255.255.255\fR. Windows spreads the clients over the aliases that
+\fB\-\-bind\-addr\fR or \fB\-\-bind\-addrs\fR names. On FreeBSD each address of
+127.0.0.0/8 other than 127.0.0.1 needs an alias of its own on \fBlo0\fR; on
 Linux all of them are there.
 .PP
 \fBA range (\fB\-b A/LEN\fB).\fR For more sources than one wants to configure:
 each client takes an address of the range, whether or not the host has it
 (\fBIP_BINDANY\fR on FreeBSD, which needs root; \fBIP_FREEBIND\fR on Linux,
-which does not). The option only \fIsends\fR from these addresses. \fBThe
-answers must be brought back to the host and to the socket, and that is the
-operator's work\fR: \fBdnsherd\fR changes no route, firewall rule or sysctl.
+which does not; macOS and Windows have no such option, and \fB\-b\fR is an error
+there). The option only \fIsends\fR from these addresses. \fBThe answers must be
+brought back to the host and to the socket, and that is the operator's work\fR:
+\fBdnsherd\fR changes no route, firewall rule or sysctl.
 .IP \(bu 2
 The server (or its router) needs a route for the range to the host that runs
 \fBdnsherd\fR.
@@ -237,7 +246,9 @@ _
 threads (1, at most the number of clients); the clients are divided among them
 T}
 \&\fB\-\-max\-outstanding N\fR	T{
-lookups under way at a time (10000); each needs a descriptor
+lookups under way at a time (10000), divided among the threads; each needs a
+descriptor. A thread takes at most 60,000: for more, raise \fB\-T\fR; a line on
+the standard error says so when N is cut
 T}
 .TE
 .PP
@@ -297,9 +308,11 @@ latency histograms merged. \fB\-d FILE\fR is read by each agent on its own host.
 .PP
 The source addresses, \fB\-T\fR and \fB\-\-max\-outstanding\fR are the agent's
 own, given where it is started; the controller cannot set them and an agent
-refuses a run that tries. An agent serves one run at a time and stays until it
-is interrupted. When an agent is lost, the run is aborted everywhere (exit
-status 3).
+refuses a run that tries. The load is the controller's: \fB\-\-agent\fR with an
+option that describes it (\fB\-s\fR, \fB\-Q\fR, \fB\-\-no\-edns\fR, ...) is a
+usage error, and what the controller does not set has its default. An agent
+serves one run at a time and stays until it is interrupted. When an agent is
+lost, the run is aborted everywhere (exit status 3).
 .PP
 An agent sends load for whoever may connect to it. An address other than
 loopback therefore needs \fB\-\-agent\-key FILE\fR (a shared secret of at least
@@ -316,6 +329,8 @@ copy of one implementation: set the timers to those of the clients you have.
 .SH TESTS
 \fBtests/test_dnsherd.c\fR tests the client, the cache and the arrivals on a
 virtual clock; \fBtests/run_dnsherd_test.sh\fR runs the program against scripted
-servers; \fBtests/fuzz/fuzz_dnsherd_resp.c\fR feeds the answers.
+servers; \fBtests/fuzz/fuzz_dnsherd_resp.c\fR feeds the answers,
+\fBfuzz_dnsherd_msg.c\fR the messages between agent and controller,
+\fBfuzz_dnsherd_args.c\fR the command line and the names file.
 .SH SEE ALSO
 \fBdnsqps(1)\fR, \fBdag(1)\fR

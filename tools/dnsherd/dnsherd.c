@@ -57,7 +57,7 @@ static void usage(FILE *f) {
           "      --bind-addr A       a source address of this host (may be given again); --bind-addrs A,B,...\n"
           "      --bind-iface IF     all addresses of an interface (aliases)\n"
           "  -b, --bind-prefix A/LEN any address of a range that is routed here (FreeBSD: root; see the manual); --allow-any-source\n"
-          "  -T, --threads N         threads (1); --max-outstanding N: lookups under way at a time (10000)\n"
+          "  -T, --threads N         threads (1); --max-outstanding N: lookups under way at a time (10000; at most 60000 a thread)\n"
           "Report\n"
           "  -S, --interval SEC      a line every SEC seconds;  -j, --json: the report as JSON\n"
           "Several senders\n"
@@ -126,7 +126,10 @@ static int run_load(const hd_cfg_t *c, const dq_run_hooks_t *hk, hd_report_t *re
         fprintf(g_st, "[Status] the open-file limit allows %u lookups under way, not %u\n", want, c->outstanding);
     }
     r.slots = want / r.nthreads ? want / r.nthreads : 1;
-    if (r.slots > HD_SLOTS_MAX) r.slots = HD_SLOTS_MAX;
+    if (r.slots > HD_SLOTS_MAX) {
+        r.slots = HD_SLOTS_MAX;
+        fprintf(stderr, "dnsherd: --max-outstanding: at most %u a thread: %u lookups under way, not %u\n", HD_SLOTS_MAX, HD_SLOTS_MAX * r.nthreads, want);
+    }
     for (unsigned i = 0; i < r.nthreads; i++)
         if (!(w[i] = hd_worker_new(&r, i, err, errlen))) goto out;
     if (hk && hk->ready && hk->ready(hk->ctx) < 0) { snprintf(err, errlen, "the run was dropped before the start"); goto out; }

@@ -48,14 +48,14 @@ enum {
     HD_ANS_NODATA,     /* RFC 2308 2.2: the last name has no such type */
     HD_ANS_ALIAS       /* the answer ends at an alias whose target the server does not know */
 };
-/* what an answer says about the name asked for: a chain of CNAMEs name[0] -> name[1] ... (n of them), then the end of it at name[n] */
+/* what an answer (that hd_resp_parse() took) says about the name asked for: a chain of CNAMEs name[0] -> name[1] ... (n of them), then the end of it at name[n] */
 typedef struct {
     int kind;
     unsigned n;
     uint8_t name[HD_MAXCHAIN + 1][255];   /* wire form, lower case */
     uint8_t nlen[HD_MAXCHAIN + 1];
     uint32_t cttl[HD_MAXCHAIN];           /* of the CNAMEs */
-    uint32_t ttl;                         /* DATA: the lowest of the RRset; negative: the lower of the SOA's TTL and MINIMUM (RFC 2308 5), 0 without SOA */
+    uint32_t ttl;                         /* DATA: the lowest of the RRset; negative: the lower of the TTL and MINIMUM of the zone's SOA (RFC 2308 5), 0 without one */
 } hd_ans_t;
 void hd_resp_answer(const uint8_t *p, size_t n, const hd_resp_t *r, const uint8_t *name, size_t nlen, uint16_t qtype, hd_ans_t *a);
 

@@ -31,9 +31,9 @@ static FILE *g_st;   /* the status lines */
 
 static void on_signal(int sig) {
     (void)sig;
+    atomic_store(&g_quit, true);   /* (before g_stop: dq_srv_loop()) */
     atomic_store(&g_stop, true);
     atomic_store(&g_refl_stop, true);
-    atomic_store(&g_quit, true);
 }
 
 typedef struct {
@@ -514,7 +514,8 @@ static int run_engine(dq_cfg_t *cfg, const dq_run_hooks_t *hooks, dq_report_t *r
                 struct sockaddr_in bs;
                 socklen_t bl = sizeof bs;
                 if (getsockname(refl[i].s, (struct sockaddr *)&bs, &bl) < 0) {
-                    snprintf(err, errlen, "getsockname on reflector: %s", strerror(errno));
+                    char eb[160];
+                    snprintf(err, errlen, "getsockname on reflector: %s", dq_sock_strerror(dq_sock_errno(), eb, sizeof eb));
                     for (unsigned k = 0; k < i; k++) ops->close(ws[k].io);
                     nopen = 0;
                     goto out;

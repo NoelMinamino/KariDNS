@@ -51,6 +51,7 @@ typedef struct {
     char agent[128], agents[512], agent_key[512];
     double agent_timeout;
     bool no_local, agent_no_key, json, help, version;
+    const char *load_opt;          /* the first option given that describes the load (not for --agent), NULL = none */
 } hd_cfg_t;
 
 void hd_cfg_default(hd_cfg_t *c);

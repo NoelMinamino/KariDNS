@@ -44,6 +44,7 @@ Differences from 0.7.1.
 - NSEC3 / NSEC3PARAM RRs of more than 150 iterations load, as in BIND 9.20 (0.7.x: the zone was refused); the server does not use such an NSEC3PARAM for its denial proofs (RFC 9276 §3.2). A zone whose apex NSEC3PARAM RRs have no hash algorithm 1 is not loaded from any source, as BIND 9.20 refuses it (`no supported nsec3 hash algorithm`).
 - `karicheck` warns instead of failing, as named-checkzone 9.20: NSEC3PARAM Flags other than 0, NSEC3 / NSEC3PARAM iterations above 100, a ZONEMD that does not verify (`zone.zonemd.mismatch`, `.duplicate`, `.serial-mismatch`) and a delegation without glue (`zone.glue.missing`); an apex NS target in the zone without an address stays an error, also with `check-integrity no` (`zone.ns.no-address`).
 - New tool `dnsherd` (docs/dnsherd.md): simulates many DNS clients that retry, change servers, fall back from EDNS and UDP, use cookies and cache, and reports the queries they make of each lookup (amplification), from several source addresses and hosts; it is installed where `dnsqps` is.
+- `dnsqps --agent`: a SIGINT or SIGTERM that comes as a run starts is no longer lost; a controller sees its time limits also while an agent sends without a pause.
 
 ## 0.7.1
 

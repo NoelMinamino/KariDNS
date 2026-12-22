@@ -9,6 +9,18 @@
 
 typedef struct { const hd_cfg_t *host; hd_run_fn run; } agent_app_t;
 
+/* the configuration a run of an agent starts from: the defaults, and what its operator said of this host (the HOST options, and -S for its own lines) */
+static void host_cfg(hd_cfg_t *c, const hd_cfg_t *host) {
+    hd_cfg_default(c);
+    c->threads = host->threads;
+    c->outstanding = host->outstanding;
+    memcpy(c->src, host->src, sizeof c->src);   /* (the addresses of --bind-iface are in it) */
+    c->nsrc = host->nsrc;
+    c->pfx = host->pfx;
+    c->allow_any_source = host->allow_any_source;
+    c->interval = host->interval;
+}
+
 static int agent_one(void *app, char **toks, int nt, dq_sock_t ctl, const dq_run_hooks_t *hk, dq_msgb_t *res, char *err, size_t errlen) {
     const agent_app_t *a = app;
     (void)ctl;
@@ -16,9 +28,7 @@ static int agent_one(void *app, char **toks, int nt, dq_sock_t ctl, const dq_run
     hd_cfg_t *c = malloc(sizeof *c);
     hd_report_t *rep = malloc(sizeof *rep);
     if (!c || !rep) { snprintf(err, errlen, "out of memory"); goto out; }
-    *c = *a->host;
-    c->agent[0] = c->agent_key[0] = '\0';   /* (the rest of the host's options stay: sources, threads) */
-    c->agent_no_key = false;
+    host_cfg(c, a->host);
     if (hd_agent_check_tokens(nt, toks, err, errlen) < 0 || hd_parse_args(c, nt, toks, err, errlen) < 0 || hd_cfg_check(c, err, errlen) < 0) goto out;
     if (a->run(c, hk, rep, err, errlen) < 0) goto out;
     hd_result_put(res, rep);

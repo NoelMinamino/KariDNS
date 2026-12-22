@@ -131,14 +131,26 @@ bool hd_resp_is_for(const uint8_t *p, size_t n, const hd_resp_t *r, const uint8_
     return !memcmp(got, want, nlen) && rd16(p + end) == qtype && rd16(p + end + 2) == 1;
 }
 
-/* the lower of the TTL and the MINIMUM of the SOA record in the authority section (RFC 2308 5); false = there is none */
-static bool soa_ttl(const uint8_t *p, size_t n, const hd_resp_t *r, uint32_t *ttl) {
+/* name is zone, or below it (whole names in wire form and lower case) */
+static bool in_zone(const uint8_t *name, size_t nlen, const uint8_t *zone, size_t zlen) {
+    while (nlen > zlen) {
+        size_t l = (size_t)name[0] + 1;
+        name += l;
+        nlen -= l;
+    }
+    return nlen == zlen && !memcmp(name, zone, zlen);
+}
+
+/* the lower of the TTL and the MINIMUM of the SOA record in the authority section (RFC 2308 5); false = there is none.  The SOA is that of the zone the
+ * denied name is in (RFC 2308 2, 5), so one of another class, or whose owner is not above the name (or the name itself), says nothing about it */
+static bool soa_ttl(const uint8_t *p, size_t n, const hd_resp_t *r, const uint8_t *name, size_t nlen, uint32_t *ttl) {
     size_t off = r->ns_off;
     for (unsigned i = 0; i < r->ns; i++) {
-        size_t t = rr_fixed(p, n, off);
-        if (!t) return false;
-        size_t end = t + 10 + rd16(p + t + 8);
-        if (rd16(p + t) == T_SOA) {
+        uint8_t owner[255];
+        size_t t = 0, ol = hd_name_read(p, n, off, owner, &t);
+        if (!ol) return false;
+        size_t end = t + 10 + rd16(p + t + 8);   /* (inside the message: hd_resp_parse() looked at every record) */
+        if (rd16(p + t) == T_SOA && rd16(p + t + 2) == 1 && in_zone(name, nlen, owner, ol)) {
             size_t q = dq_skip_name(p, end, t + 10);
             if (q) q = dq_skip_name(p, end, q);
             if (!q || end - q < 20) return false;
@@ -191,7 +203,7 @@ void hd_resp_answer(const uint8_t *p, size_t n, const hd_resp_t *r, const uint8_
         memcpy(a->name[a->n], target, tlen);
         a->nlen[a->n] = (uint8_t)tlen;
     }
-    bool soa = soa_ttl(p, n, r, &a->ttl);
+    bool soa = soa_ttl(p, n, r, a->name[a->n], a->nlen[a->n], &a->ttl);
     if (r->rcode == HD_RC_NXDOMAIN) a->kind = HD_ANS_NXDOMAIN;
     else if (soa) a->kind = HD_ANS_NODATA;
     else if (a->n) a->kind = HD_ANS_ALIAS;

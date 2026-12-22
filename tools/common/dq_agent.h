@@ -92,7 +92,8 @@ typedef struct {
     int (*run)(void *app, char **toks, int nt, dq_sock_t ctl, const dq_run_hooks_t *hk, dq_msgb_t *res, char *err, size_t errlen);
     void *app;
 } dq_srv_t;
-/* serves controllers, one at a time, until *quit; *stop is set to stop the run going on (then no result is sent).  Returns the exit status */
+/* serves controllers, one at a time, until *quit; *stop is set to stop the run going on (then no result is sent).  To leave during a run set *quit first, then
+ * *stop: *stop is cleared when a run starts.  Returns the exit status */
 int dq_srv_loop(const dq_srv_t *v, const atomic_bool *quit, atomic_bool *stop);
 
 /* ---------------------------------------------------------------- the controller */

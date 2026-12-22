@@ -3,6 +3,7 @@
 #define DQ_PLAT_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #ifdef _WIN32
 #include <winsock2.h>
@@ -29,5 +30,7 @@ void dq_sock_close(dq_sock_t s);
 /* what the last failed socket call of this thread said */
 bool dq_sock_would_block(void);          /* nothing to do now: wait and call again */
 bool dq_sock_in_progress(void);          /* connect(): on its way */
+int dq_sock_errno(void);                 /* its code: errno, or WSAGetLastError() on Windows, where a socket call does not set errno */
+const char *dq_sock_strerror(int e, char *buf, size_t n);   /* the text of such a code; buf may be used for it */
 
 #endif

@@ -1,0 +1,8 @@
+# the names
+www.example.test
+mail.example.test MX
+; no names
+example.test TXT
+\\097.example.test TYPE65280
+*.example.test AAAA
+.

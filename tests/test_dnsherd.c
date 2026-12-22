@@ -1,12 +1,14 @@
 /* Unit tests of dnsherd (tools/dnsherd/dnsherd_*.c): the client's state machine and the forwarder's cache on a virtual clock (no sockets, no waiting), the parser of
- * an answer, the names and the arrivals, the options, the report and the messages between agent and controller, the readiness loop, and one run of a worker
- * against a socket of this test.  Portable (Linux, FreeBSD, macOS).  Built with the sources of the modules; tools/dnsherd/dnsherd.c, the program, has its tests in
+ * an answer, the names and the arrivals, the options, the report and the messages between agent and controller, the readiness loop, an agent, and runs of a
+ * worker against sockets of this test, some of which never stop sending.  Portable (Linux, FreeBSD, macOS).  Built with the sources of the modules; tools/dnsherd/dnsherd.c, the program, has its tests in
  * run_dnsherd_test.sh. */
 #include "../tools/dnsherd/dnsherd.h"
 #include "../tools/dnsherd/dnsherd_loop.h"
 #include <arpa/inet.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -134,6 +136,25 @@ static void test_msg(void) {
     rr_soa(&p, "test", 20, 20);
     p.b[p.n - 21] = 0x40;   /* the second name of the SOA is broken */
     CHECK(ans(w, wl, 1) == HD_ANS_NONE);
+    /* an SOA counts only when it is of class IN and its owner is the denied name or above it (RFC 2308 5): the name at the end of the CNAMEs */
+    static const struct { const char *owner; unsigned cls; bool good; } soa[] = { { "www.example.test", 1, true }, { "EXAMPLE.test", 1, true }, { ".", 1, true }, { "example.test", 3, false },
+        { "other.test", 1, false }, { "a.www.example.test", 1, false }, { "ww.example.test", 1, false }, { "xample.test", 1, false } };
+    for (size_t i = 0; i < sizeof soa / sizeof soa[0]; i++) {
+        head(&p, 1, 0, 0, "www.example.test", 1);
+        size_t at = p.n;
+        rr_soa(&p, soa[i].owner, 20, 30);
+        at += dq_name_to_wire(soa[i].owner, q, sizeof q);
+        p.b[at + 3] = (uint8_t)soa[i].cls;
+        CHECK(ans(w, wl, 1) == (soa[i].good ? HD_ANS_NODATA : HD_ANS_NONE) && a_.ttl == (soa[i].good ? 20 : 0));
+        p.b[3] |= 3;
+        CHECK(ans(w, wl, 1) == HD_ANS_NXDOMAIN && a_.ttl == (soa[i].good ? 20 : 0));
+        rr_soa(&p, "test", 40, 50);   /* the right one after it */
+        CHECK(ans(w, wl, 1) == HD_ANS_NXDOMAIN && a_.ttl == (soa[i].good ? 20 : 40));
+    }
+    head(&p, 1, 0, 3, "www.example.test", 1);
+    rr_cname(&p, "www.example.test", 70, "gone.other.test");
+    rr_soa(&p, "example.test", 20, 20);
+    CHECK(ans(w, wl, 1) == HD_ANS_NXDOMAIN && a_.n == 1 && a_.ttl == 0);   /* of the zone the alias is in, not of its target's */
 
     /* two OPT records; an OPT record with a name; an error answer without its question; an extended RCODE */
     head(&p, 1, 0, 0, "www.example.test", 1);
@@ -571,6 +592,15 @@ static void test_opts(void) {
     /* agents */
     CHECK(PARSE("--agent", "127.0.0.1:5000") == 0 && PARSE("--agent", "[::1]:5000", "--bind-addr", "127.0.0.1") == 0);
     CHECK(PARSE("--agent", "127.0.0.1") < 0 && PARSE("--agent", "0.0.0.0:5000") < 0 && PARSE("--agent", "127.0.0.1:5000", "-s", "192.0.2.1") < 0);
+    /* the load is the controller's: every option of it is refused beside --agent, on either side of it; those of the host are taken */
+    static const char *const load[] = { "-s192.0.2.1", "-p53", "-dx", "-na.test", "-qA", "--zipf=1", "--miss=0", "-l1", "-N1", "-Q100", "-c5", "--forwarders=0", "--cache-size=5", "--burst=1:1",
+        "--flash=1:1:2", "--sync=1", "-t1", "--backoff=1", "--max-timeout=1", "--tries=1", "--select=rr", "--dead-after=1", "--reprobe=1", "--edns-timeouts=1", "--edns-hold=1", "--bufsize=512",
+        "--no-edns", "--no-cookie", "--do=1", "--cd=1", "--no-rd", "--tcp", "--seed=1" };
+    for (size_t i = 0; i < sizeof load / sizeof load[0]; i++) {
+        CHECK(PARSE("--agent", "127.0.0.1:5000", load[i]) < 0 && strstr(err, "takes its load from the controller: no --"));
+        CHECK(PARSE(load[i], "--agent", "127.0.0.1:5000") < 0);
+    }
+    CHECK(PARSE("--agent", "127.0.0.1:5000", "-T", "2", "--max-outstanding", "9", "--bind-addrs", "127.0.0.1", "-S", "1", "-j", "--agent-timeout", "5") == 0);
     CHECK(PARSE("--agent", "192.0.2.9:5000") < 0 && strstr(err, "--agent-key") && PARSE("--agent", "192.0.2.9:5000", "--agent-no-key") == 0 && PARSE("--agent", "192.0.2.9:5000", "--agent-key", "k") == 0);
     CHECK(PARSE(BASE, "--agent-no-key") < 0 && PARSE(BASE, "--agent-key", "k") < 0 && PARSE(BASE, "--no-local") < 0);
     CHECK(PARSE(BASE, "--agents", "h1:1,h2:2", "--no-local") == 0 && PARSE(BASE, "--agents", "h1") < 0);
@@ -691,6 +721,45 @@ static void test_loop(void) {
     CHECK(hd_loop_to_read(l, -1, 9) < 0);
     hd_loop_close(l, sv[0], 7);
     close(sv[1]);
+    /* many sockets, taken out in another order than they were put in: each event has the id of its own socket */
+    enum { N = 100 };
+    static dq_sock_t v[N][2];
+    static uint32_t id[N];
+    unsigned seen[N] = { 0 };
+    for (unsigned i = 0; i < N; i++) {
+        id[i] = (i * 599u) | (i + 1) << 16;   /* slots up to 59301 */
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, v[i]) == 0 && hd_loop_add(l, v[i][0], false, id[i]) == 0);
+        CHECK(write(v[i][1], "x", 1) == 1);
+    }
+    for (unsigned i = 0; i < N; i += 2) { hd_loop_close(l, v[i][0], id[i]); close(v[i][1]); }
+    for (unsigned i = 0; i < N; i += 4) {   /* half of these slots are used again, by a new socket */
+        id[i] += 1u << 24;
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, v[i]) == 0 && hd_loop_add(l, v[i][0], true, id[i]) == 0);
+        CHECK(hd_loop_to_read(l, v[i][0], id[i]) == 0 && write(v[i][1], "x", 1) == 1);
+    }
+    for (int r = 0; r < 100; r++) {   /* (at most four at a time: every socket gets its turn) */
+        int n = hd_loop_wait(l, ev, 4, 1000);
+        for (int k = 0; k < n; k++) {
+            unsigned i = 0;
+            char b;
+            while (i < N && id[i] != ev[k].id) i++;
+            CHECK(i < N && i % 4 != 2);
+            if (i < N) { seen[i]++; CHECK(read(v[i][0], &b, 1) == 1); }
+        }
+    }
+    for (unsigned i = 0; i < N; i++) {
+        CHECK(seen[i] == (i % 4 == 2 ? 0 : 1));
+        if (i % 4 != 2) { hd_loop_close(l, v[i][0], id[i]); close(v[i][1]); }
+    }
+    CHECK(hd_loop_wait(l, ev, 4, 1000) == 0);
+#ifdef HD_LOOP_POLL   /* what only this one looks at itself */
+    CHECK(!strcmp(hd_loop_name, "poll") && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    CHECK(hd_loop_add(l, sv[0], true, 1u << 16 | 9) == 0 && hd_loop_add(l, sv[1], true, 2u << 16 | 9) < 0);   /* the slot is in use */
+    CHECK(hd_loop_to_read(l, sv[0], 2u << 16 | 9) < 0 && hd_loop_to_read(l, sv[0], 65535) < 0 && hd_loop_to_read(l, sv[1], 1u << 16 | 9) < 0);
+    hd_loop_close(l, sv[1], 2u << 16 | 9);   /* (closed, and nothing else is taken out) */
+    CHECK(hd_loop_wait(l, ev, 4, 100000) == 1 && ev[0].id == (1u << 16 | 9));
+    hd_loop_close(l, sv[0], 1u << 16 | 9);
+#endif
     hd_loop_free(l);
     hd_loop_free(NULL);
 }
@@ -774,6 +843,307 @@ static void test_worker(void) {
     hd_names_free(&names);
 }
 
+/* ---------------------------------------------------------------- servers that behave badly */
+enum { M_FLOOD, M_LATE, M_HALF };
+typedef struct {
+    int mode;                  /* M_FLOOD: answers with a wrong ID or question, as fast as it can, for ever; M_LATE (TCP): 1000 such answers and the right one in
+                                * one piece, then nothing, the connection stays; M_HALF (UDP): answers a.test with an A record, everything else not at all */
+    bool tcp;
+    dq_sock_t s;
+    atomic_bool stop;
+    atomic_ulong nsent;
+} bad_t;
+
+/* a flood over UDP takes several senders and the shortest messages (more of them fit into the socket): otherwise the client's socket is empty now and then */
+#define FLOODERS 5
+typedef struct { bad_t *e; struct sockaddr_storage to; socklen_t tolen; pkt_t junk; } flood_t;
+static void *flood_main(void *arg) {
+    flood_t *f = arg;
+    while (!atomic_load(&f->e->stop))
+        if (sendto(f->e->s, f->junk.b, f->junk.n, 0, (struct sockaddr *)&f->to, f->tolen) > 0) atomic_fetch_add(&f->e->nsent, 1);
+    return NULL;
+}
+
+static void bad_udp(bad_t *e) {
+    static flood_t f;
+    static pthread_t th[FLOODERS];
+    uint8_t q[600];
+    unsigned nth = 0;
+    struct sockaddr_storage from;
+    socklen_t fl;
+    while (!atomic_load(&e->stop)) {
+        fl = sizeof from;
+        ssize_t n = recvfrom(e->s, q, sizeof q, 0, (struct sockaddr *)&from, &fl);
+        if (n >= 17) {
+            if (e->mode == M_FLOOD && !nth) {   /* (all of it to the socket of the first query) */
+                f.e = e; f.to = from; f.tolen = fl;
+                head(&f.junk, ((unsigned)q[0] << 8 | q[1]) ^ 1u, 0, 0, NULL, 0);
+                while (nth < FLOODERS && pthread_create(&th[nth], NULL, flood_main, &f) == 0) nth++;
+            }
+            if (e->mode == M_HALF && q[12] == 1 && q[13] == 'a') {
+                pkt_t r;
+                head(&r, (unsigned)q[0] << 8 | q[1], 0, 0, "a.test", 1);
+                rr_a(&r, "a.test", 300);
+                if (sendto(e->s, r.b, r.n, 0, (struct sockaddr *)&from, fl) > 0) atomic_fetch_add(&e->nsent, 1);
+            }
+        }
+        if (n < 0) dq_sleep_us(200);
+    }
+    while (nth) pthread_join(th[--nth], NULL);
+}
+
+static void bad_tcp(bad_t *e) {
+    static uint8_t junk[65536];
+    size_t jn = 0;
+    if (e->mode == M_FLOOD) {   /* empty messages, and now and then a header that answers no question */
+        for (unsigned k = 0; jn + 14 <= sizeof junk; k++) {
+            memset(junk + jn, 0, 14);
+            if (k % 16) { jn += 2; continue; }
+            junk[jn + 1] = 12;
+            junk[jn + 4] = 0x80;
+            jn += 14;
+        }
+    }
+    dq_sock_t c = DQ_BADSOCK;
+    while (!atomic_load(&e->stop)) {
+        struct pollfd pf = { e->s, POLLIN, 0 };
+        if (c == DQ_BADSOCK || e->mode != M_FLOOD) {
+            if (poll(&pf, 1, 20) < 1) continue;
+            dq_sock_t n = accept(e->s, NULL, NULL);
+            if (n == DQ_BADSOCK) continue;
+            if (c != DQ_BADSOCK) close(c);
+            c = n;
+            struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };   /* (accept() may hand the O_NONBLOCK of the listener on; either way no call waits for ever) */
+            setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+            if (e->mode == M_LATE) {
+                uint8_t q[600];
+                size_t got = 0;
+                for (int i = 0; i < 500 && (got < 2 || got < 2u + q[1]); i++) {
+                    pf = (struct pollfd){ c, POLLIN, 0 };
+                    if (poll(&pf, 1, 20) < 1) continue;
+                    ssize_t r = recv(c, q + got, sizeof q - got, 0);
+                    if (r > 0) got += (size_t)r;
+                }
+                pkt_t r;
+                head(&r, (unsigned)q[2] << 8 | q[3], 0, 0, "a.test", 1);
+                rr_a(&r, "a.test", 300);
+                memset(junk, 0, 2000);
+                junk[2000] = 0;
+                junk[2001] = (uint8_t)r.n;
+                memcpy(junk + 2002, r.b, r.n);
+                CHECK(send(c, junk, 2002 + r.n, 0) == (ssize_t)(2002 + r.n));
+                continue;
+            }
+        }
+        if (send(c, junk, jn, 0) > 0) { atomic_fetch_add(&e->nsent, 1); continue; }
+        if (dq_sock_would_block()) continue;
+        close(c);   /* the client went away: the next connection */
+        c = DQ_BADSOCK;
+    }
+    if (c != DQ_BADSOCK) close(c);
+}
+static void *bad_main(void *arg) { bad_t *e = arg; if (e->tcp) bad_tcp(e); else bad_udp(e); return NULL; }
+
+static char g_bad[600];   /* what the last of these runs did, for a check that fails */
+#define BAD_CHECK(x) do { int before = g_fail; CHECK(x); if (g_fail != before) fputs(g_bad, stderr); } while (0)
+
+/* one worker against such a server, with the options in c.  stop_after: the stop flag is set this long after the first query; 0: the run ends by itself.  Within 15 s it
+ * must be over, else the server stops, so that the test can go on.  false = it was not over in time */
+static bool run_bad(int mode, bool tcp, unsigned slots, unsigned stop_after_ms, hd_report_t *rep, const char *const *opt, int nopt) {
+    char srv[40];
+    const char *v[24] = { "-s", srv };
+    static bad_t e;
+    struct sockaddr_in in;
+    socklen_t il = sizeof in;
+    memset(&in, 0, sizeof in);
+    in.sin_family = AF_INET;
+    in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    e = (bad_t){ .mode = mode, .tcp = tcp, .s = socket(AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, 0) };
+    CHECK(bind(e.s, (struct sockaddr *)&in, sizeof in) == 0 && getsockname(e.s, (struct sockaddr *)&in, &il) == 0 && (tcp ? listen(e.s, 128) == 0 : dq_sock_nonblock(e.s) == 0));
+    snprintf(srv, sizeof srv, "127.0.0.1:%d", ntohs(in.sin_port));
+    for (int i = 0; i < nopt; i++) v[2 + i] = opt[i];
+    CHECK(parse(2 + nopt, v) == 0);
+    hd_names_t names;
+    memset(&names, 0, sizeof names);
+    for (unsigned i = 0; i < c.nname; i++) CHECK(hd_names_add(&names, c.name[i], NULL, err, sizeof err) == 0);
+    CHECK(hd_names_ready(&names, c.zipf, "A", 0, err, sizeof err) == 0);
+    hd_run_t r;
+    memset(&r, 0, sizeof r);
+    static atomic_bool stop;
+    atomic_store(&stop, false);
+    r.cfg = &c; r.names = &names; r.slots = slots; r.nthreads = 1; r.stop = &stop;
+    CHECK(hd_resolve(srv, 53, &r.dst[0], &r.dlen[0], err, sizeof err) == 0);
+    hd_worker_t *w = hd_worker_new(&r, 0, err, sizeof err);
+    pthread_t th, wt;
+    CHECK(w != NULL && pthread_create(&th, NULL, bad_main, &e) == 0 && pthread_create(&wt, NULL, hd_worker_main, w) == 0);
+    uint64_t t0 = dq_now_ns();
+    r.t0 = t0;
+    atomic_store(&r.go, true);
+    if (stop_after_ms) {
+        while (!(mode == M_FLOOD ? atomic_load(&e.nsent) : atomic_load(&hd_worker_live(w)->wire)) && dq_now_ns() - t0 < 15 * SEC) dq_sleep_us(1000);
+        dq_sleep_us(stop_after_ms * 1000);
+        atomic_store(&stop, true);
+        t0 = dq_now_ns();
+    }
+    while (!hd_worker_done(w) && dq_now_ns() - t0 < 15 * SEC) dq_sleep_us(1000);
+    bool in_time = hd_worker_done(w);
+    atomic_store(&stop, true);
+    atomic_store(&e.stop, true);
+    pthread_join(th, NULL);
+    close(e.s);
+    pthread_join(wt, NULL);
+    memset(rep, 0, sizeof *rep);
+    dq_hist_init(&rep->h);
+    hd_worker_result(w, rep);
+    hd_worker_free(w);
+    hd_names_free(&names);
+    snprintf(g_bad, sizeof g_bad, "  mode %d %s: in time %d, %.3f s, lookups %llu, hit %llu, ok %llu, failed %llu, timeouts %llu, stray %llu, overrun %llu, abandoned %llu, udp %llu, tcp %llu, net %llu, sent %lu\n", mode,
+             tcp ? "tcp" : "udp", in_time, rep->run_s, (unsigned long long)rep->c.lookups, (unsigned long long)rep->c.hit, (unsigned long long)rep->c.ok, (unsigned long long)rep->c.failed,
+             (unsigned long long)rep->c.timeouts, (unsigned long long)rep->c.stray, (unsigned long long)rep->c.overrun, (unsigned long long)rep->c.abandoned, (unsigned long long)rep->c.udp,
+             (unsigned long long)rep->c.tcp, (unsigned long long)rep->c.net_errors, atomic_load(&e.nsent));
+    return in_time;
+}
+#define RUN_BAD(mode, tcp, slots, stop, rep, ...) run_bad(mode, tcp, slots, stop, rep, (const char *const[]){ __VA_ARGS__ }, (int)(sizeof (const char *[]){ __VA_ARGS__ } / sizeof (char *)))
+
+static void test_bad_servers(void) {
+    static hd_report_t rep;
+    signal(SIGPIPE, SIG_IGN);
+    for (int tcp = 0; tcp < 2; tcp++) {
+        /* a server that sends without a pause: the tries end when their time is up, and the run is stopped when it is told to */
+        BAD_CHECK(RUN_BAD(M_FLOOD, tcp, 10, 0, &rep, "-n", "a.test", "-N", "1", "-c", "1", "-t", "0.2", "--backoff", "1", "--tries", "3", "--edns-timeouts", "9", tcp ? "--tcp" : "-j"));
+        BAD_CHECK(rep.c.timeouts == 3 && rep.c.failed == 1 && rep.c.stray > 100 && rep.c.net_errors == 0 && rep.run_s >= 0.6 && rep.run_s < 5);
+        BAD_CHECK(RUN_BAD(M_FLOOD, tcp, 10, 200, &rep, "-n", "a.test", "-N", "1", "-c", "1", "-t", "60", tcp ? "--tcp" : "-j"));
+        BAD_CHECK(rep.c.abandoned == 1 && rep.c.stray > 100 && rep.c.timeouts == 0);
+        /* the other lookups go on beside it: they start when they are due (30 of them in 0.3 s) */
+        BAD_CHECK(RUN_BAD(M_FLOOD, tcp, 100, 0, &rep, "-n", "a.test", "-N", "30", "-c", "10", "-Q", "100", "-t", "0.2", "--tries", "1", tcp ? "--tcp" : "-j"));
+        BAD_CHECK(rep.c.lookups == 30 && rep.c.failed == 30 && rep.c.timeouts == 30 && rep.run_s < 10);
+    }
+    /* the messages that are left in the buffer are read, though no event tells of them */
+    BAD_CHECK(RUN_BAD(M_LATE, true, 10, 0, &rep, "-n", "a.test", "-N", "3", "-c", "1", "-Q", "20", "-t", "10", "--tries", "1", "--tcp"));
+    BAD_CHECK(rep.c.ok == 3 && rep.c.timeouts == 0 && rep.c.stray == 3000 && rep.run_s < 9);
+    /* every place taken by a lookup without an answer: what the cache knows is answered all the same (the seed: a.test is the first name asked for) */
+    BAD_CHECK(RUN_BAD(M_HALF, false, 1, 0, &rep, "-n", "a.test", "-n", "b.test", "-N", "300", "-c", "1", "-Q", "300", "--forwarders", "1", "-t", "3", "--tries", "1", "--seed", "4"));
+    BAD_CHECK(rep.c.udp >= 2 && rep.c.failed >= 1 && rep.c.overrun >= 20 && rep.c.hit >= 100 && rep.c.hit + rep.c.ok + rep.c.failed == rep.c.lookups && rep.c.lookups + rep.c.overrun == 300);
+}
+
+/* ---------------------------------------------------------------- the agent */
+static hd_cfg_t g_got;
+static atomic_int g_runs, g_stopped;
+static atomic_bool g_agent_stop, g_agent_quit;
+static int fake_run(const hd_cfg_t *cfg, const dq_run_hooks_t *hk, hd_report_t *rep, char *e, size_t elen) {
+    (void)hk;
+    if (atomic_load(&g_agent_stop)) atomic_fetch_add(&g_stopped, 1);
+    atomic_fetch_add(&g_runs, 1);
+    g_got = *cfg;
+    memset(rep, 0, sizeof *rep);
+    snprintf(e, elen, "seen");
+    return -1;   /* (the answer is ERR msg=seen) */
+}
+typedef struct { hd_cfg_t cfg; atomic_int rc; } agent_arg_t;
+static void *agent_main(void *arg) {
+    agent_arg_t *a = arg;
+    atomic_store(&a->rc, hd_agent_serve(&a->cfg, fake_run, &g_agent_quit, &g_agent_stop));
+    return NULL;
+}
+
+/* connects and reads the HELLO; -1 = nobody there (yet) */
+static dq_sock_t agent_dial(int port, dq_conn_t *cn, dq_msg_t *m) {
+    struct sockaddr_in in;
+    memset(&in, 0, sizeof in);
+    in.sin_family = AF_INET;
+    in.sin_port = htons((uint16_t)port);
+    in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dq_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    if (connect(s, (struct sockaddr *)&in, sizeof in) < 0) { close(s); return DQ_BADSOCK; }
+    dq_sock_nonblock(s);
+    dq_conn_init(cn, s);
+    if (dq_conn_recv(cn, 10000, m, err, sizeof err) == 1 && !strcmp(m->verb, "HELLO")) return s;
+    dq_conn_close(cn);
+    return DQ_BADSOCK;
+}
+
+static void say_run(dq_conn_t *cn) {
+    dq_msgb_t b;
+    CHECK(dq_msgb_init(&b, "RUN") && dq_msgb_u64(&b, "v", 2) && dq_msgb_kv(&b, "arg", "-s192.0.2.1") && dq_msgb_kv(&b, "arg", "-na.test") && dq_msgb_kv(&b, "arg", "-c7"));
+    CHECK(dq_conn_send(cn, &b, 5000) == 0);
+    dq_msgb_free(&b);
+}
+
+static void test_agent(void) {
+    static agent_arg_t a;
+    dq_conn_t cn;
+    static dq_msg_t m;
+    pthread_t th;
+    int port = 0;
+    dq_sock_t s = DQ_BADSOCK;
+    /* what the operator gave; the load in it must not get into a run (the command line refuses it, too) */
+    CHECK(PARSE(BASE, "-T", "3", "--max-outstanding", "50", "--bind-addr", "127.0.0.1", "-S", "7", "-Q", "5", "-c", "50", "--no-edns", "--forwarders", "1", "--tcp", "-N", "9") == 0);
+    for (int i = 0; i < 20 && s == DQ_BADSOCK; i++) {   /* (a port that was free a moment ago; another one when somebody took it) */
+        struct sockaddr_in in;
+        socklen_t il = sizeof in;
+        memset(&in, 0, sizeof in);
+        in.sin_family = AF_INET;
+        in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        dq_sock_t t = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(bind(t, (struct sockaddr *)&in, sizeof in) == 0 && getsockname(t, (struct sockaddr *)&in, &il) == 0);
+        close(t);
+        port = ntohs(in.sin_port);
+        a.cfg = c;
+        snprintf(a.cfg.agent, sizeof a.cfg.agent, "127.0.0.1:%d", port);
+        atomic_store(&a.rc, -1);
+        CHECK(pthread_create(&th, NULL, agent_main, &a) == 0);
+        while (atomic_load(&a.rc) < 0 && (s = agent_dial(port, &cn, &m)) == DQ_BADSOCK) dq_sleep_us(1000);
+        if (s == DQ_BADSOCK) pthread_join(th, NULL);
+    }
+    CHECK(s != DQ_BADSOCK);
+    if (s == DQ_BADSOCK) return;
+    CHECK(dq_msg_get(&m, "tool") && !strcmp(dq_msg_get(&m, "tool"), "dnsherd"));
+    atomic_store(&g_agent_stop, true);   /* left from an aborted run: the next one starts all the same */
+    say_run(&cn);
+    CHECK(dq_conn_recv(&cn, 10000, &m, err, sizeof err) == 1 && !strcmp(m.verb, "ERR") && !strcmp(dq_msg_get(&m, "msg"), "seen"));
+    dq_conn_close(&cn);
+    CHECK(atomic_load(&g_runs) == 1 && atomic_load(&g_stopped) == 0);
+    CHECK(g_got.threads == 3 && g_got.outstanding == 50 && g_got.nsrc == 1 && g_got.src[0].ip[0] == 127 && g_got.interval == 7);
+    CHECK(g_got.rate == 100 && g_got.clients == 7 && g_got.cc.edns && g_got.forwarders == 0 && !g_got.cc.tcp_only && g_got.count == 0 && g_got.duration == 10 && g_got.nserver == 1 && g_got.nname == 1);
+    /* a signal (quit, then stop) just before a run starts: the run is told to stop, and the agent leaves.  (The agent waits for up to 0.2 s; the signal and the RUN come in
+     * that time, so it has not seen the signal yet.  When this thread is late it has, and it leaves without a run.) */
+    s = agent_dial(port, &cn, &m);
+    CHECK(s != DQ_BADSOCK);
+    dq_sleep_us(30000);
+    atomic_store(&g_agent_quit, true);
+    atomic_store(&g_agent_stop, true);
+    say_run(&cn);
+    for (int i = 0; i < 10000 && atomic_load(&a.rc) < 0; i++) dq_sleep_us(1000);
+    CHECK(atomic_load(&a.rc) == 0);
+    pthread_join(th, NULL);
+    CHECK(atomic_load(&g_stopped) == atomic_load(&g_runs) - 1);
+    dq_conn_close(&cn);
+}
+
+/* an agent that sends its progress without a pause: the controller takes some of it and looks at its clock again */
+static void test_ctl_flood(void) {
+    static atomic_bool stop;
+    dq_sock_t sv[2];
+    dq_ctl_t x = { .tool = "dnsherd", .timeout = 1, .stop = &stop };
+    dq_msgb_t b;
+    dq_conn_t cn;
+    CHECK(dq_ctl_init(&x, "h:1") == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && dq_sock_nonblock(sv[0]) == 0);
+    dq_conn_init(&x.ag[0].conn, sv[0]);
+    dq_conn_init(&cn, sv[1]);
+    x.ag[0].ready = true;
+    for (unsigned i = 1; i <= 50; i++) {
+        CHECK(dq_msgb_init(&b, "PROG") && dq_msgb_u64(&b, "sent", i) && dq_msgb_u64(&b, "done", 0) && dq_msgb_u64(&b, "lost", 0) && dq_msgb_u64(&b, "lat_sum", 0) && dq_msgb_u64(&b, "lat_cnt", 0));
+        CHECK(dq_conn_send(&cn, &b, 5000) == 0);
+        dq_msgb_free(&b);
+    }
+    dq_ctl_poll(&x, 0);
+    CHECK(x.ag[0].prog.sent == 32 && !x.fail[0]);
+    dq_ctl_poll(&x, 0);
+    CHECK(x.ag[0].prog.sent == 50 && !x.fail[0]);
+    dq_conn_close(&cn);
+    dq_ctl_free(&x);
+}
+
 int main(void) {
     dq_net_init();
     test_cookie_wire();
@@ -788,6 +1158,9 @@ int main(void) {
     test_report();
     test_loop();
     test_worker();
+    test_bad_servers();
+    test_agent();
+    test_ctl_flood();
     if (g_fail) {
         fprintf(stderr, "dnsherd unit tests: %d of %d checks failed\n", g_fail, g_checks);
         return 1;

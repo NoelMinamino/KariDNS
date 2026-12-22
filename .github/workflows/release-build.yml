@@ -424,7 +424,7 @@ jobs:
           mkdir -p dist
           ./configure --march=none --with-db-drivers=none
           make clean
-          make VERSION="$TAG_VER" dag dnsqps
+          make VERSION="$TAG_VER" dag dnsqps dnsherd
           chmod +x packaging/windows/build_windows_zip.sh
           ./packaging/windows/build_windows_zip.sh "$TAG_VER" ./dist
 
@@ -434,6 +434,7 @@ jobs:
           echo "::group::🧪 [Verification] Test running dag.exe on Windows"
           ./dag.exe --help || true
           ./dnsqps.exe --version
+          ./dnsherd.exe --version
           ./dag.exe www.google.com A @8.8.8.8
           ./dag.exe google.com TXT @8.8.8.8 +tcp
           echo "Windows dag.exe execution test passed!"

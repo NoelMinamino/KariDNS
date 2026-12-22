@@ -18,7 +18,6 @@ static int set_nonblock(dq_sock_t s) { u_long on = 1; return ioctlsocket(s, FION
 typedef WSAPOLLFD dq_pollfd;
 #define dq_pollfn(p, n, ms) WSAPoll((p), (ULONG)(n), (ms))
 #define DQ_SENDFLAGS 0
-#define DQ_ERRNO() WSAGetLastError()
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -33,25 +32,12 @@ typedef WSAPOLLFD dq_pollfd;
 static int set_nonblock(dq_sock_t s) { int fl = fcntl(s, F_GETFL, 0); return fl < 0 ? -1 : fcntl(s, F_SETFL, fl | O_NONBLOCK); }
 typedef struct pollfd dq_pollfd;
 #define dq_pollfn(p, n, ms) poll((p), (nfds_t)(n), (ms))
-#define DQ_ERRNO() errno
 #ifdef MSG_NOSIGNAL
 #define DQ_SENDFLAGS MSG_NOSIGNAL
 #else
 #define DQ_SENDFLAGS 0
 #endif
 #endif
-
-/* the text of a socket error: strerror() for errno, the Winsock message for a WSA code */
-static const char *sockerr(int e, char *buf, size_t n) {
-#ifdef _WIN32
-    if (!FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, (DWORD)e, 0, buf, (DWORD)n, NULL)) snprintf(buf, n, "error %d", e);
-    for (char *p = buf; *p; p++) if (*p == '\r' || *p == '\n') *p = ' ';
-    return buf;
-#else
-    (void)buf; (void)n;
-    return strerror(e);
-#endif
-}
 
 /* ---------------------------------------------------------------- the connections */
 enum { TS_IDLE = 0, TS_CONNECTING, TS_READY };
@@ -153,7 +139,7 @@ static void conn_ended(tcpio_t *io, unsigned i, uint64_t now) {
 static void conn_start(tcpio_t *io, unsigned i, uint64_t now) {
     tconn_t *c = &io->c[i];
     dq_sock_t s = socket(io->dst.ss_family, SOCK_STREAM, 0);
-    if (s == DQ_BADSOCK) { io->last_errno = DQ_ERRNO(); conn_failed(io, i, now); return; }
+    if (s == DQ_BADSOCK) { io->last_errno = dq_sock_errno(); conn_failed(io, i, now); return; }
     int one = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);   /* (a query is a few dozen octets: not held back to be joined with the next) */
 #ifdef SO_NOSIGPIPE
@@ -168,10 +154,10 @@ static void conn_start(tcpio_t *io, unsigned i, uint64_t now) {
         hints.ai_flags = AI_NUMERICHOST | AI_PASSIVE;
         int ok = getaddrinfo(io->bind, "0", &hints, &res) == 0 && res && bind(s, res->ai_addr, (socklen_t)res->ai_addrlen) == 0;
         if (res) freeaddrinfo(res);
-        if (!ok) { io->last_errno = DQ_ERRNO(); dq_close(s); conn_failed(io, i, now); return; }
+        if (!ok) { io->last_errno = dq_sock_errno(); dq_close(s); conn_failed(io, i, now); return; }
     }
     if (connect(s, (struct sockaddr *)&io->dst, io->dlen) < 0 && !in_progress()) {
-        io->last_errno = DQ_ERRNO();
+        io->last_errno = dq_sock_errno();
         dq_close(s);
         conn_failed(io, i, now);
         return;
@@ -189,7 +175,7 @@ static void conn_done(tcpio_t *io, unsigned i, uint64_t now) {
     tconn_t *c = &io->c[i];
     int err = 0;
     socklen_t el = sizeof err;
-    if (getsockopt(c->s, SOL_SOCKET, SO_ERROR, (char *)&err, &el) != 0) err = DQ_ERRNO();
+    if (getsockopt(c->s, SOL_SOCKET, SO_ERROR, (char *)&err, &el) != 0) err = dq_sock_errno();
     if (err != 0) {
         io->last_errno = err;
         conn_failed(io, i, now);
@@ -479,7 +465,7 @@ static int tcp_open(dq_io_t **out, const dq_cfg_t *c, dq_target_t *tg, unsigned 
     }
     if (io->cnt.connects == 0) {
         char eb[256];
-        snprintf(err, errlen, "cannot connect to the server over TCP: %s (%u attempt(s) failed)", io->last_errno ? sockerr(io->last_errno, eb, sizeof eb) : "no answer in time", (unsigned)io->cnt.connect_fails);
+        snprintf(err, errlen, "cannot connect to the server over TCP: %s (%u attempt(s) failed)", io->last_errno ? dq_sock_strerror(io->last_errno, eb, sizeof eb) : "no answer in time", (unsigned)io->cnt.connect_fails);
         tcp_close((dq_io_t *)io);
         return -1;
     }
@@ -501,13 +487,13 @@ int dq_reflect_tcp_socket(const char *addr, int port, dq_sock_t *out, int *bound
     snprintf(ps, sizeof ps, "%d", port);
     if (getaddrinfo(addr, ps, &hints, &res) != 0 || !res) { snprintf(err, errlen, "'%.60s' is not an address", addr); return -1; }
     dq_sock_t s = socket(res->ai_family, SOCK_STREAM, 0);
-    if (s == DQ_BADSOCK) { freeaddrinfo(res); snprintf(err, errlen, "socket() failed: %s", sockerr(DQ_ERRNO(), eb, sizeof eb)); return -1; }
+    if (s == DQ_BADSOCK) { snprintf(err, errlen, "socket() failed: %s", dq_sock_strerror(dq_sock_errno(), eb, sizeof eb)); freeaddrinfo(res); return -1; }
 #ifndef _WIN32
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
 #endif
     if (bind(s, res->ai_addr, (socklen_t)res->ai_addrlen) < 0 || listen(s, 1024) < 0) {
-        snprintf(err, errlen, "cannot listen on %.60s port %d: %s", addr, port, sockerr(DQ_ERRNO(), eb, sizeof eb));
+        snprintf(err, errlen, "cannot listen on %.60s port %d: %s", addr, port, dq_sock_strerror(dq_sock_errno(), eb, sizeof eb));
         freeaddrinfo(res);
         dq_close(s);
         return -1;

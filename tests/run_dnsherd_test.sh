@@ -175,6 +175,8 @@ bad..name
 EOF
 usage_err '192.0.2.77' -s "$S1" -n a.example.test --bind-addr 192.0.2.77
 usage_err 'ranges for tests' -s "$S1" -n a.example.test -b 203.0.113.0/24
+usage_err 'no --rate with it' --agent 127.0.0.1:1 -Q 100   # an agent's load is the controller's
+usage_err 'no --no-edns with it' --no-edns --agent 127.0.0.1:1
 usage_err 'resolve' -s 'no such host' -n a.example.test
 echo "ok: usage errors, --help, --version ($("$DH" --version))"
 

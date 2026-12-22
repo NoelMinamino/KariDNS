@@ -145,7 +145,7 @@ int hd_result_put(dq_msgb_t *b, const hd_report_t *r) {
     return b->ovf ? -1 : 0;
 }
 
-static bool small(const dq_msg_t *m, const char *k, unsigned *out) {
+static bool msg_u32_max1m(const dq_msg_t *m, const char *k, unsigned *out) {
     uint64_t v;
     if (!dq_msg_u64(m, k, &v) || v > 1000000) return false;
     *out = (unsigned)v;
@@ -166,7 +166,7 @@ int hd_result_get(const dq_msg_t *m, unsigned nserver, hd_report_t *r, char *err
         snprintf(k, sizeof k, "s%u_rtt", i); ok = ok && dq_msg_sum(m, k, &r->c.srv[i].rtt_ns);
     }
     const char *hb = dq_msg_get(m, "hb");
-    ok = ok && dq_msg_u64(m, "run_ns", &run_ns) && small(m, "clients", &r->clients) && small(m, "forwarders", &r->forwarders) && small(m, "threads", &r->threads) &&
+    ok = ok && dq_msg_u64(m, "run_ns", &run_ns) && msg_u32_max1m(m, "clients", &r->clients) && msg_u32_max1m(m, "forwarders", &r->forwarders) && msg_u32_max1m(m, "threads", &r->threads) &&
          dq_msg_sum(m, "hsum", &hsum) && dq_msg_sum(m, "hmin", &hmin) && dq_msg_sum(m, "hmax", &hmax) && hb;
     if (!ok) { snprintf(err, errlen, "a result field is missing or not a number"); return -1; }
     if (!dq_hist_decode(&r->h, hb)) { snprintf(err, errlen, "bad histogram"); return -1; }

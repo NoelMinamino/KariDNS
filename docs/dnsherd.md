@@ -6,11 +6,11 @@ Use it to see what a restart, a dead secondary, a rate limit, a broken middlebox
 
 > **Test your own servers only.** `dnsherd` sends real load. Point it at servers that you run, or whose operator gave you permission, over networks where the load does no harm. Do not send it to public resolvers or to the servers of others. The addresses and names below are the documentation ones (RFC 5737, RFC 3849, RFC 6761): put your own in their place.
 
-`dnsherd` does not recurse: a client asks the servers it was given and takes their answers as they are. It runs on FreeBSD, Linux and macOS, over UDP and TCP sockets; it needs no root except for `-b` on FreeBSD.
+`dnsherd` does not recurse: a client asks the servers it was given and takes their answers as they are. It runs on FreeBSD, Linux, macOS and Windows, over UDP and TCP sockets; it needs no root except for `-b` on FreeBSD.
 
 ## BUILDING
 
-`make dnsherd` (also part of `make all`). `dnsherd --version` names the version and the event loop of the build (`kqueue`, `epoll` or `poll`).
+`make dnsherd` (also part of `make all`). `dnsherd --version` names the version and the event loop of the build: `kqueue` (FreeBSD, macOS), `epoll` (Linux) or `poll` (`WSAPoll` on Windows). On Windows it is built as `dnsherd.exe` with MSYS2 (MinGW-w64 UCRT64), and the Windows zip of the releases holds it. There every wait looks at all the sockets, so use a `--max-outstanding` of a few thousand per thread and more threads (`-T`).
 
 ## SYNOPSIS
 
@@ -89,11 +89,11 @@ Without an option the system chooses the source address, one for all clients. Ra
 |---|---|
 | `--bind-addr A` | a source address; may be given again |
 | `--bind-addrs A,B,...` | several |
-| `--bind-iface IF` | all addresses of an interface (link-local ones excepted) |
+| `--bind-iface IF` | all addresses of an interface (link-local ones excepted); not on Windows |
 
-On FreeBSD an alias is made with `ifconfig em0 inet 198.18.0.2/32 alias`, on Linux with `ip address add 198.18.0.2/32 dev eth0`. On FreeBSD each address of 127.0.0.0/8 other than 127.0.0.1 needs an alias of its own on `lo0`; on Linux all of them are there.
+On FreeBSD an alias is made with `ifconfig em0 inet 198.18.0.2/32 alias`, on Linux with `ip address add 198.18.0.2/32 dev eth0`, on macOS with `ifconfig en0 alias 198.18.0.2/32`, on Windows (as administrator) with `netsh interface ipv4 add address "Ethernet" 198.18.0.2 255.255.255.255`. Windows spreads the clients over the aliases that `--bind-addr` or `--bind-addrs` names. On FreeBSD each address of 127.0.0.0/8 other than 127.0.0.1 needs an alias of its own on `lo0`; on Linux all of them are there.
 
-**A range (`-b A/LEN`).** For more sources than one wants to configure: each client takes an address of the range, whether or not the host has it (`IP_BINDANY` on FreeBSD, which needs root; `IP_FREEBIND` on Linux, which does not). The option only *sends* from these addresses. **The answers must be brought back to the host and to the socket, and that is the operator's work**: `dnsherd` changes no route, firewall rule or sysctl.
+**A range (`-b A/LEN`).** For more sources than one wants to configure: each client takes an address of the range, whether or not the host has it (`IP_BINDANY` on FreeBSD, which needs root; `IP_FREEBIND` on Linux, which does not; macOS and Windows have no such option, and `-b` is an error there). The option only *sends* from these addresses. **The answers must be brought back to the host and to the socket, and that is the operator's work**: `dnsherd` changes no route, firewall rule or sysctl.
 
 - The server (or its router) needs a route for the range to the host that runs `dnsherd`.
 - Linux: the range must be local, for example `ip route add local 198.18.0.0/16 dev lo`.
@@ -106,7 +106,7 @@ On FreeBSD an alias is made with `ifconfig em0 inet 198.18.0.2/32 alias`, on Lin
 | Option | Effect |
 |---|---|
 | `-T`, `--threads N` | threads (1, at most the number of clients); the clients are divided among them |
-| `--max-outstanding N` | lookups under way at a time (10000); each needs a descriptor |
+| `--max-outstanding N` | lookups under way at a time (10000), divided among the threads; each needs a descriptor. A thread takes at most 60,000: for more, raise `-T`; a line on the standard error says so when N is cut |
 
 One source address has about 28 000 to 64 000 ephemeral ports for a server; `Errors of this host` in the report counts the sockets, ports and buffers that ran out.
 
@@ -141,7 +141,7 @@ dnsherd --agents 198.51.100.11:5301,198.51.100.12:5301 --agent-key dnsherd.key -
 
 The clients (`-c`), the rate (`-Q`), the count (`-N`) and the seed are divided among the senders; the controller sends its share too unless `--no-local` is given. The senders start together, `-S` shows the sum of all, and the report is that of all: the counters are added and the latency histograms merged. `-d FILE` is read by each agent on its own host.
 
-The source addresses, `-T` and `--max-outstanding` are the agent's own, given where it is started; the controller cannot set them and an agent refuses a run that tries. An agent serves one run at a time and stays until it is interrupted. When an agent is lost, the run is aborted everywhere (exit status 3).
+The source addresses, `-T` and `--max-outstanding` are the agent's own, given where it is started; the controller cannot set them and an agent refuses a run that tries. The load is the controller's: `--agent` with an option that describes it (`-s`, `-Q`, `--no-edns`, ...) is a usage error, and what the controller does not set has its default. An agent serves one run at a time and stays until it is interrupted. When an agent is lost, the run is aborted everywhere (exit status 3).
 
 An agent sends load for whoever may connect to it. An address other than loopback therefore needs `--agent-key FILE` (a shared secret of at least 16 characters; every message is authenticated with HMAC-SHA256, nothing is encrypted) or, on a closed network, `--agent-no-key`. `--agent-timeout SEC` (60) bounds the wait for the other side. The agents of `dnsqps` and of `dnsherd` do not work with each other's controllers.
 
@@ -151,7 +151,7 @@ No recursion, no DNSSEC validation, no DNS over TLS, HTTPS or QUIC, no connectio
 
 ## TESTS
 
-`tests/test_dnsherd.c` tests the client, the cache and the arrivals on a virtual clock; `tests/run_dnsherd_test.sh` runs the program against scripted servers; `tests/fuzz/fuzz_dnsherd_resp.c` feeds the answers.
+`tests/test_dnsherd.c` tests the client, the cache and the arrivals on a virtual clock; `tests/run_dnsherd_test.sh` runs the program against scripted servers; `tests/fuzz/fuzz_dnsherd_resp.c` feeds the answers, `fuzz_dnsherd_msg.c` the messages between agent and controller, `fuzz_dnsherd_args.c` the command line and the names file.
 
 ## SEE ALSO
 

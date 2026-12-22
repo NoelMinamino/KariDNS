@@ -236,12 +236,12 @@ For complete command-line options, advanced transport modes (DoT/DoH/PROXYv2), m
 
 ## Installation & Distribution
 
-KariDNS and its tools are distributed as pre-built packages for FreeBSD, Linux, and macOS.
+KariDNS and its tools are distributed as pre-built packages for FreeBSD, Linux, macOS and Windows.
 
 > [!IMPORTANT]
 > **Platform Support Scope:**
 > - **FreeBSD (Full Suite):** Includes the authoritative server daemon (`karidns`), management tool (`karictl`), syntax validator (`karicheck`), `karidns-tapstat`, and the DNS tools `dag`, `dnsqps` and `dnsherd`, along with sample configs and `rc.d` service scripts. Packages with the database loader (`karidns-sqlite3`, `karidns-postgresql`, `karidns-db`) and the daemons `karidns-signer` and `karidns-webadmin` are described in the [Distribution Guide](docs/distribution.md).
-> - **Linux, macOS & Windows (Client Tools Only):** Since `karidns` relies on FreeBSD-native kernel features (`kqueue`, `Capsicum`), non-FreeBSD platforms distribute the client tools **`dag`** (an ultra-fast, feature-rich DNS query tool and fuzzer alternative to `dig`) and **`dnsqps`** (the load generator). Linux packages exist for x86_64 and aarch64. macOS packages are built for Apple Silicon (arm64) only; on Intel Macs use Homebrew or build from source.
+> - **Linux, macOS & Windows (Client Tools Only):** Since `karidns` relies on FreeBSD-native kernel features (`kqueue`, `Capsicum`), non-FreeBSD platforms distribute the client tools **`dag`** (an ultra-fast, feature-rich DNS query tool and fuzzer alternative to `dig`), **`dnsqps`** (the load generator) and **`dnsherd`** (many simulated DNS clients). Linux packages exist for x86_64 and aarch64. macOS packages are built for Apple Silicon (arm64) only; on Intel Macs use Homebrew or build from source.
 
 ### 1. FreeBSD Installation (`karidns` Full Suite)
 
@@ -277,18 +277,18 @@ service karidns start
 
 ---
 
-### 2. macOS Installation (`dag` and `dnsqps`)
+### 2. macOS Installation (`dag`, `dnsqps` and `dnsherd`)
 
 #### Option A: Generic Tarball (.tar.gz) [Apple Silicon]
 ```sh
 curl -LO https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/dag-?.?.?-macos-arm64.tar.gz
 tar -xzf dag-?.?.?-macos-arm64.tar.gz
-sudo cp dag-?.?.?/dag dag-?.?.?/dnsqps /usr/local/bin/
+sudo cp dag-?.?.?/dag dag-?.?.?/dnsqps dag-?.?.?/dnsherd /usr/local/bin/
 ```
 
 #### Option B: Standalone DMG (.dmg) [Apple Silicon]
 1. Download `dag-?.?.?-macos-arm64.dmg` from GitHub Releases.
-2. Double-click the DMG and copy `bin/dag` and `bin/dnsqps` to `/usr/local/bin` (or your preferred `$PATH`).
+2. Double-click the DMG and copy `bin/dag`, `bin/dnsqps` and `bin/dnsherd` to `/usr/local/bin` (or your preferred `$PATH`).
 
 #### Option C: Homebrew Tap (Apple Silicon and Intel; builds from source)
 ```sh
@@ -297,7 +297,7 @@ brew install NoelMinamino/tap/dag
 
 ---
 
-### 3. Linux Installation (`dag` and `dnsqps`)
+### 3. Linux Installation (`dag`, `dnsqps` and `dnsherd`)
 
 #### RPM-based (RHEL 9, Rocky Linux 9, AlmaLinux 9, Fedora)
 ```sh
@@ -319,19 +319,19 @@ sudo dpkg -i dag_?.?.?_amd64.deb
 ```sh
 curl -LO https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/dag-?.?.?-linux-x86_64.tar.gz
 tar -xzf dag-?.?.?-linux-x86_64.tar.gz
-sudo cp dag-?.?.?/dag dag-?.?.?/dnsqps /usr/local/bin/
+sudo cp dag-?.?.?/dag dag-?.?.?/dnsqps dag-?.?.?/dnsherd /usr/local/bin/
 ```
 
 On aarch64 use the files with `aarch64` (`dag-?.?.?-1.el9.aarch64.rpm`, `dag_?.?.?_arm64.deb`, `dag-?.?.?-linux-aarch64.tar.gz`).
 
 ---
 
-### 4. Windows Installation (`dag.exe` and `dnsqps.exe`)
+### 4. Windows Installation (`dag.exe`, `dnsqps.exe` and `dnsherd.exe`)
 
 Download `dag-?.?.?-windows-x86_64.zip` from [GitHub Releases](https://github.com/NoelMinamino/KariDNS/releases).
 
 1. Extract the ZIP archive.
-2. Keep `dag.exe` together with the DLLs next to it, and add that folder to your `%PATH%` (or copy them all into a directory that is already in `%PATH%`).
+2. Keep the programs together with the DLLs next to it, and add that folder to your `%PATH%` (or copy them all into a directory that is already in `%PATH%`).
 3. Open Command Prompt or PowerShell:
    ```cmd
    dag.exe example.com A @192.0.2.53
@@ -344,7 +344,7 @@ For complete packaging details and checksum verification, see the **[Distributio
 ## Building from Source
 
 ### Prerequisites
-- **Operating System:** FreeBSD (for full suite), Linux / macOS / Windows (MSYS2 UCRT64) (for the `dag` and `dnsqps` clients)
+- **Operating System:** FreeBSD (for full suite), Linux / macOS / Windows (MSYS2 UCRT64) (for the `dag`, `dnsqps` and `dnsherd` clients)
 - **Compiler:** Clang or GCC (C11 support required)
 - **Libraries:** OpenSSL (`libcrypto`, `libssl`), `zlib`, `libidn2` (optional, for IDN support), `pthread`
 

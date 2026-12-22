@@ -1,6 +1,7 @@
 /* dnsherd: the readiness of the sockets (dnsherd_loop.h) */
 #include "dnsherd_loop.h"
 #include <stdlib.h>
+#include <string.h>
 
 #if !defined(HD_LOOP_POLL) && (defined(__FreeBSD__) || defined(__APPLE__))
 #define LOOP_KQUEUE 1
@@ -95,19 +96,30 @@ const char *const hd_loop_name = "poll";
 typedef struct pollfd pfd_t;
 #define POLL(p, n, ms) poll(p, (nfds_t)(n), ms)
 #endif
-struct hd_loop { pfd_t *p; uint32_t *id; unsigned n, cap, next; };
+/* at: by the low 16 bits of an id, the index in p and id plus one (0: not in the set), so that a socket is found without a search */
+struct hd_loop { pfd_t *p; uint32_t *id, *at; unsigned n, cap, atcap, next; };
+#define ID_SLOT(id) ((id) & 0xFFFFu)
 
 hd_loop_t *hd_loop_new(void) { return calloc(1, sizeof(hd_loop_t)); }
 
-void hd_loop_free(hd_loop_t *l) { if (l) { free(l->p); free(l->id); free(l); } }
+void hd_loop_free(hd_loop_t *l) { if (l) { free(l->p); free(l->id); free(l->at); free(l); } }
 
-static unsigned at_id(const hd_loop_t *l, uint32_t id) {
-    unsigned i = 0;
-    while (i < l->n && l->id[i] != id) i++;
-    return i;
+static unsigned at_id(const hd_loop_t *l, uint32_t id) {   /* n = not there */
+    unsigned i = ID_SLOT(id) < l->atcap ? l->at[ID_SLOT(id)] : 0;
+    return i && l->id[i - 1] == id ? i - 1 : l->n;
 }
 
 int hd_loop_add(hd_loop_t *l, dq_sock_t s, bool write, uint32_t id) {
+    if (ID_SLOT(id) >= l->atcap) {
+        unsigned c = l->atcap ? l->atcap : 64;
+        while (c <= ID_SLOT(id)) c *= 2;   /* (65536 at most) */
+        uint32_t *a = realloc(l->at, c * sizeof *a);
+        if (!a) return -1;
+        memset(a + l->atcap, 0, (c - l->atcap) * sizeof *a);
+        l->at = a;
+        l->atcap = c;
+    }
+    if (l->at[ID_SLOT(id)]) return -1;   /* (in use: the caller's mistake) */
     if (l->n == l->cap) {
         unsigned c = l->cap ? l->cap * 2 : 64;
         pfd_t *p = realloc(l->p, c * sizeof *p);
@@ -122,6 +134,7 @@ int hd_loop_add(hd_loop_t *l, dq_sock_t s, bool write, uint32_t id) {
     l->p[l->n].events = write ? POLLOUT : POLLIN;
     l->p[l->n].revents = 0;
     l->id[l->n++] = id;
+    l->at[ID_SLOT(id)] = l->n;
     return 0;
 }
 
@@ -134,7 +147,13 @@ int hd_loop_to_read(hd_loop_t *l, dq_sock_t s, uint32_t id) {
 
 void hd_loop_close(hd_loop_t *l, dq_sock_t s, uint32_t id) {
     unsigned i = at_id(l, id);
-    if (i < l->n) { l->n--; l->p[i] = l->p[l->n]; l->id[i] = l->id[l->n]; }
+    if (i < l->n) {   /* the last one takes its place */
+        l->n--;
+        l->p[i] = l->p[l->n];
+        l->id[i] = l->id[l->n];
+        l->at[ID_SLOT(l->id[i])] = i + 1;
+        l->at[ID_SLOT(id)] = 0;   /* (after the line above: it may be the last one itself) */
+    }
     dq_sock_close(s);
 }
 

@@ -17,6 +17,9 @@
 #define NIL 0xFFFFFFFFu
 #define RXMAX 65535
 #define WAIT_MAX_NS 20000000ull   /* the longest sleep: the stop flag is looked at */
+#define RX_BURST 32      /* reads and messages of one socket in a turn: a server that never stops sending does not keep the worker from the deadlines, the other
+                          * sockets, the arrivals and the stop flag */
+#define PEND_TURN 128    /* sockets with messages left over that are looked at in a turn, as many as events */
 
 /* ---------------------------------------------------------------- addresses */
 int hd_resolve(const char *s, int port, struct sockaddr_storage *ss, socklen_t *len, char *err, size_t errlen) {
@@ -91,7 +94,11 @@ static int any_source(dq_sock_t s, bool v6) {
     return v6 ? setsockopt(s, IPPROTO_IPV6, IPV6_FREEBIND, &on, sizeof on) : setsockopt(s, IPPROTO_IP, IP_FREEBIND, &on, sizeof on);
 #else
     (void)s; (void)v6; (void)on;
+#ifdef _WIN32
+    WSASetLastError(WSAEOPNOTSUPP);
+#else
     errno = EOPNOTSUPP;
+#endif
     return -1;
 #endif
 }
@@ -127,13 +134,13 @@ int hd_src_test(const hd_run_t *r, char *err, size_t errlen) {
     for (unsigned i = 0; i < n; i++) {
         const uint8_t *ip = c->pfx.on ? c->pfx.base : i < r->nsrc4 ? r->src4[i].ip : r->src6[i - r->nsrc4].ip;
         bool v6 = c->pfx.on ? c->pfx.v6 : i >= r->nsrc4;
-        char t[64] = "";
+        char t[64] = "", eb[160];
         dq_sock_t s = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
-        int rc = s == DQ_BADSOCK ? -1 : bind_src(r, s, ip, v6), e = errno;
+        int rc = s == DQ_BADSOCK ? -1 : bind_src(r, s, ip, v6), e = dq_sock_errno();
         if (s != DQ_BADSOCK) dq_sock_close(s);
         if (rc == 0) continue;
         inet_ntop(v6 ? AF_INET6 : AF_INET, ip, t, sizeof t);
-        snprintf(err, errlen, "cannot send from %s: %s%s", t, strerror(e),
+        snprintf(err, errlen, "cannot send from %s: %s%s", t, dq_sock_strerror(e, eb, sizeof eb),
                  !c->pfx.on ? " (is it an address of this host?)" : e == EPERM || e == EACCES ? " (-b ADDR/LEN needs root)" : " (-b ADDR/LEN)");
         return -1;
     }
@@ -148,6 +155,8 @@ typedef struct {
     uint32_t client, hpos, next;
     uint16_t gen;              /* an event of a socket this slot had before is not taken for one of the new socket */
     bool writing;              /* TCP: connecting, or the query is not all out */
+    bool pend;                 /* TCP: in the list of the sockets with messages left in rx, between pprev and pnext (NIL: an end) */
+    uint32_t pprev, pnext;
     uint16_t txlen, txoff;
     uint8_t tx[2 + HD_QMAX];
     dq_tcp_rx_t rx;
@@ -164,6 +173,7 @@ struct hd_worker {
     hd_cache_t **cache;        /* by client; NULL: a stub */
     slot_t *slots;
     uint32_t *heap, freel;     /* the slots in use, the earliest deadline first */
+    uint32_t phead, ptail;     /* the sockets with messages left over (no event tells of them: they are out of the kernel), the oldest first */
     hd_loop_t *loop;
     uint64_t t_last, left;     /* left: the lookups still to start (-N) */
     hd_arr_t arr;
@@ -189,6 +199,7 @@ hd_worker_t *hd_worker_new(hd_run_t *r, unsigned idx, char *err, size_t errlen) 
     w->nclients = (unsigned)dq_share(c->clients, r->nthreads, idx);
     w->nslots = r->slots;
     w->left = c->count ? dq_share(c->count, r->nthreads, idx) : UINT64_MAX;
+    w->phead = w->ptail = NIL;
     w->m = (hd_mach_t){ &c->cc, &w->c, (c->seed + 1) * 0x9E3779B97F4A7C15ull ^ ((uint64_t)idx + 1) << 32 };
     if (!w->m.rng) w->m.rng = 1;
     dq_hist_init(&w->h);
@@ -255,8 +266,26 @@ static void heap_fix(hd_worker_t *w, uint32_t h) {   /* the slot at h has a new 
 /* ----- a try */
 static uint32_t ev_id(const hd_worker_t *w, const slot_t *s) { return (uint32_t)s->gen << 16 | (uint32_t)(s - w->slots); }
 
+static void pend_add(hd_worker_t *w, slot_t *s) {   /* at the end; once */
+    if (s->pend) return;
+    uint32_t i = (uint32_t)(s - w->slots);
+    s->pend = true;
+    s->pprev = w->ptail;
+    s->pnext = NIL;
+    if (w->ptail == NIL) w->phead = i; else w->slots[w->ptail].pnext = i;
+    w->ptail = i;
+}
+
+static void pend_del(hd_worker_t *w, slot_t *s) {
+    if (!s->pend) return;
+    s->pend = false;
+    if (s->pprev == NIL) w->phead = s->pnext; else w->slots[s->pprev].pnext = s->pnext;
+    if (s->pnext == NIL) w->ptail = s->pprev; else w->slots[s->pnext].pprev = s->pprev;
+}
+
 static void hang_up(hd_worker_t *w, slot_t *s) {
     if (s->fd == DQ_BADSOCK) return;
+    pend_del(w, s);
     hd_loop_close(w->loop, s->fd, ev_id(w, s));
     s->fd = DQ_BADSOCK;
     s->gen++;
@@ -282,7 +311,7 @@ static int no_send(hd_worker_t *w, slot_t *s, uint64_t now, bool local) {
 static int tcp_push(hd_worker_t *w, slot_t *s, uint64_t now) {   /* the socket is writable: connected, or not */
     int e = 0;
     socklen_t el = sizeof e;
-    if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, (char *)&e, &el) < 0 || e) { errno = e; return no_send(w, s, now, false); }
+    if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, (char *)&e, &el) < 0 || e) return no_send(w, s, now, false);
     while (s->txoff < s->txlen) {
         int r = (int)send(s->fd, (const char *)s->tx + s->txoff, (size_t)(s->txlen - s->txoff), 0);
         if (r < 0) return dq_sock_would_block() ? HD_WAIT : no_send(w, s, now, local_trouble());
@@ -355,17 +384,15 @@ static void ask(hd_worker_t *w, uint64_t now, uint64_t asked, bool hottest, unsi
     l.nlen = (uint8_t)hd_names_draw(w->r->names, &w->m.rng, hottest, l.name, &l.qtype);
     l.dobit = w->r->cfg->dobit > 0 && (double)(dq_rng_next(&w->m.rng) >> 32) < w->r->cfg->dobit * 4294967296.0;
     l.cd = w->r->cfg->cd > 0 && (double)(dq_rng_next(&w->m.rng) >> 32) < w->r->cfg->cd * 4294967296.0;
-    if (w->nout == w->nslots) { w->c.overrun++; return; }
+    int hit = w->cache[client] ? hd_cache_get(w->cache[client], now, l.name, l.nlen, l.qtype, l.dobit) : HD_MISS;
+    if (hit == HD_MISS && w->nout == w->nslots) { w->c.overrun++; return; }   /* (an answer from the cache needs no slot) */
     w->c.lookups++;
     bump(&w->live.lookups);
-    if (w->cache[client]) {
-        int hit = hd_cache_get(w->cache[client], now, l.name, l.nlen, l.qtype, l.dobit);
-        if (hit != HD_MISS) {
-            if (hit == HD_HIT) w->c.hit++; else w->c.neg_hit++;
-            bump(&w->live.done);
-            w->t_last = now;
-            return;
-        }
+    if (hit != HD_MISS) {
+        if (hit == HD_HIT) w->c.hit++; else w->c.neg_hit++;
+        bump(&w->live.done);
+        w->t_last = now;
+        return;
     }
     slot_t *s = &w->slots[w->freel];
     w->freel = s->next;
@@ -388,11 +415,13 @@ static int answer(hd_worker_t *w, slot_t *s, uint64_t now, const uint8_t *p, siz
     return a;
 }
 
+/* reads what the socket has, RX_BURST steps at most.  What stays in the kernel is an event again in the next turn; messages that stay in rx are not, so the
+ * socket is put in the pending list */
 static void readable(hd_worker_t *w, slot_t *s, uint64_t now) {
     int a = HD_WAIT;
     hd_client_t *c = &w->clients[s->client];
     if (s->writing) { act(w, s, tcp_push(w, s, now), now); return; }
-    while (a == HD_WAIT) {
+    for (unsigned k = 0; a == HD_WAIT && k < RX_BURST; k++) {
         if (!s->l.tcp) {
             int n = (int)recv(s->fd, (char *)w->rx, sizeof w->rx, 0);
             if (n < 0 && dq_sock_would_block()) return;
@@ -401,14 +430,15 @@ static void readable(hd_worker_t *w, slot_t *s, uint64_t now) {
         }
         size_t room, ml;
         const uint8_t *m;
+        if (dq_tcp_rx_next(&s->rx, &m, &ml)) { a = answer(w, s, now, m, ml); continue; }
         uint8_t *b = dq_tcp_rx_space(&s->rx, &room);
         if (!b) { a = no_send(w, s, now, true); break; }
         int n = (int)recv(s->fd, (char *)b, room, 0);
         if (n < 0 && dq_sock_would_block()) return;
         if (n <= 0) { a = hd_lookup_neterr(&w->m, c, &s->l, now); break; }   /* closed before the answer */
         dq_tcp_rx_commit(&s->rx, (size_t)n);
-        while (a == HD_WAIT && dq_tcp_rx_next(&s->rx, &m, &ml)) a = answer(w, s, now, m, ml);
     }
+    if (a == HD_WAIT && s->l.tcp && dq_tcp_rx_partial(&s->rx)) pend_add(w, s);   /* (a part of one message too: the next look finds out, and waits) */
     act(w, s, a, now);
 }
 
@@ -441,13 +471,20 @@ void *hd_worker_main(void *arg) {
         if (w->nout && due(w, 0) < next) next = due(w, 0);
         if (more && t_end < next) next = t_end;
         now = dq_now_ns();
-        uint64_t ns = next > now ? next - now : 0;
+        uint64_t ns = next > now && w->phead == NIL ? next - now : 0;
         hd_ev_t ev[128];
         int n = hd_loop_wait(w->loop, ev, 128, (ns < WAIT_MAX_NS ? ns : WAIT_MAX_NS) / 1000);
         now = dq_now_ns();
         for (int i = 0; i < n; i++) {
             slot_t *s = &w->slots[ev[i].id & 0xFFFF];
             if (s->fd != DQ_BADSOCK && s->gen == ev[i].id >> 16) readable(w, s, now);
+        }
+        uint32_t last = w->ptail;   /* (one that is put in again comes after it: next turn) */
+        for (unsigned k = 0; k < PEND_TURN && w->phead != NIL; k++) {
+            uint32_t i = w->phead;
+            pend_del(w, &w->slots[i]);
+            readable(w, &w->slots[i], now);
+            if (i == last) break;
         }
     }
     w->c.abandoned = w->nout;

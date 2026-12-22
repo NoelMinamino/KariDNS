@@ -8,7 +8,6 @@
  * controller out. */
 #include "dq_agent.h"
 #include "dq_text.h"
-#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +24,7 @@
 #endif
 
 #define PROTO_V 2   /* the v of HELLO and RUN */
+#define POLL_BURST 32   /* messages taken from one agent at a look: one that never stops sending does not keep the controller from its deadline and stop flag */
 
 /* 1 = ready, 0 = timeout or interrupted */
 static int wait_sock(dq_sock_t s, bool write, int ms) {
@@ -339,15 +339,17 @@ static dq_sock_t tcp_connect(const char *hostport, double timeout_s, char *err, 
     if (getaddrinfo(host, ps, &hints, &res) != 0 || !res) { snprintf(err, errlen, "cannot resolve '%.100s'", host); return DQ_BADSOCK; }
     dq_sock_t s = socket(res->ai_family, SOCK_STREAM, 0);
     if (s == DQ_BADSOCK || dq_sock_nonblock(s) < 0) { snprintf(err, errlen, "socket() failed"); freeaddrinfo(res); return DQ_BADSOCK; }
-    int rc = connect(s, res->ai_addr, (socklen_t)res->ai_addrlen);
+    char eb[160];
+    int rc = connect(s, res->ai_addr, (socklen_t)res->ai_addrlen), e = dq_sock_errno();
+    bool on_way = rc < 0 && dq_sock_in_progress();
     freeaddrinfo(res);
-    if (rc < 0 && !dq_sock_in_progress()) { snprintf(err, errlen, "cannot connect to %.100s: %s", hostport, strerror(errno)); dq_sock_close(s); return DQ_BADSOCK; }
+    if (rc < 0 && !on_way) { snprintf(err, errlen, "cannot connect to %.100s: %s", hostport, dq_sock_strerror(e, eb, sizeof eb)); dq_sock_close(s); return DQ_BADSOCK; }
     if (rc < 0) {
         if (!wait_sock(s, true, (int)(timeout_s * 1000))) { snprintf(err, errlen, "no connection to %.100s within %.0f s", hostport, timeout_s); dq_sock_close(s); return DQ_BADSOCK; }
         int soerr = 0;
         socklen_t sl = sizeof soerr;
         getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr, &sl);
-        if (soerr) { snprintf(err, errlen, "cannot connect to %.100s: %s", hostport, strerror(soerr)); dq_sock_close(s); return DQ_BADSOCK; }
+        if (soerr) { snprintf(err, errlen, "cannot connect to %.100s: %s", hostport, dq_sock_strerror(soerr, eb, sizeof eb)); dq_sock_close(s); return DQ_BADSOCK; }
     }
     int one = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
@@ -372,7 +374,8 @@ static dq_sock_t tcp_listen(const char *hostport, char *err, size_t errlen) {
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 #endif
     if (bind(s, res->ai_addr, (socklen_t)res->ai_addrlen) < 0 || listen(s, 4) < 0 || dq_sock_nonblock(s) < 0) {
-        snprintf(err, errlen, "cannot listen on %.100s: %s", hostport, strerror(errno));
+        char eb[160];
+        snprintf(err, errlen, "cannot listen on %.100s: %s", hostport, dq_sock_strerror(dq_sock_errno(), eb, sizeof eb));
         freeaddrinfo(res);
         dq_sock_close(s);
         return DQ_BADSOCK;
@@ -387,6 +390,7 @@ typedef struct {
     dq_msg_t msg;
     uint64_t last_prog;
     double wait_s;
+    const atomic_bool *stop;
 } agent_ctx_t;
 
 static int agent_ready(void *p) {
@@ -398,7 +402,7 @@ static int agent_ready(void *p) {
     dq_msgb_free(&b);
     if (rc < 0) return -1;
     uint64_t end = dq_now_ns() + (uint64_t)(a->wait_s * 2e9);
-    while (dq_now_ns() < end) {
+    while (dq_now_ns() < end && !atomic_load(a->stop)) {
         int g = dq_conn_recv(a->conn, 200, &a->msg, err, sizeof err);
         if (g < 0) return -1;
         if (g == 1) return !strcmp(a->msg.verb, "GO") ? 0 : -1;   /* ABORT, or anything else */
@@ -497,13 +501,14 @@ static int wait_pre(dq_sock_t ls, const pre_t *pre, int ms) {
 }
 
 /* the RUN of a waiting connection (m, verified when there is a key): checks it, runs the load, sends the result.  The connection is closed at the end */
-static void agent_run(const dq_srv_t *v, pre_t *p, const dq_msg_t *m, atomic_bool *stop) {
+static void agent_run(const dq_srv_t *v, pre_t *p, const dq_msg_t *m, const atomic_bool *quit, atomic_bool *stop) {
     dq_conn_t *cn = &p->conn;
     char err[300];
     agent_ctx_t ctx;
     memset(&ctx, 0, sizeof ctx);
     ctx.conn = cn;
     ctx.wait_s = v->timeout;
+    ctx.stop = stop;
     ctx.msg = *m;
     uint64_t ver = 0;
     if (strcmp(ctx.msg.verb, "RUN") || !dq_msg_u64(&ctx.msg, "v", &ver) || ver != PROTO_V) { send_err(cn, "expected RUN v=2"); pre_close(p); return; }
@@ -523,7 +528,8 @@ static void agent_run(const dq_srv_t *v, pre_t *p, const dq_msg_t *m, atomic_boo
     dq_run_hooks_t hk = { agent_ready, agent_tick, &ctx };
     dq_msgb_t rb;
     if (!dq_msgb_init(&rb, "RESULT")) { send_err(cn, "out of memory"); pre_close(p); return; }
-    atomic_store(stop, false);
+    atomic_store(stop, false);   /* (what is left of the last run) */
+    if (atomic_load(quit)) atomic_store(stop, true);   /* a signal sets quit, then stop: one that came before the line above is not lost */
     if (v->run(v->app, toks, nt, cn->s, &hk, &rb, err, sizeof err) < 0) send_err(cn, err);
     else if (!atomic_load(stop)) dq_conn_send(cn, &rb, 5000);   /* (aborted: no result) */
     dq_msgb_free(&rb);
@@ -576,7 +582,7 @@ int dq_srv_loop(const dq_srv_t *v, const atomic_bool *quit, atomic_bool *stop) {
             /* a RUN (authenticated when there is a key): the others waiting are let go, this one runs */
             for (unsigned j = 0; j < PRE_MAX; j++)
                 if (j != i) pre_close(&pre[j]);
-            agent_run(v, p, &m, stop);
+            agent_run(v, p, &m, quit, stop);
             break;
         }
     }
@@ -603,7 +609,7 @@ void dq_ctl_poll(dq_ctl_t *x, unsigned wait_ms) {
         if (a->failed || a->got_result) continue;
         unsigned w = waited ? 0 : wait_ms;   /* the wait is spent once, on the first agent that is still being waited for */
         waited = true;
-        for (;;) {
+        for (unsigned k = 0; k < POLL_BURST; k++) {
             int g = dq_conn_recv(&a->conn, w, &m, err, sizeof err);
             w = 0;
             if (g == 0) break;

@@ -1,0 +1,9 @@
+ERUN
+v=2
+arg=--server=192.0.2.53
+arg=--name=www.example.test
+arg=--clients=50
+arg=--rate=100.000000000
+arg=--count=200
+arg=--seed=7
+arg=--no-cookie
