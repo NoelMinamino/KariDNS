@@ -31,7 +31,7 @@ OUT=$($LINT 2>&1) && ok "this tree: $OUT" || bad "this tree has a layer violatio
 # 2. a scratch tree, then one rule broken at a time
 mk() {  # mk DIR: a clean tree with one file in each layer, each including the layer below
     d=$1
-    mkdir -p "$d/src/lib" "$d/src/config" "$d/src/zone" "$d/src/db" "$d/src/zoneio" "$d/src/server/core" "$d/tools/dag" "$d/tools/dnsqps" "$d/tools/tapstat" "$d/tools/admin" "$d/tools/common" "$d/tests"
+    mkdir -p "$d/src/lib" "$d/src/config" "$d/src/zone" "$d/src/db" "$d/src/zoneio" "$d/src/server/core" "$d/tools/dag" "$d/tools/dnsqps" "$d/tools/dnsherd" "$d/tools/tapstat" "$d/tools/admin" "$d/tools/common" "$d/tests"
     echo '/* lib */'                                      > "$d/src/lib/dns_a.h"
     printf '#include "dns_a.h"\n'                         > "$d/src/config/dns_b.h"
     printf '#include "dns_b.h"\n'                         > "$d/src/zone/dns_c.h"
@@ -45,7 +45,9 @@ mk() {  # mk DIR: a clean tree with one file in each layer, each including the l
     echo '/* dnsqps */'                                   > "$d/tools/dnsqps/dnsqps_h.h"
     echo '/* admin */'                                    > "$d/tools/admin/admin_h.h"
     echo '/* common */'                                   > "$d/tools/common/common_h.h"
+    echo '/* dnsherd */'                                  > "$d/tools/dnsherd/dnsherd_h.h"
     printf '#include "common_h.h"\n'                      > "$d/tools/dnsqps/dnsqps_x.c"
+    printf '#include "dnsherd_h.h"\n#include "common_h.h"\n#include "dns_a.h"\n' > "$d/tools/dnsherd/dnsherd_x.c"
     mkdir -p "$d/src"; printf '[f]\nnote: n\nsrc/lib/dns_a.h\n' > "$d/src/SIBLINGS"
 }
 expect_fail() {  # expect_fail "what" DIR PATTERN
@@ -101,6 +103,16 @@ mk "$T/x4";    echo '#include "dag_h.h"' >> "$T/x4/tools/common/common_h.h"
 expect_fail "tools/common including a tool header" "$T/x4" 'tools/common/common_h.h:2: includes tools/dag/dag_h.h'
 mk "$T/x5";    echo '#include "../dag/dag_x.c"' >> "$T/x5/tools/dnsqps/dnsqps_x.c"
 expect_fail "dnsqps including a .c of dag" "$T/x5" 'tools/dnsqps/dnsqps_x.c:2: includes tools/dag/dag_x.c'
+mk "$T/x6";    echo '#include "dnsqps_h.h"' >> "$T/x6/tools/dnsherd/dnsherd_x.c"
+expect_fail "dnsherd including a dnsqps header" "$T/x6" 'tools/dnsherd/dnsherd_x.c:4: includes tools/dnsqps/dnsqps_h.h'
+mk "$T/x7";    echo '#include "dag_h.h"' >> "$T/x7/tools/dnsherd/dnsherd_x.c"
+expect_fail "dnsherd including a dag header" "$T/x7" 'tools/dnsherd/dnsherd_x.c:4: includes tools/dag/dag_h.h'
+mk "$T/x8";    echo '#include "dnsherd_h.h"' >> "$T/x8/tools/dnsqps/dnsqps_x.c"
+expect_fail "dnsqps including a dnsherd header" "$T/x8" 'tools/dnsqps/dnsqps_x.c:2: includes tools/dnsherd/dnsherd_h.h'
+mk "$T/x9";    echo '#include "dns_b.h"' >> "$T/x9/tools/dnsherd/dnsherd_x.c"
+expect_fail "dnsherd over its ceiling (lib only)" "$T/x9" 'tools/dnsherd/dnsherd_x.c:4: includes dns_b.h'
+mk "$T/x10";   echo '#include "dns_f.h"' >> "$T/x10/tools/dnsherd/dnsherd_x.c"
+expect_fail "dnsherd including a server header" "$T/x10" 'tools/dnsherd/dnsherd_x.c:4: includes dns_f.h'
 mk "$T/loose";  echo 'int x;' > "$T/loose/tools/stray.c"
 expect_fail "a .c directly in tools/" "$T/loose" 'tools/stray.c: a .c / .h file directly in tools/'
 mk "$T/looseh"; echo '/* h */' > "$T/looseh/tools/stray.h"
@@ -138,7 +150,7 @@ EOF
 fi
 
 # a downward include and a tool inside its ceiling stay quiet (done by the clean tree: karicheck -> db, karidns_zone -> zoneio, dag -> lib,
-# dnsqps -> tools/common)
+# dnsqps -> tools/common, dnsherd -> its own header, tools/common and lib)
 
 # 3. the sibling map
 OUT=$($SIB --check-paths 2>&1) && ok "src/SIBLINGS: $OUT" || bad "src/SIBLINGS has a stale path: $OUT"

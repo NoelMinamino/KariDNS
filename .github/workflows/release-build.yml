@@ -78,7 +78,7 @@ jobs:
             pkg delete -y pkgconf
             pkg add dist/karidns-*.pkg
             pkg info -d karidns
-            for b in /usr/local/sbin/karidns /usr/local/bin/karictl /usr/local/bin/karicheck /usr/local/bin/karidns-tapstat /usr/local/bin/dnsqps /usr/local/bin/dag; do
+            for b in /usr/local/sbin/karidns /usr/local/bin/karictl /usr/local/bin/karicheck /usr/local/bin/karidns-tapstat /usr/local/bin/dnsqps /usr/local/bin/dnsherd /usr/local/bin/dag; do
               echo "== ldd $b"; ldd "$b"
               if ldd "$b" | grep -E 'lib(crypto|ssl)[.]so' | grep -q '/usr/local/'; then
                 echo "::error::$b links the ports OpenSSL"; exit 1
@@ -243,11 +243,11 @@ jobs:
             dnf install -y gcc make openssl-devel zlib-devel libidn2-devel rpm-build
             ./configure --march=none --with-db-drivers=none
             make clean
-            make VERSION=\"$TAG_VER\" dag
+            make VERSION=\"$TAG_VER\" dag dnsherd
             make VERSION=\"$TAG_VER\" DQ_XDP_CFLAGS= dnsqps   # no AF_XDP path: the packages need no libxdp or libbpf
             chmod +x ./packaging/linux/build_linux_pkgs.sh
             ./packaging/linux/build_linux_pkgs.sh \"$TAG_VER\" /src/dist
-            chmod -R a+rwX /src/dist /src/dag /src/dnsqps
+            chmod -R a+rwX /src/dist /src/dag /src/dnsqps /src/dnsherd
           "
 
       - name: Build DEB and Tarball packages on host
@@ -264,6 +264,7 @@ jobs:
           command -v dag
           command -v dnsqps
           dnsqps --version
+          dnsherd --version
           man -w dnsqps
           dag --help || true
           dag www.google.com A @8.8.8.8
@@ -281,6 +282,7 @@ jobs:
             command -v dag
             command -v dnsqps
             dnsqps --version
+            dnsherd --version
             dag --help || true
             dag www.google.com A @8.8.8.8
             dag google.com TXT @8.8.8.8 +tcp
@@ -325,6 +327,7 @@ jobs:
           test -x /Volumes/DAG_TEST/bin/dag
           test -x /Volumes/DAG_TEST/bin/dnsqps
           /Volumes/DAG_TEST/bin/dnsqps --version
+          /Volumes/DAG_TEST/bin/dnsherd --version
           /Volumes/DAG_TEST/bin/dag --help || true
           /Volumes/DAG_TEST/bin/dag www.google.com A @8.8.8.8
           /Volumes/DAG_TEST/bin/dag google.com TXT @8.8.8.8 +tcp
@@ -341,6 +344,7 @@ jobs:
           tar -xzf "$TAR_FILE" -C test_tar
           ./test_tar/dag-*/dag www.google.com A @8.8.8.8
           ./test_tar/dag-*/dnsqps --version
+          ./test_tar/dag-*/dnsherd --version
           echo "Tarball extraction & execution test passed!"
           echo "::endgroup::"
 

@@ -1,10 +1,12 @@
-/* dnsqps: the platform glue: the clock, a sleep, the CPUs, Winsock. */
-#include "dnsqps.h"
+/* the platform glue of the client tools (dq_plat.h) */
+#include "dq_plat.h"
 #include <time.h>
 #include <pthread.h>
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/resource.h>
 #ifdef __APPLE__
@@ -26,7 +28,7 @@ unsigned dq_fd_limit(void) { return 16384; }   /* Winsock sockets are not descri
 unsigned dq_fd_limit(void) {
     struct rlimit rl;
     if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return 1024;
-    if (rl.rlim_cur < rl.rlim_max) {   /* the soft limit is what a shell set; dnsqps may go up to the hard one (macOS: kern.maxfilesperproc caps it, then the old limit stays) */
+    if (rl.rlim_cur < rl.rlim_max) {   /* the soft limit is what a shell set; the tool may go up to the hard one (macOS: kern.maxfilesperproc caps it, then the old limit stays) */
         struct rlimit up = rl;
         up.rlim_cur = rl.rlim_max;
         if (up.rlim_cur > (rlim_t)1048576) up.rlim_cur = (rlim_t)1048576;
@@ -145,4 +147,19 @@ int dq_pin_thread(unsigned nth) {   /* macOS has no thread affinity */
     return -1;
 }
 #endif
+#endif
+
+#ifdef _WIN32
+int dq_sock_nonblock(dq_sock_t s) { u_long on = 1; return ioctlsocket(s, FIONBIO, &on); }
+void dq_sock_close(dq_sock_t s) { closesocket(s); }
+bool dq_sock_would_block(void) { return WSAGetLastError() == WSAEWOULDBLOCK; }
+bool dq_sock_in_progress(void) { return WSAGetLastError() == WSAEWOULDBLOCK; }
+#else
+int dq_sock_nonblock(dq_sock_t s) {
+    int fl = fcntl(s, F_GETFL, 0);
+    return fl < 0 ? -1 : fcntl(s, F_SETFL, fl | O_NONBLOCK);
+}
+void dq_sock_close(dq_sock_t s) { close(s); }
+bool dq_sock_would_block(void) { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
+bool dq_sock_in_progress(void) { return errno == EINPROGRESS || errno == EINTR; }
 #endif

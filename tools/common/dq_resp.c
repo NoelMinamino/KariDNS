@@ -1,10 +1,9 @@
-/* dnsqps: the parser of an answer.  The bytes come from the network: every offset is checked against the length before it is read (RFC 1035 4.1,
+/* the parser of an answer (dq_resp.h).  The bytes come from the network: every offset is checked against the length before it is read (RFC 1035 4.1,
  * names end at a root label or a compression pointer, which is not followed: the walk only needs the length of a name). */
-#include "dnsqps.h"
+#include "dq_resp.h"
 #include <string.h>
 
-/* the offset after the name at off, 0 when it runs past the end or uses a reserved label type */
-static size_t skip_name(const uint8_t *p, size_t n, size_t off) {
+size_t dq_skip_name(const uint8_t *p, size_t n, size_t off) {
     while (off < n) {
         uint8_t l = p[off];
         if (l == 0) return off + 1;
@@ -28,13 +27,13 @@ int dq_resp_parse(const uint8_t *p, size_t n, dq_resp_t *r) {
     r->ar = (uint16_t)((p[10] << 8) | p[11]);
     size_t off = 12;
     for (unsigned i = 0; i < r->qd; i++) {
-        off = skip_name(p, n, off);
+        off = dq_skip_name(p, n, off);
         if (off == 0 || off + 4 > n) return 1;
         off += 4;
     }
     unsigned total = (unsigned)r->an + r->ns + r->ar;
     for (unsigned i = 0; i < total; i++) {
-        off = skip_name(p, n, off);
+        off = dq_skip_name(p, n, off);
         if (off == 0 || off + 10 > n) return 1;
         uint16_t type = (uint16_t)((p[off] << 8) | p[off + 1]);
         uint32_t ttl = ((uint32_t)p[off + 4] << 24) | ((uint32_t)p[off + 5] << 16) | ((uint32_t)p[off + 6] << 8) | p[off + 7];

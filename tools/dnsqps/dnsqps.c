@@ -658,7 +658,7 @@ raw_failed:
         for (unsigned i = 0; i < nthr; i++) if (atomic_load(&ws[i].done)) ndone++;
         if (ndone == nthr) break;
         dq_sleep_us(10000);
-        dq_livesum_t ls = { 0, 0, 0, 0, 0 };
+        dq_livesum_t ls = { 0 };
         for (unsigned i = 0; i < nthr; i++) {
             ls.sent += atomic_load_explicit(&ws[i].live.sent, memory_order_relaxed);
             ls.done += atomic_load_explicit(&ws[i].live.completed, memory_order_relaxed);

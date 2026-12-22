@@ -1,0 +1,321 @@
+.TH DNSHERD 1 "2026-12-23" "KariDNS" "KariDNS Manual"
+.\" Generated from docs/dnsherd.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
+.SH NAME
+dnsherd \- many DNS clients that behave as real ones do
+.SH SYNOPSIS
+.RS 2
+.nf
+dnsherd \-s SERVER[:PORT][,...] {\-d FILE | \-n NAME} [options]
+dnsherd \-\-agent ADDR:PORT [\-\-agent\-key FILE | \-\-agent\-no\-key] [source options] [\-T N]
+dnsherd \-\-agents HOST:PORT[,...] [\-\-no\-local] \-s SERVER ... [options]
+.fi
+.RE
+.PP
+Examples:
+.PP
+.RS 2
+.nf
+dnsherd \-s 192.0.2.53 \-n www.example.test \-c 50 \-Q 200 \-l 5                          # 50 stubs, 200 lookups a second for one name
+dnsherd \-s 192.0.2.53,192.0.2.54 \-d names.txt \-q A:70,AAAA:30 \-\-do 0.3 \-l 5 \-\-json   # two servers, names from a file, JSON report
+dnsherd \-s 192.0.2.53 \-d names.txt \-\-forwarders 0.4 \-\-miss 0.05 \-Q 500 \-l 5 \-S 1     # 40 % of the clients have a cache; a line every second
+dnsherd \-s 192.0.2.53 \-d names.txt \-Q 100 \-\-flash 2:1:10 \-l 5                        # a flash crowd for the first name in the third second
+dnsherd \-s 192.0.2.53 \-n www.example.test \-Q 0 \-\-sync 2 \-c 200 \-l 5                  # every client at once, every two seconds
+.fi
+.RE
+.SH DESCRIPTION
+\fBdnsherd\fR simulates a population of DNS clients: stub resolvers and
+forwarders that wait, retry, move to another server, fall back from EDNS and
+from UDP to TCP, answer from a cache and remember a server's cookie. A load
+generator such as \fBdnsqps\fR sends one query for each query it wants to send;
+a real client that gets no answer, or a truncated one, sends more. The headline
+of a \fBdnsherd\fR report is therefore the \fBamplification factor\fR: the
+queries on the wire for each lookup a user wanted. It is near 1 while the
+servers answer, and it shows how much worse the clients make it when they do
+not.
+.PP
+Use it to see what a restart, a dead secondary, a rate limit, a broken middlebox
+or a full link does to the servers \fIwith the clients' reaction to it\fR. For
+the highest rate a server can answer, use \fBdnsqps\fR.
+.PP
+.RS 4
+\fBTest your own servers only.\fR \fBdnsherd\fR sends real load. Point it at
+servers that you run, or whose operator gave you permission, over networks where
+the load does no harm. Do not send it to public resolvers or to the servers of
+others. The addresses and names below are the documentation ones (RFC 5737, RFC
+3849, RFC 6761): put your own in their place.
+.RE
+.PP
+\fBdnsherd\fR does not recurse: a client asks the servers it was given and takes
+their answers as they are. It runs on FreeBSD, Linux and macOS, over UDP and TCP
+sockets; it needs no root except for \fB\-b\fR on FreeBSD.
+.SH BUILDING
+\fBmake dnsherd\fR (also part of \fBmake all\fR). \fBdnsherd \-\-version\fR
+names the version and the event loop of the build (\fBkqueue\fR, \fBepoll\fR or
+\fBpoll\fR).
+.SH WHAT IS ASKED
+.TS
+lb lbw(48)
+l lw(48).
+\&Option	\&Effect
+_
+\&\fB\-s\fR, \fB\-\-server A[:P],...\fR	T{
+the servers, the same for every client; at most 16; also \fB@A\fR; an IPv6
+address with a port is \fB[A]:P\fR
+T}
+\&\fB\-p\fR, \fB\-\-port N\fR	\&the port of a server given without one (53)
+\&\fB\-d\fR, \fB\-\-file FILE\fR	T{
+the names, one \fBname [type]\fR per line, the most popular first; \fB#\fR and
+\fB;\fR start a comment line
+T}
+\&\fB\-n\fR, \fB\-\-name NAME\fR	T{
+a name; may be given again; may be combined with \fB\-d\fR (the \fB\-n\fR names
+come first)
+T}
+\&\fB\-q\fR, \fB\-\-qtypes A:70,MX:30\fR	T{
+the types and their weights for names without one (\fBA\fR)
+T}
+\&\fB\-\-zipf S\fR	T{
+the popularity: name number k is drawn with the weight 1/k^S (1); 0: all alike
+T}
+\&\fB\-\-miss F\fR	T{
+the share of lookups for a random name below the one drawn (0), which no cache
+holds
+T}
+\&\fB\-\-do F\fR, \fB\-\-cd F\fR	T{
+the share of lookups with the DO bit (RFC 3225) and with the CD bit (0)
+T}
+\&\fB\-\-no\-rd\fR	T{
+do not set RD, for authoritative servers that look at it
+T}
+.TE
+.SH WHO ASKS, AND WHEN
+.TS
+lb lbw(55)
+l lw(55).
+\&Option	\&Effect
+_
+\&\fB\-c\fR, \fB\-\-clients N\fR	\&the clients (100); each has its own view of the servers
+\&\fB\-\-forwarders F\fR	T{
+the share of the clients that have a cache (0); the others are stubs, which ask
+each time
+T}
+\&\fB\-\-cache\-size N\fR	T{
+the entries of one cache (1000); the least recently used one goes first
+T}
+\&\fB\-Q\fR, \fB\-\-rate N\fR	T{
+lookups per second of all clients together (100); the times between them are
+exponential (Poisson arrivals)
+T}
+\&\fB\-\-burst ON:OFF\fR	T{
+arrivals only in the first ON seconds of every ON + OFF; the average stays at
+\fB\-Q\fR
+T}
+\&\fB\-\-flash AT:LEN:X\fR	T{
+a flash crowd: for LEN seconds from second AT on, X times the rate; the extra
+lookups are all for the first name
+T}
+\&\fB\-\-sync SEC\fR	T{
+every SEC seconds each client asks for the first name at the same moment, on top
+of \fB\-Q\fR (which may be 0)
+T}
+\&\fB\-l\fR, \fB\-\-time SEC\fR	T{
+for how long lookups are started (10 when \fB\-N\fR is not given)
+T}
+\&\fB\-N\fR, \fB\-\-count N\fR	\&how many lookups are started
+\&\fB\-\-seed N\fR	\&the same names, clients and times again
+.TE
+.PP
+The load is an open loop: a lookup starts when its time has come, however slow
+the servers are. After the last start the run waits for the lookups under way,
+which can take all their tries. When more than \fB\-\-max\-outstanding\fR are
+under way (10000, less if the open-file limit is lower) a lookup is not started
+and is counted as \fBLookups not started\fR: the host was too small, and the run
+says less about the servers than it seems to.
+.PP
+The query IDs and the client cookies come from the same generator as the names,
+so \fB\-\-seed\fR repeats them too. They are not meant to withstand an attacker.
+.SH HOW A CLIENT BEHAVES
+\fBTries.\fR A lookup has \fB\-\-tries\fR tries (3) over all servers. The first
+waits \fB\-t\fR seconds (1), each next one \fB\-\-backoff\fR times longer (2),
+at most \fB\-\-max\-timeout\fR (10). A timeout, SERVFAIL, REFUSED or another
+error goes on to the next server; an error does so at once. Every try is a new
+socket with a new source port and a new ID, and an answer that comes after its
+try has ended finds nobody, as with a real client.
+.PP
+\fBWhich server.\fR \fB\-\-select rtt\fR (the default) takes the server with the
+lowest smoothed round-trip time and now and then another one, so a server that
+has become fast is found again; \fBrr\fR takes them in turn, \fBrandom\fR
+any. After \fB\-\-dead\-after\fR timeouts in a row (5) a client leaves a server
+alone for \fB\-\-reprobe\fR seconds (30, at most 300: RFC 2308 section 7.2),
+then asks it with one lookup. When all are dead, the one whose time is up first
+is asked.
+.PP
+\fBEDNS\fR (RFC 6891). Queries announce \fB\-\-bufsize\fR octets (1232). A
+server that answers FORMERR or NOTIMP without an OPT record, or
+\fB\-\-edns\-timeouts\fR timeouts in a row (2), takes the client one step down:
+the size given, then 512, then no EDNS. The step is remembered for the server
+for \fB\-\-edns\-hold\fR seconds (300). BADVERS leads to a query without
+EDNS. \fB\-\-no\-edns\fR starts without.
+.PP
+\fBTCP.\fR A truncated answer is asked again over TCP at the same
+server. \fB\-\-tcp\fR uses TCP only.
+.PP
+\fBCookies\fR (RFC 7873). Each client has a client cookie for each server, keeps
+the server cookie it is given and sends both. A client that has seen a server's
+cookie takes no answer from it without one. BADCOOKIE is asked again with the
+new server cookie, then over TCP. \fB\-\-no\-cookie\fR turns them off.
+.PP
+\fBA forwarder's cache.\fR Positive answers live as long as their TTL (at most 7
+days, RFC 8767 section 4), NXDOMAIN and NODATA for the smaller of the SOA
+record's TTL and its MINIMUM field (at most 3 hours, RFC 2308 section 5) and not
+at all without a SOA record. Each CNAME of a chain is kept for its own
+time. Lookups with and without the DO bit are kept apart. Two lookups of one
+forwarder for the same name at the same time are two queries: they are not
+joined.
+.PP
+Asking again after a truncated answer, an EDNS step or BADCOOKIE uses no try,
+but counts as a query.
+.SH WHERE IT IS SENT FROM
+Without an option the system chooses the source address, one for all
+clients. Rate limits, access lists and load balancers look at the address, so a
+test of these needs more than one.
+.PP
+\fBInterface aliases (the usual way).\fR Give the host more addresses and name
+them; the clients are spread over them. This works for UDP and TCP, IPv4 and
+IPv6, without root for \fBdnsherd\fR itself.
+.PP
+.TS
+lb lbw(51)
+l lw(51).
+\&Option	\&Effect
+_
+\&\fB\-\-bind\-addr A\fR	\&a source address; may be given again
+\&\fB\-\-bind\-addrs A,B,...\fR	\&several
+\&\fB\-\-bind\-iface IF\fR	T{
+all addresses of an interface (link-local ones excepted)
+T}
+.TE
+.PP
+On FreeBSD an alias is made with \fBifconfig em0 inet 198.18.0.2/32 alias\fR, on
+Linux with \fBip address add 198.18.0.2/32 dev eth0\fR. On FreeBSD each address
+of 127.0.0.0/8 other than 127.0.0.1 needs an alias of its own on \fBlo0\fR; on
+Linux all of them are there.
+.PP
+\fBA range (\fB\-b A/LEN\fB).\fR For more sources than one wants to configure:
+each client takes an address of the range, whether or not the host has it
+(\fBIP_BINDANY\fR on FreeBSD, which needs root; \fBIP_FREEBIND\fR on Linux,
+which does not). The option only \fIsends\fR from these addresses. \fBThe
+answers must be brought back to the host and to the socket, and that is the
+operator's work\fR: \fBdnsherd\fR changes no route, firewall rule or sysctl.
+.IP \(bu 2
+The server (or its router) needs a route for the range to the host that runs
+\fBdnsherd\fR.
+.IP \(bu 2
+Linux: the range must be local, for example \fBip route add local 198.18.0.0/16
+dev lo\fR.
+.IP \(bu 2
+FreeBSD: binding is enough to send, but answers to an address the host does not
+have are not given to the socket. They need a rule such as \fBipfw add fwd
+127.0.0.1 udp from 192.0.2.53 53 to 198.18.0.0/16 in\fR (and one for \fBtcp\fR),
+on a kernel with \fBipfw\fR. \fBipfw\fR refuses all traffic by default when it
+is loaded: do this on a test host with a console. Aliases need none of this.
+.PP
+\fB\-b\fR takes ranges for tests only (198.18.0.0/15 of RFC 2544, 240.0.0.0/4,
+127.0.0.0/8 and 2001:db8::/32 of RFC 3849). \fB\-\-allow\-any\-source\fR lifts
+that, for a range of your own; sending from the addresses of others is address
+spoofing.
+.PP
+\fB\-b\fR cannot be combined with the \fB\-\-bind\-\fR options. If an address
+cannot be used, the run does not start and says which.
+.PP
+.TS
+lb lbw(52)
+l lw(52).
+\&Option	\&Effect
+_
+\&\fB\-T\fR, \fB\-\-threads N\fR	T{
+threads (1, at most the number of clients); the clients are divided among them
+T}
+\&\fB\-\-max\-outstanding N\fR	T{
+lookups under way at a time (10000); each needs a descriptor
+T}
+.TE
+.PP
+One source address has about 28 000 to 64 000 ephemeral ports for a server;
+\fBErrors of this host\fR in the report counts the sockets, ports and buffers
+that ran out.
+.SH OUTPUT
+.RS 2
+.nf
+dnsherd: 50 clients (30 stubs, 20 forwarders), 1 threads
+\&
+  Amplification:          0.803 queries per lookup (803 queries, 1000 lookups)
+    without cache hits:   1.250
+  Lookups that succeeded: 995 (99.50%)
+  Lookups that failed:    5 (0.50%)
+.fi
+.RE
+.IP \(bu 2
+\fBAmplification\fR: queries sent (UDP and TCP) / lookups started. With
+forwarders the caches lower it, so the second line leaves the lookups that a
+cache answered out.
+.IP \(bu 2
+\fBLookup latency\fR: from the moment the lookup was due to its answer, over all
+its tries; lookups answered by a cache and lookups that failed are not in it.
+.IP \(bu 2
+\fBStray answers\fR are answers that do not belong to the query of the socket
+they came to, or lack the cookie. \fBMalformed answers\fR could not be read; the
+client goes on as after an error.
+.IP \(bu 2
+A NOERROR or NXDOMAIN answer is a success. Each lookup ends in one way: ok,
+failed, cut off (the run was stopped), a cache hit or a negative cache hit.
+.PP
+\fB\-S SEC\fR prints a line every SEC seconds with the lookups started, the
+queries and the amplification of that interval alone: the way to watch a server
+go away and come back. \fB\-j\fR prints the report as one JSON object on the
+standard output and everything else on the standard error; its times are in
+seconds.
+.PP
+Exit status: 0; 1 when no lookup succeeded; 2 for a usage or set-up error; 3
+when a run with several senders was aborted.
+.SH SEVERAL SENDERS
+One host runs out of ports and CPU before a large server does. Start an agent on
+each other sending host, then the controller:
+.PP
+.RS 2
+.nf
+dnsherd \-\-agent 198.51.100.11:5301 \-\-agent\-key /etc/dnsherd.key \-\-bind\-iface em1 \-T 4
+dnsherd \-\-agents 198.51.100.11:5301,198.51.100.12:5301 \-\-agent\-key dnsherd.key \-s 192.0.2.53 \-d names.txt \-c 10000 \-Q 20000 \-l 60 \-S 5
+.fi
+.RE
+.PP
+The clients (\fB\-c\fR), the rate (\fB\-Q\fR), the count (\fB\-N\fR) and the
+seed are divided among the senders; the controller sends its share too unless
+\fB\-\-no\-local\fR is given. The senders start together, \fB\-S\fR shows the
+sum of all, and the report is that of all: the counters are added and the
+latency histograms merged. \fB\-d FILE\fR is read by each agent on its own host.
+.PP
+The source addresses, \fB\-T\fR and \fB\-\-max\-outstanding\fR are the agent's
+own, given where it is started; the controller cannot set them and an agent
+refuses a run that tries. An agent serves one run at a time and stays until it
+is interrupted. When an agent is lost, the run is aborted everywhere (exit
+status 3).
+.PP
+An agent sends load for whoever may connect to it. An address other than
+loopback therefore needs \fB\-\-agent\-key FILE\fR (a shared secret of at least
+16 characters; every message is authenticated with HMAC-SHA256, nothing is
+encrypted) or, on a closed network,
+\fB\-\-agent\-no\-key\fR. \fB\-\-agent\-timeout SEC\fR (60) bounds the wait for
+the other side. The agents of \fBdnsqps\fR and of \fBdnsherd\fR do not work with
+each other's controllers.
+.SH WHAT IT DOES NOT DO
+No recursion, no DNSSEC validation, no DNS over TLS, HTTPS or QUIC, no
+connection reuse over TCP (each TCP query has its own connection), and no
+kernel-bypass path. A client's behaviour is a model with common defaults, not a
+copy of one implementation: set the timers to those of the clients you have.
+.SH TESTS
+\fBtests/test_dnsherd.c\fR tests the client, the cache and the arrivals on a
+virtual clock; \fBtests/run_dnsherd_test.sh\fR runs the program against scripted
+servers; \fBtests/fuzz/fuzz_dnsherd_resp.c\fR feeds the answers.
+.SH SEE ALSO
+\fBdnsqps(1)\fR, \fBdag(1)\fR

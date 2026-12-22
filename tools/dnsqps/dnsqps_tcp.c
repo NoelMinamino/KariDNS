@@ -41,49 +41,6 @@ typedef struct pollfd dq_pollfd;
 #endif
 #endif
 
-/* ---------------------------------------------------------------- the messages of a stream */
-void dq_tcp_rx_init(dq_tcp_rx_t *r) { memset(r, 0, sizeof *r); }
-
-void dq_tcp_rx_free(dq_tcp_rx_t *r) {
-    free(r->buf);
-    memset(r, 0, sizeof *r);
-}
-
-uint8_t *dq_tcp_rx_space(dq_tcp_rx_t *r, size_t *avail) {
-    if (r->pos == r->len) {
-        r->pos = r->len = 0;
-    } else if (r->pos > 0 && r->cap - r->len < DQ_TCP_READ) {
-        memmove(r->buf, r->buf + r->pos, r->len - r->pos);
-        r->len -= r->pos;
-        r->pos = 0;
-    }
-    if (r->cap - r->len < DQ_TCP_READ) {   /* (the buffer holds one unfinished message at most, 2 + 65535 octets, and the read) */
-        size_t nc = r->cap ? r->cap * 2 : 2 * DQ_TCP_READ;
-        uint8_t *nb = realloc(r->buf, nc);
-        if (!nb) return NULL;
-        r->buf = nb;
-        r->cap = nc;
-    }
-    *avail = r->cap - r->len;
-    return r->buf + r->len;
-}
-
-void dq_tcp_rx_commit(dq_tcp_rx_t *r, size_t n) { r->len += n; }
-
-int dq_tcp_rx_next(dq_tcp_rx_t *r, const uint8_t **msg, size_t *mlen) {
-    size_t av = r->len - r->pos;
-    if (av < 2) return 0;
-    const uint8_t *p = r->buf + r->pos;
-    size_t l = ((size_t)p[0] << 8) | p[1];
-    if (av < 2 + l) return 0;
-    *msg = p + 2;
-    *mlen = l;
-    r->pos += 2 + l;
-    return 1;
-}
-
-bool dq_tcp_rx_partial(const dq_tcp_rx_t *r) { return r->len > r->pos; }
-
 /* the text of a socket error: strerror() for errno, the Winsock message for a WSA code */
 static const char *sockerr(int e, char *buf, size_t n) {
 #ifdef _WIN32
@@ -533,7 +490,6 @@ static int tcp_open(dq_io_t **out, const dq_cfg_t *c, dq_target_t *tg, unsigned 
 }
 
 const dq_io_ops_t dq_io_tcp = { "tcp", tcp_open, tcp_send, tcp_recv, tcp_close, NULL, NULL, tcp_pick, tcp_stats, tcp_bind };
-
 
 /* ---------------------------------------------------------------- the TCP reflector */
 int dq_reflect_tcp_socket(const char *addr, int port, dq_sock_t *out, int *bound_port, char *err, size_t errlen) {

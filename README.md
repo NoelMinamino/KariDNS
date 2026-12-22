@@ -165,8 +165,10 @@ karidns-webadmin --create-admin admin --bootstrap-conninfo-file /usr/local/etc/k
 karidns-webadmin --check -c /usr/local/etc/karidns/karidns-webadmin.conf
 ```
 
-### 3e. `dnsqps`
+### 3e. `dnsqps` and `dnsherd`
 A DNS load generator (UDP and TCP, open and closed loop; sendto, `mmsg`, AF_XDP and netmap back ends; agents and a controller to drive several hosts), for measuring a server you operate. See the **[dnsqps(1) Manual](docs/dnsqps.md)**.
+
+`dnsherd` simulates many DNS clients that behave as real ones do (retries, server selection, EDNS and TCP fallback, cookies, a forwarder's cache) and reports how many queries they make of each lookup, for a restart, a dead secondary or a flash crowd on servers you operate. See the **[dnsherd(1) Manual](docs/dnsherd.md)**.
 
 Measured figures of KariDNS beside NSD, Knot DNS, BIND and PowerDNS, with their conditions: **[docs/benchmarks.md](docs/benchmarks.md)**.
 
@@ -238,7 +240,7 @@ KariDNS and its tools are distributed as pre-built packages for FreeBSD, Linux, 
 
 > [!IMPORTANT]
 > **Platform Support Scope:**
-> - **FreeBSD (Full Suite):** Includes the authoritative server daemon (`karidns`), management tool (`karictl`), syntax validator (`karicheck`), `karidns-tapstat`, and the DNS tools `dag` and `dnsqps`, along with sample configs and `rc.d` service scripts. Packages with the database loader (`karidns-sqlite3`, `karidns-postgresql`, `karidns-db`) and the daemons `karidns-signer` and `karidns-webadmin` are described in the [Distribution Guide](docs/distribution.md).
+> - **FreeBSD (Full Suite):** Includes the authoritative server daemon (`karidns`), management tool (`karictl`), syntax validator (`karicheck`), `karidns-tapstat`, and the DNS tools `dag`, `dnsqps` and `dnsherd`, along with sample configs and `rc.d` service scripts. Packages with the database loader (`karidns-sqlite3`, `karidns-postgresql`, `karidns-db`) and the daemons `karidns-signer` and `karidns-webadmin` are described in the [Distribution Guide](docs/distribution.md).
 > - **Linux, macOS & Windows (Client Tools Only):** Since `karidns` relies on FreeBSD-native kernel features (`kqueue`, `Capsicum`), non-FreeBSD platforms distribute the client tools **`dag`** (an ultra-fast, feature-rich DNS query tool and fuzzer alternative to `dig`) and **`dnsqps`** (the load generator). Linux packages exist for x86_64 and aarch64. macOS packages are built for Apple Silicon (arm64) only; on Intel Macs use Homebrew or build from source.
 
 ### 1. FreeBSD Installation (`karidns` Full Suite)
@@ -354,7 +356,7 @@ make all
 ```
 `make` alone still works on FreeBSD and Linux (BSD make and GNU make 4), as it always did; GNU make 3.81 (macOS) needs `./configure` first.
 
-To compile all utilities on FreeBSD (`karidns`, `dag`, `karictl`, `karicheck`, `karidns-tapstat`, `dnsqps`):
+To compile all utilities on FreeBSD (`karidns`, `dag`, `karictl`, `karicheck`, `karidns-tapstat`, `dnsqps`, `dnsherd`):
 ```sh
 make all
 ```
@@ -367,7 +369,7 @@ make karidns-dbloader karidns-zone DB_DRIVERS="sqlite3 postgresql"
 
 To compile only the client tools (on Linux, macOS, Windows MSYS2, or FreeBSD):
 ```sh
-make dag dnsqps
+make dag dnsqps dnsherd
 ```
 
 The default build uses `-march=native`; use `./configure --march=none` (or `make MARCH_FLAGS= ...`) for a binary that runs on other CPUs of the same architecture.

@@ -21,6 +21,10 @@ class Dag < Formula
 
     system "./configure", *args
     system "make", "dag"
+    system "make", "dnsherd"
+    bin.install "dnsherd"
+    man1.install "man/dnsherd.1" if File.exist?("man/dnsherd.1")
+    doc.install "docs/dnsherd.md" if File.exist?("docs/dnsherd.md")
     system "make", "dnsqps", "DQ_XDP_CFLAGS="   # no AF_XDP path (Linux): the formula needs no libxdp or libbpf
     bin.install "dnsqps"
     man1.install "man/dnsqps.1" if File.exist?("man/dnsqps.1")
@@ -34,5 +38,6 @@ class Dag < Formula
   test do
     assert_match "dag", shell_output("#{bin}/dag --help 2>&1", 0)
     assert_match "dnsqps", shell_output("#{bin}/dnsqps --version 2>&1", 0)
+    assert_match "dnsherd", shell_output("#{bin}/dnsherd --version 2>&1", 0)
   end
 end

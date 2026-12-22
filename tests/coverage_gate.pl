@@ -57,7 +57,7 @@ if ($help) {
 
 # Define Tier membership
 my %tier_a_files = map { $_ => 1 } (
-    "dns_wire.c", "dns_tsig.c", "dns_dnssec_key.c", "dns_dnssec_alg.c",   # G1: DNSSEC keys, sign / verify and the algorithm table (shared by dag SIG(0) and the signer)
+    "dns_wire.c", "dns_tsig.c", "dns_cookie_wire.c", "dns_dnssec_key.c", "dns_dnssec_alg.c",   # G1: DNSSEC keys, sign / verify and the algorithm table (shared by dag SIG(0) and the signer)
     "dns_zone_parser.c", "dns_config_parser.c", "dns_tinydns_parser.c",
     "dns_utils.c", "dns_log_front.c", "dns_cidr.c", "dns_tsig_acl.c", "dns_query_engine.c",
     "dns_axfr_ixfr.c", "dns_dynamic_update.c", "dns_notify.c", "dns_update_apply.c", "dns_catalog_zone.c",
@@ -75,6 +75,9 @@ my %tier_c_files = map { $_ => 1 } (
     "tools/dag/dag_iter.c", "tools/dag/dag_roothints.c", "tools/common/dag_idn.c", "tools/dag/dag_tsig_client.c",
     "tools/dag/dag_edns_client.c", "tools/dag/dag_transport.c", "tools/dag/dag_replay.c",
     "tools/dag/dag_pcap_l4.c", "tools/dag/dag_tcp_reassembly.c", "tools/dag/dag_http.c", "tools/dag/dag_tls.c",
+    "tools/common/dq_plat.c", "tools/common/dq_text.c", "tools/common/dq_hist.c", "tools/common/dq_tcp_rx.c", "tools/common/dq_resp.c", "tools/common/dq_agent.c",   # shared by dnsqps and dnsherd
+    "tools/dnsherd/dnsherd.c", "tools/dnsherd/dnsherd_opts.c", "tools/dnsherd/dnsherd_client.c", "tools/dnsherd/dnsherd_cache.c", "tools/dnsherd/dnsherd_msg.c", "tools/dnsherd/dnsherd_load.c",
+    "tools/dnsherd/dnsherd_loop.c", "tools/dnsherd/dnsherd_io.c", "tools/dnsherd/dnsherd_report.c", "tools/dnsherd/dnsherd_agent.c",
     "tools/common/dnstap_decode.c", "tools/tapstat/tapstat_core.c",   # 0.6.1 M3: the dnstap decoder shared by dag --replay and karidns-tapstat; the Frame Streams reader and the aggregator
     "tools/admin/karicheck.c", "tools/admin/karictl.c", "tools/admin/karidns_zone.c", "tools/admin/karidns_signzone.c",
     "dns_zone_lint.c",   # the zone checks of karicheck (moved out of tools/admin/karicheck.c in B12; karidns-dbloader --check runs them too)

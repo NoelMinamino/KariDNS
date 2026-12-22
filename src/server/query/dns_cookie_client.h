@@ -6,8 +6,7 @@
  * thread (dns_alias.c) and the forwarders of `type forward` zones (dns_query_engine.c).  The server side (the cookies this server hands
  * to its own clients, RFC 9018) is in dns_edns_ecs.c.
  *
- *   - The COOKIE option (RFC 7873 section 4): ckc_option_put() writes it, ckc_option_parse() finds it in the options of an OPT RR and
- *     checks it against the client cookie sent (section 5.3).
+ *   - The COOKIE option itself (RFC 7873 section 4) is written and checked by src/lib/dns_cookie_wire.c.
  *   - The state per server address (ckc_table_t): an 8-octet client cookie (arc4random, RFC 7873 section 4.1, RFC 9018 section 3),
  *     renewed after CKC_LIFETIME minus a random 0..40 % (section 7.1), the newest server cookie the address sent (section 5.1), and
  *     whether the address is "cookie capable" (it sent a valid server cookie: from then on its UDP responses must carry one, section 5.3
@@ -33,26 +32,11 @@
 #include <stdint.h>
 #include <sys/socket.h>
 
-#define CKC_OPT_COOKIE       10       /* RFC 7873 section 8 */
-#define CKC_RCODE_BADCOOKIE  23       /* RFC 7873 section 8 (extended RCODE: 1 << 4 | 7) */
+#include "dns_cookie_wire.h"
+
 #define CKC_LIFETIME         86400    /* a client cookie is renewed after this, minus 0..40 % jitter (RFC 7873 section 7.1: default one day) */
 #define CKC_FORGET_FAILS     5        /* exchanges in a row without an accepted answer ... */
 #define CKC_FORGET_SECS      300      /* ... and this long since the last one: the address is no longer expected to send cookies */
-#define CKC_OPTION_MAX       (4 + 8 + 32)
-
-enum {
-    CKC_NONE = 0,                     /* no COOKIE option (or none was looked for) */
-    CKC_CLIENT = 1,                   /* our client cookie, no server cookie (option length 8) */
-    CKC_SERVER = 2                    /* our client cookie and a server cookie of sc_len (8..32) octets */
-};
-
-typedef struct {
-    uint8_t kind;                     /* CKC_* */
-    uint8_t sc_len;                   /* 0, or 8..32 with CKC_SERVER */
-    uint8_t sc[32];
-    bool opt;                         /* ckc_msg_check(): the message has an OPT RR */
-    bool badcookie;                   /* ckc_msg_check(): the RCODE is BADCOOKIE */
-} ckc_seen_t;
 
 typedef struct {
     bool used;
@@ -77,15 +61,6 @@ typedef struct {
     _Atomic uint64_t *marks;          /* NULL: one thread (every set and clear is logged); else the process-wide marks of the capable addresses */
     unsigned nmarks;
 } ckc_table_t;
-
-/* ---- the option ---- */
-/* writes {10, 8 + sclen, cc, sc} (RFC 7873 section 4); the length written, 0 when it does not fit or sclen is not 0 or 8..32 */
-size_t ckc_option_put(uint8_t *p, size_t cap, const uint8_t cc[8], const uint8_t *sc, size_t sclen);
-/* The options of an OPT RR (RFC 6891 section 6.1.2: {code, length, data} to the end of the RDATA) against the client cookie sent.
- * false = discard the response (RFC 7873 section 5.3: an illegal COOKIE length - valid are 8 and 16 to 40, section 5.2.2 -, an incorrect
- * client cookie; here also two COOKIE options or an option list that runs past the RDATA, where the cookie cannot be checked).
- * out->kind / sc_len / sc are set when a COOKIE option is there (the caller clears them first). */
-bool ckc_option_parse(const uint8_t *rd, size_t rdlen, const uint8_t cc[8], ckc_seen_t *out);
 
 /* ---- the state of the server addresses ---- */
 ckc_entry_t *ckc_find(const ckc_table_t *t, const struct sockaddr_storage *sa);

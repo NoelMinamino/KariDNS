@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 # check_layer_includes.pl - the layer rule of the C sources (0.8 R3): an include goes to the same layer or a lower one, never up.
 #
-#   rank 0  src/lib/       portable core: wire format, utils, zone text parser, CIDR, diagnostics (dag and dnsqps link only this)
+#   rank 0  src/lib/       portable core: wire format, utils, zone text parser, CIDR, diagnostics (dag, dnsqps and dnsherd link only this)
 #   rank 1  src/config/    named.conf parser, TSIG / ACL
 #   rank 2  src/zone/      compiled zone image, zone lint
 #   rank 3  src/db/        database loader, drivers, KDB1 stream, PowerDNS reader
@@ -12,10 +12,10 @@
 #   1. a `#include "x.h"` (or `<x.h>`) under src/ whose x.h lives in a higher rank, or any include of a tools/ header from src/;
 #   2. two headers of src/ and tools/ with the same base name (the sources include by base name, with one -I for each directory);
 #   3. a .c or .h file directly in the top directory (sources go to src/<layer>/, tools/<dir>/ or tests/), directly in tools/, or in a
-#      directory of tools/ that is not one of tools/{dag,dnsqps,tapstat,admin,common}/;
+#      directory of tools/ that is not one of tools/{dag,dnsqps,dnsherd,tapstat,admin,common}/;
 #   4. no include across tools: a file of tools/X/ includes headers (and .c files) of tools/X/ and tools/common/ only; tools/common/ includes
 #      only itself;
-#   5. the ceilings of tools/, per directory: dag, dnsqps, tapstat and common reach rank 0 only; admin rank 4, and in it karictl rank 0
+#   5. the ceilings of tools/, per directory: dag, dnsqps, dnsherd, tapstat and common reach rank 0 only; admin rank 4, and in it karictl rank 0
 #      and karicheck rank 3.  No tool includes a server header.  A tools/ header gets the lowest ceiling of the tools/ files that include
 #      it (transitively), so dag -> tools/common/x.h -> a config header is reported.
 #
@@ -46,7 +46,7 @@ my @src_layers = (['src/lib', 0], ['src/config', 1], ['src/zone', 2], ['src/db',
 my %layer_name = (0 => 'lib', 1 => 'config', 2 => 'zone', 3 => 'db', 4 => 'zoneio', 5 => 'server');
 
 # the directories of tools/ and their ceilings; tools/common/ is what the tools share
-my %tool_dir_ceiling = (dag => 0, dnsqps => 0, tapstat => 0, common => 0, admin => 4);
+my %tool_dir_ceiling = (dag => 0, dnsqps => 0, dnsherd => 0, tapstat => 0, common => 0, admin => 4);
 # a file of tools/admin/ with a ceiling under that of the directory (a regexp over the base name)
 my @tool_ceiling = (
     [qr/^karictl\./,   0],
