@@ -176,7 +176,7 @@ RDATA_OVERFLOW_ZONE="tests/zones/test_lint_rdata_overflow.tmp.zone"
 RDATA_OK_ZONE="tests/zones/test_lint_rdata_ok.tmp.zone"
 
 # Build 49-field TXT zone
-printf '\$ORIGIN example.com.\n\$TTL 3600\n@ IN SOA ns1.example.com. hostmaster.example.com. 2026091801 7200 3600 1209600 3600\n@ IN NS ns1.example.com.\nns1 IN A 192.0.2.1\ntxtoverflow IN TXT' > "$RDATA_OVERFLOW_ZONE"
+printf '$ORIGIN example.com.\n$TTL 3600\n@ IN SOA ns1.example.com. hostmaster.example.com. 2026091801 7200 3600 1209600 3600\n@ IN NS ns1.example.com.\nns1 IN A 192.0.2.1\ntxtoverflow IN TXT' > "$RDATA_OVERFLOW_ZONE"
 for i in $(seq 1 49); do
     printf ' "txt%d"' "$i" >> "$RDATA_OVERFLOW_ZONE"
 done
@@ -185,14 +185,14 @@ printf '\n' >> "$RDATA_OVERFLOW_ZONE"
 # I5: the 49-string TXT above is well-formed (RFC 1035 3.3.14, no limit on the count) and accepted; a type with no list of
 # strings still stops at MAX_RDATA: 49 HINFO fields
 RDATA_HINFO_ZONE="tests/zones/test_lint_rdata_hinfo.tmp.zone"
-printf '\$ORIGIN example.com.\n\$TTL 3600\n@ IN SOA ns1.example.com. hostmaster.example.com. 2026091801 7200 3600 1209600 3600\n@ IN NS ns1.example.com.\nns1 IN A 192.0.2.1\nhinfoover IN HINFO' > "$RDATA_HINFO_ZONE"
+printf '$ORIGIN example.com.\n$TTL 3600\n@ IN SOA ns1.example.com. hostmaster.example.com. 2026091801 7200 3600 1209600 3600\n@ IN NS ns1.example.com.\nns1 IN A 192.0.2.1\nhinfoover IN HINFO' > "$RDATA_HINFO_ZONE"
 for i in $(seq 1 49); do
     printf ' "h%d"' "$i" >> "$RDATA_HINFO_ZONE"
 done
 printf '\n' >> "$RDATA_HINFO_ZONE"
 
 # Build 48-field TXT zone (exact MAX_RDATA limit)
-printf '\$ORIGIN example.com.\n\$TTL 3600\n@ IN SOA ns1.example.com. hostmaster.example.com. 2026091801 7200 3600 1209600 3600\n@ IN NS ns1.example.com.\nns1 IN A 192.0.2.1\ntxtok IN TXT' > "$RDATA_OK_ZONE"
+printf '$ORIGIN example.com.\n$TTL 3600\n@ IN SOA ns1.example.com. hostmaster.example.com. 2026091801 7200 3600 1209600 3600\n@ IN NS ns1.example.com.\nns1 IN A 192.0.2.1\ntxtok IN TXT' > "$RDATA_OK_ZONE"
 for i in $(seq 1 48); do
     printf ' "txt%d"' "$i" >> "$RDATA_OK_ZONE"
 done

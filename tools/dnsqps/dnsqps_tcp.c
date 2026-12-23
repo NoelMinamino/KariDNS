@@ -670,10 +670,11 @@ int dq_reflect_tcp_socket(const char *addr, int port, dq_sock_t *out, int *bound
     if (getaddrinfo(addr, ps, &hints, &res) != 0 || !res) { snprintf(err, errlen, "'%.60s' is not an address", addr); return -1; }
     dq_sock_t s = socket(res->ai_family, SOCK_STREAM, 0);
     if (s == DQ_BADSOCK) { snprintf(err, errlen, "socket() failed: %s", dq_sock_strerror(dq_sock_errno(), eb, sizeof eb)); freeaddrinfo(res); return -1; }
-#ifndef _WIN32
     int one = 1;
+#ifndef _WIN32
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
 #endif
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);   /* (accepted sockets take it over) */
     if (bind(s, res->ai_addr, (socklen_t)res->ai_addrlen) < 0 || listen(s, 1024) < 0) {
         snprintf(err, errlen, "cannot listen on %.60s port %d: %s", addr, port, dq_sock_strerror(dq_sock_errno(), eb, sizeof eb));
         freeaddrinfo(res);
@@ -692,37 +693,30 @@ int dq_reflect_tcp_socket(const char *addr, int port, dq_sock_t *out, int *bound
 
 typedef struct { dq_sock_t s; dq_tcp_rx_t rx; unsigned answered; } rconn_t;
 
-/* answers one message of a connection (QR set, as the UDP reflector does); false: the connection is to be closed */
-static bool rconn_answer(rconn_t *rc, uint8_t *m, size_t ml) {
-    if (ml < 12) return true;
-    m[2] |= 0x80;
-    uint8_t hdr[2] = { (uint8_t)(ml >> 8), (uint8_t)ml };
-    /* the answer goes out in one write when it can; the rest of a short write is waited for a moment (this is a test tool: one thread, small answers) */
-    uint8_t *buf = malloc(2 + ml);
-    if (!buf) return false;
-    memcpy(buf, hdr, 2);
-    memcpy(buf + 2, m, ml);
+/* writes the answers to a connection; false: it is to be closed.  The rest of a short write is waited for a moment (this is a test tool: one thread, small answers) */
+static bool rconn_write(dq_sock_t s, const uint8_t *buf, size_t n) {
     size_t off = 0;
-    for (int tries = 0; off < 2 + ml && tries < 100; ) {
-        int r = (int)send(rc->s, (const char *)buf + off, 2 + ml - off, DQ_SENDFLAGS);
+    for (int tries = 0; off < n && tries < 100; ) {
+        int r = (int)send(s, (const char *)buf + off, n - off, DQ_SENDFLAGS);
         if (r > 0) { off += (size_t)r; continue; }
         if (r < 0 && would_block()) {
-            dq_pollfd pf = { rc->s, POLLOUT, 0 };
+            dq_pollfd pf = { s, POLLOUT, 0 };
             dq_pollfn(&pf, 1, 20);
             tries++;
             continue;
         }
         break;
     }
-    free(buf);
-    return off == 2 + ml;
+    return off == n;
 }
 
 void dq_reflect_tcp_loop(dq_sock_t ls, const atomic_bool *stop, unsigned close_after) {
     unsigned cap = 64, n = 0;
     rconn_t *cs = calloc(cap, sizeof *cs);
     dq_pollfd *pf = calloc((size_t)cap + 1, sizeof *pf);
-    if (!cs || !pf) { free(cs); free(pf); return; }
+    const size_t outcap = 2 * (2 + 65535);
+    uint8_t *out = malloc(outcap);   /* the answers to what one read brought */
+    if (!cs || !pf || !out) { free(cs); free(pf); free(out); return; }
     while (!atomic_load_explicit(stop, memory_order_relaxed)) {
         pf[0].fd = ls; pf[0].events = POLLIN; pf[0].revents = 0;
         for (unsigned i = 0; i < n; i++) { pf[i + 1].fd = cs[i].s; pf[i + 1].events = POLLIN; pf[i + 1].revents = 0; }
@@ -767,12 +761,24 @@ void dq_reflect_tcp_loop(dq_sock_t ls, const atomic_bool *stop, unsigned close_a
                     dq_tcp_rx_commit(&cs[i].rx, (size_t)r);
                     const uint8_t *m;
                     size_t ml;
+                    /* one write for all of them (RFC 7766 8): an answer in a write of its own is held back until the one before is acknowledged, 40 ms (Nagle), or,
+                     * with TCP_NODELAY, costs a segment each */
+                    size_t on = 0;
                     while (!dead && dq_tcp_rx_next(&cs[i].rx, &m, &ml)) {
-                        uint8_t tmp[65536];
-                        memcpy(tmp, m, ml);
-                        if (!rconn_answer(&cs[i], tmp, ml)) dead = true;
-                        else if (ml >= 12 && close_after && ++cs[i].answered >= close_after) dead = true;
+                        if (ml < 12) continue;
+                        if (on + 2 + ml > outcap) {
+                            if (!rconn_write(cs[i].s, out, on)) dead = true;
+                            on = 0;
+                            if (dead) break;
+                        }
+                        out[on] = (uint8_t)(ml >> 8);
+                        out[on + 1] = (uint8_t)ml;
+                        memcpy(out + on + 2, m, ml);
+                        out[on + 4] |= 0x80;   /* QR, as the UDP reflector does */
+                        on += 2 + ml;
+                        if (close_after && ++cs[i].answered >= close_after) dead = true;
                     }
+                    if (on && !rconn_write(cs[i].s, out, on)) dead = true;
                 } else if (r == 0 || !would_block()) {
                     dead = true;
                 }
@@ -792,4 +798,5 @@ void dq_reflect_tcp_loop(dq_sock_t ls, const atomic_bool *stop, unsigned close_a
     for (unsigned i = 0; i < n; i++) { dq_close(cs[i].s); dq_tcp_rx_free(&cs[i].rx); }
     free(cs);
     free(pf);
+    free(out);
 }

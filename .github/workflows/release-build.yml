@@ -308,6 +308,48 @@ jobs:
           name: linux-packages-${{ matrix.arch }}
           path: dist/dag*
 
+  # karidns-tools and karidns-webadmin for Ubuntu 24.04 (docs/distribution.md 3.4): built on that release (the libraries of the package are its), amd64 and arm64 each on
+  # a native runner, then installed, started by systemd and used in a fresh container (tests/run_webadmin_deb_test.sh)
+  build-and-test-webadmin-linux:
+    name: Build & Test WebAdmin Packages (DEB, Ubuntu 24.04) ${{ matrix.arch }}
+    needs: version-check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install the build dependencies
+        run: sh .github/scripts/apt-install.sh libssl-dev zlib1g-dev libidn2-dev libsqlite3-dev libpq-dev dpkg-dev
+
+      - name: Set up Node.js 22 (the oldest the packages take)
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Build the packages
+        run: |
+          TAG_VER="${{ env.RELEASE_VER }}"; TAG_VER="${TAG_VER#v}"   # a tag v0.6.0 is the number 0.6.0
+          JOBS=$(nproc) sh packaging/linux/build_webadmin_deb.sh "$TAG_VER" ./dist
+          test -f "dist/karidns-tools_${TAG_VER}_${{ matrix.arch }}.deb"
+          test -f "dist/karidns-webadmin_${TAG_VER}_${{ matrix.arch }}.deb"
+
+      - name: Install, start, log in, upgrade, remove and purge in a fresh Ubuntu container with systemd
+        run: KARIDNS_TEST_REQUIRE=1 sh tests/run_webadmin_deb_container.sh ./dist
+
+      - name: Upload the WebAdmin Packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: webadmin-linux-packages-${{ matrix.arch }}
+          path: dist/karidns-*.deb
+
   build-and-test-macos:
     name: Build & Test macOS (${{ matrix.os }}) Package (DMG, tar.gz)
     needs: version-check

@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseConfig, validate, defaults, datasetList, listenHost, loadConfig, proxyWarning, reloadAvailable } from '../lib/config.js';
 import { inspect } from '../lib/setup.js';
+import { FREEBSD, LINUX, pathsOf } from '../lib/paths.js';
 import { wantReload } from '../lib/handlers/write.js';
 import { shape, value, query, encodeCursor, decodeCursor, LIMIT, CURSOR } from '../lib/validate.js';
 import { canonicalOwner, canonicalZone, inZone, absolute, dbName } from '../lib/names.js';
@@ -51,9 +52,23 @@ test('configuration: SQLite3', () => {
   assert.equal(c.settings['rate-reload'], 6);
   assert.equal(parseConfig(`${SQLITE}\nrate-reload = 600`).settings['rate-reload'], 600);
   assert.equal(parseConfig(`${SQLITE}\naudit-retention = 7`).settings['audit-retention'], 7);
-  assert.equal(c.settings['karidns-zone'], '/usr/local/bin/karidns-zone');
+  assert.equal(c.settings['karidns-zone'], `${pathsOf().bin}/karidns-zone`);
   assert.deepEqual(datasetList(c), [{ name: 'main', schema: '', views: [] }]);
   assert.equal(defaults().workers >= 1, true);
+});
+
+test('the default paths are those of the package of the system: FreeBSD, and Debian on Linux', () => {
+  const of = (paths) => {
+    const d = defaults(paths);
+    return ['karidns-zone', 'karicheck', 'karictl', 'karidns-ctrl', 'totp-key-file', 'seal-key-file', 'ctrl-state-dir'].map((k) => d[k]);
+  };
+  assert.deepEqual(of(FREEBSD), ['/usr/local/bin/karidns-zone', '/usr/local/bin/karicheck', '/usr/local/bin/karictl', '/usr/local/bin/karidns-ctrl',
+    '/var/db/karidns-webadmin/totp.key', '/var/db/karidns-webadmin/seal.key', '/var/db/karidns-webadmin/ctrl']);
+  assert.deepEqual(of(LINUX), ['/usr/bin/karidns-zone', '/usr/bin/karicheck', '/usr/bin/karictl', '/usr/bin/karidns-ctrl',
+    '/var/lib/karidns-webadmin/totp.key', '/var/lib/karidns-webadmin/seal.key', '/var/lib/karidns-webadmin/ctrl']);
+  assert.deepEqual(parseConfig(SQLITE, LINUX).settings.karicheck, '/usr/bin/karicheck');
+  assert.deepEqual(['freebsd', 'linux', 'darwin'].map(pathsOf), [FREEBSD, LINUX, FREEBSD]);
+  assert.deepEqual([FREEBSD.conf, LINUX.conf], ['/usr/local/etc/karidns/karidns-webadmin.conf', '/etc/karidns/karidns-webadmin.conf']);
 });
 
 test('configuration: PostgreSQL with datasets, quotes, comments', () => {

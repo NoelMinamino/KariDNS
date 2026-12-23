@@ -147,6 +147,7 @@ void logev_flush_suppressed(int64_t now);
 uint32_t logev_rate_limit(int cat);
 void logev_rate_reset(void);               /* tests */
 
+#undef syslog   /* (a macro of glibc in some builds: clang with _FORTIFY_SOURCE) */
 #define syslog(...) kdns_syslog(__VA_ARGS__)
 
 #endif

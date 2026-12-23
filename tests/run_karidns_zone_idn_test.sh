@@ -58,6 +58,10 @@ perl -MJSON::PP -e '
 ' "$VEC" "$T/in.txt" || { bad "cannot read $VEC"; exit 1; }
 "$ZONE" idn --json < "$T/in.txt" > "$T/out.json" 2> "$T/err"
 rc=$?
+# libidn2 before 2.3.8 maps U+1E9E to "ss" (the vectors were made with 2.3.8: xn--zca; Ubuntu 24.04 ships 2.3.7), as in run_dag_idn_test.sh
+OLD_IDN=0
+IDNV=$(pkg-config --modversion libidn2 2>/dev/null)
+if [ -n "$IDNV" ] && [ "$(printf '%s\n%s\n' "$IDNV" 2.3.8 | sort -V | head -n 1)" != 2.3.8 ]; then OLD_IDN=1; fi
 [ $rc -eq 0 ] && ok "every vector in one run (exit 0)" || bad "the run: exit $rc $(head -c 300 "$T/err")"
 perl -MJSON::PP -e '
     use strict; use warnings;
@@ -70,6 +74,7 @@ perl -MJSON::PP -e '
     @got == @want or do { print "  [FAIL] ", scalar(@got), " answers for ", scalar(@want), " lines\n"; exit 1 };
     for my $i (0 .. $#want) {
         my ($k, $x) = @{$want[$i]}; my $r = $got[$i]; my $name = $x->{name}; my $dig = $x->{dig};
+        $dig = "ss.example" if $ARGV[2] && $k eq "a" && $name eq "\x{1E9E}.example";
         my $ascii_only = $name !~ /[^\x00-\x7f]/;
         my $good;
         if ($k eq "a") {
@@ -84,7 +89,7 @@ perl -MJSON::PP -e '
         if ($good) { $p++ } else { $q++; print "  [FAIL] $line\n" }
     }
     print "  [ OK ] $p vectors as dig\n" if $p; exit($q ? 1 : 0);
-' "$VEC" "$T/out.json" && ok "karidns-zone idn is dig 9.20, byte for byte" || bad "karidns-zone idn differs from dig"
+' "$VEC" "$T/out.json" "$OLD_IDN" && ok "karidns-zone idn is dig 9.20, byte for byte" || bad "karidns-zone idn differs from dig"
 
 echo "=== run_karidns_zone_idn_test: $pass passed, $fail failed ==="
 [ "$fail" -eq 0 ]

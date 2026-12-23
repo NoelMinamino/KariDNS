@@ -31,6 +31,8 @@ The service decides **who may do what** (users and groups, three kinds of grant,
 
 ## INSTALLING
 
+The commands and paths of this chapter are those of FreeBSD; for a WebAdmin host with Ubuntu read "UBUNTU" below beside it.
+
 ### The packages
 
 ```
@@ -189,6 +191,117 @@ Enrolment and confirmation ask for the password again: a stolen cookie of a sess
 An unsafe request (POST, PUT, PATCH, DELETE) with a session cookie needs the `X-KariDNS-CSRF` header **and** an `Origin` equal to `public-origin`, and `Content-Type: application/json`. Automation should not use the cookie: make an **API token** (`POST /api/v1/tokens {"name":"ci","password":"<your password>"}`: a login session is needed to make it, and the password again; a user without a password needs a sign-in less than 10 minutes old) and send `Authorization: Bearer kdt_...`; a token needs no CSRF header, can be read-only, and expires (90 days by default, 365 at most). **What a token cannot do**: make tokens, change a password or TOTP, make users or groups, set a password, reset TOTP, unlock, link an identity, make a `global_master` grant, add a member to a group that holds one or enable again a disabled user or group that holds one, or see or change the webhooks (0.8): those need a login session of a global master (403 `session-only`), so a stolen token cannot make a login of its own or give global power. A token is revoked when its user changes the password (unless `tokens: false` is sent), when an administrator sets the password or disables the user, and when the user becomes a global master (a token made with less power does not get global power). On PostgreSQL such a promotion (a `global_master` grant to a group, a member added to a group that holds one, such a group enabled again) holds a transaction advisory lock for the group and for every member, directly or through groups, until it commits; each is an entry of the server's lock table, so for a group of very many members the server's `max_locks_per_transaction` (times `max_connections`) must leave room for them, else the change fails with "out of shared memory" and changes nothing (raise the setting, or grant to smaller groups).
 
 Then make the real users and grants ([API reference](karidns-api.md), "Permissions"): groups for the tenants, users in them, record policies (`POST /api/v1/rr-policies`), grants (`POST /api/v1/grants`: `domain_master` on a zone, `subdomain_master` on a name below it). A domain master can grant on its own zone, with a policy no wider than its own, without a global master.
+
+## UBUNTU
+
+From 0.8 the service also runs on Ubuntu 24.04 (amd64 and arm64), for a WebAdmin host apart from the DNS servers. **The DNS server and its database loader run on FreeBSD only.** The usual layout is a PostgreSQL database that both reach: the service on Ubuntu writes the zones and asks for reloads in the database, the servers on FreeBSD read them there. Everything else in this manual holds; where it says a path or a command of FreeBSD, this section has the one of Ubuntu.
+
+### Node.js on Ubuntu
+
+The package depends on `nodejs (>= 22.13)`. Ubuntu 24.04 has 18, and `apt-get` refuses the package with that (Ubuntu 26.04 has 22). Install a newer one first, one of:
+
+**NodeSource** (recommended: updates come with `apt-get upgrade`). It is a package repository of a third party: you trust that company with a package whose scripts run as root and with every later update of it. Compare the fingerprint of its key before you use it:
+
+```
+sudo apt-get install -y curl gpg ca-certificates
+curl -fsSL https://deb.nodesource.com/gpgkey/nodesource.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/nodesource.gpg
+gpg --show-keys --with-fingerprint /usr/share/keyrings/nodesource.gpg      # 6F71 F525 2828 41EE DAF8  51B4 2F59 B5F9 9B1B E0B4
+echo "deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main" | sudo tee /etc/apt/sources.list.d/nodesource.list
+sudo apt-get update && sudo apt-get install -y nodejs
+```
+
+**The official tarball** (the alternative), made into a small package so that `apt-get` knows it. The list of checksums is signed by a releaser of Node.js: go on only when `gpgv` says "Good signature" (it writes the file also when the signature is bad, hence the `&&`). You update it yourself: watch the security releases of Node.js and repeat this with the new version.
+
+```
+V=24.24.0; A=x64; D=amd64                                     # arm64: A=arm64; D=arm64
+curl -fO https://nodejs.org/dist/v$V/node-v$V-linux-$A.tar.xz && curl -fO https://nodejs.org/dist/v$V/SHASUMS256.txt.asc
+curl -fL -o nodejs-keyring.kbx https://github.com/nodejs/release-keys/raw/HEAD/gpg/pubring.kbx
+gpgv --keyring ./nodejs-keyring.kbx --output SHASUMS256.txt < SHASUMS256.txt.asc \
+  && sha256sum --ignore-missing -c SHASUMS256.txt              # must say "Good signature", then "OK"
+mkdir -p nodejs/DEBIAN nodejs/usr/bin
+tar -xJf node-v$V-linux-$A.tar.xz && install -m 755 node-v$V-linux-$A/bin/node nodejs/usr/bin/node
+printf 'Package: nodejs\nVersion: %s-0local1\nArchitecture: %s\nMaintainer: root <root@localhost>\nDescription: Node.js, the official tarball\n' $V $D > nodejs/DEBIAN/control
+dpkg-deb --root-owner-group --build nodejs nodejs_local.deb && sudo apt-get install -y ./nodejs_local.deb
+```
+
+The service runs `/usr/bin/node` and nothing it finds in `PATH`: a Node.js of nvm or snap is not used.
+
+### The packages of Ubuntu
+
+```
+sudo apt-get install ./karidns-tools_0.8.0_amd64.deb ./karidns-webadmin_0.8.0_amd64.deb       # _arm64.deb on arm64
+```
+
+`karidns-tools` holds `karidns-zone` (both drivers), `karicheck` and the SQL files; `karidns-webadmin` the service. The installation makes the user `karidns-webadmin` and does **not** enable or start the service.
+
+| | FreeBSD | Ubuntu |
+|---|---|---|
+| the configuration | `/usr/local/etc/karidns/karidns-webadmin.conf` (copy the sample) | `/etc/karidns/karidns-webadmin.conf` (installed; edit it, an upgrade keeps your text) |
+| connection files, secrets | `/usr/local/etc/karidns/` | `/etc/karidns/` |
+| `karidns-zone`, `karicheck` | `/usr/local/bin/` | `/usr/bin/` |
+| the program | `/usr/local/libexec/karidns-webadmin/` | `/usr/lib/karidns-webadmin/` |
+| the keys (`totp.key`, `seal.key`) | `/var/db/karidns-webadmin/` | `/var/lib/karidns-webadmin/` |
+| the directory for a UNIX socket | `/var/run/karidns_webadmin/` | `/run/karidns-webadmin/` |
+| the SQL files | `/usr/local/share/karidns/db/` (database packages) | `/usr/share/karidns/db/` (`karidns-tools`) |
+| the log | syslog (`log = daemon`) | the journal (`log = stderr`) |
+| a command as the service user | `su -m karidns-webadmin -c '...'` | `sudo -u karidns-webadmin ...` |
+| start at boot, and now | `sysrc karidns_webadmin_enable=YES`, `service karidns_webadmin start` | `systemctl enable --now karidns-webadmin` |
+| check the configuration | `service karidns_webadmin configtest` | `sudo -u karidns-webadmin karidns-webadmin --check` |
+| read the configuration again | `service karidns_webadmin reload` | `systemctl reload karidns-webadmin` |
+
+### With a PostgreSQL database on another host
+
+The roles and SQL files are those of "PostgreSQL" above; run them where `psql` reaches the database as the owner of the tables (the SQL files are on both hosts: `/usr/share/karidns/db/` here). Then on Ubuntu:
+
+```
+sudo install -m 0600 -o karidns-webadmin -g karidns-webadmin /dev/null /etc/karidns/api.conninfo       # likewise check.conninfo (user=karidns_webck)
+sudoedit /etc/karidns/api.conninfo                                                                   # one line, with the login role of "PostgreSQL" above:
+#   host=db.example.test port=5432 dbname=karidns user=karidns_web password=... sslmode=verify-full
+sudoedit /etc/karidns/karidns-webadmin.conf                                                          # public-origin; database = pg is set already
+sudo -u karidns-webadmin karidns-webadmin --check
+sudo systemctl enable --now karidns-webadmin
+```
+
+**The first administrator** needs the connection of the table owner once ("The first administrator" above says why). Its password must not stay on this host: make the file for the service user alone, use it, delete it.
+
+```
+sudo install -m 0600 -o karidns-webadmin -g karidns-webadmin /dev/null /var/lib/karidns-webadmin/owner.conninfo
+sudoedit /var/lib/karidns-webadmin/owner.conninfo                 # host=db.example.test dbname=karidns user=<the owner> password=... sslmode=verify-full
+sudo -u karidns-webadmin karidns-webadmin --create-admin admin --bootstrap-conninfo-file /var/lib/karidns-webadmin/owner.conninfo
+sudo rm /var/lib/karidns-webadmin/owner.conninfo                   # (the `rm -P` of FreeBSD does not exist here)
+```
+
+**The certificate of the database** (`sslmode=verify-full`) is checked twice, by Node.js and by `libpq` in `karidns-zone`. For a CA of your own put its certificate in `/etc/karidns/db-ca.crt` and name it to both:
+
+```
+sudo -u karidns-webadmin mkdir -p /var/lib/karidns-webadmin/.postgresql
+sudo -u karidns-webadmin ln -s /etc/karidns/db-ca.crt /var/lib/karidns-webadmin/.postgresql/root.crt     # karidns-zone; a public CA: link /etc/ssl/certs/ca-certificates.crt
+sudo systemctl edit karidns-webadmin                                                                   # the service: these two lines
+#   [Service]
+#   Environment=NODE_EXTRA_CA_CERTS=/etc/karidns/db-ca.crt
+```
+
+`--check` and `--create-admin` need the variable too: `sudo -u karidns-webadmin env NODE_EXTRA_CA_CERTS=/etc/karidns/db-ca.crt karidns-webadmin --check`.
+
+### With SQLite3 on Ubuntu
+
+Put both files in `/var/lib/karidns-webadmin/`: it is the one place the service can write. The base tables are PowerDNS's `schema.sqlite3.sql` (not part of KariDNS; in the package `pdns-backend-sqlite3`), then the files of `/usr/share/karidns/db/` as in "SQLite3" above. No DNS server runs on this host, so there is no `karictl` to reload one: leave `karictl-config` out, and take the zones to the servers yourself (`karidns-zone export`). For servers that follow the database by themselves use PostgreSQL.
+
+### Several servers without a database, on Ubuntu
+
+`mode = stateless` works as far as it does on FreeBSD: signing in and keeping the sealed lists. The program that asks the servers, `karidns-ctrl`, is not in these packages: it needs OpenSSL 3.5 and Ubuntu 24.04 has 3.0.
+
+### The unit
+
+`karidns-webadmin.service` runs the service as `karidns-webadmin` without any capability, with `NoNewPrivileges`, a read-only file system (`ProtectSystem=strict`: only `/var/lib/karidns-webadmin` and `/run/karidns-webadmin` can be written, home directories are not seen), a system call filter and no core dumps, and starts it again 10 seconds after it dies, for ever. Like `service ... start` on FreeBSD, `systemctl start` does not wait for the database: look at `systemctl status karidns-webadmin` and `journalctl -u karidns-webadmin`. Change the unit with `systemctl edit karidns-webadmin`, for example:
+
+- a database file in another directory: `ReadWritePaths=/srv/karidns` (`--check` does not run under the unit, so it calls such a file fine also without this line, and the service then stops with `EROFS`);
+- the built-in TLS on port 443 without a proxy: `AmbientCapabilities=CAP_NET_BIND_SERVICE` and `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`;
+- a proxy on the UNIX socket (`listen = /run/karidns-webadmin/api.sock`, `trusted-proxy = local`): no change of the unit; put the proxy's user in the group: `adduser www-data karidns-webadmin`, and restart the proxy.
+
+### Upgrade and removal
+
+Install the new files of both packages in one `apt-get install` command; a running service is restarted, a stopped one stays stopped, and the SQL files are applied as in "BACKUP, RESTORE, UPGRADE". `apt-get remove karidns-webadmin` keeps the configuration, `/var/lib/karidns-webadmin` and whether the service is enabled, for a new installation. **`apt-get purge` deletes `/var/lib/karidns-webadmin`: the TOTP key, the sealing key and SQLite3 databases in it.** When that directory is a mount point, its contents go and the empty directory stays; when it is a symbolic link, only the link goes, and `purge` names the place where the keys and databases still are. The files you made in `/etc/karidns` (connection files with passwords) and the user stay; remove them yourself (`deluser --system karidns-webadmin`).
 
 ## TLS AND THE REVERSE PROXY
 
@@ -548,7 +661,8 @@ Zone of 1,000 records, one page of 500: 5 to 7 ms (SQLite3), 8 to 17 ms (Postgre
 | `--check`: `conninfo: sslmode=prefer to HOST would be plain text ...` | `allow` and `prefer` do not try TLS in this service; to another host they are refused | `sslmode=verify-full` (or `require`), or `sslmode=disable` for plain text on purpose |
 | `--check`: `warning: N API token(s) of groups still work ...` | tokens made for a group before 0.7 (a group does not sign in; `POST /tokens` now refuses a group with 409 `not-a-user`) | make a token for a user (a service account: a user without a password), switch the automation to it, revoke the listed tokens (`DELETE /api/v1/tokens/{id}`) |
 | the start: `cannot listen on /path: the socket /path has mode 0755, 0660 is needed` | the path after the bind is not the socket of mode 0660 the service made (another program replaced it, or the system did not apply the umask) | look at the directory of the socket: only the service user may write it (`/var/run/karidns_webadmin`) |
-| the service restarts every 10 seconds | it cannot start (the database is down, a file has the wrong mode); standard error is /dev/null | `service karidns_webadmin configtest`; look in the syslog |
+| the service restarts every 10 seconds | it cannot start (the database is down, a file has the wrong mode); standard error is /dev/null (Ubuntu: the journal) | `service karidns_webadmin configtest`; look in the syslog (Ubuntu: `karidns-webadmin --check` as the service user, `journalctl -u karidns-webadmin`) |
+| Ubuntu, `apt-get`: `karidns-webadmin : Depends: nodejs (>= 22.13) but 18...` | Ubuntu 24.04 has Node.js 18 | "Node.js on Ubuntu" above |
 | login: 401 `invalid-credentials` for a right password | the account is locked from this network (ten failures), disabled, or has no password | another network, wait, or an administrator unlocks it or sets a password |
 | login: 403 `csrf` | the `Origin` header is not exactly `public-origin` (scheme, host, port) | fix `public-origin` or the proxy's host name |
 | login: 429 | five logins a minute per client (an IPv4 address or an IPv6 /64) or per name; behind a proxy without `trusted-proxy` every client is one address | set `trusted-proxy` |

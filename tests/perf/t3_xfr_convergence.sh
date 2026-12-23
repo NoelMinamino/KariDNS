@@ -15,6 +15,9 @@
 #                      the primary runs with -d 1 (log rate limit 1000 lines/s); XFR counts marked ">=" are lower bounds
 #   --window SEC       how long same-serial and mass-delete watch the secondaries (default 10)
 #   --options STMTS    extra statements for options { } of every KariDNS server, e.g. 'serial-query-rate 200;'
+#   --transfers-out N  transfers-out of the primary.  Default: twice what the secondaries may ask for at a time, 2 * secondaries * (the smaller of transfers-in
+#                      and transfers-per-ns in --options; 10 and 2 without them) + 4, at least 10; a transfers-out in --options is used as it is.  Over
+#                      transfers-out a request is REFUSED and its zone waits for the SOA retry time (600 s here)
 #   --karidns P --karictl P --dag P    binaries (default ./karidns ./karictl ./dag)
 #   --bind-named P     add a BIND secondary run with this named
 #   --nsd P            add an NSD secondary run with this nsd
@@ -32,17 +35,18 @@ count_arg() {  # count_arg NAME VALUE MIN : VALUE (1000, 1e3, ...) as a plain in
 }
 
 ZONES=10; RECORDS=20; SECONDARIES=2; PATTERNS=bump,same-serial,journal-cut,mass-delete; DELETE=""; OUT=t3_out
-TIMEOUT=120; WINDOW=10; EXTRA=""; KARIDNS=./karidns; KARICTL=./karictl; DAG=./dag; NAMED=""; NSD=""
+TIMEOUT=120; WINDOW=10; EXTRA=""; TOUT=""; KARIDNS=./karidns; KARICTL=./karictl; DAG=./dag; NAMED=""; NSD=""
 while [ $# -gt 0 ]; do
     case "$1" in
     -h|--help) usage; exit 0 ;;
-    --zones|--records|--secondaries|--patterns|--delete|--out|--timeout|--window|--options|--karidns|--karictl|--dag|--bind-named|--nsd)
+    --zones|--records|--secondaries|--patterns|--delete|--out|--timeout|--window|--options|--transfers-out|--karidns|--karictl|--dag|--bind-named|--nsd)
         [ $# -ge 2 ] || die "$1 needs a value" ;;
     *) die "unknown argument '$1' (--help)" ;;
     esac
     case "$1" in
     --zones) ZONES=$2 ;; --records) RECORDS=$2 ;; --secondaries) SECONDARIES=$2 ;; --patterns) PATTERNS=$2 ;;
     --delete) DELETE=$2 ;; --out) OUT=$2 ;; --timeout) TIMEOUT=$2 ;; --window) WINDOW=$2 ;; --options) EXTRA=$2 ;;
+    --transfers-out) TOUT=$2 ;;
     --karidns) KARIDNS=$2 ;; --karictl) KARICTL=$2 ;; --dag) DAG=$2 ;; --bind-named) NAMED=$2 ;; --nsd) NSD=$2 ;;
     esac
     shift 2
@@ -52,6 +56,23 @@ RECORDS=$(count_arg --records "$RECORDS" 4) || exit 2
 SECONDARIES=$(count_arg --secondaries "$SECONDARIES" 1) || exit 2
 TIMEOUT=$(count_arg --timeout "$TIMEOUT" 1) || exit 2
 WINDOW=$(count_arg --window "$WINDOW" 1) || exit 2
+# the value of a statement in --options (the last one), or the default
+option_value() { printf '%s\n' "$EXTRA" | tr ';' '\n' | awk -v k="$1" -v v="$2" '$1 == k && $2 ~ /^[0-9]+$/ { v = $2 } END { print v }'; }
+_out=$(option_value transfers-out "")
+if [ -n "$_out" ]; then
+    [ -z "$TOUT" ] || die "--transfers-out, and transfers-out in --options: give one of them"
+    TOUT=$_out; TOUT_STMT=""                          # (it is in --options, which the primary gets too)
+else
+    if [ -z "$TOUT" ]; then
+        # BIND's default of 10 would refuse requests with many secondaries or raised limits and hide the protocol behind the quota
+        # (twice: the primary frees the place of a transfer a moment after the secondary has its last message and asks for the next zone)
+        _in=$(option_value transfers-in 10); _ns=$(option_value transfers-per-ns 2)
+        [ "$_ns" -le "$_in" ] || _ns=$_in
+        TOUT=$((2 * SECONDARIES * _ns + 4)); [ "$TOUT" -ge 10 ] || TOUT=10
+    fi
+    TOUT=$(count_arg --transfers-out "$TOUT" 1) || exit 2
+    TOUT_STMT="transfers-out $TOUT;"
+fi
 if [ -z "$DELETE" ]; then DELETE=$((ZONES / 2)); [ "$DELETE" -ge 1 ] || DELETE=1; fi
 DELETE=$(count_arg --delete "$DELETE" 1) || exit 2
 [ "$DELETE" -le "$ZONES" ] || die "--delete is larger than --zones"
@@ -181,12 +202,10 @@ gen_zones() {  # every zone file with the current SERIAL and REV; the TXT of h1 
 
 also=""
 for s in $SECS; do also="$also 127.0.0.1 port $(port_of "$s");"; done
-# transfers-out: BIND's default of 10 would refuse requests with many secondaries and hide the protocol behind the quota
-TOUT=$((SECONDARIES * 2 + 4)); [ $TOUT -ge 10 ] || TOUT=10
 write_primary_conf() {  # write_primary_conf ZONE-LIST
     {
         printf 'options { port %s; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; pid-file "none"; directory "%s"; %s\n' "$PP" "$W" "$USER_OPT"
-        printf '          notify explicit; also-notify {%s }; allow-transfer { 127.0.0.1; }; transfers-out %s; %s };\n' "$also" "$TOUT" "$EXTRA"
+        printf '          notify explicit; also-notify {%s }; allow-transfer { 127.0.0.1; }; %s %s };\n' "$also" "$TOUT_STMT" "$EXTRA"
         printf 'control-channel { socket "%s/p.sock"; algorithm hmac-sha256; secret "%s"; };\n' "$W" "$SECRET"
         printf 'logging { channel xfer { file "%s/xfer.log"; severity info; print-category yes; }; category xfer-out { xfer; }; };\n' "$W"
         awk -v d="$W/zones" '{ n = $0; sub(/\.t3\.test$/, "", n); printf "zone \"%s\" { type master; file \"%s/%s.zone\"; };\n", $0, d, n }' "$1"
