@@ -330,6 +330,7 @@ jobs:
     name: Build & Test WebAdmin Packages (DEB, Ubuntu 24.04) ${{ matrix.arch }}
     needs: version-check
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

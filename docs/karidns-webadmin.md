@@ -224,18 +224,18 @@ echo "deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.
 sudo apt-get update && sudo apt-get install -y nodejs
 ```
 
-**The official tarball** (the alternative), made into a small package so that `apt-get` knows it. The list of checksums is signed by a releaser of Node.js. The commands are one chain from the downloads to the installation: when a download fails, `gpgv` does not say "Good signature" or the checksum is not "OK", nothing is unpacked or installed (`gpgv` writes its file also when the signature is bad, hence the `&&`). You update it yourself: watch the security releases of Node.js and repeat this with the new version.
+**The official tarball** (the alternative), made into a small package so that `apt-get` knows it. Run the commands in a new, empty directory (they stop when there is a `nodejs` in it). The list of checksums is signed by a releaser of Node.js. The commands are one chain from the downloads to the installation: when a download fails, `gpgv` does not say "Good signature" or the checksum is not "OK", nothing is unpacked or installed (`gpgv` writes its file also when the signature is bad, hence the `&&`). You update it yourself: watch the security releases of Node.js and repeat this with the new version.
 
 ```
 V=24.24.0; A=x64; D=amd64                                     # arm64: A=arm64; D=arm64
 sudo apt-get update && sudo apt-get install -y curl gpgv xz-utils ca-certificates
-rm -rf SHASUMS256.txt nodejs nodejs_local.deb \
+rm -f SHASUMS256.txt nodejs_local.deb \
   && curl -fO https://nodejs.org/dist/v$V/node-v$V-linux-$A.tar.xz \
   && curl -fO https://nodejs.org/dist/v$V/SHASUMS256.txt.asc \
   && curl -fL -o nodejs-keyring.kbx https://github.com/nodejs/release-keys/raw/HEAD/gpg/pubring.kbx \
   && gpgv --keyring ./nodejs-keyring.kbx --output SHASUMS256.txt < SHASUMS256.txt.asc \
   && grep " node-v$V-linux-$A.tar.xz\$" SHASUMS256.txt | sha256sum -c - \
-  && mkdir -p nodejs/DEBIAN nodejs/usr/bin \
+  && mkdir nodejs nodejs/DEBIAN nodejs/usr nodejs/usr/bin \
   && tar -xJf node-v$V-linux-$A.tar.xz && install -m 755 node-v$V-linux-$A/bin/node nodejs/usr/bin/node \
   && printf 'Package: nodejs\nVersion: %s-0local1\nArchitecture: %s\nMaintainer: root <root@localhost>\nDescription: Node.js, the official tarball\n' $V $D > nodejs/DEBIAN/control \
   && dpkg-deb --root-owner-group --build nodejs nodejs_local.deb && sudo apt-get install -y ./nodejs_local.deb
