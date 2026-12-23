@@ -1,0 +1,1 @@
+-s 192.0.2.53,[2001:db8::53]:5300 -p 5300 -n www.example.test -q A:70,AAAA:30 --zipf 1.1 --miss 0.05 -c 300 -Q 2k -N 900 --forwarders 0.4 --cache-size 100 --do 0.3 --cd=0.1 --seed 7

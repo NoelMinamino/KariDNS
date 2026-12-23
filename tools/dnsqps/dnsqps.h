@@ -2,13 +2,14 @@
  *   dnsqps.c        main, the workers (the send / receive loops), the report
  *   dnsqps_opts.c   the command line, the rc file, the dig-style +options
  *   dnsqps_query.c  the query table (file or generated), the encoder of a query
- *   dnsqps_resp.c   the parser of an answer from the network (untrusted input)
- *   dnsqps_stats.c  the counters, the latency histogram, the text and JSON reports
+ *   dnsqps_stats.c  the counters, the text and JSON reports
  *   dnsqps_frame.c  Ethernet / ARP / IPv4 / IPv6 / UDP frames for the kernel-bypass paths (portable, no I/O)
  *   dnsqps_io.c     the I/O interface, the sendto and sendmmsg paths, the loopback reflector
- *   dnsqps_tcp.c    DNS over TCP (RFC 7766): the framing, the connections, the TCP reflector
+ *   dnsqps_tcp.c    DNS over TCP (RFC 7766): the connections, the TCP reflector
  *   dnsqps_xdp.c    AF_XDP (Linux, libxdp)        dnsqps_netmap.c  netmap (FreeBSD)
- *   dnsqps_plat.c   clock, threads, CPU pinning, Winsock start-up
+ *   dnsqps_agent.c  the options and the result an agent and a controller exchange
+ * Shared with dnsherd, in tools/common/: dq_plat (clock, threads, sockets), dq_text (text parsers), dq_resp (the parser of an answer, untrusted input), dq_hist (the
+ * latency histogram), dq_tcp_rx (the TCP framing), dq_agent (the agent and controller protocol)
  * Everything here is written for this tool on top of dns_utils (type and rcode names); no code of dnsperf or resperf. */
 #ifndef DNSQPS_H
 #define DNSQPS_H
@@ -18,17 +19,12 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdatomic.h>
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-typedef SOCKET dq_sock_t;
-#define DQ_BADSOCK INVALID_SOCKET
-#else
-#include <sys/socket.h>
-#include <netinet/in.h>
-typedef int dq_sock_t;
-#define DQ_BADSOCK (-1)
-#endif
+#include "dq_agent.h"
+#include "dq_hist.h"
+#include "dq_plat.h"
+#include "dq_resp.h"
+#include "dq_tcp_rx.h"
+#include "dq_text.h"
 
 #define DQ_MAXQ      1400   /* the largest query the encoder makes */
 #define DQ_RXMAX     4096   /* the room for one answer */
@@ -39,9 +35,7 @@ typedef int dq_sock_t;
 /* the shortest wait of an open loop worker that has nothing to send yet (microseconds): a thread whose send slots are shorter than this spins */
 #define DQ_IDLE_MIN_US 50
 #define DQ_MAXBATCH  1024
-#define DQ_MAXTYPES  16
 #define DQ_NRCODE    18     /* RCODE 0-15, 16 = an extended RCODE, 17 = no valid header */
-#define DQ_HBUCKETS  976    /* the latency histogram: 16 steps per power of two, values from 0 ns up */
 
 /* from dns_utils.c (its header is not included: it pulls in POSIX-only headers) */
 uint16_t get_type_code(const char *type_str);
@@ -72,26 +66,6 @@ typedef struct {
 bool dq_prof_make(dq_prof_t *p, const dq_qopts_t *o);
 /* ID 0 | flags | 1 question | name | type | class | OPT (RFC 6891, with the RFC 7830 padding when asked); returns the length, 0 when it does not fit */
 size_t dq_compose(uint8_t *out, size_t cap, const dq_prof_t *p, const uint8_t *wname, size_t nlen, uint16_t qtype);
-
-/* ---------------------------------------------------------------- source prefix (-b ADDR/LEN on the raw paths) */
-typedef struct {
-    bool on, v6;
-    unsigned len;                 /* the prefix length in bits */
-    uint8_t base[16], mask[16];   /* the network address (host bits cleared) and the network bits */
-} dq_srcpfx_t;
-
-/* "198.18.0.0/16", "2001:db8::/48": the host bits of the address are cleared; false when not of that form */
-bool dq_parse_prefix(const char *s, dq_srcpfx_t *p);
-/* true when the whole range is inside 198.18.0.0/15 (RFC 2544), 240.0.0.0/4 or 2001:db8::/32 (RFC 3849) */
-bool dq_prefix_reserved(const dq_srcpfx_t *p);
-/* an address of the range: the network bits of base, random host bits (uniform) */
-void dq_prefix_pick(const dq_srcpfx_t *p, uint64_t *rng, uint8_t out[16]);
-/* slice i of k disjoint, equal sub-prefixes (k >= 1; the length grows by ceil(log2 k)); false when there are not enough host bits */
-bool dq_prefix_slice(const dq_srcpfx_t *p, unsigned k, unsigned i, dq_srcpfx_t *out);
-/* "198.18.0.0/16" */
-void dq_prefix_format(const dq_srcpfx_t *p, char *buf, size_t n);
-/* xorshift64* : the generator of the cookies, the source addresses and the generated queries; *s must not be 0 */
-uint64_t dq_rng_next(uint64_t *s);
 
 /* ---------------------------------------------------------------- configuration */
 enum { DQ_IO_AUTO = 0, DQ_IO_SENDTO, DQ_IO_MMSG, DQ_IO_XDP, DQ_IO_NETMAP };
@@ -130,14 +104,7 @@ int dq_load_rc(dq_cfg_t *c, char *err, size_t errlen);
 const char *const *dq_rc_words(int *nw);
 /* the checks that need the whole command line */
 int dq_cfg_check(dq_cfg_t *c, char *err, size_t errlen);
-/* "A:70,AAAA:20": types and weights; returns the number of types or -1 */
-int dq_parse_qtypes(const char *s, uint16_t *types, uint32_t *weights, char *err, size_t errlen);
-bool dq_parse_u64(const char *s, uint64_t *out, uint64_t max);
-bool dq_parse_dbl(const char *s, double *out, double min, double max);
 bool dq_parse_mac(const char *s, uint8_t mac[6]);
-bool dq_parse_ip(const char *s, uint8_t ip[16], int *family);
-bool dq_hostport_strict(const char *s, char *host, size_t hostlen, int *port);
-#define DQ_MAXAGENTS 16
 
 /* ---------------------------------------------------------------- the query table */
 typedef struct { uint32_t name_off; uint16_t qtype; uint8_t prof; uint8_t nlen; } dq_ent_t;
@@ -162,8 +129,6 @@ typedef struct {
 typedef struct { uint64_t rng; size_t pos; unsigned stride; uint64_t runs_done; } dq_cur_t;
 
 void dq_qtab_free(dq_qtab_t *t);
-/* the name of a text form ("a.example.test", "\046" escapes) to wire form; the length, 0 = invalid */
-size_t dq_name_to_wire(const char *s, uint8_t *out, size_t cap);
 /* build the table: from the query file, or from the name list (generated mode); 0 = ok */
 int dq_qtab_load(dq_qtab_t *t, const dq_cfg_t *c, char *err, size_t errlen);
 /* a table of lines in memory (tests, fuzzing) */
@@ -188,21 +153,7 @@ size_t dq_compose_pick(const dq_qtab_t *t, const dq_pick_t *p, uint8_t *out, siz
 typedef struct { uint8_t *buf; uint64_t *off; size_t n; uint64_t bytes; } dq_pf_t;
 
 
-/* ---------------------------------------------------------------- answers (untrusted) */
-typedef struct {
-    uint16_t id, rcode;          /* rcode with the extended bits of an OPT record */
-    uint16_t qd, an, ns, ar;
-    bool tc, aa, opt;
-} dq_resp_t;
-/* -1 = not an answer (shorter than a header, QR clear), 1 = an answer whose records are cut or malformed (the header fields are set), 0 = ok */
-int dq_resp_parse(const uint8_t *p, size_t n, dq_resp_t *r);
-
 /* ---------------------------------------------------------------- statistics */
-typedef struct {
-    uint64_t b[DQ_HBUCKETS];
-    uint64_t count, sum_ns, min_ns, max_ns;
-} dq_hist_t;
-
 typedef struct {
     uint64_t connects, connect_fails, resets, server_closes, short_reads, conn_sum_ns, conn_cnt, conn_max_ns;   /* TCP: connections made, refused or timed out, reset (RST), closed by the server, closed in the middle of an answer; the time of the connects */
     uint64_t sent, completed, lost, malformed, unmatched, foreign, send_errs, recv_errs, sent_bytes, recv_bytes, truncated;   /* truncated: completed answers with TC=1 (an RRL slip, an answer too big for UDP) */
@@ -248,18 +199,7 @@ void dq_chan_mark(dq_chan_t *ch, unsigned from, unsigned to, uint64_t ts);
 uint64_t dq_chan_room(dq_chan_t *ch, uint64_t want);   /* up to `want` free slots in a row from ch->next (after skipping the busy ones): the IDs of the next batch; 0 when all are busy */
 unsigned dq_chan_reap(dq_chan_t *ch, uint64_t now, uint64_t timeout_ns);   /* frees the slots of the queries older than the timeout; how many */
 
-void dq_hist_init(dq_hist_t *h);
-void dq_hist_add(dq_hist_t *h, uint64_t ns);
-void dq_hist_merge(dq_hist_t *d, const dq_hist_t *s);
-/* a + b, UINT64_MAX when it does not fit: the sums of ns and octets of several senders (tools#1) */
-uint64_t dq_sat_add(uint64_t a, uint64_t b);
-uint64_t dq_hist_pct(const dq_hist_t *h, double p);   /* the upper edge of the bucket the percentile falls in */
-size_t dq_hist_bucket(uint64_t ns);
-uint64_t dq_hist_bucket_hi(size_t idx);
 void dq_counts_add(dq_counts_t *d, const dq_counts_t *s);
-/* the buckets as "i:n,i:n" (the length, (size_t)-1 when cap is too small) and back; decode needs a dq_hist_init()ed histogram and sets b[] and count (sum and extremes are the caller's) */
-size_t dq_hist_encode(const dq_hist_t *h, char *out, size_t cap);
-bool dq_hist_decode(dq_hist_t *h, const char *s);
 void dq_print_text(FILE *f, const dq_report_t *r);
 void dq_print_json(FILE *f, const dq_report_t *r);
 void dq_print_interval(FILE *f, double t, double dt, uint64_t sent, uint64_t done, uint64_t lost, uint64_t lat_sum, uint64_t lat_cnt);
@@ -318,15 +258,6 @@ size_t dq_frame_reflect(const uint8_t *f, size_t n, bool v6, const uint8_t *our_
 uint16_t dq_csum_fold(uint32_t sum);
 uint32_t dq_csum_add(uint32_t sum, const uint8_t *p, size_t n);
 
-/* ---------------------------------------------------------------- platform */
-int dq_net_init(void);
-uint64_t dq_now_ns(void);
-void dq_sleep_us(unsigned us);
-unsigned dq_ncpus(void);
-/* how many file descriptors the process may open (the soft limit, raised to the hard one when it can be): 1 << 20 at most; Windows: a fixed 16384 */
-unsigned dq_fd_limit(void);
-int dq_pin_thread(unsigned nth);   /* the nth CPU of the allowed set; 0 = pinned, -1 = not possible here */
-
 /* ---------------------------------------------------------------- the I/O interface */
 typedef struct {
     struct sockaddr_storage dst;
@@ -373,24 +304,11 @@ const dq_io_ops_t *dq_io_for(int mode, const char **why);
 /* the loopback reflector (--null-target, --reflect): answers every datagram it gets with QR set; runs until *stop */
 int dq_reflect_socket(const char *addr, int port, dq_sock_t *s, int *bound_port, char *err, size_t errlen);
 void dq_reflect_loop(dq_sock_t s, const atomic_bool *stop, bool mmsg);
-/* ---------------------------------------------------------------- DNS over TCP (dnsqps_tcp.c; RFC 7766, RFC 1035 4.2.2: a message is a two-octet length and that many octets) */
-/* The bytes of a TCP stream cut into messages.  Feed what recv() gave (space / commit), take the complete messages (next).  A message shorter than a DNS header
- * (12 octets, 0 included) is returned as it is: the caller counts it malformed and goes on, the framing is not lost.  The buffer never holds more than one
- * message and a read: at most 2 + 65535 + DQ_TCP_READ octets. */
-#define DQ_TCP_READ 4096
-typedef struct { uint8_t *buf; size_t len, cap, pos; } dq_tcp_rx_t;
-void dq_tcp_rx_init(dq_tcp_rx_t *r);
-void dq_tcp_rx_free(dq_tcp_rx_t *r);
-uint8_t *dq_tcp_rx_space(dq_tcp_rx_t *r, size_t *avail);   /* where the next read goes (at least DQ_TCP_READ octets), NULL when out of memory; makes the message returned by the last next() invalid */
-void dq_tcp_rx_commit(dq_tcp_rx_t *r, size_t n);
-int dq_tcp_rx_next(dq_tcp_rx_t *r, const uint8_t **msg, size_t *mlen);   /* 1 = a message (valid until space()), 0 = not complete yet */
-bool dq_tcp_rx_partial(const dq_tcp_rx_t *r);              /* octets of an unfinished message are held */
+/* ---------------------------------------------------------------- DNS over TCP (dnsqps_tcp.c; RFC 7766) */
 /* the TCP reflector (--reflect ADDR:PORT +tcp, --null-target +tcp): answers every message with QR set; close_after > 0: closes a connection after that many answers */
 int dq_reflect_tcp_socket(const char *addr, int port, dq_sock_t *s, int *bound_port, char *err, size_t errlen);
 void dq_reflect_tcp_loop(dq_sock_t s, const atomic_bool *stop, unsigned close_after);
 
-/* "10.0.0.1" / "[2001:db8::1]:53" / "53" for the --reflect option; false when not of that form */
-bool dq_split_hostport(const char *s, char *host, size_t hostlen, int *port);
 /* resolve and fill in the parts of a target every path needs */
 int dq_target_resolve(dq_target_t *tg, const dq_cfg_t *c, const char *server, int port, char *err, size_t errlen);
 /* the interface, the addresses and the MACs a raw path needs (the next-hop MAC is resolved by the first worker through the path itself) */
@@ -404,60 +322,17 @@ int dq_raw_resolve_mac(const dq_rawif_t *r, dq_target_t *tg, char *err, size_t e
 /* the raw reflector of the netmap test (dnsqps --reflect with --io=netmap): returns when *stop is set */
 int dq_netmap_reflect(const dq_cfg_t *c, const atomic_bool *stop, char *err, size_t errlen);
 
-/* ---------------------------------------------------------------- the engine's hooks and the agent / controller (dnsqps_agent.c)
- * One dnsqps (the controller, --agents) drives others (--agent ADDR:PORT) over TCP: the agents take the run parameters, set up (query table, frames,
- * the I/O path), say READY, wait for GO, run, and send the result with the latency histogram, which the controller adds to its own.  A control
- * message is a 4-byte big-endian length (1 .. DQ_MSG_MAX) and that many bytes of lines: the first line is the verb, the others are key=value. */
-typedef struct { uint64_t sent, done, lost, lat_sum, lat_cnt; } dq_livesum_t;
-typedef struct {
-    int (*ready)(void *ctx);                         /* the setup is done: 0 = start now, -1 = drop the run */
-    int (*tick)(void *ctx, dq_livesum_t *live);      /* every ~10 ms while it runs; live = this process's totals, which the hook may add to; 1 = stop */
-    void *ctx;
-} dq_run_hooks_t;
+/* ---------------------------------------------------------------- the engine, and what its agent and controller send (dnsqps_agent.c; the protocol: dq_agent.h) */
 /* runs one load (the engine of dnsqps.c): 0 = ran (rep filled), -1 = setup failed (err) */
 typedef int (*dq_run_fn)(dq_cfg_t *cfg, const dq_run_hooks_t *hooks, dq_report_t *rep, char *err, size_t errlen);
-
-#define DQ_MSG_MAX   262144u
-#define DQ_MSG_MAXKV 600
-#define DQ_MAXTOK    400
-typedef struct { char *verb; unsigned n; char *k[DQ_MSG_MAXKV], *v[DQ_MSG_MAXKV]; } dq_msg_t;
-/* buf holds len bytes and has room for one more (a NUL is put after them); it is cut up in place.  0 = ok */
-int dq_msg_parse(char *buf, size_t len, dq_msg_t *m, char *err, size_t errlen);
-const char *dq_msg_get(const dq_msg_t *m, const char *key);
-bool dq_msg_u64(const dq_msg_t *m, const char *key, uint64_t *out);   /* decimal digits only, at most 2^58 */
-bool dq_msg_sum(const dq_msg_t *m, const char *key, uint64_t *out);   /* a sum of ns or octets: decimal digits, any 64-bit value (tools#1) */
-typedef struct { char *p; size_t len; bool ovf; } dq_msgb_t;           /* p: 4 bytes of length, then the lines */
-bool dq_msgb_init(dq_msgb_t *b, const char *verb);
-bool dq_msgb_kv(dq_msgb_t *b, const char *key, const char *val);
-bool dq_msgb_u64(dq_msgb_t *b, const char *key, uint64_t v);
-void dq_msgb_free(dq_msgb_t *b);
-/* With a key (T3-L1) every message after the HELLO carries, as its last line, mac=HMAC-SHA256(key, "dnsqps-agent-v2 DIR NONCE SEQ\n" + the lines
- * before it): DIR is c2a or a2c (a message cannot be sent back), NONCE the other side's fresh nonce (the controller's messages are bound to the
- * agent's nonce and the agent's to the controller's: no replay from another session), SEQ the number of the message in that direction (none
- * dropped, reordered or repeated).  sauth / rauth: sign what is sent, verify what is received. */
-typedef struct {
-    dq_sock_t s; uint8_t hdr[4]; unsigned hgot; uint32_t plen; size_t pgot; char *buf; bool done;
-    const char *key; size_t klen; bool agent_side, sauth, rauth;
-    char snonce[33], rnonce[33];
-    uint64_t sseq, rseq;
-} dq_conn_t;
-/* the key of the connection (kept by the caller), and the nonce each direction is bound to (NULL: that direction is not authenticated) */
-void dq_conn_auth(dq_conn_t *c, const char *key, size_t klen, bool agent_side, const char *send_nonce, const char *recv_nonce);
-void dq_conn_init(dq_conn_t *c, dq_sock_t s);
-void dq_conn_close(dq_conn_t *c);
-int dq_conn_send(dq_conn_t *c, dq_msgb_t *b, unsigned timeout_ms);                       /* 0 = sent, -1 = error or timeout */
-int dq_conn_recv(dq_conn_t *c, unsigned wait_ms, dq_msg_t *m, char *err, size_t errlen);   /* 1 = a message (valid until the next call), 0 = not yet, -1 = closed or bad */
 /* the options an agent takes from a controller: nothing that starts another listener, controller or help run */
 int dq_agent_check_tokens(char **t, int n, char *err, size_t errlen);
 /* a result message of an agent: counters, the histogram; checked field by field (the agent is not trusted) */
 int dq_result_put(dq_msgb_t *b, const dq_report_t *r);
 int dq_result_get(const dq_msg_t *m, dq_report_t *r, char *err, size_t errlen);
-typedef struct { char *t[DQ_MAXTOK]; int n; } dq_args_t;
-void dq_args_free(dq_args_t *a);
 /* the tokens for sender i of k senders: the controller's command line without the controller-only options, then this sender's share of the rate, count,
  * inflight, source prefix, and its own seed.  0 = ok */
 int dq_ctl_args(const dq_cfg_t *c, int argc, char **argv, unsigned k, unsigned i, dq_args_t *a, char *err, size_t errlen);
-uint64_t dq_share(uint64_t total, unsigned k, unsigned i);
 /* true when c sends with netmap on its --iface and the connection s has a local address on that interface: netmap(4) takes the NIC's rings
  * from the host stack while it runs, so the control connection would stall (FreeBSD; false elsewhere) */
 bool dq_ctl_over_netmap(const dq_cfg_t *c, dq_sock_t s);

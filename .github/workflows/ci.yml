@@ -315,7 +315,7 @@ jobs:
         run: |
           KARIDNS_TEST_REQUIRE=1 KARIDNS_TEST_NO_DIG=1 sh tests/run_dag_idn_test.sh
 
-      - name: Build and test dnsqps (warnings fail; unit tests plain and under ASan/UBSan; CLI and engine test)
+      - name: Build and test dnsqps and dnsherd (warnings fail; unit tests plain and under ASan/UBSan; CLI and engine test)
         run: |
           sh tests/run_ci_dnsqps.sh
 
@@ -420,7 +420,7 @@ jobs:
         run: |
           DAG=./dag.exe KARIDNS_TEST_REQUIRE=1 KARIDNS_TEST_NO_DIG=1 sh tests/run_dag_idn_test.sh
 
-      - name: Build and test dnsqps.exe
+      - name: Build and test dnsqps.exe, build dnsherd.exe
         shell: msys2 {0}
         run: |
           sh tests/run_ci_dnsqps.sh --no-unit

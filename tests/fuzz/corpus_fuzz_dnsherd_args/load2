@@ -1,0 +1,1 @@
+@192.0.2.53 -dnames.txt -l5 --burst 1:4 --flash 2:1:10 --sync 2 -t 0.5 --backoff 1.5 --max-timeout 5 --tries 2 --select rr --dead-after 3 --reprobe 10 --edns-timeouts 1 --edns-hold 60 --bufsize 4096 --no-cookie --no-rd -j

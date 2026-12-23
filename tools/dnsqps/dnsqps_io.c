@@ -314,8 +314,9 @@ static int sock_open_common(dq_io_t **out, const dq_cfg_t *c, dq_target_t *tg, u
 #endif
     if (!io->rxbuf) { snprintf(err, errlen, "out of memory"); goto fail; }
     for (unsigned i = 0; i < nchan; i++) {
+        char eb[160];
         dq_sock_t s = socket(tg->dst.ss_family, SOCK_DGRAM, 0);
-        if (s == DQ_BADSOCK) { snprintf(err, errlen, "socket() failed: %s (socket %u of %u: the open-file limit?)", strerror(errno), i + 1, nchan); goto fail; }
+        if (s == DQ_BADSOCK) { snprintf(err, errlen, "socket() failed: %s (socket %u of %u: the open-file limit?)", dq_sock_strerror(dq_sock_errno(), eb, sizeof eb), i + 1, nchan); goto fail; }
         io->s[i] = s;
         bigbuf(s);
         if (set_nonblock(s) < 0) { snprintf(err, errlen, "cannot make the socket non-blocking"); goto fail; }
@@ -326,11 +327,11 @@ static int sock_open_common(dq_io_t **out, const dq_cfg_t *c, dq_target_t *tg, u
             hints.ai_family = tg->dst.ss_family;
             hints.ai_flags = AI_NUMERICHOST | AI_PASSIVE;
             if (getaddrinfo(c->bind, "0", &hints, &res) != 0 || !res) { snprintf(err, errlen, "-b %.60s is not an address of the server's family", c->bind); goto fail; }
-            int br = bind(s, res->ai_addr, (socklen_t)res->ai_addrlen);
+            int br = bind(s, res->ai_addr, (socklen_t)res->ai_addrlen), e = dq_sock_errno();
             freeaddrinfo(res);
-            if (br < 0) { snprintf(err, errlen, "cannot bind %.60s: %s", c->bind, strerror(errno)); goto fail; }
+            if (br < 0) { snprintf(err, errlen, "cannot bind %.60s: %s", c->bind, dq_sock_strerror(e, eb, sizeof eb)); goto fail; }
         }
-        if (!io->sink && connect(s, (struct sockaddr *)&tg->dst, tg->dlen) < 0) { snprintf(err, errlen, "connect() failed: %s", strerror(errno)); goto fail; }
+        if (!io->sink && connect(s, (struct sockaddr *)&tg->dst, tg->dlen) < 0) { snprintf(err, errlen, "connect() failed: %s", dq_sock_strerror(dq_sock_errno(), eb, sizeof eb)); goto fail; }
     }
     if (nchan > DQ_SMALLCHAN && ready_setup(io, err, errlen) < 0) goto fail;
     *out = (dq_io_t *)io;
@@ -556,10 +557,11 @@ int dq_reflect_socket(const char *addr, int port, dq_sock_t *out, int *bound_por
     snprintf(ps, sizeof ps, "%d", port);
     if (getaddrinfo(addr, ps, &hints, &res) != 0 || !res) { snprintf(err, errlen, "'%.60s' is not an address", addr); return -1; }
     dq_sock_t s = socket(res->ai_family, SOCK_DGRAM, 0);
-    if (s == DQ_BADSOCK) { freeaddrinfo(res); snprintf(err, errlen, "socket() failed: %s", strerror(errno)); return -1; }
+    char eb[160];
+    if (s == DQ_BADSOCK) { snprintf(err, errlen, "socket() failed: %s", dq_sock_strerror(dq_sock_errno(), eb, sizeof eb)); freeaddrinfo(res); return -1; }
     bigbuf(s);
     if (bind(s, res->ai_addr, (socklen_t)res->ai_addrlen) < 0) {
-        snprintf(err, errlen, "cannot bind %.60s port %d: %s", addr, port, strerror(errno));
+        snprintf(err, errlen, "cannot bind %.60s port %d: %s", addr, port, dq_sock_strerror(dq_sock_errno(), eb, sizeof eb));
         freeaddrinfo(res);
         dq_close(s);
         return -1;
