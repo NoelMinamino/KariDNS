@@ -112,6 +112,21 @@ static void *test_rcu_hold_thread(void *arg) {
   rcu_aux_read_unlock();
   return NULL;
 }
+/* TEST ONLY (as xfr-delay): `karictl crash-test <kind>` ends the Backend the way the name says, on the control thread, inside the sandbox
+ * (tests/run_restart_crash_record_test.sh).  Returns only for a word it does not know (and for `trap` in a build without the sandbox). */
+static int test_crash_deep(volatile int *p) {
+  volatile int here[256];
+  here[0] = *p + 1;
+  return here[0] == 0 ? 0 : test_crash_deep(here) + here[0];
+}
+static void test_crash(const char *kind) {
+  volatile int zero = 0;
+  if (strcmp(kind, "segv") == 0) *(volatile int *)(uintptr_t)(0x10 + zero) = 1;
+  else if (strcmp(kind, "abort") == 0) abort();
+  else if (strcmp(kind, "overflow") == 0) zero = test_crash_deep(&zero);
+  else if (strcmp(kind, "trap") == 0) (void)open("/etc/passwd", O_RDONLY | O_CLOEXEC);      /* (a Capsicum violation: SIGTRAP, TRAP_CAP) */
+  else if (strcmp(kind, "exit") == 0) backend_exit(3);
+}
 static bool test_rcu_hold(uint32_t ms) {
   pthread_t t;
   atomic_store_explicit(&g_test_rcu_hold_in, 0, memory_order_relaxed);
@@ -319,6 +334,7 @@ STATIC_TEST void collect_restart_only_changes(const server_config_t *o, const se
   if (o->router_threads != n->router_threads) append_list_item(buf, sz, "router-threads");
   if (o->worker_threads != n->worker_threads) append_list_item(buf, sz, "worker-threads");
   if (o->udp_receive != n->udp_receive) append_list_item(buf, sz, "udp-receive");
+  if (o->restart_on_crash != n->restart_on_crash) append_list_item(buf, sz, "restart-on-crash");
   if (o->control.enabled != n->control.enabled || str_differs(o->control.socket_path, n->control.socket_path) ||
       o->control.has_allow_gid != n->control.has_allow_gid || (n->control.has_allow_gid && o->control.allow_gid != n->control.allow_gid))
     append_list_item(buf, sz, "control-channel socket / allow-group");
@@ -2091,6 +2107,7 @@ void *control_thread_func(void *arg) {
               (void)ctl_send_all(cfd, reply, (size_t)rlen);
             } else if (strcmp(cmd, "stop") == 0) {
               syslog(LOG_NOTICE, "[Control] Received stop command");
+              backend_note_stop();   /* 0.8 A4: before router 0 ends on the message below */
               udp_ipc_t msg;
               memset(&msg, 0, sizeof(msg));
               msg.sock_fd_idx = -2;
@@ -2560,6 +2577,10 @@ void *control_thread_func(void *arg) {
               if (end && end != arg && *end == '\0' && ms > 0 && ms <= 120000 && test_rcu_hold((uint32_t)ms))
                 (void)ctl_send_all(cfd, "OK\n", 3);
               else (void)ctl_send_all(cfd, "ERROR bad hold\n", 15);
+            } else if (strcmp(cmd, "crash-test") == 0 && arg) {
+              /* TEST ONLY (as evict): a crash of the Backend (test_crash()) */
+              test_crash(arg);
+              (void)ctl_send_all(cfd, "ERROR no crash\n", 15);
 #endif
             } else if (strcmp(cmd, "trace") == 0 || strcmp(cmd, "notrace") == 0) {
               char treply[128];

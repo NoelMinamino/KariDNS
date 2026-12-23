@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-21" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-23" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -21,11 +21,12 @@ memory arenas.
 \fBManager (Supervisor) Process\fR: The process started by the administrator. It
 parses the configuration, performs the startup checks, forks the other processes
 and supervises them: if any child exits, all children are stopped and the
-manager exits. The exceptions are \fBkaridns\-dbloader\fR (the database loader,
-see \fBdatabase { ... }\fR below) and, since 0.6.2, the plugins of \fBtype
-program\fR zones (PROGRAM ZONE PLUGINS): they are restarted after 1 s, 2 s, 4
-s ... 60 s while the Backend keeps answering. \fBSIGHUP\fR is forwarded to the
-backend.
+manager exits, or starts the server again after a crash (\fBrestart\-on\-crash
+yes;\fR, see "Crashes: restart and crash record"). The exceptions are
+\fBkaridns\-dbloader\fR (the database loader, see \fBdatabase { ... }\fR below)
+and, since 0.6.2, the plugins of \fBtype program\fR zones (PROGRAM ZONE
+PLUGINS): they are restarted after 1 s, 2 s, 4 s ... 60 s while the Backend
+keeps answering. \fBSIGHUP\fR is forwarded to the backend.
 .IP \(bu 2
 \fBFrontend Router Processes\fR: Send every UDP reply, and the NOTIFY messages
 (router 0). The manager creates every UDP socket, as root and before any process
@@ -389,6 +390,54 @@ Traditional \fBchroot\fR is not implemented; filesystem and system call
 sandboxing is enforced via FreeBSD native \fBCapsicum\fR (\fBcap_enter(2)\fR
 capability mode) in the backend worker process.
 .RE
+.SS Crashes: restart and crash record
+\fBRestart (0.8).\fR With \fBoptions { restart\-on\-crash yes; }\fR the manager
+starts the server again when the Backend, a router or the connect broker
+crashes: when it is killed by a signal other than \fBSIGKILL\fR, \fBSIGTERM\fR
+and \fBSIGINT\fR, or ends with an exit status other than 0. An exit status other
+than 0 of one of them while the server is still starting counts in the same way,
+also for the limit of 5 restarts. The other children are stopped first, as on
+every other end. The manager then waits 1 second and runs its own program again
+(\fBexec\fR): the PID stays the same, so \fBservice karidns stop\fR and the PID
+file keep working, also while it waits; \fBSIGTERM\fR or \fBSIGINT\fR ends the
+wait at once. The second restart within 10 minutes waits 2 seconds, then 4, 8
+and 16. A sixth crash within 10 minutes ends the server with an error in the log
+and an exit status other than 0.
+.IP \(bu 2
+The server is not started again after a \fBSIGKILL\fR (\fBkill \-9\fR, or the
+kernel when memory runs out), after \fBkarictl stop\fR, and after a
+\fBSIGTERM\fR or \fBSIGINT\fR to any of its processes.
+.IP \(bu 2
+A restart is a new start: the configuration file and the zone files are read
+again. When they changed since the last start, the changes are used; when the
+configuration has an error, the server stays down. \fBThe changes of dynamic
+updates (RFC 2136) are lost\fR, as they are only in memory. The program file is
+the one at the same path: after an upgrade of the package it is the new version.
+.IP \(bu 2
+\fBkaridns\-dbloader\fR and the plugins of \fBtype program\fR zones are
+restarted alone, with or without this option.
+.PP
+\fBCrash record (0.8).\fR When one of these processes crashes with
+\fBSIGSEGV\fR, \fBSIGBUS\fR, \fBSIGILL\fR, \fBSIGFPE\fR, \fBSIGABRT\fR or
+\fBSIGTRAP\fR (this includes a system call that the Capsicum sandbox forbids),
+the manager writes the file \fBkaridns.crash\fR, with or without
+\fBrestart\-on\-crash\fR, and logs its path with one line of what is in it. The
+file goes to \fBoptions { directory }\fR; without one, to the directory of the
+PID file; without either, to the working directory. The user who started the
+server must be able to write there; if not, the log has the line only. The
+directory is opened once, when the server starts. The mode is 0600, and the nine
+records before it are kept as \fBkaridns.crash.1\fR (the newest) to
+\fBkaridns.crash.9\fR.
+.PP
+The record names the version, the time, the process and the thread (see "Thread
+names"), the signal with its code and address, the place in the program as
+\fBmodule+offset\fR, the CPU registers, and up to 32 code addresses found on the
+stack. It has no other contents of the memory: words of the stack that are not
+code addresses are left out. The registers are printed as they were and may hold
+a few octets of the data at work, so read a record before you publish
+it. \fBaddr2line \-f \-e /usr/local/sbin/karidns 0x<offset>\fR turns an offset
+into a function, for the same build. Like any program, the server also leaves a
+core file when the system allows it.
 .SS Running as a non-root user
 \fBkaridns\fR does not have to be started as root. There are two supported ways
 to run it:
@@ -1963,7 +2012,8 @@ details, see \fBKariDNS: Client Geolocation & Subnet Steering Guide\fR.
 \fB1\fR
 The server did not start or stopped on an error: the configuration file cannot
 be read or has errors, a port, log file, PID file or control socket cannot be
-opened, or the server could not carry on.
+opened, or the server could not carry on. A server that ended because a child
+process was killed by signal \fIn\fR exits with 128 + \fIn\fR.
 .TP 8
 \fB2\fR
 Usage error: no configuration file was given, or the value of \fB\-p\fR is a
@@ -2054,6 +2104,10 @@ The built-in \fBdefault_debug\fR channel (BIND's \fBnamed.run\fR), in \fBoptions
 { directory }\fR: created at the start, written while the debug level
 (\fB\-d\fR, \fBkarictl trace\fR) is above 0. Not made without a directory. See
 \fBlogging { ... }\fR.
+.TP 8
+\fB<directory>/karidns.crash\fR, \fBkaridns.crash.1\fR ... \fBkaridns.crash.9\fR
+The crash records (see "Crashes: restart and crash record"), in \fBoptions {
+directory }\fR, else in the directory of the PID file.
 .TP 8
 \fB/usr/local/libexec/karidns\-dbloader\fR
 The database loader (the packages \fBkaridns\-sqlite3\fR,
