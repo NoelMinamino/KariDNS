@@ -6,6 +6,9 @@
 # instances on the host (another working copy, a long-running server) must
 # survive a test run.
 
+# The configuration files a test writes may not be writable by the group (karidns-webadmin and karidns-signer refuse them): Ubuntu gives people the umask 0002.
+umask 022
+
 # The servers a test starts write nothing to the host's system log (0.7 M4): with KARIDNS_NOSYSLOG=1 karidns prints what it would give
 # syslog(3) on its stderr only, in the form of the LOG_PERROR copy it prints anyway ("KariDNS <pid> - - <text>"), so a test that reads the
 # stderr of a foreground server sees the same lines.  A test that reads the system log on purpose sets KARIDNS_NOSYSLOG=0 after sourcing
