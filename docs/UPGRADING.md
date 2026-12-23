@@ -35,6 +35,24 @@ check (6). Section 6 also has the roll back.
   `IF NOT EXISTS` would skip; drop it with `DROP INDEX IF EXISTS karidns_auth.audit_log_xid_idx` and run the statement again.
 - **New RSA keys** have 2048 to 4096 bits: a request for another size fails (the API refuses it).
 
+## From 0.7.1 to 0.7.2
+
+Only the Linux `dag` deb and tarball change. A server of 0.7.1 gains nothing from 0.7.2; the configuration, the zone store and the database stay as they are.
+
+The files of every earlier `dag` deb belong to uid 1001, not to root: a local user with that number (`getent passwd 1001`) could change the programs.
+On Debian and Ubuntu remove the old package and install the new one:
+
+```sh
+dpkg --verify dag                            # a line with a 5 for /usr/bin/dag or /usr/bin/dnsqps: the program was changed
+sudo apt-get purge dag
+sudo rm -rf /usr/share/doc/dag               # its directory, if anything is left in it
+sudo apt-get install ./dag_0.7.2_amd64.deb   # arm64: dag_0.7.2_arm64.deb
+```
+
+Do not only `chown` the files: a program that was changed would then be root's. If one was changed and root ran it, treat the whole system as compromised.
+
+A tarball that root unpacked and that is used in place: delete the directory and unpack the new one. Files copied with `sudo cp` belong to root.
+
 ## From 0.7.0 to 0.7.1
 
 Install the packages and restart; the configuration, the zone store and the database stay as they are. What an operator notices:
@@ -180,7 +198,7 @@ karictl status; karictl ipcstats; karictl store; karictl dbstatus
 ```
 
 `ipc.dropped.total` stays near 0, `store.reserve.refused` is 0; watch the log for `[IPC]`, `[Network]`, `[Store]` warnings and
-`[Zone] secondary-expired:` lines for a day, and compare the `memory sizing:` line of `karictl dbstatus` with `memory-limit`.
+`secondary-expired:` lines for a day, and compare the `memory sizing:` line of `karictl dbstatus` with `memory-limit`.
 
 **Rolling back to 0.6**: `pkg add -f` the 0.6.2 packages (`karictl` and `karidns` of one release). Remove from the configuration what 0.6
 does not know, or it refuses to start: `store-*` (`store-align`, `store-table-memory` too), `zone-store`, `router-threads`, `worker-threads`,

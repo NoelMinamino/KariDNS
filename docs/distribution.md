@@ -14,10 +14,10 @@ Report problems with a package as an issue at <https://github.com/NoelMinamino/K
 |---|---|---|---|
 | **FreeBSD** 14.x / 15.x (amd64), 15.x (aarch64) | `karidns-?.?.?-FreeBSD-14-amd64.pkg`, `karidns-?.?.?-FreeBSD-15-amd64.pkg`, `karidns-?.?.?-FreeBSD-15-aarch64.pkg` (FreeBSD 14 is amd64 only; the aarch64 packages are built by hand on a FreeBSD 15 arm64 host and attached to a release when they are ready, so a release may have none); with a database loader: `karidns-sqlite3-?.?.?-FreeBSD-14-amd64.pkg`, `karidns-postgresql-...`, `karidns-db-...`, each for FreeBSD 14 and 15 amd64 and, when published, FreeBSD 15 aarch64 (see [§2.5](#25-packages-with-the-database-loader)); the daemons on top of a database package: `karidns-signer-...` ([§2.6](#26-the-signer-package)) and `karidns-webadmin-...` ([§2.7](#27-the-webadmin-package)); for a WebAdmin host without the server `karidns-tools-...` ([§2.8](#28-the-tools-package)) | `karidns`, `karictl`, `karicheck`, `karidns-tapstat`, `dag`, sample configs, rc.d script, manual pages and manuals (database packages: `karidns-dbloader`, `karidns-zone` and the SQL files) | `pkg add` |
 | **Linux (RPM)** RHEL 9 / Rocky / AlmaLinux / Fedora (x86_64) | `dag-?.?.?-1.el9.x86_64.rpm` | `dag`, `dnsqps`, `dnsherd`, `dag(1)`, `dnsqps(1)`, `dnsherd(1)` | `dnf install` / `rpm -ivh` |
-| **Linux (DEB)** Ubuntu / Debian (amd64) | `dag_?.?.?_amd64.deb` | `dag`, `dnsqps`, `dnsherd`, `dag(1)`, `dnsqps(1)`, `dnsherd(1)` | `dpkg -i` |
+| **Linux (DEB)** Ubuntu / Debian (amd64) | `dag_?.?.?_amd64.deb` | `dag`, `dnsqps`, `dnsherd`, `dag(1)`, `dnsqps(1)`, `dnsherd(1)` | `apt-get install ./dag_...deb` |
 | **Linux (RPM)** RHEL 9 / Rocky / AlmaLinux / Fedora (aarch64) | `dag-?.?.?-1.el9.aarch64.rpm` | as the x86_64 rpm | `dnf install` / `rpm -ivh` |
-| **Linux (DEB)** Ubuntu / Debian (arm64) | `dag_?.?.?_arm64.deb` | as the amd64 deb | `dpkg -i` |
-| **Ubuntu 24.04, the WebAdmin** (amd64, arm64; from 0.8) | `karidns-tools_?.?.?_amd64.deb`, `karidns-webadmin_?.?.?_amd64.deb`, and `..._arm64.deb` | `karidns-zone`, `karicheck`, the SQL files; the WebAdmin service with its systemd unit; manual pages ([§3.4](#34-the-webadmin-on-ubuntu-2404)) | `apt-get install` |
+| **Linux (DEB)** Ubuntu / Debian (arm64) | `dag_?.?.?_arm64.deb` | as the amd64 deb | `apt-get install ./dag_...deb` |
+| **Debian 13, Ubuntu 24.04 and 26.04, the WebAdmin** (amd64, arm64; from 0.8) | `karidns-tools_?.?.?_amd64.deb`, `karidns-webadmin_?.?.?_amd64.deb`, and `..._arm64.deb` | `karidns-zone`, `karicheck`, the SQL files; the WebAdmin service with its systemd unit; manual pages ([§3.4](#34-the-webadmin-on-debian-and-ubuntu)) | `apt-get install` |
 | **Linux (Generic)** aarch64 | `dag-?.?.?-linux-aarch64.tar.gz` | as the x86_64 tarball | Extract & copy to `/usr/local/bin` |
 | **Linux (Generic)** x86_64 | `dag-?.?.?-linux-x86_64.tar.gz` | `dag`, `dnsqps`, `dnsherd` (standalone binaries), `dag.1`, `dnsqps.1`, `dnsherd.1` | Extract & copy to `/usr/local/bin` |
 | **macOS** Apple Silicon (arm64) | `dag-?.?.?-macos-arm64.dmg`, `dag-?.?.?-macos-arm64.tar.gz` | `dag`, `dnsqps`, `dnsherd` (arm64 binaries), `dag.1`, `dnsqps.1`, `dnsherd.1` | Mount DMG / extract tarball |
@@ -185,7 +185,7 @@ So with files: `pkg add` the 0.7 database package first, then the signer (and th
 
 ## 3. Linux Installation (`dag`)
 
-The RPM is built in a Rocky Linux 9 container (glibc 2.34); the DEB and the tarball are built on the Ubuntu release runner. The aarch64 (arm64) packages are built the same way, natively on GitHub's ARM runner (`ubuntu-24.04-arm`); the file names carry `aarch64` (tarball, rpm) or `arm64` (deb) instead of `x86_64`/`amd64`.
+The RPM is built in a Rocky Linux 9 container (glibc 2.34); the DEB and the tarball are packed on an Ubuntu 24.04 runner from the same programs, which need OpenSSL 3.0 or newer. The aarch64 (arm64) packages are built the same way, natively on GitHub's ARM runner (`ubuntu-24.04-arm`); the file names carry `aarch64` (tarball, rpm) or `arm64` (deb) instead of `x86_64`/`amd64`.
 
 ### 3.1 RPM-based (RHEL 9, Rocky Linux 9, AlmaLinux 9, Fedora)
 ```sh
@@ -198,7 +198,7 @@ sudo rpm -ivh dag-?.?.?-1.el9.x86_64.rpm
 ### 3.2 DEB-based (Ubuntu, Debian)
 ```sh
 curl -LO https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/dag_?.?.?_amd64.deb
-sudo dpkg -i dag_?.?.?_amd64.deb
+sudo apt-get install ./dag_?.?.?_amd64.deb          # apt brings the libraries it needs
 ```
 
 ### 3.3 Tarball (Generic Linux)
@@ -209,16 +209,24 @@ tar -xzf dag-?.?.?-linux-x86_64.tar.gz
 sudo cp dag-?.?.?/dag dag-?.?.?/dnsqps dag-?.?.?/dnsherd /usr/local/bin/
 ```
 
-### 3.4 The WebAdmin on Ubuntu 24.04
+### 3.4 The WebAdmin on Debian and Ubuntu
 
-Two packages for a host that runs [`karidns-webadmin`](karidns-webadmin.md) apart from the DNS servers, amd64 and arm64, from 0.8. **The DNS server and its database loader are for FreeBSD only.**
+Two packages for a host that runs [`karidns-webadmin`](karidns-webadmin.md) apart from the DNS servers, amd64 and arm64, from 0.8. **The DNS server and its database loader are for FreeBSD only.** One file per architecture serves all the supported systems:
+
+| System | Node.js in its archive (the package needs >= 22.13) |
+|---|---|
+| Ubuntu 24.04 | 18: install a newer one first |
+| Ubuntu 26.04 | 22.22 (`universe`): `apt-get` installs it with the package |
+| Debian 13 | 20: install a newer one first |
+
+Debian 12 is not supported by these packages (its glibc is older than the one they need), and there is no package for RHEL and its relatives.
 
 | Package | Holds | Depends on |
 |---|---|---|
 | `karidns-tools` | `/usr/bin/karidns-zone` (SQLite3 and PostgreSQL), `/usr/bin/karicheck`, their manual pages, `/usr/share/karidns/db/*.sql` | `libssl3t64`, `libsqlite3-0`, `libpq5`, `libidn2-0` |
 | `karidns-webadmin` | `/usr/lib/karidns-webadmin/`, `/usr/sbin/karidns-webadmin` (wrapper), `karidns-webadmin.service`, `/etc/karidns/karidns-webadmin.conf` (a conffile), the manual page and the manuals | `karidns-tools` of the same version or newer, `nodejs (>= 22.13)`, `adduser` |
 
-**Install Node.js first**: Ubuntu 24.04 has 18. Node.js is not in the package, so that its security updates come from where you take it: the NodeSource repository, or as the alternative the official tarball made into a small package. The commands are in [karidns-webadmin(8)](karidns-webadmin.md#nodejs-on-ubuntu), "UBUNTU". Then:
+**Install Node.js first** on Ubuntu 24.04 and Debian 13. Node.js is not in the package, so that its security updates come from where you take it: the NodeSource repository, or as the alternative the official tarball made into a small package. The commands are in [karidns-webadmin(8)](karidns-webadmin.md#nodejs-on-debian-and-ubuntu), "DEBIAN AND UBUNTU". Then:
 
 ```sh
 B=https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?
@@ -231,7 +239,7 @@ sudo systemctl enable --now karidns-webadmin
 
 The installation makes the user `karidns-webadmin` and `/var/lib/karidns-webadmin` (0700) and neither enables nor starts the service. An upgrade keeps your configuration and restarts the service only when it runs. `apt-get remove` keeps the configuration and `/var/lib/karidns-webadmin`; `apt-get purge` deletes both, the keys and SQLite3 databases in that directory with it, and leaves the user and the files you made in `/etc/karidns`. `karicheck db` does not work here (it needs `karidns-dbloader`). The multi-server mode (`mode = stateless`) needs `karidns-ctrl` to ask the servers, which is not in these packages.
 
-`packaging/linux/build_webadmin_deb.sh [--no-build] [version] [output_dir]` builds both on Ubuntu 24.04, as an ordinary user. The libraries they are linked with are those of 24.04: other releases of Ubuntu and Debian are not tested.
+`packaging/linux/build_webadmin_deb.sh [--no-build] [version] [output_dir]` builds both on Ubuntu 24.04, as an ordinary user. The libraries they are linked with are those of 24.04; the release build installs and uses the same files on Ubuntu 26.04 and Debian 13 too. Other releases of Ubuntu and Debian are not tested.
 
 ---
 

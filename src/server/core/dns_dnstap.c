@@ -85,7 +85,7 @@ static bool dnstap_limit_rights(int sock) {
     cap_rights_t rights;
     cap_rights_init(&rights, CAP_READ, CAP_RECV, CAP_WRITE, CAP_SEND, CAP_EVENT, CAP_GETSOCKOPT, CAP_SETSOCKOPT, CAP_FCNTL, CAP_SHUTDOWN);
     if (cap_rights_limit(sock, &rights) != 0 && errno != ENOSYS) {
-        syslog(LOG_ERR, "[dnstap] cap_rights_limit on the dnstap socket failed: %s", strerror(errno));
+        syslog(LOG_ERR, "[dnstap] (start.sandbox) cap_rights_limit on the dnstap socket failed: %s", strerror(errno));
         return false;
     }
 #else

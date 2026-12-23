@@ -197,7 +197,7 @@ static bool notify_sign(notify_pending_t *p) {
   p->prev_mac_len = p->req_mac_len;
   size_t mac_len = 0;
   if (tsig_sign_packet(p->pkt, &len, NOTIFY_PKT_MAX, &key, 0, p->req_mac, &mac_len, NULL, 0, false) != 0) {
-    syslog(LOG_ERR, "[Notify] zone '%s': failed to TSIG-sign NOTIFY with key '%s'", p->domain, p->key_name);
+    syslog(LOG_ERR, "[Notify] (notify.failed) zone '%s': failed to TSIG-sign NOTIFY with key '%s'", p->domain, p->key_name);
     ok = false;
   } else {
     p->req_mac_len = mac_len;
@@ -246,7 +246,7 @@ static const char *notify_tsig_why(int tv) {
 
 /* An answer that was accepted: log it (the same words over UDP and TCP) */
 static void notify_log_answer(const notify_pending_t *p, const char *a, unsigned rcode, const char *via) {
-  if (rcode != 0) syslog(LOG_WARNING, "[Notify] zone '%s': %s answered NOTIFY%s with rcode %u", p->domain, a, via, rcode);
+  if (rcode != 0) syslog(LOG_WARNING, "[Notify] (notify.failed) zone '%s': %s answered NOTIFY%s with rcode %u", p->domain, a, via, rcode);
   else syslog(LOG_INFO, "[Notify] zone '%s': NOTIFY acknowledged by %s%s", p->domain, a, via);
 }
 
@@ -403,7 +403,7 @@ static void *notify_tcp_thread(void *arg) {
       break;
     }
     if (attempt < job->tries) syslog(LOG_NOTICE, "[Notify] zone '%s': NOTIFY to %s over TCP failed: %s: retrying over TCP", p->domain, a, why);
-    else syslog(LOG_WARNING, "[Notify] zone '%s': NOTIFY to %s over TCP failed: %s", p->domain, a, why);
+    else syslog(LOG_WARNING, "[Notify] (notify.failed) zone '%s': NOTIFY to %s over TCP failed: %s", p->domain, a, why);
   }
   OPENSSL_cleanse(job, sizeof(*job));   /* (job->p holds the TSIG secret, as every other holder of a notify_pending_t wipes it) */
   free(job);
@@ -420,7 +420,7 @@ static int notify_tcp_start(const notify_pending_t *p) {
   notify_tcp_job_t *job = malloc(sizeof(*job));
   if (!job) {
     atomic_fetch_sub_explicit(&g_notify_tcp_active, 1, memory_order_acq_rel);
-    syslog(LOG_ERR, "[Notify] zone '%s': out of memory; NOTIFY over TCP not sent", p->domain);
+    syslog(LOG_ERR, "[Notify] (notify.failed) zone '%s': out of memory; NOTIFY over TCP not sent", p->domain);
     return -1;
   }
   job->p = *p;
@@ -436,7 +436,7 @@ static int notify_tcp_start(const notify_pending_t *p) {
     OPENSSL_cleanse(job, sizeof(*job));   /* (job->p holds the TSIG secret, as every other holder of a notify_pending_t wipes it) */
     free(job);
     atomic_fetch_sub_explicit(&g_notify_tcp_active, 1, memory_order_acq_rel);
-    syslog(LOG_ERR, "[Notify] zone '%s': cannot start a thread; NOTIFY over TCP not sent", p->domain);
+    syslog(LOG_ERR, "[Notify] (notify.failed) zone '%s': cannot start a thread; NOTIFY over TCP not sent", p->domain);
     return -1;
   }
   return 1;

@@ -6783,6 +6783,7 @@ static void test_klog_categories_levels_lines(void) {
         { "[Backend] x", LOGC_GENERAL }, { "[Frontend 2] x", LOGC_GENERAL }, { "[Core] x", LOGC_GENERAL }, { "[Startup] x", LOGC_GENERAL },
         { "[Broker] x", LOGC_GENERAL }, { "[IPC] x", LOGC_GENERAL }, { "[EpochRCU] x", LOGC_GENERAL }, { "[GC] x", LOGC_GENERAL },
         { "[Logging] x", LOGC_GENERAL }, { "[Plugin] x", LOGC_GENERAL }, { "[Alias] x", LOGC_GENERAL }, { "[Forward] x", LOGC_GENERAL },
+        { "[Zone] (zone.load.parse) x", LOGC_ZONELOAD }, { "[AXFR] (xfr.failed) x", LOGC_XFER_IN }, { "[Config] (conf.reload.failed) x", LOGC_CONFIG },   /* an error code changes nothing */
         { "[Notify]", LOGC_NOTIFY },                       /* the prefix is all there is */
         { "[%s] dropped", LOGC_GENERAL },                  /* a prefix made at run time */
         { "[Unknown] x", LOGC_GENERAL }, { "[Notifyxxxxxxxxxxxxxxxxxxxxxx] x", LOGC_GENERAL }, { "no prefix", LOGC_GENERAL }, { "[", LOGC_GENERAL },
@@ -6978,7 +6979,7 @@ static void test_klog_site_rate(void) {
     for (int attempt = 0; attempt < 5; attempt++) {
         klog_sites_reset();
         t0 = time(NULL);
-        for (int i = 0; i < 25; i++) kdns_syslog(LOG_ERR, "[Worker] counted on the query path %d", i);
+        for (int i = 0; i < 25; i++) kdns_syslog(LOG_ERR, "[Plugin] (program.ended) a line of the query path that is counted, with its code %d", i);
         if (time(NULL) == t0) break;
         t0 = 0;
     }
@@ -6986,7 +6987,7 @@ static void test_klog_site_rate(void) {
     logev_set_thread_sink(NULL, NULL);
     klog_sites_flush((int64_t)t0 + 1);
     char *s = klog_slurp(p);
-    assert(strstr(s, "error: [Logging] 5 line(s) like \"[Worker] counted on the query path 0\" suppressed by the rate limit of 20 per second\n"));
+    assert(strstr(s, "error: [Logging] 5 line(s) like \"[Plugin] (program.ended) a line of the query path that is counted, with its code 0\" suppressed by the rate limit of 20 per second\n"));
     free(s);
     assert(klog_lines(p) == 2501);
     /* no drainer: a line of the query path is written at once (before the logger thread runs, after it ended) */

@@ -25,7 +25,7 @@
 # 16. zone-store none: no store; a config-only server: the store is made, Capsicum on, no ECAPMODE
 # 17. secondary-stale-max: EDE 3 up to the limit, then SERVFAIL + EDE 24 and the stale-limit ERROR
 # R1. (P4) the settings the primary sent are kept in settings.dat: in force at once after a restart, no whole transfer; R2 when the cap is reached (KARIDNS_TEST_XFR_RX_CAP)
-# D9. the `[Zone] secondary-expired:` lines (expired, still-expired, refreshed, summary above 20 zones)
+# D9. the `[Zone] (zone.expired) secondary-expired:` lines (expired, still-expired, refreshed, summary above 20 zones)
 set -eu
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -301,7 +301,7 @@ pass "R1: the settings the primary sent are restored with the copy (in force wit
 q exp.test SOA
 grep -q "status: SERVFAIL" "$W/q.txt" && grep -q "EDE: 24" "$W/q.txt" || fail "2a: exp.test expired while stopped is not SERVFAIL + EDE 24 at once"
 # (the line is the tick's, not the restore thread's: it comes at the first tick after the restore, through the rate limit of the event lines)
-kari_wait_log "$W/s.log" "\[Zone\] secondary-expired: expired zone 'exp.test.' view '[^']*' expired while stopped at" 5 || fail "D9: no 'expired while stopped' line"
+kari_wait_log "$W/s.log" "\[Zone\] (zone.expired) secondary-expired: expired zone 'exp.test.' view '[^']*' expired while stopped at" 5 || fail "D9: no 'expired while stopped' line"
 pass "2a: a zone that expired while stopped answers SERVFAIL + EDE 24 from the first query"
 # (P4, 4.5) karictl status counts it (the gauge of the tick's walk: waited for)
 i=0; until ctl status | grep -q "^secondaries expired: 1 (0 serving stale, 1 SERVFAIL)$"; do i=$((i + 1)); [ "$i" -lt 50 ] || { ctl status | grep "secondaries expired"; fail "status: no 'secondaries expired: 1 (0 serving stale, 1 SERVFAIL)'"; }; sleep 0.2; done

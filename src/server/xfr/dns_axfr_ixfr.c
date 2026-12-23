@@ -1298,12 +1298,12 @@ int zone_limits_gate(zone_db_entry_t *entry, zone_arena_t *builder, const char *
   rcu_aux_read_unlock();
   if (!lim.max_records && !lim.max_per_type && !lim.max_types_per_name && !lim.max_zone_ttl) return 0;
   if ((lim.max_per_type || lim.max_types_per_name) && build_zone_index(builder, true) != 0) {
-    syslog(LOG_ERR, "[Zone] Memory allocation failed while checking the limits of '%s' after %s", entry->domain, what);
+    syslog(LOG_ERR, "[Zone] (zone.load.memory) Memory allocation failed while checking the limits of '%s' after %s", entry->domain, what);
     return -1;
   }
   char lim_err[320];
   if (zone_arena_check_limits(builder, &lim, lim_err, sizeof(lim_err)) < 0) {
-    syslog(LOG_ERR, "[Zone] zone '%s' not installed after %s: %s", entry->domain, what, lim_err);
+    syslog(LOG_ERR, "[Zone] (zone.load.limit) zone '%s' not installed after %s: %s", entry->domain, what, lim_err);
     return -1;
   }
   return 0;
@@ -1318,7 +1318,7 @@ static int limits_gate_image(const server_config_t *cfg, const zone_config_t *zc
   char lim_err[320];
   const int lr = zone_image_check_limits(img, &lim, lim_err, sizeof(lim_err));
   if (lr != 0) {
-    syslog(LOG_ERR, "[Zone] zone '%s' not installed after %s: %s", domain, what, lim_err);
+    syslog(LOG_ERR, "[Zone] (zone.load.limit) zone '%s' not installed after %s: %s", domain, what, lim_err);
     return lr;                                   /* -1 refused, -2 out of memory (a caller may try again later) */
   }
   return 0;
@@ -1353,7 +1353,7 @@ int zone_install_builder(zone_db_entry_t *entry, zone_arena_t *builder, const ch
 
   zone_arena_shrink_records(builder);
   if (build_zone_index(builder, true) != 0) {
-    syslog(LOG_ERR, "[Zone] Memory allocation failed while building index after %s for '%s'", what, entry->domain);
+    syslog(LOG_ERR, "[Zone] (zone.load.memory) Memory allocation failed while building index after %s for '%s'", what, entry->domain);
     return -1;
   }
   if (zone_limits_gate(entry, builder, what) != 0) return -1;
@@ -1361,13 +1361,13 @@ int zone_install_builder(zone_db_entry_t *entry, zone_arena_t *builder, const ch
   /* S5 B-1: 応答を作る側が読むイメージ。公開の直前に 1 回だけ作る。作れなければ索引を作れなかったときと同じく捨てる */
   builder->image = zone_image_freeze(builder, entry->domain);
   if (!builder->image) {
-    syslog(LOG_ERR, "[Zone] Failed to build the zone image after %s for '%s'", what, entry->domain);
+    syslog(LOG_ERR, "[Zone] (zone.load.memory) Failed to build the zone image after %s for '%s'", what, entry->domain);
     return -1;
   }
   zone_arena_free_builder(builder);
   zone_version_t *standby = zone_version_new(builder);
   if (!standby) {
-    syslog(LOG_ERR, "[Zone] Out of memory publishing the zone after %s for '%s'", what, entry->domain);
+    syslog(LOG_ERR, "[Zone] (zone.load.memory) Out of memory publishing the zone after %s for '%s'", what, entry->domain);
     return -1;
   }
   zone_install_version(entry, standby, cur_active, keep_prev);
@@ -1461,7 +1461,7 @@ int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
       bool expired = false;
       uint32_t budget = xfr_read_budget(time(NULL), session->deadline, session->idle_secs, &expired);
       if (expired) {
-        syslog(LOG_ERR, "[AXFR] zone '%s': giving up the transfer: it took longer than max-transfer-time-in", entry->domain);
+        syslog(LOG_ERR, "[AXFR] (xfr.limit) zone '%s': giving up the transfer: it took longer than max-transfer-time-in", entry->domain);
         if (unsigned_msgs) free(unsigned_msgs);
         zone_arena_destroy(&tmp_arena);
         return -1;
@@ -1475,9 +1475,9 @@ int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
     int ret = read_dns_tcp_message(tcp_fd, stream_ctx, &msg, &msg_len);
     if (ret < 0 || ret == 0) {
       if (session->deadline && time(NULL) >= session->deadline)   /* gave up inside a message: the primary was still sending */
-        syslog(LOG_ERR, "[AXFR] zone '%s': giving up the transfer: it took longer than max-transfer-time-in", entry->domain);
+        syslog(LOG_ERR, "[AXFR] (xfr.limit) zone '%s': giving up the transfer: it took longer than max-transfer-time-in", entry->domain);
       else if (session->idle_secs && ret == 0) /* the read timed out (SO_RCVTIMEO): read_dns_tcp_message() reports EAGAIN as 0 */
-        syslog(LOG_ERR, "[AXFR] zone '%s': giving up the transfer: no data for %u seconds (max-transfer-idle-in / max-transfer-time-in)",
+        syslog(LOG_ERR, "[AXFR] (xfr.limit) zone '%s': giving up the transfer: no data for %u seconds (max-transfer-idle-in / max-transfer-time-in)",
                entry->domain, cur_rcvtimeo);
       if (unsigned_msgs) free(unsigned_msgs);
       zone_arena_destroy(&tmp_arena);
@@ -1485,7 +1485,7 @@ int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
     }
     total_bytes += msg_len;
     if (session->max_bytes && total_bytes > session->max_bytes) {
-      syslog(LOG_ERR, "[AXFR] zone '%s': rejecting transfer: more than %llu bytes received (max-zone-bytes)", entry->domain,
+      syslog(LOG_ERR, "[AXFR] (xfr.limit) zone '%s': rejecting transfer: more than %llu bytes received (max-zone-bytes)", entry->domain,
              (unsigned long long)session->max_bytes);
       if (unsigned_msgs) free(unsigned_msgs);
       zone_arena_destroy(&tmp_arena);
@@ -1501,10 +1501,10 @@ int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
         int tv = tsig_verify_packet(msg, msg_len, tsig_key, prior_mac_len > 0 ? prior_mac : NULL, prior_mac_len,
                                     NULL, 0, false, err_mac, &err_mac_len);
         if (tv == 16 || tv == 17)
-          syslog(LOG_WARNING, "[AXFR] zone '%s': the primary rejected our TSIG key '%s' (%s)", entry->domain,
+          syslog(LOG_WARNING, "[AXFR] (xfr.tsig) zone '%s': the primary rejected our TSIG key '%s' (%s)", entry->domain,
                  tsig_key->name ? tsig_key->name : "", dns_tsig_error_name((uint16_t)tv));
         else if (tv != 0)
-          syslog(LOG_WARNING, "[AXFR] zone '%s': the error response is not signed with key '%s'", entry->domain,
+          syslog(LOG_WARNING, "[AXFR] (xfr.tsig) zone '%s': the error response is not signed with key '%s'", entry->domain,
                  tsig_key->name ? tsig_key->name : "");
       }
       if (unsigned_msgs) free(unsigned_msgs);
@@ -1515,7 +1515,7 @@ int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
       bool has_tsig = packet_has_tsig(msg, msg_len);
       if (!has_tsig) {
         if (!is_subsequent) {
-          syslog(LOG_ERR, "[AXFR] First message missing TSIG");
+          syslog(LOG_ERR, "[AXFR] (xfr.tsig) First message missing TSIG");
           if (unsigned_msgs) free(unsigned_msgs);
           zone_arena_destroy(&tmp_arena);
           return -1;
@@ -1523,7 +1523,7 @@ int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
         if (++unsigned_run > XFR_TSIG_UNSIGNED_MAX) {
           /* I2, RFC 8945 §5.3.1: "MUST accept up to 99 intermediary messages without a TSIG"; a primary that signs less
            * often is not verifiable, "it SHOULD assume the connection has been hijacked, and it SHOULD close the connection" */
-          syslog(LOG_ERR, "[AXFR] zone '%s': rejecting transfer: more than %u messages in a row without a TSIG (RFC 8945 §5.3.1)",
+          syslog(LOG_ERR, "[AXFR] (xfr.tsig) zone '%s': rejecting transfer: more than %u messages in a row without a TSIG (RFC 8945 §5.3.1)",
                  entry->domain, XFR_TSIG_UNSIGNED_MAX);
           if (unsigned_msgs) free(unsigned_msgs);
           zone_arena_destroy(&tmp_arena);
@@ -1555,7 +1555,7 @@ int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
                                unsigned_msgs_len > 0 ? unsigned_msgs : NULL, unsigned_msgs_len,
                                is_subsequent,
                                current_mac, &current_mac_len) != 0) {
-          syslog(LOG_ERR, "[AXFR] TSIG failed");
+          syslog(LOG_ERR, "[AXFR] (xfr.tsig) TSIG failed");
           if (unsigned_msgs) free(unsigned_msgs);
           zone_arena_destroy(&tmp_arena);
           return -1;
@@ -1583,7 +1583,7 @@ int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
                session->is_finished ? ", final SOA seen" : "");
     if (session->max_records && (uint64_t)tmp_arena.count > session->max_records) {
       /* I2: the zone being built (after an IXFR's deletions were applied) has more RRs than the zone may have */
-      syslog(LOG_ERR, "[AXFR] zone '%s': rejecting transfer: more than %llu records (max-zone-records)", entry->domain,
+      syslog(LOG_ERR, "[AXFR] (xfr.limit) zone '%s': rejecting transfer: more than %llu records (max-zone-records)", entry->domain,
              (unsigned long long)session->max_records);
       if (unsigned_msgs) free(unsigned_msgs);
       zone_arena_destroy(&tmp_arena);
@@ -1601,7 +1601,7 @@ int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
     first_msg = false;
     if (session->is_finished) {
       if (tsig_key && unsigned_msgs_len > 0) {
-        syslog(LOG_ERR, "[AXFR] Final message unsigned or intermediate TSIG missing");
+        syslog(LOG_ERR, "[AXFR] (xfr.tsig) Final message unsigned or intermediate TSIG missing");
         if (unsigned_msgs) free(unsigned_msgs);
         zone_arena_destroy(&tmp_arena);
         return -1;
@@ -1861,12 +1861,12 @@ static void xfr_log_failures(const axfr_bg_ctx_t *ctx, const xfr_run_t *run) {
       o += (size_t)n;
     }
     if (ctx->nprim > XFR_FAILURES_NAMED) snprintf(list + o, sizeof(list) - o, " and %d more", ctx->nprim - XFR_FAILURES_NAMED);
-    syslog(LOG_ERR, "[AXFR] Failed to transfer zone %s from %s", ctx->domain, list);
+    syslog(LOG_ERR, "[AXFR] (xfr.failed) Failed to transfer zone %s from %s", ctx->domain, list);
     return;
   }
   for (int i = 0; i < ctx->nprim; i++)
     if (ctx->fail_why[i] && !ctx->fail_unreachable[i])
-      syslog(LOG_WARNING, "[AXFR] Failed to transfer zone %s from %s port %d (%s)", ctx->domain, ctx->prim[i].ip, xfr_port(&ctx->prim[i]), ctx->fail_why[i]);
+      syslog(LOG_WARNING, "[AXFR] (xfr.failed) Failed to transfer zone %s from %s port %d (%s)", ctx->domain, ctx->prim[i].ip, xfr_port(&ctx->prim[i]), ctx->fail_why[i]);
 }
 
 /* The TCP connection to a primary, from the local address of the primary (primaries source), else of transfer-source: the connect broker binds
@@ -1966,7 +1966,7 @@ static int xfr_soa_probe(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, struct sock
       uint8_t mac[64];
       size_t mac_len = 0;
       signed_ok = tsig_verify_packet(msg, msg_len, tsig_key, req_mac_len > 0 ? req_mac : NULL, req_mac_len, NULL, 0, false, mac, &mac_len) == 0;
-      if (!signed_ok) syslog(LOG_ERR, "[AXFR] zone %s: the SOA answer of %s is not signed correctly with key '%s'", ctx->domain, p->ip, tsig_key->name);
+      if (!signed_ok) syslog(LOG_ERR, "[AXFR] (xfr.tsig) zone %s: the SOA answer of %s is not signed correctly with key '%s'", ctx->domain, p->ip, tsig_key->name);
     }
     if (signed_ok && !xfr_soa_answer_serial(msg, msg_len, id, ctx->domain, &theirs)) {
       syslog(LOG_ERR, "[AXFR] zone %s: %s did not answer the SOA query with a SOA record", ctx->domain, p->ip);
