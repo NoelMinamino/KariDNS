@@ -421,7 +421,7 @@ errhas "...says what is missing" "No database"
 run "no database at all" 1 import --no-config example.test "$T/ex.zone"
 errhas "...says what to give" "--sqlite3"
 printf 'options { directory "%s"; database { driver postgresql; conninfo-file "%s/ci"; }; };\n' "$T" "$T" > "$T/pg.conf"
-if "$ZONE" --version | grep -q postgresql; then ok "(this karidns-zone has the PostgreSQL driver: the missing-driver case is not run)"
+if "$ZONE" --version | grep -q postgresql; then echo "  (this karidns-zone has the PostgreSQL driver: the case of a missing driver does not apply)"
 else
     expectc "a driver this build does not have" 1 "$T/pg.conf" import example.test "$T/ex.zone"
     errhas "...names the drivers there are" "drivers: sqlite3"
@@ -569,7 +569,7 @@ errhas "...not a primary zone" "only NATIVE, MASTER and PRODUCER zones"
 
 # ================================================================ 5. json
 echo "== json"
-if [ $HAVE_JSON = 0 ]; then echo "  (perl JSON::PP is not installed: the json part is skipped)"; else
+if [ $HAVE_JSON = 0 ]; then echo "  SKIP: perl JSON::PP is not installed: the json part"; else
 newdb "$DB"
 jrun() { desc=$1; want=$2; shift 2; "$ZONE" --json "$@" > "$OUT" 2> "$ERR" < /dev/null; st=$?
     if [ "$st" != "$want" ]; then bad "$desc: exit status $st, wanted $want" "$(cat "$ERR"; head -c 600 "$OUT")"; return 1; fi
@@ -698,6 +698,8 @@ rowdump() {
         SELECT 'N', r.name, r.type, r.content, t.ttd, t.loc, t.countdown FROM karidns_record_tinydns t JOIN records r ON r.id = t.record_id ORDER BY 2, 3, 4, 5, 6"
 }
 Z2S=$ROOT/tests/db/zone2sql
+[ -x "$Z2S" ] || echo "  SKIP: tests/db/zone2sql is not built (make zone2sql): the rows of the round trips are not compared with it"
+[ -x "$TZT" ] || echo "  SKIP: $TZT is not built (make test_zone_text): the records of the round trips are not compared with the original files"
 rt() {      # rt NAME APEX FILE [bind|tinydns] [dump|nodump]: file -> import -> export -> import -> export
     name=$1; apex=$2; file=$3; fmt=${4:-bind}; dump=${5:-dump}
     DB=$T/rt_$name.db; newdb "$DB"
@@ -940,18 +942,18 @@ if command -v dnssec-keygen >/dev/null 2>&1 && command -v dnssec-signzone >/dev/
             grep -q ' NSEC3 ' "$T/e2e.back" && ok "e2e: the export has the NSEC3 chain (rebuilt by the loader's reader)" || bad "e2e: no NSEC3 in the export"
             if command -v dnssec-verify >/dev/null 2>&1; then
                 if dnssec-verify -o e2e.test "$T/e2e.back" > "$T/e2e.verify" 2>&1; then ok "e2e: dnssec-verify accepts the zone as the database exports it"; else bad "e2e: dnssec-verify" "$(head -c 600 "$T/e2e.verify")"; fi
-            fi
+            else echo "  SKIP: e2e: dnssec-verify is not installed"; fi
             (cd "$T" && dnssec-signzone -q -o e2e.test -f e2e2.out -O full -K keys -e now+14d -i 259200 -N increment -3 - -H 0 -x e2e.back "$(cat keys/ksk.name)" "$(cat keys/zsk.name)" > /dev/null 2>&1)
             expect "e2e: the zone signed again (kept signatures) is written back" 0 import --signer e2e.test "$T/e2e2.out"
             same "e2e: serial 3" "$(serial e2e.test)" 3
         else
-            ok "e2e: dnssec-signzone could not sign the zone here (skipped)"
+            echo "  SKIP: e2e: dnssec-signzone could not sign the zone here"
         fi
     else
-        ok "e2e: dnssec-keygen made no keys here (skipped)"
+        echo "  SKIP: e2e: dnssec-keygen made no keys here"
     fi
 else
-    ok "e2e: BIND's dnssec-keygen / dnssec-signzone are not installed (skipped)"
+    echo "  SKIP: e2e: BIND's dnssec-keygen / dnssec-signzone are not installed"
 fi
 
 # the same, with rows whose text is not the canonical one (upper case names and hex, an uncompressed AAAA, an RRset with two TTLs, a row twice): the zone is
@@ -982,10 +984,10 @@ if command -v dnssec-keygen >/dev/null 2>&1 && command -v dnssec-signzone >/dev/
             (cd "$T" && dnssec-signzone -q -o e2f.test -f e2f2.out -O full -K keys2 -e now+14d -i 259200 -N increment -3 - -H 0 -x e2f.back "$(cat keys2/ksk.name)" "$(cat keys2/zsk.name)" > /dev/null 2>&1)
             expect "e2f: the zone signed again is written back" 0 import --signer e2f.test "$T/e2f2.out"
         else
-            ok "e2f: dnssec-signzone could not sign the zone here (skipped)"
+            echo "  SKIP: e2f: dnssec-signzone could not sign the zone here"
         fi
     else
-        ok "e2f: dnssec-keygen made no keys here (skipped)"
+        echo "  SKIP: e2f: dnssec-keygen made no keys here"
     fi
 fi
 
@@ -1041,10 +1043,10 @@ if command -v dnssec-keygen >/dev/null 2>&1 && command -v dnssec-signzone >/dev/
         kz export --signer xs.test "$T/xs4.sg"
         [ "$st" = 0 ] && ok "xs4: ...and export --signer does not look at the keys" || bad "xs4: export --signer" "$(cat "$ERR")"
     else
-        ok "xs3: dnssec-keygen made no keys here (skipped)"
+        echo "  SKIP: xs3: dnssec-keygen made no keys here"
     fi
 else
-    ok "xs3: BIND's dnssec tools are not installed (skipped)"
+    echo "  SKIP: xs3: BIND's dnssec tools are not installed"
 fi
 
 # ================================================================ 9. PowerDNS SVCB rows (review of #431)

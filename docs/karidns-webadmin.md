@@ -200,21 +200,24 @@ From 0.8 the service also runs on Ubuntu 24.04 (amd64 and arm64), for a WebAdmin
 
 The package depends on `nodejs (>= 22.13)`. Ubuntu 24.04 has 18, and `apt-get` refuses the package with that (Ubuntu 26.04 has 22). Install a newer one first, one of:
 
-**NodeSource** (a package repository of a third party; updates come with `apt-get upgrade`):
+**NodeSource** (recommended: updates come with `apt-get upgrade`). It is a package repository of a third party: you trust that company with a package whose scripts run as root and with every later update of it. Compare the fingerprint of its key before you use it:
 
 ```
 sudo apt-get install -y curl gpg ca-certificates
 curl -fsSL https://deb.nodesource.com/gpgkey/nodesource.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/nodesource.gpg
+gpg --show-keys --with-fingerprint /usr/share/keyrings/nodesource.gpg      # 6F71 F525 2828 41EE DAF8  51B4 2F59 B5F9 9B1B E0B4
 echo "deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main" | sudo tee /etc/apt/sources.list.d/nodesource.list
 sudo apt-get update && sudo apt-get install -y nodejs
 ```
 
-**The official tarball**, made into a small package so that `apt-get` knows it. You update it yourself: watch the security releases of Node.js and repeat this with the new version.
+**The official tarball** (the alternative), made into a small package so that `apt-get` knows it. The list of checksums is signed by a releaser of Node.js: go on only when `gpgv` says "Good signature" (it writes the file also when the signature is bad, hence the `&&`). You update it yourself: watch the security releases of Node.js and repeat this with the new version.
 
 ```
 V=24.24.0; A=x64; D=amd64                                     # arm64: A=arm64; D=arm64
-curl -fO https://nodejs.org/dist/v$V/node-v$V-linux-$A.tar.xz && curl -fO https://nodejs.org/dist/v$V/SHASUMS256.txt
-sha256sum --ignore-missing -c SHASUMS256.txt                  # must say OK
+curl -fO https://nodejs.org/dist/v$V/node-v$V-linux-$A.tar.xz && curl -fO https://nodejs.org/dist/v$V/SHASUMS256.txt.asc
+curl -fL -o nodejs-keyring.kbx https://github.com/nodejs/release-keys/raw/HEAD/gpg/pubring.kbx
+gpgv --keyring ./nodejs-keyring.kbx --output SHASUMS256.txt < SHASUMS256.txt.asc \
+  && sha256sum --ignore-missing -c SHASUMS256.txt              # must say "Good signature", then "OK"
 mkdir -p nodejs/DEBIAN nodejs/usr/bin
 tar -xJf node-v$V-linux-$A.tar.xz && install -m 755 node-v$V-linux-$A/bin/node nodejs/usr/bin/node
 printf 'Package: nodejs\nVersion: %s-0local1\nArchitecture: %s\nMaintainer: root <root@localhost>\nDescription: Node.js, the official tarball\n' $V $D > nodejs/DEBIAN/control
@@ -251,12 +254,21 @@ sudo apt-get install ./karidns-tools_0.8.0_amd64.deb ./karidns-webadmin_0.8.0_am
 The roles and SQL files are those of "PostgreSQL" above; run them where `psql` reaches the database as the owner of the tables (the SQL files are on both hosts: `/usr/share/karidns/db/` here). Then on Ubuntu:
 
 ```
-sudo install -m 0600 -o karidns-webadmin -g karidns-webadmin /dev/null /etc/karidns/api.conninfo       # likewise check.conninfo; then write each, for example:
-#   host=db.example.test port=5432 dbname=karidns user=karidns_api password=... sslmode=verify-full
+sudo install -m 0600 -o karidns-webadmin -g karidns-webadmin /dev/null /etc/karidns/api.conninfo       # likewise check.conninfo (user=karidns_webck)
+sudoedit /etc/karidns/api.conninfo                                                                   # one line, with the login role of "PostgreSQL" above:
+#   host=db.example.test port=5432 dbname=karidns user=karidns_web password=... sslmode=verify-full
 sudoedit /etc/karidns/karidns-webadmin.conf                                                          # public-origin; database = pg is set already
 sudo -u karidns-webadmin karidns-webadmin --check
-sudo -u karidns-webadmin karidns-webadmin --create-admin admin --bootstrap-conninfo-file /var/lib/karidns-webadmin/owner.conninfo     # "The first administrator"
 sudo systemctl enable --now karidns-webadmin
+```
+
+**The first administrator** needs the connection of the table owner once ("The first administrator" above says why). Its password must not stay on this host: make the file for the service user alone, use it, delete it.
+
+```
+sudo install -m 0600 -o karidns-webadmin -g karidns-webadmin /dev/null /var/lib/karidns-webadmin/owner.conninfo
+sudoedit /var/lib/karidns-webadmin/owner.conninfo                 # host=db.example.test dbname=karidns user=<the owner> password=... sslmode=verify-full
+sudo -u karidns-webadmin karidns-webadmin --create-admin admin --bootstrap-conninfo-file /var/lib/karidns-webadmin/owner.conninfo
+sudo rm /var/lib/karidns-webadmin/owner.conninfo                   # (the `rm -P` of FreeBSD does not exist here)
 ```
 
 **The certificate of the database** (`sslmode=verify-full`) is checked twice, by Node.js and by `libpq` in `karidns-zone`. For a CA of your own put its certificate in `/etc/karidns/db-ca.crt` and name it to both:
@@ -283,13 +295,13 @@ Put both files in `/var/lib/karidns-webadmin/`: it is the one place the service 
 
 `karidns-webadmin.service` runs the service as `karidns-webadmin` without any capability, with `NoNewPrivileges`, a read-only file system (`ProtectSystem=strict`: only `/var/lib/karidns-webadmin` and `/run/karidns-webadmin` can be written, home directories are not seen), a system call filter and no core dumps, and starts it again 10 seconds after it dies, for ever. Like `service ... start` on FreeBSD, `systemctl start` does not wait for the database: look at `systemctl status karidns-webadmin` and `journalctl -u karidns-webadmin`. Change the unit with `systemctl edit karidns-webadmin`, for example:
 
-- a database file in another directory: `ReadWritePaths=/srv/karidns`;
+- a database file in another directory: `ReadWritePaths=/srv/karidns` (`--check` does not run under the unit, so it calls such a file fine also without this line, and the service then stops with `EROFS`);
 - the built-in TLS on port 443 without a proxy: `AmbientCapabilities=CAP_NET_BIND_SERVICE` and `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`;
 - a proxy on the UNIX socket (`listen = /run/karidns-webadmin/api.sock`, `trusted-proxy = local`): no change of the unit; put the proxy's user in the group: `adduser www-data karidns-webadmin`, and restart the proxy.
 
 ### Upgrade and removal
 
-Install the new files of both packages in one `apt-get install` command; a running service is restarted, a stopped one stays stopped, and the SQL files are applied as in "BACKUP, RESTORE, UPGRADE". `apt-get remove karidns-webadmin` keeps the configuration and `/var/lib/karidns-webadmin`. **`apt-get purge` deletes `/var/lib/karidns-webadmin`: the TOTP key, the sealing key and SQLite3 databases in it.** The files you made in `/etc/karidns` (connection files with passwords) and the user stay; remove them yourself (`deluser --system karidns-webadmin`).
+Install the new files of both packages in one `apt-get install` command; a running service is restarted, a stopped one stays stopped, and the SQL files are applied as in "BACKUP, RESTORE, UPGRADE". `apt-get remove karidns-webadmin` keeps the configuration, `/var/lib/karidns-webadmin` and whether the service is enabled, for a new installation. **`apt-get purge` deletes `/var/lib/karidns-webadmin`: the TOTP key, the sealing key and SQLite3 databases in it.** When that directory is a mount point, its contents go and the empty directory stays; when it is a symbolic link, only the link goes, and `purge` names the place where the keys and databases still are. The files you made in `/etc/karidns` (connection files with passwords) and the user stay; remove them yourself (`deluser --system karidns-webadmin`).
 
 ## TLS AND THE REVERSE PROXY
 

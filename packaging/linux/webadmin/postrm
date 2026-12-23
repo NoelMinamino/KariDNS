@@ -2,9 +2,19 @@
 # karidns-webadmin postrm.  remove keeps the configuration and /var/lib/karidns-webadmin.  purge removes that directory: the TOTP key, the sealing key and the
 # SQLite3 databases that were put there.  The files the administrator made in /etc/karidns and the user (which owns them) stay (docs/karidns-webadmin.md).
 set -e
-if [ -d /run/systemd/system ]; then systemctl --system daemon-reload >/dev/null || true; fi
+D=/var/lib/karidns-webadmin
 if [ "$1" = purge ]; then
-    rm -rf /var/lib/karidns-webadmin
-    rmdir --ignore-fail-on-non-empty /etc/karidns 2>/dev/null || true
+    if [ -L $D ]; then
+        # the administrator put the state elsewhere: what else is there is not ours to know
+        echo "karidns-webadmin: $D is a symbolic link; the link is removed, the keys and databases in $(readlink -f $D) are not: delete them yourself" >&2
+        rm -f $D
+    elif [ -d $D ]; then
+        # the contents first: when the directory is a mount point it cannot be removed itself, and that is no failure of the purge
+        find $D -mindepth 1 -delete || echo "karidns-webadmin: not everything in $D could be deleted (above): delete the keys and databases yourself" >&2
+        rmdir $D 2> /dev/null || echo "karidns-webadmin: the directory $D stays (a mount point, or not empty)" >&2
+    fi
+    rmdir --ignore-fail-on-non-empty /etc/karidns 2> /dev/null || true
+    if command -v deb-systemd-helper > /dev/null; then deb-systemd-helper purge karidns-webadmin.service > /dev/null || true; fi
 fi
+if [ -d /run/systemd/system ]; then systemctl --system daemon-reload > /dev/null || true; fi
 exit 0

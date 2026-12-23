@@ -53,6 +53,13 @@
 #include "dns_zone_render.h"
 #include "dns_zone_text.h"
 
+/* the database of the examples of --help: where the package of this system puts one */
+#if defined(__linux__)
+#define ZHELP_DB "/var/lib/karidns/pdns.sqlite3"
+#else
+#define ZHELP_DB "/var/db/karidns/pdns.sqlite3"
+#endif
+
 #ifndef KARIDNS_VERSION
 #define KARIDNS_VERSION "dev"
 #endif
@@ -202,14 +209,14 @@ static void kz_usage(FILE *fp) {
         "zone again / check again), 4 import --signer, apply: the zone is locked by another import or the database is busy (nothing was written; try again).\n"
         "Examples:\n"
         "  karidns-zone import -c " KARIDNS_CONFDIR "/karidns.conf example.test /var/zones/example.test.zone\n"
-        "  karidns-zone import --sqlite3 /var/db/karidns/pdns.sqlite3 --dry-run --mode merge example.test -\n"
-        "  karidns-zone import --all --sqlite3 /var/db/karidns/pdns.sqlite3 /var/tinydns/root/data\n"
+        "  karidns-zone import --sqlite3 " ZHELP_DB " --dry-run --mode merge example.test -\n"
+        "  karidns-zone import --all --sqlite3 " ZHELP_DB " /var/tinydns/root/data\n"
         "  karidns-zone import --signer --json -c " KARIDNS_CONFDIR "/karidns.conf example.test /tmp/example.test.signed\n"
         "  karidns-zone export -c " KARIDNS_CONFDIR "/karidns.conf example.test > example.test.zone\n"
-        "  karidns-zone export --all --dir /var/backups/zones --sqlite3 /var/db/karidns/pdns.sqlite3\n"
-        "  karidns-zone apply --dry-run --json --sqlite3 /var/db/karidns/pdns.sqlite3 --changes - example.test < changes.txt\n"
+        "  karidns-zone export --all --dir /var/backups/zones --sqlite3 " ZHELP_DB "\n"
+        "  karidns-zone apply --dry-run --json --sqlite3 " ZHELP_DB " --changes - example.test < changes.txt\n"
         "  karidns-zone apply -c " KARIDNS_CONFDIR "/karidns.conf --expect-generation 17 --changes changes.txt example.test\n"
-        "  karidns-zone apply --dry-run --sqlite3 /var/db/karidns/pdns.sqlite3 --zone-file example.test.zone --delete-others example.test\n"
+        "  karidns-zone apply --dry-run --sqlite3 " ZHELP_DB " --zone-file example.test.zone --delete-others example.test\n"
         "  karidns-zone --types-list\n"
         "  printf 'mail.example.test\\tMX\\t10\\tmail2.example.test\\n' | karidns-zone render --json example.test\n"
         "  printf 'u\\txn--r8jz45g.test\\n' | karidns-zone idn --json\n");

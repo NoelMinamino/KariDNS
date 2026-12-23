@@ -460,27 +460,34 @@ The package depends on \fBnodejs (>= 22.13)\fR. Ubuntu 24.04 has 18, and
 \fBapt\-get\fR refuses the package with that (Ubuntu 26.04 has 22). Install a
 newer one first, one of:
 .PP
-\fBNodeSource\fR (a package repository of a third party; updates come with
-\fBapt\-get upgrade\fR):
+\fBNodeSource\fR (recommended: updates come with \fBapt\-get upgrade\fR). It is
+a package repository of a third party: you trust that company with a package
+whose scripts run as root and with every later update of it. Compare the
+fingerprint of its key before you use it:
 .PP
 .RS 2
 .nf
 sudo apt\-get install \-y curl gpg ca\-certificates
 curl \-fsSL https://deb.nodesource.com/gpgkey/nodesource.gpg.key | sudo gpg \-\-dearmor \-o /usr/share/keyrings/nodesource.gpg
+gpg \-\-show\-keys \-\-with\-fingerprint /usr/share/keyrings/nodesource.gpg      # 6F71 F525 2828 41EE DAF8  51B4 2F59 B5F9 9B1B E0B4
 echo "deb [signed\-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main" | sudo tee /etc/apt/sources.list.d/nodesource.list
 sudo apt\-get update && sudo apt\-get install \-y nodejs
 .fi
 .RE
 .PP
-\fBThe official tarball\fR, made into a small package so that \fBapt\-get\fR
-knows it. You update it yourself: watch the security releases of Node.js and
-repeat this with the new version.
+\fBThe official tarball\fR (the alternative), made into a small package so that
+\fBapt\-get\fR knows it. The list of checksums is signed by a releaser of
+Node.js: go on only when \fBgpgv\fR says "Good signature" (it writes the file
+also when the signature is bad, hence the \fB&&\fR). You update it yourself:
+watch the security releases of Node.js and repeat this with the new version.
 .PP
 .RS 2
 .nf
 V=24.24.0; A=x64; D=amd64                                     # arm64: A=arm64; D=arm64
-curl \-fO https://nodejs.org/dist/v$V/node\-v$V\-linux\-$A.tar.xz && curl \-fO https://nodejs.org/dist/v$V/SHASUMS256.txt
-sha256sum \-\-ignore\-missing \-c SHASUMS256.txt                  # must say OK
+curl \-fO https://nodejs.org/dist/v$V/node\-v$V\-linux\-$A.tar.xz && curl \-fO https://nodejs.org/dist/v$V/SHASUMS256.txt.asc
+curl \-fL \-o nodejs\-keyring.kbx https://github.com/nodejs/release\-keys/raw/HEAD/gpg/pubring.kbx
+gpgv \-\-keyring ./nodejs\-keyring.kbx \-\-output SHASUMS256.txt < SHASUMS256.txt.asc \e
+  && sha256sum \-\-ignore\-missing \-c SHASUMS256.txt              # must say "Good signature", then "OK"
 mkdir \-p nodejs/DEBIAN nodejs/usr/bin
 tar \-xJf node\-v$V\-linux\-$A.tar.xz && install \-m 755 node\-v$V\-linux\-$A/bin/node nodejs/usr/bin/node
 printf 'Package: nodejs\enVersion: %s\-0local1\enArchitecture: %s\enMaintainer: root <root@localhost>\enDescription: Node.js, the official tarball\en' $V $D > nodejs/DEBIAN/control
@@ -570,12 +577,25 @@ both hosts: \fB/usr/share/karidns/db/\fR here). Then on Ubuntu:
 .PP
 .RS 2
 .nf
-sudo install \-m 0600 \-o karidns\-webadmin \-g karidns\-webadmin /dev/null /etc/karidns/api.conninfo       # likewise check.conninfo; then write each, for example:
-#   host=db.example.test port=5432 dbname=karidns user=karidns_api password=... sslmode=verify\-full
+sudo install \-m 0600 \-o karidns\-webadmin \-g karidns\-webadmin /dev/null /etc/karidns/api.conninfo       # likewise check.conninfo (user=karidns_webck)
+sudoedit /etc/karidns/api.conninfo                                                                   # one line, with the login role of "PostgreSQL" above:
+#   host=db.example.test port=5432 dbname=karidns user=karidns_web password=... sslmode=verify\-full
 sudoedit /etc/karidns/karidns\-webadmin.conf                                                          # public\-origin; database = pg is set already
 sudo \-u karidns\-webadmin karidns\-webadmin \-\-check
-sudo \-u karidns\-webadmin karidns\-webadmin \-\-create\-admin admin \-\-bootstrap\-conninfo\-file /var/lib/karidns\-webadmin/owner.conninfo     # "The first administrator"
 sudo systemctl enable \-\-now karidns\-webadmin
+.fi
+.RE
+.PP
+\fBThe first administrator\fR needs the connection of the table owner once ("The
+first administrator" above says why). Its password must not stay on this host:
+make the file for the service user alone, use it, delete it.
+.PP
+.RS 2
+.nf
+sudo install \-m 0600 \-o karidns\-webadmin \-g karidns\-webadmin /dev/null /var/lib/karidns\-webadmin/owner.conninfo
+sudoedit /var/lib/karidns\-webadmin/owner.conninfo                 # host=db.example.test dbname=karidns user=<the owner> password=... sslmode=verify\-full
+sudo \-u karidns\-webadmin karidns\-webadmin \-\-create\-admin admin \-\-bootstrap\-conninfo\-file /var/lib/karidns\-webadmin/owner.conninfo
+sudo rm /var/lib/karidns\-webadmin/owner.conninfo                   # (the `rm \-P` of FreeBSD does not exist here)
 .fi
 .RE
 .PP
@@ -620,7 +640,9 @@ does not wait for the database: look at \fBsystemctl status karidns\-webadmin\fR
 and \fBjournalctl \-u karidns\-webadmin\fR. Change the unit with \fBsystemctl
 edit karidns\-webadmin\fR, for example:
 .IP \(bu 2
-a database file in another directory: \fBReadWritePaths=/srv/karidns\fR;
+a database file in another directory: \fBReadWritePaths=/srv/karidns\fR
+(\fB\-\-check\fR does not run under the unit, so it calls such a file fine also
+without this line, and the service then stops with \fBEROFS\fR);
 .IP \(bu 2
 the built-in TLS on port 443 without a proxy:
 \fBAmbientCapabilities=CAP_NET_BIND_SERVICE\fR and
@@ -633,11 +655,14 @@ the group: \fBadduser www\-data karidns\-webadmin\fR, and restart the proxy.
 Install the new files of both packages in one \fBapt\-get install\fR command; a
 running service is restarted, a stopped one stays stopped, and the SQL files are
 applied as in "BACKUP, RESTORE, UPGRADE". \fBapt\-get remove
-karidns\-webadmin\fR keeps the configuration and
-\fB/var/lib/karidns\-webadmin\fR. \fB\fBapt\-get purge\fB deletes
-\fB/var/lib/karidns\-webadmin\fB: the TOTP key, the sealing key and SQLite3
-databases in it.\fR The files you made in \fB/etc/karidns\fR (connection files
-with passwords) and the user stay; remove them yourself (\fBdeluser \-\-system
+karidns\-webadmin\fR keeps the configuration, \fB/var/lib/karidns\-webadmin\fR
+and whether the service is enabled, for a new installation. \fB\fBapt\-get
+purge\fB deletes \fB/var/lib/karidns\-webadmin\fB: the TOTP key, the sealing key
+and SQLite3 databases in it.\fR When that directory is a mount point, its
+contents go and the empty directory stays; when it is a symbolic link, only the
+link goes, and \fBpurge\fR names the place where the keys and databases still
+are. The files you made in \fB/etc/karidns\fR (connection files with passwords)
+and the user stay; remove them yourself (\fBdeluser \-\-system
 karidns\-webadmin\fR).
 .SH TLS AND THE REVERSE PROXY
 The service listens on \fB127.0.0.1\fR or a \fBUNIX socket\fR and speaks plain

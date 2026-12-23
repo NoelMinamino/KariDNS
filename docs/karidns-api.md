@@ -75,8 +75,9 @@ PostgreSQL (the owner of the tables does all of this once):
 psql -f db/karidns_ext.pgsql.sql karidns                                     # schema version 3 (the auth schema too)
 psql -v role=karidns_api -v schema=public -f db/karidns_api_role.pgsql.sql karidns
 psql -v role=karidns_check -v schema=public -f db/karidns_check_role.pgsql.sql karidns
-printf 'host=/var/run/postgresql dbname=karidns user=karidns_api\n' > /usr/local/etc/karidns/api.conninfo       # 0600, owner karidns-webadmin
-printf 'host=/var/run/postgresql dbname=karidns user=karidns_check\n' > /usr/local/etc/karidns/check.conninfo   # likewise
+# the login roles, members of those two: CREATE ROLE karidns_web LOGIN PASSWORD ... IN ROLE karidns_api; the same for karidns_webck IN ROLE karidns_check
+printf 'host=/var/run/postgresql dbname=karidns user=karidns_web\n' > /usr/local/etc/karidns/api.conninfo       # 0600, owner karidns-webadmin
+printf 'host=/var/run/postgresql dbname=karidns user=karidns_webck\n' > /usr/local/etc/karidns/check.conninfo   # likewise
 karidns-webadmin --create-admin admin --bootstrap-conninfo-file /usr/local/etc/karidns/owner.conninfo
 karidns-webadmin --check
 ```

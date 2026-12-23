@@ -27,6 +27,9 @@ OUT_DIR="${2:-./dist}"
 umask 022                                      # (Ubuntu gives people 0002: the directories of the packages would be writable by the group)
 for c in dpkg-deb dpkg-shlibdeps npm; do command -v "$c" >/dev/null || { echo "ERROR: $c is not installed" >&2; exit 1; }; done
 ARCH=$(dpkg --print-architecture)
+# the time in the packages is that of the commit (of the file VERSION without git), so that the same tree gives the same packages: dpkg-deb gives no file a later one
+SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || stat -c %Y VERSION)}
+export SOURCE_DATE_EPOCH
 DRIVERS="sqlite3 postgresql"
 PROGRAMS="karidns-zone karicheck"
 
@@ -59,7 +62,7 @@ finish() {
     _p=$1; _d=$W/debian/$1
     install -D -m 0644 LICENSE "$_d/usr/share/doc/$_p/copyright"
     printf '%s (%s) unstable; urgency=medium\n\n  * The changes are in CHANGES.md of the source repository.\n\n -- Noel Minamino <NoelMinamino@users.noreply.github.com>  %s\n' \
-        "$_p" "$VERSION" "$(date -R -r VERSION)" | gzip -9n > "$W/changelog.gz"
+        "$_p" "$VERSION" "$(date -u -R -d "@$SOURCE_DATE_EPOCH")" | gzip -9n > "$W/changelog.gz"
     install -m 0644 "$W/changelog.gz" "$_d/usr/share/doc/$_p/changelog.gz"
     find "$_d" -type f -perm 0444 -exec chmod 0644 {} +
     (cd "$_d" && find usr -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum) > "$W/md5sums"

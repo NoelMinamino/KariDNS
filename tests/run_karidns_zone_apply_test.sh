@@ -109,7 +109,7 @@ mkzone "$T/h.zone" example.test. 10; kz import example.test "$T/h.zone"
 "$ZONE" --help | grep '^  karidns-zone \(apply -\|--types-list$\)' > "$T/examples.txt"
 [ "$(wc -l < "$T/examples.txt" | tr -d ' ')" -ge 3 ] && ok "--help has the examples of apply and --types-list" || bad "no examples in --help" "$(cat "$T/examples.txt")"
 while IFS= read -r line; do
-    cmd=$(printf '%s' "$line" | sed -e "s#^  karidns-zone#$ZONE#" -e "s#/var/db/karidns/pdns.sqlite3#$DB#" -e "s#-c /[a-z/]*/karidns/karidns.conf#-c $T/k.conf#" -e "s#< changes.txt#< $T/changes.txt#" -e "s# changes.txt# $T/changes.txt#" -e "s# example.test.zone# $T/h.zone#")
+    cmd=$(printf '%s' "$line" | sed -e "s#^  karidns-zone#$ZONE#" -e "s#/var/[a-z]*/karidns/pdns.sqlite3#$DB#" -e "s#-c /[a-z/]*/karidns/karidns.conf#-c $T/k.conf#" -e "s#< changes.txt#< $T/changes.txt#" -e "s# changes.txt# $T/changes.txt#" -e "s# example.test.zone# $T/h.zone#")
     sh -c "$cmd" > "$OUT" 2> "$ERR"; st=$?
     if [ "$st" = 0 ] || [ "$st" = 3 ]; then ok "the example runs ($st): $(printf '%s' "$line" | cut -c3-70)"; else bad "the example fails ($st): $line" "$(cat "$ERR")"; fi
 done < "$T/examples.txt"

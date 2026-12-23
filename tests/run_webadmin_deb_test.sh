@@ -197,13 +197,14 @@ if [ -z "$PGBIN" ]; then skip "postgres is not installed: the service on Postgre
         PGPASSWORD=owner-secret PGOPTIONS='-c client_min_messages=warning' psql -X -q -v ON_ERROR_STOP=1 "$@" "host=db.example.test port=55432 user=postgres dbname=$_db sslmode=verify-full sslrootcert=$ETC/db-ca.crt" > "$T/psql.out" 2>&1 \
             || bad "psql $*" "$(tail -5 "$T/psql.out")"
     }
-    pgs postgres -c 'CREATE DATABASE karidns' -c "CREATE ROLE karidns_api LOGIN PASSWORD 'api-secret'" -c "CREATE ROLE karidns_check LOGIN PASSWORD 'check-secret'"
+    pgs postgres -c 'CREATE DATABASE karidns'
     pgs karidns -f "$ROOT/tests/db/pdns_schema.pgsql.sql" -f $SQL/karidns_ext.pgsql.sql
     pgs karidns -v role=karidns_api -v schema=public -f $SQL/karidns_api_role.pgsql.sql
     pgs karidns -v role=karidns_check -v schema=public -f $SQL/karidns_check_role.pgsql.sql
+    pgs karidns -c "CREATE ROLE karidns_web LOGIN PASSWORD 'api-secret' IN ROLE karidns_api" -c "CREATE ROLE karidns_webck LOGIN PASSWORD 'check-secret' IN ROLE karidns_check"
     conninfo() { install -m 0600 -o $U -g $U /dev/null "$1"; printf 'host=db.example.test port=55432 dbname=karidns user=%s password=%s sslmode=verify-full\n' "$2" "$3" > "$1"; }
-    conninfo $ETC/api.conninfo karidns_api api-secret
-    conninfo $ETC/check.conninfo karidns_check check-secret
+    conninfo $ETC/api.conninfo karidns_web api-secret
+    conninfo $ETC/check.conninfo karidns_webck check-secret
     conninfo $VAR/owner.conninfo postgres owner-secret
     { common; printf 'database = pg\napi-conninfo-file = %s/api.conninfo\ncheck-conninfo-file = %s/check.conninfo\n' $ETC $ETC; } > $CONF
     # the CA of the database, as docs/karidns-webadmin.md tells: ~/.postgresql/root.crt for karidns-zone (libpq), NODE_EXTRA_CA_CERTS for the service
@@ -259,11 +260,35 @@ if [ -f $CONF ] && [ -f $VAR/seal.key ]; then ok "...keeps the configuration and
 if [ ! -e /usr/sbin/karidns-webadmin ] && [ ! -e /usr/lib/karidns-webadmin ]; then ok "...the program is gone"; else bad "the program is still there" "$(find /usr/lib/karidns-webadmin | head -5)"; fi
 if [ $SD = yes ]; then
     same "...the service was stopped" "$(pgrep -u $U | wc -l)" 0
-    if [ ! -L /etc/systemd/system/multi-user.target.wants/$U.service ]; then ok "...and no link of it is left"; else bad "the link of the enabled service is left"; fi
 fi
+if apti "$WEB" > "$T/apt.out" 2>&1; then ok "a new installation after the remove"; else bad "a new installation after the remove" "$(tail -15 "$T/apt.out")"; fi
+same "...finds the edited configuration" "$(md5sum < $CONF)" "$SUM"
+if [ $SD = yes ]; then same "...and the service enabled as before, not started" "$(systemctl is-enabled $U) $(systemctl is-active $U)" "enabled inactive"; fi
+dpkg -r $U > /dev/null 2>&1
 if dpkg -P $U > "$T/rm.out" 2>&1; then ok "purge"; else bad "purge" "$(cat "$T/rm.out")"; fi
 if [ ! -e $CONF ] && [ ! -e $VAR ]; then ok "...removes the configuration and the state"; else bad "purge left something" "$(ls -la $ETC $VAR 2>&1)"; fi
+if [ ! -L /etc/systemd/system/multi-user.target.wants/$U.service ]; then ok "...and the link of the enabled service"; else bad "the link of the enabled service is left"; fi
 if [ -f $ETC/mine.conninfo ]; then ok "...but no file the administrator made in $ETC"; else bad "purge removed a file of the administrator"; fi
 if getent passwd $U > /dev/null; then ok "...and not the user, who may own such files"; else bad "purge removed the user"; fi
+# an existing user with another primary group, and no group of the name of the package
+userdel $U > /dev/null 2>&1; groupdel $U > /dev/null 2>&1
+useradd --system --gid nogroup --home-dir /nonexistent --shell /usr/sbin/nologin $U
+if apti "$WEB" > "$T/apt.out" 2>&1; then ok "an installation over an existing user with another primary group"; else bad "an existing user with another primary group" "$(tail -15 "$T/apt.out")"; fi
+same "...leaves the user as it is, and makes the group and the state directory" "$(getent passwd $U | cut -d: -f6) $(id -gn $U) $(stat -c '%U:%G %a' $VAR)" "/nonexistent nogroup $U:$U 700"
+# the state directory as a mount point
+if mount -t tmpfs tmpfs $VAR; then
+    echo secret > $VAR/totp.key; mkdir $VAR/.postgresql
+    if dpkg -P $U > "$T/rm.out" 2>&1; then ok "purge with the state directory as a mount point"; else bad "purge with a mount point" "$(cat "$T/rm.out")"; fi
+    same "...deletes what is in it" "$(ls -A $VAR | wc -l)" 0
+    has "...says that the directory stays" "$(cat "$T/rm.out")" "$VAR stays"
+    same "...and the package is gone" "$(dpkg-query -W -f '${db:Status-Status}' $U 2> /dev/null)" ""
+    umount $VAR; rmdir $VAR
+else skip "no tmpfs can be mounted here: the purge with a mount point"; dpkg -P $U > /dev/null 2>&1; fi
+# ... and as a symbolic link
+apti "$WEB" > "$T/apt.out" 2>&1 || bad "the installation before the symbolic link" "$(tail -5 "$T/apt.out")"
+mv $VAR "$T/elsewhere"; ln -s "$T/elsewhere" $VAR; echo secret > "$T/elsewhere/totp.key"
+if dpkg -P $U > "$T/rm.out" 2>&1 && [ ! -L $VAR ]; then ok "purge with the state directory as a symbolic link: the link is gone"; else bad "purge with a symbolic link" "$(cat "$T/rm.out")"; fi
+has "...the message names where the keys still are" "$(cat "$T/rm.out")" "$T/elsewhere are not: delete them yourself"
+if [ -f "$T/elsewhere/totp.key" ]; then ok "...and they are there"; else bad "purge followed the link"; fi
 if dpkg -P karidns-tools > "$T/rm.out" 2>&1 && [ ! -e /usr/share/karidns ]; then ok "purge karidns-tools"; else bad "purge karidns-tools" "$(cat "$T/rm.out")"; fi
 done_
