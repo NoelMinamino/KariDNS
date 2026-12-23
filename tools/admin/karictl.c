@@ -25,6 +25,7 @@
 
 #include "dns_wire.h"
 #include "dns_utils.h"
+#include "dns_json.h"
 #include "dns_mem_advice.h"
 #include "karictl_report.h"
 
@@ -221,7 +222,7 @@ static char *karictl_read_conf_checked(const char *path) {
 }
 
 /* 制御チャネルの HMAC。karidns 側 (dns_tsig.c の TSIG アルゴリズム表) と同じ名前を受け付ける。 */
-const EVP_MD *karictl_hmac_md(const char *alg) {
+static const EVP_MD *karictl_hmac_md(const char *alg) {
     if (!alg) return EVP_sha256();
     size_t len = strlen(alg);
     if (len > 0 && alg[len - 1] == '.') len--;   // "hmac-sha256." のような FQDN 形式も許す
@@ -305,7 +306,9 @@ static void karictl_store_add_arc_sum(char *buf, size_t cap, size_t *len, int fm
                 "\"store.memory.arc.total_bytes\":%llu,\"store.memory.arc.ram_bytes\":%llu,\"store.memory.arc.pct\":%u,\"store.memory.arc.level\":\"%s\",\"store.memory.arc.text\":\"",
                 (unsigned long long)a.backend, (unsigned long long)a.arc_max, (unsigned long long)a.loader, (unsigned long long)a.other, (unsigned long long)a.total,
                 (unsigned long long)a.ram, a.pct, ma_level_name(a.level));
-        for (const char *q = txt; *q && n + 8 < sizeof(add); q++) { if (*q == '"' || *q == '\\') add[n++] = '\\'; add[n++] = (*q >= 0x20 && *q != 0x7f) ? *q : ' '; }
+        const size_t room = sizeof(add) - n - 4;                                  /* (the end of the object always fits) */
+        const size_t w = dns_json_escape(add + n, room, txt, strlen(txt));
+        n += w < room ? w : room - 1;
         SUM_PUT("\"}\n");
         while (*len > 0 && (buf[*len - 1] == '\n' || buf[*len - 1] == '}')) { (*len)--; if (buf[*len] == '}') break; }
         buf[*len] = '\0';
@@ -820,11 +823,18 @@ static const char *stats_rcode_name(int r) {
     return n[r & 15];
 }
 
-/* Prometheus label value (text format: \\ \" and \n are escaped) */
+/* Prometheus label value (text format: \\ \" and \n are escaped).  The format is UTF-8 and a scraper refuses the whole page for one bad label: an octet that is none
+ * (a view name can hold any) is written as \DDD, as in a zone name, so that two names stay two labels */
 static void prom_lv(const char *s) {
     putchar('"');
-    for (; *s; s++) {
-        if (*s == '\\') fputs("\\\\", stdout);
+    size_t left = strlen(s), l;
+    for (; left > 0; s += l, left -= l) {
+        l = dns_json_utf8_len(s, left);
+        if (l == 0) {
+            printf("\\\\%03u", (unsigned)(unsigned char)*s);
+            l = 1;
+        } else if (l > 1) fwrite(s, 1, l, stdout);
+        else if (*s == '\\') fputs("\\\\", stdout);
         else if (*s == '"') fputs("\\\"", stdout);
         else if (*s == '\n') fputs("\\n", stdout);
         else putchar(*s);
@@ -832,16 +842,7 @@ static void prom_lv(const char *s) {
     putchar('"');
 }
 
-static void json_str(const char *s) {
-    putchar('"');
-    for (; *s; s++) {
-        unsigned char c = (unsigned char)*s;
-        if (c == '"' || c == '\\') { putchar('\\'); putchar((int)c); }
-        else if (c < 0x20 || c == 0x7f) printf("\\u%04x", c);
-        else putchar((int)c);
-    }
-    putchar('"');
-}
+static void json_str(const char *s) { dns_json_fput(stdout, s); }
 
 #define ULL(x) ((unsigned long long)(x))
 

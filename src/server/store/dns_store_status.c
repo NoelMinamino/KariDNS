@@ -6,6 +6,7 @@
  * key and leaves the histogram buckets out.
  */
 #include "dns_store_status.h"
+#include "dns_json.h"
 #include "dns_utils.h"
 
 #include <errno.h>
@@ -228,12 +229,10 @@ static void sb_put(sb_t *b, const char *fmt, ...) {
 }
 static void sb_json_str(sb_t *b, const char *s) {
   sb_put(b, "\"");
-  for (; *s; s++) {
-    unsigned char c = (unsigned char)*s;
-    if (c == '"' || c == '\\') sb_put(b, "\\%c", c);
-    else if (c < 0x20 || c == 0x7f) sb_put(b, "\\u%04x", c);
-    else sb_put(b, "%c", c);
-  }
+  if (b->ov) return;
+  size_t n = dns_json_escape(b->p + b->len, b->cap - b->len, s, strlen(s));
+  if (n >= b->cap - b->len) { b->ov = true; return; }
+  b->len += n;
   sb_put(b, "\"");
 }
 static void sb_kv_str(sb_t *b, const char *s) {

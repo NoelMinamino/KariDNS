@@ -648,7 +648,7 @@ static void test_report(void) {
     memset(&r, 0, sizeof r);
     dq_hist_init(&r.h);
     r.nserver = 2; r.clients = 10; r.forwarders = 5; r.threads = 2; r.senders = 1; r.run_s = 2;
-    strcpy(r.server[0], "192.0.2.1"); strcpy(r.server[1], "a\"\\\n");
+    strcpy(r.server[0], "192.0.2.1"); strcpy(r.server[1], "a\"\\\xE9\xC3\xA9\n");
     r.c.lookups = 100; r.c.ok = 40; r.c.failed = 5; r.c.abandoned = 1; r.c.hit = 50; r.c.neg_hit = 4; r.c.udp = 60; r.c.tcp = 9; r.c.answers = 55;
     r.c.overrun = r.c.net_errors = r.c.local_errors = r.c.stray = r.c.malformed = r.c.dead_marks = 1;
     r.c.srv[0].queries = 46; r.c.srv[0].answers = 40; r.c.srv[0].rtt_ns = 40 * MS; r.c.srv[1].queries = 23;
@@ -661,7 +661,7 @@ static void test_report(void) {
     f = tmpfile();
     hd_print_json(f, &r);
     t = slurp(f);
-    CHECK(strstr(t, "\"amplification\":0.690000,\"amplification_misses\":1.500000,\"success_ratio\":0.940000") && strstr(t, "\"server\":\"a\\\"\\\\\\u000a\"") && strstr(t, "\"cache_misses\":46"));
+    CHECK(strstr(t, "\"amplification\":0.690000,\"amplification_misses\":1.500000,\"success_ratio\":0.940000") && strstr(t, "\"server\":\"a\\\"\\\\\xEF\xBF\xBD\xC3\xA9\\u000a\"") && strstr(t, "\"cache_misses\":46"));
 
     dq_msgb_t b;
     dq_msg_t m;
