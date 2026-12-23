@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { before, after } from 'node:test';
 import { loadSqlite } from '../../node/lib/sqlite.js';
 import { createLogger } from '../../node/lib/log.js';
 import { runChild } from '../../node/lib/run.js';
@@ -20,6 +21,14 @@ export const ROOT = new URL('../../', import.meta.url);
 const sqlOf = (rel) => fs.readFileSync(new URL(rel, ROOT), 'utf8');
 export const sqlite = await loadSqlite();
 export const ORIGIN = 'http://127.0.0.1:8053';
+
+// Node 22 ends a test file, with the tests that are left failed, when only timers that are unref'ed (the ones of the service) are waited for; Node 24 does not.  One timer
+// that counts, until the tests of the file are over.
+export const keepLoop = () => {
+  let t;
+  before(() => { t = setInterval(() => {}, 1000); });
+  after(() => clearInterval(t));
+};
 
 export const rmDir = (d) => { try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* Windows keeps files open a little longer */ } };
 

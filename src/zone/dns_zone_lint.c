@@ -1619,7 +1619,7 @@ static void lint_nsec(const char *domain, const zone_arena_t *arena, kc_tally_t 
                        lint_nsec_name_kind(arena, domain, name, &kd) == 1 ? "a delegation" : "authoritative data");
     }
     /* the type bitmaps */
-    lint_tset_t have, listed;
+    lint_tset_t have = {0}, listed = {0};      /* (both are freed when the first cannot be made) */
     if (!lint_tset_init(&have) || !lint_tset_init(&listed)) {
         lint_tset_free(&have);
         lint_tset_free(&listed);
