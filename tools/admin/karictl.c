@@ -823,11 +823,18 @@ static const char *stats_rcode_name(int r) {
     return n[r & 15];
 }
 
-/* Prometheus label value (text format: \\ \" and \n are escaped) */
+/* Prometheus label value (text format: \\ \" and \n are escaped).  The format is UTF-8 and a scraper refuses the whole page for one bad label: an octet that is none
+ * (a view name can hold any) is written as \DDD, as in a zone name, so that two names stay two labels */
 static void prom_lv(const char *s) {
     putchar('"');
-    for (; *s; s++) {
-        if (*s == '\\') fputs("\\\\", stdout);
+    size_t left = strlen(s), l;
+    for (; left > 0; s += l, left -= l) {
+        l = dns_json_utf8_len(s, left);
+        if (l == 0) {
+            printf("\\\\%03u", (unsigned)(unsigned char)*s);
+            l = 1;
+        } else if (l > 1) fwrite(s, 1, l, stdout);
+        else if (*s == '\\') fputs("\\\\", stdout);
         else if (*s == '"') fputs("\\\"", stdout);
         else if (*s == '\n') fputs("\\n", stdout);
         else putchar(*s);

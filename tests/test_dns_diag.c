@@ -169,6 +169,8 @@ static void expect_fput(void (*put)(FILE *, const char *), const char *in, const
 
 /* the string with its quotes; the two ways to write a byte that is no UTF-8 */
 static void test_fput(void) {
+    CHECK(dns_json_utf8_len("", 0) == 0 && dns_json_utf8_len("a", 1) == 1 && dns_json_utf8_len("\xC3\xA9", 2) == 2 && dns_json_utf8_len("\xC3\xA9", 1) == 0 &&
+          dns_json_utf8_len("\xED\xA0\x80", 3) == 0 && dns_json_utf8_len("\xF4\x8F\xBF\xBF", 4) == 4);
     expect_fput(dns_json_fput, NULL, "null");
     expect_fput(dns_json_fput, "", "\"\"");
     expect_fput(dns_json_fput, "a\"b\\c\n\x7f", "\"a\\\"b\\\\c\\u000a\\u007f\"");

@@ -379,6 +379,16 @@ static void test_karictl(void) {
         js[fread(js, 1, sizeof(js) - 1, jf)] = '\0';
         fclose(jf);
         assert(strstr(js, "{\"zone\":\"a\\\"b\\\\c.test.\",\"view\":\"v1\xEF\xBF\xBD\xC3\xA9\","));
+        /* the same name as a Prometheus label: the page must be UTF-8 too, and the octet stays visible */
+        g_out_path = jp;
+        assert(run_tool(karictl_main, "karictl", "-c", cp, "stats", NULL) == 0);
+        g_out_path = NULL;
+        jf = fopen(jp, "r");
+        assert(jf);
+        js[fread(js, 1, sizeof(js) - 1, jf)] = '\0';
+        fclose(jf);
+        assert(strstr(js, "zone=\"a\\\"b\\\\c.test.\",view=\"v1\\\\233\xC3\xA9\""));
+        assert(!strstr(js, "\xE9\xC3\xA9"));
     }
     run_tool(karictl_main, "karictl", "-c", cp, "stats", "--format=prometheus", "--limit", "2", NULL);
     run_tool(karictl_main, "karictl", "-c", cp, "stats", "--format", "json", "--limit", "1", NULL);

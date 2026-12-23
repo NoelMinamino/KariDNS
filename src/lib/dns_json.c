@@ -12,7 +12,9 @@ typedef struct {
 } esc_sink_t;
 
 /* the length of the valid UTF-8 sequence at s[0..n) (RFC 3629: no overlong forms, no surrogates, nothing above U+10FFFF), or 0 */
-static size_t utf8_seq_len(const unsigned char *s, size_t n) {
+size_t dns_json_utf8_len(const char *in, size_t n) {
+    const unsigned char *s = (const unsigned char *)in;
+    if (n == 0) return 0;
     unsigned char c = s[0];
     if (c < 0x80) return 1;
     if (c >= 0xC2 && c <= 0xDF) return n >= 2 && (s[1] & 0xC0) == 0x80 ? 2 : 0;
@@ -35,7 +37,7 @@ static void esc_core(const unsigned char *s, size_t n, const esc_sink_t *k) {
     while (i < n) {
         unsigned char c = s[i];
         bool special = c < 0x20 || c == 0x7F || c == '"' || c == '\\';
-        size_t l = special ? 0 : utf8_seq_len(s + i, n - i);
+        size_t l = special ? 0 : dns_json_utf8_len((const char *)s + i, n - i);
         if (l > 0) {                                             /* part of the plain run */
             i += l;
             continue;

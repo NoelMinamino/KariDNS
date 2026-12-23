@@ -4275,7 +4275,7 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
                 }
                 uint8_t next_hash[255];
                 size_t next_hash_len = dns_base32hex_decode(rec->rdata[4], strlen(rec->rdata[4]), next_hash, sizeof(next_hash));
-                /* RFC 5155 3.1.6: the Hash Length is 1 to 255 octets.  An empty field would be encoded with
+                /* RFC 5155 3.1.6: the Hash Length is 1 to 255 octets.  A length that no octets give (one digit) is refused by the decoder.  An empty field would be encoded with
                  * Hash Length 0, which the wire decoder above and zone_image_validate_ex() refuse: a database zone with such a row failed at its encoding (fuzz_pdns_content) */
                 if (next_hash_len == (size_t)-1 || next_hash_len == 0) return -1;
 

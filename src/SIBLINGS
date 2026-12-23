@@ -183,7 +183,7 @@ tests/check_diag_codes.pl
 tests/check_log_twins.pl
 
 [json-output]
-note: every JSON string is written by src/lib/dns_json.c (RFC 8259 7 and 8.1: an octet that is no UTF-8 is U+FFFD; dag --replay keeps its value as \u00XX); a new JSON output uses it, and the test of the program feeds it such an octet. The Prometheus labels of karictl and karidns-tapstat have another escape rule and stay apart.
+note: every JSON string is written by src/lib/dns_json.c (RFC 8259 7 and 8.1: an octet that is no UTF-8 is U+FFFD; dag --replay keeps its value as \u00XX); a new JSON output uses it, and the test of the program feeds it such an octet. The Prometheus labels have another escape rule and stay apart, but must be UTF-8 as well: karictl writes other octets as \DDD (prom_lv), those of karidns-tapstat are names in presentation form (ASCII).
 src/lib/dns_json.c
 src/lib/dns_json.h
 src/lib/dns_diag.c

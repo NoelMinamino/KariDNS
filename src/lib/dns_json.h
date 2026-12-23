@@ -13,6 +13,9 @@
 #include <stddef.h>
 #include <stdio.h>
 
+/* The length of the valid UTF-8 sequence (as above) that in[0..n) starts with, 0 when it starts with none: for other texts that must be UTF-8 (Prometheus labels) */
+size_t dns_json_utf8_len(const char *in, size_t n);
+
 /* The content of the string (no quotes) for in[0..n).  The result goes to out like snprintf(): at most cap - 1 bytes and a
  * NUL; returns the length the full result has (at most 6 * n). */
 size_t dns_json_escape(char *out, size_t cap, const char *in, size_t n);
