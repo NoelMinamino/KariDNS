@@ -29,6 +29,7 @@ int dq_result_put(dq_msgb_t *b, const dq_report_t *r) {
         dq_msgb_u64(b, "t_connects", c->connects); dq_msgb_u64(b, "t_connect_fails", c->connect_fails); dq_msgb_u64(b, "t_resets", c->resets);
         dq_msgb_u64(b, "t_server_closes", c->server_closes); dq_msgb_u64(b, "t_short_reads", c->short_reads);
         dq_msgb_u64(b, "t_conn_sum", c->conn_sum_ns); dq_msgb_u64(b, "t_conn_cnt", c->conn_cnt); dq_msgb_u64(b, "t_conn_max", c->conn_max_ns);
+        dq_msgb_u64(b, "t_gave_up", c->gave_up);
     }
     if (r->tls) {   /* (only a TLS run, in the same way; an agent without TLS refuses the option --tls) */
         dq_msgb_u64(b, "tls", 1);
@@ -98,7 +99,8 @@ int dq_result_get(const dq_msg_t *m, dq_report_t *r, char *err, size_t errlen) {
                 (dq_msg_get(m, "t_connects") && !dq_msg_u64(m, "t_connects", &c->connects)) || (dq_msg_get(m, "t_connect_fails") && !dq_msg_u64(m, "t_connect_fails", &c->connect_fails)) ||
                 (dq_msg_get(m, "t_resets") && !dq_msg_u64(m, "t_resets", &c->resets)) || (dq_msg_get(m, "t_server_closes") && !dq_msg_u64(m, "t_server_closes", &c->server_closes)) ||
                 (dq_msg_get(m, "t_short_reads") && !dq_msg_u64(m, "t_short_reads", &c->short_reads)) || (dq_msg_get(m, "t_conn_sum") && !dq_msg_sum(m, "t_conn_sum", &c->conn_sum_ns)) ||
-                (dq_msg_get(m, "t_conn_cnt") && !dq_msg_u64(m, "t_conn_cnt", &c->conn_cnt)) || (dq_msg_get(m, "t_conn_max") && !dq_msg_u64(m, "t_conn_max", &c->conn_max_ns))) {
+                (dq_msg_get(m, "t_conn_cnt") && !dq_msg_u64(m, "t_conn_cnt", &c->conn_cnt)) || (dq_msg_get(m, "t_conn_max") && !dq_msg_u64(m, "t_conn_max", &c->conn_max_ns)) ||
+                (dq_msg_get(m, "t_gave_up") && !dq_msg_u64(m, "t_gave_up", &c->gave_up))) {
                 mset(err, errlen, "a result field is not a number");
                 return -1;
             }
@@ -117,7 +119,7 @@ int dq_result_get(const dq_msg_t *m, dq_report_t *r, char *err, size_t errlen) {
         r->tls = tv != 0;
         r->tls_resume = rv != 0;
     }
-    if (c->completed > c->sent || c->tls_resumed > c->tls_handshakes || c->lost > c->sent || rsum != c->completed || c->truncated > c->completed || hcount > c->completed || (hcount && hmin > hmax)) {
+    if (c->completed > c->sent || c->tls_resumed > c->tls_handshakes || c->lost > c->sent || rsum != c->completed || c->truncated > c->completed || hcount > c->completed || c->gave_up > thr || (hcount && hmin > hmax)) {
         mset(err, errlen, "the counts of a result do not add up");
         return -1;
     }
@@ -260,6 +262,13 @@ static int ctl_app_result(void *app, unsigned i, const dq_msg_t *m, char *err, s
     return dq_result_get(m, &p->rep[i], err, errlen);
 }
 
+/* what one sender did.  One that gave up says so in its own log only, which is on another host: a merged report of fewer queries than asked must not pass for a whole run */
+static void sender_line(FILE *st, const char *who, const char *name, const dq_report_t *r, double timeout) {
+    fprintf(st, "[%s%s] sent %" PRIu64 ", completed %" PRIu64 ", lost %" PRIu64 ", %.1f qps, I/O path %s\n", who, name, r->c.sent, r->c.completed, r->c.lost,
+            r->run_s > 0 ? (double)r->c.completed / r->run_s : 0.0, r->io_name ? r->io_name : "");
+    if (r->c.gave_up) fprintf(st, "[%s%s] stopped early: %" PRIu64 " of %u thread(s) gave up, no connection to the server for %.1f s\n", who, name, r->c.gave_up, r->threads, timeout);
+}
+
 int dq_controller(dq_cfg_t *c, int argc, char **argv, dq_run_fn run, atomic_bool *stop, FILE *st) {
     char err[300];
     ctl_app_t app = { .c = c, .argc = argc, .argv = argv };
@@ -352,14 +361,8 @@ int dq_controller(dq_cfg_t *c, int argc, char **argv, dq_run_fn run, atomic_bool
         rep.tls = c->qo.tls;
         rep.tls_resume = !c->tls_no_resume;
         snprintf(rep.server, sizeof rep.server, "%.200s:%d, %u senders", c->server, c->port, nsend);
-        for (unsigned i = 0; i < x.n; i++) {
-            const dq_report_t *r = &app.rep[i];
-            fprintf(st, "[Agent %s] sent %" PRIu64 ", completed %" PRIu64 ", lost %" PRIu64 ", %.1f qps, I/O path %s\n", x.ag[i].name, r->c.sent, r->c.completed, r->c.lost,
-                    r->run_s > 0 ? (double)r->c.completed / r->run_s : 0.0, r->io_name);
-        }
-        if (!c->no_local)
-            fprintf(st, "[Local] sent %" PRIu64 ", completed %" PRIu64 ", lost %" PRIu64 ", %.1f qps, I/O path %s\n", local.c.sent, local.c.completed, local.c.lost,
-                    local.run_s > 0 ? (double)local.c.completed / local.run_s : 0.0, local.io_name ? local.io_name : "");
+        for (unsigned i = 0; i < x.n; i++) sender_line(st, "Agent ", x.ag[i].name, &app.rep[i], c->timeout);
+        if (!c->no_local) sender_line(st, "Local", "", &local, c->timeout);
         fflush(st);
         if (c->json) dq_print_json(stdout, &rep);
         else dq_print_text(stdout, &rep);

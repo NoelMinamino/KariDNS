@@ -21,6 +21,7 @@ static int set_nonblock(dq_sock_t s) { u_long on = 1; return ioctlsocket(s, FION
 typedef WSAPOLLFD dq_pollfd;
 #define dq_pollfn(p, n, ms) WSAPoll((p), (ULONG)(n), (ms))
 #define DQ_SENDFLAGS 0
+#define DQ_SHUT_WR SD_SEND
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -30,6 +31,7 @@ typedef WSAPOLLFD dq_pollfd;
 #include <time.h>
 #include <unistd.h>
 #define dq_close close
+#define DQ_SHUT_WR SHUT_WR
 #define would_block() (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
 #define in_progress() (errno == EINPROGRESS || errno == EINTR)
 static int set_nonblock(dq_sock_t s) { int fl = fcntl(s, F_GETFL, 0); return fl < 0 ? -1 : fcntl(s, F_SETFL, fl | O_NONBLOCK); }
@@ -82,6 +84,8 @@ typedef struct {
     bool drained;               /* the last call gave out the backlog and did not look at the sockets */
     char tls_desc[256];         /* what the first handshake agreed on */
     bool keep, backlog;
+    dq_sock_t *old;             /* TLS: the sockets of ended connections, a ring, the oldest at oldhead: see old_keep() */
+    unsigned oldcap, oldhead, nold;
     struct sockaddr_storage dst;
     socklen_t dlen;
     char bind[64];
@@ -123,16 +127,41 @@ static void ready_events(tcpio_t *io, unsigned i) {
     io->pf[i].events = (c->txoff < c->txlen && !c->wr_rd) || c->rd_wout ? POLLIN | POLLOUT : POLLIN;
 }
 
+/* TLS: how many sockets of ended connections a worker keeps (0 = none).  Only where connections end as a matter of course; as many as it has connections, so that each is kept
+ * for about the life of a connection, and some more for a worker with few of them, whose connections live for a fraction of a millisecond */
+unsigned dq_tcp_old_socks(const dq_cfg_t *c) { return c->qo.tls && (!c->qo.keepopen || c->queries_per_conn) ? c->sockets + 64 : 0; }
+
+/* closes the oldest of the kept sockets; what the server had sent is read first (Linux answers unread data with a reset at the close) */
+static void old_close(tcpio_t *io) {
+    char b[512];
+    dq_sock_t s = io->old[io->oldhead];
+    io->oldhead = (io->oldhead + 1) % io->oldcap;
+    io->nold--;
+    for (int k = 0; k < 16 && recv(s, b, sizeof b, 0) > 0; k++) { }
+    dq_close(s);
+}
+
+/* A TLS connection that ends here: our close_notify is out, and the server answers it with its own (RFC 8446 6.1).  Had the socket been closed by then, the kernel would answer
+ * that data with a reset, one for every connection; and FreeBSD sends about 200 resets a second at most, for the whole host (net.inet.icmp.icmplim).  Without its reset the server's
+ * end stays in LAST_ACK, and a new connection that gets the same source port hangs for 1 s, 3 s or longer: the old end answers its SYN.  So only our direction is closed (a FIN,
+ * as from close()), and the socket is kept until many others have ended: the kernel takes the close_notify and the FIN of the server, nothing has to be read or waited for */
+static void old_keep(tcpio_t *io, dq_sock_t s) {
+    if (io->nold == io->oldcap) old_close(io);
+    shutdown(s, DQ_SHUT_WR);
+    io->old[(io->oldhead + io->nold++) % io->oldcap] = s;
+}
+
 /* the connection is over (the socket is closed, the buffers are empty); it is started again at once, or at retry_at.  The queries that were outstanding on it
  * will not be answered: the worker is told (at the next call, see service()) and counts them lost then, not after the timeout */
 static void conn_close(tcpio_t *io, unsigned i, uint64_t retry_at) {
     tconn_t *c = &io->c[i];
-    dq_tls_end(c->tls);
+    bool answers = dq_tls_end(c->tls) && !c->eof;   /* the server has yet to send its close_notify */
     c->tls = NULL;
     c->more = c->rd_wout = c->wr_rd = false;
     c->nsent = 0;
     c->held = false;
-    if (c->s != DQ_BADSOCK) dq_close(c->s);
+    if (answers && io->oldcap) old_keep(io, c->s);
+    else if (c->s != DQ_BADSOCK) dq_close(c->s);
     c->s = DQ_BADSOCK;
     if (c->st == TS_CONNECTING || c->st == TS_HANDSHAKE) io->nconnecting--;
     if (c->st == TS_READY) {
@@ -575,6 +604,8 @@ static void tcp_close(dq_io_t *p) {
         }
         free(io->c);
     }
+    while (io->nold) old_close(io);
+    free(io->old);
     if (io->tls) dq_tls_free(io->tls);
     free(io->pf);
     free(io->idle);
@@ -603,7 +634,9 @@ static int tcp_open(dq_io_t **out, const dq_cfg_t *c, dq_target_t *tg, unsigned 
     io->dropq = malloc(sizeof(uint32_t) * nchan);
     io->doneq = malloc(sizeof(uint32_t) * nchan);
     io->rxbuf = malloc((size_t)c->batch * DQ_RXMAX);
-    if (!io->c || !io->pf || !io->idle || !io->dropq || !io->doneq || !io->rxbuf) { snprintf(err, errlen, "out of memory"); tcp_close((dq_io_t *)io); return -1; }
+    io->oldcap = dq_tcp_old_socks(c);
+    io->old = io->oldcap ? malloc(sizeof(dq_sock_t) * io->oldcap) : NULL;
+    if (!io->c || !io->pf || !io->idle || !io->dropq || !io->doneq || !io->rxbuf || (io->oldcap && !io->old)) { snprintf(err, errlen, "out of memory"); tcp_close((dq_io_t *)io); return -1; }
     for (unsigned i = 0; i < nchan; i++) io->c[i].s = DQ_BADSOCK;
     if (c->qo.tls && !(io->tls = dq_tls_new(c, nchan, err, errlen))) { tcp_close((dq_io_t *)io); return -1; }
     for (unsigned i = 0; i < nchan; i++) {

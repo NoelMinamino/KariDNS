@@ -182,6 +182,7 @@ static void *worker_main(void *arg) {
                 int pc = w->ops->pick(w->io, c);
                 if (pc == -2) {   /* TCP: no connection for a whole timeout; what is outstanding is waited for, nothing more is sent */
                     fprintf(stderr, "dnsqps: no %s connection to the server for %.1f s: giving up (%" PRIu64 " queries sent)\n", cfg->qo.tls ? "TLS" : "TCP", cfg->timeout, w->cnt.sent);
+                    w->cnt.gave_up = 1;
                     sending = false;
                     cap = 0;
                 } else if (pc < 0) cap = 0;
@@ -411,9 +412,10 @@ static int check_chan_limit(const dq_io_ops_t *ops, const dq_cfg_t *cfg, unsigne
         }
         return 0;
     }
-    uint64_t lim = dq_fd_limit(), need = total + nthr + (cfg->null_target ? nthr + (cfg->qo.tcp ? total : 0) : 0) + 32;   /* the sockets, one wait descriptor per thread, a reflector socket per thread, the std streams and the rest */
+    uint64_t old = (uint64_t)nthr * dq_tcp_old_socks(cfg);   /* (TLS: ended connections, as many as there are channels and a fixed number) */
+    uint64_t lim = dq_fd_limit(), need = total + old + nthr + (cfg->null_target ? nthr + (cfg->qo.tcp ? total : 0) : 0) + 32;   /* the sockets, one wait descriptor per thread, a reflector socket per thread, the std streams and the rest */
     if (need > lim) {
-        uint64_t fixed = 32 + nthr + (cfg->null_target ? nthr : 0), per = (uint64_t)nthr * (cfg->null_target && cfg->qo.tcp ? 2 : 1);   /* (a TCP reflector in this process holds the other end of every connection) */
+        uint64_t fixed = 32 + nthr + (cfg->null_target ? nthr : 0) + (old ? old - total : 0), per = (uint64_t)nthr * ((cfg->null_target && cfg->qo.tcp) || old ? 2 : 1);   /* (a TCP reflector in this process holds the other end of every connection) */
         uint64_t most = lim > fixed ? (lim - fixed) / per : 0;
         snprintf(err, errlen, "-T %u x -c %u = %" PRIu64 " sockets need about %" PRIu64 " open files, the limit is %" PRIu64 " (RLIMIT_NOFILE, ulimit -n; the hard limit is as far as dnsqps raises it): at most -c %" PRIu64 " with -T %u",
                  nthr, nchan, total, need, lim, most, nthr);

@@ -293,11 +293,13 @@ void dq_tls_describe(const dq_tlsc_t *c, char *buf, size_t n) {
              al ? (int)al : 4, al ? (const char *)ap : "none", t->verify ? "verified for " : "NOT verified (--tls-insecure)", t->verify ? t->name : "");
 }
 
-void dq_tls_end(dq_tlsc_t *c) {
-    if (!c) return;
+bool dq_tls_end(dq_tlsc_t *c) {
+    if (!c) return false;
+    bool sound = c->up && !c->broken;
     ERR_clear_error();
-    if (c->up && !c->broken) SSL_shutdown(c->ssl);   /* one close_notify, the answer to it is not waited for (RFC 8446 6.1) */
+    if (sound) SSL_shutdown(c->ssl);   /* one close_notify, the answer to it is not waited for (RFC 8446 6.1) */
     else if (c->serr) SSL_set_shutdown(c->ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);   /* the socket failed, the TLS 1.2 session did not: SSL_free() would end it */
     SSL_free(c->ssl);   /* (and the BIO) */
     free(c);
+    return sound;
 }

@@ -2028,6 +2028,11 @@ static void test_tls_opts(void) {
     CHECK(tls_cfg(&c, "--tls --tls-insecure --tls-min=1.2 --no-tls-resume --tls-resume", err, sizeof err) == 0 && c.tls_insecure && c.tls_min == 12 && !c.tls_no_resume);
     CHECK(tls_cfg(&c, "--tls +keepopen --pipeline 8 --queries-per-conn 100", err, sizeof err) == 0 && c.pipeline == 8 && c.queries_per_conn == 100);
     CHECK(tls_cfg(&c, "+tcp +keepopen --queries-per-conn 0", err, sizeof err) == 0 && c.queries_per_conn == 0);
+    /* the sockets of ended connections are kept where connections end as a matter of course, and only over TLS */
+    CHECK(tls_cfg(&c, "--tls -c 10", err, sizeof err) == 0 && dq_tcp_old_socks(&c) == 74);
+    CHECK(tls_cfg(&c, "--tls -c 10 +keepopen --queries-per-conn 5", err, sizeof err) == 0 && dq_tcp_old_socks(&c) == 74);
+    CHECK(tls_cfg(&c, "--tls -c 10 +keepopen", err, sizeof err) == 0 && dq_tcp_old_socks(&c) == 0);
+    CHECK(tls_cfg(&c, "+tcp -c 10", err, sizeof err) == 0 && dq_tcp_old_socks(&c) == 0);
     static const struct { const char *line, *say; } bad[] = {
         { "--proto quic", "udp, tcp or tls" }, { "--proto", "needs a value" }, { "--tls=1", "takes no value" }, { "--tls --tls-min 1.1", "1.2 or 1.3" }, { "--tls --tls-min 1.30", "1.2 or 1.3" },
         { "--tls --tls-min", "needs a value" }, { "--tls --tls-ca=", "tls-ca" }, { "--tls --tls-sni=", "tls-sni" }, { "--tls-ca ca.pem", "need --tls" }, { "--tls-sni a.test", "need --tls" },
@@ -2248,6 +2253,10 @@ static void test_tls_report(void) {
     r.run_s = 1;
     r.c.sent = r.c.completed = r.c.rcode[0] = 10;
     r.c.tls_handshakes = 10; r.c.tls_resumed = 6; r.c.tls_errors = 2;
+    r.threads = 3;
+    CHECK(!strstr(report_str(&r, false, s, sizeof s), "Stopped early") && strstr(report_str(&r, true, s, sizeof s), ",\"gave_up\":0"));
+    r.c.gave_up = 2;
+    CHECK(strstr(report_str(&r, false, s, sizeof s), "  Stopped early:        2 of 3 thread(s) gave up, ") && strstr(report_str(&r, true, s, sizeof s), ",\"gave_up\":2"));
     r.c.tls_full_sum_ns = 8000000; r.c.tls_res_sum_ns = 3000000; r.c.tls_max_ns = 4000000;
     CHECK(strstr(report_str(&r, false, s, sizeof s), "resumption on; handshakes 10 (full 4, resumed 6), errors 2\n"));
     CHECK(strstr(s, "Handshake time (s):   full avg 0.002000, resumed avg 0.000500, max 0.004000 "));
@@ -2258,7 +2267,7 @@ static void test_tls_report(void) {
     a.tls_max_ns = 9;
     a.tls_res_sum_ns = UINT64_MAX - 5;
     dq_counts_add(&a, &r.c);
-    CHECK(a.tls_handshakes == 20 && a.tls_resumed == 12 && a.tls_errors == 4 && a.tls_full_sum_ns == 16000000 && a.tls_res_sum_ns == UINT64_MAX && a.tls_max_ns == 4000000);
+    CHECK(a.tls_handshakes == 20 && a.tls_resumed == 12 && a.tls_errors == 4 && a.gave_up == 4 && a.tls_full_sum_ns == 16000000 && a.tls_res_sum_ns == UINT64_MAX && a.tls_max_ns == 4000000);
     /* the result of an agent and back */
     dq_msgb_t b;
     CHECK(dq_msgb_init(&b, "RESULT") && dq_result_put(&b, &r) == 0);
@@ -2268,13 +2277,16 @@ static void test_tls_report(void) {
     CHECK(dq_msg_parse(copy, b.len - 4, &m, err, sizeof err) == 0 && dq_result_get(&m, &r2, err, sizeof err) == 0);
     CHECK(r2.tls && r2.tls_resume && r2.tcp && !strcmp(r2.io_name, "tls") && !memcmp(&r2.c, &r.c, sizeof r.c));
     static const struct { const char *key, *val; } tam[] = { { "tls_resumed", "11" }, { "tls_resumed", "x" }, { "tls_handshakes", "-1" }, { "tls_errors", "" }, { "tls_full_sum", "18446744073709551616" },
-                                                             { "tls_max", "1.5" }, { "tls_resume", "yes" }, { "tls", "y" } };
+                                                             { "tls_max", "1.5" }, { "tls_resume", "yes" }, { "tls", "y" }, { "t_gave_up", "x" }, { "t_gave_up", "4" } };   /* (more than the threads) */
     for (size_t i = 0; i < sizeof tam / sizeof tam[0]; i++) {
         dq_msg_t m2 = m;
         for (unsigned k = 0; k < m2.n; k++)
             if (!strcmp(m2.k[k], tam[i].key)) m2.v[k] = (char *)(uintptr_t)tam[i].val;
         CHECK(dq_result_get(&m2, &r2, err, sizeof err) == -1 && err[0]);
     }
+    for (unsigned k = 0; k < m.n; k++)   /* an agent built before the field: nobody is said to have given up */
+        if (!strcmp(m.k[k], "t_gave_up")) m.k[k] = (char *)(uintptr_t)"other";
+    CHECK(dq_result_get(&m, &r2, err, sizeof err) == 0 && r2.c.gave_up == 0);
     for (unsigned k = 0; k < m.n; k++)   /* a field that is not there */
         if (!strcmp(m.k[k], "tls_errors")) m.k[k] = (char *)(uintptr_t)"other";
     CHECK(dq_result_get(&m, &r2, err, sizeof err) == -1);

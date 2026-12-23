@@ -483,14 +483,17 @@ queries written, as for UDP. The report adds \fBconnections made\fR,
 the connection was in use), \fBclosed by the server\fR and \fBclosed in an
 answer\fR (the server closed the connection in the middle of an answer): in the
 JSON a \fB"tcp"\fR object with \fBkeepopen\fR, \fBpipeline\fR, \fBconnects\fR,
-\fBconnect_failures\fR, \fBresets\fR, \fBserver_closes\fR, \fBshort_reads\fR and
-\fBconnect_s\fR. A message shorter than a DNS header is counted malformed and
-skipped; the framing is not lost. Of an answer longer than 4096 octets the first
-4096 are read (the header, the RCODE, the first records): the bytes it had are
-counted in full, and the records beyond are not looked at and not called
-malformed. If no connection can be made for a whole \fB\-t\fR timeout the run
-gives up (\fBno TCP connection to the server for N s\fR) and exits 1 when
-nothing was answered.
+\fBconnect_failures\fR, \fBresets\fR, \fBserver_closes\fR, \fBshort_reads\fR,
+\fBgave_up\fR and \fBconnect_s\fR. A message shorter than a DNS header is
+counted malformed and skipped; the framing is not lost. Of an answer longer than
+4096 octets the first 4096 are read (the header, the RCODE, the first records):
+the bytes it had are counted in full, and the records beyond are not looked at
+and not called malformed. If no connection can be made for a whole \fB\-t\fR
+timeout the run gives up (\fBno TCP connection to the server for N s\fR) and
+exits 1 when nothing was answered. Each thread decides this for its own
+connections: the report then has a line \fBStopped early\fR with the number of
+threads that gave up (\fBgave_up\fR in the JSON, 0 in a complete run), and the
+exit status stays 0 when some answer came.
 .PP
 \fBdnsqps \-\-reflect ADDR:PORT +tcp\fR is a TCP reflector (one thread, an
 answer per message with QR set); \fB\-\-reflect\-close\-after N\fR makes it
@@ -553,6 +556,13 @@ turn it off; a line of the query file may do so for its query.
 1.3 ticket is used once, the newest first; a TLS 1.2 session until the server
 gives a new one. The connections made before the run have full handshakes and
 leave the tickets for the first ones in it. Early data (0-RTT) is not sent.
+.IP \(bu 2
+\fBThe end of a connection.\fR dnsqps sends its close_notify and closes its
+direction; the socket is kept for a while, so that the close_notify the server
+answers with (RFC 8446 6.1) is taken and not reset. A thread keeps as many of
+these sockets as it has connections (\fB\-c\fR), and 64 more; they count for the
+open-file limit. As over TCP, the client closes first and has the TIME_WAIT
+sockets.
 .IP \(bu 2
 \fBWhat is counted.\fR The latency is from the write of a query to its answer;
 the connect and the handshake have lines of their own. The report adds the
@@ -630,7 +640,9 @@ everywhere), which the controller adds to its own: the sums and the percentiles
 of the merged report are exact for the histogram's resolution. The text (or
 \fB\-\-json\fR) report is the usual one for the whole run, with the sender count
 in the server field and one \fB[Agent HOST:PORT]\fR line each (and
-\fB[Local]\fR) before it; the run time is the longest of the senders.
+\fB[Local]\fR) before it (a second one, \fBstopped early\fR, for a sender with
+threads that gave up for want of a TCP or TLS connection: the report is then not
+that of a complete run); the run time is the longest of the senders.
 .IP \(bu 2
 \fBFailures stop the run.\fR An agent that cannot connect, does not answer
 HELLO, refuses the run (a bad option, a missing query file, a NIC that does not

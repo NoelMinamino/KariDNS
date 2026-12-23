@@ -18,11 +18,17 @@
  *     --garbage-after N  after N answers something that is no TLS record is written
  *     --key-update N     after every N answers the keys are changed (RFC 8446 4.6.3), and the client is asked to change its own
  *     --dup              every answer is sent twice
+ *     --look-end         counts the connections whose client did not take the close_notify that answers its own (bad_ends): it reset the connection, or nothing acknowledged the
+ *                        close within 0.2 s (FreeBSD sends a limited number of resets a second, then none)
  *     --spout            the first connection with a query gets no answer to it but, without an end, messages that answer nothing */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#ifdef __FreeBSD__
+#include <netinet/tcp_fsm.h>
+#define TCP_LAST_ACK TCPS_LAST_ACK
+#endif
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -116,8 +122,8 @@ static int make_certs(const char *dir) {
 
 /* ---------------------------------------------------------------- what was seen, and how to behave */
 static atomic_ulong n_conns, n_active, n_full, n_resumed, n_failed, n_v12, n_v13, n_alpn_dot, n_alpn_none, n_sni_ok, n_sni_none, n_sni_other, n_queries, n_unpadded, n_badpad, n_noopt, n_multiopt,
-    n_maxdepth, n_maxconn, n_notify;
-static struct { bool tls12, tls13, no_alpn, no_tickets, dribble, abrupt, dup, spout; unsigned long stall, hold, big, close_after, cut_after, garbage_after, key_update; const char *cert; } o = { .cert = "server" };
+    n_maxdepth, n_maxconn, n_notify, n_bad_ends;
+static struct { bool tls12, tls13, no_alpn, no_tickets, dribble, abrupt, dup, spout, look_end; unsigned long stall, hold, big, close_after, cut_after, garbage_after, key_update; const char *cert; } o = { .cert = "server" };
 static SSL_CTX *g_ctx;
 static atomic_flag g_spouting = ATOMIC_FLAG_INIT;
 static volatile sig_atomic_t g_stop;
@@ -322,6 +328,28 @@ static void serve(int fd, SSL *s) {
 
 typedef struct { int fd; unsigned long no; } arg_t;
 
+static void nap_ms(long ms) { nanosleep(&(struct timespec){ 0, ms * 1000000 }, NULL); }
+
+/* --look-end: the close_notify has been written, and the client had closed before it */
+static bool ended_badly(int fd) {
+    int e = 0;
+    socklen_t el = sizeof e;
+    nap_ms(20);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el) == 0 && (e == ECONNRESET || e == EPIPE)) return true;   /* (EPIPE: Linux, a reset after the FIN) */
+    shutdown(fd, SHUT_WR);
+#if defined(__linux__) || defined(__FreeBSD__)
+    for (int i = 0; i < 8; i++) {   /* (0.18 s in all: before the kernel sends it again, 0.2 s at the earliest) */
+        struct tcp_info ti;
+        socklen_t tl = sizeof ti;
+        nap_ms(20);
+        if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &tl) != 0 || ti.tcpi_state != TCP_LAST_ACK) return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 static void *conn_main(void *p) {
     arg_t a = *(arg_t *)p;
     free(p);
@@ -345,6 +373,7 @@ static void *conn_main(void *p) {
         SSL_free(s);
     }
     ERR_clear_error();
+    if (o.look_end && ended_badly(a.fd)) n_bad_ends++;
     close(a.fd);
     n_active--;
     return NULL;
@@ -393,10 +422,10 @@ static int serve_main(const char *dir) {
     close(ls);
     for (int i = 0; i < 300 && atomic_load(&n_active); i++) nanosleep(&(struct timespec){ 0, 10000000 }, NULL);   /* (the client is gone: its last closes are counted) */
     printf("conns=%lu full=%lu resumed=%lu failed=%lu tls12=%lu tls13=%lu alpn_dot=%lu alpn_none=%lu sni_ok=%lu sni_none=%lu sni_other=%lu queries=%lu unpadded=%lu bad_padding=%lu no_opt=%lu multi_opt=%lu "
-           "max_depth=%lu max_per_conn=%lu close_notify=%lu\n",
+           "max_depth=%lu max_per_conn=%lu close_notify=%lu bad_ends=%lu\n",
            atomic_load(&n_conns), atomic_load(&n_full), atomic_load(&n_resumed), atomic_load(&n_failed), atomic_load(&n_v12), atomic_load(&n_v13), atomic_load(&n_alpn_dot), atomic_load(&n_alpn_none),
            atomic_load(&n_sni_ok), atomic_load(&n_sni_none), atomic_load(&n_sni_other), atomic_load(&n_queries), atomic_load(&n_unpadded), atomic_load(&n_badpad), atomic_load(&n_noopt),
-           atomic_load(&n_multiopt), atomic_load(&n_maxdepth), atomic_load(&n_maxconn), atomic_load(&n_notify));
+           atomic_load(&n_multiopt), atomic_load(&n_maxdepth), atomic_load(&n_maxconn), atomic_load(&n_notify), atomic_load(&n_bad_ends));
     fflush(stdout);
     _exit(0);   /* (a connection may still have its thread) */
 }
@@ -404,7 +433,7 @@ static int serve_main(const char *dir) {
 int main(int argc, char **argv) {
     static const struct { const char *name; bool *flag; unsigned long *num; } opts[] = {
         { "--tls12", &o.tls12, NULL }, { "--tls13", &o.tls13, NULL }, { "--no-alpn", &o.no_alpn, NULL }, { "--no-tickets", &o.no_tickets, NULL }, { "--dribble", &o.dribble, NULL }, { "--abrupt", &o.abrupt, NULL },
-        { "--dup", &o.dup, NULL }, { "--spout", &o.spout, NULL },
+        { "--dup", &o.dup, NULL }, { "--spout", &o.spout, NULL }, { "--look-end", &o.look_end, NULL },
         { "--stall", NULL, &o.stall }, { "--hold", NULL, &o.hold }, { "--big", NULL, &o.big }, { "--close-after", NULL, &o.close_after }, { "--cut-after", NULL, &o.cut_after },
         { "--garbage-after", NULL, &o.garbage_after }, { "--key-update", NULL, &o.key_update } };
     if (argc == 3 && !strcmp(argv[1], "--certs")) return make_certs(argv[2]);

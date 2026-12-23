@@ -34,6 +34,6 @@ int dq_tls_read(dq_tlsc_t *c, void *buf, size_t n);        /* octets (> 0), or o
 int dq_tls_write(dq_tlsc_t *c, const void *buf, size_t n); /* after a WANT_* the same octets are given again (the buffer may have moved, more may follow) */
 bool dq_tls_pending(const dq_tlsc_t *c);                   /* octets were taken from the socket and not read yet: poll() does not know of them */
 void dq_tls_describe(const dq_tlsc_t *c, char *buf, size_t n);   /* version, cipher suite, key exchange, ALPN, what was verified */
-void dq_tls_end(dq_tlsc_t *c);                             /* close_notify when the connection was sound, then freed (NULL: nothing) */
+bool dq_tls_end(dq_tlsc_t *c);                             /* close_notify when the connection was sound, then freed (NULL: nothing); true = it was sent, and the peer will send its own */
 
 #endif
