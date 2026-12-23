@@ -33,13 +33,18 @@ jobs:
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
-          path: all-dist
-          merge-multiple: true
+          path: all-dist      # one directory per artifact: the two macOS jobs make files of the same names, and downloads into one directory write them at once
 
       - name: Generate Checksums & Homebrew Formula
         run: |
           mkdir -p release-assets
-          cp all-dist/* release-assets/ 2>/dev/null || true
+          rm -rf all-dist/macos-macos-26-packages      # the files of macOS 15 are published: they run on 15 and newer, those of 26 on 26 only
+          for f in all-dist/*/*; do
+            b=$(basename "$f")
+            [ ! -e "release-assets/$b" ] || { echo "::error::two artifacts hold $b"; exit 1; }
+            cp "$f" release-assets/
+          done
+          sh .github/scripts/check-release-assets.sh release-assets
           
           TAG_VER="${{ github.ref_name }}"   # the tag itself (v0.6.0): the formula downloads the archive of the tag
           
