@@ -481,7 +481,7 @@ static void m_reread(plug_sup_t *s) {
 
 static void m_refuse(plug_sup_t *s, uint32_t slot, const char *why) {
   plug_mslot_t *sl = &s->s[slot];
-  syslog(LOG_ERR, "[Plugin] zone '%s' in view '%s': the plugin is not started: %s", sl->zone, sl->view, why);
+  syslog(LOG_ERR, "[Plugin] (program.start) zone '%s' in view '%s': the plugin is not started: %s", sl->zone, sl->view, why);
   m_free_exec(sl);
   sl->state = PLUG_MS_REFUSED;
   plug_msg_t m;
@@ -805,7 +805,7 @@ static void m_try_start(plug_sup_t *s, uint32_t slot, int64_t now) {
   if (sl->guarded && m_is_owed(s, sl->uid)) {
     const int64_t cut = m_successor_cut(s, sl);
     if (!plug_sweep_uid(sl->uid, sl->gid, cut)) {
-      syslog(LOG_ERR, "[Plugin] zone '%s' in view '%s': not started: the processes of uid %u could not be swept yet", sl->zone, sl->view, (unsigned)sl->uid);
+      syslog(LOG_ERR, "[Plugin] (program.start) zone '%s' in view '%s': not started: the processes of uid %u could not be swept yet", sl->zone, sl->view, (unsigned)sl->uid);
       sl->started_ms = 0;
       m_schedule(sl, now);
       return;
@@ -814,7 +814,7 @@ static void m_try_start(plug_sup_t *s, uint32_t slot, int64_t now) {
   }
   sl->started_wall_ms = wall_ms();
   if (!plug_spawn_process(sl, &pr, err, sizeof(err))) {
-    syslog(LOG_ERR, "[Plugin] zone '%s' in view '%s': cannot start the plugin: %s", sl->zone, sl->view, err);
+    syslog(LOG_ERR, "[Plugin] (program.start) zone '%s' in view '%s': cannot start the plugin: %s", sl->zone, sl->view, err);
     sl->started_ms = 0;
     m_schedule(sl, now);
     return;
@@ -849,10 +849,10 @@ static void m_try_start(plug_sup_t *s, uint32_t slot, int64_t now) {
 static void m_ended(plug_sup_t *s, uint32_t slot, int st, int64_t now) {
   plug_mslot_t *sl = &s->s[slot];
   if (WIFSIGNALED(st))
-    syslog(LOG_WARNING, "[Plugin] zone '%s' in view '%s': the plugin (pid %d) was killed by signal %d", sl->zone, sl->view, (int)sl->pid,
+    syslog(LOG_WARNING, "[Plugin] (program.ended) zone '%s' in view '%s': the plugin (pid %d) was killed by signal %d", sl->zone, sl->view, (int)sl->pid,
            WTERMSIG(st));
   else
-    syslog(LOG_WARNING, "[Plugin] zone '%s' in view '%s': the plugin (pid %d) exited with status %d", sl->zone, sl->view, (int)sl->pid,
+    syslog(LOG_WARNING, "[Plugin] (program.ended) zone '%s' in view '%s': the plugin (pid %d) exited with status %d", sl->zone, sl->view, (int)sl->pid,
            WIFEXITED(st) ? WEXITSTATUS(st) : -1);
   if (sl->pd >= 0) close(sl->pd);
   sl->pd = -1;
@@ -880,7 +880,7 @@ void plug_sup_handle(plug_sup_t *s, const plug_msg_t *m) {
     break;
   case PLUG_MSG_KILL:
     if (sl->gen == m->gen && sl->seq == m->seq && sl->state == PLUG_MS_RUN) {
-      syslog(LOG_WARNING, "[Plugin] zone '%s' in view '%s': program-max-failures reached; killing the plugin (pid %d)", sl->zone, sl->view,
+      syslog(LOG_WARNING, "[Plugin] (program.ended) zone '%s' in view '%s': program-max-failures reached; killing the plugin (pid %d)", sl->zone, sl->view,
              (int)sl->pid);
       m_kill(sl->pid, sl->pd);                    /* collected by plug_sup_tick(), then started again */
     }
@@ -1566,7 +1566,7 @@ static plug_zone_result_t plug_reconfigure(const server_config_t *cfg, const cha
     }
   }
   if (skipped)
-    syslog(LOG_ERR, "[Plugin] %d zone(s) with type \"program\" but allow-program-zones is not yes; they answer SERVFAIL", skipped);
+    syslog(LOG_ERR, "[Plugin] (program.start) %d zone(s) with type \"program\" but allow-program-zones is not yes; they answer SERVFAIL", skipped);
   /* 3. replacements no longer wanted go at once (no reader has seen them); their slots are free before new ones are taken */
   for (int i = 0; i < PLUG_SLOTS; i++)
     if (s_bs[i].gen && !s_bs[i].retiring && !keep[i] && s_bs[i].pending) cancel_pending(i);
@@ -1656,7 +1656,7 @@ void plug_backend_start(const server_config_t *cfg) {
     cap_rights_t r;
     cap_rights_init(&r, CAP_SEND, CAP_RECV, CAP_EVENT);
     if (cap_rights_limit(g_plug_ctrl_fd, &r) != 0 && errno != ENOSYS) {
-      syslog(LOG_CRIT, "[Plugin] cap_rights_limit on the plugin control socket failed: %m");
+      syslog(LOG_CRIT, "[Plugin] (start.sandbox) cap_rights_limit on the plugin control socket failed: %m");
       backend_exit(EXIT_FAILURE);
     }
   }
@@ -1667,7 +1667,7 @@ void plug_backend_start(const server_config_t *cfg) {
       if (z->type && strcasecmp(z->type, "program") == 0) count++;
   if (count == 0) return;
   if (!cfg->allow_program_zones) {
-    syslog(LOG_CRIT, "[Plugin] %d zone(s) with type \"program\" found but allow-program-zones is not set to yes in options{}. Refusing to start.",
+    syslog(LOG_CRIT, "[Plugin] (program.start) %d zone(s) with type \"program\" found but allow-program-zones is not set to yes in options{}. Refusing to start.",
            count);
     fprintf(stderr, "[FATAL] type \"program\" zones require 'allow-program-zones yes;' in options{}.\n");
     backend_exit(EXIT_FAILURE); /* O-15: the Backend's threads are running */
@@ -1718,7 +1718,7 @@ static void bk_down(const plug_msg_t *m) {
   if (m->flags & PLUG_DOWN_REFUSED) {
     /* the manager would not start it (the configuration file changed again, no memory, program-user unknown, ...): asked again with the
      * backoff, and at the next reload.  A replacement that is refused leaves the running plugin serving. */
-    syslog(LOG_ERR, "[Plugin] zone '%s' in view '%s': the manager did not start the plugin (see its log); %s", b->obj->domain,
+    syslog(LOG_ERR, "[Plugin] (program.start) zone '%s' in view '%s': the manager did not start the plugin (see its log); %s", b->obj->domain,
            b->obj->view_name, b->pending ? "the running plugin keeps serving" : "the zone answers SERVFAIL");
     bk_schedule_retry((int)m->slot, "refused");
     return;
@@ -1726,7 +1726,7 @@ static void bk_down(const plug_msg_t *m) {
   atomic_store_explicit(&plug_stats(b->obj)->last_status, m->status, memory_order_relaxed);
   if (!b->pending) {
     atomic_store_explicit(&b->obj->dead, true, memory_order_release);
-    syslog(LOG_WARNING, "[Plugin] zone '%s' in view '%s': the plugin (pid %d) has ended; SERVFAIL until the manager has started it again",
+    syslog(LOG_WARNING, "[Plugin] (program.ended) zone '%s' in view '%s': the plugin (pid %d) has ended; SERVFAIL until the manager has started it again",
            b->obj->domain, b->obj->view_name, (int)b->obj->pid);
   }
 }

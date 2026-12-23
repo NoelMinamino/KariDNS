@@ -7,7 +7,7 @@
 #   - the begin line is written once: `[DB] starting: the database zones are being loaded ...`;
 #   - an ordinary query for a name that no zone covers is not answered (dag exit 9) and counted (karidns_not_ready_dropped_total, karidns_db_start_dropped_total): Q1, the engine does not
 #     REFUSE a name whose zone may not have come yet; a zone transfer question for it is not dropped; a reload while it lasts neither ends nor restarts the state;
-#   - once, and once only, `[DB] still starting after 2 s: ...` (KARIDNS_TEST_START_WARN_S=2);
+#   - once, and once only, `[DB] (db.starting) still starting after 2 s: ...` (KARIDNS_TEST_START_WARN_S=2);
 #   - the database comes (the file moved in): one end line, `[DB] starting ended after N s: ... K queries not answered during the start` with K = karidns_db_start_dropped_total (and at least
 #     the queries the test sent); `database: ready`; a name with no zone is REFUSED again; a loader that restarts (killed) and a reload do not begin the state again (still one begin line).
 # Phase B, the same with `not-ready-answer servfail`: the query gets SERVFAIL + EDE 14 (not counted), the begin line names SERVFAIL, REFUSED after the start.
@@ -142,7 +142,7 @@ grep -q 'status: REFUSED\|Transfer failed\|REFUSED' "$T/x.out" && pass "a zone t
 $KA reload > /dev/null 2>&1
 sleep 0.5
 st_has '^database: starting for' && [ "$(nlog '\[DB\] starting: the database zones are being loaded')" = 1 ] && pass "karictl reload while it lasts neither ends nor restarts the state" || { fail "after the reload:"; say_state; }
-waitfor 20 grep -q '\[DB\] still starting after 2 s' "$T/a.log" && pass "the warning: $(grep 'still starting after' "$T/a.log" | head -1 | sed 's/.*\[DB\]/[DB]/' | cut -c1-230)" || fail "no 'still starting after 2 s' line"
+waitfor 20 grep -q '\[DB\] (db.starting) still starting after 2 s' "$T/a.log" && pass "the warning: $(grep 'still starting after' "$T/a.log" | head -1 | sed 's/.*\[DB\]/[DB]/' | cut -c1-230)" || fail "no 'still starting after 2 s' line"
 sleep 3
 [ "$(nlog 'still starting after')" = 1 ] && pass "the warning is written once" || fail "the warning was written $(nlog 'still starting after') times"
 mv "$T/dbA.gone" "$T/dbA"
@@ -192,7 +192,7 @@ conf "$T/dbC" "store \"$T/store\";"
 start_srv
 waitfor 60 ctl_up || fail "the control channel did not answer"
 waitfor 30 st_has '^database: starting for' && pass "C1: an empty store and no database: starting ($($KA status 2>&1 | grep '^database:' | cut -c1-120))" || { fail "C1: the state"; say_state; }
-waitfor 20 grep -q '\[DB\] still starting after 2 s' "$T/a.log" && pass "C1: the one warning: $(grep 'still starting after' "$T/a.log" | head -1 | sed 's/.*\[DB\]/[DB]/' | cut -c1-200)" || fail "C1: no 'still starting after 2 s' line"
+waitfor 20 grep -q '\[DB\] (db.starting) still starting after 2 s' "$T/a.log" && pass "C1: the one warning: $(grep 'still starting after' "$T/a.log" | head -1 | sed 's/.*\[DB\]/[DB]/' | cut -c1-200)" || fail "C1: no 'still starting after 2 s' line"
 grep 'still starting after' "$T/a.log" | grep -q ', [1-9][0-9]* view(s) wait for the first pass' && pass "C1: it says a view waits for the first pass of the store" || fail "C1: the warning: $(grep 'still starting after' "$T/a.log" | cut -c1-250)"
 sleep 1
 st_has '^database: starting for' && pass "C1: still starting (nothing says the database was read)" || { fail "C1: the state after the warning"; say_state; }

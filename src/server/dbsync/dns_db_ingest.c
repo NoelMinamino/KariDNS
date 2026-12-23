@@ -682,7 +682,7 @@ static bool limit_stream_rights(int fd) {
   cap_rights_t r;
   cap_rights_init(&r, CAP_READ, CAP_WRITE, CAP_EVENT);
   if (cap_rights_limit(fd, &r) != 0 && errno != ENOSYS) {
-    syslog(LOG_ERR, "[DB] cannot limit the rights of the loader stream: %s; the stream is not used", strerror(errno));
+    syslog(LOG_ERR, "[DB] (start.sandbox) cannot limit the rights of the loader stream: %s; the stream is not used", strerror(errno));
     return false;                 /* (a descriptor with all the rights of the sender's end is not kept) */
   }
   return true;
@@ -692,7 +692,7 @@ static bool limit_ctrl_rights(int fd) {
   cap_rights_t r;
   cap_rights_init(&r, CAP_RECV, CAP_EVENT);
   if (cap_rights_limit(fd, &r) != 0 && errno != ENOSYS) {
-    syslog(LOG_ERR, "[DB] cannot limit the rights of the loader control socket: %s", strerror(errno));
+    syslog(LOG_ERR, "[DB] (start.sandbox) cannot limit the rights of the loader control socket: %s", strerror(errno));
     return false;
   }
   return true;
@@ -1976,7 +1976,7 @@ static void job_finish(ing_t *g, ing_job_t *j) {
     if (j->again_err && !g->b_store_err) g->b_store_err = j->again_err;      /* (round 3: no verdict, the loader reads the changes of the batch again: BATCH_RESULT tag 7) */
     if (g->rejects_logged < ING_REJECTS_LOGGED) {
       g->rejects_logged++;
-      syslog(LOG_WARNING, "[DB] zone '%s' (view '%s') rejected: %s; the last good version, if any, keeps serving",
+      syslog(LOG_WARNING, "[DB] (db.zone.rejected) zone '%s' (view '%s') rejected: %s; the last good version, if any, keeps serving",
              j->zone, j->view_name, j->reason);
     }
     break;
@@ -2329,7 +2329,7 @@ static void k6_tick(ing_t *g, int64_t now) {
   if (!g_k6_warned && now - t0 >= g_k6_warn_ms) {
     g_k6_warned = true;
     const unsigned views = g->store_proto || g_k6_pop ? db_store_pending_views(NULL, 0) : 0;           /* (k6_ended() counts them only after the startup batch) */
-    syslog(LOG_WARNING, "[DB] still starting after %lld s: the loader %s, its initial load has %s, %u view(s) wait for the first pass of the zone store; %llu queries not answered so far; "
+    syslog(LOG_WARNING, "[DB] (db.starting) still starting after %lld s: the loader %s, its initial load has %s, %u view(s) wait for the first pass of the zone store; %llu queries not answered so far; "
                         "the zones that are here go on answering (a database that cannot be read keeps this state: see the other [DB] lines)",
            (long long)((now - t0 + 500) / 1000), atomic_load_explicit(&g_st.connected, memory_order_relaxed) ? "is connected" : "is not connected",
            atomic_load_explicit(&g_k6_batch, memory_order_relaxed) ? "ended" : "not ended", views,
@@ -2410,13 +2410,13 @@ static void dd_tick(ing_t *g, int64_t now) {
   const long long secs = (long long)((now - g->dd_start + 500) / 1000);
   if (failed + lkfailed > 0 || (g->dd_nolink && timeout > 0)) {
     if (g->dd_fail > 0)
-      syslog(LOG_WARNING, "[DB] %llu queries were not answered in the last %lld s: %u reads of the database failed (the last: %s), %u requests were not answered by the loader in time; store.park.drop.failed %llu, store.lookup.drop.failed %llu, store.park.drop.timeout %llu",
+      syslog(LOG_WARNING, "[DB] (db.queries.dropped) %llu queries were not answered in the last %lld s: %u reads of the database failed (the last: %s), %u requests were not answered by the loader in time; store.park.drop.failed %llu, store.lookup.drop.failed %llu, store.park.drop.timeout %llu",
              (unsigned long long)(failed + lkfailed + timeout), secs, g->dd_fail, g->dd_why, g->dd_tmo, (unsigned long long)failed, (unsigned long long)lkfailed, (unsigned long long)timeout);
     else if (g->dd_tmo > 0 && !g->dd_nolink)                 /* (review #279, 2: requests that timed out are not reads that failed: the loader is behind) */
-      syslog(LOG_WARNING, "[DB] %llu queries were not answered in the last %lld s: the loader did not answer %u requests in time (it is behind; no read of the database failed); store.park.drop.failed %llu, store.lookup.drop.failed %llu, store.park.drop.timeout %llu",
+      syslog(LOG_WARNING, "[DB] (db.queries.dropped) %llu queries were not answered in the last %lld s: the loader did not answer %u requests in time (it is behind; no read of the database failed); store.park.drop.failed %llu, store.lookup.drop.failed %llu, store.park.drop.timeout %llu",
              (unsigned long long)(failed + lkfailed + timeout), secs, g->dd_tmo, (unsigned long long)failed, (unsigned long long)lkfailed, (unsigned long long)timeout);
     else
-      syslog(LOG_WARNING, "[DB] %llu queries were not answered in the last %lld s: %s; store.park.drop.failed %llu, store.lookup.drop.failed %llu, store.park.drop.timeout %llu",
+      syslog(LOG_WARNING, "[DB] (db.queries.dropped) %llu queries were not answered in the last %lld s: %s; store.park.drop.failed %llu, store.lookup.drop.failed %llu, store.park.drop.timeout %llu",
              (unsigned long long)(failed + lkfailed + timeout), secs, g->dd_nolink ? "the loader was not connected" : "the data of their zones could not be read",
              (unsigned long long)failed, (unsigned long long)lkfailed, (unsigned long long)timeout);
     g->dd_reported = true;
@@ -2859,7 +2859,7 @@ static void on_hello(ing_t *g, const kdb_msg_t *m) {
   syslog(LOG_INFO, "[DB] loader connected: pid %u, version %.*s, drivers %.*s", h->pid, (int)h->loader_version.len,
          h->loader_version.p, (int)h->driver.len, h->driver.p);
   if (!snap.enabled || !driver_listed(h->driver.p, h->driver.len, snap.driver)) {
-    syslog(LOG_ERR, "[DB] driver %s is not available in the loader (it has: %.*s); closing the stream", snap.driver,
+    syslog(LOG_ERR, "[DB] (db.loader.unusable) driver %s is not available in the loader (it has: %.*s); closing the stream", snap.driver,
            (int)h->driver.len, h->driver.p);
     drop_stream(g);
     return;
@@ -3329,7 +3329,7 @@ static void on_zone_failed(ing_t *g, const kdb_msg_t *m) {
   sane_copy(reason, sizeof(reason), zf->reason.p, zf->reason.len);
   g->b_failed++;
   atomic_fetch_add_explicit(&g_st.tot_failed, 1, memory_order_relaxed);
-  syslog(LOG_WARNING, "[DB] the loader could not read zone '%s' (view %u, id %lld): %s", zf->name,
+  syslog(LOG_WARNING, "[DB] (db.zone.rejected) the loader could not read zone '%s' (view %u, id %lld): %s", zf->name,
          (unsigned)zf->view, (long long)zf->source_id, reason);
   const char *vname = view_name_at(g, zf->view);
   if (vname[0]) {
@@ -3361,7 +3361,7 @@ static void on_zone_delete(ing_t *g, const kdb_msg_t *m) {
       syslog(LOG_NOTICE, "[DB] delete of zone '%s' (view %u, id %lld) ignored: not registered with that id",
              zd->name, (unsigned)zd->view, (long long)zd->source_id);
     } else {
-      syslog(LOG_ERR, "[DB] zone '%s' (view '%s') could not be deleted from the store; it stays", zd->name, vname);
+      syslog(LOG_ERR, "[DB] (store.write) zone '%s' (view '%s') could not be deleted from the store; it stays", zd->name, vname);
     }
   }
   send_zone_result(g, zd->view, zd->name, st, NULL);
@@ -3427,7 +3427,7 @@ static void on_batch_end(ing_t *g, const kdb_msg_t *m) {
   if (db_recon_noroom_take()) g->b_store_err = ENOSPC;   /* (an entry could not be recorded: without this the loader went past it, and a new zone or a change was not seen before a restart) */
   if (sr < 0) g->b_store_err = -sr;                     /* (else what a zone of the batch set: job_finish(), round 3) */
   if (sr < 0 && !(g->loader_feat & KDB_FEAT_BATCH_STATUS))
-    syslog(LOG_ERR, "[DB] batch %llu: the store could not record it (%s) and the loader cannot be told (it does not read BATCH_RESULT tag 7): it is read again only after a restart",
+    syslog(LOG_ERR, "[DB] (store.write) batch %llu: the store could not record it (%s) and the loader cannot be told (it does not read BATCH_RESULT tag 7): it is read again only after a restart",
            (unsigned long long)b->batch_id, strerror(-sr));
   bool k6_ended_now = false;                             /* 0.8 K6: the state of the start changes before `initial load complete` is written (whoever sees that line finds the gate open and the state ready) */
   if (g->batch_kind == KDB_BATCH_STARTUP) {
@@ -3818,7 +3818,7 @@ static void dbv_away(ing_t *g, struct ing_dbv *v, bool silent, const char *why) 
   char what[64];
   if (silent) snprintf(what, sizeof(what), "nothing has come from it for %lld s", (long long)((v->since_ms - v->sil_ms) / 1000));
   else snprintf(what, sizeof(what), "the reads of %u zones failed in a row", v->bad);
-  syslog(LOG_WARNING, "[DB] the database of view '%s' cannot be read (%s, the last: %s): the zones that are here go on answering and none is marked as refused; the bodies that are wanted are "
+  syslog(LOG_WARNING, "[DB] (db.source.failed) the database of view '%s' cannot be read (%s, the last: %s): the zones that are here go on answering and none is marked as refused; the bodies that are wanted are "
                       "asked for again when it can be read (it is tried after 1 to 60 seconds)", v->view, what, why && why[0] ? why : "no reason given");
 }
 static void dbv_back(ing_t *g, struct ing_dbv *v) {
@@ -4021,7 +4021,7 @@ static struct {
 static void again_say(const char *view, const char *zone, int err) {
   if (!dns_said_once_per(&g_again.said_ms, dns_mono_ms(), 60000)) return;
   g_again.said = true;
-  syslog(LOG_WARNING, "[Store] %u zone(s) are served from memory in a version that the store could not take (zone '%s', view '%s': %s): it is written again, after 1 to 60 seconds each and not while the store is full; a "
+  syslog(LOG_WARNING, "[Store] (store.write) %u zone(s) are served from memory in a version that the store could not take (zone '%s', view '%s': %s): it is written again, after 1 to 60 seconds each and not while the store is full; a "
          "restart before that answers with what was stored before", g_again.n, zone, view, strerror(-err));
 }
 
@@ -4319,7 +4319,7 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
         g->b_rejected++;
         atomic_fetch_add_explicit(&g_st.tot_rejected, 1, memory_order_relaxed);
         g->ch_failed = true;
-        syslog(LOG_ERR, "[DB] zone '%s' (view '%s', id %lld) could not be deleted from the store; it stays", e->has_name ? e->name : "?", vname, (long long)e->source_id);
+        syslog(LOG_ERR, "[DB] (store.write) zone '%s' (view '%s', id %lld) could not be deleted from the store; it stays", e->has_name ? e->name : "?", vname, (long long)e->source_id);
       } else {
         g->b_unchanged++;
       }
@@ -4351,7 +4351,7 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
   if (c->last) {                                           /* the drain is complete up to this cursor, and every entry is in the store: it may be made durable */
     static _Atomic int64_t said;
     if (g->ch_failed) {
-      if (db_store_entry_line(&said)) syslog(LOG_ERR, "[DB] view '%s': an entry of the changes could not be recorded; the cursor is not kept, the changes are read again (by the next start, or now and then while the disk has no room)", vname);
+      if (db_store_entry_line(&said)) syslog(LOG_ERR, "[DB] (store.write) view '%s': an entry of the changes could not be recorded; the cursor is not kept, the changes are read again (by the next start, or now and then while the disk has no room)", vname);
     } else db_recon_cursor_put(vname, c->cursor, c->ident_len ? c->ident : NULL, c->ident_len);
     g->ch_failed = false;
   }
@@ -4415,7 +4415,7 @@ static void handle_msg(ing_t *g, const kdb_msg_t *m) {
 }
 
 static void protocol_error(ing_t *g, const char *reason) {
-  syslog(LOG_ERR, "[DB] protocol error from the loader: %s; closing the stream", reason);
+  syslog(LOG_ERR, "[DB] (db.loader.unusable) protocol error from the loader: %s; closing the stream", reason);
   char line[ST_STR];
   snprintf(line, sizeof(line), "%s", reason);
   st_set_strings(line, NULL);
@@ -6472,7 +6472,7 @@ static void fetch_issue(ing_t *g) {
 }
 
 static void fetch_protocol_error(ing_t *g, const char *reason) {
-  syslog(LOG_ERR, "[DB] protocol error from the loader on the fetch stream: %s; closing it", reason);
+  syslog(LOG_ERR, "[DB] (db.loader.unusable) protocol error from the loader on the fetch stream: %s; closing it", reason);
   fetch_drop(g);
 }
 
@@ -6957,9 +6957,10 @@ static void ma_say(const ma_est_t *e) {
   ma_text_estimate(t, sizeof(t), e);
   syslog(LOG_INFO, "[DB] %s", t);
   if (ma_text_advice(t, sizeof(t), e) > 0)
-    syslog(e->level == MA_LEVEL_ERROR ? LOG_ERR : e->level == MA_LEVEL_WARNING ? LOG_WARNING : LOG_NOTICE, "[DB] %s", t);
-  if (ma_text_over_ram(t, sizeof(t), e, dbdir() != NULL, false) > 0) syslog(LOG_CRIT, "[DB] %s", t);      /* audit L12: a log only, the start goes on */
-  if (ma_text_ram(t, sizeof(t), e) > 0) syslog(LOG_WARNING, "[DB] %s", t);                                 /* audit L18: the store's pages do not fit in the RAM */
+    syslog(e->level == MA_LEVEL_ERROR ? LOG_ERR : e->level == MA_LEVEL_WARNING ? LOG_WARNING : LOG_NOTICE,
+           e->level >= MA_LEVEL_WARNING ? "[DB] (db.memory) %s" : "[DB] %s", t);
+  if (ma_text_over_ram(t, sizeof(t), e, dbdir() != NULL, false) > 0) syslog(LOG_CRIT, "[DB] (db.memory) %s", t);      /* audit L12: a log only, the start goes on */
+  if (ma_text_ram(t, sizeof(t), e) > 0) syslog(LOG_WARNING, "[DB] (db.memory) %s", t);                                 /* audit L18: the store's pages do not fit in the RAM */
 }
 static void ma_check(uint64_t limit, bool event) {
   dbreg_residency_t rs;
@@ -6987,7 +6988,7 @@ static void ma_load_over_ram(uint64_t limit, int64_t now) {
   ma_estimate(&in, &e);
   char t[1400];
   if (ma_text_over_ram(t, sizeof(t), &e, false, true) > 0) {
-    syslog(LOG_CRIT, "[DB] %s", t);
+    syslog(LOG_CRIT, "[DB] (db.memory) %s", t);
     said = true;
   }
 }

@@ -356,6 +356,7 @@ tests/run_response_cache_test.sh	0
 tests/run_response_header_test.sh	8
 tests/run_response_section_order_test.sh	2
 tests/run_restart_crash_record_test.sh	70
+tests/run_error_codes_test.sh	31
 tests/run_roundtrip_test.sh	1
 tests/run_rrl_bind_keys_test.sh	9
 tests/run_rrl_slip_tsig_test.sh	3

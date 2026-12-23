@@ -128,6 +128,11 @@ has "$TMP_DIR/c.sum" "frames=6" "cut file: the complete frames count"
 "$TAPSTAT" >/dev/null 2>&1; [ $? -eq 2 ] && pass "no input: exit 2" || fail "no input"
 "$TAPSTAT" -r x -s y >/dev/null 2>&1; [ $? -eq 2 ] && pass "-r and -s: exit 2" || fail "-r and -s"
 "$TAPSTAT" -r "$STREAM" -i 0 >/dev/null 2>&1; [ $? -eq 2 ] && pass "-i 0: exit 2" || fail "-i 0"
+# 0.8 R5: a number is digits only (strtoul() took a blank and a sign)
+for n in " 5" "+5" "5 " "" "-1" " -18446744073709551611"; do
+    "$TAPSTAT" -r "$STREAM" -k "$n" >/dev/null 2>&1; [ $? -eq 2 ] && pass "-k '$n': exit 2" || fail "-k '$n'"
+done
+"$TAPSTAT" -r "$STREAM" -z 'a\256.test' >/dev/null 2>&1; [ $? -eq 2 ] && pass "a bad escape in a zone name: exit 2" || fail "a bad escape in a zone name"
 "$TAPSTAT" -r "$STREAM" -f xml >/dev/null 2>&1; [ $? -eq 2 ] && pass "-f xml: exit 2" || fail "-f xml"
 "$TAPSTAT" -r "$STREAM" -z "a..b" >/dev/null 2>&1; [ $? -eq 2 ] && pass "bad zone name: exit 2" || fail "bad zone name"
 "$TAPSTAT" -r "$STREAM" -k 0 >/dev/null 2>&1; [ $? -eq 2 ] && pass "-k 0: exit 2" || fail "-k 0"

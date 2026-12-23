@@ -1,5 +1,6 @@
 /* dnsherd: the counters of a run: added up, printed, sent and received */
 #include "dnsherd.h"
+#include "dns_json.h"
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,16 +78,6 @@ void hd_print_text(FILE *f, const hd_report_t *r) {
                 100 * ratio(c->srv[k].queries, all), c->srv[k].answers, c->srv[k].timeouts, c->srv[k].answers ? ms(c->srv[k].rtt_ns / c->srv[k].answers) : 0.0);
 }
 
-static void json_str(FILE *f, const char *s) {
-    fputc('"', f);
-    for (; *s; s++) {
-        if (*s == '"' || *s == '\\') fprintf(f, "\\%c", *s);
-        else if ((unsigned char)*s < 0x20) fprintf(f, "\\u%04x", (unsigned)(unsigned char)*s);
-        else fputc(*s, f);
-    }
-    fputc('"', f);
-}
-
 void hd_print_json(FILE *f, const hd_report_t *r) {
     const hd_counts_t *c = &r->c;
     const dq_hist_t *h = &r->h;
@@ -102,7 +93,7 @@ void hd_print_json(FILE *f, const hd_report_t *r) {
     fprintf(f, "},\"servers\":[");
     for (unsigned k = 0; k < r->nserver; k++) {
         fprintf(f, "%s{\"server\":", k ? "," : "");
-        json_str(f, r->server[k]);
+        dns_json_fput(f, r->server[k]);
         fprintf(f, ",\"queries\":%" PRIu64 ",\"answers\":%" PRIu64 ",\"timeouts\":%" PRIu64 ",\"rtt_avg_s\":%.9f}", c->srv[k].queries, c->srv[k].answers, c->srv[k].timeouts,
                 c->srv[k].answers ? (double)c->srv[k].rtt_ns / (double)c->srv[k].answers / 1e9 : 0.0);
     }

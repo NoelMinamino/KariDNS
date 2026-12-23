@@ -249,7 +249,7 @@ jobs:
   # ---------------------------------------------------------------------------
   # The WebAdmin on Ubuntu 24.04 (0.8): karidns-zone and karicheck built with gcc and clang (a warning fails) and their tests, then the two
   # Debian packages (packaging/linux/build_webadmin_deb.sh), installed, started by systemd, used over HTTP on SQLite3 and PostgreSQL, upgraded, removed and
-  # purged in a fresh Ubuntu container.  Node.js 22 is the oldest the packages take; the job "webadmin (Node)" runs the unit tests on 24.
+  # purged in a fresh Ubuntu container.  The container takes Node.js with the tarball commands of the manual; Node.js 22 of the runner is for npm in the build.
   # arm64 is built and tested the same way by the release build (release-build.yml).  Skipped when nothing the packages are made of has changed.
   # ---------------------------------------------------------------------------
   webadmin-deb:

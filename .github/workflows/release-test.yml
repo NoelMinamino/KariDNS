@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version of the test build (a number other than the file VERSION only gives a warning)'
+        description: "Version of the test build (no '-'; a number other than the file VERSION only gives a warning)"
         required: true
         default: '0.0.1'
 

@@ -230,7 +230,7 @@ echo
 echo "== F: router 0's kevent() fails always, from 4 s"
 if start 1 0:always:4000 KARIDNS_TEST_ROUTER_KEVENT_FAIL; then
     wait_log "Terminating all children" 20
-    grep -qF "[Frontend 0] router gives up: waiting for its events failed 6 times in a row (kevent: " "$LOG" \
+    grep -qF "[Frontend 0] (proc.thread-lost) router gives up: waiting for its events failed 6 times in a row (kevent: " "$LOG" \
         && ok "F: the router logged the cause before it ended: $(grep -F "router gives up" "$LOG" | head -1 | sed 's/^.*\[Frontend 0\]/[Frontend 0]/' | cut -c1-120)" \
         || bad "F: no LOG_CRIT line of the router's cause" "$(tail -8 "$LOG")"
     grep -q "Child process [0-9]* (Frontend router 0) exited (status=1)" "$LOG" \

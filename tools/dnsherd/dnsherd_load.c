@@ -1,11 +1,10 @@
 /* dnsherd: the names and the arrivals (dnsherd_load.h) */
 #include "dnsherd_load.h"
+#include "dns_utils.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-uint16_t get_type_code(const char *type_str);   /* dns_utils.c (its header pulls in POSIX-only headers) */
 
 #define NAMES_MAX 5000000u
 #define FILE_MAX_BYTES (512u << 20)

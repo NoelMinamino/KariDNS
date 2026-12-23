@@ -121,7 +121,7 @@ static void test_fi_dag_formatters_and_helpers(void) {
     decode_type_bitmap(bm, sizeof(bm), buf, sizeof(buf));
 
     uint8_t raw_data[] = { 1, 2, 3, 4, 5, 6, 7, 8 };
-    base32hex_encode(raw_data, sizeof(raw_data), buf, sizeof(buf));
+    dns_base32hex_encode(raw_data, sizeof(raw_data), buf, sizeof(buf));
     format_rrsig_time(1700000000, buf, sizeof(buf));
 
     format_edns_flags(true, true, buf, sizeof(buf));

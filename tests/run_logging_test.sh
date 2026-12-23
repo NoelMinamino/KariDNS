@@ -220,7 +220,7 @@ ctl c1 notify pri.test > /dev/null
 wait_grep "failed" "$LG/notify.log" 20 || true
 ctl c1 reload > "$W/reload1.out"
 wait_grep "Configuration and zones reloaded" "$W/c1.log" 10 || true
-# an error of the configuration: [Config] lines (category config), "Failed to reload" (no prefix: general)
+# an error of the configuration: [Config] lines (category config), "Failed to reload" (category general)
 cp "$W/c1.conf" "$W/c1.conf.good"
 printf 'options { nonsense-option yes; };\n' >> "$W/c1.conf"
 ctl c1 reload > "$W/reload_bad.out"
@@ -238,7 +238,7 @@ if grep -E -q '^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0
 else fail "C: config.log"; cat "$LG/config.log" 2>/dev/null | head -5; fi
 grep -q 'nonsense-option' "$LG/config.log" && pass "C: the configuration error reached the config category (file:line text)" || fail "C: the reload error is not in config.log"
 # xfer-in: the failed connection of the secondary; severity critical channel stays empty
-if grep -q "xfer-in: \[AXFR\] Failed to transfer zone sec.test. from 127.0.0.1 port $CLOSED (cannot connect)" "$LG/xfer.log" 2>/dev/null; then pass "C: xfer.log has the [AXFR] error with its category"; else fail "C: xfer.log"; cat "$LG/xfer.log" 2>/dev/null | head -3; fi
+if grep -q "xfer-in: \[AXFR\] (xfr.failed) Failed to transfer zone sec.test. from 127.0.0.1 port $CLOSED (cannot connect)" "$LG/xfer.log" 2>/dev/null; then pass "C: xfer.log has the [AXFR] error with its category"; else fail "C: xfer.log"; cat "$LG/xfer.log" 2>/dev/null | head -3; fi
 [ "$(size_of "$LG/xfer_crit.log")" = 0 ] && pass "C: a channel with severity critical receives no error" || fail "C: xfer_crit.log is not empty"
 # notify: the warning-only channel has no notice line, the info channel has both
 if grep -q 'warning' "$LG/notify.log" 2>/dev/null && ! grep -q 'notice:' "$LG/notify.log" 2>/dev/null &&
@@ -274,7 +274,7 @@ ctl c1 reload > "$W/reload3.out"
 if grep -q "restart needed for: .*logging" "$W/reload3.out"; then pass "R: a log file in a new directory is reported as restart needed: $(head -1 "$W/reload3.out")"; else fail "R: no restart note"; cat "$W/reload3.out"; fi
 [ ! -e "$LG/newdir/new.log" ] && pass "R: the new file was not created" || fail "R: new.log exists"
 wait_grep "restart" "$LG/config.log" 5 || true
-grep -q 'config: warning: \[Config\] Reload: changed settings take effect only after a restart: logging' "$LG/config.log" && pass "R: the restart note is a [Config] message in the config category" || fail "R: no restart message in config.log"
+grep -q 'config: warning: \[Config\] (conf.reload.restart-needed) Reload: changed settings take effect only after a restart: logging' "$LG/config.log" && pass "R: the restart note is a [Config] message in the config category" || fail "R: no restart message in config.log"
 sec_before=$(lines_of "$LG/sec.log")
 ctl c1 notify pri.test > /dev/null
 wait_more "$LG/sec.log" $sec_before 20

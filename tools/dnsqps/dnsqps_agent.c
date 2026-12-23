@@ -3,6 +3,7 @@
  * that does not add up is refused).  An agent takes the same options as the command line, except those that start another listener, controller or help
  * run; none of the options writes a file or runs a command. */
 #include "dnsqps.h"
+#include "dns_wire.h"
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,7 +80,7 @@ int dq_result_get(const dq_msg_t *m, dq_report_t *r, char *err, size_t errlen) {
         if (l == 0 || l >= sizeof t) { mset(err, errlen, "bad rcode list"); return -1; }
         memcpy(t, rc, l);
         t[l] = '\0';
-        if (!dq_str_u64(t, DQ_NUM_LIM, &c->rcode[i])) { mset(err, errlen, "bad rcode list"); return -1; }
+        if (!dns_parse_uint(t, DQ_NUM_LIM, &c->rcode[i])) { mset(err, errlen, "bad rcode list"); return -1; }
         rsum += c->rcode[i];
         rc += l;
         if (i < DQ_NRCODE - 1) { if (*rc != ',') { mset(err, errlen, "bad rcode list"); return -1; } rc++; }

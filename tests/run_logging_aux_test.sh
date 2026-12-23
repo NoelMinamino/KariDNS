@@ -165,7 +165,7 @@ OLD_NEW=$(tail -n +$((B0 + 1)) "$DYN")
 if echo "$OLD_NEW" | grep -v -E '^(general|database): (warning|error|critical): ' | grep -q .; then
     fail "R: lines below warning in the old file after the reload"; echo "$OLD_NEW"
 else pass "R: the old file got no line below warning after the reload"; fi
-echo "$OLD_NEW" | grep -q "^general: warning: \[Plugin\] zone '[^']*prog.example[^']*' in view '[^']*': the plugin (pid [0-9]*) was killed by signal" &&
+echo "$OLD_NEW" | grep -q "^general: warning: \[Plugin\] (program.ended) zone '[^']*prog.example[^']*' in view '[^']*': the plugin (pid [0-9]*) was killed by signal" &&
     pass "R: the manager's warning (the plugin was killed) still reaches the start's channel as well" || { fail "R: no warning of the manager in the start's file"; echo "$OLD_NEW"; }
 
 # ================================================================ F: a removed file is not made again by the manager

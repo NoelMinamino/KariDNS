@@ -151,6 +151,7 @@ typedef enum {
 } ctrl_state_t;
 
 typedef struct ctrl_client {
+    uid_t uid;                /* of the peer when it connected (LOCAL_PEERCRED) */
   int fd;
   ctrl_state_t state;
   time_t connect_time;
@@ -412,7 +413,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
   if (!config_str) {
     res.status = CONFIG_RELOAD_READ_ERROR;
     snprintf(res.detail, sizeof(res.detail), "cannot read %s", g_config_path ? g_config_path : "(no configuration file)");
-    syslog(LOG_ERR, "[Config] Reload failed: %s; keeping the current configuration.", res.detail);
+    syslog(LOG_ERR, "[Config] (conf.reload.failed) Reload failed: %s; keeping the current configuration.", res.detail);
     return res;
   }
   server_config_t *active =
@@ -443,7 +444,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
   if (parse_named_conf_ext(config_str, g_config_path, standby) != 0) {
     res.status = CONFIG_RELOAD_PARSE_ERROR;
     snprintf(res.detail, sizeof(res.detail), "configuration error in %s (see syslog)", g_config_path);
-    syslog(LOG_ERR, "Failed to reload configuration: parse error.");
+    kdns_logc(LOGC_GENERAL, LOG_ERR, "[Config] (conf.reload.failed) Failed to reload configuration: parse error.");
     klog_hold_end(true);
     free(config_str);
     return res;
@@ -456,7 +457,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
   }
   if (geteuid() == 0 && !standby->user) {
     syslog(LOG_ERR,
-           "[Config] Reload rejected: running as root but new configuration has no 'user' directive in options{}.");
+           "[Config] (conf.reload.failed) Reload rejected: running as root but new configuration has no 'user' directive in options{}.");
     klog_hold_end(true);
     free_server_config_fields(standby);
     res.status = CONFIG_RELOAD_REJECTED;
@@ -474,7 +475,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
   logrt_status_t log_status;
   log_runtime_t *new_rt = log_runtime_build(&standby->logging, true, &log_status);
   if (!new_rt && log_status != LOGRT_RESTART) {
-    syslog(LOG_ERR, "[Config] Reload rejected: one or more log files could not be opened; "
+    syslog(LOG_ERR, "[Config] (conf.reload.failed) Reload rejected: one or more log files could not be opened; "
                     "keeping the current configuration.");
     klog_hold_end(true);
     free_server_config_fields(standby);
@@ -527,9 +528,9 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
    * left alone and gets the RELOAD line with program-reload-line yes */
   plug_backend_reconfigure(standby);
   if (res.restart_needed[0])
-    syslog(LOG_WARNING, "[Config] Reload: changed settings take effect only after a restart: %s", res.restart_needed);
+    syslog(LOG_WARNING, "[Config] (conf.reload.restart-needed) Reload: changed settings take effect only after a restart: %s", res.restart_needed);
   if (res.status == CONFIG_RELOAD_ZONE_ERRORS)
-    syslog(LOG_ERR, "[Config] Configuration reloaded, but %d zone(s) failed to load: %s",
+    syslog(LOG_ERR, "[Config] (zone.load.failed) Configuration reloaded, but %d zone(s) failed to load: %s",
            res.zones_failed, res.detail);
   else
     syslog(LOG_NOTICE, "Configuration and zones reloaded successfully.");
@@ -1427,7 +1428,7 @@ static void alert_log(void *vctx, int event, alert_kind_t kind, double value, do
   else if (kind == ALERT_SERVFAIL_RATIO_ABOVE) snprintf(val, sizeof(val), "%.2f%%", value);
   else snprintf(val, sizeof(val), "%.0f in %us", value, (unsigned)c->interval);
   if (event == ALERT_EV_RAISED)
-    syslog(LOG_WARNING, "[Control] alert: %s on %s: %s above %g", alert_kind_name(kind), c->scope, val, limit);
+    syslog(LOG_WARNING, "[Control] (alert.raised) alert: %s on %s: %s above %g", alert_kind_name(kind), c->scope, val, limit);
   else if (event == ALERT_EV_CLEARED)
     syslog(LOG_NOTICE, "[Control] alert cleared: %s on %s: %s, limit %g", alert_kind_name(kind), c->scope, val, limit);
   else
@@ -1846,6 +1847,7 @@ void *control_thread_func(void *arg) {
               continue;
           }
           c->fd = cfd;
+          c->uid = cr.cr_uid;
           c->state = CTRL_STATE_NEW;
           c->connect_time = time(NULL);
           c->last_active = c->connect_time;
@@ -1908,7 +1910,8 @@ void *control_thread_func(void *arg) {
             if (cfg && strncmp(c->buf, "AUTH ", 5) == 0)
               auth_ok = ctrl_auth_match(cfg, c->challenge, c->buf + 5, c->key_name, sizeof(c->key_name), &c->perm);
             release_config_snapshot(cfg);
-            /* 0.7 M3: the result of the challenge, by the key's name only (never the secret, the challenge's HMAC or the line the client sent) */
+            /* 0.7 M3: the result of the challenge, by the key's name only (never the secret, the challenge's HMAC or the line the client sent).
+             * A failure is an error of the category general, as named's log_invalid() (bin/named/controlconf.c); logev_post() holds it to 20 lines a second */
             if (auth_ok) {
               logev_post(LOGC_SECURITY, 3, NULL, 0, "[Control] connection %d: authenticated with key \"%s\"", cfd, c->key_name);
               if (!ctl_send_all(cfd, "OK\n", 3)) {
@@ -1917,7 +1920,7 @@ void *control_thread_func(void *arg) {
               }
               c->state = CTRL_STATE_CMD_WAIT;
             } else {
-              logev_post(LOGC_SECURITY, 1, NULL, 0, "[Control] connection %d: authentication failed (%s); the connection is closed", cfd,
+              logev_post(LOGC_GENERAL, LOG_LVL_ERROR, NULL, 0, "[Control] (ctl.auth) connection %d of uid %lu: authentication failed (%s); the connection is closed", cfd, (unsigned long)c->uid,
                          strncmp(c->buf, "AUTH ", 5) != 0 ? "the first line is not AUTH" : "the answer to the challenge matches no key of the control channel");
               (void)ctl_send_all(cfd, "AUTH_FAILED\n", 12);
               free_ctrl_client(cfd);
@@ -2784,7 +2787,7 @@ void *control_thread_func(void *arg) {
                         else continue;
                     }
                     if (is_slave && have_primary) {
-                        /* 0.7 (D9): `[Zone] secondary-expired:` lines with stable event tokens (expired, still-expired, stale-limit, refreshed, summary) instead of the free-form line */
+                        /* 0.7 (D9): `[Zone] (zone.expired) secondary-expired:` lines with stable event tokens (expired, still-expired, stale-limit, refreshed, summary) instead of the free-form line */
                         xfr_expiry_entry(entry, active, now);
 
                         /* a request (a NOTIFY, karictl retransfer) that comes while a transfer runs stays set until the refresh after it takes it (BIND: DNS_ZONEFLG_NEEDREFRESH) */

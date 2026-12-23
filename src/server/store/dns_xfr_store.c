@@ -600,7 +600,7 @@ static int put_image(store_t *st, uint16_t vid, zone_db_entry_t *e, const xinfo_
   } else if (r == -ENOSPC || r == -EDQUOT) {
     atomic_fetch_add_explicit(&X.put_nospc, 1, memory_order_relaxed);
     if (dns_said_once_per(&X.nospc_logged_ms, dns_mono_ms(), 60000)) {
-      syslog(LOG_WARNING, "[Store] no room for the copy of secondary zone '%s' (view '%s'): the copy stored before (if any) and its state are kept, the next refresh stores it again "
+      syslog(LOG_WARNING, "[Store] (store.full) no room for the copy of secondary zone '%s' (view '%s'): the copy stored before (if any) and its state are kept, the next refresh stores it again "
                           "(xfr.put_nospc; after a restart in this state the zone may expire earlier than it would have)", e->domain, zone_vname(e));
     }
   } else if (r == -EFBIG) {
@@ -608,7 +608,7 @@ static int put_image(store_t *st, uint16_t vid, zone_db_entry_t *e, const xinfo_
     syslog(LOG_WARNING, "[Store] the copy of secondary zone '%s' is over 2 GiB and is not stored (xfr.unstorable)", e->domain);
   } else {
     atomic_fetch_add_explicit(&X.put_errors, 1, memory_order_relaxed);
-    syslog(LOG_ERR, "[Store] the copy of secondary zone '%s' (view '%s') could not be stored: %s (xfr.put_errors)", e->domain, zone_vname(e), strerror(-r));
+    syslog(LOG_ERR, "[Store] (store.write) the copy of secondary zone '%s' (view '%s') could not be stored: %s (xfr.put_errors)", e->domain, zone_vname(e), strerror(-r));
   }
   return r;
 }
@@ -771,7 +771,7 @@ static void log_expired(zone_db_entry_t *e, time_t deadline, time_t last_ok, boo
   char a[40], b[40];
   fmt_utc(deadline, a, sizeof(a));
   fmt_utc(last_ok, b, sizeof(b));
-  kdns_logc(LOGC_GENERAL, LOG_WARNING, "[Zone] secondary-expired: expired zone '%s' view '%s' expired %sat %s, last successful refresh %s; %s", e->domain, zone_vname(e),
+  kdns_logc(LOGC_GENERAL, LOG_WARNING, "[Zone] (zone.expired) secondary-expired: expired zone '%s' view '%s' expired %sat %s, last successful refresh %s; %s", e->domain, zone_vname(e),
             restart ? "while stopped " : "", a, b, serving ? "serving stale data (serve-stale, RFC 8767, EDE 3)" : "answering SERVFAIL (EDE 24)");
 }
 
@@ -889,7 +889,7 @@ static int restore_do(zone_db_entry_t *e, bool own) {
     make_known_cas(e, st, vid, &xi, &z);             /* (the next refresh stores the zone again: the up-to-date rule puts the image) */
     atomic_fetch_add_explicit(&X.restore_bad, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&X.s_none, 1, memory_order_relaxed);
-    syslog(LOG_WARNING, "[Store] the secondary's stored copy of '%s' (view '%s') cannot be used (%s); it is stored again by the next refresh", e->domain, zone_vname(e), why);
+    syslog(LOG_WARNING, "[Store] (store.damaged) the secondary's stored copy of '%s' (view '%s') cannot be used (%s); it is stored again by the next refresh", e->domain, zone_vname(e), why);
     return RS_BAD;
   }
   if (!copy) return RS_MEMORY;
@@ -1839,7 +1839,7 @@ bool xfr_store_core_start(store_t *st, bool quarantined, bool created) {
   }
   X.thr_started = true;
   if (quarantined && pend > 0)
-    syslog(LOG_ERR, "[Store] secondaries: the store was quarantined: %" PRIu64 " secondary zone(s) start without their copy (and their expire clock: counted from the file or the first transfer)", pend);
+    syslog(LOG_ERR, "[Store] (store.open) secondaries: the store was quarantined: %" PRIu64 " secondary zone(s) start without their copy (and their expire clock: counted from the file or the first transfer)", pend);
   else if (created && pend > 0)
     syslog(LOG_NOTICE, "[Store] secondaries: the store was created new: %" PRIu64 " secondary zone(s) start without a copy; their copies are stored by the first refreshes", pend);
   atomic_store_explicit(&g_xfr_ops, &g_ops, memory_order_release);
@@ -2107,7 +2107,7 @@ void xfr_expiry_entry(zone_db_entry_t *e, const server_config_t *cfg, time_t now
       char d[32], l[32];
       fmt_dur(now - deadline, d, sizeof(d));
       fmt_dur(lim, l, sizeof(l));
-      kdns_logc(LOGC_GENERAL, LOG_ERR, "[Zone] secondary-expired: stale-limit zone '%s' view '%s' expired for %s, secondary-stale-max %s reached: answering SERVFAIL (EDE 24) from now on",
+      kdns_logc(LOGC_GENERAL, LOG_ERR, "[Zone] (zone.expired) secondary-expired: stale-limit zone '%s' view '%s' expired for %s, secondary-stale-max %s reached: answering SERVFAIL (EDE 24) from now on",
                 e->domain, zone_vname(e), d, l);
     }
   }
@@ -2131,7 +2131,7 @@ void xfr_expiry_end(time_t now) {
     char ts[40], sup[64] = "";
     fmt_utc(E.oldest_since, ts, sizeof(ts));
     if (E.suppressed) snprintf(sup, sizeof(sup), "; %" PRIu64 " event line(s) suppressed", E.suppressed);
-    kdns_logc(LOGC_GENERAL, LOG_WARNING, "[Zone] secondary-expired: summary: %" PRIu64 " zone(s) expired (%" PRIu64 " serving stale, %" PRIu64 " SERVFAIL), oldest '%s' view '%s' since %s%s",
+    kdns_logc(LOGC_GENERAL, LOG_WARNING, "[Zone] (zone.expired) secondary-expired: summary: %" PRIu64 " zone(s) expired (%" PRIu64 " serving stale, %" PRIu64 " SERVFAIL), oldest '%s' view '%s' since %s%s",
               E.expired, E.stale, E.servfail, E.expired ? E.oldest_zone : "-", E.expired ? E.oldest_view : "-", ts, sup);
     E.suppressed = 0;
     for (unsigned i = 0; i < E.nhourly; i++) {      /* (the summary stands for the hourly lines: their clocks start again) */
@@ -2152,7 +2152,7 @@ void xfr_expiry_end(time_t now) {
       fmt_dur(left, ld, sizeof(ld));
       snprintf(l, sizeof(l), ", stale limit in %s", ld);
     }
-    kdns_logc(LOGC_GENERAL, LOG_WARNING, "[Zone] secondary-expired: still-expired zone '%s' view '%s' expired for %s; %s%s", e->domain, zone_vname(e), d,
+    kdns_logc(LOGC_GENERAL, LOG_WARNING, "[Zone] (zone.expired) secondary-expired: still-expired zone '%s' view '%s' expired for %s; %s%s", e->domain, zone_vname(e), d,
               E.hourly_serving[i] ? "serving stale data" : "answering SERVFAIL", l);
     atomic_store_explicit(&x->last_stale_log_time, now, memory_order_release);
   }

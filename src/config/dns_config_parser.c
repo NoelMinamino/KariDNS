@@ -1586,11 +1586,7 @@ static void report_bad_bool(token_ctx_t *ctx, const char *zone, const char *name
 static bool parse_u32_digits(const char *s, uint32_t *out) {
   size_t n = 0;
   while (s[n] >= '0' && s[n] <= '9') n++;
-  if (n == 0 || n > 10 || s[n] != '\0') return false;
-  unsigned long long v = strtoull(s, NULL, 10);
-  if (v > UINT32_MAX) return false;
-  *out = (uint32_t)v;
-  return true;
+  return n <= 10 && parse_u32(s, out);
 }
 
 /* "<name> <n>;" whose value has already been read: parse_u32_digits() and lo..hi, or report_bad_value() and false */
@@ -4803,18 +4799,10 @@ static int server_read_uint(token_ctx_t *ctx, const char *what, const char *key,
     free_token(&tok);
     return -1;
   }
-  bool ok = isdigit((unsigned char)tok.value[0]) != 0;
-  unsigned long long v = 0;
-  if (ok) {
-    char *end = NULL;
-    errno = 0;
-    v = strtoull(tok.value, &end, 10);
-    ok = errno == 0 && *end == '\0' && v <= UINT32_MAX;
-  }
+  const bool ok = parse_u32(tok.value, out);
   if (!ok) conf_error(ctx, what, "invalid %s value '%.64s' (expected 0..4294967295)", key, tok.value);
   free_token(&tok);
   if (!ok) return -1;
-  *out = (uint32_t)v;
   return 0;
 }
 
@@ -7804,12 +7792,9 @@ static bool log_parse_size(const char *s, uint64_t *out) {
 }
 
 static bool log_parse_uint(const char *s, unsigned long max, unsigned long *out) {
-  if (!isdigit((unsigned char)s[0])) return false;
-  char *end = NULL;
-  errno = 0;
-  unsigned long v = strtoul(s, &end, 10);
-  if (errno == ERANGE || *end || v > max) return false;
-  *out = v;
+  uint64_t v;
+  if (!dns_parse_uint(s, max, &v)) return false;
+  *out = (unsigned long)v;
   return true;
 }
 
