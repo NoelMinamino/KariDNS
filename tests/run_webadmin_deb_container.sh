@@ -1,17 +1,17 @@
 #!/bin/sh
 # run_webadmin_deb_container.sh - tests/run_webadmin_deb_test.sh in a fresh container that has booted systemd (CI: ci.yml and release-build.yml).
 #
-#   sh tests/run_webadmin_deb_container.sh DIR [NODE_DIR]
+#   sh tests/run_webadmin_deb_container.sh DIR
 #
 # DIR holds the two .deb files.  KARIDNS_DEB_IMAGE names the system, which also says where Node.js comes from (docs/karidns-webadmin.md, "DEBIAN AND UBUNTU"):
-#   ubuntu:24.04 (default)  a package made of the official tarball; NODE_DIR is an unpacked one (default: the one of `node` in PATH, as actions/setup-node installs it)
+#   ubuntu:24.04 (default)  a package made of the official tarball, with the commands of the manual
 #   ubuntu:26.04            the nodejs of the Ubuntu archive
-#   debian:13               the NodeSource repository, with the commands of the manual
+#   debian:13               the tarball commands, then the NodeSource repository, both with the commands of the manual
 # KARIDNS_DEB_DAG names a directory with the dag_*.deb of this architecture: it is installed in a second container of the plain image, and dag, dnsqps and
 # dnsherd are started there.  It needs docker and a host with cgroup v2.  The container is privileged (systemd in it makes the namespaces of the unit) and is
 # removed at the end.  The kernel is the host's, not that of the system in the container.
 set -eu
-[ $# -ge 1 ] || { echo "usage: run_webadmin_deb_container.sh DIR [NODE_DIR]" >&2; exit 2; }
+[ $# -eq 1 ] || { echo "usage: run_webadmin_deb_container.sh DIR" >&2; exit 2; }
 DIR=$(cd "$1" && pwd)
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 IMAGE=${KARIDNS_DEB_IMAGE:-ubuntu:24.04}
@@ -21,11 +21,13 @@ case $IMAGE in
     debian:13) NODE_FROM=nodesource ;;
     *) echo "run_webadmin_deb_container.sh: KARIDNS_DEB_IMAGE=$IMAGE is not a system of the packages" >&2; exit 2 ;;
 esac
-NODE_DIR=${2:-}
-if [ $NODE_FROM = tarball ]; then
-    [ -n "$NODE_DIR" ] || NODE_DIR=$(dirname "$(dirname "$(readlink -f "$(command -v node)")")")
-    [ -x "$NODE_DIR/bin/node" ] || { echo "run_webadmin_deb_container.sh: no Node.js in $NODE_DIR" >&2; exit 2; }
-fi
+
+# the image, up to 3 times: Docker Hub does not always answer
+i=1
+until docker pull -q "$IMAGE" > /dev/null; do
+    [ $i -lt 3 ] || { echo "run_webadmin_deb_container.sh: $IMAGE cannot be pulled" >&2; exit 1; }
+    i=$((i + 1)); sleep 30
+done
 
 if [ -n "${KARIDNS_DEB_DAG:-}" ]; then
     DAG_DIR=$(cd "$KARIDNS_DEB_DAG" && pwd)
@@ -33,13 +35,16 @@ if [ -n "${KARIDNS_DEB_DAG:-}" ]; then
     docker run --rm -v "$DAG_DIR:/dag:ro" "$IMAGE" sh -ec '
         grep PRETTY_NAME /etc/os-release
         # (apt, as docs/distribution.md tells: it brings the libraries the package names, which a plain image does not all have)
-        for i in 1 2 3; do apt-get -o Acquire::Retries=3 update && break; sleep 15; done
-        DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends /dag/dag_*_"$(dpkg --print-architecture)".deb
+        # again(): a mirror or the public resolver that does not answer once is not a fault of the package
+        again() { "$@" && return 0; sleep 15; "$@" && return 0; sleep 30; "$@"; }
+        export DEBIAN_FRONTEND=noninteractive
+        again apt-get -o Acquire::Retries=3 update
+        again apt-get -o Acquire::Retries=3 install -y --no-install-recommends /dag/dag_*_"$(dpkg --print-architecture)".deb
         dag -v
         dnsqps --version
         dnsherd --version
-        dag www.google.com A @8.8.8.8
-        dag google.com TXT @8.8.8.8 +tcp
+        again dag www.google.com A @8.8.8.8
+        again dag google.com TXT @8.8.8.8 +tcp
         echo "[ OK ] the dag package: dag, dnsqps and dnsherd start"'
 fi
 
@@ -57,10 +62,8 @@ RUN systemctl disable postgresql && systemctl mask systemd-resolved systemd-netw
 CMD ["/sbin/init"]
 DOCKERFILE
 
-set --
-if [ $NODE_FROM = tarball ]; then set -- -v "$NODE_DIR:/node:ro"; fi
 docker run -d --name "$NAME" --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec \
-    -v "$ROOT:/src:ro" -v "$DIR:/debs:ro" "$@" "$NAME" > /dev/null
+    -v "$ROOT:/src:ro" -v "$DIR:/debs:ro" "$NAME" > /dev/null
 i=0
 while [ $i -lt 60 ]; do
     case "$(docker exec "$NAME" systemctl is-system-running 2> /dev/null || true)" in running|degraded) break ;; esac
@@ -68,5 +71,5 @@ while [ $i -lt 60 ]; do
 done
 [ $i -lt 60 ] || { echo "systemd did not start in the container"; docker logs "$NAME" | tail -20; exit 1; }
 docker exec "$NAME" sh -c 'grep PRETTY_NAME /etc/os-release; systemctl --version | head -1'
-docker exec -e KARIDNS_DEB_TEST=1 -e KARIDNS_TEST_REQUIRE="${KARIDNS_TEST_REQUIRE:-0}" -e KARIDNS_DEB_NODE="$NODE_FROM" -e NODE_DIR=/node "$NAME" \
+docker exec -e KARIDNS_DEB_TEST=1 -e KARIDNS_TEST_REQUIRE="${KARIDNS_TEST_REQUIRE:-0}" -e KARIDNS_DEB_NODE="$NODE_FROM" "$NAME" \
     sh /src/tests/run_webadmin_deb_test.sh /debs

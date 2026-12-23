@@ -484,7 +484,8 @@ not tested.
 .PP
 On Debian \fBsudo\fR may be missing (the installer leaves it out when you set a
 password for root): install it, or run the commands below as root and replace
-\fBsudo \-u karidns\-webadmin\fR with \fBrunuser \-u karidns\-webadmin \-\-\fR.
+\fBsudo \-u karidns\-webadmin\fR with \fBrunuser \-u karidns\-webadmin \-\-\fR;
+\fBsudoedit FILE\fR is then your editor, run as root (\fBnano FILE\fR).
 .SS Node.js on Debian and Ubuntu
 The package depends on \fBnodejs (>= 22.13)\fR, and \fBapt\-get\fR refuses it
 where the only \fBnodejs\fR is older: Ubuntu 24.04 and Debian 13 (on Ubuntu
@@ -507,21 +508,26 @@ sudo apt\-get update && sudo apt\-get install \-y nodejs
 .PP
 \fBThe official tarball\fR (the alternative), made into a small package so that
 \fBapt\-get\fR knows it. The list of checksums is signed by a releaser of
-Node.js: go on only when \fBgpgv\fR says "Good signature" (it writes the file
-also when the signature is bad, hence the \fB&&\fR). You update it yourself:
-watch the security releases of Node.js and repeat this with the new version.
+Node.js. The commands are one chain from the downloads to the installation: when
+a download fails, \fBgpgv\fR does not say "Good signature" or the checksum is
+not "OK", nothing is unpacked or installed (\fBgpgv\fR writes its file also when
+the signature is bad, hence the \fB&&\fR). You update it yourself: watch the
+security releases of Node.js and repeat this with the new version.
 .PP
 .RS 2
 .nf
 V=24.24.0; A=x64; D=amd64                                     # arm64: A=arm64; D=arm64
-curl \-fO https://nodejs.org/dist/v$V/node\-v$V\-linux\-$A.tar.xz && curl \-fO https://nodejs.org/dist/v$V/SHASUMS256.txt.asc
-curl \-fL \-o nodejs\-keyring.kbx https://github.com/nodejs/release\-keys/raw/HEAD/gpg/pubring.kbx
-gpgv \-\-keyring ./nodejs\-keyring.kbx \-\-output SHASUMS256.txt < SHASUMS256.txt.asc \e
-  && sha256sum \-\-ignore\-missing \-c SHASUMS256.txt              # must say "Good signature", then "OK"
-mkdir \-p nodejs/DEBIAN nodejs/usr/bin
-tar \-xJf node\-v$V\-linux\-$A.tar.xz && install \-m 755 node\-v$V\-linux\-$A/bin/node nodejs/usr/bin/node
-printf 'Package: nodejs\enVersion: %s\-0local1\enArchitecture: %s\enMaintainer: root <root@localhost>\enDescription: Node.js, the official tarball\en' $V $D > nodejs/DEBIAN/control
-dpkg\-deb \-\-root\-owner\-group \-\-build nodejs nodejs_local.deb && sudo apt\-get install \-y ./nodejs_local.deb
+sudo apt\-get update && sudo apt\-get install \-y curl gpgv xz\-utils ca\-certificates
+rm \-rf SHASUMS256.txt nodejs nodejs_local.deb \e
+  && curl \-fO https://nodejs.org/dist/v$V/node\-v$V\-linux\-$A.tar.xz \e
+  && curl \-fO https://nodejs.org/dist/v$V/SHASUMS256.txt.asc \e
+  && curl \-fL \-o nodejs\-keyring.kbx https://github.com/nodejs/release\-keys/raw/HEAD/gpg/pubring.kbx \e
+  && gpgv \-\-keyring ./nodejs\-keyring.kbx \-\-output SHASUMS256.txt < SHASUMS256.txt.asc \e
+  && grep " node\-v$V\-linux\-$A.tar.xz\e$" SHASUMS256.txt | sha256sum \-c \- \e
+  && mkdir \-p nodejs/DEBIAN nodejs/usr/bin \e
+  && tar \-xJf node\-v$V\-linux\-$A.tar.xz && install \-m 755 node\-v$V\-linux\-$A/bin/node nodejs/usr/bin/node \e
+  && printf 'Package: nodejs\enVersion: %s\-0local1\enArchitecture: %s\enMaintainer: root <root@localhost>\enDescription: Node.js, the official tarball\en' $V $D > nodejs/DEBIAN/control \e
+  && dpkg\-deb \-\-root\-owner\-group \-\-build nodejs nodejs_local.deb && sudo apt\-get install \-y ./nodejs_local.deb
 .fi
 .RE
 .PP

@@ -1,12 +1,13 @@
 #!/bin/sh
 # run_webadmin_deb_test.sh - the Debian packages karidns-tools and karidns-webadmin (packaging/linux/build_webadmin_deb.sh): installed, run, upgraded, removed, purged.
 #
-#   KARIDNS_DEB_TEST=1 NODE_DIR=<an unpacked Node.js, 22.13 or newer> sh tests/run_webadmin_deb_test.sh DIR      # as root; DIR holds the two .deb files
+#   KARIDNS_DEB_TEST=1 sh tests/run_webadmin_deb_test.sh DIR      # as root; DIR holds the two .deb files
 #
 # It installs packages, makes a user, writes /etc/karidns and /etc/hosts, and removes its packages again, so it is for a THROW-AWAY Ubuntu or Debian system
 # (a container that has booted systemd: tests/run_webadmin_deb_container.sh), and runs only when KARIDNS_DEB_TEST=1 says so.
-# KARIDNS_DEB_NODE says where Node.js comes from, as docs/karidns-webadmin.md tells for the system: tarball (default: a package made of NODE_DIR), archive
-# (the system's own nodejs, which apt installs with karidns-webadmin) or nodesource (the commands of the manual, run as they are written there).
+# KARIDNS_DEB_NODE says where Node.js comes from, as docs/karidns-webadmin.md tells for the system: tarball (default), archive (the system's own nodejs, which
+# apt installs with karidns-webadmin) or nodesource.  For tarball and nodesource the commands of the manual are run as they are written there; with
+# nodesource (Debian 13) the tarball ones are run first too.  They download from nodejs.org, GitHub and NodeSource.
 #
 # 1. the packages: names, dependencies, files, modes and owners, no test file, the web interface of the repository, no path of the FreeBSD package;
 # 2. the installation: refused without Node.js >= 22.13, then with it (not with KARIDNS_DEB_NODE=archive, where apt installs it by itself); the service is
@@ -40,8 +41,7 @@ WEB=$(ls "$DIR"/karidns-webadmin_*_"$ARCH".deb 2> /dev/null | head -1)
 { [ -n "$TOOLS" ] && [ -n "$WEB" ]; } || { bad "the two packages for $ARCH are not in $DIR"; done_; }
 NODE_FROM=${KARIDNS_DEB_NODE:-tarball}
 case $NODE_FROM in
-    tarball) [ -x "${NODE_DIR:-}/bin/node" ] || { bad "NODE_DIR names no Node.js (NODE_DIR/bin/node)"; done_; } ;;
-    archive|nodesource) ;;
+    tarball|archive|nodesource) ;;
     *) bad "KARIDNS_DEB_NODE=$NODE_FROM"; done_ ;;
 esac
 U=karidns-webadmin
@@ -102,18 +102,57 @@ if [ "$NODE_FROM" != archive ]; then
     has "...and apt-get names what is missing" "$(cat "$T/apt.out")" 'nodejs \(>= 22\.13\)'
     printf '  apt-get said:\n'; grep -E 'nodejs' "$T/apt.out" | head -5 | sed 's/^/         /'
 fi
+# the commands of the manual, as they are written there (root here: sudo does nothing)
+DOC=$ROOT/docs/karidns-webadmin.md
+block() { awk -v h="$1" 'index($0, h) == 1 { s = 1; next } s && /^```/ { if (f) exit; f = 1; next } f' "$DOC" | tr -d '\r'; }
+# tarball_run DIR [CACHE [signature|checksum]]: the block of the official tarball in the new directory DIR, without `set -e` (as pasted into a shell: the
+# chain of the block alone must stop it).  CACHE: a directory of an earlier run, from which the downloads are taken; then one of them is spoiled.
+tarball_run() {
+    mkdir -p "$1"
+    {
+        echo 'sudo() { "$@"; }'
+        if [ -n "${2:-}" ]; then
+            printf 'CACHE=%s SPOIL=%s\n' "$2" "$3"
+            cat <<'EOS'
+curl() {
+    for _a in "$@"; do _f=${_a##*/}; done
+    case " $* " in *' -o '*) _f=nodejs-keyring.kbx ;; esac
+    cp "$CACHE/$_f" "$_f" || return 1
+    case $SPOIL:$_f in
+        signature:*.asc) sed -i 's/^[0-9a-f]\{8\}\([0-9a-f]*  node-\)/00000000\1/' "$_f" ;;      # the signed text is changed: "BAD signature"
+        checksum:*.tar.xz) echo x >> "$_f" ;;
+    esac
+}
+EOS
+        fi
+        block '**The official tarball**' | sed "s/; A=x64; D=amd64 /; A=$NA; D=$ARCH /"
+    } > "$1.sh"
+    (cd "$1" && sh "$1.sh") > "$1.out" 2>&1
+}
+node_state() { dpkg-query -W -f '${db:Status-Status}' nodejs 2> /dev/null | grep -v not-installed; ls /usr/bin/node 2> /dev/null; }
+tarball_test() {
+    case $ARCH in amd64) NA=x64 ;; *) NA=$ARCH ;; esac
+    i=1
+    while ! tarball_run "$T/tb" && [ $i -lt 3 ]; do i=$((i + 1)); sleep 15; rm -rf "$T/tb"; done
+    V=$(sed -n 's/^V=\([0-9.]*\);.*/\1/p' "$T/tb.sh")
+    has "the tarball of the manual: a good signature" "$(cat "$T/tb.out")" 'Good signature'
+    same "...the checksum, and nodejs $V is the package installed" "$(dpkg-query -W -f '${Version}' nodejs 2> /dev/null) $(/usr/bin/node --version 2> /dev/null)" "$V-0local1 v$V"
+    cp "$T/tb/nodejs_local.deb" "$T/nodejs.deb" 2> /dev/null || { bad "the manual's commands made no package" "$(tail -15 "$T/tb.out")"; done_; }
+    dpkg -P nodejs > "$T/apt.out" 2>&1 || bad "nodejs cannot be removed again" "$(cat "$T/apt.out")"
+    for spoil in signature checksum; do
+        if tarball_run "$T/$spoil" "$T/tb" $spoil; then bad "a bad $spoil: the commands of the manual succeed" "$(tail -15 "$T/$spoil.out")"; else ok "a bad $spoil: the commands of the manual fail"; fi
+        case $spoil in signature) has "...at the signature" "$(cat "$T/$spoil.out")" 'BAD signature' ;; *) has "...at the checksum" "$(cat "$T/$spoil.out")" 'FAILED' ;; esac
+        same "...and nothing is unpacked, packed or installed" "$(cd "$T/$spoil" && ls -d nodejs nodejs_local.deb node-v*/ 2> /dev/null)$(node_state)" ""
+    done
+}
 case $NODE_FROM in
 tarball)
-    # the package of the official tarball, as docs/karidns-webadmin.md tells
-    V=$("$NODE_DIR/bin/node" --version | tr -d v)
-    mkdir -p "$T/nodejs/DEBIAN" "$T/nodejs/usr/bin"
-    install -m 755 "$NODE_DIR/bin/node" "$T/nodejs/usr/bin/node"
-    printf 'Package: nodejs\nVersion: %s-0local1\nArchitecture: %s\nMaintainer: root <root@localhost>\nDescription: Node.js, the official tarball\n' "$V" "$ARCH" > "$T/nodejs/DEBIAN/control"
-    if dpkg-deb -Zgzip -z1 --root-owner-group --build "$T/nodejs" "$T/nodejs.deb" > "$T/apt.out" 2>&1 && apti "$T/nodejs.deb" > "$T/apt.out" 2>&1; then ok "nodejs $V, a package made of the official tarball"; else bad "nodejs" "$(tail -5 "$T/apt.out")"; done_; fi ;;
+    tarball_test
+    if apti "$T/nodejs.deb" > "$T/apt.out" 2>&1; then ok "the package of the tarball is installed again"; else bad "nodejs" "$(tail -5 "$T/apt.out")"; done_; fi ;;
 nodesource)
-    # the commands of the manual, as they are written there (root here: sudo does nothing); the fingerprint it names is the one of the key
-    DOC=$ROOT/docs/karidns-webadmin.md
-    awk '/^\*\*NodeSource\*\*/ { s = 1; next } s && /^```/ { if (f) exit; f = 1; next } f' "$DOC" | tr -d '\r' > "$T/ns.cmds"
+    tarball_test
+    # NodeSource; the fingerprint the manual names is the one of the key
+    block '**NodeSource**' > "$T/ns.cmds"
     { echo 'set -e'; echo 'sudo() { "$@"; }'; cat "$T/ns.cmds"; } > "$T/ns.sh"
     i=1
     while ! { rm -f /usr/share/keyrings/nodesource.gpg; sh "$T/ns.sh" > "$T/apt.out" 2>&1; } && [ $i -lt 3 ]; do i=$((i + 1)); sleep 15; done
@@ -186,7 +225,8 @@ else
     # (verify runs `man` for Documentation=: the image of Debian has no such command)
     MANCHECK=yes; command -v man > /dev/null 2>&1 || MANCHECK=no
     systemd-analyze verify --man=$MANCHECK /usr/lib/systemd/system/$U.service > "$T/verify.out" 2>&1
-    same "systemd-analyze verify has nothing to say about the unit" "$(grep "$U" "$T/verify.out")" ""
+    same "systemd-analyze verify succeeds" "$?" 0
+    same "...and has nothing to say about the unit" "$(grep "$U" "$T/verify.out")" ""
     sed -i 's#^public-origin = .*#public-origin = http://127.0.0.1:9999#' $CONF
     systemctl reload $U
     i=0; while [ $i -lt 100 ] && ! logs | grep -q 'read again'; do sleep 0.1; i=$((i + 1)); done

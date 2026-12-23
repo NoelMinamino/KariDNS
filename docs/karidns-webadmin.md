@@ -208,7 +208,7 @@ One package per architecture, amd64 and arm64, for these systems:
 
 Debian 12 is not supported by these packages: they are built on Ubuntu 24.04 and need a newer C library (glibc) than Debian 12 has. There is no package for RHEL and its relatives (Rocky Linux, AlmaLinux). Other releases and derivatives are not tested.
 
-On Debian `sudo` may be missing (the installer leaves it out when you set a password for root): install it, or run the commands below as root and replace `sudo -u karidns-webadmin` with `runuser -u karidns-webadmin --`.
+On Debian `sudo` may be missing (the installer leaves it out when you set a password for root): install it, or run the commands below as root and replace `sudo -u karidns-webadmin` with `runuser -u karidns-webadmin --`; `sudoedit FILE` is then your editor, run as root (`nano FILE`).
 
 ### Node.js on Debian and Ubuntu
 
@@ -224,18 +224,21 @@ echo "deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.
 sudo apt-get update && sudo apt-get install -y nodejs
 ```
 
-**The official tarball** (the alternative), made into a small package so that `apt-get` knows it. The list of checksums is signed by a releaser of Node.js: go on only when `gpgv` says "Good signature" (it writes the file also when the signature is bad, hence the `&&`). You update it yourself: watch the security releases of Node.js and repeat this with the new version.
+**The official tarball** (the alternative), made into a small package so that `apt-get` knows it. The list of checksums is signed by a releaser of Node.js. The commands are one chain from the downloads to the installation: when a download fails, `gpgv` does not say "Good signature" or the checksum is not "OK", nothing is unpacked or installed (`gpgv` writes its file also when the signature is bad, hence the `&&`). You update it yourself: watch the security releases of Node.js and repeat this with the new version.
 
 ```
 V=24.24.0; A=x64; D=amd64                                     # arm64: A=arm64; D=arm64
-curl -fO https://nodejs.org/dist/v$V/node-v$V-linux-$A.tar.xz && curl -fO https://nodejs.org/dist/v$V/SHASUMS256.txt.asc
-curl -fL -o nodejs-keyring.kbx https://github.com/nodejs/release-keys/raw/HEAD/gpg/pubring.kbx
-gpgv --keyring ./nodejs-keyring.kbx --output SHASUMS256.txt < SHASUMS256.txt.asc \
-  && sha256sum --ignore-missing -c SHASUMS256.txt              # must say "Good signature", then "OK"
-mkdir -p nodejs/DEBIAN nodejs/usr/bin
-tar -xJf node-v$V-linux-$A.tar.xz && install -m 755 node-v$V-linux-$A/bin/node nodejs/usr/bin/node
-printf 'Package: nodejs\nVersion: %s-0local1\nArchitecture: %s\nMaintainer: root <root@localhost>\nDescription: Node.js, the official tarball\n' $V $D > nodejs/DEBIAN/control
-dpkg-deb --root-owner-group --build nodejs nodejs_local.deb && sudo apt-get install -y ./nodejs_local.deb
+sudo apt-get update && sudo apt-get install -y curl gpgv xz-utils ca-certificates
+rm -rf SHASUMS256.txt nodejs nodejs_local.deb \
+  && curl -fO https://nodejs.org/dist/v$V/node-v$V-linux-$A.tar.xz \
+  && curl -fO https://nodejs.org/dist/v$V/SHASUMS256.txt.asc \
+  && curl -fL -o nodejs-keyring.kbx https://github.com/nodejs/release-keys/raw/HEAD/gpg/pubring.kbx \
+  && gpgv --keyring ./nodejs-keyring.kbx --output SHASUMS256.txt < SHASUMS256.txt.asc \
+  && grep " node-v$V-linux-$A.tar.xz\$" SHASUMS256.txt | sha256sum -c - \
+  && mkdir -p nodejs/DEBIAN nodejs/usr/bin \
+  && tar -xJf node-v$V-linux-$A.tar.xz && install -m 755 node-v$V-linux-$A/bin/node nodejs/usr/bin/node \
+  && printf 'Package: nodejs\nVersion: %s-0local1\nArchitecture: %s\nMaintainer: root <root@localhost>\nDescription: Node.js, the official tarball\n' $V $D > nodejs/DEBIAN/control \
+  && dpkg-deb --root-owner-group --build nodejs nodejs_local.deb && sudo apt-get install -y ./nodejs_local.deb
 ```
 
 The service runs `/usr/bin/node` and nothing it finds in `PATH`: a Node.js of nvm or snap is not used.

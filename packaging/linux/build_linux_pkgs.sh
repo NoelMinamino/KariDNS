@@ -28,6 +28,8 @@ else
 fi
 
 mkdir -p "${OUT_DIR}"
+# A package carries the owner and the mode of each file: they are root's, and nobody else may write them, whoever builds (tests/run_linux_pkg_owner_test.sh).
+umask 022
 
 # 1. Create Standalone Binary Tarball
 echo "==> Packaging tar.gz release..."
@@ -46,7 +48,7 @@ cp man/dag-replay.1 "${TAR_DIR}/dag-${VERSION}/"               # dag --replay (f
 cp man/dag.1 "${TAR_DIR}/dag-${VERSION}/"                      # the manual page (generated from docs/dag.md: make man)
 cp man/dnsqps.1 "${TAR_DIR}/dag-${VERSION}/"                 # dnsqps(1), generated from docs/dnsqps.md
 cp man/dnsherd.1 "${TAR_DIR}/dag-${VERSION}/"
-tar -czf "${OUT_DIR}/dag-${VERSION}-linux-${RPM_ARCH}.tar.gz" -C "${TAR_DIR}" "dag-${VERSION}"
+tar -czf "${OUT_DIR}/dag-${VERSION}-linux-${RPM_ARCH}.tar.gz" --owner=0 --group=0 --numeric-owner --mode=go-w -C "${TAR_DIR}" "dag-${VERSION}"
 rm -rf "${TAR_DIR}"
 
 # 2. Create Debian Package (.deb)
@@ -77,7 +79,8 @@ Description: DNS Anomaly Generator - High-performance DNS query tool and fuzzer
  which simulates many DNS clients.
 EOF
 
-    dpkg-deb --build "${DEB_DIR}" "${OUT_DIR}/dag_${VERSION}_${DEB_ARCH}.deb"
+    chmod -R go-w "${DEB_DIR}" && chmod 0755 "${DEB_DIR}"      # (mktemp -d made the directory 0700: it is the ./ of the package)
+    dpkg-deb --root-owner-group --build "${DEB_DIR}" "${OUT_DIR}/dag_${VERSION}_${DEB_ARCH}.deb"
     rm -rf "${DEB_DIR}"
 fi
 
