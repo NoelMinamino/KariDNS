@@ -8,7 +8,7 @@ A pull request that changes behaviour adds its line here (docs/RELEASING.md).
 
 ## 0.8.0 (unreleased)
 
-Differences from 0.7.1.
+Differences from 0.7.2.
 
 - Program zones (`type program`) are no longer test-only: `program-zone-mode guarded;` (the default) runs each plugin hardened as a dedicated `program-user` and kills every process of that user when it stops (0.7.x: `options { user }`; `program-zone-mode free;` keeps that); a non-root start is refused.
 - `program-max-waiting <n>;` (default 4, also in `free` mode) drops the queries past that many waiting for one plugin, counted in `ipc.worker.async.dropped_cap`; `karictl plugins` and `karidns_plugin_*` in `karictl stats` show each plugin.
@@ -23,8 +23,6 @@ Differences from 0.7.1.
 - `karidns-webadmin` with `mode = stateless` (or `--stateless`) watches and commands several servers without a database: the browser keeps the sealed list of servers, the host only its keys (docs/karidns-api.md, "STATELESS MODE"); it asks the servers through `karidns-ctrl`.
 - New FreeBSD package `karidns-tools` (`packaging/freebsd/build_tools_pkg.sh`): `karidns-zone` and `karicheck` alone, for a WebAdmin host without the server; it cannot be installed beside any server package.
 - The WebAdmin runs on Debian 13, Ubuntu 24.04 and Ubuntu 26.04 (amd64, arm64): new `.deb` packages `karidns-tools` and `karidns-webadmin` with a systemd unit, for a host apart from the DNS servers, which stay on FreeBSD; Node.js 22.13 or newer is installed separately (Ubuntu 26.04's own will do; docs/karidns-webadmin.md, "DEBIAN AND UBUNTU").
-- The files of the Linux `dag` deb and tarball belong to root (0.7.1: to uid 1001 of the build machine, so a user with that number could change `/usr/bin/dag`, `dnsqps` and `dnsherd`).
-- The `dag` deb names the libraries it needs (0.7.x: none, so on a system without libidn2 `dag` did not start); install it with `apt-get install ./dag_....deb`.
 - The API and the WebAdmin write no ZONEMD (also `TYPE63`) into any zone and no policy lists it (0.7.x: a change set could); the 0.8 schema files take it out of existing policies (`all-types` had it), and a rollback or a version diff against the zone leaves it out (`skipped`). ZONEMD comes from `karidns-signer` or a zone-file import.
 - `dag` SIG(0) now signs with `ECDSAP384SHA384` (algorithm 14, RFC 6605 §4) and checks the exact EC curve NID for algorithms 13 and 14 (0.7.x: algorithm 14 failed with key tag 0); `karicheck` and `karidns-signer` follow RFC 9904 / RFC 9905 and the IANA DNS Security Algorithm Numbers registry (algorithm 19 `MTLMLDSA44` is known, algorithms 5 and 7 are `MUST NOT`).
 - `rate-limit` works in a `view` as in BIND 9.20 (0.7.x: ignored with a warning), and every view counts apart, also under the block of `options`: a flood in one view does not limit another.
@@ -63,6 +61,15 @@ Differences from 0.7.1.
 - `options { restart-on-crash yes; }` (default `no`) starts the server again with the same PID when one of its processes crashes, after 1 to 16 s and at most 5 times in 10 minutes. A crash now leaves a record, `karidns.crash` (mode 0600), with the signal, thread, place, registers and code addresses of the stack (docs/karidns.md, "Crashes: restart and crash record").
 - `dag +tls +tls-ca` looks for the name in the certificate's subjectAltName only (RFC 8310 §8.1), as `dig` 9.20 does (0.7.x: also in the Common Name of the Subject); `+https` still takes the Common Name, as `dig`. Neither takes a partial wildcard (`w*.example.test`).
 - The JSON of `karictl stats` / `store` and `dnsqps` is valid whatever octets a view name or an argument has: one that is no UTF-8 is U+FFFD (0.7.x: written raw), and `\DDD` in the labels of the Prometheus format of `karictl stats`. `karidns-tapstat -z` / `-Z` read the escapes `\.` and `\DDD`, and its numbers and those of `karidns-dbloader` are digits only.
+
+## 0.7.2
+
+Differences from 0.7.1. Only the Linux `dag` packages change; the programs are those of 0.7.1 with the new number.
+
+- **Security:** the files of the `dag` deb belong to root. In every earlier deb they belonged to uid 1001 (the build machine's user), so a local user
+  with that number could replace `/usr/bin/dag` and `/usr/bin/dnsqps`, which root may run. Install the new deb, or
+  `sudo chown root:root /usr/bin/dag /usr/bin/dnsqps`. The tarball names root as well; the rpm was not affected.
+- The `dag` deb names the libraries it needs (before: none, so `dag` did not start on a system without libidn2); install it with `apt-get install ./dag_....deb`.
 
 ## 0.7.1
 

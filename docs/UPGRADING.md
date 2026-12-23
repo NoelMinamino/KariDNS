@@ -35,6 +35,12 @@ check (6). Section 6 also has the roll back.
   `IF NOT EXISTS` would skip; drop it with `DROP INDEX IF EXISTS karidns_auth.audit_log_xid_idx` and run the statement again.
 - **New RSA keys** have 2048 to 4096 bits: a request for another size fails (the API refuses it).
 
+## From 0.7.1 to 0.7.2
+
+Only the `dag` deb changes. On Debian and Ubuntu install it (`sudo apt-get install ./dag_0.7.2_amd64.deb`): the files of the earlier debs belong to
+uid 1001, not to root ([CHANGES.md](../CHANGES.md)). A server of 0.7.1 gains nothing from 0.7.2; the configuration, the zone store and the database
+stay as they are.
+
 ## From 0.7.0 to 0.7.1
 
 Install the packages and restart; the configuration, the zone store and the database stay as they are. What an operator notices:
