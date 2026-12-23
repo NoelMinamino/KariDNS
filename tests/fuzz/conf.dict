@@ -21,6 +21,7 @@
 "tcp-max-clients"
 "worker-threads"
 "udp-receive"
+"restart-on-crash"
 "backend"
 "frontend"
 "minimal-responses"

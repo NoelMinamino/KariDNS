@@ -13,6 +13,10 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <netinet/in.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 
@@ -415,8 +419,12 @@ static void test_dag_replay_and_pcap_parsing(void) {
     diff_result_t diff_res;
     memset(&diff_res, 0, sizeof(diff_res));
 
+    /* (a header that counts a question and an answer which are not there: malformed, also when both sides are the same) */
     diff_dns_responses(resp1, sizeof(resp1), resp2, sizeof(resp2), true, &diff_res);
-    assert(diff_res.match == true);
+    assert(diff_res.match == false && diff_res.incomparable);
+    static const uint8_t empty[12] = {0xAB, 0xCD, 0x81, 0x80};
+    diff_dns_responses(empty, sizeof(empty), empty, sizeof(empty), true, &diff_res);
+    assert(diff_res.match == true && !diff_res.incomparable);
     assert(diff_res.diff_flags == 0);
 
     // Differing RCODE (NOERROR vs NXDOMAIN)
@@ -500,6 +508,8 @@ static void test_dag_replay_and_pcap_parsing(void) {
     memcpy(no_qd_pcap, eth_ip_udp_dns, sizeof(no_qd_pcap));
     no_qd_pcap[14 + 20 + 8 + 4] = 0; no_qd_pcap[14 + 20 + 8 + 5] = 0; // QDCOUNT = 0
     assert(parse_pcap_packet_ex(no_qd_pcap, sizeof(no_qd_pcap), 1, out_dns, &out_dns_len, out_transport, sizeof(out_transport)) == false);
+    no_qd_pcap[14 + 20 + 8 + 2] = 6 << 3;   // another opcode (DSO): passed on, to be counted
+    assert(parse_pcap_packet_ex(no_qd_pcap, sizeof(no_qd_pcap), 1, out_dns, &out_dns_len, out_transport, sizeof(out_transport)) == true);
 
     // 7. parse_dnstap_data_frame
     assert(parse_dnstap_data_frame(NULL, 0, out_dns, &out_dns_len) == false);
@@ -1048,7 +1058,7 @@ static void test_dag_replay_long_ns_target(void) {
     diff_result_t d;
     memset(&d, 0, sizeof(d));
     diff_dns_responses(r1, ls[0], r2, ls[1], false, &d);
-    assert(!d.match);                                        /* (the TTL) */
+    assert(!d.match && d.incomparable);                      /* (a name over 255 octets is no name) */
     printf("  -> long NS target passed.\n");
 }
 
@@ -1407,8 +1417,8 @@ static void test_dag_diff_dnssec_rrsig_and_nsec_flags(void) {
     uint8_t r2[32] = { 0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0 };
     diff_result_t res;
     memset(&res, 0, sizeof(res));
-    diff_dns_responses(r1, 12, r2, 12, true, &res);
-    assert(res.match == true);
+    diff_dns_responses(r1, 12, r2, 12, true, &res);          /* (the question and the answer the header counts are not there) */
+    assert(res.match == false && res.incomparable);
     printf("  -> DIFF_DNSSEC flags passed.\n");
 }
 
@@ -4190,6 +4200,932 @@ static void test_dag_tools_feature_case_211(void) {
     printf("  -> passed.\n");
 }
 
+/* ---- C5 PR 1: --replay counts what it could not compare, compares every record, sends queries only and names the known BIND differences ---- */
+typedef struct { uint8_t b[16384]; size_t len; } rpm_t;
+
+static void rpm_begin(rpm_t *m, uint8_t flags2, uint8_t rcode, const char *qname, uint16_t qtype) {
+    memset(m, 0, sizeof(*m));
+    m->b[0] = 0x43; m->b[1] = 0x21; m->b[2] = (uint8_t)(0x80 | flags2); m->b[3] = rcode; m->b[5] = 1;
+    long l = write_uncompressed_name_ext(m->b, 12, sizeof(m->b), qname, false);
+    assert(l > 0);
+    m->len = 12 + (size_t)l;
+    m->b[m->len++] = (uint8_t)(qtype >> 8); m->b[m->len++] = (uint8_t)qtype; m->b[m->len++] = 0; m->b[m->len++] = 1;
+}
+
+/* sec: 0 answer, 1 authority, 2 additional; owner NULL: a pointer to the question name */
+static void rpm_rr(rpm_t *m, int sec, const char *owner, uint16_t type, uint16_t cls, uint32_t ttl, const void *rd, size_t rdlen) {
+    uint8_t *c = m->b + 6 + 2 * sec;
+    unsigned n = (((unsigned)c[0] << 8) | c[1]) + 1;
+    c[0] = (uint8_t)(n >> 8); c[1] = (uint8_t)n;
+    if (owner) {
+        long l = write_uncompressed_name_ext(m->b, m->len, sizeof(m->b), owner, false);
+        assert(l > 0);
+        m->len += (size_t)l;
+    } else {
+        m->b[m->len++] = 0xC0; m->b[m->len++] = 12;
+    }
+    assert(m->len + 10 + rdlen <= sizeof(m->b));
+    const uint8_t h[10] = { (uint8_t)(type >> 8), (uint8_t)type, (uint8_t)(cls >> 8), (uint8_t)cls, (uint8_t)(ttl >> 24), (uint8_t)(ttl >> 16),
+                            (uint8_t)(ttl >> 8), (uint8_t)ttl, (uint8_t)(rdlen >> 8), (uint8_t)rdlen };
+    memcpy(m->b + m->len, h, 10);
+    m->len += 10;
+    if (rdlen) memcpy(m->b + m->len, rd, rdlen);
+    m->len += rdlen;
+}
+
+static void rpm_a(rpm_t *m, int sec, const char *owner, uint32_t ttl, unsigned addr) {
+    const uint8_t a[4] = { 10, (uint8_t)(addr >> 16), (uint8_t)(addr >> 8), (uint8_t)addr };
+    rpm_rr(m, sec, owner, 1, 1, ttl, a, 4);
+}
+
+static void rpm_name_rr(rpm_t *m, int sec, const char *owner, uint16_t type, const char *target) {
+    uint8_t rd[255];
+    long l = write_uncompressed_name_ext(rd, 0, sizeof(rd), target, false);
+    assert(l > 0);
+    rpm_rr(m, sec, owner, type, 1, 300, rd, (size_t)l);
+}
+
+static void rpm_rrsig(rpm_t *m, int sec, const char *owner, uint16_t covered) {
+    uint8_t rd[27] = { (uint8_t)(covered >> 8), (uint8_t)covered, 13, 2 };
+    rpm_rr(m, sec, owner, 46, 1, 300, rd, sizeof(rd));
+}
+
+/* the comparison of a and b; it says the same the other way round */
+static diff_result_t rpm_diff(const rpm_t *a, const rpm_t *b, bool ignore_ttl) {
+    diff_result_t d, r;
+    memset(&d, 0xFF, sizeof(d));
+    memset(&r, 0xFF, sizeof(r));
+    diff_dns_responses(a->b, a->len, b->b, b->len, ignore_ttl, &d);
+    diff_dns_responses(b->b, b->len, a->b, a->len, ignore_ttl, &r);
+    assert(d.match == r.match && d.diff_flags == r.diff_flags && d.incomparable == r.incomparable && d.known_flags == r.known_flags &&
+           d.known_only == r.known_only && d.ttl_only == r.ttl_only && d.ttl_diff == r.ttl_diff && d.form_only == r.form_only);
+    assert(!d.match || (d.diff_flags == 0 && !d.incomparable && !d.known_only && !d.ttl_only));
+    return d;
+}
+
+static void test_dag_replay_incomparable_answers(void) {
+    printf("[TEST] DAG Tools: --replay: what cannot be compared is no match...\n");
+    static rpm_t a, b;
+    diff_result_t d;
+    diff_dns_responses(NULL, 0, NULL, 0, false, &d);          /* (both missing: this was a match) */
+    assert(!d.match && d.incomparable);
+    diff_dns_responses(NULL, 0, NULL, 0, false, NULL);        /* (nothing to write to) */
+    rpm_begin(&a, 4, 0, "x.example.", 1);
+    rpm_a(&a, 0, NULL, 300, 1);
+    diff_dns_responses(a.b, a.len, a.b, 11, false, &d);
+    assert(!d.match && d.incomparable);
+    static const char *const what[3] = { "answer", "authority", "additional" };
+    for (int s = 0; s < 3; s++) {
+        b = a;
+        b.b[7 + 2 * s]++;                                     /* one record more than there is */
+        d = rpm_diff(&a, &b, false);
+        assert(!d.match && d.incomparable && strstr(d.diff_desc, what[s]) && (d.diff_flags & (DIFF_ANSWER_RRSET << s)));
+        d = rpm_diff(&b, &b, false);                          /* the same octets from both: they still agree on nothing */
+        assert(!d.match && d.incomparable && !d.form_only && strstr(d.diff_desc, what[s]));
+    }
+    for (int s = 0; s < 3; s++) {                             /* its RDATA ends after the message / its name is bad */
+        b = a;
+        rpm_a(&b, s, "y.example.", 300, 2);
+        b.b[b.len - 5] = 200;
+        assert(rpm_diff(&a, &b, false).incomparable);
+        b = a;
+        size_t at = b.len;
+        rpm_a(&b, s, "y.example.", 300, 2);
+        b.b[at] = 0x80;
+        assert(rpm_diff(&a, &b, false).incomparable && rpm_diff(&b, &b, false).incomparable);
+    }
+    d = rpm_diff(&a, &a, false);                              /* an answer that can be read: the same octets are no other form */
+    assert(d.match && !d.form_only && !d.incomparable);
+    /* octets after the last record */
+    b = a;
+    b.b[b.len++] = 0;
+    d = rpm_diff(&a, &b, false);
+    assert(d.incomparable && strstr(d.diff_desc, "after the last record") && rpm_diff(&b, &b, false).incomparable);
+    /* a question that is not there, cut in its type, or the first of two */
+    rpm_begin(&b, 4, 0, "x.example.", 1);
+    b.b[5] = 2;
+    d = rpm_diff(&b, &b, false);
+    assert(d.incomparable && strstr(d.diff_desc, "question"));
+    b.b[5] = 1;
+    b.len -= 1;
+    assert(rpm_diff(&b, &b, false).incomparable);
+    b.len = 12;
+    assert(rpm_diff(&b, &b, false).incomparable);
+    printf("  -> incomparable answers passed.\n");
+}
+
+static void test_dag_replay_questions(void) {
+    printf("[TEST] DAG Tools: --replay: another question is a mismatch...\n");
+    static rpm_t a, b;
+    rpm_begin(&a, 4, 0, "q.example.", 1);
+    rpm_begin(&b, 4, 0, "Q.example.", 1);
+    assert(rpm_diff(&a, &b, false).match);                    /* (the case of the name) */
+    rpm_begin(&b, 4, 0, "r.example.", 1);
+    diff_result_t d = rpm_diff(&a, &b, false);
+    assert(!d.match && d.diff_flags == DIFF_QUESTION && !d.known_only && !d.ttl_only && strstr(d.diff_desc, "[QUESTION]"));
+    rpm_begin(&b, 4, 0, "q.example.", 28);                    /* the type */
+    assert(rpm_diff(&a, &b, false).diff_flags == DIFF_QUESTION);
+    b = a;
+    b.b[b.len - 1] = 3;                                       /* the class */
+    assert(rpm_diff(&a, &b, false).diff_flags == DIFF_QUESTION);
+    b = a;
+    b.len = 12;                                               /* the count */
+    b.b[5] = 0;
+    assert(rpm_diff(&a, &b, false).diff_flags == DIFF_QUESTION);
+    /* it keeps a known difference from explaining the pair */
+    rpm_begin(&b, 4, 0, "r.example.", 1);
+    rpm_a(&a, 0, "z.example.", 300, 1);
+    rpm_a(&b, 0, "z.example.", 300, 1);
+    rpm_name_rr(&a, 1, "example.", 2, "ns1.example.");
+    d = rpm_diff(&a, &b, false);
+    assert((d.diff_flags & DIFF_QUESTION) && d.known_flags == KNOWN_BIND_AUTHORITY && !d.known_only);
+    printf("  -> questions passed.\n");
+}
+
+static void test_dag_replay_every_record_counts(void) {
+    printf("[TEST] DAG Tools: --replay: sections over 128 records and RDATA over 512 octets are compared whole...\n");
+    static rpm_t a, b;
+    rpm_begin(&a, 4, 0, "many.example.", 1);
+    rpm_begin(&b, 4, 0, "many.example.", 1);
+    for (unsigned i = 0; i < 400; i++) {
+        rpm_a(&a, 0, NULL, 300, i);
+        rpm_a(&b, 0, NULL, 300, i < 200 ? i : 599 - i);       /* (the first 200 in the same order: only what follows differs) */
+    }
+    diff_result_t d = rpm_diff(&a, &b, false);
+    assert(d.match && d.form_only);                           /* the same 400 records in another order */
+    b.b[b.len - 1] ^= 0x80;                                   /* the last of them another address (the first 128 are the same) */
+    b.b[b.len - 2] ^= 0x80;
+    d = rpm_diff(&a, &b, false);
+    assert(!d.match && d.diff_flags == DIFF_ANSWER_RRSET && !d.known_only && !d.ttl_only);
+
+    /* the glue of the 40th name server (only the first 32 were looked at) */
+    rpm_begin(&a, 0, 0, "host.sub.example.", 1);
+    for (unsigned i = 0; i < 40; i++) {
+        char ns[40];
+        snprintf(ns, sizeof(ns), "ns%02u.sub.example.", i);
+        rpm_name_rr(&a, 1, "sub.example.", 2, ns);
+    }
+    b = a;
+    rpm_a(&a, 2, "ns39.sub.example.", 300, 1);
+    d = rpm_diff(&a, &b, false);
+    assert((d.diff_flags & DIFF_GLUE_MISSING) && d.known_flags == 0 && !d.known_only);   /* missing glue in a referral is no known difference */
+
+    /* a DNSKEY of 1316 octets (ML-DSA-44) that differs in its last octet */
+    uint8_t key[1316];
+    memset(key, 0x5A, sizeof(key));
+    rpm_begin(&a, 4, 0, "key.example.", 48);
+    rpm_begin(&b, 4, 0, "key.example.", 48);
+    rpm_rr(&a, 0, NULL, 48, 1, 300, key, sizeof(key));
+    key[sizeof(key) - 1] ^= 1;
+    rpm_rr(&b, 0, NULL, 48, 1, 300, key, sizeof(key));
+    assert(rpm_diff(&a, &b, false).diff_flags == DIFF_ANSWER_RRSET);
+    b.b[b.len - 1] ^= 1;
+    b.b[0] ^= 1;                                              /* (another ID: not the same bytes) */
+    assert(rpm_diff(&a, &b, false).match);
+    printf("  -> every record passed.\n");
+}
+
+static void test_dag_replay_names_in_rdata(void) {
+    printf("[TEST] DAG Tools: --replay: compression and case of the names in the RDATA are no difference...\n");
+    static rpm_t a, b;
+    const uint8_t soa_tail[20] = { 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5 };
+    uint8_t rd[128];
+    rpm_begin(&a, 4, 3, "no.example.", 1);
+    rpm_begin(&b, 4, 3, "no.example.", 1);
+    size_t l = (size_t)write_uncompressed_name_ext(rd, 0, sizeof(rd), "NS1.example.", false);
+    l += (size_t)write_uncompressed_name_ext(rd, l, sizeof(rd), "admin.example.", false);
+    memcpy(rd + l, soa_tail, 20);
+    rpm_rr(&a, 1, "example.", 6, 1, 300, rd, l + 20);
+    uint8_t rc[34] = { 3, 'n', 's', '1', 0xC0, 15, 5, 'A', 'd', 'm', 'i', 'n', 0xC0, 15 };   /* (15: "example." in the question name) */
+    memcpy(rc + 14, soa_tail, 20);
+    rpm_rr(&b, 1, "EXAMPLE.", 6, 1, 300, rc, sizeof(rc));
+    diff_result_t d = rpm_diff(&a, &b, false);
+    assert(d.match && d.form_only);
+    b.b[b.len - 1] = 6;                                       /* another minimum: the octets after the names count */
+    assert(rpm_diff(&a, &b, false).diff_flags == DIFF_AUTH_RRSET);
+    b.b[b.len - 1] = 5;
+    b.b[b.len - 21] = 0xFF;                                   /* a pointer out of the message: malformed */
+    assert(rpm_diff(&a, &b, false).incomparable && rpm_diff(&b, &b, false).incomparable);
+    /* another target of a CNAME */
+    rpm_begin(&a, 4, 0, "alias.example.", 1);
+    b = a;
+    rpm_name_rr(&a, 0, NULL, 5, "one.example.");
+    rpm_name_rr(&b, 0, NULL, 5, "two.example.");
+    assert(rpm_diff(&a, &b, false).diff_flags == (DIFF_ANSWER_RRSET | DIFF_CNAME_CHAIN));
+    /* an MX without its preference, and one without a name */
+    rpm_begin(&a, 4, 0, "mx.example.", 15);
+    rpm_begin(&b, 4, 0, "mx.example.", 15);
+    rpm_rr(&a, 0, NULL, 15, 1, 300, "\0", 1);
+    rpm_rr(&b, 0, NULL, 15, 1, 300, "\0\1", 2);
+    assert(rpm_diff(&a, &a, false).incomparable && rpm_diff(&b, &b, false).incomparable);
+    /* the case of the name counts in the types that RFC 4034 6.2 (as RFC 6840 5.1 corrects it) does not lower: NSAP-PTR, NSEC, LP; not in MX, RRSIG */
+    static const struct { uint16_t type; size_t lead; bool lowered; } t[] = {
+        { 23, 0, false }, { 47, 0, false }, { 107, 2, false }, { 15, 2, true }, { 46, 18, true },
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        rpm_t *m[2] = { &a, &b };
+        for (int k = 0; k < 2; k++) {
+            memset(rd, 0, sizeof(rd));
+            l = t[i].lead + (size_t)write_uncompressed_name_ext(rd, t[i].lead, sizeof(rd), k ? "NEXT.example." : "next.example.", false);
+            if (t[i].type == 47) { rd[l + 1] = 1; rd[l + 2] = 0x40; l += 3; }
+            if (t[i].type == 46) l += 8;                      /* the signature */
+            rpm_begin(m[k], 4, 0, "case.example.", t[i].type);
+            rpm_rr(m[k], 0, NULL, t[i].type, 1, 300, rd, l);
+        }
+        d = rpm_diff(&a, &b, false);
+        assert(d.match == t[i].lowered && d.form_only == t[i].lowered && !d.incomparable && !d.known_only);
+        assert(t[i].lowered || (d.diff_flags & DIFF_ANSWER_RRSET));
+    }
+    /* A6 (RFC 2874 3.1.1): no name after a prefix length of 0, one after any other; NAPTR cut in its strings */
+    static const struct { uint16_t type; const char *rd; size_t len; bool ok; } v[] = {
+        { 38, "\0\1\2\3\4\5\6\7\1\2\3\4\5\6\7\1\2", 17, true }, { 38, "\200\1p\0", 4, true }, { 38, "\200", 1, false }, { 38, "\201\0", 2, false },
+        { 38, NULL, 0, false }, { 35, "\0\1\0\1\1u\0\0\1r\0", 11, true }, { 35, "\0\1\0\1\5u", 6, false },
+    };
+    for (size_t i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
+        rpm_begin(&a, 4, 0, "v.example.", v[i].type);
+        rpm_rr(&a, 0, NULL, v[i].type, 1, 300, v[i].rd, v[i].len);
+        d = rpm_diff(&a, &a, false);
+        assert(d.match == v[i].ok && d.incomparable == !v[i].ok);
+    }
+    printf("  -> names in the RDATA passed.\n");
+}
+
+static void test_dag_replay_known_bind_differences(void) {
+    printf("[TEST] DAG Tools: --replay: known BIND differences are named, never taken out of the differences...\n");
+    static rpm_t a, b, base;
+    diff_result_t d;
+    rpm_begin(&base, 4, 0, "www.example.", 1);
+    rpm_a(&base, 0, NULL, 300, 1);
+
+    /* minimal-responses: the NS records, then their addresses, on one side only */
+    a = b = base;
+    rpm_name_rr(&a, 1, "example.", 2, "ns1.example.");
+    rpm_rrsig(&a, 1, "example.", 2);
+    d = rpm_diff(&a, &b, false);
+    assert(!d.match && d.diff_flags == (DIFF_NSCOUNT | DIFF_AUTH_RRSET | DIFF_DNSSEC_RRSIG));
+    assert(d.known_flags == KNOWN_BIND_AUTHORITY && d.known_only);
+    rpm_a(&a, 2, "ns1.example.", 300, 2);
+    rpm_rrsig(&a, 2, "ns1.example.", 1);
+    d = rpm_diff(&a, &b, false);
+    assert((d.diff_flags & DIFF_GLUE_MISSING) && (d.diff_flags & DIFF_ADD_RRSET) && (d.diff_flags & DIFF_ARCOUNT));
+    assert(d.known_flags == (KNOWN_BIND_AUTHORITY | KNOWN_BIND_ADDITIONAL) && d.known_only);
+    /* with another address in the answer the pair is not explained, the parts still are named */
+    b.b[b.len - 1] ^= 1;
+    d = rpm_diff(&a, &b, false);
+    assert((d.diff_flags & DIFF_ANSWER_RRSET) && d.known_flags == (KNOWN_BIND_AUTHORITY | KNOWN_BIND_ADDITIONAL) && !d.known_only);
+    /* an SOA in the authority section, two different NS sets, another address, a TXT: not known */
+    a = b = base;
+    rpm_rr(&a, 1, "example.", 6, 1, 300, "\0\0\0\0\0\1\0\0\0\2\0\0\0\3\0\0\0\4\0\0\0\5", 22);
+    d = rpm_diff(&a, &b, false);
+    assert(d.known_flags == 0 && !d.incomparable);
+    a = b = base;
+    rpm_name_rr(&a, 1, "example.", 2, "ns1.example.");
+    rpm_name_rr(&b, 1, "example.", 2, "ns2.example.");
+    d = rpm_diff(&a, &b, false);
+    assert(d.diff_flags == DIFF_AUTH_RRSET && d.known_flags == 0 && !d.known_only);
+    a = b = base;
+    rpm_a(&a, 2, "ns1.example.", 300, 1);
+    rpm_a(&b, 2, "ns1.example.", 300, 2);
+    assert(rpm_diff(&a, &b, false).known_flags == 0);
+    a = b = base;
+    rpm_rr(&a, 2, "t.example.", 16, 1, 300, "\1x", 2);
+    assert(rpm_diff(&a, &b, false).known_flags == 0);
+    /* an empty answer without its NS is not known either, nor is one of another RCODE */
+    rpm_begin(&a, 4, 0, "www.example.", 1);
+    b = a;
+    rpm_name_rr(&a, 1, "example.", 2, "ns1.example.");
+    assert(rpm_diff(&a, &b, false).known_flags == 0);
+    a = b = base;
+    rpm_name_rr(&a, 1, "example.", 2, "ns1.example.");
+    a.b[3] = 2;
+    d = rpm_diff(&a, &b, false);
+    assert((d.diff_flags & DIFF_RCODE) && d.known_flags == 0 && !d.known_only);
+
+    /* some addresses of a name on one side, all of them on the other: that is no minimal response */
+    rpm_begin(&base, 4, 0, "mx.example.", 15);
+    rpm_rr(&base, 0, NULL, 15, 1, 300, "\0\12\4mail\7example", 16);
+    a = b = base;
+    rpm_a(&a, 2, "mail.example.", 300, 1);
+    rpm_rr(&a, 2, "mail.example.", 28, 1, 300, "0123456789abcdef", 16);
+    d = rpm_diff(&a, &b, false);                              /* none at all on the other: it is */
+    assert(d.known_flags == KNOWN_BIND_ADDITIONAL && d.known_only);
+    rpm_a(&b, 2, "mail.example.", 300, 1);
+    d = rpm_diff(&a, &b, false);
+    assert((d.diff_flags & DIFF_ADD_RRSET) && d.known_flags == 0 && !d.known_only);
+    /* the NS records left out with their addresses, those of the MX on both sides */
+    a = base;
+    rpm_name_rr(&a, 1, "example.", 2, "ns1.example.");
+    rpm_a(&a, 2, "mail.example.", 300, 1);
+    rpm_a(&a, 2, "ns1.example.", 300, 2);
+    d = rpm_diff(&a, &b, false);
+    assert(d.known_flags == (KNOWN_BIND_AUTHORITY | KNOWN_BIND_ADDITIONAL) && d.known_only);
+    rpm_a(&b, 2, "ns1.example.", 300, 2);                     /* one address of the name server on both sides, one on one */
+    rpm_a(&a, 2, "ns1.example.", 300, 3);
+    d = rpm_diff(&a, &b, false);
+    assert(d.known_flags == KNOWN_BIND_AUTHORITY && !d.known_only);
+    a = base;                                                 /* an NS record on both sides: its missing address is no part of a minimal response */
+    rpm_name_rr(&a, 1, "example.", 2, "ns1.example.");
+    rpm_a(&a, 2, "mail.example.", 300, 1);
+    b = a;
+    rpm_a(&a, 2, "ns1.example.", 300, 2);
+    d = rpm_diff(&a, &b, false);
+    assert((d.diff_flags & DIFF_GLUE_MISSING) && d.known_flags == 0 && !d.known_only);
+
+    /* a CNAME into a delegated zone: the NS records and the glue say where to go on, a server that leaves them out answers less */
+    rpm_begin(&base, 4, 0, "alias.example.", 1);
+    rpm_name_rr(&base, 0, NULL, 5, "host.sub.example.");
+    a = b = base;
+    rpm_name_rr(&a, 1, "sub.example.", 2, "ns.sub.example.");
+    d = rpm_diff(&a, &b, false);
+    assert((d.diff_flags & DIFF_AUTH_RRSET) && d.known_flags == 0 && !d.known_only);
+    b = a;
+    rpm_a(&a, 2, "ns.sub.example.", 300, 1);
+    d = rpm_diff(&a, &b, false);                              /* the glue alone */
+    assert((d.diff_flags & DIFF_GLUE_MISSING) && d.known_flags == 0 && !d.known_only);
+    b = base;
+    d = rpm_diff(&a, &b, false);                              /* both */
+    assert(d.known_flags == 0 && !d.known_only);
+    a = b = base;                                             /* with the record asked for, or when the CNAME was asked for: as any answer */
+    rpm_a(&a, 0, "host.sub.example.", 300, 1);
+    rpm_a(&b, 0, "host.sub.example.", 300, 1);
+    rpm_name_rr(&a, 1, "example.", 2, "ns1.example.");
+    d = rpm_diff(&a, &b, false);
+    assert(d.known_flags == KNOWN_BIND_AUTHORITY && d.known_only);
+    rpm_begin(&a, 4, 0, "alias.example.", 5);
+    rpm_name_rr(&a, 0, NULL, 5, "host.sub.example.");
+    b = a;
+    rpm_name_rr(&a, 1, "example.", 2, "ns1.example.");
+    d = rpm_diff(&a, &b, false);
+    assert(d.known_flags == KNOWN_BIND_AUTHORITY && d.known_only);
+
+    /* TTL only: named, but never called a known BIND difference */
+    rpm_begin(&base, 4, 0, "www.example.", 1);
+    rpm_a(&base, 0, NULL, 300, 1);
+    a = b = base;
+    b.b[b.len - 7] ^= 1;
+    d = rpm_diff(&a, &b, false);
+    assert(d.diff_flags == DIFF_ANSWER_RRSET && d.ttl_only && d.ttl_diff && !d.known_only && d.known_flags == 0);
+    assert(rpm_diff(&a, &b, true).match);
+    b.b[2] ^= 4;
+    d = rpm_diff(&a, &b, false);
+    assert(d.ttl_diff && !d.ttl_only);
+    printf("  -> minimal-responses and TTL passed.\n");
+}
+
+static void test_dag_replay_known_any_differences(void) {
+    printf("[TEST] DAG Tools: --replay: the minimal answers to ANY (RFC 8482)...\n");
+    static rpm_t full, m;
+    diff_result_t d;
+    rpm_begin(&full, 4, 0, "any.example.", 255);
+    rpm_a(&full, 0, NULL, 300, 1);
+    rpm_rr(&full, 0, NULL, 16, 1, 300, "\1x", 2);
+    rpm_name_rr(&full, 1, "example.", 2, "ns1.example.");
+    /* the HINFO record */
+    rpm_begin(&m, 4, 0, "any.example.", 255);
+    rpm_rr(&m, 0, NULL, 13, 1, 86400, "\7RFC8482", 9);
+    d = rpm_diff(&full, &m, false);
+    assert((d.diff_flags & DIFF_ANSWER_RRSET) && (d.known_flags & KNOWN_BIND_ANY) && d.known_only);
+    m.b[m.len - 2] = '3';                                     /* "RFC8483": an ordinary HINFO */
+    assert(!(rpm_diff(&full, &m, false).known_flags & KNOWN_BIND_ANY));
+    m.b[m.len - 2] = '2';
+    rpm_rr(&m, 1, "other.example.", 16, 1, 300, "\1x", 2);    /* something the full answer lacks */
+    d = rpm_diff(&full, &m, false);
+    assert((d.known_flags & KNOWN_BIND_ANY) && !d.known_only);
+    /* AA=0 in the minimal answer is known, in the full one it is not */
+    for (int empty = 0; empty < 2; empty++) {
+        rpm_begin(&m, empty ? 2 : 0, 0, "any.example.", 255);
+        if (!empty) rpm_rr(&m, 0, NULL, 13, 1, 86400, "\7RFC8482", 9);
+        d = rpm_diff(&full, &m, false);
+        assert((d.diff_flags & DIFF_FLAGS) && (d.known_flags & KNOWN_BIND_ANY) && d.known_only);
+        m.b[2] |= 4;
+        d = rpm_diff(&full, &m, false);                       /* (AA=1 in both) */
+        assert((d.known_flags & KNOWN_BIND_ANY) && d.known_only);
+        full.b[2] &= (uint8_t)~4;
+        d = rpm_diff(&full, &m, false);
+        assert((d.diff_flags & DIFF_FLAGS) && (d.known_flags & KNOWN_BIND_ANY) && !d.known_only);
+        full.b[2] |= 4;
+    }
+    /* an HINFO of another name or another class is not the one of RFC 8482 */
+    rpm_begin(&m, 4, 0, "any.example.", 255);
+    rpm_rr(&m, 0, "other.example.", 13, 1, 86400, "\7RFC8482", 9);
+    d = rpm_diff(&full, &m, false);
+    assert(!(d.known_flags & KNOWN_BIND_ANY) && !d.known_only);
+    rpm_begin(&m, 4, 0, "any.example.", 255);
+    rpm_rr(&m, 0, NULL, 13, 3, 86400, "\7RFC8482", 9);
+    d = rpm_diff(&full, &m, false);
+    assert(!(d.known_flags & KNOWN_BIND_ANY) && !d.known_only);
+    /* nothing, with TC=1 and AA=0 */
+    rpm_begin(&m, 2, 0, "any.example.", 255);
+    m.b[2] = 0x84;                                            /* no TC: NODATA */
+    assert(!(rpm_diff(&full, &m, false).known_flags & KNOWN_BIND_ANY));
+    /* one RRset */
+    rpm_begin(&m, 4, 0, "any.example.", 255);
+    rpm_a(&m, 0, NULL, 300, 1);
+    d = rpm_diff(&full, &m, false);
+    assert((d.known_flags & KNOWN_BIND_ANY) && d.known_only);
+    m.b[m.len - 1] ^= 1;                                      /* with other data */
+    assert(!(rpm_diff(&full, &m, false).known_flags & KNOWN_BIND_ANY));
+    rpm_begin(&m, 4, 0, "any.example.", 255);
+    rpm_a(&m, 0, NULL, 300, 1);
+    static rpm_t more;
+    rpm_begin(&more, 4, 0, "any.example.", 255);              /* or not the whole RRset */
+    rpm_a(&more, 0, NULL, 300, 1);
+    rpm_a(&more, 0, NULL, 300, 2);
+    rpm_rr(&more, 0, NULL, 16, 1, 300, "\1x", 2);
+    assert(!(rpm_diff(&more, &m, false).known_flags & KNOWN_BIND_ANY));
+    /* not for another question, nor when both answers are empty */
+    rpm_begin(&full, 4, 0, "any.example.", 1);
+    rpm_a(&full, 0, NULL, 300, 1);
+    rpm_begin(&m, 2, 0, "any.example.", 1);
+    assert(rpm_diff(&full, &m, false).known_flags == 0);
+    rpm_begin(&full, 4, 0, "any.example.", 255);
+    rpm_begin(&m, 2, 0, "any.example.", 255);
+    assert(rpm_diff(&full, &m, false).known_flags == 0);
+    printf("  -> minimal ANY passed.\n");
+}
+
+static void test_dag_replay_known_edns_differences(void) {
+    printf("[TEST] DAG Tools: --replay: the EDNS defaults...\n");
+    static rpm_t a, b, base;
+    static const uint8_t ede_a[] = { 0, 15, 0, 3, 0, 18, 'a' }, ede_b[] = { 0, 15, 0, 2, 0, 18 }, cookie[] = { 0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8 };
+    static const uint8_t nsid[] = { 0, 3, 0, 1, 'n' };
+    rpm_begin(&base, 4, 0, "www.example.", 1);
+    rpm_a(&base, 0, NULL, 300, 1);
+    static const struct { uint16_t size; const uint8_t *rd; size_t len; uint32_t ttl; bool known; } v[] = {
+        { 4096, NULL, 0, 0, true }, { 1232, ede_a, sizeof(ede_a), 0, true }, { 1232, ede_b, sizeof(ede_b), 0, true },
+        { 1232, cookie, sizeof(cookie), 0, true }, { 1232, nsid, sizeof(nsid), 0, false }, { 1232, NULL, 0, 0x8000, false },
+        { 1232, NULL, 0, 0x01000000, false },
+    };
+    for (size_t i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
+        a = b = base;
+        rpm_rr(&a, 2, ".", 41, 1232, 0, NULL, 0);
+        rpm_rr(&b, 2, ".", 41, v[i].size, v[i].ttl, v[i].rd, v[i].len);
+        diff_result_t d = rpm_diff(&a, &b, false);
+        assert((d.diff_flags & DIFF_EDNS) && d.edns_diff && d.known_only == v[i].known && (d.known_flags == KNOWN_BIND_EDNS) == v[i].known);
+        assert(((d.diff_flags & DIFF_RCODE) != 0) == (v[i].ttl == 0x01000000));
+    }
+    /* an option over 512 octets that differs at its end (it was left out of the comparison) */
+    uint8_t big[704] = { 0xFD, 0xE9, 2, 188 };
+    a = b = base;
+    rpm_rr(&a, 2, ".", 41, 1232, 0, big, sizeof(big));
+    big[703] = 1;
+    rpm_rr(&b, 2, ".", 41, 1232, 0, big, sizeof(big));
+    diff_result_t d = rpm_diff(&a, &b, false);
+    assert(d.diff_flags == DIFF_EDNS && !d.known_only);
+    /* an option longer than the RDATA, and 1 to 3 octets after the last option (RFC 6891 6.1.2): malformed, also when both sides have it */
+    static const struct { const char *rd; size_t len; } bad[] = { { "\0\3\0\11x", 5 }, { "\0\3\0\1xy", 6 }, { "\0\3\0\1xyz", 7 }, { "\0\3\0", 3 } };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        a = b = base;
+        rpm_rr(&a, 2, ".", 41, 1232, 0, bad[i].rd, bad[i].len);
+        rpm_rr(&b, 2, ".", 41, 4096, 0, NULL, 0);
+        d = rpm_diff(&a, &b, false);
+        assert(d.incomparable && !d.known_only && strstr(d.diff_desc, "additional") && rpm_diff(&a, &a, false).incomparable);
+    }
+    /* two OPT records, in one section or in two (RFC 6891 6.1.1), or one of a name that is not the root */
+    for (int s = 0; s < 3; s++) {
+        a = b = base;
+        rpm_rr(&a, 2, ".", 41, 1232, 0, NULL, 0);
+        rpm_rr(&b, s, ".", 41, 1232, 0, NULL, 0);
+        assert(s == 2 || !rpm_diff(&a, &b, false).match);
+        rpm_rr(&b, 2, ".", 41, 1232, 0, NULL, 0);
+        d = rpm_diff(&a, &b, false);
+        assert(d.incomparable && !d.known_only && rpm_diff(&b, &b, false).incomparable);
+    }
+    b = base;
+    rpm_rr(&b, 2, "x.", 41, 1232, 0, NULL, 0);
+    assert(rpm_diff(&a, &b, false).incomparable);
+    printf("  -> EDNS defaults passed.\n");
+}
+
+/* A UDP server that answers by the first label of the name; two of them (id 1 and 2) differ where the label says so. */
+typedef struct { int fd, port, id; atomic_int queries, others, stop; pthread_t th; } rpsrv_t;
+
+static size_t rpsrv_answer(const uint8_t *q, size_t ql, int id, uint8_t *out, size_t cap) {
+    rpm_t m;
+    char name[DNS_NAME_TEXT_SIZE];
+    size_t next = 0;
+    if (ql < 17 || expand_wire_name_to_buffer(q, ql, 12, &next, name, sizeof(name)) < 0) return 0;
+    rpm_begin(&m, 4, 0, name, 1);
+#define IS(label) (strncmp(name, label ".", strlen(label) + 1) == 0)
+    if (IS("silent") || (IS("half") && id == 2)) return 0;
+    if (IS("many")) {
+        for (unsigned i = 0; i < 200; i++) rpm_a(&m, 0, NULL, 300, i == 180 ? 1000 + (unsigned)id : i);
+    } else {
+        rpm_a(&m, 0, IS("form") && id == 1 ? "FORM.example." : NULL, IS("ttl") ? 300 + (uint32_t)id : 300, IS("differ") ? (unsigned)id : 7);
+    }
+    if (IS("minimal") && id == 1) rpm_name_rr(&m, 1, "example.", 2, "ns1.example.");
+    if (IS("junk")) m.b[7] = 9;                               /* more records than there are */
+    if (IS("question") && id == 2) m.b[12 + 1 + 8 + 1 + 7 + 1 + 1] = 28;   /* the type of the question */
+#undef IS
+    assert(m.len <= cap);
+    memcpy(out, m.b, m.len);
+    out[0] = q[0];
+    out[1] = q[1];
+    return m.len;
+}
+
+static void *rpsrv_main(void *arg) {
+    rpsrv_t *s = arg;
+    while (!atomic_load(&s->stop)) {
+        uint8_t q[4096], r[4096];
+        struct sockaddr_in from;
+        socklen_t fl = sizeof(from);
+        ssize_t n = recvfrom(s->fd, q, sizeof(q), 0, (struct sockaddr *)&from, &fl);
+        if (n < 12) continue;                                 /* (the receive timeout: look at stop again) */
+        if (q[2] & 0x78) atomic_fetch_add(&s->others, 1);
+        else atomic_fetch_add(&s->queries, 1);
+        size_t rl = rpsrv_answer(q, (size_t)n, s->id, r, sizeof(r));
+        if (rl) (void)sendto(s->fd, r, rl, 0, (struct sockaddr *)&from, fl);
+    }
+    return NULL;
+}
+
+static void rpsrv_start(rpsrv_t *s, int id) {
+    memset(s, 0, sizeof(*s));
+    s->id = id;
+    s->fd = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(s->fd >= 0);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t al = sizeof(a);
+    struct timeval tv = { 0, 50000 };
+    int rc = bind(s->fd, (struct sockaddr *)&a, sizeof(a));
+    assert(rc == 0);
+    rc = getsockname(s->fd, (struct sockaddr *)&a, &al);
+    assert(rc == 0);
+    rc = setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    assert(rc == 0);
+    s->port = ntohs(a.sin_port);
+    rc = pthread_create(&s->th, NULL, rpsrv_main, s);
+    assert(rc == 0);
+}
+
+static void rpsrv_stop(rpsrv_t *s) {
+    atomic_store(&s->stop, 1);
+    pthread_join(s->th, NULL);
+    close(s->fd);
+}
+
+static char g_rp_dir[512], g_rp_out[16384], g_rp_diff[16384], g_rp_err[16384];
+
+static void rp_slurp(const char *name, char *buf, size_t cap) {
+    char path[576];
+    snprintf(path, sizeof(path), "%s/%s", g_rp_dir, name);
+    FILE *f = fopen(path, "r");
+    size_t n = f ? fread(buf, 1, cap - 1, f) : 0;
+    buf[n] = '\0';
+    if (f) fclose(f);
+    unlink(path);
+}
+
+/* the descriptor `fd` now writes to the file `name`; what it was before */
+static int rp_redirect(int fd, const char *name) {
+    char path[576];
+    snprintf(path, sizeof(path), "%s/%s", g_rp_dir, name);
+    int save = dup(fd), to = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(save >= 0 && to >= 0);
+    dup2(to, fd);
+    close(to);
+    return save;
+}
+
+/* dag --replay FILE ARGS...: the exit status; the report in g_rp_out, stderr in g_rp_err, the lines of --output-diff in g_rp_diff (diff_file) */
+static int rp_run(const char *file, const rpsrv_t *s1, const rpsrv_t *s2, bool diff_file, const char *const *more) {
+    char dif[576], t1[32], t2[32];
+    snprintf(dif, sizeof(dif), "%s/diff", g_rp_dir);
+    snprintf(t1, sizeof(t1), "127.0.0.1:%d", s1->port);
+    char *av[32] = { "dag", "--replay", (char *)file, "--server1", t1, "--timeout-ms", "400" };
+    int ac = 7;
+    if (diff_file) {
+        av[ac++] = "--output-diff";
+        av[ac++] = dif;
+    }
+    if (s2) {
+        snprintf(t2, sizeof(t2), "127.0.0.1:%d", s2->port);
+        av[ac++] = "--server2";
+        av[ac++] = t2;
+    }
+    for (int i = 0; more && more[i]; i++) av[ac++] = (char *)more[i];
+    fflush(stdout);
+    fflush(stderr);
+    int out = rp_redirect(1, "out"), err = rp_redirect(2, "err");
+    int rc = run_replay_mode(ac, av);
+    fflush(stdout);
+    fflush(stderr);
+    dup2(out, 1);
+    dup2(err, 2);
+    close(out);
+    close(err);
+    rp_slurp("out", g_rp_out, sizeof(g_rp_out));
+    rp_slurp("err", g_rp_err, sizeof(g_rp_err));
+    rp_slurp("diff", g_rp_diff, sizeof(g_rp_diff));
+    return rc;
+}
+
+/* the number after `key` in the report (after `from` when that is given) is `want` */
+static void rp_eq(const char *from, const char *key, long want) {
+    const char *p = from ? strstr(g_rp_out, from) : g_rp_out;
+    p = p ? strstr(p, key) : NULL;
+    long got = p ? strtol(p + strlen(key), NULL, 10) : -1;
+    if (got != want) {
+        printf("%s: %ld, not %ld, in:\n%s\n%s\n%s\n", key, got, want, g_rp_out, g_rp_diff, g_rp_err);
+        fflush(stdout);
+    }
+    assert(got == want);
+}
+
+static const char *rp_file(const void *data, size_t len, const char *suffix) {
+    static char p[576];
+    snprintf(p, sizeof(p), "%s/in.%s", g_rp_dir, suffix);
+    FILE *f = fopen(p, "wb");
+    assert(f);
+    size_t n = fwrite(data, 1, len, f);
+    assert(n == len);
+    fclose(f);
+    return p;
+}
+static const char *rp_text(const char *lines) { return rp_file(lines, strlen(lines), "txt"); }
+
+static const char *const k_rp_json[] = { "--output", "json", NULL };
+
+static void test_dag_replay_two_servers(void) {
+    printf("[TEST] DAG Tools: --replay with two servers: counts and exit status...\n");
+    rpsrv_t s1, s2;
+    rpsrv_start(&s1, 1);
+    rpsrv_start(&s2, 2);
+
+    assert(rp_run(rp_text("ok.example A\nform.example A\n"), &s1, &s2, true, k_rp_json) == 0);
+    rp_eq(NULL, "\"compared\": ", 2);
+    rp_eq(NULL, "\"identical\": ", 2);
+    rp_eq(NULL, "\"identical_other_form\": ", 1);
+    rp_eq("\"incomparable\"", "\"total\": ", 0);
+
+    /* neither server answers: this was "identical", exit 0 */
+    const char *f = rp_text("ok.example A\nsilent.example A\n");
+    assert(rp_run(f, &s1, &s2, true, k_rp_json) == 1);
+    rp_eq(NULL, "\"total_queries\": ", 2);
+    rp_eq(NULL, "\"compared\": ", 1);
+    rp_eq(NULL, "\"identical\": ", 1);
+    rp_eq(NULL, "\"mismatched_queries\": ", 0);
+    rp_eq("\"incomparable\"", "\"no_answer\": ", 1);
+    assert(strstr(g_rp_diff, "[INCOMPARABLE #2] No answer from either server"));
+    /* one server and no comparison: exit 0 as before */
+    assert(rp_run(f, &s1, NULL, false, NULL) == 0);
+
+    /* an answer that cannot be read is not compared; an answer of one server only is a mismatch */
+    assert(rp_run(rp_text("junk.example A\nhalf.example A\n"), &s1, &s2, true, k_rp_json) == 1);
+    rp_eq(NULL, "\"compared\": ", 1);                          /* (junk: the same octets from both, and yet no match) */
+    rp_eq(NULL, "\"identical\": ", 0);
+    rp_eq(NULL, "\"mismatched_queries\": ", 1);
+    rp_eq(NULL, "\"one_side_no_answer\": ", 1);
+    rp_eq("\"incomparable\"", "\"total\": ", 1);
+    rp_eq("\"incomparable\"", "\"malformed\": ", 1);
+    rp_eq("\"incomparable\"", "\"out_of_memory\": ", 0);
+    rp_eq(NULL, "\"unexplained\": ", 1);
+    assert(!strstr(g_rp_err, "No pair of answers was compared"));
+    assert(rp_run(rp_text("junk.example A\n"), &s1, &s2, true, k_rp_json) == 1);
+    rp_eq(NULL, "\"compared\": ", 0);
+    assert(strstr(g_rp_err, "No pair of answers was compared"));
+
+    /* another question in the answer of one server */
+    assert(rp_run(rp_text("question.example A\n"), &s1, &s2, true, k_rp_json) == 1);
+    rp_eq(NULL, "\"question_mismatches\": ", 1);
+    rp_eq(NULL, "\"unexplained\": ", 1);
+    assert(strstr(g_rp_diff, "[QUESTION]"));
+
+    /* the classes add up to the mismatches, which all are counted */
+    assert(rp_run(rp_text("minimal.example A\nttl.example A\ndiffer.example A\nmany.example A\nok.example A\n"), &s1, &s2, true, k_rp_json) == 1);
+    rp_eq(NULL, "\"compared\": ", 5);
+    rp_eq(NULL, "\"mismatched_queries\": ", 4);
+    rp_eq(NULL, "\"rrset_mismatches\": ", 4);
+    rp_eq(NULL, "\"known_bind_only\": ", 1);
+    rp_eq(NULL, "\"minimal_authority\": ", 1);
+    rp_eq(NULL, "\"minimal_additional\": ", 0);
+    rp_eq(NULL, "\"minimal_any\": ", 0);
+    rp_eq(NULL, "\"edns_defaults\": ", 0);
+    rp_eq(NULL, "\"ttl_only\": ", 1);
+    rp_eq(NULL, "\"ttl_diffs\": ", 1);
+    rp_eq(NULL, "\"unexplained\": ", 2);
+    assert(strstr(g_rp_diff, "class=known-bind [MINIMAL_AUTHORITY]") && strstr(g_rp_diff, "class=ttl-only") && strstr(g_rp_diff, "class=unexplained"));
+
+    /* the text report; a known difference is a difference: exit 1 with nothing else */
+    assert(rp_run(rp_text("minimal.example A\n"), &s1, &s2, false, NULL) == 1);
+    rp_eq(NULL, "Mismatched responses: ", 1);
+    rp_eq(NULL, "default differences only: ", 1);
+    rp_eq(NULL, "Unexplained:        ", 0);
+    assert(strstr(g_rp_err, "[DIFF #1] Diff: [NSCOUNT] [AUTH]"));
+    static const char *const stop[] = { "--stop-after", "1", NULL };
+    assert(rp_run(rp_text("silent.example A\n"), &s1, &s2, false, stop) == 1);
+    rp_eq(NULL, "Total Queries Replayed: ", 1);
+    rp_eq(NULL, "Incomparable pairs: ", 1);
+    assert(strstr(g_rp_err, "[INCOMPARABLE #1]"));
+    rpsrv_stop(&s1);
+    rpsrv_stop(&s2);
+    printf("  -> two servers passed.\n");
+}
+
+/* a capture (LINKTYPE_RAW, or dnstap frames) in memory */
+typedef struct { uint8_t b[16384]; size_t len; } rpcap_t;
+static void rpc_put(rpcap_t *c, const void *p, size_t n) {
+    assert(c->len + n <= sizeof(c->b));
+    memcpy(c->b + c->len, p, n);
+    c->len += n;
+}
+
+static void rpc_pcap(rpcap_t *c, bool to_server, const uint8_t *dns, size_t dl) {
+    if (c->len == 0) {
+        static const uint8_t h[24] = { 0xa1, 0xb2, 0xc3, 0xd4, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0, 101 };
+        rpc_put(c, h, sizeof(h));
+    }
+    size_t l = 28 + dl;
+    uint8_t h[16 + 28] = { 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, (uint8_t)(l >> 8), (uint8_t)l, 0, 0, (uint8_t)(l >> 8), (uint8_t)l,
+                           0x45, 0, (uint8_t)(l >> 8), (uint8_t)l, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2,
+                           0x30, 0x39, 0, 53, (uint8_t)((l - 20) >> 8), (uint8_t)(l - 20), 0, 0 };
+    if (!to_server) {
+        h[31] = 2; h[35] = 1;
+        h[36] = 0; h[37] = 53; h[38] = 0x30; h[39] = 0x39;
+    }
+    rpc_put(c, h, sizeof(h));
+    rpc_put(c, dns, dl);
+}
+
+static void rpc_dnstap(rpcap_t *c, bool query, const uint8_t *dns, size_t dl) {
+    if (c->len == 0) {
+        static const uint8_t start[12] = { 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 2 };
+        rpc_put(c, start, sizeof(start));
+    }
+    assert(dl < 100);
+    uint8_t h[14] = { 0, 0, 0, (uint8_t)(dl + 10), 0x72, (uint8_t)(dl + 8), 0x08, query ? 1 : 2, 0x18, 1, 0x30, 9, query ? 0x52 : 0x72, (uint8_t)dl };
+    rpc_put(c, h, sizeof(h));
+    rpc_put(c, dns, dl);
+}
+
+/* the request for `name` with this opcode (QR=0) */
+static size_t rpc_query(uint8_t *b, size_t cap, uint8_t id, unsigned opcode, const char *name) {
+    static rpm_t m;
+    rpm_begin(&m, 0, 0, name, opcode ? 6 : 1);
+    assert(m.len <= cap);
+    memcpy(b, m.b, m.len);
+    b[1] = id;
+    b[2] = (uint8_t)(opcode << 3);
+    return m.len;
+}
+
+static void test_dag_replay_queries_only(void) {
+    printf("[TEST] DAG Tools: --replay sends no UPDATE, NOTIFY or other opcode of a capture...\n");
+    rpsrv_t s1, s2;
+    rpsrv_start(&s1, 1);
+    rpsrv_start(&s2, 1);
+    static rpcap_t cap[2];
+    static const unsigned op[] = { 5, 0, 4, 2, 5 };           /* UPDATE, a query, NOTIFY, STATUS, UPDATE */
+    memset(cap, 0, sizeof(cap));
+    for (size_t i = 0; i < 5; i++) {
+        uint8_t q[128], r[4096];
+        size_t ql = rpc_query(q, sizeof(q), (uint8_t)i, op[i], "ok.example.");
+        size_t rl = rpsrv_answer(q, ql, 1, r, sizeof(r));     /* the recorded response, with the opcode of the request */
+        assert(rl > 0);
+        r[2] = (uint8_t)(0x84 | (op[i] << 3));
+        rpc_pcap(&cap[0], true, q, ql);
+        rpc_pcap(&cap[0], false, r, rl);
+        rpc_dnstap(&cap[1], true, q, ql);
+        rpc_dnstap(&cap[1], false, r, rl);
+    }
+    const uint8_t dso[12] = { 0, 9, 6 << 3 };                 /* a DSO message has no question (RFC 8490 5.4): it is counted all the same */
+    rpc_pcap(&cap[0], true, dso, sizeof(dso));
+    rpc_dnstap(&cap[1], true, dso, sizeof(dso));
+    const uint8_t no_question[12] = { 0, 10 };                /* a query without one is not */
+    rpc_pcap(&cap[0], true, no_question, sizeof(no_question));
+    rpc_dnstap(&cap[1], true, no_question, sizeof(no_question));
+    static const char *const rec[] = { "--output", "json", "--compare-recorded", NULL };
+    for (int k = 0; k < 2; k++) {
+        const char *f = rp_file(cap[k].b, cap[k].len, k ? "dnstap" : "pcap");
+        for (int mode = 0; mode < 3; mode++) {                /* one server, two servers, the recorded responses */
+            assert(rp_run(f, &s1, mode == 1 ? &s2 : NULL, false, mode == 2 ? rec : k_rp_json) == 0);
+            rp_eq(NULL, "\"total_queries\": ", 1);
+            rp_eq("\"skipped_non_query\"", "\"total\": ", 5);
+            rp_eq("\"skipped_non_query\"", "\"update\": ", 2);
+            rp_eq("\"skipped_non_query\"", "\"notify\": ", 1);
+            rp_eq("\"skipped_non_query\"", "\"other\": ", 2);
+            if (mode) rp_eq(NULL, "\"identical\": ", 1);
+            if (mode == 2) rp_eq(NULL, "\"queries_without_response\": ", 0);
+            assert(strstr(g_rp_err, "5 message(s) of the capture are not ordinary queries (UPDATE 2, NOTIFY 1, other opcodes 2)"));
+        }
+        assert(rp_run(f, &s1, NULL, false, NULL) == 0);
+        rp_eq(NULL, "Skipped (not a query):  ", 5);
+    }
+    rpsrv_stop(&s1);
+    rpsrv_stop(&s2);
+    assert(atomic_load(&s1.others) == 0 && atomic_load(&s2.others) == 0);
+    assert(atomic_load(&s1.queries) == 8 && atomic_load(&s2.queries) == 2);
+    printf("  -> queries only passed.\n");
+}
+
+static void test_dag_replay_recorded(void) {
+    printf("[TEST] DAG Tools: --replay --compare-recorded: counts and exit status...\n");
+    rpsrv_t s1;
+    rpsrv_start(&s1, 1);
+    static rpcap_t cap;
+    memset(&cap, 0, sizeof(cap));
+    static const char *const names[] = { "ok.example.", "many.example.", "minimal.example.", "junk.example.", "half.example." };
+    for (size_t i = 0; i < 5; i++) {
+        uint8_t q[128], r[4096];
+        size_t ql = rpc_query(q, sizeof(q), (uint8_t)i, 0, names[i]);
+        size_t rl = rpsrv_answer(q, ql, 2, r, sizeof(r));     /* what server 2 said when the capture was made; nothing for "half" */
+        rpc_pcap(&cap, true, q, ql);
+        if (i == 3) r[7] = 1;                                 /* junk: the recorded response can be read, the live one cannot */
+        if (rl) rpc_pcap(&cap, false, r, rl);
+    }
+    static const char *const rec[] = { "--output", "json", "--compare-recorded", NULL };
+    const char *f = rp_file(cap.b, cap.len, "pcap");
+    assert(rp_run(f, &s1, NULL, true, rec) == 1);
+    rp_eq(NULL, "\"compared\": ", 3);
+    rp_eq(NULL, "\"mismatched_queries\": ", 2);                /* many: record 181 of 200; minimal */
+    rp_eq(NULL, "\"known_bind_only\": ", 1);
+    rp_eq(NULL, "\"unexplained\": ", 1);
+    rp_eq(NULL, "\"queries_without_response\": ", 1);
+    rp_eq("\"incomparable\"", "\"malformed\": ", 1);
+    assert(strstr(g_rp_diff, "[INCOMPARABLE #4] Malformed answer section"));
+    assert(strstr(g_rp_err, "1 query(ies) had no recorded response"));
+
+    /* the unreadable answer alone: no mismatch, exit 1 all the same */
+    memset(&cap, 0, sizeof(cap));
+    uint8_t q[128], r[4096];
+    size_t ql = rpc_query(q, sizeof(q), 1, 0, "junk.example.");
+    size_t rl = rpsrv_answer(q, ql, 1, r, sizeof(r));
+    r[7] = 1;
+    rpc_pcap(&cap, true, q, ql);
+    rpc_pcap(&cap, false, r, rl);
+    static const char *const rec_text[] = { "--compare-recorded", NULL };
+    assert(rp_run(rp_file(cap.b, cap.len, "pcap"), &s1, NULL, false, rec_text) == 1);
+    rp_eq(NULL, "Mismatched responses: ", 0);
+    rp_eq(NULL, "malformed answer=", 1);
+    rp_eq(NULL, "Queries without a recorded response: ", 0);
+
+    /* the name of the capture in the JSON report: UTF-8 of 2, 3 and 4 octets as it is, a quote escaped */
+    char from[576], to[576];
+    snprintf(from, sizeof(from), "%s/in.pcap", g_rp_dir);
+    snprintf(to, sizeof(to), "%s/\xC3\xA9\xE3\x81\x82\xF0\x9F\x90\xA1\"q.pcap", g_rp_dir);
+    int moved = rename(from, to);
+    assert(moved == 0);
+    assert(rp_run(to, &s1, NULL, false, rec) == 1);
+    assert(strstr(g_rp_out, "/\xC3\xA9\xE3\x81\x82\xF0\x9F\x90\xA1\\\"q.pcap\",\n"));
+    unlink(to);
+
+    /* more queries without a response than the pair table has room for (4096): the ones it gives up are counted too */
+    enum { UNANSWERED = 4100 };
+    uint8_t *many = malloc(24 + UNANSWERED * (size_t)128);
+    assert(many);
+    size_t ml = 0;
+    memset(&cap, 0, sizeof(cap));
+    for (unsigned i = 0; i < UNANSWERED; i++) {
+        ql = rpc_query(q, sizeof(q), (uint8_t)i, 0, "ok.example.");
+        q[0] = (uint8_t)(i >> 8);
+        size_t from_at = i ? 24 : 0;                          /* the file header once */
+        cap.len = from_at;
+        rpc_pcap(&cap, true, q, ql);
+        assert(cap.len - from_at <= 128);
+        memcpy(many + ml, cap.b + from_at, cap.len - from_at);
+        ml += cap.len - from_at;
+    }
+    assert(rp_run(rp_file(many, ml, "pcap"), &s1, NULL, false, rec) == 0);
+    free(many);
+    rp_eq(NULL, "\"queries_without_response\": ", UNANSWERED);
+    rp_eq(NULL, "\"compared\": ", 0);
+    assert(strstr(g_rp_err, "pair table full") && strstr(g_rp_err, "No pair of answers was compared"));
+    rpsrv_stop(&s1);
+    printf("  -> recorded responses passed.\n");
+}
+
+static void test_dag_replay_c5(void) {
+    test_dag_replay_incomparable_answers();
+    test_dag_replay_questions();
+    test_dag_replay_every_record_counts();
+    test_dag_replay_names_in_rdata();
+    test_dag_replay_known_bind_differences();
+    test_dag_replay_known_any_differences();
+    test_dag_replay_known_edns_differences();
+    const char *tmp = getenv("TMPDIR");
+    const char *base = (tmp && *tmp && strlen(tmp) < sizeof(g_rp_dir) - 32) ? tmp : "/tmp";
+    size_t bl = strlen(base);
+    while (bl > 1 && base[bl - 1] == '/') bl--;
+    snprintf(g_rp_dir, sizeof(g_rp_dir), "%.*s/dag_rp.XXXXXX", (int)bl, base);
+    char *made = mkdtemp(g_rp_dir);
+    assert(made);
+    test_dag_replay_two_servers();
+    test_dag_replay_queries_only();
+    test_dag_replay_recorded();
+    static const char *const left[] = { "in.txt", "in.pcap", "in.dnstap" };
+    for (size_t i = 0; i < sizeof(left) / sizeof(left[0]); i++) {
+        char p[576];
+        snprintf(p, sizeof(p), "%s/%s", g_rp_dir, left[i]);
+        unlink(p);
+    }
+    int rc = rmdir(g_rp_dir);
+    assert(rc == 0);
+}
+
 int main(void) {
     printf("=== Starting DAG Tools Unit Tests ===\n");
     zone_arena_init(&g_dag_arena);
@@ -4209,6 +5145,7 @@ int main(void) {
     test_dag_replay_long_ns_target();
     test_dag_replay_diff_edns_and_dnssec();
     test_dag_replay_diff_names();
+    test_dag_replay_c5();
     test_dnstap_other_wire_types();
     test_dag_replay_ignore_ttl_flag();
     test_dag_tsig_client_multiple_algorithms();

@@ -63,6 +63,8 @@
 #include "dns_wire.h" // 分離したワイヤーフォーマット操作用ヘッダ
 #include "dns_server_internal.h"
 #include "dns_log_state.h"
+#include "dns_crash_record.h"
+#include "dns_restart.h"
 #include "dns_catalog_zone.h"
 #include "dns_edns_ecs.h"
 #include "dns_edns_resp.h"
@@ -347,6 +349,18 @@ STATIC_TEST pid_t g_broker_pid = -1;
 STATIC_TEST char g_pid_file_path[1024];   /* defined below, with the supervisor's state */
 STATIC_TEST int g_pid_fd;
 
+/* 0.8 B4: the directory of the crash records, opened once before the first fork: the manager writes there after a crash and never looks its path up
+ * again, so a child that was taken over cannot lead it elsewhere with a symbolic link.  The manager's only (-1 in a child: the descriptor has all
+ * rights, and the sandbox would let a child open files below it); O_CLOEXEC for the loader and the plugins */
+static int g_crash_dirfd = -1;
+
+/* First of all in the Backend, a router and the broker */
+static void crash_child_start(int slot, const char *role) {
+  if (g_crash_dirfd >= 0) close(g_crash_dirfd);
+  g_crash_dirfd = -1;
+  crash_record_child(slot, role);
+}
+
 /* false (logged): there is no broker (the socket pair or the fork failed), or the Backend's end of its socket kept wider rights than it needs
  * (review 2026-11-23 A-L1: it was not checked; the broker connects wherever it is asked to).  main() refuses the start: without a broker the
  * transfers, the forward zones and dnstap failed quietly before. */
@@ -380,6 +394,7 @@ __attribute__((unused)) STATIC_TEST bool start_connect_broker(void) {
     return false;
   }
   if (pid == 0) {
+    crash_child_start(CREC_SLOT_BROKER, "connect broker");
     dns_thread_name("kd-broker");
     klog_set_role(KLOG_ROLE_AUX);
     close(sv[0]);
@@ -2168,6 +2183,7 @@ static sockbuf_sizes_t *g_sockbuf_sizes = &g_sockbuf_fallback;
  * not the Backend's of now (a Backend that died in its stop) is not taken for it. */
 typedef struct {
   _Atomic int store_stop_pid;
+  _Atomic int stop_asked;      /* 0.8 A4: the Backend is in an ordered stop (karictl stop, a SIGTERM): whatever ends after it is no reason for a restart */
 } stopshare_t;
 static stopshare_t g_stopshare_fallback;
 static stopshare_t *g_stopshare = &g_stopshare_fallback;
@@ -7495,11 +7511,14 @@ STATIC_TEST void backend_sighup_noop(int sig) {
  * 送り切って STOP / FINISH を交わしてから _exit() する (O-03、O-15)。複数のスレッドから
  * 同時に呼ばれたら、最初の1つだけが進み、残りはプロセスの終了を待つ。 */
 static _Atomic bool g_backend_shutting_down = false;
+/* 0.8 A4: the Backend is about to stop because it was told to: the manager does not start the server again, whatever ends from here on */
+void backend_note_stop(void) { atomic_store_explicit(&g_stopshare->stop_asked, 1, memory_order_release); }
 __attribute__((noreturn)) void backend_shutdown(int code) {
   if (atomic_exchange_explicit(&g_backend_shutting_down, true, memory_order_acq_rel)) {
     for (;;)
       sleep(1);
   }
+  if (code == 0) backend_note_stop();
   syslog(LOG_NOTICE, "[Backend] Shutting down");
   dnstap_shutdown(DNSTAP_SHUTDOWN_WAIT_MS);
   if (db_store_enabled()) atomic_store_explicit(&g_stopshare->store_stop_pid, (int)getpid(), memory_order_release);   // 0.7: the Manager waits up to SHUTDOWN_STORE_KILL_MS (stopshare_t)
@@ -7613,6 +7632,55 @@ STATIC_TEST void cleanup_pid_file(void) {
       g_pid_file_path[0] = '\0';
     }
   }
+}
+
+_Static_assert(RESTART_PID_FILE_MAX == sizeof(g_pid_file_path), "the PID file goes to the next image whole");
+_Static_assert(CREC_SLOTS >= CREC_SLOT_ROUTER + MAX_FRONTEND_ROUTERS, "a crash record slot for every router");
+
+/* 0.8 B4: the crash record slot of the child pid, and its name for the log in kid; -1: not one of the Backend, the routers and the broker */
+STATIC_TEST int manager_child_slot(pid_t pid, pid_t backend_pid, const pid_t *router_pids, int nrouters, char *kid, size_t cap) {
+  if (pid == backend_pid) {
+    snprintf(kid, cap, "the Backend");
+    return CREC_SLOT_BACKEND;
+  }
+  if (g_broker_pid > 0 && pid == g_broker_pid) {
+    snprintf(kid, cap, "the connect broker");
+    return CREC_SLOT_BROKER;
+  }
+  for (int r = 0; r < nrouters; r++)
+    if (router_pids[r] == pid) {
+      snprintf(kid, cap, "Frontend router %d", r);
+      return CREC_SLOT_ROUTER + r;
+    }
+  snprintf(kid, cap, "a child");
+  return -1;
+}
+
+/* 0.8 B4: where the crash records go: options { directory } (the working directory by then), else the directory of the PID file, else the
+ * working directory */
+STATIC_TEST void crash_record_dir(const char *directory, const char *pid_file, char *buf, size_t cap) {
+  const char *slash = !directory && pid_file ? strrchr(pid_file, '/') : NULL;
+  if (slash) snprintf(buf, cap, "%.*s", slash == pid_file ? 1 : (int)(slash - pid_file), pid_file);
+  else if (!getcwd(buf, cap)) snprintf(buf, cap, ".");
+}
+
+/* 0.8 B4: the crash record of a child (rec and st: crash_record_take()), when it left one, goes to a file in the open directory dirfd (dir: its name) and
+ * to the log.  It waits for the disk: not before the other children have their SIGTERM */
+STATIC_TEST void save_crash_record(const crash_slot_t *rec, crec_state_t st, const char *kid, int status, int dirfd, const char *dir) {
+  char how[64], sum[256], text[CREC_TEXT_MAX];
+  if (st == CREC_EMPTY) return;
+  if (st == CREC_WRITING) {
+    syslog(LOG_WARNING, "[Manager] %s ended while it wrote its crash record: there is none", kid);
+    return;
+  }
+  if (WIFSIGNALED(status)) snprintf(how, sizeof(how), "killed by signal %d", WTERMSIG(status));
+  else snprintf(how, sizeof(how), "exit status %d", WEXITSTATUS(status));
+  crec_summary(rec, sum, sizeof(sum));
+  const size_t len = crec_format(rec, st, how, text, sizeof(text));
+  const bool ok = crash_record_write(dirfd, text, len);
+  const int e = errno;
+  if (ok) syslog(LOG_CRIT, "[Manager] %s crashed: %s; crash record: %s/" CREC_FILE, kid, sum, dir);
+  else syslog(LOG_CRIT, "[Manager] %s crashed: %s; the crash record cannot be written to %s/" CREC_FILE ": %s", kid, sum, dir, strerror(e));
 }
 
 /* false (errno set): a fork or setsid() failed; the caller, the process that started or the first child, refuses the start like any other
@@ -8123,6 +8191,14 @@ STATIC_TEST bool startup_dir_shared_with_log(const char *path, const char *what)
 static plug_sup_t g_plug_sup;
 
 int main(int argc, char **argv) {
+  /* 0.8 A4: first of all, so that no child inherits the variable.  restarted: this process ran the server before and it crashed */
+  restart_hist_t restarts;
+  const bool restarted = restart_env_take(&restarts);
+  if (restarted) restart_pid_file_at_exit(&restarts);
+  sigset_t start_mask;
+  char self_path[PATH_MAX], crash_dir[PATH_MAX];
+  sigprocmask(SIG_BLOCK, NULL, &start_mask);
+  restart_self_path(argv[0], self_path, sizeof(self_path));
   assert(calc_fnv1a_str("*.") == FNV1A_WILDCARD_PREFIX_HASH);
   init_server_cookie_secret();
   tzset();
@@ -8232,6 +8308,8 @@ int main(int argc, char **argv) {
 
   openlog("KariDNS", LOG_PID | LOG_NDELAY | LOG_PERROR, LOG_DAEMON);
   syslog(LOG_INFO, "Starting KariDNS %s...", KARIDNS_VERSION);
+  if (restarted)
+    syslog(LOG_NOTICE, "[Startup] Restarted after a crash (restart %d of at most %d in %d s; the changes of dynamic updates are gone)", restarts.n, RESTART_MAX, RESTART_WINDOW_S);
   if (!crypto_prewarm_ok) {
     syslog(LOG_WARNING, "[Startup] OpenSSL HMAC pre-warm incomplete: some TSIG algorithms are unavailable in this OpenSSL build (e.g. FIPS mode)");
   }
@@ -8506,7 +8584,14 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (!foreground && !daemonize()) {
+  if (restarted && strcmp(restarts.pid_file, g_pid_fd >= 0 ? effective_pid_file : "") != 0)
+    restart_pid_file_drop(restarts.pid_file, getpid());      /* 0.8 A4: the configuration names another PID file now */
+  if (g_config_db.config_a.restart_on_crash && g_startup_cwd[0] == '\0')
+    syslog(LOG_WARNING, "[Startup] restart-on-crash: the directory karidns was started in has no name (it was removed, or a directory above it cannot be read): "
+                        "the server will not start again after a crash");
+
+  /* 0.8 A4: a restarted server is the daemon already, and keeps its PID (rc.d and the PID file know it) */
+  if (!foreground && !restarted && !daemonize()) {
     /* 0.7: the fork or setsid() of daemonize() failed.  This process is the one that started (the first fork: exit status 1) or the first
      * child (the one that started has exited with 0); stderr is still the terminal's.  It holds the lock of the pid file: the file is this
      * start's and goes, as when a later step refuses the start */
@@ -8521,6 +8606,11 @@ int main(int argc, char **argv) {
     log_startup_refused();
     return 1;
   }
+  crash_record_dir(g_config_db.config_a.directory, g_pid_fd >= 0 ? effective_pid_file : NULL, crash_dir, sizeof(crash_dir));
+  if (!crash_record_init())    /* 0.8 B4: before the first fork */
+    syslog(LOG_WARNING, "[Startup] cannot map the shared crash records (%m): a crash leaves none");
+  g_crash_dirfd = open(crash_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (g_crash_dirfd < 0) syslog(LOG_WARNING, "[Startup] cannot open %s (%m): a crash leaves no " CREC_FILE " there, only a line in the log", crash_dir);
   klog_set_starting(false);    /* (the broker inherits the state; below, the zones are loaded: their errors go where `logging` says) */
   if (!start_connect_broker()) {
     /* (logged by it; the daemon's stderr is /dev/null by now, the foreground server's the terminal) */
@@ -8849,6 +8939,9 @@ int main(int argc, char **argv) {
       }
       if (rpid == 0) {
         // Frontend Router Process
+        char role[16];
+        snprintf(role, sizeof(role), "router %d", r);
+        crash_child_start(CREC_SLOT_ROUTER + r, role);
         dns_thread_namef("kd-router", (unsigned)r);
         klog_set_role(KLOG_ROLE_AUX);
         signal(SIGTERM, SIG_DFL);
@@ -8874,8 +8967,8 @@ int main(int argc, char **argv) {
     }
     sigprocmask(SIG_SETMASK, &fork_orig, NULL);
     logev_post(LOGC_GENERAL, 1, NULL, 0, "[Manager] children started: Backend pid %d, %d Frontend router(s) (first pid %d), connect broker pid %d; the end of any of "
-               "them ends the server%s", (int)backend_pid, g_num_frontend_routers, g_num_frontend_routers > 0 ? (int)router_pids[0] : -1, (int)g_broker_pid,
-               dbsup.enabled ? ", the database loader is restarted" : "");
+               "them ends the server%s%s", (int)backend_pid, g_num_frontend_routers, g_num_frontend_routers > 0 ? (int)router_pids[0] : -1, (int)g_broker_pid,
+               g_config_db.config_a.restart_on_crash ? " (a crash restarts it: restart-on-crash)" : "", dbsup.enabled ? ", the database loader is restarted" : "");
 
     // 親プロセス（Manager）はすべての不要なIPCソケット・制御ソケットを確実にクローズ (指示2)
     for (int f = 0; f < g_num_frontend_routers; f++) {
@@ -8937,7 +9030,12 @@ int main(int argc, char **argv) {
     // 子プロセスの死活監視ループ (いずれかの子プロセスが終了した場合は全子プロセスを停止。
     // ただし karidns-dbloader の終了は致命的ではなく、待ち時間を置いて起動し直す)
     pid_t dead = 0;
+    char dead_kid[40] = "";                     /* 0.8 B4: the child that ended first, and its crash record */
+    int dead_status = 0;
+    crash_slot_t crash_rec;
+    crec_state_t crash_st = CREC_EMPTY;
     int child_exit_code = 0;
+    restart_watch_t watch = { 0 };               /* 0.8 A4: is what ended the server a crash */
     while (!g_supervisor_should_exit) {
       if (g_supervisor_got_sighup) {
         g_supervisor_got_sighup = 0;
@@ -8952,12 +9050,13 @@ int main(int argc, char **argv) {
         if (plug_sup_child_exited(&g_plug_sup, w, status)) continue;   // (a plugin, where it is an ordinary child: without pdfork())
         dead = w;
         /* 0.7: which child it was (a router's end used to show as "Child process <pid> exited (status=0)" only) */
-        char kid[40];
-        if (w == backend_pid) snprintf(kid, sizeof(kid), "the Backend");
-        else if (g_broker_pid > 0 && w == g_broker_pid) snprintf(kid, sizeof(kid), "the connect broker");
-        else snprintf(kid, sizeof(kid), "a child");
-        for (int r = 0; r < g_num_frontend_routers; r++)
-          if (router_pids[r] == w) snprintf(kid, sizeof(kid), "Frontend router %d", r);
+        const char *const kid = dead_kid;
+        const int slot = manager_child_slot(w, backend_pid, router_pids, g_num_frontend_routers, dead_kid, sizeof(dead_kid));
+        crash_st = crash_record_take(crash_record_slot(slot), &crash_rec);   /* (written to the disk below, after the SIGTERM to the others) */
+        dead_status = status;
+        /* (stop_asked is read before the children get the SIGTERM below, which sets it too) */
+        watch.stopped = atomic_load_explicit(&g_stopshare->stop_asked, memory_order_acquire) != 0;
+        if (slot >= 0) restart_watch_note(&watch, status, w == backend_pid, false);
         if (WIFEXITED(status)) {
           int code = WEXITSTATUS(status);
           if (code != 0) child_exit_code = code;
@@ -9017,6 +9116,7 @@ int main(int argc, char **argv) {
       else kill(kids[k], SIGTERM);
     }
     db_sup_signal(&dbsup, SIGTERM);
+    save_crash_record(&crash_rec, crash_st, dead_kid, dead_status, g_crash_dirfd, crash_dir);
     /* The wait is bounded: a child that does not end on SIGTERM (stuck in a database call, a start-up that missed the
      * signal) is killed after SHUTDOWN_KILL_MS, and at once by a second SIGTERM / SIGINT to the manager.  Those
      * signals are taken by the handler now (the mask was restored above), which counts them. */
@@ -9026,6 +9126,7 @@ int main(int argc, char **argv) {
      * then (be_wait) and killed at SHUTDOWN_STORE_KILL_MS, SHUTDOWN_KILL_MS after its store stop ended, or at once on a second SIGTERM / SIGINT */
     bool be_wait = false;
     int64_t be_done_ms = 0;
+    bool gave_up = false;
     while (1) {
       int status;
       pid_t w = waitpid(-1, &status, WNOHANG);
@@ -9068,6 +9169,7 @@ int main(int argc, char **argv) {
           /* a process that does not die even from SIGKILL (a hung kernel call): do not hold the pid file forever */
           syslog(LOG_CRIT, "[Manager] Child processes did not end after SIGKILL; giving up waiting");
           if (child_exit_code == 0) child_exit_code = 1;
+          gave_up = true;
           break;
         }
         usleep(20000);
@@ -9081,6 +9183,12 @@ int main(int argc, char **argv) {
       if (w > 0) {
         for (int k = 0; k < nkids; k++)
           if (kids[k] == w) kids[k] = 0;
+        /* (two may crash together, and waitpid() returns them in any order) */
+        char kid[40];
+        const int slot = manager_child_slot(w, backend_pid, router_pids, g_num_frontend_routers, kid, sizeof(kid));
+        if (slot >= 0) restart_watch_note(&watch, status, false, kill_sent_ms != 0);     /* (a plugin is no reason for a restart) */
+        crash_st = crash_record_take(crash_record_slot(slot), &crash_rec);
+        save_crash_record(&crash_rec, crash_st, kid, status, g_crash_dirfd, crash_dir);
         if (WIFEXITED(status)) {
           int code = WEXITSTATUS(status);
           if (code != 0) {
@@ -9097,11 +9205,33 @@ int main(int argc, char **argv) {
       }
       break; // ECHILD: everything is collected
     }
+    /* 0.8 A4: the server crashed (never after a SIGKILL from outside, and never when a stop was asked for).  A child that does not even die from
+     * SIGKILL still holds the sockets: no restart then */
+    if (g_config_db.config_a.restart_on_crash && restart_watch_wanted(&watch) && !g_supervisor_should_exit && !gave_up) {
+      const int delay = restart_plan(&restarts, restart_now_s());
+      if (delay < 0) {
+        syslog(LOG_CRIT, "[Manager] %d restarts after a crash in the last %d s: restart-on-crash gives up, the server stays down", RESTART_MAX, RESTART_WINDOW_S);
+      } else {
+        syslog(LOG_WARNING, "[Manager] restart-on-crash: the server starts again in %d s (restart %d of at most %d in %d s)", delay, restarts.n, RESTART_MAX,
+               RESTART_WINDOW_S);
+        /* (the PID file stays, and locked: `service karidns stop` finds this process) */
+        if (restart_backoff_wait(delay * 1000, &g_supervisor_should_exit)) {
+          const char *what;
+          strlcpy(restarts.pid_file, g_pid_file_path, sizeof(restarts.pid_file));
+          const int e = restart_exec(self_path, argv, g_startup_cwd, &start_mask, &restarts, &what);
+          syslog(LOG_CRIT, "[Manager] restart-on-crash: cannot start %s again: %s: %s", self_path, what, strerror(e));
+        } else {
+          syslog(LOG_INFO, "[Manager] Received termination signal. No restart.");
+          child_exit_code = 0;
+        }
+      }
+    }
     cleanup_pid_file();
     exit(child_exit_code);
   }
 
   // === Backend Process (backend_pid == 0) ===
+  crash_child_start(CREC_SLOT_BACKEND, "Backend");     /* 0.8 B4: before its first thread, and before the sandbox */
   dns_thread_name("kd-backend");
   gc_snapshot_detach_only();
   query_engine_key_redraw();   /* K-9: a key of its own (not the manager's), before its first thread and its first query */

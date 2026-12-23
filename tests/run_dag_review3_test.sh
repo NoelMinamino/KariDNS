@@ -154,8 +154,8 @@ start_mock big "$P3" bigudp
 printf 'big.example.test TXT\n' > "$W/q.txt"
 "$DAG" --replay "$W/q.txt" --server1 "127.0.0.1:$P3" --server2 "127.0.0.1:$P3" --output json --timeout-ms 1500 > "$W/r1.json" 2> "$W/r1.err"; rc=$?
 kari_wait_log "$W/big.log" '^Q big\.example\.test\. 16 udp' 5 || fail "replay: the query was not sent: $(cat "$W/r1.err")"
-if grep -q "a UDP answer from 127.0.0.1:$P3 is larger than the 4096-byte replay buffer" "$W/r1.err"; then
-    pass "replay: a cut UDP answer counts as failed (exit $rc)"
+if grep -q "a UDP answer from 127.0.0.1:$P3 is larger than the 4096-byte replay buffer" "$W/r1.err" && [ "$rc" -eq 1 ] && grep -q '"no_answer": 1,' "$W/r1.json"; then
+    pass "replay: a cut UDP answer counts as failed, the pair as incomparable (exit $rc)"
 else
     fail "replay: a UDP answer over the buffer is not refused: exit $rc: $(cat "$W/r1.err" | head -5) $(head -c 400 "$W/r1.json")"
 fi

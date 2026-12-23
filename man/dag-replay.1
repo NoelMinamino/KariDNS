@@ -1,4 +1,4 @@
-.TH DAG\-REPLAY 1 "2026-12-10" "KariDNS" "KariDNS Manual"
+.TH DAG\-REPLAY 1 "2026-12-23" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dag_replay.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dag\-replay \- High-Performance DNS Traffic Replay and Differential Testing
@@ -32,6 +32,18 @@ differences into granular bitmask flags, detects subtle protocol inconsistencies
 (such as glue record omissions, DNSSEC RRSIG/NSEC differences, and CNAME chain
 discrepancies), and outputs structured statistics in human-readable or JSON
 format.
+.PP
+The main use is to try a server with the traffic of the server it replaces:
+capture queries and responses there, then replay them against the new server
+with \fB\-\-compare\-recorded\fR. \fB\-\-server2\fR compares two live servers
+instead. Differences that come from the different defaults of BIND 9 and KariDNS
+are named and counted apart (see KNOWN BIND 9 / KARIDNS DIFFERENCES), but they
+stay in the mismatches.
+.PP
+Only ordinary queries (opcode QUERY) are sent. An UPDATE, a NOTIFY or any other
+opcode in a capture is never sent, because it could change the server under
+test; such messages are counted and reported, and there is no option to send
+them.
 .SH OPTIONS
 .SS Server Target Specifications
 .TP 8
@@ -58,7 +70,9 @@ responses stored within the capture file (\fB.pcap\fR or \fB.dnstap\fR). Does
 not require a secondary live server. Mutually exclusive with
 \fB\-\-server2\fR. Not supported for text query files (\fBqueries.txt\fR). It is
 strongly recommended to specify \fB\-\-ignore\-ttl\fR with this option to avoid
-false differences caused by normal cache/TTL aging.
+false differences caused by normal cache/TTL aging. A query without a recorded
+response is not sent; such queries are counted (\fBqueries_without_response\fR)
+and warned about, and do not change the exit status.
 .SS Replay & Engine Control
 .TP 8
 \fB\-\-replay <traffic_file>\fR
@@ -111,13 +125,14 @@ configurations) are treated as identical. Strongly recommended when using
 Early termination threshold. Stops reading the input and discards the queued
 queries once \fBN\fR mismatched responses have been found (between
 \fB\-\-server1\fR and \fB\-\-server2\fR, or against the recorded
-responses). Queries already being processed by the workers are still completed.
+responses). Pairs that could not be compared do not count here. Queries already
+being processed by the workers are still completed.
 .TP 8
 \fB\-\-output\-diff <file>\fR
-Write one line per mismatched query to \fB<file>\fR. Use \fB\-\fR to stream the
-lines to \fBstdout\fR. Without this option, the first mismatches (while at most
-10 responses have been compared) are printed to \fBstderr\fR in text output
-mode.
+Write one line per mismatched query and per query that could not be compared to
+\fB<file>\fR. Use \fB\-\fR to stream the lines to \fBstdout\fR. Without this
+option, the first mismatches (while at most 10 responses have been compared) are
+printed to \fBstderr\fR in text output mode.
 .SS Transport Control
 .TP 8
 \fB\-\-transport <udp|tcp|tls|doh>\fR
@@ -186,8 +201,9 @@ container, safely skipping control frames (\fBSTART\fR, \fBSTOP\fR, \fBREADY\fR,
 \fBdnstap.Dnstap\fR wrapper and extracts \fBdnstap.Message\fR content.
 .IP \(bu 2
 \fBQuery Extraction\fR: Extracts \fBquery_message\fR (field 10) wire
-payloads. Verifies \fBQR == 0\fR and \fBQDCOUNT >= 1\fR, automatically ignoring
-server response frames (\fBresponse_message\fR, field 14).
+payloads. Verifies \fBQR == 0\fR, opcode QUERY and \fBQDCOUNT >= 1\fR,
+automatically ignoring server response frames (\fBresponse_message\fR, field
+14).
 .IP \(bu 2
 \fBTransport Fidelity\fR: Extracts \fBsocket_protocol\fR (field 3: \fB1 =
 UDP\fR, \fB2 = TCP\fR). Replayed queries faithfully reproduce the recorded
@@ -223,8 +239,10 @@ waiting slots taken, is not kept, and a direction that holds more than 256 KiB
 is given up. Each of these is counted and reported in one warning at the end,
 since the messages in them are not compared.
 .IP \(bu 2
-\fBQuery Filtering\fR: Validates that the packet is a query (\fBQR == 0\fR) with
-at least one question. Non-DNS or response packets are ignored.
+\fBQuery Filtering\fR: Validates that the packet is a query (\fBQR == 0\fR,
+opcode QUERY) with at least one question. Requests of another opcode are
+counted, whatever their number of questions, not sent. Non-DNS or response
+packets are ignored.
 .SS 3. Plain Text Query Lists (.txt)
 Convenient human-readable query list format with one entry per line:
 .PP
@@ -286,7 +304,16 @@ servers are permitted by RFC 1035 and RFC 2181 to return resource records within
 an RRset in any order (round-robin rotation) and use varying compression pointer
 schemes.
 .PP
-The comparison engine normalizes and evaluates differences across 13 distinct
+Every record of every section is compared, whatever their number, with its whole
+RDATA. The order of the records, name compression and the case of owner names
+(RFC 4343) are not differences. The case of a name inside the RDATA is none
+either in the types whose canonical form has it in lower case (RFC 4034
+\[u00A7]6.2 as corrected by RFC 6840 \[u00A7]5.1: the RFC 1035 types, SRV,
+DNAME, the signer's name of an RRSIG and others); in NSEC, LP and NSAP-PTR it is
+a difference, as in a signature. Responses that match but are not the same
+octets are counted as \fBidentical_other_form\fR.
+.PP
+The comparison engine normalizes and evaluates differences across 14 distinct
 categories:
 .PP
 .TS
@@ -327,7 +354,129 @@ T}
 \&\fB\fBDIFF_CNAME_CHAIN\fB\fR	\&\fB0x1000\fR	T{
 CNAME redirection alias chain length or target mismatch.
 T}
+\&\fB\fBDIFF_QUESTION\fB\fR	\&\fB0x2000\fR	T{
+Question section mismatch: the number of questions, or the name (without regard
+to case), type or class of one.
+T}
 .TE
+.PP
+A query that only one side answered is a mismatch (\fBDIFF_RCODE\fR, also
+counted in \fBone_side_no_answer\fR).
+.SS Pairs That Cannot Be Compared
+A pair is \fBincomparable\fR when there is nothing to compare, and is then
+neither identical nor mismatched, nor part of \fBcompared\fR:
+.IP \(bu 2
+\fBno_answer\fR: neither side answered (timeout, send error, refused connection,
+failed TLS handshake, or an answer larger than the replay buffer);
+.IP \(bu 2
+\fBmalformed\fR: an answer cannot be read: shorter than a DNS header, a section
+that ends before its last record, a bad name (also inside the RDATA of the types
+above), octets after the last record, EDNS options that do not fill the OPT
+record exactly, an OPT record that is not at the root, or more than one OPT
+record (RFC 6891 \[u00A7]6.1.1, \[u00A7]6.1.2). This holds for two answers of
+the same octets as well: they are not identical, they are unreadable. Other
+RDATA is compared octet by octet and not checked.
+.IP \(bu 2
+\fBout_of_memory\fR: \fBdag\fR had no memory for the comparison (an error is
+printed); this says nothing about the answers.
+.PP
+An incomparable pair makes the exit status 1: a replay in which both servers
+were down is no proof that they agree.
+.SH KNOWN BIND 9 / KARIDNS DIFFERENCES
+A default configuration of BIND 9 and one of KariDNS answer some queries
+differently although both answers are right. The report puts every mismatched
+pair into exactly one class:
+.PP
+.TS
+lb lb lbw(42)
+l l lw(42).
+\&Class	\&JSON	\&Meaning
+_
+\&\fBknown\-bind\fR	\&\fBknown_bind_only\fR	T{
+Every difference of the pair is one of the table below.
+T}
+\&\fBttl\-only\fR	\&\fBttl_only\fR	T{
+The records are the same, only TTLs differ. \fB\-\-ignore\-ttl\fR makes these
+pairs identical.
+T}
+\&\fBunexplained\fR	\&\fBunexplained\fR	T{
+At least one difference is neither. These are the pairs to look at first.
+T}
+.TE
+.PP
+\fBmismatched_queries\fR is the sum of the three. \fBNothing is taken out\fR:
+the pairs of the first two classes stay in \fBmismatched_queries\fR and in the
+counters of the flags, and they make the exit status 1.
+.TP 8
+\fBMINIMAL_AUTHORITY\fR
+\fIJSON:\fR \fBminimal_authority\fR
+.br
+\fIThe difference:\fR The NS records (and their RRSIG) in the Authority section
+of an answer that is not empty are on one side only.
+.br
+\fIWhere it comes from:\fR \fBminimal\-responses\fR: BIND 9
+\fBno\-auth\-recursive\fR, KariDNS \fBno\fR.
+.TP 8
+\fBMINIMAL_ADDITIONAL\fR
+\fIJSON:\fR \fBminimal_additional\fR
+.br
+\fIThe difference:\fR The A and AAAA records (and their RRSIG) in the Additional
+section of an answer that is not empty are on one side only: all of them, or all
+those of the name servers whose NS records that side left out too.
+.br
+\fIWhere it comes from:\fR The same.
+.TP 8
+\fBMINIMAL_ANY\fR
+\fIJSON:\fR \fBminimal_any\fR
+.br
+\fIThe difference:\fR For an ANY query, one side sends all RRsets, the other the
+\fBRFC8482\fR HINFO record at the name asked for, one of the RRsets, or an empty
+UDP answer with TC=1. The HINFO and the empty answer may have AA=0.
+.br
+\fIWhere it comes from:\fR RFC 8482; \fBminimal\-any\fR.
+.TP 8
+\fBEDNS_DEFAULTS\fR
+\fIJSON:\fR \fBedns_defaults\fR
+.br
+\fIThe difference:\fR The UDP payload size, the Extended DNS Errors (RFC 8914),
+or a COOKIE on one side only.
+.br
+\fIWhere it comes from:\fR The advertised payload size, the EDE codes and texts,
+and the cookie settings of the servers.
+.PP
+These counters count the responses in which the difference was seen, also those
+of the class \fBunexplained\fR; one response can count in several. They do not
+say which side is BIND 9, nor that the configuration is the reason: read them as
+"explained by a default, if the servers have the defaults". A missing or
+different glue record in a referral, also in one after a CNAME (an answer that
+ends in a CNAME without a record of the type asked for), an address missing
+beside others of the same name, another question, a missing SOA of a negative
+answer, another RCODE, records that are on both sides with other data, and NSID,
+DO or extended RCODE differences are never known differences. Setting
+\fBminimal\-responses\fR and \fBminimal\-any\fR to the same value on both
+servers makes most of them go away (see MIGRATING.md).
+.SH LIMITATIONS
+\fBViews and the source address.\fR The replayed queries come from the address
+of the host that runs \fBdag\fR, not from the client in the capture. Everything
+a server decides by the client address can therefore differ from the recorded
+response: the view chosen by \fBmatch\-clients\fR (or by
+\fBmatch\-destinations\fR, by the address the query is sent to),
+\fBallow\-query\fR and other access lists, response rate limiting, and the
+server cookie (RFC 7873) in a recorded query. With views, capture or filter the
+traffic of one view at a time and run \fBdag\fR from an address that the server
+under test puts into that view. \fBdag \-\-replay\fR in 0.8 does not sort the
+queries by view and does not send from another source address.
+.PP
+\fBBuffer.\fR An answer larger than 4096 octets counts as failed (see Transport
+Control).
+.PP
+\fBNothing compared.\fR A capture that holds no usable query (or no recorded
+response) compares nothing and ends with status 0, \fBcompared\fR 0 and a
+warning on \fBstderr\fR: a script should check \fBcompared\fR as well.
+.PP
+\fBPairing.\fR With \fB\-\-compare\-recorded\fR at most 4096 queries wait for
+their response at a time. When more do, waiting queries are given up (a warning
+is printed once) and counted in \fBqueries_without_response\fR.
 .SH OUTPUT FORMATS
 .SS 1. Standard Text Report (Default)
 Printed to standard output upon completion. The server 2 and differential blocks
@@ -339,38 +488,50 @@ capture)\fR and shows the capture file instead of an address, without an RTT):
 .nf
 ================ DNS Replay Summary ================
 Total Queries Replayed: 1000
+Skipped (not a query):  3 (UPDATE=1 NOTIFY=2 other=0)
 Transport:              udp
 Workers:                1
 \&
 \-\-\- Server 1 (127.0.0.1:53) \-\-\-
-  Server 1: 1000 responses
+  Server 1: 999 responses
   Sent:     1000
-  Received: 1000
-  Timeouts: 0
+  Received: 999
+  Timeouts: 1
   Avg RTT:  0.42 ms
-  RCODEs:   NOERROR=950 NXDOMAIN=50 SERVFAIL=0 REFUSED=0
+  RCODEs:   NOERROR=949 NXDOMAIN=50 SERVFAIL=0 REFUSED=0
 \&
 \-\-\- Server 2 (127.0.0.1:5353) \-\-\-
-  Responses: 1000
+  Responses: 999
   Sent/Pairs: 1000
-  Received:  1000
-  Timeouts:  0
+  Received:  999
+  Timeouts:  1
   Avg RTT:   0.38 ms
-  RCODEs:    NOERROR=950 NXDOMAIN=50 SERVFAIL=0 REFUSED=0
+  RCODEs:    NOERROR=949 NXDOMAIN=50 SERVFAIL=0 REFUSED=0
 \&
 \-\-\- Differential Comparison \-\-\-
-  Compared:           1000
-  Identical responses: 998 (99.8%)
-  Mismatched responses: 2
+  Compared:           999
+  Identical responses: 996 (99.7%)
+  Mismatched responses: 3
+  Question Mismatches: 0
   RCODE Mismatches:   0
   Flags Mismatches:   0
-  ANCOUNT Mismatches: 1
-  RRset Mismatches:   1
+  ANCOUNT Mismatches: 2
+  RRset Mismatches:   3
   Glue Missing:       0
   EDNS Diffs:         0
-  DNSSEC RRSIG Diffs: 1
+  DNSSEC RRSIG Diffs: 0
   DNSSEC NSEC Diffs:  0
   CNAME Chain Diffs:  0
+  One Side Silent:    0
+  Incomparable pairs: 1 (no answer from either side=1, malformed answer=0, out of memory=0)
+\&
+\-\-\- Classification of the mismatches (all of them are counted above) \-\-\-
+  Known BIND/KariDNS default differences only: 2
+  TTL only:           0
+  Unexplained:        1
+  Responses with a known difference: minimal authority=2, minimal additional=0, minimal ANY=0, EDNS defaults=0
+  Responses with a TTL difference: 0
+  Identical in another form (order, compression, case): 12
 ====================================================
 .fi
 .RE
@@ -380,61 +541,78 @@ per-query transport taken from the capture.
 .SS 2. JSON Report (\-\-output json)
 Structured document suitable for CI/CD assertions and telemetry ingestion. With
 \fB\-\-compare\-recorded\fR, the second object is named \fBrecorded\fR and has a
-\fBsource\fR (the capture file) instead of \fBtarget\fR; without a second server
-or \fB\-\-compare\-recorded\fR, only \fBtotal_queries\fR and \fBserver1\fR are
-printed.
+\fBsource\fR (the capture file) and \fBqueries_without_response\fR instead of
+\fBtarget\fR; without a second server or \fB\-\-compare\-recorded\fR, only
+\fBtotal_queries\fR, \fBskipped_non_query\fR and \fBserver1\fR are printed.
 .PP
 .RS 2
 .nf
 {
   "total_queries": 1000,
+  "skipped_non_query": { "total": 3, "update": 1, "notify": 2, "other": 0 },
   "server1": {
     "target": "127.0.0.1:53",
     "sent": 1000,
-    "received": 1000,
-    "timeouts": 0,
+    "received": 999,
+    "timeouts": 1,
     "avg_rtt_ms": 0.42,
-    "noerror": 950,
+    "noerror": 949,
     "nxdomain": 50,
     "servfail": 0
   },
   "server2": {
     "target": "127.0.0.1:5353",
     "sent": 1000,
-    "received": 1000,
-    "timeouts": 0,
+    "received": 999,
+    "timeouts": 1,
     "avg_rtt_ms": 0.38,
-    "noerror": 950,
+    "noerror": 949,
     "nxdomain": 50,
     "servfail": 0
   },
   "diff": {
-    "compared": 1000,
-    "identical": 998,
-    "identical_queries": 998,
-    "mismatched_queries": 2,
+    "compared": 999,
+    "identical": 996,
+    "identical_queries": 996,
+    "mismatched_queries": 3,
+    "question_mismatches": 0,
     "rcode_mismatches": 0,
     "flags_mismatches": 0,
-    "ancount_mismatches": 1,
-    "rrset_mismatches": 1,
+    "ancount_mismatches": 2,
+    "rrset_mismatches": 3,
     "glue_missing_diffs": 0,
     "edns_diffs": 0,
-    "dnssec_rrsig_diffs": 1,
+    "dnssec_rrsig_diffs": 0,
     "dnssec_nsec_diffs": 0,
-    "cname_chain_diffs": 0
+    "cname_chain_diffs": 0,
+    "one_side_no_answer": 0,
+    "identical_other_form": 12,
+    "incomparable": { "total": 1, "no_answer": 1, "malformed": 0, "out_of_memory": 0 },
+    "classification": {
+      "known_bind_only": 2,
+      "ttl_only": 0,
+      "unexplained": 1,
+      "minimal_authority": 2,
+      "minimal_additional": 0,
+      "minimal_any": 0,
+      "edns_defaults": 0,
+      "ttl_diffs": 0
+    }
   }
 }
 .fi
 .RE
 .SS 3. Difference Stream (\-\-output-diff <file>)
 Each mismatch records the query sequence number, the names of the differing
-categories, and the hexadecimal bitmask:
+categories, the hexadecimal bitmask, the class and the known differences seen; a
+pair that could not be compared has a line of its own:
 .PP
 .RS 2
 .nf
-[DIFF #42] Reachability mismatch: Live=OK Recorded/S2=TIMEOUT (flags=0x0001)
-[DIFF #108] Diff: [DNSSEC_RRSIG]  (flags=0x0400)
-[DIFF #512] Diff: [ANCOUNT] [ANSWER]  (flags=0x0024)
+[DIFF #42] Reachability mismatch: Live=OK Recorded/S2=TIMEOUT (flags=0x0001) class=unexplained
+[DIFF #108] Diff: [NSCOUNT] [AUTH]  (flags=0x0048) class=known\-bind [MINIMAL_AUTHORITY]
+[INCOMPARABLE #300] No answer from either server
+[DIFF #512] Diff: [ANCOUNT] [ANSWER]  (flags=0x0024) class=unexplained
 .fi
 .RE
 .SH EXIT STATUS
@@ -442,13 +620,20 @@ categories, and the hexadecimal bitmask:
 \fB0\fR
 The replay ran to completion (or was stopped by \fB\-\-max\-queries\fR /
 \fB\-\-stop\-after\fR) and, when responses were compared (\fB\-\-server2\fR or
-\fB\-\-compare\-recorded\fR), no mismatch was found. A single-server replay
-without comparison always exits with 0.
+\fB\-\-compare\-recorded\fR), every compared pair matched and there was no
+incomparable pair. This includes a run that compared nothing (\fBcompared\fR 0,
+e.g. a capture without recorded responses): a warning on \fBstderr\fR says so. A
+single-server replay without comparison exits with 0 whatever the server
+answered. Skipped messages (UPDATE, NOTIFY, other opcodes) and queries without a
+recorded response do not change the status.
 .TP 8
 \fB1\fR
 Responses were compared and at least one mismatch was found
-(\fBmismatched_queries > 0\fR, including one server not answering); or a usage
-error (missing \fB\-\-replay\fR / \fB\-\-server1\fR, unknown transport),
+(\fBmismatched_queries > 0\fR, including one server not answering, and including
+known BIND 9 differences and TTL differences) or at least one pair could not be
+compared (\fBincomparable.total > 0\fR: no answer from either side, an answer
+that cannot be read, or no memory to compare them); or a usage error (missing
+\fB\-\-replay\fR / \fB\-\-server1\fR, unknown transport),
 \fB\-\-compare\-recorded\fR combined with \fB\-\-server2\fR or with a text query
 file, the input file cannot be opened, TLS could not be initialized, or a memory
 allocation failure.
@@ -490,7 +675,7 @@ dag \-\-replay queries.txt \e
 .RE
 .SS 4. Continuous Integration Early Abort
 In automated CI pipelines, stop at the first response mismatch; the exit status
-is 1 when a mismatch was found:
+is 1 when a mismatch was found or a query could not be compared:
 .PP
 .RS 2
 .nf
