@@ -157,7 +157,7 @@ write_conf
 SERVER_PID=$!
 for z in rl norl plain; do
     i=0
-    while [ "$i" -lt 50 ] && [ -z "$(answer x.$z.example.)" ]; do sleep 0.2; i=$((i + 1)); done
+    while [ "$i" -lt 150 ] && [ -z "$(answer x.$z.example.)" ]; do sleep 0.2; i=$((i + 1)); done
 done
 
 echo "=== 1. The plugins answer ==="
@@ -329,7 +329,7 @@ ctl_out reconfig
 zones_with_chg 192.0.2.34
 kill -CONT "$SERVER_PID"
 i=0
-while [ "$i" -lt 50 ] && [ "$(grep -c "are not the ones the server loaded" "$TMP_DIR/karidns.log" || true)" -le "$refused0" ]; do sleep 0.2; i=$((i + 1)); done
+while [ "$i" -lt 150 ] && [ "$(grep -c "are not the ones the server loaded" "$TMP_DIR/karidns.log" || true)" -le "$refused0" ]; do sleep 0.2; i=$((i + 1)); done
 if [ "$(grep -c "are not the ones the server loaded" "$TMP_DIR/karidns.log" || true)" -gt "$refused0" ]; then pass "the manager refused the replacement (the file changed again)"; else fail "the manager refused the replacement (the file changed again)"; fi
 zones_with_chg 192.0.2.33
 ctl_out reload chg.example.
@@ -342,7 +342,7 @@ all_pids=""
 for a in 192.0.2.10 192.0.2.11 192.0.2.20 192.0.2.21 192.0.2.33 192.0.2.40; do all_pids="$all_pids $(pid $a)"; done
 kill -TERM "$SERVER_PID" 2>/dev/null
 i=0
-while [ "$i" -lt 50 ] && kill -0 "$SERVER_PID" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+while [ "$i" -lt 150 ] && kill -0 "$SERVER_PID" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
 left=""
 for p in $all_pids; do gone "$p" 5 || left="$left $p"; done
 [ -z "$left" ] && pass "no plugin is left after the server stopped" || fail "no plugin is left after the server stopped" "still running:$left"

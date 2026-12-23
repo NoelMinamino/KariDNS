@@ -150,7 +150,7 @@ grep -q "B8t-2" "$T/b.log" && fail "a zone is still refused for want of B8t-2" |
 
 Q() {   # Q PORT SRC NAME TYPE: the status line and the RRs, message ID left out
     _p=$1; _s=$2; _n=$3; _t=$4
-    ./dag "$_n" "$_t" @127.0.0.1 -p "$_p" -b "$_s" +nohexdump +time=10 +tries=1 2>&1 | sed 's/, id: [0-9]*//' | grep -E 'status:|flags:|[[:space:]]IN[[:space:]]+[A-Z]|EDE:'
+    ./dag "$_n" "$_t" @127.0.0.1 -p "$_p" -b "$_s" +nohexdump +time=${5:-10} +tries=1 2>&1 | sed 's/, id: [0-9]*//' | grep -E 'status:|flags:|[[:space:]]IN[[:space:]]+[A-Z]|EDE:'
 }
 same3() {   # same3 NAME SRC QNAME QTYPE: A, B and C answer the same
     _a=$(Q $PA "$2" "$3" "$4"); _b=$(Q $PB "$2" "$3" "$4"); _c=$(Q $PC "$2" "$3" "$4")
@@ -159,7 +159,7 @@ same3() {   # same3 NAME SRC QNAME QTYPE: A, B and C answer the same
 for z in ss.test bs.test; do
     j=0
     while [ $j -lt 100 ]; do
-        o=$(Q $PC 127.0.0.1 www.$z A); [ -n "$o" ] && printf '%s' "$o" | grep -q 'status: NOERROR' && break
+        o=$(Q $PC 127.0.0.1 www.$z A 1); [ -n "$o" ] && printf '%s' "$o" | grep -q 'status: NOERROR' && break
         sleep 0.2; j=$((j + 1))
     done
     [ $j -lt 100 ] && pass "C transferred $z from B" || { fail "C did not get $z"; tail -5 "$T/c.log"; }

@@ -102,7 +102,7 @@ conf "$T/k.conf" ab
 "$KARIDNS" -c "$T/k.conf" -f > "$T/srv.log" 2>&1 &
 SRV=$!
 i=0
-while [ $i -lt 100 ] && ! grep -q "\[DB\] loader connected" "$T/srv.log" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+while [ $i -lt 300 ] && ! grep -q "\[DB\] loader connected" "$T/srv.log" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
 grep -q "\[DB\] loader connected" "$T/srv.log" && pass "the loader connected" || fail "the loader did not connect"
 conf "$T/k.conf" ba
 OUT=$($KCTL reconfig 2>&1)

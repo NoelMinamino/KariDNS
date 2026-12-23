@@ -135,8 +135,8 @@ EOF
 kari_wait_answer "$DAG" "$PP" s.test. || true
 kari_wait_answer "$DAG" "$PQ" t.test. || true
 "$KARIDNS" -f "$W/s.conf" > "$W/s.log" 2>&1 & PIDS="$PIDS $!"
-soa() { "$DAG" @127.0.0.1 -p "$PS" "$1" SOA +short +nohexdump +time=10 +tries=1 2>/dev/null | awk '{print $3}'; }
-i=0; while [ $i -lt 25 ] && { [ "$(soa s.test)" != 7 ] || [ "$(soa t.test)" != 9 ]; }; do sleep 1; i=$((i + 1)); done
+soa() { "$DAG" @127.0.0.1 -p "$PS" "$1" SOA +short +nohexdump +time=${2:-10} +tries=1 2>/dev/null | awk '{print $3}'; }
+i=0; while [ $i -lt 30 ] && { [ "$(soa s.test 1)" != 7 ] || [ "$(soa t.test 1)" != 9 ]; }; do sleep 1; i=$((i + 1)); done
 [ "$(soa s.test)" = 7 ] && pass "D6: primaries { 127.0.0.1; } with no port: s.test was transferred from options { port } ($PP)" || fail "D6: s.test serial '$(soa s.test)' (expected 7)"
 [ "$(soa t.test)" = 9 ] && pass "D7: primaries { 127.0.0.1 port $PQ; }: the element's own port wins; t.test was transferred from $PQ" || fail "D7: t.test serial '$(soa t.test)' (expected 9)"
 

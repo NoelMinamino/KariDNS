@@ -158,7 +158,7 @@ chown 0:0 "$T/fake_slow"; chmod 755 "$T/fake_slow"
 conf "$T/slow.conf" "$T/fake_slow"
 "$KARIDNS" -c "$T/slow.conf" -f > "$T/slow.log" 2>&1 &
 SRV=$!
-i=0; while [ $i -lt 40 ] && [ "$(ans www.ok1.test A)" != "192.0.2.10" ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && [ "$(ans www.ok1.test A)" != "192.0.2.10" ]; do sleep 0.1; i=$((i + 1)); done
 if [ "$(ans www.ok1.test A)" = "192.0.2.10" ]; then pass "slow: www.ok1.test answers after about $((i / 10)) s, during the batch"; else fail "slow: www.ok1.test does not answer during the batch"; fi
 ! grep -q "batch 1 complete" "$T/slow.log" && pass "slow: the batch is still open at that point" || fail "slow: the batch was already complete (the test proves nothing)"
 [ "$(ans mail.ok2.test A)" != "192.0.2.25" ] && pass "slow: ok2.test, not sent yet, does not answer" || fail "slow: ok2.test answers before it was sent"

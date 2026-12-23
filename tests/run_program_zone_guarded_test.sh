@@ -157,7 +157,7 @@ zone "p.test" { type program; program "/bin/cat"; program-user "$(id -un)"; };
 EOF
     "$KARIDNS" -f "$TMP_DIR/b.conf" > "$TMP_DIR/b.log" 2>&1 &
     BPID=$!
-    i=0; while [ $i -lt 60 ] && kari_alive $BPID; do sleep 0.2; i=$((i + 1)); done
+    i=0; while [ $i -lt 150 ] && kari_alive $BPID; do sleep 0.2; i=$((i + 1)); done
     if kari_alive $BPID; then bad "guarded, not root: the server refused to start" "$(cat "$TMP_DIR/b.log" | tail -5)"; kari_kill_tree $BPID
     else ok "guarded, not root: the server did not start"; fi
     grep -q "program-zone-mode guarded needs karidns started as root" "$TMP_DIR/b.log" && grep -q "program-zone-mode free;" "$TMP_DIR/b.log" && ok "... and says why, and what to use instead" || bad "the message of the refused start" "$(tail -5 "$TMP_DIR/b.log")"

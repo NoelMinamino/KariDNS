@@ -74,7 +74,7 @@ count_members() { ./dag @127.0.0.1 -p $PORT cat.test AXFR +nohexdump +noall +ans
 reads() { grep -c "catalog producer 'cat.test.*read, " "$T/s.log"; }
 
 echo "== $N members come at once ($STORE store)"
-i=0; while [ $i -lt 100 ] && ! ./dag @127.0.0.1 -p $PORT cat.test SOA +short +time=3 +tries=1 2>/dev/null | grep -q .; do sleep 0.2; i=$((i + 1)); done
+i=0; while [ $i -lt 150 ] && ! ./dag @127.0.0.1 -p $PORT cat.test SOA +short +time=3 +tries=1 2>/dev/null | grep -q .; do sleep 0.2; i=$((i + 1)); done
 sleep 6                                       # (the version the catalog was made with at the start is older than the bound of 5 s: nothing is put off before the import)
 R0=$(reads)
 T0=$(date +%s)

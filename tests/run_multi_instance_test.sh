@@ -297,7 +297,7 @@ SHARED_PID_FILE="$TMP_DIR/shared.pid"
 echo -n "Starting primary instance holding $SHARED_PID_FILE ... "
 "$KARIDNS" -f -p "$SHARED_PID_FILE" "$TMP_DIR/server1.conf" > "$TMP_DIR/prim.log" 2>&1 &
 PRIM_PID=$!
-sleep 1
+kari_wait_port "$PORT1" 15 || true
 
 if ! kill -0 "$PRIM_PID" 2>/dev/null; then
     echo "FAILED (Primary instance failed to start)"
@@ -344,7 +344,7 @@ sleep 0.5
 echo -n "Starting secondary instance with released PID file ... "
 "$KARIDNS" -f -p "$SHARED_PID_FILE" "$TMP_DIR/server2.conf" > "$TMP_DIR/sec.log" 2>&1 &
 SEC_PID=$!
-sleep 1
+kari_wait_port "$PORT2" 15 || true
 
 if kill -0 "$SEC_PID" 2>/dev/null; then
     echo "OK (Secondary successfully acquired released PID file)"
@@ -375,7 +375,7 @@ EOF
 echo -n "Starting instance configured with pid-file \"none\" ... "
 "$KARIDNS" -f "$TMP_DIR/server_nopid.conf" > "$TMP_DIR/nopid.log" 2>&1 &
 NOPID_PID=$!
-sleep 1
+kari_wait_port "$PORT1" 15 || true
 
 if kill -0 "$NOPID_PID" 2>/dev/null; then
     echo "OK (Started cleanly without PID file)"

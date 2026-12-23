@@ -142,7 +142,7 @@ if command -v openssl >/dev/null 2>&1 &&
     pass "replay tls: +tls-ca verifies the CA and the name (openssl s_server)"
     # external audit 2026-12 (F-68): each line of a dag -f batch has the CA file of its own.  A TLS context shared by the lines kept the
     # CA of the line before, so a line with +tls-ca=<another CA> was verified against both and passed
-    printf 'www.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=10 +tries=1\nwww.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=10 +tries=1\n' \
+    printf 'www.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=1 +tries=1\nwww.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=10 +tries=1\n' \
         "$W/c.pem" "$W/other.pem" > "$W/batch_tls.txt"
     "$DAG" @127.0.0.1 -p "$P6" -f "$W/batch_tls.txt" > "$W/r9.out" 2> "$W/r9.err"
     [ "$(grep -c "TLS peer certificate verification for 127.0.0.1#$P6 failed" "$W/r9.err")" -eq 1 ] || \

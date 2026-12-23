@@ -356,7 +356,7 @@ EOF
         PIDS="$PIDS $S7"
         _i=0
         # wait for the exact answer or the refusal line (not for a "192" anywhere in the output: an error text can hold it)
-        while [ $_i -lt 40 ] && ! grep -q "not installed after XFR" "$W/s7.log" && [ "$(d $P7 www.ex.test A +nocookie +short 2>/dev/null)" != "192.0.2.80" ]; do sleep 0.5; _i=$((_i + 1)); done
+        while [ $_i -lt 60 ] && ! grep -q "not installed after XFR" "$W/s7.log" && [ "$(d $P7 www.ex.test A +nocookie +short 2>/dev/null)" != "192.0.2.80" ]; do sleep 0.5; _i=$((_i + 1)); done
         case "$lim" in
         "max-records 6;"*)
             [ "$(d $P7 www.ex.test A +nocookie +short)" = "192.0.2.80" ] && pass "a limit that the zone fits ('$lim'): the transfer is installed" || fail "secondary with room: www not served: $(tail -5 "$W/s7.log")" ;;

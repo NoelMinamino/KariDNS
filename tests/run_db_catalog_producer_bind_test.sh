@@ -41,8 +41,8 @@ cleanup() {
         i=0; while [ $i -lt "$KARI_STOP_WAIT_TENTHS" ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
         kill -KILL "$SRV" 2>/dev/null
     fi
-    [ -n "$BND" ] && { i=0; while [ $i -lt 100 ] && kill -0 "$BND" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kill -KILL "$BND" 2>/dev/null; }
-    [ -n "$NPID" ] && { i=0; while [ $i -lt 100 ] && kill -0 "$NPID" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kill -KILL "$NPID" 2>/dev/null; }
+    [ -n "$BND" ] && { i=0; while [ $i -lt 300 ] && kill -0 "$BND" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kill -KILL "$BND" 2>/dev/null; }
+    [ -n "$NPID" ] && { i=0; while [ $i -lt 300 ] && kill -0 "$NPID" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kill -KILL "$NPID" 2>/dev/null; }
     for ip in $ALIASES; do ifconfig lo0 inet "$ip" -alias 2>/dev/null || ifconfig lo inet "$ip" -alias 2>/dev/null || true; done
     if [ "$MKU" = 2 ]; then pw userdel -n "$BU" >/dev/null 2>&1; pw groupdel -n "$BU" >/dev/null 2>&1; fi
     if [ -n "${KARI_KEEP:-}" ]; then echo "kept $T"; else rm -rf "$T"; fi

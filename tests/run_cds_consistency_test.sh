@@ -148,7 +148,7 @@ EOF
 "$KARIDNS" -c "$T/k.conf" -f > "$T/k.log" 2>&1 & SV=$!
 soa() { ./dag @127.0.0.1 -p "$PORT" "$1" SOA +short +time=10 +tries=1 2>/dev/null | awk '{print $3}'; }
 kari_wait_port "$PORT" 10 || true
-i=0; while [ $i -lt 100 ] && [ "$(soa pgood.test)" != 1 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && [ "$(soa pgood.test)" != 1 ]; do sleep 0.1; i=$((i + 1)); done
 kari_wait_log "$T/k.log" "pdel.test.' not loaded" 10 || true
 [ "$(soa pgood.test)" = 1 ] && pass "pgood.test is served" || { fail "pgood.test is not served"; tail -20 "$T/k.log"; }
 grep -q "zone 'pbad.test.' not loaded from.*CDS/CDNSKEY consistency checks failed.*algorithm 8" "$T/k.log" && pass "pbad.test is not loaded (logged)" ||

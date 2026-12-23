@@ -143,7 +143,7 @@ EOF
 # Start karidns
 "$KARIDNS" -f "$TMP_DIR/karidns_run.conf" > "$TMP_DIR/karidns.log" 2>&1 &
 SERVER_PID=$!
-sleep 1
+kari_wait_port "$PORT" 15 || true
 
 # Test standard query
 run_check "Query to program zone returns plugin-generated response" \

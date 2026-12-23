@@ -703,7 +703,7 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     stop_one "$SRV"; start_one a
     f_wait
     f_deg && [ "$PASS_BAD" = 0 ] && pass "after a restart with the full store all $PASS_N secondary zones are answered again" || fail "after a restart with the full store (state=$(sf store.state)) $PASS_BAD of $PASS_N secondary zones are not answered: $(head -2 "$T/pass.bad" | tr '\n' ' ')"
-    f_a() { ./dag @127.0.0.1 -p "$PA" "www.$(zname "$1")" A +short +nohexdump +time=10 +tries=1 2>/dev/null | head -1; }
+    f_a() { ./dag @127.0.0.1 -p "$PA" "www.$(zname "$1")" A +short +nohexdump +time=${2:-10} +tries=1 2>/dev/null | head -1; }
     f_a 2 > /dev/null; f_a 3 > /dev/null; f_a 4 > /dev/null      # (in memory)
     # a primary becomes a secondary, one changes, one is deleted, a secondary is new
     sqlite3 "$T/db6/z.db" "INSERT INTO domains (name, type, master) VALUES ('$(zname $F_N)', 'SLAVE', '127.0.0.1:$PB'); $(sec_row "name = '$(zname 2)'")
@@ -722,7 +722,7 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     # (known: the new one, and the primary that became a secondary, unless its image was stored before the change was taken: the record keeps that)
     f_room() { FK=$(sf store.zones.known); FI=$(sf store.zones.stored); [ "$(sf store.state)" = ok ] && [ "${FK:-0}" -gt "$F_S" ] && [ "${FI:-0}" -ge $((F_P - 2)) ] && [ $((FK + FI)) = $((F_P + F_S)) ]; }
     waitfor 150 f_room && pass "with room every primary has its image, and the database's changes are there without a reload (known=$FK stored=$FI)" || fail "with room: state=$(sf store.state) known=$FK (want $((F_S + 1)) or $((F_S + 2))) stored=$FI (want the rest of $((F_P + F_S)))"
-    f_now() { [ "$(f_a 2)" = 192.0.2.80 ] && [ "$(f_a 3)" = 192.0.2.81 ] && [ -z "$(f_a 4)" ] && [ "$(f_a "$F_N")" = 192.0.2.80 ] && $KA dbstatus "$(zname 2)" 2>/dev/null | grep -q SLAVE; }
+    f_now() { [ "$(f_a 2 2)" = 192.0.2.80 ] && [ "$(f_a 3 2)" = 192.0.2.81 ] && [ -z "$(f_a 4 2)" ] && [ "$(f_a "$F_N" 2)" = 192.0.2.80 ] && $KA dbstatus "$(zname 2)" 2>/dev/null | grep -q SLAVE; }
     waitfor 60 f_now && pass "the new version, the new zone and the new kind answer, the deleted zone does not" || fail "with room: kind $(f_a 2), changed $(f_a 3) (want 192.0.2.81), deleted $(f_a 4) (want nothing), new $(f_a "$F_N")"
     grep -q "\[Store\] store: no room for zone images.*Changes of the database are not taken" "$T/a.log" && grep -q "\[Store\] store: there is room again" "$T/a.log" && pass "the log has the ERROR and the end of the state" || fail "the log does not say that the store is full, or that there is room again"
     [ "$(grep -c "could not record batch" "$T/a.log")" -le 1 ] && pass "the batches that were sent again add no lines" || fail "$(grep -c "could not record batch" "$T/a.log") lines about batches that could not be recorded (want 1)"

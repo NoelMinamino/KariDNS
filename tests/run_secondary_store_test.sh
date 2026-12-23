@@ -444,7 +444,7 @@ ctl zonestatus h1.test | grep -q "^Store: restore pending" || fail "tick: h1.tes
 sleep 2                                                     # (a tick that did not skip the entry would have refreshed it by now: the first tick starts it at once)
 [ "$(grep -c "transfer of .h1.test/IN." "$W/p.log" || true)" = "$H0" ] || fail "tick: the primary was asked for h1.test while its restore was pending"
 [ "$(xfr xfr.restored)" = 0 ] || fail "tick: restored before the hold ended"
-q h1.test SOA
+q h1.test SOA +time=2
 grep -q "status: NOERROR" "$W/q.txt" && fail "tick: h1.test is answered while its restore is pending and nothing was transferred"
 wait_serial h1.test 2 20 || fail "tick: h1.test was not refreshed after the restore"
 [ "$(xfr xfr.restored)" = 1 ] || fail "tick: the copy was not restored (xfr.restored $(xfr xfr.restored))"

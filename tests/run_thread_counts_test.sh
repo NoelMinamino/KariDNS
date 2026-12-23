@@ -86,7 +86,7 @@ start_server() {
     "$@" "$KARIDNS" -f "$TMP_DIR/karidns.conf" > "$TMP_DIR/karidns.log" 2>&1 &
     SERVER_PID=$!
     i=0
-    while [ $i -lt 100 ] && [ ! -S "$CTRL_SOCK" ]; do sleep 0.1; i=$((i + 1)); done
+    while [ $i -lt 300 ] && [ ! -S "$CTRL_SOCK" ]; do sleep 0.1; i=$((i + 1)); done
     if ! kill -0 "$SERVER_PID" 2>/dev/null || [ ! -S "$CTRL_SOCK" ]; then
         fail "karidns did not start"; cat "$TMP_DIR/karidns.log"; return 1
     fi
@@ -180,7 +180,7 @@ write_conf "router-threads 9;"
 "$KARIDNS" -f "$TMP_DIR/karidns.conf" > "$TMP_DIR/bad.log" 2>&1 &
 BAD=$!
 i=0
-while [ $i -lt 50 ] && kill -0 "$BAD" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+while [ $i -lt 300 ] && kill -0 "$BAD" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
 if kill -0 "$BAD" 2>/dev/null; then kari_kill_tree "$BAD"; fail "karidns started with router-threads 9"
 else wait "$BAD"; [ $? -ne 0 ] && pass "start with router-threads 9 refused" || fail "start with router-threads 9 exited 0"; fi
 

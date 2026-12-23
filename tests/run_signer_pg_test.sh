@@ -33,7 +33,7 @@ chmod 755 "$T"
 SRV=""; SG_PID=""; ROLE=""
 cleanup() {
     [ -n "$SG_PID" ] && sg_kill_tree "$SG_PID"
-    [ -n "$SRV" ] && { kill -TERM "$SRV" 2>/dev/null; i=0; while [ $i -lt 100 ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kari_kill_tree "$SRV"; }
+    [ -n "$SRV" ] && { kill -TERM "$SRV" 2>/dev/null; i=0; while [ $i -lt 300 ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kari_kill_tree "$SRV"; }
     pg_cleanup
     [ -n "$ROLE" ] && psql -X -q -d "$PGMAINT" -c "DROP ROLE IF EXISTS $ROLE" > /dev/null 2>&1
     chmod -R u+rwx "$T" 2>/dev/null

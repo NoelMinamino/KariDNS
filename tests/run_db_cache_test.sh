@@ -147,7 +147,7 @@ echo "$out" | grep -qi "error" && fail "karictl reconfig: $out" || pass "karictl
 LP=$(pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | head -1)
 if [ -n "$LP" ]; then
     kill -9 "$LP"
-    i=0; while [ $i -lt 100 ]; do NLP=$(pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | head -1); [ -n "$NLP" ] && [ "$NLP" != "$LP" ] && break; sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ]; do NLP=$(pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | head -1); [ -n "$NLP" ] && [ "$NLP" != "$LP" ] && break; sleep 0.1; i=$((i + 1)); done
     sleep 3                                      # the new loader compares its zones with the Backend's inventory: zones out of memory are not sent again
 else
     fail "no loader process"

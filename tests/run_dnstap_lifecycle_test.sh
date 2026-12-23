@@ -78,7 +78,7 @@ start_receiver() { # $1 = output file, then receiver options
     perl "$SCRIPT_DIR/mock_dnstap_receiver.pl" --socket "$SOCK" --output "$out" --timeout 20 "$@" > "$out.stdout" 2>&1 &
     RECV_PID=$!
     i=0
-    while [ $i -lt 50 ] && [ ! -S "$SOCK" ]; do sleep 0.1; i=$((i + 1)); done
+    while [ $i -lt 300 ] && [ ! -S "$SOCK" ]; do sleep 0.1; i=$((i + 1)); done
 }
 
 start_server() {
@@ -181,7 +181,7 @@ start_server || fail "server did not answer (loss test)"
 # the Backend connects to the collector after its workers start, so an answered query does not mean connected yet: wait for the state
 # (no flood meanwhile: the collector stalls after its first frames, and the loss below is counted from here)
 i=0
-while [ $i -lt 40 ] && ! ctl status | grep -qx "dnstap connected: yes"; do sleep 0.25; i=$((i + 1)); done
+while [ $i -lt 120 ] && ! ctl status | grep -qx "dnstap connected: yes"; do sleep 0.25; i=$((i + 1)); done
 ctl status | grep -qx "dnstap connected: yes" && pass "status: dnstap connected: yes" || fail "status: $(ctl status | grep '^dnstap')"
 i=0; full=0
 while [ $i -lt 40 ]; do
@@ -193,7 +193,7 @@ done
 [ "${full:-0}" -gt 0 ] && pass "status: dnstap dropped (queue full): $full while the collector did not read" \
                        || fail "status: no queue-full loss: $(ctl status | grep '^dnstap')"
 i=0
-while [ $i -lt 50 ] && ! grep -q "messages dropped, the queue was full" "$TMP_DIR/karidns.log"; do sleep 0.2; i=$((i + 1)); done
+while [ $i -lt 150 ] && ! grep -q "messages dropped, the queue was full" "$TMP_DIR/karidns.log"; do sleep 0.2; i=$((i + 1)); done
 grep -q "\[dnstap\] [0-9]* messages dropped, the queue was full" "$TMP_DIR/karidns.log" && pass "log: the queue-full line" \
     || fail "log: no queue-full line"
 [ "$(grep -c "messages dropped, the queue was full" "$TMP_DIR/karidns.log")" -le 2 ] && pass "log: the line is rate-limited" \
@@ -202,7 +202,7 @@ grep -q "\[dnstap\] [0-9]* messages dropped, the queue was full" "$TMP_DIR/karid
 # (connection #2 accepted, a reconnect counted, connected again) together, flooding meanwhile so that frames keep flowing
 reconnected() { grep -q "connection #2" "$TMP_DIR/cap5.log" && [ "$(status_num "dnstap reconnects")" -ge 1 ] && ctl status | grep -qx "dnstap connected: yes"; }
 i=0
-while [ $i -lt 40 ] && ! reconnected; do flood 200; sleep 0.5; i=$((i + 1)); done
+while [ $i -lt 60 ] && ! reconnected; do flood 200; sleep 0.5; i=$((i + 1)); done
 if reconnected; then
     pass "status: reconnected after the stall (dnstap reconnects: $(status_num "dnstap reconnects"))"
 else

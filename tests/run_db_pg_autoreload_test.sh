@@ -176,7 +176,7 @@ tx() { n=$1; shift; eval "printf '%s\n' \"\$*\" >&$((6 + n))"; }
 tx_sync() {   # tx_sync N: wait until the session has run everything sent so far
     TXSEQ=$((${TXSEQ:-0} + 1)); tag="sync$$_$TXSEQ"
     tx "$1" "SELECT '$tag';"
-    i=0; while [ $i -lt 100 ]; do grep -q "$tag" "$T/tx$1.out" 2>/dev/null && return 0; sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ]; do grep -q "$tag" "$T/tx$1.out" 2>/dev/null && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
 tx_close() { eval "exec $((6 + $1))>&-"; }

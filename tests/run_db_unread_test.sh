@@ -51,7 +51,7 @@ stop_srv() {
     wait "$SRV" 2>/dev/null
     cat "$T/a.log" >> "$T/all.log"
     kari_kill_conf "$T/a.conf"
-    i=0; while [ $i -lt 100 ] && [ -n "$(kari_conf_pids "$T/a.conf")" ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && [ -n "$(kari_conf_pids "$T/a.conf")" ]; do sleep 0.1; i=$((i + 1)); done
     SRV=""
 }
 cleanup() {

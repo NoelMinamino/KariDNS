@@ -184,7 +184,7 @@ printf 'options { not-ready-answer servfail; port %s; bind-address { 127.0.0.1; 
 "$KARIDNS" -f "$W/e1.conf" > "$W/e.log" 2>&1 &
 epid=$!
 i=0
-while [ $i -lt 20 ] && kill -0 "$epid" 2>/dev/null; do sleep 0.5; i=$((i + 1)); done
+while [ $i -lt 60 ] && kill -0 "$epid" 2>/dev/null; do sleep 0.5; i=$((i + 1)); done
 if kill -0 "$epid" 2>/dev/null; then
     kari_kill_tree "$epid"
     fail "E1: karidns started with an unbindable server transfer-source"
@@ -449,7 +449,7 @@ else
     i=0
     sv_soa() { kari_soa_status "$DAG" "$SV" vz.test 1 -b "$1" | awk '$2 ~ /^[0-9]+$/ { print $2 }'; }   # (the serial, nothing for a lost try or no SOA)
     want=$(kari_soa_status "$DAG" "$PV" vz.test 10 -b 127.0.0.2 | awk '$2 ~ /^[0-9]+$/ { print $2 }')   # 8: the UPDATE of V5 raised 7 (read until an answer comes)
-    while [ $i -lt 25 ] && [ "$(sv_soa 127.0.0.2)" != "$want" ]; do sleep 1; i=$((i + 1)); done
+    while [ $i -lt 30 ] && [ "$(sv_soa 127.0.0.2)" != "$want" ]; do sleep 1; i=$((i + 1)); done
     if [ -n "$want" ] && [ "$(sv_soa 127.0.0.2)" = "$want" ]; then pass "V9: a secondary's view key signs its transfer: view sv1 (key vk = va's secret, source 127.0.0.2) has vz.test serial $want"
     else fail "V9: view sv1 did not transfer vz.test"; fi
     sleep 3

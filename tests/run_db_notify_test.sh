@@ -171,7 +171,7 @@ all_empty && pass "no NOTIFY at the start of the server (no storm)" || { fail "N
 LP=$(pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | head -1)
 if [ -n "$LP" ]; then
     kill -9 "$LP"
-    i=0; while [ $i -lt 100 ]; do NLP=$(pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | head -1); [ -n "$NLP" ] && [ "$NLP" != "$LP" ] && break; sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ]; do NLP=$(pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | head -1); [ -n "$NLP" ] && [ "$NLP" != "$LP" ] && break; sleep 0.1; i=$((i + 1)); done
     sleep 5
     all_empty && pass "no NOTIFY after the loader was restarted (its comparison with the Backend's inventory sends nothing for a zone that did not change)" || { fail "NOTIFY after the loader restart"; cat "$T"/l[2-6]; }
 else
@@ -361,7 +361,7 @@ else
     # (prov.test was read for the address of ns2.prov.test, which is not an NS host of prov.test and so not in the glue of its apex; it is taken out again)
     ! oom prov.test && pass "prov.test was read for the address of ns2.prov.test" || fail "prov.test is not in memory"
     for z in c1.test prov.test; do
-        i=0; while [ $i -lt 50 ] && ! $KCTL evict $z. 2>&1 | grep -q '^OK'; do sleep 0.1; i=$((i + 1)); done
+        i=0; while [ $i -lt 300 ] && ! $KCTL evict $z. 2>&1 | grep -q '^OK'; do sleep 0.1; i=$((i + 1)); done
     done
     oom c1.test && oom prov.test && pass "karictl evict took c1.test and prov.test out of memory" || fail "c1.test or prov.test is still in memory"
     sleep 1

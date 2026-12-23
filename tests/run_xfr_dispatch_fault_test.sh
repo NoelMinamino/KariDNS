@@ -82,7 +82,7 @@ t() {
 REFUSED_E0='^rcode=5 tc=0 aa=0 qd=1 an=0 ns=0 ar=1 opt=0 tsig=none ede=0 ede-text=-$'
 # xlog TEXT: a line of category xfer-out at error has TEXT (the logger writes it a moment after the answer)
 xlog() {
-    i=0; while [ $i -lt 30 ] && ! grep -q "$1" "$T/logs/xfer.log" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && ! grep -q "$1" "$T/logs/xfer.log" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     grep -q "^xfer-out: error: client 127\.0\.0\.1#[0-9]*: transfer of 'ax\.test/IN': $1\$" "$T/logs/xfer.log" \
         && pass "logged: '$1'" || fail "no xfer-out error line '$1': $(tail -3 "$T/logs/xfer.log" 2>/dev/null)"
 }

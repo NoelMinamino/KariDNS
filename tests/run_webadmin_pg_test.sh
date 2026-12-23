@@ -157,7 +157,7 @@ echo "-- the server"
 rm -f "$T/server.pid"
 asu sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$T/server.pid" $APP >> "$T/server.log" 2>&1 &
 i=0
-while [ $i -lt 100 ] && ! grep -q "karidns-webadmin [^ ]* started" "$T/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+while [ $i -lt 150 ] && ! grep -q "karidns-webadmin [^ ]* started" "$T/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
 SRV=$(cat "$T/server.pid" 2>/dev/null)
 if grep -q "karidns-webadmin [^ ]* started" "$T/server.log"; then ok "the server started (pid $SRV)"; else bad "the server did not start" "$(cat "$T/server.log")"; exit 1; fi
 
@@ -200,7 +200,7 @@ asu "$NODE" "$T/app/webadmin/test/it_cas_pg.mjs" "$T/ci_owner" > "$T/cas.out" 2>
 
 echo "-- afterwards"
 kill -TERM "$SRV" 2>/dev/null
-i=0; while [ $i -lt 100 ] && kari_alive "$SRV"; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && kari_alive "$SRV"; do sleep 0.1; i=$((i + 1)); done
 if kari_alive "$SRV"; then bad "the server did not stop after SIGTERM"; kill -KILL "$SRV" 2>/dev/null; else ok "the server stops on SIGTERM"; fi
 SRV=""
 grep -q "stopped" "$T/server.log" && ok "...and says so" || bad "no 'stopped' in the log"

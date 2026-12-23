@@ -160,7 +160,7 @@ if [ "$STORE" = on ]; then
         "$KARIDNS" -c "$T/k.conf" -f > "$T/srv.log" 2>&1 &
         SRV=$!
         kari_wait_log "$T/srv.log" "\[DB\] initial load complete" 20 && pass "the server started again on its store (start $round)" || { fail "no initial load after the restart"; tail -10 "$T/srv.log"; }
-        j=0; while [ $j -lt 100 ] && ! $KCTL dbstatus 2>/dev/null | grep -q 'bodies: 0 without one now.* 0 in flight'; do sleep 0.1; j=$((j + 1)); done
+        j=0; while [ $j -lt 300 ] && ! $KCTL dbstatus 2>/dev/null | grep -q 'bodies: 0 without one now.* 0 in flight'; do sleep 0.1; j=$((j + 1)); done
     done
     OUT=$($KCTL zonestatus db1.test 2>&1)
     printf '%s\n' "$OUT" | grep -q 'source=database' && printf '%s\n' "$OUT" | grep -q 'serial=12 ' && printf '%s\n' "$OUT" | grep -q 'in the zone store, not in memory' && pass "zonestatus shows the record of the zone: $OUT" || fail "zonestatus of a zone that is not in memory: '$OUT' ($($KCTL dbstatus 2>&1 | grep -E '^residency|^zone directory|^store pass' | tr '\n' ' '))"

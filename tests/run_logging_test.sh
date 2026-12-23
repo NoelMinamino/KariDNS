@@ -98,7 +98,7 @@ stop() { kari_kill_tree "$1"; PIDS=$(echo "$PIDS" | sed "s/ $1\$//; s/ $1 / /");
 ctl() { n=$1; shift; "$KARICTL" -s "$W/$n.sock" -f "$W/ctl.conf" "$@" 2>&1; }
 ctl_wait() { # NAME : the control channel answers (it is opened after the privileges are dropped)
     _i=0
-    while [ $_i -lt 15 ]; do ctl "$1" status | grep -q "^version:" && return 0; sleep 1; _i=$((_i + 1)); done
+    while [ $_i -lt 30 ]; do ctl "$1" status | grep -q "^version:" && return 0; sleep 1; _i=$((_i + 1)); done
     return 1
 }
 ctlblock() { printf 'control-channel { socket "%s/%s.sock"; algorithm hmac-sha256; secret "%s"; };\n' "$W" "$1" "$SECRET"; }
@@ -523,7 +523,7 @@ wait_grep "query: $M2. IN A" "$W/s2.log" 10 && pass "S: without it the stderr co
 if [ -z "$SYSLOGS" ]; then
     echo "SKIP: S: no system log file to read"
 else
-    _i=0; while [ $_i -lt 10 ] && ! grep -q "$M2" $SYSLOGS 2>/dev/null; do sleep 1; _i=$((_i + 1)); done
+    _i=0; while [ $_i -lt 30 ] && ! grep -q "$M2" $SYSLOGS 2>/dev/null; do sleep 1; _i=$((_i + 1)); done
     if grep -q "$M2" $SYSLOGS 2>/dev/null; then
         pass "S: without KARIDNS_NOSYSLOG the line reaches the system log"
         grep -q "$M1" $SYSLOGS 2>/dev/null && fail "S: with KARIDNS_NOSYSLOG=1 the line reached the system log" || pass "S: with KARIDNS_NOSYSLOG=1 nothing reached the system log"

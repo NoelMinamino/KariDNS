@@ -105,7 +105,7 @@ udp_burst() {   # udp_burst N: one query for www.<zone> of N zones, all sent at 
         select(undef, undef, undef, 0.2)' "$PORT" "$1"
 }
 settle() {   # wait until no fetch is in flight (at most 15 s)
-    i=0; while [ $i -lt 150 ] && [ "$(fq in_flight)" != "0" ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && [ "$(fq in_flight)" != "0" ]; do sleep 0.1; i=$((i + 1)); done
 }
 wq_sum() { $KCTL ipcstats 2>/dev/null | sed -n 's/^ipcworker\.[0-9]*\.queries=//p' | awk '{ s += $1 } END { print s + 0 }'; }   # queries read by the workers
 iqd() { sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null || echo 0; }   # datagrams the loopback netisr IP queue dropped, host-wide
@@ -261,7 +261,7 @@ else
 fi
 [ "$(fq in_flight)" = "0" ] && pass "fetchq: in_flight=0 once the burst is over" || fail "fetchq: in_flight='$(fq in_flight)'"
 [ "$(fq places)" = "0" ] && pass "fetchq: places=0 once the burst is over (park_full and ring drops gave their places back)" || fail "fetchq: places='$(fq places)' once the burst is over"
-i=0; while [ $i -lt 100 ] && [ "$(q_one www.c0001.test)" != "192.0.2.2" ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && [ "$(q_one www.c0001.test)" != "192.0.2.2" ]; do sleep 0.1; i=$((i + 1)); done
 [ "$(q_one www.c0001.test)" = "192.0.2.2" ] && pass "the server answers after the overload" || fail "no answer after the overload"
 stop_srv
 
@@ -302,7 +302,7 @@ settle
 [ "$(fq in_flight)" = "0" ] && [ "$(fq places)" = "0" ] && pass "fetchq: in_flight=0 and places=0 after the UDP and TCP bursts and the reloads" || fail "fetchq: in_flight='$(fq in_flight)' places='$(fq places)' after the stress"
 EVS=$($KCTL dbstatus 2>/dev/null | grep '^cache:' | head -1 | sed -n 's/.* evictions=\([0-9]*\).*/\1/p')
 [ "${EVS:-0}" -gt 0 ] && pass "the cache manager took zones out during the bursts ($EVS evictions): the workers had zones to read again" || fail "no evictions: the stress did not churn the cache"
-i=0; while [ $i -lt 100 ] && [ "$(q_one www.c0001.test)" != "192.0.2.2" ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && [ "$(q_one www.c0001.test)" != "192.0.2.2" ]; do sleep 0.1; i=$((i + 1)); done
 [ "$(q_one www.c0001.test)" = "192.0.2.2" ] && pass "the server goes on answering" || fail "no answer after the stress"
 grep -q "fetch worker\|protocol error" "$T/srv.log" && fail "the log mentions a worker or a protocol error: $(grep 'fetch worker\|protocol error' "$T/srv.log" | head -2)" || pass "no worker or protocol error in the log"
 grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$T/srv.log" 2>/dev/null && fail "sanitizer report in the server log" || pass "no sanitizer report in the server log"

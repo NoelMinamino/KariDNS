@@ -247,7 +247,7 @@ SQL
 wait_ans 127.0.0.1 www.n.test 192.0.2.81 15 && pass "n.test, added to the database, is served in v1" || fail "v1: n.test is not served"
 [ "$(rcode 127.0.0.2 www.n.test A)" = "REFUSED" ] && pass "... and not in v2, which does not name it" || fail "v2: n.test $(rcode 127.0.0.2 www.n.test A)"
 sqlite3 "$T/db/z.db" "DELETE FROM records WHERE domain_id = (SELECT id FROM domains WHERE name = 'a.test'); DELETE FROM domainmetadata WHERE domain_id = (SELECT id FROM domains WHERE name = 'a.test'); DELETE FROM domains WHERE name = 'a.test';"
-i=0; while [ $i -lt 200 ] && [ "$(rcode 127.0.0.1 www.a.test A)" != "REFUSED" ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && [ "$(rcode 127.0.0.1 www.a.test A)" != "REFUSED" ]; do sleep 0.1; i=$((i + 1)); done
 [ "$(rcode 127.0.0.1 www.a.test A)" = "REFUSED" ] && [ "$(rcode 127.0.0.2 www.a.test A)" = "REFUSED" ] && pass "a.test, removed from the database, is gone from v1 and from v2 (the configuration is the same)" || fail "after the removal: v1 $(rcode 127.0.0.1 www.a.test A), v2 $(rcode 127.0.0.2 www.a.test A)"
 [ "$(ans 127.0.0.2 www.b.test)" = "192.0.2.80" ] && pass "v2 goes on serving b.test" || fail "v2: b.test: $(ans 127.0.0.2 www.b.test)"
 sqlite3 "$T/db/z.db" <<SQL

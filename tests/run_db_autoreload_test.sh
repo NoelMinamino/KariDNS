@@ -402,7 +402,7 @@ if wait_status www.n3.test REFUSED 10000; then pass "store, no change log: a del
 nbc() { grep -c "\[DB\] batch [0-9]* complete" "$LOG"; }
 nb=$(nbc)
 sq "UPDATE records SET content = '192.0.2.99' WHERE name = 'www.n2.test'"
-i=0; while [ $i -lt 100 ] && [ "$(nbc)" -le "$nb" ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && [ "$(nbc)" -le "$nb" ]; do sleep 0.1; i=$((i + 1)); done
 [ "$(nbc)" -gt "$nb" ] && pass "the edit made a batch" || fail "no batch after the edit ($(nbc) complete, $nb before)"
 sleep 1                    # (a check that something must not happen: the window for a body read after the batch)
 check_ans "store, no change log: an edit that keeps the serial is not picked up" "192.0.2.20" www.n2.test

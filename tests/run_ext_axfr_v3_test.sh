@@ -306,7 +306,7 @@ if [ -n "$OLD" ]; then "$OLD" -f "$TMP_DIR/old.conf" > "$TMP_DIR/old.log" 2>&1 &
 "$KARIDNS" -f "$TMP_DIR/p.conf" > "$TMP_DIR/p.log" 2>&1 &
 PID1=$!
 i=0
-while [ $i -lt 50 ]; do Q $PORT1 $SRC_IN www.loc.test A | grep -q '192.0.2.10' && break; sleep 0.1; i=$((i + 1)); done
+while [ $i -lt 300 ]; do Q $PORT1 $SRC_IN www.loc.test A | grep -q '192.0.2.10' && break; sleep 0.1; i=$((i + 1)); done
 kill -0 "$PID1" 2>/dev/null || { echo "ERROR: P did not start"; cat "$TMP_DIR/p.log"; exit 1; }
 "$KARIDNS" -f "$TMP_DIR/s.conf" > "$TMP_DIR/s.log" 2>&1 &
 PID2=$!

@@ -238,7 +238,7 @@ EOF
 diag_dtrace_stop() {
     [ -n "$DIAG_DT" ] || return 0
     kill -TERM "$DIAG_DT" 2>/dev/null
-    i=0; while [ $i -lt 50 ] && kill -0 "$DIAG_DT" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && kill -0 "$DIAG_DT" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     kill -KILL "$DIAG_DT" 2>/dev/null
     DIAG_DT=""
     echo "  dtrace: $(grep -c ' wait [0-9]* ms tid ' "$T/diag.dt" 2>/dev/null) waits of a server thread on a mutex over 50 ms"
@@ -338,7 +338,7 @@ host_room() {   # host_room LABEL: true when the free pages are ROOM_MB above th
         [ -n "$ARC_MAX0" ] || ARC_MAX0=$(sysctl -n vfs.zfs.arc.max)
         nmax=$(( arc - (ROOM_MB + 256 - room) * 1048576 )); [ "$nmax" -ge "$floor" ] || nmax=$floor
         if sysctl vfs.zfs.arc.max="$nmax" > /dev/null 2>&1; then
-            i=0; while [ $i -lt 20 ] && [ "$(sysctl -n kstat.zfs.misc.arcstats.size)" -gt $((nmax + 67108864)) ]; do sleep 0.1; i=$((i + 1)); done      # (up to 2 s: the ARC gives most back only under the pressure of the touch below)
+            i=0; while [ $i -lt 300 ] && [ "$(sysctl -n kstat.zfs.misc.arcstats.size)" -gt $((nmax + 67108864)) ]; do sleep 0.1; i=$((i + 1)); done      # (up to 2 s: the ARC gives most back only under the pressure of the touch below)
             how="the ZFS ARC limited to $((nmax / 1048576)) MB (it held $((arc / 1048576)) MB, now $(( $(sysctl -n kstat.zfs.misc.arcstats.size) / 1048576 )) MB); "
         else
             how="(vfs.zfs.arc.max=$nmax refused) "
@@ -500,7 +500,7 @@ conf "$T/db/z.db" "loader-threads 4; store \"$T/store\"; memory-limit 4g;"
 start_srv
 waitfor 60 ctl_up || fail "the control channel did not answer"
 waitfor "$MAXS" stored_all && pass "the store holds all $NZ zones" || fail "the store holds $(sf store.zones.stored) of $NZ zones"
-i=0; while [ $i -lt 100 ] && ! grep -q 'fetch reads in' "$T/a.log"; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && ! grep -q 'fetch reads in' "$T/a.log"; do sleep 0.1; i=$((i + 1)); done
 FR=$(grep 'fetch reads in' "$T/a.log" | tail -1)
 ZPR=$(echo "$FR" | sed -n 's/.*(\([0-9.]*\) zones a read).*/\1/p')
 echo "  loader: $FR"

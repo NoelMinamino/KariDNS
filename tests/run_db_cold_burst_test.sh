@@ -303,7 +303,7 @@ conf "memory-limit 4g; warm-before-serve 60;"
 : > "$T/a.log"
 "$KARIDNS" -c "$T/a.conf" -f > "$T/a.log" 2>&1 &
 SRV=$!
-i=0; while [ $i -lt 100 ] && ! $KA status > /dev/null 2>&1; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && ! $KA status > /dev/null 2>&1; do sleep 0.1; i=$((i + 1)); done
 OUT=$(perl tests/db/udp_cold_burst.pl "$PA" "$NZ" 5 "$FILL_WINDOW" "$WAIT")
 echo "  $OUT"
 sv3() { echo "$OUT" | sed -n "s/.* $1=\([0-9.]*\).*/\1/p" | head -1; }

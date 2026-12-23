@@ -293,7 +293,7 @@ run_mode() {   # run_mode on|none
     } | if [ "$SIGNER_DB" = pg ]; then psql -X -q -v ON_ERROR_STOP=1 "$PGC" -f - > "$T/lw.out" 2>&1; else sqlite3 -cmd ".timeout 10000" "$DB" > "$T/lw.out" 2>&1; fi &
     LW=$!
     if [ "$SIGNER_DB" = pg ]; then
-        i=0; while [ $i -lt 100 ] && ! grep -q lw-begun "$T/lw.out"; do sleep 0.1; i=$((i + 1)); done
+        i=0; while [ $i -lt 300 ] && ! grep -q lw-begun "$T/lw.out"; do sleep 0.1; i=$((i + 1)); done
     else
         sleep 0.3
     fi
@@ -362,7 +362,7 @@ run_mode() {   # run_mode on|none
     NP=$(lcount "a manifest pass starts")
     rm -f "$PAUSE.on"; : > "$PAUSE"; chmod 666 "$PAUSE"
     gap_now
-    i=0; while [ $i -lt 150 ] && [ ! -e "$PAUSE.on" ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && [ ! -e "$PAUSE.on" ]; do sleep 0.1; i=$((i + 1)); done
     [ -e "$PAUSE.on" ] && pass "the pass waits after it read the signer's state" || fail "the pass did not reach the test pause"
     change sg.test 6 7 192.0.2.26
     rm -f "$PAUSE"

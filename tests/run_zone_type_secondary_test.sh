@@ -109,7 +109,7 @@ for c in primary secondary stale; do
 done
 
 q() { # port name type
-    "$DAG" @127.0.0.1 -p "$1" "$2" "$3" +nohexdump +norec +timeout=10 +tries=1 > "$W/q.txt" 2>&1 || true
+    "$DAG" @127.0.0.1 -p "$1" "$2" "$3" +nohexdump +norec +timeout=10 +tries=1 ${4:-} > "$W/q.txt" 2>&1 || true
 }
 # xfr <port> <AXFR|IXFR> [client serial]: one transfer over TCP with an OPT (tests/lib_stall_xfr_client.pl):
 # "MSGS=n BYTES=n FIRST=serial LAST=serial TSIG=none RCODE=r EDE=code"
@@ -121,14 +121,14 @@ xfr() {
 }
 # soa_serial <port>: serial in the SOA answer, empty if none
 soa_serial() {
-    q "$1" sec.test SOA
+    q "$1" sec.test SOA ${2:-}
     awk '$4 == "SOA" && $1 == "sec.test." { print $7 }' "$W/q.txt"
 }
 # wait_serial <port> <serial> <seconds>
 wait_serial() {
     i=0
     while [ "$i" -lt $(($3 * 5)) ]; do
-        [ "$(soa_serial "$1")" = "$2" ] && return 0
+        [ "$(soa_serial "$1" +timeout=1)" = "$2" ] && return 0
         sleep 0.2
         i=$((i + 1))
     done

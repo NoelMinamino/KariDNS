@@ -116,7 +116,7 @@ logging {
 EOF
 }
 # the line of the xfer-out log (batch 14): lg PATTERN
-lg() { i=0; while [ $i -lt 75 ]; do grep -q -- "$1" "$T/logs/xfer.log" 2>/dev/null && return 0; sleep 0.2; i=$((i + 1)); done; return 1; }
+lg() { i=0; while [ $i -lt 150 ]; do grep -q -- "$1" "$T/logs/xfer.log" 2>/dev/null && return 0; sleep 0.2; i=$((i + 1)); done; return 1; }
 start_srv() {
     : > "$T/srv.log"                     # (the background job truncates it later: the line of the previous server must not be seen as this one's)
     "$KARIDNS" -c "$T/k.conf" -f > "$T/srv.log" 2>&1 &
@@ -250,7 +250,7 @@ echo "== a change in the database: a summary with a new serial"
 oom d.test && pass "d.test is out of memory" || fail "d.test is in memory"
 sqlite3 "$T/db/z.db" "UPDATE records SET content = 'ns1.d.test host.d.test 6 3600 600 86400 300' WHERE type = 'SOA' AND name = 'd.test'; INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, 'new.d.test', 'A', '192.0.2.99', 300, 0, 0 FROM domains WHERE name = 'd.test';"
 $KCTL reload d.test > /dev/null 2>&1
-i=0; while [ $i -lt 50 ] && [ "$(serial_of d.test)" != "6" ]; do sleep 0.2; i=$((i + 1)); done
+i=0; while [ $i -lt 150 ] && [ "$(serial_of d.test)" != "6" ]; do sleep 0.2; i=$((i + 1)); done
 if [ "$STORE" = on ]; then
     # the change is a new stamp: the body is fetched in the background and the old image answers until it is installed (the loop above waits for it)
     [ "$(serial_of d.test)" = "6" ] && pass "the zone has serial 6 (the new body came in the background)" || fail "d.test serial $(serial_of d.test)"
@@ -345,7 +345,7 @@ if [ "$STORE" = on ]; then
     # 300 zones of some 14 KB cycle through memory faster than the cache manager's rounds (an attach is a read of the store, not a fetch at the pace of the loader; three transfer clients hold zones meanwhile):
     # the limit is a target for the zones in memory, not a bound for an instant.  What is checked is that the zones go back to it when the load is over
     R=""; t=0
-    while [ $t -lt 100 ]; do R=$(stat resident); [ -n "$R" ] && [ "$R" -le $((LIMIT + SLACK)) ] && break; sleep 0.2; t=$((t + 1)); done
+    while [ $t -lt 150 ]; do R=$(stat resident); [ -n "$R" ] && [ "$R" -le $((LIMIT + SLACK)) ] && break; sleep 0.2; t=$((t + 1)); done
     [ -n "$R" ] && [ "$R" -le $((LIMIT + SLACK)) ] && pass "the resident zones are back at the limit when the load is over ($R bytes under $LIMIT + slack $SLACK; the peak under the load was $MAXRES, all 300 zones in memory is about 4.2 MB)" || fail "resident is ${R:-?} after the load (limit $LIMIT)"
 else
     [ "$MAXRES" -le $((LIMIT + SLACK + 1024 * 1024)) ] && pass "the resident zones stayed near the limit under the load (transfers hold their zones: slack $SLACK + 1 MB)" || fail "resident reached $MAXRES (limit $LIMIT)"

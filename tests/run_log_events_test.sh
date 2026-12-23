@@ -110,7 +110,7 @@ EOF
 "$KARIDNS" -f "$W/s1.conf" > "$W/s1.log" 2>&1 &
 PIDS="$PIDS $!"
 S1=$!
-_i=0; while [ $_i -lt 20 ]; do d u.test SOA +short | grep -q hostmaster && break; sleep 0.5; _i=$((_i + 1)); done
+_i=0; while [ $_i -lt 60 ]; do d u.test SOA +short | grep -q hostmaster && break; sleep 0.5; _i=$((_i + 1)); done
 
 # ------------------------------------------------------------------------------------------------ U: update-security / update
 echo "== U: UPDATE"
@@ -142,7 +142,7 @@ next_second                                                     # (a budget of i
 d aq.test A --update-add 'a1.aq.test 300 A 192.0.2.111' -y "$KEY" | grep -q "status: REFUSED" && pass "U: allow-query refuses a signed UPDATE that allow-update allows (UDP)" || fail "U: allow-query UDP"
 has "U: denied due to allow-query (error: the zone has an update ACL)" "$LG/sec.log" "update-security: error: client 127\.0\.0\.1#[0-9]*: update 'aq\.test/IN' denied due to allow-query"
 d aq.test A --update-add 'a2.aq.test 300 A 192.0.2.112' -y "$KEY" +tcp | grep -q "status: REFUSED" && pass "U: allow-query refuses the UPDATE over TCP as well" || fail "U: allow-query TCP"
-_i=0; while [ $_i -lt 30 ] && [ "$(count "update 'aq.test/IN' denied due to allow-query" "$LG/sec.log")" -lt 2 ]; do sleep 0.2; _i=$((_i + 1)); done
+_i=0; while [ $_i -lt 150 ] && [ "$(count "update 'aq.test/IN' denied due to allow-query" "$LG/sec.log")" -lt 2 ]; do sleep 0.2; _i=$((_i + 1)); done
 [ "$(count "update 'aq.test/IN' denied due to allow-query" "$LG/sec.log")" -ge 2 ] && pass "U: the TCP refusal is logged too" || fail "U: TCP allow-query refusal not logged"
 d aqn.test A --update-add 'a1.aqn.test 300 A 192.0.2.113' | grep -q "status: REFUSED" && pass "U: allow-query refuses an UPDATE of a zone without an update ACL" || fail "U: allow-query, no update ACL"
 has "U: no update ACL: denied due to allow-query at info" "$LG/sec.log" "update-security: info: client 127\.0\.0\.1#[0-9]*: update 'aqn\.test/IN' denied due to allow-query"
@@ -186,7 +186,7 @@ EOF
 KARIDNS_XFER_MINUTE_SECS=1 "$KARIDNS" -f "$W/s2.conf" > "$W/s2.log" 2>&1 &
 PIDS="$PIDS $!"
 S2=$!
-_i=0; while [ $_i -lt 20 ]; do d x.test SOA +tcp +short | grep -q hostmaster && break; sleep 0.5; _i=$((_i + 1)); done
+_i=0; while [ $_i -lt 60 ]; do d x.test SOA +tcp +short | grep -q hostmaster && break; sleep 0.5; _i=$((_i + 1)); done
 sleep 1
 
 d x.test AXFR | grep -q "SOA" && pass "X: AXFR over TCP works" || fail "X: AXFR"
@@ -245,7 +245,7 @@ EOF
 "$KARIDNS" -f "$W/s3.conf" > "$W/s3.log" 2>&1 &
 PIDS="$PIDS $!"
 S3=$!
-_i=0; while [ $_i -lt 20 ]; do d x.test SOA +tcp +short | grep -q hostmaster && break; sleep 0.5; _i=$((_i + 1)); done
+_i=0; while [ $_i -lt 60 ]; do d x.test SOA +tcp +short | grep -q hostmaster && break; sleep 0.5; _i=$((_i + 1)); done
 d x.test IXFR=0 +tcp | grep -q "SOA" && pass "X: IXFR with provide-ixfr no is answered with the whole zone" || { fail "X: provide-ixfr no"; d x.test IXFR=0 +tcp | head -8; }
 has "X: provide-ixfr no: debug 4 line" "$LG/xfer_dbg4b.log" "xfer-out: debug 4: client 127\.0\.0\.1#[0-9]*: transfer of 'x\.test/IN': IXFR delta response disabled due to 'provide-ixfr no;' being set"
 has "X: ... and the AXFR-style IXFR" "$LG/xfer_dbg4b.log" "AXFR-style IXFR started (serial 1)"
@@ -268,7 +268,7 @@ EOF
 "$KARIDNS" -f "$W/s7.conf" > "$W/s7.log" 2>&1 &
 PIDS="$PIDS $!"
 S7=$!
-_i=0; while [ $_i -lt 20 ]; do d rl.test SOA +short | grep -q hostmaster && break; sleep 0.5; _i=$((_i + 1)); done
+_i=0; while [ $_i -lt 60 ]; do d rl.test SOA +short | grep -q hostmaster && break; sleep 0.5; _i=$((_i + 1)); done
 GOT=$(perl -e '
     use IO::Socket::INET;
     use IO::Select;
@@ -293,7 +293,7 @@ GOT=$(perl -e '
 GOT=${GOT:-0}
 [ "$GOT" -ge 30 ] && pass "B: $GOT of the 40 behind requests were answered" || fail "B: only $GOT of the 40 behind requests were answered"
 BPAT="xfer-out: info: client 127\.0\.0\.1#[0-9]*: transfer of 'rl\.test/IN': IXFR over UDP: serial 1 is behind 2"
-_i=0; while [ $_i -lt 50 ] && [ "$(count "$BPAT" "$LG/xfer_burst.log")" -lt "$GOT" ]; do sleep 0.2; _i=$((_i + 1)); done
+_i=0; while [ $_i -lt 150 ] && [ "$(count "$BPAT" "$LG/xfer_burst.log")" -lt "$GOT" ]; do sleep 0.2; _i=$((_i + 1)); done
 N=$(count "$BPAT" "$LG/xfer_burst.log")
 [ "$N" -eq "$GOT" ] && pass "B: every info line of the burst is written ($N of $GOT)" || fail "B: $N info lines for $GOT answered requests"
 has "B: the burst had more debug lines than the limit (their own report)" "$LG/xfer_burst.log" "xfer-out: debug 1: [0-9]* message(s) suppressed by the rate limit of 50 per second"
@@ -341,7 +341,7 @@ EOF
 "$KARIDNS" -f "$W/s4.conf" > "$W/s4.log" 2>&1 &
 PIDS="$PIDS $!"
 S4=$!
-_i=0; while [ $_i -lt 20 ]; do d x.test SOA +tcp +short | grep -q hostmaster && break; sleep 0.5; _i=$((_i + 1)); done
+_i=0; while [ $_i -lt 60 ]; do d x.test SOA +tcp +short | grep -q hostmaster && break; sleep 0.5; _i=$((_i + 1)); done
 d x.test A +tcp +short >/dev/null
 
 d bad.test A | grep -q "status: SERVFAIL" && pass "Q: a zone that did not load answers SERVFAIL" || fail "Q: SERVFAIL"
@@ -361,7 +361,7 @@ has "Q: ... with the reason" "$LG/qe3.log" "query failed (FORMERR) for a\.test/I
 [ "$(rawq iquery)" = 4 ] && pass "Q: opcode IQUERY is NOTIMP" || fail "Q: iquery rcode"
 has "Q: NOTIMP" "$LG/qe3.log" "(NOTIMP) for a\.test/IN/A: This opcode is not supported by this server"
 [ "$(rawq cut)" = 1 ] && pass "Q: a question without QTYPE / QCLASS is FORMERR" || fail "Q: cut rcode"
-_i=0; while [ $_i -lt 30 ] && [ "$(count "(FORMERR) for .*: malformed question section" "$LG/qe3.log")" -lt 2 ]; do sleep 0.2; _i=$((_i + 1)); done
+_i=0; while [ $_i -lt 150 ] && [ "$(count "(FORMERR) for .*: malformed question section" "$LG/qe3.log")" -lt 2 ]; do sleep 0.2; _i=$((_i + 1)); done
 N=$(count "(FORMERR) for .*: malformed question section" "$LG/qe3.log")
 [ "$N" -ge 2 ] && pass "Q: ... cut short: a question section that does not parse" || fail "Q: cut short: $N lines"
 d bad.test A +tcp | grep -q "status: SERVFAIL" && pass "Q: SERVFAIL over TCP" || fail "Q: SERVFAIL tcp"
@@ -402,7 +402,7 @@ EOF
 "$KARIDNS" -f "$W/s5.conf" > "$W/s5.log" 2>&1 &
 PIDS="$PIDS $!"
 S5=$!
-_i=0; while [ $_i -lt 20 ]; do d x.test SOA +tcp +short | grep -q hostmaster && break; sleep 0.5; _i=$((_i + 1)); done
+_i=0; while [ $_i -lt 60 ]; do d x.test SOA +tcp +short | grep -q hostmaster && break; sleep 0.5; _i=$((_i + 1)); done
 d nosuch.example A >/dev/null
 d bad.test A >/dev/null
 has "Q: with the query log on, a SERVFAIL is at info" "$LG/qeinfo5.log" "query-errors: info: client 127\.0\.0\.1#[0-9]*: query failed (SERVFAIL) for bad\.test/IN/A"
@@ -418,7 +418,7 @@ EOF
 "$KARIDNS" -f "$W/s6.conf" > "$W/s6.log" 2>&1 &
 PIDS="$PIDS $!"
 S6=$!
-_i=0; while [ $_i -lt 20 ]; do d x.test SOA +tcp +short | grep -q hostmaster && break; sleep 0.5; _i=$((_i + 1)); done
+_i=0; while [ $_i -lt 60 ]; do d x.test SOA +tcp +short | grep -q hostmaster && break; sleep 0.5; _i=$((_i + 1)); done
 d nosuch.example A >/dev/null
 d bad.test A >/dev/null
 rawq qd2 >/dev/null

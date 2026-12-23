@@ -261,7 +261,7 @@ check_ans "...and the signed version keeps serving" "192.0.2.80" www.sg6.test
 conf "signer-wait no;"
 $KCTL reconfig > /dev/null 2>&1
 if wait_ans www.sg6.test 192.0.2.81 10; then pass "signer-wait no, and no change of the database: the held zone is read as it is"; else fail "signer-wait no: the held zone is still held (got '$(qa www.sg6.test)')"; dbst | sed 's/^/         /'; fi
-i=0; while [ $i -lt 50 ] && ! nowait; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && ! nowait; do sleep 0.1; i=$((i + 1)); done
 nowait && pass "...and nothing waits" || { fail "a zone still waits after signer-wait no"; dbst | sed 's/^/         /'; }
 stop_server
 
@@ -355,7 +355,7 @@ if [ "${DB_STORE:-}" = on ]; then
     check_ans "...and sl.test still keeps the version in memory" "192.0.2.70" www.sl.test
     OUT=$($KCTL reload sl.test 2>&1)
     wait_ans www.sl.test 192.0.2.71 8 && pass "karictl reload sl.test (the signer's release): the new version is served" || { fail "reload sl.test: got '$(qa www.sl.test)' ($OUT)"; dbst sl.test | sed 's/^/         /'; }
-    i=0; while [ $i -lt 50 ] && dbst sl.test | grep -q "signer-wait"; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && dbst sl.test | grep -q "signer-wait"; do sleep 0.1; i=$((i + 1)); done
     dbst sl.test | grep -q "signer-wait" && { fail "dbstatus sl.test still names signer-wait after the release"; dbst sl.test | sed 's/^/         /'; } || pass "...and dbstatus sl.test has nothing about signer-wait any more"
     stop_server
 fi

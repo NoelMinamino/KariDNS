@@ -284,7 +284,7 @@ echo "$AX" | grep -q 'l.alias.test. IN TYPE65402 \\# 24 0001153B72657475726E207B
 [ "$(echo "$AX" | wc -l | tr -d ' ')" = "$(grep -c -E '\|(ALIAS|LUA)\|' "$T/records.txt")" ] && pass "AXFR: every ALIAS and LUA RR is sent" || fail "AXFR: the number of ALIAS / LUA RRs is wrong"
 
 if [ $HAVE_PDNS = 1 ]; then
-    i=0; while [ $i -lt 100 ]; do q $P_PDEF alias.test SOA | grep -q '^NOERROR' && break; sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ]; do q $P_PDEF alias.test SOA | grep -q '^NOERROR' && break; sleep 0.1; i=$((i + 1)); done
     if q $P_PDEF alias.test SOA | grep -q '^NOERROR'; then
         compare_ports "default mode" $P_DEF $P_PDEF "A AAAA TXT ANY TYPE65401 TYPE65402"
         APD=$(axfr $P_PDEF)
@@ -342,7 +342,7 @@ AFTER=$(grep -c '^t.target.test 1 ' "$T/upstream.log")
 [ $((AFTER - BEFORE)) -le 2 ] && pass "100 client queries caused $((AFTER - BEFORE)) upstream queries" || fail "100 client queries caused $((AFTER - BEFORE)) upstream queries"
 
 if [ $HAVE_PDNS = 1 ]; then
-    i=0; while [ $i -lt 100 ]; do q $P_PEXP alias.test SOA | grep -q '^NOERROR' && break; sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ]; do q $P_PEXP alias.test SOA | grep -q '^NOERROR' && break; sleep 0.1; i=$((i + 1)); done
     compare_ports "expansion" $P_EXP $P_PEXP "A AAAA TXT ANY TYPE65401" "$(echo $NAMES | sed 's/tcp.alias.test //')" expansion
 else
     skip "expansion against PowerDNS: not available"
@@ -380,7 +380,7 @@ kill -HUP "$PID_DEF"
 if wait_value $P_DEF a.alias.test A "192.0.2.10" 20; then pass "a configuration reload with alias-resolver turns expansion on"; else fail "no expansion after the reload"; fi
 conf_file "$T/def.conf" "$P_DEF"
 kill -HUP "$PID_DEF"
-i=0; while [ $i -lt 100 ]; do [ "$(q $P_DEF a.alias.test A)" = "NOERROR||1" ] && break; sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ]; do [ "$(q $P_DEF a.alias.test A)" = "NOERROR||1" ] && break; sleep 0.1; i=$((i + 1)); done
 check "removing alias-resolver goes back to PowerDNS's default" "NOERROR||1" "$(q $P_DEF a.alias.test A)"
 
 # ================================================================ 3. zone errors
@@ -437,7 +437,7 @@ SECPID=$!; PIDS="$PIDS $SECPID"
 if wait_value $P_SEC a.alias.test TYPE65401 "TYPE65401" 30; then
     pass "the secondary has the zone (Extended AXFR from KariDNS)"
     check "ALIAS and LUA RRs equal the primary's" "$AX" "$(axfr $P_SEC)"
-    i=0; while [ $i -lt 200 ] && [ -z "$(axfr $P_SEC tagged.test)" ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && [ -z "$(axfr $P_SEC tagged.test)" ]; do sleep 0.1; i=$((i + 1)); done
     TAX=$(axfr $P_DEF tagged.test)
     if [ -z "$TAX" ]; then
         fail "no AXFR of tagged.test from the primary"

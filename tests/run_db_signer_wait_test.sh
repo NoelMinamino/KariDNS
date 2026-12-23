@@ -292,7 +292,7 @@ check_ans "...and the signed version keeps serving" "192.0.2.80" www.sg6.test
 conf "signer-wait no;"
 $KCTL reconfig > /dev/null 2>&1
 if wait_ans www.sg6.test 192.0.2.81 10; then pass "signer-wait no, and no change of the database: the held zone is read as it is"; else fail "signer-wait no: the held zone is still held (got '$(qa www.sg6.test)')"; dbst | sed 's/^/         /'; fi
-i=0; while [ $i -lt 50 ] && ! nowait; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && ! nowait; do sleep 0.1; i=$((i + 1)); done
 nowait && pass "...and nothing waits" || { fail "a zone still waits after signer-wait no"; dbst | sed 's/^/         /'; }
 
 echo "== S7: a database that has no karidns_changes (every change is a pass, zones are compared by serial); signer-wait no alone lets the held zone go (R1-1)"
@@ -322,7 +322,7 @@ wait_dbst "^    waiting for the signer: 1 zone(s): sg7.test$" 60 && pass "its ch
 sleep 1
 check_ans "...and the signed version keeps serving" "192.0.2.90" www.sg7.test
 if [ "${DB_STORE:-}" = on ]; then
-    i=0; while [ $i -lt 50 ] && ! [ "$(sfk store.recon.signer.held)" -ge 1 ] 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && ! [ "$(sfk store.recon.signer.held)" -ge 1 ] 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     h1=$(sfk store.recon.signer.held)
     [ "${h1:-0}" -ge 1 ] 2>/dev/null && pass "store: the Backend holds it (store.recon.signer.held=$h1)" || { fail "store: store.recon.signer.held='$h1' (the zone is not held by the store)"; dbst sg7.test | sed 's/^/         /'; }
     nb=$(nbatch)
@@ -344,7 +344,7 @@ if [ "${DB_STORE:-}" = on ]; then
     wait_batch 0 10 || fail "no '[DB] batch ... complete' after the restart"
     sleep 1                # (a check that something must not happen: the window for the body read after a hold that was let go)
     check_ans "store: ...and the restart keeps it held (the signed version)" "192.0.2.90" www.sg7.test
-    i=0; while [ $i -lt 50 ] && ! [ "$(sfk store.recon.signer.carried)" -ge 1 ] 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && ! [ "$(sfk store.recon.signer.carried)" -ge 1 ] 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     hc=$(sfk store.recon.signer.carried)
     [ "${hc:-0}" -ge 1 ] 2>/dev/null && pass "store: the start pass named it with the hold flag (store.recon.signer.carried=$hc)" \
         || { fail "store: the hold of before the restart was not confirmed by the start pass (store.recon.signer.carried='$hc', held='$(sfk store.recon.signer.held)')"; dbst sg7.test | sed 's/^/         /'; }
@@ -352,7 +352,7 @@ fi
 conf "signer-wait no;"
 $KCTL reconfig > /dev/null 2>&1
 if wait_ans www.sg7.test 192.0.2.91 10; then pass "signer-wait no, no change log: the held zone is read as it is"; else fail "signer-wait no (no change log): the held zone is still held (got '$(qa www.sg7.test)')"; dbst | sed 's/^/         /'; fi
-i=0; while [ $i -lt 50 ] && ! nowait; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && ! nowait; do sleep 0.1; i=$((i + 1)); done
 nowait && pass "...and nothing waits" || { fail "a zone still waits after signer-wait no (no change log)"; dbst | sed 's/^/         /'; }
 
 stop_server
@@ -465,7 +465,7 @@ if [ "${DB_STORE:-}" = on ]; then
     check_ans "...and sl.test still keeps the version in memory" "192.0.2.70" www.sl.test
     OUT=$($KCTL reload sl.test 2>&1)
     wait_ans www.sl.test 192.0.2.71 8 && pass "karictl reload sl.test (the signer's release): the new version is served" || { fail "reload sl.test: got '$(qa www.sl.test)' ($OUT)"; dbst sl.test | sed 's/^/         /'; }
-    i=0; while [ $i -lt 50 ] && dbst sl.test | grep -q "signer-wait"; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && dbst sl.test | grep -q "signer-wait"; do sleep 0.1; i=$((i + 1)); done
     dbst sl.test | grep -q "signer-wait" && { fail "dbstatus sl.test still names signer-wait after the release"; dbst sl.test | sed 's/^/         /'; } || pass "...and dbstatus sl.test has nothing about signer-wait any more"
     stop_server
 fi

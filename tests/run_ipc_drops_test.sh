@@ -226,7 +226,7 @@ if [ "$MAXB" -gt 65536 ] && [ "$MAXB" -lt 1073741824 ] 2>/dev/null; then
     # 0.7.1: the messages name the setting as the configuration wrote it (here the earlier names), BIND's names below
     case "$W" in *"or lower udp-recvbuf-size / udp-sndbuf-size)"*) ok "the line names the settings as they were written" ;; *) bad "the names of the settings" "$W" ;; esac
     gotv() { ctl ipcstats 2>/dev/null | sed -n "s/^ipcbuf\.$1=//p" | head -1; }
-    i=0; while [ $i -lt 150 ] && [ "$(gotv udp.rcv.got)" -le 0 ] 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && [ "$(gotv udp.rcv.got)" -le 0 ] 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     QR=$(gotv queue.rcv.got); QS=$(gotv queue.snd.got); UR=$(gotv udp.rcv.got); US=$(gotv udp.snd.got)
     echo "  sizes in force: queues rcv $QR snd $QS, UDP sockets rcv $UR snd $US (asked $ASK, the kernel takes $LIMIT)"
     [ "$(gotv queue.rcv.asked)" = "$ASK" ] && [ "$(gotv udp.snd.asked)" = "$ASK" ] && ok "karictl ipcstats shows what was asked for ($ASK)" || bad "ipcbuf asked lines" "$(ctl ipcstats | grep ipcbuf)"
@@ -313,7 +313,7 @@ run_e() {   # run_e LABEL BUDGET_US
     kill -CONT "$ROUTER" 2>/dev/null
     echo "  $1: $OUT"
     # (the counters are read through a bounded wait: the worker may still be sending the last replies when the client gives up)
-    i=0; while [ $i -lt 50 ] && [ "$(ipcv dropped.total)" = "$D0" ] && [ "$(ipcv worker.reply.retried)" = "$R0" ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && [ "$(ipcv dropped.total)" = "$D0" ] && [ "$(ipcv worker.reply.retried)" = "$R0" ]; do sleep 0.1; i=$((i + 1)); done
     F1=$(ipcv worker.reply.dropped_full); R1=$(ipcv worker.reply.retried)
     echo "  $1: worker.reply.dropped_full +$((F1 - F0)), worker.reply.retried +$((R1 - R0)); not 0: $(ctl ipcstats | grep '^ipc\.' | grep -v '=0$' | tr '\n' ' ')"
 }

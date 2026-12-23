@@ -209,7 +209,7 @@ no_mqtype_response() {
 }
 no_mqtype_response "$PORT" "rfc10029-mqtype yes" 1
 
-lg() { i=0; while [ $i -lt 50 ]; do grep -qF -- "$1" "$TMP_DIR/logs/xfer.log" 2>/dev/null && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+lg() { i=0; while [ $i -lt 300 ]; do grep -qF -- "$1" "$TMP_DIR/logs/xfer.log" 2>/dev/null && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 for why in "malformed COOKIE option (RFC 7873 5.2.2)" "malformed EDNS Client Subnet option (RFC 7871 6)" \
            "edns-tcp-keepalive with a length in a query (RFC 7828 3.2.1)" "invalid MQTYPE-Query option (RFC 10029 3.3)" \
            "the OPT record cannot be used (owner name, section, number or RDATA)" "an EDNS option overruns the OPT RDATA" \

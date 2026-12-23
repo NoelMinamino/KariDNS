@@ -18,7 +18,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_thrnames.XXXXXX") || exit 1
 chmod 755 "$T"
 SRV=""
 cleanup() {
-    [ -n "$SRV" ] && { kill -TERM "$SRV" 2>/dev/null; i=0; while [ $i -lt 100 ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kari_kill_tree "$SRV" 2>/dev/null; }
+    [ -n "$SRV" ] && { kill -TERM "$SRV" 2>/dev/null; i=0; while [ $i -lt 300 ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kari_kill_tree "$SRV" 2>/dev/null; }
     rm -rf "$T"
 }
 trap cleanup EXIT

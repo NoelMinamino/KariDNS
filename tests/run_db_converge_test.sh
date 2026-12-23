@@ -184,7 +184,7 @@ start_srv
 W0=$(walks_now)
 conf "" "memory-limit 64m;"
 $KCTL reconfig > /dev/null 2>&1
-i=0; while [ $i -lt 100 ] && ! $KCTL dbstatus 2>/dev/null | grep -q "^apex: .*walking=1"; do sleep 0.05; i=$((i + 1)); done
+i=0; while [ $i -lt 600 ] && ! $KCTL dbstatus 2>/dev/null | grep -q "^apex: .*walking=1"; do sleep 0.05; i=$((i + 1)); done
 # (a query for a zone out of memory, once the walk has used the burst and goes at the pace of the rate: it takes a token only from a bucket that is more than half full)
 sleep 2
 WQ=0

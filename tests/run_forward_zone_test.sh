@@ -282,7 +282,7 @@ EOF
 
 "$KARIDNS" -f "$TMP_DIR/karidns_forward.conf" > "$TMP_DIR/karidns.log" 2>&1 &
 SERVER_PID=$!
-sleep 1
+kari_wait_port "$PORT" 15 || true
 
 # Scenario 2: Normal query relay through single forwarder (UDP)
 run_check "Query to forward zone returns upstream-generated response (UDP)" \

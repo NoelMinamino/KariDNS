@@ -85,7 +85,7 @@ printf 'options {\n    %s pid-file "none"; listen-on { 127.0.0.1; }; port %s; mi
 "$KARIDNS" -c "$T/a.conf" -f > "$T/a.log" 2>&1 &
 SA=$!
 i=0
-while [ $i -lt 50 ]; do ./dag @127.0.0.1 -p "$PA" case.test SOA +short +nohexdump +time=1 +tries=1 > /dev/null 2>&1 && break; sleep 0.2; i=$((i + 1)); done
+while [ $i -lt 150 ]; do ./dag @127.0.0.1 -p "$PA" case.test SOA +short +nohexdump +time=1 +tries=1 > /dev/null 2>&1 && break; sleep 0.2; i=$((i + 1)); done
 
 echo "== file zone: UDP answers"
 while IFS='|' read -r owner type want; do

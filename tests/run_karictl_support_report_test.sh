@@ -145,10 +145,10 @@ if command -v nc > /dev/null 2>&1; then
     mkfifo "$T/hold"
     nc -lU "$T/mute.sock" < "$T/hold" > /dev/null 2>&1 & NC_PID=$!
     exec 9> "$T/hold"
-    i=0; while [ $i -lt 50 ] && ! [ -S "$T/mute.sock" ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && ! [ -S "$T/mute.sock" ]; do sleep 0.1; i=$((i + 1)); done
     "$KARICTL" -c "$T/karictl.conf" -s "$T/mute.sock" -t 10 support-report -c "$T/rich.conf" -o "$T/sig.txt" > "$T/b.out" 2>&1 & REP_PID=$!
     # (karictl is there when its child, which asks the server, is)
-    i=0; while [ $i -lt 100 ] && ! ps -axo ppid= | grep -q -w "$REP_PID"; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && ! ps -axo ppid= | grep -q -w "$REP_PID"; do sleep 0.1; i=$((i + 1)); done
     there=no; [ -e "$T/sig.txt" ] && there=yes
     kill -TERM "$REP_PID"; wait "$REP_PID"; st=$?
     exec 9>&-

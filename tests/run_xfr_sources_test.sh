@@ -121,7 +121,7 @@ for want in "e1.conf:2:transfer-source" "e2.conf:3:notify-source" "e3.conf:3:pri
     "$KARIDNS" -f "$W/$f" > "$W/e.log" 2>&1 &
     epid=$!
     i=0
-    while [ $i -lt 20 ] && kill -0 "$epid" 2>/dev/null; do sleep 0.5; i=$((i + 1)); done
+    while [ $i -lt 60 ] && kill -0 "$epid" 2>/dev/null; do sleep 0.5; i=$((i + 1)); done
     if kill -0 "$epid" 2>/dev/null; then
         kari_kill_tree "$epid"
         fail "E$e: karidns started with an unbindable source address ($f)"

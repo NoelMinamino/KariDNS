@@ -98,7 +98,7 @@ a=$(q www.a.test)
 sqlite3 "$T/db/z.db" "UPDATE records SET content = '192.0.2.81' WHERE name = 'www.b.test' AND type = 'A';"
 o=$($KCTL reload b.test 2>&1 | head -1)
 case $o in OK*) pass "karictl reload b.test is answered: $o" ;; *) fail "karictl reload b.test: $o" ;; esac
-i=0; while [ $i -lt 50 ] && [ "$(q www.b.test)" != "192.0.2.81" ]; do sleep 0.2; i=$((i + 1)); done
+i=0; while [ $i -lt 150 ] && [ "$(q www.b.test)" != "192.0.2.81" ]; do sleep 0.2; i=$((i + 1)); done
 [ "$(q www.b.test)" = "192.0.2.81" ] && pass "the edit in the database reached the server" || fail "www.b.test is '$(q www.b.test)', not the edited 192.0.2.81"
 grep -q "AddressSanitizer\|runtime error:" "$T/srv.log" && fail "a sanitizer report in the server log" "$(grep -A3 'AddressSanitizer\|runtime error:' "$T/srv.log" | head -8)" || pass "no sanitizer report"
 

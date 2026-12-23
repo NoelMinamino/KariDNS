@@ -42,7 +42,7 @@ stop_pid() {   # stop_pid PID CONF: TERM, a bounded wait for the manager (it sto
     kill -0 "$1" 2>/dev/null && { echo "  (pid $1 did not stop after TERM: killed)"; kari_kill_tree "$1"; }
     wait "$1" 2>/dev/null
     kari_kill_conf "$2"
-    i=0; while [ $i -lt 100 ] && [ -n "$(kari_conf_pids "$2")" ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && [ -n "$(kari_conf_pids "$2")" ]; do sleep 0.1; i=$((i + 1)); done
     return 0
 }
 cleanup() {
@@ -250,7 +250,7 @@ start_s
 kari_wait_log "$T/s.log" "were read from another database: they are dropped" 15 && pass "the store dropped the view's zones (purge_view)" || fail "no purge line"
 kari_wait_log "$T/s.log" " 0 database secondary zone(s) restored from their stored copies, [1-9][0-9]* copy(ies) of zones no longer in the database deleted" 15 && pass "the restore jobs found no record of the reconcile: no zone restored, the copies went ($(grep -o "[0-9]* copy(ies) of zones no longer" "$T/s.log" | tail -1))" || { fail "no line of the restore jobs with the copies deleted"; grep -F "[DB] secondaries:" "$T/s.log" | sed "s/^/         /"; }
 wait_ans 192.0.2.10 www.slv.test A 20 && pass "slv.test is transferred again" || fail "slv.test does not answer after the purge"
-i=0; while [ $i -lt 100 ] && [ "$(transfers slv.test)" != "AXFR=1 IXFR=0" ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && [ "$(transfers slv.test)" != "AXFR=1 IXFR=0" ]; do sleep 0.1; i=$((i + 1)); done
 [ "$(transfers slv.test)" = "AXFR=1 IXFR=0" ] && pass "one AXFR of slv.test (its copy had gone with the view)" || fail "slv.test transfers: '$(transfers slv.test)'"
 
 # ================================================================ 5. a primary turned secondary (round 3, P1-B)

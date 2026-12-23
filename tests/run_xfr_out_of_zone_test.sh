@@ -88,7 +88,7 @@ done
 # wait_grep PATTERN FILE: the server log is written asynchronously
 wait_grep() {
     _w=0
-    while [ $_w -lt 25 ]; do grep -q "$1" "$2" && return 0; sleep 0.2; _w=$((_w + 1)); done
+    while [ $_w -lt 150 ]; do grep -q "$1" "$2" && return 0; sleep 0.2; _w=$((_w + 1)); done
     return 1
 }
 

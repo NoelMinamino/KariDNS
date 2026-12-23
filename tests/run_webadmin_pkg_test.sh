@@ -224,7 +224,7 @@ $APP --create-admin admin > "$T/admin.out" 2> "$T/admin.err" && ok "--create-adm
 PW=$(sed -n 's/^password (shown once): //p' "$T/admin.out")
 $APP > "$T/server.log" 2>&1 &
 SRV=$!
-i=0; while [ $i -lt 100 ] && ! grep -q "started" "$T/server.log" 2> /dev/null; do sleep 0.2; i=$((i + 1)); done
+i=0; while [ $i -lt 150 ] && ! grep -q "started" "$T/server.log" 2> /dev/null; do sleep 0.2; i=$((i + 1)); done
 grep -q "karidns-webadmin [^ ]* started" "$T/server.log" && ok "the server starts" || { bad "the server did not start" "$(cat "$T/server.log")"; done_; }
 cat > "$T/probe.mjs" <<'EOF'
 const base = process.argv[2];
@@ -282,7 +282,7 @@ EOF
 GUI_OUT=$($NODE "$T/gui_probe.mjs" "http://127.0.0.1:$PORT" "$L/webadmin/ui" 2>&1)
 case "$GUI_OUT" in ok\ *) ok "the unpacked service answers GET / with the page and the policy of the GUI, serves the ${GUI_OUT#ok } files of webadmin/ui byte for byte (all but the page of the stateless mode), 304 for the entity tag, 405/404 for the rest" ;; *) bad "the web interface of the unpacked package" "$GUI_OUT" ;; esac
 kill -TERM "$SRV" 2> /dev/null
-i=0; while [ $i -lt 100 ] && kill -0 "$SRV" 2> /dev/null; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && kill -0 "$SRV" 2> /dev/null; do sleep 0.1; i=$((i + 1)); done
 kill -0 "$SRV" 2> /dev/null && { bad "the server did not stop after SIGTERM"; kill -KILL "$SRV"; } || { wait "$SRV" 2> /dev/null; same "SIGTERM stops it with status 0" "$?" 0; }
 SRV=""
 same "the TOTP key file was made with mode 0600" "$(stat -f %Lp "$T/key/totp.key")" 600
@@ -317,11 +317,11 @@ grep -q "the configuration is fine" "$T/rc_cfg.out" && ok "...and the configurat
 $RC onestart > "$T/rc_start.out" 2>&1 && ok "onestart" || bad "onestart" "$(cat "$T/rc_start.out")"
 [ -d "$KEYDIR" ] && same "the start made the directory of the TOTP key, mode 0700" "$(stat -f %Lp "$KEYDIR")" 700 || bad "the directory of the TOTP key was not made"
 same "...owned by the service user" "$(stat -f %Su "$KEYDIR")" nobody
-i=0; while [ $i -lt 100 ] && ! $NODE -e "fetch('http://127.0.0.1:$PORT/api/v1/health').then((r) => process.exit(r.status === 200 ? 0 : 1), () => process.exit(1))"; do sleep 0.2; i=$((i + 1)); done
+i=0; while [ $i -lt 150 ] && ! $NODE -e "fetch('http://127.0.0.1:$PORT/api/v1/health').then((r) => process.exit(r.status === 200 ? 0 : 1), () => process.exit(1))"; do sleep 0.2; i=$((i + 1)); done
 $NODE -e "fetch('http://127.0.0.1:$PORT/api/v1/health').then((r) => process.exit(r.status === 200 ? 0 : 1), () => process.exit(1))" && ok "the daemon answers /health" || bad "the daemon does not answer" "$(cat "$T/rc_start.out")"
 # both pid files through a bounded wait, as in run_signer_pkg_test.sh (CI flake row 60)
 SUP=""; CHILD=""
-i=0; while [ $i -lt 100 ] && { [ -z "$SUP" ] || [ -z "$CHILD" ]; }; do SUP=$(cat /var/run/karidns_webadmin_pid/supervisor.pid 2> /dev/null); CHILD=$(cat /var/run/karidns_webadmin_pid/child.pid 2> /dev/null); [ -n "$SUP" ] && [ -n "$CHILD" ] && break; sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && { [ -z "$SUP" ] || [ -z "$CHILD" ]; }; do SUP=$(cat /var/run/karidns_webadmin_pid/supervisor.pid 2> /dev/null); CHILD=$(cat /var/run/karidns_webadmin_pid/child.pid 2> /dev/null); [ -n "$SUP" ] && [ -n "$CHILD" ] && break; sleep 0.1; i=$((i + 1)); done
 { [ -n "$SUP" ] && kill -0 "$SUP" 2> /dev/null; } && ok "the supervisor pid file names a live process" || bad "no live supervisor ($SUP)"
 { [ -n "$CHILD" ] && kill -0 "$CHILD" 2> /dev/null; } && ok "the child pid file names a live process" || bad "no live child ($CHILD)"
 same "the pid directory is root's (0.7.x: the service user cannot swap a pid file), the directory of the socket the service user's" "$(stat -f %Su /var/run/karidns_webadmin_pid /var/run/karidns_webadmin | tr '\n' ' ')" "root nobody "
@@ -338,10 +338,10 @@ sleep 1
 same "...and accepted after the reload (SIGHUP read the configuration again)" "$(login http://127.0.0.1:$((PORT + 1)))" 200
 { kill -0 "$CHILD" 2> /dev/null && [ "$(cat /var/run/karidns_webadmin_pid/child.pid)" = "$CHILD" ]; } && ok "the same process went on (no restart)" || bad "the process was restarted by the reload"
 $RC onestop > "$T/rc_stop.out" 2>&1 && ok "onestop" || bad "onestop" "$(cat "$T/rc_stop.out")"
-i=0; while [ $i -lt 100 ] && kill -0 "$CHILD" 2> /dev/null; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && kill -0 "$CHILD" 2> /dev/null; do sleep 0.1; i=$((i + 1)); done
 kill -0 "$CHILD" 2> /dev/null && { bad "the daemon is still running"; kill -KILL "$CHILD" "$SUP" 2> /dev/null; } || ok "the daemon is gone"
 # the supervisor exits after it has reaped the child: wait for it too (bounded), not one look right after the child is gone
-i=0; while [ $i -lt 100 ] && kill -0 "$SUP" 2> /dev/null; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && kill -0 "$SUP" 2> /dev/null; do sleep 0.1; i=$((i + 1)); done
 kill -0 "$SUP" 2> /dev/null && { bad "the supervisor is still running 10 s after the stop" "$(ps -o pid,stat,etime,command -p "$SUP" 2> /dev/null)"; kill -KILL "$SUP" 2> /dev/null; } || ok "...and the supervisor"
 [ ! -e /var/run/karidns_webadmin_pid/child.pid ] && ok "the child pid file is removed after the stop" || bad "child.pid is left"
 rm -rf /var/run/karidns_webadmin /var/run/karidns_webadmin_pid

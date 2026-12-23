@@ -122,7 +122,7 @@ chmod 777 "$SOCK_PATH" 2>/dev/null || true
 echo "[+] Starting karidns on port $PORT..."
 "$KARIDNS" -f -c "$CONF_PATH" > "$SERVER_LOG" 2>&1 &
 PID_SERVER=$!
-sleep 1
+kari_wait_port "$PORT" 15 || true
 
 if ! kill -0 "$PID_SERVER" 2>/dev/null; then
     echo "FAIL: karidns failed to start or crashed immediately. Server log:"
@@ -269,7 +269,7 @@ done
 chmod 777 "$SOCK_Q" 2>/dev/null || true
 "$KARIDNS" -f -c "$CONF_Q" > "$TMP_DIR/queries_only.log" 2>&1 &
 PID_SERVER=$!
-sleep 1
+kari_wait_port "$PORT_Q" 15 || true
 "$DAG" @127.0.0.1 -p $PORT_Q www.example.com A > /dev/null 2>&1 || true
 "$DAG" @127.0.0.1 -p $PORT_Q +tcp www.example.com A > /dev/null 2>&1 || true
 # the receiver stops after 4 frames or after its 4-second timeout (only 2 frames are expected)

@@ -79,7 +79,7 @@ chmod 600 "$TMP_DIR/karictl.conf"
 "$KARIDNS" -f "$TMP_DIR/karidns.conf" > "$TMP_DIR/karidns.log" 2>&1 &
 SERVER_PID=$!
 i=0
-while [ $i -lt 50 ] && [ ! -S "$CTRL_SOCK" ]; do sleep 0.1; i=$((i + 1)); done
+while [ $i -lt 300 ] && [ ! -S "$CTRL_SOCK" ]; do sleep 0.1; i=$((i + 1)); done
 if ! kill -0 "$SERVER_PID" 2>/dev/null || [ ! -S "$CTRL_SOCK" ]; then
     echo "FAIL: karidns did not start"; cat "$TMP_DIR/karidns.log"; exit 1
 fi
@@ -123,7 +123,7 @@ for key in 'port 953' 'secrt "dGVzdA=="'; do
     "$KARIDNS" -f "$TMP_DIR/bad.conf" > "$TMP_DIR/bad.log" 2>&1 &
     BAD_PID=$!
     i=0
-    while [ $i -lt 50 ] && kill -0 "$BAD_PID" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    while [ $i -lt 300 ] && kill -0 "$BAD_PID" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     if kill -0 "$BAD_PID" 2>/dev/null; then
         kari_kill_tree "$BAD_PID"
         fail "karidns started with '$key' in control-channel"

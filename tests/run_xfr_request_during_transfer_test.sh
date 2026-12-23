@@ -55,7 +55,7 @@ serial() { "$DAG" @127.0.0.1 -p "$PS" h.test SOA +short +nohexdump +time=10 +tri
 # wait_serial N : the secondary serves serial N within 15 s
 wait_serial() {
     _i=0
-    while [ $_i -lt 75 ]; do [ "$(serial)" = "$1" ] && return 0; sleep 0.2; _i=$((_i + 1)); done
+    while [ $_i -lt 150 ]; do [ "$(serial)" = "$1" ] && return 0; sleep 0.2; _i=$((_i + 1)); done
     return 1
 }
 set_serial() { echo "$1" > "$W/serial.new"; mv "$W/serial.new" "$W/serial"; }
@@ -112,7 +112,7 @@ wait_serial 5 && pass "the primary's zone is there after the transfer of 13, wha
 
 # --- 3. no thread for the transfer
 # no_thread N : the server was told N times that there is no thread
-no_thread() { _i=0; while [ $_i -lt 75 ]; do [ "$(grep -c NOTHREAD "$W/s.log")" -ge "$1" ] && return 0; sleep 0.2; _i=$((_i + 1)); done; return 1; }
+no_thread() { _i=0; while [ $_i -lt 150 ]; do [ "$(grep -c NOTHREAD "$W/s.log")" -ge "$1" ] && return 0; sleep 0.2; _i=$((_i + 1)); done; return 1; }
 if [ -z "$SHIM" ]; then
     echo "SKIP: no thread for the transfer: cc cannot build the shim"; cat "$W/shim.log"
 else

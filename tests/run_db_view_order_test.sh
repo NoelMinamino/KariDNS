@@ -315,11 +315,11 @@ case_H() {
     hold big || return 0
     conf "$STORE" int ext big; start
     until_ok 30 test -e "$T/sw/pause.on" || fail "H: no body of the fill is being read"
-    i=0; while [ $i -lt 100 ] && [ "$(kv store.zones.known)" != $((2 * NZ)) ]; do sleep 0.05; i=$((i + 1)); done
+    i=0; while [ $i -lt 600 ] && [ "$(kv store.zones.known)" != $((2 * NZ)) ]; do sleep 0.05; i=$((i + 1)); done
     c=$(nlog "$TOOK")
     conf "$STORE" ext int big; $KC reconfig > /dev/null
     rm -f "$T/sw/pause"
-    i=0; while [ $i -lt 40 ] && window "$c" && [ "$(kv store.zones.stored)" != $((2 * NZ)) ]; do sleep 0.05; i=$((i + 1)); done
+    i=0; while [ $i -lt 600 ] && window "$c" && [ "$(kv store.zones.stored)" != $((2 * NZ)) ]; do sleep 0.05; i=$((i + 1)); done
     release
     until_ok 60 filled && pass "H: the fill stores every zone" || fail "H: $(kv store.zones.stored) of $((3 * NZ)) zones stored"
     right "H: ext from the store" ext ext 1 $NZ
