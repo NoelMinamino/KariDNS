@@ -71,6 +71,20 @@ out=$("$DQ" -r -d "$T/queries.txt" -T 0 2>&1 >/dev/null); rc=$?
 [ "$rc" -eq 2 ] && echo "$out" | grep -q "for --threads (1 to 256" || fail "-T 0 names the range (exit $rc: $out)"
 out=$("$DQ" -r -d "$T/queries.txt" -p 70000 2>&1 >/dev/null); rc=$?
 [ "$rc" -eq 2 ] && echo "$out" | grep -q "for --port (1 to 65535" || fail "-p 70000 names the range (exit $rc: $out)"
+# DNS over TLS (the runs: tests/run_dnsqps_tls_test.sh): what does not go together is refused, with the reason
+tls_bad() { # PATTERN option...
+    _p=$1; shift
+    out=$("$DQ" -r -d "$T/queries.txt" "$@" 2>&1 >/dev/null); rc=$?
+    [ "$rc" -eq 2 ] && echo "$out" | grep -q -- "$_p" || fail "dnsqps $*: exit $rc, expected 2 and '$_p' ($out)"
+}
+tls_bad "1.2 or 1.3" --tls --tls-min 1.1
+tls_bad "tls-ca .*no-such.pem" --tls --tls-ca "$T/no-such.pem" -N 1
+tls_bad "need --tls" --tls-insecure
+tls_bad "port 53" --tls -p 53
+tls_bad "stream sockets" --tls --io xdp
+tls_bad "stream sockets" --tls --io netmap
+tls_bad "no TLS" --tls --null-target
+tls_bad "udp, tcp or tls" --proto quic
 ok "help, version, usage errors"
 
 # ---------------------------------------------------------------- 2. the rc file and -r
@@ -191,6 +205,10 @@ grep -q 'TCP:                  one query per connection; connections made' "$T/t
 "$DQ" -r -z "$T/names.txt" --null-target +tcp +keepopen --pipeline 16 -N 20000 -T 2 -c 4 --json > "$T/t2.json" 2>"$T/t2.err"; rc=$?
 d=$(jnum completed < "$T/t2.json")
 [ "$rc" -eq 0 ] && [ "${d:-0}" -ge 19000 ] 2>/dev/null && grep -q '"keepopen":true,"pipeline":16' "$T/t2.json" || fail "+tcp +keepopen --pipeline 16: exit $rc, completed ${d:-?} ($(head -1 "$T/t2.err"))"
+# --queries-per-conn: 1000 queries, 50 on a connection: 20 connections, of which the first 2 are made before the run; none is lost
+"$DQ" -r -z "$T/names.txt" --null-target +tcp +keepopen --pipeline 4 --queries-per-conn 50 -N 1000 -T 1 -c 2 --json > "$T/t7.json" 2>"$T/t7.err"; rc=$?
+d=$(jnum completed < "$T/t7.json"); cn=$(jnum connects < "$T/t7.json")
+[ "$rc" -eq 0 ] && [ "${d:-0}" -eq 1000 ] && [ "${cn:-0}" -ge 17 ] && [ "${cn:-0}" -le 21 ] || fail "--queries-per-conn 50: exit $rc, completed ${d:-?} of 1000, connects ${cn:-?} ($(head -1 "$T/t7.err"))"
 # open loop over TCP: the rate is kept.  The token bucket of a worker holds max(2 * batch, rate / 100) tokens: 128 at -B 64 and 2000/s, 64 ms of the schedule.  Tokens earned in a
 # longer stall are lost (a late worker does not send a burst), so a run on a shared host (a sanitizer build on a macOS runner; 6 busy loops on a 6 CPU host gave 2717..2921 of 3000)
 # sends fewer than the 3000 when the worker was off the CPU for longer than the bucket.  The lower bound is two thirds: it still finds a rate that is not kept.  The 5000 qps check
@@ -240,6 +258,9 @@ t0=$(date +%s)
 t1=$(date +%s)
 wait "$TREFL3" 2>/dev/null
 [ "$((t1 - t0))" -le 20 ] && grep -q 'giving up' "$T/t5.err" || fail "a TCP server that goes away: the run took $((t1 - t0)) s, message: $(head -1 "$T/t5.err")"
+# a server that speaks no TLS: the TCP reflector waits for the rest of what it takes for a long message
+out=$("$DQ" -r -s 127.0.0.1 -p "$PORT" -z "$T/names.txt" --tls --tls-insecure -N 5 -t 0.5 2>&1 >/dev/null); rc=$?
+[ "$rc" -eq 2 ] && echo "$out" | grep -q 'no TLS session with the server' || fail "--tls with a server without TLS: exit $rc ($out)"
 # the refusals
 out=$("$DQ" -r -d "$T/queries.txt" +tcp --io netmap 2>&1 >/dev/null); rc=$?
 [ "$rc" -eq 2 ] && echo "$out" | grep -q '+tcp runs on stream sockets' || fail "+tcp with --io netmap: exit $rc ($out)"

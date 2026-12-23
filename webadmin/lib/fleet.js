@@ -23,6 +23,8 @@ const MAX_ZONES = 10000;                          // zones of one server that ar
 const MAX_COMPARED = 100000;                      // zones of all servers together that are compared
 const MAX_DRIFT = 200;                            // disagreements an answer lists ...
 const MAX_ROW = 10;                               // ... and servers in one of them
+const QUICK_MS = 1000;                            // a server that answers within this time is asked before the others
+const FORGET_MS = 3600000;                        // how long it is remembered when a server was asked
 
 // ---------------------------------------------------------------------------------------------------------------------------------- the list
 const ID = { type: 'string', min: 1, max: 32, re: /^[a-z0-9][a-z0-9_-]*$/, reText: 'lower case letters, digits, "-" and "_" are expected' };
@@ -129,7 +131,7 @@ function zonesOf(rows) {
   return { zones, all };
 }
 
-// The data of a status answer { status, store, alerts, rows, next_cursor } -> what is kept of it.  zones is null when the server gave no list of zones that can be read: it
+// The data of a status answer { status, store, alerts, rows, whole (false: there are more zones than rows) } -> what is kept of it.  zones is null when the server gave no list of zones that can be read: it
 // is then compared with nobody, which is another thing than a server without zones.  complete: the list is whole, so what is not in it is not on the server.
 export function statusData(data) {
   const d = data ?? {};
@@ -137,7 +139,7 @@ export function statusData(data) {
   const zones = list && (list.zones.size || !d.rows.length) ? list.zones : null;
   return {
     status: flat(d.status), store: flat(d.store), alerts: (Array.isArray(d.alerts) ? d.alerts : []).slice(0, 50).map((a) => (typeof a === 'string' ? { text: text(a) } : flat(a, 8))),
-    zones, complete: zones !== null && list.all && !d.next_cursor,
+    zones, complete: zones !== null && list.all && d.whole !== false,
   };
 }
 
@@ -219,8 +221,8 @@ export class Fleet {
     // more, and a question starts no earlier than shareMs after the one before.
     this.shareMs = 1000;
     this.asks = new Map();                         // keyOf(server) -> { answer: a promise, waiting: how many, stop: an AbortController, done }
-    this.asked = new Map();                        // keyOf(server) -> when it was asked last (performance.now())
-    this.startMs = 40000;                          // an action starts within this time or never, POST /fleet/status ends: the page waits 60 seconds for an answer
+    this.asked = new Map();                        // keyOf(server) -> { at: when it was asked last (performance.now()), quick: it answered in less than QUICK_MS }, the oldest first
+    this.startMs = 40000;                          // an action starts within this time or never, and a round of questions ends: the page waits 60 seconds for an answer
   }
 
   seal(servers) {
@@ -304,20 +306,34 @@ export class Fleet {
   }
 
   async #question(key, server, signal) {
-    const pause = (this.asked.get(key) ?? -Infinity) + this.shareMs - performance.now();
+    const pause = (this.asked.get(key)?.at ?? -Infinity) + this.shareMs - performance.now();
     if (pause > 0) await sleep(pause, undefined, { signal }).catch(() => {});             // (given up: callServer says so)
+    const mine = { at: 0, quick: this.asked.get(key)?.quick ?? false };
     const onStart = () => {
-      const now = performance.now();
-      for (const [k, t] of this.asked) if (t + this.shareMs <= now) this.asked.delete(k);
-      this.asked.set(key, now);
+      mine.at = performance.now();
+      for (const [k, { at }] of this.asked) {
+        if (at + FORGET_MS > mine.at) break;
+        this.asked.delete(k);
+      }
+      this.asked.delete(key);                       // (the last place in the order of the map)
+      this.asked.set(key, mine);
     };
     const { data, ...r } = await this.callServer(server, 'status', {}, { signal, onStart });
+    if (!signal.aborted) mine.quick = r.ok && performance.now() - mine.at < QUICK_MS;
     return r.ok ? { ...r, known: statusData(data) } : r;
   }
 
-  // the state of every server of the list that may be asked, and whether their zones agree
-  async status(servers, { signal } = {}) {
-    const asked = servers.filter((s) => s.rights.includes('status'));
+  // The order of the questions.  A round may end before every server had its turn, and each one that does not answer costs a place for the whole time limit.  So those that
+  // answered quickly last time come first (they cost little), then the others, the one that has waited longest first: whoever had no turn now has it in one of the next rounds.
+  #inTurn(servers) {
+    const of = new Map(servers.map((s) => [s, this.asked.get(keyOf(s)) ?? { at: -Infinity, quick: false }]));
+    return [...servers].sort((a, b) => of.get(b).quick - of.get(a).quick || (of.get(a).at < of.get(b).at ? -1 : of.get(a).at > of.get(b).at ? 1 : 0));
+  }
+
+  // the state of every server of the list that may be asked, and whether their zones agree; after startMs with what is known by then
+  async status(servers, { signal: gone } = {}) {
+    const signal = AbortSignal.any([AbortSignal.timeout(this.startMs), ...(gone ? [gone] : [])]);
+    const asked = this.#inTurn(servers.filter((s) => s.rights.includes('status')));
     const answers = await bounded(asked, this.concurrency, (s) => this.#state(s, signal));
     const compared = [];
     const byId = new Map(asked.map((s, i) => {
@@ -374,7 +390,8 @@ function rightDenied(ids, command) {
 // `karidns-ctrl call`: JSON lines in, JSON lines out; every request to a server goes in one run, because each run is a handshake.  The profile of the server (its address and
 // pinned key) is a secret of the list: the program reads it from descriptor 3, and it is never in argv, in the environment or in a file.
 const REQUESTS = {
-  status: () => ['status', 'store', 'dbstatus', 'obspage'].map((op) => ({ op })),
+  // (all: the program follows the pages of 128 zones itself, in the one session)
+  status: () => [{ op: 'status' }, { op: 'store' }, { op: 'dbstatus' }, { op: 'obspage', all: true, limit: MAX_ZONES }],
   reload: ({ zone, view }) => [zone ? { op: 'reload-zone', zone, view } : { op: 'reload' }],
   reconfig: () => [{ op: 'reconfig' }],
   retransfer: ({ zone, view }) => [{ op: 'retransfer', zone, view }],
@@ -392,15 +409,25 @@ export function ctrlInvocation(server, requests, { stateDir, timeoutMs }) {
   };
 }
 
-// the lines of the answer by id; a line that is no answer is left out
+// the lines of the answer: id -> [line], in their order; a line that is no answer is left out
 function answersOf(stdout) {
   const out = new Map();
   for (const line of stdout.split('\n')) {
     let o = null;
     try { o = JSON.parse(line); } catch { /* not an answer */ }
-    if (isObject(o) && typeof o.id === 'string' && STATUSES.has(o.status)) out.set(o.id, o);
+    if (isObject(o) && typeof o.id === 'string' && STATUSES.has(o.status)) (out.get(o.id) ?? out.set(o.id, []).get(o.id)).push(o);
   }
   return out;
+}
+
+// The pages of an obspage with `all`: a line for each, `more` on all but the last, which has the status of the whole -> { rows, whole, status }.  The rows of the pages that
+// came are kept when the end is missing (the time was over, the zones were loaded again meanwhile: precondition), but then the list is not whole.
+function pagesOf(lines, none) {
+  const n = lines.findIndex((o) => o.more !== true);
+  const pages = (n < 0 ? lines : lines.slice(0, n + 1)).filter((o) => o.status === 'ok' || o.more === true);
+  const last = n < 0 ? none : lines[n];
+  const lists = pages.map((o) => o.data?.rows).filter(Array.isArray);
+  return { rows: lists.length ? lists.flat() : undefined, whole: last.status === 'ok' && lists.length === pages.length && !last.data?.next_cursor, status: last.status };
 }
 
 export function ctrlAdapter({ run, file, stateDir }) {
@@ -408,20 +435,23 @@ export function ctrlAdapter({ run, file, stateDir }) {
     async call(server, command, args, { signal, timeoutMs }) {
       const requests = REQUESTS[command](args);
       const { argv, input, fd3 } = ctrlInvocation(server, requests, { stateDir, timeoutMs });
-      const r = await run(file, argv, { input, fd3, signal, timeoutMs: timeoutMs + GRACE_MS, maxOutput: 8 << 20 });
+      const r = await run(file, argv, { input, fd3, signal, timeoutMs: timeoutMs + GRACE_MS, maxOutput: 16 << 20 });
       if (r.spawnError) throw new ApiError(503, 'fleet-unavailable', 'karidns-ctrl is not installed on this host or cannot be run (the setting karidns-ctrl)');
-      // (status 2: a mistake of ours or of this host, found before anything was sent.  9: no session, so nothing was sent either)
-      if (r.code === 2) return { ok: false, code: 'error', message: 'karidns-ctrl refused the call (status 2): nothing was sent' };
+      // (status 2 without a line: a mistake of ours or of this host, found before anything was sent.  With one it came later, and what is said and not said counts as always.
+      // 9: no session, so nothing was sent either)
+      if (r.code === 2 && !r.stdout.trim()) return { ok: false, code: 'error', message: 'karidns-ctrl refused the call (status 2): nothing was sent' };
       const got = answersOf(r.stdout);
       // a line that is not there or cannot be read: nobody knows what the server did
       const none = r.code === 9 ? { status: 'no-answer' } : { status: 'lost', text: 'karidns-ctrl gave no answer that can be read: what the server did is not known' };
-      const [first, ...more] = requests.map((_, i) => got.get(String(i + 1)) ?? none);
+      const [first, ...others] = requests.map((_, i) => got.get(String(i + 1))?.find((o) => o.more !== true) ?? none);
       const said = { code: first.status, message: first.text };
       if (command !== 'status') return { ok: first.status === 'ok' || first.status === 'postponed', ...said };
       if (first.status !== 'ok') return { ok: false, ...said };
-      const [status, store, db, page] = [first, ...more].map((o) => (o.status === 'ok' && isObject(o.data) ? o.data : null));
-      const alerts = Object.entries({ status, store, obspage: Array.isArray(page?.rows) ? page : null }).filter(([, d]) => !d).map(([op]) => `no answer that can be read to ${op}`);
-      return { ok: true, data: { status: { ...status, ...(db ? { db: db.state } : {}) }, store, alerts, rows: page?.rows, next_cursor: page?.next_cursor } };
+      const [status, store, db] = [first, ...others].map((o) => (o.status === 'ok' && isObject(o.data) ? o.data : null));
+      const { rows, whole, status: end } = pagesOf(got.get(String(requests.length)) ?? [], none);
+      const alerts = Object.entries({ status, store, obspage: rows }).filter(([, d]) => !d).map(([op]) => `no answer that can be read to ${op}`);
+      if (rows && end !== 'ok') alerts.push(`the list of zones ended early (${end})`);
+      return { ok: true, data: { status: { ...status, ...(db ? { db: db.state } : {}) }, store, alerts, rows, whole } };
     },
   };
 }

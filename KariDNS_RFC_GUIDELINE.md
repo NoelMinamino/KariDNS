@@ -152,11 +152,11 @@ Legend:
 
 | RFC | Title | Status | Notes |
 |---|---|---|---|
-| RFC 7858 | Specification for DNS over Transport Layer Security (TLS) (DoT) | ➖ N/A (Server) / ✅ Full (Client `dag`) | Server does not terminate DoT directly (Capsicum separation). `dag` client natively supports DoT (`+tls`, `+tls-ca`, `+tls-hostname`, `+tls-certfile`, `+tls-keyfile`) |
+| RFC 7858 | Specification for DNS over Transport Layer Security (TLS) (DoT) | ➖ N/A (Server) / ✅ Full (Client `dag`) | Server does not terminate DoT directly (Capsicum separation). `dnsqps --tls` measures a DoT server. `dag` client natively supports DoT (`+tls`, `+tls-ca`, `+tls-hostname`, `+tls-certfile`, `+tls-keyfile`) |
 | RFC 8484 | DNS over HTTPS (DoH) | ➖ N/A (Server) / 🟡 Partial (Client `dag`) | Server does not terminate DoH directly. `dag` supports DoH (`+https`, `+https-get`, `+https-post`, `+http-plain`) over HTTP/1.1 (§5.2 recommends HTTP/2, which `dig` uses), with a random message ID like `dig` (§4.1 recommends 0) |
 | RFC 9250 | DNS over Dedicated QUIC Connections (DoQ) | ➖ N/A | Out of scope given the current authoritative-server design |
 | RFC 9498 | The GNU Name System | ➖ N/A | An alternative name system outside the DNS; not a target of a DNS server |
-| RFC 7830 | The EDNS(0) Padding Option | ❌ No (Server) / ✅ Full (Client `dag`) | Server does not pad responses. `dag` client supports sending and displaying EDNS padding (`+padding=N`) |
+| RFC 7830 | The EDNS(0) Padding Option | ❌ No (Server) / ✅ Full (Client `dag`) | Server does not pad responses. `dag` client supports sending and displaying EDNS padding (`+padding=N`); `dnsqps` sends it (`+padding=N`, 128 with `--tls`) |
 | RFC 8020 | NXDOMAIN: There Really Is Nothing Underneath | ➖ N/A | Recursive-resolver caching guidance; does not apply to an authoritative server |
 | RFC 9156 | DNS Query Name Minimisation to Improve Privacy | ➖ N/A (Server) / ✅ Full (Client `dag +trace2 +qmin`) | Obsoletes RFC 7816. Recursive-resolver upstream query minimization; authoritative servers handle minimized queries transparently. `dag +trace2` can minimise its own iterative queries (`+qmin` / `+qmin=ns`, `tools/dag/dag_iter.c`) |
 | RFC 9499 | DNS Terminology | ➖ N/A | Glossary; not an implementation target. Obsoletes RFC 8499 (which obsoleted RFC 7719) |

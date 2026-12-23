@@ -37,6 +37,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (dq_parse_args(&c, argc, argv, err, sizeof err) == 0) dq_cfg_check(&c, err, sizeof err);
 
     dq_cfg_default(&c);
+    if (size & 1) {   /* the query file of a DNS over TLS run: the lines take the padding of the run */
+        c.qo.tls = true;
+        c.qfile[0] = 'q';
+        dq_cfg_check(&c, err, sizeof err);
+    }
     dq_qtab_t t;
     char *copy = malloc(size + 1);
     if (copy) {

@@ -6,6 +6,7 @@
  *   dnsqps_frame.c  Ethernet / ARP / IPv4 / IPv6 / UDP frames for the kernel-bypass paths (portable, no I/O)
  *   dnsqps_io.c     the I/O interface, the sendto and sendmmsg paths, the loopback reflector
  *   dnsqps_tcp.c    DNS over TCP (RFC 7766): the connections, the TCP reflector
+ *   dnsqps_tls.c    the TLS client of DNS over TLS (RFC 7858), under those connections (dnsqps_tls.h)
  *   dnsqps_xdp.c    AF_XDP (Linux, libxdp)        dnsqps_netmap.c  netmap (FreeBSD)
  *   dnsqps_agent.c  the options and the result an agent and a controller exchange
  * Shared with dnsherd, in tools/common/: dq_plat (clock, threads, sockets), dq_text (text parsers), dq_resp (the parser of an answer, untrusted input), dq_hist (the
@@ -44,6 +45,8 @@ const char *dns_rcode_name(unsigned rcode);
 /* ---------------------------------------------------------------- query options (dig-style) */
 typedef struct {
     bool tcp, keepopen;   /* +tcp / +vc: the queries go over TCP, one per connection; +keepopen: the connections stay and carry many (the whole run, not one query: not in a query-file line) */
+    bool tls;             /* --tls / +tls: DNS over TLS, the whole run too; it is TCP (dq_cfg_check() sets tcp) */
+    bool pad_set, noedns_set;   /* +padding / +nopadding, +noedns were given: --tls does not turn padding on by itself then */
     bool edns, dnssec, nsid, cookie, cookie_rand, cookie_set, rd, cd, ad, aa, subnet;   /* cookie_rand: a new client cookie per query; cookie_set: cookie_val was given (+cookie=HEX) */
     uint16_t bufsize, padding, qclass;
     uint8_t opcode, sn_family, sn_prefix;
@@ -74,10 +77,15 @@ typedef struct {
     char server[256], bind[64], qfile[512], zfile[512], reflect[128];
     char qtypes[128], iface[64], src_mac[24], next_hop_mac[24], next_hop[64], xdp_mode[8];
     int port;
+    bool port_set;                /* -p was given (else --tls takes port 853) */
+    char tls_ca[512], tls_sni[256];   /* --tls-ca FILE, --tls-sni NAME ("" = the system's anchors, the server as it was given) */
+    bool tls_insecure, tls_no_resume, tls_opt;   /* tls_opt: an option that means nothing without --tls was given */
+    unsigned tls_min;             /* --tls-min: 12, 13 (0 = 1.2) */
     double duration, timeout, interval, zipf, miss;
     uint64_t runs, count, rate, inflight, seed;
     unsigned threads, sockets, batch, miss_pool, queue, sport_base, cpu_base, frame_mem_mb;
     unsigned pipeline;            /* --pipeline N: queries outstanding per TCP connection (+tcp +keepopen; default 1) */
+    uint64_t queries_per_conn;    /* --queries-per-conn N: a kept connection is closed after N queries (+tcp +keepopen; 0 = never) */
     unsigned reflect_close_after; /* --reflect-close-after N: the TCP reflector closes a connection after N answers (0 = never; for tests) */
     dq_srcpfx_t srcpfx;           /* -b with a /LEN */
     bool allow_any_source;
@@ -156,6 +164,7 @@ typedef struct { uint8_t *buf; uint64_t *off; size_t n; uint64_t bytes; } dq_pf_
 /* ---------------------------------------------------------------- statistics */
 typedef struct {
     uint64_t connects, connect_fails, resets, server_closes, short_reads, conn_sum_ns, conn_cnt, conn_max_ns;   /* TCP: connections made, refused or timed out, reset (RST), closed by the server, closed in the middle of an answer; the time of the connects */
+    uint64_t tls_handshakes, tls_resumed, tls_errors, tls_full_sum_ns, tls_res_sum_ns, tls_max_ns;   /* TLS: handshakes finished (tls_resumed of them with a saved session), handshakes and connections that failed in TLS; the time of the full and of the resumed ones, the longest */
     uint64_t sent, completed, lost, malformed, unmatched, foreign, send_errs, recv_errs, sent_bytes, recv_bytes, truncated;   /* truncated: completed answers with TC=1 (an RRL slip, an answer too big for UDP) */
     uint64_t rcode[DQ_NRCODE];
 } dq_counts_t;
@@ -175,6 +184,7 @@ typedef struct {
     bool sink;
     bool tcp, keepopen;          /* TCP: the queries went over connections (one per query, or kept) */
     unsigned pipeline;
+    bool tls, tls_resume;        /* DNS over TLS; with resumption */
 } dq_report_t;
 
 /* The query IDs of one socket (channel): a slot per 16-bit ID, holding the time the query was sent (0 = free).  A query is given the next free slot, so a lost
@@ -287,7 +297,7 @@ typedef struct {
     void (*close)(dq_io_t *io);
     /* the raw paths: send pre-built frames instead of send() (NULL on the socket paths) */
     int (*send_frames)(dq_io_t *io, unsigned chan, const dq_fsend_t *p, unsigned n);
-    /* what the kernel gave the path (xdp: the attach mode and copy or zero-copy; netmap: the rings and slots), for the status line; false when it is not what was asked (NULL: nothing to say) */
+    /* what the kernel gave the path (xdp: the attach mode and copy or zero-copy; netmap: the rings and slots; tls: what the handshake agreed on), for the status line; false when it is not what was asked (NULL: nothing to say) */
     bool (*describe)(dq_io_t *io, char *buf, size_t len);
     /* TCP only (NULL on the datagram paths): the first channel from start on (round the ring) that can take a query now (connected, not busy), -1 when none, -2 when the path cannot go on (no connection for a whole timeout) */
     int (*pick)(dq_io_t *io, unsigned start);
@@ -298,7 +308,7 @@ typedef struct {
     void (*bind)(dq_io_t *io, dq_chan_t *chans, void (*drop)(void *ctx, unsigned chan), void *ctx);
 } dq_io_ops_t;
 
-extern const dq_io_ops_t dq_io_sendto, dq_io_mmsg, dq_io_xdp, dq_io_netmap, dq_io_tcp;
+extern const dq_io_ops_t dq_io_sendto, dq_io_mmsg, dq_io_xdp, dq_io_netmap, dq_io_tcp, dq_io_tls;
 /* the path for cfg->io: ops for a mode (NULL = not available here, why in *why) */
 const dq_io_ops_t *dq_io_for(int mode, const char **why);
 /* the loopback reflector (--null-target, --reflect): answers every datagram it gets with QR set; runs until *stop */

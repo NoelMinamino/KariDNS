@@ -76,10 +76,7 @@ export async function exportList(ctx) {
 // POST /fleet/status {sealed}
 export async function status(ctx) {
   const b = body(ctx, { sealed: NEEDED });
-  // (many servers that do not answer: what is known by then is an answer in time for the page, which waits 60 seconds)
-  const { fleet } = ctx.app;
-  const signal = AbortSignal.any([gone(ctx), AbortSignal.timeout(fleet.startMs)]);
-  return fleet.withList(b.sealed, (servers) => fleet.status(servers, { signal }));
+  return ctx.app.fleet.withList(b.sealed, (servers) => ctx.app.fleet.status(servers, { signal: gone(ctx) }));
 }
 
 // POST /fleet/exec {sealed, servers: [ids], action, zone, view}
