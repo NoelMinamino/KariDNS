@@ -2072,6 +2072,8 @@ tcp_stream_ctx_t *tcp_ctx_alloc(void) {
       tcp_stream_ctx_t *c = &g_tcp_pool[top - 1];
       memset(c, 0, offsetof(tcp_stream_ctx_t, buf));
       c->gen++;                         /* (kept across the memset: it sits behind buf) */
+      c->st.slot = top - 1;
+      c->st.slot_gen = c->gen;
       return c;
     }
   }
@@ -2129,9 +2131,9 @@ static _Thread_local park_table_t *t_park_tbl;
 static void tcp_client_close(int kq, int client_fd, tcp_stream_ctx_t *ctx_tcp,
                              struct kevent *ev_list, int from, int n_events) {
   struct kevent ev_del[2];
-  if (ctx_tcp->parked) {
-    if (t_park_tbl) (void)park_cancel_tcp(t_park_tbl, ctx_tcp->park_idx, ctx_tcp->park_gen);
-    ctx_tcp->parked = false;
+  if (ctx_tcp->st.parked) {
+    if (t_park_tbl) (void)park_cancel_msg(t_park_tbl, ctx_tcp->st.park_idx, ctx_tcp->st.park_gen);
+    ctx_tcp->st.parked = false;
   }
   /* READ を先に: 期限切れで消えた ONESHOT タイマーの削除が失敗しても READ は外れる */
   EV_SET(&ev_del[0], client_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
@@ -2212,13 +2214,7 @@ static void tcp_drop_message(tcp_stream_ctx_t *c) {
   c->state = TCP_STATE_READ_LEN;
   c->accumulated = 0;
   c->msg_len = 0;
-  c->resume_len = 0;
-  c->park_deadline_ms = 0;
-  c->not_ready_now = false;
-  c->lookup_failed = false;
-  c->expired = 0;
-  c->lookup_respark = false;
-  c->drop_now = false;
+  msg_state_reset(&c->st);
 }
 
 /* The request that was parked is run again (park_service()): a 1 ms timer whose event takes the connection from the top of the loop.  The timer of the idle deadline of the message before is still in
@@ -3941,7 +3937,7 @@ static park_plan_t park_plan(const park_table_t *pt, const view_snapshot_t *view
   return p;
 }
 
-/* The request that goes with a parked entry (the entry `pi` of the worker's table, just made by park_udp() / park_tcp()), by what park_plan() said:
+/* The request that goes with a parked entry (the entry `pi` of the worker's table, just made by park_udp() / park_msg()), by what park_plan() said:
  *   attach  a stored zone that is not in memory: the zone's id in the store goes to the store threads, one request for the zone across the workers (park_att_claim(): the first worker asks,
  *           the others join and are woken by the same attach); a zone the lookup could not name (its cell was being written) is asked for by name;
  *   else    a database zone: the fetch request to the ingest thread (claimed or not, by the gate).
@@ -4503,23 +4499,21 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
             }
 }
 
-/* What the ingest thread said (a zone is there, or the fetch failed), the deadlines, and then every parked query that is done: a UDP request is
- * put through udp_one() again exactly as if it had just come in (w->woken: its old deadline, no new fetch; w->not_ready: answer "not ready"),
- * a TCP connection is given a short timer whose event runs its request again from the top of the connection loop.  Only the worker calls it. */
-STATIC_TEST void park_service(udp_pass_t *w, int kq) {
-  park_table_t *t = w->park;
-  park_wake_ring_t *ring = park_wake_ring(w->worker_idx);
-  if (t->nwait == 0 && t->nready == 0 && !(ring && park_wake_pending(ring))) return;     /* nothing is parked and nobody said anything: no clock, no exchange */
+/* What the ingest thread said (a zone is there, or the fetch failed), and the deadlines, for the park table of thread widx.  true: there are entries that are done (park_next_done()); how each is run
+ * again is its owner's (park_service()) */
+static bool park_collect(park_table_t *t, int widx, uint32_t park_timeout_ms) {
+  park_wake_ring_t *ring = park_wake_ring(widx);
+  if (t->nwait == 0 && t->nready == 0 && !(ring && park_wake_pending(ring))) return false;     /* nothing is parked and nobody said anything: no clock, no exchange */
   park_key_t k;
   while (ring && park_wake_pop(ring, &k)) {
     if (k.ask == 1) {                                   /* 0.7 store: no shared slot was free to ask the ingest thread: this worker asks from its own ring, the queries stay parked */
-      const uint32_t n = park_ask_fetch_key(t, w->worker_idx, k.key, dns_mono_ms() + (int64_t)w->park_timeout_ms);
+      const uint32_t n = park_ask_fetch_key(t, widx, k.key, dns_mono_ms() + (int64_t)park_timeout_ms);
       for (uint32_t i = 0; i < n; i++) store_status_note_cold(0, STORE_COLD_FETCH);
     } else if (k.ask == 2) {                            /* the attach of a zone id failed and has no name: the queries that wait for the id ask for their zones */
-      const uint32_t n = park_ask_fetch_zid(t, w->worker_idx, k.key, dns_mono_ms() + (int64_t)w->park_timeout_ms);
+      const uint32_t n = park_ask_fetch_zid(t, widx, k.key, dns_mono_ms() + (int64_t)park_timeout_ms);
       for (uint32_t i = 0; i < n; i++) store_status_note_cold(0, STORE_COLD_FETCH);
     } else if (k.retry) {                                      /* 0.7 store S2: the attach did not work, or the zone is on its way by another route; the queries wait for it the park-timeout */
-      uint32_t n = park_retry_key(t, k.key, dns_mono_ms() + (int64_t)w->park_timeout_ms);
+      uint32_t n = park_retry_key(t, k.key, dns_mono_ms() + (int64_t)park_timeout_ms);
       if (k.fetch)                                      /* (only a read from the database counts as one: a zone that another attach or fetch has is waited for) */
         for (uint32_t i = 0; i < n; i++) store_status_note_cold(0, STORE_COLD_FETCH);
     } else if (k.ask == PARK_ASK_DROP) {                  /* 0.7: the ingest thread dropped the lookup, or the fetch, that they wait for (its queue was full, or it waited too long): they are dropped (below) */
@@ -4532,8 +4526,16 @@ STATIC_TEST void park_service(udp_pass_t *w, int kq) {
   }
   if (ring && park_wake_take_overflow(ring)) (void)park_wake_all(t);          /* a wake was lost: every query looks again */
   (void)park_expire(t, dns_mono_ms());
-  if (t->nunsent) park_ask_again(t, w->worker_idx);     /* the requests that a full ring refused */
-  if (t->nready == 0) return;
+  if (t->nunsent) park_ask_again(t, widx);     /* the requests that a full ring refused */
+  return t->nready != 0;
+}
+
+/* What the ingest thread said (a zone is there, or the fetch failed), the deadlines, and then every parked query that is done: a UDP request is
+ * put through udp_one() again exactly as if it had just come in (w->woken: its old deadline, no new fetch; w->not_ready: answer "not ready"),
+ * a TCP connection is given a short timer whose event runs its request again from the top of the connection loop.  Only the worker calls it. */
+STATIC_TEST void park_service(udp_pass_t *w, int kq) {
+  park_table_t *t = w->park;
+  if (!park_collect(t, w->worker_idx, w->park_timeout_ms)) return;
   park_entry_t *e;
   while ((e = park_next_done(t))) {
     bool timed_out = e->state == PARK_TIMEOUT;
@@ -4550,13 +4552,12 @@ STATIC_TEST void park_service(udp_pass_t *w, int kq) {
         park_release(t, e);
       } else {
         uint32_t idx = e->ctx_idx, gen = e->ctx_gen;
-        int fd = e->fd;
         park_release(t, e);
         tcp_stream_ctx_t *c = (g_tcp_pool && idx < MAX_TCP_CLIENTS) ? &g_tcp_pool[idx] : NULL;
-        if (c && c->gen == gen && c->parked) {          /* (a TCP query that is dropped is discarded and nothing is said; the connection stays open: the request is run again at once, discarded, and the next message is read) */
-          c->parked = false;
-          c->drop_now = true;
-          tcp_resume_start(kq, fd, c);
+        if (c && c->gen == gen && c->st.parked) {          /* (a TCP query that is dropped is discarded and nothing is said; the connection stays open: the request is run again at once, discarded, and the next message is read) */
+          c->st.parked = false;
+          c->st.drop_now = true;
+          tcp_resume_start(kq, c->fd, c);
         }
       }
       continue;
@@ -4592,18 +4593,17 @@ STATIC_TEST void park_service(udp_pass_t *w, int kq) {
       w->lookup_failed = false;
     } else {
       uint32_t idx = e->ctx_idx, gen = e->ctx_gen;
-      int fd = e->fd;
       const bool lookup_woken = e->lookup || e->cold;      /* (0.7: as the UDP side) */
       const bool lookup_failed = e->lookup && failed;
       park_release(t, e);
       tcp_stream_ctx_t *c = (g_tcp_pool && idx < MAX_TCP_CLIENTS) ? &g_tcp_pool[idx] : NULL;
-      if (c && c->gen == gen && c->parked) {                /* (the connection is still the one that parked) */
-        c->parked = false;
-        c->not_ready_now = timed_out || late;
-        c->expired = expired;
-        c->lookup_failed = lookup_failed;
-        c->lookup_respark = lookup_woken && !timed_out && !late;
-        tcp_resume_start(kq, fd, c);
+      if (c && c->gen == gen && c->st.parked) {                /* (the connection is still the one that parked) */
+        c->st.parked = false;
+        c->st.not_ready_now = timed_out || late;
+        c->st.expired = expired;
+        c->st.lookup_failed = lookup_failed;
+        c->st.lookup_respark = lookup_woken && !timed_out && !late;
+        tcp_resume_start(kq, c->fd, c);
       }
     }
   }
@@ -5308,46 +5308,53 @@ static void worker_tcp_close_all(int kq) {
     }
 }
 
-/* ---- one message of a TCP connection ----
- * tcp_msg_serve() is everything between a message that was read and what is sent for it: the question, the view, TSIG, the transfer checks, zones that are not in memory, logs, dnstap.  It
- * touches neither the socket nor the worker's kqueue (three exceptions: the zone-tcp-* options, which have to be set before the answer or the hand-over; the events of a connection that a
- * transfer thread takes over, which have to be gone before the thread starts; the descriptor in that thread's arguments); what is to be done with the connection is the value it returns. */
-typedef enum {
+/* ---- one message that did not come over UDP ----
+ * msg_serve() is everything between a message that was read and what is sent for it: the question, the view, TSIG, the transfer checks, zones that are not in memory, logs, dnstap.  One body
+ * for plain TCP (transport MSG_TCP) and DNS over TLS (MSG_TLS): transport is a compile-time constant at each call, so that neither has a branch for the other.
+ * What is to be done with the connection is the value it returns.  It touches the connection itself only for plain TCP, in three places where the order counts: the zone-tcp-* options have to
+ * be set before the answer or the hand-over; the events of a connection that a transfer thread takes over have to be gone before the thread starts, which gets the descriptor. */
+enum { MSG_TCP = 0, MSG_TLS };
+
+typedef enum {                       /*                                                                              DNS over TLS */
   MSG_ANSWER,                        /* the answer is in res_buf */
-  MSG_ANSWER_CLOSE,                  /* the same, and the connection is closed when it is out */
-  MSG_DROPPED,                       /* nothing is said; the next message is read */
-  MSG_PARKED,                        /* it waits for its zone (park_service()) */
+  MSG_ANSWER_CLOSE,                  /* the same; plain TCP closes the connection when it is out                    as MSG_ANSWER */
+  MSG_DROPPED,                       /* nothing is said; the next message is read.  The caller calls msg_state_reset(st)   the same */
+  MSG_PARKED,                        /* it waits for its zone, *st says how (park_msg())                            one *st for each query that waits */
   MSG_TAKEN,                         /* an asynchronous thread is to answer it: *task is filled in, the caller adds its connection and queues it */
-  MSG_XFER,                          /* a transfer thread runs and has the connection */
+  MSG_XFER,                          /* a transfer thread runs and has the connection                               never: transfers are refused */
   MSG_CLOSE                          /* the connection is closed: malformed, or no memory */
 } msg_out_t;
 
-/* What a message needs besides itself and its connection: the worker's state, and the flags of this turn's configuration */
+/* What a message needs besides itself and its client: the thread's state, and the flags of this turn's configuration */
 typedef struct {
   worker_ctx_t *ctx;
-  int kq;
   park_table_t *park;                /* NULL: no query is parked */
   uint32_t park_timeout_ms;
   uint8_t *res_buf;                  /* 65535 octets */
   compress_ctx_t *cc;
   bool qlog_enabled;
   uint32_t eff_max_qps;
+  int kq;                            /* plain TCP: the worker's kqueue and the connection */
+  tcp_stream_ctx_t *tcp;
 } msg_env_t;
 
 #define MSG_XFR_REFUSAL_MAX 1024     /* the longest refusal of a transfer */
 
-/* resumed: the message waited for its zone and comes back.  *answer_len: MSG_ANSWER and MSG_ANSWER_CLOSE only (> 0); *task: MSG_TAKEN only.  Always inlined: one caller, once per message */
-static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_env_t *env, tcp_stream_ctx_t *ctx_tcp, uint8_t *msg, const uint16_t msg_len, const bool resumed,
-                                                                     int *answer_len, async_io_task_t *task) {
+/* resumed: the message waited for its zone and comes back.  *answer_len: MSG_ANSWER and MSG_ANSWER_CLOSE only (> 0); *task: MSG_TAKEN only.  Always inlined: one call for each transport, once
+ * per message */
+static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t *env, const msg_peer_t *peer, msg_state_t *st, uint8_t *msg, const uint16_t msg_len, const bool resumed,
+                                                                 int *answer_len, async_io_task_t *task, const int transport) {
   worker_ctx_t *const ctx = env->ctx;
   park_table_t *const park = env->park;
   const bool park_on = park != NULL;
   const uint32_t park_timeout_ms = env->park_timeout_ms;
-  uint8_t *const tcp_res_buf = env->res_buf;
+  uint8_t *const res_buf = env->res_buf;
   compress_ctx_t *const cc = env->cc;
   const bool qlog_enabled = env->qlog_enabled;
   const uint32_t eff_max_qps = env->eff_max_qps;
-  const int kq = env->kq, client_fd = ctx_tcp->fd;
+  const bool is_tls = transport == MSG_TLS;
+  const uint8_t tap_proto = is_tls ? DNSTAP_PROTO_DOT : IPPROTO_TCP;
+  const park_kind_t park_kind = is_tls ? PARK_TLS : PARK_TCP;
 
   if (msg_len < DNS_HEADER_SIZE) {
     return MSG_CLOSE;
@@ -5356,11 +5363,11 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
   // [RFC 1035 §4.1.1 / RFC 5452] QR=1 (レスポンスパケット) の破棄
   if (msg_len >= DNS_HEADER_SIZE && (msg[2] & 0x80) != 0) {
     rcu_reader_enter(ctx);      /* submit_response_log() reads the configuration: inside a read section, like every other caller */
-    submit_response_log(LOG_ACT_DROP_MALFORMED, ctx_tcp->client_ip, 0, "<response-on-query-port>", 0, 0, 0, false, false);
+    submit_response_log(LOG_ACT_DROP_MALFORMED, peer->client_ip, 0, "<response-on-query-port>", 0, 0, 0, false, false);
     rcu_reader_exit(ctx);
     return MSG_CLOSE;
   }
-  if (__builtin_expect(ctx_tcp->drop_now, 0)) {      /* 0.7: park_service() dropped what this request waited for (counted there): it is discarded, the connection stays and the next message is read */
+  if (__builtin_expect(st->drop_now, 0)) {      /* 0.7: park_service() dropped what this request waited for (counted there): it is discarded, the connection stays and the next message is read */
     return MSG_DROPPED;
   }
   char qname[DNS_NAME_TEXT_SIZE];                /* (only the first octet: as for UDP, parse_query_question_fast() ends the name with a NUL) */
@@ -5373,7 +5380,7 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
                               &qtype, &qclass, &question_end);
   }
   /* the peer address was stored in the context when the connection was accepted: no getpeername() per query */
-  const struct sockaddr_storage client_addr = ctx_tcp->client_addr;
+  const struct sockaddr_storage client_addr = peer->client_addr;
   int client_port = 0;
   if (client_addr.ss_family == AF_INET)
     client_port = ntohs(((struct sockaddr_in *)&client_addr)->sin_port);
@@ -5400,12 +5407,12 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
   if (!resumed) {                     /* (a request that comes back after it was parked was counted and logged the first time) */
     atomic_fetch_add_explicit(&ctx->query_count, 1, memory_order_relaxed);
     if (qlog_enabled && !qlog_suspended(ctx, eff_max_qps)) {
-        write_query_log(ctx, &ctx_tcp->client_addr, ctx_tcp->client_len,
-                        qname, qclass, qtype, &(qlog_query_t){ msg, msg_len, question_end, ctx_tcp->client_ip }, IPPROTO_TCP, eff_max_qps);
+        write_query_log(ctx, &peer->client_addr, peer->client_len,
+                        qname, qclass, qtype, &(qlog_query_t){ msg, msg_len, question_end, peer->client_ip }, IPPROTO_TCP, eff_max_qps);
     }
-    write_dnstap_event(ctx, 1 /*AUTH_QUERY*/, msg, msg_len, &ctx_tcp->client_addr, ctx_tcp->client_len,
-                       ctx_tcp->has_server_addr ? &ctx_tcp->server_addr : NULL,
-                       ctx_tcp->has_server_addr, IPPROTO_TCP);
+    write_dnstap_event(ctx, 1 /*AUTH_QUERY*/, msg, msg_len, &peer->client_addr, peer->client_len,
+                       peer->has_server_addr ? &peer->server_addr : NULL,
+                       peer->has_server_addr, tap_proto);
   }
 
   zone_db_snapshot_t *snap = acquire_zone_snapshot();
@@ -5417,8 +5424,8 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
   query_pre_t pre;                    /* C1-c / C1-d: as udp_one(): the question once, and whether a TSIG RR is possible at all */
   query_pre_fill(&pre, msg, msg_len, qname);
   const bool no_tsig = query_no_tsig(msg, msg_len, &pre.qs);
-  (void)client_ip_note(&ctx_tcp->client_addr);
-  view_snapshot_t *xfr_view = select_view_req(snap, cfg, ctx_tcp->client_ip, &ctx_tcp->server_addr, msg, msg_len, no_tsig, &xfr_tsig, &xfr_tsig_done);
+  (void)client_ip_note(&peer->client_addr);
+  view_snapshot_t *xfr_view = select_view_req(snap, cfg, peer->client_ip, &peer->server_addr, msg, msg_len, no_tsig, &xfr_tsig, &xfr_tsig_done);
   const zone_config_t *zcfg = xfr_view
       ? find_zone_config_in_view(cfg, xfr_view->name, qname)
       : NULL;
@@ -5478,14 +5485,14 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
    * (AXFR/IXFR 用)、それ以外は QNAME を含む最も近いゾーンを引き直す。
    * どのゾーンにも指定がなければ検索自体を省く。AXFR ワーカーへ渡す前に
    * 適用しておくことで、転送スレッドもこの値で送信する。 */
-  if (cfg && (cfg->any_zone_tcp_opts || atomic_load_explicit(&g_db_zone_tcp_opts, memory_order_relaxed))) {
+  if (!is_tls && cfg && (cfg->any_zone_tcp_opts || atomic_load_explicit(&g_db_zone_tcp_opts, memory_order_relaxed))) {
     const zone_config_t *tcp_zcfg = zcfg;
     if (!tcp_zcfg && xfr_view) {
       zone_db_entry_t *tcp_entry = find_zone_in_view(xfr_view, qname);
       if (tcp_entry)
         tcp_zcfg = zone_entry_config(cfg, tcp_entry);
     }
-    apply_zone_tcp_opts(client_fd, ctx_tcp, tcp_zcfg);
+    apply_zone_tcp_opts(env->tcp->fd, env->tcp, tcp_zcfg);
   }
 
   if ((qtype == 252 || qtype == 251) && !is_synthetic_zone) {
@@ -5494,7 +5501,7 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
      * 拒否は REFUSED。応答は tsig_finish_response() で署名する (検証できた要求には同じ鍵で)。 */
     tsig_request_t tsig;
     if (xfr_tsig_done) tsig = xfr_tsig;
-    else tsig_check_request(cfg, xfr_view ? xfr_view->name : NULL, msg, msg_len, ctx_tcp->client_ip, &tsig);
+    else tsig_check_request(cfg, xfr_view ? xfr_view->name : NULL, msg, msg_len, peer->client_ip, &tsig);
     tsig_key_t *matched_key = (tsig.status == TSIG_REQ_VALID) ? tsig.key : NULL;
     /* A question section that does not parse (dns_question_section_ok()) is a FORMERR without OPT before everything else, for every client: BIND's
      * dns_message_parse() fails there, before the TSIG, the EDNS version, the zone and the ACL are looked at (the query engine does the same) */
@@ -5521,7 +5528,7 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
     if (zcfg && !q_bad && edns_err == EDNS_REQ_OK && !badvers && !tsig_bad) {
       /* allow-transfer のアドレスと鍵 (鍵名は DNS 名として比較 D-03)、zone の tsig-key、transfer-acl-match、
        * DB ゾーンの acl-ceiling は zone_transfer_acl_allows() が見る (dns_tsig_acl.c) */
-      allowed = zone_transfer_acl_allows_in_view(cfg, zcfg, xfr_view ? xfr_view->name : NULL, ctx_tcp->client_ip,
+      allowed = zone_transfer_acl_allows_in_view(cfg, zcfg, xfr_view ? xfr_view->name : NULL, peer->client_ip,
                                                  matched_key ? matched_key->name : NULL);
     }
     uint8_t tsig_mac[64]; /* >= EVP_MAX_MD_SIZE */
@@ -5550,7 +5557,11 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
         xfr_deny_limit = (uint32_t)shape;
       }
     }
-    if (allowed && (entry || xfr_nr)) {
+    if (is_tls && allowed) {               /* 0.8 A3: a transfer over TLS has rules of its own (RFC 9103), which this server does not have yet */
+      allowed = false;
+      xfr_deny = XD_TLS;
+    }
+    if (!is_tls && allowed && (entry || xfr_nr)) {
       /* transfers-out and max-transfer-time-out / max-transfer-idle-out (BIND 9.20), read before the configuration is released */
       uint32_t out_limit = xfr_cfg_limit(cfg, XL_TRANSFERS_OUT);
       xfr_eff_t out_eff;
@@ -5572,15 +5583,16 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
         }
 #endif
         if (args) {
+          const int client_fd = env->tcp->fd;
           args->client_fd = client_fd;
-          strncpy(args->client_ip, ctx_tcp->client_ip, INET6_ADDRSTRLEN - 1);
+          strncpy(args->client_ip, peer->client_ip, INET6_ADDRSTRLEN - 1);
           args->client_ip[INET6_ADDRSTRLEN - 1] = '\0';
           args->client_port = client_port;
-          memcpy(&args->client_addr, &ctx_tcp->client_addr, sizeof(ctx_tcp->client_addr));
-          args->client_len = ctx_tcp->client_len;
-          memcpy(&args->server_addr, &ctx_tcp->server_addr, sizeof(ctx_tcp->server_addr));
-          args->server_len = ctx_tcp->server_len;
-          args->has_server_addr = ctx_tcp->has_server_addr;
+          memcpy(&args->client_addr, &peer->client_addr, sizeof(peer->client_addr));
+          args->client_len = peer->client_len;
+          memcpy(&args->server_addr, &peer->server_addr, sizeof(peer->server_addr));
+          args->server_len = peer->server_len;
+          args->has_server_addr = peer->has_server_addr;
           strlcpy(args->qname, qname, sizeof(args->qname));
           args->qclass = qclass;
           args->qtype = qtype;
@@ -5628,7 +5640,7 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
           struct kevent ev_del_axfr[2];
           EV_SET(&ev_del_axfr[0], client_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
           EV_SET(&ev_del_axfr[1], client_fd, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
-          kevent(kq, ev_del_axfr, 2, NULL, 0, NULL);
+          kevent(env->kq, ev_del_axfr, 2, NULL, 0, NULL);
 
           pthread_t t;
           int t_err;
@@ -5663,19 +5675,19 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
        * that cannot be parsed or does not verify, the transfer ACL, else the zone is not ours */
       const int deny = xfr_deny ? xfr_deny : badvers ? XD_BADVERS : tsig.status == TSIG_REQ_FORMERR ? XD_TSIG_FORMERR
                      : tsig.status == TSIG_REQ_ERROR ? XD_TSIG_NOTAUTH : (!zcfg && !entry && !xfr_nr) ? XD_NOZONE : !allowed ? XD_ACL : XD_NOZONE;
-      xfr_log_denied(ctx_tcp->client_ip, client_port, qname, qclass, qtype, deny, xfr_deny_limit);
-      uint8_t *const res_buf = tcp_res_buf;
+      xfr_log_denied(peer->client_ip, client_port, qname, qclass, qtype, deny, xfr_deny_limit);
       uint8_t rcode = 5; /* REFUSED: 方針による拒否 (RFC 1035 §4.1.1、RFC 5936 §5)。AA=0 (R-06) */
       uint16_t qd_echo = 1;
       int built;
       const bool send_ede = cfg ? cfg->send_extended_errors : false;
+      if (is_tls) edns_resp_transport(true, edns.has_padding);
       /* 0.7, RFC 7873 §5.2.3, as the query path (dns_query_engine.c) and BIND 9.20: the answer carries a server cookie made now, not the
        * request's COOKIE, BADVERS included (process_opt() reads the COOKIE also then); a bad question section has no OPT, and the FORMERR
        * of a TSIG RR that does not parse none either (BIND fails while it parses the message: DNS_R_BADTSIG, before process_opt()), nor the FORMERR
        * of an OPT that cannot be used (edns_request_opt_check()).  An answer without OPT gets no cookie made for it. */
       const bool no_opt = q_bad || opt_unusable || (tsig.status == TSIG_REQ_FORMERR && tsig.parse_failed);
       edns_info_t *err_edns = no_opt ? NULL : &edns;
-      if (!no_opt) edns_set_answer_cookie(cfg, ctx_tcp->client_ip, &edns);
+      if (!no_opt) edns_set_answer_cookie(cfg, peer->client_ip, &edns);
       if (badvers) {
         /* the questions as BIND echoes them (dns_error_qd_echo(): none for an opcode other than QUERY, NOTIFY and UPDATE) */
         built = dns_build_badvers_response_qs(&xqs, msg, msg_len, res_buf, MSG_XFR_REFUSAL_MAX, xqs.echo, &edns, true, cfg);
@@ -5696,6 +5708,8 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
         } else if (deny == XD_QUOTA) {
           /* transfers-out: a refusal for the server's own reason, not a policy about the client, so not 18 Prohibited: 0 Other (RFC 8914 §4.1) */
           add_ede(&edns, send_ede, 0, "Too many zone transfers in progress");
+        } else if (is_tls && deny == XD_TLS) {
+          add_ede(&edns, send_ede, 21, "Zone transfers over TLS are not supported");      /* RFC 8914 §4.22 Not Supported */
         } else if (deny == XD_NO_THREAD || deny == XD_NO_MEMORY) {
           /* an internal failure: 0 Other without a text, so the answer looks like any refusal and tells the client nothing about the server's
            * state; the reason is in the xfer-out log line above */
@@ -5715,6 +5729,10 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
         built = dns_build_error_response_qs(&xqs, msg, msg_len, res_buf, MSG_XFR_REFUSAL_MAX, rcode, 0, qd_echo,
                                          err_edns, true, cfg);
       }
+      if (is_tls) {
+        if (built >= DNS_HEADER_SIZE) built = (int)edns_resp_pad_signed(res_buf, (size_t)built, MSG_XFR_REFUSAL_MAX, &tsig);
+        edns_resp_transport(false, false);
+      }
       int signed_len = tsig_finish_response(res_buf, (size_t)built, MSG_XFR_REFUSAL_MAX, &tsig);
       if (signed_len < DNS_HEADER_SIZE) {
         release_config_snapshot(cfg);
@@ -5724,22 +5742,22 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
       size_t copy_len = (size_t)signed_len;
       release_config_snapshot(cfg);
       write_dnstap_event(ctx, 2 /*AUTH_RESPONSE*/, res_buf, copy_len,
-                         &ctx_tcp->client_addr, ctx_tcp->client_len,
-                         ctx_tcp->has_server_addr ? &ctx_tcp->server_addr : NULL,
-                         ctx_tcp->has_server_addr, IPPROTO_TCP);
-      submit_response_log(LOG_ACT_SENT, ctx_tcp->client_ip, client_port, qname,
+                         &peer->client_addr, peer->client_len,
+                         peer->has_server_addr ? &peer->server_addr : NULL,
+                         peer->has_server_addr, tap_proto);
+      submit_response_log(LOG_ACT_SENT, peer->client_ip, client_port, qname,
                           qclass, qtype, res_buf[3] & 0x0F, has_edns, dnssec_ok);
       rcu_reader_exit(ctx);
       *answer_len = signed_len;
       return MSG_ANSWER_CLOSE;
     }
   } else {
-    /* E2: same as the UDP path above */
+    /* E2: same as udp_one() */
     query_route_t route;
-    tsig_request_t route_tsig;   /* as in the UDP path above */
+    tsig_request_t route_tsig;   /* as in udp_one() */
     bool route_tsig_done;
-    (void)client_ip_note(&ctx_tcp->client_addr);   /* (the text of the connection parses back without inet_pton: dns_cidr.h) */
-    route.view = select_view_req(snap, acquire_config_snapshot(), ctx_tcp->client_ip, &ctx_tcp->server_addr, msg, msg_len, no_tsig, &route_tsig, &route_tsig_done);
+    (void)client_ip_note(&peer->client_addr);   /* (the text of the connection parses back without inet_pton: dns_cidr.h) */
+    route.view = select_view_req(snap, acquire_config_snapshot(), peer->client_ip, &peer->server_addr, msg, msg_len, no_tsig, &route_tsig, &route_tsig_done);
     route.tsig = route_tsig_done ? &route_tsig : NULL;
     route.pre = &pre;
     route.no_tsig = no_tsig;
@@ -5749,7 +5767,7 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
   relookup_tcp:
     zref_clear(&pel);
     {
-      const bool nf = park_on && ctx_tcp->park_deadline_ms == 0 && !nf_off;      /* (0.7: as udp_one(): the first lookup never waits for a page of the store's tables) */
+      const bool nf = park_on && st->park_deadline_ms == 0 && !nf_off;      /* (0.7: as udp_one(): the first lookup never waits for a page of the store's tables) */
       if (nf) (void)store_reader_nofault(true);
       route.entry = route.view ? find_zone_for_query_zref(route.view, qname, ((msg[2] >> 3) & 0x0F) == 0 ? qtype : 0, &pel) : NULL;
       zone_entry_prefetch(route.entry);   /* (0.7 form A: its lines are fetched while the request is parsed; 1-1.5 % of a worker at 20000 zones) */
@@ -5758,7 +5776,6 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
     if (__builtin_expect(pel.cold, 0)) {                  /* 0.7: as udp_park_cold(): the connection is parked by the name and a store thread walks it */
       char lname[DNS_NAME_TEXT_SIZE];
       const int64_t pnow = dns_mono_ms();
-      uint32_t cidx = (uint32_t)(ctx_tcp - g_tcp_pool);
       if (route.view && route.view->name && park_timeout_ms != 0 && lookup_name(qname, qtype, lname, sizeof(lname)) && park_cold_fits(park, pel.sview, route.view->name, lname)) {
         const bool joined = park_has_wait(park, route.view->name, lname);
         if (!joined && !park_cold_admit(park)) {        /* (0.7: as udp_park_cold(): the store threads are behind: this message is dropped and counted, the connection stays open) */
@@ -5766,15 +5783,15 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
           return MSG_DROPPED;
         }
         const uint64_t full0 = park->n_full;
-        const int32_t pi = park_tcp(park, pnow, (uint32_t)park_timeout_ms, route.view->name, lname, client_fd, cidx, ctx_tcp->gen);
+        const int32_t pi = park_msg(park, pnow, (uint32_t)park_timeout_ms, route.view->name, lname, park_kind, st->slot, st->slot_gen);
         if (pi >= 0) {
           cold_ask(park, pi, pel.sview, joined);
           dbreg_cache_note_miss();
-          ctx_tcp->park_deadline_ms = pnow + (int64_t)park_timeout_ms;
-          ctx_tcp->park_idx = pi;
-          ctx_tcp->park_gen = park->e[pi].gen;
-          ctx_tcp->resume_len = msg_len;
-          ctx_tcp->parked = true;
+          st->park_deadline_ms = pnow + (int64_t)park_timeout_ms;
+          st->park_idx = pi;
+          st->park_gen = park->e[pi].gen;
+          st->resume_len = msg_len;
+          st->parked = true;
           rcu_reader_exit(ctx);
           return MSG_PARKED;
         }
@@ -5789,16 +5806,16 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
     }
     bool not_ready = false, answered = false;
     int res_len = 0;
-    const bool lk_failed_tcp = ctx_tcp->lookup_failed;   /* (the state is cleared below, before the answer is built: a failed lookup was counted at its wake-up) */
-    if (__builtin_expect(ctx_tcp->expired == 2, 0) && !route.entry && !zref_present(&pel) && lookup_wanted(route.view, msg[2], qclass)) {      /* 0.7: as udp_one(): the time of the lookup was up and still no zone has the name: dropped (the connection stays open), counted */
+    const bool lk_failed_tcp = st->lookup_failed;   /* (the state is cleared below, before the answer is built: a failed lookup was counted at its wake-up) */
+    if (__builtin_expect(st->expired == 2, 0) && !route.entry && !zref_present(&pel) && lookup_wanted(route.view, msg[2], qclass)) {      /* 0.7: as udp_one(): the time of the lookup was up and still no zone has the name: dropped (the connection stays open), counted */
       if (!not_ready_servfail()) {
         park_cnt_note(PARK_CNT_LK_TIMEOUT);
         rcu_reader_exit(ctx);
         return MSG_DROPPED;
       }
-      ctx_tcp->lookup_failed = true;              /* (0.7 W6, not-ready-answer servfail: answered "not ready" as a failed lookup is, below) */
+      st->lookup_failed = true;              /* (0.7 W6, not-ready-answer servfail: answered "not ready" as a failed lookup is, below) */
     }
-    if (__builtin_expect(ctx_tcp->lookup_failed, 0) && !route.entry && !zref_present(&pel)) {      /* 0.7: the lookup failed: "not ready" for a name with no zone (udp_one()) */
+    if (__builtin_expect(st->lookup_failed, 0) && !route.entry && !zref_present(&pel)) {      /* 0.7: the lookup failed: "not ready" for a name with no zone (udp_one()) */
       char lname[DNS_NAME_TEXT_SIZE];
       pel.busy = true;
       if (lookup_name(qname, qtype, lname, sizeof(lname))) snprintf(pel.name, sizeof(pel.name), "%s", lname);
@@ -5807,20 +5824,21 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
       /* D1a: the zone is in the directory and its data is not in memory.  The client is checked first (allow-query as for a zone in
        * memory, TSIG, a wrong request): a final answer (REFUSED ...) is sent and nothing parks.  Otherwise the connection is parked:
        * one request per connection, kept in buf, read events ignored until park_service() starts it again */
-      query_set_client_addr(&ctx_tcp->client_addr);
-      query_set_local_addr(ctx_tcp->has_server_addr ? &ctx_tcp->server_addr : NULL);   /* allow-query-on */
-      res_len = process_dns_not_ready_routed(msg, msg_len, tcp_res_buf, 65535, 0, qname, qtype, ctx_tcp->client_ip,
+      query_set_client_addr(&peer->client_addr);
+      query_set_local_addr(peer->has_server_addr ? &peer->server_addr : NULL);   /* allow-query-on */
+      if (is_tls) edns_resp_transport(true, edns.has_padding);
+      res_len = process_dns_not_ready_routed(msg, msg_len, res_buf, 65535, 0, qname, qtype, peer->client_ip,
                                              cc, true, NULL, snap, &route, &pel, true);
+      if (is_tls) edns_resp_transport(false, false);
       if (res_len != DNS_NR_PERMITTED) answered = true;
     }
-    if (__builtin_expect(!route.entry && !zref_present(&pel) && park_on && (ctx_tcp->park_deadline_ms == 0 || ctx_tcp->lookup_respark) && !ctx_tcp->not_ready_now, 0) && lookup_wanted(route.view, msg[2], qclass)) {
+    if (__builtin_expect(!route.entry && !zref_present(&pel) && park_on && (st->park_deadline_ms == 0 || st->lookup_respark) && !st->not_ready_now, 0) && lookup_wanted(route.view, msg[2], qclass)) {
       /* 0.7: as udp_one(): a name that no zone of the store covers while the first pass of the view is going on is looked up, and the connection parked (a request that was woken without the answer is parked again, until its first deadline) */
       char lname[DNS_NAME_TEXT_SIZE];
       const int64_t pnow = dns_mono_ms();
-      const bool again = ctx_tcp->park_deadline_ms != 0;
-      const int64_t left = again ? ctx_tcp->park_deadline_ms - pnow : (int64_t)park_timeout_ms;
-      uint32_t cidx = (uint32_t)(ctx_tcp - g_tcp_pool);
-      ctx_tcp->lookup_respark = false;
+      const bool again = st->park_deadline_ms != 0;
+      const int64_t left = again ? st->park_deadline_ms - pnow : (int64_t)park_timeout_ms;
+      st->lookup_respark = false;
       if (left > 0 && route.view->name && park_timeout_ms != 0 && lookup_name(qname, qtype, lname, sizeof(lname)) && park_shed_held(park_lookup_claim_key(route.view->name, lname), pnow)) {
         park_cnt_note(PARK_CNT_LK_REMEMBERED);          /* (the ingest thread shed the lookup of this name lately: as udp_park_lookup(), nothing is asked, the message is dropped) */
         rcu_reader_exit(ctx);
@@ -5834,15 +5852,15 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
       if (left > 0 && route.view->name && park_timeout_ms != 0 && lookup_name(qname, qtype, lname, sizeof(lname))) {
         const bool joined = park_has_wait(park, route.view->name, lname);
         const uint64_t full0 = park->n_full;
-        int32_t pi = park_tcp(park, pnow, (uint32_t)left, route.view->name, lname, client_fd, cidx, ctx_tcp->gen);
+        int32_t pi = park_msg(park, pnow, (uint32_t)left, route.view->name, lname, park_kind, st->slot, st->slot_gen);
         if (pi >= 0) {
           if (again) park_limit(park, pi, pnow + left);      /* (0.7 #402: parked again, it keeps its first deadline) */
           lookup_ask(park, ctx->thread_id, pi, joined);
-          ctx_tcp->park_deadline_ms = pnow + left;
-          ctx_tcp->park_idx = pi;
-          ctx_tcp->park_gen = park->e[pi].gen;
-          ctx_tcp->resume_len = msg_len;
-          ctx_tcp->parked = true;
+          st->park_deadline_ms = pnow + left;
+          st->park_idx = pi;
+          st->park_gen = park->e[pi].gen;
+          st->resume_len = msg_len;
+          st->parked = true;
           rcu_reader_exit(ctx);
           return MSG_PARKED;
         }
@@ -5854,18 +5872,17 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
       }
     }
     if (__builtin_expect(!route.entry && zref_present(&pel) && !answered, 0)) {
-      if (ctx_tcp->park_deadline_ms == 0 && pel.el && ((msg[2] >> 3) & 0x0F) == 0) atomic_fetch_add_explicit(&pel.el->freq, 1, memory_order_relaxed);   /* once per query (an UPDATE does not count) */
+      if (st->park_deadline_ms == 0 && pel.el && ((msg[2] >> 3) & 0x0F) == 0) atomic_fetch_add_explicit(&pel.el->freq, 1, memory_order_relaxed);   /* once per query (an UPDATE does not count) */
       int64_t pnow = dns_mono_ms();
-      int64_t left = ctx_tcp->park_deadline_ms ? ctx_tcp->park_deadline_ms - pnow : (int64_t)park_timeout_ms;
-      if (park_on && !ctx_tcp->not_ready_now && left > 0) {
-        if (!wa_tried && !pel.el && ((wa_tried = true)) && worker_attach_try_nf(route.view, &pel, ctx->thread_id, ctx_tcp->park_deadline_ms == 0)) goto relookup_tcp;      /* 0.7 fix 7: the image is in the page cache: attached here, no wait */
-        park_plan_t pp = park_plan(park, route.view, &pel, ctx_tcp->park_deadline_ms != 0);       /* (as udp_park(): the view that holds the zone, the claim, the attach) */
+      int64_t left = st->park_deadline_ms ? st->park_deadline_ms - pnow : (int64_t)park_timeout_ms;
+      if (park_on && !st->not_ready_now && left > 0) {
+        if (!wa_tried && !pel.el && ((wa_tried = true)) && worker_attach_try_nf(route.view, &pel, ctx->thread_id, st->park_deadline_ms == 0)) goto relookup_tcp;      /* 0.7 fix 7: the image is in the page cache: attached here, no wait */
+        park_plan_t pp = park_plan(park, route.view, &pel, st->park_deadline_ms != 0);       /* (as udp_park(): the view that holds the zone, the claim, the attach) */
         const char *hv = pp.hv, *zname = pp.name;
         const bool attach = pp.attach;
         const int gate = pp.gate;
-        uint32_t cidx = (uint32_t)(ctx_tcp - g_tcp_pool);
         const uint64_t zfull0 = park->n_full;
-        int32_t pi = park_tcp(park, pnow, (uint32_t)left, hv, zname, client_fd, cidx, ctx_tcp->gen);
+        int32_t pi = park_msg(park, pnow, (uint32_t)left, hv, zname, park_kind, st->slot, st->slot_gen);
         if (pi < 0 && gate == FETCH_GATE_TAKEN) park_claim_release(hv, zname);
         if (pi < 0 && park->n_full != zfull0) {            /* 0.7: no room in the park table: dropped and counted (the connection stays open), not answered "not ready" */
           park_cnt_note(PARK_CNT_ZONE_ROOM);
@@ -5873,33 +5890,33 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
           return MSG_DROPPED;
         }
         if (pi >= 0) {
-          if (ctx_tcp->park_deadline_ms != 0) park_limit(park, pi, pnow + left);      /* (0.7 #402: parked again, it keeps its first deadline) */
+          if (st->park_deadline_ms != 0) park_limit(park, pi, pnow + left);      /* (0.7 #402: parked again, it keeps its first deadline) */
           if (attach) park_mark_attach(park, pi, dns_mono_ns());
           if (pp.ask) park_ask(park, ctx->thread_id, pi, &pp, &pel);
-          if (ctx_tcp->park_deadline_ms == 0) dbreg_cache_note_miss();
-          ctx_tcp->park_deadline_ms = pnow + left;
-          ctx_tcp->park_idx = pi;
-          ctx_tcp->park_gen = park->e[pi].gen;
-          ctx_tcp->resume_len = msg_len;
-          ctx_tcp->parked = true;
+          if (st->park_deadline_ms == 0) dbreg_cache_note_miss();
+          st->park_deadline_ms = pnow + left;
+          st->park_idx = pi;
+          st->park_gen = park->e[pi].gen;
+          st->resume_len = msg_len;
+          st->parked = true;
           rcu_reader_exit(ctx);
           return MSG_PARKED;
         }
       }
-      if (ctx_tcp->expired || (park_on && !ctx_tcp->not_ready_now && left <= 0)) {      /* 0.7: its time was up and the zone is still not there: dropped (the connection stays open), counted */
+      if (st->expired || (park_on && !st->not_ready_now && left <= 0)) {      /* 0.7: its time was up and the zone is still not there: dropped (the connection stays open), counted */
         if (!not_ready_servfail()) {
-          park_cnt_note(ctx_tcp->expired == 2 ? PARK_CNT_LK_TIMEOUT : PARK_CNT_ZONE_TIMEOUT);
+          park_cnt_note(st->expired == 2 ? PARK_CNT_LK_TIMEOUT : PARK_CNT_ZONE_TIMEOUT);
           rcu_reader_exit(ctx);
           return MSG_DROPPED;
         }
       }
       not_ready = true;
     }
-    ctx_tcp->park_deadline_ms = 0;
-    ctx_tcp->not_ready_now = false;
-    ctx_tcp->lookup_failed = false;
-    ctx_tcp->expired = 0;
-    ctx_tcp->lookup_respark = false;
+    st->park_deadline_ms = 0;
+    st->not_ready_now = false;
+    st->lookup_failed = false;
+    st->expired = 0;
+    st->lookup_respark = false;
     if (route.entry && (route.entry->kind == ZONE_KIND_PROGRAM || route.entry->kind == ZONE_KIND_FORWARD)) {
       /* forward / program ゾーン: 非同期 I/O スレッドへ渡すために要求を複製する
        * (D-04 で文書化した例外。平文 TCP のホットパスではない) */
@@ -5912,15 +5929,20 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
 
       memset(task, 0, sizeof(*task));
       task->is_tcp = true;
+      if (is_tls) {
+        task->is_tls = true;
+        task->client_fd = task->tcp_w = -1;      /* (no socket here, and no worker: 0 would be a descriptor of the Backend) */
+        task->pad = edns.has_padding;
+      }
       task->req_buf = heap_req;
       task->req_buf_cap = msg_len;
       task->req_len = msg_len;
-      strncpy(task->client_ip, ctx_tcp->client_ip, sizeof(task->client_ip) - 1);
+      strncpy(task->client_ip, peer->client_ip, sizeof(task->client_ip) - 1);
       task->client_port = client_port;
-      task->client_addr = ctx_tcp->client_addr;
-      task->client_len = ctx_tcp->client_len;
-      task->has_server_addr = ctx_tcp->has_server_addr;
-      if (ctx_tcp->has_server_addr) task->server_addr = ctx_tcp->server_addr;
+      task->client_addr = peer->client_addr;
+      task->client_len = peer->client_len;
+      task->has_server_addr = peer->has_server_addr;
+      if (peer->has_server_addr) task->server_addr = peer->server_addr;
       strncpy(task->qname, qname, sizeof(task->qname) - 1);
       task->qtype = qtype;
       task->qclass = qclass;
@@ -5935,39 +5957,41 @@ static inline __attribute__((always_inline)) msg_out_t tcp_msg_serve(const msg_e
       return MSG_TAKEN;
     }
     /* D-04: 応答はワーカーごとのバッファ (起動時に確保) に組み立てる */
-    query_set_client_addr(&ctx_tcp->client_addr);
-    query_set_local_addr(ctx_tcp->has_server_addr ? &ctx_tcp->server_addr : NULL);   /* allow-query-on */
+    query_set_client_addr(&peer->client_addr);
+    query_set_local_addr(peer->has_server_addr ? &peer->server_addr : NULL);   /* allow-query-on */
+    if (is_tls) edns_resp_transport(true, edns.has_padding);
     if (answered) {
       /* the answer was built by the check above (REFUSED, FORMERR, NOTAUTH ...) */
     } else if (__builtin_expect(not_ready, 0)) {
-      res_len = process_dns_not_ready_routed(msg, msg_len, tcp_res_buf, 65535, 0,
-                                             qname, qtype, ctx_tcp->client_ip,
+      res_len = process_dns_not_ready_routed(msg, msg_len, res_buf, 65535, 0,
+                                             qname, qtype, peer->client_ip,
                                              cc, true, NULL, snap, &route, &pel, false);
     } else {
-      res_len = process_dns_query_cap_routed(msg, msg_len, tcp_res_buf, 65535, 0,
-                                             qname, qtype, ctx_tcp->client_ip,
+      res_len = process_dns_query_cap_routed(msg, msg_len, res_buf, 65535, 0,
+                                             qname, qtype, peer->client_ip,
                                              cc, true, NULL, snap, &route);
     }
+    if (is_tls) edns_resp_transport(false, false);
     if (res_len == DNS_NR_DROP) {                 /* 0.7 first-fill latency: not answered SERVFAIL while its data is being loaded (a database zone, counted; a secondary before its first transfer, review #279, 3):
                                                    * the message is dropped and logged as such, and the connection stays open (as tcp_drop_message() says), whatever tcp-connection-reuse says */
       if (not_ready && !lk_failed_tcp) park_cnt_note(PARK_CNT_ZONE_FAILED);
-      submit_unanswered_log(res_len, ctx_tcp->client_ip, client_port, qname, qclass, qtype, has_edns, dnssec_ok);
+      submit_unanswered_log(res_len, peer->client_ip, client_port, qname, qclass, qtype, has_edns, dnssec_ok);
       rcu_reader_exit(ctx);
       return MSG_DROPPED;
     }
     if (res_len > 0) {
-      submit_response_log(LOG_ACT_SENT, ctx_tcp->client_ip, client_port, qname, qclass, qtype,
-                          tcp_res_buf[3] & 0x0F, has_edns, dnssec_ok);
-      write_dnstap_event(ctx, 2 /*AUTH_RESPONSE*/, tcp_res_buf, res_len, &ctx_tcp->client_addr, ctx_tcp->client_len,
-                         ctx_tcp->has_server_addr ? &ctx_tcp->server_addr : NULL, ctx_tcp->has_server_addr, IPPROTO_TCP);
+      submit_response_log(LOG_ACT_SENT, peer->client_ip, client_port, qname, qclass, qtype,
+                          res_buf[3] & 0x0F, has_edns, dnssec_ok);
+      write_dnstap_event(ctx, 2 /*AUTH_RESPONSE*/, res_buf, res_len, &peer->client_addr, peer->client_len,
+                         peer->has_server_addr ? &peer->server_addr : NULL, peer->has_server_addr, tap_proto);
     } else {
-      submit_unanswered_log(res_len, ctx_tcp->client_ip, client_port, qname, qclass, qtype, has_edns, dnssec_ok);
+      submit_unanswered_log(res_len, peer->client_ip, client_port, qname, qclass, qtype, has_edns, dnssec_ok);
     }
     /* the configuration is read in the read section only (config_standby_reap()) */
     server_config_t *cfg = acquire_config_snapshot();
-    bool reuse = (cfg && cfg->tcp_connection_reuse);
+    bool reuse = is_tls || (cfg && cfg->tcp_connection_reuse);      /* (RFC 7858 §3.4: a TLS connection is not closed after each answer) */
     release_config_snapshot(cfg);
-    /* H2: the answer is in this worker's tcp_res_buf and nothing below reads the zone data or the configuration: outside the read section */
+    /* H2: the answer is in this worker's res_buf and nothing below reads the zone data or the configuration: outside the read section */
     rcu_reader_exit(ctx);
     if (res_len <= 0) return reuse ? MSG_DROPPED : MSG_CLOSE;
     *answer_len = res_len;
@@ -6243,7 +6267,7 @@ worker_startup_success:;
         int client_fd = ev_list[i].ident;
         tcp_stream_ctx_t *ctx_tcp = (tcp_stream_ctx_t *)ev_list[i].udata;
         if (!ctx_tcp) continue;
-        if (ctx_tcp->parked) continue;      /* D1a: waiting for a zone; the park table's deadline closes the matter */
+        if (ctx_tcp->st.parked) continue;      /* D1a: waiting for a zone; the park table's deadline closes the matter */
         if (ctx_tcp->quota_yield || ctx_tcp->resume_pending) {
           ctx_tcp->quota_yield = false;
           ctx_tcp->resume_pending = false;   /* (a parked request that was woken: it is read from buf at the top of the loop) */
@@ -6350,16 +6374,16 @@ worker_startup_success:;
                  tcp_initial_ms, ctx_tcp);
           kevent(kq, &ev_timeout, 1, NULL, 0, NULL);
 
-          memcpy(&ctx_tcp->client_addr, &client_addr, sizeof(client_addr));
-          ctx_tcp->client_len = client_len;
+          memcpy(&ctx_tcp->peer.client_addr, &client_addr, sizeof(client_addr));
+          ctx_tcp->peer.client_len = client_len;
           struct sockaddr_storage saddr;
           socklen_t slen = sizeof(saddr);
           if (getsockname(client_fd, (struct sockaddr *)&saddr, &slen) == 0) {
-            memcpy(&ctx_tcp->server_addr, &saddr, sizeof(saddr));
-            ctx_tcp->server_len = slen;
-            ctx_tcp->has_server_addr = true;
+            memcpy(&ctx_tcp->peer.server_addr, &saddr, sizeof(saddr));
+            ctx_tcp->peer.server_len = slen;
+            ctx_tcp->peer.has_server_addr = true;
           }
-          (void)client_ip_text(&client_addr, ctx_tcp->client_ip);   /* (no sprintf: dns_cidr.h) */
+          (void)client_ip_text(&client_addr, ctx_tcp->peer.client_ip);   /* (no sprintf: dns_cidr.h) */
           struct kevent ev_client;
           EV_SET(&ev_client, client_fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0,
                  ctx_tcp);
@@ -6371,7 +6395,7 @@ process_tcp_client: ;
         int client_fd = ev_list[i].ident;
         tcp_stream_ctx_t *ctx_tcp = (tcp_stream_ctx_t *)ev_list[i].udata;
         if (!ctx_tcp) continue;
-        if (ctx_tcp->parked) continue;       /* D1a: parked for a zone; the connection is looked at again when the zone is there (park_service()) */
+        if (ctx_tcp->st.parked) continue;       /* D1a: parked for a zone; the connection is looked at again when the zone is there (park_service()) */
         /* RFC 1035 §4.2.2 (the server delays closing its end until all outstanding client requests have been satisfied) and RFC 7766 §6.2.1.1
          * (the server SHOULD answer all pipelined queries): a client that sends its queries and then closes its sending side (shutdown(SHUT_WR))
          * still gets its answers.  kqueue(2) reports EV_EOF while the data the peer sent before its FIN is still in the receive buffer, so EV_EOF
@@ -6412,18 +6436,18 @@ process_tcp_client: ;
         int processed_queries = 0;
         bool client_closed = false;
         bool parked_out = false;        /* D1a: the request is parked: nothing more is read from this connection now */
-        const msg_env_t env = { .ctx = ctx, .kq = kq, .park = park_on ? &park : NULL, .park_timeout_ms = park_timeout_ms, .res_buf = tcp_res_buf, .cc = &thread_compress_ctx,
-                                .qlog_enabled = qlog_enabled, .eff_max_qps = eff_max_qps };
+        const msg_env_t env = { .ctx = ctx, .park = park_on ? &park : NULL, .park_timeout_ms = park_timeout_ms, .res_buf = tcp_res_buf, .cc = &thread_compress_ctx,
+                                .qlog_enabled = qlog_enabled, .eff_max_qps = eff_max_qps, .kq = kq, .tcp = ctx_tcp };
 
         while (processed_queries < 16) {
           uint8_t *msg = NULL;
           uint16_t msg_len = 0;
           int ret;
-          const bool resumed = ctx_tcp->resume_len != 0;
+          const bool resumed = ctx_tcp->st.resume_len != 0;
           if (resumed) {                      /* D1a: the request that was parked is still in buf; it is answered (or parked again) now */
             msg = &ctx_tcp->buf[2];
-            msg_len = ctx_tcp->resume_len;
-            ctx_tcp->resume_len = 0;
+            msg_len = ctx_tcp->st.resume_len;
+            ctx_tcp->st.resume_len = 0;
             ret = 1;
           } else {
             ret = read_dns_tcp_message(client_fd, ctx_tcp, &msg, &msg_len);
@@ -6447,7 +6471,7 @@ process_tcp_client: ;
            * connection (tcp_client_close() deletes the timer), hand it to a thread (which deletes it first) or park it (the timer handler skips it). */
           int answer_len = 0;
           async_io_task_t task;               /* (written for MSG_TAKEN only) */
-          const msg_out_t out = tcp_msg_serve(&env, ctx_tcp, msg, msg_len, resumed, &answer_len, &task);
+          const msg_out_t out = msg_serve(&env, &ctx_tcp->peer, &ctx_tcp->st, msg, msg_len, resumed, &answer_len, &task, MSG_TCP);
           if (out == MSG_ANSWER || out == MSG_ANSWER_CLOSE) {
             const bool last = out == MSG_ANSWER_CLOSE;
             const int sent = tcp_answer_send(ctx_tcp, tcp_res_buf, (size_t)answer_len, last, tcp_idle_ms);

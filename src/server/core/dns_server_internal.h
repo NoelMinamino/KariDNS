@@ -155,18 +155,49 @@ typedef struct {
   router_cmsg_buf_t cli_tx_cbuf[UDP_BATCH_SIZE];
 } frontend_router_ctx_t;
 
-// TCPストリーム解析ステート
-typedef enum { TCP_STATE_READ_LEN, TCP_STATE_READ_BODY, TCP_STATE_WRITE } tcp_state_t;
+/* The client of a message that did not come over UDP (dns_server_core.c, msg_serve()): addresses from the kernel, and the client's as text */
 typedef struct {
-  tcp_state_t state;
-  size_t accumulated;
-  uint16_t msg_len;
   char client_ip[INET6_ADDRSTRLEN];
   struct sockaddr_storage client_addr;
   socklen_t client_len;
   struct sockaddr_storage server_addr;
   socklen_t server_len;
   bool has_server_addr;
+} msg_peer_t;
+
+/* D1a milestone 2, a request parked for a zone that is not in memory (dns_park.h), and how it comes back.  The request stays where it is while it waits (plain TCP: in
+ * the connection's buf).  slot, slot_gen: whom the park table names (park_msg()) */
+typedef struct {
+  uint32_t slot, slot_gen;
+  bool parked, not_ready_now;
+  uint8_t expired;                   /* the time of the request that was woken was up (udp_pass_t.expired): 0.7 */
+  bool lookup_failed;                /* the lookup of the name of the request that was woken failed: SERVFAIL + EDE 14 for a name with no zone (0.7) */
+  bool lookup_respark;               /* the request that was woken was parked for a by-name lookup and woken without its answer: it is parked again for the lookup, until park_deadline_ms (0.7) */
+  bool drop_now;                     /* the ingest thread dropped what the parked request waited for (overload): the request is discarded when it is run again, and the connection stays open (0.7) */
+  uint16_t resume_len;
+  int64_t park_deadline_ms;         /* of the request that was parked first (0: none); a second park of the same request keeps it */
+  int32_t park_idx;                 /* the handle of the parked entry (park_msg()'s index and the entry's generation), valid while `parked`: the close takes the entry without a search */
+  uint32_t park_gen;
+} msg_state_t;
+/* The request of *st is over without an answer (MSG_DROPPED): nothing of it is left for the next one that uses *st.  Every caller of msg_serve() does it, whatever its transport: a deadline or
+ * `drop_now` that stayed would drop the next request too.  (Not `parked` and the names: the entry of the park table is given back where it is taken) */
+static inline void msg_state_reset(msg_state_t *st) {
+  st->resume_len = 0;
+  st->park_deadline_ms = 0;
+  st->not_ready_now = false;
+  st->lookup_failed = false;
+  st->expired = 0;
+  st->lookup_respark = false;
+  st->drop_now = false;
+}
+
+// TCPストリーム解析ステート
+typedef enum { TCP_STATE_READ_LEN, TCP_STATE_READ_BODY, TCP_STATE_WRITE } tcp_state_t;
+typedef struct {
+  tcp_state_t state;
+  size_t accumulated;
+  uint16_t msg_len;
+  msg_peer_t peer;
   bool quota_yield;
   struct timespec connect_time;
   /* zone-tcp-* の適用状態 (apply_zone_tcp_opts)。0 = 未適用 / 未取得 */
@@ -179,18 +210,10 @@ typedef struct {
    * tcp-initial-timeout、メッセージを1つ受け取り終えるたびに tcp-idle-timeout で決め、
    * メッセージの一部を受け取っても延ばさない (RFC 7766 §6.2.3)。 */
   int64_t idle_deadline_ms;
-  /* D1a milestone 2, a request parked for a zone that is not in memory (dns_park.h): the request stays in buf; the connection's read events are
-   * ignored while it waits (parked); a wake-up sets resume_pending and starts a short timer, whose event runs the request again from the
-   * top of the connection loop, where resume_len says "the message in buf is the one to answer" */
-  bool parked, resume_pending, not_ready_now;
-  uint8_t expired;                   /* the time of the request that was woken was up (udp_pass_t.expired): 0.7 */
-  bool lookup_failed;                /* the lookup of the name of the request that was woken failed: SERVFAIL + EDE 14 for a name with no zone (0.7) */
-  bool lookup_respark;               /* the request that was woken was parked for a by-name lookup and woken without its answer: it is parked again for the lookup, until park_deadline_ms (0.7) */
-  bool drop_now;                     /* the ingest thread dropped what the parked request waited for (overload): the request is discarded when it is run again, and the connection stays open (0.7) */
-  uint16_t resume_len;
-  int64_t park_deadline_ms;         /* of the request that was parked first (0: none); a second park of the same request keeps it */
-  int32_t park_idx;                 /* the handle of the parked entry (park_tcp()'s index and the entry's generation), valid while `parked`: the close takes the entry without a search */
-  uint32_t park_gen;
+  /* A parked request (msg_state_t) stays in buf; the connection's read events are ignored while it waits (st.parked); a wake-up sets resume_pending and starts a short timer,
+   * whose event runs the request again from the top of the connection loop, where st.resume_len says "the message in buf is the one to answer" */
+  msg_state_t st;
+  bool resume_pending;
   /* AXFR/IXFR-in (handle_axfr_event): max-transfer-time-in as a wall-clock time_t (0 = none).  read_dns_tcp_message() gives up when it is
    * passed, also inside one message: SO_RCVTIMEO restarts on every recv(), so a primary dripping bytes would never time out */
   time_t read_deadline;
@@ -2157,6 +2180,7 @@ _Static_assert(KARIDNS_PROGRAM_MAX_WAITING_MAX <= ASYNC_IO_POOL_SIZE, "program-m
 
 typedef struct {
   bool is_tcp;
+  bool is_tls, pad;   /* a message of DNS over TLS (is_tcp too), and its request had the Padding option (edns_resp_transport()) */
   int active_fd; // For UDP, IPC socket to frontend
   int client_fd; // For TCP, client socket
   udp_ipc_t ipc_hdr;
