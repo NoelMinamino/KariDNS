@@ -139,6 +139,7 @@ sg_phase_resign
 sg_phase_variants
 sg_phase_powerdns_key
 sg_phase_equal_tags
+sg_phase_algorithm_change
 sg_phase_broken_key
 sg_phase_signals
 sg_phase_zonemd

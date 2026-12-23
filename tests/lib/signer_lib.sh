@@ -545,6 +545,42 @@ sg_phase_equal_tags() {
     sg_eq "twin.test, twinfast.test: no failure" "$(sg_state twin.test "attempts || '|' || coalesce(last_error, '-')") $(sg_state twinfast.test "attempts || '|' || coalesce(last_error, '-')")" "0|- 0|-"
 }
 
+# --- phase M: from a CSK to a KSK and a ZSK of another algorithm (RFC 6781 section 4.1.4) ----------------------------------------------------
+# while both algorithms are there every RRset has a signature of each (RFC 4035 section 2.2), also the SOA RRset, which changes in every run and which the role of the old CSK does not cover any more (-x)
+# (NSEC and no new names: a new RRset has no signature of the CSK that could be made again, and -x gives it none, in BIND too)
+sg_algs() { awk -v o="$2" -v t="$3" '$1 == o { for (i = 2; i < NF; i++) if ($i == "RRSIG" && $(i + 1) == t) { print $(i + 2); next } }' "$T/out/$1.zone" | sort -n | uniq | tr '\n' ' '; }
+sg_phase_algorithm_change() {
+    echo "== M: a CSK of algorithm 13 is replaced by a KSK and a ZSK of algorithm 15"
+    z=roll.test
+    sg_newzone $z
+    sg_request $z enable 13 csk nsec
+    sg_wait 60 "$z: signed with a CSK of algorithm 13" '[ "$(sg_req_state '$z')" = done ]'
+    old=$(dbq "SELECT id FROM cryptokeys WHERE domain_id = (SELECT id FROM domains WHERE name = '$z')")
+    sg_request $z add 15 ksk
+    sg_wait 60 "$z: a KSK of algorithm 15 is added" '[ "$(sg_req_state '$z')" = done ]'
+    sg_request $z add 15 zsk
+    sg_wait 60 "$z: a ZSK of algorithm 15 is added" '[ "$(sg_req_state '$z')" = done ]'
+    sg_wait 60 "$z: signed with the three keys (three DNSKEYs)" 'sg_try_export '$z'; [ "$(sg_ndnskey '$z')" = 3 ]'
+    for run in 1 2 3; do
+        s0=$(sg_state $z signed_serial)
+        [ $run = 2 ] && dbq "UPDATE records SET content = '192.0.2.102' WHERE name = 'www.$z' AND type = 'A'" > /dev/null
+        sg_due_now $z
+        sg_wait 60 "$z: signed again with both algorithms (run $run)" '[ "$(sg_state '$z' signed_serial)" != "'"$s0"'" ]'
+        sg_export $z
+        for r in "@ SOA" "@ DNSKEY" "@ NS" "www A"; do sg_eq "$z: $r is signed with 13 and 15" "$(sg_algs $z $r)" "13 15 "; done
+    done
+    if "${SG_SIGNZONE_BIN:-$ROOT/karidns-signzone}" verify --strict -x -o $z "$T/out/$z.zone" > "$T/verify.out" 2>&1; then pass "$z: karidns-signzone verify --strict -x accepts it"; else fail "$z: karidns-signzone verify" "$(cat "$T/verify.out")"; fi
+    if command -v dnssec-verify > /dev/null 2>&1; then
+        if dnssec-verify -x -o $z "$T/out/$z.zone" > "$T/bverify.out" 2>&1; then pass "$z: BIND's dnssec-verify (oracle) accepts it"; else fail "$z: BIND's dnssec-verify" "$(cat "$T/bverify.out")"; fi
+    fi
+    dbq "DELETE FROM cryptokeys WHERE id = $old" > /dev/null
+    sg_due_now $z
+    sg_wait 60 "$z: signed after the CSK is removed (two DNSKEYs)" 'sg_try_export '$z'; [ "$(sg_ndnskey '$z')" = 2 ]'
+    sg_verify $z split
+    for r in "@ SOA" "@ DNSKEY" "www A"; do sg_eq "$z: $r is signed with 15 only" "$(sg_algs $z $r)" "15 "; done
+    sg_eq "$z: no failure" "$(sg_state $z "attempts || '|' || coalesce(last_error, '-')")" "0|-"
+}
+
 # --- phase H: a broken key: the zone keeps its last good data ---------------------------------------------------------------------------------
 sg_phase_broken_key() {
     echo "== H: a broken key: failed, the old data stays, the work directory is empty, no key material in the log"

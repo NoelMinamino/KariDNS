@@ -403,16 +403,12 @@ typedef struct {
 } zs_ks_t;
 
 /* The key that makes the signature of a key without a private key, or of one of several that cannot be told, again: BIND's key of the algorithm and key tag, the first of its list, whether its role
- * covers the RRset or not.  NULL: keys that are told apart by themselves (no BIND counterpart): each signs what its role covers, and takes over nothing */
-static const zs_kn_t *heir(const zs_ctx_t *c, const zs_kn_t *kn) {
-    return kn->nsign && !c->p->keys_distinct ? &c->kn[kn->sign1] : NULL;
-}
-
-/* is the key (index), or with alg_only any key of its algorithm, one of the keys kl that sign the RRset by their roles? */
-static bool role_covers(const zs_ctx_t *c, const size_t *kl, size_t nk, size_t key, uint8_t alg, bool alg_only) {
-    for (size_t i = 0; i < nk; i++)
-        if (alg_only ? c->keys[kl[i]].alg == alg : kl[i] == key) return true;
-    return false;
+ * covers the RRset or not.  Keys that are told apart by themselves may be several that sign: NULL when one of them signs the RRset by its role (kl), else the first */
+static const zs_kn_t *heir(const zs_ctx_t *c, const zs_kn_t *kn, const size_t *kl, size_t nk) {
+    if (!kn->nsign) return NULL;
+    for (size_t i = 0; i < nk && c->p->keys_distinct && kn->nsign > 1; i++)
+        if (c->kn[kl[i]].alg == kn->alg && c->kn[kl[i]].tag == kn->tag) return NULL;
+    return &c->kn[kn->sign1];
 }
 
 /* BIND makes a new signature for each one of a key that is due, also when the key has another one that is not (key files; not for one that is not this key's: do_job()) */
@@ -483,7 +479,7 @@ static void do_job(zs_worker_t *w, zs_job_t *j) {
         } else if (!kn || future) {
             keep = !expired && !c->p->remove_orphans;
         } else if (unowned) {
-            kn = heir(c, kn);
+            kn = heir(c, kn, kl, nk);
             resign = kn != NULL;
         } else {
             if (!kn->active_now && c->p->remove_inactive) {
@@ -491,21 +487,18 @@ static void do_job(zs_worker_t *w, zs_job_t *j) {
             } else if (kn->signing) {
                 good = !refresh && h.orig_ttl == j->ttl && sig_verifies(w, j, kn, &h);
                 if (good) keep = true;
-                else if (!c->p->keys_distinct) { kn = &c->kn[kn->sign1]; resign = true; }
-                /* what the role of the key does not cover it signs again only when the signature is its own, not when it is one of a withdrawn key with its key tag */
-                else resign = role_covers(c, kl, nk, (size_t)(kn - c->kn), 0, false) || sig_verifies(w, j, kn, &h);
+                else resign = true;
+                if (resign && !c->p->keys_distinct) kn = &c->kn[kn->sign1];
             } else if (!kn->published && c->p->remove_orphans) {
                 keep = false;
             } else if (kn->zone_key) {
                 keep = !refresh && h.orig_ttl == j->ttl && sig_verifies(w, j, kn, &h);
                 if (kn->pubonly && !kn->nsign) keep = true;
-                /* (keys_distinct: this key is offline and the one with its key tag is another one: when no key signs the RRset, its signature is all there is until it expires) */
-                if (kn->pubonly && !keep && !expired && c->p->keys_distinct && !role_covers(c, kl, nk, 0, kn->alg, true)) keep = sig_verifies(w, j, kn, &h);
             } else if (!refresh) {
                 keep = true;
             }
             if (!keep && kn->pubonly && kn->nsign) {
-                kn = heir(c, kn);
+                kn = heir(c, kn, kl, nk);
                 resign = kn != NULL;
             }
         }

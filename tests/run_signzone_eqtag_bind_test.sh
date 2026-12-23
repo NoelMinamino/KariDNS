@@ -11,7 +11,7 @@
 #      run), and with one of the two keys named the zone is no longer complete.  This is an intended difference: ours is checked with dnssec-verify
 #      With both keys named as key files, or one of them: a signature of the other one that is expired or due goes, as BIND's (it is no offline key's); an offline key with a key tag of its own
 #      keeps its signatures; an RRset that has changed; with NSEC3 and with a ZONEMD.  One of the two withdrawn: no second signature of the key that stays (BIND: two); an old second one goes when
-#      it is due; a KSK does not take over the signatures of a withdrawn ZSK with its key tag (--keys-fd).  Keys with key tags of their own and two signatures of an RRset: BIND's byte for byte
+#      it is due; a KSK with the key tag of a withdrawn ZSK signs in its place, as BIND's.  Keys with key tags of their own and two signatures of an RRset: BIND's byte for byte
 #   3. verify: the exit status and the text of dnssec-verify for every zone of 1 and 2 (dns_dnssec_selfsigns(): the KSK itself signs the DNSKEY RRset, not a key with its key tag)
 #   4. --keys-fd (no BIND counterpart: a key is its text): both keys sign, in every mode; dnssec-verify accepts the zones
 #   5. dsfromkey; keygen makes no key whose key tag a key of the directory has, as dnssec-keygen
@@ -283,24 +283,18 @@ for c in kz zz ec; do
     done
     [ "$d$res" = 222111 ] && pass "withdrawn $c: two good signatures of a key stay, and one goes when it is due" || fail "withdrawn $c: $d signatures of a key in, $res out (good: files, --keys-fd; one due; both due: files, --keys-fd), not 22 1 11"
 done
-# a ZSK is withdrawn that has the key tag of the KSK, there is another ZSK, -x -R -u as karidns-signer calls it: with --keys-fd the KSK does not take over its signatures; with key files as BIND
-www() { perl "$T/signzone_flat.pl" $1 | grep "^www.$ZONE. .* RRSIG A " | cut -d' ' -f11 | tr '\n' ' '; }
-KT=$((1$(echo ${KA##*+}) - 100000)); ZT=$((1$(echo ${CZ##*+}) - 100000))
+# a ZSK is withdrawn, or published only, that has the key tag of the KSK; there is another ZSK, -x: the KSK makes the ZSK's signatures again, with key files as BIND, with --keys-fd as with key files
 recs $KA $KB x/$CZ > recs
 "$SZ" sign -q -x -d do -O full -o $ZONE -N keep -f wx.0 -s $INC -e $EXP --now $NOW --keys-fd 3 z.kzz 3<recs >wd.log 2>&1 || fail "KSK and withdrawn ZSK: the first signing: $(tail -1 wd.log)"
-[ "$(www wx.0 | wc -w | tr -d ' ')" = 2 ] || fail "KSK and withdrawn ZSK: www A has signatures of: $(www wx.0)"
 recs $KA x/$CZ > recs
-for how in withdrawn "published only"; do
-    if [ "$how" = withdrawn ]; then grep -vF "$(b64 $KB)" wx.0 > wx.in; l="1 9000000 9000000"; else cp wx.0 wx.in; l="9000000 9000000"; fi
-    res=
+for how in withdrawn published; do
+    if [ $how = withdrawn ]; then grep -vF "$(b64 $KB)" wx.0 > wx.in; l="1 9000000"; else cp wx.0 wx.in; l=9000000; fi
     for iv in $l; do
-        "$SZ" sign -q -x -R -u -d do -O full -o $ZONE -N keep -f wx.o -s $INC2 -e $EXP2 --now $NOW -i $iv --keys-fd 3 wx.in 3<recs >wd.log 2>&1 && dnssec-verify -x -o $ZONE wx.o >1 2>&1 || fail "ZSK $how, --keys-fd: $(tail -1 wd.log)"
-        res="$res$(www wx.o)"; cp wx.o wx.in
+        same wx_${how}_$iv wx.in $INC2 $EXP2 "-x -R -i $iv" $KA x/$CZ
+        "$SZ" sign -q -x -R -d do -O full -o $ZONE -N keep -f wx.fd -s $INC2 -e $EXP2 --now $NOW -i $iv --keys-fd 3 wx.in 3<recs >wd.log 2>&1
+        body wx_${how}_$iv.o > 1; body wx.fd > 2; cmp -s 1 2 && dnssec-verify -x -o $ZONE wx.fd >3 2>&1 && pass "ZSK $how -i $iv: --keys-fd makes the zone of the key files" || fail "ZSK $how -i $iv, --keys-fd: $(tail -1 wd.log) $(diff 1 2 | head -2 | cut -c1-120)"
     done
-    [ "$(echo $res | tr ' ' '\n' | sort -u)" = $ZT ] && pass "ZSK $how, --keys-fd: the KSK with its key tag does not sign www A" || fail "ZSK $how, --keys-fd: www A is signed by: $res (KSK $KT, ZSK $ZT)"
 done
-grep -vF "$(b64 $KB)" wx.0 > wx.in
-same wx_files wx.in $INC2 $EXP2 "-x -R -i 1" $KA x/$CZ; same wx_files_due wx.in $INC2 $EXP2 "-x -R -i 9000000" $KA x/$CZ
 
 # keys with key tags of their own that have two signatures of an RRset: the zone is BIND's byte for byte, whether none, one or both are due
 zone x/$CK x/$CZ > z.own

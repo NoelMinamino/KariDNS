@@ -653,22 +653,23 @@ has the DNSKEYs of both, a signed zone or one that is signed for the first time;
 \fBkaridns\-signzone\fR signs it with both. Everything else is as in BIND: a
 signature of either key that has expired, is due (\fB\-i\fR) or no longer fits
 its RRset is replaced by one of the key that is in the list, also when the
-private key of the one that made it is not there. (A key without its private key
-whose key tag no signing key has is an offline key: its signatures stay,
-whatever they are, as in BIND.) A key makes no new signature in place of one of
-the other key when it has a good one of its own. (BIND does: when one of two
-such keys is withdrawn, the key that stays gets a second signature of each
-RRset, with ECDSA, whose signatures differ each time, also in every later
-signing.)
+private key of the one that made it is not there. So a key-signing key goes on
+signing in the place of a zone-signing key with its key tag that is withdrawn or
+only published, also with \fB\-\-keys\-fd\fR (the answers are larger, the zone
+is valid). (A key without its private key whose key tag no signing key has is an
+offline key: its signatures stay, whatever they are, as in BIND.) A key makes no
+new signature in place of one of the other key when it has a good one of its
+own. (BIND does: when one of two such keys is withdrawn, the key that stays gets
+a second signature of each RRset, with ECDSA, whose signatures differ each time,
+also in every later signing.)
 .IP \(bu 2
-\fB\fB\-\-keys\-fd\fB and signatures that are not good:\fR the keys are told
-apart by themselves, and each signs what its role covers: a key-signing key does
-not take over the signatures of a zone-signing key with its key tag that is
-withdrawn or only published (as key files it does, as in BIND). When a key has
-two signatures of an RRset and one of them is due, that one goes and no new one
-is made (as key files: a new one takes its place, as in BIND). The signature of
-a key without its private key over an RRset that no key at hand signs stays
-until it expires.
+\fBSeveral due signatures of one key:\fR when a key has several signatures of an
+RRset and all of them are due or no longer fit the RRset,
+\fBkaridns\-signzone\fR makes one new signature. BIND makes one for each of
+them: with ECDSA, whose signatures differ each time, the RRset keeps that number
+of signatures; with Ed25519 they are identical and become one. When one of them
+is due and another one is not, a new one takes the place of the due one, as in
+BIND; with \fB\-\-keys\-fd\fR the due one goes and no new one is made.
 .IP \(bu 2
 \fBAt most 16 keys with the same algorithm and key tag\fR are tried for a
 signature (CVE-2023-50387), by \fBsign\fR and by \fBverify\fR, and both say so
