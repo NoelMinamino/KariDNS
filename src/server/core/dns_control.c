@@ -151,6 +151,7 @@ typedef enum {
 } ctrl_state_t;
 
 typedef struct ctrl_client {
+    uid_t uid;                /* of the peer when it connected (LOCAL_PEERCRED) */
   int fd;
   ctrl_state_t state;
   time_t connect_time;
@@ -1846,6 +1847,7 @@ void *control_thread_func(void *arg) {
               continue;
           }
           c->fd = cfd;
+          c->uid = cr.cr_uid;
           c->state = CTRL_STATE_NEW;
           c->connect_time = time(NULL);
           c->last_active = c->connect_time;
@@ -1918,7 +1920,7 @@ void *control_thread_func(void *arg) {
               }
               c->state = CTRL_STATE_CMD_WAIT;
             } else {
-              logev_post(LOGC_GENERAL, LOG_LVL_ERROR, NULL, 0, "[Control] (ctl.auth) connection %d: authentication failed (%s); the connection is closed", cfd,
+              logev_post(LOGC_GENERAL, LOG_LVL_ERROR, NULL, 0, "[Control] (ctl.auth) connection %d of uid %lu: authentication failed (%s); the connection is closed", cfd, (unsigned long)c->uid,
                          strncmp(c->buf, "AUTH ", 5) != 0 ? "the first line is not AUTH" : "the answer to the challenge matches no key of the control channel");
               (void)ctl_send_all(cfd, "AUTH_FAILED\n", 12);
               free_ctrl_client(cfd);

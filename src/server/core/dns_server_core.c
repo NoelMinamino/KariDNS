@@ -8602,7 +8602,7 @@ int main(int argc, char **argv) {
      * child (the one that started has exited with 0); stderr is still the terminal's.  It holds the lock of the pid file: the file is this
      * start's and goes, as when a later step refuses the start */
     int e = errno;
-    syslog(LOG_ERR, "[Startup] Refusing to start: cannot run as a daemon: %s", strerror(e));
+    syslog(LOG_ERR, "[Startup] (start.config) Refusing to start: cannot run as a daemon: %s", strerror(e));
     if (g_pid_fd >= 0) {
       strlcpy(g_pid_file_path, effective_pid_file, sizeof(g_pid_file_path));
       g_supervisor_pid = getpid();
@@ -8681,7 +8681,7 @@ int main(int argc, char **argv) {
     const int addrs = g_config_db.config_a.listen_count < MAX_BIND_ADDRS ? g_config_db.config_a.listen_count : MAX_BIND_ADDRS;
     if (!be_udp_budget(num_workers, addrs, g_num_frontend_routers, lim, be_err, sizeof(be_err)) ||
         !open_backend_udp_sockets(&g_config_db.config_a, num_workers, be_err, sizeof(be_err))) {
-      syslog(LOG_ERR, "[Startup] Refusing to start: %s", be_err);
+      syslog(LOG_ERR, "[Startup] (start.config) Refusing to start: %s", be_err);
       if (g_broker_pid > 0) kill(g_broker_pid, SIGTERM);
       cleanup_pid_file();
       free_server_config_fields(&g_config_db.config_a);

@@ -68,7 +68,7 @@ mutant "a code without a dot" $M 's/\(zone\.load\.parse\) Missing SOA/(zoneparse
 mutant "no blank after a code" $M 's/\(zone\.load\.parse\) Missing SOA/(zone.load.parse)Missing SOA/' "a malformed code"
 mutant "two blanks before a code" $M 's/\] \(zone\.load\.parse\) Missing SOA/]  (zone.load.parse) Missing SOA/' "a malformed code"
 mutant "two blanks after a code" $M 's/\(zone\.load\.parse\) Missing SOA/(zone.load.parse)  Missing SOA/' "a malformed code"
-mutant "a code lost at one of its calls" $M 's/\(zone\.load\.parse\) Missing SOA/Missing SOA/' "zone.load.parse: 6 calls in src/, the table says 7"
+mutant "a code lost at one of its calls" $M 's/\(zone\.load\.parse\) Missing SOA/Missing SOA/' "(a code lost or added at a call?"
 mutant "a malformed code in the store" src/server/store/dns_store.c 's/"\(store\.write\) store: the index/"(store_write) store: the index/' "a malformed code"
 mutant "a malformed code in the loader" src/db/karidns_dbloader.c 's/server_code\("\(db\.signer\.stuck\) "\)/server_code("(db.signer.stuck)")/' "a malformed code"
 mutant "a malformed code in a quoted line" docs/karidns.md 's/\(xfr\.failed\)/(xfr_failed)/' "docs/karidns.md: quotes (xfr_failed)"

@@ -185,7 +185,7 @@ wl "$LOGD/s.log" 'xfer-in: debug 1: \[AXFR\] zone pri.test[.]*: refresh done: ' 
 grep 'asking primary' "$LOGD/s.log" | grep -q 'TSIG key xfer-key' && pass "L xfer-in: the key is named (its name only)" || fail "L xfer-in: no key name"
 wl "$LOGD/s.log" "notify: debug 1: client 127.0.0.1#[0-9]*: received NOTIFY for zone 'pri.test[.]*' (view '[^']*'), signed with key xfer-key[.]*: accepted" &&
     pass "L notify: a received NOTIFY at debug 1, accepted from a primary" || fail "L notify: no 'received NOTIFY' line"
-wl "$LOGD/s.log" "general: error: \[Control\] (ctl.auth) connection [0-9]*: authentication failed" && pass "L general: the failed control authentication is an error" || fail "L general: no authentication line"
+wl "$LOGD/s.log" "general: error: \[Control\] (ctl.auth) connection [0-9]* of uid [0-9]*: authentication failed" && pass "L general: the failed control authentication is an error" || fail "L general: no authentication line"
 ctl s reload > /dev/null
 wl "$LOGD/s.log" "general: debug 1: \[Core\] zone snapshot" && pass "L general: the zone snapshot of the reload at debug 1" || fail "L general: no zone snapshot line"
 wl "$LOGD/s.log" "zoneload: debug 1: \[Zone\] zone 'sfile.test[.]*' (view '[^']*'): reading '[^']*sfile.zone' again: a full reload reads every zone file" &&

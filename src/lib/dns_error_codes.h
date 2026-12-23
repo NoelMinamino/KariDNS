@@ -17,7 +17,7 @@
  */
 
 /* ---- the start ---- */
-X (START_CONFIG, "start.config", "E", 12, "Config Startup", "the configuration file cannot be read, has an error, or asks for something this start cannot do")
+X (START_CONFIG, "start.config", "E", 14, "Config Startup", "the configuration file cannot be read, has an error, or asks for something this start cannot do")
 X (START_BIND, "start.bind", "CE", 6, "Startup Backend Frontend", "an address of listen-on, or a source address of transfers or NOTIFY, cannot be bound")
 X (START_CONTROL_SOCKET, "start.control-socket", "E", 4, "Startup", "the control socket cannot be made or given to its group")
 X (START_RUNNING, "start.running", "E", 2, "Startup", "another server uses the same PID file or control socket")

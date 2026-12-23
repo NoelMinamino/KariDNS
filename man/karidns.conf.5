@@ -2736,15 +2736,15 @@ versions left the socket behind when the start was refused after the bind, for
 example by an allow-group owner or mode that could not be set, root-owned when
 its owner could not be set, and a fork or \fBsetsid()\fR that failed while
 karidns became a daemon exited without the hand-off of the log files and left
-the pid file; now that is \fB[Startup] Refusing to start: cannot run as a
-daemon: <reason>\fR on stderr, with exit status 1 when the first fork fails,
-while after a later failure the process that was started has already exited with
-0). The directory of a log file cannot be the directory of the pid file or of
-the control socket when karidns makes it for the log (it would go to the run
-user, and the next start would refuse the pid file or control socket directory
-as not root-owned) or when it is already not root-owned or writable by group or
-others: the run user writes to a log directory, and must not be able to replace
-the pid file or the socket. Such a start is refused with \fB[Startup]
+the pid file; now that is \fB[Startup] (start.config) Refusing to start: cannot
+run as a daemon: <reason>\fR on stderr, with exit status 1 when the first fork
+fails, while after a later failure the process that was started has already
+exited with 0). The directory of a log file cannot be the directory of the pid
+file or of the control socket when karidns makes it for the log (it would go to
+the run user, and the next start would refuse the pid file or control socket
+directory as not root-owned) or when it is already not root-owned or writable by
+group or others: the run user writes to a log directory, and must not be able to
+replace the pid file or the socket. Such a start is refused with \fB[Startup]
 (start.directory) Refusing to start: the pid file directory '...' is also the
 directory of the log file '...'; ...\fR (or \fBthe control socket directory\fR),
 before anything is bound; put the log files in a directory of their own. A

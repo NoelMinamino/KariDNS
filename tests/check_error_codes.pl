@@ -128,7 +128,7 @@ if ($counts) { print "$_->{name} ", $n{ $_->{name} } || 0, "\n" for @codes; exit
 for my $c (@codes) {
     my $name = $c->{name};
     if (!$sev{$name}) { push @err, "$name: no call in src/ writes it"; next; }
-    push @err, "$name: $n{$name} calls in src/, the table says $c->{calls} (a code lost or added at a call?)" if $n{$name} != $c->{calls};
+    push @err, "$name: $n{$name} calls in src/, the table says $c->{calls} (a code lost or added at a call?  When the calls are right: write this number into src/lib/dns_error_codes.h; tests/check_error_codes.pl --counts lists all)" if $n{$name} != $c->{calls};
     my %s = map { $_ => 1 } split //, $c->{sev};
     my %p = map { $_ => 1 } @{ $c->{prefix} };
     push @err, "$name: a line of severity $_ ($sev{$name}{$_}) is not in the table" for grep { !$s{$_} } sort keys %{ $sev{$name} };
