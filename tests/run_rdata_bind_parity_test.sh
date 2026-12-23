@@ -165,6 +165,7 @@ MPORT=$(kari_port 1 $((PORT + 1)))
 SPORT=$(kari_port 2 $((PORT + 2)))
 BPORT=$(kari_port 3 $((PORT + 3)))
 BSPORT=$(kari_port 4 $((PORT + 4)))
+NMPORT=$(kari_port 5 $((PORT + 5)))     # the mock primary of named alone: its connections are not the ones of karidns in TIME_WAIT, and its log says what named was sent
 if [ ! -x "$KARIDNS" ] || [ ! -x ./dag ]; then
     echo "SKIP (parts 2-4): karidns or dag is not built"
 else
@@ -202,9 +203,11 @@ EOF
           echo "  dnssec-validation no; transfers-in 100; transfers-per-ns 100; serial-query-rate 1000; };"
           echo "controls { };"
           echo "zone \"up.test\" { type primary; file \"bup.zone\"; allow-update { any; }; };"
-          while read -r c ty v hx own; do echo "zone \"$c.xr.test\" { type secondary; primaries { 127.0.0.1 port $MPORT; }; };"; done < "$T/cases"
+          while read -r c ty v hx own; do echo "zone \"$c.xr.test\" { type secondary; primaries { 127.0.0.1 port $NMPORT; }; };"; done < "$T/cases"
         } > "$T/named.conf"
-        "$NAMED" -g -c "$T/named.conf" > "$T/named.log" 2>&1 & PIDS="$PIDS $!"
+        $M xfr-rdata --port "$NMPORT" --log "$T/mock-named.log" & PIDS="$PIDS $!"
+        kari_wait_log "$T/mock-named.log" "READY port=" 15 || fail "the mock primary of named did not start" "$T/mock-named.log"
+        "$NAMED" -g -c "$T/named.conf" > "$T/named.log" 2>&1 & NPID=$!; PIDS="$PIDS $NPID"
         kari_wait_log "$T/named.log" "running" 15 || fail "named did not start" "$T/named.log"
     fi
     # the RCODE named 9.20.31 gives (measured): 0 for a case it takes, 2 for these faults, 1 for the others; NXT and NSEC3 updates BIND
@@ -243,10 +246,35 @@ EOF
         fi
     done < "$T/cases"
     if [ -n "$NAMED" ]; then
+        nstat() { grep "transfer of '$1\.xr\.test/IN'.*Transfer status: " "$T/named.log"; }
         while read -r c ty v hx own; do
-            i=0; while [ $i -lt 300 ] && ! grep -q "transfer of '$c\.xr\.test/IN'.*Transfer status: " "$T/named.log"; do sleep 0.1; i=$((i + 1)); done
-            st=$(grep "transfer of '$c\.xr\.test/IN'.*Transfer status: " "$T/named.log" | head -1 | sed 's/.*Transfer status: //')
-            if { [ "$v" = ok ] && [ "$st" = success ]; } || { [ "$v" = err ] && [ -n "$st" ] && [ "$st" != success ]; }; then pass
+            # a transfer of named can fail before the primary has answered it ("address in use": no free source port on a host with a narrow ephemeral range and
+            # many connections in TIME_WAIT).  That says nothing of the RDATA: named is told to ask again (a NOTIFY), 5 times at most, one connection per zone each
+            # Only a status line that came after the last request counts: an older one is not the answer to it.
+            i=0; base=0; asked=0; late=0; st=""; last=""
+            while [ $i -lt 600 ]; do
+                n=$(nstat "$c" | grep -c .)
+                st=""; again=""
+                [ "$n" -gt "$base" ] && st=$(nstat "$c" | sed -n '$s/.*Transfer status: //p')
+                [ -n "$st" ] && last=$st
+                case $st in
+                "") ;;
+                "address in use" | "address not available") again=1 ;;
+                *)  grep -q "^SENT zone=$c\.xr\.test " "$T/mock-named.log" && break
+                    late=$((late + 1)); [ "$late" -lt 30 ] || again=1 ;;    # (the mock writes SENT after it has sent: a moment for that line)
+                esac
+                if [ -n "$again" ]; then
+                    [ "$asked" -lt 5 ] || break
+                    asked=$((asked + 1)); late=0; sleep 1
+                    base=$(nstat "$c" | grep -c .)
+                    $M notify --port "$BPORT" --name "$c.xr.test" > /dev/null
+                fi
+                kari_alive "$NPID" || break                                 # (a named that is gone gives no more lines)
+                sleep 0.1; i=$((i + 1))
+            done
+            case $st in "address in use" | "address not available") st="" ;; esac
+            if ! grep -q "^SENT zone=$c\.xr\.test " "$T/mock-named.log"; then fail "AXFR $c.xr.test: named never got an answer from the primary (last: \"$last\")"
+            elif { [ "$v" = ok ] && [ "$st" = success ]; } || { [ "$v" = err ] && [ -n "$st" ] && [ "$st" != success ]; }; then pass
             else fail "AXFR $c.xr.test: named says \"$st\", the case says $v"; fi
         done < "$T/cases"
     fi

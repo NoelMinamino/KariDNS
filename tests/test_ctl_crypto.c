@@ -38,6 +38,7 @@ static void *mem_get(size_t n, const char *file, int line) {
     if (!b) return NULL;
     g_allocs++;
     b->n = n;
+    b->pad = g_allocs;                                       /* (the number of the allocation: piece_in()) */
     b->prev = ~(uintptr_t)0;
     b->next = g_blocks;
     if (blk(g_blocks)) blk(g_blocks)->prev = ~(uintptr_t)b;
@@ -78,6 +79,59 @@ static bool in_memory(const uint8_t *s, size_t n) {
         for (size_t k = 0; k + 16 <= b->n; k++) for (int w = 0; w < 4; w++) if (p[k] == want[w][0] && memcmp(p + k, want[w], 16) == 0) return true;
     }
     return false;
+}
+
+/* --- what a context makes of an AES key.  With AES instructions the schedule starts with the key as it is; other code of OpenSSL (vpaes on an arm64 CPU without them) keeps
+ * the schedule in a transformed form, and the raw key is nowhere.  So the form is taken from contexts of this CPU: the pieces of 16 bytes that a context with the key holds,
+ * that a second one with the same key holds as well (no address, no padding of one allocation) and that one with another key does not. --- */
+
+#define SIG_MAX 256
+typedef struct {
+    size_t n;
+    uint8_t b[SIG_MAX][16];
+} keyform_t;
+
+/* is the piece in a live block that was allocated after `from` and not after `to` (both values of g_allocs) */
+static bool piece_in(const uint8_t *piece, uint64_t from, uint64_t to) {
+    for (const blk_t *b = blk(g_blocks); b; b = blk(b->next)) {
+        if (b->pad <= from || b->pad > to) continue;
+        const uint8_t *p = (const uint8_t *)(b + 1);
+        for (size_t k = 0; k + 16 <= b->n; k++) if (p[k] == piece[0] && memcmp(p + k, piece, 16) == 0) return true;
+    }
+    return false;
+}
+
+static bool sig_in_memory(const keyform_t *s) {
+    for (size_t i = 0; i < s->n; i++) if (piece_in(s->b[i], 0, UINT64_MAX)) return true;
+    return false;
+}
+
+static EVP_CIPHER_CTX *gcm_ctx_of(const EVP_CIPHER *g, const uint8_t key[32], const uint8_t iv[12]) {
+    EVP_CIPHER_CTX *x = EVP_CIPHER_CTX_new();
+    CHECK(x && EVP_EncryptInit_ex2(x, g, key, iv, NULL) == 1);
+    return x;
+}
+
+static void gcm_sig(const EVP_CIPHER *g, const uint8_t key[32], const uint8_t iv[12], keyform_t *s) {
+    uint8_t other[32];
+    for (int i = 0; i < 32; i++) other[i] = (uint8_t)~key[i];
+    const uint64_t a = g_allocs;
+    EVP_CIPHER_CTX *x = gcm_ctx_of(g, key, iv);
+    const uint64_t b = g_allocs;
+    EVP_CIPHER_CTX *same = gcm_ctx_of(g, key, iv);
+    const uint64_t c = g_allocs;
+    EVP_CIPHER_CTX *diff = gcm_ctx_of(g, other, iv);
+    const uint64_t d = g_allocs;
+    s->n = 0;
+    for (const blk_t *q = blk(g_blocks); q; q = blk(q->next)) {
+        if (q->pad <= a || q->pad > b) continue;
+        const uint8_t *p = (const uint8_t *)(q + 1);
+        for (size_t k = 0; k + 16 <= q->n && s->n < SIG_MAX; k += 16)
+            if (piece_in(p + k, b, c) && !piece_in(p + k, c, d)) memcpy(s->b[s->n++], p + k, 16);
+    }
+    EVP_CIPHER_CTX_free(x);
+    EVP_CIPHER_CTX_free(same);
+    EVP_CIPHER_CTX_free(diff);
 }
 
 static size_t hexd(const char *h, uint8_t *out) {
@@ -150,18 +204,23 @@ static void contexts_wiped(void) {
     t_fill(key, sizeof(key));
     EVP_CIPHER *g = EVP_CIPHER_fetch(NULL, "AES-256-GCM", NULL);
     EVP_CIPHER_CTX *x = EVP_CIPHER_CTX_new();
-    CHECK(g && x && !in_memory(key, 32) && EVP_EncryptInit_ex2(x, g, key, iv, NULL) == 1 && in_memory(key, 32));
+    static keyform_t sig;
+    CHECK(g && x);
+    gcm_sig(g, key, iv, &sig);
+    CHECK(sig.n >= 15);                                      /* (at least the 15 round keys of AES-256) */
+    CHECK(!sig_in_memory(&sig) && EVP_EncryptInit_ex2(x, g, key, iv, NULL) == 1 && sig_in_memory(&sig));
     EVP_CIPHER_CTX_free(x);
-    EVP_CIPHER_free(g);
-    CHECK(!in_memory(key, 32));
+    CHECK(!in_memory(key, 32) && !sig_in_memory(&sig));
     EVP_MD_CTX *m = EVP_MD_CTX_new();
     CHECK(m && EVP_DigestInit_ex(m, EVP_sha384(), NULL) == 1 && EVP_DigestUpdate(m, key, 32) == 1 && in_memory(key, 32));
     EVP_MD_CTX_free(m);
     for (int i = 0; i < 3; i++) {
         t_fill(key, sizeof(key));
-        CHECK(ctl_seal(C, key, iv, p, 16, p, sizeof(p), c) == CTL_OK && !in_memory(key, 32));
-        CHECK(ctl_open(C, key, iv, p, 16, c, sizeof(c), c) == CTL_OK && !in_memory(key, 32));
-        CHECK(ctl_open(C, key, iv, p, 16, c, sizeof(c), c) != CTL_OK && !in_memory(key, 32));             /* c is not sealed now */
+        gcm_sig(g, key, iv, &sig);                               /* (IV of the calls below: what the context derives from key and IV is looked for too) */
+        CHECK(sig.n >= 15 && !sig_in_memory(&sig));
+        CHECK(ctl_seal(C, key, iv, p, 16, p, sizeof(p), c) == CTL_OK && !in_memory(key, 32) && !sig_in_memory(&sig));
+        CHECK(ctl_open(C, key, iv, p, 16, c, sizeof(c), c) == CTL_OK && !in_memory(key, 32) && !sig_in_memory(&sig));
+        CHECK(ctl_open(C, key, iv, p, 16, c, sizeof(c), c) != CTL_OK && !in_memory(key, 32) && !sig_in_memory(&sig));             /* c is not sealed now */
         t_fill(key, sizeof(key));
         CHECK(ctl_hmac(C, key, 32, p, sizeof(p), h) == CTL_OK && !in_memory(key, 32));
         t_fill(h, sizeof(h));
@@ -173,6 +232,7 @@ static void contexts_wiped(void) {
         t[70] = t[70] == 'A' ? 'B' : 'A';
         CHECK(ctl_code_get(C, t, s2, f2) != CTL_OK && !in_memory(s, sizeof(s)));
     }
+    EVP_CIPHER_free(g);
     const uint64_t before = g_allocs;
     for (int i = 0; i < 100; i++) {
         t_fill(key, sizeof(key));

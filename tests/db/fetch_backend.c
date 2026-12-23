@@ -11,6 +11,7 @@
  *   wait:N                  read until N answers (a whole zone or a ZONE_FAILED) have come
  *   begin:ID                read until the ZONE_BEGIN of request ID has come (the loader is busy with it; the stream is read byte by byte up to it, so the rest of the zone stays with the loader)
  *   hold:MS                 wait MS milliseconds without reading either stream
+ *   queued                  return when the loader's reader thread has read every request sent so far, without reading either stream meanwhile
  *   sleep:MS                keep serving the streams for MS milliseconds
  *   garbage:fetch           write bytes that are not KDB1 on the fetch stream; then wait for the loader to close it
  *   badmain                 send a FETCH_REQ on the first stream (a protocol error there); then wait for the loader to end
@@ -30,6 +31,7 @@
  *   --postgresql=CONNINFO:SCHEMA   the PostgreSQL driver (DBFILE is then ignored)
  *   --log=FILE              every manifest / changes entry, one line each:  M view id name kind stamped gen time serial   /   C view op id name kind stamped force gen time serial
  *   --signer-wait=0         CONFIG signer_wait 0
+ *   --small-fetch-buffer    4 KiB socket buffers for what the loader writes on the fetch stream: an answer that is not read keeps its worker busy, however small the zone
  *   --fail-batch=N[:ERRNO]  answer the N-th BATCH_END (counted from 1) with BATCH_RESULT tag 7 = ERRNO (default ENOSPC): the store could not record the batch (0.7,
  *                           KDB_FEAT_BATCH_STATUS); only when the loader's HELLO offers the feature
  * More items:
@@ -100,7 +102,7 @@ static int g_child_status;
 static const char *g_dbfile;
 /* 0.7 WP7a: the store protocol */
 #define MAXV 8
-static bool g_store, g_auto, g_signer_wait = true;
+static bool g_store, g_auto, g_signer_wait = true, g_small_fetch_buffer;
 static unsigned g_nviews = 1, g_auto_sec = 1;
 static const char *g_pg_conninfo, *g_pg_schema;
 static struct { bool has; uint64_t cursor; uint8_t ident[KDB_IDENT_MAX]; uint8_t ilen; } g_cfg_cur[MAXV];      /* what CONFIG says */
@@ -144,7 +146,7 @@ static void send_enc(int fd) {
     kdb_enc_reset(&g_enc);
 }
 
-static void send_config(void) {
+static void build_config(void) {
     kdb_enc_reset(&g_enc);
     kdb_enc_begin(&g_enc, KDB_T_CONFIG);
     kdb_enc_u64(&g_enc, 1, 1);
@@ -176,6 +178,10 @@ static void send_config(void) {
     if (!g_signer_wait) kdb_enc_u8(&g_enc, 9, 0);
     if (g_store) kdb_enc_u8(&g_enc, 10, 1);
     kdb_enc_end(&g_enc);
+}
+
+static void send_config(void) {
+    build_config();
     if (g_fetch.fd >= 0 && !g_enc.err) write_all(g_fetch.fd, g_enc.buf, g_enc.len);      /* (the requests are read with the CONFIG that stands before them on their own stream) */
     send_enc(g_main.fd);
 }
@@ -513,6 +519,32 @@ static void send_reload(bool all, bool force, unsigned view, const char *zone) {
     send_enc(g_main.fd);
 }
 
+/* Returns when the loader's reader thread has read every request sent so far: behind them goes the CONFIG again and again (the same views: the loader keeps its queue), more
+ * bytes than the socket and the reader's buffer (64 KiB) hold, so the last one is written only when the reader is past the requests.  Nothing is read here: a worker that is
+ * writing an answer larger than its socket buffer stays busy. */
+static void wait_queued(void) {
+    build_config();
+    if (g_enc.err) die("cannot encode a message");
+    size_t sent = 0;
+    const int64_t end = now_ms() + 30000;
+    while (sent < (1u << 20)) {
+        size_t off = 0;
+        while (off < g_enc.len) {
+            ssize_t w = write(g_fetch.fd, g_enc.buf + off, g_enc.len - off);
+            if (w > 0) {
+                off += (size_t)w;
+                continue;
+            }
+            if (w < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) die("queued: the fetch stream is gone");
+            if (now_ms() >= end) die("queued: the loader does not read the fetch stream");
+            struct pollfd pf = { g_fetch.fd, POLLOUT, 0 };
+            poll(&pf, 1, 100);
+        }
+        sent += off;
+    }
+    kdb_enc_reset(&g_enc);
+}
+
 static void chan_init(chan_t *c, int fd) {
     c->fd = fd;
     c->body = malloc(KDB_MAX_BODY);
@@ -530,6 +562,7 @@ int main(int argc, char **argv) {
         else if (strncmp(o, "--views=", 8) == 0) g_nviews = (unsigned)atoi(o + 8);
         else if (strncmp(o, "--auto", 6) == 0) { g_auto = true; if (o[6] == '=') g_auto_sec = (unsigned)atoi(o + 7); }
         else if (strcmp(o, "--signer-wait=0") == 0) g_signer_wait = false;
+        else if (strcmp(o, "--small-fetch-buffer") == 0) g_small_fetch_buffer = true;
         else if (strncmp(o, "--fail-batch=", 13) == 0) {
             char *p = NULL;
             g_fail_batch = (unsigned)strtoul(o + 13, &p, 10);
@@ -588,6 +621,10 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     int a[2], f[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, a) != 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, f) != 0) die("socketpair");
+    if (g_small_fetch_buffer) {                  /* (the send buffer counts on Linux, the receive buffer of the peer on FreeBSD) */
+        const int small = 4096;
+        if (setsockopt(f[1], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) != 0 || setsockopt(f[0], SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)) != 0) die("setsockopt");
+    }
     g_pid = fork();
     if (g_pid < 0) die("fork");
     if (g_pid == 0) {
@@ -663,6 +700,8 @@ int main(int argc, char **argv) {
             print_state();
         } else if (strncmp(it, "hold:", 5) == 0) {
             usleep((useconds_t)atoi(it + 5) * 1000);            /* (no reading: the loader keeps the zone it is writing, its reader thread gets the time to queue the requests that were sent) */
+        } else if (strcmp(it, "queued") == 0) {
+            wait_queued();
         } else if (strncmp(it, "sleep:", 6) == 0) {
             service(atoi(it + 6), NULL, NULL);
         } else if (strcmp(it, "garbage:fetch") == 0) {

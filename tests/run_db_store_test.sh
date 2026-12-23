@@ -7,7 +7,7 @@
 #   - every query is answered; the first pass over the zones reads them from the loader (the fetch counter of dbstatus goes up) and the store holds them all afterwards
 #   - after zones were taken out of memory a second pass is answered by ATTACH: the fetch counter stays where it was, the attach counter of `karictl store` goes up, zones were
 #     detached, and the answers (answer, authority and additional sections of a set of queries on a subset of the zones) are those of the reference server, byte for byte
-#   - kill -9 of the server, a restart on the same store, the loader stopped (SIGSTOP) once the directory is there: the zones are answered from the store alone (no fetch), the
+#   - kill -9 of the server (once the end of the first fill is on disk: before that a crash goes back to the empty store), a restart on the same store, the loader stopped (SIGSTOP) once the directory is there: the zones are answered from the store alone (no fetch), the
 #     answers are the reference's
 #   - one byte of a record is damaged (the server stopped cleanly first): that zone is read from the database (a fetch, the damage is counted, a line is logged) and answered
 #     right; the other zones still attach
@@ -64,13 +64,39 @@ stop_one() {
     [ -n "$p" ] && echo "  (stop of $p: $((i / 10)).$((i % 10)) s, the rest of the instance $((j / 10)).$((j % 10)) s)" >> "$T/stops.log"
     return 0
 }
-# kill9_a: kill -9 of the server under test (a.conf), and the wait until none of its processes is left (a Backend in an fsync() ends only when the fsync() returns: under a
+# kill9_a N: kill -9 of the server under test (a.conf), and the wait until none of its processes is left (a Backend in an fsync() ends only when the fsync() returns: under a
 # disk load the next start met its control socket, "Another KariDNS instance is already running", 2026-11-26)
+# Before it, the wait until the N zones are stored AND the end of the first fill is on disk.  store.zones.stored counts the zones in the store of the running server; the first fill of an empty
+# store keeps no journal, and a crash before the checkpoint that ends it goes back to the empty store (docs/karidns.md, "The first fill without a journal"): store.bulk.active=0 and
+# store.bulk.end_pending=0 say that it is over.  That checkpoint is about ten fsync(): 0.1 s on an idle disk, more than the queries before the kill take when each of them waits a second or two (a full
+# suite, 2026-12-24: the restarted store was empty, and the queries to a stopped loader ran into the time limit of the suite)
+fill_state() { $KA store -k 2>/dev/null | grep -E '^store\.(zones\.(stored|known)|bulk\.(active|end_pending|checkpoints)|checkpoint\.count|state|journal\.state)=' | tr '\n' ' '; }
+durable() {
+    FST=$(fill_state)
+    ds=$(echo "$FST" | sed -n 's/.*store\.zones\.stored=\([0-9]*\) .*/\1/p')
+    [ "${ds:-0}" -ge "$1" ] || return 1
+    case "$FST" in *"store.bulk.active=0 "*) ;; *) return 1;; esac
+    case "$FST" in *"store.bulk.end_pending=0 "*) return 0;; esac
+    return 1
+}
 kill9_a() {
+    dt0=$(date +%s)
+    if waitfor 300 durable "$1"; then echo "  before kill -9 ($(($(date +%s) - dt0)) s waited until the first fill was on disk): $FST"
+    else fail "the $1 zones of the store are not durable after $(($(date +%s) - dt0)) s, the kill comes too early: $FST"; grep -E 'bulk fill|first fill|store\.(write|open)' "$T/a.log" | tail -5; fi
     kari_kill_tree "$SRV"; SRV=""
     j=0; while [ -n "$(kari_conf_pids "$T/a.conf")" ] && [ $j -lt 600 ]; do sleep 0.1; j=$((j + 1)); done
     [ $j -lt 600 ] || echo "  (processes of a.conf left 60 s after kill -9: $(kari_conf_pids "$T/a.conf" | tr '\n' ' '))"
     sleep 0.5
+}
+# recovered N: after a kill -9 and a restart: the store holds its N zones, and what the restart found (recovery_diag prints it when it does not)
+recovery_diag() {
+    echo "  the restart: $($KA store -k 2>/dev/null | grep -E '^store\.(zones\.(stored|known)|recovery\.(created|was_clean|rebuilt|records_replayed|used_older_super)|bulk\.(resumed|recoveries|recovered_known))=' | tr '\n' ' ')"
+    grep -h -E 'bulk fill|zone store (is on|was created)|moved aside|superblock|store: recovered' "$T/a.log" | cut -c1-300 | tail -6
+}
+recovered() {
+    [ "$(sf store.zones.stored)" -ge "$1" ] 2>/dev/null && [ "$(sf store.bulk.recoveries)" = 0 ] && return 0
+    fail "the store lost zones at the kill -9 ($(sf store.zones.stored) of $1 stored now, what is missing is read from the database again)"; recovery_diag
+    return 1
 }
 ZFS_DS=""
 TMPFS_MP=""
@@ -298,13 +324,15 @@ echo "  answers on the subset: the server with the store against the reference"
 subset_answers "$PB" "$T/ref.ans" ref
 subset_answers "$PA" "$T/a1.ans"
 if cmp -s "$T/ref.ans" "$T/a1.ans" && [ -s "$T/ref.ans" ]; then pass "the answers are the reference's ($(grep -c '^##' "$T/ref.ans") queries, $(wc -l < "$T/ref.ans" | tr -d ' ') lines)"; else fail "the answers differ from the reference"; subset_diff "$T/ref.ans" "$T/a1.ans"; fi
-waitfor 30 stored_all >/dev/null
 
 echo "== kill -9, a restart on the same store, the loader stopped: answered from the store alone"
-kill9_a
+kill9_a "$NZ"
 conf a "memory-limit 1m; store \"$T/store\"; store-threads 2; store-mode ${STORE_MODE:-auto};"
 start_one a
 grep -q "\[Store\] the zone store is on" "$T/a.log" && pass "the store was opened again ($(grep '\[Store\] the zone store is on' "$T/a.log" | sed 's/.*zone store is on: //'))" || fail "no 'zone store is on' line after the restart: $(grep Store "$T/a.log" | head -3)"
+# (with the loader stopped a query of a zone that is not in the store waits for its 8 s: 2000 of them are half an hour.  They are sent only to a store that has every zone)
+if recovered "$NZ"; then
+pass "the store has all $NZ zones after the kill -9"
 LPID=$(sed -n 's/.*Database loader .* started (pid \([0-9]*\)).*/\1/p' "$T/a.log" | tail -1)
 if [ -n "$LPID" ]; then kill -STOP "$LPID"; pass "the loader (pid $LPID) is stopped"; else fail "could not find the loader process"; fi
 pass_all 1 "$NZ" 1
@@ -314,6 +342,7 @@ pass_all 1 "$NZ" 1
 subset_answers "$PA" "$T/a2.ans"
 if cmp -s "$T/ref.ans" "$T/a2.ans"; then pass "the answers after the restart are the reference's"; else fail "the answers after the restart differ"; subset_diff "$T/ref.ans" "$T/a2.ans"; fi
 [ -n "$LPID" ] && kill -CONT "$LPID" 2>/dev/null
+fi
 
 echo "== a damaged record: that zone is read from the database, the others still attach"
 stop_one "$SRV"; SRV=""
@@ -406,13 +435,13 @@ nsq "$PB" "$T/ns.ref2"
 nsq "$PA" "$T/ns.a2"
 cmp -s "$T/ns.ref2" "$T/ns.a2" && pass "the answers after the change are the reference's" || { fail "the answers after the change differ"; diff "$T/ns.ref2" "$T/ns.a2" | head -10; }
 # kill -9, a restart on the same store
-kill9_a
+kill9_a 2
 conf a "store \"$T/store5\"; store-threads 2; store-mode ${STORE_MODE:-auto};"
 start_one a
 waitfor 30 ns_chg && pass "after kill -9 and a restart the zone is served again" || fail "after the restart the long zone is not served"
 nsq "$PA" "$T/ns.a3"
 cmp -s "$T/ns.ref2" "$T/ns.a3" && pass "the answers after the restart are the reference's, byte for byte" || { fail "the answers after the restart differ"; diff "$T/ns.ref2" "$T/ns.a3" | head -10; }
-[ "$(sf store.zones.nonstore)" = 0 ] && [ "$(sf store.zones.stored)" = 2 ] && pass "both zones are in the store after the restart" || fail "nonstore=$(sf store.zones.nonstore) stored=$(sf store.zones.stored) after the restart"
+[ "$(sf store.zones.nonstore)" = 0 ] && [ "$(sf store.zones.stored)" = 2 ] && pass "both zones are in the store after the restart" || { fail "nonstore=$(sf store.zones.nonstore) stored=$(sf store.zones.stored) after the restart"; recovery_diag; }
 # a clean restart as well
 stop_one "$SRV"; SRV=""
 start_one a
@@ -592,11 +621,11 @@ scrub_done() { [ "$(sf store.scrub.passes)" -ge 1 ] 2>/dev/null; }
 waitfor 120 scrub_done && pass "the scrub pass is over: $(sf store.scrub.zones_checked) zones, $(sf store.scrub.bytes_checked) bytes read, bad images $(sf store.scrub.bad_images), bad cells $(sf store.scrub.bad_cells), bad index $(sf store.scrub.bad_index)" || fail "the scrub did not end: $($KA store | grep -A12 '^scrub:')"
 [ "$(sf store.scrub.bad_images)$(sf store.scrub.bad_cells)$(sf store.scrub.bad_index)" = 000 ] && pass "the scrub found nothing wrong" || fail "the scrub found damage"
 # kill -9 and a restart
-kill9_a
+kill9_a "$NZ"
 start_one a
 subset_answers "$PA" "$T/cl.a3"
 cmp -s "$T/cl.ref" "$T/cl.a3" && pass "after kill -9 and a restart the answers are the reference's" || { fail "after the restart the answers differ"; diff "$T/cl.ref" "$T/cl.a3" | head -6; }
-[ "$(sf store.zones.stored)" = "$NZ" ] && [ "$(sf store.recovery.rebuilt)" = 0 ] && pass "the restart found every zone in the store without a rebuild" || fail "stored=$(sf store.zones.stored) rebuilt=$(sf store.recovery.rebuilt)"
+[ "$(sf store.zones.stored)" = "$NZ" ] && [ "$(sf store.recovery.rebuilt)" = 0 ] && pass "the restart found every zone in the store without a rebuild" || { fail "stored=$(sf store.zones.stored) rebuilt=$(sf store.recovery.rebuilt)"; recovery_diag; }
 stop_one "$SRV"; SRV=""
 stop_one "$REF"; REF=""
 set_serial 1

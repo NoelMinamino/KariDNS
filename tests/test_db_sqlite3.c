@@ -37,6 +37,11 @@ static void *ut_realloc(void *p, size_t n) {
 }
 #define CAT_BIG 3                                /* (0.8 A10: a catalog of 3 members is "big" here, and 300 ms is its bound: test_catalog_loader()) */
 #define CAT_REGEN_MS 300
+/* the loader's monotonic clock, which a test can hold still (test_catalog_loader()): the bound of CAT_REGEN_MS is then passed by moving the clock, not by the speed of the host */
+#include "dns_utils.h"
+static int64_t ut_clock_held, ut_clock_ahead;      /* held: the time the clock stands at (0: it runs, `ahead` ms in front of the real one) */
+static int64_t ut_mono_ms(void) { return ut_clock_held ? ut_clock_held : dns_mono_ms() + ut_clock_ahead; }
+#define dns_mono_ms ut_mono_ms
 #define main dbloader_main
 #define realloc ut_realloc
 #include "../src/db/karidns_dbloader.c"
@@ -7500,7 +7505,7 @@ static void test_catalog_loader(void) {
     int64_t *aff = NULL;
     size_t naff = 0;
     int64_t chg1[1] = { 2 };
-    usleep(400 * 1000);                                                              /* (the bound for a big catalog is over) */
+    ut_clock_held = dns_mono_ms() + 400;                                             /* (the bound for a big catalog is over; the clock stands still from here) */
     CHECK(producers_prime(&x) == 0);                                                 /* the producers of the source: cat.test, nosoa.test, p2.test; keeps their members */
     CHECK(producers_affected(&x, chg1, 1, &aff, &naff) == 0 && naff == 1 && aff[0] == 1);
     free(aff);
@@ -7523,7 +7528,7 @@ static void test_catalog_loader(void) {
     free(lp.err);
     CHECK(producers_affected(&x, chg1, 1, &aff, &naff) == 0 && naff == 0);          /* too soon: put off */
     CHECK(producers_affected(&x, NULL, 0, &aff, &naff) == 0 && naff == 0);          /* ... and not yet due */
-    usleep(400 * 1000);
+    ut_clock_held += 400;
     CHECK(producers_affected(&x, NULL, 0, &aff, &naff) == 0 && naff == 1 && aff[0] == 1);          /* due: made without a change in the log */
     free(aff);
     CHECK(producers_affected(&x, NULL, 0, &aff, &naff) == 0 && naff == 0);          /* (and once) */
@@ -7547,12 +7552,12 @@ static void test_catalog_loader(void) {
         CHECK(producers_affected(&x, chg1, 1, &aff, &naff) == 0 && naff == 1 && aff[0] == 1);   /* a change within the bound, in a load that was asked for: not put off */
         free(aff);
         /* H3: a read of the members that left the content as it was counts as the last one (record-only churn): an auto batch puts the next one off, and it comes when the bound is over */
-        usleep(400 * 1000);
+        ut_clock_held += 400;
         uint64_t msx = 0;
         CHECK(producer_stamp(&x, 1, "cat.test", &msx) == 0);
         x.batch_kind = KDB_BATCH_AUTO;
         CHECK(producers_affected(&x, chg1, 1, &aff, &naff) == 0 && naff == 0);
-        usleep(400 * 1000);
+        ut_clock_held += 400;
         CHECK(producers_affected(&x, NULL, 0, &aff, &naff) == 0 && naff == 1 && aff[0] == 1);
         free(aff);
         /* H1: the first drain sends an entry for each catalog of the view: st_late_prime() marks them all */
@@ -7575,6 +7580,11 @@ static void test_catalog_loader(void) {
         x.st.late = NULL;
         x.st.nlate = x.st.clate = 0;
         x.batch_kind = KDB_BATCH_STARTUP;
+    }
+    {   /* the clock runs again, from where it stood */
+        const int64_t held = ut_clock_held;
+        ut_clock_held = 0;
+        ut_clock_ahead = held - ut_mono_ms();
     }
     /* Q3: a catalog producer that is to be signed is refused (PRESIGNED metadata, or cryptokeys), not served unsigned; another zone with PRESIGNED is not refused for it */
     {
