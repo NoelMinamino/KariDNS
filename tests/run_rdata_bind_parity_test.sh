@@ -207,7 +207,7 @@ EOF
         } > "$T/named.conf"
         $M xfr-rdata --port "$NMPORT" --log "$T/mock-named.log" & PIDS="$PIDS $!"
         kari_wait_log "$T/mock-named.log" "READY port=" 15 || fail "the mock primary of named did not start" "$T/mock-named.log"
-        "$NAMED" -g -c "$T/named.conf" > "$T/named.log" 2>&1 & PIDS="$PIDS $!"
+        "$NAMED" -g -c "$T/named.conf" > "$T/named.log" 2>&1 & NPID=$!; PIDS="$PIDS $NPID"
         kari_wait_log "$T/named.log" "running" 15 || fail "named did not start" "$T/named.log"
     fi
     # the RCODE named 9.20.31 gives (measured): 0 for a case it takes, 2 for these faults, 1 for the others; NXT and NSEC3 updates BIND
@@ -250,23 +250,30 @@ EOF
         while read -r c ty v hx own; do
             # a transfer of named can fail before the primary has answered it ("address in use": no free source port on a host with a narrow ephemeral range and
             # many connections in TIME_WAIT).  That says nothing of the RDATA: named is told to ask again (a NOTIFY), 5 times at most, one connection per zone each
-            i=0; seen=0; asked=0; st=""
+            # Only a status line that came after the last request counts: an older one is not the answer to it.
+            i=0; base=0; asked=0; late=0; st=""; last=""
             while [ $i -lt 600 ]; do
-                st=$(nstat "$c" | sed -n '$s/.*Transfer status: //p')
-                case $st in
-                "" | "address in use" | "address not available") ;;
-                *) grep -q "^SENT zone=$c\.xr\.test " "$T/mock-named.log" && break ;;
-                esac
                 n=$(nstat "$c" | grep -c .)
-                if [ "$n" -gt "$seen" ]; then
-                    seen=$n
+                st=""; again=""
+                [ "$n" -gt "$base" ] && st=$(nstat "$c" | sed -n '$s/.*Transfer status: //p')
+                [ -n "$st" ] && last=$st
+                case $st in
+                "") ;;
+                "address in use" | "address not available") again=1 ;;
+                *)  grep -q "^SENT zone=$c\.xr\.test " "$T/mock-named.log" && break
+                    late=$((late + 1)); [ "$late" -lt 30 ] || again=1 ;;    # (the mock writes SENT after it has sent: a moment for that line)
+                esac
+                if [ -n "$again" ]; then
                     [ "$asked" -lt 5 ] || break
-                    asked=$((asked + 1)); sleep 1
+                    asked=$((asked + 1)); late=0; sleep 1
+                    base=$(nstat "$c" | grep -c .)
                     $M notify --port "$BPORT" --name "$c.xr.test" > /dev/null
                 fi
+                kari_alive "$NPID" || break                                 # (a named that is gone gives no more lines)
                 sleep 0.1; i=$((i + 1))
             done
-            if ! grep -q "^SENT zone=$c\.xr\.test " "$T/mock-named.log"; then fail "AXFR $c.xr.test: named never got an answer from the primary (last: \"$st\")"
+            case $st in "address in use" | "address not available") st="" ;; esac
+            if ! grep -q "^SENT zone=$c\.xr\.test " "$T/mock-named.log"; then fail "AXFR $c.xr.test: named never got an answer from the primary (last: \"$last\")"
             elif { [ "$v" = ok ] && [ "$st" = success ]; } || { [ "$v" = err ] && [ -n "$st" ] && [ "$st" != success ]; }; then pass
             else fail "AXFR $c.xr.test: named says \"$st\", the case says $v"; fi
         done < "$T/cases"

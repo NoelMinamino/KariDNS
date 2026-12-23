@@ -280,8 +280,13 @@ start_server
 sleep 1
 setwww sg4.test 192.0.2.21
 bump sg4.test 1 2
+t0=$(date +%s)
 $KCTL reload sg4.test > /dev/null 2>&1
-wait_ans www.sg4.test 192.0.2.21 30 && pass "the reload request serves the change at once (inside the 4 s window)" || fail "the reload request did not serve the change"
+if wait_ans www.sg4.test 192.0.2.21 30; then
+    took=$(($(date +%s) - t0))
+    pass "the reload request serves the change ($took s after it; the coalesce window is 4 s)"
+    [ "$took" -le 4 ] || echo "         note: more than 4 s: this run does not show that the change was served inside the window"
+else fail "the reload request did not serve the change"; fi
 sleep 6
 nowait && pass "the batch has read the rows of the change: sg4.test does not wait (covered)" || { fail "sg4.test is on the list of the zones that wait for the signer"; dbst | sed 's/^/         /'; }
 setwww sg4.test 192.0.2.22
