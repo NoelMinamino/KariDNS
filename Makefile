@@ -1106,7 +1106,7 @@ dns_tls_mock: tests/dns_tls_mock.c
 	$(CC_DEPS) $(CFLAGS) tests/dns_tls_mock.c -o dns_tls_mock $(LDFLAGS) -lssl -lcrypto -lpthread
 
 test_dq_plat: $(TEST_DQ_PLAT_SRCS)
-	$(CC_DEPS) $(CFLAGS) $(TEST_DQ_PLAT_SRCS) -o test_dq_plat $(LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) $(TEST_DQ_PLAT_SRCS) -o test_dq_plat $(LDFLAGS) $(WIN_LDFLAGS)
 
 dq_plat_test: test_dq_plat
 	./test_dq_plat
