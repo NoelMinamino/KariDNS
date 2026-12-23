@@ -1,18 +1,25 @@
 #!/bin/sh
-# karidns-signzone as karidns-signer calls it (sign -N increment -R -u --keys-fd, -x with an active ZSK, else -z), through whole key rollovers (RFC 6781 section 4.1).
+# karidns-signzone as karidns-signer calls it (sign -N increment -R -u --keys-fd), through whole key rollovers (RFC 6781 section 4.1).  The input, the keys that sign and the mode (-x, -z, --no-reuse)
+# are made by the signer's own functions (signer/lib/pipeline.js, through signzone_rollover_keys.mjs).
 #
-# A step is the DNSKEY RRset (keys that are active or published only) and the active keys on the descriptor; in each step the zone is signed several times, on a clock that --now moves on, so that
-# signatures become due and those of earlier steps expire (validity 10 days, -i 3 days).  The SOA changes in every run, and a record in every second one.  After each run:
-#   - sign has accepted its own zone, and so does verify --strict at that time
+# A step is the DNSKEY RRset: the active keys, and those that are published only; in each step the zone is signed several times, on a clock that --now moves on, so that signatures become due and
+# those of earlier steps expire (validity 10 days, -i 3 days).  The SOA changes in every run; names are added in every run and taken out later, also names with empty non-terminals above them and
+# insecure delegations, and a record changes in every second run.  After each run:
+#   - sign has accepted its own zone, and so does verify --strict at that time (with a ZONEMD: its digest too)
 #   - each RRset has, for each algorithm of the DNSKEY RRset, an RRSIG that is valid at that time and names a key of the DNSKEY RRset (RFC 4035 section 2.2; read from the text by perl, not by our code)
+# and at the end of a rollover from one algorithm to another each RRset has one RRSIG, and none has expired.
 # BIND's dnssec-verify has no such clock: the same steps are made with a second zone on the real clock, signed twice in each (the second time all signatures are due), for it (where it is installed).
-# The rollovers: ZSK pre-publish, KSK double signature, KSK + ZSK and CSK to KSK + ZSK of another algorithm, CSK to CSK (the same and another algorithm), CSK to KSK + ZSK and back;
-# with keys that have key tags of their own, and with keys that have the same one (tests/signzone/eqtag).
-#   KARIDNS_ROLLOVER_FULL=1: each rollover in both directions of the algorithms 13 and 15, every collision, runs every day and every 4 days, NSEC and NSEC3, with and without changed records
+# The rollovers: ZSK pre-publish, KSK double signature, KSK + ZSK and CSK to KSK + ZSK of another algorithm (at once, key by key, with keys that are published only on the way), CSK to CSK (the same
+# and another algorithm), CSK to KSK + ZSK and back; with keys that have key tags of their own, and with keys that have the same one (tests/signzone/eqtag); NSEC, NSEC3, opt-out, ZONEMD.
+#   KARIDNS_ROLLOVER_FULL=1: each rollover in both directions of the algorithms 13 and 15, every collision, runs every day and every 4 days, each kind of chain, with and without changed names
+#   SIGNER_PIPELINE: another pipeline.js (to see that the test fails with it)
+# SKIP (exit 0) without node 22.
 
 SZ=${SIGNZONE:-./karidns-signzone}
 [ -x "$SZ" ] || { echo "[-] FAIL: $SZ not built"; exit 1; }
 case $SZ in /*) ;; *) SZ=$(pwd)/$SZ ;; esac
+NODE=${NODE:-node}; PIPE=${SIGNER_PIPELINE:-$(pwd)/signer/lib/pipeline.js}
+command -v "$NODE" >/dev/null 2>&1 && "$NODE" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' || { echo "SKIP: node 22 or newer is needed (the rollover rules are the signer's)"; exit 0; }
 T=$(pwd)/tests
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/kz_roll.XXXXXX") || exit 1
 trap 'rm -rf "$TMP"' EXIT
@@ -49,6 +56,7 @@ my ($now) = @ARGV; my (%set, %sig, %alg, %key); my $bad = 0;
 while (my $l = <STDIN>) {
     my ($o, $ttl, $c, $t, @r) = split ' ', $l;
     if ($t eq 'RRSIG') { push @{ $sig{"$o $r[0]"} }, [@r[1, 4, 5, 6]]; next }
+    next if $o =~ /^sub/ && $t eq 'NS';                               # (an insecure delegation: its NS RRset is not signed)
     $set{"$o $t"} = 1;
     next unless $t eq 'DNSKEY';
     my $rd = pack('nCC', @r[0 .. 2]) . decode_base64(join '', @r[3 .. $#r]);
@@ -65,35 +73,55 @@ for my $s (sort keys %set) {
 print "no RRsets\n" unless %set;
 exit($bad || !%set);
 X
+cat > export.pl <<'Y'
+use strict; use warnings;
+my (%ent, @l);
+while (<STDIN>) {
+    chomp; my ($o, $ttl, $c, $t, $rd) = split ' ', $_, 5;
+    if ($t eq 'NSEC3') { $ent{ lc $o } = 1 if split(' ', $rd) == 5; next }           # (no types: an empty non-terminal)
+    next if $t eq 'NSEC' || $t eq 'NSEC3PARAM';
+    push @l, [$o, $ttl, $c, $t, $rd];
+}
+for (@l) {
+    next if $_->[3] eq 'RRSIG' && $_->[4] =~ /^NSEC3 / && $ent{ lc $_->[0] };
+    $_->[0] = '@' if lc $_->[0] eq 'example.com.';
+    print join(' ', @$_), "\n";
+}
+Y
 NOW0=$(perl -e 'print time')
+word() { awk -v s="$1" -v a="$2" '/DNSKEY/ && !/^;/ { r = $4 " " $5 " " $6 " "; for (i = 7; i <= NF; i++) r = r $i; n = s; sub(/.*\+/, "", n); print s "," $4 "," $6 "," n + 0 "," a "," r }' "$1.key"; }
+# the zone as karidns-zone export --signer writes it: the names of the apex as @, no chain and no NSEC3PARAM RRs, and no signature over the NSEC3 RR of an empty non-terminal
+export_() { perl "$T/signzone_flat.pl" cur | perl "$TMP/export.pl"; }
 # one signing of the zone cur: NOW REFRESH -> 0, the zone out
 sign1() {
     now=$1; iv=$2
-    { grep -v ' DNSKEY	' cur | grep -v '^;'; for f in $DK; do sed 's/ IN DNSKEY/ 300 IN DNSKEY/' $f.key | grep -v '^;'; done; } > in
-    recs $ACT > recs
-    m=-z; for f in $ACT; do [ "$(flags $f)" = 256 ] && m=-x; done
-    "$SZ" sign -q -o $ZONE -f out -O full -d . -e now+864000 -i $iv -j 0 -N increment -R -u $N3 $m --now $now --keys-fd 3 in 3<recs >log 2>&1 || { why="sign: $(grep -v '^Zone\|^DNSSEC' log | head -2 | tr '\n' ' ')"; return 1; }
-    RUNS=$((RUNS + 1))
+    { printf '$ORIGIN %s.\n$TTL 300\n' $ZONE; export_; } > exp
+    set --; for f in $ACT; do set -- "$@" "$(word $f 1)"; done; for f in $PUB; do set -- "$@" "$(word $f 0)"; done
+    rm -f in; "$NODE" "$T/signzone_rollover_keys.mjs" "$PIPE" exp in "$@" > how 2>log || { why="the signer refuses the keys: $(tail -5 log | tr '\n' ' ')"; return 1; }
+    m=$(sed -n 1p how); recs $(sed -n 2p how) > recs
+    "$SZ" sign -q -o $ZONE -f out -O full -d . -e now+864000 -i $iv -j 0 -N increment -R -u $OPT $m --now $now --keys-fd 3 in 3<recs >log 2>&1 || { why="sign $m: $(grep -v '^Zone\|^DNSSEC\|warning' log | head -2 | tr '\n' ' ')"; return 1; }
+    RUNS=$((RUNS + 1)); m=${m%% *}
     perl "$T/signzone_flat.pl" out > flat
     why=$(perl check.pl $now < flat | head -2 | tr '\n' ' '); [ -z "$why" ] || return 1
     "$SZ" verify --strict $m --now $now -o $ZONE out >log 2>&1 || { why="verify: $(head -2 log | tr '\n' ' ')"; return 1; }
 }
-# roll NAME STEP...: a STEP is "ACTIVE KEYS | PUBLISHED ONLY"
+# roll NAME STEP...: a STEP is "ACTIVE KEYS | PUBLISHED ONLY"; END=1: a rollover from one algorithm to another
 roll() {
-    name="$1${N3:+ NSEC3} every $DAYS d$([ $CHG = 0 ] && echo ', no records change')"; shift
-    CASES=$((CASES + 1)); st=0; day=0; n=0; ok=1
-    printf '%s\n' "$ZONE. 300 IN SOA ns1.$ZONE. hm.$ZONE. 1 7200 3600 1209600 300" "$ZONE. 300 IN NS ns1.$ZONE." "ns1.$ZONE. 300 IN A 192.0.2.1" "www.$ZONE. 300 IN A 192.0.2.2" "a.b.$ZONE. 300 IN TXT \"x\"" > cur
+    name="$1${OPT:+ [$OPT]} every $DAYS d$([ $CHG = 0 ] && echo ', no names change')"; shift
+    CASES=$((CASES + 1)); st=0; day=0; n=0
+    printf '%s\n' "$ZONE. 300 IN SOA ns1.$ZONE. hm.$ZONE. 1 7200 3600 1209600 300" "$ZONE. 300 IN NS ns1.$ZONE." "ns1.$ZONE. 300 IN A 192.0.2.1" "www.$ZONE. 300 IN A 192.0.2.2" "a.b.c.$ZONE. 300 IN TXT \"x\"" > cur
     cp cur real
     for step in "$@"; do
-        st=$((st + 1)); ACT=${step%%|*}; DK="$ACT ${step#*|}"
+        st=$((st + 1)); ACT=${step%%|*}; PUB=${step#*|}
         left=$SPAN
         while [ $left -gt 0 ]; do
+            [ $CHG = 1 ] && change cur $n
             sign1 $((NOW0 + day * 86400)) 259200 || { fail "$name: step $st, day $day: $why"; return; }
             cp out cur; n=$((n + 1)); day=$((day + DAYS)); left=$((left - DAYS))
-            [ $CHG = 1 ] && [ $((n % 2)) = 0 ] && sed "s/^\(www\..*[[:space:]]A[[:space:]].*192\.0\.2\.\)[0-9]*\$/\1$((n % 200 + 3))/" cur > cur2 && mv cur2 cur
         done
+        cp flat flat.end
         if [ -n "$BIND" ]; then
-            mv cur keep; cp real cur
+            mv cur keep; cp real cur; [ $CHG = 1 ] && change cur $n
             for iv in 259200 9000000; do
                 sign1 $NOW0 $iv || { fail "$name: step $st, real clock, -i $iv: $why"; return; }
                 dnssec-verify $m -o $ZONE out >log 2>&1 || { fail "$name: step $st: dnssec-verify: $(head -2 log | tr '\n' ' ')"; return; }
@@ -102,7 +130,20 @@ roll() {
             mv cur real; mv keep cur
         fi
     done
+    if [ "${END:-}" = 1 ]; then
+        end=$(perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime($ARGV[0]))' $((NOW0 + (day - DAYS) * 86400)))
+        for f in flat.end flat; do
+            why=$(awk -v t=$end -v f=$f '$4 == "RRSIG" { c[$1 " " $5]++; if (f == "flat.end" && $9 < t) x++ } END { for (i in c) if (c[i] > 1) { print i " has " c[i] " signatures"; break } if (x) print x " expired signatures" }' $f | tr '\n' ' ')
+            [ -z "$why" ] || { fail "$name: after the end of the rollover: $why"; return; }
+        done
+    fi
     pass "$name: $st steps, $n runs"
+}
+# change FILE N: names come and go: a new name in every run and the one of two runs ago is gone, one with empty non-terminals, an insecure delegation; the A RR of www in every second run
+change() {
+    grep -v "^\(n$(($2 - 2))\|d$(($2 - 3))\.e$(($2 - 3))\.f\|sub$(($2 - 2))\)\.$ZONE\.[[:space:]]" $1 > chg
+    { printf 'n%s.%s. 300 IN A 192.0.2.9\n' $2 $ZONE; printf 'd%s.e%s.f.%s. 300 IN TXT "y"\n' $2 $2 $ZONE; printf 'sub%s.%s. 300 IN NS ns.other.example.\n' $2 $ZONE; } >> chg
+    if [ $(($2 % 2)) = 1 ]; then sed "s/^\(www\..*[[:space:]]A[[:space:]].*192\.0\.2\.\)[0-9]*\$/\1$(($2 % 200 + 3))/" chg > $1; else cp chg $1; fi
 }
 pass() { echo "  PASS: $1"; }
 fail() { echo "  FAIL: $1"; FAILED=1; }
@@ -111,32 +152,42 @@ v() { eval "echo \$$1"; }
 own() {
     KA=$(v ka$A) KB=$(v kb$A) ZA=$(v za$A) ZB=$(v zb$A) K2=$(v ka$B) Z2=$(v za$B)
     roll "ZSK pre-publish ($A)" "$KA $ZA |" "$KA $ZA | $ZB" "$KA $ZB | $ZA" "$KA $ZB |"
-    roll "KSK double signature ($A)" "$KA $ZA |" "$KA $KB $ZA |" "$KB $ZA |"
-    roll "KSK + ZSK $A to $B" "$KA $ZA |" "$KA $ZA $K2 $Z2 |" "$K2 $Z2 |"
-    roll "CSK $A to KSK + ZSK $B" "$KA |" "$KA $K2 $Z2 |" "$K2 $Z2 |"
+    roll "KSK double signature ($A)" "$KA $ZA |" "$KA $KB $ZA |" "$KB $ZA | $KA" "$KB $ZA |"
     roll "CSK to CSK ($A)" "$KA |" "$KA $KB |" "$KB |"
-    roll "CSK $A to CSK $B" "$KA |" "$KA $K2 |" "$K2 |"
     roll "CSK to KSK + ZSK and back ($A)" "$KA |" "$KA $ZA |" "$KA |"
+    END=1
+    roll "KSK + ZSK $A to $B" "$KA $ZA |" "$KA $ZA $K2 $Z2 |" "$K2 $Z2 |"
+    roll "KSK + ZSK $A to $B, the old keys published only, the ZSK first" "$KA $ZA |" "$KA $ZA $K2 $Z2 |" "$KA $K2 $Z2 | $ZA" "$K2 $Z2 | $KA $ZA" "$K2 $Z2 |"
+    roll "CSK $A to KSK + ZSK $B" "$KA |" "$KA $K2 $Z2 |" "$K2 $Z2 |"
+    roll "CSK $A to KSK + ZSK $B, key by key, the CSK published only" "$KA |" "$KA $K2 |" "$KA $K2 | $Z2" "$KA $K2 $Z2 |" "$K2 $Z2 | $KA" "$K2 $Z2 |"
+    roll "CSK $A to CSK $B" "$KA |" "$KA $K2 |" "$K2 |"
+    roll "KSK + ZSK $A to CSK $B" "$KA $ZA |" "$KA $ZA $K2 |" "$K2 |"
+    END=
 }
 equal() {
     KA=$(v ka$A) ZA=$(v za$A) ZB=$(v zb$A) K2=$(v ka$B) Z2=$(v za$B)
     roll "ZSK pre-publish ($A), the ZSKs have one key tag" "$KA $(v ezza$A) |" "$KA $(v ezza$A) | $(v ezzb$A)" "$KA $(v ezzb$A) | $(v ezza$A)" "$KA $(v ezzb$A) |"
     roll "ZSK pre-publish ($A), the old ZSK has the KSK's key tag" "$(v ekza$A) $(v ekzb$A) |" "$(v ekza$A) $(v ekzb$A) | $ZA" "$(v ekza$A) $ZA | $(v ekzb$A)" "$(v ekza$A) $ZA |"
     roll "KSK double signature ($A), the KSKs have one key tag" "$(v ekka$A) $ZA |" "$(v ekka$A) $(v ekkb$A) $ZA |" "$(v ekkb$A) $ZA |"
+    roll "CSK to CSK ($A) of one key tag" "$(v ekka$A) |" "$(v ekka$A) $(v ekkb$A) |" "$(v ekkb$A) |"
+    roll "CSK to KSK + ZSK and back ($A), one key tag" "$(v ekza$A) |" "$(v ekza$A) $(v ekzb$A) |" "$(v ekza$A) |"
+    END=1
     roll "KSK + ZSK $A to $B, both pairs with one key tag" "$(v ekza$A) $(v ekzb$A) |" "$(v ekza$A) $(v ekzb$A) $(v ekza$B) $(v ekzb$B) |" "$(v ekza$B) $(v ekzb$B) |"
     roll "CSK $A to KSK + ZSK $B, the new pair with one key tag" "$KA |" "$KA $(v ekza$B) $(v ekzb$B) |" "$(v ekza$B) $(v ekzb$B) |"
     roll "two CSKs $A of one key tag to KSK + ZSK $B" "$(v ekka$A) $(v ekkb$A) |" "$(v ekka$A) $(v ekkb$A) $K2 $Z2 |" "$K2 $Z2 |"
     roll "CSK $A to KSK + ZSK $B, a ZSK published only with the CSK's key tag" "$(v ekza$A) | $(v ekzb$A)" "$(v ekza$A) $K2 $Z2 | $(v ekzb$A)" "$K2 $Z2 |"
-    roll "CSK to CSK ($A) of one key tag" "$(v ekka$A) |" "$(v ekka$A) $(v ekkb$A) |" "$(v ekkb$A) |"
-    roll "CSK to KSK + ZSK and back ($A), one key tag" "$(v ekza$A) |" "$(v ekza$A) $(v ekzb$A) |" "$(v ekza$A) |"
+    END=
 }
 SPAN=12
+NSEC3="-3 - -H 0"
 if [ -n "${KARIDNS_ROLLOVER_FULL:-}" ]; then
-    for A in 13 15; do B=$((28 - A)); for DAYS in 1 4; do for CHG in 0 1; do for N3 in "" "-3 -"; do own; equal; done; done; done; done
+    for A in 13 15; do B=$((28 - A)); for DAYS in 1 4; do for CHG in 0 1; do for OPT in "" "$NSEC3" "$NSEC3 -A" "$NSEC3 --zonemd sha384" "--zonemd sha512"; do own; equal; done; done; done; done
 else
-    A=13; B=15; DAYS=4; CHG=1; N3=; own; equal
-    A=15; B=13; DAYS=1; N3="-3 -"; SPAN=6
-    roll "CSK $A to KSK + ZSK $B" "$(v ka$A) |" "$(v ka$A) $(v ka$B) $(v za$B) |" "$(v ka$B) $(v za$B) |"
+    A=13; B=15; DAYS=4; CHG=1; OPT=$NSEC3; own; OPT=; equal
+    A=15; B=13; DAYS=2; SPAN=6; END=1
+    for OPT in "" "$NSEC3 -A" "--zonemd sha384" "$NSEC3 --zonemd sha384"; do
+        roll "CSK $A to KSK + ZSK $B" "$(v ka$A) |" "$(v ka$A) $(v ka$B) $(v za$B) |" "$(v ka$B) $(v za$B) |"
+    done
 fi
 [ $FAILED -eq 0 ] && echo "[+] PASS: karidns-signzone through $CASES key rollovers ($RUNS signings${BIND:+, dnssec-verify})" || echo "[-] FAIL: karidns-signzone through $CASES key rollovers"
 exit $FAILED

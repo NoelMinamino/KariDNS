@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNER 8 "2026-12-23" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNER 8 "2026-12-24" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signer.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signer \- keeps the zones of a KariDNS database (PostgreSQL or SQLite3)
@@ -590,22 +590,25 @@ are kept. The DNSKEY lines are replaced by the ones of the keys.
 .IP 4. 4
 \fBSign.\fR \fBkaridns\-signzone sign \-q \-o <zone> \-f <out> \-O full \-K
 <dir> \-d <dir> \-e now+<validity> \-i <refresh+jitter> \-j <jitter> \-N
-increment \-R \-u [\-3 \- \-H 0 [\-A]] [\-P] (\-z | \-x) [\-\-zonemd
-sha384|sha512] \-\-keys\-fd 3 <in>\fR, the options of \fBdnssec\-signzone\fR
-9.20 with the same meaning; the \fBactive\fR keys come on descriptor 3 (keys
-named, as key files on the command line were). A CSK or a lone key signs
-everything (\fB\-z\fR); with a KSK and a ZSK only the KSK signs the DNSKEY RRset
-(\fB\-x\fR). The SOA serial is increased by one (\fB\-N
-increment\fR). Signatures that have more than \fBrefresh + jitter\fR left are
-kept (\fB\-i\fR), so a change does not re-sign the whole zone; a kept signature
-must verify (one that does not is made again: the signatures of the export come
-from a database other roles write). \fB\-R\fR drops the signatures of keys that
-are no longer in the zone. \fB\-u\fR (0.6.1) builds the chain again from the
-parameters above (a new salt, opt-out or NSEC <-> NSEC3 takes effect; without
-\fB\-u\fR a chain with another salt is refused) and keeps every signature over
-it that still verifies. With \fBzonemd\fR the digest is made over the signed
-zone (RFC 8976 sections 3.1 to 3.4) and its RRset signed. The written zone is
-read back and verified unless \fB\-P\fR (\fBverify no\fR).
+increment \-R \-u [\-3 \- \-H 0 [\-A]] [\-P] (\-z | \-x) [\-\-no\-reuse]
+[\-\-zonemd sha384|sha512] \-\-keys\-fd 3 <in>\fR, the options of
+\fBdnssec\-signzone\fR 9.20 with the same meaning; the \fBactive\fR keys come on
+descriptor 3 (keys named, as key files on the command line were). A CSK or a
+lone key signs everything (\fB\-z\fR); with a KSK and a ZSK only the KSK signs
+the DNSKEY RRset (\fB\-x\fR), when every algorithm that has an active KSK has an
+active ZSK too; otherwise every key signs everything (an algorithm rollover from
+or to a CSK, KEY ROLLOVER below; \fB\-\-no\-reuse\fR when it ends). The SOA
+serial is increased by one (\fB\-N increment\fR). Signatures that have more than
+\fBrefresh + jitter\fR left are kept (\fB\-i\fR), so a change does not re-sign
+the whole zone; a kept signature must verify (one that does not is made again:
+the signatures of the export come from a database other roles write). \fB\-R\fR
+drops the signatures of keys that are no longer in the zone. \fB\-u\fR (0.6.1)
+builds the chain again from the parameters above (a new salt, opt-out or NSEC
+<-> NSEC3 takes effect; without \fB\-u\fR a chain with another salt is refused)
+and keeps every signature over it that still verifies. With \fBzonemd\fR the
+digest is made over the signed zone (RFC 8976 sections 3.1 to 3.4) and its RRset
+signed. The written zone is read back and verified unless \fB\-P\fR (\fBverify
+no\fR).
 .IP 5. 4
 \fBCheck.\fR \fBkaricheck zone <zone> <signed file>\fR.
 .IP 6. 4
@@ -1001,9 +1004,35 @@ Remove the old DS at the parent. Wait the DS TTL and the propagation delay.
 Stop signing with the old key: \fBUPDATE cryptokeys SET active = false WHERE id
 = <old>\fR; wait the DNSKEY TTL; \fBDELETE FROM cryptokeys WHERE id = <old>\fR.
 .PP
-Algorithm rollovers (RFC 6781) follow the same steps with the two algorithms'
-keys both present; plan them by hand. Never delete a key whose DS is still at
-the parent.
+\fBAnother algorithm (RFC 6781 section 4.1.4).\fR Plan it by hand: add the keys
+of the new algorithm with requests of kind \fBadd\fR (active at once), wait
+until every cache has the new DNSKEY RRset and signatures, change the DS at the
+parent, wait, then delete the rows of the old keys. Never delete a key whose DS
+is still at the parent.
+.IP \(bu 2
+While both algorithms are in the DNSKEY RRset every RRset has a signature of
+each (RFC 4035 section 2.2), also records and names that are added meanwhile.
+.IP \(bu 2
+When one of the two algorithms has a KSK or a CSK and no active ZSK (from a CSK
+to a KSK and a ZSK, or the other way), \fBevery active key signs every RRset\fR:
+two or three signatures for each, so the answers are larger, more of them are
+truncated over UDP and the zone transfer grows. The zone is valid all the
+time. (0.7.x: such a zone could no longer be signed once a name was added.)
+.IP \(bu 2
+Delete the rows of the old keys without making them inactive first. Keys of an
+algorithm that has signed the zone and has no active key any more go on signing
+while they are \fBpublished\fR, and the log has a warning: without them the
+signatures of that algorithm would be incomplete.
+.IP \(bu 2
+It ends with the run after the old keys are deleted: that run signs the whole
+zone anew, so that each RRset has the signature of its own key only (the KSK for
+the DNSKEY RRset, the ZSK for the rest). When the ZSK has not signed the zone
+before that run, the old signatures of the KSK stay, because caches may not have
+the DNSKEY of the ZSK yet.
+.PP
+A CSK that gets a ZSK of its own algorithm stays as the KSK and goes on making
+the signatures it has made (as with \fBdnssec\-signzone\fR): valid, with larger
+answers.
 .SH LIMITS
 .IP \(bu 2
 \fBSigning a big zone again is not always cheaper than the first time\fR; the

@@ -90,7 +90,11 @@ SG_DBCONF="database = pg
 conninfo-file = $T/ci_sg
 schema = public"
 sg_make_tools
-SG_ZONES="[zone fast.test]
+SG_ZONES="[zone roll.test]
+zonemd = sha384
+[zone rollopt.test]
+nsec3-opt-out = yes
+[zone fast.test]
 validity = 60
 refresh = 20
 jitter = 5

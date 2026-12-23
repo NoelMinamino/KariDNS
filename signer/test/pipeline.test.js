@@ -8,7 +8,7 @@ import path from 'node:path';
 import { parseConfig } from '../lib/config.js';
 import { tools } from '../lib/argv.js';
 import { OwnWrites } from '../lib/scheduler.js';
-import { signZone, prepareInput, signingMode, requestedKeys, generateKeys, insertKeysWithRetry, storedKeyIds, PipelineError, KEY_RETRY_DELAYS, defaultSleep, keyIdsOf, describeKeys, NAME_MAX } from '../lib/pipeline.js';
+import { signZone, prepareInput, signingMode, signingKeys, endsRollover, requestedKeys, generateKeys, insertKeysWithRetry, storedKeyIds, PipelineError, KEY_RETRY_DELAYS, defaultSleep, keyIdsOf, describeKeys, NAME_MAX } from '../lib/pipeline.js';
 
 const FX = JSON.parse(fs.readFileSync(new URL('./fixtures/keys.json', import.meta.url), 'utf8'));
 // "257 3 13 base64" of a .key file (the base64 in groups of 56 characters)
@@ -875,8 +875,18 @@ test('prepareInput: the apex DNSKEY lines go, the rest stays, then the new DNSKE
   try {
     const src = path.join(dir, 'src');
     fs.writeFileSync(src, '$ORIGIN example.test.\n@ DNSKEY 257 3 13 AAA\n@ 300 IN DNSKEY 256 3 13 BBB\n@ dnskey 256 3 13 CCC\nns1 DNSKEY 1 3 13 DDD\n@ NS ns1\n@ RRSIG DNSKEY 13 2 300 1 2 3 example.test. EEE\nfoo TXT "@ DNSKEY 1 3 13 not a record"\n');
-    const dropped = await prepareInput(src, path.join(dir, 'dst'), ['example.test. IN DNSKEY 257 3 13 NEW\n']);
-    assert.equal(dropped, 3);
+    const was = await prepareInput(src, path.join(dir, 'dst'), ['example.test. IN DNSKEY 257 3 13 NEW\n']);
+    assert.equal(was.dropped, 3);
+    assert.deepEqual([...was.algorithms], [13]);
+    assert.deepEqual([[...was.SOA], [...was.DNSKEY]], [[], [['13+3', 1]]]);
+    // the signatures of the apex SOA and DNSKEY RRsets are counted by key (two keys may have one key tag), whatever the form of the line; those of other RRsets and names are not
+    const sig = path.join(dir, 'sig');
+    const sigs = '@ RRSIG SOA 13 2 300 1 2 7 @ A\n@ 300 IN RRSIG SOA 13 2 300 1 2 7 @ B\n@ IN rrsig soa 15 2 300 1 2 00009 @ C\n@ RRSIG NS 8 2 300 1 2 7 @ D\nx RRSIG SOA 10 2 300 1 2 7 @ E\n';
+    fs.writeFileSync(sig, `@ DNSKEY 257 3 15 AAA\n@ DNSKEY \\# 4 01010308\n${sigs}`);
+    const w2 = await prepareInput(sig, path.join(dir, 'sigout'), []);
+    assert.equal(w2.dropped, 2);
+    assert.deepEqual([[...w2.algorithms], [...w2.SOA], [...w2.DNSKEY]], [[15], [['13+7', 2], ['15+9', 1]], []]);
+    assert.equal(fs.readFileSync(path.join(dir, 'sigout'), 'utf8'), sigs);
     assert.equal(fs.readFileSync(path.join(dir, 'dst'), 'utf8'),
       '$ORIGIN example.test.\nns1 DNSKEY 1 3 13 DDD\n@ NS ns1\n@ RRSIG DNSKEY 13 2 300 1 2 3 example.test. EEE\nfoo TXT "@ DNSKEY 1 3 13 not a record"\nexample.test. IN DNSKEY 257 3 13 NEW\n');
     await assert.rejects(prepareInput(path.join(dir, 'nope'), path.join(dir, 'dst2'), []), /ENOENT/);
@@ -890,10 +900,17 @@ test('prepareInput: the apex DNSKEY lines go, the rest stays, then the new DNSKE
 });
 
 test('signing mode and requested keys', () => {
-  const k = (flags) => ({ flags });
+  const k = (flags, algorithm = 13) => ({ flags, algorithm });
   assert.equal(signingMode([k(257)]), 'csk');
   assert.equal(signingMode([k(257), k(257)]), 'csk');
   assert.equal(signingMode([k(257), k(256)]), 'split');
+  assert.equal(signingMode([k(257), k(257), k(256)]), 'split');
+  // -z while an algorithm has a KSK and no ZSK, whatever the other algorithm has, and only then
+  assert.equal(signingMode([k(257), k(257, 15), k(256, 15)]), 'csk');
+  assert.equal(signingMode([k(257), k(256), k(257, 15)]), 'csk');
+  assert.equal(signingMode([k(257), k(256, 15)]), 'csk');
+  assert.equal(signingMode([k(257), k(256), k(257, 15), k(256, 15)]), 'split');
+  assert.equal(signingMode([k(257), k(256), k(256, 15)]), 'split');
   assert.throws(() => signingMode([]), PipelineError);
   assert.throws(() => signingMode([k(256)]), /no active key-signing key/);
   assert.deepEqual(requestedKeys({ kind: 'enable', keyType: 'csk' }), [true]);
@@ -965,4 +982,62 @@ test('a first signing reloads the zone once: the INSERT of the keys was before t
     assert.equal(out.status, 'signed');
     assert.match(out.warnings[0], /the reload request for example\.test failed .*: no such tool/);
   } finally { sq2.done(); }
+});
+
+const RK = (flags, algorithm, tag, active = true) => ({ flags, algorithm, tag, active });
+const WAS = (algorithms, soa, dnskey = []) => ({ dropped: algorithms.length, algorithms: new Set(algorithms), SOA: new Map(soa), DNSKEY: new Map(dnskey) });
+
+test('the keys that sign: the active ones, and the published ones of an algorithm that has signed until now and has no active key any more', () => {
+  const [c13, z13, k15, z15] = [RK(257, 13, 1, false), RK(256, 13, 2, false), RK(257, 15, 3), RK(256, 15, 4)];
+  const was = WAS([13, 15], [['13+2', 1], ['15+4', 1]], [['13+1', 1], ['15+3', 1]]);
+  assert.deepEqual(signingKeys([c13, z13, k15, z15], was), [c13, z13, k15, z15]);
+  // one of them is active: the other one is what its row says; an algorithm that never signed (its keys are published before they sign) is no such one
+  const a13 = { ...c13, active: true };
+  assert.deepEqual(signingKeys([a13, z13, k15, z15], was), [a13, k15, z15]);
+  assert.deepEqual(signingKeys([c13, z13, k15, z15], WAS([15], [['15+4', 1]], [['15+3', 1]])), [k15, z15]);
+  // a published key that did not sign is not one of them
+  assert.deepEqual(signingKeys([c13, z13, k15, z15], WAS([13, 15], [['13+1', 1], ['15+4', 1]])), [c13, k15, z15]);
+});
+
+test('the end of a rollover in which the KSKs signed everything: the zone is signed anew, once', () => {
+  const [k, z] = [RK(257, 15, 3), RK(256, 15, 4)];
+  const both = [['13+1', 1], ['15+3', 1], ['15+4', 1]];
+  assert.equal(endsRollover('split', [k, z], [k, z], WAS([13, 15], both)), true);
+  assert.equal(endsRollover('csk', [k], [k], WAS([13, 15], both)), false);
+  assert.equal(endsRollover('split', [k, z], [k, z], WAS([15], both)), false);                                  // no algorithm has gone
+  assert.equal(endsRollover('split', [k, z, RK(257, 13, 1, false)], [k, z], WAS([13, 15], both)), false);       // it is published still
+  assert.equal(endsRollover('split', [k, z], [k, z], WAS([13, 15], [['13+2', 1], ['15+4', 1]])), false);        // the KSK signed the DNSKEY RRset only
+  assert.equal(endsRollover('split', [k, z], [k, z], WAS([13, 15], [['13+1', 1], ['15+3', 1]])), false);        // the ZSK is new: its DNSKEY may not be in the caches
+  // a KSK and a ZSK with one key tag
+  const t = RK(256, 15, 3);
+  assert.equal(endsRollover('split', [k, t], [k, t], WAS([13, 15], [['15+3', 2]])), true);
+  assert.equal(endsRollover('split', [k, t], [k, t], WAS([13, 15], [['15+3', 1]])), false);
+});
+
+test('a rollover from a CSK to a KSK and a ZSK of another algorithm: -z, the old CSK signs until it is deleted, then -x and all signatures anew', async () => {
+  const other = KNOWN.filter((k) => k.alg === 15);
+  assert.ok(other.length >= 1, 'a key of algorithm 15 in the fixtures');
+  const twin = { alg: 15, content: 'Private-key-format: v1.2\nAlgorithm: 15 (ED25519)\nPrivateKey: VFdJTg==\n', pub: Buffer.alloc(32, 9).toString('base64') };
+  KNOWN.push(twin);
+  const [k15, z15] = [other[0], twin];
+  const id = (k, f) => `${k.alg} 2 300 20300101000000 20260101000000 ${tagFor(k, f)}`;
+  const dn = (k, f) => `@ DNSKEY ${f} 3 ${k.alg} ${k.pub}\n`;
+  const exported = `$ORIGIN example.test.\n@ SOA ns1 hm 1 2 3 4 5\n${[[KSK, 257], [k15, 257], [z15, 256]].map(([k, f]) => `${dn(k, f)}@ RRSIG SOA ${id(k, f)} @ AAAA\n@ RRSIG DNSKEY ${id(k, f)} @ AAAA\n`).join('')}`;
+  const step = async (rows) => {
+    const s = setup(SQLITE_CONF, { keys: rows, exportText: exported });
+    try {
+      const out = await signZone(s.ctx, JOB);
+      assert.equal(out.status, 'signed', out.error);
+      const [, argv, , recs] = s.state.seen.find((x) => x[0] === 'sign');
+      return { z: argv.includes('-z'), x: argv.includes('-x'), anew: argv.includes('--no-reuse'), keys: recs.map((k) => k.content), warnings: out.warnings };
+    } finally { s.done(); }
+  };
+  try {
+    const [r1, r2, r3] = [row(KSK, 257), { ...row(k15, 257), id: 2 }, { ...row(z15, 256), id: 3 }];
+    assert.deepEqual(await step([r1, r2, r3]), { z: true, x: false, anew: false, keys: [KSK.content, k15.content, z15.content], warnings: [] });
+    const o = await step([{ ...r1, active: false, published: true }, r2, r3]);
+    assert.deepEqual([o.z, o.anew, o.keys.length, o.warnings.length], [true, false, 3, 1]);
+    assert.match(o.warnings[0], /^no key of algorithm 13 \(ECDSAP256SHA256\) is active, but its keys are still published: they go on signing until they are deleted/);
+    assert.deepEqual(await step([r2, r3]), { z: false, x: true, anew: true, keys: [k15.content, z15.content], warnings: [] });
+  } finally { KNOWN.pop(); }
 });
