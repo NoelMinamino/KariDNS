@@ -1,0 +1,29 @@
+#!/bin/sh
+# karidns-webadmin postinst: the user, the state directory, systemd.  The service is neither enabled nor started by a first installation (it has no
+# configuration yet); an upgrade restarts it only when it runs.
+set -e
+U=karidns-webadmin
+D=/var/lib/karidns-webadmin
+if [ "$1" = configure ]; then
+    # an existing group or user of that name is used as it is, whatever its other groups are (the unit names the group itself)
+    getent group $U > /dev/null || addgroup --system --quiet $U
+    getent passwd $U > /dev/null || adduser --system --quiet --ingroup $U --home $D --no-create-home --shell /usr/sbin/nologin --gecos "KariDNS WebAdmin" $U
+    # what StateDirectory= of the unit makes at the start is needed before it: --create-admin writes a key there
+    [ -d $D ] || install -d -o $U -g $U -m 0700 $D
+fi
+case "$1" in
+    configure|abort-upgrade|abort-deconfigure|abort-remove)
+        # what `systemctl enable` made is recorded, so that a remove and a new installation keep the state and a purge takes it away; nothing is enabled here
+        # that was not before (the lines debhelper writes for a unit that is not to be enabled)
+        if deb-systemd-helper debian-installed $U.service; then
+            deb-systemd-helper unmask $U.service > /dev/null || true
+            if deb-systemd-helper --quiet was-enabled $U.service; then deb-systemd-helper enable $U.service > /dev/null || true; fi
+        fi
+        deb-systemd-helper update-state $U.service > /dev/null || true
+        if [ -d /run/systemd/system ]; then
+            systemctl --system daemon-reload > /dev/null || true
+            [ -z "$2" ] || deb-systemd-invoke try-restart $U.service > /dev/null || true
+        fi
+        ;;
+esac
+exit 0

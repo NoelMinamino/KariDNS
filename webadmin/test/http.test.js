@@ -10,7 +10,9 @@ import https from 'node:https';
 import { spawnSync } from 'node:child_process';
 import { Router, reply, Reply, clientAddress, listen, closeServer, dispatch, reloadTls, socketProblem } from '../lib/http.js';
 import { ApiError } from '../lib/errors.js';
-import { deploy, cast } from './helpers.js';
+import { deploy, cast, keepLoop } from './helpers.js';
+
+keepLoop();
 
 const withDeploy = (opts, fn) => async () => {
   const d = await deploy(opts);

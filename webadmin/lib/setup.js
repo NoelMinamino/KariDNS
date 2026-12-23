@@ -152,7 +152,7 @@ export async function inspect(config, { backend, run, st = {}, uid = process.get
     // SQLite3 has no reload requests: a reload runs karictl with the restricted key of karictl-config
     if (s.database === 'sqlite3' && s['karictl-config']) {
       const c = await run(s.karictl, ['--version'], { timeoutMs: 10000, maxOutput: 8192 });
-      if (c.spawnError || c.code !== 0) problems.push(`karictl (${s.karictl}): ${c.spawnError ?? `exit status ${c.code}`}`);
+      if (c.spawnError || c.code !== 0) problems.push(`karictl (${s.karictl}): ${c.spawnError ?? `exit status ${c.code}`} (karictl-config is for a host with the DNS server, whose package has karictl: elsewhere leave it out, the zones are then not reloaded from here)`);
       else notes.push(`karictl (${s.karictl}): ${clip(firstLine(c), 120)}`);
     }
   }

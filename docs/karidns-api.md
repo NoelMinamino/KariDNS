@@ -39,7 +39,7 @@ If row level security refuses a statement that the API had allowed, that is a bu
 ## OPTIONS
 
 `-c`, `--config FILE`
-: The configuration file (default `/usr/local/etc/karidns/karidns-webadmin.conf`).
+: The configuration file (default `/usr/local/etc/karidns/karidns-webadmin.conf`; on Linux `/etc/karidns/karidns-webadmin.conf`).
 
 `--check`
 : Reads the configuration, checks the files and their modes, the versions and JSON schema numbers of `karidns-zone` and `karicheck`, and the database (schema version 3, every table the API uses), then exits: 0 = fine, 1 = a problem (one line each on standard error). A warning (also on standard error) does not change the exit status: a plain text connection to another host, and the API tokens of groups that still work (`POST /tokens` makes tokens for users only; the ones made before are named, `warning: N API token(s) of groups still work ...: ID "NAME" of GROUP, ...`, for their owner to replace; on PostgreSQL the list comes from `karidns_auth.group_tokens()`, so apply `karidns_ext.pgsql.sql` and `karidns_api_role.pgsql.sql` of this release).
@@ -75,8 +75,9 @@ PostgreSQL (the owner of the tables does all of this once):
 psql -f db/karidns_ext.pgsql.sql karidns                                     # schema version 3 (the auth schema too)
 psql -v role=karidns_api -v schema=public -f db/karidns_api_role.pgsql.sql karidns
 psql -v role=karidns_check -v schema=public -f db/karidns_check_role.pgsql.sql karidns
-printf 'host=/var/run/postgresql dbname=karidns user=karidns_api\n' > /usr/local/etc/karidns/api.conninfo       # 0600, owner karidns-webadmin
-printf 'host=/var/run/postgresql dbname=karidns user=karidns_check\n' > /usr/local/etc/karidns/check.conninfo   # likewise
+# the login roles, members of those two: CREATE ROLE karidns_web LOGIN PASSWORD ... IN ROLE karidns_api; the same for karidns_webck IN ROLE karidns_check
+printf 'host=/var/run/postgresql dbname=karidns user=karidns_web\n' > /usr/local/etc/karidns/api.conninfo       # 0600, owner karidns-webadmin
+printf 'host=/var/run/postgresql dbname=karidns user=karidns_webck\n' > /usr/local/etc/karidns/check.conninfo   # likewise
 karidns-webadmin --create-admin admin --bootstrap-conninfo-file /usr/local/etc/karidns/owner.conninfo
 karidns-webadmin --check
 ```
@@ -103,6 +104,8 @@ Back up the auth file (SQLite3) or the `karidns_auth` schema (PostgreSQL) with t
 ## CONFIGURATION FILE
 
 Lines are `key = value`; `#` starts a comment; a value may be in double quotes; sections `[dataset <name>]` come last. Durations are a number with an optional unit `s m h d w` (a bare number is seconds). An unknown key, a key set twice or a value that does not fit is an error that names the line. A sample is in `karidns-webadmin.conf.sample`.
+
+The default paths below are those of the FreeBSD package. On Linux (the Debian package) they are `/usr/bin/...` for the programs and `/var/lib/karidns-webadmin/...` for the keys and `ctrl`.
 
 | Key | Default | Meaning |
 |---|---|---|

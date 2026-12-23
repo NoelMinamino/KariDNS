@@ -1,0 +1,15 @@
+# The SKIP lines tests/run_ci_tools_linux.sh allows (the CI job "WebAdmin packages for Ubuntu"), in the format and by the rules of tests/ci_skip_allow.txt: a SKIP line
+# that no entry of its test matches fails the job; every entry says why it cannot run on Linux and where it is checked instead (the coverage suite on FreeBSD).
+
+# karidns-dbloader and karidns are parts of the server, which is FreeBSD-only
+tests/run_karicheck_database_conf_test.sh	^SKIP: karicheck or karidns-dbloader is not built
+tests/run_karicheck_db_test.sh	^SKIP: karicheck or karidns-dbloader is not built
+tests/run_karicheck_json_test.sh	^\[SKIP\] karidns-dbloader with the SQLite3 driver
+tests/run_karicheck_unknown_statement_test.sh	^SKIP: \./karidns is not built
+# the test that every message code is printed by some test includes the codes of karictl, which does not build on Linux (sys/ucred.h)
+tests/run_karicheck_codes_test.sh	^SKIP: .*/karicheck-codelog is not built
+# BIND 9.20 is not in Ubuntu 24.04 (9.18); ldns-signzone is not installed: comparisons with another program, the same on every system
+tests/run_karicheck_checkzone_flags_test.sh	^SKIP: named-checkzone
+tests/run_karicheck_zonemd_ldns_test.sh	^SKIP: ldns-signzone not installed
+# the tests as root drop to `nobody`: run_ci_tools_linux.sh runs as an ordinary user, the job starts this one again with sudo
+tests/run_karicheck_root_note_test.sh	^SKIP: not root

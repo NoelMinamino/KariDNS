@@ -190,7 +190,7 @@ expect "mode 0400 is accepted" 0 export example.test
 chmod 600 "$T/ci_role"
 
 echo "== PostgreSQL and SQLite3 write the same rows"
-if [ $HAVE_SQLITE = 0 ]; then echo "  (no sqlite3 tool or no SQLite3 driver: skipped)"; else
+if [ $HAVE_SQLITE = 0 ]; then echo "  SKIP: no sqlite3 tool or no SQLite3 driver: the comparison with SQLite3"; else
     cmp_one() {     # cmp_one NAME APEX FILE [FORMAT]
         name=$1; apex=$2; file=$3; fmt=${4:-bind}
         sdb=$T/cmp_$name.db; rm -f "$sdb"

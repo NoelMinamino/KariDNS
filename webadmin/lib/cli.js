@@ -12,9 +12,10 @@ import { loadKeyFile } from './crypto.js';
 import { WebhookWorker } from './webhooks.js';
 import * as S from './store.js';
 import { statelessMain } from './stateless.js';
+import { pathsOf } from './paths.js';
 
 export { VERSION };
-export const DEFAULT_CONFIG = '/usr/local/etc/karidns/karidns-webadmin.conf';
+export const DEFAULT_CONFIG = pathsOf().conf;
 
 export const USAGE = `Usage: karidns-webadmin [-c config] [--check]
        karidns-webadmin [-c config] --create-admin NAME [--bootstrap-conninfo-file FILE]
@@ -44,8 +45,8 @@ Signals: SIGTERM and SIGINT finish the requests that are running and stop; SIGHU
 or the address).  The configuration is described in docs/karidns-api.md.
 
 Examples:
-  karidns-webadmin --check -c /usr/local/etc/karidns/karidns-webadmin.conf
-  karidns-webadmin --rotate-totp-key -c /usr/local/etc/karidns/karidns-webadmin.conf
+  karidns-webadmin --check -c ${DEFAULT_CONFIG}
+  karidns-webadmin --rotate-totp-key -c ${DEFAULT_CONFIG}
 `;
 
 // -> { config, check, help, version, createAdmin, rotate, bootstrap } (and stateless, rotateSeal when given) or throws Error(usage message)

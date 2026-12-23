@@ -4,6 +4,7 @@
 import os from 'node:os';
 import { canonicalIp } from './ip.js';
 import { parseAllow } from './ssrf.js';
+import { pathsOf } from './paths.js';
 import { parseBool, parseDuration, parseInt1, parseEnum, parseAbsPath, parseSchema, parseLog, readConfigFile } from '../../node/lib/conf.js';
 
 const parseListen = (v) => {
@@ -158,7 +159,8 @@ const parseClientId = (v) => {
 };
 const OIDC_KEYS = { issuer: parseIssuer, 'client-id': parseClientId, 'client-secret-file': parseAbsPath, scopes: parseScopes, label: parseLabel, mfa: parseEnum('totp', 'idp') };
 
-export function defaults() {
+// paths: where the packages of this system put things (paths.js); the tests give another system's
+export function defaults(paths = pathsOf()) {
   return {
     mode: 'database',
     listen: undefined,
@@ -171,16 +173,16 @@ export function defaults() {
     'check-conninfo-file': undefined,
     'sqlite-file': undefined,
     'auth-file': undefined,
-    'karidns-zone': '/usr/local/bin/karidns-zone',
-    karicheck: '/usr/local/bin/karicheck',
-    karictl: '/usr/local/bin/karictl',
+    'karidns-zone': `${paths.bin}/karidns-zone`,
+    karicheck: `${paths.bin}/karicheck`,
+    karictl: `${paths.bin}/karictl`,
     'karictl-config': undefined,
     workers: Math.max(1, Math.min(4, os.cpus().length)),
     'reload-after-change': false,
     'require-totp': 'global',
     'session-idle': 1800,
     'session-max': 12 * 3600,
-    'totp-key-file': '/var/db/karidns-webadmin/totp.key',
+    'totp-key-file': `${paths.state}/totp.key`,
     'rate-login': 5,
     'rate-api': 20,
     'rate-write': 2,
@@ -192,9 +194,9 @@ export function defaults() {
     'webhook-allow': [],
     'webhook-allow-http': false,
     'webhook-queue': 1000,
-    'seal-key-file': '/var/db/karidns-webadmin/seal.key',
-    'karidns-ctrl': '/usr/local/bin/karidns-ctrl',
-    'ctrl-state-dir': '/var/db/karidns-webadmin/ctrl',
+    'seal-key-file': `${paths.state}/seal.key`,
+    'karidns-ctrl': `${paths.bin}/karidns-ctrl`,
+    'ctrl-state-dir': `${paths.state}/ctrl`,
     ui: true,
     'ldns-link': true,
     'ldns-resolver': 'google',
@@ -205,8 +207,8 @@ export function defaults() {
 
 // text -> { settings, datasets: Map(name -> { schema, views }), oidc: Map(name -> { issuer, client-id, client-secret-file, scopes, label, mfa }) }; throws Error("line N: ...")
 // on the first mistake.  validate() checks what the whole must satisfy.
-export function parseConfig(text) {
-  const settings = defaults();
+export function parseConfig(text, paths) {
+  const settings = defaults(paths);
   const datasets = new Map();
   const oidc = new Map();
   let section = null;

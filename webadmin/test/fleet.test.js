@@ -21,7 +21,9 @@ import { ApiError } from '../lib/errors.js';
 import { databaseUi, defaultUiDir } from '../lib/static.js';
 import { runChild } from '../../node/lib/run.js';
 import { fetchBadPort } from './fakeidp.js';
-import { ORIGIN, cast, deploy, exit, makeRun, memLog, rmDir } from './helpers.js';
+import { ORIGIN, cast, deploy, exit, keepLoop, makeRun, memLog, rmDir } from './helpers.js';
+
+keepLoop();
 
 const KEY = Buffer.alloc(32, 5);
 const PUB = Buffer.alloc(2592, 9);
