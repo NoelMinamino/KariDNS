@@ -26,6 +26,8 @@ if [ $BUILD = 1 ]; then
         echo "OK: karidns-zone and karicheck built with $cc, no warning"
     done
 fi
+# what the tests compare with: the parser alone (test_zone_text --dump) and the rows of tests/db/zone2sql
+make -j"${JOBS:-2}" test_zone_text zone2sql > "$W/build.log" 2>&1 || { tail -20 "$W/build.log"; echo "FAIL: test_zone_text, zone2sql"; exit 1; }
 
 for d in /usr/lib/postgresql/*/bin; do [ -x "$d/initdb" ] && PGBIN=$d; done
 if [ -n "$PGBIN" ] && [ "$(id -u)" != 0 ]; then
