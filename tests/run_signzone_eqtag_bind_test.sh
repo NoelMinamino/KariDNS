@@ -10,7 +10,8 @@
 #      asks the first key of its list only, drops a good signature of the other key as one that "failed to verify" and signs once more with the first (one RRSIG more in every
 #      run), and with one of the two keys named the zone is no longer complete.  This is an intended difference: ours is checked with dnssec-verify
 #      With both keys named as key files, or one of them: a signature of the other one that is expired or due goes, as BIND's (it is no offline key's); an offline key with a key tag of its own
-#      keeps its signatures; an RRset that has changed; with NSEC3 and with a ZONEMD.  One of the two withdrawn: one signature of a key per RRset, now and later (BIND: two)
+#      keeps its signatures; an RRset that has changed; with NSEC3 and with a ZONEMD.  One of the two withdrawn: no second signature of the key that stays (BIND: two); an old second one goes when
+#      it is due; a KSK does not take over the signatures of a withdrawn ZSK with its key tag (--keys-fd).  Keys with key tags of their own and two signatures of an RRset: BIND's byte for byte
 #   3. verify: the exit status and the text of dnssec-verify for every zone of 1 and 2 (dns_dnssec_selfsigns(): the KSK itself signs the DNSKEY RRset, not a key with its key tag)
 #   4. --keys-fd (no BIND counterpart: a key is its text): both keys sign, in every mode; dnssec-verify accepts the zones
 #   5. dsfromkey; keygen makes no key whose key tag a key of the directory has, as dnssec-keygen
@@ -25,7 +26,7 @@ skip() {
 }
 for t in dnssec-signzone dnssec-keygen dnssec-settime dnssec-verify dnssec-dsfromkey; do command -v $t >/dev/null 2>&1 || skip "$t not installed"; done
 T=$(pwd)/tests
-TMP=$(mktemp -d /tmp/kz_eqtag.XXXXXX)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/kz_eqtag.XXXXXX") || exit 1
 trap 'rm -rf "$TMP"' EXIT
 cd "$TMP" || exit 1
 FAILED=0
@@ -66,11 +67,14 @@ run() {         # NAME ZONE INC EXP OPTIONS KEYS...   -> brc, orc
     dnssec-signzone -d db -O full -o $ZONE -N keep -f $name.b -s $i -e $e -j 0 $opts $z "$@" >$name.blog 2>&1; brc=$?
     "$SZ" sign -d do -O full -o $ZONE -N keep -f $name.o -s $i -e $e --now $NOW $opts $z "$@" >$name.olog 2>&1; orc=$?
 }
+WHY='^(fatal: No non-KSK DNSKEY found; supply a ZSK|No self-signed KSK DNSKEY found|Missing (ZSK|self-signed KSK) for algorithm |.*is not signed \(keys offline or inactive\?\))'
 same() {        # the same arguments: all of it is BIND's (EC=1: the signatures of ECDSA are not deterministic, their octets are not compared; EC=2: and where BIND has two
                 # signatures of one key over an RRset, one for each that it dropped, one is wanted of us)
     run "$@"
     if [ $brc -ne $orc ]; then fail "$name: BIND exits $brc, we exit $orc ($(said $name.blog | tail -2 | head -1) / $(said $name.olog | tail -2 | head -1))"; return; fi
     if [ $brc -ne 0 ]; then
+        # (a failure counts as equal only when it is one that these zones and keys can have: exit 1 and one of BIND's reasons, not a full disk or a wrong call)
+        [ $brc -eq 1 ] && said $name.blog | grep -qE "$WHY" || { fail "$name: exit $brc for a reason that is not expected: $(said $name.blog | tail -2 | tr '\n' ' ' | cut -c1-200)"; return; }
         said $name.blog | grep -v '^Fetching\|^dnssec-\|^karidns-' > 1; said $name.olog | grep -v '^Fetching' > 2
         cmp -s 1 2 && pass "$name: exit $brc as BIND, with its messages ($(head -1 1))" || { fail "$name: exit $brc, the messages differ"; diff 1 2 | head -6 | cut -c1-160; }
         return
@@ -130,6 +134,12 @@ done
 # the role of the key of the zone (or of the key directory) stays, whatever role a key named before had; also with another ZSK in the zone, and with NSEC3 and a ZONEMD
 zone $KA $KB x/$CZ > z.kzz
 { cat z.kz; echo '@ IN ZONEMD 1 1 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; } > z.kzm
+# the KSK named after the ZSK has its place, a zone-signing one, also when the DNSKEY RRset has the DNSKEY of the KSK only: with -x it signs the DNSKEY RRset
+zone $KA x/$CZ > z.ka; mkdir k/cz; cp x/$CZ.* k/cz/
+for m in "" -x -z; do
+    same place${m#-}_ba z.ka $INC $EXP "$m" $KB $KA x/$CZ; same place${m#-}_ab z.ka $INC $EXP "$m -P" $KA $KB x/$CZ
+    same placeS${m#-}_ba z.none $INC $EXP "-S $m -K k/cz" ../kz/b/${KB##*/} ../kz/a/${KA##*/}; same placeS${m#-}_ab z.none $INC $EXP "-S $m -P -K k/cz" ../kz/a/${KA##*/} ../kz/b/${KB##*/}
+done
 mkdir k/kzz; for d in a b; do cp -R k/kz/$d k/kzz/$d; cp x/$CZ.* k/kzz/$d/; done
 for o in "" "-P"; do
     for m in "" -x -z; do
@@ -236,7 +246,7 @@ for c in kz zz kk ec; do
     done
     EC=
 done
-# one of the two is withdrawn, its DNSKEY and its key: the other one has one signature per RRset, now and after each signing with all due; a zone in which it has two gets one
+# one of the two is withdrawn, its DNSKEY and its key: the other one has one signature per RRset, now and after each signing with all due
 twice() { perl "$T/signzone_flat.pl" $1 | awk '$4 == "RRSIG" { n[$1 " " $5 " " $6 " " $11]++ } END { m = 0; for (i in n) if (n[i] > m) m = n[i]; print m }'; }
 recs() { for f in "$@"; do fl=$(awk '/DNSKEY/ && !/^;/ { print $4 }' $f.key); printf '%s 1 1 %s\n' $fl "$(wc -c < $f.private | tr -d ' ')"; cat $f.private; echo; done; }
 b64() { awk '/DNSKEY/ && !/^;/ { print substr($7, 1, 40) }' $1.key; }
@@ -261,11 +271,48 @@ for c in kz zz ec; do
             [ "$res" = 1111 ] && pass "withdrawn $c $how: the key that stays has one signature per RRset$([ $how = files ] && echo " (BIND: up to $(twice wd.b))")" || fail "withdrawn $c $how: up to $res signatures of a key over an RRset in the four runs"
         done
     done
-    { cat wd.o; "$SZ" sign -q -d do -O full -o $ZONE -N keep -f - -s $INC -e $EXP --now $NOW $o --no-reuse wd.o $stays $C 2>/dev/null | grep ' RRSIG'; } > wd.in
-    d=$(twice wd.in)
-    "$SZ" sign -q -d do -O full -o $ZONE -N keep -f wd.o2 -s $INC2 -e $EXP2 --now $NOW $o -i 1 wd.in $stays $C >wd.log 2>&1
-    body wd.o > 1; body wd.o2 > 2
-    [ "$d" = 2 ] && cmp -s 1 2 && pass "withdrawn $c: of two good signatures of a key the one that expires last is kept" || { fail "withdrawn $c: $d signatures in, up to $(twice wd.o2) out: $(tail -1 wd.log)"; diff 1 2 | head -4 | cut -c1-160; }
+    # a zone in which the key has two signatures (what BIND, or a version before, made of the withdrawn key): both stay while they are good; one that is due goes with --keys-fd, when both are due one
+    # new one takes their place
+    "$SZ" sign -q -d do -O full -o $ZONE -N keep -f - -s $INC -e $EXP --now $NOW $o --no-reuse wd.o $stays $C 2>/dev/null | grep ' RRSIG' > wd.sig
+    cat wd.o wd.sig > wd.in; d=$(twice wd.in); recs $stays $C > recs; res=
+    for how in "1 files" "1 --keys-fd" "2650000 --keys-fd" "9000000 files" "9000000 --keys-fd"; do
+        iv=${how% *}
+        if [ ${how#* } = files ]; then "$SZ" sign -q -d do -O full -o $ZONE -N keep -f wd.o2 -s $INC2 -e $EXP2 --now $NOW $o -i $iv wd.in $stays $C >wd.log 2>&1 || fail "two signatures $c $how: $(tail -1 wd.log)"
+        else "$SZ" sign -q -d do -O full -o $ZONE -N keep -f wd.o2 -s $INC2 -e $EXP2 --now $NOW $o -i $iv --keys-fd 3 wd.in 3<recs >wd.log 2>&1 || fail "two signatures $c $how: $(tail -1 wd.log)"; fi
+        res="$res$(twice wd.o2)"; dnssec-verify $o -o $ZONE wd.o2 >1 2>&1 || fail "two signatures $c $how: dnssec-verify: $(head -1 1)"
+    done
+    [ "$d$res" = 222111 ] && pass "withdrawn $c: two good signatures of a key stay, and one goes when it is due" || fail "withdrawn $c: $d signatures of a key in, $res out (good: files, --keys-fd; one due; both due: files, --keys-fd), not 22 1 11"
+done
+# a ZSK is withdrawn that has the key tag of the KSK, there is another ZSK, -x -R -u as karidns-signer calls it: with --keys-fd the KSK does not take over its signatures; with key files as BIND
+www() { perl "$T/signzone_flat.pl" $1 | grep "^www.$ZONE. .* RRSIG A " | cut -d' ' -f11 | tr '\n' ' '; }
+KT=$((1$(echo ${KA##*+}) - 100000)); ZT=$((1$(echo ${CZ##*+}) - 100000))
+recs $KA $KB x/$CZ > recs
+"$SZ" sign -q -x -d do -O full -o $ZONE -N keep -f wx.0 -s $INC -e $EXP --now $NOW --keys-fd 3 z.kzz 3<recs >wd.log 2>&1 || fail "KSK and withdrawn ZSK: the first signing: $(tail -1 wd.log)"
+[ "$(www wx.0 | wc -w | tr -d ' ')" = 2 ] || fail "KSK and withdrawn ZSK: www A has signatures of: $(www wx.0)"
+recs $KA x/$CZ > recs
+for how in withdrawn "published only"; do
+    if [ "$how" = withdrawn ]; then grep -vF "$(b64 $KB)" wx.0 > wx.in; l="1 9000000 9000000"; else cp wx.0 wx.in; l="9000000 9000000"; fi
+    res=
+    for iv in $l; do
+        "$SZ" sign -q -x -R -u -d do -O full -o $ZONE -N keep -f wx.o -s $INC2 -e $EXP2 --now $NOW -i $iv --keys-fd 3 wx.in 3<recs >wd.log 2>&1 && dnssec-verify -x -o $ZONE wx.o >1 2>&1 || fail "ZSK $how, --keys-fd: $(tail -1 wd.log)"
+        res="$res$(www wx.o)"; cp wx.o wx.in
+    done
+    [ "$(echo $res | tr ' ' '\n' | sort -u)" = $ZT ] && pass "ZSK $how, --keys-fd: the KSK with its key tag does not sign www A" || fail "ZSK $how, --keys-fd: www A is signed by: $res (KSK $KT, ZSK $ZT)"
+done
+grep -vF "$(b64 $KB)" wx.0 > wx.in
+same wx_files wx.in $INC2 $EXP2 "-x -R -i 1" $KA x/$CZ; same wx_files_due wx.in $INC2 $EXP2 "-x -R -i 9000000" $KA x/$CZ
+
+# keys with key tags of their own that have two signatures of an RRset: the zone is BIND's byte for byte, whether none, one or both are due
+zone x/$CK x/$CZ > z.own
+dnssec-signzone -P -O full -d db -o $ZONE -f own.1 -s $INC -e $(at 2592000) z.own x/$CK x/$CZ >/dev/null 2>&1; dnssec-signzone -P -O full -d db -o $ZONE -f own.2 -s $INC -e $(at 2700000) z.own x/$CK x/$CZ >/dev/null 2>&1
+{ cat own.1; grep 'RRSIG' own.2 | grep -v '^;'; } > own.in; [ "$(twice own.in)" = 2 ] || fail "own key tags: the zone has not two signatures of a key"
+for iv in 1 2650000 9000000; do
+    for m in "" -x -z "-Q -R"; do
+        s=$iv$(echo $m | tr -d ' -')
+        same own_$s own.in $INC2 $EXP2 "-i $iv $m" x/$CK x/$CZ; same own_ksk_$s own.in $INC2 $EXP2 "-i $iv $m -P" x/$CK; same own_zsk_$s own.in $INC2 $EXP2 "-i $iv $m -P" x/$CZ
+        same own_S_$s own.in $INC2 $EXP2 "-i $iv $m -S -K x"
+    done
+    sed 's/192\.0\.2\.2$/192.0.2.77/' own.in > own.chg; same own_chg_$iv own.chg $INC2 $EXP2 "-i $iv" x/$CK x/$CZ
 done
 # --zonemd with two such keys: the digest is made over the signatures of both, and is still right when the zone is signed again
 for c in kz ec; do

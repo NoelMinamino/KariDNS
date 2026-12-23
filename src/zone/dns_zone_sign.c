@@ -397,16 +397,35 @@ static bool sign_new(zs_worker_t *w, zs_job_t *j, const zs_key_t *k, size_t *rca
 
 /* what do_job() knows of a key and the RRset */
 typedef struct {
-    size_t good;               /* the candidate to keep + 1 */
-    uint32_t good_exp;
+    bool good;                 /* it has a signature that verifies and is not due */
     bool signed_by;            /* it has a signature that is kept */
     bool again;                /* it is to make one (BIND: resign) */
 } zs_ks_t;
 
 /* The key that makes the signature of a key without a private key, or of one of several that cannot be told, again: BIND's key of the algorithm and key tag, the first of its list, whether its role
- * covers the RRset or not.  NULL: keys that are told apart by themselves, and more than one of them signs: each signs what its role covers */
+ * covers the RRset or not.  NULL: keys that are told apart by themselves (no BIND counterpart): each signs what its role covers, and takes over nothing */
 static const zs_kn_t *heir(const zs_ctx_t *c, const zs_kn_t *kn) {
-    return kn->nsign == 1 || (kn->nsign && !c->p->keys_distinct) ? &c->kn[kn->sign1] : NULL;
+    return kn->nsign && !c->p->keys_distinct ? &c->kn[kn->sign1] : NULL;
+}
+
+/* is the key (index), or with alg_only any key of its algorithm, one of the keys kl that sign the RRset by their roles? */
+static bool role_covers(const zs_ctx_t *c, const size_t *kl, size_t nk, size_t key, uint8_t alg, bool alg_only) {
+    for (size_t i = 0; i < nk; i++)
+        if (alg_only ? c->keys[kl[i]].alg == alg : kl[i] == key) return true;
+    return false;
+}
+
+/* BIND makes a new signature for each one of a key that is due, also when the key has another one that is not (key files; not for one that is not this key's: do_job()) */
+static bool has_due_own(zs_worker_t *w, const zs_job_t *j, size_t lo, size_t hi, const zs_kn_t *kn) {
+    const zs_ctx_t *c = w->c;
+    for (size_t ci = lo; ci < hi; ci++) {
+        size_t rl;
+        const uint8_t *rd = zd_rr_rdata(c->cand[ci].rr, &rl);
+        zd_rrsig_t h;
+        if (!zd_rrsig_parse(rd, rl, &h) || h.alg != kn->alg || h.tag != kn->tag || zd_serial_gt(h.inception, c->p->now) || zd_serial_gt(h.inception, h.expiration)) continue;
+        if ((zd_serial_gt(c->p->now + c->p->refresh, h.expiration) || h.orig_ttl != j->ttl) && sig_verifies(w, j, kn, &h)) return true;
+    }
+    return false;
 }
 
 static bool keep_sig(zs_job_t *j, zd_sigent_t *cd, const zd_rrsig_t *h, size_t *rcap) {
@@ -425,8 +444,9 @@ static bool keep_sig(zs_job_t *j, zd_sigent_t *cd, const zd_rrsig_t *h, size_t *
  * not expired unless -R), then every signing key whose role covers the RRset and that has no signature left signs it.
  * With keys of the same algorithm and key tag BIND's list has one key for the signatures of both.  A signature of the other one that is good and not due is kept (the one difference); any other
  * one is not that of an offline key: the key that signs makes it again, as BIND's does.
- * A key that signs has one signature of an RRset: of several good ones the one that expires last is kept, and a bad or due one is not made again beside a good one or twice.  (BIND makes a new
- * signature for each that it drops: when one of two such keys is withdrawn, its signatures count as bad ones of the key that stays, which then has two, with ECDSA for ever.) */
+ * All good signatures of a key are kept, as BIND does.  A key makes at most one new signature of an RRset, and none in place of one that is not its own when it has a good one.  (BIND makes one for each
+ * that it drops: when one of two such keys is withdrawn, its signatures count as bad ones of the key that stays, which then has two, with ECDSA for ever.)  In place of a due one of its own beside a
+ * good one it makes a new one as BIND does; not with the keys that are told apart by themselves (keys_distinct): there a second signature goes when it is due. */
 static void do_job(zs_worker_t *w, zs_job_t *j) {
     zs_ctx_t *c = w->c;
     if (!(j->flags & JF_SIGN)) return;
@@ -470,13 +490,17 @@ static void do_job(zs_worker_t *w, zs_job_t *j) {
                 keep = false;
             } else if (kn->signing) {
                 good = !refresh && h.orig_ttl == j->ttl && sig_verifies(w, j, kn, &h);
-                resign = !good;
-                if (resign && !c->p->keys_distinct) kn = &c->kn[kn->sign1];
+                if (good) keep = true;
+                else if (!c->p->keys_distinct) { kn = &c->kn[kn->sign1]; resign = true; }
+                /* what the role of the key does not cover it signs again only when the signature is its own, not when it is one of a withdrawn key with its key tag */
+                else resign = role_covers(c, kl, nk, (size_t)(kn - c->kn), 0, false) || sig_verifies(w, j, kn, &h);
             } else if (!kn->published && c->p->remove_orphans) {
                 keep = false;
             } else if (kn->zone_key) {
                 keep = !refresh && h.orig_ttl == j->ttl && sig_verifies(w, j, kn, &h);
                 if (kn->pubonly && !kn->nsign) keep = true;
+                /* (keys_distinct: this key is offline and the one with its key tag is another one: when no key signs the RRset, its signature is all there is until it expires) */
+                if (kn->pubonly && !keep && !expired && c->p->keys_distinct && !role_covers(c, kl, nk, 0, kn->alg, true)) keep = sig_verifies(w, j, kn, &h);
             } else if (!refresh) {
                 keep = true;
             }
@@ -486,29 +510,17 @@ static void do_job(zs_worker_t *w, zs_job_t *j) {
             }
         }
         zs_ks_t *s = kn ? &ks[kn - c->kn] : NULL;
-        if (good) {
-            if (!s->good || zd_serial_gt(h.expiration, s->good_exp)) { s->good = ci + 1; s->good_exp = h.expiration; }
-        } else if (keep) {
+        if (keep) {
             if (!keep_sig(j, cd, &h, &rcap)) break;
             if (s) s->signed_by = true;
+            if (good) s->good = true;
         } else if (resign) {
             s->again = true;
         }
     }
     for (size_t i = 0; i < c->nkeys && !j->fail; i++) {     /* (the first keys of kn are the keys) */
-        zs_ks_t *s = &ks[i];
-        if (s->good) {
-            zd_sigent_t *cd = &c->cand[s->good - 1];
-            size_t rl;
-            const uint8_t *rd = zd_rr_rdata(cd->rr, &rl);
-            zd_rrsig_t h;
-            if (!zd_rrsig_parse(rd, rl, &h) || !keep_sig(j, cd, &h, &rcap)) break;
-        } else if (s->again) {
-            if (!sign_new(w, j, &c->keys[i], &rcap)) break;
-        } else {
-            continue;
-        }
-        s->signed_by = true;
+        if (!ks[i].again || (ks[i].good && (c->p->keys_distinct || !has_due_own(w, j, lo, hi, &c->kn[i])))) continue;
+        if (sign_new(w, j, &c->keys[i], &rcap)) ks[i].signed_by = true;
     }
     for (size_t ki = 0; ki < nk && !j->fail; ki++) {
         const zs_key_t *k = &c->keys[kl[ki]];
@@ -1591,11 +1603,11 @@ static bool setup_keys(zs_ctx_t *c) {
         unsigned fl = (unsigned)rd[0] << 8 | rd[1];
         if (!(fl & ZD_KEYFLAG_SEP)) nonksk_in_zone = true;
         if (!((fl & ZD_KEYFLAG_ZONE) && !(fl & ZD_KEYFLAG_REVOKE) && (fl & ZD_KEYFLAG_SEP)) || c->ksk_of_alg[rd[3]]) continue;
-        /* a key-signing key of the RRset counts when it is in the key list: not when another key with its key tag has its place there (in_list_as()) */
+        /* a key-signing key of the RRset counts when it is in the key list: not when another key with its key tag has its place there (in_list_as()), nor when it has taken the place of a zone-signing key itself */
         const uint16_t tag = dns_dnssec_key_tag(rd, rl);
         bool taken = false;
         for (size_t j = 0; j < c->nkeys && !taken; j++)
-            taken = (c->keys[j].published || p->smart) && in_list_as(p, &c->keys[j], rd[3], tag, rd, rl) && !same_rdata(c->keys[j].dnskey, c->keys[j].dnskey_len, rd, rl);
+            taken = (c->keys[j].published || p->smart) && in_list_as(p, &c->keys[j], rd[3], tag, rd, rl) && (!same_rdata(c->keys[j].dnskey, c->keys[j].dnskey_len, rd, rl) || !key_is_ksk(&c->keys[j]));
         for (size_t j = 0; j < i && !taken && !p->keys_distinct; j++) {
             size_t l;
             const uint8_t *r = zd_rr_rdata(o[j], &l);

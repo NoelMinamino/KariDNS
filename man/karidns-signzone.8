@@ -655,17 +655,20 @@ signature of either key that has expired, is due (\fB\-i\fR) or no longer fits
 its RRset is replaced by one of the key that is in the list, also when the
 private key of the one that made it is not there. (A key without its private key
 whose key tag no signing key has is an offline key: its signatures stay,
-whatever they are, as in BIND.) With \fB\-\-keys\-fd\fR, when several such keys
-sign, each makes its own signatures again.
+whatever they are, as in BIND.) A key makes no new signature in place of one of
+the other key when it has a good one of its own. (BIND does: when one of two
+such keys is withdrawn, the key that stays gets a second signature of each
+RRset, with ECDSA, whose signatures differ each time, also in every later
+signing.)
 .IP \(bu 2
-\fBOne signature of a key per RRset:\fR a key that signs keeps one good
-signature of an RRset (the one that expires last) and makes no new one beside
-it. BIND makes a new signature for each one that it drops and keeps every good
-one: when one of two keys with the same key tag is withdrawn, its signatures
-count as bad ones of the key that stays, which then has two signatures per RRset
-(with ECDSA, whose signatures differ each time, also after every later
-signing). Signatures whose inception is in the future are left alone, as in
-BIND.
+\fB\fB\-\-keys\-fd\fB and signatures that are not good:\fR the keys are told
+apart by themselves, and each signs what its role covers: a key-signing key does
+not take over the signatures of a zone-signing key with its key tag that is
+withdrawn or only published (as key files it does, as in BIND). When a key has
+two signatures of an RRset and one of them is due, that one goes and no new one
+is made (as key files: a new one takes its place, as in BIND). The signature of
+a key without its private key over an RRset that no key at hand signs stays
+until it expires.
 .IP \(bu 2
 \fBAt most 16 keys with the same algorithm and key tag\fR are tried for a
 signature (CVE-2023-50387), by \fBsign\fR and by \fBverify\fR, and both say so

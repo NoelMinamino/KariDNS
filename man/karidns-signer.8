@@ -577,10 +577,10 @@ become the DNSKEY RRs of the zone: \fBkaridns\-signzone key dnskey \-\-keys\-fd
 tag (a row it cannot read, such as algorithm 18 without OpenSSL 3.5, fails the
 run with the row named: \fBcryptokeys row N: <why>\fR). Two keys may have the
 same algorithm and key tag (RFC 4034 appendix B), and both sign; when one of
-them is withdrawn, the other one keeps one signature per RRset. Two rows with
-the same key are refused. The \fBactive\fR ones sign. The zone needs an active
-key with the SEP bit (flags 257), because the DS record at the parent is made
-from one.
+them is withdrawn, its signatures go and the other one signs what it signed
+before. Two rows with the same key are refused. The \fBactive\fR ones sign. The
+zone needs an active key with the SEP bit (flags 257), because the DS record at
+the parent is made from one.
 .IP 3. 4
 \fBExport.\fR \fBkaridns\-zone export \-\-signer\fR: the zone as the input of
 \fBkaridns\-signzone sign\fR, without the NSEC / NSEC3 records (the database has
