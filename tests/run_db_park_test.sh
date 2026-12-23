@@ -285,6 +285,9 @@ else
     got=$(perl tests/db/dns_tcp_probe.pl 127.0.0.1 "$PORT" dropwarm www.a.test www.b.test 2>&1)
     want=$(printf 'id=102 rcode=0 an=1\nid=103 rcode=0 an=1')
     [ "$got" = "$want" ] && pass "TCP: the dropped query gets no answer, the connection stays open: the warm query behind it and a later one on the same connection are answered" || fail "dropwarm: $got"
+    got=$(perl tests/db/dns_tcp_probe.pl 127.0.0.1 "$PORT" dropcold www.a.test www.b.test 2>&1)
+    want=$(printf 'id=107 rcode=0 an=1\nwaited')
+    [ "$got" = "$want" ] && pass "TCP: a second query for the zone on that connection waits its own park-timeout: nothing is left of the dropped one" || fail "dropcold: $got"
     [ "$($KCTL store -k 2>/dev/null | sed -n 's/^store.park.drop.timeout=//p' | head -1)" -ge 2 ] 2>/dev/null && pass "karictl store counts the drops (store.park.drop.timeout)" || fail "store.park.drop.timeout: $($KCTL store -k 2>/dev/null | grep 'store.park.drop' | tr '\n' ' ')"
 fi
 out=$($KCTL reload a.test. 2>&1)
