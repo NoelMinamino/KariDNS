@@ -17,7 +17,7 @@
  */
 
 /* ---- the start ---- */
-X (START_CONFIG, "start.config", "E", 14, "Config Startup", "the configuration file cannot be read, has an error, or asks for something this start cannot do")
+X (START_CONFIG, "start.config", "E", 15, "Config Startup", "the configuration file cannot be read, has an error, or asks for something this start cannot do")
 X (START_BIND, "start.bind", "CE", 6, "Startup Backend Frontend", "an address of listen-on, or a source address of transfers or NOTIFY, cannot be bound")
 X (START_CONTROL_SOCKET, "start.control-socket", "E", 4, "Startup", "the control socket cannot be made or given to its group")
 X (START_RUNNING, "start.running", "E", 2, "Startup", "another server uses the same PID file or control socket")
@@ -26,7 +26,7 @@ X (START_DIRECTORY, "start.directory", "E", 8, "Startup", "the PID file cannot b
 X (START_SANDBOX, "start.sandbox", "CE", 9, "Backend Sandbox Store DB Plugin dnstap", "Capsicum is not available, or a descriptor or process could not be limited")
 
 /* ---- the configuration and the log ---- */
-X (CONF_RELOAD_FAILED, "conf.reload.failed", "E", 4, "Config", "a new configuration was refused; the one before stays in force")
+X (CONF_RELOAD_FAILED, "conf.reload.failed", "E", 5, "Config", "a new configuration was refused; the one before stays in force")
 X (CONF_RELOAD_RESTART_NEEDED, "conf.reload.restart-needed", "W", 1, "Config", "a reload changed settings that take effect only after a restart")
 X (LOG_OPEN, "log.open", "E", 4, "Logging Startup", "a log file cannot be opened, at a start, a reload or after a rotation, or is not safe to use")
 

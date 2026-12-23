@@ -9,6 +9,8 @@
 #   3. tests/check_siblings.pl --check-paths passes on this tree (every path of src/SIBLINGS exists), fails on a stale path, and
 #      --diff stays advisory (exit 0);
 #   4. tests/check_makefile_lists.pl passes on this tree (the lists of the Makefile agree) and fails when one is broken on a scratch copy.
+#   5. tests/check_backend_io.pl passes on this tree (every call that makes a descriptor or names a destination in karidns is in its list with a reason) and fails on a new
+#      socketpair(), socket(), open() or mmap(), on a second call in a function that has one, on a pointer to sendto() and on an entry that is stale.
 # Needs sh and perl only.  Run from anywhere.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -198,6 +200,27 @@ expect_list_fail "a unit test that coverage-build leaves out" 's/^(\t.*) test_pa
 expect_list_fail "a unit test that clean leaves" 's/^(\trm -f .*) test_cidr /$1 /' 'test_cidr: clean does not remove it'
 expect_list_fail "a name listed twice" 's/^(UT_BINS = .*)/$1 test_cidr/' 'UT_BINS: test_cidr is listed 2 times'
 expect_list_fail "a source that does not exist" 's/^(WIRE_SRCS = .*)/$1 src\/lib\/no_such.c/' 'src/lib/no_such.c does not exist'
+
+# 5. the Backend makes no I/O of its own: one new call at a time on the scratch copy (complete again)
+BIO="perl $ROOT/tests/check_backend_io.pl"
+OUT=$($BIO 2>&1) && ok "this tree: $OUT" || bad "a call that is not in the list of check_backend_io.pl: $OUT"
+cp Makefile "$T/lists/Makefile"
+OUT=$($BIO --root "$T/lists" 2>&1) && ok "the scratch copy passes before a mutation" || bad "the scratch copy failed before a mutation: $OUT"
+expect_io_fail() {  # expect_io_fail "what" FILE PERL-SUBSTITUTION PATTERN
+    perl -0pe "$3" "$2" > "$T/lists/$2"
+    if cmp -s "$2" "$T/lists/$2"; then bad "$1: the mutation changed nothing"; return; fi
+    OUT=$($BIO --root "$T/lists" 2>&1); RC=$?
+    cp "$2" "$T/lists/$2"
+    if [ $RC -eq 1 ] && printf '%s\n' "$OUT" | grep -q -- "$4"; then ok "$1 is caught"; else bad "$1 not caught (rc=$RC): $OUT"; fi
+}
+L=src/server/core/dns_tls_link.c
+expect_io_fail "a socketpair() in the Backend" $L 's/(int tls_reload_wait\(int ms\) \{)/$1\n  int sv[2]; (void)socketpair(AF_UNIX, SOCK_STREAM, 0, sv);/' 'tls_reload_wait() uses socketpair 1 time(s), the list has 0.*explicit approval of the project owner BEFORE'
+expect_io_fail "a second call in a function that has one" src/server/core/dns_control.c 's/(static int control_kq_rebuild\([^{]*\{)/$1\n  (void)kqueue();/' 'control_kq_rebuild() uses kqueue 2 time(s), the list has 1'
+expect_io_fail "a socket() in another function" $L 's/(void tls_reload_request\(void\) \{)/$1\n  (void)socket(AF_INET, SOCK_DGRAM, 0);/' 'tls_reload_request() uses socket 1 time(s), the list has 0.*explicit approval'
+expect_io_fail "an open() in the query path" src/server/query/dns_edns_resp.c 's/(void edns_resp_transport\(bool tls, bool pad\) \{)/$1 if (pad) (void)open("x", 0);/' 'edns_resp_transport() uses open 1 time(s)'
+expect_io_fail "a sendto() behind a pointer" src/server/query/dns_edns_resp.c 's/(void edns_resp_transport\(bool tls, bool pad\) \{)/static void *const g_out = (void *)sendto;\n$1/' 'uses sendto& 1 time(s)'
+expect_io_fail "a mapping of a descriptor" $L 's/(void tls_reload_request\(void\) \{)/$1\n  (void)mmap(0, 4096, PROT_READ, MAP_SHARED, g_tls_req_fd, 0);/' 'tls_reload_request() uses mmap 1 time(s), the list has 0'
+expect_io_fail "an entry that matches nothing any more" src/server/core/dns_plugin_sup.c 's/socketpair\(AF_UNIX/other_pair(AF_UNIX/' 'matches no call any more'
 
 [ $FAIL -eq 0 ] && echo "run_layer_lint_test: PASS" || echo "run_layer_lint_test: FAIL"
 exit $FAIL

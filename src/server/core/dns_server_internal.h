@@ -2217,7 +2217,9 @@ typedef struct {
   int zones_failed;
   char detail[384];         /* 失敗したゾーン名、または拒否の理由 */
   char restart_needed[192]; /* O-09: 変わったが再起動まで反映されない設定 ("port, bind-address") */
+  int tls_refused;          /* 0.8 A3: tls statements whose certificate or settings were refused; -1: not known yet, -2: karidns-tls does not run (tls_reload_wait()) */
 } config_reload_result_t;
+int format_reload_reply(const config_reload_result_t *r, const char *ok_text, char *buf, size_t sz);
 
 /* ---- 0.7: the queries and replies that are lost between the Frontend routers and the Backend workers (dns_server_core.c) ----
  * Every place where one of them is dropped counts it (ipcd_add()), so that "sent = answered + counted drops" holds and a query that was lost

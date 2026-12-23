@@ -4126,7 +4126,7 @@ int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_
     if (logev_wanted(LOGC_CLIENT, 3)) qe_log_route(route, qname, qtype, req, res, plain, client_ip, false);
     t_qacl.local_valid = t_qacl.client_valid = false;   /* the address of the next query is set by its transport */
     t_qacl.key = NULL;
-    return plain;
+    return !is_tcp || plain < DNS_HEADER_SIZE ? plain : (int)edns_resp_pad(res, (size_t)plain, res_cap != 0 && max_res_len > res_cap ? res_cap : max_res_len, 0);
   }
   /* TSIG RR を除き ARCOUNT を 1 減らした要求 (RFC 8945 §5.2)。解釈できない TSIG はそのまま渡す。 */
   static _Thread_local uint8_t stripped[UINT16_MAX];
@@ -4158,7 +4158,7 @@ int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_
   size_t limit = tsig.res_limit;
   if (res_cap != 0 && limit > res_cap) limit = res_cap;
   t_query_tsig = tsig;
-  return tsig_finish_response(res, (size_t)ret, limit, &tsig);
+  return tsig_finish_response(res, is_tcp ? edns_resp_pad_signed(res, (size_t)ret, limit, &tsig) : (size_t)ret, limit, &tsig);   /* (the TSIG RR stays the last one, RFC 8945 §5.1) */
 }
 
 /* The rate-limit that applies: the zone's, else the one of the client's view (BIND: client->view->rrl), else options'.  Each replaces the next as a whole.  The view is

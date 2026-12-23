@@ -1,0 +1,55 @@
+#ifndef TLS_MSG_H
+#define TLS_MSG_H
+
+/*
+ * tls_msg.h - what the manager and karidns-tls say to each other (0.8 A3).  Plain C without OpenSSL: the server includes it too.
+ *
+ *   manager     -> karidns-tls   tls_ctx_msg_t with 2 or 3 descriptors (certificate, key, CA file; read only): one TLS profile, for the listeners in
+ *                                `listeners`; at every start and at every reload.  A message of type TLS_MSG_COMMIT ends the set (`seq`, `refused`).
+ *   Backend     -> manager       a uint32_t: the number of the reload it asks for (tls_shm_t.set_seq says when it is done).
+ * Both are SOCK_DGRAM pairs: on FreeBSD 15 a recvmsg() on a SOCK_SEQPACKET socket returns octets of the next record too.
+ * The counters are a page of shared memory made by the manager, which karidns-tls can write as a whole: they are hints, and nothing of the server depends on their values.
+ */
+
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define TLS_MSG_MAGIC 0x4b544c31u          /* "KTL1" */
+#define TLS_MSG_LISTENERS_MAX 32           /* the bits of `listeners`; KARIDNS_TLS_LISTEN_MAX */
+
+enum { TLS_MSG_CTX = 1, TLS_MSG_COMMIT = 2 };
+enum { TLS_MSG_PROTO_1_2 = 1, TLS_MSG_PROTO_1_3 = 2 };
+typedef struct {
+  uint32_t magic, type;
+  uint32_t listeners;
+  uint8_t protocols;                       /* TLS_MSG_PROTO_*; 0 = both */
+  uint8_t prefer_server_ciphers, session_tickets, has_ca;
+  char name[64];
+  char ciphers[1024], cipher_suites[1024]; /* "" = OpenSSL's default */
+  uint32_t seq;                            /* TLS_MSG_CTX: the reload whose configuration names these files (0: that of the start), the number of the certificate set.
+                                            * TLS_MSG_COMMIT: the reload this set answers (0: none), whatever became of it */
+  uint32_t refused;                        /* TLS_MSG_COMMIT: how many profiles of the set the manager could not even open */
+} tls_ctx_msg_t;
+
+typedef struct {
+  _Atomic uint32_t active;                 /* connections open now, handshakes included */
+  _Atomic uint32_t pid;                    /* karidns-tls (0: not running); written by the manager */
+  _Atomic uint64_t accepted, refused;      /* refused: closed at accept, tls-clients were open (or the listener had no certificate) */
+  _Atomic uint64_t handshakes, handshake_errors;
+  _Atomic uint64_t memory_closes;          /* connections closed because too many answers waited for clients that do not read */
+  _Atomic uint64_t reloads, reload_errors; /* certificates loaded / refused, the ones of the start included */
+  _Atomic uint64_t starts;                 /* of karidns-tls; written by the manager */
+  _Atomic uint32_t listeners_down;         /* the listeners (bits) without a certificate: they close every connection */
+  _Atomic uint32_t set_refused, set_seq;   /* the last set: profiles refused, and then the reload it answers */
+  /* the link between karidns-tls and the Backend */
+  _Atomic uint64_t late_wakes;             /* sleeps that ended by the time limit with work there: a busy host */
+  _Atomic uint64_t unanswered;             /* queries without an end, whose connection was closed: a defect, always 0 */
+  _Atomic uint64_t late_answers;           /* answers dropped: their connection was gone */
+  _Atomic uint64_t link_broken;            /* links given up because the other side broke a rule or stood still */
+  _Atomic uint64_t channel_full;           /* connections closed because karidns-tls did not take them in time */
+  _Atomic uint64_t updates_refused;        /* dynamic updates answered with SERVFAIL: too many waited */
+} tls_shm_t;
+
+#endif /* TLS_MSG_H */

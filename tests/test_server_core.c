@@ -8560,6 +8560,13 @@ static void test_plan_threads_and_cpus(void) {
         { "options { tcp-window 64K; };", "options { tcp-receive-buffer 64K; tcp-send-buffer 64K; };", "" },
         { "options { };", "options { bind-address { 127.0.0.1; }; };", "bind-address" },
         { "options { bind-address { 127.0.0.1; }; };", "options { listen-on { none; }; };", "listen-on" },
+        /* 0.8 A3: the listeners and the limits of karidns-tls are those of the start; its certificates are not */
+        { "options { bind-address { 127.0.0.1; }; };", "tls t { cert-file \"c\"; key-file \"k\"; }; options { bind-address { 127.0.0.1; }; listen-on tls t { any; }; tls-clients 9; tls-proxy-path \"/x\"; };",
+          "listen-on tls, tls-clients, tls-proxy-path" },
+        { "tls t { cert-file \"c\"; key-file \"k\"; }; options { bind-address { 127.0.0.1; }; listen-on tls t { any; }; };",
+          "tls t { cert-file \"c\"; key-file \"k\"; }; options { bind-address { 127.0.0.1; }; listen-on port 8853 tls t { any; }; };", "listen-on tls" },
+        { "tls t { cert-file \"c\"; key-file \"k\"; }; options { bind-address { 127.0.0.1; }; listen-on tls t { any; }; };",
+          "tls u { cert-file \"c2\"; key-file \"k2\"; }; options { bind-address { 127.0.0.1; }; listen-on tls u { any; }; tls-idle-timeout 100; };", "" },
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         server_config_t from, to;
@@ -8571,6 +8578,32 @@ static void test_plan_threads_and_cpus(void) {
         free_server_config_fields(&from);
         free_server_config_fields(&to);
     }
+}
+
+/* 0.8 A3: what `karictl reload` says about the certificates that karidns-tls refused */
+static void test_tls_reload_reply(void) {
+    printf("[TEST] Server Core: the answer to a reload with refused certificates...\n");
+    config_reload_result_t r;
+    char b[1024];
+    memset(&r, 0, sizeof(r));
+    assert(format_reload_reply(&r, "OK reloaded", b, sizeof(b)) == 12 && strcmp(b, "OK reloaded\n") == 0);
+    r.tls_refused = 2;
+    snprintf(r.restart_needed, sizeof(r.restart_needed), "port");
+    (void)format_reload_reply(&r, "OK reloaded", b, sizeof(b));
+    assert(strncmp(b, "ERROR configuration applied, but the certificate, key or settings of 2 tls statement(s) were refused", 98) == 0 && strstr(b, "(restart needed for: port)\n"));
+    r.status = CONFIG_RELOAD_ZONE_ERRORS;
+    r.zones_failed = 1;
+    memset(r.detail, 'z', sizeof(r.detail) - 1);
+    memset(r.restart_needed, 'r', sizeof(r.restart_needed) - 1);
+    const int n = format_reload_reply(&r, "OK", b, sizeof(b));
+    assert(n == (int)strlen(b) && n < (int)sizeof(b) - 1 && b[n - 1] == '\n' && strstr(b, "1 zone(s) failed to load") && strstr(b, "of 2 tls statement(s) were refused)"));
+    memset(&r, 0, sizeof(r));
+    r.tls_refused = -1;
+    (void)format_reload_reply(&r, "OK", b, sizeof(b));
+    assert(strncmp(b, "OK (DNS over TLS: karidns-tls has not loaded", 44) == 0);
+    r.tls_refused = -2;
+    (void)format_reload_reply(&r, "OK", b, sizeof(b));
+    assert(strncmp(b, "OK (DNS over TLS: karidns-tls is not running", 44) == 0);
 }
 
 /* 0.7: how long an explicit reload waits for the readers of the configuration before: the longest program-timeout or forward-timeout of the
@@ -8638,13 +8671,22 @@ static void test_perform_config_reload_valid_and_diff(void) {
 
     FILE *fc = fopen(conf_path, "w");
     assert(fc != NULL);
-    fprintf(fc, "options {\n  port 5354;\n};\nview \"default\" {\n  zone \"reload.test.\" {\n    type master;\n    file \"%s\";\n  };\n};\n", zone_path);
+    fprintf(fc, "options {\n  user \"nobody\"; port 5354;\n};\nview \"default\" {\n  zone \"reload.test.\" {\n    type master;\n    file \"%s\";\n  };\n};\n", zone_path);
     fclose(fc);
 
     g_config_path = conf_path;
     perform_config_reload_ext(false);
     perform_config_reload_ext(true);
     reload_all_zones();
+
+    /* 0.8 A3: this build has no DNS-over-TLS listener: a reload that brings one is refused, and what is in use stays */
+    const server_config_t *const in_use = atomic_load(&g_config_db.active);
+    fc = fopen(conf_path, "w");
+    assert(fc != NULL);
+    fprintf(fc, "tls t { cert-file \"c\"; key-file \"k\"; };\noptions {\n  user \"nobody\"; listen-on tls t { any; };\n};\n");
+    fclose(fc);
+    const config_reload_result_t tls_r = perform_config_reload_ext(false);
+    assert(tls_r.status == CONFIG_RELOAD_REJECTED && strstr(tls_r.detail, "not in this build yet") && atomic_load(&g_config_db.active) == in_use);
 
     unlink(conf_path);
     unlink(zone_path);
@@ -12463,6 +12505,7 @@ int main(void) {
     test_setup_ipc_tables_and_reload_error_paths();
     test_perform_config_reload_valid_and_diff();
     test_plan_threads_and_cpus();
+    test_tls_reload_reply();
     test_reload_readers_wait_ms();
     test_active_broker_connect_loop();
     test_broker_connect_reply_handling();

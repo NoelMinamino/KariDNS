@@ -3,13 +3,72 @@
 
 #include <string.h>
 
+static _Thread_local bool t_resp_tls, t_resp_pad;
+
+void edns_resp_transport(bool tls, bool pad) {
+    t_resp_tls = tls;
+    t_resp_pad = tls && pad;
+}
+
+/* Where the RDLENGTH of the OPT is when the OPT is the last RR of the message (assemble_edns_opt() puts it there), else 0 */
+static size_t last_opt_rdlen(const uint8_t *res, size_t len) {
+    size_t off = DNS_HEADER_SIZE;
+    const unsigned qd = (unsigned)(res[4] << 8 | res[5]);
+    const unsigned rr = (unsigned)(res[6] << 8 | res[7]) + (unsigned)(res[8] << 8 | res[9]) + (unsigned)(res[10] << 8 | res[11]);
+    if ((res[10] | res[11]) == 0) return 0;
+    for (unsigned i = 0; i < qd; i++) {
+        if (skip_wire_name(res, len, off, &off) != 0 || len - off < 4) return 0;
+        off += 4;
+    }
+    for (unsigned i = 0; i < rr; i++) {
+        const size_t name = off;
+        if (skip_wire_name(res, len, off, &off) != 0 || len - off < 10) return 0;
+        const size_t rdlen = (size_t)(res[off + 8] << 8 | res[off + 9]);
+        const bool opt = off == name + 1 && res[off] == 0 && res[off + 1] == 41;
+        off += 10;
+        if (rdlen > len - off) return 0;
+        if (i + 1 == rr) return opt && off + rdlen == len ? off - 2 : 0;
+        off += rdlen;
+    }
+    return 0;
+}
+
+size_t edns_resp_pad(uint8_t *res, size_t len, size_t limit, size_t tsig_len) {
+    if (__builtin_expect(!t_resp_pad, 1) || len < DNS_HEADER_SIZE) return len;
+    if (limit > UINT16_MAX) limit = UINT16_MAX;
+    const size_t least = len + 4 + tsig_len;              /* an option is 4 octets at least (RFC 7830 3) */
+    if (least > limit) return len;
+    size_t total = (least + EDNS_PAD_BLOCK - 1) / EDNS_PAD_BLOCK * EDNS_PAD_BLOCK;
+    if (total > limit) total = limit;
+    const size_t at = last_opt_rdlen(res, len);
+    const size_t pad = total - least;
+    if (at == 0) return len;
+    const size_t rdlen = (size_t)(res[at] << 8 | res[at + 1]) + 4 + pad;
+    if (rdlen > UINT16_MAX) return len;
+    res[at] = (uint8_t)(rdlen >> 8);
+    res[at + 1] = (uint8_t)rdlen;
+    res[len] = 0;
+    res[len + 1] = 12;                                    /* the last option (RFC 8467 3) */
+    res[len + 2] = (uint8_t)(pad >> 8);
+    res[len + 3] = (uint8_t)pad;
+    memset(res + len + 4, 0, pad);                        /* RFC 7830 3: 0x00 */
+    return len + 4 + pad;
+}
+
+size_t edns_resp_pad_signed(uint8_t *res, size_t len, size_t limit, const tsig_request_t *t) {
+    if (__builtin_expect(!t_resp_pad, 1)) return len;
+    /* tsig_sign_packet_ex() wants room for the largest MAC there is */
+    const size_t size = tsig_response_wire_size(t), slack = tsig_response_reserve(t) - size;
+    return limit > slack ? edns_resp_pad(res, len, limit - slack, size) : len;
+}
+
 size_t edns_opt_reserve_len(const edns_info_t *edns, bool is_tcp, const struct server_config_s *cfg) {
     if (!edns) return 11;
     size_t rdlen = 0;
     if (edns->has_cookie) rdlen += 4 + 8 + 32;  /* server cookie は最大 32 バイト */
     if (edns->has_mqtype_query) rdlen += 4 + (size_t)edns->mqtype_count * 2;
     if (edns->has_nsid_query && cfg && cfg->nsid_string) rdlen += 4 + strlen(cfg->nsid_string);
-    if (is_tcp && edns->has_keepalive_query && cfg && cfg->tcp_connection_reuse) rdlen += 4 + 2;
+    if (is_tcp && edns->has_keepalive_query && cfg && (cfg->tcp_connection_reuse || t_resp_tls)) rdlen += 4 + 2;
     if (edns->has_karidns_ext) rdlen += 4 + 5;
     if (edns->has_expire_query || edns->send_expire) rdlen += 4 + 4;  /* RFC 7314 */
     if (edns->has_ecs && (!cfg || cfg->ecs_enable)) rdlen += 4 + 4 + 16; /* SCOPE は解決中に決まる */
@@ -118,8 +177,11 @@ void assemble_edns_opt(uint8_t *res, size_t max_res_len,
     
     uint16_t keepalive_val = 0;
     bool include_keepalive = false;
-    if (is_tcp && edns && edns->has_keepalive_query && cfg && cfg->tcp_connection_reuse) {
-        if (cfg->tcp_advertised_set) {
+    if (is_tcp && edns && edns->has_keepalive_query && cfg && (cfg->tcp_connection_reuse || t_resp_tls)) {
+        if (t_resp_tls) {                       /* the timeout of this session (RFC 7828 §3.3.2) */
+            keepalive_val = (uint16_t)(cfg_tls_idle_ms(cfg) / 100 > 65535 ? 65535 : cfg_tls_idle_ms(cfg) / 100);
+            if (keepalive_val == 0) keepalive_val = 1;
+        } else if (cfg->tcp_advertised_set) {
             /* tcp-advertised-timeout (BIND): what the option says, whatever the idle timeout is; 0 is allowed (RFC 7828 §3.3.2: close at once) */
             keepalive_val = cfg->tcp_advertised_units;
         } else {

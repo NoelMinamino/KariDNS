@@ -1574,6 +1574,36 @@ messages before it)
 .br
 \fIMeaning:\fR the addresses the server listens on
 .TP 8
+\fBconf.tls.file\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR a certificate, key or CA file of a tls statement cannot be read,
+or holds nothing that can be used
+.TP 8
+\fBconf.tls.key\-mismatch\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR the private key of a tls statement does not belong to its
+certificate
+.TP 8
+\fBconf.tls.ciphers\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR ciphers or cipher-suites of a tls statement is not a list that
+OpenSSL takes
+.TP 8
+\fBconf.tls.expired\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR the certificate of a tls statement has expired or is not valid
+yet
+.TP 8
+\fBconf.tls.program\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR karidns-tls, the program of the DNS-over-TLS listeners, is
+missing or fails the ownership, mode or execute checks
+.TP 8
 \fBconf.xfr\-source.list\fR
 \fISeverity:\fR info
 .br

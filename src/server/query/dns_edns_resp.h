@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include "dns_wire.h"
 #include "dns_config_parser.h"
+#include "dns_tsig_acl.h"
 
 void assemble_edns_opt(uint8_t *res, size_t max_res_len,
                        uint16_t *offset_inout, uint16_t *arcount_inout,
@@ -38,5 +39,17 @@ edns_req_err_t edns_request_opt_check(const struct server_config_s *cfg, int par
 // qs: the walk of the question section already made (NULL: walked here)
 int dns_build_badvers_response_qs(const dns_qsection_t *qs, const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len,
                                   uint16_t qd_keep, edns_info_t *edns, bool is_tcp, struct server_config_s *cfg);
+
+
+/* 0.8 A3: how the answer that this thread makes next leaves (DNS over TLS, or not: UDP and plain TCP, the state when nothing is said).  tls: edns-tcp-keepalive tells
+ * tls-idle-timeout.  pad: the request had the Padding option, so the answer MUST be padded (RFC 7830 4).  Set around one request, and cleared after it. */
+void edns_resp_transport(bool tls, bool pad);
+/* RFC 8467 4.1: the answer res[0 .. len) gets a Padding option at the end of its OPT, so that it has a multiple of 468 octets with the TSIG RR (tsig_len octets, 0: none) that
+ * is still to come, or `limit` octets when the next multiple does not fit.  Not for a request without the option, and never outside TLS (RFC 7830 6).  Returns the new
+ * length; len when nothing is to do.  No allocation. */
+#define EDNS_PAD_BLOCK 468
+size_t edns_resp_pad(uint8_t *res, size_t len, size_t limit, size_t tsig_len);
+/* The same for the TSIG RR that tsig_finish_response(res, ..., limit, t) appends next (it stays the last RR, RFC 8945 5.1) */
+size_t edns_resp_pad_signed(uint8_t *res, size_t len, size_t limit, const tsig_request_t *t);
 
 #endif /* DNS_EDNS_RESP_H */

@@ -78,6 +78,7 @@
 #include "dns_snapshot_rcu.h"
 #include "dns_db_supervisor.h"
 #include "dns_plugin_sup.h"
+#include "dns_tls_link.h"
 #include "dns_db_ingest.h"
 #include "dns_db_store.h"
 #include "dns_xfr_store.h"
@@ -8619,6 +8620,12 @@ int main(int argc, char **argv) {
                                 "control socket", foreground, false,
                                 "Set control-channel { socket \"<path>\"; } to a path in a directory you "
                                 "can write to, or disable the control channel."))) {
+    free_server_config_fields(&g_config_db.config_a);
+    return 1;
+  }
+
+  if (g_config_db.config_a.tls_listen_count > 0) {
+    syslog(LOG_ERR, "[Config] (start.config) Refusing to start: %s", TLS_NOT_IN_THIS_BUILD);
     free_server_config_fields(&g_config_db.config_a);
     return 1;
   }

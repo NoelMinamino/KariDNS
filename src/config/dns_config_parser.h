@@ -881,14 +881,45 @@ typedef struct {
   char text[48];       /* the address as text (messages, bind()) */
 } listen_addr_t;
 
+#define KARIDNS_TLS_NAME_MAX 63
 /* One listen-on / listen-on-v6 statement as written (kept until the configuration is freed): the list is matched against the interface
  * addresses of the start-up snapshot when the parse ends. */
 typedef struct {
   bool v6;
   int port;            /* 0 = not written: options { port } */
   aml_t *list;
+  char tls[KARIDNS_TLS_NAME_MAX + 1];   /* `tls <name>`; "" = plain DNS (not written, or `tls none`) */
   char loc[240];       /* "file:line" of the statement */
 } listen_stmt_t;
+
+/* tls <name> { ... }; (BIND 9.20 ARM "tls", lib/isccfg/namedconf.c cfg_type_tlsconf): the certificate, the key and the protocol settings of the listeners that name it.
+ * The parser reads names only: the files are opened by the manager and read by karidns-tls (0.8 A3), never by a process that holds zones or TSIG keys. */
+#define KARIDNS_TLS_PROFILES_MAX 16
+#define KARIDNS_TLS_CIPHERS_MAX 1023          /* the longest `ciphers` / `cipher-suites` text */
+enum { TLS_PROTO_1_2 = 1, TLS_PROTO_1_3 = 2 };
+typedef struct {
+  char name[KARIDNS_TLS_NAME_MAX + 1];
+  char *cert_file, *key_file, *ca_file, *dhparam_file, *remote_hostname;
+  char *ciphers;               /* TLS 1.2 (OpenSSL cipher list); NULL = OpenSSL's default */
+  char *cipher_suites;         /* TLS 1.3; NULL = OpenSSL's default */
+  uint8_t protocols;           /* TLS_PROTO_*; 0 = not written: both */
+  bool prefer_server_ciphers_set, prefer_server_ciphers;
+  bool session_tickets_set, session_tickets;   /* not written = yes */
+  char loc[240];               /* "file:line" of the statement */
+} tls_profile_t;
+
+/* A DNS-over-TLS listener (RFC 7858): `listen-on [port n] tls <name> { ... };`.  A list of its own: what reads server_config_t.listen (the UDP sockets, the workers'
+ * TCP listeners) never sees one. */
+#define KARIDNS_TLS_LISTEN_MAX 32
+typedef struct {
+  listen_addr_t a;
+  int profile;                 /* index into server_config_t.tls_profiles */
+} tls_listen_t;
+#define KARIDNS_TLS_DEFAULT_PORT 853          /* RFC 7858 3.1 */
+#define KARIDNS_TLS_CLIENTS_DEFAULT 200
+#define KARIDNS_TLS_CLIENTS_MAX 1000
+#define KARIDNS_TLS_IDLE_DEFAULT_MS 30000
+#define KARIDNS_TLS_DEFAULT_PROXY_PATH KARIDNS_LIBEXECDIR "/karidns-tls"   /* ./configure --libexecdir (dns_utils.h) */
 
 /* options { version; hostname; server-id; } (BIND 9.20 lib/isccfg/namedconf.c: qstringornone, serverid): the CHAOS TXT answers of version.bind,
  * hostname.bind and id.server (bin/named/builtin.c).  The *_set flags say that the file wrote the statement, *_none that it wrote the
@@ -921,6 +952,14 @@ typedef struct server_config_s {
   int listen_stmt_count;
   listen_addr_t *listen;        /* the addresses to listen on, computed by the parse (config_build_listen); NULL / 0 = none */
   int listen_count;
+  tls_profile_t *tls_profiles;  /* tls <name> { } statements, in the order written */
+  int tls_profile_count;
+  tls_listen_t *tls_listen;     /* the DNS-over-TLS listeners (config_build_listen()); NULL / 0 = none: karidns-tls is not started */
+  int tls_listen_count;
+  uint16_t tls_port;            /* options { tls-port }: the port of a `listen-on tls` without one; 0 = 853 */
+  uint32_t tls_clients;         /* options { tls-clients } (restart-only): DNS-over-TLS connections at the same time; 0 = 200 */
+  uint32_t tls_idle_timeout;    /* options { tls-idle-timeout }: ms; 0 = 30000 */
+  char *tls_proxy_path;         /* options { tls-proxy-path } (restart-only): the karidns-tls program; NULL = KARIDNS_TLS_DEFAULT_PROXY_PATH */
   aml_t *blackhole;             /* options { blackhole }: requests from a matching address are dropped; NULL = not written (BIND default none) */
   char *user;
   char *group;
@@ -1049,6 +1088,10 @@ typedef struct server_config_s {
 /* The receive / send buffer of the TCP sockets: tcp-receive-buffer / tcp-send-buffer when written, else tcp-window (0 = the system's) */
 static inline int cfg_tcp_rcvbuf(const server_config_t *c) { return c->tcp_rcvbuf_set ? c->tcp_rcvbuf : c->tcp_window; }
 static inline int cfg_tcp_sndbuf(const server_config_t *c) { return c->tcp_sndbuf_set ? c->tcp_sndbuf : c->tcp_window; }
+/* the DNS-over-TLS settings with their defaults */
+static inline uint32_t cfg_tls_clients(const server_config_t *c) { return c->tls_clients ? c->tls_clients : KARIDNS_TLS_CLIENTS_DEFAULT; }
+static inline uint32_t cfg_tls_idle_ms(const server_config_t *c) { return c->tls_idle_timeout ? c->tls_idle_timeout : KARIDNS_TLS_IDLE_DEFAULT_MS; }
+static inline const char *cfg_tls_proxy_path(const server_config_t *c) { return c->tls_proxy_path ? c->tls_proxy_path : KARIDNS_TLS_DEFAULT_PROXY_PATH; }
 /* The view of that name (NULL = none, or name NULL / empty) */
 const view_config_t *config_find_view(const server_config_t *cfg, const char *name);
 /* require-server-cookie for the clients of a view: the view's statement, else options' */

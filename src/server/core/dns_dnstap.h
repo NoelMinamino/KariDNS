@@ -22,10 +22,11 @@
 
 // dnstapイベントの共通メタデータ部分。wireバッファのサイズに依存しないため、
 // worker用リング(dnstap_event_t)とaux用リング(dnstap_aux_event_t)の双方で共有する。
+#define DNSTAP_PROTO_DOT 253   /* DNS over TLS (no IP protocol number of its own; 253 is for experiments, RFC 3692) */
 typedef struct {
     struct timespec ts;
     uint8_t message_type;   // 1 = AUTH_QUERY, 2 = AUTH_RESPONSE
-    uint8_t protocol;       // IPPROTO_UDP or IPPROTO_TCP
+    uint8_t protocol;       // IPPROTO_UDP, IPPROTO_TCP or DNSTAP_PROTO_DOT
     struct sockaddr_storage client_addr;
     socklen_t client_addr_len;
     struct sockaddr_storage server_addr;

@@ -3961,7 +3961,7 @@ static void test_strict_options_and_key(void) {
         { "deny-answer-addresses", "{ 192.0.2.0/24; } except-from { \"example.test\"; }" },
         { "tcp-clients", "150" }, { "tcp-listen-queue", "10" }, { "transfer-format", "many-answers" }, { "transfer-message-size", "20480" }, { "interface-interval", "60" },
         { "automatic-interface-scan", "yes" }, { "masterfile-style", "full" }, { "max-journal-size", "10m" }, { "max-ixfr-ratio", "100%" }, { "message-compression", "yes" },
-        { "reuseport", "yes" }, { "zone-statistics", "full" }, { "update-quota", "100" }, { "http-port", "80" }, { "https-port", "443" }, { "tls-port", "853" },
+        { "reuseport", "yes" }, { "zone-statistics", "full" }, { "update-quota", "100" }, { "http-port", "80" }, { "https-port", "443" },
         { "http-listener-clients", "300" }, { "http-streams-per-connection", "100" }, { "lmdb-mapsize", "32M" }, { "new-zones-directory", "\"d\"" },
         { "tkey-gssapi-keytab", "\"k\"" }, { "preferred-glue", "A" }, { "response-padding", "{ any; } block-size 128" }, { "resolver-query-timeout", "10" },
         { "resolver-use-dns64", "no" }, { "min-transfer-rate-in", "10240 5" }, { "sig-signing-nodes", "100" }, { "sig-signing-signatures", "10" },
