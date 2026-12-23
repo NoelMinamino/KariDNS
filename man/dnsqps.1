@@ -453,11 +453,9 @@ Two modes, as in dig:
 \fB+tcp\fR: \fBa connection per query\fR. Each connection is made, carries one
 query and is closed after its answer (RFC 7766 6.2.3 lets the server close it
 first: the close is counted, not an error). The rate is bounded by how fast
-connections are made, and a client that closes first leaves a TIME_WAIT socket
-per query on its side: a long run at a high rate can run out of source ports
-(\fBnet.ipv4.ip_local_port_range\fR, FreeBSD \fBnet.inet.ip.portrange\fR;
-\fBnet.ipv4.tcp_tw_reuse\fR on Linux). The connection counts in the report are
-this mode's figures.
+connections are made, and by the source ports of this host (see "How many
+connections a second" below). The connection counts in the report are this
+mode's figures.
 .IP \(bu 2
 \fB+tcp +keepopen\fR: \fBconnections that stay\fR, made before the run starts
 and used for the whole of it. \fB\-\-pipeline N\fR sends up to N queries on a
@@ -484,16 +482,54 @@ the connection was in use), \fBclosed by the server\fR and \fBclosed in an
 answer\fR (the server closed the connection in the middle of an answer): in the
 JSON a \fB"tcp"\fR object with \fBkeepopen\fR, \fBpipeline\fR, \fBconnects\fR,
 \fBconnect_failures\fR, \fBresets\fR, \fBserver_closes\fR, \fBshort_reads\fR,
-\fBgave_up\fR and \fBconnect_s\fR. A message shorter than a DNS header is
-counted malformed and skipped; the framing is not lost. Of an answer longer than
-4096 octets the first 4096 are read (the header, the RCODE, the first records):
-the bytes it had are counted in full, and the records beyond are not looked at
-and not called malformed. If no connection can be made for a whole \fB\-t\fR
-timeout the run gives up (\fBno TCP connection to the server for N s\fR) and
-exits 1 when nothing was answered. Each thread decides this for its own
+\fBgave_up\fR, \fBlocal_errors\fR, \fBports_short\fR, \fBport_rate\fR and
+\fBconnect_s\fR. A message shorter than a DNS header is counted malformed and
+skipped; the framing is not lost. Of an answer longer than 4096 octets the first
+4096 are read (the header, the RCODE, the first records): the bytes it had are
+counted in full, and the records beyond are not looked at and not called
+malformed. If no connection can be made for a whole \fB\-t\fR timeout the run
+gives up (\fBno TCP connection to the server for N s\fR, with the last error)
+and exits 1 when nothing was answered. Each thread decides this for its own
 connections: the report then has a line \fBStopped early\fR with the number of
 threads that gave up (\fBgave_up\fR in the JSON, 0 in a complete run), and the
 exit status stays 0 when some answer came.
+.PP
+\fBHow many connections a second.\fR A client that closes first keeps the port
+of the closed connection in TIME_WAIT: 60 s on FreeBSD (2 x
+\fBnet.inet.tcp.msl\fR) and Linux, 30 s on macOS. So a run with a connection per
+query (or \fB\-\-queries\-per\-conn\fR), over TCP and over TLS alike, can keep
+up only about \fIsource ports / that time\fR new connections a second to one
+server, from one source address:
+.PP
+.TS
+lb lbw(30) lbw(31)
+l lw(30) lw(31).
+\&Client	\&Source ports (default)	\&For long
+_
+\&FreeBSD	T{
+55536 (\fBnet.inet.ip.portrange.first\fR, \fB.last\fR)
+T}	\&about 925 connections/s
+\&Linux	T{
+28232 (\fBnet.ipv4.ip_local_port_range\fR)
+T}	T{
+about 470/s; it is slower from half of the ports on, without an error, as the
+kernel looks for a free one
+T}
+\&macOS	\&16384	\&about 546/s
+.TE
+.PP
+A short run may go much faster until the ports are used up: at 3500 connections
+a second that takes FreeBSD 16 s. dnsqps warns once when a thread has used half
+of its share of the ports, and the report has a line \fBSource ports\fR; a
+connection that this host cannot start (no free port, no descriptor, no buffer)
+is named as such once, and counted under \fBErrors of this host\fR, beside
+\fBfailed\fR. In the JSON: \fBports_short\fR (the threads that were warned),
+\fBlocal_errors\fR, and \fBport_rate\fR, the connections a second that the
+settings of the host allow (the sum for several senders; left out where it is
+not known, as on Windows, or has no limit). To go faster: more queries per
+connection, more client hosts (\fB\-\-agents\fR), a wider port range, or on
+Linux \fBnet.ipv4.tcp_tw_reuse=1\fR. To an address of the same host there is
+hardly a limit (Linux: a port is free again after 1 s).
 .PP
 \fBdnsqps \-\-reflect ADDR:PORT +tcp\fR is a TCP reflector (one thread, an
 answer per message with QR set); \fB\-\-reflect\-close\-after N\fR makes it
@@ -561,8 +597,11 @@ leave the tickets for the first ones in it. Early data (0-RTT) is not sent.
 direction; the socket is kept for a while, so that the close_notify the server
 answers with (RFC 8446 6.1) is taken and not reset. A thread keeps as many of
 these sockets as it has connections (\fB\-c\fR), and 64 more; they count for the
-open-file limit. As over TCP, the client closes first and has the TIME_WAIT
-sockets.
+open-file limit. At the end of a run every open connection is ended in the same
+way, also with \fB+keepopen\fR and after an interrupt, and the server's closes
+are waited for, a second at most in all; this is not in the run time. As over
+TCP, the client closes first and has the TIME_WAIT sockets: see "How many
+connections a second" above.
 .IP \(bu 2
 \fBWhat is counted.\fR The latency is from the write of a query to its answer;
 the connect and the handshake have lines of their own. The report adds the
@@ -642,7 +681,8 @@ of the merged report are exact for the histogram's resolution. The text (or
 in the server field and one \fB[Agent HOST:PORT]\fR line each (and
 \fB[Local]\fR) before it (a second one, \fBstopped early\fR, for a sender with
 threads that gave up for want of a TCP or TLS connection: the report is then not
-that of a complete run); the run time is the longest of the senders.
+that of a complete run; an agent of 0.7 does not tell, it is seen only in that
+agent's own output); the run time is the longest of the senders.
 .IP \(bu 2
 \fBFailures stop the run.\fR An agent that cannot connect, does not answer
 HELLO, refuses the run (a bad option, a missing query file, a NIC that does not

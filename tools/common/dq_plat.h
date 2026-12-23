@@ -31,6 +31,10 @@ void dq_sock_close(dq_sock_t s);
 bool dq_sock_would_block(void);          /* nothing to do now: wait and call again */
 bool dq_sock_in_progress(void);          /* connect(): on its way */
 int dq_sock_errno(void);                 /* its code: errno, or WSAGetLastError() on Windows, where a socket call does not set errno */
+bool dq_sock_local_trouble(int e);         /* such a code of a socket(), bind(), connect() or send(): this host's trouble (ports, buffers, a filter), not the server's */
+/* the source ports of new connections to one address and port: how many the kernel hands out, and for how long a connection that this side has closed keeps its own (TIME_WAIT);
+ * false = not known here, or there is no such wait (FreeBSD 14 to its own addresses) */
+bool dq_port_room(const struct sockaddr_storage *dst, unsigned *ports, double *wait_s);
 const char *dq_sock_strerror(int e, char *buf, size_t n);   /* the text of such a code; buf may be used for it */
 
 #endif

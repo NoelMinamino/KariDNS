@@ -20,6 +20,8 @@
  *     --dup              every answer is sent twice
  *     --look-end         counts the connections whose client did not take the close_notify that answers its own (bad_ends): it reset the connection, or nothing acknowledged the
  *                        close within 0.2 s (FreeBSD sends a limited number of resets a second, then none)
+ *     --never-close      a connection that the client has ended is neither answered with a close_notify nor closed
+ *     --doh              the queries come as HTTP/1.1 POST requests (RFC 8484), and so do the answers
  *     --spout            the first connection with a query gets no answer to it but, without an end, messages that answer nothing */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -123,10 +125,12 @@ static int make_certs(const char *dir) {
 /* ---------------------------------------------------------------- what was seen, and how to behave */
 static atomic_ulong n_conns, n_active, n_full, n_resumed, n_failed, n_v12, n_v13, n_alpn_dot, n_alpn_none, n_sni_ok, n_sni_none, n_sni_other, n_queries, n_unpadded, n_badpad, n_noopt, n_multiopt,
     n_maxdepth, n_maxconn, n_notify, n_bad_ends;
-static struct { bool tls12, tls13, no_alpn, no_tickets, dribble, abrupt, dup, spout, look_end; unsigned long stall, hold, big, close_after, cut_after, garbage_after, key_update; const char *cert; } o = { .cert = "server" };
+static struct { bool tls12, tls13, no_alpn, no_tickets, dribble, abrupt, dup, spout, look_end, never_close, doh; unsigned long stall, hold, big, close_after, cut_after, garbage_after, key_update; const char *cert; } o = { .cert = "server" };
 static SSL_CTX *g_ctx;
 static atomic_flag g_spouting = ATOMIC_FLAG_INIT;
 static volatile sig_atomic_t g_stop;
+
+static void nap_ms(long ms) { nanosleep(&(struct timespec){ 0, ms * 1000000 }, NULL); }
 
 static void on_term(int sig) { (void)sig; g_stop = 1; }
 
@@ -238,6 +242,23 @@ static void spout(SSL *s) {
 }
 
 typedef struct { uint8_t *buf; size_t len; } ans_t;
+
+/* --doh: the POST request at p (n octets, a NUL behind them), its answer; the octets it had, 0 = there is not all of it yet */
+static size_t take_post(const uint8_t *p, size_t n, ans_t *a) {
+    const char *t = (const char *)p, *e = strstr(t, "\r\n\r\n"), *l = strstr(t, "Content-Length: ");
+    size_t body = l && e && l < e ? strtoul(l + 16, NULL, 10) : 0, head = e ? (size_t)(e + 4 - t) : 0;
+    if (!e || n < head + body) return 0;
+    size_t qend = look_at_query(p + head, body), cap = 200 + qend + o.big + 512;
+    uint8_t *m = malloc(cap);
+    a->buf = malloc(cap);
+    if (!m || !a->buf) die("memory");
+    size_t ml = qend ? make_answer(p + head, qend, m) - 2 : 0;   /* (without the length of DNS over TCP) */
+    int h = snprintf((char *)a->buf, 200, "HTTP/1.1 %s\r\nContent-Type: application/dns-message\r\nContent-Length: %zu\r\n\r\n", qend ? "200 OK" : "400 Bad Request", ml);
+    memcpy(a->buf + h, m + 2, ml);
+    a->len = (size_t)h + ml;
+    free(m);
+    return head + body;
+}
 #define MAXHELD 4096
 
 static void serve(int fd, SSL *s) {
@@ -260,14 +281,23 @@ static void serve(int fd, SSL *s) {
             struct pollfd pf = { fd, POLLIN, 0 };
             if (!SSL_has_pending(s) && poll(&pf, 1, (int)o.hold) == 0) goto answer;
         }
-        int r = SSL_read(s, in + have, (int)(cap - have));
+        int r = SSL_read(s, in + have, (int)(cap - 1 - have));
         if (r <= 0) {
             if (SSL_get_error(s, r) == SSL_ERROR_ZERO_RETURN) n_notify++;
             break;
         }
         have += (size_t)r;
         size_t at = 0;
-        while (have - at >= 2 && nheld < MAXHELD) {
+        in[have] = 0;
+        while (o.doh && nheld < MAXHELD) {
+            size_t l = take_post(in + at, have - at, &held[nheld]);
+            if (!l) break;
+            at += l;
+            nheld++;
+            asked++;
+            n_queries++;
+        }
+        while (!o.doh && have - at >= 2 && nheld < MAXHELD) {
             size_t ml = (size_t)(in[at] << 8 | in[at + 1]);
             if (have - at < 2 + ml) break;
             size_t qend = look_at_query(in + at + 2, ml);
@@ -317,6 +347,7 @@ static void serve(int fd, SSL *s) {
     for (unsigned i = 0; i < nheld; i++) free(held[i].buf);
     free(held);
     free(in);
+    while (o.never_close && !g_stop) nap_ms(20);
     if (!o.abrupt && !o.garbage_after) SSL_shutdown(s);
     if (over) {   /* (what the client had sent is read, or the close would be a reset that takes the answers with it) */
         shutdown(fd, SHUT_WR);
@@ -327,8 +358,6 @@ static void serve(int fd, SSL *s) {
 }
 
 typedef struct { int fd; unsigned long no; } arg_t;
-
-static void nap_ms(long ms) { nanosleep(&(struct timespec){ 0, ms * 1000000 }, NULL); }
 
 /* --look-end: the close_notify has been written, and the client had closed before it */
 static bool ended_badly(int fd) {
@@ -433,7 +462,7 @@ static int serve_main(const char *dir) {
 int main(int argc, char **argv) {
     static const struct { const char *name; bool *flag; unsigned long *num; } opts[] = {
         { "--tls12", &o.tls12, NULL }, { "--tls13", &o.tls13, NULL }, { "--no-alpn", &o.no_alpn, NULL }, { "--no-tickets", &o.no_tickets, NULL }, { "--dribble", &o.dribble, NULL }, { "--abrupt", &o.abrupt, NULL },
-        { "--dup", &o.dup, NULL }, { "--spout", &o.spout, NULL }, { "--look-end", &o.look_end, NULL },
+        { "--dup", &o.dup, NULL }, { "--spout", &o.spout, NULL }, { "--look-end", &o.look_end, NULL }, { "--never-close", &o.never_close, NULL }, { "--doh", &o.doh, NULL },
         { "--stall", NULL, &o.stall }, { "--hold", NULL, &o.hold }, { "--big", NULL, &o.big }, { "--close-after", NULL, &o.close_after }, { "--cut-after", NULL, &o.cut_after },
         { "--garbage-after", NULL, &o.garbage_after }, { "--key-update", NULL, &o.key_update } };
     if (argc == 3 && !strcmp(argv[1], "--certs")) return make_certs(argv[2]);

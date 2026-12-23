@@ -14,6 +14,7 @@
  * with a hexdump. Supports intentional packet malformation via --break.
  */
 #include "dag_internal.h"
+#include "dag_tls.h"
 #include "dag_idn.h"
 #include "dag_output_yaml.h"
 #include "dag_batch.h"
@@ -6437,6 +6438,7 @@ int main(int argc, char **argv) {
     free_query_opts(&global_spec.qo);
     free_result_rows();
 #ifdef _WIN32
+    dag_tls_end_all();   /* (not at the exit: the sockets are gone then) */
     WSACleanup();
 #endif
     return last_exit_code;

@@ -14,6 +14,7 @@ DQ="${DNSQPS:-./dnsqps}"
 MOCK="${DNS_TLS_MOCK:-./dns_tls_mock}"
 [ -x "$DQ" ] || kari_make dnsqps >/dev/null 2>&1 || { echo "FAIL: no $DQ"; exit 1; }
 [ -x "$MOCK" ] || kari_make dns_tls_mock >/dev/null 2>&1 || { echo "FAIL: no $MOCK"; exit 1; }
+ulimit -n 4096 2>/dev/null || ulimit -n "$(ulimit -H -n)" 2>/dev/null   # (a run and its server with 1000 connections)
 W=$(mktemp -d "${TMPDIR:-/tmp}/dnsqps_tls.XXXXXX") || exit 1
 MPID=""
 APID=""
@@ -201,7 +202,7 @@ run $T +keepopen -c 2 -T 1 -Q 200 -l 60 -t 1
 kpid_stop   # (before the server is reaped: from then on its PID may be another process)
 wait "$MPID" 2>/dev/null
 MPID=""
-is "$RC" -eq 0 && grep -q 'no TLS connection to the server for 1.0 s: giving up' "$W/r.err" || fail "a server that is killed: $(seen)"
+is "$RC" -eq 0 && grep -q 'no TLS connection to the server for 1.0 s: giving up ([0-9]* queries sent); the last error: [A-Za-z]' "$W/r.err" || fail "a server that is killed: $(seen)"
 # a connection that brings messages without an end (none of them an answer) does not hold up the other three; its own queries are lost after -t
 mock_start --spout
 # shellcheck disable=SC2086
@@ -237,7 +238,7 @@ esac
 
 # ---------------------------------------------------------------- 7. a connection ends in good order; a controller and an agent
 # RFC 8446 6.1: the server answers our close_notify with its own; a client that has closed the socket by then resets every connection, and FreeBSD, which limits its resets, leaves
-# the server's end behind: the next connection from the same port hangs for seconds.  (The few connections that are open when the run ends are closed at once.)
+# the server's end behind: the next connection from the same port hangs for seconds.
 for m in "" "+keepopen --queries-per-conn 1"; do
     mock_start --look-end
     # shellcheck disable=SC2086
@@ -246,10 +247,43 @@ for m in "" "+keepopen --queries-per-conn 1"; do
     is "$RC" -eq 0 && is "$(js completed)" -eq 150 && is "$(sv conns)" -ge 150 && is "$(sv bad_ends)" -le 10 || fail "connections whose client did not take the close_notify of the server ($m): $(seen)"
 done
 ok "150 connections ended by the client: the close_notify of the server is taken"
+# the end of a run: the open connections too, in a run that keeps them; the next run at the same server does not hang on what is left of them
+mock_start --look-end
+tcp_before
+F0=$FAILED
+# shellcheck disable=SC2086
+run $T +keepopen -c 1000 -T 1 -N 2000 -t 10
+is "$RC" -eq 0 && is "$(js completed)" -eq 2000 || fail "a run with 1000 kept connections: $(seen)"
+# shellcheck disable=SC2086
+run $T -c 4 -T 1 -N 1000 -t 10
+CMAX=$(sed -n 's/.*"connect_s":{"avg":[0-9.]*,"max":\([0-9.]*\).*/\1/p' "$W/r.json")
+is "$RC" -eq 0 && is "$(js completed)" -eq 1000 && is "$(js connect_failures)" -eq 0 && is "$(echo "${CMAX:-9} 0.9" | awk '{ print ($1 < $2) ? 1 : 0 }')" -eq 1 || fail "the run after it: the longest connect ${CMAX:-?} s: $(seen)"
+"$DQ" -r -s 127.0.0.1 -p "$MP" --tls -d "$W/q.txt" --json $T +keepopen -c 100 -T 1 -Q 100 -l 60 > "$W/r.json" 2> "$W/r.err" &
+KPID=$!
+kari_wait_log "$W/r.err" '^\[Status\] TLSv1' 10 || fail "the run that is interrupted did not start: $(cat "$W/r.err")"
+sleep 1; kill -INT "$KPID"; wait "$KPID"; RC=$?; KPID=""   # (a second of queries)
+is "$RC" -eq 0 && is "$(js completed)" -ge 1 || fail "a run that is interrupted: $(seen)"
+mock_stop
+is "$(sv conns)" -ge 2100 && is "$(sv bad_ends)" -le 10 || fail "connections that were open at the end of a run and not ended in order: $(seen)"
+[ "$FAILED" -eq "$F0" ] || tcp_state
+# a server that never closes: the wait is about a second in all, not for each connection, and not in the time of the run
+mock_start --never-close
+t0=$(perl -MTime::HiRes=time -e 'print time')
+# shellcheck disable=SC2086
+run $T +keepopen -c 50 -T 2 -N 200
+OVER=$(perl -MTime::HiRes=time -e 'printf "%.2f", time - $ARGV[0] - $ARGV[1]' "$t0" "$(js run_s)")
+mock_stop
+is "$RC" -eq 0 && is "$(js completed)" -eq 200 && is "$(echo "$OVER" | awk '{ print ($1 >= 0.95 && $1 < 10) ? 1 : 0 }')" -eq 1 || fail "a server that never closes: $OVER s beside the run: $(seen)"
+ok "the end of a run: 1000 open connections, an interrupted run, a server that never closes"
 AP=$(kari_port 0)
 "$DQ" -r --agent "127.0.0.1:$AP" > "$W/agent.log" 2>&1 &
 APID=$!
 kari_wait_log "$W/agent.log" "agent listening" 10 || fail "the agent did not start: $(cat "$W/agent.log")"
+mock_start --look-end
+# shellcheck disable=SC2086
+run $T +keepopen --agents "127.0.0.1:$AP" --agent-timeout 10 -T 1 -c 50 -N 1000
+mock_stop
+is "$RC" -eq 0 && is "$(js completed)" -eq 1000 && is "$(sv conns)" -ge 51 && is "$(sv bad_ends)" -le 5 || fail "the end of a run with an agent: $(seen)"
 mock_start
 tcp_before
 F0=$FAILED

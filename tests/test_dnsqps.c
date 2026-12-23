@@ -3,6 +3,9 @@
  * portable (Linux, FreeBSD, macOS).  Built with the sources of the modules (tools/dnsqps/dnsqps.c, the engine, has its own tests in run_dnsqps_test.sh). */
 #include "../tools/dnsqps/dnsqps.h"
 #include "../tools/dnsqps/dnsqps_tls.h"
+#include "../tools/common/dq_close.h"
+#include <errno.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <openssl/ec.h>
 #include <openssl/pem.h>
@@ -2014,6 +2017,112 @@ static int tls_cfg(dq_cfg_t *c, const char *line, char *err, size_t errlen) {
     return dq_parse_args(c, n, av, err, errlen) < 0 ? -1 : dq_cfg_check(c, err, errlen);
 }
 
+/* dq_close.h: the kept sockets, the oldest closed for a new one, and the end: at once when the peers have closed, bounded when one never does or never stops sending */
+static void test_closing(void) {
+    dq_sock_t mem[4];
+    dq_closing_t k;
+    int sv[6][2];
+    char b[8];
+    signal(SIGPIPE, SIG_IGN);
+    for (int i = 0; i < 6; i++) CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv[i]) == 0);
+    dq_closing_init(&k, mem, 4);
+    k.keep = 3;
+    for (int i = 0; i < 3; i++) dq_closing_add(&k, sv[i][0]);
+    CHECK(k.n == 3 && recv(sv[0][1], b, sizeof b, 0) == 0);                                              /* our direction is closed ... */
+    CHECK(send(sv[0][1], "bye", 3, 0) == 3);                                                             /* ... and what the peer sends is still taken */
+    dq_closing_add(&k, sv[3][0]);                                                                        /* the oldest goes */
+    CHECK(k.n == 3 && send(sv[0][1], "x", 1, 0) < 0 && send(sv[1][1], "x", 1, 0) == 1);
+    for (int i = 1; i < 4; i++) close(sv[i][1]);
+    uint64_t t0 = dq_now_ns();
+    dq_closing_end(&k, t0 + 20000000000u);
+    CHECK(k.n == 0 && dq_now_ns() - t0 < 10000000000u);                                                  /* (the peers are gone: no wait to speak of) */
+    dq_closing_add(&k, sv[4][0]);
+    dq_closing_add(&k, sv[5][0]);
+    close(sv[4][1]);
+    t0 = dq_now_ns();
+    dq_closing_end(&k, t0 + 100000000);                                                                  /* one never closes */
+    CHECK(k.n == 0 && dq_now_ns() - t0 >= 100000000 && send(sv[5][1], "x", 1, 0) < 0);
+    close(sv[0][1]);
+    close(sv[5][1]);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv[0]) == 0);
+    k.keep = 0;
+    dq_closing_add(&k, sv[0][0]);                                                                        /* no room: closed at once */
+    CHECK(k.n == 0 && send(sv[0][1], "x", 1, 0) < 0);
+    close(sv[0][1]);
+}
+
+/* the source ports of this host run out: said to be this host's trouble, counted, and told before it happens */
+static void test_tcp_ports(void) {
+    tcp_refl_arg_t ra;
+    char err[400], why[320];
+    int port;
+    ra.close_after = 0;
+    atomic_init(&ra.stop, false);
+    CHECK(dq_reflect_tcp_socket("127.0.0.1", 0, &ra.s, &port, err, sizeof err) == 0);
+    pthread_t th;
+    pthread_create(&th, NULL, tcp_refl_thread, &ra);
+    dq_cfg_t c;
+    dq_cfg_default(&c);
+    c.batch = 16;
+    c.qo.tcp = true;
+    c.threads = 1;
+    c.timeout = 0.3;
+    dq_target_t tg;
+    CHECK(dq_target_resolve(&tg, &c, "127.0.0.1", port, err, sizeof err) == 0);
+    dq_io_t *io = NULL;
+    dq_test_connect_errno = EADDRNOTAVAIL;
+    CHECK(dq_io_tcp.open(&io, &c, &tg, 0, 1, err, sizeof err) < 0 && strstr(err, "cannot connect") && strstr(err, "this host's trouble"));
+    dq_test_connect_errno = 0;
+    c.timeout = 5;
+    dq_test_ports = 8;   /* half of them: 4 connections */
+    CHECK(dq_tcp_port_rate(&tg.dst) == 0);
+    dq_test_ports = 600;
+    CHECK(dq_tcp_port_rate(&tg.dst) == 10);
+    dq_test_ports = 8;
+    tcp_world_t w;
+    memset(&w, 0, sizeof w);
+    CHECK(dq_io_tcp.open(&io, &c, &tg, 0, 1, err, sizeof err) == 0);
+    if (io) {
+        dq_io_tcp.bind(io, w.ch, tw_drop, &w);
+        uint8_t pk[40] = { 0, 1, 0, 0, 0, 1 };
+        dq_tx_t tx = { pk, sizeof pk };
+        dq_rx_t rx[16];
+        dq_counts_t cn;
+        for (int n = 1; n <= 5; n++) {   /* a connection each */
+            memset(&cn, 0, sizeof cn);
+            int got = 0;
+            for (int tries = 0; tries < 400 && dq_io_tcp.pick(io, 0) != 0; tries++) tw_recv(&w, io, rx, 16, 20000);
+            if (n == 5) dq_test_connect_errno = EADDRNOTAVAIL;   /* (the one after it cannot be made) */
+            CHECK(tw_send(&w, io, 0, &tx, 1) == 1);
+            for (int tries = 0; tries < 400 && got < 1; tries++) { int g = tw_recv(&w, io, rx, 16, 20000); got += g > 0 ? g : 0; }
+            CHECK(got == 1);
+            if (n < 5) dq_io_tcp.stats(io, &cn);
+            CHECK(cn.ports_short == (n == 4) && cn.local_errors == 0);
+        }
+        dq_io_tcp.why(io, why, sizeof why);
+        CHECK(why[0] == '\0');
+        for (int tries = 0; tries < 400 && !why[0]; tries++) { tw_recv(&w, io, rx, 16, 1000); dq_io_tcp.why(io, why, sizeof why); }
+        memset(&cn, 0, sizeof cn);
+        dq_io_tcp.stats(io, &cn);
+        CHECK(strstr(why, "this host's trouble") && cn.local_errors >= 1 && cn.local_errors == cn.connect_fails);
+        dq_io_tcp.finish(io, dq_now_ns() + 1000000000);   /* (plain TCP: nothing to wait for) */
+        dq_io_tcp.close(io);
+    }
+    dq_test_connect_errno = 0;
+    dq_test_ports = 0;
+    c.qo.keepopen = true;
+    unsigned ports = 0;
+    double wait_s = 0;
+    if (dq_port_room(&tg.dst, &ports, &wait_s)) CHECK(ports > 0 && wait_s > 0);
+    memset(&tg.dst, 0, sizeof tg.dst);
+    tg.dst.ss_family = AF_INET6;   /* (the unspecified address is as good as one of this host) */
+    dq_port_room(&tg.dst, &ports, &wait_s);
+    CHECK(dq_sock_local_trouble(EADDRNOTAVAIL) && dq_sock_local_trouble(EMFILE) && !dq_sock_local_trouble(ECONNREFUSED) && !dq_sock_local_trouble(ETIMEDOUT) && !dq_sock_local_trouble(0));
+    atomic_store(&ra.stop, true);
+    pthread_join(th, NULL);
+    close(ra.s);
+}
+
 static void test_tls_opts(void) {
     dq_cfg_t c;
     char err[320];
@@ -2266,7 +2375,10 @@ static void test_tls_report(void) {
     r.c.tls_handshakes = 10; r.c.tls_resumed = 6; r.c.tls_errors = 2;
     r.threads = 3;
     CHECK(!strstr(report_str(&r, false, s, sizeof s), "Stopped early") && strstr(report_str(&r, true, s, sizeof s), ",\"gave_up\":0"));
-    r.c.gave_up = 2;
+    CHECK(!strstr(s, "port_rate") && strstr(s, ",\"local_errors\":0,\"ports_short\":0"));
+    r.c.gave_up = 2; r.c.local_errors = r.c.connect_fails = 7; r.c.ports_short = 1; r.port_rate = 925;
+    CHECK(strstr(report_str(&r, false, s, sizeof s), "  Errors of this host:  7 connection(s) ") && strstr(s, "  Source ports:         running short on 1 of 3 thread(s); about 925 new connections a second "));
+    CHECK(strstr(report_str(&r, true, s, sizeof s), ",\"local_errors\":7,\"ports_short\":1,\"port_rate\":925"));
     CHECK(strstr(report_str(&r, false, s, sizeof s), "  Stopped early:        2 of 3 thread(s) gave up, ") && strstr(report_str(&r, true, s, sizeof s), ",\"gave_up\":2"));
     r.c.tls_full_sum_ns = 8000000; r.c.tls_res_sum_ns = 3000000; r.c.tls_max_ns = 4000000;
     CHECK(strstr(report_str(&r, false, s, sizeof s), "resumption on; handshakes 10 (full 4, resumed 6), errors 2\n"));
@@ -2278,7 +2390,7 @@ static void test_tls_report(void) {
     a.tls_max_ns = 9;
     a.tls_res_sum_ns = UINT64_MAX - 5;
     dq_counts_add(&a, &r.c);
-    CHECK(a.tls_handshakes == 20 && a.tls_resumed == 12 && a.tls_errors == 4 && a.gave_up == 4 && a.tls_full_sum_ns == 16000000 && a.tls_res_sum_ns == UINT64_MAX && a.tls_max_ns == 4000000);
+    CHECK(a.tls_handshakes == 20 && a.tls_resumed == 12 && a.tls_errors == 4 && a.gave_up == 4 && a.local_errors == 14 && a.ports_short == 2 && a.tls_full_sum_ns == 16000000 && a.tls_res_sum_ns == UINT64_MAX && a.tls_max_ns == 4000000);
     /* the result of an agent and back */
     dq_msgb_t b;
     CHECK(dq_msgb_init(&b, "RESULT") && dq_result_put(&b, &r) == 0);
@@ -2286,9 +2398,9 @@ static void test_tls_report(void) {
     memcpy(copy, b.p + 4, b.len - 4);
     dq_msg_t m;
     CHECK(dq_msg_parse(copy, b.len - 4, &m, err, sizeof err) == 0 && dq_result_get(&m, &r2, err, sizeof err) == 0);
-    CHECK(r2.tls && r2.tls_resume && r2.tcp && !strcmp(r2.io_name, "tls") && !memcmp(&r2.c, &r.c, sizeof r.c));
+    CHECK(r2.tls && r2.tls_resume && r2.tcp && !strcmp(r2.io_name, "tls") && !memcmp(&r2.c, &r.c, sizeof r.c) && r2.port_rate == 925);
     static const struct { const char *key, *val; } tam[] = { { "tls_resumed", "11" }, { "tls_resumed", "x" }, { "tls_handshakes", "-1" }, { "tls_errors", "" }, { "tls_full_sum", "18446744073709551616" },
-                                                             { "tls_max", "1.5" }, { "tls_resume", "yes" }, { "tls", "y" }, { "t_gave_up", "x" }, { "t_gave_up", "4" } };   /* (more than the threads) */
+                                                             { "tls_max", "1.5" }, { "tls_resume", "yes" }, { "tls", "y" }, { "t_gave_up", "x" }, { "t_gave_up", "4" }, { "t_ports_short", "4" }, { "t_ports_short", "x" }, { "t_local_errors", "8" }, { "t_local_errors", "" }, { "t_port_rate", "-1" } };   /* (more than the threads) */
     for (size_t i = 0; i < sizeof tam / sizeof tam[0]; i++) {
         dq_msg_t m2 = m;
         for (unsigned k = 0; k < m2.n; k++)
@@ -2330,6 +2442,8 @@ int main(void) {
     test_resolve();
     test_io();
     test_tcp();
+    test_closing();
+    test_tcp_ports();
     test_tls_opts();
     test_tls_pair();
     test_tls_padding();

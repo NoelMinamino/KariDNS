@@ -960,6 +960,7 @@ register_test "dag" "sh" "tests/run_dag_rr_differential_test.sh" "dag RR wire di
 register_test "dag" "sh" "tests/run_dag_sig0_update_test.sh" "dag RFC 3007 / RFC 2931 SIG(0) client-side transaction updates"
 register_test "dag" "sh" "tests/run_dag_tcp_connect_timeout_test.sh" "dag TCP/TLS connect timeout test (RFC 7858, RFC 8484)"
 register_test "dag" "sh" "tests/run_dag_tcp_one_write_test.sh" "dag writes the length and the message (HTTP: header and body) of a query in one piece over TCP, TLS and DoH, also in dag -f and --replay (RFC 7766 section 8)"
+register_test "dag" "sh" "tests/run_dag_tls_close_test.sh" "dag ends its TLS connections in order (RFC 8446 6.1): the close_notify of the server is taken and not reset, in dag -f +tls and +https, +keepopen, --replay tls and doh; a single query is not held up by a server that never closes"
 register_test "dag" "sh" "tests/run_dag_trace_cname_glue_test.sh" "dag +trace glue fallback and CNAME chain tracing"
 register_test "dag" "sh" "tests/run_dag_trace_deep_cname_stack_test.sh" "dag +trace deep CNAME stack exhaustion test"
 register_test "dag" "sh" "tests/run_dag_trace_nssearch_opts_test.sh" "dag +trace and +nssearch options (--hex, +udp)"

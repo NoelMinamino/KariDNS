@@ -11,7 +11,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/resource.h>
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#include <sys/types.h>
 #include <sys/sysctl.h>
 #endif
 #ifdef __linux__
@@ -163,7 +164,67 @@ const char *dq_sock_strerror(int e, char *buf, size_t n) {
     while (l && (buf[l - 1] == '\r' || buf[l - 1] == '\n' || buf[l - 1] == ' ')) buf[--l] = '\0';
     return buf;
 }
+bool dq_sock_local_trouble(int e) { return e == WSAEADDRNOTAVAIL || e == WSAEADDRINUSE || e == WSAENOBUFS || e == WSAEMFILE; }
+bool dq_port_room(const struct sockaddr_storage *dst, unsigned *ports, double *wait_s) { (void)dst; (void)ports; (void)wait_s; return false; }
 #else
+bool dq_sock_local_trouble(int e) {
+    return e == EADDRNOTAVAIL || e == EADDRINUSE || e == ENOBUFS || e == ENOMEM || e == EPERM || e == EACCES || e == EMFILE || e == ENFILE;
+}
+
+#if defined(__linux__) || defined(__FreeBSD__)
+/* an address of this host: a socket can be bound to it */
+static bool addr_is_local(const struct sockaddr_storage *a) {
+    struct sockaddr_storage b = *a;
+    if (b.ss_family == AF_INET6) ((struct sockaddr_in6 *)(void *)&b)->sin6_port = 0;
+    else ((struct sockaddr_in *)(void *)&b)->sin_port = 0;
+    int s = socket(b.ss_family, SOCK_DGRAM, 0);
+    bool yes = s >= 0 && bind(s, (const struct sockaddr *)&b, b.ss_family == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in)) == 0;
+    if (s >= 0) close(s);
+    return yes;
+}
+#endif
+
+#ifdef __linux__
+static bool proc_nums(const char *path, int *a, int *b) {
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    int n = fscanf(f, "%d %d", a, b);
+    fclose(f);
+    return n >= 1;
+}
+
+bool dq_port_room(const struct sockaddr_storage *dst, unsigned *ports, double *wait_s) {
+    int lo = 32768, hi = 60999, reuse = 0, x;
+    proc_nums("/proc/sys/net/ipv4/ip_local_port_range", &lo, &hi);
+    proc_nums("/proc/sys/net/ipv4/tcp_tw_reuse", &reuse, &x);
+    *ports = hi > lo ? (unsigned)(hi - lo) + 1 : 1;
+    *wait_s = reuse == 1 || (reuse == 2 && addr_is_local(dst)) ? 1 : 60;   /* (TCP_TIMEWAIT_LEN; tcp_tw_reuse: 1 = after a second, 2 = that on the loopback only) */
+    return true;
+}
+#else
+static int sysctl_num(const char *name, int none) {   /* an int or a bool */
+    int v = 0;
+    size_t n = sizeof v;
+    return sysctlbyname(name, &v, &n, NULL, 0) == 0 ? v : none;
+}
+
+bool dq_port_room(const struct sockaddr_storage *dst, unsigned *ports, double *wait_s) {
+    int lo = sysctl_num("net.inet.ip.portrange.first", 0), hi = sysctl_num("net.inet.ip.portrange.last", 0), msl = sysctl_num("net.inet.tcp.msl", 0);
+#ifdef __FreeBSD__
+    if (addr_is_local(dst)) {
+        if (sysctl_num("net.inet.tcp.nolocaltimewait", 0)) return false;
+        msl = sysctl_num("net.inet.tcp.msl_local", msl);   /* (FreeBSD 15) */
+    }
+#else
+    (void)dst;
+#endif
+    if (lo <= 0 || hi <= 0 || msl <= 0) return false;
+    *ports = (unsigned)(hi > lo ? hi - lo : lo - hi) + 1;
+    *wait_s = 2 * msl / 1000.0;
+    return true;
+}
+#endif
+
 int dq_sock_nonblock(dq_sock_t s) {
     int fl = fcntl(s, F_GETFL, 0);
     return fl < 0 ? -1 : fcntl(s, F_SETFL, fl | O_NONBLOCK);

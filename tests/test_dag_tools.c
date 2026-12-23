@@ -4219,7 +4219,8 @@ static void test_dag_tools_feature_case_211(void) {
     errno = ENOENT;
     assert(dag_sockerr() == ENOENT);
     /* a port nobody listens on: bind one, free it, connect.  A test running at the same time may take the freed port and accept (flake 135):
-     * then try another port.  (A socket left bound without listening is refused at once on FreeBSD and Linux, but macOS lets the SYN time out.) */
+     * then try another port.  The refusal is a reset, and FreeBSD sends about 200 a second for the whole host: beside a load that uses them up, dag gets it for a later SYN
+     * only (after 1, 3, 7, 15 ... s).  So no refusal within a few seconds is asked for, only that it, and not the timeout, ends the connect.  (A socket left bound without listening is refused at once on FreeBSD and Linux, but macOS lets the SYN time out.) */
     struct timespec t0, t1;
     int s = 0;
     for (int tries = 0; tries < 8; tries++) {
@@ -4235,13 +4236,14 @@ static void test_dag_tools_feature_case_211(void) {
         int port = ntohs(a.sin_port);
         close(ls);   /* nobody listens on it now */
         clock_gettime(CLOCK_MONOTONIC, &t0);
-        s = connect_tcp("127.0.0.1", port, NULL, 10);
+        s = connect_tcp("127.0.0.1", port, NULL, 120);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         if (s < 0) break;
         close(s);    /* another test took the port: try another one */
     }
     assert(s < 0);
-    assert(t1.tv_sec - t0.tv_sec < 5);   /* (a timeout of 10 s is not what ended it) */
+    if (t1.tv_sec - t0.tv_sec >= 5) printf("  (refused after %ld s: the host held its resets back)\n", (long)(t1.tv_sec - t0.tv_sec));
+    assert(t1.tv_sec - t0.tv_sec < 119);   /* (the timeout of 120 s is not what ended it) */
     printf("  -> passed.\n");
 }
 

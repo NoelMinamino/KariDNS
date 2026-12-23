@@ -49,12 +49,12 @@ check "multiple TCP queries" "MULTI-SERVER COMPARISON" ttl-test.example A @127.0
 check "zone transfer" "XFR size" axfr.example AXFR @127.0.0.1 -p "$PORT"
 
 # a port nobody listens on: the refusal is reported at once, with the reason, on every OS (Windows: the failed connect is in select()'s except set, and
-# the errors are Winsock codes, not errno), not after the 10 s that +time=10 allows
+# the errors are Winsock codes, not errno), not after the time that +time= allows
 # UDP: the refusal is an ICMP message, and the kernel sends only so many in a second for the whole host (FreeBSD: net.inet.icmp.icmplim, 200).  While another test floods a
 # closed port, dag gets none and its timeout is right.  So a query without an answer from the kernel is asked again, at most 15 times; the one that is refused must end at once.
 DEADPORT=$((PORT + 7))
 for tr in "+tcp" ""; do
-    wait_s=10; tries=1
+    wait_s=60; tries=1   # (TCP: the refusal is a reset, limited in the same way, but the SYN is sent again after 1, 3, 7, 15 ... s: one of them gets it)
     [ -n "$tr" ] || { wait_s=4; tries=15; }
     n=0; refused=0
     while [ "$n" -lt "$tries" ] && [ "$refused" -eq 0 ]; do

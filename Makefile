@@ -94,7 +94,7 @@ SERVER_LIB_SRCS = $(SERVER_STATE_SRCS) src/server/dbsync/dns_db_supervisor.c $(S
 # DNS_LIB_SRCS and the configuration parser, for the dag tests
 DAG_TEST_LIB_SRCS = $(DNS_LIB_SRCS) src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/config/dns_tsig_acl.c
 # dag --replay
-DAG_REPLAY_SRCS = tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c
+DAG_REPLAY_SRCS = tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c
 # the PowerDNS-schema reader and the loader stream
 PDNS_DB_SRCS = src/db/dns_pdns_reader.c src/db/dns_presigned.c src/db/dns_db_stream.c
 
@@ -108,7 +108,7 @@ SRCS = src/server/core/dns_server_core.c $(SERVER_LIB_SRCS)
 OBJS = $(SRCS:.c=.o)
 
 # dag を構成するモジュール (dag.c 以外)。fuzz / unit test / asan ビルドでも共有する
-DAG_MOD_SRCS = tools/dag/dag_output_yaml.c tools/dag/dag_batch.c tools/dag/dag_plus_opts.c tools/dag/dag_axfr_client.c tools/dag/dag_trace.c tools/dag/dag_trace_common.c tools/dag/dag_iter.c tools/dag/dag_roothints.c tools/common/dag_idn.c tools/dag/dag_tsig_client.c tools/dag/dag_edns_client.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c tools/dag/dag_replay.c tools/common/dnstap_decode.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c
+DAG_MOD_SRCS = tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_output_yaml.c tools/dag/dag_batch.c tools/dag/dag_plus_opts.c tools/dag/dag_axfr_client.c tools/dag/dag_trace.c tools/dag/dag_trace_common.c tools/dag/dag_iter.c tools/dag/dag_roothints.c tools/common/dag_idn.c tools/dag/dag_tsig_client.c tools/dag/dag_edns_client.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c tools/dag/dag_replay.c tools/common/dnstap_decode.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c
 DAG_TARGET = dag
 DAG_SRCS = tools/dag/dag.c $(DAG_MOD_SRCS) $(DNS_LIB_SRCS)
 
@@ -121,7 +121,7 @@ DQ_XDP_CFLAGS ?= $(DQ_XDP_CFLAGS_PROBE)
 DQ_XDP_LIBS_PROBE != [ -z "$(DQ_XDP_CFLAGS)" ] || pkg-config --libs libxdp libbpf 2>/dev/null || true
 DQ_XDP_LIBS ?= $(DQ_XDP_LIBS_PROBE)
 # the modules dnsqps and dnsherd share
-DQ_COMMON_SRCS = tools/common/dq_plat.c tools/common/dq_text.c tools/common/dq_resp.c tools/common/dq_hist.c tools/common/dq_tcp_rx.c tools/common/dq_agent.c
+DQ_COMMON_SRCS = tools/common/dq_plat.c tools/common/dq_close.c tools/common/dq_text.c tools/common/dq_resp.c tools/common/dq_hist.c tools/common/dq_tcp_rx.c tools/common/dq_agent.c
 DNSQPS_TARGET = dnsqps
 DNSQPS_MOD_SRCS = tools/dnsqps/dnsqps_opts.c tools/dnsqps/dnsqps_query.c tools/dnsqps/dnsqps_stats.c tools/dnsqps/dnsqps_frame.c tools/dnsqps/dnsqps_io.c tools/dnsqps/dnsqps_xdp.c tools/dnsqps/dnsqps_netmap.c tools/dnsqps/dnsqps_tcp.c tools/dnsqps/dnsqps_tls.c tools/dnsqps/dnsqps_agent.c $(DQ_COMMON_SRCS)
 DNSQPS_LIB_SRCS = $(DNS_LIB_SRCS)
@@ -133,7 +133,7 @@ FUZZ_DNSQPS_RESP_SRCS = tests/fuzz/fuzz_dnsqps_resp.c tools/common/dq_resp.c too
 FUZZ_DNSQPS_ARGS_TARGET = tests/fuzz/fuzz_dnsqps_args
 FUZZ_DNSQPS_ARGS_SRCS = tests/fuzz/fuzz_dnsqps_args.c tools/dnsqps/dnsqps_opts.c tools/dnsqps/dnsqps_query.c tools/dnsqps/dnsqps_frame.c tools/common/dq_plat.c tools/common/dq_text.c $(DNSQPS_LIB_SRCS)
 FUZZ_DNSQPS_TCP_TARGET = tests/fuzz/fuzz_dnsqps_tcp
-FUZZ_DNSQPS_TCP_SRCS = tests/fuzz/fuzz_dnsqps_tcp.c tools/common/dq_tcp_rx.c tools/common/dq_resp.c tools/dnsqps/dnsqps_frame.c tools/common/dq_plat.c
+FUZZ_DNSQPS_TCP_SRCS = tests/fuzz/fuzz_dnsqps_tcp.c tools/common/dq_close.c tools/common/dq_tcp_rx.c tools/common/dq_resp.c tools/dnsqps/dnsqps_frame.c tools/common/dq_plat.c
 FUZZ_DNSQPS_MSG_TARGET = tests/fuzz/fuzz_dnsqps_msg
 FUZZ_DNSQPS_MSG_SRCS = tests/fuzz/fuzz_dnsqps_msg.c tools/dnsqps/dnsqps_agent.c tools/dnsqps/dnsqps_stats.c tools/dnsqps/dnsqps_opts.c tools/dnsqps/dnsqps_query.c tools/dnsqps/dnsqps_frame.c $(DQ_COMMON_SRCS) $(DNSQPS_LIB_SRCS)
 
@@ -370,7 +370,7 @@ $(ALL_C:.c=.o) $(ALL_C:.c=.uta.o) $(ALL_C:.c=.utn.o) $(ALL_C:.c=.fz.o) $(ALL_C:.
 
 # The objects are built by the suffix rule above.  The main tools/dag/ headers of dag's objects are listed for a make that does not read the .d files
 # (GNU make 3.81 of macOS, see DEPFLAGS above); run make clean after other header changes.
-tools/dag/dag.o: tools/dag/dag.c tools/dag/dag_internal.h tools/dag/dag_plus_opts.h tools/dag/dag_output_yaml.h tools/dag/dag_batch.h tools/dag/dag_axfr_client.h tools/dag/dag_trace.h tools/dag/dag_iter.h tools/dag/dag_tsig_client.h tools/dag/dag_edns_client.h tools/dag/dag_transport.h
+tools/dag/dag.o: tools/dag/dag.c tools/dag/dag_internal.h tools/dag/dag_tls.h tools/dag/dag_plus_opts.h tools/dag/dag_output_yaml.h tools/dag/dag_batch.h tools/dag/dag_axfr_client.h tools/dag/dag_trace.h tools/dag/dag_iter.h tools/dag/dag_tsig_client.h tools/dag/dag_edns_client.h tools/dag/dag_transport.h
 tools/dag/dag_output_yaml.o: tools/dag/dag_output_yaml.c tools/dag/dag_output_yaml.h tools/dag/dag_internal.h
 tools/dag/dag_batch.o: tools/dag/dag_batch.c tools/dag/dag_batch.h tools/dag/dag_internal.h tools/dag/dag_plus_opts.h
 tools/dag/dag_axfr_client.o: tools/dag/dag_axfr_client.c tools/dag/dag_axfr_client.h tools/dag/dag_internal.h
@@ -385,7 +385,7 @@ tools/dag/dag_edns_client.o: tools/dag/dag_edns_client.c tools/dag/dag_edns_clie
 tools/dag/dag_transport.o: tools/dag/dag_transport.c tools/dag/dag_transport.h tools/dag/dag_internal.h tools/dag/dag_http.h tools/dag/dag_tls.h tools/dag/dag_send.h
 tools/dag/dag_pcap_l4.o: tools/dag/dag_pcap_l4.c tools/dag/dag_pcap_l4.h
 tools/dag/dag_tcp_reassembly.o: tools/dag/dag_tcp_reassembly.c tools/dag/dag_tcp_reassembly.h tools/dag/dag_pcap_l4.h
-tools/dag/dag_tls.o: tools/dag/dag_tls.c tools/dag/dag_tls.h tools/dag/dag_internal.h
+tools/dag/dag_tls.o: tools/dag/dag_tls.c tools/dag/dag_tls.h tools/dag/dag_internal.h tools/common/dq_close.h tools/common/dq_plat.h
 tools/dag/dag_send.o: tools/dag/dag_send.c tools/dag/dag_send.h tools/dag/dag_internal.h
 tools/dag/dag_http.o: tools/dag/dag_http.c tools/dag/dag_http.h tools/dag/dag_internal.h
 tools/dag/dag_replay.o: tools/dag/dag_replay.c tools/dag/dag_replay.h tools/dag/dag_plus_opts.h tools/dag/dag_pcap_l4.h tools/dag/dag_tcp_reassembly.h tools/dag/dag_http.h tools/dag/dag_tls.h tools/dag/dag_send.h
@@ -439,7 +439,7 @@ TEST_COV_SWEEP_NET_SRCS = tests/test_coverage_sweep_net.c $(DAG_MOD_SRCS) $(DAG_
 TEST_COV_SWEEP_TOOLS_SRCS = tests/test_coverage_sweep_tools.c tests/test_coverage_sweep_karictl_main.c tools/admin/karictl_report.c $(CONF_ZFIRST_SRCS) $(CHECK_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_COV_SWEEP_DAG_SRCS = tests/test_coverage_sweep_dag.c $(DAG_MOD_SRCS) $(DAG_TEST_LIB_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_DAGREASM_SRCS = tests/test_dag_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c $(TEST_SYSLOG_QUIET)
-TEST_DAG_TOOLS_SRCS = tests/test_dag_tools.c tools/dag/dag_tcp_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tsig_client.c tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c src/lib/dns_zone_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c $(TEST_SYSLOG_QUIET)
+TEST_DAG_TOOLS_SRCS = tests/test_dag_tools.c tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_tcp_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tsig_client.c tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c src/lib/dns_zone_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c $(TEST_SYSLOG_QUIET)
 TEST_SERVER_CORE_SRCS = tests/test_server_core.c src/server/core/dns_server_core.c $(SERVER_STATE_SRCS) $(ENGINE_SNAPSHOT_SRCS) $(TEST_SYSLOG_QUIET)
 
 FI_WRAP_LDFLAGS  = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=strdup -Wl,--wrap=strndup -Wl,--wrap=posix_memalign

@@ -229,7 +229,7 @@ cp "$W/c1.conf.good" "$W/c1.conf"
 # a TSIG request with a key the server does not know (category security, info)
 "$DAG" @127.0.0.1 -p $P1 www.pri.test A -y hmac-sha256:nokey:c2VjcmV0c2VjcmV0 +time=1 +tries=1 +nohexdump >/dev/null 2>&1
 # wait for the secondary's failed transfer and the NOTIFY failure over TCP
-wait_grep "AXFR" "$LG/xfer.log" 15 || true
+wait_grep "Failed to transfer zone sec.test" "$LG/xfer.log" 30 || true   # (the refused connect can take seconds: FreeBSD limits the resets of the host)
 wait_grep "TSIG" "$LG/sec.log" 5 || true
 
 # config.log: iso8601-utc, category and severity
