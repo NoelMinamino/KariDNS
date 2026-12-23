@@ -39,7 +39,9 @@
 #include "dns_zone_text.h"
 #include "dnssec_kat.h"
 
-#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
+/* the keys of most tests are new in every run: a failure prints what the last zs_sign_zone() said and the keys it had, so that one CI log is enough to find the cause */
+static char g_last_sign[1024];
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n  last signing: %s\n", __FILE__, __LINE__, #c, g_last_sign[0] ? g_last_sign : "none"); exit(1); } } while (0)
 
 static bool g_mldsa;
 
@@ -140,15 +142,36 @@ static size_t add_key_text(const char *text, unsigned flags, bool active, bool p
     CHECK(zs_key_init(&g_zk[g_nk], g_pk[g_nk].pkey, g_pk[g_nk].algorithm, (uint16_t)flags, NULL, 0, active, published, err, sizeof(err)));
     return g_nk++;
 }
+/* the key tag of a key with the REVOKE flag the other way round */
+static uint16_t rev_tag(const zs_key_t *k) {
+    uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX];
+    memcpy(rd, k->dnskey, k->dnskey_len);
+    rd[1] ^= 0x80;
+    return dns_dnssec_key_tag(rd, k->dnskey_len);
+}
+/* A new key.  Two random keys have the same key tag once in 65536 pairs (RFC 4034 appendix B), and the tests tell the signatures of their keys apart by it: a key whose tag, or whose tag
+ * with the REVOKE flag changed, is that of a key made before is made again.  (Keys with the same tag: test_same_tag(), with keys from tests/signzone/eqtag.) */
 static size_t add_gen(uint8_t alg, unsigned flags, bool active, bool published) {
     CHECK(g_nk < NKEYS);
     char err[256], text[DNSSEC_KEY_TEXT_MAX];
-    size_t tl;
-    dns_dnssec_key_t k;
-    CHECK(dns_dnssec_key_generate(alg, 0, &k, err, sizeof(err)) == 0);
-    CHECK(dns_dnssec_key_write(&k, text, sizeof(text), &tl, err, sizeof(err)) == 0);
-    dns_dnssec_key_free(&k);
-    return add_key_text(text, flags, active, published, 0);
+    for (int tries = 0;; tries++) {
+        CHECK(tries < 100);                                /* (a clash is one in some thousand: a hundred in a row are no chance) */
+        size_t tl;
+        dns_dnssec_key_t k;
+        CHECK(dns_dnssec_key_generate(alg, 0, &k, err, sizeof(err)) == 0);
+        CHECK(dns_dnssec_key_write(&k, text, sizeof(text), &tl, err, sizeof(err)) == 0);
+        dns_dnssec_key_free(&k);
+        size_t n = add_key_text(text, flags, active, published, 0);
+        bool clash = false;
+        for (size_t i = 0; i < n; i++) {
+            const uint16_t a = g_zk[i].tag, ar = rev_tag(&g_zk[i]), b = g_zk[n].tag, br = rev_tag(&g_zk[n]);
+            if (a == b || a == br || ar == b || ar == br) clash = true;
+        }
+        if (!clash) return n;
+        zs_key_clear(&g_zk[n]);
+        dns_dnssec_key_free(&g_pk[n]);
+        g_nk--;
+    }
 }
 static void reset_keys(void) {
     for (size_t i = 0; i < g_nk; i++) { zs_key_clear(&g_zk[i]); dns_dnssec_key_free(&g_pk[i]); }
@@ -173,7 +196,10 @@ static int do_sign(const char *text, const char *zone, const zs_params_t *p, sin
     zone_arena_t a;
     CHECK(load_arena(text, zone, &a));
     zs_sink_t sk = { s_rrset, s_line, s_warn, sc, s_dskey, s_info };
+    err[0] = '\0';
     int rc = zs_sign_zone(&a, zone, p, &sk, st, err, errlen);
+    size_t o = (size_t)snprintf(g_last_sign, sizeof(g_last_sign), "rc %d, \"%.300s\", keys", rc, err);
+    for (size_t i = 0; p->nkeys <= NKEYS && i < p->nkeys && o < sizeof(g_last_sign); i++) o += (size_t)snprintf(g_last_sign + o, sizeof(g_last_sign) - o, " %u+%u/%u", p->keys[i].alg, p->keys[i].tag, p->keys[i].flags);
     zone_arena_destroy(&a);
     return rc;
 }
@@ -1648,11 +1674,11 @@ static void test_engine_errors(void) {
     q.nkeys = 1;
     q.mode = ZS_MODE_SPLIT;
     RUN(ZSMALL, &q, "No non-KSK DNSKEY found; supply a ZSK or use '-z'.");
-    /* the same (algorithm, tag) twice */
+    /* the same key twice */
     zs_key_clear(&g_zk[zsk]);
     g_zk[zsk] = g_zk[ksk];
     g_zk[zsk].pub = NULL;
-    RUN(ZSMALL, &p, "two keys have the algorithm 13 and the key tag");
+    RUN(ZSMALL, &p, "is given twice");
     zs_key_clear(&g_zk[zsk]);
     reset_keys();
     ksk = add_gen(13, 257, true, true);
@@ -3612,6 +3638,660 @@ static void test_masterfmt(void) {
     }
 }
 
+/* ---------------------------------------------------------------------------------------------- */
+/* keys with the same algorithm and key tag (RFC 4034 appendix B, RFC 4035 section 5.3.1; the keys: tests/signzone/eqtag/README)  */
+/* ---------------------------------------------------------------------------------------------- */
+
+static size_t add_eq(const char *pair, char which, uint8_t alg, unsigned tag, unsigned flags) {
+    char path[256], text[4096];
+    snprintf(path, sizeof(path), "tests/signzone/eqtag/%s/%c/Kexample.com.+%03u+%05u.private", pair, which, alg, tag);
+    FILE *f = fopen(path, "rb");
+    if (!f) fprintf(stderr, "%s cannot be read\n", path);
+    CHECK(f);
+    size_t n = fread(text, 1, sizeof(text) - 1, f);
+    fclose(f);
+    text[n] = '\0';
+    return add_key_text(text, flags, true, true, 0);
+}
+
+/* the RRSIGs over an RRset of the apex or of `owner` that verify with this very key (not with one of its key tag) */
+static size_t sigs_of(const char *text, const char *owner, uint16_t type, const zs_key_t *key) {
+    zone_arena_t a;
+    CHECK(load_arena(text, "example.com.", &a));
+    zone_canon_rr_t set[80];
+    size_t ns = 0, good = 0;
+    for (size_t i = 0; i < a.count; i++)
+        if (a.records[i].type_code == type && strcasecmp(a.records[i].name, owner) == 0) { CHECK(ns < 80 && zone_canon_rr(&a.records[i], &set[ns])); ns++; }
+    CHECK(ns > 0);
+    if (ns > 1) qsort(set, ns, sizeof(set[0]), zone_canon_cmp);
+    for (size_t i = 0; i < a.count; i++) {
+        zone_canon_rr_t s;
+        if (a.records[i].type_code != 46 || strcasecmp(a.records[i].name, owner) != 0) continue;
+        CHECK(zone_canon_rr(&a.records[i], &s));
+        size_t rl;
+        const uint8_t *rd = zd_rr_rdata(&s, &rl);
+        zd_rrsig_t h;
+        CHECK(zd_rrsig_parse(rd, rl, &h));
+        if (h.covered == type && h.alg == key->alg && h.tag == key->tag) {
+            uint8_t *b = malloc(zd_signed_data_size(set, ns, h.signer_len));
+            CHECK(b);
+            size_t dl = zd_signed_data(b, &h, set, ns);
+            if (dns_dnssec_verify(key->pub, key->alg, b, dl, h.sig, h.sig_len) == 1) good++;
+            free(b);
+        }
+        free(s.wire);
+    }
+    for (size_t i = 0; i < ns; i++) free(set[i].wire);
+    zone_arena_destroy(&a);
+    return good;
+}
+#define SIGS(z, o, t, ka, na, kb, nb) do { \
+    size_t xa_ = sigs_of(z, o, t, &g_zk[ka]), xb_ = sigs_of(z, o, t, &g_zk[kb]); \
+    if (xa_ != (na) || xb_ != (nb)) fprintf(stderr, "%s type %d: %zu and %zu signatures of the two keys, not %d and %d\n%s", o, t, xa_, xb_, (int)(na), (int)(nb), z); \
+    CHECK(xa_ == (na) && xb_ == (nb)); } while (0)
+
+/* a key file that is there for (algorithm, key tag) but is the other key of the two */
+static const zs_key_t *g_eq_other;
+static bool kf_other(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *active) {
+    (void)ud;
+    if (alg != g_eq_other->alg || tag != g_eq_other->tag) return false;
+    memcpy(rdata, g_eq_other->dnskey, g_eq_other->dnskey_len);
+    *rdlen = g_eq_other->dnskey_len;
+    *has_private = *active = true;
+    return true;
+}
+
+static void test_same_tag(void) {
+    printf("[TEST] keys with the same algorithm and key tag: signing, signing again, the DS set, smart signing, the verifier and its bound...\n");
+    const bool vz = g_vz, strict = g_strict;
+    static const struct { const char *pair; uint8_t alg; unsigned tag; } kz[] = { { "ecdsa/kz", 13, 13836 }, { "ed25519/kz", 15, 47522 } };
+    zs_params_t p;
+    zs_stats_t st;
+    zv_stats_t vs;
+    char err[256];
+    for (size_t v = 0; v < sizeof(kz) / sizeof(kz[0]); v++) {
+        reset_keys();
+        const size_t k = add_eq(kz[v].pair, 'a', kz[v].alg, kz[v].tag, 257), z = add_eq(kz[v].pair, 'b', kz[v].alg, kz[v].tag, 256);
+        CHECK(g_zk[k].tag == kz[v].tag && g_zk[z].tag == kz[v].tag && g_zk[k].alg == g_zk[z].alg);
+        /* the two keys sign as two keys, in every mode */
+        static const struct { zs_mode_t mode; size_t dk, dz, sk, sz; } m[] = { { ZS_MODE_DEFAULT, 1, 1, 0, 1 }, { ZS_MODE_SPLIT, 1, 0, 0, 1 }, { ZS_MODE_CSK, 1, 1, 1, 1 } };
+        for (size_t i = 0; i < 3; i++) {
+            base_params(&p, k, 2);
+            p.keys_distinct = true;
+            p.mode = m[i].mode;
+            sinkc_t s1 = { 0 };
+            CHECK(do_sign(ZSMALL, "example.com.", &p, &s1, &st, err, sizeof(err)) == 0);
+            SIGS(s1.out.p, "example.com.", 48, k, m[i].dk, z, m[i].dz);
+            SIGS(s1.out.p, "example.com.", 6, k, m[i].sk, z, m[i].sz);
+            SIGS(s1.out.p, "www.example.com.", 1, k, m[i].sk, z, m[i].sz);
+            CHECK(s1.nds == 1 && s1.ds_flags[0] == 257);
+            g_vz = m[i].mode == ZS_MODE_CSK;
+            g_vx = m[i].mode == ZS_MODE_SPLIT;
+            CHECK(do_verify(s1.out.p, "example.com.", T0, &vs, NULL) == 0);
+            /* signed again: every signature is found to be good and whose it is, nothing is made anew */
+            zs_params_t q = p;
+            q.inception += 1800;
+            q.expiration += 1800;
+            sinkc_t s2 = { 0 };
+            CHECK(do_sign(s1.out.p, "example.com.", &q, &s2, &st, err, sizeof(err)) == 0);
+            CHECK(strcmp(s1.out.p, s2.out.p) == 0);
+            free(s2.out.p);
+            /* an RRset that has changed: it cannot be said whose its signatures were; the keys that sign it make theirs, and no other key does */
+            char *ch = replace_once(s1.out.p, "192.0.2.10\n", "192.0.2.77\n");
+            memset(&s2, 0, sizeof(s2));
+            CHECK(do_sign(ch, "example.com.", &q, &s2, &st, err, sizeof(err)) == 0);
+            SIGS(s2.out.p, "www.example.com.", 1, k, m[i].sk, z, m[i].sz);
+            CHECK(count_lines(s2.out.p, "www.example.com. ", " IN RRSIG A ") == m[i].sk + m[i].sz);
+            CHECK(do_verify(s2.out.p, "example.com.", T0, &vs, NULL) == 0);
+            free(s2.out.p);
+            free(ch);
+            /* due: each key signs again what it signed */
+            q.refresh = 40u * 86400;
+            memset(&s2, 0, sizeof(s2));
+            CHECK(do_sign(s1.out.p, "example.com.", &q, &s2, &st, err, sizeof(err)) == 0);
+            SIGS(s2.out.p, "example.com.", 48, k, m[i].dk, z, m[i].dz);
+            CHECK(count_lines(s2.out.p, "example.com. ", " IN RRSIG DNSKEY ") == m[i].dk + m[i].dz);
+            free(s2.out.p);
+            /* one of the two is named: the good signatures of the other, a key of the DNSKEY RRset without its private key, stay (as they do when the tags differ) */
+            q = p;
+            q.keys = &g_zk[z];
+            q.nkeys = 1;
+            q.add_keys = false;
+            memset(&s2, 0, sizeof(s2));
+            CHECK(do_sign(s1.out.p, "example.com.", &q, &s2, &st, err, sizeof(err)) == 0);
+            SIGS(s2.out.p, "example.com.", 48, k, m[i].dk, z, m[i].dz);
+            SIGS(s2.out.p, "example.com.", 6, k, m[i].sk, z, m[i].sz);
+            free(s2.out.p);
+            /* -Q with no key named: the key file with that tag is the other key's, its times are not those of this key, which has none: not active, its signatures go, and the key at hand makes them again (BIND) */
+            q.keys = NULL;
+            q.nkeys = 0;
+            q.keyload = kl_find;
+            g_eq_other = &g_zk[z];
+            q.keyfind = kf_other;
+            q.remove_inactive = true;
+            g_zk[k].active = false;                       /* (kl_find: no private key) */
+            memset(&s2, 0, sizeof(s2));
+            CHECK(do_sign(s1.out.p, "example.com.", &q, &s2, &st, err, sizeof(err)) == 0);
+            g_zk[k].active = true;
+            SIGS(s2.out.p, "example.com.", 48, k, 0, z, 1);
+            free(s2.out.p);
+            free(s1.out.p);
+        }
+        g_vz = g_vx = false;
+        /* the verifier (BIND dns_dnssec_selfsigns(): this key signs the RRset, not one with its key tag): the DNSKEY RRset signed by the ZSK alone, the KSK stands by */
+        base_params(&p, k, 2);
+        p.keys_distinct = true;
+        p.mode = ZS_MODE_DEFAULT;
+        g_zk[k].active = false;
+        sinkc_t s3 = { 0 };
+        CHECK(do_sign(ZSMALL, "example.com.", &p, &s3, &st, err, sizeof(err)) == 0);
+        g_zk[k].active = true;
+        SIGS(s3.out.p, "example.com.", 48, k, 0, z, 1);
+        for (int s = 0; s < 2; s++) {
+            g_strict = s != 0;
+            tbuf_t msgs = { 0 };
+            CHECK(do_verify(s3.out.p, "example.com.", T0, &vs, &msgs) != 0 && has(msgs.p, "No self-signed KSK DNSKEY found"));
+            free(msgs.p);
+        }
+        g_strict = true;
+        free(s3.out.p);
+    }
+
+    /* two KSKs: both are in the DS set; as key files the one named is the one of its tag (BIND: one key of an algorithm and tag in its list) */
+    reset_keys();
+    size_t a = add_eq("ed25519/kk", 'a', 15, 24636, 257), b = add_eq("ed25519/kk", 'b', 15, 24636, 257), z = add_gen(15, 256, true, true);
+    base_params(&p, a, 3);
+    p.mode = ZS_MODE_DEFAULT;
+    p.keys_distinct = true;
+    sinkc_t s1 = { 0 };
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &s1, &st, err, sizeof(err)) == 0);
+    CHECK(s1.nds == 2);
+    SIGS(s1.out.p, "example.com.", 48, a, 1, b, 1);
+    CHECK(do_verify(s1.out.p, "example.com.", T0, &vs, NULL) == 0 && vs.ksk_active[15] == 2 && vs.zsk_active[15] == 1);
+    for (int d = 0; d < 2; d++) {
+        zs_params_t q = p;
+        q.keys = &g_zk[b];
+        q.nkeys = 2;
+        q.add_keys = false;
+        q.keys_distinct = d != 0;
+        sinkc_t s2 = { 0 };
+        CHECK(do_sign(s1.out.p, "example.com.", &q, &s2, &st, err, sizeof(err)) == 0);
+        CHECK(s2.nds == (d ? 2u : 1u));
+        free(s2.out.p);
+    }
+    free(s1.out.p);
+
+    /* the place in the key list (BIND loadexplicitkeys()): the new key has the role of the place, or -k's; the role a named key got from one named before it is not one of -k */
+    zs_key_t nk = g_zk[z];
+    zs_key_replace(&nk, &g_zk[a]);
+    CHECK(nk.place == ZS_PLACE_KSK && !nk.ksk_forced);
+    zs_key_t nk2 = nk;
+    zs_key_replace(&nk2, &g_zk[z]);
+    CHECK(nk2.place == ZS_PLACE_ZSK && !nk2.ksk_forced);
+    nk2 = g_zk[a];
+    zs_key_replace(&nk2, &nk2);
+    CHECK(nk2.place == ZS_PLACE_KSK);
+    nk = g_zk[a];
+    zs_key_replace(&nk, &g_zk[z]);
+    CHECK(nk.place == ZS_PLACE_ZSK && !nk.ksk_forced);
+    nk = g_zk[a];
+    nk.ksk_forced = true;
+    zs_key_replace(&nk, &g_zk[z]);
+    CHECK(nk.place == ZS_PLACE_ZSK && nk.ksk_forced);
+
+    /* smart signing: a key that gets the key tag of another one because it is revoked (RFC 5011 section 2.1).  Signed twice: the signature of each key over the DNSKEY RRset is there */
+    static const struct { const char *pair; unsigned ta, tb, fa, fb; } rv[] = { { "ed25519/rk", 3008, 3136, 257, 257 }, { "ed25519/rz", 5471, 5599, 257, 256 }, { "ed25519/zrz", 3007, 3135, 256, 256 } };
+    for (size_t v = 0; v < 3; v++) {
+        reset_keys();
+        a = add_eq(rv[v].pair, 'a', 15, rv[v].ta, rv[v].fa);
+        b = add_eq(rv[v].pair, 'b', 15, rv[v].tb, rv[v].fb);
+        CHECK(rev_tag(&g_zk[a]) == g_zk[b].tag);
+        const size_t ck = add_gen(15, 257, true, true), cz = add_gen(15, 256, true, true);
+        (void)ck;
+        for (size_t i = a; i <= cz; i++) km(i, -86400, -86400, i == a ? -3600 : UNSET, UNSET, UNSET, UNSET, UNSET);
+        zs_key_t repo[4];
+        memcpy(repo, &g_zk[a], sizeof(repo));
+        for (size_t i = 0; i < 4; i++) repo[i].active = repo[i].published = false;
+        smart_params(&p, repo, 4);
+        p.keyload = kl_smart;
+        memset(&s1, 0, sizeof(s1));
+        CHECK(do_sign(ZSMALL, "example.com.", &p, &s1, &st, err, sizeof(err)) == 0);
+        const size_t ra = add_eq(rv[v].pair, 'a', 15, rv[v].ta, rv[v].fa | 0x80);           /* the revoked form of a: its tag is b's */
+        CHECK(g_zk[ra].tag == g_zk[b].tag);
+        SIGS(s1.out.p, "example.com.", 48, ra, 1, b, 1);
+        for (int due = 0; due < 2; due++) {
+            zs_params_t q = p;
+            q.inception += 1800;
+            q.expiration += 1800;
+            q.refresh = due ? 40u * 86400 : 0;
+            sinkc_t s2 = { 0 };
+            CHECK(do_sign(s1.out.p, "example.com.", &q, &s2, &st, err, sizeof(err)) == 0);
+            SIGS(s2.out.p, "example.com.", 48, ra, 1, b, 1);
+            CHECK(count_lines(s2.out.p, "example.com. ", " IN RRSIG DNSKEY ") == 4);
+            if (!due) CHECK(strcmp(s1.out.p, s2.out.p) == 0);
+            CHECK(do_verify(s2.out.p, "example.com.", T0, &vs, NULL) == 0);
+            free(s2.out.p);
+        }
+        free(s1.out.p);
+    }
+
+    /* The bound of the verifier (CVE-2023-50387): the key tag is a sum of 16-bit words, so a key with its words in another order has the same tag.  With 14 such keys the signature is
+     * still found to be good wherever its key stands; with 60 that all stand before it (an RRset is in the order of its RDATA) the first ZD_SAME_TAG_MAX are tried, and it is said */
+    reset_keys();
+    a = add_eq("ed25519/kz", 'a', 15, 47522, 257);
+    z = add_eq("ed25519/kz", 'b', 15, 47522, 256);
+    for (int many = 0; many < 2; many++) {
+        tbuf_t in = { 0 };
+        tb_add(&in, ZSMALL, strlen(ZSMALL));
+        for (int i = 0, made = 0; made < (many ? 60 : 14); i++) {
+            uint8_t rd[36], w[2];
+            memcpy(rd, g_zk[a].dnskey, 36);
+            const int x = many ? 4 : 4 + 2 * (i % 15), y = many ? 6 + 2 * (i % 15) : x + 2;          /* two different words of the key change places: with many, the first one and a smaller one */
+            CHECK(i < 15 * 14);
+            memcpy(w, rd + x, 2);
+            memcpy(rd + x, rd + y, 2);
+            memcpy(rd + y, w, 2);
+            if (many) {
+                const int u = 6 + 2 * (i / 15), v = u + 2;                                           /* ... and then two others */
+                if (memcmp(rd, g_zk[a].dnskey, 36) >= 0) continue;
+                memcpy(w, rd + u, 2);
+                memcpy(rd + u, rd + v, 2);
+                memcpy(rd + v, w, 2);
+            }
+            made++;
+            CHECK(dns_dnssec_key_tag(rd, 36) == 47522);
+            char b64[64], line[160];
+            zd_b64_encode(rd + 4, 32, b64);
+            tb_add(&in, line, (size_t)snprintf(line, sizeof(line), "@ 3600 IN DNSKEY 257 3 15 %s\n", b64));
+        }
+        base_params(&p, a, 2);
+        p.keys_distinct = true;
+        p.mode = ZS_MODE_DEFAULT;
+        memset(&s1, 0, sizeof(s1));
+        CHECK(do_sign(in.p, "example.com.", &p, &s1, &st, err, sizeof(err)) == 0);
+        tbuf_t msgs = { 0 };
+        g_strict = false;
+        const int rc = do_verify(s1.out.p, "example.com.", T0, &vs, &msgs);
+        CHECK(has(msgs.p, "only the first 16 are tried") == (many != 0));
+        /* The bound of the signer.  Both keys sign: each signature is made or found, and the 60 are said.  Then the KSK is offline: with 14 its good signature stays, with 60 it is not among those that
+         * are tried: it goes, as one that nobody knows, and that is said */
+        CHECK(has(s1.allwarn, "only the first 16 are tried") == (many != 0) && count(s1.allwarn, "only the first 16") == (many ? 1u : 0u));
+        if (many) CHECK(has(s1.allwarn, "more than 16 keys have the algorithm 15 and the key tag 47522"));
+        {
+            zs_params_t q = p;
+            q.keys = &g_zk[z];
+            q.nkeys = 1;
+            q.add_keys = false;
+            sinkc_t s2 = { 0 };
+            CHECK(do_sign(s1.out.p, "example.com.", &q, &s2, &st, err, sizeof(err)) == 0);
+            SIGS(s2.out.p, "example.com.", 48, a, many ? 0 : 1, z, 1);
+            CHECK(count(s2.allwarn, "only the first 16") == (many ? 1u : 0u));
+            free(s2.out.p);
+        }
+        if (many) CHECK(rc != 0 && has(msgs.p, "No self-signed KSK DNSKEY found"));                 /* (its key is not among the first 16) */
+        else CHECK(rc == 0 && vs.ksk_active[15] == 1 && vs.ksk_standby[15] == 14);
+        g_strict = true;
+        free(msgs.p);
+        free(s1.out.p);
+        free(in.p);
+    }
+    g_vz = vz;
+    g_strict = strict;
+    reset_keys();
+}
+
+/* the zone text without the DNSKEY RR of the key */
+static char *without_key(const char *text, const zs_key_t *k) {
+    char b64[4 * DNSSEC_DNSKEY_RDATA_MAX / 3 + 8];
+    zd_b64_encode(k->dnskey + 4, k->dnskey_len - 4, b64);
+    char *r = drop_lines(text, b64);
+    CHECK(count_lines(r, " IN DNSKEY ", NULL) + 1 == count_lines(text, " IN DNSKEY ", NULL));
+    return r;
+}
+
+/* the RRSIG lines of a signed zone, added to another one */
+static void add_rrsigs(tbuf_t *b, const char *text) {
+    for (const char *l = text; *l;) {
+        const char *eol = strchr(l, '\n');
+        CHECK(eol);
+        char *line = strndup(l, (size_t)(eol - l) + 1);
+        CHECK(line);
+        if (strstr(line, " IN RRSIG ")) tb_add(b, line, strlen(line));
+        free(line);
+        l = eol + 1;
+    }
+}
+
+/* Signing again with keys of the same algorithm and key tag: what goes, what stays, who signs again */
+static void test_same_tag_resign(void) {
+    printf("[TEST] keys with the same algorithm and key tag: expired and due signatures, a key that is withdrawn, two signatures of a key, roles, the limit of 16...\n");
+    static const struct { const char *pair; uint8_t alg; unsigned tag, fa, fb; } v[] = { { "ecdsa/kz", 13, 13836, 257, 256 }, { "ed25519/kz", 15, 47522, 257, 256 }, { "ed25519/zz", 15, 24635, 256, 256 }, { "ed25519/kk", 15, 24636, 257, 257 },
+        { "ecdsa/zz", 13, 49223, 256, 256 }, { "ecdsa/kk", 13, 19347, 257, 257 } };
+    zs_stats_t st;
+    char err[256];
+    for (size_t vi = 0; vi < sizeof(v) / sizeof(v[0]); vi++) {
+        reset_keys();
+        const size_t a = add_eq(v[vi].pair, 'a', v[vi].alg, v[vi].tag, v[vi].fa), b = add_eq(v[vi].pair, 'b', v[vi].alg, v[vi].tag, v[vi].fb), o = add_gen(15, 257, true, true);
+        zs_params_t p;
+        base_params(&p, a, 3);                               /* (-z: each of the three signs every RRset) */
+        p.keys_distinct = true;
+        sinkc_t s1 = { 0 };
+        CHECK(do_sign(ZSMALL, "example.com.", &p, &s1, &st, err, sizeof(err)) == 0);
+        SIGS(s1.out.p, "www.example.com.", 1, a, 1, b, 1);
+        const size_t all = st.sigs_new;
+        CHECK(all % 3 == 0 && all > 0);
+
+        /* one of the two is named (as a key file, and on a descriptor): the good signatures of the other one stay; when they are due or expired they go, and the RRset has one new one of the
+         * key that is named, as with BIND.  The third key has a key tag of its own and no private key: an offline key, its signatures stay whatever they are */
+        for (int distinct = 0; distinct < 2; distinct++)
+            for (int when = 0; when < 4; when++) {               /* good, due, expired, the RRset has changed */
+                zs_params_t q = p;
+                q.keys = &g_zk[b];
+                q.nkeys = 1;
+                q.add_keys = false;
+                q.keys_distinct = distinct != 0;
+                q.inception += 1800;
+                q.expiration += 1800;
+                if (when == 1) q.refresh = 40u * 86400;
+                if (when == 2) { q.now += 40u * 86400; q.inception += 40u * 86400; q.expiration += 40u * 86400; }
+                char *in = replace_once(s1.out.p, "192.0.2.10\n", when == 3 ? "192.0.2.77\n" : "192.0.2.10\n");
+                sinkc_t s2 = { 0 };
+                CHECK(do_sign(in, "example.com.", &q, &s2, &st, err, sizeof(err)) == 0);
+                SIGS(s2.out.p, "www.example.com.", 1, a, when == 0 ? 1 : 0, b, 1);
+                SIGS(s2.out.p, "example.com.", 48, a, when == 0 || when == 3 ? 1 : 0, b, 1);
+                CHECK(count_lines(s2.out.p, "www.example.com. ", " IN RRSIG A ") == (when == 0 ? 3u : 2u));      /* (one is the offline key's) */
+                CHECK(sigs_of(s2.out.p, "www.example.com.", 1, &g_zk[o]) == (when == 3 ? 0u : 1u));
+                if (when == 1 || when == 2) CHECK(st.sigs_new == all / 3 && st.sigs_kept == all / 3 && st.sigs_dropped == 2 * all / 3);
+                free(s2.out.p);
+                free(in);
+            }
+
+        /* the KSK of the two is named, the signatures of the ZSK over an RRset that has changed are nobody's: the key that is in the list makes them again, whatever its role is (BIND) */
+        for (int distinct = 0; distinct < 2 && v[vi].fa != v[vi].fb; distinct++) {
+            zs_params_t q = p;
+            q.keys = &g_zk[a];
+            q.nkeys = 1;
+            q.add_keys = false;
+            q.mode = ZS_MODE_SPLIT;
+            q.keys_distinct = distinct != 0;
+            char *in = replace_once(s1.out.p, "192.0.2.10\n", "192.0.2.77\n");
+            sinkc_t s2 = { 0 };
+            CHECK(do_sign(in, "example.com.", &q, &s2, &st, err, sizeof(err)) == 0);
+            SIGS(s2.out.p, "www.example.com.", 1, a, 1, b, 0);
+            free(s2.out.p);
+            free(in);
+        }
+
+        /* neither of the two signs: when the RRset has changed their signatures cannot be told apart, and stay as those of offline keys do (BIND: "whatever they are") */
+        {
+            zs_params_t q = p;
+            q.keys = &g_zk[o];
+            q.nkeys = 1;
+            q.add_keys = false;
+            char *in = replace_once(s1.out.p, "192.0.2.10\n", "192.0.2.77\n");
+            sinkc_t s2 = { 0 };
+            CHECK(do_sign(in, "example.com.", &q, &s2, &st, err, sizeof(err)) == 0);
+            CHECK(sigs_of(s2.out.p, "www.example.com.", 1, &g_zk[o]) == 1);
+            CHECK(count_lines(s2.out.p, "www.example.com. ", " IN RRSIG A ") == 3);
+            free(s2.out.p);
+            free(in);
+        }
+
+        /* one of the two is withdrawn, its DNSKEY too: its signatures go, the good ones of the other one stay and are the only ones, now and after each signing with all due */
+        for (int first = 0; first < 2; first++) {
+            const size_t gone = first ? a : b, stays = first ? b : a;
+            char *in = without_key(s1.out.p, &g_zk[gone]);
+            zs_key_t ks[2] = { g_zk[stays], g_zk[o] };
+            zs_params_t q = p;
+            q.keys = ks;
+            q.nkeys = 2;
+            q.add_keys = false;
+            for (int round = 0; round < 4; round++) {
+                q.inception += 600;
+                q.expiration += 600;
+                q.refresh = round == 0 || round == 3 ? 0 : 40u * 86400;
+                sinkc_t s2 = { 0 };
+                CHECK(do_sign(in, "example.com.", &q, &s2, &st, err, sizeof(err)) == 0);
+                SIGS(s2.out.p, "www.example.com.", 1, stays, 1, gone, 0);
+                CHECK(count_lines(s2.out.p, "www.example.com. ", " IN RRSIG A ") == 2);
+                CHECK(count_lines(s2.out.p, "example.com. ", " IN RRSIG DNSKEY ") == 2);
+                if (round == 0) CHECK(st.sigs_new == 2);          /* the DNSKEY RRset has changed, no other RRset has */
+                if (round == 3) CHECK(st.sigs_new == 0 && st.sigs_dropped == 0);
+                zv_stats_t vs;
+                CHECK(do_verify(s2.out.p, "example.com.", T0, &vs, NULL) == 0);
+                free(in);
+                in = s2.out.p;
+            }
+            free(in);
+        }
+
+        /* a zone in which a key has two good signatures of an RRset (what the versions before made of a withdrawn key): both stay while they are good, as with BIND.  When both are due, one new one
+         * takes their place; when one is due, BIND makes one in its place, and so do we with key files; with keys that are told apart by themselves it goes */
+        for (int distinct = 0; distinct < 2; distinct++) {
+            zs_key_t ks[2] = { g_zk[b], g_zk[o] };
+            zs_params_t q = p;
+            q.keys = ks;
+            q.nkeys = 2;
+            q.keys_distinct = distinct != 0;
+            sinkc_t s2 = { 0 }, s3 = { 0 };
+            CHECK(do_sign(ZSMALL, "example.com.", &q, &s2, &st, err, sizeof(err)) == 0);
+            const size_t one = st.sigs_new;
+            q.expiration += 86400;
+            CHECK(do_sign(ZSMALL, "example.com.", &q, &s3, &st, err, sizeof(err)) == 0);
+            tbuf_t in = { 0 };
+            tb_add(&in, s2.out.p, strlen(s2.out.p));
+            add_rrsigs(&in, s3.out.p);
+            CHECK(count_lines(in.p, "www.example.com. ", " IN RRSIG A ") == 4);
+            q.add_keys = false;
+            q.inception += 600;
+            q.expiration += 600;
+            static const struct { uint32_t refresh; size_t www[2], kept, new_[2]; } due[] = { { 0, { 4, 4 }, 2, { 0, 0 } }, { 2592000 + 3600, { 4, 2 }, 1, { 1, 0 } }, { 40u * 86400, { 2, 2 }, 0, { 1, 1 } } };
+            for (int i = 0; i < 3; i++) {
+                q.refresh = due[i].refresh;
+                sinkc_t s4 = { 0 };
+                CHECK(do_sign(in.p, "example.com.", &q, &s4, &st, err, sizeof(err)) == 0);
+                CHECK(count_lines(s4.out.p, "www.example.com. ", " IN RRSIG A ") == due[i].www[distinct]);
+                CHECK(st.sigs_kept == due[i].kept * one && st.sigs_new == due[i].new_[distinct] * one);
+                zv_stats_t vs;
+                CHECK(do_verify(s4.out.p, "example.com.", T0, &vs, NULL) == 0);
+                free(s4.out.p);
+            }
+            free(in.p);
+            free(s2.out.p);
+
+            /* a due signature of the withdrawn key beside a good one of the key that stays: it goes, and no new one is made */
+            q.keys = &g_zk[a];
+            q.nkeys = 1;
+            q.add_keys = true;
+            q.expiration = p.expiration;
+            memset(&s2, 0, sizeof(s2));
+            CHECK(do_sign(ZSMALL, "example.com.", &q, &s2, &st, err, sizeof(err)) == 0);
+            in = (tbuf_t){ 0 };
+            tb_add(&in, s3.out.p, strlen(s3.out.p));
+            add_rrsigs(&in, s2.out.p);
+            CHECK(count_lines(in.p, "www.example.com. ", " IN RRSIG A ") == 3);
+            q.keys = ks;
+            q.nkeys = 2;
+            q.add_keys = false;
+            q.refresh = 2592000 + 3600;
+            sinkc_t s4 = { 0 };
+            CHECK(do_sign(in.p, "example.com.", &q, &s4, &st, err, sizeof(err)) == 0);
+            CHECK(st.sigs_new == 0 && strcmp(s4.out.p, s3.out.p) == 0);
+            free(s4.out.p);
+            free(in.p);
+            free(s2.out.p);
+            free(s3.out.p);
+        }
+
+        /* A KSK and a ZSK with one key tag and another ZSK, -x.  The ZSK is withdrawn, or it is published only and its signatures are due: the KSK goes on in its place, as BIND's (the zone is
+         * valid, its answers are larger): what the signatures of an RRset were for cannot be told from a key tag, and a signature that is dropped may be the only one of its algorithm */
+        if (v[vi].fa != v[vi].fb) {
+            const size_t z2 = add_gen(v[vi].alg, 256, true, true);
+            zs_key_t ks[3] = { g_zk[a], g_zk[b], g_zk[z2] }, kz[2] = { g_zk[a], g_zk[z2] };
+            zs_params_t q = p;
+            q.mode = ZS_MODE_SPLIT;
+            q.keys = ks;
+            q.nkeys = 3;
+            sinkc_t s2 = { 0 };
+            CHECK(do_sign(ZSMALL, "example.com.", &q, &s2, &st, err, sizeof(err)) == 0);
+            SIGS(s2.out.p, "www.example.com.", 1, a, 0, b, 1);
+            q.nkeys = 2;
+            q.add_keys = false;
+            q.inception += 600;
+            q.expiration += 600;
+            const bool vz = g_vz;
+            g_vz = false;
+            g_vx = true;
+            for (int distinct = 0; distinct < 2; distinct++)
+                for (int withdrawn = 0; withdrawn < 2; withdrawn++) {
+                    char *in = withdrawn ? without_key(s2.out.p, &g_zk[b]) : strdup(s2.out.p);
+                    for (int round = 0; round < 3; round++) {
+                        q.keys = kz;
+                        q.keys_distinct = distinct != 0;
+                        q.refresh = round == 0 && withdrawn ? 0 : 40u * 86400;
+                        q.inception += 60;
+                        q.expiration += 60;
+                        sinkc_t s4 = { 0 };
+                        zv_stats_t vs;
+                        CHECK(do_sign(in, "example.com.", &q, &s4, &st, err, sizeof(err)) == 0);
+                        SIGS(s4.out.p, "www.example.com.", 1, a, 1, b, 0);
+                        CHECK(sigs_of(s4.out.p, "www.example.com.", 1, &g_zk[z2]) == 1);
+                        SIGS(s4.out.p, "example.com.", 48, a, 1, b, 0);
+                        CHECK(do_verify(s4.out.p, "example.com.", T0, &vs, NULL) == 0);
+                        free(in);
+                        in = s4.out.p;
+                    }
+                    free(in);
+                }
+            free(s2.out.p);
+
+            /* the KSK named after the ZSK has the ZSK's place (BIND): it is no key-signing key, also when its DNSKEY is the only one of the two in the zone, and with -x the DNSKEY RRset is signed */
+            zs_key_replace(&kz[0], &g_zk[b]);
+            q = p;
+            q.mode = ZS_MODE_SPLIT;
+            q.keys = kz;
+            q.nkeys = 2;
+            q.keys_distinct = false;
+            q.add_keys = false;
+            sinkc_t s5 = { 0 }, s6 = { 0 };
+            zs_params_t q6 = q;
+            q6.add_keys = true;
+            q6.mode = ZS_MODE_CSK;
+            CHECK(do_sign(ZSMALL, "example.com.", &q6, &s6, &st, err, sizeof(err)) == 0);
+            char *plain = drop_lines(s6.out.p, " IN RRSIG ");
+            free(s6.out.p);
+            CHECK(do_sign(plain, "example.com.", &q, &s5, &st, err, sizeof(err)) == 0);
+            SIGS(s5.out.p, "example.com.", 48, a, 1, b, 0);
+            CHECK(sigs_of(s5.out.p, "example.com.", 48, &g_zk[z2]) == 1);
+            free(s5.out.p);
+            free(plain);
+            g_vz = vz;
+            g_vx = false;
+        }
+        free(s1.out.p);
+    }
+
+    /* The limit with 17 keys that sign (their key tag is set by hand: seventeen keys with one key tag are not found in the time of a test).  The signature of the last one is not looked for among
+     * those of the 17: it is made again, and it is said that there are too many.  With 16 all are kept and nothing is said */
+    reset_keys();
+    enum { MANY = 17 };
+    static dns_dnssec_key_t pk[MANY];
+    static zs_key_t zk[MANY];
+    for (int i = 0; i < MANY; i++) {
+        CHECK(dns_dnssec_key_generate(15, 0, &pk[i], err, sizeof(err)) == 0);
+        CHECK(zs_key_init(&zk[i], pk[i].pkey, 15, 256, NULL, 0, true, true, err, sizeof(err)));
+        zk[i].tag = 4711;
+    }
+    for (int n = MANY - 1; n <= MANY; n++) {
+        zs_params_t p;
+        base_params(&p, 0, 0);
+        p.keys = zk;
+        p.nkeys = (size_t)n;
+        p.keys_distinct = true;
+        sinkc_t s1 = { 0 }, s2 = { 0 };
+        CHECK(do_sign(ZSMALL, "example.com.", &p, &s1, &st, err, sizeof(err)) == 0);
+        const size_t sets = st.sigs_new / (size_t)n;
+        p.inception += 600;
+        p.expiration += 600;
+        CHECK(do_sign(s1.out.p, "example.com.", &p, &s2, &st, err, sizeof(err)) == 0);
+        CHECK(st.sigs_kept == 16 * sets && st.sigs_new == (n > 16 ? sets : 0));
+        CHECK(count(s2.allwarn, "more than 16 keys have the algorithm 15 and the key tag 4711: only the first 16 are tried") == (n > 16 ? 1u : 0u));
+        CHECK(count_lines(s2.out.p, "www.example.com. ", " IN RRSIG A ") == (size_t)n);
+        free(s1.out.p);
+        free(s2.out.p);
+    }
+    for (int i = 0; i < MANY; i++) { zs_key_clear(&zk[i]); dns_dnssec_key_free(&pk[i]); }
+    reset_keys();
+}
+
+/* A zone with one CSK, or with two of one key tag, gets a KSK and a ZSK of another algorithm: from then on it is signed with -x, by the roles of the keys, and the CSK has none for the SOA RRset, which
+ * changes in every run.  RFC 4035 section 2.2: each RRset has a signature of each algorithm of the DNSKEY RRset; the CSK goes on signing what it signed (BIND) */
+static void test_algorithm_change(void) {
+    printf("[TEST] CSK to KSK and ZSK of another algorithm: every RRset keeps a signature of both...\n");
+    zs_stats_t st;
+    zv_stats_t vs;
+    char err[256];
+    const bool vz = g_vz;
+    for (int csks = 1; csks <= 2; csks++)
+        for (int distinct = 0; distinct < 2; distinct++) {
+            if (csks == 2 && !distinct) continue;               /* (two key files of one name are one key) */
+            reset_keys();
+            size_t a = 0;
+            if (csks == 1) a = add_gen(13, 257, true, true);
+            else { a = add_eq("ecdsa/kk", 'a', 13, 19347, 257); (void)add_eq("ecdsa/kk", 'b', 13, 19347, 257); }
+            (void)add_gen(15, 257, true, true);
+            (void)add_gen(15, 256, true, true);
+            zs_params_t p;
+            base_params(&p, a, (size_t)csks);
+            p.keys_distinct = distinct != 0;
+            p.serial_mode = ZS_SERIAL_INCREMENT;
+            p.remove_orphans = true;
+            sinkc_t s = { 0 };
+            CHECK(do_sign(ZSMALL, "example.com.", &p, &s, &st, err, sizeof(err)) == 0);
+            char *in = s.out.p;
+            for (int run = 0; run < 4; run++) {
+                if (run == 0) {                                 /* the DNSKEYs of all keys: the zone as the signer makes it */
+                    zs_params_t q = p;
+                    q.nkeys = (size_t)csks + 2;
+                    sinkc_t k = { 0 };
+                    CHECK(do_sign(ZSMALL, "example.com.", &q, &k, &st, err, sizeof(err)) == 0);
+                    tbuf_t b = { 0 };
+                    char *rest = drop_lines(in, " IN DNSKEY ");
+                    tb_add(&b, rest, strlen(rest));
+                    for (const char *l = k.out.p; *l; l = strchr(l, '\n') + 1) {
+                        const size_t n = (size_t)(strchr(l, '\n') - l) + 1;
+                        char *line = strndup(l, n);
+                        if (strstr(line, " IN DNSKEY ")) tb_add(&b, line, n);
+                        free(line);
+                    }
+                    free(rest);
+                    free(k.out.p);
+                    free(in);
+                    in = b.p;
+                }
+                p.nkeys = (size_t)csks + 2;
+                p.add_keys = false;
+                p.mode = ZS_MODE_SPLIT;
+                p.refresh = run == 2 ? 40u * 86400 : 0;          /* (and all due) */
+                p.inception += 60;
+                p.expiration += 60;
+                sinkc_t s2 = { 0 };
+                CHECK(do_sign(in, "example.com.", &p, &s2, &st, err, sizeof(err)) == 0);
+                CHECK(count_lines(s2.out.p, "example.com. ", " IN RRSIG SOA 13 ") >= 1 && count_lines(s2.out.p, "example.com. ", " IN RRSIG SOA 15 ") == 1);
+                CHECK(count_lines(s2.out.p, "www.example.com. ", " IN RRSIG A 13 ") == (size_t)csks && count_lines(s2.out.p, "www.example.com. ", " IN RRSIG A 15 ") == 1);
+                g_vz = false;
+                g_vx = true;
+                CHECK(do_verify(s2.out.p, "example.com.", T0, &vs, NULL) == 0);
+                g_vz = vz;
+                g_vx = false;
+                free(in);
+                in = s2.out.p;
+            }
+            free(in);
+        }
+    reset_keys();
+}
+
 int main(void) {
     OPENSSL_init_crypto(0, NULL);
     {
@@ -3649,6 +4329,9 @@ int main(void) {
     test_review_misc();
     test_classification();
     test_engine_errors();
+    test_same_tag();
+    test_same_tag_resign();
+    test_algorithm_change();
     printf("=== PASSED (ML-DSA-44 %s) ===\n", g_mldsa ? "tested" : "SKIPPED: this OpenSSL has no ML-DSA-44");
     return 0;
 }

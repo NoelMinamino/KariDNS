@@ -313,7 +313,13 @@ test('state: success, failure with the backoff, due, mark due, drop', async () =
     const b = id(t.raw, 'b.test');
     await t.db.recordSuccess(a, { signedAt: 1000, serial: 7, minExpire: 5000, nextDue: 4000, durationMs: 12 });
     assert.deepEqual({ ...t.raw.prepare('SELECT * FROM karidns_signer_state WHERE domain_id = ?').get(a) },
-      { domain_id: a, signed_at: 1000, signed_serial: 7, min_expire: 5000, next_due: 4000, attempts: 0, last_error: null, last_duration_ms: 12, signed_generation: null });
+      { domain_id: a, signed_at: 1000, signed_serial: 7, min_expire: 5000, next_due: 4000, attempts: 0, last_error: null, last_duration_ms: 12, signed_generation: null, last_warning: null });
+    // 0.8: what there is to say about a zone that was signed; it is no error
+    const said = () => ({ ...t.raw.prepare('SELECT last_warning AS w, last_error AS e FROM karidns_signer_state WHERE domain_id = ?').get(a) });
+    await t.db.recordNotice(a, 'careful');
+    assert.deepEqual(said(), { w: 'careful', e: null });
+    await t.db.recordNotice(a, null);
+    assert.deepEqual(said(), { w: null, e: null });
     await t.db.recordSuccess(a, { signedAt: 1000, serial: 7, minExpire: 5000, nextDue: 4000, durationMs: 12, generation: 41 });      // 0.7: the generation the signature left
     assert.equal(t.raw.prepare('SELECT signed_generation AS g FROM karidns_signer_state WHERE domain_id = ?').get(a).g, 41);
     assert.deepEqual(await t.db.dueZones(3999, 10), []);
@@ -703,5 +709,27 @@ test('R1-10: the metadata is recognised as the loader, the WebAdmin and karidns-
     assert.deepEqual(await t.db.signerZones([a, b, c]), [{ id: a, name: 'a.test' }]);
     assert.deepEqual(await t.db.catchUp(), [a], 'a zone of the signer without a state row is due; the others are not the signer\'s');
     assert.deepEqual(t.raw.prepare('SELECT zone FROM karidns_signer_monitor ORDER BY zone').all().map((r) => r.zone), ['a.test']);
+  } finally { t.done(); }
+});
+
+test('0.8: a database without karidns_signer_state.last_warning: the signer works and says what to apply; the migration gives the column, once', async () => {
+  const t = fresh();
+  const sql = fs.readFileSync(new URL('../../db/karidns_ext_last_warning.sqlite3.sql', import.meta.url), 'utf8');
+  try {
+    assert.equal(t.db.noNotice, null);
+    assert.throws(() => t.raw.exec(sql), /duplicate column name: last_warning/);
+    t.raw.exec('ALTER TABLE karidns_signer_state DROP COLUMN last_warning');
+    const a = id(t.raw, 'a.test');
+    t.db.close();
+    const old = new SqliteDb({ file: t.file, sqlite });
+    old.open();
+    assert.match(old.noNotice, /apply db\/karidns_ext_last_warning\.sqlite3\.sql once/);
+    await old.recordSuccess(a, { signedAt: 1, serial: 1, minExpire: 5, nextDue: 4, durationMs: 1 });
+    await old.recordNotice(a, 'careful');                      // (nothing to write it to, and no failure)
+    old.close();
+    t.raw.exec(sql);
+    t.db.open();
+    await t.db.recordNotice(a, 'careful');
+    assert.equal(t.raw.prepare('SELECT last_warning AS w FROM karidns_signer_state WHERE domain_id = ?').get(a).w, 'careful');
   } finally { t.done(); }
 });

@@ -31,6 +31,9 @@
 #define ZD_KEYFLAG_ZONE 0x0100u        /* bit 7: Zone Key */
 #define ZD_KEYFLAG_REVOKE 0x0080u      /* bit 8: REVOKE */
 #define ZD_KEYFLAG_SEP 0x0001u         /* bit 15: Secure Entry Point */
+/* The keys of one algorithm and key tag that are tried for one RRSIG.  RFC 4035 section 5.3.1 has each one tried, and a zone made to have many of them makes the work grow as keys x signatures
+ * (CVE-2023-50387, KeyTrap).  Two keys of a zone meet by chance once in 65536 pairs; the bound is far above what is not made on purpose */
+#define ZD_SAME_TAG_MAX 16
 
 /* ---- sets of RRs in wire form ---------------------------------------------------------------------------------------------------- */
 

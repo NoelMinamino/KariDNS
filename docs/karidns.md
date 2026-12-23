@@ -2336,7 +2336,7 @@ For complete configuration syntax, query evaluation flows, and Extended AXFR det
 : The zone importer and exporter (the same packages; [`karidns-zone(8)`](karidns-zone.md)).
 
 `/usr/local/share/karidns/db/`
-: The SQL files for the databases (`karidns_ext.*.sql`, `karidns_ext_v1_to_v2.*.sql`, `karidns_ext_signed_generation.sqlite3.sql`, `karidns_ext_key_algorithms.sqlite3.sql`, `karidns_loader_role.pgsql.sql`, `karidns_writer_role.pgsql.sql`); `db/` in a source tree. See [`karidns-dbloader(8)`](karidns-dbloader.md).
+: The SQL files for the databases (`karidns_ext.*.sql`, `karidns_ext_v1_to_v2.*.sql`, `karidns_ext_signed_generation.sqlite3.sql`, `karidns_ext_key_algorithms.sqlite3.sql`, `karidns_ext_last_warning.sqlite3.sql`, `karidns_loader_role.pgsql.sql`, `karidns_writer_role.pgsql.sql`); `db/` in a source tree. See [`karidns-dbloader(8)`](karidns-dbloader.md).
 
 `/usr/local/share/doc/karidns/`
 : These manuals (`karidns.md`, `karictl.md`, `karicheck.md`, `errors.md`, `dag.md`, `dag_replay.md` and, with the loader, `karidns-dbloader.md`, `karidns-zone.md` and `karidns-signer.md`).

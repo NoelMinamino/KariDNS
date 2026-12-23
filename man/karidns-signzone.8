@@ -199,7 +199,9 @@ LENGTH\fR and a line feed, then LENGTH octets of key text and a line feed. No
 key file is written anywhere. The keys of the descriptor are \fBkeys named\fR,
 as key files on the command line are: with no key argument the private keys of
 the zone's other DNSKEYs are not looked for in the key directory (that is what
-\fBkaridns\-signer(8)\fR does: it names every key that signs).
+\fBkaridns\-signer(8)\fR does: it names every key that signs). A key of the
+descriptor is its text, not the name of a file: two keys with the same algorithm
+and key tag are two keys, and both sign; the same key twice is refused.
 .PP
 The flags of a key must be 256 or 257 (and 384, 385 when it is revoked): the
 Zone Key bit must be set (RFC 4034 section 2.1.1) and no other bit than the SEP
@@ -624,7 +626,60 @@ waits
 the keys of the DNSKEY RRset that have a private key in the key directory sign
 as well (BIND reads them first: no key argument); a key named that is one of
 them takes its place
+.TP 8
+Two keys with the same algorithm and key tag (one pair of keys in 65536; RFC 4034 appendix B: the key tag does not name a key)
+as key files they have one name, and BIND keeps one key of an algorithm and key
+tag in its list: of two that are named (from two directories) the last one is
+the key, with the role (key-signing or zone-signing) of the first; where the
+zone or the key directory (\fB\-S\fR, or \fB\-k\fR keys only) has a key of that
+tag already, the key named takes its place and its role, whatever was named
+before it. \fB\-k\fR makes the place a key-signing one in any case. With
+\fB\-S\fR a key named and one of the key directory, or a key that gets the key
+tag of another one because it is revoked, are two keys and both
+sign. \fBverify\fR wants the DNSKEY RRset signed by a key-signing key itself,
+not by a key with its key tag (\fBtests/run_signzone_eqtag_bind_test.sh\fR,
+measured with 9.20.31)
 .SH INTENDED DIFFERENCES FROM BIND
+.IP \(bu 2
+\fBSigning again a zone that has two keys with the same algorithm and key
+tag:\fR a signature of the input is tried with each of them (RFC 4035 section
+5.3.1), and one that is good and not due is kept, whichever key made it. BIND
+9.20 tries one key only, the first of its list: a good signature of the other
+key "failed to verify" and is dropped, and the first key signs once more; with
+only one of the two keys at hand the signatures of the other are lost and the
+zone can be incomplete. With \fB\-S\fR and one of the two named, BIND can stop
+with \fBfailed to update DNSKEY RRset at node ...: not exact\fR when the zone
+has the DNSKEYs of both, a signed zone or one that is signed for the first time;
+\fBkaridns\-signzone\fR signs it with both. Everything else is as in BIND: a
+signature of either key that has expired, is due (\fB\-i\fR) or no longer fits
+its RRset is replaced by one of the key that is in the list, also when the
+private key of the one that made it is not there. So a key-signing key goes on
+signing in the place of a zone-signing key with its key tag that is withdrawn or
+only published, also with \fB\-\-keys\-fd\fR (the answers are larger, the zone
+is valid). (A key without its private key whose key tag no signing key has is an
+offline key: its signatures stay, whatever they are, as in BIND.) A key makes no
+new signature in place of one of the other key when it has a good one of its
+own. (BIND does: when one of two such keys is withdrawn, the key that stays gets
+a second signature of each RRset, with ECDSA, whose signatures differ each time,
+also in every later signing.)
+.IP \(bu 2
+\fBSeveral due signatures of one key:\fR when a key has several signatures of an
+RRset and all of them are due or no longer fit the RRset,
+\fBkaridns\-signzone\fR makes one new signature. BIND makes one for each of
+them: with ECDSA, whose signatures differ each time, the RRset keeps that number
+of signatures; with Ed25519 they are identical and become one. When one of them
+is due and another one is not, a new one takes the place of the due one, as in
+BIND; with \fB\-\-keys\-fd\fR the due one goes and no new one is made.
+.IP \(bu 2
+\fBAt most 16 keys with the same algorithm and key tag\fR are tried for a
+signature (CVE-2023-50387), by \fBsign\fR and by \fBverify\fR, and both say so
+when a zone has more (\fBmore than 16 keys have the algorithm A and the key tag
+T: only the first 16 are tried\fR); BIND tries all in
+\fBdnssec\-verify\fR. \fBsign\fR counts the keys that sign first, then those of
+the DNSKEY RRset in the order of the zone. Every key that signs still signs,
+however many they are; what is lost beyond the first 16 is a signature of the
+input: that of a key that signs is made again, that of a key without its private
+key is dropped when a key with its key tag signs.
 .IP \(bu 2
 SHA-1 is not used where BIND allows it: \fBdsfromkey \-1\fR, \fB\-a SHA\-1\fR,
 \fBsign \-G cds:sha\-1\fR are refused (RFC 8624 section 3.3, RFC 9904); a SHA-1

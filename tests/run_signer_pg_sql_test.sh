@@ -43,6 +43,7 @@ PGPORT_=$(pq "SHOW port")
 PGROLE_=$(pq "SELECT current_user")
 cat > "$T/t.mjs" <<EOF
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import net from 'node:net';
 import { createRequire } from 'node:module';
 import { PgDb } from '$ROOT/signer/lib/db_pg.js';
@@ -251,6 +252,24 @@ await check('0.7: the waits have an end: a lock, a long statement, a server that
     proxy.close();
     await inTime(d3.close()).catch(() => {});
   }
+});
+await check('0.8: a database of 0.7 (no karidns_signer_state.last_warning): the signer opens it and says what to apply; karidns_ext.pgsql.sql applied again gives the column, and the warning is kept', async () => {
+  await q('ALTER TABLE karidns_signer_state DROP COLUMN last_warning');
+  const d5 = new PgDb({ Client: pg.Client, conn, schema: undefined });
+  await d5.open();
+  assert.match(d5.noNotice, /apply db\/karidns_ext\.pgsql\.sql again/);
+  await d5.recordNotice(A, 'careful');
+  await d5.close();
+  await q(fs.readFileSync('$ROOT/db/karidns_ext.pgsql.sql', 'utf8'));
+  const d6 = new PgDb({ Client: pg.Client, conn, schema: undefined });
+  await d6.open();
+  assert.equal(d6.noNotice, null);
+  const said = async () => (await q('SELECT last_warning AS w FROM karidns_signer_state WHERE domain_id = \$1', [A]))[0].w;
+  await d6.recordNotice(A, 'careful');
+  assert.equal(await said(), 'careful');
+  await d6.recordNotice(A, null);
+  assert.equal(await said(), null);
+  await d6.close();
 });
 await db.close();
 await db2.close();

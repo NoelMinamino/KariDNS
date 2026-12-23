@@ -506,6 +506,117 @@ sg_phase_powerdns_key() {
     sg_eq "ex.test: no failure" "$(sg_state ex.test "attempts || '|' || coalesce(last_error, '-')")" "0|-"
 }
 
+# --- phase L: two keys with the same algorithm and key tag (RFC 4034 appendix B) ---------------------------------------------------------------
+# the keys are tests/signzone/eqtag/ecdsa/kk: two ECDSAP256SHA256 key-signing keys (flags 257); a zone with such keys only is signed with each of them (-z)
+sg_eq_key() {   # sg_eq_key ZONE a|b: the key becomes a row of cryptokeys
+    dbq "INSERT INTO cryptokeys (domain_id, flags, active, published, content) SELECT id, 257, $SG_TRUE, $SG_TRUE, '$(cat "$ROOT/tests/signzone/eqtag/ecdsa/kk/$2/Kexample.com.+013+19347.private")' FROM domains WHERE name = '$1'" > /dev/null
+}
+sg_nwww() { grep -c '^www RRSIG A ' "$T/out/$1.zone"; }
+# a run that took the keys as they are now: the DNSKEY RRset has N keys, and the zone is exported again
+sg_eq_signed() { sg_wait 60 "$1: $3" 'sg_try_export '"$1"'; [ "$(sg_ndnskey '"$1"')" = '"$2"' ] && [ "$(sg_nwww '"$1"')" = '"$4"' ]'; }
+sg_phase_equal_tags() {
+    echo "== L: two keys with the same algorithm and key tag: both sign, one is withdrawn, one is published only"
+    for z in twin.test twinfast.test; do
+        sg_newzone $z
+        sg_request $z enable 13 csk nsec
+        sg_wait 60 "$z: signed" '[ "$(sg_req_state '$z')" = done ]'
+        kid=$(dbq "SELECT id FROM cryptokeys WHERE domain_id = (SELECT id FROM domains WHERE name = '$z')")
+        sg_eq_key $z a; sg_eq_key $z b
+        dbq "DELETE FROM cryptokeys WHERE id = $kid" > /dev/null
+        sg_eq "$z: the two keys with the key tag 19347 are its keys" "$(sg_keys $z)" "2 2 2"
+        sg_due_now $z
+        sg_eq_signed $z 2 "signed with both keys (www A has two RRSIGs)" 2
+    done
+    sg_verify twin.test
+    www0=$(grep '^www RRSIG A ' "$T/out/twin.test.zone")
+    sg_eq "twin.test: both RRSIGs of www A have the key tag 19347" "$(sg_sig "$T/out/twin.test.zone" www A tag | tr '\n' ' ')" "19347 19347 "
+    # the first key is withdrawn (its row is deleted): its signatures go, and the other key has one signature per RRset, the one it had
+    dbq "DELETE FROM cryptokeys WHERE id = (SELECT min(id) FROM cryptokeys WHERE domain_id = (SELECT id FROM domains WHERE name = 'twin.test'))" > /dev/null
+    sg_due_now twin.test
+    sg_eq_signed twin.test 1 "signed after the first key is withdrawn (one DNSKEY, one RRSIG of www A)" 1
+    sg_verify twin.test
+    sg_has "twin.test: the RRSIG of www A that stays is the one the other key made" "$www0" "$(grep '^www RRSIG A ' "$T/out/twin.test.zone" | cut -d' ' -f 11- | cut -c1-40)"
+    sg_eq "twin.test: no RRset has two RRSIGs" "$(awk '{ for (i = 2; i < NF; i++) if ($i == "RRSIG" && $(i + 7) == 19347) { print $1, $(i + 1); next } }' "$T/out/twin.test.zone" | sort | uniq -d | wc -l | tr -d ' ')" 0
+    # (validity 60 s) the first key is published only: the good signatures it made stay, and go when they are due: they are not left to expire in the zone
+    dbq "UPDATE cryptokeys SET active = $SG_FALSE WHERE id = (SELECT min(id) FROM cryptokeys WHERE domain_id = (SELECT id FROM domains WHERE name = 'twinfast.test'))" > /dev/null
+    sg_eq "twinfast.test: one key active, two published" "$(sg_keys twinfast.test)" "2 2 1"
+    sg_eq_signed twinfast.test 2 "the signature of the key that is published only goes when it is due (two DNSKEYs, one RRSIG of www A)" 1
+    sg_verify twinfast.test
+    sg_eq "twin.test, twinfast.test: no failure" "$(sg_state twin.test "attempts || '|' || coalesce(last_error, '-')") $(sg_state twinfast.test "attempts || '|' || coalesce(last_error, '-')")" "0|- 0|-"
+}
+
+# --- phase M: from a CSK to a KSK and a ZSK of another algorithm (RFC 6781 section 4.1.4) ----------------------------------------------------
+# While both algorithms are there every RRset has a signature of each (RFC 4035 section 2.2), also a new one, and the zone goes on being signed when names come and go: roll.test has NSEC3, a name with
+# empty non-terminals (a.b.c) and a ZONEMD (zonemd = sha384), rollopt.test NSEC3 with opt-out.  When the rollover has ended each RRset has one signature.
+sg_algs() { awk -v o="$2" -v t="$3" '$1 == o { for (i = 2; i < NF; i++) if ($i == "RRSIG" && $(i + 1) == t) { print $(i + 2); next } }' "$T/out/$1.zone" | sort -n | tr '\n' ' '; }
+sg_roll_algs() {    # ZONE WANTED (the algorithms of the signatures of one key each, one line) RRSET...: each RRset has a signature of each wanted algorithm
+    _z=$1; _w=$2; shift 2
+    for r in "$@"; do sg_eq "$_z: $r is signed with $_w" "$(sg_algs $_z $r | tr ' ' '\n' | sort -nu | tr '\n' ' ' | sed 's/^ *//; s/ *$//')" "$_w"; done
+}
+sg_roll_run() {     # ZONE LABEL: the zone is due, signed, exported
+    s0=$(sg_state $1 signed_serial)
+    sg_due_now $1
+    sg_wait 60 "$1: $2" '[ "$(sg_state '$1' signed_serial)" != "'"$s0"'" ] && [ "$(sg_state '$1' attempts)" = 0 ]'
+    sg_export $1
+}
+# the RRSIG rows of a zone with their ids, without those of the SOA and ZONEMD RRsets, which change in every run
+sg_sig_rows() { dbq "SELECT id || ' ' || name || ' ' || content FROM records WHERE type = 'RRSIG' AND content NOT LIKE 'SOA %' AND content NOT LIKE 'ZONEMD %' AND content NOT LIKE 'TYPE63 %' AND domain_id = (SELECT id FROM domains WHERE name = '$1') ORDER BY id"; }
+sg_phase_algorithm_change() {
+    echo "== M: a CSK of algorithm 13 is replaced by a KSK and a ZSK of algorithm 15, names come and go"
+    for z in roll.test rollopt.test; do
+        zmd=; [ $z = roll.test ] && zmd="@ ZONEMD"
+        sg_zone $z 1; sed 's/^\$TTL 300/$TTL 5/' "$T/z/$z.zone" > "$T/z/roll.part"; cat "$T/z/roll.part" > "$T/z/$z.zone"; sg_import $z "$T/z/$z.zone"     # (a TTL that the test can wait for)
+        sg_request $z enable 13 csk nsec3
+        sg_wait 60 "$z: signed with a CSK of algorithm 13" '[ "$(sg_req_state '$z')" = done ]'
+        old=$(dbq "SELECT id FROM cryptokeys WHERE domain_id = (SELECT id FROM domains WHERE name = '$z')")
+        sg_request $z add 15 ksk
+        sg_wait 60 "$z: a KSK of algorithm 15 is added" '[ "$(sg_req_state '$z')" = done ]'
+        sg_request $z add 15 zsk
+        sg_wait 60 "$z: a ZSK of algorithm 15 is added" '[ "$(sg_req_state '$z')" = done ]'
+        sg_wait 60 "$z: signed with the three keys (three DNSKEYs)" 'sg_try_export '$z'; [ "$(sg_ndnskey '$z')" = 3 ]'
+        for run in 1 2 3; do
+            printf '$ORIGIN %s.\n$TTL 300\nn%s IN A 192.0.2.%s\nd%s.e%s.f IN A 192.0.2.%s\nsub%s IN NS ns.other.example.\n' $z $run $((100 + run)) $run $run $((110 + run)) $run > "$T/z/roll.part"; chmod 644 "$T/z/roll.part"
+            [ $run = 3 ] && dbq "DELETE FROM records WHERE name IN ('n1.$z', 'd1.e1.f.$z', 'sub1.$z')" > /dev/null
+            sg_import $z "$T/z/roll.part" --mode merge
+            sg_roll_run $z "signed with new names$([ $run = 3 ] && echo ' and without old ones') (run $run)"
+            sg_roll_algs $z "13 15" "@ SOA" "@ DNSKEY" "@ NS" "www A" "n$run A" "d$run.e$run.f A"
+            [ -n "$zmd" ] && sg_roll_algs $z "13 15" "$zmd"
+            if [ $run = 3 ]; then sg_eq "$z: the names that were taken out are gone" "$(grep -c '^n1 \|^d1\.e1\.f ' "$T/out/$z.zone")" 0; fi
+        done
+        sg_verify $z
+        # the old CSK is made inactive before it is deleted: it goes on signing, with a warning, and the zone stays complete
+        dbq "UPDATE cryptokeys SET active = $SG_FALSE WHERE id = $old" > /dev/null
+        sg_roll_run $z "signed with the old CSK published only"
+        sg_roll_algs $z "13 15" "@ SOA" "@ DNSKEY" "www A"
+        # (the state row and the log line are written after the signature: waited for)
+        sg_wait 10 "$z: ...with a warning in the state (the WebAdmin shows it), which is no error" 'sg_state '$z' "coalesce(last_error, '"'-'"') || '"'|'"' || last_warning" | grep -q "^-|no key of algorithm 13 .* go on signing until they are deleted"'
+        sg_wait 10 "$z: ...and in the log" 'grep -q "'$z': no key of algorithm 13 .* go on signing until they are deleted" "$SG_LOG"'
+        sg_verify $z
+        dbq "DELETE FROM cryptokeys WHERE id = $old" > /dev/null
+        sg_due_now $z
+        sg_wait 60 "$z: signed after the CSK is removed (two DNSKEYs)" 'sg_try_export '$z'; [ "$(sg_ndnskey '$z')" = 2 ]'
+        sg_wait 10 "$z: the warning is gone" '[ "$(sg_state '$z' "coalesce(last_warning, '"'-'"')")" = - ]'
+        sleep 6                                                              # (the TTL of the DNSKEY RRset: until then the signatures of the KSK stay)
+        sg_roll_run $z "signed when the TTL of the DNSKEY RRset has passed"
+        sg_verify $z split
+        sg_eq "$z: the rollover has ended: no RRset has two signatures" "$(awk '{ for (i = 2; i < NF; i++) if ($i == "RRSIG") { print $1, $(i + 1); next } }' "$T/out/$z.zone" | sort | uniq -d | wc -l | tr -d ' ')" 0
+        sg_roll_algs $z 15 "@ SOA" "@ DNSKEY" "www A" "n3 A"
+        # a run over a zone that has not changed writes the SOA, its signature (and those of the ZONEMD) and nothing else: also the signatures over the NSEC3 RRs of empty non-terminals stay
+        rows0=$(sg_sig_rows $z)
+        sg_roll_run $z "signed once more, nothing has changed"
+        sg_eq "$z: ...every other RRSIG row is the one it was ($(printf '%s\n' "$rows0" | wc -l | tr -d ' ') rows)" "$(sg_sig_rows $z)" "$rows0"
+        # a name with empty non-terminals of its own is taken out: the signatures over their NSEC3 RRs go, the zone is signed and verifies, and the next run changes nothing again
+        dbq "DELETE FROM records WHERE name = 'd3.e3.f.$z'" > /dev/null
+        sg_roll_run $z "signed without d3.e3.f"
+        sg_verify $z split
+        rows1=$(sg_sig_rows $z)
+        if [ "$(printf '%s\n' "$rows1" | wc -l)" -lt "$(printf '%s\n' "$rows0" | wc -l)" ]; then pass "$z: fewer RRSIG rows than before"; else fail "$z: no RRSIG row is gone"; fi
+        sg_roll_run $z "signed once more after that"
+        sg_eq "$z: ...every other RRSIG row is the one it was" "$(sg_sig_rows $z)" "$rows1"
+        sg_eq "$z: no failure" "$(sg_state $z "attempts || '|' || coalesce(last_error, '-')")" "0|-"
+    done
+}
+
 # --- phase H: a broken key: the zone keeps its last good data ---------------------------------------------------------------------------------
 sg_phase_broken_key() {
     echo "== H: a broken key: failed, the old data stays, the work directory is empty, no key material in the log"

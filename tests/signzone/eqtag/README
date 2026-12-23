@@ -1,0 +1,9 @@
+Test vectors: pairs of keys of example.com. whose key tags are the same (RFC 4034 appendix B: a key tag does not name a key).  They sign nothing but the zones of the tests.
+Used by tests/test_zone_sign.c (test_same_tag, test_same_tag_resign), tests/run_signzone_eqtag_bind_test.sh and tests/lib/signer_lib.sh.  Each pair has the keys a and b, in directories of their own: the file names are the same.
+
+  kz    a is a KSK (257), b is a ZSK (256)          (ed25519 and ecdsa)
+  zz    two ZSKs                                    (ed25519 and ecdsa)
+  kk    two KSKs                                    (ed25519 and ecdsa)
+  rk    a KSK and a KSK: the key tag of a once it is revoked (flags 385, RFC 5011 section 2.1) is that of b
+  rz    a KSK and a ZSK, the same way
+  zrz   a ZSK and a ZSK, the same way (flags 384)

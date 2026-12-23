@@ -1,4 +1,4 @@
-.TH KARIDNS\-ZONE 8 "2026-12-21" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-ZONE 8 "2026-12-24" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-zone.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-zone \- writes a zone file into a PowerDNS 5.1 database (\fBimport\fR)
@@ -842,8 +842,10 @@ RRset that changed has a signature that no longer verifies, and is signed again;
 a chain record that changed or is new is signed, one that is gone loses its
 signature) and makes the chain again; \fBimport \-\-signer\fR then writes only
 the rows that differ. A signature over a chain record is exported only while its
-owner is still a name of the zone (NSEC) or its hash is still the
-\fBordername\fR of a row (NSEC3): the signature of a name that is gone would be
+owner is still a name of the zone (NSEC), or its hash is still the
+\fBordername\fR of a row or that of an empty non-terminal above such a row
+(NSEC3; the empty non-terminals since 0.8: before, their signatures were made
+and written again in every run): the signature of a name that is gone would be
 an orphan that the reader refuses. Sign this text with \fBdnssec\-signzone
 \-u\fR (the signer does): without \fB\-u\fR the old chain is kept as it is and a
 name that is new has no chain record. The text is the data of the database as it
