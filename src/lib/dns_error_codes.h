@@ -1,0 +1,76 @@
+/*
+ * dns_error_codes.h - the error codes of the server's log: "[Prefix] (code) text" (X-macro list, one code per line; docs/errors.md says what to do).
+ *
+ *   X (ID, "area.subject[.detail]", "levels", calls, "Prefix ...", "one-line description")
+ *
+ * levels: the severities of its lines: 'C' critical, 'E' error, 'W' warning.  calls: how many messages in src/ have it (a code that is lost or
+ * mistyped at one of its calls changes the number).  Prefix: the prefixes its lines have.
+ *
+ * Only messages an operator has to act on, or wants to be alerted to, have a code; not every warning has one.  The code is written in the format
+ * string of the call, so a grep for it finds the places; tests/check_error_codes.pl compares the calls, this table and docs/errors.md.
+ *
+ * Rules (as for the codes of karicheck, dns_diag_codes.h, with which they share no name):
+ *  - A code names the problem, not the text: one code may have several texts, and a text may change without its code.
+ *  - A code is never renamed and never reused for another problem once released.
+ *  - A line that says the problem is over has no code.
+ *  - ID is the name in capitals with '.' and '-' written as '_'.  One entry per line, in this form.
+ */
+
+/* ---- the start ---- */
+X (START_CONFIG, "start.config", "E", 14, "Config Startup", "the configuration file cannot be read, has an error, or asks for something this start cannot do")
+X (START_BIND, "start.bind", "CE", 6, "Startup Backend Frontend", "an address of listen-on, or a source address of transfers or NOTIFY, cannot be bound")
+X (START_CONTROL_SOCKET, "start.control-socket", "E", 4, "Startup", "the control socket cannot be made or given to its group")
+X (START_RUNNING, "start.running", "E", 2, "Startup", "another server uses the same PID file or control socket")
+X (START_IDENTITY, "start.identity", "E", 5, "Config Broker Frontend Backend", "the user or group to run as is missing, not usable, or could not be changed to")
+X (START_DIRECTORY, "start.directory", "E", 8, "Startup", "the PID file cannot be opened, or its directory or that of the control socket is not writable or not safe to use as root")
+X (START_SANDBOX, "start.sandbox", "CE", 9, "Backend Sandbox Store DB Plugin dnstap", "Capsicum is not available, or a descriptor or process could not be limited")
+
+/* ---- the configuration and the log ---- */
+X (CONF_RELOAD_FAILED, "conf.reload.failed", "E", 4, "Config", "a new configuration was refused; the one before stays in force")
+X (CONF_RELOAD_RESTART_NEEDED, "conf.reload.restart-needed", "W", 1, "Config", "a reload changed settings that take effect only after a restart")
+X (LOG_OPEN, "log.open", "E", 4, "Logging Startup", "a log file cannot be opened, at a start, a reload or after a rotation, or is not safe to use")
+
+/* ---- the processes ---- */
+X (PROC_DIED, "proc.died", "C", 2, "Manager", "a process of the server ended by itself or was killed; the server stops")
+X (PROC_CRASHED, "proc.crashed", "CW", 3, "Manager", "a process of the server crashed; the line says where its crash record is, or why there is none")
+X (PROC_THREAD_LOST, "proc.thread-lost", "CE", 3, "Backend Frontend", "a worker or router could no longer wait for its events and gave up")
+X (PROC_RESTART_SCHEDULED, "proc.restart.scheduled", "W", 1, "Manager", "restart-on-crash starts the server again after a crash")
+X (PROC_RESTART_GAVE_UP, "proc.restart.gave-up", "C", 3, "Manager", "restart-on-crash does not start the server again: it stays down")
+
+/* ---- the zones of the configuration ---- */
+X (ZONE_LOAD_FAILED, "zone.load.failed", "E", 2, "Startup Config", "the summary of a start or a reload: some zones did not load")
+X (ZONE_LOAD_READ, "zone.load.read", "E", 1, "Zone", "a zone file cannot be read")
+X (ZONE_LOAD_PARSE, "zone.load.parse", "E", 7, "Zone", "a zone file has an error in its syntax or data")
+X (ZONE_LOAD_LIMIT, "zone.load.limit", "E", 3, "Zone", "a zone is over max-records, max-records-per-type, max-types-per-name or max-zone-ttl")
+X (ZONE_LOAD_MEMORY, "zone.load.memory", "E", 9, "Zone ZoneLoader", "a zone could not be built, usually for want of memory")
+X (ZONE_EXPIRED, "zone.expired", "EW", 4, "Zone", "a secondary zone is past its SOA EXPIRE; the word after secondary-expired: says what happened")
+X (CATALOG_BROKEN, "catalog.broken", "E", 5, "Catalog", "a catalog zone breaks a rule of RFC 9432 and is not processed; the member zones stay as they were")
+
+/* ---- the database ---- */
+X (DB_SOURCE_FAILED, "db.source.failed", "EW", 2, "DB", "the database cannot be reached or read")
+X (DB_STARTING, "db.starting", "W", 1, "DB", "the first load of the database has not ended after a minute")
+X (DB_QUERIES_DROPPED, "db.queries.dropped", "W", 3, "DB", "queries got no answer because their zones could not be read from the database in time")
+X (DB_ZONE_REJECTED, "db.zone.rejected", "EW", 4, "DB", "a zone of the database is refused")
+X (DB_MEMORY, "db.memory", "CEW", 6, "DB", "the database zones do not fit in memory-limit or in the RAM")
+X (DB_SIGNER_STUCK, "db.signer.stuck", "W", 1, "DB", "zones have waited for karidns-signer too long; the version it signed last is served")
+X (DB_LOADER_STOPPED, "db.loader.stopped", "E", 2, "Manager", "the database loader ended with an error or was killed; it is started again")
+X (DB_LOADER_UNUSABLE, "db.loader.unusable", "E", 8, "Manager DB", "the database loader cannot be started, or cannot be used by this server")
+
+/* ---- the zone store ---- */
+X (STORE_OPEN, "store.open", "CEW", 5, "Startup Store", "the zone store could not be opened: it was made again or is not used, or the start is refused")
+X (STORE_WRITE, "store.write", "EW", 16, "Store DB", "a write to the zone store, or a delete in it, failed")
+X (STORE_FULL, "store.full", "EW", 6, "Store", "the zone store, or the file system it is on, is full or nearly full")
+X (STORE_DAMAGED, "store.damaged", "W", 6, "Store", "a stored zone is damaged; it is read from the database or transferred again")
+X (STORE_DELETE_GUARD, "store.delete-guard", "E", 1, "Store", "the database suddenly lists far fewer zones; none was deleted")
+
+/* ---- transfers and NOTIFY ---- */
+X (XFR_FAILED, "xfr.failed", "EW", 2, "AXFR", "a secondary zone could not be transferred from its primaries")
+X (XFR_TSIG, "xfr.tsig", "EW", 7, "AXFR", "an answer of a primary has no valid TSIG, or the primary refused ours")
+X (XFR_LIMIT, "xfr.limit", "E", 5, "AXFR", "a transfer was given up: too slow, too many bytes or too many records")
+X (NOTIFY_FAILED, "notify.failed", "EW", 6, "Notify Frontend", "a NOTIFY could not be sent or was refused by its receiver")
+
+/* ---- the control channel, program zones, alerts ---- */
+X (CTL_AUTH, "ctl.auth", "E", 1, "Control", "a control connection did not authenticate")
+X (PROGRAM_START, "program.start", "CE", 6, "Plugin", "the program of a program zone was not started")
+X (PROGRAM_ENDED, "program.ended", "CW", 5, "Plugin", "the program of a program zone ended or no longer answers; it is started again")
+X (ALERT_RAISED, "alert.raised", "W", 1, "Control", "a limit of an alerts block was passed")

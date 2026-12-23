@@ -61,7 +61,7 @@ static bool path_has_dotdot_component(const char *p) {
  * allows all of them).  A file opened through a directory fd inherits the list.  ENOSYS (no CAPABILITY_MODE in the kernel) is not a failure. */
 static void limit_fd_fcntls(int fd, uint32_t fcntls, const char *what) {
   if (cap_fcntls_limit(fd, fcntls) == 0 || errno == ENOSYS) return;
-  syslog(LOG_ERR, "[Sandbox] cap_fcntls_limit(%s, fd %d) failed: %s; the descriptor allows all fcntl commands", what, fd, strerror(errno));
+  syslog(LOG_ERR, "[Sandbox] (start.sandbox) cap_fcntls_limit(%s, fd %d) failed: %s; the descriptor allows all fcntl commands", what, fd, strerror(errno));
 }
 
 /* The cache key of a directory path: trailing slashes cut ("/var/dns/" and "/var/dns" are one directory, and a root registered as
@@ -262,7 +262,7 @@ bool dir_fd_cache_add_root(const char *dirpath) {
 bool limit_fd_rights(int fd, const cap_rights_t *rights, const char *what) {
   if (cap_rights_limit(fd, rights) == 0 || errno == ENOSYS) return true;
   int e = errno;
-  syslog(LOG_ERR, "[Sandbox] cap_rights_limit(%s, fd %d) failed: %s; the descriptor keeps its wider rights", what, fd, strerror(e));
+  syslog(LOG_ERR, "[Sandbox] (start.sandbox) cap_rights_limit(%s, fd %d) failed: %s; the descriptor keeps its wider rights", what, fd, strerror(e));
   errno = e;
   return false;
 }
@@ -422,14 +422,14 @@ void enter_capsicum_sandbox(void) {
       if (errno == ENOSYS) {
         /* O-02: カーネルに CAPABILITY_MODE が無い。サンドボックスなしで動き続けることを
          * 運用者が見落とさないよう LOG_CRIT で記録する (起動は続ける)。 */
-        syslog(LOG_CRIT, "[Backend] Capsicum is not available in this kernel (cap_enter: ENOSYS); "
+        syslog(LOG_CRIT, "[Backend] (start.sandbox) Capsicum is not available in this kernel (cap_enter: ENOSYS); "
                          "running WITHOUT the capability-mode sandbox");
         fprintf(stderr, "[CRITICAL] [Backend] Capsicum is not available in this kernel (cap_enter: ENOSYS); "
                         "running WITHOUT the capability-mode sandbox\n");
         return;
       }
       int cap_errno = errno;
-      syslog(LOG_ERR, "[Backend] cap_enter failed: %s; aborting startup", strerror(cap_errno));
+      syslog(LOG_ERR, "[Backend] (start.sandbox) cap_enter failed: %s; aborting startup", strerror(cap_errno));
       fprintf(stderr, "[ERROR] [Backend] cap_enter failed: %s; aborting startup\n", strerror(cap_errno));
       backend_exit(EXIT_FAILURE);
     }
