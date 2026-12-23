@@ -134,7 +134,7 @@ test('statusData and driftOf: serial, content and missing; a server that did not
   const of = (id, rows, over) => ({ id, ...statusData({ rows, ...over }) });
   const a = of('a', [{ zone: 'one.test', serial: 1, digest: 'AA' }, { zone: 'two.test', serial: 2, digest: 'x' }, { zone: 'v.test', view: 'in', serial: 1 }]);
   const b = of('b', [{ zone: 'ONE.test.', serial: 1, digest: 'aa' }, { zone: 'two.test', serial: 2, digest: 'y' }, { zone: 'v.test', view: 'in', serial: 9 }]);
-  const c = of('c', [{ zone: 'one.test', serial: 1 }], { next_cursor: 'AAA=' });
+  const c = of('c', [{ zone: 'one.test', serial: 1 }], { whole: false });
   const d = driftOf([a, b, c]);
   assert.deepEqual([d.zones, d.in_sync, d.differing, d.truncated, d.complete, driftOf([a, b]).complete], [3, 1, 2, false, false, true]);
   assert.deepEqual(d.drift.map((x) => [x.zone, x.view, x.kinds, x.missing_on]), [['two.test', null, ['content'], []], ['v.test', 'in', ['serial'], []]]);
@@ -299,6 +299,49 @@ test('the action of a client that went away while it waited is not run later (ov
   }
 });
 
+test('servers that do not answer do not keep the others from their turn, in the polling and in the stream', async () => {
+  // (time in 1/100: 10 s for a server that does not answer, 40 s for a round; six are asked at a time)
+  const answer = async (s) => { if (s.id.startsWith('ok')) return good(1); await new Promise((r) => { setTimeout(r, 100); }); return { ok: false, code: 'no-answer' }; };
+  const d = await start({ answer });
+  try {
+    d.app.fleet.startMs = 400;
+    d.app.fleet.secondMs = 2;
+    const ids = [...Array.from({ length: 40 }, (_, i) => `silent${i}`), ...Array.from({ length: 10 }, (_, i) => `ok${i}`)];
+    const { sealed } = (await d.as('POST', '/fleet/seal', { servers: ids.map((id) => server(id)) })).body;
+    const good10 = (doc) => doc.servers.filter((s) => s.ok).length;
+    const rounds = [];
+    const silent = new Set();
+    for (let i = 0; i < 12 && !(silent.size === 40 && rounds.at(-1) === 10); i++) {
+      const { body } = await d.as('POST', '/fleet/status', { sealed });
+      assert.deepEqual(body.servers.map((s) => s.id), ids, 'the answer keeps the order of the list');
+      rounds.push(good10(body));
+      for (const s of body.servers) if (s.code === 'no-answer') silent.add(s.id);
+    }
+    assert.deepEqual([rounds.at(-1), silent.size], [10, 40], `${rounds}; ${silent.size}`);
+    // a stream does not wait for them all before it says something
+    d.app.fleet.asked.clear();
+    const s = events(await d.raw('POST', '/fleet/stream', { body: { sealed, interval: 5 }, cookie: d.s.cookie, csrf: d.s.csrf }));
+    await until(() => s.got.length > 0);
+    const first = s.got[0][1].servers.map((x) => x.code);
+    assert.ok(first.includes('no-answer') && first.includes('aborted'), 'what is known when the time of the round is over');
+    await until(() => s.got.some(([e, doc]) => e === 'status' && good10(doc) === 10), 2000);
+  } finally {
+    await d.close();
+  }
+});
+
+test('the times of the questions are kept in their order and not for ever', async () => {
+  const f = new Fleet({ sealer: new Sealer(KEY), adapter: { call: async () => good(1) } });
+  f.shareMs = 0;
+  const [a, b] = serverList([server('a'), server('b')]);
+  f.asked.set('old', { at: performance.now() - 3700000, quick: true });
+  await f.status([a]);
+  await f.status([b]);
+  await new Promise((r) => { setTimeout(r, 5); });
+  await f.status([a]);
+  assert.deepEqual([f.asked.size, [...f.asked.values()].every((x) => x.quick), [...f.asked.values()][0].at < [...f.asked.values()][1].at], [2, true, true]);
+});
+
 test('POST /fleet/status answers in time with what it knows, whatever the servers do', async () => {
   const { calls, adapter } = slowAdapter();
   const d = await start({ answer: (s, command, args, o) => (s.id === 'up' ? good(1) : adapter.call(s, command, args, o)) });
@@ -418,6 +461,23 @@ setTimeout(() => { say({ id: line.id, op: line.op, status: 'lost', text: profile
   }
 });
 
+test('karidns-ctrl as a real program: two servers with 300 zones in three pages are compared whole', async () => {
+  const c = realCtrl(`const say = (o) => console.log(JSON.stringify(o));
+const { addr } = JSON.parse(fs.readFileSync(3, 'utf8'));
+for (const { id, op, all, limit } of fs.readFileSync(0, 'utf8').trim().split('\\n').map((l) => JSON.parse(l))) {
+  if (op !== 'obspage') { say({ id, op, status: 'ok', data: { state: 'ready' } }); continue; }
+  const rows = Array.from({ length: 300 }, (_, i) => ({ zone: 'z' + i + '.test', view: 'default', serial: i === 299 ? Number(addr.split(':')[1]) : 1 })).slice(0, limit);
+  for (let n = 0; n < (all ? rows.length : 128); n += 128) say({ id, op, status: 'ok', data: { rows: rows.slice(n, n + 128) }, ...(all && n + 128 < rows.length ? { more: true } : {}) });
+}`);
+  try {
+    const f = new Fleet({ sealer: new Sealer(KEY), adapter: c.adapter });
+    const { servers, agreement: a } = await f.status(serverList([server('a'), server('b')]));
+    assert.deepEqual([servers.map((s) => [s.zones, s.zones_complete, s.alerts]), a.complete, a.zones, a.in_sync, a.drift.map((x) => x.zone)], [[[300, true, []], [300, true, []]], true, 300, 299, ['z299.test']]);
+  } finally {
+    rmDir(c.dir);
+  }
+});
+
 test('the adapter of karidns-ctrl: the address and the key go to its descriptor 3 only; what its answers become', async () => {
   const [s] = serverList([server('ns1')]);
   const { argv, input, fd3 } = ctrlInvocation(s, [{ op: 'reload' }], { stateDir: '/k/ctrl', timeoutMs: 10000 });
@@ -447,7 +507,10 @@ test('the adapter of karidns-ctrl: the address and the key go to its descriptor 
   assert.deepEqual(await call('reload'), { ok: false, code: 'denied', message: 'no right' });
   // what the program did not say, or not in words of the contract, is not known; only status 2 and 9 say that nothing was sent
   const odd = lines({ id: '1', status: 'done' });
-  for (const [r, want] of [[exit(9), 'no-answer'], [exit(9, { stdout: lines({ id: '1', status: 'no-answer', text: 'x' }) }), 'no-answer'], [exit(2), 'error'], [exit(null, { timedOut: true }), 'lost'], [exit(0, { truncated: true }), 'lost'],
+  const done = lines({ id: '1', status: 'ok', text: 'reloaded' });
+  answer = exit(2, { stdout: done });
+  assert.deepEqual(await call('reload'), { ok: true, code: 'ok', message: 'reloaded' }, 'status 2 after the sending takes nothing back');
+  for (const [r, want] of [[exit(2, { stdout: '\n' }), 'error'], [exit(2, { stdout: lines({ id: '7', status: 'ok' }) }), 'lost'], [exit(9), 'no-answer'], [exit(9, { stdout: lines({ id: '1', status: 'no-answer', text: 'x' }) }), 'no-answer'], [exit(2), 'error'], [exit(null, { timedOut: true }), 'lost'], [exit(0, { truncated: true }), 'lost'],
     [exit(null, { signal: 'SIGSEGV' }), 'lost'], [exit(0), 'lost'], [exit(0, { stdout: odd }), 'lost'], [exit(1, { stdout: lines({ id: '1', status: 'timeout' }) }), 'timeout'], [exit(1, { stdout: lines({ id: '1', status: 'not-found' }) }), 'not-found']]) {
     answer = r;
     for (const command of ['reload', 'status']) assert.deepEqual([(await call(command)).ok, (await call(command)).code], [false, want]);
@@ -459,9 +522,19 @@ test('the adapter of karidns-ctrl: the address and the key go to its descriptor 
   answer = exit(0, { stdout: lines(...said) });
   let r = await call('status');
   assert.deepEqual(ops().map((o) => o.op), ['status', 'store', 'dbstatus', 'obspage'], 'one run, one handshake');
-  assert.deepEqual([r.data.status.version, r.data.status.db, r.data.store.state, r.data.alerts, r.data.rows.length, r.data.next_cursor], ['0.8.0', 'starting', 'ready', [], 2, undefined]);
+  assert.deepEqual(ops()[3], { id: '4', op: 'obspage', all: true, limit: 10000 });
+  assert.deepEqual([r.data.status.version, r.data.status.db, r.data.store.state, r.data.alerts, r.data.rows.length, r.data.whole], ['0.8.0', 'starting', 'ready', [], 2, true]);
   answer = exit(0, { stdout: lines(...said.slice(0, 3), { ...said[3], data: { rows: zones(1), next_cursor: 'AAA=' } }) });
-  assert.equal(statusData((await call('status')).data).complete, false, 'there are more zones than this page');
+  assert.equal(statusData((await call('status')).data).complete, false, 'there are more zones: a limit stopped the pages');
+  // several pages: one line each, `more` on all but the last; other answers may come in between
+  const page = (over, ...rows) => ({ ...said[3], data: { rows: rows.map((zone) => ({ zone, serial: 1 })) }, ...over });
+  const paged = async (...ls) => { answer = exit(0, { stdout: lines(...ls) }); const { data } = await call('status'); return [data.rows?.map((z) => z.zone), statusData(data).complete, data.alerts]; };
+  assert.deepEqual(await paged(page({ more: true }, 'a', 'b'), said[0], page({ more: true }, 'c'), said[1], said[2], page({}, 'd')), [['a', 'b', 'c', 'd'], true, []]);
+  assert.deepEqual(await paged(...said.slice(0, 3), page({ more: true }, 'a'), page({})), [['a'], true, []], 'the last page may be empty');
+  assert.deepEqual(await paged(...said.slice(0, 3), page({ more: true }, 'a')), [['a'], false, ['the list of zones ended early (lost)']]);
+  assert.deepEqual(await paged(...said.slice(0, 3), page({ more: true }, 'a'), { id: '4', op: 'obspage', status: 'precondition' }), [['a'], false, ['the list of zones ended early (precondition)']]);
+  assert.deepEqual(await paged(...said.slice(0, 3), page({ more: true, data: { zones: [] } }), page({}, 'b')), [['b'], false, []], 'a page that is not understood is missing');
+  assert.deepEqual(await paged(...said.slice(0, 3), { id: '4', status: 'ok' }), [undefined, false, ['no answer that can be read to obspage']]);
   answer = exit(1, { stdout: lines({ id: '1', status: 'ok' }, { id: '2', status: 'denied' }) });
   r = await call('status');
   assert.deepEqual([r.data.store, r.data.alerts.length, r.data.rows], [null, 3, undefined]);

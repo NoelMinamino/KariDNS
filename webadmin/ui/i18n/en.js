@@ -979,6 +979,7 @@ export default {
   'api.database-unavailable': 'The database cannot be reached. Try again in a moment.',
   'api.seal-invalid': 'This list was not sealed by this service, or it was changed.',
   'api.fleet-unavailable': 'This host cannot reach any server: karidns-ctrl is not installed or cannot be run.',
+  'api.not-saved': 'This browser could not save the list, so nothing was changed. It may be out of space, or keep nothing in this window.',
   'api.list-changed': 'Another tab changed the list in the meantime. This is its state now: look at it and try again.',
   'api.reload-failed': 'The change was saved, but the servers could not be told to reload.',
   'api.internal': 'The service had an internal error.',

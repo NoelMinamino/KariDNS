@@ -99,7 +99,7 @@ sh packaging/freebsd/build_webadmin_pkg.sh "" ./dist
 sh packaging/freebsd/build_tools_pkg.sh "" ./dist
 ```
 
-The scripts are the ones of the amd64 build; the ABI in the file names comes from `pkg config ABI` (`pkg_abi` in `packaging/freebsd/pkg_files.sh`, which spells the machine `aarch64`, not `arm64`), so the six files are `karidns-X.Y.Z-FreeBSD-15-aarch64.pkg`, `karidns-sqlite3-...`, `karidns-postgresql-...`, `karidns-db-...`, `karidns-signer-...` and `karidns-webadmin-...`. Check that every file name ends in `-FreeBSD-15-aarch64.pkg` and that `pkg info -F FILE` shows `Architecture: FreeBSD:15:aarch64`. Then download the draft release's `SHA256SUMS.txt`, append the new checksums and attach everything (the draft stays a draft until all are there):
+The scripts are the ones of the amd64 build; the ABI in the file names comes from `pkg config ABI` (`pkg_abi` in `packaging/freebsd/pkg_files.sh`, which spells the machine `aarch64`, not `arm64`), so the seven files are `karidns-X.Y.Z-FreeBSD-15-aarch64.pkg`, `karidns-sqlite3-...`, `karidns-postgresql-...`, `karidns-db-...`, `karidns-signer-...`, `karidns-webadmin-...` and `karidns-tools-...`. Check that every file name ends in `-FreeBSD-15-aarch64.pkg` and that `pkg info -F FILE` shows `Architecture: FreeBSD:15:aarch64`. Then download the draft release's `SHA256SUMS.txt`, append the new checksums and attach everything (the draft stays a draft until all are there):
 
 ```sh
 gh release download vX.Y.Z -p SHA256SUMS.txt

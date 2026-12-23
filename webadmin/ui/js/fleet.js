@@ -12,6 +12,12 @@ const done = (request) => new Promise((resolve, reject) => {
   request.onerror = () => reject(request.error);
 });
 
+// The end of a transaction: only then a value is kept.  A write that went well can still be lost with its transaction (the disk is full).
+const committed = (transaction) => new Promise((resolve, reject) => {
+  transaction.oncomplete = () => resolve();
+  transaction.onabort = () => reject(transaction.error ?? new Error('the transaction was given up'));
+});
+
 // the store: get(name) -> the text or null, put(name, text), swap(name, before, text) -> did it hold `before` (null: nothing)? Then it holds text (null: nothing) now; all in one
 // transaction, so that of two tabs only one can win.  names: 'servers', 'operator'
 export function createStore(indexedDB) {
@@ -31,11 +37,19 @@ export function createStore(indexedDB) {
   };
   return {
     get: async (name) => (await done((await table('readonly')).get(name))) ?? null,
-    put: async (name, text) => { await done((await table('readwrite')).put(text, name)); },
+    async put(name, text) {
+      const t = await table('readwrite');
+      const saved = committed(t.transaction);
+      t.put(text, name);
+      await saved;
+    },
     async swap(name, before, text) {
       const t = await table('readwrite');
+      const saved = committed(t.transaction);
+      saved.catch(() => {});                                           // (told below, unless the reading fails first)
       if (((await done(t.get(name))) ?? null) !== before) return false;
-      await done(text === null ? t.delete(name) : t.put(text, name));
+      if (text === null) t.delete(name); else t.put(text, name);
+      await saved;
       return true;
     },
   };
@@ -60,14 +74,16 @@ export async function readEvents(body, onEvent) {
 const TRIES = 3;
 const POLLS = 4;                                   // so many questions, then a stream is tried again
 const changed = () => new ApiProblem({ status: 0, code: 'list-changed' });
+const notSaved = () => { throw new ApiProblem({ status: 0, code: 'not-saved' }); };
 
 // api: createApi(); store: createStore(); timers, interval (seconds)
 // Every tab of the browser works on the one list of the store.  A tab replaces only the text it has read, never what another tab has saved since.
 export function createFleet({ api, store, timers, interval = 15 }) {
   let sealed = null;                               // the text of the store that this tab shows (or could not open): what it read for a change that failed is not it
-  // the text `before` of the store is replaced by the one of the answer r -> the servers, or undefined when another tab was faster
+  // the text `before` of the store is replaced by the one of the answer r (also by the same text: that it is still there is what counts) -> the servers, or undefined when
+  // another tab was faster
   const keep = async (before, r) => {
-    if (r.sealed !== before && !(await store.swap('servers', before, r.sealed))) return undefined;
+    if (!(await store.swap('servers', before, r.sealed).catch(notSaved))) return undefined;
     sealed = r.sealed;
     return r.servers;
   };
@@ -77,6 +93,7 @@ export function createFleet({ api, store, timers, interval = 15 }) {
       const text = await store.get('servers');
       const r = await make(text);
       if (r === null) return null;
+      if (r.sealed === text) return r.servers;                         // (opened and as it was: nothing to save)
       const servers = await keep(text, r);
       if (servers) return servers;
     }
@@ -93,7 +110,7 @@ export function createFleet({ api, store, timers, interval = 15 }) {
 
     // the list this browser keeps is thrown away: the way out when it does not open any more
     async discard() {
-      if (!(await store.swap('servers', sealed, null))) throw changed();
+      if (!(await store.swap('servers', sealed, null).catch(notSaved))) throw changed();
       sealed = null;
     },
 

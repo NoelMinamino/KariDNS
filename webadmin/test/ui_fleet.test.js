@@ -20,13 +20,37 @@ const FP = crypto.createHash('sha384').update(Buffer.alloc(2592, 7)).digest('hex
 const PORT = { ns1: 8001, ns2: 8002, odd: 8003 };
 const until = async (fn, what = 'it') => { for (let i = 0; i < 600; i++) { if (await fn()) return; await new Promise((r) => { setTimeout(r, 5); }); } assert.fail(`${what} did not happen`); };
 
-// IndexedDB as much as fleet.js uses: open with an upgrade, one store, get / put / delete; fail: the next open fails ('always': every one)
+// IndexedDB as much as fleet.js uses: open with an upgrade, one store, get / put / delete in transactions.  Those go one after the other; each lives as long as requests come
+// from the callbacks of the ones before, then it commits.  fail: the next open fails ('always': every one); full: a write is given up when its transaction would commit
 function fakeIdb() {
   const data = new Map();
   let made = false;
   const req = (fn) => { const r = {}; setImmediate(() => { try { r.result = fn(r); r.onsuccess?.(); } catch (e) { r.error = e; r.onerror?.(); } }); return r; };
-  const db = { createObjectStore: () => { made = true; }, transaction: () => ({ objectStore: () => ({ get: (k) => req(() => data.get(k)), put: (v, k) => req(() => { data.set(k, v); }), delete: (k) => req(() => { data.delete(k); }) }) }) };
-  const idb = { data, fail: false, open: () => req((r) => { if (idb.fail) { idb.fail = idb.fail === 'always' && 'always'; throw new Error('refused'); } r.result = db; if (!made) r.onupgradeneeded(); return db; }) };
+  const turn = () => new Promise((resolve) => { setImmediate(resolve); });
+  let tail = Promise.resolve();
+  const transaction = () => {
+    const tx = { error: null };
+    const asked = [];
+    let over = false;
+    let written = false;
+    const ask = (fn) => { if (over) throw new Error('TransactionInactiveError'); const r = {}; asked.push([r, fn]); return r; };
+    tail = tail.then(async () => {
+      const before = [...data];
+      await turn();
+      while (asked.length) { const [r, fn] = asked.shift(); r.result = fn(); r.onsuccess?.(); await turn(); }
+      over = true;
+      if (written && idb.full) {
+        data.clear();
+        for (const [k, v] of before) data.set(k, v);
+        tx.error = new Error('QuotaExceededError');
+        tx.onabort?.();
+      } else tx.oncomplete?.();
+    });
+    const table = { transaction: tx, get: (k) => ask(() => data.get(k)), put: (v, k) => ask(() => { written = true; data.set(k, v); }), delete: (k) => ask(() => { written = true; data.delete(k); }) };
+    return { objectStore: () => table };
+  };
+  const db = { createObjectStore: () => { made = true; }, transaction };
+  const idb = { data, fail: false, full: false, open: () => req((r) => { if (idb.fail) { idb.fail = idb.fail === 'always' && 'always'; throw new Error('refused'); } r.result = db; if (!made) r.onupgradeneeded(); return db; }) };
   return idb;
 }
 
@@ -101,6 +125,14 @@ test('the page: sign in, make a list, see the drift, act, remove, export, import
     assert.ok(ui.text().includes(`Fingerprint ${FP}`), 'the fingerprint of the key that was given');
     assert.match(ui.idb.data.get('servers'), /^kfs1\./);
     assert.ok(!JSON.stringify([...ui.idb.data]).includes('192.0.2.'), 'the browser holds nothing readable');
+    fillEntry(ui, 'BAD');
+    await ui.has(/The request was not valid/);
+    // a browser without space: told, and the page shows what it has
+    ui.idb.full = true;
+    fillEntry(ui, 'ns2');
+    await ui.has(/could not save the list, so nothing was changed/);
+    assert.ok(!/Name ns2/.test(ui.text()));
+    ui.idb.full = false;
     fillEntry(ui, 'BAD');
     await ui.has(/The request was not valid/);
     // the answers of the live view (one every 15 ms here) take nothing away from what the person has to read
@@ -311,6 +343,27 @@ test('two tabs: a change is made on the list as it is now, and nothing another t
   await assert.rejects(a.importText('{"sealed":"k[]"}'), { code: 'list-changed' }, 'an import replaces the list this tab shows, not one it has not seen');
   assert.equal((await a.open()).length, 1);
   assert.deepEqual([await a.importText('{"sealed":"k[]"}'), idb.data.get('servers')], [[], 'k[]']);
+  // the same file again, after another tab changed the list: it is saved again, not only shown
+  await b.open();
+  await b.change({ add: ['later'] });
+  await a.open();
+  await a.importText('{"sealed":"k[]"}');
+  await b.change({ add: ['later'] });
+  await assert.rejects(a.importText('{"sealed":"k[]"}'), { code: 'list-changed' });
+  await a.open();
+  assert.deepEqual([await a.importText('{"sealed":"k[]"}'), idb.data.get('servers')], [[], 'k[]']);
+  // both at the same moment: neither is lost
+  await b.open();
+  await Promise.all([a.change({ add: ['x'] }), b.change({ add: ['y'] })]);
+  assert.deepEqual(list(idb.data.get('servers')).sort(), ['x', 'y']);
+  // a save that is given up at its end (no space): an error, and the list is as it was
+  idb.full = true;
+  const had = idb.data.get('servers');
+  await assert.rejects(a.change({ add: ['z'] }), { code: 'not-saved' });
+  await a.open();
+  await assert.rejects(a.discard(), { code: 'not-saved' });
+  assert.equal(idb.data.get('servers'), had);
+  idb.full = false;
   // a list that is sealed again on the way, and one that was thrown away
   idb.data.set('servers', 'o["old"]');
   assert.deepEqual([await a.open(), idb.data.get('servers')], [['old'], 'k["old"]']);
@@ -398,4 +451,13 @@ test('the store: a value, none, an exchange, an open that fails once', async () 
   assert.equal(await s.swap('servers', 'y', null), true);
   assert.equal(await s.get('servers'), null);
   assert.equal(await s.swap('servers', null, 'z'), true);
+  // of several at the same moment one wins; a value is kept when the transaction is over, not before
+  const tabs = Array.from({ length: 5 }, () => createStore(idb));
+  assert.deepEqual((await Promise.all(tabs.map((x, i) => x.swap('servers', 'z', `w${i}`)))).filter(Boolean).length, 1);
+  idb.full = true;
+  await assert.rejects(s.put('servers', 'big'), /QuotaExceeded/);
+  await assert.rejects(s.swap('servers', await s.get('servers'), 'big'), /QuotaExceeded/);
+  assert.match(await s.get('servers'), /^w\d$/);
+  const quiet = createStore({ open: () => { const r = {}; setImmediate(() => { r.result = { transaction: () => { const t = { put() { setImmediate(() => t.transaction.onabort()); }, transaction: { error: null } }; return { objectStore: () => t }; } }; r.onsuccess(); }); return r; } });
+  await assert.rejects(quiet.put('servers', 'x'), /given up/);
 });
