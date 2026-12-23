@@ -19,6 +19,7 @@ Differences from 0.7.2.
   `karictl store`, `dbstatus`, `status` and `stats` say while the first fill of the store is not on disk, since when and what a crash goes back to; a last checkpoint of the fill that cannot be written is logged every 10 minutes with what is missing (0.7.x: once).
   A start that was killed while it made the store no longer leaves one that the next start calls damaged and moves to `aside.N`: it is made again when nothing was ever in it.
   A store directory whose superblock files are gone but whose other files hold data is moved to `aside.N` (0.7.x: overwritten).
+- The Backend's requests about the plugins come to the manager on a pipe, which carries nothing but octets (0.7.x: a unix socket): a Backend that misbehaves cannot hold it up.
 - A failed authentication on the control channel is logged as an error, as `named` does, with the user ID of the client and a limit on the lines a second (0.7.x: at `debug 1`), and a refused start names the configuration file it cannot read (0.7.x: no message).
 - `SECURITY.md` and a bug report form: vulnerabilities are reported only through GitHub private vulnerability reporting.
 - DNSSEC key reading, signing and the NSEC3 hash are now one shared library (`dns_dnssec_key`, `dns_dnssec_alg`, `dns_zone_canon`) used by `dag` SIG(0), `karicheck` and the zone loader, groundwork for the own signer; `karicheck` names RFC 9904 Table 3 (RFC 8624 is obsolete) in its DS digest type warnings.

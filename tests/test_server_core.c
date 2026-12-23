@@ -7340,6 +7340,20 @@ void auxlog_changed(void);
 void auxlog_push(void);
 bool auxlog_send_router(int r, const uint8_t *rec, size_t n);
 
+/* The next whole record on the pipe to the manager (dns_plugin_msg.h), -1 = none */
+static ssize_t aux_mgr_read(int fd, uint8_t *out, size_t cap) {
+    plug_cell_t c;
+    size_t have = 0, total = 0;
+    const uint8_t *rec = NULL;
+    while (read(fd, &c, sizeof(c)) == (ssize_t)sizeof(c)) {
+        ssize_t n = plug_cell_take(&c, out, cap, &have, &total, &rec);
+        assert(n >= 0);
+        if (n > 0 && rec != out) memcpy(out, rec, (size_t)n);
+        if (n > 0) return n;
+    }
+    return -1;
+}
+
 /* 0.7 M2: the KLS1 record of the level and the runtime, as the Backend builds and sends it, and as the manager, a router or the broker takes it:
  * the level follows, the channels are the Backend's, and a file is only appended to (never created), only in a directory of the start-up's logs,
  * only a plain file with one link of this user or the run user (klog_aux_append()); a forged record cannot point a process anywhere else. */
@@ -7450,11 +7464,11 @@ static void test_klog_aux_state(void) {
     snprintf(conf, sizeof(conf), "logging { channel dyn { file \"%s\"; severity dynamic; }; category general { dyn; }; };", p_dyn);
     klog_install_conf(conf);
     int mgr[2], rtr[2], brk[2];
-    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, mgr) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, rtr) == 0 &&
+    assert(pipe2(mgr, O_NONBLOCK) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, rtr) == 0 &&
            socketpair(AF_UNIX, SOCK_STREAM, 0, brk) == 0);
-    int saved_plug = g_plug_ctrl_fd, saved_broker = g_broker_sock, saved_routers = g_num_frontend_routers, saved_workers = g_num_workers;
+    int saved_plug = g_plug_req_fd, saved_broker = g_broker_sock, saved_routers = g_num_frontend_routers, saved_workers = g_num_workers;
     int saved_ipc = g_ipc_fds[0][0][1];
-    g_plug_ctrl_fd = mgr[0];
+    g_plug_req_fd = mgr[1];
     g_ipc_fds[0][0][1] = rtr[0];
     g_broker_sock = brk[0];
     g_num_frontend_routers = 1;
@@ -7462,14 +7476,14 @@ static void test_klog_aux_state(void) {
     g_auxlog_ready = false;
     auxlog_changed();                                                        /* not ready: nothing is sent */
     uint8_t got[KLS_MAX + 200];
-    assert(recv(mgr[1], got, sizeof(got), MSG_DONTWAIT) < 0);
+    assert(aux_mgr_read(mgr[0], got, sizeof(got)) < 0);
     g_auxlog_ready = true;
     klog_set_debug_level(4);
     assert(send(brk[1], "\0", 1, 0) == 1);                                   /* the broker's answer, ahead of time */
     auxlog_changed();
     assert(g_auxlog_owed == 0);
     size_t want = klog_state_encode(rec, sizeof(rec), NULL);
-    ssize_t k = recv(mgr[1], got, sizeof(got), MSG_DONTWAIT);
+    ssize_t k = aux_mgr_read(mgr[0], got, sizeof(got));
     assert(k == (ssize_t)want && memcmp(got, rec, want) == 0);
     k = recv(rtr[1], got, sizeof(got), MSG_DONTWAIT);
     assert(k == (ssize_t)(sizeof(udp_ipc_t) + want));
@@ -7494,7 +7508,7 @@ static void test_klog_aux_state(void) {
     close(rtr[1]);
     auxlog_changed();
     assert(g_auxlog_owed == AUXLOG_TEST_ROUTER0);
-    (void)recv(mgr[1], got, sizeof(got), MSG_DONTWAIT);
+    (void)aux_mgr_read(mgr[0], got, sizeof(got));
     bl = 0;
     while (bl < sizeof(broker_req_t) + want) {
         k = recv(brk[1], got + bl, sizeof(got) - bl, 0);
@@ -7518,7 +7532,7 @@ static void test_klog_aux_state(void) {
     close(mgr[1]);
     close(rtr[0]);
     close(rtr[1]);
-    g_plug_ctrl_fd = saved_plug;
+    g_plug_req_fd = saved_plug;
     g_broker_sock = saved_broker;
     g_ipc_fds[0][0][1] = saved_ipc;
     g_num_frontend_routers = saved_routers;
@@ -7580,17 +7594,17 @@ static void test_klog_aux_maxdgram(void) {
     assert(full > md && !dropped);                                          /* (the whole record fits KLS_MAX, not a datagram) */
 
     int mgr[2], rtr[2];
-    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, mgr) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, rtr) == 0);
+    assert(pipe2(mgr, O_NONBLOCK) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, rtr) == 0);
     int big = 4 << 20;                                                        /* (the buffers of the server's pairs: they do not raise the limit of one datagram) */
     (void)setsockopt(rtr[0], SOL_SOCKET, SO_SNDBUF, &big, sizeof(big));
     (void)setsockopt(rtr[1], SOL_SOCKET, SO_RCVBUF, &big, sizeof(big));
-    assert(send(mgr[0], rec, full, MSG_DONTWAIT) < 0 && errno == EMSGSIZE);  /* (what the old code sent) */
+    assert(send(rtr[0], rec, full, MSG_DONTWAIT) < 0 && errno == EMSGSIZE);  /* (what the old code sent) */
     const size_t saved_max = g_ipc_pack_max;
-    int saved_plug = g_plug_ctrl_fd, saved_broker = g_broker_sock, saved_routers = g_num_frontend_routers, saved_workers = g_num_workers;
+    int saved_plug = g_plug_req_fd, saved_broker = g_broker_sock, saved_routers = g_num_frontend_routers, saved_workers = g_num_workers;
     int saved_ipc = g_ipc_fds[0][0][1];
     g_ipc_pack_max = md < 65536 ? (size_t)md : 65536;                     /* (as setup_ipc_tables() sets it) */
     assert(auxlog_rec_cap() == g_ipc_pack_max - sizeof(udp_ipc_t));
-    g_plug_ctrl_fd = mgr[0];
+    g_plug_req_fd = mgr[1];
     g_ipc_fds[0][0][1] = rtr[0];
     g_broker_sock = -1;
     g_num_frontend_routers = 1;
@@ -7600,7 +7614,7 @@ static void test_klog_aux_maxdgram(void) {
     assert(g_auxlog_owed == 0);                                              /* (the old code: AUXLOG_MANAGER | AUXLOG_ROUTER(0), EMSGSIZE at every push) */
     static uint8_t got[KLS_MAX + 200];
     kls_state_t s;
-    ssize_t k = recv(mgr[1], got, sizeof(got), MSG_DONTWAIT);
+    ssize_t k = aux_mgr_read(mgr[0], got, sizeof(got));
     assert(k > 0 && kls_parse(got, (size_t)k, &s) == NULL && !s.has_spec && s.debug_level == 3);
     k = recv(rtr[1], got, sizeof(got), MSG_DONTWAIT);
     assert(k > (ssize_t)sizeof(udp_ipc_t));
@@ -7614,13 +7628,13 @@ static void test_klog_aux_maxdgram(void) {
     g_ipc_pack_max = KLS_MAX + sizeof(udp_ipc_t);
     auxlog_changed();
     assert(g_auxlog_owed == 0);
-    assert(recv(mgr[1], got, sizeof(got), MSG_DONTWAIT) < 0 && recv(rtr[1], got, sizeof(got), MSG_DONTWAIT) < 0);
+    assert(aux_mgr_read(mgr[0], got, sizeof(got)) == (ssize_t)full && recv(rtr[1], got, sizeof(got), MSG_DONTWAIT) < 0);   /* (the manager's pipe has no such limit) */
     close(mgr[0]);
     close(mgr[1]);
     close(rtr[0]);
     close(rtr[1]);
     g_ipc_pack_max = saved_max;
-    g_plug_ctrl_fd = saved_plug;
+    g_plug_req_fd = saved_plug;
     g_broker_sock = saved_broker;
     g_ipc_fds[0][0][1] = saved_ipc;
     g_num_frontend_routers = saved_routers;

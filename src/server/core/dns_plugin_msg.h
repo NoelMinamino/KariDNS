@@ -9,6 +9,9 @@
  * design had it: on FreeBSD 15 a recvmsg() on a SOCK_SEQPACKET socket returns bytes of the next record too (the boundaries are not kept,
  * no MSG_TRUNC), so a short or long record could not be told from the next one.  A datagram is one record, and a longer one sets MSG_TRUNC.
  *
+ * 0.8: the pair carries the manager's records only.  The Backend's go through a pipe, in cells (plug_cell_t, below), which carries bytes and nothing else: the manager takes no
+ * descriptor from the Backend, and a Backend that misbehaves cannot hold it up.
+ *
  *   Backend -> manager   START slot gen zone view fingerprint   start a plugin for the program zone (view, zone) whose settings have that
  *                                                                fingerprint (compute_program_zone_fingerprint()); the path, the arguments
  *                                                                and the user come from the manager's own copy of the configuration
@@ -32,6 +35,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include "dns_config_parser.h"
 
 #define PLUG_MAX_ZONES KARIDNS_PROGRAM_ZONES_MAX /* program zones in one configuration; more is a configuration error (the parser refuses more) */
@@ -95,5 +99,23 @@ plug_err_t plug_check_from_manager(const void *buf, size_t len, int msg_flags, i
 /* The manager's check of a record from the Backend.  START: zone (1..255 bytes), view (0..63) NUL-terminated, the fingerprint 16
  * lowercase hex digits; STOP / KILL: no text; KILL: seq > 0.  No descriptor, gen > 0, slot < PLUG_SLOTS, flags / pid / status 0. */
 plug_err_t plug_check_from_backend(const void *buf, size_t len, int msg_flags, int nfds, plug_msg_t *out);
+
+/* The Backend's records on the pipe.  A write() of PIPE_BUF bytes or less is atomic (POSIX), so the threads of the Backend share the pipe without a lock and a reader
+ * always finds whole cells.  A record that fits one cell (every plug_msg_t) is complete by itself, also between the cells of a longer one; a longer one (KLS1,
+ * dns_log_state.h) is sent by one thread, in order, and one that was given up half-way is started again at offset 0. */
+#define PLUG_CELL_DATA 500
+typedef struct {
+  uint32_t magic;                       /* PLUG_CELL_MAGIC */
+  uint32_t total;                       /* the length of the record */
+  uint32_t off;                         /* where this cell's part begins; the part is PLUG_CELL_DATA bytes, less in the last cell (the rest is 0) */
+  uint8_t data[PLUG_CELL_DATA];
+} plug_cell_t;
+#define PLUG_CELL_MAGIC 0x4b504331u     /* "KPC1" */
+
+/* The cell of the n bytes at rec that begins at off (off < n) */
+void plug_cell_make(plug_cell_t *c, const void *rec, size_t n, size_t off);
+/* The manager's side: one cell into the record of cap bytes at rec, of which *have are there.  The length of a record that is complete (*out points to it: into c or
+ * rec), 0 = more cells are to come, -1 = refused (not a cell, a record that is empty or longer than cap, not the next part): what was collected is dropped */
+ssize_t plug_cell_take(const plug_cell_t *c, uint8_t *rec, size_t cap, size_t *have, size_t *total, const uint8_t **out);
 
 #endif /* DNS_PLUGIN_MSG_H */

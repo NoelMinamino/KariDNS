@@ -152,9 +152,9 @@ conf "$T/c.conf" "$T/short.sh"
 SRV=$!
 kari_wait_log "$DBLOG" "short-lived loader" 30 4 && pass "the messages of four starts arrived (restart backoff 1, 2, 4 s)" || { fail "fewer than four starts logged"; grep -c "short-lived" "$DBLOG"; }
 MGR_FDS=$(procstat -f "$SRV" 2>/dev/null | awk '$3 ~ /^[0-9]+$/' | wc -l | tr -d ' ')
-[ "$MGR_FDS" -le 12 ] && pass "the manager holds $MGR_FDS descriptors after four restarts" || { fail "the manager holds $MGR_FDS descriptors"; procstat -f "$SRV" | head -30; }
+[ "$MGR_FDS" -le 13 ] && pass "the manager holds $MGR_FDS descriptors after four restarts" || { fail "the manager holds $MGR_FDS descriptors"; procstat -f "$SRV" | head -30; }
 PIPES=$(procstat -f "$SRV" 2>/dev/null | awk '$4 == "p"' | wc -l | tr -d ' ')
-[ "$PIPES" -le 1 ] && pass "at most one pipe (the one of the running loader) is open in the manager" || fail "$PIPES pipes open in the manager"
+[ "$PIPES" -le 2 ] && pass "at most two pipes (of the running loader, and of the Backend's plugin requests) are open in the manager" || fail "$PIPES pipes open in the manager"
 file_answers && pass "the file zone answers between restarts" || fail "the file zone does not answer"
 stop_srv
 

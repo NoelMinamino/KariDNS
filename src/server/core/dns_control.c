@@ -609,7 +609,7 @@ static config_reload_result_t run_config_reload(bool skip_unchanged, bool ask_db
 
 /* ---- 0.7 M2: the debug level and the logging runtime in the other processes of the server ----
  * The Backend owns both (karictl trace / notrace / reload are commands of its control channel).  After a change the control thread sends the
- * KLS1 record (dns_log_state.h) to the manager (the plugin control pair), to every Frontend router (the IPC pair of worker 0) and to the
+ * KLS1 record (dns_log_state.h) to the manager (the pipe of the plugin requests), to every Frontend router (the IPC pair of worker 0) and to the
  * connect broker (its request stream): descriptors each of them has had since the start; nothing is opened (Rule 2).  A datagram that does not
  * go at once (a full queue) stays owed and the control thread's one-second timer sends it again (auxlog_push()): a router that is slow to read
  * never holds the control thread.  The manager keeps the level for the processes it starts later (karidns-dbloader --debug): it is the
@@ -636,7 +636,7 @@ STATIC_TEST bool auxlog_send_router(int r, const uint8_t *rec, size_t n) {
   return sendmsg(g_ipc_fds[r][0][1], &mh, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)(sizeof(hdr) + n);
 }
 
-/* The most bytes of a record: the manager and the routers get it as one unix datagram, and the kernel refuses a datagram above net.local.dgram.maxdgram
+/* The most bytes of a record: the routers get it as one unix datagram, and the kernel refuses a datagram above net.local.dgram.maxdgram
  * whatever the buffers are (EMSGSIZE; 8192 on FreeBSD 15.1, below KLS_MAX).  g_ipc_pack_max is that sysctl, read by setup_ipc_tables() before the fork (the
  * Backend cannot read it in capability mode); a router's datagram has the udp_ipc_t header in front.  A larger record would stay owed for ever and be sent
  * again every second: it goes as the level alone instead (klog_state_encode(), the WARNING below). */
@@ -669,7 +669,8 @@ STATIC_TEST void auxlog_push(void) {
            cap, KLS_PATH_MAX);
   }
   if (g_auxlog_owed & AUXLOG_MANAGER) {
-    if (g_plug_ctrl_fd < 0 || send(g_plug_ctrl_fd, rec, n, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)n || auxlog_gave_up("manager", errno))
+    /* (a record is up to 66 cells of the pipe: the manager is given a moment to read; one that is stopped holds the control thread no longer than that, once a second) */
+    if (g_plug_req_fd < 0 || plug_backend_write(rec, n, 20) || errno == EPIPE)
       g_auxlog_owed &= ~AUXLOG_MANAGER;
   }
   for (int r = 0; r < g_num_frontend_routers && r < MAX_FRONTEND_ROUTERS; r++)
