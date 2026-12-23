@@ -1384,6 +1384,11 @@ test_epoch_rcu-asan: $(TEST_EPOCH_RCU_SRCS:.c=.uta.o)
 test_tapstat-asan: $(TEST_TAPSTAT_SRCS:.c=.uta.o)
 	$(CC) $(TEST_TAPSTAT_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS)
 
+# A frame limit: a worker_ctx_t is 2 MB, and clang puts the test functions into main() and under ASan gives each its own place: four of them were more than the 8 MB
+# stack of Linux.  The limit fails the build with every compiler, whatever the stack of the host (-Werror as such: gcc and clang share no spelling for this one warning)
+tests/test_dnstap_engine.uta.o: tests/test_dnstap_engine.c
+	$(CC) $(UT_ASAN_CFLAGS) $(DBSQ_CFLAGS) -Wframe-larger-than=1048576 -Werror -DKARIDNS_UNIT_TEST=1 -I. $(DEPFLAGS) -c tests/test_dnstap_engine.c -o $@
+
 test_dnstap_engine-asan: $(TEST_DNSTAP_SRCS:.c=.uta.o)
 	$(CC) $(TEST_DNSTAP_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lcrypto
 
