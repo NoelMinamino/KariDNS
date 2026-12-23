@@ -89,7 +89,7 @@ static bool in_memory(const uint8_t *s, size_t n) {
 typedef struct {
     size_t n;
     uint8_t b[SIG_MAX][16];
-} sig_t;
+} keyform_t;
 
 /* is the piece in a live block that was allocated after `from` and not after `to` (both values of g_allocs) */
 static bool piece_in(const uint8_t *piece, uint64_t from, uint64_t to) {
@@ -101,7 +101,7 @@ static bool piece_in(const uint8_t *piece, uint64_t from, uint64_t to) {
     return false;
 }
 
-static bool sig_in_memory(const sig_t *s) {
+static bool sig_in_memory(const keyform_t *s) {
     for (size_t i = 0; i < s->n; i++) if (piece_in(s->b[i], 0, UINT64_MAX)) return true;
     return false;
 }
@@ -112,7 +112,7 @@ static EVP_CIPHER_CTX *gcm_ctx_of(const EVP_CIPHER *g, const uint8_t key[32], co
     return x;
 }
 
-static void gcm_sig(const EVP_CIPHER *g, const uint8_t key[32], const uint8_t iv[12], sig_t *s) {
+static void gcm_sig(const EVP_CIPHER *g, const uint8_t key[32], const uint8_t iv[12], keyform_t *s) {
     uint8_t other[32];
     for (int i = 0; i < 32; i++) other[i] = (uint8_t)~key[i];
     const uint64_t a = g_allocs;
@@ -204,7 +204,7 @@ static void contexts_wiped(void) {
     t_fill(key, sizeof(key));
     EVP_CIPHER *g = EVP_CIPHER_fetch(NULL, "AES-256-GCM", NULL);
     EVP_CIPHER_CTX *x = EVP_CIPHER_CTX_new();
-    static sig_t sig;
+    static keyform_t sig;
     CHECK(g && x);
     gcm_sig(g, key, iv, &sig);
     CHECK(sig.n >= 15);                                      /* (at least the 15 round keys of AES-256) */
