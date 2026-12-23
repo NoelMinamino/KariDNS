@@ -209,7 +209,8 @@ bool child_sup_exited(pid_t pid, int status);
 /* The turn of the loop.  true: more messages wait */
 bool child_sup_tick_all(void);
 int child_sup_wait_ms(void);               /* -1: no limit */
-/* The shutdown.  SIGTERM: to every program, and none is started again; SIGKILL: to those that are left, with a line for each */
+/* The shutdown.  SIGTERM: to every program, and none is started again; SIGKILL: to those that are left, with a line for each the first time.  It is sent again until they are
+ * collected: one alone does not always end a process that is closing its descriptors */
 void child_sup_signal_all(int sig);
 /* While the server ends: true: pid was one of a group (its messages are read to the end; its status decides nothing) */
 bool child_sup_collected(pid_t pid);

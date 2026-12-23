@@ -23,6 +23,7 @@
 #include "dns_utils.h"
 
 #define CHILD_FD_FIRST 3
+#define CHILD_KILL_MS 100                  /* a program that was killed and is not collected yet is killed again after this */
 #define CHILD_RETRY_MS 20                  /* a message for the Backend that did not fit is tried again after this */
 
 /* procctl(PROC_NO_NEW_PRIVS_CTL) (FreeBSD 14): a build without it refuses a program that asks for it (as dns_plugin_sup.c) */
@@ -489,6 +490,7 @@ static bool group_tick(child_group_t *g) {
   bool more = false;
   if (g->hand.wanted) (void)hand_try(g);
   if (g->stopping && !g->killed && dns_mono_ms() >= g->kill_at_ms) child_group_kill(g, "it did not end when it was asked to");
+  else if (g->killed) signal_left(g, SIGKILL);      /* until it is collected: one alone does not always end a process that is closing its descriptors */
   if (g->ops->tick) g->ops->tick(g);
   if (g->restart_pending && dns_mono_ms() >= g->restart_at_ms) group_start(g);
   for (int i = 0; i < g->n; i++) {
@@ -511,6 +513,7 @@ static int group_wait_ms(const child_group_t *g) {
   int64_t t = -1;
   if (g->hand.wanted) sooner(&t, CHILD_RETRY_MS);
   if (g->stopping && !g->killed) sooner(&t, g->kill_at_ms - now);
+  if (g->killed) sooner(&t, CHILD_KILL_MS);
   if (g->restart_pending) sooner(&t, g->restart_at_ms - now);
   for (int i = 0; i < g->n; i++)
     if (g->p[i].log_fd >= 0) sooner(&t, 1000);                /* (the backstop for a SIGIO that did not come, and child_logrd_tick()) */
@@ -602,7 +605,8 @@ void child_sup_signal_all(int sig) {
     g->restart_pending = false;
     if (sig == SIGKILL)
       for (int i = 0; i < g->n; i++)
-        if (g->p[i].pid > 0) syslog(LOG_WARNING, "[Manager] %s (pid %d) did not stop; killing it", g->prog[i]->name, (int)g->p[i].pid);
+        if (g->p[i].pid > 0 && !g->killed) syslog(LOG_WARNING, "[Manager] %s (pid %d) did not stop; killing it", g->prog[i]->name, (int)g->p[i].pid);
+    if (sig == SIGKILL) g->killed = true;
     signal_left(g, sig);
   }
 }

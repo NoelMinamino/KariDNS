@@ -162,6 +162,15 @@ static int kid_main(int argc, char **argv) {
   if (strcmp(mode, "run") == 0) return kid_run(manager);
   if (strcmp(mode, "exit") == 0) return atoi(argv[3]);
   if (strcmp(mode, "report") == 0) kid_report(argc, argv);
+  if (strcmp(mode, "holds") == 0) {        /* it has sockets whose close() waits, and no ear for SIGTERM: what a program does that does not want to be replaced */
+    char *sec = NULL;
+    const int port = (int)strtol(argv[3], &sec, 10);
+    (void)linger_sock(atoi(sec + 1), port);
+    (void)linger_sock(atoi(sec + 1), port);
+    signal(SIGTERM, SIG_IGN);
+    kid_say("<6>[KID] up\n");
+    for (;;) pause();
+  }
   if (strcmp(mode, "fill") == 0) {         /* writes until nothing fits any more: stops there, or goes on when it may not wait */
     static char line[512];
     snprintf(line, sizeof(line), "<6>[KID] x\n");
@@ -688,6 +697,36 @@ static void test_no_way_back(void) {
   /* room that the system does not give is no pair, and leaves nothing open */
   const int before = open_fds();
   CHECK(!child_dgram_pair(p, INT_MAX) && errno == ENOBUFS && open_fds() == before);
+}
+
+/* A program that is killed ends, whatever descriptors it has (linger_sock.h): it is started again, and the end of the server does not wait for it */
+static void test_killed_lingering(void) {
+  static rig_t r;
+  int port, st;
+  char mode[60];
+  const int peer = linger_peer(&port);
+  snprintf(mode, sizeof(mode), "holds %d,8", port);
+  rig_make(&r, mode, NULL);
+  rig_go(&r);
+  CHECK(UNTIL(logged("[KID] up"), 10000));
+  int64_t t0 = ms_now();
+  child_group_kill(&r.g, "it broke a rule");
+  CHECK(child_sup_wait_ms() <= 100);
+  CHECK(UNTIL(r.ended == 1, 20000) && ms_now() - t0 < 4000);
+  g_lines = 0;
+  NOW(&r);
+  CHECK(UNTIL(logged("[KID] up"), 10000));
+  const pid_t p = r.g.p[0].pid;
+  child_sup_signal_all(SIGTERM);
+  t0 = ms_now();
+  pid_t w = 0;
+  while ((w = waitpid(p, &st, WNOHANG)) == 0 && ms_now() - t0 < 20000) {      /* (the manager's loop at the end of the server) */
+    child_sup_signal_all(SIGKILL);
+    usleep(20000);
+  }
+  CHECK(w == p && ms_now() - t0 < 4000 && child_sup_collected(p) && child_sup_all_gone() && logged("did not stop; killing it") == 1);
+  child_sup_close_in_child(CHILD_ROLE_BACKEND);
+  close(peer);
 }
 
 /* The manager's descriptors have the numbers the program's are to have, the other way round: every one arrives where it belongs */
@@ -1224,7 +1263,7 @@ int main(int argc, char **argv) {
   klog_set_hook(hook);
   dns_diag_set_silent(true);
   static const struct { const char *name; void (*f)(void); } part[] = {
-    { "register", test_register }, { "check", test_check }, { "report", test_report }, { "optional", test_optional_limit }, { "hard", test_hard_limit }, { "sigio", test_sigio }, { "nonblock", test_log_nonblock }, { "wayback", test_no_way_back }, { "numbers", test_numbers }, { "backoff", test_backoff }, { "fork", test_fork }, { "hang", test_hang },
+    { "register", test_register }, { "check", test_check }, { "report", test_report }, { "optional", test_optional_limit }, { "hard", test_hard_limit }, { "sigio", test_sigio }, { "nonblock", test_log_nonblock }, { "wayback", test_no_way_back }, { "holds", test_killed_lingering }, { "numbers", test_numbers }, { "backoff", test_backoff }, { "fork", test_fork }, { "hang", test_hang },
     { "term", test_term_early }, { "flood", test_flood }, { "pair", test_pair }, { "hand", test_hand }, { "shutdown", test_shutdown }, { "orphan", test_orphan }, { "watch", test_watch },
     { "leak", test_leak }, { "reread", test_reread },
   };

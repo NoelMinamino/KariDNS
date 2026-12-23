@@ -2,7 +2,7 @@
 # check_backend_io.pl - the Backend makes no I/O of its own.
 #
 # The manager makes every descriptor before the Backend is forked and enters capability mode, or hands it over later on a socket pair that was made then.  This check lists the
-# calls that make a descriptor, map memory (it may be shared with another process) or name a destination, in every source file that is linked into karidns (SRCS of the Makefile: the manager, the routers, the connect broker and the
+# calls that make a descriptor, map memory (it may be shared with another process) or name a destination, in every source file that is linked into karidns (SRCS of the Makefile, and the headers they include, whose inline functions run where they are called: the manager, the routers, the connect broker and the
 # Backend are one program) and compares them with @allow below: file, function, call, how many times, the process and time it runs in, and why.  A call that is not in the list
 # fails, and so does an entry that no call matches any more (or fewer than it says).
 #
@@ -52,6 +52,8 @@ my @allow = (
     ['src/server/core/dns_crash_record.c', 'self_tid', 'syscall', 1, 'given', 'SYS_gettid on Linux: no descriptor'],
     ['src/server/core/dns_dnstap.c', 'dnstap_connect_and_handshake', 'connect', 1, 'start', 'the dnstap collector, once before the sandbox; later the connect broker does it'],
     ['src/server/core/dns_dnstap.c', 'dnstap_connect_and_handshake', 'socket', 1, 'start', 'as connect()'],
+    ['src/server/core/dns_fd_guard.h', 'fdg_make', 'syscall', 1, 'given', 'SYS_ktimer_create: a timer that sends the calling thread a signal; no descriptor, no I/O, no destination, open in capability mode'],
+    ['src/server/core/dns_fd_guard.h', 'fdg_set', 'syscall', 1, 'given', 'SYS_ktimer_settime: that timer on and off'],
     ['src/server/core/dns_plugin_sup.c', 'child_fd_to', 'dup2', 1, 'manager', 'a plugin between fork and exec'],
     ['src/server/core/dns_plugin_sup.c', 'plug_spawn_process', 'fork', 1, 'manager', 'a plugin of a program zone'],
     ['src/server/core/dns_plugin_sup.c', 'plug_spawn_process', 'pdfork', 1, 'manager', 'a plugin of a program zone'],
@@ -205,6 +207,15 @@ for (1 .. 20) { last unless $srcs =~ s/\$\((\w+)\)/$var{$1} \/\/ ''/ge; }
 my %seen;
 my @files = grep { /\.c$/ && !$seen{$_}++ } split ' ', $srcs;
 @files > 20 or die "SRCS of the Makefile names only " . scalar(@files) . " sources\n";
+# the headers they include, found by their name below src/ (each name is there once)
+{
+    my %h;
+    for my $dir (glob("$root/src/* $root/src/*/*")) { next unless -d $dir; for my $p (glob("$dir/*.h")) { (my $r = $p) =~ s{^\Q$root\E/}{}; (my $b = $r) =~ s{.*/}{}; $h{$b} = $r; } }
+    for (my $i = 0; $i < @files; $i++) {
+        my $t = slurp($files[$i]);
+        while ($t =~ /^\s*#\s*include\s+"(?:[^"]*\/)?([^"\/]+\.h)"/mg) { push @files, $h{$1} if $h{$1} && !$seen{$h{$1}}++; }
+    }
+}
 
 my $re = join '|', sort { length $b <=> length $a } @names;
 # names that are no word of anything else are also found where no call is made (a pointer to the function), and listed with a '&' behind them

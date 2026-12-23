@@ -222,6 +222,7 @@ expect_io_fail "an open() in the query path" src/server/query/dns_edns_resp.c 's
 expect_io_fail "a sendto() behind a pointer" src/server/query/dns_edns_resp.c 's/(void edns_resp_transport\(bool tls, bool pad\) \{)/static void *const g_out = (void *)sendto;\n$1/' 'uses sendto& 1 time(s)'
 expect_io_fail "a mapping of a descriptor" $L 's/(void tls_reload_request\(void\) \{)/$1\n  (void)mmap(0, 4096, PROT_READ, MAP_SHARED, g_tls_req_fd, 0);/' 'tls_reload_request() uses mmap 1 time(s), the list has 0'
 expect_io_fail "a function of the manager in a file of the Backend" $L 's/(void tls_reload_request\(void\) \{)/$1\n  (void)child_send_fds(g_tls_req_fd, "x", 1, 0, 0);/' 'names child_send_fds() of src/server/core/dns_child_sup.h: the Backend runs this file'
+expect_io_fail "a call in an inline function of a header" src/server/core/dns_tls_link.h 's/(void tls_reload_request\(void\);)/$1\nstatic inline int one_more(void) { return socket(AF_INET, SOCK_DGRAM, 0); }/' 'dns_tls_link.h:.*one_more() uses socket 1 time(s), the list has 0'
 expect_io_fail "an entry that matches nothing any more" src/server/core/dns_plugin_sup.c 's/socketpair\(AF_UNIX/other_pair(AF_UNIX/' 'matches no call any more'
 
 [ $FAIL -eq 0 ] && echo "run_layer_lint_test: PASS" || echo "run_layer_lint_test: FAIL"

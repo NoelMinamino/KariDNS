@@ -9406,6 +9406,7 @@ int main(int argc, char **argv) {
           gave_up = true;
           break;
         }
+        if (kill_sent_ms != 0) child_sup_signal_all(SIGKILL);      /* (again, until they are collected: dns_child_sup.h) */
         usleep(20000);
         continue;
       }
