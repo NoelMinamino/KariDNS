@@ -74,7 +74,7 @@ for v in 13 12; do
     is "$(sv sni_ok)" -ge 400 && is "$(sv sni_none)" -eq 0 && is "$(sv sni_other)" -eq 0 || fail "TLS 1.${v#1}: SNI: $(seen)"
     is "$(sv queries)" -eq 400 && is "$(sv unpadded)" -eq 0 && is "$(sv bad_padding)" -eq 0 && is "$(sv no_opt)" -eq 0 && is "$(sv multi_opt)" -eq 0 || fail "TLS 1.${v#1}: queries padded to a multiple of 128: $(seen)"
     is "$(sv close_notify)" -ge 380 || fail "TLS 1.${v#1}: the connections are not closed with close_notify: $(seen)"
-    grep -q "^\[Status\] TLSv1.${v#1}, .*ALPN dot, certificate verified for $NAME" "$W/r.err" || fail "TLS 1.${v#1}: the status line: $(cat "$W/r.err")"
+    grep -q "^\[Status\] TLSv1.${v#1}, .*, key exchange [A-Za-z0-9]*, ALPN dot, certificate verified for $NAME" "$W/r.err" || fail "TLS 1.${v#1}: the status line: $(cat "$W/r.err")"
     ok "TLS 1.${v#1}: 400 queries on as many connections, $re of $hs handshakes resumed, every query padded, ALPN and SNI"
 done
 mock_start

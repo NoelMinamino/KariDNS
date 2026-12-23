@@ -212,7 +212,7 @@ jobs:
           name: freebsd-${{ matrix.release }}-db-packages
           path: dist-db/karidns-*.pkg*
 
-  # x86_64 on ubuntu-latest and aarch64 (arm64) on GitHub's native ARM runner (no emulation); each uses the Rocky Linux 9 image of its own architecture
+  # x86_64 on ubuntu-24.04 and aarch64 (arm64) on GitHub's native ARM runner (no emulation); each uses the Rocky Linux 9 image of its own architecture
   build-and-test-linux:
     name: Build & Test Linux Packages (RPM, DEB, tar.gz) ${{ matrix.arch }}
     needs: version-check
@@ -221,7 +221,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04   # not -latest: the DEB must start with the OpenSSL 3.0 of 24.04 (the build container has 3.5)
             arch: x86_64
           - os: ubuntu-24.04-arm
             arch: aarch64

@@ -185,7 +185,7 @@ So with files: `pkg add` the 0.7 database package first, then the signer (and th
 
 ## 3. Linux Installation (`dag`)
 
-The RPM is built in a Rocky Linux 9 container (glibc 2.34); the DEB and the tarball are built on the Ubuntu release runner. The aarch64 (arm64) packages are built the same way, natively on GitHub's ARM runner (`ubuntu-24.04-arm`); the file names carry `aarch64` (tarball, rpm) or `arm64` (deb) instead of `x86_64`/`amd64`.
+The RPM is built in a Rocky Linux 9 container (glibc 2.34); the DEB and the tarball are packed on an Ubuntu 24.04 runner from the same programs, which need OpenSSL 3.0 or newer. The aarch64 (arm64) packages are built the same way, natively on GitHub's ARM runner (`ubuntu-24.04-arm`); the file names carry `aarch64` (tarball, rpm) or `arm64` (deb) instead of `x86_64`/`amd64`.
 
 ### 3.1 RPM-based (RHEL 9, Rocky Linux 9, AlmaLinux 9, Fedora)
 ```sh
