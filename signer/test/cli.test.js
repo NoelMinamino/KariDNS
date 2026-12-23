@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { parseConfig } from '../lib/config.js';
-import { parseArgs, checkSetup, openDb, main, USAGE, VERSION, DEFAULT_CONFIG, sqliteModeProblem, MLDSA44_PROBE, signerPolicyProblem, SIGNER_POLICIES_SQL, SIGNER_RLS_SQL } from '../lib/cli.js';
+import { parseArgs, checkSetup, openDb, main, USAGE, VERSION, DEFAULT_CONFIG, sqliteModeProblem, MLDSA44_PROBE, signerPolicyProblem, noticeColumnWarning, SIGNER_POLICIES_SQL, SIGNER_RLS_SQL } from '../lib/cli.js';
 import { loadSqlite } from '../../node/lib/sqlite.js';
 import { readPrivateFile } from '../../node/lib/conf.js';
 
@@ -183,27 +183,27 @@ test('--check for PostgreSQL: the conninfo file, no karictl', async () => {
   const at = (mode, text = 'host=/tmp dbname=k') => (file, o) => readPrivateFile(file, {
     ...o, fsx: { openSync: () => 5, closeSync: () => {}, fstatSync: () => ({ isFile: () => true, uid: process.getuid?.() ?? 0, mode: 0o100000 | mode }), readFileSync: (fd) => { assert.equal(fd, 5); return text; } },
   });
-  const r = await checkSetup(pg, { run: f.run, st: { work: goodStat }, pgPolicy: async () => null, readPrivate: at(0o600) });
+  const r = await checkSetup(pg, { run: f.run, st: { work: goodStat }, noticeColumn: async () => null, pgPolicy: async () => null, readPrivate: at(0o600) });
   assert.deepEqual(r.problems, []);
   assert.ok(r.notes.some((n) => /^conninfo-file \/ci: fine$/.test(n)));
   assert.ok(!f.calls.some((c) => c[0] === '/kctl'));
-  const bad = await checkSetup(pg, { run: f.run, st: { work: goodStat }, pgPolicy: async () => null, readPrivate: at(0o644) });
+  const bad = await checkSetup(pg, { run: f.run, st: { work: goodStat }, noticeColumn: async () => null, pgPolicy: async () => null, readPrivate: at(0o644) });
   assert.deepEqual(bad.problems, ['/ci has mode 0644, it must be 0600 or 0400']);
   assert.ok(!bad.notes.some((n) => /conninfo-file/.test(n)));
   // a text that does not parse is a problem of --check now (the start refuses it); so is sslmode allow / prefer to another host (decision S-1, 0.7)
-  const unparsed = await checkSetup(pg, { run: f.run, st: { work: goodStat }, pgPolicy: async () => null, readPrivate: at(0o600, 'host=db.example.test nonsense') });
+  const unparsed = await checkSetup(pg, { run: f.run, st: { work: goodStat }, noticeColumn: async () => null, pgPolicy: async () => null, readPrivate: at(0o600, 'host=db.example.test nonsense') });
   assert.deepEqual(unparsed.problems, ["conninfo-file /ci: conninfo: '=' is expected after nonsense"]);
-  const prefer = await checkSetup(pg, { run: f.run, st: { work: goodStat }, pgPolicy: async () => null, readPrivate: at(0o400, 'host=db.example.test sslmode=prefer') });
+  const prefer = await checkSetup(pg, { run: f.run, st: { work: goodStat }, noticeColumn: async () => null, pgPolicy: async () => null, readPrivate: at(0o400, 'host=db.example.test sslmode=prefer') });
   assert.deepEqual(prefer.problems, ['conninfo-file /ci: conninfo: sslmode=prefer to db.example.test would be plain text (karidns-signer does not negotiate TLS): use sslmode=disable for plain text on purpose, or require / verify-full']);
   assert.deepEqual(prefer.warnings, []);
-  assert.deepEqual((await checkSetup(pg, { run: f.run, st: { work: goodStat }, pgPolicy: async () => null, readPrivate: at(0o600, 'host=localhost sslmode=prefer') })).problems, [], 'local: still plain text, no refusal');
+  assert.deepEqual((await checkSetup(pg, { run: f.run, st: { work: goodStat }, noticeColumn: async () => null, pgPolicy: async () => null, readPrivate: at(0o600, 'host=localhost sslmode=prefer') })).problems, [], 'local: still plain text, no refusal');
 });
 
 test('--check for PostgreSQL: the policies of the signer role must let it write ZONEMD (M2, 0.8)', async () => {
   const f = fakeRun({ '/kz': { code: 0, stdout: 'karidns-zone 0.6.0 (drivers: postgresql)\n', stderr: '', spawnError: null } });
   const pg = parseConfig('database = pg\nconninfo-file = /ci\nwork-dir = /w\nkaridns-signzone = /sz\nkaridns-zone = /kz\nkaricheck = /kc\nschema = zones');
   const seen = [];
-  const chk = (answer) => checkSetup(pg, { run: f.run, st: { work: goodStat }, readPrivate: () => 'host=/tmp dbname=k', pgPolicy: async (s, conn) => { seen.push([s.schema, conn.database]); return answer; } });
+  const chk = (answer) => checkSetup(pg, { run: f.run, st: { work: goodStat }, readPrivate: () => 'host=/tmp dbname=k', noticeColumn: async () => null, pgPolicy: async (s, conn) => { seen.push([s.schema, conn.database]); return answer; } });
   const fine = await chk(null);
   assert.deepEqual([fine.problems, seen[0]], [[], ['zones', 'k']]);
   assert.ok(fine.notes.includes('the policies of the signer\'s role on records: fine (ZONEMD included)'));
@@ -214,7 +214,7 @@ test('--check for PostgreSQL: the policies of the signer role must let it write 
   assert.deepEqual([w.problems, w.warnings], [[], ['w']]);
   // a conninfo that does not parse: no connection is tried
   seen.length = 0;
-  await checkSetup(pg, { run: f.run, st: { work: goodStat }, readPrivate: () => 'nonsense', pgPolicy: async () => { seen.push(1); return null; } });
+  await checkSetup(pg, { run: f.run, st: { work: goodStat }, readPrivate: () => 'nonsense', noticeColumn: async () => null, pgPolicy: async () => { seen.push(1); return null; } });
   assert.deepEqual(seen, []);
 
   // signerPolicyProblem with a fake pg: the query, the schema, the answer
@@ -252,7 +252,7 @@ test('--check for PostgreSQL: the policies of the signer role must let it write 
 test('--check and the start: a plain text connection to another host is a warning', async () => {
   const f = fakeRun({ '/kz': { code: 0, stdout: 'karidns-zone 0.6.0 (drivers: postgresql)\n', stderr: '', spawnError: null } });
   const pg = parseConfig('database = pg\nconninfo-file = /ci\nwork-dir = /w\nkaridns-signzone = /sz\nkaridns-zone = /kz\nkaricheck = /kc');
-  const warnings = async (text) => (await checkSetup(pg, { run: f.run, st: { work: goodStat }, pgPolicy: async () => null, readPrivate: (file, o) => { assert.deepEqual([file, o.program], ['/ci', 'karidns-signer']); return text; } })).warnings;
+  const warnings = async (text) => (await checkSetup(pg, { run: f.run, st: { work: goodStat }, noticeColumn: async () => null, pgPolicy: async () => null, readPrivate: (file, o) => { assert.deepEqual([file, o.program], ['/ci', 'karidns-signer']); return text; } })).warnings;
   assert.deepEqual(await warnings('host=/tmp dbname=k'), []);
   assert.deepEqual(await warnings('host=db.example.test sslmode=verify-full'), []);
   assert.deepEqual(await warnings('host=db.example.test sslmode=disable'), ['the connection to the database at db.example.test is not encrypted (sslmode=disable); use sslmode=verify-full (require encrypts but does not check the server)']);
@@ -445,4 +445,34 @@ test('the daemon: a database that cannot be opened, a daemon that cannot start',
   assert.equal(await main([], { proc: new EventEmitter(), deps: { ...base, openDb: async () => db } }), 1);
   assert.ok(log.includes('fatal: cannot start'));
   assert.ok(log.includes('db closed'));
+});
+
+test('--check: a database without karidns_signer_state.last_warning (made before 0.8) is a warning that names the file to apply', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-nc-'));
+  try {
+    const file = path.join(dir, 'p.sqlite3');
+    const { DatabaseSync } = await loadSqlite();
+    const db = new DatabaseSync(file);
+    const ask = () => noticeColumnWarning({ database: 'sqlite3', 'sqlite-file': file }, null);
+    assert.equal(await ask(), null, 'no table: the start says so');
+    db.exec('CREATE TABLE karidns_signer_state (domain_id INTEGER PRIMARY KEY, last_error TEXT)');
+    assert.match(await ask(), /^karidns_signer_state has no column last_warning: .* apply db\/karidns_ext_last_warning\.sqlite3\.sql once, then restart the signer$/);
+    db.exec(fs.readFileSync(new URL('../../db/karidns_ext_last_warning.sqlite3.sql', import.meta.url), 'utf8'));
+    assert.equal(await ask(), null);
+    db.close();
+    assert.equal(await noticeColumnWarning({ database: 'sqlite3', 'sqlite-file': path.join(dir, 'none') }, null), null);
+    // checkSetup() has it among the warnings, with both databases
+    const sq = await checkSetup(parseConfig(`database = sqlite3\nsqlite-file = ${file}\nwork-dir = ${dir}\nkarictl-config = /k`), { run: async () => ({ code: 0, stdout: 'sqlite3', stderr: '', spawnError: null }), st: { work: goodStat }, noticeColumn: async (s) => `N ${s.database}` });
+    assert.ok(sq.warnings.includes('N sqlite3'), JSON.stringify(sq));
+    const p = await checkSetup(parseConfig('database = pg\nconninfo-file = /ci\nwork-dir = /w'), { run: async () => ({ code: 0, stdout: 'postgresql', stderr: '', spawnError: null }), readPrivate: () => 'host=/tmp dbname=k', pgPolicy: async () => null, noticeColumn: async (s, c) => `N ${s.database} ${c.database}` });
+    assert.ok(p.warnings.includes('N pg k'), JSON.stringify(p));
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); }
+  // PostgreSQL
+  const log = [];
+  const pg = (rows, fail) => ({ importPg: async () => ({ default: { Client: class { on(ev, fn) { fn(new Error('late')); } async connect() { if (fail) throw new Error('refused'); } async query(q) { log.push(q); return { rows }; } async end() { if (fail) throw new Error('not connected'); } } } }) });
+  assert.match(await noticeColumnWarning({ database: 'pg', schema: 'zones' }, {}, pg([{ missing: true }])), /apply db\/karidns_ext\.pgsql\.sql again, then restart the signer$/);
+  assert.equal(log[0], 'SET search_path TO "zones"');
+  assert.equal(await noticeColumnWarning({ database: 'pg' }, {}, pg([{ missing: false }])), null);
+  assert.equal(await noticeColumnWarning({ database: 'pg' }, {}, pg([], true)), null);
+  assert.equal(await noticeColumnWarning({ database: 'pg' }, { host: '127.0.0.1', port: 1, connectionTimeoutMillis: 5000 }), null);
 });

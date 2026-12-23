@@ -416,7 +416,9 @@ from \fBdb/karidns_ext.pgsql.sql\fR applied again (UPGRADING.md). Without it the
 nothing else changes. The warnings of the signer (MONITORING) are kept in a new
 column \fBlast_warning\fR: SQLite3 gets it from
 \fBdb/karidns_ext_last_warning.sqlite3.sql\fR (once), PostgreSQL from
-\fBdb/karidns_ext.pgsql.sql\fR; without it they are in the log only.
+\fBdb/karidns_ext.pgsql.sql\fR; without it they are in the log only, and
+\fBkaridns\-signer \-\-check\fR says so. Restart the signer when the column was
+added.
 .PP
 \fBUpgrading from 0.6.\fR Two files that 0.6 accepted are refused (the start
 stops, \fBservice karidns_signer configtest\fR names the file and the fix): a
@@ -1065,8 +1067,15 @@ only: one run signs the whole zone anew, so that each RRset has the signature of
 its own key. It waits until every ZSK has signed the zone and the DNSKEY RRset
 has been served for its TTL, because until then a cache may need the signatures
 of the KSK; it is one of the next runs then (a change, or the one before the
-signatures expire). A ZSK that is stopped and activated again, or a CSK that
-gets a ZSK of its own algorithm, has the same effect.
+signatures expire). The time is counted from the newest signature of the DNSKEY
+RRset: with a DNSKEY TTL that is longer than the time between two signatures of
+it (with the default settings about 9.5 days) that run may never come, and the
+KSKs go on signing everything (larger answers, a valid zone). A ZSK that is
+stopped and activated again, or a CSK that gets a ZSK of its own algorithm, has
+the same effect. The signer does not know when the servers and the secondaries
+have the zone, and it counts with the TTL the DNSKEY RRset has now: do not lower
+that TTL together with adding a ZSK, but at least the old TTL before it, and
+look at a reload that failed.
 .SH LIMITS
 .IP \(bu 2
 \fBSigning a big zone again is not always cheaper than the first time\fR; the

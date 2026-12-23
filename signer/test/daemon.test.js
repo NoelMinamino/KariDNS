@@ -29,7 +29,7 @@ function make(over = {}) {
     async changesSince(cursor) { calls.push(['changesSince', cursor]); if (this.failChanges) throw new Error('db down'); return { rows: this.rows.splice(0), cursor: 'c1', gap: this.gap }; },
     async waitForChange() { await new Promise((r) => setTimeout(r, 2)); },
     async recordSuccess(id, s) { calls.push(['recordSuccess', id, s]); if (this.failRecord) throw new Error('cannot write'); },
-    async recordNotice(id, text) { calls.push(['recordNotice', id, text]); },
+    async recordNotice(id, text) { calls.push(['recordNotice', id, text]); if (this.failNotice) throw new Error('cannot write it'); },
     async recordFailure(id, f) { calls.push(['recordFailure', id, f.error, f.nextDue(2) - clock.now, f.nextDue(1) - clock.now]); this.attempts = (this.attempts ?? 0) + 1; return this.attempts; },
     async finishRequest(id, state, message, now) { calls.push(['finishRequest', id, state, message, now]); },
     wake() { calls.push(['wake']); },
@@ -675,6 +675,21 @@ test('0.8: what the signature has to say about the zone goes into the state; wit
     await m.d.tick();
     await idle(m.d);
     assert.deepEqual(find(m.calls, 'recordNotice')[0], ['recordNotice', 1, 'no key is active']);
-    assert.equal(m.logs.some((l) => /warn a\.test: the WebAdmin does not show the warning below: no column last_warning: apply db\/x\.sql/.test(l)), noNotice !== null);
+    assert.equal(m.logs.some((l) => /warn a\.test: the WebAdmin does not show the warning above: no column last_warning: apply db\/x\.sql/.test(l)), noNotice !== null);
   }
+});
+
+test('0.8: a last_warning that cannot be written does not hold up the answer to the key request, and is no failure of the run', async () => {
+  const m = make();
+  m.db.failNotice = true;
+  m.outcomes.set(1, { status: 'signed', serial: 9, minExpire: m.clock.now + 1209600, durationMs: 3, request: { state: 'done', message: 'enabled' }, warnings: ['no key is active'], notice: 'no key is active' });
+  m.db.reqs = [{ id: 7, domainId: 1, zone: 'a.test', kind: 'enable' }];
+  await m.d.tick();
+  await idle(m.d);
+  const names = m.calls.map((c) => c[0]);
+  assert.deepEqual(find(m.calls, 'finishRequest').map((c) => c.slice(1, 4)), [[7, 'done', 'enabled']]);
+  assert.ok(names.indexOf('finishRequest') < names.indexOf('recordNotice'), 'the answer comes first');
+  assert.ok(m.logs.some((l) => /^warn a\.test: last_warning could not be written: cannot write it$/.test(l)));
+  assert.equal(find(m.calls, 'recordSuccess').length, 1);
+  assert.equal(find(m.calls, 'recordFailure').length, 0);
 });
