@@ -183,7 +183,9 @@ else
     same "...without core dumps" "$(awk '/^Max core file size/ { print $5, $6 }' "/proc/$MP/limits")" "0 0"
     same "...and can write its two directories and nothing else" "$(nsenter -t "$MP" -m -- setpriv --reuid=$U --regid=$U --init-groups sh -c 'for d in / /etc /etc/karidns /usr /var /var/lib /home /root /var/lib/karidns-webadmin /run/karidns-webadmin; do if [ -w $d ]; then printf "%s " $d; fi; done')" "/var/lib/karidns-webadmin /run/karidns-webadmin "
     has "...the log is in the journal" "$(logs)" 'POST /datasets/:ds/zones 201'
-    systemd-analyze verify /usr/lib/systemd/system/$U.service > "$T/verify.out" 2>&1
+    # (verify runs `man` for Documentation=: the image of Debian has no such command)
+    MANCHECK=yes; command -v man > /dev/null 2>&1 || MANCHECK=no
+    systemd-analyze verify --man=$MANCHECK /usr/lib/systemd/system/$U.service > "$T/verify.out" 2>&1
     same "systemd-analyze verify has nothing to say about the unit" "$(grep "$U" "$T/verify.out")" ""
     sed -i 's#^public-origin = .*#public-origin = http://127.0.0.1:9999#' $CONF
     systemctl reload $U
