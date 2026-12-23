@@ -516,7 +516,9 @@ on its own host
 T}
 \&\fB\-\-tls\-sni NAME\fR	T{
 the name sent in the SNI and looked for in the certificate (default: the server
-as it was given; an address is looked for as an address, and never sent as SNI)
+as it was given; an address is looked for as an address, without the zone of
+\fBfe80::1%em0\fR, and never sent as SNI). Only the subjectAltName of the
+certificate is looked at, not its Subject (RFC 8310 8.1)
 T}
 \&\fB\-\-tls\-insecure\fR	T{
 do not verify the certificate; not with \fB\-\-tls\-ca\fR

@@ -108,7 +108,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     tconn_t cn;
     memset(&cn, 0, sizeof cn);
     dq_pollfd pf;
-    uint32_t dq[1] = { 0 }, idle[1] = { 0 };
+    uint32_t dq[1] = { 0 }, done[1] = { 0 }, idle[1] = { 0 };
     dq_chan_t ch;
     memset(&ch, 0, sizeof ch);
     ch.inflight = 3;   /* (some queries are outstanding: a close gives them up) */
@@ -117,6 +117,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     io.c = &cn;
     io.pf = &pf;
     io.dropq = dq;
+    io.doneq = done;
     io.idle = idle;
     io.n = 1;
     io.pipe = 8;
@@ -174,7 +175,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             if (out[i].len > DQ_RXMAX || out[i].len < 12 || out[i].chan != 0) abort();
             if (out[i].wire && out[i].wire <= out[i].len) abort();
             dq_resp_t r;
-            dq_resp_parse(out[i].buf, out[i].len, &r);
+            if (dq_resp_parse(out[i].buf, out[i].len, &r) >= 0 && (r.id & 3) == 0 && ch.inflight) ch.inflight--;   /* (some of them are answers to a query, as the worker finds) */
         }
         if (cn.st == TS_HANDSHAKE) continue;
         if (cn.st != TS_READY) break;   /* the connection ended (and would be made again) */

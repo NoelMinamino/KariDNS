@@ -161,7 +161,7 @@ What is counted: the latency is from the write of a query to the complete answer
 | Option | Meaning |
 |---|---|
 | `--tls-ca FILE` | trust the certificates in FILE (PEM), not the system's. An agent reads the file on its own host |
-| `--tls-sni NAME` | the name sent in the SNI and looked for in the certificate (default: the server as it was given; an address is looked for as an address, and never sent as SNI) |
+| `--tls-sni NAME` | the name sent in the SNI and looked for in the certificate (default: the server as it was given; an address is looked for as an address, without the zone of `fe80::1%em0`, and never sent as SNI). Only the subjectAltName of the certificate is looked at, not its Subject (RFC 8310 8.1) |
 | `--tls-insecure` | do not verify the certificate; not with `--tls-ca` |
 | `--tls-resume`, `--no-tls-resume` | use saved sessions when a connection is made again (the default), or make every handshake a full one |
 | `--tls-min 1.2`, `1.3` | the oldest TLS version taken (default 1.2) |

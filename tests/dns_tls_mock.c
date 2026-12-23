@@ -3,7 +3,8 @@
  * handshakes, the ALPN, the SNI and the padding, not only the client's own report.  A thread per connection; OpenSSL and POSIX only.
  *
  *   dns_tls_mock --certs DIR           makes DIR/ca.pem, DIR/other-ca.pem, DIR/server.pem and DIR/server.key (dns.example.test and 127.0.0.1, signed by ca.pem),
- *                                      DIR/expired.pem and DIR/expired.key (the same, over since yesterday)
+ *                                      DIR/expired.pem and DIR/expired.key (the same, over since yesterday),
+ *                                      DIR/cn-only.pem and DIR/cn-only.key (the name in the Subject only, no subjectAltName)
  *   dns_tls_mock --serve DIR [options] serves on 127.0.0.1, a port of its own ("port N" on stdout)
  *     --cert NAME        DIR/NAME.pem and DIR/NAME.key instead of server
  *     --tls12, --tls13   only that version
@@ -15,7 +16,9 @@
  *     --close-after N    a connection is closed after N answers     --abrupt   and without close_notify
  *     --cut-after N      after N answers the next one is cut in the middle, and the connection closed
  *     --garbage-after N  after N answers something that is no TLS record is written
- *     --key-update N     after every N answers the keys are changed (RFC 8446 4.6.3), and the client is asked to change its own */
+ *     --key-update N     after every N answers the keys are changed (RFC 8446 4.6.3), and the client is asked to change its own
+ *     --dup              every answer is sent twice
+ *     --spout            the first connection with a query gets no answer to it but, without an end, messages that answer nothing */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -63,7 +66,7 @@ static void add_ext(X509 *c, X509 *issuer, int nid, const char *v) {
     X509_EXTENSION_free(e);
 }
 
-static X509 *new_cert(const char *cn, EVP_PKEY *key, X509 *issuer, EVP_PKEY *ikey, long serial, long days) {
+static X509 *new_cert(const char *cn, EVP_PKEY *key, X509 *issuer, EVP_PKEY *ikey, long serial, long days, const char *san) {
     X509 *c = X509_new();
     if (!c) die("a certificate");
     X509_set_version(c, 2);
@@ -79,8 +82,8 @@ static X509 *new_cert(const char *cn, EVP_PKEY *key, X509 *issuer, EVP_PKEY *ike
     if (!issuer) {
         add_ext(c, c, NID_basic_constraints, "critical,CA:TRUE");
         add_ext(c, c, NID_key_usage, "critical,keyCertSign,cRLSign");
-    } else {
-        add_ext(c, issuer, NID_subject_alt_name, "DNS:" NAME ",IP:127.0.0.1");
+    } else if (san) {
+        add_ext(c, issuer, NID_subject_alt_name, san);
     }
     if (!X509_sign(c, ikey, EVP_sha256())) die("a signature");
     return c;
@@ -94,16 +97,19 @@ static void put_pem(const char *dir, const char *name, X509 *c, EVP_PKEY *k) {
 }
 
 static int make_certs(const char *dir) {
+    static const char san[] = "DNS:" NAME ",IP:127.0.0.1";
     EVP_PKEY *ck = new_key(), *ok = new_key(), *sk = new_key();
-    X509 *ca = new_cert("dnsqps test CA", ck, NULL, ck, 1, 30), *other = new_cert("another test CA", ok, NULL, ok, 2, 30);
-    X509 *leaf = new_cert(NAME, sk, ca, ck, 3, 30), *old = new_cert(NAME, sk, ca, ck, 4, -1);
+    X509 *ca = new_cert("dnsqps test CA", ck, NULL, ck, 1, 30, NULL), *other = new_cert("another test CA", ok, NULL, ok, 2, 30, NULL);
+    X509 *leaf = new_cert(NAME, sk, ca, ck, 3, 30, san), *old = new_cert(NAME, sk, ca, ck, 4, -1, san), *cn = new_cert(NAME, sk, ca, ck, 5, 30, NULL);
     put_pem(dir, "ca.pem", ca, NULL);
     put_pem(dir, "other-ca.pem", other, NULL);
     put_pem(dir, "server.pem", leaf, NULL);
     put_pem(dir, "server.key", NULL, sk);
     put_pem(dir, "expired.pem", old, NULL);
     put_pem(dir, "expired.key", NULL, sk);
-    X509_free(ca); X509_free(other); X509_free(leaf); X509_free(old);
+    put_pem(dir, "cn-only.pem", cn, NULL);
+    put_pem(dir, "cn-only.key", NULL, sk);
+    X509_free(ca); X509_free(other); X509_free(leaf); X509_free(old); X509_free(cn);
     EVP_PKEY_free(ck); EVP_PKEY_free(ok); EVP_PKEY_free(sk);
     return 0;
 }
@@ -111,8 +117,9 @@ static int make_certs(const char *dir) {
 /* ---------------------------------------------------------------- what was seen, and how to behave */
 static atomic_ulong n_conns, n_active, n_full, n_resumed, n_failed, n_v12, n_v13, n_alpn_dot, n_alpn_none, n_sni_ok, n_sni_none, n_sni_other, n_queries, n_unpadded, n_badpad, n_noopt, n_multiopt,
     n_maxdepth, n_maxconn, n_notify;
-static struct { bool tls12, tls13, no_alpn, no_tickets, dribble, abrupt; unsigned long stall, hold, big, close_after, cut_after, garbage_after, key_update; const char *cert; } o = { .cert = "server" };
+static struct { bool tls12, tls13, no_alpn, no_tickets, dribble, abrupt, dup, spout; unsigned long stall, hold, big, close_after, cut_after, garbage_after, key_update; const char *cert; } o = { .cert = "server" };
 static SSL_CTX *g_ctx;
+static atomic_flag g_spouting = ATOMIC_FLAG_INIT;
 static volatile sig_atomic_t g_stop;
 
 static void on_term(int sig) { (void)sig; g_stop = 1; }
@@ -216,6 +223,14 @@ static bool put(SSL *s, const uint8_t *p, size_t n) {
     return BIO_flush(SSL_get_wbio(s)) == 1;
 }
 
+/* --spout: headers with an ID that no query of a short run has, until the client is gone */
+static void spout(SSL *s) {
+    static const uint8_t msg[14] = { 0, 12, 0xFF, 0xFF, 0x80 };
+    uint8_t rec[14 * 300];   /* (some of these records and a part of the next fit the read buffer of the client: its TLS layer is never empty) */
+    for (size_t i = 0; i < sizeof rec; i++) rec[i] = msg[i % sizeof msg];
+    while (!g_stop && SSL_write(s, rec, sizeof rec) > 0) { }
+}
+
 typedef struct { uint8_t *buf; size_t len; } ans_t;
 #define MAXHELD 4096
 
@@ -263,10 +278,11 @@ static void serve(int fd, SSL *s) {
         memmove(in, in + at, have - at);
         have -= at;
         raise_to(&n_maxdepth, nheld);
+        if (o.spout && nheld && !atomic_flag_test_and_set(&g_spouting)) { spout(s); break; }
         if (o.hold && nheld < MAXHELD) continue;
     answer:;
         size_t total = 0;
-        for (unsigned i = 0; i < nheld; i++) total += held[i].len;
+        for (unsigned i = 0; i < nheld; i++) total += held[i].len * (o.dup ? 2 : 1);
         uint8_t *out = malloc(total ? total : 1);
         size_t n = 0;
         if (!out) die("memory");
@@ -275,6 +291,7 @@ static void serve(int fd, SSL *s) {
             if (o.cut_after && answered == o.cut_after) { l /= 2; over = true; }
             memcpy(out + n, held[i].buf, l);
             n += l;
+            if (o.dup && !over) { memcpy(out + n, held[i].buf, l); n += l; }
             answered++;
             if (o.close_after && answered >= o.close_after) over = true;
             if (o.key_update && answered % o.key_update == 0 && SSL_version(s) == TLS1_3_VERSION) SSL_key_update(s, SSL_KEY_UPDATE_REQUESTED);
@@ -387,6 +404,7 @@ static int serve_main(const char *dir) {
 int main(int argc, char **argv) {
     static const struct { const char *name; bool *flag; unsigned long *num; } opts[] = {
         { "--tls12", &o.tls12, NULL }, { "--tls13", &o.tls13, NULL }, { "--no-alpn", &o.no_alpn, NULL }, { "--no-tickets", &o.no_tickets, NULL }, { "--dribble", &o.dribble, NULL }, { "--abrupt", &o.abrupt, NULL },
+        { "--dup", &o.dup, NULL }, { "--spout", &o.spout, NULL },
         { "--stall", NULL, &o.stall }, { "--hold", NULL, &o.hold }, { "--big", NULL, &o.big }, { "--close-after", NULL, &o.close_after }, { "--cut-after", NULL, &o.cut_after },
         { "--garbage-after", NULL, &o.garbage_after }, { "--key-update", NULL, &o.key_update } };
     if (argc == 3 && !strcmp(argv[1], "--certs")) return make_certs(argv[2]);

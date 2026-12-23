@@ -20,6 +20,8 @@
 #define TLS_SENDFLAGS 0   /* (macOS: SO_NOSIGPIPE is set on the socket; Windows has no such signal) */
 #endif
 #define TLS_MAXTICKETS 4096u
+#define TLS_RAWREADS 4      /* the reads of the socket in one call: SSL_read() goes on by itself over messages that carry no answer (NewSessionTicket, KeyUpdate), and a server that
+                             * never stops sending them would keep the call for ever.  A record takes one or two; what is left in the socket is told by poll() */
 
 struct dq_tls {
     SSL_CTX *ctx;
@@ -38,6 +40,7 @@ struct dq_tlsc {
     dq_sock_t s;
     bool eof, up, broken;       /* up: the handshake is done; broken: no close_notify may be sent any more */
     int serr;                   /* the code of the socket call that failed */
+    unsigned reads;             /* the reads of the socket since the call began (enter()) */
 };
 
 /* ---------------------------------------------------------------- the BIO */
@@ -54,6 +57,8 @@ static int bio_write(BIO *b, const char *p, int n) {
 static int bio_read(BIO *b, char *p, int n) {
     dq_tlsc_t *c = BIO_get_data(b);
     BIO_clear_retry_flags(b);
+    if (c->reads >= TLS_RAWREADS) { BIO_set_retry_read(b); return -1; }   /* (as if the socket had nothing more: the caller polls it) */
+    c->reads++;
     int r = (int)recv(c->s, p, (size_t)n, 0);
     if (r > 0) return r;
     if (r == 0) { c->eof = true; return 0; }
@@ -104,18 +109,29 @@ static const char *ossl_reason(void) {
     return r ? r : "unknown error";
 }
 
-/* what the certificate is checked for: a name (with SNI) or an address (RFC 6066 3: an address is never sent as SNI; no trailing dot either) */
+/* true when name is an address.  The zone of a scoped IPv6 address (RFC 4007 11: fe80::1%em0) is taken off: it means something on this host only, and no certificate has it */
+static bool take_addr(char *name) {
+    uint8_t ip[16];
+    int fam;
+    char *z = strchr(name, '%');
+    if (z) *z = '\0';
+    if (dq_parse_ip(name, ip, &fam) && (!z || fam == 2)) return true;
+    if (z) *z = '%';
+    return false;
+}
+
+/* what the certificate is checked for: a name (with SNI) or an address (RFC 6066 3: an address is never sent as SNI; no trailing dot either).  Only the subjectAltName
+ * is looked at: RFC 8310 8.1, a client "MUST NOT inspect the Subject field itself", which OpenSSL does for a certificate without a dNSName unless it is told */
 static int set_name(dq_tls_t *t, const char *name) {
     size_t l = strlen(name);
     if (l > 1 && name[l - 1] == '.') l--;
     if (l >= sizeof t->name) return -1;
     memcpy(t->name, name, l);
     t->name[l] = '\0';
-    uint8_t ip[16];
-    t->name_is_ip = dq_parse_ip(t->name, ip, NULL);
+    t->name_is_ip = take_addr(t->name);
     if (!t->verify) return 0;
     X509_VERIFY_PARAM *vp = SSL_CTX_get0_param(t->ctx);   /* (every SSL of the context inherits it) */
-    X509_VERIFY_PARAM_set_hostflags(vp, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    X509_VERIFY_PARAM_set_hostflags(vp, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
     return (t->name_is_ip ? X509_VERIFY_PARAM_set1_ip_asc(vp, t->name) : X509_VERIFY_PARAM_set1_host(vp, t->name, 0)) == 1 ? 0 : -1;
 }
 
@@ -187,6 +203,7 @@ const char *dq_tls_errstr(const dq_tls_t *t) { return t->err; }
 
 /* ---------------------------------------------------------------- a connection */
 dq_tlsc_t *dq_tls_start(dq_tls_t *t, dq_sock_t s) {
+    ERR_clear_error();
     dq_tlsc_t *c = calloc(1, sizeof *c);
     if (!c) return NULL;
     c->t = t;
@@ -198,9 +215,20 @@ dq_tlsc_t *dq_tls_start(dq_tls_t *t, dq_sock_t s) {
     BIO_set_init(b, 1);
     SSL_set_bio(c->ssl, b, b);
     SSL_set_connect_state(c->ssl);
-    if (!t->name_is_ip) SSL_set_tlsext_host_name(c->ssl, t->name);
+    if (!t->name_is_ip && SSL_set_tlsext_host_name(c->ssl, t->name) != 1) {   /* (not without it: the server would choose another certificate) */
+        snprintf(t->err, sizeof t->err, "the SNI cannot be set: %s", ossl_reason());
+        SSL_free(c->ssl);   /* (and the BIO) */
+        free(c);
+        return NULL;
+    }
     if (t->resume) use_session(t, c->ssl);
     return c;
+}
+
+/* the start of every call into OpenSSL that may read */
+static void enter(dq_tlsc_t *c) {
+    ERR_clear_error();   /* (SSL_get_error() looks at the queue of the thread) */
+    c->reads = 0;
 }
 
 /* what a call that did not return octets says */
@@ -229,7 +257,7 @@ static int outcome(dq_tlsc_t *c, int r) {
 }
 
 int dq_tls_handshake(dq_tlsc_t *c) {
-    ERR_clear_error();   /* (SSL_get_error() looks at the queue of the thread) */
+    enter(c);
     int r = SSL_do_handshake(c->ssl);
     if (r != 1) return outcome(c, r);
     c->up = true;
@@ -239,13 +267,13 @@ int dq_tls_handshake(dq_tlsc_t *c) {
 bool dq_tls_resumed(const dq_tlsc_t *c) { return SSL_session_reused(c->ssl) == 1; }
 
 int dq_tls_read(dq_tlsc_t *c, void *buf, size_t n) {
-    ERR_clear_error();
+    enter(c);
     int r = SSL_read(c->ssl, buf, n > INT_MAX ? INT_MAX : (int)n);
     return r > 0 ? r : outcome(c, r);
 }
 
 int dq_tls_write(dq_tlsc_t *c, const void *buf, size_t n) {
-    ERR_clear_error();
+    enter(c);
     int r = SSL_write(c->ssl, buf, n > INT_MAX ? INT_MAX : (int)n);
     return r > 0 ? r : outcome(c, r);
 }

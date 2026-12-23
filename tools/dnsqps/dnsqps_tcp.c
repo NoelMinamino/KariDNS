@@ -56,7 +56,9 @@ typedef struct {
     dq_tcp_rx_t rx;
     uint8_t *tx;
     size_t txlen, txoff, txcap; /* the queries written but not yet taken by the kernel */
-    unsigned nsent, ngot;       /* the queries it was given and the answers it brought (--queries-per-conn) */
+    unsigned nsent;             /* the queries it was given (--queries-per-conn) */
+    bool last;                  /* on the list of the connections that may have had their last answer (doneq) */
+    bool held;                  /* a call was full when it was looked at: complete messages may be left in rx */
     dq_tlsc_t *tls;             /* NULL: plain TCP */
     uint64_t t_tcp;             /* when the TCP connection was up and the handshake began */
     bool more;                  /* TLS: a read stopped with octets left in the TLS layer, which poll() does not report */
@@ -69,10 +71,15 @@ typedef struct {
     uint32_t *idle;             /* the connections to start now */
     uint32_t *dropq;            /* the connections that were closed since the last look: their outstanding queries are given up at the next call (the answers that were just given out are the worker's to take first) */
     unsigned ndrop;
+    uint32_t *doneq;            /* the connections that had all their queries (--queries-per-conn) and brought something since the last look: closed at the next call when none is outstanding */
+    unsigned ndone;
     unsigned n, nidle, nconnecting, nready, batch, pipe;   /* pipe: the queries outstanding per connection; nconnecting: the handshakes too */
     uint64_t qpc;               /* --queries-per-conn: a connection is closed after so many (0 = never) */
     dq_tls_t *tls;              /* NULL: plain TCP */
     unsigned turn;              /* TLS: the connection the next look at the sockets starts with */
+    unsigned rturn;             /* the connection the next look at the backlog starts with: the one after that which filled a call */
+    uint64_t t_look;            /* the last look at the sockets */
+    bool drained;               /* the last call gave out the backlog and did not look at the sockets */
     char tls_desc[256];         /* what the first handshake agreed on */
     bool keep, backlog;
     struct sockaddr_storage dst;
@@ -93,6 +100,7 @@ typedef struct {
 
 #define TLS_READS 8             /* the reads of one connection in one call: a server that never stops sending does not hold the loop */
 #define TLS_HS_NS 1000000u      /* the time for handshake steps in one call (a step is up to a signature check, tens to hundreds of microseconds) */
+#define TLS_LOOK_NS 1000000u    /* TLS: the sockets are looked at this often while there is a backlog: one connection that never stops sending keeps a backlog for ever */
 
 static unsigned inflight_of(const tcpio_t *io, unsigned i) { return io->chans ? io->chans[i].inflight : 0; }
 
@@ -122,7 +130,8 @@ static void conn_close(tcpio_t *io, unsigned i, uint64_t retry_at) {
     dq_tls_end(c->tls);
     c->tls = NULL;
     c->more = c->rd_wout = c->wr_rd = false;
-    c->nsent = c->ngot = 0;
+    c->nsent = 0;
+    c->held = false;
     if (c->s != DQ_BADSOCK) dq_close(c->s);
     c->s = DQ_BADSOCK;
     if (c->st == TS_CONNECTING || c->st == TS_HANDSHAKE) io->nconnecting--;
@@ -259,9 +268,12 @@ static void conn_done(tcpio_t *io, unsigned i, uint64_t now) {
 /* starts the connections that are due, and every 10 ms looks for the ones whose wait after a failure is over, for the connects that hang and for the
  * connections that have been given queries and have not answered for a whole timeout */
 static void service(tcpio_t *io, uint64_t now) {
-    for (unsigned k = 0; k < io->ndrop; k++)
-        if (io->drop && inflight_of(io, io->dropq[k])) io->drop(io->drop_ctx, io->dropq[k]);
-    io->ndrop = 0;
+    for (unsigned k = 0; k < io->ndone; k++) {   /* (what is outstanding is known here: the worker has matched the answers of the last call, and a second answer or a stray one is none) */
+        unsigned i = io->doneq[k];
+        io->c[i].last = false;
+        if (io->c[i].st == TS_READY && io->c[i].nsent >= io->qpc && !inflight_of(io, i)) conn_close(io, i, 0);
+    }
+    io->ndone = 0;
     if (io->nready) io->t_ready = now;
     else if (now - io->t_ready > io->timeout_ns) io->dead = true;   /* (a server that is gone, or does not take connections any more) */
     if (now - io->last_scan >= 10000000) {
@@ -275,6 +287,10 @@ static void service(tcpio_t *io, uint64_t now) {
             else if (c->st == TS_READY && inflight_of(io, i) && now - c->t_prog > io->timeout_ns) conn_close(io, i, 0);   /* nothing came for a whole timeout: the queries are lost, the connection is not used again */
         }
     }
+    /* after the closes above and before a connection is started again: the queries of the new one are not those that went with the old one */
+    for (unsigned k = 0; k < io->ndrop; k++)
+        if (io->drop && inflight_of(io, io->dropq[k])) io->drop(io->drop_ctx, io->dropq[k]);
+    io->ndrop = 0;
     unsigned budget = 256;   /* (a connect is a system call: a thousand at once would hold the loop) */
     while (io->nidle && budget--) {
         unsigned i = io->idle[--io->nidle];
@@ -391,7 +407,6 @@ static void conn_deliver(tcpio_t *io, unsigned i, dq_rx_t *out, unsigned *got, u
         out[*got].wire = ml > DQ_RXMAX ? (uint16_t)ml : 0;
         out[*got].chan = (uint16_t)i;
         (*got)++;
-        c->ngot++;
         answered = true;
     }
     if (answered) {
@@ -399,11 +414,18 @@ static void conn_deliver(tcpio_t *io, unsigned i, dq_rx_t *out, unsigned *got, u
         c->fails = 0;
         c->t_prog = dq_now_ns();
     }
-    if (*got == max) io->backlog = true;   /* (more may be buffered: they are looked for before the next wait) */
+    c->held = *got == max;
+    if (c->held) {   /* (more may be buffered: they are looked for before the next wait) */
+        io->backlog = true;
+        if (answered) io->rturn = i + 1;
+    }
     if (c->eof) {   /* the server closed it: when everything it had sent is given out, it is over (the FIN is a close that came after answers, or not) */
         if (*got < max) conn_ended(io, i, dq_now_ns());
-    } else if (answered && (!io->keep || (io->qpc && c->nsent >= io->qpc && c->ngot >= c->nsent))) {
-        conn_close(io, i, 0);   /* one query per connection, or the last of --queries-per-conn: this one is done */
+    } else if (answered && !io->keep) {
+        conn_close(io, i, 0);   /* one query per connection: this one is done */
+    } else if (answered && io->qpc && c->nsent >= io->qpc && !c->last) {   /* the last of --queries-per-conn, perhaps: see service() */
+        c->last = true;
+        io->doneq[io->ndone++] = i;
     }
 }
 
@@ -446,10 +468,12 @@ static void conn_read(tcpio_t *io, unsigned i, dq_rx_t *out, unsigned *got, unsi
     }
 }
 
-/* complete answers still buffered on connections after a call that was full */
+/* complete answers still buffered on connections after a call that was full; the connection after that which filled the call is the first of the next one */
 static void drain_backlog(tcpio_t *io, dq_rx_t *out, unsigned *got, unsigned max) {
     io->backlog = false;
-    for (unsigned i = 0; i < io->n && *got < max; i++) {
+    unsigned first = io->rturn % io->n;
+    for (unsigned j = 0; j < io->n && *got < max; j++) {
+        unsigned i = first + j < io->n ? first + j : first + j - io->n;
         tconn_t *c = &io->c[i];
         if (c->st != TS_READY) continue;
         conn_deliver(io, i, out, got, max);
@@ -465,7 +489,14 @@ static int tcp_recv(dq_io_t *p, dq_rx_t *out, unsigned max, unsigned wait_us) {
     uint64_t now = dq_now_ns();
     service(io, now);
     unsigned got = 0;
-    if (io->backlog) drain_backlog(io, out, &got, max);
+    /* over TLS the backlog may never end (a read of it takes more from the socket): then every other call looks at the sockets once TLS_LOOK_NS is over, for the handshakes and
+     * the other connections */
+    bool look = io->tls && io->drained && now - io->t_look >= TLS_LOOK_NS;
+    io->drained = false;
+    if (io->backlog && !look) {
+        io->drained = true;
+        drain_backlog(io, out, &got, max);
+    }
     if (got) return (int)got;
     if (io->backlog) wait_us = 0;   /* (there was no answer in what the TLS layer held, and there is more of it) */
     int k;
@@ -480,8 +511,9 @@ static int tcp_recv(dq_io_t *p, dq_rx_t *out, unsigned max, unsigned wait_us) {
     int ms = wait_us >= 1000 ? (int)((wait_us + 999) / 1000) : 0;   /* (poll() counts in milliseconds; a shorter wait is a look and no wait) */
     k = dq_pollfn(io->pf, io->n, ms);
 #endif
-    if (k <= 0) return 0;
     now = dq_now_ns();
+    io->t_look = now;
+    if (k <= 0) return 0;
     /* with TLS a call may leave handshakes for the next one: it starts where this one stopped, so that every connection has its turn */
     unsigned first = io->tls ? io->turn % io->n : 0;
     uint64_t hs_end = now + TLS_HS_NS;
@@ -506,6 +538,7 @@ static int tcp_recv(dq_io_t *p, dq_rx_t *out, unsigned max, unsigned wait_us) {
             int gone = conn_flush(io, i);
             if (gone < 0) { conn_broke(io, i, gone, now); continue; }
         }
+        if (c->held || c->more) continue;   /* (in the backlog: what it has is given out before more is read) */
         if ((ev & (POLLIN | POLLERR | POLLHUP)) || c->rd_wout) conn_read(io, i, out, &got, max);
     }
     return (int)got;
@@ -546,6 +579,7 @@ static void tcp_close(dq_io_t *p) {
     free(io->pf);
     free(io->idle);
     free(io->dropq);
+    free(io->doneq);
     free(io->rxbuf);
     free(io);
 }
@@ -567,8 +601,9 @@ static int tcp_open(dq_io_t **out, const dq_cfg_t *c, dq_target_t *tg, unsigned 
     io->pf = calloc(nchan, sizeof *io->pf);
     io->idle = malloc(sizeof(uint32_t) * nchan);
     io->dropq = malloc(sizeof(uint32_t) * nchan);
+    io->doneq = malloc(sizeof(uint32_t) * nchan);
     io->rxbuf = malloc((size_t)c->batch * DQ_RXMAX);
-    if (!io->c || !io->pf || !io->idle || !io->dropq || !io->rxbuf) { snprintf(err, errlen, "out of memory"); tcp_close((dq_io_t *)io); return -1; }
+    if (!io->c || !io->pf || !io->idle || !io->dropq || !io->doneq || !io->rxbuf) { snprintf(err, errlen, "out of memory"); tcp_close((dq_io_t *)io); return -1; }
     for (unsigned i = 0; i < nchan; i++) io->c[i].s = DQ_BADSOCK;
     if (c->qo.tls && !(io->tls = dq_tls_new(c, nchan, err, errlen))) { tcp_close((dq_io_t *)io); return -1; }
     for (unsigned i = 0; i < nchan; i++) {

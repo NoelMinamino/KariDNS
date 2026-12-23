@@ -26,11 +26,11 @@ dq_tls_t *dq_tls_new(const dq_cfg_t *c, unsigned nchan, char *err, size_t errlen
 void dq_tls_free(dq_tls_t *t);
 const char *dq_tls_errstr(const dq_tls_t *t);   /* why the last handshake, read or write failed ("" = none has) */
 
-/* a TLS client on the connected non-blocking socket s (which stays the caller's), with a saved session when there is one and resumption is on; NULL = out of memory */
+/* a TLS client on the connected non-blocking socket s (which stays the caller's), with a saved session when there is one and resumption is on; NULL = it cannot be set up (out of memory) */
 dq_tlsc_t *dq_tls_start(dq_tls_t *t, dq_sock_t s);
 int dq_tls_handshake(dq_tlsc_t *c);                        /* one step: 1 = finished, else one of the values above (CLOSED: the peer went away in it) */
 bool dq_tls_resumed(const dq_tlsc_t *c);
-int dq_tls_read(dq_tlsc_t *c, void *buf, size_t n);        /* octets (> 0), or one of the values above */
+int dq_tls_read(dq_tlsc_t *c, void *buf, size_t n);        /* octets (> 0), or one of the values above.  WANT_READ may come with octets left in the socket: a call reads it a few times at most */
 int dq_tls_write(dq_tlsc_t *c, const void *buf, size_t n); /* after a WANT_* the same octets are given again (the buffer may have moved, more may follow) */
 bool dq_tls_pending(const dq_tlsc_t *c);                   /* octets were taken from the socket and not read yet: poll() does not know of them */
 void dq_tls_describe(const dq_tlsc_t *c, char *buf, size_t n);   /* version, cipher suite, key exchange, ALPN, what was verified */

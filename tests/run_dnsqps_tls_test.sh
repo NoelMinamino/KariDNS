@@ -17,9 +17,12 @@ MOCK="${DNS_TLS_MOCK:-./dns_tls_mock}"
 W=$(mktemp -d "${TMPDIR:-/tmp}/dnsqps_tls.XXXXXX") || exit 1
 MPID=""
 APID=""
+KPID=""
 FAILED=0
 BEFORE=0
+kpid_stop() { [ -z "$KPID" ] || { kill "$KPID" 2>/dev/null; wait "$KPID" 2>/dev/null; }; KPID=""; }   # (the one that kills the server after a second)
 cleanup() {
+    kpid_stop
     [ -n "$MPID" ] && kill -9 "$MPID" 2>/dev/null
     [ -n "$APID" ] && kill "$APID" 2>/dev/null
     rm -rf "$W"
@@ -107,10 +110,16 @@ is "$(sv queries)" -eq 20 || fail "a query was sent over a connection whose cert
 mock_start --cert expired
 refused "a certificate that is over" 'the certificate is refused: .*expired' --tls-ca "$CA" --tls-sni $NAME
 mock_stop
+mock_start --cert cn-only
+refused "a certificate with the name in its Subject only (RFC 8310 8.1)" 'the certificate is refused: ' --tls-ca "$CA" --tls-sni $NAME
+run -N 10 --tls-insecure --tls-sni $NAME
+is "$RC" -eq 0 && is "$(js completed)" -eq 10 || fail "the certificate without a subjectAltName, --tls-insecure: $(seen)"
+mock_stop
+is "$(sv queries)" -eq 10 || fail "a query was sent to a server with the name in the Subject only: $(seen)"
 mock_start --tls12
 refused "--tls-min 1.3 with a TLS 1.2 server" 'no TLS session with the server' --tls-ca "$CA" --tls-sni $NAME --tls-min 1.3
 mock_stop
-ok "verification: CA, name, address, dates, --tls-insecure, --tls-min"
+ok "verification: CA, name, address, dates, a name in the Subject only, --tls-insecure, --tls-min"
 
 # ---------------------------------------------------------------- 3. kept connections: pipeline, --queries-per-conn, records that stay in the TLS layer
 T="--tls-ca $CA --tls-sni $NAME"
@@ -124,6 +133,12 @@ mock_start
 run $T +keepopen --pipeline 4 --queries-per-conn 10 -c 2 -T 1 -N 1000
 mock_stop
 is "$RC" -eq 0 && is "$(js completed)" -eq 1000 && is "$(js lost)" -eq 0 && is "$(sv max_per_conn)" -eq 10 && is "$(sv conns)" -ge 100 && is "$(sv conns)" -le 104 && is "$(js tls_resumed)" -ge 90 || fail "--queries-per-conn 10: $(seen)"
+# a second copy of an answer is not an answer to another query: the connection is not closed with queries outstanding
+mock_start --dup
+# shellcheck disable=SC2086
+run $T +keepopen --pipeline 4 --queries-per-conn 10 -c 2 -T 1 -B 1 -N 1000
+mock_stop
+is "$RC" -eq 0 && is "$(js completed)" -eq 1000 && is "$(js lost)" -eq 0 && is "$(js unmatched)" -ge 500 && is "$(sv max_per_conn)" -eq 10 && is "$(sv conns)" -le 104 || fail "--queries-per-conn 10, every answer twice: $(seen)"
 mock_start --dribble --big 3000 --hold 5
 # shellcheck disable=SC2086
 run $T +keepopen --pipeline 32 -c 1 -T 1 -q 32 -B 2 -N 640 -t 3
@@ -170,12 +185,20 @@ is "$RC" -eq 2 && grep -q 'the handshake was not finished in time' "$W/r.err" ||
 mock_stop
 mock_start
 ( sleep 1; kill -9 "$MPID" ) &   # (not a wait for something: the run is under way after a second, whatever it has done)
+KPID=$!
 # shellcheck disable=SC2086
 run $T +keepopen -c 2 -T 1 -Q 200 -l 60 -t 1
+kpid_stop   # (before the server is reaped: from then on its PID may be another process)
 wait "$MPID" 2>/dev/null
 MPID=""
 is "$RC" -eq 0 && grep -q 'no TLS connection to the server for 1.0 s: giving up' "$W/r.err" || fail "a server that is killed: $(seen)"
-ok "handshakes that hang, a server that is killed"
+# a connection that brings messages without an end (none of them an answer) does not hold up the other three; its own queries are lost after -t
+mock_start --spout
+# shellcheck disable=SC2086
+run $T +keepopen -c 4 -T 1 -Q 200 -l 2 -t 1
+mock_stop
+is "$RC" -eq 0 && is "$(js completed)" -ge 200 && is "$(js lost)" -ge 1 && is "$(js lost)" -le 8 && is "$(js unmatched)" -ge 1000 || fail "a connection that never stops sending: $(seen)"
+ok "handshakes that hang, a server that is killed, one that never stops sending"
 
 # ---------------------------------------------------------------- 6. many idle connections: no busy loop
 case "$(uname -s)" in
@@ -203,7 +226,7 @@ Linux|FreeBSD)
 esac
 
 # ---------------------------------------------------------------- 7. a controller and an agent
-AP=$(kari_port 0 17811)
+AP=$(kari_port 0)
 "$DQ" -r --agent "127.0.0.1:$AP" > "$W/agent.log" 2>&1 &
 APID=$!
 kari_wait_log "$W/agent.log" "agent listening" 10 || fail "the agent did not start: $(cat "$W/agent.log")"

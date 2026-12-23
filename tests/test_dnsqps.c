@@ -4,7 +4,12 @@
 #include "../tools/dnsqps/dnsqps.h"
 #include "../tools/dnsqps/dnsqps_tls.h"
 #include <fcntl.h>
+#include <openssl/ec.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 #include <pthread.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <sys/time.h>
@@ -1821,6 +1826,66 @@ static void run_tcp_storm(void) {
     close(ra.s);
 }
 
+/* a call that is full: the connection after that which filled it is the first of the next one, so that a full pipeline on one connection does not hold up the answers of the others */
+static void run_tcp_fair(void) {
+    dq_sock_t ls, as[3];
+    char err[200];
+    int port;
+    CHECK(dq_reflect_tcp_socket("127.0.0.1", 0, &ls, &port, err, sizeof err) == 0);
+    dq_cfg_t c;
+    dq_cfg_default(&c);
+    c.batch = 1;
+    c.qo.tcp = c.qo.keepopen = true;
+    c.pipeline = 8;
+    dq_target_t tg;
+    CHECK(dq_target_resolve(&tg, &c, "127.0.0.1", port, err, sizeof err) == 0);
+    dq_io_t *io = NULL;
+    tcp_world_t w;
+    memset(&w, 0, sizeof w);
+    CHECK(dq_io_tcp.open(&io, &c, &tg, 0, 3, err, sizeof err) == 0);
+    if (io) {
+        dq_io_tcp.bind(io, w.ch, tw_drop, &w);
+        uint8_t pk[8][12];
+        dq_tx_t tx[8];
+        memset(pk, 0, sizeof pk);
+        for (int i = 0; i < 8; i++) tx[i] = (dq_tx_t){ pk[i], 12 };
+        for (unsigned i = 0; i < 3; i++) {   /* the ID says which channel a connection of the listener is */
+            for (int k = 0; k < 8; k++) pk[k][0] = (uint8_t)i;
+            CHECK(tw_send(&w, io, i, tx, i ? 1 : 8) == (i ? 1 : 8));
+        }
+        for (int i = 0; i < 3; i++) as[i] = DQ_BADSOCK;
+        uint8_t b[8 * 14];
+        for (int i = 0; i < 3; i++) {
+            fd_set f;
+            struct timeval tv = { 5, 0 };
+            FD_ZERO(&f);
+            FD_SET(ls, &f);
+            CHECK(select(ls + 1, &f, NULL, NULL, &tv) == 1);
+            int s = accept(ls, NULL, NULL);
+            CHECK(s >= 0);
+            if (s < 0) continue;
+            fcntl(s, F_SETFL, 0);   /* (it may have the O_NONBLOCK of the listener) */
+            CHECK(recv(s, b, 14, MSG_WAITALL) == 14 && b[2] < 3 && as[b[2] % 3] == DQ_BADSOCK);
+            as[b[2] % 3] = s;
+        }
+        for (int i = 2; i >= 0; i--) {   /* the answers, those of channel 0 last: when they are there, the others are */
+            size_t n = i ? 14 : sizeof b;
+            memset(b, 0, sizeof b);
+            for (size_t k = 0; k < n; k += 14) { b[k + 1] = 12; b[k + 4] = 0x80; }
+            CHECK(send(as[i], b, n, 0) == (ssize_t)n);
+        }
+        usleep(50000);
+        dq_rx_t rx[1];
+        unsigned got = 0, at[3] = { 0, 0, 0 };
+        for (int tries = 0; tries < 200 && got < 10; tries++)
+            if (tw_recv(&w, io, rx, 1, 20000) == 1) { got++; if (!at[rx[0].chan]) at[rx[0].chan] = got; }
+        CHECK(got == 10 && at[0] && at[1] && at[1] <= 3 && at[2] && at[2] <= 3);   /* (10 at the end of the pipeline of channel 0 when every call started with it) */
+        dq_io_tcp.close(io);
+        for (int i = 0; i < 3; i++) if (as[i] != DQ_BADSOCK) close(as[i]);
+    }
+    close(ls);
+}
+
 static void test_tcp(void) {
     uint8_t s[400];
     size_t n = tcp_stream(s), lens[8];
@@ -1904,6 +1969,7 @@ static void test_tcp(void) {
     run_tcp_io(true, 0);
     run_tcp_io(true, 3);
     run_tcp_backlog();
+    run_tcp_fair();
     run_tcp_storm();
     /* nobody listens: the open says so */
     dq_sock_t ls;
@@ -1991,6 +2057,130 @@ static void test_tls_opts(void) {
     }
     dq_tls_free(NULL);
     dq_tls_end(NULL);
+}
+
+/* a TLS server in this thread, on a socket pair with the client of dnsqps_tls.c; its certificate is its own trust anchor and has the subjectAltName san */
+typedef struct { SSL_CTX *sx; SSL *s; int sv[2]; dq_tls_t *t; dq_tlsc_t *c; char err[320]; } tls_pair_t;
+
+static int tls_pair_open(tls_pair_t *p, const char *san, const char *name) {   /* what the handshake of the client came to */
+    memset(p, 0, sizeof *p);
+    EVP_PKEY *k = NULL;
+    EVP_PKEY_CTX *x = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
+    CHECK(x && EVP_PKEY_keygen_init(x) == 1 && EVP_PKEY_CTX_set_ec_paramgen_curve_nid(x, NID_X9_62_prime256v1) == 1 && EVP_PKEY_keygen(x, &k) == 1);
+    EVP_PKEY_CTX_free(x);
+    X509 *ce = X509_new();
+    X509_set_version(ce, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(ce), 1);
+    X509_gmtime_adj(X509_getm_notBefore(ce), -86400);
+    X509_gmtime_adj(X509_getm_notAfter(ce), 86400);
+    X509_NAME *n = X509_NAME_new();
+    X509_NAME_add_entry_by_txt(n, "CN", MBSTRING_ASC, (const unsigned char *)"test", -1, -1, 0);
+    X509_set_subject_name(ce, n);
+    X509_set_issuer_name(ce, n);
+    X509_NAME_free(n);
+    X509_set_pubkey(ce, k);
+    X509_EXTENSION *e = X509V3_EXT_conf_nid(NULL, NULL, NID_subject_alt_name, san);
+    CHECK(e && X509_add_ext(ce, e, -1) == 1 && X509_sign(ce, k, EVP_sha256()) > 0);
+    X509_EXTENSION_free(e);
+    char path[] = "/tmp/dnsqps_unit_ca.XXXXXX";
+    int fd = mkstemp(path);
+    FILE *f = fd < 0 ? NULL : fdopen(fd, "w");
+    CHECK(f && PEM_write_X509(f, ce) == 1);
+    if (f) fclose(f);
+
+    dq_cfg_t c;
+    CHECK(tls_cfg(&c, "--tls", p->err, sizeof p->err) == 0);
+    snprintf(c.tls_ca, sizeof c.tls_ca, "%s", path);
+    snprintf(c.tls_sni, sizeof c.tls_sni, "%s", name);
+    p->t = dq_tls_new(&c, 1, p->err, sizeof p->err);
+    unlink(path);
+    p->sx = SSL_CTX_new(TLS_server_method());
+    CHECK(p->t && p->sx && SSL_CTX_use_certificate(p->sx, ce) == 1 && SSL_CTX_use_PrivateKey(p->sx, k) == 1);
+    X509_free(ce);
+    EVP_PKEY_free(k);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, p->sv) == 0);
+    for (int i = 0; i < 2; i++) {
+        int size = 400000;
+        setsockopt(p->sv[i], SOL_SOCKET, SO_SNDBUF, &size, sizeof size);
+        setsockopt(p->sv[i], SOL_SOCKET, SO_RCVBUF, &size, sizeof size);
+        fcntl(p->sv[i], F_SETFL, O_NONBLOCK);
+    }
+    p->s = SSL_new(p->sx);
+    SSL_set_fd(p->s, p->sv[1]);
+    p->c = dq_tls_start(p->t, p->sv[0]);
+    CHECK(p->c != NULL);
+    int r = DQ_TLS_WANT_READ, a = 0;
+    for (int i = 0; i < 50 && p->c && (a != 1 || r != 1); i++) {   /* (no waits: what one side wrote is there for the other) */
+        if (r != 1) r = dq_tls_handshake(p->c);
+        if (r != 1 && r != DQ_TLS_WANT_READ && r != DQ_TLS_WANT_WRITE) break;
+        if (a != 1) a = SSL_accept(p->s);
+    }
+    return r;
+}
+
+static void tls_pair_close(tls_pair_t *p) {
+    dq_tls_end(p->c);
+    dq_tls_free(p->t);
+    SSL_free(p->s);
+    SSL_CTX_free(p->sx);
+    close(p->sv[0]);
+    close(p->sv[1]);
+}
+
+static void test_tls_pair(void) {
+    tls_pair_t p;
+    char d[400];
+    /* who the server is: a name goes out as SNI; an address does not (RFC 6066 3), with the zone of a scoped one either, and is looked for among the addresses of the certificate */
+    static const struct { const char *san, *name, *sni, *verified; int r; } who[] = {
+        { "DNS:dns.example.test", "dns.example.test", "dns.example.test", "verified for dns.example.test", 1 },
+        { "IP:fe80::1", "fe80::1", NULL, "verified for fe80::1", 1 },
+        { "IP:fe80::1", "fe80::1%em0", NULL, "verified for fe80::1", 1 },
+        { "IP:fe80::2", "fe80::1%em0", NULL, NULL, DQ_TLS_ERR },
+        { "IP:192.0.2.1", "192.0.2.1%em0", "192.0.2.1%em0", NULL, DQ_TLS_ERR } };   /* (IPv4 has no zones: that is no address) */
+    for (size_t i = 0; i < sizeof who / sizeof who[0]; i++) {
+        int r = tls_pair_open(&p, who[i].san, who[i].name);
+        const char *sni = SSL_get_servername(p.s, TLSEXT_NAMETYPE_host_name);
+        bool ok = r == who[i].r && (sni && who[i].sni ? !strcmp(sni, who[i].sni) : sni == who[i].sni);
+        if (ok && r == 1) {
+            dq_tls_describe(p.c, d, sizeof d);
+            size_t dl = strlen(d), vl = strlen(who[i].verified);
+            ok = dl > vl && !strcmp(d + dl - vl, who[i].verified) && !dq_tls_resumed(p.c);
+        }
+        if (!ok) fprintf(stderr, "%s, %s: handshake %d (%s), SNI %s\n", who[i].san, who[i].name, r, dq_tls_errstr(p.t), sni ? sni : "none");
+        CHECK(ok);
+        tls_pair_close(&p);
+    }
+
+    /* a server that sends nothing but key updates (RFC 8446 4.6.3), 27 octets each, and then an answer: one call reads the socket a few times and comes back; the answer is found all the same */
+    CHECK(tls_pair_open(&p, "DNS:dns.example.test", "dns.example.test") == 1 && SSL_version(p.s) == TLS1_3_VERSION);
+    BIO *mem = BIO_new(BIO_s_mem());
+    SSL_set0_wbio(p.s, mem);
+    bool made = true;
+    for (int i = 0; i < 12000 && made; i++) made = SSL_key_update(p.s, SSL_KEY_UPDATE_NOT_REQUESTED) == 1 && SSL_do_handshake(p.s) == 1;
+    CHECK(made && SSL_write(p.s, "an answer", 9) == 9);
+    char *flood;
+    long len = BIO_get_mem_data(mem, &flood), off = 0;
+    int r = DQ_TLS_WANT_READ, most_there = 0, most_read = 0;
+    unsigned calls = 0;
+    char b[64];
+    while (r == DQ_TLS_WANT_READ && calls < 10000) {
+        ssize_t w;
+        while (off < len && (w = send(p.sv[1], flood + off, len - off < 16384 ? (size_t)(len - off) : 16384, 0)) > 0) off += w;
+        int before = 0, after = 0;
+        CHECK(ioctl(p.sv[0], FIONREAD, &before) == 0);
+        r = dq_tls_read(p.c, b, sizeof b);
+        CHECK(ioctl(p.sv[0], FIONREAD, &after) == 0);
+        if (before > most_there) most_there = before;
+        if (before - after > most_read) most_read = before - after;
+        calls++;
+        if (r == DQ_TLS_WANT_READ && before == 0 && off == len) break;   /* (nothing left to read, and no answer) */
+    }
+    if (r != 9 || most_there < 100000 || most_read > 70000)
+        fprintf(stderr, "%ld octets of key updates: read %d (%s) after %u calls, up to %d of %d octets in one\n", len, r, dq_tls_errstr(p.t), calls, most_read, most_there);
+    CHECK(r == 9 && !memcmp(b, "an answer", 9));
+    CHECK(most_there >= 100000 && most_read <= 70000);   /* (four reads of a record buffer, 16 KiB and some) */
+    CHECK(dq_tls_write(p.c, "x", 1) == 1);
+    tls_pair_close(&p);
 }
 
 /* RFC 7830 3, RFC 8467 4.1 around the exact multiples: for every length of a name one OPT record, one padding option, the last one, zeros, and no more octets than needed */
@@ -2113,6 +2303,7 @@ int main(void) {
     test_io();
     test_tcp();
     test_tls_opts();
+    test_tls_pair();
     test_tls_padding();
     test_tls_report();
     test_emit();
