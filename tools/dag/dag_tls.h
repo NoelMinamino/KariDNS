@@ -17,4 +17,11 @@
 bool dag_tls_ctx_verify(SSL_CTX *ctx, const char *ca_file, bool default_store);
 void dag_tls_ssl_peer(SSL *ssl, const char *host, bool verify, bool doh);
 
+/* dag_tls_end(): the end of a TLS connection (ssl may be NULL: the handshake failed): the close_notify, and our direction of the socket is closed.  The socket itself is kept for a
+ * while, so that the server's close_notify is not answered with a reset (tools/common/dq_close.h says what those resets do on FreeBSD).
+ * dag_tls_end_all(): closes the sockets this thread has kept, once the server has closed them; it waits for that 20 ms for each socket at most: a single query is not held up
+ * noticeably by a server that does not close.  Called at the exit of dag, and by each worker of --replay at its end. */
+void dag_tls_end(SSL *ssl, int sock);
+void dag_tls_end_all(void);
+
 #endif /* DAG_TLS_H */

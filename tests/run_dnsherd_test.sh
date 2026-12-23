@@ -224,7 +224,8 @@ want "truncated answers" lookups=50 ok=50 udp=50 tcp=50 truncated=50 retries=0 a
 [ "$(grep -c ' tcp ' "$W/log1")" = 50 ] || fail "TCP queries at the server: $(grep -c ' tcp ' "$W/log1")"
 run -s "$S1" -n www.example.test -N 50 -Q 200 -c 10 --tcp
 want "--tcp" ok=50 udp=0 tcp=50
-run -s "127.0.0.1:$PX" -n www.example.test -N 3 -c 3 --tcp -Q 50
+# (the refusal is a reset, and FreeBSD sends about 200 a second for the whole host: beside a load it comes for a later SYN, after 1, 3, 7 ... s)
+run -s "127.0.0.1:$PX" -n www.example.test -N 3 -c 3 --tcp -Q 50 -t 30 --max-timeout 30
 [ "$RC" -eq 1 ] && [ "$(j net_errors)" = 9 ] || fail "TCP to a closed port: exit $RC $(cat "$OUT")"
 # loopback source to a non-loopback destination (RFC 1122): the kernel refuses connect() (Linux EINVAL) or send() (FreeBSD EADDRNOTAVAIL); nothing is sent
 run --bind-addrs 127.0.0.1 -s 192.0.2.1:53 -n www.example.test -N 2 -c 2 -Q 50

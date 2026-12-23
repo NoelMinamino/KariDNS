@@ -63,6 +63,8 @@ typedef struct {
     atomic_bool done;
 } worker_t;
 
+#define FINISH_NS 1000000000u   /* the longest wait for the server to close the connections at the end of a run */
+
 static void reap(worker_t *w, uint64_t now) {
     if (now - w->last_reap < 1000000) return;   /* the timeout is seconds: once per millisecond is enough, and a pass over thousands of channels is not for every loop */
     w->last_reap = now;
@@ -181,7 +183,10 @@ static void *worker_main(void *arg) {
             if (w->ops->pick) {   /* TCP: a connection that is up and has room; none now: nothing is sent this time (an answer or a connect wakes the receive call) */
                 int pc = w->ops->pick(w->io, c);
                 if (pc == -2) {   /* TCP: no connection for a whole timeout; what is outstanding is waited for, nothing more is sent */
-                    fprintf(stderr, "dnsqps: no %s connection to the server for %.1f s: giving up (%" PRIu64 " queries sent)\n", cfg->qo.tls ? "TLS" : "TCP", cfg->timeout, w->cnt.sent);
+                    char why[320];
+                    w->ops->why(w->io, why, sizeof why);
+                    fprintf(stderr, "dnsqps: no %s connection to the server for %.1f s: giving up (%" PRIu64 " queries sent)%s%s\n", cfg->qo.tls ? "TLS" : "TCP", cfg->timeout, w->cnt.sent, why[0] ? "; the last error: " : "", why);
+                    w->cnt.gave_up = 1;
                     sending = false;
                     cap = 0;
                 } else if (pc < 0) cap = 0;
@@ -263,6 +268,7 @@ static void *worker_main(void *arg) {
     if (w->ops->stats) w->ops->stats(w->io, &w->cnt);
     publish(w);
     atomic_store(&w->done, true);
+    if (w->ops->finish) w->ops->finish(w->io, dq_now_ns() + FINISH_NS);   /* (every thread at the same time, and after its last query: not in the run time) */
     return NULL;
 }
 
@@ -391,8 +397,16 @@ static int die(const char *msg) {
     return 2;
 }
 
-static void free_worker(worker_t *w, const dq_io_ops_t *ops, bool opened) {
-    if (opened && w->io) ops->close(w->io);
+/* the paths of the first n workers.  When the workers did not run (another one could not be opened, the controller went away) their connections are ended here */
+static void close_paths(worker_t *ws, unsigned n, const dq_io_ops_t *ops) {
+    for (int wait = 0; wait < 2 && ops->finish; wait++) {
+        uint64_t until = wait ? dq_now_ns() + FINISH_NS : 0;
+        for (unsigned k = 0; k < n; k++) ops->finish(ws[k].io, until);
+    }
+    for (unsigned k = 0; k < n; k++) { ops->close(ws[k].io); ws[k].io = NULL; }
+}
+
+static void free_worker(worker_t *w) {
     if (w->chan) {
         for (unsigned c = 0; c < w->nchan; c++) free(w->chan[c].sent_ns);
         free(w->chan);
@@ -411,12 +425,13 @@ static int check_chan_limit(const dq_io_ops_t *ops, const dq_cfg_t *cfg, unsigne
         }
         return 0;
     }
-    uint64_t lim = dq_fd_limit(), need = total + nthr + (cfg->null_target ? nthr + (cfg->qo.tcp ? total : 0) : 0) + 32;   /* the sockets, one wait descriptor per thread, a reflector socket per thread, the std streams and the rest */
+    uint64_t old = (uint64_t)nthr * dq_tcp_old_socks(cfg);   /* (TLS: ended connections, as many as there are channels and a fixed number) */
+    uint64_t lim = dq_fd_limit(), need = total + old + nthr + (cfg->null_target ? nthr + (cfg->qo.tcp ? total : 0) : 0) + 32;   /* the sockets, one wait descriptor per thread, a reflector socket per thread, the std streams and the rest */
     if (need > lim) {
-        uint64_t fixed = 32 + nthr + (cfg->null_target ? nthr : 0), per = (uint64_t)nthr * (cfg->null_target && cfg->qo.tcp ? 2 : 1);   /* (a TCP reflector in this process holds the other end of every connection) */
+        uint64_t fixed = 32 + nthr + (cfg->null_target ? nthr : 0) + (old ? old - total : 0), per = (uint64_t)nthr * ((cfg->null_target && cfg->qo.tcp) || old ? 2 : 1);   /* (a TCP reflector in this process holds the other end of every connection) */
         uint64_t most = lim > fixed ? (lim - fixed) / per : 0;
-        snprintf(err, errlen, "-T %u x -c %u = %" PRIu64 " sockets need about %" PRIu64 " open files, the limit is %" PRIu64 " (RLIMIT_NOFILE, ulimit -n; the hard limit is as far as dnsqps raises it): at most -c %" PRIu64 " with -T %u",
-                 nthr, nchan, total, need, lim, most, nthr);
+        snprintf(err, errlen, "-T %u x -c %u = %" PRIu64 " sockets need about %" PRIu64 " open files%s, the limit is %" PRIu64 " (RLIMIT_NOFILE, ulimit -n; the hard limit is as far as dnsqps raises it): at most -c %" PRIu64 " with -T %u",
+                 nthr, nchan, total, need, old ? " (over TLS the sockets of ended connections are kept for a while: another -c and 64 per thread)" : "", lim, most, nthr);
         return -1;
     }
     return 0;
@@ -528,15 +543,13 @@ static int run_engine(dq_cfg_t *cfg, const dq_run_hooks_t *hooks, dq_report_t *r
                 if (getsockname(refl[i].s, (struct sockaddr *)&bs, &bl) < 0) {
                     char eb[160];
                     snprintf(err, errlen, "getsockname on reflector: %s", dq_sock_strerror(dq_sock_errno(), eb, sizeof eb));
-                    for (unsigned k = 0; k < i; k++) ops->close(ws[k].io);
-                    nopen = 0;
                     goto out;
                 }
                 sa->sin_port = bs.sin_port;
             }
             ws[i].cfg = cfg;
             if (ops->open(&ws[i].io, cfg, &wtg, i, nchan, err, errlen) < 0) {
-                for (unsigned k = 0; k < i; k++) ops->close(ws[k].io);
+                close_paths(ws, i, ops);
                 nopen = 0;
                 opened_ok = false;
                 break;
@@ -709,6 +722,7 @@ raw_failed:
     rep->sink = cfg->null_sink;
     rep->tcp = cfg->qo.tcp;
     rep->keepopen = cfg->qo.keepopen;
+    rep->port_rate = cfg->qo.tcp && (!cfg->qo.keepopen || cfg->queries_per_conn) ? dq_tcp_port_rate(&tg.dst) : 0;
     rep->pipeline = cfg->pipeline;
     rep->tls = cfg->qo.tls;
     rep->tls_resume = !cfg->tls_no_resume;
@@ -720,7 +734,8 @@ raw_failed:
 out:
     atomic_store(&rstop, true);
     if (ws) {
-        for (unsigned i = 0; i < nthr; i++) free_worker(&ws[i], ops, i < nopen);
+        close_paths(ws, nopen, ops);
+        for (unsigned i = 0; i < nthr; i++) free_worker(&ws[i]);
         free(ws);
     }
     refl_join(refl, nrefl);   /* (a reflector that was started early must stop before its socket is closed) */

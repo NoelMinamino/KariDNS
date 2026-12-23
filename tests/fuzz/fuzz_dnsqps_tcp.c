@@ -26,7 +26,7 @@ const char *dq_tls_errstr(const dq_tls_t *t) { (void)t; return ""; }
 dq_tlsc_t *dq_tls_start(dq_tls_t *t, dq_sock_t s) { (void)t; (void)s; return NULL; }
 bool dq_tls_resumed(const dq_tlsc_t *c) { return c->odd; }
 void dq_tls_describe(const dq_tlsc_t *c, char *buf, size_t n) { (void)c; snprintf(buf, n, "simulated"); }
-void dq_tls_end(dq_tlsc_t *c) { (void)c; }
+bool dq_tls_end(dq_tlsc_t *c) { (void)c; return false; }
 bool dq_tls_pending(const dq_tlsc_t *c) { return c->at < c->len; }
 int dq_tls_handshake(dq_tlsc_t *c) {
     if (c->steps == 0) return c->bad && c->rec == 7 ? DQ_TLS_ERR : 1;

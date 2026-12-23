@@ -529,15 +529,10 @@ tcp_conn_cache_t g_cached_conn = {
 };
 
 void close_cached_tcp(void) {
-    if (g_cached_conn.ssl) {
-        SSL_shutdown(g_cached_conn.ssl);
-        SSL_free(g_cached_conn.ssl);
-        g_cached_conn.ssl = NULL;
-    }
-    if (g_cached_conn.sock >= 0) {
-        close(g_cached_conn.sock);
-        g_cached_conn.sock = -1;
-    }
+    if (g_cached_conn.ssl) dag_tls_end(g_cached_conn.ssl, g_cached_conn.sock);
+    else if (g_cached_conn.sock >= 0) close(g_cached_conn.sock);
+    g_cached_conn.ssl = NULL;
+    g_cached_conn.sock = -1;
     g_cached_conn.server[0] = '\0';
     g_cached_conn.port = 0;
     g_cached_conn.is_tls = false;
@@ -803,7 +798,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
         send_proxyv2_if_enabled(sock, qo, true);
         ssl = establish_tls(sock, qo, server, port);
         if (!ssl) {
-            close(sock);
+            dag_tls_end(NULL, sock);
             return -1;
         }
         if (qo && qo->keep_tcp_open) {
@@ -829,7 +824,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
         set_socket_timeouts(sock, timeout_sec);
         send_proxyv2_if_enabled(sock, qo, true);
         ssl = establish_tls(sock, qo, server, port);
-        if (!ssl) { close(sock); return -1; }
+        if (!ssl) { dag_tls_end(NULL, sock); return -1; }
         if (qo && qo->keep_tcp_open) {
             g_cached_conn.sock = sock;
             g_cached_conn.ssl = ssl;
@@ -848,7 +843,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
         }
     } else if (!write_ok) {
         close_cached_tcp();
-        if (!(qo && qo->keep_tcp_open)) { SSL_shutdown(ssl); SSL_free(ssl); close(sock); }
+        if (!(qo && qo->keep_tcp_open)) dag_tls_end(ssl, sock);
         return -1;
     }
 
@@ -868,7 +863,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             set_socket_timeouts(sock, timeout_sec);
             send_proxyv2_if_enabled(sock, qo, true);
             ssl = establish_tls(sock, qo, server, port);
-            if (!ssl) { close(sock); return -1; }
+            if (!ssl) { dag_tls_end(NULL, sock); return -1; }
             if (qo && qo->keep_tcp_open) {
                 g_cached_conn.sock = sock;
                 g_cached_conn.ssl = ssl;
@@ -892,7 +887,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             }
         } else {
             close_cached_tcp();
-            if (!(qo && qo->keep_tcp_open)) { SSL_shutdown(ssl); SSL_free(ssl); close(sock); }
+            if (!(qo && qo->keep_tcp_open)) dag_tls_end(ssl, sock);
             return -1;
         }
     }
@@ -900,7 +895,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
     if (rlen > resp_cap) {
         // TLSストリームの同期崩れを防ぐため直ちに切断する
         close_cached_tcp();
-        if (!(qo && qo->keep_tcp_open)) { SSL_shutdown(ssl); SSL_free(ssl); close(sock); }
+        if (!(qo && qo->keep_tcp_open)) dag_tls_end(ssl, sock);
         return -1;
     }
     size_t total_read = 0;
@@ -919,7 +914,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             set_socket_timeouts(sock, timeout_sec);
             send_proxyv2_if_enabled(sock, qo, true);
             ssl = establish_tls(sock, qo, server, port);
-            if (!ssl) { close(sock); return -1; }
+            if (!ssl) { dag_tls_end(NULL, sock); return -1; }
             if (qo && qo->keep_tcp_open) {
                 g_cached_conn.sock = sock;
                 g_cached_conn.ssl = ssl;
@@ -946,7 +941,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             if (rlen2 > resp_cap) {
                 // TLSストリームの同期崩れを防ぐため直ちに切断する
                 close_cached_tcp();
-                if (!(qo && qo->keep_tcp_open)) { SSL_shutdown(ssl); SSL_free(ssl); close(sock); }
+                if (!(qo && qo->keep_tcp_open)) dag_tls_end(ssl, sock);
                 return -1;
             }
             total_read = 0;
@@ -961,16 +956,12 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             }
         } else {
             close_cached_tcp();
-            if (!(qo && qo->keep_tcp_open)) { SSL_shutdown(ssl); SSL_free(ssl); close(sock); }
+            if (!(qo && qo->keep_tcp_open)) dag_tls_end(ssl, sock);
             return -1;
         }
     }
 
-    if (!(qo && qo->keep_tcp_open)) {
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-        close(sock);
-    }
+    if (!(qo && qo->keep_tcp_open)) dag_tls_end(ssl, sock);
     return (ssize_t)total_read;
 }
 
@@ -1034,7 +1025,7 @@ retry:
         send_proxyv2_if_enabled(sock, qo, true);
         if (qo->doh_tls) {
             ssl = establish_tls(sock, qo, server, port);
-            if (!ssl) { close(sock); return -1; }
+            if (!ssl) { dag_tls_end(NULL, sock); return -1; }
         }
         if (qo && qo->keep_tcp_open) {
             g_cached_conn.sock = sock;
@@ -1152,8 +1143,8 @@ cleanup:
     if (ret_len <= 0 || !(qo && qo->keep_tcp_open) || !framing_complete) {
         close_cached_tcp();
         if (!(qo && qo->keep_tcp_open)) {
-            if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); }
-            if (sock >= 0) close(sock);
+            if (ssl) dag_tls_end(ssl, sock);
+            else if (sock >= 0) close(sock);
         }
     }
     return ret_len;

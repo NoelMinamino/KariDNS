@@ -163,6 +163,8 @@ typedef struct {
     uint64_t connects, connect_fails, resets, server_closes, short_reads, conn_sum_ns, conn_cnt, conn_max_ns;   /* TCP: connections made, refused or timed out, reset (RST), closed by the server, closed in the middle of an answer; the time of the connects */
     uint64_t tls_handshakes, tls_resumed, tls_errors, tls_full_sum_ns, tls_res_sum_ns, tls_max_ns;   /* TLS: handshakes finished (tls_resumed of them with a saved session), handshakes and connections that failed in TLS; the time of the full and of the resumed ones, the longest */
     uint64_t sent, completed, lost, malformed, unmatched, foreign, send_errs, recv_errs, sent_bytes, recv_bytes, truncated;   /* truncated: completed answers with TC=1 (an RRL slip, an answer too big for UDP) */
+    uint64_t gave_up;   /* TCP: threads that stopped early, without a connection for a whole timeout */
+    uint64_t local_errors, ports_short;   /* TCP: connections that could not be started for want of something of this host (they are in connect_fails too); threads that used up half of their source ports */
     uint64_t rcode[DQ_NRCODE];
 } dq_counts_t;
 
@@ -181,6 +183,7 @@ typedef struct {
     bool sink;
     bool tcp, keepopen;          /* TCP: the queries went over connections (one per query, or kept) */
     unsigned pipeline;
+    uint64_t port_rate;          /* dq_tcp_port_rate() of the sender, or the sum of the senders */
     bool tls, tls_resume;        /* DNS over TLS; with resumption */
 } dq_report_t;
 
@@ -303,9 +306,20 @@ typedef struct {
     /* TCP only: the channels' ID slots (the queries outstanding on a connection are what the worker has in its slots), and a function to call when a connection was lost with queries
      * on it: the worker gives those up at once (counts them lost, frees the slots) instead of at the timeout */
     void (*bind)(dq_io_t *io, dq_chan_t *chans, void (*drop)(void *ctx, unsigned chan), void *ctx);
+    /* TCP only: the run is over: ends every connection (TLS: with a close_notify) and waits until the server has closed them too, at most until the time `until` (dq_now_ns(); 0 = ends
+     * them and does not wait; the call comes again) */
+    void (*finish)(dq_io_t *io, uint64_t until);
+    /* TCP only: why the last connection failed ("" = none has) */
+    void (*why)(dq_io_t *io, char *buf, size_t n);
 } dq_io_ops_t;
 
 extern const dq_io_ops_t dq_io_sendto, dq_io_mmsg, dq_io_xdp, dq_io_netmap, dq_io_tcp, dq_io_tls;
+uint64_t dq_tcp_port_rate(const struct sockaddr_storage *dst);   /* the new connections a second to one server that the source ports of this host allow for long; 0 = not known, or no limit */
+#ifdef KARIDNS_UNIT_TEST
+extern int dq_test_connect_errno;
+extern unsigned dq_test_ports;
+#endif
+unsigned dq_tcp_old_socks(const dq_cfg_t *c);   /* the sockets of ended connections that a worker keeps for a while (TLS), beside its -c */
 /* the path for cfg->io: ops for a mode (NULL = not available here, why in *why) */
 const dq_io_ops_t *dq_io_for(int mode, const char **why);
 /* the loopback reflector (--null-target, --reflect): answers every datagram it gets with QR set; runs until *stop */

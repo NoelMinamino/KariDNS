@@ -156,6 +156,7 @@ echo 'zone "broken.test" { type bogus; };' >> "$T/karidns.conf"
 ctl reload > "$T/reload.out" 2>&1; rst=$?
 cp "$T/karidns.conf.good" "$T/karidns.conf"   # (the server keeps the configuration it has; nothing reloads it again)
 if [ "$rst" = 3 ]; then ok "the broken configuration is refused by karictl reload (exit 3)"; else bad "karictl reload of a broken configuration exited $rst" "$(cat "$T/reload.out")"; fi
+kari_wait_log "$LOG" 'Failed to transfer zone s\.example\.test' 30 || true   # (the refused connect can take seconds: FreeBSD limits the resets of the host)
 sleep 1
 
 # ---------------------------------------------------------------- B. karictl stats
