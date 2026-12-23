@@ -47,7 +47,7 @@ sh tests/run_md2man_test.sh       # fresh pages, mandoc -T lint, the converter's
 
 | Platform | Script | Built from |
 |---|---|---|
-| FreeBSD | `packaging/freebsd/build_pkg.sh [--db none\|sqlite3\|postgresql\|both]`, `build_signer_pkg.sh`, `build_webadmin_pkg.sh` | `./configure --march=none`, `make`, then `make install-... DESTDIR=<stage>`; the package lists every staged file with its mode and root:wheel (`packaging/freebsd/pkg_files.sh`) |
+| FreeBSD | `packaging/freebsd/build_pkg.sh [--db none\|sqlite3\|postgresql\|both]`, `build_signer_pkg.sh`, `build_webadmin_pkg.sh`, `build_tools_pkg.sh` | `./configure --march=none`, `make`, then `make install-... DESTDIR=<stage>`; the package lists every staged file with its mode and root:wheel (`packaging/freebsd/pkg_files.sh`) |
 | Linux (x86_64 on `ubuntu-latest`, aarch64 on the native `ubuntu-24.04-arm` runner, no emulation) | `packaging/linux/build_linux_pkgs.sh` (tar.gz, deb, rpm with `packaging/linux/dag.spec`) | `make dag dnsqps dnsherd` (dnsqps with `DQ_XDP_CFLAGS=`: no AF_XDP, no libxdp dependency); the deb and the rpm with `make install-dag install-man-dag DESTDIR=...` |
 | macOS | `packaging/macos/build_dmg.sh` (dmg, tar.gz) | `make dag dnsqps dnsherd`; the three programs, `man/dag.1`, `man/dnsqps.1`, `man/dnsherd.1` and the manuals copied |
 | Homebrew | `packaging/homebrew/update_formula.sh <tag>` (writes `Formula/dag.rb` from `dag.rb.template`) | the tag's source tarball; the formula runs `./configure`, `make dag`, `make dnsherd` and `make dnsqps` |
@@ -55,7 +55,7 @@ sh tests/run_md2man_test.sh       # fresh pages, mandoc -T lint, the converter's
 
 What goes where is the `Makefile`'s list (docs/building.md "INSTALLING"); a file that a package should hold is added there, and `tests/install_manifest.txt` with it. The release build (`.github/workflows/release-build.yml`, see MAKING A RELEASE) builds every package on its platform and checks it:
 
-- **FreeBSD** (14 and 15, in a VM): the plain package is installed with `pkg add` (the libraries are the base system's OpenSSL, no AVX-512, the files are there, `dag` answers); the three database packages one after the other (the loader and `karidns-zone` report the drivers of the package); the signer and the WebAdmin on top of `karidns-sqlite3` (the user, the wrapper, `--version`).
+- **FreeBSD** (14 and 15, in a VM): the plain package is installed with `pkg add` (the libraries are the base system's OpenSSL, no AVX-512, the files are there, `dag` answers); the three database packages one after the other (the loader and `karidns-zone` report the drivers of the package); the signer and the WebAdmin on top of `karidns-sqlite3` (the user, the wrapper, `--version`); the WebAdmin on top of `karidns-tools`, which then refuses `karidns-sqlite3`.
 - **Linux**: the rpm in a Rocky Linux container, the deb and the tarball on Ubuntu, each installed and run.
 - **macOS**: the tarball and the dmg; **Homebrew**: the formula is written for the tag.
 
@@ -96,6 +96,7 @@ sh packaging/freebsd/build_pkg.sh --db postgresql "" ./dist
 sh packaging/freebsd/build_pkg.sh --db both "" ./dist
 sh packaging/freebsd/build_signer_pkg.sh "" ./dist
 sh packaging/freebsd/build_webadmin_pkg.sh "" ./dist
+sh packaging/freebsd/build_tools_pkg.sh "" ./dist
 ```
 
 The scripts are the ones of the amd64 build; the ABI in the file names comes from `pkg config ABI` (`pkg_abi` in `packaging/freebsd/pkg_files.sh`, which spells the machine `aarch64`, not `arm64`), so the six files are `karidns-X.Y.Z-FreeBSD-15-aarch64.pkg`, `karidns-sqlite3-...`, `karidns-postgresql-...`, `karidns-db-...`, `karidns-signer-...` and `karidns-webadmin-...`. Check that every file name ends in `-FreeBSD-15-aarch64.pkg` and that `pkg info -F FILE` shows `Architecture: FreeBSD:15:aarch64`. Then download the draft release's `SHA256SUMS.txt`, append the new checksums and attach everything (the draft stays a draft until all are there):

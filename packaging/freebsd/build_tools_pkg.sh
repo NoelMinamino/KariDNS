@@ -9,7 +9,8 @@ set -e
 #
 # The package provides karidns-zone and karicheck, as the server packages with a database do (karidns-sqlite3, karidns-postgresql, karidns-db), so it
 # satisfies what karidns-webadmin requires.  Install one of the four: they hold the same two files, and `pkg add` refuses the second because of the
-# overlap (no `conflicts` in the manifest, for the reason given in build_pkg.sh).
+# overlap (no `conflicts` in the manifest, for the reason given in build_pkg.sh).  The plain karidns package holds karicheck, so it does not go with this one either.
+# karicheck checks zone files and configurations; `karicheck db` runs karidns-dbloader, which is not in this package.
 # --no-build packages the binaries that are already built in the tree.  Without it everything is rebuilt (`make clean`).
 
 usage() {
@@ -109,9 +110,9 @@ prefix: "/usr/local"
 licenselogic: "single"
 licenses: [ "MIT" ]
 desc: <<EOD
-karidns-zone (import, export and change of the zones in a PowerDNS database; driver(s): ${DRIVERS}) and karicheck (the check of zones, configurations and
-databases) of KariDNS, for a host without the server: karidns-webadmin needs both. The packages karidns-sqlite3, karidns-postgresql and karidns-db hold
-the same two programs: install this package or one of them, not both.
+karidns-zone (import, export and change of the zones in a PowerDNS database; driver(s): ${DRIVERS}) and karicheck (the check of zone files and
+configurations; karicheck db needs karidns-dbloader, which is not in this package) of KariDNS, for a host without the server: karidns-webadmin needs both
+programs. It cannot be installed beside a server package (karidns, karidns-sqlite3, karidns-postgresql, karidns-db): they hold the same files.
 EOD
 categories: [ "dns", "net", "sysutils" ]
 provides: [ "karidns-zone", "karicheck" ]
