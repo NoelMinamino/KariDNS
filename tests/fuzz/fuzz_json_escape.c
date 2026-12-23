@@ -1,8 +1,8 @@
 /*
- * fuzz_json_escape.c - the JSON writer of karicheck --json (dns_diag.c).
+ * fuzz_json_escape.c - the JSON strings of every program (dns_json.c) and the JSON writer of karicheck --json (dns_diag.c).
  *
  * Every string in the document comes from a file or from the database loader, so any byte may arrive.  The input goes through
- * dns_diag_json_escape() (the result must be valid JSON string content and valid UTF-8, and the length must agree with a second call into
+ * dns_json_escape() (the result must be valid JSON string content and valid UTF-8, and the length must agree with a second call into
  * a buffer of that size), and through the whole writer: the input is the text, the file name and the zone of messages, with and without
  * a line number and a detail line.  The document must be well formed: strings end where they should, escapes are the legal ones, no raw
  * control character, nothing but valid UTF-8.
@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "dns_diag.h"
+#include "dns_json.h"
 
 /* the content of a JSON string (without the quotes): only legal escapes, no raw control character or quote, valid UTF-8 (RFC 3629) */
 static bool content_ok(const unsigned char *s, size_t n) {
@@ -74,17 +75,49 @@ static bool doc_ok(const unsigned char *d, size_t n) {
     return true;
 }
 
+/* what a writer to a FILE makes of the C string s: a string with its quotes, malloc'd (NULL: no memory) */
+static char *written(void (*put)(FILE *, const char *), const char *s, size_t *n) {
+    char *out = NULL;
+    FILE *f = open_memstream(&out, n);
+    if (!f) return NULL;
+    put(f, s);
+    fclose(f);
+    if (*n < 2 || out[0] != '"' || out[*n - 1] != '"' || !content_ok((const unsigned char *)out + 1, *n - 2)) abort();
+    return out;
+}
+
+/* dns_json_fput_octets(): nothing is lost, the escapes read back (a \u00XX as one octet) give the input */
+static void check_octets(const char *s) {
+    size_t n, i = 1;
+    char *out = written(dns_json_fput_octets, s, &n);
+    if (!out) return;
+    for (const char *p = s; *p; p++) {
+        unsigned c = (unsigned char)out[i++];
+        if (c == '\\') {
+            c = (unsigned char)out[i++];
+            if (c == 'u') {
+                char hex[5] = { out[i], out[i + 1], out[i + 2], out[i + 3], 0 };
+                c = (unsigned)strtoul(hex, NULL, 16);
+                i += 4;
+            }
+        }
+        if (c != (unsigned char)*p) abort();
+    }
+    if (i != n - 1) abort();
+    free(out);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size > 65536) return 0;
 
-    size_t need = dns_diag_json_escape(NULL, 0, (const char *)data, size);
+    size_t need = dns_json_escape(NULL, 0, (const char *)data, size);
     char *esc = malloc(need + 1);
     if (!esc) return 0;
-    size_t got = dns_diag_json_escape(esc, need + 1, (const char *)data, size);
+    size_t got = dns_json_escape(esc, need + 1, (const char *)data, size);
     if (got != need || strlen(esc) != need) abort();
     if (!content_ok((const unsigned char *)esc, need)) abort();
     char small[16];                                                        /* a cut result is still a prefix of the full one */
-    if (dns_diag_json_escape(small, sizeof(small), (const char *)data, size) != need) abort();
+    if (dns_json_escape(small, sizeof(small), (const char *)data, size) != need) abort();
     if (strncmp(small, esc, sizeof(small) - 1) != 0) abort();
     free(esc);
 
@@ -93,6 +126,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (!text) return 0;
     memcpy(text, data, size);
     text[size] = '\0';
+    size_t wn;
+    char *w = written(dns_json_fput, text, &wn);
+    if (w) {
+        size_t en = dns_json_escape(NULL, 0, text, strlen(text));
+        char *e = malloc(en + 1);
+        if (e && (dns_json_escape(e, en + 1, text, strlen(text)) != wn - 2 || memcmp(e, w + 1, en) != 0)) abort();   /* (the two sinks agree) */
+        free(e);
+        free(w);
+    }
+    check_octets(text);
     const char *part2 = text + (size ? data[0] % (strlen(text) + 1) : 0);
     dns_diag_json_start(size && (data[0] & 1) ? "zone" : NULL, text);
     dns_diag_set_file(part2);

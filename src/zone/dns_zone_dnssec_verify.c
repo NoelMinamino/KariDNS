@@ -298,31 +298,9 @@ static void check_nsec_chain(vctx_t *c, uint16_t *types, uint8_t *tmp) {
     free(idx);
 }
 
-static int b32v(int ch) {
-    if (ch >= '0' && ch <= '9') return ch - '0';
-    if (ch >= 'a' && ch <= 'v') return ch - 'a' + 10;
-    if (ch >= 'A' && ch <= 'V') return ch - 'A' + 10;
-    return -1;
-}
-
 /* a 32-character base32hex label (RFC 4648 section 7) of a 20-octet hash */
 static bool b32hex_hash(const uint8_t *label, size_t len, uint8_t out[20]) {
-    if (len != 32) return false;
-    uint64_t acc = 0;
-    int bits = 0;
-    size_t o = 0;
-    for (size_t i = 0; i < 32; i++) {
-        int v = b32v(label[i]);
-        if (v < 0) return false;
-        acc = (acc << 5) | (uint64_t)v;
-        bits += 5;
-        if (bits >= 8) {
-            bits -= 8;
-            if (o < 20) out[o++] = (uint8_t)(acc >> bits);
-            acc &= ((uint64_t)1 << bits) - 1;
-        }
-    }
-    return o == 20 && acc == 0;
+    return len == 32 && dns_base32hex_decode((const char *)label, len, out, 20) == 20;
 }
 
 /* The NSEC3 owners the chain must have, and may have.  Without opt-out: the set of RFC 5155 section 7.1.  With opt-out the insecure delegations (and the empty

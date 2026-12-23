@@ -48,6 +48,7 @@
 #include "dag_plus_opts.h"
 #include "dag_pcap_l4.h"
 #include "dag_tcp_reassembly.h"
+#include "dns_json.h"
 
 #include "dag_http.h"
 #include "dag_tls.h"
@@ -425,41 +426,6 @@ static bool questions_equal(const uint8_t *p1, size_t l1, const uint8_t *p2, siz
         o2 += 4;
     }
     return true;
-}
-
-/* The length of the valid UTF-8 sequence (RFC 3629: shortest form, no surrogates, nothing above U+10FFFF) at p, 0 when there is none. */
-static size_t replay_utf8_len(const unsigned char *p) {
-    if (p[0] >= 0xC2 && p[0] <= 0xDF) return (p[1] & 0xC0) == 0x80 ? 2 : 0;
-    if (p[0] >= 0xE0 && p[0] <= 0xEF) {
-        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return 0;
-        if (p[0] == 0xE0 && p[1] < 0xA0) return 0;
-        if (p[0] == 0xED && p[1] >= 0xA0) return 0;
-        return 3;
-    }
-    if (p[0] >= 0xF0 && p[0] <= 0xF4) {
-        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) return 0;
-        if (p[0] == 0xF0 && p[1] < 0x90) return 0;
-        if (p[0] == 0xF4 && p[1] >= 0x90) return 0;
-        return 4;
-    }
-    return 0;
-}
-
-/* A string for a JSON value (RFC 8259 sections 7 and 8.1): '"', '\' and the control characters escaped, a byte that is no valid UTF-8 as \u00XX.
- * The text is the target and the capture path as the user typed them. */
-static void replay_json_str(const char *s) {
-    putchar('"');
-    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
-        if (*p == '"' || *p == '\\') printf("\\%c", *p);
-        else if (*p < 0x20 || *p == 0x7f) printf("\\u%04x", *p);
-        else if (*p >= 0x80) {
-            size_t n = replay_utf8_len(p);   /* a byte that is no part of valid UTF-8 would make the document invalid (RFC 8259 section 8.1) */
-            if (n == 0) printf("\\u%04x", *p);
-            else { fwrite(p, 1, n, stdout); p += n - 1; }
-        }
-        else putchar(*p);
-    }
-    putchar('"');
 }
 
 static int compare_replay_rr(const void *p1, const void *p2) {
@@ -1064,7 +1030,7 @@ static ssize_t replay_exchange_tls(const char *server, int port, bool doh,
     }
     SSL_set_fd(ssl, (int)fd);
     /* RFC 6066 SNI (not for an address); with +tls-ca the name (or address) the certificate must carry */
-    dag_tls_ssl_peer(ssl, g_replay_tls_hostname ? g_replay_tls_hostname : server, g_replay_tls_verify);
+    dag_tls_ssl_peer(ssl, g_replay_tls_hostname ? g_replay_tls_hostname : server, g_replay_tls_verify, doh);
     if (!doh) {
         SSL_set_alpn_protos(ssl, (const unsigned char *)"\x03" "dot", 4);  // RFC 7858 §3.1
     } else {
@@ -2250,7 +2216,7 @@ static int run_replay_mode_args(int argc, char **argv) {
         printf("  \"skipped_non_query\": { \"total\": %lu, \"update\": %lu, \"notify\": %lu, \"other\": %lu },\n",
                (unsigned long)skipped, (unsigned long)ws.skipped_update, (unsigned long)ws.skipped_notify, (unsigned long)ws.skipped_other);
         printf("  \"server1\": {\n");
-        printf("    \"target\": "); replay_json_str(s1_target); printf(",\n");
+        printf("    \"target\": "); dns_json_fput_octets(stdout, s1_target); printf(",\n");
         printf("    \"sent\": %lu,\n", (unsigned long)ws.s1_stats.queries_sent);
         printf("    \"received\": %lu,\n", (unsigned long)ws.s1_stats.responses_received);
         printf("    \"timeouts\": %lu,\n", (unsigned long)ws.s1_stats.timeouts);
@@ -2262,10 +2228,10 @@ static int run_replay_mode_args(int argc, char **argv) {
         if (opts.has_server2 || opts.compare_recorded) {
             printf(",\n  \"%s\": {\n", s2_label_json);
             if (opts.compare_recorded) {
-                printf("    \"source\": "); replay_json_str(opts.input_path); printf(",\n");
+                printf("    \"source\": "); dns_json_fput_octets(stdout, opts.input_path); printf(",\n");
                 printf("    \"queries_without_response\": %lu,\n", (unsigned long)ws.no_recorded_response);
             } else {
-                printf("    \"target\": "); replay_json_str(s2_target); printf(",\n");
+                printf("    \"target\": "); dns_json_fput_octets(stdout, s2_target); printf(",\n");
             }
             printf("    \"sent\": %lu,\n", (unsigned long)ws.s2_stats.queries_sent);
             printf("    \"received\": %lu,\n", (unsigned long)ws.s2_stats.responses_received);

@@ -196,6 +196,17 @@ static void test_hist(void) {
         CHECK(strstr(buf, "[Interval] t=1.0s sent=10"));
         CHECK(!strstr(buf, "Truncated") && strstr(buf, "\"truncated\":0"));   /* the text line only when there are any */
     }
+    f = tmpfile();   /* RFC 8259 8.1: a server name with an octet that is no UTF-8, and one that is */
+    if (f) {
+        snprintf(rep.server, sizeof rep.server, "caf\xE9 \xC3\xA9\x7F");
+        dq_print_json(f, &rep);
+        rewind(f);
+        char buf[8192];
+        size_t got = fread(buf, 1, sizeof buf - 1, f);
+        buf[got] = '\0';
+        fclose(f);
+        CHECK(strstr(buf, "\"server\":\"caf\xEF\xBF\xBD \xC3\xA9\\u007f\","));
+    }
     /* TC=1 answers (an RRL slip): counted, merged, in the text and the JSON */
     rep.c.truncated = 250;
     dq_counts_t sum;

@@ -11,7 +11,7 @@ void syslog(int priority, const char *format, ...) {
 
 // Mock main so we can include tools/dag/dag.c directly
 // and test its internal static functions (print_response, print_one_rr,
-// print_rdata, check_axfr_soa, base32hex_encode, parse_hex_string, etc.)
+// print_rdata, check_axfr_soa, dns_base32hex_encode, parse_hex_string, etc.)
 #define main dag_main
 #include "../../tools/dag/dag.c"
 #undef main

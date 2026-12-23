@@ -302,7 +302,7 @@ static void *ctl_server(void *arg) {
             else send(c, out, mode == 7 ? 5 : sizeof(out), 0);
         } else if (!strncmp(b, "obspage", 7)) {                /* karictl stats: a page of zones (the first page says there are more) */
             zone_observatory_snapshot_t z[2]; memset(z, 0, sizeof(z));
-            snprintf(z[0].domain, sizeof(z[0].domain), "a\"b\\c.test."); snprintf(z[0].view_name, sizeof(z[0].view_name), "v1");
+            snprintf(z[0].domain, sizeof(z[0].domain), "a\"b\\c.test."); snprintf(z[0].view_name, sizeof(z[0].view_name), "v1\xE9\xC3\xA9");
             snprintf(z[1].domain, sizeof(z[1].domain), "d.test."); z[1].is_secondary = true; z[1].last_transfer_time = 1700000000;
             z[0].queries_total = 5; z[0].tcp_queries = 2; z[1].queries_total = 7;
             bool first = strstr(b, " -\n") != NULL;   /* (no cursor) */
@@ -368,7 +368,28 @@ static void test_karictl(void) {
         run_tool(karictl_main, "karictl", "-c", cp, "stats", NULL);
     }
     g_ctl_mode = 0;
-    run_tool(karictl_main, "karictl", "-c", cp, "stats", "-f", "json", NULL);
+    {   /* RFC 8259 8.1: a view name with an octet that is no UTF-8 */
+        char jp[300], js[16384];
+        snprintf(jp, sizeof(jp), "%s/stats.json", g_tmp);
+        g_out_path = jp;
+        assert(run_tool(karictl_main, "karictl", "-c", cp, "stats", "-f", "json", NULL) == 0);
+        g_out_path = NULL;
+        FILE *jf = fopen(jp, "r");
+        assert(jf);
+        js[fread(js, 1, sizeof(js) - 1, jf)] = '\0';
+        fclose(jf);
+        assert(strstr(js, "{\"zone\":\"a\\\"b\\\\c.test.\",\"view\":\"v1\xEF\xBF\xBD\xC3\xA9\","));
+        /* the same name as a Prometheus label: the page must be UTF-8 too, and the octet stays visible */
+        g_out_path = jp;
+        assert(run_tool(karictl_main, "karictl", "-c", cp, "stats", NULL) == 0);
+        g_out_path = NULL;
+        jf = fopen(jp, "r");
+        assert(jf);
+        js[fread(js, 1, sizeof(js) - 1, jf)] = '\0';
+        fclose(jf);
+        assert(strstr(js, "zone=\"a\\\"b\\\\c.test.\",view=\"v1\\\\233\xC3\xA9\""));
+        assert(!strstr(js, "\xE9\xC3\xA9"));
+    }
     run_tool(karictl_main, "karictl", "-c", cp, "stats", "--format=prometheus", "--limit", "2", NULL);
     run_tool(karictl_main, "karictl", "-c", cp, "stats", "--format", "json", "--limit", "1", NULL);
     run_tool(karictl_main, "karictl", "-c", cp, "stats", "--zones", "*.test", "--after", "0.2.abc", NULL);

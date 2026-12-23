@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "dns_diag.h"
+#include "dns_json.h"
 
 /* ------------------------------------------------------------------------------------------------------------- */
 /* the code table                                                                                                 */
@@ -47,101 +48,6 @@ const char *dns_diag_code_desc(dns_diag_code_t code) {
 
 bool dns_diag_code_retired(dns_diag_code_t code) {
     return (unsigned)code < (unsigned)DC__COUNT && k_codes[code].retired;
-}
-
-/* ------------------------------------------------------------------------------------------------------------- */
-/* JSON string escaping                                                                                           */
-/* ------------------------------------------------------------------------------------------------------------- */
-
-typedef struct {
-    void (*put)(void *ud, const char *s, size_t n);
-    void *ud;
-} esc_sink_t;
-
-/* the length of the valid UTF-8 sequence at s[0..n) (RFC 3629: no overlong forms, no surrogates, nothing above U+10FFFF), or 0 */
-static size_t utf8_seq_len(const unsigned char *s, size_t n) {
-    unsigned char c = s[0];
-    if (c < 0x80) return 1;
-    if (c >= 0xC2 && c <= 0xDF) return n >= 2 && (s[1] & 0xC0) == 0x80 ? 2 : 0;
-    if (c >= 0xE0 && c <= 0xEF) {
-        if (n < 3 || (s[2] & 0xC0) != 0x80) return 0;
-        unsigned char lo = c == 0xE0 ? 0xA0 : 0x80, hi = c == 0xED ? 0x9F : 0xBF;
-        return s[1] >= lo && s[1] <= hi ? 3 : 0;
-    }
-    if (c >= 0xF0 && c <= 0xF4) {
-        if (n < 4 || (s[2] & 0xC0) != 0x80 || (s[3] & 0xC0) != 0x80) return 0;
-        unsigned char lo = c == 0xF0 ? 0x90 : 0x80, hi = c == 0xF4 ? 0x8F : 0xBF;
-        return s[1] >= lo && s[1] <= hi ? 4 : 0;
-    }
-    return 0;
-}
-
-static void esc_core(const unsigned char *s, size_t n, const esc_sink_t *k) {
-    static const char hex[] = "0123456789abcdef";
-    size_t i = 0, run = 0;
-    while (i < n) {
-        unsigned char c = s[i];
-        if (c >= 0x20 && c != 0x7F && c != '"' && c != '\\' && c < 0x80) {
-            i++;
-            continue;
-        }
-        size_t l = c < 0x80 ? 1 : utf8_seq_len(s + i, n - i);
-        if (c >= 0x80 && l > 0) {
-            i += l;                                              /* a valid sequence is part of the plain run */
-            continue;
-        }
-        if (i > run) k->put(k->ud, (const char *)s + run, i - run);
-        if (c < 0x80) {
-            if (c == '"') k->put(k->ud, "\\\"", 2);
-            else if (c == '\\') k->put(k->ud, "\\\\", 2);
-            else {
-                char u[6] = { '\\', 'u', '0', '0', hex[c >> 4], hex[c & 15] };
-                k->put(k->ud, u, 6);
-            }
-            i++;
-            run = i;
-            continue;
-        }
-        k->put(k->ud, "\xEF\xBF\xBD", 3);                     /* U+FFFD for a byte that starts no valid sequence */
-        i++;
-        run = i;
-    }
-    if (i > run) k->put(k->ud, (const char *)s + run, i - run);
-}
-
-typedef struct { char *out; size_t cap, len; } esc_buf_t;
-
-static void esc_put_buf(void *ud, const char *s, size_t n) {
-    esc_buf_t *b = ud;
-    if (b->cap > 0 && b->len < b->cap - 1) {
-        size_t room = b->cap - 1 - b->len;
-        memcpy(b->out + b->len, s, n < room ? n : room);
-    }
-    b->len += n;
-}
-
-size_t dns_diag_json_escape(char *out, size_t cap, const char *in, size_t n) {
-    esc_buf_t b = { out, cap, 0 };
-    esc_sink_t k = { esc_put_buf, &b };
-    esc_core((const unsigned char *)in, n, &k);
-    if (cap > 0) out[b.len < cap - 1 ? b.len : cap - 1] = '\0';
-    return b.len;
-}
-
-static void esc_put_file(void *ud, const char *s, size_t n) {
-    (void)!fwrite(s, 1, n, (FILE *)ud);
-}
-
-/* "text" (or null for NULL) */
-static void json_str(FILE *fp, const char *s) {
-    if (!s) {
-        fputs("null", fp);
-        return;
-    }
-    esc_sink_t k = { esc_put_file, fp };
-    fputc('"', fp);
-    esc_core((const unsigned char *)s, strlen(s), &k);
-    fputc('"', fp);
 }
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -491,11 +397,11 @@ static void json_int_or_null(FILE *fp, long v) {
 int dns_diag_json_finish(FILE *fp, int status) {
     const char *result = status == 0 ? "ok" : status == 2 ? "usage" : "fail";
     fputs("{\n  ", fp);
-    json_str(fp, g.tool[0] ? g.tool : "karicheck");
+    dns_json_fput(fp, g.tool[0] ? g.tool : "karicheck");
     fputs(": 1,\n  \"version\": ", fp);
-    json_str(fp, g.version);
+    dns_json_fput(fp, g.version);
     fputs(",\n  \"command\": ", fp);
-    json_str(fp, g.command[0] ? g.command : NULL);
+    dns_json_fput(fp, g.command[0] ? g.command : NULL);
     fprintf(fp, ",\n  \"result\": \"%s\",\n", result);
     fprintf(fp, "  \"counts\": { \"error\": %zu, \"warning\": %zu, \"checked\": %u, \"skipped\": %u, \"dropped\": %zu },\n", g.errors, g.warnings,
             g.checked, g.skipped, g.dropped);
@@ -504,17 +410,17 @@ int dns_diag_json_finish(FILE *fp, int status) {
     for (size_t i = 0; i < g.nmsgs; i++) {
         const diag_msg_t *m = &g.msgs[i];
         fprintf(fp, "%s\n    { \"severity\": \"%s\", \"code\": ", i ? "," : "", k_sev_names[m->sev]);
-        json_str(fp, m->code == DC_NONE ? NULL : dns_diag_code_name(m->code));
+        dns_json_fput(fp, m->code == DC_NONE ? NULL : dns_diag_code_name(m->code));
         fputs(", \"text\": ", fp);
-        json_str(fp, m->text);
+        dns_json_fput(fp, m->text);
         fputs(", \"file\": ", fp);
-        json_str(fp, m->file);
+        dns_json_fput(fp, m->file);
         fputs(", \"line\": ", fp);
         json_int_or_null(fp, m->line);
         fputs(", \"zone\": ", fp);
-        json_str(fp, m->zone);
+        dns_json_fput(fp, m->zone);
         fputs(", \"view\": ", fp);
-        json_str(fp, m->view);
+        dns_json_fput(fp, m->view);
         fputs(" }", fp);
     }
     fputs(g.nmsgs ? "\n  ],\n" : "],\n", fp);
@@ -522,19 +428,19 @@ int dns_diag_json_finish(FILE *fp, int status) {
     for (size_t i = 0; i < g.nzones; i++) {
         const diag_zone_t *z = &g.zones[i];
         fprintf(fp, "%s\n    { \"zone\": ", i ? "," : "");
-        json_str(fp, z->zone);
+        dns_json_fput(fp, z->zone);
         fputs(", \"view\": ", fp);
-        json_str(fp, z->view);
+        dns_json_fput(fp, z->view);
         fputs(", \"file\": ", fp);
-        json_str(fp, z->file);
+        dns_json_fput(fp, z->file);
         fputs(", \"format\": ", fp);
-        json_str(fp, z->format);
+        dns_json_fput(fp, z->format);
         fprintf(fp, ", \"result\": \"%s\", \"errors\": %zu, \"warnings\": %zu }", z->errors ? "fail" : "ok", z->errors, z->warnings);
     }
     fputs(g.nzones ? "\n  ]" : "]", fp);
     if (g.extra_val) {
         fputs(",\n  ", fp);
-        json_str(fp, g.extra_key);
+        dns_json_fput(fp, g.extra_key);
         fprintf(fp, ": %s", g.extra_val);
     }
     fputs("\n}\n", fp);

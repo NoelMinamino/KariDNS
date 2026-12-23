@@ -1,5 +1,6 @@
 /* dnsqps: the counters, the latency histogram (16 steps per power of two, about 6 % wide), the text and JSON reports. */
 #include "dnsqps.h"
+#include "dns_json.h"
 #include <string.h>
 #include <inttypes.h>
 
@@ -181,25 +182,14 @@ void dq_print_text(FILE *f, const dq_report_t *r) {
     fprintf(f, "\n  I/O path: %s, %u thread(s) x %u socket(s), server %s\n", r->io_name, r->threads, r->sockets, r->server);
 }
 
-static void json_str(FILE *f, const char *s) {
-    fputc('"', f);
-    for (; *s; s++) {
-        unsigned char ch = (unsigned char)*s;
-        if (ch == '"' || ch == '\\') fprintf(f, "\\%c", ch);
-        else if (ch < 0x20) fprintf(f, "\\u%04x", ch);
-        else fputc(ch, f);
-    }
-    fputc('"', f);
-}
-
 void dq_print_json(FILE *f, const dq_report_t *r) {
     const dq_counts_t *c = &r->c;
     const dq_hist_t *h = &r->h;
     char lb[16];
     fprintf(f, "{\"tool\":\"dnsqps\",\"io\":");
-    json_str(f, r->io_name);
+    dns_json_fput(f, r->io_name);
     fprintf(f, ",\"server\":");
-    json_str(f, r->server);
+    dns_json_fput(f, r->server);
     fprintf(f, ",\"threads\":%u,\"sockets\":%u,\"null_sink\":%s", r->threads, r->sockets, r->sink ? "true" : "false");
     fprintf(f, ",\"run_s\":%.6f,\"sent\":%" PRIu64 ",\"completed\":%" PRIu64 ",\"lost\":%" PRIu64, r->run_s, c->sent, c->completed, c->lost);
     fprintf(f, ",\"qps\":%.3f,\"sent_qps\":%.3f", r->run_s > 0 ? (double)c->completed / r->run_s : 0.0, r->run_s > 0 ? (double)c->sent / r->run_s : 0.0);
