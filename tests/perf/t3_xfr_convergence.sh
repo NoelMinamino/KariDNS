@@ -274,7 +274,7 @@ wait_serial() {
     _end=$(($1 + $4 * 1000))
     while :; do
         _left=0
-        rm -f "$W"/chunk.* "$W"/got.*
+        find "$W" -maxdepth 1 \( -name 'chunk.*' -o -name 'got.*' \) -exec rm -f {} +
         for s in $SECS; do
             [ -s "$W/pend.$s" ] || continue
             : > "$W/got.$s"
@@ -472,7 +472,7 @@ for PAT in $PATTERN_LIST; do
         [ "$NEW" -eq "$ZONES" ] || die "same-serial: the primary serves the new content in $NEW of $ZONES zones only"
         NOTE="content changed, serial not; watched $WINDOW s"
         [ "$DIVERGED" -gt 0 ] || NOTE="$NOTE; no divergence seen"
-        DRAIN=$((ZONES / 20 + 5))     # notify-rate / serial-query-rate 20 a second, notify-delay 5 s
+        DRAIN=$((ZONES * NSEC / 20 + 5))     # notify-rate 20/s per destination, notify-delay 5 s
         [ "$WINDOW" -ge "$DRAIN" ] || NOTE="$NOTE; --window may be shorter than the NOTIFY drain (about $DRAIN s at the default rates), so not every secondary may have asked"
         ;;
     mass-delete)

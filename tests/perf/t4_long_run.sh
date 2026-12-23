@@ -199,17 +199,22 @@ ctr_sum() {  # ctr_sum PREFIX : the sum of the counters that start with PREFIX (
     awk -F '=' -v p="$1" 'index($1, p) == 1 { s += $2; c++ } END { if (c) printf "%.0f\n", s; else print "-" }' "$W/ctr"
 }
 
+pid_alive() {  # retry once after 0.2 s so a transient ps failure under memory pressure is not taken for process death
+    kari_alive "$1" && return 0
+    sleep 0.2
+    kari_alive "$1"
+}
 DIED_UTC=""; DIED_S=""
 watch_server() {  # note when the server (ours, or --pid) is first seen gone
     [ -z "$DIED_UTC" ] && [ -n "$SPID" ] || return 0
-    kari_alive "$SPID" && return 0
+    pid_alive "$SPID" && return 0
     DIED_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ); DIED_S=$(($(date +%s) - START))
     echo "t4: the server ended during the run (seen at $DIED_S s)" >&2
 }
 HOG_DIED_S=""; HOG=off
 watch_hog() {  # HOG = off (none running from the start), alive or dead
     [ -n "$HPID" ] || return 0
-    if kari_alive "$HPID"; then HOG=alive; return 0; fi
+    if pid_alive "$HPID"; then HOG=alive; return 0; fi
     HOG=dead
     [ -n "$HOG_DIED_S" ] || { HOG_DIED_S=$(($(date +%s) - START)); echo "t4: the memory hog died during the run (seen at $HOG_DIED_S s)" >&2; }
 }

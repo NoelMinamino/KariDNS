@@ -47,7 +47,7 @@ sh tests/perf/t3_xfr_convergence.sh --zones 1000 --options 'serial-query-rate 10
 
 With many zones the defaults of the server (BIND's: `serial-query-rate`, `notify-rate`, `transfers-in`, `transfers-per-ns`) set the pace; that is part of what is measured. Raise `--timeout` with them. `same-serial` and `journal-cut` run `karictl notify` once per zone.
 
-`same-serial` looks for divergence after a fixed `--window`. For many zones give a window longer than `zones / min(notify-rate, serial-query-rate) + notify-delay` seconds (at the defaults, `zones / 20 + 5`), or the secondaries may not yet have asked for the SOA; the note says so when the window is shorter. In `mass-delete` the note counts, per secondary, the removed zones still served, answered without SOA (REFUSED and the like) and not answered at all.
+`same-serial` looks for divergence after a fixed `--window`. For many zones give a window longer than `zones * secondaries / notify-rate + notify-delay` seconds (at the default 20/s and 5 s delay, `zones * secondaries / 20 + 5`), or the secondaries may not yet have asked for the SOA; the note says so when the window is shorter. In `mass-delete` the note counts, per secondary, the removed zones still served, answered without SOA (REFUSED and the like) and not answered at all.
 
 Exit status: 0; 1 when `bump` or `journal-cut` did not end in identical content; 2 for a usage or set-up error. After any non-zero exit the logs and configurations are copied to `OUT/logs`.
 
