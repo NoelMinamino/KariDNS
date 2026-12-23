@@ -16,6 +16,7 @@
 #                     test      only in a test build, or only when a test asks for it
 #
 # Usage: perl tests/check_backend_io.pl [--root DIR] [--list]     (--list: every call found, as "file function call count")
+# A file of @backend_only may not name a function of a header of @manager_only: what is "manager" above stays there.
 # What it does not see: open, socket, bind and the other plain words where they are no call, and what a macro of another file hides.  Portable: perl 5 only, no modules outside the core.
 use strict;
 use warnings;
@@ -122,6 +123,13 @@ my @allow = (
     ['src/server/core/dns_server_core.c', 'worker_thread_func', 'kqueue', 1, 'start', 'a worker\'s kqueue'],
     ['src/server/core/dns_server_core.c', 'worker_thread_func', 'listen', 1, 'start', 'as bind()'],
     ['src/server/core/dns_server_core.c', 'worker_thread_func', 'socket', 1, 'start', 'as bind()'],
+    ['src/server/core/dns_tls_sup.c', 'h_open', 'mmap', 1, 'start', 'the counters of karidns-tls, for the manager and the Backend'],
+    ['src/server/core/dns_tls_sup.c', 'h_open', 'pipe2', 1, 'start', 'the Backend\'s requests to the manager for a reload'],
+    ['src/server/core/dns_tls_sup.c', 'h_open', 'shm_open', 1, 'start', 'the counters of karidns-tls'],
+    ['src/server/core/dns_tls_sup.c', 'listener_open', 'bind', 1, 'start', 'the DNS-over-TLS listeners'],
+    ['src/server/core/dns_tls_sup.c', 'listener_open', 'listen', 1, 'start', 'as bind()'],
+    ['src/server/core/dns_tls_sup.c', 'listener_open', 'socket', 1, 'start', 'as bind()'],
+    ['src/server/core/dns_tls_sup.c', 'profile_open', 'open', 1, 'manager', 'the certificate and key files'],
     ['src/server/dbsync/dns_db_ingest.c', 'db_ingest_start', 'kqueue', 3, 'start', 'the kqueues of the ingest threads'],
     ['src/server/dbsync/dns_db_ingest.c', 'ing_kq_rebuild', 'kqueue', 1, 'given', 'a kqueue in place of one that failed'],
     ['src/server/dbsync/dns_db_recon.c', 'db_recon_thread_start', 'kqueue', 1, 'start', 'the reconcile thread\'s kqueue'],
@@ -157,6 +165,10 @@ my @allow = (
     ['src/server/store/dns_store.c', 'store_quarantine', 'fdopendir', 1, 'start', 'the listing of the store directory'],
     ['src/server/store/dns_store.c', 'store_quarantine', 'openat', 1, 'start', '"." of the store directory'],
 );
+
+# files that only the Backend runs, and headers whose functions only the manager calls (the calls in them are "manager" above)
+my @backend_only = qw(src/server/core/dns_tls_link.c src/server/core/dns_tls_msg.c);
+my @manager_only = qw(src/server/core/dns_tls_sup.h src/server/core/dns_child_sup.h);
 
 my ($root, $list);
 while (@ARGV) {
@@ -248,6 +260,25 @@ if ($list) {
 
 my %ok;
 my @fail;
+{
+    my %theirs;
+    for my $h (@manager_only) {
+        my $t = slurp($h);
+        $t =~ s{/\*.*?\*/}{ }gs;
+        my $n = 0;
+        while ($t =~ /^\w[\w \t]*?[ \t*](\w+)\([^;{]*;/mg) { $theirs{$1} = $h; $n++; }
+        push @fail, "$h: no function found in it" unless $n;
+    }
+    for my $f (grep { -f "$root/$_" } @backend_only) {
+        my $t = slurp($f);
+        $t =~ s{/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"}{ "\n" x ($& =~ tr/\n//) }gse;
+        my $ln = 0;
+        for my $l (split /\n/, $t, -1) {
+            $ln++;
+            for my $w ($l =~ /\b(\w+)\b/g) { push @fail, "$f:$ln: names $w() of $theirs{$w}: the Backend runs this file, and that function is the manager's" if $theirs{$w}; }
+        }
+    }
+}
 my %where;
 for my $e (@allow) {
     my ($f, $fn, $c, $n, $w, $why) = @$e;

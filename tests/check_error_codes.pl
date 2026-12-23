@@ -34,7 +34,7 @@ while (@ARGV) {
     elsif ($a eq '--counts') { $counts = 1; }
     else { print STDERR "usage: check_error_codes.pl [--root DIR] [--list|--counts]\n"; exit 2; }
 }
-my $AREAS = join '|', qw(start conf log proc zone db store catalog xfr notify ctl program alert);
+my $AREAS = join '|', qw(start conf log proc zone db store catalog xfr notify tls ctl program alert);
 my @SEV = ([ C => 'critical', 'LOG_CRIT' ], [ E => 'error', 'LOG_ERR' ], [ W => 'warning', 'LOG_WARNING' ]);
 my $CODE = qr/[a-z0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9]+(?:-[a-z0-9]+)*)+/;
 my @err;

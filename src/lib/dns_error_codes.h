@@ -70,6 +70,12 @@ X (XFR_TSIG, "xfr.tsig", "EW", 7, "AXFR", "an answer of a primary has no valid T
 X (XFR_LIMIT, "xfr.limit", "E", 5, "AXFR", "a transfer was given up: too slow, too many bytes or too many records")
 X (NOTIFY_FAILED, "notify.failed", "EW", 6, "Notify Frontend", "a NOTIFY could not be sent or was refused by its receiver")
 
+/* ---- DNS over TLS ---- */
+X (TLS_CERT_REFUSED, "tls.cert.refused", "E", 3, "TLS", "the certificate, the key or a setting of a tls statement cannot be used; what was in use stays")
+X (TLS_CERT_NONE, "tls.cert.none", "C", 1, "TLS", "a listener of DNS over TLS has no usable certificate: it closes every connection")
+X (TLS_PROXY_STOPPED, "tls.proxy.stopped", "E", 2, "Manager", "karidns-tls ended by itself, was killed or had to be stopped; it is started again")
+X (TLS_PROXY_UNUSABLE, "tls.proxy.unusable", "E", 2, "Manager", "karidns-tls cannot be started")
+
 /* ---- the control channel, program zones, alerts ---- */
 X (CTL_AUTH, "ctl.auth", "E", 1, "Control", "a control connection did not authenticate")
 X (PROGRAM_START, "program.start", "CE", 6, "Plugin", "the program of a program zone was not started")

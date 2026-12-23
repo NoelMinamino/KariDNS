@@ -31,6 +31,7 @@ typedef struct {
   uint32_t seq;                            /* TLS_MSG_CTX: the reload whose configuration names these files (0: that of the start), the number of the certificate set.
                                             * TLS_MSG_COMMIT: the reload this set answers (0: none), whatever became of it */
   uint32_t refused;                        /* TLS_MSG_COMMIT: how many profiles of the set the manager could not even open */
+  uint32_t idle_ms;                        /* TLS_MSG_COMMIT: tls-idle-timeout, the value the Backend tells the clients (RFC 7828 3.3.2) */
 } tls_ctx_msg_t;
 
 typedef struct {
@@ -51,5 +52,9 @@ typedef struct {
   _Atomic uint64_t channel_full;           /* connections closed because karidns-tls did not take them in time */
   _Atomic uint64_t updates_refused;        /* dynamic updates answered with SERVFAIL: too many waited */
 } tls_shm_t;
+
+/* Receives one datagram of exactly `len` octets with at most maxfd descriptors, without waiting.  >= 0: the number of descriptors in fds (close-on-exec);
+ * -1: nothing there or the socket failed (errno); -2: a datagram of another shape (an empty one too), dropped with its descriptors */
+int tls_recv_fds(int sock, void *msg, size_t len, int *fds, int maxfd);
 
 #endif /* TLS_MSG_H */

@@ -6898,7 +6898,7 @@ static void test_klog_categories_levels_lines(void) {
         { "[Config] x", LOGC_CONFIG }, { "[AXFR] x", LOGC_XFER_IN }, { "[IXFR] x", LOGC_XFER_IN }, { "[XFR] x", LOGC_XFER_IN },
         { "[Notify] x", LOGC_NOTIFY }, { "[Update] x", LOGC_UPDATE }, { "[TSIG] x", LOGC_SECURITY }, { "[Cookie] x", LOGC_SECURITY },
         { "[Zone] x", LOGC_ZONELOAD }, { "[ZoneLoader] x", LOGC_ZONELOAD }, { "[Image] x", LOGC_ZONELOAD }, { "[tinydns] x", LOGC_ZONELOAD },
-        { "[DB] x", LOGC_DATABASE }, { "[Network] x", LOGC_NETWORK }, { "[RRL] x", LOGC_RATE_LIMIT }, { "[dnstap] x", LOGC_DNSTAP },
+        { "[DB] x", LOGC_DATABASE }, { "[Network] x", LOGC_NETWORK }, { "[TLS] x", LOGC_NETWORK }, { "[RRL] x", LOGC_RATE_LIMIT }, { "[dnstap] x", LOGC_DNSTAP },
         { "[QueryLog] x", LOGC_GENERAL }, { "[Control] x", LOGC_GENERAL }, { "[Catalog] x", LOGC_GENERAL }, { "[Manager] x", LOGC_GENERAL },
         { "[Backend] x", LOGC_GENERAL }, { "[Frontend 2] x", LOGC_GENERAL }, { "[Core] x", LOGC_GENERAL }, { "[Startup] x", LOGC_GENERAL },
         { "[Broker] x", LOGC_GENERAL }, { "[IPC] x", LOGC_GENERAL }, { "[EpochRCU] x", LOGC_GENERAL }, { "[GC] x", LOGC_GENERAL },

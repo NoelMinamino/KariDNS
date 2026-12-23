@@ -16,7 +16,7 @@ The code names the problem. Use it in alert rules and to find the line in the ta
 - `[Frontend]` stands for `[Frontend 0]`, `[Frontend 1]`, ... too: the number is the router.
 - An error at the start is also printed on standard error, there without the code in some cases.
 
-The messages of `karicheck` have codes of their own ([karicheck(8)](karicheck.md)). Codes for DNS over TLS and for the network control channel will be added with those functions.
+The messages of `karicheck` have codes of their own ([karicheck(8)](karicheck.md)). Codes for the network control channel will be added with that function.
 
 ## The start
 
@@ -92,6 +92,17 @@ The messages of `karicheck` have codes of their own ([karicheck(8)](karicheck.md
 | `xfr.tsig` | error, warning; `[AXFR]` | an answer of a primary has no valid TSIG, or the primary refused ours | Another secret, name or algorithm of the key on the two sides, or clocks more than 5 minutes apart. | Compare the `key` statements and the clocks. |
 | `xfr.limit` | error; `[AXFR]` | a transfer was given up: too slow, too many bytes or too many records | A slow or stalled primary, or a zone larger than expected. | Raise `max-transfer-time-in`, `max-transfer-idle-in`, `max-zone-bytes` or `max-zone-records`, or correct the primary. |
 | `notify.failed` | error, warning; `[Notify]`, `[Frontend]` | a NOTIFY could not be sent or was refused by its receiver | `[Frontend]`: the source address (`notify-source`) is not on this host. Else the receiver is down, does not serve the zone, or does not allow NOTIFY from this address; or the key is wrong. | Check `also-notify` here and the zone and `allow-notify` there. The secondary still follows at its refresh time. |
+
+## DNS over TLS
+
+`karidns-tls` is the process that has the keys and speaks TLS with the clients. When it ends, UDP and TCP go on.
+
+| Code | Lines | Meaning | Likely cause | What to do |
+|---|---|---|---|---|
+| `tls.cert.refused` | error; `[TLS]` | the certificate, the key or a setting of a tls statement cannot be used; what was in use stays | A file is missing or cannot be read by the user who starts the server, or was replaced by one that is not a regular file. The line names the `tls` statement and the file. | Correct the file, run `karicheck conf`, then `karictl reload`. The certificate from before goes on being used, but see its end date. |
+| `tls.cert.none` | critical; `[TLS]` | a listener of DNS over TLS has no usable certificate: it closes every connection | `karidns-tls` was started again (or the server was) while the files were no good: a certificate without its key, a half-finished renewal. | Repair the files. They are tried again every minute; `karictl reload` does it at once. A line says when the listener has a certificate again. |
+| `tls.proxy.stopped` | error; `[Manager]` | karidns-tls ended by itself, was killed or had to be stopped; it is started again | A crash, a kill for lack of memory, or an error it has logged before (`[TLS]` lines). | Nothing when it happens once: it is started again after 1 second, later up to 60. If it repeats, read the `[TLS]` lines before it. |
+| `tls.proxy.unusable` | error; `[Manager]` | karidns-tls cannot be started | The program is missing at `tls-proxy-path`, belongs to another user or can be written by others, or the system has no process or descriptor left. | Correct it with the reason in the line; the start is tried again by itself. |
 
 ## The control channel, program zones, alerts
 

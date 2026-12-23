@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include "dns_utils.h"
 
+int g_tls_listen_fd[KARIDNS_TLS_LISTEN_MAX] = { [0 ... KARIDNS_TLS_LISTEN_MAX - 1] = -1 };
 int g_tls_req_fd = -1;
 tls_shm_t *g_tls_shm;
 

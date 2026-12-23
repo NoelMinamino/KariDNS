@@ -10,7 +10,8 @@
 #      --diff stays advisory (exit 0);
 #   4. tests/check_makefile_lists.pl passes on this tree (the lists of the Makefile agree) and fails when one is broken on a scratch copy.
 #   5. tests/check_backend_io.pl passes on this tree (every call that makes a descriptor or names a destination in karidns is in its list with a reason) and fails on a new
-#      socketpair(), socket(), open() or mmap(), on a second call in a function that has one, on a pointer to sendto() and on an entry that is stale.
+#      socketpair(), socket(), open() or mmap(), on a second call in a function that has one, on a pointer to sendto(), on a function of the manager in a file
+#      that only the Backend runs and on an entry that is stale.
 # Needs sh and perl only.  Run from anywhere.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -188,7 +189,7 @@ OUT=$($SIB --root "$T/clean" --diff no-such-base 2>&1); RC=$?
 LISTS="perl $ROOT/tests/check_makefile_lists.pl"
 OUT=$($LISTS 2>&1) && ok "this tree: $OUT" || bad "the Makefile lists of this tree disagree: $OUT"
 mkdir "$T/lists"
-{ find src tools tests -name '*.c'; echo tests/run_all_suite.sh; echo Makefile; } | tar -cf - -T - | tar -xf - -C "$T/lists"
+{ find src tools tests -name '*.[ch]'; echo tests/run_all_suite.sh; echo Makefile; } | tar -cf - -T - | tar -xf - -C "$T/lists"
 OUT=$($LISTS --root "$T/lists" 2>&1) && ok "the scratch copy passes before a mutation" || bad "the scratch copy failed before a mutation: $OUT"
 expect_list_fail() {  # expect_list_fail "what" PERL-SUBSTITUTION PATTERN
     perl -pe "$2" Makefile > "$T/lists/Makefile"
@@ -220,6 +221,7 @@ expect_io_fail "a socket() in another function" $L 's/(void tls_reload_request\(
 expect_io_fail "an open() in the query path" src/server/query/dns_edns_resp.c 's/(void edns_resp_transport\(bool tls, bool pad\) \{)/$1 if (pad) (void)open("x", 0);/' 'edns_resp_transport() uses open 1 time(s)'
 expect_io_fail "a sendto() behind a pointer" src/server/query/dns_edns_resp.c 's/(void edns_resp_transport\(bool tls, bool pad\) \{)/static void *const g_out = (void *)sendto;\n$1/' 'uses sendto& 1 time(s)'
 expect_io_fail "a mapping of a descriptor" $L 's/(void tls_reload_request\(void\) \{)/$1\n  (void)mmap(0, 4096, PROT_READ, MAP_SHARED, g_tls_req_fd, 0);/' 'tls_reload_request() uses mmap 1 time(s), the list has 0'
+expect_io_fail "a function of the manager in a file of the Backend" $L 's/(void tls_reload_request\(void\) \{)/$1\n  (void)child_send_fds(g_tls_req_fd, "x", 1, 0, 0);/' 'names child_send_fds() of src/server/core/dns_child_sup.h: the Backend runs this file'
 expect_io_fail "an entry that matches nothing any more" src/server/core/dns_plugin_sup.c 's/socketpair\(AF_UNIX/other_pair(AF_UNIX/' 'matches no call any more'
 
 [ $FAIL -eq 0 ] && echo "run_layer_lint_test: PASS" || echo "run_layer_lint_test: FAIL"
