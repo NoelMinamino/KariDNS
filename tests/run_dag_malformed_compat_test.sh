@@ -212,7 +212,7 @@ if command -v dig >/dev/null 2>&1 && dig -v 2>&1 | grep -q "DiG 9\.20\."; then
     for mode in "" "+short" "+yaml" "+tcp"; do
         for sc in $(perl -ne 'print "$1\n" if /^\s+"  ([a-z0-9-]+)\.\$display_zone/' "$SCRIPT_DIR/mock_anomalous_dns_server.pl" |
                     grep -v '^drop$\|^what-is-my-ip$\|^tcp-max-65535$\|^class-mismatch$'); do
-            case $sc in id-mismatch|multi-question|opcode-*|query-mismatch|short-header) T="" ;; *) T=+time=10 ;; esac
+            case "$mode:$sc" in +tcp:opcode-*) T="" ;; +tcp:*) T=+time=10 ;; *:id-mismatch|*:multi-question|*:opcode-*|*:query-mismatch|*:short-header) T="" ;; *) T=+time=10 ;; esac   # (over TCP only an opcode mismatch waits)
             dig @127.0.0.1 -p "$PORT" "$sc.anomaly.test" A $OPTS $T $mode > "$TMP_DIR/dig.raw" 2>&1
             drc=$?
             "$DAG" @127.0.0.1 -p "$PORT" "$sc.anomaly.test" A $OPTS $T $mode +nohexdump > "$TMP_DIR/dag.raw" 2>&1
