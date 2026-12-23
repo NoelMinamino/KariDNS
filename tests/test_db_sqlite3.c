@@ -64,7 +64,7 @@ static char g_schema[600];          /* path of the schema fixture */
 static char *g_schema_sql;
 
 /* ------------------------------------------------------------------ helpers */
-/* the CPU time of this thread in ms: for a check that work is cheap (an index, a linear pass).  A loaded host stretches the wall clock, not this */
+/* the CPU time of this thread in ms: for a check that work is cheap (an index, a linear pass).  A loaded host stretches the wall clock, this hardly (a VM can count stolen time in it) */
 static double thread_cpu_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);

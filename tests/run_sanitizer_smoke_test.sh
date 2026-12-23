@@ -242,8 +242,8 @@ for variant in asan tsan; do
         cat "$logf"
         continue
     fi
-    ./dag-asan "$ZONE_NAME" A "@127.0.0.1" -p 10053 +short >/dev/null 2>&1
-    ./karictl-asan -f "$CTL_CONF" reload >/dev/null 2>&1
+    ./dag-asan "$ZONE_NAME" A "@127.0.0.1" -p 10053 +short > "$OUT/tool_${variant}_a.log" 2>&1
+    ./karictl-asan -f "$CTL_CONF" reload > "$OUT/tool_${variant}_reload.log" 2>&1
 
     # status/notify/retransfer/zonestatus のIPCコマンドも一通り実行しておく
     ./karictl-asan -f "$CTL_CONF" status > "$OUT/karictl_status_${variant}.log" 2>&1
@@ -273,18 +273,21 @@ for variant in asan tsan; do
         log_fail "$variant karictl retransfer (see $OUT/karictl_retransfer_${variant}.log)"
         show_log "$OUT/karictl_retransfer_${variant}.log"
     fi
-    ./dag-asan "$ZONE_NAME" AXFR "@127.0.0.1" -p 10053 +tcp +short >/dev/null 2>&1 &
+    ./dag-asan "$ZONE_NAME" AXFR "@127.0.0.1" -p 10053 +tcp +short > "$OUT/tool_${variant}_axfr.log" 2>&1 &
     PID1=$!
-    ./dag-asan "$ZONE_NAME" TYPE65280 "@127.0.0.1" -p 10053 +short >/dev/null 2>&1 &
+    ./dag-asan "$ZONE_NAME" TYPE65280 "@127.0.0.1" -p 10053 +short > "$OUT/tool_${variant}_type.log" 2>&1 &
     PID2=$!
-    ./dag-asan "network.$ZONE_NAME" APL "@127.0.0.1" -p 10053 +short >/dev/null 2>&1 &
+    ./dag-asan "network.$ZONE_NAME" APL "@127.0.0.1" -p 10053 +short > "$OUT/tool_${variant}_apl.log" 2>&1 &
     PID3=$!
-    ./dag-asan "office.$ZONE_NAME" LOC "@127.0.0.1" -p 10053 +short >/dev/null 2>&1 &
+    ./dag-asan "office.$ZONE_NAME" LOC "@127.0.0.1" -p 10053 +short > "$OUT/tool_${variant}_loc.log" 2>&1 &
     PID4=$!
-    ./dag-asan "$ZONE_NAME" AXFR "@127.0.0.1" -p 10053 -y transfer-key:dGVzdC1vbmx5LWR1bW15LWtleS1kby1ub3QtdXNl +tcp +short >/dev/null 2>&1 &
+    ./dag-asan "$ZONE_NAME" AXFR "@127.0.0.1" -p 10053 -y transfer-key:dGVzdC1vbmx5LWR1bW15LWtleS1kby1ub3QtdXNl +tcp +short > "$OUT/tool_${variant}_tsig.log" 2>&1 &
     PID5=$!
     wait $PID1 $PID2 $PID3 $PID4 $PID5
-    ./karictl-asan -f "$CTL_CONF" stop >/dev/null 2>&1
+    ./karictl-asan -f "$CTL_CONF" stop > "$OUT/tool_${variant}_stop.log" 2>&1
+    for f in "$OUT/tool_${variant}_"*.log; do     # (what the queries answered is not looked at here, only that dag and karictl made no report)
+        if grep -a -qE "$SAN_REPORT" "$f"; then log_fail "$variant: a report of dag-asan or karictl-asan (see $f)"; show_log "$f"; fi
+    done
     for _wait_i in $(seq 1 30); do
         if ! kill -0 "$KARIDNS_PID" 2>/dev/null; then
             break
@@ -344,8 +347,8 @@ done
 for tp in $pids; do
     target="${tp%%:*}"
     pid="${tp##*:}"
-    wait $pid
-    if [ $? -ne 0 ]; then
+    wait $pid; rc=$?
+    if [ "$rc" -ne 0 ] || grep -a -qE "$SAN_REPORT" "$OUT/fuzz_${target}.log"; then
         log_fail "$target (see $OUT/fuzz_${target}.log)"
         show_log "$OUT/fuzz_${target}.log"
     else
