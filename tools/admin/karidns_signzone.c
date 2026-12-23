@@ -48,6 +48,7 @@
 
 #include "dns_dnssec_alg.h"
 #include "dns_dnssec_key.h"
+#include "dns_json.h"
 #include "dns_utils.h"
 #include "dns_wire.h"
 #include "dns_zone_dnssec.h"
@@ -122,19 +123,6 @@ static void usage(FILE *f) {
 /* small helpers                                                                                                   */
 /* ------------------------------------------------------------------------------------------------------------- */
 
-static void jstr(FILE *f, const char *s) {
-    fputc('"', f);
-    for (; *s; s++) {
-        unsigned char c = (unsigned char)*s;
-        if (c == '"' || c == '\\') fprintf(f, "\\%c", c);
-        else if (c == '\n') fputs("\\n", f);
-        else if (c == '\t') fputs("\\t", f);
-        else if (c < 0x20 || c >= 0x80) fprintf(f, "\\u%04x", c);     /* a byte >= 0x80 is no UTF-8 by itself: the JSON text stays valid UTF-8 */
-        else fputc(c, f);
-    }
-    fputc('"', f);
-}
-
 static char *read_fd_all(int fd, size_t max, size_t *len) {
     size_t cap = 65536, n = 0;
     char *b = malloc(cap + 1);
@@ -196,20 +184,9 @@ static int parse_alg(const char *s) {
 }
 
 
-/* A whole decimal number in 0..max: no sign, no space, no trailing text, no overflow.  false when it is not. */
-static bool parse_uint(const char *s, uint64_t max, uint64_t *out) {
-    if (!s || !isdigit((unsigned char)*s)) return false;
-    char *e;
-    errno = 0;
-    unsigned long long v = strtoull(s, &e, 10);
-    if (errno == ERANGE || *e != '\0' || v > max) return false;
-    *out = v;
-    return true;
-}
-
 static uint64_t opt_uint(const char *name, const char *s, uint64_t max) {
     uint64_t v;
-    if (!parse_uint(s, max, &v)) usage_error("%s needs a whole number from 0 to %llu, not \"%s\"", name, (unsigned long long)max, s);
+    if (!dns_parse_uint(s, max, &v)) usage_error("%s needs a whole number from 0 to %llu, not \"%s\"", name, (unsigned long long)max, s);
     return v;
 }
 
@@ -1025,14 +1002,14 @@ static int cmd_keygen(int argc, char **argv) {
         }
         if (json) {
             printf("{\"stem\":");
-            jstr(stdout, stem);
+            dns_json_fput(stdout, stem);
             printf(",\"algorithm\":%u,\"tag\":%u,\"flags\":%u}\n", k.algorithm, tag, flags);
         } else {
             printf("%s\n", stem);
         }
     } else if (json) {
         printf("{\"algorithm\":%u,\"tag\":%u,\"flags\":%u,\"dnskey\":\"%s\",\"content\":", k.algorithm, tag, flags, pub);
-        jstr(stdout, text);
+        dns_json_fput(stdout, text);
         printf("}\n");
     } else {
         fwrite(text, 1, tl, stdout);
@@ -1124,9 +1101,9 @@ static int cmd_key_import(int argc, char **argv) {
     if (dl) fprintf(stderr, "%s: the timing lines are not kept (set active / published in the zone's key table):\n%s", g_prog, dropped);
     if (json) {
         printf("{\"algorithm\":%u,\"tag\":%u,\"flags\":%u,\"zone\":", k.algorithm, tag, flags);
-        jstr(stdout, zone);
+        dns_json_fput(stdout, zone);
         printf(",\"content\":");
-        jstr(stdout, out);
+        dns_json_fput(stdout, out);
         printf("}\n");
     } else {
         fwrite(out, 1, ol, stdout);
@@ -1173,7 +1150,7 @@ static int cmd_key_export(int argc, char **argv) {
     write_bind_files(dir, zone, &k, flags, out, ol, stem, sizeof(stem), false, 0, &no_times, true, -1, -1);
     if (json) {
         printf("{\"stem\":");
-        jstr(stdout, stem);
+        dns_json_fput(stdout, stem);
         printf("}\n");
     } else {
         printf("%s\n", stem);
@@ -1827,7 +1804,7 @@ static void keyrec_dnskey(void *ud, const char *text, size_t len, unsigned flags
         err[0] = '\0';
     if (err[0]) {
         printf("{\"error\":");
-        jstr(stdout, err);
+        dns_json_fput(stdout, err);
         printf(",\"sandbox\":\"%s\"}\n", sandbox);
         return;
     }
@@ -1861,7 +1838,7 @@ static int cmd_key_dnskey(int argc, char **argv) {
     while ((c = getopt_long(argc, argv, "h", lo, NULL)) != -1) {
         if (c == 'k') {
             uint64_t v;
-            if (!parse_uint(optarg, INT_MAX, &v) || v < 3) usage_error("--keys-fd needs a descriptor number of 3 or more, not \"%s\"", optarg);
+            if (!dns_parse_uint(optarg, INT_MAX, &v) || v < 3) usage_error("--keys-fd needs a descriptor number of 3 or more, not \"%s\"", optarg);
             fd = (int)v;
         } else if (c == 'h') {
             usage(stdout);
@@ -2339,7 +2316,7 @@ static int cmd_sign(int argc, char **argv) {
         case 'x': opt_x = true; break;
         case 'z': opt_z = true; break;
         case 'Z': break;
-        case O_KEYSFD: { uint64_t v; if (!parse_uint(optarg, INT_MAX, &v) || v < 3) usage_error("--keys-fd needs a descriptor number of 3 or more, not \"%s\"", optarg); keys_fd = (int)v; break; }
+        case O_KEYSFD: { uint64_t v; if (!dns_parse_uint(optarg, INT_MAX, &v) || v < 3) usage_error("--keys-fd needs a descriptor number of 3 or more, not \"%s\"", optarg); keys_fd = (int)v; break; }
         case O_NOW: { bool set; now_arg = parse_now(optarg, &set); have_now = true; break; }
         case O_ZONEMD:
             if (strcmp(optarg, "sha384") == 0) zonemd = 1;

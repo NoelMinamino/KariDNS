@@ -734,10 +734,12 @@ if command -v dnssec-dsfromkey >/dev/null 2>&1; then
     cmp -s b2 o2 && pass "dsfromkey -A equals dnssec-dsfromkey -A -f" || { fail "dsfromkey -A differs from BIND"; cat b2 o2; }
 fi
 
-# JSON stays valid UTF-8: a byte >= 0x80 in a string is written as \u00XX
-z=$(printf 'caf\351.test')
+# JSON stays valid UTF-8 (RFC 8259 8.1): a byte that is none is U+FFFD, a name in UTF-8 stays as it is
+z=$(printf 'caf\351.test'); u=$(printf 'caf\303\251.test')
 run j1 "$SZ" keygen -a 13 --json --dir kd "$z"
-if [ "$(cat j1.rc)" = 0 ] && grep -q '\\u00e9' j1 && perl -e 'open F, "<", "j1" or exit 1; local $/; my $s = <F>; exit($s =~ /[^\x00-\x7f]/ ? 1 : 0)'; then pass "json: a byte >= 0x80 is escaped (\\u00e9)"; else fail "json: $(cat j1)"; fi
+[ "$(cat j1.rc)" = 0 ] && grep -q "\"stem\":\"Kcaf$(printf '\357\277\275').test.+013+" j1 && pass "json: a byte that is no UTF-8 is U+FFFD" || fail "json: $(cat j1)"
+run j3 "$SZ" keygen -a 13 --json --dir kd "$u"
+[ "$(cat j3.rc)" = 0 ] && grep -q "\"stem\":\"K$u.+013+" j3 && pass "json: UTF-8 stays" || fail "json: $(cat j3)"
 run j2 "$SZ" --help; expect "--help lists selftest-sandbox" 0 j2 'selftest-sandbox' 'dsfromkey \[-2\|-a ALG\]'
 
 echo "[TEST] the sandbox"

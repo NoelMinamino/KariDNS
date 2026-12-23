@@ -1,4 +1,4 @@
-.TH KARIDNS\-TAPSTAT 1 "2026-12-17" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-TAPSTAT 1 "2026-12-23" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-tapstat.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-tapstat \- Aggregates the dnstap stream of \fBkaridns\fR into periodic
@@ -122,7 +122,9 @@ Read a Frame Streams file. \fB\-\fR is standard input.
 .TP 8
 \fB\-z names\fR
 Comma-separated zone names (\fBexample.test,example.org\fR). May be given more
-than once. Names are written without escapes; \fB.\fR is the root zone.
+than once. Names are written as in a zone file, with the escapes \fB\e.\fR,
+\fB\e\e\fR and \fB\eDDD\fR (RFC 1035 5.1) that the summaries use; \fB.\fR is the
+root zone.
 .TP 8
 \fB\-Z file\fR
 Zone names, one per line; \fB#\fR starts a comment.

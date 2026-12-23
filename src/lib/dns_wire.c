@@ -454,6 +454,31 @@ size_t dns_base32hex_encode(const uint8_t *data, size_t len, char *out, size_t o
     return needed;
 }
 
+size_t dns_base32hex_decode(const char *in, size_t n, uint8_t *out, size_t cap) {
+    const size_t past = n % 8;
+    if (past == 1 || past == 3 || past == 6) return (size_t)-1;
+    size_t out_len = 0;
+    uint32_t buffer = 0;
+    unsigned bits = 0;
+    for (size_t i = 0; i < n; i++) {
+        const char c = in[i];
+        unsigned v;
+        if (c >= '0' && c <= '9') v = (unsigned)(c - '0');
+        else if (c >= 'A' && c <= 'V') v = (unsigned)(c - 'A') + 10;
+        else if (c >= 'a' && c <= 'v') v = (unsigned)(c - 'a') + 10;
+        else return (size_t)-1;
+        buffer = ((buffer << 5) | v) & 0xFFFF;
+        bits += 5;
+        if (bits >= 8) {
+            if (out_len >= cap) return (size_t)-1;
+            bits -= 8;
+            out[out_len++] = (uint8_t)(buffer >> bits);
+        }
+    }
+    if ((buffer & ((1u << bits) - 1)) != 0) return (size_t)-1;
+    return out_len;
+}
+
 /* ---------------------------------------------------------------------------
  * 転送・UPDATE で受け取った DNSSEC レコード (R-33)
  *
@@ -1808,27 +1833,8 @@ bool dns_naptr_regexp_ok(const uint8_t *t) {
  * it to every NSEC3 of a message (getsection(): "bad owner name") and of a zone it loads (master.c, zone.c: "bad owner name (check-names)", an error
  * for check-names warn too; dnssec-signzone / dnssec-verify do not check it) */
 bool dns_nsec3_owner_label_ok(const uint8_t *c, size_t n) {
-    unsigned v[8], digits = 0, out = 0;
-    for (size_t i = 0; i < n; i++) {
-        const uint8_t ch = c[i];
-        if (ch >= '0' && ch <= '9') v[digits] = ch - '0';
-        else if (ch >= 'A' && ch <= 'V') v[digits] = ch - 'A' + 10;
-        else if (ch >= 'a' && ch <= 'v') v[digits] = ch - 'a' + 10;
-        else return false;
-        if (++digits == 8) {
-            out += 5;
-            digits = 0;
-        }
-    }
-    switch (digits) {   /* base32_decode_finish(): the padding BIND adds, and the bits it must not find */
-    case 0: break;
-    case 2: if (v[1] & 0x03) return false; out += 1; break;
-    case 4: if (v[3] & 0x0F) return false; out += 2; break;
-    case 5: if (v[4] & 0x01) return false; out += 3; break;
-    case 7: if (v[6] & 0x07) return false; out += 4; break;
-    default: return false;
-    }
-    return out <= 39;
+    uint8_t hash[39];
+    return dns_base32hex_decode((const char *)c, n, hash, sizeof(hash)) != (size_t)-1;
 }
 
 /* the owner as text (escapes as RFC 1035 5.1 writes them): its first label written out, then dns_nsec3_owner_label_ok() */
@@ -2601,48 +2607,6 @@ size_t dns_name_zone_token(const char *name, char *out, size_t cap) {
     }
     out[w] = '\0';
     return w;
-}
-
-static size_t base32hex_decode(const char *in, uint8_t *out, size_t out_cap) {
-    static const int8_t map[256] = {
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-         0, 1, 2, 3, 4, 5, 6, 7, 8, 9,-1,-1,-1,-1,-1,-1,
-        -1,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,
-        25,26,27,28,29,30,31,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,
-        25,26,27,28,29,30,31,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-    };
-    size_t in_len = strlen(in);
-    size_t out_len = 0;
-    uint32_t buffer = 0;
-    int bits_left = 0;
-    for (size_t i = 0; i < in_len; i++) {
-        uint8_t c = (uint8_t)in[i];
-        /* RFC 5155 s3.2: the next hashed owner name is base32hex without padding; review low L4 dns_wire.c [9]: a
-         * character outside the alphabet (a typo) was skipped and the zone loaded with a different hash */
-        int val = map[c];
-        if (val == -1) return (size_t)-1;
-        buffer = ((buffer << 5) | (uint32_t)val) & 0xFFFF;
-        bits_left += 5;
-        if (bits_left >= 8) {
-            if (out_len >= out_cap) return (size_t)-1;
-            out[out_len++] = (buffer >> (bits_left - 8)) & 0xFF;
-            bits_left -= 8;
-        }
-    }
-    /* the bits left over (fewer than 5) are padding and must be zero (as BIND's base32 decoder) */
-    if (bits_left > 0 && (buffer & ((1u << bits_left) - 1)) != 0) return (size_t)-1;
-    return out_len;
 }
 
 /* RFC 4034 §3.2: the expiration and inception times are either YYYYMMDDHHmmSS in UTC (always exactly 14 digits) or an
@@ -4310,10 +4274,9 @@ int serialize_dns_record(uint8_t *res, size_t max_res_len, uint16_t *offset_ptr,
                     if (salt_len == (size_t)-1) return -1;
                 }
                 uint8_t next_hash[255];
-                size_t next_hash_len = base32hex_decode(rec->rdata[4], next_hash, sizeof(next_hash));
-                /* RFC 5155 3.1.6: the Hash Length is 1 to 255 octets.  A field that decodes to no octet ("0", one digit
-                 * is fewer than 8 bits) was encoded with Hash Length 0, which the wire decoder above and
-                 * zone_image_validate_ex() refuse: a database zone with such a row failed at its encoding (fuzz_pdns_content) */
+                size_t next_hash_len = dns_base32hex_decode(rec->rdata[4], strlen(rec->rdata[4]), next_hash, sizeof(next_hash));
+                /* RFC 5155 3.1.6: the Hash Length is 1 to 255 octets.  An empty field would be encoded with
+                 * Hash Length 0, which the wire decoder above and zone_image_validate_ex() refuse: a database zone with such a row failed at its encoding (fuzz_pdns_content) */
                 if (next_hash_len == (size_t)-1 || next_hash_len == 0) return -1;
 
                 if ((size_t)offset + 5 + salt_len + 1 + next_hash_len > max_res_len) return -1;

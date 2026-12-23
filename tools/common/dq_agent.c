@@ -8,6 +8,7 @@
  * controller out. */
 #include "dq_agent.h"
 #include "dq_text.h"
+#include "dns_wire.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,20 +82,7 @@ const char *dq_msg_get(const dq_msg_t *m, const char *key) {
     return NULL;
 }
 
-bool dq_str_u64(const char *s, uint64_t lim, uint64_t *out) {
-    if (*s < '0' || *s > '9') return false;
-    uint64_t x = 0;
-    for (; *s; s++) {
-        if (*s < '0' || *s > '9') return false;
-        uint64_t d = (uint64_t)(*s - '0');
-        if (x > (lim - d) / 10) return false;
-        x = x * 10 + d;
-    }
-    *out = x;
-    return true;
-}
-
-static bool str_u64(const char *s, uint64_t *out) { return dq_str_u64(s, DQ_NUM_LIM, out); }
+static bool str_u64(const char *s, uint64_t *out) { return dns_parse_uint(s, DQ_NUM_LIM, out); }
 
 bool dq_msg_u64(const dq_msg_t *m, const char *key, uint64_t *out) {
     const char *v = dq_msg_get(m, key);
@@ -106,7 +94,7 @@ bool dq_msg_u64(const dq_msg_t *m, const char *key, uint64_t *out) {
  * is taken; the controller adds such sums with dq_sat_add() */
 bool dq_msg_sum(const dq_msg_t *m, const char *key, uint64_t *out) {
     const char *v = dq_msg_get(m, key);
-    return v && dq_str_u64(v, UINT64_MAX, out);
+    return v && dns_parse_uint(v, UINT64_MAX, out);
 }
 
 /* tools#2: a text an agent sent (the I/O path name, the reason of an ERR) goes to the terminal: every byte but printable ASCII is a '?',

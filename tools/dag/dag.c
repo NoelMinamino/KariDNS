@@ -743,27 +743,6 @@ KARIDNS_TOOL_FN void sink_ds_like(rdata_sink_t *sink, const uint8_t *rdata, size
     }
 }
 
-KARIDNS_TOOL_FN void base32hex_encode(const uint8_t *data, size_t len, char *out, size_t out_cap) {
-    if (!out || out_cap == 0) return;
-    static const char alphabet[] = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
-    size_t out_len = 0;
-    uint32_t buffer = 0;
-    int bits_left = 0;
-    for (size_t i = 0; i < len; i++) {
-        buffer = (buffer << 8) | data[i];
-        bits_left += 8;
-        while (bits_left >= 5) {
-            if (out_len + 1 >= out_cap) { out[out_len] = '\0'; return; }
-            out[out_len++] = alphabet[(buffer >> (bits_left - 5)) & 0x1F];
-            bits_left -= 5;
-        }
-    }
-    if (bits_left > 0 && out_len + 1 < out_cap) {
-        out[out_len++] = alphabet[(buffer << (5 - bits_left)) & 0x1F];
-    }
-    out[out_len] = '\0';
-}
-
 KARIDNS_TOOL_FN void format_rrsig_time(uint32_t t, char *out, size_t out_cap) {
     if (!out || out_cap == 0) return;
     time_t tt = (time_t)t;
@@ -791,7 +770,7 @@ KARIDNS_TOOL_FN void sink_nsec3_params(rdata_sink_t *sink, const uint8_t *rdata,
         uint8_t hash_len = rdata[pos++];
         if (pos + hash_len > rdlen) { sink_printf(sink, " (malformed)"); return; }
         char hash_b32[128];
-        base32hex_encode(&rdata[pos], hash_len, hash_b32, sizeof(hash_b32));
+        dns_base32hex_encode(&rdata[pos], hash_len, hash_b32, sizeof(hash_b32));
         pos += hash_len;
         char types_buf[512];
         decode_type_bitmap(&rdata[pos], rdlen - pos, types_buf, sizeof(types_buf));

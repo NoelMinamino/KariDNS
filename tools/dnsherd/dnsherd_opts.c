@@ -1,5 +1,6 @@
 /* dnsherd: the command line.  Every value is checked: on an agent the options come from the network. */
 #include "dnsherd.h"
+#include "dns_wire.h"
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
@@ -168,7 +169,7 @@ static bool set_one(hd_cfg_t *c, int id, const char *v) {
     case OPT_TCP: c->cc.tcp_only = true; return true;
     case OPT_INTERVAL: return dq_parse_dbl(v, &c->interval, 0.1, 86400);
     case OPT_JSON: c->json = true; return true;
-    case OPT_SEED: return dq_str_u64(v, UINT64_MAX, &c->seed);
+    case OPT_SEED: return dns_parse_uint(v, UINT64_MAX, &c->seed);
     case OPT_THREADS: return uint_in(v, &c->threads, 1, HD_MAXTHREADS);
     case OPT_OUTST: return uint_in(v, &c->outstanding, 1, HD_SLOTS_MAX * HD_MAXTHREADS);
     case OPT_BINDADDR: return add_src(c, v);
