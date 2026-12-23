@@ -114,7 +114,7 @@ left() {
 next_start() {
     "$BIN/karidns" -c "$T/$1.conf" -f > "$T/$1.next" 2>&1 &
     SRV=$!
-    i=0; until ctl "$1" | grep -q '^version:'; do i=$((i + 1)); kill -0 "$SRV" 2>/dev/null || break; [ $i -gt 120 ] && break; sleep 0.25; done
+    i=0; until ctl "$1" | grep -q '^version:'; do i=$((i + 1)); kill -0 "$SRV" 2>/dev/null || break; kari_poll i 121 || break; sleep 0.25; done
     ctl "$1" | grep -q '^version:' && pass "$1: the next start works" || fail "$1: the next start: $(tail -3 "$T/$1.next")"
     kill -TERM "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null; SRV=""
 }
@@ -172,7 +172,7 @@ echo "== 5: a second instance against a running server"
 mkcase c5
 "$BIN/karidns" -c "$T/c5.conf" -f > "$T/c5.next" 2>&1 &
 SRV=$!
-i=0; until ctl c5 | grep -q '^version:'; do i=$((i + 1)); kill -0 "$SRV" 2>/dev/null || break; [ $i -gt 120 ] && break; sleep 0.25; done
+i=0; until ctl c5 | grep -q '^version:'; do i=$((i + 1)); kill -0 "$SRV" 2>/dev/null || break; kari_poll i 121 || break; sleep 0.25; done
 ctl c5 | grep -q '^version:' && pass "c5: the first server answers" || fail "c5: no first server: $(tail -3 "$T/c5.next")"
 bounded "$T/c5.out" "$BIN/karidns" -c "$T/c5.conf" -f; rc=$RC
 [ $rc -eq 1 ] && grep -q "Another KariDNS instance is already running" "$T/c5.out" && pass "c5: the second instance is refused" ||
