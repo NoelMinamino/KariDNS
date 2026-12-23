@@ -51,7 +51,8 @@ dnsqps --reflect 127.0.0.1:15300 -l 2                # a reflector, for ceiling 
 | `+cd`, `+ad`, `+aa` | the CD, AD and AA flags (off by default) |
 | `+opcode=N` | the opcode, 0-15 (for tests) |
 | `+tcp`, `+vc`, `+notcp` | DNS over TCP (RFC 7766), a connection per query (dig's `+tcp`); for the whole run, not a query-file line; see DNS OVER TCP |
-| `+keepopen`, `+nokeepopen` | with `+tcp`: the connections stay open and carry many queries (dig's `+keepopen`). KariDNS closes a connection after one answer unless `tcp-connection-reuse yes;` is set: against a default KariDNS half of the queries of a `+keepopen` run are lost |
+| `+tls`, `+notls` | the same as `--tls` (dig's spelling): DNS over TLS for the whole run; see DNS OVER TLS |
+| `+keepopen`, `+nokeepopen` | with `+tcp` or `--tls`: the connections stay open and carry many queries (dig's `+keepopen`). KariDNS closes a connection after one answer unless `tcp-connection-reuse yes;` is set: against a default KariDNS half of the queries of a `+keepopen` run are lost |
 | `+class=IN`/`CH`/`HS`/N | the query class (dnsqps's own option) |
 
 `+no` forms exist for each (`+nocd`, `+noedns`, `+nosubnet`, ...). A line of the query file may use all of them; at most 32 different option sets are kept per file.
@@ -60,7 +61,7 @@ dnsqps --reflect 127.0.0.1:15300 -l 2                # a reflector, for ceiling 
 
 | Option | Meaning |
 |---|---|
-| `-s ADDR`, `@ADDR` | the server (default 127.0.0.1); `-p N` the port (default 53) |
+| `-s ADDR`, `@ADDR` | the server (default 127.0.0.1); `-p N` the port (default 53; with `--tls` 853) |
 | `-b ADDR` | the source address (needed on a host with several addresses; required by the kernel-bypass paths) |
 | `-b ADDR/LEN` | a source prefix, raw paths only: the source address of every query is drawn from the range (see "Many source addresses") |
 | `--frame-mem MB` | memory for the pre-built frames of the raw paths (default 1024) |
@@ -73,7 +74,10 @@ dnsqps --reflect 127.0.0.1:15300 -l 2                # a reflector, for ceiling 
 | `-c N` | channels per thread: sockets (source ports) on the socket paths, UDP source ports on the raw paths (default 1; 1 to 60000 per thread, `-T 3 -c 64` is 192 in all) |
 | `-t SEC` | a query without an answer after this is counted lost (default 5; fractions allowed) |
 | `-B N` | datagrams per system call or ring pass (default 64) |
-| `--pipeline N` | with `+tcp +keepopen`: up to N queries outstanding on each connection (default 1; RFC 7766 6.2.1.1) |
+| `--proto udp`, `tcp`, `tls` | the transport: the same as `+notcp`, `+tcp` and `--tls` |
+| `--pipeline N` | with `+tcp +keepopen` or `--tls +keepopen`: up to N queries outstanding on each connection (default 1; RFC 7766 6.2.1.1) |
+| `--queries-per-conn N` | with `+tcp +keepopen` or `--tls +keepopen`: a connection is closed after N queries and their answers, and made again (default 0: it stays for the whole run) |
+| `--tls`, `--tls-*` | DNS over TLS and its options (see DNS OVER TLS) |
 
 **How many channels.** One channel is enough for the rate a thread can send: the default 1 and `-c 16` both sent the full 90 kqps for 12 s on one thread of a Raspberry Pi 4B. More channels spread the answers over more sockets and, with a server that balances by source port or a NIC with several queues, over more of its queues (more client flows for its `SO_REUSEPORT_LB` or RSS hash), not more sending speed: on a Raspberry Pi 4B, `-T 1` sent 94 to 97 kqps (asked 150 kqps) with 1, 16, 64, 256 or 1024 sockets alike, and at 60 kqps with 1 to 4096 sockets every query was sent and answered (loss 0); at 15 kqps the thread used 0.29 core with 1 socket and 0.33 with 4096. The number of sockets is bound by the open-file limit (`ulimit -n`; dnsqps raises the soft limit to the hard one; the error names the limit and the largest `-c` that fits) and, on the raw paths, by the source ports above `--sport-base`. With more than 4 sockets a thread asks the kernel which are ready (epoll on Linux, kqueue on FreeBSD and macOS, `poll` elsewhere), so the cost of a wait follows the sockets that have an answer, not all of them; the outstanding-query slots of a channel (a 16-bit ID each) shrink from 65536 to 4096 at 1024 channels and 1024 at 4096 and more: a thread's slots are 32 MiB at most up to 4096 channels, and above that every channel keeps 1024 slots (8 KiB), so `-c 60000` is about 470 MiB per thread.
 
@@ -149,6 +153,32 @@ Two modes, as in dig:
 What is counted: the latency is from the write of a query to the complete answer, the connect time is **not** in it (the report has its own line, average and maximum, per connection made during the run; the connections made before the run starts are not counted). The rate of `-Q` is the rate of queries written, as for UDP. The report adds `connections made`, `failed` (refused, reset at connect, timed out), `reset` (an RST while the connection was in use), `closed by the server` and `closed in an answer` (the server closed the connection in the middle of an answer): in the JSON a `"tcp"` object with `keepopen`, `pipeline`, `connects`, `connect_failures`, `resets`, `server_closes`, `short_reads` and `connect_s`. A message shorter than a DNS header is counted malformed and skipped; the framing is not lost. Of an answer longer than 4096 octets the first 4096 are read (the header, the RCODE, the first records): the bytes it had are counted in full, and the records beyond are not looked at and not called malformed. If no connection can be made for a whole `-t` timeout the run gives up (`no TCP connection to the server for N s`) and exits 1 when nothing was answered.
 
 `dnsqps --reflect ADDR:PORT +tcp` is a TCP reflector (one thread, an answer per message with QR set); `--reflect-close-after N` makes it close a connection after N answers, to try a client against a server that does. `--null-target +tcp` runs one in the process on loopback.
+
+## DNS OVER TLS
+
+`--tls` (or `--proto tls`, or dig's `+tls`) sends the queries over TLS (DoT, RFC 7858) on port 853. Everything of DNS OVER TCP holds, with a TLS handshake after each connect: `--tls` alone is a connection and a handshake per query, `--tls +keepopen` keeps the connections, `--pipeline N` and `--queries-per-conn N` say how many queries wait on one and how many it carries in all. The ALPN protocol `dot` is offered. Port 53 is refused (RFC 7858 3.1).
+
+| Option | Meaning |
+|---|---|
+| `--tls-ca FILE` | trust the certificates in FILE (PEM), not the system's. An agent reads the file on its own host |
+| `--tls-sni NAME` | the name sent in the SNI and looked for in the certificate (default: the server as it was given; an address is looked for as an address, and never sent as SNI) |
+| `--tls-insecure` | do not verify the certificate; not with `--tls-ca` |
+| `--tls-resume`, `--no-tls-resume` | use saved sessions when a connection is made again (the default), or make every handshake a full one |
+| `--tls-min 1.2`, `1.3` | the oldest TLS version taken (default 1.2) |
+
+```
+dnsqps @192.0.2.53 --tls --tls-ca ca.pem --tls-sni dns.example.net -d queries.txt -c 50 -l 10       # a handshake per query, resumed where the server allows it
+dnsqps @192.0.2.53 --tls --tls-ca ca.pem --tls-sni dns.example.net -d queries.txt --no-tls-resume -c 50 -l 10   # full handshakes: what a new client costs
+dnsqps @192.0.2.53 --tls --tls-insecure -d queries.txt +keepopen --pipeline 8 -c 100 -l 10          # kept connections: what the encryption costs
+dnsqps @192.0.2.53 --tls --tls-insecure -d queries.txt +keepopen --queries-per-conn 20 -c 100 -l 10 # 20 queries for each handshake
+dnsqps @192.0.2.53 --tls --tls-insecure -d queries.txt +keepopen -T 1 -c 5000 -Q 100 -l 60          # 5000 connections that are nearly idle, beside another run
+```
+
+* **Verification** is on: a certificate that is not signed by a trusted CA, is out of date or does not carry the name stops the run before a query is sent (exit 2, with the reason).
+* **Padding** is on: every query is padded to a multiple of 128 octets (RFC 7830, RFC 8467 4.1), which adds an OPT record to a query that had none. `+padding=N` takes another block, `+nopadding` and `+noedns` turn it off; a line of the query file may do so for its query.
+* **Resumption.** Each thread keeps the sessions of its own connections: a TLS 1.3 ticket is used once, the newest first; a TLS 1.2 session until the server gives a new one. The connections made before the run have full handshakes and leave the tickets for the first ones in it. Early data (0-RTT) is not sent.
+* **What is counted.** The latency is from the write of a query to its answer; the connect and the handshake have lines of their own. The report adds the handshakes made during the run (full and resumed), the errors (a handshake that failed or was not finished within `-t`, a connection that broke in TLS) and the time of a full and of a resumed handshake, from the end of the connect. In the JSON this is a `"tls"` object beside `"tcp"`: `resumption`, `tls_handshakes`, `tls_resumed`, `tls_errors` and `handshake_s` with `full_avg`, `resumed_avg` and `max`. A `[Status]` line names the version, the cipher suite, the ALPN and what was verified.
+* **The cost is on both sides.** A handshake costs the client about as much CPU as the server, and up to 1 millisecond of handshake work is done at a time between the answers of a thread's other connections. When the CPUs of the client are busy the rate is the client's: use more threads or more hosts. dnsqps has no TLS reflector: `--null-target` and `--reflect` are refused with `--tls`, and so are the options of the datagram paths.
 
 ## SEVERAL CLIENT HOSTS
 
@@ -241,7 +271,7 @@ Exit status: 0 when the run was done and at least one answer came, 1 when querie
 
 ## TESTS
 
-`tests/test_dnsqps.c` (unit: encoder, options, table, generator, parser, histogram, reports, frames, socket paths, the TCP stream assembler and connections), `tests/run_dnsqps_test.sh` (every platform: the engine against the reflector, every example of `--help`), `tests/run_dnsqps_karidns_test.sh` (against karidns), `tests/run_dnsqps_xdp_test.sh` (AF_XDP on a veth pair in generic mode), `tests/run_dnsqps_netmap_test.sh` (netmap on a VALE switch, with pre-built frames, a source prefix and a cookie per query), `tests/run_dnsqps_cookie_test.sh` (the cookies a server sees: random, fixed, per-line), `tests/run_dnsqps_agent_test.sh` (a controller and two agents on loopback, against karidns where there is one: the merge, an agent killed in the run, an agent that is not ready, a wrong key, bad messages); the libFuzzer harnesses `fuzz_dnsqps_resp` (answers and frames from the network), `fuzz_dnsqps_tcp` (a TCP stream cut in chunks of any size, and the answers in it) and `fuzz_dnsqps_args` (options, rc file, query-file lines). The veth and VALE tests check correctness; they say nothing about the rate of a NIC.
+`tests/test_dnsqps.c` (unit: encoder, options, table, generator, parser, histogram, reports, frames, socket paths, the TCP stream assembler and connections, the TLS options and the padding), `tests/run_dnsqps_test.sh` (every platform: the engine against the reflector, every example of `--help`), `tests/run_dnsqps_karidns_test.sh` (against karidns), `tests/run_dnsqps_xdp_test.sh` (AF_XDP on a veth pair in generic mode), `tests/run_dnsqps_netmap_test.sh` (netmap on a VALE switch, with pre-built frames, a source prefix and a cookie per query), `tests/run_dnsqps_cookie_test.sh` (the cookies a server sees: random, fixed, per-line), `tests/run_dnsqps_tls_test.sh` (DNS over TLS against `tests/dns_tls_mock.c`, which counts what it sees: verification, TLS 1.2 and 1.3, resumption, padding, ALPN and SNI, pipelines, servers that close, stall or break the stream, an agent), `tests/run_dnsqps_agent_test.sh` (a controller and two agents on loopback, against karidns where there is one: the merge, an agent killed in the run, an agent that is not ready, a wrong key, bad messages); the libFuzzer harnesses `fuzz_dnsqps_resp` (answers and frames from the network), `fuzz_dnsqps_tcp` (a TCP stream cut in chunks of any size, the answers in it, and the same below a TLS layer) and `fuzz_dnsqps_args` (options, rc file, query-file lines). The veth and VALE tests check correctness; they say nothing about the rate of a NIC.
 
 ## SEE ALSO
 

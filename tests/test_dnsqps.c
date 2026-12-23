@@ -2,6 +2,7 @@
  * the kernel-bypass paths (checksums, parse, ARP, neighbor discovery, reflector), and the socket paths against the loopback reflector.  No server needed;
  * portable (Linux, FreeBSD, macOS).  Built with the sources of the modules (tools/dnsqps/dnsqps.c, the engine, has its own tests in run_dnsqps_test.sh). */
 #include "../tools/dnsqps/dnsqps.h"
+#include "../tools/dnsqps/dnsqps_tls.h"
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -1918,6 +1919,185 @@ static void test_tcp(void) {
     CHECK(dq_io_tcp.open(&io, &c, &tg, 0, 2, err, sizeof err) < 0 && strstr(err, "cannot connect"));
 }
 
+/* ---------------------------------------------------------------- DNS over TLS (RFC 7858); the handshakes themselves: tests/run_dnsqps_tls_test.sh */
+/* a command line (words apart by one space) with a query file: 0 = taken by the parser and the check */
+static int tls_cfg(dq_cfg_t *c, const char *line, char *err, size_t errlen) {
+    static char buf[1024];   /* (static: the checks look at strings copied out of it, not at it) */
+    char *av[32];
+    int n = 0;
+    snprintf(buf, sizeof buf, "-d q.txt %s", line);
+    for (char *p = strtok(buf, " "); p && n < 32; p = strtok(NULL, " ")) av[n++] = p;
+    dq_cfg_default(c);
+    err[0] = '\0';
+    return dq_parse_args(c, n, av, err, errlen) < 0 ? -1 : dq_cfg_check(c, err, errlen);
+}
+
+static void test_tls_opts(void) {
+    dq_cfg_t c;
+    char err[320];
+    static const char *const same[] = { "--tls", "+tls", "--proto tls", "--proto=tls", "--proto tcp --tls" };
+    for (size_t i = 0; i < sizeof same / sizeof same[0]; i++)
+        CHECK(tls_cfg(&c, same[i], err, sizeof err) == 0 && c.qo.tls && c.qo.tcp && c.port == 853 && c.qo.edns && c.qo.padding == 128 && !c.tls_insecure && !c.tls_no_resume);
+    /* the port: 853 only when none is given, and never 53 (RFC 7858 3.1) */
+    CHECK(tls_cfg(&c, "", err, sizeof err) == 0 && !c.qo.tls && !c.qo.tcp && c.port == 53 && c.qo.padding == 0 && !c.qo.edns);
+    CHECK(tls_cfg(&c, "--proto tcp", err, sizeof err) == 0 && !c.qo.tls && c.qo.tcp && c.port == 53);
+    CHECK(tls_cfg(&c, "--tls --proto udp", err, sizeof err) == 0 && !c.qo.tls && !c.qo.tcp && c.port == 53);
+    CHECK(tls_cfg(&c, "--tls +notls", err, sizeof err) == 0 && !c.qo.tls && c.port == 53);
+    CHECK(tls_cfg(&c, "--tls -p 8853", err, sizeof err) == 0 && c.port == 8853);
+    CHECK(tls_cfg(&c, "-p 853 --tls", err, sizeof err) == 0 && c.port == 853);
+    CHECK(tls_cfg(&c, "--tls -p 53", err, sizeof err) < 0 && strstr(err, "port 53"));
+    /* the padding: 128, unless the options say otherwise */
+    CHECK(tls_cfg(&c, "--tls +nopadding", err, sizeof err) == 0 && c.qo.padding == 0 && !c.qo.edns);
+    CHECK(tls_cfg(&c, "--tls +padding=468", err, sizeof err) == 0 && c.qo.padding == 468 && c.qo.edns);
+    CHECK(tls_cfg(&c, "--tls +noedns", err, sizeof err) == 0 && !c.qo.edns);
+    CHECK(tls_cfg(&c, "--tls +noedns +dnssec", err, sizeof err) == 0 && c.qo.edns && c.qo.padding == 128);
+    /* the certificate, the versions, the sessions, the queries of a connection */
+    CHECK(tls_cfg(&c, "--tls --tls-ca ca.pem --tls-sni dns.example.test --tls-min 1.3 --no-tls-resume", err, sizeof err) == 0 && !strcmp(c.tls_ca, "ca.pem") && !strcmp(c.tls_sni, "dns.example.test") &&
+          c.tls_min == 13 && c.tls_no_resume);
+    CHECK(tls_cfg(&c, "--tls --tls-insecure --tls-min=1.2 --no-tls-resume --tls-resume", err, sizeof err) == 0 && c.tls_insecure && c.tls_min == 12 && !c.tls_no_resume);
+    CHECK(tls_cfg(&c, "--tls +keepopen --pipeline 8 --queries-per-conn 100", err, sizeof err) == 0 && c.pipeline == 8 && c.queries_per_conn == 100);
+    CHECK(tls_cfg(&c, "+tcp +keepopen --queries-per-conn 0", err, sizeof err) == 0 && c.queries_per_conn == 0);
+    static const struct { const char *line, *say; } bad[] = {
+        { "--proto quic", "udp, tcp or tls" }, { "--proto", "needs a value" }, { "--tls=1", "takes no value" }, { "--tls --tls-min 1.1", "1.2 or 1.3" }, { "--tls --tls-min 1.30", "1.2 or 1.3" },
+        { "--tls --tls-min", "needs a value" }, { "--tls --tls-ca=", "tls-ca" }, { "--tls --tls-sni=", "tls-sni" }, { "--tls-ca ca.pem", "need --tls" }, { "--tls-sni a.test", "need --tls" },
+        { "--tls-insecure +tcp", "need --tls" }, { "--tls-min 1.2", "need --tls" }, { "--no-tls-resume", "need --tls" }, { "--tls-resume", "need --tls" }, { "--tls --tls-insecure --tls-ca ca.pem", "tls-insecure" },
+        { "--tls --io xdp", "--tls runs on stream sockets" }, { "--tls --io=netmap --iface em0", "--tls runs on stream sockets" }, { "--tls --io mmsg", "--tls runs on stream sockets" },
+        { "--tls --null-target", "no TLS" }, { "--tls --reflect 127.0.0.1:5300", "no TLS" }, { "--tls --pipeline 4", "+keepopen" }, { "--tls --queries-per-conn 4", "+keepopen" },
+        { "+keepopen --queries-per-conn 4", "needs +tcp" }, { "--tls +keepopen --queries-per-conn x", "queries per connection" }, { "+tls=1", "takes no value" } };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        bool ok = tls_cfg(&c, bad[i].line, err, sizeof err) < 0 && strstr(err, bad[i].say);
+        if (!ok) fprintf(stderr, "'%s': '%s'\n", bad[i].line, err);
+        CHECK(ok);
+    }
+    /* a query-file line cannot leave TLS; it has the padding of the run, or its own */
+    CHECK(tls_cfg(&c, "--tls", err, sizeof err) == 0);
+    dq_qtab_t t;
+    CHECK(dq_qtab_from_lines(&t, &c, "a.example.test A +notls\n", 24, err, sizeof err) < 0 && strstr(err, "whole run"));
+    CHECK(dq_qtab_from_lines(&t, &c, "a.example.test A\nb.example.test A +dnssec\nc.example.test A +nopadding\nd.example.test A +noedns\n", 94, err, sizeof err) == 0 && t.n == 4);
+    dq_cur_t cur;
+    uint8_t q[DQ_MAXQ];
+    dq_cur_init(&cur, &t, 0, 1, 1);
+    CHECK(dq_next_query(&t, &cur, q, sizeof q, 1) == 128 && dq_next_query(&t, &cur, q, sizeof q, 1) == 128 && dq_next_query(&t, &cur, q, sizeof q, 1) == 32 + 11 && dq_next_query(&t, &cur, q, sizeof q, 1) == 32);
+    dq_qtab_free(&t);
+    /* what cannot be used says so when the path is opened */
+    CHECK(tls_cfg(&c, "--tls --tls-ca /nonexistent/ca.pem", err, sizeof err) == 0 && dq_tls_new(&c, 1, err, sizeof err) == NULL && strstr(err, "--tls-ca /nonexistent/ca.pem"));
+    static const char *const names[] = { "dns.example.test", "dns.example.test.", "192.0.2.1", "2001:db8::1" };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        CHECK(tls_cfg(&c, "--tls --tls-insecure", err, sizeof err) == 0);
+        snprintf(c.tls_sni, sizeof c.tls_sni, "%s", names[i]);
+        dq_tls_t *tl = dq_tls_new(&c, 3, err, sizeof err);
+        CHECK(tl != NULL && dq_tls_errstr(tl)[0] == '\0');
+        dq_tls_free(tl);
+    }
+    dq_tls_free(NULL);
+    dq_tls_end(NULL);
+}
+
+/* RFC 7830 3, RFC 8467 4.1 around the exact multiples: for every length of a name one OPT record, one padding option, the last one, zeros, and no more octets than needed */
+static void test_tls_padding(void) {
+    dq_cfg_t c;
+    char err[320];
+    static const char *const with[] = { "--tls", "--tls +dnssec +nsid +bufsize=4096", "--tls +cookie=0011223344556677 +subnet=2001:db8::/56", "--tls +padding=1", "--tls +padding=512" };
+    unsigned exact = 0;
+    for (size_t k = 0; k < sizeof with / sizeof with[0]; k++) {
+        CHECK(tls_cfg(&c, with[k], err, sizeof err) == 0);
+        dq_prof_t p;
+        CHECK(dq_prof_make(&p, &c.qo));
+        for (size_t nl = 3; nl <= 255; nl++) {   /* a name of nl octets: labels of 63 and one of the rest (its own octets do not matter here) */
+            uint8_t w[256], q[DQ_MAXQ];
+            memset(w, 'a', sizeof w);
+            w[nl - 1] = 0;
+            size_t bare = 12 + nl + 4 + p.tail_len, n = dq_compose(q, sizeof q, &p, w, nl, 1), b = c.qo.padding, at = 12 + nl + 4;
+            unsigned npad = 0;
+            bool ok = n && n % b == 0 && n >= bare + 4 && n - (bare + 4) < b && q[10] == 0 && q[11] == 1 && q[at] == 0 && q[at + 2] == 41;
+            ok = ok && ((size_t)q[at + 9] << 8 | q[at + 10]) == n - at - 11;
+            for (at += 11; ok && at + 4 <= n; ) {
+                size_t l = (size_t)q[at + 2] << 8 | q[at + 3];
+                if (q[at] == 0 && q[at + 1] == 12) {
+                    npad++;
+                    ok = at + 4 + l == n;
+                    if (l == 0) exact++;
+                    for (size_t i = 0; ok && i < l; i++) ok = q[at + 4 + i] == 0;
+                }
+                at += 4 + l;
+            }
+            CHECK(ok && npad == 1 && at == n);
+            CHECK(dq_compose(q, n - 1, &p, w, nl, 1) == 0 && dq_compose(q, n, &p, w, nl, 1) == n);   /* (one octet short: refused, not cut) */
+        }
+    }
+    CHECK(exact >= 253 + 3);   /* the padding option of no octets was reached with a block of 128 too */
+}
+
+/* a report as text or JSON */
+static char *report_str(const dq_report_t *r, bool json, char *buf, size_t n) {
+    FILE *f = tmpfile();
+    CHECK(f != NULL);
+    if (!f) { buf[0] = '\0'; return buf; }
+    if (json) dq_print_json(f, r);
+    else dq_print_text(f, r);
+    rewind(f);
+    buf[fread(buf, 1, n - 1, f)] = '\0';
+    fclose(f);
+    return buf;
+}
+
+static void test_tls_report(void) {
+    static dq_report_t r, r2;
+    static char s[8192];
+    char err[200];
+    memset(&r, 0, sizeof r);
+    dq_hist_init(&r.h);
+    r.io_name = "tls";
+    r.tcp = r.tls = r.tls_resume = true;
+    r.pipeline = 1;
+    r.run_s = 1;
+    r.c.sent = r.c.completed = r.c.rcode[0] = 10;
+    r.c.tls_handshakes = 10; r.c.tls_resumed = 6; r.c.tls_errors = 2;
+    r.c.tls_full_sum_ns = 8000000; r.c.tls_res_sum_ns = 3000000; r.c.tls_max_ns = 4000000;
+    CHECK(strstr(report_str(&r, false, s, sizeof s), "resumption on; handshakes 10 (full 4, resumed 6), errors 2\n"));
+    CHECK(strstr(s, "Handshake time (s):   full avg 0.002000, resumed avg 0.000500, max 0.004000 "));
+    CHECK(strstr(report_str(&r, true, s, sizeof s),
+                 ",\"tls\":{\"resumption\":true,\"tls_handshakes\":10,\"tls_resumed\":6,\"tls_errors\":2,\"handshake_s\":{\"full_avg\":0.002000000,\"resumed_avg\":0.000500000,\"max\":0.004000000}},\"sent_bytes\""));
+    /* two senders: sums, the longest; a sum does not wrap */
+    dq_counts_t a = r.c;
+    a.tls_max_ns = 9;
+    a.tls_res_sum_ns = UINT64_MAX - 5;
+    dq_counts_add(&a, &r.c);
+    CHECK(a.tls_handshakes == 20 && a.tls_resumed == 12 && a.tls_errors == 4 && a.tls_full_sum_ns == 16000000 && a.tls_res_sum_ns == UINT64_MAX && a.tls_max_ns == 4000000);
+    /* the result of an agent and back */
+    dq_msgb_t b;
+    CHECK(dq_msgb_init(&b, "RESULT") && dq_result_put(&b, &r) == 0);
+    char *copy = malloc(b.len + 1);
+    memcpy(copy, b.p + 4, b.len - 4);
+    dq_msg_t m;
+    CHECK(dq_msg_parse(copy, b.len - 4, &m, err, sizeof err) == 0 && dq_result_get(&m, &r2, err, sizeof err) == 0);
+    CHECK(r2.tls && r2.tls_resume && r2.tcp && !strcmp(r2.io_name, "tls") && !memcmp(&r2.c, &r.c, sizeof r.c));
+    static const struct { const char *key, *val; } tam[] = { { "tls_resumed", "11" }, { "tls_resumed", "x" }, { "tls_handshakes", "-1" }, { "tls_errors", "" }, { "tls_full_sum", "18446744073709551616" },
+                                                             { "tls_max", "1.5" }, { "tls_resume", "yes" }, { "tls", "y" } };
+    for (size_t i = 0; i < sizeof tam / sizeof tam[0]; i++) {
+        dq_msg_t m2 = m;
+        for (unsigned k = 0; k < m2.n; k++)
+            if (!strcmp(m2.k[k], tam[i].key)) m2.v[k] = (char *)(uintptr_t)tam[i].val;
+        CHECK(dq_result_get(&m2, &r2, err, sizeof err) == -1 && err[0]);
+    }
+    for (unsigned k = 0; k < m.n; k++)   /* a field that is not there */
+        if (!strcmp(m.k[k], "tls_errors")) m.k[k] = (char *)(uintptr_t)"other";
+    CHECK(dq_result_get(&m, &r2, err, sizeof err) == -1);
+    free(copy);
+    dq_msgb_free(&b);
+    /* no handshake: no times; without resumption; and nothing about TLS in a report of plain TCP, nor in its message */
+    memset(&r.c, 0, sizeof r.c);
+    r.tls_resume = false;
+    CHECK(strstr(report_str(&r, false, s, sizeof s), "resumption off; handshakes 0 (full 0, resumed 0), errors 0\n") && !strstr(s, "Handshake time"));
+    CHECK(strstr(report_str(&r, true, s, sizeof s), ",\"tls\":{\"resumption\":false,\"tls_handshakes\":0,\"tls_resumed\":0,\"tls_errors\":0},"));
+    r.tls = false;
+    CHECK(!strstr(report_str(&r, false, s, sizeof s), "TLS") && !strstr(report_str(&r, true, s, sizeof s), "tls_"));
+    CHECK(dq_msgb_init(&b, "RESULT") && dq_result_put(&b, &r) == 0 && b.len > 4);
+    b.p[b.len - 1] = '\0';
+    CHECK(!strstr((const char *)b.p + 4, "tls_"));
+    dq_msgb_free(&b);
+}
+
 int main(void) {
     dq_net_init();
     test_names();
@@ -1932,6 +2112,9 @@ int main(void) {
     test_resolve();
     test_io();
     test_tcp();
+    test_tls_opts();
+    test_tls_padding();
+    test_tls_report();
     test_emit();
     test_prefix();
     test_cookie_and_frames();

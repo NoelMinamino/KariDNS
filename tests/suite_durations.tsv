@@ -253,6 +253,7 @@ tests/run_db_xfer_test.sh	23
 tests/run_db_zfs_copy_test.sh	21
 tests/run_db_zoneadd_perf_test.sh	9
 tests/run_dnsherd_test.sh	55
+tests/run_dnsqps_tls_test.sh	19
 tests/run_dnsqps_agent_test.sh	17
 tests/run_dnsqps_cookie_test.sh	1
 tests/run_dnsqps_karidns_test.sh	1

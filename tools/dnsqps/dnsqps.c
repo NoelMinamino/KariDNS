@@ -181,7 +181,7 @@ static void *worker_main(void *arg) {
             if (w->ops->pick) {   /* TCP: a connection that is up and has room; none now: nothing is sent this time (an answer or a connect wakes the receive call) */
                 int pc = w->ops->pick(w->io, c);
                 if (pc == -2) {   /* TCP: no connection for a whole timeout; what is outstanding is waited for, nothing more is sent */
-                    fprintf(stderr, "dnsqps: no TCP connection to the server for %.1f s: giving up (%" PRIu64 " queries sent)\n", cfg->timeout, w->cnt.sent);
+                    fprintf(stderr, "dnsqps: no %s connection to the server for %.1f s: giving up (%" PRIu64 " queries sent)\n", cfg->qo.tls ? "TLS" : "TCP", cfg->timeout, w->cnt.sent);
                     sending = false;
                     cap = 0;
                 } else if (pc < 0) cap = 0;
@@ -307,7 +307,7 @@ static void usage(FILE *f) {
 "\n"
 "Target and load:\n"
 "  -s, --server ADDR     server (default 127.0.0.1), or @ADDR as in dig\n"
-"  -p, --port N          port (default 53)\n"
+"  -p, --port N          port (default 53; with --tls 853)\n"
 "  -b, --bind ADDR       source address (needed on a host with several addresses, and by --io=xdp|netmap);\n"
 "                        ADDR/LEN on the raw paths: a source address per query out of that range (--allow-any-source: see below)\n"
 "  -l, --time SEC        run time (default 30 when -n and -N are not given)\n"
@@ -353,6 +353,18 @@ static void usage(FILE *f) {
 "  +rd +nord +cd +ad +aa +opcode=N +class=IN|CH|HS\n"
 "  +tcp (+vc): DNS over TCP (RFC 7766), a connection per query; +keepopen: the connections stay, --pipeline N queries outstanding on each\n"
 "                (for the whole run, not a query-file line; sockets only; -c is the connections per thread, -T x -c in all)\n"
+"      --queries-per-conn N   with +keepopen: a connection is closed after N queries and made again (default 0: no limit)\n"
+"      --proto udp|tcp|tls    the same as +notcp, +tcp, --tls\n"
+"\n"
+"DNS over TLS (RFC 7858; docs/dnsqps.md):\n"
+"      --tls (+tls)           DNS over TLS on port 853: a connection per query, or +keepopen, --pipeline, --queries-per-conn as over TCP;\n"
+"                             the queries are padded to a multiple of 128 octets (RFC 8467) unless +padding=N, +nopadding or +noedns\n"
+"      --tls-ca FILE          trust the certificates in FILE (PEM) instead of the system's\n"
+"      --tls-sni NAME         the name in the SNI and in the certificate (default: the server as it was given)\n"
+"      --tls-insecure         do not verify the certificate\n"
+"      --tls-resume, --no-tls-resume   take up saved sessions when a connection is made again (default), or always a full handshake\n"
+"      --tls-min 1.2|1.3      the oldest TLS version (default 1.2)\n"
+"  e.g. dnsqps @192.0.2.53 --tls --tls-ca ca.pem --tls-sni dns.example.net -d queries.txt +keepopen --pipeline 8 -c 100 -l 30\n"
 "\n"
 "Examples:\n"
 "  dnsqps @127.0.0.1 -d queries.txt -l 2\n"
@@ -478,7 +490,7 @@ static int run_engine(dq_cfg_t *cfg, const dq_run_hooks_t *hooks, dq_report_t *r
     bool raw_try = false;
     const char *auto_note = "";
     if (cfg->qo.tcp) {   /* DNS over TCP (RFC 7766): stream sockets; the checks of the command line kept the kernel-bypass options away */
-        ops = &dq_io_tcp;
+        ops = cfg->qo.tls ? &dq_io_tls : &dq_io_tcp;
     } else if (cfg->io == DQ_IO_AUTO) {
         if (cfg->iface[0] && !cfg->null_target) {
 #if defined(__linux__)
@@ -615,12 +627,13 @@ raw_failed:
     fprintf(st, ", I/O path %s%s, %u thread(s) x %u socket(s), %s", ops->name, auto_note, nthr, nchan, mode);
     if (cfg->qo.tcp) fprintf(st, ", %s", cfg->qo.keepopen ? "connections kept open" : "one query per connection");
     if (cfg->qo.tcp && cfg->qo.keepopen) fprintf(st, ", pipeline %u", cfg->pipeline);
+    if (cfg->queries_per_conn) fprintf(st, ", %" PRIu64 " queries per connection", cfg->queries_per_conn);
     if (cfg->rate) fprintf(st, " %" PRIu64 " qps", cfg->rate);
     if (cfg->null_target) fprintf(st, ", null target (%s)", cfg->null_sink ? "sink" : "reflector");
     if (cfg->srcpfx.on) { char pb[80]; dq_prefix_format(&cfg->srcpfx, pb, sizeof pb); fprintf(st, ", source %s", pb); }
     fprintf(st, "%s\n", frame_note);
     if (ops->describe && nopen) {   /* what the kernel gave (the first thread's: the threads share the interface and its driver) */
-        char given[192];
+        char given[256];
         if (ops->describe(ws[0].io, given, sizeof given)) fprintf(st, "[Status] %s\n", given);
         else fprintf(st, "[Status] warning: --xdp-mode %s was asked, the kernel gave %s: the rates are not those of the driver mode\n", cfg->xdp_mode, given);
     }
@@ -697,6 +710,8 @@ raw_failed:
     rep->tcp = cfg->qo.tcp;
     rep->keepopen = cfg->qo.keepopen;
     rep->pipeline = cfg->pipeline;
+    rep->tls = cfg->qo.tls;
+    rep->tls_resume = !cfg->tls_no_resume;
     if (cfg->null_target) snprintf(rep->server, sizeof rep->server, "null target (%s)", cfg->null_sink ? "sink" : "reflector");
     else snprintf(rep->server, sizeof rep->server, "%s:%d", cfg->server, cfg->port);
     atomic_store(&rstop, true);
@@ -795,7 +810,7 @@ int main(int argc, char **argv) {
     if (cfg.json) dq_print_json(stdout, &rep);
     else dq_print_text(stdout, &rep);
     fflush(stdout);
-    int rc = (!cfg.null_sink && (rep.c.sent > 0 || rep.c.connect_fails > 0) && rep.c.completed == 0) ? 1 : 0;
+    int rc = (!cfg.null_sink && (rep.c.sent > 0 || rep.c.connect_fails > 0 || rep.c.tls_errors > 0) && rep.c.completed == 0) ? 1 : 0;
     if (rc) fprintf(stderr, "dnsqps: no answer at all (is the server up at %s?)\n", rep.server);
     return rc;
 }
