@@ -798,7 +798,9 @@ static void r3z1_lint(lint_out_t *o, const char *body, bool dup_on, double *secs
     double tp = r3z1_now();
     char *buf = arena_strdup(&a, text);
     free(text);
-    assert(buf && parse_zone_fast(buf, strlen(buf), &a, &ctx) >= 0);
+    int rc = buf ? parse_zone_fast(buf, strlen(buf), &a, &ctx) : -1;
+    if (rc < 0) fprintf(stderr, "r3z1_lint: the parser refused the zone text (%d), line %zu: %s\n", rc, err.error_line, !buf ? "no memory" : err.error_message ? err.error_message : "(no message)");
+    assert(rc >= 0);
     build_zone_index(&a, true);
     g_r3z1_prep = r3z1_now() - tp;
     uint8_t chk[ZC_N];
@@ -822,11 +824,16 @@ static void r3z1_lint(lint_out_t *o, const char *body, bool dup_on, double *secs
     zone_arena_destroy(&a);
 }
 
+/* n lines of fmt, then tail.  fmt holds one or two conversions, each of a size_t: both get the number of the line (C11 7.21.6.1: an argument too many is ignored,
+ * one too few is undefined: the salts of the NSEC3 lines below were once whatever the register held, and a zone with an odd number of hex digits was refused) */
 static char *r3z1_body(size_t n, const char *fmt, const char *tail) {
+    size_t conv = 0;
+    for (const char *f = fmt; (f = strchr(f, '%')); f++) conv++;
+    assert(conv >= 1 && conv <= 2 && !strstr(fmt, "%%"));
     char *b = malloc(n * 160 + strlen(tail) + 16), *p = b;
     assert(b);
     *p = '\0';
-    for (size_t i = 0; i < n; i++) p += sprintf(p, fmt, i);
+    for (size_t i = 0; i < n; i++) p += sprintf(p, fmt, i, i);
     strcpy(p, tail);
     return b;
 }
@@ -1114,8 +1121,7 @@ static void test_r3z1_lint_walks(void) {
     }
 
     /* the NSEC3 chains (lint_nsec3()): 50000 chains of one RR each, all with salts of their own, no NSEC3PARAM, beside 50000 apex TXT.  The old scan of the arena for each
-     * chain took 2.5 s here against 0.04 s: only 9 times the parse and index (a step costs about a nanosecond), so this is a smoke test of the new code, not a
-     * guard that a relative bound of 10 can tell from the old one; the findings below are the guard of the result */
+     * chain takes 47 s here against 0.24 s (parse and index 0.5 s): ten times over the bound */
     {
         char *b1 = r3z1_body(R3Z1_LINT_N / 2, "%032zx NSEC3 1 0 0 %08zx 00000000000000000000000000000000 A\n", ""), *b2 = r3z1_body(R3Z1_LINT_N / 2, "@ TXT \"t%zu\"\n", "");
         b = malloc(strlen(b1) + strlen(b2) + 1);
@@ -1129,6 +1135,12 @@ static void test_r3z1_lint_walks(void) {
         printf("  -> %d NSEC3 chains and no NSEC3PARAM beside %d apex TXT: %.4f s (parse and index %.4f s)\n", R3Z1_LINT_N / 2, R3Z1_LINT_N / 2, dt, g_r3z1_prep);
         if (!R3Z1_FAST(dt) || !strstr(o->text, "matches no NSEC3PARAM")) fprintf(stderr, "R3-Z1 NSEC3 chains: %.3f s\n%.2000s", dt, o->text);
         assert(R3Z1_FAST(dt) && strstr(o->text, "matches no NSEC3PARAM"));
+        /* (each RR is a chain of its own: the first one, and the second right after it) */
+        static const char *const CHAINS[] = { "NSEC3 chain (hash algorithm 1, iterations 0, salt 00000000; 1 RRs)", "NSEC3 chain (hash algorithm 1, iterations 0, salt 00000001; 1 RRs)" };
+        for (size_t i = 0; i < N(CHAINS); i++) {
+            if (!strstr(o->text, CHAINS[i])) fprintf(stderr, "R3-Z1 NSEC3 chains: no finding for \"%s\"\n%.2000s", CHAINS[i], o->text);
+            assert(strstr(o->text, CHAINS[i]));
+        }
     }
     /* their findings: a chain that an NSEC3PARAM (Flags 0) selects, one it does not select, a chain of another hash algorithm and one with iterations */
     r3z1_lint(o,
