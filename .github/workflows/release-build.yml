@@ -285,8 +285,10 @@ jobs:
           curl -fsSL --retry 5 --retry-all-errors --max-time 120 -o /tmp/dag_old.deb "https://github.com/NoelMinamino/KariDNS/releases/download/v0.7.1/dag_0.7.1_$(dpkg --print-architecture).deb"
           sudo dpkg -i /tmp/dag_old.deb
           test "$(stat -c %u /usr/bin/dag)" = 1001 && test "$(stat -c %u /usr/share/doc/dag)" = 1001
+          sudo chmod 0777 /usr/share/doc/dag      # (as that user could)
           sudo apt-get install -y --allow-downgrades ./$(ls dist/dag_*.deb)      # (a test build may have a number below 0.7.1)
           for f in $(dpkg -L dag); do test "$(stat -c %u:%g "$f")" = 0:0 || { echo "::error::$f belongs to $(stat -c %u:%g "$f")"; exit 1; }; done
+          test "$(stat -c %a /usr/share/doc/dag)" = 755
           command -v dag
           command -v dnsqps
           dnsqps --version
