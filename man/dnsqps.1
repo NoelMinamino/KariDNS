@@ -111,11 +111,15 @@ T}
 DNS over TCP (RFC 7766), a connection per query (dig's \fB+tcp\fR); for the
 whole run, not a query-file line; see DNS OVER TCP
 T}
+\&\fB+tls\fR, \fB+notls\fR	T{
+the same as \fB\-\-tls\fR (dig's spelling): DNS over TLS for the whole run; see
+DNS OVER TLS
+T}
 \&\fB+keepopen\fR, \fB+nokeepopen\fR	T{
-with \fB+tcp\fR: the connections stay open and carry many queries (dig's
-\fB+keepopen\fR). KariDNS closes a connection after one answer unless
-\fBtcp\-connection\-reuse yes;\fR is set: against a default KariDNS half of the
-queries of a \fB+keepopen\fR run are lost
+with \fB+tcp\fR or \fB\-\-tls\fR: the connections stay open and carry many
+queries (dig's \fB+keepopen\fR). KariDNS closes a connection after one answer
+unless \fBtcp\-connection\-reuse yes;\fR is set: against a default KariDNS half
+of the queries of a \fB+keepopen\fR run are lost
 T}
 \&\fB+class=IN\fR/\fBCH\fR/\fBHS\fR/N	\&the query class (dnsqps's own option)
 .TE
@@ -130,7 +134,8 @@ l lw(36).
 \&Option	\&Meaning
 _
 \&\fB\-s ADDR\fR, \fB@ADDR\fR	T{
-the server (default 127.0.0.1); \fB\-p N\fR the port (default 53)
+the server (default 127.0.0.1); \fB\-p N\fR the port (default 53; with
+\fB\-\-tls\fR 853)
 T}
 \&\fB\-b ADDR\fR	T{
 the source address (needed on a host with several addresses; required by the
@@ -177,9 +182,20 @@ T}
 \&\fB\-B N\fR	T{
 datagrams per system call or ring pass (default 64)
 T}
+\&\fB\-\-proto udp\fR, \fBtcp\fR, \fBtls\fR	T{
+the transport: the same as \fB+notcp\fR, \fB+tcp\fR and \fB\-\-tls\fR
+T}
 \&\fB\-\-pipeline N\fR	T{
-with \fB+tcp +keepopen\fR: up to N queries outstanding on each connection
-(default 1; RFC 7766 6.2.1.1)
+with \fB+tcp +keepopen\fR or \fB\-\-tls +keepopen\fR: up to N queries
+outstanding on each connection (default 1; RFC 7766 6.2.1.1)
+T}
+\&\fB\-\-queries\-per\-conn N\fR	T{
+with \fB+tcp +keepopen\fR or \fB\-\-tls +keepopen\fR: a connection is closed
+after N queries and their answers, and made again (default 0: it stays for the
+whole run)
+T}
+\&\fB\-\-tls\fR, \fB\-\-tls\-*\fR	T{
+DNS over TLS and its options (see DNS OVER TLS)
 T}
 .TE
 .PP
@@ -480,6 +496,80 @@ nothing was answered.
 answer per message with QR set); \fB\-\-reflect\-close\-after N\fR makes it
 close a connection after N answers, to try a client against a server that
 does. \fB\-\-null\-target +tcp\fR runs one in the process on loopback.
+.SH DNS OVER TLS
+\fB\-\-tls\fR (or \fB\-\-proto tls\fR, or dig's \fB+tls\fR) sends the queries
+over TLS (DoT, RFC 7858) on port 853. Everything of DNS OVER TCP holds, with a
+TLS handshake after each connect: \fB\-\-tls\fR alone is a connection and a
+handshake per query, \fB\-\-tls +keepopen\fR keeps the connections,
+\fB\-\-pipeline N\fR and \fB\-\-queries\-per\-conn N\fR say how many queries
+wait on one and how many it carries in all. The ALPN protocol \fBdot\fR is
+offered. Port 53 is refused (RFC 7858 3.1).
+.PP
+.TS
+lb lbw(42)
+l lw(42).
+\&Option	\&Meaning
+_
+\&\fB\-\-tls\-ca FILE\fR	T{
+trust the certificates in FILE (PEM), not the system's. An agent reads the file
+on its own host
+T}
+\&\fB\-\-tls\-sni NAME\fR	T{
+the name sent in the SNI and looked for in the certificate (default: the server
+as it was given; an address is looked for as an address, without the zone of
+\fBfe80::1%em0\fR, and never sent as SNI). Only the subjectAltName of the
+certificate is looked at, not its Subject (RFC 8310 8.1)
+T}
+\&\fB\-\-tls\-insecure\fR	T{
+do not verify the certificate; not with \fB\-\-tls\-ca\fR
+T}
+\&\fB\-\-tls\-resume\fR, \fB\-\-no\-tls\-resume\fR	T{
+use saved sessions when a connection is made again (the default), or make every
+handshake a full one
+T}
+\&\fB\-\-tls\-min 1.2\fR, \fB1.3\fR	\&the oldest TLS version taken (default 1.2)
+.TE
+.PP
+.RS 2
+.nf
+dnsqps @192.0.2.53 \-\-tls \-\-tls\-ca ca.pem \-\-tls\-sni dns.example.net \-d queries.txt \-c 50 \-l 10       # a handshake per query, resumed where the server allows it
+dnsqps @192.0.2.53 \-\-tls \-\-tls\-ca ca.pem \-\-tls\-sni dns.example.net \-d queries.txt \-\-no\-tls\-resume \-c 50 \-l 10   # full handshakes: what a new client costs
+dnsqps @192.0.2.53 \-\-tls \-\-tls\-insecure \-d queries.txt +keepopen \-\-pipeline 8 \-c 100 \-l 10          # kept connections: what the encryption costs
+dnsqps @192.0.2.53 \-\-tls \-\-tls\-insecure \-d queries.txt +keepopen \-\-queries\-per\-conn 20 \-c 100 \-l 10 # 20 queries for each handshake
+dnsqps @192.0.2.53 \-\-tls \-\-tls\-insecure \-d queries.txt +keepopen \-T 1 \-c 5000 \-Q 100 \-l 60          # 5000 connections that are nearly idle, beside another run
+.fi
+.RE
+.IP \(bu 2
+\fBVerification\fR is on: a certificate that is not signed by a trusted CA, is
+out of date or does not carry the name stops the run before a query is sent
+(exit 2, with the reason).
+.IP \(bu 2
+\fBPadding\fR is on: every query is padded to a multiple of 128 octets (RFC
+7830, RFC 8467 4.1), which adds an OPT record to a query that had
+none. \fB+padding=N\fR takes another block, \fB+nopadding\fR and \fB+noedns\fR
+turn it off; a line of the query file may do so for its query.
+.IP \(bu 2
+\fBResumption.\fR Each thread keeps the sessions of its own connections: a TLS
+1.3 ticket is used once, the newest first; a TLS 1.2 session until the server
+gives a new one. The connections made before the run have full handshakes and
+leave the tickets for the first ones in it. Early data (0-RTT) is not sent.
+.IP \(bu 2
+\fBWhat is counted.\fR The latency is from the write of a query to its answer;
+the connect and the handshake have lines of their own. The report adds the
+handshakes made during the run (full and resumed), the errors (a handshake that
+failed or was not finished within \fB\-t\fR, a connection that broke in TLS) and
+the time of a full and of a resumed handshake, from the end of the connect. In
+the JSON this is a \fB"tls"\fR object beside \fB"tcp"\fR: \fBresumption\fR,
+\fBtls_handshakes\fR, \fBtls_resumed\fR, \fBtls_errors\fR and \fBhandshake_s\fR
+with \fBfull_avg\fR, \fBresumed_avg\fR and \fBmax\fR. A \fB[Status]\fR line
+names the version, the cipher suite, the ALPN and what was verified.
+.IP \(bu 2
+\fBThe cost is on both sides.\fR A handshake costs the client about as much CPU
+as the server, and up to 1 millisecond of handshake work is done at a time
+between the answers of a thread's other connections. When the CPUs of the client
+are busy the rate is the client's: use more threads or more hosts. dnsqps has no
+TLS reflector: \fB\-\-null\-target\fR and \fB\-\-reflect\fR are refused with
+\fB\-\-tls\fR, and so are the options of the datagram paths.
 .SH SEVERAL CLIENT HOSTS
 One client host may not be enough (\fBforeign\fR and \fBunmatched\fR stay at
 zero and the server is still not saturated). One dnsqps can drive others over
@@ -730,20 +820,24 @@ and says so.
 .SH TESTS
 \fBtests/test_dnsqps.c\fR (unit: encoder, options, table, generator, parser,
 histogram, reports, frames, socket paths, the TCP stream assembler and
-connections), \fBtests/run_dnsqps_test.sh\fR (every platform: the engine against
-the reflector, every example of \fB\-\-help\fR),
-\fBtests/run_dnsqps_karidns_test.sh\fR (against karidns),
+connections, the TLS options and the padding), \fBtests/run_dnsqps_test.sh\fR
+(every platform: the engine against the reflector, every example of
+\fB\-\-help\fR), \fBtests/run_dnsqps_karidns_test.sh\fR (against karidns),
 \fBtests/run_dnsqps_xdp_test.sh\fR (AF_XDP on a veth pair in generic mode),
 \fBtests/run_dnsqps_netmap_test.sh\fR (netmap on a VALE switch, with pre-built
 frames, a source prefix and a cookie per query),
 \fBtests/run_dnsqps_cookie_test.sh\fR (the cookies a server sees: random, fixed,
-per-line), \fBtests/run_dnsqps_agent_test.sh\fR (a controller and two agents on
-loopback, against karidns where there is one: the merge, an agent killed in the
-run, an agent that is not ready, a wrong key, bad messages); the libFuzzer
-harnesses \fBfuzz_dnsqps_resp\fR (answers and frames from the network),
-\fBfuzz_dnsqps_tcp\fR (a TCP stream cut in chunks of any size, and the answers
-in it) and \fBfuzz_dnsqps_args\fR (options, rc file, query-file lines). The veth
-and VALE tests check correctness; they say nothing about the rate of a NIC.
+per-line), \fBtests/run_dnsqps_tls_test.sh\fR (DNS over TLS against
+\fBtests/dns_tls_mock.c\fR, which counts what it sees: verification, TLS 1.2 and
+1.3, resumption, padding, ALPN and SNI, pipelines, servers that close, stall or
+break the stream, an agent), \fBtests/run_dnsqps_agent_test.sh\fR (a controller
+and two agents on loopback, against karidns where there is one: the merge, an
+agent killed in the run, an agent that is not ready, a wrong key, bad messages);
+the libFuzzer harnesses \fBfuzz_dnsqps_resp\fR (answers and frames from the
+network), \fBfuzz_dnsqps_tcp\fR (a TCP stream cut in chunks of any size, the
+answers in it, and the same below a TLS layer) and \fBfuzz_dnsqps_args\fR
+(options, rc file, query-file lines). The veth and VALE tests check correctness;
+they say nothing about the rate of a NIC.
 .SH SEE ALSO
 \fBdnsherd(1)\fR, \fBdag(1)\fR, \fBkaridns(8)\fR, \fBdnsperf(1)\fR,
 \fBresperf(1)\fR.

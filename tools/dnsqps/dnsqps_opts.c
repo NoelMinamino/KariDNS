@@ -2,6 +2,7 @@
  * parsed by dq_qopts_parse_tok() in dnsqps_query.c; the spellings are dig's.  Every value is checked: the rc file and the arguments are input. */
 #include "dnsqps.h"
 #include <ctype.h>
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,7 +10,8 @@
 
 enum { O_SERVER = 1, O_PORT, O_BIND, O_FILE, O_ZONES, O_TIME, O_RUNS, O_COUNT, O_THREADS, O_SOCKETS, O_INFLIGHT, O_RATE, O_TIMEOUT, O_INTERVAL,
        O_BATCH, O_IO, O_JSON, O_NULL, O_REFLECT, O_ZIPF, O_MISS, O_MISSPOOL, O_QTYPES, O_SEED, O_NOPIN, O_CPUBASE, O_IFACE, O_SRCMAC, O_HOPMAC,
-       O_HOP, O_QUEUE, O_SPORT, O_XDPMODE, O_VERBOSE, O_HELP, O_VERSION, O_NORC, O_ALLOWANY, O_FRAMEMEM, O_AGENT, O_AGENTS, O_AGENTKEY, O_AGENTTO, O_NOLOCAL, O_AGENTNOKEY, O_PIPELINE, O_REFLCLOSE };
+       O_HOP, O_QUEUE, O_SPORT, O_XDPMODE, O_VERBOSE, O_HELP, O_VERSION, O_NORC, O_ALLOWANY, O_FRAMEMEM, O_AGENT, O_AGENTS, O_AGENTKEY, O_AGENTTO, O_NOLOCAL, O_AGENTNOKEY, O_PIPELINE, O_REFLCLOSE,
+       O_QPC, O_PROTO, O_TLS, O_TLSCA, O_TLSSNI, O_TLSINSECURE, O_TLSRESUME, O_TLSNORESUME, O_TLSMIN };
 
 typedef struct { const char *lname; char sname; int has_arg; int id; } optdef_t;   /* has_arg: 0 none, 1 required, 2 only as --name=value */
 
@@ -25,7 +27,9 @@ static const optdef_t OPTS[] = {
     {"ignore-rc", 'r', 0, O_NORC},
     {"allow-any-source", 0, 0, O_ALLOWANY}, {"frame-mem", 0, 1, O_FRAMEMEM}, {"agent", 0, 1, O_AGENT}, {"agents", 0, 1, O_AGENTS},
     {"agent-key", 0, 1, O_AGENTKEY}, {"agent-timeout", 0, 1, O_AGENTTO}, {"no-local", 0, 0, O_NOLOCAL}, {"agent-no-key", 0, 0, O_AGENTNOKEY},
-    {"pipeline", 0, 1, O_PIPELINE}, {"reflect-close-after", 0, 1, O_REFLCLOSE},
+    {"pipeline", 0, 1, O_PIPELINE}, {"reflect-close-after", 0, 1, O_REFLCLOSE}, {"queries-per-conn", 0, 1, O_QPC},
+    {"proto", 0, 1, O_PROTO}, {"tls", 0, 0, O_TLS}, {"tls-ca", 0, 1, O_TLSCA}, {"tls-sni", 0, 1, O_TLSSNI}, {"tls-insecure", 0, 0, O_TLSINSECURE},
+    {"tls-resume", 0, 0, O_TLSRESUME}, {"no-tls-resume", 0, 0, O_TLSNORESUME}, {"tls-min", 0, 1, O_TLSMIN},
 };
 
 /* ---------------------------------------------------------------- small parsers */
@@ -106,7 +110,7 @@ static int apply(dq_cfg_t *c, const optdef_t *d, const char *val, char *err, siz
     double x = 0;
     switch (d->id) {
     case O_SERVER: if (!*val || !cpy(c->server, sizeof c->server, val)) return bad(err, errlen, d->lname, val); break;
-    case O_PORT: if (!dq_parse_u64(val, &u, 65535) || u == 0) return badr(err, errlen, d->lname, val, "1 to 65535"); c->port = (int)u; break;
+    case O_PORT: if (!dq_parse_u64(val, &u, 65535) || u == 0) return badr(err, errlen, d->lname, val, "1 to 65535"); c->port = (int)u; c->port_set = true; break;
     case O_BIND:
         if (strchr(val, '/')) {   /* ADDR/LEN: a source prefix (the raw paths) */
             if (!dq_parse_prefix(val, &c->srcpfx)) return bad(err, errlen, d->lname, val);
@@ -177,6 +181,23 @@ static int apply(dq_cfg_t *c, const optdef_t *d, const char *val, char *err, siz
     case O_AGENTS: if (!*val || !cpy(c->agents, sizeof c->agents, val)) return bad(err, errlen, d->lname, val); break;
     case O_AGENTKEY: if (!*val || !cpy(c->agent_key, sizeof c->agent_key, val)) return bad(err, errlen, d->lname, val); break;
     case O_PIPELINE: if (!dq_parse_u64(val, &u, 65535) || u == 0) return badr(err, errlen, d->lname, val, "1 to 65535 queries outstanding per TCP connection"); c->pipeline = (unsigned)u; break;
+    case O_QPC: if (!dq_parse_u64(val, &u, 1000000000)) return badr(err, errlen, d->lname, val, "0 (no limit) to 1000000000 queries per connection"); c->queries_per_conn = u; break;
+    case O_PROTO:
+        if (strcmp(val, "udp") && strcmp(val, "tcp") && strcmp(val, "tls")) { snprintf(err, errlen, "--proto: '%.30s' is not udp, tcp or tls", val); return -1; }
+        c->qo.tcp = val[0] == 't';
+        c->qo.tls = !strcmp(val, "tls");
+        break;
+    case O_TLS: c->qo.tls = true; break;
+    case O_TLSCA: if (!*val || !cpy(c->tls_ca, sizeof c->tls_ca, val)) return bad(err, errlen, d->lname, val); c->tls_opt = true; break;
+    case O_TLSSNI: if (!*val || !cpy(c->tls_sni, sizeof c->tls_sni, val)) return bad(err, errlen, d->lname, val); c->tls_opt = true; break;
+    case O_TLSINSECURE: c->tls_insecure = c->tls_opt = true; break;
+    case O_TLSRESUME: c->tls_no_resume = false; c->tls_opt = true; break;
+    case O_TLSNORESUME: c->tls_no_resume = c->tls_opt = true; break;
+    case O_TLSMIN:
+        if (strcmp(val, "1.2") && strcmp(val, "1.3")) { snprintf(err, errlen, "--tls-min: '%.30s' is not 1.2 or 1.3 (RFC 8310 asks for TLS 1.2 or later)", val); return -1; }
+        c->tls_min = val[2] == '3' ? 13 : 12;
+        c->tls_opt = true;
+        break;
     case O_REFLCLOSE: if (!dq_parse_u64(val, &u, 1000000000)) return badr(err, errlen, d->lname, val, "0 (never) to 1000000000 answers"); c->reflect_close_after = (unsigned)u; break;
     case O_AGENTTO: if (!dq_parse_dbl(val, &x, 0.1, 3600)) return badr(err, errlen, d->lname, val, "0.1 to 3600 seconds"); c->agent_timeout = x; break;
     case O_NOLOCAL: c->no_local = true; break;
@@ -337,8 +358,26 @@ const char *const *dq_rc_words(int *nw) {
     return (const char *const *)g_rc_toks;
 }
 
+/* --tls: what does not go with it, and what it implies (TCP, port 853, padding) */
+static int check_tls(dq_cfg_t *c, char *err, size_t errlen) {
+    if (!c->qo.tls) {
+        if (!c->tls_opt) return 0;
+        snprintf(err, errlen, "--tls-ca, --tls-sni, --tls-insecure, --tls-resume, --no-tls-resume and --tls-min need --tls");
+        return -1;
+    }
+    if (c->reflect[0] || c->null_target) { snprintf(err, errlen, "--tls: the reflectors (--reflect, --null-target) speak no TLS"); return -1; }
+    if (c->tls_insecure && c->tls_ca[0]) { snprintf(err, errlen, "--tls-insecure verifies nothing: it does not go with --tls-ca"); return -1; }
+    c->qo.tcp = true;
+    if (!c->port_set) c->port = 853;
+    if (c->port == 53) { snprintf(err, errlen, "--tls on port 53: that port is for DNS without TLS (RFC 7858 3.1); the default is 853"); return -1; }
+    if (!c->qo.pad_set) c->qo.padding = 128;   /* RFC 8467 4.1: a client pads its queries to a multiple of 128 octets */
+    if (!c->qo.pad_set && !c->qo.noedns_set) c->qo.edns = true;
+    return 0;
+}
+
 int dq_cfg_check(dq_cfg_t *c, char *err, size_t errlen) {
     if (c->help || c->version) return 0;
+    if (!c->agent[0] && check_tls(c, err, errlen) < 0) return -1;   /* (an agent: with the options of the controller) */
     if (c->reflect[0]) {
         if (c->reflect_close_after && !c->qo.tcp) { snprintf(err, errlen, "--reflect-close-after is for the TCP reflector: --reflect ADDR:PORT +tcp"); return -1; }
         return 0;
@@ -382,14 +421,18 @@ int dq_cfg_check(dq_cfg_t *c, char *err, size_t errlen) {
         snprintf(err, errlen, "--null-target runs on loopback: use --io=sendto or mmsg (a kernel-bypass path needs a real interface; see docs/dnsqps.md)");
         return -1;
     }
-    if (c->qo.keepopen && !c->qo.tcp) { snprintf(err, errlen, "+keepopen keeps TCP connections open: it needs +tcp"); return -1; }
+    if (c->qo.keepopen && !c->qo.tcp) { snprintf(err, errlen, "+keepopen keeps TCP connections open: it needs +tcp or --tls"); return -1; }
     if (c->pipeline > 1 && !(c->qo.tcp && c->qo.keepopen)) {
-        snprintf(err, errlen, "--pipeline %u: queries wait on a connection only with +tcp +keepopen (with +tcp alone every query has its own connection)", c->pipeline);
+        snprintf(err, errlen, "--pipeline %u: queries wait on a connection only with +tcp +keepopen, or --tls +keepopen (without +keepopen every query has its own connection)", c->pipeline);
+        return -1;
+    }
+    if (c->queries_per_conn && !(c->qo.tcp && c->qo.keepopen)) {
+        snprintf(err, errlen, "--queries-per-conn %" PRIu64 ": a connection carries more than one query only with +tcp +keepopen, or --tls +keepopen", c->queries_per_conn);
         return -1;
     }
     if (c->qo.tcp) {   /* RFC 7766: DNS over TCP runs on stream sockets, whatever the kernel-bypass paths do with datagrams */
         if (c->io != DQ_IO_AUTO || c->iface[0] || c->srcpfx.on) {   /* (--io=sendto|mmsg would be taken and ignored: refused too) */
-            snprintf(err, errlen, "+tcp runs on stream sockets of its own: --io, --iface and -b ADDR/LEN choose a datagram path and do not apply (the kernel-bypass paths send UDP only)");
+            snprintf(err, errlen, "%s runs on stream sockets of its own: --io, --iface and -b ADDR/LEN choose a datagram path and do not apply (the kernel-bypass paths send UDP only)", c->qo.tls ? "--tls" : "+tcp");
             return -1;
         }
         if (c->null_sink) { snprintf(err, errlen, "--null-target=sink takes no TCP: a sink never answers or closes (use --null-target=reflect)"); return -1; }

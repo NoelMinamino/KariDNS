@@ -1,0 +1,2 @@
+www.example.test A +tls +padding=128
+a.example.test AAAA +notls +nopadding

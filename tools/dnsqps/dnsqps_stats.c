@@ -93,6 +93,12 @@ void dq_counts_add(dq_counts_t *d, const dq_counts_t *s) {
     d->conn_sum_ns = dq_sat_add(d->conn_sum_ns, s->conn_sum_ns);
     d->conn_cnt += s->conn_cnt;
     if (s->conn_max_ns > d->conn_max_ns) d->conn_max_ns = s->conn_max_ns;
+    d->tls_handshakes += s->tls_handshakes;
+    d->tls_resumed += s->tls_resumed;
+    d->tls_errors += s->tls_errors;
+    d->tls_full_sum_ns = dq_sat_add(d->tls_full_sum_ns, s->tls_full_sum_ns);
+    d->tls_res_sum_ns = dq_sat_add(d->tls_res_sum_ns, s->tls_res_sum_ns);
+    if (s->tls_max_ns > d->tls_max_ns) d->tls_max_ns = s->tls_max_ns;
     d->completed += s->completed;
     d->lost += s->lost;
     d->malformed += s->malformed;
@@ -112,6 +118,9 @@ static const char *rcode_label(int i, char *buf, size_t n) {
     snprintf(buf, n, "RCODE%d", i);
     return buf;
 }
+
+/* the average of n times that add up to sum nanoseconds, in seconds */
+static double avg_s(uint64_t sum, uint64_t n) { return n ? (double)sum / (double)n / 1e9 : 0.0; }
 
 static double pct_of(uint64_t a, uint64_t b) { return b ? 100.0 * (double)a / (double)b : 0.0; }
 
@@ -146,6 +155,16 @@ void dq_print_text(FILE *f, const dq_report_t *r) {
                 r->keepopen ? "connections kept open" : "one query per connection", c->connects, c->connect_fails, c->resets, c->server_closes, c->short_reads);
         if (c->conn_cnt) fprintf(f, "  Connect time (s):     avg %.6f, max %.6f (not in the latency below: a latency is from the send to the answer)\n", (double)c->conn_sum_ns / (double)c->conn_cnt / 1e9, (double)c->conn_max_ns / 1e9);
         if (r->keepopen) fprintf(f, "  Pipeline:             up to %u queries outstanding per connection\n", r->pipeline);
+    }
+    if (r->tls) {
+        uint64_t full = c->tls_handshakes - c->tls_resumed;
+        fprintf(f, "  TLS:                  resumption %s; handshakes %" PRIu64 " (full %" PRIu64 ", resumed %" PRIu64 "), errors %" PRIu64 "\n", r->tls_resume ? "on" : "off", c->tls_handshakes, full, c->tls_resumed, c->tls_errors);
+        if (c->tls_handshakes) {   /* (after the connect, which has its own line) */
+            fprintf(f, "  Handshake time (s):  ");
+            if (full) fprintf(f, " full avg %.6f,", avg_s(c->tls_full_sum_ns, full));
+            if (c->tls_resumed) fprintf(f, " resumed avg %.6f,", avg_s(c->tls_res_sum_ns, c->tls_resumed));
+            fprintf(f, " max %.6f (after the connect; not in the latency below)\n", (double)c->tls_max_ns / 1e9);
+        }
     }
     fprintf(f, "  Average packet size:  request %" PRIu64 ", response %" PRIu64 "\n", c->sent ? c->sent_bytes / c->sent : 0,
             c->completed ? c->recv_bytes / c->completed : 0);
@@ -190,6 +209,17 @@ void dq_print_json(FILE *f, const dq_report_t *r) {
     if (r->tcp) {
         fprintf(f, ",\"tcp\":{\"keepopen\":%s,\"pipeline\":%u,\"connects\":%" PRIu64 ",\"connect_failures\":%" PRIu64 ",\"resets\":%" PRIu64 ",\"server_closes\":%" PRIu64 ",\"short_reads\":%" PRIu64, r->keepopen ? "true" : "false", r->pipeline, c->connects, c->connect_fails, c->resets, c->server_closes, c->short_reads);
         if (c->conn_cnt) fprintf(f, ",\"connect_s\":{\"avg\":%.9f,\"max\":%.9f}", (double)c->conn_sum_ns / (double)c->conn_cnt / 1e9, (double)c->conn_max_ns / 1e9);
+        fprintf(f, "}");
+    }
+    if (r->tls) {
+        uint64_t full = c->tls_handshakes - c->tls_resumed;
+        fprintf(f, ",\"tls\":{\"resumption\":%s,\"tls_handshakes\":%" PRIu64 ",\"tls_resumed\":%" PRIu64 ",\"tls_errors\":%" PRIu64, r->tls_resume ? "true" : "false", c->tls_handshakes, c->tls_resumed, c->tls_errors);
+        if (c->tls_handshakes) {
+            fprintf(f, ",\"handshake_s\":{");
+            if (full) fprintf(f, "\"full_avg\":%.9f,", avg_s(c->tls_full_sum_ns, full));
+            if (c->tls_resumed) fprintf(f, "\"resumed_avg\":%.9f,", avg_s(c->tls_res_sum_ns, c->tls_resumed));
+            fprintf(f, "\"max\":%.9f}", (double)c->tls_max_ns / 1e9);
+        }
         fprintf(f, "}");
     }
     fprintf(f, ",\"sent_bytes\":%" PRIu64 ",\"recv_bytes\":%" PRIu64, c->sent_bytes, c->recv_bytes);
