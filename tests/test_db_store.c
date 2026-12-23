@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <pthread_np.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
@@ -37,6 +38,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <syslog.h>
+#include <sys/types.h>
+#include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -65,10 +68,11 @@
 #include "dns_zone_image.h"
 
 static int g_checks = 0, g_failed = 0;
+static void pace_say(void);                                            /* after a failure: did the machine stand still? */
 #define CHECK(cond) do { g_checks++; if (!(cond)) { g_failed++; \
-    printf("  [FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
+    printf("  [FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond); pace_say(); } } while (0)
 #define CHECK_MSG(cond, ...) do { g_checks++; if (!(cond)) { g_failed++; \
-    printf("  [FAIL] %s:%d: %s: ", __FILE__, __LINE__, #cond); printf(__VA_ARGS__); printf("\n"); } } while (0)
+    printf("  [FAIL] %s:%d: %s: ", __FILE__, __LINE__, #cond); printf(__VA_ARGS__); printf("\n"); pace_say(); } } while (0)
 
 /* An allocation that fails on demand, for the thread that asks (the Makefile links this binary with -Wl,--wrap=calloc): the retire node of a zone element is a calloc() in zone_retire_object(),
  * and when it fails store_retire_locked() waits for the grace period and frees the element at once.  Every other thread allocates as it did. */
@@ -99,12 +103,195 @@ void *__wrap_calloc(size_t n, size_t sz) {
 int __real_clock_gettime(clockid_t id, struct timespec *ts);
 int __wrap_clock_gettime(clockid_t id, struct timespec *ts);
 static _Thread_local int64_t t_uptime_ns;
+
+/* The clock of the test.  The test plays the loader, and many cases judge times: a loader that says nothing for 8 s is away, one that is slow is not; a zone is not asked for in a window.  On a machine that
+ * stands still (no CPU for a while, a disk that takes 16 s for one fsync()) the loader of the test was silent itself, and the server was right to take it for away: the case failed.  So the monotonic clock of
+ * the whole process (the server's and the test's) goes only while the three that such a case needs do run: the thread of the test (PACE_TEST), the ingest thread (PACE_ING) and the disk.  Each thread says
+ * until when it need not be heard of; past that, and while an operation of the disk takes longer than PACE_IDLE_NS, the clock goes at 1/PACE_SLOW of its speed.  (It does not stop: a thread that waits for a
+ * time goes on.)  A server that loses a request or takes a loader for away too early does so by this clock too: nothing is allowed to it.  (What one call holds the thread of the test for counts in full up
+ * to about 100 ms only: a check of such a time has a bound below that.)
+ * A thread of its own moves the clock on every few milliseconds, and nobody waits for anybody here: with a lock the ingest thread waited up to 2 s for a store thread that had lost the CPU in it. */
+enum { PACE_TEST, PACE_ING, PACE_N };
+#define PACE_SLOW 32
+#define PACE_HELD 1024                                                 /* ... and at 1/PACE_HELD between pace_hold(true) and pace_hold(false): nothing that the server does at times of its own comes in between */
+#define PACE_IDLE_NS 200000000LL                                       /* what each may be silent for */
+#define PACE_ANSWER_NS 500000000LL                                     /* ... and the test while it waits for an answer that depends on the disk */
+#define PACE_TICK_NS 5000000LL
+#define PACE_STEP_NS 50000000LL                                        /* without a new step the clock stands still after this */
+#define PACE_OPS 64
+#define PACE_RING 256
+static bool g_pace_on;                                                 /* (set before there is another thread) */
+static struct { int64_t at, v, max; } g_pace_step[PACE_RING];          /* from the kernel's time `at` on the clock goes from v to v + max */
+static uint64_t g_pace_n;                                              /* the last step is g_pace_step[g_pace_n % PACE_RING] */
+static int64_t g_pace_until[PACE_N] = { INT64_MAX, INT64_MAX };        /* (the kernel's time) */
+static int64_t g_pace_op[PACE_OPS];                                    /* when the operations of the disk that are on their way began (0: none); the oldest one counts: small writes go on beside an fsync() that hangs */
+static int g_pace_hold, g_pace_held;                                   /* asked for; what the last step was made with */
+static int64_t g_pace_lost_ns;
+static _Thread_local signed char t_pace;                               /* 0: not known, 1 + PACE_TEST, 1 + PACE_ING, -1: another thread */
+NOT_INSTRUMENTED static int64_t pace_real(void) {
+    struct timespec ts;
+    (void)__real_clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+/* the time now (ns) */
+NOT_INSTRUMENTED static int64_t pace_now(void) {
+    for (;;) {
+        const uint64_t n = __atomic_load_n(&g_pace_n, __ATOMIC_ACQUIRE);
+        const int64_t at = __atomic_load_n(&g_pace_step[n % PACE_RING].at, __ATOMIC_ACQUIRE), v = __atomic_load_n(&g_pace_step[n % PACE_RING].v, __ATOMIC_ACQUIRE),
+                      max = __atomic_load_n(&g_pace_step[n % PACE_RING].max, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_pace_n, __ATOMIC_ACQUIRE) - n >= PACE_RING - 1) continue;      /* (this thread had no CPU meanwhile, and the step was written over) */
+        const int64_t d = pace_real() - at;
+        return v + (d < 0 ? 0 : d < max ? d : max);
+    }
+}
+NOT_INSTRUMENTED static void *pace_thread(void *arg) {
+    (void)arg;
+    const struct timespec nap = { 0, PACE_TICK_NS };
+    bool went = true;                                                    /* the last step was one at full speed */
+    for (;;) {
+        nanosleep(&nap, NULL);
+        const uint64_t n = __atomic_load_n(&g_pace_n, __ATOMIC_RELAXED);
+        const int64_t at = g_pace_step[n % PACE_RING].at, v = g_pace_step[n % PACE_RING].v, max = g_pace_step[n % PACE_RING].max;
+        const int hold = __atomic_load_n(&g_pace_hold, __ATOMIC_ACQUIRE);
+        const int64_t now = pace_real();
+        bool go = !hold;
+        for (int i = 0; i < PACE_N; i++) go = go && now <= __atomic_load_n(&g_pace_until[i], __ATOMIC_ACQUIRE);
+        for (int i = 0; i < PACE_OPS; i++) {
+            const int64_t b = __atomic_load_n(&g_pace_op[i], __ATOMIC_ACQUIRE);
+            go = go && (b == 0 || now - b <= PACE_IDLE_NS);
+        }
+        const int64_t nv = v + (went && go && now - at < max ? now - at : max);      /* (no thread has read a later time from the last step) */
+        __atomic_fetch_add(&g_pace_lost_ns, now - at - (nv - v), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_pace_step[(n + 1) % PACE_RING].at, now, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_pace_step[(n + 1) % PACE_RING].v, nv, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_pace_step[(n + 1) % PACE_RING].max, go ? PACE_STEP_NS : PACE_TICK_NS / (hold ? PACE_HELD : PACE_SLOW), __ATOMIC_RELEASE);
+        __atomic_store_n(&g_pace_n, n + 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_pace_held, hold, __ATOMIC_RELEASE);
+        went = go;
+    }
+    return NULL;
+}
+static void pace_say(void) {
+    const int64_t lost = __atomic_load_n(&g_pace_lost_ns, __ATOMIC_RELAXED);
+    if (g_pace_on) printf("    (the clock of the test: %lld ms, it was held back for %lld ms in all)\n", (long long)(pace_now() / 1000000), (long long)(lost > 0 ? lost / 1000000 : 0));
+}
+/* the calling thread runs (the test's, the ingest thread), and need not be heard of for the next `idle` ns */
+NOT_INSTRUMENTED static void pace_beat(int64_t idle) {
+    if (g_pace_on && t_pace > 0) __atomic_store_n(&g_pace_until[t_pace - 1], pace_real() + idle, __ATOMIC_RELEASE);
+}
+static void pace_hold(bool on) {
+    __atomic_store_n(&g_pace_hold, on, __ATOMIC_RELEASE);
+    while (g_pace_on && __atomic_load_n(&g_pace_held, __ATOMIC_ACQUIRE) != (int)on) (void)usleep(1000);
+}
+static void pace_start(void) {
+    pthread_t th;
+    if (g_pace_on) return;
+    g_pace_step[0].at = g_pace_step[0].v = pace_real();
+    g_pace_step[0].max = PACE_STEP_NS;
+    if (pthread_create(&th, NULL, pace_thread, NULL) != 0) return;       /* (the clock is the kernel's then) */
+    pthread_detach(th);
+    while (__atomic_load_n(&g_pace_n, __ATOMIC_ACQUIRE) == 0) (void)usleep(1000);      /* (it runs before this thread makes a fork(): ASan's takes the lock of the allocator and then the runtime linker's, a thread that starts takes them the other way round, and both hung) */
+    g_pace_on = true;
+    t_pace = 1 + PACE_TEST;
+}
+/* an operation of the disk begins; its place in g_pace_op[] (-1: none is free) */
+static int pace_op_begin(void) {
+    const int64_t now = pace_real();
+    for (int i = 0; g_pace_on && i < PACE_OPS; i++) {
+        int64_t none = 0;
+        if (__atomic_compare_exchange_n(&g_pace_op[i], &none, now, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return i;
+    }
+    return -1;
+}
+static void pace_op_end(int i) {
+    if (i >= 0) __atomic_store_n(&g_pace_op[i], 0, __ATOMIC_RELEASE);
+}
 NOT_INSTRUMENTED int __wrap_clock_gettime(clockid_t id, struct timespec *ts) {
-    if (t_uptime_ns == 0 || id != CLOCK_MONOTONIC) return __real_clock_gettime(id, ts);
-    ts->tv_sec = (time_t)(t_uptime_ns / 1000000000LL);
-    ts->tv_nsec = (long)(t_uptime_ns % 1000000000LL);
+    int64_t t = t_uptime_ns;
+#ifdef CLOCK_MONOTONIC_FAST
+    const bool mono = id == CLOCK_MONOTONIC || (id == CLOCK_MONOTONIC_FAST && t == 0);
+#else
+    const bool mono = id == CLOCK_MONOTONIC;
+#endif
+    if (!mono || (t == 0 && !g_pace_on)) return __real_clock_gettime(id, ts);
+    if (t == 0) {
+        pace_beat(PACE_IDLE_NS);
+        t = pace_now();
+    }
+    ts->tv_sec = (time_t)(t / 1000000000LL);
+    ts->tv_nsec = (long)(t % 1000000000LL);
     return 0;
 }
+/* the waits until a time of that clock are waits until a time of the kernel's (a condition of CLOCK_REALTIME has a time that is years away from it, and is left as it is) */
+int __real_pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *at);
+int __wrap_pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *at);
+int __wrap_pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *at) {
+    if (!g_pace_on) return __real_pthread_cond_timedwait(c, m, at);
+    struct timespec ts;
+    const int64_t left = (int64_t)at->tv_sec * 1000000000LL + at->tv_nsec - pace_now();
+    if (left > 86400 * 1000000000LL || left < -86400 * 1000000000LL) return __real_pthread_cond_timedwait(c, m, at);
+    const int64_t to = pace_real() + (left > 0 ? left : 0);
+    ts.tv_sec = (time_t)(to / 1000000000LL);
+    ts.tv_nsec = (long)(to % 1000000000LL);
+    return __real_pthread_cond_timedwait(c, m, &ts);
+}
+/* the ingest thread sleeps: it is not heard of until its time is up (an event that wakes it earlier: its next look at the clock says so) */
+int __real_kevent(int kq, const struct kevent *ch, int nch, struct kevent *ev, int nev, const struct timespec *to);
+int __wrap_kevent(int kq, const struct kevent *ch, int nch, struct kevent *ev, int nev, const struct timespec *to);
+int __wrap_kevent(int kq, const struct kevent *ch, int nch, struct kevent *ev, int nev, const struct timespec *to) {
+    if (g_pace_on && nev > 0) {
+        if (t_pace == 0) {
+            char name[32] = "";
+            pthread_get_name_np(pthread_self(), name, sizeof(name));
+            t_pace = strcmp(name, "kd-ingest") == 0 ? 1 + PACE_ING : -1;
+        }
+        if (t_pace == 1 + PACE_ING) pace_beat(PACE_IDLE_NS + (to ? (int64_t)to->tv_sec * 1000000000LL + to->tv_nsec : 0));
+    }
+    return __real_kevent(kq, ch, nch, ev, nev, to);
+}
+int __real_fsync(int fd);
+int __wrap_fsync(int fd);
+int __wrap_fsync(int fd) {
+    const int op = pace_op_begin();
+    const int r = __real_fsync(fd), e = errno;
+    pace_op_end(op);
+    errno = e;
+    return r;
+}
+ssize_t __real_pwrite(int fd, const void *b, size_t n, off_t off);
+ssize_t __wrap_pwrite(int fd, const void *b, size_t n, off_t off);
+ssize_t __wrap_pwrite(int fd, const void *b, size_t n, off_t off) {
+    const int op = pace_op_begin();
+    const ssize_t r = __real_pwrite(fd, b, n, off);
+    const int e = errno;
+    pace_op_end(op);
+    errno = e;
+    return r;
+}
+ssize_t __real_pwritev(int fd, const struct iovec *v, int n, off_t off);
+ssize_t __wrap_pwritev(int fd, const struct iovec *v, int n, off_t off);
+ssize_t __wrap_pwritev(int fd, const struct iovec *v, int n, off_t off) {
+    const int op = pace_op_begin();
+    const ssize_t r = __real_pwritev(fd, v, n, off);
+    const int e = errno;
+    pace_op_end(op);
+    errno = e;
+    return r;
+}
+/* a sleep of the test's thread is as long by that clock; another thread's (a hook that holds the ingest thread) is what it was */
+static void pace_usleep(unsigned us) {
+    if (!g_pace_on || t_pace <= 0) {
+        (void)usleep(us);
+        return;
+    }
+    const int64_t end = pace_now() + (int64_t)us * 1000;
+    for (int64_t left = (int64_t)us * 1000; left > 0; left = end - pace_now()) {
+        pace_beat(PACE_IDLE_NS);
+        (void)usleep(left > 50000000 ? 50000 : (unsigned)(left / 1000) + 1);
+    }
+    pace_beat(PACE_IDLE_NS);
+}
+#define usleep(us) pace_usleep((unsigned)(us))
 
 /* The log of this binary (it wins over the weak one of test_syslog_quiet.c, and writes the lines to standard error when KARIDNS_TEST_SYSLOG=1, as that does): the lines that have a text in them are counted. */
 static const char *_Atomic g_log_text;
@@ -148,7 +335,10 @@ static void ch_init_fetch(ch_t *c, int fd, kdb_dir_t dir) {
 /* How long an answer that has to come is waited for.  The ingest thread answers a batch after the store made it durable, so the wait is as long as the disk is: measured on a disk that 4 writers
  * with fsync() kept 100 % busy, up to 61 s for one answer (1 writer or none: under 0.3 s), and every answer came and was right.  It was 5 s, and a full suite on a busy host failed. */
 #define ANSWER_WAIT_MS 120000
+#define CH_WINDOW_MS 10000                                             /* up to this a wait of ch_next() is one by the clock of the test (a window, or a wait for a request); beyond it is one for the disk */
+static bool g_no_answer;                                               /* one that had to come did not come: the others are not waited for as long (a server that is broken fails in minutes, not in hours) */
 static bool ch_next(ch_t *c, kdb_msg_t *m, int ms) {
+    if (g_no_answer && ms > CH_WINDOW_MS) ms = CH_WINDOW_MS;
     for (;;) {
         kdb_frame_t fr;
         kdb_rc_t rc = kdb_framer_next(&c->fr, &fr);
@@ -160,7 +350,20 @@ static bool ch_next(ch_t *c, kdb_msg_t *m, int ms) {
         }
         if (rc != KDB_MORE) return false;
         struct pollfd p = { c->fd, POLLIN, 0 };
-        if (poll(&p, 1, ms) <= 0) return false;
+        if (g_pace_on && ms <= CH_WINDOW_MS) {                             /* (so long by the clock of the test) */
+            const int64_t end = pace_now() + (int64_t)ms * 1000000;
+            int n;
+            pace_beat(PACE_IDLE_NS);
+            for (int64_t left = (int64_t)ms * 1000000; (n = poll(&p, 1, left > 50000000 ? 50 : left > 0 ? (int)((left + 999999) / 1000000) : 0)) == 0 && left > 0; left = end - pace_now()) pace_beat(PACE_IDLE_NS);
+            if (n <= 0) return false;
+        } else {
+            pace_beat(PACE_ANSWER_NS);
+            if (poll(&p, 1, ms) <= 0) {
+                g_no_answer = true;
+                return false;
+            }
+            pace_beat(PACE_IDLE_NS);
+        }
         ssize_t n = read(c->fd, c->buf, sizeof(c->buf));
         if (n <= 0) return false;
         if (kdb_framer_feed(&c->fr, c->buf, (size_t)n) != KDB_OK) return false;
@@ -260,15 +463,16 @@ static void send_secondary(int fd, kdb_enc_t *e, const char *zone, int64_t sid) 
 }
 
 /* (round 3, EXTRA-1) what happens to the primary between the copy of its data and the commit of the secondary (db_ingest_test_handover_hook), the first time: 1: an UPDATE holds its writer lock
- * for 30 ms (another thread: the commit cannot close the entry now); 2: an UPDATE published a new version, serial 6 */
+ * until the commit was put off (another thread: the commit cannot close the entry now); 2: an UPDATE published a new version, serial 6 */
 static int g_ho_mode, g_ho_calls;
+static uint64_t g_ho_busy0;                                            /* db_ingest_test_handover_busy before the batch */
 static _Atomic int g_ho_held;
 static pthread_t g_ho_th;
 static void *ho_hold_thread(void *p) {
     zone_db_entry_t *oe = p;
     pthread_mutex_lock(&oe->writer_lock);
     atomic_store(&g_ho_held, 1);
-    usleep(30000);
+    for (int i = 0; i < 30000 && atomic_load(&db_ingest_test_handover_busy) == g_ho_busy0; i++) usleep(1000);      /* (until the commit met the lock and was put off) */
     pthread_mutex_unlock(&oe->writer_lock);
     return NULL;
 }
@@ -350,6 +554,20 @@ static store_lookup_t lk_stats(void) {
 static bool places_are(uint32_t n, int ms) {
     for (int i = 0; i < ms / 5 && park_places_used() != n; i++) usleep(5000);
     return park_places_used() == n;
+}
+
+/* ... and the counters of the lookups with them (pending -1: not looked at): the ingest thread sets the one after the other, so that all are waited for together */
+static bool lk_are(uint32_t places, uint64_t in_flight, int64_t pending, int ms) {
+    for (int i = 0;; i++) {
+        const store_lookup_t k = lk_stats();
+        if (park_places_used() == places && k.in_flight == in_flight && (pending < 0 || k.pending == (uint64_t)pending)) return true;
+        if (i >= ms / 5) {
+            printf("  places %u (want %u), lookups out %llu (want %llu), pending %llu (want %lld)\n", (unsigned)park_places_used(), (unsigned)places, (unsigned long long)k.in_flight, (unsigned long long)in_flight,
+                   (unsigned long long)k.pending, (long long)pending);
+            return false;
+        }
+        usleep(5000);
+    }
 }
 
 /* lq_expire() (ingest thread) counts and sheds each queue entry whose time is up, waking its queries, and sets the pending count after the last one
@@ -500,10 +718,18 @@ static uint64_t versions_at_most(uint64_t want) {
 }
 
 static bool evict_zone(const char *zone) {
-    zone_retire_process(true);                                           /* (the control thread does it at every turn: a version that was replaced holds the entry until then) */
-    if (!dbreg_test_evict("default", zone)) return false;
-    wait_retired();
-    return true;
+    const char *why = NULL;
+    for (int i = 0; i < 10000; i++) {                                    /* (the thread that attached the zone, or a reader, holds its entry for a moment after it is in memory: it is let go; a pin stays) */
+        zone_retire_process(true);                                       /* (the control thread does it at every turn: a version that was replaced holds the entry until then) */
+        if ((why = dbreg_test_evict_why("default", zone)) == NULL) {
+            wait_retired();
+            return true;
+        }
+        if (strstr(why, "pinned") || strstr(why, "no such zone")) return false;
+        usleep(1000);
+    }
+    printf("  %s stays in memory: %s\n", zone, why);
+    return false;
 }
 
 static uint64_t resident_bytes(void) {
@@ -757,14 +983,6 @@ static void walk_grow_hook(void) {                                       /* (aft
     }
 }
 
-static bool g_zv_found;
-static void *zv_thread(void *arg) {
-    (void)arg;
-    int64_t sid;
-    uint32_t sr;
-    g_zv_found = dbreg_zone_version("default", "r6b.test.", &sid, &sr);
-    return NULL;
-}
 
 zone_db_entry_t *glue_shared_entry(view_snapshot_t *view, const view_snapshot_t *owner, const char *domain);      /* (dns_snapshot_rcu.c) */
 bool notify_zone_by_name(const char *view, const char *zone);             /* (dns_control.c: the control thread's NOTIFY of a zone by name) */
@@ -1014,17 +1232,19 @@ static int run_mode(const char *mode) {
     for (int i = 0; i < 3; i++) fcntl(ends[i], F_SETFL, fcntl(ends[i], F_GETFL, 0) | O_NONBLOCK);
     park_register_worker(0, -1);
     CHECK(db_ingest_start(a[1], cs[1], f[1]));
+    pace_hold(true);                                                         /* (the ticker's round, a second later, does not come: it goes by the clock; the cache thread sleeps in the kernel) */
     {   /* (0.7 review, db-store#3) the store applies memory-limit as soon as it is resolved (db_ingest_start()), not from the ticker's first round a second later, and follows a change at once
          * (the cache thread, as after a reload; here a limit the test sets) */
         const uint64_t lim0 = dbreg_cache_limit();
         CHECK(lim0 != 0 && store_test_mem_limit(db_store_handle()) == lim0);
         dbreg_cache_set_limit(lim0 / 2);
-        for (int i = 0; i < 60 && store_test_mem_limit(db_store_handle()) != lim0 / 2; i++) usleep(5000);
-        CHECK(store_test_mem_limit(db_store_handle()) == lim0 / 2);              /* (within 300 ms: the cache thread looks every 50 ms) */
+        for (int i = 0; i < 6000 && store_test_mem_limit(db_store_handle()) != lim0 / 2; i++) (usleep)(5000);
+        CHECK(store_test_mem_limit(db_store_handle()) == lim0 / 2);              /* (the cache thread looks every 50 ms) */
         dbreg_cache_set_limit(0);                                                  /* (the configured limit again) */
-        for (int i = 0; i < 400 && store_test_mem_limit(db_store_handle()) != lim0; i++) usleep(5000);
+        for (int i = 0; i < 6000 && store_test_mem_limit(db_store_handle()) != lim0; i++) (usleep)(5000);
         CHECK(dbreg_cache_limit() == lim0 && store_test_mem_limit(db_store_handle()) == lim0);
     }
+    pace_hold(false);
     static ch_t mainc, fetchc;
     ch_init(&mainc, a[0], KDB_FROM_BACKEND);
     ch_init_fetch(&fetchc, f[0], KDB_FROM_BACKEND);
@@ -1379,6 +1599,7 @@ static int run_mode(const char *mode) {
     /* -- (round 3, H3-1, the defence) an element of the store in the queue of the heap directory's index is a bug (no path queues one now): were it there, the store's paths that free an
      *    element (the detach of an eviction, the delete) leave it to the queue, say so in the log, and the queue's end retires it (before: freed at once while rv->adds held it, and the delta read it) */
     {
+        pace_hold(true);                                                     /* (as below at sm9.test.: the element stays in the queue) */
         batch_begin(a[0], &e, 53, KDB_BATCH_DIFF);
         send_zone(a[0], &e, "h31.test.", 5, 0, 171);
         batch_end(a[0], &e, &mainc, 53, 1, 0);
@@ -1391,6 +1612,7 @@ static int run_mode(const char *mode) {
         CHECK(dbreg_delete("default", "h31.test.", 171) == 1);
         const uint64_t d2 = dbreg_test_queued_defers();
         CHECK_MSG(d2 == d1 + 1, "the delete of a queued element of the store: the defers %llu -> %llu", (unsigned long long)d1, (unsigned long long)d2);
+        pace_hold(false);
         snapshot_apply_db_delta();                                           /* (before the fix: the delta read the element the delete freed) */
         wait_retired();
         zref_t zq;
@@ -1629,6 +1851,7 @@ static int run_mode(const char *mode) {
     /* -- (review L1) an element of the store that the queue of the heap index holds (a bug) is not set aside for the heap directory's new element: the end of the queue and the drain of the waiting
      *    elements would both retire it (a double free, and an element left in the attach table).  The change of kind is refused, as for an element without data: the zone keeps its primary. */
     {
+        pace_hold(true);                                                     /* (no delta of the ingest thread at a time of its own: it would take the element out of the queue) */
         batch_begin(a[0], &e, 9101, KDB_BATCH_DIFF);
         send_zone(a[0], &e, "sm9.test.", 5, 0, 191);
         batch_end(a[0], &e, &mainc, 9101, 1, 0);
@@ -1643,6 +1866,7 @@ static int run_mode(const char *mode) {
         CHECK_MSG(pe9 && !pe9->is_secondary && kept9 && !(dbreg_test_flags("default", "sm9.test.") & ZDIR_F_DELETED),
                   "a queued element of the store was replaced: entry %d, secondary %d, the element kept %d, flags %#x", pe9 != NULL, pe9 && pe9->is_secondary, kept9,
                   (unsigned)dbreg_test_flags("default", "sm9.test."));
+        pace_hold(false);
         snapshot_apply_db_delta();                                           /* (before the fix: the queue's end retired the element, and the drain of the waiting ones retired it again) */
         wait_retired();
         CHECK(in_memory("sm9.test.") && dbdir()->attach_get(z9.zid) != NULL);
@@ -1711,6 +1935,7 @@ static int run_mode(const char *mode) {
         CHECK(old5 != NULL && in_memory(zn));
         const uint64_t b0 = atomic_load(&db_ingest_test_handover_busy);
         g_ho_mode = mode;
+        g_ho_busy0 = b0;
         g_ho_calls = 0;
         atomic_store(&g_ho_held, 0);
         atomic_store(&db_ingest_test_handover_hook, ho_hook);
@@ -3111,27 +3336,22 @@ static int run_mode(const char *mode) {
         store_t *zs = db_store_handle();                                      /* (the tables are private memory since 0.7: the cell is changed there, not in zc.1) */
         const uint64_t cell = (uint64_t)rr.zid * 64 + 56, w7 = store_test_peek(zs, 1, cell) & 0xffffffffull;
         store_test_poke(zs, 1, cell, w7 | (1ull << 32));                     /* (the sequence counter of the cell: odd while a writer is in it) */
-        struct timespec t0, t1;
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        dbdir_rec_t r2;
-        CHECK(dbdir()->rec_get_nb("default", "r6b.test.", &r2) == -1);
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        CHECK((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < 100);
-        pthread_t zt;
-        g_zv_found = true;
-        CHECK(pthread_create(&zt, NULL, zv_thread, NULL) == 0);
-        usleep(3000);
-        size_t tt, rj, sh;
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        dbreg_counts(&tt, &rj, &sh);                                           /* (takes the registry's lock) */
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        const long waited_ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
-        CHECK(waited_ms < 100);
-        pthread_join(zt, NULL);
-        CHECK(!g_zv_found);                                                    /* (the cell was busy the whole time: not known, and the lookup gave up) */
-        store_test_poke(zs, 1, cell, w7);
+        /* the shortest of some tries: one that sleeps in the lock takes half a second each time, one that only lost the CPU does not (dbreg_zone_version() looks the record up with the registry's lock held) */
+        int64_t nb_ms = INT64_MAX, lk_ms = INT64_MAX;
         int64_t zsid;
         uint32_t zsr;
+        for (int i = 0; i < 50 && (nb_ms >= 100 || lk_ms >= 100); i++) {
+            dbdir_rec_t r2;
+            const int64_t t0 = mono_ms();
+            CHECK(dbdir()->rec_get_nb("default", "r6b.test.", &r2) == -1);
+            const int64_t t1 = mono_ms();
+            CHECK(!dbreg_zone_version("default", "r6b.test.", &zsid, &zsr));   /* (the cell is busy the whole time: not known, and the lookup gives up) */
+            const int64_t t2 = mono_ms();
+            if (t1 - t0 < nb_ms) nb_ms = t1 - t0;
+            if (t2 - t1 < lk_ms) lk_ms = t2 - t1;
+        }
+        CHECK_MSG(nb_ms < 100 && lk_ms < 100, "a lookup of a cell that is being written took %lld ms, one with the registry's lock %lld ms (the shortest of 50)", (long long)nb_ms, (long long)lk_ms);
+        store_test_poke(zs, 1, cell, w7);
         CHECK(dbreg_zone_version("default", "r6b.test.", &zsid, &zsr) && zsid == 306);
     }
 
@@ -4005,6 +4225,19 @@ static void hot_order_hook(uint32_t zid) {
 }
 
 extern void (*db_ingest_test_fetch_req_hook)(const char *zone);
+/* the list ends: it is waited for as long as it goes on (a loaded machine takes its time for 1500 zones) */
+static void hot_wait_end(void) {
+    db_store_counters_t c;
+    uint64_t last = 0;
+    for (int t = 0; t < 7500; t++) {                                     /* (30 s in which it did not) */
+        db_store_counters(&c);
+        if (c.hot_state != 1) return;
+        const uint64_t n = (uint64_t)atomic_load(&g_hot_nseen) + c.hot_attached + c.hot_skipped;
+        if (n != last) t = 0;
+        last = n;
+        usleep(4000);
+    }
+}
 static int run_hot(const char *dir, int phase) {
     printf("[hot.list: the next start, store-hot-list %s%s]\n", phase != 1 ? "yes" : "no", phase == 2 ? ", six threads of the list, and attach requests that always wait" : phase == 3 ? ", the high mark of memory-limit" : phase == 4 ? ", six threads of the list, and attach requests that wait and are not served" : "");
     char sdir[600];
@@ -4119,11 +4352,7 @@ static int run_hot(const char *dir, int phase) {
         const uint64_t slots1 = dbdir()->counters(5), grows1 = dbdir()->counters(6);
         CHECK(slots1 >= 4 * nwant && grows1 == grows0 + 1);                          /* (the attach table is made for the zones of the list at the start: no doubling inside the registry's lock while they come) */
         CHECK(c.hot_threads == 6 && (c.hot_state == 1 || c.hot_state == 2 || c.hot_state == 3));
-        for (int t = 0; t < 5000; t++) {
-            db_store_counters(&c);
-            if (c.hot_state != 1) break;
-            usleep(4000);
-        }
+        hot_wait_end();
         db_store_counters(&c);
         printf("  hot: state %llu, attached %llu, skipped %llu of %zu zones by %llu thread(s), %llu zones a second, in memory %zu\n", (unsigned long long)c.hot_state, (unsigned long long)c.hot_attached,
                (unsigned long long)c.hot_skipped, nwant, (unsigned long long)c.hot_threads, (unsigned long long)c.hot_per_s, dbdir()->attach_count());
@@ -4196,22 +4425,16 @@ static int run_hot(const char *dir, int phase) {
     CHECK(atomic_load(&g_hot_nseen) >= 2 && atomic_load(&g_hot_nseen) < (int)nwant - 1);        /* (it is running, and far from the end) */
     static wk_t wk;
     wk_init(&wk);
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
     wk_send(&wk, lname, 6);
     uint8_t got[1232];
     int glen = 0;
     CHECK(wk.w.n_tx == 1 || wk_wait_answer(&wk, got, &glen, 3000));              /* (the worker attached it itself, or a store thread did: not after the list) */
-    clock_gettime(CLOCK_MONOTONIC, &t1);
     db_store_counters(&c);
-    CHECK(c.hot_state == 1);                                                      /* (the list is not done) */
-    CHECK((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < (long)(nwant * 3 / 2));
+    CHECK_MSG(c.hot_state == 1 && atomic_load(&g_hot_nseen) < (int)nwant - 1, "the query for the last zone of the list was answered when the list had come to zone %d of %zu, state %llu", atomic_load(&g_hot_nseen), nwant,
+              (unsigned long long)c.hot_state);                                    /* (before the list came to it) */
     wk_free(&wk);
-    for (int t = 0; t < 2500; t++) {                                              /* (the list ends) */
-        db_store_counters(&c);
-        if (c.hot_state != 1) break;
-        usleep(4000);
-    }
+    hot_wait_end();
+    db_store_counters(&c);
     if (c.hot_state != 2 || atomic_load(&g_hot_nseen) != (int)nwant) printf("  hot: state %llu seen %d of %zu, attached %llu skipped %llu\n", (unsigned long long)c.hot_state, atomic_load(&g_hot_nseen), nwant, (unsigned long long)c.hot_attached, (unsigned long long)c.hot_skipped);
     printf("  hot: state %llu, attached %llu, skipped %llu of %zu zones, in memory %zu\n", (unsigned long long)c.hot_state, (unsigned long long)c.hot_attached, (unsigned long long)c.hot_skipped, nwant, dbdir()->attach_count());
     CHECK(c.hot_state == 2 && atomic_load(&g_hot_nseen) == (int)nwant);           /* (2: done) */
@@ -4344,11 +4567,13 @@ static char g_pothername[16][64];
 
 /* answer the FETCH_REQs that arrive within `ms` of silence (the loader of the store protocol: the body of every zone asked for); returns how many were answered.  skip: leave the answer out of
  * the zones with an index in [skip_lo, skip_hi) (an interrupted fill) */
+static int g_pseen;                                                      /* FETCH_REQs that serve_fetches() read */
 static int serve_fetches(ch_t *fetchc, int fd, kdb_enc_t *e, int ms, int skip_lo, int skip_hi) {
     int n = 0;
     kdb_msg_t m;
     while (ch_next(fetchc, &m, ms)) {
         if (m.type != KDB_T_FETCH_REQ) continue;
+        g_pseen++;
         const kdb_fetch_req_t *r = &m.u.fetch_req;
         if (getenv("H3DBG")) fprintf(stderr, "FETCHREQ len=%zu [%.20s]" "\n", strlen(r->name), r->name);
         int i = pn_index(r->name);
@@ -4390,6 +4615,31 @@ static bool wait_stored(store_t *st, uint64_t want, int ms) {
         usleep(20000);
     }
     return false;
+}
+
+/* `want` requests have to come: they are waited for (a silence says nothing of a thread that has no CPU), and the `ms` of silence after them show that no other one does */
+static int serve_want(ch_t *fetchc, int fd, kdb_enc_t *e, int want, int ms, int skip_lo, int skip_hi) {
+    const int seen = g_pseen;
+    const int64_t end = mono_ms() + (g_no_answer ? CH_WINDOW_MS : ANSWER_WAIT_MS);
+    int n = 0;
+    while (g_pseen - seen < want && mono_ms() < end) n += serve_fetches(fetchc, fd, e, 50, skip_lo, skip_hi);
+    if (g_pseen - seen < want) {
+        printf("  %d request(s) of %d came\n", g_pseen - seen, want);
+        g_no_answer = true;
+    }
+    return n + serve_fetches(fetchc, fd, e, ms, skip_lo, skip_hi);
+}
+/* the bodies are sent until `want` zones are stored and none is known only; then the same silence */
+static int serve_stored(ch_t *fetchc, int fd, kdb_enc_t *e, store_t *st, uint64_t want, int ms) {
+    const int64_t end = mono_ms() + (g_no_answer ? CH_WINDOW_MS : ANSWER_WAIT_MS);
+    uint64_t k = 0, s = 0;
+    int n = 0;
+    while ((store_counts(st, &k, &s), s != want || k != 0) && mono_ms() < end) n += serve_fetches(fetchc, fd, e, 50, -1, -1);
+    if (s != want || k != 0) {
+        printf("  %llu zones stored, %llu known only (want %llu, 0)\n", (unsigned long long)s, (unsigned long long)k, (unsigned long long)want);
+        g_no_answer = true;
+    }
+    return n + serve_fetches(fetchc, fd, e, ms, -1, -1);
 }
 
 static bool zrec(store_t *st, const char *name, store_zone_t *z) {
@@ -4629,7 +4879,7 @@ static int run_proto(int phase, const char *dir) {
             {   /* condition 1 without condition 2: the loader's startup batch has ended and the first pass of the view has not listed its zones: still starting (a new view of a reload, a loader that sent no pass) */
                 p_batch_begin(a[0], &e, 900, KDB_BATCH_STARTUP, 0);
                 p_batch_end(a[0], &e, 900, 0, 0);
-                CHECK(p_result(&mainc, &m, 10000));
+                CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
                 usleep(300000);                                                            /* (the loop of the ingest thread looks every 100 ms while it starts) */
                 db_start_info_t sb;
                 db_ingest_start_info(&sb);
@@ -4661,7 +4911,7 @@ static int run_proto(int phase, const char *dir) {
             kdb_enc_end(&e);
             ch_send(f[0], &e);
             CHECK(wake_for("www.late.test.", &k, 5000) && !k.failed && !k.retry);
-            CHECK(places_are(0, 2000) && lk_stats().in_flight == 0);
+            CHECK(lk_are(0, 0, -1, 2000));
             {
                 store_zone_t lz;
                 CHECK(zrec(st, "late.test", &lz) && lz.state == STORE_STATE_KNOWN && lz.source_id == (int64_t)zid_sid && lz.stamp_gen == 5 && lz.stamp_time == 6);
@@ -4686,7 +4936,7 @@ static int run_proto(int phase, const char *dir) {
             kdb_enc_end(&e);
             ch_send(f[0], &e);
             CHECK(wake_for("nothing.test.", &k, 5000) && !k.failed && !k.retry);
-            CHECK(places_are(0, 2000) && lk_stats().in_flight == 0);
+            CHECK(lk_are(0, 0, -1, 2000));
             {
                 zref_t zr;
                 CHECK(!zref_of("nothing.test.", &zr));
@@ -4702,7 +4952,7 @@ static int run_proto(int phase, const char *dir) {
                 kdb_enc_end(&e);
                 ch_send(f[0], &e);
                 CHECK(wake_for("www.evil.test.", &k, 5000) && k.failed);              /* (a loader that cannot be believed: the lookup failed, the queries are told "not ready") */
-                CHECK(places_are(0, 2000) && lk_stats().in_flight == 0);
+                CHECK(lk_are(0, 0, -1, 2000));
                 store_zone_t lz;
                 CHECK(!zrec(st, "other.test", &lz));
             }
@@ -4715,12 +4965,12 @@ static int run_proto(int phase, const char *dir) {
             kdb_enc_end(&e);
             ch_send(f[0], &e);
             CHECK(wake_for("x.fail.test.", &k, 5000) && k.failed);
-            CHECK(places_are(0, 2000) && lk_stats().in_flight == 0);
+            CHECK(lk_are(0, 0, -1, 2000));
             /* a name the stream cannot carry (a request of a worker is checked before it is sent: a name the loader's decoder refuses would close the stream) is woken without a request */
             drain_wakes();
             CHECK(park_fetch_request(0, "default", "No.Dot", KDB_FETCH_PRIO_QUERY, KDB_FETCH_LOOKUP));
             CHECK(wake_for("No.Dot", &k, 5000) && !k.failed && !ch_next(&fetchc, &m, 200));
-            CHECK(places_are(0, 2000) && lk_stats().in_flight == 0);
+            CHECK(lk_are(0, 0, -1, 2000));
             /* a view the configuration does not have: no request */
             drain_wakes();
             CHECK(park_fetch_request(0, "noview", "a.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_LOOKUP));
@@ -4830,7 +5080,7 @@ static int run_proto(int phase, const char *dir) {
                     }
                     printf("  (%d of %d lookups were sent at once; the others wait for a place)\n", got, NLK);
                     CHECK(got >= 4 && got <= 12);                                                    /* (a share of the places: not all, not none) */
-                    CHECK(lk_stats().in_flight == (uint64_t)got && lk_stats().pending == (uint64_t)(NLK - got) && places_are((uint32_t)got, 2000));
+                    CHECK(lk_are((uint32_t)got, (uint64_t)got, NLK - got, 2000));
                     for (int i = 0; i < got; i++) {                                                    /* (each answer frees its place at once; the next request goes out) */
                         kdb_enc_begin(&e, KDB_T_LOOKUP_RESULT);
                         kdb_enc_u64(&e, 1, rids[i]); kdb_enc_u16(&e, 2, 0); kdb_enc_u8(&e, 3, 0);
@@ -4849,7 +5099,7 @@ static int run_proto(int phase, const char *dir) {
                     int refused = 0;
                     while (refused < NLK && wk_wait_answer(&lw, lgot, &llen, 5000) && (lgot[3] & 0x0F) == 5) refused++;
                     CHECK(refused == NLK && lw.table.nwait == 0 && lw.table.nlook == 0);                /* (REFUSED when the zone is not there, as for any name: never for the lack of a place) */
-                    CHECK(places_are(0, 3000) && lk_stats().pending == 0 && lk_stats().in_flight == 0 && lk_stats().none >= (uint64_t)NLK);
+                    CHECK(lk_are(0, 0, 0, 3000) && lk_stats().none >= (uint64_t)NLK);
                 }
                 park_free(&lw.table);
             }
@@ -4862,7 +5112,7 @@ static int run_proto(int phase, const char *dir) {
         p_batch_begin(a[0], &e, 1, KDB_BATCH_STARTUP, 0);
         full_pass(a[0], &e, 1, NULL, 77, true);
         p_batch_end(a[0], &e, 1, PN, 0);
-        CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.n_applied == PN && m.u.batch_result.n_rejected == 0);
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_applied == PN && m.u.batch_result.n_rejected == 0);
         db_recon_test_entry_hook = NULL;
         db_ingest_test_fetch_req_hook = NULL;
         CHECK(!db_store_directory_wait());                                              /* (the pass has ended: every zone is listed) */
@@ -5068,7 +5318,7 @@ static int run_proto(int phase, const char *dir) {
         /* a query for a zone that is known and has no body goes to the fetch queue (priority 0, with the domain id) and is answered */
         drain_wakes();
         CHECK(park_fetch_request(0, "default", "m4000.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
-        int n = serve_fetches(&fetchc, f[0], &e, g_ffl_shadow >= 0 ? 7000 : 1500, -1, -1);      /* (review #279, 1: the fill's round with a body that failed is made again after 5 s) */
+        int n = serve_stored(&fetchc, f[0], &e, st, PN, 1500);           /* (review #279, 1: the fill's round with a body that failed is made again after 5 s) */
         CHECK(n > 0);                                                  /* (the rest of the fill: what A1 answered is not in the count; wait_stored() and `bad` below check that every zone came, once) */
         CHECK(wake_for("m4000.test.", &k, 5000) && !k.failed && !k.retry);
         CHECK(g_pprio[4000] == 0 && g_psid[4000] == p_sid(4000));       /* (asked for by the query, and with the id the record holds) */
@@ -5103,8 +5353,8 @@ static int run_proto(int phase, const char *dir) {
         p_batch_begin(a[0], &e, 2, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, 2, 90, true, c, 7);
         p_batch_end(a[0], &e, 2, 5, 2);
-        { bool pr = p_result(&mainc, &m, 10000); if (!pr || m.u.batch_result.n_applied != 4) printf("  B: got=%d applied=%u unchanged=%u rejected=%u deleted=%u\n", pr, m.u.batch_result.n_applied, m.u.batch_result.n_unchanged, m.u.batch_result.n_rejected, m.u.batch_result.n_deleted); CHECK(pr && m.u.batch_result.n_applied == 4 && m.u.batch_result.n_unchanged == 1 && m.u.batch_result.n_deleted == 2); }
-        CHECK(serve_fetches(&fetchc, f[0], &e, 700, -1, -1) == 4);
+        { bool pr = p_result(&mainc, &m, ANSWER_WAIT_MS); if (!pr || m.u.batch_result.n_applied != 4) printf("  B: got=%d applied=%u unchanged=%u rejected=%u deleted=%u\n", pr, m.u.batch_result.n_applied, m.u.batch_result.n_unchanged, m.u.batch_result.n_rejected, m.u.batch_result.n_deleted); CHECK(pr && m.u.batch_result.n_applied == 4 && m.u.batch_result.n_unchanged == 1 && m.u.batch_result.n_deleted == 2); }
+        CHECK(serve_want(&fetchc, f[0], &e, 4, 700, -1, -1) == 4);
         CHECK(g_pasked[10] == 1 && g_pasked[11] == 0 && g_pasked[12] == 1 && g_pasked[13] == 1 && g_pasked[30] == 1 && count_asked(0, PN) == 4);
         {
             char nv[64], nz[300];
@@ -5137,8 +5387,8 @@ static int run_proto(int phase, const char *dir) {
         p_batch_begin(a[0], &e, 3, KDB_BATCH_FULL, 0);
         full_pass(a[0], &e, 3, omit, 100, true);
         p_batch_end(a[0], &e, 3, PN - 2, 0);
-        CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.n_deleted == 0);
-        (void)serve_fetches(&fetchc, f[0], &e, 700, -1, -1);
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_deleted == 0);
+        (void)serve_want(&fetchc, f[0], &e, 1, 700, -1, -1);
         CHECK(count_asked(0, PN) == 1 && g_pasked[12] == 1);
         CHECK(zones_now(st) == PN - 2 && cursor_is(st, 100));
 
@@ -5150,7 +5400,7 @@ static int run_proto(int phase, const char *dir) {
         p_batch_begin(a[0], &e, 4, KDB_BATCH_FULL, 0);
         full_pass(a[0], &e, 4, omit, 110, true);
         p_batch_end(a[0], &e, 4, PN - 202, 0);
-        CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.n_deleted == 200);
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_deleted == 200);
         (void)serve_fetches(&fetchc, f[0], &e, 500, -1, -1);
         CHECK(zones_now(st) == PN - 202 && cursor_is(st, 110));
         {
@@ -5166,7 +5416,7 @@ static int run_proto(int phase, const char *dir) {
         p_batch_begin(a[0], &e, 5, KDB_BATCH_FULL, 0);
         full_pass(a[0], &e, 5, omit, 120, true);
         p_batch_end(a[0], &e, 5, PN - 202 - 1600, 0);
-        CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.n_deleted == 0);
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_deleted == 0);
         CHECK(zones_now(st) == PN - 202);                                /* (nothing was deleted) */
         {
             store_zone_t z;
@@ -5184,7 +5434,7 @@ static int run_proto(int phase, const char *dir) {
         c[0] = (pc_t){ .sid = p_sid(11), .op = KDB_CH_UPSERT, .has_name = true, .stamped = true, .gen = 1, .time = 10 };  pn_name(c[0].name, sizeof(c[0].name), 11);
         p_changes(a[0], &e, 6, 130, true, c, 1);
         p_batch_end(a[0], &e, 6, 1, 0);
-        CHECK(p_result(&mainc, &m, 10000));
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
         CHECK(cursor_unset(st));
 
         /* -- F. the operator's `karictl reload -force` is a pass the guard does not hold back */
@@ -5196,7 +5446,7 @@ static int run_proto(int phase, const char *dir) {
         p_batch_begin(a[0], &e, 7, KDB_BATCH_FULL, rid);
         full_pass(a[0], &e, 7, omit, 200, true);
         p_batch_end(a[0], &e, 7, PN - 202 - 1600, 0);
-        CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.n_deleted == 1600);
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_deleted == 1600);
         CHECK(zones_now(st) == PN - 202 - 1600);
         {
             store_zone_t z;
@@ -5212,7 +5462,7 @@ static int run_proto(int phase, const char *dir) {
         p_batch_begin(a[0], &e, 8, KDB_BATCH_FULL, 0);
         full_pass(a[0], &e, 8, omit, 300, false);
         p_batch_end(a[0], &e, 8, 0, 0);
-        CHECK(p_result(&mainc, &m, 10000));
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
         CHECK(zones_now(st) == PN - 202 - 1600 && cursor_is(st, 200));
 
         /* -- H. a secondary zone: a record that only remembers it (no query finds it), asked for once, again when its stamp changes */
@@ -5222,8 +5472,8 @@ static int run_proto(int phase, const char *dir) {
         p_batch_begin(a[0], &e, 9, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, 9, 210, true, c, 1);
         p_batch_end(a[0], &e, 9, 1, 0);
-        CHECK(p_result(&mainc, &m, 10000));
-        (void)serve_fetches(&fetchc, f[0], &e, 700, -1, -1);
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
+        (void)serve_want(&fetchc, f[0], &e, 1, 700, -1, -1);
         CHECK(g_pother == 1 && strcmp(g_pothername[0], "sec1.test.") == 0);
         {
             store_zone_t z;
@@ -5234,15 +5484,15 @@ static int run_proto(int phase, const char *dir) {
         p_batch_begin(a[0], &e, 10, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, 10, 215, true, c, 1);                       /* (the same stamp) */
         p_batch_end(a[0], &e, 10, 1, 0);
-        CHECK(p_result(&mainc, &m, 10000));
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
         (void)serve_fetches(&fetchc, f[0], &e, 500, -1, -1);
         CHECK(g_pother == 1);
         c[0].gen = 2;
         p_batch_begin(a[0], &e, 11, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, 11, 216, true, c, 1);                       /* (a new stamp) */
         p_batch_end(a[0], &e, 11, 1, 0);
-        CHECK(p_result(&mainc, &m, 10000));
-        (void)serve_fetches(&fetchc, f[0], &e, 700, -1, -1);
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
+        (void)serve_want(&fetchc, f[0], &e, 1, 700, -1, -1);
         CHECK(g_pother == 2);
 
         /* -- H2. karictl reload <zone>: the loader marks the entry of a one-zone reload FORCE; without `force` the stamp decides (a zone that did not change is "unchanged" and is not read, BATCH_RESULT
@@ -5263,7 +5513,7 @@ static int run_proto(int phase, const char *dir) {
             p_batch_begin(a[0], &e, 20, KDB_BATCH_ZONE, r1);
             p_changes(a[0], &e, 20, 0, false, c1, 1);
             p_batch_end(a[0], &e, 20, 1, 0);
-            CHECK(p_result(&mainc, &m, 5000) && m.u.batch_result.n_unchanged == 1 && m.u.batch_result.n_applied == 0);
+            CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_unchanged == 1 && m.u.batch_result.n_applied == 0);
             bool have = false;
             for (int t = 0; t < 200 && !have; t++) { have = db_ingest_reload_result(&rr); if (!have) usleep(10000); }
             CHECK(have && rr.id == r1 && rr.ok && strstr(rr.text, "unchanged, serial 1") != NULL);
@@ -5285,7 +5535,7 @@ static int run_proto(int phase, const char *dir) {
                 CHECK_MSG(g_pasked[300] == 1, "m0300 asked %d times, %d bodies sent in %lld ms (%d windows)", g_pasked[300], nf, (long long)dt, w);
                 if (nf != 1 || dt > 1000) printf("  (the body of m0300 was asked for after %lld ms, with %d other bodies sent first)\n", (long long)dt, nf - 1);
             }
-            CHECK(p_result(&mainc, &m, 5000) && m.u.batch_result.n_applied == 1);
+            CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_applied == 1);
             have = false;
             for (int t = 0; t < 200 && !have; t++) { have = db_ingest_reload_result(&rr); if (!have) usleep(10000); }
             CHECK(have && rr.id == r2 && rr.ok && strstr(rr.text, "serial 1") != NULL && strstr(rr.text, "applied") != NULL);
@@ -5308,8 +5558,8 @@ static int run_proto(int phase, const char *dir) {
             p_batch_begin(a[0], &e, 30, KDB_BATCH_AUTO, 0);
             p_changes(a[0], &e, 30, 220, true, c, 2);
             p_batch_end(a[0], &e, 30, 2, 0);
-            CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.n_applied == 1 && m.u.batch_result.n_rejected == 1);
-            (void)serve_fetches(&fetchc, f[0], &e, 700, -1, -1);
+            CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_applied == 1 && m.u.batch_result.n_rejected == 1);
+            (void)serve_want(&fetchc, f[0], &e, 1, 700, -1, -1);
             {
                 store_zone_t z;
                 db_recon_status_t rs;
@@ -5323,22 +5573,22 @@ static int run_proto(int phase, const char *dir) {
             p_batch_begin(a[0], &e, 31, KDB_BATCH_AUTO, 0);
             p_changes(a[0], &e, 31, 221, true, c, 2);                    /* (the same stamps: not asked for again) */
             p_batch_end(a[0], &e, 31, 2, 0);
-            CHECK(p_result(&mainc, &m, 10000));
+            CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
             (void)serve_fetches(&fetchc, f[0], &e, 400, -1, -1);
             CHECK(g_pother == 1);
             c[0].gen = 2;
             p_batch_begin(a[0], &e, 32, KDB_BATCH_AUTO, 0);
             p_changes(a[0], &e, 32, 222, true, c, 1);                    /* (a new stamp of the root zone) */
             p_batch_end(a[0], &e, 32, 1, 0);
-            CHECK(p_result(&mainc, &m, 10000));
-            (void)serve_fetches(&fetchc, f[0], &e, 700, -1, -1);
+            CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
+            (void)serve_want(&fetchc, f[0], &e, 1, 700, -1, -1);
             CHECK(g_pother == 2);
             c[0] = (pc_t){ .sid = 9100, .op = KDB_CH_DELETE };                /* (by source id: the loader has no name for a zone whose row is gone) */
             c[1] = (pc_t){ .sid = 9101, .op = KDB_CH_DELETE };
             p_batch_begin(a[0], &e, 33, KDB_BATCH_AUTO, 0);
             p_changes(a[0], &e, 33, 223, true, c, 2);                    /* (the refused zone is not known: nothing to delete) */
             p_batch_end(a[0], &e, 33, 0, 2);
-            CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.n_deleted == 1);
+            CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_deleted == 1);
             {
                 db_recon_status_t rs;
                 db_recon_status(&rs);
@@ -5358,8 +5608,8 @@ static int run_proto(int phase, const char *dir) {
         p_batch_begin(a[0], &e, 12, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, 12, 230, true, c, 3);
         p_batch_end(a[0], &e, 12, 3, 0);
-        CHECK(p_result(&mainc, &m, 10000));
-        (void)serve_fetches(&fetchc, f[0], &e, 700, 500, 503);          /* (the three requests are read and not answered) */
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
+        (void)serve_want(&fetchc, f[0], &e, 3, 700, 500, 503);          /* (the three requests are read and not answered) */
         CHECK(g_pasked[500] == 1 && g_pasked[501] == 1 && g_pasked[502] == 1);
         {
             store_zone_t z;
@@ -5380,7 +5630,7 @@ static int run_proto(int phase, const char *dir) {
     for (int i = 0; i < PN + 16; i++) g_pserial[i] = 1;
     g_pserial[500] = g_pserial[501] = g_pserial[502] = 5;
     g_pother = 0;
-    int answered = serve_fetches(&fetchc, f[0], &e, 1500, -1, -1);
+    int answered = serve_want(&fetchc, f[0], &e, 4, 1500, -1, -1);
     CHECK(answered == 3 && g_pasked[500] == 1 && g_pasked[501] == 1 && g_pasked[502] == 1 && count_asked(0, PN) == 3);      /* (the three zones whose bodies were not here, nothing else) */
     CHECK(g_pother == 1 && strcmp(g_pothername[0], "sec1.test.") == 0);  /* (and the secondary zone, once per run) */
     {
@@ -5396,8 +5646,8 @@ static int run_proto(int phase, const char *dir) {
         p_batch_begin(a[0], &e, 1, KDB_BATCH_STARTUP, 0);
         p_changes(a[0], &e, 1, 240, true, c, 1);
         p_batch_end(a[0], &e, 1, 1, 0);
-        CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.n_applied == 1);
-        CHECK(serve_fetches(&fetchc, f[0], &e, 700, -1, -1) == 1 && g_pasked[600] == 1 && count_asked(0, PN) == 1);
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_applied == 1);
+        CHECK(serve_want(&fetchc, f[0], &e, 1, 700, -1, -1) == 1 && g_pasked[600] == 1 && count_asked(0, PN) == 1);
         store_zone_t z;
         CHECK(zrec(st, "m0600.test", &z) && z.serial == 9 && z.stamp_gen == 9);
         CHECK(cursor_is(st, 240));
@@ -5608,8 +5858,8 @@ static int run_fixes(const char *dir) {
     p_batch_begin(a[0], &e, 1, KDB_BATCH_STARTUP, 0);
     fx_pass(a[0], &e, 1, NF, NULL, 100, true);
     p_batch_end(a[0], &e, 1, NF, 0);
-    CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.n_applied == NF);
-    (void)serve_fetches(&fetchc, f[0], &e, 1500, -1, -1);
+    CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_applied == NF);
+    (void)serve_stored(&fetchc, f[0], &e, st, NF, 300);
     CHECK(wait_stored(st, NF, 30000));
     CHECK(cursor_is(st, 100));
     {                                                       /* 0.7: the first fill of the empty store was unlogged (store_bulk_begin() in db_recon_begin()); the ticker ends it once its bodies are in */
@@ -5646,7 +5896,7 @@ static int run_fixes(const char *dir) {
     p_batch_begin(a[0], &e, 2, KDB_BATCH_AUTO, 0);
     fx_pass(a[0], &e, 2, NF, omit, 200, true);
     p_batch_end(a[0], &e, 2, NF - 1, 0);
-    CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.n_rejected == 1 && m.u.batch_result.n_deleted == 0);
+    CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_rejected == 1 && m.u.batch_result.n_deleted == 0);
     CHECK(zrec(st, "m0003.test", &z) && z.state == STORE_STATE_STORED && z.stamp_gen == 1 && z.serial == 1);       /* (kept as it was) */
     CHECK(zrec(st, "m1100.test", &z));                                  /* (the database does not list it, and nothing was swept) */
     CHECK(zones_now(st) == NF && cursor_is(st, 100));
@@ -5654,8 +5904,8 @@ static int run_fixes(const char *dir) {
     p_batch_begin(a[0], &e, 3, KDB_BATCH_AUTO, 0);                     /* (the next pass: the disk has room) */
     fx_pass(a[0], &e, 3, NF, omit, 300, true);
     p_batch_end(a[0], &e, 3, NF - 1, 0);
-    CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.n_rejected == 0);
-    (void)serve_fetches(&fetchc, f[0], &e, 1000, -1, -1);
+    CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_rejected == 0);
+    (void)serve_stored(&fetchc, f[0], &e, st, NF - 1, 1000);
     CHECK(wait_stored(st, NF - 1, 30000));
     CHECK(!zrec(st, "m1100.test", &z) && zrec(st, "m0003.test", &z) && z.serial == 2 && z.stamp_gen == 2 && cursor_is(st, 300));
 
@@ -5669,7 +5919,7 @@ static int run_fixes(const char *dir) {
       p_batch_begin(a[0], &e, 40, KDB_BATCH_AUTO, 0);
       fx_pass(a[0], &e, 40, NF, omit, 350, true);
       p_batch_end(a[0], &e, 40, NF - 1, 0);
-      CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.batch_id == 40 && m.u.batch_result.store_error == ENOSPC);
+      CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.batch_id == 40 && m.u.batch_result.store_error == ENOSPC);
       db_recon_status(&rs1);
       CHECK(rs1.batch_store_errors == rs0.batch_store_errors + 1 && rs1.batch_store_last == -ENOSPC);
       atomic_store(&g_dbs_jw_nospc, 0);                                 /* the room comes back: the flusher writes the journal again */
@@ -5680,7 +5930,7 @@ static int run_fixes(const char *dir) {
       p_batch_begin(a[0], &e, 41, KDB_BATCH_AUTO, 0);
       fx_pass(a[0], &e, 41, NF, omit, 360, true);
       p_batch_end(a[0], &e, 41, NF - 1, 0);
-      CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.batch_id == 41 && m.u.batch_result.store_error == 0);
+      CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.batch_id == 41 && m.u.batch_result.store_error == 0);
       CHECK(cursor_is(st, 360));
     }
 
@@ -5690,13 +5940,13 @@ static int run_fixes(const char *dir) {
     p_batch_begin(a[0], &e, 4, KDB_BATCH_AUTO, 0);
     fx_pass(a[0], &e, 4, NF, omit, 400, true);
     p_batch_end(a[0], &e, 4, NF - 2, 0);
-    CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.n_deleted == 0);
+    CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_deleted == 0);
     CHECK(zrec(st, "m1101.test", &z) && zones_now(st) == NF - 1 && cursor_is(st, 360));
     db_store_test_bits_fail = 0;
     p_batch_begin(a[0], &e, 5, KDB_BATCH_AUTO, 0);
     fx_pass(a[0], &e, 5, NF, omit, 500, true);
     p_batch_end(a[0], &e, 5, NF - 2, 0);
-    CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.n_deleted == 1);
+    CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_deleted == 1);
     CHECK(!zrec(st, "m1101.test", &z) && cursor_is(st, 500));
 
     /* -- M5: the store cannot delete a zone the change log deletes: not counted as done, the zone stays, the cursor is not kept; the same delete later works.  (Before: counted, the cursor saved, the record
@@ -5713,13 +5963,13 @@ static int run_fixes(const char *dir) {
         p_batch_begin(a[0], &e, 6, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, 6, 600, true, c, 1);
         p_batch_end(a[0], &e, 6, 0, 1);
-        CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.n_deleted == 0 && m.u.batch_result.n_rejected == 1);
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_deleted == 0 && m.u.batch_result.n_rejected == 1);
         CHECK(zrec(st, "m0005.test", &z) && cursor_is(st, 500));
         g_fx_op = NULL;
         p_batch_begin(a[0], &e, 7, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, 7, 610, true, c, 1);
         p_batch_end(a[0], &e, 7, 0, 1);
-        CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.n_deleted == 1);
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_deleted == 1);
         CHECK(!zrec(st, "m0005.test", &z) && cursor_is(st, 610));
     }
 
@@ -5734,7 +5984,7 @@ static int run_fixes(const char *dir) {
         p_batch_begin(a[0], &e, 8, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, 8, 620, true, c, 1);
         p_batch_end(a[0], &e, 8, 1, 0);
-        CHECK(p_result(&mainc, &m, 10000));
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
         CHECK(ch_next(&fetchc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, "m1300.test.") == 0);
         const uint64_t rid = m.u.fetch_req.request_id;
         c[0].gen = 2;
@@ -5742,7 +5992,7 @@ static int run_fixes(const char *dir) {
         p_batch_begin(a[0], &e, 9, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, 9, 630, true, c, 1);
         p_batch_end(a[0], &e, 9, 1, 0);
-        CHECK(p_result(&mainc, &m, 10000));
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
         send_zone(f[0], &e, "m1300.test.", 1, rid, p_sid(1300));         /* (the body of the first stamp) */
         CHECK(ch_next(&fetchc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, "m1300.test.") == 0);
         send_zone(f[0], &e, "m1300.test.", 2, m.u.fetch_req.request_id, p_sid(1300));
@@ -5759,8 +6009,8 @@ static int run_fixes(const char *dir) {
         p_batch_begin(a[0], &e, 10, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, 10, 640, true, c, 1);
         p_batch_end(a[0], &e, 10, 1, 0);
-        CHECK(p_result(&mainc, &m, 10000));
-        (void)serve_fetches(&fetchc, f[0], &e, 800, -1, -1);
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
+        (void)serve_want(&fetchc, f[0], &e, 1, 800, -1, -1);
         store_stats_t ss;
         store_stats(st, &ss);
         CHECK(ss.zones_nonstore == 1 && ss.zones_known + ss.zones_stored == (uint64_t)NF - 2 + 1);
@@ -5778,11 +6028,11 @@ static int run_fixes(const char *dir) {
         p_batch_begin(a[0], &e, 11, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, 11, 650, true, c, 1);
         p_batch_end(a[0], &e, 11, 1, 0);
-        CHECK(p_result(&mainc, &m, 10000));
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
         CHECK(dbdir()->depth_max(vid) == 63);
         zref_t zr;
         CHECK(zref_of(deepcopy, &zr) && zr.zid != ZREF_NOZID);             /* (before: the depth skip hid it until a restart) */
-        (void)serve_fetches(&fetchc, f[0], &e, 800, -1, -1);
+        (void)serve_want(&fetchc, f[0], &e, 1, 800, -1, -1);
         pthread_t th[FX_THREADS];
         for (int k = 0; k < FX_THREADS; k++) CHECK(pthread_create(&th[k], NULL, fx_put_thread, (void *)(intptr_t)k) == 0);
         for (int k = 0; k < FX_THREADS; k++) pthread_join(th[k], NULL);
@@ -5847,7 +6097,7 @@ static int run_fixes(const char *dir) {
         p_batch_begin(a[0], &e, 12, KDB_BATCH_FULL, 0);
         fx_pass(a[0], &e, 12, NF, omit, 700, true);
         p_batch_end(a[0], &e, 12, 99, 0);
-        CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.n_deleted == 0);
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_deleted == 0);
         CHECK(zones_now(st) == before);
         db_recon_status_t rs;
         db_recon_status(&rs);
@@ -5870,7 +6120,7 @@ static int run_fixes(const char *dir) {
         p_batch_begin(a[0], &e, 13, KDB_BATCH_AUTO, 0);
         fx_pass(a[0], &e, 13, NF + 100 + 5, omit, 9000, false);                  /* (zones 1300..1304 are new; the others are unchanged or known already) */
         p_batch_end(a[0], &e, 13, NF + 100 + 5, 0);
-        CHECK(p_result(&mainc, &m, 10000));
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
         static const char *const HD = "@ SOA ns1 host 1 3600 600 86400 300\n@ NS ns1\n";
         const char *const body[5] = {
             "www A 192.0.2.1\n",                                                                                      /* 3 records: within every limit */
@@ -6145,7 +6395,7 @@ static int run_stamp_race(const char *dir) {
     p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
     p_changes(a[0], &e, bid, ++cur, true, c, 1);
     p_batch_end(a[0], &e, bid++, 1, 0);
-    CHECK(p_result(&mainc, &m, 10000));
+    CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
     CHECK(rq_collect(&fetchc, rq, 16, 1500) == 1 && rq_find(rq, 1, nc));
     send_zone(f[0], &e, nc, 1, rq[0].id, p_sid(ZC));
     CHECK(wait_rec(st, rc, STORE_STATE_STORED, 1, 1, false, 10000) && attach_mem(nc, 5000));
@@ -6157,7 +6407,7 @@ static int run_stamp_race(const char *dir) {
     p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
     p_changes(a[0], &e, bid, ++cur, true, c, 2);
     p_batch_end(a[0], &e, bid++, 2, 0);
-    CHECK(p_result(&mainc, &m, 10000));
+    CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
     int n = rq_collect(&fetchc, rq, 16, 1500);
     CHECK(n == 2 && rq_find(rq, n, na) && rq_find(rq, n, nb));
     hk_set(0, HK_UPSERT, na, p_sid(ZA), 2, 20);
@@ -6188,7 +6438,7 @@ static int run_stamp_race(const char *dir) {
     p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
     p_changes(a[0], &e, bid, ++cur, true, c, 2);
     p_batch_end(a[0], &e, bid++, 2, 0);
-    CHECK(p_result(&mainc, &m, 10000));
+    CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
     n = rq_collect(&fetchc, rq, 16, 1500);
     CHECK(n == 2 && rq_find(rq, n, nc) && rq_find(rq, n, nd));
     hk_set(2, HK_UPSERT, nc, p_sid(ZC), 3, 30);
@@ -6218,7 +6468,7 @@ static int run_stamp_race(const char *dir) {
         p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, bid, ++cur, true, c, 1);
         p_batch_end(a[0], &e, bid++, 1, 0);
-        CHECK(p_result(&mainc, &m, 10000));
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
         n = rq_collect(&fetchc, rq, 16, 1500);
         qd = rq_find(rq, n, nd);
         CHECK(qd != NULL);
@@ -6237,7 +6487,7 @@ static int run_stamp_race(const char *dir) {
         p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, bid, ++cur, true, c, 1);
         p_batch_end(a[0], &e, bid++, 1, 0);
-        CHECK(p_result(&mainc, &m, 10000));
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
         n = rq_collect(&fetchc, rq, 16, 1500);
         qd = rq_find(rq, n, nd);
         CHECK(n == 1 && qd != NULL);
@@ -6275,7 +6525,7 @@ static int run_stamp_race(const char *dir) {
         p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, bid, ++cur, true, rc0, 1);
         p_batch_end(a[0], &e, bid++, 1, 0);
-        CHECK(p_result(&mainc, &m, 10000));
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
         n = rq_collect_q(&fetchc, rq, 16, 10000, 300);
         CHECK(n == 1 && rq_find(rq, n, "."));
         hk_set(4, HK_UPSERT, ".", 9100, 2, 5);
@@ -6296,7 +6546,7 @@ static int run_stamp_race(const char *dir) {
         p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, bid, ++cur, true, rc0, 1);
         p_batch_end(a[0], &e, bid++, 1, 0);
-        CHECK(p_result(&mainc, &m, 10000));
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
         n = rq_collect_q(&fetchc, rq, 16, 10000, 300);
         CHECK(n == 1 && rq_find(rq, n, "."));
         hk_set(5, HK_DELETE, ".", 9100, 0, 0);
@@ -6319,7 +6569,7 @@ static int run_stamp_race(const char *dir) {
     p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
     p_changes(a[0], &e, bid, ++cur, true, c, 1);
     p_batch_end(a[0], &e, bid++, 1, 0);
-    CHECK(p_result(&mainc, &m, 10000));
+    CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
     n = rq_collect_q(&fetchc, rq, 16, 10000, 300);
     CHECK(n == 1 && rq_find(rq, n, nc));
     hk_set(6, HK_FAULT, nc, p_sid(ZC), 0, 0);
@@ -6346,7 +6596,7 @@ static int run_stamp_race(const char *dir) {
     p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
     p_changes(a[0], &e, bid, ++cur, true, c, 2);
     p_batch_end(a[0], &e, bid++, 2, 0);
-    CHECK(p_result(&mainc, &m, 10000));
+    CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
     n = rq_collect(&fetchc, rq, 16, 1500);
     CHECK(n >= 2 && rq_find(rq, n, nc) && rq_find(rq, n, nd));
     hk_set(7, HK_UPSERT, nd, p_sid(ZD), 6, 60);
@@ -6377,7 +6627,7 @@ static int run_stamp_race(const char *dir) {
     p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
     p_changes(a[0], &e, bid, ++cur, true, c, 1);
     p_batch_end(a[0], &e, bid++, 1, 0);
-    CHECK(p_result(&mainc, &m, 10000));
+    CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
     n += rq_collect(&fetchc, rq + n, 16 - n, 1500);
     qd = rq_find(rq, n, nd);
     CHECK(qd != NULL);
@@ -6394,7 +6644,7 @@ static int run_stamp_race(const char *dir) {
         p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, bid, ++cur, true, c, 1);
         p_batch_end(a[0], &e, bid++, 1, 0);
-        CHECK(p_result(&mainc, &m, 10000));
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
         n = rq_collect_q(&fetchc, rq, 16, 10000, 300);
         qc = rq_find(rq, n, nc);
         CHECK(qc != NULL);
@@ -6411,7 +6661,7 @@ static int run_stamp_race(const char *dir) {
         p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, bid, ++cur, true, c, 1);
         p_batch_end(a[0], &e, bid++, 1, 0);
-        CHECK(p_result(&mainc, &m, 10000));
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
         n = rq_collect_q(&fetchc, rq, 16, 10000, 300);
         qc = rq_find(rq, n, nc);
         CHECK(qc != NULL);
@@ -6431,7 +6681,7 @@ static int run_stamp_race(const char *dir) {
       p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
       p_changes(a[0], &e, bid, ++cur, true, c, 1);
       p_batch_end(a[0], &e, bid, 1, 0);
-      CHECK(p_result(&mainc, &m, 10000) && m.u.batch_result.batch_id == bid && m.u.batch_result.store_error == 0);
+      CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.batch_id == bid && m.u.batch_result.store_error == 0);
       bid++;
       db_recon_status(&rs1);
       CHECK(rs1.batch_store_errors == rs0.batch_store_errors + 1 && rs1.batch_store_last == -ENOSPC);
@@ -6557,7 +6807,7 @@ static int run_signer_hold(const char *dir) {
     p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
     p_changes(a[0], &e, bid, ++cur, true, c, 1);
     p_batch_end(a[0], &e, bid++, 1, 0);
-    CHECK(p_result(&mainc, &m, 10000));
+    CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
     int n = rq_collect_q(&fetchc, rq, 16, 10000, 300);
     CHECK(n == 1 && rq_find(rq, n, nh));
     if (n == 1) send_zone(f[0], &e, nh, 1, rq[0].id, p_sid(ZH));
@@ -6673,7 +6923,7 @@ static int run_signer_hold(const char *dir) {
     p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
     p_changes(a[0], &e, bid, ++cur, true, c, 1);
     p_batch_end(a[0], &e, bid++, 1, 0);
-    CHECK(p_result(&mainc, &m, 10000));
+    CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
     n = rq_collect_q(&fetchc, rq, 16, 10000, 300);
     CHECK(rq_find(rq, n, np_));                                         /* (and H, which the scan wants since the reset above: its body too) */
     if (rq_find(rq, n, np_)) send_zone(f[0], &e, np_, 1, rq_find(rq, n, np_)->id, p_sid(ZP));
@@ -6724,7 +6974,7 @@ static int run_signer_hold(const char *dir) {
     p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
     p_changes(a[0], &e, bid, ++cur, true, c, 1);
     p_batch_end(a[0], &e, bid++, 1, 0);
-    CHECK(p_result(&mainc, &m, 10000));
+    CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
     n = rq_collect_q(&fetchc, rq, 16, 10000, 300);
     CHECK(rq_find(rq, n, nq_));
     if (rq_find(rq, n, nq_)) send_zone(f[0], &e, nq_, 1, rq_find(rq, n, nq_)->id, p_sid(ZQ));
@@ -7733,7 +7983,7 @@ static int run_lookup_body(const char *dir) {
     send_zone(f[0], &e, "late.test.", 3, rid, 777000);
     CHECK(wake_for("www.late.test.", &k, 5000) && !k.failed && !k.retry);
     CHECK(in_memory("late.test.") && dbreg_zone_version("default", "late.test.", &sid, &sr) && sid == 777000 && sr == 3);
-    CHECK(places_are(0, 2000) && lk_stats().in_flight == 0 && lk_stats().body_inline == 1 && lk_stats().bad_body == 0);
+    CHECK(lk_are(0, 0, -1, 2000) && lk_stats().body_inline == 1 && lk_stats().bad_body == 0);
     {
         store_zone_t lz;
         CHECK(zrec(st, "late.test", &lz) && lz.state == STORE_STATE_STORED && lz.stamp_gen == 5 && lz.stamp_time == 6);      /* (installed under the stamp the answer made) */
@@ -7894,7 +8144,7 @@ static int run_lookup_body(const char *dir) {
             qr[i] = lk_next(&fetchc, nm);
         }
         CHECK(!ch_next(&fetchc, &m, 300));                                                        /* (the share is used: the others wait) */
-        CHECK(lk_stats().in_flight == 6 && lk_stats().pending == 4 && places_are(6, 2000));
+        CHECK(lk_are(6, 6, 4, 2000));
         lk_none(f[0], &e, qr[0]);                                                                 /* (the answer "none" gives the place back, and the oldest that waited goes out) */
         qr[6] = lk_next(&fetchc, "q6.nz.test.");
         CHECK(lk_stats().in_flight == 6 && lk_stats().pending == 3 && park_places_used() == 6);
@@ -7908,7 +8158,7 @@ static int run_lookup_body(const char *dir) {
         }
         CHECK(lk_settled(exp0 + 3, 2000) && !ch_next(&fetchc, &m, 300));
         for (int i = 1; i <= 6; i++) lk_none(f[0], &e, qr[i]);
-        CHECK(places_are(0, 3000) && lk_stats().in_flight == 0);
+        CHECK(lk_are(0, 0, -1, 3000));
         /* the claim of a name that was dropped is free: it can be asked for again */
         CHECK(lk_asked("q7.nz.test."));
         rid = lk_next(&fetchc, "q7.nz.test.");
@@ -8006,7 +8256,7 @@ static int run_lookup_body(const char *dir) {
             ids[i] = lk_next(&fetchc, qn);
             lk_found(f[0], &e, ids[i], 992000 + i, qn + 2, 1, 1);
         }
-        CHECK_MSG(places_are(LN, 2000) && lk_stats().in_flight == LN, "%d lookups: %u places, %u out: the case shows nothing", LN, (unsigned)park_places_used(), (unsigned)lk_stats().in_flight);
+        CHECK_MSG(lk_are(LN, LN, -1, 2000), "%d lookups: %u places, %u out: the case shows nothing", LN, (unsigned)park_places_used(), (unsigned)lk_stats().in_flight);
         const int64_t was = g_ing_fetch_timeout_ms, t0 = mono_ms();
         g_ing_fetch_timeout_ms = 1000;
         while (mono_ms() - t0 < 10000 && (park_places_used() != 0 || lk_stats().in_flight != 0)) usleep(20000);
@@ -8031,12 +8281,12 @@ static int run_lookup_body(const char *dir) {
         }
         /* ... given back once: the counts are those of no request */
         drain_wakes();
-        CHECK(places_are(0, 2000) && lk_stats().in_flight == 0);
+        CHECK(lk_are(0, 0, -1, 2000));
         CHECK(lk_asked("w.lty.test."));
         rid = lk_next(&fetchc, "w.lty.test.");
-        CHECK(rid != 0 && places_are(1, 2000) && lk_stats().in_flight == 1);
+        CHECK(rid != 0 && lk_are(1, 1, -1, 2000));
         lk_none(f[0], &e, rid);
-        CHECK(wake_for("w.lty.test.", &k, 5000) && places_are(0, 2000) && lk_stats().in_flight == 0);
+        CHECK(wake_for("w.lty.test.", &k, 5000) && lk_are(0, 0, -1, 2000));
         late_found = lk_stats().found - f0;
         late_inline = lk_stats().body_inline - i0;
     }
@@ -8521,7 +8771,11 @@ static void recon_equivalence(store_t *st) {
     }
 }
 
-static void slow_entry(void) { usleep(1000); }
+static _Atomic bool g_slow_hold;                                         /* the thread of the reconcile stays in the entry it is at */
+static void slow_entry(void) {
+    for (int i = 0; i < 60000 && atomic_load(&g_slow_hold); i++) usleep(1000);
+    usleep(1000);
+}
 static bool st_text_has(const char *needle, int ms) {
     char *st = malloc(65536);
     bool found = false;
@@ -8614,7 +8868,7 @@ static int run_recon_thread(const char *dir) {
         p_manifest_page(a[0], &e, 1, 1, page, 1500);
         p_manifest_end(a[0], &e, 1, 3000, 0, 5, true);
         p_batch_end(a[0], &e, 1, 3000, 0);
-        CHECK(p_result(&mainc, &m, 20000) && m.u.batch_result.n_applied == 3000 && m.u.batch_result.n_rejected == 0 && m.u.batch_result.n_unchanged == 0);
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_applied == 3000 && m.u.batch_result.n_rejected == 0 && m.u.batch_result.n_unchanged == 0);
         uint64_t kn, sd;
         store_counts(st, &kn, &sd);
         store_stats_t ss;
@@ -8633,7 +8887,7 @@ static int run_recon_thread(const char *dir) {
         (void)serve_fetches(&fetchc, f[0], &e, 300, 0, 0);               /* (the fill asks for the bodies: none in this test) */
     }
 
-    /* -- B2. a slow pass: the thread that reads the stream goes on serving the fetch stream (a lookup is on the fetch stream long before the pass ends: within 150 ms while the pass takes 600 ms; the bound is generous for a loaded host, the proof is that the request is there while 4 or more pages still wait and the pass is active), the pages wait in the ring (8 slots) and the loader's socket,
+    /* -- B2. a slow pass: the thread that reads the stream goes on serving the fetch stream (a lookup is on the fetch stream while the pass stands at its first entry),
      *       and BATCH_RESULT is answered only when every entry is recorded: the counts are the whole pass's */
     {
         static pz_t page[10];
@@ -8641,7 +8895,8 @@ static int run_recon_thread(const char *dir) {
         store_counts(st, &kn0, &sd0);
         db_recon_status_t r0;
         db_recon_status(&r0);                                              /* (the passes so far: the slow pass is the next one) */
-        db_recon_test_entry_hook = slow_entry;                             /* (a millisecond for every entry: 600 entries, 600 ms) */
+        atomic_store(&g_slow_hold, true);                                  /* (the pass stands at its first entry until the lookup has come) */
+        db_recon_test_entry_hook = slow_entry;                             /* (then a millisecond for every entry: 600 entries, 600 ms) */
         p_batch_begin(a[0], &e, 2, KDB_BATCH_FULL, 0);
         p_manifest_begin(a[0], &e, 2, 600, 6, true);
         for (int pg = 0; pg < 60; pg++) {
@@ -8652,7 +8907,7 @@ static int run_recon_thread(const char *dir) {
         p_batch_end(a[0], &e, 2, 600, 0);
         uint64_t maxq = 0;
         db_recon_status_t r;
-        for (int i = 0; i < 100; i++) {
+        for (int i = 0; i < 5000; i++) {
             db_recon_status(&r);
             if (r.rt_queued > maxq) maxq = r.rt_queued;
             if (r.rt_queued >= 4) break;
@@ -8665,7 +8920,7 @@ static int run_recon_thread(const char *dir) {
         CHECK(park_fetch_request(0, "default", "www.late8.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_LOOKUP));
         bool got_lookup = false;
         int n_fill = 0;
-        while (!got_lookup && ch_next(&fetchc, &m, 2000)) {             /* (the fill may ask for bodies of the slow pass's zones first: those get "no body", as serve_fetches() does) */
+        while (!got_lookup && ch_next(&fetchc, &m, CH_WINDOW_MS)) {             /* (the fill may ask for bodies of the slow pass's zones first: those get "no body", as serve_fetches() does) */
             if (m.type != KDB_T_FETCH_REQ) continue;
             if (m.u.fetch_req.mode == KDB_FETCH_LOOKUP && strcmp(m.u.fetch_req.name, "www.late8.test.") == 0) { got_lookup = true; break; }
             kdb_enc_begin(&e, KDB_T_ZONE_FAILED);
@@ -8678,15 +8933,15 @@ static int run_recon_thread(const char *dir) {
         const int64_t dt = now_us() - t0;
         db_recon_status(&r);
         CHECK_MSG(r.active ? r.entries < 600 : r.passes == r0.passes, "the pass was over when the lookup request came (%llu entries, %llu passes, %llu before)", (unsigned long long)r.entries, (unsigned long long)r.passes, (unsigned long long)r0.passes);   /* (the request did not wait for the pass: the pass runs, or the thread has not begun it while its pages wait) */
+        atomic_store(&g_slow_hold, false);
         printf("    the request of a lookup was on the fetch stream %lld us after it was made, with %llu pages of the slow pass waiting\n", (long long)dt, (unsigned long long)maxq);
-        CHECK_MSG(dt < 150000, "the lookup waited %lld us", (long long)dt);
         {
             kdb_enc_begin(&e, KDB_T_LOOKUP_RESULT);
             kdb_enc_u64(&e, 1, m.u.fetch_req.request_id); kdb_enc_u16(&e, 2, 0); kdb_enc_u8(&e, 3, 0);
             kdb_enc_end(&e);
             ch_send(f[0], &e);
         }
-        CHECK(p_result(&mainc, &m, 30000) && m.u.batch_result.n_applied == 600 && m.u.batch_result.n_rejected == 0);
+        CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_applied == 600 && m.u.batch_result.n_rejected == 0);
         store_counts(st, &kn1, &sd1);
         CHECK_MSG(kn1 - kn0 == 600, "BATCH_RESULT came with %llu of the 600 entries recorded", (unsigned long long)(kn1 - kn0));
         db_recon_status(&r);
@@ -8789,7 +9044,7 @@ static int run_recon_thread(const char *dir) {
         }
         p_manifest_end(a[0], &e, 5, 50, 0, 9, true);
         p_batch_end(a[0], &e, 5, 50, 0);
-        CHECK_MSG(p_result(&mainc, &m, 20000) && m.u.batch_result.n_applied == 50 && m.u.batch_result.n_unchanged == 0 && m.u.batch_result.n_rejected == 0 && m.u.batch_result.n_deleted == 0,
+        CHECK_MSG(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_applied == 50 && m.u.batch_result.n_unchanged == 0 && m.u.batch_result.n_rejected == 0 && m.u.batch_result.n_deleted == 0,
                   "the clean pass after the cut-off one: applied %u unchanged %u rejected %u deleted %u (the counts are its own)", m.u.batch_result.n_applied, m.u.batch_result.n_unchanged, m.u.batch_result.n_rejected, m.u.batch_result.n_deleted);
         /* a MANIFEST_END whose sum is not the sum of the pages ends the stream before the sweep (nothing is deleted) */
         p_batch_begin(a[0], &e, 6, KDB_BATCH_FULL, 0);
@@ -8975,6 +9230,7 @@ static int run_bulkcut(int phase, const char *dir) {
         }
         if (pid < 0) return 1;
     }
+    pace_start();
     char sdir[600];
     snprintf(sdir, sizeof(sdir), "%s/s", dir);
     static server_config_t cfg;
@@ -9044,6 +9300,7 @@ static int run_bulkearly(int phase, const char *dir) {
         }
         if (pid < 0) return 1;
     }
+    pace_start();
     char sdir[600];
     snprintf(sdir, sizeof(sdir), "%s/s", dir);
     static server_config_t cfg;
@@ -14740,7 +14997,7 @@ static void ks_gap(void) {
     int64_t t0 = 0, t1 = 0;
     kdb_msg_t m;
     store_t *st = db_store_handle();
-    if (&db_store_test_bulk_short_max_ms != NULL) db_store_test_bulk_short_max_ms = 8000;
+    if (&db_store_test_bulk_short_max_ms != NULL) db_store_test_bulk_short_max_ms = 12000;         /* (the second pass has 9 s to end) */
     for (int v = 0; v < 2; v++) {
         pz_t z;
         memset(&z, 0, sizeof(z));
@@ -14764,13 +15021,13 @@ static void ks_gap(void) {
         const int left = kv_store(one, &z.sid, 1, 1, NULL, 20000);
         CHECK_MSG(left == 0, "%s is not stored", zn[v]);
         if (v == 0)
-            while (mono_ms() - t0 < 5000) kc_poll(50);
+            while (mono_ms() - t0 < 3000) kc_poll(50);
     }
     CHECK_MSG(store_bulk(st) == 1, "the fill is over %lld ms after the first pass: the case shows nothing", (long long)(mono_ms() - t0));
     while (store_bulk(st) != 0 && mono_ms() - t1 < 40000) kc_poll(50);
     const int64_t d = mono_ms() - t1;
     printf("    two passes that were not complete, the second %lld ms after the first: the unlogged fill %s %lld ms after the second\n", (long long)(t1 - t0), store_bulk(st) == 0 ? "ended" : "goes on", (long long)d);
-    CHECK_MSG(store_bulk(st) == 0 && d >= 7500, "the unlogged fill %s %lld ms after the second pass (want an end after 8 s: the next view may be listed only then)", store_bulk(st) == 0 ? "ended" : "goes on", (long long)d);
+    CHECK_MSG(store_bulk(st) == 0 && d >= 11500, "the unlogged fill %s %lld ms after the second pass (want an end after 12 s: the next view may be listed only then)", store_bulk(st) == 0 ? "ended" : "goes on", (long long)d);
 }
 
 /* phase 18: the name of a zone cannot be read and the database is written all the time: a pass follows the other, none is complete, and the time between two is shorter than that between two looks of the store.
@@ -15426,6 +15683,7 @@ int main(int argc, char **argv) {
     zi_www_varies = 1;                                      /* (the www address of a zone follows its serial) */
     setvbuf(stdout, NULL, _IOLBF, 0);                       /* (a log that shows where the time goes, also through a pipe) */
     g_self = argv[0];
+    if (argc < 2 || (strcmp(argv[1], "proto9") != 0 && strcmp(argv[1], "bulkearly") != 0)) pace_start();      /* (these two make a fork() whose child is the server: it starts the clock, a thread does not live on in it) */
     if (argc > 3 && strcmp(argv[1], "hot") == 0) return run_hot(argv[2], atoi(argv[3]));
     if (argc > 2 && strcmp(argv[1], "attab") == 0) return run_attab(argv[2]);
     if (argc > 1 && strcmp(argv[1], "s5") == 0) return run_s5(argc > 2 ? argv[2] : "map");
