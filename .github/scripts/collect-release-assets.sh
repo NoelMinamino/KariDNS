@@ -61,7 +61,7 @@ for f in "$OUT"/*; do
     grep -qxF -- "$b" "$TMP/listed" || bad "$b is not a file of the list"
     case $b in
         *.tar.gz) e=$(gzip -t "$f" 2>&1) && [ -z "$e" ] && tar -tzf "$f" > /dev/null || bad "$b is damaged: $e" ;;      # (gzip only warns of octets after the end)
-        *.pkg) zstd -tq "$f" && zstd -dcq "$f" | tar -tf - > /dev/null || bad "$b is damaged" ;;
+        *.pkg) zstd -tq "$f" && zstd -dcq "$f" | tar -tPf - > /dev/null || bad "$b is damaged" ;;      # (-P: the names in a .pkg are absolute)
         *.rpm) rpm -K --nosignature "$f" > "$TMP/rpm" 2>&1 || bad "$b is damaged: $(cat "$TMP/rpm")" ;;
         *.zip) unzip -tq "$f" > /dev/null || bad "$b is damaged" ;;
         *.deb)

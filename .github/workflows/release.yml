@@ -37,14 +37,7 @@ jobs:
 
       - name: Generate Checksums & Homebrew Formula
         run: |
-          mkdir -p release-assets
-          rm -rf all-dist/macos-macos-26-packages      # the files of macOS 15 are published: they run on 15 and newer, those of 26 on 26 only
-          for f in all-dist/*/*; do
-            b=$(basename "$f")
-            [ ! -e "release-assets/$b" ] || { echo "::error::two artifacts hold $b"; exit 1; }
-            cp "$f" release-assets/
-          done
-          sh .github/scripts/check-release-assets.sh release-assets
+          sh .github/scripts/collect-release-assets.sh all-dist release-assets "${{ github.ref_name }}"
           
           TAG_VER="${{ github.ref_name }}"   # the tag itself (v0.6.0): the formula downloads the archive of the tag
           
