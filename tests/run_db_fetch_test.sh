@@ -59,6 +59,10 @@ sqlite3 "$DB" "INSERT INTO records (domain_id, name, type, content, ttl, prio, d
 run() {   # run ITEM... : the harness output in $T/out, its status in $RC
     "$FB" --small-fetch-buffer "$LOADER" "$DB" "$@" > "$T/out" 2> "$T/err"
     RC=$?
+    if [ $RC -ne 0 ] || ! grep -q '^DONE ' "$T/out"; then
+        echo "  (the harness ended early with status $RC for: $*; its last lines, then the loader's:)"
+        tail -8 "$T/out" | sed 's/^/         /'; tail -8 "$T/err" | sed 's/^/         /'
+    fi
 }
 has() { grep -Eq -- "$2" "$T/out" && pass "$1" || { fail "$1"; head -8 "$T/out" | sed 's/^/         /'; echo "         ..."; tail -4 "$T/out" | sed 's/^/         /'; echo "         the loader said (last lines):"; tail -6 "$T/err" | sed 's/^/         /'; }; }
 hasnt() { grep -Eq -- "$2" "$T/out" && { fail "$1"; sed 's/^/         /' "$T/out" | head -20; } || pass "$1"; }
