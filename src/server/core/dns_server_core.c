@@ -76,6 +76,7 @@
 #include "dns_axfr_ixfr.h"
 #include "dns_query_engine.h"
 #include "dns_snapshot_rcu.h"
+#include "dns_child_sup.h"
 #include "dns_db_supervisor.h"
 #include "dns_plugin_sup.h"
 #include "dns_tls_link.h"
@@ -402,6 +403,7 @@ __attribute__((unused)) STATIC_TEST bool start_connect_broker(void) {
     dns_thread_name("kd-broker");
     klog_set_role(KLOG_ROLE_AUX);
     close(sv[0]);
+    child_sup_close_in_child(CHILD_ROLE_BROKER);
     /* the PID file is locked before the broker is started (M4): its lock must go with the manager, as in the other children */
     g_pid_file_path[0] = '\0';
     if (g_pid_fd >= 0) {
@@ -8642,6 +8644,17 @@ int main(int argc, char **argv) {
     }
   }
 
+  // 0.8 A3: the helper programs (dns_child_sup.h): what they need is checked here, for the same reason
+  {
+    char sup_err[PATH_MAX + 400];
+    const child_env_t sup_env = { &g_config_db.config_a, g_config_path, &g_run_identity, dbsup.enabled ? &dbsup.id : NULL };
+    if (!child_sup_init_all(&sup_env, sup_err, sizeof(sup_err))) {
+      syslog(LOG_ERR, "[Config] (start.config) Refusing to start: %s", sup_err);
+      free_server_config_fields(&g_config_db.config_a);
+      return 1;
+    }
+  }
+
   // ログファイルを開く (開けなければ起動しない)。fd は daemonize() 後も引き継がれる。
   // 実行ユーザーへの所有者の引き渡しは pid file / 制御ソケットのディレクトリ検証の
   // 後 (hand_off_logging_channels) に行う。
@@ -9073,6 +9086,17 @@ int main(int argc, char **argv) {
     }
   }
 
+  // 0.8 A3: the sockets of the helper programs, those they share with the Backend among them
+  {
+    char sup_err[512];
+    if (!child_sup_open_all(sup_err, sizeof(sup_err))) {
+      syslog(LOG_CRIT, "[Startup] (start.bind) %s", sup_err);
+      if (g_broker_pid > 0) kill(g_broker_pid, SIGTERM);
+      cleanup_pid_file();
+      exit(1);
+    }
+  }
+
   klog_set_starting(false);
   gc_snapshot_wait_idle(); // GC threads of the startup configuration must be gone: the Backend is forked from one thread
   pid_t backend_pid = fork();
@@ -9091,6 +9115,7 @@ int main(int argc, char **argv) {
     db_sup_after_fork_supervisor(&dbsup); // the Backend's ends of the loader sockets belong to the Backend
     db_store_frontend_close();            // 0.7 store S2: the store directory is the Backend's (the routers and the loader do not get it)
     plug_sup_after_fork_manager(&g_plug_sup);
+    child_sup_after_fork_manager();
     g_plug_sup.logstate = klog_state_apply;   // 0.7 M2: the Backend's debug level and logging runtime come on the plugin pair
     sigset_t unblock_set;
     sigemptyset(&unblock_set);
@@ -9153,6 +9178,7 @@ int main(int argc, char **argv) {
         }
         db_sup_close_supervisor_ends(&dbsup);
         plug_sup_close_manager_end(&g_plug_sup);
+        child_sup_close_in_child(CHILD_ROLE_ROUTER);
         run_frontend_router(backend_pid, r);
         exit(0);
       }
@@ -9198,6 +9224,7 @@ int main(int argc, char **argv) {
       dbsup.want_sigio = true;
       db_sup_spawn(&dbsup);
     }
+    child_sup_start_all();
     // The loop keeps SIGCHLD / SIGTERM / SIGINT / SIGHUP blocked and takes them synchronously with sigtimedwait(),
     // so a signal cannot slip in between the checks and the sleep, and no handler runs inside the loop (handlers
     // that run late, as under ThreadSanitizer, left the supervisor deaf to SIGTERM with the earlier ppoll() wait).
@@ -9240,6 +9267,7 @@ int main(int argc, char **argv) {
       bool child_died = false;
       while ((w = waitpid(-1, &status, WNOHANG)) > 0) {
         if (db_sup_child_exited(&dbsup, w, status)) continue;
+        if (child_sup_exited(w, status)) continue;                     // (a helper program: not the end of the server, it is started again)
         if (plug_sup_child_exited(&g_plug_sup, w, status)) continue;   // (a plugin, where it is an ordinary child: without pdfork())
         dead = w;
         /* 0.7: which child it was (a router's end used to show as "Child process <pid> exited (status=0)" only) */
@@ -9276,10 +9304,13 @@ int main(int argc, char **argv) {
        * the level before it */
       plug_sup_tick(&g_plug_sup);
       bool log_more = db_sup_log_read(&dbsup);     // the loader's messages (the read is bounded: the signals above and below get their turn)
+      if (child_sup_tick_all()) log_more = true;   // the helper programs: starts that are due, their messages
       struct timespec nap;
       int nap_ms = log_more ? 0 : db_sup_wait_ms(&dbsup);
       int plug_ms = plug_sup_wait_ms(&g_plug_sup);
       if (plug_ms >= 0 && (nap_ms < 0 || plug_ms < nap_ms)) nap_ms = plug_ms;
+      const int sup_ms = child_sup_wait_ms();
+      if (sup_ms >= 0 && (nap_ms < 0 || sup_ms < nap_ms)) nap_ms = sup_ms;
       /* never longer than KARIDNS_AUX_WAKE_MS (0.7): without a loader or a plugin the manager slept here until a signal, and FreeBSD 14 swapped it out
        * (the routers' loop says why); the plugins' UP relay, a SIGHUP's forward and a shutdown then waited for its swap-in */
       if (nap_ms < 0 || nap_ms > KARIDNS_AUX_WAKE_MS) nap_ms = KARIDNS_AUX_WAKE_MS;
@@ -9310,6 +9341,7 @@ int main(int argc, char **argv) {
       else kill(kids[k], SIGTERM);
     }
     db_sup_signal(&dbsup, SIGTERM);
+    child_sup_signal_all(SIGTERM);
     save_crash_record(&crash_rec, crash_st, dead_kid, dead_status, g_crash_dirfd, crash_dir);
     /* The wait is bounded: a child that does not end on SIGTERM (stuck in a database call, a start-up that missed the
      * signal) is killed after SHUTDOWN_KILL_MS, and at once by a second SIGTERM / SIGINT to the manager.  Those
@@ -9356,6 +9388,7 @@ int main(int argc, char **argv) {
             syslog(LOG_WARNING, "[Manager] Database loader (pid %d) did not stop; killing it", (int)dbsup.pid);
             db_sup_signal(&dbsup, SIGKILL);
           }
+          child_sup_signal_all(SIGKILL);
         } else if (be_wait) {
           if (!be_store && be_done_ms == 0) be_done_ms = now_ms;     /* (its store stop is over: the rest of its exit has the usual time) */
           if (kids[0] == 0) be_wait = false;
@@ -9381,6 +9414,7 @@ int main(int argc, char **argv) {
         dbsup.pid = 0; // the loader's own status does not decide the exit code of the server
         continue;
       }
+      if (w > 0 && child_sup_collected(w)) continue;       // (nor does that of a helper program)
       if (w > 0) {
         for (int k = 0; k < nkids; k++)
           if (kids[k] == w) kids[k] = 0;
@@ -9408,8 +9442,8 @@ int main(int argc, char **argv) {
     }
     db_sup_close_supervisor_ends(&dbsup);        // 0.8: before the exit (or the exec of a restart) would close them, without the guard against a close() that waits
     /* 0.8 A4: the server crashed (never after a SIGKILL from outside, and never when a stop was asked for).  A child that does not even die from
-     * SIGKILL still holds the sockets: no restart then */
-    if (g_config_db.config_a.restart_on_crash && restart_watch_wanted(&watch) && !g_supervisor_should_exit && !gave_up) {
+     * SIGKILL still holds the sockets: no restart then (nor with a helper program that is left: it would hold the port the new image binds) */
+    if (g_config_db.config_a.restart_on_crash && restart_watch_wanted(&watch) && !g_supervisor_should_exit && !gave_up && child_sup_all_gone()) {
       const int delay = restart_plan(&restarts, restart_now_s());
       if (delay < 0) {
         syslog(LOG_CRIT, "[Manager] (proc.restart.gave-up) %d restarts after a crash in the last %d s: restart-on-crash gives up, the server stays down", RESTART_MAX, RESTART_WINDOW_S);
@@ -9465,6 +9499,7 @@ int main(int argc, char **argv) {
   }
   db_sup_close_supervisor_ends(&dbsup); // the loader sockets: the Backend keeps only its own ends
   plug_sup_close_manager_end(&g_plug_sup);  // 0.6.2: the Backend keeps g_plug_ctrl_fd
+  child_sup_close_in_child(CHILD_ROLE_BACKEND);
 
   // 指示2: Backendプロセス側もFrontend用端点を直ちにclose
   for (int f = 0; f < g_num_frontend_routers; f++) {

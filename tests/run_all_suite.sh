@@ -556,6 +556,7 @@ register_test "unit" "bin" "test_tinydns_paths" "tinydns parser: 23 valid line f
 register_test "unit" "bin" "test_sig0_sign" "RFC 2931 SIG(0) signing verified independently with OpenSSL (RSA/ECDSA/Ed25519)"
 register_test "unit" "bin" "test_dnssec_key" "DNSSEC key library (G1): ML-DSA-44 draft-04 section 6, RFC 8080 / 5702 / 6605 / 8032 / 5155 / 4034 vectors, key text reader and writer, sign / verify, DS digest, NSEC3 hash; ML-DSA SKIPs before OpenSSL 3.5"
 register_test "unit" "bin" "test_tls" "DNS over TLS (0.8 A3): the certificates of karidns-tls, the reload the Backend asks for, RFC 8467 padding with and without TSIG and never over UDP"
+register_test "unit" "bin" "test_child_sup" "The helper programs of the manager (0.8 A3): what a program gets (descriptors, rights, limits, user, environment), fork() refused, restarts with growing waits, a pair, one that hangs, floods or ignores SIGTERM, the Backend's part with a retry, 200 managers killed 0 to 15 ms after the fork"
 register_test "unit" "bin" "test_ctl_wire" "KDCTL/1 (src/ctl/), the bytes: header, fragments, params, frames, envelopes, TLVs, bulk messages, key and state files against docs/kdctl1-spec.md, every cut and every wrong value refused"
 register_test "unit" "bin" "test_ctl_crypto" "KDCTL/1 keys and algorithms: P-384 shares and shared secrets (nine wrong shares, the leading zero), HKDF-SHA384, AES-256-GCM, tags, the hybrid key schedule against tests/vectors/kdctl1.txt, FIPS 203 / 204 vectors and the start-up self-test (ML-KEM and ML-DSA SKIP before OpenSSL 3.5)"
 register_test "unit" "bin" "test_ctl_proto" "KDCTL/1 state machines: budgets, reassembly, replay records and their recovery, handshake, enrollment, approval, key rotation, BUSY rules, each once with toy algorithms and once with ML-KEM-1024 / ML-DSA-87 (these SKIP before OpenSSL 3.5)"
@@ -743,6 +744,7 @@ register_test "core" "sh" "tests/run_aux_wake_test.sh" "The UDP routers and the 
 register_test "core" "sh" "tests/run_thread_names_test.sh" "Role names of the processes and threads of a running server (procstat -t, ps -H: kd-manager, kd-router0, kd-worker0, ...), also inside the Backend sandbox"
 register_test "core" "sh" "tests/run_restart_crash_record_test.sh" "0.8 A4 / B4: restart-on-crash (same PID, waiting times, 5 restarts in 10 minutes, SIGTERM while it waits; none after SIGKILL or a stop) and the crash record karidns.crash of a running server (mode 0600, signal, module+offset, thread; no other contents of the memory); with the test hooks also real faults inside the sandbox of the Backend (about 70 s)" "par"   # its own port and directory
 register_test "core" "sh" "tests/run_error_codes_test.sh" "0.8 B4: the error codes [Prefix] (code) of the log: the table, src/ and docs/errors.md agree (and the check finds a missing row, an unknown code, a wrong severity), and a running server writes them for real failures (zone files, start, reload, control key, transfers, TSIG, crash and restart, database)" "par"
+register_test "core" "sh" "tests/run_child_sup_test.sh" "The helper programs of the manager in a running server (0.8 A3; karidns-childtest): a start that the helper refuses, no descriptor of it in another process, killed and started again, a flood of messages, one that ignores SIGTERM, restart-on-crash with its port, and karidns itself without a trace of it"
 register_test "core" "sh" "tests/run_response_cache_test.sh" "Response cache hit/miss functional verification"
 register_test "core" "sh" "tests/run_ttl_harmonization_test.sh" "RRset TTL harmonization on zone load"
 register_test "core" "sh" "tests/run_ttl_rfc2181_clamp_test.sh" "TTL range of zone files (BIND 9.20 ARM 3.5.5.4: above 2147483647 is rejected) and the clamp to 2147483647 on the wire (RFC 8767 §4, O-14)"
@@ -1572,6 +1574,11 @@ if awk -F'|' '$3 == "sh" && $2 != "dag" { found=1; exit } END { exit !found }' "
     [ -x ./fake_dbloader ] || build_helper fake_dbloader "make fake_dbloader"
     # karidns with the test-only karictl evict (run_db_park_test.sh, run_xfr_dispatch_fault_test.sh): ./karidns has it in the instrumented build of `make coverage`, else ./karidns-evict
     grep -q 'no such zone in memory' ./karidns 2>/dev/null || [ -x ./karidns-evict ] || build_helper karidns-evict "make karidns-evict"
+    # karidns with a helper program that only this test has (run_child_sup_test.sh), and the program
+    if grep -q 'run_child_sup_test' "${PLAN_FILE}"; then
+        [ -x ./test_child_sup ] || build_helper test_child_sup "make test_child_sup"
+        [ -x ./karidns-childtest ] || build_helper karidns-childtest "make karidns-childtest"
+    fi
 fi
 
 touch "${SUMMARY_FILE}"

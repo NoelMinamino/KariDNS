@@ -73,6 +73,7 @@ mutant "a malformed code in the store" src/server/store/dns_store.c 's/"\(store\
 mutant "a malformed code in the loader" src/db/karidns_dbloader.c 's/server_code\("\(db\.signer\.stuck\) "\)/server_code("(db.signer.stuck)")/' "a malformed code"
 mutant "a malformed code in a quoted line" docs/karidns.md 's/\(xfr\.failed\)/(xfr_failed)/' "docs/karidns.md: quotes (xfr_failed)"
 mutant "a quoted line without its code" docs/karidns.md 's/\(db\.queries\.dropped\) 120/120/' "without its code (db.queries.dropped)"
+mutant "a code of a helper program that is not taken from its constant" src/server/core/dns_child_sup.c 's/g->codes\.stopped, g->name, why/g->name, g->name, why/' "must be a field of \`codes\`"
 mutant "an unknown area" $H 's/^X \(XFR_TSIG, "xfr/X (AXFR_TSIG, "axfr/' "(axfr.tsig): not '<area>.<subject>"
 mutant "an entry of another form" $H 's/"\)$/" )/ if /^X \(XFR_TSIG/' "not in the form X (ID"
 mutant "a code of karicheck" $H 's/^X \(XFR_TSIG, "xfr\.tsig"/X (ZONE_SOA_MISSING, "zone.soa.missing"/; ' "is a code of karicheck too"

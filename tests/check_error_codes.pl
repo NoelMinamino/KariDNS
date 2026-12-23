@@ -13,6 +13,8 @@
 # lost or mistyped at one of several calls is found.  A new or removed call changes the number in the table (--counts prints the real ones).
 # Recognized: syslog() / kdns_logc() / logev_post() with "[Prefix] (code) ...", st_log() of the store with "(code) store: ..." (dns_db_store.c
 # puts "[Store] " in front) and server_code("(code) ") of karidns-dbloader (its lines get "[DB] ").
+# A helper program of the manager (dns_child_sup.h) has its codes in a constant, `codes = { .stopped = "tls.proxy.stopped", ... }`, and dns_child_sup.c
+# writes them with "[Manager] (%s) ...", g->codes.stopped: such a call counts once for the code of that field of every helper.
 # LOG_NOTICE and below next to a code are the other half of a ?: (the same message about a normal end has no code), never the only severity.
 # The docs: one table row per code in the order of the table, with its severities and prefixes and its description, a likely cause and an
 # action; every "[Prefix] (code)" that README.md or a file of docs/ quotes is a code of the table, and a quoted line that a call writes with a
@@ -79,6 +81,7 @@ for (split /\n/, slurp("$root/src/lib/dns_diag_codes.h")) {
 my @src;
 File::Find::find({ no_chdir => 1, wanted => sub { push @src, $File::Find::name if /\.[ch]$/ && !/dns_(?:error|diag)_codes\.h$/ } }, "$root/src");
 my (%sev, %prefix, %n, @quote);
+my (@helper, @field_call);        # [ file:line, field, code ] of the helpers; [ file:line, field, prefix, severities, text ] of the calls that take a code from there
 my $calls = 0;
 for my $f (sort @src) {
     my $t = slurp($f);
@@ -87,8 +90,26 @@ for my $f (sort @src) {
     $t =~ s{("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(/\*.*?\*/|//[^\n]*)}{ my ($s, $c) = ($1, $2); defined $s ? $s : do { $c =~ s/[^\n]/ /g; $c } }gse;
     while ($t =~ /("\[[A-Za-z]+(?: %d)?\]\s*\(|\bst_log\s*\([^";]*"\s*\(|\bserver_code\s*\(\s*")([^"]{0,60})/g) {
         my ($head, $rest, $pos) = ($1, $2, $-[0]);
+        if ($rest =~ /^%s\) \S/ && $head =~ /^"\[(\w+)\] \($/) {
+            my $p = $1;
+            my $at = "$name:" . (1 + (substr($t, 0, $pos) =~ tr/\n//));
+            my ($text, $field) = substr($t, $pos) =~ /^"\[\w+\] \(%s\) ([^"\\]*)[^"]*"\s*,\s*[\w.>-]*\bcodes\.(\w+)\s*,/;
+            if (!defined $field) { push @err, "$at: a code that is not written here must be a field of `codes` (dns_child_sup.h)"; next; }
+            my ($args) = substr($t, $pos > 200 ? $pos - 200 : 0, $pos > 200 ? 200 : $pos) =~ /.*\bsyslog\s*\(([^;]*)$/s;
+            my @s = map { ($args // '') =~ /\b$_->[2]\b/ ? $_->[0] : () } @SEV;
+            push @err, "$at: the code of `codes.$field` is not in a syslog() of severity critical, error or warning" unless @s;
+            push @field_call, [ $at, $field, $p, \@s, $text ];
+            next;
+        }
         my $ok = $head =~ /^"/ ? $head =~ /\] \($/ && $rest =~ /^$CODE\) \S/ : $head =~ /^st_log/ ? $head =~ /"\($/ && $rest =~ /^$CODE\) \S/ : $rest =~ /^\($CODE\) $/;
         push @err, "$name:" . (1 + (substr($t, 0, $pos) =~ tr/\n//)) . ": a malformed code, not \"[Prefix] (area.subject) text\": " . ($head =~ s/.*(?=")//sr) . $rest unless $ok;
+    }
+    while ($t =~ /\bcodes\s*=\s*(?:\(child_codes_t\)\s*)?\{([^{}]*)\}/g) {
+        my ($in, $pos) = ($1, $-[0]);
+        my $at = "$name:" . (1 + (substr($t, 0, $pos) =~ tr/\n//));
+        my %f = $in =~ /\.(\w+)\s*=\s*"([^"]*)"/g;
+        push @err, "$at: `codes` of a helper needs .stopped and .unusable, and nothing else" if join(' ', sort keys %f) ne 'stopped unusable';
+        push @helper, [ $at, $_, $f{$_} ] for sort keys %f;
     }
     while ($t =~ /"(?:\[([A-Za-z]+)(?: %d)?\] )?\(($CODE)\) /g) {
         my ($p, $c, $pos) = ($1, $2, $-[0]);
@@ -122,6 +143,20 @@ for my $f (sort @src) {
         # the start of the text, for the lines the docs quote
         my ($text) = substr($t, $pos) =~ /^"[^"]*?\($CODE\) ([^"\\]*)/;
         push @quote, [ $c, $p, $text ] if defined $p && defined $text;
+    }
+}
+# the codes of the helpers, once for each of those calls
+for my $h (@helper) {
+    my ($at, $field, $c) = @$h;
+    my @on = grep { $_->[1] eq $field } @field_call;
+    if (!$code{$c}) { push @err, "$at: ($c) is not in dns_error_codes.h"; next; }
+    push @err, "$at: no call writes `codes.$field`" unless @on;
+    for my $k (@on) {
+        $calls++;
+        $n{$c}++;
+        $sev{$c}{$_} = $k->[0] for @{ $k->[3] };
+        $prefix{$c}{ $k->[2] } = $k->[0];
+        push @quote, [ $c, $k->[2], $k->[4] ];
     }
 }
 if ($counts) { print "$_->{name} ", $n{ $_->{name} } || 0, "\n" for @codes; exit 0; }

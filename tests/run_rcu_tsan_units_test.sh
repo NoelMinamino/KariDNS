@@ -4,6 +4,7 @@
 #   test_park-tsan, test_db_fetch-tsan, test_park_worker-tsan, test_db_stream-tsan, test_pdns_reader-tsan, test_db_registry-tsan (parked queries,
 #   D1a milestone 2; test_park_worker-tsan also the 0.7 work stealing: an owner and two thieves on one socket); test_server_core-tsan (the logger threads and the control thread);
 #   test_said_once-tsan (dns_said_once.h: one winner an interval);
+#   test_child_sup-tsan (the supervisor of the manager's helper programs and the reader of their messages);
 #   test_zone_sign-tsan and karidns-signzone-tsan (the signing threads of the zone signer, docs/karidns-signzone.md --threads: the unit test, and a
 #   zone of a few thousand RRsets signed by `karidns-signzone sign --threads 8` and checked by `verify`).
 # A test of its own (0.6.2) so that it runs next to the other tests: the servers half stays "serial" (tests/run_all_suite.sh).
@@ -68,7 +69,7 @@ run_unit test_zone_dir-tsan "inconsistencies"
 
 # part 1c (D1a milestone 2): the park table, the wake and fetch rings, workers and the ingest thread; the Backend side of the fetch stream
 # with the real ingest thread; a worker parking and answering a UDP query
-for t in test_park test_db_fetch test_park_worker test_db_stream test_pdns_reader test_db_registry test_server_core test_xfr_store test_said_once; do
+for t in test_park test_db_fetch test_park_worker test_db_stream test_pdns_reader test_db_registry test_server_core test_xfr_store test_said_once test_child_sup; do
     echo "--- part 1c: ${t}-tsan"
     run_unit "${t}-tsan" "checks,"
 done

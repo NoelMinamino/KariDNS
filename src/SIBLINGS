@@ -233,17 +233,34 @@ tests/run_capsicum_enosys_test.sh
 tests/run_fd_linger_test.sh
 
 [manager-children]
-note: the children of the manager (the Backend, the routers, the connect broker, karidns-dbloader, the zone plugins): one whose end ends the server has a slot for its crash record and counts for restart-on-crash, one that is restarted alone (the loader, the plugins) has neither; a new child is put in one of the two.
+note: the children of the manager (the Backend, the routers, the connect broker, karidns-dbloader, the zone plugins, the helper programs of dns_child_sup.c): one whose end ends the server has a slot for its crash record and counts for restart-on-crash, one that is restarted alone (the loader, the plugins, the helper programs) has neither; a new child is put in one of the two.
 src/server/core/dns_server_core.c
 src/server/core/dns_crash_record.c
 src/server/core/dns_crash_record.h
 src/server/core/dns_restart.c
 src/server/core/dns_restart.h
+src/server/core/dns_child_sup.c
+src/server/core/dns_child_sup.h
 src/server/core/dns_plugin_sup.c
 src/server/dbsync/dns_db_supervisor.c
 src/lib/dns_thread_name.h
 tests/test_crash_record.c
 tests/run_restart_crash_record_test.sh
+
+[child-supervisors]
+note: a program that the manager starts with fork() and exec: signals held across the fork, no fork beside the threads of the garbage collector, descriptors copied above their targets, closefrom(), the file that is checked is the file that runs, the change of user, limits, "/" as directory, an empty environment but TZ, growing waits, SIGTERM and SIGKILL.  dns_child_sup.c does it for every helper that registers there; karidns-dbloader and the plugins have supervisors of their own, and a fix in one is looked for in the other two.  The reader of the messages (dns_child_log.c) is shared with the loader.  Every process that the manager forks without an exec calls child_sup_close_in_child().  Nobody who is trusted less gets a unix socket to send on (dns_child_sup.h: the descriptors it could send are closed by the receiver, and that close can wait): requests to the manager come on pipes, here and in dns_plugin_sup.c.
+src/server/core/dns_child_sup.c
+src/server/core/dns_child_sup.h
+src/server/core/dns_child_log.c
+src/server/core/dns_child_log.h
+src/server/dbsync/dns_db_supervisor.c
+src/server/core/dns_plugin_sup.c
+src/server/core/dns_server_core.c
+src/lib/dns_parent_watch.h
+tests/test_child_sup.c
+tests/child_sup_server.c
+tests/run_child_sup_test.sh
+tests/test_db_supervisor.c
 
 [dag-output-modes]
 note: dag prints the same answer in the normal, +short, +yaml and +multiline formats; a change of one output is checked in the others and against dig.
