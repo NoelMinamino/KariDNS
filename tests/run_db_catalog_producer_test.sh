@@ -237,7 +237,7 @@ S2=$(serial cat.test)
 ! members cat.test | grep -q "m3.test." && gt "$S2" "$S1" && pass "a member whose catalog is NULL leaves: serial $S1 -> $S2" || fail "m3.test left: members $(members cat.test), serial $S2"
 IX=$(./dag @127.0.0.1 -p $PORT cat.test "IXFR=$S1" +nohexdump +noall +answer +time=5 +tries=1 2>/dev/null)
 if [ "$STORE" = on ]; then   # (the store answers with the whole zone once the Backend has the new body: ask again for a slow host)
-    i=0; while [ $i -lt 60 ] && ! printf '%s\n' "$IX" | grep -qi "PTR[[:space:]]*m2.test.$"; do sleep 0.5; IX=$(./dag @127.0.0.1 -p $PORT cat.test "IXFR=$S1" +nohexdump +noall +answer +time=5 +tries=1 2>/dev/null); i=$((i + 1)); done
+    i=0; while [ $i -lt 20 ] && ! printf '%s\n' "$IX" | grep -qi "PTR[[:space:]]*m2.test.$"; do sleep 0.5; IX=$(./dag @127.0.0.1 -p $PORT cat.test "IXFR=$S1" +nohexdump +noall +answer +time=5 +tries=1 2>/dev/null); i=$((i + 1)); done
 fi
 if [ "$STORE" = off ]; then
     [ "$(printf '%s\n' "$IX" | grep -c 'PTR')" = 1 ] && pass "IXFR: exactly one PTR (the removed one)" || fail "IXFR after the removal: $(printf '%s\n' "$IX" | grep -c 'PTR') PTR records"
