@@ -89,10 +89,10 @@ saw "+tls" relay '^records' 1 '^records 1$'
 saw "+tls +keepopen, two queries" relay '^records' 1 '^records 2$'
 "$DAG" --replay "$W/replay.q" --server1 "127.0.0.1:$P2" --transport tls --timeout-ms 5000 > "$W/out" 2>&1
 saw "--replay tls" relay '^records' 1 '^records 1$'
-# (the server speaks no HTTP: these end with the time limit, the request is counted all the same)
-"$DAG" @127.0.0.1 -p "$P2" +nohexdump +time=1 +tries=1 +https www.example.test A > "$W/out" 2>&1
+# (the server speaks no HTTP: these end with the time limit, the request is counted all the same; the limit also covers the handshake, so 5 s for a loaded host)
+"$DAG" @127.0.0.1 -p "$P2" +nohexdump +time=5 +tries=1 +https www.example.test A > "$W/out" 2>&1
 saw "+https" relay '^records' 1 '^records 1$'
-"$DAG" --replay "$W/replay.q" --server1 "127.0.0.1:$P2" --transport doh --timeout-ms 1000 > "$W/out" 2>&1
+"$DAG" --replay "$W/replay.q" --server1 "127.0.0.1:$P2" --transport doh --timeout-ms 5000 > "$W/out" 2>&1
 saw "--replay doh" relay '^records' 1 '^records 1$'
 
 [ "$FAILED" -eq 0 ] && echo "PASS: dag writes a query in one piece"
