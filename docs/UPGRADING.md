@@ -13,6 +13,12 @@ What changed is in [CHANGES.md](../CHANGES.md) (every entry names its pull reque
 of a database installation **before 0.7 starts** (2); install the packages and start (3); let a first fill of the zone store end (4);
 check (6). Section 6 also has the roll back.
 
+## From 0.7.1 to 0.7.2
+
+Only the `dag` deb changes. On Debian and Ubuntu install it (`sudo apt-get install ./dag_0.7.2_amd64.deb`): the files of the earlier debs belong to
+uid 1001, not to root ([CHANGES.md](../CHANGES.md)). A server of 0.7.1 gains nothing from 0.7.2; the configuration, the zone store and the database
+stay as they are.
+
 ## From 0.7.0 to 0.7.1
 
 Install the packages and restart; the configuration, the zone store and the database stay as they are. What an operator notices:

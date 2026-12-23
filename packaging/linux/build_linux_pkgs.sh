@@ -28,6 +28,8 @@ else
 fi
 
 mkdir -p "${OUT_DIR}"
+# A package carries the owner and the mode of each file: they are root's, and nobody else may write them, whoever builds (tests/run_linux_pkg_owner_test.sh).
+umask 022
 
 # 1. Create Standalone Binary Tarball
 echo "==> Packaging tar.gz release..."
@@ -43,7 +45,7 @@ cp docs/dnsqps.md "${TAR_DIR}/dag-${VERSION}/" 2>/dev/null || true
 cp man/dag-replay.1 "${TAR_DIR}/dag-${VERSION}/"               # dag --replay (from docs/dag_replay.md)
 cp man/dag.1 "${TAR_DIR}/dag-${VERSION}/"                      # the manual page (generated from docs/dag.md: make man)
 cp man/dnsqps.1 "${TAR_DIR}/dag-${VERSION}/"                 # dnsqps(1), generated from docs/dnsqps.md
-tar -czf "${OUT_DIR}/dag-${VERSION}-linux-${RPM_ARCH}.tar.gz" -C "${TAR_DIR}" "dag-${VERSION}"
+tar -czf "${OUT_DIR}/dag-${VERSION}-linux-${RPM_ARCH}.tar.gz" --owner=0 --group=0 --numeric-owner --mode=go-w -C "${TAR_DIR}" "dag-${VERSION}"
 rm -rf "${TAR_DIR}"
 
 # 2. Create Debian Package (.deb)
@@ -65,13 +67,26 @@ Version: ${VERSION}
 Section: net
 Priority: optional
 Architecture: ${DEB_ARCH}
+Depends: libc6 (>= 2.34), libssl3t64 | libssl3, libidn2-0, zlib1g
 Maintainer: Noel Minamino <NoelMinamino@users.noreply.github.com>
 Description: DNS Anomaly Generator - High-performance DNS query tool and fuzzer
  DAG is a lightweight and powerful DNS testing and query inspection client.
  This package also holds dnsqps, a DNS query load generator.
 EOF
 
-    dpkg-deb --build "${DEB_DIR}" "${OUT_DIR}/dag_${VERSION}_${DEB_ARCH}.deb"
+    # The deb of 0.7.1 and before gave its files and directories to uid 1001.  dpkg replaces the files, but leaves a directory that exists as it is: the ones that
+    # it made then are given back to root here
+    cat <<'EOF' > "${DEB_DIR}/DEBIAN/postinst"
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    for d in /usr/share/doc /usr/share/doc/dag /usr/share/man /usr/share/man/man1 /usr/bin; do
+        [ ! -d "$d" ] || [ -L "$d" ] || [ "$(stat -c %u "$d")" != 1001 ] || chown root:root "$d"
+    done
+fi
+EOF
+    chmod -R go-w "${DEB_DIR}" && chmod 0755 "${DEB_DIR}" "${DEB_DIR}/DEBIAN/postinst"      # (mktemp -d made the directory 0700: it is the ./ of the package)
+    dpkg-deb --root-owner-group --build "${DEB_DIR}" "${OUT_DIR}/dag_${VERSION}_${DEB_ARCH}.deb"
     rm -rf "${DEB_DIR}"
 fi
 

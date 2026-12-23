@@ -668,7 +668,7 @@ $ karidns-dbloader --drivers
 sqlite3
 postgresql
 $ karidns-dbloader --version
-karidns-dbloader 0.7.1
+karidns-dbloader 0.7.2
 ```
 
 **Write the stream the Backend would get.** The bytes do not depend on the number of loader threads, and `--zone` reads one zone with a query of its own:
