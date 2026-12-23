@@ -521,15 +521,16 @@ T}
 A short run may go much faster until the ports are used up: at 3500 connections
 a second that takes FreeBSD 16 s. dnsqps warns once when a thread has used half
 of its share of the ports, and the report has a line \fBSource ports\fR; a
-connection that this host cannot start (no free port, no descriptor, no buffer)
-is named as such once, and counted under \fBErrors of this host\fR, beside
-\fBfailed\fR. In the JSON: \fBports_short\fR (the threads that were warned),
-\fBlocal_errors\fR, and \fBport_rate\fR, the connections a second that the
-settings of the host allow (the sum for several senders; left out where it is
-not known, as on Windows, or has no limit). To go faster: more queries per
-connection, more client hosts (\fB\-\-agents\fR), a wider port range, or on
-Linux \fBnet.ipv4.tcp_tw_reuse=1\fR. To an address of the same host there is
-hardly a limit (Linux: a port is free again after 1 s).
+connection that this host cannot start (no free port, no descriptor, no buffer,
+or a packet filter of the host that forbids it) is named as such once, and
+counted under \fBErrors of this host\fR, beside \fBfailed\fR. In the JSON:
+\fBports_short\fR (the threads that were warned), \fBlocal_errors\fR, and
+\fBport_rate\fR, the connections a second that the settings of the host allow
+(the sum for several senders; left out where it is not known, as on Windows, or
+has no limit). To go faster: more queries per connection, more client hosts
+(\fB\-\-agents\fR), a wider port range, or on Linux
+\fBnet.ipv4.tcp_tw_reuse=1\fR. To an address of the same host there is hardly a
+limit (Linux: a port is free again after 1 s).
 .PP
 \fBdnsqps \-\-reflect ADDR:PORT +tcp\fR is a TCP reflector (one thread, an
 answer per message with QR set); \fB\-\-reflect\-close\-after N\fR makes it

@@ -2072,6 +2072,13 @@ static void test_tcp_ports(void) {
     dq_io_t *io = NULL;
     dq_test_connect_errno = EADDRNOTAVAIL;
     CHECK(dq_io_tcp.open(&io, &c, &tg, 0, 1, err, sizeof err) < 0 && strstr(err, "cannot connect") && strstr(err, "this host's trouble"));
+    CHECK(strstr(err, "no source port is free"));
+    static const struct { int e; const char *say; } hints[] = { { EPERM, "packet filter" }, { EACCES, "packet filter" }, { ENOBUFS, "no buffer" }, { EMFILE, "no descriptor" } };
+    c.timeout = 0.1;
+    for (size_t i = 0; i < sizeof hints / sizeof hints[0]; i++) {
+        dq_test_connect_errno = hints[i].e;
+        CHECK(dq_io_tcp.open(&io, &c, &tg, 0, 1, err, sizeof err) < 0 && strstr(err, "this host's trouble") && strstr(err, hints[i].say) && !strstr(err, "source port"));
+    }
     dq_test_connect_errno = 0;
     c.timeout = 5;
     dq_test_ports = 8;   /* half of them: 4 connections */

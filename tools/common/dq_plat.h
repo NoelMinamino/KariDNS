@@ -17,8 +17,8 @@ typedef int dq_sock_t;
 #define DQ_BADSOCK (-1)
 #endif
 
-int dq_net_init(void);
-uint64_t dq_now_ns(void);
+int dq_net_init(void);                   /* Windows: WSAStartup(), for a program that does not call it itself; nothing else here needs it */
+uint64_t dq_now_ns(void);                /* a clock that only goes forward */
 void dq_sleep_us(unsigned us);
 unsigned dq_ncpus(void);
 /* how many file descriptors the process may open (the soft limit, raised to the hard one when it can be): 1 << 20 at most; Windows: a fixed 16384 */

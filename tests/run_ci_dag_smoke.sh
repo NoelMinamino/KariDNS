@@ -72,6 +72,30 @@ for tr in "+tcp" ""; do
     fi
 done
 
+# a TLS server that takes the connection and then neither says a word nor closes: dag ends at its timeout and waits a moment only for the close (tools/common/dq_close.h), also with
+# --replay.  (The clock of that wait stood still on Windows.)  Nobody accepts here: the kernel makes the connection
+perl -MIO::Socket::INET -e '$| = 1; $s = IO::Socket::INET->new(Listen => 16, LocalAddr => "127.0.0.1", LocalPort => 0) or die; print $s->sockport, "\n"; sleep 300' > "$LOGDIR/silent" 2>&1 &
+SILENT_PID=$!
+trap 'kill "$MOCK_PID" "$SILENT_PID" 2>/dev/null; rm -rf "$LOGDIR" 2>/dev/null || true' EXIT
+kari_wait_log "$LOGDIR/silent" '^[0-9]' 10 || { echo "FAIL: the silent server did not start: $(cat "$LOGDIR/silent")"; FAILED=1; }
+SP=$(tr -d '\r' < "$LOGDIR/silent")
+echo "ttl-test.example A" > "$LOGDIR/one"
+ends() { # NAME dag-arguments...: dag ends within 60 s, 2 s of which are its timeout
+    n=$1; shift
+    "$DAG" "$@" > "$LOGDIR/ends" 2>&1 &
+    p=$!; i=0
+    while kill -0 "$p" 2>/dev/null; do
+        i=$((i + 1))
+        [ "$i" -le 600 ] || { kill -9 "$p" 2>/dev/null; echo "FAIL: $n: dag did not end within 60 s with a server that never closes: $(tail -3 "$LOGDIR/ends")"; FAILED=1; return; }
+        sleep 0.1
+    done
+    wait "$p" 2>/dev/null
+    grep -q -i 'TLS handshake\|timed out\|no servers could be reached\|Timeouts: *1' "$LOGDIR/ends" || { echo "FAIL: $n: $(tail -5 "$LOGDIR/ends")"; FAILED=1; return; }
+    echo "ok: $n ends with a TLS server that never closes"
+}
+ends "+tls" ttl-test.example A @127.0.0.1 -p "$SP" +tls +time=2 +tries=1 +nohexdump
+ends "--replay tls" --replay "$LOGDIR/one" --server1 "127.0.0.1:$SP" --transport tls --timeout-ms 2000
+
 if [ "$FAILED" -ne 0 ]; then
     echo "FAIL: dag CI smoke test"
     exit 1

@@ -25,6 +25,8 @@ typedef WSAPOLLFD dq_pollfd;
 #define DQ_EADDRNOTAVAIL WSAEADDRNOTAVAIL
 #define DQ_EADDRINUSE WSAEADDRINUSE
 #define DQ_ETIMEDOUT WSAETIMEDOUT
+#define DQ_EACCES WSAEACCES
+#define DQ_EPERM WSAEACCES
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -37,6 +39,8 @@ typedef WSAPOLLFD dq_pollfd;
 #define DQ_EADDRNOTAVAIL EADDRNOTAVAIL
 #define DQ_EADDRINUSE EADDRINUSE
 #define DQ_ETIMEDOUT ETIMEDOUT
+#define DQ_EACCES EACCES
+#define DQ_EPERM EPERM
 #define would_block() (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
 #define in_progress() (errno == EINPROGRESS || errno == EINTR)
 static int set_nonblock(dq_sock_t s) { int fl = fcntl(s, F_GETFL, 0); return fl < 0 ? -1 : fcntl(s, F_SETFL, fl | O_NONBLOCK); }
@@ -176,6 +180,13 @@ static void port_used(tcpio_t *io, uint64_t now) {
                     "server can be kept up; beyond that they fail, or get slow without an error (docs/dnsqps.md)\n", (double)io->port_wait_ns / 1e9, dq_tcp_port_rate(&io->dst));
 }
 
+/* what to look for on this host when a connection cannot be started with this code */
+static const char *local_hint(int e) {
+    if (e == DQ_EADDRNOTAVAIL || e == DQ_EADDRINUSE) return "no source port is free: closed connections keep theirs in TIME_WAIT; docs/dnsqps.md";
+    if (e == DQ_EACCES || e == DQ_EPERM) return "a packet filter or another rule of this host forbids it";
+    return "no descriptor or no buffer is free";
+}
+
 /* a socket(), bind() or connect() that failed at once */
 static void start_failed(tcpio_t *io, int e) {
     io->last_errno = e;
@@ -185,8 +196,7 @@ static void start_failed(tcpio_t *io, int e) {
     static atomic_flag told = ATOMIC_FLAG_INIT;
     if (atomic_flag_test_and_set(&told)) return;
     char eb[256];
-    fprintf(stderr, "dnsqps: a connection could not be started: this host's trouble, not the server's: %s%s\n", dq_sock_strerror(e, eb, sizeof eb),
-            e == DQ_EADDRNOTAVAIL || e == DQ_EADDRINUSE ? " (no source port is free: closed connections keep theirs in TIME_WAIT; docs/dnsqps.md)" : "");
+    fprintf(stderr, "dnsqps: a connection could not be started: this host's trouble, not the server's: %s (%s)\n", dq_sock_strerror(e, eb, sizeof eb), local_hint(e));
 }
 
 /* the connection is over (the socket is closed, the buffers are empty); it is started again at once, or at retry_at.  The queries that were outstanding on it
@@ -661,7 +671,8 @@ static void tcp_why(dq_io_t *p, char *buf, size_t n) {
     char eb[256];
     buf[0] = '\0';
     if (io->last_tls) snprintf(buf, n, "%s", dq_tls_errstr(io->tls));
-    else if (io->last_errno) snprintf(buf, n, "%s%s", dq_sock_strerror(io->last_errno, eb, sizeof eb), dq_sock_local_trouble(io->last_errno) ? " (this host's trouble, not the server's)" : "");
+    else if (io->last_errno && dq_sock_local_trouble(io->last_errno)) snprintf(buf, n, "%s (this host's trouble, not the server's: %s)", dq_sock_strerror(io->last_errno, eb, sizeof eb), local_hint(io->last_errno));
+    else if (io->last_errno) snprintf(buf, n, "%s", dq_sock_strerror(io->last_errno, eb, sizeof eb));
 }
 
 static void tcp_close(dq_io_t *p) {
@@ -746,7 +757,7 @@ static int tcp_open(dq_io_t **out, const dq_cfg_t *c, dq_target_t *tg, unsigned 
     if (io->cnt.connects == 0) {
         char why[320];
         tcp_why((dq_io_t *)io, why, sizeof why);
-        snprintf(err, errlen, "cannot connect to the server over TCP: %.200s (%u attempt(s) failed)", why[0] ? why : "no answer in time", (unsigned)io->cnt.connect_fails);
+        snprintf(err, errlen, "cannot connect to the server over TCP: %.240s (%u attempt(s) failed)", why[0] ? why : "no answer in time", (unsigned)io->cnt.connect_fails);
         tcp_close((dq_io_t *)io);
         return -1;
     }

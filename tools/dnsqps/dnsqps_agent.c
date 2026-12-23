@@ -272,7 +272,7 @@ static void sender_line(FILE *st, const char *who, const char *name, const dq_re
             r->run_s > 0 ? (double)r->c.completed / r->run_s : 0.0, r->io_name ? r->io_name : "");
     if (r->c.gave_up) fprintf(st, "[%s%s] stopped early: %" PRIu64 " of %u thread(s) gave up, no connection to the server for %.1f s\n", who, name, r->c.gave_up, r->threads, timeout);
     if (r->c.local_errors || r->c.ports_short)
-        fprintf(st, "[%s%s] short of source ports or sockets: %" PRIu64 " connection(s) could not be started there, %" PRIu64 " of %u thread(s) used up half of their ports\n", who, name, r->c.local_errors, r->c.ports_short, r->threads);
+        fprintf(st, "[%s%s] trouble of that host: %" PRIu64 " connection(s) could not be started (source ports, descriptors, buffers, a packet filter), %" PRIu64 " of %u thread(s) used up half of their ports\n", who, name, r->c.local_errors, r->c.ports_short, r->threads);
 }
 
 int dq_controller(dq_cfg_t *c, int argc, char **argv, dq_run_fn run, atomic_bool *stop, FILE *st) {

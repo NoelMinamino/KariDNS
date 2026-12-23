@@ -5,6 +5,7 @@
 #include <time.h>
 #include <pthread.h>
 #ifdef _WIN32
+#include <stdatomic.h>
 #include <windows.h>
 #else
 #include <errno.h>
@@ -47,18 +48,23 @@ unsigned dq_fd_limit(void) {
 #endif
 
 #ifdef _WIN32
-static LARGE_INTEGER g_qpc_freq;
-
 int dq_net_init(void) {
     WSADATA wd;
-    QueryPerformanceFrequency(&g_qpc_freq);
     return WSAStartup(MAKEWORD(2, 2), &wd) == 0 ? 0 : -1;
 }
 
-uint64_t dq_now_ns(void) {
+uint64_t dq_now_ns(void) {   /* needs no init: the frequency is asked for by the first call (by several threads at once, perhaps: they get the same, it is fixed from the start of the system) */
+    static atomic_ullong freq;
+    uint64_t f = atomic_load_explicit(&freq, memory_order_relaxed);
     LARGE_INTEGER c;
+    if (!f) {
+        QueryPerformanceFrequency(&c);
+        f = (uint64_t)c.QuadPart;
+        atomic_store_explicit(&freq, f, memory_order_relaxed);
+    }
     QueryPerformanceCounter(&c);
-    return (uint64_t)((double)c.QuadPart * 1e9 / (double)g_qpc_freq.QuadPart);
+    uint64_t n = (uint64_t)c.QuadPart;
+    return n / f * 1000000000u + n % f * 1000000000u / f;
 }
 
 void dq_sleep_us(unsigned us) { Sleep(us < 1000 ? 1 : us / 1000); }
@@ -164,7 +170,7 @@ const char *dq_sock_strerror(int e, char *buf, size_t n) {
     while (l && (buf[l - 1] == '\r' || buf[l - 1] == '\n' || buf[l - 1] == ' ')) buf[--l] = '\0';
     return buf;
 }
-bool dq_sock_local_trouble(int e) { return e == WSAEADDRNOTAVAIL || e == WSAEADDRINUSE || e == WSAENOBUFS || e == WSAEMFILE; }
+bool dq_sock_local_trouble(int e) { return e == WSAEADDRNOTAVAIL || e == WSAEADDRINUSE || e == WSAENOBUFS || e == WSAEMFILE || e == WSAEACCES; }
 bool dq_port_room(const struct sockaddr_storage *dst, unsigned *ports, double *wait_s) { (void)dst; (void)ports; (void)wait_s; return false; }
 #else
 bool dq_sock_local_trouble(int e) {

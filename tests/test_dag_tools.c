@@ -4223,6 +4223,7 @@ static void test_dag_tools_feature_case_211(void) {
      * only (after 1, 3, 7, 15 ... s).  So no refusal within a few seconds is asked for, only that it, and not the timeout, ends the connect.  (A socket left bound without listening is refused at once on FreeBSD and Linux, but macOS lets the SYN time out.) */
     struct timespec t0, t1;
     int s = 0;
+    char said[512] = "";
     for (int tries = 0; tries < 8; tries++) {
         int ls = socket(AF_INET, SOCK_STREAM, 0);
         assert(ls >= 0);
@@ -4236,14 +4237,26 @@ static void test_dag_tools_feature_case_211(void) {
         int port = ntohs(a.sin_port);
         close(ls);   /* nobody listens on it now */
         clock_gettime(CLOCK_MONOTONIC, &t0);
+        FILE *f = tmpfile();
+        int save = dup(2);
+        assert(f && save >= 0);
+        fflush(stderr);
+        dup2(fileno(f), 2);
         s = connect_tcp("127.0.0.1", port, NULL, 120);
+        fflush(stderr);
+        dup2(save, 2);
+        close(save);
+        rewind(f);
+        said[fread(said, 1, sizeof said - 1, f)] = '\0';
+        fclose(f);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         if (s < 0) break;
         close(s);    /* another test took the port: try another one */
     }
     assert(s < 0);
     if (t1.tv_sec - t0.tv_sec >= 5) printf("  (refused after %ld s: the host held its resets back)\n", (long)(t1.tv_sec - t0.tv_sec));
-    assert(t1.tv_sec - t0.tv_sec < 119);   /* (the timeout of 120 s is not what ended it) */
+    if (!strstr(said, dag_sockerr_text(ECONNREFUSED, eb, sizeof eb))) printf("  after %ld s: %s\n", (long)(t1.tv_sec - t0.tv_sec), said);
+    assert(strstr(said, dag_sockerr_text(ECONNREFUSED, eb, sizeof eb)));   /* the refusal, and neither the timeout of 120 s nor that of the kernel (FreeBSD, macOS: 75 s) */
     printf("  -> passed.\n");
 }
 
