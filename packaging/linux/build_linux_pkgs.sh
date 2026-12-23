@@ -69,6 +69,7 @@ Version: ${VERSION}
 Section: net
 Priority: optional
 Architecture: ${DEB_ARCH}
+Depends: libc6 (>= 2.34), libssl3t64 | libssl3, libidn2-0, zlib1g
 Maintainer: Noel Minamino <NoelMinamino@users.noreply.github.com>
 Description: DNS Anomaly Generator - High-performance DNS query tool and fuzzer
  DAG is a lightweight and powerful DNS testing and query inspection client.

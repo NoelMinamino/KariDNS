@@ -32,7 +32,9 @@ if [ -n "${KARIDNS_DEB_DAG:-}" ]; then
     echo "-- the dag package in a plain $IMAGE"
     docker run --rm -v "$DAG_DIR:/dag:ro" "$IMAGE" sh -ec '
         grep PRETTY_NAME /etc/os-release
-        dpkg -i /dag/dag_*_"$(dpkg --print-architecture)".deb
+        # (apt, as docs/distribution.md tells: it brings the libraries the package names, which a plain image does not all have)
+        for i in 1 2 3; do apt-get -o Acquire::Retries=3 update && break; sleep 15; done
+        DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends /dag/dag_*_"$(dpkg --print-architecture)".deb
         dag -v
         dnsqps --version
         dnsherd --version
