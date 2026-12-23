@@ -1885,8 +1885,10 @@ bench_rrl: tests/bench_rrl.c $(BENCH_RRL_OBJS)
 #   make install-server     karidns, karictl, karicheck, karidns-tapstat, the rc script, the sample configuration and zone
 #   make install-dag        dag, dnsqps and dnsherd (the client tools; the dag packages of Linux, macOS and Homebrew)
 #   make install-db         karidns-dbloader, karidns-zone and the SQL files of the drivers in DB_DRIVERS
+#   make install-db-sql     those SQL files alone
 #   make install-signer     karidns-signer, install-webadmin: karidns-webadmin (Node.js; npm ci --omit=dev --ignore-scripts in signer/ or
 #                           webadmin/ first); not part of make install
+#   make install-webadmin-program   the program of karidns-webadmin without its wrapper, rc script and sample (the Debian package)
 #   make install-man-X, install-docs-X   the pages and the manuals of X = server, dag, db, signer, webadmin
 #   make uninstall, uninstall-X          remove what the install target puts there (a tree: the installed directory as it is), and the
 #                                        directories of KariDNS left empty (INST_OWN: never bin, share/man/man8, ...)
@@ -1934,7 +1936,9 @@ INST_SIGNER = $(BINMODE):packaging/freebsd/karidns-signer:$(SBINDIR)/karidns-sig
 	tree:signer/node_modules:$(LIBEXECDIR)/karidns-signer/node_modules
 INST_WEBADMIN = $(BINMODE):packaging/freebsd/karidns-webadmin:$(SBINDIR)/karidns-webadmin $(BINMODE):packaging/freebsd/rc.d/karidns_webadmin:$(RCDIR)/karidns_webadmin \
 	0644:karidns-webadmin.conf.sample:$(SYSCONFDIR)/karidns/karidns-webadmin.conf.sample \
-	$(BINMODE):webadmin/bin/karidns-webadmin.js:$(LIBEXECDIR)/karidns-webadmin/webadmin/bin/karidns-webadmin.js tree:webadmin/lib:$(LIBEXECDIR)/karidns-webadmin/webadmin/lib \
+	$(INST_WEBADMIN_PROGRAM)
+# the program alone, without the wrapper, the rc script and the sample: what is the same on every system (packaging/linux/build_webadmin_deb.sh adds its own)
+INST_WEBADMIN_PROGRAM = $(BINMODE):webadmin/bin/karidns-webadmin.js:$(LIBEXECDIR)/karidns-webadmin/webadmin/bin/karidns-webadmin.js tree:webadmin/lib:$(LIBEXECDIR)/karidns-webadmin/webadmin/lib \
 	tree:webadmin/ui:$(LIBEXECDIR)/karidns-webadmin/webadmin/ui 0444:webadmin/package.json:$(LIBEXECDIR)/karidns-webadmin/webadmin/package.json \
 	0444:webadmin/package-lock.json:$(LIBEXECDIR)/karidns-webadmin/webadmin/package-lock.json tree:node/lib:$(LIBEXECDIR)/karidns-webadmin/node/lib \
 	0444:node/package.json:$(LIBEXECDIR)/karidns-webadmin/node/package.json tree:webadmin/node_modules:$(LIBEXECDIR)/karidns-webadmin/node_modules
@@ -1963,7 +1967,7 @@ KARI_DB_DOCS = if [ -n "$(DB_DRIVERS)" ]; then set -- "$$@" $(INST_DOCS_DB); fi
 KARI_RUN = $(KARI_INSTALL) $$a "$(DESTDIR)" "$$@"
 
 .PHONY: install uninstall install-server uninstall-server install-dag uninstall-dag install-db uninstall-db install-signer uninstall-signer \
-	install-webadmin uninstall-webadmin install-man uninstall-man install-docs uninstall-docs install-man-server uninstall-man-server \
+	install-webadmin uninstall-webadmin install-webadmin-program uninstall-webadmin-program install-db-sql uninstall-db-sql install-man uninstall-man install-docs uninstall-docs install-man-server uninstall-man-server \
 	install-man-dag uninstall-man-dag install-man-db uninstall-man-db install-man-signer uninstall-man-signer install-man-webadmin \
 	uninstall-man-webadmin install-docs-server uninstall-docs-server install-docs-dag uninstall-docs-dag install-docs-db uninstall-docs-db \
 	install-docs-signer uninstall-docs-signer install-docs-webadmin uninstall-docs-webadmin man
@@ -1994,6 +1998,12 @@ install-webadmin:
 	@$(KARI_INSTALL) install "$(DESTDIR)" $(INST_OWN) $(INST_WEBADMIN)
 uninstall-webadmin:
 	@$(KARI_INSTALL) uninstall "$(DESTDIR)" $(INST_OWN) $(INST_WEBADMIN)
+install-webadmin-program:
+	@$(KARI_INSTALL) install "$(DESTDIR)" $(INST_OWN) $(INST_WEBADMIN_PROGRAM)
+uninstall-webadmin-program:
+	@$(KARI_INSTALL) uninstall "$(DESTDIR)" $(INST_OWN) $(INST_WEBADMIN_PROGRAM)
+install-db-sql uninstall-db-sql:
+	@set -e; a=$@; a=$${a%-db-sql}; set -- $(INST_OWN); $(KARI_DB_SQL); $(KARI_RUN)
 install-man-server:
 	@$(KARI_INSTALL) install "$(DESTDIR)" $(INST_OWN) $(INST_MAN_SERVER)
 uninstall-man-server:

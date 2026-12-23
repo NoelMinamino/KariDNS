@@ -17,6 +17,7 @@ Report problems with a package as an issue at <https://github.com/NoelMinamino/K
 | **Linux (DEB)** Ubuntu / Debian (amd64) | `dag_?.?.?_amd64.deb` | `dag`, `dnsqps`, `dnsherd`, `dag(1)`, `dnsqps(1)`, `dnsherd(1)` | `dpkg -i` |
 | **Linux (RPM)** RHEL 9 / Rocky / AlmaLinux / Fedora (aarch64) | `dag-?.?.?-1.el9.aarch64.rpm` | as the x86_64 rpm | `dnf install` / `rpm -ivh` |
 | **Linux (DEB)** Ubuntu / Debian (arm64) | `dag_?.?.?_arm64.deb` | as the amd64 deb | `dpkg -i` |
+| **Ubuntu 24.04, the WebAdmin** (amd64, arm64; from 0.8) | `karidns-tools_?.?.?_amd64.deb`, `karidns-webadmin_?.?.?_amd64.deb`, and `..._arm64.deb` | `karidns-zone`, `karicheck`, the SQL files; the WebAdmin service with its systemd unit; manual pages ([§3.4](#34-the-webadmin-on-ubuntu-2404)) | `apt-get install` |
 | **Linux (Generic)** aarch64 | `dag-?.?.?-linux-aarch64.tar.gz` | as the x86_64 tarball | Extract & copy to `/usr/local/bin` |
 | **Linux (Generic)** x86_64 | `dag-?.?.?-linux-x86_64.tar.gz` | `dag`, `dnsqps`, `dnsherd` (standalone binaries), `dag.1`, `dnsqps.1`, `dnsherd.1` | Extract & copy to `/usr/local/bin` |
 | **macOS** Apple Silicon (arm64) | `dag-?.?.?-macos-arm64.dmg`, `dag-?.?.?-macos-arm64.tar.gz` | `dag`, `dnsqps`, `dnsherd` (arm64 binaries), `dag.1`, `dnsqps.1`, `dnsherd.1` | Mount DMG / extract tarball |
@@ -207,6 +208,30 @@ curl -LO https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/dag-?.
 tar -xzf dag-?.?.?-linux-x86_64.tar.gz
 sudo cp dag-?.?.?/dag dag-?.?.?/dnsqps dag-?.?.?/dnsherd /usr/local/bin/
 ```
+
+### 3.4 The WebAdmin on Ubuntu 24.04
+
+Two packages for a host that runs [`karidns-webadmin`](karidns-webadmin.md) apart from the DNS servers, amd64 and arm64, from 0.8. **The DNS server and its database loader are for FreeBSD only.**
+
+| Package | Holds | Depends on |
+|---|---|---|
+| `karidns-tools` | `/usr/bin/karidns-zone` (SQLite3 and PostgreSQL), `/usr/bin/karicheck`, their manual pages, `/usr/share/karidns/db/*.sql` | `libssl3t64`, `libsqlite3-0`, `libpq5`, `libidn2-0` |
+| `karidns-webadmin` | `/usr/lib/karidns-webadmin/`, `/usr/sbin/karidns-webadmin` (wrapper), `karidns-webadmin.service`, `/etc/karidns/karidns-webadmin.conf` (a conffile), the manual page and the manuals | `karidns-tools` of the same version or newer, `nodejs (>= 22.13)`, `adduser` |
+
+**Install Node.js first**: Ubuntu 24.04 has 18. Node.js is not in the package, so that its security updates come from where you take it: the NodeSource repository, or the official tarball made into a small package. The commands are in [karidns-webadmin(8)](karidns-webadmin.md#nodejs-on-ubuntu), "UBUNTU". Then:
+
+```sh
+B=https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?
+curl -fLO $B/karidns-tools_?.?.?_amd64.deb -fLO $B/karidns-webadmin_?.?.?_amd64.deb          # _arm64.deb on arm64
+sudo apt-get install ./karidns-tools_?.?.?_amd64.deb ./karidns-webadmin_?.?.?_amd64.deb
+sudoedit /etc/karidns/karidns-webadmin.conf
+sudo -u karidns-webadmin karidns-webadmin --check
+sudo systemctl enable --now karidns-webadmin
+```
+
+The installation makes the user `karidns-webadmin` and `/var/lib/karidns-webadmin` (0700) and neither enables nor starts the service. An upgrade keeps your configuration and restarts the service only when it runs. `apt-get remove` keeps the configuration and `/var/lib/karidns-webadmin`; `apt-get purge` deletes both, and leaves the user and the files you made in `/etc/karidns`. `karicheck db` does not work here (it needs `karidns-dbloader`). The multi-server mode (`mode = stateless`) needs `karidns-ctrl` to ask the servers, which is not in these packages.
+
+`packaging/linux/build_webadmin_deb.sh [--no-build] [version] [output_dir]` builds both on Ubuntu 24.04, as an ordinary user. The libraries they are linked with are those of 24.04: other releases of Ubuntu and Debian are not tested.
 
 ---
 

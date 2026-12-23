@@ -73,6 +73,8 @@ one host, a small team that trusts the host
 T}
 .TE
 .SH INSTALLING
+The commands and paths of this chapter are those of FreeBSD; for a WebAdmin host
+with Ubuntu read "UBUNTU" below beside it.
 .SS The packages
 .RS 2
 .nf
@@ -446,6 +448,197 @@ the tenants, users in them, record policies (\fBPOST /api/v1/rr\-policies\fR),
 grants (\fBPOST /api/v1/grants\fR: \fBdomain_master\fR on a zone,
 \fBsubdomain_master\fR on a name below it). A domain master can grant on its own
 zone, with a policy no wider than its own, without a global master.
+.SH UBUNTU
+From 0.8 the service also runs on Ubuntu 24.04 (amd64 and arm64), for a WebAdmin
+host apart from the DNS servers. \fBThe DNS server and its database loader run
+on FreeBSD only.\fR The usual layout is a PostgreSQL database that both reach:
+the service on Ubuntu writes the zones and asks for reloads in the database, the
+servers on FreeBSD read them there. Everything else in this manual holds; where
+it says a path or a command of FreeBSD, this section has the one of Ubuntu.
+.SS Node.js on Ubuntu
+The package depends on \fBnodejs (>= 22.13)\fR. Ubuntu 24.04 has 18, and
+\fBapt\-get\fR refuses the package with that (Ubuntu 26.04 has 22). Install a
+newer one first, one of:
+.PP
+\fBNodeSource\fR (a package repository of a third party; updates come with
+\fBapt\-get upgrade\fR):
+.PP
+.RS 2
+.nf
+sudo apt\-get install \-y curl gpg ca\-certificates
+curl \-fsSL https://deb.nodesource.com/gpgkey/nodesource.gpg.key | sudo gpg \-\-dearmor \-o /usr/share/keyrings/nodesource.gpg
+echo "deb [signed\-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main" | sudo tee /etc/apt/sources.list.d/nodesource.list
+sudo apt\-get update && sudo apt\-get install \-y nodejs
+.fi
+.RE
+.PP
+\fBThe official tarball\fR, made into a small package so that \fBapt\-get\fR
+knows it. You update it yourself: watch the security releases of Node.js and
+repeat this with the new version.
+.PP
+.RS 2
+.nf
+V=24.24.0; A=x64; D=amd64                                     # arm64: A=arm64; D=arm64
+curl \-fO https://nodejs.org/dist/v$V/node\-v$V\-linux\-$A.tar.xz && curl \-fO https://nodejs.org/dist/v$V/SHASUMS256.txt
+sha256sum \-\-ignore\-missing \-c SHASUMS256.txt                  # must say OK
+mkdir \-p nodejs/DEBIAN nodejs/usr/bin
+tar \-xJf node\-v$V\-linux\-$A.tar.xz && install \-m 755 node\-v$V\-linux\-$A/bin/node nodejs/usr/bin/node
+printf 'Package: nodejs\enVersion: %s\-0local1\enArchitecture: %s\enMaintainer: root <root@localhost>\enDescription: Node.js, the official tarball\en' $V $D > nodejs/DEBIAN/control
+dpkg\-deb \-\-root\-owner\-group \-\-build nodejs nodejs_local.deb && sudo apt\-get install \-y ./nodejs_local.deb
+.fi
+.RE
+.PP
+The service runs \fB/usr/bin/node\fR and nothing it finds in \fBPATH\fR: a
+Node.js of nvm or snap is not used.
+.SS The packages of Ubuntu
+.RS 2
+.nf
+sudo apt\-get install ./karidns\-tools_0.8.0_amd64.deb ./karidns\-webadmin_0.8.0_amd64.deb       # _arm64.deb on arm64
+.fi
+.RE
+.PP
+\fBkaridns\-tools\fR holds \fBkaridns\-zone\fR (both drivers), \fBkaricheck\fR
+and the SQL files; \fBkaridns\-webadmin\fR the service. The installation makes
+the user \fBkaridns\-webadmin\fR and does \fBnot\fR enable or start the service.
+.TP 8
+the configuration
+\fIFreeBSD:\fR \fB/usr/local/etc/karidns/karidns\-webadmin.conf\fR (copy the
+sample)
+.br
+\fIUbuntu:\fR \fB/etc/karidns/karidns\-webadmin.conf\fR (installed; edit it, an
+upgrade keeps your text)
+.TP 8
+connection files, secrets
+\fIFreeBSD:\fR \fB/usr/local/etc/karidns/\fR
+.br
+\fIUbuntu:\fR \fB/etc/karidns/\fR
+.TP 8
+\fBkaridns\-zone\fR, \fBkaricheck\fR
+\fIFreeBSD:\fR \fB/usr/local/bin/\fR
+.br
+\fIUbuntu:\fR \fB/usr/bin/\fR
+.TP 8
+the program
+\fIFreeBSD:\fR \fB/usr/local/libexec/karidns\-webadmin/\fR
+.br
+\fIUbuntu:\fR \fB/usr/lib/karidns\-webadmin/\fR
+.TP 8
+the keys (\fBtotp.key\fR, \fBseal.key\fR)
+\fIFreeBSD:\fR \fB/var/db/karidns\-webadmin/\fR
+.br
+\fIUbuntu:\fR \fB/var/lib/karidns\-webadmin/\fR
+.TP 8
+the directory for a UNIX socket
+\fIFreeBSD:\fR \fB/var/run/karidns_webadmin/\fR
+.br
+\fIUbuntu:\fR \fB/run/karidns\-webadmin/\fR
+.TP 8
+the SQL files
+\fIFreeBSD:\fR \fB/usr/local/share/karidns/db/\fR (database packages)
+.br
+\fIUbuntu:\fR \fB/usr/share/karidns/db/\fR (\fBkaridns\-tools\fR)
+.TP 8
+the log
+\fIFreeBSD:\fR syslog (\fBlog = daemon\fR)
+.br
+\fIUbuntu:\fR the journal (\fBlog = stderr\fR)
+.TP 8
+a command as the service user
+\fIFreeBSD:\fR \fBsu \-m karidns\-webadmin \-c '...'\fR
+.br
+\fIUbuntu:\fR \fBsudo \-u karidns\-webadmin ...\fR
+.TP 8
+start at boot, and now
+\fIFreeBSD:\fR \fBsysrc karidns_webadmin_enable=YES\fR, \fBservice
+karidns_webadmin start\fR
+.br
+\fIUbuntu:\fR \fBsystemctl enable \-\-now karidns\-webadmin\fR
+.TP 8
+check the configuration
+\fIFreeBSD:\fR \fBservice karidns_webadmin configtest\fR
+.br
+\fIUbuntu:\fR \fBsudo \-u karidns\-webadmin karidns\-webadmin \-\-check\fR
+.TP 8
+read the configuration again
+\fIFreeBSD:\fR \fBservice karidns_webadmin reload\fR
+.br
+\fIUbuntu:\fR \fBsystemctl reload karidns\-webadmin\fR
+.SS With a PostgreSQL database on another host
+The roles and SQL files are those of "PostgreSQL" above; run them where
+\fBpsql\fR reaches the database as the owner of the tables (the SQL files are on
+both hosts: \fB/usr/share/karidns/db/\fR here). Then on Ubuntu:
+.PP
+.RS 2
+.nf
+sudo install \-m 0600 \-o karidns\-webadmin \-g karidns\-webadmin /dev/null /etc/karidns/api.conninfo       # likewise check.conninfo; then write each, for example:
+#   host=db.example.test port=5432 dbname=karidns user=karidns_api password=... sslmode=verify\-full
+sudoedit /etc/karidns/karidns\-webadmin.conf                                                          # public\-origin; database = pg is set already
+sudo \-u karidns\-webadmin karidns\-webadmin \-\-check
+sudo \-u karidns\-webadmin karidns\-webadmin \-\-create\-admin admin \-\-bootstrap\-conninfo\-file /var/lib/karidns\-webadmin/owner.conninfo     # "The first administrator"
+sudo systemctl enable \-\-now karidns\-webadmin
+.fi
+.RE
+.PP
+\fBThe certificate of the database\fR (\fBsslmode=verify\-full\fR) is checked
+twice, by Node.js and by \fBlibpq\fR in \fBkaridns\-zone\fR. For a CA of your
+own put its certificate in \fB/etc/karidns/db\-ca.crt\fR and name it to both:
+.PP
+.RS 2
+.nf
+sudo \-u karidns\-webadmin mkdir \-p /var/lib/karidns\-webadmin/.postgresql
+sudo \-u karidns\-webadmin ln \-s /etc/karidns/db\-ca.crt /var/lib/karidns\-webadmin/.postgresql/root.crt     # karidns\-zone; a public CA: link /etc/ssl/certs/ca\-certificates.crt
+sudo systemctl edit karidns\-webadmin                                                                   # the service: these two lines
+#   [Service]
+#   Environment=NODE_EXTRA_CA_CERTS=/etc/karidns/db\-ca.crt
+.fi
+.RE
+.PP
+\fB\-\-check\fR and \fB\-\-create\-admin\fR need the variable too: \fBsudo \-u
+karidns\-webadmin env NODE_EXTRA_CA_CERTS=/etc/karidns/db\-ca.crt
+karidns\-webadmin \-\-check\fR.
+.SS With SQLite3 on Ubuntu
+Put both files in \fB/var/lib/karidns\-webadmin/\fR: it is the one place the
+service can write. The base tables are PowerDNS's \fBschema.sqlite3.sql\fR (not
+part of KariDNS; in the package \fBpdns\-backend\-sqlite3\fR), then the files of
+\fB/usr/share/karidns/db/\fR as in "SQLite3" above. No DNS server runs on this
+host, so there is no \fBkarictl\fR to reload one: leave \fBkarictl\-config\fR
+out, and take the zones to the servers yourself (\fBkaridns\-zone
+export\fR). For servers that follow the database by themselves use PostgreSQL.
+.SS Several servers without a database, on Ubuntu
+\fBmode = stateless\fR works as far as it does on FreeBSD: signing in and
+keeping the sealed lists. The program that asks the servers,
+\fBkaridns\-ctrl\fR, is not in these packages: it needs OpenSSL 3.5 and Ubuntu
+24.04 has 3.0.
+.SS The unit
+\fBkaridns\-webadmin.service\fR runs the service as \fBkaridns\-webadmin\fR
+without any capability, with \fBNoNewPrivileges\fR, a read-only file system
+(\fBProtectSystem=strict\fR: only \fB/var/lib/karidns\-webadmin\fR and
+\fB/run/karidns\-webadmin\fR can be written, home directories are not seen), a
+system call filter and no core dumps, and starts it again 10 seconds after it
+dies, for ever. Like \fBservice ... start\fR on FreeBSD, \fBsystemctl start\fR
+does not wait for the database: look at \fBsystemctl status karidns\-webadmin\fR
+and \fBjournalctl \-u karidns\-webadmin\fR. Change the unit with \fBsystemctl
+edit karidns\-webadmin\fR, for example:
+.IP \(bu 2
+a database file in another directory: \fBReadWritePaths=/srv/karidns\fR;
+.IP \(bu 2
+the built-in TLS on port 443 without a proxy:
+\fBAmbientCapabilities=CAP_NET_BIND_SERVICE\fR and
+\fBCapabilityBoundingSet=CAP_NET_BIND_SERVICE\fR;
+.IP \(bu 2
+a proxy on the UNIX socket (\fBlisten = /run/karidns\-webadmin/api.sock\fR,
+\fBtrusted\-proxy = local\fR): no change of the unit; put the proxy's user in
+the group: \fBadduser www\-data karidns\-webadmin\fR, and restart the proxy.
+.SS Upgrade and removal
+Install the new files of both packages in one \fBapt\-get install\fR command; a
+running service is restarted, a stopped one stays stopped, and the SQL files are
+applied as in "BACKUP, RESTORE, UPGRADE". \fBapt\-get remove
+karidns\-webadmin\fR keeps the configuration and
+\fB/var/lib/karidns\-webadmin\fR. \fB\fBapt\-get purge\fB deletes
+\fB/var/lib/karidns\-webadmin\fB: the TOTP key, the sealing key and SQLite3
+databases in it.\fR The files you made in \fB/etc/karidns\fR (connection files
+with passwords) and the user stay; remove them yourself (\fBdeluser \-\-system
+karidns\-webadmin\fR).
 .SH TLS AND THE REVERSE PROXY
 The service listens on \fB127.0.0.1\fR or a \fBUNIX socket\fR and speaks plain
 HTTP there; it refuses to start with plain HTTP on any other address. TLS is the
@@ -1687,9 +1880,16 @@ it (\fB/var/run/karidns_webadmin\fR)
 .TP 8
 the service restarts every 10 seconds
 \fIBecause:\fR it cannot start (the database is down, a file has the wrong
-mode); standard error is /dev/null
+mode); standard error is /dev/null (Ubuntu: the journal)
 .br
-\fIDo:\fR \fBservice karidns_webadmin configtest\fR; look in the syslog
+\fIDo:\fR \fBservice karidns_webadmin configtest\fR; look in the syslog (Ubuntu:
+\fBkaridns\-webadmin \-\-check\fR as the service user, \fBjournalctl \-u
+karidns\-webadmin\fR)
+.TP 8
+Ubuntu, \fBapt\-get\fR: \fBkaridns\-webadmin : Depends: nodejs (>= 22.13) but 18...\fR
+\fIBecause:\fR Ubuntu 24.04 has Node.js 18
+.br
+\fIDo:\fR "Node.js on Ubuntu" above
 .TP 8
 login: 401 \fBinvalid\-credentials\fR for a right password
 \fIBecause:\fR the account is locked from this network (ten failures), disabled,

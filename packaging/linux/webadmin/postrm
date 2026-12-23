@@ -1,0 +1,10 @@
+#!/bin/sh
+# karidns-webadmin postrm.  remove keeps the configuration and /var/lib/karidns-webadmin.  purge removes that directory: the TOTP key, the sealing key and the
+# SQLite3 databases that were put there.  The files the administrator made in /etc/karidns and the user (which owns them) stay (docs/karidns-webadmin.md).
+set -e
+if [ -d /run/systemd/system ]; then systemctl --system daemon-reload >/dev/null || true; fi
+if [ "$1" = purge ]; then
+    rm -rf /var/lib/karidns-webadmin
+    rmdir --ignore-fail-on-non-empty /etc/karidns 2>/dev/null || true
+fi
+exit 0
