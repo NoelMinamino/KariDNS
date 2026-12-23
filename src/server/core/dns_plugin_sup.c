@@ -1656,7 +1656,7 @@ void plug_backend_start(const server_config_t *cfg) {
     cap_rights_t r;
     cap_rights_init(&r, CAP_SEND, CAP_RECV, CAP_EVENT);
     if (cap_rights_limit(g_plug_ctrl_fd, &r) != 0 && errno != ENOSYS) {
-      syslog(LOG_CRIT, "[Plugin] cap_rights_limit on the plugin control socket failed: %m");
+      syslog(LOG_CRIT, "[Plugin] (start.sandbox) cap_rights_limit on the plugin control socket failed: %m");
       backend_exit(EXIT_FAILURE);
     }
   }

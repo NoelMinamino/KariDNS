@@ -180,7 +180,7 @@ karictl status; karictl ipcstats; karictl store; karictl dbstatus
 ```
 
 `ipc.dropped.total` stays near 0, `store.reserve.refused` is 0; watch the log for `[IPC]`, `[Network]`, `[Store]` warnings and
-`[Zone] secondary-expired:` lines for a day, and compare the `memory sizing:` line of `karictl dbstatus` with `memory-limit`.
+`secondary-expired:` lines for a day, and compare the `memory sizing:` line of `karictl dbstatus` with `memory-limit`.
 
 **Rolling back to 0.6**: `pkg add -f` the 0.6.2 packages (`karictl` and `karidns` of one release). Remove from the configuration what 0.6
 does not know, or it refuses to start: `store-*` (`store-align`, `store-table-memory` too), `zone-store`, `router-threads`, `worker-threads`,

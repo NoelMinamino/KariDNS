@@ -406,7 +406,9 @@ and an exit status other than 0.
 .IP \(bu 2
 The server is not started again after a \fBSIGKILL\fR (\fBkill \-9\fR, or the
 kernel when memory runs out), after \fBkarictl stop\fR, and after a
-\fBSIGTERM\fR or \fBSIGINT\fR to any of its processes.
+\fBSIGTERM\fR or \fBSIGINT\fR to any of its processes. After a \fBSIGKILL\fR the
+log says so (\fB[Manager] (proc.restart.gave\-up) restart\-on\-crash: no restart
+after a SIGKILL ...\fR).
 .IP \(bu 2
 A restart is a new start: the configuration file and the zone files are read
 again. When they changed since the last start, the changes are used; when the

@@ -771,7 +771,7 @@ static void log_expired(zone_db_entry_t *e, time_t deadline, time_t last_ok, boo
   char a[40], b[40];
   fmt_utc(deadline, a, sizeof(a));
   fmt_utc(last_ok, b, sizeof(b));
-  kdns_logc(LOGC_GENERAL, LOG_WARNING, "[Zone] secondary-expired: expired zone '%s' view '%s' expired %sat %s, last successful refresh %s; %s", e->domain, zone_vname(e),
+  kdns_logc(LOGC_GENERAL, LOG_WARNING, "[Zone] (zone.expired) secondary-expired: expired zone '%s' view '%s' expired %sat %s, last successful refresh %s; %s", e->domain, zone_vname(e),
             restart ? "while stopped " : "", a, b, serving ? "serving stale data (serve-stale, RFC 8767, EDE 3)" : "answering SERVFAIL (EDE 24)");
 }
 
@@ -2107,7 +2107,7 @@ void xfr_expiry_entry(zone_db_entry_t *e, const server_config_t *cfg, time_t now
       char d[32], l[32];
       fmt_dur(now - deadline, d, sizeof(d));
       fmt_dur(lim, l, sizeof(l));
-      kdns_logc(LOGC_GENERAL, LOG_ERR, "[Zone] secondary-expired: stale-limit zone '%s' view '%s' expired for %s, secondary-stale-max %s reached: answering SERVFAIL (EDE 24) from now on",
+      kdns_logc(LOGC_GENERAL, LOG_ERR, "[Zone] (zone.expired) secondary-expired: stale-limit zone '%s' view '%s' expired for %s, secondary-stale-max %s reached: answering SERVFAIL (EDE 24) from now on",
                 e->domain, zone_vname(e), d, l);
     }
   }
@@ -2131,7 +2131,7 @@ void xfr_expiry_end(time_t now) {
     char ts[40], sup[64] = "";
     fmt_utc(E.oldest_since, ts, sizeof(ts));
     if (E.suppressed) snprintf(sup, sizeof(sup), "; %" PRIu64 " event line(s) suppressed", E.suppressed);
-    kdns_logc(LOGC_GENERAL, LOG_WARNING, "[Zone] secondary-expired: summary: %" PRIu64 " zone(s) expired (%" PRIu64 " serving stale, %" PRIu64 " SERVFAIL), oldest '%s' view '%s' since %s%s",
+    kdns_logc(LOGC_GENERAL, LOG_WARNING, "[Zone] (zone.expired) secondary-expired: summary: %" PRIu64 " zone(s) expired (%" PRIu64 " serving stale, %" PRIu64 " SERVFAIL), oldest '%s' view '%s' since %s%s",
               E.expired, E.stale, E.servfail, E.expired ? E.oldest_zone : "-", E.expired ? E.oldest_view : "-", ts, sup);
     E.suppressed = 0;
     for (unsigned i = 0; i < E.nhourly; i++) {      /* (the summary stands for the hourly lines: their clocks start again) */
@@ -2152,7 +2152,7 @@ void xfr_expiry_end(time_t now) {
       fmt_dur(left, ld, sizeof(ld));
       snprintf(l, sizeof(l), ", stale limit in %s", ld);
     }
-    kdns_logc(LOGC_GENERAL, LOG_WARNING, "[Zone] secondary-expired: still-expired zone '%s' view '%s' expired for %s; %s%s", e->domain, zone_vname(e), d,
+    kdns_logc(LOGC_GENERAL, LOG_WARNING, "[Zone] (zone.expired) secondary-expired: still-expired zone '%s' view '%s' expired for %s; %s%s", e->domain, zone_vname(e), d,
               E.hourly_serving[i] ? "serving stale data" : "answering SERVFAIL", l);
     atomic_store_explicit(&x->last_stale_log_time, now, memory_order_release);
   }

@@ -381,8 +381,8 @@ echo "[+] Phase 5: RFC 9432 §5.1 Broken Catalog Zone Detection Tests..."
 # Test 5.1: Duplicate PTR records for the same unique-N
 cp "$ZONES_DIR/catalog_duplicate_ptr.zone" catalog1.zone
 "$BIN_DIR/karictl" -f karictl.conf reload catalog1.example.com
-kari_wait_log karidns.log "has 2 PTR records (RFC 9432 requires exactly 1); catalog zone is broken" 30 || true
-grep "has 2 PTR records (RFC 9432 requires exactly 1); catalog zone is broken" karidns.log || {
+kari_wait_log karidns.log "\[Catalog\] (catalog.broken) .* has 2 PTR records (RFC 9432 requires exactly 1); catalog zone is broken" 30 || true
+grep "\[Catalog\] (catalog.broken) .* has 2 PTR records (RFC 9432 requires exactly 1); catalog zone is broken" karidns.log || {
     echo "Failed: duplicate PTR on same unique-N was not detected as broken catalog zone"; cat karidns.log; kill $SERVER_PID; exit 1;
 }
 "$BIN_DIR/dag" -p ${PORT} @127.0.0.1 member1.example.net. SOA | grep "status: REFUSED" || { echo "Failed: member1 should be REFUSED on broken catalog"; kill $SERVER_PID; exit 1; }
@@ -392,8 +392,8 @@ echo "[+] Test 5.1 (Duplicate PTR on same unique-N) successfully rejected."
 # Test 5.2: Different unique-N pointing to the same target domain
 cp "$ZONES_DIR/catalog_duplicate_target.zone" catalog1.zone
 "$BIN_DIR/karictl" -f karictl.conf reload catalog1.example.com
-kari_wait_log karidns.log "is referenced by both 'node1' and 'node2' labels; catalog zone is broken" 30 || true
-grep "is referenced by both 'node1' and 'node2' labels; catalog zone is broken" karidns.log || {
+kari_wait_log karidns.log "\[Catalog\] (catalog.broken) .* is referenced by both 'node1' and 'node2' labels; catalog zone is broken" 30 || true
+grep "\[Catalog\] (catalog.broken) .* is referenced by both 'node1' and 'node2' labels; catalog zone is broken" karidns.log || {
     echo "Failed: duplicate target domain across labels was not detected as broken catalog zone"; cat karidns.log; kill $SERVER_PID; exit 1;
 }
 "$BIN_DIR/dag" -p ${PORT} @127.0.0.1 member1.example.net. SOA | grep "status: REFUSED" || { echo "Failed: member1 should be REFUSED on duplicate target catalog"; kill $SERVER_PID; exit 1; }

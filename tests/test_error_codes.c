@@ -10,8 +10,8 @@
 #include <stdio.h>
 #include <string.h>
 
-typedef struct { const char *id, *code, *levels, *prefix, *desc; } err_code_t;
-#define X(ID, code, levels, prefix, desc) { #ID, code, levels, prefix, desc },
+typedef struct { const char *id, *code, *levels; int calls; const char *prefix, *desc; } err_code_t;
+#define X(ID, code, levels, calls, prefix, desc) { #ID, code, levels, calls, prefix, desc },
 static const err_code_t k_codes[] = {
 #include "dns_error_codes.h"
 };
@@ -19,7 +19,7 @@ static const err_code_t k_codes[] = {
 #define N_CODES (sizeof(k_codes) / sizeof(k_codes[0]))
 
 /* the IDs as an enum: one that is there twice does not compile */
-#define X(ID, code, levels, prefix, desc) ERR_##ID,
+#define X(ID, code, levels, calls, prefix, desc) ERR_##ID,
 enum {
 #include "dns_error_codes.h"
     ERR_COUNT
@@ -50,9 +50,9 @@ static bool code_form(const char *s) {
     return dots >= 1 && prev != '.' && prev != '-';
 }
 
-/* some of C E W D, in this order, each once */
+/* some of C E W, in this order, each once */
 static bool levels_form(const char *s) {
-    const char *all = "CEWD";
+    const char *all = "CEW";
     if (!*s) return false;
     for (; *s; s++) {
         const char *p = strchr(all, *s);
@@ -65,7 +65,7 @@ static bool levels_form(const char *s) {
 static void test_forms(void) {
     CHECK(code_form("zone.load.parse") && code_form("conf.reload.restart-needed"), "good codes");
     CHECK(!code_form("zone") && !code_form(".zone") && !code_form("zone.") && !code_form("zone..a") && !code_form("zone.-a") && !code_form("zone.A") && !code_form("zone.a b") && !code_form(""), "bad codes");
-    CHECK(levels_form("CEWD") && levels_form("EW") && !levels_form("") && !levels_form("WE") && !levels_form("EE") && !levels_form("N"), "levels");
+    CHECK(levels_form("CEW") && levels_form("EW") && !levels_form("") && !levels_form("D") && !levels_form("WE") && !levels_form("EE") && !levels_form("N"), "levels");
 }
 
 static void test_table(void) {
@@ -79,7 +79,8 @@ static void test_table(void) {
         CHECK(strcmp(id, c->id) == 0, "%s: the ID is %s, not %s", c->code, c->id, id);
         CHECK(code_form(c->code) && n <= 32, "%s: the form", c->code);
         CHECK(levels_form(c->levels), "%s: the levels '%s'", c->code, c->levels);
-        CHECK(isupper((unsigned char)c->prefix[0]) && c->prefix[strspn(c->prefix, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz ")] == '\0', "%s: the prefixes '%s'", c->code, c->prefix);
+        CHECK(c->calls >= 1, "%s: the number of calls", c->code);
+        CHECK(isalpha((unsigned char)c->prefix[0]) && c->prefix[strspn(c->prefix, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz ")] == '\0', "%s: the prefixes '%s'", c->code, c->prefix);
         CHECK(c->desc[0] && strlen(c->desc) <= 160 && !strchr(c->desc, '|'), "%s: the description", c->code);
         for (size_t j = 0; j < i; j++) CHECK(strcmp(c->code, k_codes[j].code) != 0, "%s is there twice", c->code);
         for (size_t j = 0; j < sizeof(k_karicheck) / sizeof(k_karicheck[0]); j++) CHECK(strcmp(c->code, k_karicheck[j]) != 0, "%s is a code of karicheck too", c->code);

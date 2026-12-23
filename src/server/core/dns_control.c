@@ -1908,7 +1908,8 @@ void *control_thread_func(void *arg) {
             if (cfg && strncmp(c->buf, "AUTH ", 5) == 0)
               auth_ok = ctrl_auth_match(cfg, c->challenge, c->buf + 5, c->key_name, sizeof(c->key_name), &c->perm);
             release_config_snapshot(cfg);
-            /* 0.7 M3: the result of the challenge, by the key's name only (never the secret, the challenge's HMAC or the line the client sent) */
+            /* 0.7 M3: the result of the challenge, by the key's name only (never the secret, the challenge's HMAC or the line the client sent).
+             * A failure is an error of the category general, as named's log_invalid() (bin/named/controlconf.c); logev_post() holds it to 20 lines a second */
             if (auth_ok) {
               logev_post(LOGC_SECURITY, 3, NULL, 0, "[Control] connection %d: authenticated with key \"%s\"", cfd, c->key_name);
               if (!ctl_send_all(cfd, "OK\n", 3)) {
@@ -1917,7 +1918,7 @@ void *control_thread_func(void *arg) {
               }
               c->state = CTRL_STATE_CMD_WAIT;
             } else {
-              logev_post(LOGC_SECURITY, 1, NULL, 0, "[Control] (ctl.auth) connection %d: authentication failed (%s); the connection is closed", cfd,
+              logev_post(LOGC_GENERAL, LOG_LVL_ERROR, NULL, 0, "[Control] (ctl.auth) connection %d: authentication failed (%s); the connection is closed", cfd,
                          strncmp(c->buf, "AUTH ", 5) != 0 ? "the first line is not AUTH" : "the answer to the challenge matches no key of the control channel");
               (void)ctl_send_all(cfd, "AUTH_FAILED\n", 12);
               free_ctrl_client(cfd);
@@ -2784,7 +2785,7 @@ void *control_thread_func(void *arg) {
                         else continue;
                     }
                     if (is_slave && have_primary) {
-                        /* 0.7 (D9): `[Zone] secondary-expired:` lines with stable event tokens (expired, still-expired, stale-limit, refreshed, summary) instead of the free-form line */
+                        /* 0.7 (D9): `[Zone] (zone.expired) secondary-expired:` lines with stable event tokens (expired, still-expired, stale-limit, refreshed, summary) instead of the free-form line */
                         xfr_expiry_entry(entry, active, now);
 
                         /* a request (a NOTIFY, karictl retransfer) that comes while a transfer runs stays set until the refresh after it takes it (BIND: DNS_ZONEFLG_NEEDREFRESH) */

@@ -3690,7 +3690,7 @@ static bool ren_delete(const char *view, const char *old, int64_t sid) {
   if (reg_delete(view, old, sid) >= 0) return true;
   atomic_fetch_add(&G.wt_errors, 1);
   if (dns_said_once_per(&G.last_err_log_ns[ERRC_RENAME], dns_mono_ns(), 5000000000ll))
-    syslog(LOG_ERR, "[Store] view '%s': the old name '%s' of a renamed zone could not be deleted; it stays, the entry fails and the next pass renames the zone again", view, old);
+    syslog(LOG_ERR, "[Store] (store.write) view '%s': the old name '%s' of a renamed zone could not be deleted; it stays, the entry fails and the next pass renames the zone again", view, old);
   return false;
 }
 
@@ -4840,7 +4840,7 @@ void db_recon_end(bool complete, uint64_t n_skipped, bool cursor_valid, uint64_t
   }
   if (pass_failed) {
     static _Atomic int64_t said;
-    if (db_store_entry_line(&said)) syslog(LOG_ERR, "[Store] view '%s': an entry of the pass could not be recorded in the store (disk full, an I/O error, or no memory): NOTHING IS SWEPT and no cursor is kept; the zones keep being served and the next pass (at the next start, or `karictl reload`) starts again", view);
+    if (db_store_entry_line(&said)) syslog(LOG_ERR, "[Store] (store.write) view '%s': an entry of the pass could not be recorded in the store (disk full, an I/O error, or no memory): NOTHING IS SWEPT and no cursor is kept; the zones keep being served and the next pass (at the next start, or `karictl reload`) starts again", view);
     out->failed = true;
     goto done;
   }
@@ -4927,7 +4927,7 @@ void db_recon_end(bool complete, uint64_t n_skipped, bool cursor_valid, uint64_t
     out->deleted = deleted;
     if (nfail) {
       out->failed = true;
-      syslog(LOG_ERR, "[Store] view '%s': %llu zone(s) the database no longer lists could not be deleted from the store (disk full, an I/O error, or no memory): they stay, and the cursor is not kept so that the next pass deletes them", view, (unsigned long long)nfail);
+      syslog(LOG_ERR, "[Store] (store.write) view '%s': %llu zone(s) the database no longer lists could not be deleted from the store (disk full, an I/O error, or no memory): they stay, and the cursor is not kept so that the next pass deletes them", view, (unsigned long long)nfail);
     }
     rc_lock();
     RC.s.swept = deleted;
@@ -4941,7 +4941,7 @@ void db_recon_end(bool complete, uint64_t n_skipped, bool cursor_valid, uint64_t
     uint64_t ud = un_sweep(view, &ufail);
     if (ufail) {
       out->failed = true;
-      syslog(LOG_ERR, "[Store] view '%s': %llu zone(s) of the heap directory (names the store cannot hold) that the database no longer lists could not be deleted (no memory): they stay, "
+      syslog(LOG_ERR, "[Store] (store.write) view '%s': %llu zone(s) of the heap directory (names the store cannot hold) that the database no longer lists could not be deleted (no memory): they stay, "
                       "and the cursor is not kept so that the next pass deletes them", view, (unsigned long long)ufail);
     }
     if (ud) {

@@ -348,7 +348,7 @@ static void rt_end(const rt_item_t *it) {
   if (me->n_entries != RT.man_n) syslog(LOG_WARNING, "[DB] the manifest pass says %llu entries and the Backend saw %u", (unsigned long long)me->n_entries, RT.man_n);
   db_recon_end_t out;
   static _Atomic int64_t said;
-  if (RT.ch_failed && db_store_entry_line(&said)) syslog(LOG_ERR, "[DB] view '%s': an entry of the pass could not be recorded; the cursor is not kept, the zones are listed again (by the next start, or now and then while the disk has no room)", RT.vname);
+  if (RT.ch_failed && db_store_entry_line(&said)) syslog(LOG_ERR, "[DB] (store.write) view '%s': an entry of the pass could not be recorded; the cursor is not kept, the zones are listed again (by the next start, or now and then while the disk has no room)", RT.vname);
   db_recon_end(me->complete, me->n_skipped, me->cursor_valid && !RT.ch_failed, me->cursor, me->ident_len ? me->ident : NULL, me->ident_len, &out);
   db_recon_status_t st;
   db_recon_status(&st);

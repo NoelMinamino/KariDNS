@@ -7214,7 +7214,7 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
                 b_len = sizeof(struct sockaddr_in6);
               }
               if (b_len > 0 && bind(s, (struct sockaddr *)&bind_sa, b_len) < 0) {
-                syslog(LOG_WARNING, "[Frontend %d] Cannot bind the NOTIFY source address: %m; NOTIFY not sent", router_id);
+                syslog(LOG_WARNING, "[Frontend %d] (notify.failed) Cannot bind the NOTIFY source address: %m; NOTIFY not sent", router_id);
                 close(s);
                 continue;
               }
@@ -7887,7 +7887,7 @@ STATIC_TEST bool check_unix_socket_path(const char *path, const char *what) {
   struct sockaddr_un un;
   if (!path || strlen(path) < sizeof(un.sun_path))
     return true;
-  syslog(LOG_ERR, "[Config] Refusing to start: the %s '%.40s...' is %zu bytes long; a UNIX socket path holds at most %zu bytes (sun_path). "
+  syslog(LOG_ERR, "[Config] (start.config) Refusing to start: the %s '%.40s...' is %zu bytes long; a UNIX socket path holds at most %zu bytes (sun_path). "
          "Use a shorter name: a relative one is resolved against options { directory } or the directory karidns was started in.",
          what, path, strlen(path), sizeof(un.sun_path) - 1);
   return false;
@@ -7924,7 +7924,7 @@ STATIC_TEST bool validate_program_zone_users(server_config_t *cfg) {
         if (!cfg->allow_program_zones || !z->type || strcasecmp(z->type, "program") != 0) continue;
         char why[512];
         if (program_zone_guard_check(cfg, z, geteuid() == 0, core_ident_lookup, NULL, &live, why, sizeof(why)) != PROGRAM_GUARD_OK) {
-          syslog(LOG_ERR, "[Config] Refusing to start: zone '%s': %s", z->domain ? z->domain : "", why);
+          syslog(LOG_ERR, "[Config] (start.config) Refusing to start: zone '%s': %s", z->domain ? z->domain : "", why);
           return false;
         }
         continue;
@@ -7938,14 +7938,14 @@ STATIC_TEST bool validate_program_zone_users(server_config_t *cfg) {
        * as a start as root with no program-user is not run either (the manager, dns_plugin_sup.c) */
       char id_err[256];
       if (identity_names_root(zext(z)->program_user, NULL, id_err, sizeof(id_err))) {
-        syslog(LOG_ERR, "[Config] Refusing: zone '%s': program-user: %s", z->domain, id_err);
+        syslog(LOG_ERR, "[Config] (start.config) Refusing: zone '%s': program-user: %s", z->domain, id_err);
         return false;
       }
       if (geteuid() == 0)
         continue;
       if (found && puid == geteuid() && puid == getuid())
         continue;
-      syslog(LOG_ERR, "[Config] Refusing to start: zone '%s': program-user '%s' %s; a non-root "
+      syslog(LOG_ERR, "[Config] (start.config) Refusing to start: zone '%s': program-user '%s' %s; a non-root "
                       "process (uid %u) cannot switch to another user. Start karidns as root, or "
                       "set program-user to the user karidns runs as.",
              z->domain, zext(z)->program_user, found ? "differs from the running user" : "not found",
@@ -7996,7 +7996,7 @@ STATIC_TEST bool preflight_listen_ports(server_config_t *cfg) {
   }
   /* a configuration that selects no address (listen-on { none; } and the like) would start a server that answers nobody */
   if (cfg->listen_count == 0) {
-    syslog(LOG_ERR, "[Startup] Refusing to start: listen-on and listen-on-v6 select no address to listen on");
+    syslog(LOG_ERR, "[Startup] (start.config) Refusing to start: listen-on and listen-on-v6 select no address to listen on");
     return false;
   }
   return true;
@@ -8319,9 +8319,13 @@ int main(int argc, char **argv) {
    * localnets"). */
   aml_init_interfaces();
 
+  errno = 0;
   char *config_str = read_entire_file(g_config_path, NULL, NULL);
-  if (!config_str)
+  if (!config_str) {
+    const int e = errno;
+    syslog(LOG_ERR, "[Config] (start.config) Refusing to start: the configuration file '%s' cannot be read: %s", g_config_path, e ? strerror(e) : "it is no regular file, too large or has a NUL byte");
     return 1;
+  }
   /* 0.7.1: the messages of the parse (and of the checks up to the logging runtime) are kept and written once, when the `logging` statement of the file is in
    * force.  Every way out before that (a refused configuration, no memory in the parser) ends in exit(): klog_hold_exit() then writes them to syslog(3)
    * and standard error.  dns_diag() is the output of karicheck: the server's copy of each message is the log line. */
@@ -8330,6 +8334,7 @@ int main(int argc, char **argv) {
   klog_hold_begin(klog_category_for_message);
   if (parse_named_conf_ext(config_str, g_config_path, &g_config_db.config_a) != 0) {
     free(config_str);
+    syslog(LOG_ERR, "[Config] (start.config) Refusing to start: the configuration file '%s' has an error (the lines before this one; `karicheck conf` shows it too)", g_config_path);
     return 1;
   }
   free(config_str);
@@ -8337,7 +8342,7 @@ int main(int argc, char **argv) {
    * value as needing a restart.  Its sub-directories (zone files below it, $INCLUDE files) are reached through this fd afterwards. */
   config_pin_directory(g_config_db.config_a.directory);
   if (g_config_db.config_a.directory && !dir_fd_cache_add_root(g_config_db.config_a.directory)) {
-    syslog(LOG_ERR, "[Config] Refusing to start: options { directory \"%s\"; } cannot be opened: %s", g_config_db.config_a.directory,
+    syslog(LOG_ERR, "[Config] (start.config) Refusing to start: options { directory \"%s\"; } cannot be opened: %s", g_config_db.config_a.directory,
            strerror(errno));
     free_server_config_fields(&g_config_db.config_a);
     return 1;
@@ -8346,7 +8351,7 @@ int main(int argc, char **argv) {
    * the start-up checks and daemonize() (which no longer leaves the directory): a relative control-channel or dnstap socket path is then
    * looked for in the same place by the pre-flight check, bind() and connect().  A reload never changes directory. */
   if (g_config_db.config_a.directory && chdir(g_config_db.config_a.directory) != 0) {
-    syslog(LOG_ERR, "[Config] Refusing to start: cannot change to options { directory \"%s\"; }: %s", g_config_db.config_a.directory,
+    syslog(LOG_ERR, "[Config] (start.config) Refusing to start: cannot change to options { directory \"%s\"; }: %s", g_config_db.config_a.directory,
            strerror(errno));
     free_server_config_fields(&g_config_db.config_a);
     return 1;
@@ -8378,7 +8383,7 @@ int main(int argc, char **argv) {
       strcmp(effective_pid_file, "none") != 0 && effective_pid_file[0] != '\0' && g_startup_cwd[0] == '/') {
     int pn = snprintf(cli_pid_abs, sizeof(cli_pid_abs), "%s/%s", g_startup_cwd, effective_pid_file);
     if (pn < 0 || (size_t)pn >= sizeof(cli_pid_abs)) {
-      syslog(LOG_ERR, "[Config] Refusing to start: the PID file '%.64s' is %d bytes long once it is made absolute against the directory "
+      syslog(LOG_ERR, "[Config] (start.config) Refusing to start: the PID file '%.64s' is %d bytes long once it is made absolute against the directory "
              "karidns was started in (at most %zu); use a shorter path or an absolute one", effective_pid_file, pn, sizeof(cli_pid_abs) - 1);
       free_server_config_fields(&g_config_db.config_a);
       return 1;
@@ -8386,7 +8391,7 @@ int main(int argc, char **argv) {
     effective_pid_file = cli_pid_abs;
   }
   if (effective_pid_file && strlen(effective_pid_file) >= sizeof(g_pid_file_path)) {
-    syslog(LOG_ERR, "[Config] Refusing to start: the PID file path is %zu bytes long (at most %zu)", strlen(effective_pid_file),
+    syslog(LOG_ERR, "[Config] (start.config) Refusing to start: the PID file path is %zu bytes long (at most %zu)", strlen(effective_pid_file),
            sizeof(g_pid_file_path) - 1);
     free_server_config_fields(&g_config_db.config_a);
     return 1;
@@ -8445,7 +8450,7 @@ int main(int argc, char **argv) {
   {
     char db_err[512];
     if (!db_sup_init(&dbsup, &g_config_db.config_a, db_err, sizeof(db_err))) {
-      syslog(LOG_ERR, "[Config] Refusing to start: %s", db_err);
+      syslog(LOG_ERR, "[Config] (start.config) Refusing to start: %s", db_err);
       free_server_config_fields(&g_config_db.config_a);
       return 1;
     }
@@ -8566,9 +8571,10 @@ int main(int argc, char **argv) {
     if (pid_dir_fd >= 0) close(pid_dir_fd);
     if (g_pid_fd < 0) {
       if (errno == ELOOP) {
-        syslog(LOG_ERR, "Refusing to open pidfile %s: path is a symlink (possible attack)", effective_pid_file);
+        syslog(LOG_ERR, "[Startup] (start.directory) Refusing to open pidfile %s: path is a symlink (possible attack)", effective_pid_file);
+      } else {
+        syslog(LOG_ERR, "[Startup] (start.directory) Failed to open pidfile %s: %s", effective_pid_file, strerror(errno));
       }
-      syslog(LOG_ERR, "Failed to open pidfile %s: %s", effective_pid_file, strerror(errno));
       cleanup_pid_file();
       free_server_config_fields(&g_config_db.config_a);
       log_startup_refused();
@@ -8694,7 +8700,7 @@ int main(int argc, char **argv) {
                             g_config_db.config_a.control.socket_path :
                             "/var/run/karidns/control.sock";
     if (strlen(sock_path) >= sizeof(un.sun_path)) {
-      syslog(LOG_ERR, "Control socket path too long (max %zu bytes): %s", sizeof(un.sun_path) - 1, sock_path);
+      syslog(LOG_ERR, "[Startup] (start.control-socket) Control socket path too long (max %zu bytes): %s", sizeof(un.sun_path) - 1, sock_path);
       cleanup_pid_file();
       free_server_config_fields(&g_config_db.config_a);
       log_startup_refused();
@@ -9227,6 +9233,9 @@ int main(int argc, char **argv) {
           child_exit_code = 0;
         }
       }
+    } else if (g_config_db.config_a.restart_on_crash && !g_supervisor_should_exit && !watch.stopped && (watch.killed || (watch.crashed && gave_up))) {
+      syslog(LOG_CRIT, "[Manager] (proc.restart.gave-up) restart-on-crash: no restart %s: the server stays down",
+             watch.killed ? "after a SIGKILL (kill -9, or the kernel when memory runs out)" : "while a process of the server that does not end holds the sockets");
     }
     cleanup_pid_file();
     exit(child_exit_code);

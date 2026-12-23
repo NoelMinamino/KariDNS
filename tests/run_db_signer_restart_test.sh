@@ -272,7 +272,7 @@ run_mode() {   # run_mode on|none
     wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "...and the zone waits again" || { fail "sg.test does not wait after the loader's restart"; dbst | sed 's/^/         /'; }
     [ "$1" = none ] && { dbst sg.test | grep -q "the version in memory (held there) keeps serving" && pass "no store: dbstatus sg.test: held in memory" || { fail "no store: dbstatus sg.test"; dbst sg.test | sed 's/^/         /'; }; }
     echo "== store $1: R4 a signer that keeps a zone waiting is said"
-    kari_wait_log "$LOG" "zone(s) have waited for karidns-signer for more than 2 s (the longest: sg.test" 10 && pass "a WARNING names the zone that waits too long" || { fail "no WARNING about the signer that keeps sg.test waiting"; grep -i signer "$LOG" | tail -5 | sed 's/^/         /'; }
+    kari_wait_log "$LOG" "\[DB\] (db.signer.stuck) .* zone(s) have waited for karidns-signer for more than 2 s (the longest: sg.test" 10 && pass "a WARNING names the zone that waits too long" || { fail "no WARNING about the signer that keeps sg.test waiting"; grep -i signer "$LOG" | tail -5 | sed 's/^/         /'; }
     signed sg.test 3
     $KCTL reload sg.test > /dev/null 2>&1
     wait_ans www.sg.test 192.0.2.22 10 && pass "signed and reloaded: the new version is served" || fail "after the reload: got '$(qa www.sg.test)'"

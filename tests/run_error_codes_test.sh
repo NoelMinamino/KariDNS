@@ -4,7 +4,7 @@
 # 1. The table, the calls in src/ and docs/errors.md agree (tests/check_error_codes.pl), and the check finds each kind of difference in a copy.
 # 2. A running server writes the codes for real failures: zone files (a syntax error, a missing file, max-records), the start (a second instance, a
 #    port in use, a log file, the user, a store that is no directory), a reload, a wrong control key, a dead primary, a wrong TSIG secret, a NOTIFY nobody takes.
-# 3. A crash with restart-on-crash; an ordinary stop writes no code.
+# 3. A crash with restart-on-crash; an ordinary stop writes no code; no restart after a SIGKILL, and the log says so.
 # 4. Needs root, karidns-dbloader (SQLite3 driver) and the sqlite3 tool: a zone of the database that is refused, a database that cannot be read.
 # Every code the servers wrote is one of the table.
 # Part 1 runs everywhere, the others on FreeBSD (root or not).  About 30 seconds.
@@ -61,6 +61,18 @@ mutant "a code without a prefix" src/server/core/dns_control.c 's/"\[Control\] \
 mutant "a code no call uses" src/server/core/dns_control.c 's/\(alert\.raised\) //' "alert.raised: no call in src/ writes it"
 mutant "a code twice in the table" $H '$_ .= $_ if /^X \(XFR_TSIG/' "(xfr.tsig): code used twice"
 mutant "an ID that is not the name" $H 's/^X \(XFR_TSIG,/X (XFR_KEY,/' "it must be XFR_TSIG"
+M=src/server/core/dns_snapshot_rcu.c
+mutant "a code with an underscore" $M 's/\(zone\.load\.parse\) Missing SOA/(zone.load_parse) Missing SOA/' "a malformed code"
+mutant "a code with a capital" $M 's/\(zone\.load\.parse\) Missing SOA/(zone.load.Parse) Missing SOA/' "a malformed code"
+mutant "a code without a dot" $M 's/\(zone\.load\.parse\) Missing SOA/(zoneparse) Missing SOA/' "a malformed code"
+mutant "no blank after a code" $M 's/\(zone\.load\.parse\) Missing SOA/(zone.load.parse)Missing SOA/' "a malformed code"
+mutant "two blanks before a code" $M 's/\] \(zone\.load\.parse\) Missing SOA/]  (zone.load.parse) Missing SOA/' "a malformed code"
+mutant "two blanks after a code" $M 's/\(zone\.load\.parse\) Missing SOA/(zone.load.parse)  Missing SOA/' "a malformed code"
+mutant "a code lost at one of its calls" $M 's/\(zone\.load\.parse\) Missing SOA/Missing SOA/' "zone.load.parse: 6 calls in src/, the table says 7"
+mutant "a malformed code in the store" src/server/store/dns_store.c 's/"\(store\.write\) store: the index/"(store_write) store: the index/' "a malformed code"
+mutant "a malformed code in the loader" src/db/karidns_dbloader.c 's/server_code\("\(db\.signer\.stuck\) "\)/server_code("(db.signer.stuck)")/' "a malformed code"
+mutant "a malformed code in a quoted line" docs/karidns.md 's/\(xfr\.failed\)/(xfr_failed)/' "docs/karidns.md: quotes (xfr_failed)"
+mutant "a quoted line without its code" docs/karidns.md 's/\(db\.queries\.dropped\) 120/120/' "without its code (db.queries.dropped)"
 mutant "an unknown area" $H 's/^X \(XFR_TSIG, "xfr/X (AXFR_TSIG, "axfr/' "(axfr.tsig): not '<area>.<subject>"
 mutant "an entry of another form" $H 's/"\)$/" )/ if /^X \(XFR_TSIG/' "not in the form X (ID"
 mutant "a code of karicheck" $H 's/^X \(XFR_TSIG, "xfr\.tsig"/X (ZONE_SOA_MISSING, "zone.soa.missing"/; ' "is a code of karicheck too"
@@ -128,13 +140,17 @@ has "the summary of the start" "$L" "^general: error: \[Startup\] (zone\.load\.f
 has "a primary that is not there" "$L" "^xfer-in: error: \[AXFR\] (xfr\.failed) Failed to transfer zone dead\.test" 20
 has "another TSIG secret" "$L" "^xfer-in: [a-z]*: \[AXFR\] (xfr\.tsig) .*key\.test" 20
 "$ROOT/karictl" -t 10 -s "$T/a.sock" -f "$T/bad.key" status > /dev/null 2>&1 && bad "a wrong control key was taken" || ok "a wrong control key is refused"
-has "a wrong control key" "$L" "^security: debug 1: \[Control\] (ctl\.auth) connection"
+has "a wrong control key" "$L" "^general: error: \[Control\] (ctl\.auth) connection"
 ctl notify good.test > /dev/null
 has "a NOTIFY nobody takes" "$L" "^notify: warning: \[Notify\] (notify\.failed) .*good\.test" 30
 cp "$T/a.conf" "$T/a.good"
 sed "s/port $PA;/port $PC;/" "$T/a.good" > "$T/a.conf"; ctl reload > /dev/null
 has "a reload with another port" "$L" "^config: warning: \[Config\] (conf\.reload\.restart-needed) .*port"
 has "the summary of the reload" "$L" "^config: error: \[Config\] (zone\.load\.failed) Configuration reloaded, but 3 zone(s)"
+{ zone; echo 'bad IN A 192.0.2.999'; } > "$T/good.zone"; cp "$T/a.good" "$T/a.conf"; ctl reload > /dev/null
+has "the summary of a reload that breaks a zone in service" "$L" "^config: error: \[Config\] (zone\.load\.failed) Configuration reloaded, but 4 zone(s)"
+answers "$PA" www.good.test && ok "that zone answers with its old version" || bad "good.test does not answer after a reload of a broken file"
+zone > "$T/good.zone"; ctl reload > /dev/null
 echo 'options { nonsense yes; };' >> "$T/a.conf"; ctl reload > /dev/null
 has "a configuration with an error" "$L" "\[Config\] (conf\.reload\.failed) Failed to reload"
 cp "$T/a.good" "$T/a.conf"
@@ -146,6 +162,9 @@ refused() {
     cat "$T/r.log" >> "$T/refused.log"
     [ $_rc != 0 ] && grep -q "\[$4\] ($1) " "$T/r.log" && ok "$2: $(grep "($1) " "$T/r.log" | head -1 | sed 's/^KariDNS [0-9]* - - //' | cut -c1-130)" || bad "$2: exit $_rc, no ($1)" "$(cat "$T/r.log")"
 }
+refused start.config "no configuration file" "$T/nofile.conf" Config
+echo 'options { nonsense yes; };' > "$T/c.conf"
+refused start.config "a mistake in the configuration" "$T/c.conf" Config
 refused start.running "a second instance" "$T/a.conf" Startup
 # (another program: two servers of one user may share a port, SO_REUSEPORT_LB)
 perl -MIO::Socket::INET -e 'my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => $ARGV[0], Proto => "tcp", Listen => 1) or die "port $ARGV[0]: $!\n"; sleep 120' "$PC" & HOLD=$!
@@ -157,6 +176,9 @@ a_conf "$T/c.conf" "$U pid-file none;" "$PC" "$T/c.sock" "$T/logs/adir"
 refused log.open "a log file that is a directory" "$T/c.conf" Logging
 if [ "$(id -u)" = 0 ]; then a_conf "$T/c.conf" "pid-file none;" "$PC" "$T/c.sock" "$T/logs/c.log"; else a_conf "$T/c.conf" 'user "root"; pid-file none;' "$PC" "$T/c.sock" "$T/logs/c.log"; fi
 refused start.identity "no user to run as" "$T/c.conf" Config
+ln -s "$T/nothing" "$T/run/link.pid"
+a_conf "$T/c.conf" "$U pid-file \"$T/run/link.pid\";" "$PC" "$T/c.sock" "$T/logs/c.log"
+refused start.directory "a PID file that is a symbolic link" "$T/c.conf" Startup
 if [ "$(id -u)" = 0 ]; then
     mkdir "$T/open"; chmod 777 "$T/open"
     a_conf "$T/c.conf" "$U pid-file \"$T/open/c.pid\";" "$PC" "$T/c.sock" "$T/logs/c.log"
@@ -188,6 +210,13 @@ wait_answers "$PB" www.key.test && ok "server B is back" || bad "server B did no
 n=$(grep -c '\] ([a-z]*\.' "$T/b.log")
 kill -TERM "$BSRV"
 gone "$BSRV" && [ "$(grep -c '\] ([a-z]*\.' "$T/b.log")" = "$n" ] && ok "an ordinary stop writes no code" || bad "the stop of server B" "$(tail "$T/b.log")"
+BSRV=""
+"$KARIDNS" -f -c "$T/b.conf" > "$T/b2.log" 2>&1 & BSRV=$!
+wait_answers "$PB" www.key.test || bad "server B does not start again" "$(tail "$T/b2.log")"
+R=""; i=0; while [ $i -lt 100 ] && ! R=$(router); do sleep 0.1; i=$((i + 1)); done
+[ -n "$R" ] && kill -KILL "$R" || bad "no router of server B"
+has "no restart after a SIGKILL" "$T/b2.log" "\[Manager\] (proc\.restart\.gave-up) restart-on-crash: no restart after a SIGKILL" 20
+gone "$BSRV" && ! grep -q "proc\.restart\.scheduled" "$T/b2.log" && ok "the server stays down" || bad "server B after the SIGKILL" "$(tail "$T/b2.log")"
 BSRV=""
 
 echo "=== 4. the database ==="

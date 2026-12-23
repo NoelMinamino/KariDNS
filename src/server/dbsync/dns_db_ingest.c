@@ -682,7 +682,7 @@ static bool limit_stream_rights(int fd) {
   cap_rights_t r;
   cap_rights_init(&r, CAP_READ, CAP_WRITE, CAP_EVENT);
   if (cap_rights_limit(fd, &r) != 0 && errno != ENOSYS) {
-    syslog(LOG_ERR, "[DB] cannot limit the rights of the loader stream: %s; the stream is not used", strerror(errno));
+    syslog(LOG_ERR, "[DB] (start.sandbox) cannot limit the rights of the loader stream: %s; the stream is not used", strerror(errno));
     return false;                 /* (a descriptor with all the rights of the sender's end is not kept) */
   }
   return true;
@@ -692,7 +692,7 @@ static bool limit_ctrl_rights(int fd) {
   cap_rights_t r;
   cap_rights_init(&r, CAP_RECV, CAP_EVENT);
   if (cap_rights_limit(fd, &r) != 0 && errno != ENOSYS) {
-    syslog(LOG_ERR, "[DB] cannot limit the rights of the loader control socket: %s", strerror(errno));
+    syslog(LOG_ERR, "[DB] (start.sandbox) cannot limit the rights of the loader control socket: %s", strerror(errno));
     return false;
   }
   return true;
@@ -3361,7 +3361,7 @@ static void on_zone_delete(ing_t *g, const kdb_msg_t *m) {
       syslog(LOG_NOTICE, "[DB] delete of zone '%s' (view %u, id %lld) ignored: not registered with that id",
              zd->name, (unsigned)zd->view, (long long)zd->source_id);
     } else {
-      syslog(LOG_ERR, "[DB] zone '%s' (view '%s') could not be deleted from the store; it stays", zd->name, vname);
+      syslog(LOG_ERR, "[DB] (store.write) zone '%s' (view '%s') could not be deleted from the store; it stays", zd->name, vname);
     }
   }
   send_zone_result(g, zd->view, zd->name, st, NULL);
@@ -3427,7 +3427,7 @@ static void on_batch_end(ing_t *g, const kdb_msg_t *m) {
   if (db_recon_noroom_take()) g->b_store_err = ENOSPC;   /* (an entry could not be recorded: without this the loader went past it, and a new zone or a change was not seen before a restart) */
   if (sr < 0) g->b_store_err = -sr;                     /* (else what a zone of the batch set: job_finish(), round 3) */
   if (sr < 0 && !(g->loader_feat & KDB_FEAT_BATCH_STATUS))
-    syslog(LOG_ERR, "[DB] batch %llu: the store could not record it (%s) and the loader cannot be told (it does not read BATCH_RESULT tag 7): it is read again only after a restart",
+    syslog(LOG_ERR, "[DB] (store.write) batch %llu: the store could not record it (%s) and the loader cannot be told (it does not read BATCH_RESULT tag 7): it is read again only after a restart",
            (unsigned long long)b->batch_id, strerror(-sr));
   bool k6_ended_now = false;                             /* 0.8 K6: the state of the start changes before `initial load complete` is written (whoever sees that line finds the gate open and the state ready) */
   if (g->batch_kind == KDB_BATCH_STARTUP) {
@@ -4319,7 +4319,7 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
         g->b_rejected++;
         atomic_fetch_add_explicit(&g_st.tot_rejected, 1, memory_order_relaxed);
         g->ch_failed = true;
-        syslog(LOG_ERR, "[DB] zone '%s' (view '%s', id %lld) could not be deleted from the store; it stays", e->has_name ? e->name : "?", vname, (long long)e->source_id);
+        syslog(LOG_ERR, "[DB] (store.write) zone '%s' (view '%s', id %lld) could not be deleted from the store; it stays", e->has_name ? e->name : "?", vname, (long long)e->source_id);
       } else {
         g->b_unchanged++;
       }
@@ -4351,7 +4351,7 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
   if (c->last) {                                           /* the drain is complete up to this cursor, and every entry is in the store: it may be made durable */
     static _Atomic int64_t said;
     if (g->ch_failed) {
-      if (db_store_entry_line(&said)) syslog(LOG_ERR, "[DB] view '%s': an entry of the changes could not be recorded; the cursor is not kept, the changes are read again (by the next start, or now and then while the disk has no room)", vname);
+      if (db_store_entry_line(&said)) syslog(LOG_ERR, "[DB] (store.write) view '%s': an entry of the changes could not be recorded; the cursor is not kept, the changes are read again (by the next start, or now and then while the disk has no room)", vname);
     } else db_recon_cursor_put(vname, c->cursor, c->ident_len ? c->ident : NULL, c->ident_len);
     g->ch_failed = false;
   }

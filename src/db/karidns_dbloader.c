@@ -1652,9 +1652,9 @@ static void sigw_stuck_check(struct lio *io) {
         vs->sigw_warned = now;
         char shown[100];
         clean_reason(vs->sigw[oi].name, shown, sizeof(shown));
-        lg(LOG_WARNING, "view '%s': %zu zone(s) have waited for karidns-signer for more than %lld s (the longest: %s, %lld s): the signer does not sign them; the version it signed last keeps "
+        lg(LOG_WARNING, "%sview '%s': %zu zone(s) have waited for karidns-signer for more than %lld s (the longest: %s, %lld s): the signer does not sign them; the version it signed last keeps "
                         "serving (check the signer: karidns_signer_monitor, its log; `signer-wait no;` serves changes unsigned)",
-           io->vnames[s], old, (long long)(g_sigw_stuck_ms / 1000), shown, (long long)((now - vs->sigw[oi].since) / 1000));
+           server_code("(db.signer.stuck) "), io->vnames[s], old, (long long)(g_sigw_stuck_ms / 1000), shown, (long long)((now - vs->sigw[oi].since) / 1000));
     }
 }
 

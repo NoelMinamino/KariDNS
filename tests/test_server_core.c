@@ -6979,7 +6979,7 @@ static void test_klog_site_rate(void) {
     for (int attempt = 0; attempt < 5; attempt++) {
         klog_sites_reset();
         t0 = time(NULL);
-        for (int i = 0; i < 25; i++) kdns_syslog(LOG_ERR, "[Worker] counted on the query path %d", i);
+        for (int i = 0; i < 25; i++) kdns_syslog(LOG_ERR, "[Plugin] (program.ended) a line of the query path that is counted, with its code %d", i);
         if (time(NULL) == t0) break;
         t0 = 0;
     }
@@ -6987,7 +6987,7 @@ static void test_klog_site_rate(void) {
     logev_set_thread_sink(NULL, NULL);
     klog_sites_flush((int64_t)t0 + 1);
     char *s = klog_slurp(p);
-    assert(strstr(s, "error: [Logging] 5 line(s) like \"[Worker] counted on the query path 0\" suppressed by the rate limit of 20 per second\n"));
+    assert(strstr(s, "error: [Logging] 5 line(s) like \"[Plugin] (program.ended) a line of the query path that is counted, with its code 0\" suppressed by the rate limit of 20 per second\n"));
     free(s);
     assert(klog_lines(p) == 2501);
     /* no drainer: a line of the query path is written at once (before the logger thread runs, after it ended) */

@@ -188,8 +188,9 @@ it, and \fBkarictl\fR shows it as \fBOK (restart needed for: ...)\fR.
 .IP \(bu 2
 A reload that cannot be applied (the file cannot be read, a configuration error,
 a log file that cannot be opened) keeps the running configuration. A reload
-whose zone files fail to load applies the configuration and serves SERVFAIL for
-those zones; the failed zones are logged. If readers of the previous
+whose zone files fail to load applies the configuration; a zone that was loaded
+before goes on answering with its old version, one that was never loaded answers
+SERVFAIL, and the failed zones are logged. If readers of the previous
 configuration are still active after 10 seconds, the reload is postponed and
 retried every second until it runs. \fBSIGHUP\fR signals that arrive while a
 reload is running are merged into one reload.
@@ -2270,10 +2271,10 @@ secondary). 2: the result of the prerequisites (RFC 2136 \[u00A7]3.2.5) and of
 the update section, the serial published.
 .TP 8
 \fBsecurity\fR
-1: a failed control channel authentication. 3: each TSIG check (key name,
-algorithm, view, result, Time Signed, Fudge and the difference to our clock),
-each server cookie taken or not (length, age, the number of the
-\fBcookie\-secret\fR that made it), a control connection authenticated.
+3: each TSIG check (key name, algorithm, view, result, Time Signed, Fudge and
+the difference to our clock), each server cookie taken or not (length, age, the
+number of the \fBcookie\-secret\fR that made it), a control connection
+authenticated.
 .TP 8
 \fBdatabase\fR
 1: each zone of a batch (installed, version taken with the data out of memory,
@@ -6026,27 +6027,27 @@ again or another server, as for a server that does not answer, and does not
 cache an error (\fBnot\-ready\-answer servfail;\fR answers these queries, and
 the ones whose \fBpark\-timeout\fR ran out, SERVFAIL + EDE 14 instead, as BIND;
 see the option). So that this is heard once and not once a query, the ingest
-thread writes at most one WARNING a minute: \fB[DB] 120 queries were not
-answered in the last 60 s: 35 reads of the database failed (the last: ...);
-store.park.drop.failed 100, store.lookup.drop.failed 20, store.park.drop.timeout
-0\fR (or \fBthe loader was not connected\fR), and one NOTICE when a read ends
-well again (\fB[DB] the database is read again\fR); the failure of a single
-fetch is a WARNING once a minute as well, the others go to the \fBdatabase\fR
-log category at level 2. Zone transfers (AXFR, IXFR) and UPDATE are not ordinary
-queries: the secondary or the updater gets SERVFAIL with Extended DNS Error 14,
-Not Ready (RFC 8914 4.15), an answer it can act on, as before. The zones whose
-bodies are wanted (a first fill, changed zones) are not marked as refused
-because of it, and need no reload: the server logs one WARNING for a view whose
-database is away (\fBthe database of view '...' cannot be read\fR: the reads of
-eight zones in a row failed, or nothing came from the loader for two minutes
-while zones were asked for, or nothing from this database for ten minutes while
-those of other views answered) and one NOTICE when it can be read again, and
-asks for the bodies then: the database is tried with one zone after 1 to 60
-seconds (a zone that gets no answer takes up to 30 seconds more, the next one is
-tried after it). The NOTICE comes with the first read that works, so a view of
-which nothing is wanted says it at the next one. An unlogged first fill does not
-wait for such a view: when only its zones are left to read for a minute, the
-store keeps its journal again.
+thread writes at most one WARNING a minute: \fB[DB] (db.queries.dropped) 120
+queries were not answered in the last 60 s: 35 reads of the database failed (the
+last: ...); store.park.drop.failed 100, store.lookup.drop.failed 20,
+store.park.drop.timeout 0\fR (or \fBthe loader was not connected\fR), and one
+NOTICE when a read ends well again (\fB[DB] the database is read again\fR); the
+failure of a single fetch is a WARNING once a minute as well, the others go to
+the \fBdatabase\fR log category at level 2. Zone transfers (AXFR, IXFR) and
+UPDATE are not ordinary queries: the secondary or the updater gets SERVFAIL with
+Extended DNS Error 14, Not Ready (RFC 8914 4.15), an answer it can act on, as
+before. The zones whose bodies are wanted (a first fill, changed zones) are not
+marked as refused because of it, and need no reload: the server logs one WARNING
+for a view whose database is away (\fBthe database of view '...' cannot be
+read\fR: the reads of eight zones in a row failed, or nothing came from the
+loader for two minutes while zones were asked for, or nothing from this database
+for ten minutes while those of other views answered) and one NOTICE when it can
+be read again, and asks for the bodies then: the database is tried with one zone
+after 1 to 60 seconds (a zone that gets no answer takes up to 30 seconds more,
+the next one is tried after it). The NOTICE comes with the first read that
+works, so a view of which nothing is wanted says it at the next one. An unlogged
+first fill does not wait for such a view: when only its zones are left to read
+for a minute, the store keeps its journal again.
 .PP
 \fBThe manifest pass: the reconcile thread and group commit.\fR The list of the
 zones that the loader sends (a pass: pages of up to 16,384 entries) is not
@@ -8547,12 +8548,13 @@ EXPIRE timer, so along such a chain stale data can be served longer than
 \fBsecondary\-stale\-max\fR (use \fBserve\-stale no\fR or a short
 \fBsecondary\-stale\-max\fR on a secondary that feeds such servers). While a
 secondary is expired the log has lines with the fixed prefix \fB[Zone]
-secondary\-expired:\fR and a stable event token (an interface for log monitors;
-the rest of the line may gain fields): \fBexpired\fR (WARNING, when the deadline
-passes, \fBexpired while stopped\fR at a restore), \fBstill\-expired\fR
-(WARNING, every hour), \fBstale\-limit\fR (ERROR, once, when
-\fBsecondary\-stale\-max\fR is reached), \fBrefreshed\fR (NOTICE, the first
-successful refresh after it), and \fBsummary\fR (WARNING, hourly, instead of the
+(zone.expired) secondary\-expired:\fR and a stable event token (an interface for
+log monitors; the rest of the line may gain fields): \fBexpired\fR (WARNING,
+when the deadline passes, \fBexpired while stopped\fR at a restore),
+\fBstill\-expired\fR (WARNING, every hour), \fBstale\-limit\fR (ERROR, once,
+when \fBsecondary\-stale\-max\fR is reached), \fBrefreshed\fR (NOTICE, the first
+successful refresh after it; \fB[Zone] secondary\-expired:\fR without the code,
+as the problem is over), and \fBsummary\fR (WARNING, hourly, instead of the
 per-zone hourly lines when more than 20 zones are expired). At most 20 event
 lines a minute; the others are counted in the next summary (\fBN event line(s)
 suppressed\fR).

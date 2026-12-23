@@ -281,7 +281,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
         uint32_t vrr;
         int vcount = catalog_count(img, version_txt, 16, &vrr);
         if (vcount > 1) {
-            syslog(LOG_ERR, "[Catalog] Zone '%s': '%s' has %d TXT records (RFC 9432 requires exactly 1); catalog zone is broken and will NOT be processed",
+            syslog(LOG_ERR, "[Catalog] (catalog.broken) Zone '%s': '%s' has %d TXT records (RFC 9432 requires exactly 1); catalog zone is broken and will NOT be processed",
                    catalog_entry->domain, version_txt, vcount);
             rcu_aux_read_unlock();
             return;
@@ -291,7 +291,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
     }
 
     if (!found_version) {
-        syslog(LOG_ERR, "[Catalog] Zone '%s' is missing '%s TXT \"2\"', aborting catalog update", catalog_entry->domain, version_txt);
+        syslog(LOG_ERR, "[Catalog] (catalog.broken) Zone '%s' is missing '%s TXT \"2\"', aborting catalog update", catalog_entry->domain, version_txt);
         rcu_aux_read_unlock();
         return;
     }
@@ -376,7 +376,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
         if (zone_image_rrset_next(img, nid, 12, zone_image_name_first_rr(img, nid)) != rr) continue;
         int count_for_this_name = catalog_count(img, rr_name, 12, NULL);
         if (count_for_this_name > 1) {
-            syslog(LOG_ERR, "[Catalog] Zone '%s': member node '%s' has %d PTR records (RFC 9432 requires exactly 1); catalog zone is broken and will NOT be processed",
+            syslog(LOG_ERR, "[Catalog] (catalog.broken) Zone '%s': member node '%s' has %d PTR records (RFC 9432 requires exactly 1); catalog zone is broken and will NOT be processed",
                    catalog_entry->domain, rr_name, count_for_this_name);
             catalog_broken = true;
         }
@@ -397,7 +397,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
         qsort(by_name, (size_t)new_desired_count, sizeof(*by_name), catalog_member_cmp);
         for (int a = 0; a + 1 < new_desired_count; a++) {
             if (strcasecmp(by_name[a]->domain, by_name[a + 1]->domain) == 0) {
-                syslog(LOG_ERR, "[Catalog] Zone '%s': member zone '%s' is referenced by both '%s' and '%s' labels; catalog zone is broken and will NOT be processed",
+                syslog(LOG_ERR, "[Catalog] (catalog.broken) Zone '%s': member zone '%s' is referenced by both '%s' and '%s' labels; catalog zone is broken and will NOT be processed",
                        catalog_entry->domain, by_name[a]->domain, by_name[a]->unique_id, by_name[a + 1]->unique_id);
                 catalog_broken = true;
                 break;
@@ -467,7 +467,7 @@ void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_confi
             if (!normalize_domain_fqdn_local(coo_rdata, new_desired[d].coo_target, sizeof(new_desired[d].coo_target)))
                 syslog(LOG_WARNING, "[Catalog] Zone '%s': coo target of member '%s' is too long. Ignoring it.", catalog_entry->domain, new_desired[d].domain);
         } else if (coo_count > 1) {
-            syslog(LOG_ERR, "[Catalog] Multiple coo PTR records found for member '%s' in catalog '%s'; catalog zone is broken and will NOT be processed", new_desired[d].domain, catalog_entry->domain);
+            syslog(LOG_ERR, "[Catalog] (catalog.broken) Multiple coo PTR records found for member '%s' in catalog '%s'; catalog zone is broken and will NOT be processed", new_desired[d].domain, catalog_entry->domain);
             free_catalog_desired_list(new_desired, new_desired_count);
             rcu_aux_read_unlock();
             return;

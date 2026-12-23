@@ -5120,7 +5120,7 @@ static void dx_note_error(store_t *s, dx_t *x, int r, const char *what) {
   atomic_fetch_add_explicit(&s->n_dx_spill_err, 1, memory_order_relaxed);
   x->retry_ms = st_now_ms() + 1000u;
   note_error(s, r);
-  st_log(s, 4, "store: the index delta could not write a run (%s: %s): the memtable stays in memory and the write is tried again in a second (store.index.delta.spill_errors)", what, strerror(-r));
+  st_log(s, 4, "(store.write) store: the index delta could not write a run (%s: %s): the memtable stays in memory and the write is tried again in a second (store.index.delta.spill_errors)", what, strerror(-r));
 }
 /* the spill of the oldest frozen memtable (the spill thread): 1 done, 0 nothing to do, < 0 failed (the memtable stays, tried again later) */
 static int dx_spill(store_t *s, dx_t *x) {

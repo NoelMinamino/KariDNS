@@ -142,7 +142,7 @@ static void test_text(void) {
     EQ(text(a, "state-file: none (not set), state-file: /var/db/acme/hot.list at_start=loaded, server-id s7, e.g. this, i.e. that... done."),
        "state-file: none (not set), state-file: /var/db/path-001/hot.list at_start=loaded, server-id server-id-001, e.g. this, i.e. that... done.");
     /* the error codes of the log lines are kept, what looks like one is a name (dns_error_codes.h) */
-#define X(ID, code, levels, prefix, desc) CHECK(kr_vocab_has(a, code), "%s is not kept", code);
+#define X(ID, code, levels, calls, prefix, desc) CHECK(kr_vocab_has(a, code), "%s is not kept", code);
 #include "dns_error_codes.h"
 #undef X
     EQ(text(a, "[Zone] (zone.load.parse) zone corp.test\n[Zone] (zone.load.acme) x\n"), "[Zone] (zone.load.parse) zone zone-001.example\n[Zone] (zone-009.example) x\n");

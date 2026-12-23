@@ -879,7 +879,7 @@ static void klog_sanitize(char *msg) {
  * was counted against is kept with the slot, so that the report says that limit, whoever writes it (the query logger thread, mostly). */
 #define KLOG_SITES 512                      /* (a power of two) */
 #define KLOG_SITE_PROBES 8
-#define KLOG_SITE_LABEL 64
+#define KLOG_SITE_LABEL 100
 #define KLOG_SITE_BUSY ((uintptr_t)1)
 typedef struct {
   _Atomic uintptr_t key;                    /* the format string, 0 = free, KLOG_SITE_BUSY = being taken */
@@ -960,7 +960,7 @@ static void klog_site_report(klog_site_t *s, uint32_t n, int level, bool query_p
   int cat = atomic_load_explicit(&s->cat, memory_order_relaxed);
   if (cat < 0 || cat >= LOGC_COUNT) cat = LOGC_GENERAL;
   char text[KLOG_MSG_MAX];
-  snprintf(text, sizeof(text), "[Logging] %u line(s) like \"%.60s\" suppressed by the rate limit of %u per second", (unsigned)n, label,
+  snprintf(text, sizeof(text), "[Logging] %u line(s) like \"%.96s\" suppressed by the rate limit of %u per second", (unsigned)n, label,
            (unsigned)atomic_load_explicit(&s->limit, memory_order_relaxed));
   klog_sanitize(text);
   if (query_path && klog_sink_post(cat, level, text)) return;

@@ -95,7 +95,7 @@ static const char k_vocab[] =
     "wire-cache-max-records worker-threads www xfer-in xfer-out yes zero-no-soa-ttl zero-no-soa-ttl-cache zone zone-directory zone-statistics "
     "zone-store zone-tcp-mss zone-tcp-sndbuf zone-tcp-window zone-udp-bufsize zoneload zonemd zonestatus zonesub "
     /* and the error codes of the log lines: with their dots they look like names */
-#define X(ID, code, levels, prefix, desc) code " "
+#define X(ID, code, levels, calls, prefix, desc) code " "
 #include "dns_error_codes.h"
 #undef X
     ;
