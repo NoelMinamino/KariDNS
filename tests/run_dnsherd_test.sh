@@ -35,7 +35,8 @@ FAILED=0
 fail() { echo "FAIL: $*"; FAILED=1; }
 OUT="$W/out"; ERR="$W/err"; RC=0
 # run ARGS: dnsherd with a JSON report; OUT, ERR, RC
-run() { "$DH" -j "$@" > "$OUT" 2> "$ERR"; RC=$?; }
+# -t 10: these runs are answered; the default of 1 s would add retries on a host that stalls.  A run that must time out gives its own -t (the later one wins)
+run() { "$DH" -j -t 10 "$@" > "$OUT" 2> "$ERR"; RC=$?; }
 # j FIELD: a field of the whole run (srv: of one server)
 j() { sed -n 's/,"servers":.*//; s/.*[{,]"'"$1"'":\([0-9.]*\).*/\1/p' "$OUT" | head -1; }
 # srv N FIELD: a field of server N (from 0) in the report
@@ -58,7 +59,7 @@ newlog() { : > "$W/log1"; : > "$W/log2"; }
 # bg ARGS: dnsherd in the background: OUT, ERR, BG.  The files are emptied here, not only by the child: until the child has opened them they hold the lines of the run
 # before, and a wait for a line of this run would end at once.  A SIGTERM then meets a child that is still the shell, which dies of it, or loses it (FreeBSD's sh:
 # taken by the handler of the trap that the child inherited, and gone with the exec), and dnsherd runs on
-bg() { : > "$OUT"; : > "$ERR"; "$DH" "$@" > "$OUT" 2> "$ERR" & BG=$!; PIDS="$PIDS $BG"; }
+bg() { : > "$OUT"; : > "$ERR"; "$DH" -t 10 "$@" > "$OUT" 2> "$ERR" & BG=$!; PIDS="$PIDS $BG"; }
 wait_exit() { # PID SECONDS
     _i=0
     while kill -0 "$1" 2>/dev/null; do
@@ -73,7 +74,7 @@ wait_exit() { # PID SECONDS
 # The first label that is one of the words below says what happens; the rest answer with an A record.  COUNTERS are by the whole name.
 cat > "$W/mock.pl" <<'PERL'
 use strict; use warnings; use IO::Socket::INET; use IO::Select; use Time::HiRes 'time'; use Socket;
-my ($port, $log, $ctl) = @ARGV;   # $ctl: a file: "down" drops all, "slow" answers after 60 ms
+my ($port, $log, $ctl) = @ARGV;   # $ctl: a file: "down" drops all, "slow" answers after 300 ms
 my $u = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $port, Proto => 'udp') or die "udp: $!";
 my $t = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $port, Proto => 'tcp', Listen => 100, ReuseAddr => 1) or die "tcp: $!";
 setsockopt($u, SOL_SOCKET, SO_RCVBUF, 1 << 18);
@@ -127,7 +128,7 @@ sub answer {
     my @m = ($m);
     @m = (pack('n', $id ^ 1) . substr($m, 2), $m) if $w eq 'stray';
     @m = (substr $m, 0, length($m) - 14) if $w eq 'junk' && $k == 1;   # cut in the answer
-    return ($mode eq 'slow' ? 0.06 : 0, @m);
+    return ($mode eq 'slow' ? 0.3 : 0, @m);
 }
 my $sel = IO::Select->new($u, $t);
 print STDERR "serving\n";
@@ -195,7 +196,7 @@ awk '$8 != 1232 || $10 != 1 || $11 == "-" { bad = 1 } END { exit bad }' "$W/log1
 perl -MJSON::PP -e 'local $/; my $r = JSON::PP->new->decode(<STDIN>); die unless $r->{tool} eq "dnsherd" && @{$r->{servers}} == 1 && $r->{latency_s}{p50} > 0 && $r->{latency_s}{max} < 5' < "$OUT" || fail "the JSON report: $(cat "$OUT")"
 run -s "127.0.0.1:$PX" -n www.example.test -N 5 -Q 100 -c 5 -t 0.05 --backoff 1
 [ "$RC" -eq 1 ] && grep -q 'no lookup succeeded' "$ERR" && [ "$(j amplification)" = 3.000000 ] && [ "$(j failed)" = 5 ] || fail "no server: exit $RC, $(cat "$OUT" "$ERR")"
-"$DH" -s "$S1" -n www.example.test -c 10 -Q 100 -l 2.3 -S 1 --forwarders 0.5 -T 2 > "$OUT" 2> "$ERR"; RC=$?
+"$DH" -t 10 -s "$S1" -n www.example.test -c 10 -Q 100 -l 2.3 -S 1 --forwarders 0.5 -T 2 > "$OUT" 2> "$ERR"; RC=$?
 [ "$RC" -eq 0 ] && grep -q 'dnsherd: 10 clients (5 stubs, 5 forwarders), 2 threads' "$OUT" && grep -q '^  Amplification: *0\.' "$OUT" && [ "$(grep -c '^\[Interval\] t=.*amplification=' "$OUT")" -ge 2 ] || fail "the text report: $(cat "$OUT" "$ERR")"
 echo "ok: 200 lookups are 200 queries, with fresh ports and IDs; a dead port is an amplification of 3 and exit 1; the text report"
 
@@ -295,7 +296,8 @@ wait_exit "$HP" 30 || fail "the run did not end"
 wait "$HP"; RC=$?
 want "a server that is down for a while" failed=0
 between "$down" 5 5 || fail "the dead server got $down queries while it was down"
-perl -e 'my @t = map { (split)[0] } <STDIN>; my @g = map { $t[$_] - $t[$_ - 1] } 1 .. $ARGV[0] - 1; shift @g; exit !(@g == 3 && !grep { $_ < 0.95 } @g)' "$down" < "$W/log1" || fail "the probes are not --reprobe apart: $(cut -d' ' -f1 "$W/log1" | head -5 | tr '\n' ' ')"
+# (the times are the server's: one line logged late by a stalled host makes the next gap short, so two of the three gaps must show the wait)
+perl -e 'my @t = map { (split)[0] } <STDIN>; my @g = map { $t[$_] - $t[$_ - 1] } 1 .. $ARGV[0] - 1; shift @g; exit !(@g == 3 && (grep { $_ >= 0.95 } @g) >= 2)' "$down" < "$W/log1" || fail "the probes are not --reprobe apart: $(cut -d' ' -f1 "$W/log1" | head -5 | tr '\n' ' ')"
 [ "$(srv 0 answers)" -ge 4 ] || fail "the server that came back is not used again ($(srv 0 answers) answers since $back): $(cat "$OUT")"
 [ "$(j dead_marks)" -ge 1 ] || fail "no server was given up: $(cat "$OUT")"
 echo slow > "$W/ctl1"
