@@ -1,0 +1,13 @@
+RUN
+arg=-d
+arg=q.txt
+arg=--tls
+arg=--tls-ca
+arg=ca.pem
+arg=--tls-sni
+arg=dns.example.test
+arg=--tls-min
+arg=1.3
+arg=+keepopen
+arg=--queries-per-conn
+arg=10

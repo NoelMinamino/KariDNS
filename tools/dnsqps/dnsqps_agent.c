@@ -30,6 +30,12 @@ int dq_result_put(dq_msgb_t *b, const dq_report_t *r) {
         dq_msgb_u64(b, "t_server_closes", c->server_closes); dq_msgb_u64(b, "t_short_reads", c->short_reads);
         dq_msgb_u64(b, "t_conn_sum", c->conn_sum_ns); dq_msgb_u64(b, "t_conn_cnt", c->conn_cnt); dq_msgb_u64(b, "t_conn_max", c->conn_max_ns);
     }
+    if (r->tls) {   /* (only a TLS run, in the same way; an agent without TLS refuses the option --tls) */
+        dq_msgb_u64(b, "tls", 1);
+        dq_msgb_u64(b, "tls_resume", r->tls_resume);
+        dq_msgb_u64(b, "tls_handshakes", c->tls_handshakes); dq_msgb_u64(b, "tls_resumed", c->tls_resumed); dq_msgb_u64(b, "tls_errors", c->tls_errors);
+        dq_msgb_u64(b, "tls_full_sum", c->tls_full_sum_ns); dq_msgb_u64(b, "tls_res_sum", c->tls_res_sum_ns); dq_msgb_u64(b, "tls_max", c->tls_max_ns);
+    }
     char rc[DQ_NRCODE * 21];
     size_t n = 0;
     for (int i = 0; i < DQ_NRCODE; i++) n += (size_t)snprintf(rc + n, sizeof rc - n, "%s%" PRIu64, i ? "," : "", c->rcode[i]);
@@ -63,7 +69,7 @@ int dq_result_get(const dq_msg_t *m, dq_report_t *r, char *err, size_t errlen) {
     const char *rc = dq_msg_get(m, "rc"), *io = dq_msg_get(m, "io"), *hb = dq_msg_get(m, "hb");
     if (!rc || !io || !hb || strlen(io) >= sizeof r->io_buf) { mset(err, errlen, "a result field is missing"); return -1; }
     if (!*io) { mset(err, errlen, "bad I/O path name"); return -1; }   /* (an empty one would print an empty name in the [Agent] line) */
-    for (const char *p = io; *p; p++)   /* tools#2: a path name (sendto, mmsg, tcp, netmap, xdp) is printed: nothing else is taken */
+    for (const char *p = io; *p; p++)   /* tools#2: a path name (sendto, mmsg, tcp, tls, netmap, xdp) is printed: nothing else is taken */
         if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '_' || *p == '-')) { mset(err, errlen, "bad I/O path name"); return -1; }
     uint64_t rsum = 0;
     for (int i = 0; i < DQ_NRCODE; i++) {
@@ -101,7 +107,17 @@ int dq_result_get(const dq_msg_t *m, dq_report_t *r, char *err, size_t errlen) {
             r->pipeline = (unsigned)(pv > 65535 ? 65535 : pv);
         }
     }
-    if (c->completed > c->sent || c->lost > c->sent || rsum != c->completed || c->truncated > c->completed || hcount > c->completed || (hcount && hmin > hmax)) {
+    if (dq_msg_get(m, "tls")) {   /* the TLS fields: all of them come with "tls" */
+        uint64_t tv = 0, rv = 0;
+        if (!dq_msg_u64(m, "tls", &tv) || !dq_msg_u64(m, "tls_resume", &rv) || !dq_msg_u64(m, "tls_handshakes", &c->tls_handshakes) || !dq_msg_u64(m, "tls_resumed", &c->tls_resumed) ||
+            !dq_msg_u64(m, "tls_errors", &c->tls_errors) || !dq_msg_sum(m, "tls_full_sum", &c->tls_full_sum_ns) || !dq_msg_sum(m, "tls_res_sum", &c->tls_res_sum_ns) || !dq_msg_u64(m, "tls_max", &c->tls_max_ns)) {
+            mset(err, errlen, "a TLS field of a result is missing or not a number");
+            return -1;
+        }
+        r->tls = tv != 0;
+        r->tls_resume = rv != 0;
+    }
+    if (c->completed > c->sent || c->tls_resumed > c->tls_handshakes || c->lost > c->sent || rsum != c->completed || c->truncated > c->completed || hcount > c->completed || (hcount && hmin > hmax)) {
         mset(err, errlen, "the counts of a result do not add up");
         return -1;
     }
@@ -333,6 +349,8 @@ int dq_controller(dq_cfg_t *c, int argc, char **argv, dq_run_fn run, atomic_bool
         rep.tcp = c->qo.tcp;   /* (the senders ran the controller's options: the report says what they did) */
         rep.keepopen = c->qo.keepopen;
         rep.pipeline = c->pipeline;
+        rep.tls = c->qo.tls;
+        rep.tls_resume = !c->tls_no_resume;
         snprintf(rep.server, sizeof rep.server, "%.200s:%d, %u senders", c->server, c->port, nsend);
         for (unsigned i = 0; i < x.n; i++) {
             const dq_report_t *r = &app.rep[i];
@@ -346,7 +364,7 @@ int dq_controller(dq_cfg_t *c, int argc, char **argv, dq_run_fn run, atomic_bool
         if (c->json) dq_print_json(stdout, &rep);
         else dq_print_text(stdout, &rep);
         fflush(stdout);
-        rcx = ((rep.c.sent > 0 || rep.c.connect_fails > 0) && rep.c.completed == 0) ? 1 : 0;
+        rcx = ((rep.c.sent > 0 || rep.c.connect_fails > 0 || rep.c.tls_errors > 0) && rep.c.completed == 0) ? 1 : 0;
         if (rcx) fprintf(stderr, "dnsqps: no answer at all (is the server up at %s:%d?)\n", c->server, c->port);
         goto done;
     }
