@@ -88,6 +88,24 @@ void zs_key_clear(zs_key_t *k) {
     memset(k, 0, sizeof(*k));
 }
 
+/* a key-signing key as BIND counts it (dnssec-signzone isksk()): the SEP flag, or named with -k (or what it was in the place it took: zs_key_replace()) */
+static bool key_is_ksk(const zs_key_t *k) { return !k->zsk_forced && ((k->flags & ZD_KEYFLAG_SEP) || k->ksk_forced); }
+
+void zs_key_replace(zs_key_t *nk, const zs_key_t *old) {
+    bool ksk = key_is_ksk(old) || nk->ksk_forced;
+    nk->ksk_forced = ksk;
+    nk->zsk_forced = !ksk;
+}
+
+/* RFC 4034 appendix B: a key tag is no name of a key, two keys can have the same one.  The same key is the same DNSKEY RDATA */
+static bool same_rdata(const uint8_t *a, size_t al, const uint8_t *b, size_t bl) { return al == bl && memcmp(a, b, al) == 0; }
+
+/* Is the key (alg, tag, RDATA) the key k of the key list?  BIND 9.20 has one key of an algorithm and key tag in its list (addkey(), loadexplicitkeys()), and so have we for the keys that are
+ * named by key files, whose names are the algorithm and the key tag; keys that come with their text (p->keys_distinct) are told apart by the keys themselves. */
+static bool in_list_as(const zs_params_t *p, const zs_key_t *k, uint8_t alg, uint16_t tag, const uint8_t *rd, size_t rl) {
+    return k->alg == alg && k->tag == tag && (!p->keys_distinct || same_rdata(k->dnskey, k->dnskey_len, rd, rl));
+}
+
 /* ------------------------------------------------------------------------------------------------------------- */
 /* serial                                                                                                          */
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -129,7 +147,8 @@ typedef struct {
     const char *fail;
 } zs_job_t;
 
-/* a key as the retention of the signatures of the input knows it (BIND's key list: the keys named, the keys of the DNSKEY RRset, the key files that signatures name) */
+/* a key as the retention of the signatures of the input knows it (BIND's key list: the keys named, the keys of the DNSKEY RRset, the key files that signatures name).  The first nkeys are the
+ * keys of the context, in their order */
 typedef struct {
     uint8_t alg;
     uint16_t tag, flags;
@@ -139,7 +158,8 @@ typedef struct {
     bool pubonly;              /* no private key: an "offline" key, its signatures are kept whatever they are */
     bool zone_key;             /* iszonekey(): the Zone Key bit */
     bool active_now;           /* dns_dnssec_keyactive() */
-    size_t key_idx;            /* a signing key: its index in keys */
+    const uint8_t *rd;         /* the DNSKEY RDATA (not owned) */
+    size_t rl;
 } zs_kn_t;
 
 typedef struct zs_ctx {
@@ -297,9 +317,9 @@ static zs_res_t *res_add(zs_job_t *j, size_t cap_hint, size_t *cap) {
     return &j->res[j->nres++];
 }
 
-/* The key an RRSIG of the input names (BIND keythatsigned(): the keys that are named or in the zone, else a key file of the key directory) */
-static const zs_kn_t *kn_find(const zs_ctx_t *c, uint8_t alg, uint16_t tag) {
-    for (size_t i = 0; i < c->nkn; i++)
+/* The first key an RRSIG of the input may name (BIND keythatsigned(): the keys that are named or in the zone, else a key file of the key directory), from the one at `from` on */
+static const zs_kn_t *kn_find(const zs_ctx_t *c, size_t from, uint8_t alg, uint16_t tag) {
+    for (size_t i = from; i < c->nkn; i++)
         if (c->kn[i].alg == alg && c->kn[i].tag == tag) return &c->kn[i];
     return NULL;
 }
@@ -318,6 +338,25 @@ static bool sig_verifies(zs_worker_t *w, const zs_job_t *j, const zs_kn_t *kn, c
     }
     size_t dl = zd_signed_data(w->buf, h, j->set, j->n);
     return dns_dnssec_verify(kn->pub, kn->alg, w->buf, dl, h->sig, h->sig_len) == 1;
+}
+
+/* The key that made an RRSIG of the input.  RFC 4034 appendix B: the key tag "is used to limit the possible candidate keys, but it does not uniquely identify a DNSKEY record"; RFC 4035 section 5.3.1: when more than one DNSKEY matches, each is
+ * tried.  With one key of the algorithm and key tag it is that key (whatever its state: what becomes of the signature is do_job()'s business).  With several (at most ZD_SAME_TAG_MAX are
+ * looked at) it is the one the signature verifies with.  When it verifies with none (the RRset has changed), it cannot be said whose it is: *drop is set when one of them signs (each
+ * signing key makes its signature anew), else it is a key that is offline, as with one key.
+ * (BIND 9.20 takes the first key of its list, whose signature it is or not: a good signature of the second key "failed to verify", and the first key signs once more.) */
+static const zs_kn_t *kn_owner(zs_worker_t *w, const zs_job_t *j, const zd_rrsig_t *h, bool *drop) {
+    const zs_ctx_t *c = w->c;
+    const zs_kn_t *first = kn_find(c, 0, h->alg, h->tag), *k = first;
+    *drop = false;
+    if (!first || !kn_find(c, (size_t)(first - c->kn) + 1, h->alg, h->tag)) return first;
+    bool signing = false;
+    for (unsigned n = 0; k && n < ZD_SAME_TAG_MAX; n++, k = kn_find(c, (size_t)(k - c->kn) + 1, h->alg, h->tag)) {
+        if (sig_verifies(w, j, k, h)) return k;
+        if (k->signing) signing = true;
+    }
+    *drop = signing;
+    return first;
 }
 
 /* a new signature of the RRset by the key (BIND signwithkey()): the validity, the jitter; false with j->fail set */
@@ -357,8 +396,6 @@ static bool sign_new(zs_worker_t *w, zs_job_t *j, const zs_key_t *k, size_t *rca
 /* BIND 9.20 dnssec-signzone signset(): each RRSIG of the input is kept or dropped by the key that made it (a key of the signing set: kept while it is good and not due, made again
  * otherwise; a key of the zone that does not sign: kept while it is good and not due, without a private key (offline) kept whatever it is; a key that is not known: kept while it is
  * not expired unless -R), then every signing key whose role covers the RRset and that has no signature left signs it. */
-static bool key_is_ksk(const zs_key_t *k);
-
 static void do_job(zs_worker_t *w, zs_job_t *j) {
     zs_ctx_t *c = w->c;
     if (!(j->flags & JF_SIGN)) return;
@@ -381,7 +418,8 @@ static void do_job(zs_worker_t *w, zs_job_t *j) {
         if (!zd_rrsig_parse(rd, rl, &h)) continue;
         bool future = zd_serial_gt(h.inception, now);
         bool apex_signer = h.signer_len == c->apex_len && zone_canon_name_wire_cmp(h.signer, h.signer_len, c->apex, c->apex_len) == 0;
-        const zs_kn_t *kn = apex_signer ? kn_find(c, h.alg, h.tag) : NULL;
+        bool unowned = false;                              /* of one of several keys with this key tag, and of none of them as the RRset is now */
+        const zs_kn_t *kn = apex_signer ? kn_owner(w, j, &h, &unowned) : NULL;
         bool expired = zd_serial_gt(now, h.expiration);
         bool refresh = zd_serial_gt(now + c->p->refresh, h.expiration);
         bool keep = false, resign = false;
@@ -393,6 +431,8 @@ static void do_job(zs_worker_t *w, zs_job_t *j) {
             /* dropped and not replaced: the private key of the signature is not to be found (BIND expecttofindkey()) */
         } else if (!kn || future) {
             keep = !expired && !c->p->remove_orphans;
+        } else if (unowned) {
+            /* dropped: every signing key that signs this RRset makes its signature below */
         } else if (!kn->active_now && c->p->remove_inactive) {
             keep = false;
         } else if (kn->signing) {
@@ -417,22 +457,20 @@ static void do_job(zs_worker_t *w, zs_job_t *j) {
             cd->used = 1;
             if (kn) signed_by[kn - c->kn] = true;
         } else if (resign) {
-            const zs_key_t *k = &c->keys[kn->key_idx];
+            const zs_key_t *k = &c->keys[kn - c->kn];
             if (!sign_new(w, j, k, &rcap)) break;
             signed_by[kn - c->kn] = true;
         }
     }
     for (size_t ki = 0; ki < nk && !j->fail; ki++) {
         const zs_key_t *k = &c->keys[kl[ki]];
-        const zs_kn_t *kn = kn_find(c, k->alg, k->tag);
-        if (kn && signed_by[kn - c->kn]) continue;
+        if (signed_by[kl[ki]]) continue;                    /* (the first keys of kn are the keys) */
         if (!dkset && k->meta.has_pred) {                  /* BIND signset(): a key that takes over from a key that signs this RRset does not sign it yet (dnssec-keygen -S) */
             bool have_pre_sig = false;
             for (size_t qi = 0; qi < c->nkeys; qi++) {
                 const zs_key_t *q = &c->keys[qi];
                 if (q->alg != k->alg || q->tag != k->meta.pred || !(c->p->mode == ZS_MODE_CSK || !key_is_ksk(q)) || !q->meta.has_succ || q->meta.succ != k->tag) continue;
-                const zs_kn_t *qn = kn_find(c, q->alg, q->tag);
-                if (qn && signed_by[qn - c->kn]) have_pre_sig = true;
+                if (signed_by[qi]) have_pre_sig = true;
             }
             if (have_pre_sig) continue;
         }
@@ -874,8 +912,6 @@ static bool find_apex_soa(zs_ctx_t *c) {
     return false;
 }
 
-/* a key-signing key as BIND counts it (dnssec-signzone isksk()): the SEP flag, or named with -k */
-static bool key_is_ksk(const zs_key_t *k) { return (k->flags & ZD_KEYFLAG_SEP) || k->ksk_forced; }
 /* BIND 9.20 is_zone_key() (dnssec.c): the Zone Key bit and not the bit beside it (DNS_KEYFLAG_OWNERMASK: RFC 2535 section 3.1.2, reserved in RFC 4034 section 2.1.1) */
 static bool zone_key_flags(unsigned fl) { return (fl & 0x0300u) == ZD_KEYFLAG_ZONE; }
 /* RFC 4034 section 6.3 over the RDATA of two DNSKEY RRs (zone_canon_rr_t *const *) */
@@ -1022,12 +1058,13 @@ static bool emit_dskeys(zs_ctx_t *c) {
         if (rl < 5 || rd[2] != 3) continue;
         uint16_t tag = dns_dnssec_key_tag(rd, rl);
         bool seen = false;
-        for (size_t j = 0; j < n; j++) if (l[j].alg == rd[3] && l[j].tag == tag) seen = true;
+        for (size_t j = 0; j < n; j++) if (l[j].alg == rd[3] && l[j].tag == tag && !c->p->keys_distinct) seen = true;
         unsigned fl = (unsigned)rd[0] << 8 | rd[1];
         if (seen || !zone_key_flags(fl) || !dns_dnssec_alg_bind_reads(rd[3])) continue;
         uint8_t *cr = canon + i * (size_t)CANON_MAX;
         const size_t cl = dns_dnssec_dnskey_bind_canon(rd, rl, cr, CANON_MAX);
-        if (cl == 0) continue;
+        for (size_t j = 0; j < n && c->p->keys_distinct; j++) if (same_rdata(l[j].rd, l[j].len, cr, cl)) seen = true;      /* (told apart by the keys: in_list_as()) */
+        if (cl == 0 || seen) continue;
         l[n].rd = cr; l[n].len = cl; l[n].alg = rd[3]; l[n].tag = tag; l[n].ksk = (fl & ZD_KEYFLAG_SEP) != 0; l[n].revoked = (fl & ZD_KEYFLAG_REVOKE) != 0;
         n++;
     }
@@ -1089,7 +1126,7 @@ static const char *sm_alg(unsigned a, char *buf, size_t cap) {
 
 /* "KSK", "ZSK" or "CSK": a key-signing key that is no zone-signing key (SEP flag set), a zone-signing key, or both (-k on a key without the SEP flag, a revoked zone-signing key) */
 static const char *sm_role(const zs_key_t *k) {
-    bool ksk = key_is_ksk(k), zsk = !(k->flags & ZD_KEYFLAG_SEP);
+    bool ksk = key_is_ksk(k), zsk = k->zsk_forced || !(k->flags & ZD_KEYFLAG_SEP);
     return ksk ? (zsk ? "CSK" : "KSK") : "ZSK";
 }
 
@@ -1307,7 +1344,7 @@ static bool zone_keys(zs_ctx_t *c, bool load) {
         if (!load || rl < 5 || rl > DNSSEC_DNSKEY_RDATA_MAX || rd[2] != 3 || !zone_key_flags(fl)) continue;      /* (a longer RDATA is no key of an algorithm) */
         uint16_t tag = dns_dnssec_key_tag(rd, rl);
         bool seen = false;
-        for (size_t j = 0; j < c->nown; j++) if (c->own[j].alg == rd[3] && c->own[j].tag == tag) seen = true;
+        for (size_t j = 0; j < c->nown; j++) if (in_list_as(c->p, &c->own[j], rd[3], tag, rd, rl)) seen = true;
         if (seen) continue;
         if (c->nown >= ZS_MAX_KEYS) {
             if (c->p->smart) { emsg(c->err, c->errlen, "more than %d keys in the DNSKEY RRset have a private key", ZS_MAX_KEYS); ok = false; }
@@ -1350,11 +1387,11 @@ static bool smart_keys(zs_ctx_t *c) {
     for (size_t i = 0; i < p->nkeys; i++) {
         const zs_key_t *e = &p->keys[i];
         size_t j;
-        for (j = 0; j < n; j++) if (L[j].k.tag == e->tag && L[j].k.alg == e->alg) break;
+        for (j = 0; j < n; j++) if (in_list_as(p, &L[j].k, e->alg, e->tag, e->dnskey, e->dnskey_len)) break;
+        zs_key_t nk = *e;
         if (j == n) { L[n].src = SM_USER; n++; }
-        bool ksk = L[j].k.ksk_forced;
-        L[j].k = *e;
-        L[j].k.ksk_forced = ksk || e->ksk_forced;
+        else zs_key_replace(&nk, &L[j].k);
+        L[j].k = nk;
         L[j].force_pub = L[j].force_sign = true;
     }
 
@@ -1462,8 +1499,11 @@ static bool setup_keys(zs_ctx_t *c) {
         for (size_t i = 0; i < c->nown; i++) c->kcopy[m++] = c->own[i];
         for (size_t i = 0; i < p->nkeys; i++) {
             size_t j;
-            for (j = 0; j < m; j++) if (c->kcopy[j].alg == p->keys[i].alg && c->kcopy[j].tag == p->keys[i].tag) break;
-            c->kcopy[j == m ? m++ : j] = p->keys[i];
+            for (j = 0; j < m; j++) if (in_list_as(p, &c->kcopy[j], p->keys[i].alg, p->keys[i].tag, p->keys[i].dnskey, p->keys[i].dnskey_len)) break;
+            zs_key_t nk = p->keys[i];
+            if (j == m) m++;
+            else zs_key_replace(&nk, &c->kcopy[j]);
+            c->kcopy[j] = nk;
         }
         c->keys = c->kcopy;
         c->nkeys = m;
@@ -1482,8 +1522,8 @@ static bool setup_keys(zs_ctx_t *c) {
     for (size_t i = 0; i < c->nkeys; i++) {
         const zs_key_t *k = &c->keys[i];
         for (size_t j = i + 1; j < c->nkeys && !p->smart; j++)
-            if (c->keys[j].alg == k->alg && c->keys[j].tag == k->tag) {
-                emsg(c->err, c->errlen, "two keys have the algorithm %u and the key tag %u", k->alg, k->tag);
+            if (same_rdata(c->keys[j].dnskey, c->keys[j].dnskey_len, k->dnskey, k->dnskey_len)) {      /* (two keys may have the same key tag; a key given twice would sign twice) */
+                emsg(c->err, c->errlen, "the key of algorithm %u with the key tag %u is given twice", k->alg, k->tag);
                 return false;
             }
         if (p->smart && !(k->flags & ZD_KEYFLAG_REVOKE) && key_is_ksk(k)) c->ksk_of_alg[k->alg] = true;         /* BIND have_ksk: every key of the list, published or not */
@@ -1494,14 +1534,28 @@ static bool setup_keys(zs_ctx_t *c) {
     }
     /* the DNSKEY RRset of the zone: BIND signs the one the input has (the keys named are not added to it) */
     if (c->n_dk_in == 0 && !(p->add_keys && c->nkeys)) { emsg(c->err, c->errlen, "failed to find keys at the zone apex: not found"); return false; }
+    const zone_canon_rr_t **o = dk_sorted(c);
+    if (!o) { emsg(c->err, c->errlen, "out of memory"); return false; }
     for (size_t i = 0; i < c->n_dk_in; i++) {
         size_t rl;
-        const uint8_t *rd = zd_rr_rdata(&c->dk_in[i], &rl);
+        const uint8_t *rd = zd_rr_rdata(o[i], &rl);
         if (rl < 5) continue;
         unsigned fl = (unsigned)rd[0] << 8 | rd[1];
         if (!(fl & ZD_KEYFLAG_SEP)) nonksk_in_zone = true;
-        if ((fl & ZD_KEYFLAG_ZONE) && !(fl & ZD_KEYFLAG_REVOKE) && (fl & ZD_KEYFLAG_SEP)) c->ksk_of_alg[rd[3]] = true;
+        if (!((fl & ZD_KEYFLAG_ZONE) && !(fl & ZD_KEYFLAG_REVOKE) && (fl & ZD_KEYFLAG_SEP)) || c->ksk_of_alg[rd[3]]) continue;
+        /* a key-signing key of the RRset counts when it is in the key list: not when another key with its key tag has its place there (in_list_as()) */
+        const uint16_t tag = dns_dnssec_key_tag(rd, rl);
+        bool taken = false;
+        for (size_t j = 0; j < c->nkeys && !taken; j++)
+            taken = (c->keys[j].published || p->smart) && in_list_as(p, &c->keys[j], rd[3], tag, rd, rl) && !same_rdata(c->keys[j].dnskey, c->keys[j].dnskey_len, rd, rl);
+        for (size_t j = 0; j < i && !taken && !p->keys_distinct; j++) {
+            size_t l;
+            const uint8_t *r = zd_rr_rdata(o[j], &l);
+            taken = l >= 5 && r[3] == rd[3] && zone_key_flags((unsigned)r[0] << 8 | r[1]) && !same_rdata(r, l, rd, rl) && dns_dnssec_key_tag(r, l) == tag;
+        }
+        if (!taken) c->ksk_of_alg[rd[3]] = true;
     }
+    free(o);
     /* BIND 9.20 dnssec-signzone warnifallksk(): the DNSKEY RRset has a key without the SEP flag, or -z says the flag is to be ignored (-k plays no part here) */
     if (!nonksk_in_zone && p->mode != ZS_MODE_CSK) {
         if (!p->no_check) { emsg(c->err, c->errlen, "No non-KSK DNSKEY found; supply a ZSK or use '-z'."); return false; }
@@ -1700,18 +1754,23 @@ static bool build_kn(zs_ctx_t *c) {
         zs_kn_t *n = &c->kn[c->nkn++];
         n->alg = k->alg; n->tag = k->tag; n->flags = k->flags; n->pub = k->pub;
         n->signing = k->active; n->published = k->published; n->pubonly = !k->pkey;
-        n->zone_key = (k->flags & ZD_KEYFLAG_ZONE) != 0; n->active_now = !k->inactive; n->key_idx = i;
+        n->zone_key = (k->flags & ZD_KEYFLAG_ZONE) != 0; n->active_now = !k->inactive; n->rd = k->dnskey; n->rl = k->dnskey_len;
     }
     for (size_t i = 0; i < c->n_dk_in; i++) {
         size_t rl;
         const uint8_t *rd = zd_rr_rdata(&c->dk_in[i], &rl);
-        if (rl < 5 || rd[2] != 3 || kn_find(c, rd[3], dns_dnssec_key_tag(rd, rl))) continue;
+        if (rl < 5 || rd[2] != 3) continue;
+        const uint16_t tag = dns_dnssec_key_tag(rd, rl);
+        bool known = false;                                      /* the key itself, not another one with its key tag */
+        unsigned same = 0;
+        for (const zs_kn_t *q = kn_find(c, 0, rd[3], tag); q && !known; q = kn_find(c, (size_t)(q - c->kn) + 1, rd[3], tag), same++) known = same_rdata(q->rd, q->rl, rd, rl);
+        if (known || same >= ZD_SAME_TAG_MAX) continue;
         char em[160];
         EVP_PKEY *pub = dns_dnssec_pubkey_from_dnskey(rd, rl, em, sizeof(em));
         if (!pub) continue;                                      /* a key that is not a key: the signatures that name it are orphans */
         c->kn_pub[c->nkn_pub++] = pub;
         zs_kn_t *n = &c->kn[c->nkn++];
-        n->alg = rd[3]; n->tag = dns_dnssec_key_tag(rd, rl); n->flags = (uint16_t)((unsigned)rd[0] << 8 | rd[1]); n->pub = pub;
+        n->alg = rd[3]; n->tag = tag; n->flags = (uint16_t)((unsigned)rd[0] << 8 | rd[1]); n->pub = pub; n->rd = rd; n->rl = rl;
         n->published = !c->p->smart; n->pubonly = true; n->zone_key = (n->flags & ZD_KEYFLAG_ZONE) != 0;
         /* a key that BIND has from the DNSKEY RRset alone has no timing metadata and is not active (dns_dnssec_keyactive(): -Q drops its signatures); with no key named, its key file was
          * read (loadzonekeys()): the metadata are those of the file */
@@ -1720,7 +1779,7 @@ static bool build_kn(zs_ctx_t *c) {
             uint8_t kr[DNSSEC_DNSKEY_RDATA_MAX];
             size_t krl = sizeof(kr);
             bool priv = false, act = false;
-            if (c->p->keyfind(c->p->keyfind_ud, n->alg, n->tag, kr, &krl, &priv, &act)) n->active_now = act;
+            if (c->p->keyfind(c->p->keyfind_ud, n->alg, n->tag, kr, &krl, &priv, &act) && same_rdata(kr, krl, rd, rl)) n->active_now = act;
         }
     }
     if (c->p->keyfind) {
@@ -1731,7 +1790,7 @@ static bool build_kn(zs_ctx_t *c) {
             size_t rl;
             const uint8_t *rd = zd_rr_rdata(c->cand[i].rr, &rl);
             zd_rrsig_t h;
-            if (!zd_rrsig_parse(rd, rl, &h) || (have_last && h.alg == last_alg && h.tag == last_tag) || kn_find(c, h.alg, h.tag)) continue;
+            if (!zd_rrsig_parse(rd, rl, &h) || (have_last && h.alg == last_alg && h.tag == last_tag) || kn_find(c, 0, h.alg, h.tag)) continue;
             last_alg = h.alg; last_tag = h.tag; have_last = true;       /* (the candidates are sorted by owner: the same key twice in a row is looked for once) */
             uint8_t kr[DNSSEC_DNSKEY_RDATA_MAX];
             size_t krl = sizeof(kr);

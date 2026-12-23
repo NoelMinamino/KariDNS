@@ -2074,21 +2074,22 @@ static bool load_named_key(const char *name, const char *dir, bool ksk, const ch
     if (!added) goto out;
     zs_key_t *nk = &g_keys[g_nkeys - 1];
     if (nk->dnskey_len != krl || memcmp(nk->dnskey, krd, krl) != 0) { snprintf(err, errlen, "cannot load dnskey %s: invalid private key", name); goto out; }
-    for (size_t i = 0; i < before; i++)                       /* a key that was named already: one key (BIND skips duplicates), a key-signing key when -k says so */
+    nk->ksk_forced = ksk;
+    nk->ttl = kttl;
+    dns_dnssec_keymeta_merge(&nk->meta, &kmeta);
+    nk->inactive = !dns_dnssec_keymeta_active(&nk->meta, g_now);
+    for (size_t i = 0; i < before; i++)                       /* a key with the algorithm and the key tag of a key named before takes its place (BIND: the last one is the key, the same one or not) */
         if (g_keys[i].alg == nk->alg && g_keys[i].tag == nk->tag) {
-            g_keys[i].ksk_forced |= ksk;
-            zs_key_clear(nk);
-            dns_dnssec_key_free(&g_pk[g_nkeys - 1]);
+            zs_key_replace(nk, &g_keys[i]);
+            zs_key_clear(&g_keys[i]);
+            dns_dnssec_key_free(&g_pk[i]);
+            g_keys[i] = *nk;
+            g_pk[i] = g_pk[g_nkeys - 1];
             g_nkeys--;
-            nk = NULL;
+            memset(&g_keys[g_nkeys], 0, sizeof(g_keys[g_nkeys]));
+            memset(&g_pk[g_nkeys], 0, sizeof(g_pk[g_nkeys]));
             break;
         }
-    if (nk) {
-        nk->ksk_forced = ksk;
-        nk->ttl = kttl;
-        dns_dnssec_keymeta_merge(&nk->meta, &kmeta);
-        nk->inactive = !dns_dnssec_keymeta_active(&nk->meta, g_now);
-    }
     ok = true;
 out:
     free(kp);
@@ -2557,6 +2558,7 @@ static int cmd_sign(int argc, char **argv) {
     /* BIND main(): loadzonekeys() before the keys named with -S or no key argument (-k keys only).  The keys of --keys-fd are keys named, as key arguments are: the
      * signer names its keys so, and the private keys of the other DNSKEYs of the zone are not looked for in the key directory */
     p.zone_keys_first = opt_S || (nkeyargs == 0 && keys_fd < 0);
+    p.keys_distinct = keys_fd >= 0;                            /* a key of the descriptor is its text, not the name of a file: two of them may have the same key tag */
     p.key_error = key_failed ? key_error : NULL;
     p.smart = opt_S;
     p.repo = g_repo;

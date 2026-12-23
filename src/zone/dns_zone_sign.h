@@ -40,6 +40,7 @@ typedef struct {
     bool active;               /* signs */
     bool inactive;             /* its timing metadata say it is no longer active (BIND dns_dnssec_keyactive() false): -Q drops its signatures */
     bool ksk_forced;           /* named with -k: a key-signing key whatever its flags say (BIND) */
+    bool zsk_forced;           /* a zone-signing key whatever its flags say: it took the place of one in the key list (zs_key_replace()) */
     bool published;            /* in the DNSKEY RRset (an active key is published too) */
     uint8_t dnskey[DNSSEC_DNSKEY_RDATA_MAX];
     size_t dnskey_len;
@@ -52,6 +53,9 @@ typedef struct {
 bool zs_key_init(zs_key_t *k, EVP_PKEY *priv, uint8_t alg, uint16_t flags, const uint8_t *dnskey, size_t dnskey_len, bool active, bool published,
                  char *err, size_t errlen);
 void zs_key_clear(zs_key_t *k);
+/* BIND 9.20 dnssec-signzone loadexplicitkeys(): a key named that has the algorithm and the key tag of a key of the key list takes its place there: the key is the new one, whether it is a
+ * key-signing key stays what the list had (or -k: nk->ksk_forced).  Sets the role of nk; the caller puts it in the place of old. */
+void zs_key_replace(zs_key_t *nk, const zs_key_t *old);
 
 /* BIND 9.20 dnssec-signzone: DEFAULT: the zone-signing keys sign every RRset and the key-signing keys sign the DNSKEY, CDS and CDNSKEY RRsets as well (a key-signing key is a key with the SEP flag or one named with -k); SPLIT (-x): the DNSKEY / CDS / CDNSKEY RRsets are signed by the
  * key-signing keys only (by a zone-signing key when no key-signing key of the algorithm exists); CSK (-z): the SEP flag is ignored, every key signs every RRset */
@@ -76,6 +80,9 @@ typedef struct {
     /* BIND 9.20 dnssec-signzone main() reads the keys of the DNSKEY RRset with their private keys (loadzonekeys(), keyload) before the keys named when no key is an argument
      * (only -k keys) or with -S: then they sign with the keys named (a key named that is one of them takes its place).  nkeys 0 is that too */
     bool zone_keys_first;
+    /* The keys named are told apart by the keys themselves: two of them, or one of them and a key of the zone, may have the same algorithm and key tag (RFC 4034 appendix B), and each signs.
+     * false: they are key files, which BIND 9.20 tells apart by algorithm and key tag: a key named takes the place of a key of the zone with its key tag (zs_key_replace()) */
+    bool keys_distinct;
     /* A key named that could not be read (BIND loadexplicitkeys(): fatal): the error of the run, at the point BIND reports it (after the keys of the DNSKEY RRset when they come first) */
     const char *key_error;
     zs_keyload_t keyload;
