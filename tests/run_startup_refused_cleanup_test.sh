@@ -83,7 +83,7 @@ EOF
     printf 'socket "%s/ctl.sock";\nkey "karictl" { algorithm hmac-sha256; secret "%s"; };\n' "$CTLDIR" "$SECRET" > "$T/$1.ctl"
     chmod 600 "$T/$1.ctl"
 }
-ctl() { "$BIN/karictl" -f "$T/$1.ctl" status 2>&1; }
+ctl() { "$BIN/karictl" -f "$T/$1.ctl" -t 5 status 2>&1; }
 # bounded OUT CMD...: a start that is to be refused, with its output in OUT and its exit status in RC; one that goes on (a server that runs:
 # the behaviour before 0.7 in case 6) is stopped after 30 s (RC 124) instead of holding the test
 bounded() {

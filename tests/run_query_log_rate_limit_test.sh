@@ -115,7 +115,7 @@ wait_log_stable() {
         [ "${_wl_n:-0}" = "$_wl_prev" ] && [ "${_wl_n:-0}" -gt 0 ] && return 0
         _wl_prev=${_wl_n:-0}; sleep 0.5; _wl_i=$((_wl_i + 1))
     done
-    return 0
+    echo "[FAIL] the log $1 is empty or still grows after 20 s"; exit 1
 }
 
 # max_per_second LOGFILE: the most lines the log has for one second of its time stamp (print-time yes: "02-Dec-2026 10:21:11.715 queries: ...")

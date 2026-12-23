@@ -305,7 +305,7 @@ alerts_in_log() { echo $(( $(count '\] (alert.raised) alert: ') - $(count '\] al
 t=0
 while :; do
     e1=$(alerts_in_log)
-    ctl stats > "$T/during.prom"
+    ctl -t 5 stats > "$T/during.prom"
     a1=$(getv 'karidns_alerts_active' "$T/during.prom")
     e2=$(alerts_in_log)
     { [ "$e1" = "$e2" ] && [ "${a1:-x}" = "$e2" ]; } && break

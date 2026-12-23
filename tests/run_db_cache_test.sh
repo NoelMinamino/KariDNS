@@ -173,7 +173,7 @@ if [ "${DB_STORE:-}" = on ]; then
     MAXRES=$(sed -n 's/.* resident=\([0-9]*\) retired=\([0-9]*\).*/\1/p' "$T/samples" | awk '{ if ($1 > m) m = $1 } END { print m + 0 }')
     [ "$NS" -gt 20 ] && [ "$MAXRES" -le $((LIMIT + SLACK)) ] && pass "the limit holds for the zones in memory: at most $MAXRES bytes resident under a limit of $LIMIT (slack $SLACK; resident + retired reached $MAXUSED)" || fail "the largest resident was $MAXRES bytes, limit $LIMIT + slack $SLACK ($NS samples)"
     RET=""; t=0
-    while kari_poll t 150; do RET=$($KCTL dbstatus 2>/dev/null | grep '^cache:' | sed -n 's/.* retired=\([0-9]*\).*/\1/p' | tail -1); [ "$RET" = "0" ] && break; sleep 0.2; t=$((t + 1)); done
+    while kari_poll t 150; do RET=$($KCTL -t 5 dbstatus 2>/dev/null | grep '^cache:' | sed -n 's/.* retired=\([0-9]*\).*/\1/p' | tail -1); [ "$RET" = "0" ] && break; sleep 0.2; t=$((t + 1)); done
     [ "$RET" = "0" ] && pass "the retired bytes were all freed after the load" || fail "retired=${RET:-?} 30 s after the load"
 else
     [ "$NS" -gt 20 ] && [ "$MAXUSED" -le $((LIMIT + SLACK)) ] && pass "the limit holds: at most $MAXUSED bytes under a limit of $LIMIT (slack $SLACK)" || fail "the largest use was $MAXUSED bytes, limit $LIMIT + slack $SLACK ($NS samples)"

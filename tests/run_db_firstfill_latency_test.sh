@@ -135,9 +135,9 @@ stop_srv() {
     kill -KILL "$SRV" 2>/dev/null
     SRV=""
 }
-sf() { $KA store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
+sf() { $KA -t 5 store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
 waitfor() { w=$1; shift; i=0; while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
-ctl_up() { $KA status > /dev/null 2>&1; }
+ctl_up() { $KA -t 5 status > /dev/null 2>&1; }
 stored_all() { [ "$(sf store.zones.stored)" -ge "$NZ" ] 2>/dev/null; }
 # store_diag: why a fill stopped short: the store's state and its space (a store with no room for images is degraded and stops filling), the file system, the last warning of the server
 store_diag() {
@@ -248,7 +248,7 @@ diag_start() {
     : > "$T/diag.samp"; : > "$T/diag.watch"
     (
         while :; do
-            st=$($KA store -k 2>/dev/null)
+            st=$($KA -t 5 store -k 2>/dev/null)
             line="t=$(( ($(now_ms) - T0) / 1000 ))"
             for k in $diag_keys; do
                 v=$(echo "$st" | sed -n "s/^$k=//p" | head -1)

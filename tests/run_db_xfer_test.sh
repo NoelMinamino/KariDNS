@@ -127,10 +127,10 @@ start_srv() {
     store_prefill
     sleep 1
 }
-stat() { $KCTL dbstatus 2>/dev/null | grep '^cache:' | sed -n "s/.* $1=\([0-9]*\).*/\1/p" | tail -1; }
+stat() { $KCTL -t 5 dbstatus 2>/dev/null | grep '^cache:' | sed -n "s/.* $1=\([0-9]*\).*/\1/p" | tail -1; }
 issued() { $KCTL dbstatus 2>/dev/null | grep '^fetch:' | sed -n 's/.* issued=\([0-9]*\).*/\1/p' | tail -1; }
 xstat() { $KCTL dbstatus 2>/dev/null | grep '^transfers of zones out of memory:' | sed -n "s/.* $1=\([0-9]*\).*/\1/p" | tail -1; }
-oom() { $KCTL dbstatus "$1" 2>/dev/null | grep -qE "out of memory|not in memory"; }       # oom ZONE: its data is out of memory
+oom() { $KCTL -t 5 dbstatus "$1" 2>/dev/null | grep -qE "out of memory|not in memory"; }       # oom ZONE: its data is out of memory
 q() { kari_dag_retry ./dag @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump +time=5 +tries=1 2>/dev/null | head -1; }
 wait_oom() {   # wait_oom ZONE SECONDS: the zone's data leaves memory (the cache manager)
     i=0; while kari_poll i $(($2 * 10)) $(($2 + 60)) && ! oom "$1"; do sleep 0.1; i=$((i + 1)); done
@@ -310,7 +310,7 @@ MAXUSED=0; MAXRES=0; MAXRET=0
 LIMIT=$((1024 * 1024))
 t=0
 while kari_poll t $((SECS * 5)) $((SECS + 60)); do
-    RR=$($KCTL dbstatus 2>/dev/null | grep '^cache:' | sed -n 's/.* resident=\([0-9]*\) retired=\([0-9]*\).*/\1 \2/p')
+    RR=$($KCTL -t 5 dbstatus 2>/dev/null | grep '^cache:' | sed -n 's/.* resident=\([0-9]*\) retired=\([0-9]*\).*/\1 \2/p')
     if [ -n "$RR" ]; then
         R1=${RR% *}; R2=${RR#* }
         [ "$R1" -gt "$MAXRES" ] && MAXRES=$R1

@@ -93,10 +93,10 @@ start_srv() {
 }
 conc() { $KCTL dbstatus 2>/dev/null | grep '^fetch:' | sed -n 's/.* concurrency=\([0-9]*\).*/\1/p' | tail -1; }
 q_one() { ./dag @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump +time=${2:-10} +tries=1 2>/dev/null | head -1; }
-shed() { $KCTL dbstatus 2>/dev/null | sed -n 's/.* shed=\([0-9]*\) .*/\1/p' | tail -1; }
+shed() { $KCTL -t 5 dbstatus 2>/dev/null | sed -n 's/.* shed=\([0-9]*\) .*/\1/p' | tail -1; }
 rate() { $KCTL dbstatus 2>/dev/null | grep '^fetch:' | sed -n 's/.* rate=\([^ ]*\) .*/\1/p' | tail -1; }
 rbr() { $KCTL dbstatus 2>/dev/null | grep '^fetch:' | sed -n 's/.* refused_by_rate=\([0-9]*\).*/\1/p' | tail -1; }
-fq() { $KCTL dbstatus 2>/dev/null | grep '^fetchq:' | tr ' ' '\n' | sed -n "s/^$1=\([0-9]*\).*/\1/p" | head -1; }   # a number of the fetchq: line
+fq() { $KCTL -t 5 dbstatus 2>/dev/null | grep '^fetchq:' | tr ' ' '\n' | sed -n "s/^$1=\([0-9]*\).*/\1/p" | head -1; }   # a number of the fetchq: line
 sattach() { $KCTL store -k 2>/dev/null | sed -n 's/^store\.attach\.count=//p'; }       # zones attached from the store since the start
 fq_hist() { $KCTL dbstatus 2>/dev/null | grep '^fetchq:' | tr ' ' '\n' | sed -n 's/^hist=//p' | tr ',' ' ' | awk '{ print $1 + $2 + $3 + $4 + $5 }'; }   # fetches installed, all buckets
 udp_burst() {   # udp_burst N: one query for www.<zone> of N zones, all sent at once over one UDP socket (no pause: more fetches are wanted than the table holds)
@@ -106,6 +106,7 @@ udp_burst() {   # udp_burst N: one query for www.<zone> of N zones, all sent at 
 }
 settle() {   # wait until no fetch is in flight (at most 15 s)
     i=0; while kari_poll i 300 && [ "$(fq in_flight)" != "0" ]; do sleep 0.1; i=$((i + 1)); done
+    [ "$(fq in_flight)" = "0" ] || { fail "fetches still in flight after 15 s: '$(fq in_flight)'"; return 1; }
 }
 wq_sum() { $KCTL ipcstats 2>/dev/null | sed -n 's/^ipcworker\.[0-9]*\.queries=//p' | awk '{ s += $1 } END { print s + 0 }'; }   # queries read by the workers
 iqd() { sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null || echo 0; }   # datagrams the loopback netisr IP queue dropped, host-wide

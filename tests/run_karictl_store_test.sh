@@ -77,7 +77,7 @@ echo "== starting karidns on port $PORT"
 SERVER_PID=$!
 i=0
 while kari_poll i 100; do
-    [ -S "$CTRL_SOCK" ] && ctl status > /dev/null 2>&1 && break
+    [ -S "$CTRL_SOCK" ] && ctl -t 5 status > /dev/null 2>&1 && break
     kill -0 "$SERVER_PID" 2>/dev/null || break
     sleep 0.3
     i=$((i + 1))
@@ -154,7 +154,7 @@ echo "== B. polling"
 n=0; same=1
 ctl store -k | sed 's/=.*//' > "$T/keys0.txt"
 while [ $n -lt 10 ]; do
-    ctl store -k | sed 's/=.*//' > "$T/keysN.txt"
+    ctl -t 5 store -k | sed 's/=.*//' > "$T/keysN.txt"
     cmp -s "$T/keys0.txt" "$T/keysN.txt" || same=0
     n=$((n + 1))
 done

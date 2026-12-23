@@ -53,8 +53,8 @@ echo "key \"karictl\" { algorithm hmac-sha256; secret \"$SECRET\"; };" > "$T/ctl
 chmod 600 "$T/ctl.conf"
 USER_OPT=""
 [ "$(id -u)" = "0" ] && USER_OPT="user \"nobody\"; group \"$(id -gn nobody 2>/dev/null || echo nobody)\";"
-ctl() { ./karictl -t 200 -s "$T/$1.sock" -f "$T/ctl.conf" "$2" ${3:-} 2>&1; }
-status_num() { ctl "$1" status | sed -n "s/^$2: \([0-9][0-9]*\).*/\1/p" | head -1; }
+ctl() { ./karictl -t 200 -s "$T/$1.sock" -f "$T/ctl.conf" "$2" ${3:-} ${4:-} 2>&1; }
+status_num() { ctl "$1" -t 5 status | sed -n "s/^$2: \([0-9][0-9]*\).*/\1/p" | head -1; }
 serial_of() { ./dag @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=${3:-10} +tries=2 2>/dev/null | awk '{print $3}' | head -1; }
 # timed NAME CMD: "<ms> <first line of the reply>"
 timed() { s=$1; shift; t0=$(now_ms); out=$(ctl "$s" "$@" | head -1); t1=$(now_ms); echo "$((t1 - t0)) $out"; }

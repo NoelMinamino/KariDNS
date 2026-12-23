@@ -92,12 +92,12 @@ start_srv() {
     "$KARIDNS" -c "$T/a.conf" -f > "$T/a.log" 2>&1 &
     SRV=$!
     s_end=$(($(date +%s) + 30))
-    while ! $KCTL status > /dev/null 2>&1; do
+    while ! $KCTL -t 5 status > /dev/null 2>&1; do
         if [ "$(date +%s)" -ge "$s_end" ] || ! kill -0 "$SRV" 2>/dev/null; then fail "the server did not start"; tail -n 20 "$T/a.log" | sed 's/^/         /'; exit 1; fi
         sleep 0.1
     done
 }
-key() { k_v=$($KCTL store -k 2>/dev/null | awk -F= -v k="$1" '$1 == k { print $2 }'); echo "${k_v:-0}"; }
+key() { k_v=$($KCTL -t 5 store -k 2>/dev/null | awk -F= -v k="$1" '$1 == k { print $2 }'); echo "${k_v:-0}"; }
 within() {   # within SECONDS COMMAND... : the command is run until it succeeds, for at most this time by the clock
     wi_end=$(($(date +%s) + $1)); shift
     until "$@"; do

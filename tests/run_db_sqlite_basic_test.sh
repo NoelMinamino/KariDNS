@@ -120,7 +120,7 @@ check_ans() {   # check_ans DESCRIPTION EXPECTED QNAME QTYPE
     [ "$got" = "$2" ] && pass "$1" || { fail "$1 (got '$got', want '$2')"; }
 }
 file_answers() { [ "$(ans www.file.test A)" = "192.0.2.80" ]; }
-dbst() { $KCTL dbstatus "$@" 2>&1; }
+dbst() { $KCTL -t 5 dbstatus "$@" 2>&1; }
 
 # ================================================================ start
 echo "== startup"

@@ -214,7 +214,7 @@ stays_ans() {   # stays_ans NAME EXPECTED SECONDS
     done
     return 0
 }
-dbst() { $KCTL dbstatus "$@" 2>&1; }
+dbst() { $KCTL -t 5 dbstatus "$@" 2>&1; }
 wait_dbst() {   # wait_dbst PATTERN SECONDS [ZONE]
     i=0
     while kari_poll i $(($2 * 10)) $(($2 + 60)); do dbst ${3:-} | grep -q -- "$1" && return 0; sleep 0.1; i=$((i + 1)); done

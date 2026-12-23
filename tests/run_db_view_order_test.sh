@@ -171,7 +171,7 @@ until_ok() {    # until_ok SECONDS COMMAND...
 }
 in_flight() { $KC dbstatus 2>/dev/null | grep -q '^fetchq: in_flight=[1-9]'; }
 ldr_up() { $KC dbstatus 2>/dev/null | grep -q '^lookup of names.*ready=yes'; }
-kv() { $KC store -k 2>/dev/null | sed -n "s/^$1=//p"; }
+kv() { $KC -t 5 store -k 2>/dev/null | sed -n "s/^$1=//p"; }
 filled() { [ "$(kv store.zones.stored)" = $((3 * NZ)) ]; }
 addr() { case "$1" in int) echo 127.0.0.1;; ext) echo ::1;; esac; }
 one() { ./dag "@$(addr "$1")" -p "$PORT" "$2" A +short +nohexdump +time=1 +tries=1 2>/dev/null 8>&- | grep -E '^[0-9.]+$' | head -1; }

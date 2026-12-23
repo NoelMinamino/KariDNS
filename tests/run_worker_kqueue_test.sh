@@ -106,7 +106,7 @@ EOF
     SERVER_PID=$!
     i=0
     while kari_poll i 150; do
-        ctl status >/dev/null 2>&1 && return 0
+        ctl -t 5 status >/dev/null 2>&1 && return 0
         kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.2
         i=$((i + 1))

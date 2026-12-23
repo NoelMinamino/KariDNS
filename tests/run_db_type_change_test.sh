@@ -94,14 +94,14 @@ start_s() {   # the log of this run is s.log (the one before is appended to s.al
     "$KARIDNS" -c "$T/s.conf" -f > "$T/s.log" 2>&1 &
     SRV=$!
     s_end=$(($(date +%s) + 20))
-    while ! $KCTL status > /dev/null 2>&1; do
+    while ! $KCTL -t 5 status > /dev/null 2>&1; do
         if [ "$(date +%s)" -ge "$s_end" ] || ! kill -0 "$SRV" 2>/dev/null; then fail "S did not start"; tail -n 20 "$T/s.log" | sed 's/^/         s: /'; exit 1; fi
         sleep 0.1
     done
 }
-zkey() { $KCTL store -k zone "$1" 2>/dev/null | awk -F= -v k="store.zone.$2" '$1 == k { print $2 }'; }   # zkey ZONE KEY: a figure of the zone's record
-zline() { $KCTL store -k zone "$1" 2>&1 | grep -E '^store\.zone\.(state|flags|serial|stamp_gen|attached|staged)=|^ERROR' | tr '\n' ' '; }
-key() { $KCTL store -k 2>/dev/null | awk -F= -v k="$1" '$1 == k { print $2 }'; }
+zkey() { $KCTL -t 5 store -k zone "$1" 2>/dev/null | awk -F= -v k="store.zone.$2" '$1 == k { print $2 }'; }   # zkey ZONE KEY: a figure of the zone's record
+zline() { $KCTL -t 5 store -k zone "$1" 2>&1 | grep -E '^store\.zone\.(state|flags|serial|stamp_gen|attached|staged)=|^ERROR' | tr '\n' ' '; }
+key() { $KCTL -t 5 store -k 2>/dev/null | awk -F= -v k="$1" '$1 == k { print $2 }'; }
 within() {   # within SECONDS COMMAND... : the command is run until it succeeds, for at most this time (by the clock: a command may take seconds itself)
     wi_end=$(($(date +%s) + $1)); shift
     until "$@"; do
@@ -121,7 +121,7 @@ looks() { [ "$(look "$2")" = "$1" ]; }                              # looks WANT
 wait_look() { within "$3" looks "$1" "$2"; }                        # wait_look WANT ZONE SECONDS
 stored_all() { [ "$(key store.zones.stored)" = "$NZ" ]; }
 change_over() { co_f=$(zkey "$1" flags); [ $((${co_f:-0} & 64)) -ne 0 ] && [ "$(zkey "$1" state)" = known ]; }     # change_over ZONE: its record is the memory of a secondary (STORE_F_NONSTORE, 64) and has lost the primary's image
-copy_is() { $KCTL zonestatus "$1" 2>&1 | grep -q "^Store: copy serial $2, "; }   # copy_is ZONE SERIAL
+copy_is() { $KCTL -t 5 zonestatus "$1" 2>&1 | grep -q "^Store: copy serial $2, "; }   # copy_is ZONE SERIAL
 # watch SECONDS ZONE... : every answer of the zones in this time is added to $T/seen.ZONE.  "none" counts as a wrong one (only()), so each query waits longer than a busy machine stands still (3 s were seen).  Each zone is asked by a loop of its own, so that one that does not answer does not keep the others from being asked.
 watch() {
     w_s=$1; shift
@@ -224,7 +224,7 @@ for z in c1.test k1.par.test; do
         || { fail "$z: no stored copy of serial 2026010110"; $KCTL zonestatus "$z" 2>&1 | sed 's/^/         /'; }
 done
 wait_look 192.0.2.61 c2.test 20 && pass "c2.test took the masters' AXFR of serial 100 (< 2026010110)" || { fail "c2.test: $(look c2.test), want 192.0.2.61"; slog "c2.test"; }
-within 20 copy_is c2.test 100 && pass "c2.test: the stored copy is the masters'" || { fail "c2.test: no stored copy of serial 100"; $KCTL zonestatus c2.test 2>&1 | sed 's/^/         /'; }
+within 20 copy_is c2.test 100 && pass "c2.test: the stored copy is the masters'" || { fail "c2.test: no stored copy of serial 100"; $KCTL -t 5 zonestatus c2.test 2>&1 | sed 's/^/         /'; }
 
 # ================================================================ 3. a restart, every master down
 echo "== 3. a restart with every master down"

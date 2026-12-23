@@ -114,7 +114,7 @@ resident_zones() {   # the numbers of the zones in memory, in order
     n=1
     while [ $n -le $NZ ]; do
         z="$(zn $n).test"
-        $KCTL dbstatus "$z" 2>/dev/null | grep -q "(the data is out of memory" || printf '%s ' "$n"
+        $KCTL -t 5 dbstatus "$z" 2>/dev/null | grep -q "(the data is out of memory" || printf '%s ' "$n"
         n=$((n + 1))
     done
 }
@@ -127,7 +127,7 @@ fix_state() { chown nobody "$ST" 2>/dev/null; chmod 600 "$ST" 2>/dev/null; }
 echo "== no memory-limit pressure: the hot list is written in the order of the frequencies"
 conf 256m "fetch-rate 5000;"
 start_srv
-waitfor 15 sh -c "./karictl -c $T/karictl.conf dbstatus 2>/dev/null | grep -q '^warm: received=1 '" && pass "the loader's (empty) WARM_LIST has arrived" || fail "warm line: $(dbs | grep '^warm:')"
+waitfor 15 sh -c "./karictl -c $T/karictl.conf -t 5 dbstatus 2>/dev/null | grep -q '^warm: received=1 '" && pass "the loader's (empty) WARM_LIST has arrived" || fail "warm line: $(dbs | grep '^warm:')"
 dbs | grep -q '^warm-before-serve: off' && pass "dbstatus: warm-before-serve is off by default" || fail "dbstatus shows no 'warm-before-serve: off'"
 dbs | grep -q '^state-file: .* at_start=missing' && pass "dbstatus: the state file did not exist at the start" || fail "dbstatus state-file line: $(dbs | grep '^state-file')"
 for line in '^zone directory: ' '^cache: limit=' '^residency: directory=' '^queries: answered=' '^warm: received=1 ' '^state-file: '; do
@@ -158,7 +158,7 @@ echo "== after a restart the zones are in memory before the first query"
 cp "$T/good.state" "$ST"; fix_state
 conf 256m "fetch-rate 5000;"
 start_srv
-waitfor 20 sh -c "[ \"\$(./karictl -c $T/karictl.conf dbstatus 2>/dev/null | grep '^warm:' | sed -n 's/.* loaded=\([0-9]*\).*/\1/p')\" = $NZ ]" && pass "the warm-up read all $NZ zones of the list" || fail "warm line: $(dbs | grep '^warm:')"
+waitfor 20 sh -c "[ \"\$(./karictl -c $T/karictl.conf -t 5 dbstatus 2>/dev/null | grep '^warm:' | sed -n 's/.* loaded=\([0-9]*\).*/\1/p')\" = $NZ ]" && pass "the warm-up read all $NZ zones of the list" || fail "warm line: $(dbs | grep '^warm:')"
 dbs | grep -q "^state-file: .* at_start=loaded ($NZ zones)" && pass "dbstatus: the state file was loaded at the start ($NZ zones)" || fail "state-file line: $(dbs | grep '^state-file')"
 M0=$(field cache misses)
 [ "$(q www.$(zn 1).test)" = "192.0.2.80" ] && [ "$(q www.$(zn 12).test)" = "192.0.2.80" ] && pass "the first queries are answered" || fail "no answer"
@@ -172,7 +172,7 @@ echo "== a small memory-limit: the warm-up stops at the high water mark, and the
 cp "$T/good.state" "$ST"; fix_state
 conf 1m "fetch-rate 5000;"
 start_srv
-waitfor 30 sh -c "./karictl -c $T/karictl.conf dbstatus 2>/dev/null | grep '^warm:' | grep -q 'received=1 .* pending=0 in_flight=0'" && pass "the warm-up is over" || fail "warm line: $(dbs | grep '^warm:')"
+waitfor 30 sh -c "./karictl -c $T/karictl.conf -t 5 dbstatus 2>/dev/null | grep '^warm:' | grep -q 'received=1 .* pending=0 in_flight=0'" && pass "the warm-up is over" || fail "warm line: $(dbs | grep '^warm:')"
 sleep 1
 R=$(resident_zones)
 K=$(echo $R | wc -w | tr -d ' ')
@@ -198,7 +198,7 @@ while [ $n -le $NZ ]; do
     ODD=$((ODD + KARI_ASK_ODD)); q "www.$(zn $n).test" > /dev/null; n=$((n + 1))
 done
 [ "$ok" = 1 ] && [ "$ODD" = 0 ] && pass "the zones that are out of memory are read on a query and answered (a refusal is SERVFAIL with EDE 14, and the query is asked again)" || fail "a zone that was out of memory got no answer (answered: $ok, other failures: $ODD)"
-waitfor 10 sh -c "[ \"\$(./karictl -c $T/karictl.conf dbstatus 2>/dev/null | grep '^cache:' | head -1 | sed -n 's/.* evictions=\([0-9]*\).*/\1/p')\" -ge 1 ]" && pass "the zones that queries brought in pushed memory over the limit: the manager took zones out ($(field cache evictions) evictions)" || fail "no eviction after queries for the other zones"
+waitfor 10 sh -c "[ \"\$(./karictl -c $T/karictl.conf -t 5 dbstatus 2>/dev/null | grep '^cache:' | head -1 | sed -n 's/.* evictions=\([0-9]*\).*/\1/p')\" -ge 1 ]" && pass "the zones that queries brought in pushed memory over the limit: the manager took zones out ($(field cache evictions) evictions)" || fail "no eviction after queries for the other zones"
 sleep 2
 R=$(resident_zones)
 echo "  zones in memory after queries for the others: $R"
@@ -234,7 +234,7 @@ grep -q "state file $ST cannot be read: .*NOT replaced" "$T/srv.log" && pass "th
 dbs | grep -q '^state-file: .* at_start=unreadable, ignored' && pass "dbstatus: unreadable, ignored" || fail "state-file line: $(dbs | grep '^state-file')"
 [ "$(q www.$(zn 3).test)" = "192.0.2.80" ] && pass "the server answers" || fail "no answer"
 n=5; while [ $n -gt 0 ]; do q "www.$(zn 3).test" > /dev/null; n=$((n - 1)); done
-waitfor 15 sh -c "[ \"\$(./karictl -c $T/karictl.conf dbstatus 2>/dev/null | grep '^state-file:' | sed -n 's/.* failed=\([0-9]*\).*/\1/p')\" -ge 1 ]" && pass "the loader acknowledged a hot list with 'failed' (it was not written)" || fail "state-file line: $(dbs | grep '^state-file')"
+waitfor 15 sh -c "[ \"\$(./karictl -c $T/karictl.conf -t 5 dbstatus 2>/dev/null | grep '^state-file:' | sed -n 's/.* failed=\([0-9]*\).*/\1/p')\" -ge 1 ]" && pass "the loader acknowledged a hot list with 'failed' (it was not written)" || fail "state-file line: $(dbs | grep '^state-file')"
 [ -L "$ST" ] && [ ! -e "$ST.tmp" ] && ! ls "$T/st" | grep -q tmp && cmp -s "$T/good.state" "$ST" && pass "the link is still there, nothing was renamed over it, no temporary file is left" || fail "the state file was replaced or a temporary file is left: $(ls -l "$T/st")"
 stop_srv
 rm -f "$ST"
@@ -246,7 +246,7 @@ if [ -n "$HOOKBIN" ]; then
     KSAVE=$KARIDNS; KARIDNS=$HOOKBIN
     start_srv
     KARIDNS=$KSAVE
-    waitfor 20 sh -c "[ \"\$(./karictl -c $T/karictl.conf dbstatus 2>/dev/null | grep '^warm:' | sed -n 's/.* loaded=\([0-9]*\).*/\1/p')\" = $NZ ]" && pass "the zones are warmed at the start" || fail "warm line: $(dbs | grep '^warm:')"
+    waitfor 20 sh -c "[ \"\$(./karictl -c $T/karictl.conf -t 5 dbstatus 2>/dev/null | grep '^warm:' | sed -n 's/.* loaded=\([0-9]*\).*/\1/p')\" = $NZ ]" && pass "the zones are warmed at the start" || fail "warm line: $(dbs | grep '^warm:')"
     for n in 1 2 3; do $KCTL evict "$(zn $n).test." 2>&1 | grep -q '^OK' || fail "evict $(zn $n)"; done
     sleep 1
     R=$(resident_zones)
@@ -256,7 +256,7 @@ if [ -n "$HOOKBIN" ]; then
     if [ -n "$LP" ]; then
         kill -9 "$LP"
         waitfor 20 sh -c "P=\$(pgrep -P $SRV -f 'karidns-dbloader -s 3' | head -1); [ -n \"\$P\" ] && [ \"\$P\" != \"$LP\" ]" && pass "the supervisor started a new loader" || fail "no new loader"
-        waitfor 20 sh -c "[ \"\$(./karictl -c $T/karictl.conf dbstatus 2>/dev/null | grep '^warm:' | sed -n 's/.* loaded=\([0-9]*\).*/\1/p')\" -ge $((NZ + 3)) ]" && pass "the warm-up read the three zones again" || fail "warm line: $(dbs | grep '^warm:')"
+        waitfor 20 sh -c "[ \"\$(./karictl -c $T/karictl.conf -t 5 dbstatus 2>/dev/null | grep '^warm:' | sed -n 's/.* loaded=\([0-9]*\).*/\1/p')\" -ge $((NZ + 3)) ]" && pass "the warm-up read the three zones again" || fail "warm line: $(dbs | grep '^warm:')"
         R=$(resident_zones)
         [ "$R" = "$(n=1; while [ $n -le $NZ ]; do printf '%s ' $n; n=$((n + 1)); done)" ] && pass "all $NZ zones are in memory again, without a query" || fail "in memory: $R"
     else
@@ -282,7 +282,7 @@ if [ -n "$HOOKBIN" ]; then
     LP=$(pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | head -1)
     if [ -n "$LP" ]; then
         kill -9 "$LP"
-        waitfor 30 sh -c "[ \"\$(./karictl -c $T/karictl.conf dbstatus 2>/dev/null | grep '^warm:' | sed -n 's/.* loaded=\([0-9]*\).*/\1/p')\" -gt $L0 ]" && pass "the second warm-up has started" || fail "warm line: $(dbs | grep '^warm:')"
+        waitfor 30 sh -c "[ \"\$(./karictl -c $T/karictl.conf -t 5 dbstatus 2>/dev/null | grep '^warm:' | sed -n 's/.* loaded=\([0-9]*\).*/\1/p')\" -gt $L0 ]" && pass "the second warm-up has started" || fail "warm line: $(dbs | grep '^warm:')"
         waitfor 30 warm_over && pass "the second warm-up is over" || fail "warm line: $(dbs | grep '^warm:')"
         sleep 1
         R2=$(resident_zones); K2=$(echo $R2 | wc -w | tr -d ' ')
@@ -302,7 +302,7 @@ echo "== warm-before-serve: the queries wait for the hot list (fetch-rate 1: abo
 cp "$T/good.state" "$ST"; fix_state
 conf 256m "fetch-rate 1; warm-before-serve 60;"
 start_bg
-waitfor 30 sh -c "./karictl -c $T/karictl.conf dbstatus >/dev/null 2>&1" && pass "karictl works while the queries are held" || fail "karictl does not answer"
+waitfor 30 sh -c "./karictl -c $T/karictl.conf -t 5 dbstatus >/dev/null 2>&1" && pass "karictl works while the queries are held" || fail "karictl does not answer"
 T0=$(now_s)
 ( a=$(./dag @127.0.0.1 -p "$PORT" "www.$(zn 1).test" A +short +nohexdump +time=70 +tries=1 2>/dev/null | head -1); echo "$(now_s) $a" > "$T/ans1" ) &
 QP=$!
@@ -332,7 +332,7 @@ stop_srv
 echo "== warm-before-serve: the time is up before the hot list is read"
 conf 256m "fetch-rate 1; warm-before-serve 3;"
 start_bg
-waitfor 30 sh -c "./karictl -c $T/karictl.conf dbstatus >/dev/null 2>&1" || fail "karictl does not answer"
+waitfor 30 sh -c "./karictl -c $T/karictl.conf -t 5 dbstatus >/dev/null 2>&1" || fail "karictl does not answer"
 T0=$(now_s)
 a=$(./dag @127.0.0.1 -p "$PORT" "www.$(zn 1).test" A +short +nohexdump +time=30 +tries=1 2>/dev/null | head -1)
 T1=$(now_s)
@@ -364,7 +364,7 @@ start_bg
 ipcv() { v=$(printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -1); echo "${v:-0}"; }
 isum() { printf '%s\n' "$1" | awk -F= -v s="$2" '$1 ~ "^ipcworker\\.[0-9]+\\." s "$" { t += $2 } END { print t + 0 }'; }
 udp_full() { v=$(netstat -s -p udp 2>/dev/null | awk '/dropped due to full socket buffers/ { print $1; exit }'); echo "${v:-0}"; }
-if waitfor 30 sh -c "./karictl -c $T/karictl.conf dbstatus 2>/dev/null | grep -q '^warm-before-serve: holding the queries'"; then
+if waitfor 30 sh -c "./karictl -c $T/karictl.conf -t 5 dbstatus 2>/dev/null | grep -q '^warm-before-serve: holding the queries'"; then
     I0=$($KCTL ipcstats 2>/dev/null); U0=$(udp_full)
     OUT=$(perl tests/udp_router_split_client.pl "$PORT" 4000 1 4000 30 127.0.0.1 16 1 60)
     I1=$($KCTL ipcstats 2>/dev/null); U1=$(udp_full)

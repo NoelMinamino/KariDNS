@@ -212,7 +212,7 @@ EOF
     SERVER_PID=$!
     i=0
     while kari_poll i 100; do
-        [ -S "$T/control.sock" ] && "$KARICTL" -c "$T/karictl.conf" status > /dev/null 2>&1 && break
+        [ -S "$T/control.sock" ] && "$KARICTL" -c "$T/karictl.conf" -t 5 status > /dev/null 2>&1 && break
         kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.3
         i=$((i + 1))

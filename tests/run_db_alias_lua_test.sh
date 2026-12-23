@@ -593,7 +593,7 @@ options {
 zone "fz.test." { type primary; file "$T/fz.test.zone"; };
 control-channel { socket "$T/ctl6.sock"; secret "$SECRET6"; };
 EOF
-    scans() { $KCTL6 dbstatus 2>/dev/null | sed -n 's/^alias: scans=\([0-9][0-9]*\).*/\1/p' | head -1; }
+    scans() { $KCTL6 -t 5 dbstatus 2>/dev/null | sed -n 's/^alias: scans=\([0-9][0-9]*\).*/\1/p' | head -1; }
     evictions() { $KCTL6 dbstatus 2>/dev/null | sed -n 's/^cache: .* evictions=\([0-9][0-9]*\) .*/\1/p' | head -1; }
     wait_scans_above() {   # wait_scans_above N SECONDS: the scan counter is above N (the thread looks every ALIAS_TICK_MS)
         i=0

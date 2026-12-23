@@ -106,7 +106,7 @@ waitlog() {
     [ "$(grep -c "$1" "$T/srv.log" 2>/dev/null)" -ge "${3:-1}" ]
 }
 count() { c=$(grep -c "$1" "$T/srv.log" 2>/dev/null); echo "${c:-0}"; }
-cacheline() { $KCTL dbstatus 2>/dev/null | grep '^cache:'; }
+cacheline() { $KCTL -t 5 dbstatus 2>/dev/null | grep '^cache:'; }
 memline() { $KCTL dbstatus 2>/dev/null | grep '^memory:'; }
 field() { echo "$1" | tr ' ' '\n' | sed -n "s/^$2=//p" | head -1; }
 # waitcache PATTERN SECONDS: until the cache: line matches PATTERN (a reconfig reaches the cache manager within a second)

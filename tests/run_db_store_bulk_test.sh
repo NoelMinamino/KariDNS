@@ -81,7 +81,7 @@ EOF
 }
 mkconf a "$T/karidns-dbloader.real"
 mkconf p "$T/karidns-dbloader"
-sf() { $KA store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
+sf() { $KA -t 5 store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
 n0() { v=$(sf "$1"); echo "${v:-0}"; }
 waitfor() { w=$1; shift; i=0; while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 stored_all() { [ "$(n0 store.zones.stored)" -ge "$NZ" ] 2>/dev/null; }

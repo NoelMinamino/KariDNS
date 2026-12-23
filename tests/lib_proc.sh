@@ -336,7 +336,7 @@ store_prefill() {
     : > "$T/store.filled"
     _sp_i=0
     while kari_poll _sp_i 1800 210; do
-        _sp_kv=$($KCTL store -k 2>/dev/null)
+        _sp_kv=$($KCTL -t 5 store -k 2>/dev/null)
         _sp_k=$(echo "$_sp_kv" | sed -n 's/^store\.zones\.known=//p')
         _sp_s=$(echo "$_sp_kv" | sed -n 's/^store\.zones\.stored=//p')
         _sp_f=$(echo "$_sp_kv" | sed -n 's/^store\.recon\.bodies\.in_flight=//p')
@@ -345,6 +345,7 @@ store_prefill() {
         sleep 0.1
         _sp_i=$((_sp_i + 1))
     done
+    [ $((${_sp_k:-1} - ${_sp_r:-0})) -le 0 ] && [ "${_sp_s:-0}" -gt 0 ] && [ "${_sp_f:-1}" = 0 ] || fail "store_prefill: the store was not filled (known '$_sp_k', stored '$_sp_s', in flight '$_sp_f')"
     $KCTL dbstatus 2>/dev/null | grep '^fetchq:' | tr ' ' '\n' | sed -n 's/^peak=//p' | head -1 > "$T/fill.peak"        # (the most fetches the fill had in flight: tests of fetch-concurrency look at it)
     stop_srv
     : > "$T/srv.log"
@@ -352,6 +353,7 @@ store_prefill() {
     SRV=$!
     _sp_i=0
     while [ $_sp_i -lt 1800 ] && ! grep -q "\[DB\] initial load complete" "$T/srv.log" 2>/dev/null; do sleep 0.1; _sp_i=$((_sp_i + 1)); done
+    grep -q "\[DB\] initial load complete" "$T/srv.log" || fail "store_prefill: no 'initial load complete' after the restart"
     return 0
 }
 

@@ -83,7 +83,7 @@ echo "== 2: the next start"
 chmod 755 "$T/pid"
 "$BIN/karidns" -c "$T/k.conf" -f > "$T/k2.log" 2>&1 &
 SRV=$!
-i=0; until ctl status 2>/dev/null | grep -q '^version:'; do i=$((i + 1)); [ $i -gt 80 ] && break; sleep 0.25; done
+i=0; until ctl -t 5 status 2>/dev/null | grep -q '^version:'; do i=$((i + 1)); kari_poll i 81 || break; sleep 0.25; done
 ctl status | grep -q '^version:' && pass "2: the next start works" || fail "2: no control channel"
 ctl trace 1 > /dev/null
 kari_wait_log "$RUN" '\[Control\] debug level is now 1$' 10 && pass "2: the run-user Backend appends to karidns.run" || fail "2: karidns.run: $(cat "$RUN")"

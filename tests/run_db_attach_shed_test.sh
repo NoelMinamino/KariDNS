@@ -85,8 +85,8 @@ stop_srv() {
     kill -KILL "$SRV" 2>/dev/null
     SRV=""
 }
-sf() { $KA store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
-fetches() { $KA dbstatus 2>/dev/null | grep '^fetch:' | head -1 | sed -n 's/.* issued=\([0-9]*\).*/\1/p'; }
+sf() { $KA -t 5 store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
+fetches() { $KA -t 5 dbstatus 2>/dev/null | grep '^fetch:' | head -1 | sed -n 's/.* issued=\([0-9]*\).*/\1/p'; }
 waitfor() { w=$1; shift; i=0; while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 stored_all() { [ "$(sf store.zones.stored)" -ge "$NZ" ] 2>/dev/null; }
 queue_empty() { [ "$(sf store.attach.queued)" = 0 ]; }

@@ -187,8 +187,8 @@ wait_rcode() {   # wait_rcode WANT ZONE [SECONDS]
     done
     return 1
 }
-dbst() { $KCTL dbstatus "$@" 2>&1; }
-transfers() { $KCTL observatory "$1" 2>/dev/null | sed -n 's/.*Transfers (In): *\(AXFR=[0-9]* IXFR=[0-9]*\).*/\1/p'; }
+dbst() { $KCTL -t 5 dbstatus "$@" 2>&1; }
+transfers() { $KCTL -t 5 observatory "$1" 2>/dev/null | sed -n 's/.*Transfers (In): *\(AXFR=[0-9]* IXFR=[0-9]*\).*/\1/p'; }
 loader_pid() { pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | head -1; }
 
 # ================================================================ start

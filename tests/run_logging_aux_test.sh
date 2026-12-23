@@ -97,7 +97,7 @@ kill_loader() { _lp=$(pgrep -P "$SRV" -f "karidns-dbloader -s 3" | head -1); [ -
 conf "$DYN"
 "$BIN/karidns" -c "$T/k.conf" -f > "$T/k.log" 2>&1 &
 SRV=$!
-i=0; until ctl status 2>/dev/null | grep -q '^version:'; do i=$((i + 1)); [ $i -gt 60 ] && break; sleep 0.25; done
+i=0; until ctl -t 5 status 2>/dev/null | grep -q '^version:'; do i=$((i + 1)); kari_poll i 61 || break; sleep 0.25; done
 wl "$DYN" "database: info: \[DB\] loader connected" 20 && pass "start: the server and the loader are up" || fail "start: no loader"
 wait_starts 1 && pass "start: the plugin of the program zone runs" || fail "start: no plugin"
 [ "$(debug_lines "$DYN")" = 0 ] && pass "level 0: no debug line from any process" || fail "level 0: $(debug_lines "$DYN") debug line(s)"

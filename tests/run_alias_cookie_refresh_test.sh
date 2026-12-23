@@ -112,15 +112,17 @@ wait_value() {   # wait_value NAME TYPE PATTERN SECONDS
     return 1
 }
 count() { grep -c -- "$2" "$1" 2>/dev/null || true; }
-# never_value NAME TYPE PATTERN SECONDS: the answer never matches PATTERN in the window (a check that something must not happen)
+# never_value NAME TYPE PATTERN SECONDS: the answer never matches PATTERN in the window (a check that something must not happen).  It fails too when
+# nothing was answered, or when the window's queries were not all made before the time was up: then nothing is shown.
 never_value() {
-    i=0
+    i=0; nv_asked=0; nv_answered=0
     while kari_poll i $(($4 * 5)) $(($4 + 60)); do
-        a=$(q "$1" "$2")
-        case $a in *"$3"*) echo "$a"; return 1 ;; esac
+        a=$(q "$1" "$2"); nv_asked=$((nv_asked + 1))
+        case $a in *"$3"*) echo "$a"; return 1 ;; "|"*) ;; *) nv_answered=$((nv_answered + 1)) ;; esac
         sleep 0.2; i=$((i + 1))
     done
-    return 0
+    [ "$nv_asked" -ge $(($4 * 5)) ] && [ "$nv_answered" -gt 0 ] && return 0
+    echo "$nv_answered answers to $nv_asked of $(($4 * 5)) queries"; return 1
 }
 
 # ---------------------------------------------------------------- start

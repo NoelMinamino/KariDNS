@@ -81,7 +81,7 @@ chmod 644 "$TMP_DIR/example.test.zone" "$TMP_DIR/karidns.conf"
 
 ctl() { "$KARICTL" -s "$TMP_DIR/ctl.sock" -f "$TMP_DIR/ctl.conf" "$@" 2>&1; }
 # status_num PREFIX: the number after "PREFIX: " in karictl status
-status_num() { ctl status | sed -n "s/^$1: \([0-9][0-9]*\).*/\1/p" | head -1; }
+status_num() { ctl -t 5 status | sed -n "s/^$1: \([0-9][0-9]*\).*/\1/p" | head -1; }
 oldest_ms() { ctl status | sed -n 's/^retired zone snapshots waiting: [0-9]* (oldest \([0-9]*\) ms)$/\1/p' | head -1; }
 # reload_ok LABEL: a full reload answers "OK reloaded" within 3 s
 reload_ok() {

@@ -242,7 +242,7 @@ INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT
 INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, 'www.turn.test', 'A', '192.0.2.80', 300, 0, 0 FROM domains WHERE name = 'turn.test';
 SQL
 serial() { ./dag @127.0.0.1 -p "$PORT" "$1" SOA +short +nohexdump +time=5 +tries=1 2>/dev/null | awk '{ print $3; exit }'; }
-is_sec() { $KCTL dbstatus turn.test 2>/dev/null | grep -q "type: secondary"; }
+is_sec() { $KCTL -t 5 dbstatus turn.test 2>/dev/null | grep -q "type: secondary"; }
 turn() {   # turn TYPE SERIAL SECONDS: the type and the serial change together, and the server has them
     ensure_aliases
     sqlite3 "$T/db/z.db" "BEGIN; UPDATE domains SET type = '$1', master = '127.0.0.1:1' WHERE name = 'turn.test'; UPDATE records SET content = 'ns0.turn.test host.turn.test $2 3600 600 86400 300' WHERE type = 'SOA' AND name = 'turn.test'; COMMIT"
@@ -305,7 +305,7 @@ else
     $KCTL reconfig > /dev/null 2>&1
     i=0
     while kari_poll i 300; do
-        A=$($KCTL dbstatus 2>/dev/null | grep "^apex:")
+        A=$($KCTL -t 5 dbstatus 2>/dev/null | grep "^apex:")
         AS=$(echo "$A" | sed -n 's/.*asked=\([0-9]*\).*/\1/p'); AN=$(echo "$A" | sed -n 's/.*answered=\([0-9]*\).*/\1/p'); AW=$(echo "$A" | sed -n 's/.*walking=\([0-9]*\).*/\1/p')
         AK=$(echo "$A" | sed -n 's/.*walks=\([0-9]*\).*/\1/p'); AQ=$(echo "$A" | sed -n 's/.*queued=\([0-9]*\).*/\1/p')
         [ "${AK:-0}" -gt "${W0:-0}" ] && [ "$AS" = "${AN:-x}" ] && [ "${AW:-1}" = "0" ] && [ "${AQ:-1}" = "0" ] && break

@@ -56,7 +56,7 @@ key "karictl" { algorithm hmac-sha256; secret "$SECRET"; };
 EOF
 chmod 600 "$T/ctl.conf"
 KA="./karictl -c $T/ctl.conf"
-dropped() { $KA stats 2>/dev/null | sed -n 's/^karidns_not_ready_dropped_total //p' | head -1; }
+dropped() { $KA -t 5 stats 2>/dev/null | sed -n 's/^karidns_not_ready_dropped_total //p' | head -1; }
 
 conf ""
 "$KARIDNS" -c "$T/k.conf" -f > "$T/srv.log" 2>&1 &

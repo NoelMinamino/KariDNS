@@ -101,7 +101,7 @@ start_srv() {
 issued() { $KCTL dbstatus 2>/dev/null | grep '^fetch:' | sed -n 's/.* issued=\([0-9]*\).*/\1/p' | tail -1; }
 attached() { $KCTL store -k 2>/dev/null | sed -n 's/^store\.attach\.count=//p'; }       # zones attached from the store since the start
 marked() { $KCTL dbstatus 2>/dev/null | grep '^transfers of zones out of memory:' | sed -n 's/.* marked=\([0-9]*\).*/\1/p' | tail -1; }   # zones that a background fetch or a transfer brought, marked to go first
-oom() { $KCTL dbstatus "$1" 2>/dev/null | grep -qE "out of memory|not in memory"; }       # oom ZONE: its data is out of memory
+oom() { $KCTL -t 5 dbstatus "$1" 2>/dev/null | grep -qE "out of memory|not in memory"; }       # oom ZONE: its data is out of memory
 D() { ./dag @127.0.0.1 -p "$PORT" "$@" 2>/dev/null; }
 ans() { D "$1" "$2" +noall +answer +nohexdump | awk '{ print $4 }' | tr '\n' ' '; }       # ans NAME TYPE: the types of the Answer section
 addl() { D "$1" "$2" +noall +additional +nohexdump | awk '{ print $4 }' | tr '\n' ' '; }  # the types of the Additional section

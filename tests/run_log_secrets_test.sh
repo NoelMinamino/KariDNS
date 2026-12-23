@@ -142,7 +142,7 @@ ctl() { _s=$1; shift; "$BIN/karictl" -s "$T/$_s.sock" -f "$T/ctl.key" "$@" 2>&1;
 d() { _p=$1; shift; "$BIN/dag" @127.0.0.1 -p "$_p" +time=10 +tries=1 +nohexdump "$@" 2>&1; }
 wl() { kari_wait_log "$1" "$2" "${3:-15}" "${4:-1}"; }          # wl FILE PATTERN [SECONDS] [COUNT]
 cnt() { grep -c -- "$2" "$1" 2>/dev/null || true; }
-up() { _i=0; until ctl "$1" status 2>/dev/null | grep -q '^version:'; do _i=$((_i + 1)); [ $_i -gt 80 ] && return 1; sleep 0.25; done; }
+up() { _i=0; until ctl "$1" -t 5 status 2>/dev/null | grep -q '^version:'; do _i=$((_i + 1)); kari_poll _i 81 || return 1; sleep 0.25; done; }
 serial_of() { d "$1" pri.test SOA +short ${2:-} | awk '{ print $3 }'; }
 macs() { awk '/TSIG[ \t]+hmac-sha256/ { for (i = 1; i <= NF; i++) if ($i == "32") { print $(i + 1); break } }' "$@"; }   # the MACs of the TSIG RRs dag printed
 
@@ -237,10 +237,10 @@ if [ ${#SC} -ge 32 ]; then
 else
     fail "cookies: no server cookie in '$(grep COOKIE "$T/cookie1.out")'"
 fi
-_i=0; until d $PP www.db.test A +short | grep -q '192\.0\.2\.77'; do _i=$((_i + 1)); [ $_i -gt 40 ] && break; sleep 0.25; done
+_i=0; until d $PP www.db.test A +short +time=1 | grep -q '192\.0\.2\.77'; do _i=$((_i + 1)); kari_poll _i 41 || break; sleep 0.25; done
 d $PP www.db.test A +short | grep -q '192\.0\.2\.77' && pass "database: www.db.test is answered (the zone was fetched)" || fail "database: no answer from db.test"
 wl "$LOGD/p.log" "database: debug 2: \[DB\] fetch [0-9]*: zone 'db.test[.]*' (view '[^']*'), whole zone, for a query" && pass "database: the fetch at debug 2" || fail "database: no fetch line"
-_i=0; until d $PP www.prog.test A +short | grep -q '192\.0\.2\.50'; do _i=$((_i + 1)); [ $_i -gt 40 ] && break; sleep 0.25; done
+_i=0; until d $PP www.prog.test A +short +time=1 | grep -q '192\.0\.2\.50'; do _i=$((_i + 1)); kari_poll _i 41 || break; sleep 0.25; done
 d $PP www.prog.test A +short | grep -q '192\.0\.2\.50' && pass "program zone: answered by the plugin" || fail "program zone: no answer"
 ctl p reload | grep -q '^OK' && pass "control: reload of P" || fail "control: reload of P"
 ctl p reconfig | grep -q '^OK' && pass "control: reconfig of P" || fail "control: reconfig of P"

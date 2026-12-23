@@ -331,7 +331,7 @@ positive_checks() {
 
 # transfers ZONE: "AXFR=n IXFR=m" counted by the "ixfr" secondary (karictl observatory)
 transfers() {
-    "$KARICTL" -s "$W/ixfr.sock" -f "$W/karictl.conf" observatory "$1" 2>/dev/null |
+    "$KARICTL" -s "$W/ixfr.sock" -f "$W/karictl.conf" -t 5 observatory "$1" 2>/dev/null |
         sed -n 's/.*Transfers (In): *\(AXFR=[0-9]* IXFR=[0-9]*\).*/\1/p'
 }
 

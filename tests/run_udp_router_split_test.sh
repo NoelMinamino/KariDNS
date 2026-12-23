@@ -117,7 +117,7 @@ start_server() {
     SERVER_PID=$!
     i=0
     while kari_poll i 100; do
-        ctl ipcstats >/dev/null 2>&1 && break
+        ctl -t 5 ipcstats >/dev/null 2>&1 && break
         kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.2
         i=$((i + 1))
@@ -125,7 +125,7 @@ start_server() {
     kari_wait_answer "$DAG" "$PORT" example.test 20
 }
 
-ipcv() { ctl ipcstats 2>/dev/null | sed -n "s/^$1=//p" | head -1; }   # ipcv ipc.dropped.total / ipcv ipcrouter.2.queries
+ipcv() { ctl -t 5 ipcstats 2>/dev/null | sed -n "s/^$1=//p" | head -1; }   # ipcv ipc.dropped.total / ipcv ipcrouter.2.queries
 routed_sum() { s=0; for r in 0 1 2 3; do s=$((s + $(ipcv ipcrouter.$r.queries))); done; echo "$s"; }
 wrecv_sum() { s=0; for w in 0 1 2 3; do v=$(ipcv ipcworker.$w.queries); s=$((s + ${v:-0})); done; echo "$s"; }   # (udp-receive backend: the workers' own sockets)
 kv() { echo "$1" | tr ' ' '\012' | sed -n "s/^$2=//p" | head -1; }   # kv "sent=3 received=2" received

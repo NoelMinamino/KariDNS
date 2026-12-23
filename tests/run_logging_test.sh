@@ -98,7 +98,7 @@ stop() { kari_kill_tree "$1"; PIDS=$(echo "$PIDS" | sed "s/ $1\$//; s/ $1 / /");
 ctl() { n=$1; shift; "$KARICTL" -s "$W/$n.sock" -f "$W/ctl.conf" "$@" 2>&1; }
 ctl_wait() { # NAME : the control channel answers (it is opened after the privileges are dropped)
     _i=0
-    while kari_poll _i 30; do ctl "$1" status | grep -q "^version:" && return 0; sleep 1; _i=$((_i + 1)); done
+    while kari_poll _i 30; do ctl "$1" -t 5 status | grep -q "^version:" && return 0; sleep 1; _i=$((_i + 1)); done
     return 1
 }
 ctlblock() { printf 'control-channel { socket "%s/%s.sock"; algorithm hmac-sha256; secret "%s"; };\n' "$W" "$1" "$SECRET"; }

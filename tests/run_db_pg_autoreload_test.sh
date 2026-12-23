@@ -156,7 +156,7 @@ wait_status() {
     done
 }
 check_ans() { got=$(qa "$3"); [ "$got" = "$2" ] && pass "$1" || fail "$1 (got '$got', want '$2')"; }
-dbst() { $KCTL dbstatus "$@" 2>&1; }
+dbst() { $KCTL -t 5 dbstatus "$@" 2>&1; }
 n_auto() { grep -c "\[DB\] batch [0-9]* (auto) sent" "$LOG" 2>/dev/null; }
 wait_dbst() { i=0; while kari_poll i $(($2 * 10)) $(($2 + 60)); do dbst | grep -q -- "$1" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 latency() {   # latency DESCRIPTION NAME EXPECTED BOUND_MS

@@ -146,10 +146,10 @@ start_one() {   # start_one a|b : sets SRV / REF
     while [ $i -lt 1200 ] && ! grep -q "\[DB\] initial load complete" "$T/$1.log" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     grep -q "\[DB\] initial load complete" "$T/$1.log" && pass "server $1: the startup batch is complete" || { fail "server $1: no 'initial load complete'"; tail -20 "$T/$1.log"; }
 }
-sf() {   # sf KEY: a value of `karictl store -k` on the server under test
-    $KA store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1
+sf() {   # sf KEY: a value of `karictl -t 5 store -k` on the server under test
+    $KA -t 5 store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1
 }
-fetches() { $KA dbstatus 2>/dev/null | grep '^fetch:' | head -1 | sed -n 's/.* issued=\([0-9]*\).*/\1/p'; }
+fetches() { $KA -t 5 dbstatus 2>/dev/null | grep '^fetch:' | head -1 | sed -n 's/.* issued=\([0-9]*\).*/\1/p'; }
 park_drops() { echo "store.park.drop room=$(sf store.park.drop.room) timeout=$(sf store.park.drop.timeout) queue=$(sf store.park.drop.queue)"; }
 zname() { printf 'z%04d.test' "$1"; }
 waitfor() {   # waitfor SECONDS COMMAND...

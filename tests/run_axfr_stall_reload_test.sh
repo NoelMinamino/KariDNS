@@ -87,7 +87,7 @@ start() {
     kari_wait_answer ./dag "$3" "${4:-example.test}" 20 || { fail "$1 did not start"; cat "$T/$1.log"; exit 1; }
 }
 ctl() { ./karictl -s "$T/$1.sock" -f "$T/ctl.conf" "$2" ${3:-} ${4:-} 2>&1; }
-status_num() { ctl "$1" status | sed -n "s/^$2: \([0-9][0-9]*\).*/\1/p" | head -1; }
+status_num() { ctl "$1" -t 5 status | sed -n "s/^$2: \([0-9][0-9]*\).*/\1/p" | head -1; }
 serial_of() { ./dag @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=${3:-10} +tries=2 2>/dev/null | awk '{print $3}' | head -1; }
 # stalled NAME ARGS...: a client in the background that reads when $T/go.NAME exists; its result line goes to $T/NAME.res, its messages to
 # $T/NAME.body; returns when the first octets of the answer have reached it (the transfer has taken its version: a change after this is not in it)
