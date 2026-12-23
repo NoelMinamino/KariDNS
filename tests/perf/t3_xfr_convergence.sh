@@ -12,6 +12,7 @@
 #   --delete D         zones removed by mass-delete (default half of the zones, at least 1)
 #   --out DIR          report directory (default ./t3_out)
 #   --timeout SEC      longest wait for convergence (default 120)
+#                      the primary runs with -d 1 (log rate limit 1000 lines/s); XFR counts marked ">=" are lower bounds
 #   --window SEC       how long same-serial and mass-delete watch the secondaries (default 10)
 #   --options STMTS    extra statements for options { } of every KariDNS server, e.g. 'serial-query-rate 200;'
 #   --karidns P --karictl P --dag P    binaries (default ./karidns ./karictl ./dag)
@@ -98,13 +99,17 @@ stop_server() {  # stop_server PID : SIGTERM, then SIGKILL whatever of its tree 
     # shellcheck disable=SC2086
     [ -z "${_sp_left:-}" ] || kari_kill_tree $_sp_left
     wait "$1" 2>/dev/null
+    # forget it, so that cleanup never signals a process that got the same PID later
+    _sp_keep=""
+    for _sp_p in $PIDS; do [ "$_sp_p" = "$1" ] || _sp_keep="$_sp_keep $_sp_p"; done
+    PIDS=$_sp_keep
     return 0
 }
 cleanup() {
     _rc=$?
     [ -z "$NPID" ] || kari_kill_tree "$NPID"
     for _p in $PIDS; do stop_server "$_p"; done
-    if [ "$_rc" -ge 2 ]; then
+    if [ "$_rc" -ne 0 ]; then
         mkdir -p "$OUT/logs" && cp "$W"/*.log "$W"/*.conf "$OUT/logs/" 2>/dev/null
         echo "t3: server logs and configurations are in $OUT/logs" >&2
     fi
@@ -150,6 +155,12 @@ printf 'key "karictl" { algorithm hmac-sha256; secret "%s"; };\n' "$SECRET" > "$
 chmod 600 "$W/ctl.conf"
 ctl() { _c=$1; shift; "$KARICTL" -s "$W/$_c.sock" -f "$W/ctl.conf" -t 600 "$@"; }
 
+# a configuration holds the control-channel secret; as root the server reads it again on reload after it became nobody
+private_conf() {
+    chmod 600 "$1"
+    [ "$(id -u)" -ne 0 ] || chown nobody "$1"
+}
+
 # zone names z<i>.t3.test, i = 1..ZONES
 awk -v n="$ZONES" 'BEGIN { for (i = 1; i <= n; i++) print "z" i ".t3.test" }' > "$W/zones.all"
 mkdir "$W/zones"
@@ -180,6 +191,7 @@ write_primary_conf() {  # write_primary_conf ZONE-LIST
         printf 'logging { channel xfer { file "%s/xfer.log"; severity info; print-category yes; }; category xfer-out { xfer; }; };\n' "$W"
         awk -v d="$W/zones" '{ n = $0; sub(/\.t3\.test$/, "", n); printf "zone \"%s\" { type master; file \"%s/%s.zone\"; };\n", $0, d, n }' "$1"
     } > "$W/p.conf"
+    private_conf "$W/p.conf"
 }
 write_secondary_conf() {  # write_secondary_conf NAME KIND
     _n=$1; _pt=$(port_of "$_n")
@@ -190,14 +202,16 @@ write_secondary_conf() {  # write_secondary_conf NAME KIND
             printf '          notify no; allow-transfer { 127.0.0.1; }; %s };\n' "$EXTRA"
             printf 'control-channel { socket "%s/%s.sock"; algorithm hmac-sha256; secret "%s"; };\n' "$W" "$_n" "$SECRET"
             awk -v p="$PP" '{ printf "zone \"%s\" { type slave; masters { 127.0.0.1 port %s; }; };\n", $0, p }' "$W/zones.all"
-        } > "$W/$_n.conf" ;;
+        } > "$W/$_n.conf"
+        private_conf "$W/$_n.conf" ;;
     bind)
         mkdir -p "$W/bind"
         {
             printf 'options { directory "%s/bind"; listen-on port %s { 127.0.0.1; }; listen-on-v6 { none; }; pid-file none;\n' "$W" "$_pt"
             printf '          session-keyfile "%s/bind/session.key"; recursion no; notify no; allow-transfer { 127.0.0.1; }; dnssec-validation no; };\ncontrols { };\n' "$W"
             awk -v p="$PP" '{ printf "zone \"%s\" { type secondary; primaries { 127.0.0.1 port %s; }; };\n", $0, p }' "$W/zones.all"
-        } > "$W/$_n.conf" ;;
+        } > "$W/$_n.conf"
+        private_conf "$W/$_n.conf" ;;
     nsd)
         mkdir -p "$W/nsd"
         {
@@ -205,13 +219,18 @@ write_secondary_conf() {  # write_secondary_conf NAME KIND
             printf '  zonesdir: "%s/nsd"\n  xfrdir: "%s/nsd"\n  xfrdfile: "%s/nsd/xfrd.state"\n  zonelistfile: "%s/nsd/zone.list"\n' "$W" "$W" "$W" "$W"
             printf 'remote-control:\n  control-enable: no\n'
             awk -v p="$PP" '{ printf "zone:\n  name: \"%s\"\n  request-xfr: 127.0.0.1@%s NOKEY\n  allow-notify: 127.0.0.1 NOKEY\n  provide-xfr: 127.0.0.1 NOKEY\n", $0, p }' "$W/zones.all"
-        } > "$W/$_n.conf" ;;
+        } > "$W/$_n.conf"
+        private_conf "$W/$_n.conf" ;;
     esac
 }
 kind_of() { case "$1" in bind|nsd) echo "$1" ;; *) echo karidns ;; esac; }
 start_server() {  # start_server NAME KIND
     case "$2" in
-    karidns) "$KARIDNS" -f "$W/$1.conf" >> "$W/$1.log" 2>&1 & ;;
+    karidns)
+        # -d 1 on the primary: the xfer-out lines are counted, and at level 0 only 50 a second are written
+        _dbg=""; [ "$1" != p ] || _dbg="-d 1"
+        # shellcheck disable=SC2086
+        "$KARIDNS" $_dbg -f "$W/$1.conf" >> "$W/$1.log" 2>&1 & ;;
     bind) "$NAMED" -g -c "$W/$1.conf" >> "$W/$1.log" 2>&1 & ;;
     nsd) "$NSD" -d -c "$W/$1.conf" >> "$W/$1.log" 2>&1 & ;;
     esac
@@ -234,26 +253,48 @@ wait_primary() {  # until the primary answers for the first zone of its list
 }
 
 # ---------------------------------------------------------------- convergence, resources, content
+# responds NAME ZONE-LIST : NAME answers anything at all (any rcode) for the first zone of the list
+responds() {
+    "$DAG" @127.0.0.1 -p "$(port_of "$1")" +nohexdump +noall +comments +time=2 +tries=2 "$(head -n 1 "$2")" SOA 2>/dev/null | grep -q 'status:'
+}
+
+# poll_chunk PORT QUERY-FILE SEC : soa_query, ended after SEC seconds (where timeout(1) exists)
+if command -v timeout >/dev/null 2>&1; then
+    poll_chunk() { timeout "$3" "$DAG" @127.0.0.1 -p "$1" +nohexdump +noall +answer +time=1 +tries=1 -f "$2" 2>/dev/null; }
+else
+    poll_chunk() { soa_query "$1" "$2"; }
+fi
+
 # wait_serial T0_MS SERIAL ZONE-LIST TIMEOUT_SEC : "secondary zone ms" lines in $W/conv for every pair that showed SERIAL.
-# The time of a pair is taken when its batch of at most 500 SOA answers came back, so it is an upper bound.
+# The time of a pair is taken when its batch of at most 100 SOA answers came back, so it is an upper bound.  The batches of the
+# secondaries take turns, and the deadline is looked at before each one.
 wait_serial() {
     : > "$W/conv"
     for s in $SECS; do cp "$3" "$W/pend.$s"; done
     _end=$(($1 + $4 * 1000))
     while :; do
         _left=0
+        rm -f "$W"/chunk.* "$W"/got.*
         for s in $SECS; do
             [ -s "$W/pend.$s" ] || continue
-            rm -f "$W"/chunk.*
-            awk -v d="$W/chunk." '{ f = d int((NR - 1) / 500); print $0 " SOA" > f; if (NR % 500 == 0) close(f) }' "$W/pend.$s"
-            : > "$W/got"
-            for c in "$W"/chunk.*; do
-                soa_query "$(port_of "$s")" "$c" > "$W/ans"
-                _t=$(($(now_ms) - $1))
-                awk -v want="$2" -v s="$s" -v t="$_t" '$4 == "SOA" && $7 == want { z = tolower($1); sub(/\.$/, "", z); print s, z, t }' "$W/ans" >> "$W/got"
-            done
-            cat "$W/got" >> "$W/conv"
-            awk 'FILENAME == ARGV[1] { done[$2] = 1; next } !($1 in done)' "$W/got" "$W/pend.$s" > "$W/pend.new"
+            : > "$W/got.$s"
+            # a mute server is left out of this turn: its batches would eat the deadline of the others
+            responds "$s" "$W/pend.$s" || continue
+            awk -v d="$W/chunk." -v s="$s" '{ f = sprintf("%s%08d.%s", d, int((NR - 1) / 100), s); print $0 " SOA" > f; if (NR % 100 == 0) close(f) }' "$W/pend.$s"
+        done
+        for c in "$W"/chunk.*; do
+            [ -e "$c" ] || break
+            _rem=$((_end - $(now_ms)))
+            [ $_rem -gt 0 ] || break
+            s=${c##*.}
+            poll_chunk "$(port_of "$s")" "$c" $((_rem / 1000 + 1)) > "$W/ans"
+            _t=$(($(now_ms) - $1))
+            awk -v want="$2" -v s="$s" -v t="$_t" '$4 == "SOA" && $7 == want { z = tolower($1); sub(/\.$/, "", z); print s, z, t }' "$W/ans" >> "$W/got.$s"
+        done
+        for s in $SECS; do
+            [ -s "$W/pend.$s" ] || continue
+            cat "$W/got.$s" >> "$W/conv"
+            awk 'FILENAME == ARGV[1] { done[$2] = 1; next } !($1 in done)' "$W/got.$s" "$W/pend.$s" > "$W/pend.new"
             mv "$W/pend.new" "$W/pend.$s"
             [ -s "$W/pend.$s" ] && _left=1
         done
@@ -281,6 +322,12 @@ sec_rss_kb() { for s in $SECS; do rss_kb "$s"; done | sort -n | tail -n 1; }
 # canon NAME ZONE-LIST FILE : the zones of NAME by AXFR as sorted lines "zone owner ttl class type rdata" (owner, class, type in lower
 # case, the two SOA of a transfer folded into one).  A zone whose transfer did not end with its SOA has no line.
 canon() {
+    # a server that answers nothing at all would cost 10 s for every zone of the list: none of its zones then, without asking
+    if ! responds "$1" "$2"; then
+        echo "t3: $1 does not answer: its content is not read" >&2
+        : > "$3"
+        return 0
+    fi
     awk '{ print $0 " AXFR" }' "$2" > "$W/q.axfr"
     "$DAG" @127.0.0.1 -p "$(port_of "$1")" +nohexdump +noall +answer +time=5 +tries=2 -f "$W/q.axfr" 2>/dev/null | awk '
         function drop(   i) { for (i = 1; i <= n; i++) delete buf[i]; n = 0; zone = "" }
@@ -311,6 +358,7 @@ compare() {
 log_lines() { if [ -f "$W/xfer.log" ]; then wc -l < "$W/xfer.log" | tr -d ' '; else echo 0; fi; }
 # xfer_stats FIRST-LINE WANTED : the transfers the primary logged after line FIRST-LINE (waits up to 5 s for WANTED of them)
 xfer_stats() {
+    _want=$2
     _i=0
     while [ $_i -lt 50 ]; do
         [ "$(tail -n +$(($1 + 1)) "$W/xfer.log" 2>/dev/null | grep -c 'XFR ended:')" -ge "$2" ] && break
@@ -321,6 +369,14 @@ xfer_stats() {
             if (match($0, /[0-9]+ bytes, /)) b += substr($0, RSTART, RLENGTH - 8) + 0 }
         END { printf "%d %.0f %d %d\n", n, b, full, inc }')
     XN=$1; XBYTES=$2; XFULL=$3; XINC=$4
+    # lines the primary did not write make the counts too low: say so
+    XLB=""
+    if tail -n +$((L0 + 1)) "$W/xfer.log" 2>/dev/null | grep -q 'suppressed by the rate limit'; then
+        XLB="; XFR counts are a lower bound (log rate limit)"
+    elif [ "$XN" -lt "$_want" ]; then
+        XLB="; XFR counts are a lower bound (fewer 'XFR ended' lines than converged pairs)"
+    fi
+    [ -z "$XLB" ] || { XBYTES=">=$XBYTES"; XFULL=">=$XFULL"; XINC=">=$XINC"; }
 }
 
 # resync : every secondary back to the primary's content before the next pattern (the operator's way: retransfer / restart)
@@ -370,7 +426,8 @@ sleep 1
 FAILED=0
 for PAT in $PATTERN_LIST; do
     resync "$PAT"
-    PAIRS=$((ZONES * NSEC)); NOTE=""
+    PAIRS=$((ZONES * NSEC)); NOTE=""; XLB=""
+    sleep 2                      # a "suppressed" report of the second before (initial transfer, resync) is not this pattern's
     L0=$(log_lines); PC0=$(cpu_s p); SC0=$(sec_cpu_s)
     case "$PAT" in
     bump|journal-cut)
@@ -384,7 +441,7 @@ for PAT in $PATTERN_LIST; do
             # a serial jump across a restart of the primary: its IXFR history (memory only) is gone, so only a full transfer can follow
             SERIAL=$((SERIAL + 1000)); gen_zones
             stop_server "$(pid_of p)"; start_server p karidns; wait_primary "$W/zones.all"
-            L0=$(log_lines); PC0=0; SC0=$(sec_cpu_s)
+            L0=$(log_lines); PC0=$(cpu_s p); SC0=$(sec_cpu_s)     # the start and zone load of the new primary are not counted
             T0=$(now_ms)
             # in the background: the secondaries are polled while the NOTIFY messages are still going out
             (while read -r z; do ctl p notify "$z" >/dev/null 2>&1; done < "$W/zones.all") &
@@ -415,10 +472,13 @@ for PAT in $PATTERN_LIST; do
         [ "$NEW" -eq "$ZONES" ] || die "same-serial: the primary serves the new content in $NEW of $ZONES zones only"
         NOTE="content changed, serial not; watched $WINDOW s"
         [ "$DIVERGED" -gt 0 ] || NOTE="$NOTE; no divergence seen"
+        DRAIN=$((ZONES / 20 + 5))     # notify-rate / serial-query-rate 20 a second, notify-delay 5 s
+        [ "$WINDOW" -ge "$DRAIN" ] || NOTE="$NOTE; --window may be shorter than the NOTIFY drain (about $DRAIN s at the default rates), so not every secondary may have asked"
         ;;
     mass-delete)
         KEEP_N=$((ZONES - DELETE))
-        head -n "$KEEP_N" "$W/zones.all" > "$W/zones.kept"
+        if [ "$KEEP_N" -gt 0 ]; then head -n "$KEEP_N" "$W/zones.all" > "$W/zones.kept"
+        else : > "$W/zones.kept"; fi      # (FreeBSD head refuses -n 0)
         tail -n "$DELETE" "$W/zones.all" > "$W/zones.gone"
         write_primary_conf "$W/zones.kept"
         ctl p reload > "$W/ctl.out" 2>&1 || die "reload: $(cat "$W/ctl.out")"
@@ -430,18 +490,24 @@ for PAT in $PATTERN_LIST; do
         awk '{ print $0 " SOA" }' "$W/zones.gone" > "$W/q.gone"
         PGONE=$(soa_query "$PP" "$W/q.gone" | grep -c 'SOA')
         [ "$PGONE" -eq 0 ] || die "mass-delete: the primary still serves $PGONE removed zone(s)"
-        RET=""; MAXRET=0
+        RET=""; NOSOA=""; SILENT=""; MAXRET=0
         for s in $SECS; do
-            n=$(soa_query "$(port_of "$s")" "$W/q.gone" | awk '$4 == "SOA"' | wc -l | tr -d ' ')
+            # served: an SOA came back; no SOA: a response without one (REFUSED, SERVFAIL ...); the rest got no response at all
+            "$DAG" @127.0.0.1 -p "$(port_of "$s")" +nohexdump +noall +comments +answer +time=1 +tries=1 -f "$W/q.gone" > "$W/ans" 2>/dev/null
+            set -- $(awk '/status: [A-Z]+/ { r++ } !/^;/ && $4 == "SOA" { n++ } END { print n + 0, r + 0 }' "$W/ans")
+            n=$1; _resp=$2
             RET="$RET $s=$n/$DELETE"
+            NOSOA="$NOSOA $s=$((_resp - n))/$DELETE"
+            SILENT="$SILENT $s=$((DELETE - _resp))/$DELETE"
             [ "$n" -le "$MAXRET" ] || MAXRET=$n
         done
         AGREED=0; DIVERGED=0
         [ "$KEEP_N" -eq 0 ] || compare "$W/zones.kept" digests
         DIVERGED=$((DIVERGED + MAXRET))
-        NOTE="$DELETE zone(s) removed from the primary; still served after $WINDOW s:$RET"
+        NOTE="$DELETE zone(s) removed from the primary; still served after $WINDOW s:$RET; answered without SOA:$NOSOA; no response:$SILENT"
         ;;
     esac
+    NOTE="$NOTE$XLB"
     record
     echo "t3: $PAT: converged $CONVERGED/$PAIRS, p50/p95/max $(percentiles | tr ' ' '/') ms, agreed $AGREED, diverged $DIVERGED ($NOTE)"
     if [ "$PAT" = mass-delete ]; then  # back to the full set for a pattern that follows

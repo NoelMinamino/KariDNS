@@ -18,7 +18,7 @@
 #   --pid PID             the server to take the RSS of, when it was not started here
 #   --out DIR             report directory (default ./t4_out)
 #   --karidns P --karictl P --dnsqps P --dnsherd P --dag P    binaries (default ./NAME)
-# Exit status: 0; 2 for a usage or set-up error or a server that did not start.
+# Exit status: 0; 1 when the server ended during the run; 2 for a usage or set-up error or a server that did not start.
 set -u
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -104,7 +104,8 @@ trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HU
 answers() { "$DAG" @"$HOST" -p "$PORT" . SOA +nohexdump +time=1 +tries=1 >/dev/null 2>&1; }
 if [ -n "$CONF" ]; then
     ! answers || die "something already answers on $SERVER"
-    "$KARIDNS" -f "$CONF" > "$OUT/karidns.log" 2>&1 &
+    # lib_proc.sh exports KARIDNS_NO_DEFAULT_STORE=1 for the tests; a measured server runs with the default zone store, as in production
+    env -u KARIDNS_NO_DEFAULT_STORE "$KARIDNS" -f "$CONF" > "$OUT/karidns.log" 2>&1 &
     KPID=$!; SPID=$KPID
     i=0
     while ! { answers && { [ -z "$CTLSOCK" ] || [ -S "$CTLSOCK" ]; }; }; do
@@ -114,6 +115,7 @@ if [ -n "$CONF" ]; then
     done
 else
     answers || die "no answer from $SERVER"
+    [ -z "$SPID" ] || kari_alive "$SPID" || die "--pid: no process $SPID"
 fi
 
 PRESSURE_STATE=off
@@ -147,7 +149,10 @@ EOF
         while [ ! -s "$W/hog.out" ] && kari_alive "$HPID" && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
         case "$(cat "$W/hog.out" 2>/dev/null)" in
         locked|"not locked") PRESSURE_STATE="$PRESSURE MB ($(cat "$W/hog.out"))" ;;
-        *) PRESSURE_STATE="failed (could not allocate $PRESSURE MB)"; HPID="" ;;
+        *)
+            if [ ! -s "$W/hog.out" ] && kari_alive "$HPID"; then PRESSURE_STATE="timeout ($PRESSURE MB not held after 60 s, hog stopped)"
+            else PRESSURE_STATE="failed (could not allocate $PRESSURE MB)"; fi
+            kari_kill_tree "$HPID"; wait "$HPID" 2>/dev/null; HPID="" ;;
         esac
     fi
     echo "t4: memory pressure: $PRESSURE_STATE"
@@ -171,23 +176,42 @@ rss() {  # rss NAME : KB of the server's processes called NAME, added up ("-" wh
     ps "$@" -o rss= -o comm= 2>/dev/null |
         awk -v n="$_n" '$2 == n || $2 == substr(n, 1, 15) { s += $1; c++ } END { if (c) print s; else print "-" }'
 }
-counters() {  # "key=value" lines of the server: store.* counters and a few lines of status
-    : > "$W/ctr"
+# counters : "key=value" lines of the server in $W/ctr: store.* counters and a few lines of status.  $W/ctr is replaced only when
+# both karictl calls succeeded, so a failed read leaves the last good one.
+: > "$W/ctr"
+counters() {
     [ -n "$CTLSOCK" ] || return 1
     set -- -s "$CTLSOCK"
     [ -z "$CTLCONF" ] || set -- "$@" -f "$CTLCONF"
-    "$KARICTL" "$@" store -k 2>/dev/null |
-        grep -E '^store\.(park|lookup|cold|cold_page|attach|detach)\.' | grep -v -E '\.(hist|p[0-9]+_us|max_us)' >> "$W/ctr"
+    "$KARICTL" "$@" store -k > "$W/store" 2>/dev/null || return 1
     "$KARICTL" "$@" status > "$W/status" 2>/dev/null || return 1
+    { grep -E '^store\.(park|lookup|cold|cold_page|attach|detach)\.' "$W/store" | grep -v -E '\.(hist|p[0-9]+_us|max_us)'
     awk -F ': ' '
         /^number of zones:/ { print "status.zones=" $2 + 0 }
         /^tcp clients:/ { print "status.tcp_clients=" $2 + 0 }
         /^RRL dropped:/ { print "status.rrl_dropped=" $2 + 0 }
         /^IPC dropped/ { print "status.ipc_dropped=" $NF + 0 }
-        /^queries not answered while/ { print "status.not_ready_drop=" $NF + 0 }' "$W/status" >> "$W/ctr"
+        /^queries not answered while/ { print "status.not_ready_drop=" $NF + 0 }' "$W/status"; } > "$W/ctr.new"
+    [ -s "$W/ctr.new" ] || return 1
+    mv "$W/ctr.new" "$W/ctr"
 }
 ctr_sum() {  # ctr_sum PREFIX : the sum of the counters that start with PREFIX ("-" when the server has none)
     awk -F '=' -v p="$1" 'index($1, p) == 1 { s += $2; c++ } END { if (c) printf "%.0f\n", s; else print "-" }' "$W/ctr"
+}
+
+DIED_UTC=""; DIED_S=""
+watch_server() {  # note when the server (ours, or --pid) is first seen gone
+    [ -z "$DIED_UTC" ] && [ -n "$SPID" ] || return 0
+    kari_alive "$SPID" && return 0
+    DIED_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ); DIED_S=$(($(date +%s) - START))
+    echo "t4: the server ended during the run (seen at $DIED_S s)" >&2
+}
+HOG_DIED_S=""; HOG=off
+watch_hog() {  # HOG = off (none running from the start), alive or dead
+    [ -n "$HPID" ] || return 0
+    if kari_alive "$HPID"; then HOG=alive; return 0; fi
+    HOG=dead
+    [ -n "$HOG_DIED_S" ] || { HOG_DIED_S=$(($(date +%s) - START)); echo "t4: the memory hog died during the run (seen at $HOG_DIED_S s)" >&2; }
 }
 
 run_client() {  # run_client SECONDS : one run, its JSON in $W/json
@@ -199,38 +223,57 @@ run_client() {  # run_client SECONDS : one run, its JSON in $W/json
         "$DNSHERD" -s "$_s" -d "$NAMES" -Q "$QPS" -l "$1" -j > "$W/json" 2> "$W/client.err" &
     fi
     CPID=$!
+    while kari_alive "$CPID"; do watch_server; sleep 0.5; done
     wait "$CPID"; _crc=$?
     CPID=""
     return $_crc
 }
 
-printf 'time\telapsed_s\tsent\tanswered\tlost\tloss_pct\tp50_ms\tp99_ms\tmax_ms\trss_karidns_kb\trss_dbloader_kb\tpark_drop\tlookup_drop\tcold_shed_admit\tcounters\n' > "$OUT/t4_samples.tsv"
+printf 'time\telapsed_s\tsent\tanswered\tlost\tloss_pct\tp50_ms\tp99_ms\tmax_ms\trss_karidns_kb\trss_dbloader_kb\tpark_drop\tlookup_drop\tcold_shed_admit\thog\tcounters\n' > "$OUT/t4_samples.tsv"
 counters; cp "$W/ctr" "$W/ctr.first"
+CTR_S=0; CTR_FAILED=""
 [ -z "$CTLSOCK" ] || [ -s "$W/ctr.first" ] || die "karictl gives no counters (check --ctl-sock and --ctl-conf)"
 echo "t4: $CLIENT at $QPS/s on $SERVER for $DURATION s, a sample every $INTERVAL s"
-START=$(date +%s); DONE=0
+START=$(date +%s); DONE=0; ROWS=0
 while [ $DONE -lt "$DURATION" ]; do
     step=$INTERVAL
     [ $((DONE + step)) -le "$DURATION" ] || step=$((DURATION - DONE))
     run_client "$step"; rc=$?
     DONE=$((DONE + step))
-    if [ $rc -ge 2 ] && [ ! -s "$W/json" ]; then cat "$W/client.err" >&2; die "$CLIENT failed (status $rc)"; fi
+    watch_server
+    if [ $rc -ge 2 ] && [ ! -s "$W/json" ]; then
+        cat "$W/client.err" >&2
+        [ -n "$DIED_UTC" ] || die "$CLIENT failed (status $rc)"
+        break
+    fi
     if [ "$CLIENT" = dnsqps ]; then
         sent=$(num sent "$W/json"); got=$(num completed "$W/json"); lost=$(num lost "$W/json")
     else
         sent=$(num lookups "$W/json"); got=$(num ok "$W/json"); lost=$(num failed "$W/json")
     fi
     loss=$(awk -v l="$lost" -v s="$sent" 'BEGIN { if (s + 0 > 0) printf "%.4f\n", 100 * l / s; else print "-" }')
-    counters || [ -z "$CTLSOCK" ] || echo "t4: warning: no status from karictl at $DONE s" >&2
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    park="-"; lookup="-"; cold="-"; all="-"
+    if counters; then
+        CTR_S=$(($(date +%s) - START)); CTR_FAILED=""
+        park=$(ctr_sum store.park.drop.); lookup=$(ctr_sum store.lookup.drop.); cold=$(ctr_sum store.cold_page.shed_admit)
+        all=$(tr '\n' ';' < "$W/ctr")
+    elif [ -n "$CTLSOCK" ]; then
+        CTR_FAILED=1
+        echo "t4: warning: no counters from karictl at $DONE s" >&2
+    fi
+    watch_hog
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(($(date +%s) - START))" "$sent" "$got" "$lost" "$loss" \
         "$(ms "$(num p50 "$W/json")")" "$(ms "$(num p99 "$W/json")")" "$(ms "$(num max "$W/json")")" \
         "$(rss karidns)" "$(rss karidns-dbloader)" \
-        "$(ctr_sum store.park.drop.)" "$(ctr_sum store.lookup.drop.)" "$(ctr_sum store.cold_page.shed_admit)" \
-        "$(tr '\n' ';' < "$W/ctr")" >> "$OUT/t4_samples.tsv"
+        "$park" "$lookup" "$cold" "$HOG" "$all" >> "$OUT/t4_samples.tsv"
+    ROWS=$((ROWS + 1))
     tail -n 1 "$OUT/t4_samples.tsv" | awk -F '\t' '{ print "t4: " $2 " s: sent " $3 ", lost " $5 ", p99 " $8 " ms, RSS " $10 " KB" }'
-    if [ -n "$KPID" ]; then kari_alive "$KPID" || { echo "t4: karidns ended during the run" >&2; break; }; fi
+    [ -z "$DIED_UTC" ] || break
 done
+watch_server
+watch_hog
+ELAPSED=$(($(date +%s) - START))
 
 # ---------------------------------------------------------------- summary
 {
@@ -240,6 +283,9 @@ done
     echo "- server: $SERVER${CONF:+ (started here)}"
     echo "- client: $CLIENT, $QPS per second, $DURATION s in runs of $INTERVAL s; names: $(wc -l < "$NAMES" | tr -d ' ') lines"
     echo "- memory pressure: $PRESSURE_STATE"
+    [ -z "$HOG_DIED_S" ] || echo "- **the memory hog died during the run** (first seen $HOG_DIED_S s after the start): the later samples ran without pressure"
+    echo "- actual duration: $ELAPSED s ($ROWS sample(s))"
+    [ -z "$DIED_UTC" ] || echo "- **the server ended during the run**: seen at $DIED_UTC, $DIED_S s after the start; the run stopped after $ELAPSED s of $DURATION s"
     echo
     awk -F '\t' '
         function num(v) { return v != "-" }
@@ -265,6 +311,7 @@ done
     if [ -n "$CTLSOCK" ]; then
         echo "The status.* values, the counters that changed during the run, and every park / lookup / cold-page drop counter the server has:"
         echo
+        [ -z "$CTR_FAILED" ] || printf 'The last read of the counters failed: "after" is the last successful read, %s s after the start.\n\n' "$CTR_S"
         echo "| counter | before | after | change |"
         echo "|---|---|---|---|"
         awk -F '=' 'FILENAME == ARGV[1] { a[$1] = $2; next }
@@ -279,3 +326,4 @@ done
     echo "All samples: t4_samples.tsv."
 } > "$OUT/t4_summary.md"
 cat "$OUT/t4_summary.md"
+[ -z "$DIED_UTC" ] || exit 1
