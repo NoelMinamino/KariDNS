@@ -310,7 +310,7 @@ sudo rpm -ivh dag-?.?.?-1.el9.x86_64.rpm
 ```sh
 # Download and install with DPKG
 curl -LO https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/dag_?.?.?_amd64.deb
-sudo dpkg -i dag_?.?.?_amd64.deb
+sudo apt-get install ./dag_?.?.?_amd64.deb
 ```
 
 #### Generic Linux Tarball (.tar.gz)

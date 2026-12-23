@@ -15,9 +15,20 @@ check (6). Section 6 also has the roll back.
 
 ## From 0.7.1 to 0.7.2
 
-Only the `dag` deb changes. On Debian and Ubuntu install it (`sudo apt-get install ./dag_0.7.2_amd64.deb`): the files of the earlier debs belong to
-uid 1001, not to root ([CHANGES.md](../CHANGES.md)). A server of 0.7.1 gains nothing from 0.7.2; the configuration, the zone store and the database
-stay as they are.
+Only the Linux `dag` deb and tarball change. A server of 0.7.1 gains nothing from 0.7.2; the configuration, the zone store and the database stay as they are.
+
+The files of every earlier `dag` deb belong to uid 1001, not to root. Where a local user has that number (`getent passwd 1001`), this user could change
+the programs. On Debian and Ubuntu:
+
+1. **Look before you install**, because the new deb overwrites what there is to see: `dpkg --verify dag`. A line with a `5` for `/usr/bin/dag` or
+   `/usr/bin/dnsqps` says that the program is not the one of the package. `find /usr/share/doc/dag -uid 1001` lists the files there; those that
+   `dpkg -L dag` does not name are not the package's. No line is no proof: a file can have been changed and put back.
+2. **Install the new deb**: `sudo apt-get install ./dag_0.7.2_amd64.deb` (arm64: `./dag_0.7.2_arm64.deb`). It writes new files and gives the package's
+   directories back to root. If you cannot install it now, remove the old one: `sudo dpkg --purge dag`. Do not only `chown` the files: a program that was
+   changed would then be root's, and a user who holds the file open can still write to it.
+3. If a program was changed and root ran it, treat the whole system as compromised, not only `dag`.
+
+A tarball that root unpacked and that is used in place: delete the directory and unpack the new one. Files copied with `sudo cp` belong to root.
 
 ## From 0.7.0 to 0.7.1
 

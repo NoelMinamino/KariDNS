@@ -80,6 +80,8 @@ To look at a package without installing it: `pkg info -F <file>`, `pkg info -l -
    git push origin vx.y.z
    ```
 
+   A fix release of an earlier line (0.7.2 while `main` is 0.8) is made on a branch `release/x.y.z` from the last tag of that line, with the fix only: steps 1 and 3 hold, the tag goes on that branch, and `main` gets the fix and the sections of CHANGES.md and UPGRADING.md by a pull request of its own, never by a merge of the release branch.
+
 3. The release workflow (`.github/workflows/release.yml`, started by the pushed tag only) calls the reusable build `.github/workflows/release-build.yml`, which starts with the job "Check the tag against the file VERSION": it runs `tests/run_version_test.sh` and **refuses a tag that is not `v` + the number of `VERSION`** (the fix is `make set-version`, a new commit, and the tag on that commit). Then it builds and tests the packages of every platform with the number without its `v` (each build runs `./configure --march=none`: the baseline instruction set, not the CPU of the build host), and then `release.yml` publishes a draft release with the files and `SHA256SUMS.txt` and pushes the formula to the Homebrew tap (the only job with `contents: write` and the tap token).
 4. Check the draft release and publish it.
 
