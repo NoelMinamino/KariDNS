@@ -5,6 +5,7 @@
 #include "../tools/dnsherd/dnsherd.h"
 #include "../tools/dnsherd/dnsherd_loop.h"
 #include <arpa/inet.h>
+#include <errno.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
@@ -1144,6 +1145,47 @@ static void test_ctl_flood(void) {
     dq_ctl_free(&x);
 }
 
+/* the stop flag is set before the controller waits for a connection that nobody answers (a signal that came a moment before poll()): it leaves at once, it does not
+ * wait for --agent-timeout.  The listener's queue is full, so a further connection stays on its way */
+static void test_ctl_stop_connect(void) {
+    static atomic_bool stop;
+    enum { NFILL = 64 };
+    int fill[NFILL], n = 0;
+    bool full = false;
+    struct sockaddr_in in;
+    socklen_t il = sizeof in;
+    memset(&in, 0, sizeof in);
+    in.sin_family = AF_INET;
+    in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(bind(ls, (struct sockaddr *)&in, sizeof in) == 0 && getsockname(ls, (struct sockaddr *)&in, &il) == 0 && listen(ls, 1) == 0);
+    while (n < NFILL && !full) {
+        int s = fill[n++] = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(dq_sock_nonblock(s) == 0);
+        struct pollfd pf = { s, POLLOUT, 0 };
+        full = connect(s, (struct sockaddr *)&in, sizeof in) < 0 && errno == EINPROGRESS && poll(&pf, 1, 300) == 0;
+    }
+    if (full) {
+        char name[32];
+        snprintf(name, sizeof name, "127.0.0.1:%d", ntohs(in.sin_port));
+        for (int k = 0; k < 2; k++) {   /* stopped; and not stopped: the time limit holds */
+            dq_ctl_t x = { .tool = "dnsherd", .timeout = k ? 0.5 : 20, .stop = &stop };
+            atomic_store(&stop, k == 0);
+            CHECK(dq_ctl_init(&x, name) == 0);
+            uint64_t t0 = dq_now_ns();
+            CHECK(dq_ctl_start(&x, "") == -1);
+            double dt = (double)(dq_now_ns() - t0) / 1e9;
+            CHECK(k ? dt >= 0.5 : dt < 10);
+            if (k ? dt < 0.5 : dt >= 10) fprintf(stderr, "  stop %d: the controller left after %.3f s\n", !k, dt);
+            dq_ctl_free(&x);
+        }
+    } else {
+        printf("SKIP: a stop while the controller connects (this system answers although the queue of the listener is full)\n");
+    }
+    while (n) close(fill[--n]);
+    close(ls);
+}
+
 int main(void) {
     dq_net_init();
     test_cookie_wire();
@@ -1161,6 +1203,7 @@ int main(void) {
     test_bad_servers();
     test_agent();
     test_ctl_flood();
+    test_ctl_stop_connect();
     if (g_fail) {
         fprintf(stderr, "dnsherd unit tests: %d of %d checks failed\n", g_fail, g_checks);
         return 1;

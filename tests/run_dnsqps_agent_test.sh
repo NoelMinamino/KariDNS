@@ -43,6 +43,7 @@ wait_exit() {
 }
 start_agent() { # port [extra args]: starts an agent, waits until it listens, adds its PID to PIDS and AGENT_PID
     _p=$1; shift
+    : > "$W/agent$_p.log"   # (an agent started again on this port: its own line is waited for, not that of the one before)
     "$DQ" -r --agent "127.0.0.1:$_p" "$@" > "$W/agent$_p.log" 2>&1 &
     AGENT_PID=$!
     PIDS="$PIDS $AGENT_PID"
@@ -163,6 +164,8 @@ print STDERR "listening\n";
 my $c = $s->accept or die;
 my $m = "HELLO\nv=2\nnonce=00112233445566778899aabbccddeeff\nauth=0\n";
 print $c pack('N', length $m), $m;
+my $c2 = $s->accept or die;   # the next controller: not even a HELLO ($c stays open)
+print STDERR "second\n";
 sleep 30;   # takes the run, says nothing
 PERL
 perl "$W/hung.pl" "$A4" 2> "$W/hung.err" &
@@ -180,7 +183,7 @@ echo "ok: an agent that is not ready in time: exit $rc after $((t1 - t0)) s"
 "$DQ" -r --agents "127.0.0.1:$A4" $CTL -N 1000 --agent-timeout 30 > "$W/r7b.out" 2> "$W/r7b.err" &
 CTLPID=$!
 PIDS="$PIDS $CTLPID"
-sleep 1
+kari_wait_log "$W/hung.err" second 15 || fail "the controller did not connect to the silent agent"
 kill -TERM "$CTLPID" 2>/dev/null
 wait_exit "$CTLPID" 8 || { kill -9 "$CTLPID" 2>/dev/null; fail "the controller waited for an agent that is not ready after SIGTERM"; }
 wait "$CTLPID"; rc=$?
