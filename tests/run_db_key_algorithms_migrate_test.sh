@@ -24,6 +24,7 @@ cd "$ROOT" || exit 1
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_keyalg.XXXXXX") || exit 1
 chmod 755 "$T"
 . "$ROOT/tests/db/pg_lib.sh"
+. "$ROOT/tests/db/sqlite_lib.sh"
 cleanup() { pg_cleanup; rm -rf "$T"; }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
@@ -65,27 +66,27 @@ else
     sq < tests/db/pdns_schema.sqlite3.sql > /dev/null
     sq < "$T/ext07.sqlite3.sql" > /dev/null 2> "$T/e.err" || fail "the 0.7 extension file" "$(cat "$T/e.err")"
     sq < "$T/audit07.sqlite3.sql" > /dev/null 2> "$T/e.err" || fail "the 0.7 audit file" "$(cat "$T/e.err")"
-    sq "$DATA"
-    sq "$ROWS" > "$T/rows.before"
-    eq "0.7: three requests, ids 1 to 3, the counter at 4" "$(sq "SELECT count(*) || ' ' || max(id) FROM karidns_key_requests") $(sq "SELECT seq FROM sqlite_sequence WHERE name = 'karidns_key_requests'")" "3 3 4"
-    sq "SELECT name || '|' || sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'karidns_key_requests' ORDER BY name" > "$T/trig.before"
-    eq "0.7: the three audit triggers of the table" "$(sq "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'karidns_key_requests'")" 3
+    q "$DB" "$DATA"
+    q "$DB" "$ROWS" > "$T/rows.before"
+    eq "0.7: three requests, ids 1 to 3, the counter at 4" "$(q "$DB" "SELECT count(*) || ' ' || max(id) FROM karidns_key_requests") $(q "$DB" "SELECT seq FROM sqlite_sequence WHERE name = 'karidns_key_requests'")" "3 3 4"
+    q "$DB" "SELECT name || '|' || sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'karidns_key_requests' ORDER BY name" > "$T/trig.before"
+    eq "0.7: the three audit triggers of the table" "$(q "$DB" "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'karidns_key_requests'")" 3
     case $(try18 18) in *"CHECK constraint failed"*) pass "0.7: algorithm 18 is refused (fail-before)" ;; *) fail "0.7 took algorithm 18" ;; esac
     sq < db/karidns_ext.sqlite3.sql > /dev/null 2> "$T/e.err"
     case $(try18 18) in *"CHECK constraint failed"*) pass "karidns_ext.sqlite3.sql applied again does not change the table (CREATE TABLE IF NOT EXISTS): still refused" ;; *) fail "ext alone changed the table" ;; esac
 
     # a copy that cannot take every row rolls everything back (a row of algorithm 5, put in with the CHECK off: a 0.8 table refuses it)
     cp "$DB" "$T/bad.db"
-    sqlite3 "$T/bad.db" "PRAGMA ignore_check_constraints = ON; INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type, state, done_at) VALUES (3, 'enable', 5, 'csk', 'done', 1)"
-    sqlite3 "$T/bad.db" "SELECT sql FROM sqlite_master WHERE name = 'karidns_key_requests'" > "$T/bad.schema.before"
-    sqlite3 "$T/bad.db" "$ROWS" > "$T/bad.rows.before"
-    sqlite3 "$T/bad.db" "PRAGMA integrity_check" > "$T/bad.integrity.before"
+    q "$T/bad.db" "PRAGMA ignore_check_constraints = ON; INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type, state, done_at) VALUES (3, 'enable', 5, 'csk', 'done', 1)"
+    q "$T/bad.db" "SELECT sql FROM sqlite_master WHERE name = 'karidns_key_requests'" > "$T/bad.schema.before"
+    q "$T/bad.db" "$ROWS" > "$T/bad.rows.before"
+    q "$T/bad.db" "PRAGMA integrity_check" > "$T/bad.integrity.before"
     sqlite3 "$T/bad.db" < db/karidns_ext_key_algorithms.sqlite3.sql > "$T/bad.out" 2>&1
     grep -q 'CHECK constraint failed' "$T/bad.out" && pass "a row the new table refuses: the copy fails" || fail "the copy did not fail" "$(cat "$T/bad.out")"
-    eq "...and the table is the old one (its CREATE text)" "$(sqlite3 "$T/bad.db" "SELECT sql FROM sqlite_master WHERE name = 'karidns_key_requests'")" "$(cat "$T/bad.schema.before")"
-    eq "...with every row" "$(sqlite3 "$T/bad.db" "$ROWS" | cksum)" "$(cksum < "$T/bad.rows.before")"
-    eq "...its triggers, its three indexes, and no table left over" "$(sqlite3 "$T/bad.db" "SELECT count(*) FROM sqlite_master WHERE tbl_name = 'karidns_key_requests' AND type IN ('trigger', 'index')") $(sqlite3 "$T/bad.db" "SELECT count(*) FROM sqlite_master WHERE name LIKE 'karidns_key_requests_new%' OR name LIKE 'karidns_mig%'")" "6 0"
-    eq "...integrity_check says what it said before (the row of algorithm 5 breaks the CHECK, and nothing else)" "$(sqlite3 "$T/bad.db" "PRAGMA integrity_check")" "$(cat "$T/bad.integrity.before")"
+    eq "...and the table is the old one (its CREATE text)" "$(q "$T/bad.db" "SELECT sql FROM sqlite_master WHERE name = 'karidns_key_requests'")" "$(cat "$T/bad.schema.before")"
+    eq "...with every row" "$(q "$T/bad.db" "$ROWS" | cksum)" "$(cksum < "$T/bad.rows.before")"
+    eq "...its triggers, its three indexes, and no table left over" "$(q "$T/bad.db" "SELECT count(*) FROM sqlite_master WHERE tbl_name = 'karidns_key_requests' AND type IN ('trigger', 'index')") $(q "$T/bad.db" "SELECT count(*) FROM sqlite_master WHERE name LIKE 'karidns_key_requests_new%' OR name LIKE 'karidns_mig%'")" "6 0"
+    eq "...integrity_check says what it said before (the row of algorithm 5 breaks the CHECK, and nothing else)" "$(q "$T/bad.db" "PRAGMA integrity_check")" "$(cat "$T/bad.integrity.before")"
 
     # a database another connection holds: a RESERVED lock (BEGIN IMMEDIATE of a second sqlite3, fed through a FIFO) held until the migration has said that its
     # BEGIN IMMEDIATE failed (after the 5 s of .timeout), then given back.  .bail on: the migration has stopped there, so nothing of it runs once the lock is gone
@@ -93,17 +94,26 @@ else
     # file that has .timeout 3000, as an operator's ~/.sqliterc may: with it a file without .bail waits for the lock in each statement after the failed BEGIN
     # and runs the rest once the lock is gone (fail-before of the 0.8 file before .bail on)
     L=$T/lock.db
+    # the holder has given the lock back only when it has exited: closing the last connection of a WAL database takes an exclusive lock (the checkpoint, the
+    # -wal deleted), and a read made then fails with "database is locked" (CI flake: it came out as an empty result)
+    holder_end() {
+        i=0; while [ $i -lt 300 ] && kill -0 "$LK" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+        if kill -0 "$LK" 2>/dev/null; then fail "the lock holder did not exit within 30 s" "$(cat "$T/lock.holder")"; kill "$LK" 2>/dev/null; fi
+        wait "$LK"; lkrc=$?
+    }
     cp "$DB" "$L"
-    sqlite3 "$L" "SELECT sql FROM sqlite_master WHERE name = 'karidns_key_requests'" > "$T/lock.schema.before"
-    sqlite3 "$L" "$ROWS" > "$T/lock.rows.before"
+    q "$L" "SELECT sql FROM sqlite_master WHERE name = 'karidns_key_requests'" > "$T/lock.schema.before"
+    q "$L" "$ROWS" > "$T/lock.rows.before"
     locked() { sqlite3 "$L" "BEGIN IMMEDIATE; ROLLBACK;" 2>&1 | grep -q 'locked'; }
     mkfifo "$T/lock.fifo"
     sqlite3 "$L" < "$T/lock.fifo" > "$T/lock.holder" 2>&1 &
     LK=$!
     exec 7> "$T/lock.fifo"
-    (echo "BEGIN IMMEDIATE; INSERT INTO domains (id, name, type) VALUES (9, 'lock.test', 'NATIVE');" >&7) 2>/dev/null       # (a subshell: a holder that died is no SIGPIPE of the test)
-    i=0; while [ $i -lt 100 ] && ! locked; do sleep 0.1; i=$((i + 1)); done
-    if locked; then
+    # the holder says when it has the lock (the file lock.held, made only after the INSERT: .bail on).  It waits for a lock itself (.timeout): a probe for the
+    # lock takes it for a moment, and a BEGIN IMMEDIATE met by one failed with "database is locked"
+    (printf '%s\n' '.bail on' '.timeout 30000' 'BEGIN IMMEDIATE;' "INSERT INTO domains (id, name, type) VALUES (9, 'lock.test', 'NATIVE');" ".system touch '$T/lock.held'" >&7) 2>/dev/null       # (a subshell: a holder that died is no SIGPIPE of the test)
+    i=0; while [ $i -lt 300 ] && [ ! -f "$T/lock.held" ] && kill -0 "$LK" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    if [ -f "$T/lock.held" ] && locked; then
         echo ".timeout 3000" > "$T/lock.rc"
         sqlite3 -init "$T/lock.rc" "$L" < db/karidns_ext_key_algorithms.sqlite3.sql > "$T/lock.out" 2>&1 &
         MG=$!
@@ -115,62 +125,64 @@ else
         if kill -0 "$MG" 2>/dev/null; then fail "the migration did not end within 30 s after the lock was given back" "$(cat "$T/lock.out")"; kill "$MG" 2>/dev/null; fi
         wait "$MG"; rc=$?
         [ "$rc" -ne 0 ] && pass "...it stops with an error (exit status $rc)" || fail "the migration of a locked database exited 0" "$(cat "$T/lock.out")"
-        eq "...the table is the old one (its CREATE text), also after the lock was given back" "$(sqlite3 "$L" "SELECT sql FROM sqlite_master WHERE name = 'karidns_key_requests'")" "$(cat "$T/lock.schema.before")"
-        eq "...with every row" "$(sqlite3 "$L" "$ROWS" | cksum)" "$(cksum < "$T/lock.rows.before")"
-        eq "...its triggers, its three indexes, no table left over, and the holder's row rolled back" "$(sqlite3 "$L" "SELECT count(*) FROM sqlite_master WHERE tbl_name = 'karidns_key_requests' AND type IN ('trigger', 'index')") $(sqlite3 "$L" "SELECT count(*) FROM sqlite_master WHERE name LIKE 'karidns_key_requests_new%' OR name LIKE 'karidns_mig%'") $(sqlite3 "$L" "SELECT count(*) FROM domains WHERE id = 9")" "6 0 0"
-        case $(sqlite3 "$L" "INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type, state, done_at) VALUES (3, 'enable', 18, 'csk', 'done', 1)" 2>&1) in
+        holder_end
+        [ "$lkrc" -eq 0 ] && [ ! -s "$T/lock.holder" ] && pass "...the holder rolled back and exited" || fail "the lock holder (exit status $lkrc)" "$(cat "$T/lock.holder")"
+        eq "...the table is the old one (its CREATE text), also after the lock was given back" "$(q "$L" "SELECT sql FROM sqlite_master WHERE name = 'karidns_key_requests'")" "$(cat "$T/lock.schema.before")"
+        eq "...with every row" "$(q "$L" "$ROWS" | cksum)" "$(cksum < "$T/lock.rows.before")"
+        eq "...its triggers, its three indexes, no table left over, and the holder's row rolled back" "$(q "$L" "SELECT count(*) FROM sqlite_master WHERE tbl_name = 'karidns_key_requests' AND type IN ('trigger', 'index')") $(q "$L" "SELECT count(*) FROM sqlite_master WHERE name LIKE 'karidns_key_requests_new%' OR name LIKE 'karidns_mig%'") $(q "$L" "SELECT count(*) FROM domains WHERE id = 9")" "6 0 0"
+        sqlite3 "$L" "INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type, state, done_at) VALUES (3, 'enable', 18, 'csk', 'done', 1)" > "$T/lock.try18" 2>&1; rc=$?
+        case $(cat "$T/lock.try18") in
             *"CHECK constraint failed"*) pass "...and it still refuses algorithm 18 (nothing of the migration ran)" ;;
-            *) fail "a part of the migration ran after the lock was gone (algorithm 18 is taken)" ;;
+            *) fail "algorithm 18 was not refused by the CHECK after the lock was gone (exit status $rc; 0: a part of the migration ran)" "$(cat "$T/lock.try18")" ;;
         esac
     else
         exec 7>&-
-        fail "the second connection did not get its lock in 10 s" "$(cat "$T/lock.holder")"
+        fail "the second connection did not get its lock in 30 s" "$(cat "$T/lock.holder")"
+        holder_end
     fi
-    i=0; while [ $i -lt 100 ] && kill -0 "$LK" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
-    kill "$LK" 2>/dev/null; wait "$LK" 2>/dev/null
 
     # the migration, then the audit file (the order of docs/UPGRADING.md)
     sq < db/karidns_ext_key_algorithms.sqlite3.sql > "$T/m1.out" 2>&1 && [ ! -s "$T/m1.out" ] && pass "db/karidns_ext_key_algorithms.sqlite3.sql applies (no error, no row without its zone)" || fail "the migration" "$(cat "$T/m1.out")"
-    eq "...and leaves no table behind" "$(sq "SELECT count(*) FROM sqlite_master WHERE name LIKE 'karidns_key_requests_new%' OR name LIKE 'karidns_mig%'")" 0
-    eq "...the triggers went with the old table (karidns_audit.sqlite3.sql makes them again)" "$(sq "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'karidns_key_requests'")" 0
+    eq "...and leaves no table behind" "$(q "$DB" "SELECT count(*) FROM sqlite_master WHERE name LIKE 'karidns_key_requests_new%' OR name LIKE 'karidns_mig%'")" 0
+    eq "...the triggers went with the old table (karidns_audit.sqlite3.sql makes them again)" "$(q "$DB" "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'karidns_key_requests'")" 0
     sq < db/karidns_audit.sqlite3.sql > /dev/null 2> "$T/e.err" || fail "the audit file" "$(cat "$T/e.err")"
-    eq "the rows are the same (every column, every id)" "$(sq "$ROWS" | cksum)" "$(cksum < "$T/rows.before")"
-    sq "SELECT name || '|' || sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'karidns_key_requests' ORDER BY name" > "$T/trig.after"
+    eq "the rows are the same (every column, every id)" "$(q "$DB" "$ROWS" | cksum)" "$(cksum < "$T/rows.before")"
+    q "$DB" "SELECT name || '|' || sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'karidns_key_requests' ORDER BY name" > "$T/trig.after"
     eq "the audit triggers are back, the ones they were" "$(cksum < "$T/trig.after")" "$(cksum < "$T/trig.before")"
-    eq "the three indexes" "$(sq "SELECT group_concat(name, ' ') FROM (SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'karidns_key_requests' AND name NOT LIKE 'sqlite_%' ORDER BY name)")" "karidns_key_requests_domain_idx karidns_key_requests_one_pending_idx karidns_key_requests_pending_idx"
-    eq "the counter is kept: the next id is 5, not 4" "$(sq "INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type, state, done_at) VALUES (3, 'enable', 18, 'ksk', 'done', 1) RETURNING id")" 5
-    eq "...algorithm 18 is taken now, and the audit log has the row" "$(sq "SELECT count(*) FROM karidns_audit_log WHERE table_name = 'karidns_key_requests' AND op = 'I' AND row_id = 5 AND json_extract(after, '\$.algorithm') = 18")" 1
+    eq "the three indexes" "$(q "$DB" "SELECT group_concat(name, ' ') FROM (SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'karidns_key_requests' AND name NOT LIKE 'sqlite_%' ORDER BY name)")" "karidns_key_requests_domain_idx karidns_key_requests_one_pending_idx karidns_key_requests_pending_idx"
+    eq "the counter is kept: the next id is 5, not 4" "$(q "$DB" "INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type, state, done_at) VALUES (3, 'enable', 18, 'ksk', 'done', 1) RETURNING id")" 5
+    eq "...algorithm 18 is taken now, and the audit log has the row" "$(q "$DB" "SELECT count(*) FROM karidns_audit_log WHERE table_name = 'karidns_key_requests' AND op = 'I' AND row_id = 5 AND json_extract(after, '\$.algorithm') = 18")" 1
     for a in 5 7 12 17 19 23 0 255; do
         case $(try18 $a) in *"CHECK constraint failed"*) pass "algorithm $a is refused" ;; *) fail "algorithm $a was taken" ;; esac
     done
     case $(sq "INSERT INTO karidns_key_requests (domain_id, kind, algorithm, bits, key_type, state, done_at) VALUES (3, 'enable', 18, 2048, 'csk', 'done', 1)" 2>&1) in *"CHECK constraint failed"*) pass "bits is still for RSA only" ;; *) fail "bits with algorithm 18 was taken" ;; esac
     case $(sq "INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type) VALUES (2, 'add', 18, 'zsk')" 2>&1) in *"UNIQUE constraint failed"*) pass "one open request per zone (the unique index)" ;; *) fail "a second open request was taken" ;; esac
     case $(sqlite3 "$DB" "PRAGMA foreign_keys = ON; INSERT INTO karidns_key_requests (domain_id, kind, algorithm, key_type) VALUES (99, 'enable', 18, 'csk')" 2>&1) in *"FOREIGN KEY constraint failed"*) pass "the foreign key to domains holds" ;; *) fail "a request for a zone that does not exist was taken" ;; esac
-    eq "...and a zone deleted takes its requests (ON DELETE CASCADE)" "$(sqlite3 "$DB" "PRAGMA foreign_keys = ON; DELETE FROM domains WHERE id = 3; SELECT count(*) FROM karidns_key_requests WHERE domain_id = 3")" 0
-    eq "integrity_check ok" "$(sq "PRAGMA integrity_check")" ok
+    eq "...and a zone deleted takes its requests (ON DELETE CASCADE)" "$(q "$DB" "PRAGMA foreign_keys = ON; DELETE FROM domains WHERE id = 3; SELECT count(*) FROM karidns_key_requests WHERE domain_id = 3")" 0
+    eq "integrity_check ok" "$(q "$DB" "PRAGMA integrity_check")" ok
     # a second time: the same
-    sq "SELECT type || '|' || name || '|' || sql FROM sqlite_master WHERE tbl_name = 'karidns_key_requests' ORDER BY type, name" > "$T/schema.1"
-    sq "$ROWS" > "$T/rows.1"; s1=$(sq "SELECT seq FROM sqlite_sequence WHERE name = 'karidns_key_requests'")
+    q "$DB" "SELECT type || '|' || name || '|' || sql FROM sqlite_master WHERE tbl_name = 'karidns_key_requests' ORDER BY type, name" > "$T/schema.1"
+    q "$DB" "$ROWS" > "$T/rows.1"; s1=$(q "$DB" "SELECT seq FROM sqlite_sequence WHERE name = 'karidns_key_requests'")
     sq < db/karidns_ext_key_algorithms.sqlite3.sql > "$T/m2.out" 2>&1 && [ ! -s "$T/m2.out" ] && pass "the migration applies a second time" || fail "the second migration" "$(cat "$T/m2.out")"
     sq < db/karidns_audit.sqlite3.sql > /dev/null 2>&1
-    sq "SELECT type || '|' || name || '|' || sql FROM sqlite_master WHERE tbl_name = 'karidns_key_requests' ORDER BY type, name" > "$T/schema.2"
+    q "$DB" "SELECT type || '|' || name || '|' || sql FROM sqlite_master WHERE tbl_name = 'karidns_key_requests' ORDER BY type, name" > "$T/schema.2"
     # (ALTER TABLE ... RENAME writes the new name quoted: CREATE TABLE "karidns_key_requests" (...); a fresh table has it as written)
     sed 's/^table|karidns_key_requests|CREATE TABLE "karidns_key_requests" (/table|karidns_key_requests|CREATE TABLE karidns_key_requests (/' "$T/schema.2" > "$T/schema.2n"
-    eq "...and changes nothing (schema, rows, counter)" "$(cksum < "$T/schema.2") $(sq "$ROWS" | cksum) $(sq "SELECT seq FROM sqlite_sequence WHERE name = 'karidns_key_requests'")" "$(cksum < "$T/schema.1") $(cksum < "$T/rows.1") $s1"
+    eq "...and changes nothing (schema, rows, counter)" "$(cksum < "$T/schema.2") $(q "$DB" "$ROWS" | cksum) $(q "$DB" "SELECT seq FROM sqlite_sequence WHERE name = 'karidns_key_requests'")" "$(cksum < "$T/schema.1") $(cksum < "$T/rows.1") $s1"
     # a fresh 0.8 database has the same table
     F=$T/fresh.db
     sqlite3 "$F" < tests/db/pdns_schema.sqlite3.sql > /dev/null; sqlite3 "$F" < db/karidns_ext.sqlite3.sql > /dev/null; sqlite3 "$F" < db/karidns_audit.sqlite3.sql > /dev/null
-    sqlite3 "$F" "SELECT type || '|' || name || '|' || sql FROM sqlite_master WHERE tbl_name = 'karidns_key_requests' ORDER BY type, name" > "$T/schema.fresh"
+    q "$F" "SELECT type || '|' || name || '|' || sql FROM sqlite_master WHERE tbl_name = 'karidns_key_requests' ORDER BY type, name" > "$T/schema.fresh"
     if cmp -s "$T/schema.fresh" "$T/schema.2n"; then pass "the migrated table is the table of a fresh 0.8 database (CREATE text, indexes, triggers)"; else fail "the migrated table differs from a fresh one" "$(diff "$T/schema.fresh" "$T/schema.2n")"; fi
-    sqlite3 "$F" "INSERT INTO domains (id, name, type) VALUES (1, 'a.test', 'NATIVE')"
+    q "$F" "INSERT INTO domains (id, name, type) VALUES (1, 'a.test', 'NATIVE')"
     DB=$F
     case $(try18 18 1) in "") pass "a fresh 0.8 database takes algorithm 18" ;; *) fail "a fresh database refused 18" ;; esac
     case $(try18 17 1) in *"CHECK constraint failed"*) pass "...and refuses 17" ;; *) fail "a fresh database took 17" ;; esac
     # a 0.7 database without the audit log (no karidns_audit.sqlite3.sql): it gets no triggers
     N=$T/noaudit.db
-    sqlite3 "$N" < tests/db/pdns_schema.sqlite3.sql > /dev/null; sqlite3 "$N" < "$T/ext07.sqlite3.sql" > /dev/null; sqlite3 "$N" "$DATA"
+    sqlite3 "$N" < tests/db/pdns_schema.sqlite3.sql > /dev/null; sqlite3 "$N" < "$T/ext07.sqlite3.sql" > /dev/null; q "$N" "$DATA"
     sqlite3 "$N" < db/karidns_ext_key_algorithms.sqlite3.sql > /dev/null 2>&1
-    eq "a 0.7 database without the audit triggers: migrated, no trigger made, the rows kept" "$(sqlite3 "$N" "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'karidns_key_requests'") $(sqlite3 "$N" "$ROWS" | cksum)" "0 $(cksum < "$T/rows.before")"
+    eq "a 0.7 database without the audit triggers: migrated, no trigger made, the rows kept" "$(q "$N" "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'karidns_key_requests'") $(q "$N" "$ROWS" | cksum)" "0 $(cksum < "$T/rows.before")"
 fi
 
 # ================================================================ PostgreSQL
@@ -209,6 +221,7 @@ else
     case $(pq "INSERT INTO karidns_key_requests (domain_id, kind, algorithm, bits, key_type, state, done_at) VALUES (3, 'enable', 18, 2048, 'csk', 'done', now())" 2>&1) in *"violates check constraint"*) pass "...the CHECK of bits is still there (bits only for RSA)" ;; *) fail "bits with algorithm 18 was taken" ;; esac
 fi
 
+q_report
 echo
 if [ "$FAILS" -eq 0 ]; then echo "=== run_db_key_algorithms_migrate_test: all $PASS checks passed ($SKIPS skipped) ==="; exit 0; fi
 echo "=== run_db_key_algorithms_migrate_test: $FAILS check(s) FAILED ($PASS passed) ==="

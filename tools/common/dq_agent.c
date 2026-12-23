@@ -327,7 +327,7 @@ static bool is_nonce(const char *s) {
 }
 
 /* ---------------------------------------------------------------- sockets */
-static dq_sock_t tcp_connect(const char *hostport, double timeout_s, char *err, size_t errlen) {
+static dq_sock_t tcp_connect(const char *hostport, double timeout_s, const atomic_bool *stop, char *err, size_t errlen) {
     char host[256];
     int port;
     if (!dq_hostport_strict(hostport, host, sizeof host, &port)) { snprintf(err, errlen, "bad agent address '%.60s'", hostport); return DQ_BADSOCK; }
@@ -345,7 +345,16 @@ static dq_sock_t tcp_connect(const char *hostport, double timeout_s, char *err, 
     freeaddrinfo(res);
     if (rc < 0 && !on_way) { snprintf(err, errlen, "cannot connect to %.100s: %s", hostport, dq_sock_strerror(e, eb, sizeof eb)); dq_sock_close(s); return DQ_BADSOCK; }
     if (rc < 0) {
-        if (!wait_sock(s, true, (int)(timeout_s * 1000))) { snprintf(err, errlen, "no connection to %.100s within %.0f s", hostport, timeout_s); dq_sock_close(s); return DQ_BADSOCK; }
+        /* in steps: a signal that comes before poll() (while the name is looked up, or just now) only sets *stop, it does not wake a poll() that begins after it */
+        uint64_t end = dq_now_ns() + (uint64_t)(timeout_s * 1e9);
+        while (!wait_sock(s, true, 100)) {
+            bool stopped = atomic_load(stop);
+            if (!stopped && dq_now_ns() < end) continue;
+            if (stopped) snprintf(err, errlen, "interrupted");
+            else snprintf(err, errlen, "no connection to %.100s within %.0f s", hostport, timeout_s);
+            dq_sock_close(s);
+            return DQ_BADSOCK;
+        }
         int soerr = 0;
         socklen_t sl = sizeof soerr;
         getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr, &sl);
@@ -715,7 +724,8 @@ int dq_ctl_init(dq_ctl_t *x, const char *agents) {
 static int ctl_open(dq_ctl_t *x, unsigned i) {
     dq_peer_t *a = &x->ag[i];
     char err[300];
-    dq_sock_t s = tcp_connect(a->name, x->timeout, err, sizeof err);
+    dq_sock_t s = tcp_connect(a->name, x->timeout, x->stop, err, sizeof err);
+    if (s == DQ_BADSOCK && atomic_load(x->stop)) { fprintf(stderr, "%s: aborted: interrupted\n", x->tool); return -1; }
     if (s == DQ_BADSOCK) { fprintf(stderr, "%s: agent %s: %s\n", x->tool, a->name, err); return -1; }
     dq_conn_init(&a->conn, s);
     a->conn.tag = x->tag;

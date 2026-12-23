@@ -1672,7 +1672,7 @@ static void load_repo(void) {
         if (!names[nn++]) die("out of memory");
     }
     closedir(d);
-    qsort(names, nn, sizeof(*names), cmp_names);
+    if (nn > 1) qsort(names, nn, sizeof(*names), cmp_names);
     size_t rcap = 0;
     for (size_t i = 0; i < nn; i++) {
         const char *name = names[i];

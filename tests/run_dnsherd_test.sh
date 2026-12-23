@@ -55,6 +55,10 @@ between() { perl -e 'exit !($ARGV[0] ne "" && $ARGV[0] >= $ARGV[1] && $ARGV[0] <
 SEQ="-c 1 -Q 5 --seed 99"
 # newlog: the server logs start again (the servers append)
 newlog() { : > "$W/log1"; : > "$W/log2"; }
+# bg ARGS: dnsherd in the background: OUT, ERR, BG.  The files are emptied here, not only by the child: until the child has opened them they hold the lines of the run
+# before, and a wait for a line of this run would end at once.  A SIGTERM then meets a child that is still the shell, which dies of it, or loses it (FreeBSD's sh:
+# taken by the handler of the trap that the child inherited, and gone with the exec), and dnsherd runs on
+bg() { : > "$OUT"; : > "$ERR"; "$DH" "$@" > "$OUT" 2> "$ERR" & BG=$!; PIDS="$PIDS $BG"; }
 wait_exit() { # PID SECONDS
     _i=0
     while kill -0 "$1" 2>/dev/null; do
@@ -386,8 +390,7 @@ run -s "$S1" -n www.example.test -Q 200 --burst 0.2:0.8 -l 2 --seed 11
 [ "$RC" -eq 0 ] && between "$(j lookups)" 310 490 || fail "--burst: $(j lookups) lookups, expected about 400"
 run -s "$S1" -n www.example.test -N 50 -Q 1000 --max-outstanding 1 -c 50 -t 0.2 --tcp
 [ "$RC" -eq 0 ] && [ "$(j overrun)" -ge 1 ] || fail "--max-outstanding 1: $(cat "$OUT")"
-"$DH" -j -s "$S1" -n www.example.test -Q 50 -l 60 -S 0.2 > "$OUT" 2> "$ERR" &
-HP=$!; PIDS="$PIDS $HP"
+bg -j -s "$S1" -n www.example.test -Q 50 -l 60 -S 0.2; HP=$BG
 kari_wait_log "$ERR" '^\[Interval\]' 15 2 || fail "no interval lines on the standard error with -j"
 kill -INT "$HP"; wait_exit "$HP" 10 || { kill -9 "$HP"; fail "SIGINT did not end the run"; }
 wait "$HP"; RC=$?
@@ -487,7 +490,7 @@ run $C; [ "$RC" -eq 2 ] && grep -q 'wants a key' "$ERR" || fail "no key: exit $R
 echo "ok: the shared key"
 
 # an agent killed in the run; then the controller interrupted: exit 3, and the agents are free again
-"$DH" --agents "$AG" -s "$S1" -n www.example.test -Q 100 -l 60 -S 0.5 --agent-timeout 10 > "$OUT" 2> "$ERR" & CP=$!; PIDS="$PIDS $CP"
+bg --agents "$AG" -s "$S1" -n www.example.test -Q 100 -l 60 -S 0.5 --agent-timeout 10; CP=$BG
 kari_wait_log "$OUT" '^\[Interval\]' 20 2 || fail "the run with agents did not start: $(cat "$ERR")"
 kill -9 "$PA2"
 wait_exit "$CP" 20 || { kill -9 "$CP"; fail "the controller did not end after an agent was killed"; }
@@ -495,10 +498,10 @@ wait "$CP"; RC=$?
 [ "$RC" -eq 3 ] && grep -q "aborted: agent 127.0.0.1:$A2" "$ERR" && ! grep -q Amplification "$OUT" || fail "an agent killed in the run: exit $RC $(cat "$ERR")"
 for how in "" --no-local; do
     # shellcheck disable=SC2086
-    "$DH" --agents "127.0.0.1:$A1" $how -s "$S1" -n www.example.test -Q 100 -l 60 -S 0.5 --agent-timeout 10 > "$OUT" 2> "$ERR" & CP=$!; PIDS="$PIDS $CP"
+    bg --agents "127.0.0.1:$A1" $how -s "$S1" -n www.example.test -Q 100 -l 60 -S 0.5 --agent-timeout 10; CP=$BG
     kari_wait_log "$OUT" '^\[Interval\]' 20 2 || fail "the run $how did not start: $(cat "$ERR")"
     kill -TERM "$CP"
-    wait_exit "$CP" 15 || { kill -9 "$CP"; fail "the controller $how did not end after SIGTERM"; }
+    wait_exit "$CP" 15 || { _s=$(kari_proc_line "$CP"); kill -9 "$CP"; fail "the controller $how did not end after SIGTERM: $_s $(tail -3 "$OUT" "$ERR")"; }
     wait "$CP"; RC=$?
     [ "$RC" -eq 3 ] || fail "an interrupted controller $how: exit $RC $(cat "$ERR")"
 done

@@ -8,6 +8,8 @@
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -1620,6 +1622,9 @@ static void run_tcp_io(bool keep, unsigned close_after) {
     ra.close_after = close_after;
     atomic_init(&ra.stop, false);
     CHECK(dq_reflect_tcp_socket("127.0.0.1", 0, &ra.s, &port, err, sizeof err) == 0);
+    int nodelay = 0;
+    socklen_t ndl = sizeof nodelay;
+    CHECK(getsockopt(ra.s, IPPROTO_TCP, TCP_NODELAY, &nodelay, &ndl) == 0 && nodelay != 0);   /* the answers to pipelined queries are not held back (Nagle) */
     pthread_t th;
     pthread_create(&th, NULL, tcp_refl_thread, &ra);
     dq_cfg_t c;
