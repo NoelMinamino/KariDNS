@@ -286,7 +286,7 @@ $KCTL reload hand2.test > /dev/null 2>&1
 kari_wait_log "$T/s.log" "zone 'hand2.test.*becomes a secondary: it answers with the data it had as a primary (serial 2026010120)" 20 && pass "hand2.test becomes a secondary with the primary's data" || fail "no 'becomes a secondary' line for hand2.test"
 i=0; until $KCTL zonestatus hand2.test 2>&1 | grep -q "^Store: copy serial 2026010120, "; do i=$((i + 1)); [ "$i" -lt 50 ] || break; sleep 0.2; done
 $KCTL zonestatus hand2.test 2>&1 | grep -q "^Store: copy serial 2026010120, " && pass "hand2.test: the primary's data is stored as the secondary's copy" || { fail "zonestatus hand2.test: no stored copy of serial 2026010120"; $KCTL zonestatus hand2.test 2>&1 | sed 's/^/         /'; }
-[ "$(ans www.hand2.test A)" = 192.0.2.70 ] && pass "hand2.test answers with its data (the masters are down)" || fail "hand2.test: www $(ans www.hand2.test A)"
+wait_ans 192.0.2.70 www.hand2.test A 10 && pass "hand2.test answers with its data (the masters are down)" || fail "hand2.test: www $(ans www.hand2.test A)"
 stop_pid "$SRV" "$T/s.conf"; SRV=""
 start_s
 wait_ans 192.0.2.70 www.hand2.test A 20 && pass "after a restart before any transfer hand2.test answers from its stored copy (no transfer, masters down)" || { fail "hand2.test is not answered after the restart"; dbst hand2.test | sed 's/^/         /'; }

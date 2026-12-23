@@ -143,7 +143,8 @@ waitfor 20 state_ok && pass "the state file lists the 12 zones, the most asked f
 head -1 "$ST" | grep -q '^KARIDNS-HOT-LIST 1$' && tail -1 "$ST" | grep -q "^END $NZ [0-9a-f]\{8\}$" && pass "the file has its header and an END line with the count" || fail "bad header or END line: $(head -1 "$ST") / $(tail -1 "$ST")"
 [ "$(stat -f %Lp "$ST" 2>/dev/null || stat -c %a "$ST")" = "600" ] && pass "the file is private (0600)" || fail "mode of the state file is not 0600"
 ls "$T/st" | grep -q 'tmp' && fail "a temporary file is left in the state directory: $(ls "$T/st")" || pass "no temporary file is left behind"
-W=$(field state-file written); [ "${W:-0}" -ge 1 ] && pass "dbstatus: the loader acknowledged $W write(s) of the state file" || fail "dbstatus shows no written acknowledgement"
+written_ok() { [ "$(field state-file written || true)" -ge 1 ] 2>/dev/null; }   # (counted when the HOT_ACK arrives, which is after the file is written)
+waitfor 20 written_ok; W=$(field state-file written); [ "${W:-0}" -ge 1 ] && pass "dbstatus: the loader acknowledged $W write(s) of the state file" || fail "dbstatus shows no written acknowledgement"
 cp "$ST" "$T/good.state"
 res_ok() { RES=$(field residency resident); [ "${RES:-0}" -ge "$NZ" ]; }       # (the residency line is counted at most once a second)
 waitfor 5 res_ok

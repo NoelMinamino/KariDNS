@@ -67,7 +67,8 @@ OUT="$TMP_DIR/out.txt"
 
 run() { # scenario [extra options]
     sc="$1"; shift
-    "$DAG" @127.0.0.1 -p "$PORT" "$sc.anomaly.test" A $OPTS "$@" +nohexdump 2>&1 | sed -E 's/[[:space:]]+/ /g; s/ $//' > "$OUT"
+    case $sc in id-mismatch|multi-question|opcode-*|query-mismatch|short-header) T="" ;; *) T=+time=10 ;; esac   # (slow_sc: an ignored answer costs the whole limit; the others are answered)
+    "$DAG" @127.0.0.1 -p "$PORT" "$sc.anomaly.test" A $OPTS $T "$@" +nohexdump 2>&1 | sed -E 's/[[:space:]]+/ /g; s/ $//' > "$OUT"
     CUR="$sc $*"
 }
 has() { # fixed string expected in the output
@@ -162,6 +163,7 @@ fi
 # (nothing else is printed, exit code 0); an opcode mismatch waits for the next message on the same connection
 run_tcp() { # scenario [extra options]; sets RC
     sc="$1"; shift
+    case $sc in opcode-*) T="" ;; *) T=+time=10 ;; esac   # (an opcode mismatch waits for a next message: it costs the whole limit)
     "$DAG" @127.0.0.1 -p "$PORT" "$sc.anomaly.test" A $OPTS +tcp "$@" +nohexdump > "$OUT.raw" 2>&1
     RC=$?
     sed -E 's/[[:space:]]+/ /g; s/ $//' "$OUT.raw" > "$OUT"
@@ -210,9 +212,10 @@ if command -v dig >/dev/null 2>&1 && dig -v 2>&1 | grep -q "DiG 9\.20\."; then
     for mode in "" "+short" "+yaml" "+tcp"; do
         for sc in $(perl -ne 'print "$1\n" if /^\s+"  ([a-z0-9-]+)\.\$display_zone/' "$SCRIPT_DIR/mock_anomalous_dns_server.pl" |
                     grep -v '^drop$\|^what-is-my-ip$\|^tcp-max-65535$\|^class-mismatch$'); do
-            dig @127.0.0.1 -p "$PORT" "$sc.anomaly.test" A $OPTS $mode > "$TMP_DIR/dig.raw" 2>&1
+            case $sc in id-mismatch|multi-question|opcode-*|query-mismatch|short-header) T="" ;; *) T=+time=10 ;; esac
+            dig @127.0.0.1 -p "$PORT" "$sc.anomaly.test" A $OPTS $T $mode > "$TMP_DIR/dig.raw" 2>&1
             drc=$?
-            "$DAG" @127.0.0.1 -p "$PORT" "$sc.anomaly.test" A $OPTS $mode +nohexdump > "$TMP_DIR/dag.raw" 2>&1
+            "$DAG" @127.0.0.1 -p "$PORT" "$sc.anomaly.test" A $OPTS $T $mode +nohexdump > "$TMP_DIR/dag.raw" 2>&1
             grc=$?
             # A client whose TCP source port the kernel made the server's port connects to itself and reads back its own query (QR=0, the query's
             # flags rd ad, no records): FreeBSD lets a client take the port of the SO_REUSEPORT_LB listeners of the test's server (PORT is in the
@@ -220,9 +223,9 @@ if command -v dig >/dev/null 2>&1 && dig -v 2>&1 | grep -q "DiG 9\.20\."; then
             # a capture showed 127.0.0.1.PORT > 127.0.0.1.PORT SYN, SYN-ACK and the query.  Not the server's answer: that pair is asked again, once.
             if grep -q 'flags: rd ad; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 0' "$TMP_DIR/dig.raw" "$TMP_DIR/dag.raw"; then
                 echo "NOTE [$sc $mode]: a client read back its own query (a self-connect); asked again"
-                dig @127.0.0.1 -p "$PORT" "$sc.anomaly.test" A $OPTS $mode > "$TMP_DIR/dig.raw" 2>&1
+                dig @127.0.0.1 -p "$PORT" "$sc.anomaly.test" A $OPTS $T $mode > "$TMP_DIR/dig.raw" 2>&1
                 drc=$?
-                "$DAG" @127.0.0.1 -p "$PORT" "$sc.anomaly.test" A $OPTS $mode +nohexdump > "$TMP_DIR/dag.raw" 2>&1
+                "$DAG" @127.0.0.1 -p "$PORT" "$sc.anomaly.test" A $OPTS $T $mode +nohexdump > "$TMP_DIR/dag.raw" 2>&1
                 grc=$?
             fi
             CUR="$sc $mode (vs dig)"

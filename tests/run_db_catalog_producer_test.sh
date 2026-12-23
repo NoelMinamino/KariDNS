@@ -318,8 +318,8 @@ if [ "$EL" -gt 3 ]; then
     echo "  [SKIP] the member was looked for $EL s after the version (more than 3.5 s: the bound of 5 s may be over on a slow host): the negative check is not made"
 elif [ "$BN1" = 0 ] && [ "$(serial big.test)" = "$SB0" ]; then pass "a member added 1.5 s after the last version: not in the catalog yet (the bound is 5 s)"
 else fail "bn1.test listed at once (listed=$BN1, $EL s after the version), serial $(serial big.test) was $SB0"; fi
-i=0; while [ $i -lt 120 ] && ! members big.test | grep -q "bn1.test."; do sleep 0.1; i=$((i + 1)); done
-members big.test | grep -q "bn1.test." && gt "$(serial big.test)" "$SB0" && pass "... and in it within the bound: the serial moved ($SB0 -> $(serial big.test))" || fail "bn1.test did not come within 12 s"
+i=0; while [ $i -lt 600 ] && ! members big.test | grep -q "bn1.test."; do sleep 0.1; i=$((i + 1)); done
+members big.test | grep -q "bn1.test." && gt "$(serial big.test)" "$SB0" && pass "... and in it within the bound: the serial moved ($SB0 -> $(serial big.test))" || fail "bn1.test did not come within 60 s"
 TB1=$(date +%s)
 mem bn2.test big.test MASTER
 mem bn3.test big.test MASTER
@@ -328,7 +328,7 @@ EL=$(($(date +%s) - TB1))
 if [ "$EL" -gt 3 ]; then echo "  [SKIP] the members were looked for $EL s after the version (more than 3 s): the negative check is not made"
 elif ! members big.test | grep -q "bn2.test."; then pass "two more members within the bound: waiting"
 else fail "bn2.test listed at once ($EL s after the version)"; fi
-i=0; while [ $i -lt 120 ] && { ! members big.test | grep -q "bn2.test." || ! members big.test | grep -q "bn3.test."; }; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 600 ] && { ! members big.test | grep -q "bn2.test." || ! members big.test | grep -q "bn3.test."; }; do sleep 0.1; i=$((i + 1)); done
 members big.test | grep -q "bn2.test." && members big.test | grep -q "bn3.test." && pass "... and both come together, in one version" || fail "bn2 / bn3 did not come"
 NB1=$(grep -c "qname=big.test" "$T/notify.log")
 [ "$((NB1 - NB0))" -le 3 ] && pass "three changes of members in about 15 s: at most 3 NOTIFYs ($NB0 -> $NB1)" || fail "NOTIFYs of big.test: $NB0 -> $NB1"

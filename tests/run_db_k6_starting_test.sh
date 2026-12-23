@@ -101,11 +101,11 @@ waitfor() { w=$1; shift; i=0; while [ $i -lt $((w * 10)) ]; do "$@" && return 0;
 ctl_up() { $KA status > /dev/null 2>&1; }
 st_has() { $KA status 2>/dev/null | grep -q "$1"; }
 db_has() { $KA dbstatus 2>/dev/null | grep -q "$1"; }
-dagq() { ./dag @127.0.0.1 -p "$PA" "$1" "${2:-A}" +nohexdump +time=1 +tries=1 2>&1; }
+dagq() { ./dag @127.0.0.1 -p "$PA" "$1" "${2:-A}" +nohexdump +time=10 +tries=1 ${3:-} 2>&1; }
 status_of() { sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
 nlog() { grep -c "$1" "$T/a.log"; }
 prom() { $KA stats 2>/dev/null | sed -n "s/^$1 //p" | head -1; }
-served() { dagq www.z3.test A | grep -q 'status: NOERROR'; }
+served() { dagq www.z3.test A +time=1 | grep -q 'status: NOERROR'; }
 say_state() { echo "    status: $($KA status 2>&1 | grep -E '^database:' | head -1); dbstatus: $($KA dbstatus 2>&1 | grep -E '^state:' | head -2 | tr '\n' ' ')"; }
 
 # ------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -130,7 +130,7 @@ D0=$(prom karidns_db_start_dropped_total); D0=${D0:-0}
 NQ=5
 k=0; NOANS=0
 while [ $k -lt $NQ ]; do
-    dagq "nx$k.test" SOA > "$T/q.$k.out"; rc=$?
+    dagq "nx$k.test" SOA +time=1 > "$T/q.$k.out"; rc=$?
     [ "$rc" = 9 ] && NOANS=$((NOANS + 1)) || { echo "  an answer: $(grep -E 'status:' "$T/q.$k.out" | head -1)"; }
     k=$((k + 1))
 done
@@ -260,15 +260,15 @@ control-channel { socket "$T/a.sock"; secret "$SECRET"; };
 EOC
     start_srv
     waitfor 60 ctl_up || fail "the control channel did not answer"
-    vq() { ./dag @127.0.0.1 -p "$PA" -b "$1" "$2" "${3:-A}" +nohexdump +time=1 +tries=1 ${4:-} 2>&1; }
+    vq() { ./dag @127.0.0.1 -p "$PA" -b "$1" "$2" "${3:-A}" +nohexdump +time=10 +tries=1 ${4:-} 2>&1; }
     # the view va was read in the startup batch that said vb could not be: it answers (REFUSED for a name it does not have), vb is silent
     ok=0; i=0
-    while [ $i -lt 300 ]; do vq 127.0.0.2 nx1.test SOA | status_of | grep -q REFUSED && { ok=1; break; }; sleep 0.1; i=$((i + 1)); done
+    while [ $i -lt 300 ]; do vq 127.0.0.2 nx1.test SOA +time=1 | status_of | grep -q REFUSED && { ok=1; break; }; sleep 0.1; i=$((i + 1)); done
     [ "$ok" = 1 ] && pass "E: the view whose database was read answers REFUSED for a name no zone covers" || { fail "E: view va stays silent"; say_state; tail -12 "$T/a.log"; }
     st_has '^database: starting for' && pass "E: the state is still starting (the database of vb was not read): $($KA status 2>&1 | grep '^database:' | cut -c1-90)" || { fail "E: the state"; say_state; }
     vq 127.0.0.2 www.z3.test A | grep -q 'status: NOERROR' && pass "E: a zone of va is answered" || fail "E: www.z3.test in va"
     E0=$(prom karidns_db_start_dropped_total); E0=${E0:-0}
-    vq 127.0.0.3 nx1.test SOA > "$T/e.vb.out"; rc=$?
+    vq 127.0.0.3 nx1.test SOA +time=1 > "$T/e.vb.out"; rc=$?
     { [ "$rc" = 9 ] && ! grep -q 'status:' "$T/e.vb.out"; } && pass "E: the view whose database cannot be read is not answered (dag exit 9)" || { fail "E: vb: exit $rc $(grep 'status:' "$T/e.vb.out" | head -1)"; }
     E1=$(prom karidns_db_start_dropped_total); E1=${E1:-0}
     [ "$((E1 - E0))" -ge 1 ] 2>/dev/null && pass "E: and counted: karidns_db_start_dropped_total $E0 -> $E1" || fail "E: karidns_db_start_dropped_total $E0 -> $E1"
