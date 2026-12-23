@@ -376,12 +376,29 @@ test('a broken key: failed with the row named, nothing exported, nothing written
   } finally { s.done(); }
 });
 
+test('two keys with the same algorithm and key tag are signed with (RFC 4034 appendix B: the key tag does not name a key)', async () => {
+  // the key tag is a sum of 16-bit words: the key with its first two words the other way round has the key tag of the key
+  const b = Buffer.from(ZSK.pub, 'base64');
+  const twin = { alg: 13, content: 'Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: VFdJTg==\n', pub: Buffer.concat([b.subarray(2, 4), b.subarray(0, 2), b.subarray(4)]).toString('base64') };
+  assert.notEqual(twin.pub, ZSK.pub);
+  assert.equal(tagFor(twin, 256), tagFor(ZSK, 256));
+  KNOWN.push(twin);
+  const s = setup(SQLITE_CONF, { keys: [row(KSK, 257), { ...row(ZSK, 256), id: 2 }, { ...row(twin, 256), id: 3 }] });
+  try {
+    const out = await signZone(s.ctx, JOB);
+    assert.notEqual(out.status, 'failed', out.error);
+    const sign = s.state.seen.find((x) => x[0] === 'sign');
+    assert.deepEqual(sign[3].map((k) => k.content), [KSK.content, ZSK.content, twin.content]);
+    for (const k of [KSK, ZSK, twin]) assert.ok(sign[2].includes(k.pub));
+  } finally { s.done(); KNOWN.pop(); }
+});
+
 test('keys that cannot sign: none active, no KSK, the same key twice, a SHA-1 key, flags that are not 256 or 257, no text; algorithm 18 without OpenSSL 3.5', async () => {
   for (const [keys, re, ran, over = {}] of [
     [[], /no active key/, []],
     [[row(KSK, 257, false, true)], /no active key/, ['dnskey']],
     [[row(ZSK, 256)], /no active key-signing key/, ['dnskey']],
-    [[row(KSK, 257), { ...row(KSK, 257), id: 9 }], /same algorithm and key tag/, ['dnskey']],
+    [[row(KSK, 257), { ...row(KSK, 257), id: 9 }], /^two rows of cryptokeys have the same key$/, ['dnskey']],
     [[{ id: 1, flags: 257, active: true, published: true, content: 'Private-key-format: v1.2\nAlgorithm: 5 (RSASHA1)\n' }], /^cryptokeys row 1: algorithm 5 .*RFC 9904/, ['dnskey']],
     [[{ ...row(KSK, 257), flags: 385 }], /^cryptokeys row 1: the key has flags 385, 256 or 257 is expected$/, []],
     [[{ ...row(KSK, 257), content: '' }], /^cryptokeys row 1: the key has no content$/, []],

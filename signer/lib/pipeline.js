@@ -127,8 +127,8 @@ export async function describeKeys(ctx, dir, keys) {
   }
 }
 
-// "<algorithm>+<key tag>" of every key of the rows that can be read: the signer's own check (signRun: "two keys of the zone have the same algorithm and key tag")
-// and karidns-signzone tell keys apart by these two alone (as BIND's file names K<zone>.+<alg>+<tag> did)
+// "<algorithm>+<key tag>" of every key of the rows that can be read.  Two keys of a zone may have the same pair (RFC 4034 appendix B) and are signed with, but a resolver then tries each
+// for every signature: a new key is made without it, as dnssec-keygen does with the keys of its directory
 export async function keyIdsOf(ctx, dir, rows) {
   const ok = rows.filter((r) => { try { checkKey(r); return true; } catch { return false; } });     // (a row the run refuses anyway: signRun names it)
   const out = new Set();
@@ -301,8 +301,8 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
     if (info[i].error) throw fail(`${k.id === null ? 'the new key' : `cryptokeys row ${k.id}`}: ${clip(info[i].error, 300)}`);
     Object.assign(k, { algorithm: info[i].algorithm, tag: info[i].tag, dnskey: `${zone}. IN DNSKEY ${info[i].rdata}\n` });
   }
-  const ids = new Set(keys.map((k) => `${k.algorithm}+${k.tag}`));
-  if (ids.size !== keys.length) throw fail('two keys of the zone have the same algorithm and key tag');
+  // (keys are told apart by their DNSKEY RDATA: two keys may have the same key tag, RFC 4034 appendix B)
+  if (new Set(info.map((k) => k.rdata)).size !== keys.length) throw fail('two rows of cryptokeys have the same key');
   const active = keys.filter((k) => k.active);
   const mode = signingMode(active);
 

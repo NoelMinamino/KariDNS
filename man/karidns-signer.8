@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNER 8 "2026-12-22" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNER 8 "2026-12-23" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signer.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signer \- keeps the zones of a KariDNS database (PostgreSQL or SQLite3)
@@ -575,10 +575,10 @@ work across processes, as on UFS and ZFS; a database on NFS is not supported.
 become the DNSKEY RRs of the zone: \fBkaridns\-signzone key dnskey \-\-keys\-fd
 3\fR reads their text from descriptor 3 and gives each one's DNSKEY RR and key
 tag (a row it cannot read, such as algorithm 18 without OpenSSL 3.5, fails the
-run with the row named: \fBcryptokeys row N: <why>\fR). Two keys with the same
-algorithm and key tag are refused. The \fBactive\fR ones sign. The zone needs an
-active key with the SEP bit (flags 257), because the DS record at the parent is
-made from one.
+run with the row named: \fBcryptokeys row N: <why>\fR). Two keys may have the
+same algorithm and key tag (RFC 4034 appendix B); two rows with the same key are
+refused. The \fBactive\fR ones sign. The zone needs an active key with the SEP
+bit (flags 257), because the DS record at the parent is made from one.
 .IP 3. 4
 \fBExport.\fR \fBkaridns\-zone export \-\-signer\fR: the zone as the input of
 \fBkaridns\-signzone sign\fR, without the NSEC / NSEC3 records (the database has
