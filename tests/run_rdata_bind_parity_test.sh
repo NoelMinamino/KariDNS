@@ -221,10 +221,10 @@ EOF
     while read -r c ty v hx own; do
         w=$(want_rcode "$c" "$v")
         [ "$w" = skip ] && continue
-        got=$($M update --port "$PORT" --zone up.test --name "$c")
+        got=$($M update --port "$PORT" --zone up.test --name "$c" --timeout 10)
         [ "$got" = "UPDATE rcode=$w" ] && pass || fail "UPDATE $c: karidns $got, BIND rcode=$w"
         if [ -n "$NAMED" ]; then
-            got=$($M update --port "$BPORT" --zone up.test --name "$c")
+            got=$($M update --port "$BPORT" --zone up.test --name "$c" --timeout 10)
             [ "$got" = "UPDATE rcode=$w" ] && pass || fail "UPDATE $c: named $got, the case says rcode=$w"
         fi
     done < "$T/cases"
