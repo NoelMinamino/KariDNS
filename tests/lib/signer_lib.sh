@@ -506,6 +506,45 @@ sg_phase_powerdns_key() {
     sg_eq "ex.test: no failure" "$(sg_state ex.test "attempts || '|' || coalesce(last_error, '-')")" "0|-"
 }
 
+# --- phase L: two keys with the same algorithm and key tag (RFC 4034 appendix B) ---------------------------------------------------------------
+# the keys are tests/signzone/eqtag/ecdsa/kk: two ECDSAP256SHA256 key-signing keys (flags 257); a zone with such keys only is signed with each of them (-z)
+sg_eq_key() {   # sg_eq_key ZONE a|b: the key becomes a row of cryptokeys
+    dbq "INSERT INTO cryptokeys (domain_id, flags, active, published, content) SELECT id, 257, $SG_TRUE, $SG_TRUE, '$(cat "$ROOT/tests/signzone/eqtag/ecdsa/kk/$2/Kexample.com.+013+19347.private")' FROM domains WHERE name = '$1'" > /dev/null
+}
+sg_nwww() { grep -c '^www RRSIG A ' "$T/out/$1.zone"; }
+# a run that took the keys as they are now: the DNSKEY RRset has N keys, and the zone is exported again
+sg_eq_signed() { sg_wait 60 "$1: $3" 'sg_try_export '"$1"'; [ "$(sg_ndnskey '"$1"')" = '"$2"' ] && [ "$(sg_nwww '"$1"')" = '"$4"' ]'; }
+sg_phase_equal_tags() {
+    echo "== L: two keys with the same algorithm and key tag: both sign, one is withdrawn, one is published only"
+    for z in twin.test twinfast.test; do
+        sg_newzone $z
+        sg_request $z enable 13 csk nsec
+        sg_wait 60 "$z: signed" '[ "$(sg_req_state '$z')" = done ]'
+        kid=$(dbq "SELECT id FROM cryptokeys WHERE domain_id = (SELECT id FROM domains WHERE name = '$z')")
+        sg_eq_key $z a; sg_eq_key $z b
+        dbq "DELETE FROM cryptokeys WHERE id = $kid" > /dev/null
+        sg_eq "$z: the two keys with the key tag 19347 are its keys" "$(sg_keys $z)" "2 2 2"
+        sg_due_now $z
+        sg_eq_signed $z 2 "signed with both keys (www A has two RRSIGs)" 2
+    done
+    sg_verify twin.test
+    www0=$(grep '^www RRSIG A ' "$T/out/twin.test.zone")
+    sg_eq "twin.test: both RRSIGs of www A have the key tag 19347" "$(sg_sig "$T/out/twin.test.zone" www A tag | tr '\n' ' ')" "19347 19347 "
+    # the first key is withdrawn (its row is deleted): its signatures go, and the other key has one signature per RRset, the one it had
+    dbq "DELETE FROM cryptokeys WHERE id = (SELECT min(id) FROM cryptokeys WHERE domain_id = (SELECT id FROM domains WHERE name = 'twin.test'))" > /dev/null
+    sg_due_now twin.test
+    sg_eq_signed twin.test 1 "signed after the first key is withdrawn (one DNSKEY, one RRSIG of www A)" 1
+    sg_verify twin.test
+    sg_has "twin.test: the RRSIG of www A that stays is the one the other key made" "$www0" "$(grep '^www RRSIG A ' "$T/out/twin.test.zone" | cut -d' ' -f 11- | cut -c1-40)"
+    sg_eq "twin.test: no RRset has two RRSIGs" "$(awk '{ for (i = 2; i < NF; i++) if ($i == "RRSIG" && $(i + 7) == 19347) { print $1, $(i + 1); next } }' "$T/out/twin.test.zone" | sort | uniq -d | wc -l | tr -d ' ')" 0
+    # (validity 60 s) the first key is published only: the good signatures it made stay, and go when they are due: they are not left to expire in the zone
+    dbq "UPDATE cryptokeys SET active = $SG_FALSE WHERE id = (SELECT min(id) FROM cryptokeys WHERE domain_id = (SELECT id FROM domains WHERE name = 'twinfast.test'))" > /dev/null
+    sg_eq "twinfast.test: one key active, two published" "$(sg_keys twinfast.test)" "2 2 1"
+    sg_eq_signed twinfast.test 2 "the signature of the key that is published only goes when it is due (two DNSKEYs, one RRSIG of www A)" 1
+    sg_verify twinfast.test
+    sg_eq "twin.test, twinfast.test: no failure" "$(sg_state twin.test "attempts || '|' || coalesce(last_error, '-')") $(sg_state twinfast.test "attempts || '|' || coalesce(last_error, '-')")" "0|- 0|-"
+}
+
 # --- phase H: a broken key: the zone keeps its last good data ---------------------------------------------------------------------------------
 sg_phase_broken_key() {
     echo "== H: a broken key: failed, the old data stays, the work directory is empty, no key material in the log"

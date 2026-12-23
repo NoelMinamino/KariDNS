@@ -206,6 +206,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         p.keys = &g_zk[2];
         p.nkeys = 2;
         p.keys_distinct = true;
+        if (o2 & 4) { p.keys = &g_zk[3]; p.nkeys = 1; p.add_keys = false; }               /* one of the two: the signatures of the other one are those of a key without its private key */
+        if (o2 & 8) p.keys_distinct = (o2 & 4) == 0;                                       /* (as a key file) */
+        if (o2 & 0x10) p.refresh = 40u * 86400;                                            /* all are due */
+        if (o2 & 0x20) p.now = p.inception = NOW + 40u * 86400, p.expiration = p.now + 2592000;    /* all have expired */
     }
     if (p.nsec3 && (o & 0x80)) { p.iterations = (uint16_t)(o & 3); p.salt_len = 2; p.salt[0] = 0xAB; p.salt[1] = 0xCD; }
     const bool no_verify = future_own_sig(&arena, p.smart ? p.repo : p.keys, p.smart ? p.nrepo : p.nkeys);
@@ -227,7 +231,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (rc == 0 && !input_dnskey) {
         zone_arena_t va;
         if (!out.p || !load(out.p, out.len, &va)) abort();                 /* the zone the engine wrote must be read back */
-        zv_params_t vp = { .now = NOW, .ignore_kskflag = true, .zonemd = p.zonemd != 0 };         /* the engine signed with -z: every key signs every RRset; the ZONEMD it made is checked */
+        zv_params_t vp = { .now = p.now, .ignore_kskflag = true, .zonemd = p.zonemd != 0 };         /* the engine signed with -z: every key signs every RRset; the ZONEMD it made is checked */
         zv_stats_t vs;
         int vr = no_verify ? 0 : zv_verify_zone(&va, "example.com.", &vp, v_report, NULL, &vs, err, sizeof(err));
         zone_arena_destroy(&va);

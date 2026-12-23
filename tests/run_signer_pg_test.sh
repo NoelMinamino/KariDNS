@@ -94,6 +94,10 @@ SG_ZONES="[zone fast.test]
 validity = 60
 refresh = 20
 jitter = 5
+[zone twinfast.test]
+validity = 60
+refresh = 20
+jitter = 5
 [zone opt.test]
 nsec3-opt-out = yes
 [zone zmd.test]
@@ -134,6 +138,7 @@ sg_phase_served
 sg_phase_resign
 sg_phase_variants
 sg_phase_powerdns_key
+sg_phase_equal_tags
 sg_phase_broken_key
 sg_phase_signals
 sg_phase_zonemd

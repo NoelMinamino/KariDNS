@@ -9,6 +9,8 @@
 #   2. a signed zone signed again.  When every signature is due the zone is BIND's again.  When none is due every good signature is kept, each is found to be its key's: BIND 9.20
 #      asks the first key of its list only, drops a good signature of the other key as one that "failed to verify" and signs once more with the first (one RRSIG more in every
 #      run), and with one of the two keys named the zone is no longer complete.  This is an intended difference: ours is checked with dnssec-verify
+#      With both keys named as key files, or one of them: a signature of the other one that is expired or due goes, as BIND's (it is no offline key's); an offline key with a key tag of its own
+#      keeps its signatures; an RRset that has changed; with NSEC3 and with a ZONEMD.  One of the two withdrawn: one signature of a key per RRset, now and later (BIND: two)
 #   3. verify: the exit status and the text of dnssec-verify for every zone of 1 and 2 (dns_dnssec_selfsigns(): the KSK itself signs the DNSKEY RRset, not a key with its key tag)
 #   4. --keys-fd (no BIND counterpart: a key is its text): both keys sign, in every mode; dnssec-verify accepts the zones
 #   5. dsfromkey; keygen makes no key whose key tag a key of the directory has, as dnssec-keygen
@@ -31,14 +33,16 @@ pass() { echo "  PASS: $1"; }
 fail() { echo "  FAIL: $1"; FAILED=1; }
 ZONE=example.com
 at() { perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime(time + $ARGV[0]))' -- "$1"; }
-INC=$(at -86400); EXP=$(at 2592000); INC2=$(at -43200); EXP2=$(at 3000000)
+INC=$(at -86400); EXP=$(at 2592000); INC2=$(at -43200); EXP2=$(at 3000000); INC0=$(at -864000); EXP0=$(at -3600)
 cp -R "$T/signzone/eqtag/ed25519" k; cp -R "$T/signzone/eqtag/ecdsa" k13
 chmod -R u+w k k13
 mkdir x db do
 CK=$(dnssec-keygen -q -a ED25519 -f KSK -K x $ZONE 2>/dev/null) || skip "dnssec-keygen cannot make an ED25519 key"
 CZ=$(dnssec-keygen -q -a ED25519 -K x $ZONE 2>/dev/null) || skip "dnssec-keygen cannot make an ED25519 key"
-# (the companions must not have a key tag of the vectors: 24635, 24636, 3008, 3136, 3007, 3135, 5471, 5599, nor get one)
+# (the companions must not have a key tag of the vectors: 24635, 24636, 3008, 3136, 3007, 3135, 5471, 5599, nor get one; a clash is one in some thousand: twenty in a row are no chance)
+tries=0
 while ls x | grep -qE '\+(24635|24636|24763|24764|03008|03136|03007|03135|05471|05599|0326[345]|05727)\.' || [ "${CK##*+}" = "${CZ##*+}" ]; do
+    tries=$((tries + 1)); [ $tries -le 20 ] || { echo "[-] FAIL: dnssec-keygen makes no keys with key tags of their own ($tries tries): '$CK' '$CZ'"; exit 1; }
     rm -f x/*; CK=$(dnssec-keygen -q -a ED25519 -f KSK -K x $ZONE); CZ=$(dnssec-keygen -q -a ED25519 -K x $ZONE)
 done
 NOW=$(($(perl -e 'print time') + 2))
@@ -53,15 +57,17 @@ zone() { printf '%s\n' "$HEAD"; for f in "$@"; do sed 's/ IN DNSKEY/ 3600 IN DNS
 KA=$(stem k/kz/a) KB=$(stem k/kz/b) ZA=$(stem k/zz/a) ZB=$(stem k/zz/b) SA=$(stem k/kk/a) SB=$(stem k/kk/b) EA=$(stem k13/kz/a) EB=$(stem k13/kz/b)
 zone > z.none; zone $KA $KB > z.kz; zone $ZA $ZB x/$CK > z.zz; zone $SA $SB x/$CZ > z.kk; zone $EA $EB > z.ec
 body() { grep -v '^;' "$1"; }
-# the lines that say why: without the names of the programs, and without a warning of ours that BIND does not have (the file of a key tag is not the key of this DNSKEY)
-said() { grep -v 'it is not the key of the DNSKEY of the zone' $1 | sed 's/^dnssec-signzone: //; s/^karidns-signzone: //; s/^dnssec-verify: //'; }
+# the lines that say why: without the names of the programs, and without the warnings that only one of the two has (ours: the file of a key tag is not the key of this DNSKEY, the advice of
+# RFC 9276, the chain that is made again; BIND's: its loader names each expired signature)
+said() { grep -v 'it is not the key of the DNSKEY of the zone\|^warning: .*RFC 9276\|^karidns-signzone: warning: .*RFC 9276\|of the input are made again\|signature has expired' $1 | sed 's/^dnssec-signzone: //; s/^karidns-signzone: //; s/^dnssec-verify: //'; }
 run() {         # NAME ZONE INC EXP OPTIONS KEYS...   -> brc, orc
     name=$1; z=$2; i=$3; e=$4; opts=$5; shift 5
     rm -f db/* do/*
     dnssec-signzone -d db -O full -o $ZONE -N keep -f $name.b -s $i -e $e -j 0 $opts $z "$@" >$name.blog 2>&1; brc=$?
     "$SZ" sign -d do -O full -o $ZONE -N keep -f $name.o -s $i -e $e --now $NOW $opts $z "$@" >$name.olog 2>&1; orc=$?
 }
-same() {        # the same arguments: all of it is BIND's (EC=1: the signatures of ECDSA are not deterministic, their octets are not compared)
+same() {        # the same arguments: all of it is BIND's (EC=1: the signatures of ECDSA are not deterministic, their octets are not compared; EC=2: and where BIND has two
+                # signatures of one key over an RRset, one for each that it dropped, one is wanted of us)
     run "$@"
     if [ $brc -ne $orc ]; then fail "$name: BIND exits $brc, we exit $orc ($(said $name.blog | tail -2 | head -1) / $(said $name.olog | tail -2 | head -1))"; return; fi
     if [ $brc -ne 0 ]; then
@@ -70,7 +76,10 @@ same() {        # the same arguments: all of it is BIND's (EC=1: the signatures 
         return
     fi
     body $name.b > 1; body $name.o > 2
-    if [ -n "${EC:-}" ]; then perl "$T/signzone_compare.pl" $name.b $name.o > cmp.log 2>&1; else cmp -s 1 2; fi && ok=1 || ok=0
+    if [ "${EC:-}" = 2 ]; then
+        for f in b o; do perl "$T/signzone_flat.pl" $name.$f | perl -pe 's/^((?:\S+ ){3}RRSIG (?:\S+ ){7}\S+) .*/$1/' | sort > c_$f; done
+        sort -u c_b > 1; cp c_o 2; cmp -s 1 2
+    elif [ -n "${EC:-}" ]; then perl "$T/signzone_compare.pl" $name.b $name.o > cmp.log 2>&1; else cmp -s 1 2; fi && ok=1 || ok=0
     if [ $ok = 1 ]; then pass "$name: the zone is BIND's"; else fail "$name: the zone differs from BIND"; diff 1 2 | head -6 | cut -c1-160; fi
     cmp -s db/dsset-$ZONE. do/dsset-$ZONE. || { fail "$name: the dsset- file differs from BIND"; diff db/dsset-$ZONE. do/dsset-$ZONE. | cut -c1-120; }
 }
@@ -118,6 +127,32 @@ for c in rk rz zrz; do
     same S_${c}_G z.none $INC $EXP "-S -G cdnskey,cds:sha-256,cds:sha-384 -K k/$c/a"
 done
 
+# the role of the key of the zone (or of the key directory) stays, whatever role a key named before had; also with another ZSK in the zone, and with NSEC3 and a ZONEMD
+zone $KA $KB x/$CZ > z.kzz
+{ cat z.kz; echo '@ IN ZONEMD 1 1 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; } > z.kzm
+mkdir k/kzz; for d in a b; do cp -R k/kz/$d k/kzz/$d; cp x/$CZ.* k/kzz/$d/; done
+for o in "" "-P"; do
+    for m in "" -x -z; do
+        s=$(echo "$m$o" | tr -d ' -')
+        same role_b$s z.kz $INC $EXP "-S $m $o -K k/kz/b" ../a/${KA##*/} ../b/${KB##*/}
+        same role_a$s z.kz $INC $EXP "-S $m $o -K k/kz/a" ../b/${KB##*/} ../a/${KA##*/}
+        same role_zsk_b$s z.kzz $INC $EXP "-S $m $o -K k/kzz/b" ../a/${KA##*/} ../b/${KB##*/}
+        same role_zsk_a$s z.kzz $INC $EXP "-S $m $o -K k/kzz/a" ../b/${KB##*/} ../a/${KA##*/}
+        same role_k$s z.kzz $INC $EXP "-S $m $o -K k/kzz/b -k ../b/${KB##*/}" ../a/${KA##*/}
+        same role_dirk$s z.kzz $INC $EXP "$m $o -K k/kzz/b -k ../a/${KA##*/} -k ../b/${KB##*/}"
+    done
+    s=$(echo "$o" | tr -d ' -')
+    same role_n3$s z.kzz $INC $EXP "-S $o -3 abcd -K k/kzz/b" ../a/${KA##*/} ../b/${KB##*/}
+    for n in "-3 -" "-3 abcd -H 2 -A"; do
+        q=$(echo "$n" | tr -d ' -')
+        same n3_kz$q$s z.kz $INC $EXP "$o $n" $KA $KB; same n3_kz_ba$q$s z.kz $INC $EXP "$o $n" $KB $KA
+        same n3_zz$q$s z.zz $INC $EXP "$o $n" $ZA $ZB x/$CK; same n3_kk$q$s z.kk $INC $EXP "$o $n" $SA $SB x/$CZ
+        same n3_S_kz$q$s z.none $INC $EXP "-S $o $n -K k/kz/a" ../b/${KB##*/}
+    done
+    same zonemd_kz$s z.kzm $INC $EXP "$o" $KA $KB; same zonemd_n3$s z.kzm $INC $EXP "$o -3 -" $KB $KA
+    same zonemd_S$s z.kzm $INC $EXP "-S $o -K k/kz/b" ../a/${KA##*/} ../b/${KB##*/}
+done
+
 echo "[2] signed again"
 tags() { perl "$T/signzone_flat.pl" $1 | grep -c "^$ZONE. .* RRSIG DNSKEY "; }
 again() {       # NAME OF THE SIGNED ZONE, OPTIONS KEYS...
@@ -150,7 +185,105 @@ one one_dir_a "-P -K k/kz/a"
 one one_dir_b "-P -K k/kz/b"
 one one_dir_R "-P -R -K k/kz/a"
 
+# Both keys sign first (-S: the one of the key directory and the one named); then the zone is signed again with key files.  BIND has one key of the two in its list, and the signature of the
+# other one that is expired or due goes for a new one of that key: so must ours
+both() {        # NAME ZONE INC EXP OPTIONS DIRECTORY KEY: the zone signed by both keys (its check may fail, as when no key has the role to sign an RRset: -P)
+    "$SZ" sign -q -d do -O full -o $ZONE -N keep -P -S -f $1.in -s $3 -e $4 --now $(($NOW - 3 * 86400)) $5 -K $6 $2 "$7" >both.log 2>&1 || fail "$1: the first signing: $(tail -1 both.log)"
+}
+mkdir x2 x13
+CE=$(dnssec-keygen -q -a ECDSAP256SHA256 -K x13 $ZONE); tries=0
+while [ -z "$CE" ] || ls x13 | grep -qE '\+(13836|13964|13708)\.'; do
+    tries=$((tries + 1)); [ $tries -le 20 ] || { fail "dnssec-keygen makes no ECDSA key with a key tag of its own ($tries tries)"; exit 1; }
+    rm -f x13/*; CE=$(dnssec-keygen -q -a ECDSAP256SHA256 -K x13 $ZONE)
+done
+cp k13/kz/a/* x13/$CE.* x2/ && zone $EA $EB x13/$CE > z.ecz
+for c in kz zz kk ec; do
+    case $c in
+        kz) A=$KA; B=$KB; C=x/$CZ; D=k/kzz/a; R=../../kz/b; zf=z.kzz ;;
+        zz) A=$ZA; B=$ZB; C=x/$CK; D=k/zz/a; R=../b; zf=z.zz ;;
+        kk) A=$SA; B=$SB; C=x/$CZ; D=k/kk/a; R=../b; zf=z.kk ;;
+        ec) A=$EA; B=$EB; C=x13/$CE; D=x2; R=../k13/kz/b; zf=z.ecz; EC=2 ;;
+    esac
+    for n in "" n3 zmd; do
+        [ "$n" = zmd ] && { [ $c = ec ] && continue; { cat $zf; tail -1 z.kzm; } > z.m; zf=z.m; }
+        both ${c}_old$n $zf $INC0 $EXP0 "$([ "$n" = n3 ] && echo "-3 abcd")" $D $R/${B##*/}
+        both ${c}_due$n $zf $INC $EXP "$([ "$n" = n3 ] && echo "-3 abcd")" $D $R/${B##*/}
+        for w in old due; do
+            iv="-i 1"; [ $w = due ] && iv="-i 9000000"
+            for m in "" -x -z; do
+                [ -n "$n" ] && [ -n "$m" ] && continue
+                s=${c}_$w$n${m#-}
+                same ${s}_ab ${c}_$w$n.in $INC2 $EXP2 "$iv $m" $A $B $C
+                same ${s}_ba ${c}_$w$n.in $INC2 $EXP2 "$iv $m" $B $A $C
+                same ${s}_a ${c}_$w$n.in $INC2 $EXP2 "$iv $m -P" $A $C
+                same ${s}_b ${c}_$w$n.in $INC2 $EXP2 "$iv $m -P" $B $C
+                same ${s}_k ${c}_$w$n.in $INC2 $EXP2 "$iv $m -P -k $A" $B $C
+                same ${s}_dir ${c}_$w$n.in $INC2 $EXP2 "$iv $m -P -K $D"
+                same ${s}_Q ${c}_$w$n.in $INC2 $EXP2 "$iv $m -P -Q -R" $B $C
+                [ $c = zz ] && same ${s}_S ${c}_$w$n.in $INC2 $EXP2 "$iv $m -S -K $D" $R/${B##*/}
+                # the offline key has a key tag of its own: its signatures stay whatever they are
+                same ${s}_offline ${c}_$w$n.in $INC2 $EXP2 "$iv $m -P" $A $B
+            done
+        done
+        # one RRset has changed: its signatures are BIND's; of the rest, those that are good are kept (the intended difference)
+        sed 's/192\.0\.2\.2$/192.0.2.77/' ${c}_due$n.in > ${c}_chg$n.in
+        grep -q '192\.0\.2\.77$' ${c}_chg$n.in || fail "${c}_chg$n: the zone was not changed"
+        for q in "$A $B $C" "$B $A $C" "$A $C" "$B $C"; do
+            run ${c}_chg$n ${c}_chg$n.in $INC2 $EXP2 "-i 1 -P" $q
+            for f in b o; do perl "$T/signzone_flat.pl" ${c}_chg$n.$f | grep "^www.$ZONE. .* RRSIG A " | if [ -n "${EC:-}" ]; then cut -d' ' -f1-12 | { [ $f = b ] && sort -u || sort; }; else sort; fi > c_$f; done
+            [ $brc -eq 0 ] && [ $orc -eq 0 ] && [ -s c_b ] && cmp -s c_b c_o && pass "${c}_chg$n: the signatures of the RRset that has changed are BIND's ($(wc -l < c_b | tr -d ' '))" || { fail "${c}_chg$n: exit $brc and $orc, the signatures of the changed RRset differ"; diff c_b c_o | cut -c1-160; }
+        done
+    done
+    EC=
+done
+# one of the two is withdrawn, its DNSKEY and its key: the other one has one signature per RRset, now and after each signing with all due; a zone in which it has two gets one
+twice() { perl "$T/signzone_flat.pl" $1 | awk '$4 == "RRSIG" { n[$1 " " $5 " " $6 " " $11]++ } END { m = 0; for (i in n) if (n[i] > m) m = n[i]; print m }'; }
+recs() { for f in "$@"; do fl=$(awk '/DNSKEY/ && !/^;/ { print $4 }' $f.key); printf '%s 1 1 %s\n' $fl "$(wc -c < $f.private | tr -d ' ')"; cat $f.private; echo; done; }
+b64() { awk '/DNSKEY/ && !/^;/ { print substr($7, 1, 40) }' $1.key; }
+for c in kz zz ec; do
+    case $c in kz) A=$KA; B=$KB; C=x/$CZ; zf=z.kzz; o=-z;; zz) A=$ZA; B=$ZB; C=x/$CK; zf=z.zz; o=;; ec) A=$EA; B=$EB; C=x13/$CE; zf=z.ecz; o=-z;; esac
+    recs $A $B $C > recs
+    "$SZ" sign -q -d do -O full -o $ZONE -N keep -f wd.0 -s $INC -e $EXP --now $NOW $o --keys-fd 3 $zf 3<recs >wd.log 2>&1 || fail "withdrawn $c: the first signing: $(tail -1 wd.log)"
+    for stays in $A $B; do
+        [ $stays = $A ] && gone=$B || gone=$A
+        for how in --keys-fd files; do
+            grep -vF "$(b64 $gone)" wd.0 > wd.in
+            [ $(($(wc -l < wd.0) - $(wc -l < wd.in))) = 1 ] || fail "withdrawn $c: the DNSKEY was not taken out"
+            res=
+            for iv in 1 9000000 9000000 1; do
+                if [ $how = files ]; then "$SZ" sign -q -d do -O full -o $ZONE -N keep -f wd.o -s $INC2 -e $EXP2 --now $NOW $o -i $iv wd.in $stays $C >wd.log 2>&1; rc=$?
+                else recs $stays $C > recs; "$SZ" sign -q -d do -O full -o $ZONE -N keep -f wd.o -s $INC2 -e $EXP2 --now $NOW $o -i $iv --keys-fd 3 wd.in 3<recs >wd.log 2>&1; rc=$?; fi
+                [ $rc -eq 0 ] || fail "withdrawn $c $how: exit $rc: $(tail -1 wd.log)"
+                dnssec-verify $o -o $ZONE wd.o >1 2>&1 || fail "withdrawn $c $how: dnssec-verify: $(head -1 1)"
+                res="$res$(twice wd.o)"; cp wd.o wd.in
+            done
+            [ $how = files ] && { grep -vF "$(b64 $gone)" wd.0 > wd.b0; dnssec-signzone -O full -o $ZONE -N keep -P -f wd.b -s $INC2 -e $EXP2 -j 0 $o -i 1 wd.b0 $stays $C >/dev/null 2>&1; }
+            [ "$res" = 1111 ] && pass "withdrawn $c $how: the key that stays has one signature per RRset$([ $how = files ] && echo " (BIND: up to $(twice wd.b))")" || fail "withdrawn $c $how: up to $res signatures of a key over an RRset in the four runs"
+        done
+    done
+    { cat wd.o; "$SZ" sign -q -d do -O full -o $ZONE -N keep -f - -s $INC -e $EXP --now $NOW $o --no-reuse wd.o $stays $C 2>/dev/null | grep ' RRSIG'; } > wd.in
+    d=$(twice wd.in)
+    "$SZ" sign -q -d do -O full -o $ZONE -N keep -f wd.o2 -s $INC2 -e $EXP2 --now $NOW $o -i 1 wd.in $stays $C >wd.log 2>&1
+    body wd.o > 1; body wd.o2 > 2
+    [ "$d" = 2 ] && cmp -s 1 2 && pass "withdrawn $c: of two good signatures of a key the one that expires last is kept" || { fail "withdrawn $c: $d signatures in, up to $(twice wd.o2) out: $(tail -1 wd.log)"; diff 1 2 | head -4 | cut -c1-160; }
+done
+# --zonemd with two such keys: the digest is made over the signatures of both, and is still right when the zone is signed again
+for c in kz ec; do
+    case $c in kz) recs $KA $KB x/$CZ > recs; zf=z.kzz;; ec) recs $EA $EB > recs; zf=z.ec;; esac
+    cp $zf zmd.in; ok=1
+    for iv in 1 1 9000000; do
+        for n in "" "-3 -"; do
+            [ $iv = 1 ] && [ -n "$n" ] && continue
+            u=; [ -n "$n" ] && u=-u
+            "$SZ" sign -q -d do -O full -o $ZONE -N keep -f zmd.o -s $INC -e $EXP --now $NOW -i $iv $u $n --zonemd sha384 --keys-fd 3 zmd.in 3<recs >zmd.log 2>&1 && dnssec-verify -o $ZONE zmd.o >1 2>&1 && "$SZ" verify --strict -o $ZONE zmd.o >>1 2>&1 && grep -q 'ZONEMD' zmd.o || { ok=0; fail "--zonemd $c -i $iv $n: $(tail -1 zmd.log) / $(head -1 1)"; }
+        done
+        cp zmd.o zmd.in
+    done
+    [ $ok = 1 ] && pass "--zonemd $c: signed and signed again (NSEC, NSEC3), dnssec-verify and verify --strict accept the zone and its digest"
+done
+
 echo "[3] verify"
+
 n=0; bad=0
 for f in *.b *.o; do
     for o in "" -x -z; do

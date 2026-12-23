@@ -630,7 +630,10 @@ them takes its place
 Two keys with the same algorithm and key tag (one pair of keys in 65536; RFC 4034 appendix B: the key tag does not name a key)
 as key files they have one name, and BIND keeps one key of an algorithm and key
 tag in its list: of two that are named (from two directories) the last one is
-the key, with the role (key-signing or zone-signing) of the first. With
+the key, with the role (key-signing or zone-signing) of the first; where the
+zone or the key directory (\fB\-S\fR, or \fB\-k\fR keys only) has a key of that
+tag already, the key named takes its place and its role, whatever was named
+before it. \fB\-k\fR makes the place a key-signing one in any case. With
 \fB\-S\fR a key named and one of the key directory, or a key that gets the key
 tag of another one because it is revoked, are two keys and both
 sign. \fBverify\fR wants the DNSKEY RRset signed by a key-signing key itself,
@@ -640,17 +643,39 @@ measured with 9.20.31)
 .IP \(bu 2
 \fBSigning again a zone that has two keys with the same algorithm and key
 tag:\fR a signature of the input is tried with each of them (RFC 4035 section
-5.3.1), so a good signature is kept, whichever key made it. BIND 9.20 tries the
-first key of its list only: a good signature of the other key "failed to verify"
-and is dropped, and the first key signs once more, so that the RRset gets one
-RRSIG more in every run; with only one of the two keys at hand the signatures of
-the other are lost and the zone is incomplete; and with \fB\-S\fR and a key that
-is named it can stop with \fBfailed to update DNSKEY RRset ...: not exact\fR. A
-zone whose signatures are all due comes out as BIND's.
+5.3.1), and one that is good and not due is kept, whichever key made it. BIND
+9.20 tries one key only, the first of its list: a good signature of the other
+key "failed to verify" and is dropped, and the first key signs once more; with
+only one of the two keys at hand the signatures of the other are lost and the
+zone can be incomplete. With \fB\-S\fR and one of the two named, BIND can stop
+with \fBfailed to update DNSKEY RRset at node ...: not exact\fR when the zone
+has the DNSKEYs of both, a signed zone or one that is signed for the first time;
+\fBkaridns\-signzone\fR signs it with both. Everything else is as in BIND: a
+signature of either key that has expired, is due (\fB\-i\fR) or no longer fits
+its RRset is replaced by one of the key that is in the list, also when the
+private key of the one that made it is not there. (A key without its private key
+whose key tag no signing key has is an offline key: its signatures stay,
+whatever they are, as in BIND.) With \fB\-\-keys\-fd\fR, when several such keys
+sign, each makes its own signatures again.
 .IP \(bu 2
-\fBverify\fR tries at most 16 keys with the same algorithm and key tag for a
-signature and says so when there are more (CVE-2023-50387); BIND's
-\fBdnssec\-verify\fR tries all.
+\fBOne signature of a key per RRset:\fR a key that signs keeps one good
+signature of an RRset (the one that expires last) and makes no new one beside
+it. BIND makes a new signature for each one that it drops and keeps every good
+one: when one of two keys with the same key tag is withdrawn, its signatures
+count as bad ones of the key that stays, which then has two signatures per RRset
+(with ECDSA, whose signatures differ each time, also after every later
+signing). Signatures whose inception is in the future are left alone, as in
+BIND.
+.IP \(bu 2
+\fBAt most 16 keys with the same algorithm and key tag\fR are tried for a
+signature (CVE-2023-50387), by \fBsign\fR and by \fBverify\fR, and both say so
+when a zone has more (\fBmore than 16 keys have the algorithm A and the key tag
+T: only the first 16 are tried\fR); BIND tries all in
+\fBdnssec\-verify\fR. \fBsign\fR counts the keys that sign first, then those of
+the DNSKEY RRset in the order of the zone. Every key that signs still signs,
+however many they are; what is lost beyond the first 16 is a signature of the
+input: that of a key that signs is made again, that of a key without its private
+key is dropped when a key with its key tag signs.
 .IP \(bu 2
 SHA-1 is not used where BIND allows it: \fBdsfromkey \-1\fR, \fB\-a SHA\-1\fR,
 \fBsign \-G cds:sha\-1\fR are refused (RFC 8624 section 3.3, RFC 9904); a SHA-1

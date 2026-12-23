@@ -1,0 +1,14 @@
+ .example.com.				      300 IN SOA	ns1.example.com. hm.example.com. 1 7200 3600 1209600 300
+example.com.				      300 IN RRSIG	SOA 15 2 300 20261020000000 20260920000000 47522 example.com. YcD3c3QLH33F8SqbOdaQF1WZrXH6GkbphpzKT19O0GYzAt2/Ts3L6ECT 9iVDnXxstFJz7MZN+scd3dxyIIdACA==
+example.com.				      300 IN NS		ns1.example.com.
+example.com.				      300 IN RRSIG	NS 15 2 300 20261020000000 20260920000000 47522 example.com. dbL1RldR5Nq7DbExnZnockwNKtlTBZ3yfaTlQqMOsoxECjn4u/dWveCI EweGn3end/t1pkRZ0q0FoC1xP7byDg==
+example.com.				      300 IN NSEC	ns1.example.com. NS SOA RRSIG NSEC DNSKEY
+example.com.				      300 IN RRSIG	NSEC 15 2 300 20261020000000 20260920000000 47522 example.com. 6DasJQb8EbkHbpbIiPKXk6DrcrIejIfJO96rRX5cfBv35hesGlmFqZJI hx1toFyMwlTIQOKG7N9V8PR1+5kZBQ==
+example.com.				      300 IN DNSKEY	256 3 15 L6LA9Y9rns0Ari2u12HWDsbl+lD6iqcnJWpGpRgW0+Y=
+example.com.				      300 IN DNSKEY	257 3 15 joyZgyRXbyAiM4Vw1RHeeGivwzURxjAD89U7iLtvRmA=
+example.com.				      300 IN RRSIG	DNSKEY 15 2 300 20261020000000 20260920000000 47522 example.com. YkzRCu3nFbNOfrZCHt3LOHiBcSLjyeFNdQSrXRB8H6uNGGY3DhwS03g/ kDXLxpMqQhYOKGo8l7IL+oyARu7iDw==
+example.com.				      300 IN RRSIG	DNSKEY 15 2 300 20261020000000 20260920000000 47522 example.com. 7gfuT1QrUAbDnPyXXJKtZFiyHfJwx/a2P0FMFMn/fptHqRoBh6GMDXYN 5paQ3i2otL/w8VXYtA7bMfVA3dCmAA==
+ns1.example.com.			      300 IN A		192.0.2.1
+ns1.example.com.			      300 IN RRSIG	A 15 3 300 20261020000000 20260920000000 47522 example.com. 3/9Q0sog9t+l9yujgcZyapY7NGLCYlYBhocFRWXQH8HtCPqX56K6Hyuq 9LRMpBtrfgyfFjrLK2CoSRSi0XaoCQ==
+ns1.example.com.			      300 IN NSEC	example.com. A RRSIG NSEC
+ns1.example.com.			      300 IN RRSIG	NSEC 15 3 300 20261020000000 20260920000000 47522 example.com. XAVp4XODsnXGwSG7Tm2xbtKIeOdUXxOfO7ya7Qe3u8K53A2V+oRd1kNy nuQBkQ3quHSFtx/k5mrEehcryyXHBQ==
