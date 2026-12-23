@@ -186,7 +186,7 @@ ADMIN_PW=$(sed -n 's/^password (shown once): //p' "$T/admin.out")
 rm -f "$T/web/server.pid"
 as_pg sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$T/web/server.pid" $APP >> "$T/server.log" 2>&1 &
 i=0
-while [ $i -lt 100 ] && ! grep -q "karidns-webadmin [^ ]* started" "$T/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+while [ $i -lt 150 ] && ! grep -q "karidns-webadmin [^ ]* started" "$T/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
 WEB=$(cat "$T/web/server.pid" 2>/dev/null)
 if grep -q "karidns-webadmin [^ ]* started" "$T/server.log"; then ok "the API started (pid $WEB)"; else bad "the API did not start" "$(cat "$T/server.log")"; exit 1; fi
 
@@ -223,7 +223,7 @@ same "karidns_auth.sweep_expired() as the API role deletes the expired sessions 
 
 echo "-- afterwards"
 kill -TERM "$WEB" 2>/dev/null
-i=0; while [ $i -lt 100 ] && kari_alive "$WEB"; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && kari_alive "$WEB"; do sleep 0.1; i=$((i + 1)); done
 if kari_alive "$WEB"; then bad "the API did not stop after SIGTERM" "$(kari_log_tail "$T/server.log")
 $(kari_proc_line "$WEB")"; kill -KILL "$WEB" 2>/dev/null; else ok "the API stops on SIGTERM"; fi
 WEB=""

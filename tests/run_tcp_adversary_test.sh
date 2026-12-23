@@ -87,7 +87,7 @@ perl tests/lib/tcpadv.pl flood 127.0.0.1 "${PORT}"
 perl tests/lib/tcpadv.pl slowloris 127.0.0.1 "${PORT}"
 
 # Verify server is still alive and responsive after adversary attacks
-if ! ./dag @127.0.0.1 -p "${PORT}" example.com SOA +short +timeout=2 >/dev/null 2>&1; then
+if ! ./dag @127.0.0.1 -p "${PORT}" example.com SOA +short +timeout=10 >/dev/null 2>&1; then
     echo "FAIL: Server crashed or stopped responding after TCP adversary attacks!"
     cat "${TMP_DIR}/server.log"
     exit 1

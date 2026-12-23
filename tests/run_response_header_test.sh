@@ -98,7 +98,7 @@ no_extra() {
 i=0
 while ! "$DAG" example.test SOA @127.0.0.1 -p $SPORT +short +nohexdump 2>/dev/null | grep -q hostmaster; do
     i=$((i + 1))
-    [ $i -le 40 ] || fail "secondary did not transfer example.test"
+    kari_poll i 41 || fail "secondary did not transfer example.test"
     sleep 0.5
 done
 
@@ -180,10 +180,10 @@ kari_kill_tree "$PRIMARY_PID"
 PRIMARY_PID=""
 i=0
 while :; do
-    q $SPORT www.example.test A
+    q $SPORT www.example.test A +time=1 +tries=1
     grep -q "status: SERVFAIL," "$W/out.txt" && break
     i=$((i + 1))
-    [ $i -le 30 ] || fail "secondary did not expire example.test"
+    kari_poll i 31 || fail "secondary did not expire example.test"
     sleep 1
 done
 expect_flags "qr rd" "expired zone"

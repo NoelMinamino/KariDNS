@@ -75,7 +75,7 @@ chmod 600 "$TMP_DIR/karictl.conf"
 (cd "$TMP_DIR/run" && exec "$KARIDNS" -f karidns.conf) > "$TMP_DIR/karidns.log" 2>&1 &
 SERVER_PID=$!
 i=0
-while [ $i -lt 50 ] && [ ! -S "$CTRL_SOCK" ]; do sleep 0.1; i=$((i + 1)); done
+while [ $i -lt 300 ] && [ ! -S "$CTRL_SOCK" ]; do sleep 0.1; i=$((i + 1)); done
 if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     echo "FAIL: karidns did not start"; cat "$TMP_DIR/karidns.log"; exit 1
 fi

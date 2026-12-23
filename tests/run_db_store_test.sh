@@ -146,16 +146,16 @@ start_one() {   # start_one a|b : sets SRV / REF
     while [ $i -lt 1200 ] && ! grep -q "\[DB\] initial load complete" "$T/$1.log" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     grep -q "\[DB\] initial load complete" "$T/$1.log" && pass "server $1: the startup batch is complete" || { fail "server $1: no 'initial load complete'"; tail -20 "$T/$1.log"; }
 }
-sf() {   # sf KEY: a value of `karictl store -k` on the server under test
-    $KA store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1
+sf() {   # sf KEY: a value of `karictl -t 5 store -k` on the server under test
+    $KA -t 5 store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1
 }
-fetches() { $KA dbstatus 2>/dev/null | grep '^fetch:' | head -1 | sed -n 's/.* issued=\([0-9]*\).*/\1/p'; }
+fetches() { $KA -t 5 dbstatus 2>/dev/null | grep '^fetch:' | head -1 | sed -n 's/.* issued=\([0-9]*\).*/\1/p'; }
 park_drops() { echo "store.park.drop room=$(sf store.park.drop.room) timeout=$(sf store.park.drop.timeout) queue=$(sf store.park.drop.queue)"; }
 zname() { printf 'z%04d.test' "$1"; }
 waitfor() {   # waitfor SECONDS COMMAND...
     w=$1; shift
     i=0
-    while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
+    while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
 # pass_all FIRST LAST STEP: a www query for each zone, 8 at a time; prints the number that were not answered with 192.0.2.80
@@ -638,7 +638,7 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
         waitfor 90 bulk_over && pass "the unlogged first fill is over: what is written from here on needs room in the journal" || fail "the unlogged first fill goes on: store.bulk.active=$(sf store.bulk.active)"
     fi
     st_bad=0; i=0
-    while [ $i -lt 5 ]; do [ "$(sf store.state)" = degraded ] && [ "$(sf store.space.level)" = degraded ] || st_bad=$((st_bad + 1)); sleep 1; i=$((i + 1)); done
+    while kari_poll i 5; do [ "$(sf store.state)" = degraded ] && [ "$(sf store.space.level)" = degraded ] || st_bad=$((st_bad + 1)); sleep 1; i=$((i + 1)); done
     [ "$st_bad" = 0 ] && pass "while it is full the store says so for 5 s in a row (store.state=degraded, store.space.level=degraded): it does not go back to ok while images are refused" || fail "the store said ok $st_bad times in 5 s while full: state=$(sf store.state) level=$(sf store.space.level)"
     [ "${FB1:-0}" -lt "$NZ" ] 2>/dev/null && pass "the fill does not go through the store again while it is full ($FB1 bodies fetched for $NZ zones)" || fail "$FB1 bodies fetched for $NZ zones: the fill went through the store again while it was full"
     pass_all 1 "$NZ" 7
@@ -695,7 +695,7 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     OLD_NZ=$NZ
     f_pass() { NZ=$2; pass_all "$1" "$2" "$3"; NZ=$OLD_NZ; }        # (pass_all goes on to NZ)
     f_secs() { f_pass $((F_P + 1)) $((F_P + F_S)) 1; [ "$PASS_BAD" = 0 ]; }
-    f_wait() { i=1; while ! f_secs && [ $i -lt 8 ]; do sleep 5; i=$((i + 1)); done; }      # (until every transfer was made)
+    f_wait() { i=1; while ! f_secs && kari_poll i 8; do sleep 5; i=$((i + 1)); done; }      # (until every transfer was made)
     f_wait
     [ "$PASS_BAD" = 0 ] && pass "all $PASS_N secondary zones are answered while the store is full" || fail "$PASS_BAD of $PASS_N secondary zones are not answered while the store is full: $(head -2 "$T/pass.bad" | tr '\n' ' ')"
     f_pass 1 "$F_P" 7
@@ -703,7 +703,7 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     stop_one "$SRV"; start_one a
     f_wait
     f_deg && [ "$PASS_BAD" = 0 ] && pass "after a restart with the full store all $PASS_N secondary zones are answered again" || fail "after a restart with the full store (state=$(sf store.state)) $PASS_BAD of $PASS_N secondary zones are not answered: $(head -2 "$T/pass.bad" | tr '\n' ' ')"
-    f_a() { ./dag @127.0.0.1 -p "$PA" "www.$(zname "$1")" A +short +nohexdump +time=2 +tries=1 2>/dev/null | head -1; }
+    f_a() { ./dag @127.0.0.1 -p "$PA" "www.$(zname "$1")" A +short +nohexdump +time=${2:-10} +tries=1 2>/dev/null | head -1; }
     f_a 2 > /dev/null; f_a 3 > /dev/null; f_a 4 > /dev/null      # (in memory)
     # a primary becomes a secondary, one changes, one is deleted, a secondary is new
     sqlite3 "$T/db6/z.db" "INSERT INTO domains (name, type, master) VALUES ('$(zname $F_N)', 'SLAVE', '127.0.0.1:$PB'); $(sec_row "name = '$(zname 2)'")
@@ -722,7 +722,7 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     # (known: the new one, and the primary that became a secondary, unless its image was stored before the change was taken: the record keeps that)
     f_room() { FK=$(sf store.zones.known); FI=$(sf store.zones.stored); [ "$(sf store.state)" = ok ] && [ "${FK:-0}" -gt "$F_S" ] && [ "${FI:-0}" -ge $((F_P - 2)) ] && [ $((FK + FI)) = $((F_P + F_S)) ]; }
     waitfor 150 f_room && pass "with room every primary has its image, and the database's changes are there without a reload (known=$FK stored=$FI)" || fail "with room: state=$(sf store.state) known=$FK (want $((F_S + 1)) or $((F_S + 2))) stored=$FI (want the rest of $((F_P + F_S)))"
-    f_now() { [ "$(f_a 2)" = 192.0.2.80 ] && [ "$(f_a 3)" = 192.0.2.81 ] && [ -z "$(f_a 4)" ] && [ "$(f_a "$F_N")" = 192.0.2.80 ] && $KA dbstatus "$(zname 2)" 2>/dev/null | grep -q SLAVE; }
+    f_now() { [ "$(f_a 2 2)" = 192.0.2.80 ] && [ "$(f_a 3 2)" = 192.0.2.81 ] && [ -z "$(f_a 4 2)" ] && [ "$(f_a "$F_N" 2)" = 192.0.2.80 ] && $KA dbstatus "$(zname 2)" 2>/dev/null | grep -q SLAVE; }
     waitfor 60 f_now && pass "the new version, the new zone and the new kind answer, the deleted zone does not" || fail "with room: kind $(f_a 2), changed $(f_a 3) (want 192.0.2.81), deleted $(f_a 4) (want nothing), new $(f_a "$F_N")"
     grep -q "\[Store\] (store.full) store: no room for zone images.*Changes of the database are not taken" "$T/a.log" && grep -q "\[Store\] store: there is room again" "$T/a.log" && pass "the log has the ERROR and the end of the state" || fail "the log does not say that the store is full, or that there is room again"
     [ "$(grep -c "could not record batch" "$T/a.log")" -le 1 ] && pass "the batches that were sent again add no lines" || fail "$(grep -c "could not record batch" "$T/a.log") lines about batches that could not be recorded (want 1)"

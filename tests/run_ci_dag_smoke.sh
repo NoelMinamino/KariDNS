@@ -49,12 +49,12 @@ check "multiple TCP queries" "MULTI-SERVER COMPARISON" ttl-test.example A @127.0
 check "zone transfer" "XFR size" axfr.example AXFR @127.0.0.1 -p "$PORT"
 
 # a port nobody listens on: the refusal is reported at once, with the reason, on every OS (Windows: the failed connect is in select()'s except set, and
-# the errors are Winsock codes, not errno), not after the 10 s that +time=10 allows
+# the errors are Winsock codes, not errno), not after the time that +time= allows
 # UDP: the refusal is an ICMP message, and the kernel sends only so many in a second for the whole host (FreeBSD: net.inet.icmp.icmplim, 200).  While another test floods a
 # closed port, dag gets none and its timeout is right.  So a query without an answer from the kernel is asked again, at most 15 times; the one that is refused must end at once.
 DEADPORT=$((PORT + 7))
 for tr in "+tcp" ""; do
-    wait_s=10; tries=1
+    wait_s=60; tries=1   # (TCP: the refusal is a reset, limited in the same way, but the SYN is sent again after 1, 3, 7, 15 ... s: one of them gets it)
     [ -n "$tr" ] || { wait_s=4; tries=15; }
     n=0; refused=0
     while [ "$n" -lt "$tries" ] && [ "$refused" -eq 0 ]; do
@@ -71,6 +71,30 @@ for tr in "+tcp" ""; do
         FAILED=1
     fi
 done
+
+# a TLS server that takes the connection and then neither says a word nor closes: dag ends at its timeout and waits a moment only for the close (tools/common/dq_close.h), also with
+# --replay.  (The clock of that wait stood still on Windows.)  Nobody accepts here: the kernel makes the connection
+perl -MIO::Socket::INET -e '$| = 1; $s = IO::Socket::INET->new(Listen => 16, LocalAddr => "127.0.0.1", LocalPort => 0) or die; print $s->sockport, "\n"; sleep 300' > "$LOGDIR/silent" 2>&1 &
+SILENT_PID=$!
+trap 'kill "$MOCK_PID" "$SILENT_PID" 2>/dev/null; rm -rf "$LOGDIR" 2>/dev/null || true' EXIT
+kari_wait_log "$LOGDIR/silent" '^[0-9]' 10 || { echo "FAIL: the silent server did not start: $(cat "$LOGDIR/silent")"; FAILED=1; }
+SP=$(tr -d '\r' < "$LOGDIR/silent")
+echo "ttl-test.example A" > "$LOGDIR/one"
+ends() { # NAME dag-arguments...: dag ends within 60 s, 2 s of which are its timeout
+    n=$1; shift
+    "$DAG" "$@" > "$LOGDIR/ends" 2>&1 &
+    p=$!; i=0
+    while kill -0 "$p" 2>/dev/null; do
+        i=$((i + 1))
+        [ "$i" -le 600 ] || { kill -9 "$p" 2>/dev/null; echo "FAIL: $n: dag did not end within 60 s with a server that never closes: $(tail -3 "$LOGDIR/ends")"; FAILED=1; return; }
+        sleep 0.1
+    done
+    wait "$p" 2>/dev/null
+    grep -q -i 'TLS handshake\|timed out\|no servers could be reached\|Timeouts: *1' "$LOGDIR/ends" || { echo "FAIL: $n: $(tail -5 "$LOGDIR/ends")"; FAILED=1; return; }
+    echo "ok: $n ends with a TLS server that never closes"
+}
+ends "+tls" ttl-test.example A @127.0.0.1 -p "$SP" +tls +time=2 +tries=1 +nohexdump
+ends "--replay tls" --replay "$LOGDIR/one" --server1 "127.0.0.1:$SP" --transport tls --timeout-ms 2000
 
 if [ "$FAILED" -ne 0 ]; then
     echo "FAIL: dag CI smoke test"

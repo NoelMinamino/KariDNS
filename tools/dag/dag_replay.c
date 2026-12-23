@@ -1096,9 +1096,7 @@ static ssize_t replay_exchange_tls(const char *server, int port, bool doh,
     }
 
 done:
-    SSL_shutdown(ssl);
-    SSL_free(ssl);
-    close(fd);
+    dag_tls_end(ssl, fd);
     return result;
 }
 
@@ -1289,6 +1287,7 @@ static void *replay_worker_func(void *arg) {
         }
         pthread_mutex_unlock(&ws->stats_lock);
     }
+    dag_tls_end_all();
     return NULL;
 }
 

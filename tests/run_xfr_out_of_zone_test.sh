@@ -80,7 +80,7 @@ EOF
 "$KARIDNS" -f "$TMP_DIR/primary.conf" > "$TMP_DIR/primary.log" 2>&1 &
 P_PID=$!
 i=0
-while [ $i -lt 50 ]; do
+while kari_poll i 50; do
     "$DAG" example.com SOA @127.0.0.1 -p $PPORT +short +time=1 +tries=1 2>/dev/null | grep -q hostmaster && break
     sleep 0.2; i=$((i + 1))
 done
@@ -88,7 +88,7 @@ done
 # wait_grep PATTERN FILE: the server log is written asynchronously
 wait_grep() {
     _w=0
-    while [ $_w -lt 25 ]; do grep -q "$1" "$2" && return 0; sleep 0.2; _w=$((_w + 1)); done
+    while [ $_w -lt 150 ]; do grep -q "$1" "$2" && return 0; sleep 0.2; _w=$((_w + 1)); done
     return 1
 }
 
@@ -114,7 +114,7 @@ S_PID=$!
 P_SERIAL=$("$DAG" example.com SOA @127.0.0.1 -p $PPORT +short | awk '{print $3}')
 S_SERIAL=""
 i=0
-while [ $i -lt 60 ]; do
+while kari_poll i 60; do
     S_SERIAL=$(kari_dag_retry "$DAG" example.com SOA @127.0.0.1 -p $SPORT +short +time=1 +tries=1 2>/dev/null | awk '{print $3}')
     [ -n "$S_SERIAL" ] && [ "$S_SERIAL" = "$P_SERIAL" ] && break
     sleep 0.5; i=$((i + 1))
@@ -129,7 +129,7 @@ if grep -q "Failed to transfer zone" "$TMP_DIR/secondary.log"; then
     fail "secondary logged a failed transfer"
 fi
 i=0
-while [ $i -lt 20 ]; do
+while kari_poll i 20; do
     "$DAG" example.com AXFR @127.0.0.1 -p $SPORT +time=5 +nohexdump > "$TMP_DIR/s.axfr" 2>&1
     grep -q "^www\.example\.com\." "$TMP_DIR/s.axfr" && break
     sleep 0.5; i=$((i + 1))
@@ -144,7 +144,7 @@ fi
 W_P=$("$DAG" www.example.com A @127.0.0.1 -p $PPORT +short | sort)
 W_S=$("$DAG" www.example.com A @127.0.0.1 -p $SPORT +short | sort)
 [ -n "$W_S" ] && [ "$W_P" = "$W_S" ] && pass "secondary answers www.example.com like the primary" || fail "www.example.com: primary '$W_P' secondary '$W_S'"
-R_S=$(kari_dag_retry "$DAG" 10.2.0.192.in-addr.arpa PTR @127.0.0.1 -p $SPORT +time=2 +tries=1 2>&1 | grep -o "status: [A-Z]*")
+R_S=$(kari_dag_retry "$DAG" 10.2.0.192.in-addr.arpa PTR @127.0.0.1 -p $SPORT +time=10 +tries=1 2>&1 | grep -o "status: [A-Z]*")
 [ "$R_S" = "status: REFUSED" ] && pass "secondary does not serve the out-of-zone name (REFUSED)" || fail "out-of-zone name on the secondary: '$R_S'"
 
 for p in "$P_PID" "$S_PID"; do kill -0 "$p" 2>/dev/null || fail "a server exited during the test"; done

@@ -62,7 +62,7 @@ IS_ROOT=0; [ "$(id -u)" = "0" ] && IS_ROOT=1
 wait_for() {   # wait_for SECONDS COMMAND...: until COMMAND succeeds (a bounded wait: the other side only needs time, it never gets a different answer accepted)
     _s=$1; shift
     _i=0
-    while [ $_i -lt $((_s * 5)) ]; do "$@" && return 0; sleep 0.2; _i=$((_i + 1)); done
+    while kari_poll _i $((_s * 5)) $((_s + 60)); do "$@" && return 0; sleep 0.2; _i=$((_i + 1)); done
     return 1
 }
 
@@ -157,7 +157,7 @@ zone "p.test" { type program; program "/bin/cat"; program-user "$(id -un)"; };
 EOF
     "$KARIDNS" -f "$TMP_DIR/b.conf" > "$TMP_DIR/b.log" 2>&1 &
     BPID=$!
-    i=0; while [ $i -lt 60 ] && kari_alive $BPID; do sleep 0.2; i=$((i + 1)); done
+    i=0; while [ $i -lt 150 ] && kari_alive $BPID; do sleep 0.2; i=$((i + 1)); done
     if kari_alive $BPID; then bad "guarded, not root: the server refused to start" "$(cat "$TMP_DIR/b.log" | tail -5)"; kari_kill_tree $BPID
     else ok "guarded, not root: the server did not start"; fi
     grep -q "program-zone-mode guarded needs karidns started as root" "$TMP_DIR/b.log" && grep -q "program-zone-mode free;" "$TMP_DIR/b.log" && ok "... and says why, and what to use instead" || bad "the message of the refused start" "$(tail -5 "$TMP_DIR/b.log")"
@@ -224,7 +224,7 @@ EOF
         printf '%s\n' "$2"
     } > "$TMP_DIR/karidns.conf"
 }
-ask() { "$DAG" @127.0.0.1 -p "$PORT" "$1" "${2:-TXT}" +short +nohexdump +time=2 +tries=1 2>/dev/null | head -1 | tr -d '"'; }
+ask() { "$DAG" @127.0.0.1 -p "$PORT" "$1" "${2:-TXT}" +short +nohexdump +time=10 +tries=1 2>/dev/null | head -1 | tr -d '"'; }
 up_ask() { [ -n "$(ask "$1")" ]; }
 gone() { ! kill -0 "$1" 2>/dev/null; }
 start_server() {
@@ -327,7 +327,7 @@ sleep 1   # (a process that started less than 0.1 s before the replacement is le
 ctl reload p2.example. > "$TMP_DIR/ctl.out" 2>&1
 if wait_for 15 gone "$D1"; then ok "karictl reload <zone>: the daemon of the old plugin is gone"; else bad "the daemon survived karictl reload <zone>" "$(cat "$TMP_DIR/ctl.out")"; fi
 NEWP=$(plugin_field p2.example. pid)
-wait_for 10 sh -c "[ \"\$($KARICTL -f $TMP_DIR/karictl.conf plugins p2.example. | tr ' ' '\\n' | sed -n 's/^state=//p')\" = up ] && [ \"\$($KARICTL -f $TMP_DIR/karictl.conf plugins p2.example. | tr ' ' '\\n' | sed -n 's/^pid=//p')\" != '$OLDP' ]"
+wait_for 10 sh -c "[ \"\$($KARICTL -f $TMP_DIR/karictl.conf -t 5 plugins p2.example. | tr ' ' '\\n' | sed -n 's/^state=//p')\" = up ] && [ \"\$($KARICTL -f $TMP_DIR/karictl.conf -t 5 plugins p2.example. | tr ' ' '\\n' | sed -n 's/^pid=//p')\" != '$OLDP' ]"
 NEWP=$(plugin_field p2.example. pid)
 if [ -n "$NEWP" ] && [ "$NEWP" != "$OLDP" ] && kill -0 "$NEWP" 2>/dev/null && gone "$OLDP"; then ok "the replacement plugin (pid $NEWP) runs; the old one (pid $OLDP) is gone"; else bad "the replacement" "old $OLDP new $NEWP: $(ctl plugins p2.example.)"; fi
 [ "$(ask info.p2.example. | tr ' ' '\n' | sed -n 's/^pid=//p')" = "$NEWP" ] && ok "... and it answers (the sweep of the old plugin's user did not hurt it)" || bad "the new plugin answers" "$(ask info.p2.example.)"
@@ -339,8 +339,8 @@ rm -f "$EV"/daemon.*.pid
 wait_for 5 sh -c "[ -s '$EV/daemon.$(id -u "$U2").pid' ]"
 D2=$(daemon_pid "$U2")
 KILLP=$(plugin_field p2.example. pid)
-"$DAG" @127.0.0.1 -p "$PORT" hang.p2.example. TXT +short +nohexdump +time=2 +tries=1 >/dev/null 2>&1
-"$DAG" @127.0.0.1 -p "$PORT" hang.p2.example. TXT +short +nohexdump +time=2 +tries=1 >/dev/null 2>&1
+"$DAG" @127.0.0.1 -p "$PORT" hang.p2.example. TXT +short +nohexdump +time=10 +tries=1 >/dev/null 2>&1
+"$DAG" @127.0.0.1 -p "$PORT" hang.p2.example. TXT +short +nohexdump +time=10 +tries=1 >/dev/null 2>&1
 if wait_for 15 gone "$D2" && wait_for 5 gone "$KILLP"; then ok "program-max-failures: the plugin and its daemon are both gone"; else bad "program-max-failures did not take the daemon" "daemon $D2 plugin $KILLP: $(grep "p2.example" "$TMP_DIR/karidns.log" | tail -4)"; fi
 if wait_for 15 up_ask info.p2.example.; then ok "... and the manager started the plugin again"; else bad "p2 did not come back" "$(ctl plugins p2.example.)"; fi
 [ "$(plugin_field p2.example. starts)" -ge 3 ] 2>/dev/null && ok "karictl plugins counts the starts ($(plugin_field p2.example. starts)); stats: restarts_total is starts - 1" || bad "the starts of p2" "$(ctl plugins p2.example.)"
@@ -352,11 +352,11 @@ echo "== C4. a hung plugin"
 HP=$(plugin_field hang.example. pid)
 perl "$CLIENT" burst 127.0.0.1 "$PORT" x.hang.example. 1 >/dev/null     # (x: an ordinary answer, so the plugin is not hung before the burst)
 perl "$CLIENT" burst 127.0.0.1 "$PORT" hang.hang.example. 40 > "$TMP_DIR/burst.out"
-wait_for 5 sh -c "[ \"\$($KARICTL -f $TMP_DIR/karictl.conf plugins hang.example. | tr ' ' '\n' | sed -n 's/^waiting=//p')\" = 2 ]"   # (the cap is held: the plugin has its two queries)
+wait_for 5 sh -c "[ \"\$($KARICTL -f $TMP_DIR/karictl.conf -t 5 plugins hang.example. | tr ' ' '\n' | sed -n 's/^waiting=//p')\" = 2 ]"   # (the cap is held: the plugin has its two queries)
 t0=$(perl -MTime::HiRes=time -e 'print time')
 A1=$(ask info.p1.example.)
 A2=$(ask info.p2.example.)
-AF=$("$DAG" @127.0.0.1 -p "$PORT" ok.fwd.example. A +short +nohexdump +time=2 +tries=1 2>/dev/null | head -1)
+AF=$("$DAG" @127.0.0.1 -p "$PORT" ok.fwd.example. A +short +nohexdump +time=10 +tries=1 2>/dev/null | head -1)
 t1=$(perl -MTime::HiRes=time -e 'print time')
 [ -n "$A1" ] && [ -n "$A2" ] && [ "$AF" = "192.0.2.78" ] && ok "while hang.example is hung: p1, p2 and the forward zone answer" || bad "the other zones during the hang" "p1='$A1' p2='$A2' fwd='$AF'"
 perl -e 'exit(($ARGV[1] - $ARGV[0]) < 2.5 ? 0 : 1)' "$t0" "$t1" && ok "... at once (not after the 3 s program-timeout of the hung plugin)" || bad "the answers took $(perl -e 'printf "%.1f", $ARGV[1]-$ARGV[0]' "$t0" "$t1") s"
@@ -372,14 +372,14 @@ wait_for 5 sh -c "grep -q \"zone 'hang.example.' (view .*): [0-9]* queries dropp
 W=$(grep -c "zone 'hang.example.' (view .*): [0-9]* queries dropped since the last report" "$TMP_DIR/karidns.log")
 [ "$W" = 1 ] && ok "one WARNING names the zone ($(grep "queries dropped since" "$TMP_DIR/karidns.log" | sed 's/.*\] //' | head -1 | cut -c1-120))" || bad "the cap WARNING appears $W times (once a minute at most)" "$(grep "dropped since" "$TMP_DIR/karidns.log" | head -3)"
 # the plugin is alive; once its three seconds are over it is asked again (and times out again): the other zones are not hurt
-wait_for 15 sh -c "$KARICTL -f $TMP_DIR/karictl.conf plugins hang.example. | grep -q 'failures=[1-9]'"
+wait_for 15 sh -c "$KARICTL -f $TMP_DIR/karictl.conf -t 5 plugins hang.example. | grep -q 'failures=[1-9]'"
 [ -n "$(ask info.p1.example.)" ] && ok "after the timeouts p1 still answers" || bad "p1 after the hang"
 ctl plugins hang.example. | grep -q "failures=[1-9]" && ok "the hung plugin's timeouts and failures are counted" || bad "failures of hang.example." "$(ctl plugins hang.example.)"
 
 echo "== C5. a reload to free, a reload back"
 write_conf "program-zone-mode free;" "$ZONES"
 ctl reload > "$TMP_DIR/ctl.out" 2>&1
-if wait_for 20 sh -c "[ \"\$($KARICTL -f $TMP_DIR/karictl.conf plugins p1.example. | tr ' ' '\\n' | sed -n 's/^mode=//p')\" = free ] && [ \"\$($KARICTL -f $TMP_DIR/karictl.conf plugins p1.example. | tr ' ' '\\n' | sed -n 's/^state=//p')\" = up ]"; then
+if wait_for 20 sh -c "[ \"\$($KARICTL -f $TMP_DIR/karictl.conf -t 5 plugins p1.example. | tr ' ' '\\n' | sed -n 's/^mode=//p')\" = free ] && [ \"\$($KARICTL -f $TMP_DIR/karictl.conf -t 5 plugins p1.example. | tr ' ' '\\n' | sed -n 's/^state=//p')\" = up ]"; then
     ok "a reload to program-zone-mode free replaces the plugins (mode=free)"
 else bad "reload to free" "$(ctl plugins)"; fi
 grep -q "program-zone-mode free: 4 plugin(s) run unconfined with the authority of each plugin's program-user (default options { user }: $RUNU;" "$TMP_DIR/karidns.log" && ok "the WARNING of free mode was logged when the reload made it the mode" || bad "the WARNING of free mode" "$(grep -i "program zone\|unconfined" "$TMP_DIR/karidns.log" | tail -3)"
@@ -399,7 +399,7 @@ echo "== C6. the end of the server"
 # (back to guarded with a user for each plugin: the plugins are started again, as guarded ones)
 write_conf "" "$ZONES"
 ctl reload > "$TMP_DIR/ctl.out" 2>&1
-wait_for 25 sh -c "[ \"\$($KARICTL -f $TMP_DIR/karictl.conf plugins p1.example. | tr ' ' '\\n' | sed -n 's/^mode=//p')\" = guarded ] && [ \"\$($KARICTL -f $TMP_DIR/karictl.conf plugins p1.example. | tr ' ' '\\n' | sed -n 's/^state=//p')\" = up ]" && ok "a reload back to guarded with a user for each plugin: the plugins are guarded again" || bad "reload back to guarded" "$(ctl plugins)"
+wait_for 25 sh -c "[ \"\$($KARICTL -f $TMP_DIR/karictl.conf -t 5 plugins p1.example. | tr ' ' '\\n' | sed -n 's/^mode=//p')\" = guarded ] && [ \"\$($KARICTL -f $TMP_DIR/karictl.conf -t 5 plugins p1.example. | tr ' ' '\\n' | sed -n 's/^state=//p')\" = up ]" && ok "a reload back to guarded with a user for each plugin: the plugins are guarded again" || bad "reload back to guarded" "$(ctl -t 5 plugins)"
 wait_for 10 up_ask info.p1.example.
 # M-1: options { user } is restart-only, so the server still runs as $RUNU after a reload that wrote another user there; the manager checks the plugin's user against the
 # identity the server runs as (what it was started with), not against the new text of the file.  The file now says options { user } is $U2, the user of p2's plugin:
@@ -412,7 +412,7 @@ U2NAME="$U2" perl -pi -e 's/^    user "[^"]*";/    user "$ENV{U2NAME}";/' "$TMP_
 sed -i.bak 's/program-timeout 500;/program-timeout 501;/' "$TMP_DIR/karidns.conf"; rm -f "$TMP_DIR/karidns.conf.bak"
 grep -q "^    user \"$U2\";" "$TMP_DIR/karidns.conf" || bad "M-1: the conf was not edited" "$(head -5 "$TMP_DIR/karidns.conf")"
 ctl reload > "$TMP_DIR/ctl.out" 2>&1   # (the manager reads the new file: user is restart-only, the running server keeps its identity)
-wait_for 15 sh -c "[ \"\$($KARICTL -f $TMP_DIR/karictl.conf plugins p2.example. | tr ' ' '\\n' | sed -n 's/^starts=//p')\" -gt $S1 ] && [ \"\$($KARICTL -f $TMP_DIR/karictl.conf plugins p2.example. | tr ' ' '\\n' | sed -n 's/^state=//p')\" = up ]"
+wait_for 15 sh -c "[ \"\$($KARICTL -f $TMP_DIR/karictl.conf -t 5 plugins p2.example. | tr ' ' '\\n' | sed -n 's/^starts=//p')\" -gt $S1 ] && [ \"\$($KARICTL -f $TMP_DIR/karictl.conf -t 5 plugins p2.example. | tr ' ' '\\n' | sed -n 's/^state=//p')\" = up ]"
 if [ "$(plugin_field p2.example. state)" = up ] && [ "$(plugin_field p2.example. starts)" -gt "$S1" ] && [ "$(field "$(ask info.p2.example.)" uid)" = "$(id -u "$U2")" ]; then
     ok "options { user } edited and reloaded (restart-only): the plugin of that user is still started (the manager checks the identity the server runs as)"
 else

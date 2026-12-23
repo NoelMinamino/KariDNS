@@ -77,7 +77,7 @@ OOM_FAIL_AFTER_NTH_MATCHING_CALL=0 LD_PRELOAD="$TEST_DIR/oom_coo_wrapper.so" \
 KARIDNS_PID=$!
 
 q() { # name type -> status line
-    "$ROOT_DIR/dag" @127.0.0.1 -p "$PORT" "$1" "$2" +nohexdump +timeout=1 +tries=1 2>&1 | sed -n 's/.*status: \([A-Z]*\),.*/\1/p'
+    "$ROOT_DIR/dag" @127.0.0.1 -p "$PORT" "$1" "$2" +nohexdump +timeout=10 +tries=1 2>&1 | sed -n 's/.*status: \([A-Z]*\),.*/\1/p'
 }
 for _ in $(seq 1 50); do
     [ "$(q catalog.example.test SOA)" = "NOERROR" ] && break

@@ -65,7 +65,7 @@ answer() {
 # wait_up <server> <port> <zone> : wait up to ~4s for an SOA answer
 wait_up() {
     i=0
-    while [ $i -lt 40 ]; do
+    while kari_poll i 40; do
         case "$(answer "$1" "$2" "$3" SOA)" in *hostmaster*) return 0 ;; esac
         sleep 0.1; i=$((i + 1))
     done
@@ -170,7 +170,7 @@ udp_flood() {
 tcp_session() {
     perl -MIO::Socket::INET -e '
         my ($port, $mode) = @ARGV;
-        my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => $port, Proto => "tcp", Timeout => 2) or exit 0;
+        my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => $port, Proto => "tcp", Timeout => 10) or exit 0;
         my $q = sub { my ($id, $fl) = @_; my $m = pack("nnnnnn", $id, $fl, 1, 0, 0, 0) . "\3www\1m\4test\0" . pack("nn", 1, 1); pack("n", length $m) . $m };
         my $buf;
         # "qr0" / "short0": misbehave with the very first message
@@ -306,7 +306,7 @@ if wait_up 127.0.0.1 $PA m.test; then
     answer ::1 $PA m.test AXFR >/dev/null
     "$DAG" @::1 -p $PA m6.test AXFR +time=2 +tries=1 >/dev/null 2>&1
     # oversized answer over UDP without EDNS -> TC; then over TCP
-    "$DAG" @127.0.0.1 -p $PA big.m.test TXT +noedns +ignore +time=1 +tries=1 > "$TMP/tc.out" 2>&1
+    "$DAG" @127.0.0.1 -p $PA big.m.test TXT +noedns +ignore +time=10 +tries=1 > "$TMP/tc.out" 2>&1
     grep -q "flags:.* tc" "$TMP/tc.out" && ok "oversized UDP answer truncated" || fail "no TC bit on oversized UDP answer"
     "$DAG" @::1 -p $PA big.m.test TXT +noedns +ignore +time=1 +tries=1 >/dev/null 2>&1
     answer 127.0.0.1 $PA big.m.test TXT +tcp >/dev/null
@@ -632,13 +632,13 @@ if wait_up 127.0.0.1 $PM p.test; then
         "$DAG" @127.0.0.1 -p $PM p.test AXFR -y hmac-sha256:other-key:$SECRET +time=2 +tries=1 >/dev/null 2>&1
         "$DAG" @127.0.0.1 -p $PM p.test IXFR=1 -y hmac-sha256:xfr:d3Jvbmctc2VjcmV0LXdyb25nLXNlY3JldA== $proto +time=2 +tries=1 >/dev/null 2>&1
     done
-    case "$("$DAG" @127.0.0.1 -p $PM deny.test AXFR +time=2 +tries=1 2>/dev/null)" in
+    case "$("$DAG" @127.0.0.1 -p $PM deny.test AXFR +time=10 +tries=1 2>/dev/null)" in
         *REFUSED*) ok "AXFR outside allow-transfer refused" ;;
         *) echo "  note: no REFUSED seen for a disallowed AXFR" ;;
     esac
     ctl "$TMP/s.ctl" retransfer p.test >/dev/null
     i=0
-    while [ $i -lt 40 ]; do
+    while kari_poll i 40; do
         case "$(answer 127.0.0.1 $PS p.test SOA)" in *hostmaster*) break ;; esac
         sleep 0.1; i=$((i + 1))
     done

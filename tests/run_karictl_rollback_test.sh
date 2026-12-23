@@ -117,14 +117,14 @@ expect() { # LABEL RC REGEX
     elif [ -n "$3" ] && ! printf '%s\n' "${OUT}" | grep -E -q "$3"; then fail "$1: output does not match '$3': ${OUT}"
     else pass "$1"; fi
 }
-www() { "${DAG}" @127.0.0.1 -p "$1" "www.$2" A +short +nohexdump +norec +timeout=2 +tries=1 2>/dev/null; }
-serial() { "${DAG}" @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +norec +timeout=2 +tries=1 2>/dev/null | awk '{print $3}'; }
+www() { "${DAG}" @127.0.0.1 -p "$1" "www.$2" A +short +nohexdump +norec +timeout=${3:-10} +tries=1 2>/dev/null; }
+serial() { "${DAG}" @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +norec +timeout=${3:-10} +tries=1 2>/dev/null | awk '{print $3}'; }
 wait_for() { # SECONDS command...  : the command succeeds within SECONDS
     _n=$(($1 * 5)); shift
     while [ "${_n}" -gt 0 ]; do "$@" && return 0; sleep 0.2; _n=$((_n - 1)); done
     return 1
 }
-sec_is() { [ "$(serial "${SPORT}" rb.test)" = "$1" ] && [ "$(www "${SPORT}" rb.test)" = "$2" ]; }
+sec_is() { [ "$(serial "${SPORT}" rb.test 1)" = "$1" ] && [ "$(www "${SPORT}" rb.test 1)" = "$2" ]; }
 
 # ---------------------------------------------------------------------------------------------------------------
 echo "=== 1. karicheck ==="
@@ -142,8 +142,8 @@ echo "=== start the primary and the secondary ==="
 "${KARIDNS}" -f "${TMP_DIR}/primary.conf" > "${PLOG}" 2>&1 &
 PRI_PID=$!
 i=0
-while [ ${i} -lt 75 ]; do
-    if [ -S "${SOCK}" ] && [ "$(www "${PORT}" rb.test)" = "192.0.2.10" ]; then break; fi
+while kari_poll i 75; do
+    if [ -S "${SOCK}" ] && [ "$(www "${PORT}" rb.test 1)" = "192.0.2.10" ]; then break; fi
     sleep 0.2; i=$((i + 1))
 done
 [ "$(www "${PORT}" rb.test)" = "192.0.2.10" ] || { echo "FAIL: the primary did not start"; cat "${PLOG}"; exit 1; }
@@ -173,7 +173,7 @@ wait_for 20 sec_is 2 192.0.2.66 && pass "the secondary follows the bad data (ser
 ctl main rollback rb.test;        expect "rollback" 0 '^OK rolled back: serial 3 \(was 2\)$'
 [ "$(www "${PORT}" rb.test)" = "192.0.2.10" ] && pass "the old data is served again" || fail "old data not served: $(www "${PORT}" rb.test)"
 [ "$(serial "${PORT}" rb.test)" = "3" ] && pass "SOA serial = the bad serial + 1" || fail "serial: $(serial "${PORT}" rb.test)"
-[ -z "$("${DAG}" @127.0.0.1 -p "${PORT}" bad.rb.test A +short +nohexdump +norec +timeout=2 2>/dev/null)" ] && pass "the record that came with the bad data is gone" || fail "bad.rb.test still answers"
+[ -z "$("${DAG}" @127.0.0.1 -p "${PORT}" bad.rb.test A +short +nohexdump +norec +timeout=10 2>/dev/null)" ] && pass "the record that came with the bad data is gone" || fail "bad.rb.test still answers"
 ctl main zonestatus rb.test;      expect "zonestatus says rolled back" 0 '^OK serial=3 .* rolled back \(serial 3, from 2\)'
 printf '%s\n' "${OUT}" | grep -q "previous version kept" && fail "prev should be consumed: ${OUT}" || pass "the previous version is consumed"
 wait_for 20 sec_is 3 192.0.2.10 && pass "the secondary follows: serial 3 with the old data" || { fail "secondary did not follow the rollback: serial $(serial "${SPORT}" rb.test) www $(www "${SPORT}" rb.test)"; tail -5 "${SLOG}"; }

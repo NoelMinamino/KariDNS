@@ -114,14 +114,14 @@ T0=$(date +%s)
 kill -9 "$P1"
 file_answers && pass "the file zone answers while the loader is down" || fail "the file zone does not answer after kill -9"
 i=0; P2=""
-while [ $i -lt 80 ]; do P2=$(loader_pid); [ -n "$P2" ] && [ "$P2" != "$P1" ] && break; P2=""; sleep 0.1; i=$((i + 1)); done
+while kari_poll i 300; do P2=$(loader_pid); [ -n "$P2" ] && [ "$P2" != "$P1" ] && break; P2=""; sleep 0.1; i=$((i + 1)); done
 T1=$(date +%s)
 if [ -n "$P2" ] && [ $((T1 - T0)) -le 3 ]; then pass "restarted as pid $P2 after $((T1 - T0)) s (about 1 s)"; else fail "no restart within 3 s (pid '$P2', $((T1 - T0)) s)"; fi
 kari_wait_log "$T/srv.log" "\[DB\] batch 1 complete" 15 2 && pass "the new loader sent a startup batch on the new stream" || fail "no batch from the restarted loader"
 T0=$(date +%s)
 kill -9 "$P2"
 i=0; P3=""
-while [ $i -lt 100 ]; do P3=$(loader_pid); [ -n "$P3" ] && [ "$P3" != "$P2" ] && break; P3=""; sleep 0.1; i=$((i + 1)); done
+while kari_poll i 300; do P3=$(loader_pid); [ -n "$P3" ] && [ "$P3" != "$P2" ] && break; P3=""; sleep 0.1; i=$((i + 1)); done
 T1=$(date +%s)
 if [ -n "$P3" ] && [ $((T1 - T0)) -ge 1 ] && [ $((T1 - T0)) -le 4 ]; then pass "second restart as pid $P3 after $((T1 - T0)) s (about 2 s)"; else fail "second restart: pid '$P3' after $((T1 - T0)) s"; fi
 grep -q "Restarting the database loader in 2 s" "$T/srv.log" && pass "log: the backoff doubled to 2 s" || fail "log: no 2 s backoff line"

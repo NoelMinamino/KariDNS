@@ -60,11 +60,11 @@ else
 fi
 SERVER_PID=$!
 i=0
-while [ $i -lt 50 ]; do
+while kari_poll i 50; do
     "$DAG" www.tiny.test A @127.0.0.1 -p "$PORT" +short +time=1 +tries=1 2>/dev/null | grep -q '^192\.0\.2\.3$' && break
     sleep 0.1; i=$((i + 1))
 done
-if "$DAG" www.tiny.test A @127.0.0.1 -p "$PORT" +short +time=2 +tries=1 | grep -q '^192\.0\.2\.3$'; then
+if "$DAG" www.tiny.test A @127.0.0.1 -p "$PORT" +short +time=10 +tries=1 | grep -q '^192\.0\.2\.3$'; then
     ok "tinydns zone loaded"
 else
     fail "tinydns zone not answered at startup"; cat "$TMP_DIR/server.log"; exit 1
@@ -78,12 +78,12 @@ OUT=$("$KARICTL" -f "$TMP_DIR/c.conf" reload tiny.test 2>&1); RC=$?
 if [ "$RC" -eq 0 ]; then ok "karictl reload tiny.test succeeded"; else fail "karictl reload tiny.test rc=$RC: $OUT"; fi
 i=0; until "$DAG" www2.tiny.test A @127.0.0.1 -p "$PORT" +short +time=2 +tries=1 | grep -q '^192\.0\.2\.4$' || [ "$i" -ge 50 ]; do sleep 0.2; i=$((i + 1)); done
 
-if "$DAG" www2.tiny.test A @127.0.0.1 -p "$PORT" +short +time=2 +tries=1 | grep -q '^192\.0\.2\.4$'; then
+if "$DAG" www2.tiny.test A @127.0.0.1 -p "$PORT" +short +time=10 +tries=1 | grep -q '^192\.0\.2\.4$'; then
     ok "record added before the reload is answered"
 else
     fail "www2.tiny.test not answered after the targeted reload"
 fi
-SERIAL=$("$DAG" tiny.test SOA @127.0.0.1 -p "$PORT" +short +time=2 +tries=1 | awk '{print $3}')
+SERIAL=$("$DAG" tiny.test SOA @127.0.0.1 -p "$PORT" +short +time=10 +tries=1 | awk '{print $3}')
 if [ "$SERIAL" = "$MTIME" ]; then
     ok "SOA serial is the data file mtime ($MTIME)"
 else
@@ -101,7 +101,7 @@ printf '+www3.tiny.test:192.0.2.5:300\n' >> "$TMP_DIR/tiny.data"
 OUT=$("$KARICTL" -f "$TMP_DIR/c.conf" reload 2>&1); RC=$?
 if [ "$RC" -eq 0 ]; then ok "karictl reload (full) succeeded"; else fail "karictl reload (full) rc=$RC: $OUT"; fi
 i=0; until "$DAG" www3.tiny.test A @127.0.0.1 -p "$PORT" +short +time=2 +tries=1 | grep -q '^192\.0\.2\.5$' || [ "$i" -ge 50 ]; do sleep 0.2; i=$((i + 1)); done
-if "$DAG" www3.tiny.test A @127.0.0.1 -p "$PORT" +short +time=2 +tries=1 | grep -q '^192\.0\.2\.5$' &&
+if "$DAG" www3.tiny.test A @127.0.0.1 -p "$PORT" +short +time=10 +tries=1 | grep -q '^192\.0\.2\.5$' &&
    kill -0 "$SERVER_PID" 2>/dev/null && ! grep -q 'Terminating all children' "$TMP_DIR/server.log"; then
     ok "record added before the full reload is answered, server still running"
 else

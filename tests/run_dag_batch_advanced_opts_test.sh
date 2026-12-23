@@ -145,7 +145,7 @@ kari_wait_tcp_port "$PORT" || true
 
 echo "=== 1. Testing +nssearch In-Bailiwick Glue Utilization ==="
 echo -n "Test: +nssearch +glue resolves SOA using in-bailiwick Glue without system resolver ... "
-OUT=$("$DAG" @127.0.0.1 -p $PORT test.internal.test +nssearch +glue +timeout=2 2>&1 || true)
+OUT=$("$DAG" @127.0.0.1 -p $PORT test.internal.test +nssearch +glue +timeout=10 2>&1 || true)
 if echo "$OUT" | grep -q "SOA ns1\.test\.internal\.test\." && echo "$OUT" | grep -q "2026090101"; then
     echo "OK"
 else

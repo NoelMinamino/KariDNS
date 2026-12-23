@@ -85,9 +85,9 @@ stop_srv() {
     kill -KILL "$SRV" 2>/dev/null
     SRV=""
 }
-sf() { $KA store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
-fetches() { $KA dbstatus 2>/dev/null | grep '^fetch:' | head -1 | sed -n 's/.* issued=\([0-9]*\).*/\1/p'; }
-waitfor() { w=$1; shift; i=0; while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+sf() { $KA -t 5 store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
+fetches() { $KA -t 5 dbstatus 2>/dev/null | grep '^fetch:' | head -1 | sed -n 's/.* issued=\([0-9]*\).*/\1/p'; }
+waitfor() { w=$1; shift; i=0; while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 stored_all() { [ "$(sf store.zones.stored)" -ge "$NZ" ] 2>/dev/null; }
 queue_empty() { [ "$(sf store.attach.queued)" = 0 ]; }
 jv() { sed -n "s/.*\"$2\":\([0-9.]*\).*/\1/p" "$1" | head -1; }
@@ -140,8 +140,8 @@ FRESH=$(awk -v n="$NZ" 'BEGIN { print n }')
 cat > "$T/one.txt" <<EOF
 www.z$FRESH.test A
 EOF
-"$DQ" -s 127.0.0.1 -p "$PA" -d "$T/one.txt" -N 1 -t 1 -T 1 --json > "$T/one.json" 2> "$T/one.err"
-[ "$(jv "$T/one.json" completed)" = 1 ] && pass "a stored zone is answered after the flood" || fail "a stored zone after the flood: $(cat "$T/one.json" "$T/one.err")"
+"$DQ" -s 127.0.0.1 -p "$PA" -d "$T/one.txt" -N 1 -t 10 -T 1 --json > "$T/one.json" 2> "$T/one.err"
+[ "$(jv "$T/one.json" completed)" = 1 ] && [ "$(jv "$T/one.json" NOERROR)" = 1 ] && pass "a stored zone is answered NOERROR after the flood" || fail "a stored zone after the flood: $(cat "$T/one.json" "$T/one.err")"
 stop_srv
 
 echo

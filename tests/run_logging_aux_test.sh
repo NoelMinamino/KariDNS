@@ -89,7 +89,7 @@ wl() { kari_wait_log "$1" "$2" "${3:-15}" "${4:-1}"; }          # wl FILE PATTER
 cnt() { grep -c -- "$2" "$1" 2>/dev/null || true; }
 debug_lines() { cnt "$1" ': debug [0-9]*: '; }
 starts() { grep -c "^START " "$T/ev/192.0.2.50" 2>/dev/null || true; }
-wait_starts() { _i=0; while [ $_i -lt 100 ]; do [ "$(starts)" -ge "$1" ] && return 0; sleep 0.2; _i=$((_i + 1)); done; return 1; }
+wait_starts() { _i=0; while kari_poll _i 150; do [ "$(starts)" -ge "$1" ] && return 0; sleep 0.2; _i=$((_i + 1)); done; return 1; }
 kill_plugin() { pkill -f "supervised_plugin.pl 192.0.2.50" 2>/dev/null; }
 kill_loader() { _lp=$(pgrep -P "$SRV" -f "karidns-dbloader -s 3" | head -1); [ -n "$_lp" ] && kill -KILL "$_lp"; }
 
@@ -97,7 +97,7 @@ kill_loader() { _lp=$(pgrep -P "$SRV" -f "karidns-dbloader -s 3" | head -1); [ -
 conf "$DYN"
 "$BIN/karidns" -c "$T/k.conf" -f > "$T/k.log" 2>&1 &
 SRV=$!
-i=0; until ctl status 2>/dev/null | grep -q '^version:'; do i=$((i + 1)); [ $i -gt 60 ] && break; sleep 0.25; done
+i=0; until ctl -t 5 status 2>/dev/null | grep -q '^version:'; do i=$((i + 1)); kari_poll i 61 || break; sleep 0.25; done
 wl "$DYN" "database: info: \[DB\] loader connected" 20 && pass "start: the server and the loader are up" || fail "start: no loader"
 wait_starts 1 && pass "start: the plugin of the program zone runs" || fail "start: no plugin"
 [ "$(debug_lines "$DYN")" = 0 ] && pass "level 0: no debug line from any process" || fail "level 0: $(debug_lines "$DYN") debug line(s)"

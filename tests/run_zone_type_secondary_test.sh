@@ -109,7 +109,7 @@ for c in primary secondary stale; do
 done
 
 q() { # port name type
-    "$DAG" @127.0.0.1 -p "$1" "$2" "$3" +nohexdump +norec +timeout=1 +tries=1 > "$W/q.txt" 2>&1 || true
+    "$DAG" @127.0.0.1 -p "$1" "$2" "$3" +nohexdump +norec +timeout=10 +tries=1 ${4:-} > "$W/q.txt" 2>&1 || true
 }
 # xfr <port> <AXFR|IXFR> [client serial]: one transfer over TCP with an OPT (tests/lib_stall_xfr_client.pl):
 # "MSGS=n BYTES=n FIRST=serial LAST=serial TSIG=none RCODE=r EDE=code"
@@ -121,14 +121,14 @@ xfr() {
 }
 # soa_serial <port>: serial in the SOA answer, empty if none
 soa_serial() {
-    q "$1" sec.test SOA
+    q "$1" sec.test SOA ${2:-}
     awk '$4 == "SOA" && $1 == "sec.test." { print $7 }' "$W/q.txt"
 }
 # wait_serial <port> <serial> <seconds>
 wait_serial() {
     i=0
-    while [ "$i" -lt $(($3 * 5)) ]; do
-        [ "$(soa_serial "$1")" = "$2" ] && return 0
+    while kari_poll i $(($3 * 5)) $(($3 + 60)); do
+        [ "$(soa_serial "$1" +timeout=1)" = "$2" ] && return 0
         sleep 0.2
         i=$((i + 1))
     done
@@ -179,7 +179,7 @@ while :; do
     grep -q "status: SERVFAIL" "$W/q.txt" && break
     grep -q "status: NOERROR" "$W/q.txt" || fail "unexpected answer while waiting for expiry"
     i=$((i + 1))
-    [ "$i" -lt 100 ] || fail "zone did not expire within 20 s of the primary's shutdown"
+    kari_poll i 100 || fail "zone did not expire within 20 s of the primary's shutdown"
     sleep 0.2
 done
 T3=$(date +%s)
@@ -214,7 +214,7 @@ while :; do
     grep -q "^; EDE: 3 " "$W/q.txt" && break
     grep -q "status: NOERROR" "$W/q.txt" && ! grep -q "^; EDE:" "$W/q.txt" || fail "serve-stale: unexpected answer while waiting for its expiry"
     i=$((i + 1))
-    [ "$i" -lt 100 ] || fail "serve-stale: zone did not expire within 20 s of the first secondary's expiry"
+    kari_poll i 100 || fail "serve-stale: zone did not expire within 20 s of the first secondary's expiry"
     sleep 0.2
 done
 grep -q "status: NOERROR" "$W/q.txt" && grep -q "flags: qr aa;" "$W/q.txt" &&

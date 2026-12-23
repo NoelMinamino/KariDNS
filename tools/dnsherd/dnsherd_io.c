@@ -293,14 +293,7 @@ static void hang_up(hd_worker_t *w, slot_t *s) {
 }
 
 /* a failed connect() or send(): 1 = this host's trouble (ports, buffers), not the server's */
-static bool local_trouble(void) {
-#ifdef _WIN32
-    int e = WSAGetLastError();
-    return e == WSAEADDRNOTAVAIL || e == WSAEADDRINUSE || e == WSAENOBUFS;
-#else
-    return errno == EADDRNOTAVAIL || errno == EADDRINUSE || errno == ENOBUFS || errno == ENOMEM || errno == EPERM || errno == EACCES;
-#endif
-}
+static bool local_trouble(void) { return dq_sock_local_trouble(dq_sock_errno()); }
 
 static int no_send(hd_worker_t *w, slot_t *s, uint64_t now, bool local) {
     if (!local) return hd_lookup_neterr(&w->m, &w->clients[s->client], &s->l, now);

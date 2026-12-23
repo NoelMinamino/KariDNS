@@ -85,7 +85,7 @@ trap "kill -9 $SRV_PID 2>/dev/null || true" EXIT
 
 kari_wait_port "$PORT_COOKIE_TEST" || true
 
-OUT=$($DAG @127.0.0.1 -p $PORT_COOKIE_TEST www.example.com A +cookie +timeout=2 2>&1 || true)
+OUT=$($DAG @127.0.0.1 -p $PORT_COOKIE_TEST www.example.com A +cookie +timeout=10 2>&1 || true)
 
 # 1. Verify warning for client cookie mismatch is emitted on both dig and dag
 echo "$OUT" | grep -q -i "Warning: Client COOKIE mismatch" || {

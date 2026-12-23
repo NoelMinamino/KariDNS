@@ -51,7 +51,7 @@ stop_srv() {
     wait "$SRV" 2>/dev/null
     cat "$T/a.log" >> "$T/all.log"
     kari_kill_conf "$T/a.conf"
-    i=0; while [ $i -lt 100 ] && [ -n "$(kari_conf_pids "$T/a.conf")" ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && [ -n "$(kari_conf_pids "$T/a.conf")" ]; do sleep 0.1; i=$((i + 1)); done
     SRV=""
 }
 cleanup() {
@@ -92,12 +92,12 @@ start_srv() {
     "$KARIDNS" -c "$T/a.conf" -f > "$T/a.log" 2>&1 &
     SRV=$!
     s_end=$(($(date +%s) + 30))
-    while ! $KCTL status > /dev/null 2>&1; do
+    while ! $KCTL -t 5 status > /dev/null 2>&1; do
         if [ "$(date +%s)" -ge "$s_end" ] || ! kill -0 "$SRV" 2>/dev/null; then fail "the server did not start"; tail -n 20 "$T/a.log" | sed 's/^/         /'; exit 1; fi
         sleep 0.1
     done
 }
-key() { k_v=$($KCTL store -k 2>/dev/null | awk -F= -v k="$1" '$1 == k { print $2 }'); echo "${k_v:-0}"; }
+key() { k_v=$($KCTL -t 5 store -k 2>/dev/null | awk -F= -v k="$1" '$1 == k { print $2 }'); echo "${k_v:-0}"; }
 within() {   # within SECONDS COMMAND... : the command is run until it succeeds, for at most this time by the clock
     wi_end=$(($(date +%s) + $1)); shift
     until "$@"; do
@@ -113,7 +113,7 @@ held() {   # held WHAT: a read waits, and bodies came before it
 }
 over() { [ "$(key "$1")" -gt "$2" ]; }                                    # over KEY N
 look() {
-    ./dag @127.0.0.1 -p "$PORT" "www.$1" A +nohexdump +time=2 +tries=1 2>/dev/null | awk -v n="www.$1." '
+    ./dag @127.0.0.1 -p "$PORT" "www.$1" A +nohexdump +time=10 +tries=1 2>/dev/null | awk -v n="www.$1." '
         /status: / { s = $0; sub(/.*status: /, "", s); sub(/[^A-Z0-9].*/, "", s) }
         $4 == "A" && tolower($1) == n { a = $5 }
         END { if (a != "") print a; else if (s != "") print s; else print "none" }'

@@ -120,7 +120,7 @@ check_ans() {   # check_ans DESCRIPTION EXPECTED QNAME QTYPE
     [ "$got" = "$2" ] && pass "$1" || { fail "$1 (got '$got', want '$2')"; }
 }
 file_answers() { [ "$(ans www.file.test A)" = "192.0.2.80" ]; }
-dbst() { $KCTL dbstatus "$@" 2>&1; }
+dbst() { $KCTL -t 5 dbstatus "$@" 2>&1; }
 
 # ================================================================ start
 echo "== startup"
@@ -215,7 +215,7 @@ dbst | grep -q ", 1 failed in the loader" && pass "dbstatus: the loader failure 
 sqlite3 "$T/db/z.db" "DELETE FROM records WHERE name = 'bad.db2.test'"
 P3=$(loader_pid)
 kill -9 "$P3"
-i=0; while [ $i -lt 200 ]; do dbst db2.test | grep -q "status applied$" && break; sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300; do dbst db2.test | grep -q "status applied$" && break; sleep 0.1; i=$((i + 1)); done
 dbst db2.test | grep -q "serial 20, status applied$" && pass "dbstatus db2.test: applied again after the fix" || { fail "db2.test is still not applied"; dbst db2.test | sed 's/^/         /'; }
 
 # ================================================================ serial 0
@@ -224,7 +224,7 @@ echo "== SOA serial 0: loaded with a warning, once"
 printf '$ORIGIN zero.test.\n$TTL 300\n@ SOA ns1.zero.test. host.zero.test. 0 3600 600 86400 300\n@ NS ns1\nns1 A 192.0.2.4\nwww A 192.0.2.40\n' > "$T/z/zero.test.zone"
 ./tests/db/zone2sql --dialect sqlite3 "$T/z/zero.test.zone" 2>/dev/null | sqlite3 "$T/db/z.db"
 $KCTL reload > "$T/reload0.out" 2>&1
-i=0; while [ $i -lt 100 ]; do [ "$(ans www.zero.test A)" = "192.0.2.40" ] && break; sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300; do [ "$(ans www.zero.test A)" = "192.0.2.40" ] && break; sleep 0.1; i=$((i + 1)); done
 check_ans "www.zero.test A is served" "192.0.2.40" www.zero.test A
 ans zero.test SOA | grep -q "^ns1.zero.test. host.zero.test. 0 3600 600 86400 300$" && pass "zero.test is served with SOA serial 0" || fail "zero.test SOA: $(ans zero.test SOA)"
 dbst zero.test | grep -q "serial 0, status applied" && pass "dbstatus zero.test: serial 0, applied" || { fail "dbstatus zero.test"; dbst zero.test | sed 's/^/         /'; }
@@ -281,7 +281,7 @@ OUT=$(./karicheck conf "$T/v1025.conf" 2>&1); RC=$?
 [ $RC -ne 0 ] && printf '%s\n' "$OUT" | grep -q "1025 views take DB zones, at most 1024" && pass "karicheck conf refuses 1025 views with a database block" || { fail "karicheck conf accepted 1025 views (rc $RC)"; printf '%s\n' "$OUT" | head -5 | sed 's/^/         /'; }
 "$KARIDNS" -c "$T/v1025.conf" -f > "$T/v1025.log" 2>&1 &
 V=$!
-i=0; while [ $i -lt 50 ] && kill -0 "$V" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && kill -0 "$V" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
 if kill -0 "$V" 2>/dev/null; then kill -KILL "$V"; fail "karidns started with 1025 views and a database block"; else
     grep -q "1025 views take DB zones, at most 1024" "$T/v1025.log" && pass "karidns refuses to start with 1025 views and a database block" || { fail "karidns stopped without the view limit message"; sed 's/^/         /' "$T/v1025.log" | head -5; }
 fi

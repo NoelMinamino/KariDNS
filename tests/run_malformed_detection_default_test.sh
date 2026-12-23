@@ -78,7 +78,7 @@ kari_wait_port "$PORT_MALFORMED_TEST" || true
 
 # Test 1: Trailing garbage bytes detection without +besteffort (default settings)
 echo -n "Testing trailing garbage bytes in default mode ... "
-OUT1=$($DAG @127.0.0.1 -p $PORT_MALFORMED_TEST trailing.example.com A +timeout=2 2>&1 || true)
+OUT1=$($DAG @127.0.0.1 -p $PORT_MALFORMED_TEST trailing.example.com A +timeout=10 2>&1 || true)
 echo "$OUT1" | grep -q -i -E "(Warning: Message parser reports malformed|Message has 16 extra bytes)" || {
     echo "FAILED"
     echo "$OUT1"
@@ -88,7 +88,7 @@ echo "OK"
 
 # Test 2: Header count mismatch detection in default mode
 echo -n "Testing header RR count mismatch in default mode ... "
-OUT2=$($DAG @127.0.0.1 -p $PORT_MALFORMED_TEST mismatch.example.com A +timeout=2 2>&1 || true)
+OUT2=$($DAG @127.0.0.1 -p $PORT_MALFORMED_TEST mismatch.example.com A +timeout=10 2>&1 || true)
 echo "$OUT2" | grep -q -i -E "(Warning: Message parser reports malformed|Got bad packet|unexpected end of input)" || {
     echo "FAILED"
     echo "$OUT2"
@@ -98,7 +98,7 @@ echo "OK"
 
 # Test 3: +besteffort continues to parse and display available records
 echo -n "Testing +besteffort on mismatched packet displays available record ... "
-OUT3=$($DAG @127.0.0.1 -p $PORT_MALFORMED_TEST mismatch.example.com A +besteffort +timeout=2 2>&1 || true)
+OUT3=$($DAG @127.0.0.1 -p $PORT_MALFORMED_TEST mismatch.example.com A +besteffort +timeout=10 2>&1 || true)
 echo "$OUT3" | grep -q "192\.0\.2\.2" || {
     echo "FAILED"
     echo "$OUT3"

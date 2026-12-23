@@ -100,6 +100,9 @@ void dq_counts_add(dq_counts_t *d, const dq_counts_t *s) {
     d->tls_full_sum_ns = dq_sat_add(d->tls_full_sum_ns, s->tls_full_sum_ns);
     d->tls_res_sum_ns = dq_sat_add(d->tls_res_sum_ns, s->tls_res_sum_ns);
     if (s->tls_max_ns > d->tls_max_ns) d->tls_max_ns = s->tls_max_ns;
+    d->gave_up += s->gave_up;
+    d->local_errors += s->local_errors;
+    d->ports_short += s->ports_short;
     d->completed += s->completed;
     d->lost += s->lost;
     d->malformed += s->malformed;
@@ -155,6 +158,9 @@ void dq_print_text(FILE *f, const dq_report_t *r) {
         fprintf(f, "  TCP:                  %s; connections made %" PRIu64 ", failed %" PRIu64 ", reset %" PRIu64 ", closed by the server %" PRIu64 ", closed in an answer %" PRIu64 "\n",
                 r->keepopen ? "connections kept open" : "one query per connection", c->connects, c->connect_fails, c->resets, c->server_closes, c->short_reads);
         if (c->conn_cnt) fprintf(f, "  Connect time (s):     avg %.6f, max %.6f (not in the latency below: a latency is from the send to the answer)\n", (double)c->conn_sum_ns / (double)c->conn_cnt / 1e9, (double)c->conn_max_ns / 1e9);
+        if (c->local_errors) fprintf(f, "  Errors of this host:  %" PRIu64 " connection(s) could not be started here (no free source port, descriptor or buffer, or a packet filter of this host): not the server's fault\n", c->local_errors);
+        if (c->ports_short) fprintf(f, "  Source ports:         running short on %" PRIu64 " of %u thread(s); about %" PRIu64 " new connections a second to one server can be kept up (TIME_WAIT)\n", c->ports_short, r->threads, r->port_rate);
+        if (c->gave_up) fprintf(f, "  Stopped early:        %" PRIu64 " of %u thread(s) gave up, without a connection to the server for a whole timeout (-t): the run is not complete\n", c->gave_up, r->threads);
         if (r->keepopen) fprintf(f, "  Pipeline:             up to %u queries outstanding per connection\n", r->pipeline);
     }
     if (r->tls) {
@@ -197,7 +203,8 @@ void dq_print_json(FILE *f, const dq_report_t *r) {
             c->malformed, c->unmatched, c->foreign, c->send_errs, c->recv_errs);
     fprintf(f, ",\"truncated\":%" PRIu64, c->truncated);
     if (r->tcp) {
-        fprintf(f, ",\"tcp\":{\"keepopen\":%s,\"pipeline\":%u,\"connects\":%" PRIu64 ",\"connect_failures\":%" PRIu64 ",\"resets\":%" PRIu64 ",\"server_closes\":%" PRIu64 ",\"short_reads\":%" PRIu64, r->keepopen ? "true" : "false", r->pipeline, c->connects, c->connect_fails, c->resets, c->server_closes, c->short_reads);
+        fprintf(f, ",\"tcp\":{\"keepopen\":%s,\"pipeline\":%u,\"connects\":%" PRIu64 ",\"connect_failures\":%" PRIu64 ",\"resets\":%" PRIu64 ",\"server_closes\":%" PRIu64 ",\"short_reads\":%" PRIu64 ",\"gave_up\":%" PRIu64 ",\"local_errors\":%" PRIu64 ",\"ports_short\":%" PRIu64, r->keepopen ? "true" : "false", r->pipeline, c->connects, c->connect_fails, c->resets, c->server_closes, c->short_reads, c->gave_up, c->local_errors, c->ports_short);
+        if (r->port_rate) fprintf(f, ",\"port_rate\":%" PRIu64, r->port_rate);
         if (c->conn_cnt) fprintf(f, ",\"connect_s\":{\"avg\":%.9f,\"max\":%.9f}", (double)c->conn_sum_ns / (double)c->conn_cnt / 1e9, (double)c->conn_max_ns / 1e9);
         fprintf(f, "}");
     }

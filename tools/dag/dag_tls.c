@@ -1,6 +1,29 @@
 /* The certificate checks of dag's TLS clients (dag_tls.h): +tls / +https (dag_transport.c) and --replay with tls / doh (dag_replay.c). */
 #include "dag_internal.h"
 #include "dag_tls.h"
+#include "dq_close.h"
+#include <stdatomic.h>
+
+#define KEPT 32   /* the sockets a thread keeps: dag has one connection at a time, so each is kept for the time of 32 others */
+static _Thread_local dq_sock_t t_mem[KEPT];
+static _Thread_local dq_closing_t t_kept;
+
+void dag_tls_end_all(void) {
+    if (!t_kept.n) return;
+    fflush(stdout);   /* (the answer is not held up) */
+    dq_closing_end(&t_kept, dq_now_ns() + t_kept.n * (uint64_t)20000000);
+}
+
+void dag_tls_end(SSL *ssl, int sock) {
+    static atomic_flag at_exit = ATOMIC_FLAG_INIT;
+    if (!atomic_flag_test_and_set(&at_exit)) atexit(dag_tls_end_all);   /* (dag ends in many places; the handler sees the sockets of the thread that calls exit(), the main one) */
+    if (!t_kept.room) dq_closing_init(&t_kept, t_mem, KEPT);
+    if (ssl) {
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+    }
+    dq_closing_add(&t_kept, (dq_sock_t)sock);
+}
 
 bool dag_tls_ctx_verify(SSL_CTX *ctx, const char *ca_file, bool default_store) {
     if (ca_file) {

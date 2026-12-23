@@ -215,16 +215,16 @@ IXFR_PID=$!
 
 # serial ZONE PORT: SOA serial as served on PORT (empty when not answering)
 serial() {
-    "$DAG" "$1" SOA @127.0.0.1 -p "$2" +short +nohexdump 2>/dev/null | awk '{print $3}'
+    "$DAG" "$1" SOA @127.0.0.1 -p "$2" +short +nohexdump +time=${3:-10} 2>/dev/null | awk '{print $3}'
 }
 
 # wait_serial PORT SERIAL WHAT
 wait_serial() {
     for z in $ZONES; do
         i=0
-        while [ "$(serial "$z" "$1")" != "$2" ]; do
+        while [ "$(serial "$z" "$1" 1)" != "$2" ]; do
             i=$((i + 1))
-            [ $i -le 60 ] || fail "$3: $z serial is '$(serial "$z" "$1")', expected $2"
+            kari_poll i 61 || fail "$3: $z serial is '$(serial "$z" "$1")', expected $2"
             sleep 0.5
         done
     done
@@ -331,7 +331,7 @@ positive_checks() {
 
 # transfers ZONE: "AXFR=n IXFR=m" counted by the "ixfr" secondary (karictl observatory)
 transfers() {
-    "$KARICTL" -s "$W/ixfr.sock" -f "$W/karictl.conf" observatory "$1" 2>/dev/null |
+    "$KARICTL" -s "$W/ixfr.sock" -f "$W/karictl.conf" -t 5 observatory "$1" 2>/dev/null |
         sed -n 's/.*Transfers (In): *\(AXFR=[0-9]* IXFR=[0-9]*\).*/\1/p'
 }
 

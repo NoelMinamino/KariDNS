@@ -97,7 +97,7 @@ start() {
 ans() { ./dag @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump 2>/dev/null; }
 wait_ans() {   # wait_ans NAME EXPECTED: bounded, 20 s
     i=0
-    while [ $i -lt 200 ]; do
+    while kari_poll i 200; do
         [ "$(ans "$1")" = "$2" ] && return 0
         sleep 0.1; i=$((i + 1))
     done

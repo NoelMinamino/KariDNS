@@ -285,7 +285,7 @@ else
             _sr=$(crq "SELECT stats_reset FROM pg_stat_bgwriter")       # (crash recovery resets it: the crash is over when it changed and the server answers)
             ( as_pg psql -X -q "$CRC" -c "SELECT pg_sleep(60)" > /dev/null 2>&1 ) &
             _bg=$!; _p=""; _n=0
-            while [ -z "$_p" ] && [ $_n -lt 50 ]; do sleep 0.1; _p=$(crq "SELECT pid FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(60)'"); _n=$((_n + 1)); done
+            while [ -z "$_p" ] && kari_poll _n 50; do sleep 0.1; _p=$(crq "SELECT pid FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(60)'"); _n=$((_n + 1)); done
             [ -n "$_p" ] && as_pg kill -9 "$_p"
             wait $_bg
             _n=0

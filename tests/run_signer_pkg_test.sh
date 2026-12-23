@@ -145,13 +145,13 @@ $APP --check > "$T/check.out" 2> "$T/check.err" && ok "--check is fine" || bad "
 grep -q "^ok: karidns-signzone " "$T/check.out" && grep -q "^ok: karidns-zone .*sqlite3" "$T/check.out" && ok "...and it ran karidns-signzone and karidns-zone" || bad "--check does not report the tools" "$(cat "$T/check.out")"
 $APP > "$T/server.log" 2>&1 &
 SRV=$!
-i=0; while [ $i -lt 100 ] && ! grep -q "started" "$T/server.log" 2> /dev/null; do sleep 0.2; i=$((i + 1)); done
+i=0; while [ $i -lt 150 ] && ! grep -q "started" "$T/server.log" 2> /dev/null; do sleep 0.2; i=$((i + 1)); done
 grep -q "karidns-signer [^ ]* started (sqlite3, 1 worker(s))" "$T/server.log" && ok "the daemon starts on the database" || { bad "the daemon did not start" "$(cat "$T/server.log")"; done_; }
 kill -HUP "$SRV" 2> /dev/null
-i=0; while [ $i -lt 50 ] && ! grep -q "configuration read again" "$T/server.log" 2> /dev/null; do sleep 0.2; i=$((i + 1)); done
+i=0; while [ $i -lt 150 ] && ! grep -q "configuration read again" "$T/server.log" 2> /dev/null; do sleep 0.2; i=$((i + 1)); done
 grep -q "configuration read again" "$T/server.log" && ok "SIGHUP reads the configuration again" || bad "SIGHUP: no 'configuration read again'" "$(tail -5 "$T/server.log")"
 kill -TERM "$SRV" 2> /dev/null
-i=0; while [ $i -lt 100 ] && kill -0 "$SRV" 2> /dev/null; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && kill -0 "$SRV" 2> /dev/null; do sleep 0.1; i=$((i + 1)); done
 kill -0 "$SRV" 2> /dev/null && { bad "the daemon did not stop after SIGTERM"; kill -KILL "$SRV"; } || { wait "$SRV" 2> /dev/null; same "SIGTERM stops it with status 0" "$?" 0; }
 SRV=""
 
@@ -186,12 +186,12 @@ grep -q "does not exist yet: start makes it" "$T/rc_cfg.out" && [ ! -e "$RCDIR/w
 # syslog: does a line of logger(1) reach /var/log/messages here?
 SYSLOG=NO
 logger -p daemon.notice -t karidns-signer-probe "probe $$" 2> /dev/null
-i=0; while [ $i -lt 20 ]; do grep -q "karidns-signer-probe.*probe $$" /var/log/messages 2> /dev/null && { SYSLOG=YES; break; }; sleep 0.2; i=$((i + 1)); done
+i=0; while [ $i -lt 150 ]; do grep -q "karidns-signer-probe.*probe $$" /var/log/messages 2> /dev/null && { SYSLOG=YES; break; }; sleep 0.2; i=$((i + 1)); done
 [ $SYSLOG = YES ] || echo "SKIP: a line of logger(1) does not reach /var/log/messages (no syslogd here): the syslog lines of the daemon"
 $RC onestart > "$T/rc_start.out" 2>&1 && ok "onestart" || { bad "onestart" "$(cat "$T/rc_start.out")"; done_; }
 # both pid files are read through the bounded wait: the supervisor writes its own after onestart returns (CI flake row 60)
 SUP=""; CHILD=""
-i=0; while [ $i -lt 100 ] && { [ -z "$SUP" ] || [ -z "$CHILD" ]; }; do SUP=$(cat /var/run/karidns_signer/supervisor.pid 2> /dev/null); CHILD=$(cat /var/run/karidns_signer/child.pid 2> /dev/null); sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && { [ -z "$SUP" ] || [ -z "$CHILD" ]; }; do SUP=$(cat /var/run/karidns_signer/supervisor.pid 2> /dev/null); CHILD=$(cat /var/run/karidns_signer/child.pid 2> /dev/null); sleep 0.1; i=$((i + 1)); done
 { [ -n "$SUP" ] && kill -0 "$SUP" 2> /dev/null; } && ok "the supervisor pid file names a live process" || bad "no live supervisor ($SUP)"
 { [ -n "$CHILD" ] && kill -0 "$CHILD" 2> /dev/null; } && ok "the child pid file names a live process" || bad "no live child ($CHILD)"
 same "the pid directory is root's (0.7.x: the service user cannot swap a pid file)" "$(stat -f %Su /var/run/karidns_signer)" root
@@ -204,7 +204,7 @@ same "...and left its parent as it was" "$(stat -f %Lp "$RCDIR")" "$RCMODE"
 $RC oneconfigtest > "$T/rc_cfg.out" 2>&1 && ok "configtest runs --check as the service user" || bad "configtest" "$(cat "$T/rc_cfg.out")"
 grep -q "the configuration is fine" "$T/rc_cfg.out" && ok "...and the configuration is fine" || bad "configtest output" "$(cat "$T/rc_cfg.out")"
 if [ $SYSLOG = YES ]; then
-    i=0; while [ $i -lt 100 ] && ! grep -q "karidns-signer.*karidns-signer [^ ]* started (sqlite3" /var/log/messages 2> /dev/null; do sleep 0.2; i=$((i + 1)); done
+    i=0; while [ $i -lt 150 ] && ! grep -q "karidns-signer.*karidns-signer [^ ]* started (sqlite3" /var/log/messages 2> /dev/null; do sleep 0.2; i=$((i + 1)); done
     grep "karidns-signer" /var/log/messages | tail -20 | grep -q "started (sqlite3, 1 worker(s))" && ok "the daemon logs to syslog (it started)" || bad "no 'started' line in /var/log/messages" "$(tail -3 /var/log/messages)"
 fi
 if [ $TMPFS = YES ]; then
@@ -217,7 +217,7 @@ sleep 1
 [ $SYSLOG = YES ] && { grep "karidns-signer" /var/log/messages | tail -20 | grep -q "configuration read again" && ok "...the daemon read the configuration again (SIGHUP)" || bad "no 'configuration read again' in /var/log/messages"; }
 { kill -0 "$CHILD" 2> /dev/null && [ "$(cat /var/run/karidns_signer/child.pid)" = "$CHILD" ]; } && ok "the same process went on (no restart)" || bad "the process was restarted by the reload"
 $RC onestop > "$T/rc_stop.out" 2>&1 && ok "onestop" || bad "onestop" "$(cat "$T/rc_stop.out")"
-i=0; while [ $i -lt 100 ] && kill -0 "$CHILD" 2> /dev/null; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && kill -0 "$CHILD" 2> /dev/null; do sleep 0.1; i=$((i + 1)); done
 kill -0 "$CHILD" 2> /dev/null && { bad "the daemon is still running"; kill -KILL "$CHILD" "$SUP" 2> /dev/null; } || ok "the daemon is gone"
 kill -0 "$SUP" 2> /dev/null && { bad "the supervisor is still running"; kill -KILL "$SUP" 2> /dev/null; } || ok "...and the supervisor"
 [ ! -e /var/run/karidns_signer/child.pid ] && ok "the child pid file is removed after the stop" || bad "child.pid is left"

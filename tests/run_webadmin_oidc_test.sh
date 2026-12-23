@@ -68,12 +68,12 @@ start_idp() {
 stop_idp() { [ -n "$IDP" ] && { kill -TERM "$IDP" 2>/dev/null; wait "$IDP" 2>/dev/null; IDP=""; }; }
 # wait_started LOG: the service says it has started
 wait_started() {
-    i=0; while [ $i -lt 100 ] && ! grep -q "karidns-webadmin [^ ]* started" "$1" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+    i=0; while [ $i -lt 150 ] && ! grep -q "karidns-webadmin [^ ]* started" "$1" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
     grep -q "karidns-webadmin [^ ]* started" "$1"
 }
 stop_server() {
     kill -TERM "$SRV" 2>/dev/null
-    i=0; while [ $i -lt 100 ] && kari_alive "$SRV"; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && kari_alive "$SRV"; do sleep 0.1; i=$((i + 1)); done
     if kari_alive "$SRV"; then bad "the server did not stop after SIGTERM"; kill -KILL "$SRV" 2>/dev/null; else ok "the server stops on SIGTERM"; fi
     SRV=""
 }
@@ -142,7 +142,7 @@ EOF
     SRV=$!
     if wait_started "$S/server.log"; then ok "the server started (pid $SRV)"; else bad "the server did not start" "$(cat "$S/server.log")"; exit 1; fi
     # the fetch runs after the "started" line (a slow host, the coverage build): wait for its line
-    i=0; while [ $i -lt 100 ] && ! grep -q "oidc: provider idp .* is reachable" "$S/server.log"; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && ! grep -q "oidc: provider idp .* is reachable" "$S/server.log"; do sleep 0.1; i=$((i + 1)); done
     grep -q "oidc: provider idp .* is reachable" "$S/server.log" && ok "the documents of the provider were fetched at the start" || bad "no sign of the fetch at the start" "$(cat "$S/server.log")"
     printf '#!/bin/sh\nexec sqlite3 -cmd ".timeout 10000" "%s" "SELECT count(*) FROM oidc_states"\n' "$AUTH" > "$S/states.sh"; chmod 755 "$S/states.sh"
     IT_BASE="http://127.0.0.1:$PORT/api/v1" IT_ORIGIN="http://127.0.0.1:$PORT" IT_IDP="$IDP_URL" IT_ADMIN_PASSWORD="$ADMIN_PW" IT_STATES_SQL="$S/states.sh" "$NODE" webadmin/test/it_oidc.mjs > "$S/it.out" 2>&1
@@ -232,7 +232,7 @@ EOF
     as_pg $APP --check > "$P/check.out" 2> "$P/check.err" && ok "--check is fine (PostgreSQL: karidns_auth.oidc_states is a table the service needs)" || bad "--check" "$(cat "$P/check.err" "$P/check.out")"
     rm -f "$P/server.pid"
     as_pg sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$P/server.pid" $APP >> "$P/server.log" 2>&1 &
-    i=0; while [ $i -lt 100 ] && ! grep -q "karidns-webadmin [^ ]* started" "$P/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+    i=0; while [ $i -lt 150 ] && ! grep -q "karidns-webadmin [^ ]* started" "$P/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
     SRV=$(cat "$P/server.pid" 2>/dev/null)
     if grep -q "karidns-webadmin [^ ]* started" "$P/server.log"; then ok "the server started (pid $SRV)"; else bad "the server did not start" "$(cat "$P/server.log")"; exit 1; fi
     printf '#!/bin/sh\nexec psql -X -q -At "%s" -c "SELECT count(*) FROM karidns_auth.oidc_states"\n' "$PGC" > "$P/states.sh"; chmod 755 "$P/states.sh"
@@ -303,7 +303,7 @@ EOF
     grep -Eq '^[^ ]+ error ' "$G/server.log" && bad "the service logged an error" "$(grep ' error ' "$G/server.log" | head -3)" || ok "the service logged no error"
     if grep -Fq -e "$CLIENT_SECRET" "$G/server.log" || grep -Eq 'karidns_session=|karidns_oidc=|\$scrypt\$' "$G/server.log" || grep -Fq -e "$ADMIN_PW" "$G/server.log"; then bad "the log holds a secret, cookie, hash or password"; else ok "the log holds no client secret, cookie, hash or password"; fi
     stop_idp
-    _w=0; while [ $_w -lt 50 ] && pgrep -f "$T" > /dev/null 2>&1; do sleep 0.1; _w=$((_w + 1)); done   # a process that was just killed may take a moment to go
+    _w=0; while [ $_w -lt 300 ] && pgrep -f "$T" > /dev/null 2>&1; do sleep 0.1; _w=$((_w + 1)); done   # a process that was just killed may take a moment to go
     if pgrep -f "$T" > /dev/null 2>&1; then bad "a process of the test is still running" "$(pgrep -fl "$T")"; else ok "no process of the test is left"; fi
 fi
 

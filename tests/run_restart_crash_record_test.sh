@@ -56,11 +56,11 @@ EOC
 }
 chmod 644 "$T/ex.zone"
 ctl() { "$ROOT/karictl" -t 10 -s "$T/ctl.sock" -f "$T/ctl.conf" "$@" 2>&1; }
-answers() { [ "$("$ROOT/dag" @127.0.0.1 -p "$PORT" www.example.test A +short +time=1 +tries=1 2>/dev/null)" = 192.0.2.10 ]; }
-wait_answers() { _wa=0; while [ $_wa -lt 150 ]; do answers && return 0; sleep 0.1; _wa=$((_wa + 1)); done; return 1; }
+answers() { [ "$("$ROOT/dag" @127.0.0.1 -p "$PORT" www.example.test A +short +time=${1:-10} +tries=1 2>/dev/null)" = 192.0.2.10 ]; }
+wait_answers() { _wa=0; while kari_poll _wa 300; do answers 1 && return 0; sleep 0.1; _wa=$((_wa + 1)); done; return 1; }
 # kid NAME [MANAGER]: the PID of the child whose first thread has that name
 kid() { for _k in $(pgrep -P "${2:-$SRV}"); do procstat -t "$_k" 2>/dev/null | awk 'NR > 1 { print $4 }' | grep -qx -- "$1" && { echo "$_k"; return 0; }; done; return 1; }
-wait_kid() { _wk=0; while [ $_wk -lt 100 ]; do kid "$@" && return 0; sleep 0.1; _wk=$((_wk + 1)); done; return 1; }
+wait_kid() { _wk=0; while kari_poll _wk 300; do kid "$@" && return 0; sleep 0.1; _wk=$((_wk + 1)); done; return 1; }
 starts() { grep -c "Starting KariDNS" "$LOG"; }
 starts_are() { [ "$(starts)" = "$1" ]; }
 start() { LOG=$1; "$KARIDNS" -f -c "$T/k.conf" > "$LOG" 2>&1 & SRV=$!; wait_answers && wait_kid kd-router1 > /dev/null; }
@@ -174,7 +174,7 @@ LOG=$T/4.log
 check "the daemon answers" wait_answers
 D=$(cat "$T/run/d.pid"); SRV=$D
 V=$(wait_kid kd-backend); kill -SEGV "$V"
-i=0; while [ $i -lt 100 ] && kari_alive "$V"; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && kari_alive "$V"; do sleep 0.1; i=$((i + 1)); done
 check "it answers again after a crash" wait_answers
 [ "$(cat "$T/run/d.pid")" = "$D" ] && kari_alive "$D" && ok "the same PID" || bad "PID file: '$(cat "$T/run/d.pid" 2>&1)', expected $D"
 [ $SAN = no ] && check "the record is in the directory of the configuration, mode 0600" mode_600 "$T/work/karidns.crash"
@@ -182,7 +182,7 @@ echo "options { no-such-statement yes; };" >> "$T/start/k.conf.$$"
 # the path of the directory leads elsewhere by now: the record goes to the directory that was opened at the start
 mkdir "$T/trap"; mv "$T/work" "$T/work.real"; ln -s "$T/trap" "$T/work"
 kill -SEGV "$(wait_kid kd-backend)"
-i=0; while [ $i -lt 200 ] && kari_alive "$D"; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && kari_alive "$D"; do sleep 0.1; i=$((i + 1)); done
 kari_alive "$D" && bad "the server runs with a broken configuration" || { SRV=""; ok "a configuration that was broken since: the server stays down"; }
 [ ! -e "$T/run/d.pid" ] && ok "it leaves no PID file" || bad "the PID file is left: '$(cat "$T/run/d.pid" 2>&1)'"
 [ $SAN = no ] && check "the record is in the directory of the start" test -f "$T/work.real/karidns.crash.1"

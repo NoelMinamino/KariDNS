@@ -195,11 +195,11 @@ start_server() {
     SRV=$!
     if kari_wait_log "$LOG" "\[DB\] initial load complete" 30; then pass "the startup batch is complete"; else fail "no 'initial load complete' line"; sed 's/^/         /' "$LOG" | tail -20; fi
 }
-qa() { ./dag @127.0.0.1 -p $PORT "$1" A +short +nohexdump +time=2 +tries=1 2>/dev/null; }
+qa() { ./dag @127.0.0.1 -p $PORT "$1" A +short +nohexdump +time=${2:-10} +tries=1 2>/dev/null; }
 wait_ans() {   # wait_ans NAME EXPECTED SECONDS
     i=0
-    while [ $i -lt $(($3 * 10)) ]; do
-        [ "$(qa "$1")" = "$2" ] && return 0
+    while kari_poll i $(($3 * 10)) $(($3 + 60)); do
+        [ "$(qa "$1" 1)" = "$2" ] && return 0
         sleep 0.1; i=$((i + 1))
     done
     return 1
@@ -207,24 +207,24 @@ wait_ans() {   # wait_ans NAME EXPECTED SECONDS
 # the answer stays EXPECTED for SECONDS (a check that something does NOT happen keeps its window)
 stays_ans() {   # stays_ans NAME EXPECTED SECONDS
     i=0
-    while [ $i -lt $(($3 * 5)) ]; do
+    while kari_poll i $(($3 * 5)) $(($3 + 60)); do
         got=$(qa "$1")
         [ "$got" = "$2" ] || { echo "         (got '$got' after $((i / 5)) s)"; return 1; }
         sleep 0.2; i=$((i + 1))
     done
     return 0
 }
-dbst() { $KCTL dbstatus "$@" 2>&1; }
+dbst() { $KCTL -t 5 dbstatus "$@" 2>&1; }
 wait_dbst() {   # wait_dbst PATTERN SECONDS [ZONE]
     i=0
-    while [ $i -lt $(($2 * 10)) ]; do dbst ${3:-} | grep -q -- "$1" && return 0; sleep 0.1; i=$((i + 1)); done
+    while kari_poll i $(($2 * 10)) $(($2 + 60)); do dbst ${3:-} | grep -q -- "$1" && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
 sfk() { $KCTL store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
 lcount() { grep -c -- "$1" "$LOG" 2>/dev/null || true; }
 wait_lcount() {   # wait_lcount PATTERN N SECONDS: the log has at least N lines of PATTERN
     i=0
-    while [ $i -lt $(($3 * 10)) ]; do [ "$(lcount "$1")" -ge "$2" ] && return 0; sleep 0.1; i=$((i + 1)); done
+    while kari_poll i $(($3 * 10)) $(($3 + 60)); do [ "$(lcount "$1")" -ge "$2" ] && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
 loader_pid() { pgrep -f "^$T/kdl " | head -1; }
@@ -293,7 +293,7 @@ run_mode() {   # run_mode on|none
     } | if [ "$SIGNER_DB" = pg ]; then psql -X -q -v ON_ERROR_STOP=1 "$PGC" -f - > "$T/lw.out" 2>&1; else sqlite3 -cmd ".timeout 10000" "$DB" > "$T/lw.out" 2>&1; fi &
     LW=$!
     if [ "$SIGNER_DB" = pg ]; then
-        i=0; while [ $i -lt 100 ] && ! grep -q lw-begun "$T/lw.out"; do sleep 0.1; i=$((i + 1)); done
+        i=0; while [ $i -lt 300 ] && ! grep -q lw-begun "$T/lw.out"; do sleep 0.1; i=$((i + 1)); done
     else
         sleep 0.3
     fi
@@ -362,7 +362,7 @@ run_mode() {   # run_mode on|none
     NP=$(lcount "a manifest pass starts")
     rm -f "$PAUSE.on"; : > "$PAUSE"; chmod 666 "$PAUSE"
     gap_now
-    i=0; while [ $i -lt 150 ] && [ ! -e "$PAUSE.on" ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && [ ! -e "$PAUSE.on" ]; do sleep 0.1; i=$((i + 1)); done
     [ -e "$PAUSE.on" ] && pass "the pass waits after it read the signer's state" || fail "the pass did not reach the test pause"
     change sg.test 6 7 192.0.2.26
     rm -f "$PAUSE"

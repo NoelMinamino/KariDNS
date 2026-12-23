@@ -50,7 +50,7 @@ printf '$TTL 300\n@ IN SOA ns1.sigfd.example. h.sigfd.example. ( 1 3600 900 6048
 cp "$TMP_DIR/e.db" "$TMP_DIR/z/e.db"
 
 answers() {
-    "$DAG" +nohexdump +short +time=1 +tries=1 @127.0.0.1 -p "$PORT" ns1.sigfd.example A 2>/dev/null | grep -q '^192\.0\.2\.1$'
+    "$DAG" +nohexdump +short +time=${1:-10} +tries=1 @127.0.0.1 -p "$PORT" ns1.sigfd.example A 2>/dev/null | grep -q '^192\.0\.2\.1$'
 }
 
 # the descriptor of the control socket in the Backend (procstat -f: a socket (type s) whose name is the one it was bound with: ctl.sock,
@@ -73,7 +73,7 @@ run() {
     "$KARIDNS" -f "$TMP_DIR/$1.conf" > "$TMP_DIR/$1.log" 2>&1 &
     SERVER_PID=$!
     _i=0
-    while ! answers && [ $_i -lt 100 ]; do sleep 0.1; _i=$((_i + 1)); done
+    while ! answers 1 && kari_poll _i 100; do sleep 0.1; _i=$((_i + 1)); done
     if ! answers; then
         check "$1: the server answers" ng
         kari_log_tail "$TMP_DIR/$1.log"

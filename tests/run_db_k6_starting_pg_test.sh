@@ -94,15 +94,15 @@ start_srv() {
     env KARIDNS_TEST_START_WARN_S=2 "$KARIDNS" -c "$T/k.conf" -f > "$LOG" 2>&1 &
     SRV=$!
 }
-waitfor() { w=$1; shift; i=0; while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+waitfor() { w=$1; shift; i=0; while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 ctl_up() { $KA status > /dev/null 2>&1; }
 st_has() { $KA status 2>/dev/null | grep -q "$1"; }
 db_has() { $KA dbstatus 2>/dev/null | grep -q "$1"; }
-dagq() { ./dag @127.0.0.1 -p "$PORT" "$1" "${2:-A}" +nohexdump +time=1 +tries=1 2>&1; }
+dagq() { ./dag @127.0.0.1 -p "$PORT" "$1" "${2:-A}" +nohexdump +time=10 +tries=1 ${3:-} 2>&1; }
 status_of() { sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
 nlog() { grep -c "$1" "$LOG"; }
 prom() { $KA stats 2>/dev/null | sed -n "s/^$1 //p" | head -1; }
-served() { dagq www.z3.test A | grep -q 'status: NOERROR'; }
+served() { dagq www.z3.test A +time=1 | grep -q 'status: NOERROR'; }
 say_state() { echo "    status: $($KA status 2>&1 | grep -E '^database:' | head -1); dbstatus: $($KA dbstatus 2>&1 | grep -E '^state:' | head -2 | tr '\n' ' ')"; }
 
 echo "######## A. store none, the database cannot be reached at the start (PostgreSQL)"
@@ -115,7 +115,7 @@ waitfor 10 db_has '^state: starting since' && pass "karictl dbstatus has 'state:
 [ "$(nlog '\[DB\] starting: the database zones are being loaded')" = 1 ] && pass "one begin line" || fail "begin lines: $(nlog '\[DB\] starting: the database zones')"
 NQ=4
 k=0; NOANS=0
-while [ $k -lt $NQ ]; do dagq "nx$k.test" SOA > /dev/null; [ "$?" = 9 ] && NOANS=$((NOANS + 1)); k=$((k + 1)); done
+while [ $k -lt $NQ ]; do dagq "nx$k.test" SOA +time=1 > /dev/null; [ "$?" = 9 ] && NOANS=$((NOANS + 1)); k=$((k + 1)); done
 [ "$NOANS" = "$NQ" ] && pass "a name no zone covers is not answered while the start lasts ($NOANS of $NQ)" || fail "$((NQ - NOANS)) of $NQ queries were answered"
 [ "$(prom karidns_db_start_dropped_total)" -ge "$NQ" ] 2>/dev/null && pass "counted: karidns_db_start_dropped_total $(prom karidns_db_start_dropped_total)" || fail "karidns_db_start_dropped_total $(prom karidns_db_start_dropped_total)"
 $KA reload > /dev/null 2>&1

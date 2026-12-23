@@ -143,7 +143,7 @@ fi
 echo "=== 2. Testing a DoH path longer than the request buffer ==="
 echo -n "Test: a 20000-byte +http-plain path is refused ... "
 LONGP="/$(perl -e 'print "p" x 20000')"
-OUT=$("$DAG" @127.0.0.1 -p $PORT "+http-plain=$LONGP" +nohexdump +tries=1 +time=2 good.example.com A 2>&1 || true)
+OUT=$("$DAG" @127.0.0.1 -p $PORT "+http-plain=$LONGP" +nohexdump +tries=1 +time=10 good.example.com A 2>&1 || true)
 if echo "$OUT" | grep -q "DoH request header too long (the path is 20001 bytes)"; then
     echo "OK"
 else

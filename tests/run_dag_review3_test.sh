@@ -34,7 +34,7 @@ start_mock() { # name port mode [args]
     PIDS="$PIDS $!"
     kari_wait_log "$W/$_n.log" '^ready' 10 || { cat "$W/$_n.log"; fail "mock $_n did not start"; }
 }
-Q="+nohexdump +time=2 +tries=1"
+Q="+nohexdump +time=10 +tries=1"
 # ck.example.test A / bc.example.test A with an OPT (udp 1232) and the COOKIE 0102030405060708; ck.example.test A without an OPT
 OPT="00002904d000000000000c000a00080102030405060708"
 CK="123401000001000000000001""02636b076578616d706c6504746573740000010001""$OPT"
@@ -152,7 +152,7 @@ fi
 # ---------------------------------------------------------------- dag#5 (POSIX: MSG_TRUNC)
 start_mock big "$P3" bigudp
 printf 'big.example.test TXT\n' > "$W/q.txt"
-"$DAG" --replay "$W/q.txt" --server1 "127.0.0.1:$P3" --server2 "127.0.0.1:$P3" --output json --timeout-ms 1500 > "$W/r1.json" 2> "$W/r1.err"; rc=$?
+"$DAG" --replay "$W/q.txt" --server1 "127.0.0.1:$P3" --server2 "127.0.0.1:$P3" --output json --timeout-ms 10000 > "$W/r1.json" 2> "$W/r1.err"; rc=$?
 kari_wait_log "$W/big.log" '^Q big\.example\.test\. 16 udp' 5 || fail "replay: the query was not sent: $(cat "$W/r1.err")"
 if grep -q "a UDP answer from 127.0.0.1:$P3 is larger than the 4096-byte replay buffer" "$W/r1.err" && [ "$rc" -eq 1 ] && grep -q '"no_answer": 1,' "$W/r1.json"; then
     pass "replay: a cut UDP answer counts as failed, the pair as incomparable (exit $rc)"

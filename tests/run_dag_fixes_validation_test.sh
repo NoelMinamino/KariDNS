@@ -258,7 +258,7 @@ PL_EOF
     kari_wait_tcp_port "$PORT_TCP" || true
 
     run_check "TCP oversized length prefix terminates safely without crash" \
-        "$DAG @127.0.0.1 -p $PORT_TCP example.com A +tcp +timeout=2" \
+        "$DAG @127.0.0.1 -p $PORT_TCP example.com A +tcp +timeout=10" \
         "(timed out|no usable response|failed|communication error|end of file|no servers could be reached)"
 
     kill -9 "$TCP_PID" 2>/dev/null || true
@@ -391,7 +391,7 @@ PL_EOF
     kari_wait_port "$PORT_UDP" || true
 
     run_check "Malformed SOA with truncated RDATA is handled safely" \
-        "$DAG @127.0.0.1 -p $PORT_UDP example.com SOA +timeout=2" \
+        "$DAG @127.0.0.1 -p $PORT_UDP example.com SOA +timeout=10" \
         "(unparsable|truncated|malformed|\\\\# 4)"
 
     kill -9 "$UDP_PID" 2>/dev/null || true
@@ -432,15 +432,15 @@ PL_EOF
     kari_wait_port "$PORT_SHORT" || true
 
     run_check "+short alone prints only RDATA" \
-        "$DAG @127.0.0.1 -p $PORT_SHORT example.com A +short +timeout=2" \
+        "$DAG @127.0.0.1 -p $PORT_SHORT example.com A +short +timeout=10" \
         "^192\.0\.2\.10$"
 
     run_check "+short +ttlid prints numeric TTL and RDATA" \
-        "$DAG @127.0.0.1 -p $PORT_SHORT example.com A +short +ttlid +timeout=2" \
+        "$DAG @127.0.0.1 -p $PORT_SHORT example.com A +short +ttlid +timeout=10" \
         "^3600 192\.0\.2\.10$"
 
     run_check "+short +ttlid +ttlunits prints formatted TTL and RDATA" \
-        "$DAG @127.0.0.1 -p $PORT_SHORT example.com A +short +ttlid +ttlunits +timeout=2" \
+        "$DAG @127.0.0.1 -p $PORT_SHORT example.com A +short +ttlid +ttlunits +timeout=10" \
         "^1h 192\.0\.2\.10$"
 
     kill -9 "$SHORT_PID" 2>/dev/null || true
@@ -490,7 +490,7 @@ PL_EOF
     kari_wait_port "$PORT_LOC" || true
 
     run_check "LOC with VERSION != 0 falls back to unknown format (\\# 16)" \
-        "$DAG @127.0.0.1 -p $PORT_LOC example.com LOC +timeout=2" \
+        "$DAG @127.0.0.1 -p $PORT_LOC example.com LOC +timeout=10" \
         "\\\\# 16"
 
     kill -9 "$LOC_PID" 2>/dev/null || true
@@ -536,7 +536,7 @@ PL_EOF
     kari_wait_tcp_port "$PORT_TLS" || true
 
     run_check "+tls-ca with non-existent file reports error" \
-        "$DAG @127.0.0.1 -p $PORT_TLS example.com A +tls +tls-ca=/tmp/nonexistent_ca_file.crt +timeout=1" \
+        "$DAG @127.0.0.1 -p $PORT_TLS example.com A +tls +tls-ca=/tmp/nonexistent_ca_file.crt +timeout=10" \
         "(could not load TLS CA file|Error)"
 
     kill -9 "$TLS_PID" 2>/dev/null || true
@@ -575,7 +575,7 @@ PL_EOF
     kari_wait_port "$PORT_CAA" || true
 
     run_check "CAA Value double quotes are properly escaped in output" \
-        "$DAG @127.0.0.1 -p $PORT_CAA example.com CAA +timeout=2" \
+        "$DAG @127.0.0.1 -p $PORT_CAA example.com CAA +timeout=10" \
         '0 issue "example\.com; foo=\\"bar\\""'
 
     kill -9 "$CAA_PID" 2>/dev/null || true
@@ -629,7 +629,7 @@ PL_EOF
     # an item of AFI 1 with AFDLENGTH 127: BIND 9.20 fromwire_in_apl() refuses the RDATA ("out of range", RFC 3123 4.1: at most 4 octets), so
     # dig 9.20 prints "Got bad packet: out of range" and no record, the valid item beside it included
     run_check "APL oversized afdlength=127 does not crash and reports error" \
-        "$DAG @127.0.0.1 -p $PORT_APL example.com APL +timeout=2" \
+        "$DAG @127.0.0.1 -p $PORT_APL example.com APL +timeout=10" \
         ";; Got bad packet: out of range"
 
     kill -9 "$APL_PID" 2>/dev/null || true

@@ -102,7 +102,7 @@ run_cases() {
     LABEL="$1"
     PORT="$2"
     Q="$DAG @127.0.0.1 -p $PORT"
-    O="+timeout=2 +tries=1"
+    O="+timeout=10 +tries=1"
 
     echo ""
     echo "=== $LABEL ==="

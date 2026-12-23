@@ -26,7 +26,7 @@ stop_pid() {   # stop_pid PID CONF: TERM, a bounded wait for the manager (it sto
     kill -0 "$1" 2>/dev/null && { echo "  (pid $1 did not stop after TERM: killed)"; kari_kill_tree "$1"; }
     wait "$1" 2>/dev/null
     kari_kill_conf "$2"
-    i=0; while [ $i -lt 100 ] && [ -n "$(kari_conf_pids "$2")" ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && [ -n "$(kari_conf_pids "$2")" ]; do sleep 0.1; i=$((i + 1)); done
     return 0
 }
 cleanup() {
@@ -78,12 +78,12 @@ start_s() {   # the log of this run is s.log (the one before is appended to s.al
     "$KARIDNS" -c "$T/s.conf" -f > "$T/s.log" 2>&1 &
     SRV=$!
     s_end=$(($(date +%s) + 20))
-    while ! $KCTL status > /dev/null 2>&1; do
+    while ! $KCTL -t 5 status > /dev/null 2>&1; do
         if [ "$(date +%s)" -ge "$s_end" ] || ! kill -0 "$SRV" 2>/dev/null; then fail "S did not start"; tail -n 20 "$T/s.log" | sed 's/^/         s: /'; exit 1; fi
         sleep 0.1
     done
 }
-zkey() { $KCTL store -k zone "$1" 2>/dev/null | awk -F= -v k="store.zone.$2" '$1 == k { print $2 }'; }   # zkey ZONE KEY: a figure of the zone's record
+zkey() { $KCTL -t 5 store -k zone "$1" 2>/dev/null | awk -F= -v k="store.zone.$2" '$1 == k { print $2 }'; }   # zkey ZONE KEY: a figure of the zone's record
 zline() { $KCTL store -k zone "$1" 2>&1 | grep -E '^store\.zone\.(state|flags|serial|stamp_gen|attached|staged)=|^ERROR' | tr '\n' ' '; }
 within() {   # within SECONDS COMMAND... : the command is run until it succeeds, for at most this time (by the clock: a command may take seconds itself)
     wi_end=$(($(date +%s) + $1)); shift

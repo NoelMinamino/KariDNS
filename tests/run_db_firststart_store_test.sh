@@ -95,7 +95,7 @@ EOF
 mkconf a "$T/db/z.db" "$T/karidns-dbloader.real"
 mkconf k "$T/db/k.db" "$T/karidns-dbloader"
 sf() { $KA store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
-waitfor() { w=$1; shift; i=0; while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+waitfor() { w=$1; shift; i=0; while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 stored_n() { [ "$(( $(sf store.zones.stored) + 0 ))" -ge "$1" ] 2>/dev/null; }
 all_known() { n=$(( $(sf store.zones.stored) + $(sf store.zones.known) )); [ "$n" -ge "$1" ] 2>/dev/null; }
 dagq() { "$DAG" @127.0.0.1 -p "$PA" "$1" "${2:-A}" +nohexdump +time=10 +tries=1 2>&1; }

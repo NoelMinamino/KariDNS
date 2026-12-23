@@ -20,7 +20,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_auxwake.XXXXXX") || exit 1
 chmod 755 "$T"
 SRV=""
 cleanup() {
-    [ -n "$SRV" ] && { kill -TERM "$SRV" 2>/dev/null; i=0; while [ $i -lt 100 ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kari_kill_tree "$SRV" 2>/dev/null; }
+    [ -n "$SRV" ] && { kill -TERM "$SRV" 2>/dev/null; i=0; while [ $i -lt 300 ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kari_kill_tree "$SRV" 2>/dev/null; }
     rm -rf "$T"
 }
 trap cleanup EXIT
@@ -41,7 +41,7 @@ chmod 644 "$T/k.conf" "$T/ex.zone"
 SRV=$!
 NR=""
 kari_wait_log "$T/srv.log" "\[Startup\] [0-9]* routers" 20 1 && NR=$(sed -n 's/^KariDNS [0-9]* - - \[Startup\] \([0-9][0-9]*\) routers.*/\1/p' "$T/srv.log" | head -n 1)
-if [ -n "$NR" ] && kari_wait_log "$T/srv.log" "UDP Router process started" 20 "$NR" && [ "$("$ROOT/dag" @127.0.0.1 -p "$PORT" www.example.test A +short +time=2 +tries=3 2>/dev/null)" = 192.0.2.10 ]; then
+if [ -n "$NR" ] && kari_wait_log "$T/srv.log" "UDP Router process started" 20 "$NR" && [ "$("$ROOT/dag" @127.0.0.1 -p "$PORT" www.example.test A +short +time=10 +tries=3 2>/dev/null)" = 192.0.2.10 ]; then
     ok "the server answers ($NR router(s) started)"
 else
     bad "the server did not start, did not start its ${NR:-?} router(s), or does not answer" "$(tail -n 20 "$T/srv.log")"; exit 1
@@ -71,7 +71,7 @@ for p in $ROUTERS $BROKER $SRV; do
     if [ -n "$c0" ] && [ -n "$c1" ] && [ $((c1 - c0)) -ge 2 ]; then ok "the $what $p woke $((c1 - c0)) times in 4 s idle"
     else bad "the $what $p did not wake by itself in 4 s idle (voluntary context switches $c0 -> $c1): FreeBSD 14 would swap it out" "$(ps -H -o pid,lwp,stat,wchan,nvcsw -p "$p")"; fi
 done
-[ "$("$ROOT/dag" @127.0.0.1 -p "$PORT" www.example.test A +short +time=2 +tries=3 2>/dev/null)" = 192.0.2.10 ] && ok "the server answers after the idle time" || bad "no answer after the idle time"
+[ "$("$ROOT/dag" @127.0.0.1 -p "$PORT" www.example.test A +short +time=10 +tries=3 2>/dev/null)" = 192.0.2.10 ] && ok "the server answers after the idle time" || bad "no answer after the idle time"
 
 # The swap-out itself (opt-in: KARI_SWAP_HOG_MB=<MB>, FreeBSD 14, root; about the RAM of the host minus 200 MB, e.g. 5900 on a 6 GB VM).  A memory hog
 # holds that much for 30 s; after 20 s of it the routers, the broker and the manager must not be swapped out (ps STAT W) and a query must be

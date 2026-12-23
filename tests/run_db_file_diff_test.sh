@@ -231,7 +231,7 @@ while [ $k -le $R ]; do
         printf '%s. SOA p\n' "$apex" > "$D/soa.list"
         "$T/dbquery" -p "$PB" -t 3 "$D/soa.list" "$D/soa.b" > /dev/null 2>&1
         rcode_of "$D/soa.b" | grep -q "^0 [1-9]" || continue   # not served from the database: skipped below
-        while [ $j -lt 600 ]; do
+        while kari_poll j 600; do
             "$T/dbquery" -p "$PC" -t 2 "$D/soa.list" "$D/soa.c" > /dev/null 2>&1
             rcode_of "$D/soa.c" | grep -q "^0 [1-9]" && break
             sleep 0.1; j=$((j + 1))
@@ -272,7 +272,7 @@ while [ $k -le $R ]; do
             else fail "$apex: AXFR differs ($NAX vs $(wc -l < "$D/axfr.b" | tr -d ' ') lines)"; diff "$D/axfr.a" "$D/axfr.b" | head -6; fi
         fi
         j=0
-        while [ $j -lt 300 ]; do
+        while kari_poll j 300; do
             "$T/dbquery" -p "$PC" -t 2 "$D/soa.list" "$D/soa.c" > /dev/null 2>&1
             rcode_of "$D/soa.c" | grep -q "^0 [1-9]" && break
             sleep 0.1; j=$((j + 1))

@@ -118,6 +118,8 @@ jobs:
         with:
           name: freebsd-${{ matrix.release }}-packages
           path: dist/karidns-*.pkg*
+          if-no-files-found: error
+          overwrite: true
 
       # The packages with a database loader (docs/distribution.md 2.5): karidns-sqlite3, karidns-postgresql, karidns-db.
       # Built in their own directory (dist-db), so that "pkg add dist/karidns-*.pkg" above stays the plain package only
@@ -217,6 +219,8 @@ jobs:
         with:
           name: freebsd-${{ matrix.release }}-db-packages
           path: dist-db/karidns-*.pkg*
+          if-no-files-found: error
+          overwrite: true
 
   # x86_64 on ubuntu-24.04 and aarch64 (arm64) on GitHub's native ARM runner (no emulation); each uses the Rocky Linux 9 image of its own architecture
   build-and-test-linux:
@@ -323,6 +327,8 @@ jobs:
         with:
           name: linux-packages-${{ matrix.arch }}
           path: dist/dag*
+          if-no-files-found: error
+          overwrite: true
 
   # karidns-tools and karidns-webadmin (docs/distribution.md 3.4): built on Ubuntu 24.04 (the libraries of the package are its), amd64 and arm64 each on a native
   # runner, then installed, started by systemd and used in a fresh container (tests/run_webadmin_deb_test.sh); the other systems: test-webadmin-linux
@@ -367,6 +373,8 @@ jobs:
         with:
           name: webadmin-linux-packages-${{ matrix.arch }}
           path: dist/karidns-*.deb
+          if-no-files-found: error
+          overwrite: true
 
   # The debs built on Ubuntu 24.04 above, installed on the other systems that are supported (docs/distribution.md 3.4), with the same test as on 24.04; the dag
   # deb of build-and-test-linux too.  The container has the userland of the system and boots its systemd; the kernel is the runner's.
@@ -441,6 +449,9 @@ jobs:
           hdiutil detach /Volumes/DAG_TEST
           echo "DMG mount and execution test passed!"
           echo "::endgroup::"
+          # the job that collects the files runs on Linux and cannot read a dmg: verified here, it compares the SHA-256
+          hdiutil verify "$DMG_FILE"
+          shasum -a 256 "$DMG_FILE" | awk '{ print $1 }' > "$DMG_FILE.sha256"
 
       - name: Test tar.gz extraction and execution
         run: |
@@ -460,6 +471,8 @@ jobs:
         with:
           name: macos-${{ matrix.os }}-packages
           path: dist/dag*
+          if-no-files-found: error
+          overwrite: true
 
   build-and-test-windows:
     name: Build & Test dag (Windows x86_64)
@@ -552,3 +565,23 @@ jobs:
         with:
           name: windows-packages
           path: dist/dag-*-windows-x86_64.zip
+          if-no-files-found: error
+          overwrite: true
+
+  # Every file of the release in one place and checked, as release.yml does it before the draft is made: a test build (release-test.yml) finds a
+  # missing or damaged file before a tag does.
+  check-release-files:
+    name: Collect and check the release files
+    needs: [build-and-test-freebsd, build-and-test-linux, build-and-test-webadmin-linux, test-webadmin-linux, build-and-test-macos, build-and-test-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: all-dist      # one directory per artifact: the two macOS jobs make files of the same names, and downloads into one directory write them at once
+
+      - name: Collect and check them
+        run: sh .github/scripts/collect-release-assets.sh all-dist release-assets "${{ env.RELEASE_VER }}"

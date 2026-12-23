@@ -79,7 +79,7 @@ EOF
 echo "=== Starting KariDNS Server on port $PORT ==="
 "$KARIDNS" -f "$TMP_DIR/karidns.conf" > "$TMP_DIR/server.log" 2>&1 &
 SERVER_PID=$!
-sleep 1
+kari_wait_port "$PORT" 15 || true
 
 # 1. IP-based allow-update (Task 2)
 echo "=== 1. Testing IP-based allow-update (Task 2) ==="

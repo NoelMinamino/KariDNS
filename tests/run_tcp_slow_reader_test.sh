@@ -140,7 +140,7 @@ fi
 kill "$CLIENT_PID" 2>/dev/null; wait "$CLIENT_PID" 2>/dev/null; CLIENT_PID=""
 
 # 4. the worker serves TCP again; the server runs
-"$DAG" @127.0.0.1 -p "$PORT" ns1.example.test A +short +nohexdump +tcp +time=2 +tries=3 | grep -q 192.0.2.1 && pass "TCP is answered again" || fail "no TCP answer after the slow client"
+"$DAG" @127.0.0.1 -p "$PORT" ns1.example.test A +short +nohexdump +tcp +time=10 +tries=3 | grep -q 192.0.2.1 && pass "TCP is answered again" || fail "no TCP answer after the slow client"
 kill -0 "$SERVER_PID" 2>/dev/null && pass "the server is running" || { fail "the server is gone"; tail -20 "$TMP_DIR/karidns.log"; }
 
 if [ "$FAILED" -eq 0 ]; then

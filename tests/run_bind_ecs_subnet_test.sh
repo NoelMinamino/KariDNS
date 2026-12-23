@@ -492,7 +492,7 @@ sleep 1
 
 "$KARIDNS" -f "$TMP_DIR/conf_untrusted.conf" > "$TMP_DIR/karidns_untrusted.log" 2>&1 &
 SERVER_UNTRUSTED_PID=$!
-sleep 1
+kari_wait_port "$PORT_UNTRUSTED" 15 || true
 
 if ! kill -0 "$SERVER_UNTRUSTED_PID" 2>/dev/null; then
     echo "ERROR: Untrusted KariDNS failed to start. Logs:"

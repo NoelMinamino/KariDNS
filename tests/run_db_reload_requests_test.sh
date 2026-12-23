@@ -146,7 +146,7 @@ check_ans() { got=$(qa "$3" "$4"); [ "$got" = "$2" ] && pass "$1" || fail "$1 (g
 row() { pq "SELECT generation || '|' || ok || '|' || replace(failed_zones, chr(10), '~') FROM karidns_server_status WHERE server_id = '$1'"; }
 wait_row() {   # wait_row SID PATTERN SECONDS: the row of SID matches the grep pattern
     i=0
-    while [ $i -lt $(($3 * 10)) ]; do
+    while kari_poll i $(($3 * 10)) $(($3 + 60)); do
         row "$1" 2>/dev/null | grep -q -- "$2" && return 0
         sleep 0.1; i=$((i + 1))
     done
@@ -154,7 +154,7 @@ wait_row() {   # wait_row SID PATTERN SECONDS: the row of SID matches the grep p
 }
 wait_dbst() {   # wait_dbst NAME PATTERN SECONDS
     i=0
-    while [ $i -lt $(($3 * 10)) ]; do
+    while kari_poll i $(($3 * 10)) $(($3 + 60)); do
         kct "$1" dbstatus | grep -q -- "$2" && return 0
         sleep 0.1; i=$((i + 1))
     done

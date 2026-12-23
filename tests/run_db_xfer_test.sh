@@ -116,7 +116,7 @@ logging {
 EOF
 }
 # the line of the xfer-out log (batch 14): lg PATTERN
-lg() { i=0; while [ $i -lt 75 ]; do grep -q -- "$1" "$T/logs/xfer.log" 2>/dev/null && return 0; sleep 0.2; i=$((i + 1)); done; return 1; }
+lg() { i=0; while [ $i -lt 150 ]; do grep -q -- "$1" "$T/logs/xfer.log" 2>/dev/null && return 0; sleep 0.2; i=$((i + 1)); done; return 1; }
 start_srv() {
     : > "$T/srv.log"                     # (the background job truncates it later: the line of the previous server must not be seen as this one's)
     "$KARIDNS" -c "$T/k.conf" -f > "$T/srv.log" 2>&1 &
@@ -127,13 +127,13 @@ start_srv() {
     store_prefill
     sleep 1
 }
-stat() { $KCTL dbstatus 2>/dev/null | grep '^cache:' | sed -n "s/.* $1=\([0-9]*\).*/\1/p" | tail -1; }
+stat() { $KCTL -t 5 dbstatus 2>/dev/null | grep '^cache:' | sed -n "s/.* $1=\([0-9]*\).*/\1/p" | tail -1; }
 issued() { $KCTL dbstatus 2>/dev/null | grep '^fetch:' | sed -n 's/.* issued=\([0-9]*\).*/\1/p' | tail -1; }
 xstat() { $KCTL dbstatus 2>/dev/null | grep '^transfers of zones out of memory:' | sed -n "s/.* $1=\([0-9]*\).*/\1/p" | tail -1; }
-oom() { $KCTL dbstatus "$1" 2>/dev/null | grep -qE "out of memory|not in memory"; }       # oom ZONE: its data is out of memory
+oom() { $KCTL -t 5 dbstatus "$1" 2>/dev/null | grep -qE "out of memory|not in memory"; }       # oom ZONE: its data is out of memory
 q() { kari_dag_retry ./dag @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump +time=5 +tries=1 2>/dev/null | head -1; }
 wait_oom() {   # wait_oom ZONE SECONDS: the zone's data leaves memory (the cache manager)
-    i=0; while [ $i -lt $(($2 * 10)) ] && ! oom "$1"; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i $(($2 * 10)) $(($2 + 60)) && ! oom "$1"; do sleep 0.1; i=$((i + 1)); done
     oom "$1"
 }
 D() { ./dag @127.0.0.1 -p "$PORT" "$@" 2>/dev/null; }
@@ -250,7 +250,7 @@ echo "== a change in the database: a summary with a new serial"
 oom d.test && pass "d.test is out of memory" || fail "d.test is in memory"
 sqlite3 "$T/db/z.db" "UPDATE records SET content = 'ns1.d.test host.d.test 6 3600 600 86400 300' WHERE type = 'SOA' AND name = 'd.test'; INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, 'new.d.test', 'A', '192.0.2.99', 300, 0, 0 FROM domains WHERE name = 'd.test';"
 $KCTL reload d.test > /dev/null 2>&1
-i=0; while [ $i -lt 50 ] && [ "$(serial_of d.test)" != "6" ]; do sleep 0.2; i=$((i + 1)); done
+i=0; while kari_poll i 150 && [ "$(serial_of d.test)" != "6" ]; do sleep 0.2; i=$((i + 1)); done
 if [ "$STORE" = on ]; then
     # the change is a new stamp: the body is fetched in the background and the old image answers until it is installed (the loop above waits for it)
     [ "$(serial_of d.test)" = "6" ] && pass "the zone has serial 6 (the new body came in the background)" || fail "d.test serial $(serial_of d.test)"
@@ -309,8 +309,8 @@ done
 MAXUSED=0; MAXRES=0; MAXRET=0
 LIMIT=$((1024 * 1024))
 t=0
-while [ $t -lt $((SECS * 5)) ]; do
-    RR=$($KCTL dbstatus 2>/dev/null | grep '^cache:' | sed -n 's/.* resident=\([0-9]*\) retired=\([0-9]*\).*/\1 \2/p')
+while kari_poll t $((SECS * 5)) $((SECS + 60)); do
+    RR=$($KCTL -t 5 dbstatus 2>/dev/null | grep '^cache:' | sed -n 's/.* resident=\([0-9]*\) retired=\([0-9]*\).*/\1 \2/p')
     if [ -n "$RR" ]; then
         R1=${RR% *}; R2=${RR#* }
         [ "$R1" -gt "$MAXRES" ] && MAXRES=$R1
@@ -345,7 +345,7 @@ if [ "$STORE" = on ]; then
     # 300 zones of some 14 KB cycle through memory faster than the cache manager's rounds (an attach is a read of the store, not a fetch at the pace of the loader; three transfer clients hold zones meanwhile):
     # the limit is a target for the zones in memory, not a bound for an instant.  What is checked is that the zones go back to it when the load is over
     R=""; t=0
-    while [ $t -lt 100 ]; do R=$(stat resident); [ -n "$R" ] && [ "$R" -le $((LIMIT + SLACK)) ] && break; sleep 0.2; t=$((t + 1)); done
+    while kari_poll t 150; do R=$(stat resident); [ -n "$R" ] && [ "$R" -le $((LIMIT + SLACK)) ] && break; sleep 0.2; t=$((t + 1)); done
     [ -n "$R" ] && [ "$R" -le $((LIMIT + SLACK)) ] && pass "the resident zones are back at the limit when the load is over ($R bytes under $LIMIT + slack $SLACK; the peak under the load was $MAXRES, all 300 zones in memory is about 4.2 MB)" || fail "resident is ${R:-?} after the load (limit $LIMIT)"
 else
     [ "$MAXRES" -le $((LIMIT + SLACK + 1024 * 1024)) ] && pass "the resident zones stayed near the limit under the load (transfers hold their zones: slack $SLACK + 1 MB)" || fail "resident reached $MAXRES (limit $LIMIT)"
@@ -353,7 +353,7 @@ fi
 # the retired bytes are the evictions the retire stack has not freed yet (a reader, a transfer of the zone, the grace period): a backlog that
 # grows with the pace of evictions and the speed of the host (about 0.9 MB on the build host, more in a slow CI VM), not a limit; they must all go
 RET=""; t=0
-while [ $t -lt 150 ]; do RET=$(stat retired); [ "$RET" = "0" ] && break; sleep 0.2; t=$((t + 1)); done
+while kari_poll t 150; do RET=$(stat retired); [ "$RET" = "0" ] && break; sleep 0.2; t=$((t + 1)); done
 [ "$RET" = "0" ] && pass "the retired bytes were all freed after the load (largest backlog $MAXRET)" || fail "retired=${RET:-?} 30 s after the load (largest $MAXRET)"
 [ "$(xstat loaded)" -gt 5 ] && [ "$(stat evictions)" -gt 5 ] && pass "zones were read for transfers and taken out of memory ($(stat evictions) evictions)" || fail "loaded $(xstat loaded), evictions $(stat evictions)"
 kill -0 "$SRV" 2>/dev/null && pass "the server is running" || fail "the server is gone"

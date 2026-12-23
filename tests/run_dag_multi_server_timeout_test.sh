@@ -83,13 +83,13 @@ kari_wait_tcp_port "$PORT1" || true
 
 # Non-responding port (PORT2 is not listening)
 echo "=== Testing Multi-Server Query with One Non-Responding Server ==="
-# We test with timeout=1 to keep test fast
+# Nothing listens on PORT2, so TCP is refused at once; +timeout=10 is the limit for the answer of the other server
 run_check "Multi-server query continues past unreachable server and outputs comparison summary" \
-    "$DAG @127.0.0.1#$PORT1,127.0.0.1#$PORT2 test1.example.com TXT +tcp +timeout=1 +tries=1" \
+    "$DAG @127.0.0.1#$PORT1,127.0.0.1#$PORT2 test1.example.com TXT +tcp +timeout=10 +tries=1" \
     "MULTI-SERVER COMPARISON SUMMARY"
 
 run_check "Multi-server query outputs response from responding server" \
-    "$DAG @127.0.0.1#$PORT1,127.0.0.1#$PORT2 test1.example.com TXT +tcp +timeout=1 +tries=1" \
+    "$DAG @127.0.0.1#$PORT1,127.0.0.1#$PORT2 test1.example.com TXT +tcp +timeout=10 +tries=1" \
     "hello from test1"
 
 echo "=== Summary ==="

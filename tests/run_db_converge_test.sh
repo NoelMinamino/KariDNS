@@ -109,24 +109,25 @@ start_srv() {
     grep -q "\[DB\] initial load complete" "$T/srv.log" && pass "the startup batch is complete" || { fail "no 'initial load complete'"; tail -20 "$T/srv.log"; }
     sleep 1
 }
-stat() { $KCTL dbstatus 2>/dev/null | grep '^cache:' | sed -n "s/.* $1=\([0-9]*\).*/\1/p" | tail -1; }
-oom() { $KCTL dbstatus "$1" 2>/dev/null | grep -q "out of memory"; }       # oom ZONE: its data is out of memory
+stat() { $KCTL -t 5 dbstatus 2>/dev/null | grep '^cache:' | sed -n "s/.* $1=\([0-9]*\).*/\1/p" | tail -1; }
+oom() { $KCTL -t 5 dbstatus "$1" 2>/dev/null | grep -q "out of memory"; }       # oom ZONE: its data is out of memory
 q() { ./dag @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump +time=5 +tries=1 2>/dev/null | head -1; }
 probe() { perl tests/db/dns_soa_probe.pl 127.0.0.1 "$PORT" "$@"; }       # probe PROTO NAME QTYPE EDNS DO
 soa_serial() { ./dag @127.0.0.1 -p "$PORT" "$1" SOA +short +noedns +nohexdump +time=5 +tries=1 2>/dev/null | head -1 | awk '{print $3}'; }
-wait_walk() {   # wait_walk WALKS-BEFORE: the walk after a reload ran and is done, and every summary it asked for is answered (sets AS, the number asked for)
-    i=0
-    while [ $i -lt 600 ]; do
-        A=$($KCTL dbstatus 2>/dev/null | grep "^apex:")
+wait_walk() {   # wait_walk WALKS-BEFORE: 0 when the walk after a reload ran and is done, and every summary it asked for is answered (sets AS, the number asked for)
+    i=0; walked=0
+    while kari_poll i 600 150; do
+        A=$($KCTL -t 5 dbstatus 2>/dev/null | grep "^apex:")
         AS=$(echo "$A" | sed -n 's/.*asked=\([0-9]*\).*/\1/p'); AN=$(echo "$A" | sed -n 's/.*answered=\([0-9]*\).*/\1/p'); AW=$(echo "$A" | sed -n 's/.*walking=\([0-9]*\).*/\1/p'); AK=$(echo "$A" | sed -n 's/.*walks=\([0-9]*\).*/\1/p'); AQ=$(echo "$A" | sed -n 's/.*queued=\([0-9]*\).*/\1/p')
-        [ "${AK:-0}" -gt "$1" ] && [ "$AS" = "${AN:-x}" ] && [ "${AW:-1}" = "0" ] && [ "${AQ:-1}" = "0" ] && break
+        [ "${AK:-0}" -gt "$1" ] && [ "$AS" = "${AN:-x}" ] && [ "${AW:-1}" = "0" ] && [ "${AQ:-1}" = "0" ] && { walked=1; break; }
         sleep 0.2; i=$((i + 1))
     done
     echo "  $A"
+    [ $walked = 1 ]
 }
 walks_now() { $KCTL dbstatus 2>/dev/null | grep "^apex:" | sed -n 's/.*walks=\([0-9]*\).*/\1/p'; }
 wait_oom() {   # wait_oom ZONE SECONDS: the zone's data leaves memory (the cache manager)
-    i=0; while [ $i -lt $(($2 * 10)) ] && ! oom "$1"; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i $(($2 * 10)) $(($2 + 60)) && ! oom "$1"; do sleep 0.1; i=$((i + 1)); done
     oom "$1"
 }
 
@@ -146,7 +147,7 @@ stop_srv
 echo "== the loader's inventory converges after the Backend took a fetched zone out of memory"
 conf "" "memory-limit 1m;"
 start_srv
-i=0; while [ $i -lt 100 ] && [ "$(stat resident)" -lt 900000 ]; do sleep 0.3; i=$((i + 1)); done
+i=0; while kari_poll i 100 && [ "$(stat resident)" -lt 900000 ]; do sleep 0.3; i=$((i + 1)); done
 LIM=$(stat limit); RES=$(stat resident)
 echo "  limit $LIM, resident $RES (the pinned zone)"
 [ "$RES" -ge $((LIM / 100 * 96)) ] && [ "$RES" -le $((LIM / 10 * 11)) ] && pass "the database zones are above the high mark and below the hard limit (BIGN=$BIGN)" || fail "resident $RES is not between 96% and 110% of $LIM: set BIGN"
@@ -184,7 +185,7 @@ start_srv
 W0=$(walks_now)
 conf "" "memory-limit 64m;"
 $KCTL reconfig > /dev/null 2>&1
-i=0; while [ $i -lt 100 ] && ! $KCTL dbstatus 2>/dev/null | grep -q "^apex: .*walking=1"; do sleep 0.05; i=$((i + 1)); done
+i=0; while kari_poll i 600 && ! $KCTL -t 5 dbstatus 2>/dev/null | grep -q "^apex: .*walking=1"; do sleep 0.05; i=$((i + 1)); done
 # (a query for a zone out of memory, once the walk has used the burst and goes at the pace of the rate: it takes a token only from a bucket that is more than half full)
 sleep 2
 WQ=0
@@ -193,14 +194,14 @@ for z in e.test l.test z0100.test z0101.test z0102.test; do
     $KCTL dbstatus 2>/dev/null | grep -q "^apex: .*walking=1" && [ "$(q www.$z)" = "192.0.2.80" ] && WQ=$((WQ + 1))
 done
 [ "$WQ" -eq 5 ] && pass "queries for zones out of memory are answered during the walk ($WQ of 5, each while it was running)" || fail "only $WQ of 5 queries were answered while the walk was running"
-wait_walk "${W0:-0}"     # (every zone of the database asks for its summary)
+wait_walk "${W0:-0}" || { fail "the walk did not finish: $A"; AS=""; }     # (every zone of the database asks for its summary)
 FR=
 AS1=$AS
 [ "${AS1:-0}" -gt 1000 ] && pass "the walk asked for the summaries of the zones out of memory that have no apex ($AS1)" || fail "the walk asked for $AS1 summaries"
 W1=$(walks_now)
 conf "minimal-responses no;" "memory-limit 64m;"
 $KCTL reconfig > /dev/null 2>&1
-wait_walk "${W1:-0}"
+wait_walk "${W1:-0}" || { fail "the second walk did not finish: $A"; AS=""; }
 [ "$AS" = "$AS1" ] && pass "a zone that cannot have an apex (x.test: nine NS names) is not asked again by the next reload (asked $AS1 -> $AS)" || fail "the second walk asked for $((AS - AS1)) more summaries"
 oom n.test && pass "n.test is out of memory" || fail "n.test is not out of memory"
 [ "$(soa_serial n.test)" = "7" ] && oom n.test && pass "n.test (no allow-transfer) was given an apex by the reload (summary fetch): its SOA question does not read it" || fail "n.test SOA: $(soa_serial n.test); out of memory: $(oom n.test && echo yes || echo no)"
@@ -235,7 +236,7 @@ LIM=$(stat limit); RES=$(stat resident)
 W0=$(walks_now)
 conf "" "memory-limit 1m;"
 $KCTL reconfig > /dev/null 2>&1
-wait_walk "${W0:-0}"
+wait_walk "${W0:-0}" || { fail "the walk did not finish: $A"; AS=""; }
 [ "${AS:-0}" -gt 1000 ] && pass "the walk finished (walking=0) with $AS summaries asked for and answered" || fail "the walk asked for $AS summaries"
 [ "$(soa_serial n.test)" = "7" ] && oom n.test && pass "n.test has its apex: the SOA question does not read it" || fail "n.test SOA: $(soa_serial n.test); out of memory: $(oom n.test && echo yes || echo no)"
 stop_srv
@@ -264,13 +265,13 @@ DT1=$($KCTL store -k 2>/dev/null | sed -n 's/^store.park.drop.timeout=//p' | hea
 W0=$(walks_now)
 conf "" "memory-limit 1m;"
 $KCTL reconfig > /dev/null 2>&1
-wait_walk "${W0:-0}"
+wait_walk "${W0:-0}" || { fail "the walk did not finish: $A"; AS=""; }
 [ "${AS:-0}" -gt 1000 ] && pass "the walk finished (walking=0) with $AS summaries asked for and answered, above the hard limit" || fail "the walk asked for $AS summaries"
 [ "$(soa_serial n.test)" = "7" ] && oom n.test && pass "n.test has its apex: the SOA question does not read it" || fail "n.test SOA: $(soa_serial n.test); out of memory: $(oom n.test && echo yes || echo no)"
 kill "$H1" "$H2" 2>/dev/null
 wait "$H1" "$H2" 2>/dev/null
 H1=""; H2=""
-i=0; while [ $i -lt 300 ] && [ "$(stat resident)" -gt $((LIM / 100 * 95)) ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && [ "$(stat resident)" -gt $((LIM / 100 * 95)) ]; do sleep 0.1; i=$((i + 1)); done
 RES=$(stat resident)
 [ "$RES" -le $((LIM / 100 * 95)) ] && pass "when the transfers end the cache manager takes the zones out of memory again ($RES bytes)" || fail "resident is still $RES (limit $LIM)"
 [ "$(q www.e.test)" = "192.0.2.80" ] && pass "a query for a zone out of memory is answered again" || fail "www.e.test: $(q www.e.test)"

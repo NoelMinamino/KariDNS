@@ -128,7 +128,7 @@ echo "== starting karidns on port $PORT (2104 zones)"
 "$KARIDNS" -f "$T/karidns.conf" > "$T/karidns.out" 2>&1 &
 SERVER_PID=$!
 i=0
-while [ $i -lt 100 ]; do
+while kari_poll i 100; do
     "$DAG" @127.0.0.1 -p "$PORT" www.a.example.test A +short +nohexdump 2>/dev/null | grep -q 192.0.2.1 && break
     kill -0 "$SERVER_PID" 2>/dev/null || break
     sleep 0.3
@@ -140,7 +140,7 @@ fi
 sleep 3   # the first check of the alerts only takes the starting values
 
 # the load of part C: a query to zone a every 0.2 s for 12 s (the first interval and part of the second), started now
-( n=0; while [ $n -lt 60 ]; do "$DAG" @127.0.0.1 -p "$PORT" www.a.example.test A +short +nohexdump >/dev/null 2>&1; sleep 0.2; n=$((n + 1)); done ) &
+( n=0; while kari_poll n 60; do "$DAG" @127.0.0.1 -p "$PORT" www.a.example.test A +short +nohexdump >/dev/null 2>&1; sleep 0.2; n=$((n + 1)); done ) &
 LOAD_PID=$!
 
 # traffic for part B: zone a and b (UDP, TCP, NXDOMAIN), a name no zone has (REFUSED), a failed refresh and a failed reload (for the alerts)
@@ -156,6 +156,7 @@ echo 'zone "broken.test" { type bogus; };' >> "$T/karidns.conf"
 ctl reload > "$T/reload.out" 2>&1; rst=$?
 cp "$T/karidns.conf.good" "$T/karidns.conf"   # (the server keeps the configuration it has; nothing reloads it again)
 if [ "$rst" = 3 ]; then ok "the broken configuration is refused by karictl reload (exit 3)"; else bad "karictl reload of a broken configuration exited $rst" "$(cat "$T/reload.out")"; fi
+kari_wait_log "$LOG" 'Failed to transfer zone s\.example\.test' 30 || true   # (the refused connect can take seconds: FreeBSD limits the resets of the host)
 sleep 1
 
 # ---------------------------------------------------------------- B. karictl stats
@@ -287,7 +288,7 @@ echo "  (alerts raised when the first listing was taken: ${act:-?})"
 count() { grep -c -- "$1" "$LOG" 2>/dev/null; }
 wait_for() {   # wait_for TEXT SECONDS
     j=0
-    while [ $j -lt $(($2 * 2)) ]; do
+    while kari_poll j $(($2 * 2)) $(($2 + 60)); do
         [ "$(count "$1")" -ge 1 ] 2>/dev/null && return 0
         sleep 0.5
         j=$((j + 1))
@@ -304,7 +305,7 @@ alerts_in_log() { echo $(( $(count '\] (alert.raised) alert: ') - $(count '\] al
 t=0
 while :; do
     e1=$(alerts_in_log)
-    ctl stats > "$T/during.prom"
+    ctl -t 5 stats > "$T/during.prom"
     a1=$(getv 'karidns_alerts_active' "$T/during.prom")
     e2=$(alerts_in_log)
     { [ "$e1" = "$e2" ] && [ "${a1:-x}" = "$e2" ]; } && break

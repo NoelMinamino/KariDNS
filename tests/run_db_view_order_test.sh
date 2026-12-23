@@ -166,12 +166,12 @@ nlog() { grep -c -- "$1" "$LOG"; }
 started() { kari_wait_log "$LOG" "Backend result for batch 1:" 60 || { fail "no first load"; tail -5 "$LOG"; }; }
 until_ok() {    # until_ok SECONDS COMMAND...
     _s=$1; shift; i=0
-    while [ $i -lt $((_s * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
+    while kari_poll i $((_s * 10)) $((_s + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
 in_flight() { $KC dbstatus 2>/dev/null | grep -q '^fetchq: in_flight=[1-9]'; }
 ldr_up() { $KC dbstatus 2>/dev/null | grep -q '^lookup of names.*ready=yes'; }
-kv() { $KC store -k 2>/dev/null | sed -n "s/^$1=//p"; }
+kv() { $KC -t 5 store -k 2>/dev/null | sed -n "s/^$1=//p"; }
 filled() { [ "$(kv store.zones.stored)" = $((3 * NZ)) ]; }
 addr() { case "$1" in int) echo 127.0.0.1;; ext) echo ::1;; esac; }
 one() { ./dag "@$(addr "$1")" -p "$PORT" "$2" A +short +nohexdump +time=1 +tries=1 2>/dev/null 8>&- | grep -E '^[0-9.]+$' | head -1; }
@@ -315,11 +315,11 @@ case_H() {
     hold big || return 0
     conf "$STORE" int ext big; start
     until_ok 30 test -e "$T/sw/pause.on" || fail "H: no body of the fill is being read"
-    i=0; while [ $i -lt 100 ] && [ "$(kv store.zones.known)" != $((2 * NZ)) ]; do sleep 0.05; i=$((i + 1)); done
+    i=0; while kari_poll i 600 && [ "$(kv store.zones.known)" != $((2 * NZ)) ]; do sleep 0.05; i=$((i + 1)); done
     c=$(nlog "$TOOK")
     conf "$STORE" ext int big; $KC reconfig > /dev/null
     rm -f "$T/sw/pause"
-    i=0; while [ $i -lt 40 ] && window "$c" && [ "$(kv store.zones.stored)" != $((2 * NZ)) ]; do sleep 0.05; i=$((i + 1)); done
+    i=0; while kari_poll i 600 && window "$c" && [ "$(kv store.zones.stored)" != $((2 * NZ)) ]; do sleep 0.05; i=$((i + 1)); done
     release
     until_ok 60 filled && pass "H: the fill stores every zone" || fail "H: $(kv store.zones.stored) of $((3 * NZ)) zones stored"
     right "H: ext from the store" ext ext 1 $NZ

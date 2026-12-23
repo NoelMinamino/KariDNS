@@ -83,7 +83,7 @@ start_server() {
     "$KARIDNS" -f "$TMP_DIR/karidns.conf" > "$TMP_DIR/karidns.log" 2>&1 &
     SERVER_PID=$!
     i=0
-    while [ $i -lt 50 ]; do
+    while kari_poll i 50; do
         "$DAG" @127.0.0.1 -p "$PORT" ns1.example.test A +time=1 +tries=1 +nohexdump 2>/dev/null | grep -q "status: NOERROR" && { sleep 1.2; return 0; }
         sleep 0.1; i=$((i + 1))
     done

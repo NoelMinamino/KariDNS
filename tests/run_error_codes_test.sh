@@ -123,7 +123,7 @@ EOC
 chmod 644 "$T/b.conf"
 ctl() { "$ROOT/karictl" -t 10 -s "$T/a.sock" -f "$T/ctl.key" "$@" 2>&1; }
 answers() { [ "$("$ROOT/dag" @127.0.0.1 -p "$1" "$2" A +short +time=1 +tries=1 2>/dev/null)" = 192.0.2.10 ]; }
-wait_answers() { _wa=0; while [ $_wa -lt 150 ]; do answers "$1" "$2" && return 0; sleep 0.1; _wa=$((_wa + 1)); done; return 1; }
+wait_answers() { _wa=0; while kari_poll _wa 150; do answers "$1" "$2" && return 0; sleep 0.1; _wa=$((_wa + 1)); done; return 1; }
 # has WHAT LOG PATTERN [SECONDS]: a line of LOG matches PATTERN
 has() { if kari_wait_log "$2" "$3" "${4:-10}"; then ok "$1: $(grep -- "$3" "$2" | head -1 | sed 's/^KariDNS [0-9]* - - //' | cut -c1-130)"; else bad "$1: no line '$3'" "$(tail -n 12 "$2" 2>/dev/null)"; fi; }
 gone() { _g=0; while [ $_g -lt 200 ] && kari_alive "$1"; do sleep 0.1; _g=$((_g + 1)); done; ! kari_alive "$1"; }
@@ -199,7 +199,7 @@ ASRV=""
 echo "=== 3. a crash and a restart ==="
 # router: the PID of the first router of server B
 router() { for _k in $(pgrep -P "$BSRV"); do procstat -t "$_k" 2>/dev/null | awk 'NR > 1 { print $4 }' | grep -qx kd-router0 && { echo "$_k"; return 0; }; done; return 1; }
-R=""; i=0; while [ $i -lt 100 ] && ! R=$(router); do sleep 0.1; i=$((i + 1)); done
+R=""; i=0; while kari_poll i 100 && ! R=$(router); do sleep 0.1; i=$((i + 1)); done
 [ -n "$R" ] && kill -SEGV "$R" || bad "no router of server B"
 has "a process was killed by a signal" "$T/b.log" "\[Manager\] (proc\.died) Child process $R (.*) killed by signal 11" 20
 if grep -q __asan_init "$KARIDNS" || grep -q __tsan_init "$KARIDNS"; then echo "  (a sanitizer: no crash record)"; else
@@ -213,7 +213,7 @@ gone "$BSRV" && [ "$(grep -c '\] ([a-z]*\.' "$T/b.log")" = "$n" ] && ok "an ordi
 BSRV=""
 "$KARIDNS" -f -c "$T/b.conf" > "$T/b2.log" 2>&1 & BSRV=$!
 wait_answers "$PB" www.key.test || bad "server B does not start again" "$(tail "$T/b2.log")"
-R=""; i=0; while [ $i -lt 100 ] && ! R=$(router); do sleep 0.1; i=$((i + 1)); done
+R=""; i=0; while kari_poll i 100 && ! R=$(router); do sleep 0.1; i=$((i + 1)); done
 [ -n "$R" ] && kill -KILL "$R" || bad "no router of server B"
 has "no restart after a SIGKILL" "$T/b2.log" "\[Manager\] (proc\.restart\.gave-up) restart-on-crash: no restart after a SIGKILL" 20
 gone "$BSRV" && ! grep -q "proc\.restart\.scheduled" "$T/b2.log" && ok "the server stays down" || bad "server B after the SIGKILL" "$(tail "$T/b2.log")"

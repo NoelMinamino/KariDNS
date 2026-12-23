@@ -74,7 +74,7 @@ events() { grep -c "^$2 [0-9]* $1\$" "$TMP_DIR/ev/$1" 2>/dev/null || true; }
 # wait_events NAME WHAT N [SECONDS]: wait until there are at least N
 wait_events() {
     _we_i=0
-    while [ "$_we_i" -lt $(( ${4:-10} * 5 )) ]; do
+    while kari_poll _we_i $(( ${4:-10} * 5 )) $((${4:-10} + 60)); do
         [ "$(events "$1" "$2")" -ge "$3" ] && return 0
         sleep 0.2
         _we_i=$((_we_i + 1))
@@ -82,7 +82,7 @@ wait_events() {
     return 1
 }
 # answer NAME: the A answer for NAME (empty when there is none)
-answer() { "$DAG" @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump +time=2 +tries=1 2>/dev/null | grep -E '^[0-9.]+$' | head -1; }
+answer() { "$DAG" @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump +time=${2:-10} +tries=1 2>/dev/null | grep -E '^[0-9.]+$' | head -1; }
 
 # zone NAME ADDR [extra statements] [EXIT_AFTER]: a program zone whose plugin answers ADDR and logs to ev/ADDR
 zone() {
@@ -157,7 +157,7 @@ write_conf
 SERVER_PID=$!
 for z in rl norl plain; do
     i=0
-    while [ "$i" -lt 50 ] && [ -z "$(answer x.$z.example.)" ]; do sleep 0.2; i=$((i + 1)); done
+    while kari_poll i 150 && [ -z "$(answer x.$z.example. 1)" ]; do sleep 0.2; i=$((i + 1)); done
 done
 
 echo "=== 1. The plugins answer ==="
@@ -198,7 +198,7 @@ gone() {
 # answer_is NAME ADDR [SECONDS]: wait until NAME answers ADDR
 answer_is() {
     _a_i=0
-    while [ "$_a_i" -lt $(( ${3:-10} * 2 )) ]; do
+    while kari_poll _a_i $(( ${3:-10} * 2 )) $((${3:-10} + 60)); do
         [ "$(answer "$1")" = "$2" ] && return 0
         sleep 0.5
         _a_i=$((_a_i + 1))
@@ -222,7 +222,7 @@ case "$waits" in
     *) fail "the waits are 1, 2, 4 ... s" "got '$waits'" ;;
 esac
 if [ "$q_starts" -ge 3 ] && [ "$q_starts" -le 6 ]; then pass "a few starts, no loop ($q_starts)"; else fail "a few starts, no loop" "$q_starts starts"; fi
-st=$("$DAG" @127.0.0.1 -p "$PORT" x.quick.example. A +nohexdump +time=2 +tries=1 2>/dev/null | grep -o "status: [A-Z]*")
+st=$("$DAG" @127.0.0.1 -p "$PORT" x.quick.example. A +nohexdump +time=10 +tries=1 2>/dev/null | grep -o "status: [A-Z]*")
 [ "$st" = "status: SERVFAIL" ] && pass "quick.example answers SERVFAIL meanwhile" || fail "quick.example answers SERVFAIL meanwhile" "$st"
 
 echo "=== 6. program-max-failures: the plugin is killed and started again ==="
@@ -329,7 +329,7 @@ ctl_out reconfig
 zones_with_chg 192.0.2.34
 kill -CONT "$SERVER_PID"
 i=0
-while [ "$i" -lt 50 ] && [ "$(grep -c "are not the ones the server loaded" "$TMP_DIR/karidns.log" || true)" -le "$refused0" ]; do sleep 0.2; i=$((i + 1)); done
+while [ "$i" -lt 150 ] && [ "$(grep -c "are not the ones the server loaded" "$TMP_DIR/karidns.log" || true)" -le "$refused0" ]; do sleep 0.2; i=$((i + 1)); done
 if [ "$(grep -c "are not the ones the server loaded" "$TMP_DIR/karidns.log" || true)" -gt "$refused0" ]; then pass "the manager refused the replacement (the file changed again)"; else fail "the manager refused the replacement (the file changed again)"; fi
 zones_with_chg 192.0.2.33
 ctl_out reload chg.example.
@@ -342,7 +342,7 @@ all_pids=""
 for a in 192.0.2.10 192.0.2.11 192.0.2.20 192.0.2.21 192.0.2.33 192.0.2.40; do all_pids="$all_pids $(pid $a)"; done
 kill -TERM "$SERVER_PID" 2>/dev/null
 i=0
-while [ "$i" -lt 50 ] && kill -0 "$SERVER_PID" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+while [ "$i" -lt 150 ] && kill -0 "$SERVER_PID" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
 left=""
 for p in $all_pids; do gone "$p" 5 || left="$left $p"; done
 [ -z "$left" ] && pass "no plugin is left after the server stopped" || fail "no plugin is left after the server stopped" "still running:$left"

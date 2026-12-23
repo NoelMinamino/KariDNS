@@ -282,7 +282,7 @@ PC() { "$KARICTL" -f "$TMP_DIR/pc.conf" "$@" 2>&1; }
 # Q PORT SRC NAME TYPE [dag options]: the status line, flags and the RRs (message ID left out)
 Q() {
     _p=$1; _s=$2; _n=$3; _t=$4; shift 4
-    "$DAG" "$_n" "$_t" @127.0.0.1 -p "$_p" -b "$_s" +nohexdump +time=2 +tries=1 "$@" 2>&1 | sed 's/, id: [0-9]*//' | grep -E 'status:|flags:|[[:space:]]IN[[:space:]]+[A-Z]|EDE:'
+    "$DAG" "$_n" "$_t" @127.0.0.1 -p "$_p" -b "$_s" +nohexdump +time=10 +tries=1 "$@" 2>&1 | sed 's/, id: [0-9]*//' | grep -E 'status:|flags:|[[:space:]]IN[[:space:]]+[A-Z]|EDE:'
 }
 # same answer from P and from S?
 same() {   # same NAME SRC QNAME QTYPE
@@ -291,7 +291,7 @@ same() {   # same NAME SRC QNAME QTYPE
 }
 wait_zone() {   # wait_zone ZONE [SERIAL]: S has the zone
     _i=0
-    while [ $_i -lt 150 ]; do
+    while kari_poll _i 150; do
         SC zonestatus "$1" | grep -Eq "serial=${2:-[1-9][0-9]*}( |\$)" && return 0
         sleep 0.2; _i=$((_i + 1))
     done
@@ -306,7 +306,7 @@ if [ -n "$OLD" ]; then "$OLD" -f "$TMP_DIR/old.conf" > "$TMP_DIR/old.log" 2>&1 &
 "$KARIDNS" -f "$TMP_DIR/p.conf" > "$TMP_DIR/p.log" 2>&1 &
 PID1=$!
 i=0
-while [ $i -lt 50 ]; do Q $PORT1 $SRC_IN www.loc.test A | grep -q '192.0.2.10' && break; sleep 0.1; i=$((i + 1)); done
+while kari_poll i 300; do Q $PORT1 $SRC_IN www.loc.test A +time=1 | grep -q '192.0.2.10' && break; sleep 0.1; i=$((i + 1)); done
 kill -0 "$PID1" 2>/dev/null || { echo "ERROR: P did not start"; cat "$TMP_DIR/p.log"; exit 1; }
 "$KARIDNS" -f "$TMP_DIR/s.conf" > "$TMP_DIR/s.log" 2>&1 &
 PID2=$!
@@ -385,9 +385,9 @@ OUT=$(SC zonestatus out.test)
 expect "S transferred out.test although 127.0.0.1 sees no SOA of it" "$OUT" "serial=3 "
 OUT=$(Q $PORT2 $SRC_IN out.test SOA)
 expect "S: the client in is refused, as on P" "$OUT" "status: REFUSED" "EDE: 18"
-OUT=$("$DAG" out.test SOA @127.0.0.1 -p $PORT2 -b $SRC_IN +nohexdump +time=2 +tries=1 +ednsopt=65153:03$HASH_OUT 2>&1)
+OUT=$("$DAG" out.test SOA @127.0.0.1 -p $PORT2 -b $SRC_IN +nohexdump +time=10 +tries=1 +ednsopt=65153:03$HASH_OUT 2>&1)
 expect "a SOA question with the extension option is answered with the reference SOA (rule 6), whatever the client" "$OUT" "status: NOERROR" "ns1\\.ex\\.out\\.test\\."
-OUT=$("$DAG" out.test SOA @127.0.0.1 -p $PORT2 -b $SRC_IN +nohexdump +time=2 +tries=1 +ednsopt=65153:03deadbeef 2>&1)
+OUT=$("$DAG" out.test SOA @127.0.0.1 -p $PORT2 -b $SRC_IN +nohexdump +time=10 +tries=1 +ednsopt=65153:03deadbeef 2>&1)
 expect "an option for another zone does not unlock it" "$OUT" "status: REFUSED"
 mk_out 4; chmod 644 "$TMP_DIR/out.data"
 sleep 1; touch "$TMP_DIR/out.data"

@@ -81,7 +81,7 @@ start_srv() {
 waitfor() {   # waitfor SECONDS COMMAND...
     w=$1; shift
     i=0
-    while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
+    while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
 state_done() { tail -1 "$ST" 2>/dev/null | grep -q "^END $NZ [0-9a-f]\{8\}\$"; }

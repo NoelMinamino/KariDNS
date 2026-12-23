@@ -114,7 +114,7 @@ if [ "$DAG" = "dig" ]; then
     run_skip "3 consecutive queries via TCP with +keepopen"
 else
     run_check "3 consecutive queries via TCP with +keepopen" \
-        "$DAG @127.0.0.1 -p $PORT example.com A +tcp +keepopen example.com TXT @127.0.0.1 -p $PORT +tcp +keepopen example.com NS @127.0.0.1 -p $PORT +tcp +keepopen +timeout=2" \
+        "$DAG @127.0.0.1 -p $PORT example.com A +tcp +keepopen example.com TXT @127.0.0.1 -p $PORT +tcp +keepopen example.com NS @127.0.0.1 -p $PORT +tcp +keepopen +timeout=10" \
         "v=spf1 mx"
 fi
 
@@ -129,7 +129,7 @@ if [ "$DAG" = "dig" ]; then
     run_skip "batch mode queries via TCP with +keepopen"
 else
     run_check "batch mode queries via TCP with +keepopen" \
-        "$DAG @127.0.0.1 -p $PORT -f $BATCH_FILE +tcp +keepopen +timeout=2" \
+        "$DAG @127.0.0.1 -p $PORT -f $BATCH_FILE +tcp +keepopen +timeout=10" \
         "hostmaster\.example\.com"
 fi
 
@@ -141,7 +141,7 @@ if [ "$DAG" = "dig" ]; then
     run_skip "combined +keepopen and +keepalive over TCP"
 else
     run_check "combined +keepopen and +keepalive over TCP" \
-        "$DAG @127.0.0.1 -p $PORT example.com A +tcp +keepopen +keepalive example.com TXT @127.0.0.1 -p $PORT +tcp +keepopen +keepalive +timeout=2" \
+        "$DAG @127.0.0.1 -p $PORT example.com A +tcp +keepopen +keepalive example.com TXT @127.0.0.1 -p $PORT +tcp +keepopen +keepalive +timeout=10" \
         "(KEEPALIVE: 100|KEEPALIVE)"
 fi
 

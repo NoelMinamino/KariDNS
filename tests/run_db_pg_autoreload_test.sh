@@ -156,9 +156,9 @@ wait_status() {
     done
 }
 check_ans() { got=$(qa "$3"); [ "$got" = "$2" ] && pass "$1" || fail "$1 (got '$got', want '$2')"; }
-dbst() { $KCTL dbstatus "$@" 2>&1; }
+dbst() { $KCTL -t 5 dbstatus "$@" 2>&1; }
 n_auto() { grep -c "\[DB\] batch [0-9]* (auto) sent" "$LOG" 2>/dev/null; }
-wait_dbst() { i=0; while [ $i -lt $(($2 * 10)) ]; do dbst | grep -q -- "$1" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+wait_dbst() { i=0; while kari_poll i $(($2 * 10)) $(($2 + 60)); do dbst | grep -q -- "$1" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 latency() {   # latency DESCRIPTION NAME EXPECTED BOUND_MS
     if wait_ans "$2" "$3" 15000; then
         [ "$WAIT_MS" -le "$4" ] && pass "$1: served after $WAIT_MS ms (bound $4 ms)" || fail "$1: served after $WAIT_MS ms, bound $4 ms"
@@ -176,7 +176,7 @@ tx() { n=$1; shift; eval "printf '%s\n' \"\$*\" >&$((6 + n))"; }
 tx_sync() {   # tx_sync N: wait until the session has run everything sent so far
     TXSEQ=$((${TXSEQ:-0} + 1)); tag="sync$$_$TXSEQ"
     tx "$1" "SELECT '$tag';"
-    i=0; while [ $i -lt 100 ]; do grep -q "$tag" "$T/tx$1.out" 2>/dev/null && return 0; sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ]; do grep -q "$tag" "$T/tx$1.out" 2>/dev/null && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
 tx_close() { eval "exec $((6 + $1))>&-"; }

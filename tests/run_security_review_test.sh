@@ -143,7 +143,7 @@ start_karidns() {   # start_karidns CONF LOG PORT -> pid in $KPID; waits for the
 }
 wait_answer() {   # wait_answer PORT ZONE [SECONDS]
     i=0
-    while [ $i -lt $((${3:-10} * 10)) ]; do
+    while kari_poll i $((${3:-10} * 10)) $((${3:-10} + 60)); do
         ./dag @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump 2>/dev/null | grep -q host && return 0
         sleep 0.1; i=$((i + 1))
     done

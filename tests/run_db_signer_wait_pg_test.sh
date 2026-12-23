@@ -144,21 +144,21 @@ start_server() {
 qa() { ./dag @127.0.0.1 -p $PORT "$1" A +short +nohexdump 2>/dev/null; }
 wait_ans() {   # wait_ans NAME EXPECTED SECONDS
     i=0
-    while [ $i -lt $(($3 * 10)) ]; do
+    while kari_poll i $(($3 * 10)) $(($3 + 60)); do
         [ "$(qa "$1")" = "$2" ] && return 0
         sleep 0.1; i=$((i + 1))
     done
     return 1
 }
 check_ans() { got=$(qa "$3"); [ "$got" = "$2" ] && pass "$1" || fail "$1 (got '$got', want '$2')"; }
-dbst() { $KCTL dbstatus "$@" 2>&1; }
+dbst() { $KCTL -t 5 dbstatus "$@" 2>&1; }
 wait_dbst() {   # wait_dbst PATTERN SECONDS
     i=0
-    while [ $i -lt $(($2 * 10)) ]; do dbst | grep -q -- "$1" && return 0; sleep 0.1; i=$((i + 1)); done
+    while kari_poll i $(($2 * 10)) $(($2 + 60)); do dbst | grep -q -- "$1" && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
 nowait() { ! dbst | grep -q "waiting for the signer"; }
-sfk() { $KCTL store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }   # sfk KEY: a value of `karictl store -k`
+sfk() { $KCTL -t 5 store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }   # sfk KEY: a value of `karictl -t 5 store -k`
 # 0.7 signer-wait with the zone store: a zone of the signer that has no signed version here (new to the Backend) is served as it is, and that is said (a WARNING, dbstatus, the counter)
 check_unsigned() {   # check_unsigned ZONE
     [ "${DB_STORE:-}" = on ] || return 0
@@ -261,7 +261,7 @@ check_ans "...and the signed version keeps serving" "192.0.2.80" www.sg6.test
 conf "signer-wait no;"
 $KCTL reconfig > /dev/null 2>&1
 if wait_ans www.sg6.test 192.0.2.81 10; then pass "signer-wait no, and no change of the database: the held zone is read as it is"; else fail "signer-wait no: the held zone is still held (got '$(qa www.sg6.test)')"; dbst | sed 's/^/         /'; fi
-i=0; while [ $i -lt 50 ] && ! nowait; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && ! nowait; do sleep 0.1; i=$((i + 1)); done
 nowait && pass "...and nothing waits" || { fail "a zone still waits after signer-wait no"; dbst | sed 's/^/         /'; }
 stop_server
 
@@ -341,7 +341,7 @@ if [ "${DB_STORE:-}" = on ]; then
     wait_ans www.sl.test 192.0.2.70 10 && pass "sl.test is served (a copy of its image is in memory)" || fail "sl.test is not served (got '$(qa www.sl.test)')"
     damage_image "$T/store" sl.test && pass "a byte of the image of sl.test was damaged" || fail "no image of sl.test in the segments"
     $KCTL store scrub start 2>&1 | grep -q '^OK' && pass "karictl store scrub start" || fail "karictl store scrub start failed"
-    i=0; while [ $i -lt 300 ] && ! [ "$(sfk store.scrub.bad_images)" -ge 1 ] 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300 && ! [ "$(sfk store.scrub.bad_images)" -ge 1 ] 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     [ "$(sfk store.scrub.bad_images)" -ge 1 ] 2>/dev/null && pass "the scrub found the damaged image (store.scrub.bad_images=$(sfk store.scrub.bad_images))" || fail "the scrub did not find the damage: bad_images='$(sfk store.scrub.bad_images)' passes='$(sfk store.scrub.passes)'"
     check_ans "the copy in memory keeps serving" "192.0.2.70" www.sl.test
     setwww sl.test 192.0.2.71
@@ -355,7 +355,7 @@ if [ "${DB_STORE:-}" = on ]; then
     check_ans "...and sl.test still keeps the version in memory" "192.0.2.70" www.sl.test
     OUT=$($KCTL reload sl.test 2>&1)
     wait_ans www.sl.test 192.0.2.71 8 && pass "karictl reload sl.test (the signer's release): the new version is served" || { fail "reload sl.test: got '$(qa www.sl.test)' ($OUT)"; dbst sl.test | sed 's/^/         /'; }
-    i=0; while [ $i -lt 50 ] && dbst sl.test | grep -q "signer-wait"; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300 && dbst sl.test | grep -q "signer-wait"; do sleep 0.1; i=$((i + 1)); done
     dbst sl.test | grep -q "signer-wait" && { fail "dbstatus sl.test still names signer-wait after the release"; dbst sl.test | sed 's/^/         /'; } || pass "...and dbstatus sl.test has nothing about signer-wait any more"
     stop_server
 fi

@@ -73,7 +73,7 @@ EOF
 mkconf a "store \"$T/store\"; store-threads 2;"
 mkconf n "store none;"
 sf() { $KA store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
-waitfor() { w=$1; shift; i=0; while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+waitfor() { w=$1; shift; i=0; while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 stored_all() { [ "$(sf store.zones.stored)" -ge "$NZ" ] 2>/dev/null && [ "$(sf store.bulk.active)" = 0 ] && [ "$(sf store.bulk.end_pending)" = 0 ]; }
 # start CONF LOG DELAY-MS: the server with the stop of its store made DELAY-MS longer; up when the loader is connected
 start() {

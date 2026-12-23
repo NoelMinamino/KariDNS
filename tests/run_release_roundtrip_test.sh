@@ -128,20 +128,20 @@ api() {   # METHOD PATH [BODY]: the answer in $P/resp.json, the status in API_CO
     fi
 }
 dns_now() {   # NAME TYPE: the short answer on one line, sorted
-    ./dag @127.0.0.1 -p "$PORT" "$1" "$2" +short +nohexdump +time=2 +tries=1 2>&1 | sort | tr '\n' ' ' | sed 's/ $//'
+    ./dag @127.0.0.1 -p "$PORT" "$1" "$2" +short +nohexdump +time=${3:-10} +tries=1 2>&1 | sort | tr '\n' ' ' | sed 's/ $//'
 }
 wait_dns() {   # DESCRIPTION NAME TYPE EXPECTED [SECONDS]
     _i=0; _n=$(( ${5:-20} * 5 ))
-    while [ $_i -lt $_n ]; do
-        _o=$(dns_now "$2" "$3")
+    while kari_poll _i $_n; do
+        _o=$(dns_now "$2" "$3" 1)
         if [ "$_o" = "$4" ]; then ok "$1"; return 0; fi
         sleep 0.2; _i=$((_i + 1))
     done
     bad "$1 (got '$_o', wanted '$4')"; return 1
 }
-serial_dns() { dns_now example.test SOA | awk '{ print $3 }'; }
+serial_dns() { dns_now example.test SOA "${1:-}" | awk '{ print $3 }'; }
 serial_db() { zexport example.test | norm example.test. | awk '$4 == "soa" { print $7 }'; }
-wait_serial() { _i=0; while [ $_i -lt 100 ]; do [ "$(serial_dns)" = "$2" ] && { ok "$1"; return 0; }; sleep 0.2; _i=$((_i + 1)); done; bad "$1 (got '$(serial_dns)')"; return 1; }
+wait_serial() { _i=0; while kari_poll _i 100; do [ "$(serial_dns 1)" = "$2" ] && { ok "$1"; return 0; }; sleep 0.2; _i=$((_i + 1)); done; bad "$1 (got '$(serial_dns)')"; return 1; }
 axfr_vs_export() {   # DESCRIPTION: dag's AXFR and the export of the database, canonically
     ./dag @127.0.0.1 -p "$PORT" example.test AXFR +nohexdump +noall +answer 2> /dev/null | norm . > "$P/axfr.n"
     zexport example.test | norm example.test. > "$P/export.n"
@@ -302,7 +302,7 @@ EOF
     $APP >> "$P/server.log" 2>&1 &
     WEB=$!
     i=0
-    while [ $i -lt 100 ] && ! grep -q "karidns-webadmin [^ ]* started" "$P/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+    while [ $i -lt 150 ] && ! grep -q "karidns-webadmin [^ ]* started" "$P/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
     grep -q "karidns-webadmin [^ ]* started" "$P/server.log" && ok "the API started (pid $WEB)" || { bad "the API did not start" "$(cat "$P/server.log")"; return 1; }
 
     scenario SQLite3 || return 1
@@ -352,7 +352,7 @@ EOF
     "$KARICHECK" zone signed.test "$P/signed.export" > "$P/kc.out" 2>&1 && ok "karicheck accepts the signed zone" || bad "karicheck zone of the signed export" "$(tail -5 "$P/kc.out")"
     if [ $SERVER = 1 ]; then
         i=0; n=0
-        while [ $i -lt 100 ]; do
+        while kari_poll i 100; do
             n=$(./dag @127.0.0.1 -p "$PORT" www.signed.test A +dnssec +noall +answer +nohexdump 2>&1 | grep -c RRSIG)
             [ "$n" -gt 0 ] && break
             sleep 0.5; i=$((i + 1))
@@ -361,14 +361,14 @@ EOF
         ./dag @127.0.0.1 -p "$PORT" signed.test DNSKEY +dnssec +noall +answer +nohexdump 2>&1 | grep -q DNSKEY && ok "the DNSKEY RRset is served" || bad "no DNSKEY in the answer"
     fi
     kill -TERM "$SG" 2>/dev/null
-    i=0; while [ $i -lt 100 ] && kari_alive "$SG"; do sleep 0.2; i=$((i + 1)); done
+    i=0; while [ $i -lt 150 ] && kari_alive "$SG"; do sleep 0.2; i=$((i + 1)); done
     if kari_alive "$SG"; then bad "the signer did not stop after SIGTERM"; kill -KILL "$SG" 2>/dev/null; else wait "$SG" 2>/dev/null; [ $? = 0 ] && ok "the signer stops on SIGTERM with status 0" || bad "the signer stopped with a status"; fi
     SG=""
     grep -q "unexpected error\|Unhandled\|TypeError" "$P/signer.log" && bad "the signer logged an unexpected error" "$(grep 'unexpected error\|Unhandled\|TypeError' "$P/signer.log" | head -3)" || ok "no unexpected error in the signer's log"
 }
 
 logs_clean() {
-    [ -n "$WEB" ] && { kill -TERM "$WEB" 2>/dev/null; i=0; while [ $i -lt 100 ] && kari_alive "$WEB"; do sleep 0.1; i=$((i + 1)); done; kari_alive "$WEB" && { bad "the API did not stop after SIGTERM" "$(kari_log_tail "$P/server.log")
+    [ -n "$WEB" ] && { kill -TERM "$WEB" 2>/dev/null; i=0; while kari_poll i 300 && kari_alive "$WEB"; do sleep 0.1; i=$((i + 1)); done; kari_alive "$WEB" && { bad "the API did not stop after SIGTERM" "$(kari_log_tail "$P/server.log")
 $(kari_proc_line "$WEB")"; kill -KILL "$WEB" 2>/dev/null; } || ok "the API stops on SIGTERM"; WEB=""; }
     grep -q "(a bug)" "$P/server.log" && bad "row level security refused what the API had allowed" "$(grep '(a bug)' "$P/server.log" | head -3)" || ok "the API never logged a disagreement with the database"
     grep -Eq '^[^ ]+ error ' "$P/server.log" && bad "the API logged an error" "$(grep ' error ' "$P/server.log" | head -3)" || ok "the API logged no error"
@@ -459,7 +459,7 @@ EOF
     rm -f "$P/web/server.pid"
     as_pg sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$P/web/server.pid" $APP >> "$P/server.log" 2>&1 &
     i=0
-    while [ $i -lt 100 ] && ! grep -q "karidns-webadmin [^ ]* started" "$P/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+    while [ $i -lt 150 ] && ! grep -q "karidns-webadmin [^ ]* started" "$P/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
     WEB=$(cat "$P/web/server.pid" 2>/dev/null)
     grep -q "karidns-webadmin [^ ]* started" "$P/server.log" && ok "the API started (pid $WEB)" || { bad "the API did not start" "$(cat "$P/server.log")"; return 1; }
 

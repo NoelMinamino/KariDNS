@@ -77,12 +77,12 @@ wait_grep() { # PATTERN FILE [SECONDS]
 }
 wait_more() { # FILE LINES [SECONDS] : the file has more than LINES lines
     _i=0
-    while [ $_i -lt "${3:-10}" ]; do [ "$(lines_of "$1")" -gt "$2" ] && return 0; sleep 1; _i=$((_i + 1)); done
+    while kari_poll _i "${3:-10}" $((${3:-10} + 30)); do [ "$(lines_of "$1")" -gt "$2" ] && return 0; sleep 1; _i=$((_i + 1)); done
     return 1
 }
 wait_up() { # PORT [SECONDS] : the server answers
     _i=0
-    while [ $_i -lt "${2:-15}" ]; do
+    while kari_poll _i "${2:-15}" $((${2:-15} + 30)); do
         "$DAG" @127.0.0.1 -p "$1" pri.test SOA +short +nohexdump +time=1 +tries=1 2>/dev/null | grep -q "^[^;]" && return 0
         sleep 1; _i=$((_i + 1))
     done
@@ -98,7 +98,7 @@ stop() { kari_kill_tree "$1"; PIDS=$(echo "$PIDS" | sed "s/ $1\$//; s/ $1 / /");
 ctl() { n=$1; shift; "$KARICTL" -s "$W/$n.sock" -f "$W/ctl.conf" "$@" 2>&1; }
 ctl_wait() { # NAME : the control channel answers (it is opened after the privileges are dropped)
     _i=0
-    while [ $_i -lt 15 ]; do ctl "$1" status | grep -q "^version:" && return 0; sleep 1; _i=$((_i + 1)); done
+    while kari_poll _i 30; do ctl "$1" -t 5 status | grep -q "^version:" && return 0; sleep 1; _i=$((_i + 1)); done
     return 1
 }
 ctlblock() { printf 'control-channel { socket "%s/%s.sock"; algorithm hmac-sha256; secret "%s"; };\n' "$W" "$1" "$SECRET"; }
@@ -110,7 +110,7 @@ size_of() { _sz=$(wc -c 2>/dev/null < "$1" | tr -d ' '); echo "${_sz:-0}"; }
 lines_of() { _ln=$(wc -l 2>/dev/null < "$1" | tr -d ' '); echo "${_ln:-0}"; }
 query() { # query PORT NAME [dag args]
     _p=$1; _n=$2; shift 2
-    "$DAG" @127.0.0.1 -p "$_p" "$_n" A +short +nohexdump +time=1 +tries=1 "$@" >/dev/null 2>&1
+    "$DAG" @127.0.0.1 -p "$_p" "$_n" A +short +nohexdump +time=10 +tries=1 "$@" >/dev/null 2>&1
 }
 
 zone "$W/pri.zone" pri.test 1
@@ -227,9 +227,9 @@ ctl c1 reload > "$W/reload_bad.out"
 grep -q "ERROR" "$W/reload_bad.out" && pass "R: a configuration error is reported by karictl reload" || { fail "R: reload of a bad configuration did not fail"; cat "$W/reload_bad.out"; }
 cp "$W/c1.conf.good" "$W/c1.conf"
 # a TSIG request with a key the server does not know (category security, info)
-"$DAG" @127.0.0.1 -p $P1 www.pri.test A -y hmac-sha256:nokey:c2VjcmV0c2VjcmV0 +time=1 +tries=1 +nohexdump >/dev/null 2>&1
+"$DAG" @127.0.0.1 -p $P1 www.pri.test A -y hmac-sha256:nokey:c2VjcmV0c2VjcmV0 +time=10 +tries=1 +nohexdump >/dev/null 2>&1
 # wait for the secondary's failed transfer and the NOTIFY failure over TCP
-wait_grep "AXFR" "$LG/xfer.log" 15 || true
+wait_grep "Failed to transfer zone sec.test" "$LG/xfer.log" 30 || true   # (the refused connect can take seconds: FreeBSD limits the resets of the host)
 wait_grep "TSIG" "$LG/sec.log" 5 || true
 
 # config.log: iso8601-utc, category and severity
@@ -381,7 +381,7 @@ echo "key \"ro\" { algorithm hmac-sha256; secret \"$ROSECRET\"; };" > "$W/ro.con
 chmod 600 "$W/tr.conf" "$W/ro.conf"
 ctlk() { _k=$1; _n=$2; shift 2; "$KARICTL" -s "$W/$_n.sock" -f "$W/$_k.conf" "$@" 2>&1; }
 refused() { # NAME PORT : a query that no zone answers (REFUSED: a query-errors line at debug 3)
-    "$DAG" @127.0.0.1 -p "$2" "$1" A +short +nohexdump +time=1 +tries=1 >/dev/null 2>&1
+    "$DAG" @127.0.0.1 -p "$2" "$1" A +short +nohexdump +time=10 +tries=1 >/dev/null 2>&1
 }
 cat > "$W/d1.conf" <<EOF
 options { port $P1; bind-address { 127.0.0.1; }; pid-file "none"; directory "$DD"; $USER_OPT };
@@ -523,7 +523,7 @@ wait_grep "query: $M2. IN A" "$W/s2.log" 10 && pass "S: without it the stderr co
 if [ -z "$SYSLOGS" ]; then
     echo "SKIP: S: no system log file to read"
 else
-    _i=0; while [ $_i -lt 10 ] && ! grep -q "$M2" $SYSLOGS 2>/dev/null; do sleep 1; _i=$((_i + 1)); done
+    _i=0; while [ $_i -lt 30 ] && ! grep -q "$M2" $SYSLOGS 2>/dev/null; do sleep 1; _i=$((_i + 1)); done
     if grep -q "$M2" $SYSLOGS 2>/dev/null; then
         pass "S: without KARIDNS_NOSYSLOG the line reaches the system log"
         grep -q "$M1" $SYSLOGS 2>/dev/null && fail "S: with KARIDNS_NOSYSLOG=1 the line reached the system log" || pass "S: with KARIDNS_NOSYSLOG=1 nothing reached the system log"

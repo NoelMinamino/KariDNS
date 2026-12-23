@@ -107,7 +107,7 @@ run_not_check "+nocookie sends no cookie" "$DAG @127.0.0.1 -p ${DEAD_PORT} examp
 run_check "+bufsize changes the advertised size" "$DAG @127.0.0.1 -p ${DEAD_PORT} example.com A +bufsize=4096 +qr +timeout=1" "udp: 4096"
 # ANY (0.7): RD=0 unless +[no]recurse / +[no]rdflag is given before or after the type, and TCP, as dig from BIND main
 # (fce5bf80, 2026-11-24; dig 9.20.31 and earlier still set RD on ANY, so these RD checks are dag only).  A TCP query to the
-# dead port fails with "connect to ... failed", a UDP one with "communications error".
+# dead port fails with "connect to ... failed" (or "connection to ... timed out", when the host holds its resets back), a UDP one with "communications error".
 if [ "$DAG" != "dig" ]; then
     Q=";; flags:[^;]*; QUERY: 1"
     run_not_check "ANY sends RD=0" "$DAG @127.0.0.1 -p ${DEAD_PORT} example.com ANY +qr +timeout=1 +tries=1" ";; flags:[^;]* rd[ ;]" "$Q"
@@ -116,7 +116,7 @@ if [ "$DAG" != "dig" ]; then
     run_check "+rec after ANY sets RD" "$DAG @127.0.0.1 -p ${DEAD_PORT} example.com ANY +rec +qr +timeout=1 +tries=1" ";; flags: rd[ ;]"
     run_check "+rdflag sets RD on ANY" "$DAG @127.0.0.1 -p ${DEAD_PORT} -t ANY example.com +rdflag +qr +timeout=1 +tries=1" ";; flags: rd[ ;]"
     run_check "A keeps RD=1" "$DAG @127.0.0.1 -p ${DEAD_PORT} example.com A +qr +timeout=1 +tries=1" ";; flags: rd[ ;]"
-    run_check "TYPE255 goes over TCP" "$DAG @127.0.0.1 -p ${DEAD_PORT} -t TYPE255 example.com +timeout=1 +tries=1" "connect to 127\.0\.0\.1#${DEAD_PORT} failed"
+    run_check "TYPE255 goes over TCP" "$DAG @127.0.0.1 -p ${DEAD_PORT} -t TYPE255 example.com +timeout=1 +tries=1" "(connect to 127\.0\.0\.1#${DEAD_PORT} failed|connection to 127\.0\.0\.1#${DEAD_PORT} timed out)"
     run_check "ANY +notcp stays on UDP" "$DAG @127.0.0.1 -p ${DEAD_PORT} example.com ANY +notcp +timeout=1 +tries=1" "communications error to 127\.0\.0\.1#${DEAD_PORT}"
     run_check "--hex keeps the packet's RD bit" "$DAG @127.0.0.1 -p ${DEAD_PORT} --hex=123401000001000000000000076578616d706c6503636f6d0000010001 +udp +qr +timeout=1 +tries=1" ";; flags: rd[ ;]"
 fi
@@ -186,7 +186,7 @@ if [ "$DAG" != "dig" ]; then
     # TSIG and SIG(0) conflict
     run_check "TSIG and SIG(0) exclusivity error" "$DAG @127.0.0.1 -p ${DEAD_PORT} example.com A +tsig=hmac-sha256:key:c2Vj +sig0 +timeout=1" "cannot be combined"
     # Invalid port in @server#port
-    run_check "Invalid port in @server#port warning" "$DAG @127.0.0.1#99999 example.com A +timeout=1" "warning: invalid port"
+    run_check "Invalid port in @server#port warning" "$DAG @127.0.0.1#99999 example.com A +timeout=10" "warning: invalid port"
 fi
 
 # Out-of-range ports with -p

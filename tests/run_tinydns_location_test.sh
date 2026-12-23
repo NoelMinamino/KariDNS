@@ -187,7 +187,7 @@ run_check "karicheck conf" "$KARICHECK conf $TMP_DIR/karidns.conf" "is valid"
 echo "=== Starting KariDNS on port $PORT ==="
 $KARIDNS -f "$TMP_DIR/karidns.conf" > "$TMP_DIR/karidns.log" 2>&1 &
 SERVER_PID=$!
-sleep 1
+kari_wait_port "$PORT" 15 || true
 
 if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     echo "ERROR: KariDNS failed to start. Logs:"

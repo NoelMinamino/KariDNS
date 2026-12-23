@@ -73,7 +73,7 @@ zone() { # zone FILE ORIGIN [extra record] [extra record]
 ctl() { # ctl DIR SOCKET COMMAND : karictl run from DIR with a relative socket name and configuration
     ( cd "$1" && "$KARICTL" -s "$2" -f etc/ctl.conf "$3" 2>&1 )
 }
-ans() { "$DAG" "@127.0.0.1" -p "$1" "$2" "${3:-A}" +short +nohexdump +time=2 +tries=1 2>&1; }
+ans() { "$DAG" "@127.0.0.1" -p "$1" "$2" "${3:-A}" +short +nohexdump +time=${4:-10} +tries=1 2>&1; }
 wait_gone() { # wait_gone PID SECONDS
     _i=0
     while [ $_i -lt $(($2 * 5)) ]; do kill -0 "$1" 2>/dev/null || return 0; sleep 0.2; _i=$((_i + 1)); done
@@ -81,7 +81,7 @@ wait_gone() { # wait_gone PID SECONDS
 }
 wait_ans() { # wait_ans PORT NAME EXPECTED SECONDS
     _i=0
-    while [ $_i -lt $(($4 * 5)) ]; do [ "$(ans "$1" "$2")" = "$3" ] && return 0; sleep 0.2; _i=$((_i + 1)); done
+    while kari_poll _i $(($4 * 5)) $(($4 + 60)); do [ "$(ans "$1" "$2" A 1)" = "$3" ] && return 0; sleep 0.2; _i=$((_i + 1)); done
     return 1
 }
 
@@ -137,7 +137,7 @@ HAVE_RECV=0
 if command -v perl >/dev/null 2>&1 && [ -f "$DIR/mock_dnstap_receiver.pl" ]; then
     ( cd "$DEEP/dirrel" && exec perl "$DIR/mock_dnstap_receiver.pl" --socket ds.sock --output dnstap.out --max-frames 4 --timeout 60 ) > "$W/recv.out" 2>&1 &
     RECV_PID=$!
-    i=0; while [ $i -lt 50 ] && [ ! -S "$DEEP/dirrel/ds.sock" ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && [ ! -S "$DEEP/dirrel/ds.sock" ]; do sleep 0.1; i=$((i + 1)); done
     if [ -S "$DEEP/dirrel/ds.sock" ]; then HAVE_RECV=1; else fail "the mock dnstap receiver did not start"; fi
 fi
 ( cd "$DEEP" && "$KARIDNS" -c etc/s2.conf ) > "$W/s2.out" 2>&1
@@ -154,7 +154,7 @@ OUT=$(ctl "$DEEP" dirrel/k2.sock status); RC=$?
 if [ $RC -eq 0 ] && [ -n "$OUT" ]; then pass "karictl status through the control socket below directory"; else fail "karictl status k2 (rc=$RC): $(echo "$OUT" | head -3)"; fi
 if [ $HAVE_RECV -eq 1 ]; then
     ans "$P2" www.two.test > /dev/null
-    i=0; while [ $i -lt 100 ] && ! grep -q "type=AUTH_RESPONSE" "$DEEP/dirrel/dnstap.out" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+    i=0; while [ $i -lt 150 ] && ! grep -q "type=AUTH_RESPONSE" "$DEEP/dirrel/dnstap.out" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
     if grep -q "type=AUTH_QUERY" "$DEEP/dirrel/dnstap.out" 2>/dev/null && grep -q "type=AUTH_RESPONSE" "$DEEP/dirrel/dnstap.out" 2>/dev/null; then
         pass "the daemon connected to the relative dnstap socket (query and response frames received)"
     else

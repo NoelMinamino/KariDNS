@@ -105,8 +105,8 @@ EOF
     env "${3:-KARIDNS_TEST_WORKER_KEVENT_FAIL}=$2" "$KARIDNS" -f "$T/karidns.conf" > "$LOG" 2>&1 &
     SERVER_PID=$!
     i=0
-    while [ $i -lt 150 ]; do
-        ctl status >/dev/null 2>&1 && return 0
+    while kari_poll i 150; do
+        ctl -t 5 status >/dev/null 2>&1 && return 0
         kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.2
         i=$((i + 1))
@@ -244,7 +244,7 @@ echo "== G: 1 worker, its kevent() fails twice 3 s into its loop and the first n
 if start 1 0:nokq:3000; then
     # (an idle worker sleeps in kevent() without a timeout: queries every 0.5 s wake it, and the switch fails its waits from 3 s on)
     i=0
-    while [ $i -lt 40 ] && ! grep -qF "$NEW_KQ" "$LOG"; do perl "$CLIENT" udp "$PORT" 4 1 > /dev/null; sleep 0.5; i=$((i + 1)); done
+    while kari_poll i 60 && ! grep -qF "$NEW_KQ" "$LOG"; do perl "$CLIENT" udp "$PORT" 4 1 > /dev/null; sleep 0.5; i=$((i + 1)); done
     if wait_log "$NEW_KQ" 5 && grep -qF "[Backend] worker 0: cannot make a new kqueue: " "$LOG"; then
         ok "G: the kqueue() that failed is logged, and the next rebuild made one: $(grep -F "cannot make a new kqueue" "$LOG" | head -1 | sed 's/^.*\[Backend\]/[Backend]/' | cut -c1-100)"
     else

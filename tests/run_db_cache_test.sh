@@ -147,7 +147,7 @@ echo "$out" | grep -qi "error" && fail "karictl reconfig: $out" || pass "karictl
 LP=$(pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | head -1)
 if [ -n "$LP" ]; then
     kill -9 "$LP"
-    i=0; while [ $i -lt 100 ]; do NLP=$(pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | head -1); [ -n "$NLP" ] && [ "$NLP" != "$LP" ] && break; sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ]; do NLP=$(pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | head -1); [ -n "$NLP" ] && [ "$NLP" != "$LP" ] && break; sleep 0.1; i=$((i + 1)); done
     sleep 3                                      # the new loader compares its zones with the Backend's inventory: zones out of memory are not sent again
 else
     fail "no loader process"
@@ -173,7 +173,7 @@ if [ "${DB_STORE:-}" = on ]; then
     MAXRES=$(sed -n 's/.* resident=\([0-9]*\) retired=\([0-9]*\).*/\1/p' "$T/samples" | awk '{ if ($1 > m) m = $1 } END { print m + 0 }')
     [ "$NS" -gt 20 ] && [ "$MAXRES" -le $((LIMIT + SLACK)) ] && pass "the limit holds for the zones in memory: at most $MAXRES bytes resident under a limit of $LIMIT (slack $SLACK; resident + retired reached $MAXUSED)" || fail "the largest resident was $MAXRES bytes, limit $LIMIT + slack $SLACK ($NS samples)"
     RET=""; t=0
-    while [ $t -lt 150 ]; do RET=$($KCTL dbstatus 2>/dev/null | grep '^cache:' | sed -n 's/.* retired=\([0-9]*\).*/\1/p' | tail -1); [ "$RET" = "0" ] && break; sleep 0.2; t=$((t + 1)); done
+    while kari_poll t 150; do RET=$($KCTL -t 5 dbstatus 2>/dev/null | grep '^cache:' | sed -n 's/.* retired=\([0-9]*\).*/\1/p' | tail -1); [ "$RET" = "0" ] && break; sleep 0.2; t=$((t + 1)); done
     [ "$RET" = "0" ] && pass "the retired bytes were all freed after the load" || fail "retired=${RET:-?} 30 s after the load"
 else
     [ "$NS" -gt 20 ] && [ "$MAXUSED" -le $((LIMIT + SLACK)) ] && pass "the limit holds: at most $MAXUSED bytes under a limit of $LIMIT (slack $SLACK)" || fail "the largest use was $MAXUSED bytes, limit $LIMIT + slack $SLACK ($NS samples)"
@@ -188,7 +188,7 @@ ALLQ=$((TOTAL + 2 * NZ))
 [ "${MISS:-$ALLQ}" -lt $((ALLQ / 2)) ] && pass "the miss rate is $((MISS * 100 / ALLQ))% of $ALLQ queries (the zones that are asked for stay in memory)" || fail "misses $MISS of $ALLQ queries"
 [ "${PINNED:-0}" -gt 0 ] && pass "the pinned zone is in memory ($PINNED bytes)" || fail "no pinned bytes"
 # the pinned zone answers without a wait
-ans=$(./dag @127.0.0.1 -p "$PORT" h0.z0600.test A +short +nohexdump +time=2 +tries=1 2>/dev/null | head -1)
+ans=$(./dag @127.0.0.1 -p "$PORT" h0.z0600.test A +short +nohexdump +time=10 +tries=1 2>/dev/null | head -1)
 [ "$ans" = "10.1.0.1" ] && pass "the pinned zone answers" || fail "the pinned zone answered '$ans'"
 if grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$T/srv.log" 2>/dev/null; then fail "sanitizer report in the server log"; fi
 

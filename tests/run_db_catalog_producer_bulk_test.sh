@@ -70,11 +70,11 @@ chmod 600 "$T/karictl.conf"
 SRV=$!
 kari_wait_port $PORT 20 || { fail "the server does not answer"; exit 1; }
 ./karictl -c "$T/karictl.conf" trace 1 > /dev/null 2>&1       # (the loader's lines of debug level 1 are logged)
-count_members() { ./dag @127.0.0.1 -p $PORT cat.test AXFR +nohexdump +noall +answer +time=60 +tries=1 2>/dev/null | awk '$4 == "PTR" && $1 ~ /\.zones\.cat\.test\.$/ && $1 !~ /^coo\./ { n++ } END { print n + 0 }'; }
+count_members() { ./dag @127.0.0.1 -p $PORT cat.test AXFR +nohexdump +noall +answer +time=${1:-60} +tries=1 2>/dev/null | awk '$4 == "PTR" && $1 ~ /\.zones\.cat\.test\.$/ && $1 !~ /^coo\./ { n++ } END { print n + 0 }'; }
 reads() { grep -c "catalog producer 'cat.test.*read, " "$T/s.log"; }
 
 echo "== $N members come at once ($STORE store)"
-i=0; while [ $i -lt 100 ] && ! ./dag @127.0.0.1 -p $PORT cat.test SOA +short +time=3 +tries=1 2>/dev/null | grep -q .; do sleep 0.2; i=$((i + 1)); done
+i=0; while kari_poll i 150 && ! ./dag @127.0.0.1 -p $PORT cat.test SOA +short +time=3 +tries=1 2>/dev/null | grep -q .; do sleep 0.2; i=$((i + 1)); done
 sleep 6                                       # (the version the catalog was made with at the start is older than the bound of 5 s: nothing is put off before the import)
 R0=$(reads)
 T0=$(date +%s)
@@ -83,7 +83,7 @@ INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT
 T1=$(date +%s)
 LIMIT=$((120 + N / 1000))
 i=0; GOT=0
-while [ $i -lt $LIMIT ]; do GOT=$(count_members); [ "$GOT" = "$N" ] && break; sleep 1; i=$((i + 1)); done
+while kari_poll i $LIMIT $(($LIMIT + 30)); do GOT=$(count_members 10); [ "$GOT" = "$N" ] && break; sleep 1; i=$((i + 1)); done
 T2=$(date +%s)
 [ "$GOT" = "$N" ] && pass "the catalog lists all $N members ($((T2 - T1)) s after the insert, the insert took $((T1 - T0)) s)" || fail "the catalog lists $GOT of $N members after $LIMIT s"
 sleep 7                                       # (a change that was put off, and the 5 s bound after it)

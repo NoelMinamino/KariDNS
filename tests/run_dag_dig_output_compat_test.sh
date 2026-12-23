@@ -111,7 +111,7 @@ if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     echo "FAIL: karidns did not start"; cat "$TMP_DIR/karidns.log"; exit 1
 fi
 
-S="@127.0.0.1 -p $PORT"
+S="@127.0.0.1 -p $PORT +time=10"
 K="-y hmac-sha256:k1:$SECRET"
 OUT="$TMP_DIR/out.txt"
 FAILED=0

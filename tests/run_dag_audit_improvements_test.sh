@@ -102,12 +102,12 @@ kari_wait_tcp_port "$MOCK_TLS_PORT" || true
 if [ "$IS_DIG" -eq 1 ]; then
     # BIND 9 dig outputs ";; communications error to ...: end of file" or "TLS error" or connection failure
     run_check "P2-1: Opportunistic TLS handshake failure output (dig)" \
-        "\"$DAG\" @127.0.0.1 -p $MOCK_TLS_PORT example.com A +tls +timeout=2 +tries=1" \
+        "\"$DAG\" @127.0.0.1 -p $MOCK_TLS_PORT example.com A +tls +timeout=10 +tries=1" \
         "(communications error to 127\.0\.0\.1#$MOCK_TLS_PORT|connection refused|no servers could be reached|TLS error)"
 else
     # KariDNS dag outputs explicit handshake diagnostics: ";; TLS handshake with ... failed: <reason>"
     run_check "P2-1: Opportunistic TLS handshake failure output (dag)" \
-        "\"$DAG\" @127.0.0.1 -p $MOCK_TLS_PORT example.com A +tls +timeout=2 +tries=1" \
+        "\"$DAG\" @127.0.0.1 -p $MOCK_TLS_PORT example.com A +tls +timeout=10 +tries=1" \
         ";; TLS handshake with 127\.0\.0\.1#$MOCK_TLS_PORT failed"
 fi
 
@@ -125,12 +125,12 @@ LONG_NAME=$(perl -e 'print "a" x 520')
 if [ "$IS_DIG" -eq 1 ]; then
     # BIND 9 dig rejects names exceeding 255 bytes with "name too long" without crashing
     run_check "P3-2: Long domain with +search skips gracefully without crash (dig)" \
-        "\"$DAG\" @127.0.0.1 \"$LONG_NAME\" A +search +domain=example.local +timeout=1 +tries=1" \
+        "\"$DAG\" @127.0.0.1 \"$LONG_NAME\" A +search +domain=example.local +timeout=10 +tries=1" \
         "(too long|name too long)"
 else
     # KariDNS dag skips oversized candidates with a warning and exits cleanly without crashing
     run_check "P3-2: Long domain with +search skips gracefully without crash (dag)" \
-        "\"$DAG\" @127.0.0.1 \"$LONG_NAME\" A +search +domain=example.local +timeout=1 +tries=1" \
+        "\"$DAG\" @127.0.0.1 \"$LONG_NAME\" A +search +domain=example.local +timeout=10 +tries=1" \
         ";; warning: search-list candidate exceeds maximum buffer size, skipping"
 fi
 

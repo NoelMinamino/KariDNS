@@ -76,7 +76,7 @@ ctl() { n=$1; shift; "$KARICTL" -s "$W/$n.sock" -f "$W/ctl.conf" "$@" 2>&1; }
 control() { echo "control-channel { socket \"$W/$1.sock\"; algorithm hmac-sha256; secret \"$SECRET\"; };"; }
 wait_up() { # wait_up PORT ZONE
     _wi=0
-    while [ $_wi -lt 200 ]; do
+    while kari_poll _wi 200; do
         [ -n "$("$DAG" @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=1 +tries=1 2>/dev/null | grep hostmaster)" ] && return 0
         sleep 0.1; _wi=$((_wi + 1))
     done
@@ -183,7 +183,7 @@ none "A9: the reload: no line at warning or above" "$W/bad"
 n_e=$(wc -l < "$W/s.log")
 e_ctl=$(ctl s retransfer s07.example.test)
 _ei=0
-while [ $_ei -lt 200 ]; do
+while kari_poll _ei 200; do
     tail -n +$((n_e + 1)) "$W/s.log" > "$W/s.loge"
     grep -q "^xfer-in: info: \[AXFR\] Failed to connect to 127.0.0.1 port $DEAD for zone s07.example.test" "$W/s.loge" \
         && grep -q "Successfully transferred zone s07.example.test" "$W/s.loge" && break

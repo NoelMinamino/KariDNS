@@ -59,7 +59,7 @@ events() { _ev_n=$(grep -c "^$2 [0-9]* $1\$" "$TMP_DIR/ev/$1" 2>/dev/null || tru
 # wait_events NAME WHAT N [SECONDS]: wait until there are at least N
 wait_events() {
     _we_i=0
-    while [ "$_we_i" -lt $(( ${4:-10} * 5 )) ]; do
+    while kari_poll _we_i $(( ${4:-10} * 5 )) $((${4:-10} + 60)); do
         [ "$(events "$1" "$2")" -ge "$3" ] && return 0
         sleep 0.2
         _we_i=$((_we_i + 1))
