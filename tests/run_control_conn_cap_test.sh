@@ -73,7 +73,7 @@ kari_wait_tcp_port "$PORT" 15 || fail "the server did not start"
 kari_wait_answer "$DAG" "$PORT" cap.test 15 || fail "the server does not answer"
 i=0
 until "$KARICTL" -c "$W/karictl.conf" -t 5 status > "$W/ctl.txt" 2>&1; do
-    i=$((i + 1)); [ "$i" -lt 50 ] || { cat "$W/ctl.txt"; fail "karictl status does not work before the test"; }
+    i=$((i + 1)); kari_poll i 50 || { cat "$W/ctl.txt"; fail "karictl status does not work before the test"; }
     sleep 0.2
 done
 echo "[OK] server up, karictl status works"
@@ -83,7 +83,7 @@ perl "$DIR/lib_ctl_hold.pl" --sock "$W/ctl.sock" --secret "$SECRET" --hold "$CAP
 HOLD_PID=$!
 i=0
 while [ ! -f "$W/hold.txt" ]; do
-    i=$((i + 1)); [ "$i" -lt 300 ] || { cat "$W/hold.err"; fail "the holder did not report within 60 s"; }
+    i=$((i + 1)); kari_poll i 300 || { cat "$W/hold.err"; fail "the holder did not report within 60 s"; }
     kill -0 "$HOLD_PID" 2>/dev/null || { cat "$W/hold.err"; fail "the holder ended without a report"; }
     sleep 0.2
 done
@@ -111,7 +111,7 @@ E=$(cat "$W/hold.txt.end" 2>/dev/null || echo "no report")
 echo "[OK] all $CAP held connections were still open when step 2 ended"
 i=0
 until "$KARICTL" -c "$W/karictl.conf" -t 5 status > "$W/ctl.txt" 2>&1; do
-    i=$((i + 1)); [ "$i" -lt 50 ] || { cat "$W/ctl.txt"; fail "karictl status does not work after the held connections were closed"; }
+    i=$((i + 1)); kari_poll i 50 || { cat "$W/ctl.txt"; fail "karictl status does not work after the held connections were closed"; }
     sleep 0.2
 done
 echo "[OK] karictl status works again once the held connections are closed"

@@ -127,7 +127,7 @@ soa_serial() {
 # wait_serial <port> <serial> <seconds>
 wait_serial() {
     i=0
-    while [ "$i" -lt $(($3 * 5)) ]; do
+    while kari_poll i $(($3 * 5)) $(($3 + 60)); do
         [ "$(soa_serial "$1" +timeout=1)" = "$2" ] && return 0
         sleep 0.2
         i=$((i + 1))
@@ -179,7 +179,7 @@ while :; do
     grep -q "status: SERVFAIL" "$W/q.txt" && break
     grep -q "status: NOERROR" "$W/q.txt" || fail "unexpected answer while waiting for expiry"
     i=$((i + 1))
-    [ "$i" -lt 100 ] || fail "zone did not expire within 20 s of the primary's shutdown"
+    kari_poll i 100 || fail "zone did not expire within 20 s of the primary's shutdown"
     sleep 0.2
 done
 T3=$(date +%s)
@@ -214,7 +214,7 @@ while :; do
     grep -q "^; EDE: 3 " "$W/q.txt" && break
     grep -q "status: NOERROR" "$W/q.txt" && ! grep -q "^; EDE:" "$W/q.txt" || fail "serve-stale: unexpected answer while waiting for its expiry"
     i=$((i + 1))
-    [ "$i" -lt 100 ] || fail "serve-stale: zone did not expire within 20 s of the first secondary's expiry"
+    kari_poll i 100 || fail "serve-stale: zone did not expire within 20 s of the first secondary's expiry"
     sleep 0.2
 done
 grep -q "status: NOERROR" "$W/q.txt" && grep -q "flags: qr aa;" "$W/q.txt" &&

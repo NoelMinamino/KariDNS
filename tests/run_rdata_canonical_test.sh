@@ -77,7 +77,7 @@ EOF
 SERVER_PID=$!
 i=0
 until "$DAG" @127.0.0.1 -p $PORT case.test SOA +short +time=1 +tries=1 2>/dev/null | grep -q hostmaster; do
-    i=$((i + 1)); [ $i -lt 50 ] || fail "server did not start"; sleep 0.2
+    i=$((i + 1)); kari_poll i 50 || fail "server did not start"; sleep 0.2
 done
 
 D="$DAG @127.0.0.1 -p $PORT +nohexdump +time=10 +tries=1"

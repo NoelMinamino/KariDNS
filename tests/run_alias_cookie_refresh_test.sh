@@ -105,7 +105,7 @@ q() {
 }
 wait_value() {   # wait_value NAME TYPE PATTERN SECONDS
     i=0
-    while [ $i -lt $(($4 * 10)) ]; do
+    while kari_poll i $(($4 * 10)) $(($4 + 60)); do
         q "$1" "$2" | grep -q -- "$3" && return 0
         sleep 0.1; i=$((i + 1))
     done
@@ -115,7 +115,7 @@ count() { grep -c -- "$2" "$1" 2>/dev/null || true; }
 # never_value NAME TYPE PATTERN SECONDS: the answer never matches PATTERN in the window (a check that something must not happen)
 never_value() {
     i=0
-    while [ $i -lt $(($4 * 5)) ]; do
+    while kari_poll i $(($4 * 5)) $(($4 + 60)); do
         a=$(q "$1" "$2")
         case $a in *"$3"*) echo "$a"; return 1 ;; esac
         sleep 0.2; i=$((i + 1))
@@ -133,7 +133,7 @@ conf_file
 PID_K=$!
 PIDS="$PIDS $PID_K"
 i=0
-while [ $i -lt 200 ]; do
+while kari_poll i 200; do
     case $(q ck.test SOA) in 'NOERROR|'*) break ;; esac
     kill -0 "$PID_K" 2>/dev/null || break
     sleep 0.1; i=$((i + 1))
@@ -147,7 +147,7 @@ check "the addresses of the target" "NOERROR|a.ck.test. IN A 192.0.2.10;a.ck.tes
 if kari_wait_log "$T/k.log" "resolver 127.0.0.1:$P_CK sends DNS cookies" 10; then pass "the server logs that the resolver sends cookies"; else fail "no 'sends DNS cookies' line"; tail -5 "$T/k.log"; fi
 check "... once" "1" "$(count "$T/k.log" "resolver 127.0.0.1:$P_CK sends DNS cookies")"
 # the mock writes one line per query it got; the alias thread asks for A and AAAA of each target in its own time: wait (bounded) for 4 queries
-i=0; while [ "$(count "$T/ck.cookies" ' udp ')" -lt 4 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(count "$T/ck.cookies" ' udp ')" -lt 4 ] && kari_poll i 100; do sleep 0.1; i=$((i + 1)); done
 n_q=$(count "$T/ck.cookies" ' udp ')
 n_nocc=$(count "$T/ck.cookies" ' cc=- ')
 [ "$n_q" -ge 4 ] && [ "$n_nocc" = 0 ] && pass "every query carries a client cookie ($n_q queries)" || { fail "queries without a client cookie: $n_nocc of $n_q (want 0 of at least 4)"; cat "$T/ck.cookies"; }

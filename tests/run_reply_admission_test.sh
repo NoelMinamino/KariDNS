@@ -114,7 +114,7 @@ run() {
     SERVER_PID=$!
     unset KARIDNS_TEST_REPLY_ADMIT
     i=0
-    while [ $i -lt 100 ]; do
+    while kari_poll i 100; do
         ctl ipcstats >/dev/null 2>&1 && break
         kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.2
@@ -128,7 +128,7 @@ $(tail -5 "$LOG")"; stop_server; return 1; fi
     #  totals and the per-worker lines of one read, e.g. a late async task, would make the sums differ from the totals for a moment)
     _adm() { printf '%s\n' "$1" | grep -E '^ipc\.worker\.(admit|async|reply)\.|^ipcworker\.[0-9]+\.(admit_|async_dropped|reply_dropped)'; }   # (only these lines: other counters may move)
     SNAP=$(ctl ipcstats 2>/dev/null); _sn=0
-    while [ $_sn -lt 150 ]; do _s2=$(ctl ipcstats 2>/dev/null); [ "$(_adm "$_s2")" = "$(_adm "$SNAP")" ] && break; SNAP=$_s2; _sn=$((_sn + 1)); sleep 0.2; done
+    while kari_poll _sn 150; do _s2=$(ctl ipcstats 2>/dev/null); [ "$(_adm "$_s2")" = "$(_adm "$SNAP")" ] && break; SNAP=$_s2; _sn=$((_sn + 1)); sleep 0.2; done
     PAUSED=$(snapv ipc.worker.admit.paused); STALE=$(snapv ipc.worker.admit.dropped_stale); FULL=$(snapv ipc.worker.reply.dropped_full)
     PMS=$(snapv ipc.worker.admit.paused_ms); ALATE=$(snapv ipc.worker.async.dropped_late); ABEHIND=$(snapv ipc.worker.async.dropped_behind)
     echo "  $1: $OUT; worker.admit.paused=$PAUSED paused_ms=$PMS dropped_stale=$STALE worker.reply.dropped_full=$FULL async.dropped_late=$ALATE async.dropped_behind=$ABEHIND"

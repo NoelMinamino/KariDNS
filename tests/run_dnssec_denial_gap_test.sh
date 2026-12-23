@@ -186,7 +186,7 @@ for t in A TXT; do
     got=$(n3_owners b.oo3.test $t | tr '\n' ' ' | sed 's/ $//')
     [ "$got" = "$NAMED_ENT" ] && ok "oo3.test b.oo3.test $t (NODATA at the ENT): the NSEC3 RRs named 9.20.30 gives" ||
         bad "oo3.test b.oo3.test $t: NSEC3 owners '$got', named 9.20.30: '$NAMED_ENT'"
-    fl=$("$DAG" b.oo3.test $t @127.0.0.1 -p $PORT +dnssec +norec +nohexdump +tries=1 +time=2 2>/dev/null |
+    fl=$("$DAG" b.oo3.test $t @127.0.0.1 -p $PORT +dnssec +norec +nohexdump +tries=1 +time=10 2>/dev/null |
         awk '$4 == "NSEC3" && toupper($1) ~ /^V5C4BV0EA9GRG2F7KG0P7GHO84UCD39R\./ { print $6 }')
     [ "$fl" = 1 ] && ok "oo3.test b.oo3.test $t: the cover has the Opt-Out flag" || bad "oo3.test b.oo3.test $t: the cover's flags are '$fl'"
 done

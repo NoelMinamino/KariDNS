@@ -112,7 +112,7 @@ field() {   # field LINE-PREFIX KEY: the number after KEY= on the first dbstatus
 waitfor() {   # waitfor SECONDS COMMAND...
     w=$1; shift
     i=0
-    while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
+    while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
 idle() { [ "$(field fetchq in_flight)" = "0" ] && [ "$(field fetchq places)" = "0" ] && [ "$(field fetchq queued)" = "0" ] && [ "$(field cache room_waiting)" = "0" ]; }
@@ -214,7 +214,7 @@ stop_srv
 echo "== reloads while the requests wait: nothing is lost, nothing is left behind"
 conf ""
 start_srv
-( n=0; while [ $n -lt 8 ]; do
+( n=0; while kari_poll n 8; do
       case $((n % 4)) in
           0) conf "fetch-concurrency 3;" ;;
           1) conf "fetch-concurrency 2; fetch-rate 200;" ;;

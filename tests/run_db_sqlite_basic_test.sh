@@ -215,7 +215,7 @@ dbst | grep -q ", 1 failed in the loader" && pass "dbstatus: the loader failure 
 sqlite3 "$T/db/z.db" "DELETE FROM records WHERE name = 'bad.db2.test'"
 P3=$(loader_pid)
 kill -9 "$P3"
-i=0; while [ $i -lt 300 ]; do dbst db2.test | grep -q "status applied$" && break; sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300; do dbst db2.test | grep -q "status applied$" && break; sleep 0.1; i=$((i + 1)); done
 dbst db2.test | grep -q "serial 20, status applied$" && pass "dbstatus db2.test: applied again after the fix" || { fail "db2.test is still not applied"; dbst db2.test | sed 's/^/         /'; }
 
 # ================================================================ serial 0
@@ -224,7 +224,7 @@ echo "== SOA serial 0: loaded with a warning, once"
 printf '$ORIGIN zero.test.\n$TTL 300\n@ SOA ns1.zero.test. host.zero.test. 0 3600 600 86400 300\n@ NS ns1\nns1 A 192.0.2.4\nwww A 192.0.2.40\n' > "$T/z/zero.test.zone"
 ./tests/db/zone2sql --dialect sqlite3 "$T/z/zero.test.zone" 2>/dev/null | sqlite3 "$T/db/z.db"
 $KCTL reload > "$T/reload0.out" 2>&1
-i=0; while [ $i -lt 300 ]; do [ "$(ans www.zero.test A)" = "192.0.2.40" ] && break; sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300; do [ "$(ans www.zero.test A)" = "192.0.2.40" ] && break; sleep 0.1; i=$((i + 1)); done
 check_ans "www.zero.test A is served" "192.0.2.40" www.zero.test A
 ans zero.test SOA | grep -q "^ns1.zero.test. host.zero.test. 0 3600 600 86400 300$" && pass "zero.test is served with SOA serial 0" || fail "zero.test SOA: $(ans zero.test SOA)"
 dbst zero.test | grep -q "serial 0, status applied" && pass "dbstatus zero.test: serial 0, applied" || { fail "dbstatus zero.test"; dbst zero.test | sed 's/^/         /'; }

@@ -141,7 +141,7 @@ asked() { "$T/dbquery" -p "$1" -t 3 "$2" "$3" > /dev/null 2>&1; }
 for z in tagz.test tdz.test; do
     printf '%s. SOA p\n' "$z" > "$T/soa.list"
     j=0
-    while [ $j -lt 100 ]; do
+    while kari_poll j 100; do
         asked "$PC" "$T/soa.list" "$T/soa.c"
         h=$(head -1 "$T/soa.c" | cut -f2); [ -n "$h" ] && [ "$h" != TIMEOUT ] && [ "$(printf '%s' "$h" | cut -c8)" = "0" ] && [ "$(printf '%s' "$h" | cut -c13-16)" != "0000" ] && break
         sleep 0.2; j=$((j + 1))
@@ -262,7 +262,7 @@ sq "UPDATE karidns_record_tags SET location_tag = 'wan' WHERE record_id = (SELEC
 ALOG=$(./karictl -c "$T/karictl.conf" reload 2>&1)
 printf '%s\n' "$ALOG" | grep -q "^OK reloaded" && pass "karictl reload: $ALOG" || fail "karictl reload: $ALOG"
 j=0
-while [ $j -lt 60 ]; do
+while kari_poll j 60; do
     [ "$(DAGB -b 127.0.0.4 mail.tagz.test A)" = "192.0.2.11" ] && break
     sleep 0.2; j=$((j + 1))
 done

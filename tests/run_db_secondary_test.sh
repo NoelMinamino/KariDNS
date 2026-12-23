@@ -172,7 +172,7 @@ EOF
 ans() { $DAG "$@" +short +nohexdump 2>/dev/null; }
 wait_ans() {   # wait_ans EXPECTED QNAME QTYPE [SECONDS]: S answers EXPECTED within SECONDS (default 15)
     i=0; max=$(( ${4:-15} * 10 ))
-    while [ $i -lt $max ]; do
+    while kari_poll i $max; do
         [ "$(ans "$2" "$3")" = "$1" ] && return 0
         sleep 0.1; i=$((i + 1))
     done
@@ -181,7 +181,7 @@ wait_ans() {   # wait_ans EXPECTED QNAME QTYPE [SECONDS]: S answers EXPECTED wit
 rcode() { $DAG "$1" SOA +nohexdump 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
 wait_rcode() {   # wait_rcode WANT ZONE [SECONDS]
     i=0; max=$(( ${3:-15} * 10 ))
-    while [ $i -lt $max ]; do
+    while kari_poll i $max; do
         [ "$(rcode "$2")" = "$1" ] && return 0
         sleep 0.1; i=$((i + 1))
     done
@@ -263,7 +263,7 @@ printf '%s\n' "$OUT" | grep -q "serial 1[1-9], status applied" && pass "dbstatus
 
 echo "== karictl retransfer"
 $KCTL retransfer slv.test 2>&1 | grep -q "^OK" && pass "karictl retransfer slv.test is accepted" || fail "karictl retransfer slv.test"
-i=0; while [ $i -lt 300 ] && [ "$(transfers slv.test)" != "AXFR=2 IXFR=1" ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && [ "$(transfers slv.test)" != "AXFR=2 IXFR=1" ]; do sleep 0.1; i=$((i + 1)); done
 [ "$(transfers slv.test)" = "AXFR=2 IXFR=1" ] && pass "slv.test was transferred again (AXFR=2)" || fail "retransfer: '$(transfers slv.test)'"
 $KCTL retransfer flip.test 2>&1 | grep -q "primary zone" && pass "karictl retransfer of a database primary zone says it is one" || fail "karictl retransfer flip.test (NATIVE)"
 
@@ -278,7 +278,7 @@ printf '%s\n' "$OUT" | grep -q "^OK" && pass "karictl reload recon.test: $OUT" |
 if wait_ans 192.0.2.32 www.recon.test A 15; then pass "recon.test is transferred from P2 now (www 192.0.2.32)"; else fail "recon.test still has the old data"; grep recon "$T/s.log" | tail -4 | sed 's/^/         /'; fi
 dbst recon.test | grep -q "masters 127.0.0.1 port $PM2" && pass "dbstatus shows the new master" || fail "dbstatus after the master change"
 $KCTL reload plain.test > /dev/null 2>&1
-i=0; while [ $i -lt 300 ]; do dbst plain.test | grep -q "masters 127.0.0.1 port $PM1, 127.0.0.1 port $PM2, TSIG key 'xfr'" && break; sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300; do dbst plain.test | grep -q "masters 127.0.0.1 port $PM1, 127.0.0.1 port $PM2, TSIG key 'xfr'" && break; sleep 0.1; i=$((i + 1)); done
 dbst plain.test | grep -q "masters 127.0.0.1 port $PM1, 127.0.0.1 port $PM2, TSIG key 'xfr'" && pass "a list of masters and a new key are taken over (plain.test)" || { fail "plain.test settings after the edit"; dbst plain.test | sed 's/^/         /'; }
 [ "$(ans www.plain.test A)" = "192.0.2.11" ] && pass "plain.test keeps answering" || fail "plain.test lost its data"
 
@@ -299,7 +299,7 @@ sq "UPDATE domains SET type = 'SLAVE', master = '127.0.0.1:$PM1' WHERE name = 'f
 $KCTL reload flop.test > /dev/null 2>&1
 # every answer while it changes is the old data or the new one (the secondary starts with the primary's data), and the masters' AXFR of serial 100 is taken
 gap=0; got=0; seen=""; i=0
-while [ $i -lt 200 ]; do
+while kari_poll i 200; do
     a=$(ans www.flop.test A)
     case "$a" in
         192.0.2.52) ;;

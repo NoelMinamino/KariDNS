@@ -114,13 +114,13 @@ EOF
 chown -R "$BU" "$T/bind"
 su -m "$BU" -c "exec '$NAMED' -f -c '$T/bind/named.conf'" > "$T/named.log" 2>&1 &
 BND=$!
-bans() { ./dag @127.0.0.2 -p $PB "$1" A +short +nohexdump +time=10 +tries=1 2>/dev/null; }
-bst() { ./dag @127.0.0.2 -p $PB "$1" A +nohexdump +time=10 +tries=1 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
+bans() { ./dag @127.0.0.2 -p $PB "$1" A +short +nohexdump +time=${2:-10} +tries=1 2>/dev/null; }
+bst() { ./dag @127.0.0.2 -p $PB "$1" A +nohexdump +time=${2:-10} +tries=1 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
 wait_ans() {   # wait_ans NAME ADDRESS [SECONDS]
-    i=0; while [ $i -lt $((${3:-30} * 5)) ]; do [ "$(bans "$1")" = "$2" ] && return 0; sleep 0.2; i=$((i + 1)); done; return 1
+    i=0; while kari_poll i $((${3:-30} * 5)) $((${3:-30} + 60)); do [ "$(bans "$1" 1)" = "$2" ] && return 0; sleep 0.2; i=$((i + 1)); done; return 1
 }
 wait_gone() {   # wait_gone NAME [SECONDS]: no zone of that name any more (REFUSED)
-    i=0; while [ $i -lt $((${2:-30} * 5)) ]; do [ "$(bst "$1")" = REFUSED ] && return 0; sleep 0.2; i=$((i + 1)); done; return 1
+    i=0; while kari_poll i $((${2:-30} * 5)) $((${2:-30} + 60)); do [ "$(bst "$1" 1)" = REFUSED ] && return 0; sleep 0.2; i=$((i + 1)); done; return 1
 }
 echo "== a BIND secondary takes the catalog of karidns"
 wait_ans www.m1.test 192.0.2.41 40 && pass "BIND made m1.test from the catalog and transferred it from karidns" || fail "www.m1.test from BIND: '$(bans www.m1.test)'"

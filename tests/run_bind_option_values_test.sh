@@ -212,7 +212,7 @@ start() { # start NAME: runs $W/NAME.conf
 }
 wait_up() { # wait_up PORT
     _i=0
-    while [ $_i -lt 100 ]; do
+    while kari_poll _i 100; do
         "$DAG" @127.0.0.1 -p "$1" ex.test SOA +short +nohexdump +time=1 +tries=1 >/dev/null 2>&1 && return 0
         sleep 0.2
         _i=$((_i + 1))
@@ -221,7 +221,7 @@ wait_up() { # wait_up PORT
 }
 d() { # d PORT args...: dag against the server
     _p=$1; shift
-    "$DAG" @127.0.0.1 -p "$_p" "$@" +nohexdump +time=10 +tries=1 2>&1
+    "$DAG" @127.0.0.1 -p "$_p" "$@" +nohexdump +time=${dt:-10} +tries=1 2>&1
 }
 
 # server 1: CHAOS texts, the zone limits and serial-update-method, dynamic update with a key
@@ -356,7 +356,7 @@ EOF
         PIDS="$PIDS $S7"
         _i=0
         # wait for the exact answer or the refusal line (not for a "192" anywhere in the output: an error text can hold it)
-        while [ $_i -lt 60 ] && ! grep -q "not installed after XFR" "$W/s7.log" && [ "$(d $P7 www.ex.test A +nocookie +short 2>/dev/null)" != "192.0.2.80" ]; do sleep 0.5; _i=$((_i + 1)); done
+        while kari_poll _i 60 && ! grep -q "not installed after XFR" "$W/s7.log" && [ "$(dt=1; d $P7 www.ex.test A +nocookie +short 2>/dev/null)" != "192.0.2.80" ]; do sleep 0.5; _i=$((_i + 1)); done
         case "$lim" in
         "max-records 6;"*)
             [ "$(d $P7 www.ex.test A +nocookie +short)" = "192.0.2.80" ] && pass "a limit that the zone fits ('$lim'): the transfer is installed" || fail "secondary with room: www not served: $(tail -5 "$W/s7.log")" ;;

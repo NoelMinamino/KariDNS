@@ -85,7 +85,7 @@ start_server() {
     "$KARIDNS" -f "${CONF:-$TMP_DIR/karidns.conf}" > "$TMP_DIR/karidns.log" 2>&1 &
     SERVER_PID=$!
     i=0
-    while [ $i -lt 50 ]; do
+    while kari_poll i 50; do
         "$DAG" @127.0.0.1 -p "$PORT" www.example.test A +time=1 +tries=1 +nohexdump 2>/dev/null | grep -q "status: NOERROR" && return 0
         sleep 0.1; i=$((i + 1))
     done
@@ -94,7 +94,7 @@ start_server() {
 
 wait_for() { # $1 = file, $2 = pattern, $3 = seconds; queries meanwhile so frames keep flowing
     i=0
-    while [ $i -lt $(($3 * 5)) ]; do
+    while kari_poll i $(($3 * 5)) $(($3 + 60)); do
         grep -q "$2" "$1" 2>/dev/null && return 0
         "$DAG" @127.0.0.1 -p "$PORT" www.example.test A +time=1 +tries=1 +nohexdump > /dev/null 2>&1
         sleep 0.2; i=$((i + 1))
@@ -170,7 +170,7 @@ flood() { # $1 = queries, sent without waiting for the answers, from one socket
 status_num() { ctl status | sed -n "s/^$1: \([0-9][0-9]*\)$/\1/p"; }
 wait_status() { # $1 = status line, $2 = seconds; floods meanwhile so that frames keep flowing
     i=0
-    while [ $i -lt $(($2 * 2)) ]; do
+    while kari_poll i $(($2 * 2)) $(($2 + 60)); do
         ctl status | grep -qx "$1" && return 0
         flood 200; sleep 0.5; i=$((i + 1))
     done
@@ -181,10 +181,10 @@ start_server || fail "server did not answer (loss test)"
 # the Backend connects to the collector after its workers start, so an answered query does not mean connected yet: wait for the state
 # (no flood meanwhile: the collector stalls after its first frames, and the loss below is counted from here)
 i=0
-while [ $i -lt 120 ] && ! ctl status | grep -qx "dnstap connected: yes"; do sleep 0.25; i=$((i + 1)); done
+while kari_poll i 120 && ! ctl status | grep -qx "dnstap connected: yes"; do sleep 0.25; i=$((i + 1)); done
 ctl status | grep -qx "dnstap connected: yes" && pass "status: dnstap connected: yes" || fail "status: $(ctl status | grep '^dnstap')"
 i=0; full=0
-while [ $i -lt 40 ]; do
+while kari_poll i 40; do
     flood 2000
     full=$(status_num "dnstap dropped (queue full)")
     [ "${full:-0}" -gt 0 ] && break
@@ -202,7 +202,7 @@ grep -q "\[dnstap\] [0-9]* messages dropped, the queue was full" "$TMP_DIR/karid
 # (connection #2 accepted, a reconnect counted, connected again) together, flooding meanwhile so that frames keep flowing
 reconnected() { grep -q "connection #2" "$TMP_DIR/cap5.log" && [ "$(status_num "dnstap reconnects")" -ge 1 ] && ctl status | grep -qx "dnstap connected: yes"; }
 i=0
-while [ $i -lt 60 ] && ! reconnected; do flood 200; sleep 0.5; i=$((i + 1)); done
+while kari_poll i 60 && ! reconnected; do flood 200; sleep 0.5; i=$((i + 1)); done
 if reconnected; then
     pass "status: reconnected after the stall (dnstap reconnects: $(status_num "dnstap reconnects"))"
 else

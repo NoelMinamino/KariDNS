@@ -107,11 +107,11 @@ wait_listen() { # PORT [SECONDS]: something listens on the port (a perl mock nee
     while [ $_i -lt $((${2:-20} * 5)) ]; do sockstat -4 -l -p "$1" 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.2; _i=$((_i + 1)); done
     return 1
 }
-dag_soa() { "$DAG" @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=10 +tries=1 2>/dev/null; }
-serial_of() { dag_soa "$1" "$2" | awk '{print $3}'; }
+dag_soa() { "$DAG" @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=${3:-10} +tries=1 2>/dev/null; }
+serial_of() { dag_soa "$1" "$2" "${3:-}" | awk '{print $3}'; }
 wait_serial() { # PORT ZONE SERIAL [SECONDS]
     _i=0
-    while [ $_i -lt "${4:-20}" ]; do [ "$(serial_of "$1" "$2")" = "$3" ] && return 0; sleep 1; _i=$((_i + 1)); done
+    while kari_poll _i "${4:-20}" $((${4:-20} + 30)); do [ "$(serial_of "$1" "$2" 1)" = "$3" ] && return 0; sleep 1; _i=$((_i + 1)); done
     return 1
 }
 zone() { # zone FILE ORIGIN SERIAL [REFRESH RETRY EXPIRE]
@@ -449,7 +449,7 @@ else
     i=0
     sv_soa() { kari_soa_status "$DAG" "$SV" vz.test 1 -b "$1" | awk '$2 ~ /^[0-9]+$/ { print $2 }'; }   # (the serial, nothing for a lost try or no SOA)
     want=$(kari_soa_status "$DAG" "$PV" vz.test 10 -b 127.0.0.2 | awk '$2 ~ /^[0-9]+$/ { print $2 }')   # 8: the UPDATE of V5 raised 7 (read until an answer comes)
-    while [ $i -lt 30 ] && [ "$(sv_soa 127.0.0.2)" != "$want" ]; do sleep 1; i=$((i + 1)); done
+    while kari_poll i 30 && [ "$(sv_soa 127.0.0.2)" != "$want" ]; do sleep 1; i=$((i + 1)); done
     if [ -n "$want" ] && [ "$(sv_soa 127.0.0.2)" = "$want" ]; then pass "V9: a secondary's view key signs its transfer: view sv1 (key vk = va's secret, source 127.0.0.2) has vz.test serial $want"
     else fail "V9: view sv1 did not transfer vz.test"; fi
     sleep 3
@@ -615,7 +615,7 @@ if [ "$(cnt "$W/sinkc.log" "$(cp_of 9)" tcp)" -ge 1 ] && [ "$(cnt "$W/sinkc.log"
     else fail "C9: during the stalls: c1 NOTIFYs=$(cnt "$W/sinkc.log" "$(cp_of 1)" tcp), query answer='$out'"; fi
 else fail "C9: the stalling receivers were not asked"; cat "$W/sinkc.log"; fi
 i=0
-while [ $i -lt 45 ] && ! { grep -q "zone 'c9.test.': NOTIFY to 127.0.0.1 port $(cp_of 9) over TCP failed: timed out\$" "$W/pc1.log" &&
+while kari_poll i 45 && ! { grep -q "zone 'c9.test.': NOTIFY to 127.0.0.1 port $(cp_of 9) over TCP failed: timed out\$" "$W/pc1.log" &&
                             grep -q "zone 'c10.test.': NOTIFY to 127.0.0.1 port $(cp_of 10) over TCP failed: timed out\$" "$W/pc1.log"; }; do sleep 1; i=$((i + 1)); done
 if [ "$i" -lt 45 ] && [ "$i" -ge 5 ]; then pass "C10: a peer that never answers, and one that sends 3 octets of its answer, are given up after the 15 s of BIND's TCP timeout (both attempts, ~$i s more)"
 else fail "C10: the stalled exchanges ended after $i more seconds (expected 5..44) or not at all"; grep -E "c9.test|c10.test" "$W/pc1.log"; fi

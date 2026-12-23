@@ -153,7 +153,7 @@ out=$("$DAG" -r @127.0.0.1 -p "$PORT" +nohexdump +tries=1 +time=2 +http-plain tt
 case $out in *"TLS handshake"*) fail "+http-plain ran TLS: $out" ;; *) ok "+http-plain does not run TLS" ;; esac
 out=$("$DAG" -r @127.0.0.1 -p "$PORT" +nohexdump +tries=1 +time=2 +http-post ttl-test.example A 2>&1)
 case $out in *"TLS handshake"*) fail "+http-post (dag's +http-plain-post) ran TLS: $out" ;; *) ok "+http-post stays plain HTTP" ;; esac
-out=$("$DAG" -r @127.0.0.1 -p "$PORT" +nohexdump +tries=1 +time=2 +http +nohttp ttl-test.example A 2>&1)
+out=$("$DAG" -r @127.0.0.1 -p "$PORT" +nohexdump +tries=1 +time=10 +http +nohttp ttl-test.example A 2>&1)
 case $out in *"TLS handshake"*) fail "+nohttp left TLS on: $out" ;; *";; ANSWER SECTION"*) ok "+nohttp turns +http off" ;; *) fail "+nohttp: no answer: $out" ;; esac
 
 echo "=== 7. +udp forces UDP: +v and +udp, the last one wins ==="

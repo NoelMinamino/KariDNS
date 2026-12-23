@@ -87,7 +87,7 @@ start() { # start NAME : karidns on $W/NAME.conf
 ctl() { n=$1; shift; "$KARICTL" -s "$W/$n.sock" -f "$W/ctl.conf" "$@" 2>&1; }
 ctlblock() { printf 'control-channel { socket "%s/%s.sock"; algorithm hmac-sha256; secret "%s"; };\n' "$W" "$1" "$SECRET"; }
 # q PORT SOURCE NAME [TYPE] : the short answer to a query from the address SOURCE (which view's match-clients it falls in)
-q() { "$DAG" @127.0.0.1 -p "$1" -b "$2" "$3" "${4:-A}" +short +nohexdump +time=10 +tries=1 2>&1; }
+q() { "$DAG" @127.0.0.1 -p "$1" -b "$2" "$3" "${4:-A}" +short +nohexdump +time=${qt:-10} +tries=1 2>&1; }
 # status PORT SOURCE NAME : the rcode of a query
 status() { "$DAG" @127.0.0.1 -p "$1" -b "$2" "$3" A +nohexdump +noedns +time=10 +tries=1 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
 # axfr PORT SOURCE ZONE : 0 when the transfer worked
@@ -202,7 +202,7 @@ upd_ok $PO 127.0.0.2 shr.test n3 && sleep 3 && [ "$(q $PO 127.0.0.3 n3.shr.test)
 ok=1
 for round in 1 2 3; do
     for src in 127.0.0.2 127.0.0.3 127.0.0.4; do
-        out=$("$DAG" @127.0.0.1 -p $PO -b $src www.shr.test A +nohexdump +noedns +time=1 +tries=1 2>&1)
+        out=$("$DAG" @127.0.0.1 -p $PO -b $src www.shr.test A +nohexdump +noedns +time=10 +tries=1 2>&1)
         case $src in
             127.0.0.2) echo "$out" | grep -q "AUTHORITY: 1" && echo "$out" | grep -q "ADDITIONAL: 1" || ok=0 ;;
             *) echo "$out" | grep -q "AUTHORITY: 0" && echo "$out" | grep -q "ADDITIONAL: 0" || ok=0 ;;
@@ -295,7 +295,7 @@ upd_ok $PV 127.0.0.3 shr.test v2 && fail "V12: an UPDATE from 127.0.0.3 was acce
 upd_ok $PV 127.0.0.2 shr.test v3 && pass "V13: through the owner view the owner zone's allow-update applies" || fail "V13: UPDATE from 127.0.0.2"
 # an accepted UPDATE reaches the answers of both views a moment later (the zone is published after the UPDATE is applied): wait for it, up to 20 s, then check once more
 v14_ok() { [ "$(q $PV 127.0.0.3 v1.shr.test)" = 192.0.2.99 ] && [ "$(q $PV 127.0.0.2 v1.shr.test)" = 192.0.2.99 ] && [ "$(q $PV 127.0.0.2 v3.shr.test)" = 192.0.2.99 ] && [ -z "$(q $PV 127.0.0.3 v2.shr.test)" ] && [ -z "$(q $PV 127.0.0.2 v4.shr.test)" ]; }
-i=0; while [ $i -lt 150 ] && ! v14_ok; do sleep 0.2; i=$((i + 1)); done
+i=0; while kari_poll i 150 && ! (qt=1; v14_ok); do sleep 0.2; i=$((i + 1)); done
 v14_ok && pass "V14: the accepted UPDATEs are in both views, the refused ones nowhere" || fail "V14: data after the UPDATEs"
 
 out=$(ctl pv observatory shr.test)

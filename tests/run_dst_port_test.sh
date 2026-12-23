@@ -136,7 +136,7 @@ kari_wait_answer "$DAG" "$PP" s.test. || true
 kari_wait_answer "$DAG" "$PQ" t.test. || true
 "$KARIDNS" -f "$W/s.conf" > "$W/s.log" 2>&1 & PIDS="$PIDS $!"
 soa() { "$DAG" @127.0.0.1 -p "$PS" "$1" SOA +short +nohexdump +time=${2:-10} +tries=1 2>/dev/null | awk '{print $3}'; }
-i=0; while [ $i -lt 30 ] && { [ "$(soa s.test 1)" != 7 ] || [ "$(soa t.test 1)" != 9 ]; }; do sleep 1; i=$((i + 1)); done
+i=0; while kari_poll i 30 && { [ "$(soa s.test 1)" != 7 ] || [ "$(soa t.test 1)" != 9 ]; }; do sleep 1; i=$((i + 1)); done
 [ "$(soa s.test)" = 7 ] && pass "D6: primaries { 127.0.0.1; } with no port: s.test was transferred from options { port } ($PP)" || fail "D6: s.test serial '$(soa s.test)' (expected 7)"
 [ "$(soa t.test)" = 9 ] && pass "D7: primaries { 127.0.0.1 port $PQ; }: the element's own port wins; t.test was transferred from $PQ" || fail "D7: t.test serial '$(soa t.test)' (expected 9)"
 
@@ -153,7 +153,7 @@ out=$("$KARICHECK" conf "$W/f.conf" 2>&1); rc=$?
 
 perl "$DIR/mock_dns_server.pl" --port "$PF" --host 127.0.0.1 > "$W/mockf1.log" 2>&1 & PIDS="$PIDS $!"
 "$KARIDNS" -f "$W/f.conf" > "$W/f.log" 2>&1 & PIDS="$PIDS $!"
-i=0; while [ $i -lt 30 ] && ! "$DAG" @127.0.0.1 -p "$PG" x.a.ttl.test A +nohexdump +time=1 +tries=1 2>/dev/null | grep -q "status: NOERROR"; do sleep 1; i=$((i + 1)); done
+i=0; while kari_poll i 30 && ! "$DAG" @127.0.0.1 -p "$PG" x.a.ttl.test A +nohexdump +time=1 +tries=1 2>/dev/null | grep -q "status: NOERROR"; do sleep 1; i=$((i + 1)); done
 fq() { "$DAG" @127.0.0.1 -p "$PG" "$1" A +nohexdump +time=3 +tries=1 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
 [ "$(fq x.a.ttl.test)" = NOERROR ] && pass "D9: forwarders { 127.0.0.1; } with no port: the query went to options { port } ($PF), not to 53" || fail "D9: x.a.ttl.test got '$(fq x.a.ttl.test)'"
 [ "$(fq x.b.ttl.test)" = SERVFAIL ] && [ "$(fq x.c.ttl.test)" = SERVFAIL ] && pass "D10/D11: the other two zones do not use options { port } (nothing listens on $PF2 and $PF3 yet)" || fail "D10/D11: b='$(fq x.b.ttl.test)' c='$(fq x.c.ttl.test)' before their upstreams are up (expected SERVFAIL)"

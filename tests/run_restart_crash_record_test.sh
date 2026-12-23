@@ -56,11 +56,11 @@ EOC
 }
 chmod 644 "$T/ex.zone"
 ctl() { "$ROOT/karictl" -t 10 -s "$T/ctl.sock" -f "$T/ctl.conf" "$@" 2>&1; }
-answers() { [ "$("$ROOT/dag" @127.0.0.1 -p "$PORT" www.example.test A +short +time=10 +tries=1 2>/dev/null)" = 192.0.2.10 ]; }
-wait_answers() { _wa=0; while [ $_wa -lt 300 ]; do answers && return 0; sleep 0.1; _wa=$((_wa + 1)); done; return 1; }
+answers() { [ "$("$ROOT/dag" @127.0.0.1 -p "$PORT" www.example.test A +short +time=${1:-10} +tries=1 2>/dev/null)" = 192.0.2.10 ]; }
+wait_answers() { _wa=0; while kari_poll _wa 300; do answers 1 && return 0; sleep 0.1; _wa=$((_wa + 1)); done; return 1; }
 # kid NAME [MANAGER]: the PID of the child whose first thread has that name
 kid() { for _k in $(pgrep -P "${2:-$SRV}"); do procstat -t "$_k" 2>/dev/null | awk 'NR > 1 { print $4 }' | grep -qx -- "$1" && { echo "$_k"; return 0; }; done; return 1; }
-wait_kid() { _wk=0; while [ $_wk -lt 300 ]; do kid "$@" && return 0; sleep 0.1; _wk=$((_wk + 1)); done; return 1; }
+wait_kid() { _wk=0; while kari_poll _wk 300; do kid "$@" && return 0; sleep 0.1; _wk=$((_wk + 1)); done; return 1; }
 starts() { grep -c "Starting KariDNS" "$LOG"; }
 starts_are() { [ "$(starts)" = "$1" ]; }
 start() { LOG=$1; "$KARIDNS" -f -c "$T/k.conf" > "$LOG" 2>&1 & SRV=$!; wait_answers && wait_kid kd-router1 > /dev/null; }

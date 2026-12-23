@@ -90,7 +90,7 @@ EOF
 "$KARIDNS" -c "$T/a.conf" -f > "$T/srv.log" 2>&1 &
 SRV=$!
 kari_wait_log "$T/srv.log" "a manifest pass starts" 60 || { fail "the first pass did not start"; exit 1; }
-i=0; while [ $i -lt 300 ]; do $KA dbstatus 2>/dev/null | grep -q '^lookup of names.*ready=yes' && break; sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300; do $KA dbstatus 2>/dev/null | grep -q '^lookup of names.*ready=yes' && break; sleep 0.1; i=$((i + 1)); done
 [ $i -lt 300 ] || { fail "the lookup of names is not ready"; exit 1; }
 
 # one A query for z<i>.test, i = 1..N, all sent at once from SRC, and the ones without an answer sent again (twice at most: a burst can lose a few in the loopback

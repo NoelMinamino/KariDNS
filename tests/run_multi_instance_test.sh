@@ -201,7 +201,7 @@ echo -n "Triggering AXFR transfer on Slave (Port $PORT2 from Port $PORT1) ... "
 # Poll Slave until AXFR is received and served
 TRANSFER_OK=0
 for i in $(seq 1 20); do
-    SLAVE_WWW=$("$DAG" @127.0.0.1 -p "$PORT2" www.transfer.example.com A +short 2>&1 || true)
+    SLAVE_WWW=$("$DAG" @127.0.0.1 -p "$PORT2" www.transfer.example.com A +short +time=1 +tries=1 2>&1 || true)
     if [ "$SLAVE_WWW" = "192.0.2.10" ]; then
         TRANSFER_OK=1
         break
@@ -265,7 +265,7 @@ echo -n "Triggering retransfer on Slave and verifying updated zone response ... 
 
 UPDATE_OK=0
 for i in $(seq 1 20); do
-    SLAVE_UPDATED_WWW=$("$DAG" @127.0.0.1 -p "$PORT2" www.transfer.example.com A +short 2>&1 || true)
+    SLAVE_UPDATED_WWW=$("$DAG" @127.0.0.1 -p "$PORT2" www.transfer.example.com A +short +time=1 +tries=1 2>&1 || true)
     if [ "$SLAVE_UPDATED_WWW" = "192.0.2.99" ]; then
         UPDATE_OK=1
         break

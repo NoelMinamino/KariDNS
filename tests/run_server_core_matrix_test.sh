@@ -65,7 +65,7 @@ answer() {
 # wait_up <server> <port> <zone> : wait up to ~4s for an SOA answer
 wait_up() {
     i=0
-    while [ $i -lt 40 ]; do
+    while kari_poll i 40; do
         case "$(answer "$1" "$2" "$3" SOA)" in *hostmaster*) return 0 ;; esac
         sleep 0.1; i=$((i + 1))
     done
@@ -638,7 +638,7 @@ if wait_up 127.0.0.1 $PM p.test; then
     esac
     ctl "$TMP/s.ctl" retransfer p.test >/dev/null
     i=0
-    while [ $i -lt 40 ]; do
+    while kari_poll i 40; do
         case "$(answer 127.0.0.1 $PS p.test SOA)" in *hostmaster*) break ;; esac
         sleep 0.1; i=$((i + 1))
     done

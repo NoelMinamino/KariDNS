@@ -80,7 +80,7 @@ EOF
 "$KARIDNS" -f "$TMP_DIR/primary.conf" > "$TMP_DIR/primary.log" 2>&1 &
 P_PID=$!
 i=0
-while [ $i -lt 50 ]; do
+while kari_poll i 50; do
     "$DAG" example.com SOA @127.0.0.1 -p $PPORT +short +time=1 +tries=1 2>/dev/null | grep -q hostmaster && break
     sleep 0.2; i=$((i + 1))
 done
@@ -114,7 +114,7 @@ S_PID=$!
 P_SERIAL=$("$DAG" example.com SOA @127.0.0.1 -p $PPORT +short | awk '{print $3}')
 S_SERIAL=""
 i=0
-while [ $i -lt 60 ]; do
+while kari_poll i 60; do
     S_SERIAL=$(kari_dag_retry "$DAG" example.com SOA @127.0.0.1 -p $SPORT +short +time=1 +tries=1 2>/dev/null | awk '{print $3}')
     [ -n "$S_SERIAL" ] && [ "$S_SERIAL" = "$P_SERIAL" ] && break
     sleep 0.5; i=$((i + 1))
@@ -129,7 +129,7 @@ if grep -q "Failed to transfer zone" "$TMP_DIR/secondary.log"; then
     fail "secondary logged a failed transfer"
 fi
 i=0
-while [ $i -lt 20 ]; do
+while kari_poll i 20; do
     "$DAG" example.com AXFR @127.0.0.1 -p $SPORT +time=5 +nohexdump > "$TMP_DIR/s.axfr" 2>&1
     grep -q "^www\.example\.com\." "$TMP_DIR/s.axfr" && break
     sleep 0.5; i=$((i + 1))

@@ -165,7 +165,7 @@ kari_soa_status() {
     _ks_dag=$1; _ks_port=$2; _ks_name=$3; _ks_secs=${4:-10}
     shift 3; [ $# -gt 0 ] && shift
     _ks_i=0
-    while [ "$_ks_i" -lt $((_ks_secs * 2)) ]; do
+    while kari_poll _ks_i $((_ks_secs * 2)) $((_ks_secs + 60)); do
         _ks_out=$("$_ks_dag" @127.0.0.1 -p "$_ks_port" "$_ks_name" SOA +nohexdump +time=1 +tries=1 +noall +comments +answer "$@" 2>/dev/null || true)
         _ks_st=$(printf '%s\n' "$_ks_out" | sed -n 's/.*status: \([A-Z]*\),.*/\1/p' | head -1)
         if [ -n "$_ks_st" ]; then
@@ -186,7 +186,7 @@ kari_unserved() { case "$1" in none|"NOERROR "[0-9]*) return 1 ;; *) return 0 ;;
 # run in parallel under tests/run_all_suite.sh).
 kari_wait_answer() {
     _kw_i=0
-    while [ "${_kw_i}" -lt $(( ${4:-15} * 5 )) ]; do
+    while kari_poll _kw_i $(( ${4:-15} * 5 )) $((${4:-15} + 60)); do
         # the exit status, not the output: dag prints "no servers could be reached" too (exit 9, as dig)
         "$1" @127.0.0.1 -p "$2" "$3" SOA +short +nohexdump +time=1 +tries=1 >/dev/null 2>&1 && return 0
         sleep 0.2
@@ -335,7 +335,7 @@ store_prefill() {
     [ -e "$T/store.filled" ] && return 0
     : > "$T/store.filled"
     _sp_i=0
-    while [ $_sp_i -lt 1800 ]; do
+    while kari_poll _sp_i 1800 210; do
         _sp_kv=$($KCTL store -k 2>/dev/null)
         _sp_k=$(echo "$_sp_kv" | sed -n 's/^store\.zones\.known=//p')
         _sp_s=$(echo "$_sp_kv" | sed -n 's/^store\.zones\.stored=//p')
@@ -565,4 +565,15 @@ case "\$1" in
 esac
 exit 0
 EOF
+}
+
+# kari_poll NAME N [SECONDS]: the condition of a poll loop, `while kari_poll i 300 && ! ...`: true while the loop's counter (the variable NAME, 0 before
+# the loop) is under N and the loop is younger than SECONDS (90).  The count alone is no bound when a try waits: against a server that hangs with its
+# socket open 300 tries of 10 s are 50 minutes.  When the time is up the counter is set to N.
+kari_poll() {
+    eval "_kp_i=\$$1"
+    [ "$_kp_i" -lt "$2" ] || return 1
+    if [ "$_kp_i" -le 1 ]; then eval "_kp_end_$1=$(( $(date +%s) + ${3:-90} ))"; return 0; fi
+    eval "[ $(date +%s) -lt \"\${_kp_end_$1:-9999999999}\" ]" && return 0
+    eval "$1=\$2"; return 1
 }

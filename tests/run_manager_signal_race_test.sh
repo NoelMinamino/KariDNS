@@ -84,7 +84,7 @@ start_server() { # $1 = KARI_FI_SPEC
 
 wait_answer() { # up to 10 s
     i=0
-    while [ $i -lt 100 ] && kill -0 "$SERVER_PID" 2>/dev/null; do
+    while kari_poll i 100 && kill -0 "$SERVER_PID" 2>/dev/null; do
         "$DAG" @127.0.0.1 -p "$PORT" www.example.test A +time=1 +tries=1 +nohexdump 2>/dev/null | grep -q "status: NOERROR" && return 0
         sleep 0.1; i=$((i + 1))
     done

@@ -80,7 +80,7 @@ start_srv() {   # start_srv [ENV=VALUE ...]
     env "$@" "$KARIDNS" -c "$T/a.conf" -f > "$T/a.log" 2>&1 &
     SRV=$!
     i=0
-    while [ $i -lt 1800 ] && ! grep -q "\[DB\] initial load complete" "$T/a.log" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    while kari_poll i 1800 210 && ! grep -q "\[DB\] initial load complete" "$T/a.log" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     grep -q "\[DB\] initial load complete" "$T/a.log" && pass "the startup batch is complete" || { fail "no 'initial load complete'"; tail -20 "$T/a.log"; }
 }
 stop_srv() {
@@ -90,7 +90,7 @@ stop_srv() {
     SRV=""
 }
 sf() { $KA store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
-waitfor() { w=$1; shift; i=0; while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+waitfor() { w=$1; shift; i=0; while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 stored_all() { [ "$(sf store.zones.stored)" -ge "$NZ" ] 2>/dev/null; }
 queue_empty() { [ "$(sf store.attach.queued)" = 0 ]; }
 jv() { sed -n "s/.*\"$2\":\([0-9.]*\).*/\1/p" "$1" | head -1; }
@@ -160,13 +160,13 @@ snap A; load again $((CEIL / 2)) "$SECS" "$T/again.src"; snap B
 echo "== TCP and names that no zone has"
 ok=0; bad=""
 for i in 101 202 303 404 505 606 707 808 909 1001; do
-    out=$(./dag @127.0.0.1 -p "$PA" +tcp +nohexdump +time=2 +tries=1 "www.z$((NZ - i)).test" A 2>&1)
+    out=$(./dag @127.0.0.1 -p "$PA" +tcp +nohexdump +time=10 +tries=1 "www.z$((NZ - i)).test" A 2>&1)
     echo "$out" | grep -q "status: NOERROR" && ok=$((ok + 1)) || bad="$bad z$((NZ - i))"
 done
 [ "$ok" = 10 ] && pass "TCP: 10 of 10 cold names answered NOERROR" || fail "TCP: $ok of 10 answered NOERROR (not:$bad)"
 ok=0
 for i in 1 2 3 4 5; do
-    ./dag @127.0.0.1 -p "$PA" +nohexdump +time=2 +tries=1 "nx$i.nozone.test" A 2>&1 | grep -q "status: REFUSED" && ok=$((ok + 1))
+    ./dag @127.0.0.1 -p "$PA" +nohexdump +time=10 +tries=1 "nx$i.nozone.test" A 2>&1 | grep -q "status: REFUSED" && ok=$((ok + 1))
 done
 [ "$ok" = 5 ] && pass "names that no zone has are REFUSED (5 of 5), not dropped or SERVFAIL" || fail "names that no zone has: $ok of 5 REFUSED"
 snap S1

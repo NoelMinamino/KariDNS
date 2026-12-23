@@ -84,7 +84,7 @@ disown() { sq "BEGIN; DELETE FROM records WHERE domain_id = (SELECT id FROM doma
 d_ans() { ./dag @127.0.0.1 -p $PS "$1" A +short +nohexdump 2>/dev/null; }
 d_rc() { ./dag @127.0.0.1 -p $PS "$1" "${2:-A}" +nohexdump +time=5 +tries=1 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
 refused() {   # refused TEXT NAME: no zone of the view has the name, for a query and for a transfer
-    i=0; while [ $i -lt 300 ] && [ "$(d_rc "www.$2")" != REFUSED ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300 && [ "$(d_rc "www.$2")" != REFUSED ]; do sleep 0.1; i=$((i + 1)); done
     n=$(./dag @127.0.0.1 -p $PS "$2" AXFR +nohexdump +noall +answer 2>/dev/null | grep -c 'IN')
     [ "$(d_rc "www.$2")" = REFUSED ] && [ "$(d_rc "$2" SOA)" = REFUSED ] && [ "$n" = 0 ] && pass "$1: $2 REFUSED" || fail "$1: www.$2 $(d_rc "www.$2") '$(d_ans "www.$2")', SOA $(d_rc "$2" SOA), $n records by AXFR"
 }
@@ -169,7 +169,7 @@ EOC
     [ "$(d_ans www.m1.test) $(d_ans www.m2.test)" = "192.0.2.91 192.0.2.92" ] && pass "after a restart and the catalog" || fail "after a restart: $(d_ans www.m1.test) $(d_ans www.m2.test)"
 
     # (the first refreshes after the restart may still come: a window of 3 s without one, within 30 s)
-    i=0; while P0=$(processed); sleep 3; [ "$(processed)" != "$P0" ] && [ $i -lt 10 ]; do i=$((i + 1)); done
+    i=0; while P0=$(processed); sleep 3; [ "$(processed)" != "$P0" ] && kari_poll i 10; do i=$((i + 1)); done
     [ "$(processed)" = "$P0" ] && pass "nothing left the database: no catalog is processed ($P0 before and after 3 s)" || fail "the catalogs were processed $P0 -> $(processed) times with nothing to do"
 
     # the database zone goes: the member is served, without a command for the catalog
@@ -183,7 +183,7 @@ EOC
     is "the member" d_ans www.m3.test 192.0.2.43
     sleep 2
     disown away.test; $KS reload > /dev/null 2>&1
-    i=0; while [ $i -lt 300 ] && [ -n "$(d_ans www.away.test)" ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300 && [ -n "$(d_ans www.away.test)" ]; do sleep 0.1; i=$((i + 1)); done
     P0=$(processed); sleep 2
     [ "$(processed)" = "$P0" ] && pass "no member is passed over any more: the delete of another zone processes no catalog" || fail "the delete of away.test processed the catalogs"
     kill -0 "$SRV" 2>/dev/null && pass "the server is up" || fail "the server died"

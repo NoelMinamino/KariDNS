@@ -108,7 +108,7 @@ echo "== kill -9 of the loader: the comparison sends no body for the zones"
 LP=$(loader_pid)
 if [ -n "$LP" ]; then
     kill -9 "$LP"
-    i=0; while [ $i -lt 300 ]; do NLP=$(loader_pid); [ -n "$NLP" ] && [ "$NLP" != "$LP" ] && break; sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300; do NLP=$(loader_pid); [ -n "$NLP" ] && [ "$NLP" != "$LP" ] && break; sleep 0.1; i=$((i + 1)); done
     sleep 3
     RES3=$(stat resident); COLD3=$(stat cold)
     [ "$RES3" -le $((RES2 + 1000)) ] && pass "no zone body came with the new loader ($RES2 -> $RES3 bytes)" || fail "resident grew from $RES2 to $RES3 after the loader restart"
@@ -130,7 +130,7 @@ stop_srv
 
 wait_ans() {   # wait_ans NAME EXPECTED SECONDS: the answer for NAME becomes EXPECTED
     i=0
-    while [ $i -lt $(($3 * 10)) ]; do [ "$(q "$1")" = "$2" ] && return 0; sleep 0.1; i=$((i + 1)); done
+    while kari_poll i $(($3 * 10)) $(($3 + 60)); do [ "$(q "$1")" = "$2" ] && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
 batches() { grep -c '\[DB\] batch [0-9]* complete: [1-9]' "$T/srv.log"; }     # batches in which the loader sent zones

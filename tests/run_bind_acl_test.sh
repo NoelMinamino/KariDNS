@@ -181,7 +181,7 @@ EOF
 "$KARICHECK" conf "$W/s2.conf" > "$W/s2.check" 2>&1 || fail "karicheck conf s2: $(cat "$W/s2.check")"
 "$KARIDNS" -f -c "$W/s2.conf" > "$W/s2.log" 2>&1 &
 PIDS="$PIDS $!"
-i=0; while [ $i -lt 150 ]; do "$DAG" @127.0.0.1 -p $P2 v2.test SOA +short +nohexdump +time=1 +tries=1 >/dev/null 2>&1 && break; sleep 0.2; i=$((i + 1)); done
+i=0; while kari_poll i 150; do "$DAG" @127.0.0.1 -p $P2 v2.test SOA +short +nohexdump +time=1 +tries=1 >/dev/null 2>&1 && break; sleep 0.2; i=$((i + 1)); done
 for proto in "" "+tcp"; do
     L="${proto:-udp}"
     refused "view allow-query { none; } is the default of the zones of the view ($L)" "$(q 127.0.0.1 $P2 www.v1.test A $proto)"
@@ -223,7 +223,7 @@ EOF
 "$KARICHECK" conf "$W/s3.conf" > "$W/s3.check" 2>&1 || fail "karicheck conf s3: $(cat "$W/s3.check")"
 "$KARIDNS" -f -c "$W/s3.conf" > "$W/s3.log" 2>&1 &
 PIDS="$PIDS $!"
-i=0; while [ $i -lt 150 ]; do "$DAG" @127.0.0.1 -p $P3 xa.test SOA +short +nohexdump +time=1 +tries=1 >/dev/null 2>&1 && break; sleep 0.2; i=$((i + 1)); done
+i=0; while kari_poll i 150; do "$DAG" @127.0.0.1 -p $P3 xa.test SOA +short +nohexdump +time=1 +tries=1 >/dev/null 2>&1 && break; sleep 0.2; i=$((i + 1)); done
 xfr_ok_t "allow-transfer from options is inherited by a zone without one" $P3 xa.test
 xfr_no_t "a zone's allow-transfer { none; } overrides options'" $P3 xb.test
 xfr_no_t "{ key tk; 192.0.2.1; } unsigned from 127.0.0.1" $P3 xc.test

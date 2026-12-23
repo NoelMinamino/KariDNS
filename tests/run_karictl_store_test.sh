@@ -76,7 +76,7 @@ echo "== starting karidns on port $PORT"
 "$KARIDNS" -f "$T/karidns.conf" > "$T/karidns.out" 2>&1 &
 SERVER_PID=$!
 i=0
-while [ $i -lt 100 ]; do
+while kari_poll i 100; do
     [ -S "$CTRL_SOCK" ] && ctl status > /dev/null 2>&1 && break
     kill -0 "$SERVER_PID" 2>/dev/null || break
     sleep 0.3

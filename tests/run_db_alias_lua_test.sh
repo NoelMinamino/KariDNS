@@ -149,7 +149,7 @@ start_karidns() {   # start_karidns NAME CONF PORT   (sets PID_<NAME> in LAST_PI
     LAST_PID=$!
     PIDS="$PIDS $LAST_PID"
     i=0
-    while [ $i -lt 200 ]; do
+    while kari_poll i 200; do
         case $(q "$3" alias.test SOA) in 'NOERROR|'*) kari_wait_tcp_port "$3" 10 && return 0; break ;; esac
         kill -0 "$LAST_PID" 2>/dev/null || break
         sleep 0.1; i=$((i + 1))
@@ -177,7 +177,7 @@ ttl() {
 }
 wait_not_servfail() {   # wait_not_servfail PORT NAME SECONDS
     i=0
-    while [ $i -lt $(($3 * 10)) ]; do
+    while kari_poll i $(($3 * 10)) $(($3 + 60)); do
         case $(q "$1" "$2" A) in SERVFAIL*) ;; *) return 0 ;; esac
         sleep 0.1; i=$((i + 1))
     done
@@ -185,7 +185,7 @@ wait_not_servfail() {   # wait_not_servfail PORT NAME SECONDS
 }
 wait_value() {   # wait_value PORT NAME TYPE PATTERN SECONDS
     i=0
-    while [ $i -lt $(($5 * 10)) ]; do
+    while kari_poll i $(($5 * 10)) $(($5 + 60)); do
         q "$1" "$2" "$3" | grep -q -- "$4" && return 0
         sleep 0.1; i=$((i + 1))
     done
@@ -284,7 +284,7 @@ echo "$AX" | grep -q 'l.alias.test. IN TYPE65402 \\# 24 0001153B72657475726E207B
 [ "$(echo "$AX" | wc -l | tr -d ' ')" = "$(grep -c -E '\|(ALIAS|LUA)\|' "$T/records.txt")" ] && pass "AXFR: every ALIAS and LUA RR is sent" || fail "AXFR: the number of ALIAS / LUA RRs is wrong"
 
 if [ $HAVE_PDNS = 1 ]; then
-    i=0; while [ $i -lt 300 ]; do q $P_PDEF alias.test SOA | grep -q '^NOERROR' && break; sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300; do q $P_PDEF alias.test SOA | grep -q '^NOERROR' && break; sleep 0.1; i=$((i + 1)); done
     if q $P_PDEF alias.test SOA | grep -q '^NOERROR'; then
         compare_ports "default mode" $P_DEF $P_PDEF "A AAAA TXT ANY TYPE65401 TYPE65402"
         APD=$(axfr $P_PDEF)
@@ -342,7 +342,7 @@ AFTER=$(grep -c '^t.target.test 1 ' "$T/upstream.log")
 [ $((AFTER - BEFORE)) -le 2 ] && pass "100 client queries caused $((AFTER - BEFORE)) upstream queries" || fail "100 client queries caused $((AFTER - BEFORE)) upstream queries"
 
 if [ $HAVE_PDNS = 1 ]; then
-    i=0; while [ $i -lt 300 ]; do q $P_PEXP alias.test SOA | grep -q '^NOERROR' && break; sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300; do q $P_PEXP alias.test SOA | grep -q '^NOERROR' && break; sleep 0.1; i=$((i + 1)); done
     compare_ports "expansion" $P_EXP $P_PEXP "A AAAA TXT ANY TYPE65401" "$(echo $NAMES | sed 's/tcp.alias.test //')" expansion
 else
     skip "expansion against PowerDNS: not available"
@@ -380,7 +380,7 @@ kill -HUP "$PID_DEF"
 if wait_value $P_DEF a.alias.test A "192.0.2.10" 20; then pass "a configuration reload with alias-resolver turns expansion on"; else fail "no expansion after the reload"; fi
 conf_file "$T/def.conf" "$P_DEF"
 kill -HUP "$PID_DEF"
-i=0; while [ $i -lt 300 ]; do [ "$(q $P_DEF a.alias.test A)" = "NOERROR||1" ] && break; sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300; do [ "$(q $P_DEF a.alias.test A)" = "NOERROR||1" ] && break; sleep 0.1; i=$((i + 1)); done
 check "removing alias-resolver goes back to PowerDNS's default" "NOERROR||1" "$(q $P_DEF a.alias.test A)"
 
 # ================================================================ 3. zone errors
@@ -418,7 +418,7 @@ fi
 printf 'options { pid-file "none"; bind-address { 127.0.0.1; }; port %s; minimal-any no; %s };\nzone "plain.test." { type primary; file "%s"; };\nzone "bad.test." { type primary; file "%s"; };\n' "$P_SEC2" "$USER_OPT" "$T/plain.zone" "$T/both.zone" > "$T/bad.conf"
 "$KARIDNS" -c "$T/bad.conf" -f > "$T/bad.log" 2>&1 &
 BADPID=$!; PIDS="$PIDS $BADPID"
-i=0; while [ $i -lt 100 ]; do case $(q "$P_SEC2" plain.test SOA) in 'NOERROR|'*) break ;; esac; sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 100; do case $(q "$P_SEC2" plain.test SOA) in 'NOERROR|'*) break ;; esac; sleep 0.1; i=$((i + 1)); done
 S=$($DAG @127.0.0.1 -p "$P_SEC2" ns.plain.test A +noall +comments +nohexdump 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1)
 check "the server serves the good zone ..." "NOERROR" "$S"
 S=$($DAG @127.0.0.1 -p "$P_SEC2" a.bad.test A +noall +comments +nohexdump 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1)
@@ -437,7 +437,7 @@ SECPID=$!; PIDS="$PIDS $SECPID"
 if wait_value $P_SEC a.alias.test TYPE65401 "TYPE65401" 30; then
     pass "the secondary has the zone (Extended AXFR from KariDNS)"
     check "ALIAS and LUA RRs equal the primary's" "$AX" "$(axfr $P_SEC)"
-    i=0; while [ $i -lt 300 ] && [ -z "$(axfr $P_SEC tagged.test)" ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300 && [ -z "$(axfr $P_SEC tagged.test)" ]; do sleep 0.1; i=$((i + 1)); done
     TAX=$(axfr $P_DEF tagged.test)
     if [ -z "$TAX" ]; then
         fail "no AXFR of tagged.test from the primary"
@@ -597,7 +597,7 @@ EOF
     evictions() { $KCTL6 dbstatus 2>/dev/null | sed -n 's/^cache: .* evictions=\([0-9][0-9]*\) .*/\1/p' | head -1; }
     wait_scans_above() {   # wait_scans_above N SECONDS: the scan counter is above N (the thread looks every ALIAS_TICK_MS)
         i=0
-        while [ $i -lt $(($2 * 10)) ]; do
+        while kari_poll i $(($2 * 10)) $(($2 + 60)); do
             [ "$(scans)" -gt "$1" ] 2>/dev/null && return 0
             sleep 0.1; i=$((i + 1))
         done
@@ -653,7 +653,7 @@ UPDATE records SET content = 'ns1.dbx.test host.dbx.test 2 3600 600 86400 300' W
     # ... and is deleted
     S=$(scans)
     sqlite3 "$T/db6/z.db" "BEGIN; DELETE FROM records WHERE domain_id = (SELECT id FROM domains WHERE name = 'dbx.test'); DELETE FROM domains WHERE name = 'dbx.test'; COMMIT;"
-    i=0; while [ $i -lt 300 ]; do case $(q $P_K a.dbx.test A) in 'REFUSED'*) break ;; esac; sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300; do case $(q $P_K a.dbx.test A) in 'REFUSED'*) break ;; esac; sleep 0.1; i=$((i + 1)); done
     case $(q $P_K a.dbx.test A) in 'REFUSED'*) pass "a deleted ALIAS zone is not served" ;; *) fail "a.dbx.test is still served after the delete" ;; esac
     wait_scans_above "$S" 5 && pass "the delete caused a scan" || fail "no scan after the delete of an ALIAS zone"
 
@@ -661,7 +661,7 @@ UPDATE records SET content = 'ns1.dbx.test host.dbx.test 2 3600 600 86400 300' W
     S=$(scans)
     cp "$T/fz.test.zone.plain" "$T/fz.test.zone"
     $KCTL6 reload fz.test. > /dev/null 2>&1
-    i=0; while [ $i -lt 100 ]; do case $(q $P_K a.fz.test A) in 'NXDOMAIN'*) break ;; esac; sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 100; do case $(q $P_K a.fz.test A) in 'NXDOMAIN'*) break ;; esac; sleep 0.1; i=$((i + 1)); done
     case $(q $P_K a.fz.test A) in 'NXDOMAIN'*) pass "the file zone without its ALIAS record: the name is gone" ;; *) fail "a.fz.test is still there after the reload" ;; esac
     wait_scans_above "$S" 5 && pass "the reload that took the ALIAS record away caused a scan" || fail "no scan after the reload of a file zone that lost its ALIAS"
     S=$(scans)

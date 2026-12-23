@@ -80,7 +80,7 @@ chmod 777 "$TMP_DIR/logs"
 "$KARIDNS" -f "$TMP_DIR/k.conf" > "$TMP_DIR/server.log" 2>&1 &
 SERVER_PID=$!
 i=0
-while [ $i -lt 50 ]; do
+while kari_poll i 50; do
     "$DAG" @127.0.0.1 -p "$PORT" ns1.ax.test A +short +time=1 +tries=1 2>/dev/null | grep -q 192.0.2.1 && break
     sleep 0.1; i=$((i + 1))
 done
@@ -249,7 +249,7 @@ chmod 644 "$TMP_DIR/k2.conf"
 "$KARIDNS" -f "$TMP_DIR/k2.conf" > "$TMP_DIR/server2.log" 2>&1 &
 SERVER2_PID=$!
 i=0
-while [ $i -lt 50 ]; do
+while kari_poll i 50; do
     "$DAG" @127.0.0.1 -p "$PORT2" ns1.ax.test A +short +time=1 +tries=1 2>/dev/null | grep -q 192.0.2.1 && break
     sleep 0.1; i=$((i + 1))
 done

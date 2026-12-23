@@ -159,7 +159,7 @@ write_conf "${CONF}"
 SERVER_PID=$!
 READY=0
 i=0
-while [ ${i} -lt 75 ]; do
+while kari_poll i 75; do
     if [ -S "${SOCK}" ] && "${DAG}" @127.0.0.1 -p "${PORT}" ctl.test SOA +short +timeout=1 +tries=1 2>/dev/null | grep -q hostmaster; then READY=1; break; fi
     sleep 0.2
     i=$((i + 1))
@@ -264,7 +264,7 @@ else
     "${KARIDNS}" -f "${CONF}" > "${LOG}" 2>&1 &
     SERVER_PID=$!
     i=0
-    while [ ${i} -lt 150 ] && ! { [ -S "${SOCK}" ] && "${DAG}" @127.0.0.1 -p "${PORT}" ctl.test SOA +short +timeout=1 +tries=1 2>/dev/null | grep -q hostmaster; }; do sleep 0.2; i=$((i + 1)); done
+    while kari_poll i 150 && ! { [ -S "${SOCK}" ] && "${DAG}" @127.0.0.1 -p "${PORT}" ctl.test SOA +short +timeout=1 +tries=1 2>/dev/null | grep -q hostmaster; }; do sleep 0.2; i=$((i + 1)); done
     kill -0 "${SERVER_PID}" 2>/dev/null || { fail "karidns with allow-group did not start"; tail -5 "${LOG}"; }
     mode=$(stat -f '%Lp %Sg' "${SOCK}" 2>/dev/null || stat -c '%a %G' "${SOCK}")
     [ "${mode}" = "660 ${NG}" ] && pass "the socket is 0660 and belongs to group ${NG}" || fail "socket mode/group: ${mode}"

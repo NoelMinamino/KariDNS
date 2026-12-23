@@ -128,11 +128,12 @@ control-channel { socket "$T/ctl.sock"; secret "$S_CTL"; };
 EOF
 }
 
-ans() { $DAG "$@" +short +nohexdump +time=1 +tries=1 2>/dev/null; }
+# one query with 10 s; the polls give +time=1 (the later option is the one in force)
+ans() { $DAG +time=10 "$@" +short +nohexdump +tries=1 2>/dev/null; }
 wait_ans() {   # wait_ans EXPECTED QNAME QTYPE [SECONDS]
     i=0; max=$(( ${4:-15} * 10 ))
-    while [ $i -lt $max ]; do
-        [ "$(ans "$2" "$3")" = "$1" ] && return 0
+    while kari_poll i $max; do
+        [ "$(ans "$2" "$3" +time=1)" = "$1" ] && return 0
         sleep 0.1; i=$((i + 1))
     done
     return 1
@@ -140,7 +141,7 @@ wait_ans() {   # wait_ans EXPECTED QNAME QTYPE [SECONDS]
 rcode() { $DAG "$1" SOA +nohexdump +time=1 +tries=1 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
 wait_rcode() {   # wait_rcode WANT ZONE [SECONDS]
     i=0; max=$(( ${3:-15} * 10 ))
-    while [ $i -lt $max ]; do
+    while kari_poll i $max; do
         [ "$(rcode "$2")" = "$1" ] && return 0
         sleep 0.1; i=$((i + 1))
     done
@@ -150,7 +151,7 @@ dbst() { $KCTL dbstatus "$@" 2>&1; }
 xfr() { $KCTL store -k 2>/dev/null | awk -F= -v k="$1" '$1 == k { print $2 }'; }
 wait_xfr() {   # wait_xfr KEY OP VALUE SECONDS (OP: -ge, -eq, -le)
     i=0
-    while [ "$i" -lt $(($4 * 10)) ]; do
+    while kari_poll i $(($4 * 10)) $(($4 + 60)); do
         v=$(xfr "$1")
         [ -n "$v" ] && [ "$v" "$2" "$3" ] && return 0
         sleep 0.1; i=$((i + 1))
@@ -170,7 +171,7 @@ start_s() {   # start_s: the log of this run is s.log (the one before is appende
     i=0
     while ! $KCTL status > /dev/null 2>&1; do
         i=$((i + 1))
-        [ "$i" -lt 200 ] || { fail "S did not start"; return 1; }
+        kari_poll i 200 || { fail "S did not start"; return 1; }
         kill -0 "$SRV" 2>/dev/null || { fail "S exited"; return 1; }
         sleep 0.1
     done
@@ -191,7 +192,7 @@ wait_ans 192.0.2.30 www.prim.test A 20 && pass "the NATIVE zone prim.test answer
 wait_xfr xfr.records -ge 6 20 && pass "xfr.records: the six copies are stored ($(xfr xfr.records))" || fail "xfr.records $(xfr xfr.records), want 6"
 dbst slv.test | grep -q "transfer: last successful .*serial 10 (a copy is kept in the zone store" && pass "dbstatus: a copy is kept in the zone store" || { fail "dbstatus slv.test"; dbst slv.test | sed 's/^/         /'; }
 # P4 (11): the `Store:` lines of a database secondary, in zonestatus and (indented) in dbstatus; the copy is written after the install, so it is waited for
-i=0; until $KCTL zonestatus slv.test 2>&1 | grep -q "^Store: copy serial 10, "; do i=$((i + 1)); [ "$i" -lt 50 ] || break; sleep 0.2; done
+i=0; until $KCTL zonestatus slv.test 2>&1 | grep -q "^Store: copy serial 10, "; do i=$((i + 1)); kari_poll i 50 || break; sleep 0.2; done
 $KCTL zonestatus slv.test 2>&1 | grep -q "^Store: copy serial 10, " && $KCTL zonestatus slv.test 2>&1 | grep -q "^Last-refresh: 20" && pass "zonestatus: the Store: and Last-refresh: lines of a database secondary" || { fail "zonestatus slv.test"; $KCTL zonestatus slv.test 2>&1 | sed 's/^/         /'; }
 dbst slv.test | grep -q "^  Store: copy serial 10, " && pass "dbstatus: the Store: line of a database secondary" || { fail "dbstatus slv.test Store:"; dbst slv.test | sed 's/^/         /'; }
 # the store's figures for the database are not the copies' (a copy is no zone of a database view)
@@ -250,7 +251,7 @@ start_s
 kari_wait_log "$T/s.log" "were read from another database: they are dropped" 15 && pass "the store dropped the view's zones (purge_view)" || fail "no purge line"
 kari_wait_log "$T/s.log" " 0 database secondary zone(s) restored from their stored copies, [1-9][0-9]* copy(ies) of zones no longer in the database deleted" 15 && pass "the restore jobs found no record of the reconcile: no zone restored, the copies went ($(grep -o "[0-9]* copy(ies) of zones no longer" "$T/s.log" | tail -1))" || { fail "no line of the restore jobs with the copies deleted"; grep -F "[DB] secondaries:" "$T/s.log" | sed "s/^/         /"; }
 wait_ans 192.0.2.10 www.slv.test A 20 && pass "slv.test is transferred again" || fail "slv.test does not answer after the purge"
-i=0; while [ $i -lt 300 ] && [ "$(transfers slv.test)" != "AXFR=1 IXFR=0" ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && [ "$(transfers slv.test)" != "AXFR=1 IXFR=0" ]; do sleep 0.1; i=$((i + 1)); done
 [ "$(transfers slv.test)" = "AXFR=1 IXFR=0" ] && pass "one AXFR of slv.test (its copy had gone with the view)" || fail "slv.test transfers: '$(transfers slv.test)'"
 
 # ================================================================ 5. a primary turned secondary (round 3, P1-B)
@@ -267,26 +268,26 @@ wait_ans 192.0.2.70 www.hand2.test A 20 && pass "hand2.test is a database primar
 sq2 "UPDATE domains SET type = 'SLAVE', master = '127.0.0.1:$PM1' WHERE name = 'hand.test'"
 $KCTL reload hand.test > /dev/null 2>&1
 gap=0; got=0; seen=""; i=0
-while [ $i -lt 200 ]; do
+while kari_poll i 200; do
     a=$(ans www.hand.test A)
     case "$a" in
         192.0.2.60) ;;
         192.0.2.61) got=1; break ;;
-        *) gap=$((gap + 1)); seen="$seen '$a'" ;;
+        *) gap=$((gap + 1)); seen="$seen '$a'"; [ $gap -lt 5 ] || break ;;
     esac
     sleep 0.1; i=$((i + 1))
 done
 [ "$got" = 1 ] && pass "hand.test became a SLAVE and took the masters' AXFR of serial 100 (< 2026010110)" || { fail "hand.test did not take the masters' smaller serial (www $(ans www.hand.test A))"; dbst hand.test | sed 's/^/         /'; }
 [ "$gap" = 0 ] && pass "hand.test answered with its data while it changed" || fail "hand.test: $gap answer(s) neither the old nor the new data:$seen"
-i=0; until $KCTL zonestatus hand.test 2>&1 | grep -q "^Store: copy serial 100, "; do i=$((i + 1)); [ "$i" -lt 50 ] || break; sleep 0.2; done
+i=0; until $KCTL zonestatus hand.test 2>&1 | grep -q "^Store: copy serial 100, "; do i=$((i + 1)); kari_poll i 50 || break; sleep 0.2; done
 $KCTL zonestatus hand.test 2>&1 | grep -q "^Store: copy serial 100, " && pass "hand.test: the stored copy is the masters' (serial 100)" || { fail "zonestatus hand.test"; $KCTL zonestatus hand.test 2>&1 | sed 's/^/         /'; }
 # B: the masters (P2) are down: the copy of the primary's data is stored as the secondary's and serves after a restart, before any transfer
 sq2 "UPDATE domains SET type = 'SLAVE', master = '127.0.0.1:$PM2' WHERE name = 'hand2.test'"
 $KCTL reload hand2.test > /dev/null 2>&1
 kari_wait_log "$T/s.log" "zone 'hand2.test.*becomes a secondary: it answers with the data it had as a primary (serial 2026010120)" 20 && pass "hand2.test becomes a secondary with the primary's data" || fail "no 'becomes a secondary' line for hand2.test"
-i=0; until $KCTL zonestatus hand2.test 2>&1 | grep -q "^Store: copy serial 2026010120, "; do i=$((i + 1)); [ "$i" -lt 50 ] || break; sleep 0.2; done
+i=0; until $KCTL zonestatus hand2.test 2>&1 | grep -q "^Store: copy serial 2026010120, "; do i=$((i + 1)); kari_poll i 50 || break; sleep 0.2; done
 $KCTL zonestatus hand2.test 2>&1 | grep -q "^Store: copy serial 2026010120, " && pass "hand2.test: the primary's data is stored as the secondary's copy" || { fail "zonestatus hand2.test: no stored copy of serial 2026010120"; $KCTL zonestatus hand2.test 2>&1 | sed 's/^/         /'; }
-wait_ans 192.0.2.70 www.hand2.test A 10 && pass "hand2.test answers with its data (the masters are down)" || fail "hand2.test: www $(ans www.hand2.test A)"
+[ "$(ans www.hand2.test A)" = 192.0.2.70 ] && pass "hand2.test answers with its data (the masters are down)" || fail "hand2.test: www $(ans www.hand2.test A)"
 stop_pid "$SRV" "$T/s.conf"; SRV=""
 start_s
 wait_ans 192.0.2.70 www.hand2.test A 20 && pass "after a restart before any transfer hand2.test answers from its stored copy (no transfer, masters down)" || { fail "hand2.test is not answered after the restart"; dbst hand2.test | sed 's/^/         /'; }
@@ -294,7 +295,7 @@ wait_ans 192.0.2.70 www.hand2.test A 20 && pass "after a restart before any tran
 P2=$!
 kari_wait_answer ./dag "$PM2" hand2.test. 15 || fail "P2 did not start"
 wait_ans 192.0.2.71 www.hand2.test A 30 && pass "after the restart hand2.test takes the masters' AXFR of serial 100 (< 2026010120)" || { fail "hand2.test did not take the masters' smaller serial after the restart (www $(ans www.hand2.test A))"; dbst hand2.test | sed 's/^/         /'; grep -E "hand2" "$T/s.log" | tail -8 | sed 's/^/         /'; }
-i=0; until $KCTL zonestatus hand2.test 2>&1 | grep -q "^Store: copy serial 100, "; do i=$((i + 1)); [ "$i" -lt 50 ] || break; sleep 0.2; done
+i=0; until $KCTL zonestatus hand2.test 2>&1 | grep -q "^Store: copy serial 100, "; do i=$((i + 1)); kari_poll i 50 || break; sleep 0.2; done
 $KCTL zonestatus hand2.test 2>&1 | grep -q "^Store: copy serial 100, " && pass "hand2.test: the stored copy is the masters' (serial 100)" || { fail "zonestatus hand2.test after the transfer"; $KCTL zonestatus hand2.test 2>&1 | sed 's/^/         /'; }
 
 if grep -q "AddressSanitizer\|runtime error:" "$T/s.log" "$T/s.all" "$T/p1.log" "$T/p2.log" 2>/dev/null; then fail "sanitizer report in a server log"; fi

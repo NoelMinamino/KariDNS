@@ -103,7 +103,7 @@ start() {
 }
 wait_zone() {
     for i in $(seq 1 30); do
-        [ "$("$DAG" @127.0.0.1 -p "$1" www.exp.example.com A +short +norec 2>/dev/null)" = "192.0.2.10" ] && return 0
+        [ "$("$DAG" @127.0.0.1 -p "$1" www.exp.example.com A +short +norec +time=1 +tries=1 2>/dev/null)" = "192.0.2.10" ] && return 0
         sleep 0.5
     done
     return 1

@@ -64,7 +64,7 @@ ctl() {
 # asynchronously, so one query right after karictl returned may still see the old data.
 wait_a() {
     _wa_i=0
-    while [ "$_wa_i" -lt 30 ]; do
+    while kari_poll _wa_i 30; do
         _wa_out=$("$DAG" @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump +time=1 +tries=1 2>&1 || true)
         [ "$_wa_out" = "$2" ] && break
         sleep 0.5; _wa_i=$((_wa_i + 1))

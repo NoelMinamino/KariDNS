@@ -89,7 +89,7 @@ wl() { kari_wait_log "$1" "$2" "${3:-15}" "${4:-1}"; }          # wl FILE PATTER
 cnt() { grep -c -- "$2" "$1" 2>/dev/null || true; }
 debug_lines() { cnt "$1" ': debug [0-9]*: '; }
 starts() { grep -c "^START " "$T/ev/192.0.2.50" 2>/dev/null || true; }
-wait_starts() { _i=0; while [ $_i -lt 150 ]; do [ "$(starts)" -ge "$1" ] && return 0; sleep 0.2; _i=$((_i + 1)); done; return 1; }
+wait_starts() { _i=0; while kari_poll _i 150; do [ "$(starts)" -ge "$1" ] && return 0; sleep 0.2; _i=$((_i + 1)); done; return 1; }
 kill_plugin() { pkill -f "supervised_plugin.pl 192.0.2.50" 2>/dev/null; }
 kill_loader() { _lp=$(pgrep -P "$SRV" -f "karidns-dbloader -s 3" | head -1); [ -n "$_lp" ] && kill -KILL "$_lp"; }
 

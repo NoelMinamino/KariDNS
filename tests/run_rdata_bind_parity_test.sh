@@ -187,7 +187,7 @@ EOF
     "$KARIDNS" -c "$T/k.conf" -f > "$T/k.log" 2>&1 & KPID=$!; PIDS="$PIDS $KPID"
     kari_wait_port "$PORT" 15 || true
     soa() { ./dag @127.0.0.1 -p "$1" "$2" SOA +short +time=${3:-10} +tries=1 2>/dev/null | awk '!/^;/ {print $3}'; }   # (a zone not served yet: no answer, dag says ";; ...")
-    i=0; while [ $i -lt 300 ] && [ "$(soa "$PORT" up.test 2)" != 1 ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300 && [ "$(soa "$PORT" up.test 2)" != 1 ]; do sleep 0.1; i=$((i + 1)); done
     while read -r c ty v hx own; do
         if [ "$v" = ok ]; then
             [ "$(soa "$PORT" "$c.zf.test")" = 1 ] && pass || fail "zone file $c.zf.test: not served (BIND loads it)" "$T/k.log"
@@ -234,11 +234,11 @@ EOF
     # a case BIND takes is transferred (serial 10 served); one it refuses is not: the log names the zone, nothing is served
     while read -r c ty v hx own; do
         if [ "$v" = ok ]; then
-            i=0; while [ $i -lt 300 ] && [ "$(soa "$PORT" "$c.xr.test" 2)" != 10 ]; do sleep 0.1; i=$((i + 1)); done
+            i=0; while kari_poll i 300 && [ "$(soa "$PORT" "$c.xr.test" 2)" != 10 ]; do sleep 0.1; i=$((i + 1)); done
             [ "$(soa "$PORT" "$c.xr.test")" = 10 ] && pass || { fail "AXFR $c.xr.test: not transferred (BIND takes it)"; grep "$c\.xr" "$T/k.log" | tail -3; }
         else
             kari_wait_log "$T/mock.log" "SENT zone=$c\.xr\.test " 15 > /dev/null || true
-            i=0; while [ $i -lt 300 ] && [ -z "$(grep "$c\.xr\.test" "$T/k.log" | grep -i 'fail\|refus\|malformed\|reject')" ]; do sleep 0.1; i=$((i + 1)); done
+            i=0; while kari_poll i 300 && [ -z "$(grep "$c\.xr\.test" "$T/k.log" | grep -i 'fail\|refus\|malformed\|reject')" ]; do sleep 0.1; i=$((i + 1)); done
             [ -z "$(soa "$PORT" "$c.xr.test" 2)" ] && pass || fail "AXFR $c.xr.test: transferred, BIND refuses it"
         fi
     done < "$T/cases"

@@ -122,12 +122,12 @@ perl "$TMP_DIR/stall.pl" "$PORT" "$TMP_DIR/stall.out" 2> "$TMP_DIR/stall.err" &
 CLIENT_PID=$!
 i=0; while [ ! -s "$TMP_DIR/stall.out" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
 [ -s "$TMP_DIR/stall.out" ] && pass "the client asked for the transfer and reads nothing" || fail "the client: $(cat "$TMP_DIR/stall.err")"
-i=0; while [ "$(status_num "xfers running")" != "1" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(status_num "xfers running")" != "1" ] && kari_poll i 50; do sleep 0.1; i=$((i + 1)); done
 [ "$(status_num "xfers running")" = "1" ] && pass "the transfer runs (xfers running: 1)" || fail "no transfer is running: $(ctl status | grep xfers)"
 
 echo "== 1. the stalled transfer and two reloads"
 reload_ok "a reload during the stalled transfer answers at once, no zone failed"
-i=0; while [ "$(status_num "retired zone snapshots waiting")" != "0" ] && [ $i -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(status_num "retired zone snapshots waiting")" != "0" ] && kari_poll i 30; do sleep 0.1; i=$((i + 1)); done
 W=$(status_num "retired zone snapshots waiting")
 [ "$W" = "0" ] && pass "the snapshot the reload retired is freed (retired zone snapshots waiting: 0)" || fail "after the reload: '$W' snapshots waiting"
 reload_ok "a second reload is not postponed"
@@ -140,9 +140,9 @@ BAD='failed to load\|[Rr]eload postponed\|postponed: active AXFR'
 grep -q "$BAD" "$TMP_DIR/karidns.log" && fail "the log reports a failed or postponed reload: $(grep "$BAD" "$TMP_DIR/karidns.log" | head -2)" \
     || pass "no 'failed to load' or 'reload postponed' in the log"
 kill "$CLIENT_PID" 2>/dev/null; wait "$CLIENT_PID" 2>/dev/null; CLIENT_PID=""
-i=0; while [ "$(status_num "retired zone versions waiting")" != "0" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(status_num "retired zone versions waiting")" != "0" ] && kari_poll i 100; do sleep 0.1; i=$((i + 1)); done
 [ "$(status_num "retired zone versions waiting")" = "0" ] && pass "the client gone, no retired zone version waits" || fail "retired zone versions waiting: $(status_num "retired zone versions waiting")"
-i=0; while [ "$(status_num "xfers running")" != "0" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(status_num "xfers running")" != "0" ] && kari_poll i 100; do sleep 0.1; i=$((i + 1)); done
 [ "$(status_num "xfers running")" = "0" ] && pass "the transfer ended (xfers running: 0)" || fail "xfers running: $(status_num "xfers running")"
 
 echo "== 2. a reader that holds a read section (the test hook)"
@@ -156,7 +156,7 @@ else
     reload_ok "a full reload during the hold answers at once"
     t0=$(now_ms); R=$(ctl reload); t1=$(now_ms)
     case "$R" in *"reload postponed"*) [ $((t1 - t0)) -lt 5500 ] && pass "a second reload answers after the wait for the readers of normal operation ($((t1 - t0)) ms, at most 5 s): postponed while the reader may hold the configuration's other buffer" || fail "the second reload took $((t1 - t0)) ms" ;; *) fail "the second reload: '$R'" ;; esac
-    i=0; while [ "$(status_num "retired zone snapshots waiting")" != "1" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ "$(status_num "retired zone snapshots waiting")" != "1" ] && kari_poll i 50; do sleep 0.1; i=$((i + 1)); done
     W=$(status_num "retired zone snapshots waiting")
     [ "$W" = "1" ] && pass "after the reload the old snapshot waits for the reader (retired zone snapshots waiting: 1)" || fail "after the reload: '$W' snapshots waiting"
     A1=$(oldest_ms)
@@ -187,11 +187,11 @@ else
     [ "$N2" -le 3 ] && pass "the stall lines of the waits are not one a second ($N2)" || fail "$N2 stall lines"
 
     # the hold ends 70 s after it began
-    i=0; while [ "$(status_num "retired zone snapshots waiting")" != "0" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ "$(status_num "retired zone snapshots waiting")" != "0" ] && kari_poll i 300; do sleep 0.1; i=$((i + 1)); done
     W=$(status_num "retired zone snapshots waiting")
     [ "$W" = "0" ] && pass "the hold over, the snapshot is freed (retired zone snapshots waiting: 0)" || fail "after the hold: '$W' waiting"
     [ "$(oldest_ms)" = "0" ] && pass "and the age is 0" || fail "the age: $(oldest_ms)"
-    i=0; while [ "$(status_num "retired zone versions waiting")" != "0" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ "$(status_num "retired zone versions waiting")" != "0" ] && kari_poll i 100; do sleep 0.1; i=$((i + 1)); done
     [ "$(status_num "retired zone versions waiting")" = "0" ] && pass "no retired zone version waits" || fail "retired zone versions waiting: $(status_num "retired zone versions waiting")"
 fi
 "$DAG" @127.0.0.1 -p "$PORT" ns1.example.test A +short +nohexdump +time=10 +tries=3 | grep -q 192.0.2.1 && pass "the server answers" || fail "no answer"

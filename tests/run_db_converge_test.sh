@@ -116,7 +116,7 @@ probe() { perl tests/db/dns_soa_probe.pl 127.0.0.1 "$PORT" "$@"; }       # probe
 soa_serial() { ./dag @127.0.0.1 -p "$PORT" "$1" SOA +short +noedns +nohexdump +time=5 +tries=1 2>/dev/null | head -1 | awk '{print $3}'; }
 wait_walk() {   # wait_walk WALKS-BEFORE: the walk after a reload ran and is done, and every summary it asked for is answered (sets AS, the number asked for)
     i=0
-    while [ $i -lt 600 ]; do
+    while kari_poll i 600 150; do
         A=$($KCTL dbstatus 2>/dev/null | grep "^apex:")
         AS=$(echo "$A" | sed -n 's/.*asked=\([0-9]*\).*/\1/p'); AN=$(echo "$A" | sed -n 's/.*answered=\([0-9]*\).*/\1/p'); AW=$(echo "$A" | sed -n 's/.*walking=\([0-9]*\).*/\1/p'); AK=$(echo "$A" | sed -n 's/.*walks=\([0-9]*\).*/\1/p'); AQ=$(echo "$A" | sed -n 's/.*queued=\([0-9]*\).*/\1/p')
         [ "${AK:-0}" -gt "$1" ] && [ "$AS" = "${AN:-x}" ] && [ "${AW:-1}" = "0" ] && [ "${AQ:-1}" = "0" ] && break
@@ -126,7 +126,7 @@ wait_walk() {   # wait_walk WALKS-BEFORE: the walk after a reload ran and is don
 }
 walks_now() { $KCTL dbstatus 2>/dev/null | grep "^apex:" | sed -n 's/.*walks=\([0-9]*\).*/\1/p'; }
 wait_oom() {   # wait_oom ZONE SECONDS: the zone's data leaves memory (the cache manager)
-    i=0; while [ $i -lt $(($2 * 10)) ] && ! oom "$1"; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i $(($2 * 10)) $(($2 + 60)) && ! oom "$1"; do sleep 0.1; i=$((i + 1)); done
     oom "$1"
 }
 
@@ -146,7 +146,7 @@ stop_srv
 echo "== the loader's inventory converges after the Backend took a fetched zone out of memory"
 conf "" "memory-limit 1m;"
 start_srv
-i=0; while [ $i -lt 100 ] && [ "$(stat resident)" -lt 900000 ]; do sleep 0.3; i=$((i + 1)); done
+i=0; while kari_poll i 100 && [ "$(stat resident)" -lt 900000 ]; do sleep 0.3; i=$((i + 1)); done
 LIM=$(stat limit); RES=$(stat resident)
 echo "  limit $LIM, resident $RES (the pinned zone)"
 [ "$RES" -ge $((LIM / 100 * 96)) ] && [ "$RES" -le $((LIM / 10 * 11)) ] && pass "the database zones are above the high mark and below the hard limit (BIGN=$BIGN)" || fail "resident $RES is not between 96% and 110% of $LIM: set BIGN"
@@ -184,7 +184,7 @@ start_srv
 W0=$(walks_now)
 conf "" "memory-limit 64m;"
 $KCTL reconfig > /dev/null 2>&1
-i=0; while [ $i -lt 600 ] && ! $KCTL dbstatus 2>/dev/null | grep -q "^apex: .*walking=1"; do sleep 0.05; i=$((i + 1)); done
+i=0; while kari_poll i 600 && ! $KCTL dbstatus 2>/dev/null | grep -q "^apex: .*walking=1"; do sleep 0.05; i=$((i + 1)); done
 # (a query for a zone out of memory, once the walk has used the burst and goes at the pace of the rate: it takes a token only from a bucket that is more than half full)
 sleep 2
 WQ=0
@@ -270,7 +270,7 @@ wait_walk "${W0:-0}"
 kill "$H1" "$H2" 2>/dev/null
 wait "$H1" "$H2" 2>/dev/null
 H1=""; H2=""
-i=0; while [ $i -lt 300 ] && [ "$(stat resident)" -gt $((LIM / 100 * 95)) ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && [ "$(stat resident)" -gt $((LIM / 100 * 95)) ]; do sleep 0.1; i=$((i + 1)); done
 RES=$(stat resident)
 [ "$RES" -le $((LIM / 100 * 95)) ] && pass "when the transfers end the cache manager takes the zones out of memory again ($RES bytes)" || fail "resident is still $RES (limit $LIM)"
 [ "$(q www.e.test)" = "192.0.2.80" ] && pass "a query for a zone out of memory is answered again" || fail "www.e.test: $(q www.e.test)"

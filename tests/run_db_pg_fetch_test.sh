@@ -118,7 +118,7 @@ zn() { printf 'z%04d' "$1"; }
 waitfor() {   # waitfor SECONDS COMMAND...: the command succeeds within SECONDS
     w=$1; shift
     i=0
-    while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
+    while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
 field() {   # field LINE-PREFIX KEY: the number after KEY= on the first dbstatus line that starts with LINE-PREFIX
@@ -284,7 +284,7 @@ echo "  $RIGHT of $TOTAL queries got their address, $WRONG got another one"
 [ "$RIGHT" -ge $((TOTAL / 4)) ] && pass "a good part of the queries was answered ($RIGHT of $TOTAL) although the zones do not fit memory-limit" || fail "only $RIGHT of $TOTAL queries were answered"
 EVS=$($KCTL dbstatus 2>/dev/null | grep '^cache:' | head -1 | sed -n 's/.* evictions=\([0-9]*\).*/\1/p')
 [ "${EVS:-0}" -gt 0 ] && pass "the cache manager took zones out during the bursts ($EVS evictions)" || fail "no evictions: the stress did not churn the cache"
-i=0; while [ $i -lt 300 ] && [ "$(q_one www.c0001.test)" != "192.0.2.2" ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && [ "$(q_one www.c0001.test)" != "192.0.2.2" ]; do sleep 0.1; i=$((i + 1)); done
 [ "$(q_one www.c0001.test)" = "192.0.2.2" ] && pass "the server goes on answering" || fail "no answer after the stress"
 grep -q "fetch worker\|protocol error" "$LOG" && fail "the log mentions a worker or a protocol error: $(grep 'fetch worker\|protocol error' "$LOG" | head -2)" || pass "no worker or protocol error in the log"
 grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$LOG" 2>/dev/null && fail "sanitizer report in the server log" || pass "no sanitizer report in the server log"

@@ -155,7 +155,7 @@ zname() { printf 'z%04d.test' "$1"; }
 waitfor() {   # waitfor SECONDS COMMAND...
     w=$1; shift
     i=0
-    while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
+    while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
 # pass_all FIRST LAST STEP: a www query for each zone, 8 at a time; prints the number that were not answered with 192.0.2.80
@@ -638,7 +638,7 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
         waitfor 90 bulk_over && pass "the unlogged first fill is over: what is written from here on needs room in the journal" || fail "the unlogged first fill goes on: store.bulk.active=$(sf store.bulk.active)"
     fi
     st_bad=0; i=0
-    while [ $i -lt 5 ]; do [ "$(sf store.state)" = degraded ] && [ "$(sf store.space.level)" = degraded ] || st_bad=$((st_bad + 1)); sleep 1; i=$((i + 1)); done
+    while kari_poll i 5; do [ "$(sf store.state)" = degraded ] && [ "$(sf store.space.level)" = degraded ] || st_bad=$((st_bad + 1)); sleep 1; i=$((i + 1)); done
     [ "$st_bad" = 0 ] && pass "while it is full the store says so for 5 s in a row (store.state=degraded, store.space.level=degraded): it does not go back to ok while images are refused" || fail "the store said ok $st_bad times in 5 s while full: state=$(sf store.state) level=$(sf store.space.level)"
     [ "${FB1:-0}" -lt "$NZ" ] 2>/dev/null && pass "the fill does not go through the store again while it is full ($FB1 bodies fetched for $NZ zones)" || fail "$FB1 bodies fetched for $NZ zones: the fill went through the store again while it was full"
     pass_all 1 "$NZ" 7
@@ -695,7 +695,7 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     OLD_NZ=$NZ
     f_pass() { NZ=$2; pass_all "$1" "$2" "$3"; NZ=$OLD_NZ; }        # (pass_all goes on to NZ)
     f_secs() { f_pass $((F_P + 1)) $((F_P + F_S)) 1; [ "$PASS_BAD" = 0 ]; }
-    f_wait() { i=1; while ! f_secs && [ $i -lt 8 ]; do sleep 5; i=$((i + 1)); done; }      # (until every transfer was made)
+    f_wait() { i=1; while ! f_secs && kari_poll i 8; do sleep 5; i=$((i + 1)); done; }      # (until every transfer was made)
     f_wait
     [ "$PASS_BAD" = 0 ] && pass "all $PASS_N secondary zones are answered while the store is full" || fail "$PASS_BAD of $PASS_N secondary zones are not answered while the store is full: $(head -2 "$T/pass.bad" | tr '\n' ' ')"
     f_pass 1 "$F_P" 7

@@ -65,7 +65,7 @@ rc=0
 # wait_answer <port> <qname> <expected A> <seconds>
 wait_answer() {
     _i=0
-    while [ $_i -lt "$4" ]; do
+    while kari_poll _i "$4" $(($4 + 30)); do
         if ./dag "$2" A @127.0.0.1 -p "$1" +short +time=1 +tries=1 2>/dev/null | grep -qx "$3"; then
             return 0
         fi
@@ -301,7 +301,7 @@ pids="$pids $!"
 
 (
     i=0
-    while [ $i -lt "$HUPS" ]; do
+    while kari_poll i "$HUPS"; do
         write_catalog $((i + 2)) $(( (i + 1) % 2 ))
         chmod 644 "$WORK/cat.test.zone"
         kill -HUP "$PRIMARY_PID" 2>/dev/null

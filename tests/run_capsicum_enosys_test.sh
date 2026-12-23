@@ -76,7 +76,7 @@ run_with_fault() { # $1 = KARI_FI_SPEC; waits for an answer or for the exit
     SERVER_PID=$!
     i=0
     ANSWERED=0
-    while [ $i -lt 40 ] && kill -0 "$SERVER_PID" 2>/dev/null; do
+    while kari_poll i 40 && kill -0 "$SERVER_PID" 2>/dev/null; do
         if "$DAG" @127.0.0.1 -p "$PORT" www.example.test A +time=1 +tries=1 +nohexdump 2>/dev/null | grep -q "status: NOERROR"; then
             ANSWERED=1; break
         fi

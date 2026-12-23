@@ -295,9 +295,13 @@ run_check "Query to forward zone via TCP (+tcp) returns upstream response" \
     "192\.0\.2\.1"
 
 # Scenario 3: Dead upstream returns SERVFAIL immediately instead of hanging
+T0=$(date +%s)
 run_check "Query to unreachable forwarder returns SERVFAIL" \
     "$DAG @127.0.0.1 -p $PORT test.fwd-dead.example A +timeout=10 +tries=1" \
     "SERVFAIL"
+EL=$(($(date +%s) - T0))
+echo -n "Test: ... at once (forward-timeout 500 ms, not the 10 s of dag) ... "
+if [ "$EL" -le 5 ]; then echo "OK"; else echo "FAILED ($EL s)"; FAILED=$((FAILED + 1)); fi
 
 # Scenario 4: Failover to second forwarder when first is dead
 run_check "Query fails over to second forwarder when first is unreachable" \

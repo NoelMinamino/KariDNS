@@ -55,7 +55,7 @@ USER_OPT=""
 [ "$(id -u)" = "0" ] && USER_OPT="user \"nobody\"; group \"$(id -gn nobody 2>/dev/null || echo nobody)\";"
 ctl() { ./karictl -t 200 -s "$T/$1.sock" -f "$T/ctl.conf" "$2" ${3:-} 2>&1; }
 status_num() { ctl "$1" status | sed -n "s/^$2: \([0-9][0-9]*\).*/\1/p" | head -1; }
-serial_of() { ./dag @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=10 +tries=2 2>/dev/null | awk '{print $3}' | head -1; }
+serial_of() { ./dag @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=${3:-10} +tries=2 2>/dev/null | awk '{print $3}' | head -1; }
 # timed NAME CMD: "<ms> <first line of the reply>"
 timed() { s=$1; shift; t0=$(now_ms); out=$(ctl "$s" "$@" | head -1); t1=$(now_ms); echo "$((t1 - t0)) $out"; }
 sanitizer_clean() {
@@ -113,11 +113,11 @@ case "$*" in *"reload postponed"*) [ "$1" -lt 700 ] && pass "a reload while one 
 N0=$(grep -c "reloaded successfully" "$T/a.log")
 ctl a status | grep -q "^retired zone snapshots waiting: [1-9]" && pass "status: a retired snapshot waits for the reader" || fail "status: $(ctl a status | grep 'retired zone')"
 echo "   (waiting for the end of the hold)"
-i=0; while [ "$(status_num a "retired zone versions waiting")" != "0" ] && [ $i -lt 900 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(status_num a "retired zone versions waiting")" != "0" ] && kari_poll i 900 120; do sleep 0.1; i=$((i + 1)); done
 [ "$(status_num a "retired zone versions waiting")" = "0" ] && pass "the hold over, the retired versions are freed (0)" || fail "retired zone versions waiting: $(status_num a "retired zone versions waiting")"
 i=0; while [ "$(grep -c "reloaded successfully" "$T/a.log")" -le "$N0" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
 [ "$(grep -c "reloaded successfully" "$T/a.log")" -gt "$N0" ] && pass "the postponed reload is done by the server when the reader has left" || fail "the postponed reload was not done"
-i=0; while [ "$(status_num a "retired zone snapshots waiting")" != "0" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(status_num a "retired zone snapshots waiting")" != "0" ] && kari_poll i 300; do sleep 0.1; i=$((i + 1)); done
 [ "$(status_num a "retired zone snapshots waiting")" = "0" ] && [ "$(status_num a "retired zone versions waiting")" = "0" ] && pass "everything is freed (snapshots and versions waiting: 0)" \
     || fail "after the hold: $(ctl a status | grep 'retired zone')"
 [ "$(serial_of "$P1" z1234.test)" = "1" ] && pass "the zones are served" || fail "z1234.test: '$(serial_of "$P1" z1234.test)'"
@@ -161,7 +161,7 @@ EOF
     t0=$(now_ms)
     R=$(ctl b reload | head -1)
     echo "   reload: $R"
-    i=0; while [ "$(serial_of "$P2" d0001.test)$(serial_of "$P2" d1500.test)" != "22" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ "$(serial_of "$P2" d0001.test 1)$(serial_of "$P2" d1500.test 1)" != "22" ] && kari_poll i 300; do sleep 0.1; i=$((i + 1)); done
     t1=$(now_ms)
     [ "$(serial_of "$P2" d0001.test)$(serial_of "$P2" d1500.test)" = "22" ] && pass "the batch of 1500 zones is applied during the hold ($((t1 - t0)) ms)" \
         || fail "after the batch: d0001 '$(serial_of "$P2" d0001.test)', d1500 '$(serial_of "$P2" d1500.test)'"
@@ -173,9 +173,9 @@ EOF
     sqlite3 "$T/db/z.db" "UPDATE records SET content = REPLACE(content, ' 2 3600 600 ', ' 3 3600 600 ') WHERE type = 'SOA' AND domain_id = (SELECT id FROM domains WHERE name = 'd0007.test');"
     R=$(ctl b reload | head -1)
     case "$R" in *"reload postponed"*) pass "a second full reload during the hold is postponed" ;; *) fail "the second reload: '$R'" ;; esac
-    i=0; while [ "$(status_num b "retired zone versions waiting")" != "0" ] && [ $i -lt 900 ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ "$(status_num b "retired zone versions waiting")" != "0" ] && kari_poll i 900 120; do sleep 0.1; i=$((i + 1)); done
     [ "$(status_num b "retired zone versions waiting")" = "0" ] && pass "the hold over, the retired versions are freed (0)" || fail "retired zone versions waiting: $(status_num b "retired zone versions waiting")"
-    i=0; while [ "$(serial_of "$P2" d0007.test)" != "3" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ "$(serial_of "$P2" d0007.test 1)" != "3" ] && kari_poll i 300; do sleep 0.1; i=$((i + 1)); done
     [ "$(serial_of "$P2" d0007.test)" = "3" ] && pass "the tick applied the postponed reload with its request to the loader: the changed row is served (serial 3)" \
         || fail "after the postponed reload: d0007.test serial '$(serial_of "$P2" d0007.test)' (the loader was not asked)"
     grep -q "The postponed reload was applied" "$T/b.log" && pass "the log says the postponed reload was applied" || fail "no 'The postponed reload was applied' line"
@@ -197,7 +197,7 @@ EOF
 chmod 644 "$T/c.conf"
 "$KARIDNS" -f "$T/c.conf" > "$T/c.log" 2>&1 &
 PIDS="$PIDS $!"
-i=0; until ./dag @127.0.0.1 -p "$P3" normal.p.test A +short +nohexdump +time=2 +tries=1 2>/dev/null | grep -q 192.0.2.7 || [ $i -ge 75 ]; do sleep 0.2; i=$((i + 1)); done
+i=0; until ./dag @127.0.0.1 -p "$P3" normal.p.test A +short +nohexdump +time=2 +tries=1 2>/dev/null | grep -q 192.0.2.7 || ! kari_poll i 75; do sleep 0.2; i=$((i + 1)); done
 [ $i -lt 75 ] && pass "the program zone answers" || fail "the program zone does not answer"
 : > "$T/plugin.pl.slow"; chmod 666 "$T/plugin.pl.slow"   # (the plugin appends a line when the slow query reaches it)
 ./dag @127.0.0.1 -p "$P3" slow.p.test A +short +nohexdump +time=6 +tries=1 > "$T/slow.out" 2>&1 &

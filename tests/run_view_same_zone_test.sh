@@ -127,7 +127,7 @@ fi
 "$KARIDNS" -f "$TMP_DIR/karidns.conf" > "$TMP_DIR/karidns.log" 2>&1 &
 SERVER_PID=$!
 i=0
-while [ $i -lt 50 ]; do
+while kari_poll i 50; do
     "$DAG" v.test SOA @127.0.0.1 -p $PORT +short +time=1 +tries=1 2>/dev/null | grep -q hostmaster && break
     sleep 0.2; i=$((i + 1))
 done

@@ -62,7 +62,7 @@ IS_ROOT=0; [ "$(id -u)" = "0" ] && IS_ROOT=1
 wait_for() {   # wait_for SECONDS COMMAND...: until COMMAND succeeds (a bounded wait: the other side only needs time, it never gets a different answer accepted)
     _s=$1; shift
     _i=0
-    while [ $_i -lt $((_s * 5)) ]; do "$@" && return 0; sleep 0.2; _i=$((_i + 1)); done
+    while kari_poll _i $((_s * 5)) $((_s + 60)); do "$@" && return 0; sleep 0.2; _i=$((_i + 1)); done
     return 1
 }
 

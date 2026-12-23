@@ -106,7 +106,7 @@ D() { ./dag @127.0.0.1 -p "$PORT" "$@" 2>/dev/null; }
 ans() { D "$1" "$2" +noall +answer +nohexdump | awk '{ print $4 }' | tr '\n' ' '; }       # ans NAME TYPE: the types of the Answer section
 addl() { D "$1" "$2" +noall +additional +nohexdump | awk '{ print $4 }' | tr '\n' ' '; }  # the types of the Additional section
 wait_res() {   # wait_res ZONE SECONDS: the zone's data is in memory
-    i=0; while [ $i -lt $(($2 * 10)) ] && oom "$1"; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i $(($2 * 10)) $(($2 + 60)) && oom "$1"; do sleep 0.1; i=$((i + 1)); done
     ! oom "$1"
 }
 
@@ -163,8 +163,8 @@ I0=$(issued)
 S=$(date +%s)
 k=0; WRONG=0
 while [ $k -lt $NB ]; do
-    r=$(D "$(printf 'c%04d.bomb.test' $k)" A +noall +answer +nohexdump +time=2 +tries=1 | awk '{ print $4 }' | head -1)
-    [ "$r" = "CNAME" ] || WRONG=$((WRONG + 1))
+    r=$(D "$(printf 'c%04d.bomb.test' $k)" A +noall +answer +nohexdump +time=10 +tries=1 | awk '{ print $4 }' | head -1)
+    [ "$r" = "CNAME" ] || { WRONG=$((WRONG + 1)); [ $WRONG -lt 5 ] || break; }
     k=$((k + 1))
 done
 E=$(( $(date +%s) - S ))

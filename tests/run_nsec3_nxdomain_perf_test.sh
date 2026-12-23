@@ -87,7 +87,7 @@ EOF
 "$KARIDNS" -f "$TMP_DIR/k.conf" > "$TMP_DIR/k.log" 2>&1 &
 PID=$!
 i=0
-while [ $i -lt 100 ]; do
+while kari_poll i 100; do
     "$DAG" nsec3.test SOA @127.0.0.1 -p $PORT +short +time=1 +tries=1 2>/dev/null | grep -q hostmaster && break
     sleep 0.2; i=$((i + 1))
 done

@@ -291,7 +291,7 @@ xfr_ok "edit.test: 127.0.0.2 may transfer now" edit.test 127.0.0.2
 xfr_no "edit.test: 127.0.0.1 may not any more" edit.test 127.0.0.1
 sq "UPDATE domainmetadata SET content = '127.0.0.1' WHERE kind = 'ALLOW-AXFR-FROM' AND domain_id = (SELECT id FROM domains WHERE name = 'edit.test')"
 $KCTL reload > /dev/null 2>&1                      # reload (all): found through the change log
-i=0; while [ $i -lt 150 ]; do xfr edit.test 127.0.0.1 && break; sleep 0.2; i=$((i + 1)); done
+i=0; while kari_poll i 150; do xfr edit.test 127.0.0.1 && break; sleep 0.2; i=$((i + 1)); done
 xfr_ok "edit.test: back to 127.0.0.1 by reload (all)" edit.test 127.0.0.1
 
 # ================================================================ profiles
@@ -322,7 +322,7 @@ xfr_no "prof.test: and not 127.0.0.1" prof.test 127.0.0.1
 sq "UPDATE karidns_profiles SET settings = 'allow-transfer { 127.0.0.1; };' WHERE name = 'gold'"
 sq "SELECT count(*) FROM karidns_changes" > /dev/null
 $KCTL reload > /dev/null 2>&1                      # reload (all): the trigger on karidns_profiles logged both zones
-i=0; while [ $i -lt 150 ]; do xfr prof.test 127.0.0.1 && break; sleep 0.2; i=$((i + 1)); done
+i=0; while kari_poll i 150; do xfr prof.test 127.0.0.1 && break; sleep 0.2; i=$((i + 1)); done
 xfr_ok "prof.test: back to 127.0.0.1 by reload (all) (the trigger on karidns_profiles logged the zone)" prof.test 127.0.0.1
 xfr_no "prof2.test: still its own ACL" prof2.test 127.0.0.1
 

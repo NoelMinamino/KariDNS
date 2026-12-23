@@ -335,7 +335,7 @@ kill -STOP "$LP"
 sq "UPDATE records SET content = '192.0.2.12' WHERE name = 'www.db1.test'"
 kill -9 "$LP"
 i=0; P2=""
-while [ $i -lt 300 ]; do P2=$(loader_pid); [ -n "$P2" ] && [ "$P2" != "$LP" ] && break; P2=""; sleep 0.1; i=$((i + 1)); done
+while kari_poll i 300; do P2=$(loader_pid); [ -n "$P2" ] && [ "$P2" != "$LP" ] && break; P2=""; sleep 0.1; i=$((i + 1)); done
 [ -n "$P2" ] && pass "the loader was restarted (pid $P2)" || fail "no restarted loader"
 BN=1
 NDB=$(sq "SELECT count(*) FROM domains")
@@ -344,7 +344,7 @@ expect_batch "restart (db1 changed while the loader was down)" $NDB 1 0 0 $((NDB
 check_ans "www.db1.test A has the address written while the loader was down" "192.0.2.12" www.db1.test A
 kill -9 "$P2"
 i=0; P3=""
-while [ $i -lt 300 ]; do P3=$(loader_pid); [ -n "$P3" ] && [ "$P3" != "$P2" ] && break; P3=""; sleep 0.1; i=$((i + 1)); done
+while kari_poll i 300; do P3=$(loader_pid); [ -n "$P3" ] && [ "$P3" != "$P2" ] && break; P3=""; sleep 0.1; i=$((i + 1)); done
 BN=1
 kari_wait_log "$T/srv.log" "Backend result for batch 1:" 15 3 && pass "second restart: batch done" || fail "second restart: no result"
 l=$(grep "\[DB\] batch 1 (startup) sent" "$T/srv.log" | tail -1)

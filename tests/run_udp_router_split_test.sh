@@ -116,7 +116,7 @@ start_server() {
     "$KARIDNS" -f "$T/karidns.conf" > "$LOG" 2>&1 &
     SERVER_PID=$!
     i=0
-    while [ $i -lt 100 ]; do
+    while kari_poll i 100; do
         ctl ipcstats >/dev/null 2>&1 && break
         kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.2
@@ -178,9 +178,9 @@ one_server() {
     load "$lbl: 64 source ports" 20000 64 256 16 0
     # (the counters are read until they reach the 20000 or 10 s are up: a router or a worker that is late on a loaded host is waited for)
     if [ "$MODE" = "backend" ]; then
-        i=0; while [ $i -lt 150 ] && [ "$(($(wrecv_sum) - wsum0))" -lt $((20000 - LOST_Q)) ]; do sleep 0.2; i=$((i + 1)); done
+        i=0; while kari_poll i 150 && [ "$(($(wrecv_sum) - wsum0))" -lt $((20000 - LOST_Q)) ]; do sleep 0.2; i=$((i + 1)); done
     else
-        i=0; while [ $i -lt 150 ] && [ "$(($(routed_sum) - sum0))" -lt $((20000 - LOST_Q)) ]; do sleep 0.2; i=$((i + 1)); done
+        i=0; while kari_poll i 150 && [ "$(($(routed_sum) - sum0))" -lt $((20000 - LOST_Q)) ]; do sleep 0.2; i=$((i + 1)); done
     fi
     sum1=$(routed_sum); wsum1=$(wrecv_sum); drop1=$(ipcv ipc.dropped.total)
     if [ "$LAST_SOCKS" = "64" ]; then ok "$lbl: every socket was answered"; else bad "$lbl: $LAST_SOCKS of 64 sockets were answered"; fi

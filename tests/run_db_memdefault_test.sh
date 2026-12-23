@@ -112,7 +112,7 @@ field() { echo "$1" | tr ' ' '\n' | sed -n "s/^$2=//p" | head -1; }
 # waitcache PATTERN SECONDS: until the cache: line matches PATTERN (a reconfig reaches the cache manager within a second)
 waitcache() {
     i=0; n=$(($2 * 10))
-    while [ $i -lt $n ] && ! cacheline | grep -q "$1"; do sleep 0.1; i=$((i + 1)); done
+    while kari_poll i $n && ! cacheline | grep -q "$1"; do sleep 0.1; i=$((i + 1)); done
     cacheline | grep -q "$1"
 }
 reconf() { conf "$1"; $KCTL reconfig > "$T/reconfig.out" 2>&1 || { fail "karictl reconfig: $(head -2 "$T/reconfig.out")"; return 1; }; }
@@ -135,7 +135,7 @@ CACHE_STRESS_SWEEP_WAIT_S=60 perl tests/db/cache_stress.pl 127.0.0.1 "$PORT" $NZ
 echo "  sweep: $(cat "$T/sweep.out")"
 grep -q "wrong=0 notready=0 timeout=0" "$T/sweep.out" && pass "every zone answered right" || { fail "the sweep: $(cat "$T/sweep.out")"; head -3 "$T/sweep.err"; }
 # the cache manager takes zones out every 50 ms and a zone taken out is freed after the next publication: wait (bounded) for the level to settle under the line
-i=0; while [ $i -lt 100 ]; do
+i=0; while kari_poll i 100; do
     C=$(cacheline); R=$(field "$C" resident)
     [ -n "$R" ] && [ "$R" -le $((LIM * 115 / 100 + 262144)) ] && break
     sleep 0.1; i=$((i + 1))

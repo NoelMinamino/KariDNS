@@ -102,7 +102,7 @@ EOF
 "$KARIDNS" -f "$TMP_DIR/primary.conf" > "$TMP_DIR/primary.log" 2>&1 &
 P_PID=$!
 i=0
-while [ $i -lt 50 ]; do
+while kari_poll i 50; do
     "$DAG" esc.test SOA @127.0.0.1 -p $PPORT +short +time=1 +tries=1 2>/dev/null | grep -q hostmaster && break
     sleep 0.2; i=$((i + 1))
 done
@@ -155,7 +155,7 @@ expect $PPORT 'new.k\032z.test' A "NOERROR 192.0.2.21" "record added before the 
 S_PID=$!
 i=0
 S_SERIAL=""
-while [ $i -lt 60 ]; do
+while kari_poll i 60; do
     S_SERIAL=$("$DAG" esc.test SOA @127.0.0.1 -p $SPORT +short +time=1 +tries=1 2>/dev/null | awk '{print $3}')
     [ "$S_SERIAL" = "1" ] && break
     sleep 0.5; i=$((i + 1))
@@ -193,7 +193,7 @@ EOF
         "$KARIDNS" -f "$TMP_DIR/n3.conf" > "$TMP_DIR/n3.log" 2>&1 &
         S_PID=$!
         i=0
-        while [ $i -lt 50 ]; do
+        while kari_poll i 50; do
             "$DAG" n3.test SOA @127.0.0.1 -p $SPORT +short +time=1 +tries=1 2>/dev/null | grep -q hostmaster && break
             sleep 0.2; i=$((i + 1))
         done

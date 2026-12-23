@@ -81,7 +81,7 @@ wait_gone() { # wait_gone PID SECONDS
 }
 wait_ans() { # wait_ans PORT NAME EXPECTED SECONDS
     _i=0
-    while [ $_i -lt $(($4 * 5)) ]; do [ "$(ans "$1" "$2" A 1)" = "$3" ] && return 0; sleep 0.2; _i=$((_i + 1)); done
+    while kari_poll _i $(($4 * 5)) $(($4 + 60)); do [ "$(ans "$1" "$2" A 1)" = "$3" ] && return 0; sleep 0.2; _i=$((_i + 1)); done
     return 1
 }
 

@@ -138,7 +138,7 @@ OKPID=$!
 PIDS="$PIDS $OKPID"
 up=0
 i=0
-while [ $i -lt 50 ]; do
+while kari_poll i 50; do
     case "$("$DAG" @127.0.0.1 -p "$PORT" t.test SOA +time=1 +tries=1 +short 2>/dev/null)" in
         *hostmaster*) up=1; break ;;
     esac
@@ -171,7 +171,7 @@ as_user "$KARIDNS" -f "$TMP/nouser.conf" > "$TMP/nouser.out" 2>&1 &
 NPID=$!
 PIDS="$PIDS $NPID"
 up=0; i=0
-while [ $i -lt 50 ]; do
+while kari_poll i 50; do
     case "$("$DAG" @127.0.0.1 -p "$PORT" t.test SOA +time=1 +tries=1 +short 2>/dev/null)" in
         *hostmaster*) up=1; break ;;
     esac

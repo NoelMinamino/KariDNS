@@ -86,7 +86,7 @@ sf() { $KA store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
 lk() { $KA dbstatus 2>/dev/null | grep '^lookup of names' | tr ' ' '\n' | sed -n "s/^$1=//p" | head -1; }
 lkall() { $KA dbstatus 2>/dev/null | grep '^lookup of names' | sed 's/.*: //'; }
 fq() { $KA dbstatus 2>/dev/null | grep '^fetchq:' | tr ' ' '\n' | sed -n "s/^$1=//p" | head -1; }
-waitfor() { w=$1; shift; i=0; while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+waitfor() { w=$1; shift; i=0; while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 stored_all() { [ "$(sf store.zones.stored)" -ge "$NZ" ] 2>/dev/null; }
 lookup_ready() { [ "$(lk ready)" = yes ]; }
 none_in_flight() { [ "$(lk in_flight)" = 0 ]; }

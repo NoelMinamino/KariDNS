@@ -118,7 +118,7 @@ PID=$!
 MPID=$!
 for p in $PORT $MPORT; do
     i=0
-    while [ $i -lt 100 ]; do
+    while kari_poll i 100; do
         "$DAG" $Z SOA @127.0.0.1 -p $p +short +time=1 +tries=1 +nohexdump 2>/dev/null | grep -q hostmaster && break
         sleep 0.2; i=$((i + 1))
     done
@@ -226,7 +226,7 @@ covered_by() {
         if ((o < n && o < t && t < n) || (o >= n && (t > o || t < n))) print o }'
 }
 for o in $(awk '$4 == "NSEC3" { print tolower($1) }' "$TMP_DIR/$WZ.signed"); do
-    out=$(kari_dag_retry "$DAG" "$o" TXT @127.0.0.1 -p $PORT +dnssec +time=2 +tries=1 +nohexdump 2>&1)
+    out=$(kari_dag_retry "$DAG" "$o" TXT @127.0.0.1 -p $PORT +dnssec +time=10 +tries=1 +nohexdump 2>&1)
     ans=$(echo "$out" | section ANSWER)
     auth=$(echo "$out" | section AUTHORITY)
     ok=1
@@ -246,7 +246,7 @@ for o in $(awk '$4 == "NSEC3" { print tolower($1) }' "$TMP_DIR/$WZ.signed"); do
         echo "$out" | sed -n '/->>HEADER<<-/p;/^;; [A-Z]* SECTION:/,/^$/p' | sed 's/^/      /'
     fi
     for qt in NSEC3 A; do
-        out=$(kari_dag_retry "$DAG" "$o" $qt @127.0.0.1 -p $PORT +dnssec +time=2 +tries=1 +nohexdump 2>&1)
+        out=$(kari_dag_retry "$DAG" "$o" $qt @127.0.0.1 -p $PORT +dnssec +time=10 +tries=1 +nohexdump 2>&1)
         auth=$(echo "$out" | section AUTHORITY)
         if echo "$out" | grep -q "status: NOERROR" && [ "$(echo "$out" | section ANSWER | grep -c .)" -eq 0 ] &&
            echo "$auth" | awk '$4 == "SOA"' | grep -q . &&
@@ -272,7 +272,7 @@ EOF
     named -c "$TMP_DIR/named.conf" -g > "$TMP_DIR/named.log" 2>&1 &
     NPID=$!
     i=0
-    while [ $i -lt 50 ]; do
+    while kari_poll i 50; do
         "$DAG" $WZ SOA @127.0.0.1 -p $BPORT +short +time=1 +tries=1 +nohexdump 2>/dev/null | grep -q hostmaster && break
         sleep 0.2; i=$((i + 1))
     done

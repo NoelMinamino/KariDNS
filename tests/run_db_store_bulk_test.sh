@@ -83,7 +83,7 @@ mkconf a "$T/karidns-dbloader.real"
 mkconf p "$T/karidns-dbloader"
 sf() { $KA store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
 n0() { v=$(sf "$1"); echo "${v:-0}"; }
-waitfor() { w=$1; shift; i=0; while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+waitfor() { w=$1; shift; i=0; while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 stored_all() { [ "$(n0 store.zones.stored)" -ge "$NZ" ] 2>/dev/null; }
 bulk_over() { [ "$(sf store.bulk.active)" = 0 ]; }
 fv() { echo "$1" | tr ' ' '\n' | sed -n "s/^$2=//p" | head -1; }
@@ -102,7 +102,7 @@ burst_all() {     # every zone of the database answers NOERROR (one query for ww
 # watch_fill LOG: while the fill runs, the largest store.journal.bytes_written seen (JW), the bulk state, until the fill is over or 300 s
 watch_fill() {
     JW=0; SEEN=0; i=0
-    while [ $i -lt 3000 ]; do
+    while kari_poll i 3000 330; do
         a=$(sf store.bulk.active); w=$(n0 store.journal.bytes_written)
         if [ "${a:-0}" != 0 ]; then SEEN=1; [ "$w" -gt "$JW" ] 2>/dev/null && JW=$w; fi
         [ "$SEEN" = 1 ] && [ "${a:-0}" = 0 ] && return 0

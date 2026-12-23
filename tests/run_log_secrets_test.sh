@@ -159,7 +159,7 @@ up p && pass "start: P (karidns -d 99) is up" || fail "start: P did not come up"
 up s && pass "start: S (level 0) is up" || fail "start: S did not come up"
 ctl p status | grep -q '^debug level: 99$' && pass "start: P runs at debug level 99" || fail "start: P's level: $(ctl p status | grep debug)"
 wl "$LOGD/p.log" 'database: info: \[DB\] loader connected' 30 || fail "start: P's loader did not connect"
-_i=0; while [ $_i -lt 120 ] && [ "$(serial_of $SP +time=1)" != 1 ]; do sleep 0.25; _i=$((_i + 1)); done
+_i=0; while kari_poll _i 120 && [ "$(serial_of $SP +time=1)" != 1 ]; do sleep 0.25; _i=$((_i + 1)); done
 [ "$(serial_of $SP)" = 1 ] && pass "AXFR in: S has pri.test from P (TSIG xfer-key)" || fail "AXFR in: S has no pri.test"
 [ "$(cnt "$LOGD/s.log" ': debug [0-9]*: ')" = 0 ] && pass "L: S at level 0 wrote no debug line (start, AXFR in)" || fail "L: S wrote debug lines at level 0"
 [ ! -s "$T/sdir/karidns.run" ] && pass "L: S's karidns.run stays empty at level 0" || fail "L: S's karidns.run has lines at level 0"
@@ -173,7 +173,7 @@ macs "$T/upd1.out" >> "$T/macs"
 d $PP pri.test A --update-add 'u2.pri.test 300 A 192.0.2.102' | grep -q "status: REFUSED" && pass "UPDATE: unsigned: refused" || fail "UPDATE: unsigned was not refused"
 d $PP pri.test A --update-add 'u3.pri.test 300 A 192.0.2.103' -y "hmac-sha256:xfer-key:$XFR_B64" | grep -q "status: REFUSED" && pass "UPDATE: signed with a key allow-update does not name: refused" || fail "UPDATE: wrong key was not refused"
 # the UPDATE made serial 2; P sends a NOTIFY at its next tick, S refreshes with an IXFR
-_i=0; while [ $_i -lt 120 ] && [ "$(serial_of $SP +time=1)" != 2 ]; do sleep 0.25; _i=$((_i + 1)); done
+_i=0; while kari_poll _i 120 && [ "$(serial_of $SP +time=1)" != 2 ]; do sleep 0.25; _i=$((_i + 1)); done
 [ "$(serial_of $SP)" = 2 ] && pass "NOTIFY + IXFR in: S followed P to serial 2" || fail "NOTIFY + IXFR in: S has serial $(serial_of $SP)"
 ctl p notify pri.test | grep -q '^OK' && pass "control: notify pri.test (good key)" || fail "control: notify"
 ctl s retransfer pri.test | grep -q '^OK' && pass "control: retransfer on S" || fail "control: retransfer"
@@ -283,7 +283,7 @@ DP0=$(cnt "$LOGD/p.log" ': debug [0-9]*: '); DS0=$(cnt "$LOGD/s.log" ': debug [0
 d $PP pri.test A --update-add 'u4.pri.test 300 A 192.0.2.104' -y "hmac-sha256:upd-key:$UPD_B64" | grep -q "status: NOERROR" || fail "level 0: UPDATE"
 d $PP pri.test A --update-add 'u5.pri.test 300 A 192.0.2.105' -y "hmac-sha256:upd-key:$UPD_B64" | grep -q "status: NOERROR" || fail "level 0: UPDATE 2"
 PSER=$(serial_of $PP)
-_i=0; while [ $_i -lt 120 ] && [ "$(serial_of $SP +time=1)" != "$PSER" ]; do sleep 0.25; _i=$((_i + 1)); done
+_i=0; while kari_poll _i 120 && [ "$(serial_of $SP +time=1)" != "$PSER" ]; do sleep 0.25; _i=$((_i + 1)); done
 [ "$(serial_of $SP)" = "$PSER" ] && pass "level 0: NOTIFY + transfer in to serial $PSER" || fail "level 0: S has serial $(serial_of $SP)"
 d $PP pri.test AXFR -y "hmac-sha256:xfer-key:$XFR_B64" > /dev/null
 "$BIN/karictl" -s "$T/s.sock" -f "$T/bad.key" status > /dev/null 2>&1

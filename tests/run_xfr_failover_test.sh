@@ -67,11 +67,11 @@ wait_grep() { # PATTERN FILE [SECONDS]
     while [ $_i -lt "${3:-10}" ]; do grep -q -- "$1" "$2" 2>/dev/null && return 0; sleep 1; _i=$((_i + 1)); done
     return 1
 }
-dag_soa() { "$DAG" @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=10 +tries=1 2>/dev/null; }
-serial_of() { dag_soa "$1" "$2" | awk '{print $3}'; }
+dag_soa() { "$DAG" @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=${3:-10} +tries=1 2>/dev/null; }
+serial_of() { dag_soa "$1" "$2" "${3:-}" | awk '{print $3}'; }
 wait_serial() { # PORT ZONE SERIAL [SECONDS]
     _i=0
-    while [ $_i -lt "${4:-20}" ]; do [ "$(serial_of "$1" "$2")" = "$3" ] && return 0; sleep 1; _i=$((_i + 1)); done
+    while kari_poll _i "${4:-20}" $((${4:-20} + 30)); do [ "$(serial_of "$1" "$2" 1)" = "$3" ] && return 0; sleep 1; _i=$((_i + 1)); done
     return 1
 }
 zone() { # zone FILE ORIGIN SERIAL [REFRESH RETRY EXPIRE]
@@ -331,7 +331,7 @@ start sx
 t0=$(date +%s)
 last=0
 i=0
-while [ $i -lt 40 ]; do
+while kari_poll i 40; do
     ok=0
     for z in 1 2 3 4 5; do [ "$(serial_of "$SX" q$z.test)" = "1" ] && ok=$((ok + 1)); done
     if [ "$ok" -eq 5 ]; then last=$(date +%s); break; fi

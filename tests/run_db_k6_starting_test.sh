@@ -97,7 +97,7 @@ stop_srv() {
     kill -KILL "$SRV" 2>/dev/null
     SRV=""
 }
-waitfor() { w=$1; shift; i=0; while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+waitfor() { w=$1; shift; i=0; while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 ctl_up() { $KA status > /dev/null 2>&1; }
 st_has() { $KA status 2>/dev/null | grep -q "$1"; }
 db_has() { $KA dbstatus 2>/dev/null | grep -q "$1"; }
@@ -176,7 +176,7 @@ waitfor 60 ctl_up || fail "the control channel did not answer"
 waitfor 30 st_has '^database: starting for' && pass "starting" || { fail "status does not say starting"; say_state; }
 grep -q '\[DB\] starting: .*SERVFAIL' "$T/a.log" && pass "the begin line names SERVFAIL" || fail "the begin line: $(grep '\[DB\] starting:' "$T/a.log" | cut -c1-200)"
 ok=0
-for i in 1 2 3 4 5 6; do dagq nx1.test SOA > "$T/q3.out"; grep -q 'status: SERVFAIL' "$T/q3.out" && { ok=1; break; }; sleep 0.3; done
+for i in 1 2 3 4 5 6; do dagq nx1.test SOA +time=1 > "$T/q3.out"; grep -q 'status: SERVFAIL' "$T/q3.out" && { ok=1; break; }; sleep 0.3; done
 [ "$ok" = 1 ] && grep -q 'EDE: 14' "$T/q3.out" && pass "the query gets SERVFAIL + EDE 14" || { fail "servfail while starting:"; grep -E 'status:|EDE|reached' "$T/q3.out" | sed 's/^/    /'; }
 [ "$(prom karidns_db_start_dropped_total)" = 0 ] && pass "a SERVFAIL answer is not counted as dropped" || fail "karidns_db_start_dropped_total $(prom karidns_db_start_dropped_total)"
 mv "$T/dbA.gone" "$T/dbA"
@@ -263,7 +263,7 @@ EOC
     vq() { ./dag @127.0.0.1 -p "$PA" -b "$1" "$2" "${3:-A}" +nohexdump +time=10 +tries=1 ${4:-} 2>&1; }
     # the view va was read in the startup batch that said vb could not be: it answers (REFUSED for a name it does not have), vb is silent
     ok=0; i=0
-    while [ $i -lt 300 ]; do vq 127.0.0.2 nx1.test SOA +time=1 | status_of | grep -q REFUSED && { ok=1; break; }; sleep 0.1; i=$((i + 1)); done
+    while kari_poll i 300; do vq 127.0.0.2 nx1.test SOA +time=1 | status_of | grep -q REFUSED && { ok=1; break; }; sleep 0.1; i=$((i + 1)); done
     [ "$ok" = 1 ] && pass "E: the view whose database was read answers REFUSED for a name no zone covers" || { fail "E: view va stays silent"; say_state; tail -12 "$T/a.log"; }
     st_has '^database: starting for' && pass "E: the state is still starting (the database of vb was not read): $($KA status 2>&1 | grep '^database:' | cut -c1-90)" || { fail "E: the state"; say_state; }
     vq 127.0.0.2 www.z3.test A | grep -q 'status: NOERROR' && pass "E: a zone of va is answered" || fail "E: www.z3.test in va"

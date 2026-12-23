@@ -142,7 +142,7 @@ echo "=== start the primary and the secondary ==="
 "${KARIDNS}" -f "${TMP_DIR}/primary.conf" > "${PLOG}" 2>&1 &
 PRI_PID=$!
 i=0
-while [ ${i} -lt 75 ]; do
+while kari_poll i 75; do
     if [ -S "${SOCK}" ] && [ "$(www "${PORT}" rb.test 1)" = "192.0.2.10" ]; then break; fi
     sleep 0.2; i=$((i + 1))
 done

@@ -158,7 +158,7 @@ same3() {   # same3 NAME SRC QNAME QTYPE: A, B and C answer the same
 }
 for z in ss.test bs.test; do
     j=0
-    while [ $j -lt 100 ]; do
+    while kari_poll j 100; do
         o=$(Q $PC 127.0.0.1 www.$z A 1); [ -n "$o" ] && printf '%s' "$o" | grep -q 'status: NOERROR' && break
         sleep 0.2; j=$((j + 1))
     done

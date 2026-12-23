@@ -269,7 +269,7 @@ echo "=== 2. start the server (serial mismatch zone bad.test is in the configura
 "$KARIDNS" -f "$TMP_DIR/k.conf" > "$TMP_DIR/server.log" 2>&1 &
 SERVER_PID=$!
 i=0
-while [ $i -lt 50 ]; do
+while kari_poll i 50; do
     Q $SRC_IN www.loc.test A | grep -q '192.0.2.10' && break
     sleep 0.1; i=$((i + 1))
 done

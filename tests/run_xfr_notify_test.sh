@@ -165,7 +165,7 @@ for z in n1 n2 n3 s; do $CP notify $z.test > "$W/ctl.out" 2>&1 || { fail "karict
 # the end of each schedule: n1 answered at its 3rd NOTIFY (1 s + 2 s), n2 given up after 3, n3's single NOTIFY, s.test's silent receiver given up
 wait_count() { # wait_count PATTERN FILE N SECONDS
     _wc_i=0
-    while [ "$_wc_i" -lt $(($4 * 10)) ]; do [ "$(count "$1" "$2")" -ge "$3" ] && return 0; sleep 0.1; _wc_i=$((_wc_i + 1)); done
+    while kari_poll _wc_i $(($4 * 10)) $(($4 + 60)); do [ "$(count "$1" "$2")" -ge "$3" ] && return 0; sleep 0.1; _wc_i=$((_wc_i + 1)); done
     return 1
 }
 wait_count NOTIFY "$W/sink1.log" 3 30
@@ -231,7 +231,7 @@ if kari_wait_log "$W/s.log" "zone 'x5.test.': rejecting transfer message: malfor
     pass "R-19: an NID of 9 octets refuses the transfer; the old zone (serial 5) keeps serving"
 else fail "R-19: wrong-length NID not refused, or the old zone of x5.test is gone"; grep "x5.test" "$W/s.log" | head -5; fi
 _i=0
-while [ $_i -lt 30 ] && ! "$DAG" @127.0.0.1 -p $PS h.x6.test NID +short +nohexdump | grep -q .; do sleep 1; _i=$((_i + 1)); done
+while kari_poll _i 30 && ! "$DAG" @127.0.0.1 -p $PS h.x6.test NID +short +nohexdump | grep -q .; do sleep 1; _i=$((_i + 1)); done
 if "$DAG" @127.0.0.1 -p $PS h.x6.test NID +short +nohexdump | grep -qix '10 14:4fff:ff20:ee64'; then
     pass "R-19: an NID of 10 octets is transferred and served"
 else fail "R-19: the NID of x6.test was not transferred"; "$DAG" @127.0.0.1 -p $PS h.x6.test NID +nohexdump | head -20; fi
@@ -239,7 +239,7 @@ else fail "R-19: the NID of x6.test was not transferred"; "$DAG" @127.0.0.1 -p $
 # compressed names in the RDATA of a transfer (RFC 4034 3.1.7 / 4.1.1, RFC 3597 4: the sender MUST NOT, the receiver decompresses; BIND 9.20
 # reads them, dns_message_parse() DNS_DECOMPRESS_ALWAYS): x7.test is transferred and every record is served with the name written out
 _i=0
-while [ $_i -lt 30 ] && ! "$DAG" @127.0.0.1 -p $PS svc.x7.test SVCB +short +nohexdump | grep -q .; do sleep 1; _i=$((_i + 1)); done
+while kari_poll _i 30 && ! "$DAG" @127.0.0.1 -p $PS svc.x7.test SVCB +short +nohexdump | grep -q .; do sleep 1; _i=$((_i + 1)); done
 x7ok=1
 for spec in "www A| 4660 x7.test. AQI=" "www NSEC|x7.test. A" "svc SVCB|1 x7.test. port=53" "web HTTPS|0 x7.test." "h HIP|2 AA uw== x7.test." \
             "ip IPSECKEY|10 3 2 x7.test. AQID" "tl TALINK|x7.test. x7.test." "d DSYNC|CDS NOTIFY 5359 x7.test." "am AMTRELAY|10 0 3 x7.test." \
@@ -308,7 +308,7 @@ if "$DAG" @127.0.0.1 -p $PK www.m1.test A +short +nohexdump | grep -qx 192.0.2.1
     zone "$W/m1.test.zone" m1.test 2 'late IN A 192.0.2.77
 '
     $CP reload m1.test >/dev/null
-    i=0; while [ $i -lt 12 ]; do
+    i=0; while kari_poll i 12; do
         "$DAG" @127.0.0.1 -p $PK late.m1.test A +short +nohexdump | grep -qx 192.0.2.77 && break; sleep 1; i=$((i + 1)); done
     if "$DAG" @127.0.0.1 -p $PK late.m1.test A +short +nohexdump | grep -qx 192.0.2.77; then
         pass "NOTIFY: the catalog member m1.test was refreshed at the NOTIFY of its primary (the primary of the catalog zone)"
@@ -319,7 +319,7 @@ else fail "NOTIFY: the catalog member m1.test is not served by the secondary"; f
 transfers() { $CK observatory k.test 2>/dev/null | sed -n 's/.*Transfers (In): *\(AXFR=[0-9]* IXFR=[0-9]*\).*/\1/p'; }
 before=$(transfers)
 "$DAG" k.test A @127.0.0.1 -p $PP --update-add "new.k.test 300 A 192.0.2.99" +nohexdump >/dev/null 2>&1
-i=0; while [ $i -lt 10 ]; do
+i=0; while kari_poll i 10; do
     "$DAG" @127.0.0.1 -p $PK new.k.test A +short +nohexdump | grep -qx 192.0.2.99 && break; sleep 1; i=$((i + 1)); done
 after=$(transfers)
 if [ "$before" = "AXFR=1 IXFR=0" ] && [ "$after" = "AXFR=1 IXFR=1" ]; then
@@ -331,7 +331,7 @@ else fail "X-24: transfers $before -> $after (expected AXFR=1 IXFR=0 -> AXFR=1 I
 # it, so the secondary dropped it as unencodable and answered NXDOMAIN; the same for a record that arrives by IXFR.
 dtype() { "$DAG" @127.0.0.1 -p "$1" "$2" TYPE65534 +short +nohexdump 2>&1; }
 d_transfers() { $CK observatory d.test 2>/dev/null | sed -n 's/.*Transfers (In): *\(AXFR=[0-9]* IXFR=[0-9]*\).*/\1/p'; }
-i=0; while [ $i -lt 30 ] && [ -z "$(dtype $PK empty.d.test)" ]; do sleep 1; i=$((i + 1)); done
+i=0; while kari_poll i 30 && [ -z "$(dtype $PK empty.d.test)" ]; do sleep 1; i=$((i + 1)); done
 p_empty=$(dtype $PP empty.d.test)
 s_empty=$(dtype $PK empty.d.test)
 if [ -n "$p_empty" ] && [ "$p_empty" = "$s_empty" ]; then
@@ -353,7 +353,7 @@ new0 IN TYPE65534 \# 0
 new1 IN A 192.0.2.99
 '
 $CP reload d.test >/dev/null
-i=0; while [ $i -lt 10 ]; do
+i=0; while kari_poll i 10; do
     "$DAG" @127.0.0.1 -p $PK new1.d.test A +short +nohexdump | grep -qx 192.0.2.99 && break; sleep 1; i=$((i + 1)); done
 p_new0=$(dtype $PP new0.d.test)
 s_new0=$(dtype $PK new0.d.test)
@@ -366,7 +366,7 @@ nulltxt IN TXT \# 4 03610062
 new1 IN A 192.0.2.99
 '
 $CP reload d.test >/dev/null
-i=0; while [ $i -lt 30 ] && [ -n "$(dtype $PK new0.d.test)" ]; do sleep 1; i=$((i + 1)); done
+i=0; while kari_poll i 30 && [ -n "$(dtype $PK new0.d.test)" ]; do sleep 1; i=$((i + 1)); done
 if [ -z "$(dtype $PK new0.d.test)" ] && [ -n "$(dtype $PK empty.d.test)" ] && [ "$(d_transfers)" = "AXFR=1 IXFR=2" ]; then
     pass "D15-1: IXFR deletes a zero-length RDATA record; the one that stays is kept ($(d_transfers))"
 else fail "D15-1: after the IXFR that deletes new0.d.test: secondary '$(dtype $PK new0.d.test)' / '$(dtype $PK empty.d.test)' ($(d_transfers))"; fi

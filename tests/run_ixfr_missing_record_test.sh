@@ -49,7 +49,7 @@ q() { "$DAG" @127.0.0.1 -p "$PS" "$1" "$2" +short +nohexdump +time=${3:-10} +tri
 # wait_serial ZONE N : the secondary serves serial N of the zone within 20 s
 wait_serial() {
     _i=0
-    while [ $_i -lt 150 ]; do [ "$(q "$1" SOA 1 | awk '{ print $3; exit }')" = "$2" ] && return 0; sleep 0.2; _i=$((_i + 1)); done
+    while kari_poll _i 150; do [ "$(q "$1" SOA 1 | awk '{ print $3; exit }')" = "$2" ] && return 0; sleep 0.2; _i=$((_i + 1)); done
     return 1
 }
 sent() { grep -c "^SENT zone=$1 qtype=$2 serial=$3" "$W/m.log"; }

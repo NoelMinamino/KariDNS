@@ -159,10 +159,10 @@ kari_wait_answer "$DAG" "$PP" sx.test 15 || { fail "the primary did not start"; 
 "$KARIDNS" -f "$W/s.conf" > "$W/s.log" 2>&1 & PIDS="$PIDS $!"
 # the serial of an SOA answer, nothing for anything else: a try that timed out prints ";; communications error to ...: timed out" on stdout,
 # whose third word ("to") read as a serial (CI 45959679380: "sy.test is served although its key is wrong" after one lost answer)
-serial() { "$DAG" @127.0.0.1 -p "$PS" "$1.test" SOA +short +nohexdump +time=10 +tries=1 2>/dev/null | awk 'NF == 7 && $3 ~ /^[0-9]+$/ { print $3; exit }'; }
+serial() { "$DAG" @127.0.0.1 -p "$PS" "$1.test" SOA +short +nohexdump +time=${2:-10} +tries=1 2>/dev/null | awk 'NF == 7 && $3 ~ /^[0-9]+$/ { print $3; exit }'; }
 wait_serial() { # wait_serial ZONE SERIAL [SECONDS]
     _i=0
-    while [ $_i -lt $(( ${3:-20} * 2 )) ]; do [ "$(serial "$1")" = "$2" ] && return 0; sleep 0.5; _i=$((_i + 1)); done
+    while kari_poll _i $(( ${3:-20} * 2 )) $((${3:-20} + 60)); do [ "$(serial "$1" 1)" = "$2" ] && return 0; sleep 0.5; _i=$((_i + 1)); done
     return 1
 }
 wait_serial sx 1 && pass "primaries { list name }: the secondary transfers sx.test with the key of the primary in the list" || fail "sx.test was not transferred"

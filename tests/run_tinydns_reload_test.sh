@@ -60,7 +60,7 @@ else
 fi
 SERVER_PID=$!
 i=0
-while [ $i -lt 50 ]; do
+while kari_poll i 50; do
     "$DAG" www.tiny.test A @127.0.0.1 -p "$PORT" +short +time=1 +tries=1 2>/dev/null | grep -q '^192\.0\.2\.3$' && break
     sleep 0.1; i=$((i + 1))
 done

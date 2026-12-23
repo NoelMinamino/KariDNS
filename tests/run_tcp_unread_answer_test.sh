@@ -275,7 +275,7 @@ perl "$W/t.pl" "$P1" "$P2" "$KARICTL -s $W/p1.sock -f $W/ctl.cf"
 RC=$?
 "$DAG" @127.0.0.1 -p "$P1" ns1.example.test A +short +nohexdump +tcp +time=10 +tries=3 | grep -q 192.0.2.1 && echo "  PASS: the server serves TCP" || { echo "  FAIL: no TCP answer at the end"; RC=1; }
 i=0; n=""
-while [ $i -lt 50 ]; do
+while kari_poll i 50; do
     n=$("$KARICTL" -s "$W/p1.sock" -f "$W/ctl.cf" status 2>&1 | sed -n 's/^tcp clients: \([-0-9]*\) .*/\1/p')
     [ "$n" = 0 ] && break
     sleep 0.1; i=$((i + 1))

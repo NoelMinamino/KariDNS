@@ -74,7 +74,7 @@ events() { grep -c "^$2 [0-9]* $1\$" "$TMP_DIR/ev/$1" 2>/dev/null || true; }
 # wait_events NAME WHAT N [SECONDS]: wait until there are at least N
 wait_events() {
     _we_i=0
-    while [ "$_we_i" -lt $(( ${4:-10} * 5 )) ]; do
+    while kari_poll _we_i $(( ${4:-10} * 5 )) $((${4:-10} + 60)); do
         [ "$(events "$1" "$2")" -ge "$3" ] && return 0
         sleep 0.2
         _we_i=$((_we_i + 1))
@@ -82,7 +82,7 @@ wait_events() {
     return 1
 }
 # answer NAME: the A answer for NAME (empty when there is none)
-answer() { "$DAG" @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump +time=10 +tries=1 2>/dev/null | grep -E '^[0-9.]+$' | head -1; }
+answer() { "$DAG" @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump +time=${2:-10} +tries=1 2>/dev/null | grep -E '^[0-9.]+$' | head -1; }
 
 # zone NAME ADDR [extra statements] [EXIT_AFTER]: a program zone whose plugin answers ADDR and logs to ev/ADDR
 zone() {
@@ -157,7 +157,7 @@ write_conf
 SERVER_PID=$!
 for z in rl norl plain; do
     i=0
-    while [ "$i" -lt 150 ] && [ -z "$(answer x.$z.example.)" ]; do sleep 0.2; i=$((i + 1)); done
+    while kari_poll i 150 && [ -z "$(answer x.$z.example. 1)" ]; do sleep 0.2; i=$((i + 1)); done
 done
 
 echo "=== 1. The plugins answer ==="
@@ -198,7 +198,7 @@ gone() {
 # answer_is NAME ADDR [SECONDS]: wait until NAME answers ADDR
 answer_is() {
     _a_i=0
-    while [ "$_a_i" -lt $(( ${3:-10} * 2 )) ]; do
+    while kari_poll _a_i $(( ${3:-10} * 2 )) $((${3:-10} + 60)); do
         [ "$(answer "$1")" = "$2" ] && return 0
         sleep 0.5
         _a_i=$((_a_i + 1))

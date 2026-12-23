@@ -264,7 +264,7 @@ echo "=== Test 1: BIND Format Extended AXFR to Secondary ==="
 echo -n "Waiting for Secondary to transfer ext.example.com ... "
 TRANSFER_OK=0
 for i in $(seq 1 30); do
-    DEF_ANS=$("$DAG" @127.0.0.1 -p "$PORT2" default-rec.ext.example.com A +short 2>&1 || true)
+    DEF_ANS=$("$DAG" @127.0.0.1 -p "$PORT2" default-rec.ext.example.com A +short +time=1 +tries=1 2>&1 || true)
     if [ "$DEF_ANS" = "192.168.1.100" ]; then
         TRANSFER_OK=1
         break
@@ -361,7 +361,7 @@ echo "=== Test 3: tinydns Format Extended AXFR to Secondary ==="
 echo -n "Waiting for Secondary to transfer tiny.example.com ... "
 TINY_OK=0
 for i in $(seq 1 30); do
-    DEF_TINY=$("$DAG" @127.0.0.1 -p "$PORT2" def.tiny.example.com A +short 2>&1 || true)
+    DEF_TINY=$("$DAG" @127.0.0.1 -p "$PORT2" def.tiny.example.com A +short +time=1 +tries=1 2>&1 || true)
     if [ "$DEF_TINY" = "10.99.99.1" ]; then
         TINY_OK=1
         break
@@ -439,7 +439,7 @@ sleep 1
 echo -n "Waiting for Secondary to reflect retransferred zone ... "
 RETRANS_OK=0
 for i in $(seq 1 30); do
-    NEW_DEF=$("$DAG" @127.0.0.1 -p "$PORT2" default-rec.ext.example.com A +short 2>&1 || true)
+    NEW_DEF=$("$DAG" @127.0.0.1 -p "$PORT2" default-rec.ext.example.com A +short +time=1 +tries=1 2>&1 || true)
     if [ "$NEW_DEF" = "192.168.1.200" ]; then
         RETRANS_OK=1
         break

@@ -211,7 +211,7 @@ EOF
     "$KARIDNS" -f "$T/live.conf" > "$T/karidns.out" 2>&1 &
     SERVER_PID=$!
     i=0
-    while [ $i -lt 100 ]; do
+    while kari_poll i 100; do
         [ -S "$T/control.sock" ] && "$KARICTL" -c "$T/karictl.conf" status > /dev/null 2>&1 && break
         kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.3

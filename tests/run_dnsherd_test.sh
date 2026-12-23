@@ -334,9 +334,9 @@ run -s "$S1" -n nodata.example.test -N 60 $F -q AAAA:1,MX:1; cached "NODATA by t
 # the DO bit has its own entries
 # shellcheck disable=SC2086
 run -s "$S1" -n www.example.test -N 60 $F --do 0.5; cached DO hit 2
-# the TTL: 1 s for this name, so about one query a second.  CNAME: the target has a TTL of 1 s, the alias of 300
+# the TTL: 1 s for this name, so about one query a second (4 here; up to 9 seen on a loaded host; a TTL of 0.1 s gives about 30).  CNAME: the target has a TTL of 1 s, the alias of 300
 # shellcheck disable=SC2086
-run -s "$S1" -n short.example.test -l 3.2 $F; [ "$RC" -eq 0 ] && between "$(j queries)" 3 40 || fail "cache: a TTL of 1 s over 3.2 s: $(j queries) queries"
+run -s "$S1" -n short.example.test -l 3.2 $F; [ "$RC" -eq 0 ] && between "$(j queries)" 3 20 || fail "cache: a TTL of 1 s over 3.2 s: $(j queries) queries"
 # shellcheck disable=SC2086
 run -s "$S1" -n cname.example.test -n target.example.test -N 50 $F -Q 400; cached CNAME hit 1
 # stubs do not cache

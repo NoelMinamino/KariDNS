@@ -233,10 +233,10 @@ echo "[OK] QUERY"
 SECONDARY_PID=$!
 i=0
 while :; do
-    "$DAG" @127.0.0.1 -p $SPORT +nohexdump www.ax.test A > "$W/out.txt" 2>&1 || true
+    "$DAG" @127.0.0.1 -p $SPORT +nohexdump +time=1 +tries=1 www.ax.test A > "$W/out.txt" 2>&1 || true
     grep -q "status: NOERROR," "$W/out.txt" && grep -q "192\.0\.2\.10" "$W/out.txt" && break
     i=$((i + 1))
-    [ $i -le 20 ] || fail "secondary did not transfer ax.test with TSIG"
+    kari_poll i 21 || fail "secondary did not transfer ax.test with TSIG"
     sleep 1
 done
 echo "[OK] secondary transfer with tsig-key"

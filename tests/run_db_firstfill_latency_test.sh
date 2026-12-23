@@ -136,7 +136,7 @@ stop_srv() {
     SRV=""
 }
 sf() { $KA store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
-waitfor() { w=$1; shift; i=0; while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+waitfor() { w=$1; shift; i=0; while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 ctl_up() { $KA status > /dev/null 2>&1; }
 stored_all() { [ "$(sf store.zones.stored)" -ge "$NZ" ] 2>/dev/null; }
 # store_diag: why a fill stopped short: the store's state and its space (a store with no room for images is degraded and stops filling), the file system, the last warning of the server
@@ -338,7 +338,7 @@ host_room() {   # host_room LABEL: true when the free pages are ROOM_MB above th
         [ -n "$ARC_MAX0" ] || ARC_MAX0=$(sysctl -n vfs.zfs.arc.max)
         nmax=$(( arc - (ROOM_MB + 256 - room) * 1048576 )); [ "$nmax" -ge "$floor" ] || nmax=$floor
         if sysctl vfs.zfs.arc.max="$nmax" > /dev/null 2>&1; then
-            i=0; while [ $i -lt 300 ] && [ "$(sysctl -n kstat.zfs.misc.arcstats.size)" -gt $((nmax + 67108864)) ]; do sleep 0.1; i=$((i + 1)); done      # (up to 2 s: the ARC gives most back only under the pressure of the touch below)
+            i=0; while [ $i -lt 20 ] && [ "$(sysctl -n kstat.zfs.misc.arcstats.size)" -gt $((nmax + 67108864)) ]; do sleep 0.1; i=$((i + 1)); done      # (up to 2 s: the ARC gives most back only under the pressure of the touch below)
             how="the ZFS ARC limited to $((nmax / 1048576)) MB (it held $((arc / 1048576)) MB, now $(( $(sysctl -n kstat.zfs.misc.arcstats.size) / 1048576 )) MB); "
         else
             how="(vfs.zfs.arc.max=$nmax refused) "

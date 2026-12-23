@@ -94,7 +94,7 @@ start_srv() {
     env KARIDNS_TEST_START_WARN_S=2 "$KARIDNS" -c "$T/k.conf" -f > "$LOG" 2>&1 &
     SRV=$!
 }
-waitfor() { w=$1; shift; i=0; while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+waitfor() { w=$1; shift; i=0; while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 ctl_up() { $KA status > /dev/null 2>&1; }
 st_has() { $KA status 2>/dev/null | grep -q "$1"; }
 db_has() { $KA dbstatus 2>/dev/null | grep -q "$1"; }

@@ -88,7 +88,7 @@ start() {
 }
 ctl() { ./karictl -s "$T/$1.sock" -f "$T/ctl.conf" "$2" ${3:-} ${4:-} 2>&1; }
 status_num() { ctl "$1" status | sed -n "s/^$2: \([0-9][0-9]*\).*/\1/p" | head -1; }
-serial_of() { ./dag @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=10 +tries=2 2>/dev/null | awk '{print $3}' | head -1; }
+serial_of() { ./dag @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=${3:-10} +tries=2 2>/dev/null | awk '{print $3}' | head -1; }
 # stalled NAME ARGS...: a client in the background that reads when $T/go.NAME exists; its result line goes to $T/NAME.res, its messages to
 # $T/NAME.body; returns when the first octets of the answer have reached it (the transfer has taken its version: a change after this is not in it)
 stalled() {
@@ -107,7 +107,7 @@ release() {
 }
 # wait_xfers SERVER N: until karictl status counts N transfers
 wait_xfers() {
-    i=0; while [ "$(status_num "$1" "xfers running")" != "$2" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ "$(status_num "$1" "xfers running")" != "$2" ] && kari_poll i 100; do sleep 0.1; i=$((i + 1)); done
     [ "$(status_num "$1" "xfers running")" = "$2" ]
 }
 # timed_ok LABEL MAXMS COMMAND...: COMMAND prints a line starting with "OK" within MAXMS
@@ -193,7 +193,7 @@ echo "   stalled IXFR: $R2"
 case "$R2" in *"FIRST=3 LAST=3 TSIG=ok RCODE=0"*) pass "the stalled IXFR is the two differences it started with (current SOA 3 first and last; TSIG verifies)" ;; *) fail "the stalled IXFR: $R2" ;; esac
 perl -0777 -ne 'exit(/\x02u1(?:\x07example|[\xC0-\xFF])/ ? 0 : 1)' "$T/i1.body" \
     && pass "the IXFR carries the UPDATE's record" || fail "the IXFR does not carry u1"
-i=0; while [ "$(status_num a "retired zone versions waiting")" != "0" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(status_num a "retired zone versions waiting")" != "0" ] && kari_poll i 100; do sleep 0.1; i=$((i + 1)); done
 [ "$(status_num a "retired zone versions waiting")" = "0" ] && pass "the transfers over, no retired version waits" || fail "retired zone versions waiting: $(status_num a "retired zone versions waiting")"
 BAD='failed to load\|[Rr]eload postponed\|postponed: active AXFR\|rejected: active AXFR'
 grep -q "$BAD" "$T/a.log" && fail "the log: $(grep "$BAD" "$T/a.log" | head -2)" || pass "no failed, postponed or rejected change in the log"
@@ -254,7 +254,7 @@ EOF
 chmod 644 "$T/p.conf" "$T/s.conf"
 start p "$T/p.conf" "$PP" relay.test
 start s "$T/s.conf" "$PS" relay.test
-i=0; while [ "$(serial_of "$PS" relay.test)" != "10" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(serial_of "$PS" relay.test 1)" != "10" ] && kari_poll i 100; do sleep 0.1; i=$((i + 1)); done
 [ "$(serial_of "$PS" relay.test)" = "10" ] && pass "the secondary has serial 10" || fail "the secondary: '$(serial_of "$PS" relay.test)'"
 $CLIENT --port "$PS" --zone relay.test --body "$T/rref.body" --rcvbuf 262144 > /dev/null
 stalled d1 --port "$PS" --zone relay.test
@@ -263,7 +263,7 @@ big_zone relay.test 11 "new IN A 192.0.2.111" > "$T/relay.test.zone.new"
 mv "$T/relay.test.zone.new" "$T/relay.test.zone"; chmod 644 "$T/relay.test.zone"
 timed_ok "the primary reloads" 2000 ctl p reload
 ctl s retransfer relay.test > /dev/null
-i=0; while [ "$(serial_of "$PS" relay.test)" != "11" ] && [ $i -lt 150 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(serial_of "$PS" relay.test 1)" != "11" ] && kari_poll i 150; do sleep 0.1; i=$((i + 1)); done
 [ "$(serial_of "$PS" relay.test)" = "11" ] && pass "the secondary installed serial 11 while its downstream transfer is stalled" || fail "the secondary: '$(serial_of "$PS" relay.test)'"
 grep -q "Inbound transfer swap.*postponed" "$T/s.log" && fail "the inbound swap was postponed" || pass "no postponed inbound swap in the log"
 release d1; D=$(cat "$T/d1.res")
@@ -286,13 +286,13 @@ $CLIENT --port "$PD" --zone example.test --count 140 --ready "$T/many.ready" --g
 MANY=$!
 CPIDS="$CPIDS $MANY"
 i=0; while [ ! -s "$T/many.ready" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done
-i=0; while [ "$(status_num d "xfers running")" != "140" ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(status_num d "xfers running")" != "140" ] && kari_poll i 200; do sleep 0.1; i=$((i + 1)); done
 t0=$(now_ms); N=$(status_num d "xfers running"); t1=$(now_ms)
 [ "$N" = "140" ] && [ $((t1 - t0)) -lt $((3000 * TMUL)) ] && pass "karictl status answers in $((t1 - t0)) ms with 140 transfers running" || fail "status: '$N' transfers, $((t1 - t0)) ms ($(cat "$T/many.err"))"
 timed_ok "a reload with 140 stalled transfers" 3000 ctl d reload
 : > "$T/go.many"
 wait "$MANY" 2>/dev/null
-i=0; while [ "$(status_num d "xfers running")" != "0" ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(status_num d "xfers running")" != "0" ] && kari_poll i 200; do sleep 0.1; i=$((i + 1)); done
 [ "$(status_num d "xfers running")" = "0" ] && pass "the clients gone, the transfers end" || fail "xfers running: $(status_num d "xfers running")"
 sanitizer_clean d
 
@@ -346,7 +346,7 @@ EOF
     KARIDNS_SAVE=$KARIDNS; KARIDNS=$HOOKED
     start e "$T/e.conf" "$PE" dbz.test
     KARIDNS=$KARIDNS_SAVE
-    i=0; while [ "$(serial_of "$PE" dbz.test)" != "20" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ "$(serial_of "$PE" dbz.test 1)" != "20" ] && kari_poll i 100; do sleep 0.1; i=$((i + 1)); done
     [ "$(serial_of "$PE" dbz.test)" = "20" ] && pass "the database zone is served (serial 20)" || fail "dbz.test: '$(serial_of "$PE" dbz.test)'"
     $CLIENT --port "$PE" --zone dbz.test --body "$T/eref.body" --rcvbuf 262144 > "$T/eref.res"
     case "$(cat "$T/eref.res")" in *"FIRST=20 LAST=20"*) pass "the reference transfer of the database zone" ;; *) fail "the reference: $(cat "$T/eref.res")" ;; esac
@@ -354,12 +354,12 @@ EOF
     ctl e evict dbz.test | grep -q '^ERROR evict refused: a zone transfer holds the zone' && pass "karictl evict (TEST ONLY) is refused while the transfer runs, and says why (the zone stays in memory)" || fail "the zone was evicted during its transfer"
     sqlite3 "$T/db/z.db" "UPDATE records SET content = REPLACE(content, ' 20 3600 ', ' 21 3600 ') WHERE type = 'SOA' AND domain_id = (SELECT id FROM domains WHERE name = 'dbz.test');"
     ctl e reload > /dev/null
-    i=0; while [ "$(serial_of "$PE" dbz.test)" != "21" ] && [ $i -lt 150 ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ "$(serial_of "$PE" dbz.test 1)" != "21" ] && kari_poll i 150; do sleep 0.1; i=$((i + 1)); done
     [ "$(serial_of "$PE" dbz.test)" = "21" ] && pass "the loader replaced the zone (serial 21) during the stalled transfer" || fail "dbz.test after the change: '$(serial_of "$PE" dbz.test)'"
     release e1; E1=$(cat "$T/e1.res")
     case "$E1" in *"FIRST=20 LAST=20"*) cmp -s "$T/eref.body" "$T/e1.body" && pass "the stalled transfer delivers the old version ($E1)" || fail "dbz.test: the stream differs" ;; *) fail "dbz.test: $E1" ;; esac
-    i=0; while [ "$(status_num e "xfers running")" != "0" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
-    i=0; until ctl e evict dbz.test | grep -q '^OK' || [ $i -ge 50 ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ "$(status_num e "xfers running")" != "0" ] && kari_poll i 100; do sleep 0.1; i=$((i + 1)); done
+    i=0; until ctl e evict dbz.test | grep -q '^OK' || ! kari_poll i 50; do sleep 0.1; i=$((i + 1)); done
     [ $i -lt 50 ] && pass "after the transfer the zone can be taken out of memory" || fail "karictl evict after the transfer: $(ctl e evict dbz.test)"
     sanitizer_clean e
 fi
@@ -383,7 +383,7 @@ EOF
     START_ENV=KARIDNS_XFER_MINUTE_SECS=1; start f "$T/f.conf" "$PF" late.test; START_ENV=""
     KARIDNS=$KARIDNS_SAVE
     # (start returns at the first answer of any kind, a REFUSED before the loader has read the zone too: wait until it is served, or there is nothing to take out of memory yet)
-    i=0; while [ "$(serial_of "$PF" late.test)" != "30" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ "$(serial_of "$PF" late.test 1)" != "30" ] && kari_poll i 300; do sleep 0.1; i=$((i + 1)); done
     [ "$(serial_of "$PF" late.test)" = "30" ] || fail "late.test is not served (serial '$(serial_of "$PF" late.test)')"
     LP=$(loader_of "$PID_f")
     # (1) the zone is out of memory and the loader stopped; the transfer waits 2.5 s for it (more than the 1 s time-out), then the loader goes on
@@ -399,7 +399,7 @@ EOF
     R=$(cat "$T/f1.res")
     case "$R" in *"FIRST=30 LAST=30"*"RCODE=0"*) pass "a zone read 2.5 s after the request is transferred in full ($R)" ;; *) fail "the late zone: '$R' $(cat "$T/f1.err")" ;; esac
     # (2) the zone does not come within transfer-fetch-timeout: the one error answer, sent although the 1 s time-out is long over (RFC 5936 4.1.2)
-    i=0; until ctl f evict late.test | grep -q '^OK' || [ $i -ge 50 ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; until ctl f evict late.test | grep -q '^OK' || ! kari_poll i 50; do sleep 0.1; i=$((i + 1)); done
     kill -STOP "$LP"
     R=$($CLIENT --port "$PF" --zone late.test --edns)
     kill -CONT "$LP"

@@ -77,12 +77,12 @@ wait_grep() { # PATTERN FILE [SECONDS]
 }
 wait_more() { # FILE LINES [SECONDS] : the file has more than LINES lines
     _i=0
-    while [ $_i -lt "${3:-10}" ]; do [ "$(lines_of "$1")" -gt "$2" ] && return 0; sleep 1; _i=$((_i + 1)); done
+    while kari_poll _i "${3:-10}" $((${3:-10} + 30)); do [ "$(lines_of "$1")" -gt "$2" ] && return 0; sleep 1; _i=$((_i + 1)); done
     return 1
 }
 wait_up() { # PORT [SECONDS] : the server answers
     _i=0
-    while [ $_i -lt "${2:-15}" ]; do
+    while kari_poll _i "${2:-15}" $((${2:-15} + 30)); do
         "$DAG" @127.0.0.1 -p "$1" pri.test SOA +short +nohexdump +time=1 +tries=1 2>/dev/null | grep -q "^[^;]" && return 0
         sleep 1; _i=$((_i + 1))
     done
@@ -98,7 +98,7 @@ stop() { kari_kill_tree "$1"; PIDS=$(echo "$PIDS" | sed "s/ $1\$//; s/ $1 / /");
 ctl() { n=$1; shift; "$KARICTL" -s "$W/$n.sock" -f "$W/ctl.conf" "$@" 2>&1; }
 ctl_wait() { # NAME : the control channel answers (it is opened after the privileges are dropped)
     _i=0
-    while [ $_i -lt 30 ]; do ctl "$1" status | grep -q "^version:" && return 0; sleep 1; _i=$((_i + 1)); done
+    while kari_poll _i 30; do ctl "$1" status | grep -q "^version:" && return 0; sleep 1; _i=$((_i + 1)); done
     return 1
 }
 ctlblock() { printf 'control-channel { socket "%s/%s.sock"; algorithm hmac-sha256; secret "%s"; };\n' "$W" "$1" "$SECRET"; }
