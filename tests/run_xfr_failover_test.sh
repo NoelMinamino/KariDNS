@@ -260,7 +260,8 @@ HOLD=20
 t0=$(date +%s)
 perl "$DIR/lib_slow_axfr_client.pl" "$SO" big.test $HOLD > "$W/slow.out" 2>&1 &
 PIDS="$PIDS $!"
-sleep 1
+# the server holds the slot of the stalled client once it says that its transfer started (the idle time of 3 s runs from the blocked send on: no fixed wait)
+kari_wait_log "$W/so.log" "AXFR started" 20 || fail "O: the transfer of the stalled client did not start"
 out=$("$DAG" @127.0.0.1 -p "$SO" big.test AXFR +nohexdump +time=3 2>&1 | head -40)
 if echo "$out" | grep -qi "refused\|Transfer failed"; then pass "O1: transfers-out 1: a second transfer while one is in progress is refused"
 else fail "O1: the second AXFR was not refused"; echo "$out" | head -8; fi

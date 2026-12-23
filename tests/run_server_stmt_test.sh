@@ -283,7 +283,7 @@ kari_wait_answer "$DAG" "$PN1" za.test. || true
 kari_wait_answer "$DAG" "$PN2" zd.test. || true
 for z in za zb zc; do ctl pn1 notify $z.test > /dev/null; done
 for z in zd ze; do ctl pn2 notify $z.test > /dev/null; done
-sleep 3
+for p in "sink1 $SK1" "sink1 $SK2" "sink1 $SK3" "sink4 $SK4" "sink4 $SK5"; do kari_wait_log "$W/${p% *}.log" "NOTIFY port=${p#* } " 20 || true; done    # (N1 to N5 say what is missing)
 nchk() { # NAME LOGFILE PORT EXPECTED-TSIG DESCRIPTION
     if grep -q "NOTIFY port=$3 .* tsig=$4 " "$2"; then pass "N$1: $5 (tsig=$4)"
     else fail "N$1: $5: expected tsig=$4 at port $3"; grep "port=$3 " "$2"; fi

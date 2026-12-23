@@ -75,6 +75,7 @@ mem 22 other.test MASTER other-cat.test
 chown -R nobody "$T/db"; chmod 600 "$DB"*
 
 # PowerDNS 5.1 on the same file (a private config directory, no daemon, no guardian)
+# (setuid / setgid: PowerDNS 5.1.5 changes to the user pdns by default, which cannot read the database of nobody; this test runs as root)
 cat > "$T/pdnsconf/pdns.conf" <<EOF
 launch=gsqlite3
 gsqlite3-database=$DB
@@ -87,6 +88,8 @@ allow-axfr-ips=127.0.0.1
 disable-syslog=yes
 loglevel=3
 primary=yes
+setuid=nobody
+setgid=nobody
 EOF
 "$PDNS" --config-dir="$T/pdnsconf" --daemon=no --guardian=no > "$T/pdns.log" 2>&1 &
 PDS=$!

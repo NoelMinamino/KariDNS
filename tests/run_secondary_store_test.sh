@@ -318,7 +318,7 @@ kari_wait_log "$W/s.log" "secondary-expired: still-expired zone 'exp.test.'" 6 |
 # 2b: sec.test expires on its original schedule: 20 s after the last refresh, not 20 s after the restart
 i=0
 while :; do
-    q www.sec.test A
+    q www.sec.test A +time=1                                 # (the time of the expiry is measured here: a lost query must not add 10 s to it)
     grep -q "status: SERVFAIL" "$W/q.txt" && break
     i=$((i + 1))
     kari_poll i 150 || fail "2b: sec.test did not expire"
@@ -514,7 +514,7 @@ wait_serial exp.test 1 10 || fail "17: exp.test was not transferred"
 stop_primary
 i=0
 while :; do
-    q www.exp.test A
+    q www.exp.test A +time=1                                 # (the stale answers last 3 s: a lost query must not take them all)
     grep -q "EDE: 3" "$W/q.txt" && break
     i=$((i + 1)); kari_poll i 100 || fail "17: exp.test did not expire"; sleep 0.2
 done

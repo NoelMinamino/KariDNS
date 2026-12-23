@@ -175,9 +175,9 @@ grep -q "status: NOERROR" "$W/q.txt" || fail "secondary stopped answering right 
 grep -q "^; EDE:" "$W/q.txt" && fail "EDE before the zone expired"
 i=0
 while :; do
-    q "$SPORT" www.sec.test A
+    q "$SPORT" www.sec.test A +timeout=1                     # (the time of the expiry is measured here: a lost query must not add 10 s to it)
     grep -q "status: SERVFAIL" "$W/q.txt" && break
-    grep -q "status: NOERROR" "$W/q.txt" || fail "unexpected answer while waiting for expiry"
+    grep -q "status: NOERROR" "$W/q.txt" || ! grep -q "status: " "$W/q.txt" || fail "unexpected answer while waiting for expiry"
     i=$((i + 1))
     kari_poll i 100 || fail "zone did not expire within 20 s of the primary's shutdown"
     sleep 0.2
