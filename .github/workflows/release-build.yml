@@ -308,8 +308,8 @@ jobs:
           name: linux-packages-${{ matrix.arch }}
           path: dist/dag*
 
-  # karidns-tools and karidns-webadmin for Ubuntu 24.04 (docs/distribution.md 3.4): built on that release (the libraries of the package are its), amd64 and arm64 each on
-  # a native runner, then installed, started by systemd and used in a fresh container (tests/run_webadmin_deb_test.sh)
+  # karidns-tools and karidns-webadmin (docs/distribution.md 3.4): built on Ubuntu 24.04 (the libraries of the package are its), amd64 and arm64 each on a native
+  # runner, then installed, started by systemd and used in a fresh container (tests/run_webadmin_deb_test.sh); the other systems: test-webadmin-linux
   build-and-test-webadmin-linux:
     name: Build & Test WebAdmin Packages (DEB, Ubuntu 24.04) ${{ matrix.arch }}
     needs: version-check
@@ -349,6 +349,39 @@ jobs:
         with:
           name: webadmin-linux-packages-${{ matrix.arch }}
           path: dist/karidns-*.deb
+
+  # The debs built on Ubuntu 24.04 above, installed on the other systems that are supported (docs/distribution.md 3.4), with the same test as on 24.04; the dag
+  # deb of build-and-test-linux too.  The container has the userland of the system and boots its systemd; the kernel is the runner's.
+  test-webadmin-linux:
+    name: Test the DEB Packages on ${{ matrix.system }} ${{ matrix.arch }}
+    needs: [build-and-test-linux, build-and-test-webadmin-linux]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: Ubuntu 26.04, image: 'ubuntu:26.04', os: ubuntu-26.04, arch: amd64, dagarch: x86_64 }
+          - { system: Ubuntu 26.04, image: 'ubuntu:26.04', os: ubuntu-26.04-arm, arch: arm64, dagarch: aarch64 }
+          - { system: Debian 13, image: 'debian:13', os: ubuntu-24.04, arch: amd64, dagarch: x86_64 }
+          - { system: Debian 13, image: 'debian:13', os: ubuntu-24.04-arm, arch: arm64, dagarch: aarch64 }
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Download the WebAdmin packages built on Ubuntu 24.04
+        uses: actions/download-artifact@v8
+        with:
+          name: webadmin-linux-packages-${{ matrix.arch }}
+          path: dist
+
+      - name: Download the dag package
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-packages-${{ matrix.dagarch }}
+          path: dist-dag
+
+      - name: Install and use the packages in a fresh container with systemd
+        run: KARIDNS_TEST_REQUIRE=1 KARIDNS_DEB_IMAGE=${{ matrix.image }} KARIDNS_DEB_DAG=./dist-dag sh tests/run_webadmin_deb_container.sh ./dist
 
   build-and-test-macos:
     name: Build & Test macOS (${{ matrix.os }}) Package (DMG, tar.gz)

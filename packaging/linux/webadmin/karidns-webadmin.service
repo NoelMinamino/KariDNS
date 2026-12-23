@@ -1,4 +1,4 @@
-# karidns-webadmin (docs/karidns-webadmin.md, "UBUNTU"): the HTTP API and web interface of a KariDNS database.  The package installs this unit but neither
+# karidns-webadmin (docs/karidns-webadmin.md, "DEBIAN AND UBUNTU"): the HTTP API and web interface of a KariDNS database.  The package installs this unit but neither
 # enables nor starts it: write /etc/karidns/karidns-webadmin.conf first.  Change it with `systemctl edit karidns-webadmin`, not here.
 [Unit]
 Description=KariDNS WebAdmin (HTTP API and web interface)

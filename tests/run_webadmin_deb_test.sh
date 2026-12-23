@@ -3,11 +3,13 @@
 #
 #   KARIDNS_DEB_TEST=1 NODE_DIR=<an unpacked Node.js, 22.13 or newer> sh tests/run_webadmin_deb_test.sh DIR      # as root; DIR holds the two .deb files
 #
-# It installs packages, makes a user, writes /etc/karidns and /etc/hosts, and removes its packages again, so it is for a THROW-AWAY Ubuntu system (a
-# container that has booted systemd: tests/run_webadmin_deb_container.sh), and runs only when KARIDNS_DEB_TEST=1 says so.
+# It installs packages, makes a user, writes /etc/karidns and /etc/hosts, and removes its packages again, so it is for a THROW-AWAY Ubuntu or Debian system
+# (a container that has booted systemd: tests/run_webadmin_deb_container.sh), and runs only when KARIDNS_DEB_TEST=1 says so.
+# KARIDNS_DEB_NODE says where Node.js comes from, as docs/karidns-webadmin.md tells for the system: tarball (default: a package made of NODE_DIR), archive
+# (the system's own nodejs, which apt installs with karidns-webadmin) or nodesource (the commands of the manual, run as they are written there).
 #
 # 1. the packages: names, dependencies, files, modes and owners, no test file, the web interface of the repository, no path of the FreeBSD package;
-# 2. the installation: refused without Node.js >= 22.13, then with it (a package `nodejs` made of NODE_DIR, as docs/karidns-webadmin.md tells); the service is
+# 2. the installation: refused without Node.js >= 22.13, then with it (not with KARIDNS_DEB_NODE=archive, where apt installs it by itself); the service is
 #    neither enabled nor started; the user, the state directory, the programs, `karicheck db` without a loader;
 # 3. SQLite3: --check, --create-admin, the service under systemd (the user, no capability, what it can write), a login over HTTP, a zone made through
 #    the API, reload, a UNIX socket, a second start after a crash;
@@ -17,7 +19,7 @@
 #    administrator made in /etc/karidns stay).
 # SKIP, with the reason, for the parts that need a running systemd or postgres; KARIDNS_TEST_REQUIRE=1 makes that a failure.
 set -u
-{ [ "${KARIDNS_DEB_TEST:-}" = 1 ] && [ "$(id -u)" = 0 ]; } || { echo "SKIP: only as root in a throw-away Ubuntu system (KARIDNS_DEB_TEST=1)"; exit 0; }
+{ [ "${KARIDNS_DEB_TEST:-}" = 1 ] && [ "$(id -u)" = 0 ]; } || { echo "SKIP: only as root in a throw-away Ubuntu or Debian system (KARIDNS_DEB_TEST=1)"; exit 0; }
 [ $# -eq 1 ] || { echo "usage: run_webadmin_deb_test.sh DIR" >&2; exit 2; }
 DIR=$(cd "$1" && pwd) || exit 2
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -36,7 +38,12 @@ ARCH=$(dpkg --print-architecture)
 TOOLS=$(ls "$DIR"/karidns-tools_*_"$ARCH".deb 2> /dev/null | head -1)
 WEB=$(ls "$DIR"/karidns-webadmin_*_"$ARCH".deb 2> /dev/null | head -1)
 { [ -n "$TOOLS" ] && [ -n "$WEB" ]; } || { bad "the two packages for $ARCH are not in $DIR"; done_; }
-[ -x "${NODE_DIR:-}/bin/node" ] || { bad "NODE_DIR names no Node.js (NODE_DIR/bin/node)"; done_; }
+NODE_FROM=${KARIDNS_DEB_NODE:-tarball}
+case $NODE_FROM in
+    tarball) [ -x "${NODE_DIR:-}/bin/node" ] || { bad "NODE_DIR names no Node.js (NODE_DIR/bin/node)"; done_; } ;;
+    archive|nodesource) ;;
+    *) bad "KARIDNS_DEB_NODE=$NODE_FROM"; done_ ;;
+esac
 U=karidns-webadmin
 ETC=/etc/karidns
 VAR=/var/lib/karidns-webadmin
@@ -90,15 +97,35 @@ same "no path of the FreeBSD package in the configuration, the unit and the wrap
 echo "-- the installation"
 if command -v node > /dev/null 2>&1; then bad "this system has a node already: it is not clean"; fi
 if apti "$TOOLS" > "$T/apt.out" 2>&1; then ok "apt-get install karidns-tools"; else bad "karidns-tools" "$(tail -15 "$T/apt.out")"; done_; fi
-if apti "$WEB" > "$T/apt.out" 2>&1; then bad "karidns-webadmin was installed without Node.js 22.13"; else ok "karidns-webadmin is refused without Node.js 22.13"; fi
-has "...and apt-get names what is missing" "$(cat "$T/apt.out")" 'nodejs \(>= 22\.13\)'
-# the package of the official tarball, as docs/karidns-webadmin.md tells
-V=$("$NODE_DIR/bin/node" --version | tr -d v)
-mkdir -p "$T/nodejs/DEBIAN" "$T/nodejs/usr/bin"
-install -m 755 "$NODE_DIR/bin/node" "$T/nodejs/usr/bin/node"
-printf 'Package: nodejs\nVersion: %s-0local1\nArchitecture: %s\nMaintainer: root <root@localhost>\nDescription: Node.js, the official tarball\n' "$V" "$ARCH" > "$T/nodejs/DEBIAN/control"
-if dpkg-deb -Zgzip -z1 --root-owner-group --build "$T/nodejs" "$T/nodejs.deb" > "$T/apt.out" 2>&1 && apti "$T/nodejs.deb" > "$T/apt.out" 2>&1; then ok "nodejs $V, a package made of the official tarball"; else bad "nodejs" "$(tail -5 "$T/apt.out")"; done_; fi
+if [ "$NODE_FROM" != archive ]; then
+    if apti "$WEB" > "$T/apt.out" 2>&1; then bad "karidns-webadmin was installed without Node.js 22.13"; else ok "karidns-webadmin is refused without Node.js 22.13"; fi
+    has "...and apt-get names what is missing" "$(cat "$T/apt.out")" 'nodejs \(>= 22\.13\)'
+    printf '  apt-get said:\n'; grep -E 'nodejs' "$T/apt.out" | head -5 | sed 's/^/         /'
+fi
+case $NODE_FROM in
+tarball)
+    # the package of the official tarball, as docs/karidns-webadmin.md tells
+    V=$("$NODE_DIR/bin/node" --version | tr -d v)
+    mkdir -p "$T/nodejs/DEBIAN" "$T/nodejs/usr/bin"
+    install -m 755 "$NODE_DIR/bin/node" "$T/nodejs/usr/bin/node"
+    printf 'Package: nodejs\nVersion: %s-0local1\nArchitecture: %s\nMaintainer: root <root@localhost>\nDescription: Node.js, the official tarball\n' "$V" "$ARCH" > "$T/nodejs/DEBIAN/control"
+    if dpkg-deb -Zgzip -z1 --root-owner-group --build "$T/nodejs" "$T/nodejs.deb" > "$T/apt.out" 2>&1 && apti "$T/nodejs.deb" > "$T/apt.out" 2>&1; then ok "nodejs $V, a package made of the official tarball"; else bad "nodejs" "$(tail -5 "$T/apt.out")"; done_; fi ;;
+nodesource)
+    # the commands of the manual, as they are written there (root here: sudo does nothing); the fingerprint it names is the one of the key
+    DOC=$ROOT/docs/karidns-webadmin.md
+    awk '/^\*\*NodeSource\*\*/ { s = 1; next } s && /^```/ { if (f) exit; f = 1; next } f' "$DOC" | tr -d '\r' > "$T/ns.cmds"
+    { echo 'set -e'; echo 'sudo() { "$@"; }'; cat "$T/ns.cmds"; } > "$T/ns.sh"
+    i=1
+    while ! { rm -f /usr/share/keyrings/nodesource.gpg; sh "$T/ns.sh" > "$T/apt.out" 2>&1; } && [ $i -lt 3 ]; do i=$((i + 1)); sleep 15; done
+    FPR=$(sed -n 's/^gpg --show-keys .*# *//p' "$T/ns.cmds" | tr -d ' ')
+    if [ -n "$FPR" ] && tr -d ' ' < "$T/apt.out" | grep -qx "$FPR"; then ok "NodeSource: the key has the fingerprint of the manual"; else bad "NodeSource: the fingerprint of the manual ($FPR)" "$(tail -30 "$T/apt.out")"; fi
+    same "...apt takes the repository without a complaint" "$(grep -E '^(W|E|Warning|Error):' "$T/apt.out")" ""
+    has "...and nodejs is its package" "$(dpkg-query -W -f '${Version}' nodejs 2>&1)" 'nodesource' ;;
+esac
 if apti "$WEB" > "$T/apt.out" 2>&1; then ok "apt-get install karidns-webadmin"; else bad "karidns-webadmin" "$(tail -15 "$T/apt.out")"; done_; fi
+NV=$(dpkg-query -W -f '${Version}' nodejs 2> /dev/null)
+if dpkg --compare-versions "${NV:-0}" ge 22.13; then ok "nodejs $NV is installed"; else bad "nodejs '$NV'"; fi
+if [ "$NODE_FROM" = archive ]; then has "...which apt took from the archive of the system (universe)" "$(apt-cache policy nodejs)" '/universe '; fi
 same "the user: no login shell, its home the state directory" "$(getent passwd $U | cut -d: -f6,7)" "$VAR:/usr/sbin/nologin"
 same "the state directory" "$(stat -c '%U:%G %a' $VAR)" "$U:$U 700"
 same "the configuration" "$(stat -c '%U:%G %a' $CONF)" "root:root 644"
