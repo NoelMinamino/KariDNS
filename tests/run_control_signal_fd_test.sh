@@ -107,6 +107,7 @@ run() {
     rm -f "$TMP_DIR/ctl.sock"
 }
 
+run w1fe 'pid-file "none"; worker-threads 1; router-threads 1; udp-receive frontend;' "$TMP_DIR/e.db"
 run w1 'pid-file "none"; worker-threads 1; router-threads 1;' "$TMP_DIR/e.db"
 run w1sub 'pid-file "none"; worker-threads 1; router-threads 1;' "$TMP_DIR/z/e.db"
 run w1nonotify 'pid-file "none"; worker-threads 1; router-threads 1; notify no;' "$TMP_DIR/e.db"

@@ -43,6 +43,7 @@ test_park	12
 test_park_worker	22
 test_pdns_reader	1
 test_plugin_msg	0
+test_crash_record	8
 test_presigned	1
 test_query_engine_expanded	9
 test_query_engine_protocol	0
@@ -353,6 +354,7 @@ tests/run_reply_admission_test.sh	44
 tests/run_response_cache_test.sh	0
 tests/run_response_header_test.sh	8
 tests/run_response_section_order_test.sh	2
+tests/run_restart_crash_record_test.sh	70
 tests/run_roundtrip_test.sh	1
 tests/run_rrl_bind_keys_test.sh	9
 tests/run_rrl_slip_tsig_test.sh	3

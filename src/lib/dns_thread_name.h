@@ -13,6 +13,10 @@
 #include <pthread_np.h>
 #endif
 
+/* 0.8 B4: called by a thread that names itself, with its name (the crash record of the server, dns_crash_record.c: the alternate signal stack of the
+ * thread).  Set before the process has a second thread; NULL, as in every other program: nothing. */
+__attribute__((weak)) void (*g_dns_thread_hook)(const char *name);
+
 static inline void dns_thread_set_name(pthread_t t, const char *name) {
 #if defined(__FreeBSD__)
   pthread_set_name_np(t, name);
@@ -25,7 +29,10 @@ static inline void dns_thread_set_name(pthread_t t, const char *name) {
 }
 
 /* The calling thread: dns_thread_name("kd-gc"). */
-static inline void dns_thread_name(const char *name) { dns_thread_set_name(pthread_self(), name); }
+static inline void dns_thread_name(const char *name) {
+  dns_thread_set_name(pthread_self(), name);
+  if (g_dns_thread_hook) g_dns_thread_hook(name);
+}
 
 /* With an index: dns_thread_namef("kd-worker", 3) is "kd-worker3". */
 static inline void dns_thread_set_namef(pthread_t t, const char *prefix, unsigned idx) {
@@ -33,6 +40,14 @@ static inline void dns_thread_set_namef(pthread_t t, const char *prefix, unsigne
   snprintf(nm, sizeof(nm), "%s%u", prefix, idx);
   dns_thread_set_name(t, nm);
 }
-static inline void dns_thread_namef(const char *prefix, unsigned idx) { dns_thread_set_namef(pthread_self(), prefix, idx); }
+static inline void dns_thread_namef(const char *prefix, unsigned idx) {
+  char nm[24];
+  snprintf(nm, sizeof(nm), "%s%u", prefix, idx);
+  dns_thread_name(nm);
+}
+/* A thread that its creator names (dns_thread_set_namef()): it only says that it runs. */
+static inline void dns_thread_started(const char *name) {
+  if (g_dns_thread_hook) g_dns_thread_hook(name);
+}
 
 #endif

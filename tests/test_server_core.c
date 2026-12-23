@@ -49,6 +49,7 @@
 #include "dns_notify.h"
 #include "dns_log.h"
 #include "dns_log_state.h"
+#include "dns_crash_record.h"
 #include <stdarg.h>
 #include <pwd.h>
 #include <grp.h>
@@ -72,6 +73,9 @@ bool sighup_decide(int drained, bool from_manager, long delivered, bool *last_re
 bool daemonize(void);
 void supervisor_sig_handler(int sig);
 void cleanup_pid_file(void);
+int manager_child_slot(pid_t pid, pid_t backend_pid, const pid_t *router_pids, int nrouters, char *kid, size_t cap);
+void crash_record_dir(const char *directory, const char *pid_file, char *buf, size_t cap);
+void save_crash_record(const crash_slot_t *rec, crec_state_t st, const char *kid, int status, int dirfd, const char *dir);
 void setup_ipc_tables(int num_workers);
 void *worker_thread_func(void *arg);
 void *async_io_worker_func(void *arg);
@@ -6211,6 +6215,75 @@ static void test_meta_types_and_utils_helpers(void) {
     printf("  -> Meta RR types, string & compression helpers passed.\n");
 }
 
+/* as the manager: the record out of the slot, then to the file */
+static void take_and_save(int slot, const char *kid, int status, int dirfd, const char *dir) {
+    crash_slot_t rec;
+    const crec_state_t st = crash_record_take(crash_record_slot(slot), &rec);
+    save_crash_record(&rec, st, kid, status, dirfd, dir);
+}
+
+/* 0.8 B4: what the manager does with the crash record of a child: which slot, which directory, the file (the record itself: test_crash_record.c) */
+static void test_manager_crash_record(void) {
+    printf("[TEST] Server Core: the manager and the crash record of a child...\n");
+    const pid_t routers[2] = { 1002, 1003 }, broker = g_broker_pid;
+    char kid[40], dir[256], cwd[256], path[320], text[CREC_TEXT_MAX];
+    g_broker_pid = 1004;
+    assert(manager_child_slot(1001, 1001, routers, 2, kid, sizeof(kid)) == CREC_SLOT_BACKEND && strcmp(kid, "the Backend") == 0);
+    assert(manager_child_slot(1003, 1001, routers, 2, kid, sizeof(kid)) == CREC_SLOT_ROUTER + 1 && strcmp(kid, "Frontend router 1") == 0);
+    assert(manager_child_slot(1004, 1001, routers, 2, kid, sizeof(kid)) == CREC_SLOT_BROKER && strcmp(kid, "the connect broker") == 0);
+    assert(manager_child_slot(1005, 1001, routers, 2, kid, sizeof(kid)) == -1 && strcmp(kid, "a child") == 0);
+    g_broker_pid = -1;
+    assert(manager_child_slot(1004, 1001, routers, 2, kid, sizeof(kid)) == -1);
+    g_broker_pid = broker;
+
+    assert(getcwd(cwd, sizeof(cwd)) != NULL);
+    crash_record_dir("/var/db/x", "/var/run/k/k.pid", dir, sizeof(dir));      /* (the server is in `directory` by then) */
+    assert(strcmp(dir, cwd) == 0);
+    crash_record_dir(NULL, "/var/run/k/k.pid", dir, sizeof(dir));
+    assert(strcmp(dir, "/var/run/k") == 0);
+    crash_record_dir(NULL, "/k.pid", dir, sizeof(dir));
+    assert(strcmp(dir, "/") == 0);
+    crash_record_dir(NULL, "k.pid", dir, sizeof(dir));
+    assert(strcmp(dir, cwd) == 0);
+    crash_record_dir(NULL, NULL, dir, sizeof(dir));
+    assert(strcmp(dir, cwd) == 0);
+    crash_record_dir(NULL, NULL, dir, 1);                  /* (a working directory that cannot be named) */
+    assert(dir[0] == '\0');
+
+    snprintf(dir, sizeof(dir), "%s/karidns_crash_dir.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    assert(mkdtemp(dir) != NULL && crash_record_init());
+    snprintf(path, sizeof(path), "%s/%s", dir, CREC_FILE);
+    struct stat st;
+    const int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(dfd >= 0);
+    take_and_save(CREC_SLOT_BACKEND, "the Backend", SIGSEGV, dfd, dir);        /* no record: no file */
+    take_and_save(-1, "a child", SIGSEGV, dfd, dir);
+    assert(stat(path, &st) != 0);
+    crash_slot_t *s = crash_record_slot(CREC_SLOT_BACKEND);
+    atomic_store(&s->state, CREC_WRITING);                 /* it ended while it wrote it */
+    take_and_save(CREC_SLOT_BACKEND, "the Backend", SIGKILL, dfd, dir);
+    assert(stat(path, &st) != 0 && atomic_load(&s->state) == CREC_EMPTY);
+    for (int i = 0; i < 3; i++) {                          /* killed by a signal; an exit status; a directory that could not be opened */
+        s->magic = CREC_MAGIC;
+        s->version = CREC_VERSION;
+        s->sig = SIGBUS;
+        atomic_store(&s->state, CREC_COMPLETE);
+        take_and_save(CREC_SLOT_BACKEND, "the Backend", i == 1 ? 3 << 8 : SIGBUS, i == 2 ? -1 : dfd, dir);
+        assert(atomic_load(&s->state) == CREC_EMPTY);
+        const int fd = open(path, O_RDONLY);
+        const ssize_t n = fd >= 0 ? read(fd, text, sizeof(text) - 1) : -1;
+        assert(n > 0 && fstat(fd, &st) == 0 && (st.st_mode & 07777) == 0600);
+        text[n] = '\0';
+        assert(strstr(text, "(SIGBUS)") && strstr(text, i == 0 ? "killed by signal" : "exit status 3"));
+        close(fd);
+    }
+    assert(unlink(path) == 0);
+    snprintf(path, sizeof(path), "%s/%s.1", dir, CREC_FILE);
+    close(dfd);
+    assert(unlink(path) == 0 && rmdir(dir) == 0);
+    backend_note_stop();
+}
+
 static void test_server_core_process_lifecycle_and_signals(void) {
     printf("[TEST] Server Core: supervisor/backend signals, daemonize, PID file, router & worker...\n");
 
@@ -8246,6 +8319,12 @@ static void test_plan_threads_and_cpus(void) {
     buf[0] = '\0';
     collect_restart_only_changes(&a, &b, buf, sizeof(buf));
     assert(strstr(buf, "udp-receive") != NULL);
+
+    assert(strstr(buf, "restart-on-crash") == NULL);
+    b.restart_on_crash = true;                             /* 0.8 A4: read by the manager, once */
+    buf[0] = '\0';
+    collect_restart_only_changes(&a, &b, buf, sizeof(buf));
+    assert(strstr(buf, "restart-on-crash") != NULL);
 
     /* 0.7.1: a buffer size is named as the new configuration writes it, BIND's name when it writes none; udp-receive beside udp-receive-buffer */
     static const struct { const char *from, *to, *want; } names[] = {
@@ -11913,6 +11992,7 @@ int main(void) {
     test_broker_connect_reply_handling();
     test_broker_connect_opts_and_xfr_tcp_sockopts();
     test_catalog_member_primary_key_precedence_and_port();
+    test_manager_crash_record();
     test_server_core_process_lifecycle_and_signals();
     test_control_multiview_and_timeout_cases();
     test_control_status_and_stats_dump();

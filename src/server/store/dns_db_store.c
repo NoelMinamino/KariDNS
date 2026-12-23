@@ -3208,6 +3208,7 @@ static bool attach_drain(att_job_t *jobs, dbreg_att_item_t *ri) {
 #if defined(__FreeBSD__)
 static void *attach_thread(void *arg) {
   (void)arg;
+  dns_thread_started("kd-attach");
   rcu_aux_thread_pin();
   att_job_t jobs[ATT_BATCH];
   dbreg_att_item_t ri[ATT_BATCH];
@@ -3226,6 +3227,7 @@ static void *attach_thread(void *arg) {
 #else
 static void *attach_thread(void *arg) {
   (void)arg;
+  dns_thread_started("kd-attach");
   att_job_t jobs[ATT_BATCH];
   dbreg_att_item_t ri[ATT_BATCH];
   while (!atomic_load_explicit(&G.astop, memory_order_acquire)) {
@@ -3364,6 +3366,7 @@ static void hot_defer(void) {
 
 static void *hot_thread(void *arg) {
   (void)arg;
+  dns_thread_started("kd-hot");
   rcu_aux_thread_pin();
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   att_job_t *it = malloc(HOT_BATCH * sizeof(*it));

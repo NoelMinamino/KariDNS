@@ -8543,7 +8543,7 @@ static bool control_resolve_group(const char *name, uint32_t *gid, char *err, si
  * Each name refers to a top-level `key` statement (the secret and the algorithm are taken from it).  A key without read-only has full power.
  * read-only yes: status, zonestatus, observatory and dbstatus only (BIND's meaning); allow-commands (KariDNS) adds commands to it.
  * `reload` is the full reload, `reload-zone` is `reload <zone> [view] [force]`, `trace` is `trace [<level>]` and `notrace` (0.7).  The test-only
- * commands (evict, xfr-delay, xfr-fail, rcu-hold) have no name. */
+ * commands (evict, xfr-delay, xfr-fail, rcu-hold, crash-test) have no name. */
 uint32_t control_perm_from_name(const char *name) {
   static const struct { const char *name; uint32_t bit; } t[] = {
     { "reload", CTLP_RELOAD }, { "reload-zone", CTLP_RELOAD_ZONE }, { "reconfig", CTLP_RECONFIG }, { "stop", CTLP_STOP },
@@ -8782,6 +8782,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
   config->router_threads = 0;
   config->worker_threads = 0;
   config->udp_receive = UDP_RECEIVE_BACKEND;
+  config->restart_on_crash = false;
   config->response_cache_size = 32 * 1024 * 1024;
   config->additional_from_auth = ADDITIONAL_AUTH_YES;
   config->notify_retry.retries = NOTIFY_RETRIES_DEFAULT;
@@ -9115,6 +9116,11 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           }
         } else if (strcmp(key, "minimal-any") == 0) {
           if (parse_minimal_any(ctx, &config->minimal_any) != 0) {
+            free(key);
+            return -1;
+          }
+        } else if (strcmp(key, "restart-on-crash") == 0) {
+          if (parse_bool_statement(ctx, NULL, key, &config->restart_on_crash) != 0) {
             free(key);
             return -1;
           }

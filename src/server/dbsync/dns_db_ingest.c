@@ -1859,6 +1859,7 @@ rejected:
 
 static void ing_kick(void);
 static void *builder_thread(void *arg) {
+  dns_thread_started("kd-build");
   ing_builder_t *b = arg;
   ing_t *g = &g_ing;
   rcu_aux_thread_pin();
