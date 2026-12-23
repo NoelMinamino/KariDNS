@@ -39,16 +39,17 @@ check (6). Section 6 also has the roll back.
 
 Only the Linux `dag` deb and tarball change. A server of 0.7.1 gains nothing from 0.7.2; the configuration, the zone store and the database stay as they are.
 
-The files of every earlier `dag` deb belong to uid 1001, not to root. Where a local user has that number (`getent passwd 1001`), this user could change
-the programs. On Debian and Ubuntu:
+The files of every earlier `dag` deb belong to uid 1001, not to root: a local user with that number (`getent passwd 1001`) could change the programs.
+On Debian and Ubuntu remove the old package and install the new one:
 
-1. **Look before you install**, because the new deb overwrites what there is to see: `dpkg --verify dag`. A line with a `5` for `/usr/bin/dag` or
-   `/usr/bin/dnsqps` says that the program is not the one of the package. `find /usr/share/doc/dag -uid 1001` lists the files there; those that
-   `dpkg -L dag` does not name are not the package's. No line is no proof: a file can have been changed and put back.
-2. **Install the new deb**: `sudo apt-get install ./dag_0.7.2_amd64.deb` (arm64: `./dag_0.7.2_arm64.deb`). It writes new files and gives the package's
-   directories back to root. If you cannot install it now, remove the old one: `sudo dpkg --purge dag`. Do not only `chown` the files: a program that was
-   changed would then be root's, and a user who holds the file open can still write to it.
-3. If a program was changed and root ran it, treat the whole system as compromised, not only `dag`.
+```sh
+dpkg --verify dag                            # a line with a 5 for /usr/bin/dag or /usr/bin/dnsqps: the program was changed
+sudo apt-get purge dag
+sudo rm -rf /usr/share/doc/dag               # its directory, if anything is left in it
+sudo apt-get install ./dag_0.7.2_amd64.deb   # arm64: dag_0.7.2_arm64.deb
+```
+
+Do not only `chown` the files: a program that was changed would then be root's. If one was changed and root ran it, treat the whole system as compromised.
 
 A tarball that root unpacked and that is used in place: delete the directory and unpack the new one. Files copied with `sudo cp` belong to root.
 

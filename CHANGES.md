@@ -67,8 +67,8 @@ Differences from 0.7.2.
 Differences from 0.7.1. Only the Linux `dag` packages change; the programs are those of 0.7.1 with the new number.
 
 - **Security:** the files of the `dag` deb belong to root. In every earlier deb (amd64: all releases up to 0.7.1; arm64: 0.7.0 and 0.7.1) they belonged to
-  uid 1001, the build machine's user, so a local user with that number could change `/usr/bin/dag` and `/usr/bin/dnsqps`, which root may run. Install the
-  new deb; [UPGRADING.md](docs/UPGRADING.md), "From 0.7.1 to 0.7.2", says how to look for a change first. A `chown` is not enough.
+  uid 1001, the build machine's user, so a local user with that number could change `/usr/bin/dag` and `/usr/bin/dnsqps`, which root may run. Remove
+  the old deb and install the new one; the steps are in [UPGRADING.md](docs/UPGRADING.md), "From 0.7.1 to 0.7.2".
   The Linux tarballs name root now as well (before: uid 1001, which counts where root unpacked one and uses the files in place). The rpm was not affected.
 - The `dag` deb names the libraries it needs (before: none, so `dag` did not start on a system without libidn2); install it with `apt-get install ./dag_....deb`.
 

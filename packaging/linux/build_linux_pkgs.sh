@@ -79,18 +79,7 @@ Description: DNS Anomaly Generator - High-performance DNS query tool and fuzzer
  which simulates many DNS clients.
 EOF
 
-    # The deb of 0.7.1 and before gave its files and directories to uid 1001.  dpkg replaces the files, but leaves a directory that exists as it is: the ones that
-    # it made then are given back to root here, with the mode a package gives them (their owner could change it)
-    cat <<'EOF' > "${DEB_DIR}/DEBIAN/postinst"
-#!/bin/sh
-set -e
-if [ "$1" = configure ]; then
-    for d in /usr/share/doc /usr/share/doc/dag /usr/share/man /usr/share/man/man1 /usr/bin; do
-        [ ! -d "$d" ] || [ -L "$d" ] || [ "$(stat -c %u "$d")" != 1001 ] || { chown -h root:root "$d" && chmod 0755 "$d"; }
-    done
-fi
-EOF
-    chmod -R go-w "${DEB_DIR}" && chmod 0755 "${DEB_DIR}" "${DEB_DIR}/DEBIAN/postinst"      # (mktemp -d made the directory 0700: it is the ./ of the package)
+    chmod -R go-w "${DEB_DIR}" && chmod 0755 "${DEB_DIR}"      # (mktemp -d made the directory 0700: it is the ./ of the package)
     dpkg-deb --root-owner-group --build "${DEB_DIR}" "${OUT_DIR}/dag_${VERSION}_${DEB_ARCH}.deb"
     rm -rf "${DEB_DIR}"
 fi
