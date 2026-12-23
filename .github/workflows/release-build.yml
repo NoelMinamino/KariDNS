@@ -6,7 +6,7 @@ on:
   workflow_call:
     inputs:
       version:
-        description: 'The release version: the tag of a release (v0.7.0) or the number of a test build (0.7.0-test)'
+        description: "The release version: the tag of a release (v0.7.0) or the number of a test build (0.7.0); no '-' (rpm)"
         required: true
         type: string
 
@@ -37,6 +37,12 @@ jobs:
             exit 1
           fi
           echo "::warning::test build $TAG_VER; the file VERSION says $FILE_VER"
+
+      - name: Refuse a number that rpm does not take
+        run: |
+          case "${{ env.RELEASE_VER }}" in
+            *-*) echo "::error::the version '${{ env.RELEASE_VER }}' holds a '-', which the rpm cannot carry: give a number without it (such as 0.8.0)"; exit 1 ;;
+          esac
 
   build-and-test-freebsd:
     name: Build & Test FreeBSD ${{ matrix.release }} Package (.pkg)
@@ -212,7 +218,7 @@ jobs:
           name: freebsd-${{ matrix.release }}-db-packages
           path: dist-db/karidns-*.pkg*
 
-  # x86_64 on ubuntu-latest and aarch64 (arm64) on GitHub's native ARM runner (no emulation); each uses the Rocky Linux 9 image of its own architecture
+  # x86_64 on ubuntu-24.04 and aarch64 (arm64) on GitHub's native ARM runner (no emulation); each uses the Rocky Linux 9 image of its own architecture
   build-and-test-linux:
     name: Build & Test Linux Packages (RPM, DEB, tar.gz) ${{ matrix.arch }}
     needs: version-check
@@ -221,7 +227,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04   # not -latest: the DEB must start with the OpenSSL 3.0 of 24.04 (the build container has 3.5)
             arch: x86_64
           - os: ubuntu-24.04-arm
             arch: aarch64
@@ -269,10 +275,19 @@ jobs:
           chmod +x packaging/linux/build_linux_pkgs.sh
           ./packaging/linux/build_linux_pkgs.sh "$TAG_VER" ./dist
 
+      - name: The files of the deb and the tarball belong to root
+        run: sh tests/run_linux_pkg_owner_test.sh dist/*.deb dist/*.tar.gz
+
       - name: Test DEB installation on Ubuntu runner
         run: |
           echo "::group::🧪 [Verification] Test installing DEB package on Ubuntu"
-          sudo dpkg -i dist/dag_*.deb
+          # as docs/UPGRADING.md says for the debs up to 0.7.1, whose files belong to uid 1001: remove the old one, install the new one; then everything is root's
+          curl -fsSL --retry 5 --retry-all-errors --max-time 120 -o /tmp/dag_old.deb "https://github.com/NoelMinamino/KariDNS/releases/download/v0.7.1/dag_0.7.1_$(dpkg --print-architecture).deb"
+          sudo dpkg -i /tmp/dag_old.deb
+          test "$(stat -c %u /usr/bin/dag)" = 1001
+          sudo apt-get purge -y dag && sudo rm -rf /usr/share/doc/dag
+          sudo apt-get install -y ./$(ls dist/dag_*.deb)
+          for f in $(dpkg -L dag); do test "$(stat -c %u:%g "$f")" = 0:0 || { echo "::error::$f belongs to $(stat -c %u:%g "$f")"; exit 1; }; done
           command -v dag
           command -v dnsqps
           dnsqps --version
@@ -287,8 +302,9 @@ jobs:
       - name: Test RPM installation in Rocky Linux container
         run: |
           echo "::group::🧪 [Verification] Test installing RPM package in Rocky Linux 9 container"
-          docker run --rm -v "$(pwd)/dist:/dist" rockylinux:9 sh -c "
+          docker run --rm -v "$(pwd)/dist:/dist" -v "$(pwd)/tests:/tests:ro" rockylinux:9 sh -c "
             set -e
+            sh /tests/run_linux_pkg_owner_test.sh /dist/*.rpm
             RPM_FILE=\$(ls /dist/dag-*.rpm | head -n 1)
             dnf install -y openssl zlib \"\$RPM_FILE\"
             command -v dag
@@ -308,12 +324,13 @@ jobs:
           name: linux-packages-${{ matrix.arch }}
           path: dist/dag*
 
-  # karidns-tools and karidns-webadmin for Ubuntu 24.04 (docs/distribution.md 3.4): built on that release (the libraries of the package are its), amd64 and arm64 each on
-  # a native runner, then installed, started by systemd and used in a fresh container (tests/run_webadmin_deb_test.sh)
+  # karidns-tools and karidns-webadmin (docs/distribution.md 3.4): built on Ubuntu 24.04 (the libraries of the package are its), amd64 and arm64 each on a native
+  # runner, then installed, started by systemd and used in a fresh container (tests/run_webadmin_deb_test.sh); the other systems: test-webadmin-linux
   build-and-test-webadmin-linux:
     name: Build & Test WebAdmin Packages (DEB, Ubuntu 24.04) ${{ matrix.arch }}
     needs: version-check
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -329,7 +346,7 @@ jobs:
       - name: Install the build dependencies
         run: sh .github/scripts/apt-install.sh libssl-dev zlib1g-dev libidn2-dev libsqlite3-dev libpq-dev dpkg-dev
 
-      - name: Set up Node.js 22 (the oldest the packages take)
+      - name: Set up Node.js 22 (npm, for the build)
         uses: actions/setup-node@v7
         with:
           node-version: '22'
@@ -340,6 +357,7 @@ jobs:
           JOBS=$(nproc) sh packaging/linux/build_webadmin_deb.sh "$TAG_VER" ./dist
           test -f "dist/karidns-tools_${TAG_VER}_${{ matrix.arch }}.deb"
           test -f "dist/karidns-webadmin_${TAG_VER}_${{ matrix.arch }}.deb"
+          sh tests/run_linux_pkg_owner_test.sh dist/*.deb
 
       - name: Install, start, log in, upgrade, remove and purge in a fresh Ubuntu container with systemd
         run: KARIDNS_TEST_REQUIRE=1 sh tests/run_webadmin_deb_container.sh ./dist
@@ -349,6 +367,40 @@ jobs:
         with:
           name: webadmin-linux-packages-${{ matrix.arch }}
           path: dist/karidns-*.deb
+
+  # The debs built on Ubuntu 24.04 above, installed on the other systems that are supported (docs/distribution.md 3.4), with the same test as on 24.04; the dag
+  # deb of build-and-test-linux too.  The container has the userland of the system and boots its systemd; the kernel is the runner's.
+  test-webadmin-linux:
+    name: Test the DEB Packages on ${{ matrix.system }} ${{ matrix.arch }}
+    needs: [build-and-test-linux, build-and-test-webadmin-linux]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20      # (a server or a mirror that never answers ends the job here, not after 6 hours)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: Ubuntu 26.04, image: 'ubuntu:26.04', os: ubuntu-26.04, arch: amd64, dagarch: x86_64 }
+          - { system: Ubuntu 26.04, image: 'ubuntu:26.04', os: ubuntu-26.04-arm, arch: arm64, dagarch: aarch64 }
+          - { system: Debian 13, image: 'debian:13', os: ubuntu-24.04, arch: amd64, dagarch: x86_64 }
+          - { system: Debian 13, image: 'debian:13', os: ubuntu-24.04-arm, arch: arm64, dagarch: aarch64 }
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Download the WebAdmin packages built on Ubuntu 24.04
+        uses: actions/download-artifact@v8
+        with:
+          name: webadmin-linux-packages-${{ matrix.arch }}
+          path: dist
+
+      - name: Download the dag package
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-packages-${{ matrix.dagarch }}
+          path: dist-dag
+
+      - name: Install and use the packages in a fresh container with systemd
+        run: KARIDNS_TEST_REQUIRE=1 KARIDNS_DEB_IMAGE=${{ matrix.image }} KARIDNS_DEB_DAG=./dist-dag sh tests/run_webadmin_deb_container.sh ./dist
 
   build-and-test-macos:
     name: Build & Test macOS (${{ matrix.os }}) Package (DMG, tar.gz)
@@ -395,6 +447,7 @@ jobs:
           echo "::group::🧪 [Verification] Test extracting tar.gz and executing dag"
           TAR_FILE=$(ls dist/dag-*-macos-*.tar.gz | head -n 1)
           mkdir -p test_tar
+          sh tests/run_linux_pkg_owner_test.sh "$TAR_FILE"      # (a tar.gz is read the same way on every system)
           tar -xzf "$TAR_FILE" -C test_tar
           ./test_tar/dag-*/dag www.google.com A @8.8.8.8
           ./test_tar/dag-*/dnsqps --version

@@ -23,8 +23,10 @@ let cookie;
 let csrf;
 const call = (method, path, body) => new Promise((resolve, reject) => {
   const headers = { ...(cookie && { Cookie: cookie }), ...(csrf && { 'X-KariDNS-CSRF': csrf }), ...(body && { Origin: origin, 'Content-Type': 'application/json' }) };
-  const req = http.request({ ...at, method, path, headers }, (res) => {
+  // (a server that takes the connection and never answers ends the request, and the test, not the job after hours)
+  const req = http.request({ ...at, method, path, headers, signal: AbortSignal.timeout(60_000) }, (res) => {
     let text = '';
+    res.on('error', reject);
     res.setEncoding('utf8');
     res.on('data', (d) => { text += d; });
     res.on('end', () => {
