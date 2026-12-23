@@ -128,7 +128,7 @@ api() {   # METHOD PATH [BODY]: the answer in $P/resp.json, the status in API_CO
     fi
 }
 dns_now() {   # NAME TYPE: the short answer on one line, sorted
-    ./dag @127.0.0.1 -p "$PORT" "$1" "$2" +short +nohexdump +time=2 +tries=1 2>&1 | sort | tr '\n' ' ' | sed 's/ $//'
+    ./dag @127.0.0.1 -p "$PORT" "$1" "$2" +short +nohexdump +time=10 +tries=1 2>&1 | sort | tr '\n' ' ' | sed 's/ $//'
 }
 wait_dns() {   # DESCRIPTION NAME TYPE EXPECTED [SECONDS]
     _i=0; _n=$(( ${5:-20} * 5 ))

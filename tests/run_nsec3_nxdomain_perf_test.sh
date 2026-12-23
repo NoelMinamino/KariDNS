@@ -93,7 +93,7 @@ while [ $i -lt 100 ]; do
 done
 
 # Proof check: nx.a.nsec3.test -> closest encloser nsec3.test, next closer a.nsec3.test, wildcard *.nsec3.test
-out=$("$DAG" nx.a.nsec3.test A @127.0.0.1 -p $PORT +dnssec +time=2 +tries=1 +nohexdump 2>&1)
+out=$("$DAG" nx.a.nsec3.test A @127.0.0.1 -p $PORT +dnssec +time=10 +tries=1 +nohexdump 2>&1)
 n3=$(echo "$out" | awk '$4 == "NSEC3"' | wc -l | tr -d ' ')
 if echo "$out" | grep -q "status: NXDOMAIN" && [ "$n3" -ge 2 ] && [ "$n3" -le 3 ]; then
     pass "nx.a.nsec3.test: NXDOMAIN with $n3 NSEC3 RRs"

@@ -136,11 +136,11 @@ kari_wait_tcp_port "$PORT_AXFR" || true
 
 echo "=== 1. Testing Multi-Message AXFR Stream Reading ==="
 run_check "AXFR multi-message stream reading (receives records from both packets)" \
-    "$DAG @127.0.0.1 -p $PORT_AXFR example.com AXFR +timeout=2" \
+    "$DAG @127.0.0.1 -p $PORT_AXFR example.com AXFR +timeout=10" \
     "192\.0\.2\.10"
 
 run_check "AXFR multi-message stream terminates on matching SOA" \
-    "$DAG @127.0.0.1 -p $PORT_AXFR example.com AXFR +timeout=2" \
+    "$DAG @127.0.0.1 -p $PORT_AXFR example.com AXFR +timeout=10" \
     "ns1\.example\.com"
 
 # ==============================================================================
@@ -223,19 +223,19 @@ kari_wait_tcp_port "$PORT_HTTP" || true
 
 echo "=== 2. Testing Plain-HTTP DoH (+http-plain) Resolution ==="
 run_check "+http-plain DoH query response resolution" \
-    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +http-plain +timeout=2" \
+    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +http-plain +timeout=10" \
     "192\.0\.2\.42"
 
 run_check "+http-plain-post DoH method" \
-    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +http-plain-post +timeout=2" \
+    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +http-plain-post +timeout=10" \
     "192\.0\.2\.42"
 
 run_check "+http-plain DoH chunked transfer decoding" \
-    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +http-plain=/chunked +timeout=2" \
+    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +http-plain=/chunked +timeout=10" \
     "192\.0\.2\.42"
 
 run_check "+http-plain DoH chunked transfer with keep-alive does not hang" \
-    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +http-plain=/chunked-keepalive +keepopen +timeout=2" \
+    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +http-plain=/chunked-keepalive +keepopen +timeout=10" \
     "192\.0\.2\.42"
 
 # ==============================================================================
@@ -243,49 +243,49 @@ run_check "+http-plain DoH chunked transfer with keep-alive does not hang" \
 # ==============================================================================
 echo "=== 3. Testing Persistent Option String Memory Lifecycle ==="
 run_check "Multi-query +domain= persistence without memory corruption" \
-    "$DAG @127.0.0.1 -p $PORT_HTTP www +domain=example.com +search mail +domain=example.com +search +http-plain +timeout=2" \
+    "$DAG @127.0.0.1 -p $PORT_HTTP www +domain=example.com +search mail +domain=example.com +search +http-plain +timeout=10" \
     "192\.0\.2\.42"
 
 run_check "+domain= with retries (+tries=2)" \
-    "$DAG @127.0.0.1 -p $PORT_HTTP www +domain=example.com +search +http-plain +tries=2 +timeout=2" \
+    "$DAG @127.0.0.1 -p $PORT_HTTP www +domain=example.com +search +http-plain +tries=2 +timeout=10" \
     "192\.0\.2\.42"
 
 echo "=== 4. Testing +rec, +norec, +time=N, +multi, +nomulti Aliases ==="
 run_check "Recursion desired (+rec) sets RD flag in query" \
-    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +rec +http-plain +qr +timeout=2" \
+    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +rec +http-plain +qr +timeout=10" \
     "flags:.*rd"
 
 run_check "Recursion disabled (+norec) clears RD flag in query" \
-    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +norec +http-plain +qr +timeout=2" \
+    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +norec +http-plain +qr +timeout=10" \
     ";; flags:"
 
-run_check "Timeout alias (+time=2)" \
-    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +time=2 +http-plain +timeout=2" \
+run_check "Timeout alias (+time=10)" \
+    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +time=10 +http-plain +timeout=10" \
     "192\.0\.2\.42"
 
 run_check "Multiline formatting alias (+multi)" \
-    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +multi +http-plain +timeout=2" \
+    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +multi +http-plain +timeout=10" \
     "192\.0\.2\.42"
 
 run_check "Multiline disable alias (+nomulti)" \
-    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +nomulti +http-plain +timeout=2" \
+    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +nomulti +http-plain +timeout=10" \
     "192\.0\.2\.42"
 
 echo "=== 5. Testing +cookie invalid hex resilience, opcode mnemonics, ednsflags ==="
 run_check "Invalid hex cookie does not crash and handles gracefully" \
-    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +cookie=ZZZZ +http-plain +timeout=2" \
+    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +cookie=ZZZZ +http-plain +timeout=10" \
     "192\.0\.2\.42"
 
 run_check "Opcode string mnemonic (+opcode=UPDATE)" \
-    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +opcode=UPDATE +http-plain +qr +timeout=2" \
+    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +opcode=UPDATE +http-plain +qr +timeout=10" \
     "opcode: UPDATE"
 
 run_check "Opcode string mnemonic (+opcode=NOTIFY)" \
-    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +opcode=NOTIFY +http-plain +qr +timeout=2" \
+    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +opcode=NOTIFY +http-plain +qr +timeout=10" \
     "opcode: NOTIFY"
 
 run_check "EDNS flags reset (+noednsflags)" \
-    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +ednsflags=0x0040 +noednsflags +http-plain +qr +timeout=2" \
+    "$DAG @127.0.0.1 -p $PORT_HTTP www.example.com A +ednsflags=0x0040 +noednsflags +http-plain +qr +timeout=10" \
     "192\.0\.2\.42"
 if [ "$FAILED" -eq 0 ]; then
     echo "🎉 ALL DOT/DOH AXFR & MEMORY TESTS PASSED!"

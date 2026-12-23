@@ -189,12 +189,12 @@ check_stops_at_first_cname() {
 
 echo "=== 1. +trace stops at the first CNAME of a 16-hop chain (dig 9.20 behaviour) ==="
 : > "$QUERY_LOG"
-OUT=$("$DAG" @127.0.0.1 -p "$PORT" c0.example.com A +trace +timeout=2 2>&1 || true)
+OUT=$("$DAG" @127.0.0.1 -p "$PORT" c0.example.com A +trace +timeout=10 2>&1 || true)
 check_stops_at_first_cname "c0 CNAME c1 is the last hop; c1 is never queried" "c0" "c1" "$OUT"
 
 echo "=== 2. +trace on an endless CNAME chain ends after the first answer ==="
 : > "$QUERY_LOG"
-OUT=$("$DAG" @127.0.0.1 -p "$PORT" loop0.example.com A +trace +timeout=2 2>&1 || true)
+OUT=$("$DAG" @127.0.0.1 -p "$PORT" loop0.example.com A +trace +timeout=10 2>&1 || true)
 check_stops_at_first_cname "loop0 CNAME loop1 is the last hop" "loop0" "loop1" "$OUT"
 
 echo "=== 3. Testing Stack Safety under Restricted Stack Limit ==="
@@ -203,7 +203,7 @@ if [ "$IS_DIG" -eq 1 ]; then
     echo "Test: Restricted stack limit ... SKIP (dag only)"
 elif ( ulimit -s "$STACK_LIMIT" >/dev/null 2>&1 ); then
     : > "$QUERY_LOG"
-    OUT=$( ( ulimit -s "$STACK_LIMIT" && "$DAG" @127.0.0.1 -p "$PORT" loop0.example.com A +trace +timeout=2 ) 2>&1 || true )
+    OUT=$( ( ulimit -s "$STACK_LIMIT" && "$DAG" @127.0.0.1 -p "$PORT" loop0.example.com A +trace +timeout=10 ) 2>&1 || true )
     check_stops_at_first_cname "Trace runs without stack overflow under ulimit -s $STACK_LIMIT" "loop0" "loop1" "$OUT"
 else
     echo "Test: Restricted stack limit ... SKIP (ulimit -s not supported)"

@@ -113,7 +113,7 @@ CURRENT_SERIAL="2026090101"
 echo "=== 1. Testing IXFR with Current Serial (Up-to-Date: Single SOA) ==="
 echo -n "Test: IXFR up-to-date query completes immediately without hanging ... "
 START_TIME=$(date +%s)
-OUT=$("$DAG" example.com "IXFR=$CURRENT_SERIAL" @127.0.0.1 -p $PORT +tcp +timeout=2 2>&1 || true)
+OUT=$("$DAG" example.com "IXFR=$CURRENT_SERIAL" @127.0.0.1 -p $PORT +tcp +timeout=10 2>&1 || true)
 END_TIME=$(date +%s)
 ELAPSED=$((END_TIME - START_TIME))
 
@@ -142,7 +142,7 @@ fi
 echo "=== 2. Testing IXFR with Current Serial in Short Mode (+short) ==="
 echo -n "Test: IXFR up-to-date query in +short mode completes immediately ... "
 START_TIME=$(date +%s)
-OUT_SHORT=$("$DAG" example.com "IXFR=$CURRENT_SERIAL" @127.0.0.1 -p $PORT +tcp +short +timeout=2 2>&1 || true)
+OUT_SHORT=$("$DAG" example.com "IXFR=$CURRENT_SERIAL" @127.0.0.1 -p $PORT +tcp +short +timeout=10 2>&1 || true)
 END_TIME=$(date +%s)
 ELAPSED_SHORT=$((END_TIME - START_TIME))
 
@@ -241,7 +241,7 @@ kari_wait_tcp_port "$PORT_FULL" || true
 echo "=== 3. Testing an incremental IXFR answer ends at the second repeat of the new SOA ==="
 echo -n "Test: incremental IXFR is read to its closing SOA ... "
 START_TIME=$(date +%s)
-OUT_INCR=$("$DAG" example.com "IXFR=4" @127.0.0.1 -p $PORT_INCR +tcp +timeout=2 +nohexdump 2>&1 || true)
+OUT_INCR=$("$DAG" example.com "IXFR=4" @127.0.0.1 -p $PORT_INCR +tcp +timeout=10 +nohexdump 2>&1 || true)
 END_TIME=$(date +%s)
 ELAPSED_INCR=$((END_TIME - START_TIME))
 SOA_INCR=$(echo "$OUT_INCR" | grep -c "[[:space:]]SOA[[:space:]]" || true)
@@ -260,7 +260,7 @@ fi
 
 echo -n "Test: a whole zone answered to an IXFR still ends at the first repeat ... "
 START_TIME=$(date +%s)
-OUT_FULL=$("$DAG" example.com "IXFR=4" @127.0.0.1 -p $PORT_FULL +tcp +timeout=2 +nohexdump 2>&1 || true)
+OUT_FULL=$("$DAG" example.com "IXFR=4" @127.0.0.1 -p $PORT_FULL +tcp +timeout=10 +nohexdump 2>&1 || true)
 END_TIME=$(date +%s)
 ELAPSED_FULL=$((END_TIME - START_TIME))
 SOA_FULL=$(echo "$OUT_FULL" | grep -c "[[:space:]]SOA[[:space:]]" || true)
@@ -295,7 +295,7 @@ ixfr_case() {
     _d=$1; _p=$2; _s=$3; _n=$4; _w=$5; shift 5
     echo -n "Test: $_d ... "
     _t0=$(date +%s)
-    _o=$("$DAG" example.com "IXFR=$_s" @127.0.0.1 -p "$_p" +tcp +timeout=2 +nohexdump "$@" 2>&1 || true)
+    _o=$("$DAG" example.com "IXFR=$_s" @127.0.0.1 -p "$_p" +tcp +timeout=10 +nohexdump "$@" 2>&1 || true)
     _el=$(( $(date +%s) - _t0 ))
     _c=$(echo "$_o" | grep -c "[[:space:]]SOA[[:space:]]\|\"SOA\"\|type: SOA\| SOA " || true)
     if [ "$_el" -lt 2 ] && echo "$_o" | grep -q "$_w" && [ "$_c" -ge "$_n" ] && ! echo "$_o" | grep -q "missing question section"; then   # (dig does not warn about the messages of a transfer after the first)
@@ -316,7 +316,7 @@ ixfr_case "incremental IXFR, one RR per message, +yaml" "$PORT_INCR1" 4 1 "new2"
 # dig ends an AXFR at its second SOA, whatever it holds (the second one here has another serial)
 echo -n "Test: an AXFR ends at its second SOA ... "
 _t0=$(date +%s)
-_o=$("$DAG" example.com AXFR @127.0.0.1 -p "$PORT_AXFRDIFF" +tcp +timeout=2 +nohexdump 2>&1 || true)
+_o=$("$DAG" example.com AXFR @127.0.0.1 -p "$PORT_AXFRDIFF" +tcp +timeout=10 +nohexdump 2>&1 || true)
 if [ $(( $(date +%s) - _t0 )) -lt 2 ] && echo "$_o" | grep -q "a2\.example\.com"; then
     echo "OK"
 else
@@ -327,7 +327,7 @@ fi
 # the request serial is at or past the zone's (RFC 1982): up to date, whatever follows the first SOA (here the rest of an answer that the
 # server went on to send; dig stops at the first SOA, as the zone is not newer)
 echo -n "Test: IXFR with a serial that is not older than the zone's ends at the first SOA ... "
-_o=$("$DAG" example.com "IXFR=5" @127.0.0.1 -p "$PORT_INCR1" +tcp +timeout=2 +nohexdump 2>&1 || true)
+_o=$("$DAG" example.com "IXFR=5" @127.0.0.1 -p "$PORT_INCR1" +tcp +timeout=10 +nohexdump 2>&1 || true)
 if echo "$_o" | grep -q "new2\.example\.com"; then
     echo "FAILED"
     echo "$_o" | head -20

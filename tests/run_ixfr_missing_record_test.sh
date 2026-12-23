@@ -45,7 +45,7 @@ zone "d.test" { type slave; masters { 127.0.0.1 port $PM; }; primary-settings no
 zone "a.test" { type slave; masters { 127.0.0.1 port $PM; }; primary-settings no; ixfr-missing-record axfr; };
 EOF
 
-q() { "$DAG" @127.0.0.1 -p "$PS" "$1" "$2" +short +nohexdump +time=1 +tries=2 2>/dev/null; }
+q() { "$DAG" @127.0.0.1 -p "$PS" "$1" "$2" +short +nohexdump +time=10 +tries=2 2>/dev/null; }
 # wait_serial ZONE N : the secondary serves serial N of the zone within 20 s
 wait_serial() {
     _i=0

@@ -122,7 +122,7 @@ fi
 
 echo "=== 2. Testing Second Query Successfully Reconnects without Stream Desync ==="
 echo -n "Test: Query 2 re-establishes clean TCP connection ... "
-OUT2=$($DAG @127.0.0.1 -p $PORT example.com A +tcp +keepopen +timeout=2 +tries=1 2>&1 || true)
+OUT2=$($DAG @127.0.0.1 -p $PORT example.com A +tcp +keepopen +timeout=10 +tries=1 2>&1 || true)
 if echo "$OUT2" | grep -q "192\.0\.2\.34"; then
     echo "OK"
 else

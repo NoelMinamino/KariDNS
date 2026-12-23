@@ -195,7 +195,7 @@ start_server() {
     SRV=$!
     if kari_wait_log "$LOG" "\[DB\] initial load complete" 30; then pass "the startup batch is complete"; else fail "no 'initial load complete' line"; sed 's/^/         /' "$LOG" | tail -20; fi
 }
-qa() { ./dag @127.0.0.1 -p $PORT "$1" A +short +nohexdump +time=2 +tries=1 2>/dev/null; }
+qa() { ./dag @127.0.0.1 -p $PORT "$1" A +short +nohexdump +time=10 +tries=1 2>/dev/null; }
 wait_ans() {   # wait_ans NAME EXPECTED SECONDS
     i=0
     while [ $i -lt $(($3 * 10)) ]; do

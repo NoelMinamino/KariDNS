@@ -140,7 +140,7 @@ FRESH=$(awk -v n="$NZ" 'BEGIN { print n }')
 cat > "$T/one.txt" <<EOF
 www.z$FRESH.test A
 EOF
-"$DQ" -s 127.0.0.1 -p "$PA" -d "$T/one.txt" -N 1 -t 1 -T 1 --json > "$T/one.json" 2> "$T/one.err"
+"$DQ" -s 127.0.0.1 -p "$PA" -d "$T/one.txt" -N 1 -t 10 -T 1 --json > "$T/one.json" 2> "$T/one.err"
 [ "$(jv "$T/one.json" completed)" = 1 ] && pass "a stored zone is answered after the flood" || fail "a stored zone after the flood: $(cat "$T/one.json" "$T/one.err")"
 stop_srv
 

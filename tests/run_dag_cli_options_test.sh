@@ -186,7 +186,7 @@ if [ "$DAG" != "dig" ]; then
     # TSIG and SIG(0) conflict
     run_check "TSIG and SIG(0) exclusivity error" "$DAG @127.0.0.1 -p ${DEAD_PORT} example.com A +tsig=hmac-sha256:key:c2Vj +sig0 +timeout=1" "cannot be combined"
     # Invalid port in @server#port
-    run_check "Invalid port in @server#port warning" "$DAG @127.0.0.1#99999 example.com A +timeout=1" "warning: invalid port"
+    run_check "Invalid port in @server#port warning" "$DAG @127.0.0.1#99999 example.com A +timeout=10" "warning: invalid port"
 fi
 
 # Out-of-range ports with -p

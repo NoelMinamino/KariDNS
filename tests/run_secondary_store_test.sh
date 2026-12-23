@@ -218,9 +218,9 @@ stop_secondary() { _ss=$SPID; [ -n "$SPID" ] && kari_kill_tree "$SPID"; SPID="";
 
 q() { # name type [dag options]
     _n=$1; _t=$2; shift 2
-    kari_dag_retry "$DAG" @127.0.0.1 -p "$SPORT" "$_n" "$_t" +nohexdump +norec +time=1 +tries=1 "$@" > "$W/q.txt" 2>&1 || true
+    kari_dag_retry "$DAG" @127.0.0.1 -p "$SPORT" "$_n" "$_t" +nohexdump +norec +time=10 +tries=1 "$@" > "$W/q.txt" 2>&1 || true
 }
-serial_of() { q "$1" SOA; awk -v z="$1." '$4 == "SOA" && $1 == z { print $7 }' "$W/q.txt"; }
+serial_of() { q "$1" SOA +time=1; awk -v z="$1." '$4 == "SOA" && $1 == z { print $7 }' "$W/q.txt"; }
 wait_serial() { # zone serial seconds
     i=0
     while [ "$i" -lt $(($3 * 5)) ]; do

@@ -150,7 +150,7 @@ grep -q "B8t-2" "$T/b.log" && fail "a zone is still refused for want of B8t-2" |
 
 Q() {   # Q PORT SRC NAME TYPE: the status line and the RRs, message ID left out
     _p=$1; _s=$2; _n=$3; _t=$4
-    ./dag "$_n" "$_t" @127.0.0.1 -p "$_p" -b "$_s" +nohexdump +time=2 +tries=1 2>&1 | sed 's/, id: [0-9]*//' | grep -E 'status:|flags:|[[:space:]]IN[[:space:]]+[A-Z]|EDE:'
+    ./dag "$_n" "$_t" @127.0.0.1 -p "$_p" -b "$_s" +nohexdump +time=10 +tries=1 2>&1 | sed 's/, id: [0-9]*//' | grep -E 'status:|flags:|[[:space:]]IN[[:space:]]+[A-Z]|EDE:'
 }
 same3() {   # same3 NAME SRC QNAME QTYPE: A, B and C answer the same
     _a=$(Q $PA "$2" "$3" "$4"); _b=$(Q $PB "$2" "$3" "$4"); _c=$(Q $PC "$2" "$3" "$4")

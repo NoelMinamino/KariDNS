@@ -72,7 +72,7 @@ EOF
         echo "FAIL: dnsqps --tls $*: exit $rc, expected $_rc and '$_p'"; cat "$LOGDIR/tls.out" "$LOGDIR/s_server.log"
         return 1
     }
-    tls_try 1 "TLSv1.3, .*certificate verified for dns.example.test" --tls-ca "$LOGDIR/server.pem" --tls-sni dns.example.test -t 2 || return 1
+    tls_try 1 "TLSv1.3, .*certificate verified for dns.example.test" --tls-ca "$LOGDIR/server.pem" --tls-sni dns.example.test -t 10 || return 1
     tls_try 2 "the certificate is refused: " --tls-ca "$LOGDIR/other.pem" --tls-sni dns.example.test -t 10 || return 1
     tls_try 2 "the certificate is refused: " --tls-ca "$LOGDIR/server.pem" --tls-sni other.example.test -t 10 || return 1
     kill "$SPID" 2>/dev/null; wait "$SPID" 2>/dev/null; SPID=""

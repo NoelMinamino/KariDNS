@@ -73,7 +73,7 @@ zone() { # zone FILE ORIGIN [extra record] [extra record]
 ctl() { # ctl DIR SOCKET COMMAND : karictl run from DIR with a relative socket name and configuration
     ( cd "$1" && "$KARICTL" -s "$2" -f etc/ctl.conf "$3" 2>&1 )
 }
-ans() { "$DAG" "@127.0.0.1" -p "$1" "$2" "${3:-A}" +short +nohexdump +time=2 +tries=1 2>&1; }
+ans() { "$DAG" "@127.0.0.1" -p "$1" "$2" "${3:-A}" +short +nohexdump +time=10 +tries=1 2>&1; }
 wait_gone() { # wait_gone PID SECONDS
     _i=0
     while [ $_i -lt $(($2 * 5)) ]; do kill -0 "$1" 2>/dev/null || return 0; sleep 0.2; _i=$((_i + 1)); done

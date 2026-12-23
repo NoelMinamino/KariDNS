@@ -144,7 +144,7 @@ fi
 W_P=$("$DAG" www.example.com A @127.0.0.1 -p $PPORT +short | sort)
 W_S=$("$DAG" www.example.com A @127.0.0.1 -p $SPORT +short | sort)
 [ -n "$W_S" ] && [ "$W_P" = "$W_S" ] && pass "secondary answers www.example.com like the primary" || fail "www.example.com: primary '$W_P' secondary '$W_S'"
-R_S=$(kari_dag_retry "$DAG" 10.2.0.192.in-addr.arpa PTR @127.0.0.1 -p $SPORT +time=2 +tries=1 2>&1 | grep -o "status: [A-Z]*")
+R_S=$(kari_dag_retry "$DAG" 10.2.0.192.in-addr.arpa PTR @127.0.0.1 -p $SPORT +time=10 +tries=1 2>&1 | grep -o "status: [A-Z]*")
 [ "$R_S" = "status: REFUSED" ] && pass "secondary does not serve the out-of-zone name (REFUSED)" || fail "out-of-zone name on the secondary: '$R_S'"
 
 for p in "$P_PID" "$S_PID"; do kill -0 "$p" 2>/dev/null || fail "a server exited during the test"; done

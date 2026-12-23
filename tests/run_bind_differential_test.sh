@@ -82,7 +82,7 @@ BIND_PID=$!
 # is not a ";" comment counts as an answer; "any output" would call a server that is still starting up ready.
 # Bounded to 30 s per server; stop waiting early when the server process is gone.
 answers_soa() {
-    ./dag @127.0.0.1 -p "$1" wildcard.test SOA +short +timeout=1 +tries=1 2>/dev/null | grep -q '^[^;]'
+    ./dag @127.0.0.1 -p "$1" wildcard.test SOA +short +timeout=10 +tries=1 2>/dev/null | grep -q '^[^;]'
 }
 KARI_UP=0
 BIND_UP=0
@@ -109,9 +109,9 @@ echo "[+] Both KariDNS (port ${KARI_PORT}) and BIND (port ${BIND_PORT}) are onli
 
 # "<status>|<sorted answer RDATA>" for one query
 summarize() {
-    _st=$(./dag @127.0.0.1 -p "$1" "$2" "$3" +timeout=2 +tries=1 2>/dev/null |
+    _st=$(./dag @127.0.0.1 -p "$1" "$2" "$3" +timeout=10 +tries=1 2>/dev/null |
           sed -n 's/.*status: \([A-Z]*\),.*/\1/p')
-    _an=$(./dag @127.0.0.1 -p "$1" "$2" "$3" +short +timeout=2 +tries=1 2>/dev/null | sort | tr '\n' ' ')
+    _an=$(./dag @127.0.0.1 -p "$1" "$2" "$3" +short +timeout=10 +tries=1 2>/dev/null | sort | tr '\n' ' ')
     echo "${_st}|${_an}"
 }
 

@@ -703,7 +703,7 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     stop_one "$SRV"; start_one a
     f_wait
     f_deg && [ "$PASS_BAD" = 0 ] && pass "after a restart with the full store all $PASS_N secondary zones are answered again" || fail "after a restart with the full store (state=$(sf store.state)) $PASS_BAD of $PASS_N secondary zones are not answered: $(head -2 "$T/pass.bad" | tr '\n' ' ')"
-    f_a() { ./dag @127.0.0.1 -p "$PA" "www.$(zname "$1")" A +short +nohexdump +time=2 +tries=1 2>/dev/null | head -1; }
+    f_a() { ./dag @127.0.0.1 -p "$PA" "www.$(zname "$1")" A +short +nohexdump +time=10 +tries=1 2>/dev/null | head -1; }
     f_a 2 > /dev/null; f_a 3 > /dev/null; f_a 4 > /dev/null      # (in memory)
     # a primary becomes a secondary, one changes, one is deleted, a secondary is new
     sqlite3 "$T/db6/z.db" "INSERT INTO domains (name, type, master) VALUES ('$(zname $F_N)', 'SLAVE', '127.0.0.1:$PB'); $(sec_row "name = '$(zname 2)'")

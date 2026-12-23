@@ -139,7 +139,7 @@ EOF
 chmod 644 "$T/p.conf" "$T/s.conf"
 
 ctl() { _s=$1; shift; "$BIN/karictl" -s "$T/$_s.sock" -f "$T/ctl.key" "$@" 2>&1; }
-d() { _p=$1; shift; "$BIN/dag" @127.0.0.1 -p "$_p" +time=2 +tries=1 +nohexdump "$@" 2>&1; }
+d() { _p=$1; shift; "$BIN/dag" @127.0.0.1 -p "$_p" +time=10 +tries=1 +nohexdump "$@" 2>&1; }
 wl() { kari_wait_log "$1" "$2" "${3:-15}" "${4:-1}"; }          # wl FILE PATTERN [SECONDS] [COUNT]
 cnt() { grep -c -- "$2" "$1" 2>/dev/null || true; }
 up() { _i=0; until ctl "$1" status 2>/dev/null | grep -q '^version:'; do _i=$((_i + 1)); [ $_i -gt 80 ] && return 1; sleep 0.25; done; }

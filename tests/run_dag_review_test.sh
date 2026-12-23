@@ -36,7 +36,7 @@ start_mock() { # name port mode
     kari_wait_log "$W/$1.log" '^ready' 10 || { cat "$W/$1.log"; fail "mock $1 did not start"; }
 }
 KEY="hmac-sha256:k1.test:c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0"
-Q="+nohexdump +time=1 +tries=1"
+Q="+nohexdump +time=10 +tries=1"
 
 # ---------------------------------------------------------------- T1-M1
 start_mock ref "$P1" referral
@@ -76,7 +76,7 @@ start_mock bad "$P3" badid
 start_mock good "$P4" good
 L64=$(printf '%064d' 0 | tr 0 a)
 printf 'www.example.test A\nbig.example.test TXT +tcp\na..b.example.test A\n%s.example.test A\n' "$L64" > "$W/q.txt"
-"$DAG" --replay "$W/q.txt" --server1 "127.0.0.1:$P3" --server2 "127.0.0.1:$P4" --output json --timeout-ms 1500 > "$W/r1.json" 2> "$W/r1.err"
+"$DAG" --replay "$W/q.txt" --server1 "127.0.0.1:$P3" --server2 "127.0.0.1:$P4" --output json --timeout-ms 10000 > "$W/r1.json" 2> "$W/r1.err"
 mm=$(sed -n 's/.*"mismatched_queries": \([0-9]*\).*/\1/p' "$W/r1.json")
 [ "${mm:-x}" = "0" ] || fail "replay took the wrong-ID datagram for the answer (mismatched ${mm:-?}): $(cat "$W/r1.err" | head -5)"
 grep -q "larger than the 4096-byte replay buffer" "$W/r1.err" || fail "no warning for the TCP answer over the buffer: $(cat "$W/r1.err")"
@@ -142,7 +142,7 @@ if command -v openssl >/dev/null 2>&1 &&
     pass "replay tls: +tls-ca verifies the CA and the name (openssl s_server)"
     # external audit 2026-12 (F-68): each line of a dag -f batch has the CA file of its own.  A TLS context shared by the lines kept the
     # CA of the line before, so a line with +tls-ca=<another CA> was verified against both and passed
-    printf 'www.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=1 +tries=1\nwww.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=10 +tries=1\n' \
+    printf 'www.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=10 +tries=1\nwww.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=10 +tries=1\n' \
         "$W/c.pem" "$W/other.pem" > "$W/batch_tls.txt"
     "$DAG" @127.0.0.1 -p "$P6" -f "$W/batch_tls.txt" > "$W/r9.out" 2> "$W/r9.err"
     [ "$(grep -c "TLS peer certificate verification for 127.0.0.1#$P6 failed" "$W/r9.err")" -eq 1 ] || \

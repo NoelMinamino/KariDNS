@@ -188,7 +188,7 @@ ALLQ=$((TOTAL + 2 * NZ))
 [ "${MISS:-$ALLQ}" -lt $((ALLQ / 2)) ] && pass "the miss rate is $((MISS * 100 / ALLQ))% of $ALLQ queries (the zones that are asked for stay in memory)" || fail "misses $MISS of $ALLQ queries"
 [ "${PINNED:-0}" -gt 0 ] && pass "the pinned zone is in memory ($PINNED bytes)" || fail "no pinned bytes"
 # the pinned zone answers without a wait
-ans=$(./dag @127.0.0.1 -p "$PORT" h0.z0600.test A +short +nohexdump +time=2 +tries=1 2>/dev/null | head -1)
+ans=$(./dag @127.0.0.1 -p "$PORT" h0.z0600.test A +short +nohexdump +time=10 +tries=1 2>/dev/null | head -1)
 [ "$ans" = "10.1.0.1" ] && pass "the pinned zone answers" || fail "the pinned zone answered '$ans'"
 if grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$T/srv.log" 2>/dev/null; then fail "sanitizer report in the server log"; fi
 

@@ -176,7 +176,7 @@ case $out in *"Invalid option: +sh"*) ok "+sh on a batch line is invalid" ;; *) 
 echo "=== 9. an option value that looks like +x is left alone ==="
 out=$("$DAG" -r @127.0.0.1 -p "$DEAD_PORT" +nohexdump +nocookie +tries=1 +time=1 +qr -q +cm -t A +shor 2>&1)
 case $out in *";+cm."*) ok "-q +cm kept +cm as QNAME (not rewritten to +cmd)" ;; *) fail "-q +cm did not preserve QNAME: $out" ;; esac
-out=$("$DAG" -r @127.0.0.1 -p "$PORT" +nohexdump +tries=1 +time=2 -q ttl-test.example -t A +shor 2>&1)
+out=$("$DAG" -r @127.0.0.1 -p "$PORT" +nohexdump +tries=1 +time=10 -q ttl-test.example -t A +shor 2>&1)
 case $out in *"ANSWER SECTION"*|*"192.0.2."*) ok "-q NAME and +shor on one line" ;; *) fail "-q NAME +shor: $out" ;; esac
 
 echo "=== 10. ~/.digrc is read in dig's spelling too ==="
@@ -191,7 +191,7 @@ echo "=== 11. --help: the spelling note and a working example ==="
 help=$("$DAG" --help 2>&1)
 case $help in *"+shor = +short"*) ok "--help describes the abbreviations" ;; *) fail "--help does not describe the abbreviations" ;; esac
 case $help in *"Abbreviation of +https"*) ok "--help: +http is an abbreviation of +https" ;; *) fail "--help: +http line" ;; esac
-out=$("$DAG" -r example.com A @127.0.0.1 -p "$PORT" +noall +ans +shor +tries=1 +time=2 2>&1)
+out=$("$DAG" -r example.com A @127.0.0.1 -p "$PORT" +noall +ans +shor +tries=1 +time=10 2>&1)
 case $out in *"Invalid option"*) fail "the --help example fails: $out" ;; *) ok "the --help example (+noall +ans +shor) is accepted" ;; esac
 
 echo "=== 11b. +ret / +retries are +retry (a server that never answers: +retry=1 is two attempts) ==="

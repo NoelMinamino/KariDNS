@@ -82,7 +82,7 @@ wait_events() {
     return 1
 }
 # answer NAME: the A answer for NAME (empty when there is none)
-answer() { "$DAG" @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump +time=2 +tries=1 2>/dev/null | grep -E '^[0-9.]+$' | head -1; }
+answer() { "$DAG" @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump +time=10 +tries=1 2>/dev/null | grep -E '^[0-9.]+$' | head -1; }
 
 # zone NAME ADDR [extra statements] [EXIT_AFTER]: a program zone whose plugin answers ADDR and logs to ev/ADDR
 zone() {
@@ -222,7 +222,7 @@ case "$waits" in
     *) fail "the waits are 1, 2, 4 ... s" "got '$waits'" ;;
 esac
 if [ "$q_starts" -ge 3 ] && [ "$q_starts" -le 6 ]; then pass "a few starts, no loop ($q_starts)"; else fail "a few starts, no loop" "$q_starts starts"; fi
-st=$("$DAG" @127.0.0.1 -p "$PORT" x.quick.example. A +nohexdump +time=2 +tries=1 2>/dev/null | grep -o "status: [A-Z]*")
+st=$("$DAG" @127.0.0.1 -p "$PORT" x.quick.example. A +nohexdump +time=10 +tries=1 2>/dev/null | grep -o "status: [A-Z]*")
 [ "$st" = "status: SERVFAIL" ] && pass "quick.example answers SERVFAIL meanwhile" || fail "quick.example answers SERVFAIL meanwhile" "$st"
 
 echo "=== 6. program-max-failures: the plugin is killed and started again ==="

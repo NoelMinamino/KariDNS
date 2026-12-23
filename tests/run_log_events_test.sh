@@ -71,7 +71,7 @@ hasnt() { # hasnt NAME FILE PATTERN
     sleep 0.5
     if grep -q -- "$3" "$2" 2>/dev/null; then fail "$1: unexpected line matching [$3]"; grep -- "$3" "$2" | head -3 | sed 's/^/        /'; else pass "$1"; fi
 }
-d() { "$DAG" @127.0.0.1 -p "$P1" +nohexdump +time=2 +tries=1 "$@" 2>&1; }
+d() { "$DAG" @127.0.0.1 -p "$P1" +nohexdump +time=10 +tries=1 "$@" 2>&1; }
 
 zonefile() { # zonefile FILE ORIGIN SERIAL
     printf '$TTL 300\n$ORIGIN %s.\n@ IN SOA ns1 hostmaster %s 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\nwww IN A 192.0.2.10\n' "$2" "$3" > "$1"

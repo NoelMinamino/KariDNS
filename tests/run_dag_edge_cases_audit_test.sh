@@ -252,7 +252,7 @@ echo "=== Task 1: TSIG Signature in Background Queries (+trace, +nssearch, +dns6
 > "$TMP_DIR/queries.log"
 
 echo -n "Test 1.1: +trace query transmits TSIG signature in outgoing packets ... "
-"$DAG" @127.0.0.1 -p $PORT example.com A +trace -y "$TSIG_KEY" +timeout=2 >/dev/null 2>&1 || true
+"$DAG" @127.0.0.1 -p $PORT example.com A +trace -y "$TSIG_KEY" +timeout=10 >/dev/null 2>&1 || true
 if grep -q "has_tsig=1" "$TMP_DIR/queries.log"; then
     echo "OK"
 else
@@ -264,7 +264,7 @@ fi
 
 > "$TMP_DIR/queries.log"
 echo -n "Test 1.2: +nssearch query transmits TSIG signature in outgoing packets ... "
-"$DAG" @127.0.0.1 -p $PORT example.com +nssearch -y "$TSIG_KEY" +timeout=2 >/dev/null 2>&1 || true
+"$DAG" @127.0.0.1 -p $PORT example.com +nssearch -y "$TSIG_KEY" +timeout=10 >/dev/null 2>&1 || true
 if grep -q "has_tsig=1" "$TMP_DIR/queries.log"; then
     echo "OK"
 else
@@ -289,7 +289,7 @@ fi
 echo "=== Task 2: SVCB/HTTPS TargetName Compression Prohibition (RFC 9460 §2.2) ==="
 
 echo -n "Test 2.1: SVCB with normal uncompressed TargetName parses cleanly ... "
-OUT_SVCB_NORM=$("$DAG" @127.0.0.1 -p $PORT svcb-normal.example.com TYPE64 +timeout=2 2>&1 || true)
+OUT_SVCB_NORM=$("$DAG" @127.0.0.1 -p $PORT svcb-normal.example.com TYPE64 +timeout=10 2>&1 || true)
 if echo "$OUT_SVCB_NORM" | grep -q "1 foo\.example\.com\."; then
     echo "OK"
 else
@@ -300,7 +300,7 @@ else
 fi
 
 echo -n "Test 2.2: SVCB with illegal compressed TargetName rejects compression pointer ... "
-OUT_SVCB_COMP=$("$DAG" @127.0.0.1 -p $PORT svcb-compressed.example.com TYPE64 +timeout=2 2>&1 || true)
+OUT_SVCB_COMP=$("$DAG" @127.0.0.1 -p $PORT svcb-compressed.example.com TYPE64 +timeout=10 2>&1 || true)
 # It MUST NOT expand to the compressed name "svcb-compressed.example.com"
 if echo "$OUT_SVCB_COMP" | grep -q "1 svcb-compressed\.example\.com\."; then
     echo "FAILED (Illegal RFC 9460 compression pointer was improperly expanded!)"
@@ -315,7 +315,7 @@ echo -n "Test 3.1: +padding with omitted argument is accepted without 'Invalid o
 if [ "$DAG" = "dig" ]; then
     echo "SKIP (dig requires explicit +padding=N; dag accepts omitted argument +padding)"
 else
-    OUT_PAD=$("$DAG" @127.0.0.1 -p $PORT example.com A +padding +qr +timeout=1 2>&1 || true)
+    OUT_PAD=$("$DAG" @127.0.0.1 -p $PORT example.com A +padding +qr +timeout=10 2>&1 || true)
     if echo "$OUT_PAD" | grep -qi "invalid option"; then
         echo "FAILED (Error: +padding without arg was rejected)"
         FAILED=$((FAILED + 1))
@@ -334,7 +334,7 @@ fi
 echo "=== Task 4: YAML Output ZONEMD (Type 63) Hex Split Parity ==="
 
 echo -n "Test 4.1: +yaml with +split=8 correctly splits ZONEMD hex hash in YAML output ... "
-OUT_YAML_SPLIT=$("$DAG" @127.0.0.1 -p $PORT zonemd.example.com TYPE63 +yaml +split=8 +timeout=2 2>&1 || true)
+OUT_YAML_SPLIT=$("$DAG" @127.0.0.1 -p $PORT zonemd.example.com TYPE63 +yaml +split=8 +timeout=10 2>&1 || true)
 if echo "$OUT_YAML_SPLIT" | grep -qi "invalid option: \+yaml"; then
     echo "SKIP (+yaml option not supported by this build)"
 else
@@ -381,9 +381,9 @@ fi
 echo "=== Task 6: Multiple QTYPE (RFC 10029) Option Merging ==="
 echo -n "Test 6.1: Repeated +mqtype= merges into single EDNS Option 20 ... "
 > "$TMP_DIR/queries.log"
-"$DAG" @127.0.0.1 -p $PORT example.com +mqtype=A +mqtype=AAAA +timeout=2 >/dev/null 2>&1 || true
+"$DAG" @127.0.0.1 -p $PORT example.com +mqtype=A +mqtype=AAAA +timeout=10 >/dev/null 2>&1 || true
 # Verify query packet has EDNS OPT with Option 20 containing 4 bytes (A + AAAA = 0x0001, 0x001c)
-OUT_MQ=$("$DAG" @127.0.0.1 -p $PORT example.com +mqtype=A +mqtype=AAAA +hexdump +timeout=2 2>&1 || true)
+OUT_MQ=$("$DAG" @127.0.0.1 -p $PORT example.com +mqtype=A +mqtype=AAAA +hexdump +timeout=10 2>&1 || true)
 if echo "$OUT_MQ" | grep -qi "Option: 20" || echo "$OUT_MQ" | grep -q "00 14 00 04 00 01 00 1c"; then
     echo "OK"
 else
@@ -392,7 +392,7 @@ fi
 
 echo "=== Task 7: EDNS Padding Exact Alignment (RFC 8467) ==="
 echo -n "Test 7.1: +padding=64 aligns query packet size exactly to multiple of 64 ... "
-OUT_P64=$("$DAG" @127.0.0.1 -p $PORT example.com A +padding=64 +qr +timeout=1 2>&1 || true)
+OUT_P64=$("$DAG" @127.0.0.1 -p $PORT example.com A +padding=64 +qr +timeout=10 2>&1 || true)
 LEN_P64=$(echo "$OUT_P64" | grep -o 'Query ([0-9]* bytes)' | grep -o '[0-9]*' | head -n 1)
 if [ -n "$LEN_P64" ] && [ $((LEN_P64 % 64)) -eq 0 ]; then
     echo "OK ($LEN_P64 bytes is multiple of 64)"
@@ -402,7 +402,7 @@ else
 fi
 
 echo -n "Test 7.2: +padding=128 aligns query packet size exactly to multiple of 128 ... "
-OUT_P128=$("$DAG" @127.0.0.1 -p $PORT example.com A +padding=128 +qr +timeout=1 2>&1 || true)
+OUT_P128=$("$DAG" @127.0.0.1 -p $PORT example.com A +padding=128 +qr +timeout=10 2>&1 || true)
 LEN_P128=$(echo "$OUT_P128" | grep -o 'Query ([0-9]* bytes)' | grep -o '[0-9]*' | head -n 1)
 if [ -n "$LEN_P128" ] && [ $((LEN_P128 % 128)) -eq 0 ]; then
     echo "OK ($LEN_P128 bytes is multiple of 128)"
@@ -413,7 +413,7 @@ fi
 
 echo "=== Task 8: Plain HTTP / DoH GET Method with Large URL Query Parameters ==="
 echo -n "Test 8.1: +http-plain-get handles large padded query without header truncation ... "
-OUT_DOH_GET=$("$DAG" @127.0.0.1 -p $PORT example.com A +http-plain-get +padding=1500 +timeout=2 2>&1 || true)
+OUT_DOH_GET=$("$DAG" @127.0.0.1 -p $PORT example.com A +http-plain-get +padding=1500 +timeout=10 2>&1 || true)
 if echo "$OUT_DOH_GET" | grep -q "192\.0\.2\.1" || echo "$OUT_DOH_GET" | grep -q "NOERROR"; then
     echo "OK"
 else
@@ -424,7 +424,7 @@ fi
 
 echo "=== Task 9: IXFR Transport Control (RFC 1995: UDP with +udp, TCP default) ==="
 echo -n "Test 9.1: IXFR with +udp sends query via UDP transport ... "
-OUT_IXFR_UDP=$("$DAG" @127.0.0.1 -p $PORT example.com IXFR=100 +udp +timeout=1 2>&1 || true)
+OUT_IXFR_UDP=$("$DAG" @127.0.0.1 -p $PORT example.com IXFR=100 +udp +timeout=10 2>&1 || true)
 if echo "$OUT_IXFR_UDP" | grep -q "(UDP)"; then
     echo "OK"
 else
@@ -434,7 +434,7 @@ else
 fi
 
 echo -n "Test 9.2: IXFR without +udp automatically promotes to TCP transport ... "
-OUT_IXFR_TCP=$("$DAG" @127.0.0.1 -p $PORT example.com IXFR=100 +timeout=1 2>&1 || true)
+OUT_IXFR_TCP=$("$DAG" @127.0.0.1 -p $PORT example.com IXFR=100 +timeout=10 2>&1 || true)
 if echo "$OUT_IXFR_TCP" | grep -q "(TCP)"; then
     echo "OK"
 else

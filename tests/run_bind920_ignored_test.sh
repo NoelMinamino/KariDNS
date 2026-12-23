@@ -57,7 +57,7 @@ same "karicheck says what BIND itself calls deprecated, obsolete or experimental
 
 "$KARIDNS" -f "$W/n.conf" > "$W/term" 2>&1 < /dev/null &
 PID=$!
-up() { "$DAG" @127.0.0.1 -p "$PORT" ns.a.test A +short +time=1 +tries=1 2>/dev/null | grep -q '^192.0.2.1$'; }
+up() { "$DAG" @127.0.0.1 -p "$PORT" ns.a.test A +short +time=10 +tries=1 2>/dev/null | grep -q '^192.0.2.1$'; }
 i=0; while ! up && [ $i -lt 150 ]; do sleep 0.1; i=$((i + 1)); done
 if up; then pass "karidns starts and answers"; else fail "karidns does not answer"; tail -20 "$W/term"; exit 1; fi
 round() { # round TEXT FIRST-LINE

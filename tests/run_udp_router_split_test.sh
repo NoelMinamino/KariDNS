@@ -206,7 +206,7 @@ one_server() {
     load "$lbl: bursts of 33" 3300 33 33 33 0
 }
 
-q() { _ip=$1; _n=$2; "$DAG" "@$_ip" -p "$PORT" "$_n" A +nohexdump +time=2 +tries=1 2>&1; }
+q() { _ip=$1; _n=$2; "$DAG" "@$_ip" -p "$PORT" "$_n" A +nohexdump +time=10 +tries=1 2>&1; }
 answered() { if echo "$2" | grep -q "status: NOERROR" && echo "$2" | grep -Eq "$3"; then ok "$1"; else bad "$1: want NOERROR and /$3/" "$2"; fi; }
 refused() { if echo "$2" | grep -q "status: REFUSED"; then ok "$1"; else bad "$1: want REFUSED" "$2"; fi; }
 

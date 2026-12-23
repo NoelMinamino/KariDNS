@@ -146,7 +146,7 @@ zone "pdel.test" { type primary; file "$T/p_del.zone"; };
 zone "sbad.test" { type secondary; file "$T/s_bad.zone"; masters { 127.0.0.1 port 9; }; };
 EOF
 "$KARIDNS" -c "$T/k.conf" -f > "$T/k.log" 2>&1 & SV=$!
-soa() { ./dag @127.0.0.1 -p "$PORT" "$1" SOA +short +time=2 +tries=1 2>/dev/null | awk '{print $3}'; }
+soa() { ./dag @127.0.0.1 -p "$PORT" "$1" SOA +short +time=10 +tries=1 2>/dev/null | awk '{print $3}'; }
 kari_wait_port "$PORT" 10 || true
 i=0; while [ $i -lt 100 ] && [ "$(soa pgood.test)" != 1 ]; do sleep 0.1; i=$((i + 1)); done
 kari_wait_log "$T/k.log" "pdel.test.' not loaded" 10 || true

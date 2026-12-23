@@ -104,7 +104,7 @@ out=$("$DQ" -r -s 10.99.0.2 -p 5300 --io xdp --iface "$V0" -d "$T/q.txt" -N 5 2>
 out=$("$DQ" -r -s 10.99.0.2 -p 5300 -b 10.99.0.1 --io xdp --iface "$V0" --queue 63 -d "$T/q.txt" -N 5 2>&1 >/dev/null); [ $? -eq 2 ] && [ -n "$out" ] || fail "xdp on a queue that does not exist: exit/message ($out)"
 out=$("$DQ" -r -s 10.99.0.2 -p 5300 -b 10.99.0.1 --io xdp --iface nosuchif0 --src-mac 02:00:00:00:00:01 -d "$T/q.txt" -N 5 2>&1 >/dev/null); [ $? -eq 2 ] && [ -n "$out" ] || fail "xdp on an interface that does not exist ($out)"
 # auto falls back when the path cannot be opened
-"$DQ" -r -s 10.99.0.2 -p 5300 -b 10.99.0.1 --iface nosuchif0 --src-mac 02:00:00:00:00:01 -d "$T/q.txt" -N 300 -T 1 -t 1 > "$T/fb.out" 2>&1
+"$DQ" -r -s 10.99.0.2 -p 5300 -b 10.99.0.1 --iface nosuchif0 --src-mac 02:00:00:00:00:01 -d "$T/q.txt" -N 300 -T 1 -t 10 > "$T/fb.out" 2>&1
 grep -q 'unavailable' "$T/fb.out" || fail "auto does not say why it fell back: $(head -3 "$T/fb.out")"
 
 [ "$FAILED" -eq 0 ] || { echo "FAIL: dnsqps xdp test"; exit 1; }

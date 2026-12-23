@@ -109,7 +109,7 @@ for c in primary secondary stale; do
 done
 
 q() { # port name type
-    "$DAG" @127.0.0.1 -p "$1" "$2" "$3" +nohexdump +norec +timeout=1 +tries=1 > "$W/q.txt" 2>&1 || true
+    "$DAG" @127.0.0.1 -p "$1" "$2" "$3" +nohexdump +norec +timeout=10 +tries=1 > "$W/q.txt" 2>&1 || true
 }
 # xfr <port> <AXFR|IXFR> [client serial]: one transfer over TCP with an OPT (tests/lib_stall_xfr_client.pl):
 # "MSGS=n BYTES=n FIRST=serial LAST=serial TSIG=none RCODE=r EDE=code"

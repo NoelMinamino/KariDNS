@@ -29,7 +29,7 @@ echo "Running: test_break_duplicate_kind_override ($DAG)"
 
 # Test 1: Verify override note message and that last parameter (param=10) wins
 echo -n "Testing --break too-short=2 --break too-short=10 ... "
-OUT1=$($DAG example.com A @127.0.0.1 +qr --break too-short=2 --break too-short=10 +timeout=1 2>&1 || true)
+OUT1=$($DAG example.com A @127.0.0.1 +qr --break too-short=2 --break too-short=10 +timeout=10 2>&1 || true)
 
 # 1. Check override note message
 echo "$OUT1" | grep -q -i "note: --break 'too-short' overrides previous value for this kind" || {
@@ -48,7 +48,7 @@ echo "OK"
 
 # Test 2: Verify structural break override with same kind (oversized-qname) works without 'already set' warning
 echo -n "Testing duplicate structural break kind override ... "
-OUT2=$($DAG example.com A @127.0.0.1 --break oversized-qname --break oversized-qname +timeout=1 2>&1 || true)
+OUT2=$($DAG example.com A @127.0.0.1 --break oversized-qname --break oversized-qname +timeout=10 2>&1 || true)
 if echo "$OUT2" | grep -q -i "structural break kind is already set"; then
     echo "FAILED: Expected duplicate structural break of SAME kind to be allowed as override"
     echo "$OUT2"

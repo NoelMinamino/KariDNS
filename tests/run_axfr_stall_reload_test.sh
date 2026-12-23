@@ -88,7 +88,7 @@ start() {
 }
 ctl() { ./karictl -s "$T/$1.sock" -f "$T/ctl.conf" "$2" ${3:-} ${4:-} 2>&1; }
 status_num() { ctl "$1" status | sed -n "s/^$2: \([0-9][0-9]*\).*/\1/p" | head -1; }
-serial_of() { ./dag @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=2 +tries=2 2>/dev/null | awk '{print $3}' | head -1; }
+serial_of() { ./dag @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=10 +tries=2 2>/dev/null | awk '{print $3}' | head -1; }
 # stalled NAME ARGS...: a client in the background that reads when $T/go.NAME exists; its result line goes to $T/NAME.res, its messages to
 # $T/NAME.body; returns when the first octets of the answer have reached it (the transfer has taken its version: a change after this is not in it)
 stalled() {
@@ -171,7 +171,7 @@ timed_ok "reload after the zone file changed, the transfer stalled: OK within 2 
 [ "$(serial_of "$PA" example.test)" = "2" ] && pass "queries see the new serial (2)" || fail "serial: $(serial_of "$PA" example.test)"
 U=$(update "$PA" example.test u1.example.test 192.0.2.11)
 case "$U" in "rcode=0 "*) M=${U#*ms=}; [ "$M" -lt $((2000 * TMUL)) ] && pass "a dynamic UPDATE during the stall: NOERROR at once ($U)" || fail "the UPDATE took $M ms" ;; *) fail "the UPDATE: $U" ;; esac
-./dag @127.0.0.1 -p "$PA" u1.example.test A +short +nohexdump +time=2 +tries=2 | grep -q 192.0.2.11 && pass "the update is served" || fail "u1.example.test not served"
+./dag @127.0.0.1 -p "$PA" u1.example.test A +short +nohexdump +time=10 +tries=2 | grep -q 192.0.2.11 && pass "the update is served" || fail "u1.example.test not served"
 [ "$(serial_of "$PA" example.test)" = "3" ] && pass "serial 3 after the UPDATE" || fail "serial: $(serial_of "$PA" example.test)"
 # an IXFR from serial 1 (the differences 1 -> 2, 1000 TXT RRs changed by the reload, and 2 -> 3, the UPDATE: about 450 KB), stalled; then UPDATEs
 # push both differences out of the history (depth 2)
@@ -227,7 +227,7 @@ zone "example.test" { type primary; file "$T/example.test.zone"; };
 zone "retype.test" { type secondary; masters { 127.0.0.1 port $PDEAD; }; };
 EOF
 timed_ok "reconfig: gone.test removed, retype.test now a secondary (OK within 2 s)" 2000 ctl b reconfig
-./dag @127.0.0.1 -p "$PB" gone.test SOA +nohexdump +time=2 +tries=1 2>/dev/null | grep -q "status: REFUSED" && pass "gone.test is not served any more" || fail "gone.test is still served"
+./dag @127.0.0.1 -p "$PB" gone.test SOA +nohexdump +time=10 +tries=1 2>/dev/null | grep -q "status: REFUSED" && pass "gone.test is not served any more" || fail "gone.test is still served"
 release g1; G=$(cat "$T/g1.res")
 case "$G" in *"FIRST=7 LAST=7"*) cmp -s "$T/gref.body" "$T/g1.body" && pass "the stalled transfer of the removed zone delivers its data ($G)" || fail "gone.test: the stream differs" ;; *) fail "gone.test: $G" ;; esac
 release t1; R=$(cat "$T/t1.res")

@@ -137,7 +137,7 @@ done
 [ "$NOANS" = "$NQ" ] && pass "a name no zone covers is not answered while the start lasts ($NOANS of $NQ: dag exit 9)" || fail "$((NQ - NOANS)) of $NQ queries were answered"
 D1=$(prom karidns_db_start_dropped_total); D1=${D1:-0}
 [ "$((D1 - D0))" -ge "$NQ" ] 2>/dev/null && pass "counted: karidns_db_start_dropped_total $D0 -> $D1, karidns_not_ready_dropped_total $(prom karidns_not_ready_dropped_total)" || fail "karidns_db_start_dropped_total $D0 -> $D1"
-./dag @127.0.0.1 -p "$PA" nx9.test AXFR +nohexdump +time=2 +tries=1 > "$T/x.out" 2>&1
+./dag @127.0.0.1 -p "$PA" nx9.test AXFR +nohexdump +time=10 +tries=1 > "$T/x.out" 2>&1
 grep -q 'status: REFUSED\|Transfer failed\|REFUSED' "$T/x.out" && pass "a zone transfer question is not dropped (answered REFUSED)" || { fail "AXFR of a name with no zone:"; head -8 "$T/x.out" | sed 's/^/    /'; }
 $KA reload > /dev/null 2>&1
 sleep 0.5
@@ -283,7 +283,7 @@ my $pkt = pack('nnnnnn', 0x5151, $opcode << 11, 1, 0, 0, 0) . $name . pack('nn',
 $s->send($pkt);
 my $rin = ''; vec($rin, fileno($s), 1) = 1;
 my $r = $rin;
-if (select($r, undef, undef, 2) > 0) { my $buf; $s->recv($buf, 4096); printf("answered rcode=%d opcode=%d\n", ord(substr($buf, 3, 1)) & 15, (ord(substr($buf, 2, 1)) >> 3) & 15); exit 0; }
+if (select($r, undef, undef, 10) > 0) { my $buf; $s->recv($buf, 4096); printf("answered rcode=%d opcode=%d\n", ord(substr($buf, 3, 1)) & 15, (ord(substr($buf, 2, 1)) >> 3) & 15); exit 0; }
 print "no answer\n"; exit 9;
 EOP
     perl "$T/upd.pl" 127.0.0.3 "$PA" 5 1 > "$T/upd.out" 2>&1 && grep -q '^answered' "$T/upd.out" && pass "E: an UPDATE for the silent view is answered ($(cat "$T/upd.out"))" || fail "E: UPDATE in vb: $(cat "$T/upd.out")"

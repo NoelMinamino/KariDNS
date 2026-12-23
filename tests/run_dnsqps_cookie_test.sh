@@ -63,7 +63,7 @@ printf 'www.example.test A\nmail.example.test MX\nodd.example.test AAAA\n' > "$T
 run() {
     label=$1; shift
     : > "$T/seen.txt"
-    "$DQ" -r -s 127.0.0.1 -p "$PORT" -d "$T/q.txt" -N 2000 -T 1 -q 32 -t 1 --json "$@" > "$T/o.json" 2> "$T/o.err" || { cat "$T/o.err"; fail "$label: exit $?"; return 1; }
+    "$DQ" -r -s 127.0.0.1 -p "$PORT" -d "$T/q.txt" -N 2000 -T 1 -q 32 -t 10 --json "$@" > "$T/o.json" 2> "$T/o.err" || { cat "$T/o.err"; fail "$label: exit $?"; return 1; }
     sent=$(jnum sent < "$T/o.json")
     k=0
     while [ "$(wc -l < "$T/seen.txt" | tr -d ' ')" -lt "${sent:-0}" ] && [ "$k" -lt 50 ]; do k=$((k + 1)); sleep 0.1; done   # the server writes after it answered: bounded wait

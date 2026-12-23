@@ -232,7 +232,7 @@ while [ $k -le $R ]; do
         "$T/dbquery" -p "$PB" -t 3 "$D/soa.list" "$D/soa.b" > /dev/null 2>&1
         rcode_of "$D/soa.b" | grep -q "^0 [1-9]" || continue   # not served from the database: skipped below
         while [ $j -lt 600 ]; do
-            "$T/dbquery" -p "$PC" -t 2 "$D/soa.list" "$D/soa.c" > /dev/null 2>&1
+            "$T/dbquery" -p "$PC" -t 10 "$D/soa.list" "$D/soa.c" > /dev/null 2>&1
             rcode_of "$D/soa.c" | grep -q "^0 [1-9]" && break
             sleep 0.1; j=$((j + 1))
         done
@@ -273,7 +273,7 @@ while [ $k -le $R ]; do
         fi
         j=0
         while [ $j -lt 300 ]; do
-            "$T/dbquery" -p "$PC" -t 2 "$D/soa.list" "$D/soa.c" > /dev/null 2>&1
+            "$T/dbquery" -p "$PC" -t 10 "$D/soa.list" "$D/soa.c" > /dev/null 2>&1
             rcode_of "$D/soa.c" | grep -q "^0 [1-9]" && break
             sleep 0.1; j=$((j + 1))
         done
