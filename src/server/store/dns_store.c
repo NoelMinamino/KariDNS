@@ -2415,7 +2415,7 @@ static void space_used(store_t *s, uint64_t n);
 static int reserve_hit(store_t *s, const mtab_t *t, uint64_t need) {
   atomic_fetch_add_explicit(&s->n_resv_refused, 1, memory_order_relaxed);
   if (dns_said_once_per(&s->last_resv_ms, (int64_t)st_now_ms(), 60000))
-    st_log(s, 3, "store: the %s is full: it needs %" PRIu64 " bytes and %" PRIu64 " are reserved (room for %u zones, %s); zones that need more are not stored and are served from the database; "
+    st_log(s, 3, "(store.full) store: the %s is full: it needs %" PRIu64 " bytes and %" PRIu64 " are reserved (room for %u zones, %s); zones that need more are not stored and are served from the database; "
                  "raise `store-max-zones` in the database block and restart (the next start reserves at least twice what the files hold)",
            t == &s->nx ? "table of long names" : "table of zones", need, (uint64_t)t->reserve, (unsigned)s->resv_zones, s->resv_from_opt ? "set by store-max-zones" : "derived from the RAM");
   return -ENOMEM;
@@ -3359,9 +3359,9 @@ static void jw_log_state(store_t *s, int st, int err) {
   if (!dns_said_once_per(&s->jr_warn_ms, (int64_t)st_now_ms(), 60000)) return;
   const uint64_t wait = atomic_load_explicit(&s->jr_pub, memory_order_relaxed) - atomic_load_explicit(&s->jr_tail, memory_order_relaxed);
   if (st == JW_NOSPACE)
-    st_log(s, 4, "store: the journal cannot be written: no space (%d); %" PRIu64 " bytes wait, new records are refused until there is room (store.journal.state=nospace)", err, wait);
+    st_log(s, 4, "(store.full) store: the journal cannot be written: no space (%d); %" PRIu64 " bytes wait, new records are refused until there is room (store.journal.state=nospace)", err, wait);
   else
-    st_log(s, 3, "store: the journal failed (%d) at position %" PRIu64 "; the store takes no writes, %" PRIu64 " bytes are lost; restart the server (store.journal.state=failed)", err,
+    st_log(s, 3, "(store.write) store: the journal failed (%d) at position %" PRIu64 "; the store takes no writes, %" PRIu64 " bytes are lost; restart the server (store.journal.state=failed)", err,
            atomic_load_explicit(&s->jr_tail, memory_order_relaxed), wait);
 }
 
@@ -7280,7 +7280,7 @@ static void degraded_say(store_t *s) {
   s->deg_said = true;
   uint64_t dead = 0;
   space_dead_totals(s, &dead);
-  st_log(s, 3, "store: no room for zone images: %" PRIu64 " bytes are free on the file system, %" PRIu64 " of them are kept for the cleaner; the store holds %" PRIu64 " bytes, %" PRIu64
+  st_log(s, 3, "(store.full) store: no room for zone images: %" PRIu64 " bytes are free on the file system, %" PRIu64 " of them are kept for the cleaner; the store holds %" PRIu64 " bytes, %" PRIu64
                " of them dead.  Changes of the database are not taken until there is room; zones go on answering with what they have.  %" PRIu64 " image(s) were refused since the store was opened",
          st_avail(s), s->reserve_bytes, atomic_load_explicit(&s->store_bytes, memory_order_relaxed), dead, atomic_load_explicit(&s->n_degraded, memory_order_relaxed));
 }
@@ -8442,7 +8442,7 @@ static void space_checkpoint(store_t *s, bool probe) {
     }
   }
   if ((VG(s, V_HWM) > s->zt.reserve / ST_REC / 5 * 4 || VG(s, V_NX_USED) > s->nx.reserve / 5 * 4) && dns_said_once_per(&s->last_resv_warn_ms, (int64_t)st_now_ms(), 600000))
-    st_log(s, 4, "store: the tables are over 80 %% of the address space reserved for them: %" PRIu64 " of %" PRIu64 " zones, %" PRIu64 " of %" PRIu64 " bytes of long names; at the limit new zones are not "
+    st_log(s, 4, "(store.full) store: the tables are over 80 %% of the address space reserved for them: %" PRIu64 " of %" PRIu64 " zones, %" PRIu64 " of %" PRIu64 " bytes of long names; at the limit new zones are not "
                  "stored (served from the database): raise `store-max-zones` in the database block and restart", (uint64_t)VG(s, V_HWM), (uint64_t)(s->zt.reserve / ST_REC), (uint64_t)VG(s, V_NX_USED), (uint64_t)s->nx.reserve);
   const int64_t avail = atomic_load_explicit(&s->avail_est, memory_order_relaxed);
   /* A first fill is not a growth to extrapolate: the store grows as fast as the database delivers (96 GB an hour at 54 GB free, then it stops: the zones are all there).  While zones are
@@ -8474,7 +8474,7 @@ static void space_checkpoint(store_t *s, bool probe) {
     char tf[240] = "";
     if (full_h) snprintf(tf, sizeof(tf), "; at the growth of the last hour (%" PRIu64 " bytes an hour) it is full in about %" PRIu64 " hour(s)", rate, full_h);
     else if (pending) snprintf(tf, sizeof(tf), "; %" PRIu64 " zone(s) are still to be stored: at the size of the zones stored so far they take about %" PRIu64 " bytes more", known, pending);
-    st_log(s, 4, "store: the file system is getting full: %" PRIu64 " bytes are free (%" PRIu64 " of them kept for the cleaner), the store holds %" PRIu64 " bytes (%" PRIu64
+    st_log(s, 4, "(store.full) store: the file system is getting full: %" PRIu64 " bytes are free (%" PRIu64 " of them kept for the cleaner), the store holds %" PRIu64 " bytes (%" PRIu64
                  " bytes of the segments are dead and can be won by the cleaner)%s; when it is full, changes of the database are not taken until there is room; zones go on answering with what they have",
            (uint64_t)avail, s->reserve_bytes, bytes, dead, tf);
   }
@@ -8493,9 +8493,9 @@ static void scrub_note_bad_image(store_t *s, uint32_t z, const store_zone_t *zz,
     bad_note(s, z);
     s->sc_p_bad_img++;
     if (zz->flags & STORE_F_XFR)            /* (0.7, 2.2 W6: a secondary's copy is not read from a database: its next refresh stores it again) */
-      st_log(s, 4, "store: scrub: the image of the secondary's stored copy %s (view %u) is damaged (%s); it is stored again by the next refresh", zz->name, (unsigned)zz->view, why);
+      st_log(s, 4, "(store.damaged) store: scrub: the image of the secondary's stored copy %s (view %u) is damaged (%s); it is stored again by the next refresh", zz->name, (unsigned)zz->view, why);
     else
-      st_log(s, 4, "store: scrub: the image of zone '%s' (view %u) is damaged (%s); the zone is read from the database again", zz->name, (unsigned)zz->view, why);
+      st_log(s, 4, "(store.damaged) store: scrub: the image of zone '%s' (view %u) is damaged (%s); the zone is read from the database again", zz->name, (unsigned)zz->view, why);
   }
 }
 

@@ -6783,6 +6783,7 @@ static void test_klog_categories_levels_lines(void) {
         { "[Backend] x", LOGC_GENERAL }, { "[Frontend 2] x", LOGC_GENERAL }, { "[Core] x", LOGC_GENERAL }, { "[Startup] x", LOGC_GENERAL },
         { "[Broker] x", LOGC_GENERAL }, { "[IPC] x", LOGC_GENERAL }, { "[EpochRCU] x", LOGC_GENERAL }, { "[GC] x", LOGC_GENERAL },
         { "[Logging] x", LOGC_GENERAL }, { "[Plugin] x", LOGC_GENERAL }, { "[Alias] x", LOGC_GENERAL }, { "[Forward] x", LOGC_GENERAL },
+        { "[Zone] (zone.load.parse) x", LOGC_ZONELOAD }, { "[AXFR] (xfr.failed) x", LOGC_XFER_IN }, { "[Config] (conf.reload.failed) x", LOGC_CONFIG },   /* an error code changes nothing */
         { "[Notify]", LOGC_NOTIFY },                       /* the prefix is all there is */
         { "[%s] dropped", LOGC_GENERAL },                  /* a prefix made at run time */
         { "[Unknown] x", LOGC_GENERAL }, { "[Notifyxxxxxxxxxxxxxxxxxxxxxx] x", LOGC_GENERAL }, { "no prefix", LOGC_GENERAL }, { "[", LOGC_GENERAL },

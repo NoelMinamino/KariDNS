@@ -93,7 +93,12 @@ static const char k_vocab[] =
     "update-acl-match update-check-ksk update-policy update-quota update-security uri use-alt-transfer-source use-id-pool use-ixfr use-queryport-pool "
     "use-v4-udp-ports use-v6-udp-ports user uucp v6-bias validate-except version version.bind versions view warm-before-serve warn warning wheel window "
     "wire-cache-max-records worker-threads www xfer-in xfer-out yes zero-no-soa-ttl zero-no-soa-ttl-cache zone zone-directory zone-statistics "
-    "zone-store zone-tcp-mss zone-tcp-sndbuf zone-tcp-window zone-udp-bufsize zoneload zonemd zonestatus zonesub ";
+    "zone-store zone-tcp-mss zone-tcp-sndbuf zone-tcp-window zone-udp-bufsize zoneload zonemd zonestatus zonesub "
+    /* and the error codes of the log lines: with their dots they look like names */
+#define X(ID, code, levels, prefix, desc) code " "
+#include "dns_error_codes.h"
+#undef X
+    ;
 
 /* directory and file names that say nothing about who runs the server */
 static const char k_paths[] =

@@ -182,6 +182,15 @@ tests/run_log_events_test.sh
 tests/check_diag_codes.pl
 tests/check_log_twins.pl
 
+[error-codes]
+note: a new code "[Prefix] (code) text" goes to the call, to the table in dns_error_codes.h and to a row of docs/errors.md (tests/check_error_codes.pl compares the three); karictl support-report takes the codes from the table, so that the anonymizer keeps them.
+src/lib/dns_error_codes.h
+docs/errors.md
+tools/admin/karictl_report.c
+tests/check_error_codes.pl
+tests/test_error_codes.c
+tests/run_error_codes_test.sh
+
 [capsicum-sandbox]
 note: Capsicum, the Backend acquires no new I/O: every cap_rights_limit / cap_enter site and every fd the Backend receives; grep src/server/ for cap_ when one of them changes.
 src/server/core/dns_priv_sandbox.c

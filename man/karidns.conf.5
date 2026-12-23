@@ -1769,8 +1769,8 @@ Log lines (the limit is shown as written):
 .PP
 .RS 2
 .nf
-[Control] alert: qps\-above on server: 250031.4 queries/s above 200000
-[Control] alert: servfail\-ratio\-above on zone example.test (view default): 7.20% above 1
+[Control] (alert.raised) alert: qps\-above on server: 250031.4 queries/s above 200000
+[Control] (alert.raised) alert: servfail\-ratio\-above on zone example.test (view default): 7.20% above 1
 [Control] alert cleared: qps\-above on server: 1211.0 queries/s, limit 200000
 .fi
 .RE
@@ -2649,12 +2649,17 @@ logging {
 .fi
 .RE
 .IP \(bu 2
+\fBError codes (0.8).\fR The messages an operator has to act on have a code
+right after their prefix, \fB[Zone] (zone.load.parse) ...\fR; \fBerrors.md\fR
+lists the codes with their causes and what to do. The code of a problem stays
+the same when the text changes, so alert rules should match it.
+.IP \(bu 2
 \fBA primary that does not answer.\fR When another primary of the zone then
 serves it, the failed connection is an \fBinfo\fR line with the address and port
 (category \fBxfer\-in\fR). When every primary failed, one \fBerror\fR line names
-each with its port and the reason: \fB[AXFR] Failed to transfer zone
-example.test. from 192.0.2.1 port 53 (cannot connect), 192.0.2.2 port 53 (cannot
-connect)\fR.
+each with its port and the reason: \fB[AXFR] (xfr.failed) Failed to transfer
+zone example.test. from 192.0.2.1 port 53 (cannot connect), 192.0.2.2 port 53
+(cannot connect)\fR.
 .IP \(bu 2
 The supervisor (the manager, with the supervisors of the plugins and of
 \fBkaridns\-dbloader\fR), the UDP routers and the connect broker are separate
@@ -2738,26 +2743,26 @@ the control socket when karidns makes it for the log (it would go to the run
 user, and the next start would refuse the pid file or control socket directory
 as not root-owned) or when it is already not root-owned or writable by group or
 others: the run user writes to a log directory, and must not be able to replace
-the pid file or the socket. Such a start is refused with \fB[Startup] Refusing
-to start: the pid file directory '...' is also the directory of the log
-file '...'; ...\fR (or \fBthe control socket directory\fR), before anything is
-bound; put the log files in a directory of their own. A root-owned directory
-that was there and holds both is used as before (the run user cannot roll or
-make log files in it). Nor can a log directory that karidns makes be above the
-pid file or control socket directory (its parent or further up, as the
-directories are, whatever symlinks or \fB..\fR the configured paths go through):
-the run user would get it and could rename the root-owned directory in it away
-and put one of its own in its place. Such a start is refused with \fB[Startup]
-Refusing to start: the directory '...' of the log file '...', made by this
-start, contains the pid file directory '...'; ...\fR (or \fBthe control socket
-directory\fR), before that directory is made; the log files need a directory of
-their own that is not above it (earlier versions started). A log directory that
-was there before keeps working above them as it did. A log file is accepted only
-when it is a regular file with one link whose owner is root, the user karidns
-runs as, or the run user; a hard link, another type of file or a file of a third
-user makes the start (or the reload) fail with \fBRefusing to use log file\fR,
-so that a planted link cannot make karidns append to, or hand over, another
-file.
+the pid file or the socket. Such a start is refused with \fB[Startup]
+(start.directory) Refusing to start: the pid file directory '...' is also the
+directory of the log file '...'; ...\fR (or \fBthe control socket directory\fR),
+before anything is bound; put the log files in a directory of their own. A
+root-owned directory that was there and holds both is used as before (the run
+user cannot roll or make log files in it). Nor can a log directory that karidns
+makes be above the pid file or control socket directory (its parent or further
+up, as the directories are, whatever symlinks or \fB..\fR the configured paths
+go through): the run user would get it and could rename the root-owned directory
+in it away and put one of its own in its place. Such a start is refused with
+\fB[Startup] (start.directory) Refusing to start: the directory '...' of the log
+file '...', made by this start, contains the pid file directory '...'; ...\fR
+(or \fBthe control socket directory\fR), before that directory is made; the log
+files need a directory of their own that is not above it (earlier versions
+started). A log directory that was there before keeps working above them as it
+did. A log file is accepted only when it is a regular file with one link whose
+owner is root, the user karidns runs as, or the run user; a hard link, another
+type of file or a file of a third user makes the start (or the reload) fail with
+\fBRefusing to use log file\fR, so that a planted link cannot make karidns
+append to, or hand over, another file.
 .PP
 Example: transfers and NOTIFY to a rotated file with the time in UTC, TSIG
 errors to syslog \fBauth\fR, the query log to a file, everything else to syslog:
@@ -5984,30 +5989,31 @@ ready plus what the workers dropped (\fBstore.park.drop.*\fR,
 \fBstore.lookup.drop.*\fR), each query once. \fB[DB] initial load
 complete: ...\fR is unchanged and comes first. A start that lasts 60 seconds
 (the database is down, the loader cannot start) is said once more as a WARNING,
-\fB[DB] still starting after 60 s: ...\fR. With the zone store a name that no
-stored zone covers is looked up or REFUSED as described above. Without it
-(\fBstore none;\fR, or a directory that cannot be used) every zone comes with
-the loader's startup batch, so an ordinary query (class IN, opcode QUERY) for a
-name that no zone covers, in a view that takes zones from the database and whose
-database the loader has not read yet, is \fBnot answered\fR while the state is
-\fBstarting\fR (counted as not ready, \fBkaridns_not_ready_dropped_total\fR;
-SERVFAIL with Extended DNS Error 14 with \fBnot\-ready\-answer servfail\fR),
-because the zone may be one that has not come yet; after the start it is REFUSED
-with Extended DNS Error 20 as for any name the server does not serve. This is
-per view: a view stops being silent when the loader's startup batch has read its
-database, so a view whose database cannot be read does not silence the others,
-and a view with \fBdatabase none;\fR is never silent. Zone transfers, UPDATE,
-NOTIFY and a class other than IN are not changed by it. A database that cannot
-be read at the start keeps the state \fBstarting\fR when there is no zone store,
-or when the store is empty (the first run): the loader tries again, and the
-state ends with the first startup batch in which every view was read, with a
-WARNING after 60 seconds. When the store already holds every view the state is
-\fBready\fR at once and the stored zones are answered (a name that no stored
-zone covers is REFUSED, the store knows every name). With several views, a view
-whose database cannot be read keeps the state \fBstarting\fR until a batch has
-read it; the other views answer as usual. \fBkarictl status\fR and \fBstats\fR
-carry the state in the binary status reply, so karictl and karidns of different
-builds refuse each other's reply (docs/karictl.md).
+\fB[DB] (db.starting) still starting after 60 s: ...\fR. With the zone store a
+name that no stored zone covers is looked up or REFUSED as described
+above. Without it (\fBstore none;\fR, or a directory that cannot be used) every
+zone comes with the loader's startup batch, so an ordinary query (class IN,
+opcode QUERY) for a name that no zone covers, in a view that takes zones from
+the database and whose database the loader has not read yet, is \fBnot
+answered\fR while the state is \fBstarting\fR (counted as not ready,
+\fBkaridns_not_ready_dropped_total\fR; SERVFAIL with Extended DNS Error 14 with
+\fBnot\-ready\-answer servfail\fR), because the zone may be one that has not
+come yet; after the start it is REFUSED with Extended DNS Error 20 as for any
+name the server does not serve. This is per view: a view stops being silent when
+the loader's startup batch has read its database, so a view whose database
+cannot be read does not silence the others, and a view with \fBdatabase none;\fR
+is never silent. Zone transfers, UPDATE, NOTIFY and a class other than IN are
+not changed by it. A database that cannot be read at the start keeps the state
+\fBstarting\fR when there is no zone store, or when the store is empty (the
+first run): the loader tries again, and the state ends with the first startup
+batch in which every view was read, with a WARNING after 60 seconds. When the
+store already holds every view the state is \fBready\fR at once and the stored
+zones are answered (a name that no stored zone covers is REFUSED, the store
+knows every name). With several views, a view whose database cannot be read
+keeps the state \fBstarting\fR until a batch has read it; the other views answer
+as usual. \fBkarictl status\fR and \fBstats\fR carry the state in the binary
+status reply, so karictl and karidns of different builds refuse each other's
+reply (docs/karictl.md).
 .PP
 \fBA database that cannot be read.\fR An ordinary query (opcode QUERY) is never
 answered SERVFAIL or another error while the data of its answer is being loaded:
@@ -6117,36 +6123,37 @@ which looks again. The answer is the one the zone read from the database gives,
 byte for byte. A record that is missing or damaged (checksum, structure) falls
 back to the read from the database (a zone the store knows without an image,
 "known", is read from the database): the queries that wait for it are given the
-\fBpark\-timeout\fR again, a damaged record is logged (\fB[Store] the record of
-zone ... cannot be used\fR) and set back to "known", and the next install writes
-it again. Taking a zone out of memory (\fBmemory\-limit\fR) is what it always
-was, for the zones in memory; the record stays, the next query attaches it
-again. The mapped bytes (\fBmap\fR) or the buffer (\fBcopy\fR) of an attached
-image count for \fBmemory\-limit\fR as the rest of the zone does, and are given
-back when the zone's version is freed; a mapped image stays mapped until the
-last reader of the version is gone. A dynamic UPDATE keeps the zone it changed
-in memory until the database's version replaces it, as before. \fBRestart.\fR
-The Backend answers from the store at once: it reads the index, and a query for
-a stored zone attaches it, before the loader has connected and also while it is
-slow or stopped. When the loader connects, the Backend tells it what the store
-holds (the inventory: serial and digest of every zone), so a zone that did not
-change is not sent again and nothing is read into memory for it; only what
-changed is installed. The store belongs to the database it was filled from: a
-start with another \fBdatabase\-file\fR or conninfo for a view drops that view's
-zones from the store. A serial that did not change is trusted: a zone changed in
-the database \fBwithout\fR a new serial while the server was down is answered
-from the store until the loader announces the change (a reload, the change log);
-give such changes a new serial. \fBFiles and privileges.\fR The directory is
-opened by the process that starts the server (as root), checked (owner, mode,
-locked), handed to the user the server runs as and inherited by the Backend,
-which limits the rights of the descriptor (look up, create, read, write, mmap,
-fsync, truncate, stat, unlink) and opens the files beneath it, also in the
-sandbox. The loader and the routers never get it. \fBResident tables.\fR The
-tables of the store take 128 bytes a zone (\fBzt\fR and \fBzc\fR, 64 bytes
-each), about 12.8 GB at 100 million zones, and every lookup reads them; they are
-mapped files, and the pages the server has touched stay active. On a host where
-they pass the RAM the kernel would then take the idle memory of other processes
-to swap before it frees a table page. So when what the store maps passes
+\fBpark\-timeout\fR again, a damaged record is logged (\fB[Store]
+(store.damaged) the record of zone ... cannot be used\fR) and set back to
+"known", and the next install writes it again. Taking a zone out of memory
+(\fBmemory\-limit\fR) is what it always was, for the zones in memory; the record
+stays, the next query attaches it again. The mapped bytes (\fBmap\fR) or the
+buffer (\fBcopy\fR) of an attached image count for \fBmemory\-limit\fR as the
+rest of the zone does, and are given back when the zone's version is freed; a
+mapped image stays mapped until the last reader of the version is gone. A
+dynamic UPDATE keeps the zone it changed in memory until the database's version
+replaces it, as before. \fBRestart.\fR The Backend answers from the store at
+once: it reads the index, and a query for a stored zone attaches it, before the
+loader has connected and also while it is slow or stopped. When the loader
+connects, the Backend tells it what the store holds (the inventory: serial and
+digest of every zone), so a zone that did not change is not sent again and
+nothing is read into memory for it; only what changed is installed. The store
+belongs to the database it was filled from: a start with another
+\fBdatabase\-file\fR or conninfo for a view drops that view's zones from the
+store. A serial that did not change is trusted: a zone changed in the database
+\fBwithout\fR a new serial while the server was down is answered from the store
+until the loader announces the change (a reload, the change log); give such
+changes a new serial. \fBFiles and privileges.\fR The directory is opened by the
+process that starts the server (as root), checked (owner, mode, locked), handed
+to the user the server runs as and inherited by the Backend, which limits the
+rights of the descriptor (look up, create, read, write, mmap, fsync, truncate,
+stat, unlink) and opens the files beneath it, also in the sandbox. The loader
+and the routers never get it. \fBResident tables.\fR The tables of the store
+take 128 bytes a zone (\fBzt\fR and \fBzc\fR, 64 bytes each), about 12.8 GB at
+100 million zones, and every lookup reads them; they are mapped files, and the
+pages the server has touched stay active. On a host where they pass the RAM the
+kernel would then take the idle memory of other processes to swap before it
+frees a table page. So when what the store maps passes
 \fBstore\-table\-memory\fR, the server deactivates its clean pages a slice at a
 time (\fBmadvise(MADV_DONTNEED)\fR, which discards nothing): a page that is used
 again stays, a cold one is the first the kernel frees and is read again from the
@@ -8498,8 +8505,8 @@ kept\fR).
 (damaged superblocks, another format), a store made new and \fBzone\-store
 none\fR drop every copy and its expire clock: the secondaries then start (their
 file or nothing, the expire clock from the file's mtime or the first
-transfer). The start says so (\fB[Store] secondaries: the store was quarantined:
-N secondary zone(s) start without their copy\fR, ERROR).
+transfer). The start says so (\fB[Store] (store.open) secondaries: the store was
+quarantined: N secondary zone(s) start without their copy\fR, ERROR).
 .IP \(bu 2
 \fBA primary that went back to a lower serial\fR (a new primary): the zone keeps
 its serial across a restart and refuses the lower one as before; \fBkarictl

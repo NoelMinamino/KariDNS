@@ -612,7 +612,7 @@ bool db_store_entry_line(_Atomic int64_t *last) { return dns_said_once_per(last,
 static void note_error(int errc, const char *what, const char *name, int rc) {
   atomic_fetch_add(&G.wt_errors, 1);
   if (dns_said_once_per(&G.last_err_log_ns[errc], dns_mono_ns(), rc == -ENOSPC || rc == -EDQUOT ? 600000000000ll : 60000000000ll))      /* (at most one line a minute of each class, for a full disk one in ten: it fails every zone, and the writes are made again) */
-    syslog(LOG_ERR, "[Store] %s '%s' could not be written to the store: %s", what, name, strerror(rc < 0 ? -rc : rc));
+    syslog(LOG_ERR, "[Store] (store.write) %s '%s' could not be written to the store: %s", what, name, strerror(rc < 0 ? -rc : rc));
 }
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -2303,7 +2303,7 @@ int db_store_batch_end(void) {
   atomic_store_explicit(&g_batch_store_last, r, memory_order_relaxed);
   if (r < 0) {
     const uint64_t n = atomic_fetch_add_explicit(&g_batch_store_errors, 1, memory_order_relaxed) + 1;
-    syslog(LOG_ERR, "[Store] the end of a batch could not make its records durable: %s (%llu such batches); the store's cursor stays where it was durable, the next start reads "
+    syslog(LOG_ERR, "[Store] (store.write) the end of a batch could not make its records durable: %s (%llu such batches); the store's cursor stays where it was durable, the next start reads "
                     "the changes again (store.journal.state, karictl dbstatus)", strerror(-r), (unsigned long long)n);
   }
   return r;
@@ -2611,7 +2611,7 @@ static int attach_build(const char *view, const char *zone, uint32_t zid, const 
       b->damaged = true;
       b->cause = STORE_ATT_ERR_INVALID;
       b->why = "the image is not valid";
-      if (!wview) syslog(LOG_WARNING, "[Store] the image of zone '%s' (view '%s') is not valid: %s", zone, view, vw);
+      if (!wview) syslog(LOG_WARNING, "[Store] (store.damaged) the image of zone '%s' (view '%s') is not valid: %s", zone, view, vw);
       goto fail;
     }
   }
@@ -2715,7 +2715,7 @@ static void attach_fail(const char *view, const char *zone, uint16_t sview, uint
   free(b->sib);
   if (b->damaged) {
     atomic_fetch_add(&G.attach_damaged, 1);
-    syslog(LOG_WARNING, "[Store] the record of zone '%s' (view '%s') cannot be used (%s); the zone is read from the database again", zone, view, b->why);
+    syslog(LOG_WARNING, "[Store] (store.damaged) the record of zone '%s' (view '%s') cannot be used (%s); the zone is read from the database again", zone, view, b->why);
     set_known_by_name(view, zone, sz->source_id, sz->serial);   /* (the next look takes the fetch path at once, not an attach that fails again) */
   }
   logev_post(LOGC_DATABASE, 2, NULL, 0, "[Store] zone '%s' (view '%s') not attached from the store: %s%s", zone, view, b->why, (fl & ATTF_QUIET) ? "" : "; fetched from the database");
@@ -4883,7 +4883,7 @@ void db_recon_end(bool complete, uint64_t n_skipped, bool cursor_valid, uint64_t
     /* the hold survives a restart: the cursor of the view is made invalid (only the configuration's hash stays, as after a purge), so the next start does not trust the zones it has but makes a pass; that
      * pass finds the same and holds again, until `karictl reload -force` deletes the zones or the source is repaired.  Not when the view got another source (G.mixed): the next start drops the old one's */
     view_identity_write(st, vid, view, false);
-    syslog(LOG_ERR, "[Store] view '%s': the pass over the database lists %llu zone(s) fewer than the %llu the Backend holds for it (more than %u percent, and more than %u): NOTHING IS DELETED, the "
+    syslog(LOG_ERR, "[Store] (store.delete-guard) view '%s': the pass over the database lists %llu zone(s) fewer than the %llu the Backend holds for it (more than %u percent, and more than %u): NOTHING IS DELETED, the "
                     "zones keep being served and the cursor is not advanced. If the database is right, `karictl reload -force` deletes them; if not, repair the source",
            view, (unsigned long long)unlisted, (unsigned long long)total, DBS_GUARD_PCT, DBS_GUARD_MIN);
     goto done;
@@ -5632,14 +5632,14 @@ static store_t *core_start(const server_config_t *cfg, bool *created_out, bool *
   bool quarantined = false;
   int r = store_open(g_dir.dirfd, &o, &st);
   if (r == -EBADMSG) {                                       /* damaged or of another format: it is moved aside and made again (the database refills it; the secondaries' copies are lost, W3) */
-    syslog(LOG_WARNING, "[Store] the store in the directory cannot be opened (damaged or of another format); it is moved aside and made again%s", dbz ? " from the database" : "");
+    syslog(LOG_WARNING, "[Store] (store.open) the store in the directory cannot be opened (damaged or of another format); it is moved aside and made again%s", dbz ? " from the database" : "");
     if (store_quarantine(g_dir.dirfd) >= 0) {                 /* (it returns the number of files it moved: before 0.7 this compared with 0, and a quarantine that moved files never reopened) */
       quarantined = true;
       r = store_open(g_dir.dirfd, &o, &st);
     }
   }
   if (r != 0 || !st) {
-    syslog(LOG_ERR, "[Store] cannot open the store: %s; %s", strerror(-r), dbz ? "the zones are read from the database only" : "the secondary zones are kept in memory only");
+    syslog(LOG_ERR, "[Store] (store.open) cannot open the store: %s; %s", strerror(-r), dbz ? "the zones are read from the database only" : "the secondary zones are kept in memory only");
     xfr_store_core_off();
     return NULL;
   }
@@ -5652,7 +5652,7 @@ static store_t *core_start(const server_config_t *cfg, bool *created_out, bool *
     if (cap_rights_limit(g_dir.dirfd, &rights) != 0 && errno != ENOSYS) {
       /* review 2026-11-23 A-L2: it used to go on with the directory's full rights (create, write, mmap and unlink beneath it, the strongest descriptor in the
        * sandbox).  Every descriptor of its kind is fail-closed: the start is refused (db_store_start() false: the Backend stops) */
-      syslog(LOG_CRIT, "[Store] cannot limit the rights of the store directory: %s; the start is refused", strerror(errno));
+      syslog(LOG_CRIT, "[Store] (start.sandbox) cannot limit the rights of the store directory: %s; the start is refused", strerror(errno));
       (void)store_close(st);
       *refused = true;
       return NULL;

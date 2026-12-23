@@ -2722,7 +2722,7 @@ static int program_exchange(program_plugin_t *plugin, const char *domain, const 
     syslog(LOG_ERR, "[Plugin] zone '%s' communication failure (%u/%u)", domain, f, plugin->max_failures);
     if (f >= plugin->max_failures) {
       atomic_store_explicit(&plugin->dead, true, memory_order_release);
-      syslog(LOG_CRIT, "[Plugin] zone '%s' exceeded max failures; marking dead "
+      syslog(LOG_CRIT, "[Plugin] (program.ended) zone '%s' exceeded max failures; marking dead "
              "(SERVFAIL until the manager has started the plugin again)", domain);
       /* 0.6.2 (decision 5): killed (pdkill() on its process descriptor: kill(pid) is ECAPMODE here, X-11) and started again by the manager
        * with the backoff of a plugin that exited */

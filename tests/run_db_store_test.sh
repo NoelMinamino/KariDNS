@@ -336,7 +336,7 @@ r=$(./dag @127.0.0.1 -p "$PA" "www.$DZ" A +short +nohexdump +time=10 +tries=1 2>
 [ "$(fetches)" -ge 1 ] 2>/dev/null && pass "it was fetched (fetch issued=$(fetches))" || fail "no fetch for the damaged zone"
 dmg=$(sf store.attach.fail.checksum); inv=$(sf store.attach.fail.invalid); rec=$(sf store.attach.fail.record)
 [ "$(( ${dmg:-0} + ${inv:-0} + ${rec:-0} ))" -ge 1 ] && pass "the damage was counted (checksum $dmg, invalid $inv, record $rec)" || fail "no attach failure was counted: $($KA store | head -30)"
-grep -q "\[Store\] the record of zone '$DZ\.' .* cannot be used" "$T/a.log" && pass "the log says so" || fail "no log line about $DZ: $(grep -i store "$T/a.log" | head -3)"
+grep -q "\[Store\] (store.damaged) the record of zone '$DZ\.' .* cannot be used" "$T/a.log" && pass "the log says so" || fail "no log line about $DZ: $(grep -i store "$T/a.log" | head -3)"
 B1=$(sf store.attach.count)
 pass_all 1 "$NZ" 7
 [ "$PASS_BAD" = 0 ] && pass "$PASS_N other queries are answered right" || fail "$PASS_BAD of $PASS_N queries were wrong"
@@ -724,7 +724,7 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     waitfor 150 f_room && pass "with room every primary has its image, and the database's changes are there without a reload (known=$FK stored=$FI)" || fail "with room: state=$(sf store.state) known=$FK (want $((F_S + 1)) or $((F_S + 2))) stored=$FI (want the rest of $((F_P + F_S)))"
     f_now() { [ "$(f_a 2)" = 192.0.2.80 ] && [ "$(f_a 3)" = 192.0.2.81 ] && [ -z "$(f_a 4)" ] && [ "$(f_a "$F_N")" = 192.0.2.80 ] && $KA dbstatus "$(zname 2)" 2>/dev/null | grep -q SLAVE; }
     waitfor 60 f_now && pass "the new version, the new zone and the new kind answer, the deleted zone does not" || fail "with room: kind $(f_a 2), changed $(f_a 3) (want 192.0.2.81), deleted $(f_a 4) (want nothing), new $(f_a "$F_N")"
-    grep -q "\[Store\] store: no room for zone images.*Changes of the database are not taken" "$T/a.log" && grep -q "\[Store\] store: there is room again" "$T/a.log" && pass "the log has the ERROR and the end of the state" || fail "the log does not say that the store is full, or that there is room again"
+    grep -q "\[Store\] (store.full) store: no room for zone images.*Changes of the database are not taken" "$T/a.log" && grep -q "\[Store\] store: there is room again" "$T/a.log" && pass "the log has the ERROR and the end of the state" || fail "the log does not say that the store is full, or that there is room again"
     [ "$(grep -c "could not record batch" "$T/a.log")" -le 1 ] && pass "the batches that were sent again add no lines" || fail "$(grep -c "could not record batch" "$T/a.log") lines about batches that could not be recorded (want 1)"
     f_pass 1 "$F_N" 7
     [ "$PASS_BAD" = 0 ] && pass "all $PASS_N sampled queries are answered right with room" || fail "$PASS_BAD of $PASS_N queries were wrong with room"
@@ -804,7 +804,7 @@ SQL
         is_degraded() { [ "$(sf store.state)" = degraded ] && [ "$(sf store.space.level)" = degraded ]; }
         waitfor 120 is_degraded && pass "$EXTRA more zones than the quota holds: the store is degraded (store.space.degraded_puts=$(sf store.space.degraded_puts), free $(sf store.space.fs_free_bytes), reserve $(sf store.space.reserve_bytes))" || fail "the store did not become degraded: state=$(sf store.state) free=$(sf store.space.fs_free_bytes) stored=$(sf store.zones.stored) known=$(sf store.zones.known)"
         waitfor 120 sh -c "[ \$($KA store -k 2>/dev/null | sed -n 's/^store.recon.bodies.known=//p' | head -1) = 0 ] || [ \$($KA store -k 2>/dev/null | sed -n 's/^store.state=//p' | head -1) = degraded ]"
-        grep -q "\[Store\] store: no room for zone images" "$T/a.log" && pass "the log has the ERROR: $(grep 'no room for zone images' "$T/a.log" | head -1 | cut -c1-200)" || fail "no 'no room for zone images' line in the log"
+        grep -q "\[Store\] (store.full) store: no room for zone images" "$T/a.log" && pass "the log has the ERROR: $(grep 'no room for zone images' "$T/a.log" | head -1 | cut -c1-200)" || fail "no 'no room for zone images' line in the log"
         [ "$(grep -c 'no room for zone images' "$T/a.log")" -le 3 ] && pass "the ERROR is said when it begins and every ten minutes, not for every zone ($(grep -c 'no room for zone images' "$T/a.log") time(s))" || fail "the ERROR was logged $(grep -c 'no room for zone images' "$T/a.log") times"
         [ "$(sf store.space.level)" = degraded ] && [ "$(sf store.state_bits)" -ge 1 ] && pass "karictl store: state degraded, store.space.level=degraded" || fail "space.level=$(sf store.space.level) state_bits=$(sf store.state_bits)"
         # every zone is answered right: the old ones from the store or the database, the new ones (no image) from the database

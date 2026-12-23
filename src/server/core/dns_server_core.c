@@ -408,7 +408,7 @@ __attribute__((unused)) STATIC_TEST bool start_connect_broker(void) {
       char id_err[256];
       if (!g_run_identity.privileged || !g_run_identity.has_user ||
           !apply_run_identity_id(&g_run_identity, id_err, sizeof(id_err))) {
-        syslog(LOG_ERR, "[Broker] Failed to drop privileges; refusing to run as root");
+        syslog(LOG_ERR, "[Broker] (start.identity) Failed to drop privileges; refusing to run as root");
         close(sv[1]);
         _exit(1);
       }
@@ -860,7 +860,7 @@ static off_t log_file_accept(int fd, const char *path, uid_t target_uid) {
     why = detail;
   }
   if (why) {
-    syslog(LOG_ERR, "[Logging] Refusing to use log file '%s': %s", path, why);
+    syslog(LOG_ERR, "[Logging] (log.open) Refusing to use log file '%s': %s", path, why);
     return -1;
   }
   return st.st_size;
@@ -994,7 +994,7 @@ int log_open_channels(log_channel_t *list, bool hand_off) {
       const char *hint = (open_errno == EACCES || open_errno == EPERM || open_errno == EROFS)
           ? " (not writable by the user karidns runs as; choose a log path in a directory that user can write to)"
           : "";
-      syslog(LOG_ERR, "[Logging] Failed to open log file '%s': %s%s",
+      syslog(LOG_ERR, "[Logging] (log.open) Failed to open log file '%s': %s%s",
              ch->file_path, strerror(open_errno), hint);
       hard = true;
     }
@@ -1311,7 +1311,7 @@ void log_write_rotated(log_channel_t *ch, const char *log_buf, int len, struct t
                 ch->current_size = size;
                 ch->current_date = today;
             } else {
-                syslog(LOG_ERR, "[Logging] Failed to reopen log file '%s' after rotation: %m", ch->file_path);
+                syslog(LOG_ERR, "[Logging] (log.open) Failed to reopen log file '%s' after rotation: %m", ch->file_path);
                 ch->current_size = 0;
             }
         } else {
@@ -5202,7 +5202,7 @@ void *worker_thread_func(void *arg) {
     if (tcp_fd < 0) {
       /* like a bind() failure: the server must not start without the TCP listener of an address it serves on UDP */
       int sock_errno = errno;
-      syslog(LOG_CRIT, "[Backend] Failed to create TCP%s socket for %s:%d: %s", la->family == AF_INET ? "v4" : "v6", la->text, (int)la->port,
+      syslog(LOG_CRIT, "[Backend] (start.bind) Failed to create TCP%s socket for %s:%d: %s", la->family == AF_INET ? "v4" : "v6", la->text, (int)la->port,
              strerror(sock_errno));
       atomic_fetch_add(&g_tcp_bind_failures, 1);
       continue;
@@ -5220,7 +5220,7 @@ void *worker_thread_func(void *arg) {
     if (bind(tcp_fd, (struct sockaddr *)&addr, addr_len) == 0) {
       if (listen(tcp_fd, 1024) != 0) {
         int listen_errno = errno;
-        syslog(LOG_CRIT, "[Backend] Failed to listen on TCP%s socket %s:%d: %s", la->family == AF_INET ? "v4" : "v6", la->text, (int)la->port,
+        syslog(LOG_CRIT, "[Backend] (start.bind) Failed to listen on TCP%s socket %s:%d: %s", la->family == AF_INET ? "v4" : "v6", la->text, (int)la->port,
                strerror(listen_errno));
         atomic_fetch_add(&g_tcp_bind_failures, 1);
         close(tcp_fd);
@@ -5235,7 +5235,7 @@ void *worker_thread_func(void *arg) {
       }
     } else {
       int bind_errno = errno;
-      syslog(LOG_CRIT, "[Backend] Failed to bind TCP%s socket to %s:%d: %s%s", la->family == AF_INET ? "v4" : "v6", la->text, (int)la->port,
+      syslog(LOG_CRIT, "[Backend] (start.bind) Failed to bind TCP%s socket to %s:%d: %s%s", la->family == AF_INET ? "v4" : "v6", la->text, (int)la->port,
              strerror(bind_errno), bind_error_hint(bind_errno, la->port));
       atomic_fetch_add(&g_tcp_bind_failures, 1);
       close(tcp_fd);
@@ -6354,7 +6354,7 @@ process_tcp_client: ;
     park_unregister_worker(ctx->thread_id);
     park_free(&park);
   }
-  syslog(LOG_CRIT, "[Backend] worker %d gave up after %d failures of its kqueue in a row: the other workers read its %d UDP socket(s) from now on "
+  syslog(LOG_CRIT, "[Backend] (proc.thread-lost) worker %d gave up after %d failures of its kqueue in a row: the other workers read its %d UDP socket(s) from now on "
          "(it reads nothing, and they poll every %u us instead of sleeping); its %d TCP listener(s) are closed.  Restart the server to have it back",
          w, kq_fails, orphaned, STEAL_POLL_US, watch.ntcp);
   if (kq >= 0) close(kq);
@@ -6462,7 +6462,7 @@ static int udp_listen_socket(const listen_addr_t *la, int rcvbuf_size, int sndbu
   }
   if (bind(udp_fd, (struct sockaddr *)&addr, addr_len) != 0) {
     int bind_errno = errno;
-    syslog(LOG_CRIT, "[Frontend] Failed to bind UDP%s socket to %s:%d: %s%s", la->family == AF_INET ? "v4" : "v6", la->text, (int)la->port,
+    syslog(LOG_CRIT, "[Frontend] (start.bind) Failed to bind UDP%s socket to %s:%d: %s%s", la->family == AF_INET ? "v4" : "v6", la->text, (int)la->port,
            strerror(bind_errno), bind_error_hint(bind_errno, la->port));
     fprintf(stderr, "[ERROR] [Frontend] Failed to bind UDP%s socket to %s:%d: %s%s\n", la->family == AF_INET ? "v4" : "v6", la->text,
             (int)la->port, strerror(bind_errno), bind_error_hint(bind_errno, la->port));
@@ -6859,7 +6859,7 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
   {
     char id_err[512];
     if (!apply_run_identity_id(&g_run_identity, id_err, sizeof(id_err))) {
-      syslog(LOG_ERR, "[Frontend %d] %s", router_id, id_err);
+      syslog(LOG_ERR, "[Frontend %d] (start.identity) %s", router_id, id_err);
       fprintf(stderr, "[ERROR] [Frontend %d] %s\n", router_id, id_err);
       release_config_snapshot(cfg);
       exit(EXIT_FAILURE);
@@ -7000,7 +7000,7 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
        * (see "a loop whose kevent() wait fails"); after KQ_TRIES failures in a row the router ends with status 1, said here and by the Manager */
       const int err = errno;
       if (++kq_fails > KQ_TRIES) {
-        syslog(LOG_CRIT, "[Frontend %d] router gives up: waiting for its events failed %d times in a row (kevent: %s); the router ends (status 1), "
+        syslog(LOG_CRIT, "[Frontend %d] (proc.thread-lost) router gives up: waiting for its events failed %d times in a row (kevent: %s); the router ends (status 1), "
                "and the server with it", router_id, kq_fails, strerror(err));
         exit(EXIT_FAILURE);
       }
@@ -7670,7 +7670,7 @@ STATIC_TEST void save_crash_record(const crash_slot_t *rec, crec_state_t st, con
   char how[64], sum[256], text[CREC_TEXT_MAX];
   if (st == CREC_EMPTY) return;
   if (st == CREC_WRITING) {
-    syslog(LOG_WARNING, "[Manager] %s ended while it wrote its crash record: there is none", kid);
+    syslog(LOG_WARNING, "[Manager] (proc.crashed) %s ended while it wrote its crash record: there is none", kid);
     return;
   }
   if (WIFSIGNALED(status)) snprintf(how, sizeof(how), "killed by signal %d", WTERMSIG(status));
@@ -7679,8 +7679,8 @@ STATIC_TEST void save_crash_record(const crash_slot_t *rec, crec_state_t st, con
   const size_t len = crec_format(rec, st, how, text, sizeof(text));
   const bool ok = crash_record_write(dirfd, text, len);
   const int e = errno;
-  if (ok) syslog(LOG_CRIT, "[Manager] %s crashed: %s; crash record: %s/" CREC_FILE, kid, sum, dir);
-  else syslog(LOG_CRIT, "[Manager] %s crashed: %s; the crash record cannot be written to %s/" CREC_FILE ": %s", kid, sum, dir, strerror(e));
+  if (ok) syslog(LOG_CRIT, "[Manager] (proc.crashed) %s crashed: %s; crash record: %s/" CREC_FILE, kid, sum, dir);
+  else syslog(LOG_CRIT, "[Manager] (proc.crashed) %s crashed: %s; the crash record cannot be written to %s/" CREC_FILE ": %s", kid, sum, dir, strerror(e));
 }
 
 /* false (errno set): a fork or setsid() failed; the caller, the process that started or the first child, refuses the start like any other
@@ -7875,7 +7875,7 @@ STATIC_TEST bool preflight_writable_path(const char *path, const char *what, boo
   }
   if (!problem)
     return true;
-  syslog(LOG_ERR, "[Startup] Cannot create %s '%s': '%s' is not writable by uid %u (%s). %s",
+  syslog(LOG_ERR, "[Startup] (start.directory) Cannot create %s '%s': '%s' is not writable by uid %u (%s). %s",
          what, path, problem, (unsigned)geteuid(), strerror(err), hint);
   return false;
 }
@@ -7987,7 +7987,7 @@ STATIC_TEST bool preflight_listen_ports(server_config_t *cfg) {
         int err = errno;
         close(fd);
         const char *proto = (type == SOCK_DGRAM) ? "UDP" : "TCP";
-        syslog(LOG_ERR, "[Startup] Refusing to start: cannot bind %s port %d on %s: %s%s",
+        syslog(LOG_ERR, "[Startup] (start.bind) Refusing to start: cannot bind %s port %d on %s: %s%s",
                proto, (int)la->port, la->text, strerror(err), bind_error_hint(err, la->port));
         return false;
       }
@@ -8030,7 +8030,7 @@ STATIC_TEST bool preflight_xfr_sources(server_config_t *cfg) {
       if (bind(fd, (struct sockaddr *)&ss, sl) != 0) {
         int err = errno;
         close(fd);
-        syslog(LOG_ERR, "[Startup] Refusing to start: %s: %s %s: cannot use it as a source address: %s", s->loc[0] ? s->loc : "configuration",
+        syslog(LOG_ERR, "[Startup] (start.bind) Refusing to start: %s: %s %s: cannot use it as a source address: %s", s->loc[0] ? s->loc : "configuration",
                s->what, s->text, strerror(err));
         return false;
       }
@@ -8047,7 +8047,7 @@ STATIC_TEST bool preflight_xfr_sources(server_config_t *cfg) {
 STATIC_TEST bool priv_dir_fd_needed(int dir_fd, uid_t euid, const char *what, const char *dir_buf) {
   if (dir_fd >= 0 || euid != 0) return true;
   const int e = errno;
-  syslog(LOG_ERR, "[Startup] Refusing to start: the directory '%s' of the %s cannot be opened: %s (as root it is not used by its path)", dir_buf, what,
+  syslog(LOG_ERR, "[Startup] (start.directory) Refusing to start: the directory '%s' of the %s cannot be opened: %s (as root it is not used by its path)", dir_buf, what,
          strerror(e));
   return false;
 }
@@ -8059,7 +8059,7 @@ static bool priv_dir_fd_safe(int dfd, const char *dir_buf) {
   bool ok = (fstat(dfd, &st) == 0) && S_ISDIR(st.st_mode) &&
             st.st_uid == 0 && !(st.st_mode & (S_IWGRP | S_IWOTH));
   if (!ok) {
-    syslog(LOG_ERR, "[Startup] Refusing to use directory '%s': not root-owned and non-writable by "
+    syslog(LOG_ERR, "[Startup] (start.directory) Refusing to use directory '%s': not root-owned and non-writable by "
                      "group/other (possible pre-planted directory attack)", dir_buf);
   }
   return ok;
@@ -8107,7 +8107,7 @@ bool ensure_priv_dir_safe(const char *dir_buf) {
 
   int dfd = open(dir_buf, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY);
   if (dfd < 0) {
-    syslog(LOG_ERR, "[Startup] Failed to verify directory '%s': %s", dir_buf, strerror(errno));
+    syslog(LOG_ERR, "[Startup] (start.directory) Failed to verify directory '%s': %s", dir_buf, strerror(errno));
     return false;
   }
   bool ok = priv_dir_fd_safe(dfd, dir_buf);
@@ -8172,13 +8172,13 @@ STATIC_TEST bool startup_dir_shared_with_log(const char *path, const char *what)
       /* a log directory this start made above the pid file / control socket directory: the run user gets it at the hand-off and could rename
        * the root-owned directory in it away and put one of its own there.  One that was there before is used as before. */
       if (!log_dir_was_created(ldir) || !dir_is_below(dir, &ls)) continue;
-      syslog(LOG_ERR, "[Startup] Refusing to start: the directory '%s' of the log file '%s', made by this start, contains the %s directory '%s'; "
+      syslog(LOG_ERR, "[Startup] (start.directory) Refusing to start: the directory '%s' of the log file '%s', made by this start, contains the %s directory '%s'; "
                       "the run user writes to a log directory, and could replace the %s directory in it: put the log files in a directory of their "
                       "own that is not above it", ldir, ch->file_path, what, dir, what);
       return true;
     }
     if (!log_dir_was_created(ldir) && ds.st_uid == 0 && !(ds.st_mode & (S_IWGRP | S_IWOTH))) continue;
-    syslog(LOG_ERR, "[Startup] Refusing to start: the %s directory '%s' is also the directory of the log file '%s'; the run user writes to a "
+    syslog(LOG_ERR, "[Startup] (start.directory) Refusing to start: the %s directory '%s' is also the directory of the log file '%s'; the run user writes to a "
                     "log directory, and must not be able to write to the %s directory: put the log files in a directory of their own", what, dir,
            ch->file_path, what);
     return true;
@@ -8400,7 +8400,7 @@ int main(int argc, char **argv) {
   // rootとして起動された場合は user の明示的指定を必須とする。
   if (geteuid() == 0 && !g_config_db.config_a.user) {
     syslog(LOG_ERR,
-           "[Config] Server started as root but no 'user' directive is set in options{}. "
+           "[Config] (start.identity) Server started as root but no 'user' directive is set in options{}. "
            "Refusing to start: running as root without privilege drop is not permitted. "
            "Add 'user \"named\";' (and optionally 'group \"named\";') to the options block.");
     free_server_config_fields(&g_config_db.config_a);
@@ -8414,7 +8414,7 @@ int main(int argc, char **argv) {
     char id_err[512];
     if (!resolve_run_identity(g_config_db.config_a.user, g_config_db.config_a.group,
                               &g_run_identity, id_err, sizeof(id_err))) {
-      syslog(LOG_ERR, "[Config] Refusing to start: %s", id_err);
+      syslog(LOG_ERR, "[Config] (start.identity) Refusing to start: %s", id_err);
       free_server_config_fields(&g_config_db.config_a);
       return 1;
     }
@@ -8460,7 +8460,7 @@ int main(int argc, char **argv) {
     log_runtime_t *start_rt = log_runtime_build(&g_config_db.config_a.logging, false, &log_status);
     if (!start_rt || !log_runtime_install(start_rt)) {
       if (start_rt) log_runtime_free(start_rt);
-      syslog(LOG_ERR, "[Startup] Refusing to start: one or more log files could not be opened.");
+      syslog(LOG_ERR, "[Startup] (log.open) Refusing to start: one or more log files could not be opened.");
       free_server_config_fields(&g_config_db.config_a);
       return 1;
     }
@@ -8497,7 +8497,7 @@ int main(int argc, char **argv) {
   if (g_config_db.config_a.control.enabled) {
     const char *sock_path = g_config_db.config_a.control.socket_path ? g_config_db.config_a.control.socket_path : "/var/run/karidns/control.sock";
     if (control_socket_in_use(sock_path)) {
-      syslog(LOG_ERR, "Another KariDNS instance is already running (control socket %s answers)", sock_path);
+      syslog(LOG_ERR, "[Startup] (start.running) Another KariDNS instance is already running (control socket %s answers)", sock_path);
       free_server_config_fields(&g_config_db.config_a);
       log_startup_refused();
       return 1;
@@ -8575,7 +8575,7 @@ int main(int argc, char **argv) {
       return 1;
     }
     if (flock(g_pid_fd, LOCK_EX | LOCK_NB) < 0) {
-      syslog(LOG_ERR, "Another KariDNS instance is already running (pidfile %s locked)", effective_pid_file);
+      syslog(LOG_ERR, "[Startup] (start.running) Another KariDNS instance is already running (pidfile %s locked)", effective_pid_file);
       close(g_pid_fd);                  /* the file is the running instance's: not unlinked (g_supervisor_pid is not set yet) */
       g_pid_fd = -1;
       free_server_config_fields(&g_config_db.config_a);
@@ -8650,7 +8650,7 @@ int main(int argc, char **argv) {
     char failed_zones[384];
     int nfailed = rebuild_zone_db_from_config_ext(&g_config_db.config_a, false, failed_zones, sizeof(failed_zones));
     if (nfailed > 0)
-      syslog(LOG_ERR, "[Startup] %d zone(s) failed to load and answer SERVFAIL until reloaded: %s", nfailed,
+      syslog(LOG_ERR, "[Startup] (zone.load.failed) %d zone(s) failed to load and answer SERVFAIL until reloaded: %s", nfailed,
              failed_zones);
   }
 
@@ -8770,7 +8770,7 @@ int main(int argc, char **argv) {
           bool ok_owner = dir_fd >= 0 && fchownat(dir_fd, leaf_name, own_uid, own_gid, AT_SYMLINK_NOFOLLOW) == 0;
           if (want_grp && !(ok_owner && fchmodat(dir_fd, leaf_name, 0660, AT_SYMLINK_NOFOLLOW) == 0)) {
             int e = errno;
-            syslog(LOG_ERR, "[Startup] control-channel allow-group: cannot give the socket '%s' to group %s: %s", sock_path,
+            syslog(LOG_ERR, "[Startup] (start.control-socket) control-channel allow-group: cannot give the socket '%s' to group %s: %s", sock_path,
                    g_config_db.config_a.control.allow_group, dir_fd < 0 ? "directory not open" : strerror(e));
             umask(old_mask);
             close(g_control_sock);
@@ -8807,7 +8807,7 @@ int main(int argc, char **argv) {
             ? " (set control-channel { socket \"<path>\"; } to a path in a directory the user "
               "karidns runs as can write to, or remove the control-channel block)"
             : "";
-        syslog(LOG_ERR, "[Startup] Failed to bind control socket '%s': %s%s",
+        syslog(LOG_ERR, "[Startup] (start.control-socket) Failed to bind control socket '%s': %s%s",
                sock_path, strerror(bind_errno), hint);
         umask(old_mask);
         close(g_control_sock);
@@ -8822,7 +8822,7 @@ int main(int argc, char **argv) {
       umask(old_mask);
     } else {
       int sock_errno = errno;
-      syslog(LOG_ERR, "[Startup] Failed to create control socket: %s", strerror(sock_errno));
+      syslog(LOG_ERR, "[Startup] (start.control-socket) Failed to create control socket: %s", strerror(sock_errno));
       if (dir_fd >= 0)
         close(dir_fd);
       cleanup_pid_file();
@@ -8847,12 +8847,13 @@ int main(int argc, char **argv) {
     int st_level = LOG_NOTICE;
     if (!db_store_frontend_open_cfg(&g_config_db.config_a, g_run_identity.privileged, g_run_identity.has_user ? g_run_identity.uid : (uid_t)-1,
                                     g_run_identity.has_group ? g_run_identity.gid : (gid_t)-1, st_msg, sizeof(st_msg), &st_level)) {
-      syslog(LOG_CRIT, "[Startup] %s", st_msg);
+      syslog(LOG_CRIT, "[Startup] (store.open) %s", st_msg);
       if (g_broker_pid > 0) kill(g_broker_pid, SIGTERM);
       cleanup_pid_file();
       exit(1);
     }
-    if (st_msg[0]) syslog(st_level, "[Startup] %s", st_msg);
+    if (st_msg[0] && st_level <= LOG_WARNING) syslog(st_level == LOG_WARNING ? LOG_WARNING : LOG_ERR, "[Startup] (store.open) %s", st_msg);
+    else if (st_msg[0]) syslog(st_level, "[Startup] %s", st_msg);
   }
   // beta design 1.2 step 2: the loader sockets exist before the Backend is forked
   {
@@ -9061,10 +9062,11 @@ int main(int argc, char **argv) {
           int code = WEXITSTATUS(status);
           if (code != 0) child_exit_code = code;
           syslog(code == 0 ? LOG_NOTICE : LOG_CRIT,
-                 "[Manager] Child process %d (%s) exited (status=%d). Terminating all children.", dead, kid, code);
+                 code == 0 ? "[Manager] Child process %d (%s) exited (status=%d). Terminating all children."
+                           : "[Manager] (proc.died) Child process %d (%s) exited (status=%d). Terminating all children.", dead, kid, code);
         } else if (WIFSIGNALED(status)) {
           child_exit_code = 128 + WTERMSIG(status);
-          syslog(LOG_CRIT, "[Manager] Child process %d (%s) killed by signal %d (%s). Terminating all children.", dead, kid, WTERMSIG(status),
+          syslog(LOG_CRIT, "[Manager] (proc.died) Child process %d (%s) killed by signal %d (%s). Terminating all children.", dead, kid, WTERMSIG(status),
                  strsignal(WTERMSIG(status)));
         } else {
           child_exit_code = 1;
@@ -9210,16 +9212,16 @@ int main(int argc, char **argv) {
     if (g_config_db.config_a.restart_on_crash && restart_watch_wanted(&watch) && !g_supervisor_should_exit && !gave_up) {
       const int delay = restart_plan(&restarts, restart_now_s());
       if (delay < 0) {
-        syslog(LOG_CRIT, "[Manager] %d restarts after a crash in the last %d s: restart-on-crash gives up, the server stays down", RESTART_MAX, RESTART_WINDOW_S);
+        syslog(LOG_CRIT, "[Manager] (proc.restart.gave-up) %d restarts after a crash in the last %d s: restart-on-crash gives up, the server stays down", RESTART_MAX, RESTART_WINDOW_S);
       } else {
-        syslog(LOG_WARNING, "[Manager] restart-on-crash: the server starts again in %d s (restart %d of at most %d in %d s)", delay, restarts.n, RESTART_MAX,
+        syslog(LOG_WARNING, "[Manager] (proc.restart.scheduled) restart-on-crash: the server starts again in %d s (restart %d of at most %d in %d s)", delay, restarts.n, RESTART_MAX,
                RESTART_WINDOW_S);
         /* (the PID file stays, and locked: `service karidns stop` finds this process) */
         if (restart_backoff_wait(delay * 1000, &g_supervisor_should_exit)) {
           const char *what;
           strlcpy(restarts.pid_file, g_pid_file_path, sizeof(restarts.pid_file));
           const int e = restart_exec(self_path, argv, g_startup_cwd, &start_mask, &restarts, &what);
-          syslog(LOG_CRIT, "[Manager] restart-on-crash: cannot start %s again: %s: %s", self_path, what, strerror(e));
+          syslog(LOG_CRIT, "[Manager] (proc.restart.gave-up) restart-on-crash: cannot start %s again: %s: %s", self_path, what, strerror(e));
         } else {
           syslog(LOG_INFO, "[Manager] Received termination signal. No restart.");
           child_exit_code = 0;
@@ -9399,7 +9401,7 @@ int main(int argc, char **argv) {
   {
     char id_err[512];
     if (!apply_run_identity_id(&g_run_identity, id_err, sizeof(id_err))) {
-      syslog(LOG_ERR, "[Backend] %s", id_err);
+      syslog(LOG_ERR, "[Backend] (start.identity) %s", id_err);
       fprintf(stderr, "[ERROR] [Backend] %s\n", id_err);
       backend_exit(EXIT_FAILURE);
     }
@@ -9487,7 +9489,7 @@ int main(int argc, char **argv) {
   // ここへ来るのは全スレッドの kevent() が失敗したときだけ。dnstap の送信スレッドや
   // 非同期 I/O スレッドはまだ動いているので、リングや設定は解放せずに同じ終了処理を通す
   // (以前はここで送信スレッドと並行してリングを読み、解放していた)。
-  syslog(LOG_ERR, "[Backend] All worker threads have stopped; shutting down");
+  syslog(LOG_ERR, "[Backend] (proc.thread-lost) All worker threads have stopped; shutting down");
   backend_shutdown(EXIT_FAILURE);
 }
 #endif /* !KARIDNS_UNIT_TEST */

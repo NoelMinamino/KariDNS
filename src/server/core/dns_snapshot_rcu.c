@@ -2654,7 +2654,7 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
   dev_t root_dev = root_st.st_dev;
   ino_t root_ino = root_st.st_ino;
   if (!buf) {
-    syslog(LOG_ERR, "[Zone] Failed to read file '%s' for zone '%s'.", file, entry->domain);
+    syslog(LOG_ERR, "[Zone] (zone.load.read) Failed to read file '%s' for zone '%s'.", file, entry->domain);
     return RELOAD_ERR_FILE_READ;
   }
   pthread_mutex_lock(&entry->writer_lock);     /* (R11: an outbound transfer of the zone goes on with the version it pinned; the reload does not wait for it) */
@@ -2679,7 +2679,7 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
     free(buf);
     zone_arena_destroy(z_standby);
     pthread_mutex_unlock(&entry->writer_lock);
-    syslog(LOG_ERR, "[Zone] Out of memory reloading zone '%s'", entry->domain);
+    syslog(LOG_ERR, "[Zone] (zone.load.memory) Out of memory reloading zone '%s'", entry->domain);
     return RELOAD_ERR_PARSE;
   }
 
@@ -2704,7 +2704,7 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
   ctx.default_origin = entry->domain;
   ctx.base_dir = get_base_dir(root_path);
   if (!ctx.base_dir) {
-      syslog(LOG_ERR, "[ZoneLoader] Out of memory allocating base_dir for zone '%s'", entry->domain);
+      syslog(LOG_ERR, "[ZoneLoader] (zone.load.memory) Out of memory allocating base_dir for zone '%s'", entry->domain);
       free(root_path);
       zone_arena_destroy(z_standby);
       pthread_mutex_unlock(&entry->writer_lock);
@@ -2784,12 +2784,12 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
       zone_arena_destroy(z_standby);
       pthread_mutex_unlock(&entry->writer_lock);
       if (parse_err.error_message) {
-          syslog(LOG_ERR, "[Zone] Parse error reloading zone '%s' from '%s': %s (%s:%zu, offset=%zu)",
+          syslog(LOG_ERR, "[Zone] (zone.load.parse) Parse error reloading zone '%s' from '%s': %s (%s:%zu, offset=%zu)",
                  entry->domain, file, parse_err.error_message,
                  parse_err.file_path ? parse_err.file_path : file, parse_err.error_line,
                  parse_err.error_offset);
       } else {
-          syslog(LOG_ERR, "[Zone] Parse error reloading zone '%s' from '%s'", entry->domain, file);
+          syslog(LOG_ERR, "[Zone] (zone.load.parse) Parse error reloading zone '%s' from '%s'", entry->domain, file);
       }
       return RELOAD_ERR_PARSE;
   }
@@ -2817,20 +2817,20 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
   if (build_zone_index(z_standby, true) != 0) {
       zone_arena_destroy(z_standby);
       pthread_mutex_unlock(&entry->writer_lock);
-      syslog(LOG_ERR, "[Zone] Memory allocation failed while building index after reload for '%s'", entry->domain);
+      syslog(LOG_ERR, "[Zone] (zone.load.memory) Memory allocation failed while building index after reload for '%s'", entry->domain);
       return RELOAD_ERR_PARSE;
   }
   if (validate_zone_dname(z_standby, &parse_err) < 0) {
       zone_arena_destroy(z_standby);
       pthread_mutex_unlock(&entry->writer_lock);
-      syslog(LOG_ERR, "[Zone] DNAME validation error reloading zone '%s' from '%s': %s",
+      syslog(LOG_ERR, "[Zone] (zone.load.parse) DNAME validation error reloading zone '%s' from '%s': %s",
              entry->domain, file, parse_err.error_message);
       return RELOAD_ERR_PARSE;
   }
   if (validate_zone_name_lengths(z_standby, &parse_err) < 0) {
       zone_arena_destroy(z_standby);
       pthread_mutex_unlock(&entry->writer_lock);
-      syslog(LOG_ERR, "[Zone] Name length validation error reloading zone '%s' from '%s': %s",
+      syslog(LOG_ERR, "[Zone] (zone.load.parse) Name length validation error reloading zone '%s' from '%s': %s",
              entry->domain, file, parse_err.error_message);
       return RELOAD_ERR_PARSE;
   }
@@ -2841,7 +2841,7 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
       if (zone_arena_check_limits(z_standby, &limits, lim_err, sizeof(lim_err)) < 0) {
           zone_arena_destroy(z_standby);
           pthread_mutex_unlock(&entry->writer_lock);
-          syslog(LOG_ERR, "[Zone] zone '%s' not loaded from '%s': %s", entry->domain, file, lim_err);
+          syslog(LOG_ERR, "[Zone] (zone.load.limit) zone '%s' not loaded from '%s': %s", entry->domain, file, lim_err);
           return RELOAD_ERR_PARSE;
       }
   }
@@ -2854,7 +2854,7 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
       if (zone_arena_check_soa_set(z_standby, entry->domain, soa_err, sizeof(soa_err)) < 0) {
           zone_arena_destroy(z_standby);
           pthread_mutex_unlock(&entry->writer_lock);
-          syslog(LOG_ERR, "[Zone] zone '%s' not loaded from '%s': %s", entry->domain, file, soa_err);
+          syslog(LOG_ERR, "[Zone] (zone.load.parse) zone '%s' not loaded from '%s': %s", entry->domain, file, soa_err);
           return RELOAD_ERR_PARSE;
       }
       const dns_record_t *ref = zone_arena_reference_soa(z_standby, entry->domain);
@@ -2869,7 +2869,7 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
   if (!has_soa) {
       zone_arena_destroy(z_standby);
       pthread_mutex_unlock(&entry->writer_lock);
-      syslog(LOG_ERR, "[Zone] Missing SOA reloading zone '%s' from '%s'", entry->domain, file);
+      syslog(LOG_ERR, "[Zone] (zone.load.parse) Missing SOA reloading zone '%s' from '%s'", entry->domain, file);
       return RELOAD_ERR_MISSING_SOA;
   }
   /* BIND 9.20 zone_postload(): a primary zone whose CDS / CDNSKEY RRset names an algorithm no DNSKEY has, or holds the delete signal with other
@@ -2882,7 +2882,7 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
           entry->serial = old_serial; entry->refresh = old_refresh; entry->retry = old_retry; entry->expire = old_expire;
           zone_arena_destroy(z_standby);
           pthread_mutex_unlock(&entry->writer_lock);
-          syslog(LOG_ERR, "[Zone] zone '%s' not loaded from '%s': %s", entry->domain, file, cds_err);
+          syslog(LOG_ERR, "[Zone] (zone.load.parse) zone '%s' not loaded from '%s': %s", entry->domain, file, cds_err);
           return RELOAD_ERR_PARSE;
       }
       if (cds_dep & ZONE_CDS_DEPRECATED_SHA1) syslog(LOG_WARNING, "[Zone] zone '%s': deprecated CDS digest type 1 (SHA-1)", entry->domain);
@@ -2896,7 +2896,7 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
       entry->serial = old_serial; entry->refresh = old_refresh; entry->retry = old_retry; entry->expire = old_expire;
       zone_arena_destroy(z_standby);
       pthread_mutex_unlock(&entry->writer_lock);
-      syslog(LOG_ERR, "[Zone] Failed to build the zone image after reload for '%s'", entry->domain);
+      syslog(LOG_ERR, "[Zone] (zone.load.memory) Failed to build the zone image after reload for '%s'", entry->domain);
       return RELOAD_ERR_PARSE;
   }
 
@@ -2908,7 +2908,7 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
   if (!z_next) {
       entry->serial = old_serial; entry->refresh = old_refresh; entry->retry = old_retry; entry->expire = old_expire;
       pthread_mutex_unlock(&entry->writer_lock);
-      syslog(LOG_ERR, "[Zone] Out of memory publishing the reloaded zone '%s'", entry->domain);
+      syslog(LOG_ERR, "[Zone] (zone.load.memory) Out of memory publishing the reloaded zone '%s'", entry->domain);
       return RELOAD_ERR_PARSE;
   }
 
@@ -4796,7 +4796,7 @@ out:
     }
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     if (pin_keep && pin_fail_err != -ECANCELED && pin_fail_err != -ENOSPC)       /* (a full store refuses every zone that changes: said once a minute, by the store and by the list of the versions that wait) */
-        syslog(LOG_ERR, "[Store] zone '%s' (view '%s'): the store could not take the new version (%s); it is served from memory and kept there",
+        syslog(LOG_ERR, "[Store] (store.write) zone '%s' (view '%s'): the store could not take the new version (%s); it is served from memory and kept there",
                name, view, strerror(pin_fail_err < 0 ? -pin_fail_err : pin_fail_err));
     if (err_sink) dbreg_err_sink_clear(err_zid);
     if (shadowed) *shadowed = sh_cfg;                                 /* (behind a catalog member it is hidden until the next delta only) */
@@ -6182,7 +6182,7 @@ int dbreg_store_image_lost(uint32_t zid, bool (*backed)(const zone_version_t *v)
             char zname[ZREF_NAME_SIZE];                       /* (the detach can free z at once when no retire node can be made, store_retire_locked(): the log reads a copy; e is not read after a detach that returned non-zero) */
             snprintf(zname, sizeof zname, "%s", z->name);
             const uint64_t got = store_detach_x_locked(rv, z, true, false);
-            if (got) syslog(LOG_WARNING, "[Store] zone '%s' (view '%s'): its image in the store is damaged and the zone is served from it; it is taken out of memory and read from the database again", zname, rv->name);
+            if (got) syslog(LOG_WARNING, "[Store] (store.damaged) zone '%s' (view '%s'): its image in the store is damaged and the zone is served from it; it is taken out of memory and read from the database again", zname, rv->name);
             else rc = (atomic_load_explicit(&e->updated, memory_order_relaxed) ? 0 : 1);
         }
     }
@@ -6884,14 +6884,14 @@ uint32_t dbreg_cache_round(void) {
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     bool over_pinned = pinned_all >= limit && pressure;
     if (over_pinned && dns_said_once_per(&g_cache_last_warn_ms, now, 60000)) {
-        syslog(LOG_WARNING, "[DB] the database zones that always stay in memory (%llu bytes: %llu of secondary and catalog zones, %llu of primary zones that are pinned, hidden, changed by an UPDATE, held for the signer or not stored yet) alone "
+        syslog(LOG_WARNING, "[DB] (db.memory) the database zones that always stay in memory (%llu bytes: %llu of secondary and catalog zones, %llu of primary zones that are pinned, hidden, changed by an UPDATE, held for the signer or not stored yet) alone "
                             "exceed memory-limit (%llu); every other zone is taken out of memory again soon after a query has brought it in",
                (unsigned long long)pinned_all, (unsigned long long)sec_all, (unsigned long long)(pinned_all - sec_all), (unsigned long long)limit);
     }
     /* 0.7 signer-wait: the versions held for karidns-signer stay in memory whatever the limit (availability first: a zone is never served unsigned to make room) and are counted against it */
     const uint64_t sig_n = atomic_load_explicit(&g_cache_sig_n, memory_order_relaxed), sig_b = atomic_load_explicit(&g_cache_sig_bytes, memory_order_relaxed);
     if (sig_n && used > limit && dns_said_once_per(&g_cache_sig_warn_ms, now, 60000)) {
-        syslog(LOG_WARNING, "[DB] signer-wait: the database zones (%llu bytes) are above memory-limit (%llu) and %llu zone(s) of karidns-signer (%llu bytes) are held in memory until the signer "
+        syslog(LOG_WARNING, "[DB] (db.memory) signer-wait: the database zones (%llu bytes) are above memory-limit (%llu) and %llu zone(s) of karidns-signer (%llu bytes) are held in memory until the signer "
                             "has signed their newer version; they are not taken out (`karictl dbstatus` lists the zones that wait)",
                (unsigned long long)used, (unsigned long long)limit, (unsigned long long)sig_n, (unsigned long long)sig_b);
     }
