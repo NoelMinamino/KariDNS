@@ -17,7 +17,7 @@ list() {
         *.deb) for part in --ctrl-tarfile --fsys-tarfile; do
                    dpkg-deb $part "$1" > "$T/part.tar" && tar --numeric-owner -tvf "$T/part.tar" || return 1
                done ;;
-        *.tar.gz) tar --numeric-owner -tzvf "$1" ;;
+        *.tar.gz) tar --numeric-owner -tzvf "$1" > "$T/tgz" && awk '$2 !~ "/" { $2 = $3 "/" $4 } 1' "$T/tgz" ;;      # (bsdtar: the link count, then the two numbers)
         *.rpm) rpm -qp --qf '[%{FILEMODES:perms} %{FILEUSERNAME}/%{FILEGROUPNAME} %{FILENAMES}\n]' "$1" ;;
         *) echo "unknown kind of package" >&2; return 1 ;;
     esac
