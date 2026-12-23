@@ -104,6 +104,16 @@ export function outsideLink(base, query, props, ...kids) {
   return el;
 }
 
+// a file the page made itself, saved by the browser: the text goes in a blob of this page, and the name is the code's own
+export function saveFile(name, content) {
+  const url = URL.createObjectURL(new Blob([content], { type: 'application/octet-stream' }));
+  const el = h('a');
+  el.setAttribute('href', url);
+  el.setAttribute('download', name);
+  el.click();
+  setTimeout(URL.revokeObjectURL, 60000, url).unref?.();
+}
+
 // a drawing: svg('svg', { viewBox: '0 0 10 10' }, svg('path', { d: '...' }))
 export function svg(tag, attrs, ...kids) {
   const el = doc.createElementNS(SVG_NS, tag);

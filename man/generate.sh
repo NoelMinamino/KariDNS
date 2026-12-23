@@ -46,6 +46,7 @@ page karidns-signer.md 8 karidns-signer
 page karidns-signzone.md 8 karidns-signzone
 page karidns-webadmin.md 8 karidns-webadmin --synopsis 'karidns-webadmin [-c config] [--check]' \
     --synopsis 'karidns-webadmin [-c config] --create-admin NAME [--bootstrap-conninfo-file FILE]' \
-    --synopsis 'karidns-webadmin [-c config] --rotate-totp-key [--bootstrap-conninfo-file FILE]' --synopsis 'karidns-webadmin --version | -h | --help'
+    --synopsis 'karidns-webadmin [-c config] --rotate-totp-key [--bootstrap-conninfo-file FILE]' \
+    --synopsis 'karidns-webadmin [-c config] --stateless [--check | --create-admin NAME | --rotate-seal-key]' --synopsis 'karidns-webadmin --version | -h | --help'
 page dnsqps.md 1 dnsqps --name-desc 'a DNS query load generator'
 page dnsherd.md 1 dnsherd --name-desc 'many DNS clients that behave as real ones do'

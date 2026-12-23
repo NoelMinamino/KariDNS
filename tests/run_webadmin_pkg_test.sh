@@ -8,6 +8,9 @@
 #    server on a real port (login, /health, SIGTERM);
 # 4. as root: the rc script itself (onestart with another user and a program wrapper of the test, the directories it makes, both pid files, configtest, reload =
 #    SIGHUP reads the configuration again, onestop).
+# 5. karidns-tools (packaging/freebsd/build_tools_pkg.sh --no-build, 0.8): karidns-zone, karicheck and their two manual pages and nothing else, no node24, and it
+#    provides what karidns-webadmin requires.  As root: the packages are installed for real into a private root (pkg -r): karidns-webadmin alone is refused, on
+#    karidns-tools it goes in, and a server package beside karidns-tools is refused.  It runs before part 3, so that a host without sqlite3(1) has it too.
 # SKIP (exit 0, with the reason) for the parts without FreeBSD's pkg, the node24 package, npm, the sqlite3 tool or the built karidns-zone / karicheck.
 # Environment: ZONE (default ./karidns-zone), KARICHECK (default ./karicheck).  Needs the network or the npm cache for `npm ci` (npm_config_prefer_offline is set).
 set -u
@@ -22,7 +25,7 @@ same() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (got '$2', wanted '$3')"
 done_() { echo; echo "=== run_webadmin_pkg_test: $FAILS failed, $PASS passed ==="; [ "$FAILS" = 0 ]; exit $?; }
 
 echo "-- the scripts"
-for f in packaging/freebsd/build_webadmin_pkg.sh packaging/freebsd/karidns-webadmin packaging/freebsd/rc.d/karidns_webadmin; do
+for f in packaging/freebsd/build_webadmin_pkg.sh packaging/freebsd/build_tools_pkg.sh packaging/freebsd/karidns-webadmin packaging/freebsd/rc.d/karidns_webadmin; do
     sh -n "$f" 2> /tmp/kwp_syntax.$$ && ok "$f parses" || bad "$f does not parse" "$(cat /tmp/kwp_syntax.$$)"
 done
 rm -f /tmp/kwp_syntax.$$
@@ -102,8 +105,88 @@ cmp -s karidns-webadmin.conf.sample "$T/root/usr/local/etc/karidns/karidns-webad
 diff -r webadmin/ui "$L/webadmin/ui" > /dev/null 2>&1 && ok "...with the contents of the repository" || bad "the contents of webadmin/ui/ in the package differ"
 same "...all of mode 0444" "$(find "$L/webadmin/ui" -type f ! -perm 0444 | wc -l | tr -d ' ')" 0
 same "...in directories of mode 0755" "$(find "$L/webadmin/ui" -type d ! -perm 0755 | wc -l | tr -d ' ')" 0
+grep 'needs karidns-zone and karicheck: install' "$T/root/+MANIFEST" | grep -q 'karidns-tools' && ok "the refusal names karidns-tools too" || bad "the refusal does not name karidns-tools"
 grep -q 'web interface' "$T/root/+MANIFEST" && ok "the description of the package names the web interface" || bad "the description does not name the web interface"
 cmp -s docs/karidns-webadmin-gui.md "$T/root/usr/local/share/doc/karidns/karidns-webadmin-gui.md" && cmp -s docs/karidns-webadmin-gui-checklist.md "$T/root/usr/local/share/doc/karidns/karidns-webadmin-gui-checklist.md" && ok "the user manual of the web interface and its checklist are the repository's" || bad "the manuals of the web interface differ"
+
+echo "-- karidns-tools, the package of the two programs for a host without the server"
+grep -q '^requires: \[ "karidns-zone", "karicheck" \]$' packaging/freebsd/MANIFEST.webadmin.in && ok "karidns-webadmin requires the provides karidns-zone and karicheck" || bad "MANIFEST.webadmin.in does not require karidns-zone and karicheck"
+sh packaging/freebsd/build_tools_pkg.sh --db none > /dev/null 2>&1; same "build_tools_pkg.sh refuses --db none" "$?" 2
+TDB=""
+[ -x "$ZONE" ] && [ -x "$KARICHECK" ] && case $("$ZONE" --version | sed -n 's/.*(drivers: \(.*\))$/\1/p') in
+    "sqlite3, postgresql"|"sqlite3 postgresql") TDB=both ;;
+    sqlite3) TDB=sqlite3 ;;
+    postgresql) TDB=postgresql ;;
+esac
+if [ -z "$TDB" ]; then
+    echo "SKIP: $ZONE (with a database driver) or $KARICHECK is not built: the package karidns-tools"
+else
+    cp "$ZONE" "$T/src/karidns-zone" && cp "$KARICHECK" "$T/src/karicheck" && cp man/karidns-zone.8 man/karicheck.8 "$T/src/man/"
+    if (cd "$T/src" && ALLOW_PORTS_OPENSSL=1 sh packaging/freebsd/build_tools_pkg.sh --db "$TDB" --no-build 9.9.9 "$T/out") > "$T/tools.out" 2>&1; then ok "build_tools_pkg.sh builds the package"; else bad "build_tools_pkg.sh failed" "$(tail -15 "$T/tools.out")"; fi
+    TPKG=$(ls "$T"/out/karidns-tools-9.9.9-*.pkg 2> /dev/null | head -1)
+    if [ -z "$TPKG" ]; then bad "no package file karidns-tools-<version>-<ABI>.pkg" "$(ls "$T/out")"; else
+        ok "...named karidns-tools-<version>-<ABI>.pkg"
+        same "it holds the two programs and their manual pages, no server, no loader, no service" "$(pkg info -l -F "$TPKG" 2> /dev/null | tail -n +2 | sed 's/^[[:space:]]*//' | sort | tr '\n' ' ')" \
+            "/usr/local/bin/karicheck /usr/local/bin/karidns-zone /usr/local/share/man/man8/karicheck.8.gz /usr/local/share/man/man8/karidns-zone.8.gz "
+        same "it provides what karidns-webadmin requires" "$(pkg query -F "$TPKG" '%y' | sort | tr '\n' ' ')" "karicheck karidns-zone "
+        pkg query -F "$TPKG" '%dn' > "$T/tools.deps"
+        grep -Eq '^(node|npm|karidns)' "$T/tools.deps" && bad "it depends on node or on another package of KariDNS" "$(cat "$T/tools.deps")" || ok "no dependency on node24 or on another package of KariDNS"
+        case $TDB in both|sqlite3) grep -qx sqlite3 "$T/tools.deps" && ok "it depends on sqlite3" || bad "no dependency on sqlite3" "$(cat "$T/tools.deps")" ;; esac
+        case $TDB in both|postgresql) grep -q '^postgresql[0-9]*-client$' "$T/tools.deps" && ok "it depends on postgresqlNN-client" || bad "no dependency on postgresqlNN-client" "$(cat "$T/tools.deps")" ;; esac
+        mkdir "$T/tools" && tar -xf "$TPKG" -C "$T/tools" 2> /dev/null
+        cmp -s "$ZONE" "$T/tools/usr/local/bin/karidns-zone" && cmp -s "$KARICHECK" "$T/tools/usr/local/bin/karicheck" && ok "the programs are the ones of the tree" || bad "a program in the package differs"
+        same "...of mode 0555" "$(stat -f %Lp "$T/tools/usr/local/bin/karidns-zone" "$T/tools/usr/local/bin/karicheck" | tr '\n' ' ')" "555 555 "
+        pkg query -F "$TPKG" '%e' | tr '\n' ' ' | grep -q 'karicheck db needs karidns-dbloader, which is not in this package' && ok "the description says that karicheck db does not work here" || bad "the description promises the check of databases" "$(pkg query -F "$TPKG" '%e')"
+        if [ "$(id -u)" != 0 ]; then echo "SKIP: not root: the installation of the packages into a private root (pkg -r)"; else
+            # the packages these two need, made again from the ones of this host, in the directory where pkg add looks for them
+            R=$T/proot; D=$T/pdeps
+            mkdir -p "$D" "$R/etc" "$R/var/db/pkg" "$R/usr/local" "$R/tmp"
+            cp /etc/master.passwd /etc/group "$R/etc/" && pwd_mkdb -d "$R/etc" "$R/etc/master.passwd" && cp /etc/login.conf "$R/etc/" 2> /dev/null
+            # (pkg looks for the libraries of the base system below the root too: "Missing shlib libc.so.7" without them)
+            mkdir -p "$R/lib" "$R/usr/lib" && cp -P /lib/*.so.* "$R/lib/" && cp -P /usr/lib/*.so.* "$R/usr/lib/"
+            need=$( { cat "$T/tools.deps"; echo node24; } | sort -u); seen=""
+            while [ -n "$need" ]; do
+                more=""
+                for p in $need; do
+                    case " $seen " in *" $p "*) continue ;; esac
+                    seen="$seen $p"; more="$more $(pkg query '%dn' "$p")"
+                done
+                need=$(printf '%s\n' $more | sort -u)
+            done
+            # shellcheck disable=SC2086
+            pkg create -l fast -o "$D" $seen > "$T/pdeps.out" 2>&1 || bad "the packages of the dependencies cannot be made" "$(tail -5 "$T/pdeps.out")"
+            cp "$PKG" "$TPKG" "$D/"
+            # a server package: a stand-in with the name, the provides and the two shared files of karidns-sqlite3 (the real one takes a full build: the release build tests with it)
+            mkdir -p "$T/srv" "$T/srvroot/usr/local/bin" && cp "$ZONE" "$T/srvroot/usr/local/bin/karidns-zone" && cp "$KARICHECK" "$T/srvroot/usr/local/bin/karicheck"
+            cat > "$T/srv/+MANIFEST" <<EOF
+name: "karidns-sqlite3"
+version: "9.9.9"
+origin: "dns/karidns-sqlite3"
+comment: "stand-in for the server package"
+desc: "stand-in for the server package"
+www: "https://example.test/"
+maintainer: "nobody@example.test"
+prefix: "/usr/local"
+arch: "$(pkg config ABI)"
+provides: [ "karidns-zone", "karicheck" ]
+files: {
+$(. packaging/freebsd/pkg_files.sh; pkg_files "$T/srvroot")
+}
+EOF
+            pkg create -m "$T/srv" -r "$T/srvroot" -o "$T/srv" > "$T/srv.out" 2>&1
+            SPKG=$(ls "$T"/srv/karidns-sqlite3-*.pkg 2> /dev/null | head -1)
+            [ -n "$SPKG" ] && cp "$SPKG" "$D/" || bad "the stand-in server package cannot be made" "$(tail -5 "$T/srv.out")"
+            padd() { env ASSUME_ALWAYS_YES=yes pkg -r "$R" add "$D/$(basename "$1")" > "$T/padd.out" 2>&1; }
+            has() { pkg -r "$R" info -e "$1" > /dev/null 2>&1; }
+            padd "$PKG"; { ! has karidns-webadmin && [ ! -e "$R/usr/local/sbin/karidns-webadmin" ] && grep -Eq 'Missing provide|needs karidns-zone' "$T/padd.out"; } && ok "pkg add refuses karidns-webadmin while nothing provides its programs" || bad "karidns-webadmin was installed without karidns-zone" "$(tail -5 "$T/padd.out")"
+            padd "$TPKG" && has karidns-tools && [ -x "$R/usr/local/bin/karidns-zone" ] && ok "pkg add karidns-tools" || bad "karidns-tools was not installed" "$(tail -8 "$T/padd.out")"
+            padd "$PKG" && has karidns-webadmin && [ -x "$R/usr/local/sbin/karidns-webadmin" ] && ok "pkg add karidns-webadmin on top of it" || bad "karidns-webadmin was not installed beside karidns-tools" "$(tail -8 "$T/padd.out")"
+            pw -R "$R" usershow karidns-webadmin > /dev/null 2>&1 && ok "...with its user" || bad "the user karidns-webadmin was not made in the private root"
+            [ -n "$SPKG" ] && { padd "$SPKG"; { ! has karidns-sqlite3 && has karidns-tools; } && grep -qi 'conflict' "$T/padd.out" && ok "pkg add refuses a server package beside karidns-tools (the same files)" || bad "a server package beside karidns-tools was not refused for its files" "$(tail -8 "$T/padd.out")"; }
+            chflags -R noschg "$R"; rm -rf "$R" "$D"
+        fi
+    fi
+fi
 
 echo "-- the program in the installed layout"
 [ "$($NODE "$L/webadmin/bin/karidns-webadmin.js" --version 2>&1)" = "karidns-webadmin $(cat "$ROOT/VERSION")" ] && ok "--version" || bad "--version" "$($NODE "$L/webadmin/bin/karidns-webadmin.js" --version 2>&1)"
@@ -165,7 +248,8 @@ const raw = (method, p) => new Promise((resolve) => {
   req.end();
 });
 const walk = (d, rel = '') => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name), `${rel}/${e.name}`) : [`${rel}/${e.name}`]));
-const files = walk(dir);
+// (the page of mode = stateless is no part of a service with a database)
+const files = walk(dir).filter((f) => f !== '/fleet.html');
 let served = 0;
 for (const rel of files) {
   const r = await fetch(`${base}${rel === '/index.html' ? '/' : `/ui${rel}`}`);
@@ -187,7 +271,7 @@ const head = await fetch(`${base}/`, { method: 'HEAD' });
 if (head.status !== 200 || (await head.text()) !== '') bad.push('HEAD /');
 const post = await fetch(`${base}/`, { method: 'POST', body: '{}', headers: { 'Content-Type': 'application/json' } });
 if (post.status !== 405 || !/GET/.test(post.headers.get('allow') ?? '')) bad.push(`POST / is ${post.status}`);
-for (const p of ['/ui/nothing.js', '/nothing', '/etc/passwd', '/ui/', '/ui', '/ui/js/', '/ui/%2e%2e/%2e%2e/etc/passwd', '/ui/js/app.js%00', '/ui/..%2f..%2fetc%2fpasswd']) {
+for (const p of ['/ui/fleet.html', '/ui/nothing.js', '/nothing', '/etc/passwd', '/ui/', '/ui', '/ui/js/', '/ui/%2e%2e/%2e%2e/etc/passwd', '/ui/js/app.js%00', '/ui/..%2f..%2fetc%2fpasswd']) {
   const s = await raw('GET', p);
   if (s !== 404 && s !== 400) bad.push(`GET ${p} is ${s}`);
 }
@@ -196,7 +280,7 @@ if (rawTraversal !== 404) bad.push(`a path with .. is ${rawTraversal}`);
 console.log(bad.length === 0 ? `ok ${served}` : bad.join('; '));
 EOF
 GUI_OUT=$($NODE "$T/gui_probe.mjs" "http://127.0.0.1:$PORT" "$L/webadmin/ui" 2>&1)
-case "$GUI_OUT" in ok\ *) ok "the unpacked service answers GET / with the page and the policy of the GUI, serves all ${GUI_OUT#ok } files of webadmin/ui byte for byte, 304 for the entity tag, 405/404 for the rest" ;; *) bad "the web interface of the unpacked package" "$GUI_OUT" ;; esac
+case "$GUI_OUT" in ok\ *) ok "the unpacked service answers GET / with the page and the policy of the GUI, serves the ${GUI_OUT#ok } files of webadmin/ui byte for byte (all but the page of the stateless mode), 304 for the entity tag, 405/404 for the rest" ;; *) bad "the web interface of the unpacked package" "$GUI_OUT" ;; esac
 kill -TERM "$SRV" 2> /dev/null
 i=0; while [ $i -lt 100 ] && kill -0 "$SRV" 2> /dev/null; do sleep 0.1; i=$((i + 1)); done
 kill -0 "$SRV" 2> /dev/null && { bad "the server did not stop after SIGTERM"; kill -KILL "$SRV"; } || { wait "$SRV" 2> /dev/null; same "SIGTERM stops it with status 0" "$?" 0; }

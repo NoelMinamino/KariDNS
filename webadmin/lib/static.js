@@ -71,6 +71,13 @@ export function loadStatic(dir, { fsx = fs } = {}) {
   return files;
 }
 
+// the files for a service with a database: without the page of the other mode (stateless.js statelessUi), whose requests would all be 404 here
+export function databaseUi(dir) {
+  const files = loadStatic(dir);
+  files.delete('/fleet.html');
+  return files;
+}
+
 // 5.1: the headers of every file of the GUI.  The security headers of the API (nosniff, no-referrer, X-Frame-Options, HSTS on https) come from http.js for every answer;
 // these replace or add to them.  No inline script or style, no outside origin, no framing, no HTML-string sink (Trusted Types: none is allowed).
 export const GUI_HEADERS = Object.freeze({
