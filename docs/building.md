@@ -104,6 +104,8 @@ Every target has an `uninstall-...` twin; `make uninstall` is the twin of `make 
 ./configure --with-openssl=/usr/local/opt/openssl@3 CFLAGS="-g -O1"
 ```
 
+`packaging/freebsd/build_tools_pkg.sh [--db sqlite3|postgresql|both] [--no-build] [version] [output_dir]` (0.8) builds the FreeBSD package `karidns-tools`: `karidns-zone`, `karicheck` and their manual pages, for a host that runs `karidns-webadmin` without the server. It provides what `karidns-webadmin` requires, as the server packages with a database do; install one of them, not both.
+
 A package build (for example `packaging/freebsd/build_pkg.sh`) runs `./configure --march=none ...` instead of `MARCH_FLAGS=` on the `make` line.
 
 ## SEE ALSO

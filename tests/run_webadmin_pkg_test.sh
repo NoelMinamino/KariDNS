@@ -8,6 +8,8 @@
 #    server on a real port (login, /health, SIGTERM);
 # 4. as root: the rc script itself (onestart with another user and a program wrapper of the test, the directories it makes, both pid files, configtest, reload =
 #    SIGHUP reads the configuration again, onestop).
+# 5. karidns-tools (packaging/freebsd/build_tools_pkg.sh --no-build, 0.8): karidns-zone, karicheck and their two manual pages and nothing else, no node24, and it
+#    provides what karidns-webadmin requires.  It runs before part 3, so that a host without sqlite3(1) has it too.
 # SKIP (exit 0, with the reason) for the parts without FreeBSD's pkg, the node24 package, npm, the sqlite3 tool or the built karidns-zone / karicheck.
 # Environment: ZONE (default ./karidns-zone), KARICHECK (default ./karicheck).  Needs the network or the npm cache for `npm ci` (npm_config_prefer_offline is set).
 set -u
@@ -22,7 +24,7 @@ same() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (got '$2', wanted '$3')"
 done_() { echo; echo "=== run_webadmin_pkg_test: $FAILS failed, $PASS passed ==="; [ "$FAILS" = 0 ]; exit $?; }
 
 echo "-- the scripts"
-for f in packaging/freebsd/build_webadmin_pkg.sh packaging/freebsd/karidns-webadmin packaging/freebsd/rc.d/karidns_webadmin; do
+for f in packaging/freebsd/build_webadmin_pkg.sh packaging/freebsd/build_tools_pkg.sh packaging/freebsd/karidns-webadmin packaging/freebsd/rc.d/karidns_webadmin; do
     sh -n "$f" 2> /tmp/kwp_syntax.$$ && ok "$f parses" || bad "$f does not parse" "$(cat /tmp/kwp_syntax.$$)"
 done
 rm -f /tmp/kwp_syntax.$$
@@ -104,6 +106,36 @@ same "...all of mode 0444" "$(find "$L/webadmin/ui" -type f ! -perm 0444 | wc -l
 same "...in directories of mode 0755" "$(find "$L/webadmin/ui" -type d ! -perm 0755 | wc -l | tr -d ' ')" 0
 grep -q 'web interface' "$T/root/+MANIFEST" && ok "the description of the package names the web interface" || bad "the description does not name the web interface"
 cmp -s docs/karidns-webadmin-gui.md "$T/root/usr/local/share/doc/karidns/karidns-webadmin-gui.md" && cmp -s docs/karidns-webadmin-gui-checklist.md "$T/root/usr/local/share/doc/karidns/karidns-webadmin-gui-checklist.md" && ok "the user manual of the web interface and its checklist are the repository's" || bad "the manuals of the web interface differ"
+
+echo "-- karidns-tools, the package of the two programs for a host without the server"
+grep -q '^requires: \[ "karidns-zone", "karicheck" \]$' packaging/freebsd/MANIFEST.webadmin.in && ok "karidns-webadmin requires the provides karidns-zone and karicheck" || bad "MANIFEST.webadmin.in does not require karidns-zone and karicheck"
+sh packaging/freebsd/build_tools_pkg.sh --db none > /dev/null 2>&1; same "build_tools_pkg.sh refuses --db none" "$?" 2
+TDB=""
+[ -x "$ZONE" ] && [ -x "$KARICHECK" ] && case $("$ZONE" --version | sed -n 's/.*(drivers: \(.*\))$/\1/p') in
+    "sqlite3, postgresql"|"sqlite3 postgresql") TDB=both ;;
+    sqlite3) TDB=sqlite3 ;;
+    postgresql) TDB=postgresql ;;
+esac
+if [ -z "$TDB" ]; then
+    echo "SKIP: $ZONE (with a database driver) or $KARICHECK is not built: the package karidns-tools"
+else
+    cp "$ZONE" "$T/src/karidns-zone" && cp "$KARICHECK" "$T/src/karicheck" && cp man/karidns-zone.8 man/karicheck.8 "$T/src/man/"
+    if (cd "$T/src" && ALLOW_PORTS_OPENSSL=1 sh packaging/freebsd/build_tools_pkg.sh --db "$TDB" --no-build 9.9.9 "$T/out") > "$T/tools.out" 2>&1; then ok "build_tools_pkg.sh builds the package"; else bad "build_tools_pkg.sh failed" "$(tail -15 "$T/tools.out")"; fi
+    TPKG=$(ls "$T"/out/karidns-tools-9.9.9-*.pkg 2> /dev/null | head -1)
+    if [ -z "$TPKG" ]; then bad "no package file karidns-tools-<version>-<ABI>.pkg" "$(ls "$T/out")"; else
+        ok "...named karidns-tools-<version>-<ABI>.pkg"
+        same "it holds the two programs and their manual pages, no server, no loader, no service" "$(pkg info -l -F "$TPKG" 2> /dev/null | tail -n +2 | sed 's/^[[:space:]]*//' | sort | tr '\n' ' ')" \
+            "/usr/local/bin/karicheck /usr/local/bin/karidns-zone /usr/local/share/man/man8/karicheck.8.gz /usr/local/share/man/man8/karidns-zone.8.gz "
+        same "it provides what karidns-webadmin requires" "$(pkg query -F "$TPKG" '%y' | sort | tr '\n' ' ')" "karicheck karidns-zone "
+        pkg query -F "$TPKG" '%dn' > "$T/tools.deps"
+        grep -Eq '^(node|npm|karidns)' "$T/tools.deps" && bad "it depends on node or on another package of KariDNS" "$(cat "$T/tools.deps")" || ok "no dependency on node24 or on another package of KariDNS"
+        case $TDB in both|sqlite3) grep -qx sqlite3 "$T/tools.deps" && ok "it depends on sqlite3" || bad "no dependency on sqlite3" "$(cat "$T/tools.deps")" ;; esac
+        case $TDB in both|postgresql) grep -q '^postgresql[0-9]*-client$' "$T/tools.deps" && ok "it depends on postgresqlNN-client" || bad "no dependency on postgresqlNN-client" "$(cat "$T/tools.deps")" ;; esac
+        mkdir "$T/tools" && tar -xf "$TPKG" -C "$T/tools" 2> /dev/null
+        cmp -s "$ZONE" "$T/tools/usr/local/bin/karidns-zone" && cmp -s "$KARICHECK" "$T/tools/usr/local/bin/karicheck" && ok "the programs are the ones of the tree" || bad "a program in the package differs"
+        same "...of mode 0555" "$(stat -f %Lp "$T/tools/usr/local/bin/karidns-zone" "$T/tools/usr/local/bin/karicheck" | tr '\n' ' ')" "555 555 "
+    fi
+fi
 
 echo "-- the program in the installed layout"
 [ "$($NODE "$L/webadmin/bin/karidns-webadmin.js" --version 2>&1)" = "karidns-webadmin $(cat "$ROOT/VERSION")" ] && ok "--version" || bad "--version" "$($NODE "$L/webadmin/bin/karidns-webadmin.js" --version 2>&1)"

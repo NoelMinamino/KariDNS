@@ -8,8 +8,9 @@ set -e
 # karidns-signer (node/lib), the web interface (webadmin/ui), a wrapper in sbin, the rc script, a sample configuration, the manual page and the manuals,
 # staged with `make install-webadmin install-man-webadmin install-docs-webadmin DESTDIR=<stage>` (the Makefile is the one list of what goes where;
 # packaging/freebsd/pkg_files.sh makes the package list of the stage).  The package depends on node24 and creates the user and group karidns-webadmin.
-# It needs karidns-zone (from karidns-sqlite3, karidns-postgresql or karidns-db) and karicheck (from any server package): it `requires` both for pkg's
-# solver, and as `pkg add` of a file does not look at that, its pre-install script refuses to install without /usr/local/bin/karidns-zone and
+# It needs karidns-zone and karicheck: from karidns-tools (build_tools_pkg.sh: the two programs alone, for a host without the server) or from the server
+# package of the host (karidns-sqlite3, karidns-postgresql, karidns-db).  Each of the four provides both, and only one of them can be installed, so the
+# package does not depend on karidns-tools by name (it could not be installed beside a server then): it `requires` the two provides for pkg's solver, and as `pkg add` of a file does not look at that, its pre-install script refuses to install without /usr/local/bin/karidns-zone and
 # /usr/local/bin/karicheck.  The build host needs node24 and npm-node24.
 
 VERSION_ARG="${1:-}"; . packaging/version.sh   # the file VERSION when no number is given

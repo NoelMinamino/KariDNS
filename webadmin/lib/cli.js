@@ -11,6 +11,7 @@ import { openBackend, inspect, createAdmin, readOidcProviders, rotateTotpKey, ro
 import { loadKeyFile } from './crypto.js';
 import { WebhookWorker } from './webhooks.js';
 import * as S from './store.js';
+import { statelessMain } from './stateless.js';
 
 export { VERSION };
 export const DEFAULT_CONFIG = '/usr/local/etc/karidns/karidns-webadmin.conf';
@@ -18,6 +19,7 @@ export const DEFAULT_CONFIG = '/usr/local/etc/karidns/karidns-webadmin.conf';
 export const USAGE = `Usage: karidns-webadmin [-c config] [--check]
        karidns-webadmin [-c config] --create-admin NAME [--bootstrap-conninfo-file FILE]
        karidns-webadmin [-c config] --rotate-totp-key [--bootstrap-conninfo-file FILE]
+       karidns-webadmin [-c config] --stateless [--check | --create-admin NAME | --rotate-seal-key]
        karidns-webadmin --version | -h | --help
 
 The HTTP API of a KariDNS database (PostgreSQL or SQLite3): logins, users, groups and grants, the zones and their records, under /api/v1/.
@@ -31,6 +33,10 @@ Zone data is read from the database and exported by karidns-zone; who may see an
                                     running it again, and the service does not start while <totp-key-file>.new is there
       --bootstrap-conninfo-file F   PostgreSQL only: the connection of a role that row level security does not bind (the table owner), for --create-admin and
                                     --rotate-totp-key (which refuses a role that row level security binds)
+      --stateless                   as mode = stateless in the configuration: no database; several servers are watched and commanded, and the sealed list of them is kept by
+                                    the browser.  --create-admin then prints an operator file, which the sign-in asks for
+      --rotate-seal-key             mode = stateless only: a new seal-key-file, the old key kept as <seal-key-file>.old for the lists that are not sealed again yet;
+                                    every operator file made before ends
   -v, --version                     print the version
   -h, --help                        print this text
 
@@ -42,7 +48,7 @@ Examples:
   karidns-webadmin --rotate-totp-key -c /usr/local/etc/karidns/karidns-webadmin.conf
 `;
 
-// -> { config, check, help, version, createAdmin, rotate, bootstrap } or throws Error(usage message)
+// -> { config, check, help, version, createAdmin, rotate, bootstrap } (and stateless, rotateSeal when given) or throws Error(usage message)
 export function parseArgs(argv) {
   const o = { config: DEFAULT_CONFIG, check: false, help: false, version: false, createAdmin: undefined, rotate: false, bootstrap: undefined };
   for (let i = 0; i < argv.length; i++) {
@@ -56,11 +62,14 @@ export function parseArgs(argv) {
     else if (a === '--create-admin') o.createAdmin = need();
     else if (a === '--rotate-totp-key') o.rotate = true;
     else if (a === '--bootstrap-conninfo-file') o.bootstrap = need();
+    else if (a === '--stateless') o.stateless = true;
+    else if (a === '--rotate-seal-key') o.rotateSeal = true;
     else if (a === '-h' || a === '--help') o.help = true;
     else if (a === '-v' || a === '--version') o.version = true;
     else throw new Error(`unknown option ${JSON.stringify(a.slice(0, 40))}`);
   }
   if ([o.check, o.createAdmin !== undefined, o.rotate].filter(Boolean).length > 1) throw new Error('--check, --create-admin and --rotate-totp-key do not go together');
+  if (o.rotateSeal && (o.check || o.createAdmin !== undefined || o.rotate)) throw new Error('--rotate-seal-key goes alone');
   if (o.bootstrap !== undefined && o.createAdmin === undefined && !o.rotate) throw new Error('--bootstrap-conninfo-file is for --create-admin and --rotate-totp-key');
   return o;
 }
@@ -78,13 +87,22 @@ export async function main(argv, io = {}) {
   }
   if (opts.help) { stdout.write(USAGE); return 0; }
   if (opts.version) { stdout.write(`karidns-webadmin ${VERSION}\n`); return 0; }
+  const read = () => {
+    const c = d.loadConfig(opts.config);
+    if (opts.stateless) c.settings.mode = 'stateless';
+    return c;
+  };
   let config;
   try {
-    config = d.loadConfig(opts.config);
+    config = read();
+    const { mode } = config.settings;
+    if (mode === 'stateless' && (opts.rotate || opts.bootstrap)) throw new Error('--rotate-totp-key and --bootstrap-conninfo-file are for a service with a database');
+    if (mode !== 'stateless' && opts.rotateSeal) throw new Error('--rotate-seal-key is for mode = stateless');
   } catch (e) {
     stderr.write(`karidns-webadmin: ${e.message}\n`);
     return 1;
   }
+  if (config.settings.mode === 'stateless') return statelessMain({ config, opts, read, stdout, stderr, proc, d });
   const bad = validate(config);
 
   if (opts.createAdmin !== undefined || opts.rotate) {
@@ -215,11 +233,11 @@ export async function main(argv, io = {}) {
   const onTerm = () => { log.info('stopping'); stopping = true; resolveDone(0); };
   const onHup = () => {
     try {
-      const read = d.loadConfig(opts.config);
-      let problems = validate(read);
+      const fresh = read();
+      let problems = validate(fresh);
       if (problems.length) throw new Error(problems.join('; '));
       // (what needs a restart stays as it runs, and the log says so: gemini audit F-41)
-      const { config: next, changed } = keepRestartKeys(app.config, read);
+      const { config: next, changed } = keepRestartKeys(app.config, fresh);
       problems = validate(next);
       if (problems.length) throw new Error(problems.join('; '));
       const providers = d.readOidc(next);
