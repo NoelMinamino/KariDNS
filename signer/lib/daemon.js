@@ -293,6 +293,8 @@ export class Daemon {
           nextDue: nextDue({ minExpire, refresh: z.refresh, jitter: z.jitter, validity: z.validity, now, rand: this.rand }),
           durationMs: out.durationMs,
         });
+        await db.recordNotice(id, out.notice ?? null);
+        if (out.notice && db.noNotice) log.warn(`${job.zone}: the WebAdmin does not show the warning below: ${db.noNotice}`);
         log.info(`signed ${job.zone}: serial ${out.serial}, ${out.durationMs} ms${job.request ? `, request ${job.request.id} ${out.request?.state}` : ''}`);
         const odd = expireProblem({ raw: out.minExpire, now, refresh: z.refresh, validity: z.validity });
         if (odd) log.warn(`${job.zone}: ${odd}`);

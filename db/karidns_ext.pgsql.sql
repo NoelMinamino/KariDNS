@@ -459,6 +459,8 @@ CREATE TABLE IF NOT EXISTS karidns_signer_state (
 -- writer, which is when its transaction BEGAN: a writer that began before a signature and committed after it was missed; times are not compared any more.
 -- NULL (a row written before 0.7): the zone waits (it is signed once again).  Added by ALTER so that applying this file again gives a database made before 0.7 the column.
 ALTER TABLE karidns_signer_state ADD COLUMN IF NOT EXISTS signed_generation BIGINT NULL CHECK (signed_generation IS NULL OR signed_generation >= 0);
+-- last_warning (0.8): what the last signature has to say about the zone (the keys of a rollover), NULL: nothing.  The zone was signed: it is no last_error.
+ALTER TABLE karidns_signer_state ADD COLUMN IF NOT EXISTS last_warning TEXT NULL;
 CREATE INDEX IF NOT EXISTS karidns_signer_state_due_idx ON karidns_signer_state (next_due);
 
 -- The monitoring view of the signer (0.6.1, docs/karidns-signer.md "Monitoring"): one row per zone the signer keeps (X-KARIDNS-SIGNER = 1), with its state row (NULL

@@ -7,7 +7,7 @@
 # insecure delegations, and a record changes in every second run.  After each run:
 #   - sign has accepted its own zone, and so does verify --strict at that time (with a ZONEMD: its digest too)
 #   - each RRset has, for each algorithm of the DNSKEY RRset, an RRSIG that is valid at that time and names a key of the DNSKEY RRset (RFC 4035 section 2.2; read from the text by perl, not by our code)
-# and at the end of a rollover from one algorithm to another each RRset has one RRSIG, and none has expired.
+# and at the end of a rollover from one algorithm to another, and when a CSK has got a ZSK, each RRset has one RRSIG, and none has expired.
 # BIND's dnssec-verify has no such clock: the same steps are made with a second zone on the real clock, signed twice in each (the second time all signatures are due), for it (where it is installed).
 # The rollovers: ZSK pre-publish, KSK double signature, KSK + ZSK and CSK to KSK + ZSK of another algorithm (at once, key by key, with keys that are published only on the way), CSK to CSK (the same
 # and another algorithm), CSK to KSK + ZSK and back; with keys that have key tags of their own, and with keys that have the same one (tests/signzone/eqtag); NSEC, NSEC3, opt-out, ZONEMD.
@@ -97,7 +97,7 @@ sign1() {
     now=$1; iv=$2
     { printf '$ORIGIN %s.\n$TTL 300\n' $ZONE; export_; } > exp
     set --; for f in $ACT; do set -- "$@" "$(word $f 1)"; done; for f in $PUB; do set -- "$@" "$(word $f 0)"; done
-    rm -f in; "$NODE" "$T/signzone_rollover_keys.mjs" "$PIPE" exp in "$@" > how 2>log || { why="the signer refuses the keys: $(tail -5 log | tr '\n' ' ')"; return 1; }
+    rm -f in; "$NODE" "$T/signzone_rollover_keys.mjs" "$PIPE" exp in $now "$@" > how 2>log || { why="the signer refuses the keys: $(tail -5 log | tr '\n' ' ')"; return 1; }
     m=$(sed -n 1p how); recs $(sed -n 2p how) > recs
     "$SZ" sign -q -o $ZONE -f out -O full -d . -e now+864000 -i $iv -j 0 -N increment -R -u $OPT $m --now $now --keys-fd 3 in 3<recs >log 2>&1 || { why="sign $m: $(grep -v '^Zone\|^DNSSEC\|warning' log | head -2 | tr '\n' ' ')"; return 1; }
     RUNS=$((RUNS + 1)); m=${m%% *}
@@ -105,7 +105,7 @@ sign1() {
     why=$(perl check.pl $now < flat | head -2 | tr '\n' ' '); [ -z "$why" ] || return 1
     "$SZ" verify --strict $m --now $now -o $ZONE out >log 2>&1 || { why="verify: $(head -2 log | tr '\n' ' ')"; return 1; }
 }
-# roll NAME STEP...: a STEP is "ACTIVE KEYS | PUBLISHED ONLY"; END=1: a rollover from one algorithm to another
+# roll NAME STEP...: a STEP is "ACTIVE KEYS | PUBLISHED ONLY"; END=1: at its end each RRset has one signature
 roll() {
     name="$1${OPT:+ [$OPT]} every $DAYS d$([ $CHG = 0 ] && echo ', no names change')"; shift
     CASES=$((CASES + 1)); st=0; day=0; n=0
@@ -132,7 +132,7 @@ roll() {
     done
     if [ "${END:-}" = 1 ]; then
         end=$(perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime($ARGV[0]))' $((NOW0 + (day - DAYS) * 86400)))
-        for f in flat.end flat; do
+        for f in flat.end; do                                 # (not the zone on the real clock: it is signed anew when the TTL of the DNSKEY RRset has passed)
             why=$(awk -v t=$end -v f=$f '$4 == "RRSIG" { c[$1 " " $5]++; if (f == "flat.end" && $9 < t) x++ } END { for (i in c) if (c[i] > 1) { print i " has " c[i] " signatures"; break } if (x) print x " expired signatures" }' $f | tr '\n' ' ')
             [ -z "$why" ] || { fail "$name: after the end of the rollover: $why"; return; }
         done
@@ -160,6 +160,10 @@ own() {
     roll "KSK + ZSK $A to $B, the old keys published only, the ZSK first" "$KA $ZA |" "$KA $ZA $K2 $Z2 |" "$KA $K2 $Z2 | $ZA" "$K2 $Z2 | $KA $ZA" "$K2 $Z2 |"
     roll "CSK $A to KSK + ZSK $B" "$KA |" "$KA $K2 $Z2 |" "$K2 $Z2 |"
     roll "CSK $A to KSK + ZSK $B, key by key, the CSK published only" "$KA |" "$KA $K2 |" "$KA $K2 | $Z2" "$KA $K2 $Z2 |" "$K2 $Z2 | $KA" "$K2 $Z2 |"
+    roll "KSK + ZSK $A to $B, the old KSK published only, its ZSK active" "$KA $ZA |" "$KA $ZA $K2 $Z2 |" "$ZA $K2 $Z2 | $KA" "$K2 $Z2 |"
+    roll "CSK $A to KSK + ZSK $B, the ZSK published only until the CSK is deleted" "$KA |" "$KA $K2 | $Z2" "$K2 $Z2 |"
+    roll "CSK $A to KSK + ZSK $B, another ZSK when the CSK is deleted" "$KA |" "$KA $K2 $Z2 |" "$K2 $(v zb$B) |"
+    roll "CSK to KSK + ZSK ($A)" "$KA |" "$KA $ZA |"
     roll "CSK $A to CSK $B" "$KA |" "$KA $K2 |" "$K2 |"
     roll "KSK + ZSK $A to CSK $B" "$KA $ZA |" "$KA $ZA $K2 |" "$K2 |"
     END=

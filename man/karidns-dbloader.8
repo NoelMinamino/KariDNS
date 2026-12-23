@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-22" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-24" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -1167,6 +1167,12 @@ database made before 0.7 (the schema version stays 3). Apply it once, after
 IF NOT EXISTS\fR, so the extension file cannot do it and stay safe to apply
 again; on PostgreSQL \fBdb/karidns_ext.pgsql.sql\fR adds the column itself.
 .TP 8
+\fBdb/karidns_ext_last_warning.sqlite3.sql\fR
+SQLite3: adds the column \fBkaridns_signer_state.last_warning\fR to a database
+made before 0.8 (the schema version stays 3), in the same way: once, after
+\fBdb/karidns_ext.sqlite3.sql\fR; on PostgreSQL \fBdb/karidns_ext.pgsql.sql\fR
+adds it. Without it the warnings of \fBkaridns\-signer\fR are in its log only.
+.TP 8
 \fBdb/karidns_writer_role.pgsql.sql\fR
 PostgreSQL: the privileges of the role that \fBkaridns\-zone\fR imports with
 (\fBpsql \-v role=... \-v schema=...\fR). \fBSELECT, INSERT, UPDATE, DELETE\fR
@@ -1753,7 +1759,8 @@ WebAdmin's role may \fBINSERT\fR only the columns \fBdomain_id\fR, \fBkind\fR,
 \fBmin_expire\fR (the earliest RRSIG expiration of the zone, as \fBkaridns\-zone
 import \-\-signer\fR reports it), \fBnext_due\fR (when the signer wants to look
 at the zone again; indexed), \fBattempts\fR (failed runs since the last
-success), \fBlast_error\fR, \fBlast_duration_ms\fR, \fBsigned_generation\fR (the
+success), \fBlast_error\fR, \fBlast_warning\fR (0.8: what the signer has to say
+about a zone it did sign), \fBlast_duration_ms\fR, \fBsigned_generation\fR (the
 zone generation, \fBkaridns_zone_state.generation\fR, that the signature left,
 as \fBkaridns\-zone import \-\-signer\fR reads it in its transaction; NULL in a
 row of 0.6). Only the signer writes it.

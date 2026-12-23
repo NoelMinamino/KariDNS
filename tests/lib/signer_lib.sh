@@ -559,11 +559,13 @@ sg_roll_run() {     # ZONE LABEL: the zone is due, signed, exported
     sg_wait 60 "$1: $2" '[ "$(sg_state '$1' signed_serial)" != "'"$s0"'" ] && [ "$(sg_state '$1' attempts)" = 0 ]'
     sg_export $1
 }
+# the RRSIG rows of a zone with their ids, without those of the SOA and ZONEMD RRsets, which change in every run
+sg_sig_rows() { dbq "SELECT id || ' ' || name || ' ' || content FROM records WHERE type = 'RRSIG' AND content NOT LIKE 'SOA %' AND content NOT LIKE 'ZONEMD %' AND content NOT LIKE 'TYPE63 %' AND domain_id = (SELECT id FROM domains WHERE name = '$1') ORDER BY id"; }
 sg_phase_algorithm_change() {
     echo "== M: a CSK of algorithm 13 is replaced by a KSK and a ZSK of algorithm 15, names come and go"
     for z in roll.test rollopt.test; do
         zmd=; [ $z = roll.test ] && zmd="@ ZONEMD"
-        sg_newzone $z
+        sg_zone $z 1; sed 's/^\$TTL 300/$TTL 5/' "$T/z/$z.zone" > "$T/z/roll.part"; cat "$T/z/roll.part" > "$T/z/$z.zone"; sg_import $z "$T/z/$z.zone"     # (a TTL that the test can wait for)
         sg_request $z enable 13 csk nsec3
         sg_wait 60 "$z: signed with a CSK of algorithm 13" '[ "$(sg_req_state '$z')" = done ]'
         old=$(dbq "SELECT id FROM cryptokeys WHERE domain_id = (SELECT id FROM domains WHERE name = '$z')")
@@ -586,17 +588,31 @@ sg_phase_algorithm_change() {
         dbq "UPDATE cryptokeys SET active = $SG_FALSE WHERE id = $old" > /dev/null
         sg_roll_run $z "signed with the old CSK published only"
         sg_roll_algs $z "13 15" "@ SOA" "@ DNSKEY" "www A"
-        sg_has "$z: ...with a warning in the log" "$(grep "$z: no key of algorithm 13" "$SG_LOG" | tail -1)" 'go on signing until they are deleted'
+        # (the state row and the log line are written after the signature: waited for)
+        sg_wait 10 "$z: ...with a warning in the state (the WebAdmin shows it), which is no error" 'sg_state '$z' "coalesce(last_error, '"'-'"') || '"'|'"' || last_warning" | grep -q "^-|no key of algorithm 13 .* go on signing until they are deleted"'
+        sg_wait 10 "$z: ...and in the log" 'grep -q "'$z': no key of algorithm 13 .* go on signing until they are deleted" "$SG_LOG"'
         sg_verify $z
         dbq "DELETE FROM cryptokeys WHERE id = $old" > /dev/null
         sg_due_now $z
         sg_wait 60 "$z: signed after the CSK is removed (two DNSKEYs)" 'sg_try_export '$z'; [ "$(sg_ndnskey '$z')" = 2 ]'
+        sg_wait 10 "$z: the warning is gone" '[ "$(sg_state '$z' "coalesce(last_warning, '"'-'"')")" = - ]'
+        sleep 6                                                              # (the TTL of the DNSKEY RRset: until then the signatures of the KSK stay)
+        sg_roll_run $z "signed when the TTL of the DNSKEY RRset has passed"
         sg_verify $z split
         sg_eq "$z: the rollover has ended: no RRset has two signatures" "$(awk '{ for (i = 2; i < NF; i++) if ($i == "RRSIG") { print $1, $(i + 1); next } }' "$T/out/$z.zone" | sort | uniq -d | wc -l | tr -d ' ')" 0
         sg_roll_algs $z 15 "@ SOA" "@ DNSKEY" "www A" "n3 A"
-        www0=$(grep '^www RRSIG A ' "$T/out/$z.zone")
-        sg_roll_run $z "signed once more"
-        sg_eq "$z: ...and keeps its signatures (www A)" "$(grep '^www RRSIG A ' "$T/out/$z.zone")" "$www0"
+        # a run over a zone that has not changed writes the SOA, its signature (and those of the ZONEMD) and nothing else: also the signatures over the NSEC3 RRs of empty non-terminals stay
+        rows0=$(sg_sig_rows $z)
+        sg_roll_run $z "signed once more, nothing has changed"
+        sg_eq "$z: ...every other RRSIG row is the one it was ($(printf '%s\n' "$rows0" | wc -l | tr -d ' ') rows)" "$(sg_sig_rows $z)" "$rows0"
+        # a name with empty non-terminals of its own is taken out: the signatures over their NSEC3 RRs go, the zone is signed and verifies, and the next run changes nothing again
+        dbq "DELETE FROM records WHERE name = 'd3.e3.f.$z'" > /dev/null
+        sg_roll_run $z "signed without d3.e3.f"
+        sg_verify $z split
+        rows1=$(sg_sig_rows $z)
+        if [ "$(printf '%s\n' "$rows1" | wc -l)" -lt "$(printf '%s\n' "$rows0" | wc -l)" ]; then pass "$z: fewer RRSIG rows than before"; else fail "$z: no RRSIG row is gone"; fi
+        sg_roll_run $z "signed once more after that"
+        sg_eq "$z: ...every other RRSIG row is the one it was" "$(sg_sig_rows $z)" "$rows1"
         sg_eq "$z: no failure" "$(sg_state $z "attempts || '|' || coalesce(last_error, '-')")" "0|-"
     done
 }

@@ -482,6 +482,7 @@ export default {
   'dnssec.min-expire': 'First signature expires',
   'dnssec.attempts': 'Failed attempts in a row',
   'dnssec.last-error': 'Last error of the signer:',
+  'dnssec.last-warning': 'The zone is signed, but the signer warns:',
   'dnssec.in': 'in {span}',
   'dnssec.ago': '{span} ago',
   'dnssec.keys': 'Keys',

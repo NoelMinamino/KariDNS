@@ -283,7 +283,7 @@ test('S8: a person who is not a global master reads the settings and cannot chan
 // ---------------------------------------------------------------------------------------------------------------------------------- S13
 const DNSSEC = {
   zone: 'example.test.', signed: true, signer: true, presigned: false, nsec3param: '1 0 5 -', serial: 10, waiting_for_signer: true,
-  signer_state: { signed_at: '2026-11-08T00:00:00Z', signed_serial: 9, min_expire: '2026-11-12T04:00:00Z', next_due: '2026-11-08T23:00:00Z', attempts: 2, last_error: 'could not sign <b>x</b>\u0001' },
+  signer_state: { signed_at: '2026-11-08T00:00:00Z', signed_serial: 9, min_expire: '2026-11-12T04:00:00Z', next_due: '2026-11-08T23:00:00Z', attempts: 2, last_error: 'could not sign <b>x</b>\u0001', last_warning: 'no key of <b>algorithm 13</b> is active' },
   keys: [{ flags: 257, protocol: 3, algorithm: 13, key_tag: 12345, sep: true, zone_key: true, ttl: 3600 }, { flags: 256, protocol: 3, algorithm: 13, key_tag: 23456, sep: false, zone_key: true, ttl: 3600 }],
   ds: [{ key_tag: 12345, algorithm: 13, digest_type: 2, digest: 'AB12', text: '12345 13 2 AB12' }, { key_tag: 12345, algorithm: 13, digest_type: 4, digest: 'CD34', text: '12345 13 4 CD34' }],
   cryptokeys: [{ id: 1, flags: 257, active: true, published: true }],
@@ -303,6 +303,7 @@ test('S13: DNSSEC: signer state with the time left, keys with their tags, DS rec
   assert.match(t, /First signature expires.*(in|ago) .*(d|h|min)/);
   assert.match(t, /Failed attempts in a row2/);
   assert.match(t, /Last error of the signer: could not sign <b>x<\/b>\\001/);
+  assert.match(t, /The zone is signed, but the signer warns: no key of <b>algorithm 13<\/b> is active/);
   assert.equal(findAll(ui.root, (e) => e.tagName === 'B').length, 0);
   const keyRows = ui.qa('table')[0].querySelectorAll('tbody tr');
   assert.deepEqual(keyRows.map((r) => r.childNodes.map((c) => c.textContent)), [['12345', 'key signing key (SEP)', '13 ECDSAP256SHA256', '257', '3600'], ['23456', 'zone signing key', '13 ECDSAP256SHA256', '256', '3600']]);

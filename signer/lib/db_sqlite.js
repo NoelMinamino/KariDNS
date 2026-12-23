@@ -179,6 +179,9 @@ export class SqliteDb {
         throw new Error(`karidns_signer_state has no column signed_generation, or karidns_zone_state is missing, in ${this.file} (a database made before 0.7): `
           + 'apply db/karidns_ext.sqlite3.sql again, then db/karidns_ext_signed_generation.sqlite3.sql once');
       }
+      // 0.8: what there is to say about a zone that was signed (recordNotice()); without the column it is in the log only
+      this.noNotice = this.db.prepare("SELECT 1 FROM pragma_table_info('karidns_signer_state') WHERE name = 'last_warning'").get() !== undefined
+        ? null : 'karidns_signer_state has no column last_warning: apply db/karidns_ext_last_warning.sqlite3.sql once';
       this.db.exec(`PRAGMA busy_timeout = ${BUSY_SLICE_MS}`);
     } catch (e) {
       this.close();
@@ -295,6 +298,12 @@ export class SqliteDb {
           next_due = excluded.next_due, attempts = 0, last_error = NULL, last_duration_ms = excluded.last_duration_ms, signed_generation = excluded.signed_generation`)
         .run(id, s.signedAt, s.serial, s.minExpire, s.nextDue, s.durationMs, s.generation ?? null);
     });
+  }
+
+  // (as db_pg.js)
+  async recordNotice(id, text) {
+    if (this.noNotice) return;
+    await this.retry(() => { this.db.prepare('UPDATE karidns_signer_state SET last_warning = ? WHERE domain_id = ? AND last_warning IS NOT ?').run(text, id, text); });
   }
 
   // attempts + 1, the error, and the next time from the backoff for the new count; returns the new count

@@ -24,6 +24,9 @@ check (6). Section 6 also has the roll back.
   0.7). SQLite3: apply `db/karidns_ext.sqlite3.sql`, then `db/karidns_ext_key_algorithms.sqlite3.sql` with the `sqlite3` shell (once is enough; again does no
   harm; it stops at its first error, so a database another program holds is left as it was: stop the signer and the WebAdmin first), then
   `db/karidns_audit.sqlite3.sql`. The signer can use 18 only with OpenSSL 3.5 or later (FreeBSD 15.1); `karidns-signer --check` says whether it can.
+- **The signer's warnings** about a zone that it did sign (a key rollover that is not complete) are shown by the WebAdmin and its API: a new column `karidns_signer_state.last_warning`.
+  PostgreSQL gets it from `db/karidns_ext.pgsql.sql`; SQLite3: apply `db/karidns_ext_last_warning.sqlite3.sql` once after `db/karidns_ext.sqlite3.sql` (a second time it fails with
+  `duplicate column name` and changes nothing). Without it the signer works and has the warnings in its log only.
 - **ZONEMD is not written through the API** (WebAdmin, any zone, signed or not): a change set, an import, a new zone or a template with a ZONEMD (also `TYPE63`) is
   refused, and no policy lists it. Applying `db/karidns_ext.pgsql.sql` / `db/karidns_auth.sqlite3.sql` of 0.8 takes ZONEMD out of the policies that list it (the
   policy `all-types` of `karidns-webadmin --create-admin` does). A ZONEMD comes from `karidns-signer` (`zonemd`) or from a zone file (`karidns-zone import`).

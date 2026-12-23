@@ -438,8 +438,9 @@ export async function getZone(tx, schema, zone) {
   z.views = (await tx.all(`SELECT view_name FROM ${Z}karidns_domain_views WHERE domain_id = $1 ORDER BY view_name`, [z.id])).map((v) => v.view_name);
   const nsec3 = await tx.get(`SELECT content FROM ${Z}domainmetadata WHERE domain_id = $1 AND upper(kind) = 'NSEC3PARAM' ORDER BY id LIMIT 1`, [z.id]);
   z.nsec3param = nsec3 ? nsec3.content : null;
-  const ss = await tx.get(`SELECT signed_at, signed_serial, min_expire, next_due, attempts, last_error, last_duration_ms FROM ${Z}karidns_signer_state WHERE domain_id = $1`, [z.id]);
-  z.signer_state = ss ? { signed_at: toIso(ss.signed_at), signed_serial: ss.signed_serial, min_expire: toIso(ss.min_expire), next_due: toIso(ss.next_due), attempts: ss.attempts, last_error: ss.last_error ?? null, last_duration_ms: ss.last_duration_ms } : null;
+  // (*: a database of 0.7 has no last_warning)
+  const ss = await tx.get(`SELECT * FROM ${Z}karidns_signer_state WHERE domain_id = $1`, [z.id]);
+  z.signer_state = ss ? { signed_at: toIso(ss.signed_at), signed_serial: ss.signed_serial, min_expire: toIso(ss.min_expire), next_due: toIso(ss.next_due), attempts: ss.attempts, last_error: ss.last_error ?? null, last_warning: ss.last_warning ?? null, last_duration_ms: ss.last_duration_ms } : null;
   if (tx.dialect === 'pg') {
     const rr = await tx.get(`SELECT max(generation) AS g, max(requested_at) AS at FROM ${Z}karidns_reload_requests WHERE zone IS NULL OR lower(zone) IN ($1, $2)`, zoneNames(noDot(r.name).toLowerCase()));
     z.last_reload_request = rr && rr.g !== null ? { generation: rr.g, at: toIso(rr.at) } : null;
