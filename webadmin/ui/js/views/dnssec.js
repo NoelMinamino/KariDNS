@@ -53,7 +53,8 @@ export function dnssecView(ctx, { params }) {
       ].filter(Boolean);
       return h('section', { class: 'card', 'aria-labelledby': 'dnssec-title' }, h('h2', { id: 'dnssec-title' }, t('dnssec.title')),
         h('dl', null, rows.map(([k, v]) => [h('dt', null, k), h('dd', null, v)])),
-        st?.last_error ? h('div', { class: 'notice' }, h('strong', null, t('dnssec.last-error')), ' ', h('code', { class: 'pre' }, render(st.last_error))) : null);
+        st?.last_error ? h('div', { class: 'notice' }, h('strong', null, t('dnssec.last-error')), ' ', h('code', { class: 'pre' }, render(st.last_error))) : null,
+        st?.last_warning ? h('div', { class: 'notice' }, h('strong', null, t('dnssec.last-warning')), ' ', render(st.last_warning)) : null);
     }
 
     function keys(d) {

@@ -482,6 +482,7 @@ export default {
   'dnssec.min-expire': '最初に切れる署名',
   'dnssec.attempts': '連続した失敗の回数',
   'dnssec.last-error': 'signer の最後のエラー:',
+  'dnssec.last-warning': 'ゾーンは署名済みですが、signer から警告があります:',
   'dnssec.in': '{span} 後',
   'dnssec.ago': '{span} 前',
   'dnssec.keys': '鍵',

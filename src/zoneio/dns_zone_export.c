@@ -11,6 +11,7 @@
 #include "dns_zone_export.h"
 #include "dns_pdns_reader.h"
 #include "dns_zone_rows.h"
+#include "dns_presigned.h"
 #include "dns_zone_changes.h"
 
 struct zx_s {
@@ -177,7 +178,8 @@ typedef struct { char **v; size_t n, cap; bool oom; } zx_set_t;
 /* the signatures over the chain that stay (ZX_PLAIN_CHAIN) are not parsed into the zone (100,000 more records of arena for a zone of 100,000 names): their text is
  * collected here and written after the zone's own text */
 typedef struct { char *p; size_t n, cap; bool oom; } zx_text_t;
-typedef struct { pdns_zone_t *z; unsigned plain; zx_set_t names, orders; zx_text_t *sigs; } zx_feed_t;
+/* chained: the names of the rows that have an ordername (NSEC3: the names of the chain), for the empty non-terminals above them; n3: the NSEC3PARAM metadata of the zone, when it has one */
+typedef struct { pdns_zone_t *z; unsigned plain; zx_set_t names, orders, chained; presigned_n3param_t n3; bool has_n3; zx_text_t *sigs; } zx_feed_t;
 
 static void zx_text_add(zx_text_t *b, const char *s, size_t len) {
     if (b->oom) return;
@@ -242,9 +244,53 @@ static int zx_cb_collect(void *ud, int64_t did, const db_record_row_t *r) {
         size_t n = strlen(r->name);
         if (n > 1) n = dns_name_len_no_root(r->name, n);
         zx_set_add(&f->names, r->name, n);
+        if (f->has_n3 && r->ordername && r->ordername[0]) zx_set_add(&f->chained, r->name, n);
     }
     if (r->ordername && r->ordername[0]) zx_set_add(&f->orders, r->ordername, strlen(r->ordername));
-    return f->names.oom || f->orders.oom;
+    return f->names.oom || f->orders.oom || f->chained.oom;
+}
+
+static int zx_cb_n3(void *ud, const db_meta_row_t *m) {
+    zx_feed_t *f = ud;
+    const char *why = NULL;
+    if (m->kind && m->content && strcasecmp(m->kind, "NSEC3PARAM") == 0) f->has_n3 = presigned_parse_n3param(m->content, &f->n3, &why);
+    return 0;
+}
+
+/* names from their last octet on, a dot before every other octet: a name, then the names below it, then the next name of its level */
+static int zx_rev_cmp(const void *a, const void *b) {
+    const char *x = *(char *const *)a, *y = *(char *const *)b;
+    size_t i = strlen(x), j = strlen(y);
+    while (i > 0 && j > 0) {
+        const unsigned char p = x[i - 1] == '.' ? 0 : (unsigned char)x[i - 1], q = y[j - 1] == '.' ? 0 : (unsigned char)y[j - 1];
+        if (p != q) return p < q ? -1 : 1;
+        i--;
+        j--;
+    }
+    return i == j ? 0 : i < j ? -1 : 1;
+}
+
+/* RFC 5155 section 7.1: an empty non-terminal has an NSEC3 RR too.  No row says so (PowerDNS's layout may have a row for it, karidns-zone import writes none): the hashes of the empty non-terminals above
+ * the names of the chain join the ordernames, so that the signatures over their NSEC3 RRs stay like the others.  The names are sorted so that the parents a name shares with the one before it are the
+ * parents of both: each empty non-terminal is hashed once.  (A name with an escape is left out: the signature is made anew.) */
+static void zx_add_ents(zx_feed_t *f, const char *apex) {
+    size_t al = strlen(apex);
+    if (al > 0) al = dns_name_len_no_root(apex, al);
+    if (al == 1 && apex[0] == '.') al = 0;
+    qsort(f->chained.v, f->chained.n, sizeof(char *), zx_rev_cmp);
+    const char *prev = "";
+    for (size_t i = 0; i < f->chained.n && !f->orders.oom; i++) {
+        const char *name = f->chained.v[i];
+        if (strchr(name, '\\')) continue;
+        const size_t pl = strlen(prev);
+        for (const char *p = strchr(name, '.'); p && strlen(p + 1) > al; p = strchr(p + 1, '.')) {
+            const size_t l = strlen(p + 1);
+            if (pl >= l && strcmp(prev + pl - l, p + 1) == 0 && (pl == l || prev[pl - l - 1] == '.')) break;
+            char abs[300], hash[33];
+            if (snprintf(abs, sizeof(abs), "%s.", p + 1) < (int)sizeof(abs) && presigned_nsec3_hash(abs, &f->n3, hash)) zx_set_add(&f->orders, hash, strlen(hash));
+        }
+        prev = name;
+    }
 }
 
 /* ZX_PLAIN_CHAIN: the chain types (the rows of the chain itself: PowerDNS's layout has none, the reader rebuilds them from ordername).  The RRSIG rows over the
@@ -267,7 +313,7 @@ static bool zx_covers_chain(const db_record_row_t *r, char *w, size_t cap) {
     return zx_chain_type(w);
 }
 
-/* an RRSIG over a chain record stays when its owner is still in the chain: NSEC3 the hash is the ordername of a row, NSEC the owner is a name of the zone, NSEC3PARAM
+/* an RRSIG over a chain record stays when its owner is still in the chain: NSEC3 the hash is the ordername of a row or that of an empty non-terminal (zx_add_ents()), NSEC the owner is a name of the zone, NSEC3PARAM
  * (at the apex) always */
 static bool zx_chain_sig_kept(const zx_feed_t *f, const db_record_row_t *r, const char *covered) {
     if (strcasecmp(covered, "NSEC3PARAM") == 0 || strcasecmp(covered, "TYPE51") == 0) return true;
@@ -378,11 +424,17 @@ static int zx_read_zone_x(const db_driver_t *d, db_conn_t *c, bool has_ext, cons
     *out = NULL;
     pdns_zone_t *z = pdns_zone_new(name, opts ? opts : &zero);
     if (!z) return ZX_READ_OOM;
-    zx_feed_t feed = { z, plain, {0}, {0}, sigs };
+    zx_feed_t feed;
+    memset(&feed, 0, sizeof(feed));
+    feed.z = z;
+    feed.plain = plain;
+    feed.sigs = sigs;
     int rc = 0;
     if (plain == ZX_PLAIN_CHAIN) {
-        rc = d->scan_records(c, &id, zx_cb_collect, &feed);
-        if (feed.names.oom || feed.orders.oom) rc = DB_ERR_UNAVAILABLE;
+        rc = d->scan_metadata(c, &id, zx_cb_n3, &feed);
+        if (rc == 0) rc = d->scan_records(c, &id, zx_cb_collect, &feed);
+        if (rc == 0 && feed.has_n3) zx_add_ents(&feed, name);
+        if (feed.names.oom || feed.orders.oom || feed.chained.oom) rc = DB_ERR_UNAVAILABLE;
         qsort(feed.names.v, feed.names.n, sizeof(char *), zx_set_cmp);
         qsort(feed.orders.v, feed.orders.n, sizeof(char *), zx_set_cmp);
     }
@@ -398,6 +450,7 @@ static int zx_read_zone_x(const db_driver_t *d, db_conn_t *c, bool has_ext, cons
     if (has_keys) *has_keys = kq.has;
     zx_set_free(&feed.names);
     zx_set_free(&feed.orders);
+    zx_set_free(&feed.chained);
     if (rc != 0 && rc != DB_STOPPED) {
         pdns_zone_free(z);
         return ZX_READ_DB;

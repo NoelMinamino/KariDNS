@@ -31,6 +31,8 @@
 /* BIND 9.20 dnssec-signzone refuses -H above 50 ("NSEC3 iterations too big", measured); RFC 9276 section 3.1 says 0 */
 #define ZS_NSEC3_MAX_ITERATIONS 50
 
+enum { ZS_PLACE_NONE = 0, ZS_PLACE_KSK, ZS_PLACE_ZSK };
+
 typedef struct {
     EVP_PKEY *pkey;            /* the private key (not owned); NULL: a published key without a private part */
     EVP_PKEY *pub;             /* the public key made from dnskey (owned: zs_key_clear()) */
@@ -40,6 +42,7 @@ typedef struct {
     bool active;               /* signs */
     bool inactive;             /* its timing metadata say it is no longer active (BIND dns_dnssec_keyactive() false): -Q drops its signatures */
     bool ksk_forced;           /* named with -k: a key-signing key whatever its flags say (BIND) */
+    uint8_t place;             /* ZS_PLACE_*: the role of the key whose place in the key list it took (zs_key_replace()): it counts instead of the SEP flag */
     bool published;            /* in the DNSKEY RRset (an active key is published too) */
     uint8_t dnskey[DNSSEC_DNSKEY_RDATA_MAX];
     size_t dnskey_len;
@@ -52,6 +55,10 @@ typedef struct {
 bool zs_key_init(zs_key_t *k, EVP_PKEY *priv, uint8_t alg, uint16_t flags, const uint8_t *dnskey, size_t dnskey_len, bool active, bool published,
                  char *err, size_t errlen);
 void zs_key_clear(zs_key_t *k);
+/* BIND 9.20 dnssec-signzone loadexplicitkeys(): a key named that has the algorithm and the key tag of a key of the key list takes its place there: the key is the new one, whether it is a
+ * key-signing key stays what the place had.  -k is another thing: it makes any place a key-signing one, and a key that is named without it hands on no role of its own (a key that took the
+ * place of a key named before it, and then that of a key of the zone, has the role of the key of the zone).  Sets the role of nk; the caller puts it in the place of old. */
+void zs_key_replace(zs_key_t *nk, const zs_key_t *old);
 
 /* BIND 9.20 dnssec-signzone: DEFAULT: the zone-signing keys sign every RRset and the key-signing keys sign the DNSKEY, CDS and CDNSKEY RRsets as well (a key-signing key is a key with the SEP flag or one named with -k); SPLIT (-x): the DNSKEY / CDS / CDNSKEY RRsets are signed by the
  * key-signing keys only (by a zone-signing key when no key-signing key of the algorithm exists); CSK (-z): the SEP flag is ignored, every key signs every RRset */
@@ -76,6 +83,9 @@ typedef struct {
     /* BIND 9.20 dnssec-signzone main() reads the keys of the DNSKEY RRset with their private keys (loadzonekeys(), keyload) before the keys named when no key is an argument
      * (only -k keys) or with -S: then they sign with the keys named (a key named that is one of them takes its place).  nkeys 0 is that too */
     bool zone_keys_first;
+    /* The keys named are told apart by the keys themselves: two of them, or one of them and a key of the zone, may have the same algorithm and key tag (RFC 4034 appendix B), and each signs.
+     * false: they are key files, which BIND 9.20 tells apart by algorithm and key tag: a key named takes the place of a key of the zone with its key tag (zs_key_replace()) */
+    bool keys_distinct;
     /* A key named that could not be read (BIND loadexplicitkeys(): fatal): the error of the run, at the point BIND reports it (after the keys of the DNSKEY RRset when they come first) */
     const char *key_error;
     zs_keyload_t keyload;

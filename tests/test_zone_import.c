@@ -34,6 +34,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 
+#include "dns_presigned.h"
 #include "dns_zone_changes.h"
 #include "dns_zone_import.h"
 #include "dns_zone_export.h"
@@ -2064,6 +2065,44 @@ static void t_export_signer(void) {
         free(chainless);
     }
     be_exec("DELETE FROM records WHERE name IN ('gone.example.test', 'fphivg4u4kqm6nlhk25bhvuatq4bngu1.example.test')");
+    /* the signatures over the NSEC3 RRs of empty non-terminals (RFC 5155 section 7.1: they are in the chain; karidns-zone import writes no row for them) stay while a name of the chain is below them */
+    {
+        static const struct { const char *name; bool row, kept; } n3[] = {
+            { "a.b.c.ent.example.test.", true, true }, { "x.b.c.ent.example.test.", true, true }, { "deep.er.b-c.ent.example.test.", true, true },
+            { "b.c.ent.example.test.", false, true }, { "c.ent.example.test.", false, true }, { "ent.example.test.", false, true }, { "er.b-c.ent.example.test.", false, true }, { "b-c.ent.example.test.", false, true },
+            { "gone.ent.example.test.", false, false }, { "b.c.example.test.", false, false }, { "c.b.ent.example.test.", false, false }, { "test.", false, false },
+        };
+        presigned_n3param_t np;
+        const char *why = NULL;
+        char q[700], h[33];
+        CHECK(presigned_parse_n3param("1 0 2 abcd", &np, &why));
+        be_exec("DELETE FROM domainmetadata WHERE kind = 'NSEC3PARAM'");
+        be_exec("INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'NSEC3PARAM', '1 0 2 abcd' FROM domains WHERE name = 'example.test'");
+        for (size_t i = 0; i < sizeof(n3) / sizeof(n3[0]); i++) {
+            CHECK(presigned_nsec3_hash(n3[i].name, &np, h));
+            if (n3[i].row) {
+                snprintf(q, sizeof(q), "INSERT INTO records (domain_id, name, type, content, ttl, ordername) SELECT id, '%.*s', 'A', '192.0.2.1', 3600, '%s' FROM domains WHERE name = 'example.test'", (int)strlen(n3[i].name) - 1, n3[i].name, h);
+                be_exec(q);
+            }
+            snprintf(q, sizeof(q), "INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, '%s.example.test', 'RRSIG', 'NSEC3 8 3 3600 20300601000000 20200101000000 1 example.test. AAAA', 3600 FROM domains WHERE name = 'example.test'", h);
+            be_exec(q);
+        }
+        chainless = do_export_ex("example.test", ZX_PLAIN_CHAIN);
+        CHECK(chainless != NULL);
+        for (size_t i = 0; chainless && i < sizeof(n3) / sizeof(n3[0]); i++) {
+            CHECK(presigned_nsec3_hash(n3[i].name, &np, h));
+            CHECK_MSG((strstr(chainless, h) != NULL) == n3[i].kept, "%s", n3[i].name);
+        }
+        free(chainless);
+        /* the names below them are gone: so are the signatures */
+        be_exec("DELETE FROM records WHERE name LIKE '%.b.c.ent.example.test'");
+        chainless = do_export_ex("example.test", ZX_PLAIN_CHAIN);
+        CHECK(chainless != NULL && presigned_nsec3_hash("c.ent.example.test.", &np, h) && strstr(chainless, h) == NULL);
+        CHECK(chainless != NULL && presigned_nsec3_hash("b-c.ent.example.test.", &np, h) && strstr(chainless, h) != NULL);
+        free(chainless);
+        be_exec("DELETE FROM records WHERE name LIKE '%.ent.example.test' OR content LIKE 'NSEC3 8 3 3600 20300601000000 %'");
+        be_exec("DELETE FROM domainmetadata WHERE kind = 'NSEC3PARAM'");
+    }
     /* a kept signature line is written only for an owner the master-file reader takes as a name: not one that starts with '$' (a directive), not one with a
      * control octet (an RRSIG over NSEC3PARAM is kept whatever its owner, so these reach the line writer) */
     be_exec("INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, '$x.example.test', 'RRSIG', 'NSEC3PARAM 8 2 3600 20300601000000 20200101000000 1 example.test. AAAA', 3600 FROM domains WHERE name = 'example.test'");

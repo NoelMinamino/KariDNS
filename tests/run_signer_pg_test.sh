@@ -90,7 +90,15 @@ SG_DBCONF="database = pg
 conninfo-file = $T/ci_sg
 schema = public"
 sg_make_tools
-SG_ZONES="[zone fast.test]
+SG_ZONES="[zone roll.test]
+zonemd = sha384
+[zone rollopt.test]
+nsec3-opt-out = yes
+[zone fast.test]
+validity = 60
+refresh = 20
+jitter = 5
+[zone twinfast.test]
 validity = 60
 refresh = 20
 jitter = 5
@@ -134,6 +142,8 @@ sg_phase_served
 sg_phase_resign
 sg_phase_variants
 sg_phase_powerdns_key
+sg_phase_equal_tags
+sg_phase_algorithm_change
 sg_phase_broken_key
 sg_phase_signals
 sg_phase_zonemd

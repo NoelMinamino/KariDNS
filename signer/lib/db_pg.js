@@ -75,6 +75,10 @@ export class PgDb {
     if (g.rows[0]?.ok !== true) {
       throw new Error(`karidns_signer_state has no column signed_generation, or karidns_zone_state is missing (a database made before 0.7): apply db/karidns_ext.pgsql.sql again${this.schema ? ` in the schema ${this.schema}` : ''}`);
     }
+    // 0.8: what there is to say about a zone that was signed (recordNotice()); without the column it is in the log only
+    const w = await this.c.query(`SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('karidns_signer_state') AND attname = 'last_warning'
+      AND attnum > 0 AND NOT attisdropped) AS ok`);
+    this.noNotice = w.rows[0]?.ok === true ? null : 'karidns_signer_state has no column last_warning: apply db/karidns_ext.pgsql.sql again';
     this.l.on('notification', () => this.wake());
     await this.l.query('LISTEN karidns_changes');
   }
@@ -207,6 +211,11 @@ export class PgDb {
       ON CONFLICT (domain_id) DO UPDATE SET signed_at = excluded.signed_at, signed_serial = excluded.signed_serial, min_expire = excluded.min_expire,
         next_due = excluded.next_due, attempts = 0, last_error = NULL, last_duration_ms = excluded.last_duration_ms, signed_generation = excluded.signed_generation`,
     [id, s.serial, s.minExpire, s.nextDue, s.durationMs, s.generation ?? null]);
+  }
+
+  // what the last signature has to say about the zone (null: nothing); the WebAdmin shows it.  A zone that was signed: no last_error
+  async recordNotice(id, text) {
+    if (!this.noNotice) await this.query('UPDATE karidns_signer_state SET last_warning = $2 WHERE domain_id = $1 AND last_warning IS DISTINCT FROM $2', [id, text]);
   }
 
   // attempts + 1, the error, and the next time from the backoff for the new count; returns the count.  One statement (review W1-L2, 0.7): the advisory lock of the

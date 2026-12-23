@@ -52,6 +52,12 @@ test('open: schema, the tables are checked, LISTEN karidns_changes on a connecti
   assert.equal(last(listener)[0], 'LISTEN karidns_changes');
   // 0.7: the column signed_generation (and karidns_zone_state) are looked for
   assert.ok(main.log.some(([t]) => /attname = 'signed_generation'/.test(t) && /to_regclass\('karidns_zone_state'\) IS NOT NULL/.test(t)));
+  // 0.8: the column last_warning: without it the signer works and says what to apply
+  assert.equal(db.noNotice, null);
+  const old = await open(undefined, (text) => (/last_warning/.test(text) ? { rows: [{ ok: false }] } : /to_regclass/.test(text) ? { rows: [{ ok: true }] } : { rows: [] }));
+  assert.match(old.db.noNotice, /no column last_warning: apply db\/karidns_ext\.pgsql\.sql again/);
+  await old.db.recordNotice(2, 'careful');
+  assert.equal(old.main.log.length, 0);
   const t = await open(undefined);
   assert.ok(!FakeClient.all.some((c) => c.log.some(([q]) => /search_path/.test(q))));
   void t;
@@ -189,6 +195,8 @@ test('key requests and state', async () => {
   assert.deepEqual(last(main)[1], [2, 6, 99, 50, 7, 42]);
   assert.match(last(main)[0], /last_duration_ms, signed_generation\) VALUES \(.*, \$5, \$6::bigint\)/);
   assert.match(last(main)[0], /last_duration_ms = excluded\.last_duration_ms, signed_generation = excluded\.signed_generation$/);
+  await db.recordNotice(2, 'careful');
+  assert.deepEqual(last(main), ['UPDATE karidns_signer_state SET last_warning = $2 WHERE domain_id = $1 AND last_warning IS DISTINCT FROM $2', [2, 'careful']]);
   await db.dropState(2);
   assert.deepEqual(last(main), ['DELETE FROM karidns_signer_state WHERE domain_id = $1', [2]]);
 });

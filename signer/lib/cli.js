@@ -109,8 +109,40 @@ export async function signerPolicyProblem(settings, conn, { importPg = () => imp
   }
 }
 
+// 0.8: is the column karidns_signer_state.last_warning there (the warnings of a signature, which the WebAdmin shows)?  -> the warning that names the file to apply, or null: it is, or the
+// database cannot be asked (the start, and signerPolicyProblem(), say why).  Nothing is written, and the lock of the signer is not taken.
+export async function noticeColumnWarning(settings, conn, { importPg = () => import('pg'), importSqlite = loadSqlite } = {}) {
+  const missing = (file) => `karidns_signer_state has no column last_warning: the signer works, but the WebAdmin does not show its warnings; apply ${file}, then restart the signer`;
+  if (settings.database !== 'pg') {
+    let db = null;
+    try {
+      db = new (await importSqlite()).DatabaseSync(settings['sqlite-file'], { readOnly: true });
+      const columns = db.prepare("SELECT name FROM pragma_table_info('karidns_signer_state')").all().map((r) => r.name);
+      return columns.length === 0 || columns.includes('last_warning') ? null : missing('db/karidns_ext_last_warning.sqlite3.sql once');
+    } catch {
+      return null;
+    } finally {
+      db?.close();
+    }
+  }
+  const pg = await importPg();
+  const c = new (pg.Client ?? pg.default.Client)({ connectionTimeoutMillis: 10000, query_timeout: 30000, ...conn });
+  c.on?.('error', () => {});
+  try {
+    await c.connect();
+    if (settings.schema) await c.query(`SET search_path TO "${settings.schema}"`);
+    const r = (await c.query(`SELECT to_regclass('karidns_signer_state') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pg_attribute
+      WHERE attrelid = to_regclass('karidns_signer_state') AND attname = 'last_warning' AND attnum > 0 AND NOT attisdropped) AS missing`)).rows[0];
+    return r?.missing === true ? missing('db/karidns_ext.pgsql.sql again') : null;
+  } catch {
+    return null;
+  } finally {
+    await c.end().catch(() => {});
+  }
+}
+
 // --check: the permissions of the files and the tools' versions, and (PostgreSQL) the policies of the signer's role.  Returns { problems, notes, warnings }.
-export async function checkSetup(config, { run = runChild, st = {}, nodeVersion = process.versions.node, readPrivate = readPrivateFile, pgPolicy = signerPolicyProblem } = {}) {
+export async function checkSetup(config, { run = runChild, st = {}, nodeVersion = process.versions.node, readPrivate = readPrivateFile, pgPolicy = signerPolicyProblem, noticeColumn = noticeColumnWarning } = {}) {
   const s = config.settings;
   const problems = validate(config);
   const notes = [];
@@ -137,6 +169,8 @@ export async function checkSetup(config, { run = runChild, st = {}, nodeVersion 
         if (r?.problem) problems.push(r.problem);
         else if (r?.warning) warnings.push(r.warning);
         else notes.push(r?.note ?? 'the policies of the signer\'s role on records: fine (ZONEMD included)');
+        const n = await noticeColumn(s, conn);
+        if (n) warnings.push(n);
       }
     }
   } else {
@@ -147,6 +181,8 @@ export async function checkSetup(config, { run = runChild, st = {}, nodeVersion 
       const p = sqliteModeProblem(s['sqlite-file'], st.sqlite);
       if (p) problems.push(p);
       else notes.push(`sqlite-file ${s['sqlite-file']}: fine`);
+      const n = await noticeColumn(s, null);
+      if (n) warnings.push(n);
     } catch (e) {
       problems.push(`sqlite-file ${s['sqlite-file']}: ${e.code ?? e.message}`);
     }

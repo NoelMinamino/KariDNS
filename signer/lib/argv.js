@@ -79,11 +79,11 @@ export function parseNsec3param(text) {
 // carries the signatures over the NSEC / NSEC3 chain (karidns-zone export --signer keeps them), and -u builds the chain again from the parameters given here (so a new
 // salt, opt-out or NSEC <-> NSEC3 takes effect; without -u a chain with a different salt is refused) while keeping every signature that still verifies; the rows that
 // come out equal are then not written again by import --signer.  mode: 'csk' (-z: the KSK-flag keys sign everything) or 'split' (-x: only the KSKs sign the DNSKEY
-// RRset); nsec3: null (NSEC) or { salt, iterations, optOut }.  -i is refresh + jitter, so that the run which the scheduler places up to `jitter` before the refresh
+// RRset); anew: --no-reuse, no signature of the input is kept; nsec3: null (NSEC) or { salt, iterations, optOut }.  -i is refresh + jitter, so that the run which the scheduler places up to `jitter` before the refresh
 // point re-signs the signatures that are due (scheduler.js); -R drops the signatures of keys that are gone from the zone (a retired key, still published, keeps the
 // signatures it made until they expire; -Q would drop them but also those of keys whose files carry no timing metadata, and signs everything again every run).
 // The keys come on descriptor 3 (--keys-fd 3: keys named, as key files on the command line were).  zonemd: 'off', 'sha384' or 'sha512' (RFC 8976; G1-D3).
-export function signzoneArgv({ zone, dir, inFile, outFile, validity, refresh, jitter, verify, mode, nsec3, zonemd = 'off' }) {
+export function signzoneArgv({ zone, dir, inFile, outFile, validity, refresh, jitter, verify, mode, nsec3, zonemd = 'off', anew = false }) {
   for (const n of [validity, refresh, jitter]) if (!Number.isInteger(n) || n < 0) throw new Error('bad signature timing');
   const a = ['sign', '-q', '-o', canonicalZone(zone), '-f', outFile, '-O', 'full', '-K', dir, '-d', dir,
     '-e', `now+${validity}`, '-i', String(refresh + jitter), '-j', String(jitter), '-N', 'increment', '-R', '-u'];
@@ -96,6 +96,7 @@ export function signzoneArgv({ zone, dir, inFile, outFile, validity, refresh, ji
   if (mode === 'csk') a.push('-z');
   else if (mode === 'split') a.push('-x');
   else throw new Error(`unknown signing mode ${mode}`);
+  if (anew) a.push('--no-reuse');
   if (zonemd === 'sha384' || zonemd === 'sha512') a.push('--zonemd', zonemd);
   else if (zonemd !== 'off') throw new Error(`unknown zonemd ${zonemd}`);
   a.push('--keys-fd', '3', inFile);

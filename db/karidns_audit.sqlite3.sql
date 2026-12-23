@@ -79,7 +79,8 @@ CREATE TABLE IF NOT EXISTS karidns_signer_state (
   attempts         INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   last_error       TEXT NULL,
   last_duration_ms INTEGER NULL CHECK (last_duration_ms IS NULL OR last_duration_ms >= 0),
-  signed_generation INTEGER NULL CHECK (signed_generation IS NULL OR signed_generation >= 0)
+  signed_generation INTEGER NULL CHECK (signed_generation IS NULL OR signed_generation >= 0),
+  last_warning     TEXT NULL
 );
 CREATE INDEX IF NOT EXISTS karidns_signer_state_due_idx ON karidns_signer_state (next_due);
 
@@ -344,8 +345,8 @@ BEGIN
           NULL);
 END;
 
--- karidns_signer_state (without signed_generation, 0.7: a database made before 0.7 has that column only after
--- db/karidns_ext_signed_generation.sqlite3.sql, and a trigger that names a missing column would make every write of the signer fail)
+-- karidns_signer_state (without signed_generation, 0.7, and last_warning, 0.8: a database made before 0.7 has that column only after
+-- db/karidns_ext_signed_generation.sqlite3.sql (last_warning: db/karidns_ext_last_warning.sqlite3.sql), and a trigger that names a missing column would make every write of the signer fail)
 DROP TRIGGER IF EXISTS karidns_audit_karidns_signer_state_ins;
 CREATE TRIGGER karidns_audit_karidns_signer_state_ins AFTER INSERT ON karidns_signer_state
 BEGIN
