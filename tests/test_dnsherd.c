@@ -765,16 +765,17 @@ static void test_loop(void) {
     hd_loop_free(NULL);
 }
 
-/* answers every query twice: first with a wrong ID, then with QR set */
-typedef struct { dq_sock_t s; atomic_bool stop; } echo_t;
+/* answers every query twice: first with a wrong ID, then with QR set.  It stops once for pause_us, as a loaded host does with it */
+typedef struct { dq_sock_t s; atomic_bool stop; unsigned pause_us; } echo_t;
 static void *echo_main(void *arg) {
     echo_t *e = arg;
-    while (!atomic_load(&e->stop)) {
+    for (unsigned k = 0; !atomic_load(&e->stop); ) {
         uint8_t b[600];
         struct sockaddr_storage a;
         socklen_t al = sizeof a;
         ssize_t n = recvfrom(e->s, b, sizeof b, 0, (struct sockaddr *)&a, &al);
         if (n < 12) { dq_sleep_us(200); continue; }
+        if (++k == 20 && e->pause_us) dq_sleep_us(e->pause_us);
         b[2] |= 0x80;
         for (int i = 0; i < 2; i++) {
             b[0] ^= 1;
@@ -794,11 +795,12 @@ static void test_worker(void) {
     in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     e.s = socket(AF_INET, SOCK_DGRAM, 0);
     atomic_init(&e.stop, false);
+    e.pause_us = 150000;   /* (every lookup becomes due in this time) */
     CHECK(bind(e.s, (struct sockaddr *)&in, sizeof in) == 0 && getsockname(e.s, (struct sockaddr *)&in, &il) == 0 && dq_sock_nonblock(e.s) == 0);
     pthread_t th;
     CHECK(pthread_create(&th, NULL, echo_main, &e) == 0);
     snprintf(srv, sizeof srv, "127.0.0.1:%d", ntohs(in.sin_port));
-    CHECK(PARSE("-s", srv, "-n", "a.test", "-N", "300", "-Q", "3000", "-c", "20", "--forwarders", "0.5", "--bind-addr", "127.0.0.1", "--do", "0.5", "--cd", "0.5", "--seed", "9") == 0);
+    CHECK(PARSE("-s", srv, "-n", "a.test", "-N", "100", "-Q", "1000", "-t", "10", "-c", "20", "--forwarders", "0.5", "--bind-addr", "127.0.0.1", "--do", "0.5", "--cd", "0.5", "--seed", "9") == 0);
     hd_names_t names;
     memset(&names, 0, sizeof names);
     hd_run_t r;
@@ -806,7 +808,7 @@ static void test_worker(void) {
     atomic_bool stop;
     atomic_init(&stop, false);
     CHECK(hd_names_add(&names, "a.test", NULL, err, sizeof err) == 0 && hd_names_ready(&names, 1, "A", 0, err, sizeof err) == 0);
-    r.cfg = &c; r.names = &names; r.src4 = c.src; r.nsrc4 = 1; r.slots = 200; r.nthreads = 1; r.stop = &stop;
+    r.cfg = &c; r.names = &names; r.src4 = c.src; r.nsrc4 = 1; r.slots = 100; r.nthreads = 1; r.stop = &stop;   /* (a slot for each lookup, and few enough for the buffer of the server socket: the arrivals go on while the server pauses) */
     CHECK(hd_resolve(srv, 53, &r.dst[0], &r.dlen[0], err, sizeof err) == 0 && hd_src_test(&r, err, sizeof err) == 0);
     hd_worker_t *w = hd_worker_new(&r, 0, err, sizeof err);
     CHECK(w != NULL);
@@ -817,9 +819,11 @@ static void test_worker(void) {
     memset(&rep, 0, sizeof rep);
     dq_hist_init(&rep.h);
     hd_worker_result(w, &rep);
-    CHECK(hd_worker_done(w) && atomic_load(&hd_worker_live(w)->lookups) == 300);
+    printf("    worker: lookups %llu ok %llu stray %llu udp %llu overrun %llu in %.3f s\n", (unsigned long long)rep.c.lookups, (unsigned long long)rep.c.ok, (unsigned long long)rep.c.stray,
+           (unsigned long long)rep.c.udp, (unsigned long long)rep.c.overrun, rep.run_s);
+    CHECK(hd_worker_done(w) && atomic_load(&hd_worker_live(w)->lookups) == 100);
     /* (an empty answer without SOA is not cached, so the forwarders ask each time) */
-    CHECK(rep.c.lookups == 300 && rep.c.ok == 300 && rep.c.stray == 300 && rep.c.udp == 300 && rep.h.count == 300 && rep.run_s > 0.05);
+    CHECK(rep.c.lookups == 100 && rep.c.ok == 100 && rep.c.stray == 100 && rep.c.udp == 100 && rep.h.count == 100 && rep.run_s > 0.05);
     hd_worker_free(w);
     hd_worker_free(NULL);
     /* stopped before it began: nothing is asked */
