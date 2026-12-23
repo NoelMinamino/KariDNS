@@ -10,8 +10,9 @@
 # repo-relative path.  A path that ends in `/` is a directory (a member is any file under it).  A file may be in several families.
 
 [query-serving-paths]
-note: UDP (udp_one), TCP (worker_thread_func), the async I/O pool and the entry wrappers of the engine answer the same request; park and not_ready blocks are repeated between UDP and TCP.
+note: UDP (udp_one), plain TCP and DNS over TLS (msg_serve in dns_msg_serve.h, one body for both; the socket part of TCP is in worker_thread_func), the async I/O pool and the entry wrappers of the engine answer the same request; park and not_ready blocks are repeated between UDP and msg_serve.
 src/server/core/dns_server_core.c
+src/server/core/dns_msg_serve.h
 src/server/query/dns_query_engine.c
 src/server/query/dns_query_engine.h
 src/server/core/dns_park.c
@@ -20,6 +21,8 @@ tests/test_server_core.c
 tests/test_query_engine_expanded.c
 tests/run_not_ready_answer_test.sh
 tests/run_tcp_adversary_test.sh
+tests/tcp_msg_compare.pl
+tests/test_tls.c
 tests/run_udp_oversize_test.sh
 
 [opcodes-and-not-ready]

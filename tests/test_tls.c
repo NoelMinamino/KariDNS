@@ -32,6 +32,7 @@
 #include "dns_diag.h"
 #include "dns_edns_resp.h"
 #include "dns_log.h"
+#include "dns_msg_serve.h"
 #include "dns_parent_watch.h"
 #include "dns_query_engine.h"
 #include "dns_server_internal.h"
@@ -900,6 +901,203 @@ static void test_padding_engine(void) {
   drop(c);
 }
 
+/* ==== one message of a TLS connection (msg_serve() with MSG_TLS, dns_msg_serve.h), beside the same message over plain TCP ==== */
+
+static uint8_t g_ms_buf[2][65535];
+static async_io_task_t g_ms_task;
+static msg_out_t ms_run(bool tls, const msg_env_t *env, const msg_peer_t *peer, msg_state_t *st, uint8_t *m, size_t n, bool resumed, int *len) {
+  *len = 0;
+  return tls ? msg_serve(env, peer, st, m, (uint16_t)n, resumed, len, &g_ms_task, MSG_TLS) : msg_serve(env, peer, st, m, (uint16_t)n, resumed, len, &g_ms_task, MSG_TCP);
+}
+
+/* a request for `name`: opcode QUERY, with an OPT that has these options (olen < 0: no OPT) */
+static size_t ms_query(uint8_t *b, const char *name, uint16_t type, const uint8_t *opt, int olen) {
+  static const uint8_t head[12] = { 0x12, 0x34, 1, 0, 0, 1 };
+  memcpy(b, head, 12);
+  size_t o = 12;
+  while (*name) {
+    const size_t l = strcspn(name, ".");
+    b[o++] = (uint8_t)l;
+    memcpy(b + o, name, l);
+    o += l;
+    name += l + (name[l] == '.');
+  }
+  b[o++] = 0;
+  b[o++] = (uint8_t)(type >> 8); b[o++] = (uint8_t)type; b[o++] = 0; b[o++] = 1;
+  if (olen < 0) return o;
+  b[11] = 1;
+  const uint8_t rr[] = { 0, 0, 41, 4, 208, 0, 0, 0, 0, (uint8_t)(olen >> 8), (uint8_t)olen };
+  memcpy(b + o, rr, sizeof(rr));
+  o += sizeof(rr);
+  if (olen) memcpy(b + o, opt, (size_t)olen);
+  return o + (size_t)olen;
+}
+
+/* the INFO-CODE of the EDE of an answer that has a question and an OPT and nothing else, -1: none */
+static int ms_ede(const uint8_t *m, int len) {
+  int o = 12;
+  while (o < len && m[o]) o += 1 + m[o];
+  o += 5;
+  if (o + 11 > len || m[o + 2] != 41) return -1;
+  for (o += 11; o + 6 <= len; o += 4 + (m[o + 2] << 8 | m[o + 3]))
+    if ((m[o] << 8 | m[o + 1]) == 15) return m[o + 4] << 8 | m[o + 5];
+  return -1;
+}
+
+static void test_msg_serve(void) {
+  static const uint8_t pad[] = { 0, 12, 0, 0 }, alive[] = { 0, 11, 0, 0 };
+  char text[2 * PATH_MAX], zf[PATH_MAX];
+  snprintf(zf, sizeof(zf), "%s/ms.zone", g_dir);
+  FILE *f = fopen(zf, "w");
+  CHECK(f != NULL);
+  if (!f) return;
+  fputs("$TTL 300\n@ IN SOA ns h 1 7200 3600 1209600 300\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.80\n", f);
+  fclose(f);
+  snprintf(text, sizeof(text), "options { tls-idle-timeout 450; send-extended-errors yes; allow-transfer { any; }; tcp-connection-reuse no; };\n"
+           "view \"default\" { match-clients { any; };\n zone \"ms.test\" { type master; file \"%s\"; zone-tcp-mss 600; };\n"
+           " zone \"fw.test\" { type forward; forwarders { 192.0.2.53; }; };\n};\n", zf);
+  server_config_t *const c = load(text), *const was = atomic_load(&g_config_db.active);
+  CHECK(c != NULL);
+  if (!c) return;
+  atomic_store(&g_config_db.active, c);
+  rebuild_zone_db_from_config(c, false);
+
+  static worker_ctx_t wctx;
+  static compress_ctx_t cc;
+  static dnstap_event_t tap[16];
+  park_table_t park;
+  CHECK(park_init(&park, 8));
+  park_register_worker(0, -1);
+  wctx.dnstap_ring.events = tap;
+  wctx.dnstap_ring.size = 16;
+  wctx.dnstap_ring.mask = 15;
+  CHECK(tcp_pool_init());
+  tcp_stream_ctx_t *const conn = tcp_ctx_alloc();
+  int sv[2];
+  CHECK(conn != NULL && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  if (!conn) return;
+  conn->fd = sv[0];
+  CHECK(conn->st.slot_gen == conn->gen && conn->st.slot < MAX_TCP_CLIENTS);
+  struct sockaddr_in *const sin = (struct sockaddr_in *)&conn->peer.client_addr;
+  sin->sin_family = AF_INET;
+  sin->sin_len = sizeof(*sin);
+  sin->sin_port = htons(4711);
+  sin->sin_addr.s_addr = htonl(0xC0000207);
+  conn->peer.client_len = sizeof(*sin);
+  snprintf(conn->peer.client_ip, sizeof(conn->peer.client_ip), "192.0.2.7");
+  const msg_peer_t peer = conn->peer;
+  msg_state_t st[2];                     /* of the TLS queries: each has one of its own */
+  memset(st, 0, sizeof(st));
+  st[0].slot = 7; st[0].slot_gen = 70;
+  st[1].slot = 9; st[1].slot_gen = 90;
+  msg_env_t env[2];
+  for (int k = 0; k < 2; k++)
+    env[k] = (msg_env_t){ .ctx = &wctx, .park = &park, .park_timeout_ms = 500, .res_buf = g_ms_buf[k], .cc = &cc, .kq = -1, .tcp = k ? NULL : conn };     /* (TLS has neither: a use would crash) */
+  uint8_t q[600];
+  int len[2];
+  msg_out_t out[2];
+#define BOTH(n) do { const size_t n_ = (n); for (int k_ = 0; k_ < 2; k_++) out[k_] = ms_run(k_ == 1, &env[k_], &peer, k_ ? &st[0] : &conn->st, q, n_, false, &len[k_]); } while (0)
+
+  /* the same answer.  tcp-connection-reuse no is about plain TCP: a TLS connection stays (RFC 7858 3.4) */
+  dnstap_set_message_types(true, true);
+  atomic_store(&g_dnstap_connected, true);
+  BOTH(ms_query(q, "www.ms.test", 1, NULL, 0));
+  atomic_store(&g_dnstap_connected, false);
+  CHECK(out[0] == MSG_ANSWER_CLOSE && out[1] == MSG_ANSWER && len[0] == len[1] && len[0] > 40 && memcmp(g_ms_buf[0], g_ms_buf[1], (size_t)len[0]) == 0 && g_ms_buf[1][7] == 1);
+  CHECK(atomic_load(&wctx.query_count) == 2 && atomic_load(&wctx.dnstap_ring.head) == 4);
+  CHECK(tap[0].meta.protocol == IPPROTO_TCP && tap[1].meta.protocol == IPPROTO_TCP && tap[2].meta.protocol == DNSTAP_PROTO_DOT && tap[3].meta.protocol == DNSTAP_PROTO_DOT);
+  /* zone-tcp-mss is set on the socket of plain TCP, and nothing on a TLS connection, whose socket is not here */
+  CHECK(conn->applied_mss != 0);
+
+  /* padding and edns-tcp-keepalive are TLS's, and this thread is as before afterwards */
+  BOTH(ms_query(q, "www.ms.test", 1, pad, sizeof(pad)));
+  CHECK(out[1] == MSG_ANSWER && len[1] == EDNS_PAD_BLOCK && len[0] < 100);
+  BOTH(ms_query(q, "www.ms.test", 1, NULL, 0));
+  CHECK(len[0] == len[1] && len[1] < 100);
+  BOTH(ms_query(q, "www.ms.test", 1, alive, sizeof(alive)));
+  CHECK(len[1] == len[0] + 6 && g_ms_buf[1][len[1] - 5] == 11 && (g_ms_buf[1][len[1] - 2] << 8 | g_ms_buf[1][len[1] - 1]) == 450);
+
+  /* malformed: shorter than a header, a response */
+  BOTH(11);
+  CHECK(out[0] == MSG_CLOSE && out[1] == MSG_CLOSE);
+  ms_query(q, "www.ms.test", 1, NULL, 0);
+  q[2] |= 0x80;
+  BOTH(28);
+  CHECK(out[0] == MSG_CLOSE && out[1] == MSG_CLOSE);
+
+  /* a transfer over TLS is refused with EDE 21, padded when asked for, and nothing is started; one that is refused anyway is refused alike */
+  for (int k = 0; k < 2; k++) {
+    const size_t n = ms_query(q, "ms.test", 252, pad, k ? sizeof(pad) : 0);
+    out[1] = ms_run(true, &env[1], &peer, &st[0], q, n, false, &len[1]);
+    CHECK(out[1] == MSG_ANSWER_CLOSE && (g_ms_buf[1][3] & 15) == 5 && ms_ede(g_ms_buf[1], len[1]) == 21 && (len[1] == EDNS_PAD_BLOCK) == (k == 1) && atomic_load(&g_xfr_out_active) == 0);
+  }
+  BOTH(ms_query(q, "no.test", 252, NULL, 0));
+  CHECK(out[0] == MSG_ANSWER_CLOSE && out[1] == MSG_ANSWER_CLOSE && len[0] == len[1] && memcmp(g_ms_buf[0], g_ms_buf[1], (size_t)len[0]) == 0 && ms_ede(g_ms_buf[1], len[1]) == 20);
+
+  /* a forward zone: the task is filled in, for the caller to queue */
+  for (int k = 0; k < 2; k++) {
+    const size_t n = ms_query(q, "a.fw.test", 1, pad, sizeof(pad));
+    memset(&g_ms_task, 0xFF, sizeof(g_ms_task));
+    CHECK(ms_run(k == 1, &env[k], &peer, k ? &st[0] : &conn->st, q, n, false, &len[k]) == MSG_TAKEN);
+    CHECK(g_ms_task.is_tcp && g_ms_task.is_tls == (k == 1) && g_ms_task.pad == (k == 1) && g_ms_task.req_len == n && memcmp(g_ms_task.req_buf, q, n) == 0 && g_ms_task.client_port == 4711 &&
+          strcmp(g_ms_task.client_ip, "192.0.2.7") == 0 && (k == 0 || (g_ms_task.client_fd == -1 && g_ms_task.tcp_w == -1)) && strcmp(g_ms_task.qname, "a.fw.test.") == 0 && g_ms_task.has_edns && g_ms_task.rw == -1 && g_ms_task.deadline_ms > 0);
+    free(g_ms_task.req_buf);
+    release_zone_snapshot(g_ms_task.snap);
+  }
+
+  /* a zone that is not in memory: two TLS queries and the TCP connection wait, each under its own name; when the zone is there each is answered */
+  zone_db_snapshot_t *const snap = acquire_retained_zone_snapshot();
+  zdir_elem_t *const el = zdir_find_exact(snapshot_find_view(snap, "default"), "ms.test.");
+  release_zone_snapshot(snap);
+  CHECK(el != NULL);
+  if (el) {
+    zone_db_entry_t *const entry = zdir_entry(el);
+    atomic_store(&el->entry, NULL);
+    atomic_store(&el->state, ZDIR_ST_ABSENT);
+    const size_t n = ms_query(q, "www.ms.test", 1, pad, sizeof(pad));
+    CHECK(ms_run(true, &env[1], &peer, &st[0], q, n, false, &len[1]) == MSG_PARKED && st[0].parked && st[0].resume_len == n);
+    CHECK(ms_run(true, &env[1], &peer, &st[1], q, n, false, &len[1]) == MSG_PARKED && ms_run(false, &env[0], &peer, &conn->st, q, n, false, &len[0]) == MSG_PARKED && park.nwait == 3);
+    const uint64_t counted = atomic_load(&wctx.query_count);
+    /* one of them goes away: only its own entry */
+    CHECK(!park_cancel_msg(&park, st[1].park_idx, st[1].park_gen + 1) && park_cancel_msg(&park, st[1].park_idx, st[1].park_gen) && park.nwait == 2);
+    CHECK(!park_collect(&park, 0, 500));
+    atomic_store(&el->entry, entry);
+    CHECK(park_wake_push(park_wake_ring(0), "default", "ms.test.", false) && park_collect(&park, 0, 500));
+    int seen = 0;
+    for (park_entry_t *e; (e = park_next_done(&park));) {
+      const bool tls = e->kind == PARK_TLS;
+      msg_state_t *const s = tls ? &st[0] : &conn->st;
+      CHECK(e->state == PARK_READY && e->ctx_idx == s->slot && e->ctx_gen == s->slot_gen && (tls ? e->ctx_idx == 7 && e->ctx_gen == 70 : e->kind == PARK_TCP));
+      park_release(&park, e);
+      s->parked = false;
+      s->resume_len = 0;
+      CHECK(ms_run(tls, &env[tls], &peer, s, q, n, true, &len[tls]) == (tls ? MSG_ANSWER : MSG_ANSWER_CLOSE) && g_ms_buf[tls][7] == 1 && s->park_deadline_ms == 0);
+      seen |= 1 << tls;
+    }
+    CHECK(seen == 3 && len[1] == EDNS_PAD_BLOCK && len[0] < 100 && park.nwait == 0 && park.nready == 0 && atomic_load(&wctx.query_count) == counted);      /* (counted once) */
+    /* what it waited for was dropped: nothing is said */
+    st[0].drop_now = true;
+    CHECK(ms_run(true, &env[1], &peer, &st[0], q, n, true, &len[1]) == MSG_DROPPED && len[1] == 0);
+    /* and nothing of it is left: the next query waits its own time again (a deadline or drop_now that stayed would drop it too) */
+    st[0].expired = 1;
+    st[0].not_ready_now = true;
+    st[0].park_deadline_ms = 1;
+    msg_state_reset(&st[0]);
+    atomic_store(&el->entry, NULL);
+    atomic_store(&el->state, ZDIR_ST_ABSENT);
+    CHECK(st[0].slot == 7 && ms_run(true, &env[1], &peer, &st[0], q, n, false, &len[1]) == MSG_PARKED && park_cancel_msg(&park, st[0].park_idx, st[0].park_gen));
+    atomic_store(&el->entry, entry);
+  }
+
+  park_unregister_worker(0);
+  park_free(&park);
+  tcp_ctx_free(conn);
+  close(sv[0]);
+  close(sv[1]);
+  atomic_store(&g_config_db.active, was);
+#undef BOTH
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "--role") == 0) return kid_main(argc, argv);
   signal(SIGPIPE, SIG_IGN);
@@ -918,7 +1116,8 @@ int main(int argc, char **argv) {
   dns_diag_set_silent(true);
   static const struct { const char *name; void (*f)(void); } part[] = {
     { "certificates (tls_ctx.c)", test_ctx }, { "ALPN (RFC 7301)", test_alpn }, { "the outcome of a reload (dns_tls_link.c)", test_reload_wait }, { "padding (RFC 7830, RFC 8467)", test_padding },
-    { "padding by the query engine", test_padding_engine }, { "messages with descriptors (tls_msg.c)", test_msg }, { "start, reload and restart (dns_tls_sup.c)", test_sup },
+    { "padding by the query engine", test_padding_engine }, { "a message over TLS and over plain TCP (dns_msg_serve.h)", test_msg_serve },
+    { "messages with descriptors (tls_msg.c)", test_msg }, { "start, reload and restart (dns_tls_sup.c)", test_sup },
     { "what karidns-tls is given, and what it cannot give back (dns_tls_sup.c)", test_sup_settings },
   };
   for (size_t i = 0; i < sizeof(part) / sizeof(part[0]); i++) {
