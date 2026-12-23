@@ -28,6 +28,7 @@ Differences from 0.7.1.
 - New tool `dnsherd` (docs/dnsherd.md): simulates many DNS clients that retry, change servers, fall back from EDNS and UDP, use cookies and cache, and reports the queries they make of each lookup (amplification), from several source addresses and hosts; it is installed where `dnsqps` is.
 - `dnsqps --tls` measures DNS over TLS (RFC 7858): verified certificates, full and resumed handshakes, padded queries (RFC 8467), pipelines; `--queries-per-conn N` limits the queries of a connection, also over TCP.
 - `dnsqps --agent`: a SIGINT or SIGTERM that comes as a run starts is no longer lost; a controller sees its time limits also while an agent sends without a pause.
+- `dag` writes the length and the message of a query over TCP, TLS and DoH in one piece (RFC 7766 §8) and sets `TCP_NODELAY` as dig does: every such query, also in `dag -f` and `--replay`, took about 40 ms too long (Nagle and the delayed ACK of the server).
 - `dag` reads the `+` options as `dig` 9.20 does: abbreviations and aliases (`+shor`, `+ti=5`, `+co`, `+do`), `+NOshort`, and a value on an option without one (`+short=1`).
   `+http` is `+https` (TLS) as in `dig`; plain HTTP is `+http-plain` (0.7.x: `+http` was plain HTTP).
 - `dag --replay` never sends an UPDATE, NOTIFY or other opcode of a capture (counted), compares the question and every record (0.7.x: the first 128 of a section), and no longer calls two missing or two unreadable answers a match: a pair that cannot be compared makes the exit status 1.
